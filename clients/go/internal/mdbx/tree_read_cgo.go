@@ -50,6 +50,8 @@ type candidateRootScopeStateV1 struct {
 	counts     atomic.Uint64
 	status     atomic.Uint32
 	attempted  atomic.Bool
+
+	validationBusy, factsBusy atomic.Bool
 }
 
 type candidateFactHoldV1 struct {
@@ -94,6 +96,20 @@ func (s *CandidateRootScopeV1) openV1() bool {
 	return s != nil && s.state != nil && s.state.account.openV1() && s.state.reader.usable()
 }
 
+// withPhaseHoldV1 claims a phase before charging and frees the slot after releasing the hold.
+func (s *candidateRootScopeStateV1) withPhaseHoldV1(busy *atomic.Bool, initial uint64, use func(*operationHold) error) error {
+	if !busy.CompareAndSwap(false, true) {
+		return errOperationReservationInput
+	}
+	defer busy.Store(false)
+	return s.account.withHold(func(h *operationHold) error {
+		if err := h.grow(initial); err != nil {
+			return err
+		}
+		return use(h)
+	})
+}
+
 // WithCandidateValidationV1 funds validation and lends its once-only retirement function.
 func (s *CandidateRootScopeV1) WithCandidateValidationV1(initial uint64, use func(retire func() error) error) error {
 	if !s.openV1() || s.state.rawBytes > 68_000_157 || use == nil {
@@ -104,13 +120,8 @@ func (s *CandidateRootScopeV1) WithCandidateValidationV1(initial uint64, use fun
 	if initial < retained {
 		return errOperationReservationInput
 	}
-	return state.account.withHold(func(h *operationHold) error {
-		if err := h.grow(initial); err != nil {
-			return err
-		}
-		if !state.validation.CompareAndSwap(nil, h) {
-			return errOperationReservationInput
-		}
+	return state.withPhaseHoldV1(&state.validationBusy, initial, func(h *operationHold) error {
+		state.validation.Store(h)
 		defer state.validation.Store(nil)
 		return use(h.reductionV1(initial - retained))
 	})
@@ -148,14 +159,9 @@ func (s *CandidateRootScopeV1) WithCandidateFactsV1(events uint32, use func(reti
 	if counts == 0 || counts&math.MaxUint32 != e {
 		return errOperationReservationInput
 	}
-	return state.account.withHold(func(h *operationHold) error {
-		if err := h.grow(135192 + 48*e); err != nil {
-			return err
-		}
+	return state.withPhaseHoldV1(&state.factsBusy, 135192+48*e, func(h *operationHold) error {
 		facts := &candidateFactHoldV1{operationHold: h, keys: 36 * e}
-		if !state.facts.CompareAndSwap(nil, facts) {
-			return errOperationReservationInput
-		}
+		state.facts.Store(facts)
 		defer state.facts.Store(nil)
 		release := h.reductionV1(facts.keys)
 		return use(h.reductionV1(135192+8*e), h.reductionV1(4*e), func() error {

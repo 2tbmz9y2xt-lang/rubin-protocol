@@ -1022,6 +1022,8 @@ func trCandidateWithFacts(t *testing.T, r *Reader, owner *OperationReservationOw
 				mustEnvironment(t, retireLengths())
 				if len(inputs) == 0 {
 					mustEnvironment(t, retireKeys())
+				} else {
+					trCandidateFactRefusal(t, scope, body.BlockMeta.EventCount, errOperationReservationInput)
 				}
 				var deriveErr error
 				root, deriveErr = scope.DeriveCandidateRootV1(body, inputs)
@@ -1301,6 +1303,12 @@ func trCandidateCeiling(t *testing.T) {
 				err := scope.WithCandidateValidationV1(demand, func(retire func() error) error {
 					called = true
 					trCandidateLive(t, owner, demand)
+					nested := scope.WithCandidateValidationV1(4245, func(func() error) error {
+						t.Fatal("refused validation ran the callback")
+						return nil
+					})
+					wantReservationSentinel(t, "active validation", nested, errOperationReservationInput, "invalid storage operation reservation input")
+					mustEnvironment(t, scope.QualifyCurrentV1())
 					mustEnvironment(t, retire())
 					trCandidateLive(t, owner, 4245)
 					return nil
@@ -1309,6 +1317,7 @@ func trCandidateCeiling(t *testing.T) {
 					if called || !IsOperationReservationCapacity(err) {
 						t.Fatalf("native scope ceiling+1: %v/%v", called, err)
 					}
+					mustEnvironment(t, scope.WithCandidateValidationV1(4245, func(func() error) error { return scope.QualifyCurrentV1() }))
 				} else if !called || err != nil {
 					t.Fatalf("native scope equality: %v/%v", called, err)
 				}
@@ -1464,6 +1473,7 @@ func trCandidateFactCharge(t *testing.T, scope *CandidateRootScopeV1, owner *Ope
 		if events == 0 {
 			return observed
 		}
+		trCandidateFactRefusal(t, scope, events, errOperationReservationInput)
 		mustEnvironment(t, retireLookup())
 		trCandidateLive(t, owner, held+40)
 		mustEnvironment(t, retireLengths())
@@ -1475,6 +1485,7 @@ func trCandidateFactCharge(t *testing.T, scope *CandidateRootScopeV1, owner *Ope
 	if !treeSameErrorV1(err, observed) {
 		t.Fatalf("facts at %d events: %v, want callback result", events, err)
 	}
+	mustEnvironment(t, scope.WithCandidateFactsV1(events, func(func() error, func() error, func() error) error { return nil }))
 	trCandidateLive(t, owner, held)
 }
 
