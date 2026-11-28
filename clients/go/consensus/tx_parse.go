@@ -56,6 +56,10 @@ type DaChunkCore struct {
 }
 
 func ParseTx(b []byte) (*Tx, [32]byte, [32]byte, int, error) {
+	return parseTxWithRegistry(b, nil)
+}
+
+func parseTxWithRegistry(b []byte, registry *SuiteRegistry) (*Tx, [32]byte, [32]byte, int, error) {
 	var zero [32]byte
 	off := 0
 
@@ -85,7 +89,7 @@ func ParseTx(b []byte) (*Tx, [32]byte, [32]byte, int, error) {
 	}
 	coreEnd := off
 
-	witness, err := parseTxWitness(b, &off)
+	witness, err := parseTxWitness(b, &off, registry)
 	if err != nil {
 		return nil, zero, zero, 0, err
 	}
@@ -335,7 +339,7 @@ func parseTxDaChunkCore(b []byte, off *int) (*DaChunkCore, error) {
 	return &DaChunkCore{DaID: daID, ChunkIndex: chunkIndex, ChunkHash: chunkHash}, nil
 }
 
-func parseTxWitness(b []byte, off *int) ([]WitnessItem, error) {
+func parseTxWitness(b []byte, off *int, registry *SuiteRegistry) ([]WitnessItem, error) {
 	witnessCountU64, witnessCountVarintBytes, err := readCompactSize(b, off)
 	if err != nil {
 		return nil, err
@@ -357,7 +361,7 @@ func parseTxWitness(b []byte, off *int) ([]WitnessItem, error) {
 		if witnessBytes > MAX_WITNESS_BYTES_PER_TX {
 			return nil, txerr(TX_ERR_WITNESS_OVERFLOW, "witness bytes overflow")
 		}
-		if err := validateWitnessItemLengths(item, pubLen, sigLen); err != nil {
+		if err := validateWitnessItemLengths(item, pubLen, sigLen, registry); err != nil {
 			return nil, err
 		}
 		witness = append(witness, item)
@@ -403,7 +407,7 @@ func parseWitnessBytes(b []byte, off *int, overflowMsg string) ([]byte, int, int
 	return field, fieldLen, varintBytes + fieldLen, nil
 }
 
-func validateWitnessItemLengths(item WitnessItem, pubLen int, sigLen int) error {
+func validateWitnessItemLengths(item WitnessItem, pubLen, sigLen int, registry *SuiteRegistry) error {
 	switch item.SuiteID {
 	case SUITE_ID_SENTINEL:
 		if !isCanonicalSentinelWitnessItem(pubLen, item.Signature) {
@@ -417,14 +421,22 @@ func validateWitnessItemLengths(item WitnessItem, pubLen int, sigLen int) error 
 		if pubLen != 0 {
 			return txerr(TX_ERR_PARSE, "non-canonical Simplicity envelope witness item")
 		}
-		if err := validateSimplicityEnvelopeSignature(item.Signature); err != nil {
-			return err
-		}
+		return validateSimplicityEnvelopeSignature(item.Signature)
 	default:
-		// Unknown suites are accepted at parse stage (CANONICAL §12.2 / CV-SIG-05).
-		// Semantic suite authorization is enforced at the spend path.
+		return validateRegisteredWitnessLengths(item.SuiteID, pubLen, sigLen, registry)
 	}
 	return nil
+}
+
+func validateRegisteredWitnessLengths(id uint8, pubLen, sigLen int, registry *SuiteRegistry) error {
+	if entry, ok := registry.Lookup(id); ok && !registryWitnessLengths(entry, pubLen, sigLen) {
+		return txerr(TX_ERR_SIG_NONCANONICAL, "non-canonical registered witness item lengths")
+	}
+	return nil
+}
+
+func registryWitnessLengths(entry SuiteParams, pubLen, sigLen int) bool {
+	return pubLen == entry.PubkeyLen && sigLen > 0 && sigLen-1 <= entry.SigLen
 }
 
 type parsedSimplicityEnvelope struct {

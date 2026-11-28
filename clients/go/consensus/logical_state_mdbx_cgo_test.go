@@ -979,9 +979,21 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	// Resolve dormant public uses in the actual node and command packages too.
 	// The existing incomplete-import checker remains deliberately tolerant of
 	// unrelated types, while every protected spelling must resolve nonvacuously.
-	commandDirs, err := filepath.Glob("../cmd/*")
-	logicalMDBXAssert(t, err == nil && consensusPackage != nil, "startup consumer census source")
-	for _, dir := range append([]string{"../node"}, commandDirs...) {
+	logicalMDBXAssert(t, consensusPackage != nil, "startup consumer census source")
+	var dirs []string
+	for _, root := range []string{"../node", "../cmd"} {
+		err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+			if err == nil && entry.IsDir() {
+				if entry.Name() == "testdata" {
+					return filepath.SkipDir
+				}
+				dirs = append(dirs, path)
+			}
+			return err
+		})
+		logicalMDBXAssert(t, err == nil, "startup consumer census walk %s: %v", root, err)
+	}
+	for _, dir := range dirs {
 		entries, readErr := os.ReadDir(dir)
 		logicalMDBXAssert(t, readErr == nil, "startup consumer census read %s: %v", dir, readErr)
 		packages := map[string][]*ast.File{}

@@ -422,7 +422,7 @@ func initial148CompleteStepsV1(input initial148CompleteBlockInputV1) (BlockBasic
 }
 
 func initial148GenesisStepsV1(raw []byte, expectedTarget [32]byte) (BlockBasicSummary, error) {
-	p, err := initial148FirstPass(raw)
+	p, err := initial148FirstPass(raw, nil)
 	if err != nil {
 		return BlockBasicSummary{}, err
 	}

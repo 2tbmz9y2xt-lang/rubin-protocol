@@ -88,7 +88,7 @@ func ValidateInitial148BlockSteps1To12(raw []byte, parentHash [32]byte, expected
 	if !blockStepsContextValid(expectedTarget, height, parentTimestamps) {
 		return BlockBasicSummary{}, ErrBlockSteps1To12Context
 	}
-	p, err := initial148FirstPass(raw)
+	p, err := initial148FirstPass(raw, nil)
 	if err != nil {
 		return BlockBasicSummary{}, err
 	}
@@ -133,12 +133,12 @@ func initial148Frame(raw []byte) (Initial148Header, []byte, int, uint64, error) 
 // initial148FirstPass projects the fixed148 header into the common BlockHeader
 // for the unchanged after-frame pass loop; the full header remains the PoW and
 // hash preimage.
-func initial148FirstPass(raw []byte) (blockStepsPass, error) {
+func initial148FirstPass(raw []byte, registry *SuiteRegistry) (blockStepsPass, error) {
 	header, _, off, count, err := initial148Frame(raw)
 	if err != nil {
 		return blockStepsPass{}, err
 	}
-	return blockStepsTransactions(raw, header.blockHeader(), off, count)
+	return blockStepsTransactions(raw, header.blockHeader(), off, count, registry)
 }
 
 // blockHeader copies the common step fields by value. UtxoRoot has no step
@@ -177,8 +177,8 @@ func initial148StepsHeaderSuffix(p *blockStepsPass, parentHash, expectedTarget [
 	return blockStepsTimestamp(p.header.Timestamp, parentTimestamps)
 }
 
-func validateCandidateBlockSteps(raw []byte, parentHash, expectedTarget [32]byte, parentTimestamps []uint64) error {
-	p, err := initial148FirstPass(raw)
+func validateCandidateBlockSteps(raw []byte, parentHash, expectedTarget [32]byte, parentTimestamps []uint64, registry *SuiteRegistry) error {
+	p, err := initial148FirstPass(raw, registry)
 	if err != nil {
 		return err
 	}

@@ -799,6 +799,11 @@ func BenchmarkTreeRootInputsV1(b *testing.B) {
 
 func TestTreeRootReadCandidate(t *testing.T) {
 	t.Run("admission", trCandidateAdmission)
+	t.Run("attempt_before_qualification", trCandidateEarlyAttempt)
+	t.Run("stale_work", trCandidateStaleWork)
+	t.Run("empty_source", trCandidateEmptySource)
+	t.Run("funded_key_premise", trCandidateFundedPremise)
+	t.Run("binding_error", trCandidateBindingError)
 	t.Run("unfunded_current", trCandidateUnfundedCurrent)
 	t.Run("body_and_funding", trCandidateBodyFunding)
 	t.Run("scope_ceiling", trCandidateCeiling)
@@ -807,6 +812,7 @@ func TestTreeRootReadCandidate(t *testing.T) {
 	t.Run("scope_expiry", trCandidateExpiry)
 	t.Run("scope_unwind", trCandidateUnwind)
 	t.Run("option_bearing_authority", trCandidateOrdinaryAuthority)
+	t.Run("empty_current_index", trCandidateEmptyIndex)
 	t.Run("control_layout", func(t *testing.T) {
 		fixed := unsafe.Sizeof(candidateRootScopeStateV1{}) + unsafe.Sizeof(operationAccountState{}) +
 			4*unsafe.Sizeof(operationHold{}) + unsafe.Sizeof(candidateFactHoldV1{}) + 512
@@ -828,23 +834,78 @@ func trCandidateOrdinaryAuthority(t *testing.T) {
 	mustEnvironment(t, err)
 	trSeedV1(t, s, owner, 0, []byte{2}, encoded)
 	selection.Generation = 3
+	trCandidateQualification(t, s, owner, selection, body.Raw, encoded, nil)
+}
+
+func trCandidateEmptyIndex(t *testing.T) {
+	parent := testTreeApplied(0, 5, 1)
+	selection := CandidateRootParentV1{DatabaseID: [32]byte{7}, Generation: 1, Height: 1, Parent: parent}
+	raw := make([]byte, 149)
+	authority := tsEntry(t).Pair.Mutations[0].Literal
+	foreign := treeRoleBuildV1(t, 1, TreeEndpointV1{})
+	foreign.binding.DatabaseID = [32]byte{9}
+	missingTip := func(t *testing.T, err error) {
+		t.Helper()
+		if tipError(t, err, "prefix-page", "Integrity", -30793, "canonical tip absent", true).Cause != nil {
+			t.Fatalf("missing tip reported a cause: %v", err)
+		}
+	}
+	wrongDatabase := func(t *testing.T, err error) {
+		t.Helper()
+		treeNativeIntegrity(t, err, "get", nil)
+	}
+	for _, row := range []struct {
+		name          string
+		binding       *treeRoleTreeV1
+		nextAuthority []byte
+		assertFailure func(*testing.T, error)
+	}{
+		{"pre_genesis", treeRoleBuildV1(t, 1, TreeEndpointV1{}), authority, nil},
+		{"applied", treeRoleBuildV1(t, 1, parent), nil, missingTip},
+		{"absent_binding", nil, nil, missingTip},
+		{"foreign_binding", foreign, nil, wrongDatabase},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			s, _, owner := tsNew(t)
+			if row.binding == nil {
+				tsSeedCounter(t, s, owner, 1, false, tsCounterLiteral(0, 0))
+			} else {
+				row.binding.seedV1(t, s, owner, false)
+			}
+			treeRoleBuildV1(t, 2, TreeEndpointV1{}).seedV1(t, s, owner, false)
+			trCandidateQualification(t, s, owner, selection, raw, row.nextAuthority, row.assertFailure)
+		})
+	}
+}
+
+func trCandidateQualification(t *testing.T, s *Store, owner *OperationReservationOwner, selection CandidateRootParentV1, raw, nextAuthority []byte, assertFailure func(*testing.T, error)) {
+	t.Helper()
+	var selected error
 	viewErr := s.View(func(r *Reader) error {
-		err := owner.WithCandidateRootV1(r, selection, body.Raw, func(scope *CandidateRootScopeV1) error {
-			return scope.WithCandidateValidationV1(uint64(len(body.Raw))+4096, func(func() error) error {
+		selected = owner.WithCandidateRootV1(r, selection, raw, func(scope *CandidateRootScopeV1) error {
+			return scope.WithCandidateValidationV1(uint64(len(raw))+4096, func(func() error) error {
 				return scope.QualifyCurrentV1()
 			})
 		})
-		if !errors.Is(err, ErrCandidateParentNotCurrent) {
-			t.Fatalf("legal ordinary authority selected %v, want stale parent", err)
-		}
 		value, found, readErr := r.Get(TreeSchemaV1DBIs()[0], []byte{2})
-		if readErr != nil || !found || !bytes.Equal(value, encoded) {
+		if assertFailure != nil {
+			assertFailure(t, selected)
+			treeNativeError(t, readErr, "get", "InvalidInput", 22, "Reader is not active", nil)
+			if value != nil || found {
+				t.Fatalf("inactive Reader returned %x/%t", value, found)
+			}
+			return nil
+		}
+		if !treeSameErrorV1(selected, ErrCandidateParentNotCurrent) {
+			t.Fatalf("candidate qualification selected %v, want stale parent", selected)
+		}
+		if readErr != nil || !found || !bytes.Equal(value, nextAuthority) {
 			t.Fatalf("Reader after stale selection: %x/%t/%v", value, found, readErr)
 		}
-		return err
+		return selected
 	})
-	if !errors.Is(viewErr, ErrCandidateParentNotCurrent) {
-		t.Fatalf("View replaced stale result: %v", viewErr)
+	if selected == nil || !treeSameErrorV1(viewErr, selected) {
+		t.Fatalf("View qualification result: %v, want %v", viewErr, selected)
 	}
 }
 
@@ -882,8 +943,25 @@ func trCandidateAdmission(t *testing.T) {
 		trCandidateCoverageAdmission(t, r, owner, selection, body)
 		return owner.WithCandidateRootV1(r, selection, body.Raw, func(scope *CandidateRootScopeV1) error {
 			copied := *scope
-			return scope.WithCandidateValidationV1(uint64(len(body.Raw))+4096, func(func() error) error {
+			held := uint64(len(body.Raw)) + 4096
+			short := scope.WithCandidateValidationV1(held-1, func(func() error) error {
+				t.Fatal("short validation entered callback")
+				return nil
+			})
+			wantReservationSentinel(t, "short validation", short, errOperationReservationInput, "invalid storage operation reservation input")
+			return scope.WithCandidateValidationV1(held, func(func() error) error {
 				mustEnvironment(t, scope.QualifyCurrentV1())
+				tip, err := r.CanonicalTipV1(selection.Generation)
+				if err != nil || tip == nil || tip.Height != selection.Parent.Height || tip.BlockHash != selection.Parent.BlockHash {
+					t.Fatalf("canonical tip after qualification: %+v/%v", tip, err)
+				}
+				for _, other := range [][]byte{bytes.Clone(body.Raw), body.Raw[:len(body.Raw)-1]} {
+					meta, err := scope.CandidateCensusV1(other)
+					wantReservationSentinel(t, "unbound census", err, errOperationReservationInput, "invalid storage operation reservation input")
+					if meta != (TreeBlockV1{}) {
+						t.Fatalf("unbound census returned counts: %+v", meta)
+					}
+				}
 				trCandidateCensus(t, scope, body.Raw)
 				got, err := scope.DeriveCandidateRootV1(body, nil)
 				if err != nil || got != want {
@@ -894,6 +972,171 @@ func trCandidateAdmission(t *testing.T) {
 				return nil
 			})
 		})
+	}))
+}
+
+func trCandidateEarlyAttempt(t *testing.T) {
+	s, owner, selection, body, want := trCandidateSetup(t)
+	mustEnvironment(t, s.View(func(r *Reader) error {
+		mustEnvironment(t, owner.WithCandidateRootV1(r, selection, body.Raw, func(scope *CandidateRootScopeV1) error {
+			copied := *scope
+			got, err := scope.DeriveCandidateRootV1(body, nil)
+			trCandidateRefusal(t, got, err)
+			return scope.WithCandidateValidationV1(uint64(len(body.Raw))+4096, func(func() error) error {
+				mustEnvironment(t, scope.QualifyCurrentV1())
+				trCandidateCensus(t, scope, body.Raw)
+				got, err := copied.DeriveCandidateRootV1(body, nil)
+				trCandidateRefusal(t, got, err)
+				return nil
+			})
+		}))
+		return trCandidateReuse(t, r, owner, selection, body, want)
+	}))
+}
+
+func trCandidateStaleWork(t *testing.T) {
+	s, owner, selection, body, want := trCandidateSetup(t)
+	stale := selection
+	stale.Parent.CumulativeChainwork[39]++
+	viewErr := s.View(func(r *Reader) error {
+		err := owner.WithCandidateRootV1(r, stale, body.Raw, func(scope *CandidateRootScopeV1) error {
+			return scope.WithCandidateValidationV1(uint64(len(body.Raw))+4096, func(func() error) error {
+				return scope.QualifyCurrentV1()
+			})
+		})
+		if !treeSameErrorV1(err, ErrCandidateParentNotCurrent) {
+			t.Fatalf("candidate chainwork refusal: %v", err)
+		}
+		mustEnvironment(t, trCandidateReuse(t, r, owner, selection, body, want))
+		return err
+	})
+	if !treeSameErrorV1(viewErr, ErrCandidateParentNotCurrent) {
+		t.Fatalf("View changed stale chainwork result: %v", viewErr)
+	}
+}
+
+func trCandidateFundedPremise(t *testing.T) {
+	s, owner, selection, body, _ := trCandidateSetup(t)
+	take := TreeOutpointV1{Txid: tdTxid(1)}
+	keep := TreeOutpointV1{Txid: tdTxid(2)}
+	parent := []testTreeEntry{trPremiseV1(take), trPremiseV1(keep)}
+	trPopulateV1(t, s, owner, trNodeSourceV1(t, parent))
+	trSeedV1(t, s, owner, 0, tsRootKey(1), trBindingV1(t, 1, selection.Parent, parent...))
+	created := trEntryV1(tdUTXOKey(1, sha3.Sum256(body.Raw[149:len(body.Raw)-2]), 0),
+		tdFormed(tdFrame(37, 0, []byte{8, 9}), 6, 1))
+	final := []testTreeEntry{created, trPremiseV1(keep)}
+	sort.Slice(final, func(i, j int) bool { return bytes.Compare(final[i].k[:], final[j].k[:]) < 0 })
+	want := testTreeBuild(1, final, map[string][]byte{}).digest
+
+	body.Raw[148] = 2
+	spend := append(binary.LittleEndian.AppendUint32(nil, 1), 0)
+	spend = append(binary.LittleEndian.AppendUint64(spend, 0), 1)
+	spend = append(spend, take.Txid[:]...)
+	spend = binary.LittleEndian.AppendUint32(spend, take.Vout)
+	body.Raw = append(append(body.Raw, spend...), make([]byte, 12)...)
+	body.BlockMeta = TreeBlockV1{TxCount: 2, EventCount: 2}
+	mustEnvironment(t, s.View(func(r *Reader) error {
+		root, err := trCandidateWithFacts(t, r, owner, selection, body, []TreeOutpointV1{take})
+		if err != nil || root != want {
+			t.Fatalf("funded candidate key root %x/%v, want %x", root, err, want)
+		}
+		return nil
+	}))
+	trCandidateTerminal(t, s, owner, selection, body, []TreeOutpointV1{keep}, nil)
+}
+
+func trCandidateBindingError(t *testing.T) {
+	s, owner, selection, body, want := trCandidateSetup(t)
+	mustEnvironment(t, s.View(func(r *Reader) error {
+		root, err := trCandidateWithFacts(t, r, owner, selection, body, nil)
+		if err != nil || root != want {
+			t.Fatalf("retired facts root %x/%v, want %x", root, err, want)
+		}
+		return nil
+	}))
+	wrong := selection.Parent
+	wrong.CumulativeChainwork[39]++
+	key := tsRootKey(1)
+	trSeedV1(t, s, owner, 0, key, trBindingV1(t, 1, wrong))
+	observed := &TreeObservationV1{
+		DatabaseID: [32]byte{7}, Generation: 1, Height: 6, Position: TreeWriterV1,
+		Rank: 0, KeyLength: 9, Kind: TreeObservationIdentityMismatchV1, OriginalImage: true, OriginalReference: true,
+	}
+	copy(observed.Key[:], key)
+	trCandidateTerminal(t, s, owner, selection, body, nil, observed)
+}
+
+func trCandidateWithFacts(t *testing.T, r *Reader, owner *OperationReservationOwner, selection CandidateRootParentV1, body CandidateRootBodyV1, inputs []TreeOutpointV1) (root [32]byte, err error) {
+	t.Helper()
+	err = owner.WithCandidateRootV1(r, selection, body.Raw, func(scope *CandidateRootScopeV1) error {
+		return scope.WithCandidateValidationV1(uint64(len(body.Raw))+4097, func(retire func() error) error {
+			mustEnvironment(t, scope.QualifyCurrentV1())
+			trCandidateCensus(t, scope, body.Raw)
+			return scope.WithCandidateFactsV1(body.BlockMeta.EventCount, func(retireLookup, retireLengths, retireKeys func() error) error {
+				mustEnvironment(t, retire())
+				mustEnvironment(t, retireLookup())
+				mustEnvironment(t, retireLengths())
+				if len(inputs) == 0 {
+					mustEnvironment(t, retireKeys())
+				} else {
+					trCandidateFactRefusal(t, scope, body.BlockMeta.EventCount, errOperationReservationInput)
+				}
+				var deriveErr error
+				root, deriveErr = scope.DeriveCandidateRootV1(body, inputs)
+				return deriveErr
+			})
+		})
+	})
+	return root, err
+}
+
+func trCandidateTerminal(t *testing.T, s *Store, owner *OperationReservationOwner, selection CandidateRootParentV1, body CandidateRootBodyV1, inputs []TreeOutpointV1, observation *TreeObservationV1) {
+	t.Helper()
+	var selected error
+	viewErr := s.View(func(r *Reader) error {
+		root, err := trCandidateWithFacts(t, r, owner, selection, body, inputs)
+		selected = err
+		if root != ([32]byte{}) {
+			t.Fatalf("native candidate refusal returned root %x", root)
+		}
+		treeNativeIntegrity(t, err, operationUpdate, nil)
+		next := owner.WithCandidateRootV1(r, selection, body.Raw, func(*CandidateRootScopeV1) error {
+			t.Fatal("inactive Reader invoked callback")
+			return nil
+		})
+		treeNativeError(t, next, "get", "InvalidInput", 22, "Reader is not active", nil)
+		var engine *EngineError
+		if !errors.As(err, &engine) || !reflect.DeepEqual(engine.TreeObservation, observation) {
+			t.Fatalf("candidate native observation: %v", err)
+		}
+		return nil
+	})
+	if any(viewErr) != any(selected) {
+		t.Fatalf("View changed native candidate error: %v, want %v", viewErr, selected)
+	}
+	trCandidateLive(t, owner, 0)
+}
+
+func trCandidateEmptySource(t *testing.T) {
+	s, _, database := treeNativeStore(t)
+	owner := reservationOwner(t, specRMin)
+	raw := make([]byte, 149)
+	selection := CandidateRootParentV1{
+		DatabaseID: database, Generation: 1, Height: 6,
+		Parent: TreeEndpointV1{Kind: TreeEndpointAppliedV1, Height: 5, BlockHash: tdTxid(5), CumulativeChainwork: [40]byte{39: 37}},
+	}
+	mustEnvironment(t, s.View(func(r *Reader) error {
+		err := owner.WithCandidateRootV1(r, selection, raw, func(scope *CandidateRootScopeV1) error {
+			return scope.WithCandidateValidationV1(4245, func(func() error) error { return scope.QualifyCurrentV1() })
+		})
+		if !treeSameErrorV1(err, ErrCandidateSourceUnavailable) {
+			t.Fatalf("empty candidate source: %v", err)
+		}
+		_, present, err := r.ReadTreeAuthorityV1()
+		if present || err != nil {
+			t.Fatalf("authority after empty candidate source: %t/%v", present, err)
+		}
+		return nil
 	}))
 }
 
@@ -913,7 +1156,7 @@ func trCandidateUnfundedCurrent(t *testing.T) {
 				return scope.QualifyCurrentV1()
 			})
 		})
-		trCandidateRefusal(t, [32]byte{}, err)
+		trCandidateInvalid(t, err)
 		return trCandidateReuse(t, r, owner, selection, body, want)
 	}))
 }
@@ -992,6 +1235,7 @@ func trCandidateBodyFunding(t *testing.T) {
 					}
 					return err
 				}))
+				mustEnvironment(t, owner.WithReservation(specRMin-preheld, func() error { return nil }))
 				trCandidateLive(t, owner, preheld)
 			})
 			mustEnvironment(t, trCandidateReuse(t, r, owner, selection, body, want))
@@ -1022,7 +1266,7 @@ func trCandidateParentAdmission(t *testing.T, r *Reader, owner *OperationReserva
 				t.Fatal("invalid selection invoked callback")
 				return nil
 			})
-			trCandidateRefusal(t, [32]byte{}, err)
+			trCandidateInvalid(t, err)
 		})
 	}
 }
@@ -1098,6 +1342,11 @@ func trCandidateRefusal(t *testing.T, got [32]byte, err error) {
 	if got != ([32]byte{}) {
 		t.Fatalf("rejected native root %x", got)
 	}
+	trCandidateInvalid(t, err)
+}
+
+func trCandidateInvalid(t *testing.T, err error) {
+	t.Helper()
 	treeNativeError(t, err, "update", "InvalidInput", 22, "invalid tree delta", nil)
 }
 
@@ -1110,6 +1359,12 @@ func trCandidateCeiling(t *testing.T) {
 				err := scope.WithCandidateValidationV1(demand, func(retire func() error) error {
 					called = true
 					trCandidateLive(t, owner, demand)
+					nested := scope.WithCandidateValidationV1(4245, func(func() error) error {
+						t.Fatal("refused validation ran the callback")
+						return nil
+					})
+					wantReservationSentinel(t, "active validation", nested, errOperationReservationInput, "invalid storage operation reservation input")
+					mustEnvironment(t, scope.QualifyCurrentV1())
 					mustEnvironment(t, retire())
 					trCandidateLive(t, owner, 4245)
 					return nil
@@ -1118,6 +1373,7 @@ func trCandidateCeiling(t *testing.T) {
 					if called || !IsOperationReservationCapacity(err) {
 						t.Fatalf("native scope ceiling+1: %v/%v", called, err)
 					}
+					mustEnvironment(t, scope.WithCandidateValidationV1(4245, func(func() error) error { return scope.QualifyCurrentV1() }))
 				} else if !called || err != nil {
 					t.Fatalf("native scope equality: %v/%v", called, err)
 				}
@@ -1169,7 +1425,7 @@ func trCandidateExpiry(t *testing.T) {
 		_, err := escaped.CandidateCensusV1(body.Raw)
 		wantReservationSentinel(t, "expired census", err, errOperationReservationInput, "invalid storage operation reservation input")
 		trCandidateFactRefusal(t, escaped, 0xffffffff, errOperationReservationInput)
-		trCandidateRefusal(t, [32]byte{}, escaped.QualifyCurrentV1())
+		trCandidateInvalid(t, escaped.QualifyCurrentV1())
 		return trCandidateReuse(t, r, owner, selection, body, want)
 	}))
 	err := owner.WithCandidateRootV1(reader, selection, body.Raw, func(*CandidateRootScopeV1) error {
@@ -1273,6 +1529,7 @@ func trCandidateFactCharge(t *testing.T, scope *CandidateRootScopeV1, owner *Ope
 		if events == 0 {
 			return observed
 		}
+		trCandidateFactRefusal(t, scope, events, errOperationReservationInput)
 		mustEnvironment(t, retireLookup())
 		trCandidateLive(t, owner, held+40)
 		mustEnvironment(t, retireLengths())
@@ -1284,6 +1541,7 @@ func trCandidateFactCharge(t *testing.T, scope *CandidateRootScopeV1, owner *Ope
 	if !treeSameErrorV1(err, observed) {
 		t.Fatalf("facts at %d events: %v, want callback result", events, err)
 	}
+	mustEnvironment(t, scope.WithCandidateFactsV1(events, func(func() error, func() error, func() error) error { return nil }))
 	trCandidateLive(t, owner, held)
 }
 
@@ -1296,26 +1554,36 @@ func trCandidateLive(t *testing.T, owner *OperationReservationOwner, want uint64
 
 func trCandidateDerivationCapacity(t *testing.T) {
 	s, owner, selection, body, want := trCandidateSetup(t)
+	held := uint64(len(body.Raw)) + 4096
+	continuing := specRMin - held - 288_544
+	reservationFill(t, owner, continuing)
 	mustEnvironment(t, s.View(func(r *Reader) error {
 		t.Run("one_byte_short", func(t *testing.T) {
-			held := uint64(len(body.Raw)) + 4096
-			reservationFill(t, owner, specRMin-held-288_543)
 			mustEnvironment(t, owner.WithCandidateRootV1(r, selection, body.Raw, func(scope *CandidateRootScopeV1) error {
 				return scope.WithCandidateValidationV1(held, func(func() error) error {
 					mustEnvironment(t, scope.QualifyCurrentV1())
 					trCandidateCensus(t, scope, body.Raw)
-					root, err := scope.DeriveCandidateRootV1(body, nil)
-					if root != ([32]byte{}) || !treeSameErrorV1(err, errOperationReservationCapacity) {
-						t.Fatalf("derivation one byte short: root %x, error %v", root, err)
-					}
-					root, err = scope.DeriveCandidateRootV1(body, nil)
+					mustEnvironment(t, owner.WithReservation(1, func() error {
+						root, err := scope.DeriveCandidateRootV1(body, nil)
+						if root != ([32]byte{}) || !treeSameErrorV1(err, errOperationReservationCapacity) {
+							t.Fatalf("derivation one byte short: root %x, error %v", root, err)
+						}
+						return nil
+					}))
+					copied := *scope
+					root, err := copied.DeriveCandidateRootV1(body, nil)
 					trCandidateRefusal(t, root, err)
-					trCandidateLive(t, owner, specRMin-288_543)
+					trCandidateLive(t, owner, specRMin-288_544)
 					return nil
 				})
 			}))
 		})
-		return trCandidateReuse(t, r, owner, selection, body, want)
+		root, err := trCandidateWithFacts(t, r, owner, selection, body, nil)
+		if root != want || err != nil {
+			t.Fatalf("derivation at exact capacity after refusal: %x/%v, want %x", root, err, want)
+		}
+		trCandidateLive(t, owner, continuing)
+		return nil
 	}))
 }
 
@@ -1345,6 +1613,7 @@ func trCandidateUnwind(t *testing.T) {
 	const reserved = 25_000_000
 	for _, goexit := range []bool{true, false} {
 		s, owner, selection, _, _ := trCandidateSetup(t)
+		reservationFill(t, owner, specRMin-reserved)
 		done := make(chan unwindObservation, 1)
 		go func() {
 			var observed unwindObservation
@@ -1370,11 +1639,12 @@ func trCandidateUnwind(t *testing.T) {
 		if !result.entered || result.returned {
 			t.Fatalf("candidate unwind %t: callback entered %t, View returned %t", goexit, result.entered, result.returned)
 		}
-		if result.liveBefore != reserved {
-			t.Fatalf("candidate unwind %t: live before %d, want %d", goexit, result.liveBefore, reserved)
+		if result.liveBefore != specRMin {
+			t.Fatalf("candidate unwind %t: live before %d, want %d", goexit, result.liveBefore, specRMin)
 		}
+		mustEnvironment(t, owner.WithReservation(reserved, func() error { return nil }))
 		liveAfter := reservationLive(owner)
-		if (goexit && result.recovered != nil) || (!goexit && result.recovered != "candidate callback") || liveAfter != 0 {
+		if (goexit && result.recovered != nil) || (!goexit && result.recovered != "candidate callback") || liveAfter != specRMin-reserved {
 			t.Fatalf("candidate unwind %t: recovered %v, live after %d", goexit, result.recovered, liveAfter)
 		}
 	}
@@ -1531,26 +1801,7 @@ func trBoundV1(t *testing.T) {
 }
 
 func trCapacityV1(t *testing.T, s *Store, o *OperationReservationOwner) {
-	for _, extra := range []uint64{0, 1} {
-		mustEnvironment(t, o.WithOperation(TreeOperation, func(account *OperationAccount) error {
-			return s.View(func(reader *Reader) error {
-				request, _, _ := trRequestV1(t, 0)
-				return account.WithReservation(402653184-288544+extra, func() error {
-					if extra == 1 {
-						request.Primitive.Source = trCountingSourceV1(request.Primitive.Source, t)
-					}
-					root, err := reader.DeriveTreeRootV1(account, request)
-					if extra == 0 {
-						mustEnvironment(t, err)
-					}
-					if extra == 1 && (!sameError(err, errOperationReservationCapacity) || root != ([32]byte{}) || !reader.usable()) {
-						t.Fatalf("D capacity-before-source %x/%v", root, err)
-					}
-					return nil
-				})
-			})
-		}))
-	}
+	trCapacityRetryV1(t, s, o)
 	mustEnvironment(t, o.WithOperation(LaneOperation, func(account *OperationAccount) error {
 		return s.View(func(reader *Reader) error {
 			request, _, _ := trRequestV1(t, 0)
@@ -1577,6 +1828,36 @@ func trCapacityV1(t *testing.T, s *Store, o *OperationReservationOwner) {
 			return nil
 		}))
 	}
+}
+
+func trCapacityRetryV1(t *testing.T, s *Store, owner *OperationReservationOwner) {
+	t.Helper()
+	const competing = 402653184 - 288544
+	mustEnvironment(t, owner.WithOperation(TreeOperation, func(account *OperationAccount) error {
+		return s.View(func(r *Reader) error {
+			request, _, frame := trRequestV1(t, 0)
+			calls := 0
+			source := request.Primitive.Source
+			request.Primitive.Source = tsSource(func(pos TreePositionV1, reader *Reader, sink *TreeDeltaSinkV1) error {
+				calls++
+				return source.TreeDeltaV1(pos, reader, sink)
+			})
+			return account.WithReservation(competing, func() error {
+				mustEnvironment(t, account.WithReservation(1, func() error {
+					root, err := r.DeriveTreeRootV1(account, request)
+					if !sameError(err, errOperationReservationCapacity) || root != ([32]byte{}) || !r.usable() || calls != 0 {
+						t.Fatalf("D capacity-before-source %x/%v, source calls %d", root, err, calls)
+					}
+					return nil
+				}))
+				root, err := r.DeriveTreeRootV1(account, request)
+				if want := trWantRootV1(t, frame, 0); root != want || err != nil || calls != 1 {
+					t.Fatalf("root at exact funding after refusal %x/%v, want %x, source calls %d", root, err, want, calls)
+				}
+				return nil
+			})
+		})
+	}))
 }
 
 func TestTreeRootReadGenesisV1(t *testing.T) {

@@ -12,6 +12,7 @@ import (
 )
 
 func TestCandidateRootFixtureOrder(t *testing.T) {
+	t.Run("trailing_bytes", candidateTrailingBytesBeforeReads)
 	t.Run("transaction_before_binding", func(t *testing.T) {
 		s := newCandidateScene(t, 5)
 		in, next, want := candidateSpendOrderInputs(t, s)
@@ -33,6 +34,24 @@ func TestCandidateRootFixtureOrder(t *testing.T) {
 		candidateBindingIO(t, w, after, 5)
 	})
 	t.Run("coinbase_placement", candidatePlacementBeforeReads)
+}
+
+func candidateTrailingBytesBeforeReads(t *testing.T) {
+	s := newCandidateScene(t, 5)
+	next, want := s.body(t, 0, 1)
+	in := next
+	in.Raw = append(bytes.Clone(next.Raw), 0)
+	candidateFixtureRetry(t, s.world, next, want, func(r *mdbx.Reader) {
+		var cursor mdbx.CanonicalTipStepFixtureEvidence
+		var cursorErr error
+		reads, readErr := mdbx.FixturePairReadObservation(s.world.s, nil, func() {
+			cursor, cursorErr = mdbx.FixtureCanonicalTipStep(s.world.s, 1, nil, nil, false, func() {
+				candidateTxError(t, r, s.world.owner, in, "BLOCK_ERR_PARSE", "trailing bytes after tx list")
+			})
+		})
+		logicalMDBXAssert(t, readErr == nil && reads == (mdbx.PairReadObservation{}), "trailing bytes reached native point reads or writes: %+v/%v", reads, readErr)
+		logicalMDBXAssert(t, cursorErr == nil && cursor == (mdbx.CanonicalTipStepFixtureEvidence{}), "trailing bytes reached the canonical tip cursor: %+v/%v", cursor, cursorErr)
+	})
 }
 
 func candidateBeforeBinding(t *testing.T, w *btWorld, in, next CandidateRootInput, want [32]byte, code ErrorCode, diagnostic string, metadataGets uint64) {
@@ -324,6 +343,8 @@ func candidateDamageBinding(t *testing.T, w *btWorld, name string) (uint8, []byt
 		}
 		if name == "wrong_database" {
 			binding.DatabaseID[0] = 8
+		} else if name == "wrong_work" {
+			binding.Endpoint.CumulativeChainwork[39] ^= 1
 		} else {
 			binding.Endpoint.BlockHash[0] ^= 1
 		}
@@ -375,8 +396,8 @@ func candidateObserveBinding(t *testing.T, w *btWorld, in CandidateRootInput, ra
 func TestCandidateRootFixtureParent(t *testing.T) {
 	t.Run("spent_after_advance", candidateAfterAdvance)
 	t.Run("lag_named", candidateLagNamed)
-	t.Run("work_only", candidateWorkDrift)
-	t.Run("stale_reader_reuse", candidateWorkDrift)
+	t.Run("work_only", func(t *testing.T) { candidateStaleParent(t, true) })
+	t.Run("stale_reader_reuse", func(t *testing.T) { candidateStaleParent(t, false) })
 	t.Run("different_generation_missing_tip", func(t *testing.T) { candidateDifferentGeneration(t, "missing_tip", 1) })
 	t.Run("different_generation_malformed_tip", func(t *testing.T) { candidateDifferentGeneration(t, "malformed_tip", 1) })
 	t.Run("different_generation_cursor_eio", func(t *testing.T) { candidateDifferentGeneration(t, "cursor_eio", 2) })
@@ -392,7 +413,7 @@ func TestCandidateRootFixtureParent(t *testing.T) {
 	t.Run("qualified_tip_binding_mismatch", func(t *testing.T) {
 		s := newCandidateScene(t, 5)
 		in, _ := s.body(t, 1, 1)
-		rank, key := candidateDamageBinding(t, s.world, "wrong_endpoint")
+		rank, key := candidateDamageBinding(t, s.world, "wrong_work")
 		candidateObserveBinding(t, s.world, in, rank, key, 3)
 	})
 	t.Run("wrong_reader_db", candidateWrongDatabase)
@@ -433,11 +454,17 @@ func candidateRootStale(t *testing.T, r *mdbx.Reader, w *btWorld, in CandidateRo
 	return err
 }
 
-func candidateWorkDrift(t *testing.T) {
+func candidateStaleParent(t *testing.T, workOnly bool) {
 	s := newCandidateScene(t, 5)
 	in, want := s.body(t, 1, 1)
 	old := in
-	old.Selection.Parent.CumulativeChainwork[39] = 98
+	if workOnly {
+		old.Selection.Parent.CumulativeChainwork[39] = 98
+	} else {
+		old.Selection.Parent.BlockHash[0] ^= 1
+		old.Raw = bytes.Clone(in.Raw)
+		copy(old.Raw[4:36], old.Selection.Parent.BlockHash[:])
+	}
 	evidence, err := mdbx.FixtureSelectedDamage(s.world.s, s.world.owner, mdbx.SelectedDamageGetEIO, 1, btUTXOKey(1, s.other), func() {
 		candidateView(t, s.world, func(r *mdbx.Reader) {
 			candidateRootStale(t, r, s.world, old)
@@ -447,7 +474,7 @@ func candidateWorkDrift(t *testing.T) {
 		})
 	})
 	candidateUnreached(t, evidence, err)
-	logicalMDBXAssert(t, evidence.OldGets[1] == 5 && mdbx.FixtureReservationLive(s.world.owner) == 0, "stale work entered parent reads: %+v", evidence)
+	logicalMDBXAssert(t, evidence.OldGets[1] == 5 && mdbx.FixtureReservationLive(s.world.owner) == 0, "stale parent entered UTXO reads: %+v", evidence)
 }
 
 func candidateAfterAdvance(t *testing.T) {
@@ -527,6 +554,7 @@ func candidateSeedTip(t *testing.T, w *btWorld, parent mdbx.TreeEndpointV1, gene
 func candidateCheckMatchingTip(t *testing.T, w *btWorld, in CandidateRootInput, mode string, scenario uint8) {
 	t.Helper()
 	var selected, outer error
+	wantGets := uint64(1)
 	run := func() {
 		outer = w.s.View(func(r *mdbx.Reader) error {
 			root, err := DeriveCandidateUTXORootV1(r, w.owner, in)
@@ -536,6 +564,7 @@ func candidateCheckMatchingTip(t *testing.T, w *btWorld, in CandidateRootInput, 
 			case "cursor_eio":
 				candidateEIO(t, err, "prefix-page")
 			case "missing_tip":
+				wantGets = 2
 				candidateEngine(t, err, "prefix-page", "Integrity", -30793, "canonical tip absent")
 			case "malformed_tip":
 				candidateEngine(t, err, "prefix-page", "Integrity", -30793, "stored value width outside SchemaV2 bound")
@@ -555,7 +584,7 @@ func candidateCheckMatchingTip(t *testing.T, w *btWorld, in CandidateRootInput, 
 	if mode == "cursor_eio" {
 		logicalMDBXAssert(t, counts.Queries == 1 && counts.Faults == 1 && counts.Gets == 1, "canonical tip cursor fault: %+v", counts)
 	}
-	logicalMDBXAssert(t, readErr == nil && reads.Gets == 1 && reads.Writes == 0, "canonical tip failure native reads: %+v/%v", reads, readErr)
+	logicalMDBXAssert(t, readErr == nil && reads.Gets == wantGets && reads.Writes == 0, "canonical tip failure native reads: %+v/%v, want %d GETs", reads, readErr, wantGets)
 }
 
 func candidateAuthorityIO(t *testing.T) {
@@ -772,18 +801,20 @@ func candidateDLive(t *testing.T) {
 			s := newCandidateScene(t, 5)
 			in, want := s.body(t, tc.spends, 1)
 			expected := candidateContinuing + uint64(len(in.Raw)) + 4096 + tc.keyBytes + 288440 + 104*tc.events
-			gets, live := uint64(0), uint64(0)
+			var gets uint64
 			counts, err := mdbx.FixturePairReadObservation(s.world.s, func(site uint32) {
 				if site == 1 {
 					gets++
 					if gets == tc.get {
-						live = mdbx.FixtureReservationLive(s.world.owner)
+						if live := mdbx.FixtureReservationLive(s.world.owner); live != expected {
+							t.Errorf("D live at get %d: %d want %d", tc.get, live, expected)
+						}
 					}
 				}
 			}, func() {
 				candidateContinuingView(t, s.world, func(r *mdbx.Reader) { candidateRootOK(t, r, s.world.owner, in, want) })
 			})
-			logicalMDBXAssert(t, err == nil && live == expected && counts.Gets >= tc.get && counts.Writes == 0, "D live at get %d: %d want %d, counts %+v/%v", tc.get, live, expected, counts, err)
+			logicalMDBXAssert(t, err == nil && counts.Gets >= tc.get && counts.Writes == 0, "D native reads: %+v/%v", counts, err)
 			if tc.spends == 0 {
 				candidatePhaseReferences(t, s.world, in, want)
 			}

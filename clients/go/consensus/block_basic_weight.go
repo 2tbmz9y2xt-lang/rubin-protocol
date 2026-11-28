@@ -225,6 +225,21 @@ func txWeightAndStats(tx *Tx) (uint64, uint64, uint64, error) {
 	})
 }
 
+func txWeightAndStatsForManifest(tx *Tx, registry *SuiteRegistry) (uint64, uint64, uint64, error) {
+	if registry == nil {
+		return txWeightAndStats(tx)
+	}
+	return txWeightComponents(tx, func(w WitnessItem) (uint64, error) {
+		if w.SuiteID == SUITE_ID_SIMPLICITY_ENVELOPE {
+			return SIMPLICITY_BASE_VERIFY_COST, nil
+		}
+		if entry, ok := registry.Lookup(w.SuiteID); ok && registryWitnessLengths(entry, len(w.Pubkey), len(w.Signature)) {
+			return entry.VerifyCost, nil
+		}
+		return VERIFY_COST_UNKNOWN_SUITE, nil
+	})
+}
+
 func compactSizeLen(n uint64) uint64 {
 	switch {
 	case n < 0xfd:

@@ -5,6 +5,8 @@ package consensus
 import (
 	"math"
 	"reflect"
+	"slices"
+	"strings"
 
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx"
 )
@@ -138,16 +140,20 @@ func (in *CandidateRootInput) registriesV1() bool {
 }
 
 func candidateSuiteRegistryV1(registry *SuiteRegistry) bool {
-	if !registry.IsRegistered(SUITE_ID_ML_DSA_87) {
+	genesis, _ := registry.Lookup(SUITE_ID_ML_DSA_87)
+	if genesis != (SuiteParams{
+		SuiteID: SUITE_ID_ML_DSA_87, PubkeyLen: ML_DSA_87_PUBKEY_BYTES,
+		SigLen: ML_DSA_87_SIG_BYTES, VerifyCost: VERIFY_COST_ML_DSA_87, AlgName: "ML-DSA-87",
+	}) {
 		return false
 	}
 	for id, params := range registry.suites {
-		reserved := id == SUITE_ID_SENTINEL || id == 0xff || IsStructuralWitnessCarrierSuiteID(id)
-		want := SuiteParams{
-			SuiteID: id, PubkeyLen: ML_DSA_87_PUBKEY_BYTES, SigLen: ML_DSA_87_SIG_BYTES,
-			VerifyCost: VERIFY_COST_ML_DSA_87, AlgName: "ML-DSA-87",
+		valid := [...]bool{
+			id == params.SuiteID, id != SUITE_ID_SENTINEL, id != 0xff, !IsStructuralWitnessCarrierSuiteID(id),
+			params.PubkeyLen > 0, int64(params.PubkeyLen) <= math.MaxUint32, params.SigLen > 0, int64(params.SigLen) <= math.MaxUint32,
+			params.VerifyCost > 0, params.VerifyCost <= math.MaxUint32, strings.TrimSpace(params.AlgName) != "",
 		}
-		if reserved || params != want {
+		if slices.Contains(valid[:], false) {
 			return false
 		}
 	}
@@ -186,7 +192,7 @@ func (in *CandidateRootInput) fundAndDeriveV1(reader *mdbx.Reader, scope *mdbx.C
 
 func (in *CandidateRootInput) deriveFundedV1(reader *mdbx.Reader, scope *mdbx.CandidateRootScopeV1, retire func() error) (initial148RootReadOutcomeV1, error) {
 	p := in.Selection
-	if err := validateCandidateBlockSteps(in.Raw, p.Parent.BlockHash, in.ExpectedTarget, in.ParentTimestamps); err != nil {
+	if err := validateCandidateBlockSteps(in.Raw, p.Parent.BlockHash, in.ExpectedTarget, in.ParentTimestamps, in.Registry); err != nil {
 		return initial148RootReadOutcomeV1{}, err
 	}
 	frame, err := initial148ConnectFrameV1(in.connectContextV1())

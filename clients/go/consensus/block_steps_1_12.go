@@ -120,16 +120,16 @@ func blockStepsFirstPass(raw []byte) (blockStepsPass, error) {
 	if err != nil {
 		return blockStepsPass{}, err
 	}
-	return blockStepsTransactions(raw, header, off, count)
+	return blockStepsTransactions(raw, header, off, count, nil)
 }
 
 // blockStepsTransactions is the shared after-frame pass: every entry supplies its own parsed frame and count.
-func blockStepsTransactions(raw []byte, header BlockHeader, off int, count uint64) (blockStepsPass, error) {
+func blockStepsTransactions(raw []byte, header BlockHeader, off int, count uint64, registry *SuiteRegistry) (blockStepsPass, error) {
 	p := blockStepsPass{header: header, start: off, count: count}
 	txids := storedCommitmentFrontier{leafTag: 0x00, nodeTag: 0x01}
 	wtxids := storedCommitmentFrontier{leafTag: 0x02, nodeTag: 0x03}
 	for i := uint64(0); i < count; i++ {
-		tx, txid, wtxid, _, err := parseBlockTx(raw, &off)
+		tx, txid, wtxid, _, err := parseBlockTxWithRegistry(raw, &off, registry)
 		if err != nil {
 			return blockStepsPass{}, err
 		}
@@ -138,7 +138,7 @@ func blockStepsTransactions(raw []byte, header BlockHeader, off int, count uint6
 		}
 		txids.add(txid)
 		wtxids.add(wtxid)
-		p.account(tx)
+		p.account(tx, registry)
 	}
 	if off != len(raw) {
 		return blockStepsPass{}, txerr(BLOCK_ERR_PARSE, "trailing bytes after tx list")
@@ -148,14 +148,14 @@ func blockStepsTransactions(raw []byte, header BlockHeader, off int, count uint6
 }
 
 // account adds one transaction's weight, DA and anchor bytes, deferring the first computation error to step 8.
-func (p *blockStepsPass) account(tx *Tx) {
+func (p *blockStepsPass) account(tx *Tx, registry *SuiteRegistry) {
 	if tx.TxKind != 0x00 {
 		p.daRecords++
 	}
 	if p.statErr != nil {
 		return
 	}
-	weight, da, anchor, err := txWeightAndStats(tx)
+	weight, da, anchor, err := txWeightAndStatsForManifest(tx, registry)
 	if err == nil {
 		p.stats.sumWeight, err = addBlockResourceStat(p.stats.sumWeight, weight, "sum_weight overflow")
 	}

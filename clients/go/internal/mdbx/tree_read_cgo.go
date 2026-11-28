@@ -49,6 +49,9 @@ type candidateRootScopeStateV1 struct {
 	facts      atomic.Pointer[candidateFactHoldV1]
 	counts     atomic.Uint64
 	status     atomic.Uint32
+	attempted  atomic.Bool
+
+	validationBusy, factsBusy atomic.Bool
 }
 
 type candidateFactHoldV1 struct {
@@ -61,7 +64,6 @@ const (
 	candidateUnqualifiedV1 uint32 = iota
 	candidateQualifyingV1
 	candidateCurrentV1
-	candidateDerivingV1
 )
 
 // WithCandidateRootV1 borrows one immutable body for the selected parent and closes the account on exit.
@@ -94,6 +96,20 @@ func (s *CandidateRootScopeV1) openV1() bool {
 	return s != nil && s.state != nil && s.state.account.openV1() && s.state.reader.usable()
 }
 
+// withPhaseHoldV1 claims a phase before charging and frees the slot after releasing the hold.
+func (s *candidateRootScopeStateV1) withPhaseHoldV1(busy *atomic.Bool, initial uint64, use func(*operationHold) error) error {
+	if !busy.CompareAndSwap(false, true) {
+		return errOperationReservationInput
+	}
+	defer busy.Store(false)
+	return s.account.withHold(func(h *operationHold) error {
+		if err := h.grow(initial); err != nil {
+			return err
+		}
+		return use(h)
+	})
+}
+
 // WithCandidateValidationV1 funds validation and lends its once-only retirement function.
 func (s *CandidateRootScopeV1) WithCandidateValidationV1(initial uint64, use func(retire func() error) error) error {
 	if !s.openV1() || s.state.rawBytes > 68_000_157 || use == nil {
@@ -104,13 +120,8 @@ func (s *CandidateRootScopeV1) WithCandidateValidationV1(initial uint64, use fun
 	if initial < retained {
 		return errOperationReservationInput
 	}
-	return state.account.withHold(func(h *operationHold) error {
-		if err := h.grow(initial); err != nil {
-			return err
-		}
-		if !state.validation.CompareAndSwap(nil, h) {
-			return errOperationReservationInput
-		}
+	return state.withPhaseHoldV1(&state.validationBusy, initial, func(h *operationHold) error {
+		state.validation.Store(h)
 		defer state.validation.Store(nil)
 		return use(h.reductionV1(initial - retained))
 	})
@@ -148,14 +159,9 @@ func (s *CandidateRootScopeV1) WithCandidateFactsV1(events uint32, use func(reti
 	if counts == 0 || counts&math.MaxUint32 != e {
 		return errOperationReservationInput
 	}
-	return state.account.withHold(func(h *operationHold) error {
-		if err := h.grow(135192 + 48*e); err != nil {
-			return err
-		}
+	return state.withPhaseHoldV1(&state.factsBusy, 135192+48*e, func(h *operationHold) error {
 		facts := &candidateFactHoldV1{operationHold: h, keys: 36 * e}
-		if !state.facts.CompareAndSwap(nil, facts) {
-			return errOperationReservationInput
-		}
+		state.facts.Store(facts)
 		defer state.facts.Store(nil)
 		release := h.reductionV1(facts.keys)
 		return use(h.reductionV1(135192+8*e), h.reductionV1(4*e), func() error {
@@ -237,14 +243,14 @@ func (r *Reader) candidateActiveGenerationV1() (uint64, error) {
 	return authority.Authority.ActiveGenerationID, nil
 }
 
-// candidateTipV1 captures the physical tip and its work under the Reader lock.
+// candidateTipV1 captures the selected endpoint under the Reader lock.
 func (r *Reader) candidateTipV1(generation uint64) (TreeEndpointV1, error) {
 	row, err := canonicalTipEndpoint(r.txn, r.dbis[2], generation, operationPrefixPage)
 	if err != nil {
 		return TreeEndpointV1{}, err
 	}
 	if row.key == nil {
-		return TreeEndpointV1{}, integrityError(operationPrefixPage, "canonical tip absent", nil)
+		return r.candidateEmptyTipV1(generation)
 	}
 	point, err := canonicalTipPoint(row)
 	if err != nil {
@@ -257,9 +263,28 @@ func (r *Reader) candidateTipV1(generation uint64) (TreeEndpointV1, error) {
 	return TreeEndpointV1{Kind: TreeEndpointAppliedV1, Height: point.Height, BlockHash: point.BlockHash, CumulativeChainwork: [40]byte(image.value[64:104])}, nil
 }
 
-// DeriveCandidateRootV1 returns the new digest and consumes the scope's one attempt.
+// candidateEmptyTipV1 verifies PRE_GENESIS when the selected index is empty.
+func (r *Reader) candidateEmptyTipV1(generation uint64) (TreeEndpointV1, error) {
+	key := treeRoleMetaKeyV1(0x11, generation)
+	value, present, err := treeNativeGet(r.txn, r.dbis[0], key[:], operationGet)
+	if err != nil {
+		return TreeEndpointV1{}, err
+	}
+	if present {
+		binding, err := DecodeRootBindingV1(value)
+		if err != nil || binding.DatabaseID != r.databaseID {
+			return TreeEndpointV1{}, treeIntegrity(operationGet, err)
+		}
+		if binding.Endpoint.Kind == TreeEndpointPreGenesisV1 {
+			return binding.Endpoint, nil
+		}
+	}
+	return TreeEndpointV1{}, integrityError(operationPrefixPage, "canonical tip absent", nil)
+}
+
+// DeriveCandidateRootV1 consumes the live scope's one attempt and derives only after qualification.
 func (s *CandidateRootScopeV1) DeriveCandidateRootV1(body CandidateRootBodyV1, inputs []TreeOutpointV1) ([32]byte, error) {
-	if !s.openV1() || !s.state.status.CompareAndSwap(candidateCurrentV1, candidateDerivingV1) {
+	if !s.claimDerivationV1() {
 		return [32]byte{}, treeDeltaInvalidV1()
 	}
 	state := s.state
@@ -289,6 +314,10 @@ func (s *CandidateRootScopeV1) DeriveCandidateRootV1(body CandidateRootBodyV1, i
 		return [32]byte{}, err
 	}
 	return root, nil
+}
+
+func (s *CandidateRootScopeV1) claimDerivationV1() bool {
+	return s.openV1() && !s.state.attempted.Swap(true) && s.state.status.Load() == candidateCurrentV1
 }
 
 func (s *candidateRootScopeStateV1) retainsV1(keys uint64, derive bool) bool {
