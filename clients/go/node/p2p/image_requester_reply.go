@@ -42,7 +42,7 @@ func (a *ImageAttribution) ValidFor(supplied *ImageRound, sourceID string, ancho
 		return false
 	}
 	round := *supplied
-	if round.imageRoundUsage == nil || !round.probe {
+	if !round.probe {
 		return false
 	}
 	req := round.service.imageRequester
@@ -58,7 +58,7 @@ func (a *ImageAttribution) ValidFor(supplied *ImageRound, sourceID string, ancho
 // matchesImageAttributionLocked checks the exact captured scope of a generation.
 func (r *ImageRound) matchesImageAttributionLocked(g *imageGeneration, sourceID string, anchor ImageAnchor, bodyHash [32]byte) bool {
 	session := r.sources[sourceID]
-	if r.closed || r.anchor != anchor || session == nil || session.transport == nil {
+	if r.imageRoundUsage == nil || r.closed || r.anchor != anchor || session == nil || session.transport == nil {
 		return false
 	}
 	key := imageQualificationKey{session: session, bodyHash: bodyHash}
