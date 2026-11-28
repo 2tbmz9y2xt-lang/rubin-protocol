@@ -2063,11 +2063,12 @@ func checkReplyStagedUnwind(t *testing.T, name string) {
 	prior := f.positiveEmpty(r, 0, 1, 1, h)
 	f.requireToken(prior, r, 0, h, true)
 	q := imageReplyQuery(replyEmptyAnchor, 2, 2, replyLimit)
+	var want imageOutcome
 	if name == "StagedHolderRefusalPanic" {
-		held := q
-		f.sendQuery(r, t.Context(), 0, held, h)
-		f.deliver(0, replyChunk, replyChunkBytes(held, nil, nil, nil, nil))
+		f.sendQuery(r, t.Context(), 0, q, h)
+		f.deliver(0, replyChunk, replyChunkBytes(q, nil, nil, nil, nil))
 		q.RequestID, q.StartKey[0] = 3, 3
+		want.end = errImageHolderLimit
 	}
 	goexit := name == "StagedGoexit"
 	send := f.parkReplySend(r, t.Context(), 0, q, h, unwindReplyWrite(goexit))
@@ -2078,13 +2079,14 @@ func checkReplyStagedUnwind(t *testing.T, name string) {
 		cmd, frame = replyNegative, imageReplyQBytes(q)
 	case "StagedRejectionPanic":
 		frame = frame[:120]
+		want.result.Diagnostic = "image_encoding"
 	}
 	f.deliver(0, cmd, frame)
 	f.requireEmpty(r, q.StartKey[0], context.Canceled)
 	if cmd == replyNegative {
 		f.requireToken(prior, r, 0, h, false)
 	}
-	requireReplyStagedShape(f, r, q, name, cmd)
+	requireReplyOutcome(f, r, q, want, cmd, true)
 	send.release()
 	requireImageUnwindReport(t, send.done, goexit)
 	requireEqual(t, prior.ValidFor(r, f.ids[0], replyEmptyAnchor, h), cmd != replyNegative, "earlier generation after write unwind")
@@ -2096,32 +2098,25 @@ func checkReplyStagedUnwind(t *testing.T, name string) {
 	f.requireToken(f.positiveEmpty(r, 0, q.RequestID+1, 4, h), r, 0, h, true)
 }
 
-func requireReplyStagedShape(f *imageReplyFixture, r *ImageRound, q consensus.UTXOImageQuery, name, command string) *ImageAttribution {
+func requireReplyOutcome(f *imageReplyFixture, r *ImageRound, q consensus.UTXOImageQuery, want imageOutcome, command string, token bool) *imageOutcome {
 	t := f.t
 	t.Helper()
 	req := f.lockRequester()
 	defer req.mu.Unlock()
 	queue := r.outcomes[q.StartKey]
-	requireEqual(t, len(queue), 1, "compared outcome before writer returns")
+	requireEqual(t, len(queue), 1, "compared outcomes for original start")
 	o := queue[0]
-	requireEqual(t, o.result.Query, q, "staged query")
-	require(t, !o.ready, "staged result published before writer returns")
-	var end error
-	diagnostic := ""
-	if name == "StagedHolderRefusalPanic" {
-		end = errImageHolderLimit
-	}
-	if name == "StagedRejectionPanic" {
-		diagnostic = "image_encoding"
-	}
-	requireEqual(t, o.end, end, "staged local error")
-	requireEqual(t, o.result.Diagnostic, diagnostic, "staged diagnostic")
-	if end != nil || diagnostic != "" || command == replyNegative {
+	requireEqual(t, o.result.Query, q, "compared query")
+	requireEqual(t, o.ready, want.ready, "compared result ready")
+	requireEqual(t, o.end, want.end, "compared local error")
+	requireEqual(t, o.result.Diagnostic, want.result.Diagnostic, "compared diagnostic")
+	if want.end != nil || want.result.Diagnostic != "" || command == replyNegative {
 		requireReplyNoRange(t, o.result)
 	} else {
-		requireReplyRange(t, o.result, consensus.UTXOImageRange{Terminal: true}, true)
+		requireReplyRange(t, o.result, consensus.UTXOImageRange{Terminal: true}, token)
+		require(t, req.held[o] == r.imageRoundUsage, "verified range missing from its charged owner")
 	}
-	return o.result.Attribution
+	return o
 }
 
 func checkReplyAfterUnwind(t *testing.T, name string) {
@@ -2169,16 +2164,20 @@ func testImageReplyBody(t *testing.T) {
 func checkReplyBodyClock(t *testing.T, name string) {
 	leaf, h := replyLeaf(0x40, 0, []byte{0x43, 0x45}), [32]byte{0xa3}
 	anchor := replyAnchor(leaf)
-	f, r := newReplyRound(t, 1, anchor, imageReplyLimits(), true)
-	base := f.clock.add(0)
+	f := newImageReplyFixture(t, true, 1)
+	base, limits := f.clock.add(0), imageReplyLimits()
+	bodyLifetime := cmp.Or(map[string]time.Duration{"AtBodyRD": 120 * time.Second, "AfterBodyRD": 30 * time.Second}[name], limits.RoundLifetime)
+	r, err := f.s.BeginImageProbeRound(t.Context(), ImageProbeRoundConfig{
+		Anchor: anchor, SourceIDs: f.ids, Limits: limits, BodyAdmissionTime: base, BodyRD: base.Add(bodyLifetime),
+	})
+	must(t, err, "begin body probe round")
+	when := 4 * time.Second
 	if name != "BeyondProbeD" {
 		f.clock.set(base.Add(5 * time.Second))
+		when = 12 * time.Second
 	}
 	q := f.sendQuery(r, t.Context(), 0, imageReplyQuery(anchor, 1, 1, replyLimit), h)
-	when := 12 * time.Second
 	switch name {
-	case "BeyondProbeD":
-		when = 4 * time.Second
 	case "LateProbe":
 		f.clock.onReadFrom(".(*imageReplyWork).finishProof", func(time.Time) time.Time { return base.Add(16 * time.Second) })
 	case "SeparateProbeDeadlines":
@@ -2199,11 +2198,11 @@ func checkReplyBodyClock(t *testing.T, name string) {
 	got := f.requireReceive(r, q, "", nil)
 	requireReplyRange(t, got, consensus.UTXOImageRange{Entries: []consensus.UTXOImageEntry{replyEntry(0x40, 0, []byte{0x43, 0x45})}, Terminal: true}, true)
 	require(t, got.Attribution.ValidFor(r, f.ids[0], anchor, h), "timely body qualification missing")
-	for _, at := range []time.Duration{10*time.Second + 1, 15 * time.Second, 16 * time.Second, 100 * time.Second, 100*time.Second + 1} {
+	for _, at := range []time.Duration{10*time.Second + 1, 15 * time.Second, 16 * time.Second, bodyLifetime, bodyLifetime + 1} {
 		if at >= when {
 			f.clock.set(base.Add(at))
-			requireEqual(t, got.Attribution.ValidFor(r, f.ids[0], anchor, h), at <= 100*time.Second, "body token at "+at.String())
-			if at == 100*time.Second {
+			requireEqual(t, got.Attribution.ValidFor(r, f.ids[0], anchor, h), at <= bodyLifetime, "body token at "+at.String())
+			if at == bodyLifetime {
 				next := imageReplyQuery(anchor, q.RequestID+1, 3, replyLimit)
 				requireQueryResult(t, f.tryReplyAdmission(r, 0, next, h), consensus.UTXOImageQuery{}, errImageRoundDeadline, "original body cutoff on next probe")
 			}
@@ -2462,8 +2461,8 @@ func checkReplySharedPending(t *testing.T) {
 		f.deliver(0, replyChunk, replyChunkBytes(q, nil, nil, nil, nil))
 		f.requireEmpty(r, q.StartKey[0], context.Canceled)
 	}
-	one := requireReplyStagedShape(f, r, a, "", replyChunk)
-	two := requireReplyStagedShape(f, r, b, "", replyChunk)
+	one := requireReplyOutcome(f, r, a, imageOutcome{}, replyChunk, true).result.Attribution
+	two := requireReplyOutcome(f, r, b, imageOutcome{}, replyChunk, true).result.Attribution
 	require(t, one.generation == two.generation, "staged probes use different generations")
 	first.release()
 	requireImageUnwindReport(t, first.done, false)
@@ -2659,7 +2658,18 @@ func checkReplyJoinedFrame(t *testing.T, name string) {
 		"AlreadyAuthorized": "checked-frame", "FrameBacking": "checked-frame", "DecodeBacking": "decode",
 		"VerifyBacking": "verify", "CompareBacking": "verify-return", "NoNextRead": "verify-return",
 	}[name]
-	entered, release := holdReplyJoinPhase(f, r, phase, len(payload))
+	clockOwner, want := ".(*imageReplyWork).finishProof", [2]uint64{258, 641}
+	if phase == "decode" {
+		clockOwner, want = ".(*imageReplyWork).classify", [2]uint64{129, 0}
+	}
+	checkBacking := func() {
+		for i, units := range [2]imageUnitVector{*r.perPeer[p.current.imageSession], r.global} {
+			if got := [2]uint64{units[unitCopyHoldingBytes], units[unitProofHoldingBytes]}; got != want {
+				t.Errorf("%s backing at %s = %v, want %v", [2]string{"session", "round"}[i], phase, got, want)
+			}
+		}
+	}
+	entered, release := holdReplyJoinPhase(f, phase, clockOwner, len(payload), checkBacking)
 	defer release()
 	f.sendFrame(0, replyChunk, payload, false)
 	requireChannelClosed(t, entered, "authorized frame at "+phase)
@@ -2672,15 +2682,10 @@ func checkReplyJoinedFrame(t *testing.T, name string) {
 		requireChannelClosed(t, p.conn.closed, "Close reached connection teardown while frame still held")
 		requireStillBlocked(t, joined, "Close joins original frame owner")
 	}
-	if replyCallTracing && (phase == "verify" || phase == "verify-return" || phase == "decode") {
+	if replyCallTracing && phase != "checked-frame" {
 		req := f.lockRequester()
-		copyBytes, proofBytes := r.global[unitCopyHoldingBytes], r.global[unitProofHoldingBytes]
+		checkBacking()
 		req.mu.Unlock()
-		expected := [2]uint64{258, 641}
-		if phase == "decode" {
-			expected = [2]uint64{129, 0}
-		}
-		requireEqual(t, [2]uint64{copyBytes, proofBytes}, expected, "retained backing at actual call")
 	}
 	if name == "NoNextRead" {
 		checkReplyNextRead(t, p, release)
@@ -2689,40 +2694,18 @@ func checkReplyJoinedFrame(t *testing.T, name string) {
 	}
 	requireChannelClosed(t, p.done, "authorized worker before releasing Start")
 	f.requireEmpty(r, 1, errServiceClosed)
-	if finishStart == nil {
-		requireReturned(t, joined, "Close after real frame owner left")
-		return
+	if finishStart != nil {
+		requireReplyOutcome(f, r, q, imageOutcome{ready: true}, replyChunk, false)
+		finishStart()
 	}
-	req := f.lockRequester()
-	queue := r.outcomes[q.StartKey]
-	var got ImageResult
-	if len(queue) == 1 && queue[0].ready {
-		got = queue[0].result
-	}
-	req.mu.Unlock()
-	requireEqual(t, got.Query, q, "winning authorized query before Service final cleanup")
-	requireReplyRange(t, got, consensus.UTXOImageRange{Terminal: true}, false)
-	finishStart()
 	requireReturned(t, joined, "Close after authorized disposition")
 }
 
-func holdReplyJoinPhase(f *imageReplyFixture, r *ImageRound, phase string, n int) (<-chan struct{}, func()) {
-	if replyCallTracing {
-		return holdReplyCall(f.t, phase, f.workers[0].current)
+func holdReplyJoinPhase(f *imageReplyFixture, phase, clockOwner string, n int, checkBacking func()) (<-chan struct{}, func()) {
+	if replyCallTracing || phase == "checked-frame" {
+		return holdReplyStage(f.t, f.workers[0], phase, n)
 	}
-	if phase == "checked-frame" {
-		return holdReplyRead(f.t, f.workers[0].wire, 24+n)
-	}
-	owner := ".(*imageReplyWork).finishProof"
-	expect := [2]uint64{258, 641}
-	if phase == "decode" {
-		owner, expect = ".(*imageReplyWork).classify", [2]uint64{129, 0}
-	}
-	return holdReplyClock(f.t, f.clock, owner, func() {
-		if got := [2]uint64{r.global[unitCopyHoldingBytes], r.global[unitProofHoldingBytes]}; got != expect {
-			f.t.Errorf("charged temporary backing at %s = %v, want %v", phase, got, expect)
-		}
-	})
+	return holdReplyClock(f.t, f.clock, clockOwner, checkBacking)
 }
 
 func checkReplyNextRead(t *testing.T, p imageReplyPeer, release func()) {
@@ -2749,18 +2732,35 @@ func checkReplyJoinedWrite(t *testing.T) {
 	defer send.release()
 	f.deliver(0, replyChunk, replyChunkBytes(q, nil, nil, nil, nil))
 	f.requireEmpty(r, 1, context.Canceled)
-	joined := lifecycleClose(f.s)
+	record := requireReplyOutcome(f, r, q, imageOutcome{}, replyChunk, false)
+	refs := replyHeldRefs{record: weak.Make(record), whole: weak.Make(record.result.Range)}
+	checkBytes := func(pending, holder uint64) {
+		for i, units := range replyLedgers(f, r, 0) {
+			requireEqual(t, [2]uint64{units[unitPendingNetworkBytes], units[unitHolderBytes]}, [2]uint64{pending, holder}, [2]string{"session", "round"}[i]+" pending and holder bytes")
+		}
+	}
+	joined := make(chan error, 1)
+	exit := goDone(func() { joined <- f.s.Close() })
 	waitDraining(t, f.s)
 	f.requireEmpty(r, 1, errServiceClosed)
-	requireStillBlocked(t, joined, "Close at authorized Write")
-	req := f.lockRequester()
-	pending := r.global[unitPendingNetworkBytes]
-	req.mu.Unlock()
-	requireEqual(t, pending, uint64(120), "request bytes while Close joins Write")
+	requireChannelClosed(t, f.workers[0].done, "only connection worker finished while Write is held")
+	requireEqual(t, f.leases(), uint64(1), "remaining sender registration while Write is held")
+	frames := closeDrainFrames("p2p.checkReplyJoinedWrite.func")
+	waitUntil(t, func() bool { return isClosed(exit) || goroutineParked(frames...) }, "Close in the final worker drain or returned")
+	require(t, !isClosed(exit), "Close returned with the sole request Write held")
+	f.requireEmpty(r, 1, errServiceClosed)
+	held := requireReplyOutcome(f, r, q, imageOutcome{}, replyChunk, false)
+	require(t, held == record, "Close replaced the original staged record")
+	require(t, weak.Make(held.result.Range) == refs.whole, "Close replaced the original verified range")
+	checkBytes(120, 128)
 	send.release()
 	requireReplySent(t, send.done, q, nil)
 	requireReturned(t, joined, "Close after request Write")
 	f.requireEmpty(r, 1, errServiceClosed)
+	requireEqual(t, f.leases(), uint64(0), "registrations after Close and final Receive")
+	checkBytes(0, 0)
+	require(t, record.result.Range == nil, "record still owns a verified range after Close")
+	requireReplyReleased(f, r, refs, false)
 }
 
 func checkReplyPassiveReceive(t *testing.T) {
