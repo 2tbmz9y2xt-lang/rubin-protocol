@@ -55,7 +55,6 @@ func (a *ImageAttribution) ValidFor(supplied *ImageRound, sourceID string, ancho
 	return !now.After(round.roundDeadline) && round.service.workAuthorized() && round.ctx.Err() == nil
 }
 
-// matchesImageAttributionLocked checks the exact captured scope of a generation.
 func (r *ImageRound) matchesImageAttributionLocked(g *imageGeneration, sourceID string, anchor ImageAnchor, bodyHash [32]byte) bool {
 	session := r.sources[sourceID]
 	if r.imageRoundUsage == nil || r.closed || r.anchor != anchor || session == nil || session.transport == nil {
@@ -65,7 +64,6 @@ func (r *ImageRound) matchesImageAttributionLocked(g *imageGeneration, sourceID 
 	return r.qualified[key] == g && r.ctx.Err() == nil
 }
 
-// qualifyImageReplyLocked selects the current generation at the successful comparison.
 func (r *imageRoundUsage) qualifyImageReplyLocked(key imageQualificationKey) *ImageAttribution {
 	if r.qualified == nil {
 		r.qualified = make(map[imageQualificationKey]*imageGeneration)
@@ -88,7 +86,6 @@ func (o *imageOutcome) publish() {
 	o.ready = true
 }
 
-// dropImageGenerationLocked releases a provisional claim from the exact generation.
 func (r *imageRoundUsage) dropImageGenerationLocked(o *imageOutcome) {
 	if o.ready || o.result.Attribution == nil {
 		return
@@ -100,7 +97,6 @@ func (r *imageRoundUsage) dropImageGenerationLocked(o *imageOutcome) {
 	}
 }
 
-// discardImageOutcomeLocked clears the actual record and ends its charged ownership.
 func (req *imageRequester) discardImageOutcomeLocked(o *imageOutcome) {
 	owner := req.held[o]
 	amount, session := o.holderBytes, o.bodyKey.session
@@ -138,7 +134,6 @@ func (p *peer) handleOptionalImageReply(frame message) error {
 	return nil
 }
 
-// imageReplyWork holds transient decode and verification charges of one frame.
 type imageReplyWork struct {
 	peer        *peer
 	inst        *imageInstance
@@ -221,7 +216,6 @@ func (inst *imageInstance) chargeImageReplyLocked(delta imageUnitVector) bool {
 	return true
 }
 
-// classify applies the current source disposition or admits proof against the frozen query.
 func (w *imageReplyWork) classify(reply consensus.UTXOImageReply, decoded bool, reason string) bool {
 	req := w.peer.service.imageRequester
 	req.mu.Lock()
@@ -249,7 +243,6 @@ func (w *imageReplyWork) classify(reply consensus.UTXOImageReply, decoded bool, 
 	return false
 }
 
-// completeImageReplyLocked records a classified response with no verified range.
 func (req *imageRequester) completeImageReplyLocked(inst *imageInstance, diagnostic string, negative bool) {
 	req.detachImageInstanceLocked(inst, nil)
 	r := &inst.round
@@ -260,7 +253,6 @@ func (req *imageRequester) completeImageReplyLocked(inst *imageInstance, diagnos
 	r.wakeImageWaitersLocked()
 }
 
-// admitProofLocked reserves the bounded verifier recipe before invoking the verifier.
 func (w *imageReplyWork) admitProofLocked(now time.Time) bool {
 	if !now.Before(w.inst.round.roundDeadline) {
 		return false
@@ -330,7 +322,6 @@ func imageRangeHolderBytes(r *consensus.UTXOImageRange) uint64 {
 	return total
 }
 
-// holdImageRangeLocked admits the verified backing in the finite outcome holder.
 func (req *imageRequester) holdImageRangeLocked(inst *imageInstance, result *consensus.UTXOImageRange, n uint64) *imageOutcome {
 	if !inst.chargeImageReplyLocked(imageUnitVector{unitHolderBytes: n}) {
 		return &imageOutcome{end: errImageHolderLimit}
