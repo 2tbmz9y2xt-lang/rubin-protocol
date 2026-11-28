@@ -243,14 +243,14 @@ func (r *Reader) candidateActiveGenerationV1() (uint64, error) {
 	return authority.Authority.ActiveGenerationID, nil
 }
 
-// candidateTipV1 captures the physical tip and its work under the Reader lock.
+// candidateTipV1 captures the selected endpoint under the Reader lock.
 func (r *Reader) candidateTipV1(generation uint64) (TreeEndpointV1, error) {
 	row, err := canonicalTipEndpoint(r.txn, r.dbis[2], generation, operationPrefixPage)
 	if err != nil {
 		return TreeEndpointV1{}, err
 	}
 	if row.key == nil {
-		return TreeEndpointV1{}, integrityError(operationPrefixPage, "canonical tip absent", nil)
+		return r.candidateEmptyTipV1(generation)
 	}
 	point, err := canonicalTipPoint(row)
 	if err != nil {
@@ -261,6 +261,25 @@ func (r *Reader) candidateTipV1(generation uint64) (TreeEndpointV1, error) {
 		return TreeEndpointV1{}, err
 	}
 	return TreeEndpointV1{Kind: TreeEndpointAppliedV1, Height: point.Height, BlockHash: point.BlockHash, CumulativeChainwork: [40]byte(image.value[64:104])}, nil
+}
+
+// candidateEmptyTipV1 verifies PRE_GENESIS when the selected index is empty.
+func (r *Reader) candidateEmptyTipV1(generation uint64) (TreeEndpointV1, error) {
+	key := treeRoleMetaKeyV1(0x11, generation)
+	value, present, err := treeNativeGet(r.txn, r.dbis[0], key[:], operationGet)
+	if err != nil {
+		return TreeEndpointV1{}, err
+	}
+	if present {
+		binding, err := DecodeRootBindingV1(value)
+		if err != nil || binding.DatabaseID != r.databaseID {
+			return TreeEndpointV1{}, treeIntegrity(operationGet, err)
+		}
+		if binding.Endpoint.Kind == TreeEndpointPreGenesisV1 {
+			return binding.Endpoint, nil
+		}
+	}
+	return TreeEndpointV1{}, integrityError(operationPrefixPage, "canonical tip absent", nil)
 }
 
 // DeriveCandidateRootV1 consumes the live scope's one attempt and derives only after qualification.

@@ -812,6 +812,7 @@ func TestTreeRootReadCandidate(t *testing.T) {
 	t.Run("scope_expiry", trCandidateExpiry)
 	t.Run("scope_unwind", trCandidateUnwind)
 	t.Run("option_bearing_authority", trCandidateOrdinaryAuthority)
+	t.Run("empty_current_index", trCandidateEmptyIndex)
 	t.Run("control_layout", func(t *testing.T) {
 		fixed := unsafe.Sizeof(candidateRootScopeStateV1{}) + unsafe.Sizeof(operationAccountState{}) +
 			4*unsafe.Sizeof(operationHold{}) + unsafe.Sizeof(candidateFactHoldV1{}) + 512
@@ -833,23 +834,78 @@ func trCandidateOrdinaryAuthority(t *testing.T) {
 	mustEnvironment(t, err)
 	trSeedV1(t, s, owner, 0, []byte{2}, encoded)
 	selection.Generation = 3
+	trCandidateQualification(t, s, owner, selection, body.Raw, encoded, nil)
+}
+
+func trCandidateEmptyIndex(t *testing.T) {
+	parent := testTreeApplied(0, 5, 1)
+	selection := CandidateRootParentV1{DatabaseID: [32]byte{7}, Generation: 1, Height: 1, Parent: parent}
+	raw := make([]byte, 149)
+	authority := tsEntry(t).Pair.Mutations[0].Literal
+	foreign := treeRoleBuildV1(t, 1, TreeEndpointV1{})
+	foreign.binding.DatabaseID = [32]byte{9}
+	missingTip := func(t *testing.T, err error) {
+		t.Helper()
+		if tipError(t, err, "prefix-page", "Integrity", -30793, "canonical tip absent", true).Cause != nil {
+			t.Fatalf("missing tip reported a cause: %v", err)
+		}
+	}
+	wrongDatabase := func(t *testing.T, err error) {
+		t.Helper()
+		treeNativeIntegrity(t, err, "get", nil)
+	}
+	for _, row := range []struct {
+		name          string
+		binding       *treeRoleTreeV1
+		nextAuthority []byte
+		assertFailure func(*testing.T, error)
+	}{
+		{"pre_genesis", treeRoleBuildV1(t, 1, TreeEndpointV1{}), authority, nil},
+		{"applied", treeRoleBuildV1(t, 1, parent), nil, missingTip},
+		{"absent_binding", nil, nil, missingTip},
+		{"foreign_binding", foreign, nil, wrongDatabase},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			s, _, owner := tsNew(t)
+			if row.binding == nil {
+				tsSeedCounter(t, s, owner, 1, false, tsCounterLiteral(0, 0))
+			} else {
+				row.binding.seedV1(t, s, owner, false)
+			}
+			treeRoleBuildV1(t, 2, TreeEndpointV1{}).seedV1(t, s, owner, false)
+			trCandidateQualification(t, s, owner, selection, raw, row.nextAuthority, row.assertFailure)
+		})
+	}
+}
+
+func trCandidateQualification(t *testing.T, s *Store, owner *OperationReservationOwner, selection CandidateRootParentV1, raw, nextAuthority []byte, assertFailure func(*testing.T, error)) {
+	t.Helper()
+	var selected error
 	viewErr := s.View(func(r *Reader) error {
-		err := owner.WithCandidateRootV1(r, selection, body.Raw, func(scope *CandidateRootScopeV1) error {
-			return scope.WithCandidateValidationV1(uint64(len(body.Raw))+4096, func(func() error) error {
+		selected = owner.WithCandidateRootV1(r, selection, raw, func(scope *CandidateRootScopeV1) error {
+			return scope.WithCandidateValidationV1(uint64(len(raw))+4096, func(func() error) error {
 				return scope.QualifyCurrentV1()
 			})
 		})
-		if !errors.Is(err, ErrCandidateParentNotCurrent) {
-			t.Fatalf("legal ordinary authority selected %v, want stale parent", err)
-		}
 		value, found, readErr := r.Get(TreeSchemaV1DBIs()[0], []byte{2})
-		if readErr != nil || !found || !bytes.Equal(value, encoded) {
+		if assertFailure != nil {
+			assertFailure(t, selected)
+			treeNativeError(t, readErr, "get", "InvalidInput", 22, "Reader is not active", nil)
+			if value != nil || found {
+				t.Fatalf("inactive Reader returned %x/%t", value, found)
+			}
+			return nil
+		}
+		if !treeSameErrorV1(selected, ErrCandidateParentNotCurrent) {
+			t.Fatalf("candidate qualification selected %v, want stale parent", selected)
+		}
+		if readErr != nil || !found || !bytes.Equal(value, nextAuthority) {
 			t.Fatalf("Reader after stale selection: %x/%t/%v", value, found, readErr)
 		}
-		return err
+		return selected
 	})
-	if !errors.Is(viewErr, ErrCandidateParentNotCurrent) {
-		t.Fatalf("View replaced stale result: %v", viewErr)
+	if selected == nil || !treeSameErrorV1(viewErr, selected) {
+		t.Fatalf("View qualification result: %v, want %v", viewErr, selected)
 	}
 }
 
