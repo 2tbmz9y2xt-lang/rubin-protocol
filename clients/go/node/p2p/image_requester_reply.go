@@ -52,7 +52,7 @@ func (a *ImageAttribution) ValidFor(supplied *ImageRound, sourceID string, ancho
 		return false
 	}
 	now := round.service.cfg.Now()
-	return !now.After(round.roundDeadline) && round.service.workAuthorized()
+	return !now.After(round.roundDeadline) && round.service.workAuthorized() && round.ctx.Err() == nil
 }
 
 // matchesImageAttributionLocked checks the exact captured scope of a generation.
