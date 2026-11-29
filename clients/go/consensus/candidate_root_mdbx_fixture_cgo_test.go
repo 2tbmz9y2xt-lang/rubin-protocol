@@ -42,15 +42,24 @@ func TestInitial148CompleteBlockFixtureQueueFunding(t *testing.T) {
 			// The short body has one spend and two creates. Its full-width task allowance is zero.
 			const validation, required = 30_040_625, 135_336
 			reserved := icbLaneV1 - validation - required - row.free
-			icbFixtureQueueV1(t, w, candidateCompleteInput(in), candidateCompleteInput(next), want, validation, reserved, row.free, row.code, row.message)
+			icbFixtureQueueV1(t, w, in, next, want, validation, reserved, row.free, row.code, row.message)
 		})
 	}
 }
 
-func icbFixtureQueueV1(t *testing.T, w *btWorld, in, next initial148CompleteBlockInputV1, want [32]byte, validation, held, free uint64, code ErrorCode, message string) {
+func icbFixtureQueueV1(t *testing.T, w *btWorld, in, next CandidateRootInput, want [32]byte, validation, held, free uint64, code ErrorCode, message string) {
 	t.Helper()
 	icbWithAccountV1(t, w, func(account *mdbx.OperationAccount) {
 		candidateView(t, w, func(r *mdbx.Reader) {
+			if free == 512 {
+				var shards uint64
+				err := candidateFill(w.owner, 805_306_368-30_175_961, &shards, func() error {
+					candidateCapacity(t, r, w.owner, in)
+					return nil
+				})
+				candidateRootOK(t, r, w.owner, next, want)
+				logicalMDBXAssert(t, err == nil && shards != 0, "short candidate obstruction: %v", err)
+			}
 			var live uint64
 			probe := func(site uint32) {
 				if site == 1 {
@@ -59,13 +68,13 @@ func icbFixtureQueueV1(t *testing.T, w *btWorld, in, next initial148CompleteBloc
 			}
 			reads, obsErr := mdbx.FixturePairReadObservation(w.s, probe, func() {
 				err := account.WithReservation(held, func() error {
-					icbFixtureQueueRefusalV1(t, account, r, in, held+validation, code, message)
+					icbFixtureQueueRefusalV1(t, account, r, candidateCompleteInput(in), held+validation, code, message)
 					return nil
 				})
 				logicalMDBXAssert(t, err == nil, "queue obstruction: %v", err)
 			})
 			var delivered bool
-			out, err := withInitial148CompleteBlockParallelV1(account, next, 2, func(validate func(*mdbx.Reader) (*initial148CompleteBlockResultV1, error)) error {
+			out, err := withInitial148CompleteBlockParallelV1(account, candidateCompleteInput(next), 2, func(validate func(*mdbx.Reader) (*initial148CompleteBlockResultV1, error)) error {
 				result, err := validate(r)
 				delivered = result != nil
 				return err

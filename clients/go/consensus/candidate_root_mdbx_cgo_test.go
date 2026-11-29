@@ -101,12 +101,13 @@ func (s candidateScene) body(t *testing.T, spends int, payout uint64) (Candidate
 	return candidateInput(t, raw, s.parent), canonicalUTXORoot(final)
 }
 
-func candidateRootOK(t *testing.T, r *mdbx.Reader, o *mdbx.OperationReservationOwner, in CandidateRootInput, want [32]byte) {
+func candidateRootOK(t *testing.T, r *mdbx.Reader, o *mdbx.OperationReservationOwner, in CandidateRootInput, want [32]byte) [32]byte {
 	t.Helper()
 	tail := [40]byte(in.Raw[108:148])
 	got, err := DeriveCandidateUTXORootV1(r, o, in)
 	initial148Unchanged(t, in.Raw[108:148], tail[:])
 	logicalMDBXAssert(t, err == nil && got == want, "candidate digest %x/%v, want %x", got, err, want)
+	return got
 }
 
 func candidateTxError(t *testing.T, r *mdbx.Reader, o *mdbx.OperationReservationOwner, in CandidateRootInput, code ErrorCode, diagnostic string) *TxError {
@@ -120,17 +121,6 @@ func candidateTxError(t *testing.T, r *mdbx.Reader, o *mdbx.OperationReservation
 	_, _, logical := InspectCandidateRootFailure(err)
 	logicalMDBXAssert(t, !logical, "candidate transaction error classified as logical state failure: %v", err)
 	return tx
-}
-
-// initial148Steps1To12Code reports the first positive-height Section 25
-// steps 1-12 code on the solved path with the supplied explicit registry.
-func initial148Steps1To12Code(in CandidateRootInput) (ErrorCode, error) {
-	_, _, err := initial148CompleteStepsV1(candidateCompleteInput(in))
-	var te *TxError
-	if errors.As(err, &te) && te != nil && any(err) == any(te) {
-		return te.Code, err
-	}
-	return "", err
 }
 
 func mustCandidateCode(t *testing.T, err error) ErrorCode {
@@ -260,8 +250,7 @@ func candidateUnsolved(t *testing.T, s candidateScene, in CandidateRootInput, wa
 	logicalMDBXAssert(t, found, "fixture nonce search exhausted")
 	initial148BlockWantError(t, "unsolved input", Initial148PowCheck(in.Raw[:148], in.ExpectedTarget), "BLOCK_ERR_POW_INVALID", "pow invalid")
 	candidateView(t, s.world, func(r *mdbx.Reader) {
-		root, err := DeriveCandidateUTXORootV1(r, s.world.owner, in)
-		logicalMDBXAssert(t, err == nil && root == want, "unsolved candidate digest %x/%v, want %x", root, err, want)
+		root := candidateRootOK(t, r, s.world.owner, in, want)
 		logicalMDBXAssert(t, candidateSolved(t, s.world, r, in, root) == nil, "solved composer acceptance")
 	})
 }
@@ -930,11 +919,7 @@ func TestCandidateRootAdmission(t *testing.T) {
 func candidateDescriptorParent(t *testing.T, key *MLDSA87Keypair) (*btWorld, CandidateRootInput, *Tx, map[Outpoint]UtxoEntry) {
 	t.Helper()
 	const height, newSuite = 10, 0x02
-	params := []SuiteParams{
-		{SuiteID: 0x01, PubkeyLen: 2592, SigLen: 4627, VerifyCost: 8, AlgName: "ML-DSA-87"},
-		{SuiteID: newSuite, PubkeyLen: 2592, SigLen: 4627, VerifyCost: 8, AlgName: "ML-DSA-87"},
-	}
-	registry := NewSuiteRegistryFromParams(params)
+	registry := candidateTwoSuiteRegistry(8)
 	descriptor := CryptoRotationDescriptor{
 		Name: "test-rotation", OldSuiteID: 0x01, NewSuiteID: newSuite,
 		CreateHeight: 1, SpendHeight: 5, SunsetHeight: height,
@@ -992,6 +977,16 @@ func candidateDescriptorSuite(t *testing.T) {
 				"candidate with only suite %02x: root %x, error %v, class %v, cause %v", subset[0].SuiteID, root, err, class, cause)
 			candidateRootOK(t, r, w.owner, in, want)
 		}
+		create, spendSet := NewNativeSuiteSet(0x01, 0x02), NewNativeSuiteSet(0x01, 0x02)
+		copied := in
+		frozen, err := FreezeCandidateRootRotation(in.Selection.Height, &nativeSuiteAvailabilityRotation{create: create, spend: spendSet})
+		logicalMDBXAssert(t, err == nil && frozen != nil, "freeze suite sets: %v", err)
+		copied.Rotation = frozen
+		for _, set := range []*NativeSuiteSet{create, spendSet} {
+			delete(set.suites, 0x02)
+			candidateRootOK(t, r, w.owner, copied, want)
+			set.suites[0x02] = struct{}{}
+		}
 	})
 	params[1].VerifyCost = 9
 	repriced := in
@@ -1033,8 +1028,8 @@ func candidateDescriptorWitness(t *testing.T, w *btWorld, in CandidateRootInput,
 			bad.Raw = append(bad.Raw, 0)
 			bad.ExpectedTarget[0] = 0x7f
 			candidateRefusalThenRoot(t, w, bad, in, want, row.code, row.message)
-			code, err := initial148Steps1To12Code(bad)
-			logicalMDBXAssert(t, code == row.code, "solved %s: %v, want %s", row.name, err, row.code)
+			_, _, err := initial148CompleteStepsV1(candidateCompleteInput(bad))
+			logicalMDBXAssert(t, mustCandidateCode(t, err) == row.code, "solved %s: %v, want %s", row.name, err, row.code)
 			if row.name == "pubkey" || row.name == "signature" {
 				// The registry-free solved path accepts the registered shape and
 				// reaches the header target instead of the parse refusal.
@@ -1220,11 +1215,11 @@ func (p candidateBoundaryRotationV1) NativeSpendSuites(uint64) *NativeSuiteSet {
 	return mustNewNativeSuiteSet(p.spendSuites...)
 }
 
-func candidateBoundaryRegistry(t *testing.T, cost uint64) *SuiteRegistry {
-	t.Helper()
-	other := canonicalDefaultRuntimeSuiteParams()
+func candidateTwoSuiteRegistry(cost uint64) *SuiteRegistry {
+	legacy := SuiteParams{SuiteID: 0x01, PubkeyLen: 2592, SigLen: 4627, VerifyCost: 8, AlgName: "ML-DSA-87"}
+	other := legacy
 	other.SuiteID, other.VerifyCost = 0x02, cost
-	return NewSuiteRegistryFromParams([]SuiteParams{canonicalDefaultRuntimeSuiteParams(), other})
+	return NewSuiteRegistryFromParams([]SuiteParams{legacy, other})
 }
 
 func candidateBoundaryRotation(t *testing.T, spend []uint8) *CandidateRootRotation {
@@ -1320,7 +1315,7 @@ func newCandidateBoundaryV1(t *testing.T) candidateBoundaryV1 {
 	raw, coinbase := candidateFrame(t, parent, 1, txs...)
 	created[coinbase] = btEntry(1, COV_TYPE_P2PK, validP2PKCovenantData(), candidateBoundaryHeight, true)
 	in := candidateInput(t, raw, parent)
-	in.Registry = candidateBoundaryRegistry(t, 8)
+	in.Registry = candidateTwoSuiteRegistry(8)
 	in.Rotation = candidateBoundaryRotation(t, []uint8{SUITE_ID_ML_DSA_87, 0x02})
 	weight := candidateBoundaryWireWeight(t, raw)
 	logicalMDBXAssert(t, weight == 68_000_000, "boundary wire weight %d, want 68000000", weight)
@@ -1388,7 +1383,7 @@ func TestCandidateRootWeightBoundary(t *testing.T) {
 		})
 	})
 	costly, excluded := b.input, b.input
-	costly.Registry = candidateBoundaryRegistry(t, 9)
+	costly.Registry = candidateTwoSuiteRegistry(9)
 	excluded.Rotation = candidateBoundaryRotation(t, []uint8{SUITE_ID_ML_DSA_87})
 	for _, row := range []struct {
 		name       string
