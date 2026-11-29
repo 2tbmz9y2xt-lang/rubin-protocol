@@ -278,7 +278,7 @@ func candidateSolved(t *testing.T, w *btWorld, reader *mdbx.Reader, in Candidate
 	solvedBody := sha3.Sum256(solved[148:])
 	logicalMDBXAssert(t, solvedBody == producerBody, "solved composer body digest %x, producer body digest %x", solvedBody, producerBody)
 	headerHash := sha3.Sum256(solved[:148])
-	_, _, count, err := storedCommitmentFrame(solved)
+	_, _, _, count, err := initial148Frame(solved)
 	logicalMDBXAssert(t, err == nil, "solved frame: %v", err)
 	complete := initial148CompleteBlockInputV1{
 		Raw: solved, Height: in.Selection.Height, Parent: in.Selection.Parent, ParentHash: in.Selection.Parent.BlockHash,
@@ -1357,7 +1357,7 @@ func candidateBoundaryWitnessWeight(t *testing.T, tx *Tx) (uint64, uint64) {
 // weight or shape helper.
 func candidateBoundaryWireWeight(t *testing.T, raw []byte) uint64 {
 	t.Helper()
-	_, off, count, err := storedCommitmentFrame(raw)
+	_, _, off, count, err := initial148Frame(raw)
 	logicalMDBXAssert(t, err == nil, "boundary frame: %v", err)
 	var total uint64
 	for i := uint64(0); i < count; i++ {
