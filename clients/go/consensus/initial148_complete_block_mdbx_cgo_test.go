@@ -113,7 +113,7 @@ func TestInitial148CompleteBlockTariffCensus(t *testing.T) {
 		{"connect work", unsafe.Sizeof(blockInputViewConnectWork{}), 192},
 		{"connect result", unsafe.Sizeof(connectBlockInputViewResult{}), 64},
 		{"spent source", unsafe.Sizeof(blockSpentInputSource{}), 80},
-		{"queue", unsafe.Sizeof(SigCheckQueue{}), 56},
+		{"queue", unsafe.Sizeof(SigCheckQueue{}), 64},
 		{"view state", unsafe.Sizeof(blockInputViewState{}), 40},
 	}
 	for _, row := range rows {
@@ -163,13 +163,13 @@ func TestInitial148CompleteBlockTariffMargins(t *testing.T) {
 		{"spent cap", 16*41 >= 362},
 		{"created connect", 6*44 >= 200+33+24},
 		{"spent connect", 6*41 >= 96+24},
-		{"task", 4*512 >= 9*152+4*(40+31+8)},
+		{"task", 4*512 >= 9*152+4*(40+31+8+32)},
 		{"cap crossover", 14*84958 >= 44*27032},
 		{"cap below crossover", 690*84958/44+27032 < 4194304},
 		{"steps metadata", 2*164176+2*2064 < 4194304},
 		{"DA records", 56 < 60},
 		{"default witness", 1+3+2592+3+4627+1 == 7227},
-		{"fixed owners", 880+624+192+64+80+56+40+168 == 2104 && 2104 <= 2456},
+		{"fixed owners", 880+624+192+64+80+64+40+168+256 == 2368 && 2368 <= 2456},
 		{"cap constant", 192*(40+88)+2456 == 27032},
 	}
 	for _, row := range rows {
@@ -190,6 +190,9 @@ func TestInitial148CompleteBlockBodyTariffLiteral(t *testing.T) {
 		{1000, 36, 23611693},
 		{1000, 0, 23599917},
 		{42133, 0, 155525269},
+		{14000, 7227, 65254253},
+		{15501234, 7227, 280295810},
+		{15501291, 7227, 280296779},
 	}
 	for _, row := range rows {
 		t.Run(fmt.Sprintf("n_%d_m_%d", row[0], row[1]), func(t *testing.T) {
@@ -197,6 +200,139 @@ func TestInitial148CompleteBlockBodyTariffLiteral(t *testing.T) {
 			logicalMDBXAssert(t, ok && got == row[2], "body n=%d m=%d W=%d/%v want=%d", row[0], row[1], got, ok, row[2])
 		})
 	}
+	t.Run("htlc_submission", icbHTLCQueueV1)
+	t.Run("guarded_partial", icbPartialQueueV1)
+}
+
+// icbFundedQueueV1 checks restored capacity while the validation grant is live.
+func icbFundedQueueV1(t *testing.T, n, validation uint64, use func(queue *SigCheckQueue, account *mdbx.OperationAccount, held, free uint64), limits ...uint64) {
+	t.Helper()
+	owner, err := mdbx.NewOperationReservationOwner(805_306_368)
+	logicalMDBXAssert(t, err == nil, "queue reservation owner: %v", err)
+	err = owner.WithOperation(mdbx.TreeOperation, func(account *mdbx.OperationAccount) error {
+		registry := DefaultSuiteRegistry()
+		return account.WithPhaseReservationV1(validation, 0, func(func() error) error {
+			for _, free := range limits {
+				held := icbLaneV1 - free
+				err := account.WithReservation(held-validation, func() error {
+					err := withInitial148QueueV1(account, n, 2, registry, func(q *SigCheckQueue) error {
+						defer q.rollbackTo(sigCheckQueueMark{})
+						use(q, account, held, free)
+						return nil
+					})
+					restored := icbHoldsExactlyV1(account, held)
+					logicalMDBXAssert(t, restored, "post-queue validation headroom: %d bytes", free)
+					return err
+				})
+				if err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	})
+	logicalMDBXAssert(t, err == nil, "funded queue: %v", err)
+}
+
+func icbPartialQueueV1(t *testing.T) {
+	const partial, covered = 15_501_234, 15_501_291
+	item := WitnessItem{SuiteID: 0x01, Pubkey: icbKeyV1(t).PubkeyBytes(), Signature: []byte{0x01}}
+	icbFundedQueueV1(t, partial, icbW5V1(partial), func(q *SigCheckQueue, account *mdbx.OperationAccount, held, _ uint64) {
+		submit := icbPrepaidQueueV1(t, q, item)
+		prepaid := q.mark()
+		err := account.WithReservation(1, func() error {
+			first := submit()
+			second := submit()
+			logicalMDBXAssert(t, mdbx.IsOperationReservationCapacity(first) && mdbx.IsOperationReservationCapacity(second) && q.Len() == 2144,
+				"506-byte submits: queue %d, errors %v/%v", q.Len(), first, second)
+			logicalMDBXAssert(t, icbHoldsExactlyV1(account, held+1), "refused submits changed charge")
+			return nil
+		})
+		logicalMDBXAssert(t, err == nil, "one-byte obstruction: %v", err)
+		err = submit()
+		logicalMDBXAssert(t, err == nil && q.Len() == 2145 && icbHoldsExactlyV1(account, held+507), "507-byte submit: queue %d, error %v", q.Len(), err)
+		q.rollbackTo(prepaid)
+		err = submit()
+		logicalMDBXAssert(t, err == nil && q.Len() == 2145 && icbHoldsExactlyV1(account, held+507), "funded slot after rollback: %d/%v", q.Len(), err)
+	}, 507)
+	icbFundedQueueV1(t, covered, icbW5V1(covered), func(q *SigCheckQueue, account *mdbx.OperationAccount, held, free uint64) {
+		submit := icbPrepaidQueueV1(t, q, item)
+		err := submit()
+		logicalMDBXAssert(t, err == nil && q.Len() == 2145 && icbHoldsExactlyV1(account, held), "fully covered submit: queue %d, error %v", q.Len(), err)
+		err = submit()
+		if free == 505 {
+			logicalMDBXAssert(t, mdbx.IsOperationReservationCapacity(err) && q.Len() == 2145 && icbHoldsExactlyV1(account, held), "505-byte submit: queue %d, error %v", q.Len(), err)
+			return
+		}
+		logicalMDBXAssert(t, err == nil && q.Len() == 2146 && icbHoldsExactlyV1(account, held+506), "506-byte submit: queue %d, error %v", q.Len(), err)
+	}, 505, 506)
+}
+
+func icbPrepaidQueueV1(t *testing.T, q *SigCheckQueue, item WitnessItem) func() error {
+	t.Helper()
+	submit := func() error { return q.submit(item, nil, [32]byte{}, "CORE_P2PK") }
+	for range 2144 {
+		err := submit()
+		logicalMDBXAssert(t, err == nil, "prepaid submission: %v", err)
+	}
+	return submit
+}
+
+func icbHTLCQueueV1(t *testing.T) {
+	const index, amount = 0, 1000
+	const n = 14_000
+	key := icbKeyV1(t)
+	pub := key.PubkeyBytes()
+	refund := sha3.Sum256(pub)
+	entry := makeHTLCEntry([32]byte{0x33}, LOCK_MODE_HEIGHT, 10, [32]byte{9}, refund)
+	entry.Value = amount
+	path := WitnessItem{SuiteID: 0x00, Pubkey: refund[:], Signature: []byte{0x01}}
+	cov := p2pkCovenantDataForPubkey(pub)
+	fund := icbFundingTxV1(cov)
+	tx := icbFirstSpendV1(Outpoint{Txid: fund.id}, cov)
+	chain := [32]byte{}
+	digest, err := SighashV1DigestWithType(tx, index, amount, chain, 0x01)
+	logicalMDBXAssert(t, err == nil, "HTLC digest: %v", err)
+	encoded, found := icbFixedSigsV1[hex.EncodeToString(digest[:])]
+	logicalMDBXAssert(t, found, "fixed HTLC digest absent: %x", digest)
+	sig, err := hex.DecodeString(encoded)
+	logicalMDBXAssert(t, err == nil && len(sig) == 4627, "fixed HTLC signature: %d bytes, error %v", len(sig), err)
+	item := WitnessItem{SuiteID: 0x01, Pubkey: pub, Signature: append(sig, 0x01)}
+	short := WitnessItem{SuiteID: 0x01, Pubkey: pub, Signature: []byte{0x01}}
+	err = ValidateHTLCSpend(entry, path, item, tx, index, amount, chain, 10, 0)
+	logicalMDBXAssert(t, err == nil, "HTLC direct verification: %v", err)
+	prior := func(q *SigCheckQueue) error {
+		return verifyMLDSAKeyAndSigQ(short, refund, tx, index, amount, chain, nil, q, q.registry, "CORE_P2PK")
+	}
+	htlc := func(q *SigCheckQueue) error {
+		return validateHTLCSpendQ(entry, path, item, tx, index, amount, chain, 10, 0, nil, q, nil, q.registry)
+	}
+	icbFundedQueueV1(t, n, icbW5V1(n), func(q *SigCheckQueue, account *mdbx.OperationAccount, held, free uint64) {
+		icbAssertHTLCQueueV1(t, q, account, held, free, prior, htlc)
+	}, 1023, 1024)
+}
+
+func icbAssertHTLCQueueV1(t *testing.T, q *SigCheckQueue, account *mdbx.OperationAccount, held, free uint64, submit, htlc func(*SigCheckQueue) error) {
+	t.Helper()
+	for range 2 {
+		err := submit(q)
+		logicalMDBXAssert(t, err == nil, "prior submit: %v", err)
+	}
+	logicalMDBXAssert(t, q.Len() == 2 && icbHoldsExactlyV1(account, held+512), "two tasks require one increment")
+	prior := q.tasks[0].errOnFail
+	err := htlc(q)
+	if free == 1023 {
+		logicalMDBXAssert(t, mdbx.IsOperationReservationCapacity(err) && q.Len() == 2, "HTLC at 1023: queue %d, error %v", q.Len(), err)
+		var result *connectBlockInputViewResult
+		completed := true
+		settleBlockQueueInterval(q, &completed, &result, &err)
+		logicalMDBXAssert(t, any(err) == any(prior), "HTLC immediate selection: %v", err)
+	} else {
+		logicalMDBXAssert(t, err == nil && q.Len() == 3, "HTLC at 1024: queue %d, error %v", q.Len(), err)
+		held += 512
+	}
+	logicalMDBXAssert(t, icbHoldsExactlyV1(account, held+512), "HTLC submit charge with %d bytes free", free)
+	logicalMDBXAssert(t, any(q.Flush()) == any(prior) && mustTxErrCode(t, prior) == "TX_ERR_SIG_INVALID" && q.Len() == 0, "earlier signature outcome or queue cleanup")
 }
 
 func TestInitial148CompleteBlockMinimumWitness(t *testing.T) {
@@ -437,12 +573,16 @@ func TestInitial148CompleteBlockReleaseCensus(t *testing.T) {
 		{blockInputViewConnectWork{}, []string{
 			"raw:bytes", "created{value}:entry", "created{value}.CovenantData:bytes", "coinbaseError:error",
 			"validation.rotation:consensus.RotationProvider", "validation.inputView.view:consensus.logicalStateView",
+			"validation.sigQueue.admit:func(uint64) error",
 			"validation.sigQueue.tasks[].pubkey:bytes", "validation.sigQueue.tasks[].sig:bytes",
 			"validation.sigQueue.tasks[].errOnFail:error", "validation.sigQueue.tasks[].err:error",
 			"validation.sigQueue.tasks[].panicValue:interface {}",
 		}},
 		{blockInputViewState{}, []string{"view:consensus.logicalStateView"}},
-		{SigCheckQueue{}, []string{"tasks[].pubkey:bytes", "tasks[].sig:bytes", "tasks[].errOnFail:error", "tasks[].err:error", "tasks[].panicValue:interface {}"}},
+		{SigCheckQueue{}, []string{
+			"admit:func(uint64) error",
+			"tasks[].pubkey:bytes", "tasks[].sig:bytes", "tasks[].errOnFail:error", "tasks[].err:error", "tasks[].panicValue:interface {}",
+		}},
 		{sigCheckTask{}, []string{"pubkey:bytes", "sig:bytes", "errOnFail:error", "err:error", "panicValue:interface {}"}},
 	}...)
 	for _, owner := range owners {
@@ -589,25 +729,32 @@ func TestInitial148CompleteBlockReservationBoundary(t *testing.T) {
 	// Contract W for icbInputV1 (n=200, d=0, c=0, r=2, a=10, p=1, g=0):
 	// W'(200,36) + 1,024*2 + 2*10 + 8*1 = 21,105,737.
 	const tariff = uint64(21_105_737)
-	for _, spare := range []uint64{0, 1} {
+	for _, parallel := range []bool{false, true} {
 		icbWithAccountV1(t, w, func(account *mdbx.OperationAccount) {
-			// TREE_LANE_MAX=402,653,184 is the TreeOperation account ceiling.
-			err := account.WithReservation(402_653_184-tariff+spare, func() error {
-				called := false
-				out, err := withInitial148CompleteBlockV1(account, in, func(validate func(*mdbx.Reader) (*initial148CompleteBlockResultV1, error)) error {
-					called = true
-					return errors.New("stop after admission")
-				})
-				if spare == 0 {
-					logicalMDBXAssert(t, called && err != nil && err.Error() == "stop after admission" && !out.attempted, "exact W residual: called=%v err=%v", called, err)
+			for _, spare := range []uint64{1, 0} {
+				err := account.WithReservation(icbLaneV1-tariff+spare, func() error {
+					icbAssertEntryReservationV1(t, account, in, parallel, spare == 0)
 					return nil
-				}
-				logicalMDBXAssert(t, !called && mdbx.IsOperationReservationCapacity(err) && out == (initial148CompleteBlockOutcomeV1{}), "W-1 residual: called=%v err=%v", called, err)
-				return nil
-			})
-			logicalMDBXAssert(t, err == nil, "pre-hold: %v", err)
+				})
+				logicalMDBXAssert(t, err == nil, "pre-hold: %v", err)
+			}
 		})
 	}
+}
+
+func icbAssertEntryReservationV1(t *testing.T, account *mdbx.OperationAccount, in initial148CompleteBlockInputV1, parallel, fit bool) {
+	t.Helper()
+	var calls int
+	stop := errors.New("stop after admission")
+	out, err := icbEntryV1(parallel)(account, in, func(func(*mdbx.Reader) (*initial148CompleteBlockResultV1, error)) error {
+		calls++
+		return stop
+	})
+	if fit {
+		logicalMDBXAssert(t, calls == 1 && any(err) == any(stop) && out == (initial148CompleteBlockOutcomeV1{}), "parallel=%v exact W residual: calls=%d err=%v", parallel, calls, err)
+		return
+	}
+	logicalMDBXAssert(t, calls == 0 && mdbx.IsOperationReservationCapacity(err) && out == (initial148CompleteBlockOutcomeV1{}), "parallel=%v W-1 residual: calls=%d err=%v", parallel, calls, err)
 }
 
 // icbStepsErrorV1 is the exact steps 1-12 refusal of the fixed failing body.
@@ -1352,12 +1499,22 @@ func icbBitV1(k [36]byte, i int) byte { return (k[i/8] >> (7 - i%8)) & 1 }
 func icbSeedV1(t *testing.T, w *btWorld, cov []byte, height uint64, extra ...[]byte) (blockTreeRequestV1, btTx, btTx) {
 	t.Helper()
 	tx0 := btTransaction(41, 0, nil, [][]byte{btFrame(7, COV_TYPE_P2PK, validP2PKCovenantData())}, nil, []byte{0}, nil)
-	frames := append([][]byte{btFrame(1000, COV_TYPE_P2PK, cov), btFrame(2000, COV_TYPE_P2PK, cov)}, extra...)
-	tx1 := btTransaction(42, 0, nil, frames, nil, []byte{0}, nil)
+	tx1 := icbFundingTxV1(cov, extra...)
 	seed := btRequest(btBody(148, 41, [32]byte{}, tx0, tx1), height-1)
 	result, _, _ := w.run(t, []blockTreeRequestV1{seed}, nil)
 	logicalMDBXAssert(t, result.err == nil, "parent seed: %v", result.err)
 	return seed, tx0, tx1
+}
+
+func icbFundingTxV1(cov []byte, extra ...[]byte) btTx {
+	frames := append([][]byte{btFrame(1000, COV_TYPE_P2PK, cov), btFrame(2000, COV_TYPE_P2PK, cov)}, extra...)
+	return btTransaction(42, 0, nil, frames, nil, []byte{0}, nil)
+}
+
+func icbFirstSpendV1(op Outpoint, cov []byte) *Tx {
+	tx := inputViewTx(1, op)
+	tx.Outputs[0] = TxOutput{Value: 990, CovenantType: COV_TYPE_P2PK, CovenantData: cov}
+	return tx
 }
 
 func icbH5FixtureV1(t *testing.T, w *btWorld) icbH5V1 {
@@ -1397,8 +1554,7 @@ func icbH5VariantV1(t *testing.T, w *btWorld, opts icbH5OptsV1) icbH5V1 {
 	if opts.missing {
 		spend1 = Outpoint{Txid: [32]byte{0x99}}
 	}
-	tx1 := inputViewTx(1, spend1)
-	tx1.Outputs[0] = TxOutput{Value: 990, CovenantType: COV_TYPE_P2PK, CovenantData: cov}
+	tx1 := icbFirstSpendV1(spend1, cov)
 	raw1 := icbSignV1(t, kp, tx1, 1000)
 	if opts.badSig {
 		tx1.Witness[0].Signature[0] ^= 0x01
@@ -2644,30 +2800,45 @@ func icbGrowthOrderCasesV1(header [32]byte, readCause error) []icbGrowthOrderCas
 	}
 }
 
-// icbRunGrowthOrderV1 runs one row at candidateV1 through one entry.
-func icbRunGrowthOrderV1(t *testing.T, in initial148CompleteBlockInputV1, tc icbGrowthOrderCaseV1, header [32]byte, rows map[Outpoint]UtxoEntry, workers int) {
+// icbWithCandidateFrameV1 holds the validation tariff on the live frame account.
+func icbWithCandidateFrameV1(t *testing.T, w *btWorld, in initial148CompleteBlockInputV1, workers int, use func(*initial148CompleteBlockFrameV1)) {
 	t.Helper()
-	f := &initial148CompleteBlockFrameV1{input: in, workers: workers, parallel: workers >= 0}
-	var result initial148CompleteBlockResultV1
-	view := icbNewSpentCaptureV1(&result, icbPresentCountersV1(tc.counters[0], tc.counters[1]), rows)
-	derived := 0
-	derive := func() initial148RootReadOutcomeV1 {
-		derived++
-		return tc.outcome
-	}
-	err := f.candidateV1(view, derive, header, initial148PendingGeneratedV1(in), &result)
-	name := fmt.Sprintf("%s workers=%d", tc.name, workers)
-	if tc.check == nil {
-		logicalMDBXAssert(t, err == nil && derived == tc.derived, "%s control: %v derived=%d", name, err, derived)
-		view.assertDeliveredLive(t, name)
-		return
-	}
-	logicalMDBXAssert(t, err != nil && tc.check(err), "%s error: %T %v", name, err, err)
-	logicalMDBXAssert(t, derived == tc.derived, "%s derive calls %d, want %d", name, derived, tc.derived)
-	if tc.derived == 0 {
-		logicalMDBXAssert(t, f.outcome.required == (initial148RootReadOutcomeV1{}), "%s root work ran before refusal", name)
-	}
-	view.assertRetainedTerminal(t, name)
+	validation, ok := initial148CompleteTariffV1(in)
+	logicalMDBXAssert(t, ok, "invalid candidate validation tariff")
+	icbWithAccountV1(t, w, func(account *mdbx.OperationAccount) {
+		err := account.WithReservation(validation, func() error {
+			use(&initial148CompleteBlockFrameV1{input: in, account: account, workers: workers, parallel: workers >= 0})
+			return nil
+		})
+		logicalMDBXAssert(t, err == nil, "candidate validation reservation: %v", err)
+	})
+}
+
+// icbRunGrowthOrderV1 runs one row at candidateV1 through one entry.
+func icbRunGrowthOrderV1(t *testing.T, w *btWorld, in initial148CompleteBlockInputV1, tc icbGrowthOrderCaseV1, header [32]byte, rows map[Outpoint]UtxoEntry, workers int) {
+	t.Helper()
+	icbWithCandidateFrameV1(t, w, in, workers, func(f *initial148CompleteBlockFrameV1) {
+		var result initial148CompleteBlockResultV1
+		view := icbNewSpentCaptureV1(&result, icbPresentCountersV1(tc.counters[0], tc.counters[1]), rows)
+		derived := 0
+		derive := func() initial148RootReadOutcomeV1 {
+			derived++
+			return tc.outcome
+		}
+		err := f.candidateV1(view, derive, header, initial148PendingGeneratedV1(in), &result)
+		name := fmt.Sprintf("%s workers=%d", tc.name, workers)
+		if tc.check == nil {
+			logicalMDBXAssert(t, err == nil && derived == tc.derived, "%s control: %v derived=%d", name, err, derived)
+			view.assertDeliveredLive(t, name)
+			return
+		}
+		logicalMDBXAssert(t, err != nil && tc.check(err), "%s error: %T %v", name, err, err)
+		logicalMDBXAssert(t, derived == tc.derived, "%s derive calls %d, want %d", name, derived, tc.derived)
+		if tc.derived == 0 {
+			logicalMDBXAssert(t, f.outcome.required == (initial148RootReadOutcomeV1{}), "%s root work ran before refusal", name)
+		}
+		view.assertRetainedTerminal(t, name)
+	})
 }
 
 // TestInitial148CompleteBlockCandidateGrowthOrder is candidate-boundary
@@ -2675,6 +2846,7 @@ func icbRunGrowthOrderV1(t *testing.T, in initial148CompleteBlockInputV1, tc icb
 // Its local context does not establish public admission or source bindings.
 func TestInitial148CompleteBlockCandidateGrowthOrder(t *testing.T) {
 	kp := mustMLDSA87Keypair(t)
+	w := btNew(t)
 	rows := logicalGrowthParents(p2pkCovenantDataForPubkey(kp.PubkeyBytes()))
 	header := [32]byte{0x77}
 	for _, tc := range icbGrowthOrderCasesV1(header, errors.New("root read failed")) {
@@ -2683,7 +2855,7 @@ func TestInitial148CompleteBlockCandidateGrowthOrder(t *testing.T) {
 			icbCapAtV1(&in, tc.capFrom)
 		}
 		for _, workers := range []int{-1, 1, 4} {
-			icbRunGrowthOrderV1(t, in, tc, header, rows, workers)
+			icbRunGrowthOrderV1(t, w, in, tc, header, rows, workers)
 		}
 	}
 }
@@ -2696,7 +2868,8 @@ func TestInitial148CompleteBlockCandidateDisposal(t *testing.T) {
 	readCause := errors.New("root read failed")
 	accountCause := errors.New("counter unavailable")
 	for _, workers := range []int{-1, 1, 4} {
-		fx := icbH5FixtureV1(t, btNew(t))
+		w := btNew(t)
+		fx := icbH5FixtureV1(t, w)
 		generated := initial148PendingGeneratedV1(fx.in)
 		rows := map[Outpoint]UtxoEntry{
 			fx.c: {Value: 7, CovenantType: COV_TYPE_P2PK, CovenantData: validP2PKCovenantData(), CreationHeight: 4, CreatedByCoinbase: true},
@@ -2725,41 +2898,47 @@ func TestInitial148CompleteBlockCandidateDisposal(t *testing.T) {
 				return ok && x.Code == BLOCK_ERR_UTXO_ROOT_MISMATCH
 			}, 1},
 		} {
-			f := &initial148CompleteBlockFrameV1{input: fx.in, workers: workers, parallel: workers >= 0}
-			derived := 0
-			var result initial148CompleteBlockResultV1
-			view := icbNewSpentCaptureV1(&result, tc.counters, rows)
-			err := f.candidateV1(view, func() initial148RootReadOutcomeV1 {
-				derived++
-				return tc.outcome
-			}, fx.header.UtxoRoot, tc.scalar, &result)
-			name := fmt.Sprintf("%s workers=%d", tc.name, workers)
-			logicalMDBXAssert(t, err != nil && tc.check(err) && derived == tc.derived, "%s: %v derived=%d", name, err, derived)
-			if tc.scalar != generated {
-				// The scalar refusal returns before capV1: no callback can capture.
-				icbAssertTerminalV1(t, name, result.transition.spentInputs)
-				continue
-			}
-			view.assertRetainedTerminal(t, name)
+			icbWithCandidateFrameV1(t, w, fx.in, workers, func(f *initial148CompleteBlockFrameV1) {
+				derived := 0
+				var result initial148CompleteBlockResultV1
+				view := icbNewSpentCaptureV1(&result, tc.counters, rows)
+				err := f.candidateV1(view, func() initial148RootReadOutcomeV1 {
+					derived++
+					return tc.outcome
+				}, fx.header.UtxoRoot, tc.scalar, &result)
+				name := fmt.Sprintf("%s workers=%d", tc.name, workers)
+				logicalMDBXAssert(t, err != nil && tc.check(err) && derived == tc.derived, "%s: %v derived=%d", name, err, derived)
+				if tc.scalar != generated {
+					// The scalar refusal returns before capV1: no callback can capture.
+					icbAssertTerminalV1(t, name, result.transition.spentInputs)
+					return
+				}
+				view.assertRetainedTerminal(t, name)
+			})
 		}
 		// An unwind before accepted handoff disposes of the same source.
-		f := &initial148CompleteBlockFrameV1{input: fx.in, workers: workers, parallel: workers >= 0}
 		var result initial148CompleteBlockResultV1
 		unwind := icbNewSpentCaptureV1(&result, good, rows)
 		func() {
-			defer func() { logicalMDBXAssert(t, recover() != nil, "derive panic not propagated") }()
-			_ = f.candidateV1(unwind, func() initial148RootReadOutcomeV1 { panic("derive") }, fx.header.UtxoRoot, generated, &result)
+			defer func() {
+				got := recover()
+				logicalMDBXAssert(t, got == "derive", "unexpected derive panic value: %v", got)
+			}()
+			icbWithCandidateFrameV1(t, w, fx.in, workers, func(f *initial148CompleteBlockFrameV1) {
+				_ = f.candidateV1(unwind, func() initial148RootReadOutcomeV1 { panic("derive") }, fx.header.UtxoRoot, generated, &result)
+			})
 		}()
 		unwind.assertRetainedTerminal(t, "unwind")
 		// Root success keeps the source live for the accepted handoff.
-		f = &initial148CompleteBlockFrameV1{input: fx.in, workers: workers, parallel: workers >= 0}
-		result = initial148CompleteBlockResultV1{}
-		control := icbNewSpentCaptureV1(&result, good, rows)
-		err := f.candidateV1(control, func() initial148RootReadOutcomeV1 {
-			return initial148RootReadOutcomeV1{root: fx.header.UtxoRoot, derived: true}
-		}, fx.header.UtxoRoot, generated, &result)
-		logicalMDBXAssert(t, err == nil, "success must not dispose: %v", err)
-		control.assertDeliveredLive(t, "success")
+		icbWithCandidateFrameV1(t, w, fx.in, workers, func(f *initial148CompleteBlockFrameV1) {
+			var result initial148CompleteBlockResultV1
+			control := icbNewSpentCaptureV1(&result, good, rows)
+			err := f.candidateV1(control, func() initial148RootReadOutcomeV1 {
+				return initial148RootReadOutcomeV1{root: fx.header.UtxoRoot, derived: true}
+			}, fx.header.UtxoRoot, generated, &result)
+			logicalMDBXAssert(t, err == nil, "success must not dispose: %v", err)
+			control.assertDeliveredLive(t, "success")
+		})
 	}
 }
 
