@@ -39,8 +39,7 @@ func verifyMLDSAKeyAndSigQ(
 		return err
 	}
 	if sigQueue != nil {
-		sigQueue.Push(w.SuiteID, w.Pubkey, cryptoSig, digest, txerr(TX_ERR_SIG_INVALID, context+" signature invalid"))
-		return nil
+		return sigQueue.submit(w, cryptoSig, digest, context)
 	}
 	var ok bool
 	ok, err = verifySigWithRegistry(w.SuiteID, w.Pubkey, cryptoSig, digest, registry)
@@ -293,8 +292,7 @@ func validateHTLCSpendQ(
 		return err
 	}
 	if sigQueue != nil {
-		sigQueue.Push(sigItem.SuiteID, sigItem.Pubkey, cryptoSig, digest, txerr(TX_ERR_SIG_INVALID, "CORE_HTLC signature invalid"))
-		return nil
+		return sigQueue.submit(sigItem, cryptoSig, digest, "CORE_HTLC")
 	}
 	var sigOk bool
 	var verifyErr error
