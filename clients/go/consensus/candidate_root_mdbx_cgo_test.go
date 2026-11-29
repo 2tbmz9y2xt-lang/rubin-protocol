@@ -1406,8 +1406,8 @@ func TestCandidateRootWeightBoundary(t *testing.T) {
 				candidateRootOK(t, r, b.world.owner, b.input, b.want)
 				logicalMDBXAssert(t, sha3.Sum256(row.in.Raw) == digest, "boundary producer mutated the input")
 				err := candidateSolved(t, b.world, r, row.in, b.want)
-				tx, ok := err.(*TxError)
-				logicalMDBXAssert(t, ok && tx != nil && tx.Code == row.code && tx.Msg == row.diagnostic,
+				var tx *TxError
+				logicalMDBXAssert(t, errors.As(err, &tx) && tx != nil && any(err) == any(tx) && tx.Code == row.code && tx.Msg == row.diagnostic,
 					"boundary solved %v, want %s/%q", err, row.code, row.diagnostic)
 				btReservationsReleased(t, b.world.owner)
 			})

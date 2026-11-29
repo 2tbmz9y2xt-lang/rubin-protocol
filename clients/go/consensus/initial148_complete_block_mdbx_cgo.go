@@ -291,7 +291,7 @@ func initial148RetainedTariffV1(n uint64) uint64 {
 func initial148MinimumWitnessV1(registry *SuiteRegistry, shortSignatures bool) (uint64, bool) {
 	var minimum uint64
 	for _, params := range registry.suites {
-		if params.PubkeyLen < 0 || params.SigLen < 0 {
+		if min(params.PubkeyLen, params.SigLen) < 0 {
 			continue
 		}
 		sig := uint64(1)

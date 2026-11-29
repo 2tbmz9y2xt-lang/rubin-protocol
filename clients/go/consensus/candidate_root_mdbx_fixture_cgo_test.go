@@ -90,8 +90,8 @@ func icbFixtureQueueRefusalV1(t *testing.T, account *mdbx.OperationAccount, r *m
 	if code == "" {
 		logicalMDBXAssert(t, mdbx.IsOperationReservationCapacity(err), "queue capacity identity: %v", err)
 	} else {
-		selected, ok := err.(*TxError)
-		logicalMDBXAssert(t, ok && selected != nil && selected.Code == code && selected.Msg == message,
+		var selected *TxError
+		logicalMDBXAssert(t, errors.As(err, &selected) && selected != nil && any(err) == any(selected) && selected.Code == code && selected.Msg == message,
 			"queue refusal %T/%v, want %s/%q", err, err, code, message)
 	}
 	logicalMDBXAssert(t, !delivered && funded, "queue refusal returned a result or retained excess funding")
