@@ -412,7 +412,7 @@ func initial148CompleteStepsV1(input initial148CompleteBlockInputV1) (BlockBasic
 	if input.Height == 0 {
 		summary, err = initial148GenesisStepsV1(input.Raw, input.ExpectedTarget)
 	} else {
-		summary, err = ValidateInitial148BlockSteps1To12(input.Raw, input.ParentHash, input.ExpectedTarget, input.Height, input.ParentTimestamps)
+		summary, err = validateInitial148BlockSteps1To12(input.Raw, input.ParentHash, input.ExpectedTarget, input.Height, input.ParentTimestamps, input.Registry)
 	}
 	if err != nil {
 		return BlockBasicSummary{}, Initial148Header{}, err

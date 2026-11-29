@@ -82,13 +82,20 @@ func ValidateInitial148BlockBodyCommitments(raw []byte) error {
 // header Target is supplied to the actual Initial148PowCheck; expectedTarget is
 // only the retarget comparison. Every non-nil error returns the zero summary.
 func ValidateInitial148BlockSteps1To12(raw []byte, parentHash [32]byte, expectedTarget [32]byte, height uint64, parentTimestamps []uint64) (BlockBasicSummary, error) {
+	return validateInitial148BlockSteps1To12(raw, parentHash, expectedTarget, height, parentTimestamps, nil)
+}
+
+// validateInitial148BlockSteps1To12 is the same Section 25 steps 1-12 sequence
+// with the supplied explicit suite registry; a nil registry keeps the
+// registry-free default behavior.
+func validateInitial148BlockSteps1To12(raw []byte, parentHash [32]byte, expectedTarget [32]byte, height uint64, parentTimestamps []uint64, registry *SuiteRegistry) (BlockBasicSummary, error) {
 	if len(raw) > initial148BlockMaxBytes {
 		return BlockBasicSummary{}, ErrInitial148BlockCapacity
 	}
 	if !blockStepsContextValid(expectedTarget, height, parentTimestamps) {
 		return BlockBasicSummary{}, ErrBlockSteps1To12Context
 	}
-	p, err := initial148FirstPass(raw, nil)
+	p, err := initial148FirstPass(raw, registry)
 	if err != nil {
 		return BlockBasicSummary{}, err
 	}

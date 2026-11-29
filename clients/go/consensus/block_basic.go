@@ -48,7 +48,7 @@ func isCoinbaseTx(tx *Tx) bool {
 	if tx.TxNonce != 0 {
 		return false
 	}
-	if len(tx.Inputs) != 1 {
+	if len(tx.Inputs) != 1 || len(tx.Outputs) == 0 {
 		return false
 	}
 	if len(tx.Witness) != 0 {
