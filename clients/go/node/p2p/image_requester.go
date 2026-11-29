@@ -41,10 +41,7 @@ type ImageAnchor struct {
 	Root      [32]byte
 }
 
-// ImageUnits holds one positive limit per requester IMAGE unit (RUBIN_L1_P2P_AUX.md Sections 7.5 and 7.8). A session's
-// request IDs start at 1 and strictly increase across the rounds of the Service, with no reuse or wrap. Assignment
-// retirement releases current capacity. Pending write bytes, reply scratch and held ranges release at last use
-// (RUBIN_L1_P2P_AUX.md Sections 6.1 and 7.5).
+// ImageUnits holds positive per-peer or aggregate round limits (RUBIN_L1_P2P_AUX.md Sections 7.5 and 7.8).
 type ImageUnits struct {
 	CurrentAssignments  uint64
 	DistinctStarts      uint64
@@ -842,7 +839,6 @@ func writeImageFrame(session *peer, payload [imageRequestBytes]byte) error {
 	return session.writePostHandshakeFrame(messageGetUTXOImage, payload[:], time.Time{})
 }
 
-// endBeforeWrite records write authorization with writeMu held. A refusal releases the pending bytes.
 func (r *ImageRound) endBeforeWrite(inst *imageInstance, holdsWrite bool) (bool, error) {
 	req := r.service.imageRequester
 	req.mu.Lock()

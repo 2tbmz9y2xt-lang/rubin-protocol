@@ -24,7 +24,6 @@ type imageSession struct {
 	currentByID map[uint64]*imageInstance
 }
 
-// indexCurrentLocked binds the admitted ID to its exact registration and instance.
 func (s *imageSession) indexCurrentLocked(inst *imageInstance) {
 	if s.currentByID == nil {
 		s.currentByID = make(map[uint64]*imageInstance)
@@ -32,7 +31,6 @@ func (s *imageSession) indexCurrentLocked(inst *imageInstance) {
 	s.currentByID[inst.query.RequestID] = inst
 }
 
-// unindexCurrentLocked removes only the attachment owned by the retiring instance.
 func (s *imageSession) unindexCurrentLocked(inst *imageInstance) {
 	id := inst.query.RequestID
 	if s.currentByID[id] != inst {
@@ -333,7 +331,8 @@ func (s *Service) finishImageRequester() {
 	for session := range req.sessions {
 		req.detachImageSessionLocked(session)
 	}
-	for outcome := range req.held {
+	for outcome, owner := range req.held {
+		owner.outcomes = nil
 		req.discardImageOutcomeLocked(outcome)
 	}
 }

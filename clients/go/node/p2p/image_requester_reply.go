@@ -10,8 +10,7 @@ import (
 
 var errImageHolderLimit = errors.New("image requester: verified range exceeds holder capacity")
 
-// ImageAttribution identifies a verified response in its current body-round scope
-// (RUBIN_L1_P2P_AUX.md Section 7.8).
+// ImageAttribution identifies a verified response in its current body-round scope (RUBIN_L1_P2P_AUX.md Section 7.8).
 type ImageAttribution struct {
 	generation *imageGeneration
 }
@@ -35,24 +34,29 @@ func (g *imageGeneration) record(ready bool) {
 	g.pending++
 }
 
-// ValidFor reports current attribution for the supplied round, source, anchor and
-// body hash. It takes no Service lease and has no admission effect.
+// ValidFor reads the exact round, source, anchor and body scope without taking a lease.
 func (a *ImageAttribution) ValidFor(supplied *ImageRound, sourceID string, anchor ImageAnchor, expectedBodyHash [32]byte) bool {
-	if a == nil || a.generation == nil || supplied == nil {
+	if a == nil || supplied == nil {
 		return false
 	}
-	round := *supplied
-	if !round.probe {
+	round, generation := *supplied, a.generation
+	if generation == nil || !round.probe {
 		return false
 	}
-	req := round.service.imageRequester
+	if !round.readImageAttribution(generation, sourceID, anchor, expectedBodyHash, false) {
+		return false
+	}
+	if round.service.cfg.Now().After(round.roundDeadline) {
+		return false
+	}
+	return round.readImageAttribution(generation, sourceID, anchor, expectedBodyHash, true) && round.ctx.Err() == nil
+}
+
+func (r *ImageRound) readImageAttribution(g *imageGeneration, sourceID string, anchor ImageAnchor, bodyHash [32]byte, checkOpen bool) bool {
+	req := r.service.imageRequester
 	req.mu.Lock()
 	defer req.mu.Unlock()
-	if !round.matchesImageAttributionLocked(a.generation, sourceID, anchor, expectedBodyHash) {
-		return false
-	}
-	now := round.service.cfg.Now()
-	return !now.After(round.roundDeadline) && round.service.workAuthorized() && round.ctx.Err() == nil
+	return r.matchesImageAttributionLocked(g, sourceID, anchor, bodyHash) && (!checkOpen || r.service.workAuthorized())
 }
 
 func (r *ImageRound) matchesImageAttributionLocked(g *imageGeneration, sourceID string, anchor ImageAnchor, bodyHash [32]byte) bool {
@@ -61,7 +65,7 @@ func (r *ImageRound) matchesImageAttributionLocked(g *imageGeneration, sourceID 
 		return false
 	}
 	key := imageQualificationKey{session: session, bodyHash: bodyHash}
-	return r.qualified[key] == g && r.ctx.Err() == nil
+	return r.qualified[key] == g
 }
 
 func (r *imageRoundUsage) qualifyImageReplyLocked(key imageQualificationKey) *ImageAttribution {
@@ -121,7 +125,6 @@ func (r *ImageRound) discardImageOutcomesLocked() {
 	r.outcomes = nil
 }
 
-// handleOptionalImageReply accepts only requester reply commands on the worker's frame lease.
 func (p *peer) handleOptionalImageReply(frame message) error {
 	ceiling := imageReplyPayloadCap(frame.Command)
 	if ceiling == 0 || p.service == nil || !p.service.cfg.EnableImageRequester {
@@ -200,7 +203,6 @@ func (req *imageRequester) imageReplyCurrentLocked(p *peer, inst *imageInstance)
 	return inst.session.currentByID[q.RequestID] == inst && req.current[imageKey{inst.round.anchor, q.StartKey}] == inst
 }
 
-// chargeImageReplyLocked checks and applies per-source and aggregate deltas in the same span.
 func (inst *imageInstance) chargeImageReplyLocked(delta imageUnitVector) bool {
 	r := &inst.round
 	perPeer := r.perPeer[inst.session]
@@ -261,8 +263,7 @@ func (w *imageReplyWork) admitProofLocked(now time.Time) bool {
 	return true
 }
 
-// imageProofDelta uses the successful chunk layout's 129..2097152 byte envelope.
-// The resulting bounds on leaves, edges and visits keep the arithmetic in uint64.
+// imageProofDelta bounds leaves, edges and visits using the admitted frame length.
 func imageProofDelta(n uint64) imageUnitVector {
 	t, e := min(37447, (n-129)/56), min(576, (n-129)/34)
 	h, frontier := uint64(1), uint64(1)
@@ -306,7 +307,6 @@ func (w *imageReplyWork) finishProof(result consensus.UTXOImageRange, verified b
 	inst.round.wakeImageWaitersLocked()
 }
 
-// imageRangeHolderBytes measures an independently owned verified range within the original frame bound.
 func imageRangeHolderBytes(r *consensus.UTXOImageRange) uint64 {
 	total := 128 + 128*uint64(len(r.Entries)) + 40*uint64(len(r.RightEdge))
 	for i := range r.Entries {
