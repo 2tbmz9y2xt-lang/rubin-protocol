@@ -176,7 +176,7 @@ func (in *CandidateRootInput) fundAndDeriveV1(reader *mdbx.Reader, scope *mdbx.C
 	if !blockStepsContextValid(in.ExpectedTarget, in.Selection.Height, in.ParentTimestamps) {
 		return initial148RootReadOutcomeV1{}, ErrBlockSteps1To12Context
 	}
-	w, ok := initial148ValidationTariffV1(in.Raw, in.Registry, &in.CapRegistry.registry, in.Rotation.rotation, in.ParentTimestamps)
+	w, ok := initial148ValidationTariffV1(in.Raw, in.Registry, &in.CapRegistry.registry, in.Rotation.rotation, in.ParentTimestamps, true)
 	if !ok {
 		// Saturation is above the scope ceiling and selects the owner's capacity refusal.
 		w = math.MaxUint64

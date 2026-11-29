@@ -194,7 +194,7 @@ func initial148CompleteTargetContextV1(input initial148CompleteBlockInputV1) boo
 }
 
 func initial148CompleteTariffV1(input initial148CompleteBlockInputV1) (uint64, bool) {
-	total, ok := initial148ValidationTariffV1(input.Raw, input.Registry, input.CapRegistry, input.Rotation, input.ParentTimestamps)
+	total, ok := initial148ValidationTariffV1(input.Raw, input.Registry, input.CapRegistry, input.Rotation, input.ParentTimestamps, false)
 	if !ok {
 		return 0, false
 	}
@@ -202,8 +202,8 @@ func initial148CompleteTariffV1(input initial148CompleteBlockInputV1) (uint64, b
 	return total, carry == 0 && total <= math.MaxInt64
 }
 
-func initial148ValidationTariffV1(raw []byte, suites *SuiteRegistry, caps *validatedLogicalStateCapRegistry, rotation RotationProvider, times []uint64) (uint64, bool) {
-	m, ok := initial148MinimumWitnessV1(suites)
+func initial148ValidationTariffV1(raw []byte, suites *SuiteRegistry, caps *validatedLogicalStateCapRegistry, rotation RotationProvider, times []uint64, shortSignatures bool) (uint64, bool) {
+	m, ok := initial148MinimumWitnessV1(suites, shortSignatures)
 	if !ok {
 		return 0, false
 	}
@@ -286,18 +286,16 @@ func initial148RetainedTariffV1(n uint64) uint64 {
 }
 
 // initial148MinimumWitnessV1 counts the minimum registered witness width: suite
-// byte, both CompactSizes and the signature bytes. The genesis suite keeps its
-// exact SigLen+1 width; another registered suite can carry a parse-permitted
-// one-byte signature. Negative lengths admit no task; zero means no eligible
-// suite.
-func initial148MinimumWitnessV1(registry *SuiteRegistry) (uint64, bool) {
+// byte, both CompactSizes and the signature bytes. Short mode allows a one-byte
+// signature outside suite 0x01. Zero means no eligible suite.
+func initial148MinimumWitnessV1(registry *SuiteRegistry, shortSignatures bool) (uint64, bool) {
 	var minimum uint64
 	for _, params := range registry.suites {
 		if params.PubkeyLen < 0 || params.SigLen < 0 {
 			continue
 		}
 		sig := uint64(1)
-		if params.SuiteID == SUITE_ID_ML_DSA_87 {
+		if !shortSignatures || params.SuiteID == SUITE_ID_ML_DSA_87 {
 			// Nonnegative int lengths are at most MaxInt64; widen before +1.
 			sig = uint64(params.SigLen) + 1
 		}
@@ -592,7 +590,7 @@ func (f *initial148CompleteBlockFrameV1) connectV1(view logicalStateView) (*conn
 
 // withInitial148QueueV1 funds queue growth beyond the prepaid connect and cap costs.
 func withInitial148QueueV1(account *mdbx.OperationAccount, n uint64, workers int, registry *SuiteRegistry, use func(*SigCheckQueue) error) error {
-	m, ok := initial148MinimumWitnessV1(registry)
+	m, ok := initial148MinimumWitnessV1(registry, false)
 	connect, capWork, funded, phasesOK := initial148BodyPhasesV1(n, m)
 	if !ok || !phasesOK {
 		return localLogicalStateFailure("complete initial148 reservation exceeds integer domain")

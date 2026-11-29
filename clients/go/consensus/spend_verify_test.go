@@ -216,9 +216,10 @@ func TestP2PKShortRegisteredSignatureOrder(t *testing.T) {
 		code      ErrorCode
 		message   string
 		signature []byte
+		queued    int
 	}{
-		{"sighash_type", "TX_ERR_SIGHASH_TYPE_INVALID", "invalid sighash_type", []byte{0x04}},
-		{"verification", "TX_ERR_SIG_INVALID", "CORE_P2PK signature invalid", []byte{SIGHASH_ALL}},
+		{"sighash_type", "TX_ERR_SIGHASH_TYPE_INVALID", "invalid sighash_type", []byte{0x04}, 0},
+		{"verification", "TX_ERR_SIG_INVALID", "CORE_P2PK signature invalid", []byte{SIGHASH_ALL}, 1},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			w := WitnessItem{SuiteID: 0x02, Pubkey: pub, Signature: append([]byte(nil), row.signature...)}
@@ -226,24 +227,30 @@ func TestP2PKShortRegisteredSignatureOrder(t *testing.T) {
 			env := testSpendSigEnv{tx: tx, inputIndex: inputIndex, inputValue: inputValue, chainID: chainID, blockHeight: 1, rotation: rotation, registry: registry}
 			assertTxErrCodeMsg(t, validateP2PKSpendAtHeight(testP2PKSpendCheck(entry, w, env)), row.code, row.message)
 			t.Run("queued", func(t *testing.T) {
-				queue := NewSigCheckQueue(1).WithRegistry(registry)
-				err := validateP2PKSpendQ(entry, w, tx, inputIndex, inputValue, chainID, 1, nil, queue, rotation, registry)
-				if err != nil {
-					assertTxErrCodeMsg(t, err, row.code, row.message)
-					if queue.Len() != 0 {
-						t.Fatalf("inline refusal queued %d signature checks", queue.Len())
-					}
-					return
-				}
-				if queue.Len() != 1 {
-					t.Fatalf("queued tasks %d, want 1", queue.Len())
-				}
-				assertTxErrCodeMsg(t, queue.Flush(), row.code, row.message)
-				if queue.Len() != 0 {
-					t.Fatalf("flush retained %d signature checks", queue.Len())
-				}
+				assertQueuedP2PKError(t, entry, w, env, row.queued, row.code, row.message)
 			})
 		})
+	}
+}
+
+func assertQueuedP2PKError(t *testing.T, entry UtxoEntry, witness WitnessItem, env testSpendSigEnv, queued int, code ErrorCode, message string) {
+	t.Helper()
+	queue := NewSigCheckQueue(1).WithRegistry(env.registry)
+	err := validateP2PKSpendQ(entry, witness, env.tx, env.inputIndex, env.inputValue, env.chainID, env.blockHeight, nil, queue, env.rotation, env.registry)
+	if queued == 0 {
+		assertTxErrCodeMsg(t, err, code, message)
+	} else if err != nil {
+		t.Fatalf("queued S4 returned %v, want deferred verification", err)
+	}
+	if queue.Len() != queued {
+		t.Fatalf("queued tasks %d, want %d", queue.Len(), queued)
+	}
+	if queued == 0 {
+		return
+	}
+	assertTxErrCodeMsg(t, queue.Flush(), code, message)
+	if queue.Len() != 0 {
+		t.Fatalf("flush retained %d signature checks", queue.Len())
 	}
 }
 

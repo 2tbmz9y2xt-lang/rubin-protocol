@@ -11,6 +11,93 @@ import (
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx"
 )
 
+func TestInitial148CompleteBlockFixtureQueueFunding(t *testing.T) {
+	key := icbKeyV1(t)
+	w, base, spend, entries := candidateDescriptorParent(t, key)
+	spend.Witness[0] = WitnessItem{SuiteID: 0x02, Pubkey: key.PubkeyBytes()}
+	cov := spend.Outputs[0].CovenantData
+	next := base
+	var cb Outpoint
+	next.Raw, cb = candidateFrameWithCovenant(t, next.Selection.Parent, 1, cov)
+	entries[cb] = btEntry(1, COV_TYPE_P2PK, cov, next.Selection.Height, true)
+	want := canonicalUTXORoot(entries)
+	next.Raw = candidateMineRoot(t, next.Raw, want)
+	for _, row := range []struct {
+		name     string
+		selector byte
+		free     uint64
+		code     ErrorCode
+		message  string
+	}{
+		{"missing_input", 0x01, 0, "TX_ERR_MISSING_UTXO", "utxo not found"},
+		{"sighash_type", 0x04, 511, "TX_ERR_SIGHASH_TYPE_INVALID", "invalid sighash_type"},
+		{"short_signature/one_short", 0x01, 511, "", ""},
+		{"short_signature/exact", 0x01, 512, "TX_ERR_SIG_INVALID", "CORE_P2PK signature invalid"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			in := candidateShortInput(t, base, spend, []byte{row.selector}, row.name == "missing_input")
+			logicalMDBXAssert(t, len(in.Raw) == 3002 && Initial148PowCheck(in.Raw[:148], in.ExpectedTarget) == nil,
+				"short frame width or PoW: %d bytes", len(in.Raw))
+			t.Logf("queued raw %x, retry raw %x, retry root %x", sha3_256(in.Raw), sha3_256(next.Raw), want)
+			// The short body has one spend and two creates. Its full-width task allowance is zero.
+			const validation, required = 30_040_625, 135_336
+			reserved := icbLaneV1 - validation - required - row.free
+			icbFixtureQueueV1(t, w, candidateCompleteInput(in), candidateCompleteInput(next), want, validation, reserved, row.free, row.code, row.message)
+		})
+	}
+}
+
+func icbFixtureQueueV1(t *testing.T, w *btWorld, in, next initial148CompleteBlockInputV1, want [32]byte, validation, held, free uint64, code ErrorCode, message string) {
+	t.Helper()
+	icbWithAccountV1(t, w, func(account *mdbx.OperationAccount) {
+		candidateView(t, w, func(r *mdbx.Reader) {
+			var live uint64
+			probe := func(site uint32) {
+				if site == 1 {
+					live = mdbx.FixtureReservationLive(w.owner)
+				}
+			}
+			reads, obsErr := mdbx.FixturePairReadObservation(w.s, probe, func() {
+				err := account.WithReservation(held, func() error {
+					icbFixtureQueueRefusalV1(t, account, r, in, held+validation, code, message)
+					return nil
+				})
+				logicalMDBXAssert(t, err == nil, "queue obstruction: %v", err)
+			})
+			var delivered bool
+			out, err := withInitial148CompleteBlockParallelV1(account, next, 2, func(validate func(*mdbx.Reader) (*initial148CompleteBlockResultV1, error)) error {
+				result, err := validate(r)
+				delivered = result != nil
+				return err
+			})
+			logicalMDBXAssert(t, err == nil && delivered && out.attempted && out.required.derived && out.required.root == want,
+				"same Reader and account retry: root %x, want %x, error %v", out.required.root, want, err)
+			logicalMDBXAssert(t, obsErr == nil && reads.Gets == 1 && reads.Writes == 0 && live == icbLaneV1-free,
+				"OLD read charge %d, expected %d; native events %+v/%v", live, uint64(icbLaneV1)-free, reads, obsErr)
+		})
+	})
+}
+
+func icbFixtureQueueRefusalV1(t *testing.T, account *mdbx.OperationAccount, r *mdbx.Reader, in initial148CompleteBlockInputV1, held uint64, code ErrorCode, message string) {
+	t.Helper()
+	var delivered, funded bool
+	out, err := withInitial148CompleteBlockParallelV1(account, in, 2, func(validate func(*mdbx.Reader) (*initial148CompleteBlockResultV1, error)) error {
+		result, err := validate(r)
+		funded = icbHoldsExactlyV1(account, held)
+		delivered = result != nil
+		return err
+	})
+	if code == "" {
+		logicalMDBXAssert(t, mdbx.IsOperationReservationCapacity(err), "queue capacity identity: %v", err)
+	} else {
+		selected, ok := err.(*TxError)
+		logicalMDBXAssert(t, ok && selected != nil && selected.Code == code && selected.Msg == message,
+			"queue refusal %T/%v, want %s/%q", err, err, code, message)
+	}
+	logicalMDBXAssert(t, !delivered && funded, "queue refusal returned a result or retained excess funding")
+	logicalMDBXAssert(t, out.attempted && any(out.validationErr) == any(err) && out.required == (initial148RootReadOutcomeV1{}), "queue refusal outcome: %+v", out)
+}
+
 func TestCandidateRootFixtureOrder(t *testing.T) {
 	t.Run("trailing_bytes", candidateTrailingBytesBeforeReads)
 	t.Run("transaction_before_binding", func(t *testing.T) {
@@ -527,15 +614,20 @@ func candidateDifferentGeneration(t *testing.T, mode string, scenario uint8) {
 	if mode != "missing_tip" {
 		candidateSeedTip(t, s.world, in.Selection.Parent, 3, mode == "malformed_tip")
 	}
-	evidence, err := mdbx.FixtureCanonicalTipStep(s.world.s, scenario, nil, nil, false, func() {
-		viewErr := s.world.s.View(func(r *mdbx.Reader) error {
-			err := candidateRootStale(t, r, s.world, in)
-			candidateReadControl(t, r)
-			return err
+	viewErr := s.world.s.View(func(r *mdbx.Reader) error {
+		var cursor mdbx.CanonicalTipStepFixtureEvidence
+		var cursorErr, stale error
+		reads, readErr := mdbx.FixturePairReadObservation(s.world.s, nil, func() {
+			cursor, cursorErr = mdbx.FixtureCanonicalTipStep(s.world.s, scenario, nil, nil, false, func() {
+				stale = candidateRootStale(t, r, s.world, in)
+			})
 		})
-		logicalMDBXAssert(t, errors.Is(viewErr, mdbx.ErrCandidateParentNotCurrent), "stale View error: %v", viewErr)
+		candidateReadControl(t, r)
+		logicalMDBXAssert(t, readErr == nil && reads.Gets == 1 && reads.Writes == 0, "unselected generation native reads: %+v/%v", reads, readErr)
+		logicalMDBXAssert(t, cursorErr == nil && cursor == (mdbx.CanonicalTipStepFixtureEvidence{}), "unselected generation cursor: %+v/%v", cursor, cursorErr)
+		return stale
 	})
-	logicalMDBXAssert(t, err == nil && evidence == (mdbx.CanonicalTipStepFixtureEvidence{}), "unselected generation cursor: %+v/%v", evidence, err)
+	logicalMDBXAssert(t, errors.Is(viewErr, mdbx.ErrCandidateParentNotCurrent), "stale View error: %v", viewErr)
 	candidateView(t, s.world, func(r *mdbx.Reader) { candidateReadControl(t, r) })
 	in.Selection.Generation = 3
 	candidateCheckMatchingTip(t, s.world, in, mode, scenario)

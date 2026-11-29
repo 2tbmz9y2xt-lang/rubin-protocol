@@ -144,25 +144,7 @@ func registeredValidationP2PK(t *testing.T, c registeredValidationCase, full *Su
 		assertTxErrCodeMsg(t, validateP2PKSpendAtHeight(testP2PKSpendCheck(entry, witness, env)), ErrorCode(c.Err), c.Message)
 		return
 	}
-	queue := NewSigCheckQueue(1).WithRegistry(full)
-	err = validateP2PKSpendQ(entry, witness, tx, inputIndex, inputValue, chainID, 1, nil, queue, env.rotation, full)
-	if c.Queued == 0 {
-		assertTxErrCodeMsg(t, err, ErrorCode(c.Err), c.Message)
-		if queue.Len() != 0 {
-			t.Fatalf("inline refusal queued %d signature checks", queue.Len())
-		}
-		return
-	}
-	if err != nil {
-		t.Fatalf("queued S4 returned %v, want deferred verification", err)
-	}
-	if queue.Len() != 1 {
-		t.Fatalf("queued tasks %d, want 1", queue.Len())
-	}
-	assertTxErrCodeMsg(t, queue.Flush(), ErrorCode(c.Err), c.Message)
-	if queue.Len() != 0 {
-		t.Fatalf("flush retained %d signature checks", queue.Len())
-	}
+	assertQueuedP2PKError(t, entry, witness, env, c.Queued, ErrorCode(c.Err), c.Message)
 }
 
 func registeredValidationCoinbase(t *testing.T, c registeredValidationCase) {
