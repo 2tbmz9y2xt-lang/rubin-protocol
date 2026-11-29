@@ -1023,7 +1023,9 @@ func checkReplyProof(t *testing.T, name string) {
 	if name == "VerifyReached" {
 		want.Diagnostic, want.Range = "", &consensus.UTXOImageRange{Entries: first, Terminal: true}
 	}
-	f.requireWaitingReply(r, q, want, nil, func() { f.deliver(0, replyChunk, replyChunkBytes(q, proof.entries, proof.pred, proof.left, proof.right)) })
+	f.requireWaitingReply(r, q, want, nil, func() {
+		f.deliver(0, replyChunk, replyChunkBytes(q, proof.entries, proof.pred, proof.left, proof.right))
+	})
 	trace.requireCount(t, "verify", 1)
 	f.requireEmpty(r, proof.start, errImageNoAssignment)
 	f.requireEmpty(r, 0xea, context.Canceled)
