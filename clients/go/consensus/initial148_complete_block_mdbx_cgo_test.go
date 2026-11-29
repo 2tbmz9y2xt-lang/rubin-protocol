@@ -205,12 +205,11 @@ func TestInitial148CompleteBlockBodyTariffLiteral(t *testing.T) {
 }
 
 // icbFundedQueueV1 checks restored capacity while the validation grant is live.
-func icbFundedQueueV1(t *testing.T, n int, use func(queue *SigCheckQueue, account *mdbx.OperationAccount, held, free uint64), limits ...uint64) {
+func icbFundedQueueV1(t *testing.T, n, validation uint64, use func(queue *SigCheckQueue, account *mdbx.OperationAccount, held, free uint64), limits ...uint64) {
 	t.Helper()
 	owner, err := mdbx.NewOperationReservationOwner(805_306_368)
 	logicalMDBXAssert(t, err == nil, "queue reservation owner: %v", err)
 	err = owner.WithOperation(mdbx.TreeOperation, func(account *mdbx.OperationAccount) error {
-		validation := icbW5V1(n)
 		registry := DefaultSuiteRegistry()
 		return account.WithPhaseReservationV1(validation, 0, func(func() error) error {
 			for _, free := range limits {
@@ -236,8 +235,9 @@ func icbFundedQueueV1(t *testing.T, n int, use func(queue *SigCheckQueue, accoun
 }
 
 func icbPartialQueueV1(t *testing.T) {
+	const partial, covered = 15_501_234, 15_501_291
 	item := WitnessItem{SuiteID: 0x01, Pubkey: icbKeyV1(t).PubkeyBytes(), Signature: []byte{0x01}}
-	icbFundedQueueV1(t, 15_501_234, func(q *SigCheckQueue, account *mdbx.OperationAccount, held, _ uint64) {
+	icbFundedQueueV1(t, partial, icbW5V1(partial), func(q *SigCheckQueue, account *mdbx.OperationAccount, held, _ uint64) {
 		submit := icbPrepaidQueueV1(t, q, item)
 		prepaid := q.mark()
 		err := account.WithReservation(1, func() error {
@@ -255,7 +255,7 @@ func icbPartialQueueV1(t *testing.T) {
 		err = submit()
 		logicalMDBXAssert(t, err == nil && q.Len() == 2145 && icbHoldsExactlyV1(account, held+507), "funded slot after rollback: %d/%v", q.Len(), err)
 	}, 507)
-	icbFundedQueueV1(t, 15_501_291, func(q *SigCheckQueue, account *mdbx.OperationAccount, held, free uint64) {
+	icbFundedQueueV1(t, covered, icbW5V1(covered), func(q *SigCheckQueue, account *mdbx.OperationAccount, held, free uint64) {
 		submit := icbPrepaidQueueV1(t, q, item)
 		err := submit()
 		logicalMDBXAssert(t, err == nil && q.Len() == 2145 && icbHoldsExactlyV1(account, held), "fully covered submit: queue %d, error %v", q.Len(), err)
@@ -280,6 +280,7 @@ func icbPrepaidQueueV1(t *testing.T, q *SigCheckQueue, item WitnessItem) func() 
 
 func icbHTLCQueueV1(t *testing.T) {
 	const index, amount = 0, 1000
+	const n = 14_000
 	key := icbKeyV1(t)
 	pub := key.PubkeyBytes()
 	refund := sha3.Sum256(pub)
@@ -306,7 +307,7 @@ func icbHTLCQueueV1(t *testing.T) {
 	htlc := func(q *SigCheckQueue) error {
 		return validateHTLCSpendQ(entry, path, item, tx, index, amount, chain, 10, 0, nil, q, nil, q.registry)
 	}
-	icbFundedQueueV1(t, 14_000, func(q *SigCheckQueue, account *mdbx.OperationAccount, held, free uint64) {
+	icbFundedQueueV1(t, n, icbW5V1(n), func(q *SigCheckQueue, account *mdbx.OperationAccount, held, free uint64) {
 		icbAssertHTLCQueueV1(t, q, account, held, free, prior, htlc)
 	}, 1023, 1024)
 }
@@ -325,13 +326,13 @@ func icbAssertHTLCQueueV1(t *testing.T, q *SigCheckQueue, account *mdbx.Operatio
 		var result *connectBlockInputViewResult
 		completed := true
 		settleBlockQueueInterval(q, &completed, &result, &err)
-		logicalMDBXAssert(t, err == prior, "HTLC immediate selection: %v", err)
+		logicalMDBXAssert(t, any(err) == any(prior), "HTLC immediate selection: %v", err)
 	} else {
 		logicalMDBXAssert(t, err == nil && q.Len() == 3, "HTLC at 1024: queue %d, error %v", q.Len(), err)
 		held += 512
 	}
 	logicalMDBXAssert(t, icbHoldsExactlyV1(account, held+512), "HTLC submit charge with %d bytes free", free)
-	logicalMDBXAssert(t, q.Flush() == prior && mustTxErrCode(t, prior) == "TX_ERR_SIG_INVALID" && q.Len() == 0, "earlier signature outcome or queue cleanup")
+	logicalMDBXAssert(t, any(q.Flush()) == any(prior) && mustTxErrCode(t, prior) == "TX_ERR_SIG_INVALID" && q.Len() == 0, "earlier signature outcome or queue cleanup")
 }
 
 func TestInitial148CompleteBlockMinimumWitness(t *testing.T) {
@@ -746,7 +747,7 @@ func icbAssertEntryReservationV1(t *testing.T, account *mdbx.OperationAccount, i
 		return stop
 	})
 	if fit {
-		logicalMDBXAssert(t, calls == 1 && err == stop && out == (initial148CompleteBlockOutcomeV1{}), "parallel=%v exact W residual: calls=%d err=%v", parallel, calls, err)
+		logicalMDBXAssert(t, calls == 1 && any(err) == any(stop) && out == (initial148CompleteBlockOutcomeV1{}), "parallel=%v exact W residual: calls=%d err=%v", parallel, calls, err)
 		return
 	}
 	logicalMDBXAssert(t, calls == 0 && mdbx.IsOperationReservationCapacity(err) && out == (initial148CompleteBlockOutcomeV1{}), "parallel=%v W-1 residual: calls=%d err=%v", parallel, calls, err)

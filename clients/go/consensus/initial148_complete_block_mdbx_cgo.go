@@ -560,7 +560,7 @@ func (f *initial148CompleteBlockFrameV1) connectV1(view logicalStateView) (*conn
 	}
 	generated := in.AlreadyGenerated
 	var result *connectBlockInputViewResult
-	err = withInitial148QueueV1(f.account, len(in.Raw), f.workers, in.Registry, func(queue *SigCheckQueue) error {
+	err = withInitial148QueueV1(f.account, uint64(len(in.Raw)), f.workers, in.Registry, func(queue *SigCheckQueue) error {
 		var err error
 		result, err = connectBlockInputViewQueued(work, queue, generated)
 		return err
@@ -569,17 +569,17 @@ func (f *initial148CompleteBlockFrameV1) connectV1(view logicalStateView) (*conn
 }
 
 // withInitial148QueueV1 funds queue growth beyond the prepaid connect and cap costs.
-func withInitial148QueueV1(account *mdbx.OperationAccount, n, workers int, registry *SuiteRegistry, use func(*SigCheckQueue) error) error {
+func withInitial148QueueV1(account *mdbx.OperationAccount, n uint64, workers int, registry *SuiteRegistry, use func(*SigCheckQueue) error) error {
 	m, ok := initial148MinimumWitnessV1(registry)
-	connect, capWork, funded, phasesOK := initial148BodyPhasesV1(uint64(n), m)
+	connect, capWork, funded, phasesOK := initial148BodyPhasesV1(n, m)
 	if !ok || !phasesOK {
 		return localLogicalStateFailure("complete initial148 reservation exceeds integer domain")
 	}
 	headroom := max(connect, capWork) - connect
 	return account.WithGrowingReservationV1(func(grow func(uint64) error) error {
 		queue := NewSigCheckQueue(workers).WithRegistry(registry)
-		queue.admit = func(retained int) error {
-			if uint64(retained) < funded {
+		queue.admit = func(retained uint64) error {
+			if retained < funded {
 				return nil
 			}
 			credit := min(headroom, 512)
@@ -589,7 +589,7 @@ func withInitial148QueueV1(account *mdbx.OperationAccount, n, workers int, regis
 				}
 			}
 			headroom -= credit
-			funded = uint64(retained) + 1
+			funded = retained + 1
 			return nil
 		}
 		return use(queue)
