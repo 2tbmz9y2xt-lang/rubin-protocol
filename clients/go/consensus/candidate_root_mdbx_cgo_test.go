@@ -124,7 +124,8 @@ func initial148Steps1To12Code(in CandidateRootInput) (ErrorCode, error) {
 	frame.ParentTimestamps = in.ParentTimestamps
 	frame.Registry = in.Registry
 	_, _, err := initial148CompleteStepsV1(frame)
-	if te, ok := err.(*TxError); ok {
+	var te *TxError
+	if errors.As(err, &te) && te != nil && any(err) == any(te) {
 		return te.Code, err
 	}
 	return "", err
@@ -132,8 +133,8 @@ func initial148Steps1To12Code(in CandidateRootInput) (ErrorCode, error) {
 
 func mustCandidateCode(t *testing.T, err error) ErrorCode {
 	t.Helper()
-	te, ok := err.(*TxError)
-	logicalMDBXAssert(t, ok, "candidate error type %T: %v", err, err)
+	var te *TxError
+	logicalMDBXAssert(t, errors.As(err, &te) && te != nil && any(err) == any(te), "candidate error type %T: %v", err, err)
 	return te.Code
 }
 
