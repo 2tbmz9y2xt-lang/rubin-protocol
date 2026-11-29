@@ -16,14 +16,13 @@ import (
 )
 
 type candidateScene struct {
-	world   *btWorld
-	seed    blockTreeRequestV1
-	parent  mdbx.TreeEndpointV1
-	entries map[Outpoint]UtxoEntry
-	funding Outpoint
-	other   Outpoint
-	key     *MLDSA87Keypair
-	cov     []byte
+	world          *btWorld
+	seed           blockTreeRequestV1
+	parent         mdbx.TreeEndpointV1
+	entries        map[Outpoint]UtxoEntry
+	funding, other Outpoint
+	key            *MLDSA87Keypair
+	cov            []byte
 }
 
 func newCandidateScene(t *testing.T, height uint64) candidateScene {
@@ -110,14 +109,21 @@ func candidateRootOK(t *testing.T, r *mdbx.Reader, o *mdbx.OperationReservationO
 	return got
 }
 
+func candidateAssertTxError(t *testing.T, err error, code ErrorCode, diagnostic string) *TxError {
+	t.Helper()
+	var tx *TxError
+	logicalMDBXAssert(t, errors.As(err, &tx) && tx != nil && any(err) == any(tx) && tx.Code == code && tx.Msg == diagnostic,
+		"candidate error %T/%v, want %s/%q", err, err, code, diagnostic)
+	return tx
+}
+
 func candidateTxError(t *testing.T, r *mdbx.Reader, o *mdbx.OperationReservationOwner, in CandidateRootInput, code ErrorCode, diagnostic string) *TxError {
 	t.Helper()
 	tail := [40]byte(in.Raw[108:148])
 	got, err := DeriveCandidateUTXORootV1(r, o, in)
 	initial148Unchanged(t, in.Raw[108:148], tail[:])
-	var tx *TxError
-	logicalMDBXAssert(t, got == [32]byte{} && errors.As(err, &tx) && tx != nil && any(err) == any(tx) && tx.Code == code && tx.Msg == diagnostic,
-		"candidate first result %x/%v, want %s/%q", got, err, code, diagnostic)
+	logicalMDBXAssert(t, got == [32]byte{}, "candidate error returned digest %x", got)
+	tx := candidateAssertTxError(t, err, code, diagnostic)
 	_, _, logical := InspectCandidateRootFailure(err)
 	logicalMDBXAssert(t, !logical, "candidate transaction error classified as logical state failure: %v", err)
 	return tx
@@ -132,10 +138,7 @@ func mustCandidateCode(t *testing.T, err error) ErrorCode {
 
 func candidateView(t *testing.T, w *btWorld, use func(*mdbx.Reader)) {
 	t.Helper()
-	err := w.s.View(func(r *mdbx.Reader) error {
-		use(r)
-		return nil
-	})
+	err := w.s.View(func(r *mdbx.Reader) error { use(r); return nil })
 	logicalMDBXAssert(t, err == nil, "candidate View: %v", err)
 }
 
@@ -164,18 +167,14 @@ func TestCandidateRootResult(t *testing.T) {
 		})
 		initial148Unchanged(t, first.Raw[148:], second.Raw[148:])
 	})
-	t.Run("final_map", func(t *testing.T) {
-		candidateUnchanged(t, s, full, want)
-	})
+	t.Run("final_map", func(t *testing.T) { candidateUnchanged(t, s, full, want) })
 	t.Run("coinbase_only", func(t *testing.T) {
 		candidateView(t, s.world, func(r *mdbx.Reader) { candidateRootOK(t, r, s.world.owner, coinbase, coinbaseWant) })
 	})
 	t.Run("membership", func(t *testing.T) { candidateMembership(t, s) })
 	t.Run("active_simplicity", candidateActiveSimplicity)
-	t.Run("variant", func(t *testing.T) {
-		t.Run("payout", func(t *testing.T) { candidateVariant(t, s, full, want, 21, 2) })
-		t.Run("without_last_spend", func(t *testing.T) { candidateVariant(t, s, full, want, 20, 1) })
-	})
+	t.Run("variant/payout", func(t *testing.T) { candidateVariant(t, s, full, want, 21, 2) })
+	t.Run("variant/without_last_spend", func(t *testing.T) { candidateVariant(t, s, full, want, 20, 1) })
 }
 
 func candidateActiveSimplicity(t *testing.T) {
@@ -183,9 +182,9 @@ func candidateActiveSimplicity(t *testing.T) {
 	f := icbH5VariantV1(t, w, icbH5OptsV1{vault: true, simplicity: 1})
 	in := candidateInput(t, f.in.Raw, f.in.Parent)
 	in.AlreadyGenerated, in.ChainID = f.in.AlreadyGenerated, f.in.ChainID
-	rotation, err := FreezeCandidateRootRotation(f.h, activeSimplicityRotation(in.ChainID, 1))
+	var err error
+	in.Rotation, err = FreezeCandidateRootRotation(f.h, activeSimplicityRotation(in.ChainID, 1))
 	logicalMDBXAssert(t, err == nil, "freeze candidate Simplicity deployment: %v", err)
-	in.Rotation = rotation
 	unavailable := in
 	unavailable.Rotation, err = FreezeCandidateRootRotation(f.h, &candidateFreezeProvider{err: errors.New("deployment source unavailable")})
 	logicalMDBXAssert(t, err == nil, "freeze unavailable Simplicity deployment: %v", err)
@@ -289,12 +288,14 @@ func candidateMineRoot(t *testing.T, raw []byte, root [32]byte) []byte {
 
 func candidateCompleteInput(in CandidateRootInput) initial148CompleteBlockInputV1 {
 	s := in.Selection
+	work := s.Parent.CumulativeChainwork
+	work[38]++
 	return initial148CompleteBlockInputV1{
 		Raw: in.Raw, Height: s.Height, Parent: s.Parent, ParentHash: s.Parent.BlockHash,
 		ExpectedTarget: in.ExpectedTarget, ParentTimestamps: in.ParentTimestamps, DatabaseID: s.DatabaseID, Generation: s.Generation,
 		CapRegistry: &in.CapRegistry.registry, Registry: in.Registry, Rotation: in.Rotation.rotation,
 		ChainID: in.ChainID, AlreadyGenerated: in.AlreadyGenerated,
-		Endpoint: mdbx.TreeEndpointV1{Kind: 1, Height: s.Height, BlockHash: sha3.Sum256(in.Raw[:148]), CumulativeChainwork: [40]byte{39: 100}},
+		Endpoint: mdbx.TreeEndpointV1{Kind: 1, Height: s.Height, BlockHash: sha3.Sum256(in.Raw[:148]), CumulativeChainwork: work},
 	}
 }
 
@@ -331,20 +332,9 @@ func candidateParentSnapshot(t *testing.T, r *mdbx.Reader, seed blockTreeRequest
 	logicalMDBXAssert(t, err == nil, "snapshot tip key: %v", err)
 	index, err := mdbx.CanonicalOwnerKey(seed.Generation, seed.Block)
 	logicalMDBXAssert(t, err == nil, "snapshot owner key: %v", err)
-	rows := []candidateRowSnapshot{
-		{rank: 0, key: []byte{0}},
-		{rank: 0, key: []byte{1}},
-		{rank: 0, key: []byte{2}},
-		{rank: 0, key: []byte{3}},
-		{rank: 0, key: btMeta(16, 1)},
-		{rank: 0, key: btMeta(16, 2)},
-		{rank: 0, key: btMeta(17, 1)},
-		{rank: 0, key: btMeta(17, 2)},
-		{rank: 2, key: tip},
-		{rank: 3, key: seed.Block[:]},
-		{rank: 4, key: seed.Block[:]},
-		{rank: 5, key: mdbx.UndoManifestKey(seed.Block)},
-		{rank: 7, key: index},
+	rows := []candidateRowSnapshot{{2, tip, nil}, {3, seed.Block[:], nil}, {4, seed.Block[:], nil}, {5, mdbx.UndoManifestKey(seed.Block), nil}, {7, index, nil}}
+	for _, key := range [][]byte{{0}, {1}, {2}, {3}, btMeta(16, 1), btMeta(16, 2), btMeta(17, 1), btMeta(17, 2)} {
+		rows = append(rows, candidateRowSnapshot{0, key, nil})
 	}
 	for i := range rows {
 		row := &rows[i]
@@ -399,10 +389,9 @@ func candidateMembership(t *testing.T, s candidateScene) {
 }
 
 type candidateOrderCase struct {
-	name string
-	raw  []byte
-	code ErrorCode
-	msg  string
+	name, msg string
+	raw       []byte
+	code      ErrorCode
 }
 
 func TestCandidateRootOrder(t *testing.T) {
@@ -434,24 +423,23 @@ func TestCandidateRootCoinbasePredicate(t *testing.T) {
 	s := newCandidateScene(t, 5)
 	next, want := s.body(t, 0, 1)
 	later := func(nonce uint64, outputs []TxOutput) []byte {
-		tx := &Tx{Version: TX_WIRE_VERSION, TxKind: 0x00, TxNonce: nonce}
-		tx.Inputs = []TxInput{{PrevTxid: [32]byte{}, PrevVout: 0xffff_ffff, Sequence: 0xffff_ffff}}
-		tx.Outputs = outputs
-		tx.Locktime = uint32(s.parent.Height + 1)
+		tx := &Tx{
+			Version: TX_WIRE_VERSION, TxNonce: nonce, Locktime: uint32(s.parent.Height + 1), Outputs: outputs,
+			Inputs: []TxInput{{PrevVout: 0xffff_ffff, Sequence: 0xffff_ffff}},
+		}
 		raw, err := MarshalTx(tx)
 		logicalMDBXAssert(t, err == nil, "later coinbase-shaped marshal: %v", err)
 		return raw
 	}
 	genuine := later(0, []TxOutput{{Value: 1, CovenantType: COV_TYPE_P2PK, CovenantData: validP2PKCovenantData()}})
 	for _, row := range []struct {
-		name    string
-		code    ErrorCode
-		message string
-		raw     []byte
+		name, message string
+		code          ErrorCode
+		raw           []byte
 	}{
-		{"zero_output_nonce", "TX_ERR_TX_NONCE_INVALID", "tx_nonce must be >= 1 for non-coinbase", later(0, nil)},
-		{"zero_output_prevout", "TX_ERR_PARSE", "coinbase prevout encoding forbidden in non-coinbase", later(1, nil)},
-		{"genuine_coinbase", "BLOCK_ERR_COINBASE_INVALID", "coinbase-like tx is only allowed at index 0", genuine},
+		{"zero_output_nonce", "tx_nonce must be >= 1 for non-coinbase", "TX_ERR_TX_NONCE_INVALID", later(0, nil)},
+		{"zero_output_prevout", "coinbase prevout encoding forbidden in non-coinbase", "TX_ERR_PARSE", later(1, nil)},
+		{"genuine_coinbase", "coinbase-like tx is only allowed at index 0", "BLOCK_ERR_COINBASE_INVALID", genuine},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			raw, _ := candidateFrame(t, s.parent, 1, row.raw)
@@ -473,13 +461,13 @@ func candidateHeaderCases(t *testing.T, s candidateScene) []candidateOrderCase {
 	wrong := commit
 	wrong[0] ^= 1
 	return []candidateOrderCase{
-		{"trailing_bytes", append(target, 0), "BLOCK_ERR_PARSE", "trailing bytes after tx list"},
-		{"target", target, "BLOCK_ERR_TARGET_INVALID", "target mismatch"},
-		{"linkage", link, "BLOCK_ERR_LINKAGE_INVALID", "prev_block_hash mismatch"},
-		{"merkle", merkle, "BLOCK_ERR_MERKLE_INVALID", "merkle_root mismatch"},
-		{"witness", witness, "BLOCK_ERR_WITNESS_COMMITMENT", "coinbase witness commitment missing or duplicated"},
-		{"witness_wrong_bytes", candidateWitnessFault(t, s, [][32]byte{wrong}), "BLOCK_ERR_WITNESS_COMMITMENT", "coinbase witness commitment missing or duplicated"},
-		{"witness_duplicate", candidateWitnessFault(t, s, [][32]byte{commit, commit}), "BLOCK_ERR_WITNESS_COMMITMENT", "coinbase witness commitment missing or duplicated"},
+		{"trailing_bytes", "trailing bytes after tx list", append(target, 0), "BLOCK_ERR_PARSE"},
+		{"target", "target mismatch", target, "BLOCK_ERR_TARGET_INVALID"},
+		{"linkage", "prev_block_hash mismatch", link, "BLOCK_ERR_LINKAGE_INVALID"},
+		{"merkle", "merkle_root mismatch", merkle, "BLOCK_ERR_MERKLE_INVALID"},
+		{"witness", "coinbase witness commitment missing or duplicated", witness, "BLOCK_ERR_WITNESS_COMMITMENT"},
+		{"witness_wrong_bytes", "coinbase witness commitment missing or duplicated", candidateWitnessFault(t, s, [][32]byte{wrong}), "BLOCK_ERR_WITNESS_COMMITMENT"},
+		{"witness_duplicate", "coinbase witness commitment missing or duplicated", candidateWitnessFault(t, s, [][32]byte{commit, commit}), "BLOCK_ERR_WITNESS_COMMITMENT"},
 	}
 }
 
@@ -509,14 +497,14 @@ func candidateBlockResourceCases(t *testing.T, s candidateScene) []candidateOrde
 	binary.LittleEndian.PutUint64(old[68:76], blockStepsMedian)
 	binary.LittleEndian.PutUint64(future[68:76], blockStepsMedian+7201)
 	return []candidateOrderCase{
-		{"timestamp_old", old, "BLOCK_ERR_TIMESTAMP_OLD", "timestamp <= MTP median"},
-		{"timestamp_future", future, "BLOCK_ERR_TIMESTAMP_FUTURE", "timestamp exceeds future drift"},
-		{"weight", weight, "BLOCK_ERR_WEIGHT_EXCEEDED", "block weight exceeded"},
-		{"anchor_bytes", anchor, "BLOCK_ERR_ANCHOR_BYTES_EXCEEDED", "anchor bytes exceeded"},
-		{"chunk_hash", frame(invalidPayload, good, bad), "BLOCK_ERR_DA_CHUNK_HASH_INVALID", "chunk_hash mismatch"},
-		{"set", frame(invalidPayload, good, blockStepsChunk(b, 0, p, sha3.Sum256(p))), "BLOCK_ERR_DA_SET_INVALID", "DA chunks without DA commit"},
-		{"incomplete", frame(blockStepsCommit(a, 2, blockStepsDAOut([32]byte{3})), good), "BLOCK_ERR_DA_INCOMPLETE", "DA chunk count mismatch"},
-		{"payload", frame(invalidPayload, good), "BLOCK_ERR_DA_PAYLOAD_COMMIT_INVALID", "payload commitment mismatch"},
+		{"timestamp_old", "timestamp <= MTP median", old, "BLOCK_ERR_TIMESTAMP_OLD"},
+		{"timestamp_future", "timestamp exceeds future drift", future, "BLOCK_ERR_TIMESTAMP_FUTURE"},
+		{"weight", "block weight exceeded", weight, "BLOCK_ERR_WEIGHT_EXCEEDED"},
+		{"anchor_bytes", "anchor bytes exceeded", anchor, "BLOCK_ERR_ANCHOR_BYTES_EXCEEDED"},
+		{"chunk_hash", "chunk_hash mismatch", frame(invalidPayload, good, bad), "BLOCK_ERR_DA_CHUNK_HASH_INVALID"},
+		{"set", "DA chunks without DA commit", frame(invalidPayload, good, blockStepsChunk(b, 0, p, sha3.Sum256(p))), "BLOCK_ERR_DA_SET_INVALID"},
+		{"incomplete", "DA chunk count mismatch", frame(blockStepsCommit(a, 2, blockStepsDAOut([32]byte{3})), good), "BLOCK_ERR_DA_INCOMPLETE"},
+		{"payload", "payload commitment mismatch", frame(invalidPayload, good), "BLOCK_ERR_DA_PAYLOAD_COMMIT_INVALID"},
 	}
 }
 
@@ -633,8 +621,7 @@ func candidateGrowthAtHeight(t *testing.T, over bool, height uint64) (*btWorld, 
 	w := btNew(t)
 	cov := p2pkCovenantDataForPubkey(kp.PubkeyBytes())
 	fundingID, entries := candidateSeedParent(t, w, parent, 2000, slices.Repeat([][]byte{cov}, 9))
-	census := logicalGrowthEqual
-	s1, events := uint64(773921), 8674
+	census, s1, events := logicalGrowthEqual, uint64(773921), 8674
 	if over {
 		census, s1, events = logicalGrowthOver, 773922, 8691
 	}
@@ -719,9 +706,9 @@ func candidateGrowthCoinbase(t *testing.T, in CandidateRootInput, parents map[Ou
 
 func candidateSetCap(t *testing.T, in *CandidateRootInput, chain [32]byte, height uint64) {
 	t.Helper()
-	registry, err := NewCandidateRootCapRegistry([]CandidateRootCapRow{{chain, height}})
+	var err error
+	in.CapRegistry, err = NewCandidateRootCapRegistry([]CandidateRootCapRow{{chain, height}})
 	logicalMDBXAssert(t, err == nil, "candidate cap activation: %v", err)
-	in.CapRegistry = registry
 }
 
 func candidateCapFirst(t *testing.T) {
@@ -794,15 +781,8 @@ type candidateInspectionWrapper struct {
 	calls int
 }
 
-func (e *candidateInspectionWrapper) As(any) bool {
-	e.calls++
-	return false
-}
-
-func (e *candidateInspectionWrapper) Unwrap() error {
-	e.calls++
-	return e.error
-}
+func (e *candidateInspectionWrapper) As(any) bool   { e.calls++; return false }
+func (e *candidateInspectionWrapper) Unwrap() error { e.calls++; return e.error }
 
 func TestInspectCandidateRootFailure(t *testing.T) {
 	cause := errors.New("logical state read failed")
@@ -834,6 +814,9 @@ func TestCandidateRootAdmission(t *testing.T) {
 	in, want := s.body(t, 0, 1)
 	t.Run("non_tree_reader", func(t *testing.T) { candidateOrdinaryReader(t, s, in) })
 	t.Run("descriptor_suite_registry", candidateDescriptorSuite)
+	t.Run("suite_registry_bounds", func(t *testing.T) { candidateAdmissionSuiteBounds(t, s.world, in, want) })
+	t.Run("framing_and_overflow", func(t *testing.T) { candidateAdmissionFramingOverflow(t, s.world, in, want) })
+	candidateAdmissionOwners(t, s.world, in, want)
 	for _, row := range []struct {
 		name string
 		edit func(*CandidateRootInput)
@@ -845,17 +828,13 @@ func TestCandidateRootAdmission(t *testing.T) {
 		{"zero_suite_registry", func(in *CandidateRootInput) { in.Registry = &SuiteRegistry{} }, nil},
 		{"unresolved_suite", func(in *CandidateRootInput) { in.Registry = NewSuiteRegistryFromParams(nil) }, nil},
 		{"missing_suite_algorithm", func(in *CandidateRootInput) {
-			in.Registry = NewSuiteRegistryFromParams([]SuiteParams{{SuiteID: 0x01, PubkeyLen: 2592, SigLen: 4627, VerifyCost: 8, AlgName: ""}})
-		}, nil},
-		{"missing_inactive_suite_algorithm", func(in *CandidateRootInput) {
-			active, _ := in.Registry.Lookup(0x01)
-			inactive := active
-			inactive.SuiteID, inactive.AlgName = 0x02, ""
-			in.Registry = NewSuiteRegistryFromParams([]SuiteParams{active, inactive})
+			in.Registry = NewSuiteRegistryFromParams([]SuiteParams{{SuiteID: 0x01, PubkeyLen: 2592, SigLen: 4627, VerifyCost: 8}})
 		}, nil},
 		{"nil_rotation", func(in *CandidateRootInput) { in.Rotation = nil }, nil},
 		{"zero_rotation", func(in *CandidateRootInput) { in.Rotation = &CandidateRootRotation{} }, nil},
 		{"different_height", func(in *CandidateRootInput) { in.Rotation = &CandidateRootRotation{rotation: icbFrozenV1(4)} }, nil},
+		{"zero_height", func(in *CandidateRootInput) { in.Selection.Height = 0 }, nil},
+		{"overflow_height", func(in *CandidateRootInput) { in.Selection.Height = 1 << 32 }, nil},
 		{"zero_target", func(in *CandidateRootInput) { in.ExpectedTarget = [32]byte{} }, ErrBlockSteps1To12Context},
 		{"short_window", func(in *CandidateRootInput) { in.ParentTimestamps = in.ParentTimestamps[:4] }, ErrBlockSteps1To12Context},
 		{"long_window", func(in *CandidateRootInput) { in.ParentTimestamps = make([]uint64, 6) }, ErrBlockSteps1To12Context},
@@ -866,69 +845,133 @@ func TestCandidateRootAdmission(t *testing.T) {
 			row.edit(&bad)
 			candidateView(t, s.world, func(r *mdbx.Reader) {
 				root, err := DeriveCandidateUTXORootV1(r, s.world.owner, bad)
-				logicalMDBXAssert(t, root == [32]byte{}, "invalid context returned digest %x", root)
 				if row.want == nil {
-					class, cause, ok := InspectCandidateRootFailure(err)
-					logicalMDBXAssert(t, ok && class == CandidateRootFailureLocalInvariant && cause != nil && cause.Error() == "invalid candidate validation context",
-						"candidate validation class/cause: %v/%v", class, cause)
+					candidateLocalContextRefusal(t, row.name, root, err)
 				} else {
-					logicalMDBXAssert(t, any(err) == any(row.want), "candidate admission returned %v, want %v", err, row.want)
+					logicalMDBXAssert(t, root == [32]byte{} && any(err) == any(row.want), "candidate admission returned %x/%v, want %v", root, err, row.want)
 				}
-				candidateRootOK(t, r, s.world.owner, in, want)
-			})
-		})
-	}
-	t.Run("nil_reader", func(t *testing.T) {
-		candidateView(t, s.world, func(r *mdbx.Reader) {
-			root, err := DeriveCandidateUTXORootV1(nil, s.world.owner, in)
-			candidateAdmissionEngine(t, root, err, "get", "Reader is not active")
-			candidateRootOK(t, r, s.world.owner, in, want)
-		})
-	})
-	t.Run("nil_owner", func(t *testing.T) {
-		candidateView(t, s.world, func(r *mdbx.Reader) {
-			var nilOwner *mdbx.OperationReservationOwner
-			refusal := nilOwner.WithCandidateRootV1(r, in.Selection, in.Raw, func(*mdbx.CandidateRootScopeV1) error { return nil })
-			root, err := DeriveCandidateUTXORootV1(r, nil, in)
-			logicalMDBXAssert(t, root == [32]byte{} && err != nil && any(err) == any(refusal),
-				"nil owner admission %x/%v, want %v", root, err, refusal)
-			candidateRootOK(t, r, s.world.owner, in, want)
-		})
-	})
-	for _, row := range []struct {
-		name string
-		edit func(*mdbx.CandidateRootParentV1)
-	}{
-		{"zero_generation", func(p *mdbx.CandidateRootParentV1) { p.Generation = 0 }},
-		{"invalid_parent_kind", func(p *mdbx.CandidateRootParentV1) { p.Parent.Kind = mdbx.TreeEndpointKindV1(3) }},
-		{"parent_height", func(p *mdbx.CandidateRootParentV1) { p.Parent.Height = p.Height }},
-		{"zero_parent_work", func(p *mdbx.CandidateRootParentV1) { p.Parent.CumulativeChainwork = [40]byte{} }},
-	} {
-		t.Run(row.name, func(t *testing.T) {
-			bad := in
-			row.edit(&bad.Selection)
-			candidateView(t, s.world, func(r *mdbx.Reader) {
-				root, err := DeriveCandidateUTXORootV1(r, s.world.owner, bad)
-				candidateAdmissionEngine(t, root, err, "update", "invalid tree delta")
 				candidateRootOK(t, r, s.world.owner, in, want)
 			})
 		})
 	}
 }
 
+func candidateLocalContextRefusal(t *testing.T, label string, root [32]byte, err error) {
+	t.Helper()
+	class, cause, ok := InspectCandidateRootFailure(err)
+	logicalMDBXAssert(t, root == [32]byte{} && ok && class == CandidateRootFailureLocalInvariant && cause != nil &&
+		cause.Error() == "invalid candidate validation context", "%s candidate validation class/cause: %x/%v/%v", label, root, class, cause)
+}
+
+func candidateAdmissionSuiteBounds(t *testing.T, w *btWorld, in CandidateRootInput, want [32]byte) {
+	t.Helper()
+	genesis := canonicalDefaultRuntimeSuiteParams()
+	mk := func(key, id uint8, pub, sig int, cost uint64, alg string) *SuiteRegistry {
+		return &SuiteRegistry{suites: map[uint8]SuiteParams{0x01: genesis, key: {SuiteID: id, PubkeyLen: pub, SigLen: sig, VerifyCost: cost, AlgName: alg}}}
+	}
+	candidateView(t, w, func(r *mdbx.Reader) {
+		check := func(name string, reg *SuiteRegistry) {
+			bad := in
+			bad.Registry = reg
+			root, err := DeriveCandidateUTXORootV1(r, w.owner, bad)
+			candidateLocalContextRefusal(t, name, root, err)
+		}
+		check("key_mismatch", mk(0x02, 0x03, 1, 1, 1, "X"))
+		check("structural_carrier", mk(0xf0, 0xf0, 1, 1, 1, "X"))
+		check("structural_carrier_max", mk(0xfe, 0xfe, 1, 1, 1, "X"))
+		check("sentinel_id", mk(SUITE_ID_SENTINEL, SUITE_ID_SENTINEL, 2592, 4627, 8, "ML-DSA-87"))
+		check("reserved_ff", mk(0xff, 0xff, 2592, 4627, 8, "ML-DSA-87"))
+		check("zero_pubkey", mk(0x02, 0x02, 0, 4627, 8, "ML-DSA-87"))
+		check("negative_pubkey", mk(0x02, 0x02, -1, 4627, 8, "ML-DSA-87"))
+		check("oversize_pubkey", mk(0x02, 0x02, 1<<32, 4627, 8, "ML-DSA-87"))
+		check("zero_sig", mk(0x02, 0x02, 2592, 0, 8, "ML-DSA-87"))
+		check("negative_sig", mk(0x02, 0x02, 2592, -1, 8, "ML-DSA-87"))
+		check("oversize_sig", mk(0x02, 0x02, 2592, 1<<32, 8, "ML-DSA-87"))
+		check("zero_cost", mk(0x02, 0x02, 2592, 4627, 0, "ML-DSA-87"))
+		check("oversize_cost", mk(0x02, 0x02, 2592, 4627, 1<<32, "ML-DSA-87"))
+		check("empty_algorithm", mk(0x02, 0x02, 2592, 4627, 8, ""))
+		check("blank_algorithm", mk(0x02, 0x02, 2592, 4627, 8, " \t "))
+		in.Registry = mk(0x02, 0x02, 1<<32-1, 1<<32-1, 1<<32-1, "ML-DSA-87")
+		candidateRootOK(t, r, w.owner, in, want)
+	})
+}
+
+func candidateAdmissionOwners(t *testing.T, w *btWorld, in CandidateRootInput, want [32]byte) {
+	t.Helper()
+	var closedReader *mdbx.Reader
+	candidateView(t, w, func(r *mdbx.Reader) { closedReader = r })
+	check := func(name string, run func(*mdbx.Reader)) {
+		t.Run(name, func(t *testing.T) {
+			candidateView(t, w, func(r *mdbx.Reader) { run(r); candidateRootOK(t, r, w.owner, in, want) })
+		})
+	}
+	badReader := func(name string, bad *mdbx.Reader) {
+		check(name, func(*mdbx.Reader) {
+			root, err := DeriveCandidateUTXORootV1(bad, w.owner, in)
+			candidateAdmissionEngine(t, root, err, "get", "Reader is not active")
+		})
+	}
+	badReader("nil_reader", nil)
+	badReader("zero_reader", &mdbx.Reader{})
+	badReader("inactive_reader", closedReader)
+	badOwner := func(name string, bad *mdbx.OperationReservationOwner) {
+		check(name, func(r *mdbx.Reader) {
+			refusal := bad.WithCandidateRootV1(r, in.Selection, in.Raw, func(*mdbx.CandidateRootScopeV1) error { return nil })
+			root, err := DeriveCandidateUTXORootV1(r, bad, in)
+			logicalMDBXAssert(t, root == [32]byte{} && err != nil && any(err) == any(refusal), "owner admission %x/%v, want %v", root, err, refusal)
+		})
+	}
+	badOwner("nil_owner", nil)
+	badOwner("zero_owner", &mdbx.OperationReservationOwner{})
+	for _, row := range []struct {
+		name string
+		edit func(*mdbx.CandidateRootParentV1)
+	}{
+		{"zero_database", func(p *mdbx.CandidateRootParentV1) { p.DatabaseID = [32]byte{} }},
+		{"zero_generation", func(p *mdbx.CandidateRootParentV1) { p.Generation = 0 }},
+		{"invalid_parent_kind", func(p *mdbx.CandidateRootParentV1) { p.Parent.Kind = mdbx.TreeEndpointKindV1(3) }},
+		{"parent_height", func(p *mdbx.CandidateRootParentV1) { p.Parent.Height = p.Height }},
+		{"zero_parent_work", func(p *mdbx.CandidateRootParentV1) { p.Parent.CumulativeChainwork = [40]byte{} }},
+	} {
+		check(row.name, func(r *mdbx.Reader) {
+			bad := in
+			row.edit(&bad.Selection)
+			root, err := DeriveCandidateUTXORootV1(r, w.owner, bad)
+			candidateAdmissionEngine(t, root, err, "update", "invalid tree delta")
+		})
+	}
+}
+
+func candidateAdmissionFramingOverflow(t *testing.T, w *btWorld, in CandidateRootInput, want [32]byte) {
+	t.Helper()
+	candidateView(t, w, func(r *mdbx.Reader) {
+		for _, row := range []struct {
+			n       int
+			code    ErrorCode
+			message string
+		}{{148, BLOCK_ERR_PARSE, "block too short"}, {149, BLOCK_ERR_COINBASE_INVALID, "empty block tx list"}} {
+			bad := in
+			bad.Raw = make([]byte, row.n)
+			candidateTxError(t, r, w.owner, bad, row.code, row.message)
+		}
+		overflow := in
+		overflow.Rotation = &CandidateRootRotation{rotation: &boundSpendSurfaceWithDeployment{
+			boundSpendSurface: in.Rotation.rotation.(*boundSpendSurface), have: true, descriptors: icbHugeLenV1(1 << 50),
+		}}
+		root, err := DeriveCandidateUTXORootV1(r, w.owner, overflow)
+		logicalMDBXAssert(t, root == [32]byte{} && mdbx.IsOperationReservationCapacity(err), "tariff overflow returned %x/%v", root, err)
+		candidateRootOK(t, r, w.owner, in, want)
+	})
+}
+
 func candidateDescriptorParent(t *testing.T, key *MLDSA87Keypair) (*btWorld, CandidateRootInput, *Tx, map[Outpoint]UtxoEntry) {
 	t.Helper()
 	const height, newSuite = 10, 0x02
 	registry := candidateTwoSuiteRegistry(8)
-	descriptor := CryptoRotationDescriptor{
-		Name: "test-rotation", OldSuiteID: 0x01, NewSuiteID: newSuite,
-		CreateHeight: 1, SpendHeight: 5, SunsetHeight: height,
-	}
-	err := ValidateRotationDescriptorForNetwork("devnet", descriptor, registry)
-	logicalMDBXAssert(t, err == nil, "candidate rotation descriptor: %v", err)
+	descriptor := CryptoRotationDescriptor{Name: "test-rotation", OldSuiteID: 0x01, NewSuiteID: newSuite, CreateHeight: 1, SpendHeight: 5, SunsetHeight: height}
+	logicalMDBXAssert(t, ValidateRotationDescriptorForNetwork("devnet", descriptor, registry) == nil, "candidate rotation descriptor")
 	frozen, err := FreezeCandidateRootRotation(height, DescriptorRotationProvider{Descriptor: descriptor})
 	logicalMDBXAssert(t, err == nil, "freeze candidate descriptor: %v", err)
-
 	w := btNew(t)
 	cov := p2pkCovenantDataForPubkey(key.PubkeyBytes())
 	cov[0] = newSuite
@@ -944,25 +987,24 @@ func candidateDescriptorParent(t *testing.T, key *MLDSA87Keypair) (*btWorld, Can
 	}
 }
 
-func candidateDescriptorInputs(t *testing.T) (*btWorld, CandidateRootInput, *Tx, []byte, [32]byte) {
+func candidateDescriptorInputs(t *testing.T) (*btWorld, CandidateRootInput, *Tx, [32]byte) {
 	t.Helper()
 	key := icbKeyV1(t)
 	w, in, spend, entries := candidateDescriptorParent(t, key)
 	icbSignV1(t, key, spend, 1000)
 	spend.Witness[0].SuiteID = 0x02
 	signed := icbSignedRawV1(t, spend)
-	cov := spend.Outputs[0].CovenantData
-	height := in.Selection.Height
+	cov, height := spend.Outputs[0].CovenantData, in.Selection.Height
 	var cb Outpoint
 	in.Raw, cb = candidateFrameWithCovenant(t, in.Selection.Parent, 1, cov, signed)
 	delete(entries, Outpoint{Txid: spend.Inputs[0].PrevTxid, Vout: spend.Inputs[0].PrevVout})
 	entries[Outpoint{Txid: testTxID(t, signed)}] = btEntry(990, COV_TYPE_P2PK, cov, height, false)
 	entries[cb] = btEntry(1, COV_TYPE_P2PK, cov, height, true)
-	return w, in, spend, signed, canonicalUTXORoot(entries)
+	return w, in, spend, canonicalUTXORoot(entries)
 }
 
 func candidateDescriptorSuite(t *testing.T) {
-	w, in, spend, signed, want := candidateDescriptorInputs(t)
+	w, in, spend, want := candidateDescriptorInputs(t)
 	legacy, _ := in.Registry.Lookup(0x01)
 	active, _ := in.Registry.Lookup(0x02)
 	params := []SuiteParams{legacy, active}
@@ -971,32 +1013,28 @@ func candidateDescriptorSuite(t *testing.T) {
 			incomplete := in
 			incomplete.Registry = NewSuiteRegistryFromParams(subset)
 			root, err := DeriveCandidateUTXORootV1(r, w.owner, incomplete)
-			class, cause, ok := InspectCandidateRootFailure(err)
-			logicalMDBXAssert(t, root == [32]byte{} && ok && class == CandidateRootFailureLocalInvariant && cause != nil &&
-				cause.Error() == "invalid candidate validation context",
-				"candidate with only suite %02x: root %x, error %v, class %v, cause %v", subset[0].SuiteID, root, err, class, cause)
+			candidateLocalContextRefusal(t, "incomplete_suite_registry", root, err)
 			candidateRootOK(t, r, w.owner, in, want)
 		}
 		create, spendSet := NewNativeSuiteSet(0x01, 0x02), NewNativeSuiteSet(0x01, 0x02)
 		copied := in
-		frozen, err := FreezeCandidateRootRotation(in.Selection.Height, &nativeSuiteAvailabilityRotation{create: create, spend: spendSet})
-		logicalMDBXAssert(t, err == nil && frozen != nil, "freeze suite sets: %v", err)
-		copied.Rotation = frozen
+		var err error
+		copied.Rotation, err = FreezeCandidateRootRotation(in.Selection.Height, &nativeSuiteAvailabilityRotation{create: create, spend: spendSet})
+		logicalMDBXAssert(t, err == nil && copied.Rotation != nil, "freeze suite sets: %v", err)
 		for _, set := range []*NativeSuiteSet{create, spendSet} {
 			delete(set.suites, 0x02)
 			candidateRootOK(t, r, w.owner, copied, want)
 			set.suites[0x02] = struct{}{}
 		}
 	})
-	params[1].VerifyCost = 9
-	repriced := in
-	repriced.Registry = NewSuiteRegistryFromParams(params)
 	t.Run("parameterized_suite", func(t *testing.T) {
+		params[1].VerifyCost = 9
+		repriced := in
+		repriced.Registry = NewSuiteRegistryFromParams(params)
 		candidateView(t, w, func(r *mdbx.Reader) { candidateRootOK(t, r, w.owner, repriced, want) })
 	})
 	t.Run("registered_witness", func(t *testing.T) { candidateDescriptorWitness(t, w, in, spend.Witness[0], want) })
 	t.Run("short_signature", func(t *testing.T) { candidateDescriptorShortSignature(t, w, in, spend, want) })
-	t.Run("registered_weight", func(t *testing.T) { candidateDescriptorWeight(t, w, in, repriced.Registry, signed, want) })
 }
 
 func candidateDescriptorWitness(t *testing.T, w *btWorld, in CandidateRootInput, witness WitnessItem, want [32]byte) {
@@ -1006,19 +1044,18 @@ func candidateDescriptorWitness(t *testing.T, w *btWorld, in CandidateRootInput,
 	logicalMDBXAssert(t, in.Raw[start] == 0x02, "registered witness suite offset")
 	signature := append(bytes.Clone(witness.Signature), 0)
 	for _, row := range []struct {
-		name     string
-		suite    byte
-		pub, sig int
-		code     ErrorCode
-		message  string
+		name, message string
+		suite         byte
+		pub, sig      int
+		code          ErrorCode
 	}{
-		{"pubkey", 0x02, 2591, sigWidth, TX_ERR_SIG_NONCANONICAL, "non-canonical registered witness item lengths"},
-		{"signature", 0x02, pubWidth, sigWidth + 1, TX_ERR_SIG_NONCANONICAL, "non-canonical registered witness item lengths"},
-		{"signature_minimum", 0x02, pubWidth, 1, BLOCK_ERR_TARGET_INVALID, "target mismatch"},
-		{"signature_empty", 0x02, pubWidth, 0, TX_ERR_PARSE, "missing sighash_type byte"},
-		{"unknown", 0x03, 2591, sigWidth, BLOCK_ERR_TARGET_INVALID, "target mismatch"},
-		{"simplicity", 0xf0, 2591, sigWidth, TX_ERR_PARSE, "non-canonical Simplicity envelope witness item"},
-		{"sentinel", 0, 2591, sigWidth, TX_ERR_PARSE, "non-canonical sentinel witness item"},
+		{"pubkey", "non-canonical registered witness item lengths", 0x02, 2591, sigWidth, TX_ERR_SIG_NONCANONICAL},
+		{"signature", "non-canonical registered witness item lengths", 0x02, pubWidth, sigWidth + 1, TX_ERR_SIG_NONCANONICAL},
+		{"signature_minimum", "target mismatch", 0x02, pubWidth, 1, BLOCK_ERR_TARGET_INVALID},
+		{"signature_empty", "missing sighash_type byte", 0x02, pubWidth, 0, TX_ERR_PARSE},
+		{"unknown", "target mismatch", 0x03, 2591, sigWidth, BLOCK_ERR_TARGET_INVALID},
+		{"simplicity", "non-canonical Simplicity envelope witness item", 0xf0, 2591, sigWidth, TX_ERR_PARSE},
+		{"sentinel", "non-canonical sentinel witness item", 0, 2591, sigWidth, TX_ERR_PARSE},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			bad := in
@@ -1047,17 +1084,19 @@ func candidateDescriptorWitness(t *testing.T, w *btWorld, in CandidateRootInput,
 func candidateDescriptorShortSignature(t *testing.T, w *btWorld, base CandidateRootInput, spend *Tx, want [32]byte) {
 	t.Helper()
 	for _, row := range []struct {
-		name      string
-		code      ErrorCode
-		message   string
-		signature []byte
+		name, message string
+		code          ErrorCode
+		signature     []byte
 	}{
-		{"sighash_type", "TX_ERR_SIGHASH_TYPE_INVALID", "invalid sighash_type", []byte{0x04}},
-		{"verification", "TX_ERR_SIG_INVALID", "CORE_P2PK signature invalid", []byte{SIGHASH_ALL}},
+		{"sighash_type", "invalid sighash_type", "TX_ERR_SIGHASH_TYPE_INVALID", []byte{0x04}},
+		{"verification", "CORE_P2PK signature invalid", "TX_ERR_SIG_INVALID", []byte{SIGHASH_ALL}},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			in := candidateShortInput(t, base, spend, row.signature, false)
 			candidateRefusalThenRoot(t, w, in, base, want, row.code, row.message)
+			candidateView(t, w, func(r *mdbx.Reader) {
+				candidateAssertTxError(t, candidateSolved(t, w, r, in, want), row.code, row.message)
+			})
 		})
 	}
 }
@@ -1077,30 +1116,6 @@ func candidateShortInput(t *testing.T, in CandidateRootInput, spend *Tx, signatu
 	return in
 }
 
-func candidateDescriptorWeight(t *testing.T, w *btWorld, in CandidateRootInput, repriced *SuiteRegistry, signed []byte, want [32]byte) {
-	t.Helper()
-	extra, full, tail := initial148BlockCoinbase(t), blockStepsFiller(65535, 0), blockStepsFiller(15820, 1)
-	// Wire weights: two-output coinbase, signed spend, misplaced coinbase, then padding.
-	weight := 590 + len(signed) + 3*104 + 8 + (4*len(extra) - 6) + 259*(4*len(full)-6) + (4*len(tail) - 15)
-	logicalMDBXAssert(t, weight == 68_000_000, "registered wire weight %d", weight)
-	txs := append(append([][]byte{signed, extra}, slices.Repeat([][]byte{full}, 259)...), tail)
-	boundary := in
-	boundary.Raw, _ = candidateFrame(t, in.Selection.Parent, 1, txs...)
-	candidateView(t, w, func(r *mdbx.Reader) {
-		candidateTxError(t, r, w.owner, boundary, BLOCK_ERR_COINBASE_INVALID, "coinbase-like tx is only allowed at index 0")
-		candidateRootOK(t, r, w.owner, in, want)
-		btReservationsReleased(t, w.owner)
-		boundary.Rotation = candidateInput(t, in.Raw, in.Selection.Parent).Rotation
-		candidateTxError(t, r, w.owner, boundary, BLOCK_ERR_COINBASE_INVALID, "coinbase-like tx is only allowed at index 0")
-		candidateRootOK(t, r, w.owner, in, want)
-		btReservationsReleased(t, w.owner)
-		boundary.Registry = repriced
-		candidateTxError(t, r, w.owner, boundary, BLOCK_ERR_WEIGHT_EXCEEDED, "block weight exceeded")
-		candidateRootOK(t, r, w.owner, in, want)
-		btReservationsReleased(t, w.owner)
-	})
-}
-
 func candidateOrdinaryReader(t *testing.T, s candidateScene, in CandidateRootInput) {
 	t.Helper()
 	store, err := mdbx.Create(filepath.Join(t.TempDir(), "ordinary"), s.world.cfg)
@@ -1108,11 +1123,7 @@ func candidateOrdinaryReader(t *testing.T, s candidateScene, in CandidateRootInp
 	t.Cleanup(func() { _ = store.Close() })
 	err = store.View(func(r *mdbx.Reader) error {
 		root, err := DeriveCandidateUTXORootV1(r, s.world.owner, in)
-		var engine *mdbx.EngineError
-		ok := errors.As(err, &engine)
-		logicalMDBXAssert(t, root == [32]byte{} && ok && engine != nil && any(err) == any(engine) && engine.Operation == "get" &&
-			engine.Class == "InvalidInput" && engine.Code == 22 && engine.Diagnostic == "tree Reader required",
-			"ordinary Reader admission %x/%v", root, err)
+		candidateAdmissionEngine(t, root, err, "get", "tree Reader required")
 		got, found, err := r.Get(mdbx.SchemaV2DBIs()[0], []byte{0})
 		logicalMDBXAssert(t, err == nil && found && bytes.Equal(got, []byte{0, 0, 0, 2}), "ordinary Reader after refusal: %x/%t/%v", got, found, err)
 		return nil
@@ -1130,19 +1141,21 @@ func TestCandidateRootContextConstruction(t *testing.T) {
 		logicalMDBXAssert(t, registry == nil && err != nil, "invalid candidate cap rows: %+v/%v", registry, err)
 	}
 	var missing *candidateFreezeProvider
-	frozen, err := FreezeCandidateRootRotation(5, missing)
-	logicalMDBXAssert(t, frozen == nil && err != nil, "typed nil rotation: %+v/%v", frozen, err)
+	for _, row := range []struct {
+		height   uint64
+		provider RotationProvider
+	}{{0, DefaultRotationProvider{}}, {1 << 32, DefaultRotationProvider{}}, {5, nil}, {5, missing}} {
+		frozen, err := FreezeCandidateRootRotation(row.height, row.provider)
+		logicalMDBXAssert(t, frozen == nil, "invalid rotation height %d returned context", row.height)
+		irFailureV1(t, err, logicalStateFailureLocalInvariant, "invalid candidate rotation context")
+	}
 	empty, populated := NewNativeSuiteSet(), DefaultRotationProvider{}.NativeCreateSuites(5)
 	for _, row := range []struct {
 		name          string
 		create, spend *NativeSuiteSet
-	}{
-		{"empty_create", empty, populated},
-		{"empty_spend", populated, empty},
-	} {
+	}{{"empty_create", empty, populated}, {"empty_spend", populated, empty}} {
 		t.Run(row.name, func(t *testing.T) {
-			rotation := &nativeSuiteAvailabilityRotation{create: row.create, spend: row.spend}
-			got, err := FreezeCandidateRootRotation(5, rotation)
+			got, err := FreezeCandidateRootRotation(5, &nativeSuiteAvailabilityRotation{create: row.create, spend: row.spend})
 			logicalMDBXAssert(t, got == nil, "empty suite set returned a frozen context")
 			irFailureV1(t, err, logicalStateFailureLocalInvariant, "unresolved candidate suite context")
 		})
@@ -1185,10 +1198,10 @@ func candidateCopiedCap(t *testing.T) {
 	s := newCandidateScene(t, 20001)
 	in, want := s.body(t, 0, 1)
 	rows := []CandidateRootCapRow{{ChainID: [32]byte{1}, ActivationHeight: 20001}}
-	registry, err := NewCandidateRootCapRegistry(rows)
+	var err error
+	in.CapRegistry, err = NewCandidateRootCapRegistry(rows)
 	logicalMDBXAssert(t, err == nil, "ordered cap configuration: %v", err)
-	rows[0].ActivationHeight = 20002
-	in.CapRegistry, in.ChainID = registry, [32]byte{1}
+	rows[0].ActivationHeight, in.ChainID = 20002, [32]byte{1}
 	irCounterV1(t, s.world, 1649267441664+1, 25200003)
 	candidateView(t, s.world, func(r *mdbx.Reader) {
 		candidateTxError(t, r, s.world.owner, in, "BLOCK_ERR_STATE_CAP_EXCEEDED", "logical state cap exceeded")
@@ -1236,28 +1249,26 @@ func candidateBoundaryDATxsV1(t *testing.T, kp *MLDSA87Keypair, seed [32]byte) [
 	t.Helper()
 	txs := make([][]byte, 0, 2*candidateBoundaryCommits)
 	for i := 0; i < candidateBoundaryCommits; i++ {
-		payloadLen := 250_000
+		payloadLen, batchSigLen := 250_000, 65_536
 		if i == candidateBoundaryCommits-1 {
 			payloadLen = 71_563
 		}
-		payload := bytes.Repeat([]byte{byte(i + 1)}, payloadLen)
-		daID := sha3.Sum256([]byte{0xd0, byte(i), byte(i >> 8)})
-		chunkHash := sha3.Sum256(payload)
-		chunk := &Tx{Version: TX_WIRE_VERSION, TxKind: 0x02, TxNonce: uint64(1 + i)}
-		chunk.Inputs = []TxInput{{PrevTxid: seed, PrevVout: uint32(i)}}
-		chunk.Witness = make([]WitnessItem, len(chunk.Inputs))
-		chunk.DaChunkCore = &DaChunkCore{DaID: daID, ChunkIndex: 0, ChunkHash: chunkHash}
-		chunk.DaPayload = payload
-		commit := &Tx{Version: TX_WIRE_VERSION, TxKind: 0x01, TxNonce: uint64(1 + candidateBoundaryCommits + i)}
-		commit.Inputs = []TxInput{{PrevTxid: seed, PrevVout: uint32(candidateBoundaryCommits + i)}}
-		commit.Witness = make([]WitnessItem, len(commit.Inputs))
-		commit.Outputs = []TxOutput{{Value: 0, CovenantType: COV_TYPE_DA_COMMIT, CovenantData: chunkHash[:]}}
-		batchSigLen := 65_536
 		if i == 0 {
 			batchSigLen = 65_474
 		}
-		commit.DaCommitCore = &DaCommitCore{DaID: daID, ChunkCount: 1, BatchSigSuite: SUITE_ID_ML_DSA_87}
-		commit.DaCommitCore.BatchSig = bytes.Repeat([]byte{0x5a}, batchSigLen)
+		payload := bytes.Repeat([]byte{byte(i + 1)}, payloadLen)
+		daID, chunkHash := sha3.Sum256([]byte{0xd0, byte(i), byte(i >> 8)}), sha3.Sum256(payload)
+		chunk := &Tx{
+			Version: TX_WIRE_VERSION, TxKind: 0x02, TxNonce: uint64(1 + i),
+			Inputs: []TxInput{{PrevTxid: seed, PrevVout: uint32(i)}}, Witness: make([]WitnessItem, 1),
+			DaChunkCore: &DaChunkCore{DaID: daID, ChunkHash: chunkHash}, DaPayload: payload,
+		}
+		commit := &Tx{
+			Version: TX_WIRE_VERSION, TxKind: 0x01, TxNonce: uint64(1 + candidateBoundaryCommits + i),
+			Inputs: []TxInput{{PrevTxid: seed, PrevVout: uint32(candidateBoundaryCommits + i)}}, Witness: make([]WitnessItem, 1),
+			Outputs:      []TxOutput{{CovenantType: COV_TYPE_DA_COMMIT, CovenantData: chunkHash[:]}},
+			DaCommitCore: &DaCommitCore{DaID: daID, ChunkCount: 1, BatchSigSuite: SUITE_ID_ML_DSA_87, BatchSig: bytes.Repeat([]byte{0x5a}, batchSigLen)},
+		}
 		txs = append(txs, icbSignV1(t, kp, commit, 1024), icbSignV1(t, kp, chunk, 1024))
 	}
 	return txs
@@ -1270,12 +1281,10 @@ func candidateBoundaryPadTxsV1(t *testing.T, kp *MLDSA87Keypair, seed [32]byte, 
 	txs := make([][]byte, 0, candidateBoundaryPads)
 	created := make(map[Outpoint]UtxoEntry, candidateBoundaryPads*1024)
 	for i := 0; i < candidateBoundaryPads; i++ {
-		pad := &Tx{Version: TX_WIRE_VERSION, TxKind: 0x00, TxNonce: uint64(1 + 2*candidateBoundaryCommits + i)}
-		pad.Inputs = []TxInput{{PrevTxid: seed, PrevVout: uint32(candidateBoundaryInputs - candidateBoundaryPads + i)}}
-		pad.Witness = make([]WitnessItem, len(pad.Inputs))
-		pad.Outputs = make([]TxOutput, 1024)
-		for j := range pad.Outputs {
-			pad.Outputs[j] = TxOutput{Value: 1, CovenantType: COV_TYPE_P2PK, CovenantData: cov}
+		pad := &Tx{
+			Version: TX_WIRE_VERSION, TxNonce: uint64(1 + 2*candidateBoundaryCommits + i),
+			Inputs: []TxInput{{PrevTxid: seed, PrevVout: uint32(candidateBoundaryInputs - candidateBoundaryPads + i)}}, Witness: make([]WitnessItem, 1),
+			Outputs: slices.Repeat([]TxOutput{{Value: 1, CovenantType: COV_TYPE_P2PK, CovenantData: cov}}, 1024),
 		}
 		icbSignV1(t, kp, pad, 1024)
 		pad.Witness[0].SuiteID = 0x02
@@ -1291,9 +1300,9 @@ func candidateBoundaryPadTxsV1(t *testing.T, kp *MLDSA87Keypair, seed [32]byte, 
 }
 
 type candidateBoundaryV1 struct {
-	world *btWorld
-	input CandidateRootInput
-	want  [32]byte
+	world         *btWorld
+	input, retry  CandidateRootInput
+	want, retWant [32]byte
 }
 
 // newCandidateBoundaryV1 builds one real format-3 parent and a final body whose
@@ -1309,24 +1318,19 @@ func newCandidateBoundaryV1(t *testing.T) candidateBoundaryV1 {
 	covenants = append(covenants, slices.Repeat([][]byte{activeCov}, candidateBoundaryPads)...)
 	parent := mdbx.TreeEndpointV1{Kind: 1, Height: candidateBoundaryHeight - 1, BlockHash: [32]byte{0xd7}, CumulativeChainwork: [40]byte{38: 2, 39: 1}}
 	w := btNew(t)
-	seed, _ := candidateSeedParent(t, w, parent, 1024, covenants)
+	seed, parents := candidateSeedParent(t, w, parent, 1024, covenants)
 	pads, created := candidateBoundaryPadTxsV1(t, kp, seed, cov)
 	txs := append(candidateBoundaryDATxsV1(t, kp, seed), pads...)
 	raw, coinbase := candidateFrame(t, parent, 1, txs...)
 	created[coinbase] = btEntry(1, COV_TYPE_P2PK, validP2PKCovenantData(), candidateBoundaryHeight, true)
 	in := candidateInput(t, raw, parent)
-	in.Registry = candidateTwoSuiteRegistry(8)
-	in.Rotation = candidateBoundaryRotation(t, []uint8{SUITE_ID_ML_DSA_87, 0x02})
+	in.Registry, in.Rotation = candidateTwoSuiteRegistry(8), candidateBoundaryRotation(t, []uint8{SUITE_ID_ML_DSA_87, 0x02})
+	retry, retWant := candidateGrowthCoinbase(t, in, parents)
 	weight := candidateBoundaryWireWeight(t, raw)
 	logicalMDBXAssert(t, weight == 68_000_000, "boundary wire weight %d, want 68000000", weight)
 	p, err := initial148FirstPass(raw, in.Registry)
 	logicalMDBXAssert(t, err == nil && p.stats.sumWeight == MAX_BLOCK_WEIGHT, "boundary consensus weight %d/%v", p.stats.sumWeight, err)
-	return candidateBoundaryV1{world: w, input: in, want: canonicalUTXORoot(created)}
-}
-
-// candidateBoundaryCompactLen measures the fixture's independent CompactSize encoding.
-func candidateBoundaryCompactLen(n uint64) uint64 {
-	return uint64(len(btCompact(n)))
+	return candidateBoundaryV1{world: w, input: in, retry: retry, want: canonicalUTXORoot(created), retWant: retWant}
 }
 
 // candidateBoundaryWitnessWeight is the fixture-native witness byte count and
@@ -1334,11 +1338,10 @@ func candidateBoundaryCompactLen(n uint64) uint64 {
 // 4,627-byte signatures and verification cost 8.
 func candidateBoundaryWitnessWeight(t *testing.T, tx *Tx) (uint64, uint64) {
 	t.Helper()
-	witness := candidateBoundaryCompactLen(uint64(len(tx.Witness)))
-	cost := uint64(0)
+	witness, cost := uint64(len(btCompact(uint64(len(tx.Witness))))), uint64(0)
 	for _, item := range tx.Witness {
-		witness += 1 + candidateBoundaryCompactLen(uint64(len(item.Pubkey))) + uint64(len(item.Pubkey))
-		witness += candidateBoundaryCompactLen(uint64(len(item.Signature))) + uint64(len(item.Signature))
+		witness += 1 + uint64(len(btCompact(uint64(len(item.Pubkey))))) + uint64(len(item.Pubkey))
+		witness += uint64(len(btCompact(uint64(len(item.Signature))))) + uint64(len(item.Signature))
 		if item.SuiteID == SUITE_ID_SENTINEL {
 			continue
 		}
@@ -1349,7 +1352,7 @@ func candidateBoundaryWitnessWeight(t *testing.T, tx *Tx) (uint64, uint64) {
 	return witness, cost
 }
 
-// candidateBoundaryWireWeight prices each consumed transaction span.
+// candidateBoundaryWireWeight prices the framed transaction spans.
 func candidateBoundaryWireWeight(t *testing.T, raw []byte) uint64 {
 	t.Helper()
 	_, _, off, count, err := initial148Frame(raw)
@@ -1360,7 +1363,7 @@ func candidateBoundaryWireWeight(t *testing.T, raw []byte) uint64 {
 		tx, _, _, n, err := parseBlockTx(raw, &off)
 		logicalMDBXAssert(t, err == nil && n > 0 && off-start == n, "boundary tx %d span %d/%d: %v", i, off-start, n, err)
 		witness, cost := candidateBoundaryWitnessWeight(t, tx)
-		da := candidateBoundaryCompactLen(uint64(len(tx.DaPayload))) + uint64(len(tx.DaPayload))
+		da := uint64(len(btCompact(uint64(len(tx.DaPayload))))) + uint64(len(tx.DaPayload))
 		logicalMDBXAssert(t, uint64(n) >= witness+da, "boundary tx %d has inconsistent wire widths", i)
 		total += 4*(uint64(n)-witness-da) + witness + da + cost
 	}
@@ -1386,24 +1389,20 @@ func TestCandidateRootWeightBoundary(t *testing.T) {
 	costly.Registry = candidateTwoSuiteRegistry(9)
 	excluded.Rotation = candidateBoundaryRotation(t, []uint8{SUITE_ID_ML_DSA_87})
 	for _, row := range []struct {
-		name       string
-		in         CandidateRootInput
-		code       ErrorCode
-		diagnostic string
+		name, diagnostic string
+		in               CandidateRootInput
+		code             ErrorCode
 	}{
-		{"cost9_rejects", costly, "BLOCK_ERR_WEIGHT_EXCEEDED", "block weight exceeded"},
-		{"excluded_spend_set", excluded, "TX_ERR_SIG_ALG_INVALID", "CORE_P2PK suite not in native spend set"},
+		{"cost9_rejects", "block weight exceeded", costly, "BLOCK_ERR_WEIGHT_EXCEEDED"},
+		{"excluded_spend_set", "CORE_P2PK suite not in native spend set", excluded, "TX_ERR_SIG_ALG_INVALID"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			candidateView(t, b.world, func(r *mdbx.Reader) {
 				digest := sha3.Sum256(row.in.Raw)
 				candidateTxError(t, r, b.world.owner, row.in, row.code, row.diagnostic)
-				candidateRootOK(t, r, b.world.owner, b.input, b.want)
+				candidateRootOK(t, r, b.world.owner, b.retry, b.retWant)
 				logicalMDBXAssert(t, sha3.Sum256(row.in.Raw) == digest, "boundary producer mutated the input")
-				err := candidateSolved(t, b.world, r, row.in, b.want)
-				var tx *TxError
-				logicalMDBXAssert(t, errors.As(err, &tx) && tx != nil && any(err) == any(tx) && tx.Code == row.code && tx.Msg == row.diagnostic,
-					"boundary solved %v, want %s/%q", err, row.code, row.diagnostic)
+				candidateAssertTxError(t, candidateSolved(t, b.world, r, row.in, b.want), row.code, row.diagnostic)
 				btReservationsReleased(t, b.world.owner)
 			})
 		})

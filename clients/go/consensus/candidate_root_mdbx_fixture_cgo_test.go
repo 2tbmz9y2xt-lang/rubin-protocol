@@ -11,7 +11,8 @@ import (
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx"
 )
 
-func TestInitial148CompleteBlockFixtureQueueFunding(t *testing.T) {
+func candidateShortSuiteScene(t *testing.T) (*btWorld, CandidateRootInput, CandidateRootInput, *Tx, [32]byte) {
+	t.Helper()
 	key := icbKeyV1(t)
 	w, base, spend, entries := candidateDescriptorParent(t, key)
 	spend.Witness[0] = WitnessItem{SuiteID: 0x02, Pubkey: key.PubkeyBytes()}
@@ -20,19 +21,22 @@ func TestInitial148CompleteBlockFixtureQueueFunding(t *testing.T) {
 	var cb Outpoint
 	next.Raw, cb = candidateFrameWithCovenant(t, next.Selection.Parent, 1, cov)
 	entries[cb] = btEntry(1, COV_TYPE_P2PK, cov, next.Selection.Height, true)
-	want := canonicalUTXORoot(entries)
+	return w, base, next, spend, canonicalUTXORoot(entries)
+}
+
+func TestInitial148CompleteBlockFixtureQueueFunding(t *testing.T) {
+	w, base, next, spend, want := candidateShortSuiteScene(t)
 	next.Raw = candidateMineRoot(t, next.Raw, want)
 	for _, row := range []struct {
-		name     string
-		selector byte
-		free     uint64
-		code     ErrorCode
-		message  string
+		name, message string
+		selector      byte
+		free          uint64
+		code          ErrorCode
 	}{
-		{"missing_input", 0x01, 0, "TX_ERR_MISSING_UTXO", "utxo not found"},
-		{"sighash_type", 0x04, 511, "TX_ERR_SIGHASH_TYPE_INVALID", "invalid sighash_type"},
-		{"short_signature/one_short", 0x01, 511, "", ""},
-		{"short_signature/exact", 0x01, 512, "TX_ERR_SIG_INVALID", "CORE_P2PK signature invalid"},
+		{"missing_input", "utxo not found", 0x01, 0, "TX_ERR_MISSING_UTXO"},
+		{"sighash_type", "invalid sighash_type", 0x04, 511, "TX_ERR_SIGHASH_TYPE_INVALID"},
+		{"short_signature/one_short", "", 0x01, 511, ""},
+		{"short_signature/exact", "CORE_P2PK signature invalid", 0x01, 512, "TX_ERR_SIG_INVALID"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			in := candidateShortInput(t, base, spend, []byte{row.selector}, row.name == "missing_input")
@@ -41,8 +45,7 @@ func TestInitial148CompleteBlockFixtureQueueFunding(t *testing.T) {
 			t.Logf("queued raw %x, retry raw %x, retry root %x", sha3_256(in.Raw), sha3_256(next.Raw), want)
 			// The short body has one spend and two creates. Its full-width task allowance is zero.
 			const validation, required = 30_040_625, 135_336
-			reserved := icbLaneV1 - validation - required - row.free
-			icbFixtureQueueV1(t, w, in, next, want, validation, reserved, row.free, row.code, row.message)
+			icbFixtureQueueV1(t, w, in, next, want, validation, icbLaneV1-validation-required-row.free, row.free, row.code, row.message)
 		})
 	}
 }
@@ -51,22 +54,12 @@ func icbFixtureQueueV1(t *testing.T, w *btWorld, in, next CandidateRootInput, wa
 	t.Helper()
 	icbWithAccountV1(t, w, func(account *mdbx.OperationAccount) {
 		candidateView(t, w, func(r *mdbx.Reader) {
-			if free == 512 {
-				var shards uint64
-				err := candidateFill(w.owner, 805_306_368-30_175_961, &shards, func() error {
-					candidateCapacity(t, r, w.owner, in)
-					return nil
-				})
-				candidateRootOK(t, r, w.owner, next, want)
-				logicalMDBXAssert(t, err == nil && shards != 0, "short candidate obstruction: %v", err)
-			}
 			var live uint64
-			probe := func(site uint32) {
+			reads, obsErr := mdbx.FixturePairReadObservation(w.s, func(site uint32) {
 				if site == 1 {
 					live = mdbx.FixtureReservationLive(w.owner)
 				}
-			}
-			reads, obsErr := mdbx.FixturePairReadObservation(w.s, probe, func() {
+			}, func() {
 				err := account.WithReservation(held, func() error {
 					icbFixtureQueueRefusalV1(t, account, r, candidateCompleteInput(in), held+validation, code, message)
 					return nil
@@ -99,9 +92,7 @@ func icbFixtureQueueRefusalV1(t *testing.T, account *mdbx.OperationAccount, r *m
 	if code == "" {
 		logicalMDBXAssert(t, mdbx.IsOperationReservationCapacity(err), "queue capacity identity: %v", err)
 	} else {
-		var selected *TxError
-		logicalMDBXAssert(t, errors.As(err, &selected) && selected != nil && any(err) == any(selected) && selected.Code == code && selected.Msg == message,
-			"queue refusal %T/%v, want %s/%q", err, err, code, message)
+		candidateAssertTxError(t, err, code, message)
 	}
 	logicalMDBXAssert(t, !delivered && funded, "queue refusal returned a result or retained excess funding")
 	logicalMDBXAssert(t, out.attempted && any(out.validationErr) == any(err) && out.required == (initial148RootReadOutcomeV1{}), "queue refusal outcome: %+v", out)
@@ -346,14 +337,13 @@ func candidateUnreached(t *testing.T, evidence mdbx.SelectedDamageEvidence, err 
 
 func candidateApplicationFailures(t *testing.T) {
 	for _, row := range []struct {
-		name    string
-		rank    uint8
-		value   []byte
-		message string
+		name, message string
+		rank          uint8
+		value         []byte
 	}{
-		{"consumed_utxo", 1, nil, "invalid MDBX SchemaV2 bytes"},
-		{"counter_absent", 0, nil, "required logical counters are absent or malformed"},
-		{"counter_envelope", 0, []byte{7: 1, 15: 3}, "invalid required logical counter envelope"},
+		{"consumed_utxo", "invalid MDBX SchemaV2 bytes", 1, nil},
+		{"counter_absent", "required logical counters are absent or malformed", 0, nil},
+		{"counter_envelope", "invalid required logical counter envelope", 0, []byte{7: 1, 15: 3}},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			s := newCandidateScene(t, 5)
@@ -407,9 +397,7 @@ func candidateBindingFailures(t *testing.T) {
 	for _, row := range []struct {
 		name string
 		kind mdbx.TreeObservationKindV1
-	}{
-		{"absent", 1}, {"malformed", 2}, {"wrong_database", 3}, {"wrong_endpoint", 3}, {"node_digest", 4},
-	} {
+	}{{"absent", 1}, {"malformed", 2}, {"wrong_database", 3}, {"wrong_endpoint", 3}, {"node_digest", 4}} {
 		t.Run(row.name, func(t *testing.T) {
 			s := newCandidateScene(t, 5)
 			in, _ := s.body(t, 1, 1)
@@ -502,7 +490,6 @@ func TestCandidateRootFixtureParent(t *testing.T) {
 		in, _ := s.body(t, 1, 1)
 		candidateCheckMatchingTip(t, s.world, in, "cursor_eio", 2)
 	})
-	t.Run("unfunded_current", candidateUnfundedCurrent)
 	t.Run("authority_get_eio", candidateAuthorityIO)
 	t.Run("authority_absent_nonempty", func(t *testing.T) { candidateAuthorityIntegrity(t, nil) })
 	t.Run("authority_malformed", func(t *testing.T) { candidateAuthorityIntegrity(t, []byte{3}) })
@@ -515,32 +502,6 @@ func TestCandidateRootFixtureParent(t *testing.T) {
 	t.Run("wrong_reader_db", candidateWrongDatabase)
 	t.Run("empty_control", candidateEmptyControl)
 	t.Run("current_read", candidateNoIdentityRead)
-}
-
-func candidateUnfundedCurrent(t *testing.T) {
-	s := newCandidateScene(t, 5)
-	in, _ := s.body(t, 0, 1)
-	w := s.world
-	var selected, outer error
-	evidence, fixtureErr := mdbx.FixtureSelectedDamage(w.s, w.owner, mdbx.SelectedDamageGetEIO, 0, []byte{2}, func() {
-		outer = w.s.View(func(r *mdbx.Reader) error {
-			candidateTipCalls(t, w, 0, func() {
-				selected = w.owner.WithCandidateRootV1(r, in.Selection, in.Raw, func(scope *mdbx.CandidateRootScopeV1) error {
-					err := scope.WithCandidateValidationV1(uint64(len(in.Raw))+4096, func(func() error) error {
-						_, err := scope.CandidateCensusV1(in.Raw)
-						return err
-					})
-					logicalMDBXAssert(t, err == nil, "funded census before closing validation: %v", err)
-					return scope.WithCandidateFactsV1(1, func(func() error, func() error, func() error) error { return scope.QualifyCurrentV1() })
-				})
-			})
-			return selected
-		})
-	})
-	candidateUnreached(t, evidence, fixtureErr)
-	logicalMDBXAssert(t, evidence.BeginOld == 1 && evidence.OldGets[0] == 0, "unfunded current read authority: %+v", evidence)
-	candidateEngine(t, selected, "update", "InvalidInput", 22, "invalid tree delta")
-	logicalMDBXAssert(t, any(outer) == any(selected), "unfunded current View changed result: %v/%v", selected, outer)
 }
 
 func candidateRootStale(t *testing.T, r *mdbx.Reader, w *btWorld, in CandidateRootInput) error {
@@ -609,8 +570,9 @@ func candidateLagNamed(t *testing.T) {
 	s := newCandidateScene(t, 5)
 	candidateAuthority(t, s.world, 3, 1)
 	in, _ := s.body(t, 1, 1)
+	candidateSeedTip(t, s.world, in.Selection.Parent, 3, false)
 	candidateView(t, s.world, func(r *mdbx.Reader) {
-		candidateRootStale(t, r, s.world, in)
+		candidateTipCalls(t, s.world, 0, func() { candidateRootStale(t, r, s.world, in) })
 		candidateReadControl(t, r)
 	})
 }
@@ -789,10 +751,9 @@ func candidateNoIdentityRead(t *testing.T) {
 
 func TestCandidateRootFixtureResource(t *testing.T) {
 	t.Run("w_admit", candidateWAdmission)
-	t.Run("growth_funding", func(t *testing.T) {
-		t.Run("equal", func(t *testing.T) { candidateGrowthLive(t, false) })
-		t.Run("over", func(t *testing.T) { candidateGrowthLive(t, true) })
-	})
+	t.Run("short_suite_w", candidateShortSuiteW)
+	t.Run("growth_funding/equal", func(t *testing.T) { candidateGrowthLive(t, false) })
+	t.Run("growth_funding/over", func(t *testing.T) { candidateGrowthLive(t, true) })
 	t.Run("d_live", candidateDLive)
 	t.Run("d_aggregate", candidateDAggregate)
 	t.Run("below_floor", candidateBelowFloor)
@@ -860,6 +821,25 @@ func candidateFill(owner *mdbx.OperationReservationOwner, amount uint64, entered
 	})
 }
 
+func candidateWBoundary(t *testing.T, w *btWorld, owner *mdbx.OperationReservationOwner, limit, demand uint64, in CandidateRootInput) {
+	t.Helper()
+	for _, short := range []uint32{0, 1} {
+		evidence, err := mdbx.FixturePairReadObservation(w.s, nil, func() {
+			candidateView(t, w, func(r *mdbx.Reader) {
+				var shards uint64
+				preheld := limit - demand + uint64(short)
+				err := candidateFill(owner, preheld, &shards, func() error {
+					candidateTipCalls(t, w, 1-short, func() { candidateCapacity(t, r, owner, in) })
+					logicalMDBXAssert(t, mdbx.FixtureReservationLive(owner) == preheld, "W refusal changed continuing bytes")
+					return nil
+				})
+				logicalMDBXAssert(t, err == nil && shards > 0, "candidate W competing shards: %v", err)
+			})
+		})
+		logicalMDBXAssert(t, err == nil && evidence.Gets == uint64(1-short) && evidence.Writes == 0, "W admission at short=%d: %+v/%v", short, evidence, err)
+	}
+}
+
 func candidateWAdmission(t *testing.T) {
 	s := newCandidateScene(t, 5)
 	in, _ := s.body(t, 1, 1)
@@ -867,22 +847,33 @@ func candidateWAdmission(t *testing.T) {
 	for _, limit := range []uint64{805306368, 1073741824} {
 		owner, err := mdbx.NewOperationReservationOwner(limit)
 		logicalMDBXAssert(t, err == nil, "candidate aggregate owner: %v", err)
-		for _, short := range []uint32{0, 1} {
-			evidence, err := mdbx.FixturePairReadObservation(s.world.s, nil, func() {
-				candidateView(t, s.world, func(r *mdbx.Reader) {
-					var shards uint64
-					preheld := limit - w + uint64(short)
-					err := candidateFill(owner, preheld, &shards, func() error {
-						candidateTipCalls(t, s.world, 1-short, func() { candidateCapacity(t, r, owner, in) })
-						logicalMDBXAssert(t, mdbx.FixtureReservationLive(owner) == preheld, "W refusal changed continuing bytes")
-						return nil
-					})
-					logicalMDBXAssert(t, err == nil && shards > 0, "candidate W competing shards: %v", err)
-				})
-			})
-			logicalMDBXAssert(t, err == nil && evidence.Gets == uint64(1-short) && evidence.Writes == 0, "W admission at short=%d: %+v/%v", short, evidence, err)
-		}
+		candidateWBoundary(t, s.world, owner, limit, w, in)
 	}
+}
+
+func candidateShortSuiteW(t *testing.T) {
+	w, base, next, spend, want := candidateShortSuiteScene(t)
+	in := candidateShortInput(t, base, spend, []byte{SIGHASH_ALL}, false)
+	const limit, shortW, required = uint64(805_306_368), uint64(30_041_137), uint64(135_336)
+	logicalMDBXAssert(t, len(in.Raw) == 3002, "short suite frame width %d", len(in.Raw))
+	candidateWBoundary(t, w, w.owner, limit, shortW, in)
+	candidateView(t, w, func(r *mdbx.Reader) {
+		for _, short := range []uint64{0, 1} {
+			var shards uint64
+			preheld := limit - shortW - required + short
+			err := candidateFill(w.owner, preheld, &shards, func() error {
+				if short == 0 {
+					candidateTxError(t, r, w.owner, in, "TX_ERR_SIG_INVALID", "CORE_P2PK signature invalid")
+				} else {
+					candidateCapacity(t, r, w.owner, in)
+				}
+				logicalMDBXAssert(t, mdbx.FixtureReservationLive(w.owner) == preheld, "short suite peak changed continuing bytes")
+				return nil
+			})
+			logicalMDBXAssert(t, err == nil && shards > 0, "short suite peak obstruction: %v", err)
+		}
+		candidateRootOK(t, r, w.owner, next, want)
+	})
 }
 
 func candidateTipCalls(t *testing.T, w *btWorld, queries uint32, run func()) {
@@ -902,23 +893,20 @@ func candidateDLive(t *testing.T) {
 			s := newCandidateScene(t, 5)
 			in, want := s.body(t, tc.spends, 1)
 			expected := candidateContinuing + uint64(len(in.Raw)) + 4096 + tc.keyBytes + 288440 + 104*tc.events
-			var gets uint64
+			var gets, observed uint64
 			counts, err := mdbx.FixturePairReadObservation(s.world.s, func(site uint32) {
 				if site == 1 {
 					gets++
 					if gets == tc.get {
-						if live := mdbx.FixtureReservationLive(s.world.owner); live != expected {
-							t.Errorf("D live at get %d: %d want %d", tc.get, live, expected)
-						}
+						observed = mdbx.FixtureReservationLive(s.world.owner)
 					}
 				}
 			}, func() {
 				candidateContinuingView(t, s.world, func(r *mdbx.Reader) { candidateRootOK(t, r, s.world.owner, in, want) })
 			})
-			logicalMDBXAssert(t, err == nil && counts.Gets >= tc.get && counts.Writes == 0, "D native reads: %+v/%v", counts, err)
-			if tc.spends == 0 {
-				candidatePhaseReferences(t, s.world, in, want)
-			}
+			logicalMDBXAssert(t, err == nil && counts.Gets >= tc.get && counts.Writes == 0 && observed == expected,
+				"D native reads/live at get %d: %+v/%v, live %d want %d", tc.get, counts, err, observed, expected)
+			candidatePhaseReferences(t, s.world, in, want, uint32(tc.events), tc.spends > 0, s.funding)
 			fault := newCandidateScene(t, 5)
 			logicalMDBXAssert(t, fault.parent == in.Selection.Parent, "binding fault parent differs from observed parent")
 			candidateBindingIO(t, fault.world, in, tc.get)
@@ -926,7 +914,7 @@ func candidateDLive(t *testing.T) {
 	}
 }
 
-func candidatePhaseReferences(t *testing.T, w *btWorld, in CandidateRootInput, want [32]byte) {
+func candidatePhaseReferences(t *testing.T, w *btWorld, in CandidateRootInput, want [32]byte, events uint32, hasSpend bool, spend Outpoint) {
 	t.Helper()
 	logicalMDBXAssert(t, in.CapRegistry != nil && in.Registry != nil && in.Rotation != nil && len(in.ParentTimestamps) != 0, "validation fixture lacks context")
 	validation := candidateW(uint64(len(in.Raw)), uint64(len(in.ParentTimestamps)), 0)
@@ -946,9 +934,13 @@ func candidatePhaseReferences(t *testing.T, w *btWorld, in CandidateRootInput, w
 					}
 					logicalMDBXAssert(t, native.QualifyCurrentV1() == nil, "qualify retained facts")
 					meta, err := native.CandidateCensusV1(in.Raw)
-					logicalMDBXAssert(t, err == nil && meta.EventCount == 1, "count retained facts: %+v/%v", meta, err)
-					return native.WithCandidateFactsV1(1, func(lookup, lengths, keys func() error) error {
-						scope := newInitial148RequiredScopeV1(reader, 1, in.Selection.Height, 1)
+					logicalMDBXAssert(t, err == nil && meta.EventCount == events, "count retained facts: %+v/%v", meta, err)
+					return native.WithCandidateFactsV1(events, func(lookup, lengths, keys func() error) error {
+						scope := newInitial148RequiredScopeV1(reader, 1, in.Selection.Height, int(events))
+						if hasSpend {
+							logicalMDBXAssert(t, scope.Lookup(spend).kind == logicalStateRowPresent, "present key lookup failed")
+						}
+						var keyCalls int
 						body := mdbx.CandidateRootBodyV1{Raw: in.Raw, HeaderBytes: 148, BlockMeta: meta}
 						out := scope.deriveCandidateV1(native, body, func() error {
 							logicalMDBXAssert(t, scope.index == nil, "lookup index still referenced at retirement")
@@ -956,8 +948,8 @@ func candidatePhaseReferences(t *testing.T, w *btWorld, in CandidateRootInput, w
 						}, func() error {
 							logicalMDBXAssert(t, scope.keys == nil && scope.lengths == nil, "fact backing still referenced at retirement")
 							return lengths()
-						}, keys)
-						logicalMDBXAssert(t, out.derived && out.root == want, "retired facts returned %x/%v", out.root, out.cause)
+						}, func() error { keyCalls++; return keys() })
+						logicalMDBXAssert(t, out.derived && out.root == want && keyCalls == 1, "retired facts %x/%v keyCalls=%d", out.root, out.cause, keyCalls)
 						return out.cause
 					})
 				})

@@ -5,7 +5,6 @@ package consensus
 import (
 	"math"
 	"reflect"
-	"slices"
 	"strings"
 
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx"
@@ -148,16 +147,22 @@ func candidateSuiteRegistryV1(registry *SuiteRegistry) bool {
 		return false
 	}
 	for id, params := range registry.suites {
-		valid := [...]bool{
-			id == params.SuiteID, id != SUITE_ID_SENTINEL, id != 0xff, !IsStructuralWitnessCarrierSuiteID(id),
-			params.PubkeyLen > 0, int64(params.PubkeyLen) <= math.MaxUint32, params.SigLen > 0, int64(params.SigLen) <= math.MaxUint32,
-			params.VerifyCost > 0, params.VerifyCost <= math.MaxUint32, strings.TrimSpace(params.AlgName) != "",
-		}
-		if slices.Contains(valid[:], false) {
+		if !candidateSuiteIDValid(id, params.SuiteID) || !candidateSuiteParamsValid(params) {
 			return false
 		}
 	}
 	return true
+}
+
+func candidateSuiteIDValid(id, suiteID uint8) bool {
+	return id == suiteID && id != SUITE_ID_SENTINEL && id != 0xff && !IsStructuralWitnessCarrierSuiteID(id)
+}
+
+func candidateSuiteParamsValid(p SuiteParams) bool {
+	pubOK := p.PubkeyLen > 0 && int64(p.PubkeyLen) <= math.MaxUint32
+	sigOK := p.SigLen > 0 && int64(p.SigLen) <= math.MaxUint32
+	costOK := p.VerifyCost > 0 && p.VerifyCost <= math.MaxUint32
+	return pubOK && sigOK && costOK && strings.TrimSpace(p.AlgName) != ""
 }
 
 func (in *CandidateRootInput) hasFrozenSuitesV1(set *NativeSuiteSet) bool {

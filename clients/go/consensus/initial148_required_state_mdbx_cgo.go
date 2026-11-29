@@ -155,7 +155,7 @@ func initial148RequiredParentV1(height uint64, parent mdbx.TreeEndpointV1) bool 
 	return parent.Kind == mdbx.TreeEndpointAppliedV1 && parent.Height == height-1
 }
 
-// expireV1 releases all record slices and their borrowed Reader/account bindings.
+// expireV1 releases record slices and the borrowed Reader binding.
 func (s *initial148RequiredScopeV1) expireV1() {
 	s.active, s.sealed = false, true
 	s.keys, s.lengths, s.index = nil, nil, nil
@@ -385,8 +385,10 @@ func (s *initial148RequiredScopeV1) deriveCandidateV1(funding *mdbx.CandidateRoo
 	}
 	sortRequiredKeysV1(inputs)
 	root, err := funding.DeriveCandidateRootV1(body, inputs)
-	if releaseErr := retireKeys(); err == nil {
-		err = releaseErr
+	if len(inputs) != 0 {
+		if releaseErr := retireKeys(); err == nil {
+			err = releaseErr
+		}
 	}
 	return s.finishRootV1(root, err)
 }
