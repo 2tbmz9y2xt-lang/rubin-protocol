@@ -288,6 +288,20 @@ func (a *OperationAccount) WithReservation(bytes uint64, callback func() error) 
 	return a.shared.origin.withReservation(a.shared, bytes, callback)
 }
 
+// WithGrowingReservationV1 runs callback once and synchronously on an open
+// account with a zero initial charge. Grow adds bytes against that account's
+// limits and refuses input after the scope or account closes. The scope releases
+// its charge on return, panic or Goexit and returns the callback's error unchanged.
+// A nil callback or an invalid account refuses input without running callback.
+func (a *OperationAccount) WithGrowingReservationV1(callback func(grow func(uint64) error) error) error {
+	if callback == nil {
+		return errOperationReservationInput
+	}
+	return a.withHold(func(h *operationHold) error {
+		return callback(h.grow)
+	})
+}
+
 // WithPhaseReservationV1 admits initial bytes before callback and releases the
 // remaining charge when callback returns, panics or calls Goexit. The bound
 // release function reduces that hold to retained exactly once and returns the
