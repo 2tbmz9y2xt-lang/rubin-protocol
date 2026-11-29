@@ -325,7 +325,6 @@ func imageReplyCall(r *ImageRound, ctx context.Context, source string, q consens
 	return got
 }
 
-// tryReplyAdmission lets even an unexpected admitted write complete at the local socket.
 func (f *imageReplyFixture) tryReplyAdmission(r *ImageRound, source int, q consensus.UTXOImageQuery, hash [32]byte) imageResult {
 	c := f.workers[source].conn
 	c.mu.Lock()
@@ -556,6 +555,10 @@ func testImageReplyTransport(t *testing.T) {
 	t.Run("PartialPayload", checkReplyPartial)
 	t.Run("CapEqualNegative", func(t *testing.T) { checkReplyNegative(t, "CapEqualNegative") })
 	t.Run("CapEqualChunk", checkReplyMaximumFrame)
+	t.Run("CovenantData65536", func(t *testing.T) {
+		leaf := replyLeaf(0x20, 0, make([]byte, 65536))
+		requireEqual(t, [5]byte(leaf.entry[46:51]), [5]byte{0xfe, 0, 0, 1, 0}, "65536-byte CovenantData CompactSize prefix")
+	})
 }
 
 func checkReplyTransportHeader(t *testing.T, command string, size uint32, enabled bool) {
@@ -605,7 +608,6 @@ func checkReplyPartial(t *testing.T) {
 	dispatched, _ := holdReplyCall(t, "checked-frame", p.current)
 	f.sendHeader(0, replyNegative, 120, payload, false)
 	h, release := newReplyHold(t, partial)
-	defer release()
 	p.wire.readEntry.Store(h)
 	written := make(chan error, 1)
 	go func() {
@@ -639,10 +641,10 @@ func replySizedLeaves(sizes []int) ([]imageReplyLeaf, []consensus.UTXOImageEntry
 
 func replyMaxLeaves() ([]imageReplyLeaf, []consensus.UTXOImageEntry) {
 	sizes := make([]int, 32)
-	for i := 1; i < 31; i++ {
+	for i := range sizes[:31] {
 		sizes[i] = 65535
 	}
-	sizes[0], sizes[31] = 65536, 63579
+	sizes[31] = 63582
 	return replySizedLeaves(sizes)
 }
 
@@ -653,7 +655,6 @@ func checkReplyMaximumFrame(t *testing.T) {
 	q := f.sendQuery(round, t.Context(), 0, imageReplyQuery(anchor, 1, 1, 2097152), [32]byte{})
 	payload := replyChunkBytes(q, leaves, nil, nil, nil)
 	requireEqual(t, len(payload), 2097152, "maximum chunk layout bytes")
-	require(t, bytes.Equal(payload[170:175], []byte{0xfe, 0, 0, 1, 0}), "maximum CovenantData CompactSize prefix differs")
 	charges := make(chan [6]uint64, 1)
 	f.clock.onReadFrom(".(*imageReplyWork).finishProof", func(now time.Time) time.Time {
 		u := round.global
@@ -1280,7 +1281,6 @@ func checkReplyDetachedFrame(t *testing.T) {
 	replacement := f.sendQuery(other, t.Context(), 1, imageReplyQuery(replyEmptyAnchor, 1, 2, replyLimit), [32]byte{})
 	payload := replyChunkBytes(q, nil, nil, nil, nil)
 	entered, release := holdReplyStage(t, f.workers[0], "checked-frame", len(payload))
-	defer release()
 	f.sendFrame(0, replyChunk, payload, false)
 	requireChannelClosed(t, entered, "original checked frame")
 	f.s.unregisterPeer(f.workers[0].current)
@@ -1684,7 +1684,7 @@ func checkReplyMaximumAllocation(t *testing.T, capBytes uint64, unknown bool) {
 		command, _ := encodeWireCommand(replyChunk)
 		reply, decoded, reason := consensus.DecodeUTXOImageReply(command, payload)
 		require(t, decoded && reason == "", "maximum scalar layout: %s", reason)
-		const firstCovenantByte = 120 + 4 + 46 + 5
+		const firstCovenantByte = 120 + 4 + 46 + 3
 		payload[firstCovenantByte] ^= 0xff
 		result, verified, reason := consensus.VerifyUTXOImageChunk(reply)
 		payload[firstCovenantByte] ^= 0xff
@@ -1939,7 +1939,6 @@ func checkReplyWhileWriting(t *testing.T, name string) {
 		p.conn.mu.Unlock()
 	}
 	send := f.parkReplySend(r, ctx, 0, q, [32]byte{}, func() error { return writeErr })
-	defer send.release()
 	want := applyReplyWritingEnd(f, r, ctx, name)
 	trace := observeReplyCalls(t, nil)
 	f.deliver(0, replyChunk, replyChunkBytes(q, nil, nil, nil, nil))
@@ -2003,10 +2002,8 @@ func checkReplyWriteFailure(t *testing.T, delayedLookup bool) {
 	}
 	old := f.workers[0]
 	send := f.parkReplySend(r, t.Context(), 0, q, [32]byte{}, func() error { return errImageScriptedWrite })
-	defer send.release()
 	payload := replyChunkBytes(q, nil, nil, nil, nil)
 	entered, release := holdReplyStage(t, old, "checked-frame", len(payload))
-	defer release()
 	f.sendFrame(0, replyChunk, payload, false)
 	requireChannelClosed(t, entered, "old frame before classification")
 	send.release()
@@ -2023,10 +2020,13 @@ func checkReplyWriteFailure(t *testing.T, delayedLookup bool) {
 	release()
 	requireChannelClosed(t, old.done, "old read worker finishes its checked frame")
 	if delayedLookup {
-		f.requireEmpty(r, 1, errImageNoAssignment)
+		got, err := f.receiveReplyRaw(r, q.StartKey)
+		trace.requireLookup(t, old.current, nil)
+		requireReplyResult(t, got, err, ImageResult{}, errImageNoAssignment)
+	} else {
+		trace.requireLookup(t, old.current, nil)
 	}
 	f.requireEmpty(r, replacement.StartKey[0], context.Canceled)
-	trace.requireLookup(t, old.current, nil)
 	f.deliverEmptyRange(r, 1, replacement, false)
 	f.requireEmpty(r, replacement.StartKey[0], errImageNoAssignment)
 }
