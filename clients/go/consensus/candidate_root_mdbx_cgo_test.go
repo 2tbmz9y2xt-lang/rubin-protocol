@@ -1219,7 +1219,7 @@ func candidateBoundaryDATxsV1(t *testing.T, kp *MLDSA87Keypair, seed [32]byte) [
 	for i := 0; i < candidateBoundaryCommits; i++ {
 		payloadLen := 250_000
 		if i == candidateBoundaryCommits-1 {
-			payloadLen = 71_304
+			payloadLen = 71_563
 		}
 		payload := bytes.Repeat([]byte{byte(i + 1)}, payloadLen)
 		daID := sha3.Sum256([]byte{0xd0, byte(i), byte(i >> 8)})
