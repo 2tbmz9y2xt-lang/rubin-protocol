@@ -279,16 +279,23 @@ func initial148RetainedTariffV1(n uint64) uint64 {
 	return 16_777_216 + n + 6*b
 }
 
-// initial148MinimumWitnessV1 counts the suite byte, both CompactSizes and
-// SigLen+1. Negative lengths admit no task; zero means no eligible suite.
+// initial148MinimumWitnessV1 counts the minimum registered witness width: suite
+// byte, both CompactSizes and the signature bytes. The genesis suite keeps its
+// exact SigLen+1 width; another registered suite can carry a parse-permitted
+// one-byte signature. Negative lengths admit no task; zero means no eligible
+// suite.
 func initial148MinimumWitnessV1(registry *SuiteRegistry) (uint64, bool) {
 	var minimum uint64
 	for _, params := range registry.suites {
 		if params.PubkeyLen < 0 || params.SigLen < 0 {
 			continue
 		}
-		// Nonnegative int lengths are at most MaxInt64; widen before +1.
-		pub, sig := uint64(params.PubkeyLen), uint64(params.SigLen)+1
+		sig := uint64(1)
+		if params.SuiteID == SUITE_ID_ML_DSA_87 {
+			// Nonnegative int lengths are at most MaxInt64; widen before +1.
+			sig = uint64(params.SigLen) + 1
+		}
+		pub := uint64(params.PubkeyLen)
 		terms := [...][2]uint64{{1, pub}, {1, sig}, {1, compactSizeLen(pub)}, {1, compactSizeLen(sig)}}
 		size, ok := initial148TariffSumV1(1, terms[:])
 		if !ok {

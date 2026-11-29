@@ -61,21 +61,21 @@ func icbWithAccountV1(t *testing.T, w *btWorld, use func(*mdbx.OperationAccount)
 
 func TestInitial148CompleteBlockTariffLiteral(t *testing.T) {
 	in := icbInputV1()
-	// W'(200,36) plus r=2, a=10 and p=1; no distinct genesis backing.
+	// W'(200,15) plus r=2, a=10 and p=1; no distinct genesis backing.
 	w, ok := initial148CompleteTariffV1(in)
-	logicalMDBXAssert(t, ok && w == 21_105_737, "W literal: %d/%v", w, ok)
+	logicalMDBXAssert(t, ok && w == 21_106_761, "W literal: %d/%v", w, ok)
 	in.CapRegistry = &validatedLogicalStateCapRegistry{rows: make([]validatedLogicalStateCapRegistryRow, 3)}
 	in.Height, in.ParentTimestamps, in.PublishedGenesis = 0, nil, make([]byte, 200)
 	w, ok = initial148CompleteTariffV1(in)
 	// Distinct published backing adds g=200; c=3 adds 384; p=0.
-	logicalMDBXAssert(t, ok && w == 21_106_313, "W distinct genesis literal: %d/%v", w, ok)
+	logicalMDBXAssert(t, ok && w == 21_107_337, "W distinct genesis literal: %d/%v", w, ok)
 	in.PublishedGenesis = in.Raw
 	w, ok = initial148CompleteTariffV1(in)
-	logicalMDBXAssert(t, ok && w == 21_106_113, "W same backing literal: %d/%v", w, ok)
+	logicalMDBXAssert(t, ok && w == 21_107_137, "W same backing literal: %d/%v", w, ok)
 	in.Rotation = &boundSpendSurfaceWithDeployment{boundSpendSurface: icbFrozenV1(0), descriptors: make([]SimplicityDeploymentDescriptor, 2), have: true}
 	w, ok = initial148CompleteTariffV1(in)
 	// d=2 concrete descriptors add 2*16,384.
-	logicalMDBXAssert(t, ok && w == 21_138_881, "W descriptor literal: %d/%v", w, ok)
+	logicalMDBXAssert(t, ok && w == 21_139_905, "W descriptor literal: %d/%v", w, ok)
 }
 
 // TestInitial148CompleteBlockTariffCensus pins the independently inventoried
@@ -195,7 +195,7 @@ func TestInitial148CompleteBlockBodyTariffLiteral(t *testing.T) {
 		{17000157, 7227, 305777373},
 		{30000000, 7227, 293314725},
 		{68000157, 7227, 161789093},
-		{1000, 36, 23611693},
+		{1000, 15, 23628589},
 		{1000, 0, 23599917},
 		{42133, 0, 155525269},
 	}
@@ -212,7 +212,7 @@ func TestInitial148CompleteBlockMinimumWitness(t *testing.T) {
 		name   string
 		params SuiteParams
 		want   uint64
-	}{{"default", SuiteParams{SuiteID: 1, PubkeyLen: 2592, SigLen: 4627}, 7227}, {"test", SuiteParams{SuiteID: 2, PubkeyLen: 11, SigLen: 21}, 36}} {
+	}{{"default", SuiteParams{SuiteID: 1, PubkeyLen: 2592, SigLen: 4627}, 7227}, {"test", SuiteParams{SuiteID: 2, PubkeyLen: 11, SigLen: 21}, 15}} {
 		t.Run(base.name, func(t *testing.T) {
 			for _, extra := range []struct {
 				name   string
@@ -230,13 +230,17 @@ func TestInitial148CompleteBlockMinimumWitness(t *testing.T) {
 			}
 		})
 	}
+	shortParams := canonicalDefaultRuntimeSuiteParams()
+	shortParams.SuiteID, shortParams.VerifyCost = 0x02, 8
+	shortRegistry := NewSuiteRegistryFromParams([]SuiteParams{canonicalDefaultRuntimeSuiteParams(), shortParams})
 	for _, row := range []struct {
 		name     string
 		registry *SuiteRegistry
 		want     uint64
 	}{
 		{"eligible/default", DefaultSuiteRegistry(), 7227},
-		{"eligible/test", icbRegistryV1(), 36},
+		{"eligible/test", icbRegistryV1(), 15},
+		{"eligible/short", shortRegistry, 2598},
 		{"eligible/zero", NewSuiteRegistryFromParams([]SuiteParams{{SuiteID: 3}}), 4},
 		{"eligible/mixedZero", NewSuiteRegistryFromParams([]SuiteParams{{SuiteID: 1, PubkeyLen: 2592, SigLen: 4627}, {SuiteID: 3}}), 4},
 	} {
@@ -246,8 +250,10 @@ func TestInitial148CompleteBlockMinimumWitness(t *testing.T) {
 		})
 	}
 	maximum := int(^uint(0) >> 1)
-	_, ok := initial148MinimumWitnessV1(NewSuiteRegistryFromParams([]SuiteParams{{SuiteID: 3, PubkeyLen: maximum, SigLen: maximum}}))
+	_, ok := initial148MinimumWitnessV1(NewSuiteRegistryFromParams([]SuiteParams{{SuiteID: SUITE_ID_ML_DSA_87, PubkeyLen: maximum, SigLen: maximum}}))
 	logicalMDBXAssert(t, !ok, "witness sum overflow admitted")
+	nonGenesis, ok := initial148MinimumWitnessV1(NewSuiteRegistryFromParams([]SuiteParams{{SuiteID: 3, PubkeyLen: maximum, SigLen: maximum}}))
+	logicalMDBXAssert(t, ok && nonGenesis == uint64(maximum)+12, "non-genesis witness width %d/%v", nonGenesis, ok)
 }
 
 func TestInitial148CompleteBlockMinimumWitnessIneligible(t *testing.T) {
@@ -595,8 +601,8 @@ func TestInitial148CompleteBlockReservationBoundary(t *testing.T) {
 	w := btNew(t)
 	in := icbInputV1()
 	// Contract W for icbInputV1 (n=200, d=0, c=0, r=2, a=10, p=1, g=0):
-	// W'(200,36) + 1,024*2 + 2*10 + 8*1 = 21,105,737.
-	const tariff = uint64(21_105_737)
+	// W'(200,15) + 1,024*2 + 2*10 + 8*1 = 21,106,761.
+	const tariff = uint64(21_106_761)
 	for _, spare := range []uint64{0, 1} {
 		icbWithAccountV1(t, w, func(account *mdbx.OperationAccount) {
 			// TREE_LANE_MAX=402,653,184 is the TreeOperation account ceiling.
@@ -2306,13 +2312,13 @@ func icbHugeLenV1(n int) []SimplicityDeploymentDescriptor {
 }
 
 // TestInitial148CompleteBlockTariffOverflow (C12 overflow) drives the checked
-// uint64 recipe on icbInputV1 (fixed part 21,105,737 for descriptor rows)
+// uint64 recipe on icbInputV1 (fixed part 21,106,761 for descriptor rows)
 // across multiplication overflow (16,384*2^50 = 2^64), addition carry
 // (16,384*(2^50-2^10) = 2^64-2^24, plus 2^24), the int64 domain bound and its
 // largest admitted value, and minimum-witness overflow. The refusals return
 // the local invariant failure before W and never invoke run.
 func TestInitial148CompleteBlockTariffOverflow(t *testing.T) {
-	const fixed = 21_105_737
+	const fixed = 21_106_761
 	const largest = (1<<63 - 1 - fixed) / 16_384
 	cases := []struct {
 		name     string
