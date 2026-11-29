@@ -234,8 +234,18 @@ func initial148TariffSumV1(total uint64, terms [][2]uint64) (uint64, bool) {
 // recipe before configuration and distinct published-genesis backing. Zero m
 // means that no registered suite can produce a signature task.
 func initial148CompleteBodyTariffV1(n, m uint64) (uint64, bool) {
-	if n > 68_000_157 {
+	connect, capWork, _, ok := initial148BodyPhasesV1(n, m)
+	if !ok {
 		return 0, false
+	}
+	phase := [...][2]uint64{{1, max(connect, capWork)}}
+	return initial148TariffSumV1(16_777_216+n, phase[:])
+}
+
+// initial148BodyPhasesV1 returns checked connect and cap costs and prepaid queue slots.
+func initial148BodyPhasesV1(n, m uint64) (uint64, uint64, uint64, bool) {
+	if n > 68_000_157 {
+		return 0, 0, 0, false
 	}
 	var b, w, s uint64
 	if n > 149 {
@@ -247,12 +257,8 @@ func initial148CompleteBodyTariffV1(n, m uint64) (uint64, bool) {
 	}
 	terms := [...][2]uint64{{131_072, min(1_024, b/41)}, {1, 4_194_304}, {6, b}, {1, w}, {512, s}}
 	connect, ok := initial148TariffSumV1(0, terms[:])
-	if !ok {
-		return 0, false
-	}
-	// b <= 17,000,000, so 16*b and 16,777,216+n cannot overflow.
-	phase := [...][2]uint64{{1, max(connect, 16*b)}}
-	return initial148TariffSumV1(16_777_216+n, phase[:])
+	// b <= 17,000,000, so 16*b fits.
+	return connect, 16 * b, s, ok
 }
 
 // initial148RetainedTariffV1 covers Raw, compact result ownership and fixed
@@ -549,7 +555,45 @@ func (f *initial148CompleteBlockFrameV1) connectV1(view logicalStateView) (*conn
 	if !f.parallel {
 		return work.connect(in.AlreadyGenerated)
 	}
-	return connectBlockInputViewQueued(work, NewSigCheckQueue(f.workers).WithRegistry(in.Registry), in.AlreadyGenerated)
+	if in.Height == 0 {
+		return connectBlockInputViewQueued(work, NewSigCheckQueue(f.workers).WithRegistry(in.Registry), in.AlreadyGenerated)
+	}
+	generated := in.AlreadyGenerated
+	var result *connectBlockInputViewResult
+	err = withInitial148QueueV1(f.account, uint64(len(in.Raw)), f.workers, in.Registry, func(queue *SigCheckQueue) error {
+		var err error
+		result, err = connectBlockInputViewQueued(work, queue, generated)
+		return err
+	})
+	return result, err
+}
+
+// withInitial148QueueV1 funds queue growth beyond the prepaid connect and cap costs.
+func withInitial148QueueV1(account *mdbx.OperationAccount, n uint64, workers int, registry *SuiteRegistry, use func(*SigCheckQueue) error) error {
+	m, ok := initial148MinimumWitnessV1(registry)
+	connect, capWork, funded, phasesOK := initial148BodyPhasesV1(n, m)
+	if !ok || !phasesOK {
+		return localLogicalStateFailure("complete initial148 reservation exceeds integer domain")
+	}
+	headroom := max(connect, capWork) - connect
+	return account.WithGrowingReservationV1(func(grow func(uint64) error) error {
+		queue := NewSigCheckQueue(workers).WithRegistry(registry)
+		queue.admit = func(retained uint64) error {
+			if retained < funded {
+				return nil
+			}
+			credit := min(headroom, 512)
+			if credit < 512 {
+				if err := grow(512 - credit); err != nil {
+					return err
+				}
+			}
+			headroom -= credit
+			funded = retained + 1
+			return nil
+		}
+		return use(queue)
+	})
 }
 
 // capV1 derives the exact totals in both activation states and applies cap then
