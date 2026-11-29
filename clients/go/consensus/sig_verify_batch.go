@@ -28,6 +28,7 @@ type SigCheckQueue struct {
 	cache    *SigCache      // optional; positive-only sig cache (Q-PV-07)
 	registry *SuiteRegistry // optional; when set, Flush uses verifySigWithRegistry for rotation-aware dispatch
 	panics   atomic.Uint64
+	admit    func(uint64) error
 }
 
 type sigCheckTask struct {
@@ -92,6 +93,17 @@ func (q *SigCheckQueue) Push(suiteID uint8, pubkey, sig []byte, digest [32]byte,
 		digest:    digest,
 		errOnFail: errOnFail,
 	})
+}
+
+// submit admits a reached verification before constructing or copying its task.
+func (q *SigCheckQueue) submit(w WitnessItem, sig []byte, digest [32]byte, context string) error {
+	if q.admit != nil {
+		if err := q.admit(uint64(len(q.tasks))); err != nil {
+			return err
+		}
+	}
+	q.Push(w.SuiteID, w.Pubkey, sig, digest, txerr(TX_ERR_SIG_INVALID, context+" signature invalid"))
+	return nil
 }
 
 // Len returns the number of retained verification tasks, including settled tasks.

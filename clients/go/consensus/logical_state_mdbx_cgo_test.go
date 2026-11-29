@@ -1303,6 +1303,7 @@ type Store struct{}
 type OperationReservationOwner struct{}
 type OperationAccount struct{}
 func (*OperationAccount) WithReservation(uint64,func()error)error{return nil}
+func (*OperationAccount) WithGrowingReservationV1(func(func(uint64)error)error)error{return nil}
 type CandidateRootParentV1 struct{DatabaseID [32]byte; Generation,Height uint64; Parent TreeEndpointV1}
 type CandidateRootBodyV1 struct{Raw []byte; HeaderBytes uint16; BlockMeta TreeBlockV1}
 type CandidateRootScopeV1 struct{}

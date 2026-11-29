@@ -597,7 +597,7 @@ func TestOperationReservationOwnerSurface(t *testing.T) {
 	if !slices.Equal(own.imports, []string{`"errors"`, `"sync"`}) {
 		t.Fatalf("surface imports: %v", own.imports)
 	}
-	if !slices.Equal(own.exports, []string{"IsOperationReservationCapacity", "LaneMaxBytes", "LaneOperation", "MaxOperationDataBytes", "MinReservationLimit", "NewOperationReservationOwner", "OperationAccount", "OperationKind", "OperationReservationOwner", "PrecheckV1", "TreeLaneMaxBytes", "TreeOperation", "WithOperation", "WithPhaseReservationV1", "WithReservation", "WithReservation"}) {
+	if !slices.Equal(own.exports, []string{"IsOperationReservationCapacity", "LaneMaxBytes", "LaneOperation", "MaxOperationDataBytes", "MinReservationLimit", "NewOperationReservationOwner", "OperationAccount", "OperationKind", "OperationReservationOwner", "PrecheckV1", "TreeLaneMaxBytes", "TreeOperation", "WithGrowingReservationV1", "WithOperation", "WithPhaseReservationV1", "WithReservation", "WithReservation"}) {
 		t.Fatalf("surface exports: %v", own.exports)
 	}
 	if len(own.fields) != 0 {
@@ -1925,6 +1925,162 @@ func TestOperationHoldOutlived(t *testing.T) {
 	close(r2)
 	holdOK(t, "H6 later second", <-d2)
 	accountMustHold(t, "H6 final", owner, a, 0)
+}
+
+func TestOperationGrowingReservationV1(t *testing.T) {
+	t.Run("inputs", growingReservationInputs)
+	t.Run("opening", growingReservationOpening)
+	t.Run("direct", growingReservationDirect)
+	t.Run("prepaid", growingReservationPrepaid)
+	t.Run("outcomes", growingReservationOutcomes)
+	t.Run("panic", growingReservationPanic)
+}
+
+func growingReservationInputs(t *testing.T) {
+	owner := reservationOwner(t, 0)
+	var closed *OperationAccount
+	accountRun(t, "capture account", owner, TreeOperation, func(a *OperationAccount) { closed = a })
+	for _, row := range []struct {
+		name    string
+		account *OperationAccount
+	}{
+		{"nil account", nil},
+		{"zero account", &OperationAccount{}},
+		{"closed account", closed},
+	} {
+		got := row.account.WithGrowingReservationV1(func(func(uint64) error) error {
+			t.Fatalf("%s invoked callback", row.name)
+			return nil
+		})
+		wantReservationSentinel(t, row.name, got, errOperationReservationInput, textReservationInput)
+	}
+	accountRun(t, "open account", owner, TreeOperation, func(a *OperationAccount) {
+		defer func() {
+			if value := recover(); value != nil {
+				t.Fatalf("nil callback panicked: %v", value)
+			}
+		}()
+		wantReservationSentinel(t, "nil callback", a.WithGrowingReservationV1(nil), errOperationReservationInput, textReservationInput)
+	})
+}
+
+func growingReservationOpening(t *testing.T) {
+	accountRun(t, "owner limit zero", reservationOwner(t, 0), TreeOperation, func(a *OperationAccount) {
+		calls := 0
+		err := a.WithGrowingReservationV1(func(grow func(uint64) error) error {
+			calls++
+			if grow == nil {
+				t.Fatal("missing grow function")
+			}
+			return nil
+		})
+		if err != nil || calls != 1 {
+			t.Fatalf("open growing reservation: err=%v calls=%d, want nil and one call", err, calls)
+		}
+	})
+}
+
+func growingReservationDirect(t *testing.T) {
+	marker := errors.New("application error")
+	accountRun(t, "direct account", reservationOwner(t, 805306368), TreeOperation, func(a *OperationAccount) {
+		holdOK(t, "outer reservation of 7", a.WithReservation(7, func() error {
+			var escaped func(uint64) error
+			got := a.WithGrowingReservationV1(func(grow func(uint64) error) error {
+				escaped = grow
+				holdOK(t, "grow 402653174", grow(402653174))
+				wantReservationSentinel(t, "grow 4", grow(4), errOperationReservationCapacity, textReservationCapacity)
+				holdOK(t, "reserve 3 after refusal", a.WithReservation(3, func() error {
+					growingReservationRefuse(t, "reserve 1 while temporary 3 is held", a, 1)
+					return nil
+				}))
+				holdOK(t, "grow 3 after temporary reservation", grow(3))
+				growingReservationRefuse(t, "reserve 1 after second growth", a, 1)
+				return marker
+			})
+			wantReservationSentinel(t, "escaped grow 0", escaped(0), errOperationReservationInput, textReservationInput)
+			wantReservationSentinel(t, "escaped grow 1", escaped(1), errOperationReservationInput, textReservationInput)
+			holdOK(t, "reserve remaining 402653177", a.WithReservation(402653177, func() error {
+				growingReservationRefuse(t, "reserve 1 while outer 7 is still held", a, 1)
+				return nil
+			}))
+			if any(got) != any(marker) {
+				t.Fatalf("application error: got %v, want original %v", got, marker)
+			}
+			return nil
+		}))
+	})
+}
+
+func growingReservationPrepaid(t *testing.T) {
+	accountRun(t, "prepaid account", reservationOwner(t, 805306368), TreeOperation, func(a *OperationAccount) {
+		holdOK(t, "prepay 100", a.PrecheckV1(100))
+		err := a.WithGrowingReservationV1(func(grow func(uint64) error) error {
+			holdOK(t, "prepaid grow 90", grow(90))
+			wantReservationSentinel(t, "prepaid grow 11", grow(11), errOperationReservationCapacity, textReservationCapacity)
+			return a.WithReservation(10, func() error {
+				growingReservationRefuse(t, "prepaid reserve 1 while 10 is held", a, 1)
+				return nil
+			})
+		})
+		growingReservationRefuse(t, "prepaid reserve 101 after scope exit", a, 101)
+		holdOK(t, "prepaid reserve 100 after scope exit", a.WithReservation(100, func() error { return nil }))
+		holdOK(t, "prepaid callback", err)
+	})
+}
+
+func growingReservationRefuse(t *testing.T, label string, a *OperationAccount, bytes uint64) {
+	t.Helper()
+	calls := 0
+	got := a.WithReservation(bytes, func() error { calls++; return nil })
+	if any(got) != any(errOperationReservationCapacity) || calls != 0 {
+		t.Fatalf("%s: WithReservation(%d) err=%v calls=%d, want capacity refusal and zero calls", label, bytes, got, calls)
+	}
+}
+
+func growingReservationOutcomes(t *testing.T) {
+	var typedNil *struct{ error }
+	for _, row := range []struct {
+		name   string
+		result func(error) error
+	}{
+		{"nil", func(error) error { return nil }},
+		{"capacity", func(err error) error { return err }},
+		{"wrapped capacity", func(err error) error { return fmt.Errorf("grow: %w", err) }},
+		{"typed nil", func(error) error { return typedNil }},
+	} {
+		accountRun(t, row.name, reservationOwner(t, 0), TreeOperation, func(a *OperationAccount) {
+			var want error
+			calls := 0
+			got := a.WithGrowingReservationV1(func(grow func(uint64) error) error {
+				calls++
+				err := grow(0)
+				wantReservationSentinel(t, "grow 0 at owner limit zero", err, errOperationReservationCapacity, textReservationCapacity)
+				want = row.result(err)
+				return want
+			})
+			if any(got) != any(want) || calls != 1 {
+				t.Fatalf("%s callback result: got %T %v, want original %T %v, calls=%d", row.name, got, got, want, want, calls)
+			}
+		})
+	}
+}
+
+func growingReservationPanic(t *testing.T) {
+	marker := new(int)
+	accountRun(t, "panic on an open account", reservationOwner(t, 805306368), TreeOperation, func(a *OperationAccount) {
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			_ = a.WithGrowingReservationV1(func(grow func(uint64) error) error {
+				holdOK(t, "grow before panic", grow(1))
+				panic(marker)
+			})
+		}()
+		holdOK(t, "reserve full ceiling after panic", a.WithReservation(402653184, func() error { return nil }))
+		if recovered != marker {
+			t.Fatalf("recovered %v, want original panic %p", recovered, marker)
+		}
+	})
 }
 
 func TestOperationPhaseReservationV1(t *testing.T) {
