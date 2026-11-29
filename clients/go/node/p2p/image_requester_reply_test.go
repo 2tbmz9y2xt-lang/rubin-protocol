@@ -154,7 +154,7 @@ func RecordImageReplyActualCall(point string, source *peer, value any) {
 	}
 }
 
-func (trace *replyCallTrace) requireCount(t *testing.T, point string, want int) {
+func (trace *replyCallTrace) requireCount(t *testing.T, point string, want int, value ...any) {
 	t.Helper()
 	if !replyCallTracing {
 		return
@@ -164,6 +164,9 @@ func (trace *replyCallTrace) requireCount(t *testing.T, point string, want int) 
 	count := 0
 	for _, event := range trace.events {
 		if event.point == point {
+			if count == 0 && len(value) != 0 {
+				require(t, event.value == value[0], "first actual %s value=%v, want %v", point, event.value, value[0])
+			}
 			count++
 		}
 	}
@@ -338,14 +341,9 @@ func (f *imageReplyFixture) sendQuery(r *ImageRound, ctx context.Context, source
 	t.Helper()
 	sent := goReplySend(r, ctx, f.ids[source], q, body)
 	var frame message
-	var err error
-	read := goDone(func() {
-		cfg := f.s.cfg.PeerRuntimeConfig
-		frame, err = readFrame(f.workers[source].remote, networkMagic(cfg.Network), cfg.MaxMessageSize)
-	})
+	read := goDone(func() { frame = f.readReplyPeer(f.workers[source].remote) })
 	requireReplySent(t, sent, q, nil)
 	requireChannelClosed(t, read, "outgoing request bytes")
-	must(t, err, "outgoing request frame")
 	requireEqual(t, frame.Command, "getutxoimg", "outgoing command")
 	require(t, bytes.Equal(frame.Payload, imageReplyQBytes(q)), "outgoing literal query differs")
 	return q
@@ -543,11 +541,14 @@ type replyTransportCase struct {
 
 func testImageReplyTransport(t *testing.T) {
 	for _, tc := range []replyTransportCase{
-		{name: "DisabledNonemptyChunk", command: replyChunk, size: 129},
-		{name: "DisabledNonemptyNegative", command: replyNegative, size: 120},
+		{name: "DisabledNonemptyChunk", command: replyChunk, size: 1},
+		{name: "DisabledNonemptyNegative", command: replyNegative, size: 1},
 		{name: "DisabledEmptyChunk", command: replyChunk, empty: true},
 		{name: "DisabledEmptyNegative", command: replyNegative, empty: true},
-		{name: "ResponderNonempty", command: "getutxoimg", size: 120, enabled: true},
+		{name: "ResponderNonempty", command: "getutxoimg", size: 1, enabled: true},
+		{name: "DisabledNonemptyChunk129", command: replyChunk, size: 129},
+		{name: "DisabledNonemptyNegative120", command: replyNegative, size: 120},
+		{name: "ResponderNonempty120", command: "getutxoimg", size: 120, enabled: true},
 		{name: "ResponderEmpty", command: "getutxoimg", enabled: true, empty: true},
 		{name: "ChunkCapOver", command: replyChunk, size: 2097153, enabled: true},
 		{name: "NegativeCapOver", command: replyNegative, size: 121, enabled: true},
@@ -1010,8 +1011,7 @@ func checkReplyProof(t *testing.T, name string) {
 	if name == "NoVerifiedPrefix" {
 		right := []consensus.UTXOImageEdge{{Depth: 0, Hash: replyLeafHash(proof.entries[1])}}
 		f.sendQuery(r, t.Context(), 1, q, [32]byte{})
-		want := ImageResult{Query: q, Range: &consensus.UTXOImageRange{Entries: first, RightEdge: right}}
-		f.requireWaitingReply(r, q, want, nil, func() { f.deliver(1, replyChunk, replyChunkBytes(q, proof.entries[:1], nil, nil, right)) })
+		f.requireWaitingReply(r, q, ImageResult{Query: q, Range: &consensus.UTXOImageRange{Entries: first, RightEdge: right}}, nil, func() { f.deliver(1, replyChunk, replyChunkBytes(q, proof.entries[:1], nil, nil, right)) })
 		f.requireEmpty(r, q.StartKey[0], errImageNoAssignment)
 		proof.entries[1] = replyLeaf(0x80, 0, []byte{0x7f})
 		sibling.RequestID++
@@ -1019,15 +1019,12 @@ func checkReplyProof(t *testing.T, name string) {
 	f.sendQuery(r, t.Context(), 1, sibling, [32]byte{})
 	f.sendQuery(r, t.Context(), 0, q, [32]byte{})
 	trace := observeReplyCalls(t, nil)
-	f.deliver(0, replyChunk, replyChunkBytes(q, proof.entries, proof.pred, proof.left, proof.right))
-	trace.requireCount(t, "verify", 1)
+	want := ImageResult{Query: q, Diagnostic: "image_range"}
 	if name == "VerifyReached" {
-		requireReplyRange(t, f.requireReceive(r, q, "", nil), consensus.UTXOImageRange{Entries: first, Terminal: true}, false)
-	} else {
-		got, err := f.receiveReplyRaw(r, q.StartKey)
-		requireReplyNoRange(t, got)
-		requireReplyResult(t, got, err, ImageResult{Query: q, Diagnostic: "image_range"}, nil)
+		want.Diagnostic, want.Range = "", &consensus.UTXOImageRange{Entries: first, Terminal: true}
 	}
+	f.requireWaitingReply(r, q, want, nil, func() { f.deliver(0, replyChunk, replyChunkBytes(q, proof.entries, proof.pred, proof.left, proof.right)) })
+	trace.requireCount(t, "verify", 1)
 	f.requireEmpty(r, proof.start, errImageNoAssignment)
 	f.requireEmpty(r, 0xea, context.Canceled)
 	f.takeNegativeReply(r, 1, sibling)
@@ -1225,7 +1222,7 @@ func checkReplyEndRace(t *testing.T, name string) {
 	q := f.sendQuery(r, ctx, 0, imageReplyQuery(anchor, 1, 1, replyLimit), [32]byte{})
 	payload := replyChunkBytes(q, []imageReplyLeaf{leaf}, nil, nil, nil)
 	wantRange := consensus.UTXOImageRange{Entries: []consensus.UTXOImageEntry{replyEntry(0x20, 0, []byte{0x42})}, Terminal: true}
-	finish := f.pauseReplyProof(name, payload, wantRange)
+	finish := f.pauseReplyWork(name, "verify-return", payload, &wantRange, nil)
 	want := context.Canceled
 	if name == "DetachedSession" {
 		f.s.retireImagePeer(f.workers[0].current)
@@ -1249,25 +1246,26 @@ func checkReplyEndRace(t *testing.T, name string) {
 	f.requireEmpty(r, 1, errImageNoAssignment)
 }
 
-func (f *imageReplyFixture) pauseReplyProof(name string, payload []byte, want consensus.UTXOImageRange) func() {
-	t := f.t
-	t.Helper()
-	p := f.workers[0]
+func (f *imageReplyFixture) pauseReplyWork(name, point string, payload []byte, want *consensus.UTXOImageRange, deliver func()) func() {
+	f.t.Helper()
 	if name != "Replacement" || replyCallTracing {
-		entered, release := holdReplyStage(t, p, "verify-return", len(payload))
+		entered, release := holdReplyStage(f.t, f.workers[0], point, len(payload))
 		f.sendFrame(0, replyChunk, payload, false)
-		requireChannelClosed(t, entered, "admitted reply before final compare")
+		requireChannelClosed(f.t, entered, "admitted reply before "+point)
 		return func() { release(); f.sendFrame(0, "ping", nil, false) }
 	}
-	release := holdWorkLease(t, f.s)
-	work := imageReplyWork{peer: p.current}
-	t.Cleanup(work.release)
-	require(t, work.admitDecode(binary.LittleEndian.Uint64(payload[:8]), uint64(len(payload))), "original decode admission")
+	release := holdWorkLease(f.t, f.s)
+	work := &imageReplyWork{peer: f.workers[0].current}
+	f.t.Cleanup(work.release)
+	require(f.t, work.admitDecode(binary.LittleEndian.Uint64(payload[:8]), uint64(len(payload))), "original decode admission")
+	if deliver != nil {
+		return func() { work.release(); release(); deliver() }
+	}
 	command, _ := encodeWireCommand(replyChunk)
 	reply, decoded, reason := consensus.DecodeUTXOImageReply(command, payload)
-	require(t, work.classify(reply, decoded, reason), "original proof admission: %s", reason)
+	require(f.t, work.classify(reply, decoded, reason), "original proof admission: %s", reason)
 	result, verified, reason := consensus.VerifyUTXOImageChunk(reply)
-	require(t, verified && reason == "" && reflect.DeepEqual(result, want), "original proof before replacement: %s", reason)
+	require(f.t, verified && reason == "" && reflect.DeepEqual(result, *want), "original proof before replacement: %s", reason)
 	return func() {
 		work.finishProof(result, verified, reason)
 		work.release()
@@ -1377,24 +1375,23 @@ func observeReplyIndex(f *imageReplyFixture, q consensus.UTXOImageQuery) (*image
 type replyLedgerAxis struct {
 	phase, name string
 	prospective uint64
-	amount      uint64
 	limit       func(*ImageUnits) *uint64
 	unit        int
 	spent       bool
 }
 
 var replyLedgerAxes = []replyLedgerAxis{
-	{"Parse", "ScalarProofWork", 129, 129, func(u *ImageUnits) *uint64 { return &u.ScalarProofWork }, 4, true},
-	{"Parse", "Passes", 1, 1, func(u *ImageUnits) *uint64 { return &u.Passes }, 6, true},
-	{"Parse", "Copies", 1, 1, func(u *ImageUnits) *uint64 { return &u.Copies }, 7, true},
-	{"Parse", "CopyHoldingBytes", 129, 129, func(u *ImageUnits) *uint64 { return &u.CopyHoldingBytes }, 10, false},
-	{"Proof", "ScalarProofWork", 3596, 3467, func(u *ImageUnits) *uint64 { return &u.ScalarProofWork }, 4, true},
-	{"Proof", "Hashes", 1, 1, func(u *ImageUnits) *uint64 { return &u.Hashes }, 5, true},
-	{"Proof", "Passes", 7, 6, func(u *ImageUnits) *uint64 { return &u.Passes }, 6, true},
-	{"Proof", "Copies", 41, 40, func(u *ImageUnits) *uint64 { return &u.Copies }, 7, true},
-	{"Proof", "ProofHoldingBytes", 641, 641, func(u *ImageUnits) *uint64 { return &u.ProofHoldingBytes }, 9, false},
-	{"Proof", "CopyHoldingBytes", 258, 129, func(u *ImageUnits) *uint64 { return &u.CopyHoldingBytes }, 10, false},
-	{"Holder", "HolderBytes", 128, 128, func(u *ImageUnits) *uint64 { return &u.HolderBytes }, 11, false},
+	{"Parse", "ScalarProofWork", 129, func(u *ImageUnits) *uint64 { return &u.ScalarProofWork }, 4, true},
+	{"Parse", "Passes", 1, func(u *ImageUnits) *uint64 { return &u.Passes }, 6, true},
+	{"Parse", "Copies", 1, func(u *ImageUnits) *uint64 { return &u.Copies }, 7, true},
+	{"Parse", "CopyHoldingBytes", 129, func(u *ImageUnits) *uint64 { return &u.CopyHoldingBytes }, 10, false},
+	{"Proof", "ScalarProofWork", 3596, func(u *ImageUnits) *uint64 { return &u.ScalarProofWork }, 4, true},
+	{"Proof", "Hashes", 1, func(u *ImageUnits) *uint64 { return &u.Hashes }, 5, true},
+	{"Proof", "Passes", 7, func(u *ImageUnits) *uint64 { return &u.Passes }, 6, true},
+	{"Proof", "Copies", 41, func(u *ImageUnits) *uint64 { return &u.Copies }, 7, true},
+	{"Proof", "ProofHoldingBytes", 641, func(u *ImageUnits) *uint64 { return &u.ProofHoldingBytes }, 9, false},
+	{"Proof", "CopyHoldingBytes", 258, func(u *ImageUnits) *uint64 { return &u.CopyHoldingBytes }, 10, false},
+	{"Holder", "HolderBytes", 128, func(u *ImageUnits) *uint64 { return &u.HolderBytes }, 11, false},
 }
 
 func testImageReplyLedger(t *testing.T) {
@@ -1655,21 +1652,21 @@ func checkReplyScratchOverlap(t *testing.T, axis replyLedgerAxis) {
 		point, decodes = "decode", 0
 		requireEqual(t, [2]int{len(first), len(second)}, [2]int{130, 129}, "overlapping parse payload lengths")
 	}
-	if replyCallTracing {
-		entered, release := holdReplyCall(t, point, f.workers[0].current)
-		defer release()
-		f.sendFrame(0, replyChunk, first, false)
-		requireChannelClosed(t, entered, "real scratch ownership")
+	refuse := func(finish func()) {
 		trace := observeReplyCalls(t, nil)
 		f.deliver(1, replyChunk, second)
 		got, err := f.receiveReplyRaw(r, b.StartKey)
 		trace.requireCount(t, "decode", decodes)
 		trace.requireCount(t, "verify", 0)
 		requireReplyResult(t, got, err, ImageResult{}, context.Canceled)
-		release()
-		f.sendFrame(0, "ping", nil, false)
+		finish()
+	}
+	if replyCallTracing {
+		refuse(f.pauseReplyWork("scratch", point, first, nil, nil))
+	} else if axis.phase == "Parse" {
+		refuse(f.pauseReplyWork("Replacement", "", first, nil, func() { f.deliver(0, replyChunk, first) }))
 	} else {
-		f.deliver(0, replyChunk, first)
+		refuse(f.pauseReplyWork("Replacement", "", first, &consensus.UTXOImageRange{Terminal: true}, nil))
 	}
 	if point == "decode" {
 		requireReplyNoRange(t, f.requireReceive(r, a, "image_encoding", nil))
@@ -1950,7 +1947,7 @@ func checkReplyBeforeWrite(t *testing.T, name string) {
 
 func checkReplyWhileWriting(t *testing.T, name string) {
 	l := imageReplyLimits()
-	if name == "ExpireWhileWriting" {
+	if name == "ExpireWhileWriting" || name == "CancelWhileWriting" {
 		l.Global.ScalarProofWork = 3596
 	}
 	l.Global.PendingNetworkBytes = 120
@@ -1970,7 +1967,9 @@ func checkReplyWhileWriting(t *testing.T, name string) {
 	send := f.parkReplySend(r, ctx, 0, q, [32]byte{}, func() error { return writeErr })
 	defer send.release()
 	want := applyReplyWritingEnd(f, r, ctx, name)
+	trace := observeReplyCalls(t, nil)
 	f.deliver(0, replyChunk, replyChunkBytes(q, nil, nil, nil, nil))
+	trace.requireCount(t, "decode", map[bool]int{true: 0, false: 1}[want != nil])
 	if name == "RoundWhileWriting" {
 		f.requireEmpty(r, 1, errImageRoundClosed)
 	} else {
@@ -1996,7 +1995,7 @@ func checkReplyWhileWriting(t *testing.T, name string) {
 		requireChannelClosed(t, f.workers[0].conn.closed, "failed writer closes its transport")
 	}
 	f.sendQuery(r, t.Context(), 1, next, [32]byte{})
-	if name == "ExpireWhileWriting" {
+	if name == "ExpireWhileWriting" || name == "CancelWhileWriting" {
 		f.deliverEmptyRange(r, 1, next, false)
 	}
 }
@@ -2842,7 +2841,7 @@ func checkReplyObservationUnwind(t *testing.T, goexit bool) {
 	requireImageUnwindReport(t, report, goexit)
 	requireReplyNoRange(t, f.requireReceive(r, q, "", errImageDisconnected))
 	trace.requireCount(t, "verify", 1)
-	trace.requireCount(t, "verify-return", 1)
+	trace.requireCount(t, "verify-return", 1, true)
 	second := f.sendQuery(r, t.Context(), 1, imageReplyQuery(replyEmptyAnchor, 1, 2, replyLimit), [32]byte{})
 	f.deliverEmptyRange(r, 1, second, false)
 	third := f.sendQuery(r, t.Context(), 1, imageReplyQuery(replyEmptyAnchor, 2, 3, replyLimit), [32]byte{})
@@ -2981,18 +2980,20 @@ func checkReplyTokenLastUse(t *testing.T) {
 	var round weak.Pointer[ImageRound]
 	var session weak.Pointer[imageSession]
 	var result weak.Pointer[consensus.UTXOImageRange]
-	var backing weak.Pointer[byte]
+	var backing, oldContext weak.Pointer[byte]
 	require(t, t.Run("CloseAndReconnect", func(t *testing.T) {
 		f := newImageReplyFixture(t, true, 1)
 		data := bytes.Repeat([]byte{0x3d}, 48)
 		leaf, h := replyLeaf(0x40, 0, data), [32]byte{0xd6}
 		anchor := replyAnchor(leaf)
-		ctx, cancel := context.WithCancel(t.Context())
+		sentinel := bytes.Repeat([]byte{0x5c}, 64)
+		oldContext = weak.Make(&sentinel[0])
+		ctx, cancel := context.WithCancel(context.WithValue(t.Context(), imageRetentionKey{}, sentinel))
 		r := f.beginReplyRound(ctx, anchor, imageReplyLimits(), true, 0)
 		q := imageReplyQuery(anchor, 1, 1, replyLimit)
 		want := consensus.UTXOImageRange{Entries: []consensus.UTXOImageEntry{replyEntry(0x40, 0, data)}, Terminal: true}
 		take := func(f *imageReplyFixture, r *ImageRound) ImageResult {
-			f.sendQuery(r, t.Context(), 0, q, h)
+			f.sendQuery(r, r.ctx, 0, q, h)
 			f.deliver(0, replyChunk, replyChunkBytes(q, []imageReplyLeaf{leaf}, nil, nil, nil))
 			got := f.requireReceive(r, q, "", nil)
 			requireReplyRange(t, got, want, true)
@@ -3016,6 +3017,7 @@ func checkReplyTokenLastUse(t *testing.T) {
 	runtime.GC()
 	require(t, round.Value() == nil, "caller token retains original round handle")
 	require(t, session.Value() == nil, "caller token retains original session")
+	require(t, oldContext.Value() == nil, "caller token retains the original request context")
 	require(t, usage.Value() == nil, "caller token retains old round state")
 	require(t, service.Value() == nil, "caller token retains old Service")
 	require(t, result.Value() == nil && backing.Value() == nil, "caller token retains old verified result")

@@ -189,10 +189,6 @@ func (req *imageRequester) observeImageReplyLocked(p *peer, inst *imageInstance)
 		req.completeImageEndLocked(inst, end)
 		return time.Time{}, false
 	}
-	if now.After(inst.round.roundDeadline) {
-		req.completeImageEndLocked(inst, errImageExpired)
-		return time.Time{}, false
-	}
 	return now, true
 }
 
