@@ -819,6 +819,15 @@ func TestInspectCandidateRootFailure(t *testing.T) {
 		"typed nil candidate inspection: class %v, cause %v, found %t", class, original, ok)
 }
 
+func candidateAdmissionEngine(t *testing.T, root [32]byte, err error, operation, diagnostic string) {
+	t.Helper()
+	var engine *mdbx.EngineError
+	logicalMDBXAssert(t, root == [32]byte{} && errors.As(err, &engine) && engine != nil && any(err) == any(engine) &&
+		engine.Operation == operation && engine.Class == "InvalidInput" && engine.Code == 22 &&
+		engine.Diagnostic == diagnostic && engine.Cause == nil && engine.TreeObservation == nil && !engine.ReopenRequired,
+		"admission %x/%v, want %s/InvalidInput/22/%q", root, err, operation, diagnostic)
+}
+
 func TestCandidateRootAdmission(t *testing.T) {
 	s := newCandidateScene(t, 5)
 	in, want := s.body(t, 0, 1)
@@ -864,6 +873,42 @@ func TestCandidateRootAdmission(t *testing.T) {
 				} else {
 					logicalMDBXAssert(t, any(err) == any(row.want), "candidate admission returned %v, want %v", err, row.want)
 				}
+				candidateRootOK(t, r, s.world.owner, in, want)
+			})
+		})
+	}
+	t.Run("nil_reader", func(t *testing.T) {
+		candidateView(t, s.world, func(r *mdbx.Reader) {
+			root, err := DeriveCandidateUTXORootV1(nil, s.world.owner, in)
+			candidateAdmissionEngine(t, root, err, "get", "Reader is not active")
+			candidateRootOK(t, r, s.world.owner, in, want)
+		})
+	})
+	t.Run("nil_owner", func(t *testing.T) {
+		candidateView(t, s.world, func(r *mdbx.Reader) {
+			var nilOwner *mdbx.OperationReservationOwner
+			refusal := nilOwner.WithCandidateRootV1(r, in.Selection, in.Raw, func(*mdbx.CandidateRootScopeV1) error { return nil })
+			root, err := DeriveCandidateUTXORootV1(r, nil, in)
+			logicalMDBXAssert(t, root == [32]byte{} && err != nil && any(err) == any(refusal),
+				"nil owner admission %x/%v, want %v", root, err, refusal)
+			candidateRootOK(t, r, s.world.owner, in, want)
+		})
+	})
+	for _, row := range []struct {
+		name string
+		edit func(*mdbx.CandidateRootParentV1)
+	}{
+		{"zero_generation", func(p *mdbx.CandidateRootParentV1) { p.Generation = 0 }},
+		{"invalid_parent_kind", func(p *mdbx.CandidateRootParentV1) { p.Parent.Kind = mdbx.TreeEndpointKindV1(3) }},
+		{"parent_height", func(p *mdbx.CandidateRootParentV1) { p.Parent.Height = p.Height }},
+		{"zero_parent_work", func(p *mdbx.CandidateRootParentV1) { p.Parent.CumulativeChainwork = [40]byte{} }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			bad := in
+			row.edit(&bad.Selection)
+			candidateView(t, s.world, func(r *mdbx.Reader) {
+				root, err := DeriveCandidateUTXORootV1(r, s.world.owner, bad)
+				candidateAdmissionEngine(t, root, err, "update", "invalid tree delta")
 				candidateRootOK(t, r, s.world.owner, in, want)
 			})
 		})

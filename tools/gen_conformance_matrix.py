@@ -25,6 +25,7 @@ EXPECTED_PROTOCOL_ARTIFACTS = frozenset(
         "live_binding_policy_v1.json",
         "operator_path_normalization_v1.json",
         "production_rotation_schedule_v1.json",
+        "registered_validation_v1.json",
         "simplicity_crypto_jets_corpus_v1.json",
         "simplicity_data_jets_corpus_v1.json",
         "simplicity_exec_corpus_v1.json",
@@ -134,6 +135,10 @@ PROTOCOL_ARTIFACT_META: dict[str, tuple[str, str]] = {
     "operator_path_normalization_v1.json": (
         "Shared Unix UTF-8 lexical operator-path normalization fixture",
         "Go/Rust fixture consumers and client-local CLI owner tests for shared datadir/genesis plus Go-only featurebits",
+    ),
+    "registered_validation_v1.json": (
+        "Registered witness, P2PK signature and coinbase boundary corpus",
+        "Go-only execution through TestRegisteredValidationConformance; no Rust parity or top-level CV bundle execution",
     ),
     "production_rotation_schedule_v1.json": (
         "Canonical production rotation schedule artifact",
