@@ -509,6 +509,7 @@ jobs:
         run: |
           TEST_REGEX='Test(MempoolAddTxWaitsForChainStateWriter|MempoolAddTxRejectsWhenWriterInvalidatesSnapshotBeforeAdmission|MempoolAddTxWaitsForPolicyWriterBeforeSnapshot|ApplyBlockWithReorgRequeuesDisconnectedTransactionsIntoMempool|ApplyBlockWithReorgRollbackRestoresMempoolAfterPersistFailure)$'
           scripts/dev-env.sh -- bash -lc "cd clients/go && go test -race ./node -run \"$TEST_REGEX\" -count=1"
+          scripts/dev-env.sh -- bash -lc 'cd clients/go && go test -race ./internal/mdbx -run "^TestTreeRootRead(ConcurrentExpiryV1|ConcurrentEvidenceRaceV1)$" -count=1'
 
   formal_refinement:
     needs: policy

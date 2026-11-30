@@ -559,7 +559,11 @@ func treeRecordableV1(err error) bool {
 	return errors.As(err, &engine) && engine != nil && engine.Class != EngineInvalidInput
 }
 
-// treeRootRecordV1 records non-InvalidInput engine failures only on an active format-3 Reader.
+// treeRootRecordV1 records non-InvalidInput engine failures only on an active
+// format-3 Reader. A nil Reader or non-recordable error returns err unchanged;
+// an inactive or non-tree Reader leaves Reader.failure and Reader.active untouched,
+// preserving err only when Reader.failure already holds that exact *EngineError
+// and returning r.treeContext() otherwise.
 func (r *Reader) treeRootRecordV1(err error) error {
 	if r == nil || !treeRecordableV1(err) {
 		return err
@@ -567,7 +571,7 @@ func (r *Reader) treeRootRecordV1(err error) error {
 	r.getMu.Lock()
 	defer r.getMu.Unlock()
 	if ctxErr := r.treeContext(); ctxErr != nil {
-		if recorded, ok := any(r.failure).(*EngineError); ok && any(err) == any(recorded) {
+		if recorded, ok := r.failure.(*EngineError); ok && any(err) == any(recorded) { //nolint:errorlint // Only the exact recorded EngineError pointer is preserved.
 			return err
 		}
 		return ctxErr
