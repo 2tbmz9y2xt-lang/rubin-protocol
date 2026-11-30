@@ -77,6 +77,30 @@ func TestTreeImageLifecycleV1(t *testing.T) {
 			})
 		}
 	}
+	t.Run("first-install classification probe", tiFirstInstallProbe)
+	for _, outcome := range []string{"pass", "bound", "record", "error", "typed-nil", "wrapped", "panic", "panic-nil", "goexit"} {
+		for _, mode := range []uint32{0, 9, 10} {
+			t.Run(fmt.Sprintf("first-install Replay outcome %s %s", outcome, tiAbortName(mode, false)), func(t *testing.T) {
+				for _, hold := range []uint64{1, 0} {
+					tiReplayLifecycleCase(t, outcome, mode, hold)
+				}
+			})
+		}
+	}
+	for _, source := range tiReplayRecordedSources() {
+		for _, mode := range []string{"ignored", "returned", "wrapped", "other", "panic", "goexit"} {
+			t.Run("first-install Replay Reader failure "+source.name+" outcome "+mode, func(t *testing.T) {
+				for _, hold := range []uint64{1, 0} {
+					tiReplayRecordedCase(t, source, mode, false, hold)
+				}
+			})
+		}
+	}
+	for _, mode := range []string{"ignored", "other"} {
+		t.Run("first-install Replay Reader failure with yield refusal "+mode, func(t *testing.T) {
+			tiReplayRecordedCase(t, tiReplayRecordedSources()[0], mode, true, 1)
+		})
+	}
 }
 
 // tiAbortName names the Store state that tiDisposition requires for mode and consumed.
@@ -750,4 +774,239 @@ func tiRecordedCase(t *testing.T, source tiRecordedSource, mode string, hold uin
 	native()
 	tsExpiredReader(t, p.kept)
 	tiTerminal(t, s, o, hold, 1, terminal)
+}
+
+func tiCheckYieldExpired(t *testing.T, s *Store, o *OperationReservationOwner, yield func(TreeImageRecordV1) error, rec TreeImageRecordV1) {
+	t.Helper()
+	if yield == nil {
+		t.Fatal("yield callback was not captured")
+	}
+	state, terminal, truth := s.state, s.terminal, s.terminalTruth
+	treeNativeError(t, yield(rec), operationUpdate, "InvalidInput", 22, "image yield is not active", nil)
+	if s.state != state || any(s.terminal) != any(terminal) || s.terminalTruth != truth || reservationLive(o) != 0 {
+		t.Fatalf("expired yield mutated Store %s terminal %v live %d", s.state, s.terminal, reservationLive(o))
+	}
+}
+
+func tiReplayFaultCall(t *testing.T, s *Store, o *OperationReservationOwner, mode uint32, key []byte, gets, hold, limit uint64, replay func(*Reader, func(TreeImageRecordV1) error) error) (tiOutcome, *Reader, func(TreeImageRecordV1) error) {
+	t.Helper()
+	var keptReader *Reader
+	var keptYield func(TreeImageRecordV1) error
+	replays := 0
+	pub := TreeImagePublicationV1{Tag: 1, Authority: tiFirstInstallAuthority(t, nil), RecordLimit: limit, Replay: func(r *Reader, yield func(TreeImageRecordV1) error) error {
+		replays++
+		keptReader, keptYield = r, yield
+		return replay(r, yield)
+	}}
+	var out tiOutcome
+	tiReleaseRetained(t, s)
+	native := tiNative(t, s, o, mode, 0, key, gets, func() {
+		out = tiCall(s, o, LaneOperation, hold, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
+	})
+	if replays != 1 || reservationLive(o) != 0 {
+		t.Fatalf("replays %d live %d", replays, reservationLive(o))
+	}
+	native()
+	return out, keptReader, keptYield
+}
+
+func tiYieldStream(stream []TreeImageRecordV1, yield func(TreeImageRecordV1) error) error {
+	for _, rec := range stream {
+		if err := yield(rec); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func tiFirstInstallProbe(t *testing.T) {
+	s, _, dbID := treeNativeStore(t)
+	o, stream, replays := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, [32]byte{1}, [32]byte{2}), 0
+	var keptReader *Reader
+	var keptYield func(TreeImageRecordV1) error
+	pub := TreeImagePublicationV1{Tag: 1, Authority: tiFirstInstallAuthority(t, nil), RecordLimit: 6, Replay: func(r *Reader, yield func(TreeImageRecordV1) error) error {
+		replays++
+		keptReader, keptYield = r, yield
+		return tiYieldStream(stream, yield)
+	}}
+	var out tiOutcome
+	_, check := tiProbe(t, s, o, 4, func() {
+		out = tiCall(s, o, LaneOperation, 1, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
+	})
+	tiInvalidBatch(t, tiReturned(t, out))
+	check()
+	if replays != 1 || reservationLive(o) != 0 {
+		t.Fatalf("probe replays %d live %d", replays, reservationLive(o))
+	}
+	tsExpiredReader(t, keptReader)
+	tiCheckYieldExpired(t, s, o, keptYield, stream[0])
+	tiCheckRepeatViewAndTree(t, s, o)
+}
+
+func tiReplayLifecycleCase(t *testing.T, outcome string, mode uint32, hold uint64) {
+	s, _, dbID := treeNativeStore(t)
+	o, stream := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, [32]byte{1}, [32]byte{2})
+	value, marker := new(int), errors.New("replay error")
+	var nilValue any
+	var application error = marker
+	if outcome == "wrapped" {
+		application = fmt.Errorf("replay context: %w", marker)
+	} else if outcome == "typed-nil" {
+		var typed *tiFieldError
+		application = typed
+	}
+	limit := uint64(6)
+	if outcome == "bound" {
+		limit = 5
+	}
+	out, keptReader, keptYield := tiReplayFaultCall(t, s, o, mode, []byte{0}, 4, hold, limit, func(_ *Reader, yield func(TreeImageRecordV1) error) error {
+		switch outcome {
+		case "pass", "bound":
+			return tiYieldStream(stream, yield)
+		case "record":
+			bad := stream[0]
+			bad.Kind = 0
+			return yield(bad)
+		case "panic":
+			panic(value)
+		case "panic-nil":
+			panic(nilValue)
+		case "goexit":
+			runtime.Goexit()
+		}
+		return application
+	})
+	result := tiReplayEnd(t, s, outcome, mode, out, value, application)
+	tsExpiredReader(t, keptReader)
+	tiCheckYieldExpired(t, s, o, keptYield, stream[0])
+	if s.state == storeOPEN {
+		tiCheckRepeatViewAndTree(t, s, o)
+		return
+	}
+	retained := s.state == storePOISONEDTHREAD
+	tiTerminal(t, s, o, hold, 1, result)
+	if retained {
+		mustEnvironment(t, fixtureLargeRelease(s))
+	}
+}
+
+func tiReplayEnd(t *testing.T, s *Store, outcome string, mode uint32, out tiOutcome, value *int, application error) error {
+	t.Helper()
+	if outcome == "panic" || outcome == "panic-nil" || outcome == "goexit" {
+		if out.returned || (outcome == "panic" && out.recovered != value) || (outcome == "goexit" && out.recovered != nil) {
+			t.Fatalf("unwind returned=%v recovered=%v", out.returned, out.recovered)
+		}
+		if panicNil, ok := out.recovered.(*runtime.PanicNilError); outcome == "panic-nil" && (!ok || panicNil == nil) {
+			t.Fatalf("nil panic resumed as %T %v", out.recovered, out.recovered)
+		}
+		tiAccountKept(t, out)
+		tiDisposition(t, s, mode, false, s.terminal, false)
+		return s.terminal
+	}
+	result := tiReturned(t, out)
+	primary := tiDisposition(t, s, mode, false, result, true)
+	switch outcome {
+	case "pass", "record":
+		tiInvalidBatch(t, primary)
+	case "bound":
+		treeNativeError(t, primary, operationUpdate, "Capacity", -30417, "Update Batch exceeds bound", nil)
+	default:
+		if any(primary) != any(application) {
+			t.Fatalf("Replay error identity %T", primary)
+		}
+	}
+	return result
+}
+
+type tiReplayRecordedSource struct {
+	name  string
+	fault uint32
+	key   []byte
+	read  func(*Reader) error
+}
+
+func tiReplayRecordedSources() []tiReplayRecordedSource {
+	meta := TreeSchemaV1DBIs()[0]
+	return []tiReplayRecordedSource{
+		{"get meta 0x00 mode 1", 1, []byte{0}, func(r *Reader) error { _, _, err := r.Get(meta, []byte{0}); return err }},
+		{"ReadTreeAuthorityV1 meta 0x02 mode 1", 1, []byte{2}, func(r *Reader) error { _, _, err := r.ReadTreeAuthorityV1(); return err }},
+		{"get meta 0x10 gen 1 mode 28", 28, tiMetaKey9(0x10, 1), func(r *Reader) error { _, _, err := r.Get(meta, tiMetaKey9(0x10, 1)); return err }},
+	}
+}
+
+func tiReplayRecordedCase(t *testing.T, source tiReplayRecordedSource, mode string, withYield bool, hold uint64) {
+	s, _, dbID := treeNativeStore(t)
+	o, stream := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, [32]byte{1}, [32]byte{2})
+	var f, application, yieldErr error
+	value := new(int)
+	out, keptReader, keptYield := tiReplayFaultCall(t, s, o, source.fault, source.key, 5, hold, 6, func(r *Reader, yield func(TreeImageRecordV1) error) error {
+		f = source.read(r)
+		if withYield {
+			bad := stream[0]
+			bad.Kind = 0
+			yieldErr = yield(bad)
+		}
+		switch mode {
+		case "panic":
+			panic(value)
+		case "goexit":
+			runtime.Goexit()
+		case "returned":
+			application = f
+		case "wrapped":
+			application = fmt.Errorf("replay: %w", f)
+		case "other":
+			application = errors.New("replay error")
+		}
+		return application
+	})
+	treeNativeError(t, f, operationGet, "IO", 5, "error 5", nil)
+	if withYield {
+		tiInvalidBatch(t, yieldErr)
+	}
+	terminal := tiCheckReplayRecordedResult(t, mode, withYield, out, value, f, application, yieldErr)
+	tiDisposition(t, s, 0, true, terminal, true)
+	tsExpiredReader(t, keptReader)
+	tiCheckYieldExpired(t, s, o, keptYield, stream[0])
+	tiTerminal(t, s, o, hold, 1, terminal)
+}
+
+func tiCheckReplayRecordedResult(t *testing.T, mode string, withYield bool, out tiOutcome, value *int, f, application, yieldErr error) error {
+	t.Helper()
+	if mode == "panic" || mode == "goexit" {
+		if out.returned || (mode == "panic") != (out.recovered == any(value)) || (mode == "goexit") != (out.recovered == nil) {
+			t.Fatalf("unwind %v returned %v", out.recovered, out.returned)
+		}
+		tiAccountKept(t, out)
+		return f
+	}
+	got := tiReturned(t, out)
+	var want []error
+	if mode == "wrapped" || mode == "other" {
+		want = append(want, application)
+	}
+	want = append(want, f)
+	if withYield {
+		want = append(want, yieldErr)
+	}
+	parts := tiFlattenJoin(got, nil)
+	if len(parts) != len(want) {
+		t.Fatalf("composed failure %v (%d parts), want %v", got, len(parts), want)
+	}
+	for i := range want {
+		if any(parts[i]) != any(want[i]) {
+			t.Fatalf("composed part %d = %v, want %v", i, parts[i], want[i])
+		}
+	}
+	return got
+}
+
+func tiFlattenJoin(err error, out []error) []error {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, inner := range joined.Unwrap() {
+			out = tiFlattenJoin(inner, out)
+		}
+		return out
+	}
+	return append(out, err)
 }
