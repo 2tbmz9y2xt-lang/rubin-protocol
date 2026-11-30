@@ -155,6 +155,12 @@ func (r *transportPipeRecorder) stop() []transportReadRecord {
 	return slices.Clone(r.records)
 }
 
+func (r *transportPipeRecorder) bytesRead() int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.totalRead
+}
+
 func (r *transportPipeRecorder) Read(p []byte) (int, error) {
 	r.mu.Lock()
 	capturing := r.capturing
@@ -870,10 +876,14 @@ func TestImageReplyTransportAdmission(t *testing.T) {
 					if tc.global {
 						src = 1
 					}
-					preBytes := f.workers[src].wire.readBytes.Load()
+					preBytes, recBefore := f.workers[src].wire.readBytes.Load(), rec.bytesRead()
 					preQ := f.sendQuery(r, t.Context(), src, imageReplyQuery(anchor, 1, 2, replyLimit), [32]byte{})
 					f.takeNegativeReply(r, src, preQ)
 					transportSyncDeliver(t, f, src, preBytes, imageRequestBytes)
+					if !tc.global {
+						wantRec := recBefore + int64(2*wireHeaderSize+imageRequestBytes)
+						imageSpin(t, func() bool { return rec.bytesRead() >= wantRec }, "recorder trailing ping")
+					}
 				}
 				q = f.sendQuery(r, t.Context(), 0, q, [32]byte{})
 				before := replyLedgers(f, r, 0)
