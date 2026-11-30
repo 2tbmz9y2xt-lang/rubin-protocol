@@ -1414,13 +1414,41 @@ func TestImageReplyTransportWireResults(t *testing.T) {
 		for _, badChecksum := range []bool{false, true} {
 			name := map[bool]string{false: "FullBytesValidChecksum", true: "FullBytesBadChecksum"}[badChecksum]
 			t.Run(name, func(t *testing.T) {
-				f := newImageReplyFixture(t, true, 1)
+				f := &imageReplyFixture{imageTestFixture: newImageTestFixture(t, 1)}
+				blockRetryService(t, f.s)
+				f.s.cfg.PeerRuntimeConfig.ReadDeadline = 0
+				f.s.cfg.EnableImageRequester = true
+				p := f.peers[0]
 				l := imageReplyLimits()
 				l.Global.CopyHoldingBytes = streamReadChunkBytes
 				anchor, q, _, payload := transportSingleEntryFixture(1, 32582, 0x73)
+				wirePayload := bytes.Clone(payload)
+				if badChecksum {
+					wirePayload[0] ^= 0xff
+				}
+				hdr := transportBuildHeader("devnet", replyChunk, uint32(len(payload)), payload, false)
+				timing := &postHandshakeFrameTiming{
+					peer:             p,
+					frameStart:       time.Now(),
+					lastProgress:     time.Now(),
+					absoluteDeadline: time.Now().Add(time.Minute),
+					payloadSize:      uint32(len(payload)),
+					bytesRead:        wireHeaderSize,
+					validated:        true,
+				}
+				p.conn = &transportProbeConn{steps: []transportReadStep{
+					{data: wirePayload[:streamReadChunkBytes]},
+					{data: wirePayload[streamReadChunkBytes:], after: func() {
+						timing.frameStart = time.Now().Add(-20 * time.Second)
+						timing.absoluteDeadline = time.Now().Add(-time.Nanosecond)
+					}},
+				}}
+
 				r := f.beginReplyRound(t.Context(), anchor, l, false, 0)
 				ctx := newImageHookCtx()
-				f.sendQuery(r, ctx, 0, q, [32]byte{})
+				sentQ, err := r.Request(ctx, f.ids[0], q.StartKey, q.ByteLimit)
+				must(t, err, "request before full-bytes deadline")
+				requireEqual(t, sentQ, q, "registered full-bytes deadline query")
 
 				hold, releaseWait := newReplyHold(t, 0)
 				done := make(chan struct{})
@@ -1431,32 +1459,6 @@ func TestImageReplyTransportWireResults(t *testing.T) {
 				requireChannelClosed(t, hold.entered, "parked Receive under live D")
 				wakeCh := transportWakeOf(f, r)
 				f.clock.add(10*time.Second + 1)
-
-				wirePayload := bytes.Clone(payload)
-				if badChecksum {
-					wirePayload[0] ^= 0xff
-				}
-				hdr := transportBuildHeader("devnet", replyChunk, uint32(len(payload)), payload, false)
-				p := f.workers[0].current
-				savedConn := p.conn
-				timing := &postHandshakeFrameTiming{
-					peer:             p,
-					frameStart:       time.Now(),
-					lastProgress:     time.Now(),
-					absoluteDeadline: time.Now().Add(time.Minute),
-					payloadSize:      uint32(len(payload)),
-					bytesRead:        wireHeaderSize,
-					validated:        true,
-				}
-				probeConn := &transportProbeConn{steps: []transportReadStep{
-					{data: wirePayload[:streamReadChunkBytes]},
-					{data: wirePayload[streamReadChunkBytes:], after: func() {
-						timing.frameStart = time.Now().Add(-20 * time.Second)
-						timing.absoluteDeadline = time.Now().Add(-time.Nanosecond)
-					}},
-				}}
-				p.conn = probeConn
-				defer func() { p.conn = savedConn }()
 
 				clockBefore := f.clock.readCount()
 				ctxBefore := ctx.readCounts()
