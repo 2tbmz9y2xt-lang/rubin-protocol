@@ -101,6 +101,15 @@ func tiEnvelopeRejectionRows(t *testing.T) []tiEnvelopeRejectionRow {
 		{"swapped roles 3 4 1 2", tiFirstInstallAuthority(t, func(a *TreeAuthorityV1) {
 			a.Authority.ActiveGenerationID, a.LagGenerationID, a.Authority.Replay.TargetGenerationID, a.TargetLagGenerationID = 3, 4, 1, 2
 		})},
+		{"swapped active and lag roles 2 1 3 4", tiFirstInstallAuthority(t, func(a *TreeAuthorityV1) {
+			a.Authority.ActiveGenerationID, a.LagGenerationID = 2, 1
+		})},
+		{"swapped active and target roles 3 2 1 4", tiFirstInstallAuthority(t, func(a *TreeAuthorityV1) {
+			a.Authority.ActiveGenerationID, a.Authority.Replay.TargetGenerationID = 3, 1
+		})},
+		{"swapped active and target lag roles 4 2 3 1", tiFirstInstallAuthority(t, func(a *TreeAuthorityV1) {
+			a.Authority.ActiveGenerationID, a.TargetLagGenerationID = 4, 1
+		})},
 		{"swapped target lag roles 1 4 3 2", tiFirstInstallAuthority(t, func(a *TreeAuthorityV1) {
 			a.LagGenerationID, a.TargetLagGenerationID = 4, 2
 		})},
@@ -171,6 +180,8 @@ func tiRecordRejectionRows(t *testing.T, dbID [32]byte) []tiRecordRejectionRow {
 		{"kind 4 rank 1 utxo", 0, mut(func(s *[6]treeImageRecordLaw) { s[0].consulted.dbi = utxo })},
 		{"kind 4 meta 0x02", 0, mut(func(s *[6]treeImageRecordLaw) { s[0].consulted.key = []byte{2} })},
 		{"kind 4 meta 0x04", 2, mut(func(s *[6]treeImageRecordLaw) { s[2].consulted.key = []byte{4} })},
+		{"kind 4 two byte key 0x00 0x00", 0, mut(func(s *[6]treeImageRecordLaw) { s[0].consulted.key = []byte{0x00, 0x00} })},
+		{"kind 4 two byte key 0x03 0x00", 2, mut(func(s *[6]treeImageRecordLaw) { s[2].consulted.key = []byte{0x03, 0x00} })},
 		{"kind 4 empty key", 0, mut(func(s *[6]treeImageRecordLaw) { s[0].consulted.key = []byte{} })},
 		{"kind 1 meta 0x12 evidence", 3, mut(func(s *[6]treeImageRecordLaw) {
 			s[3].rows[0].key, s[3].rows[0].literal, s[3].rows[1].key, s[3].rows[1].literal = evKey, ev, evKey, ev
@@ -230,7 +241,7 @@ func tiRunLawRecords(t *testing.T, dbID [32]byte, limit uint64, records []treeIm
 	stream := treeImageStreamLaw{databaseID: dbID, limit: limit}
 	for i, rec := range records {
 		err := stream.admitRecord(rec)
-		if i < failIdx && err != nil {
+		if (failIdx < 0 || i < failIdx) && err != nil {
 			t.Fatalf("record %d unexpected error: %v", i, err)
 		}
 		if i == failIdx {
@@ -297,24 +308,24 @@ func TestTreeImageLawV1(t *testing.T) {
 			t.Run(row.name, func(t *testing.T) { tiRunLawRecords(t, dbID, 6, row.records, -1, nil, errTreeImageInvalid) })
 		}
 	})
-	t.Run("record limit and first refusal", func(t *testing.T) {
+	t.Run("record limit", func(t *testing.T) {
 		base := tiLawStream(t, dbID, [32]byte{1}, [32]byte{2})
 		tiRunLawRecords(t, dbID, 5, base[:], 5, errTreeImageBound, nil)
 		bad := base[0]
 		bad.kind = 0
 		tiRunLawRecords(t, dbID, 0, base[:1], 0, errTreeImageBound, nil)
 		tiRunLawRecords(t, dbID, 6, append(append([]treeImageRecordLaw(nil), base[:]...), bad), 6, errTreeImageBound, nil)
-		latched := treeImageStreamLaw{databaseID: dbID, limit: 6}
-		if err := latched.admitRecord(bad); !errors.Is(err, errTreeImageInvalid) {
+		incomplete := treeImageStreamLaw{databaseID: dbID, limit: 6}
+		if err := incomplete.admitRecord(bad); !errors.Is(err, errTreeImageInvalid) {
 			t.Fatalf("first refusal %v", err)
 		}
-		for i := range 7 {
-			if err := latched.admitRecord(base[i%6]); !errors.Is(err, errTreeImageInvalid) {
-				t.Fatalf("subsequent call %d returned %v, want latched invalid", i, err)
+		for i := 1; i < len(base); i++ {
+			if err := incomplete.admitRecord(base[i]); err != nil {
+				t.Fatalf("remaining record %d unexpected error: %v", i, err)
 			}
 		}
-		if err := latched.finish(); !errors.Is(err, errTreeImageInvalid) {
-			t.Fatalf("finish after latched error %v", err)
+		if err := incomplete.finish(); !errors.Is(err, errTreeImageInvalid) {
+			t.Fatalf("finish after omitted first record %v", err)
 		}
 	})
 }

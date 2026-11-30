@@ -12,26 +12,34 @@ const (
 	_ uint8 = treeImageAfterLiteral - uint8(AfterLiteral)
 )
 
-// TreeImagePublicationV1 is the result of the UpdateImageV1 planner, run once with an expiring Reader.
-// One ORIGINAL OLD abort takes the first primary of: the planner error joined before any Reader failure;
-// "invalid Update Batch" on descriptor, unowned tag/present-authority, or first-install envelope refusal;
-// a meta key 0x02 read/census/decode error (consuming the Store); or the read-only classification pass
-// outcome (composed via treePrimaryV1 of Replay return, Reader failure, and first yield refusal, then
-// completeness, returning "invalid Update Batch"). Clean abort leaves the Store OPEN unless the Reader
-// recorded a failure or the key 0x02 read failed; THREAD_MISMATCH poisons the Store; other abort failures
-// consume the Store. Any panic or Goexit resumes after abort with recorded failures as primary.
+// TreeImagePublicationV1 is the result of the UpdateImageV1 planner, run once with a Reader that expires when it exits. One ORIGINAL OLD
+// abort takes the first primary of: the planner error joined before a failure the planner's Reader recorded (the failure alone for a nil or
+// identical error); "invalid Update Batch" (InvalidInput/update/EINVAL, no Cause) if a field is not admitted or the account ceiling read
+// before the planner runs is not LaneMaxBytes; a meta key 0x02 read error for update, of its get, of the exact-empty census if absent, or
+// Integrity "invalid tree native representation" caused by the DecodeTreeAuthorityV1 error if present; "invalid Update Batch" when Tag is
+// not 1, meta key 0x02 is present, or Authority is outside first-install envelope rules; or the read-only Replay pass primary (the Replay
+// return error joined in order before a Reader-recorded failure and latched yield refusal, omitting failures equal to the Replay return
+// error, or "invalid Update Batch" on failed completeness or clean prewrite refusal). Exceeding RecordLimit yields Capacity/update/-30417
+// "Update Batch exceeds bound". Replay runs once with a fresh expiring Reader on ORIGINAL OLD and a synchronous yield closure that latches
+// and re-returns its first refusal, rejects calls after Replay exits with "image yield is not active", and borrows record slices only
+// during the yield call. A clean abort returns the primary, or consumes the Store with it if a Reader recorded a failure or the primary is
+// the key 0x02 read error; a THREAD_MISMATCH abort error with the primary as Cause is returned and poisons the Store as its terminal; another
+// failed abort consumes the Store with the primary joined before the abort error. A panic or Goexit resumes after the abort, with recorded
+// failures as primary.
 type TreeImagePublicationV1 struct {
 	// Tag is admitted from 1 through 4.
 	Tag uint8
 	// Authority is admitted when DecodeTreeAuthorityV1 accepts it.
 	Authority []byte
-	// RecordLimit is admitted when positive.
+	// RecordLimit is admitted when positive and bounds the number of yielded records.
 	RecordLimit uint64
-	// Replay is admitted when non-nil and called once for Tag 1 when meta key 0x02 is absent with a first-install Authority.
+	// Replay is admitted when non-nil and called once with an expiring Reader and yield callback for Tag 1 when meta key 0x02 is absent with a first-install Authority.
 	Replay func(*Reader, func(TreeImageRecordV1) error) error
 }
 
-// TreeImageRecordV1 is the record type of TreeImagePublicationV1.Replay.
+// TreeImageRecordV1 is the record union passed to the yield callback of TreeImagePublicationV1.Replay:
+// Kind 1 carries a role Mutation pair in Rows[0..1] with Rows[2..3] and Consulted Go-zero; Kind 4 carries
+// Consulted with Rows[0..3] Go-zero.
 type TreeImageRecordV1 struct {
 	Kind      uint8
 	Rows      [4]Mutation

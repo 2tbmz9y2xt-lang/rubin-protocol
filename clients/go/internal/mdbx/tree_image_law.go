@@ -99,26 +99,19 @@ type treeImageStreamLaw struct {
 	havePrev       bool
 	prevLen        int
 	prevKey        [46]byte
-	err            error
 }
 
-// admitRecord enforces RecordLimit, closed union, row rules, strict lead order, and first-refusal latching.
+// admitRecord enforces RecordLimit, closed union, row rules, and strict lead order.
 func (s *treeImageStreamLaw) admitRecord(rec treeImageRecordLaw) error {
-	if s.err != nil {
-		return s.err
-	}
 	if s.count >= s.limit {
-		s.err = errTreeImageBound
-		return s.err
+		return errTreeImageBound
 	}
 	bit, rank, key, err := s.classifyRecord(rec)
 	if err != nil {
-		s.err = err
 		return err
 	}
 	if s.havePrev && !treeImageLeadOrdered(s.prevRank, s.prevKey[:s.prevLen], rank, key) {
-		s.err = errTreeImageInvalid
-		return s.err
+		return errTreeImageInvalid
 	}
 	s.havePrev, s.prevRank, s.prevLen = true, rank, copy(s.prevKey[:], key)
 	s.seen |= 1 << bit
@@ -126,11 +119,8 @@ func (s *treeImageStreamLaw) admitRecord(rec treeImageRecordLaw) error {
 	return nil
 }
 
-// finish returns any latched refusal or checks six-record first-install completeness.
+// finish checks six-record first-install completeness.
 func (s *treeImageStreamLaw) finish() error {
-	if s.err != nil {
-		return s.err
-	}
 	if s.seen != firstInstallSeenMask {
 		return errTreeImageInvalid
 	}

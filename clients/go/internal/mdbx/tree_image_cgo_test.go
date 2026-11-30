@@ -717,15 +717,21 @@ func tiAdmissionFirstInstallPass(t *testing.T) {
 				s, _, dbID := treeNativeStore(t)
 				o, records, replays := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, [32]byte{11}, [32]byte{12}), 0
 				for want := 1; want <= 2; want++ {
+					var yieldErr error
+					yieldIdx := -1
 					tiInvalidBatch(t, tiRunFirstInstall(t, s, o, hold, v.raw, 6, func(_ *Reader, yield func(TreeImageRecordV1) error) error {
 						replays++
 						for i, rec := range records {
 							if err := yield(rec); err != nil {
-								t.Fatalf("yield %d unexpected error: %v", i, err)
+								yieldIdx, yieldErr = i, err
+								return err
 							}
 						}
 						return nil
 					}))
+					if yieldErr != nil {
+						t.Fatalf("yield %d unexpected error: %v", yieldIdx, yieldErr)
+					}
 					if replays != want || reservationLive(o) != 0 {
 						t.Fatalf("replays %d want %d live %d", replays, want, reservationLive(o))
 					}
@@ -797,16 +803,21 @@ func tiAdmissionCompleteness(t *testing.T) {
 	o := reservationOwner(t, MinReservationLimit)
 	for _, row := range tiCompletenessRows(t, dbID) {
 		t.Run(row.name, func(t *testing.T) {
-			replays := 0
+			replays, yieldIdx := 0, -1
+			var yieldErr error
 			tiInvalidBatch(t, tiRunFirstInstall(t, s, o, 1, auth, 6, func(_ *Reader, yield func(TreeImageRecordV1) error) error {
 				replays++
 				for i, lr := range row.records {
 					if err := yield(tiLawToCgoRecord(lr)); err != nil {
-						t.Fatalf("yield %d unexpected error: %v", i, err)
+						yieldIdx, yieldErr = i, err
+						return err
 					}
 				}
 				return nil
 			}))
+			if yieldErr != nil {
+				t.Fatalf("yield %d unexpected error: %v", yieldIdx, yieldErr)
+			}
 			if replays != 1 {
 				t.Fatalf("replays %d want 1", replays)
 			}
@@ -826,12 +837,16 @@ func tiAdmissionRecordLimit(t *testing.T) {
 	runLimit := func(limit uint64, recs []TreeImageRecordV1, failIdx int, retMode string, wantBound bool) {
 		replays := 0
 		var firstYieldErr, providerErr error
+		var mismatch string
 		got := tiRunFirstInstall(t, s, o, 1, auth, limit, func(_ *Reader, yield func(TreeImageRecordV1) error) error {
 			replays++
 			for i, rec := range recs {
 				err := yield(rec)
 				if (i < failIdx && err != nil) || (i == failIdx && err == nil) || (i > failIdx && any(err) != any(firstYieldErr)) {
-					t.Fatalf("record %d unexpected yield err %v (first %v)", i, err, firstYieldErr)
+					if mismatch == "" {
+						mismatch = fmt.Sprintf("record %d unexpected yield err %v (first %v)", i, err, firstYieldErr)
+					}
+					return err
 				}
 				if i == failIdx {
 					firstYieldErr = err
@@ -847,6 +862,9 @@ func tiAdmissionRecordLimit(t *testing.T) {
 			}
 			return providerErr
 		})
+		if mismatch != "" {
+			t.Fatal(mismatch)
+		}
 		if replays != 1 {
 			t.Fatalf("replays %d want 1", replays)
 		}
@@ -883,7 +901,8 @@ func tiAdmissionBufferAliasing(t *testing.T) {
 	stream := tiCgoStream(t, dbID, [32]byte{1}, [32]byte{2})
 
 	t.Run("overwritten mutable key and literal buffers pass", func(t *testing.T) {
-		keyBuf, litBuf, replays := make([]byte, 18), make([]byte, 266), 0
+		keyBuf, litBuf, replays, yieldIdx := make([]byte, 18), make([]byte, 266), 0, -1
+		var yieldErr error
 		tiInvalidBatch(t, tiRunFirstInstall(t, s, o, 1, auth, 6, func(_ *Reader, yield func(TreeImageRecordV1) error) error {
 			replays++
 			for i, src := range stream {
@@ -901,11 +920,15 @@ func tiAdmissionBufferAliasing(t *testing.T) {
 				clear(litBuf)
 				keyBuf[0], litBuf[0] = 0xff, 0xff
 				if err != nil {
-					t.Fatalf("yield %d unexpected error: %v", i, err)
+					yieldIdx, yieldErr = i, err
+					return err
 				}
 			}
 			return nil
 		}))
+		if yieldErr != nil {
+			t.Fatalf("yield %d unexpected error: %v", yieldIdx, yieldErr)
+		}
 		if replays != 1 {
 			t.Fatalf("replays %d want 1", replays)
 		}
@@ -913,11 +936,13 @@ func tiAdmissionBufferAliasing(t *testing.T) {
 	})
 	t.Run("overwritten previous lead key preserves order check", func(t *testing.T) {
 		keyBuf, replays, gotIdx, meta := make([]byte, 1), 0, -1, TreeSchemaV1DBIs()[0]
+		var yield0Err error
 		tiInvalidBatch(t, tiRunFirstInstall(t, s, o, 1, auth, 6, func(_ *Reader, yield func(TreeImageRecordV1) error) error {
 			replays++
 			keyBuf[0] = 0x01
 			if err := yield(TreeImageRecordV1{Kind: 4, Consulted: ConsultedRow{DBI: meta, Key: keyBuf}}); err != nil {
-				t.Fatalf("yield 0 unexpected error: %v", err)
+				yield0Err = err
+				return err
 			}
 			keyBuf[0] = 0x00
 			if err := yield(TreeImageRecordV1{Kind: 4, Consulted: ConsultedRow{DBI: meta, Key: []byte{0x01}}}); err != nil {
@@ -926,6 +951,9 @@ func tiAdmissionBufferAliasing(t *testing.T) {
 			}
 			return nil
 		}))
+		if yield0Err != nil {
+			t.Fatalf("yield 0 unexpected error: %v", yield0Err)
+		}
 		if replays != 1 || gotIdx != 1 {
 			t.Fatalf("replays %d gotIdx %d", replays, gotIdx)
 		}
@@ -983,7 +1011,11 @@ func tiAdmissionConcurrentReaderFailure(t *testing.T) {
 					}}, nil
 				})
 				<-done
-				treeNativeIntegrity(t, reqErr, operationUpdate, nil)
+				if engine, direct := directTestEngineError(reqErr); direct && engine.Class == EngineInvalidInput {
+					treeNativeError(t, reqErr, operationGet, EngineInvalidInput, codeEINVAL, "Reader is not active", nil)
+				} else {
+					treeNativeIntegrity(t, reqErr, operationUpdate, nil)
+				}
 				tsExpiredReader(t, keptReader)
 				if unwind {
 					if out.returned || out.recovered != nil {

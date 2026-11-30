@@ -978,6 +978,9 @@ func tiCheckReplayRecordedResult(t *testing.T, mode string, withYield bool, out 
 			t.Fatalf("unwind %v returned %v", out.recovered, out.returned)
 		}
 		tiAccountKept(t, out)
+		if withYield {
+			return joinErrors(f, yieldErr)
+		}
 		return f
 	}
 	got := tiReturned(t, out)
