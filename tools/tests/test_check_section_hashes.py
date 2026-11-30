@@ -59,7 +59,7 @@ CORPUS = {
         "b05c1a383ba408469c0e28f4303c8bcafd8d0f81ae677cacffaa1bc5096452ee",
     ),
     "H7_lf_only_line_split": (
-        "plain # x and\x0c# x end\n~~~ info x\n# comment\n~~~",
+        "plain\u2028# x and\x0c# x end\n~~~ info\u2028x\n# comment\n~~~",
         "6edd506531ea10c5acf424b8a1ab5f48c9e70d2bfaf7f039a42c85e97669d814",
     ),
 }
@@ -148,6 +148,41 @@ class CheckSectionHashesTest(unittest.TestCase):
     def test_h6_lone_cr_line_endings(self) -> None:
         src = ("# Doc\n\n" + A3_SECTION + NEXT).replace("\n", "\r")
         self._assert_outcome(src, A3_DIGEST, "ok")
+
+    def test_a1_error_path_multi_member(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spec = root / "spec"
+            spec.mkdir()
+            meta = {
+                "source_file": SRC,
+                "hash_algorithm": "sha3-256",
+                "allowed_source_files": [SRC, "spec/OTHER.md", "spec/UNUSED.md"],
+                "section_headings": {"bad": HEADING, "nohash": HEADING, "good": HEADING},
+                "section_sources": {"bad": "spec/OTHER.md", "nohash": "spec/OTHER.md"},
+                "sections": {"bad": A3_DIGEST, "good": A3_DIGEST},
+            }
+            (spec / "SECTION_HASHES.json").write_text(json.dumps(meta), encoding="utf-8")
+            (root / SRC).write_text("# Doc\n\n" + A3_SECTION + NEXT, encoding="utf-8")
+            (spec / "OTHER.md").write_text(HEADING + "\n\n```\nopen\n", encoding="utf-8")
+            (spec / "UNUSED.md").write_text("# U\n\n```\nopen\n", encoding="utf-8")
+            env = {k: v for k, v in os.environ.items() if k != "RUBIN_SPEC_ROOT"}
+            kw = {"cwd": root, "env": env, "capture_output": True, "text": True, "check": False}
+            py = subprocess.run([sys.executable, str(PY_CHECKER)], **kw)  # nosec B603
+            mjs = subprocess.run(  # nosec B603
+                [_node(), str(MJS_CHECKER), "--spec-root", str(spec)], **kw
+            )
+        unclosed = "source spec/OTHER.md ends inside an unclosed fence\n"
+        self.assertEqual(
+            (py.returncode, py.stdout, py.stderr),
+            (1, "", f"ERROR: section bad: {unclosed}"
+             "ERROR: missing expected hash for section key: nohash\n"),
+        )
+        self.assertEqual(
+            (mjs.returncode, mjs.stdout, mjs.stderr),
+            (1, "OK   [good]\n", f"FAIL [bad] {unclosed}FAIL [nohash] {unclosed}"
+             "FAILED: 2/3 section hashes mismatch\n"),
+        )
 
     def test_fence_rule_corpus(self) -> None:
         for name, (body, digest) in CORPUS.items():
