@@ -125,16 +125,92 @@ func (r *ImageRound) discardImageOutcomesLocked() {
 	r.outcomes = nil
 }
 
+// handleOptionalImageReply dispatches one enabled IMAGE reply or records a drained permanent-budget
+// assignment end without decoding or charging (RUBIN_L1_P2P_AUX.md Sections 7.2, 7.5 and 7.7).
 func (p *peer) handleOptionalImageReply(frame message) error {
 	ceiling := imageReplyPayloadCap(frame.Command)
 	if ceiling == 0 || p.service == nil || !p.service.cfg.EnableImageRequester {
 		return postHandshakeUnknownCommandError{command: frame.Command}
+	}
+	if frame.drainedImageID != 0 {
+		p.observeDrainedImageReply(frame.drainedImageID)
+		return nil
 	}
 	if uint64(len(frame.Payload)) <= uint64(ceiling) && len(frame.Payload) >= 8 {
 		command, _ := encodeWireCommand(frame.Command)
 		p.handleImageReply(command, frame.Payload)
 	}
 	return nil
+}
+
+// decideLargeImageReply evaluates whether an oversized IMAGE reply targets a current assignment
+// on this receiving session whose decode budgets can still fit size (RUBIN_L1_P2P_AUX.md Section 7.5).
+func (p *peer) decideLargeImageReply(prefix []byte, size uint32) (bool, uint64) {
+	if p == nil || p.service == nil || len(prefix) < 8 {
+		return false, 0
+	}
+	req, id := p.service.imageRequester, binary.LittleEndian.Uint64(prefix[:8])
+	if req == nil || id == 0 {
+		return false, 0
+	}
+	return req.decideCurrentLargeImageReply(p, id, uint64(size))
+}
+
+// decideCurrentLargeImageReply checks exact session currency and permanent decode feasibility under req.mu.
+func (req *imageRequester) decideCurrentLargeImageReply(p *peer, id, size uint64) (bool, uint64) {
+	req.mu.Lock()
+	defer req.mu.Unlock()
+	session := p.imageSession
+	if session == nil {
+		return false, 0
+	}
+	inst := session.currentByID[id]
+	if inst == nil || !req.imageReplyCurrentLocked(p, inst) {
+		return false, 0
+	}
+	if !inst.permanentDecodeFitsLocked(size) {
+		return false, id
+	}
+	return true, 0
+}
+
+// permanentDecodeFitsLocked reports whether decode admission of size bytes remains permanently possible
+// against immutable copy-holding ceilings and remaining monotone work axes.
+func (inst *imageInstance) permanentDecodeFitsLocked(size uint64) bool {
+	r := &inst.round
+	return decodeAxisFits(r.usageFor(inst.session), r.limits.PerPeer.vector(), size) &&
+		decodeAxisFits(&r.global, r.limits.Global.vector(), size)
+}
+
+// decodeAxisFits checks one ledger's copy-holding ceiling and remaining work units for size bytes.
+func decodeAxisFits(used *imageUnitVector, limit imageUnitVector, size uint64) bool {
+	if size > limit[unitCopyHoldingBytes] {
+		return false
+	}
+	for _, axis := range [...]struct {
+		unit  int
+		delta uint64
+	}{
+		{unitScalarProofWork, size},
+		{unitPasses, 1},
+		{unitCopies, 1},
+	} {
+		if axis.delta > limit[axis.unit] || used[axis.unit] > limit[axis.unit]-axis.delta {
+			return false
+		}
+	}
+	return true
+}
+
+// observeDrainedImageReply rechecks the drained assignment under req.mu after checksum and timing success
+// so due context cancellation or expiry settles without decode charges (RUBIN_L1_P2P_AUX.md Section 7.5).
+func (p *peer) observeDrainedImageReply(id uint64) {
+	req := p.service.imageRequester
+	req.mu.Lock()
+	defer req.mu.Unlock()
+	if session := p.imageSession; session != nil {
+		_, _ = req.observeImageReplyLocked(p, session.currentByID[id])
+	}
 }
 
 type imageReplyWork struct {
