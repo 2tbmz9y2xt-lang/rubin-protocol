@@ -524,7 +524,10 @@ func (r *Reader) treeRootReadV1(request TreeRootReadV1, ledger treeLedgerV1) ([3
 	defer rec.releaseV1()
 	unwind, sourceErr := treeCallV1(func() error { return p.Source.TreeDeltaV1(TreeWriterV1, r, &TreeDeltaSinkV1{recorder: rec}) })
 	defer unwind.resumeV1()
-	err := treePrimaryV1(sourceErr, r.failure, rec.failureV1())
+	r.getMu.Lock()
+	failure := r.failure
+	r.getMu.Unlock()
+	err := treePrimaryV1(sourceErr, failure, rec.failureV1())
 	if err != nil || unwind.kind != 0 {
 		return [32]byte{}, err
 	}
@@ -546,13 +549,29 @@ func (r *Reader) treeRootReadV1(request TreeRootReadV1, ledger treeLedgerV1) ([3
 	return root, r.treeRootRecordV1(err)
 }
 
-func (r *Reader) treeRootRecordV1(err error) error {
+// treeRecordableV1 reports whether err is a non-InvalidInput engine error.
+func treeRecordableV1(err error) bool {
 	var engine *EngineError
-	if !errors.As(err, &engine) || engine == nil || engine.Class == EngineInvalidInput {
+	return errors.As(err, &engine) && engine != nil && engine.Class != EngineInvalidInput
+}
+
+// treeRootRecordV1 records non-InvalidInput engine failures only on an active
+// format-3 Reader. A nil Reader or non-recordable error returns err unchanged;
+// an inactive or non-tree Reader leaves Reader.failure and Reader.active untouched,
+// preserving err only when Reader.failure already holds that exact *EngineError
+// and returning r.treeContext() otherwise.
+func (r *Reader) treeRootRecordV1(err error) error {
+	if r == nil || !treeRecordableV1(err) {
 		return err
 	}
 	r.getMu.Lock()
 	defer r.getMu.Unlock()
+	if ctxErr := r.treeContext(); ctxErr != nil {
+		if recorded, ok := r.failure.(*EngineError); ok && any(err) == any(recorded) { //nolint:errorlint // Only the exact recorded EngineError pointer is preserved.
+			return err
+		}
+		return ctxErr
+	}
 	return r.treeRecord(err)
 }
 

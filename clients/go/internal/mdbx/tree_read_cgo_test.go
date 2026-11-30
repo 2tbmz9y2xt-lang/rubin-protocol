@@ -13,7 +13,9 @@ import (
 	"reflect"
 	"runtime"
 	"sort"
+	"sync"
 	"testing"
+	"time"
 	"unsafe"
 )
 
@@ -1971,4 +1973,314 @@ func trUnwindV1(t *testing.T, delivery string) {
 	if reservationLive(o) != 0 || kept.WindowV1() != nil || kept.BeginV1(TreeBlockV1{}) == nil {
 		t.Fatal("unwind leaked backing/sink")
 	}
+}
+
+type trBadWrap struct {
+	b []byte
+	error
+}
+
+func (e trBadWrap) Unwrap() error { return e.error }
+
+var trEvidenceRef = TreeImportReferenceV1{OriginalDatabaseID: [32]byte{1}, OriginalCurrentID: 1, OriginalLagID: 2, OriginalRole: TreeOriginalCurrentV1}
+
+func trOutOfBodyRequestV1(t *testing.T, onEmit func(*Reader)) TreeRootReadV1 {
+	t.Helper()
+	req, events, _ := trRequestV1(t, 0)
+	events[0].FrameLength++
+	meta := req.Primitive.Coverage.BlockMeta
+	req.Primitive.Source = tsSource(func(_ TreePositionV1, r *Reader, sink *TreeDeltaSinkV1) error {
+		if err := sink.BeginV1(meta); err != nil {
+			return err
+		}
+		if err := sink.EventV1(events[0]); err != nil {
+			return err
+		}
+		if onEmit != nil {
+			onEmit(r)
+		}
+		return nil
+	})
+	return req
+}
+
+func trExpectStoreStateV1(t *testing.T, s *Store, wantConsumed error) {
+	t.Helper()
+	ran := false
+	err := s.View(func(*Reader) error { ran = true; return nil })
+	if (wantConsumed == nil && (err != nil || !ran)) || (wantConsumed != nil && (ran || any(err) != any(wantConsumed))) {
+		t.Fatalf("Store View = %v (ran=%t), want consumed=%v", err, ran, wantConsumed)
+	}
+}
+
+func trAssertExpiredOutcomeV1(t *testing.T, s *Store, r *Reader, root [32]byte, viewErr, deriveErr error) {
+	t.Helper()
+	if viewErr != nil || root != ([32]byte{}) || r.usable() || r.failure != nil {
+		t.Fatalf("expired Reader view=%v root=%x usable=%t failure=%v", viewErr, root, r.usable(), r.failure)
+	}
+	treeNativeError(t, deriveErr, operationGet, EngineInvalidInput, codeEINVAL, "Reader is not active", nil)
+	trExpectStoreStateV1(t, s, nil)
+}
+
+func trAssertRecordedFailureV1(t *testing.T, s *Store, r *Reader, root [32]byte, gotErr, wantErr, viewErr error, wantOp engineOperation, wantObs *TreeObservationKindV1) {
+	t.Helper()
+	expected := gotErr
+	if wantErr != nil {
+		expected = wantErr
+	}
+	if gotErr == nil || root != ([32]byte{}) || r.usable() || any(r.failure) != any(expected) || any(gotErr) != any(expected) || any(viewErr) != any(expected) {
+		t.Fatalf("failure state mismatch: root=%x usable=%t failure=%v got=%v view=%v want=%v", root, r.usable(), r.failure, gotErr, viewErr, expected)
+	}
+	treeNativeIntegrity(t, gotErr, wantOp, nil)
+	if wantObs != nil {
+		if engine, _ := directTestEngineError(gotErr); engine.TreeObservation == nil || engine.TreeObservation.Kind != *wantObs {
+			t.Fatalf("observation mismatch: %+v, want kind %d", engine.TreeObservation, *wantObs)
+		}
+	}
+	trExpectStoreStateV1(t, s, expected)
+}
+
+func trCheckPassthroughV1(t *testing.T, r *Reader, p error) {
+	t.Helper()
+	assertPassthrough := func(got error) {
+		t.Helper()
+		if any(got) != any(p) || !r.usable() || r.failure != nil {
+			t.Fatalf("passthrough %v changed result=%v usable=%t failure=%v", p, got, r.usable(), r.failure)
+		}
+	}
+	assertPassthrough(r.treeRootRecordV1(p))
+	ch := make(chan error, 1)
+	r.getMu.Lock()
+	go func() { ch <- r.treeRootRecordV1(p) }()
+	select {
+	case got := <-ch:
+		r.getMu.Unlock()
+		assertPassthrough(got)
+	case <-time.After(time.Second):
+		r.getMu.Unlock()
+		<-ch
+		t.Fatalf("passthrough %v unexpectedly locked getMu", p)
+	}
+}
+
+func trCheckRecordInactiveV1(t *testing.T, r *Reader, inErr, wantErr, wantFailure error, wantActive bool, wantDiag string) {
+	t.Helper()
+	got := r.treeRootRecordV1(inErr)
+	if wantErr != nil && any(got) != any(wantErr) {
+		t.Fatalf("treeRootRecordV1 = %v, want %v", got, wantErr)
+	} else if wantErr == nil {
+		treeNativeError(t, got, operationGet, EngineInvalidInput, codeEINVAL, wantDiag, nil)
+	}
+	if r != nil && (r.active.Load() != wantActive || (wantActive && !r.usable()) || any(r.failure) != any(wantFailure)) {
+		t.Fatalf("Reader state active=%t failure=%v, want active=%t failure=%v", r.active.Load(), r.failure, wantActive, wantFailure)
+	}
+}
+
+func TestTreeRootReadExpiredReaderV1(t *testing.T) {
+	s, _, o := tsNew(t)
+	req := trOutOfBodyRequestV1(t, func(r *Reader) { r.expire().retire() })
+	var reader *Reader
+	var root [32]byte
+	var deriveErr error
+	viewErr := o.WithOperation(TreeOperation, func(a *OperationAccount) error {
+		return s.View(func(r *Reader) error { reader = r; root, deriveErr = r.DeriveTreeRootV1(a, req); return nil })
+	})
+	trAssertExpiredOutcomeV1(t, s, reader, root, viewErr, deriveErr)
+}
+
+func TestTreeRootReadRecordBoundaryV1(t *testing.T) {
+	integrity := treeIntegrity(operationUpdate, nil)
+	s, _, _ := tsNew(t)
+	var expired *Reader
+	mustEnvironment(t, s.View(func(r *Reader) error { expired = r; return nil }))
+	t.Run("nil-reader", func(t *testing.T) { trCheckRecordInactiveV1(t, nil, integrity, integrity, nil, false, "") })
+	t.Run("zero-reader", func(t *testing.T) {
+		trCheckRecordInactiveV1(t, &Reader{}, integrity, nil, nil, false, "Reader is not active")
+	})
+	t.Run("expired-reader", func(t *testing.T) {
+		trCheckRecordInactiveV1(t, expired, integrity, nil, nil, false, "Reader is not active")
+	})
+	t.Run("format2-reader", func(t *testing.T) {
+		f2, err := Create(filepath.Join(t.TempDir(), "f2"), environmentConfig())
+		mustEnvironment(t, err)
+		defer func() { _ = f2.Close() }()
+		mustEnvironment(t, f2.View(func(r *Reader) error {
+			trCheckRecordInactiveV1(t, r, integrity, nil, nil, true, "tree Reader required")
+			return nil
+		}))
+	})
+	t.Run("disarmed-and-passthrough", func(t *testing.T) {
+		var err0 error
+		viewErr := s.View(func(r *Reader) error {
+			for _, p := range []error{nil, errors.New("app sentinel"), treeDeltaInvalidV1(), (*EngineError)(nil)} {
+				trCheckPassthroughV1(t, r, p)
+			}
+			_, err0 = r.ReadTreeEvidenceV1(trEvidenceRef)
+			treeNativeIntegrity(t, err0, operationGet, nil)
+			trCheckRecordInactiveV1(t, r, integrity, nil, err0, false, "Reader is not active")
+			trCheckRecordInactiveV1(t, r, trBadWrap{b: []byte{1}, error: err0}, nil, err0, false, "Reader is not active")
+			trCheckRecordInactiveV1(t, r, err0, err0, err0, false, "")
+			return nil
+		})
+		if any(viewErr) != any(err0) {
+			t.Fatalf("disarmed View = %v, want %v", viewErr, err0)
+		}
+		trExpectStoreStateV1(t, s, err0)
+	})
+}
+
+func TestTreeRootReadFailurePreservationV1(t *testing.T) {
+	mismatch, absent := TreeObservationIdentityMismatchV1, TreeObservationAbsentV1
+	t.Run("derive-h0-out-of-body", func(t *testing.T) { trDeriveFailureCaseV1(t, 0, operationUpdate, nil) })
+	t.Run("derive-h6-binding-mismatch", func(t *testing.T) { trDeriveFailureCaseV1(t, 1, operationUpdate, &mismatch) })
+	t.Run("sync-source-evidence-failure", func(t *testing.T) { trDeriveFailureCaseV1(t, 2, operationGet, nil) })
+	t.Run("candidate-absent-binding", func(t *testing.T) { trCandFailureCaseV1(t, absent) })
+	t.Run("candidate-h6-binding-mismatch", func(t *testing.T) { trCandFailureCaseV1(t, mismatch) })
+}
+
+func trDeriveFailureCaseV1(t *testing.T, mode int, op engineOperation, obs *TreeObservationKindV1) {
+	t.Helper()
+	s, _, o := tsNew(t)
+	var req TreeRootReadV1
+	var evErr, deriveErr error
+	switch mode {
+	case 0:
+		req = trOutOfBodyRequestV1(t, nil)
+	case 1:
+		req, _, _ = trRequestV1(t, 6)
+		bad := req.Parent
+		bad.BlockHash[0]++
+		trSeedV1(t, s, o, 0, tsRootKey(1), trBindingV1(t, 1, bad))
+	case 2:
+		req, _, _ = trRequestV1(t, 0)
+		req.Primitive.Source = tsSource(func(_ TreePositionV1, r *Reader, _ *TreeDeltaSinkV1) error {
+			_, evErr = r.ReadTreeEvidenceV1(trEvidenceRef)
+			return nil
+		})
+	}
+	var reader *Reader
+	var root [32]byte
+	viewErr := o.WithOperation(TreeOperation, func(a *OperationAccount) error {
+		return s.View(func(r *Reader) error { reader = r; root, deriveErr = r.DeriveTreeRootV1(a, req); return deriveErr })
+	})
+	var want error
+	if mode == 2 {
+		want = evErr
+	}
+	trAssertRecordedFailureV1(t, s, reader, root, deriveErr, want, viewErr, op, obs)
+}
+
+func trCandFailureCaseV1(t *testing.T, obs TreeObservationKindV1) {
+	t.Helper()
+	s, owner, sel, body, _ := trCandidateSetup(t)
+	if obs == TreeObservationAbsentV1 {
+		res := tsRun(t, s, owner, TreeOperation, TreeOperationV1{Pair: TreePairV1{Mutations: []Mutation{{DBI: TreeSchemaV1DBIs()[0], Key: tsRootKey(1), BeforePresent: true, AfterKind: 1}}}})
+		res.tuple(t, 2, 3, -1)
+		mustEnvironment(t, res.err)
+	} else {
+		bad := sel.Parent
+		bad.BlockHash[0]++
+		trSeedV1(t, s, owner, 0, tsRootKey(1), trBindingV1(t, 1, bad))
+	}
+	var reader *Reader
+	var root [32]byte
+	var deriveErr error
+	viewErr := s.View(func(r *Reader) error {
+		reader = r
+		root, deriveErr = trCandidateWithFacts(t, r, owner, sel, body, nil)
+		return deriveErr
+	})
+	trAssertRecordedFailureV1(t, s, reader, root, deriveErr, nil, viewErr, operationUpdate, &obs)
+}
+
+func TestTreeRootReadConcurrentExpiryV1(t *testing.T) {
+	s, _, o := tsNew(t)
+	entered, release, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	req := trOutOfBodyRequestV1(t, func(*Reader) { close(entered); <-release })
+	var reader *Reader
+	var root [32]byte
+	var early, timedOut bool
+	var earlyErr error
+	mustEnvironment(t, o.WithOperation(TreeOperation, func(a *OperationAccount) error {
+		vErr := s.View(func(r *Reader) error {
+			reader = r
+			go func() { var err error; root, err = r.DeriveTreeRootV1(a, req); done <- err }()
+			select {
+			case <-entered:
+			case earlyErr = <-done:
+				early = true
+			case <-time.After(5 * time.Second):
+				timedOut = true
+			}
+			return nil
+		})
+		close(release)
+		if early {
+			t.Fatalf("DeriveTreeRootV1 returned before entering Source: %v (view=%v)", earlyErr, vErr)
+		}
+		var err error
+		select {
+		case err = <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("DeriveTreeRootV1 did not finish after release")
+		}
+		if timedOut {
+			t.Fatal("DeriveTreeRootV1 did not enter Source before timeout")
+		}
+		trAssertExpiredOutcomeV1(t, s, reader, root, vErr, err)
+		return nil
+	}))
+	if reservationLive(o) != 0 {
+		t.Fatalf("reservation leaked %d bytes", reservationLive(o))
+	}
+}
+
+func TestTreeRootReadConcurrentEvidenceRaceV1(t *testing.T) {
+	s, _, o := tsNew(t)
+	req, _, frame := trRequestV1(t, 0)
+	base, armed, finished := req.Primitive.Source, make(chan struct{}), make(chan struct{})
+	req.Primitive.Source = tsSource(func(pos TreePositionV1, r *Reader, sink *TreeDeltaSinkV1) error {
+		defer close(armed)
+		return base.TreeDeltaV1(pos, r, sink)
+	})
+	var wg sync.WaitGroup
+	var bgErr, deriveErr error
+	var root [32]byte
+	var reader *Reader
+	viewErr := o.WithOperation(TreeOperation, func(a *OperationAccount) error {
+		return s.View(func(r *Reader) error {
+			reader = r
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				select {
+				case <-armed:
+					_, bgErr = r.ReadTreeEvidenceV1(trEvidenceRef)
+				case <-finished:
+					select {
+					case <-armed:
+						_, bgErr = r.ReadTreeEvidenceV1(trEvidenceRef)
+					default:
+					}
+				}
+			}()
+			root, deriveErr = r.DeriveTreeRootV1(a, req)
+			close(finished)
+			wg.Wait()
+			return nil
+		})
+	})
+	select {
+	case <-armed:
+	default:
+		t.Fatal("Source was not invoked")
+	}
+	treeNativeIntegrity(t, bgErr, operationGet, nil)
+	if any(reader.failure) != any(bgErr) || any(viewErr) != any(bgErr) || reader.usable() {
+		t.Fatalf("concurrent evidence mismatch: bg=%v failure=%v view=%v usable=%t", bgErr, reader.failure, viewErr, reader.usable())
+	}
+	if (deriveErr != nil && (root != ([32]byte{}) || any(deriveErr) != any(bgErr))) || (deriveErr == nil && root != trWantRootV1(t, frame, 0)) {
+		t.Fatalf("concurrent derive mismatch: root=%x derive=%v bg=%v", root, deriveErr, bgErr)
+	}
+	trExpectStoreStateV1(t, s, bgErr)
 }
