@@ -38,6 +38,13 @@ class GenConformanceMatrixTests(unittest.TestCase):
         # The dormant R2 revision must never be published as an active authority.
         self.assertIn("BUILDING", rows["protocol/canonical_pipeline_v2.json"].purpose)
 
+    def test_registered_validation_corpus_has_go_only_execution(self) -> None:
+        rows = {row.path: row for row in m.load_protocol_artifact_rows()}
+        row = rows["protocol/registered_validation_v1.json"]
+        self.assertIn("TestRegisteredValidationConformance", row.coverage)
+        self.assertIn("Go-only", row.coverage)
+        self.assertIn("no Rust parity", row.coverage)
+
     def test_load_protocol_artifact_rows_rejects_duplicate_json_keys(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             artifact = Path(tmpdir) / "live_binding_policy_v1.json"

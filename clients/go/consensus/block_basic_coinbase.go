@@ -16,9 +16,6 @@ func validateCoinbaseTxStructure(coinbase *Tx, blockHeight uint64) error {
 	if !isCoinbaseTx(coinbase) {
 		return txerr(BLOCK_ERR_COINBASE_INVALID, "first tx must be canonical coinbase")
 	}
-	if len(coinbase.Outputs) == 0 {
-		return txerr(BLOCK_ERR_COINBASE_INVALID, "coinbase must have at least one output")
-	}
 	if blockHeight > uint64(^uint32(0)) {
 		return txerr(BLOCK_ERR_COINBASE_INVALID, "block height exceeds coinbase locktime range")
 	}

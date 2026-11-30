@@ -48,7 +48,7 @@ func isCoinbaseTx(tx *Tx) bool {
 	if tx.TxNonce != 0 {
 		return false
 	}
-	if len(tx.Inputs) != 1 {
+	if len(tx.Inputs) != 1 || len(tx.Outputs) == 0 {
 		return false
 	}
 	if len(tx.Witness) != 0 {
@@ -138,10 +138,14 @@ func ValidateStoredBlockCommitments(pb *ParsedBlock) error {
 // parseBlockTx parses a single transaction from b at the given offset,
 // advances off past the consumed bytes, and returns the parsed tx.
 func parseBlockTx(b []byte, off *int) (*Tx, [32]byte, [32]byte, int, error) {
+	return parseBlockTxWithRegistry(b, off, nil)
+}
+
+func parseBlockTxWithRegistry(b []byte, off *int, registry *SuiteRegistry) (*Tx, [32]byte, [32]byte, int, error) {
 	if *off >= len(b) {
 		return nil, [32]byte{}, [32]byte{}, 0, txerr(BLOCK_ERR_PARSE, "unexpected EOF in tx list")
 	}
-	tx, txid, wtxid, n, err := ParseTx(b[*off:])
+	tx, txid, wtxid, n, err := parseTxWithRegistry(b[*off:], registry)
 	if err != nil {
 		return nil, [32]byte{}, [32]byte{}, 0, err
 	}
