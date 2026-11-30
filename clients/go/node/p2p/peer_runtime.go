@@ -296,7 +296,14 @@ func (p *peer) readPostHandshakeFrame(ctx context.Context, lateBlockTxn *compact
 }
 
 func (p *peer) readPostHandshakePayload(header frameHeader, reader *compactFallbackReader) (message, *compactOutstandingRequest, error) {
-	payload, err := readPayloadWithChecksum(reader, header.Size, header.Checksum)
+	var payload []byte
+	var drainedID uint64
+	var err error
+	if p.isEnabledImageReplyCommand(header.Command) {
+		payload, drainedID, err = readImageReplyPayload(reader, header.Size, header.Checksum, p.decideLargeImageReply)
+	} else {
+		payload, err = readPayloadWithChecksum(reader, header.Size, header.Checksum)
+	}
 	lateBlockTxn := reader.lateBlockTxn
 	err = normalizeNestedPartialFrameTimeout(err)
 	if header.Command == messageBlockTxn {
@@ -305,7 +312,12 @@ func (p *peer) readPostHandshakePayload(header frameHeader, reader *compactFallb
 	if err := reader.timing.finishPayload(err); err != nil {
 		return message{}, lateBlockTxn, err
 	}
-	return message{Command: header.Command, Payload: payload}, lateBlockTxn, nil
+	return message{Command: header.Command, Payload: payload, drainedImageID: drainedID}, lateBlockTxn, nil
+}
+
+// isEnabledImageReplyCommand reports whether command uses bounded IMAGE reply reading on p.
+func (p *peer) isEnabledImageReplyCommand(command string) bool {
+	return p != nil && p.service != nil && p.service.cfg.EnableImageRequester && imageReplyPayloadCap(command) != 0
 }
 
 // readBudgetedBlockFrame reads a validated block frame's payload under one lease of the

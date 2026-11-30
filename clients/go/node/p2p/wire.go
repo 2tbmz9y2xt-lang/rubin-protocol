@@ -61,8 +61,9 @@ func absoluteBudgetMS(length uint64) uint64 {
 }
 
 type message struct {
-	Command string
-	Payload []byte
+	Command        string
+	Payload        []byte
+	drainedImageID uint64
 }
 
 type payloadLimitFn func(command string) uint32
@@ -152,8 +153,83 @@ func readPayloadWithChecksum(r io.Reader, size uint32, wantChecksum [4]byte) ([]
 	if size == 0 {
 		return readZeroLengthPayload(wantChecksum)
 	}
+	return readAdmittedPayloadTail(r, nil, size, wantChecksum)
+}
 
-	chunks, gotChecksum, err := readPayloadChunks(r, size)
+func readZeroLengthPayload(wantChecksum [4]byte) ([]byte, error) {
+	if wantChecksum != wireChecksum(nil) {
+		return nil, errors.New("invalid envelope checksum")
+	}
+	return make([]byte, 0), nil
+}
+
+// readImageReplyPayload reads one capped IMAGE reply, keeping single-window bodies in their first
+// buffer and draining uncurrent or permanently over-budget larger bodies through fixed scratch
+// (RUBIN_L1_P2P_AUX.md Sections 2 and 7.2).
+func readImageReplyPayload(r io.Reader, size uint32, wantChecksum [4]byte, admitLarge func([]byte, uint32) (bool, uint64)) ([]byte, uint64, error) {
+	if size == 0 {
+		payload, err := readZeroLengthPayload(wantChecksum)
+		return payload, 0, err
+	}
+	first := make([]byte, int(payloadWindowSize(size, 0)))
+	if n, err := io.ReadFull(r, first); err != nil {
+		return nil, 0, payloadReadError(size, 0, n, err)
+	}
+	if size <= streamReadChunkBytes {
+		if wireChecksum(first) != wantChecksum {
+			return nil, 0, errors.New("invalid envelope checksum")
+		}
+		return first, 0, nil
+	}
+	return readLargeImageReplyTail(r, first, size, wantChecksum, admitLarge)
+}
+
+// readLargeImageReplyTail routes an oversized IMAGE reply after its full first window to fixed-scratch
+// draining or incremental chunked retention (RUBIN_L1_P2P_AUX.md Section 2.1).
+func readLargeImageReplyTail(r io.Reader, first []byte, size uint32, wantChecksum [4]byte, admitLarge func([]byte, uint32) (bool, uint64)) ([]byte, uint64, error) {
+	admit, drainedID := false, uint64(0)
+	if admitLarge != nil {
+		admit, drainedID = admitLarge(first, size)
+	}
+	if !admit {
+		if err := drainImageReplyTail(r, first, size, wantChecksum); err != nil {
+			return nil, 0, err
+		}
+		return nil, drainedID, nil
+	}
+	payload, err := readAdmittedPayloadTail(r, first, size, wantChecksum)
+	if err != nil {
+		return nil, 0, err
+	}
+	return payload, 0, nil
+}
+
+// drainImageReplyTail hashes the full first window and consumes remaining original windows through
+// the same scratch slice without retaining chunks (RUBIN_L1_P2P_AUX.md Section 2.1.1).
+func drainImageReplyTail(r io.Reader, scratch []byte, size uint32, wantChecksum [4]byte) error {
+	hasher := sha3.New256()
+	_, _ = hasher.Write(scratch)
+	for received := uint32(streamReadChunkBytes); received < size; {
+		window := payloadWindowSize(size, received)
+		n, err := io.ReadFull(r, scratch[:int(window)])
+		if err != nil {
+			return payloadReadError(size, int(received), n, err)
+		}
+		_, _ = hasher.Write(scratch[:int(window)])
+		received += window
+	}
+	var sumBuf [32]byte
+	sum := hasher.Sum(sumBuf[:0])
+	if [4]byte{sum[0], sum[1], sum[2], sum[3]} != wantChecksum {
+		return errors.New("invalid envelope checksum")
+	}
+	return nil
+}
+
+// readAdmittedPayloadTail streams remaining original windows, checks the envelope checksum, and
+// materializes one contiguous payload slice only after checksum validation.
+func readAdmittedPayloadTail(r io.Reader, first []byte, size uint32, wantChecksum [4]byte) ([]byte, error) {
+	chunks, gotChecksum, err := readPayloadChunksFrom(r, size, first)
 	if err != nil {
 		return nil, err
 	}
@@ -168,11 +244,9 @@ func readPayloadWithChecksum(r io.Reader, size uint32, wantChecksum [4]byte) ([]
 	return payload, nil
 }
 
-func readZeroLengthPayload(wantChecksum [4]byte) ([]byte, error) {
-	if wantChecksum != wireChecksum(nil) {
-		return nil, errors.New("invalid envelope checksum")
-	}
-	return make([]byte, 0), nil
+// payloadWindowSize returns the next original 32 KiB read window length at received.
+func payloadWindowSize(size, received uint32) uint32 {
+	return min(size-received, streamReadChunkBytes)
 }
 
 func readPayloadPrefix(r io.Reader, size uint32, prefixSize uint32) ([]byte, error) {
@@ -190,27 +264,30 @@ func readPayloadPrefix(r io.Reader, size uint32, prefixSize uint32) ([]byte, err
 	return prefix, nil
 }
 
-func readPayloadChunks(r io.Reader, size uint32) ([][]byte, [4]byte, error) {
+// readPayloadChunksFrom reads and SHA3-hashes successive original windows from r, optionally
+// starting after an already-read full first window.
+func readPayloadChunksFrom(r io.Reader, size uint32, first []byte) ([][]byte, [4]byte, error) {
 	hasher := sha3.New256()
 	var chunks [][]byte
-	for received := uint32(0); received < size; {
-		chunkLen := int(size - received)
-		if chunkLen > streamReadChunkBytes {
-			chunkLen = streamReadChunkBytes
-		}
-		chunk := make([]byte, chunkLen)
+	var received uint32
+	if len(first) == streamReadChunkBytes {
+		_, _ = hasher.Write(first)
+		chunks = [][]byte{first}
+		received = streamReadChunkBytes
+	}
+	for received < size {
+		window := payloadWindowSize(size, received)
+		chunk := make([]byte, int(window))
 		n, err := io.ReadFull(r, chunk)
 		if err != nil {
 			return nil, [4]byte{}, payloadReadError(size, int(received), n, err)
 		}
-		if _, err := hasher.Write(chunk); err != nil {
-			return nil, [4]byte{}, err
-		}
+		_, _ = hasher.Write(chunk)
 		chunks = append(chunks, chunk)
-		received += uint32(chunkLen)
+		received += window
 	}
-
-	sum := hasher.Sum(nil)
+	var sumBuf [32]byte
+	sum := hasher.Sum(sumBuf[:0])
 	return chunks, [4]byte{sum[0], sum[1], sum[2], sum[3]}, nil
 }
 
