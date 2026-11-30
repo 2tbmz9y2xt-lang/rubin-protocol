@@ -101,6 +101,15 @@ func tiEnvelopeRejectionRows(t *testing.T) []tiEnvelopeRejectionRow {
 		{"swapped roles 3 4 1 2", tiFirstInstallAuthority(t, func(a *TreeAuthorityV1) {
 			a.Authority.ActiveGenerationID, a.LagGenerationID, a.Authority.Replay.TargetGenerationID, a.TargetLagGenerationID = 3, 4, 1, 2
 		})},
+		{"swapped target lag roles 1 4 3 2", tiFirstInstallAuthority(t, func(a *TreeAuthorityV1) {
+			a.LagGenerationID, a.TargetLagGenerationID = 4, 2
+		})},
+		{"swapped target roles 1 2 4 3", tiFirstInstallAuthority(t, func(a *TreeAuthorityV1) {
+			a.Authority.Replay.TargetGenerationID, a.TargetLagGenerationID = 4, 3
+		})},
+		{"swapped lag and target 1 3 2 4", tiFirstInstallAuthority(t, func(a *TreeAuthorityV1) {
+			a.LagGenerationID, a.Authority.Replay.TargetGenerationID = 3, 2
+		})},
 		{"pruned B 0 U 100", tiFirstInstallAuthority(t, func(a *TreeAuthorityV1) { a.Authority.U = 100 })},
 		{"pruned B 720 U 14400", tiFirstInstallAuthority(t, func(a *TreeAuthorityV1) { a.Authority.B, a.Authority.U = 720, 14400 })},
 		{"archive B 0 U 1", tiFirstInstallAuthority(t, func(a *TreeAuthorityV1) { a.Authority.ActiveProfile, a.Authority.U = StorageProfileArchiveV1, 1 })},
@@ -134,19 +143,28 @@ func tiRecordRejectionRows(t *testing.T, dbID [32]byte) []tiRecordRejectionRow {
 		{"kind 3", 3, mut(func(s *[6]treeImageRecordLaw) { s[3].kind = 3 })},
 		{"kind 5", 3, mut(func(s *[6]treeImageRecordLaw) { s[3].kind = 5 })},
 		{"kind 1 nonzero row 2", 3, mut(func(s *[6]treeImageRecordLaw) { s[3].rows[2].dbi = meta })},
+		{"kind 1 row 2 refDBI", 3, mut(func(s *[6]treeImageRecordLaw) { s[3].rows[2].refDBI = meta })},
+		{"kind 1 row 3 refDBI", 3, mut(func(s *[6]treeImageRecordLaw) { s[3].rows[3].refDBI = meta })},
 		{"kind 1 nonzero row 3 beforePresent", 3, mut(func(s *[6]treeImageRecordLaw) { s[3].rows[3].beforePresent = true })},
 		{"kind 1 nonzero row 3 afterKind", 3, mut(func(s *[6]treeImageRecordLaw) { s[3].rows[3].afterKind = 1 })},
 		{"kind 1 nonzero consulted", 3, mut(func(s *[6]treeImageRecordLaw) { s[3].consulted = treeImageConsultedLaw{dbi: meta, key: []byte{0}} })},
+		{"kind 1 consulted dbi only", 3, mut(func(s *[6]treeImageRecordLaw) { s[3].consulted.dbi = meta })},
 		{"kind 4 nonzero row 0", 0, mut(func(s *[6]treeImageRecordLaw) { s[0].rows[0].afterKind = treeImageAfterLiteral })},
+		{"kind 4 row 0 refDBI", 0, mut(func(s *[6]treeImageRecordLaw) { s[0].rows[0].refDBI = meta })},
+		{"kind 4 row 1 refDBI", 0, mut(func(s *[6]treeImageRecordLaw) { s[0].rows[1].refDBI = meta })},
+		{"kind 4 row 2 refDBI", 0, mut(func(s *[6]treeImageRecordLaw) { s[0].rows[2].refDBI = meta })},
+		{"kind 4 row 3 refDBI", 0, mut(func(s *[6]treeImageRecordLaw) { s[0].rows[3].refDBI = meta })},
 		{"kind 1 empty slice row 2 key", 3, mut(func(s *[6]treeImageRecordLaw) { s[3].rows[2].key = []byte{} })},
 		{"kind 1 empty slice row 2 literal", 3, mut(func(s *[6]treeImageRecordLaw) { s[3].rows[2].literal = []byte{} })},
 		{"kind 1 empty slice row 2 refKey", 3, mut(func(s *[6]treeImageRecordLaw) { s[3].rows[2].refKey = []byte{} })},
 		{"kind 1 empty slice consulted key", 3, mut(func(s *[6]treeImageRecordLaw) { s[3].consulted.key = []byte{} })},
 		{"kind 4 empty slice row 0 key", 0, mut(func(s *[6]treeImageRecordLaw) { s[0].rows[0].key = []byte{} })},
 		{"kind 1 refDBI set", 3, mut(func(s *[6]treeImageRecordLaw) { s[3].rows[0].refDBI = meta })},
+		{"kind 1 row 1 refDBI set", 3, mut(func(s *[6]treeImageRecordLaw) { s[3].rows[1].refDBI = meta })},
 		{"kind 1 refKey set", 3, mut(func(s *[6]treeImageRecordLaw) { s[3].rows[0].refKey = []byte{1} })},
 		{"kind 1 refKey non-nil empty", 3, mut(func(s *[6]treeImageRecordLaw) { s[3].rows[1].refKey = []byte{} })},
 		{"kind 1 beforePresent true", 3, mut(func(s *[6]treeImageRecordLaw) { s[3].rows[0].beforePresent = true })},
+		{"kind 1 row 1 beforePresent true", 3, mut(func(s *[6]treeImageRecordLaw) { s[3].rows[1].beforePresent = true })},
 		{"kind 1 afterAbsent", 3, mut(func(s *[6]treeImageRecordLaw) { s[3].rows[0].afterKind = 1 })},
 		{"kind 1 afterOldValueRef", 3, mut(func(s *[6]treeImageRecordLaw) { s[3].rows[1].afterKind = 3 })},
 		{"kind 1 rank 1 utxo", 3, mut(func(s *[6]treeImageRecordLaw) { s[3].rows[0].dbi = utxo })},

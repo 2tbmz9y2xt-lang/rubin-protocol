@@ -420,6 +420,7 @@ func TestTreeImageAdmissionV1(t *testing.T) {
 	t.Run("stream completeness", tiAdmissionCompleteness)
 	t.Run("record limit and first refusal precedence", tiAdmissionRecordLimit)
 	t.Run("reused mutable record buffers", tiAdmissionBufferAliasing)
+	t.Run("concurrent reader failure recording", tiAdmissionConcurrentReaderFailure)
 }
 
 func tiAdmissionRead(t *testing.T, present bool) {
@@ -914,13 +915,12 @@ func tiAdmissionBufferAliasing(t *testing.T) {
 		keyBuf, replays, gotIdx, meta := make([]byte, 1), 0, -1, TreeSchemaV1DBIs()[0]
 		tiInvalidBatch(t, tiRunFirstInstall(t, s, o, 1, auth, 6, func(_ *Reader, yield func(TreeImageRecordV1) error) error {
 			replays++
-			keyBuf[0] = 0x00
+			keyBuf[0] = 0x01
 			if err := yield(TreeImageRecordV1{Kind: 4, Consulted: ConsultedRow{DBI: meta, Key: keyBuf}}); err != nil {
 				t.Fatalf("yield 0 unexpected error: %v", err)
 			}
-			keyBuf[0] = 0xff
 			keyBuf[0] = 0x00
-			if err := yield(TreeImageRecordV1{Kind: 4, Consulted: ConsultedRow{DBI: meta, Key: keyBuf}}); err != nil {
+			if err := yield(TreeImageRecordV1{Kind: 4, Consulted: ConsultedRow{DBI: meta, Key: []byte{0x01}}}); err != nil {
 				gotIdx = 1
 				return err
 			}
@@ -931,4 +931,77 @@ func tiAdmissionBufferAliasing(t *testing.T) {
 		}
 		tiCheckRepeatViewAndTree(t, s, o)
 	})
+}
+
+func tiAdmissionConcurrentReaderFailure(t *testing.T) {
+	auth := tiFirstInstallAuthority(t, nil)
+	for _, unwind := range []bool{false, true} {
+		name := "return"
+		if unwind {
+			name = "goexit"
+		}
+		t.Run(name, func(t *testing.T) {
+			for range 16 {
+				s, _, dbID := treeNativeStore(t)
+				o := reservationOwner(t, MinReservationLimit)
+				oTree := reservationOwner(t, MinReservationLimit)
+				req, events, _ := trRequestV1(t, 0)
+				req.Primitive.Coverage.DatabaseID = dbID
+				events[0].FrameOffset = uint64(len(req.Primitive.Coverage.CurrentBody))
+				started := make(chan struct{})
+				done := make(chan struct{})
+				var reqErr error
+				req.Primitive.Source = tsSource(func(_ TreePositionV1, _ *Reader, sink *TreeDeltaSinkV1) error {
+					if err := sink.BeginV1(req.Primitive.Coverage.BlockMeta); err != nil {
+						return err
+					}
+					if err := sink.EventV1(events[0]); err != nil {
+						return err
+					}
+					close(started)
+					return nil
+				})
+				var keptReader *Reader
+				out := tiCall(s, o, LaneOperation, 1, func(*Reader) (TreeImagePublicationV1, error) {
+					return TreeImagePublicationV1{Tag: 1, Authority: auth, RecordLimit: 6, Replay: func(r *Reader, _ func(TreeImageRecordV1) error) error {
+						keptReader = r
+						go func() {
+							defer close(done)
+							_ = oTree.WithOperation(TreeOperation, func(treeAcc *OperationAccount) error {
+								_, reqErr = r.DeriveTreeRootV1(treeAcc, req)
+								return nil
+							})
+						}()
+						select {
+						case <-started:
+						case <-done:
+						}
+						if unwind {
+							runtime.Goexit()
+						}
+						return nil
+					}}, nil
+				})
+				<-done
+				treeNativeIntegrity(t, reqErr, operationUpdate, nil)
+				tsExpiredReader(t, keptReader)
+				if unwind {
+					if out.returned || out.recovered != nil {
+						t.Fatalf("unexpected unwind state returned=%v recovered=%v", out.returned, out.recovered)
+					}
+					tiAccountKept(t, out)
+				} else {
+					err := tiReturned(t, out)
+					if s.state == storeOPEN {
+						tiInvalidBatch(t, err)
+					} else if s.state != storeCLOSED || any(s.terminal) != any(err) {
+						t.Fatalf("unexpected state %s err %v terminal %v", s.state, err, s.terminal)
+					}
+				}
+				if reservationLive(o) != 0 || reservationLive(oTree) != 0 {
+					t.Fatalf("live reservation leaked: lane %d tree %d", reservationLive(o), reservationLive(oTree))
+				}
+			}
+		})
+	}
 }

@@ -109,14 +109,16 @@ func (e *treePublicEntryV1) runFirstInstallPassV1(publication TreeImagePublicati
 	defer func() {
 		if !returned {
 			reader.expire().retire()
-			primary := treePrimaryV1(nil, reader.failure, sink.expire())
-			_ = e.store.abortReadLocked(e.old, primary, reader.failure != nil)
+			failure := readerFailureV1(reader)
+			primary := treePrimaryV1(nil, failure, sink.expire())
+			_ = e.store.abortReadLocked(e.old, primary, failure != nil)
 		}
 	}()
 	unwind, providerErr := treeCallV1(func() error { return publication.Replay(reader, sink.yield) })
 	returned = true
 	reader.expire().retire()
-	primary, infrastructure := treePrimaryV1(providerErr, reader.failure, sink.expire()), reader.failure != nil
+	failure := readerFailureV1(reader)
+	primary, infrastructure := treePrimaryV1(providerErr, failure, sink.expire()), failure != nil
 	if unwind.kind != 0 {
 		return unwind, e.store.abortReadLocked(e.old, primary, infrastructure)
 	}
@@ -127,6 +129,13 @@ func (e *treePublicEntryV1) runFirstInstallPassV1(publication TreeImagePublicati
 		return treeUnwindV1{}, e.store.abortReadLocked(e.old, mapTreeImageLawError(err), false)
 	}
 	return treeUnwindV1{}, e.store.abortReadLocked(e.old, updateInvalidBatch(), false)
+}
+
+// readerFailureV1 reads the Reader's recorded failure under its read lock.
+func readerFailureV1(r *Reader) error {
+	r.getMu.Lock()
+	defer r.getMu.Unlock()
+	return r.failure
 }
 
 // treeImageSinkV1 owns synchronized record admission and first-refusal latching for one Replay call.
