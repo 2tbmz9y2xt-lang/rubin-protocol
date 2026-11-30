@@ -2042,15 +2042,20 @@ func trAssertRecordedFailureV1(t *testing.T, s *Store, r *Reader, root [32]byte,
 
 func trCheckPassthroughV1(t *testing.T, r *Reader, p error) {
 	t.Helper()
+	assertPassthrough := func(got error) {
+		t.Helper()
+		if any(got) != any(p) || !r.usable() || r.failure != nil {
+			t.Fatalf("passthrough %v changed result=%v usable=%t failure=%v", p, got, r.usable(), r.failure)
+		}
+	}
+	assertPassthrough(r.treeRootRecordV1(p))
 	ch := make(chan error, 1)
 	r.getMu.Lock()
 	go func() { ch <- r.treeRootRecordV1(p) }()
 	select {
 	case got := <-ch:
 		r.getMu.Unlock()
-		if any(got) != any(p) || !r.usable() || r.failure != nil {
-			t.Fatalf("passthrough %v changed result=%v usable=%t failure=%v", p, got, r.usable(), r.failure)
-		}
+		assertPassthrough(got)
 	case <-time.After(time.Second):
 		r.getMu.Unlock()
 		<-ch

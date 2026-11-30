@@ -524,7 +524,10 @@ func (r *Reader) treeRootReadV1(request TreeRootReadV1, ledger treeLedgerV1) ([3
 	defer rec.releaseV1()
 	unwind, sourceErr := treeCallV1(func() error { return p.Source.TreeDeltaV1(TreeWriterV1, r, &TreeDeltaSinkV1{recorder: rec}) })
 	defer unwind.resumeV1()
-	err := treePrimaryV1(sourceErr, r.recordedFailure(), rec.failureV1())
+	r.getMu.Lock()
+	failure := r.failure
+	r.getMu.Unlock()
+	err := treePrimaryV1(sourceErr, failure, rec.failureV1())
 	if err != nil || unwind.kind != 0 {
 		return [32]byte{}, err
 	}
@@ -544,13 +547,6 @@ func (r *Reader) treeRootReadV1(request TreeRootReadV1, ledger treeLedgerV1) ([3
 	w := treeWalkV1{generation: p.Generation, old: old, leaves: delta.leavesV1(), observation: &observation}
 	root, err := treeRunResultV1(w, p.Endpoint, r.databaseID, ledger, seed)
 	return root, r.treeRootRecordV1(err)
-}
-
-// recordedFailure reads Reader.failure under getMu while the Reader may be live.
-func (r *Reader) recordedFailure() error {
-	r.getMu.Lock()
-	defer r.getMu.Unlock()
-	return r.failure
 }
 
 // treeRecordableV1 reports whether err is a non-InvalidInput engine error.
