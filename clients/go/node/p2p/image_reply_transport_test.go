@@ -292,6 +292,17 @@ func transportWakeOf(f *imageReplyFixture, r *ImageRound) <-chan struct{} {
 	return r.wake
 }
 
+func transportOutcomeState(f *imageReplyFixture, r *ImageRound, anchor ImageAnchor, startKey [36]byte) (bool, int, bool, error) {
+	req := f.lockRequester()
+	defer req.mu.Unlock()
+	stillCurrent := req.current[imageKey{anchor, startKey}] != nil
+	outcomes := r.outcomes[startKey]
+	if len(outcomes) == 1 {
+		return stillCurrent, 1, outcomes[0].ready, outcomes[0].end
+	}
+	return stillCurrent, len(outcomes), false, nil
+}
+
 func transportArmNextDeadline(p imageReplyPeer) <-chan struct{} {
 	ch := make(chan struct{})
 	p.wire.nextDeadline.Store(&ch)
@@ -850,6 +861,10 @@ func TestImageReplyTransportAdmission(t *testing.T) {
 				}
 			}
 		}
+		for _, global := range []bool{false, true} {
+			scope := map[bool]string{false: "PerPeer", true: "Global"}[global]
+			cases = append(cases, permCase{fmt.Sprintf("%d-%s-ScalarProofWorkCeiling", streamReadChunkBytes+1, scope), streamReadChunkBytes + 1, global, "ScalarProofWorkCeiling"})
+		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				f := newImageReplyFixture(t, true, 0)
@@ -860,12 +875,14 @@ func TestImageReplyTransportAdmission(t *testing.T) {
 				if tc.global {
 					target = &l.Global
 				}
-				prelude := tc.axis != "CopyHoldingBytes"
+				prelude := tc.axis != "CopyHoldingBytes" && tc.axis != "ScalarProofWorkCeiling"
 				switch tc.axis {
 				case "CopyHoldingBytes":
 					target.CopyHoldingBytes = uint64(tc.size) - 1
 				case "ScalarProofWork":
 					target.ScalarProofWork = imageRequestBytes + uint64(tc.size) - 1
+				case "ScalarProofWorkCeiling":
+					target.ScalarProofWork = uint64(tc.size) - 1
 				case "Passes":
 					target.Passes = 1
 				case "Copies":
@@ -910,11 +927,15 @@ func TestImageReplyTransportAdmission(t *testing.T) {
 				requireEqual(t, replyLedgers(f, r, 0), before, "ledgers after permanent refusal")
 
 				// Verify smaller later response or non-renewal of exhausted work.
-				if tc.axis == "CopyHoldingBytes" {
+				if tc.axis == "CopyHoldingBytes" || tc.axis == "ScalarProofWorkCeiling" {
 					f.clock.add(10*time.Second + 1)
 					requireReplyNoRange(t, f.requireReceive(r, q, "", errImageExpired))
-					qSmall := f.sendQuery(r, t.Context(), 1, imageReplyQuery(anchor, 1, 1, replyLimit), [32]byte{})
-					f.takeNegativeReply(r, 1, qSmall)
+					smallSrc, smallID, smallStart := 1, uint64(1), byte(1)
+					if tc.axis == "ScalarProofWorkCeiling" {
+						smallSrc, smallID, smallStart = 0, q.RequestID+1, 2
+					}
+					qSmall := f.sendQuery(r, t.Context(), smallSrc, imageReplyQuery(anchor, smallID, smallStart, replyLimit), [32]byte{})
+					f.takeNegativeReply(r, smallSrc, qSmall)
 				} else {
 					// Wait until expired and confirm work cannot renew after releasing backing.
 					f.clock.add(10*time.Second + 1)
@@ -1095,28 +1116,40 @@ func TestImageReplyTransportEndObservation(t *testing.T) {
 				}
 				f.deliver(0, replyChunk, payload)
 				requireEqual(t, replyLedgers(f, r, 0)[0][unitScalarProofWork], before[0][unitScalarProofWork], "no decode charge")
-				req := f.lockRequester()
-				stillCurrent := req.current[imageKey{anchor, q.StartKey}] != nil
-				outcomes := slices.Clone(r.outcomes[q.StartKey])
-				var outcomeReady bool
-				var outcomeEnd error
-				if len(outcomes) == 1 {
-					outcomeReady = outcomes[0].ready
-					outcomeEnd = outcomes[0].end
-				}
-				req.mu.Unlock()
+				stillCurrent, outcomeCount, outcomeReady, outcomeEnd := transportOutcomeState(f, r, anchor, q.StartKey)
 				if errors.Is(tc.wantErr, context.Canceled) && !tc.cancel {
 					require(t, stillCurrent, "pending assignment retired early")
-					requireEqual(t, len(outcomes), 0, "pending outcome count before Receive")
+					requireEqual(t, outcomeCount, 0, "pending outcome count before Receive")
 					f.requireEmpty(r, 1, context.Canceled)
 					return
 				}
 				require(t, !stillCurrent, "terminal assignment remained current")
-				require(t, len(outcomes) == 1 && outcomeReady && errors.Is(outcomeEnd, tc.wantErr), "pre-Receive outcome count=%d ready=%v end=%v, want %v", len(outcomes), outcomeReady, outcomeEnd, tc.wantErr)
+				require(t, outcomeCount == 1 && outcomeReady && errors.Is(outcomeEnd, tc.wantErr), "pre-Receive outcome count=%d ready=%v end=%v, want %v", outcomeCount, outcomeReady, outcomeEnd, tc.wantErr)
 				requireReplyNoRange(t, f.requireReceive(r, q, "", tc.wantErr))
 				f.requireEmpty(r, 1, errImageNoAssignment)
 			})
 		}
+	})
+
+	t.Run("CancelBeatsExpiryInHandler", func(t *testing.T) {
+		f := newImageReplyFixture(t, true, 1)
+		l := imageReplyLimits()
+		l.Global.CopyHoldingBytes = streamReadChunkBytes
+		anchor, q, _, payload := transportSingleEntryFixture(1, 32582, 0x2a)
+		r := f.beginReplyRound(t.Context(), anchor, l, false, 0)
+		ctx := newImageHookCtx()
+		f.sendQuery(r, ctx, 0, q, [32]byte{})
+
+		f.clock.add(10*time.Second + 1)
+		ctx.end(context.Canceled)
+		preCurrent, preCount, _, _ := transportOutcomeState(f, r, anchor, q.StartKey)
+		require(t, preCurrent && preCount == 0, "delayed cancel retired assignment early: current=%v outcomes=%d", preCurrent, preCount)
+
+		f.deliver(0, replyChunk, payload)
+		stillCurrent, outcomeCount, outcomeReady, outcomeEnd := transportOutcomeState(f, r, anchor, q.StartKey)
+		require(t, !stillCurrent && outcomeCount == 1 && outcomeReady && errors.Is(outcomeEnd, context.Canceled), "handler outcome current=%v count=%d ready=%v end=%v", stillCurrent, outcomeCount, outcomeReady, outcomeEnd)
+		requireReplyNoRange(t, f.requireReceive(r, q, "", context.Canceled))
+		f.requireEmpty(r, 1, errImageNoAssignment)
 	})
 
 	t.Run("ExpiryBeforeCancel", func(t *testing.T) {
@@ -1250,6 +1283,50 @@ func TestImageReplyTransportEndObservation(t *testing.T) {
 		releaseWaitB()
 		requireJoined(t, "peer B Receive after own event", doneB)
 		requireEqual(t, errB, context.Canceled, "peer B own cancel outcome")
+	})
+
+	t.Run("ExactInstanceSameSession", func(t *testing.T) {
+		f := newImageReplyFixture(t, true, 1)
+		lB := imageReplyLimits()
+		lB.AttemptLifetime = 5 * time.Second
+		lB.Global.CopyHoldingBytes = streamReadChunkBytes
+		lA := imageReplyLimits()
+		lA.Global.CopyHoldingBytes = streamReadChunkBytes
+
+		anchorB, qB, _, _ := transportSingleEntryFixture(1, 32582, 0x2b)
+		qB.StartKey[0] = 2
+		rB := f.beginReplyRound(t.Context(), anchorB, lB, false, 0)
+		ctxB := newImageHookCtx()
+		f.sendQuery(rB, ctxB, 0, qB, [32]byte{})
+
+		anchorA, qA, _, payloadA := transportSingleEntryFixture(2, 32582, 0x2c)
+		rA := f.beginReplyRound(t.Context(), anchorA, lA, false, 0)
+		f.sendQuery(rA, t.Context(), 0, qA, [32]byte{})
+
+		holdB, releaseWaitB := newReplyHold(t, 0)
+		doneB := make(chan struct{})
+		var errB error
+		go func() {
+			defer close(doneB)
+			_, errB = rB.Receive(imageWaitBarrier{Context: context.Background(), entered: holdB.entered, release: holdB.released}, qB.StartKey)
+		}()
+		requireChannelClosed(t, holdB.entered, "parked same-session qB Receive")
+		wakeB := transportWakeOf(f, rB)
+
+		f.clock.add(5*time.Second + 1)
+		nextRead := transportArmNextDeadline(f.workers[0])
+		f.sendFrame(0, replyChunk, payloadA, false)
+		f.sendFrame(0, "ping", nil, false)
+		requireChannelClosed(t, nextRead, "same-session qA handler finished")
+
+		require(t, !isClosed(wakeB), "qA frame woke parked same-session qB")
+		stillCurrent, outcomeCount, _, _ := transportOutcomeState(f, rB, anchorB, qB.StartKey)
+		require(t, stillCurrent && outcomeCount == 0, "qA frame retired same-session qB: current=%v outcomes=%d", stillCurrent, outcomeCount)
+
+		ctxB.endAndRun(context.Canceled)
+		releaseWaitB()
+		requireJoined(t, "same-session qB Receive after own cancel", doneB)
+		requireEqual(t, errB, context.Canceled, "same-session qB cancel outcome")
 	})
 
 	for _, goexit := range []bool{false, true} {
