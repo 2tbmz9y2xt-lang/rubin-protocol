@@ -113,6 +113,7 @@ func TestInitial148CompleteBlockTariffCensus(t *testing.T) {
 		{"connect work", unsafe.Sizeof(blockInputViewConnectWork{}), 192},
 		{"connect result", unsafe.Sizeof(connectBlockInputViewResult{}), 64},
 		{"spent source", unsafe.Sizeof(blockSpentInputSource{}), 80},
+		{"required key", unsafe.Sizeof(mdbx.TreeOutpointV1{}), 36},
 		{"queue", unsafe.Sizeof(SigCheckQueue{}), 64},
 		{"view state", unsafe.Sizeof(blockInputViewState{}), 40},
 	}
@@ -120,6 +121,13 @@ func TestInitial148CompleteBlockTariffCensus(t *testing.T) {
 		logicalMDBXAssert(t, row.got == row.want, "census %s size=%d want=%d", row.name, row.got, row.want)
 	}
 	logicalMDBXAssert(t, unsafe.Sizeof(step12DARecord{}) == 56, "DA record size")
+}
+
+func TestCandidateRootRetainedLayout(t *testing.T) {
+	fixed := 3*unsafe.Sizeof(CandidateRootInput{}) + 2*unsafe.Sizeof(mdbx.CandidateRootParentV1{}) +
+		2*unsafe.Sizeof(mdbx.CandidateRootBodyV1{}) + unsafe.Sizeof(initial148RequiredScopeV1{}) +
+		4*unsafe.Sizeof(initial148RootReadOutcomeV1{}) + 1024
+	logicalMDBXAssert(t, fixed <= 4096, "retained candidate control layout %d > 4096", fixed)
 }
 
 // TestInitial148CompleteBlockTariffMetadata lists every simultaneous current-
@@ -188,6 +196,7 @@ func TestInitial148CompleteBlockBodyTariffLiteral(t *testing.T) {
 		{30000000, 7227, 293314725},
 		{68000157, 7227, 161789093},
 		{1000, 36, 23611693},
+		{1000, 15, 23628589},
 		{1000, 0, 23599917},
 		{42133, 0, 155525269},
 		{14000, 7227, 65254253},
@@ -352,30 +361,36 @@ func TestInitial148CompleteBlockMinimumWitness(t *testing.T) {
 			} {
 				t.Run(extra.name, func(t *testing.T) {
 					registry := NewSuiteRegistryFromParams([]SuiteParams{base.params, extra.params})
-					got, ok := initial148MinimumWitnessV1(registry)
+					got, ok := initial148MinimumWitnessV1(registry, false)
 					logicalMDBXAssert(t, ok && got == base.want, "minimum %+v extra=%+v: %d/%v", base.params, extra.params, got, ok)
 				})
 			}
 		})
 	}
+	shortParams := canonicalDefaultRuntimeSuiteParams()
+	shortParams.SuiteID, shortParams.VerifyCost = 0x02, 8
+	shortRegistry := NewSuiteRegistryFromParams([]SuiteParams{canonicalDefaultRuntimeSuiteParams(), shortParams})
 	for _, row := range []struct {
 		name     string
 		registry *SuiteRegistry
 		want     uint64
 	}{
 		{"eligible/default", DefaultSuiteRegistry(), 7227},
-		{"eligible/test", icbRegistryV1(), 36},
+		{"eligible/test", icbRegistryV1(), 15},
+		{"eligible/short", shortRegistry, 2598},
 		{"eligible/zero", NewSuiteRegistryFromParams([]SuiteParams{{SuiteID: 3}}), 4},
 		{"eligible/mixedZero", NewSuiteRegistryFromParams([]SuiteParams{{SuiteID: 1, PubkeyLen: 2592, SigLen: 4627}, {SuiteID: 3}}), 4},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			got, ok := initial148MinimumWitnessV1(row.registry)
+			got, ok := initial148MinimumWitnessV1(row.registry, true)
 			logicalMDBXAssert(t, ok && got == row.want, "eligible minimum=%d/%v want=%d", got, ok, row.want)
 		})
 	}
 	maximum := int(^uint(0) >> 1)
-	_, ok := initial148MinimumWitnessV1(NewSuiteRegistryFromParams([]SuiteParams{{SuiteID: 3, PubkeyLen: maximum, SigLen: maximum}}))
+	_, ok := initial148MinimumWitnessV1(NewSuiteRegistryFromParams([]SuiteParams{{SuiteID: SUITE_ID_ML_DSA_87, PubkeyLen: maximum, SigLen: maximum}}), true)
 	logicalMDBXAssert(t, !ok, "witness sum overflow admitted")
+	nonGenesis, ok := initial148MinimumWitnessV1(NewSuiteRegistryFromParams([]SuiteParams{{SuiteID: 3, PubkeyLen: maximum, SigLen: maximum}}), true)
+	logicalMDBXAssert(t, ok && nonGenesis == uint64(maximum)+12, "non-genesis witness width %d/%v", nonGenesis, ok)
 }
 
 func TestInitial148CompleteBlockMinimumWitnessIneligible(t *testing.T) {
@@ -389,7 +404,7 @@ func TestInitial148CompleteBlockMinimumWitnessIneligible(t *testing.T) {
 		{"bothnegative", []SuiteParams{{SuiteID: 3, PubkeyLen: -1, SigLen: -1}}},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			got, ok := initial148MinimumWitnessV1(NewSuiteRegistryFromParams(row.params))
+			got, ok := initial148MinimumWitnessV1(NewSuiteRegistryFromParams(row.params), false)
 			logicalMDBXAssert(t, ok && got == 0, "ineligible %+v minimum=%d/%v", row.params, got, ok)
 			w, funded := initial148CompleteBodyTariffV1(42133, got)
 			logicalMDBXAssert(t, funded && w == 155525269, "ineligible queue charge=%d/%v", w, funded)
@@ -2474,7 +2489,7 @@ func TestInitial148CompleteBlockTariffOverflow(t *testing.T) {
 		{"above-int64", 1 << 49, false, 0, nil},
 		{"largest-admitted", largest, true, fixed + 16_384*largest, nil},
 		{"one-above-largest", largest + 1, false, 0, nil},
-		{"minimum-witness-overflow", 0, false, 0, NewSuiteRegistryFromParams([]SuiteParams{{SuiteID: SUITE_ID_ML_DSA_87, PubkeyLen: int(^uint(0) >> 1), SigLen: int(^uint(0) >> 1)}})},
+		{"minimum-witness-overflow", 0, false, 0, NewSuiteRegistryFromParams([]SuiteParams{{SuiteID: 3, PubkeyLen: int(^uint(0) >> 1), SigLen: int(^uint(0) >> 1)}})},
 	}
 	w := btNew(t)
 	for _, c := range cases {

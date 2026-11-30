@@ -132,7 +132,8 @@ func TestP2PKSuiteErrorOrder(t *testing.T) {
 	registry := NewSuiteRegistryFromParams([]SuiteParams{canonicalDefaultRuntimeSuiteParams(), params})
 	for _, name := range []string{
 		"suite_mismatch", "key_binding", "sighash_type", "length_0", "length_1",
-		"length_32", "length_34", "membership", "pubkey_length", "signature_length", "matching_suite",
+		"length_32", "length_34", "membership", "pubkey_length", "signature_length",
+		"signature_oversized", "signature_empty", "matching_suite",
 	} {
 		t.Run(name, func(t *testing.T) {
 			rp := rotation
@@ -145,6 +146,10 @@ func TestP2PKSuiteErrorOrder(t *testing.T) {
 				w.Pubkey = w.Pubkey[:2591]
 			case "signature_length":
 				w.Signature = w.Signature[1:]
+			case "signature_oversized":
+				w.Signature = append(w.Signature, 0)
+			case "signature_empty":
+				w.Signature = nil
 			}
 			entry := p2pkEntryForPub(t, 0x01, w.Pubkey)
 			code, message := ErrorCode("TX_ERR_SIG_ALG_INVALID"), "CORE_P2PK covenant_data suite_id mismatch"
@@ -165,8 +170,12 @@ func TestP2PKSuiteErrorOrder(t *testing.T) {
 			case "membership":
 				rp = DefaultRotationProvider{}
 				code, message = "TX_ERR_SIG_ALG_INVALID", "CORE_P2PK suite not in native spend set"
-			case "pubkey_length", "signature_length":
+			case "pubkey_length", "signature_oversized", "signature_empty":
 				code, message = "TX_ERR_SIG_NONCANONICAL", "non-canonical witness item lengths"
+			case "signature_length":
+				// The parse-permitted short non-genesis signature reaches the
+				// covenant-suite comparison before key binding or sighash.
+				code, message = "TX_ERR_SIG_ALG_INVALID", "CORE_P2PK covenant_data suite_id mismatch"
 			}
 			env := testSpendSigEnv{tx: tx, inputIndex: inputIndex, inputValue: inputValue, chainID: chainID, blockHeight: 1, rotation: rp, registry: registry}
 			for _, route := range []struct {
@@ -188,6 +197,60 @@ func TestP2PKSuiteErrorOrder(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+// A short signature is parse-permitted for registered native suites other than
+// the genesis suite, so P2PK S4 selects the sighash or verification result
+// instead of repeating the exact maximum-width refusal.
+func TestP2PKShortRegisteredSignatureOrder(t *testing.T) {
+	kp := mustMLDSA87Keypair(t)
+	pub := kp.PubkeyBytes()
+	params := canonicalDefaultRuntimeSuiteParams()
+	params.SuiteID, params.VerifyCost = 0x02, 8
+	registry := NewSuiteRegistryFromParams([]SuiteParams{canonicalDefaultRuntimeSuiteParams(), params})
+	rotation := RotationProvider(&mockRotationProvider{h2: 1})
+	tx, inputIndex, inputValue, chainID := testSighashContextTx()
+	for _, row := range []struct {
+		name      string
+		code      ErrorCode
+		message   string
+		signature []byte
+		queued    int
+	}{
+		{"sighash_type", "TX_ERR_SIGHASH_TYPE_INVALID", "invalid sighash_type", []byte{0x04}, 0},
+		{"verification", "TX_ERR_SIG_INVALID", "CORE_P2PK signature invalid", []byte{SIGHASH_ALL}, 1},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			w := WitnessItem{SuiteID: 0x02, Pubkey: pub, Signature: append([]byte(nil), row.signature...)}
+			entry := p2pkEntryForPub(t, 0x02, pub)
+			env := testSpendSigEnv{tx: tx, inputIndex: inputIndex, inputValue: inputValue, chainID: chainID, blockHeight: 1, rotation: rotation, registry: registry}
+			assertTxErrCodeMsg(t, validateP2PKSpendAtHeight(testP2PKSpendCheck(entry, w, env)), row.code, row.message)
+			t.Run("queued", func(t *testing.T) {
+				assertQueuedP2PKError(t, entry, w, env, row.queued, row.code, row.message)
+			})
+		})
+	}
+}
+
+func assertQueuedP2PKError(t *testing.T, entry UtxoEntry, witness WitnessItem, env testSpendSigEnv, queued int, code ErrorCode, message string) {
+	t.Helper()
+	queue := NewSigCheckQueue(1).WithRegistry(env.registry)
+	err := validateP2PKSpendQ(entry, witness, env.tx, env.inputIndex, env.inputValue, env.chainID, env.blockHeight, nil, queue, env.rotation, env.registry)
+	if queued == 0 {
+		assertTxErrCodeMsg(t, err, code, message)
+	} else if err != nil {
+		t.Fatalf("queued S4 returned %v, want deferred verification", err)
+	}
+	if queue.Len() != queued {
+		t.Fatalf("queued tasks %d, want %d", queue.Len(), queued)
+	}
+	if queued == 0 {
+		return
+	}
+	assertTxErrCodeMsg(t, queue.Flush(), code, message)
+	if queue.Len() != 0 {
+		t.Fatalf("flush retained %d signature checks", queue.Len())
 	}
 }
 

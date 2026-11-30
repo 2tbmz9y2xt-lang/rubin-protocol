@@ -173,12 +173,9 @@ func validateInputViewPlacementTx(tx *Tx, ordinal uint64) error {
 		if !isCoinbaseTx(tx) {
 			return txerr(BLOCK_ERR_COINBASE_INVALID, "first tx must be canonical coinbase")
 		}
-		if len(tx.Outputs) == 0 {
-			return txerr(BLOCK_ERR_COINBASE_INVALID, "coinbase must have at least one output")
-		}
 		return nil
 	}
-	if isCoinbaseTx(tx) && len(tx.Outputs) > 0 {
+	if isCoinbaseTx(tx) {
 		return txerr(BLOCK_ERR_COINBASE_INVALID, "coinbase-like tx is only allowed at index 0")
 	}
 	return nil

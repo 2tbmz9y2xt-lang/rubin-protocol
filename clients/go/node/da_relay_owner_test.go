@@ -391,7 +391,7 @@ func requireDAAdmissionStructure(t *testing.T) {
 		for _, spec := range []struct {
 			name, dir         string
 			goFiles, cgoFiles int
-		}{{"node", ".", 76, 0}, {"consensus", "../consensus", 91, 3}} {
+		}{{"node", ".", 76, 0}, {"consensus", "../consensus", 92, 3}} {
 			pkg, err := context.ImportDir(spec.dir, 0)
 			if err != nil {
 				t.Fatal(err)
@@ -458,7 +458,7 @@ func requireDAAdmissionStructure(t *testing.T) {
 		}
 		got, where, edges, allowed, callCounts, scopeReferences, relayCalls, relayReferences := map[string]int{}, map[string]string{}, map[string]map[string]bool{}, map[string]bool{}, map[string]map[string]int{}, map[string]map[string]int{}, map[string]int{}, map[string]int{}
 		add := func(row string, pos token.Pos) { got[row]++; where[row] = fset.Position(pos).String() }
-		targets := map[string]bool{"ParseTx": true, "parseDAAdmission": true, "parseDAAdmissionCandidate": true, "parseRelayMetadataTx": true, "parseRetainedDAMember": true, "renderDARelayAdmissionCandidate": true, "admitDANonReplay": true, "AdmitDA": true, "Lookup" + "RetainedTx": true, "ReadCompactDA": true}
+		targets := map[string]bool{"ParseTx": true, "parseTxWithRegistry": true, "parseDAAdmission": true, "parseDAAdmissionCandidate": true, "parseRelayMetadataTx": true, "parseRetainedDAMember": true, "renderDARelayAdmissionCandidate": true, "admitDANonReplay": true, "AdmitDA": true, "Lookup" + "RetainedTx": true, "ReadCompactDA": true}
 		admitTargets := map[string]bool{"AdmitDA": true, "NewPeerDAProvenance": true, "LocalDAProvenance": true, "DetachedReorgDAProvenance": true, "classifyDAReplay": true, "observeDAAdmission": true, "admitDANonExact": true, "admitDANonReplay": true, "BeginDAAdmission": true, "AdmissionContext": true, "claimForToken": true, "claimForTokenLocked": true, "validateEntryClaim": true, "validateEntryClaimLocked": true, "checkNoClaimsLocked": true, "byToken": true, "byOutpoint": true, "Reserve": true, "reserveDAAdmissionLocked": true, "Finalize": true, "Release": true, "validateDAAdmissionVictimsLocked": true, "validateDAAdmissionVictimShape": true, "prepareDAAdmissionVictims": true, "dropClaimLocked": true, "BeginCommit": true, "Commit": true, "Abort": true, "sets": true, "locators": true, "orphanBytesByPeerQuotaKey": true, "orphanBytesByDAID": true, "nextReceivedTime": true, "records": true}
 		observeRanges := 0
 		for key, file := range files {
@@ -606,6 +606,14 @@ func requireDAAdmissionStructure(t *testing.T) {
 				want[row]++
 			}
 		}
+		const replacedParserCall = "edge-call|consensus/block_basic.go:parseBlockTx|ParseTx"
+		if want[replacedParserCall] != 1 {
+			t.Fatalf("expected one baseline parser call %q, got %d", replacedParserCall, want[replacedParserCall])
+		}
+		delete(want, replacedParserCall)
+		want["edge-call|consensus/block_basic.go:parseBlockTxWithRegistry|parseTxWithRegistry"] = 1
+		want["edge-call|consensus/tx_parse.go:ParseTx|parseTxWithRegistry"] = 1
+		want["edge-decl|consensus/tx_parse.go:parseTxWithRegistry|parseTxWithRegistry"] = 1
 		adjustDAPreparedCommitRows(t, want, functions, string(legacyRows))
 		want["read|node/da_relay_owner.go:file|uint8"]++     // Public disposition and observation add two declarations while the private alias is removed.
 		want["read|node/da_relay_owner.go:file|string"] += 2 // Observation adds two quota-key fields; provenance retains its two fields.

@@ -82,13 +82,20 @@ func ValidateInitial148BlockBodyCommitments(raw []byte) error {
 // header Target is supplied to the actual Initial148PowCheck; expectedTarget is
 // only the retarget comparison. Every non-nil error returns the zero summary.
 func ValidateInitial148BlockSteps1To12(raw []byte, parentHash [32]byte, expectedTarget [32]byte, height uint64, parentTimestamps []uint64) (BlockBasicSummary, error) {
+	return validateInitial148BlockSteps1To12(raw, parentHash, expectedTarget, height, parentTimestamps, nil)
+}
+
+// validateInitial148BlockSteps1To12 is the same Section 25 steps 1-12 sequence
+// with the supplied explicit suite registry; a nil registry keeps the
+// registry-free default behavior.
+func validateInitial148BlockSteps1To12(raw []byte, parentHash [32]byte, expectedTarget [32]byte, height uint64, parentTimestamps []uint64, registry *SuiteRegistry) (BlockBasicSummary, error) {
 	if len(raw) > initial148BlockMaxBytes {
 		return BlockBasicSummary{}, ErrInitial148BlockCapacity
 	}
 	if !blockStepsContextValid(expectedTarget, height, parentTimestamps) {
 		return BlockBasicSummary{}, ErrBlockSteps1To12Context
 	}
-	p, err := initial148FirstPass(raw)
+	p, err := initial148FirstPass(raw, registry)
 	if err != nil {
 		return BlockBasicSummary{}, err
 	}
@@ -133,12 +140,12 @@ func initial148Frame(raw []byte) (Initial148Header, []byte, int, uint64, error) 
 // initial148FirstPass projects the fixed148 header into the common BlockHeader
 // for the unchanged after-frame pass loop; the full header remains the PoW and
 // hash preimage.
-func initial148FirstPass(raw []byte) (blockStepsPass, error) {
+func initial148FirstPass(raw []byte, registry *SuiteRegistry) (blockStepsPass, error) {
 	header, _, off, count, err := initial148Frame(raw)
 	if err != nil {
 		return blockStepsPass{}, err
 	}
-	return blockStepsTransactions(raw, header.blockHeader(), off, count)
+	return blockStepsTransactions(raw, header.blockHeader(), off, count, registry)
 }
 
 // blockHeader copies the common step fields by value. UtxoRoot has no step
@@ -161,6 +168,10 @@ func initial148StepsHeader(raw []byte, p *blockStepsPass, parentHash, expectedTa
 	if err := Initial148PowCheck(raw[:Initial148HeaderBytes], p.header.Target); err != nil {
 		return err
 	}
+	return initial148StepsHeaderSuffix(p, parentHash, expectedTarget, parentTimestamps)
+}
+
+func initial148StepsHeaderSuffix(p *blockStepsPass, parentHash, expectedTarget [32]byte, parentTimestamps []uint64) error {
 	if p.header.Target != expectedTarget {
 		return txerr(BLOCK_ERR_TARGET_INVALID, "target mismatch")
 	}
@@ -171,4 +182,18 @@ func initial148StepsHeader(raw []byte, p *blockStepsPass, parentHash, expectedTa
 		return err
 	}
 	return blockStepsTimestamp(p.header.Timestamp, parentTimestamps)
+}
+
+func validateCandidateBlockSteps(raw []byte, parentHash, expectedTarget [32]byte, parentTimestamps []uint64, registry *SuiteRegistry) error {
+	p, err := initial148FirstPass(raw, registry)
+	if err != nil {
+		return err
+	}
+	if err := initial148StepsHeaderSuffix(&p, parentHash, expectedTarget, parentTimestamps); err != nil {
+		return err
+	}
+	if err := blockStepsResources(&p); err != nil {
+		return err
+	}
+	return blockStepsDA(raw, &p)
 }

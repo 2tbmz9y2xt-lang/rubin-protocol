@@ -1,0 +1,24 @@
+{
+  "contract_version": 1,
+  "fixture_kind": "registered_validation_v1",
+  "registered_suite": {"suite": 2, "pubkey_len": 2592, "sig_len": 4627, "verify_cost": 8, "algorithm": "ML-DSA-87"},
+  "cases": [
+    {"id": "parse.registry_pubkey_short", "op": "parse", "suite": 2, "pubkey_len": 2591, "sig_len": 4628, "registry": "full", "err": "TX_ERR_SIG_NONCANONICAL", "message": "non-canonical registered witness item lengths"},
+    {"id": "parse.registry_pubkey_long", "op": "parse", "suite": 2, "pubkey_len": 2593, "sig_len": 4628, "registry": "full", "err": "TX_ERR_SIG_NONCANONICAL", "message": "non-canonical registered witness item lengths"},
+    {"id": "parse.registry_signature_long", "op": "parse", "suite": 2, "pubkey_len": 2592, "sig_len": 4629, "registry": "full", "err": "TX_ERR_SIG_NONCANONICAL", "message": "non-canonical registered witness item lengths"},
+    {"id": "parse.registry_signature_min", "op": "parse", "suite": 2, "pubkey_len": 2592, "sig_len": 1, "registry": "full"},
+    {"id": "parse.registry_signature_max", "op": "parse", "suite": 2, "pubkey_len": 2592, "sig_len": 4628, "registry": "full"},
+    {"id": "parse.registry_signature_empty", "op": "parse", "suite": 2, "pubkey_len": 2592, "sig_len": 0, "registry": "full", "err": "TX_ERR_PARSE", "message": "missing sighash_type byte"},
+    {"id": "parse.nil_registry_tolerant", "op": "parse", "suite": 2, "pubkey_len": 2591, "sig_len": 4628, "registry": "nil"},
+    {"id": "parse.unknown_suite_tolerant", "op": "parse", "suite": 3, "pubkey_len": 1, "sig_len": 2, "registry": "full"},
+    {"id": "parse.genesis_short_signature", "op": "parse", "suite": 1, "pubkey_len": 2592, "sig_len": 1, "registry": "full", "err": "TX_ERR_SIG_NONCANONICAL", "message": "non-canonical ML-DSA witness item lengths"},
+    {"id": "p2pk.direct.sighash_type", "op": "p2pk_direct", "suite": 2, "pubkey_len": 2592, "signature": "04", "err": "TX_ERR_SIGHASH_TYPE_INVALID", "message": "invalid sighash_type"},
+    {"id": "p2pk.direct.signature", "op": "p2pk_direct", "suite": 2, "pubkey_len": 2592, "signature": "01", "err": "TX_ERR_SIG_INVALID", "message": "CORE_P2PK signature invalid"},
+    {"id": "p2pk.queued.sighash_type", "op": "p2pk_queued", "suite": 2, "pubkey_len": 2592, "signature": "04", "queued": 0, "err": "TX_ERR_SIGHASH_TYPE_INVALID", "message": "invalid sighash_type"},
+    {"id": "p2pk.queued.signature", "op": "p2pk_queued", "suite": 2, "pubkey_len": 2592, "signature": "01", "queued": 1, "err": "TX_ERR_SIG_INVALID", "message": "CORE_P2PK signature invalid"},
+    {"id": "coinbase.first.zero_output", "op": "coinbase", "ordinal": 0, "nonce": 0, "outputs": 0, "err": "BLOCK_ERR_COINBASE_INVALID", "message": "first tx must be canonical coinbase"},
+    {"id": "coinbase.suffix.zero_output_nonce", "op": "coinbase", "ordinal": 1, "nonce": 0, "outputs": 0, "err": "TX_ERR_TX_NONCE_INVALID", "message": "tx_nonce must be >= 1 for non-coinbase"},
+    {"id": "coinbase.suffix.zero_output_prevout", "op": "coinbase", "ordinal": 1, "nonce": 1, "outputs": 0, "err": "TX_ERR_PARSE", "message": "coinbase prevout encoding forbidden in non-coinbase"},
+    {"id": "coinbase.suffix.genuine", "op": "coinbase", "ordinal": 1, "nonce": 0, "outputs": 1, "err": "BLOCK_ERR_COINBASE_INVALID", "message": "coinbase-like tx is only allowed at index 0"}
+  ]
+}

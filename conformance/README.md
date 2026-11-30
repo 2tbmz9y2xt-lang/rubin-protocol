@@ -51,6 +51,20 @@ The artifact claims no skipped-history validity, physical fit, formal proof,
 availability, activation or chain launch. Its manual JSON has no generator.
 The existing matrix generator inventories it without interpreting its law.
 
+`fixtures/protocol/registered_validation_v1.json` is a manual 17-case fixture for
+registered witness parse canonicality, CORE_P2PK S4 direct/queued short-signature
+selection and coinbase first/suffix zero-output placement, including nil-registry,
+unknown-suite and 0x01 short-signature controls. It is executed only by
+`clients/go/consensus/registered_validation_conformance_test.go`:
+
+```bash
+scripts/dev-env.sh -- go -C clients/go test ./consensus -run 'TestRegisteredValidationConformance' -count=1 -v
+```
+
+The shared Python CLI runner does not forward a suite registry to `parse_tx` and the
+Rust client is frozen, so the artifact is outside `run_cv_bundle.py`, carries Go-only
+coverage and asserts no Rust parity; its manual JSON has no generator and `tools/gen_conformance_matrix.py` only inventories it.
+
 Bounded producer checks (all through the sanctioned environment):
 
 ```bash

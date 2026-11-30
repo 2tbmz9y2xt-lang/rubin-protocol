@@ -193,28 +193,44 @@ func initial148CompleteTargetContextV1(input initial148CompleteBlockInputV1) boo
 	return input.ExpectedTarget != ([32]byte{}) && bytes.Compare(input.ExpectedTarget[:], POW_LIMIT[:]) <= 0
 }
 
-// initial148CompleteTariffV1 reserves the RUB-1907 W' census: Raw, distinct
-// genesis backing, frozen configuration and the larger connect/cap phase.
 func initial148CompleteTariffV1(input initial148CompleteBlockInputV1) (uint64, bool) {
-	m, ok := initial148MinimumWitnessV1(input.Registry)
+	total, ok := initial148ValidationTariffV1(input.Raw, input.Registry, input.CapRegistry, input.Rotation, input.ParentTimestamps, false)
 	if !ok {
 		return 0, false
 	}
-	total, ok := initial148CompleteBodyTariffV1(uint64(len(input.Raw)), m)
+	total, carry := bits.Add64(total, initial148DistinctGenesisBytesV1(input.Raw, input.PublishedGenesis), 0)
+	return total, carry == 0 && total <= math.MaxInt64
+}
+
+func initial148ValidationTariffV1(raw []byte, suites *SuiteRegistry, caps *validatedLogicalStateCapRegistry, rotation RotationProvider, times []uint64, shortSignatures bool) (uint64, bool) {
+	m, ok := initial148MinimumWitnessV1(suites, shortSignatures)
 	if !ok {
 		return 0, false
 	}
-	r, a := initial148RegistryCountsV1(input.Registry)
+	total, ok := initial148CompleteBodyTariffV1(uint64(len(raw)), m)
+	if !ok {
+		return 0, false
+	}
+	r, a, ok := initial148RegistryCountsV1(suites)
+	if !ok {
+		return 0, false
+	}
 	terms := [...][2]uint64{
-		{16384, initial148DescriptorCountV1(input.Rotation)},
-		{128, uint64(len(input.CapRegistry.rows))},
+		{16384, initial148DescriptorCountV1(rotation)},
+		{128, uint64(len(caps.rows))},
 		{1024, r},
 		{2, a},
-		{8, uint64(len(input.ParentTimestamps))},
-		{1, initial148DistinctGenesisBytesV1(input.Raw, input.PublishedGenesis)},
+		{8, uint64(len(times))},
 	}
 	total, ok = initial148TariffSumV1(total, terms[:])
 	return total, ok && total <= math.MaxInt64
+}
+
+func initial148BaseLimitV1(n uint64) uint64 {
+	if n <= 149 {
+		return 0
+	}
+	return min(17_000_000, n-149, (68_000_157-n)/3)
 }
 
 // initial148TariffSumV1 checks every product and sum before it enters W'.
@@ -250,7 +266,7 @@ func initial148BodyPhasesV1(n, m uint64) (uint64, uint64, uint64, bool) {
 	var b, w, s uint64
 	if n > 149 {
 		w = n - 149
-		b = min(17_000_000, w, (68_000_157-n)/3)
+		b = initial148BaseLimitV1(n)
 	}
 	if m != 0 {
 		s = w / m
@@ -265,41 +281,49 @@ func initial148BodyPhasesV1(n, m uint64) (uint64, uint64, uint64, bool) {
 // current-transaction metadata after required/root/queue work has completed.
 // Admission has already bounded n, so every operation here fits uint64.
 func initial148RetainedTariffV1(n uint64) uint64 {
-	var b uint64
-	if n > 149 {
-		b = min(17_000_000, n-149, (68_000_157-n)/3)
-	}
+	b := initial148BaseLimitV1(n)
 	return 16_777_216 + n + 6*b
 }
 
-// initial148MinimumWitnessV1 counts the suite byte, both CompactSizes and
-// SigLen+1. Negative lengths admit no task; zero means no eligible suite.
-func initial148MinimumWitnessV1(registry *SuiteRegistry) (uint64, bool) {
+// initial148MinimumWitnessV1 counts the minimum registered witness width: suite
+// byte, both CompactSizes and the signature bytes. Short mode allows a one-byte
+// signature outside suite 0x01. Zero means no eligible suite.
+func initial148MinimumWitnessV1(registry *SuiteRegistry, shortSignatures bool) (uint64, bool) {
 	var minimum uint64
 	for _, params := range registry.suites {
 		if params.PubkeyLen < 0 || params.SigLen < 0 {
 			continue
 		}
-		// Nonnegative int lengths are at most MaxInt64; widen before +1.
-		pub, sig := uint64(params.PubkeyLen), uint64(params.SigLen)+1
+		sig := uint64(1)
+		if !shortSignatures || params.SuiteID == SUITE_ID_ML_DSA_87 {
+			// Nonnegative int lengths are at most MaxInt64; widen before +1.
+			sig = uint64(params.SigLen) + 1
+		}
+		pub := uint64(params.PubkeyLen)
 		terms := [...][2]uint64{{1, pub}, {1, sig}, {1, compactSizeLen(pub)}, {1, compactSizeLen(sig)}}
 		size, ok := initial148TariffSumV1(1, terms[:])
 		if !ok {
 			return 0, false
 		}
-		if minimum == 0 || size < minimum {
+		if minimum == 0 {
 			minimum = size
+		} else {
+			minimum = min(minimum, size)
 		}
 	}
 	return minimum, true
 }
 
-func initial148RegistryCountsV1(registry *SuiteRegistry) (uint64, uint64) {
+func initial148RegistryCountsV1(registry *SuiteRegistry) (uint64, uint64, bool) {
 	var names uint64
 	for _, params := range registry.suites {
-		names += uint64(len(params.AlgName))
+		sum, carry := bits.Add64(names, uint64(len(params.AlgName)), 0)
+		if carry != 0 {
+			return 0, 0, false
+		}
+		names = sum
 	}
-	return uint64(len(registry.suites)), names
+	return uint64(len(registry.suites)), names, true
 }
 
 func initial148DescriptorCountV1(rotation RotationProvider) uint64 {
@@ -401,7 +425,7 @@ func initial148CompleteStepsV1(input initial148CompleteBlockInputV1) (BlockBasic
 	if input.Height == 0 {
 		summary, err = initial148GenesisStepsV1(input.Raw, input.ExpectedTarget)
 	} else {
-		summary, err = ValidateInitial148BlockSteps1To12(input.Raw, input.ParentHash, input.ExpectedTarget, input.Height, input.ParentTimestamps)
+		summary, err = validateInitial148BlockSteps1To12(input.Raw, input.ParentHash, input.ExpectedTarget, input.Height, input.ParentTimestamps, input.Registry)
 	}
 	if err != nil {
 		return BlockBasicSummary{}, Initial148Header{}, err
@@ -411,7 +435,7 @@ func initial148CompleteStepsV1(input initial148CompleteBlockInputV1) (BlockBasic
 }
 
 func initial148GenesisStepsV1(raw []byte, expectedTarget [32]byte) (BlockBasicSummary, error) {
-	p, err := initial148FirstPass(raw)
+	p, err := initial148FirstPass(raw, nil)
 	if err != nil {
 		return BlockBasicSummary{}, err
 	}
@@ -445,9 +469,13 @@ func initial148GenesisHeaderV1(raw []byte, p *blockStepsPass, expectedTarget [32
 // BlockMeta. A pending overflow is not exposed here: finish returns it before
 // cap or D, and the prepared source is then never delivered.
 func initial148PendingGeneratedV1(input initial148CompleteBlockInputV1) Uint128 {
-	next, err := checkedAdvanceAlreadyGenerated(input.Height, input.AlreadyGenerated, input.AlreadyGenerated.Big())
+	return initial148ExpectedGeneratedV1(input.Height, input.AlreadyGenerated)
+}
+
+func initial148ExpectedGeneratedV1(height uint64, already Uint128) Uint128 {
+	next, err := checkedAdvanceAlreadyGenerated(height, already, already.Big())
 	if err != nil {
-		return input.AlreadyGenerated
+		return already
 	}
 	return next
 }
@@ -537,21 +565,15 @@ func (f *initial148CompleteBlockFrameV1) candidateV1(view logicalStateView, deri
 
 func (f *initial148CompleteBlockFrameV1) connectV1(view logicalStateView) (*connectBlockInputViewResult, error) {
 	in := f.input
-	header, _, off, count, err := initial148Frame(in.Raw)
-	if err != nil {
-		return nil, err
-	}
-	if err := validateInputViewPlacement(in.Raw, off, count); err != nil {
-		return nil, err
-	}
-	blockMTP, err := inMemoryConnectBlockMTP(in.Height, in.ParentTimestamps, header.Timestamp)
-	if err != nil {
-		return nil, err
-	}
-	work := newBlockInputViewConnectWork(connectBlockBasicInMemorySuiteContext{
+	context := connectBlockBasicInMemorySuiteContext{
 		BlockBytes: in.Raw, BlockHeight: in.Height, PrevTimestamps: in.ParentTimestamps,
 		ChainID: in.ChainID, Rotation: in.Rotation, Registry: in.Registry,
-	}, view, off, count, blockMTP)
+	}
+	frame, err := initial148ConnectFrameV1(context)
+	if err != nil {
+		return nil, err
+	}
+	work := frame.workV1(context, view)
 	if !f.parallel {
 		return work.connect(in.AlreadyGenerated)
 	}
@@ -570,7 +592,7 @@ func (f *initial148CompleteBlockFrameV1) connectV1(view logicalStateView) (*conn
 
 // withInitial148QueueV1 funds queue growth beyond the prepaid connect and cap costs.
 func withInitial148QueueV1(account *mdbx.OperationAccount, n uint64, workers int, registry *SuiteRegistry, use func(*SigCheckQueue) error) error {
-	m, ok := initial148MinimumWitnessV1(registry)
+	m, ok := initial148MinimumWitnessV1(registry, false)
 	connect, capWork, funded, phasesOK := initial148BodyPhasesV1(n, m)
 	if !ok || !phasesOK {
 		return localLogicalStateFailure("complete initial148 reservation exceeds integer domain")
@@ -596,10 +618,36 @@ func withInitial148QueueV1(account *mdbx.OperationAccount, n uint64, workers int
 	})
 }
 
+type initial148ConnectFrame struct {
+	off             int
+	count, blockMTP uint64
+}
+
+// initial148ConnectFrameV1 checks placement before preparing the spend context.
+func initial148ConnectFrameV1(in connectBlockBasicInMemorySuiteContext) (initial148ConnectFrame, error) {
+	header, _, off, count, err := initial148Frame(in.BlockBytes)
+	if err != nil {
+		return initial148ConnectFrame{}, err
+	}
+	if err := validateInputViewPlacement(in.BlockBytes, off, count); err != nil {
+		return initial148ConnectFrame{}, err
+	}
+	blockMTP, err := inMemoryConnectBlockMTP(in.BlockHeight, in.PrevTimestamps, header.Timestamp)
+	return initial148ConnectFrame{off: off, count: count, blockMTP: blockMTP}, err
+}
+
+func (f initial148ConnectFrame) workV1(in connectBlockBasicInMemorySuiteContext, view logicalStateView) *blockInputViewConnectWork {
+	return newBlockInputViewConnectWork(in, view, f.off, f.count, f.blockMTP)
+}
+
 // capV1 derives the exact totals in both activation states and applies cap then
 // growth; the plan is consumed here and never escapes.
 func (f *initial148CompleteBlockFrameV1) capV1(view logicalStateView, transition *connectBlockInputViewResult) error {
-	_, err := evaluateLogicalStateCap(nil, *f.input.CapRegistry, f.input.ChainID, f.input.Height, view, replayStepTouched(transition), struct{}{})
+	return initial148CheckCapV1(f.input.CapRegistry, f.input.ChainID, f.input.Height, view, transition)
+}
+
+func initial148CheckCapV1(registry *validatedLogicalStateCapRegistry, chainID [32]byte, height uint64, view logicalStateView, transition *connectBlockInputViewResult) error {
+	_, err := evaluateLogicalStateCap(nil, *registry, chainID, height, view, replayStepTouched(transition), struct{}{})
 	return err
 }
 

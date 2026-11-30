@@ -918,11 +918,7 @@ func TestConnectBlockInputViewExactPlacementTerms(t *testing.T) {
 			}
 			assertInputViewTxError(t, validateInputViewPlacementTx(tx, 2), "BLOCK_ERR_COINBASE_INVALID", "coinbase-like tx is only allowed at index 0")
 			tc.change(tx)
-			message := "first tx must be canonical coinbase"
-			if tc.name == "output_count_zero" {
-				message = "coinbase must have at least one output"
-			}
-			assertInputViewTxError(t, validateInputViewPlacementTx(tx, 0), "BLOCK_ERR_COINBASE_INVALID", message)
+			assertInputViewTxError(t, validateInputViewPlacementTx(tx, 0), "BLOCK_ERR_COINBASE_INVALID", "first tx must be canonical coinbase")
 			for _, ordinal := range []uint64{1, 2, 3} {
 				if err := validateInputViewPlacementTx(tx, ordinal); err != nil {
 					t.Fatalf("exact non-match falsely rejected at %d: %v", ordinal, err)
@@ -975,27 +971,37 @@ func TestConnectBlockInputViewPlacementBeforeApplication(t *testing.T) {
 }
 
 func TestConnectBlockInputViewZeroOutputSuffix(t *testing.T) {
-	later, _, _, _, err := ParseTx(coinbaseWithWitnessCommitmentAndP2PKValueAtHeight(t, 1, 1))
-	if err != nil {
-		t.Fatal(err)
+	for _, row := range []struct {
+		name, code, message string
+		nonce               uint64
+	}{
+		{"nonce_zero", "TX_ERR_TX_NONCE_INVALID", "tx_nonce must be >= 1 for non-coinbase", 0},
+		{"coinbase_prevout", "TX_ERR_PARSE", "coinbase prevout encoding forbidden in non-coinbase", 1},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			later, _, _, _, err := ParseTx(coinbaseWithWitnessCommitmentAndP2PKValueAtHeight(t, 1, 1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			later.TxNonce = row.nonce
+			later.Outputs = nil
+			input := inputViewBlock(t, 1, 1, later)
+			_, off, count, err := storedCommitmentFrame(input.BlockBytes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := validateInputViewPlacement(input.BlockBytes, off, count); err != nil {
+				t.Fatalf("zero-output suffix must pass exact placement: %v", err)
+			}
+			view := inputViewNew(nil)
+			_, err = inputViewConnect(t, input, view, Uint128{})
+			assertInputViewTxError(t, err, row.code, row.message)
+			assertInputViewReads(t, view)
+			state := &InMemoryChainState{Utxos: make(map[Outpoint]UtxoEntry)}
+			_, err = ConnectBlockBasicInMemoryAtHeight(input.BlockBytes, input.ExpectedPrevHash, input.ExpectedTarget, 1, input.PrevTimestamps, state, [32]byte{})
+			assertInputViewTxError(t, err, row.code, row.message)
+		})
 	}
-	later.Outputs = nil
-	input := inputViewBlock(t, 1, 1, later)
-	_, off, count, err := storedCommitmentFrame(input.BlockBytes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := validateInputViewPlacement(input.BlockBytes, off, count); err != nil {
-		t.Fatalf("zero-output suffix must pass exact placement: %v", err)
-	}
-	view := inputViewNew(nil)
-	_, err = inputViewConnect(t, input, view, Uint128{})
-	assertInputViewTxError(t, err, "BLOCK_ERR_COINBASE_INVALID", "coinbase-like tx is only allowed at index 0")
-	assertInputViewReads(t, view)
-	// This is inherited application classification, not normative non-match conformance.
-	state := &InMemoryChainState{Utxos: make(map[Outpoint]UtxoEntry)}
-	_, err = ConnectBlockBasicInMemoryAtHeight(input.BlockBytes, input.ExpectedPrevHash, input.ExpectedTarget, 1, input.PrevTimestamps, state, [32]byte{})
-	assertInputViewTxError(t, err, "BLOCK_ERR_COINBASE_INVALID", "coinbase-like tx is only allowed at index 0")
 }
 
 func TestConnectBlockInputViewQualificationRefusals(t *testing.T) {

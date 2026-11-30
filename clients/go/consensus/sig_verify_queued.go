@@ -84,7 +84,11 @@ func validateP2PKSpendQ(
 		return txerrWithCause(TX_ERR_SIG_ALG_INVALID, "CORE_P2PK suite not registered", TxErrorCauseNativeSuiteRegistryEntryUnavailable)
 	}
 
-	if len(w.Pubkey) != params.PubkeyLen || len(w.Signature) != params.SigLen+1 {
+	// Registered shape bounds still apply to direct callers. The genesis suite
+	// keeps its exact maximum width here, while a parse-permitted short
+	// non-genesis signature reaches covenant, key, sighash and verification.
+	if !registryWitnessLengths(params, len(w.Pubkey), len(w.Signature)) ||
+		(w.SuiteID == SUITE_ID_ML_DSA_87 && len(w.Signature) != params.SigLen+1) {
 		return txerr(TX_ERR_SIG_NONCANONICAL, "non-canonical witness item lengths")
 	}
 	if len(entry.CovenantData) != MAX_P2PK_COVENANT_DATA {
