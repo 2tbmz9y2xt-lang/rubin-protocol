@@ -1014,7 +1014,9 @@ func tiAdmissionConcurrentReaderFailure(t *testing.T) {
 					}}, nil
 				})
 				<-done
-				if engine, direct := directTestEngineError(reqErr); direct && engine.Class == EngineInvalidInput {
+				engine, direct := directTestEngineError(reqErr)
+				expiredReq := direct && engine.Class == EngineInvalidInput
+				if expiredReq {
 					treeNativeError(t, reqErr, operationGet, EngineInvalidInput, codeEINVAL, "Reader is not active", nil)
 				} else {
 					treeNativeIntegrity(t, reqErr, operationUpdate, nil)
@@ -1025,12 +1027,18 @@ func tiAdmissionConcurrentReaderFailure(t *testing.T) {
 						t.Fatalf("unexpected unwind state returned=%v recovered=%v", out.returned, out.recovered)
 					}
 					tiAccountKept(t, out)
+					if expiredReq {
+						tiRequireOpen(t, s)
+					} else if s.state != storeCLOSED || any(s.terminal) != any(reqErr) {
+						t.Fatalf("unexpected unwind state %s terminal %v, want CLOSED %v", s.state, s.terminal, reqErr)
+					}
 				} else {
 					err := tiReturned(t, out)
-					if s.state == storeOPEN {
+					if expiredReq {
+						tiRequireOpen(t, s)
 						tiInvalidBatch(t, err)
-					} else if s.state != storeCLOSED || any(s.terminal) != any(err) {
-						t.Fatalf("unexpected state %s err %v terminal %v", s.state, err, s.terminal)
+					} else if s.state != storeCLOSED || any(s.terminal) != any(err) || any(err) != any(reqErr) {
+						t.Fatalf("unexpected state %s err %v terminal %v, want CLOSED %v", s.state, err, s.terminal, reqErr)
 					}
 				}
 				if reservationLive(o) != 0 || reservationLive(oTree) != 0 {

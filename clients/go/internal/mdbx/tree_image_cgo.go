@@ -54,6 +54,17 @@ type TreeImageRecordV1 struct {
 // for a closed Store with none; StateMismatch/update/-30779 "typed tree operation requires tree store" for a format other than 3; an ORIGINAL
 // OLD begin error for update, consuming the Store; then TreeImagePublicationV1 applies. Consuming closes the Store, or blocks it on a busy
 // close, and returns its new terminal: the error joined before any close and lock-release errors, or as Cause of the busy close error.
+//
+// First-install Replay admission (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8 and Section 6.4.1.3, empty active / N=S=0 target) requires
+// Tag 1, absent meta key 0x02, and a decoded TreeAuthorityV1 with roles (ActiveGenerationID, LagGenerationID, Replay.TargetGenerationID,
+// TargetLagGenerationID, NextGenerationID) = (1, 2, 3, 4, 5), B = U = 0, Replay != nil, ExcludedInvalidBranch == nil, SourceKind
+// TreeSourceImageV1, and Progress.Kind TreeProgressPartialV1. Up to RecordLimit yielded records (excess returns Capacity/update/-30417),
+// each TreeImageRecordV1 has strictly increasing lead (DBI.Rank, Key) in the TreeSchemaV1DBIs()[0] meta DBI and Kind 1 or 4: Kind 4 has
+// Go-zero Rows[0..3] and Consulted.Key in {0x00, 0x01, 0x03}; Kind 1 has Go-zero Rows[2..3] and Consulted, meta-DBI Rows[0] (CURRENT) and
+// Rows[1] (LAG) with BeforePresent == false, AfterKind == AfterLiteral, zero RefDBI, RefKey == nil, valid ValidateTreeRow, and equal
+// Literal bytes matching (0x10||1, 0x10||2) or (0x10||3, 0x10||4) with 16 zero counter bytes or (0x11||1, 0x11||2) with DecodeRootBindingV1
+// holding this Store's DatabaseID, Endpoint.Kind TreeEndpointPreGenesisV1, and Assurance.Kind TreeAssuranceFullHistoryV1. Clean Replay
+// exit requires all six records (0x00, 0x01, 0x03, 0x10||1/2, 0x10||3/4, 0x11||1/2) and still returns prewrite "invalid Update Batch" with no native writes.
 func (s *Store) UpdateImageV1(account *OperationAccount, planner func(*Reader) (TreeImagePublicationV1, error)) (CommitTruth, UpdateStage, int, error) {
 	return s.treeEntryGateV1(account, planner == nil, "nil UpdateImageV1 callback", func() (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
 		lane := account.shared.ceiling == LaneMaxBytes

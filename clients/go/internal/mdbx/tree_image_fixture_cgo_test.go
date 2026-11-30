@@ -78,7 +78,7 @@ func TestTreeImageLifecycleV1(t *testing.T) {
 		}
 	}
 	t.Run("first-install classification probe", tiFirstInstallProbe)
-	for _, outcome := range []string{"pass", "bound", "record", "error", "typed-nil", "wrapped", "panic", "panic-nil", "goexit"} {
+	for _, outcome := range []string{"pass", "bound", "record", "error", "typed-nil", "wrapped", "panic", "panic-nil", "goexit", "record-panic", "record-goexit"} {
 		for _, mode := range []uint32{0, 9, 10} {
 			t.Run(fmt.Sprintf("first-install Replay outcome %s %s", outcome, tiAbortName(mode, false)), func(t *testing.T) {
 				for _, hold := range []uint64{1, 0} {
@@ -96,7 +96,7 @@ func TestTreeImageLifecycleV1(t *testing.T) {
 			})
 		}
 	}
-	for _, mode := range []string{"ignored", "other"} {
+	for _, mode := range []string{"ignored", "other", "panic", "goexit"} {
 		t.Run("first-install Replay Reader failure with yield refusal "+mode, func(t *testing.T) {
 			tiReplayRecordedCase(t, tiReplayRecordedSources()[0], mode, true, 1)
 		})
@@ -849,6 +849,7 @@ func tiReplayLifecycleCase(t *testing.T, outcome string, mode uint32, hold uint6
 	value, marker := new(int), errors.New("replay error")
 	var nilValue any
 	var application error = marker
+	var yieldErr error
 	if outcome == "wrapped" {
 		application = fmt.Errorf("replay context: %w", marker)
 	} else if outcome == "typed-nil" {
@@ -867,6 +868,14 @@ func tiReplayLifecycleCase(t *testing.T, outcome string, mode uint32, hold uint6
 			bad := stream[0]
 			bad.Kind = 0
 			return yield(bad)
+		case "record-panic", "record-goexit":
+			bad := stream[0]
+			bad.Kind = 0
+			yieldErr = yield(bad)
+			if outcome == "record-panic" {
+				panic(value)
+			}
+			runtime.Goexit()
 		case "panic":
 			panic(value)
 		case "panic-nil":
@@ -876,7 +885,7 @@ func tiReplayLifecycleCase(t *testing.T, outcome string, mode uint32, hold uint6
 		}
 		return application
 	})
-	result := tiReplayEnd(t, s, outcome, mode, out, value, application)
+	result := tiReplayEnd(t, s, outcome, mode, out, value, application, yieldErr)
 	tsExpiredReader(t, keptReader)
 	tiCheckYieldExpired(t, s, o, keptYield, stream[0])
 	if s.state == storeOPEN {
@@ -890,17 +899,27 @@ func tiReplayLifecycleCase(t *testing.T, outcome string, mode uint32, hold uint6
 	}
 }
 
-func tiReplayEnd(t *testing.T, s *Store, outcome string, mode uint32, out tiOutcome, value *int, application error) error {
+func tiReplayEnd(t *testing.T, s *Store, outcome string, mode uint32, out tiOutcome, value *int, application, yieldErr error) error {
 	t.Helper()
-	if outcome == "panic" || outcome == "panic-nil" || outcome == "goexit" {
-		if out.returned || (outcome == "panic" && out.recovered != value) || (outcome == "goexit" && out.recovered != nil) {
+	switch outcome {
+	case "panic", "panic-nil", "goexit", "record-panic", "record-goexit":
+		panicked := outcome == "panic" || outcome == "record-panic"
+		exited := outcome == "goexit" || outcome == "record-goexit"
+		if out.returned || (panicked && out.recovered != value) || (exited && out.recovered != nil) {
 			t.Fatalf("unwind returned=%v recovered=%v", out.returned, out.recovered)
 		}
 		if panicNil, ok := out.recovered.(*runtime.PanicNilError); outcome == "panic-nil" && (!ok || panicNil == nil) {
 			t.Fatalf("nil panic resumed as %T %v", out.recovered, out.recovered)
 		}
 		tiAccountKept(t, out)
-		tiDisposition(t, s, mode, false, s.terminal, false)
+		hasRefusal := outcome == "record-panic" || outcome == "record-goexit"
+		if hasRefusal {
+			tiInvalidBatch(t, yieldErr)
+		}
+		primary := tiDisposition(t, s, mode, false, s.terminal, hasRefusal)
+		if hasRefusal && mode != 0 && any(primary) != any(yieldErr) {
+			t.Fatalf("latched refusal primary %v, want %v", primary, yieldErr)
+		}
 		return s.terminal
 	}
 	result := tiReturned(t, out)
@@ -964,29 +983,28 @@ func tiReplayRecordedCase(t *testing.T, source tiReplayRecordedSource, mode stri
 	if withYield {
 		tiInvalidBatch(t, yieldErr)
 	}
-	terminal := tiCheckReplayRecordedResult(t, mode, withYield, out, value, f, application, yieldErr)
+	terminal := tiCheckReplayRecordedResult(t, s, mode, withYield, out, value, f, application, yieldErr)
 	tiDisposition(t, s, 0, true, terminal, true)
 	tsExpiredReader(t, keptReader)
 	tiCheckYieldExpired(t, s, o, keptYield, stream[0])
 	tiTerminal(t, s, o, hold, 1, terminal)
 }
 
-func tiCheckReplayRecordedResult(t *testing.T, mode string, withYield bool, out tiOutcome, value *int, f, application, yieldErr error) error {
+func tiCheckReplayRecordedResult(t *testing.T, s *Store, mode string, withYield bool, out tiOutcome, value *int, f, application, yieldErr error) error {
 	t.Helper()
+	var got error
+	var want []error
 	if mode == "panic" || mode == "goexit" {
 		if out.returned || (mode == "panic") != (out.recovered == any(value)) || (mode == "goexit") != (out.recovered == nil) {
 			t.Fatalf("unwind %v returned %v", out.recovered, out.returned)
 		}
 		tiAccountKept(t, out)
-		if withYield {
-			return joinErrors(f, yieldErr)
+		got = s.terminal
+	} else {
+		got = tiReturned(t, out)
+		if mode == "wrapped" || mode == "other" {
+			want = append(want, application)
 		}
-		return f
-	}
-	got := tiReturned(t, out)
-	var want []error
-	if mode == "wrapped" || mode == "other" {
-		want = append(want, application)
 	}
 	want = append(want, f)
 	if withYield {
