@@ -834,7 +834,8 @@ func tiAdmissionRecordLimit(t *testing.T) {
 	badRec := stream[0]
 	badRec.Kind = 0
 
-	runLimit := func(limit uint64, recs []TreeImageRecordV1, failIdx int, retMode string, wantBound bool) {
+	runLimit := func(t *testing.T, limit uint64, recs []TreeImageRecordV1, failIdx int, retMode string, wantBound bool) {
+		t.Helper()
 		replays := 0
 		var firstYieldErr, providerErr error
 		var mismatch string
@@ -882,15 +883,17 @@ func tiAdmissionRecordLimit(t *testing.T) {
 		}
 		tiCheckRepeatViewAndTree(t, s, o)
 	}
-	t.Run("limit 5 stops sixth record", func(t *testing.T) { runLimit(5, stream, 5, "exact", true) })
+	t.Run("limit 5 stops sixth record", func(t *testing.T) { runLimit(t, 5, stream, 5, "exact", true) })
 	t.Run("limit 6 precedes malformed seventh record", func(t *testing.T) {
-		runLimit(6, append(append([]TreeImageRecordV1(nil), stream...), badRec), 6, "exact", true)
+		runLimit(t, 6, append(append([]TreeImageRecordV1(nil), stream...), badRec), 6, "exact", true)
 	})
 	for _, mode := range []string{"nil", "exact", "wrapped", "other"} {
 		t.Run("ignored bound refusal "+mode, func(t *testing.T) {
-			runLimit(5, append(append([]TreeImageRecordV1(nil), stream...), badRec), 5, mode, true)
+			runLimit(t, 5, append(append([]TreeImageRecordV1(nil), stream...), badRec), 5, mode, true)
 		})
-		t.Run("ignored invalid refusal "+mode, func(t *testing.T) { runLimit(6, append([]TreeImageRecordV1{badRec}, stream...), 0, mode, false) })
+		t.Run("ignored invalid refusal "+mode, func(t *testing.T) {
+			runLimit(t, 6, append([]TreeImageRecordV1{badRec}, stream...), 0, mode, false)
+		})
 	}
 }
 
