@@ -20,6 +20,9 @@ HEADING = "## 1. Sec"
 # outside the checkers (hashlib.sha3_256 over the hand-written section).
 A3_DIGEST = "abc0a32b93ce28eb4da267819ca233796bbe6c09d5f379acd09fa47aa4478620"
 A3_SECTION = "## 1. Sec\n\nRULE A\n\n```bash\n# comment\n```\n\nRULE B\n"
+LINES_DIGEST = "4eeac3efc09809487d12f88d10a0e16ac56c91f0259398b190ca5393edfceafc"
+PIN_PY_DIGEST = "d3bbca83c961f540039d7be4c44bccbfe8c82449753cfe2a06633353873e6750"
+PIN_MJS_DIGEST = "28fa3c26dc310b800fad5d4beda447d02418891f0cd001b059c71d6ef2126cba"
 NEXT = "\n## 2. Next\n\nafter\n"
 INTRO = "## 1. Sec\n\nintro\n\n"
 TAIL = "\n\nRULE B\n" + NEXT
@@ -35,8 +38,8 @@ CORPUS = {
         "a521b03e2e4fb2d6098e47fb8978dbe78302c4d24107abcf5badad214c202442",
     ),
     "A4c_closer_trailing_space_tab": (
-        "```\n# comment\n``` \t",
-        "10704c4c3c0d4b8ae15ae2437d7fd65cfee20be9a28102ebc73288d06cb5c58b",
+        "```\n# comment\n```  \t",
+        "7430fdb3f1e7939154bdb219a0a12d38f2f6bb1d01ea165f07ed6a94ef851a2b",
     ),
     "A4d_backticks_with_text_not_closer": (
         "```\n```not closer\n# comment\n```",
@@ -61,6 +64,22 @@ CORPUS = {
     "H7_lf_only_line_split": (
         "plain\u2028# x and\x0c# x end\n~~~ info\u2028x\n# comment\n~~~",
         "6edd506531ea10c5acf424b8a1ab5f48c9e70d2bfaf7f039a42c85e97669d814",
+    ),
+    "B1a_four_space_closer_not_closer": (
+        "```\n    ```\n# comment\n```x\n```",
+        "13ffb197720c3acea1d6df8a0897cf3b1f5609088bf51977472bb822da17a391",
+    ),
+    "B1b_two_char_runs_not_openers": (
+        "``\n~~\n# comment\n~~\n``",
+        "0a8a755b4a94fce3634165ce5be695358122bb55f182126a3e6b1e330a746dc5",
+    ),
+    "B1c_tab_indent_not_opener": (
+        "\t```\n# comment\n```x\n```",
+        "9424ef74e13cc3c34f3223fbe8926996bad9aa82f3d7eb6fa47053366612c7d5",
+    ),
+    "B1d_closer_tail_vt_not_closer": (
+        "```\n```\x0b\n# comment\n```x\n```",
+        "0c8c28788752666f6f046d693f60c92e38820cb5979c0037e00d2298e0354a1d",
     ),
 }
 
@@ -188,6 +207,18 @@ class CheckSectionHashesTest(unittest.TestCase):
         for name, (body, digest) in CORPUS.items():
             with self.subTest(name):
                 self._assert_outcome("# Doc\n\n" + INTRO + body + TAIL, digest, "ok")
+
+    def test_unchanged_line_handling(self) -> None:
+        # CRLF, heading trailing whitespace, other Unicode separators, final bare `##` without LF.
+        src = "# Doc\r\n\r\n## 1. Sec \t\r\n\r\nintro\x0b# x\x1c# x\x1d# x\x1e# x\x85# x\u2029# x\r\n##"
+        self._assert_outcome(src, LINES_DIGEST, "ok")
+
+    def test_excluded_heading_differences_are_kept(self) -> None:
+        # Contract-excluded, per checker: Python ends at a bare `##` and needs column 0; .mjs trims.
+        # Not an H4 parity input: the two checkers are expected to differ here.
+        src = "# Doc\n\n ## 1. Sec\n\nfake\n##\nmore\n\n## 1. Sec\n\nintro\n##\nafter\n"
+        for name, digest in (("py", PIN_PY_DIGEST), ("mjs", PIN_MJS_DIGEST)):
+            self.assertEqual(self._run_both(src, digest)[name][0], 0, name)
 
 
 if __name__ == "__main__":
