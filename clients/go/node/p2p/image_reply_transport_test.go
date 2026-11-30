@@ -371,7 +371,7 @@ func TestImageReplyTransportStorage(t *testing.T) {
 				}
 				p := transportNewPeer(t, true, conn)
 				if kind != "nil-session" {
-					round, inst, _ := transportRegisterQuery(t, p, imageReplyLimits(), replyEmptyAnchor, 1, replyLimit)
+					_, inst, _ := transportRegisterQuery(t, p, imageReplyLimits(), replyEmptyAnchor, 1, replyLimit)
 					switch kind {
 					case "unknown-id":
 						binary.LittleEndian.PutUint64(payload[:8], 99)
@@ -383,7 +383,6 @@ func TestImageReplyTransportStorage(t *testing.T) {
 						req.completeImageEndLocked(inst, context.Canceled)
 						req.mu.Unlock()
 					}
-					_ = round
 				}
 				frame, _, err := p.readPostHandshakeFrame(context.Background(), nil)
 				must(t, err, fmt.Sprintf("drain size=%d kind=%s", size, kind))
@@ -403,7 +402,7 @@ func TestImageReplyTransportStorage(t *testing.T) {
 				steps:        []transportReadStep{{data: hdr}, {data: payload}},
 				payloadStart: wireHeaderSize,
 				records:      make([]transportReadRecord, 0, 128),
-				deadlines:    make([]time.Time, 0, 128),
+				deadlines:    make([]time.Time, 0, 256),
 			}
 			p := transportNewPeer(t, true, conn)
 			ctx := context.Background()
@@ -448,7 +447,7 @@ func TestImageReplyTransportStorage(t *testing.T) {
 				steps:        []transportReadStep{{data: hdr}, {data: payload}},
 				payloadStart: wireHeaderSize,
 				records:      make([]transportReadRecord, 0, 128),
-				deadlines:    make([]time.Time, 0, 128),
+				deadlines:    make([]time.Time, 0, 256),
 				recordBufs:   true,
 			}
 			p := transportNewPeer(t, true, conn)
@@ -508,6 +507,27 @@ func TestImageReplyTransportStorage(t *testing.T) {
 }
 
 func TestImageReplyTransportCorrelation(t *testing.T) {
+	t.Run("PrefixGuards", func(t *testing.T) {
+		p := transportNewPeer(t, true, nil)
+		idOne := binary.LittleEndian.AppendUint64(nil, 1)
+		for _, tc := range []struct {
+			name   string
+			peer   *peer
+			prefix []byte
+		}{
+			{"NilPeer", nil, idOne},
+			{"NilService", &peer{}, idOne},
+			{"NilRequester", &peer{service: &Service{}}, idOne},
+			{"ShortPrefix", p, idOne[:7]},
+			{"ZeroID", p, make([]byte, 8)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				admit, drainedID := tc.peer.decideLargeImageReply(tc.prefix, streamReadChunkBytes+1)
+				require(t, !admit && drainedID == 0, "got admit=%v id=%d, want false/0", admit, drainedID)
+			})
+		}
+	})
+
 	t.Run("LateLarge", func(t *testing.T) {
 		anchor, q, entry, payload := transportSingleEntryFixture(1, 32582, 0x4b)
 		requireEqual(t, len(payload), streamReadChunkBytes+1, "32769 single-entry payload bytes")
@@ -642,7 +662,7 @@ func TestImageReplyTransportCorrelation(t *testing.T) {
 		f := newImageReplyFixture(t, true, 0)
 		recA, idxA := transportAttachPipeRecorder(t, f, "192.0.2.90:18100")
 		f.startReplyPeer("192.0.2.91:18100", startImagePipeWorker)
-		anchor, qA, entryA, payloadA := transportSingleEntryFixture(1, 32582, 0x31)
+		anchor, _, entryA, payloadA := transportSingleEntryFixture(1, 32582, 0x31)
 		qB := imageReplyQuery(anchor, 1, 2, replyLimit)
 		r := f.beginReplyRound(t.Context(), anchor, imageReplyLimits(), false, idxA, 1)
 		f.sendQuery(r, t.Context(), 1, qB, [32]byte{})
@@ -658,10 +678,13 @@ func TestImageReplyTransportCorrelation(t *testing.T) {
 		requireReplyRange(t, gotB, consensus.UTXOImageRange{Entries: []consensus.UTXOImageEntry{entryA}, Terminal: true}, false)
 
 		// Equal numeric IDs on both sessions keep independent starts and payloads.
-		qA = f.sendQuery(r, t.Context(), idxA, qA, [32]byte{})
+		qA0 := f.sendQuery(r, t.Context(), idxA, imageReplyQuery(anchor, 1, 3, replyLimit), [32]byte{})
+		f.takeNegativeReply(r, idxA, qA0)
+		qA2 := f.sendQuery(r, t.Context(), idxA, imageReplyQuery(anchor, 2, 1, replyLimit), [32]byte{})
 		qB2 := f.sendQuery(r, t.Context(), 1, imageReplyQuery(anchor, 2, 3, replyLimit), [32]byte{})
-		f.deliver(idxA, replyChunk, payloadA)
-		gotA := f.requireReceive(r, qA, "", nil)
+		requireEqual(t, qA2.RequestID, qB2.RequestID, "simultaneous equal numeric ID across sessions")
+		f.deliver(idxA, replyChunk, replyChunkBytes(qA2, []imageReplyLeaf{leafB}, nil, nil, nil))
+		gotA := f.requireReceive(r, qA2, "", nil)
 		requireReplyRange(t, gotA, consensus.UTXOImageRange{Entries: []consensus.UTXOImageEntry{entryA}, Terminal: true}, false)
 		f.requireEmpty(r, 3, context.Canceled)
 		f.deliver(1, replyChunk, replyChunkBytes(qB2, []imageReplyLeaf{leafB}, nil, nil, nil))
@@ -1345,8 +1368,12 @@ func TestImageReplyTransportWireResults(t *testing.T) {
 
 	t.Run("Integrity", func(t *testing.T) {
 		for _, admit := range []bool{false, true} {
+			firstIdx := 0
+			if admit {
+				firstIdx = 8
+			}
 			for _, size := range []int{streamReadChunkBytes + 1, imageChunkPayloadCap} {
-				for _, corruptAt := range []int{-1, 0, size - 1} {
+				for _, corruptAt := range []int{-1, firstIdx, size - 1} {
 					name := fmt.Sprintf("admit=%v-size=%d-valid", admit, size)
 					if corruptAt >= 0 {
 						name = fmt.Sprintf("admit=%v-size=%d-idx=%d", admit, size, corruptAt)
@@ -1359,7 +1386,7 @@ func TestImageReplyTransportWireResults(t *testing.T) {
 						if corruptAt >= 0 {
 							payload[corruptAt] ^= 0xff
 						}
-						conn := &transportProbeConn{steps: []transportReadStep{{data: hdr}, {data: payload}}}
+						conn := &transportProbeConn{steps: []transportReadStep{{data: hdr}, {data: payload}}, payloadStart: wireHeaderSize, recordBufs: true}
 						p := transportNewPeer(t, true, conn)
 						if admit {
 							transportRegisterQuery(t, p, imageReplyLimits(), replyEmptyAnchor, 1, imageChunkPayloadCap)
@@ -1367,6 +1394,12 @@ func TestImageReplyTransportWireResults(t *testing.T) {
 						frame, _, err := p.readPostHandshakeFrame(context.Background(), nil)
 						requireEqual(t, conn.totalRead, wireHeaderSize+size, "checksum bytes consumed")
 						requireEqual(t, frame.drainedImageID, uint64(0), "checksum metadata")
+						require(t, len(conn.records) >= 2, "window count=%d", len(conn.records))
+						if admit {
+							require(t, conn.records[0].ptr != conn.records[1].ptr, "retained path reused scratch")
+						} else {
+							requireEqual(t, conn.records[0].ptr, conn.records[1].ptr, "drained path window backing")
+						}
 						if corruptAt < 0 {
 							must(t, err, "valid large checksum")
 							if admit {
@@ -1381,6 +1414,19 @@ func TestImageReplyTransportWireResults(t *testing.T) {
 				}
 			}
 		}
+
+		t.Run("ZeroLengthBadChecksum", func(t *testing.T) {
+			hdr := transportBuildHeader("devnet", replyChunk, 0, nil, true)
+			pingFrame := transportBuildHeader("devnet", messagePing, 0, nil, false)
+			stopFrame := transportBuildHeader("devnet", messageVersion, 0, nil, false)
+			conn := &transportProbeConn{steps: []transportReadStep{{data: hdr}, {data: pingFrame}, {data: stopFrame}}}
+			p := transportNewPeer(t, true, conn)
+			err := p.run(context.Background())
+			require(t, err != nil && err.Error() == "invalid envelope checksum", "zero-length bad checksum err=%v", err)
+			p.applyPostHandshakeDisconnectError(err)
+			requireEqual(t, p.snapshotState().LastError, "invalid envelope checksum", "zero-length checksum diagnostic")
+			requireEqual(t, conn.totalRead, wireHeaderSize, "bytes consumed on zero-length bad checksum")
+		})
 	})
 
 	t.Run("Deadline", func(t *testing.T) {
@@ -1397,7 +1443,7 @@ func TestImageReplyTransportWireResults(t *testing.T) {
 					transportRegisterQuery(t, pTimeout, imageReplyLimits(), replyEmptyAnchor, 1, imageChunkPayloadCap)
 				}
 				frame, _, err := pTimeout.readPostHandshakeFrame(context.Background(), nil)
-				require(t, err != nil && err.Error() == "payload timeout after partial frame read: 32/32793 bytes", "partial timeout=%v", err)
+				require(t, errors.Is(err, timeoutErr{}) && err.Error() == "payload timeout after partial frame read: 32/32793 bytes", "partial timeout=%v", err)
 				requireEqual(t, frame.drainedImageID, uint64(0), "partial timeout metadata")
 
 				// EOF before completion.
@@ -1409,6 +1455,54 @@ func TestImageReplyTransportWireResults(t *testing.T) {
 				require(t, errors.Is(err, io.ErrUnexpectedEOF), "eof=%v, want unexpected EOF", err)
 			})
 		}
+
+		// Second-window read failures on a drained large frame stop the reader and worker before spoofed tail frames.
+		t.Run("DrainedTail", func(t *testing.T) {
+			pingFrame := transportBuildHeader("devnet", messagePing, 0, nil, false)
+			stopFrame := transportBuildHeader("devnet", messageVersion, 0, nil, false)
+			tailPayload := append(bytes.Repeat([]byte{0x74}, streamReadChunkBytes), pingFrame...)
+			binary.LittleEndian.PutUint64(tailPayload[:8], 99)
+			hdrTail := transportBuildHeader("devnet", replyChunk, uint32(len(tailPayload)), tailPayload, false)
+
+			for _, tc := range []struct {
+				name     string
+				tailStep transportReadStep
+				wantCons int
+				wantErr  string
+			}{
+				{"Timeout", transportReadStep{err: timeoutErr{}}, wireHeaderSize + streamReadChunkBytes, "payload timeout after partial frame read: 32792/32816 bytes"},
+				{"EOF", transportReadStep{data: pingFrame[:8], err: io.EOF}, wireHeaderSize + streamReadChunkBytes + 8, ""},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					steps := []transportReadStep{{data: hdrTail}, {data: tailPayload[:streamReadChunkBytes]}, tc.tailStep, {data: pingFrame[len(tc.tailStep.data):]}, {data: stopFrame}}
+					checkErr := func(got error) {
+						t.Helper()
+						if tc.wantErr != "" {
+							var partial partialFrameTimeoutError
+							require(t, errors.As(got, &partial) && errors.Is(got, timeoutErr{}) && partial.Error() == tc.wantErr, "tail err=%v, want %q", got, tc.wantErr)
+							return
+						}
+						require(t, errors.Is(got, io.ErrUnexpectedEOF), "tail eof=%v, want unexpected EOF", got)
+					}
+
+					connFrame := &transportProbeConn{steps: slices.Clone(steps)}
+					frame, _, err := transportNewPeer(t, true, connFrame).readPostHandshakeFrame(context.Background(), nil)
+					checkErr(err)
+					requireEqual(t, frame.drainedImageID, uint64(0), "tail error metadata")
+					requireEqual(t, connFrame.totalRead, tc.wantCons, "direct reader bytes consumed before tail stop")
+
+					connRun := &transportProbeConn{steps: slices.Clone(steps)}
+					pw := transportNewPeer(t, true, connRun)
+					runErr := pw.run(context.Background())
+					checkErr(runErr)
+					requireEqual(t, connRun.totalRead, tc.wantCons, "worker bytes consumed before spoofed tail ping")
+					if tc.wantErr != "" {
+						pw.applyPostHandshakeDisconnectError(runErr)
+						requireEqual(t, pw.snapshotState().LastError, tc.wantErr, "worker tail timeout diagnostic")
+					}
+				})
+			}
+		})
 
 		// Full-bytes deadline failure beats valid and bad checksum, and fires no requester end observation before teardown.
 		for _, badChecksum := range []bool{false, true} {
@@ -1424,7 +1518,7 @@ func TestImageReplyTransportWireResults(t *testing.T) {
 				anchor, q, _, payload := transportSingleEntryFixture(1, 32582, 0x73)
 				wirePayload := bytes.Clone(payload)
 				if badChecksum {
-					wirePayload[0] ^= 0xff
+					wirePayload[8] ^= 0xff
 				}
 				hdr := transportBuildHeader("devnet", replyChunk, uint32(len(payload)), payload, false)
 				timing := &postHandshakeFrameTiming{
@@ -1506,12 +1600,14 @@ func TestImageReplyTransportWireResults(t *testing.T) {
 			clockSnapshot = f.clock.readCount()
 
 			bad := bytes.Clone(payload)
-			bad[0] ^= 0xff
+			bad[8] ^= 0xff
 			hdr := transportBuildHeader("devnet", replyChunk, uint32(len(payload)), payload, false)
 			trailer := transportBuildHeader("devnet", messageVersion, 0, nil, false)
 			bytesBefore := p.wire.readBytes.Load()
-			p.remote.Write(hdr)
-			p.remote.Write(bad)
+			_, err := p.remote.Write(hdr)
+			must(t, err, "write bad-checksum header")
+			_, err = p.remote.Write(bad)
+			must(t, err, "write bad-checksum payload")
 			go func() { _, _ = p.remote.Write(trailer) }()
 
 			requireChannelClosed(t, p.done, "worker exit on bad checksum")

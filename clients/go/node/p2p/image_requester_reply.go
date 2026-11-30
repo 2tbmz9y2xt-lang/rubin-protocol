@@ -205,20 +205,12 @@ func decodeAxisFits(used *imageUnitVector, limit imageUnitVector, size uint64) b
 // observeDrainedImageReply rechecks the drained assignment under req.mu after checksum and timing success
 // so due context cancellation or expiry settles without decode charges (RUBIN_L1_P2P_AUX.md Section 7.5).
 func (p *peer) observeDrainedImageReply(id uint64) {
-	if p == nil || p.service == nil || id == 0 {
-		return
-	}
 	req := p.service.imageRequester
-	if req == nil {
-		return
-	}
 	req.mu.Lock()
 	defer req.mu.Unlock()
-	session := p.imageSession
-	if session == nil {
-		return
+	if session := p.imageSession; session != nil {
+		_, _ = req.observeImageReplyLocked(p, session.currentByID[id])
 	}
-	_, _ = req.observeImageReplyLocked(p, session.currentByID[id])
 }
 
 type imageReplyWork struct {

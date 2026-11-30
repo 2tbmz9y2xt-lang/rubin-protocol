@@ -187,10 +187,7 @@ func readImageReplyPayload(r io.Reader, size uint32, wantChecksum [4]byte, admit
 // readLargeImageReplyTail routes an oversized IMAGE reply after its full first window to fixed-scratch
 // draining or incremental chunked retention (RUBIN_L1_P2P_AUX.md Section 2.1).
 func readLargeImageReplyTail(r io.Reader, first []byte, size uint32, wantChecksum [4]byte, admitLarge func([]byte, uint32) (bool, uint64)) ([]byte, uint64, error) {
-	admit, drainedID := false, uint64(0)
-	if admitLarge != nil {
-		admit, drainedID = admitLarge(first, size)
-	}
+	admit, drainedID := admitLarge(first, size)
 	if !admit {
 		if err := drainImageReplyTail(r, first, size, wantChecksum); err != nil {
 			return nil, 0, err
