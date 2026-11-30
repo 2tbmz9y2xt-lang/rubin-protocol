@@ -310,6 +310,21 @@ func (c *transportUnwindCtx) Err() error {
 	return c.imageHookCtx.Err()
 }
 
+func runTransportBench(t *testing.T, label string, step func() string) testing.BenchmarkResult {
+	t.Helper()
+	var benchErr string
+	res := testing.Benchmark(func(b *testing.B) {
+		for b.Loop() {
+			if msg := step(); msg != "" {
+				benchErr = msg
+				b.Fatalf("%s: %s", label, msg)
+			}
+		}
+	})
+	require(t, benchErr == "" && res.N > 0, "%s benchmark failed: err=%s N=%d", label, benchErr, res.N)
+	return res
+}
+
 func TestImageReplyTransportStorage(t *testing.T) {
 	t.Run("SmallBacking", func(t *testing.T) {
 		for _, size := range []int{0, 7, 8, 120, streamReadChunkBytes} {
@@ -348,16 +363,15 @@ func TestImageReplyTransportStorage(t *testing.T) {
 		}
 		pSmall := transportNewPeer(t, true, connSmall)
 		ctx := context.Background()
-		resSmall := testing.Benchmark(func(b *testing.B) {
-			for b.Loop() {
-				connSmall.reset()
-				frame, _, err := pSmall.readPostHandshakeFrame(ctx, nil)
-				if err != nil || len(frame.Payload) != streamReadChunkBytes || frame.drainedImageID != 0 {
-					b.Fatalf("unexpected small frame benchmark result: frame=%+v err=%v", frame, err)
-				}
+		resSmall := runTransportBench(t, "small-32768", func() string {
+			connSmall.reset()
+			frame, _, err := pSmall.readPostHandshakeFrame(ctx, nil)
+			if err != nil || len(frame.Payload) != streamReadChunkBytes || frame.drainedImageID != 0 {
+				return fmt.Sprintf("frame=%+v err=%v", frame, err)
 			}
+			return ""
 		})
-		require(t, resSmall.N > 0 && resSmall.AllocedBytesPerOp() <= 131072, "32768 small alloc=%d B/op > 131072", resSmall.AllocedBytesPerOp())
+		require(t, resSmall.AllocedBytesPerOp() <= 131072, "32768 small alloc=%d B/op > 131072", resSmall.AllocedBytesPerOp())
 	})
 
 	t.Run("WindowReuse", func(t *testing.T) {
@@ -412,19 +426,17 @@ func TestImageReplyTransportStorage(t *testing.T) {
 			}
 			p := transportNewPeer(t, true, conn)
 			ctx := context.Background()
-			return testing.Benchmark(func(b *testing.B) {
-				for b.Loop() {
-					conn.reset()
-					frame, _, err := p.readPostHandshakeFrame(ctx, nil)
-					if err != nil || frame.Payload != nil || frame.drainedImageID != 0 {
-						b.Fatalf("unexpected drain outcome: frame=%+v err=%v", frame, err)
-					}
+			return runTransportBench(t, fmt.Sprintf("drain-%d", size), func() string {
+				conn.reset()
+				frame, _, err := p.readPostHandshakeFrame(ctx, nil)
+				if err != nil || frame.Payload != nil || frame.drainedImageID != 0 {
+					return fmt.Sprintf("frame=%+v err=%v", frame, err)
 				}
+				return ""
 			})
 		}
 		resSmall := benchDrain(streamReadChunkBytes + 1)
 		resMax := benchDrain(imageChunkPayloadCap)
-		require(t, resSmall.N > 0 && resMax.N > 0, "drain benchmarks did not execute")
 		require(t, resSmall.AllocedBytesPerOp() <= 131072, "32769 drain alloc=%d B/op > 131072", resSmall.AllocedBytesPerOp())
 		require(t, resMax.AllocedBytesPerOp() <= 131072, "2097152 drain alloc=%d B/op > 131072", resMax.AllocedBytesPerOp())
 		requireEqual(t, resSmall.AllocsPerOp(), resMax.AllocsPerOp(), "drain allocation count across lengths")
@@ -432,14 +444,13 @@ func TestImageReplyTransportStorage(t *testing.T) {
 		maxPayload := bytes.Repeat([]byte{0x44}, imageChunkPayloadCap)
 		wantSum := wireChecksum(maxPayload)
 		baselineReader := bytes.NewReader(maxPayload)
-		baseline := testing.Benchmark(func(b *testing.B) {
-			for b.Loop() {
-				baselineReader.Reset(maxPayload)
-				got, err := readPayloadWithChecksum(baselineReader, imageChunkPayloadCap, wantSum)
-				if err != nil || len(got) != imageChunkPayloadCap {
-					b.Fatalf("baseline materializer failed: len=%d err=%v", len(got), err)
-				}
+		baseline := runTransportBench(t, "baseline-2097152", func() string {
+			baselineReader.Reset(maxPayload)
+			got, err := readPayloadWithChecksum(baselineReader, imageChunkPayloadCap, wantSum)
+			if err != nil || len(got) != imageChunkPayloadCap {
+				return fmt.Sprintf("len=%d err=%v", len(got), err)
 			}
+			return ""
 		})
 		require(t, baseline.AllocedBytesPerOp() > 131072, "materializing baseline alloc=%d B/op did not exceed ceiling", baseline.AllocedBytesPerOp())
 	})
@@ -457,18 +468,19 @@ func TestImageReplyTransportStorage(t *testing.T) {
 				recordBufs:   true,
 			}
 			p := transportNewPeer(t, true, conn)
+			frozen := time.Now()
+			p.service.cfg.Now = func() time.Time { return frozen }
 			limits := imageReplyLimits()
 			limits.Global.CopyHoldingBytes = uint64(size) - 1
 			transportRegisterQuery(t, p, limits, replyEmptyAnchor, 1, replyLimit)
 			ctx := context.Background()
-			res := testing.Benchmark(func(b *testing.B) {
-				for b.Loop() {
-					conn.reset()
-					frame, _, err := p.readPostHandshakeFrame(ctx, nil)
-					if err != nil || frame.Payload != nil || frame.drainedImageID != 1 {
-						b.Fatalf("unexpected permanent drain: frame=%+v err=%v", frame, err)
-					}
+			res := runTransportBench(t, fmt.Sprintf("perm-%d", size), func() string {
+				conn.reset()
+				frame, _, err := p.readPostHandshakeFrame(ctx, nil)
+				if err != nil || frame.Payload != nil || frame.drainedImageID != 1 {
+					return fmt.Sprintf("frame=%+v err=%v", frame, err)
 				}
+				return ""
 			})
 			transportAssertSingleScratch(t, conn.records, int(size), fmt.Sprintf("perm-%d", size))
 			return res
@@ -492,16 +504,17 @@ func TestImageReplyTransportStorage(t *testing.T) {
 				deadlines:    make([]time.Time, 0, 16),
 			}
 			p := transportNewPeer(t, true, conn)
+			frozen := time.Now()
+			p.service.cfg.Now = func() time.Time { return frozen }
 			transportRegisterQuery(t, p, imageReplyLimits(), replyEmptyAnchor, 1, imageChunkPayloadCap)
 			ctx := context.Background()
-			return testing.Benchmark(func(b *testing.B) {
-				for b.Loop() {
-					conn.reset()
-					frame, _, err := p.readPostHandshakeFrame(ctx, nil)
-					if !errors.Is(err, io.ErrUnexpectedEOF) || frame.Payload != nil || frame.drainedImageID != 0 {
-						b.Fatalf("unexpected interrupted outcome: frame=%+v err=%v", frame, err)
-					}
+			return runTransportBench(t, fmt.Sprintf("interrupted-%d", size), func() string {
+				conn.reset()
+				frame, _, err := p.readPostHandshakeFrame(ctx, nil)
+				if !errors.Is(err, io.ErrUnexpectedEOF) || frame.Payload != nil || frame.drainedImageID != 0 {
+					return fmt.Sprintf("frame=%+v err=%v", frame, err)
 				}
+				return ""
 			})
 		}
 		resSmall := benchInterrupted(streamReadChunkBytes + 1)
@@ -1082,10 +1095,24 @@ func TestImageReplyTransportEndObservation(t *testing.T) {
 				}
 				f.deliver(0, replyChunk, payload)
 				requireEqual(t, replyLedgers(f, r, 0)[0][unitScalarProofWork], before[0][unitScalarProofWork], "no decode charge")
+				req := f.lockRequester()
+				stillCurrent := req.current[imageKey{anchor, q.StartKey}] != nil
+				outcomes := slices.Clone(r.outcomes[q.StartKey])
+				var outcomeReady bool
+				var outcomeEnd error
+				if len(outcomes) == 1 {
+					outcomeReady = outcomes[0].ready
+					outcomeEnd = outcomes[0].end
+				}
+				req.mu.Unlock()
 				if errors.Is(tc.wantErr, context.Canceled) && !tc.cancel {
+					require(t, stillCurrent, "pending assignment retired early")
+					requireEqual(t, len(outcomes), 0, "pending outcome count before Receive")
 					f.requireEmpty(r, 1, context.Canceled)
 					return
 				}
+				require(t, !stillCurrent, "terminal assignment remained current")
+				require(t, len(outcomes) == 1 && outcomeReady && errors.Is(outcomeEnd, tc.wantErr), "pre-Receive outcome count=%d ready=%v end=%v, want %v", len(outcomes), outcomeReady, outcomeEnd, tc.wantErr)
 				requireReplyNoRange(t, f.requireReceive(r, q, "", tc.wantErr))
 				f.requireEmpty(r, 1, errImageNoAssignment)
 			})
