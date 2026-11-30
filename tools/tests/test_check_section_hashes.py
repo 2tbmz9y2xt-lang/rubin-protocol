@@ -1,0 +1,159 @@
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess  # nosec B404
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+PY_CHECKER = REPO_ROOT / "tools" / "check_section_hashes.py"
+MJS_CHECKER = REPO_ROOT / "scripts" / "check-section-hashes.mjs"
+SRC = "spec/RUBIN_L1_CANONICAL.md"
+KEY = "sec"
+HEADING = "## 1. Sec"
+
+# Literal SHA3-256 digests of the expected section text, computed once
+# outside the checkers (hashlib.sha3_256 over the hand-written section).
+A3_DIGEST = "abc0a32b93ce28eb4da267819ca233796bbe6c09d5f379acd09fa47aa4478620"
+A3_SECTION = "## 1. Sec\n\nRULE A\n\n```bash\n# comment\n```\n\nRULE B\n"
+NEXT = "\n## 2. Next\n\nafter\n"
+INTRO = "## 1. Sec\n\nintro\n\n"
+TAIL = "\n\nRULE B\n" + NEXT
+
+# name -> (fenced body inside the hashed section, literal digest)
+CORPUS = {
+    "A4a_tilde_opener_with_backtick_info": (
+        "~~~ info`x\n# comment\n~~~~",
+        "720419b48a132a2441c5b1436c2657c3c0e45d99033906ce1d1505eb86fd629c",
+    ),
+    "A4b_indented_opener_and_closer": (
+        "   ```\n# comment\n   ```",
+        "a521b03e2e4fb2d6098e47fb8978dbe78302c4d24107abcf5badad214c202442",
+    ),
+    "A4c_closer_trailing_space_tab": (
+        "```\n# comment\n``` \t",
+        "10704c4c3c0d4b8ae15ae2437d7fd65cfee20be9a28102ebc73288d06cb5c58b",
+    ),
+    "A4d_backticks_with_text_not_closer": (
+        "```\n```not closer\n# comment\n```",
+        "85d91de1559fde57ce2a84b66e137066118d09ad571966e7b20fcc168b1f6630",
+    ),
+    "A4e_backtick_in_backtick_info_not_opener": (
+        "```bash`x\n# comment\nmore",
+        "092a19784a2e9c4bb2861ea2c71278b09cc6c7cc4f9c7197573e1847c39d96f7",
+    ),
+    "H1_tilde_line_does_not_close_backticks": (
+        "```\n~~~\n# comment\n```",
+        "e33854c02d47821d12348c9f7307c9938bdbe1f194180f5539c494f028b1197b",
+    ),
+    "H2_shorter_closer_does_not_close": (
+        "````\n```\n# comment\n````",
+        "a0f465c71708d4f27c830df3df15d47207f542367cecc57bc20e1a0c8b2d498d",
+    ),
+    "H3_four_space_indent_not_opener": (
+        "    ```\n# comment\nmore",
+        "b05c1a383ba408469c0e28f4303c8bcafd8d0f81ae677cacffaa1bc5096452ee",
+    ),
+    "H7_lf_only_line_split": (
+        "plain # x and\x0c# x end\n~~~ info x\n# comment\n~~~",
+        "6edd506531ea10c5acf424b8a1ab5f48c9e70d2bfaf7f039a42c85e97669d814",
+    ),
+}
+
+
+def _node() -> str:
+    node = shutil.which("node")
+    if not node:
+        raise AssertionError("node is required to run scripts/check-section-hashes.mjs")
+    return node
+
+
+class CheckSectionHashesTest(unittest.TestCase):
+    def _run_both(self, source: str, digest: str) -> dict[str, tuple[int, str, str, str]]:
+        """Write one synthetic spec root and run both checkers on it."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spec = root / "spec"
+            spec.mkdir()
+            meta = {
+                "source_file": SRC,
+                "hash_algorithm": "sha3-256",
+                "section_headings": {KEY: HEADING},
+                "sections": {KEY: digest},
+            }
+            (spec / "SECTION_HASHES.json").write_text(json.dumps(meta), encoding="utf-8")
+            (root / SRC).write_bytes(source.encode("utf-8"))
+            env = {k: v for k, v in os.environ.items() if k != "RUBIN_SPEC_ROOT"}
+            runs = {
+                "py": [sys.executable, str(PY_CHECKER)],
+                "mjs": [_node(), str(MJS_CHECKER), "--spec-root", str(spec)],
+            }
+            out = {}
+            for name, cmd in runs.items():
+                p = subprocess.run(  # nosec B603
+                    cmd, cwd=root, env=env, capture_output=True, text=True, check=False
+                )
+                out[name] = (p.returncode, p.stdout, p.stderr, str(spec))
+            return out
+
+    def _assert_outcome(self, source: str, digest: str, outcome: str) -> None:
+        """Assert the same exit code and outcome for both checkers (H4)."""
+        res = self._run_both(source, digest)
+        rc, out, err, _ = res["py"]
+        if outcome == "ok":
+            self.assertEqual((rc, out, err), (0, "OK: SECTION_HASHES.json matches pinned sections.\n", ""))
+        elif outcome == "mismatch":
+            self.assertEqual(rc, 1, err)
+            self.assertIn(f"FAIL: section {KEY} hash mismatch\n", err)
+        else:
+            self.assertEqual(rc, 1, err)
+            self.assertIn(f"ERROR: section {KEY}: source {SRC} ends inside an unclosed fence\n", err)
+            self.assertNotIn("cannot extract", err)
+            self.assertNotIn("OK", out)
+        rc, out, err, spec = res["mjs"]
+        if outcome == "ok":
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(out, f"OK   [{KEY}]\nOK: all 1 section hashes match ({spec})\n")
+        elif outcome == "mismatch":
+            self.assertEqual(rc, 1, err)
+            self.assertIn(f"FAIL [{KEY}] hash mismatch\n", err)
+        else:
+            self.assertEqual(rc, 1, err)
+            self.assertIn(f"FAIL [{KEY}] source {SRC} ends inside an unclosed fence\n", err)
+            self.assertNotIn("missing section", err)
+            self.assertNotIn(f"OK   [{KEY}]", out)
+            self.assertEqual(err.splitlines()[-1], "FAILED: 1/1 section hashes mismatch")
+
+    def test_a3_fenced_heading_line_does_not_end_section(self) -> None:
+        self._assert_outcome("# Doc\n\n" + A3_SECTION + NEXT, A3_DIGEST, "ok")
+
+    def test_r1_change_after_fence_is_mismatch(self) -> None:
+        src = "# Doc\n\n" + A3_SECTION.replace("RULE B", "RULE C") + NEXT
+        self._assert_outcome(src, A3_DIGEST, "mismatch")
+
+    def test_r2_unclosed_fence_after_section(self) -> None:
+        self._assert_outcome("# Doc\n\n" + A3_SECTION + NEXT + "```\nopen\n", A3_DIGEST, "unclosed")
+
+    def test_r2_unclosed_fence_before_heading(self) -> None:
+        self._assert_outcome("# Doc\n\n~~~~\nopen\n\n" + A3_SECTION + NEXT, A3_DIGEST, "unclosed")
+
+    def test_h5_fenced_copy_of_heading_is_not_section_start(self) -> None:
+        src = "# Doc\n\n```\n" + HEADING + "\nFAKE\n```\n\n" + A3_SECTION + NEXT
+        self._assert_outcome(src, A3_DIGEST, "ok")
+
+    def test_h6_lone_cr_line_endings(self) -> None:
+        src = ("# Doc\n\n" + A3_SECTION + NEXT).replace("\n", "\r")
+        self._assert_outcome(src, A3_DIGEST, "ok")
+
+    def test_fence_rule_corpus(self) -> None:
+        for name, (body, digest) in CORPUS.items():
+            with self.subTest(name):
+                self._assert_outcome("# Doc\n\n" + INTRO + body + TAIL, digest, "ok")
+
+
+if __name__ == "__main__":
+    unittest.main()

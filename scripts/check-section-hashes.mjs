@@ -140,21 +140,48 @@ function loadSource(srcRel) {
       console.error(`FAIL [spec-root] missing source file: ${srcRel}`);
       process.exit(1);
     }
-    sourceCache.set(srcRel, fs.readFileSync(srcPath, "utf8").replace(/\r\n/g, "\n"));
+    sourceCache.set(srcRel, fs.readFileSync(srcPath, "utf8").replace(/\r\n?/g, "\n"));
   }
   return sourceCache.get(srcRel);
 }
 
+// FENCE RULE (RUB-1993): mark lines from a fence opener through its closer,
+// scanning from line 1; unclosed is true if the source ends inside a fence.
+function fencedLines(lines) {
+  const fenced = [];
+  let closer = null;
+  for (const line of lines) {
+    if (closer) {
+      fenced.push(true);
+      if (closer.test(line)) {
+        closer = null;
+      }
+      continue;
+    }
+    const m = line.match(/^ {0,3}(?:(`{3,})[^`]*|(~{3,})[^]*)$/);
+    if (m) {
+      const run = m[1] || m[2];
+      closer = new RegExp(`^ {0,3}${run[0]}{${run.length},}[ \\t]*$`);
+    }
+    fenced.push(Boolean(m));
+  }
+  return { fenced, unclosed: closer !== null };
+}
+
 function extractSection(md, heading) {
   const lines = md.split("\n");
-  const start = lines.findIndex((line) => line.trim() === heading);
+  const { fenced, unclosed } = fencedLines(lines);
+  if (unclosed) {
+    return { unclosed: true };
+  }
+  const start = lines.findIndex((line, i) => !fenced[i] && line.trim() === heading);
   if (start === -1) {
     return null;
   }
   const level = heading.match(/^#+/)[0].length;
   let end = lines.length;
   for (let i = start + 1; i < lines.length; i += 1) {
-    const m = lines[i].match(/^(#+)\s/);
+    const m = fenced[i] ? null : lines[i].match(/^(#+)\s/);
     if (!m) {
       continue;
     }
@@ -163,19 +190,24 @@ function extractSection(md, heading) {
       break;
     }
   }
-  return lines.slice(start, end).join("\n").trim() + "\n";
+  return { text: lines.slice(start, end).join("\n").trim() + "\n" };
 }
 
 let failed = 0;
 for (const [key, heading] of Object.entries(sectionHeadings)) {
   const srcRel = sectionSources[key] || defaultSourceFile;
   const section = extractSection(loadSource(srcRel), heading);
+  if (section && section.unclosed) {
+    console.error(`FAIL [${key}] source ${srcRel} ends inside an unclosed fence`);
+    failed += 1;
+    continue;
+  }
   if (!section) {
     console.error(`FAIL [${key}] missing section: ${heading} (${srcRel})`);
     failed += 1;
     continue;
   }
-  const actual = crypto.createHash(hashAlgorithm).update(section).digest("hex");
+  const actual = crypto.createHash(hashAlgorithm).update(section.text).digest("hex");
   if (actual !== expected[key]) {
     console.error(`FAIL [${key}] hash mismatch`);
     console.error(`  expected: ${expected[key]}`);
