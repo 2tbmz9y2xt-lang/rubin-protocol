@@ -1128,7 +1128,10 @@ func TestTreeImageTruthV1(t *testing.T) {
 		}{
 			{"mode 7 pre-commit capacity preserves empty", 7, 0, []byte{0}, CommitTruthOld, 5, false},
 			{"mode 12 crossed commit selects new truth", 12, 0, []byte{0}, CommitTruthNew, 5, false},
+			{"mode 6 meta 0x00 drift selects unknown", 6, 0, []byte{0}, CommitTruthUnknown, 5, false},
+			{"mode 6 counter gen 1 drift selects unknown", 6, 0, tiMetaKey9(0x10, 1), CommitTruthUnknown, 5, false},
 			{"mode 6 counter gen 4 drift selects unknown", 6, 0, tiMetaKey9(0x10, 4), CommitTruthUnknown, 5, false},
+			{"mode 6 meta 0x02 drift selects unknown", 6, 0, []byte{2}, CommitTruthUnknown, 5, false},
 			{"mode 8 binding gen 2 read IO preserves unknown", 8, 0, tiMetaKey9(0x11, 2), CommitTruthUnknown, 5, true},
 			{"mode 29 range walk IO preserves unknown", 29, 0, tiMetaKey9(0x10, 4), CommitTruthUnknown, 5, true},
 			{"mode 23 crossed read begin IO returns unknown", 23, 0, []byte{0}, CommitTruthUnknown, 4, true},
@@ -1136,19 +1139,36 @@ func TestTreeImageTruthV1(t *testing.T) {
 			t.Run(row.name, func(t *testing.T) {
 				s, path, dbID := treeNativeStore(t)
 				orig00, orig01, orig03 := tiReadBaseMeta(t, s)
-				o, recs, replays := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, chainID, genesisHash), 0
+				o, recs, replays, p4Gets, p5Gets := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, chainID, genesisHash), 0, 0, 0
 				pub := TreeImagePublicationV1{Tag: 1, Authority: auth512, RecordLimit: 6, Replay: func(_ *Reader, yield func(TreeImageRecordV1) error) error {
 					replays++
 					return tiYieldStream(recs, yield)
 				}}
 				var out tiOutcome
-				evidence, err := fixtureLargeFault(s, row.mode, row.rank, row.key, func() {
-					out = tiCall(s, o, LaneOperation, 1, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
+				var evidence fixtureLargeEvidence
+				var faultErr error
+				_, obsErr := FixturePairReadObservation(s, func(site uint32) {
+					if site == 1 && replays == 4 {
+						p4Gets++
+					} else if site == 1 && replays == 5 {
+						p5Gets++
+					}
+				}, func() {
+					evidence, faultErr = fixtureLargeFault(s, row.mode, row.rank, row.key, func() {
+						out = tiCall(s, o, LaneOperation, 1, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
+					})
 				})
-				mustEnvironment(t, err)
+				mustEnvironment(t, obsErr)
+				mustEnvironment(t, faultErr)
 				out.wantCharged = true
 				if !out.returned || out.recovered != nil || replays != row.wantReplays || evidence.commits != 1 {
 					t.Fatalf("returned=%v recovered=%v replays=%d evidence=%+v", out.returned, out.recovered, replays, evidence)
+				}
+				if (row.mode == 7 || row.mode == 12) && (p4Gets != 13 || p5Gets != 27) {
+					t.Fatalf("mode %d gets verify=%d readback=%d, want 13/27", row.mode, p4Gets, p5Gets)
+				}
+				if (row.mode == 6 || row.mode == 29) && p5Gets != 27 {
+					t.Fatalf("mode %d readback gets=%d, want 27", row.mode, p5Gets)
 				}
 				out.r.tuple(t, row.wantTruth, UpdateStageCommitMayHaveCrossed, -1)
 				tiAccountKept(t, out)
@@ -1173,19 +1193,19 @@ func TestTreeImageTruthV1(t *testing.T) {
 						t.Fatalf("mode 6 drift=%d, want 1", evidence.drift)
 					}
 					reopened, openErr := OpenTreeV1(path, environmentConfig(), dbID)
+					if len(row.key) == 1 {
+						if reopened != nil {
+							t.Fatal("mode 6 corrupted control key published a Store")
+						}
+						treeNativeIntegrity(t, openErr, operationOpen, errSchema)
+						return
+					}
 					mustEnvironment(t, openErr)
 					t.Cleanup(func() { _ = reopened.Close() })
-					equalDrift, rawErr := FixtureRawRowEqual(reopened, 0, tiMetaKey9(0x10, 4), []byte{0x7f})
+					equalDrift, rawErr := FixtureRawRowEqual(reopened, 0, row.key, []byte{0x7f})
 					if rawErr != nil || !equalDrift {
-						t.Fatalf("reopened raw counter gen 4 = (%v, %v), want 7f", equalDrift, rawErr)
+						t.Fatalf("reopened raw key %x = (%v, %v), want 7f", row.key, equalDrift, rawErr)
 					}
-					mustEnvironment(t, reopened.View(func(r *Reader) error {
-						got02, ok02, err := r.Get(TreeSchemaV1DBIs()[0], []byte{2})
-						if err != nil || !ok02 || !bytes.Equal(got02, auth512) {
-							t.Fatalf("reopened meta key 0x02 match=%v ok=%v err=%v", bytes.Equal(got02, auth512), ok02, err)
-						}
-						return nil
-					}))
 				}
 			})
 		}
@@ -1265,6 +1285,28 @@ func TestTreeImageTruthV1(t *testing.T) {
 		}
 		tiCheckViewAndTree(t, s, o, nil, false)
 		mustEnvironment(t, s.Close())
+		tiVerifyReopenEmpty(t, path, dbID, orig00, orig01, orig03)
+	})
+
+	t.Run("mode 1 preflight kind4 read IO consumes Store", func(t *testing.T) {
+		s, path, dbID := treeNativeStore(t)
+		orig00, orig01, orig03 := tiReadBaseMeta(t, s)
+		o, recs, replays := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, chainID, genesisHash), 0
+		pub := TreeImagePublicationV1{Tag: 1, Authority: auth512, RecordLimit: 6, Replay: func(_ *Reader, yield func(TreeImageRecordV1) error) error {
+			replays++
+			return tiYieldStream(recs, yield)
+		}}
+		var out tiOutcome
+		evidence, err := fixtureLargeFault(s, 1, 0, []byte{0}, func() {
+			out = tiCall(s, o, LaneOperation, 1, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
+		})
+		mustEnvironment(t, err)
+		got := tiReturnedCharged(t, out)
+		treeNativeError(t, got, operationUpdate, EngineIO, 5, "error 5", nil)
+		if replays != 1 || evidence.gets != 2 || evidence.commits != 0 || s.state != storeCLOSED || any(s.terminal) != any(got) {
+			t.Fatalf("replays=%d evidence=%+v state=%s", replays, evidence, s.state)
+		}
+		tiTerminal(t, s, o, 1, CommitTruthOld, got)
 		tiVerifyReopenEmpty(t, path, dbID, orig00, orig01, orig03)
 	})
 }
@@ -1527,6 +1569,31 @@ func tiVerifyLifecycleUnwindAndState(t *testing.T, c tiLifecycleCell, s *Store, 
 	tiVerifyCrossingLifecycleError(t, c, s, o, errToCheck, primary, hasPrimary)
 }
 
+func tiCheckOutcomePart(t *testing.T, outcome string, got, wantPrimary error) {
+	t.Helper()
+	switch outcome {
+	case "bound":
+		treeNativeError(t, got, operationUpdate, EngineCapacity, -30417, "Update Batch exceeds bound", nil)
+	case "incomplete", "record":
+		tiInvalidBatch(t, got)
+	default:
+		if any(got) != any(wantPrimary) {
+			t.Fatalf("outcome=%s got=%v want=%v", outcome, got, wantPrimary)
+		}
+	}
+}
+
+func tiCheckRetainedAbortPart(t *testing.T, s *Store, err error) {
+	t.Helper()
+	if s.txn == nil {
+		t.Fatal("retained handle nil")
+	}
+	engine := requireEnvironmentError(t, err, EngineLocalInvariant, operationAbort, -30416, expectedNativeDiagnostic(-30416))
+	if !engine.ReopenRequired || engine.Cause != nil {
+		t.Fatalf("retained abort identity %+v", engine)
+	}
+}
+
 func tiVerifyPrecommitDisposition(t *testing.T, c tiLifecycleCell, s *Store, o *OperationReservationOwner, returnedErr error, unwound bool, primary error, hasPrimary bool) {
 	t.Helper()
 	err := returnedErr
@@ -1549,41 +1616,21 @@ func tiVerifyPrecommitDisposition(t *testing.T, c tiLifecycleCell, s *Store, o *
 		t.Fatalf("state=%s (want %s) terminal=%v err=%v truth=%d", s.state, wantState, s.terminal, err, s.terminalTruth)
 	}
 	parts := tiFlattenJoin(err, nil)
+	wantParts := 1
+	if c.mode != 0 && hasPrimary {
+		wantParts = 2
+	}
+	if len(parts) != wantParts {
+		t.Fatalf("mode %d parts=%d want %d (%v)", c.mode, len(parts), wantParts, err)
+	}
+	if hasPrimary {
+		tiCheckOutcomePart(t, c.outcome, parts[0], primary)
+	}
 	switch c.mode {
-	case 0:
-		if len(parts) != 1 || (c.outcome != "bound" && c.outcome != "incomplete" && any(parts[0]) != any(primary)) {
-			t.Fatalf("clean terminal=%v want %v", err, primary)
-		}
 	case 9:
-		wantParts := 1
-		if hasPrimary {
-			wantParts = 2
-			if c.outcome != "bound" && c.outcome != "incomplete" && any(parts[0]) != any(primary) {
-				t.Fatalf("mode 9 primary=%v want %v", parts[0], primary)
-			}
-		}
-		if len(parts) != wantParts {
-			t.Fatalf("mode 9 parts=%d want %d (%v)", len(parts), wantParts, err)
-		}
 		treeNativeError(t, parts[wantParts-1], operationAbort, EngineIO, 5, "error 5", nil)
 	case 10, 2:
-		if s.txn == nil {
-			t.Fatal("retained mode lost txn handle")
-		}
-		wantParts := 1
-		if hasPrimary {
-			wantParts = 2
-			if any(parts[0]) != any(primary) {
-				t.Fatalf("retained primary=%v want %v", parts[0], primary)
-			}
-		}
-		if len(parts) != wantParts {
-			t.Fatalf("retained parts=%d want %d (%v)", len(parts), wantParts, err)
-		}
-		engine := requireEnvironmentError(t, parts[wantParts-1], EngineLocalInvariant, operationAbort, -30416, expectedNativeDiagnostic(-30416))
-		if !engine.ReopenRequired || engine.Cause != nil {
-			t.Fatalf("retained abort identity %+v", engine)
-		}
+		tiCheckRetainedAbortPart(t, s, parts[wantParts-1])
 	}
 	retained := s.state == storePOISONEDTHREAD
 	tiTerminal(t, s, o, c.hold, CommitTruthOld, err)
@@ -1607,29 +1654,17 @@ func tiVerifyCrossingLifecycleError(t *testing.T, c tiLifecycleCell, s *Store, o
 	}
 	treeNativeError(t, ce.Cause, operationUpdate, EngineCapacity, 28, expectedNativeDiagnostic(28), nil)
 	if c.mode == 12 {
-		if !hasPrimary {
-			if ce.ReadbackCause != nil {
-				t.Fatalf("mode 12 unwind ReadbackCause=%v", ce.ReadbackCause)
-			}
-		} else if c.outcome == "bound" {
-			treeNativeError(t, ce.ReadbackCause, operationUpdate, EngineCapacity, -30417, "Update Batch exceeds bound", nil)
-		} else if c.outcome == "incomplete" || c.outcome == "record" {
-			tiInvalidBatch(t, ce.ReadbackCause)
-		} else if any(ce.ReadbackCause) != any(primary) {
-			t.Fatalf("mode 12 ReadbackCause=%v want %v", ce.ReadbackCause, primary)
+		if !hasPrimary && ce.ReadbackCause != nil {
+			t.Fatalf("mode 12 unwind ReadbackCause=%v", ce.ReadbackCause)
+		} else if hasPrimary {
+			tiCheckOutcomePart(t, c.outcome, ce.ReadbackCause, primary)
 		}
 	} else {
 		parts := tiFlattenJoin(ce.ReadbackCause, nil)
 		wantParts := 1
 		if hasPrimary {
 			wantParts = 2
-			if c.outcome == "bound" {
-				treeNativeError(t, parts[0], operationUpdate, EngineCapacity, -30417, "Update Batch exceeds bound", nil)
-			} else if c.outcome == "incomplete" || c.outcome == "record" {
-				tiInvalidBatch(t, parts[0])
-			} else if any(parts[0]) != any(primary) {
-				t.Fatalf("mode %d ReadbackCause primary=%v want %v", c.mode, parts[0], primary)
-			}
+			tiCheckOutcomePart(t, c.outcome, parts[0], primary)
 		}
 		if len(parts) != wantParts {
 			t.Fatalf("mode %d ReadbackCause parts=%d want %d (%v)", c.mode, len(parts), wantParts, ce.ReadbackCause)
@@ -1637,13 +1672,7 @@ func tiVerifyCrossingLifecycleError(t *testing.T, c tiLifecycleCell, s *Store, o
 		if c.mode == 16 {
 			treeNativeError(t, parts[wantParts-1], operationAbort, EngineIO, 5, "error 5", nil)
 		} else {
-			if s.txn == nil {
-				t.Fatal("retained read handle nil")
-			}
-			engine := requireEnvironmentError(t, parts[wantParts-1], EngineLocalInvariant, operationAbort, -30416, expectedNativeDiagnostic(-30416))
-			if !engine.ReopenRequired || engine.Cause != nil {
-				t.Fatalf("retained read abort identity %+v", engine)
-			}
+			tiCheckRetainedAbortPart(t, s, parts[wantParts-1])
 		}
 	}
 	retained := s.state == storePOISONEDTHREAD

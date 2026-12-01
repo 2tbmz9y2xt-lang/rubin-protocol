@@ -21,7 +21,7 @@ const (
 // TreeImagePublicationV1 is the result of the UpdateImageV1 planner, run once with a Reader that expires when it exits.
 // Pre-commit ORIGINAL OLD aborts select the first primary of: the planner error joined before a failure the planner's Reader
 // recorded (the failure alone for a nil or identical error); "invalid Update Batch" (InvalidInput/update/EINVAL, no Cause)
-// if a descriptor field or the pre-planner LaneOperation ceiling check fails; the saved input refusal if the account closed
+// if a descriptor field is not admitted or the account ceiling captured before the planner runs is not LaneMaxBytes; the saved input refusal if the account closed
 // before hold entry; a meta key 0x02 read error for update, of its get, of the exact-empty census if absent, or Integrity
 // "invalid tree native representation" caused by the DecodeTreeAuthorityV1 error if present; "invalid Update Batch" when Tag
 // is not 1, meta key 0x02 is present, or Authority is outside first-install envelope rules; the fixed/window reservation
@@ -31,7 +31,7 @@ const (
 // Each pass runs Replay once with a fresh expiring Reader on ORIGINAL OLD and a synchronous yield closure that latches
 // its first refusal, rejects calls after Replay exits with "image yield is not active", and never retains record slices.
 // A clean pre-section abort returns the primary, or consumes the Store with it if a Reader or native read failed; a
-// THREAD_MISMATCH abort error with primary as Cause poisons the Store; any other failed abort consumes the Store.
+// THREAD_MISMATCH abort error with primary as Cause poisons the Store; another failed abort consumes the Store.
 // A panic or runtime.Goexit resumes after cleanup and Store projection, preserving recorded failures.
 type TreeImagePublicationV1 struct {
 	// Tag is admitted from 1 through 4.
@@ -54,28 +54,38 @@ type TreeImageRecordV1 struct {
 }
 
 // UpdateImageV1 executes one IMAGE publication under the Store operation owner on a format-3 Store with one LaneOperation
-// OperationAccount hold. Before locking it refuses "nil Store", "nil UpdateImageV1 callback", "nil operation account", and
-// "closed operation account" (InvalidInput/update/EINVAL, CommitTruthOld, UpdateStagePrewrite, -1); then Concurrency/-30778
-// "store operation in progress"; then cached terminal, closed Store, or format != 3 StateMismatch/-30779; then ORIGINAL OLD
-// begin errors consume the Store.
+// OperationAccount hold; returns default to UpdateStagePrewrite, index -1 and, unless stated, CommitTruthOld. First match,
+// where quoted errors have no Cause: "nil Store", "nil UpdateImageV1 callback" for a nil planner, "nil operation account",
+// or "closed operation account" for a zero or closed account (InvalidInput/update/EINVAL) before the serving mark; Concurrency/
+// update/-30778 "store operation in progress" if another operation holds the Store; state refusals with the Store's retained
+// truth if valid: "invalid Store state" or "invalid Store resource shape" (LocalInvariant/update/-30779), the cached terminal,
+// or "Store is closed" (InvalidInput/update/EINVAL) for a closed Store with none; StateMismatch/update/-30779 "typed tree
+// operation requires tree store" for format != 3; ORIGINAL OLD begin errors consume the Store. Consuming closes the Store,
+// or blocks it on a busy close, and returns its new terminal: the error joined before close and lock-release errors, or as
+// Cause of the busy close error.
 //
 // In exact order after planner returns cleanly: descriptor checks (Tag 1..4, Replay != nil, RecordLimit > 0, LaneOperation
-// ceiling, DecodeTreeAuthorityV1); saved hold-entry closure refusal; meta key 0x02 admission read and exact-empty census;
-// Tag 1 absent-key-0x02 first-install envelope admission (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8 and Section 6.4.1.3:
-// roles (1,2,3,4,5), B=U=0, TreeSourceImageV1, TreeProgressPartialV1); checked fixed hold growth len(Authority)+5280;
-// preflight Replay pass on ORIGINAL OLD (Kind 4 reads OLD and requires 2*len(OLD); Kind 1 reads no OLD and requires
-// len(Literal)), 6-record completeness, len(Authority), and the 131,208-byte range window sealed before section begin with
-// zero subsequent account charges or releases until exit.
+// ceiling captured before planner runs, DecodeTreeAuthorityV1, refusing "invalid Update Batch"); saved hold-entry closure
+// refusal; meta key 0x02 admission read and exact-empty census; Tag 1 absent-key-0x02 first-install envelope admission
+// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8 and Section 6.4.1.3: roles (ActiveGenerationID, LagGenerationID,
+// Replay.TargetGenerationID, TargetLagGenerationID, NextGenerationID) = (1, 2, 3, 4, 5), B = U = 0, Replay != nil,
+// ExcludedInvalidBranch == nil, SourceKind TreeSourceImageV1, Progress.Kind TreeProgressPartialV1); fixed hold growth
+// len(Authority)+5280; preflight Replay pass on ORIGINAL OLD (Kind 4 keys {0x00, 0x01, 0x03} with Go-zero Rows[0..3] read OLD
+// and fund 2*len(OLD); Kind 1 CURRENT/LAG meta pairs (0x10||1..4 16 zero bytes; 0x11||1..2 DecodeRootBindingV1 holding DatabaseID,
+// TreeEndpointPreGenesisV1, TreeAssuranceFullHistoryV1) with BeforePresent == false, AfterKind == AfterLiteral, zero RefDBI, RefKey == nil, valid ValidateTreeRow, equal
+// Literal bytes read zero OLD and fund len(Literal); strictly increasing lead (DBI.Rank, Key); RecordLimit excess yields
+// Capacity/update/-30417 "Update Batch exceeds bound", malformed or incomplete six-record stream yields "invalid Update Batch"),
+// len(Authority), and the 131,208-byte range window sealed before section begin with zero post-begin account calls.
 //
 // Within one native write transaction (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8 and Section 6.4.1.9): prewrite compare pass
-// checks write vs ORIGINAL OLD for all 6 record keys, key 0x02 absent, and all 16 owned ranges (ranks 1, 2, 7, 8 x generations
-// 1..4) empty ("OLD/write snapshot mismatch", UpdateStagePrewrite); write pass puts each Kind 1 CURRENT then LAG row and the
-// cloned key 0x02 bytes with fused equality; final compare pass verifies all 6 records, key 0x02, and all 16 owned ranges
-// ("final update image mismatch", UpdateStageWriteStartedDefinitelyPrecommit); commit returns (CommitTruthNew,
-// UpdateStageCommitMayHaveCrossed, -1, nil) on clean commit or evaluates one strict crossing readback snapshot over both OLD
-// and NEW predicates without short-circuiting, returning CommitError with CommitTruthOld, CommitTruthNew, or CommitTruthUnknown
-// and consuming or poisoning the Store. Unwind aborts the active snapshot once and leaves Store OPEN only on clean pre-commit
-// writer unwind with nil primary; hold releases once on every exit and original panic or runtime.Goexit resumes.
+// checks write vs ORIGINAL OLD for six admitted record keys, absent key 0x02, and 16 owned ranges (ranks 1, 2, 7, 8 x
+// generations 1..4) empty ("OLD/write snapshot mismatch", UpdateStagePrewrite); write pass puts each Kind 1 CURRENT then LAG
+// row and cloned key 0x02 bytes with fused equality; final compare pass verifies six admitted records, key 0x02, and 16 owned
+// ranges ("final update image mismatch", UpdateStageWriteStartedDefinitelyPrecommit); commit returns (CommitTruthNew,
+// UpdateStageCommitMayHaveCrossed, -1, nil) cleanly or evaluates one crossing readback snapshot over BOTH OLD and NEW without
+// short-circuiting, returning CommitError (CommitTruthOld, CommitTruthNew, or CommitTruthUnknown) and consuming or poisoning
+// Store. Unwind aborts the active snapshot once and leaves Store OPEN only on clean pre-commit unwind with nil primary;
+// hold releases once on exit and original panic or runtime.Goexit resumes.
 func (s *Store) UpdateImageV1(account *OperationAccount, planner func(*Reader) (TreeImagePublicationV1, error)) (CommitTruth, UpdateStage, int, error) {
 	return s.treeEntryGateV1(account, planner == nil, "nil UpdateImageV1 callback", func() (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
 		return s.treeImageLockedV1(account, planner)
@@ -198,6 +208,7 @@ func (e *treePublicEntryV1) commitFirstInstallV1(publication TreeImagePublicatio
 	return truth, stage, -1, unwind, err
 }
 
+// cleanupV1 finalizes outcome, err, and poisoned flags on runTreeLockedV1 exit.
 func (st *treeImageStateV1) cleanupV1(out *transactionOutcome) {
 	if !st.done && st.committed {
 		st.outcome = st.commitBox.outcome
@@ -208,6 +219,7 @@ func (st *treeImageStateV1) cleanupV1(out *transactionOutcome) {
 	out.poisoned = st.outcome.retainedWrite != nil || st.outcome.retainedRead != nil
 }
 
+// runV1 begins the write section, runs prewrite, write, and final verify passes, then commits.
 func (st *treeImageStateV1) runV1(e *treePublicEntryV1, newReader func() *Reader) {
 	var empty treeBudgetV1
 	t, outcome := beginTreeSectionV1(st.store.env, st.store.dbis, e.old, empty.ledgerV1())
@@ -244,6 +256,7 @@ func (st *treeImageStateV1) runImageSectionPassV1(newReader func() *Reader, onAd
 	return true
 }
 
+// runP2V1 verifies write_txn matches ORIGINAL OLD for records, absent key 0x02, and 16 owned ranges.
 func (st *treeImageStateV1) runP2V1(newReader func() *Reader) bool {
 	const diag = "OLD/write snapshot mismatch"
 	t := st.section
@@ -259,6 +272,7 @@ func (st *treeImageStateV1) runP2V1(newReader func() *Reader) bool {
 	return st.runImageSectionPassV1(newReader, onAdmit, tail)
 }
 
+// checkPairOldV1 checks write_txn against ORIGINAL OLD for one admitted record's keys.
 func (st *treeImageStateV1) checkPairOldV1(rec TreeImageRecordV1, diag string) (bool, error) {
 	t := st.section
 	if rec.Kind == 4 {
@@ -272,6 +286,7 @@ func (st *treeImageStateV1) checkPairOldV1(rec TreeImageRecordV1, diag string) (
 	return false, nil
 }
 
+// runP3V1 writes admitted literal rows and the captured Authority clone into meta key 0x02.
 func (st *treeImageStateV1) runP3V1(newReader func() *Reader) bool {
 	t := st.section
 	onAdmit := func(rec TreeImageRecordV1) (bool, error) {
@@ -283,6 +298,7 @@ func (st *treeImageStateV1) runP3V1(newReader func() *Reader) bool {
 	return st.runImageSectionPassV1(newReader, onAdmit, tail)
 }
 
+// writePairV1 puts CURRENT then LAG literal rows of one Kind 1 record with fused equality.
 func (st *treeImageStateV1) writePairV1(rec TreeImageRecordV1) (bool, error) {
 	if rec.Kind == 4 {
 		return false, nil
@@ -296,6 +312,7 @@ func (st *treeImageStateV1) writePairV1(rec TreeImageRecordV1) (bool, error) {
 	return false, nil
 }
 
+// runP4V1 verifies candidate write_txn matches expected records, key 0x02, and 16 empty ranges.
 func (st *treeImageStateV1) runP4V1(newReader func() *Reader) bool {
 	const diag = "final update image mismatch"
 	t := st.section
@@ -311,6 +328,7 @@ func (st *treeImageStateV1) runP4V1(newReader func() *Reader) bool {
 	return st.runImageSectionPassV1(newReader, onAdmit, tail)
 }
 
+// matchPairFinalV1 verifies candidate write_txn against one admitted record's expected images.
 func (st *treeImageStateV1) matchPairFinalV1(rec TreeImageRecordV1, diag string) (bool, error) {
 	t := st.section
 	if rec.Kind == 4 {
@@ -324,6 +342,7 @@ func (st *treeImageStateV1) matchPairFinalV1(rec TreeImageRecordV1, diag string)
 	return false, nil
 }
 
+// runP5TruthV1 evaluates BOTH OLD and NEW predicates completely over one crossing read snapshot.
 func (st *treeImageStateV1) runP5TruthV1(newReader func() *Reader, ops treeImageReadOpsV1) (CommitTruth, treeUnwindV1, error) {
 	oldOK, newOK := true, true
 	onAdmit := func(rec TreeImageRecordV1) (bool, error) {
@@ -344,6 +363,7 @@ func (st *treeImageStateV1) runP5TruthV1(newReader func() *Reader, ops treeImage
 	return selectImageTruthV1(oldOK, newOK), treeUnwindV1{}, nil
 }
 
+// selectImageTruthV1 picks CommitTruthOld, else CommitTruthNew, else CommitTruthUnknown.
 func selectImageTruthV1(oldOK, newOK bool) CommitTruth {
 	if oldOK {
 		return CommitTruthOld
@@ -354,6 +374,7 @@ func selectImageTruthV1(oldOK, newOK bool) CommitTruth {
 	return CommitTruthUnknown
 }
 
+// evalImageRecordP5V1 folds OLD and NEW equality for one admitted record without short-circuiting.
 func evalImageRecordP5V1(rec TreeImageRecordV1, ops treeImageReadOpsV1, oldOK, newOK bool) (bool, bool, error) {
 	if rec.Kind == 4 {
 		eq, err := ops.oldEqual(rec.Consulted.DBI, rec.Consulted.Key)
@@ -372,6 +393,7 @@ func evalImageRecordP5V1(rec TreeImageRecordV1, ops treeImageReadOpsV1, oldOK, n
 	return oldOK, newOK, nil
 }
 
+// evalImageRowP5V1 checks both OLD and NEW equality on one target mutation row.
 func evalImageRowP5V1(row Mutation, ops treeImageReadOpsV1, oldOK, newOK bool) (bool, bool, error) {
 	eqOld, err := ops.oldEqual(row.DBI, row.Key)
 	if err != nil {
@@ -384,6 +406,7 @@ func evalImageRowP5V1(row Mutation, ops treeImageReadOpsV1, oldOK, newOK bool) (
 	return oldOK && eqOld, newOK && eqNew, nil
 }
 
+// evalImageTailP5V1 checks BOTH predicates on meta key 0x02 and across 16 owned ranges.
 func evalImageTailP5V1(authorityBytes []byte, ops treeImageReadOpsV1, oldOK, newOK bool) (bool, bool, error) {
 	meta := TreeSchemaV1DBIs()[0]
 	eqOld, err := ops.oldEqual(meta, []byte{2})
@@ -402,6 +425,7 @@ func evalImageTailP5V1(authorityBytes []byte, ops treeImageReadOpsV1, oldOK, new
 	return oldOK && rangesOK, newOK && rangesOK, nil
 }
 
+// allImageRangesEmptyV1 scans ranks 1, 2, 7, and 8 for generations 1..4 without early exit.
 func allImageRangesEmptyV1(rangeEmpty func(rank uint8, prefix []byte) (bool, error)) (bool, error) {
 	allEmpty := true
 	var prefix [8]byte
@@ -418,6 +442,7 @@ func allImageRangesEmptyV1(rangeEmpty func(rank uint8, prefix []byte) (bool, err
 	return allEmpty, nil
 }
 
+// checkImageRangesEmptyV1 rejects non-empty owned ranges with EngineStateMismatch and diag.
 func checkImageRangesEmptyV1(t *treeSectionV1, diag string) error {
 	empty, err := allImageRangesEmptyV1(t.rangeEmptyV1)
 	if err != nil {

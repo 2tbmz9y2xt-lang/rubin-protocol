@@ -437,6 +437,7 @@ func (e *treePublicEntryV1) withAccountHoldV1(account *OperationAccount, bindEnt
 	return truth, stage, index, unwind, err
 }
 
+// executeV1 runs one UpdateTreeV1 operation under an OperationAccount hold bound to Reader.
 func (e *treePublicEntryV1) executeV1(account *OperationAccount, callback func(*Reader) (TreeOperationV1, error)) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
 	return e.withAccountHoldV1(account, true, func(saved error) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
 		return e.admittedV1(account, callback, saved)
