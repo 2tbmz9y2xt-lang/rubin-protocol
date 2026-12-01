@@ -510,12 +510,12 @@ func TestBodyRequesterBackoff(t *testing.T) {
 		for _, idx := range []int{f.addSession(t, "body-new:19219", "192.0.2.79:9", 0), f.addSession(t, f.ids[1], "192.0.2.80:9", 0)} {
 			f.roundCtx(t, context.Background(), bodyCfgPrev(f.config(limits, idx), &curEnd, false))
 		}
+		rHook := f.round(t, limits, 0)
 		var hookIdx int
 		f.clock.onNextRead(func(now time.Time) time.Time {
 			hookIdx = f.addSession(t, "body-hook:19218", "192.0.2.78:9", 0)
 			return now
 		})
-		rHook := f.round(t, limits, 0)
 		hookEnd := rHook.End()
 		require(t, hookEnd != curEnd && rHook.End() == hookEnd, "End distinctness/repeat mismatch")
 		f.clock.set(hookEnd.EndTime().Add(time.Second))
@@ -817,10 +817,11 @@ func TestBodyRequesterDeadlines(t *testing.T) {
 		o := f.owners(round, 0)
 		require(t, stopCalled.Load() && o.current == 0 && o.perPeer == bodyUsage(1, 0, 1, 0, 0), "timer missed D+1ns retirement: %+v", o)
 		must(t, round.RequestBlock(ctx2, f.ids[1], bodyTarget(2, false, 0)), "admit block 2")
+		f.clock.add(10 * time.Millisecond)
 		ctx2Reads := ctx2.readCounts()
 		time.Sleep(10*time.Millisecond + time.Nanosecond)
 		synctest.Wait()
-		require(t, ctx2.readCounts() == ctx2Reads && f.currentAttempt(bodyHash(2)) != nil, "early byTimer sampled ctx or retired before D")
+		require(t, ctx2.readCounts() == ctx2Reads && f.currentAttempt(bodyHash(2)) != nil, "early byTimer sampled ctx or retired at D")
 		f.requireLocksFree(t)
 	}))
 	t.Run("sweep stops ctx and round hooks on succeeding admit without retired callback underflow", func(t *testing.T) {
@@ -1301,11 +1302,18 @@ func TestBodyRequesterHostileLifecycle(t *testing.T) {
 		fDiscPeer.requireUsage(t, rDiscPeer, 0, bodyUsage(1, 0, 1, 0, 0), bodyUsage(1, 0, 1, 0, 0), "PendingNetworkBytes released on disconnect")
 		fPre, ctxPre, roundCtxPre := newBodyTestFixture(t, 0), newImageHookCtx(), newImageHookCtx()
 		rPre := fPre.roundCtx(t, roundCtxPre, fPre.config(bodyTestLimits(), 0))
-		var stopCtxPre, stopRoundPre atomic.Bool
+		var stopCtxPre, stopRoundPre, sawEndBeforeWrite atomic.Bool
+		origPreNow := fPre.s.cfg.Now
+		fPre.s.cfg.Now = func() time.Time {
+			if imageCalledFrom("p2p.(*BodyRound).endBeforeWrite") {
+				sawEndBeforeWrite.Store(true)
+			}
+			return origPreNow()
+		}
 		ctxPre.onAfterFunc, ctxPre.onStop = func() { fPre.clock.add(10*time.Second + time.Nanosecond) }, func() { stopCtxPre.Store(true); endInPreStop = rPre.End() }
 		roundCtxPre.onStop = func() { stopRoundPre.Store(true) }
 		requireEqual(t, rPre.RequestBlock(ctxPre, fPre.ids[0], bodyTarget(2, false, 0)), errBodyExpired, "expired during registration")
-		require(t, stopCtxPre.Load() && stopRoundPre.Load() && endInPreStop != (BodyRoundEnd{}) && len(fPre.wires[0].bytes()) == 0 && fPre.currentAttempt(bodyHash(2)) == nil, "preWrite finalize state")
+		require(t, !sawEndBeforeWrite.Load() && stopCtxPre.Load() && stopRoundPre.Load() && endInPreStop != (BodyRoundEnd{}) && len(fPre.wires[0].bytes()) == 0 && fPre.currentAttempt(bodyHash(2)) == nil, "preWrite finalize state")
 		fPre.requireUsage(t, rPre, 0, bodyUsage(1, 0, 1, 0, 0), bodyUsage(1, 0, 1, 0, 0), "preWrite finalize released pending bytes")
 
 		t.Run("timer stop reentrant End", inImageBubble(func(t *testing.T) {
