@@ -137,6 +137,14 @@ CORPUS = {
         "```\n```\u2028\n# comment\n```x\n```",
         "3fa42647f6b8a053dbd2db5e63d8fd3c7607b6c2226318f7d2276e114bbbb0ee",
     ),
+    "T15_other_indents_not_opener": (
+        "\x0b```x\n\x0c```x\n\x1c```x\n\x85```x\n\u2028```x\n# comment\n```x\n```",
+        "6a42299801e937462a3d2fa22e2fc488a61ade19ebd660fb5a2d954d1c243578",
+    ),
+    "T16_other_indents_not_closer": (
+        "```\n\t```\n\x0b```\n\x0c```\n\x1c```\n\x85```\n\xa0```\n\u2028```\n# comment\n```x\n```",
+        "017145e0c7ded00f15692caf235d2986e779e1ba62b85a8c2dd0314c48312117",
+    ),
 }
 
 
@@ -277,12 +285,37 @@ class CheckSectionHashesTest(unittest.TestCase):
         )
 
     def test_unchanged_exact_heading_line(self) -> None:
-        # Earlier lines that extend the heading, replace its "." or end with it are not the section start.
+        # Earlier lines that extend the heading, replace its ".", end with it or differ in case are not the start.
         self._assert_outcome(
-            "# Doc\n\n## 1. Section\n\nother\n## 1x Sec\n### 1. Sec\n## 1. Sec\n\nbody\n## 2. Next\n",
+            "# Doc\n\n## 1. Section\n\nother\n## 1x Sec\n### 1. Sec\n## 1. sec\n## 1. Sec\n\nbody\n## 2. Next\n",
             "3a7c08d56be0c5824ad9cd560ad2006565d47070ce29eb3619de6bbb1b50937d",
             "ok",
         )
+
+    def test_unchanged_section_edges(self) -> None:
+        # Heading on source line 1; the next heading follows directly and is the last line, without LF.
+        self._assert_outcome(
+            "## 1. Sec\n## 2. Next",
+            "9e28dd281b3d15a99155a2512be33a72b25b9e9b1bcc79f6ba19a742adf01e57",
+            "ok",
+        )
+
+    def test_unchanged_missing_heading(self) -> None:
+        res = self._run_both("# Doc\n\nbody\n", A3_DIGEST)
+        self.assertEqual(
+            res["py"][:3],
+            (1, "", "ERROR: cannot extract sec from spec/RUBIN_L1_CANONICAL.md: heading not found: '## 1. Sec'\n"),
+        )
+        self.assertEqual(
+            res["mjs"][:3],
+            (1, "", "FAIL [sec] missing section: ## 1. Sec (spec/RUBIN_L1_CANONICAL.md)\n"
+             "FAILED: 1/1 section hashes mismatch\n"),
+        )
+
+    def test_excluded_bare_heading_before_final_lf(self) -> None:
+        # Contract-excluded, Python only: a bare `##` line before the final LF still ends the section.
+        res = self._run_both("# Doc\n\n## 1. Sec\n\nintro\n##\n", PIN_PY_DIGEST)
+        self.assertEqual(res["py"][:3], (0, "OK: SECTION_HASHES.json matches pinned sections.\n", ""))
 
     def test_unchanged_heading_whitespace_classes(self) -> None:
         self._assert_outcome(
