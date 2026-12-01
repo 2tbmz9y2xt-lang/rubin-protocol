@@ -221,8 +221,8 @@ func (st *treeImageStateV1) runV1(e *treePublicEntryV1, newReader func() *Reader
 		return
 	}
 	st.committed = true
-	t.commitImageV1(&st.commitBox, func(ops treeImageReadOpsV1, recorded *error) (CommitTruth, treeUnwindV1, error) {
-		return st.runP5TruthV1(newReader, ops, recorded)
+	t.commitImageV1(&st.commitBox, func(ops treeImageReadOpsV1) (CommitTruth, treeUnwindV1, error) {
+		return st.runP5TruthV1(newReader, ops)
 	})
 	st.outcome, st.unwind, st.done = st.commitBox.outcome, st.commitBox.unwind, true
 }
@@ -324,7 +324,7 @@ func (st *treeImageStateV1) matchPairFinalV1(rec TreeImageRecordV1, diag string)
 	return false, nil
 }
 
-func (st *treeImageStateV1) runP5TruthV1(newReader func() *Reader, ops treeImageReadOpsV1, recorded *error) (CommitTruth, treeUnwindV1, error) {
+func (st *treeImageStateV1) runP5TruthV1(newReader func() *Reader, ops treeImageReadOpsV1) (CommitTruth, treeUnwindV1, error) {
 	oldOK, newOK := true, true
 	onAdmit := func(rec TreeImageRecordV1) (bool, error) {
 		var err error
@@ -332,7 +332,7 @@ func (st *treeImageStateV1) runP5TruthV1(newReader func() *Reader, ops treeImage
 		return err != nil, err
 	}
 	unwind, primary, _ := runImageReplayPassV1(st.store.databaseID, st.publication, newReader, onAdmit, func(p error, _ bool) {
-		*recorded = p
+		st.commitBox.recorded = p
 	})
 	if unwind.kind != 0 || primary != nil {
 		return CommitTruthUnknown, unwind, primary

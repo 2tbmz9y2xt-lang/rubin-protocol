@@ -1166,10 +1166,10 @@ func (b *treeImageCommitBoxV1) finishReadSnapshotV1(read *C.MDBX_txn, primary er
 }
 
 // commitImageV1 commits t with a Go-typed strict readback evaluator over one crossing read snapshot.
-func (t *treeSectionV1) commitImageV1(box *treeImageCommitBoxV1, eval func(ops treeImageReadOpsV1, recorded *error) (CommitTruth, treeUnwindV1, error)) {
+func (t *treeSectionV1) commitImageV1(box *treeImageCommitBoxV1, eval func(ops treeImageReadOpsV1) (CommitTruth, treeUnwindV1, error)) {
 	box.outcome = t.commitV1(nil, nil, func(read *C.MDBX_txn, primary error) (CommitTruth, error) {
 		defer box.finishReadSnapshotV1(read, primary)
-		verdict, unwind, err := eval(t.newImageReadOpsV1(read), &box.recorded)
+		verdict, unwind, err := eval(t.newImageReadOpsV1(read))
 		box.unwind = unwind
 		box.completed = true
 		return verdict, err
