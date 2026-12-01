@@ -6,6 +6,11 @@ import (
 	"time"
 )
 
+// isBodyTerminalRetire reports whether err comes from terminal round, peer, or service shutdown.
+func isBodyTerminalRetire(err error) bool {
+	return errors.Is(err, errBodyRoundClosed) || errors.Is(err, errBodyDisconnected) || errors.Is(err, errServiceClosed)
+}
+
 // registerAttemptCallbacks installs caller cancellation callbacks unlocked, rolling back on unwind or retirement.
 func (r *BodyRound) registerAttemptCallbacks(inst *bodyAttempt, undo bodyCommitUndo, expiredStops []func() bool) error {
 	var stopCtx, stopRound, sig0, sig1 func() bool
@@ -14,9 +19,13 @@ func (r *BodyRound) registerAttemptCallbacks(inst *bodyAttempt, undo bodyCommitU
 		if !committed {
 			req := r.service.bodyRequester
 			req.mu.Lock()
-			req.rollbackAdmissionLocked(inst, undo)
+			terminal := req.rollbackAdmissionLocked(inst, undo)
 			req.mu.Unlock()
-			stopBodyHooks([]func() bool{stopCtx, stopRound})
+			hooks := [2]func() bool{stopCtx, stopRound}
+			if terminal {
+				hooks = [2]func() bool{sig0, sig1}
+			}
+			stopBodyHooks(hooks[:])
 		}
 	}()
 	stopBodyHooks(expiredStops)
@@ -37,7 +46,7 @@ func (r *BodyRound) finalizeAttemptCallbacks(inst *bodyAttempt, stops, sigs [2]f
 	defer req.mu.Unlock()
 	if inst.retired {
 		req.releasePendingLocked(inst)
-		if errors.Is(inst.end, errBodyRoundClosed) || errors.Is(inst.end, errBodyDisconnected) || errors.Is(inst.end, errServiceClosed) {
+		if isBodyTerminalRetire(inst.end) {
 			stopBodyHooks(sigs[:])
 			return nil, inst.end
 		}
@@ -53,13 +62,13 @@ func (r *BodyRound) finalizeAttemptCallbacks(inst *bodyAttempt, stops, sigs [2]f
 	return nil, nil
 }
 
-// rollbackAdmissionLocked revokes timers/refs and reverts round registration and charges after an unwind.
-func (req *bodyRequester) rollbackAdmissionLocked(inst *bodyAttempt, undo bodyCommitUndo) {
+// rollbackAdmissionLocked revokes timers/refs, reverts unretired registration/charges, and reports terminal retirement.
+func (req *bodyRequester) rollbackAdmissionLocked(inst *bodyAttempt, undo bodyCommitUndo) bool {
 	inst.revokeEndNotifications()
 	inst.stopCtx, inst.stopRound = nil, nil
 	if inst.retired {
 		req.releasePendingLocked(inst)
-		return
+		return isBodyTerminalRetire(inst.end)
 	}
 	inst.retired = true
 	if inst.discovery {
@@ -73,6 +82,7 @@ func (req *bodyRequester) rollbackAdmissionLocked(inst *bodyAttempt, undo bodyCo
 	}
 	req.rollbackUsageLocked(inst, undo)
 	inst.pendingHeld = false
+	return false
 }
 
 // rollbackUsageLocked subtracts admission deltas and removes freshly allocated zero session entries.
@@ -181,11 +191,11 @@ func encodeBodySpec(spec bodyRequestSpec, getBlocks *GetBlocksPayload) (string, 
 // writeAttemptFrame writes a post-handshake frame and closes failed or unwinding connections under writeMu.
 func writeAttemptFrame(transport *peer, command string, payload []byte) error {
 	returned, writeErr := false, error(nil)
+	defer transport.writeMu.Unlock()
 	defer func() {
 		if !returned || writeErr != nil {
 			_ = transport.conn.Close()
 		}
-		transport.writeMu.Unlock()
 	}()
 	writeErr = transport.writePostHandshakeFrame(command, payload, time.Time{})
 	returned = true
@@ -247,24 +257,28 @@ func (req *bodyRequester) releasePendingLocked(inst *bodyAttempt) {
 }
 
 func stopBodyHooks(stops []func() bool) {
-	for _, stop := range stops {
-		if stop != nil {
+	idx := 0
+	defer func() {
+		if idx < len(stops) {
+			stopBodyHooks(stops[idx+1:])
+		}
+	}()
+	for ; idx < len(stops); idx++ {
+		if stop := stops[idx]; stop != nil {
 			stop()
 		}
 	}
 }
 
-// retireEndedLocked sweeps expired or canceled attempts under lock and returns caller stop hooks.
-func (req *bodyRequester) retireEndedLocked(now time.Time) []func() bool {
-	var stops []func() bool
+// retireEndedLocked sweeps expired or canceled attempts under lock and appends caller stop hooks.
+func (req *bodyRequester) retireEndedLocked(now time.Time, stops *[]func() bool) {
 	req.retireMatchingLocked(func(inst *bodyAttempt) (error, bool) {
 		end := inst.endAt(now)
 		return end, end != nil
 	}, func(inst *bodyAttempt, end error) {
 		pair := req.retireAttemptLocked(inst, end, true)
-		stops = append(stops, pair[0], pair[1])
+		*stops = append(*stops, pair[0], pair[1])
 	})
-	return stops
 }
 
 // retireAttemptLocked removes ownership once, stops internal timers, and returns caller stops when requested.

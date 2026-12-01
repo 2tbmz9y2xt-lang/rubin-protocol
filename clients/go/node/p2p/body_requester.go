@@ -10,10 +10,7 @@ import (
 	"time"
 )
 
-const (
-	bodyGetBlocksBaseBytes = 34
-	bodyLocatorHashBytes   = 32
-)
+const bodyGetBlocksBaseBytes, bodyLocatorHashBytes = 34, 32
 
 var (
 	errBodyNilContext        = errors.New("body requester: nil context")
@@ -135,10 +132,7 @@ type bodyRequester struct {
 
 // newBodyRequester constructs the dormant Service-level historical body acquisition registry.
 func newBodyRequester() *bodyRequester {
-	return &bodyRequester{
-		sessions: make(map[*bodySession]struct{}), current: make(map[[32]byte]*bodyAttempt),
-		activeDiscovery: make(map[*bodySession]*bodyAttempt), drain: make(chan struct{}),
-	}
+	return &bodyRequester{sessions: make(map[*bodySession]struct{}), current: make(map[[32]byte]*bodyAttempt), activeDiscovery: make(map[*bodySession]*bodyAttempt), drain: make(chan struct{})}
 }
 
 type bodyAttempt struct {
@@ -370,10 +364,7 @@ func (req *bodyRequester) captureBodyRoundLocked(s *Service, ctx context.Context
 	}
 	return &BodyRound{
 		service: s, ctx: ctx, limits: limits, sources: sources, admissionTime: now, roundDeadline: roundDeadline,
-		bodyRoundUsage: &bodyRoundUsage{
-			perPeer: make(map[*bodySession]*bodyUnitVector), attempted: make(map[bodyAttemptKey]struct{}),
-			hashes: make(map[[32]byte]struct{}), sessionSet: &bodySessionSet{ids: sessions},
-		},
+		bodyRoundUsage: &bodyRoundUsage{perPeer: make(map[*bodySession]*bodyUnitVector), attempted: make(map[bodyAttemptKey]struct{}), hashes: make(map[[32]byte]struct{}), sessionSet: &bodySessionSet{ids: sessions}},
 	}
 }
 
@@ -441,7 +432,6 @@ func (r *BodyRound) doneErr(ctx context.Context) error {
 func (r *BodyRound) admit(ctx context.Context, sourceID string, spec bodyRequestSpec) (*bodyAttempt, *peer, error) {
 	stops, inst, transport, undo, err := r.admitLocked(ctx, sourceID, spec)
 	if err != nil {
-		stopBodyHooks(stops)
 		return nil, nil, err
 	}
 	if err := r.registerAttemptCallbacks(inst, undo, stops); err != nil {
@@ -456,6 +446,13 @@ func (r *BodyRound) admitLocked(ctx context.Context, sourceID string, spec bodyR
 	if req == nil || r.service.cfg.Now == nil {
 		return nil, nil, nil, bodyCommitUndo{}, errServiceClosed
 	}
+	var stops []func() bool
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			stopBodyHooks(stops)
+		}
+	}()
 	req.mu.Lock()
 	defer req.mu.Unlock()
 	session, err := r.checkRequestLocked(sourceID, spec)
@@ -469,13 +466,13 @@ func (r *BodyRound) admitLocked(ctx context.Context, sourceID string, spec bodyR
 	if err := r.doneErr(ctx); err != nil {
 		return nil, nil, nil, bodyCommitUndo{}, err
 	}
-	stops := req.retireEndedLocked(now)
+	req.retireEndedLocked(now, &stops)
 	inst, err := r.prepareLocked(ctx, now, session, spec)
 	if err != nil {
-		return stops, nil, nil, bodyCommitUndo{}, err
+		return nil, nil, nil, bodyCommitUndo{}, err
 	}
-	undo := r.commitLocked(inst, now)
-	return stops, inst, session.transport, undo, nil
+	handedOff = true
+	return stops, inst, session.transport, r.commitLocked(inst, now), nil
 }
 
 // checkRequestLocked validates round state, source membership, connection liveness, and domain/eligibility.
@@ -516,10 +513,7 @@ func (r *BodyRound) prepareLocked(ctx context.Context, now time.Time, session *b
 	if err := r.checkAssignableLocked(session, spec); err != nil {
 		return nil, err
 	}
-	return &bodyAttempt{
-		round: *r, session: session, ctx: ctx, hash: spec.hash,
-		wireBytes: spec.wireBytes, discovery: spec.discovery, deadline: deadline,
-	}, nil
+	return &bodyAttempt{round: *r, session: session, ctx: ctx, hash: spec.hash, wireBytes: spec.wireBytes, discovery: spec.discovery, deadline: deadline}, nil
 }
 
 // attemptDeadline enforces clock-domain consistency, RD cutoff, and exact D = min(now+AttemptLifetime, RD).
@@ -565,10 +559,7 @@ func (r *BodyRound) admissionDelta(spec bodyRequestSpec) (bodyUnitVector, bodyUn
 		delta := bodyUnitVector{unitBodyLocatorDiscoveries: 1, unitBodyPendingNetworkBytes: spec.wireBytes}
 		return delta, delta
 	}
-	perPeer := bodyUnitVector{
-		unitBodyCurrentAssignments: 1, unitBodyPendingDistinctHashes: 1,
-		unitBodySourceAttempts: 1, unitBodyPendingNetworkBytes: spec.wireBytes,
-	}
+	perPeer := bodyUnitVector{unitBodyCurrentAssignments: 1, unitBodyPendingDistinctHashes: 1, unitBodySourceAttempts: 1, unitBodyPendingNetworkBytes: spec.wireBytes}
 	global := perPeer
 	if _, seen := r.hashes[spec.hash]; seen {
 		global[unitBodyPendingDistinctHashes] = 0
