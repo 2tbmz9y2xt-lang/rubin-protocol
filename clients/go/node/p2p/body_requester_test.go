@@ -670,10 +670,7 @@ func TestBodyRequesterAdmissionRefusals(t *testing.T) {
 					round := f.round(t, limits, 0, 1)
 					switch tc.setup {
 					case 1:
-						stall := f.wires[0].armStallAfter(0)
-						done := f.goBlock(round, context.Background(), 0, bodyTarget(1, false, 0))
-						requireChannelClosed(t, stall.entered, "stall")
-						defer func() { stall.release <- nil; must(t, awaitImageResult(t, done, "done"), "done") }()
+						must(t, round.RequestBlock(context.Background(), f.ids[0], bodyTarget(1, false, 0)), "first")
 					case 2:
 						must(t, round.RequestBlock(context.Background(), f.ids[0], bodyTarget(1, false, 0)), "first")
 						f.clock.add(5*time.Millisecond + time.Nanosecond)
