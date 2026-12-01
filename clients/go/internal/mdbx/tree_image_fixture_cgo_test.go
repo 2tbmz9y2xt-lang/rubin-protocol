@@ -1206,27 +1206,24 @@ func TestTreeImageTruthV1(t *testing.T) {
 	t.Run("section drift", func(t *testing.T) {
 		gen4Canonical := append(tiMetaKey9(0, 4)[1:], bytes.Repeat([]byte{0x44}, 32)...)
 		for _, row := range []struct {
-			name      string
-			mode      uint32
-			rank      uint8
-			key       []byte
-			wantStage UpdateStage
-			wantDiag  string
+			name, wantDiag string
+			mode           uint32
+			rank           uint8
+			key            []byte
+			wantStage      UpdateStage
 		}{
-			{"mode 14 counter gen 1", 14, 0, tiMetaKey9(0x10, 1), UpdateStagePrewrite, "OLD/write snapshot mismatch"},
-			{"mode 14 rank 1 gen 3", 14, 1, tdUTXOKey(3, [32]byte{0xaa}, 7), UpdateStagePrewrite, "OLD/write snapshot mismatch"},
-			{"mode 14 rank 7 gen 1", 14, 7, tiMetaKey9(0, 1)[1:], UpdateStagePrewrite, "OLD/write snapshot mismatch"},
-			{"mode 13 meta 0x01", 13, 0, []byte{1}, UpdateStageWriteStartedDefinitelyPrecommit, "final update image mismatch"},
-			{"mode 13 rank 2 gen 4", 13, 2, gen4Canonical, UpdateStageWriteStartedDefinitelyPrecommit, "final update image mismatch"},
-			{"mode 13 rank 8 gen 2", 13, 8, append(tiMetaKey9(0, 2)[1:], 1), UpdateStageWriteStartedDefinitelyPrecommit, "final update image mismatch"},
+			{"mode 14 counter gen 1", "OLD/write snapshot mismatch", 14, 0, tiMetaKey9(0x10, 1), UpdateStagePrewrite},
+			{"mode 14 rank 1 gen 3", "OLD/write snapshot mismatch", 14, 1, tdUTXOKey(3, [32]byte{0xaa}, 7), UpdateStagePrewrite},
+			{"mode 14 rank 7 gen 1", "OLD/write snapshot mismatch", 14, 7, tiMetaKey9(0, 1)[1:], UpdateStagePrewrite},
+			{"mode 13 meta 0x01", "final update image mismatch", 13, 0, []byte{1}, UpdateStageWriteStartedDefinitelyPrecommit},
+			{"mode 13 rank 2 gen 4", "final update image mismatch", 13, 2, gen4Canonical, UpdateStageWriteStartedDefinitelyPrecommit},
+			{"mode 13 rank 8 gen 2", "final update image mismatch", 13, 8, append(tiMetaKey9(0, 2)[1:], 1), UpdateStageWriteStartedDefinitelyPrecommit},
 		} {
 			t.Run(row.name, func(t *testing.T) {
 				s, path, dbID := treeNativeStore(t)
 				orig00, orig01, orig03 := tiReadBaseMeta(t, s)
 				o, recs := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, chainID, genesisHash)
-				pub := TreeImagePublicationV1{Tag: 1, Authority: auth512, RecordLimit: 6, Replay: func(_ *Reader, yield func(TreeImageRecordV1) error) error {
-					return tiYieldStream(recs, yield)
-				}}
+				pub := tiFirstInstallPub(auth512, recs, nil)
 				var out tiOutcome
 				evidence, err := fixtureLargeFault(s, row.mode, row.rank, row.key, func() {
 					out = tiCall(s, o, LaneOperation, 1, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
@@ -1249,9 +1246,9 @@ func TestTreeImageTruthV1(t *testing.T) {
 						t.Fatal("mode 14 reopen published a Store")
 					}
 					treeNativeIntegrity(t, openErr, operationOpen, nil)
-					return
+				} else {
+					tiVerifyReopenEmpty(t, path, dbID, orig00, orig01, orig03)
 				}
-				tiVerifyReopenEmpty(t, path, dbID, orig00, orig01, orig03)
 			})
 		}
 	})
@@ -1262,10 +1259,7 @@ func TestTreeImageTruthV1(t *testing.T) {
 		o := reservationFilled(t, 136999)
 		baseLive := specRMin - 136999
 		recs, replays := tiCgoStream(t, dbID, chainID, genesisHash), 0
-		pub := TreeImagePublicationV1{Tag: 1, Authority: auth512, RecordLimit: 6, Replay: func(_ *Reader, yield func(TreeImageRecordV1) error) error {
-			replays++
-			return tiYieldStream(recs, yield)
-		}}
+		pub := tiFirstInstallPub(auth512, recs, &replays)
 		var out tiOutcome
 		evidence, err := fixtureLargeFault(s, 28, 0, tiMetaKey9(0x10, 1), func() {
 			out = tiCall(s, o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
@@ -1284,10 +1278,7 @@ func TestTreeImageTruthV1(t *testing.T) {
 		s, path, dbID := treeNativeStore(t)
 		orig00, orig01, orig03 := tiReadBaseMeta(t, s)
 		o, recs, replays := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, chainID, genesisHash), 0
-		pub := TreeImagePublicationV1{Tag: 1, Authority: auth512, RecordLimit: 6, Replay: func(_ *Reader, yield func(TreeImageRecordV1) error) error {
-			replays++
-			return tiYieldStream(recs, yield)
-		}}
+		pub := tiFirstInstallPub(auth512, recs, &replays)
 		var out tiOutcome
 		evidence, err := fixtureLargeFault(s, 1, 0, []byte{0}, func() {
 			out = tiCall(s, o, LaneOperation, 1, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
@@ -1308,6 +1299,8 @@ type tiLifecycleCell struct {
 	outcome string
 	mode    uint32
 	hold    uint64
+	p3Pre   bool
+	p3Count int
 }
 
 func tiSectionLifecycle(t *testing.T) {
@@ -1315,37 +1308,50 @@ func tiSectionLifecycle(t *testing.T) {
 	appModes := []string{"error", "typed-nil", "wrapped", "panic", "panic-nil", "goexit"}
 	cleanModes := append(append([]string(nil), appModes...), "recorded-panic", "recorded-goexit", "record", "bound", "incomplete")
 	abortModes := append(append([]string(nil), appModes...), "recorded-goexit")
-	for _, pass := range []int{2, 3, 4} {
+	addRound := func(pass int, p3Pre bool, count int) {
 		for _, out := range cleanModes {
-			cells = append(cells, tiLifecycleCell{pass, out, 0, 1})
+			if !p3Pre || out != "bound" {
+				cells = append(cells, tiLifecycleCell{pass: pass, outcome: out, hold: 1, p3Pre: p3Pre, p3Count: count})
+			}
 		}
 		for _, mode := range []uint32{9, 10} {
 			for _, out := range abortModes {
-				cells = append(cells, tiLifecycleCell{pass, out, mode, 1})
+				cells = append(cells, tiLifecycleCell{pass: pass, outcome: out, mode: mode, hold: 1, p3Pre: p3Pre, p3Count: count})
 			}
 		}
 		for _, out := range []string{"panic", "goexit"} {
-			cells = append(cells, tiLifecycleCell{pass, out, 2, 1})
+			cells = append(cells, tiLifecycleCell{pass: pass, outcome: out, mode: 2, hold: 1, p3Pre: p3Pre, p3Count: count})
 		}
+	}
+	for _, pass := range []int{2, 3, 4} {
+		addRound(pass, false, 0)
+	}
+	for _, count := range []int{0, 3} {
+		addRound(3, true, count)
 	}
 	readbackApps := append(append([]string(nil), appModes...), "recorded-goexit", "record", "bound", "incomplete")
 	for _, mode := range []uint32{12, 16, 15, 19} {
 		for _, out := range readbackApps {
-			cells = append(cells, tiLifecycleCell{5, out, mode, 1})
+			cells = append(cells, tiLifecycleCell{pass: 5, outcome: out, mode: mode, hold: 1})
 		}
 	}
 	cells = append(cells,
-		tiLifecycleCell{3, "panic", 0, 0},
-		tiLifecycleCell{3, "error", 9, 0},
-		tiLifecycleCell{4, "goexit", 10, 0},
-		tiLifecycleCell{5, "goexit", 12, 0},
-		tiLifecycleCell{5, "panic", 16, 0},
-		tiLifecycleCell{5, "error", 15, 0},
+		tiLifecycleCell{3, "panic", 0, 0, true, 0},
+		tiLifecycleCell{3, "error", 9, 0, true, 3},
+		tiLifecycleCell{3, "goexit", 10, 0, true, 3},
+		tiLifecycleCell{3, "panic", 0, 0, false, 0},
+		tiLifecycleCell{3, "error", 9, 0, false, 0},
+		tiLifecycleCell{4, "goexit", 10, 0, false, 0},
+		tiLifecycleCell{5, "goexit", 12, 0, false, 0},
+		tiLifecycleCell{5, "panic", 16, 0, false, 0},
+		tiLifecycleCell{5, "error", 15, 0, false, 0},
 	)
 	for _, c := range cells {
-		t.Run(fmt.Sprintf("pass%d/%s/mode%d/hold%d", c.pass, c.outcome, c.mode, c.hold), func(t *testing.T) {
-			tiRunSectionLifecycleCell(t, c)
-		})
+		name := fmt.Sprintf("pass%d/%s/mode%d/hold%d", c.pass, c.outcome, c.mode, c.hold)
+		if c.p3Pre {
+			name = fmt.Sprintf("pass3/pre%d/%s/mode%d/hold%d", c.p3Count, c.outcome, c.mode, c.hold)
+		}
+		t.Run(name, func(t *testing.T) { tiRunSectionLifecycleCell(t, c) })
 	}
 }
 
@@ -1401,12 +1407,14 @@ func tiRunSectionLifecycleCell(t *testing.T, c tiLifecycleCell) {
 		}
 		if c.pass == 3 || c.outcome == "bound" || c.outcome == "incomplete" {
 			n := len(stream)
-			if c.pass == 3 && c.outcome != "bound" {
+			if c.pass == 3 && c.p3Pre {
+				n = c.p3Count
+			} else if c.pass == 3 && c.outcome != "bound" {
 				n = 4
 			} else if c.outcome == "incomplete" {
 				n = 5
 			}
-			for i := 0; i < n; i++ {
+			for i := range n {
 				if err := yield(stream[i]); err != nil {
 					yieldErr = err
 					return err
@@ -1422,7 +1430,11 @@ func tiRunSectionLifecycleCell(t *testing.T, c tiLifecycleCell) {
 		}
 		switch c.outcome {
 		case "record":
-			bad := stream[0]
+			idx := 0
+			if c.pass == 3 && c.p3Pre {
+				idx = c.p3Count
+			}
+			bad := stream[idx]
 			bad.Kind = 0
 			yieldErr = yield(bad)
 			return yieldErr
@@ -1519,10 +1531,11 @@ func tiVerifyLifecycleUnwindAndState(t *testing.T, c tiLifecycleCell, s *Store, 
 	t.Helper()
 	unwound := c.outcome == "panic" || c.outcome == "panic-nil" || c.outcome == "goexit" || c.outcome == "recorded-panic" || c.outcome == "recorded-goexit"
 	primary, hasPrimary := tiExpectedPrimary(c, appErr, recordedErr, yieldErr)
+	hasWrite := c.pass == 4 || (c.pass == 3 && !c.p3Pre)
 	wantTruth, wantStage, wantCommits := CommitTruthOld, UpdateStagePrewrite, uint32(0)
 	if c.pass == 5 {
 		wantTruth, wantStage, wantCommits = CommitTruthUnknown, UpdateStageCommitMayHaveCrossed, 1
-	} else if c.pass >= 3 {
+	} else if hasWrite {
 		wantStage = UpdateStageWriteStartedDefinitelyPrecommit
 	}
 	if evidence.commits != wantCommits {
@@ -1539,25 +1552,25 @@ func tiVerifyLifecycleUnwindAndState(t *testing.T, c tiLifecycleCell, s *Store, 
 		tiAccountKept(t, out)
 		errToCheck = out.r.err
 	}
+	wantState := storeCLOSED
+	if c.mode == 10 || c.mode == 2 || c.mode == 15 || c.mode == 19 {
+		wantState = storePOISONEDTHREAD
+	}
+	if c.pass < 5 && !unwound && c.mode == 0 {
+		tiCheckOutcomePart(t, c.outcome, errToCheck, appErr)
+	}
+	if c.pass < 5 && c.mode == 0 && !hasPrimary {
+		if s.state != storeOPEN || s.terminal != nil {
+			t.Fatalf("clean unwind state=%s terminal=%v", s.state, s.terminal)
+		}
+		tiCheckViewAndTree(t, s, o, nil, false)
+		mustEnvironment(t, s.Close())
+		return
+	}
+	if s.state != wantState || any(s.terminal) != any(errToCheck) || s.terminalTruth != wantTruth {
+		t.Fatalf("state=%s (want %s) terminal=%v err=%v truth=%d", s.state, wantState, s.terminal, errToCheck, s.terminalTruth)
+	}
 	if c.pass < 5 {
-		if !unwound && c.mode == 0 {
-			tiCheckOutcomePart(t, c.outcome, errToCheck, appErr)
-		}
-		if c.mode == 0 && !hasPrimary {
-			if s.state != storeOPEN || s.terminal != nil {
-				t.Fatalf("clean unwind state=%s terminal=%v", s.state, s.terminal)
-			}
-			tiCheckViewAndTree(t, s, o, nil, false)
-			mustEnvironment(t, s.Close())
-			return
-		}
-		wantState := storeCLOSED
-		if c.mode == 10 || c.mode == 2 {
-			wantState = storePOISONEDTHREAD
-		}
-		if s.state != wantState || any(s.terminal) != any(errToCheck) || s.terminalTruth != CommitTruthOld {
-			t.Fatalf("state=%s (want %s) terminal=%v err=%v truth=%d", s.state, wantState, s.terminal, errToCheck, s.terminalTruth)
-		}
 		if c.mode == 0 {
 			tiCheckOutcomePart(t, c.outcome, errToCheck, primary)
 		} else {
@@ -1566,13 +1579,6 @@ func tiVerifyLifecycleUnwindAndState(t *testing.T, c tiLifecycleCell, s *Store, 
 	} else {
 		if c.mode == 12 && c.outcome == "goexit" && (postCalls-preExitCalls != 3 || evidence.aborts != 1) {
 			t.Fatalf("crossing goexit calls delta=%d (want 3) aborts=%d", postCalls-preExitCalls, evidence.aborts)
-		}
-		wantState := storeCLOSED
-		if c.mode == 15 || c.mode == 19 {
-			wantState = storePOISONEDTHREAD
-		}
-		if s.state != wantState || any(s.terminal) != any(errToCheck) || s.terminalTruth != CommitTruthUnknown {
-			t.Fatalf("state=%s (want %s) terminal=%v err=%v truth=%d", s.state, wantState, s.terminal, errToCheck, s.terminalTruth)
 		}
 		ce, ok := any(errToCheck).(*CommitError)
 		if !ok || ce.Truth != CommitTruthUnknown {
