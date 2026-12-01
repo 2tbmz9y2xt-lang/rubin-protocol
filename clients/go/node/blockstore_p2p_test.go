@@ -3,9 +3,16 @@ package node
 import (
 	"context"
 	"encoding/hex"
+	"errors"
+	"fmt"
+	"math"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus"
 )
@@ -304,5 +311,269 @@ func TestHashesAfterLocators_EmptyLocators(t *testing.T) {
 	// Empty locators → start from 0
 	if len(hashes) == 0 {
 		t.Fatal("expected hashes")
+	}
+}
+
+func TestHashesAfterLocators_ConcurrentReorgCoherence(t *testing.T) {
+	store := mustCreateBlockStore(t, filepath.Join(t.TempDir(), "blockstore"))
+	genesisHash, _ := mustPutBlock(t, store, 0, 0x40, 1, []byte("g0"))
+	alphaOne, _ := mustPutBlock(t, store, 1, 0x41, 2, []byte("a1"))
+	alphaTwo, _ := mustPutBlock(t, store, 2, 0x42, 3, []byte("a2"))
+	alphaThree, _ := mustPutBlock(t, store, 3, 0x43, 4, []byte("a3"))
+	betaOne, _ := mustPutBlock(t, store, 1, 0x51, 5, []byte("b1"))
+	betaTwo, _ := mustPutBlock(t, store, 2, 0x52, 6, []byte("b2"))
+	betaThree, _ := mustPutBlock(t, store, 3, 0x53, 7, []byte("b3"))
+
+	branchAlpha := []string{
+		hex.EncodeToString(genesisHash[:]),
+		hex.EncodeToString(alphaOne[:]),
+		hex.EncodeToString(alphaTwo[:]),
+		hex.EncodeToString(alphaThree[:]),
+	}
+	branchBeta := []string{
+		hex.EncodeToString(genesisHash[:]),
+		hex.EncodeToString(betaOne[:]),
+		hex.EncodeToString(betaTwo[:]),
+		hex.EncodeToString(betaThree[:]),
+	}
+	wantAlpha := [][32]byte{alphaOne, alphaTwo, alphaThree}
+	wantBeta := [][32]byte{betaOne, betaTwo, betaThree}
+
+	if err := store.RestoreCanonicalIndex(branchAlpha); err != nil {
+		t.Fatalf("RestoreCanonicalIndex(initial): %v", err)
+	}
+
+	stop := make(chan struct{})
+	errCh := make(chan error, 8)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 150; i++ {
+			target := branchBeta
+			if i%2 == 1 {
+				target = branchAlpha
+			}
+			if err := store.RestoreCanonicalIndex(target); err != nil {
+				errCh <- fmt.Errorf("RestoreCanonicalIndex(%d): %w", i, err)
+				return
+			}
+		}
+		close(stop)
+	}()
+
+	for r := 0; r < 4; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			locators := [][32]byte{genesisHash}
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				got, err := store.HashesAfterLocators(locators, [32]byte{}, 10)
+				if err != nil {
+					errCh <- fmt.Errorf("HashesAfterLocators: %w", err)
+					return
+				}
+				if !slices.Equal(got, wantAlpha) && !slices.Equal(got, wantBeta) {
+					errCh <- fmt.Errorf("mixed branch page: %x", got)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestBlockStoreCanonicalSnapshotCoherence(t *testing.T) {
+	t.Run("barrier blocks writer until single read lock finishes", func(t *testing.T) {
+		store := mustCreateBlockStore(t, filepath.Join(t.TempDir(), "blockstore"))
+		genesisHash, _ := mustPutBlock(t, store, 0, 0x60, 1, []byte("g0"))
+		alphaOne, _ := mustPutBlock(t, store, 1, 0x61, 2, []byte("a1"))
+		alphaTwo, _ := mustPutBlock(t, store, 2, 0x62, 3, []byte("a2"))
+		betaOne, _ := mustPutBlock(t, store, 1, 0x63, 4, []byte("b1"))
+		betaTwo, _ := mustPutBlock(t, store, 2, 0x64, 5, []byte("b2"))
+		branchAlpha := []string{
+			hex.EncodeToString(genesisHash[:]),
+			hex.EncodeToString(alphaOne[:]),
+			hex.EncodeToString(alphaTwo[:]),
+		}
+		branchBeta := []string{
+			hex.EncodeToString(genesisHash[:]),
+			hex.EncodeToString(betaOne[:]),
+			hex.EncodeToString(betaTwo[:]),
+		}
+		if err := store.RestoreCanonicalIndex(branchAlpha); err != nil {
+			t.Fatalf("RestoreCanonicalIndex(alpha): %v", err)
+		}
+
+		writerDone := make(chan error, 1)
+		err := store.WithCanonicalSnapshot(func(snap *CanonicalSnapshot) error {
+			h1, ok, err := snap.HashAt(1)
+			if err != nil || !ok || h1 != alphaOne {
+				t.Fatalf("HashAt(1)=(%x,%v,%v), want %x", h1, ok, err, alphaOne)
+			}
+			go func() {
+				writerDone <- store.RestoreCanonicalIndex(branchBeta)
+			}()
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				if !store.stateMu.TryRLock() {
+					break
+				}
+				store.stateMu.RUnlock()
+				runtime.Gosched()
+			}
+			if store.stateMu.TryRLock() {
+				store.stateMu.RUnlock()
+				t.Fatal("writer did not block on stateMu.Lock during active snapshot")
+			}
+			select {
+			case wErr := <-writerDone:
+				t.Fatalf("writer completed before snapshot released: %v", wErr)
+			default:
+			}
+			h2, ok, err := snap.HashAt(2)
+			if err != nil || !ok || h2 != alphaTwo {
+				t.Fatalf("HashAt(2)=(%x,%v,%v), want %x", h2, ok, err, alphaTwo)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("WithCanonicalSnapshot: %v", err)
+		}
+		if wErr := <-writerDone; wErr != nil {
+			t.Fatalf("RestoreCanonicalIndex(beta): %v", wErr)
+		}
+		after, err := store.HashesAfterLocators([][32]byte{genesisHash}, [32]byte{}, 10)
+		if err != nil {
+			t.Fatalf("HashesAfterLocators(after reorg): %v", err)
+		}
+		if !slices.Equal(after, [][32]byte{betaOne, betaTwo}) {
+			t.Fatalf("post-reorg hashes=%x, want beta branch", after)
+		}
+	})
+
+	t.Run("stale cache resolves without lock upgrade", func(t *testing.T) {
+		store := mustCreateBlockStore(t, filepath.Join(t.TempDir(), "blockstore"))
+		genesisHash, _ := mustPutBlock(t, store, 0, 0x70, 1, []byte("g0"))
+		oneHash, _ := mustPutBlock(t, store, 1, 0x71, 2, []byte("b1"))
+		twoHash, _ := mustPutBlock(t, store, 2, 0x72, 3, []byte("b2"))
+		unknown := [32]byte{0xee}
+
+		store.canonicalHeightByHash[twoHash] = 0
+		store.canonicalHeightByHash[unknown] = 99
+
+		err := store.WithCanonicalSnapshot(func(snap *CanonicalSnapshot) error {
+			h, found, err := snap.LookupLocator(twoHash)
+			if err != nil || !found || h != 2 {
+				t.Fatalf("LookupLocator(twoHash)=(%d,%v,%v), want (2,true,nil)", h, found, err)
+			}
+			if _, found, err := snap.LookupLocator(unknown); err != nil || found {
+				t.Fatalf("LookupLocator(unknown)=(%v,%v), want (false,nil)", found, err)
+			}
+			h, found, err = snap.LookupLocator(oneHash)
+			if err != nil || !found || h != 1 {
+				t.Fatalf("LookupLocator(oneHash)=(%d,%v,%v), want (1,true,nil)", h, found, err)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("WithCanonicalSnapshot: %v", err)
+		}
+		if store.canonicalHeightByHash[twoHash] != 0 {
+			t.Fatalf("canonicalHeightByHash mutated under RLock: got %d, want 0", store.canonicalHeightByHash[twoHash])
+		}
+		got, err := store.HashesAfterLocators([][32]byte{oneHash, genesisHash}, [32]byte{}, math.MaxUint64)
+		if err != nil || !slices.Equal(got, [][32]byte{twoHash}) {
+			t.Fatalf("HashesAfterLocators=(%x,%v), want [%x]", got, err, twoHash)
+		}
+	})
+
+	t.Run("panic unwind expires snapshot and releases read lock", func(t *testing.T) {
+		store := mustCreateBlockStore(t, filepath.Join(t.TempDir(), "blockstore"))
+		genesisHash, _ := mustPutBlock(t, store, 0, 0x74, 1, []byte("g0"))
+		var leaked *CanonicalSnapshot
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			_ = store.WithCanonicalSnapshot(func(snap *CanonicalSnapshot) error {
+				leaked = snap
+				if !snap.HasTip() {
+					t.Fatal("expected HasTip true inside callback")
+				}
+				panic("snapshot callback panic")
+			})
+		}()
+		if recovered != "snapshot callback panic" {
+			t.Fatalf("recovered=%v, want callback panic", recovered)
+		}
+		if !store.stateMu.TryLock() {
+			t.Fatal("stateMu remained locked after callback panic")
+		}
+		store.stateMu.Unlock()
+		assertSnapshotClosed(t, leaked, genesisHash)
+	})
+
+	t.Run("nil empty and boundary snapshot cases", func(t *testing.T) {
+		var nilStore *BlockStore
+		if err := nilStore.WithCanonicalSnapshot(func(*CanonicalSnapshot) error { return nil }); err == nil {
+			t.Fatal("expected error for nil blockstore")
+		}
+		store := mustCreateBlockStore(t, filepath.Join(t.TempDir(), "blockstore"))
+		if err := store.WithCanonicalSnapshot(nil); err == nil {
+			t.Fatal("expected error for nil callback")
+		}
+		assertSnapshotClosed(t, nil, [32]byte{})
+		if hashes, err := store.HashesAfterLocators(nil, [32]byte{}, 10); err != nil || len(hashes) != 0 {
+			t.Fatalf("empty store HashesAfterLocators=(%x,%v), want empty", hashes, err)
+		}
+		err := store.WithCanonicalSnapshot(func(snap *CanonicalSnapshot) error {
+			if snap.HasTip() || snap.TipHeight() != 0 {
+				t.Fatalf("empty snapshot HasTip=%v TipHeight=%d", snap.HasTip(), snap.TipHeight())
+			}
+			if _, found, err := snap.LookupLocator([32]byte{0x01}); err != nil || found {
+				t.Fatalf("empty snapshot LookupLocator=(%v,%v)", found, err)
+			}
+			if _, ok, err := snap.HashAt(0); err != nil || ok {
+				t.Fatalf("empty snapshot HashAt(0)=(%v,%v)", ok, err)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("WithCanonicalSnapshot(empty): %v", err)
+		}
+
+		genesisHash, _ := mustPutBlock(t, store, 0, 0x76, 1, []byte("g0"))
+		oneHash, _ := mustPutBlock(t, store, 1, 0x77, 2, []byte("b1"))
+		if got, err := store.HashesAfterLocators([][32]byte{oneHash, genesisHash}, [32]byte{}, 10); err != nil || len(got) != 0 {
+			t.Fatalf("tip-first locator fell through: got=%x err=%v", got, err)
+		}
+		store.index.Canonical[0] = "zz"
+		if _, err := store.HashesAfterLocators([][32]byte{{0x99}}, [32]byte{}, 10); err == nil {
+			t.Fatal("expected malformed canonical hex error")
+		}
+	})
+}
+
+func assertSnapshotClosed(t *testing.T, snap *CanonicalSnapshot, probeHash [32]byte) {
+	t.Helper()
+	if snap.HasTip() || snap.TipHeight() != 0 {
+		t.Fatalf("closed snapshot HasTip=%v TipHeight=%d", snap.HasTip(), snap.TipHeight())
+	}
+	if _, _, err := snap.LookupLocator(probeHash); !errors.Is(err, errExpiredCanonicalSnapshot) {
+		t.Fatalf("closed LookupLocator err=%v, want %v", err, errExpiredCanonicalSnapshot)
+	}
+	if _, _, err := snap.HashAt(0); !errors.Is(err, errExpiredCanonicalSnapshot) {
+		t.Fatalf("closed HashAt err=%v, want %v", err, errExpiredCanonicalSnapshot)
 	}
 }

@@ -3,6 +3,7 @@ package node
 import (
 	"errors"
 	"fmt"
+	"sync/atomic"
 )
 
 func (bs *BlockStore) FindCanonicalHeight(blockHash [32]byte) (uint64, bool, error) {
@@ -157,54 +158,194 @@ func previousLocatorHeight(height uint64, step uint64, appended int) (uint64, ui
 	return height - step, step
 }
 
+const defaultHashesAfterLocatorsLimit uint64 = 128
+
+var errExpiredCanonicalSnapshot = errors.New("canonical snapshot expired")
+
+// CanonicalSnapshot exposes a single read-locked canonical view during
+// WithCanonicalSnapshot and fails closed once the callback returns.
+type CanonicalSnapshot struct {
+	bs     *BlockStore
+	byHash map[[32]byte]uint64
+	closed atomic.Bool
+}
+
+// WithCanonicalSnapshot invokes fn under one BlockStore read lock, marks the
+// snapshot expired, and releases the read lock before returning.
+func (bs *BlockStore) WithCanonicalSnapshot(fn func(*CanonicalSnapshot) error) error {
+	if bs == nil {
+		return errors.New("nil blockstore")
+	}
+	if fn == nil {
+		return errors.New("nil canonical snapshot callback")
+	}
+	bs.stateMu.RLock()
+	snap := &CanonicalSnapshot{bs: bs}
+	defer func() {
+		snap.closed.Store(true)
+		bs.stateMu.RUnlock()
+	}()
+	return fn(snap)
+}
+
+func (s *CanonicalSnapshot) openStore() (*BlockStore, error) {
+	if s == nil || s.bs == nil || s.closed.Load() {
+		return nil, errExpiredCanonicalSnapshot
+	}
+	return s.bs, nil
+}
+
+// HasTip reports whether the active snapshot contains at least one canonical block.
+func (s *CanonicalSnapshot) HasTip() bool {
+	bs, err := s.openStore()
+	if err != nil {
+		return false
+	}
+	return len(bs.index.Canonical) > 0
+}
+
+// TipHeight returns the canonical tip height for the active snapshot, or 0.
+func (s *CanonicalSnapshot) TipHeight() uint64 {
+	bs, err := s.openStore()
+	if err != nil {
+		return 0
+	}
+	height, ok := canonicalTipHeight(bs.index.Canonical)
+	if !ok {
+		return 0
+	}
+	return height
+}
+
+// LookupLocator resolves blockHash against the active snapshot without
+// upgrading the read lock.
+func (s *CanonicalSnapshot) LookupLocator(blockHash [32]byte) (uint64, bool, error) {
+	bs, err := s.openStore()
+	if err != nil {
+		return 0, false, err
+	}
+	if len(bs.index.Canonical) == 0 {
+		return 0, false, nil
+	}
+	if s.byHash != nil {
+		height, ok := s.byHash[blockHash]
+		return height, ok, nil
+	}
+	if height, found, err := s.lookupCachedLocator(bs, blockHash); err != nil || found {
+		return height, found, err
+	}
+	return s.lookupLocatorByIndex(bs, blockHash)
+}
+
+func (s *CanonicalSnapshot) lookupCachedLocator(bs *BlockStore, blockHash [32]byte) (uint64, bool, error) {
+	cachedHeight, ok := bs.canonicalHeightByHash[blockHash]
+	if !ok || cachedHeight >= uint64(len(bs.index.Canonical)) {
+		return 0, false, nil
+	}
+	hash, err := bs.canonicalHashAtLocked(cachedHeight)
+	if err != nil {
+		return 0, false, err
+	}
+	if hash != blockHash {
+		return 0, false, nil
+	}
+	return cachedHeight, true, nil
+}
+
+func (s *CanonicalSnapshot) lookupLocatorByIndex(bs *BlockStore, blockHash [32]byte) (uint64, bool, error) {
+	byHash, err := buildCanonicalHeightIndex(bs.index.Canonical)
+	if err != nil {
+		return 0, false, err
+	}
+	s.byHash = byHash
+	height, ok := byHash[blockHash]
+	return height, ok, nil
+}
+
+// HashAt returns the canonical block hash at height in the active snapshot.
+func (s *CanonicalSnapshot) HashAt(height uint64) ([32]byte, bool, error) {
+	var zero [32]byte
+	bs, err := s.openStore()
+	if err != nil {
+		return zero, false, err
+	}
+	if height >= uint64(len(bs.index.Canonical)) {
+		return zero, false, nil
+	}
+	hash, err := bs.canonicalHashAtLocked(height)
+	if err != nil {
+		return zero, false, err
+	}
+	return hash, true, nil
+}
+
+// HashesAfterLocators resolves locatorHashes in received order and returns up to
+// limit ascending canonical hashes from one coherent read-locked snapshot.
 func (bs *BlockStore) HashesAfterLocators(locatorHashes [][32]byte, stopHash [32]byte, limit uint64) ([][32]byte, error) {
 	if bs == nil {
 		return nil, errors.New("nil blockstore")
 	}
 	if limit == 0 {
-		limit = 128
+		limit = defaultHashesAfterLocatorsLimit
 	}
-	tipHeight, _, ok, err := bs.Tip()
-	if err != nil || !ok {
-		return nil, err
-	}
-	return computeHashesAfterLocators(bs, locatorHashes, stopHash, tipHeight, limit)
-}
-
-func computeHashesAfterLocators(bs *BlockStore, locatorHashes [][32]byte, stopHash [32]byte, tipHeight uint64, limit uint64) ([][32]byte, error) {
-	startHeight, err := bs.firstHeightAfterLocators(locatorHashes)
+	var hashes [][32]byte
+	err := bs.WithCanonicalSnapshot(func(snap *CanonicalSnapshot) error {
+		var snapErr error
+		hashes, snapErr = bs.hashesAfterLocatorsLocked(snap, locatorHashes, stopHash, limit)
+		return snapErr
+	})
 	if err != nil {
 		return nil, err
 	}
-	return bs.canonicalHashesInRange(startHeight, tipHeight, stopHash, limit)
+	return hashes, nil
 }
 
-func (bs *BlockStore) firstHeightAfterLocators(locatorHashes [][32]byte) (uint64, error) {
+func (bs *BlockStore) hashesAfterLocatorsLocked(snap *CanonicalSnapshot, locatorHashes [][32]byte, stopHash [32]byte, limit uint64) ([][32]byte, error) {
+	if !snap.HasTip() {
+		return nil, nil
+	}
+	tipHeight := snap.TipHeight()
+	startHeight, ok, err := snap.startHeightAfterLocators(locatorHashes, tipHeight)
+	if err != nil || !ok {
+		return nil, err
+	}
+	return bs.copyCanonicalPrefixLocked(startHeight, tipHeight, stopHash, limit)
+}
+
+func (s *CanonicalSnapshot) startHeightAfterLocators(locatorHashes [][32]byte, tipHeight uint64) (uint64, bool, error) {
 	for _, locator := range locatorHashes {
-		height, found, err := bs.FindCanonicalHeight(locator)
+		matchHeight, found, err := s.LookupLocator(locator)
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
 		if found {
-			return height + 1, nil
+			if matchHeight >= tipHeight {
+				return 0, false, nil
+			}
+			return matchHeight + 1, true, nil
 		}
 	}
-	return 0, nil
+	return 0, true, nil
 }
 
-func (bs *BlockStore) canonicalHashesInRange(startHeight uint64, tipHeight uint64, stopHash [32]byte, limit uint64) ([][32]byte, error) {
+func (bs *BlockStore) copyCanonicalPrefixLocked(startHeight, tipHeight uint64, stopHash [32]byte, limit uint64) ([][32]byte, error) {
+	remainingMinusOne := tipHeight - startHeight
+	allocCap := limit
+	if remainingMinusOne < limit {
+		allocCap = remainingMinusOne + 1
+	}
 	var zero [32]byte
-	out := make([][32]byte, 0, limit)
-	for height := startHeight; height <= tipHeight && uint64(len(out)) < limit; height++ {
-		hash, exists, err := bs.CanonicalHash(height)
+	out := make([][32]byte, 0, allocCap)
+	for height := startHeight; ; height++ {
+		hash, err := bs.canonicalHashAtLocked(height)
 		if err != nil {
 			return nil, err
 		}
-		if !exists {
-			break
-		}
 		out = append(out, hash)
 		if stopHash != zero && hash == stopHash {
+			break
+		}
+		if uint64(len(out)) >= limit || height == tipHeight {
 			break
 		}
 	}
