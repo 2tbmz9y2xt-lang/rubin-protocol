@@ -31,7 +31,9 @@ var (
 	errBodyDiscoveryRetired  = errors.New("body requester: locator discovery retired")
 )
 
-// BodyUnits holds positive per-peer or aggregate round limits (RUBIN_L1_P2P_AUX.md Section 6.5).
+// BodyUnits holds positive per-peer or aggregate round limits (RUBIN_L1_P2P_AUX.md Section 6.5). Within a
+// round, CurrentAssignments releases on logical retirement and PendingNetworkBytes releases on send end or
+// pre-write rollback; PendingDistinctHashes, SourceAttempts, and LocatorDiscoveries are non-replenishable.
 type BodyUnits struct {
 	PendingDistinctHashes uint64
 	CurrentAssignments    uint64
@@ -53,8 +55,8 @@ type BodyTarget struct {
 	Height      uint64
 }
 
-// BodyRoundEnd records the terminal transition time, retry backoff, and source sessions of an ended round
-// (RUBIN_L1_P2P_AUX.md Sections 6.5 and 6.6).
+// BodyRoundEnd records the terminal transition time, retry backoff, and live peer snapshot captured when
+// a round ends (RUBIN_L1_P2P_AUX.md Sections 6.5 and 6.6).
 type BodyRoundEnd struct {
 	endTime      time.Time
 	retryBackoff time.Duration
@@ -115,7 +117,7 @@ type bodySession struct {
 	prunedBelowHeight uint64
 }
 
-type bodySessionSet struct{ ids map[*bodySession]struct{} }
+type bodySessionSet struct{ ids map[uint64]struct{} }
 
 type bodyAttemptKey struct {
 	hash    [32]byte
@@ -124,15 +126,27 @@ type bodyAttemptKey struct {
 
 type bodyRequester struct {
 	mu              sync.Mutex
+	nextPeerID      atomic.Uint64
 	sessions        map[*bodySession]struct{}
 	current         map[[32]byte]*bodyAttempt
 	activeDiscovery map[*bodySession]*bodyAttempt
-	drain           chan struct{}
 }
 
 // newBodyRequester constructs the dormant Service-level historical body acquisition registry.
 func newBodyRequester() *bodyRequester {
-	return &bodyRequester{sessions: make(map[*bodySession]struct{}), current: make(map[[32]byte]*bodyAttempt), activeDiscovery: make(map[*bodySession]*bodyAttempt), drain: make(chan struct{})}
+	return &bodyRequester{sessions: make(map[*bodySession]struct{}), current: make(map[[32]byte]*bodyAttempt), activeDiscovery: make(map[*bodySession]*bodyAttempt)}
+}
+
+// peerID returns the stable non-zero requester identifier assigned to p.
+func (req *bodyRequester) peerID(p *peer) uint64 {
+	if id := p.bodyPeerID.Load(); id != 0 {
+		return id
+	}
+	fresh := req.nextPeerID.Add(1)
+	if p.bodyPeerID.CompareAndSwap(0, fresh) {
+		return fresh
+	}
+	return p.bodyPeerID.Load()
 }
 
 type bodyAttempt struct {
@@ -163,13 +177,12 @@ type BodyRound struct {
 }
 
 type bodyRoundUsage struct {
-	global     bodyUnitVector
-	perPeer    map[*bodySession]*bodyUnitVector
-	attempted  map[bodyAttemptKey]struct{}
-	hashes     map[[32]byte]struct{}
-	sessionSet *bodySessionSet
-	closed     bool
-	end        BodyRoundEnd
+	global    bodyUnitVector
+	perPeer   map[*bodySession]*bodyUnitVector
+	attempted map[bodyAttemptKey]struct{}
+	hashes    map[[32]byte]struct{}
+	closed    bool
+	end       BodyRoundEnd
 }
 
 type bodyResolvedSource struct {
@@ -186,8 +199,8 @@ type bodyCommitUndo struct {
 // BeginBodyRound admits a body-acquisition round under one Service lease. It refuses a closed Service,
 // nil ctx, nonpositive limits/lifetimes, zero/invalid PrevEnd, and empty, unknown, retired, duplicate, or
 // aliased SourceIDs pre-alloc. After one clock read and OPEN lifecycle check, it enforces RD representability,
-// PrevEnd domain/sum representability, and RetryBackoff unless DurableProgress or an absent live session
-// exists (RUBIN_L1_P2P_AUX.md Sections 6.5 and 6.6).
+// PrevEnd domain/sum representability, and RetryBackoff unless DurableProgress holds or a SourceIDs entry
+// resolves to a live peer absent from PrevEnd's snapshot at End (RUBIN_L1_P2P_AUX.md Sections 6.5 and 6.6).
 func (s *Service) BeginBodyRound(ctx context.Context, config BodyRoundConfig) (*BodyRound, error) {
 	if !s.acquireWork() {
 		return nil, errServiceClosed
@@ -220,7 +233,7 @@ func (s *Service) admitBodyRound(ctx context.Context, config BodyRoundConfig, so
 	if !s.workAuthorized() {
 		return nil, errServiceClosed
 	}
-	roundDeadline, err := bodyRoundAdmission(now, config, sources)
+	roundDeadline, err := req.bodyRoundAdmission(now, config, sources)
 	if err != nil {
 		return nil, err
 	}
@@ -235,7 +248,7 @@ func checkBodyRoundConfig(ctx context.Context, config BodyRoundConfig) error {
 	if err := checkBodyLimits(config.Limits); err != nil {
 		return err
 	}
-	if prev := config.PrevEnd; prev != nil && (prev.endTime.IsZero() || prev.retryBackoff <= 0 || prev.sessions == nil) {
+	if prev := config.PrevEnd; prev != nil && (prev.endTime.IsZero() || prev.retryBackoff <= 0) {
 		return errBodyPolicy
 	}
 	return nil
@@ -251,7 +264,7 @@ func checkBodyLimits(l BodyLimits) error {
 }
 
 // bodyRoundAdmission checks representable round deadline and retry backoff against now.
-func bodyRoundAdmission(now time.Time, config BodyRoundConfig, sources []bodyResolvedSource) (time.Time, error) {
+func (req *bodyRequester) bodyRoundAdmission(now time.Time, config BodyRoundConfig, sources []bodyResolvedSource) (time.Time, error) {
 	roundDeadline, ok := exactDeadline(now, config.Limits.RoundLifetime)
 	if !ok {
 		return time.Time{}, errBodyPolicy
@@ -267,23 +280,23 @@ func bodyRoundAdmission(now time.Time, config BodyRoundConfig, sources []bodyRes
 	if !ok {
 		return time.Time{}, errBodyPolicy
 	}
-	if !config.DurableProgress && !hasNewBodySessionLocked(prev, sources) && now.Before(notBefore) {
+	if !config.DurableProgress && !req.hasNewBodySessionLocked(prev, sources) && now.Before(notBefore) {
 		return time.Time{}, errBodyBackoff
 	}
 	return roundDeadline, nil
 }
 
-// hasNewBodySessionLocked reports whether any candidate peer has no session or one absent from prev.
-func hasNewBodySessionLocked(prev *BodyRoundEnd, sources []bodyResolvedSource) bool {
+// hasNewBodySessionLocked reports whether any candidate peer is absent from prev's End live-peer snapshot.
+func (req *bodyRequester) hasNewBodySessionLocked(prev *BodyRoundEnd, sources []bodyResolvedSource) bool {
 	for _, src := range sources {
-		if _, ok := prev.sessions.ids[src.peer.bodySession]; !ok {
+		if _, ok := prev.sessions.ids[req.peerID(src.peer)]; !ok {
 			return true
 		}
 	}
 	return false
 }
 
-// resolveBodySources bounds and snapshots live peers under peersMu, then clones IDs outside peersMu.
+// resolveBodySources bounds and snapshots live peers under peersMu, then reads pruned heights outside peersMu.
 func (s *Service) resolveBodySources(ids []string) ([]bodyResolvedSource, error) {
 	if len(ids) == 0 {
 		return nil, errBodySourceSet
@@ -293,66 +306,36 @@ func (s *Service) resolveBodySources(ids []string) ([]bodyResolvedSource, error)
 		s.peersMu.RUnlock()
 		return nil, errBodySourceSet
 	}
-	observed := make(map[string]*peer, len(ids))
-	for _, id := range ids {
-		observed[id] = s.peers[id]
+	resolved := make([]bodyResolvedSource, len(ids))
+	for i, id := range ids {
+		resolved[i] = bodyResolvedSource{id: strings.Clone(id), peer: s.peers[id]}
 	}
 	s.peersMu.RUnlock()
-	return bodySources(ids, observed)
-}
-
-// bodySourcesLive verifies bounded live peers and ID/pointer uniqueness without allocating.
-func bodySourcesLive(ids []string, peers map[string]*peer) bool {
-	live := 0
-	for _, p := range peers {
-		if p != nil && !p.bodyRetired.Load() {
-			live++
-		}
-	}
-	if len(ids) > live {
-		return false
-	}
-	for i, id := range ids {
-		if !bodySourceEntryLive(ids[:i], peers, id) {
-			return false
-		}
-	}
-	return true
-}
-
-// bodySourceEntryLive reports whether id resolves to a unique live peer absent from prior.
-func bodySourceEntryLive(prior []string, peers map[string]*peer, id string) bool {
-	p := peers[id]
-	if p == nil || p.bodyRetired.Load() {
-		return false
-	}
-	for _, prevID := range prior {
-		if prevID == id || peers[prevID] == p {
-			return false
-		}
-	}
-	return true
-}
-
-// bodySources clones verified peer IDs and snapshots handshake pruned-below heights.
-func bodySources(ids []string, peers map[string]*peer) ([]bodyResolvedSource, error) {
-	resolved := make([]bodyResolvedSource, 0, len(ids))
-	seen := make(map[*peer]struct{}, len(ids))
-	for _, id := range ids {
-		p := peers[id]
-		if _, dup := seen[p]; p == nil || dup {
-			return nil, errBodySourceSet
-		}
-		seen[p] = struct{}{}
-		resolved = append(resolved, bodyResolvedSource{id: strings.Clone(id), peer: p, prunedBelowHeight: p.snapshotState().RemoteVersion.PrunedBelowHeight})
+	for i := range resolved {
+		resolved[i].prunedBelowHeight = resolved[i].peer.snapshotState().RemoteVersion.PrunedBelowHeight
 	}
 	return resolved, nil
+}
+
+// bodySourcesLive verifies non-retired live peers and ID/pointer uniqueness without allocating.
+func bodySourcesLive(ids []string, peers map[string]*peer) bool {
+	for i, id := range ids {
+		p := peers[id]
+		if p == nil || p.bodyRetired.Load() {
+			return false
+		}
+		for _, prevID := range ids[:i] {
+			if prevID == id || peers[prevID] == p {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // captureBodyRoundLocked initializes per-peer body sessions once and constructs the admitted round.
 func (req *bodyRequester) captureBodyRoundLocked(s *Service, ctx context.Context, limits BodyLimits, now, roundDeadline time.Time, resolved []bodyResolvedSource) *BodyRound {
 	sources := make(map[string]*bodySession, len(resolved))
-	sessions := make(map[*bodySession]struct{}, len(resolved))
 	for _, src := range resolved {
 		p := src.peer
 		if p.bodySession == nil {
@@ -360,29 +343,28 @@ func (req *bodyRequester) captureBodyRoundLocked(s *Service, ctx context.Context
 			req.sessions[p.bodySession] = struct{}{}
 		}
 		sources[src.id] = p.bodySession
-		sessions[p.bodySession] = struct{}{}
 	}
 	return &BodyRound{
 		service: s, ctx: ctx, limits: limits, sources: sources, admissionTime: now, roundDeadline: roundDeadline,
-		bodyRoundUsage: &bodyRoundUsage{perPeer: make(map[*bodySession]*bodyUnitVector), attempted: make(map[bodyAttemptKey]struct{}), hashes: make(map[[32]byte]struct{}), sessionSet: &bodySessionSet{ids: sessions}},
+		bodyRoundUsage: &bodyRoundUsage{perPeer: make(map[*bodySession]*bodyUnitVector), attempted: make(map[bodyAttemptKey]struct{}), hashes: make(map[[32]byte]struct{})},
 	}
 }
 
-// RequestBlock admits and sends one 33-byte block-only getdata frame under a Service lease, refusing
-// closed Service, nil/done ctx, ended round, unknown/disconnected/excluded source (KnownHeight < nonzero B),
-// post-clock drain/done ctx, deadline mismatch or at/after RD, duplicate current Hash, tried (Hash, session),
-// or exceeded PerPeer/Global limits. It charges CurrentAssignments=1, PendingDistinctHashes=1 (global once
-// per Hash), SourceAttempts=1, and PendingNetworkBytes=33, releasing bytes on send end or unwind
-// (RUBIN_L1_P2P_AUX.md Sections 2.1, 3.1, 6.2, 6.4, 6.5, and 6.6).
+// RequestBlock admits and sends one 33-byte block-only getdata frame under a Service lease, refusing a closed
+// Service, nil/done ctx, ended round, unknown/disconnected/excluded source (KnownHeight < peer pruned height),
+// post-clock drain/done ctx, clock mismatch, deadline >= RD, active Hash, tried pair, or exceeded limits. It sets
+// D = min(now+AttemptLifetime, RD), charges CurrentAssignments=1, PendingDistinctHashes=1, SourceAttempts=1, and
+// PendingNetworkBytes=33, keeps the assignment active until retirement, skips writes after pre-write end, and on
+// write failure closes that connection with LastError and zero ban (RUBIN_L1_P2P_AUX.md Sections 2.1, 3.1, 6.2-6.6).
 func (r *BodyRound) RequestBlock(ctx context.Context, sourceID string, target BodyTarget) error {
 	return r.request(ctx, sourceID, bodyRequestSpec{hash: target.Hash, target: target, wireBytes: inventoryVectorSize}, nil)
 }
 
-// RequestDiscovery admits and sends one block-only getblocks frame under a Service lease, refusing closed
-// Service, nil/done ctx, ended round, unknown/disconnected source, >65,535 locators, post-clock drain/done
-// ctx, deadline mismatch or at/after RD, live discovery on source, or exceeded limits. It charges
-// LocatorDiscoveries=1 and PendingNetworkBytes=34+32*n, encodes outside locks, and releases bytes on send
-// end or unwind (RUBIN_L1_P2P_AUX.md Sections 2.1, 6.1, 6.2, 6.5, and 6.6).
+// RequestDiscovery admits and sends one block-only getblocks frame under a Service lease, refusing a closed
+// Service, nil/done ctx, ended round, unknown/disconnected source, >65,535 locators, post-clock drain/done ctx,
+// clock mismatch, deadline >= RD, active discovery, or exceeded limits. It sets D = min(now+AttemptLifetime, RD),
+// charges LocatorDiscoveries=1 and PendingNetworkBytes=34+32*n, encodes unlocked, keeps discovery active after
+// write until RetireDiscovery or retirement, and closes that connection on write failure (RUBIN_L1_P2P_AUX.md Sections 2.1, 6.1-6.6).
 func (r *BodyRound) RequestDiscovery(ctx context.Context, sourceID string, req GetBlocksPayload) error {
 	return r.request(ctx, sourceID, bodyRequestSpec{
 		discovery: true, locatorCount: len(req.LocatorHashes),
@@ -443,9 +425,6 @@ func (r *BodyRound) admit(ctx context.Context, sourceID string, spec bodyRequest
 // admitLocked runs ordered refusal checks, samples the clock once, checks OPEN state, and commits ownership.
 func (r *BodyRound) admitLocked(ctx context.Context, sourceID string, spec bodyRequestSpec) ([]func() bool, *bodyAttempt, *peer, bodyCommitUndo, error) {
 	req := r.service.bodyRequester
-	if req == nil || r.service.cfg.Now == nil {
-		return nil, nil, nil, bodyCommitUndo{}, errServiceClosed
-	}
 	var stops []func() bool
 	handedOff := false
 	defer func() {

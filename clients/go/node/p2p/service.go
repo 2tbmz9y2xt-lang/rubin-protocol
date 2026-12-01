@@ -144,6 +144,7 @@ type peer struct {
 	imageSession *imageSession
 	imageRetired atomic.Bool
 	// The body requester mutex guards capture and retirement. Source observation reads bodyRetired under peersMu.
+	bodyPeerID  atomic.Uint64
 	bodySession *bodySession
 	bodyRetired atomic.Bool
 
