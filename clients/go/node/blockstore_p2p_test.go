@@ -344,6 +344,9 @@ func TestHashesAfterLocators_ConcurrentReorgCoherence(t *testing.T) {
 	}
 
 	stop := make(chan struct{})
+	firstChecked := make(chan struct{})
+	var firstCheckedOnce sync.Once
+	markChecked := func() { firstCheckedOnce.Do(func() { close(firstChecked) }) }
 	errCh := make(chan error, 8)
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -360,12 +363,14 @@ func TestHashesAfterLocators_ConcurrentReorgCoherence(t *testing.T) {
 				return
 			}
 		}
+		<-firstChecked
 	}()
 
 	for r := 0; r < 4; r++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer markChecked()
 			locators := [][32]byte{genesisHash}
 			for {
 				select {
@@ -375,13 +380,16 @@ func TestHashesAfterLocators_ConcurrentReorgCoherence(t *testing.T) {
 				}
 				got, err := store.HashesAfterLocators(locators, [32]byte{}, 10)
 				if err != nil {
+					markChecked()
 					errCh <- fmt.Errorf("HashesAfterLocators: %w", err)
 					return
 				}
 				if !slices.Equal(got, wantAlpha) && !slices.Equal(got, wantBeta) {
+					markChecked()
 					errCh <- fmt.Errorf("mixed branch page: %x", got)
 					return
 				}
+				markChecked()
 			}
 		}()
 	}
@@ -474,7 +482,7 @@ func TestBlockStoreCanonicalSnapshotCoherence(t *testing.T) {
 			if _, found, err := snap.LookupLocator(unknown); err != nil || found {
 				t.Fatalf("clean miss LookupLocator(unknown)=(%v,%v)", found, err)
 			}
-			if snap.byHash != nil {
+			if snap.memo.byHash.Load() != nil {
 				t.Fatal("clean miss should not allocate fallback index")
 			}
 			return nil
@@ -582,6 +590,90 @@ func TestBlockStoreCanonicalSnapshotCoherence(t *testing.T) {
 		store.stateMu.Unlock()
 		assertSnapshotClosed(t, leaked, genesisHash)
 		assertSnapshotClosed(t, &leakedCopy, genesisHash)
+
+		var overwriteSnap *CanonicalSnapshot
+		var overwriteCopy CanonicalSnapshot
+		if err := store.WithCanonicalSnapshot(func(snap *CanonicalSnapshot) error {
+			overwriteCopy = *snap
+			overwriteSnap = snap
+			*snap = CanonicalSnapshot{}
+			return nil
+		}); err != nil {
+			t.Fatalf("WithCanonicalSnapshot(overwrite): %v", err)
+		}
+		if err := store.RestoreCanonicalIndex([]string{hex.EncodeToString(genesisHash[:])}); err != nil {
+			t.Fatalf("RestoreCanonicalIndex after overwrite: %v", err)
+		}
+		assertSnapshotClosed(t, overwriteSnap, genesisHash)
+		assertSnapshotClosed(t, &overwriteCopy, genesisHash)
+	})
+
+	t.Run("concurrent lookup memoization with nil cache", func(t *testing.T) {
+		store := mustCreateBlockStore(t, filepath.Join(t.TempDir(), "blockstore"))
+		genesisHash, _ := mustPutBlock(t, store, 0, 0x75, 1, []byte("g0"))
+		oneHash, _ := mustPutBlock(t, store, 1, 0x76, 2, []byte("b1"))
+		twoHash, _ := mustPutBlock(t, store, 2, 0x77, 3, []byte("b2"))
+		unknown := [32]byte{0xdd}
+		store.canonicalHeightByHash = nil
+
+		type probe struct {
+			hash  [32]byte
+			wantH uint64
+			found bool
+		}
+		probes := []probe{
+			{hash: genesisHash, wantH: 0, found: true},
+			{hash: oneHash, wantH: 1, found: true},
+			{hash: twoHash, wantH: 2, found: true},
+			{hash: unknown, wantH: 0, found: false},
+		}
+
+		err := store.WithCanonicalSnapshot(func(snap *CanonicalSnapshot) error {
+			copied := *snap
+			start := make(chan struct{})
+			errCh := make(chan error, 8)
+			var wg sync.WaitGroup
+			for g := 0; g < 6; g++ {
+				target := snap
+				if g%2 == 1 {
+					target = &copied
+				}
+				wg.Add(1)
+				go func(s *CanonicalSnapshot) {
+					defer wg.Done()
+					<-start
+					for _, pr := range probes {
+						h, found, err := s.LookupLocator(pr.hash)
+						if err != nil {
+							errCh <- err
+							return
+						}
+						if found != pr.found || h != pr.wantH {
+							errCh <- fmt.Errorf("LookupLocator(%x)=(%d,%v), want (%d,%v)", pr.hash, h, found, pr.wantH, pr.found)
+							return
+						}
+					}
+				}(target)
+			}
+			close(start)
+			wg.Wait()
+			close(errCh)
+			for err := range errCh {
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if snap.memo.byHash.Load() == nil || copied.memo != snap.memo {
+				t.Fatal("expected shared fallback memo after concurrent lookup")
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("WithCanonicalSnapshot(concurrent memo): %v", err)
+		}
+		if store.canonicalHeightByHash != nil {
+			t.Fatal("canonicalHeightByHash mutated under RLock")
+		}
 	})
 
 	t.Run("nil empty and boundary snapshot cases", func(t *testing.T) {

@@ -3,6 +3,7 @@ package node
 import (
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 )
 
@@ -162,16 +163,24 @@ const defaultHashesAfterLocatorsLimit uint64 = 128
 
 var errExpiredCanonicalSnapshot = errors.New("canonical snapshot expired")
 
+type canonicalSnapshotMemo struct {
+	mu     sync.Mutex
+	byHash atomic.Pointer[map[[32]byte]uint64]
+}
+
 // CanonicalSnapshot exposes a single read-locked canonical view during
 // WithCanonicalSnapshot and fails closed once the callback returns.
 type CanonicalSnapshot struct {
 	bs     *BlockStore
-	byHash map[[32]byte]uint64
+	memo   *canonicalSnapshotMemo
 	closed *atomic.Bool
 }
 
-// WithCanonicalSnapshot invokes fn under one BlockStore read lock, marks the
-// snapshot expired, and releases the read lock before returning.
+// WithCanonicalSnapshot invokes fn under one BlockStore read lock, expires the
+// snapshot handle, and releases the read lock before returning. The callback
+// must read canonical state only through CanonicalSnapshot methods and must not
+// call locking BlockStore methods such as Tip, which can deadlock behind a
+// waiting writer under non-recursive read locking.
 func (bs *BlockStore) WithCanonicalSnapshot(fn func(*CanonicalSnapshot) error) error {
 	if bs == nil {
 		return errors.New("nil blockstore")
@@ -180,16 +189,18 @@ func (bs *BlockStore) WithCanonicalSnapshot(fn func(*CanonicalSnapshot) error) e
 		return errors.New("nil canonical snapshot callback")
 	}
 	bs.stateMu.RLock()
-	snap := &CanonicalSnapshot{bs: bs, closed: &atomic.Bool{}}
+	closed := &atomic.Bool{}
+	memo := &canonicalSnapshotMemo{}
+	snap := &CanonicalSnapshot{bs: bs, memo: memo, closed: closed}
 	defer func() {
-		snap.closed.Store(true)
+		closed.Store(true)
 		bs.stateMu.RUnlock()
 	}()
 	return fn(snap)
 }
 
 func (s *CanonicalSnapshot) openStore() (*BlockStore, error) {
-	if s == nil || s.bs == nil || s.closed == nil || s.closed.Load() {
+	if s == nil || s.bs == nil || s.memo == nil || s.closed == nil || s.closed.Load() {
 		return nil, errExpiredCanonicalSnapshot
 	}
 	return s.bs, nil
@@ -227,8 +238,8 @@ func (s *CanonicalSnapshot) LookupLocator(blockHash [32]byte) (uint64, bool, err
 	if len(bs.index.Canonical) == 0 {
 		return 0, false, nil
 	}
-	if s.byHash != nil {
-		height, ok := s.byHash[blockHash]
+	if m := s.memo.byHash.Load(); m != nil {
+		height, ok := (*m)[blockHash]
 		return height, ok, nil
 	}
 	return s.lookupFromCacheOrIndex(bs, blockHash)
@@ -262,11 +273,17 @@ func verifyCachedLocator(bs *BlockStore, blockHash [32]byte, cachedHeight uint64
 }
 
 func (s *CanonicalSnapshot) lookupLocatorByIndex(bs *BlockStore, blockHash [32]byte) (uint64, bool, error) {
+	s.memo.mu.Lock()
+	defer s.memo.mu.Unlock()
+	if m := s.memo.byHash.Load(); m != nil {
+		height, ok := (*m)[blockHash]
+		return height, ok, nil
+	}
 	byHash, err := buildCanonicalHeightIndex(bs.index.Canonical)
 	if err != nil {
 		return 0, false, err
 	}
-	s.byHash = byHash
+	s.memo.byHash.Store(&byHash)
 	height, ok := byHash[blockHash]
 	return height, ok, nil
 }
