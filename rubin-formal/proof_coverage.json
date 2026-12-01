@@ -171,7 +171,7 @@
       "tests/test_strip_lean_comments.py": {"disposition":"IMPORT_PACKAGE_CHECK_OR_TEST","source_sha256":"5ec65a9f9dec186017230df464355492ad930143955d3ed9afffd71e0fdc6017","candidate_sha256":"f7076c904203aa4417322cd961c0ce8402ea631b09732aed15230b15dc9b3ab3"},
       "tests/test_validation.py": {"disposition":"IMPORT_PACKAGE_CHECK_OR_TEST","source_sha256":"077d0c6894e2f8a496e1136b5c078efbd3bbe19b63a49a27524c5506b76604a3","candidate_sha256":"8ce69c12f3b713f960bed3c04f2f5e400c08b7e6f1896d5e68a1c2ebf8d8b93f"},
       "tools/LOCAL_CODEX_EXEC_REVIEW.md": {"disposition":"BYTE_EXACT","source_sha256":"8b273376471f3d55955b53109adf56abffc9609b89bf09570d77b678cf474ba5","candidate_sha256":"8b273376471f3d55955b53109adf56abffc9609b89bf09570d77b678cf474ba5"},
-      "tools/check_formal_registry_truth.py": {"disposition":"TRANSPLANT_CHECK_LOGIC","source_sha256":"43e89e7b12ade218119edd0e03401bf9508e75c3cd713f8f8d636aeac970f804","candidate_sha256":"fde539d553fca78136ae1ef7502e9ac6a8096eb6d79657ecc091f59cf7a43c71"}
+      "tools/check_formal_registry_truth.py": {"disposition":"TRANSPLANT_CHECK_LOGIC","source_sha256":"43e89e7b12ade218119edd0e03401bf9508e75c3cd713f8f8d636aeac970f804","candidate_sha256":"2a882883988dce69113e411876f4d16730c91b2011de50e6b24c35c085694c38"}
     }
   },
   "coverage": [
@@ -979,7 +979,9 @@
         "RubinFormal.validate_out_genesis_htlc_canonical_ok",
         "RubinFormal.validate_out_genesis_da_commit_canonical_ok",
         "RubinFormal.validate_out_genesis_rejects_unknown",
-        "RubinFormal.dispatch_unknown_covenant_error"
+        "RubinFormal.dispatch_unknown_covenant_error",
+        "RubinFormal.CovenantGenesisV1.parse_vault_canonical_invariants",
+        "RubinFormal.CovenantGenesisV1.owner_destination_forbidden"
       ],
       "file": "rubin-formal/RubinFormal/PinnedSections.lean",
       "theorem_files": {
@@ -996,12 +998,15 @@
         "RubinFormal.validate_out_genesis_htlc_canonical_ok": "rubin-formal/RubinFormal/CovenantRegistryExhaustive.lean",
         "RubinFormal.validate_out_genesis_da_commit_canonical_ok": "rubin-formal/RubinFormal/CovenantRegistryExhaustive.lean",
         "RubinFormal.validate_out_genesis_rejects_unknown": "rubin-formal/RubinFormal/CovenantParserGaps.lean",
-        "RubinFormal.dispatch_unknown_covenant_error": "rubin-formal/RubinFormal/ErrorPriority.lean"
+        "RubinFormal.dispatch_unknown_covenant_error": "rubin-formal/RubinFormal/ErrorPriority.lean",
+        "RubinFormal.CovenantGenesisV1.parse_vault_canonical_invariants": "rubin-formal/RubinFormal/CovenantGenesisV1.lean",
+        "RubinFormal.CovenantGenesisV1.owner_destination_forbidden": "rubin-formal/RubinFormal/CovenantGenesisV1.lean"
       },
       "evidence_level": "machine_checked_model",
       "limitations": [
         "Scope: static Lean model/helper for bounded u16 tag disposition only; no live implementation bridge is claimed. This row does not claim output acceptance, activation or deployment behavior, descriptor semantics, spend rules, cryptographic semantics, or client equivalence. Covenant tag 0x0105 is in the invalid complement with the exact registry error marker.",
-        "The retained validateOutGenesis evidence consists of canonical accepted samples, the unknown-tag rejection theorem, and CV-COVENANT-GENESIS replay for the legacy genesis-model surface. It does not claim a universal acceptance characterization or CORE_SIMPLICITY support."
+        "The retained validateOutGenesis evidence consists of canonical accepted samples, the unknown-tag rejection theorem, and CV-COVENANT-GENESIS replay for the legacy genesis-model surface. It does not claim a universal acceptance characterization or CORE_SIMPLICITY support.",
+        "The two CovenantGenesisV1 theorems register rubin-formal/RubinFormal/CovenantGenesisV1.lean under this key: its validateOutGenesis (value > 0) and parseVaultCovenantData evaluate the CORE_VAULT structural creation checks (Section 14, S2) in one fixed order; the S3b cross-referencing checks are not in these functions. Each theorem is a single-sample fact (one canonical vault parse, one owner-in-whitelist rejection); neither proves that order, its agreement with Section 14 or a client, or any co-violation outcome."
       ],
       "notes": "Primary §14 static Lean-model/helper lane: `covenantDispositionComplete` machine-checks the exact static disposition for every u16 tag: accepted P2PK/ANCHOR/HTLC/VAULT/DA_COMMIT/MULTISIG, deployment-gated CORE_SIMPLICITY at 0x0106, and the generic invalid complement including 0x0001, 0x00FF, 0x0102, 0x0105 and all other unnamed u16 tags, with TX_ERR_COVENANT_TYPE_INVALID as the registry error marker. The tags 0x0102 and 0x0105 are invalid, with no activation, support, or executable semantics. This static disposition is not a live implementation bridge; the manifest pin alone does not prove model applicability or client refusal. The retained canonical accepted-sample and rejection theorems plus CV-COVENANT-GENESIS replay are bounded legacy genesis-model evidence; they do not define activation or descriptor behavior or CORE_SIMPLICITY support."
     },
@@ -1886,9 +1891,11 @@
     "proved_with_axiom_rows": 5,
     "stated_rows": 8,
     "deferred_rows": 0,
-    "theorem_references": 540,
+    "theorem_references": 542,
     "unique_theorem_names": 494,
     "reused_theorem_names": [
+      "RubinFormal.CovenantGenesisV1.owner_destination_forbidden",
+      "RubinFormal.CovenantGenesisV1.parse_vault_canonical_invariants",
       "RubinFormal.RegistryResolutionLiveBridge.ml_dsa_87_params_bridge",
       "RubinFormal.RegistryResolutionLiveBridge.pre_rotation_registered_iff",
       "RubinFormal.UtxoApplyGenesisV1.validateWitnessItemLengths_eq_registry_pre_rotation",
