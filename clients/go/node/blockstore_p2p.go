@@ -231,15 +231,24 @@ func (s *CanonicalSnapshot) LookupLocator(blockHash [32]byte) (uint64, bool, err
 		height, ok := s.byHash[blockHash]
 		return height, ok, nil
 	}
-	if height, found, err := s.lookupCachedLocator(bs, blockHash); err != nil || found {
-		return height, found, err
+	return s.lookupFromCacheOrIndex(bs, blockHash)
+}
+
+func (s *CanonicalSnapshot) lookupFromCacheOrIndex(bs *BlockStore, blockHash [32]byte) (uint64, bool, error) {
+	if cachedHeight, ok := bs.canonicalHeightByHash[blockHash]; ok {
+		if height, hit, err := verifyCachedLocator(bs, blockHash, cachedHeight); err != nil || hit {
+			return height, hit, err
+		}
+		return s.lookupLocatorByIndex(bs, blockHash)
+	}
+	if bs.canonicalHeightByHash != nil && len(bs.canonicalHeightByHash) == len(bs.index.Canonical) {
+		return 0, false, nil
 	}
 	return s.lookupLocatorByIndex(bs, blockHash)
 }
 
-func (s *CanonicalSnapshot) lookupCachedLocator(bs *BlockStore, blockHash [32]byte) (uint64, bool, error) {
-	cachedHeight, ok := bs.canonicalHeightByHash[blockHash]
-	if !ok || cachedHeight >= uint64(len(bs.index.Canonical)) {
+func verifyCachedLocator(bs *BlockStore, blockHash [32]byte, cachedHeight uint64) (uint64, bool, error) {
+	if cachedHeight >= uint64(len(bs.index.Canonical)) {
 		return 0, false, nil
 	}
 	hash, err := bs.canonicalHashAtLocked(cachedHeight)

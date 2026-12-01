@@ -186,20 +186,47 @@ func TestHistoricalServingWire(t *testing.T) {
 		view := newLinearStubView(3)
 		provider := &stubHistoricalProvider{available: true, view: view}
 		cases := []struct {
-			name     string
-			count    int
-			stopHash [32]byte
+			name       string
+			count      int
+			matchIndex int
+			matchHash  [32]byte
+			stopHash   [32]byte
+			wantHashes [][32]byte
 		}{
-			{name: "zero locators", count: 0},
-			{name: "one locator with stop", count: 1, stopHash: syntheticHash(1)},
-			{name: "thirty three locators", count: 33},
-			{name: "max 65535 locators", count: 65_535, stopHash: syntheticHash(2)},
+			{
+				name:       "zero locators",
+				count:      0,
+				wantHashes: [][32]byte{syntheticHash(0), syntheticHash(1), syntheticHash(2)},
+			},
+			{
+				name:       "one locator with stop",
+				count:      1,
+				matchIndex: 0,
+				matchHash:  syntheticHash(0),
+				stopHash:   syntheticHash(1),
+				wantHashes: [][32]byte{syntheticHash(1)},
+			},
+			{
+				name:       "thirty three locators",
+				count:      33,
+				matchIndex: 32,
+				matchHash:  syntheticHash(1),
+				wantHashes: [][32]byte{syntheticHash(2)},
+			},
+			{
+				name:       "max 65535 locators",
+				count:      65_535,
+				matchIndex: 65_534,
+				matchHash:  syntheticHash(1),
+				stopHash:   syntheticHash(2),
+				wantHashes: [][32]byte{syntheticHash(2)},
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				locators := make([][32]byte, tc.count)
 				if tc.count > 0 {
-					locators[0] = syntheticHash(0)
+					locators[tc.matchIndex] = tc.matchHash
 				}
 				payload, err := encodeGetBlocksPayload(GetBlocksPayload{LocatorHashes: locators, StopHash: tc.stopHash})
 				if err != nil {
@@ -223,8 +250,8 @@ func TestHistoricalServingWire(t *testing.T) {
 					t.Fatalf("written frame count=%d, want 1", len(frames))
 				}
 				hashes := mustDecodeInvHashes(t, frames[0])
-				if len(hashes) == 0 {
-					t.Fatal("expected non-empty inv hashes")
+				if !slices.Equal(hashes, tc.wantHashes) {
+					t.Fatalf("inv hashes=%x, want %x", hashes, tc.wantHashes)
 				}
 			})
 		}
@@ -499,12 +526,31 @@ func TestHistoricalServingBounds(t *testing.T) {
 		hasTip:    true,
 		tipHeight: math.MaxUint64,
 		hashes: map[uint64][32]byte{
+			0:                  syntheticHash(3),
 			math.MaxUint64 - 1: syntheticHash(1),
 			math.MaxUint64:     syntheticHash(2),
 		},
 		byHash: map[[32]byte]uint64{
+			syntheticHash(3): 0,
 			syntheticHash(1): math.MaxUint64 - 1,
 			syntheticHash(2): math.MaxUint64,
+		},
+	}
+
+	beyondTipView := &stubHistoricalView{
+		hasTip:    true,
+		tipHeight: 2,
+		hashes: map[uint64][32]byte{
+			0: syntheticHash(0),
+			1: syntheticHash(1),
+			2: syntheticHash(2),
+			3: syntheticHash(3),
+		},
+		byHash: map[[32]byte]uint64{
+			syntheticHash(0): 0,
+			syntheticHash(1): 1,
+			syntheticHash(2): 2,
+			syntheticHash(3): 3,
 		},
 	}
 
@@ -529,6 +575,8 @@ func TestHistoricalServingBounds(t *testing.T) {
 		{name: "tip zero empty locators serves genesis", available: true, view: newLinearStubView(1), locators: nil, wantCount: 1, wantFirst: 0},
 		{name: "max uint64 tip locator silence", available: true, view: maxU64View, locators: [][32]byte{syntheticHash(2)}, wantCount: 0},
 		{name: "max uint64 predecessor serves tip", available: true, view: maxU64View, locators: [][32]byte{syntheticHash(1)}, wantCount: 1, wantFirst: math.MaxUint64},
+		{name: "locator at tip stops before height tip+1", available: true, view: beyondTipView, locators: [][32]byte{syntheticHash(2)}, wantCount: 0},
+		{name: "predecessor stops at tip before height tip+1", available: true, view: beyondTipView, locators: [][32]byte{syntheticHash(1)}, wantCount: 1, wantFirst: 2},
 		{name: "below B without held-b no skip", available: true, view: makeBoundView(110, 100, 0, false), locators: [][32]byte{syntheticHash(98)}, wantCount: 0},
 		{name: "genesis below B=1 without held-b no skip", available: true, view: makeBoundView(110, 1, 0, false), locators: nil, wantCount: 0},
 		{name: "healthy held-b refuses start==b", available: true, view: makeBoundView(110, 100, 60, true), locators: [][32]byte{syntheticHash(59)}, wantCount: 0},
@@ -865,18 +913,21 @@ func TestHistoricalServingCoherence(t *testing.T) {
 		h.service.peers["summary-probe"] = relayPeer
 		h.service.peersMu.Unlock()
 
-		reqPeer := &peer{conn: &scriptedConn{}, service: h.service, state: node.PeerState{Addr: "hist-client", HandshakeComplete: true}}
-		if err := reqPeer.handleGetBlocks(mustBuildGetBlocksRaw(0, 0, [32]byte{})); err != nil {
-			t.Fatalf("handleGetBlocks: %v", err)
+		if err := relayPeer.handleGetBlocks(mustBuildGetBlocksRaw(0, 0, [32]byte{})); err != nil {
+			t.Fatalf("relayPeer handleGetBlocks: %v", err)
 		}
+		reqPeer := &peer{conn: &scriptedConn{}, service: h.service, state: node.PeerState{Addr: "hist-client", HandshakeComplete: true}}
 		if err := reqPeer.handleBlock(nextBlock); err != nil {
 			t.Fatalf("handleBlock: %v", err)
 		}
 		relayFrames := readWrittenFrames(t, &relayConn.Buffer)
-		if len(relayFrames) != 1 {
-			t.Fatalf("summary inv frame count=%d, want 1", len(relayFrames))
+		if len(relayFrames) != 2 {
+			t.Fatalf("relayPeer inv frame count=%d, want 2", len(relayFrames))
 		}
-		if got := mustDecodeInvHashes(t, relayFrames[0]); !slices.Equal(got, [][32]byte{nextHash}) {
+		if got := mustDecodeInvHashes(t, relayFrames[0]); !slices.Equal(got, [][32]byte{node.DevnetGenesisBlockHash()}) {
+			t.Fatalf("historical inv=%x, want [%x]", got, node.DevnetGenesisBlockHash())
+		}
+		if got := mustDecodeInvHashes(t, relayFrames[1]); !slices.Equal(got, [][32]byte{nextHash}) {
 			t.Fatalf("summary inv=%x, want [%x]", got, nextHash)
 		}
 

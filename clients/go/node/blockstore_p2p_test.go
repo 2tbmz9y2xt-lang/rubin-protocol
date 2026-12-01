@@ -470,18 +470,37 @@ func TestBlockStoreCanonicalSnapshotCoherence(t *testing.T) {
 		twoHash, _ := mustPutBlock(t, store, 2, 0x72, 3, []byte("b2"))
 		unknown := [32]byte{0xee}
 
-		store.canonicalHeightByHash[twoHash] = 0
-		store.canonicalHeightByHash[unknown] = 99
-
 		err := store.WithCanonicalSnapshot(func(snap *CanonicalSnapshot) error {
+			if _, found, err := snap.LookupLocator(unknown); err != nil || found {
+				t.Fatalf("clean miss LookupLocator(unknown)=(%v,%v)", found, err)
+			}
+			if snap.byHash != nil {
+				t.Fatal("clean miss should not allocate fallback index")
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("WithCanonicalSnapshot(clean miss): %v", err)
+		}
+
+		store.canonicalHeightByHash[twoHash] = 0
+		err = store.WithCanonicalSnapshot(func(snap *CanonicalSnapshot) error {
 			h, found, err := snap.LookupLocator(twoHash)
 			if err != nil || !found || h != 2 {
-				t.Fatalf("LookupLocator(twoHash)=(%d,%v,%v), want (2,true,nil)", h, found, err)
+				t.Fatalf("equal-len stale LookupLocator(twoHash)=(%d,%v,%v), want (2,true,nil)", h, found, err)
 			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("WithCanonicalSnapshot(equal-len stale): %v", err)
+		}
+
+		store.canonicalHeightByHash[unknown] = 99
+		err = store.WithCanonicalSnapshot(func(snap *CanonicalSnapshot) error {
 			if _, found, err := snap.LookupLocator(unknown); err != nil || found {
 				t.Fatalf("LookupLocator(unknown)=(%v,%v), want (false,nil)", found, err)
 			}
-			h, found, err = snap.LookupLocator(oneHash)
+			h, found, err := snap.LookupLocator(oneHash)
 			if err != nil || !found || h != 1 {
 				t.Fatalf("LookupLocator(oneHash)=(%d,%v,%v), want (1,true,nil)", h, found, err)
 			}
@@ -496,6 +515,12 @@ func TestBlockStoreCanonicalSnapshotCoherence(t *testing.T) {
 		got, err := store.HashesAfterLocators([][32]byte{oneHash, genesisHash}, [32]byte{}, math.MaxUint64)
 		if err != nil || !slices.Equal(got, [][32]byte{twoHash}) {
 			t.Fatalf("HashesAfterLocators=(%x,%v), want [%x]", got, err, twoHash)
+		}
+
+		delete(store.canonicalHeightByHash, unknown)
+		delete(store.canonicalHeightByHash, twoHash)
+		if got, err := store.HashesAfterLocators([][32]byte{twoHash}, [32]byte{}, 10); err != nil || len(got) != 0 {
+			t.Fatalf("incomplete cache LookupLocator(twoHash)=(%x,%v), want empty", got, err)
 		}
 	})
 

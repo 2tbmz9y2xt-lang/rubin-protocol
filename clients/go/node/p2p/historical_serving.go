@@ -7,22 +7,39 @@ import (
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/node"
 )
 
-// HistoricalViewSnapshot exposes one coherent read-only canonical chain view
-// for getblocks enumeration (RUBIN_L1_P2P_AUX.md Sections 6.3 and 7.8).
+// HistoricalViewSnapshot exposes one coherent committed canonical chain view
+// valid only synchronously inside the HistoricalCanonicalViewProvider.WithHistoricalView
+// callback (RUBIN_L1_P2P_AUX.md Sections 6.3 and 7.8).
 type HistoricalViewSnapshot interface {
+	// HasTip reports whether this view observes a committed canonical tip.
 	HasTip() bool
+	// TipHeight returns the canonical tip height of this view when HasTip is true, or 0 otherwise.
 	TipHeight() uint64
+	// CommittedB returns the committed prune boundary B from this same coherent view.
 	CommittedB() uint64
+	// HeldImageBase returns (b, true) only when an actual healthy complete
+	// held-b image-serving view exists in this same coherent view
+	// (RUBIN_L1_P2P_AUX.md Section 7.8); otherwise it returns (0, false).
 	HeldImageBase() (uint64, bool)
+	// LookupCanonicalLocator resolves blockHash in this view's canonical chain,
+	// returning (height, true, nil) on match, (0, false, nil) on absence, or a
+	// non-nil error if index lookup fails.
 	LookupCanonicalLocator(blockHash [32]byte) (uint64, bool, error)
+	// CanonicalHashAt returns the canonical block hash at height in this view,
+	// returning (hash, true, nil) when present, (zero, false, nil) when absent,
+	// or a non-nil error if index lookup fails.
 	CanonicalHashAt(height uint64) ([32]byte, bool, error)
 }
 
-// HistoricalCanonicalViewProvider executes fn synchronously inside one coherent
-// canonical view, returning available=false when authority is absent or not
-// stable and releasing any storage borrow before returning
+// HistoricalCanonicalViewProvider grants synchronous read access to one
+// coherent committed canonical authority, index, and prune-boundary view
 // (RUBIN_L1_P2P_AUX.md Sections 5.1, 6.3, and 6.6).
 type HistoricalCanonicalViewProvider interface {
+	// WithHistoricalView runs fn once inside a coherent canonical view and
+	// releases any storage borrow synchronously before returning. When serving
+	// authority is absent or not stable, it returns (false, nil) without
+	// invoking fn; on acquisition or callback failure, it returns a non-nil
+	// error (without invoking fn on acquisition failure).
 	WithHistoricalView(ctx context.Context, fn func(HistoricalViewSnapshot) error) (available bool, err error)
 }
 
