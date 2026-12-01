@@ -3,13 +3,18 @@
 package mdbx
 
 import (
+	"bytes"
 	"errors"
+	"math"
 	"sync"
 )
 
 const (
 	_ uint8 = uint8(AfterLiteral) - treeImageAfterLiteral
 	_ uint8 = treeImageAfterLiteral - uint8(AfterLiteral)
+
+	imageFixedOverheadBytesV1 uint64 = treeFixedBytesV1 + treeReaderBytesV1
+	imageRangeWindowBytesV1   uint64 = 2 * (44 + 65560)
 )
 
 // TreeImagePublicationV1 is the result of the UpdateImageV1 planner, run once with a Reader that expires when it exits. One ORIGINAL OLD
@@ -67,42 +72,50 @@ type TreeImageRecordV1 struct {
 // exit requires all six records (0x00, 0x01, 0x03, 0x10||1/2, 0x10||3/4, 0x11||1/2) and still returns prewrite "invalid Update Batch" with no native writes.
 func (s *Store) UpdateImageV1(account *OperationAccount, planner func(*Reader) (TreeImagePublicationV1, error)) (CommitTruth, UpdateStage, int, error) {
 	return s.treeEntryGateV1(account, planner == nil, "nil UpdateImageV1 callback", func() (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
-		lane := account.shared.ceiling == LaneMaxBytes
-		return s.treeOriginalOldV1(func(e *treePublicEntryV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
-			return e.publicationV1(lane, planner)
+		return s.treeImageLockedV1(account, planner)
+	})
+}
+
+// treeImageLockedV1 captures the LaneOperation ceiling before planner runs, enters the operation
+// hold via withAccountHoldV1, and executes under ORIGINAL OLD while s.operations is held.
+func (s *Store) treeImageLockedV1(account *OperationAccount, planner func(*Reader) (TreeImagePublicationV1, error)) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
+	lane := account != nil && account.shared != nil && account.shared.ceiling == LaneMaxBytes
+	return s.treeOriginalOldV1(func(e *treePublicEntryV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
+		return e.withAccountHoldV1(account, false, func(saved error) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
+			return e.publicationV1(lane, saved, planner)
 		})
 	})
 }
 
 // publicationV1 runs planner through treeCallbackV1 with a preserve function that keeps no canonical
-// tip. When treeCallbackV1 returns an error or a panic unwind, publicationV1 returns that result; after a
-// planner Goexit, treeCallbackV1 aborts ORIGINAL OLD and the Goexit continues, so publicationV1 does not
-// return. Otherwise publicationDispatchV1 runs descriptor, key 0x02 read, and law dispatch on ORIGINAL OLD.
-func (e *treePublicEntryV1) publicationV1(lane bool, planner func(*Reader) (TreeImagePublicationV1, error)) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
+// tip. After planner exits without error or unwind, publicationDispatchV1 continues on ORIGINAL OLD.
+func (e *treePublicEntryV1) publicationV1(lane bool, saved error, planner func(*Reader) (TreeImagePublicationV1, error)) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
 	publication, unwind, err := treeCallbackV1(e, planner, func(TreeImagePublicationV1) bool { return false })
 	if err != nil || unwind.kind != 0 {
 		return CommitTruthOld, UpdateStagePrewrite, -1, unwind, err
 	}
-	unwind, err = e.publicationDispatchV1(lane, publication)
-	return CommitTruthOld, UpdateStagePrewrite, -1, unwind, err
+	return e.publicationDispatchV1(lane, saved, publication)
 }
 
-// publicationDispatchV1 gates descriptor checks, reads meta key 0x02 on ORIGINAL OLD, and admits
-// Tag 1 with absent key 0x02 and a valid first-install Authority to the read-only Replay pass.
-func (e *treePublicEntryV1) publicationDispatchV1(lane bool, publication TreeImagePublicationV1) (treeUnwindV1, error) {
+// publicationDispatchV1 gates descriptor checks, saved hold closure refusal, meta key 0x02 read,
+// and Tag 1 first-install law dispatch before reservation growth or Replay.
+func (e *treePublicEntryV1) publicationDispatchV1(lane bool, saved error, publication TreeImagePublicationV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
+	s := e.store
 	authority, ok := publicationDescriptorV1(lane, publication)
 	if !ok {
-		return treeUnwindV1{}, e.store.abortReadLocked(e.old, updateInvalidBatch(), false)
+		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, updateInvalidBatch(), false)
 	}
-	s := e.store
+	if saved != nil {
+		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, saved, false)
+	}
 	_, present, err := treeAuthorityRead(e.old, s.dbis, s.config, s.databaseID, operationUpdate)
 	if err != nil {
-		return treeUnwindV1{}, s.abortReadLocked(e.old, err, true)
+		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, err, true)
 	}
 	if publication.Tag != 1 || present || !treeImageAdmitEnvelopeV1(authority) {
-		return treeUnwindV1{}, s.abortReadLocked(e.old, updateInvalidBatch(), false)
+		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, updateInvalidBatch(), false)
 	}
-	return e.runFirstInstallPassV1(publication)
+	return e.runFirstInstallV1(publication)
 }
 
 // publicationDescriptorV1 checks Tag 1..4, non-nil Replay, positive RecordLimit, lane ceiling,
@@ -118,36 +131,111 @@ func publicationDescriptorV1(lane bool, publication TreeImagePublicationV1) (Tre
 	return authority, true
 }
 
-// runFirstInstallPassV1 runs publication.Replay once over a fresh expiring Reader on ORIGINAL OLD,
-// expires the Reader and yield sink on exit or unwind, composes outcomes via treePrimaryV1, and
-// aborts ORIGINAL OLD once. Clean passing streams finish and return prewrite "invalid Update Batch".
-func (e *treePublicEntryV1) runFirstInstallPassV1(publication TreeImagePublicationV1) (treeUnwindV1, error) {
-	reader := e.store.newUpdateReaderV1(e.old)
-	sink := &treeImageSinkV1{active: true, stream: treeImageStreamLaw{databaseID: e.store.databaseID, limit: publication.RecordLimit}}
+// imageFixedBytesV1 returns F = authorityBytes + 4096 + 1184 or capacity failure on uint64 wrap.
+func imageFixedBytesV1(authorityBytes uint64) (uint64, error) {
+	if authorityBytes > math.MaxUint64-imageFixedOverheadBytesV1 {
+		return 0, errOperationReservationCapacity
+	}
+	return authorityBytes + imageFixedOverheadBytesV1, nil
+}
+
+// runFirstInstallV1 grows F, captures an owned Authority slice, runs preflight and W seal,
+// and proceeds to section execution.
+func (e *treePublicEntryV1) runFirstInstallV1(publication TreeImagePublicationV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
+	s := e.store
+	fixedBytes, err := imageFixedBytesV1(uint64(len(publication.Authority)))
+	if err != nil {
+		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, err, false)
+	}
+	if err := e.hold.grow(fixedBytes); err != nil {
+		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, err, false)
+	}
+	authorityBytes := bytes.Clone(publication.Authority)
+	_, unwind, err := e.runFirstInstallPreflightV1(publication, authorityBytes)
+	if err != nil || unwind.kind != 0 {
+		return CommitTruthOld, UpdateStagePrewrite, -1, unwind, err
+	}
+	return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, updateInvalidBatch(), false)
+}
+
+// runFirstInstallPreflightV1 runs preflight on ORIGINAL OLD, funding consulted OLD images and
+// target literals as high-water W, then finishes with meta key 0x02 and the 16-range window before sealing W.
+func (e *treePublicEntryV1) runFirstInstallPreflightV1(publication TreeImagePublicationV1, authorityBytes []byte) (uint64, treeUnwindV1, error) {
+	s := e.store
+	budget := &treePairReadBudgetV1{ledger: treeAccountLedgerV1{e.hold}}
+	newReader := func() *Reader { return s.newUpdateReaderV1(e.old) }
+	onAdmit := func(rec TreeImageRecordV1) (bool, error) {
+		return e.fundImageRecordP1V1(budget, rec)
+	}
+	unwind, primary, infra := runImageReplayPassV1(s.databaseID, publication, newReader, onAdmit, func(p error, goInfra bool) {
+		_ = s.abortReadLocked(e.old, p, goInfra)
+	})
+	if unwind.kind != 0 || primary != nil {
+		return 0, unwind, s.abortReadLocked(e.old, primary, infra)
+	}
+	if err := sealImageBudgetV1(budget, uint64(len(authorityBytes))); err != nil {
+		return 0, treeUnwindV1{}, s.abortReadLocked(e.old, err, false)
+	}
+	w, err := budget.availableV1()
+	if err != nil {
+		return 0, treeUnwindV1{}, s.abortReadLocked(e.old, err, false)
+	}
+	return w, treeUnwindV1{}, nil
+}
+
+// fundImageRecordP1V1 observes OLD length only for kind 4 and requires 2*len(OLD) or len(literal).
+func (e *treePublicEntryV1) fundImageRecordP1V1(budget *treePairReadBudgetV1, rec TreeImageRecordV1) (bool, error) {
+	if rec.Kind != 4 {
+		return false, budget.requireV1(uint64(len(rec.Rows[0].Literal)))
+	}
+	length, err := imageOldLenV1(e.old, e.store.dbis, rec.Consulted.Key)
+	if err != nil {
+		return true, err
+	}
+	need, err := treePairReadSizeV1(length, 0, true)
+	if err != nil {
+		return false, err
+	}
+	return false, budget.requireV1(need)
+}
+
+// sealImageBudgetV1 grows W to cover key 0x02 verification and the 16-range emptiness window.
+func sealImageBudgetV1(budget *treePairReadBudgetV1, authorityLen uint64) error {
+	if err := budget.requireV1(authorityLen); err != nil {
+		return err
+	}
+	return budget.requireV1(imageRangeWindowBytesV1)
+}
+
+// runImageReplayPassV1 runs one Replay pass with fresh expiring Reader and sink admission guards.
+func runImageReplayPassV1(dbID [32]byte, publication TreeImagePublicationV1, newReader func() *Reader, onAdmit func(TreeImageRecordV1) (bool, error), onGoexit func(error, bool)) (treeUnwindV1, error, bool) {
+	reader := newReader()
+	sink := &treeImageSinkV1{active: true, stream: treeImageStreamLaw{databaseID: dbID, limit: publication.RecordLimit}, onAdmit: onAdmit}
 	returned := false
 	defer func() {
 		if !returned {
-			reader.expire().retire()
-			failure := readerFailureV1(reader)
-			primary := treePrimaryV1(nil, failure, sink.expire())
-			_ = e.store.abortReadLocked(e.old, primary, failure != nil)
+			primary, infra := finishImagePassV1(reader, sink, nil)
+			onGoexit(primary, infra)
 		}
 	}()
 	unwind, providerErr := treeCallV1(func() error { return publication.Replay(reader, sink.yield) })
 	returned = true
-	reader.expire().retire()
-	failure := readerFailureV1(reader)
-	primary, infrastructure := treePrimaryV1(providerErr, failure, sink.expire()), failure != nil
-	if unwind.kind != 0 {
-		return unwind, e.store.abortReadLocked(e.old, primary, infrastructure)
-	}
-	if primary != nil {
-		return treeUnwindV1{}, e.store.abortReadLocked(e.old, primary, infrastructure)
+	primary, infra := finishImagePassV1(reader, sink, providerErr)
+	if unwind.kind != 0 || primary != nil {
+		return unwind, primary, infra
 	}
 	if err := sink.finish(); err != nil {
-		return treeUnwindV1{}, e.store.abortReadLocked(e.old, mapTreeImageLawError(err), false)
+		return treeUnwindV1{}, mapTreeImageLawError(err), false
 	}
-	return treeUnwindV1{}, e.store.abortReadLocked(e.old, updateInvalidBatch(), false)
+	return treeUnwindV1{}, nil, false
+}
+
+// finishImagePassV1 expires Reader and yield sink, composes primary, and reports infrastructure error.
+func finishImagePassV1(reader *Reader, sink *treeImageSinkV1, providerErr error) (error, bool) {
+	reader.expire().retire()
+	failure := readerFailureV1(reader)
+	refusal, sinkInfra := sink.expire()
+	return treePrimaryV1(providerErr, failure, refusal), failure != nil || sinkInfra
 }
 
 // readerFailureV1 reads the Reader's recorded failure under its read lock.
@@ -163,6 +251,8 @@ type treeImageSinkV1 struct {
 	active  bool
 	stream  treeImageStreamLaw
 	refusal error
+	infra   bool
+	onAdmit func(TreeImageRecordV1) (bool, error)
 }
 
 // yield validates one synchronous record view, latching and returning the first refusal.
@@ -179,16 +269,22 @@ func (s *treeImageSinkV1) yield(rec TreeImageRecordV1) error {
 		s.refusal = mapTreeImageLawError(err)
 		return s.refusal
 	}
+	if s.onAdmit != nil {
+		if infra, err := s.onAdmit(rec); err != nil {
+			s.refusal, s.infra = err, infra
+			return s.refusal
+		}
+	}
 	return nil
 }
 
-// expire deactivates yield calls and returns the latched first refusal, if any.
-func (s *treeImageSinkV1) expire() error {
+// expire deactivates yield calls and returns the latched first refusal and infrastructure flag.
+func (s *treeImageSinkV1) expire() (error, bool) {
 	s.mu.Lock()
 	s.active = false
-	refusal := s.refusal
+	refusal, infra := s.refusal, s.infra
 	s.mu.Unlock()
-	return refusal
+	return refusal, infra
 }
 
 // finish verifies six-record first-install completeness after a clean Replay return.

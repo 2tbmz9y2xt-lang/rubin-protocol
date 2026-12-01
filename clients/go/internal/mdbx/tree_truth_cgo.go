@@ -1076,3 +1076,12 @@ func (e treeBoundedReadbackEmitterV1) referV1(dbi DBI, key []byte) error {
 	r.oldImage, r.newImage = r.oldImage && equal, r.newImage && equal
 	return nil
 }
+
+// imageOldLenV1 reads an existing ORIGINAL OLD meta row length without borrowing its bytes.
+func imageOldLenV1(old *C.MDBX_txn, dbis [9]C.MDBX_dbi, key []byte) (uint64, error) {
+	image, err := updateNativeImage(old, dbis[0], key)
+	if err != nil {
+		return 0, err
+	}
+	return uint64(image.length), nil
+}

@@ -810,15 +810,6 @@ func tiReplayFaultCall(t *testing.T, s *Store, o *OperationReservationOwner, mod
 	return out, keptReader, keptYield
 }
 
-func tiYieldStream(stream []TreeImageRecordV1, yield func(TreeImageRecordV1) error) error {
-	for _, rec := range stream {
-		if err := yield(rec); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func tiFirstInstallProbe(t *testing.T) {
 	s, _, dbID := treeNativeStore(t)
 	o, stream, replays := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, [32]byte{1}, [32]byte{2}), 0
@@ -830,7 +821,7 @@ func tiFirstInstallProbe(t *testing.T) {
 		return tiYieldStream(stream, yield)
 	}}
 	var out tiOutcome
-	_, check := tiProbe(t, s, o, 4, func() {
+	_, check := tiProbe(t, s, o, 7, func() {
 		out = tiCall(s, o, LaneOperation, 1, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
 	})
 	tiInvalidBatch(t, tiReturned(t, out))
@@ -857,10 +848,14 @@ func tiReplayLifecycleCase(t *testing.T, outcome string, mode uint32, hold uint6
 		application = typed
 	}
 	limit := uint64(6)
-	if outcome == "bound" {
-		limit = 5
+	gets := uint64(4)
+	switch outcome {
+	case "pass":
+		gets = 7
+	case "bound":
+		limit, gets = 5, 7
 	}
-	out, keptReader, keptYield := tiReplayFaultCall(t, s, o, mode, []byte{0}, 4, hold, limit, func(_ *Reader, yield func(TreeImageRecordV1) error) error {
+	out, keptReader, keptYield := tiReplayFaultCall(t, s, o, mode, []byte{0}, gets, hold, limit, func(_ *Reader, yield func(TreeImageRecordV1) error) error {
 		switch outcome {
 		case "pass", "bound":
 			return tiYieldStream(stream, yield)
@@ -901,6 +896,7 @@ func tiReplayLifecycleCase(t *testing.T, outcome string, mode uint32, hold uint6
 
 func tiReplayEnd(t *testing.T, s *Store, outcome string, mode uint32, out tiOutcome, value *int, application, yieldErr error) error {
 	t.Helper()
+	out.wantCharged = true
 	switch outcome {
 	case "panic", "panic-nil", "goexit", "record-panic", "record-goexit":
 		panicked := outcome == "panic" || outcome == "record-panic"
@@ -992,6 +988,7 @@ func tiReplayRecordedCase(t *testing.T, source tiReplayRecordedSource, mode stri
 
 func tiCheckReplayRecordedResult(t *testing.T, s *Store, mode string, withYield bool, out tiOutcome, value *int, f, application, yieldErr error) error {
 	t.Helper()
+	out.wantCharged = true
 	var got error
 	var want []error
 	if mode == "panic" || mode == "goexit" {
