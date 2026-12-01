@@ -32,28 +32,67 @@ def heading_level(heading: str) -> int:
     return len(m.group(1))
 
 
+class UnclosedFenceError(ValueError):
+    pass
+
+
+FENCE_OPEN_RE = re.compile(r" {0,3}(?:(`{3,})[^`]*|(~{3,}).*)")
+
+
+def fenced_lines(lines: list[str]) -> list[bool]:
+    """
+    Mark lines from a fence opener through its closer (FENCE RULE, RUB-1993),
+    scanning from line 1; raise UnclosedFenceError if the source ends inside a fence.
+    """
+    mask: list[bool] = []
+    closer = None
+    for line in lines:
+        if closer is not None:
+            mask.append(True)
+            if closer.fullmatch(line):
+                closer = None
+            continue
+        m = FENCE_OPEN_RE.fullmatch(line)
+        if m:
+            run = m.group(1) or m.group(2)
+            closer = re.compile(rf" {{0,3}}{re.escape(run[0])}{{{len(run)},}}[ \t]*")
+        mask.append(m is not None)
+    if closer is not None:
+        raise UnclosedFenceError("source ends inside an unclosed fence")
+    return mask
+
+
 def extract_section(md: str, heading: str) -> str:
     """
     Extract markdown from exact section heading line to next heading
     of same/higher level; trim; append trailing LF.
     This matches SECTION_HASHES.json canonicalization description.
+    Lines inside fenced code blocks are never headings.
     """
-    md = normalize_lf(md)
+    lines = normalize_lf(md).split("\n")
+    fenced = fenced_lines(lines)
 
     heading_line = heading.strip()
-    heading_re = re.escape(heading_line)
-    m = re.search(rf"(?m)^{heading_re}\s*$", md)
-    if not m:
+    heading_re = re.compile(rf"{re.escape(heading_line)}\s*")
+    start = next(
+        (i for i, line in enumerate(lines) if not fenced[i] and heading_re.fullmatch(line)),
+        None,
+    )
+    if start is None:
         raise ValueError(f"heading not found: {heading!r}")
 
     level = heading_level(heading_line)
 
-    # Next heading of same or higher level: ^#{1,level}\s
-    m2 = re.search(rf"(?m)^#{{1,{level}}}\s", md[m.end() :])
-    end = (m.end() + m2.start()) if m2 else len(md)
+    # Next unfenced heading of same or higher level: ^#{1,level}\s (\s may be the LF)
+    end_re = re.compile(rf"#{{1,{level}}}\s")
+    end = len(lines)
+    for i in range(start + 1, len(lines)):
+        nl = "\n" if i + 1 < len(lines) else ""
+        if not fenced[i] and end_re.match(lines[i] + nl):
+            end = i
+            break
 
-    chunk = md[m.start() : end]
-    return chunk.strip() + "\n"
+    return "\n".join(lines[start:end]).strip() + "\n"
 
 
 def main() -> int:
@@ -150,6 +189,13 @@ def main() -> int:
 
         try:
             chunk = extract_section(source_cache[src_rel], heading)
+        except UnclosedFenceError:
+            print(
+                f"ERROR: section {key}: source {src_rel} ends inside an unclosed fence",
+                file=sys.stderr,
+            )
+            failures += 1
+            continue
         except Exception as e:
             print(f"ERROR: cannot extract {key} from {src_rel}: {e}", file=sys.stderr)
             failures += 1
