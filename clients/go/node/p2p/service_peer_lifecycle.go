@@ -105,6 +105,9 @@ func (s *Service) registerPeer(p *peer) error {
 	}
 	s.peerRegistrations++
 	p.registrationOrder = s.peerRegistrations
+	if s.bodyRequester != nil {
+		s.bodyRequester.peerSeq.Store(s.peerRegistrations)
+	}
 	if s.livePeers == nil {
 		s.livePeers = make(map[*peer]struct{})
 	}

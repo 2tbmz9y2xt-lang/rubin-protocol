@@ -325,7 +325,7 @@ func (r *BodyRound) retireDiscovery(s *Service, sourceID string) bool {
 	req.mu.Lock()
 	defer req.mu.Unlock()
 	session := r.sources[sourceID]
-	if r.closed || session == nil {
+	if r.end.roundID != 0 || session == nil {
 		return false
 	}
 	disc := req.activeDiscovery[session]
@@ -337,8 +337,8 @@ func (r *BodyRound) retireDiscovery(s *Service, sourceID string) bool {
 }
 
 // End transitions the round once under an OPEN Service lease, recording an immutable BodyRoundEnd
-// with a live-peer snapshot and retiring remaining round owners while keeping in-flight writes and
-// leases intact. Repeat End returns the same BodyRoundEnd even post-Close; first End while
+// with the peer registration watermark and retiring remaining round owners while keeping in-flight writes
+// and leases intact. Repeat End returns the same BodyRoundEnd even post-Close; first End while
 // draining/closed returns zero without sampling clock (RUBIN_L1_P2P_AUX.md Sections 6.5 and 6.6).
 func (r *BodyRound) End() BodyRoundEnd {
 	if r == nil || r.service == nil || r.bodyRoundUsage == nil || r.service.bodyRequester == nil {
@@ -356,52 +356,20 @@ func (r *BodyRound) End() BodyRoundEnd {
 	return round.endLocked(s, req)
 }
 
-// endFast returns cached or zero BodyRoundEnd without snapshotting peers when already closed or draining.
-func (r *BodyRound) endFast(s *Service, req *bodyRequester) (BodyRoundEnd, bool) {
-	req.mu.Lock()
-	defer req.mu.Unlock()
-	if r.closed || !s.workAuthorized() {
-		return r.end, false
-	}
-	return BodyRoundEnd{}, true
-}
-
-// snapshotBodyPeerIDs captures requester identifiers of live non-retired peers under peersMu.
-func (s *Service) snapshotBodyPeerIDs(req *bodyRequester) map[uint64]struct{} {
-	s.peersMu.RLock()
-	live := s.livePeersLocked()
-	s.peersMu.RUnlock()
-	ids := make(map[uint64]struct{}, len(live))
-	for p := range live {
-		if !p.bodyRetired.Load() {
-			ids[req.peerID(p)] = struct{}{}
-		}
-	}
-	return ids
-}
-
 // endLocked records the single immutable BodyRoundEnd and detaches active owners of the round.
 func (r *BodyRound) endLocked(s *Service, req *bodyRequester) BodyRoundEnd {
-	if end, open := r.endFast(s, req); !open {
-		return end
-	}
-	liveIDs := s.snapshotBodyPeerIDs(req)
 	req.mu.Lock()
 	defer req.mu.Unlock()
-	if r.closed || !s.workAuthorized() {
+	if r.end.roundID != 0 || !s.workAuthorized() {
 		return r.end
 	}
 	now := s.cfg.Now()
 	if !s.workAuthorized() {
 		return BodyRoundEnd{}
 	}
-	for _, session := range r.sources {
-		if session.transport != nil {
-			liveIDs[req.peerID(session.transport)] = struct{}{}
-		}
-	}
-	end := BodyRoundEnd{endTime: now, retryBackoff: r.limits.RetryBackoff, sessions: &bodySessionSet{ids: liveIDs}}
-	r.closed, r.end = true, end
+	req.nextRoundID++
+	end := BodyRoundEnd{endTime: now, retryBackoff: r.limits.RetryBackoff, roundID: req.nextRoundID, peerSeq: req.peerSeq.Load()}
+	r.end = end
 	req.retireOwnerLocked(func() time.Time { return now }, errBodyRoundClosed, func(inst *bodyAttempt) bool { return inst.round.bodyRoundUsage == r.bodyRoundUsage })
 	return end
 }
