@@ -113,6 +113,38 @@ CORPUS = {
         "\xa0```\n# comment\n```x\n```",
         "3da6fddc2e6d48681e8ca1d2077d5c3552a6369aff866fad33e3bbc5eaaf9ded",
     ),
+    "T9_backtick_info_with_space_and_controls": (
+        "```a b\tc\x0bd\x0ce\x1cf\x85g\xa0h\u2028i|j\n# comment\n```",
+        "ca26c89bda81dcd236f49c0443db0fc92f27188762f6a2b0f11ef9175fbf3746",
+    ),
+    "T10_tilde_info_with_space_and_controls": (
+        "~~~a b\tc\x0bd\x0ce\x1cf\x85g\xa0h\u2028i|j\n# comment\n~~~",
+        "65536275398d6064e5f7c9f1df4c3fa40c177952adaed88a54cc367bafeaa8a7",
+    ),
+    "T11_closer_tail_fs_not_closer": (
+        "```\n```\x1c\n# comment\n```x\n```",
+        "078aaba08f5963c237ba7c79556ea3091b2ece2f240223c0fb8f148d90cda576",
+    ),
+    "T12_closer_tail_nel_not_closer": (
+        "```\n```\x85\n# comment\n```x\n```",
+        "2f0dba5df1195c2693c0c0aa7f39d68d4ce8d46b2a074e650f2e66e5c72c7ed7",
+    ),
+    "T13_closer_tail_nbsp_not_closer": (
+        "```\n```\xa0\n# comment\n```x\n```",
+        "8e73cb9fdbb27f5ab15ba3e90861d24196c6b88f9b76d013ff250c3fd6ee3372",
+    ),
+    "T14_closer_tail_ls_not_closer": (
+        "```\n```\u2028\n# comment\n```x\n```",
+        "3fa42647f6b8a053dbd2db5e63d8fd3c7607b6c2226318f7d2276e114bbbb0ee",
+    ),
+    "T15_other_indents_not_opener": (
+        "\x0b```x\n\x0c```x\n\x1c```x\n\x85```x\n\u2028```x\n# comment\n```x\n```",
+        "6a42299801e937462a3d2fa22e2fc488a61ade19ebd660fb5a2d954d1c243578",
+    ),
+    "T16_other_indents_not_closer": (
+        "```\n\t```\n\x0b```\n\x0c```\n\x1c```\n\x85```\n\xa0```\n\u2028```\n# comment\n```x\n```",
+        "017145e0c7ded00f15692caf235d2986e779e1ba62b85a8c2dd0314c48312117",
+    ),
 }
 
 
@@ -251,6 +283,39 @@ class CheckSectionHashesTest(unittest.TestCase):
             "f9e8db5abad2096c4ad90e335de534e86aac2358d4db5149cbb1194c1029f6b1",
             "ok",
         )
+
+    def test_unchanged_exact_heading_line(self) -> None:
+        # Earlier lines that extend the heading, replace its ".", end with it or differ in case are not the start.
+        self._assert_outcome(
+            "# Doc\n\n## 1. Section\n\nother\n## 1x Sec\n### 1. Sec\n## 1. sec\n## 1. Sec\n\nbody\n## 2. Next\n",
+            "3a7c08d56be0c5824ad9cd560ad2006565d47070ce29eb3619de6bbb1b50937d",
+            "ok",
+        )
+
+    def test_unchanged_section_edges(self) -> None:
+        # Heading on source line 1; the next heading follows directly and is the last line, without LF.
+        self._assert_outcome(
+            "## 1. Sec\n## 2. Next",
+            "9e28dd281b3d15a99155a2512be33a72b25b9e9b1bcc79f6ba19a742adf01e57",
+            "ok",
+        )
+
+    def test_unchanged_missing_heading(self) -> None:
+        res = self._run_both("# Doc\n\nbody\n", A3_DIGEST)
+        self.assertEqual(
+            res["py"][:3],
+            (1, "", "ERROR: cannot extract sec from spec/RUBIN_L1_CANONICAL.md: heading not found: '## 1. Sec'\n"),
+        )
+        self.assertEqual(
+            res["mjs"][:3],
+            (1, "", "FAIL [sec] missing section: ## 1. Sec (spec/RUBIN_L1_CANONICAL.md)\n"
+             "FAILED: 1/1 section hashes mismatch\n"),
+        )
+
+    def test_excluded_bare_heading_before_final_lf(self) -> None:
+        # Contract-excluded, Python only: a bare `##` line before the final LF still ends the section.
+        res = self._run_both("# Doc\n\n## 1. Sec\n\nintro\n##\n", PIN_PY_DIGEST)
+        self.assertEqual(res["py"][:3], (0, "OK: SECTION_HASHES.json matches pinned sections.\n", ""))
 
     def test_unchanged_heading_whitespace_classes(self) -> None:
         self._assert_outcome(
