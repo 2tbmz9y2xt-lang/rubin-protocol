@@ -732,9 +732,10 @@ func TestBodyRequesterDeadlines(t *testing.T) {
 			t.Run(tc.name, inImageBubble(func(t *testing.T) {
 				f := newBodyTestFixture(t, 0)
 				t0, roundCtx, ctx, cancel := f.clock.Now(), context.Background(), context.Background(), func() {}
-				if tc.cancel == 1 {
+				switch tc.cancel {
+				case 1:
 					ctx, cancel = context.WithCancel(ctx)
-				} else if tc.cancel == 2 {
+				case 2:
 					roundCtx, cancel = context.WithCancel(roundCtx)
 				}
 				defer cancel()
@@ -1013,8 +1014,8 @@ func TestBodyRequesterHostileLifecycle(t *testing.T) {
 		for _, goexit := range []bool{false, true} {
 			want := map[bool]any{false: imageUnwindSentinel, true: imageGoexit}[goexit]
 			t.Run(fmt.Sprintf("reqAfterFunc/goexit=%v", goexit), inImageBubble(func(t *testing.T) {
-				f := newBodyTestFixture(t, 0)
-				round, leases, c, c2 := f.round(t, bodyTestLimits(), 0), f.leases(), newImageHookCtx(), newImageHookCtx()
+				f, round, c := newBodyHookRound(t)
+				leases, c2 := f.leases(), newImageHookCtx()
 				c.onAfterFunc, c2.onAfterFunc = imageUnwinder(goexit), imageUnwinder(goexit)
 				requireBodyUnwound(t, f, want, leases, func() error { return round.RequestBlock(c, f.ids[0], bodyTarget(1, false, 0)) })
 				f.requireUsage(t, round, 0, bodyUnitVector{}, bodyUnitVector{}, "zero partial charge")
@@ -1184,10 +1185,9 @@ func TestBodyRequesterHostileLifecycle(t *testing.T) {
 				require(t, ctx.endAndRun(context.Canceled) == 2 && owner.endAndRun(context.Canceled) == 2 && f.clock.readCount() == clockReads && ctx.readCounts() == ctxReads && owner.readCounts() == ownerReads, "inert external callbacks")
 			})
 		}
-		f2, ctx2 := newBodyTestFixture(t, 0), newImageHookCtx()
+		f2, r2, ctx2 := newBodyHookRound(t)
 		var stop2 atomic.Bool
 		ctx2.onStop = func() { stop2.Store(true); panic("stop2") }
-		r2 := f2.round(t, bodyTestLimits(), 0)
 		must(t, r2.RequestBlock(ctx2, f2.ids[0], bodyTarget(2, false, 0)), "admit block")
 		inst2 := f2.currentAttempt(bodyHash(2))
 		f2.s.cfg.Now = func() time.Time { panic("clock panic") }
