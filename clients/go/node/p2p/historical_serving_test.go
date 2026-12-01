@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -56,12 +58,9 @@ func newLinearStubView(count int) *stubHistoricalView {
 	return v
 }
 
-func (v *stubHistoricalView) HasTip() bool { return v.hasTip }
-
-func (v *stubHistoricalView) TipHeight() uint64 { return v.tipHeight }
-
-func (v *stubHistoricalView) CommittedB() uint64 { return v.committedB }
-
+func (v *stubHistoricalView) HasTip() bool                  { return v.hasTip }
+func (v *stubHistoricalView) TipHeight() uint64             { return v.tipHeight }
+func (v *stubHistoricalView) CommittedB() uint64            { return v.committedB }
 func (v *stubHistoricalView) HeldImageBase() (uint64, bool) { return v.heldB, v.heldOK }
 
 func (v *stubHistoricalView) LookupCanonicalLocator(blockHash [32]byte) (uint64, bool, error) {
@@ -89,11 +88,13 @@ type stubHistoricalProvider struct {
 	err       error
 	view      HistoricalViewSnapshot
 	active    atomic.Bool
+	attempts  atomic.Int32
 	calls     atomic.Int32
 	releases  atomic.Int32
 }
 
 func (p *stubHistoricalProvider) WithHistoricalView(_ context.Context, fn func(HistoricalViewSnapshot) error) (bool, error) {
+	p.attempts.Add(1)
 	if p.err != nil {
 		return false, p.err
 	}
@@ -147,6 +148,16 @@ func mustBuildFrameBytes(t *testing.T, command string, payload []byte) []byte {
 	return buf.Bytes()
 }
 
+func mustBuildHeaderWithDeclaredSize(t *testing.T, command string, declaredSize uint32) []byte {
+	t.Helper()
+	header, err := buildEnvelopeHeader(networkMagic("devnet"), command, nil)
+	if err != nil {
+		t.Fatalf("buildEnvelopeHeader(%s): %v", command, err)
+	}
+	binary.LittleEndian.PutUint32(header[16:20], declaredSize)
+	return header[:]
+}
+
 func readWrittenFrames(t *testing.T, buf *bytes.Buffer) []message {
 	t.Helper()
 	var out []message
@@ -184,7 +195,6 @@ func mustDecodeInvHashes(t *testing.T, msg message) [][32]byte {
 func TestHistoricalServingWire(t *testing.T) {
 	t.Run("conforming getblocks framing and decode", func(t *testing.T) {
 		view := newLinearStubView(3)
-		provider := &stubHistoricalProvider{available: true, view: view}
 		cases := []struct {
 			name       string
 			count      int
@@ -193,37 +203,14 @@ func TestHistoricalServingWire(t *testing.T) {
 			stopHash   [32]byte
 			wantHashes [][32]byte
 		}{
-			{
-				name:       "zero locators",
-				count:      0,
-				wantHashes: [][32]byte{syntheticHash(0), syntheticHash(1), syntheticHash(2)},
-			},
-			{
-				name:       "one locator with stop",
-				count:      1,
-				matchIndex: 0,
-				matchHash:  syntheticHash(0),
-				stopHash:   syntheticHash(1),
-				wantHashes: [][32]byte{syntheticHash(1)},
-			},
-			{
-				name:       "thirty three locators",
-				count:      33,
-				matchIndex: 32,
-				matchHash:  syntheticHash(1),
-				wantHashes: [][32]byte{syntheticHash(2)},
-			},
-			{
-				name:       "max 65535 locators",
-				count:      65_535,
-				matchIndex: 65_534,
-				matchHash:  syntheticHash(1),
-				stopHash:   syntheticHash(2),
-				wantHashes: [][32]byte{syntheticHash(2)},
-			},
+			{name: "zero locators", count: 0, wantHashes: [][32]byte{syntheticHash(0), syntheticHash(1), syntheticHash(2)}},
+			{name: "one locator with stop", count: 1, matchIndex: 0, matchHash: syntheticHash(0), stopHash: syntheticHash(1), wantHashes: [][32]byte{syntheticHash(1)}},
+			{name: "thirty three locators", count: 33, matchIndex: 32, matchHash: syntheticHash(1), wantHashes: [][32]byte{syntheticHash(2)}},
+			{name: "max 65535 locators", count: 65_535, matchIndex: 65_534, matchHash: syntheticHash(1), stopHash: syntheticHash(2), wantHashes: [][32]byte{syntheticHash(2)}},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
+				provider := &stubHistoricalProvider{available: true, view: view}
 				locators := make([][32]byte, tc.count)
 				if tc.count > 0 {
 					locators[tc.matchIndex] = tc.matchHash
@@ -244,6 +231,9 @@ func TestHistoricalServingWire(t *testing.T) {
 				}
 				if err := p.handleGetBlocks(frame.Payload); err != nil {
 					t.Fatalf("handleGetBlocks: %v", err)
+				}
+				if provider.attempts.Load() != 1 || provider.calls.Load() != 1 || provider.releases.Load() != 1 || provider.active.Load() {
+					t.Fatalf("provider state=(attempts=%d calls=%d releases=%d active=%v)", provider.attempts.Load(), provider.calls.Load(), provider.releases.Load(), provider.active.Load())
 				}
 				frames := readWrittenFrames(t, &conn.Buffer)
 				if len(frames) != 1 {
@@ -298,25 +288,21 @@ func TestHistoricalServingWire(t *testing.T) {
 
 	t.Run("oversized getblocks rejected before reading payload", func(t *testing.T) {
 		for _, declaredSize := range []uint32{2_097_155, uint32(consensus.MAX_RELAY_MSG_BYTES)} {
-			header, err := buildEnvelopeHeader(networkMagic("devnet"), messageGetBlk, make([]byte, declaredSize))
-			if err != nil {
-				t.Fatalf("buildEnvelopeHeader: %v", err)
-			}
+			header := mustBuildHeaderWithDeclaredSize(t, messageGetBlk, declaredSize)
 			payloadSentinel := errors.New("payload read attempted")
-			conn := &scriptedConn{
-				reads: []scriptedRead{
-					{data: header[:]},
-					{err: payloadSentinel},
-				},
-			}
-			p := newHistoricalTestPeer(&stubHistoricalProvider{available: true, view: newLinearStubView(1)}, 128, conn)
-			_, _, err = p.readPostHandshakeFrame(context.Background(), nil)
+			conn := &scriptedConn{reads: []scriptedRead{{data: header}, {err: payloadSentinel}}}
+			provider := &stubHistoricalProvider{available: true, view: newLinearStubView(1)}
+			p := newHistoricalTestPeer(provider, 128, conn)
+			_, _, err := p.readPostHandshakeFrame(context.Background(), nil)
 			var capErr commandPayloadCapError
 			if !errors.As(err, &capErr) || capErr.command != messageGetBlk {
 				t.Fatalf("size=%d err=%v, want commandPayloadCapError for getblocks", declaredSize, err)
 			}
 			if len(conn.reads) != 1 || !errors.Is(conn.reads[0].err, payloadSentinel) {
 				t.Fatalf("size=%d consumed payload reader beyond 24-byte header", declaredSize)
+			}
+			if provider.attempts.Load() != 0 || provider.calls.Load() != 0 {
+				t.Fatalf("size=%d invoked historical provider: attempts=%d calls=%d", declaredSize, provider.attempts.Load(), provider.calls.Load())
 			}
 		}
 	})
@@ -335,15 +321,19 @@ func TestHistoricalServingWire(t *testing.T) {
 			{name: "trailing count=0 35B", payload: mustBuildGetBlocksRaw(0, 1, [32]byte{})},
 			{name: "trailing count=1 67B", payload: mustBuildGetBlocksRaw(1, 33, [32]byte{})},
 		}
+		badProvider := &stubHistoricalProvider{available: true, view: newLinearStubView(3)}
 		for _, tc := range badPayloads {
 			conn := &scriptedConn{}
-			p := newHistoricalTestPeer(&stubHistoricalProvider{available: true, view: newLinearStubView(3)}, 128, conn)
+			p := newHistoricalTestPeer(badProvider, 128, conn)
 			if err := p.handleGetBlocks(tc.payload); err == nil {
 				t.Fatalf("%s: expected decode error", tc.name)
 			}
 			if conn.Len() != 0 {
 				t.Fatalf("%s: emitted %d bytes on malformed getblocks", tc.name, conn.Len())
 			}
+		}
+		if badProvider.attempts.Load() != 0 || badProvider.calls.Load() != 0 {
+			t.Fatalf("malformed payloads invoked historical provider: attempts=%d calls=%d", badProvider.attempts.Load(), badProvider.calls.Load())
 		}
 
 		maxCountShort := mustBuildGetBlocksRaw(math.MaxUint16, 0, [32]byte{})
@@ -356,16 +346,21 @@ func TestHistoricalServingWire(t *testing.T) {
 			t.Fatalf("pre-alloc check allocated %v objects, want <= 1", allocs)
 		}
 
-		getdataOverCap, err := buildEnvelopeHeader(networkMagic("devnet"), messageGetData, make([]byte, 135_201))
-		if err != nil {
-			t.Fatalf("buildEnvelopeHeader(getdata): %v", err)
-		}
-		gdConn := &scriptedConn{reads: []scriptedRead{{data: getdataOverCap[:]}, {err: errors.New("payload read attempted")}}}
-		gdPeer := newHistoricalTestPeer(&stubHistoricalProvider{}, 128, gdConn)
-		_, _, err = gdPeer.readPostHandshakeFrame(context.Background(), nil)
+		getdataOverCap := mustBuildHeaderWithDeclaredSize(t, messageGetData, 135_201)
+		gdSentinel := errors.New("payload read attempted")
+		gdConn := &scriptedConn{reads: []scriptedRead{{data: getdataOverCap}, {err: gdSentinel}}}
+		gdProvider := &stubHistoricalProvider{}
+		gdPeer := newHistoricalTestPeer(gdProvider, 128, gdConn)
+		_, _, err := gdPeer.readPostHandshakeFrame(context.Background(), nil)
 		var gdCapErr commandPayloadCapError
 		if !errors.As(err, &gdCapErr) || gdCapErr.command != messageGetData {
 			t.Fatalf("getdata 4097 cap err=%v, want commandPayloadCapError", err)
+		}
+		if len(gdConn.reads) != 1 || !errors.Is(gdConn.reads[0].err, gdSentinel) {
+			t.Fatal("getdata 4097 consumed payload reader beyond 24-byte header")
+		}
+		if gdProvider.attempts.Load() != 0 || gdProvider.calls.Load() != 0 {
+			t.Fatalf("getdata smoke invoked historical provider: attempts=%d calls=%d", gdProvider.attempts.Load(), gdProvider.calls.Load())
 		}
 		if err := gdPeer.handleGetData(make([]byte, 34)); err == nil {
 			t.Fatal("expected getdata non-multiple-of-33 error")
@@ -398,13 +393,17 @@ func TestHistoricalServingEnumeration(t *testing.T) {
 	for _, tc := range enumCases {
 		t.Run(tc.name, func(t *testing.T) {
 			conn := &scriptedConn{}
-			p := newHistoricalTestPeer(&stubHistoricalProvider{available: true, view: view4105}, tc.batchSize, conn)
+			provider := &stubHistoricalProvider{available: true, view: view4105}
+			p := newHistoricalTestPeer(provider, tc.batchSize, conn)
 			raw, err := encodeGetBlocksPayload(GetBlocksPayload{LocatorHashes: tc.locators, StopHash: tc.stopHash})
 			if err != nil {
 				t.Fatalf("encodeGetBlocksPayload: %v", err)
 			}
 			if err := p.handleGetBlocks(raw); err != nil {
 				t.Fatalf("handleGetBlocks: %v", err)
+			}
+			if provider.attempts.Load() != 1 || provider.calls.Load() != 1 || provider.releases.Load() != 1 || provider.active.Load() {
+				t.Fatalf("provider state=(attempts=%d calls=%d releases=%d active=%v)", provider.attempts.Load(), provider.calls.Load(), provider.releases.Load(), provider.active.Load())
 			}
 			frames := readWrittenFrames(t, &conn.Buffer)
 			if len(frames) != tc.wantFrames {
@@ -426,9 +425,13 @@ func TestHistoricalServingEnumeration(t *testing.T) {
 		gapStart := newLinearStubView(10)
 		gapStart.missingAt = map[uint64]bool{0: true}
 		connStart := &scriptedConn{}
-		pStart := newHistoricalTestPeer(&stubHistoricalProvider{available: true, view: gapStart}, 10, connStart)
+		provStart := &stubHistoricalProvider{available: true, view: gapStart}
+		pStart := newHistoricalTestPeer(provStart, 10, connStart)
 		if err := pStart.handleGetBlocks(mustBuildGetBlocksRaw(0, 0, [32]byte{})); err != nil {
 			t.Fatalf("handleGetBlocks(start gap): %v", err)
+		}
+		if provStart.attempts.Load() != 1 || provStart.calls.Load() != 1 || provStart.releases.Load() != 1 {
+			t.Fatalf("start gap provider=(%d,%d,%d)", provStart.attempts.Load(), provStart.calls.Load(), provStart.releases.Load())
 		}
 		if connStart.Len() != 0 {
 			t.Fatalf("expected silence on missing start height, got %d bytes", connStart.Len())
@@ -437,13 +440,17 @@ func TestHistoricalServingEnumeration(t *testing.T) {
 		gapMid := newLinearStubView(10)
 		gapMid.missingAt = map[uint64]bool{7: true}
 		connMid := &scriptedConn{}
-		pMid := newHistoricalTestPeer(&stubHistoricalProvider{available: true, view: gapMid}, 10, connMid)
+		provMid := &stubHistoricalProvider{available: true, view: gapMid}
+		pMid := newHistoricalTestPeer(provMid, 10, connMid)
 		raw, err := encodeGetBlocksPayload(GetBlocksPayload{LocatorHashes: [][32]byte{syntheticHash(4)}})
 		if err != nil {
 			t.Fatalf("encodeGetBlocksPayload: %v", err)
 		}
 		if err := pMid.handleGetBlocks(raw); err != nil {
 			t.Fatalf("handleGetBlocks(mid gap): %v", err)
+		}
+		if provMid.attempts.Load() != 1 || provMid.calls.Load() != 1 || provMid.releases.Load() != 1 {
+			t.Fatalf("mid gap provider=(%d,%d,%d)", provMid.attempts.Load(), provMid.calls.Load(), provMid.releases.Load())
 		}
 		got := mustDecodeInvHashes(t, readWrittenFrames(t, &connMid.Buffer)[0])
 		if !slices.Equal(got, [][32]byte{syntheticHash(5), syntheticHash(6)}) {
@@ -476,8 +483,8 @@ func TestHistoricalServingEnumeration(t *testing.T) {
 			if err := p.handleGetBlocks(raw); !errors.Is(err, sentinel) {
 				t.Fatalf("%s: err=%v, want %v", tc.name, err, sentinel)
 			}
-			if tc.provider.active.Load() || tc.provider.releases.Load() != tc.wantRel || conn.Len() != 0 {
-				t.Fatalf("%s: active=%v releases=%d bytes=%d", tc.name, tc.provider.active.Load(), tc.provider.releases.Load(), conn.Len())
+			if tc.provider.attempts.Load() != 1 || tc.provider.active.Load() || tc.provider.calls.Load() != tc.wantRel || tc.provider.releases.Load() != tc.wantRel || conn.Len() != 0 {
+				t.Fatalf("%s: attempts=%d active=%v calls=%d releases=%d bytes=%d", tc.name, tc.provider.attempts.Load(), tc.provider.active.Load(), tc.provider.calls.Load(), tc.provider.releases.Load(), conn.Len())
 			}
 		}
 
@@ -525,34 +532,15 @@ func TestHistoricalServingBounds(t *testing.T) {
 	maxU64View := &stubHistoricalView{
 		hasTip:    true,
 		tipHeight: math.MaxUint64,
-		hashes: map[uint64][32]byte{
-			0:                  syntheticHash(3),
-			math.MaxUint64 - 1: syntheticHash(1),
-			math.MaxUint64:     syntheticHash(2),
-		},
-		byHash: map[[32]byte]uint64{
-			syntheticHash(3): 0,
-			syntheticHash(1): math.MaxUint64 - 1,
-			syntheticHash(2): math.MaxUint64,
-		},
+		hashes:    map[uint64][32]byte{0: syntheticHash(3), math.MaxUint64 - 1: syntheticHash(1), math.MaxUint64: syntheticHash(2)},
+		byHash:    map[[32]byte]uint64{syntheticHash(3): 0, syntheticHash(1): math.MaxUint64 - 1, syntheticHash(2): math.MaxUint64},
 	}
 
-	beyondTipView := &stubHistoricalView{
-		hasTip:    true,
-		tipHeight: 2,
-		hashes: map[uint64][32]byte{
-			0: syntheticHash(0),
-			1: syntheticHash(1),
-			2: syntheticHash(2),
-			3: syntheticHash(3),
-		},
-		byHash: map[[32]byte]uint64{
-			syntheticHash(0): 0,
-			syntheticHash(1): 1,
-			syntheticHash(2): 2,
-			syntheticHash(3): 3,
-		},
-	}
+	beyondTipView := newLinearStubView(4)
+	beyondTipView.tipHeight = 2
+
+	noTipWithDataView := newLinearStubView(4)
+	noTipWithDataView.hasTip = false
 
 	cases := []struct {
 		name      string
@@ -569,6 +557,7 @@ func TestHistoricalServingBounds(t *testing.T) {
 		{name: "healthy held-b admits B-1", available: true, view: makeBoundView(110, 100, 60, true), locators: [][32]byte{syntheticHash(98)}, wantCount: 12, wantFirst: 99},
 		{name: "unavailable authority silence", available: false, view: makeBoundView(110, 0, 0, false), locators: nil, wantCount: 0},
 		{name: "empty chain silence", available: true, view: &stubHistoricalView{hasTip: false}, locators: nil, wantCount: 0},
+		{name: "no tip flag with populated index silence", available: true, view: noTipWithDataView, locators: nil, wantCount: 0},
 		{name: "locator at tip silence", available: true, view: makeBoundView(110, 0, 0, false), locators: [][32]byte{syntheticHash(110)}, wantCount: 0},
 		{name: "tip first then earlier no fallthrough", available: true, view: makeBoundView(110, 0, 0, false), locators: [][32]byte{syntheticHash(110), syntheticHash(5)}, wantCount: 0},
 		{name: "tip zero genesis locator silence", available: true, view: newLinearStubView(1), locators: [][32]byte{syntheticHash(0)}, wantCount: 0},
@@ -588,13 +577,21 @@ func TestHistoricalServingBounds(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			conn := &scriptedConn{}
-			p := newHistoricalTestPeer(&stubHistoricalProvider{available: tc.available, view: tc.view}, 500, conn)
+			provider := &stubHistoricalProvider{available: tc.available, view: tc.view}
+			p := newHistoricalTestPeer(provider, 500, conn)
 			raw, err := encodeGetBlocksPayload(GetBlocksPayload{LocatorHashes: tc.locators})
 			if err != nil {
 				t.Fatalf("encodeGetBlocksPayload: %v", err)
 			}
 			if err := p.handleGetBlocks(raw); err != nil {
 				t.Fatalf("handleGetBlocks: %v", err)
+			}
+			wantCalls := int32(0)
+			if tc.available {
+				wantCalls = 1
+			}
+			if provider.attempts.Load() != 1 || provider.calls.Load() != wantCalls || provider.releases.Load() != wantCalls || provider.active.Load() {
+				t.Fatalf("provider state=(attempts=%d calls=%d releases=%d active=%v), wantCalls=%d", provider.attempts.Load(), provider.calls.Load(), provider.releases.Load(), provider.active.Load(), wantCalls)
 			}
 			if gotBan := p.snapshotState().BanScore; gotBan != 0 {
 				t.Fatalf("BanScore=%d, want 0", gotBan)
@@ -624,6 +621,98 @@ func TestHistoricalServingBounds(t *testing.T) {
 			}
 		})
 	}
+}
+
+func fetchHistoricalInvPage(svc *Service, reqRaw []byte) ([][32]byte, error) {
+	conn := &scriptedConn{}
+	p := &peer{conn: conn, service: svc, state: node.PeerState{Addr: "coherence-peer", HandshakeComplete: true}}
+	if err := p.handleGetBlocks(reqRaw); err != nil {
+		return nil, err
+	}
+	if conn.Len() == 0 {
+		return nil, errors.New("empty inv page with committed tip")
+	}
+	msg, err := readFrame(bytes.NewReader(conn.Bytes()), networkMagic("devnet"), consensus.MAX_RELAY_MSG_BYTES)
+	if err != nil {
+		return nil, err
+	}
+	vecs, err := decodeInventoryVectors(msg.Payload)
+	if err != nil {
+		return nil, err
+	}
+	got := make([][32]byte, len(vecs))
+	for i, vec := range vecs {
+		got[i] = vec.Hash
+	}
+	return got, nil
+}
+
+func stopAndWaitCoherenceWorkers(t *testing.T, closeStop func(), wg *sync.WaitGroup) {
+	t.Helper()
+	closeStop()
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("coherence readers deadlocked")
+	}
+}
+
+func startCoherenceReaders(
+	svcs []*Service,
+	reqRaw []byte,
+	wantAlpha, wantBeta [][32]byte,
+) (closeStop func(), wait func(*testing.T), sawAlpha, sawBeta []atomic.Bool, errCh chan error) {
+	stop := make(chan struct{})
+	var stopOnce sync.Once
+	closeStop = func() { stopOnce.Do(func() { close(stop) }) }
+	sawAlpha = make([]atomic.Bool, len(svcs))
+	sawBeta = make([]atomic.Bool, len(svcs))
+	errCh = make(chan error, 16)
+	var wg sync.WaitGroup
+	for idx, svc := range svcs {
+		workerIdx, curSvc := idx, svc
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				got, err := fetchHistoricalInvPage(curSvc, reqRaw)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				switch {
+				case slices.Equal(got, wantAlpha):
+					sawAlpha[workerIdx].Store(true)
+				case slices.Equal(got, wantBeta):
+					sawBeta[workerIdx].Store(true)
+				default:
+					errCh <- errors.New("inconsistent branch page")
+					return
+				}
+			}
+		}()
+	}
+	wait = func(t *testing.T) {
+		t.Helper()
+		stopAndWaitCoherenceWorkers(t, closeStop, &wg)
+		close(errCh)
+		for err := range errCh {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	return closeStop, wait, sawAlpha, sawBeta, errCh
 }
 
 func TestHistoricalServingCoherence(t *testing.T) {
@@ -692,7 +781,6 @@ func TestHistoricalServingCoherence(t *testing.T) {
 				t.Fatalf("Remove(%s): %v", entry.Name(), err)
 			}
 		}
-
 		conn := &scriptedConn{}
 		p := &peer{conn: conn, service: h.service, state: node.PeerState{Addr: "zero-body", HandshakeComplete: true}}
 		if err := p.handleGetBlocks(mustBuildGetBlocksRaw(0, 0, [32]byte{})); err != nil {
@@ -706,45 +794,40 @@ func TestHistoricalServingCoherence(t *testing.T) {
 		if err != nil {
 			t.Fatalf("encodeInventoryVectors(getdata): %v", err)
 		}
-		gdConn := &scriptedConn{}
-		p.conn = gdConn
+		p.conn = &scriptedConn{}
 		if err := p.handleGetData(gdBytes); err != nil {
 			t.Fatalf("handleGetData(removed body): %v", err)
 		}
-		if gdConn.Len() != 0 {
-			t.Fatalf("getdata emitted %d bytes for removed body", gdConn.Len())
+		if p.conn.(*scriptedConn).Len() != 0 {
+			t.Fatalf("getdata emitted %d bytes for removed body", p.conn.(*scriptedConn).Len())
 		}
 	})
 
 	t.Run("two open services sharing sync engine keep branch coherence under reorg", func(t *testing.T) {
-		dir := t.TempDir()
-		cs := node.NewChainState()
-		bs, err := node.CreateBlockStore(node.BlockStorePath(dir))
-		if err != nil {
-			t.Fatalf("CreateBlockStore: %v", err)
-		}
 		target := consensus.POW_LIMIT
-		syncCfg := node.DefaultSyncConfig(&target, node.DevnetGenesisChainID(), node.ChainStatePath(dir))
-		se, err := node.NewSyncEngine(cs, bs, syncCfg)
-		if err != nil {
-			t.Fatalf("NewSyncEngine: %v", err)
+		initChain := func(dir string) (*node.ChainState, *node.BlockStore, *node.SyncEngine, node.SyncConfig) {
+			cs := node.NewChainState()
+			bs, err := node.CreateBlockStore(node.BlockStorePath(dir))
+			if err != nil {
+				t.Fatalf("CreateBlockStore: %v", err)
+			}
+			syncCfg := node.DefaultSyncConfig(&target, node.DevnetGenesisChainID(), node.ChainStatePath(dir))
+			se, err := node.NewSyncEngine(cs, bs, syncCfg)
+			if err != nil {
+				t.Fatalf("NewSyncEngine: %v", err)
+			}
+			if _, err := se.ApplyBlock(node.DevnetGenesisBlockBytes(), nil); err != nil {
+				t.Fatalf("ApplyBlock(genesis): %v", err)
+			}
+			return cs, bs, se, syncCfg
 		}
-		mempool, err := node.NewMempool(cs, bs, node.DevnetGenesisChainID())
-		if err != nil {
-			t.Fatalf("NewMempool: %v", err)
-		}
-		se.SetMempool(mempool)
-		if _, err := se.ApplyBlock(node.DevnetGenesisBlockBytes(), nil); err != nil {
-			t.Fatalf("ApplyBlock(genesis): %v", err)
-		}
-		ts := uint64(1_777_000_000)
-		mineBranch := func(state *node.ChainState, store *node.BlockStore, eng *node.SyncEngine, count int, step uint64) ([][]byte, [][32]byte) {
-			raws := make([][]byte, 0, count)
-			hashes := make([][32]byte, 0, count)
+		mineBranch := func(state *node.ChainState, store *node.BlockStore, eng *node.SyncEngine, tsStart uint64, count int, step uint64) ([][]byte, [][32]byte) {
+			raws, hashes := make([][]byte, 0, count), make([][32]byte, 0, count)
+			ts := tsStart
 			for i := 0; i < count; i++ {
-				minerCfg := node.DefaultMinerConfig()
 				ts += step
 				curTS := ts
+				minerCfg := node.DefaultMinerConfig()
 				minerCfg.TimestampSource = func() uint64 { return curTS }
 				miner, err := node.NewMiner(state, store, eng, minerCfg)
 				if err != nil {
@@ -758,40 +841,28 @@ func TestHistoricalServingCoherence(t *testing.T) {
 				if err != nil {
 					t.Fatalf("GetBlockByHash: %v", err)
 				}
-				raws = append(raws, b)
-				hashes = append(hashes, mined.Hash)
+				raws, hashes = append(raws, b), append(hashes, mined.Hash)
 			}
 			return raws, hashes
 		}
-		_, wantAlpha := mineBranch(cs, bs, se, 3, 1)
 
-		forkDir := t.TempDir()
-		forkCS := node.NewChainState()
-		forkBS, err := node.CreateBlockStore(node.BlockStorePath(forkDir))
+		cs, bs, se, syncCfg := initChain(t.TempDir())
+		mempool, err := node.NewMempool(cs, bs, node.DevnetGenesisChainID())
 		if err != nil {
-			t.Fatalf("CreateBlockStore(fork): %v", err)
+			t.Fatalf("NewMempool: %v", err)
 		}
-		forkSE, err := node.NewSyncEngine(forkCS, forkBS, node.DefaultSyncConfig(&target, node.DevnetGenesisChainID(), node.ChainStatePath(forkDir)))
-		if err != nil {
-			t.Fatalf("NewSyncEngine(fork): %v", err)
-		}
-		if _, err := forkSE.ApplyBlock(node.DevnetGenesisBlockBytes(), nil); err != nil {
-			t.Fatalf("ApplyBlock(fork genesis): %v", err)
-		}
-		ts = 1_777_050_000
-		betaBlocks, wantBeta := mineBranch(forkCS, forkBS, forkSE, 4, 2)
+		se.SetMempool(mempool)
+		_, wantAlpha := mineBranch(cs, bs, se, 1_777_000_000, 3, 1)
+
+		forkCS, forkBS, forkSE, _ := initChain(t.TempDir())
+		betaBlocks, wantBeta := mineBranch(forkCS, forkBS, forkSE, 1_777_050_000, 4, 2)
 
 		runtimeCfg := node.DefaultPeerRuntimeConfig("devnet", 8)
 		mkSvc := func() *Service {
 			svc, err := NewService(ServiceConfig{
-				BindAddr:          "127.0.0.1:0",
-				GenesisHash:       node.DevnetGenesisBlockHash(),
-				PeerRuntimeConfig: runtimeCfg,
-				PeerManager:       node.NewPeerManager(runtimeCfg),
-				SyncConfig:        syncCfg,
-				SyncEngine:        se,
-				BlockStore:        bs,
-				TxMetadataFunc:    testHarnessDefaultTxMetadata,
+				BindAddr: "127.0.0.1:0", GenesisHash: node.DevnetGenesisBlockHash(),
+				PeerRuntimeConfig: runtimeCfg, PeerManager: node.NewPeerManager(runtimeCfg),
+				SyncConfig: syncCfg, SyncEngine: se, BlockStore: bs, TxMetadataFunc: testHarnessDefaultTxMetadata,
 			})
 			if err != nil {
 				t.Fatalf("NewService: %v", err)
@@ -802,100 +873,174 @@ func TestHistoricalServingCoherence(t *testing.T) {
 			t.Cleanup(func() { _ = svc.Close() })
 			return svc
 		}
-		svcA := mkSvc()
-		svcB := mkSvc()
-
-		genesisHash := node.DevnetGenesisBlockHash()
-		reqRaw, err := encodeGetBlocksPayload(GetBlocksPayload{LocatorHashes: [][32]byte{genesisHash}})
+		svcA, svcB := mkSvc(), mkSvc()
+		reqRaw, err := encodeGetBlocksPayload(GetBlocksPayload{LocatorHashes: [][32]byte{node.DevnetGenesisBlockHash()}})
 		if err != nil {
 			t.Fatalf("encodeGetBlocksPayload: %v", err)
 		}
 
-		stop := make(chan struct{})
-		errCh := make(chan error, 8)
-		var readersReady sync.WaitGroup
-		readersReady.Add(4)
-		var wg sync.WaitGroup
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			defer close(stop)
-			readersReady.Wait()
-			for _, blockBytes := range betaBlocks {
-				if _, err := se.ApplyBlockWithReorg(blockBytes, nil); err != nil {
-					errCh <- errors.Join(errors.New("reorg apply"), err)
+		_, waitWorkers, sawAlpha, sawBeta, errCh := startCoherenceReaders([]*Service{svcA, svcA, svcB, svcB}, reqRaw, wantAlpha, wantBeta)
+		waitObserved := func(flags []atomic.Bool, label string) {
+			for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); runtime.Gosched() {
+				select {
+				case err := <-errCh:
+					waitWorkers(t)
+					t.Fatalf("reader error before %s observation: %v", label, err)
+				default:
+				}
+				ready := true
+				for i := range flags {
+					ready = ready && flags[i].Load()
+				}
+				if ready {
 					return
 				}
 			}
-		}()
+			waitWorkers(t)
+			t.Fatalf("timed out waiting for %s observations", label)
+		}
 
-		for _, svc := range []*Service{svcA, svcB} {
-			for worker := 0; worker < 2; worker++ {
-				curSvc := svc
-				wg.Add(1)
+		waitObserved(sawAlpha, "alpha")
+		for _, blockBytes := range betaBlocks {
+			if _, err := se.ApplyBlockWithReorg(blockBytes, nil); err != nil {
+				waitWorkers(t)
+				t.Fatalf("reorg apply: %v", err)
+			}
+		}
+		waitObserved(sawBeta, "beta")
+		waitWorkers(t)
+	})
+
+	t.Run("blockstore view adapter keeps snapshot tip coherence across lock barrier and asymmetric reorg", func(t *testing.T) {
+		store, err := node.CreateBlockStore(node.BlockStorePath(t.TempDir()))
+		if err != nil {
+			t.Fatalf("CreateBlockStore: %v", err)
+		}
+		putTaggedHash := func(tag uint64) (string, [32]byte) {
+			header := make([]byte, consensus.BLOCK_HEADER_BYTES)
+			binary.LittleEndian.PutUint64(header[consensus.BLOCK_HEADER_BYTES-8:], tag)
+			hash, err := consensus.BlockHash(header)
+			if err != nil {
+				t.Fatalf("BlockHash(%d): %v", tag, err)
+			}
+			if err := store.StoreBlock(hash, header, []byte("blk")); err != nil {
+				t.Fatalf("StoreBlock(%d): %v", tag, err)
+			}
+			return hex.EncodeToString(hash[:]), hash
+		}
+		gHex, gHash := putTaggedHash(1)
+		a1Hex, a1Hash := putTaggedHash(2)
+		b1Hex, b1Hash := putTaggedHash(3)
+		b2Hex, b2Hash := putTaggedHash(4)
+		b3Hex, b3Hash := putTaggedHash(5)
+		branchAlpha, branchBeta := []string{gHex, a1Hex}, []string{gHex, b1Hex, b2Hex, b3Hex}
+		if err := store.RestoreCanonicalIndex(branchAlpha); err != nil {
+			t.Fatalf("RestoreCanonicalIndex(alpha): %v", err)
+		}
+
+		viewDone, writerDone, probeDone := make(chan error, 1), make(chan error, 1), make(chan error, 1)
+		go func() {
+			_, err := (blockStoreHistoricalViewProvider{store: store}).WithHistoricalView(context.Background(), func(snap HistoricalViewSnapshot) error {
+				go func() { writerDone <- store.RestoreCanonicalIndex(branchBeta) }()
 				go func() {
-					defer wg.Done()
-					readySignaled := false
-					defer func() {
-						if !readySignaled {
-							readersReady.Done()
-						}
-					}()
 					for {
-						conn := &scriptedConn{}
-						p := &peer{conn: conn, service: curSvc, state: node.PeerState{Addr: "coherence-peer", HandshakeComplete: true}}
-						if err := p.handleGetBlocks(reqRaw); err != nil {
-							errCh <- err
-							return
-						}
-						if conn.Len() > 0 {
-							r := bytes.NewReader(conn.Bytes())
-							msg, err := readFrame(r, networkMagic("devnet"), consensus.MAX_RELAY_MSG_BYTES)
-							if err != nil {
-								errCh <- err
-								return
-							}
-							vecs, err := decodeInventoryVectors(msg.Payload)
-							if err != nil {
-								errCh <- err
-								return
-							}
-							got := make([][32]byte, len(vecs))
-							for idx, vec := range vecs {
-								got[idx] = vec.Hash
-							}
-							isAlphaPrefix := len(got) <= len(wantAlpha) && slices.Equal(got, wantAlpha[:len(got)])
-							isBetaPrefix := len(got) <= len(wantBeta) && slices.Equal(got, wantBeta[:len(got)])
-							if !isAlphaPrefix && !isBetaPrefix {
-								errCh <- errors.New("mixed pre-reorg and post-reorg branch hashes")
-								return
-							}
-						}
-						if !readySignaled {
-							readySignaled = true
-							readersReady.Done()
-						}
+						blocked := make(chan error, 1)
+						go func() { blocked <- store.WithCanonicalSnapshot(func(*node.CanonicalSnapshot) error { return nil }) }()
 						select {
-						case <-stop:
+						case err := <-blocked:
+							if err != nil {
+								probeDone <- err
+								return
+							}
+						case <-time.After(2 * time.Millisecond):
+							probeDone <- <-blocked
 							return
-						default:
 						}
 					}
 				}()
-			}
-		}
-		wg.Wait()
-		close(errCh)
-		for err := range errCh {
+				for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); runtime.Gosched() {
+					if snap.HasTip() && snap.TipHeight() == 1 {
+						break
+					}
+				}
+				select {
+				case wErr := <-writerDone:
+					return errors.Join(errors.New("writer completed before historical view released"), wErr)
+				default:
+				}
+				if !snap.HasTip() || snap.TipHeight() != 1 {
+					return errors.New("unexpected tip inside barrier snapshot")
+				}
+				if h, found, err := snap.LookupCanonicalLocator(a1Hash); err != nil || !found || h != 1 {
+					return errors.New("unexpected alpha locator height")
+				}
+				if got, ok, err := snap.CanonicalHashAt(1); err != nil || !ok || got != a1Hash {
+					return errors.New("unexpected alpha hash at height 1")
+				}
+				return nil
+			})
+			viewDone <- err
+		}()
+		select {
+		case err := <-viewDone:
 			if err != nil {
+				t.Fatalf("WithHistoricalView barrier: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("WithHistoricalView barrier timed out")
+		}
+		if err := <-writerDone; err != nil {
+			t.Fatalf("RestoreCanonicalIndex(beta) barrier: %v", err)
+		}
+		if err := <-probeDone; err != nil {
+			t.Fatalf("WithCanonicalSnapshot barrier probe: %v", err)
+		}
+		if err := store.RestoreCanonicalIndex(branchAlpha); err != nil {
+			t.Fatalf("RestoreCanonicalIndex(reset alpha): %v", err)
+		}
+
+		svc := &Service{cfg: ServiceConfig{BlockStore: store, GetBlocksBatchSize: 128, PeerRuntimeConfig: node.DefaultPeerRuntimeConfig("devnet", 8)}}
+		reqRaw, err := encodeGetBlocksPayload(GetBlocksPayload{LocatorHashes: [][32]byte{gHash}})
+		if err != nil {
+			t.Fatalf("encodeGetBlocksPayload: %v", err)
+		}
+		svcs := []*Service{svc, svc, svc, svc, svc, svc}
+		_, waitWorkers, sawAlpha, sawBeta, errCh := startCoherenceReaders(svcs, reqRaw, [][32]byte{a1Hash}, [][32]byte{b1Hash, b2Hash, b3Hash})
+		anySeen := func(flags []atomic.Bool) bool {
+			for i := range flags {
+				if flags[i].Load() {
+					return true
+				}
+			}
+			return false
+		}
+		for i := 0; i < 300; i++ {
+			select {
+			case err := <-errCh:
+				waitWorkers(t)
+				t.Fatal(err)
+			default:
+			}
+			target := branchBeta
+			if i%2 == 1 {
+				target = branchAlpha
+			}
+			if err := store.RestoreCanonicalIndex(target); err != nil {
+				waitWorkers(t)
 				t.Fatal(err)
 			}
+			if i >= 200 && anySeen(sawAlpha) && anySeen(sawBeta) {
+				break
+			}
+		}
+		waitWorkers(t)
+		if !anySeen(sawAlpha) || !anySeen(sawBeta) {
+			t.Fatalf("missing asymmetric branch observation: sawAlpha=%v sawBeta=%v", anySeen(sawAlpha), anySeen(sawBeta))
 		}
 	})
 
 	t.Run("summary inv preserved and single or empty inv incurs zero ban", func(t *testing.T) {
-		h := newTestHarness(t, 1, "127.0.0.1:0", nil)
-		src := newTestHarness(t, 1, "127.0.0.1:0", nil)
+		h, src := newTestHarness(t, 1, "127.0.0.1:0", nil), newTestHarness(t, 1, "127.0.0.1:0", nil)
 		nextBlock := src.mineNextBlockBytes(t)
 		parsed, err := consensus.ParseBlockBytes(nextBlock)
 		if err != nil {
@@ -906,13 +1051,11 @@ func TestHistoricalServingCoherence(t *testing.T) {
 			t.Fatalf("BlockHash: %v", err)
 		}
 		h.service.cfg.Now = func() time.Time { return time.Unix(int64(parsed.Header.Timestamp+10), 0) }
-
 		relayConn := &scriptedConn{}
 		relayPeer := &peer{conn: relayConn, service: h.service, state: node.PeerState{Addr: "summary-probe", HandshakeComplete: true}}
 		h.service.peersMu.Lock()
 		h.service.peers["summary-probe"] = relayPeer
 		h.service.peersMu.Unlock()
-
 		if err := relayPeer.handleGetBlocks(mustBuildGetBlocksRaw(0, 0, [32]byte{})); err != nil {
 			t.Fatalf("relayPeer handleGetBlocks: %v", err)
 		}
@@ -930,14 +1073,12 @@ func TestHistoricalServingCoherence(t *testing.T) {
 		if got := mustDecodeInvHashes(t, relayFrames[1]); !slices.Equal(got, [][32]byte{nextHash}) {
 			t.Fatalf("summary inv=%x, want [%x]", got, nextHash)
 		}
-
 		for _, items := range [][]InventoryVector{nil, {{Type: MSG_BLOCK, Hash: nextHash}}, {{Type: MSG_BLOCK, Hash: [32]byte{0x9c}}}} {
 			body, err := encodeInventoryVectors(items)
 			if err != nil {
 				t.Fatalf("encodeInventoryVectors: %v", err)
 			}
-			hintConn := &scriptedConn{}
-			hintPeer := &peer{conn: hintConn, service: h.service, state: node.PeerState{Addr: "hint-peer", HandshakeComplete: true}}
+			hintPeer := &peer{conn: &scriptedConn{}, service: h.service, state: node.PeerState{Addr: "hint-peer", HandshakeComplete: true}}
 			if err := hintPeer.handleInv(body); err != nil {
 				t.Fatalf("handleInv(len=%d): %v", len(items), err)
 			}

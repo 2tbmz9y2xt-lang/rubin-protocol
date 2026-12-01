@@ -35,7 +35,7 @@ func (p *peer) blockInventoryAfterLocators(req GetBlocksPayload) ([]InventoryVec
 		p.service.cfg.GetBlocksBatchSize,
 		p.service.cfg.SyncConfig.HeaderBatchLimit,
 	)
-	return p.service.enumerateHistoricalInventory(p.service.historicalViewContext(), provider, req, pageLimit)
+	return enumerateHistoricalInventory(p.service.historicalViewContext(), provider, req, pageLimit)
 }
 
 func (s *Service) applyBlockWithReorg(blockBytes []byte) (*node.ChainStateConnectSummary, error) {

@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -219,102 +220,58 @@ func TestLocatorHashes_NilBlockStore(t *testing.T) {
 	}
 }
 
-func TestHashesAfterLocators_Full(t *testing.T) {
-	bs, _, _ := setupBlockStoreForP2P(t, 5)
-
-	// Get genesis hash as locator
-	genesisHash, exists, err := bs.CanonicalHash(0)
-	if err != nil || !exists {
-		t.Fatalf("CanonicalHash(0): err=%v exists=%v", err, exists)
-	}
-
-	hashes, err := bs.HashesAfterLocators([][32]byte{genesisHash}, [32]byte{}, 100)
+func snapshotCanonicalHashes(store *BlockStore, locators [][32]byte, stopHash [32]byte, limit uint64) ([][32]byte, error) {
+	var out [][32]byte
+	err := store.WithCanonicalSnapshot(func(snap *CanonicalSnapshot) error {
+		if !snap.HasTip() {
+			return nil
+		}
+		tipHeight := snap.TipHeight()
+		startHeight := uint64(0)
+		for _, locator := range locators {
+			matchHeight, found, err := snap.LookupLocator(locator)
+			if err != nil {
+				return err
+			}
+			if found {
+				if matchHeight >= tipHeight {
+					return nil
+				}
+				startHeight = matchHeight + 1
+				break
+			}
+		}
+		var zero [32]byte
+		for h := startHeight; ; h++ {
+			hash, ok, err := snap.HashAt(h)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				break
+			}
+			out = append(out, hash)
+			if (stopHash != zero && hash == stopHash) || (limit > 0 && uint64(len(out)) >= limit) || h == tipHeight {
+				break
+			}
+		}
+		return nil
+	})
 	if err != nil {
-		t.Fatalf("HashesAfterLocators: %v", err)
+		return nil, err
 	}
-	// Should return hashes from height 1 onwards
-	if len(hashes) == 0 {
-		t.Fatal("expected non-empty hashes")
-	}
-	// First hash should be height 1
-	h1, exists, err := bs.CanonicalHash(1)
-	if err != nil || !exists {
-		t.Fatalf("CanonicalHash(1): err=%v exists=%v", err, exists)
-	}
-	if hashes[0] != h1 {
-		t.Fatalf("first hash should be height 1")
-	}
+	return out, nil
 }
 
-func TestHashesAfterLocators_NoLocatorMatch(t *testing.T) {
-	bs, _, _ := setupBlockStoreForP2P(t, 3)
-
-	var unknown [32]byte
-	unknown[0] = 0xFF
-	hashes, err := bs.HashesAfterLocators([][32]byte{unknown}, [32]byte{}, 100)
-	if err != nil {
-		t.Fatalf("HashesAfterLocators: %v", err)
+func canonicalHexList(hashes ...[32]byte) []string {
+	out := make([]string, len(hashes))
+	for i, h := range hashes {
+		out[i] = hex.EncodeToString(h[:])
 	}
-	// When no locator matches, should start from height 0
-	if len(hashes) == 0 {
-		t.Fatal("expected hashes from height 0")
-	}
+	return out
 }
 
-func TestHashesAfterLocators_WithStopHash(t *testing.T) {
-	bs, _, _ := setupBlockStoreForP2P(t, 5)
-
-	genesisHash, _, _ := bs.CanonicalHash(0)
-	stopHash, _, _ := bs.CanonicalHash(2)
-
-	hashes, err := bs.HashesAfterLocators([][32]byte{genesisHash}, stopHash, 100)
-	if err != nil {
-		t.Fatalf("HashesAfterLocators: %v", err)
-	}
-	// Should stop at stopHash
-	if len(hashes) == 0 {
-		t.Fatal("expected non-empty hashes")
-	}
-	if hashes[len(hashes)-1] != stopHash {
-		t.Fatal("last hash should be the stop hash")
-	}
-}
-
-func TestHashesAfterLocators_WithLimit(t *testing.T) {
-	bs, _, _ := setupBlockStoreForP2P(t, 5)
-
-	genesisHash, _, _ := bs.CanonicalHash(0)
-	hashes, err := bs.HashesAfterLocators([][32]byte{genesisHash}, [32]byte{}, 2)
-	if err != nil {
-		t.Fatalf("HashesAfterLocators: %v", err)
-	}
-	if len(hashes) != 2 {
-		t.Fatalf("expected 2 hashes, got %d", len(hashes))
-	}
-}
-
-func TestHashesAfterLocators_NilBlockStore(t *testing.T) {
-	var bs *BlockStore
-	_, err := bs.HashesAfterLocators(nil, [32]byte{}, 10)
-	if err == nil {
-		t.Fatal("expected error for nil blockstore")
-	}
-}
-
-func TestHashesAfterLocators_EmptyLocators(t *testing.T) {
-	bs, _, _ := setupBlockStoreForP2P(t, 3)
-
-	hashes, err := bs.HashesAfterLocators(nil, [32]byte{}, 100)
-	if err != nil {
-		t.Fatalf("HashesAfterLocators: %v", err)
-	}
-	// Empty locators → start from 0
-	if len(hashes) == 0 {
-		t.Fatal("expected hashes")
-	}
-}
-
-func TestHashesAfterLocators_ConcurrentReorgCoherence(t *testing.T) {
+func TestBlockStoreCanonicalSnapshot_ConcurrentReorgCoherence(t *testing.T) {
 	store := mustCreateBlockStore(t, filepath.Join(t.TempDir(), "blockstore"))
 	genesisHash, _ := mustPutBlock(t, store, 0, 0x40, 1, []byte("g0"))
 	alphaOne, _ := mustPutBlock(t, store, 1, 0x41, 2, []byte("a1"))
@@ -324,80 +281,116 @@ func TestHashesAfterLocators_ConcurrentReorgCoherence(t *testing.T) {
 	betaTwo, _ := mustPutBlock(t, store, 2, 0x52, 6, []byte("b2"))
 	betaThree, _ := mustPutBlock(t, store, 3, 0x53, 7, []byte("b3"))
 
-	branchAlpha := []string{
-		hex.EncodeToString(genesisHash[:]),
-		hex.EncodeToString(alphaOne[:]),
-		hex.EncodeToString(alphaTwo[:]),
-		hex.EncodeToString(alphaThree[:]),
-	}
-	branchBeta := []string{
-		hex.EncodeToString(genesisHash[:]),
-		hex.EncodeToString(betaOne[:]),
-		hex.EncodeToString(betaTwo[:]),
-		hex.EncodeToString(betaThree[:]),
-	}
-	wantAlpha := [][32]byte{alphaOne, alphaTwo, alphaThree}
-	wantBeta := [][32]byte{betaOne, betaTwo, betaThree}
-
+	branchAlpha := canonicalHexList(genesisHash, alphaOne, alphaTwo, alphaThree)
+	branchBeta := canonicalHexList(genesisHash, betaOne, betaTwo, betaThree)
 	if err := store.RestoreCanonicalIndex(branchAlpha); err != nil {
 		t.Fatalf("RestoreCanonicalIndex(initial): %v", err)
 	}
 
+	type querySpec struct {
+		name              string
+		locators          [][32]byte
+		wantAlpha         [][32]byte
+		wantBeta          [][32]byte
+		sawAlpha, sawBeta atomic.Bool
+	}
+	queries := []*querySpec{
+		{name: "genesis", locators: [][32]byte{genesisHash}, wantAlpha: [][32]byte{alphaOne, alphaTwo, alphaThree}, wantBeta: [][32]byte{betaOne, betaTwo, betaThree}},
+		{name: "alpha1_genesis", locators: [][32]byte{alphaOne, genesisHash}, wantAlpha: [][32]byte{alphaTwo, alphaThree}, wantBeta: [][32]byte{betaOne, betaTwo, betaThree}},
+		{name: "beta1_genesis", locators: [][32]byte{betaOne, genesisHash}, wantAlpha: [][32]byte{alphaOne, alphaTwo, alphaThree}, wantBeta: [][32]byte{betaTwo, betaThree}},
+	}
+
 	stop := make(chan struct{})
-	firstChecked := make(chan struct{})
-	var firstCheckedOnce sync.Once
-	markChecked := func() { firstCheckedOnce.Do(func() { close(firstChecked) }) }
-	errCh := make(chan error, 8)
+	errCh := make(chan error, 16)
 	var wg sync.WaitGroup
+	for _, q := range queries {
+		for r := 0; r < 2; r++ {
+			spec := q
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					got, err := snapshotCanonicalHashes(store, spec.locators, [32]byte{}, 10)
+					if err != nil {
+						errCh <- fmt.Errorf("%s snapshot: %w", spec.name, err)
+						return
+					}
+					switch {
+					case slices.Equal(got, spec.wantAlpha):
+						spec.sawAlpha.Store(true)
+					case slices.Equal(got, spec.wantBeta):
+						spec.sawBeta.Store(true)
+					default:
+						errCh <- fmt.Errorf("%s mixed branch page: %x", spec.name, got)
+						return
+					}
+				}
+			}()
+		}
+	}
+
+	waitObserved := func(check func(*querySpec) bool, label string) {
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			select {
+			case err := <-errCh:
+				close(stop)
+				wg.Wait()
+				t.Fatalf("reader error while waiting for %s: %v", label, err)
+			default:
+			}
+			ready := true
+			for _, q := range queries {
+				ready = ready && check(q)
+			}
+			if ready {
+				return
+			}
+			runtime.Gosched()
+		}
+		close(stop)
+		wg.Wait()
+		t.Fatalf("timed out waiting for %s observations", label)
+	}
+
+	waitObserved(func(q *querySpec) bool { return q.sawAlpha.Load() }, "alpha")
+	if err := store.RestoreCanonicalIndex(branchBeta); err != nil {
+		close(stop)
+		wg.Wait()
+		t.Fatalf("RestoreCanonicalIndex(beta): %v", err)
+	}
+	waitObserved(func(q *querySpec) bool { return q.sawBeta.Load() }, "beta")
+
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		defer close(stop)
 		for i := 0; i < 150; i++ {
-			target := branchBeta
+			target := branchAlpha
 			if i%2 == 1 {
-				target = branchAlpha
+				target = branchBeta
 			}
 			if err := store.RestoreCanonicalIndex(target); err != nil {
 				errCh <- fmt.Errorf("RestoreCanonicalIndex(%d): %w", i, err)
 				return
 			}
 		}
-		<-firstChecked
 	}()
-
-	for r := 0; r < 4; r++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			defer markChecked()
-			locators := [][32]byte{genesisHash}
-			for {
-				select {
-				case <-stop:
-					return
-				default:
-				}
-				got, err := store.HashesAfterLocators(locators, [32]byte{}, 10)
-				if err != nil {
-					markChecked()
-					errCh <- fmt.Errorf("HashesAfterLocators: %w", err)
-					return
-				}
-				if !slices.Equal(got, wantAlpha) && !slices.Equal(got, wantBeta) {
-					markChecked()
-					errCh <- fmt.Errorf("mixed branch page: %x", got)
-					return
-				}
-				markChecked()
-			}
-		}()
-	}
 	wg.Wait()
 	close(errCh)
 	for err := range errCh {
 		if err != nil {
 			t.Fatal(err)
+		}
+	}
+	for _, q := range queries {
+		if !q.sawAlpha.Load() || !q.sawBeta.Load() {
+			t.Fatalf("%s missing observation: sawAlpha=%v sawBeta=%v", q.name, q.sawAlpha.Load(), q.sawBeta.Load())
 		}
 	}
 }
@@ -410,36 +403,21 @@ func TestBlockStoreCanonicalSnapshotCoherence(t *testing.T) {
 		alphaTwo, _ := mustPutBlock(t, store, 2, 0x62, 3, []byte("a2"))
 		betaOne, _ := mustPutBlock(t, store, 1, 0x63, 4, []byte("b1"))
 		betaTwo, _ := mustPutBlock(t, store, 2, 0x64, 5, []byte("b2"))
-		branchAlpha := []string{
-			hex.EncodeToString(genesisHash[:]),
-			hex.EncodeToString(alphaOne[:]),
-			hex.EncodeToString(alphaTwo[:]),
-		}
-		branchBeta := []string{
-			hex.EncodeToString(genesisHash[:]),
-			hex.EncodeToString(betaOne[:]),
-			hex.EncodeToString(betaTwo[:]),
-		}
-		if err := store.RestoreCanonicalIndex(branchAlpha); err != nil {
+		if err := store.RestoreCanonicalIndex(canonicalHexList(genesisHash, alphaOne, alphaTwo)); err != nil {
 			t.Fatalf("RestoreCanonicalIndex(alpha): %v", err)
 		}
 
 		writerDone := make(chan error, 1)
 		err := store.WithCanonicalSnapshot(func(snap *CanonicalSnapshot) error {
-			h1, ok, err := snap.HashAt(1)
-			if err != nil || !ok || h1 != alphaOne {
+			if h1, ok, err := snap.HashAt(1); err != nil || !ok || h1 != alphaOne {
 				t.Fatalf("HashAt(1)=(%x,%v,%v), want %x", h1, ok, err, alphaOne)
 			}
-			go func() {
-				writerDone <- store.RestoreCanonicalIndex(branchBeta)
-			}()
-			deadline := time.Now().Add(2 * time.Second)
-			for time.Now().Before(deadline) {
+			go func() { writerDone <- store.RestoreCanonicalIndex(canonicalHexList(genesisHash, betaOne, betaTwo)) }()
+			for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); runtime.Gosched() {
 				if !store.stateMu.TryRLock() {
 					break
 				}
 				store.stateMu.RUnlock()
-				runtime.Gosched()
 			}
 			if store.stateMu.TryRLock() {
 				store.stateMu.RUnlock()
@@ -450,8 +428,7 @@ func TestBlockStoreCanonicalSnapshotCoherence(t *testing.T) {
 				t.Fatalf("writer completed before snapshot released: %v", wErr)
 			default:
 			}
-			h2, ok, err := snap.HashAt(2)
-			if err != nil || !ok || h2 != alphaTwo {
+			if h2, ok, err := snap.HashAt(2); err != nil || !ok || h2 != alphaTwo {
 				t.Fatalf("HashAt(2)=(%x,%v,%v), want %x", h2, ok, err, alphaTwo)
 			}
 			return nil
@@ -462,12 +439,8 @@ func TestBlockStoreCanonicalSnapshotCoherence(t *testing.T) {
 		if wErr := <-writerDone; wErr != nil {
 			t.Fatalf("RestoreCanonicalIndex(beta): %v", wErr)
 		}
-		after, err := store.HashesAfterLocators([][32]byte{genesisHash}, [32]byte{}, 10)
-		if err != nil {
-			t.Fatalf("HashesAfterLocators(after reorg): %v", err)
-		}
-		if !slices.Equal(after, [][32]byte{betaOne, betaTwo}) {
-			t.Fatalf("post-reorg hashes=%x, want beta branch", after)
+		if after, err := snapshotCanonicalHashes(store, [][32]byte{genesisHash}, [32]byte{}, 10); err != nil || !slices.Equal(after, [][32]byte{betaOne, betaTwo}) {
+			t.Fatalf("post-reorg hashes=(%x,%v), want beta branch", after, err)
 		}
 	})
 
@@ -478,94 +451,70 @@ func TestBlockStoreCanonicalSnapshotCoherence(t *testing.T) {
 		twoHash, _ := mustPutBlock(t, store, 2, 0x72, 3, []byte("b2"))
 		unknown := [32]byte{0xee}
 
-		err := store.WithCanonicalSnapshot(func(snap *CanonicalSnapshot) error {
-			if _, found, err := snap.LookupLocator(unknown); err != nil || found {
-				t.Fatalf("clean miss LookupLocator(unknown)=(%v,%v)", found, err)
-			}
-			if snap.memo.byHash.Load() != nil {
-				t.Fatal("clean miss should not allocate fallback index")
+		if err := store.WithCanonicalSnapshot(func(snap *CanonicalSnapshot) error {
+			if _, found, err := snap.LookupLocator(unknown); err != nil || found || snap.memo.byHash.Load() != nil {
+				t.Fatalf("clean miss=(%v,%v,memo=%v)", found, err, snap.memo.byHash.Load())
 			}
 			return nil
-		})
-		if err != nil {
+		}); err != nil {
 			t.Fatalf("WithCanonicalSnapshot(clean miss): %v", err)
 		}
 
 		store.canonicalHeightByHash[twoHash] = 0
-		err = store.WithCanonicalSnapshot(func(snap *CanonicalSnapshot) error {
-			h, found, err := snap.LookupLocator(twoHash)
-			if err != nil || !found || h != 2 {
-				t.Fatalf("equal-len stale LookupLocator(twoHash)=(%d,%v,%v), want (2,true,nil)", h, found, err)
+		if err := store.WithCanonicalSnapshot(func(snap *CanonicalSnapshot) error {
+			if h, found, err := snap.LookupLocator(twoHash); err != nil || !found || h != 2 {
+				t.Fatalf("equal-len stale=(%d,%v,%v), want (2,true,nil)", h, found, err)
 			}
 			return nil
-		})
-		if err != nil {
+		}); err != nil {
 			t.Fatalf("WithCanonicalSnapshot(equal-len stale): %v", err)
 		}
 
 		store.canonicalHeightByHash[unknown] = 99
-		err = store.WithCanonicalSnapshot(func(snap *CanonicalSnapshot) error {
+		if err := store.WithCanonicalSnapshot(func(snap *CanonicalSnapshot) error {
 			if _, found, err := snap.LookupLocator(unknown); err != nil || found {
 				t.Fatalf("LookupLocator(unknown)=(%v,%v), want (false,nil)", found, err)
 			}
-			h, found, err := snap.LookupLocator(oneHash)
-			if err != nil || !found || h != 1 {
+			if h, found, err := snap.LookupLocator(oneHash); err != nil || !found || h != 1 {
 				t.Fatalf("LookupLocator(oneHash)=(%d,%v,%v), want (1,true,nil)", h, found, err)
 			}
 			return nil
-		})
-		if err != nil {
+		}); err != nil {
 			t.Fatalf("WithCanonicalSnapshot: %v", err)
 		}
 		if store.canonicalHeightByHash[twoHash] != 0 {
 			t.Fatalf("canonicalHeightByHash mutated under RLock: got %d, want 0", store.canonicalHeightByHash[twoHash])
 		}
-		got, err := store.HashesAfterLocators([][32]byte{oneHash, genesisHash}, [32]byte{}, math.MaxUint64)
-		if err != nil || !slices.Equal(got, [][32]byte{twoHash}) {
-			t.Fatalf("HashesAfterLocators=(%x,%v), want [%x]", got, err, twoHash)
+		if got, err := snapshotCanonicalHashes(store, [][32]byte{oneHash, genesisHash}, [32]byte{}, math.MaxUint64); err != nil || !slices.Equal(got, [][32]byte{twoHash}) {
+			t.Fatalf("snapshotCanonicalHashes=(%x,%v), want [%x]", got, err, twoHash)
 		}
-
 		delete(store.canonicalHeightByHash, unknown)
 		delete(store.canonicalHeightByHash, twoHash)
-		if got, err := store.HashesAfterLocators([][32]byte{twoHash}, [32]byte{}, 10); err != nil || len(got) != 0 {
-			t.Fatalf("incomplete cache LookupLocator(twoHash)=(%x,%v), want empty", got, err)
+		if got, err := snapshotCanonicalHashes(store, [][32]byte{twoHash}, [32]byte{}, 10); err != nil || len(got) != 0 {
+			t.Fatalf("incomplete cache=(%x,%v), want empty", got, err)
 		}
 	})
 
 	t.Run("unwind and return expire snapshot and shallow copies", func(t *testing.T) {
 		store := mustCreateBlockStore(t, filepath.Join(t.TempDir(), "blockstore"))
 		genesisHash, _ := mustPutBlock(t, store, 0, 0x74, 1, []byte("g0"))
-
-		var returnedSnap *CanonicalSnapshot
-		var returnedCopy CanonicalSnapshot
-		if err := store.WithCanonicalSnapshot(func(snap *CanonicalSnapshot) error {
-			returnedCopy = *snap
-			returnedSnap = snap
-			if !snap.HasTip() {
-				t.Fatal("expected HasTip true inside normal callback")
-			}
-			return nil
-		}); err != nil {
-			t.Fatalf("WithCanonicalSnapshot(normal): %v", err)
-		}
-		assertSnapshotClosed(t, returnedSnap, genesisHash)
-		assertSnapshotClosed(t, &returnedCopy, genesisHash)
-
 		sentinel := errors.New("snapshot callback error")
-		var erroredSnap *CanonicalSnapshot
-		var erroredCopy CanonicalSnapshot
-		if err := store.WithCanonicalSnapshot(func(snap *CanonicalSnapshot) error {
-			erroredCopy = *snap
-			erroredSnap = snap
-			if !snap.HasTip() {
-				t.Fatal("expected HasTip true inside error callback")
+		for _, wantErr := range []error{nil, sentinel} {
+			var snapRef *CanonicalSnapshot
+			var snapCopy CanonicalSnapshot
+			err := store.WithCanonicalSnapshot(func(snap *CanonicalSnapshot) error {
+				snapCopy, snapRef = *snap, snap
+				if !snap.HasTip() {
+					t.Fatal("expected HasTip true inside callback")
+				}
+				return wantErr
+			})
+			if !errors.Is(err, wantErr) {
+				t.Fatalf("WithCanonicalSnapshot=%v, want %v", err, wantErr)
 			}
-			return sentinel
-		}); !errors.Is(err, sentinel) {
-			t.Fatalf("WithCanonicalSnapshot(err)=%v, want %v", err, sentinel)
+			assertSnapshotClosed(t, snapRef, genesisHash)
+			assertSnapshotClosed(t, &snapCopy, genesisHash)
 		}
-		assertSnapshotClosed(t, erroredSnap, genesisHash)
-		assertSnapshotClosed(t, &erroredCopy, genesisHash)
 
 		var leaked *CanonicalSnapshot
 		var leakedCopy CanonicalSnapshot
@@ -573,8 +522,7 @@ func TestBlockStoreCanonicalSnapshotCoherence(t *testing.T) {
 		func() {
 			defer func() { recovered = recover() }()
 			_ = store.WithCanonicalSnapshot(func(snap *CanonicalSnapshot) error {
-				leakedCopy = *snap
-				leaked = snap
+				leakedCopy, leaked = *snap, snap
 				if !snap.HasTip() {
 					t.Fatal("expected HasTip true inside callback")
 				}
@@ -594,14 +542,13 @@ func TestBlockStoreCanonicalSnapshotCoherence(t *testing.T) {
 		var overwriteSnap *CanonicalSnapshot
 		var overwriteCopy CanonicalSnapshot
 		if err := store.WithCanonicalSnapshot(func(snap *CanonicalSnapshot) error {
-			overwriteCopy = *snap
-			overwriteSnap = snap
+			overwriteCopy, overwriteSnap = *snap, snap
 			*snap = CanonicalSnapshot{}
 			return nil
 		}); err != nil {
 			t.Fatalf("WithCanonicalSnapshot(overwrite): %v", err)
 		}
-		if err := store.RestoreCanonicalIndex([]string{hex.EncodeToString(genesisHash[:])}); err != nil {
+		if err := store.RestoreCanonicalIndex(canonicalHexList(genesisHash)); err != nil {
 			t.Fatalf("RestoreCanonicalIndex after overwrite: %v", err)
 		}
 		assertSnapshotClosed(t, overwriteSnap, genesisHash)
@@ -613,19 +560,16 @@ func TestBlockStoreCanonicalSnapshotCoherence(t *testing.T) {
 		genesisHash, _ := mustPutBlock(t, store, 0, 0x75, 1, []byte("g0"))
 		oneHash, _ := mustPutBlock(t, store, 1, 0x76, 2, []byte("b1"))
 		twoHash, _ := mustPutBlock(t, store, 2, 0x77, 3, []byte("b2"))
-		unknown := [32]byte{0xdd}
 		store.canonicalHeightByHash = nil
-
-		type probe struct {
+		probes := []struct {
 			hash  [32]byte
 			wantH uint64
 			found bool
-		}
-		probes := []probe{
-			{hash: genesisHash, wantH: 0, found: true},
-			{hash: oneHash, wantH: 1, found: true},
-			{hash: twoHash, wantH: 2, found: true},
-			{hash: unknown, wantH: 0, found: false},
+		}{
+			{genesisHash, 0, true},
+			{oneHash, 1, true},
+			{twoHash, 2, true},
+			{[32]byte{0xdd}, 0, false},
 		}
 
 		err := store.WithCanonicalSnapshot(func(snap *CanonicalSnapshot) error {
@@ -687,8 +631,8 @@ func TestBlockStoreCanonicalSnapshotCoherence(t *testing.T) {
 		}
 		assertSnapshotClosed(t, nil, [32]byte{})
 		assertSnapshotClosed(t, &CanonicalSnapshot{bs: store}, [32]byte{})
-		if hashes, err := store.HashesAfterLocators(nil, [32]byte{}, 10); err != nil || len(hashes) != 0 {
-			t.Fatalf("empty store HashesAfterLocators=(%x,%v), want empty", hashes, err)
+		if hashes, err := snapshotCanonicalHashes(store, nil, [32]byte{}, 10); err != nil || len(hashes) != 0 {
+			t.Fatalf("empty store snapshotCanonicalHashes=(%x,%v), want empty", hashes, err)
 		}
 		err := store.WithCanonicalSnapshot(func(snap *CanonicalSnapshot) error {
 			if snap.HasTip() || snap.TipHeight() != 0 {
@@ -708,12 +652,23 @@ func TestBlockStoreCanonicalSnapshotCoherence(t *testing.T) {
 
 		genesisHash, _ := mustPutBlock(t, store, 0, 0x76, 1, []byte("g0"))
 		oneHash, _ := mustPutBlock(t, store, 1, 0x77, 2, []byte("b1"))
-		if got, err := store.HashesAfterLocators([][32]byte{oneHash, genesisHash}, [32]byte{}, 10); err != nil || len(got) != 0 {
+		twoHash, _ := mustPutBlock(t, store, 2, 0x78, 3, []byte("b2"))
+		if got, err := snapshotCanonicalHashes(store, [][32]byte{oneHash, genesisHash}, twoHash, 10); err != nil || !slices.Equal(got, [][32]byte{twoHash}) {
+			t.Fatalf("stopHash snapshot got=%x err=%v, want [%x]", got, err, twoHash)
+		}
+		if got, err := snapshotCanonicalHashes(store, [][32]byte{genesisHash}, [32]byte{}, 1); err != nil || !slices.Equal(got, [][32]byte{oneHash}) {
+			t.Fatalf("limit snapshot got=%x err=%v, want [%x]", got, err, oneHash)
+		}
+		if got, err := snapshotCanonicalHashes(store, [][32]byte{twoHash, genesisHash}, [32]byte{}, 10); err != nil || len(got) != 0 {
 			t.Fatalf("tip-first locator fell through: got=%x err=%v", got, err)
 		}
 		store.index.Canonical[0] = "zz"
-		if _, err := store.HashesAfterLocators([][32]byte{{0x99}}, [32]byte{}, 10); err == nil {
-			t.Fatal("expected malformed canonical hex error")
+		if _, err := snapshotCanonicalHashes(store, [][32]byte{genesisHash}, [32]byte{}, 10); err == nil {
+			t.Fatal("expected malformed cached canonical hex error")
+		}
+		store.canonicalHeightByHash = nil
+		if _, err := snapshotCanonicalHashes(store, [][32]byte{{0x99}}, [32]byte{}, 10); err == nil {
+			t.Fatal("expected malformed index build hex error")
 		}
 	})
 }

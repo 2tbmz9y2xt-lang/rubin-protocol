@@ -64,7 +64,7 @@ func compactRelayPayloadCap(command string) uint32 {
 	return 0
 }
 
-func postHandshakePayloadCap(locatorLimit int, headerBatchLimit uint64) payloadLimitFn {
+func postHandshakePayloadCap(_ int, headerBatchLimit uint64) payloadLimitFn {
 	return func(command string) uint32 {
 		if cap, ok := fixedPostHandshakePayloadCap(command); ok {
 			return cap
@@ -72,7 +72,7 @@ func postHandshakePayloadCap(locatorLimit int, headerBatchLimit uint64) payloadL
 		if cap := compactRelayPayloadCap(command); cap != 0 {
 			return cap
 		}
-		return variablePostHandshakePayloadCap(command, locatorLimit, headerBatchLimit)
+		return variablePostHandshakePayloadCap(command, 0, headerBatchLimit)
 	}
 }
 
@@ -87,8 +87,7 @@ func fixedPostHandshakePayloadCap(command string) (uint32, bool) {
 	}
 }
 
-func variablePostHandshakePayloadCap(command string, locatorLimit int, headerBatchLimit uint64) uint32 {
-	_ = locatorLimit
+func variablePostHandshakePayloadCap(command string, _ int, headerBatchLimit uint64) uint32 {
 	switch command {
 	case messageInv, messageGetData:
 		return inventoryPayloadCap()

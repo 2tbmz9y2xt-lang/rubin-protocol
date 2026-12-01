@@ -9,7 +9,9 @@ import (
 
 // HistoricalViewSnapshot exposes one coherent committed canonical chain view
 // valid only synchronously inside the HistoricalCanonicalViewProvider.WithHistoricalView
-// callback (RUBIN_L1_P2P_AUX.md Sections 6.3 and 7.8).
+// callback (RUBIN_L1_P2P_AUX.md Sections 6.3 and 7.8). Implementations must not
+// read or verify block bodies during historical page enumeration and must not
+// reserve storage for any future getdata request.
 type HistoricalViewSnapshot interface {
 	// HasTip reports whether this view observes a committed canonical tip.
 	HasTip() bool
@@ -33,7 +35,9 @@ type HistoricalViewSnapshot interface {
 
 // HistoricalCanonicalViewProvider grants synchronous read access to one
 // coherent committed canonical authority, index, and prune-boundary view
-// (RUBIN_L1_P2P_AUX.md Sections 5.1, 6.3, and 6.6).
+// (RUBIN_L1_P2P_AUX.md Sections 5.1, 6.3, and 6.6). Implementations must not
+// read or verify block bodies or reserve storage for future getdata requests
+// during historical page enumeration.
 type HistoricalCanonicalViewProvider interface {
 	// WithHistoricalView runs fn once inside a coherent canonical view and
 	// releases any storage borrow synchronously before returning. When serving
@@ -115,7 +119,7 @@ func (s *Service) historicalViewProvider() HistoricalCanonicalViewProvider {
 	return blockStoreHistoricalViewProvider{store: s.cfg.BlockStore}
 }
 
-func (s *Service) enumerateHistoricalInventory(
+func enumerateHistoricalInventory(
 	ctx context.Context,
 	provider HistoricalCanonicalViewProvider,
 	req GetBlocksPayload,
