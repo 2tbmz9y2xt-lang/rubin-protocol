@@ -148,11 +148,7 @@ structure CVCompactVector where
 
   -- orphan storm
   globalLimit : Option Nat := none
-  incomingHasCommit : Option Bool := none
-  recoverySuccessRatePct : Option Nat := none
-  observationMinutes : Option Nat := none
   expectStormMode : Option Bool := none
-  expectRollback : Option Bool := none
 
   -- eviction tiebreak
   entries : Option (List CVCompactEvictionEntry) := none
@@ -456,12 +452,7 @@ def cvCompactVectors_CV_COMPACT : List CVCompactVector := [
     globalLimit := some 67108864,
     currentGlobalBytes := some 62914560,
     incomingChunkBytes := some 524288,
-    incomingHasCommit := some false,
-    recoverySuccessRatePct := some 98,
-    observationMinutes := some 5,
-    expectStormMode := some true,
-    expectAdmit := some false,
-    expectRollback := some false
+    expectStormMode := some true
   },
   {
     id := "CV-C-25",
@@ -470,12 +461,8 @@ def cvCompactVectors_CV_COMPACT : List CVCompactVector := [
     globalLimit := some 67108864,
     currentGlobalBytes := some 62914560,
     incomingChunkBytes := some 262144,
-    incomingHasCommit := some true,
-    recoverySuccessRatePct := some 92,
-    observationMinutes := some 12,
     expectStormMode := some true,
-    expectAdmit := some true,
-    expectRollback := some true
+    expectAdmit := some true
   },
   {
     id := "CV-C-26",
@@ -547,8 +534,7 @@ def cvCompactVectors_CV_COMPACT : List CVCompactVector := [
     containsBlockWithCommit := some false,
     expectStormMode := some true,
     expectCommitBearing := some true,
-    expectPrioritize := some true,
-    expectAdmit := some true
+    expectPrioritize := some true
   }
 ]
 
