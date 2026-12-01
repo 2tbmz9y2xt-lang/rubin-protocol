@@ -113,6 +113,30 @@ CORPUS = {
         "\xa0```\n# comment\n```x\n```",
         "3da6fddc2e6d48681e8ca1d2077d5c3552a6369aff866fad33e3bbc5eaaf9ded",
     ),
+    "T9_backtick_info_with_space_and_controls": (
+        "```a b\tc\x0bd\x0ce\x1cf\x85g\xa0h\u2028i|j\n# comment\n```",
+        "ca26c89bda81dcd236f49c0443db0fc92f27188762f6a2b0f11ef9175fbf3746",
+    ),
+    "T10_tilde_info_with_space_and_controls": (
+        "~~~a b\tc\x0bd\x0ce\x1cf\x85g\xa0h\u2028i|j\n# comment\n~~~",
+        "65536275398d6064e5f7c9f1df4c3fa40c177952adaed88a54cc367bafeaa8a7",
+    ),
+    "T11_closer_tail_fs_not_closer": (
+        "```\n```\x1c\n# comment\n```x\n```",
+        "078aaba08f5963c237ba7c79556ea3091b2ece2f240223c0fb8f148d90cda576",
+    ),
+    "T12_closer_tail_nel_not_closer": (
+        "```\n```\x85\n# comment\n```x\n```",
+        "2f0dba5df1195c2693c0c0aa7f39d68d4ce8d46b2a074e650f2e66e5c72c7ed7",
+    ),
+    "T13_closer_tail_nbsp_not_closer": (
+        "```\n```\xa0\n# comment\n```x\n```",
+        "8e73cb9fdbb27f5ab15ba3e90861d24196c6b88f9b76d013ff250c3fd6ee3372",
+    ),
+    "T14_closer_tail_ls_not_closer": (
+        "```\n```\u2028\n# comment\n```x\n```",
+        "3fa42647f6b8a053dbd2db5e63d8fd3c7607b6c2226318f7d2276e114bbbb0ee",
+    ),
 }
 
 
@@ -249,6 +273,14 @@ class CheckSectionHashesTest(unittest.TestCase):
         self._assert_outcome(
             "# Doc\n\n## 1. Sec\n\n # not end\n   ## not end\n### Sub\n\nbody\n## 2. Next\n\n## 1. Sec\n\ndup\n",
             "f9e8db5abad2096c4ad90e335de534e86aac2358d4db5149cbb1194c1029f6b1",
+            "ok",
+        )
+
+    def test_unchanged_exact_heading_line(self) -> None:
+        # Earlier lines that extend the heading, replace its "." or end with it are not the section start.
+        self._assert_outcome(
+            "# Doc\n\n## 1. Section\n\nother\n## 1x Sec\n### 1. Sec\n## 1. Sec\n\nbody\n## 2. Next\n",
+            "3a7c08d56be0c5824ad9cd560ad2006565d47070ce29eb3619de6bbb1b50937d",
             "ok",
         )
 
