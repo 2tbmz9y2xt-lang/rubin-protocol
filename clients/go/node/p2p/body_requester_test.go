@@ -221,6 +221,10 @@ func requireBodyUnwound(t *testing.T, f *bodyTestFixture, want any, leases uint6
 	f.requireLocksFree(t)
 }
 
+type bodyNoWriteDeadlineConn struct{ net.Conn }
+
+func (bodyNoWriteDeadlineConn) SetWriteDeadline(time.Time) error { return nil }
+
 type bodyErrHookCtx struct {
 	context.Context
 	onErr atomic.Pointer[func()]
@@ -1314,7 +1318,7 @@ func runBodyHandleConnExit(t *testing.T, mode string) {
 	var failed atomic.Bool
 	if mode != "read" {
 		wantErr = errors.New("scripted announcement failure")
-		rc := newBlockRetryConn(endpointConn{Conn: local, remote: stubAddr(addr)})
+		rc := newBlockRetryConn(bodyNoWriteDeadlineConn{endpointConn{Conn: local, remote: stubAddr(addr)}})
 		rc.writeHook = func(b []byte) (int, error) {
 			if failed.Load() {
 				return 0, wantErr
@@ -1375,19 +1379,22 @@ func runBodyHandleConnExit(t *testing.T, mode string) {
 		failWrite()
 	}
 	requireParked(t, "worker waiting to publish diagnostics", "[sync.RWMutex.RLock", "p2p.(*Service).publishPeerStateIfOwner(", "p2p.(*Service).handleConn(")
-	if mode != "read" {
-		for i, ch := range []<-chan error{bDone, dDone} {
-			got := awaitImageResult(t, ch, fmt.Sprintf("parked owner %d", i))
-			require(t, errors.Is(got, errBodyDisconnected) || errors.Is(got, wantErr) || errors.Is(got, io.ErrClosedPipe), "parked owner %d got %v", i, got)
-		}
-	}
 	requireEqual(t, round.RequestBlock(context.Background(), addr, bodyTarget(2, false, 0)), errBodyDisconnected, "block before diagnostics")
 	requireEqual(t, round.RequestDiscovery(context.Background(), addr, GetBlocksPayload{}), errBodyDisconnected, "discovery before diagnostics")
 	req := s.bodyRequester
 	req.mu.Lock()
-	require(t, len(req.current) == 0 && len(req.activeDiscovery) == 0 && len(req.sessions) == 0 && round.global[unitBodyPendingNetworkBytes] == 0 && cur.bodyRetired.Load(), "body requester retired before diagnostics")
+	require(t, len(req.current) == 0 && len(req.activeDiscovery) == 0 && len(req.sessions) == 0 && cur.bodyRetired.Load(), "body requester retired before diagnostics")
 	req.mu.Unlock()
 	unlockPeers()
 	requireChannelClosed(t, workerDone, "worker exit")
+	if mode != "read" {
+		for i, ch := range []<-chan error{bDone, dDone} {
+			got := awaitImageResult(t, ch, fmt.Sprintf("parked owner %d", i))
+			require(t, errors.Is(got, errBodyDisconnected) || errors.Is(got, wantErr), "parked owner %d got %v", i, got)
+		}
+	}
+	req.mu.Lock()
+	requireEqual(t, round.global[unitBodyPendingNetworkBytes], uint64(0), "PendingNetworkBytes released")
+	req.mu.Unlock()
 	requireEqual(t, cur.snapshotState().LastError, wantErr.Error(), "disconnect diagnostic")
 }
