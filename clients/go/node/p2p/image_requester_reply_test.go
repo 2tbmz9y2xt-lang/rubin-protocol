@@ -2605,7 +2605,16 @@ func holdReplyClock(t *testing.T, clock *imageTestClock, owner string, at func()
 func checkReplyDrainingToken(t *testing.T, name string) {
 	f, r := newReplyRound(t, 1, replyEmptyAnchor, imageReplyLimits(), true)
 	h := [32]byte{0xe3}
+	// Close must find the worker already inside its next frame Read: a worker still between frames when Close publishes
+	// the non-OPEN state exits by design (peer.run read authorization) and tears the transport down. The hold fires at the
+	// entry of the first Read after the empty-range frame and its trailing ping.
+	worker := f.workers[0]
+	empty := replyChunkBytes(imageReplyQuery(replyEmptyAnchor, 1, 1, replyLimit), nil, nil, nil, nil)
+	nextRead, releaseNextRead := newReplyHold(t, worker.wire.readBytes.Load()+int64(2*wireHeaderSize+len(empty)))
+	worker.wire.readEntry.Store(nextRead)
 	token := f.positiveEmpty(r, 0, 1, 1, h)
+	requireChannelClosed(t, nextRead.entered, "worker inside its next frame Read before Close")
+	releaseNextRead()
 	f.requireToken(token, r, 0, h, true)
 	called := r
 	reassign, checkOther := func() {}, func() {}
