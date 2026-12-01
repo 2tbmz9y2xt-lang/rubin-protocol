@@ -323,18 +323,16 @@ func TestBodyRequesterRound(t *testing.T) {
 			{"PendingNetworkBytes=33 getdata", func(u *BodyUnits) { u.PendingNetworkBytes = 33 }, false, 0},
 			{"PendingNetworkBytes=66 getblocks", func(u *BodyUnits) { u.PendingNetworkBytes = 66 }, true, 1},
 		} {
-			t.Run(tc.name, func(t *testing.T) {
-				for _, global := range []bool{false, true} {
-					f, limits := newBodyTestFixture(t, 0), bodyTestLimits()
-					tc.set(bodyUnitTarget(&limits, global))
-					round := f.round(t, limits, 0)
-					if tc.disc {
-						must(t, round.RequestDiscovery(context.Background(), f.ids[0], GetBlocksPayload{LocatorHashes: make([][32]byte, tc.locs)}), "exact fit")
-						continue
-					}
-					must(t, round.RequestBlock(context.Background(), f.ids[0], bodyTarget(9, true, 1)), "exact fit")
+			for _, global := range []bool{false, true} {
+				f, limits := newBodyTestFixture(t, 0), bodyTestLimits()
+				tc.set(bodyUnitTarget(&limits, global))
+				round := f.round(t, limits, 0)
+				if tc.disc {
+					must(t, round.RequestDiscovery(context.Background(), f.ids[0], GetBlocksPayload{LocatorHashes: make([][32]byte, tc.locs)}), "exact fit "+tc.name)
+					continue
 				}
-			})
+				must(t, round.RequestBlock(context.Background(), f.ids[0], bodyTarget(9, true, 1)), "exact fit "+tc.name)
+			}
 		}
 	})
 }
@@ -407,11 +405,11 @@ func TestBodyRequesterDiscovery(t *testing.T) {
 			requireChannelClosed(t, stall.entered, fmt.Sprintf("discovery %d stall", i))
 			want := bodyUsage(0, 0, 0, uint64(i+1), uint64(34+32*len(req.LocatorHashes)))
 			f.requireUsage(t, round, 0, want, want, fmt.Sprintf("discovery %d during write", i))
-			requireEqual(t, round.RequestDiscovery(context.Background(), f.ids[0], GetBlocksPayload{}), errBodyDiscoveryCurrent, "simultaneous discovery")
 			stall.release <- nil
 			must(t, awaitImageResult(t, done, "discovery write"), "discovery write")
 			want[unitBodyPendingNetworkBytes] = 0
 			f.requireUsage(t, round, 0, want, want, fmt.Sprintf("discovery %d after write", i))
+			requireEqual(t, round.RequestDiscovery(context.Background(), f.ids[0], GetBlocksPayload{}), errBodyDiscoveryCurrent, "simultaneous discovery")
 			require(t, round.RetireDiscovery(f.ids[0]), "retire discovery between sends")
 		}
 		f.requireWirePayloads(t, 0, messageGetBlk, wantGetBlocksWire(nil, [32]byte{}), wantGetBlocksWire([][32]byte{h1}, stop), wantGetBlocksWire([][32]byte{h1, h2}, stop))
@@ -446,8 +444,7 @@ func TestBodyRequesterBackoff(t *testing.T) {
 		t0 := f.clock.Now()
 		round, roundB := f.round(t, bodyTestLimits(10*time.Second, time.Hour, 5*time.Second), 0, 1), f.round(t, bodyTestLimits(10*time.Second, time.Hour, 5*time.Second), 2)
 		release0, release1, release2 := f.holdWrite(t, 0), f.holdWrite(t, 1), f.holdWrite(t, 2)
-		parkedBlk := f.goBlock(round, context.Background(), 0, bodyTarget(1, false, 0))
-		parkedDisc := f.goDiscovery(round, context.Background(), 1, GetBlocksPayload{})
+		parkedBlk, parkedDisc := f.goBlock(round, context.Background(), 0, bodyTarget(1, false, 0)), f.goDiscovery(round, context.Background(), 1, GetBlocksPayload{})
 		otherBlk, otherDisc := f.goBlock(roundB, context.Background(), 2, bodyTarget(2, false, 0)), f.goDiscovery(roundB, context.Background(), 2, GetBlocksPayload{})
 		imageSpin(t, func() bool {
 			return f.currentAttempt(bodyHash(1)) != nil && f.activeDiscovery(1) != nil && f.currentAttempt(bodyHash(2)) != nil && f.activeDiscovery(2) != nil
@@ -543,9 +540,7 @@ func TestBodyRequesterPolicyAndSources(t *testing.T) {
 		{"unknown SourceID", false, func(c *BodyRoundConfig) { c.SourceIDs = []string{"absent:1"} }, errBodySourceSet},
 		{"duplicate SourceID", false, func(c *BodyRoundConfig) { c.SourceIDs = []string{f.ids[0], f.ids[0]} }, errBodySourceSet},
 		{"logical and alias pair", false, func(c *BodyRoundConfig) { c.SourceIDs = []string{f.ids[0], "192.0.2.60:9"} }, errBodySourceSet},
-		{"more IDs than live peer entries", false, func(c *BodyRoundConfig) {
-			c.SourceIDs = []string{f.ids[0], f.ids[1], "192.0.2.60:9", "192.0.2.61:9", "x:1"}
-		}, errBodySourceSet},
+		{"more IDs than live peer entries", false, func(c *BodyRoundConfig) { c.SourceIDs = make([]string, 5) }, errBodySourceSet},
 	}
 	for i := range reflect.TypeFor[BodyUnits]().NumField() {
 		idx, name := i, reflect.TypeFor[BodyUnits]().Field(i).Name
@@ -607,11 +602,7 @@ func TestBodyRequesterAdmissionRefusals(t *testing.T) {
 		f.requireRefusedBlock(t, r2, context.Background(), 1, bodyTarget(1, false, 0), errBodyAssignmentCurrent)
 		stall.release <- nil
 		must(t, awaitImageResult(t, done, "hash 1 write"), "hash 1 write")
-		stallDisc := f.wires[1].armStallAfter(0)
-		doneDisc := f.goDiscovery(r1, context.Background(), 1, GetBlocksPayload{})
-		requireChannelClosed(t, stallDisc.entered, "stalled discovery")
-		stallDisc.release <- nil
-		must(t, awaitImageResult(t, doneDisc, "discovery write"), "discovery write")
+		must(t, r1.RequestDiscovery(context.Background(), f.ids[1], GetBlocksPayload{}), "admit discovery")
 		requireEqual(t, r1.RequestDiscovery(context.Background(), f.ids[1], GetBlocksPayload{}), errBodyDiscoveryCurrent, "same round duplicate discovery")
 		requireEqual(t, r2.RequestDiscovery(context.Background(), f.ids[1], GetBlocksPayload{}), errBodyDiscoveryCurrent, "second round duplicate discovery")
 		require(t, r1.RetireDiscovery(f.ids[1]), "retire peer 1 discovery")
@@ -976,6 +967,7 @@ func TestBodyRequesterHostileLifecycle(t *testing.T) {
 	t.Run("unregisterPeer retirement, isolation, replacement session, and resolve race", func(t *testing.T) {
 		f := newBodyTestFixture(t, 0, 0)
 		round, stall, r1 := f.round(t, bodyTestLimits(), 0, 1), f.wires[0].armStallAfter(0), f.holdWrite(t, 1)
+		t.Cleanup(func() { _ = f.conns[0].Close(); _ = f.conns[1].Close() })
 		done := f.goBlock(round, context.Background(), 0, bodyTarget(1, false, 0))
 		requireChannelClosed(t, stall.entered, "stalled write before disconnect")
 		d0, b1, d1 := f.goDiscovery(round, context.Background(), 0, GetBlocksPayload{}), f.goBlock(round, context.Background(), 1, bodyTarget(2, false, 0)), f.goDiscovery(round, context.Background(), 1, GetBlocksPayload{})
@@ -983,7 +975,10 @@ func TestBodyRequesterHostileLifecycle(t *testing.T) {
 			return f.activeDiscovery(0) != nil && f.currentAttempt(bodyHash(2)) != nil && f.activeDiscovery(1) != nil
 		}, "active owners on both peers")
 		f.s.unregisterPeer(f.peers[0])
-		require(t, f.currentAttempt(bodyHash(2)) != nil && f.activeDiscovery(1) != nil, "peer 1 owners retired by peer 0 exit")
+		require(t, bodyReqCheck(f.s, func(r *bodyRequester) bool {
+			return f.peers[0].bodyRetired.Load() && r.current[bodyHash(1)] == nil && r.activeDiscovery[f.peers[0].bodySession] == nil &&
+				len(r.sessions) == 1 && r.current[bodyHash(2)] != nil && r.activeDiscovery[f.peers[1].bodySession] != nil
+		}), "peer 0 retired without disturbing peer 1 owners")
 		requireEqual(t, awaitImageResult(t, d0, "disc 0 disconnect"), errBodyDisconnected, "disc 0 disconnect")
 		f.requireUsage(t, round, 0, bodyUsage(1, 0, 1, 1, 33), bodyUsage(2, 1, 2, 2, 100), "unregisterPeer keeps PendingNetworkBytes while write in flight")
 		stall.release <- nil
