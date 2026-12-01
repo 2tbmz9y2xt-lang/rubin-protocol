@@ -82,10 +82,12 @@ type TreeImageRecordV1 struct {
 // generations 1..4) empty ("OLD/write snapshot mismatch", UpdateStagePrewrite); write pass puts each Kind 1 CURRENT then LAG
 // row and cloned key 0x02 bytes with fused equality; final compare pass verifies six admitted records, key 0x02, and 16 owned
 // ranges ("final update image mismatch", UpdateStageWriteStartedDefinitelyPrecommit); commit returns (CommitTruthNew,
-// UpdateStageCommitMayHaveCrossed, -1, nil) cleanly or evaluates one crossing readback snapshot over BOTH OLD and NEW without
-// short-circuiting, returning CommitError (CommitTruthOld, CommitTruthNew, or CommitTruthUnknown) and consuming or poisoning
-// Store. Unwind aborts the active snapshot once and leaves Store OPEN only on clean pre-commit unwind with nil primary;
-// hold releases once on exit and original panic or runtime.Goexit resumes.
+// UpdateStageCommitMayHaveCrossed, -1, nil) cleanly; MDBX_RESULT_TRUE and definite commit error codes return CommitError
+// with CommitTruthOld at UpdateStageWriteStartedDefinitelyPrecommit without readback, consuming Store or on THREAD_MISMATCH
+// retaining the write transaction and poisoning Store; other commit failures evaluate one crossing readback snapshot over BOTH
+// OLD and NEW without short-circuiting, returning CommitError (CommitTruthOld, CommitTruthNew, or CommitTruthUnknown) and
+// consuming or poisoning Store. Unwind aborts the active snapshot once and leaves Store OPEN only on clean pre-commit unwind
+// with nil primary; hold releases once on exit and original panic or runtime.Goexit resumes.
 func (s *Store) UpdateImageV1(account *OperationAccount, planner func(*Reader) (TreeImagePublicationV1, error)) (CommitTruth, UpdateStage, int, error) {
 	return s.treeEntryGateV1(account, planner == nil, "nil UpdateImageV1 callback", func() (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
 		return s.treeImageLockedV1(account, planner)
@@ -240,7 +242,7 @@ func (st *treeImageStateV1) runV1(e *treePublicEntryV1, newReader func() *Reader
 }
 
 // runImageSectionPassV1 runs one Replay pass in treeSectionV1, aborts on unwind or failure, and returns whether it passed.
-func (st *treeImageStateV1) runImageSectionPassV1(newReader func() *Reader, onAdmit func(TreeImageRecordV1) (bool, error), tail func() error) bool {
+func (st *treeImageStateV1) runImageSectionPassV1(newReader func() *Reader, onAdmit func(*sync.Mutex, TreeImageRecordV1) (bool, error), tail func() error) bool {
 	unwind, err, _ := runImageReplayPassV1(st.store.databaseID, st.publication, newReader, onAdmit, func(p error, _ bool) {
 		st.recorded = p
 	})
@@ -260,8 +262,8 @@ func (st *treeImageStateV1) runImageSectionPassV1(newReader func() *Reader, onAd
 func (st *treeImageStateV1) runP2V1(newReader func() *Reader) bool {
 	const diag = "OLD/write snapshot mismatch"
 	t := st.section
-	onAdmit := func(rec TreeImageRecordV1) (bool, error) {
-		return st.checkPairOldV1(rec, diag)
+	onAdmit := func(mu *sync.Mutex, rec TreeImageRecordV1) (bool, error) {
+		return st.checkPairOldV1(mu, rec, diag)
 	}
 	tail := func() error {
 		if err := t.oldMatchV1(TreeSchemaV1DBIs()[0], []byte{2}, diag); err != nil {
@@ -272,14 +274,17 @@ func (st *treeImageStateV1) runP2V1(newReader func() *Reader) bool {
 	return st.runImageSectionPassV1(newReader, onAdmit, tail)
 }
 
-// checkPairOldV1 checks write_txn against ORIGINAL OLD for one admitted record's keys.
-func (st *treeImageStateV1) checkPairOldV1(rec TreeImageRecordV1, diag string) (bool, error) {
+// checkPairOldV1 checks write_txn against ORIGINAL OLD under mu for one admitted record's keys.
+func (st *treeImageStateV1) checkPairOldV1(mu *sync.Mutex, rec TreeImageRecordV1, diag string) (bool, error) {
 	t := st.section
+	oldMatch := func(dbi DBI, key []byte) error {
+		return withOldMuV1(mu, func() error { return t.oldMatchV1(dbi, key, diag) })
+	}
 	if rec.Kind == 4 {
-		return true, t.oldMatchV1(rec.Consulted.DBI, rec.Consulted.Key, diag)
+		return true, oldMatch(rec.Consulted.DBI, rec.Consulted.Key)
 	}
 	for i := range 2 {
-		if err := t.oldMatchV1(rec.Rows[i].DBI, rec.Rows[i].Key, diag); err != nil {
+		if err := oldMatch(rec.Rows[i].DBI, rec.Rows[i].Key); err != nil {
 			return true, err
 		}
 	}
@@ -289,7 +294,7 @@ func (st *treeImageStateV1) checkPairOldV1(rec TreeImageRecordV1, diag string) (
 // runP3V1 writes admitted literal rows and the captured Authority clone into meta key 0x02.
 func (st *treeImageStateV1) runP3V1(newReader func() *Reader) bool {
 	t := st.section
-	onAdmit := func(rec TreeImageRecordV1) (bool, error) {
+	onAdmit := func(_ *sync.Mutex, rec TreeImageRecordV1) (bool, error) {
 		return st.writePairV1(rec)
 	}
 	tail := func() error {
@@ -316,8 +321,8 @@ func (st *treeImageStateV1) writePairV1(rec TreeImageRecordV1) (bool, error) {
 func (st *treeImageStateV1) runP4V1(newReader func() *Reader) bool {
 	const diag = "final update image mismatch"
 	t := st.section
-	onAdmit := func(rec TreeImageRecordV1) (bool, error) {
-		return st.matchPairFinalV1(rec, diag)
+	onAdmit := func(mu *sync.Mutex, rec TreeImageRecordV1) (bool, error) {
+		return st.matchPairFinalV1(mu, rec, diag)
 	}
 	tail := func() error {
 		if err := t.matchLiteralV1(TreeSchemaV1DBIs()[0], []byte{2}, st.authorityBytes, diag); err != nil {
@@ -329,10 +334,10 @@ func (st *treeImageStateV1) runP4V1(newReader func() *Reader) bool {
 }
 
 // matchPairFinalV1 verifies candidate write_txn against one admitted record's expected images.
-func (st *treeImageStateV1) matchPairFinalV1(rec TreeImageRecordV1, diag string) (bool, error) {
+func (st *treeImageStateV1) matchPairFinalV1(mu *sync.Mutex, rec TreeImageRecordV1, diag string) (bool, error) {
 	t := st.section
 	if rec.Kind == 4 {
-		return true, t.oldMatchV1(rec.Consulted.DBI, rec.Consulted.Key, diag)
+		return true, withOldMuV1(mu, func() error { return t.oldMatchV1(rec.Consulted.DBI, rec.Consulted.Key, diag) })
 	}
 	for i := range 2 {
 		if err := t.matchLiteralV1(rec.Rows[i].DBI, rec.Rows[i].Key, rec.Rows[i].Literal, diag); err != nil {
@@ -345,9 +350,9 @@ func (st *treeImageStateV1) matchPairFinalV1(rec TreeImageRecordV1, diag string)
 // runP5TruthV1 evaluates BOTH OLD and NEW predicates completely over one crossing read snapshot.
 func (st *treeImageStateV1) runP5TruthV1(newReader func() *Reader, ops treeImageReadOpsV1) (CommitTruth, treeUnwindV1, error) {
 	oldOK, newOK := true, true
-	onAdmit := func(rec TreeImageRecordV1) (bool, error) {
+	onAdmit := func(mu *sync.Mutex, rec TreeImageRecordV1) (bool, error) {
 		var err error
-		oldOK, newOK, err = evalImageRecordP5V1(rec, ops, oldOK, newOK)
+		oldOK, newOK, err = evalImageRecordP5V1(rec, guardOldEqualV1(mu, ops), oldOK, newOK)
 		return err != nil, err
 	}
 	unwind, primary, _ := runImageReplayPassV1(st.store.databaseID, st.publication, newReader, onAdmit, func(p error, _ bool) {
@@ -454,14 +459,38 @@ func checkImageRangesEmptyV1(t *treeSectionV1, diag string) error {
 	return nil
 }
 
+// withOldMuV1 runs fn under mu when mu is non-nil.
+func withOldMuV1(mu *sync.Mutex, fn func() error) error {
+	if mu != nil {
+		mu.Lock()
+		defer mu.Unlock()
+	}
+	return fn()
+}
+
+// guardOldEqualV1 serializes ORIGINAL OLD readback checks with Reader reads.
+func guardOldEqualV1(mu *sync.Mutex, ops treeImageReadOpsV1) treeImageReadOpsV1 {
+	base := ops.oldEqual
+	ops.oldEqual = func(dbi DBI, key []byte) (bool, error) {
+		var eq bool
+		err := withOldMuV1(mu, func() error {
+			var readErr error
+			eq, readErr = base(dbi, key)
+			return readErr
+		})
+		return eq, err
+	}
+	return ops
+}
+
 // runFirstInstallPreflightV1 runs preflight on ORIGINAL OLD, funding consulted OLD images and
 // target literals as high-water W, then finishes with meta key 0x02 and the 16-range window before sealing W.
 func (e *treePublicEntryV1) runFirstInstallPreflightV1(publication TreeImagePublicationV1, authorityBytes []byte) (uint64, treeUnwindV1, error) {
 	s := e.store
 	budget := &treePairReadBudgetV1{ledger: treeAccountLedgerV1{e.hold}}
 	newReader := func() *Reader { return s.newUpdateReaderV1(e.old) }
-	onAdmit := func(rec TreeImageRecordV1) (bool, error) {
-		return e.fundImageRecordP1V1(budget, rec)
+	onAdmit := func(mu *sync.Mutex, rec TreeImageRecordV1) (bool, error) {
+		return e.fundImageRecordP1V1(mu, budget, rec)
 	}
 	unwind, primary, infra := runImageReplayPassV1(s.databaseID, publication, newReader, onAdmit, func(p error, goInfra bool) {
 		_ = s.abortReadLocked(e.old, p, goInfra)
@@ -479,13 +508,17 @@ func (e *treePublicEntryV1) runFirstInstallPreflightV1(publication TreeImagePubl
 	return w, treeUnwindV1{}, nil
 }
 
-// fundImageRecordP1V1 observes OLD length only for kind 4 and requires 2*len(OLD) or len(literal).
-func (e *treePublicEntryV1) fundImageRecordP1V1(budget *treePairReadBudgetV1, rec TreeImageRecordV1) (bool, error) {
+// fundImageRecordP1V1 observes OLD length only for kind 4 under mu and requires 2*len(OLD) or len(literal).
+func (e *treePublicEntryV1) fundImageRecordP1V1(mu *sync.Mutex, budget *treePairReadBudgetV1, rec TreeImageRecordV1) (bool, error) {
 	if rec.Kind != 4 {
 		return false, budget.requireV1(uint64(len(rec.Rows[0].Literal)))
 	}
-	length, err := imageOldLenV1(e.old, e.store.dbis, rec.Consulted.Key)
-	if err != nil {
+	var length uint64
+	if err := withOldMuV1(mu, func() error {
+		var readErr error
+		length, readErr = imageOldLenV1(e.old, e.store.dbis, rec.Consulted.Key)
+		return readErr
+	}); err != nil {
 		return true, err
 	}
 	need, err := treePairReadSizeV1(length, 0, true)
@@ -504,9 +537,9 @@ func sealImageBudgetV1(budget *treePairReadBudgetV1, authorityLen uint64) error 
 }
 
 // runImageReplayPassV1 runs one Replay pass with fresh expiring Reader and sink admission guards.
-func runImageReplayPassV1(dbID [32]byte, publication TreeImagePublicationV1, newReader func() *Reader, onAdmit func(TreeImageRecordV1) (bool, error), onGoexit func(error, bool)) (treeUnwindV1, error, bool) {
+func runImageReplayPassV1(dbID [32]byte, publication TreeImagePublicationV1, newReader func() *Reader, onAdmit func(*sync.Mutex, TreeImageRecordV1) (bool, error), onGoexit func(error, bool)) (treeUnwindV1, error, bool) {
 	reader := newReader()
-	sink := &treeImageSinkV1{active: true, stream: treeImageStreamLaw{databaseID: dbID, limit: publication.RecordLimit}, onAdmit: onAdmit}
+	sink := &treeImageSinkV1{active: true, oldMu: &reader.getMu, stream: treeImageStreamLaw{databaseID: dbID, limit: publication.RecordLimit}, onAdmit: onAdmit}
 	returned := false
 	defer func() {
 		if !returned {
@@ -545,10 +578,11 @@ func readerFailureV1(r *Reader) error {
 type treeImageSinkV1 struct {
 	mu      sync.Mutex
 	active  bool
+	oldMu   *sync.Mutex
 	stream  treeImageStreamLaw
 	refusal error
 	infra   bool
-	onAdmit func(TreeImageRecordV1) (bool, error)
+	onAdmit func(*sync.Mutex, TreeImageRecordV1) (bool, error)
 }
 
 // yield validates one synchronous record view, latching and returning the first refusal.
@@ -566,7 +600,7 @@ func (s *treeImageSinkV1) yield(rec TreeImageRecordV1) error {
 		return s.refusal
 	}
 	if s.onAdmit != nil {
-		if infra, err := s.onAdmit(rec); err != nil {
+		if infra, err := s.onAdmit(s.oldMu, rec); err != nil {
 			s.refusal, s.infra = err, infra
 			return s.refusal
 		}
