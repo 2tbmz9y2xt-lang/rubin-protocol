@@ -497,6 +497,12 @@ func TestBodyRequesterBackoff(t *testing.T) {
 				require(t, f.peers[1].bodySession == nil, "refused peer 1 allocated session")
 			}
 		}
+		longEnd, shortLim := f.round(t, limits, 0).End(), bodyTestLimits(10*time.Second, time.Hour, time.Second)
+		f.clock.set(longEnd.EndTime().Add(2 * time.Second))
+		_, errLong := f.s.BeginBodyRound(context.Background(), bodyCfgPrev(f.config(shortLim, 0), &longEnd, false))
+		requireEqual(t, errLong, errBodyBackoff, "config RetryBackoff overrode PrevEnd backoff")
+		f.clock.set(longEnd.EndTime().Add(5 * time.Second))
+		f.roundCtx(t, context.Background(), bodyCfgPrev(f.config(shortLim, 0), &longEnd, false))
 		curEnd := f.round(t, limits, 0).End()
 		for i := range 6 {
 			alt := i % 2
@@ -547,6 +553,7 @@ func TestBodyRequesterPolicyAndSources(t *testing.T) {
 		{"negative RetryBackoff", false, func(c *BodyRoundConfig) { c.Limits.RetryBackoff = -time.Nanosecond }, errBodyPolicy},
 		{"zero-value PrevEnd refuses even with DurableProgress", false, func(c *BodyRoundConfig) { c.PrevEnd, c.DurableProgress = &BodyRoundEnd{}, true }, errBodyPolicy},
 		{"zero PrevEnd backoff refuses", false, func(c *BodyRoundConfig) { c.PrevEnd = &BodyRoundEnd{endTime: t0} }, errBodyPolicy},
+		{"negative PrevEnd backoff refuses", false, func(c *BodyRoundConfig) { c.PrevEnd = &BodyRoundEnd{endTime: t0, retryBackoff: -time.Nanosecond} }, errBodyPolicy},
 		{"PrevEnd backoff sum overflow", false, func(c *BodyRoundConfig) { c.PrevEnd = &BodyRoundEnd{endTime: maxWall, retryBackoff: time.Nanosecond} }, errBodyPolicy},
 		{"PrevEnd clock-domain mismatch", false, func(c *BodyRoundConfig) { c.PrevEnd = &BodyRoundEnd{endTime: time.Now(), retryBackoff: time.Second} }, errBodyPolicy},
 		{"nil SourceIDs", false, func(c *BodyRoundConfig) { c.SourceIDs = nil }, errBodySourceSet},
