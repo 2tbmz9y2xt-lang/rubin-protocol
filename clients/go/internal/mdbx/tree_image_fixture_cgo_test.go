@@ -1277,7 +1277,11 @@ func TestTreeImageTruthV1(t *testing.T) {
 		mustEnvironment(t, fixtureTreeOldV1(s, func(oldAcc treeOldV1) error {
 			mustEnvironment(t, FixtureSeedRawRow(s, 0, []byte{0}, []byte{0x7f}))
 			return s.View(func(r *Reader) error {
-				sec := &treeSectionV1{old: oldAcc.(*treeAmendedV1).old, handles: s.dbis, pairReadLimit: specRMin}
+				amended, ok := oldAcc.(*treeAmendedV1)
+				if !ok {
+					return fmt.Errorf("unexpected old accessor %T", oldAcc)
+				}
+				sec := &treeSectionV1{old: amended.old, handles: s.dbis, pairReadLimit: specRMin}
 				ops := sec.newImageReadOpsV1(r.txn)
 				oldOK, newOK := true, true
 				for _, rec := range recs {
