@@ -232,7 +232,7 @@ func (st *treeImageStateV1) cleanupV1(out *transactionOutcome) {
 	}
 	out.err = st.outcome.primary
 	out.poisoned = st.outcome.retainedWrite != nil || st.outcome.retainedRead != nil
-	*st.publication = TreeImagePublicationV1{}
+	st.publication.Tag, st.publication.Authority, st.publication.RecordLimit, st.publication.Replay = 0, nil, 0, nil
 	st.publication = nil
 	st.authorityBytes = nil
 	st.section = nil
