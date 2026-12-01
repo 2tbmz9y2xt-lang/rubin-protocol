@@ -304,7 +304,7 @@ func (s *Service) resolveBodySources(ids []string) ([]bodyResolvedSource, error)
 	return bodySources(ids, observed)
 }
 
-// bodySourcesLive verifies the source count and peer liveness without allocating.
+// bodySourcesLive verifies bounded live peers and ID/pointer uniqueness without allocating.
 func bodySourcesLive(ids []string, peers map[string]*peer) bool {
 	live := 0
 	for _, p := range peers {
@@ -315,8 +315,22 @@ func bodySourcesLive(ids []string, peers map[string]*peer) bool {
 	if len(ids) > live {
 		return false
 	}
-	for _, id := range ids {
-		if p := peers[id]; p == nil || p.bodyRetired.Load() {
+	for i, id := range ids {
+		if !bodySourceEntryLive(ids[:i], peers, id) {
+			return false
+		}
+	}
+	return true
+}
+
+// bodySourceEntryLive reports whether id resolves to a unique live peer absent from prior.
+func bodySourceEntryLive(prior []string, peers map[string]*peer, id string) bool {
+	p := peers[id]
+	if p == nil || p.bodyRetired.Load() {
+		return false
+	}
+	for _, prevID := range prior {
+		if prevID == id || peers[prevID] == p {
 			return false
 		}
 	}
@@ -336,9 +350,7 @@ func bodySources(ids []string, peers map[string]*peer) ([]bodyResolvedSource, er
 			return nil, errBodySourceSet
 		}
 		seen[p] = struct{}{}
-		resolved = append(resolved, bodyResolvedSource{
-			id: strings.Clone(id), peer: p, prunedBelowHeight: p.snapshotState().RemoteVersion.PrunedBelowHeight,
-		})
+		resolved = append(resolved, bodyResolvedSource{id: strings.Clone(id), peer: p, prunedBelowHeight: p.snapshotState().RemoteVersion.PrunedBelowHeight})
 	}
 	return resolved, nil
 }

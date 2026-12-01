@@ -667,9 +667,7 @@ func TestBodyRequesterDeadlines(t *testing.T) {
 				if tc.postLock {
 					must(t, release(), "holder write")
 				}
-				if tc.advance > 0 {
-					f.clock.set(t0.Add(tc.advance))
-				}
+				f.clock.set(t0.Add(tc.advance))
 				cancel()
 				if tc.wantErr != nil {
 					requireEqual(t, awaitImageResult(t, done, tc.name), tc.wantErr, tc.name)
@@ -960,12 +958,14 @@ func TestBodyRequesterHostileLifecycle(t *testing.T) {
 		for i := range bigIDs {
 			bigIDs[i] = fmt.Sprintf("absent-%d:1", i)
 		}
-		allocs := testing.AllocsPerRun(10, func() {
-			if r, err := f.s.BeginBodyRound(context.Background(), BodyRoundConfig{SourceIDs: bigIDs, Limits: bodyTestLimits()}); r != nil || !errors.Is(err, errBodySourceSet) {
-				t.Fatalf("unexpected result: r=%v err=%v", r, err)
-			}
-		})
-		requireEqual(t, allocs, 0.0, "10000 SourceIDs refusal allocations")
+		for i, ids := range [][]string{bigIDs, {f.ids[0], f.ids[0]}, {f.ids[0], "192.0.2.60:9"}} {
+			allocs := testing.AllocsPerRun(10, func() {
+				if r, err := f.s.BeginBodyRound(context.Background(), BodyRoundConfig{SourceIDs: ids, Limits: bodyTestLimits()}); r != nil || !errors.Is(err, errBodySourceSet) {
+					t.Fatalf("case %d: unexpected result r=%v err=%v", i, r, err)
+				}
+			})
+			requireEqual(t, allocs, 0.0, fmt.Sprintf("zero-alloc SourceIDs refusal case %d", i))
+		}
 		end, peerWeak, svcWeak := func() (BodyRoundEnd, weak.Pointer[peer], weak.Pointer[Service]) {
 			f2 := newBodyTestFixture(t, 0)
 			e, rOpen := f2.round(t, bodyTestLimits(), 0).End(), f2.round(t, bodyTestLimits(), 0)
