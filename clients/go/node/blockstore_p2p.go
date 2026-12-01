@@ -181,13 +181,15 @@ type CanonicalSnapshot struct {
 	bs     *BlockStore
 	memo   *canonicalSnapshotMemo
 	closed *atomic.Bool
+	gate   *sync.RWMutex
 }
 
-// WithCanonicalSnapshot invokes fn under one BlockStore read lock, expires the
-// snapshot handle, and releases the read lock before returning. The callback
-// must read canonical state only through CanonicalSnapshot methods and must not
-// call locking BlockStore methods such as Tip, which can deadlock behind a
-// waiting writer under non-recursive read locking.
+// WithCanonicalSnapshot invokes fn under one BlockStore read lock, drains
+// in-flight CanonicalSnapshot method calls while marking the handle expired,
+// and releases the read lock before returning. The callback must read canonical
+// state only through CanonicalSnapshot methods and must not call locking
+// BlockStore methods such as Tip, which can deadlock behind a waiting writer
+// under non-recursive read locking.
 func (bs *BlockStore) WithCanonicalSnapshot(fn func(*CanonicalSnapshot) error) error {
 	if bs == nil {
 		return errors.New("nil blockstore")
@@ -196,18 +198,25 @@ func (bs *BlockStore) WithCanonicalSnapshot(fn func(*CanonicalSnapshot) error) e
 		return errors.New("nil canonical snapshot callback")
 	}
 	bs.stateMu.RLock()
+	defer bs.stateMu.RUnlock()
 	closed := &atomic.Bool{}
+	gate := &sync.RWMutex{}
 	memo := &canonicalSnapshotMemo{}
-	snap := &CanonicalSnapshot{bs: bs, memo: memo, closed: closed}
 	defer func() {
+		gate.Lock()
+		defer gate.Unlock()
 		closed.Store(true)
-		bs.stateMu.RUnlock()
 	}()
-	return fn(snap)
+	return fn(&CanonicalSnapshot{bs: bs, memo: memo, closed: closed, gate: gate})
 }
 
-func (s *CanonicalSnapshot) openStore() (*BlockStore, error) {
-	if s == nil || s.bs == nil || s.memo == nil || s.closed == nil || s.closed.Load() {
+func (s *CanonicalSnapshot) acquireStore() (*BlockStore, error) {
+	if s == nil || s.bs == nil || s.memo == nil || s.closed == nil || s.gate == nil {
+		return nil, errExpiredCanonicalSnapshot
+	}
+	s.gate.RLock()
+	if s.closed.Load() {
+		s.gate.RUnlock()
 		return nil, errExpiredCanonicalSnapshot
 	}
 	return s.bs, nil
@@ -215,19 +224,21 @@ func (s *CanonicalSnapshot) openStore() (*BlockStore, error) {
 
 // HasTip reports whether the active snapshot contains at least one canonical block.
 func (s *CanonicalSnapshot) HasTip() bool {
-	bs, err := s.openStore()
+	bs, err := s.acquireStore()
 	if err != nil {
 		return false
 	}
+	defer s.gate.RUnlock()
 	return len(bs.index.Canonical) > 0
 }
 
 // TipHeight returns the canonical tip height for the active snapshot, or 0.
 func (s *CanonicalSnapshot) TipHeight() uint64 {
-	bs, err := s.openStore()
+	bs, err := s.acquireStore()
 	if err != nil {
 		return 0
 	}
+	defer s.gate.RUnlock()
 	height, ok := canonicalTipHeight(bs.index.Canonical)
 	if !ok {
 		return 0
@@ -238,10 +249,11 @@ func (s *CanonicalSnapshot) TipHeight() uint64 {
 // LookupLocator resolves blockHash against the active snapshot without
 // upgrading the read lock.
 func (s *CanonicalSnapshot) LookupLocator(blockHash [32]byte) (uint64, bool, error) {
-	bs, err := s.openStore()
+	bs, err := s.acquireStore()
 	if err != nil {
 		return 0, false, err
 	}
+	defer s.gate.RUnlock()
 	if len(bs.index.Canonical) == 0 {
 		return 0, false, nil
 	}
@@ -284,10 +296,11 @@ func (s *CanonicalSnapshot) lookupLocatorByIndex(bs *BlockStore, blockHash [32]b
 // HashAt returns the canonical block hash at height in the active snapshot.
 func (s *CanonicalSnapshot) HashAt(height uint64) ([32]byte, bool, error) {
 	var zero [32]byte
-	bs, err := s.openStore()
+	bs, err := s.acquireStore()
 	if err != nil {
 		return zero, false, err
 	}
+	defer s.gate.RUnlock()
 	if height >= uint64(len(bs.index.Canonical)) {
 		return zero, false, nil
 	}

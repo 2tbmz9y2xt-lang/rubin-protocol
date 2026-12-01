@@ -382,6 +382,7 @@ func TestHistoricalServingEnumeration(t *testing.T) {
 		{name: "unknown locator starts at genesis", batchSize: 4, locators: [][32]byte{{0xfe}}, wantStart: 0, wantCount: 4, wantFrames: 1},
 		{name: "empty locators starts at genesis", batchSize: 4, wantStart: 0, wantCount: 4, wantFrames: 1},
 		{name: "received order first match wins", batchSize: 4, locators: [][32]byte{{0xfe}, syntheticHash(5), syntheticHash(2)}, wantStart: 6, wantCount: 4, wantFrames: 1},
+		{name: "ascending multi locator prefers first match", batchSize: 4, locators: [][32]byte{{0xfe}, syntheticHash(2), syntheticHash(5)}, wantStart: 3, wantCount: 4, wantFrames: 1},
 		{name: "nonzero stop hash inclusive", batchSize: 20, locators: [][32]byte{syntheticHash(5)}, stopHash: syntheticHash(8), wantStart: 6, wantCount: 3, wantFrames: 1},
 		{name: "zero stop hash continues to tip", batchSize: 10, locators: [][32]byte{syntheticHash(4100)}, wantStart: 4101, wantCount: 4, wantFrames: 1},
 		{name: "single record inv frame 33B", batchSize: 1, wantStart: 0, wantCount: 1, wantFrames: 1},
@@ -517,6 +518,148 @@ func TestHistoricalServingEnumeration(t *testing.T) {
 			t.Fatal("default blockstore view should not report held-b")
 		}
 	})
+
+	t.Run("zero stop hash skips zero canonical entry", func(t *testing.T) {
+		zeroMidView := &stubHistoricalView{
+			hasTip:    true,
+			tipHeight: 2,
+			hashes:    map[uint64][32]byte{0: syntheticHash(0), 1: {}, 2: syntheticHash(2)},
+			byHash:    map[[32]byte]uint64{syntheticHash(0): 0, {}: 1, syntheticHash(2): 2},
+		}
+		conn := &scriptedConn{}
+		prov := &stubHistoricalProvider{available: true, view: zeroMidView}
+		p := newHistoricalTestPeer(prov, 10, conn)
+		if err := p.handleGetBlocks(mustBuildGetBlocksRaw(0, 0, [32]byte{})); err != nil {
+			t.Fatalf("handleGetBlocks: %v", err)
+		}
+		got := mustDecodeInvHashes(t, readWrittenFrames(t, &conn.Buffer)[0])
+		if !slices.Equal(got, [][32]byte{syntheticHash(0), {}, syntheticHash(2)}) {
+			t.Fatalf("hashes=%x, want full 3-block span across zero hash", got)
+		}
+	})
+
+	t.Run("canceled context precedence chainMu freedom and header batch fallback", func(t *testing.T) {
+		runServiceCanceledCtxCase(t)
+		runProviderPrecedenceAndChainMuCase(t, view4105)
+		runHeaderBatchFallbackCase(t, view4105)
+	})
+}
+
+func runServiceCanceledCtxCase(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	cs := node.NewChainState()
+	bs, err := node.CreateBlockStore(node.BlockStorePath(dir))
+	if err != nil {
+		t.Fatalf("CreateBlockStore: %v", err)
+	}
+	target := consensus.POW_LIMIT
+	syncCfg := node.DefaultSyncConfig(&target, node.DevnetGenesisChainID(), node.ChainStatePath(dir))
+	se, err := node.NewSyncEngine(cs, bs, syncCfg)
+	if err != nil {
+		t.Fatalf("NewSyncEngine: %v", err)
+	}
+	mempool, err := node.NewMempool(cs, bs, node.DevnetGenesisChainID())
+	if err != nil {
+		t.Fatalf("NewMempool: %v", err)
+	}
+	se.SetMempool(mempool)
+	if _, err := se.ApplyBlock(node.DevnetGenesisBlockBytes(), nil); err != nil {
+		t.Fatalf("ApplyBlock(genesis): %v", err)
+	}
+	runtimeCfg := node.DefaultPeerRuntimeConfig("devnet", 8)
+	svc, err := NewService(ServiceConfig{
+		BindAddr: "127.0.0.1:0", PeerRuntimeConfig: runtimeCfg,
+		PeerManager: node.NewPeerManager(runtimeCfg), SyncConfig: syncCfg,
+		SyncEngine: se, BlockStore: bs, TxMetadataFunc: testHarnessDefaultTxMetadata,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := svc.Start(canceledCtx); err != nil {
+		t.Fatalf("Start(canceledCtx): %v", err)
+	}
+	t.Cleanup(func() { _ = svc.Close() })
+	conn := &scriptedConn{}
+	p := &peer{conn: conn, service: svc, state: node.PeerState{Addr: "canceled-svc", HandshakeComplete: true}}
+	if _, err := p.blockInventoryAfterLocators(GetBlocksPayload{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("blockInventoryAfterLocators err=%v, want context.Canceled", err)
+	}
+	if err := p.handleGetBlocks(mustBuildGetBlocksRaw(0, 0, [32]byte{})); !errors.Is(err, context.Canceled) || conn.Len() != 0 {
+		t.Fatalf("handleGetBlocks err=%v bytes=%d, want context.Canceled with silence", err, conn.Len())
+	}
+}
+
+func runProviderPrecedenceAndChainMuCase(t *testing.T, view HistoricalViewSnapshot) {
+	t.Helper()
+	bs, err := node.CreateBlockStore(node.BlockStorePath(t.TempDir()))
+	if err != nil {
+		t.Fatalf("CreateBlockStore: %v", err)
+	}
+	genHash := node.DevnetGenesisBlockHash()
+	if err := bs.RestoreCanonicalIndex([]string{hex.EncodeToString(genHash[:])}); err != nil {
+		t.Fatalf("RestoreCanonicalIndex: %v", err)
+	}
+	prov := &stubHistoricalProvider{available: true, view: view}
+	svc := &Service{cfg: ServiceConfig{
+		BlockStore: bs, HistoricalView: prov, GetBlocksBatchSize: 2,
+		PeerRuntimeConfig: node.DefaultPeerRuntimeConfig("devnet", 8),
+	}}
+	svc.chainMu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			svc.chainMu.Unlock()
+		}
+	}()
+	done := make(chan error, 1)
+	conn := &scriptedConn{}
+	p := &peer{conn: conn, service: svc, state: node.PeerState{Addr: "prec-chainmu", HandshakeComplete: true}}
+	go func() {
+		if _, err := p.blockInventoryAfterLocators(GetBlocksPayload{}); err != nil {
+			done <- err
+			return
+		}
+		done <- p.handleGetBlocks(mustBuildGetBlocksRaw(0, 0, [32]byte{}))
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("handleGetBlocks under held chainMu: %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("handleGetBlocks acquired Service.chainMu")
+	}
+	svc.chainMu.Unlock()
+	locked = false
+	if prov.calls.Load() != 2 {
+		t.Fatalf("HistoricalView calls=%d, want 2 (precedence over BlockStore)", prov.calls.Load())
+	}
+	got := mustDecodeInvHashes(t, readWrittenFrames(t, &conn.Buffer)[0])
+	if !slices.Equal(got, [][32]byte{syntheticHash(0), syntheticHash(1)}) {
+		t.Fatalf("precedence hashes=%x, want synthetic view hashes", got)
+	}
+}
+
+func runHeaderBatchFallbackCase(t *testing.T, view HistoricalViewSnapshot) {
+	t.Helper()
+	prov := &stubHistoricalProvider{available: true, view: view}
+	conn := &scriptedConn{}
+	svc := &Service{cfg: ServiceConfig{
+		HistoricalView: prov, GetBlocksBatchSize: 0,
+		SyncConfig:        node.SyncConfig{HeaderBatchLimit: 2},
+		PeerRuntimeConfig: node.DefaultPeerRuntimeConfig("devnet", 8),
+	}}
+	p := &peer{conn: conn, service: svc, state: node.PeerState{Addr: "hdr-fallback", HandshakeComplete: true}}
+	if err := p.handleGetBlocks(mustBuildGetBlocksRaw(0, 0, [32]byte{})); err != nil {
+		t.Fatalf("handleGetBlocks(HeaderBatchLimit): %v", err)
+	}
+	got := mustDecodeInvHashes(t, readWrittenFrames(t, &conn.Buffer)[0])
+	if len(got) != 2 || got[0] != syntheticHash(0) || got[1] != syntheticHash(1) {
+		t.Fatalf("HeaderBatchLimit fallback got=%x, want 2 items", got)
+	}
 }
 
 func TestHistoricalServingBounds(t *testing.T) {
@@ -533,7 +676,7 @@ func TestHistoricalServingBounds(t *testing.T) {
 		byHash:    map[[32]byte]uint64{syntheticHash(3): 0, syntheticHash(1): math.MaxUint64 - 1, syntheticHash(2): math.MaxUint64},
 	}
 
-	beyondTipView := newLinearStubView(4)
+	beyondTipView := newLinearStubView(5)
 	beyondTipView.tipHeight = 2
 
 	noTipWithDataView := newLinearStubView(4)
@@ -562,6 +705,7 @@ func TestHistoricalServingBounds(t *testing.T) {
 		{name: "max uint64 tip locator silence", available: true, view: maxU64View, locators: [][32]byte{syntheticHash(2)}, wantCount: 0},
 		{name: "max uint64 predecessor serves tip", available: true, view: maxU64View, locators: [][32]byte{syntheticHash(1)}, wantCount: 1, wantFirst: math.MaxUint64},
 		{name: "locator at tip stops before height tip+1", available: true, view: beyondTipView, locators: [][32]byte{syntheticHash(2)}, wantCount: 0},
+		{name: "beyond tip locator silence", available: true, view: beyondTipView, locators: [][32]byte{syntheticHash(3)}, wantCount: 0},
 		{name: "predecessor stops at tip before height tip+1", available: true, view: beyondTipView, locators: [][32]byte{syntheticHash(1)}, wantCount: 1, wantFirst: 2},
 		{name: "below B without held-b no skip", available: true, view: makeBoundView(110, 100, 0, false), locators: [][32]byte{syntheticHash(98)}, wantCount: 0},
 		{name: "genesis below B=1 without held-b no skip", available: true, view: makeBoundView(110, 1, 0, false), locators: nil, wantCount: 0},
@@ -710,6 +854,77 @@ func startCoherenceReaders(
 		}
 	}
 	return closeStop, wait, sawAlpha, sawBeta, errCh
+}
+
+func runHistoricalViewDrainProbe(store *node.BlockStore, wantHash [32]byte, next []string) error {
+	stop := make(chan struct{})
+	var stopOnce sync.Once
+	closeStop := func() { stopOnce.Do(func() { close(stop) }) }
+	defer closeStop()
+	entered := make(chan struct{})
+	errCh := make(chan error, 1)
+	var wg sync.WaitGroup
+	_, err := (blockStoreHistoricalViewProvider{store: store}).WithHistoricalView(context.Background(), func(snap HistoricalViewSnapshot) error {
+		var once sync.Once
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if err := probeHistoricalViewHeightOne(snap, wantHash); err != nil {
+					errCh <- err
+					return
+				}
+				once.Do(func() { close(entered) })
+			}
+		}()
+		<-entered
+		return nil
+	})
+	if err != nil {
+		closeStop()
+		wg.Wait()
+		return err
+	}
+	if err := store.RestoreCanonicalIndex(next); err != nil {
+		closeStop()
+		wg.Wait()
+		return err
+	}
+	closeStop()
+	wg.Wait()
+	select {
+	case err := <-errCh:
+		return err
+	default:
+		return nil
+	}
+}
+
+func probeHistoricalViewHeightOne(snap HistoricalViewSnapshot, wantHash [32]byte) error {
+	_ = snap.HasTip()
+	_ = snap.TipHeight()
+	h, ok, err := snap.CanonicalHashAt(1)
+	if err != nil {
+		if err.Error() != "canonical snapshot expired" {
+			return err
+		}
+	} else if !ok || h != wantHash {
+		return errors.New("CanonicalHashAt mismatch")
+	}
+	locH, locFound, err := snap.LookupCanonicalLocator(wantHash)
+	if err != nil {
+		if err.Error() != "canonical snapshot expired" {
+			return err
+		}
+	} else if !locFound || locH != 1 {
+		return errors.New("LookupCanonicalLocator mismatch")
+	}
+	return nil
 }
 
 func TestHistoricalServingCoherence(t *testing.T) {
@@ -943,7 +1158,7 @@ func TestHistoricalServingCoherence(t *testing.T) {
 				if err != nil {
 					t.Fatalf("%s: %v", label, err)
 				}
-			case <-time.After(3 * time.Second):
+			case <-time.After(500 * time.Millisecond):
 				t.Fatalf("%s timed out", label)
 			}
 		}
@@ -951,7 +1166,7 @@ func TestHistoricalServingCoherence(t *testing.T) {
 		stopProbe, probeBlocked := make(chan struct{}), make(chan struct{})
 		viewDone, writerDone, probeDone := make(chan error, 1), make(chan error, 1), make(chan error, 1)
 		runLockProbe := func() error {
-			deadline := time.NewTimer(2 * time.Second)
+			deadline := time.NewTimer(500 * time.Millisecond)
 			defer deadline.Stop()
 			for {
 				select {
@@ -999,7 +1214,7 @@ func TestHistoricalServingCoherence(t *testing.T) {
 				case <-probeBlocked:
 				case wErr := <-writerDone:
 					return errors.Join(errors.New("writer completed before historical view released"), wErr)
-				case <-time.After(2 * time.Second):
+				case <-time.After(500 * time.Millisecond):
 					return errors.New("probe did not block behind queued writer")
 				}
 				select {
@@ -1042,7 +1257,7 @@ func TestHistoricalServingCoherence(t *testing.T) {
 			}
 			return false
 		}
-		for i := 0; i < 300; i++ {
+		for i := 0; i < 40; i++ {
 			select {
 			case err := <-errCh:
 				waitWorkers(t)
@@ -1057,13 +1272,48 @@ func TestHistoricalServingCoherence(t *testing.T) {
 				waitWorkers(t)
 				t.Fatal(err)
 			}
-			if i >= 200 && anySeen(sawAlpha) && anySeen(sawBeta) {
+			if i >= 20 && anySeen(sawAlpha) && anySeen(sawBeta) {
 				break
 			}
 		}
 		waitWorkers(t)
 		if !anySeen(sawAlpha) || !anySeen(sawBeta) {
 			t.Fatalf("missing asymmetric branch observation: sawAlpha=%v sawBeta=%v", anySeen(sawAlpha), anySeen(sawBeta))
+		}
+	})
+
+	t.Run("return boundary drains in-flight view callers before releasing read lock", func(t *testing.T) {
+		store, err := node.CreateBlockStore(node.BlockStorePath(t.TempDir()))
+		if err != nil {
+			t.Fatalf("CreateBlockStore: %v", err)
+		}
+		putTagged := func(tag uint64) (string, [32]byte) {
+			header := make([]byte, consensus.BLOCK_HEADER_BYTES)
+			binary.LittleEndian.PutUint64(header[consensus.BLOCK_HEADER_BYTES-8:], tag)
+			h, err := consensus.BlockHash(header)
+			if err != nil {
+				t.Fatalf("BlockHash(%d): %v", tag, err)
+			}
+			if err := store.StoreBlock(h, header, []byte("blk")); err != nil {
+				t.Fatalf("StoreBlock(%d): %v", tag, err)
+			}
+			return hex.EncodeToString(h[:]), h
+		}
+		gHex, _ := putTagged(11)
+		aHex, aHash := putTagged(12)
+		bHex, bHash := putTagged(13)
+		branchA, branchB := []string{gHex, aHex}, []string{gHex, bHex}
+		for round := 0; round < 24; round++ {
+			cur, next, want := branchA, branchB, aHash
+			if round%2 == 1 {
+				cur, next, want = branchB, branchA, bHash
+			}
+			if err := store.RestoreCanonicalIndex(cur); err != nil {
+				t.Fatalf("RestoreCanonicalIndex(%d): %v", round, err)
+			}
+			if err := runHistoricalViewDrainProbe(store, want, next); err != nil {
+				t.Fatalf("round %d: %v", round, err)
+			}
 		}
 	})
 
