@@ -129,6 +129,7 @@ type Service struct {
 	peerLifecycleExits atomic.Uint64
 	inboundBudget      *inboundBlockBudget
 	imageRequester     *imageRequester
+	bodyRequester      *bodyRequester
 }
 
 type peerQuotaLock struct {
@@ -142,6 +143,9 @@ type peer struct {
 	// The requester mutex guards capture and retirement. Source observation reads imageRetired under peersMu.
 	imageSession *imageSession
 	imageRetired atomic.Bool
+	// The body requester mutex guards capture and retirement. Source observation reads bodyRetired under peersMu.
+	bodySession *bodySession
+	bodyRetired atomic.Bool
 
 	stateMu sync.Mutex
 	state   node.PeerState
@@ -212,6 +216,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		daRelay:        expectedRelay,
 		inboundBudget:  inboundBudget,
 		imageRequester: newImageRequester(),
+		bodyRequester:  newBodyRequester(),
 	}
 	if err := cfg.PeerManager.Claim(); err != nil {
 		return nil, err

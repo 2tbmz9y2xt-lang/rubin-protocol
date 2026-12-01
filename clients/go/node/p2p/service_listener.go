@@ -185,6 +185,9 @@ func (s *Service) Close() error {
 	if s.imageRequester != nil {
 		close(s.imageRequester.drain)
 	}
+	if s.bodyRequester != nil {
+		close(s.bodyRequester.drain)
+	}
 	closeDone := make(chan struct{})
 	s.closeDone = closeDone
 	s.lifecycleMu.Unlock()
@@ -214,6 +217,7 @@ func (s *Service) Close() error {
 	}
 	s.loopWG.Wait()
 	s.finishImageRequester()
+	s.finishBodyRequester()
 	s.cfg.PeerManager.Release()
 	return nil
 }

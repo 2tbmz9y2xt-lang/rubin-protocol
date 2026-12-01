@@ -56,6 +56,7 @@ func (s *Service) handleConn(conn net.Conn, outboundAddr string) error {
 	defer s.unregisterPeer(current)
 	defer current.finishBlockRetry()
 	defer s.retireImagePeer(current)
+	defer s.retireBodyPeer(current)
 
 	s.cfg.SyncEngine.RecordBestKnownHeight(state.RemoteVersion.BestHeight)
 	if err := s.sendPostHandshakeAnnouncements(current); err != nil {
@@ -64,6 +65,7 @@ func (s *Service) handleConn(conn net.Conn, outboundAddr string) error {
 	if err := current.run(s.ctx); err != nil && s.ctx.Err() == nil {
 		defer current.applyPostHandshakeDisconnectError(err)
 		s.retireImagePeer(current)
+		s.retireBodyPeer(current)
 		return err
 	}
 	return nil
@@ -73,11 +75,13 @@ func (s *Service) sendPostHandshakeAnnouncements(current *peer) error {
 	if err := current.advertiseLocalCompactMode(); err != nil {
 		defer func() { current.setLastError(err.Error()) }()
 		s.retireImagePeer(current)
+		s.retireBodyPeer(current)
 		return err
 	}
 	if err := s.requestBlocksIfBehind(current); err != nil {
 		defer func() { current.setLastError(err.Error()) }()
 		s.retireImagePeer(current)
+		s.retireBodyPeer(current)
 		return err
 	}
 	if err := current.send(messageGetAddr, nil); err != nil {
@@ -133,6 +137,7 @@ func (s *Service) unregisterPeer(p *peer) {
 		return
 	}
 	s.retireImagePeer(p)
+	s.retireBodyPeer(p)
 	addr := p.addr()
 	// An empty daQuotaIdentity (no IP endpoint) never owned DA quota: no key lock, no lock row, no
 	// DA cleanup; ordinary removal still happens exactly once.
