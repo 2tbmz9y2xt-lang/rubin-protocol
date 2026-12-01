@@ -81,6 +81,38 @@ CORPUS = {
         "```\n```\x0b\n# comment\n```x\n```",
         "0c8c28788752666f6f046d693f60c92e38820cb5979c0037e00d2298e0354a1d",
     ),
+    "T1_tilde_info_with_tilde": (
+        "~~~ a~b\n# comment\n~~~",
+        "f1828dc2243b5af703a8065827982a0db75ecaa71c95fd0853fcd31242757909",
+    ),
+    "T2_shorter_tilde_closer_not_closer": (
+        "~~~~\n~~~\n# comment\n~~~~",
+        "f9223e69776cd96b69ae270fa7e2ee156334ed1db2f081844a05b225db862db7",
+    ),
+    "T3_backticks_do_not_close_tildes": (
+        "~~~\n```\n# comment\n~~~",
+        "d731a69901e82fa1752703c3a7521527fa73b0e58a0a52effa0f6f9da27f4958",
+    ),
+    "T4_backtick_info_with_tilde": (
+        "```a~b\n# comment\n```",
+        "90d9cf7b4b4619d200d4469d17803d51ab12e16269014280fe754711890b882d",
+    ),
+    "T5_one_two_space_indents": (
+        " ```\n# comment\n  ```",
+        "8c18904d370b2b705eba28d01a79cd11a5ff0c8a6c2eee76574e6d680796ca7a",
+    ),
+    "T6_much_longer_closer_closes": (
+        "```\n# comment\n``````",
+        "d3af6bf6f300d90c07d8ed3241849e186c6abb2a0eb24a61c8e5fb05d882eeba",
+    ),
+    "T7_closer_tail_ff_not_closer": (
+        "```\n```\x0c\n# comment\n```x\n```",
+        "5f76ae3e845afd0cd8631616786c84b8cac52817bfe3af02f59db3d30ab6462e",
+    ),
+    "T8_nbsp_indent_not_opener": (
+        "\xa0```\n# comment\n```x\n```",
+        "3da6fddc2e6d48681e8ca1d2077d5c3552a6369aff866fad33e3bbc5eaaf9ded",
+    ),
 }
 
 
@@ -155,7 +187,7 @@ class CheckSectionHashesTest(unittest.TestCase):
         self._assert_outcome(src, A3_DIGEST, "mismatch")
 
     def test_r2_unclosed_fence_after_section(self) -> None:
-        self._assert_outcome("# Doc\n\n" + A3_SECTION + NEXT + "```\nopen\n", A3_DIGEST, "unclosed")
+        self._assert_outcome("# Doc\n\n" + A3_SECTION + NEXT + "```\nopen", A3_DIGEST, "unclosed")
 
     def test_r2_unclosed_fence_before_heading(self) -> None:
         self._assert_outcome("# Doc\n\n~~~~\nopen\n\n" + A3_SECTION + NEXT, A3_DIGEST, "unclosed")
@@ -212,6 +244,20 @@ class CheckSectionHashesTest(unittest.TestCase):
         # CRLF, heading trailing whitespace, other Unicode separators, final bare `##` without LF.
         src = "# Doc\r\n\r\n## 1. Sec \t\r\n\r\nintro\x0b# x\x1c# x\x1d# x\x1e# x\x85# x\u2029# x\r\n##"
         self._assert_outcome(src, LINES_DIGEST, "ok")
+
+    def test_unchanged_section_structure(self) -> None:
+        self._assert_outcome(
+            "# Doc\n\n## 1. Sec\n\n # not end\n   ## not end\n### Sub\n\nbody\n## 2. Next\n\n## 1. Sec\n\ndup\n",
+            "f9e8db5abad2096c4ad90e335de534e86aac2358d4db5149cbb1194c1029f6b1",
+            "ok",
+        )
+
+    def test_unchanged_heading_whitespace_classes(self) -> None:
+        self._assert_outcome(
+            "# Doc\n\n## 1. Sec\x0c\xa0\n\nbody\n##\x0cNext\nafter\n",
+            "bd3b63c53a81dcc984f7fce4155fba51b11d2d70fcae7e817f8ebf6226d1f667",
+            "ok",
+        )
 
     def test_excluded_heading_differences_are_kept(self) -> None:
         # Contract-excluded, per checker: Python ends at a bare `##` and needs column 0; .mjs trims.
