@@ -5,7 +5,7 @@
   "package_maturity": "experimental_pending_reverification",
   "spec_source_file": "spec/RUBIN_L1_CANONICAL.md",
   "spec_section_hashes_file": "spec/SECTION_HASHES.json",
-  "spec_section_hashes_sha3_256": "8643ec5d64825803e20cb7f19a586c38af549151c01455418c9404581ec4a4be",
+  "spec_section_hashes_sha3_256": "1e9f16aaa962f338c4a0259c604087ddd439ca3625fa69294707aabbfbc6866c",
   "lean_toolchain_file": "rubin-formal/lean-toolchain",
   "refinement_bridge_file": "rubin-formal/refinement_bridge.json",
   "source_rebind": {
