@@ -693,7 +693,7 @@ func testRuntimeKeyOpCompactAndPolicyOps(t *testing.T) {
 		Events:            []any{map[string]any{"type": "commit"}, map[string]any{"type": "chunk", "index": 1}, map[string]any{"type": "checkblock"}, map[string]any{"type": "tick", "blocks": 1}},
 	})
 	_ = runRequest(t, Request{Op: "compact_orphan_limits", CurrentPeerBytes: 1, CurrentDaIDBytes: 2, CurrentGlobalBytes: 3, IncomingChunkBytes: 4})
-	_ = runRequest(t, Request{Op: "compact_orphan_storm", GlobalLimit: 100, CurrentGlobalBytes: 95, IncomingChunkBytes: 10, IncomingHasCommit: ptrBool(false), StormTriggerPct: 90, RecoverySuccessRate: 90, ObservationMinutes: 10})
+	_ = runRequest(t, Request{Op: "compact_orphan_storm", GlobalLimit: 100, CurrentGlobalBytes: 95, IncomingChunkBytes: 10, StormTriggerPct: 90})
 	_ = runRequest(t, Request{Op: "compact_chunk_count_cap", ChunkCount: 1, MaxDAChunkCount: 2})
 	_ = runRequest(t, Request{Op: "compact_sendcmpct_modes", InIBD: ptrBool(true)})
 	_ = runRequest(t, Request{Op: "compact_peer_quality", Events: []any{"getblocktxn_required"}, ElapsedBlocks: 0})
