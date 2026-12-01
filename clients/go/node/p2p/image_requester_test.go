@@ -2744,7 +2744,10 @@ func (f *imageTestFixture) goRecovered(round *ImageRound, ctx context.Context, s
 	done := make(chan any, 1)
 	go func() {
 		result := any(imageGoexit)
-		defer func() { done <- cmp.Or(recover(), result) }()
+		// Report from a separate deferred call: it runs only after a recovered panic has unwound, so the panicking frames
+		// no longer pin what they reference when a caller checks reachability right after the report.
+		defer func() { done <- result }()
+		defer func() { result = cmp.Or(recover(), result) }()
 		q, err := round.Request(ctx, f.ids[session], imageStart(start), imageTestByteLimit)
 		result = imageResult{q, err}
 	}()
