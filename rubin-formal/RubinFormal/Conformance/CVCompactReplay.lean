@@ -126,7 +126,7 @@ private def isCommitBearing (containsCommit containsChunkForKnownCommit contains
   containsCommit || containsChunkForKnownCommit || containsBlockWithCommit
 
 private def stormMode (fillPct triggerPct : Nat) : Bool :=
-  fillPct >= triggerPct
+  fillPct > triggerPct
 
 private def evictionKeyLT (a b : CVCompactEvictionEntry) : Bool :=
   let aw := a.wireBytes
@@ -335,16 +335,16 @@ def evalCompact (v : CVCompactVector) : (Bool × Option String) :=
           (ok, none)
     | _, _ => (false, some "TX_ERR_PARSE")
   else if v.op == "compact_orphan_storm" then
-    match v.currentGlobalBytes, v.globalLimit, v.incomingChunkBytes, v.incomingHasCommit, v.recoverySuccessRatePct, v.observationMinutes,
-          v.expectStormMode, v.expectAdmit, v.expectRollback with
-    | some cur, some lim, some _inc, some hasCommit, some rsr, some mins, some expStorm, some expAdmit, some expRb =>
-        let fillPct := (cur * 100) / lim
-        let storm := fillPct >= 90
-        let admit := (!storm) || hasCommit
-        let rollback := storm && hasCommit && (rsr < 95) && (mins >= 10)
-        let ok := (storm == expStorm) && (admit == expAdmit) && (rollback == expRb)
+    match v.currentGlobalBytes, v.globalLimit, v.incomingChunkBytes, v.expectStormMode with
+    | some cur, some lim, some inc, some expStorm =>
+        let storm := decide (cur * 100 > 90 * lim)
+        let admit := orphanAdmit cur inc lim
+        let admitOk := match v.expectAdmit with
+          | some expAdmit => admit == expAdmit
+          | none => true
+        let ok := (storm == expStorm) && admitOk
         (ok, if ok then none else some "TX_ERR_PARSE")
-    | _, _, _, _, _, _, _, _, _ => (false, some "TX_ERR_PARSE")
+    | _, _, _, _ => (false, some "TX_ERR_PARSE")
   else if v.op == "compact_eviction_tiebreak" then
     match v.entries, v.expectEvictOrder with
     | some es, some exp =>
@@ -392,15 +392,14 @@ def evalCompact (v : CVCompactVector) : (Bool × Option String) :=
     | _, _, _, _, _, _, _ => (false, some "TX_ERR_PARSE")
   else if v.op == "compact_storm_commit_bearing" then
     match v.orphanPoolFillPct, v.stormTriggerPct, v.containsCommit, v.containsChunkForKnownCommit, v.containsBlockWithCommit,
-          v.expectStormMode, v.expectCommitBearing, v.expectPrioritize, v.expectAdmit with
-    | some fill, some trig, some c1, some c2, some c3, some expStorm, some expCb, some expPrio, some expAdmit =>
+          v.expectStormMode, v.expectCommitBearing, v.expectPrioritize with
+    | some fill, some trig, some c1, some c2, some c3, some expStorm, some expCb, some expPrio =>
         let storm := stormMode fill trig
         let cb := isCommitBearing c1 c2 c3
-        let prio := storm && cb
-        let admit := (!storm) || cb
-        let ok := storm == expStorm && cb == expCb && prio == expPrio && admit == expAdmit
+        let prio := (!storm) || cb
+        let ok := storm == expStorm && cb == expCb && prio == expPrio
         (ok, if ok then none else some "TX_ERR_PARSE")
-    | _, _, _, _, _, _, _, _, _ => (false, some "TX_ERR_PARSE")
+    | _, _, _, _, _, _, _, _ => (false, some "TX_ERR_PARSE")
   else if v.op == "compact_chunk_count_cap" then
     match v.chunkCount with
     | none => (false, some "TX_ERR_PARSE")

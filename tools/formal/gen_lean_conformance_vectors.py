@@ -1337,16 +1337,11 @@ class DaStressVector:
     current_global_bytes: int | None
     incoming_chunk_bytes: int | None
     expect_admit: bool | None
-    incoming_has_commit: bool | None
     storm_trigger_pct_numer: int | None
     storm_trigger_pct_denom: int | None
-    recovery_success_rate_numer: int | None
-    recovery_success_rate_denom: int | None
-    observation_minutes: int | None
     expect_fill_pct_numer: int | None
     expect_fill_pct_denom: int | None
     expect_storm_mode: bool | None
-    expect_rollback: bool | None
     cap_bytes: int | None
     current_pinned_payload_bytes: int | None
     incoming_payload_bytes: int | None
@@ -1395,7 +1390,6 @@ def load_cv_da_stress(path: Path) -> list[DaStressVector]:
         if isinstance(peer_streams_raw, list):
             peer_streams = [int(x) for x in peer_streams_raw]
         storm_trigger_pct = _decimal_to_ratio(v.get("storm_trigger_pct", 90.0) if op == "compact_orphan_storm" else None)
-        recovery_success = _decimal_to_ratio(v.get("recovery_success_rate"))
         expect_fill_pct = _decimal_to_ratio(v.get("expect_fill_pct"))
         out.append(
             DaStressVector(
@@ -1418,16 +1412,11 @@ def load_cv_da_stress(path: Path) -> list[DaStressVector]:
                 current_global_bytes=(int(v["current_global_bytes"]) if "current_global_bytes" in v else None),
                 incoming_chunk_bytes=(int(v["incoming_chunk_bytes"]) if "incoming_chunk_bytes" in v else None),
                 expect_admit=(bool(v["expect_admit"]) if "expect_admit" in v else None),
-                incoming_has_commit=(bool(v["incoming_has_commit"]) if "incoming_has_commit" in v else None),
                 storm_trigger_pct_numer=(storm_trigger_pct[0] if storm_trigger_pct is not None else None),
                 storm_trigger_pct_denom=(storm_trigger_pct[1] if storm_trigger_pct is not None else None),
-                recovery_success_rate_numer=(recovery_success[0] if recovery_success is not None else None),
-                recovery_success_rate_denom=(recovery_success[1] if recovery_success is not None else None),
-                observation_minutes=(int(v["observation_minutes"]) if "observation_minutes" in v else None),
                 expect_fill_pct_numer=(expect_fill_pct[0] if expect_fill_pct is not None else None),
                 expect_fill_pct_denom=(expect_fill_pct[1] if expect_fill_pct is not None else None),
                 expect_storm_mode=(bool(v["expect_storm_mode"]) if "expect_storm_mode" in v else None),
-                expect_rollback=(bool(v["expect_rollback"]) if "expect_rollback" in v else None),
                 cap_bytes=(int(v["cap_bytes"]) if "cap_bytes" in v else None),
                 current_pinned_payload_bytes=(int(v["current_pinned_payload_bytes"]) if "current_pinned_payload_bytes" in v else None),
                 incoming_payload_bytes=(int(v["incoming_payload_bytes"]) if "incoming_payload_bytes" in v else None),
@@ -1661,16 +1650,11 @@ def render_cv_da_stress_lean(vectors: list[DaStressVector]) -> str:
             + f"currentGlobalBytes := {_lean_opt_nat(v.current_global_bytes)}, "
             + f"incomingChunkBytes := {_lean_opt_nat(v.incoming_chunk_bytes)}, "
             + f"expectAdmit := {_lean_opt_bool(v.expect_admit)}, "
-            + f"incomingHasCommit := {_lean_opt_bool(v.incoming_has_commit)}, "
             + f"stormTriggerPctNumer := {_lean_opt_nat(v.storm_trigger_pct_numer)}, "
             + f"stormTriggerPctDenom := {_lean_opt_nat(v.storm_trigger_pct_denom)}, "
-            + f"recoverySuccessRateNumer := {_lean_opt_nat(v.recovery_success_rate_numer)}, "
-            + f"recoverySuccessRateDenom := {_lean_opt_nat(v.recovery_success_rate_denom)}, "
-            + f"observationMinutes := {_lean_opt_nat(v.observation_minutes)}, "
             + f"expectFillPctNumer := {_lean_opt_nat(v.expect_fill_pct_numer)}, "
             + f"expectFillPctDenom := {_lean_opt_nat(v.expect_fill_pct_denom)}, "
             + f"expectStormMode := {_lean_opt_bool(v.expect_storm_mode)}, "
-            + f"expectRollback := {_lean_opt_bool(v.expect_rollback)}, "
             + f"capBytes := {_lean_opt_nat(v.cap_bytes)}, "
             + f"currentPinnedPayloadBytes := {_lean_opt_nat(v.current_pinned_payload_bytes)}, "
             + f"incomingPayloadBytes := {_lean_opt_nat(v.incoming_payload_bytes)}, "
@@ -1704,16 +1688,11 @@ def render_cv_da_stress_lean(vectors: list[DaStressVector]) -> str:
         "  currentGlobalBytes : Option Nat := none\n"
         "  incomingChunkBytes : Option Nat := none\n"
         "  expectAdmit : Option Bool := none\n"
-        "  incomingHasCommit : Option Bool := none\n"
         "  stormTriggerPctNumer : Option Nat := none\n"
         "  stormTriggerPctDenom : Option Nat := none\n"
-        "  recoverySuccessRateNumer : Option Nat := none\n"
-        "  recoverySuccessRateDenom : Option Nat := none\n"
-        "  observationMinutes : Option Nat := none\n"
         "  expectFillPctNumer : Option Nat := none\n"
         "  expectFillPctDenom : Option Nat := none\n"
         "  expectStormMode : Option Bool := none\n"
-        "  expectRollback : Option Bool := none\n"
         "  capBytes : Option Nat := none\n"
         "  currentPinnedPayloadBytes : Option Nat := none\n"
         "  incomingPayloadBytes : Option Nat := none\n"

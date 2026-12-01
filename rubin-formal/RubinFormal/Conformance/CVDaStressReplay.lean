@@ -17,9 +17,6 @@ private def ratioEq (lhsNum lhsDen rhsNum rhsDen : Nat) : Bool :=
 private def ratioGt (lhsNum lhsDen rhsNum rhsDen : Nat) : Bool :=
   lhsNum * rhsDen > rhsNum * lhsDen
 
-private def ratioLt (lhsNum lhsDen rhsNum rhsDen : Nat) : Bool :=
-  lhsNum * rhsDen < rhsNum * lhsDen
-
 private def evalDaStress (v : CVDaStressVector) : Bool :=
   if v.op == "compact_prefetch_caps" then
     match v.peerStreamsBps, v.perPeerBps, v.globalBps,
@@ -50,28 +47,23 @@ private def evalDaStress (v : CVDaStressVector) : Bool :=
         admit == expAdmit
     | _, _, _, _, _, _, _, _ => false
   else if v.op == "compact_orphan_storm" then
-    match v.globalLimit, v.currentGlobalBytes, v.incomingChunkBytes, v.incomingHasCommit,
+    match v.globalLimit, v.currentGlobalBytes, v.incomingChunkBytes,
           v.stormTriggerPctNumer, v.stormTriggerPctDenom,
-          v.recoverySuccessRateNumer, v.recoverySuccessRateDenom,
-          v.observationMinutes, v.expectFillPctNumer, v.expectFillPctDenom,
-          v.expectStormMode, v.expectAdmit, v.expectRollback with
-    | some globalLimit, some currentGlobalBytes, some incomingChunkBytes, some incomingHasCommit,
+          v.expectFillPctNumer, v.expectFillPctDenom, v.expectStormMode with
+    | some globalLimit, some currentGlobalBytes, some incomingChunkBytes,
       some stormTriggerPctNumer, some stormTriggerPctDenom,
-      some recoverySuccessRateNumer, some recoverySuccessRateDenom,
-      some observationMinutes, some expectFillPctNumer, some expectFillPctDenom,
-      some expectStormMode, some expectAdmit, some expectRollback =>
+      some expectFillPctNumer, some expectFillPctDenom, some expectStormMode =>
         let fillPctNumer := currentGlobalBytes * 100
         let fillPctDenom := globalLimit
         let stormMode := ratioGt fillPctNumer fillPctDenom stormTriggerPctNumer stormTriggerPctDenom
-        let admit := currentGlobalBytes + incomingChunkBytes <= globalLimit
-          && ((!stormMode) || incomingHasCommit)
-        let rollback := ratioLt recoverySuccessRateNumer recoverySuccessRateDenom 95 1
-          && observationMinutes >= 10
+        let admit := decide (currentGlobalBytes + incomingChunkBytes <= globalLimit)
+        let admitOk := match v.expectAdmit with
+          | some expectAdmit => admit == expectAdmit
+          | none => true
         ratioEq fillPctNumer fillPctDenom expectFillPctNumer expectFillPctDenom
           && stormMode == expectStormMode
-          && admit == expectAdmit
-          && rollback == expectRollback
-    | _, _, _, _, _, _, _, _, _, _, _, _, _, _ => false
+          && admitOk
+    | _, _, _, _, _, _, _, _ => false
   else if v.op == "compact_pinned_accounting" then
     match v.capBytes, v.currentPinnedPayloadBytes, v.incomingPayloadBytes,
           v.incomingCommitOverheadBytes, v.expectCountedBytes,

@@ -21,7 +21,6 @@ import (
 )
 
 type Request struct {
-	IncomingHasCommit    *bool          `json:"incoming_has_commit,omitempty"`
 	CommitArrives        *bool          `json:"commit_arrives,omitempty"`
 	StructuralOK         *bool          `json:"structural_ok,omitempty"`
 	ContainsBlockCommit  *bool          `json:"contains_block_with_commit,omitempty"`
@@ -112,8 +111,6 @@ type Request struct {
 	IncomingChunkBytes   int                      `json:"incoming_chunk_bytes,omitempty"`
 	TimestampLast        uint64                   `json:"timestamp_last,omitempty"`
 	StormTriggerPct      float64                  `json:"storm_trigger_pct,omitempty"`
-	RecoverySuccessRate  float64                  `json:"recovery_success_rate,omitempty"`
-	ObservationMinutes   int                      `json:"observation_minutes,omitempty"`
 	MaxDAChunkCount      int                      `json:"max_da_chunk_count,omitempty"`
 	Slots                int                      `json:"slots,omitempty"`
 	TimestampFirst       uint64                   `json:"timestamp_first,omitempty"`
@@ -488,7 +485,6 @@ type Response struct {
 	Rate               float64            `json:"rate,omitempty"`
 	Score              int                `json:"score,omitempty"`
 	BatchOK            bool               `json:"batch_ok,omitempty"`
-	Rollback           bool               `json:"rollback,omitempty"`
 	PeerExceeded       bool               `json:"peer_exceeded,omitempty"`
 	GlobalExceeded     bool               `json:"global_exceeded,omitempty"`
 	QualityPenalty     bool               `json:"quality_penalty,omitempty"`
@@ -2303,7 +2299,6 @@ func runFromStdin() {
 		if globalLimit == 0 {
 			globalLimit = 64 * 1024 * 1024
 		}
-		incomingHasCommit := boolOrDefault(req.IncomingHasCommit, false)
 		stormTriggerPct := req.StormTriggerPct
 		if stormTriggerPct == 0 {
 			stormTriggerPct = 90.0
@@ -2313,17 +2308,12 @@ func runFromStdin() {
 			fillPct = 100.0 * float64(req.CurrentGlobalBytes) / float64(globalLimit)
 		}
 		stormMode := fillPct > stormTriggerPct
-		rollback := req.RecoverySuccessRate < 95.0 && req.ObservationMinutes >= 10
 		admit := req.CurrentGlobalBytes+req.IncomingChunkBytes <= globalLimit
-		if stormMode && !incomingHasCommit {
-			admit = false
-		}
 		writeResp(os.Stdout, Response{
 			Ok:        true,
 			FillPct:   fillPct,
 			StormMode: stormMode,
 			Admit:     admit,
-			Rollback:  rollback,
 		})
 		return
 
@@ -2675,16 +2665,11 @@ func runFromStdin() {
 		commitBearing := containsCommit || containsKnownChunk || containsBlockCommit
 		stormMode := req.OrphanPoolFillPct > triggerPct
 		prioritize := !stormMode || commitBearing
-		admit := true
-		if stormMode && !commitBearing {
-			admit = false
-		}
 		writeResp(os.Stdout, Response{
 			Ok:            true,
 			StormMode:     stormMode,
 			CommitBearing: commitBearing,
 			Prioritize:    prioritize,
-			Admit:         admit,
 		})
 		return
 
