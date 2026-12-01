@@ -445,10 +445,7 @@ func (r *BodyRound) admit(ctx context.Context, sourceID string, spec bodyRequest
 	if err := r.doneErr(ctx); err != nil {
 		return nil, nil, err
 	}
-	req.retireMatchingLocked(func(inst *bodyAttempt) (error, bool) {
-		end := inst.endAt(now)
-		return end, end != nil
-	})
+	req.retireMatchingLocked(false, func(inst *bodyAttempt) (error, bool) { end := inst.endAt(now); return end, end != nil })
 	inst, err := r.prepareLocked(ctx, now, session, spec)
 	if err != nil {
 		return nil, nil, err
@@ -744,9 +741,12 @@ func (req *bodyRequester) retireLocked(inst *bodyAttempt, end error) {
 	req.detachAttemptLocked(inst, end)
 }
 
-// detachAttemptLocked removes registry ownership, decrements active assignment count, and disarms timers.
+// detachAttemptLocked removes registry ownership, decrements active assignment count, and disarms internal timers.
 func (req *bodyRequester) detachAttemptLocked(inst *bodyAttempt, end error) {
-	inst.retired, inst.end = true, end
+	if inst.retired {
+		return
+	}
+	inst.retired, inst.end, inst.stopCtx, inst.stopRound = true, end, nil, nil
 	if inst.discovery {
 		delete(req.activeDiscovery, inst.session)
 	} else {
@@ -839,9 +839,7 @@ func (r *BodyRound) endLocked(s *Service, req *bodyRequester) BodyRoundEnd {
 	}
 	end := BodyRoundEnd{endTime: now, retryBackoff: r.limits.RetryBackoff, sessions: r.sessionSet}
 	r.closed, r.end = true, end
-	req.retireOwnerLocked(func() time.Time { return now }, errBodyRoundClosed, func(inst *bodyAttempt) bool {
-		return inst.round.bodyRoundUsage == r.bodyRoundUsage
-	})
+	req.retireOwnerLocked(func() time.Time { return now }, errBodyRoundClosed, func(inst *bodyAttempt) bool { return inst.round.bodyRoundUsage == r.bodyRoundUsage })
 	return end
 }
 
@@ -862,9 +860,7 @@ func (s *Service) retireBodyPeer(p *peer) {
 		return
 	}
 	req.detachBodySessionLocked(session)
-	req.retireOwnerLocked(s.cfg.Now, errBodyDisconnected, func(inst *bodyAttempt) bool {
-		return inst.session == session
-	})
+	req.retireOwnerLocked(s.cfg.Now, errBodyDisconnected, func(inst *bodyAttempt) bool { return inst.session == session })
 }
 
 // detachBodySessionLocked clears transport references so ended rounds retain zero peer pointers.
@@ -876,17 +872,17 @@ func (req *bodyRequester) detachBodySessionLocked(session *bodySession) {
 	delete(req.sessions, session)
 }
 
-// retireOwnerLocked retires every matching current assignment or discovery using one sampled time.
+// retireOwnerLocked detaches matching active assignments or discoveries using one sampled time without invoking caller stop hooks.
 func (req *bodyRequester) retireOwnerLocked(sample func() time.Time, reason error, matches func(*bodyAttempt) bool) {
 	finished := false
 	defer func() {
 		if !finished {
-			req.retireMatchingLocked(func(inst *bodyAttempt) (error, bool) { return reason, matches(inst) })
+			req.retireMatchingLocked(true, func(inst *bodyAttempt) (error, bool) { return reason, matches(inst) })
 		}
 	}()
 	var now time.Time
 	sampled := false
-	req.retireMatchingLocked(func(inst *bodyAttempt) (error, bool) {
+	req.retireMatchingLocked(true, func(inst *bodyAttempt) (error, bool) {
 		if !matches(inst) {
 			return nil, false
 		}
@@ -903,16 +899,20 @@ func (req *bodyRequester) retireOwnerLocked(sample func() time.Time, reason erro
 	finished = true
 }
 
-// retireMatchingLocked scans current block assignments and active discoveries and retires selected items.
-func (req *bodyRequester) retireMatchingLocked(resolve func(*bodyAttempt) (error, bool)) {
+// retireMatchingLocked scans active block assignments and discoveries and retires or detaches selected items.
+func (req *bodyRequester) retireMatchingLocked(detachOnly bool, resolve func(*bodyAttempt) (error, bool)) {
+	retire := req.retireLocked
+	if detachOnly {
+		retire = req.detachAttemptLocked
+	}
 	for _, inst := range req.current {
 		if end, ok := resolve(inst); ok {
-			req.retireLocked(inst, end)
+			retire(inst, end)
 		}
 	}
 	for _, disc := range req.activeDiscovery {
 		if end, ok := resolve(disc); ok {
-			req.retireLocked(disc, end)
+			retire(disc, end)
 		}
 	}
 }
@@ -925,12 +925,7 @@ func (s *Service) finishBodyRequester() {
 	req := s.bodyRequester
 	req.mu.Lock()
 	defer req.mu.Unlock()
-	for _, inst := range req.current {
-		req.detachAttemptLocked(inst, errServiceClosed)
-	}
-	for _, disc := range req.activeDiscovery {
-		req.detachAttemptLocked(disc, errServiceClosed)
-	}
+	req.retireMatchingLocked(true, func(*bodyAttempt) (error, bool) { return errServiceClosed, true })
 	for session := range req.sessions {
 		req.detachBodySessionLocked(session)
 	}
