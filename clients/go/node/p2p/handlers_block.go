@@ -24,21 +24,18 @@ func (p *peer) handleGetBlocks(payload []byte) error {
 }
 
 func (p *peer) blockInventoryAfterLocators(req GetBlocksPayload) ([]InventoryVector, error) {
-	p.service.chainMu.Lock()
-	hashes, err := p.service.cfg.BlockStore.HashesAfterLocators(
-		req.LocatorHashes,
-		req.StopHash,
+	if p == nil || p.service == nil {
+		return nil, errors.New("nil service")
+	}
+	provider := p.service.historicalViewProvider()
+	if provider == nil {
+		return nil, errors.New("nil historical view provider")
+	}
+	pageLimit := normalizeGetBlocksBatchSize(
 		p.service.cfg.GetBlocksBatchSize,
+		p.service.cfg.SyncConfig.HeaderBatchLimit,
 	)
-	p.service.chainMu.Unlock()
-	if err != nil {
-		return nil, err
-	}
-	items := make([]InventoryVector, 0, len(hashes))
-	for _, hash := range hashes {
-		items = append(items, InventoryVector{Type: MSG_BLOCK, Hash: hash})
-	}
-	return items, nil
+	return p.service.enumerateHistoricalInventory(p.service.historicalViewContext(), provider, req, pageLimit)
 }
 
 func (s *Service) applyBlockWithReorg(blockBytes []byte) (*node.ChainStateConnectSummary, error) {
