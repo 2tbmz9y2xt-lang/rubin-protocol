@@ -167,7 +167,7 @@ var errExpiredCanonicalSnapshot = errors.New("canonical snapshot expired")
 type CanonicalSnapshot struct {
 	bs     *BlockStore
 	byHash map[[32]byte]uint64
-	closed atomic.Bool
+	closed *atomic.Bool
 }
 
 // WithCanonicalSnapshot invokes fn under one BlockStore read lock, marks the
@@ -180,7 +180,7 @@ func (bs *BlockStore) WithCanonicalSnapshot(fn func(*CanonicalSnapshot) error) e
 		return errors.New("nil canonical snapshot callback")
 	}
 	bs.stateMu.RLock()
-	snap := &CanonicalSnapshot{bs: bs}
+	snap := &CanonicalSnapshot{bs: bs, closed: &atomic.Bool{}}
 	defer func() {
 		snap.closed.Store(true)
 		bs.stateMu.RUnlock()
@@ -189,7 +189,7 @@ func (bs *BlockStore) WithCanonicalSnapshot(fn func(*CanonicalSnapshot) error) e
 }
 
 func (s *CanonicalSnapshot) openStore() (*BlockStore, error) {
-	if s == nil || s.bs == nil || s.closed.Load() {
+	if s == nil || s.bs == nil || s.closed == nil || s.closed.Load() {
 		return nil, errExpiredCanonicalSnapshot
 	}
 	return s.bs, nil

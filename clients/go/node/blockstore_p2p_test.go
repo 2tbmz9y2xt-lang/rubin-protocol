@@ -349,6 +349,7 @@ func TestHashesAfterLocators_ConcurrentReorgCoherence(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer close(stop)
 		for i := 0; i < 150; i++ {
 			target := branchBeta
 			if i%2 == 1 {
@@ -359,7 +360,6 @@ func TestHashesAfterLocators_ConcurrentReorgCoherence(t *testing.T) {
 				return
 			}
 		}
-		close(stop)
 	}()
 
 	for r := 0; r < 4; r++ {
@@ -524,14 +524,48 @@ func TestBlockStoreCanonicalSnapshotCoherence(t *testing.T) {
 		}
 	})
 
-	t.Run("panic unwind expires snapshot and releases read lock", func(t *testing.T) {
+	t.Run("unwind and return expire snapshot and shallow copies", func(t *testing.T) {
 		store := mustCreateBlockStore(t, filepath.Join(t.TempDir(), "blockstore"))
 		genesisHash, _ := mustPutBlock(t, store, 0, 0x74, 1, []byte("g0"))
+
+		var returnedSnap *CanonicalSnapshot
+		var returnedCopy CanonicalSnapshot
+		if err := store.WithCanonicalSnapshot(func(snap *CanonicalSnapshot) error {
+			returnedCopy = *snap
+			returnedSnap = snap
+			if !snap.HasTip() {
+				t.Fatal("expected HasTip true inside normal callback")
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("WithCanonicalSnapshot(normal): %v", err)
+		}
+		assertSnapshotClosed(t, returnedSnap, genesisHash)
+		assertSnapshotClosed(t, &returnedCopy, genesisHash)
+
+		sentinel := errors.New("snapshot callback error")
+		var erroredSnap *CanonicalSnapshot
+		var erroredCopy CanonicalSnapshot
+		if err := store.WithCanonicalSnapshot(func(snap *CanonicalSnapshot) error {
+			erroredCopy = *snap
+			erroredSnap = snap
+			if !snap.HasTip() {
+				t.Fatal("expected HasTip true inside error callback")
+			}
+			return sentinel
+		}); !errors.Is(err, sentinel) {
+			t.Fatalf("WithCanonicalSnapshot(err)=%v, want %v", err, sentinel)
+		}
+		assertSnapshotClosed(t, erroredSnap, genesisHash)
+		assertSnapshotClosed(t, &erroredCopy, genesisHash)
+
 		var leaked *CanonicalSnapshot
+		var leakedCopy CanonicalSnapshot
 		var recovered any
 		func() {
 			defer func() { recovered = recover() }()
 			_ = store.WithCanonicalSnapshot(func(snap *CanonicalSnapshot) error {
+				leakedCopy = *snap
 				leaked = snap
 				if !snap.HasTip() {
 					t.Fatal("expected HasTip true inside callback")
@@ -547,6 +581,7 @@ func TestBlockStoreCanonicalSnapshotCoherence(t *testing.T) {
 		}
 		store.stateMu.Unlock()
 		assertSnapshotClosed(t, leaked, genesisHash)
+		assertSnapshotClosed(t, &leakedCopy, genesisHash)
 	})
 
 	t.Run("nil empty and boundary snapshot cases", func(t *testing.T) {
@@ -559,6 +594,7 @@ func TestBlockStoreCanonicalSnapshotCoherence(t *testing.T) {
 			t.Fatal("expected error for nil callback")
 		}
 		assertSnapshotClosed(t, nil, [32]byte{})
+		assertSnapshotClosed(t, &CanonicalSnapshot{bs: store}, [32]byte{})
 		if hashes, err := store.HashesAfterLocators(nil, [32]byte{}, 10); err != nil || len(hashes) != 0 {
 			t.Fatalf("empty store HashesAfterLocators=(%x,%v), want empty", hashes, err)
 		}
