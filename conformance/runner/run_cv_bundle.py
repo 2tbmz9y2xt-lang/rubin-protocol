@@ -942,18 +942,11 @@ def validate_local_vector(gate: str, v: Dict[str, Any]) -> List[str]:
         global_limit = int(v.get("global_limit", COMPACT_DEFAULTS["DA_ORPHAN_POOL_SIZE"]))
         current_global = int(v.get("current_global_bytes", 0))
         incoming_chunk = int(v.get("incoming_chunk_bytes", 0))
-        incoming_has_commit = bool(v.get("incoming_has_commit", False))
         storm_trigger_pct = float(v.get("storm_trigger_pct", 90.0))
-        recovery_success_rate = float(v.get("recovery_success_rate", 100.0))
-        observation_minutes = int(v.get("observation_minutes", 0))
 
         fill_pct = 0.0 if global_limit <= 0 else (100.0 * current_global / global_limit)
         storm_mode = fill_pct > storm_trigger_pct
-        rollback = recovery_success_rate < 95.0 and observation_minutes >= 10
-
         admit = current_global + incoming_chunk <= global_limit
-        if storm_mode and not incoming_has_commit:
-            admit = False
 
         if "expect_fill_pct" in v:
             expected = float(v["expect_fill_pct"])
@@ -963,8 +956,6 @@ def validate_local_vector(gate: str, v: Dict[str, Any]) -> List[str]:
             check_expect(problems, prefix, storm_mode, bool(v["expect_storm_mode"]), "storm_mode")
         if "expect_admit" in v:
             check_expect(problems, prefix, admit, bool(v["expect_admit"]), "admit")
-        if "expect_rollback" in v:
-            check_expect(problems, prefix, rollback, bool(v["expect_rollback"]), "rollback")
         return problems
 
     if op == "compact_chunk_count_cap":
@@ -1365,9 +1356,6 @@ def validate_local_vector(gate: str, v: Dict[str, Any]) -> List[str]:
         )
         storm_mode = fill_pct > trigger_pct
         prioritize = (not storm_mode) or commit_bearing
-        admit = True
-        if storm_mode and not commit_bearing:
-            admit = False
 
         if "expect_storm_mode" in v:
             check_expect(problems, prefix, storm_mode, bool(v["expect_storm_mode"]), "storm_mode")
@@ -1381,8 +1369,6 @@ def validate_local_vector(gate: str, v: Dict[str, Any]) -> List[str]:
             )
         if "expect_prioritize" in v:
             check_expect(problems, prefix, prioritize, bool(v["expect_prioritize"]), "prioritize")
-        if "expect_admit" in v:
-            check_expect(problems, prefix, admit, bool(v["expect_admit"]), "admit")
         if "expect_ok" in v:
             check_expect(problems, prefix, True, bool(v["expect_ok"]), "ok")
         return problems
@@ -2505,7 +2491,6 @@ def validate_vector(
                 "pinned",
                 "admit",
                 "storm_mode",
-                "rollback",
                 "peer_exceeded",
                 "global_exceeded",
                 "quality_penalty",
@@ -2568,7 +2553,7 @@ def validate_vector(
                 "checkblock_results",
             ],
             "compact_orphan_limits": ["admit"],
-            "compact_orphan_storm": ["fill_pct", "storm_mode", "admit", "rollback"],
+            "compact_orphan_storm": ["fill_pct", "storm_mode", "admit"],
             "compact_sendcmpct_modes": ["invalid_indices", "mode"],
             "compact_peer_quality": ["score", "mode"],
             "compact_prefetch_caps": ["peer_exceeded", "global_exceeded", "quality_penalty", "disconnect"],
@@ -2591,7 +2576,7 @@ def validate_vector(
             ],
             "compact_total_fee": ["total_fee"],
             "compact_pinned_accounting": ["counted_bytes", "admit", "ignored_overhead_bytes"],
-            "compact_storm_commit_bearing": ["storm_mode", "commit_bearing", "prioritize", "admit"],
+            "compact_storm_commit_bearing": ["storm_mode", "commit_bearing", "prioritize"],
         }
         for key in field_map.get(op, []):
             if go_resp.get(key) != rust_resp.get(key):
@@ -2642,8 +2627,6 @@ def validate_vector(
                 problems.append(f"{gate}/{vid}: expect_fill_pct mismatch")
         if "expect_storm_mode" in v and go_resp.get("storm_mode") != bool(v["expect_storm_mode"]):
             problems.append(f"{gate}/{vid}: expect_storm_mode mismatch")
-        if "expect_rollback" in v and go_resp.get("rollback") != bool(v["expect_rollback"]):
-            problems.append(f"{gate}/{vid}: expect_rollback mismatch")
         if "expect_modes" in v and list(go_resp.get("invalid_indices") or []) != [int(x) for x in v["expect_modes"]]:
             problems.append(f"{gate}/{vid}: expect_modes mismatch")
         if "expect_mode" in v and int(go_resp.get("mode", -1)) != int(v["expect_mode"]):

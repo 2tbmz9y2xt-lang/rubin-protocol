@@ -378,16 +378,7 @@ struct Request {
     incoming_chunk_bytes: i64,
 
     #[serde(default)]
-    incoming_has_commit: Option<bool>,
-
-    #[serde(default)]
     storm_trigger_pct: f64,
-
-    #[serde(default)]
-    recovery_success_rate: f64,
-
-    #[serde(default)]
-    observation_minutes: i64,
 
     #[serde(default)]
     max_da_chunk_count: i64,
@@ -806,9 +797,6 @@ struct Response {
 
     #[serde(skip_serializing_if = "Option::is_none")]
     storm_mode: Option<bool>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    rollback: Option<bool>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
     mode: Option<i64>,
@@ -4193,7 +4181,6 @@ fn main() {
             } else {
                 req.global_limit
             };
-            let incoming_has_commit = req.incoming_has_commit.unwrap_or(false);
             let trigger_pct = if req.storm_trigger_pct == 0.0 {
                 90.0
             } else {
@@ -4205,17 +4192,12 @@ fn main() {
                 100.0 * (req.current_global_bytes as f64) / (global_limit as f64)
             };
             let storm_mode = fill_pct > trigger_pct;
-            let rollback = req.recovery_success_rate < 95.0 && req.observation_minutes >= 10;
-            let mut admit = req.current_global_bytes + req.incoming_chunk_bytes <= global_limit;
-            if storm_mode && !incoming_has_commit {
-                admit = false;
-            }
+            let admit = req.current_global_bytes + req.incoming_chunk_bytes <= global_limit;
             let resp = Response {
                 ok: true,
                 fill_pct: Some(fill_pct),
                 storm_mode: Some(storm_mode),
                 admit: Some(admit),
-                rollback: Some(rollback),
                 ..Default::default()
             };
             let _ = serde_json::to_writer(std::io::stdout(), &resp);
@@ -4735,13 +4717,11 @@ fn main() {
             let commit_bearing = contains_commit || contains_chunk || contains_block;
             let storm_mode = req.orphan_pool_fill_pct > trigger_pct;
             let prioritize = !storm_mode || commit_bearing;
-            let admit = !storm_mode || commit_bearing;
             let resp = Response {
                 ok: true,
                 storm_mode: Some(storm_mode),
                 commit_bearing: Some(commit_bearing),
                 prioritize: Some(prioritize),
-                admit: Some(admit),
                 ..Default::default()
             };
             let _ = serde_json::to_writer(std::io::stdout(), &resp);
