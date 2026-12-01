@@ -520,12 +520,9 @@ func TestHistoricalServingEnumeration(t *testing.T) {
 }
 
 func TestHistoricalServingBounds(t *testing.T) {
-	makeBoundView := func(tip uint64, b uint64, heldB uint64, heldOK bool) *stubHistoricalView {
+	makeBoundView := func(tip, b, heldB uint64, heldOK bool) *stubHistoricalView {
 		v := newLinearStubView(111)
-		v.tipHeight = tip
-		v.committedB = b
-		v.heldB = heldB
-		v.heldOK = heldOK
+		v.tipHeight, v.committedB, v.heldB, v.heldOK = tip, b, heldB, heldOK
 		return v
 	}
 
@@ -939,34 +936,75 @@ func TestHistoricalServingCoherence(t *testing.T) {
 			t.Fatalf("RestoreCanonicalIndex(alpha): %v", err)
 		}
 
+		awaitStep := func(label string, ch <-chan error) {
+			t.Helper()
+			select {
+			case err := <-ch:
+				if err != nil {
+					t.Fatalf("%s: %v", label, err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatalf("%s timed out", label)
+			}
+		}
+
+		stopProbe, probeBlocked := make(chan struct{}), make(chan struct{})
 		viewDone, writerDone, probeDone := make(chan error, 1), make(chan error, 1), make(chan error, 1)
+		runLockProbe := func() error {
+			deadline := time.NewTimer(2 * time.Second)
+			defer deadline.Stop()
+			for {
+				select {
+				case <-stopProbe:
+					return nil
+				case <-deadline.C:
+					return errors.New("probe did not observe lock contention")
+				default:
+				}
+				blocked := make(chan error, 1)
+				go func() { blocked <- store.WithCanonicalSnapshot(func(*node.CanonicalSnapshot) error { return nil }) }()
+				waitTimer := time.NewTimer(2 * time.Millisecond)
+				select {
+				case err := <-blocked:
+					waitTimer.Stop()
+					if err != nil {
+						return err
+					}
+					runtime.Gosched()
+				case <-waitTimer.C:
+					close(probeBlocked)
+					select {
+					case err := <-blocked:
+						return err
+					case <-stopProbe:
+						return nil
+					case <-deadline.C:
+						return errors.New("blocked probe timed out waiting for lock release")
+					}
+				case <-stopProbe:
+					waitTimer.Stop()
+					return nil
+				case <-deadline.C:
+					waitTimer.Stop()
+					return errors.New("probe did not observe lock contention")
+				}
+			}
+		}
 		go func() {
 			_, err := (blockStoreHistoricalViewProvider{store: store}).WithHistoricalView(context.Background(), func(snap HistoricalViewSnapshot) error {
+				defer close(stopProbe)
 				go func() { writerDone <- store.RestoreCanonicalIndex(branchBeta) }()
-				go func() {
-					for {
-						blocked := make(chan error, 1)
-						go func() { blocked <- store.WithCanonicalSnapshot(func(*node.CanonicalSnapshot) error { return nil }) }()
-						select {
-						case err := <-blocked:
-							if err != nil {
-								probeDone <- err
-								return
-							}
-						case <-time.After(2 * time.Millisecond):
-							probeDone <- <-blocked
-							return
-						}
-					}
-				}()
-				for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); runtime.Gosched() {
-					if snap.HasTip() && snap.TipHeight() == 1 {
-						break
-					}
+				go func() { probeDone <- runLockProbe() }()
+				select {
+				case <-probeBlocked:
+				case wErr := <-writerDone:
+					return errors.Join(errors.New("writer completed before historical view released"), wErr)
+				case <-time.After(2 * time.Second):
+					return errors.New("probe did not block behind queued writer")
 				}
 				select {
 				case wErr := <-writerDone:
-					return errors.Join(errors.New("writer completed before historical view released"), wErr)
+					return errors.Join(errors.New("writer completed while probe blocked"), wErr)
 				default:
 				}
 				if !snap.HasTip() || snap.TipHeight() != 1 {
@@ -982,20 +1020,9 @@ func TestHistoricalServingCoherence(t *testing.T) {
 			})
 			viewDone <- err
 		}()
-		select {
-		case err := <-viewDone:
-			if err != nil {
-				t.Fatalf("WithHistoricalView barrier: %v", err)
-			}
-		case <-time.After(3 * time.Second):
-			t.Fatal("WithHistoricalView barrier timed out")
-		}
-		if err := <-writerDone; err != nil {
-			t.Fatalf("RestoreCanonicalIndex(beta) barrier: %v", err)
-		}
-		if err := <-probeDone; err != nil {
-			t.Fatalf("WithCanonicalSnapshot barrier probe: %v", err)
-		}
+		awaitStep("WithHistoricalView barrier", viewDone)
+		awaitStep("RestoreCanonicalIndex(beta) barrier", writerDone)
+		awaitStep("WithCanonicalSnapshot barrier probe", probeDone)
 		if err := store.RestoreCanonicalIndex(branchAlpha); err != nil {
 			t.Fatalf("RestoreCanonicalIndex(reset alpha): %v", err)
 		}
