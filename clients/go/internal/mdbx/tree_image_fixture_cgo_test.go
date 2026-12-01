@@ -903,13 +903,24 @@ func tiReplayLifecyclePass(t *testing.T, mode uint32, hold uint64) {
 	tiVerifyReopenFirstInstall(t, path, auth, dbID, chainID, genesisHash, orig00, orig01, orig03)
 }
 
+func tiRetryFirstInstall(t *testing.T, s *Store, path string, dbID, chainID, genesisHash [32]byte, orig00, orig01, orig03 []byte) {
+	t.Helper()
+	auth := tiFirstInstallAuthority(t, nil)
+	oRetry, recs, replays := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, chainID, genesisHash), 0
+	pub := tiFirstInstallPub(auth, recs, &replays)
+	out := tiCall(s, oRetry, LaneOperation, 1, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
+	tiAssertCommittedA1(t, s, oRetry, path, out, replays, auth, dbID, chainID, genesisHash, orig00, orig01, orig03, true)
+}
+
 func tiReplayLifecycleCase(t *testing.T, outcome string, mode uint32, hold uint64) {
 	if outcome == "pass" {
 		tiReplayLifecyclePass(t, mode, hold)
 		return
 	}
-	s, _, dbID := treeNativeStore(t)
-	o, stream := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, [32]byte{1}, [32]byte{2})
+	s, path, dbID := treeNativeStore(t)
+	orig00, orig01, orig03 := tiReadBaseMeta(t, s)
+	chainID, genesisHash := [32]byte{1}, [32]byte{2}
+	o, stream := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, chainID, genesisHash)
 	value, marker := new(int), errors.New("replay error")
 	var nilValue any
 	var application error = marker
@@ -955,6 +966,7 @@ func tiReplayLifecycleCase(t *testing.T, outcome string, mode uint32, hold uint6
 	tiCheckYieldExpired(t, s, o, keptYield, stream[0])
 	if s.state == storeOPEN {
 		tiCheckRepeatViewAndTree(t, s, o)
+		tiRetryFirstInstall(t, s, path, dbID, chainID, genesisHash, orig00, orig01, orig03)
 		return
 	}
 	retained := s.state == storePOISONEDTHREAD
@@ -1270,8 +1282,34 @@ func TestTreeImageTruthV1(t *testing.T) {
 			t.Fatalf("got=%v replays=%d evidence=%+v", got, replays, evidence)
 		}
 		tiCheckViewAndTree(t, s, o, nil, false)
-		mustEnvironment(t, s.Close())
-		tiVerifyReopenEmpty(t, path, dbID, orig00, orig01, orig03)
+		tiRetryFirstInstall(t, s, path, dbID, chainID, genesisHash, orig00, orig01, orig03)
+	})
+
+	t.Run("owned Authority clone precedes key 0x02 read and publish", func(t *testing.T) {
+		s, path, dbID := treeNativeStore(t)
+		orig00, orig01, orig03 := tiReadBaseMeta(t, s)
+		o, recs, replays := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, chainID, genesisHash), 0
+		mutAuth := bytes.Clone(auth512)
+		var postPlan, mutated bool
+		pub := tiFirstInstallPub(mutAuth, recs, &replays)
+		var out tiOutcome
+		_, obsErr := FixturePairReadObservation(s, func(site uint32) {
+			if site == 1 && postPlan && !mutated {
+				mutated = true
+				mutAuth[0] ^= 0xff
+				mutAuth[len(mutAuth)-1] ^= 0xff
+			}
+		}, func() {
+			out = tiCall(s, o, LaneOperation, 1, func(*Reader) (TreeImagePublicationV1, error) {
+				postPlan = true
+				return pub, nil
+			})
+		})
+		mustEnvironment(t, obsErr)
+		if !mutated {
+			t.Fatal("meta key 0x02 read probe did not fire")
+		}
+		tiAssertCommittedA1(t, s, o, path, out, replays, auth512, dbID, chainID, genesisHash, orig00, orig01, orig03, true)
 	})
 
 	t.Run("mode 1 preflight kind4 read IO consumes Store", func(t *testing.T) {
@@ -1355,7 +1393,7 @@ func tiSectionLifecycle(t *testing.T) {
 	}
 }
 
-func tiRecordBadDerivation(t *testing.T, r *Reader, dbID [32]byte) error {
+func tiPrepBadDerivation(t *testing.T, dbID [32]byte) (*OperationReservationOwner, TreeRootReadV1) {
 	t.Helper()
 	oTree := reservationOwner(t, MinReservationLimit)
 	req, events, _ := trRequestV1(t, 0)
@@ -1367,16 +1405,7 @@ func tiRecordBadDerivation(t *testing.T, r *Reader, dbID [32]byte) error {
 		}
 		return sink.EventV1(events[0])
 	})
-	var reqErr error
-	mustEnvironment(t, oTree.WithOperation(TreeOperation, func(treeAcc *OperationAccount) error {
-		_, reqErr = r.DeriveTreeRootV1(treeAcc, req)
-		return nil
-	}))
-	treeNativeIntegrity(t, reqErr, operationUpdate, nil)
-	if reservationLive(oTree) != 0 {
-		t.Fatalf("derive tree reservation leaked %d", reservationLive(oTree))
-	}
-	return reqErr
+	return oTree, req
 }
 
 func tiRunSectionLifecycleCell(t *testing.T, c tiLifecycleCell) {
@@ -1385,6 +1414,11 @@ func tiRunSectionLifecycleCell(t *testing.T, c tiLifecycleCell) {
 	chainID, genesisHash := [32]byte{1}, [32]byte{2}
 	auth := tiFirstInstallAuthority(t, nil)
 	o, stream := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, chainID, genesisHash)
+	var oTree *OperationReservationOwner
+	var deriveReq TreeRootReadV1
+	if c.outcome == "recorded-panic" || c.outcome == "recorded-goexit" {
+		oTree, deriveReq = tiPrepBadDerivation(t, dbID)
+	}
 	value, marker := new(int), errors.New("section replay error")
 	var nilValue any
 	appErr := marker
@@ -1395,10 +1429,10 @@ func tiRunSectionLifecycleCell(t *testing.T, c tiLifecycleCell) {
 		var typed *tiFieldError
 		appErr = typed
 	}
-	replays, preExitCalls, postCalls := 0, uint32(0), uint32(0)
+	replays, preExitCalls, postCalls, deriveLive := 0, uint32(0), uint32(0), uint64(0)
 	var keptReader *Reader
 	var keptYield func(TreeImageRecordV1) error
-	var yieldErr, recordedErr error
+	var yieldErr, deriveHoldErr, recordedErr error
 	pub := TreeImagePublicationV1{Tag: 1, Authority: auth, RecordLimit: 6, Replay: func(r *Reader, yield func(TreeImageRecordV1) error) error {
 		replays++
 		keptReader, keptYield = r, yield
@@ -1448,7 +1482,11 @@ func tiRunSectionLifecycleCell(t *testing.T, c tiLifecycleCell) {
 			}
 			runtime.Goexit()
 		case "recorded-panic", "recorded-goexit":
-			recordedErr = tiRecordBadDerivation(t, r, dbID)
+			deriveHoldErr = oTree.WithOperation(TreeOperation, func(treeAcc *OperationAccount) error {
+				_, recordedErr = r.DeriveTreeRootV1(treeAcc, deriveReq)
+				return nil
+			})
+			deriveLive = reservationLive(oTree)
 			if c.outcome == "recorded-panic" {
 				panic(value)
 			}
@@ -1478,6 +1516,13 @@ func tiRunSectionLifecycleCell(t *testing.T, c tiLifecycleCell) {
 	}
 	if replays != c.pass || reservationLive(o) != 0 {
 		t.Fatalf("replays=%d (want %d) live=%d", replays, c.pass, reservationLive(o))
+	}
+	if oTree != nil {
+		mustEnvironment(t, deriveHoldErr)
+		treeNativeIntegrity(t, recordedErr, operationUpdate, nil)
+		if deriveLive != 0 || reservationLive(oTree) != 0 {
+			t.Fatalf("derive tree reservation leaked %d/%d", deriveLive, reservationLive(oTree))
+		}
 	}
 	tsExpiredReader(t, keptReader)
 	tiCheckYieldExpired(t, s, o, keptYield, stream[0])

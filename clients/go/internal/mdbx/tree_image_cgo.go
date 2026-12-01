@@ -65,7 +65,7 @@ type TreeImageRecordV1 struct {
 // Cause of the busy close error.
 //
 // In exact order after planner returns cleanly: descriptor checks (Tag 1..4, Replay != nil, RecordLimit > 0, LaneOperation
-// ceiling captured before planner runs, DecodeTreeAuthorityV1, refusing "invalid Update Batch"); saved hold-entry closure
+// ceiling captured before planner runs, owned Authority slice capture and DecodeTreeAuthorityV1, refusing "invalid Update Batch"); saved hold-entry closure
 // refusal; meta key 0x02 admission read and exact-empty census; Tag 1 absent-key-0x02 first-install envelope admission
 // (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8 and Section 6.4.1.3: roles (ActiveGenerationID, LagGenerationID,
 // Replay.TargetGenerationID, TargetLagGenerationID, NextGenerationID) = (1, 2, 3, 4, 5), B = U = 0, Replay != nil,
@@ -119,7 +119,7 @@ func (e *treePublicEntryV1) publicationV1(lane bool, saved error, planner func(*
 // and Tag 1 first-install law dispatch before reservation growth or Replay.
 func (e *treePublicEntryV1) publicationDispatchV1(lane bool, saved error, publication TreeImagePublicationV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
 	s := e.store
-	authority, ok := publicationDescriptorV1(lane, publication)
+	authority, authorityBytes, ok := publicationDescriptorV1(lane, publication)
 	if !ok {
 		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, updateInvalidBatch(), false)
 	}
@@ -133,20 +133,29 @@ func (e *treePublicEntryV1) publicationDispatchV1(lane bool, saved error, public
 	if publication.Tag != 1 || present || !treeImageAdmitEnvelopeV1(authority) {
 		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, updateInvalidBatch(), false)
 	}
-	return e.runFirstInstallV1(publication)
+	return e.runFirstInstallV1(publication, authorityBytes)
 }
 
 // publicationDescriptorV1 checks Tag 1..4, non-nil Replay, positive RecordLimit, lane ceiling,
-// and DecodeTreeAuthorityV1 without reading Store or account state.
-func publicationDescriptorV1(lane bool, publication TreeImagePublicationV1) (TreeAuthorityV1, bool) {
+// and owned Authority capture and decoding without reading Store or account state.
+func publicationDescriptorV1(lane bool, publication TreeImagePublicationV1) (TreeAuthorityV1, []byte, bool) {
 	if publication.Tag < 1 || publication.Tag > 4 || publication.Replay == nil || publication.RecordLimit == 0 || !lane {
-		return TreeAuthorityV1{}, false
+		return TreeAuthorityV1{}, nil, false
 	}
-	authority, err := DecodeTreeAuthorityV1(publication.Authority)
+	return decodeOwnedAuthorityV1(publication.Authority)
+}
+
+// decodeOwnedAuthorityV1 bounds, clones once, and decodes Authority bytes.
+func decodeOwnedAuthorityV1(raw []byte) (TreeAuthorityV1, []byte, bool) {
+	if len(raw) < 67 || len(raw) > MaxMetadataBytes {
+		return TreeAuthorityV1{}, nil, false
+	}
+	owned := bytes.Clone(raw)
+	authority, err := DecodeTreeAuthorityV1(owned)
 	if err != nil {
-		return TreeAuthorityV1{}, false
+		return TreeAuthorityV1{}, nil, false
 	}
-	return authority, true
+	return authority, owned, true
 }
 
 // imageFixedBytesV1 returns F = authorityBytes + 4096 + 1184 or capacity failure on uint64 wrap.
@@ -157,18 +166,17 @@ func imageFixedBytesV1(authorityBytes uint64) (uint64, error) {
 	return authorityBytes + imageFixedOverheadBytesV1, nil
 }
 
-// runFirstInstallV1 grows F, captures an owned Authority slice, runs preflight and W seal,
+// runFirstInstallV1 grows F over captured Authority bytes, runs preflight and W seal,
 // and proceeds to section execution.
-func (e *treePublicEntryV1) runFirstInstallV1(publication TreeImagePublicationV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
+func (e *treePublicEntryV1) runFirstInstallV1(publication TreeImagePublicationV1, authorityBytes []byte) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
 	s := e.store
-	fixedBytes, err := imageFixedBytesV1(uint64(len(publication.Authority)))
+	fixedBytes, err := imageFixedBytesV1(uint64(len(authorityBytes)))
 	if err != nil {
 		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, err, false)
 	}
 	if err := e.hold.grow(fixedBytes); err != nil {
 		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, err, false)
 	}
-	authorityBytes := bytes.Clone(publication.Authority)
 	w, unwind, err := e.runFirstInstallPreflightV1(publication, authorityBytes)
 	if err != nil || unwind.kind != 0 {
 		return CommitTruthOld, UpdateStagePrewrite, -1, unwind, err
@@ -597,21 +605,30 @@ func (s *treeImageSinkV1) yield(rec TreeImageRecordV1) error {
 	}
 	if err := s.stream.admitRecord(treeImageRecordToLaw(rec)); err != nil {
 		s.refusal = mapTreeImageLawError(err)
+		s.releaseCallbacksLocked()
 		return s.refusal
 	}
 	if s.onAdmit != nil {
 		if infra, err := s.onAdmit(s.oldMu, rec); err != nil {
 			s.refusal, s.infra = err, infra
+			s.releaseCallbacksLocked()
 			return s.refusal
 		}
 	}
 	return nil
 }
 
+// releaseCallbacksLocked drops captured pass callbacks and mutex pointers under s.mu.
+func (s *treeImageSinkV1) releaseCallbacksLocked() {
+	s.onAdmit = nil
+	s.oldMu = nil
+}
+
 // expire deactivates yield calls and returns the latched first refusal and infrastructure flag.
 func (s *treeImageSinkV1) expire() (error, bool) {
 	s.mu.Lock()
 	s.active = false
+	s.releaseCallbacksLocked()
 	refusal, infra := s.refusal, s.infra
 	s.mu.Unlock()
 	return refusal, infra
@@ -621,6 +638,8 @@ func (s *treeImageSinkV1) expire() (error, bool) {
 func (s *treeImageSinkV1) finish() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.active = false
+	s.releaseCallbacksLocked()
 	return s.stream.finish()
 }
 

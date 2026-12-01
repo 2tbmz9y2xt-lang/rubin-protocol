@@ -9,6 +9,8 @@ import (
 	"math"
 	"reflect"
 	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1083,7 +1085,8 @@ func tiAssertAliasedReplay(t *testing.T, auth []byte, fill byte) {
 		}
 		return nil
 	}}
-	tiAssertCommittedA1(t, s, o, path, tiCall(s, o, LaneOperation, 1, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil }), replays, auth, dbID, chainID, genesisHash, orig00, orig01, orig03, true)
+	out := tiCall(s, o, LaneOperation, 1, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
+	tiAssertCommittedA1(t, s, o, path, out, replays, auth, dbID, chainID, genesisHash, orig00, orig01, orig03, true)
 }
 
 func tiAdmissionBufferAliasing(t *testing.T) {
@@ -1290,7 +1293,8 @@ func TestTreeImagePublicationV1(t *testing.T) {
 					return nil
 				}}, nil
 			}}
-			tiAssertCommittedA1(t, s, o, path, tiCall(s, o, LaneOperation, 1, p.imagePlan), replays, v.raw, dbID, chainID, genesisHash, orig00, orig01, orig03, false)
+			out := tiCall(s, o, LaneOperation, 1, p.imagePlan)
+			tiAssertCommittedA1(t, s, o, path, out, replays, v.raw, dbID, chainID, genesisHash, orig00, orig01, orig03, false)
 			if p.calls != 1 {
 				t.Fatalf("calls=%d, want 1", p.calls)
 			}
@@ -1329,7 +1333,8 @@ func TestTreeImagePublicationV1(t *testing.T) {
 			}
 			return yieldErr
 		}}
-		tiAssertCommittedA1(t, s, o, path, tiCall(s, o, LaneOperation, 1, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil }), replays, variants[0].raw, dbID, chainID, genesisHash, orig00, orig01, orig03, true)
+		out := tiCall(s, o, LaneOperation, 1, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
+		tiAssertCommittedA1(t, s, o, path, out, replays, variants[0].raw, dbID, chainID, genesisHash, orig00, orig01, orig03, true)
 	})
 }
 
@@ -1349,7 +1354,8 @@ func TestTreeImageCaptureV1(t *testing.T) {
 			}
 			return tiYieldStream(recs, yield)
 		}}
-		tiAssertCommittedA1(t, s, o, path, tiCall(s, o, LaneOperation, 1, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil }), replays, wantAuth, dbID, chainID, genesisHash, orig00, orig01, orig03, true)
+		out := tiCall(s, o, LaneOperation, 1, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
+		tiAssertCommittedA1(t, s, o, path, out, replays, wantAuth, dbID, chainID, genesisHash, orig00, orig01, orig03, true)
 	})
 
 	t.Run("reused key and literal buffers commit exact yielded bytes", func(t *testing.T) {
@@ -1411,6 +1417,8 @@ func TestTreeImageCaptureV1(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("sink expiry and deactivation clear retained callbacks", tiSinkExpiryClearsRetention)
 }
 
 func TestTreeImageReservationV1(t *testing.T) {
@@ -1695,4 +1703,66 @@ func TestTreeImageReservationV1(t *testing.T) {
 			})
 		}
 	})
+}
+
+func makeRetainingImageSink(dbID [32]byte, latchMode string) (*treeImageSinkV1, func(TreeImageRecordV1) error, *atomic.Bool) {
+	retained := new([1024]byte)
+	collected := &atomic.Bool{}
+	runtime.SetFinalizer(retained, func(*[1024]byte) { collected.Store(true) })
+	oldMu := new(sync.Mutex)
+	admitErr := errors.New("admit failure")
+	sink := &treeImageSinkV1{
+		active: true,
+		oldMu:  oldMu,
+		stream: treeImageStreamLaw{databaseID: dbID, limit: 6},
+		onAdmit: func(*sync.Mutex, TreeImageRecordV1) (bool, error) {
+			if retained[0] == 0xff || latchMode == "onAdmit" {
+				return false, admitErr
+			}
+			return false, nil
+		},
+	}
+	return sink, sink.yield, collected
+}
+
+func tiSinkExpiryClearsRetention(t *testing.T) {
+	dbID := [32]byte{7}
+	rec := TreeImageRecordV1{Kind: 4, Consulted: ConsultedRow{DBI: TreeSchemaV1DBIs()[0], Key: []byte{0}}}
+	for _, mode := range []string{"expire", "record", "onAdmit", "finish"} {
+		t.Run(mode, func(t *testing.T) {
+			sink, keptYield, collected := makeRetainingImageSink(dbID, mode)
+			switch mode {
+			case "record":
+				tiInvalidBatch(t, keptYield(TreeImageRecordV1{Kind: 0}))
+			case "onAdmit":
+				if err := keptYield(rec); err == nil {
+					t.Fatal("expected onAdmit refusal")
+				}
+			case "finish":
+				if err := keptYield(rec); err != nil {
+					t.Fatalf("unexpected yield refusal: %v", err)
+				}
+				_ = sink.finish()
+			}
+			if mode != "expire" && (sink.onAdmit != nil || sink.oldMu != nil) {
+				t.Fatal("deactivation retained sink callback or oldMu")
+			}
+			_, _ = sink.expire()
+			if sink.onAdmit != nil || sink.oldMu != nil {
+				t.Fatal("expire retained sink callback or oldMu")
+			}
+			for range 20 {
+				if collected.Load() {
+					break
+				}
+				runtime.GC()
+				runtime.Gosched()
+			}
+			if !collected.Load() {
+				t.Fatal("kept yield closure retained captured payload after expiry")
+			}
+			treeNativeError(t, keptYield(rec), operationUpdate, EngineInvalidInput, codeEINVAL, "image yield is not active", nil)
+			runtime.KeepAlive(keptYield)
+		})
+	}
 }
