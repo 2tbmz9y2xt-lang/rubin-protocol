@@ -422,8 +422,12 @@ func runSnapshotDrainProbe(store *BlockStore, wantHash [32]byte, next []string) 
 				once.Do(func() { close(entered) })
 			}
 		}()
-		<-entered
-		return nil
+		select {
+		case <-entered:
+			return nil
+		case err := <-errCh:
+			return err
+		}
 	})
 	if err != nil {
 		closeStop()

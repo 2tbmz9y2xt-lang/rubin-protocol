@@ -55,6 +55,13 @@ type blockStoreHistoricalView struct {
 	snap *node.CanonicalSnapshot
 }
 
+func ctxErr(ctx context.Context) error {
+	if ctx == nil {
+		return nil
+	}
+	return ctx.Err()
+}
+
 func (p blockStoreHistoricalViewProvider) WithHistoricalView(ctx context.Context, fn func(HistoricalViewSnapshot) error) (bool, error) {
 	if p.store == nil {
 		return false, errors.New("nil blockstore")
@@ -62,12 +69,13 @@ func (p blockStoreHistoricalViewProvider) WithHistoricalView(ctx context.Context
 	if fn == nil {
 		return false, errors.New("nil historical view callback")
 	}
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
+	if err := ctxErr(ctx); err != nil {
+		return false, err
 	}
 	if err := p.store.WithCanonicalSnapshot(func(snap *node.CanonicalSnapshot) error {
+		if err := ctxErr(ctx); err != nil {
+			return err
+		}
 		return fn(blockStoreHistoricalView{snap: snap})
 	}); err != nil {
 		return false, err

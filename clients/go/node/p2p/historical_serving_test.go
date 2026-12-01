@@ -517,6 +517,7 @@ func TestHistoricalServingEnumeration(t *testing.T) {
 		if _, ok := (blockStoreHistoricalView{}).HeldImageBase(); ok {
 			t.Fatal("default blockstore view should not report held-b")
 		}
+		runPostLockCancelCase(t, h.blockStore)
 	})
 
 	t.Run("zero stop hash skips zero canonical entry", func(t *testing.T) {
@@ -659,6 +660,38 @@ func runHeaderBatchFallbackCase(t *testing.T, view HistoricalViewSnapshot) {
 	got := mustDecodeInvHashes(t, readWrittenFrames(t, &conn.Buffer)[0])
 	if len(got) != 2 || got[0] != syntheticHash(0) || got[1] != syntheticHash(1) {
 		t.Fatalf("HeaderBatchLimit fallback got=%x, want 2 items", got)
+	}
+}
+
+type precheckCancelContext struct {
+	context.Context
+	cancel context.CancelFunc
+	calls  atomic.Int32
+}
+
+func (c *precheckCancelContext) Err() error {
+	if c.calls.Add(1) == 1 {
+		c.cancel()
+		return nil
+	}
+	return c.Context.Err()
+}
+
+func runPostLockCancelCase(t *testing.T, store *node.BlockStore) {
+	t.Helper()
+	baseCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx := &precheckCancelContext{Context: baseCtx, cancel: cancel}
+	var fnCalled atomic.Bool
+	avail, err := (blockStoreHistoricalViewProvider{store: store}).WithHistoricalView(ctx, func(HistoricalViewSnapshot) error {
+		fnCalled.Store(true)
+		return nil
+	})
+	if avail || !errors.Is(err, context.Canceled) || fnCalled.Load() {
+		t.Fatalf("post-lock cancel=(avail=%v err=%v fnCalled=%v), want (false, Canceled, false)", avail, err, fnCalled.Load())
+	}
+	if ctx.calls.Load() < 2 {
+		t.Fatalf("Err call count=%d, want >= 2", ctx.calls.Load())
 	}
 }
 
@@ -882,8 +915,12 @@ func runHistoricalViewDrainProbe(store *node.BlockStore, wantHash [32]byte, next
 				once.Do(func() { close(entered) })
 			}
 		}()
-		<-entered
-		return nil
+		select {
+		case <-entered:
+			return nil
+		case err := <-errCh:
+			return err
+		}
 	})
 	if err != nil {
 		closeStop()
@@ -927,11 +964,166 @@ func probeHistoricalViewHeightOne(snap HistoricalViewSnapshot, wantHash [32]byte
 	return nil
 }
 
+type lockProbeState struct {
+	store         *node.BlockStore
+	stopProbe     chan struct{}
+	stopAfterIter atomic.Int64
+	inCall        atomic.Bool
+	iters         atomic.Int64
+	lastTip       atomic.Uint64
+}
+
+func (p *lockProbeState) run() error {
+	for {
+		select {
+		case <-p.stopProbe:
+			return nil
+		default:
+		}
+		p.inCall.Store(true)
+		var tip uint64
+		err := p.store.WithCanonicalSnapshot(func(s *node.CanonicalSnapshot) error {
+			tip = s.TipHeight()
+			return nil
+		})
+		p.inCall.Store(false)
+		if err != nil {
+			return err
+		}
+		p.lastTip.Store(tip)
+		n := p.iters.Add(1)
+		if stopAt := p.stopAfterIter.Load(); stopAt > 0 && n >= stopAt {
+			return nil
+		}
+	}
+}
+
+func (p *lockProbeState) waitFrozen(writerDone <-chan error, writerConsumed *atomic.Bool) (int64, error) {
+	deadline := time.Now().Add(500 * time.Millisecond)
+	var frozenSince time.Time
+	var frozenIter int64
+	for time.Now().Before(deadline) {
+		select {
+		case wErr := <-writerDone:
+			writerConsumed.Store(true)
+			return 0, errors.Join(errors.New("writer completed before historical view released"), wErr)
+		default:
+		}
+		cur := p.iters.Load()
+		if !p.inCall.Load() || cur != frozenIter {
+			frozenIter, frozenSince = cur, time.Time{}
+			runtime.Gosched()
+			continue
+		}
+		if frozenSince.IsZero() {
+			frozenSince = time.Now()
+		} else if time.Since(frozenSince) >= 5*time.Millisecond {
+			return frozenIter, nil
+		}
+		runtime.Gosched()
+	}
+	return 0, errors.New("probe did not freeze behind queued writer")
+}
+
+func verifyBarrierSnapshot(snap HistoricalViewSnapshot, a1Hash [32]byte) error {
+	if !snap.HasTip() || snap.TipHeight() != 1 {
+		return errors.New("unexpected tip inside barrier snapshot")
+	}
+	if h, found, err := snap.LookupCanonicalLocator(a1Hash); err != nil || !found || h != 1 {
+		return errors.New("unexpected alpha locator height")
+	}
+	if got, ok, err := snap.CanonicalHashAt(1); err != nil || !ok || got != a1Hash {
+		return errors.New("unexpected alpha hash at height 1")
+	}
+	return nil
+}
+
+func (p *lockProbeState) finish(probeDone <-chan error, closeStop func(), firstErr error) (bool, error) {
+	if firstErr != nil {
+		closeStop()
+	}
+	var pErr error
+	select {
+	case pErr = <-probeDone:
+	case <-time.After(500 * time.Millisecond):
+		closeStop()
+		if err := <-probeDone; err != nil && firstErr == nil {
+			firstErr = err
+		}
+		pErr = errors.New("probe did not stop after barrier exit")
+	}
+	if firstErr != nil {
+		return false, firstErr
+	}
+	if pErr != nil {
+		return false, pErr
+	}
+	return p.lastTip.Load() == 3, nil
+}
+
+func runAdapterBarrierAttempt(store *node.BlockStore, a1Hash [32]byte, branchBeta []string) (bool, error) {
+	probe := &lockProbeState{store: store, stopProbe: make(chan struct{})}
+	var stopOnce sync.Once
+	closeStop := func() { stopOnce.Do(func() { close(probe.stopProbe) }) }
+	defer closeStop()
+
+	probeDone := make(chan error, 1)
+	go func() { probeDone <- probe.run() }()
+	for deadline := time.Now().Add(500 * time.Millisecond); probe.iters.Load() < 2; runtime.Gosched() {
+		if time.Now().After(deadline) {
+			return probe.finish(probeDone, closeStop, errors.New("probe did not warm up before barrier"))
+		}
+	}
+
+	writerDone := make(chan error, 1)
+	var writerStarted, writerConsumed atomic.Bool
+	_, viewErr := (blockStoreHistoricalViewProvider{store: store}).WithHistoricalView(context.Background(), func(snap HistoricalViewSnapshot) error {
+		writerStarted.Store(true)
+		go func() { writerDone <- store.RestoreCanonicalIndex(branchBeta) }()
+		frozenIter, err := probe.waitFrozen(writerDone, &writerConsumed)
+		if err != nil {
+			return err
+		}
+		probe.stopAfterIter.Store(frozenIter + 1)
+		if err := verifyBarrierSnapshot(snap, a1Hash); err != nil {
+			return err
+		}
+		if !probe.inCall.Load() || probe.iters.Load() != frozenIter {
+			return errors.New("probe advanced before historical view released")
+		}
+		select {
+		case wErr := <-writerDone:
+			writerConsumed.Store(true)
+			return errors.Join(errors.New("writer completed before historical view released"), wErr)
+		default:
+			return nil
+		}
+	})
+	if viewErr != nil {
+		closeStop()
+	}
+	if writerStarted.Load() && !writerConsumed.Load() {
+		select {
+		case wErr := <-writerDone:
+			if viewErr == nil {
+				viewErr = wErr
+			}
+		case <-time.After(500 * time.Millisecond):
+			if viewErr == nil {
+				viewErr = errors.New("writer barrier timed out")
+			}
+		}
+	}
+	return probe.finish(probeDone, closeStop, viewErr)
+}
+
 func TestHistoricalServingCoherence(t *testing.T) {
 	t.Run("view released before socket write and survives post-view mutation or write failure", func(t *testing.T) {
 		provider := &stubHistoricalProvider{available: true, view: newLinearStubView(4)}
 		writeEntered := make(chan struct{})
 		releaseWrite := make(chan struct{})
+		release := sync.OnceFunc(func() { close(releaseWrite) })
+		t.Cleanup(release)
 		var observedActive, observedReleased bool
 		var once sync.Once
 		conn := &scriptedConn{
@@ -958,7 +1150,7 @@ func TestHistoricalServingCoherence(t *testing.T) {
 		provider.mu.Lock()
 		provider.view = newLinearStubView(1)
 		provider.mu.Unlock()
-		close(releaseWrite)
+		release()
 		if err := <-done; err != nil {
 			t.Fatalf("handleGetBlocks: %v", err)
 		}
@@ -1147,97 +1339,23 @@ func TestHistoricalServingCoherence(t *testing.T) {
 		b2Hex, b2Hash := putTaggedHash(4)
 		b3Hex, b3Hash := putTaggedHash(5)
 		branchAlpha, branchBeta := []string{gHex, a1Hex}, []string{gHex, b1Hex, b2Hex, b3Hex}
-		if err := store.RestoreCanonicalIndex(branchAlpha); err != nil {
-			t.Fatalf("RestoreCanonicalIndex(alpha): %v", err)
-		}
-
-		awaitStep := func(label string, ch <-chan error) {
-			t.Helper()
-			select {
-			case err := <-ch:
-				if err != nil {
-					t.Fatalf("%s: %v", label, err)
-				}
-			case <-time.After(500 * time.Millisecond):
-				t.Fatalf("%s timed out", label)
+		sawBlockedBeta := false
+		for attempt := 0; attempt < 5; attempt++ {
+			if err := store.RestoreCanonicalIndex(branchAlpha); err != nil {
+				t.Fatalf("RestoreCanonicalIndex(alpha attempt %d): %v", attempt, err)
+			}
+			ok, err := runAdapterBarrierAttempt(store, a1Hash, branchBeta)
+			if err != nil {
+				t.Fatalf("WithHistoricalView barrier: %v", err)
+			}
+			if ok {
+				sawBlockedBeta = true
+				break
 			}
 		}
-
-		stopProbe, probeBlocked := make(chan struct{}), make(chan struct{})
-		viewDone, writerDone, probeDone := make(chan error, 1), make(chan error, 1), make(chan error, 1)
-		runLockProbe := func() error {
-			deadline := time.NewTimer(500 * time.Millisecond)
-			defer deadline.Stop()
-			for {
-				select {
-				case <-stopProbe:
-					return nil
-				case <-deadline.C:
-					return errors.New("probe did not observe lock contention")
-				default:
-				}
-				blocked := make(chan error, 1)
-				go func() { blocked <- store.WithCanonicalSnapshot(func(*node.CanonicalSnapshot) error { return nil }) }()
-				waitTimer := time.NewTimer(2 * time.Millisecond)
-				select {
-				case err := <-blocked:
-					waitTimer.Stop()
-					if err != nil {
-						return err
-					}
-					runtime.Gosched()
-				case <-waitTimer.C:
-					close(probeBlocked)
-					select {
-					case err := <-blocked:
-						return err
-					case <-stopProbe:
-						return nil
-					case <-deadline.C:
-						return errors.New("blocked probe timed out waiting for lock release")
-					}
-				case <-stopProbe:
-					waitTimer.Stop()
-					return nil
-				case <-deadline.C:
-					waitTimer.Stop()
-					return errors.New("probe did not observe lock contention")
-				}
-			}
+		if !sawBlockedBeta {
+			t.Fatal("blocked snapshot probe did not observe branchBeta after barrier exit")
 		}
-		go func() {
-			_, err := (blockStoreHistoricalViewProvider{store: store}).WithHistoricalView(context.Background(), func(snap HistoricalViewSnapshot) error {
-				defer close(stopProbe)
-				go func() { writerDone <- store.RestoreCanonicalIndex(branchBeta) }()
-				go func() { probeDone <- runLockProbe() }()
-				select {
-				case <-probeBlocked:
-				case wErr := <-writerDone:
-					return errors.Join(errors.New("writer completed before historical view released"), wErr)
-				case <-time.After(500 * time.Millisecond):
-					return errors.New("probe did not block behind queued writer")
-				}
-				select {
-				case wErr := <-writerDone:
-					return errors.Join(errors.New("writer completed while probe blocked"), wErr)
-				default:
-				}
-				if !snap.HasTip() || snap.TipHeight() != 1 {
-					return errors.New("unexpected tip inside barrier snapshot")
-				}
-				if h, found, err := snap.LookupCanonicalLocator(a1Hash); err != nil || !found || h != 1 {
-					return errors.New("unexpected alpha locator height")
-				}
-				if got, ok, err := snap.CanonicalHashAt(1); err != nil || !ok || got != a1Hash {
-					return errors.New("unexpected alpha hash at height 1")
-				}
-				return nil
-			})
-			viewDone <- err
-		}()
-		awaitStep("WithHistoricalView barrier", viewDone)
-		awaitStep("RestoreCanonicalIndex(beta) barrier", writerDone)
-		awaitStep("WithCanonicalSnapshot barrier probe", probeDone)
 		if err := store.RestoreCanonicalIndex(branchAlpha); err != nil {
 			t.Fatalf("RestoreCanonicalIndex(reset alpha): %v", err)
 		}
@@ -1249,37 +1367,46 @@ func TestHistoricalServingCoherence(t *testing.T) {
 		}
 		svcs := []*Service{svc, svc, svc, svc, svc, svc}
 		_, waitWorkers, sawAlpha, sawBeta, errCh := startCoherenceReaders(svcs, reqRaw, [][32]byte{a1Hash}, [][32]byte{b1Hash, b2Hash, b3Hash})
-		anySeen := func(flags []atomic.Bool) bool {
-			for i := range flags {
-				if flags[i].Load() {
-					return true
+		waitSeen := func(flags []atomic.Bool, label string) {
+			for deadline := time.Now().Add(500 * time.Millisecond); time.Now().Before(deadline); runtime.Gosched() {
+				select {
+				case err := <-errCh:
+					waitWorkers(t)
+					t.Fatal(err)
+				default:
+				}
+				for i := range flags {
+					if flags[i].Load() {
+						return
+					}
 				}
 			}
-			return false
+			waitWorkers(t)
+			t.Fatalf("missing asymmetric branch observation: %s", label)
 		}
-		for i := 0; i < 40; i++ {
+		waitSeen(sawAlpha, "alpha")
+		if err := store.RestoreCanonicalIndex(branchBeta); err != nil {
+			waitWorkers(t)
+			t.Fatal(err)
+		}
+		waitSeen(sawBeta, "beta")
+		for i := 0; i < 30; i++ {
 			select {
 			case err := <-errCh:
 				waitWorkers(t)
 				t.Fatal(err)
 			default:
 			}
-			target := branchBeta
+			target := branchAlpha
 			if i%2 == 1 {
-				target = branchAlpha
+				target = branchBeta
 			}
 			if err := store.RestoreCanonicalIndex(target); err != nil {
 				waitWorkers(t)
 				t.Fatal(err)
 			}
-			if i >= 20 && anySeen(sawAlpha) && anySeen(sawBeta) {
-				break
-			}
 		}
 		waitWorkers(t)
-		if !anySeen(sawAlpha) || !anySeen(sawBeta) {
-			t.Fatalf("missing asymmetric branch observation: sawAlpha=%v sawBeta=%v", anySeen(sawAlpha), anySeen(sawBeta))
-		}
 	})
 
 	t.Run("return boundary drains in-flight view callers before releasing read lock", func(t *testing.T) {
