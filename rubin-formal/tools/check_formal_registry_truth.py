@@ -35,7 +35,7 @@ SHARED_OP_PARITY = {
     "da_set_integrity": "da_set_integrity",
     "weight_accounting": "weight_accounting",
 }
-EXPECTED_COVERAGE_TRUST = (36, 540, 494, 15, 52, 49)
+EXPECTED_COVERAGE_TRUST = (36, 542, 494, 15, 54, 49)
 EXPECTED_UNIVERSAL_TRUST = (22, 449, 10, 39, 37)
 EXPECTED_KERNEL_THEOREM_COMPLEMENT = (488, 445)
 EXPECTED_BRIDGE_TRUST = (12, 164, 161, 9, 20, 20)
