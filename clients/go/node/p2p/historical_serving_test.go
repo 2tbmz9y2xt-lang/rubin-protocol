@@ -794,12 +794,13 @@ func TestHistoricalServingCoherence(t *testing.T) {
 		if err != nil {
 			t.Fatalf("encodeInventoryVectors(getdata): %v", err)
 		}
-		p.conn = &scriptedConn{}
+		gdConn := &scriptedConn{}
+		p.conn = gdConn
 		if err := p.handleGetData(gdBytes); err != nil {
 			t.Fatalf("handleGetData(removed body): %v", err)
 		}
-		if p.conn.(*scriptedConn).Len() != 0 {
-			t.Fatalf("getdata emitted %d bytes for removed body", p.conn.(*scriptedConn).Len())
+		if gdConn.Len() != 0 {
+			t.Fatalf("getdata emitted %d bytes for removed body", gdConn.Len())
 		}
 	})
 
