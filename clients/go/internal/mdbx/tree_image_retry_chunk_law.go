@@ -13,6 +13,19 @@ const (
 	treeImageModeChunk uint8 = 3
 )
 
+// treeImageAdmitPresentInspectV1 validates a pre-decoded authority and borrowed intent carrier
+// against old for Tag 1 retry or Tag 2 chunk (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8 and Section 6.4.1.4).
+func treeImageAdmitPresentInspectV1(tag uint8, old, next TreeAuthorityV1, nextCarrier []byte) bool {
+	switch tag {
+	case 1:
+		return treeImageAdmitRetryEnvelopeV1(old, next, nextCarrier)
+	case 2:
+		return treeImageAdmitChunkEnvelopeV1(old, next, nextCarrier)
+	default:
+		return false
+	}
+}
+
 // treeImageAdmitPresentRawV1 validates raw without heap allocation against old for Tag 1 retry or Tag 2 chunk
 // (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8 and Section 6.4.1.4).
 func treeImageAdmitPresentRawV1(tag uint8, old TreeAuthorityV1, raw []byte) bool {
@@ -35,10 +48,7 @@ func treeImageAdmitPresentRawV1(tag uint8, old TreeAuthorityV1, raw []byte) bool
 	if !r.ok {
 		return false
 	}
-	if tag == 1 {
-		return treeImageAdmitRetryEnvelopeV1(old, next, carrier)
-	}
-	return treeImageAdmitChunkEnvelopeV1(old, next, carrier)
+	return treeImageAdmitPresentInspectV1(tag, old, next, carrier)
 }
 
 // treeImageAdmitRetryEnvelopeV1 checks Tag 1 retry transition from NONE/RECOVERY_REQUIRED with SourceIntent

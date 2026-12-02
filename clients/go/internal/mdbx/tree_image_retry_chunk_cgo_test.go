@@ -16,6 +16,9 @@ func tircAssertEngineErr(t *testing.T, err error, class EngineClass, code int) {
 	if !errors.As(err, &ee) || ee.Class != class || ee.Operation != string(operationUpdate) || ee.Code != code {
 		t.Fatalf("err = %T(%v), want EngineError(%s,%s,%d)", err, err, class, operationUpdate, code)
 	}
+	if (code == codeKeyExist || code == codeNotFound) && ee.Diagnostic != nativeDiagnostic(code) {
+		t.Fatalf("diagnostic = %q, want %q", ee.Diagnostic, nativeDiagnostic(code))
+	}
 }
 
 func tircSeedRetryStore(t *testing.T, old TreeAuthorityV1) (*Store, string, *OperationReservationOwner) {
@@ -184,10 +187,14 @@ func TestTreeImageRetryChunkRefusalsAndRetryV1(t *testing.T) {
 		}
 	}
 
-	// Exact-ceiling funding with 2*len(OLD_0x02) > imageRangeWindowBytesV1 > len(NEW_0x02).
+	// Incomplete stream refusal precedes K02 capacity refusal when hold fits fixedBytes + records but not 2*len(OLD_0x02).
 	fixed, _ := imageFixedBytesV1(uint64(len(chunk2Auth)))
 	need := fixed + 2*uint64(len(chunk1Auth))
 	holdTooBig := LaneMaxBytes - (need - 1)
+	out = tircRunPub(s, o, holdTooBig, 2, chunk2Auth, 2, nil)
+	tiInvalidBatch(t, out.r.err)
+
+	// Exact-ceiling funding with 2*len(OLD_0x02) > imageRangeWindowBytesV1 > len(NEW_0x02).
 	out = tircRunPub(s, o, holdTooBig, 2, chunk2Auth, 2, []treeImageRecordLaw{tircCounterRec(5, 6, true, one16)})
 	if !errors.Is(out.r.err, errOperationReservationCapacity) {
 		t.Fatalf("capacity refusal = %v, want errOperationReservationCapacity", out.r.err)
@@ -257,16 +264,7 @@ func TestTreeImageRetryChunkHostileV1(t *testing.T) {
 	}()
 	wg.Wait()
 
-	// Post-grow mutation of caller Authority slice is caught by post-clone re-validation.
-	mutAuth := bytes.Clone(retryAuth)
-	testHookBeforeRetryChunkClone = func() {
-		mutAuth[len(mutAuth)-1] ^= 0xff
-	}
-	mutOut := tircRunPub(s, o, 0, 1, mutAuth, 1, []treeImageRecordLaw{tircCounterRec(5, 6, false, zero16)})
-	testHookBeforeRetryChunkClone = nil
-	tiInvalidBatch(t, mutOut.r.err)
-
-	// Store remains OPEN and accepts a valid retry after hostile Goexit and post-grow mutation.
+	// Store remains OPEN and accepts a valid retry after hostile Goexit.
 	out = tircRunPub(s, o, 0, 1, retryAuth, 1, []treeImageRecordLaw{tircCounterRec(5, 6, false, zero16)})
 	if out.r.err != nil || out.r.truth != CommitTruthNew {
 		t.Fatalf("retry after Goexit = (%d,%v)", out.r.truth, out.r.err)

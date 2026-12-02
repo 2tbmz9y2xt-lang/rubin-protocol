@@ -2,7 +2,56 @@
 
 package mdbx
 
-import "testing"
+import (
+	"bytes"
+	"testing"
+)
+
+func TestTreeImageRetryChunkFixturePostCloneRevalidateV1(t *testing.T) {
+	oldRetry := tircRetryOld(5)
+	nextRetry := tircRetryNext(oldRetry)
+	retryAuth := tircEncode(t, nextRetry)
+	badNext := nextRetry
+	badNext.Authority.NextGenerationID = 8
+	badEnv := tircEncode(t, badNext)
+	zero16 := make([]byte, 16)
+
+	for _, tc := range []struct {
+		name   string
+		mutate func([]byte)
+	}{
+		{"decode_error", func(b []byte) { b[0] ^= 0xff }},
+		{"envelope_error", func(b []byte) { copy(b, badEnv) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, o := tircSeedRetryStore(t, oldRetry)
+			buf := bytes.Clone(retryAuth)
+			postPlan, mutated := false, false
+			var out tiOutcome
+			_, obsErr := FixturePairReadObservation(s, func(site uint32) {
+				if site == 1 && postPlan && !mutated {
+					mutated = true
+					tc.mutate(buf)
+				}
+			}, func() {
+				out = tiCall(s, o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) {
+					postPlan = true
+					return TreeImagePublicationV1{Tag: 1, Authority: buf, RecordLimit: 1, Replay: func(_ *Reader, yield func(TreeImageRecordV1) error) error {
+						return yield(tiLawToCgoRecord(tircCounterRec(5, 6, false, zero16)))
+					}}, nil
+				})
+			})
+			mustEnvironment(t, obsErr)
+			if !mutated {
+				t.Fatal("observation hook did not fire")
+			}
+			tiInvalidBatch(t, out.r.err)
+			if retryOut := tircRunPub(s, o, 0, 1, retryAuth, 1, []treeImageRecordLaw{tircCounterRec(5, 6, false, zero16)}); retryOut.r.err != nil {
+				t.Fatalf("same-store retry after post-clone refusal: %v", retryOut.r.err)
+			}
+		})
+	}
+}
 
 func TestTreeImageRetryChunkFixtureTruthV1(t *testing.T) {
 	oldRetry := tircRetryOld(5)

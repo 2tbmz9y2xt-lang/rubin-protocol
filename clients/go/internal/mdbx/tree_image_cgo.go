@@ -127,7 +127,7 @@ func (e *treePublicEntryV1) publicationV1(lane bool, saved error, planner func(*
 // and Tag 1 first-install, Tag 1 retry, or Tag 2 chunk dispatch before reservation growth, Authority copy, or Replay.
 func (e *treePublicEntryV1) publicationDispatchV1(lane bool, saved error, publication *TreeImagePublicationV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
 	s := e.store
-	authority, ok := publicationDescriptorV1(lane, publication)
+	authority, intentCarrier, ok := publicationDescriptorV1(lane, publication)
 	if !ok {
 		publication.Authority = nil
 		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, updateInvalidBatch(), false)
@@ -148,20 +148,26 @@ func (e *treePublicEntryV1) publicationDispatchV1(lane bool, saved error, public
 		}
 		return e.runFirstInstallV1(publication)
 	}
-	return e.dispatchPresentImageV1(oldAuth, publication)
+	return e.dispatchPresentImageV1(oldAuth, authority, intentCarrier, publication)
 }
 
 // publicationDescriptorV1 checks Tag 1..4, non-nil Replay, positive RecordLimit, lane ceiling,
 // and borrowed Authority inspection without allocating or reading Store or account state.
-func publicationDescriptorV1(lane bool, publication *TreeImagePublicationV1) (TreeAuthorityV1, bool) {
+func publicationDescriptorV1(lane bool, publication *TreeImagePublicationV1) (TreeAuthorityV1, []byte, bool) {
 	if publication.Tag < 1 || publication.Tag > 4 || publication.Replay == nil || publication.RecordLimit == 0 || !lane {
-		return TreeAuthorityV1{}, false
+		return TreeAuthorityV1{}, nil, false
 	}
-	return decodeInspectAuthorityV1(publication.Authority)
+	return decodeInspectAuthorityCarrierV1(publication.Authority)
 }
 
 // decodeInspectAuthorityV1 borrows raw to validate and project envelope fields without copying payloads.
 func decodeInspectAuthorityV1(raw []byte) (TreeAuthorityV1, bool) {
+	authority, _, ok := decodeInspectAuthorityCarrierV1(raw)
+	return authority, ok
+}
+
+// decodeInspectAuthorityCarrierV1 borrows raw to validate and project envelope fields plus the borrowed SourceIntent carrier without copying payloads.
+func decodeInspectAuthorityCarrierV1(raw []byte) (TreeAuthorityV1, []byte, bool) {
 	var control authorityDecodeControl
 	control.ordinary.Cursor = &control.cursor
 	control.ordinary.CapturedSelectedSide = &control.selected
@@ -170,7 +176,12 @@ func decodeInspectAuthorityV1(raw []byte) (TreeAuthorityV1, bool) {
 	control.failure.FailedBlockHash = &control.hash
 	var inspection authorityInspection
 	authority, err := decodeTreeAuthorityV1(raw, &control, &inspection)
-	return authority, err == nil
+	if err != nil {
+		return TreeAuthorityV1{}, nil, false
+	}
+	r := authorityReader{b: raw, ok: true, tree: true}
+	_, _, carrier := decodeTreeEnvelope(&r)
+	return authority, carrier, r.ok
 }
 
 // imageFixedBytesV1 returns authorityBytes + 4096 + 1184 fixed hold bytes, or capacity failure on uint64 wrap.
