@@ -347,10 +347,7 @@ func (req *bodyRequester) captureBodyRoundLocked(s *Service, ctx context.Context
 		}
 		sources[src.id] = p.bodySession
 	}
-	return &BodyRound{
-		service: s, ctx: ctx, limits: limits, sources: sources, admissionTime: now, roundDeadline: roundDeadline,
-		bodyRoundUsage: &bodyRoundUsage{perPeer: make(map[*bodySession]*bodyUnitVector), attempted: make(map[bodyAttemptKey]struct{}), hashes: make(map[[32]byte]struct{})},
-	}
+	return &BodyRound{service: s, ctx: ctx, limits: limits, sources: sources, admissionTime: now, roundDeadline: roundDeadline, bodyRoundUsage: &bodyRoundUsage{perPeer: make(map[*bodySession]*bodyUnitVector), attempted: make(map[bodyAttemptKey]struct{}), hashes: make(map[[32]byte]struct{})}}
 }
 
 // RequestBlock admits and sends one 33-byte block-only getdata frame under a Service lease, refusing a closed
@@ -369,10 +366,7 @@ func (r *BodyRound) RequestBlock(ctx context.Context, sourceID string, target Bo
 // charges LocatorDiscoveries=1 and PendingNetworkBytes=34+32*n, encodes unlocked, keeps discovery active after
 // write until RetireDiscovery or retirement, and closes that connection on write failure (RUBIN_L1_P2P_AUX.md Sections 2.1, 6.1-6.6).
 func (r *BodyRound) RequestDiscovery(ctx context.Context, sourceID string, req GetBlocksPayload) error {
-	return r.request(ctx, sourceID, bodyRequestSpec{
-		discovery: true, locatorCount: len(req.LocatorHashes),
-		wireBytes: bodyGetBlocksBaseBytes + bodyLocatorHashBytes*uint64(len(req.LocatorHashes)),
-	}, &req)
+	return r.request(ctx, sourceID, bodyRequestSpec{discovery: true, locatorCount: len(req.LocatorHashes), wireBytes: bodyGetBlocksBaseBytes + bodyLocatorHashBytes*uint64(len(req.LocatorHashes))}, &req)
 }
 
 type bodyRequestSpec struct {
@@ -444,14 +438,14 @@ func (r *BodyRound) checkAdmitLocked(ctx context.Context, ctxDone, roundDone <-c
 	if !r.service.workAuthorized() {
 		return nil, time.Time{}, bodyEndReason{err: errServiceClosed}
 	}
-	if hasMonotonicReading(now) != hasMonotonicReading(r.admissionTime) {
-		return nil, time.Time{}, bodyEndReason{err: errBodyPolicy}
-	}
 	if bodyChanClosed(ctxDone) {
 		return nil, time.Time{}, bodyEndReason{ctx: ctx}
 	}
 	if bodyChanClosed(roundDone) {
 		return nil, time.Time{}, bodyEndReason{ctx: r.ctx}
+	}
+	if hasMonotonicReading(now) != hasMonotonicReading(r.admissionTime) {
+		return nil, time.Time{}, bodyEndReason{err: errBodyPolicy}
 	}
 	return session, now, bodyEndReason{}
 }
