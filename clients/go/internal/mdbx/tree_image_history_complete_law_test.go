@@ -296,6 +296,11 @@ func TestTreeImageHistoryCompleteLawStream(t *testing.T) {
 		t.Fatalf("encode bad evidence: %v", err)
 	}
 	badEvOrigin[3].rows[0].literal = evBadRaw
+	shortMetaPair := thcTag4Records(t, dbID, 0x22, true)
+	shortMetaPair[1].rows[0].key = []byte{0x00}
+	shortMetaPair[1].rows[0].literal = TreeSchemaVersionValue()
+	shortMetaPair[1].rows[1].key = []byte{0x00}
+	shortMetaPair[1].rows[1].literal = TreeSchemaVersionValue()
 
 	cases := []struct {
 		name    string
@@ -319,6 +324,7 @@ func TestTreeImageHistoryCompleteLawStream(t *testing.T) {
 		{"tag 4 unequal counter literals", 4, oldArchive, 8, badCounterDiff, 1, errTreeImageInvalid},
 		{"tag 4 mismatched binding digest", 4, oldArchive, 8, badBindDigest, 2, errTreeImageInvalid},
 		{"tag 4 mismatched evidence origin", 4, oldArchive, 8, badEvOrigin, 3, errTreeImageInvalid},
+		{"tag 4 short 1-byte meta pair", 4, oldArchive, 8, shortMetaPair, 1, errTreeImageInvalid},
 		{"tag 3 missing body", 3, oldArchive, 8, thcTag3Records(0x11, 4, false)[:3], -1, errTreeImageInvalid},
 		{"tag 4 missing evidence", 4, oldArchive, 8, thcTag4Records(t, dbID, 0x22, true)[:3], -1, errTreeImageInvalid},
 	}

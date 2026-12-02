@@ -223,7 +223,10 @@ func (s *treeImageHCStreamLaw) classifyKind1(rec treeImageRecordLaw) (uint8, []b
 
 // classifyTag4Pair matches either 0x10 target counters (no-rewrite) or 0x11 root bindings (absent).
 func (s *treeImageHCStreamLaw) classifyTag4Pair(cur, lag treeImageRowLaw) error {
-	if !all(len(cur.key) == 9, len(lag.key) == 9, cur.key[0] == lag.key[0],
+	if len(cur.key) != 9 || len(lag.key) != 9 {
+		return errTreeImageInvalid
+	}
+	if !all(cur.key[0] == lag.key[0],
 		binary.BigEndian.Uint64(cur.key[1:]) == s.targetCur, binary.BigEndian.Uint64(lag.key[1:]) == s.targetLag) {
 		return errTreeImageInvalid
 	}
