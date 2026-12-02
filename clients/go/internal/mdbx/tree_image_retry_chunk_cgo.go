@@ -61,7 +61,8 @@ func (e *treePublicEntryV1) runRetryChunkPreflightV1(mode uint8, targetCur, targ
 	onAdmit := func(mu *sync.Mutex, rec TreeImageRecordV1) (bool, error) {
 		return e.fundRetryChunkRecordV1(mu, budget, rec)
 	}
-	unwind, primary, infra := runRetryChunkReplayPassV1(mode, targetCur, targetLag, publication, newReader, onAdmit, func(p error, goInfra bool) {
+	stream := &treeImageRetryChunkStreamLaw{mode: mode, targetCur: targetCur, targetLag: targetLag, limit: publication.RecordLimit}
+	unwind, primary, infra := runImageStreamPassV1(stream, publication, newReader, onAdmit, func(p error, goInfra bool) {
 		_ = s.abortReadLocked(e.old, p, goInfra)
 	})
 	if unwind.kind != 0 || primary != nil {
@@ -216,7 +217,8 @@ func (st *treeRetryChunkStateV1) runV1(e *treePublicEntryV1, newReader func() *R
 
 // runPassV1 runs one Replay pass in treeSectionV1, aborts on unwind or failure, and returns whether it passed.
 func (st *treeRetryChunkStateV1) runPassV1(newReader func() *Reader, onAdmit func(*sync.Mutex, TreeImageRecordV1) (bool, error), tail func() error) bool {
-	unwind, err, _ := runRetryChunkReplayPassV1(st.mode, st.targetCur, st.targetLag, st.publication, newReader, onAdmit, func(p error, _ bool) {
+	stream := &treeImageRetryChunkStreamLaw{mode: st.mode, targetCur: st.targetCur, targetLag: st.targetLag, limit: st.publication.RecordLimit}
+	unwind, err, _ := runImageStreamPassV1(stream, st.publication, newReader, onAdmit, func(p error, _ bool) {
 		st.recorded = p
 	})
 	if unwind.kind == 0 && err == nil {
@@ -331,7 +333,8 @@ func (st *treeRetryChunkStateV1) runP5TruthV1(newReader func() *Reader, ops tree
 		oldOK, newOK, err = evalRetryChunkRecordP5V1(rec, guarded, oldOK, newOK)
 		return err != nil, err
 	}
-	unwind, primary, _ := runRetryChunkReplayPassV1(st.mode, st.targetCur, st.targetLag, st.publication, newReader, onAdmit, func(p error, _ bool) {
+	stream := &treeImageRetryChunkStreamLaw{mode: st.mode, targetCur: st.targetCur, targetLag: st.targetLag, limit: st.publication.RecordLimit}
+	unwind, primary, _ := runImageStreamPassV1(stream, st.publication, newReader, onAdmit, func(p error, _ bool) {
 		st.commitBox.recorded = p
 	})
 	if unwind.kind != 0 || primary != nil {
@@ -529,7 +532,7 @@ func (m *treeImageRangeMergeV1) drainCursorV1(c *treeImageRangeCursorV1, limitKe
 		if all(!okOld, !okCur) {
 			return true, nil
 		}
-		if !all(okOld == okCur, bytes.Equal(kOld, kCur)) {
+		if !all(okOld == okCur, bytes.Equal(kOld, kCur), len(kOld) < len(c.seek)) {
 			return false, nil
 		}
 		eq, err := ops.oldEqual(dbi, kOld)
@@ -550,17 +553,4 @@ func nextBeforeLimitV1(c *treeImageRangeCursorV1, limitKey []byte, next func(uin
 		return false, nil, nil
 	}
 	return true, k, nil
-}
-
-// runRetryChunkReplayPassV1 runs one Replay pass with fresh expiring Reader and retry/chunk sink guards.
-func runRetryChunkReplayPassV1(
-	mode uint8,
-	targetCur, targetLag uint64,
-	publication *TreeImagePublicationV1,
-	newReader func() *Reader,
-	onAdmit func(*sync.Mutex, TreeImageRecordV1) (bool, error),
-	onGoexit func(error, bool),
-) (treeUnwindV1, error, bool) {
-	stream := &treeImageRetryChunkStreamLaw{mode: mode, targetCur: targetCur, targetLag: targetLag, limit: publication.RecordLimit}
-	return runImageStreamPassV1(stream, publication, newReader, onAdmit, onGoexit)
 }

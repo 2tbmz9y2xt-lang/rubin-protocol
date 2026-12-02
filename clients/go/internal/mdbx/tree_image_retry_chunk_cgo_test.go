@@ -290,6 +290,23 @@ func TestTreeImageRetryChunkHostileV1(t *testing.T) {
 	}()
 	wg.Wait()
 
+	// Oversized 47-byte native key in drainCursorV1 returns mismatch immediately without looping.
+	merge := newImageRangeMergeV1(5, 6)
+	oversized := make([]byte, 47)
+	calls := 0
+	nextOversized := func(uint8, []byte, []byte) ([]byte, bool, error) {
+		calls++
+		return oversized, true, nil
+	}
+	ok, err := merge.drainCursorV1(&merge.cursors[0][0], nil, treeImageReadOpsV1{
+		oldNextKey: nextOversized,
+		nextKey:    nextOversized,
+		oldEqual:   func(DBI, []byte) (bool, error) { return true, nil },
+	})
+	if err != nil || ok || calls != 2 {
+		t.Fatalf("oversized drainCursorV1 = (%v,%v,calls=%d), want (false,nil,2)", ok, err, calls)
+	}
+
 	// Store remains OPEN and accepts a valid retry after hostile Goexit.
 	out = tircRunPub(s, o, 0, 1, retryAuth, 1, []treeImageRecordLaw{tircCounterRec(5, 6, false, zero16)})
 	if out.r.err != nil || out.r.truth != CommitTruthNew {
