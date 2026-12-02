@@ -411,7 +411,9 @@ func treeCallbackV1[T any](e *treePublicEntryV1, callback func(*Reader) (T, erro
 	return result, treeUnwindV1{}, nil
 }
 
-func (e *treePublicEntryV1) executeV1(account *OperationAccount, callback func(*Reader) (TreeOperationV1, error)) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
+// withAccountHoldV1 enters account.withHold once, binds e.hold (and e.reader.entry when bindEntry is
+// true), and runs callback with the saved input refusal when account closed before hold entry.
+func (e *treePublicEntryV1) withAccountHoldV1(account *OperationAccount, bindEntry bool, run func(error) (CommitTruth, UpdateStage, int, treeUnwindV1, error)) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
 	truth, stage, index := CommitTruthOld, UpdateStagePrewrite, -1
 	var unwind treeUnwindV1
 	started := false
@@ -419,18 +421,27 @@ func (e *treePublicEntryV1) executeV1(account *OperationAccount, callback func(*
 		started = true
 		e.reader.getMu.Lock()
 		e.hold = hold
-		e.reader.entry = e
+		if bindEntry {
+			e.reader.entry = e
+		}
 		e.reader.getMu.Unlock()
-		var err error
-		truth, stage, index, unwind, err = e.admittedV1(account, callback, nil)
-		return err
+		var innerErr error
+		truth, stage, index, unwind, innerErr = run(nil)
+		return innerErr
 	})
 	if !started {
 		// Closing between the public precheck and hold entry never suppresses
 		// the original callback, its unwind or ordinary admission priority.
-		return e.admittedV1(account, callback, err)
+		return run(err)
 	}
 	return truth, stage, index, unwind, err
+}
+
+// executeV1 runs one UpdateTreeV1 operation under an OperationAccount hold bound to Reader.
+func (e *treePublicEntryV1) executeV1(account *OperationAccount, callback func(*Reader) (TreeOperationV1, error)) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
+	return e.withAccountHoldV1(account, true, func(saved error) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
+		return e.admittedV1(account, callback, saved)
+	})
 }
 
 // admittedV1 admits before cloning the Pair and rebinding ENTRY through native completion.
