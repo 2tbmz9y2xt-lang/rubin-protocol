@@ -6,10 +6,14 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 )
 
 // tiOutcome is how one UpdateImageV1 call ended: returned with r, or unwound with the
@@ -30,6 +34,8 @@ type tiOutcome struct {
 	reuse             error
 	reuseLive         uint64
 	wantZero          bool
+	wantCharged       bool
+	baseLive          uint64
 	hold              uint64
 	inside            []uint64
 	allocated         uint64
@@ -149,6 +155,13 @@ func tiReturned(t *testing.T, out tiOutcome) error {
 	return tiReturnedAt(t, out, 1)
 }
 
+// tiReturnedCharged is tiReturned for calls that charged fixed hold bytes before returning.
+func tiReturnedCharged(t *testing.T, out tiOutcome) error {
+	t.Helper()
+	out.wantCharged = true
+	return tiReturnedAt(t, out, 1)
+}
+
 // tiReturnedAt is tiReturned for (truth, 1, -1).
 func tiReturnedAt(t *testing.T, out tiOutcome, truth CommitTruth) error {
 	t.Helper()
@@ -171,20 +184,27 @@ func tiAccountKept(t *testing.T, out tiOutcome) {
 		t.Fatalf("account before the call %+v, want caller hold %d", out.before, out.hold)
 	}
 	for _, live := range out.inside {
-		if live != out.hold {
-			t.Fatalf("live sum inside the planner %d, want %d", live, out.hold)
+		if live != out.baseLive+out.hold {
+			t.Fatalf("live sum inside the planner %d, want %d", live, out.baseLive+out.hold)
 		}
 	}
-	if out.live != out.hold || out.after != out.before {
-		t.Fatalf("live sum %d, want %d; account before %+v after %+v", out.live, out.hold, out.before, out.after)
+	expected := out.before
+	if out.wantCharged {
+		if !out.after.everPositive {
+			t.Fatalf("charged account after %+v did not record a positive charge", out.after)
+		}
+		expected.everPositive = true
+	}
+	if out.live != out.baseLive+out.hold || out.after != expected {
+		t.Fatalf("live sum %d, want %d; account before %+v after %+v", out.live, out.baseLive+out.hold, out.before, out.after)
 	}
 	if out.wantZero {
-		if out.account != (OperationAccount{}) || any(out.reuse) != any(errOperationReservationInput) || out.reuseLive != 0 {
+		if out.account != (OperationAccount{}) || any(out.reuse) != any(errOperationReservationInput) || out.reuseLive != out.baseLive {
 			t.Fatalf("zeroed account %+v reuse returned %v with live sum %d", out.account, out.reuse, out.reuseLive)
 		}
 		return
 	}
-	if out.account != out.original || out.reuse != nil || out.reuseLive != out.hold+1 {
+	if out.account != out.original || out.reuse != nil || out.reuseLive != out.baseLive+out.hold+1 {
 		t.Fatalf("account %+v, want %+v; reuse returned %v with live sum %d", out.account, out.original, out.reuse, out.reuseLive)
 	}
 }
@@ -246,6 +266,11 @@ func tiOpenNext(t *testing.T, s *Store, o *OperationReservationOwner, kind Opera
 	if viewed != nil {
 		viewed()
 	}
+	tiCheckTreeCallbackError(t, s, o)
+}
+
+func tiCheckTreeCallbackError(t *testing.T, s *Store, o *OperationReservationOwner) {
+	t.Helper()
 	app, treeCalls := errors.New("tree callback error"), 0
 	var r tsResult
 	mustEnvironment(t, o.WithOperation(LaneOperation, func(a *OperationAccount) error {
@@ -254,7 +279,7 @@ func tiOpenNext(t *testing.T, s *Store, o *OperationReservationOwner, kind Opera
 	}))
 	r.tuple(t, 1, 1, -1)
 	if any(r.err) != any(app) || treeCalls != 1 {
-		t.Fatalf("UpdateTreeV1 on the OPEN Store returned %v with %d callback calls", r.err, treeCalls)
+		t.Fatalf("UpdateTreeV1 returned %v with %d calls", r.err, treeCalls)
 	}
 }
 
@@ -421,6 +446,27 @@ func TestTreeImageAdmissionV1(t *testing.T) {
 	t.Run("record limit and first refusal precedence", tiAdmissionRecordLimit)
 	t.Run("reused mutable record buffers", tiAdmissionBufferAliasing)
 	t.Run("concurrent reader failure recording", tiAdmissionConcurrentReaderFailure)
+	t.Run("planner ENTRY inventory refuses without entry binding", func(t *testing.T) {
+		s, path, _ := treeNativeStore(t)
+		o := reservationOwner(t, MinReservationLimit)
+		auth := tiFirstInstallAuthority(t, nil)
+		var invErr error
+		var liveInPlanner uint64
+		out := tiCallAccount(s, o, TreeOperation, 0, func(a *OperationAccount) func(*Reader) (TreeImagePublicationV1, error) {
+			return func(r *Reader) (TreeImagePublicationV1, error) {
+				_, _, invErr = r.PrepareEntryInventoryV1(a, tsPair(1).Pair)
+				liveInPlanner = reservationLive(o)
+				return TreeImagePublicationV1{Tag: 1, Authority: auth, RecordLimit: 6, Replay: func(*Reader, func(TreeImageRecordV1) error) error { return nil }}, nil
+			}
+		})
+		tiInvalidBatch(t, tiReturned(t, out))
+		treeNativeError(t, invErr, operationUpdate, EngineInvalidInput, codeEINVAL, "invalid ENTRY inventory", nil)
+		if liveInPlanner != 0 {
+			t.Fatalf("ENTRY inventory charged live=%d", liveInPlanner)
+		}
+		tiRequireOpen(t, s)
+		retryFirstInstall(t, s, path)
+	})
 }
 
 func tiAdmissionRead(t *testing.T, present bool) {
@@ -661,22 +707,128 @@ func tiCgoStream(t *testing.T, dbID, chainID, genesisHash [32]byte) []TreeImageR
 	return out
 }
 
-func tiCheckRepeatViewAndTree(t *testing.T, s *Store, o *OperationReservationOwner) {
+func tiCheckViewAndTree(t *testing.T, s *Store, o *OperationReservationOwner, want02 []byte, wantPresent bool) {
 	t.Helper()
 	tiRequireOpen(t, s)
-	if _, present := tiMeta02(t, s); present {
-		t.Fatal("meta key 0x02 became present")
+	got02, present := tiMeta02(t, s)
+	if present != wantPresent || (wantPresent && !bytes.Equal(got02, want02)) {
+		t.Fatalf("meta key 0x02 present %v (want %v) match %v", present, wantPresent, bytes.Equal(got02, want02))
 	}
-	app, treeCalls := errors.New("tree callback error"), 0
-	var r tsResult
-	mustEnvironment(t, o.WithOperation(LaneOperation, func(a *OperationAccount) error {
-		r = tsInvoke(s, a, func(*Reader) (TreeOperationV1, error) { treeCalls++; return TreeOperationV1{}, app })
+	tiCheckTreeCallbackError(t, s, o)
+}
+
+func tiCheckRepeatViewAndTree(t *testing.T, s *Store, o *OperationReservationOwner) {
+	t.Helper()
+	tiCheckViewAndTree(t, s, o, nil, false)
+}
+
+func tiReadBaseMeta(t *testing.T, s *Store) (val00, val01, val03 []byte) {
+	t.Helper()
+	meta := TreeSchemaV1DBIs()[0]
+	var vals [3][]byte
+	mustEnvironment(t, s.View(func(r *Reader) error {
+		for i, k := range [3]byte{0, 1, 3} {
+			v, _, err := r.Get(meta, []byte{k})
+			if err != nil {
+				return err
+			}
+			vals[i] = bytes.Clone(v)
+		}
 		return nil
 	}))
-	r.tuple(t, 1, 1, -1)
-	if any(r.err) != any(app) || treeCalls != 1 {
-		t.Fatalf("UpdateTreeV1 returned %v with %d calls", r.err, treeCalls)
+	return vals[0], vals[1], vals[2]
+}
+
+func tiCountRankRows(t *testing.T, r *Reader, rank uint8) int {
+	t.Helper()
+	count := 0
+	var seek []byte
+	for {
+		key, _, ok, err := treeReadNextV1(r.txn, r.dbis[rank], seek)
+		mustEnvironment(t, err)
+		if !ok {
+			return count
+		}
+		count++
+		seek = append(bytes.Clone(key), 0)
 	}
+}
+
+func tiVerifyBaseMetaAndEmptyRanks(t *testing.T, r *Reader, orig00, orig01, orig03 []byte, wantMetaRows int, dbID [32]byte) {
+	t.Helper()
+	meta := TreeSchemaV1DBIs()[0]
+	for _, pair := range [3]struct {
+		k byte
+		w []byte
+	}{{0, orig00}, {1, orig01}, {3, orig03}} {
+		if got, present, err := r.Get(meta, []byte{pair.k}); err != nil || !present || !bytes.Equal(got, pair.w) {
+			t.Fatalf("meta key %x = (%x, %v, %v), want %x", pair.k, got, present, err, pair.w)
+		}
+	}
+	if orig03 != nil && !bytes.Equal(orig03, dbID[:]) {
+		t.Fatalf("stored identity %x differs from %x", orig03, dbID)
+	}
+	if got := tiCountRankRows(t, r, 0); got != wantMetaRows {
+		t.Fatalf("meta row count %d, want %d", got, wantMetaRows)
+	}
+	for rank := uint8(1); rank <= 8; rank++ {
+		if got := tiCountRankRows(t, r, rank); got != 0 {
+			t.Fatalf("rank %d row count %d, want 0", rank, got)
+		}
+	}
+}
+
+func tiVerifyReopenEmpty(t *testing.T, path string, dbID [32]byte, orig00, orig01, orig03 []byte) {
+	t.Helper()
+	reopened, err := OpenTreeV1(path, environmentConfig(), dbID)
+	mustEnvironment(t, err)
+	t.Cleanup(func() { _ = reopened.Close() })
+	mustEnvironment(t, reopened.View(func(r *Reader) error {
+		if _, present, err := r.Get(TreeSchemaV1DBIs()[0], []byte{2}); err != nil || present {
+			t.Fatalf("empty reopen meta key 0x02 present=%v err=%v", present, err)
+		}
+		tiVerifyBaseMetaAndEmptyRanks(t, r, orig00, orig01, orig03, 3, dbID)
+		return nil
+	}))
+}
+
+func tiVerifyReopenFirstInstall(t *testing.T, path string, wantAuth []byte, dbID, chainID, genesisHash [32]byte, orig00, orig01, orig03 []byte) {
+	t.Helper()
+	wantAuthDecoded, err := DecodeTreeAuthorityV1(wantAuth)
+	mustEnvironment(t, err)
+	recs := tiCgoStream(t, dbID, chainID, genesisHash)
+	reopened, err := OpenTreeV1(path, environmentConfig(), dbID)
+	mustEnvironment(t, err)
+	t.Cleanup(func() { _ = reopened.Close() })
+	meta := TreeSchemaV1DBIs()[0]
+	mustEnvironment(t, reopened.View(func(r *Reader) error {
+		gotAuth, present, err := r.ReadTreeAuthorityV1()
+		if err != nil || !present || !reflect.DeepEqual(gotAuth, wantAuthDecoded) {
+			t.Fatalf("reopened ReadTreeAuthorityV1 = (%+v, %v, %v), want %+v", gotAuth, present, err, wantAuthDecoded)
+		}
+		got02, present02, err := r.Get(meta, []byte{2})
+		if err != nil || !present02 || !bytes.Equal(got02, wantAuth) {
+			t.Fatalf("reopened key 0x02 match=%v present=%v err=%v", bytes.Equal(got02, wantAuth), present02, err)
+		}
+		zero16 := make([]byte, 16)
+		for g := uint64(1); g <= 4; g++ {
+			if gotCounter, ok, err := r.Get(meta, tiMetaKey9(0x10, g)); err != nil || !ok || !bytes.Equal(gotCounter, zero16) {
+				t.Fatalf("counter gen %d = (%x, %v, %v), want zero16", g, gotCounter, ok, err)
+			}
+			gotBinding, ok, err := r.ReadTreeRootBindingV1(g)
+			if g <= 2 {
+				wantBinding, decErr := DecodeRootBindingV1(recs[5].Rows[g-1].Literal)
+				mustEnvironment(t, decErr)
+				if err != nil || !ok || gotBinding != wantBinding {
+					t.Fatalf("binding gen %d = (%+v, %v, %v), want %+v", g, gotBinding, ok, err, wantBinding)
+				}
+			} else if err != nil || ok || gotBinding != (RootBindingV1{}) {
+				t.Fatalf("binding gen %d = (%+v, %v, %v), want absent", g, gotBinding, ok, err)
+			}
+		}
+		tiVerifyBaseMetaAndEmptyRanks(t, r, orig00, orig01, orig03, 10, dbID)
+		return nil
+	}))
 }
 
 func tiRunZeroReplayRefusal(t *testing.T, s *Store, o *OperationReservationOwner, want02 []byte, wantPresent bool, tag uint8, auth []byte) {
@@ -696,7 +848,19 @@ func tiRunZeroReplayRefusal(t *testing.T, s *Store, o *OperationReservationOwner
 func tiRunFirstInstall(t *testing.T, s *Store, o *OperationReservationOwner, hold uint64, auth []byte, limit uint64, replay func(*Reader, func(TreeImageRecordV1) error) error) error {
 	t.Helper()
 	pub := TreeImagePublicationV1{Tag: 1, Authority: auth, RecordLimit: limit, Replay: replay}
-	return tiReturned(t, tiCall(s, o, LaneOperation, hold, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil }))
+	return tiReturnedCharged(t, tiCall(s, o, LaneOperation, hold, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil }))
+}
+
+func tiYieldTracked(recs []TreeImageRecordV1, yield func(TreeImageRecordV1) error, failIdx *int, yieldErr *error) error {
+	for i, rec := range recs {
+		if err := yield(rec); err != nil {
+			if failIdx != nil && *failIdx < 0 {
+				*failIdx, *yieldErr = i, err
+			}
+			return err
+		}
+	}
+	return nil
 }
 
 func tiAdmissionFirstInstallPass(t *testing.T) {
@@ -714,29 +878,26 @@ func tiAdmissionFirstInstallPass(t *testing.T) {
 	for _, v := range variants {
 		for _, hold := range []uint64{1, 0} {
 			t.Run(fmt.Sprintf("%s hold %d", v.name, hold), func(t *testing.T) {
-				s, _, dbID := treeNativeStore(t)
-				o, records, replays := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, [32]byte{11}, [32]byte{12}), 0
-				for want := 1; want <= 2; want++ {
-					var yieldErr error
-					yieldIdx := -1
-					tiInvalidBatch(t, tiRunFirstInstall(t, s, o, hold, v.raw, 6, func(_ *Reader, yield func(TreeImageRecordV1) error) error {
-						replays++
-						for i, rec := range records {
-							if err := yield(rec); err != nil {
-								yieldIdx, yieldErr = i, err
-								return err
-							}
-						}
-						return nil
-					}))
-					if yieldErr != nil {
-						t.Fatalf("yield %d unexpected error: %v", yieldIdx, yieldErr)
-					}
-					if replays != want || reservationLive(o) != 0 {
-						t.Fatalf("replays %d want %d live %d", replays, want, reservationLive(o))
-					}
-					tiCheckRepeatViewAndTree(t, s, o)
+				s, path, dbID := treeNativeStore(t)
+				orig00, orig01, orig03 := tiReadBaseMeta(t, s)
+				chainID, genesisHash := [32]byte{11}, [32]byte{12}
+				o, records, replays, yieldIdx := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, chainID, genesisHash), 0, -1
+				var yieldErr error
+				pub := TreeImagePublicationV1{Tag: 1, Authority: v.raw, RecordLimit: 6, Replay: func(_ *Reader, yield func(TreeImageRecordV1) error) error {
+					replays++
+					return tiYieldTracked(records, yield, &yieldIdx, &yieldErr)
+				}}
+				out := tiCall(s, o, LaneOperation, hold, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
+				if yieldErr != nil {
+					t.Fatalf("yield[%d]=%v", yieldIdx, yieldErr)
 				}
+				tiAssertFirstInstallCommitted(t, s, o, path, out, replays, v.raw, dbID, chainID, genesisHash, orig00, orig01, orig03, false)
+				tiInvalidBatch(t, tiReturned(t, tiCall(s, o, LaneOperation, hold, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })))
+				if replays != 4 || reservationLive(o) != 0 {
+					t.Fatalf("repeat replays=%d live=%d, want replays 4", replays, reservationLive(o))
+				}
+				mustEnvironment(t, s.Close())
+				tiVerifyReopenFirstInstall(t, path, v.raw, dbID, chainID, genesisHash, orig00, orig01, orig03)
 			})
 		}
 	}
@@ -750,13 +911,16 @@ func tiAdmissionDispatch(t *testing.T) {
 		tag     uint8
 	}{{"tag 1 present authority", true, 1}, {"tag 2 present authority", true, 2}, {"tag 2 empty store", false, 2}, {"tag 3 empty store", false, 3}, {"tag 4 empty store", false, 4}} {
 		t.Run(row.name, func(t *testing.T) {
-			s, _, _ := treeNativeStore(t)
+			s, path, _ := treeNativeStore(t)
 			o := reservationOwner(t, MinReservationLimit)
 			if row.present {
 				s, _, o = prunedTreeSeed(t, prunedTreeEnvelope(StorageProfileArchiveV1, StoragePhaseNoneV1, StorageLifecycleStableV1, 0))
 			}
 			want02, wantPresent := tiMeta02(t, s)
 			tiRunZeroReplayRefusal(t, s, o, want02, wantPresent, row.tag, auth)
+			if !row.present {
+				retryFirstInstall(t, s, path)
+			}
 		})
 	}
 }
@@ -764,19 +928,22 @@ func tiAdmissionDispatch(t *testing.T) {
 func tiAdmissionEnvelopeRefusal(t *testing.T) {
 	for _, row := range tiEnvelopeRejectionRows(t) {
 		t.Run(row.name, func(t *testing.T) {
-			s, _, _ := treeNativeStore(t)
+			s, path, _ := treeNativeStore(t)
 			tiRunZeroReplayRefusal(t, s, reservationOwner(t, MinReservationLimit), nil, false, 1, row.raw)
+			retryFirstInstall(t, s, path)
 		})
 	}
 }
 
 func tiAdmissionRecordRejection(t *testing.T) {
-	auth := tiFirstInstallAuthority(t, nil)
-	s, _, dbID := treeNativeStore(t)
-	o := reservationOwner(t, MinReservationLimit)
+	auth, dbID := tiFirstInstallAuthority(t, nil), [32]byte{7}
 	for _, row := range tiRecordRejectionRows(t, dbID) {
 		t.Run(row.name, func(t *testing.T) {
-			replays, gotIdx := 0, -1
+			s, path, gotDB := treeNativeStore(t)
+			if gotDB != dbID {
+				t.Fatalf("dbID %x, want %x", gotDB, dbID)
+			}
+			o, replays, gotIdx := reservationOwner(t, MinReservationLimit), 0, -1
 			var yieldErr error
 			tiInvalidBatch(t, tiRunFirstInstall(t, s, o, 0, auth, 6, func(_ *Reader, yield func(TreeImageRecordV1) error) error {
 				replays++
@@ -793,17 +960,20 @@ func tiAdmissionRecordRejection(t *testing.T) {
 			}
 			tiInvalidBatch(t, yieldErr)
 			tiCheckRepeatViewAndTree(t, s, o)
+			retryFirstInstall(t, s, path)
 		})
 	}
 }
 
 func tiAdmissionCompleteness(t *testing.T) {
-	auth := tiFirstInstallAuthority(t, nil)
-	s, _, dbID := treeNativeStore(t)
-	o := reservationOwner(t, MinReservationLimit)
+	auth, dbID := tiFirstInstallAuthority(t, nil), [32]byte{7}
 	for _, row := range tiCompletenessRows(t, dbID) {
 		t.Run(row.name, func(t *testing.T) {
-			replays, yieldIdx := 0, -1
+			s, path, gotDB := treeNativeStore(t)
+			if gotDB != dbID {
+				t.Fatalf("dbID %x, want %x", gotDB, dbID)
+			}
+			o, replays, yieldIdx := reservationOwner(t, MinReservationLimit), 0, -1
 			var yieldErr error
 			tiInvalidBatch(t, tiRunFirstInstall(t, s, o, 1, auth, 6, func(_ *Reader, yield func(TreeImageRecordV1) error) error {
 				replays++
@@ -822,21 +992,24 @@ func tiAdmissionCompleteness(t *testing.T) {
 				t.Fatalf("replays %d want 1", replays)
 			}
 			tiCheckRepeatViewAndTree(t, s, o)
+			retryFirstInstall(t, s, path)
 		})
 	}
 }
 
 func tiAdmissionRecordLimit(t *testing.T) {
-	auth := tiFirstInstallAuthority(t, nil)
-	s, _, dbID := treeNativeStore(t)
-	o := reservationOwner(t, MinReservationLimit)
+	auth, dbID := tiFirstInstallAuthority(t, nil), [32]byte{7}
 	stream := tiCgoStream(t, dbID, [32]byte{1}, [32]byte{2})
 	badRec := stream[0]
 	badRec.Kind = 0
 
 	runLimit := func(t *testing.T, limit uint64, recs []TreeImageRecordV1, failIdx int, retMode string, wantBound bool) {
 		t.Helper()
-		replays := 0
+		s, path, gotDB := treeNativeStore(t)
+		if gotDB != dbID {
+			t.Fatalf("dbID %x, want %x", gotDB, dbID)
+		}
+		o, replays := reservationOwner(t, MinReservationLimit), 0
 		var firstYieldErr, providerErr error
 		var mismatch string
 		got := tiRunFirstInstall(t, s, o, 1, auth, limit, func(_ *Reader, yield func(TreeImageRecordV1) error) error {
@@ -882,6 +1055,7 @@ func tiAdmissionRecordLimit(t *testing.T) {
 			t.Fatalf("joined order %v, want (%v, %v)", got, providerErr, firstYieldErr)
 		}
 		tiCheckRepeatViewAndTree(t, s, o)
+		retryFirstInstall(t, s, path)
 	}
 	t.Run("limit 5 stops sixth record", func(t *testing.T) { runLimit(t, 5, stream, 5, "exact", true) })
 	t.Run("limit 6 precedes malformed seventh record", func(t *testing.T) {
@@ -897,47 +1071,48 @@ func tiAdmissionRecordLimit(t *testing.T) {
 	}
 }
 
+func tiAssertAliasedReplay(t *testing.T, auth []byte, fill byte) {
+	t.Helper()
+	s, path, dbID := treeNativeStore(t)
+	orig00, orig01, orig03 := tiReadBaseMeta(t, s)
+	chainID, genesisHash := [32]byte{11}, [32]byte{12}
+	o, stream := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, chainID, genesisHash)
+	keyBuf, litBuf, replays := make([]byte, 18), make([]byte, 266), 0
+	pub := TreeImagePublicationV1{Tag: 1, Authority: auth, RecordLimit: 6, Replay: func(_ *Reader, yield func(TreeImageRecordV1) error) error {
+		replays++
+		for _, src := range stream {
+			rec := TreeImageRecordV1{Kind: src.Kind}
+			if src.Kind == 4 {
+				rec.Consulted = ConsultedRow{DBI: src.Consulted.DBI, Key: keyBuf[:copy(keyBuf, src.Consulted.Key)]}
+			} else {
+				k0, k1 := copy(keyBuf[:9], src.Rows[0].Key), copy(keyBuf[9:], src.Rows[1].Key)
+				l0, l1 := copy(litBuf[:133], src.Rows[0].Literal), copy(litBuf[133:], src.Rows[1].Literal)
+				rec.Rows[0] = Mutation{DBI: src.Rows[0].DBI, Key: keyBuf[:k0], AfterKind: AfterLiteral, Literal: litBuf[:l0]}
+				rec.Rows[1] = Mutation{DBI: src.Rows[1].DBI, Key: keyBuf[9 : 9+k1], AfterKind: AfterLiteral, Literal: litBuf[133 : 133+l1]}
+			}
+			err := yield(rec)
+			clear(keyBuf)
+			clear(litBuf)
+			keyBuf[0], litBuf[0] = fill, fill
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}}
+	out := tiCall(s, o, LaneOperation, 1, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
+	tiAssertFirstInstallCommitted(t, s, o, path, out, replays, auth, dbID, chainID, genesisHash, orig00, orig01, orig03, true)
+}
+
 func tiAdmissionBufferAliasing(t *testing.T) {
 	auth := tiFirstInstallAuthority(t, nil)
-	s, _, dbID := treeNativeStore(t)
-	o := reservationOwner(t, MinReservationLimit)
-	stream := tiCgoStream(t, dbID, [32]byte{1}, [32]byte{2})
 
-	t.Run("overwritten mutable key and literal buffers pass", func(t *testing.T) {
-		keyBuf, litBuf, replays, yieldIdx := make([]byte, 18), make([]byte, 266), 0, -1
-		var yieldErr error
-		tiInvalidBatch(t, tiRunFirstInstall(t, s, o, 1, auth, 6, func(_ *Reader, yield func(TreeImageRecordV1) error) error {
-			replays++
-			for i, src := range stream {
-				rec := TreeImageRecordV1{Kind: src.Kind}
-				if src.Kind == 4 {
-					rec.Consulted = ConsultedRow{DBI: src.Consulted.DBI, Key: keyBuf[:copy(keyBuf, src.Consulted.Key)]}
-				} else {
-					k0, k1 := copy(keyBuf[:9], src.Rows[0].Key), copy(keyBuf[9:], src.Rows[1].Key)
-					l0, l1 := copy(litBuf[:133], src.Rows[0].Literal), copy(litBuf[133:], src.Rows[1].Literal)
-					rec.Rows[0] = Mutation{DBI: src.Rows[0].DBI, Key: keyBuf[:k0], AfterKind: AfterLiteral, Literal: litBuf[:l0]}
-					rec.Rows[1] = Mutation{DBI: src.Rows[1].DBI, Key: keyBuf[9 : 9+k1], AfterKind: AfterLiteral, Literal: litBuf[133 : 133+l1]}
-				}
-				err := yield(rec)
-				clear(keyBuf)
-				clear(litBuf)
-				keyBuf[0], litBuf[0] = 0xff, 0xff
-				if err != nil {
-					yieldIdx, yieldErr = i, err
-					return err
-				}
-			}
-			return nil
-		}))
-		if yieldErr != nil {
-			t.Fatalf("yield %d unexpected error: %v", yieldIdx, yieldErr)
-		}
-		if replays != 1 {
-			t.Fatalf("replays %d want 1", replays)
-		}
-		tiCheckRepeatViewAndTree(t, s, o)
+	t.Run("overwritten mutable key and literal buffers commit", func(t *testing.T) {
+		tiAssertAliasedReplay(t, auth, 0xff)
 	})
 	t.Run("overwritten previous lead key preserves order check", func(t *testing.T) {
+		s, path, _ := treeNativeStore(t)
+		o := reservationOwner(t, MinReservationLimit)
 		keyBuf, replays, gotIdx, meta := make([]byte, 1), 0, -1, TreeSchemaV1DBIs()[0]
 		var yield0Err error
 		tiInvalidBatch(t, tiRunFirstInstall(t, s, o, 1, auth, 6, func(_ *Reader, yield func(TreeImageRecordV1) error) error {
@@ -961,6 +1136,7 @@ func tiAdmissionBufferAliasing(t *testing.T) {
 			t.Fatalf("replays %d gotIdx %d", replays, gotIdx)
 		}
 		tiCheckRepeatViewAndTree(t, s, o)
+		retryFirstInstall(t, s, path)
 	})
 }
 
@@ -1045,6 +1221,650 @@ func tiAdmissionConcurrentReaderFailure(t *testing.T) {
 					t.Fatalf("live reservation leaked: lane %d tree %d", reservationLive(o), reservationLive(oTree))
 				}
 			}
+		})
+	}
+}
+
+func tiYieldStream(stream []TreeImageRecordV1, yield func(TreeImageRecordV1) error) error {
+	return tiYieldTracked(stream, yield, nil, nil)
+}
+
+func tiFirstInstallPub(auth []byte, recs []TreeImageRecordV1, replays *int) TreeImagePublicationV1 {
+	return TreeImagePublicationV1{Tag: 1, Authority: auth, RecordLimit: 6, Replay: func(_ *Reader, yield func(TreeImageRecordV1) error) error {
+		if replays != nil {
+			*replays++
+		}
+		return tiYieldStream(recs, yield)
+	}}
+}
+
+func tiAuthoritySized(t *testing.T, targetLen int, edit func(*TreeAuthorityV1)) []byte {
+	t.Helper()
+	base := tiFirstInstallAuthority(t, edit)
+	pad := targetLen - len(base) + 1
+	if pad <= 0 {
+		t.Fatalf("base Authority length %d exceeds target %d", len(base), targetLen)
+	}
+	encoded := tiFirstInstallAuthority(t, func(a *TreeAuthorityV1) {
+		if edit != nil {
+			edit(a)
+		}
+		a.Progress.Payload = bytes.Repeat([]byte{0x42}, pad)
+	})
+	if len(encoded) != targetLen {
+		t.Fatalf("sized Authority length %d, want %d", len(encoded), targetLen)
+	}
+	return encoded
+}
+
+func retryFirstInstall(t *testing.T, s *Store, path string) {
+	t.Helper()
+	dbID, chainID, genesisHash := s.databaseID, [32]byte{11}, [32]byte{12}
+	orig00, orig01, orig03 := tiReadBaseMeta(t, s)
+	auth512 := tiAuthoritySized(t, 512, nil)
+	oRetry, recs, replays := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, chainID, genesisHash), 0
+	pub := tiFirstInstallPub(auth512, recs, &replays)
+	out := tiCall(s, oRetry, LaneOperation, 1, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
+	tiAssertFirstInstallCommitted(t, s, oRetry, path, out, replays, auth512, dbID, chainID, genesisHash, orig00, orig01, orig03, true)
+}
+
+func tiAssertFirstInstallCommitted(t *testing.T, s *Store, o *OperationReservationOwner, path string, out tiOutcome, replays int, auth []byte, dbID, chainID, genesisHash [32]byte, orig00, orig01, orig03 []byte, closeAndReopen bool) {
+	t.Helper()
+	out.wantCharged = true
+	if !out.returned || out.recovered != nil || replays != 4 {
+		t.Fatalf("returned=%v recovered=%v replays=%d, want 4", out.returned, out.recovered, replays)
+	}
+	out.r.tuple(t, CommitTruthNew, UpdateStageCommitMayHaveCrossed, -1)
+	mustEnvironment(t, out.r.err)
+	tiAccountKept(t, out)
+	tiCheckViewAndTree(t, s, o, auth, true)
+	if closeAndReopen {
+		mustEnvironment(t, s.Close())
+		tiVerifyReopenFirstInstall(t, path, auth, dbID, chainID, genesisHash, orig00, orig01, orig03)
+	}
+}
+
+func TestTreeImagePublicationV1(t *testing.T) {
+	variants := []struct {
+		name string
+		raw  []byte
+	}{
+		{"pruned 512", tiAuthoritySized(t, 512, nil)},
+		{"archive with intent", tiFirstInstallAuthority(t, func(a *TreeAuthorityV1) {
+			a.Authority.ActiveProfile, a.Authority.Replay.TargetProfile = StorageProfileArchiveV1, StorageProfilePrunedV1
+			a.SourceIntent = &TreeSourceIntentV1{Kind: TreeSourceIntentImageV1, Payload: []byte{9}}
+		})},
+		{"pruned nil intent", tiFirstInstallAuthority(t, nil)},
+		{"padded max bytes", tiAuthoritySized(t, MaxMetadataBytes, nil)},
+	}
+	chainID, genesisHash := [32]byte{11}, [32]byte{12}
+	for _, v := range variants {
+		t.Run(v.name, func(t *testing.T) {
+			s, path, dbID := treeNativeStore(t)
+			orig00, orig01, orig03 := tiReadBaseMeta(t, s)
+			o, recs, replays, repeatReplays := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, chainID, genesisHash), 0, 0
+			wantSectionLive := 1 + uint64(len(v.raw)) + 5280 + max(uint64(len(v.raw)), imageRangeWindowBytesV1)
+			var p *tiPlanner
+			p = &tiPlanner{replays: &repeatReplays, want02: v.raw, want02Present: true, outcome: func(*Reader) (TreeImagePublicationV1, error) {
+				if p.calls == 1 {
+					return TreeImagePublicationV1{Tag: 1, Authority: v.raw, RecordLimit: 6, Replay: func(_ *Reader, yield func(TreeImageRecordV1) error) error {
+						replays++
+						if replays >= 2 && reservationLive(o) != wantSectionLive {
+							return fmt.Errorf("pass %d live=%d want %d", replays, reservationLive(o), wantSectionLive)
+						}
+						return tiYieldStream(recs, yield)
+					}}, nil
+				}
+				return TreeImagePublicationV1{Tag: 1, Authority: v.raw, RecordLimit: 6, Replay: func(*Reader, func(TreeImageRecordV1) error) error {
+					repeatReplays++
+					return nil
+				}}, nil
+			}}
+			out := tiCall(s, o, LaneOperation, 1, p.imagePlan)
+			tiAssertFirstInstallCommitted(t, s, o, path, out, replays, v.raw, dbID, chainID, genesisHash, orig00, orig01, orig03, false)
+			if p.calls != 1 {
+				t.Fatalf("calls=%d, want 1", p.calls)
+			}
+			tiOpenNext(t, s, o, LaneOperation, 1, p, func(nextOut tiOutcome) { tiInvalidBatch(t, tiReturned(t, nextOut)) }, nil, nil)
+			if p.calls != 2 || repeatReplays != 0 {
+				t.Fatalf("repeat planner calls=%d replays=%d", p.calls, repeatReplays)
+			}
+			mustEnvironment(t, s.Close())
+			tiVerifyReopenFirstInstall(t, path, v.raw, dbID, chainID, genesisHash, orig00, orig01, orig03)
+		})
+	}
+	t.Run("concurrent reader Get across passes", func(t *testing.T) {
+		s, path, dbID := treeNativeStore(t)
+		orig00, orig01, orig03 := tiReadBaseMeta(t, s)
+		o, recs, replays := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, chainID, genesisHash), 0
+		var passGets [4]int64
+		pub := TreeImagePublicationV1{Tag: 1, Authority: variants[0].raw, RecordLimit: 6, Replay: func(r *Reader, yield func(TreeImageRecordV1) error) error {
+			pass := replays
+			replays++
+			stop, firstRead, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+			var gets atomic.Int64
+			var once sync.Once
+			var stopOnce sync.Once
+			stopReader := func() { stopOnce.Do(func() { close(stop) }) }
+			defer stopReader()
+			go func() {
+				var err error
+				for err == nil {
+					select {
+					case <-stop:
+						done <- nil
+						return
+					default:
+						_, _, err = r.Get(TreeSchemaV1DBIs()[0], []byte{0})
+						if err == nil {
+							gets.Add(1)
+							once.Do(func() { close(firstRead) })
+						}
+					}
+				}
+				done <- err
+			}()
+			yieldErr := yield(recs[0])
+			var getErr error
+			var drained bool
+			select {
+			case <-firstRead:
+			case getErr = <-done:
+				drained = true
+			}
+			if yieldErr == nil && getErr == nil {
+				yieldErr = tiYieldStream(recs[1:], yield)
+			}
+			stopReader()
+			if !drained {
+				getErr = <-done
+			}
+			if pass < len(passGets) {
+				passGets[pass] = gets.Load()
+			}
+			if getErr != nil {
+				return getErr
+			}
+			return yieldErr
+		}}
+		out := tiCall(s, o, LaneOperation, 1, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
+		tiAssertFirstInstallCommitted(t, s, o, path, out, replays, variants[0].raw, dbID, chainID, genesisHash, orig00, orig01, orig03, true)
+		for i, n := range passGets {
+			if n <= 0 {
+				t.Fatalf("pass %d concurrent r.Get count=%d, want > 0", i+1, n)
+			}
+		}
+	})
+}
+
+func TestTreeImageCaptureV1(t *testing.T) {
+	chainID, genesisHash := [32]byte{11}, [32]byte{12}
+
+	t.Run("caller authority slice mutated in preflight keeps captured bytes", func(t *testing.T) {
+		s, path, dbID := treeNativeStore(t)
+		orig00, orig01, orig03 := tiReadBaseMeta(t, s)
+		wantAuth := tiAuthoritySized(t, 512, nil)
+		mutAuth := bytes.Clone(wantAuth)
+		o, recs, replays := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, chainID, genesisHash), 0
+		pub := TreeImagePublicationV1{Tag: 1, Authority: mutAuth, RecordLimit: 6, Replay: func(_ *Reader, yield func(TreeImageRecordV1) error) error {
+			replays++
+			if replays == 1 {
+				mutAuth[len(mutAuth)-1] ^= 0xff
+			}
+			return tiYieldStream(recs, yield)
+		}}
+		out := tiCall(s, o, LaneOperation, 1, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
+		tiAssertFirstInstallCommitted(t, s, o, path, out, replays, wantAuth, dbID, chainID, genesisHash, orig00, orig01, orig03, true)
+	})
+
+	t.Run("reused key and literal buffers commit exact yielded bytes", func(t *testing.T) {
+		tiAssertAliasedReplay(t, tiAuthoritySized(t, 512, nil), 0xee)
+	})
+
+	t.Run("later-pass divergence and section bounds consume Store", func(t *testing.T) {
+		auth := tiAuthoritySized(t, 512, nil)
+		for _, row := range []struct {
+			name, mode, wantDiag            string
+			failPass, wantCode, wantReplays int
+			wantClass                       EngineClass
+			wantStage                       UpdateStage
+		}{
+			{"binding divergence in write pass caught on final verify", "binding", "final update image mismatch", 3, codeProblem, 4, EngineStateMismatch, UpdateStageWriteStartedDefinitelyPrecommit},
+			{"counter mutation in write pass rejected by record guard", "counter", "invalid Update Batch", 3, codeEINVAL, 3, EngineInvalidInput, UpdateStageWriteStartedDefinitelyPrecommit},
+			{"pre-put counter mutation in write pass rejected at prewrite stage", "prewrite-counter", "invalid Update Batch", 3, codeEINVAL, 3, EngineInvalidInput, UpdateStagePrewrite},
+			{"seventh record in prewrite compare triggers bound", "seventh", "Update Batch exceeds bound", 2, -30417, 2, EngineCapacity, UpdateStagePrewrite},
+			{"incomplete stream in prewrite compare rejected at finish", "short", "invalid Update Batch", 2, codeEINVAL, 2, EngineInvalidInput, UpdateStagePrewrite},
+			{"incomplete stream in section write rejected at finish", "short", "invalid Update Batch", 3, codeEINVAL, 3, EngineInvalidInput, UpdateStageWriteStartedDefinitelyPrecommit},
+			{"incomplete stream in final verify rejected at finish", "short", "invalid Update Batch", 4, codeEINVAL, 4, EngineInvalidInput, UpdateStageWriteStartedDefinitelyPrecommit},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				s, path, dbID := treeNativeStore(t)
+				orig00, orig01, orig03 := tiReadBaseMeta(t, s)
+				o, replays, recs, altRecs := reservationOwner(t, MinReservationLimit), 0, tiCgoStream(t, dbID, chainID, genesisHash), tiCgoStream(t, dbID, [32]byte{99}, [32]byte{88})
+				pub := TreeImagePublicationV1{Tag: 1, Authority: auth, RecordLimit: 6, Replay: func(_ *Reader, yield func(TreeImageRecordV1) error) error {
+					replays++
+					cur := recs
+					if replays == row.failPass {
+						cur = append([]TreeImageRecordV1(nil), recs...)
+						switch row.mode {
+						case "binding":
+							cur[5] = altRecs[5]
+						case "counter", "prewrite-counter":
+							idx := 4
+							if row.mode == "prewrite-counter" {
+								idx = 3
+							}
+							lit := make([]byte, 16)
+							lit[0] = 1
+							cur[idx].Rows[0].Literal, cur[idx].Rows[1].Literal = lit, lit
+						case "seventh":
+							cur = append(cur, recs[0])
+						case "short":
+							cur = cur[:5]
+						}
+					}
+					return tiYieldStream(cur, yield)
+				}}
+				out := tiCall(s, o, LaneOperation, 1, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
+				out.wantCharged = true
+				if !out.returned || out.recovered != nil || replays != row.wantReplays {
+					t.Fatalf("returned=%v recovered=%v replays=%d, want %d", out.returned, out.recovered, replays, row.wantReplays)
+				}
+				out.r.tuple(t, CommitTruthOld, row.wantStage, -1)
+				tiAccountKept(t, out)
+				treeNativeError(t, out.r.err, operationUpdate, row.wantClass, row.wantCode, row.wantDiag, nil)
+				if s.state != storeCLOSED || any(s.terminal) != any(out.r.err) || s.terminalTruth != CommitTruthOld || reservationLive(o) != 0 {
+					t.Fatalf("state=%s terminal=%v truth=%d live=%d", s.state, s.terminal, s.terminalTruth, reservationLive(o))
+				}
+				tiTerminal(t, s, o, 1, CommitTruthOld, out.r.err)
+				tiVerifyReopenEmpty(t, path, dbID, orig00, orig01, orig03)
+			})
+		}
+	})
+
+	t.Run("sink expiry and deactivation clear retained callbacks", tiSinkExpiryClearsRetention)
+}
+
+func TestTreeImageReservationV1(t *testing.T) {
+	auth512, authMax := tiAuthoritySized(t, 512, nil), tiMaxSizedFirstInstallAuthority(t)
+	dbID := [32]byte{7}
+	recs := tiCgoStream(t, dbID, [32]byte{11}, [32]byte{12})
+	runBounded := func(t *testing.T, s *Store, remaining, hold uint64, charged bool, tag uint8, auth []byte, stream []TreeImageRecordV1) (tiOutcome, int, int, error) {
+		t.Helper()
+		o := reservationFilled(t, remaining)
+		baseLive, replays, failIdx := specRMin-remaining, 0, -1
+		var firstYieldErr error
+		pub := TreeImagePublicationV1{Tag: tag, Authority: auth, RecordLimit: 6, Replay: func(_ *Reader, yield func(TreeImageRecordV1) error) error {
+			replays++
+			return tiYieldTracked(stream, yield, &failIdx, &firstYieldErr)
+		}}
+		out := tiCall(s, o, LaneOperation, hold, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
+		out.baseLive, out.wantCharged = baseLive, charged
+		return out, replays, failIdx, firstYieldErr
+	}
+
+	t.Run("capacity boundaries", func(t *testing.T) {
+		for _, row := range []struct {
+			name                     string
+			remaining, hold          uint64
+			charged                  bool
+			auth                     []byte
+			wantReplays, wantFailIdx int
+		}{
+			{"5791 refuses at fixed grow", 5791, 0, false, auth512, 0, -1},
+			{"5792 refuses at record 1", 5792, 0, true, auth512, 1, 0},
+			{"5800 refuses at record 2", 5800, 0, true, auth512, 1, 1},
+			{"5887 refuses at record 2 on 2x old width", 5887, 0, true, auth512, 1, 1},
+			{"5888 refuses at record 6", 5888, 0, true, auth512, 1, 5},
+			{"5925 refuses at authority window", 5925, 0, true, auth512, 1, -1},
+			{"6304 refuses at range window", 6304, 0, true, auth512, 1, -1},
+			{"136999 refuses at range window", 136999, 0, true, auth512, 1, -1},
+			{"max authority 1053855 refuses before clone", 1053855, 0, false, authMax, 0, -1},
+			{"max authority 2102431 refuses", 2102431, 0, true, authMax, 1, -1},
+			{"caller hold 1024 with 136999+1024 refuses", 136999 + 1024, 1024, true, auth512, 1, -1},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				s, path, _ := treeNativeStore(t)
+				out, replays, failIdx, yieldErr := runBounded(t, s, row.remaining, row.hold, row.charged, 1, row.auth, recs)
+				got := tiReturned(t, out)
+				if any(got) != any(errOperationReservationCapacity) || replays != row.wantReplays || failIdx != row.wantFailIdx {
+					t.Fatalf("got=%v replays=%d failIdx=%d (yield=%v)", got, replays, failIdx, yieldErr)
+				}
+				if row.wantFailIdx >= 0 && any(yieldErr) != any(errOperationReservationCapacity) {
+					t.Fatalf("yield refusal=%v, want capacity", yieldErr)
+				}
+				if len(row.auth) == MaxMetadataBytes && row.wantReplays == 0 && out.allocated >= uint64(MaxMetadataBytes) {
+					t.Fatalf("1 MiB capacity refusal allocated %d bytes", out.allocated)
+				}
+				tiRequireOpen(t, s)
+				mustEnvironment(t, s.View(func(*Reader) error { return nil }))
+				retryFirstInstall(t, s, path)
+			})
+		}
+		t.Run("lane ceiling remainder 136999 refuses", func(t *testing.T) {
+			s, path, _ := treeNativeStore(t)
+			o, replays := reservationOwner(t, MinReservationLimit), 0
+			pub := tiFirstInstallPub(auth512, recs, &replays)
+			out := tiCall(s, o, LaneOperation, LaneMaxBytes-136999, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
+			out.wantCharged = true
+			if got := tiReturned(t, out); any(got) != any(errOperationReservationCapacity) || replays != 1 {
+				t.Fatalf("ceiling remainder 136999 got=%v replays=%d", got, replays)
+			}
+			tiRequireOpen(t, s)
+			retryFirstInstall(t, s, path)
+		})
+		for _, row := range []struct {
+			name            string
+			remaining, hold uint64
+			ceiling         bool
+			auth            []byte
+			reopen          bool
+		}{
+			{"137000 commits exact boundary", 137000, 0, false, auth512, true},
+			{"max authority 2102432 commits", 2102432, 0, false, authMax, false},
+			{"caller hold 1024 with 137000+1024 commits", 137000 + 1024, 1024, false, auth512, false},
+			{"lane ceiling remainder 137000 commits", specRMin, LaneMaxBytes - 137000, true, auth512, false},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				s, path, dbID := treeNativeStore(t)
+				orig00, orig01, orig03 := tiReadBaseMeta(t, s)
+				o, baseLive := reservationOwner(t, MinReservationLimit), uint64(0)
+				if !row.ceiling {
+					o, baseLive = reservationFilled(t, row.remaining), specRMin-row.remaining
+				}
+				replays, wantSectionLive := 0, specRMin
+				if row.ceiling {
+					wantSectionLive = LaneMaxBytes
+				}
+				pub := TreeImagePublicationV1{Tag: 1, Authority: row.auth, RecordLimit: 6, Replay: func(_ *Reader, yield func(TreeImageRecordV1) error) error {
+					replays++
+					if replays >= 2 && reservationLive(o) != wantSectionLive {
+						return fmt.Errorf("pass %d live=%d want %d", replays, reservationLive(o), wantSectionLive)
+					}
+					return tiYieldStream(recs, yield)
+				}}
+				out := tiCall(s, o, LaneOperation, row.hold, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
+				out.baseLive = baseLive
+				tiAssertFirstInstallCommitted(t, s, o, path, out, replays, row.auth, dbID, [32]byte{11}, [32]byte{12}, orig00, orig01, orig03, row.reopen)
+			})
+		}
+		t.Run("closing account during prewrite compare still commits", func(t *testing.T) {
+			s, path, dbID := treeNativeStore(t)
+			orig00, orig01, orig03 := tiReadBaseMeta(t, s)
+			o, replays := reservationOwner(t, MinReservationLimit), 0
+			out := tiCallAccount(s, o, LaneOperation, 1, func(a *OperationAccount) func(*Reader) (TreeImagePublicationV1, error) {
+				return func(*Reader) (TreeImagePublicationV1, error) {
+					return TreeImagePublicationV1{Tag: 1, Authority: auth512, RecordLimit: 6, Replay: func(_ *Reader, yield func(TreeImageRecordV1) error) error {
+						replays++
+						if replays == 2 {
+							a.shared.origin.close(a.shared)
+						}
+						return tiYieldStream(recs, yield)
+					}}, nil
+				}
+			})
+			if !out.returned || out.recovered != nil || out.live != 1 || replays != 4 {
+				t.Fatalf("returned=%v recovered=%v live=%d replays=%d", out.returned, out.recovered, out.live, replays)
+			}
+			out.r.tuple(t, CommitTruthNew, UpdateStageCommitMayHaveCrossed, -1)
+			mustEnvironment(t, out.r.err)
+			if any(out.reuse) != any(errOperationReservationInput) || out.reuseLive != 0 || reservationLive(o) != 0 {
+				t.Fatalf("after closed hold reuse=%v reuseLive=%d live=%d", out.reuse, out.reuseLive, reservationLive(o))
+			}
+			tiRequireOpen(t, s)
+			mustEnvironment(t, s.Close())
+			tiVerifyReopenFirstInstall(t, path, auth512, dbID, [32]byte{11}, [32]byte{12}, orig00, orig01, orig03)
+		})
+	})
+
+	t.Run("max authority pre-grow refusals avoid payload copy", func(t *testing.T) {
+		badEnvMax := tiAuthoritySized(t, MaxMetadataBytes, func(a *TreeAuthorityV1) { a.Authority.NextGenerationID = 6 })
+		for _, row := range []struct {
+			name      string
+			closeHold bool
+			tag       uint8
+			auth      []byte
+		}{
+			{"closed inside planner", true, 1, authMax},
+			{"tag 2 dispatch refusal", false, 2, authMax},
+			{"envelope refusal", false, 1, badEnvMax},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				s, path, _ := treeNativeStore(t)
+				o, replays := reservationOwner(t, MinReservationLimit), 0
+				out := tiCallAccount(s, o, LaneOperation, 0, func(a *OperationAccount) func(*Reader) (TreeImagePublicationV1, error) {
+					return func(*Reader) (TreeImagePublicationV1, error) {
+						if row.closeHold {
+							a.shared.origin.close(a.shared)
+						}
+						return TreeImagePublicationV1{Tag: row.tag, Authority: row.auth, RecordLimit: 6, Replay: func(*Reader, func(TreeImageRecordV1) error) error { replays++; return nil }}, nil
+					}
+				})
+				if row.closeHold {
+					out.r.tuple(t, 1, 1, -1)
+					if !out.returned || out.recovered != nil || any(out.r.err) != any(errOperationReservationInput) {
+						t.Fatalf("closed hold returned=%v recovered=%v err=%v", out.returned, out.recovered, out.r.err)
+					}
+				} else {
+					tiInvalidBatch(t, tiReturned(t, out))
+				}
+				if replays != 0 || out.allocated >= uint64(MaxMetadataBytes) {
+					t.Fatalf("replays=%d allocated=%d, want 0 and < %d", replays, out.allocated, MaxMetadataBytes)
+				}
+				tiRequireOpen(t, s)
+				retryFirstInstall(t, s, path)
+			})
+		}
+	})
+
+	t.Run("checked formula boundaries", func(t *testing.T) {
+		for _, c := range []struct{ in, want uint64 }{{512, 5792}, {MaxMetadataBytes, 1053856}, {math.MaxUint64 - 5280, math.MaxUint64}} {
+			if got, err := imageFixedBytesV1(c.in); err != nil || got != c.want {
+				t.Fatalf("imageFixedBytesV1(%d) = (%d, %v), want %d", c.in, got, err, c.want)
+			}
+		}
+		if imageRangeWindowBytesV1 != 131208 {
+			t.Fatalf("imageRangeWindowBytesV1 = %d, want 131208", imageRangeWindowBytesV1)
+		}
+		for _, n := range []uint64{math.MaxUint64 - 5279, math.MaxUint64} {
+			if got, err := imageFixedBytesV1(n); any(err) != any(errOperationReservationCapacity) || got != 0 {
+				t.Fatalf("overflow input %d = (%d, %v), want capacity", n, got, err)
+			}
+		}
+	})
+
+	t.Run("pre-funding ordering", func(t *testing.T) {
+		badEnv := tiFirstInstallAuthority(t, func(a *TreeAuthorityV1) { a.Authority.NextGenerationID = 6 })
+		for _, row := range []struct {
+			name    string
+			present bool
+			tag     uint8
+			auth    []byte
+		}{
+			{"tag 1 present authority on 5791", true, 1, auth512},
+			{"tag 2 on 5791", false, 2, auth512},
+			{"tag 3 on 5791", false, 3, auth512},
+			{"tag 4 on 5791", false, 4, auth512},
+			{"envelope refusal on 5791", false, 1, badEnv},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				s, path, _ := treeNativeStore(t)
+				if row.present {
+					s, _, _ = prunedTreeSeed(t, prunedTreeEnvelope(StorageProfileArchiveV1, StoragePhaseNoneV1, StorageLifecycleStableV1, 0))
+				}
+				out, replays, _, _ := runBounded(t, s, 5791, 0, false, row.tag, row.auth, recs)
+				tiInvalidBatch(t, tiReturned(t, out))
+				if replays != 0 {
+					t.Fatalf("replays=%d, want 0", replays)
+				}
+				tiRequireOpen(t, s)
+				mustEnvironment(t, s.View(func(*Reader) error { return nil }))
+				if !row.present {
+					retryFirstInstall(t, s, path)
+				}
+			})
+		}
+		for _, row := range []struct {
+			name    string
+			badAt   int
+			wantCap bool
+		}{
+			{"malformed record 1 precedes record 1 funding on 5792", 0, false},
+			{"record 1 funding precedes malformed record 2 on 5792", 1, true},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				s, path, _ := treeNativeStore(t)
+				badRecs := append([]TreeImageRecordV1(nil), recs...)
+				badRecs[row.badAt].Kind = 0
+				out, replays, failIdx, yieldErr := runBounded(t, s, 5792, 0, true, 1, auth512, badRecs)
+				got := tiReturned(t, out)
+				if replays != 1 || failIdx != 0 {
+					t.Fatalf("replays=%d failIdx=%d got=%v", replays, failIdx, got)
+				}
+				if row.wantCap {
+					if any(got) != any(errOperationReservationCapacity) || any(yieldErr) != any(errOperationReservationCapacity) {
+						t.Fatalf("got=%v yield=%v, want capacity", got, yieldErr)
+					}
+				} else {
+					tiInvalidBatch(t, got)
+					tiInvalidBatch(t, yieldErr)
+				}
+				tiRequireOpen(t, s)
+				retryFirstInstall(t, s, path)
+			})
+		}
+		t.Run("completeness precedes authority window on 5925", func(t *testing.T) {
+			s, path, _ := treeNativeStore(t)
+			out, replays, failIdx, _ := runBounded(t, s, 5925, 0, true, 1, auth512, recs[:5])
+			tiInvalidBatch(t, tiReturned(t, out))
+			if replays != 1 || failIdx != -1 {
+				t.Fatalf("replays=%d failIdx=%d", replays, failIdx)
+			}
+			tiRequireOpen(t, s)
+			out2, replays2, _, _ := runBounded(t, s, 5925, 0, true, 1, auth512, recs)
+			if got := tiReturned(t, out2); any(got) != any(errOperationReservationCapacity) || replays2 != 1 {
+				t.Fatalf("6-record stream got=%v replays=%d", got, replays2)
+			}
+			tiRequireOpen(t, s)
+			retryFirstInstall(t, s, path)
+		})
+	})
+
+	t.Run("post-precheck account closure", func(t *testing.T) {
+		t.Run("closed inside planner refuses at fixed grow", func(t *testing.T) {
+			s, path, _ := treeNativeStore(t)
+			o, replays := reservationOwner(t, MinReservationLimit), 0
+			pub := tiFirstInstallPub(auth512, recs, &replays)
+			out := tiCallAccount(s, o, LaneOperation, 0, func(a *OperationAccount) func(*Reader) (TreeImagePublicationV1, error) {
+				return func(*Reader) (TreeImagePublicationV1, error) {
+					a.shared.origin.close(a.shared)
+					return pub, nil
+				}
+			})
+			out.r.tuple(t, 1, 1, -1)
+			if !out.returned || out.recovered != nil || out.live != 0 || replays != 0 || out.after.everPositive || !out.after.closed || any(out.r.err) != any(errOperationReservationInput) {
+				t.Fatalf("returned=%v recovered=%v live=%d replays=%d after=%+v err=%v", out.returned, out.recovered, out.live, replays, out.after, out.r.err)
+			}
+			tiRequireOpen(t, s)
+			retryFirstInstall(t, s, path)
+		})
+		for _, badDesc := range []bool{false, true} {
+			name, tag := "closed before hold returns saved refusal before key 0x02 read", uint8(1)
+			if badDesc {
+				name, tag = "closed before hold preserves descriptor refusal precedence", 0
+			}
+			t.Run(name, func(t *testing.T) {
+				s, _, _ := treeNativeStore(t)
+				o := reservationOwner(t, MinReservationLimit)
+				// Seed a rank-6 row so key 0x02 census would consume the Store if reached.
+				mustEnvironment(t, tsRun(t, s, o, TreeOperation, tsPair(1)).err)
+				var closed *OperationAccount
+				mustEnvironment(t, o.WithOperation(LaneOperation, func(a *OperationAccount) error { closed = a; return nil }))
+				calls, replays := 0, 0
+				var r tsResult
+				var unwind treeUnwindV1
+				s.operations.Lock()
+				r.truth, r.stage, r.index, unwind, r.err = s.treeImageLockedV1(closed, func(*Reader) (TreeImagePublicationV1, error) {
+					calls++
+					return TreeImagePublicationV1{Tag: tag, Authority: auth512, RecordLimit: 6, Replay: func(*Reader, func(TreeImageRecordV1) error) error { replays++; return nil }}, nil
+				})
+				s.operations.Unlock()
+				r.tuple(t, 1, 1, -1)
+				if unwind.kind != 0 || calls != 1 || replays != 0 || reservationLive(o) != 0 {
+					t.Fatalf("unwind=%+v calls=%d replays=%d live=%d", unwind, calls, replays, reservationLive(o))
+				}
+				if badDesc {
+					tiInvalidBatch(t, r.err)
+				} else if any(r.err) != any(errOperationReservationInput) {
+					t.Fatalf("closed before hold err=%v, want input refusal", r.err)
+				}
+				tiRequireOpen(t, s)
+				mustEnvironment(t, s.View(func(*Reader) error { return nil }))
+			})
+		}
+	})
+}
+
+func makeRetainingImageSink(dbID [32]byte, latchMode string) (*treeImageSinkV1, func(TreeImageRecordV1) error, weak.Pointer[[1024]byte]) {
+	retained := new([1024]byte)
+	admitErr := errors.New("admit failure")
+	sink := &treeImageSinkV1{
+		active: true,
+		oldMu:  new(sync.Mutex),
+		stream: treeImageStreamLaw{databaseID: dbID, limit: 6},
+		onAdmit: func(*sync.Mutex, TreeImageRecordV1) (bool, error) {
+			if retained[0] == 0xff || latchMode == "onAdmit" {
+				return false, admitErr
+			}
+			return false, nil
+		},
+	}
+	return sink, sink.yield, weak.Make(retained)
+}
+
+func tiAssertSinkReleased(t *testing.T, sink *treeImageSinkV1, keptYield func(TreeImageRecordV1) error, wpRetained weak.Pointer[[1024]byte], rec TreeImageRecordV1, wantInactive bool) {
+	t.Helper()
+	if sink.onAdmit != nil || sink.oldMu != nil {
+		t.Fatal("deactivation retained sink callback or oldMu")
+	}
+	if wantInactive {
+		treeNativeError(t, keptYield(rec), operationUpdate, EngineInvalidInput, codeEINVAL, "image yield is not active", nil)
+	}
+	runtime.GC()
+	runtime.GC()
+	if wpRetained.Value() != nil {
+		t.Fatal("kept yield closure retained payload")
+	}
+	runtime.KeepAlive(keptYield)
+}
+
+func tiSinkExpiryClearsRetention(t *testing.T) {
+	dbID := [32]byte{7}
+	rec := TreeImageRecordV1{Kind: 4, Consulted: ConsultedRow{DBI: TreeSchemaV1DBIs()[0], Key: []byte{0}}}
+	for _, mode := range []string{"expire", "record", "onAdmit", "finish"} {
+		t.Run(mode, func(t *testing.T) {
+			sink, keptYield, wpRetained := makeRetainingImageSink(dbID, mode)
+			switch mode {
+			case "expire":
+				_, _ = sink.expire()
+				tiAssertSinkReleased(t, sink, keptYield, wpRetained, rec, true)
+				return
+			case "record":
+				tiInvalidBatch(t, keptYield(TreeImageRecordV1{Kind: 0}))
+			case "onAdmit":
+				if err := keptYield(rec); err == nil {
+					t.Fatal("expected onAdmit refusal")
+				}
+			case "finish":
+				if err := keptYield(rec); err != nil {
+					t.Fatalf("unexpected yield refusal: %v", err)
+				}
+				_ = sink.finish()
+			}
+			tiAssertSinkReleased(t, sink, keptYield, wpRetained, rec, mode == "finish")
+			_, _ = sink.expire()
+			treeNativeError(t, keptYield(rec), operationUpdate, EngineInvalidInput, codeEINVAL, "image yield is not active", nil)
+			runtime.KeepAlive(keptYield)
 		})
 	}
 }

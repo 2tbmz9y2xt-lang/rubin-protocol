@@ -1076,3 +1076,103 @@ func (e treeBoundedReadbackEmitterV1) referV1(dbi DBI, key []byte) error {
 	r.oldImage, r.newImage = r.oldImage && equal, r.newImage && equal
 	return nil
 }
+
+// imageOldLenV1 reads an existing ORIGINAL OLD meta row length without borrowing its bytes.
+func imageOldLenV1(old *C.MDBX_txn, dbis [9]C.MDBX_dbi, key []byte) (uint64, error) {
+	image, err := updateNativeImage(old, dbis[0], key)
+	if err != nil {
+		return 0, err
+	}
+	return uint64(image.length), nil
+}
+
+// writeLiteralV1 writes one absent-prior literal row and fuses final equality on write_txn.
+func (t *treeSectionV1) writeLiteralV1(dbi DBI, key, literal []byte) error {
+	target := treeTargetV1{dbi: dbi, key: key, after: treeImageV1{present: true, value: literal}}
+	return t.writeTargetV1(target, false)
+}
+
+// matchLiteralV1 compares the section's write image against literal using pairReadLimit.
+func (t *treeSectionV1) matchLiteralV1(dbi DBI, key, literal []byte, diagnostic string) error {
+	expected, err := updateOwnedImage(literal)
+	if err != nil {
+		return err
+	}
+	err = t.matchV1(dbi, key, expected, diagnostic)
+	runtime.KeepAlive(literal)
+	return err
+}
+
+// treeRangeEmptyV1 reports whether txn holds no key with prefix in dbi within the read bound.
+func treeRangeEmptyV1(txn *C.MDBX_txn, dbi C.MDBX_dbi, prefix []byte, budget *treePairReadBudgetV1, limit uint64) (bool, error) {
+	key, _, ok, err := treeReadNextBoundedV1(txn, dbi, prefix, budget, limit)
+	if err != nil || !ok {
+		return !ok, err
+	}
+	return !bytes.HasPrefix(key, prefix), nil
+}
+
+// rangeEmptyV1 checks prefix emptiness in the section's write txn under pairReadLimit.
+func (t *treeSectionV1) rangeEmptyV1(rank uint8, prefix []byte) (bool, error) {
+	budget := treePairReadBudgetV1{credit: t.pairReadLimit, ledger: t.ledger}
+	defer t.publishReadV1(&budget)
+	return treeRangeEmptyV1(t.write, t.handles[rank], prefix, &budget, 0)
+}
+
+type treeImageReadOpsV1 struct {
+	oldEqual   func(dbi DBI, key []byte) (bool, error)
+	newEqual   func(dbi DBI, key, literal []byte) (bool, error)
+	rangeEmpty func(rank uint8, prefix []byte) (bool, error)
+}
+
+type treeImageCommitBoxV1 struct {
+	outcome   updateNativeOutcome
+	unwind    treeUnwindV1
+	recorded  error
+	completed bool
+}
+
+// newImageReadOpsV1 builds sealed readback predicates comparing read against ORIGINAL OLD and literals.
+func (t *treeSectionV1) newImageReadOpsV1(read *C.MDBX_txn) treeImageReadOpsV1 {
+	return treeImageReadOpsV1{
+		oldEqual: func(dbi DBI, key []byte) (bool, error) {
+			return treeOldEqualBoundedV1(t.old, read, t.handles[dbi.Rank], key, t.pairReadLimit)
+		},
+		newEqual: func(dbi DBI, key, literal []byte) (bool, error) {
+			expected, err := updateOwnedImage(literal)
+			if err != nil {
+				return false, err
+			}
+			equal, err := updateNativePairEqual(read, t.handles[dbi.Rank], key, expected, false, nil, t.pairReadLimit)
+			runtime.KeepAlive(literal)
+			return equal, err
+		},
+		rangeEmpty: func(rank uint8, prefix []byte) (bool, error) {
+			return treeRangeEmptyV1(read, t.handles[rank], prefix, nil, t.pairReadLimit)
+		},
+	}
+}
+
+// finishReadSnapshotV1 aborts the crossing read snapshot once when Goexit unwinds out of commit evaluation.
+func (b *treeImageCommitBoxV1) finishReadSnapshotV1(read *C.MDBX_txn, primary error) {
+	if b.completed {
+		return
+	}
+	abortErr, retained := updateAbortOld(read)
+	secondary := joinErrors(b.recorded, abortErr)
+	b.outcome = updateNativeConsumed(CommitTruthUnknown, true, primary, secondary, UpdateStageCommitMayHaveCrossed)
+	if retained {
+		b.outcome = updateNativeRetainedRead(primary, secondary, read)
+	}
+}
+
+// commitImageV1 commits t with a Go-typed strict readback evaluator over one crossing read snapshot.
+func (t *treeSectionV1) commitImageV1(box *treeImageCommitBoxV1, eval func(ops treeImageReadOpsV1) (CommitTruth, treeUnwindV1, error)) {
+	box.outcome = t.commitV1(nil, nil, func(read *C.MDBX_txn, primary error) (CommitTruth, error) {
+		defer box.finishReadSnapshotV1(read, primary)
+		verdict, unwind, err := eval(t.newImageReadOpsV1(read))
+		box.unwind = unwind
+		box.completed = true
+		return verdict, err
+	})
+}
