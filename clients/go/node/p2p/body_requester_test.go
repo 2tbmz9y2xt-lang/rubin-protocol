@@ -599,7 +599,7 @@ func TestBodyRequesterPolicyAndSources(t *testing.T) {
 		tc.mutate(&cfg)
 		reads := f.clock.readCount()
 		r, err := f.s.BeginBodyRound(ctx, cfg)
-		require(t, err == tc.want && r == nil, "%s: got r=%v err=%v, want %v", tc.name, r, err, tc.want)
+		require(t, errors.Is(err, tc.want) && r == nil, "%s: got r=%v err=%v, want %v", tc.name, r, err, tc.want)
 		require(t, (!errors.Is(tc.want, errBodySourceSet) && !errors.Is(tc.want, errBodyNilContext)) || f.clock.readCount() == reads, "%s: pre-clock refusal read clock", tc.name)
 	}
 	f.s.retireBodyPeer(f.peers[1])
