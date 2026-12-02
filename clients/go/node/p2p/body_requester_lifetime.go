@@ -9,7 +9,7 @@ import (
 var errBodyWriteUnwound = errors.New("p2p body write unwound")
 
 // registerAttemptCallbacks installs caller cancellation callbacks unlocked, rolling back on unwind or retirement.
-func (r *BodyRound) registerAttemptCallbacks(inst *bodyAttempt, undo bodyCommitUndo, expiredStops []func() bool) error {
+func (r *BodyRound) registerAttemptCallbacks(inst *bodyAttempt, undo bodyCommitUndo, retiredHead *bodyAttempt) error {
 	var stopCtx, stopRound, sig0, sig1 func() bool
 	committed := false
 	defer func() {
@@ -24,7 +24,7 @@ func (r *BodyRound) registerAttemptCallbacks(inst *bodyAttempt, undo bodyCommitU
 			stopBodyHooks([]func() bool{stopCtx, stopRound})
 		}
 	}()
-	stopBodyHooks(expiredStops)
+	stopRetiredBodyAttempts(retiredHead)
 	ref := inst.ref
 	onCtx := func() { applyBodyEnd(ref, false) }
 	stopCtx, sig0 = afterImageCancel(inst.ctx, onCtx)
@@ -78,7 +78,7 @@ func (req *bodyRequester) rollbackAdmissionLocked(inst *bodyAttempt, undo bodyCo
 		usage[i] -= undo.perPeer[i]
 		inst.round.global[i] -= undo.global[i]
 	}
-	if !undo.hadPeer && *usage == (bodyUnitVector{}) {
+	if *usage == (bodyUnitVector{}) {
 		delete(inst.round.perPeer, inst.session)
 	}
 	inst.pendingHeld = false
@@ -151,15 +151,25 @@ func (inst *bodyAttempt) preWriteEndLocked(sample func() time.Time) bodyEndReaso
 	if reason := inst.closedEndLocked(); reason.active() {
 		return reason
 	}
-	return inst.endedAtLocked(sample())
+	now := sample()
+	if reason := inst.closedEndLocked(); reason.active() {
+		return reason
+	}
+	if hasMonotonicReading(now) != hasMonotonicReading(inst.deadline) {
+		return bodyEndReason{err: errBodyPolicy}
+	}
+	return inst.endedAtLocked(now)
 }
 
 // sendSpec encodes the payload outside requester locks, acquires writeMu with preWriteEnd, and sends.
 func (r *BodyRound) sendSpec(inst *bodyAttempt, transport *peer, spec bodyRequestSpec, getBlocks *GetBlocksPayload) error {
-	returned, sendErr := false, error(nil)
+	returned, sendErr, writeErr := false, error(nil), error(nil)
 	defer func() {
 		if !returned {
 			sendErr = errBodyWriteUnwound
+		}
+		if writeErr != nil {
+			defer transport.setLastError(writeErr.Error())
 		}
 		r.finishSend(inst, sendErr)
 	}()
@@ -168,12 +178,8 @@ func (r *BodyRound) sendSpec(inst *bodyAttempt, transport *peer, spec bodyReques
 		returned = true
 		return end
 	}
-	writeErr := writeAttemptFrame(transport, command, payload)
-	if writeErr != nil {
-		defer transport.setLastError(writeErr.Error())
-		r.finishSend(inst, writeErr)
-	}
-	returned = true
+	writeAttemptFrame(transport, command, payload, &writeErr)
+	sendErr, returned = writeErr, true
 	return writeErr
 }
 
@@ -190,17 +196,16 @@ func encodeBodySpec(spec bodyRequestSpec, getBlocks *GetBlocksPayload) (string, 
 }
 
 // writeAttemptFrame writes a post-handshake frame and closes failed or unwinding connections under writeMu.
-func writeAttemptFrame(transport *peer, command string, payload []byte) error {
-	returned, writeErr := false, error(nil)
+func writeAttemptFrame(transport *peer, command string, payload []byte, outErr *error) {
+	returned := false
 	defer transport.writeMu.Unlock()
 	defer func() {
-		if !returned || writeErr != nil {
+		if !returned || *outErr != nil {
 			_ = transport.conn.Close()
 		}
 	}()
-	writeErr = transport.writePostHandshakeFrame(command, payload, time.Time{})
+	*outErr = transport.writePostHandshakeFrame(command, payload, time.Time{})
 	returned = true
-	return writeErr
 }
 
 // lockWrite acquires peer.writeMu while polling preWriteEndLocked and unlocks writeMu before hooks or resolve on refusal.
