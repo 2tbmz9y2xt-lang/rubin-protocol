@@ -84,8 +84,12 @@ func eisSeed(t *testing.T, f *eisFixture, rows []Mutation) {
 	mustEnvironment(t, r.err)
 }
 
-func eisNew(t *testing.T, height uint64, profile byte, cleanup []CleanupSpanV1) *eisFixture {
+func eisNew(t *testing.T, height uint64, profile byte, cleanup []CleanupSpanV1, branch ...byte) *eisFixture {
 	t.Helper()
+	headerBranch := byte(1)
+	if len(branch) != 0 {
+		headerBranch = branch[0]
+	}
 	s, path, _ := treeNativeStore(t)
 	f := &eisFixture{s: s, path: path, o: reservationOwner(t, 805306368), height: height}
 	f.old = TreeAuthorityV1{Authority: StorageAuthorityV1{Version: 1, ActiveProfile: StorageProfileV1(profile), ActiveGenerationID: 11, NextGenerationID: 21, Phase: 1, Lifecycle: 1}, LagGenerationID: 13}
@@ -101,7 +105,7 @@ func eisNew(t *testing.T, height uint64, profile byte, cleanup []CleanupSpanV1) 
 	var parent [32]byte
 	var rows []Mutation
 	for h := uint64(0); h <= height; h++ {
-		header := eisHeader(h, parent, 1)
+		header := eisHeader(h, parent, headerBranch)
 		hash := sha3.Sum256(header)
 		f.headers, f.hashes = append(f.headers, header), append(f.hashes, hash)
 		rows = append(rows, eisMutation(2, eisHeight(11, h), eisChain(hash, parent, h)), eisMutation(3, hash[:], header), eisMutation(4, hash[:], header), eisMutation(7, eisOwner(11, hash), CanonicalOwnerValue(h)))
@@ -1578,6 +1582,9 @@ func eiFunding(t *testing.T) {
 	if unsafe.Sizeof(Reader{}) != 216 || unsafe.Sizeof(entryInventoryStateV1{}) != 3208 || unsafe.Sizeof(entryRowAccessV1{}) != 80 || unsafe.Sizeof(EntryInventoryRowV1{}) != 208 || unsafe.Sizeof(EntryInventoryFailureV1{}) != 120 || unsafe.Sizeof(treePublicEntryV1{}) != 48 || unsafe.Sizeof(operationHold{}) != 24 || unsafe.Sizeof(TreeOperationV1{}) != 192 || unsafe.Sizeof(treePlanV1{}) != 176 || unsafe.Sizeof(treeSectionV1{}) != 168 {
 		t.Fatal("funded typed-live layout changed")
 	}
+	if unsafe.Offsetof(EntryInventoryFailureV1{}.ProjectedHeaderCanonical) != 5 || unsafe.Offsetof(EntryInventoryFailureV1{}.Generation) != 8 {
+		t.Fatal("projected header owner moved the funded failure fields")
+	}
 }
 
 func eiApplicationLifecycle(t *testing.T) {
@@ -1687,6 +1694,15 @@ func eiApplicationLifecycle(t *testing.T) {
 // eicInvoke exercises Prepare/Visit/attach through the real native owner and sole clone.
 func eicInvoke(t *testing.T, f *eisFixture, pair TreePairV1, visit func(EntryInventoryRowV1) error) (tsResult, EntryInventoryV1, *EntryInventoryFailureV1, error) {
 	t.Helper()
+	result, token, failure, visitErr := eicAttached(t, f, pair, visit)
+	if reservationLive(f.o) != 0 {
+		t.Fatal("complete ENTRY retained its operation hold")
+	}
+	return result, token, failure, visitErr
+}
+
+func eicAttached(t *testing.T, f *eisFixture, pair TreePairV1, visit func(EntryInventoryRowV1) error) (tsResult, EntryInventoryV1, *EntryInventoryFailureV1, error) {
+	t.Helper()
 	var token EntryInventoryV1
 	var failure *EntryInventoryFailureV1
 	var visitErr error
@@ -1706,9 +1722,6 @@ func eicInvoke(t *testing.T, f *eisFixture, pair TreePairV1, visit func(EntryInv
 		})
 		return nil
 	}))
-	if reservationLive(f.o) != 0 {
-		t.Fatal("complete ENTRY retained its operation hold")
-	}
 	return result, token, failure, visitErr
 }
 

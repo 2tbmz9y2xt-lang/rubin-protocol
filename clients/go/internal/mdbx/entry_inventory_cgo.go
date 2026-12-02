@@ -34,19 +34,21 @@ type EntryInventoryRowV1 struct {
 }
 
 // EntryInventoryFailureV1 owns the first actual request's inert provenance.
+// ProjectedHeaderCanonical records a proved canonical owner for a projected header point.
 // SourceError is the original interface, including nil for positive failures.
 type EntryInventoryFailureV1 struct {
-	Source      uint8
-	Artifact    uint8
-	Role        uint8
-	Access      uint8
-	Observation uint8
-	Generation  uint64
-	Height      uint64
-	Hash        [32]byte
-	Key         []byte
-	Prefix      []byte
-	SourceError error
+	Source                   uint8
+	Artifact                 uint8
+	Role                     uint8
+	Access                   uint8
+	Observation              uint8
+	ProjectedHeaderCanonical bool
+	Generation               uint64
+	Height                   uint64
+	Hash                     [32]byte
+	Key                      []byte
+	Prefix                   []byte
+	SourceError              error
 }
 
 type entryRowAccessV1 struct {
@@ -197,7 +199,7 @@ func (s *entryInventoryStateV1) visitableV1(r *Reader) bool {
 	return eligible && s.account.openV1()
 }
 
-func (s *entryInventoryStateV1) requestV1(row *EntryInventoryRowV1, access uint8, key []byte) {
+func (s *entryInventoryStateV1) requestV1(row *EntryInventoryRowV1, access uint8, key []byte, canonicalHeader bool) {
 	if s.failed {
 		return
 	}
@@ -205,6 +207,7 @@ func (s *entryInventoryStateV1) requestV1(row *EntryInventoryRowV1, access uint8
 	f.Source, f.Artifact, f.Role = row.Source, row.Artifact, row.Role
 	f.Generation, f.Height, f.Hash = row.Generation, row.Height, row.Hash
 	f.Access, f.Observation, f.SourceError = access, 0, nil
+	f.ProjectedHeaderCanonical = canonicalHeader
 	f.Key = f.Key[:copy(f.Key[:cap(f.Key)], key)]
 	f.Prefix = nil
 	if access == 2 {
@@ -263,7 +266,7 @@ func (a *entryRowAccessV1) readV1(dst []byte, offset uint64) (int, error) {
 	if s.failed {
 		return 0, largeImageInput("ENTRY inventory row is not active")
 	}
-	s.requestV1(&s.row, 3, a.key)
+	s.requestV1(&s.row, 3, a.key, false)
 	w := entryWalkV1{s: s}
 	image, literal, err := w.literalV1(entryRankV1(s.row.Artifact), a.key)
 	if err == nil && !literal {
