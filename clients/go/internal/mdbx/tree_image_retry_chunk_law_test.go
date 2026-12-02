@@ -265,6 +265,31 @@ func TestTreeImageRetryChunkStreamLaw(t *testing.T) {
 			tircCounterRec(5, 6, true, one16),
 			tircUTXORec(5, 6, 1, false, treeImageAfterLiteral, utxoVal),
 		}, errTreeImageBound},
+		{"chunk unsupported dbi rank rejected", treeImageModeChunk, 4, []treeImageRecordLaw{
+			tircCounterRec(5, 6, true, one16),
+			{kind: 1, rows: [4]treeImageRowLaw{
+				{dbi: TreeSchemaV1DBIs()[2], key: tircUTXOKey(5, 1), beforePresent: false, afterKind: treeImageAfterLiteral, literal: utxoVal},
+				{dbi: TreeSchemaV1DBIs()[2], key: tircUTXOKey(6, 1), beforePresent: false, afterKind: treeImageAfterLiteral, literal: utxoVal},
+			}},
+		}, errTreeImageInvalid},
+		{"chunk wrong counter key generation rejected", treeImageModeChunk, 4, []treeImageRecordLaw{
+			tircCounterRec(99, 6, true, one16),
+		}, errTreeImageInvalid},
+		{"chunk node invalid after kind rejected", treeImageModeChunk, 4, []treeImageRecordLaw{
+			tircCounterRec(5, 6, true, one16),
+			tircNodeRec(5, 6, 1, true, 99, nil),
+		}, errTreeImageInvalid},
+		{"chunk utxo wrong generation prefix rejected", treeImageModeChunk, 4, []treeImageRecordLaw{
+			tircCounterRec(5, 6, true, one16),
+			tircUTXORec(99, 6, 1, false, treeImageAfterLiteral, utxoVal),
+		}, errTreeImageInvalid},
+		{"chunk utxo mismatched literal lengths rejected", treeImageModeChunk, 4, []treeImageRecordLaw{
+			tircCounterRec(5, 6, true, one16),
+			{kind: 1, rows: [4]treeImageRowLaw{
+				{dbi: TreeSchemaV1DBIs()[1], key: tircUTXOKey(5, 1), beforePresent: false, afterKind: treeImageAfterLiteral, literal: utxoVal},
+				{dbi: TreeSchemaV1DBIs()[1], key: tircUTXOKey(6, 1), beforePresent: false, afterKind: treeImageAfterLiteral, literal: utxoVal[:10]},
+			}},
+		}, errTreeImageInvalid},
 	}
 
 	for _, tc := range cases {
@@ -367,5 +392,50 @@ func TestTreeImageRangeMergeContinuesToLateErrorV1(t *testing.T) {
 				t.Fatalf("drain = (%v, %v), want (false, %v)", ok, err, sentinel)
 			}
 		})
+	}
+
+	// Trailing missing key in candidate exercises exhausted-candidate ordering without short-circuiting.
+	mMiss := newImageRangeMergeV1(5, 6)
+	ok, err := mMiss.drainCursorV1(&mMiss.cursors[0][0], nil, treeImageMergeOpsV1{
+		oldNextKey: nextFrom([][]byte{k1, k2}),
+		nextKey:    nextFrom([][]byte{k1}),
+		oldEqual:   func(DBI, []byte) (bool, error) { return true, nil },
+	})
+	if ok || err != nil {
+		t.Fatalf("trailing missing key drain = (%v, %v), want (false, nil)", ok, err)
+	}
+
+	// Initial and late cursor errors propagate cleanly from advanceRecordV1 and drainCursorV1.
+	errNext := func(uint8, []byte, []byte) ([]byte, bool, error) { return nil, false, sentinel }
+	mAdv := newImageRangeMergeV1(5, 6)
+	if ok, err := mAdv.advanceRecordV1(1, k2, tircUTXOKey(6, 3), treeImageMergeOpsV1{
+		oldNextKey: errNext,
+		nextKey:    nextFrom(nil),
+		oldEqual:   func(DBI, []byte) (bool, error) { return true, nil },
+	}); ok || !errors.Is(err, sentinel) {
+		t.Fatalf("advanceRecordV1 initial old error = (%v, %v), want (false, %v)", ok, err, sentinel)
+	}
+	mInitCur := newImageRangeMergeV1(5, 6)
+	if ok, err := mInitCur.drainCursorV1(&mInitCur.cursors[0][0], nil, treeImageMergeOpsV1{
+		oldNextKey: nextFrom(nil),
+		nextKey:    errNext,
+		oldEqual:   func(DBI, []byte) (bool, error) { return true, nil },
+	}); ok || !errors.Is(err, sentinel) {
+		t.Fatalf("drainCursorV1 initial candidate error = (%v, %v), want (false, %v)", ok, err, sentinel)
+	}
+	mLate := newImageRangeMergeV1(5, 6)
+	lateCalls := 0
+	if ok, err := mLate.drainCursorV1(&mLate.cursors[0][0], nil, treeImageMergeOpsV1{
+		oldNextKey: func(_ uint8, _, seek []byte) ([]byte, bool, error) {
+			lateCalls++
+			if lateCalls > 1 {
+				return nil, false, sentinel
+			}
+			return k1, true, nil
+		},
+		nextKey:  nextFrom([][]byte{k1}),
+		oldEqual: func(DBI, []byte) (bool, error) { return true, nil },
+	}); ok || !errors.Is(err, sentinel) {
+		t.Fatalf("drainCursorV1 late step error = (%v, %v), want (false, %v)", ok, err, sentinel)
 	}
 }

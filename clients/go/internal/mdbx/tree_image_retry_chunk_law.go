@@ -16,19 +16,6 @@ const (
 	treeImageModeChunk uint8 = 3
 )
 
-// treeImageAdmitPresentInspectV1 validates a pre-decoded authority and borrowed intent carrier
-// against old for Tag 1 retry or Tag 2 chunk (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8 and Section 6.4.1.4).
-func treeImageAdmitPresentInspectV1(tag uint8, old, next TreeAuthorityV1, nextCarrier []byte) bool {
-	switch tag {
-	case 1:
-		return treeImageAdmitRetryEnvelopeV1(old, next, nextCarrier)
-	case 2:
-		return treeImageAdmitChunkEnvelopeV1(old, next, nextCarrier)
-	default:
-		return false
-	}
-}
-
 // admitImageDescriptorRawV1 validates raw without heap allocation and checks Tag 1 first-install law.
 func admitImageDescriptorRawV1(tag uint8, raw []byte) (bool, bool) {
 	var control authorityDecodeControl
@@ -59,7 +46,10 @@ func treeImageAdmitPresentRawV1(tag uint8, old TreeAuthorityV1, raw []byte) bool
 	}
 	r := authorityReader{b: raw, ok: true, tree: true}
 	_, _, carrier := decodeTreeEnvelope(&r)
-	return r.ok && treeImageAdmitPresentInspectV1(tag, old, next, carrier)
+	if tag == 1 {
+		return r.ok && treeImageAdmitRetryEnvelopeV1(old, next, carrier)
+	}
+	return r.ok && treeImageAdmitChunkEnvelopeV1(old, next, carrier)
 }
 
 // treeImageAdmitRetryEnvelopeV1 checks Tag 1 retry transition from NONE/RECOVERY_REQUIRED with SourceIntent
@@ -73,15 +63,7 @@ func treeImageAdmitRetryEnvelopeV1(old, next TreeAuthorityV1, nextCarrier []byte
 		return false
 	}
 	g := oa.NextGenerationID
-	return all(
-		next.SourceKind == TreeSourceImageV1,
-		next.Progress.Kind == TreeProgressPartialV1,
-		na.Replay.TargetProfile == *oa.PendingTargetProfile,
-		na.Replay.TargetGenerationID == g,
-		next.TargetLagGenerationID == g+1,
-		na.NextGenerationID == g+2,
-		treeImageCommonPreservedV1(old, next, nextCarrier),
-	)
+	return all(next.SourceKind == TreeSourceImageV1, next.Progress.Kind == TreeProgressPartialV1, na.Replay.TargetProfile == *oa.PendingTargetProfile, na.Replay.TargetGenerationID == g, next.TargetLagGenerationID == g+1, na.NextGenerationID == g+2, treeImageCommonPreservedV1(old, next, nextCarrier))
 }
 
 // treeImageAdmitChunkEnvelopeV1 checks Tag 2 chunk transition from REPLAY/RECOVERY_REQUIRED/IMAGE/PARTIAL
@@ -195,6 +177,17 @@ func (s *treeImageRetryChunkStreamLaw) classifyRecord(rec treeImageRecordLaw) (u
 	}
 }
 
+// validMatchingPairLiterals bounds literal widths via ValidateTreeRow before comparing bytes.
+func validMatchingPairLiterals(r0, r1 treeImageRowLaw) bool {
+	if len(r0.literal) != len(r1.literal) {
+		return false
+	}
+	if ValidateTreeRow(r0.dbi, r0.key, r0.literal) != nil || ValidateTreeRow(r1.dbi, r1.key, r1.literal) != nil {
+		return false
+	}
+	return bytes.Equal(r0.literal, r1.literal)
+}
+
 // classifyCounterPair validates the single target counter pair on meta rank 0.
 func (s *treeImageRetryChunkStreamLaw) classifyCounterPair(r0, r1 treeImageRowLaw) (uint8, []byte, error) {
 	wantBefore := s.mode == treeImageModeChunk
@@ -205,7 +198,7 @@ func (s *treeImageRetryChunkStreamLaw) classifyCounterPair(r0, r1 treeImageRowLa
 	wantCur[0], wantLag[0] = 0x10, 0x10
 	binary.BigEndian.PutUint64(wantCur[1:], s.targetCur)
 	binary.BigEndian.PutUint64(wantLag[1:], s.targetLag)
-	if !bytes.Equal(r0.key, wantCur[:]) || !bytes.Equal(r1.key, wantLag[:]) || ValidateTreeRow(r0.dbi, r0.key, r0.literal) != nil || ValidateTreeRow(r1.dbi, r1.key, r1.literal) != nil || !bytes.Equal(r0.literal, r1.literal) {
+	if !bytes.Equal(r0.key, wantCur[:]) || !bytes.Equal(r1.key, wantLag[:]) || !validMatchingPairLiterals(r0, r1) {
 		return 0, nil, errTreeImageInvalid
 	}
 	var zero16 [16]byte
@@ -218,10 +211,10 @@ func (s *treeImageRetryChunkStreamLaw) classifyCounterPair(r0, r1 treeImageRowLa
 
 // classifyUTXOPair validates a Tag 2 chunk UTXO insert pair on rank 1, bounding key and value widths before byte comparison.
 func (s *treeImageRetryChunkStreamLaw) classifyUTXOPair(r0, r1 treeImageRowLaw) (uint8, []byte, error) {
-	if !all(s.mode == treeImageModeChunk, !r0.beforePresent, !r1.beforePresent, r0.afterKind == treeImageAfterLiteral, r1.afterKind == treeImageAfterLiteral, len(r0.literal) == len(r1.literal)) {
+	if !all(s.mode == treeImageModeChunk, !r0.beforePresent, !r1.beforePresent, r0.afterKind == treeImageAfterLiteral, r1.afterKind == treeImageAfterLiteral) {
 		return 0, nil, errTreeImageInvalid
 	}
-	if !s.pairKeysMatchTarget(44, r0.key, r1.key) || ValidateTreeRow(r0.dbi, r0.key, r0.literal) != nil || ValidateTreeRow(r1.dbi, r1.key, r1.literal) != nil || !bytes.Equal(r0.literal, r1.literal) {
+	if !s.pairKeysMatchTarget(44, r0.key, r1.key) || !validMatchingPairLiterals(r0, r1) {
 		return 0, nil, errTreeImageInvalid
 	}
 	return 1, r0.key, nil
@@ -234,12 +227,12 @@ func (s *treeImageRetryChunkStreamLaw) classifyNodePair(r0, r1 treeImageRowLaw) 
 	}
 	switch r0.afterKind {
 	case treeImageAfterLiteral:
-		if len(r0.literal) != len(r1.literal) || ValidateTreeRow(r0.dbi, r0.key, r0.literal) != nil || ValidateTreeRow(r1.dbi, r1.key, r1.literal) != nil || !bytes.Equal(r0.literal, r1.literal) {
+		if !validMatchingPairLiterals(r0, r1) {
 			return 0, nil, errTreeImageInvalid
 		}
 		return 8, r0.key, nil
 	case treeImageAfterDelete:
-		if !all(r0.beforePresent, r0.literal == nil, r1.literal == nil) || !treeValidKey(8, r0.key) || !treeValidKey(8, r1.key) {
+		if !all(r0.beforePresent, r0.literal == nil, r1.literal == nil, treeValidKey(8, r0.key), treeValidKey(8, r1.key)) {
 			return 0, nil, errTreeImageInvalid
 		}
 		return 8, r0.key, nil
@@ -281,13 +274,28 @@ func (c *treeImageRangeCursorV1) setAfter(key []byte) {
 	c.slen = n + 1
 }
 
+type treeImageMergeCursorStateV1 struct {
+	cur treeImageRangeCursorV1
+	buf [46]byte
+	ok  bool
+	n   int
+}
+
+// step advances one merge side past its current key into buf.
+func (s *treeImageMergeCursorStateV1) step(limitKey []byte, next func(uint8, []byte, []byte) ([]byte, bool, error)) error {
+	if s.ok {
+		s.cur.setAfter(s.buf[:s.n])
+	}
+	var err error
+	s.ok, s.n, err = stepMergeCursorV1(&s.cur, limitKey, next, &s.buf)
+	return err
+}
+
 // treeImageRangeMergeV1 coordinates bounded lockstep cursor merges on ranks 1 and 8 for targetCur and targetLag.
 type treeImageRangeMergeV1 struct {
 	cursors [2][2]treeImageRangeCursorV1
-	oldCur  treeImageRangeCursorV1
-	newCur  treeImageRangeCursorV1
-	oldBuf  [46]byte
-	curBuf  [46]byte
+	oldSt   treeImageMergeCursorStateV1
+	newSt   treeImageMergeCursorStateV1
 }
 
 // newImageRangeMergeV1 initializes cursors for ranks 1 and 8 across targetCur and targetLag.
@@ -346,43 +354,50 @@ func (m *treeImageRangeMergeV1) finishV1(ops treeImageMergeOpsV1) (bool, error) 
 // drainCursorV1 walks ORIGINAL OLD and candidate keys strictly before limitKey without short-circuiting mismatches.
 func (m *treeImageRangeMergeV1) drainCursorV1(c *treeImageRangeCursorV1, limitKey []byte, ops treeImageMergeOpsV1) (bool, error) {
 	dbi := TreeSchemaV1DBIs()[c.rank]
-	m.oldCur, m.newCur = *c, *c
-	okOld, nOld, err := stepMergeCursorV1(&m.oldCur, limitKey, ops.oldNextKey, &m.oldBuf)
-	if err != nil {
-		return false, err
-	}
-	okCur, nCur, err := stepMergeCursorV1(&m.newCur, limitKey, ops.nextKey, &m.curBuf)
-	if err != nil {
+	m.oldSt.cur, m.oldSt.ok, m.oldSt.n = *c, false, 0
+	m.newSt.cur, m.newSt.ok, m.newSt.n = *c, false, 0
+	if err := m.stepMergeSidesV1(0, limitKey, ops); err != nil {
 		return false, err
 	}
 	allOK := true
-	for okOld || okCur {
-		cmp := compareMergeKeysV1(okOld, m.oldBuf[:nOld], okCur, m.curBuf[:nCur])
-		if cmp == 0 {
-			eq, err := ops.oldEqual(dbi, m.oldBuf[:nOld])
-			if err != nil {
-				return false, err
-			}
-			allOK = allOK && eq
-		} else {
-			allOK = false
+	for m.oldSt.ok || m.newSt.ok {
+		ok, err := m.drainMergeStepV1(dbi, limitKey, ops)
+		if err != nil {
+			return false, err
 		}
-		if cmp <= 0 {
-			m.oldCur.setAfter(m.oldBuf[:nOld])
-			okOld, nOld, err = stepMergeCursorV1(&m.oldCur, limitKey, ops.oldNextKey, &m.oldBuf)
-			if err != nil {
-				return false, err
-			}
-		}
-		if cmp >= 0 {
-			m.newCur.setAfter(m.curBuf[:nCur])
-			okCur, nCur, err = stepMergeCursorV1(&m.newCur, limitKey, ops.nextKey, &m.curBuf)
-			if err != nil {
-				return false, err
-			}
-		}
+		allOK = allOK && ok
 	}
 	return allOK, nil
+}
+
+// drainMergeStepV1 compares the current merge pair and advances the side(s) at the lesser key.
+func (m *treeImageRangeMergeV1) drainMergeStepV1(dbi DBI, limitKey []byte, ops treeImageMergeOpsV1) (bool, error) {
+	cmp := compareMergeKeysV1(m.oldSt.ok, m.oldSt.buf[:m.oldSt.n], m.newSt.ok, m.newSt.buf[:m.newSt.n])
+	stepOK := false
+	if cmp == 0 {
+		eq, err := ops.oldEqual(dbi, m.oldSt.buf[:m.oldSt.n])
+		if err != nil {
+			return false, err
+		}
+		stepOK = eq
+	}
+	if err := m.stepMergeSidesV1(cmp, limitKey, ops); err != nil {
+		return false, err
+	}
+	return stepOK, nil
+}
+
+// stepMergeSidesV1 advances OLD when cmp <= 0 and candidate when cmp >= 0.
+func (m *treeImageRangeMergeV1) stepMergeSidesV1(cmp int, limitKey []byte, ops treeImageMergeOpsV1) error {
+	if cmp <= 0 {
+		if err := m.oldSt.step(limitKey, ops.oldNextKey); err != nil {
+			return err
+		}
+	}
+	if cmp >= 0 {
+		return m.newSt.step(limitKey, ops.nextKey)
+	}
+	return nil
 }
 
 // stepMergeCursorV1 fetches the next key strictly before limitKey into buf without retaining borrowed slices.

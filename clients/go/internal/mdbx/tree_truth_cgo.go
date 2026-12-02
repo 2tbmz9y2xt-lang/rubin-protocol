@@ -1166,12 +1166,12 @@ func (t *treeSectionV1) oldNextKeyInPrefixV1(rank uint8, prefix, seek []byte) ([
 }
 
 type treeImageReadOpsV1 struct {
-	oldEqual    func(dbi DBI, key []byte) (bool, error)
-	newEqual    func(dbi DBI, key, literal []byte) (bool, error)
-	newRowEqual func(dbi DBI, key, literal []byte, afterPresent bool) (bool, error)
-	rangeEmpty  func(rank uint8, prefix []byte) (bool, error)
-	nextKey     func(rank uint8, prefix, seek []byte) ([]byte, bool, error)
-	oldNextKey  func(rank uint8, prefix, seek []byte) ([]byte, bool, error)
+	oldEqual       func(dbi DBI, key []byte) (bool, error)
+	newEqual       func(dbi DBI, key, literal []byte) (bool, error)
+	newAbsentEqual func(dbi DBI, key []byte) (bool, error)
+	rangeEmpty     func(rank uint8, prefix []byte) (bool, error)
+	nextKey        func(rank uint8, prefix, seek []byte) ([]byte, bool, error)
+	oldNextKey     func(rank uint8, prefix, seek []byte) ([]byte, bool, error)
 }
 
 type treeImageCommitBoxV1 struct {
@@ -1183,27 +1183,22 @@ type treeImageCommitBoxV1 struct {
 
 // newImageReadOpsV1 builds sealed readback predicates comparing read against ORIGINAL OLD and literals.
 func (t *treeSectionV1) newImageReadOpsV1(read *C.MDBX_txn) treeImageReadOpsV1 {
-	newRow := func(dbi DBI, key, literal []byte, afterPresent bool) (bool, error) {
-		var expected updateImage
-		if afterPresent {
-			var err error
-			expected, err = updateOwnedImage(literal)
-			if err != nil {
-				return false, err
-			}
-		}
-		equal, err := updateNativePairEqual(read, t.handles[dbi.Rank], key, expected, false, nil, t.pairReadLimit)
-		runtime.KeepAlive(literal)
-		return equal, err
-	}
 	return treeImageReadOpsV1{
 		oldEqual: func(dbi DBI, key []byte) (bool, error) {
 			return treeOldEqualBoundedV1(t.old, read, t.handles[dbi.Rank], key, t.pairReadLimit)
 		},
 		newEqual: func(dbi DBI, key, literal []byte) (bool, error) {
-			return newRow(dbi, key, literal, true)
+			expected, err := updateOwnedImage(literal)
+			if err != nil {
+				return false, err
+			}
+			equal, err := updateNativePairEqual(read, t.handles[dbi.Rank], key, expected, false, nil, t.pairReadLimit)
+			runtime.KeepAlive(literal)
+			return equal, err
 		},
-		newRowEqual: newRow,
+		newAbsentEqual: func(dbi DBI, key []byte) (bool, error) {
+			return updateNativePairEqual(read, t.handles[dbi.Rank], key, updateImage{}, false, nil, t.pairReadLimit)
+		},
 		rangeEmpty: func(rank uint8, prefix []byte) (bool, error) {
 			return treeRangeEmptyV1(read, t.handles[rank], prefix, nil, t.pairReadLimit)
 		},

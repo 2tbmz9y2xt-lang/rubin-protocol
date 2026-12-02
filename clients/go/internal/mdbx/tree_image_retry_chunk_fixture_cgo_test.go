@@ -80,18 +80,19 @@ func TestTreeImageRetryChunkFixtureTruthV1(t *testing.T) {
 	})
 
 	t.Run("chunk crossed commit selects new", func(t *testing.T) {
-		s, _, o := tircSeedRetryStore(t, oldRetry)
-		if out := tircRunPub(s, o, 0, 1, retryAuth, 1, []treeImageRecordLaw{tircCounterRec(5, 6, false, zero16)}); out.r.err != nil {
-			t.Fatalf("seed retry: %v", out.r.err)
+		s, o, chunk1, chunk2Auth := tircSeedChunkFixture(t)
+		if out := tircRunPub(s, o, 0, 2, tircEncode(t, chunk1), 4, []treeImageRecordLaw{
+			tircCounterRec(5, 6, true, one16),
+			tircNodeRec(5, 6, 1, false, treeImageAfterLiteral, tircValidNodeVal()),
+		}); out.r.err != nil {
+			t.Fatalf("seed node for delete: %v", out.r.err)
 		}
-		chunk := nextRetry
-		chunk.Progress.Payload = []byte("c1")
-		chunkAuth := tircEncode(t, chunk)
 		var out tiOutcome
 		_, err := fixtureLargeFault(s, 12, 0, []byte{2}, func() {
-			out = tircRunPub(s, o, 0, 2, chunkAuth, 4, []treeImageRecordLaw{
+			out = tircRunPub(s, o, 0, 2, chunk2Auth, 4, []treeImageRecordLaw{
 				tircCounterRec(5, 6, true, one16),
-				tircUTXORec(5, 6, 1, false, treeImageAfterLiteral, utxoVal),
+				tircUTXORec(5, 6, 5, false, treeImageAfterLiteral, utxoVal),
+				tircNodeRec(5, 6, 1, true, treeImageAfterDelete, nil),
 			})
 		})
 		mustEnvironment(t, err)
@@ -234,18 +235,64 @@ func TestTreeImageRetryChunkFixtureSectionStagesV1(t *testing.T) {
 	utxoVal := tircValidUTXOVal()
 
 	t.Run("prewrite write snapshot drift in chunk", func(t *testing.T) {
-		s, o, _, chunk2Auth := tircSeedChunkFixture(t)
+		for _, tc := range []struct {
+			name string
+			rank uint8
+			key  []byte
+		}{
+			{"untouched rank 1 key", 1, tircUTXOKey(5, 2)},
+			{"declared counter key", 0, tircCounterKey(5)},
+			{"meta authority key", 0, []byte{2}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s, o, _, chunk2Auth := tircSeedChunkFixture(t)
+				var out tiOutcome
+				drift, err := FixtureWriteSnapshotDrift(s, tc.rank, tc.key, func() {
+					out = tircRunPub(s, o, 0, 2, chunk2Auth, 4, []treeImageRecordLaw{tircCounterRec(5, 6, true, two16)})
+				})
+				mustEnvironment(t, err)
+				if drift != 1 {
+					t.Fatalf("drift = %d, want 1", drift)
+				}
+				tircAssertEngineErr(t, out.r.err, EngineStateMismatch, codeProblem)
+				out.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
+				tircAssertTerminalNext(t, s, out.r.err)
+			})
+		}
+	})
+
+	t.Run("preflight native read errors and write begin failure", func(t *testing.T) {
+		oldRetry := tircRetryOld(5)
+		retryAuth := tircEncode(t, tircRetryNext(oldRetry))
+		zero16 := make([]byte, 16)
+		recs := []treeImageRecordLaw{tircCounterRec(5, 6, false, zero16)}
+
+		s, _, o := tircSeedRetryStore(t, oldRetry)
 		var out tiOutcome
-		drift, err := FixtureWriteSnapshotDrift(s, 1, tircUTXOKey(5, 2), func() {
-			out = tircRunPub(s, o, 0, 2, chunk2Auth, 4, []treeImageRecordLaw{tircCounterRec(5, 6, true, two16)})
+		_, err := fixtureLargeFault(s, 1, 0, []byte{2}, func() {
+			out = tircRunPub(s, o, 0, 1, retryAuth, 1, recs)
 		})
 		mustEnvironment(t, err)
-		if drift != 1 {
-			t.Fatalf("drift = %d, want 1", drift)
-		}
-		tircAssertEngineErr(t, out.r.err, EngineStateMismatch, codeProblem)
+		tircAssertEngineErr(t, out.r.err, EngineIO, int(syscall.EIO))
 		out.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
-		tircAssertTerminalNext(t, s, out.r.err)
+
+		s2, _, o2 := tircSeedRetryStore(t, oldRetry)
+		_, err = FixtureSelectedDamage(s2, o2, SelectedDamageGetEIO, 0, tircCounterKey(5), func() {
+			out = tircRunPub(s2, o2, 0, 1, retryAuth, 1, recs)
+		})
+		mustEnvironment(t, err)
+		tircAssertEngineErr(t, out.r.err, EngineIO, int(syscall.EIO))
+		out.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
+
+		s3, _, o3 := tircSeedRetryStore(t, oldRetry)
+		_, err = FixtureSelectedDamage(s3, o3, SelectedDamageWriteBeginTxnFull, 0, []byte{2}, func() {
+			out = tircRunPub(s3, o3, 0, 1, retryAuth, 1, recs)
+		})
+		mustEnvironment(t, err)
+		if out.r.err == nil {
+			t.Fatal("expected write begin failure")
+		}
+		out.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
 	})
 
 	t.Run("write failure before first mutation in p3", func(t *testing.T) {
@@ -293,21 +340,31 @@ func TestTreeImageRetryChunkFixtureSectionStagesV1(t *testing.T) {
 	})
 
 	t.Run("final verify catches undeclared target row before commit", func(t *testing.T) {
-		s, o, _, chunk2Auth := tircSeedChunkFixture(t)
-		var out tiOutcome
-		ev, err := fixtureLargeFault(s, 13, 1, tircUTXOKey(5, 9), func() {
-			out = tircRunPub(s, o, 0, 2, chunk2Auth, 4, []treeImageRecordLaw{
-				tircCounterRec(5, 6, true, two16),
-				tircUTXORec(5, 6, 3, false, treeImageAfterLiteral, utxoVal),
+		for _, tc := range []struct {
+			name string
+			key  []byte
+		}{
+			{"before yielded key", tircUTXOKey(5, 1)},
+			{"after yielded key", tircUTXOKey(5, 9)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s, o, _, chunk2Auth := tircSeedChunkFixture(t)
+				var out tiOutcome
+				ev, err := fixtureLargeFault(s, 13, 1, tc.key, func() {
+					out = tircRunPub(s, o, 0, 2, chunk2Auth, 4, []treeImageRecordLaw{
+						tircCounterRec(5, 6, true, two16),
+						tircUTXORec(5, 6, 3, false, treeImageAfterLiteral, utxoVal),
+					})
+				})
+				mustEnvironment(t, err)
+				if ev.drift != 1 || ev.commits != 0 {
+					t.Fatalf("evidence drift=%d commits=%d, want 1,0", ev.drift, ev.commits)
+				}
+				tircAssertEngineErr(t, out.r.err, EngineStateMismatch, codeProblem)
+				out.r.tuple(t, CommitTruthOld, UpdateStageWriteStartedDefinitelyPrecommit, -1)
+				tircAssertTerminalNext(t, s, out.r.err)
 			})
-		})
-		mustEnvironment(t, err)
-		if ev.drift != 1 || ev.commits != 0 {
-			t.Fatalf("evidence drift=%d commits=%d, want 1,0", ev.drift, ev.commits)
 		}
-		tircAssertEngineErr(t, out.r.err, EngineStateMismatch, codeProblem)
-		out.r.tuple(t, CommitTruthOld, UpdateStageWriteStartedDefinitelyPrecommit, -1)
-		tircAssertTerminalNext(t, s, out.r.err)
 	})
 
 	t.Run("retained abort THREAD_MISMATCH poisons Store on chunk failure", func(t *testing.T) {
@@ -379,7 +436,10 @@ func TestTreeImageRetryChunkFixtureReadbackCausesAndUnwindV1(t *testing.T) {
 		s, o, _, chunk2Auth := tircSeedChunkFixture(t)
 		var out tiOutcome
 		_, err := FixtureSelectedDamage(s, o, SelectedDamageCommitUnreadable, 1, tircUTXOKey(5, 2), func() {
-			out = tircRunPub(s, o, 0, 2, chunk2Auth, 4, []treeImageRecordLaw{tircCounterRec(5, 6, true, two16)})
+			out = tircRunPub(s, o, 0, 2, chunk2Auth, 4, []treeImageRecordLaw{
+				tircCounterRec(5, 6, true, two16),
+				tircUTXORec(5, 6, 5, false, treeImageAfterLiteral, tircValidUTXOVal()),
+			})
 		})
 		mustEnvironment(t, err)
 		out.r.tuple(t, CommitTruthUnknown, UpdateStageCommitMayHaveCrossed, -1)
@@ -417,6 +477,39 @@ func TestTreeImageRetryChunkFixtureReadbackCausesAndUnwindV1(t *testing.T) {
 		tiCheckYieldExpired(t, s, o, keptYield, tiLawToCgoRecord(tircCounterRec(5, 6, true, two16)))
 		if err := s.View(func(*Reader) error { return nil }); err == nil {
 			t.Fatal("expected consumed Store after readback unwind")
+		}
+	})
+
+	t.Run("crossing readback goexit releases snapshot once", func(t *testing.T) {
+		s, o, _, chunk2Auth := tircSeedChunkFixture(t)
+		var keptReader *Reader
+		var keptYield func(TreeImageRecordV1) error
+		pass := 0
+		ev, err := fixtureLargeFault(s, 12, 0, []byte{2}, func() {
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_ = tiCall(s, o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) {
+					return TreeImagePublicationV1{Tag: 2, Authority: chunk2Auth, RecordLimit: 4, Replay: func(r *Reader, yield func(TreeImageRecordV1) error) error {
+						pass++
+						keptReader, keptYield = r, yield
+						if pass == 5 {
+							runtime.Goexit()
+						}
+						return yield(tiLawToCgoRecord(tircCounterRec(5, 6, true, two16)))
+					}}, nil
+				})
+			}()
+			<-done
+		})
+		mustEnvironment(t, err)
+		if ev.aborts != 1 {
+			t.Fatalf("goexit unwind aborts=%d, want 1", ev.aborts)
+		}
+		tsExpiredReader(t, keptReader)
+		tiCheckYieldExpired(t, s, o, keptYield, tiLawToCgoRecord(tircCounterRec(5, 6, true, two16)))
+		if err := s.View(func(*Reader) error { return nil }); err == nil {
+			t.Fatal("expected consumed Store after readback goexit")
 		}
 	})
 }

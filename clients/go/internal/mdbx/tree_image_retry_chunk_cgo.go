@@ -86,11 +86,7 @@ func (e *treePublicEntryV1) sealRetryChunkBudgetV1(budget *treePairReadBudgetV1,
 	if err != nil {
 		return true, err
 	}
-	twoOld, err := treePairReadSizeV1(oldLen, 0, true)
-	if err != nil {
-		return false, mapImageCapacityErrV1(err)
-	}
-	return false, mapImageCapacityErrV1(budget.requireV1(max(twoOld, newLen, imageRangeWindowBytesV1)))
+	return false, requireScaledReadV1(budget, oldLen, max(newLen, imageRangeWindowBytesV1))
 }
 
 // fundRetryChunkRecordV1 checks presence synthesis and funds per-record work-read bytes on ORIGINAL OLD.
@@ -107,11 +103,24 @@ func (e *treePublicEntryV1) fundRetryChunkRecordV1(mu *sync.Mutex, budget *treeP
 		}
 		oldLens[i] = length
 	}
-	need, err := retryChunkRecordNeedV1(rec.Rows[0], oldLens[0], oldLens[1])
-	if err != nil {
-		return false, mapImageCapacityErrV1(err)
+	row := rec.Rows[0]
+	if !row.BeforePresent {
+		return false, mapImageCapacityErrV1(budget.requireV1(uint64(len(row.Literal))))
 	}
-	return false, mapImageCapacityErrV1(budget.requireV1(need))
+	var floor uint64
+	if row.AfterKind == AfterLiteral {
+		floor = uint64(len(row.Literal))
+	}
+	return false, requireScaledReadV1(budget, max(oldLens[0], oldLens[1]), floor)
+}
+
+// requireScaledReadV1 funds max(2*oldMax, floor), mapping overflow or capacity refusal to EngineCapacity.
+func requireScaledReadV1(budget *treePairReadBudgetV1, oldMax, floor uint64) error {
+	twoOld, err := treePairReadSizeV1(oldMax, 0, true)
+	if err != nil {
+		return mapImageCapacityErrV1(err)
+	}
+	return mapImageCapacityErrV1(budget.requireV1(max(twoOld, floor)))
 }
 
 // observeOldPresenceMuV1 queries ORIGINAL OLD presence and length under mu.
@@ -135,21 +144,6 @@ func checkImagePresenceV1(beforePresent, oldPresent bool) error {
 		return adapterError(operationUpdate, EngineStateMismatch, codeNotFound, nativeDiagnostic(codeNotFound), nil)
 	}
 	return nil
-}
-
-// retryChunkRecordNeedV1 computes the work-read high-water requirement for one insert, replace, or delete pair.
-func retryChunkRecordNeedV1(row Mutation, oldCurLen, oldLagLen uint64) (uint64, error) {
-	if !row.BeforePresent {
-		return uint64(len(row.Literal)), nil
-	}
-	need, err := treePairReadSizeV1(max(oldCurLen, oldLagLen), 0, true)
-	if err != nil {
-		return 0, err
-	}
-	if row.AfterKind == AfterLiteral {
-		need = max(need, uint64(len(row.Literal)))
-	}
-	return need, nil
 }
 
 type treeRetryChunkStateV1 struct {
@@ -368,7 +362,7 @@ func (st *treeRetryChunkStateV1) evalTailP5V1(ops treeImageReadOpsV1, merge *tre
 	if err != nil {
 		return false, false, err
 	}
-	eqNew, err := ops.newRowEqual(meta, []byte{2}, st.authorityBytes, true)
+	eqNew, err := ops.newEqual(meta, []byte{2}, st.authorityBytes)
 	if err != nil {
 		return false, false, err
 	}
@@ -395,7 +389,12 @@ func evalRetryChunkRecordP5V1(rec TreeImageRecordV1, ops treeImageReadOpsV1, old
 		if err != nil {
 			return false, false, err
 		}
-		eqNew, err := ops.newRowEqual(r.DBI, r.Key, r.Literal, r.AfterKind == AfterLiteral)
+		var eqNew bool
+		if r.AfterKind == AfterLiteral {
+			eqNew, err = ops.newEqual(r.DBI, r.Key, r.Literal)
+		} else {
+			eqNew, err = ops.newAbsentEqual(r.DBI, r.Key)
+		}
 		if err != nil {
 			return false, false, err
 		}

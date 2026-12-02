@@ -445,9 +445,7 @@ func TestTreeImageRetryChunkHostileV1(t *testing.T) {
 	// Fixed hold growth capacity refusal keeps Store OPEN.
 	out = tircRunPub(s, o, LaneMaxBytes-100, 1, retryAuth, 1, []treeImageRecordLaw{tircCounterRec(5, 6, false, zero16)})
 	tircAssertEngineErr(t, out.r.err, EngineCapacity, -30417)
-	if _, err := retryChunkRecordNeedV1(Mutation{BeforePresent: true}, math.MaxUint64, 0); err == nil {
-		t.Fatal("expected overflow error from retryChunkRecordNeedV1")
-	}
+	tircAssertEngineErr(t, requireScaledReadV1(&treePairReadBudgetV1{}, math.MaxUint64, 0), EngineCapacity, -30417)
 
 	// Goexit in section pass 2 cleans up section cleanly without calling t.Fatal off test goroutine.
 	wg.Add(1)
@@ -487,5 +485,42 @@ func TestTreeImageRetryChunkHostileV1(t *testing.T) {
 	out = tircRunPub(s, o, 0, 1, retryAuth, 1, []treeImageRecordLaw{tircCounterRec(5, 6, false, zero16)})
 	if out.r.err != nil || out.r.truth != CommitTruthNew {
 		t.Fatalf("retry after Goexit = (%d,%v)", out.r.truth, out.r.err)
+	}
+}
+
+func TestTreeImageRetryChunkErrorPathsV1(t *testing.T) {
+	tircAssertEngineErr(t, imageMergeErrV1(false, errTreeImageNativeKey, "d"), EngineIntegrity, codeProblem)
+
+	sentinel := errors.New("readback callback error")
+	okOld := func(DBI, []byte) (bool, error) { return true, nil }
+	okNew := func(DBI, []byte, []byte) (bool, error) { return true, nil }
+	okAbs := func(DBI, []byte) (bool, error) { return true, nil }
+	okEmpty := func(uint8, []byte) (bool, error) { return true, nil }
+
+	st := &treeRetryChunkStateV1{mode: treeImageModeRetry, targetCur: 5, targetLag: 6, authorityBytes: []byte{1}}
+	merge := newImageRangeMergeV1(5, 6)
+	for _, ops := range []treeImageReadOpsV1{
+		{oldEqual: func(DBI, []byte) (bool, error) { return false, sentinel }, newEqual: okNew, rangeEmpty: okEmpty},
+		{oldEqual: okOld, newEqual: func(DBI, []byte, []byte) (bool, error) { return false, sentinel }, rangeEmpty: okEmpty},
+		{oldEqual: okOld, newEqual: okNew, rangeEmpty: func(uint8, []byte) (bool, error) { return false, sentinel }},
+	} {
+		if _, _, err := st.evalTailP5V1(ops, &merge, true, true); !errors.Is(err, sentinel) {
+			t.Fatalf("evalTailP5V1 err = %v, want %v", err, sentinel)
+		}
+	}
+
+	litRec := tiLawToCgoRecord(tircCounterRec(5, 6, true, make([]byte, 16)))
+	delRec := tiLawToCgoRecord(tircNodeRec(5, 6, 1, true, treeImageAfterDelete, nil))
+	for _, tc := range []struct {
+		rec TreeImageRecordV1
+		ops treeImageReadOpsV1
+	}{
+		{litRec, treeImageReadOpsV1{oldEqual: func(DBI, []byte) (bool, error) { return false, sentinel }, newEqual: okNew, newAbsentEqual: okAbs}},
+		{litRec, treeImageReadOpsV1{oldEqual: okOld, newEqual: func(DBI, []byte, []byte) (bool, error) { return false, sentinel }, newAbsentEqual: okAbs}},
+		{delRec, treeImageReadOpsV1{oldEqual: okOld, newEqual: okNew, newAbsentEqual: func(DBI, []byte) (bool, error) { return false, sentinel }}},
+	} {
+		if _, _, err := evalRetryChunkRecordP5V1(tc.rec, tc.ops, true, true); !errors.Is(err, sentinel) {
+			t.Fatalf("evalRetryChunkRecordP5V1 err = %v, want %v", err, sentinel)
+		}
 	}
 }
