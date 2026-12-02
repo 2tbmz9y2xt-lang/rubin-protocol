@@ -70,7 +70,11 @@ func (e BodyRoundEnd) EndTime() time.Time { return e.endTime }
 // RetryBackoff returns the retry backoff duration captured for the ended round.
 func (e BodyRoundEnd) RetryBackoff() time.Duration { return e.retryBackoff }
 
-// BodyRoundConfig is captured by value by BeginBodyRound (RUBIN_L1_P2P_AUX.md Sections 6.5 and 6.6).
+// BodyRoundConfig is captured by value by BeginBodyRound; nothing renews the captured SourceIDs, Limits,
+// or RD. SourceIDs name distinct live connections resolved once at admission, while Limits.PerPeer and
+// Limits.Global budgets apply within the admitted round. Non-nil PrevEnd enforces PrevEnd.RetryBackoff from
+// PrevEnd.EndTime in the clock domain of ServiceConfig.Now unless DurableProgress holds or a SourceIDs
+// entry was registered after PrevEnd; nil PrevEnd applies no backoff (RUBIN_L1_P2P_AUX.md Sections 6.5 and 6.6).
 type BodyRoundConfig struct {
 	SourceIDs       []string
 	Limits          BodyLimits
@@ -183,11 +187,13 @@ type bodyCommitUndo struct {
 	hadHash, hadPeer bool
 }
 
-// BeginBodyRound admits a body-acquisition round under one Service lease. It refuses a closed Service,
-// nil ctx, nonpositive limits/lifetimes, zero/invalid PrevEnd, and empty, unknown, retired, duplicate, or
-// aliased SourceIDs pre-alloc. After one clock read and OPEN lifecycle check, it enforces RD and attempt
-// lifetime representability, PrevEnd domain/sum representability, and RetryBackoff unless DurableProgress
-// holds or a SourceIDs entry resolves to a peer registered after PrevEnd was recorded (RUBIN_L1_P2P_AUX.md Sections 6.5 and 6.6).
+// BeginBodyRound admits a body-acquisition round under one Service lease, capturing round-scoped
+// Limits.PerPeer and Limits.Global budgets. It refuses a closed Service, nil ctx, nonpositive
+// limits or lifetimes, zero or nonpositive PrevEnd fields, and empty, unknown, retired, duplicate,
+// or aliased SourceIDs pre-alloc. After one clock read and OPEN lifecycle check, it enforces RD and
+// attempt lifetime representability; when PrevEnd is nil it applies no retry backoff, and when
+// PrevEnd is non-nil it enforces domain compatibility, sum representability, and PrevEnd.RetryBackoff
+// unless DurableProgress holds or a SourceIDs entry was registered after PrevEnd (RUBIN_L1_P2P_AUX.md Sections 6.5 and 6.6).
 func (s *Service) BeginBodyRound(ctx context.Context, config BodyRoundConfig) (*BodyRound, error) {
 	if !s.acquireWork() {
 		return nil, errServiceClosed
