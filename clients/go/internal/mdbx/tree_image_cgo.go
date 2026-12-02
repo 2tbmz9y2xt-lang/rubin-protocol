@@ -589,7 +589,7 @@ func runImageStreamPassV1(stream treeImageStreamV1, publication *TreeImagePublic
 			onGoexit(primary, infra)
 		}
 	}()
-	unwind, providerErr := treeCallV1(func() error { return publication.Replay(reader, sink.yield) })
+	unwind, providerErr := treeCallV1(func() error { defer func() { _, _ = sink.expire() }(); return publication.Replay(reader, sink.yield) })
 	returned = true
 	primary, infra := finishImagePassV1(reader, sink, providerErr)
 	if unwind.kind != 0 || primary != nil {

@@ -502,7 +502,7 @@ func TestTreeImageRetryChunkHostileV1(t *testing.T) {
 
 	// Oversized 47-byte native key in drainCursorV1 returns mismatch immediately without looping.
 	merge := newImageRangeMergeV1(5, 6)
-	oversized := make([]byte, 47)
+	oversized := append(tircUTXOKey(5, 1), 1, 2, 3)
 	calls := 0
 	nextOversized := func(uint8, []byte, []byte) ([]byte, bool, error) {
 		calls++

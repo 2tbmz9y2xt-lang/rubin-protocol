@@ -191,11 +191,7 @@ func TestTreeImageRetryChunkEnvelopeLaw(t *testing.T) {
 			a.Authority.NextGenerationID = 8
 			return a
 		}, false},
-		{"retry wrong target lag gen only", 1, oldRetry, func() TreeAuthorityV1 {
-			a := nextRetry
-			a.TargetLagGenerationID, a.Authority.NextGenerationID = 7, 8
-			return a
-		}, false},
+		{"retry wrong target lag gen only", 1, oldRetry, func() TreeAuthorityV1 { a := nextRetry; a.TargetLagGenerationID = 4; return a }, false},
 		{"retry wrong next gen only", 1, oldRetry, func() TreeAuthorityV1 { a := nextRetry; a.Authority.NextGenerationID = 8; return a }, false},
 		{"retry next progress complete", 1, oldRetry, func() TreeAuthorityV1 { a := nextRetry; a.Progress.Kind = TreeProgressCompleteV1; return a }, false},
 		{"chunk valid updated payload", 2, oldChunk, func() TreeAuthorityV1 { return nextChunk }, true},
@@ -315,6 +311,10 @@ func TestTreeImageRetryChunkStreamLaw(t *testing.T) {
 		{"chunk utxo delete rejected", treeImageModeChunk, 4, []treeImageRecordLaw{
 			tircCounterRec(5, 6, true, one16),
 			tircUTXORec(5, 6, 1, false, treeImageAfterDelete, nil),
+		}, errTreeImageInvalid},
+		{"chunk present utxo delete rejected", treeImageModeChunk, 4, []treeImageRecordLaw{
+			tircCounterRec(5, 6, true, one16),
+			tircUTXORec(5, 6, 1, true, treeImageAfterDelete, nil),
 		}, errTreeImageInvalid},
 		{"chunk node absent delete rejected", treeImageModeChunk, 4, []treeImageRecordLaw{
 			tircCounterRec(5, 6, true, one16),
