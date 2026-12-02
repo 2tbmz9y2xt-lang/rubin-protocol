@@ -117,19 +117,12 @@ func (p *stubHistoricalProvider) WithHistoricalView(_ context.Context, fn func(H
 }
 
 func newHistoricalTestPeer(provider HistoricalCanonicalViewProvider, batchSize uint64, conn *scriptedConn) *peer {
-	runtimeCfg := node.DefaultPeerRuntimeConfig("devnet", 8)
-	svc := &Service{
-		cfg: ServiceConfig{
-			GetBlocksBatchSize: batchSize,
-			PeerRuntimeConfig:  runtimeCfg,
-			HistoricalView:     provider,
-		},
-	}
-	return &peer{
-		conn:    conn,
-		service: svc,
-		state:   node.PeerState{Addr: "hist-test", HandshakeComplete: true},
-	}
+	svc := &Service{cfg: ServiceConfig{
+		GetBlocksBatchSize: batchSize,
+		PeerRuntimeConfig:  node.DefaultPeerRuntimeConfig("devnet", 8),
+		HistoricalView:     provider,
+	}}
+	return &peer{conn: conn, service: svc, state: node.PeerState{Addr: "hist-test", HandshakeComplete: true}}
 }
 
 func mustBuildGetBlocksRaw(count uint16, locatorBytesLen int, stopHash [32]byte) []byte {
@@ -546,7 +539,7 @@ func TestHistoricalServingEnumeration(t *testing.T) {
 	})
 }
 
-func runServiceCanceledCtxCase(t *testing.T) {
+func initGenesisTestChain(t *testing.T) (*node.ChainState, *node.BlockStore, *node.SyncEngine, node.SyncConfig) {
 	t.Helper()
 	dir := t.TempDir()
 	cs := node.NewChainState()
@@ -568,21 +561,47 @@ func runServiceCanceledCtxCase(t *testing.T) {
 	if _, err := se.ApplyBlock(node.DevnetGenesisBlockBytes(), nil); err != nil {
 		t.Fatalf("ApplyBlock(genesis): %v", err)
 	}
+	return cs, bs, se, syncCfg
+}
+
+func storeTaggedTestBlock(t *testing.T, store *node.BlockStore, tag uint64) (string, [32]byte) {
+	t.Helper()
+	header := make([]byte, consensus.BLOCK_HEADER_BYTES)
+	binary.LittleEndian.PutUint64(header[consensus.BLOCK_HEADER_BYTES-8:], tag)
+	hash, err := consensus.BlockHash(header)
+	if err != nil {
+		t.Fatalf("BlockHash(%d): %v", tag, err)
+	}
+	if err := store.StoreBlock(hash, header, []byte("blk")); err != nil {
+		t.Fatalf("StoreBlock(%d): %v", tag, err)
+	}
+	return hex.EncodeToString(hash[:]), hash
+}
+
+func startHistoricalTestService(t *testing.T, ctx context.Context, bs *node.BlockStore, se *node.SyncEngine, syncCfg node.SyncConfig) *Service {
+	t.Helper()
 	runtimeCfg := node.DefaultPeerRuntimeConfig("devnet", 8)
 	svc, err := NewService(ServiceConfig{
-		BindAddr: "127.0.0.1:0", PeerRuntimeConfig: runtimeCfg,
-		PeerManager: node.NewPeerManager(runtimeCfg), SyncConfig: syncCfg,
-		SyncEngine: se, BlockStore: bs, TxMetadataFunc: testHarnessDefaultTxMetadata,
+		BindAddr: "127.0.0.1:0", GenesisHash: node.DevnetGenesisBlockHash(),
+		PeerRuntimeConfig: runtimeCfg, PeerManager: node.NewPeerManager(runtimeCfg),
+		SyncConfig: syncCfg, SyncEngine: se, BlockStore: bs, TxMetadataFunc: testHarnessDefaultTxMetadata,
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
-	canceledCtx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if err := svc.Start(canceledCtx); err != nil {
-		t.Fatalf("Start(canceledCtx): %v", err)
+	if err := svc.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
 	}
 	t.Cleanup(func() { _ = svc.Close() })
+	return svc
+}
+
+func runServiceCanceledCtxCase(t *testing.T) {
+	t.Helper()
+	_, bs, se, syncCfg := initGenesisTestChain(t)
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	svc := startHistoricalTestService(t, canceledCtx, bs, se, syncCfg)
 	conn := &scriptedConn{}
 	p := &peer{conn: conn, service: svc, state: node.PeerState{Addr: "canceled-svc", HandshakeComplete: true}}
 	if _, err := p.blockInventoryAfterLocators(GetBlocksPayload{}); !errors.Is(err, context.Canceled) {
@@ -665,14 +684,34 @@ func runHeaderBatchFallbackCase(t *testing.T, view HistoricalViewSnapshot) {
 
 type precheckCancelContext struct {
 	context.Context
-	cancel context.CancelFunc
-	calls  atomic.Int32
+	cancel         context.CancelFunc
+	store          *node.BlockStore
+	branch         []string
+	calls          atomic.Int32
+	writerDone     chan error
+	writerEarly    atomic.Bool
+	writerEarlyErr atomic.Pointer[error]
 }
 
 func (c *precheckCancelContext) Err() error {
-	if c.calls.Add(1) == 1 {
+	switch c.calls.Add(1) {
+	case 1:
 		c.cancel()
 		return nil
+	case 2:
+		if c.store != nil {
+			go func() { c.writerDone <- c.store.RestoreCanonicalIndex(c.branch) }()
+			timer := time.NewTimer(40 * time.Millisecond)
+			defer timer.Stop()
+			select {
+			case wErr := <-c.writerDone:
+				c.writerEarly.Store(true)
+				if wErr != nil {
+					c.writerEarlyErr.Store(&wErr)
+				}
+			case <-timer.C:
+			}
+		}
 	}
 	return c.Context.Err()
 }
@@ -681,12 +720,29 @@ func runPostLockCancelCase(t *testing.T, store *node.BlockStore) {
 	t.Helper()
 	baseCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	ctx := &precheckCancelContext{Context: baseCtx, cancel: cancel}
+	genHash := node.DevnetGenesisBlockHash()
+	ctx := &precheckCancelContext{Context: baseCtx, cancel: cancel, store: store, branch: []string{hex.EncodeToString(genHash[:])}, writerDone: make(chan error, 1)}
 	var fnCalled atomic.Bool
 	avail, err := (blockStoreHistoricalViewProvider{store: store}).WithHistoricalView(ctx, func(HistoricalViewSnapshot) error {
 		fnCalled.Store(true)
 		return nil
 	})
+	if ctx.writerEarly.Load() {
+		if errPtr := ctx.writerEarlyErr.Load(); errPtr != nil {
+			t.Fatalf("writer completed with error during second Err(): %v", *errPtr)
+		}
+		t.Fatal("writer completed during second Err() before snapshot read lock")
+	}
+	if ctx.calls.Load() >= 2 {
+		select {
+		case wErr := <-ctx.writerDone:
+			if wErr != nil {
+				t.Fatalf("RestoreCanonicalIndex after post-lock cancel: %v", wErr)
+			}
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("writer remained blocked after WithHistoricalView returned")
+		}
+	}
 	if avail || !errors.Is(err, context.Canceled) || fnCalled.Load() {
 		t.Fatalf("post-lock cancel=(avail=%v err=%v fnCalled=%v), want (false, Canceled, false)", avail, err, fnCalled.Load())
 	}
@@ -889,6 +945,41 @@ func startCoherenceReaders(
 	return closeStop, wait, sawAlpha, sawBeta, errCh
 }
 
+func waitCoherenceFlags(
+	t *testing.T,
+	errCh <-chan error,
+	waitWorkers func(*testing.T),
+	flags []atomic.Bool,
+	timeout time.Duration,
+	requireAll bool,
+	label string,
+) {
+	t.Helper()
+	want := len(flags)
+	if !requireAll {
+		want = min(len(flags), 1)
+	}
+	for deadline := time.Now().Add(timeout); time.Now().Before(deadline); runtime.Gosched() {
+		select {
+		case err := <-errCh:
+			waitWorkers(t)
+			t.Fatalf("reader error before %s observation: %v", label, err)
+		default:
+		}
+		hits := 0
+		for i := range flags {
+			if flags[i].Load() {
+				hits++
+			}
+		}
+		if hits >= want {
+			return
+		}
+	}
+	waitWorkers(t)
+	t.Fatalf("timed out waiting for %s observations", label)
+}
+
 func runHistoricalViewDrainProbe(store *node.BlockStore, wantHash [32]byte, next []string) error {
 	stop := make(chan struct{})
 	var stopOnce sync.Once
@@ -1047,10 +1138,10 @@ func (p *lockProbeState) finish(probeDone <-chan error, closeStop func(), firstE
 	case pErr = <-probeDone:
 	case <-time.After(500 * time.Millisecond):
 		closeStop()
-		if err := <-probeDone; err != nil && firstErr == nil {
-			firstErr = err
+		if firstErr != nil {
+			return false, firstErr
 		}
-		pErr = errors.New("probe did not stop after barrier exit")
+		return false, errors.New("probe did not stop after barrier exit")
 	}
 	if firstErr != nil {
 		return false, firstErr
@@ -1126,17 +1217,15 @@ func TestHistoricalServingCoherence(t *testing.T) {
 		t.Cleanup(release)
 		var observedActive, observedReleased bool
 		var once sync.Once
-		conn := &scriptedConn{
-			writeHook: func(n int) {
-				if n != 1 {
-					return
-				}
-				observedActive = provider.active.Load()
-				observedReleased = provider.releases.Load() == 1
-				once.Do(func() { close(writeEntered) })
-				<-releaseWrite
-			},
+		writeHook := func(n int) {
+			if n != 1 {
+				return
+			}
+			observedActive, observedReleased = provider.active.Load(), provider.releases.Load() == 1
+			once.Do(func() { close(writeEntered) })
+			<-releaseWrite
 		}
+		conn := &scriptedConn{writeHook: writeHook}
 		p := newHistoricalTestPeer(provider, 10, conn)
 		done := make(chan error, 1)
 		go func() {
@@ -1151,8 +1240,13 @@ func TestHistoricalServingCoherence(t *testing.T) {
 		provider.view = newLinearStubView(1)
 		provider.mu.Unlock()
 		release()
-		if err := <-done; err != nil {
-			t.Fatalf("handleGetBlocks: %v", err)
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("handleGetBlocks: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("handleGetBlocks did not finish after release")
 		}
 		if observedActive || !observedReleased {
 			t.Fatalf("view active during Write: active=%v released=%v", observedActive, observedReleased)
@@ -1209,23 +1303,6 @@ func TestHistoricalServingCoherence(t *testing.T) {
 	})
 
 	t.Run("two open services sharing sync engine keep branch coherence under reorg", func(t *testing.T) {
-		target := consensus.POW_LIMIT
-		initChain := func(dir string) (*node.ChainState, *node.BlockStore, *node.SyncEngine, node.SyncConfig) {
-			cs := node.NewChainState()
-			bs, err := node.CreateBlockStore(node.BlockStorePath(dir))
-			if err != nil {
-				t.Fatalf("CreateBlockStore: %v", err)
-			}
-			syncCfg := node.DefaultSyncConfig(&target, node.DevnetGenesisChainID(), node.ChainStatePath(dir))
-			se, err := node.NewSyncEngine(cs, bs, syncCfg)
-			if err != nil {
-				t.Fatalf("NewSyncEngine: %v", err)
-			}
-			if _, err := se.ApplyBlock(node.DevnetGenesisBlockBytes(), nil); err != nil {
-				t.Fatalf("ApplyBlock(genesis): %v", err)
-			}
-			return cs, bs, se, syncCfg
-		}
 		mineBranch := func(state *node.ChainState, store *node.BlockStore, eng *node.SyncEngine, tsStart uint64, count int, step uint64) ([][]byte, [][32]byte) {
 			raws, hashes := make([][]byte, 0, count), make([][32]byte, 0, count)
 			ts := tsStart
@@ -1251,68 +1328,28 @@ func TestHistoricalServingCoherence(t *testing.T) {
 			return raws, hashes
 		}
 
-		cs, bs, se, syncCfg := initChain(t.TempDir())
-		mempool, err := node.NewMempool(cs, bs, node.DevnetGenesisChainID())
-		if err != nil {
-			t.Fatalf("NewMempool: %v", err)
-		}
-		se.SetMempool(mempool)
+		cs, bs, se, syncCfg := initGenesisTestChain(t)
 		_, wantAlpha := mineBranch(cs, bs, se, 1_777_000_000, 3, 1)
 
-		forkCS, forkBS, forkSE, _ := initChain(t.TempDir())
+		forkCS, forkBS, forkSE, _ := initGenesisTestChain(t)
 		betaBlocks, wantBeta := mineBranch(forkCS, forkBS, forkSE, 1_777_050_000, 4, 2)
 
-		runtimeCfg := node.DefaultPeerRuntimeConfig("devnet", 8)
-		mkSvc := func() *Service {
-			svc, err := NewService(ServiceConfig{
-				BindAddr: "127.0.0.1:0", GenesisHash: node.DevnetGenesisBlockHash(),
-				PeerRuntimeConfig: runtimeCfg, PeerManager: node.NewPeerManager(runtimeCfg),
-				SyncConfig: syncCfg, SyncEngine: se, BlockStore: bs, TxMetadataFunc: testHarnessDefaultTxMetadata,
-			})
-			if err != nil {
-				t.Fatalf("NewService: %v", err)
-			}
-			if err := svc.Start(context.Background()); err != nil {
-				t.Fatalf("Start: %v", err)
-			}
-			t.Cleanup(func() { _ = svc.Close() })
-			return svc
-		}
-		svcA, svcB := mkSvc(), mkSvc()
+		svcA := startHistoricalTestService(t, context.Background(), bs, se, syncCfg)
+		svcB := startHistoricalTestService(t, context.Background(), bs, se, syncCfg)
 		reqRaw, err := encodeGetBlocksPayload(GetBlocksPayload{LocatorHashes: [][32]byte{node.DevnetGenesisBlockHash()}})
 		if err != nil {
 			t.Fatalf("encodeGetBlocksPayload: %v", err)
 		}
 
 		_, waitWorkers, sawAlpha, sawBeta, errCh := startCoherenceReaders([]*Service{svcA, svcA, svcB, svcB}, reqRaw, wantAlpha, wantBeta)
-		waitObserved := func(flags []atomic.Bool, label string) {
-			for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); runtime.Gosched() {
-				select {
-				case err := <-errCh:
-					waitWorkers(t)
-					t.Fatalf("reader error before %s observation: %v", label, err)
-				default:
-				}
-				ready := true
-				for i := range flags {
-					ready = ready && flags[i].Load()
-				}
-				if ready {
-					return
-				}
-			}
-			waitWorkers(t)
-			t.Fatalf("timed out waiting for %s observations", label)
-		}
-
-		waitObserved(sawAlpha, "alpha")
+		waitCoherenceFlags(t, errCh, waitWorkers, sawAlpha, 5*time.Second, true, "alpha")
 		for _, blockBytes := range betaBlocks {
 			if _, err := se.ApplyBlockWithReorg(blockBytes, nil); err != nil {
 				waitWorkers(t)
 				t.Fatalf("reorg apply: %v", err)
 			}
 		}
-		waitObserved(sawBeta, "beta")
+		waitCoherenceFlags(t, errCh, waitWorkers, sawBeta, 5*time.Second, true, "beta")
 		waitWorkers(t)
 	})
 
@@ -1321,23 +1358,11 @@ func TestHistoricalServingCoherence(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CreateBlockStore: %v", err)
 		}
-		putTaggedHash := func(tag uint64) (string, [32]byte) {
-			header := make([]byte, consensus.BLOCK_HEADER_BYTES)
-			binary.LittleEndian.PutUint64(header[consensus.BLOCK_HEADER_BYTES-8:], tag)
-			hash, err := consensus.BlockHash(header)
-			if err != nil {
-				t.Fatalf("BlockHash(%d): %v", tag, err)
-			}
-			if err := store.StoreBlock(hash, header, []byte("blk")); err != nil {
-				t.Fatalf("StoreBlock(%d): %v", tag, err)
-			}
-			return hex.EncodeToString(hash[:]), hash
-		}
-		gHex, gHash := putTaggedHash(1)
-		a1Hex, a1Hash := putTaggedHash(2)
-		b1Hex, b1Hash := putTaggedHash(3)
-		b2Hex, b2Hash := putTaggedHash(4)
-		b3Hex, b3Hash := putTaggedHash(5)
+		gHex, gHash := storeTaggedTestBlock(t, store, 1)
+		a1Hex, a1Hash := storeTaggedTestBlock(t, store, 2)
+		b1Hex, b1Hash := storeTaggedTestBlock(t, store, 3)
+		b2Hex, b2Hash := storeTaggedTestBlock(t, store, 4)
+		b3Hex, b3Hash := storeTaggedTestBlock(t, store, 5)
 		branchAlpha, branchBeta := []string{gHex, a1Hex}, []string{gHex, b1Hex, b2Hex, b3Hex}
 		sawBlockedBeta := false
 		for attempt := 0; attempt < 5; attempt++ {
@@ -1367,29 +1392,12 @@ func TestHistoricalServingCoherence(t *testing.T) {
 		}
 		svcs := []*Service{svc, svc, svc, svc, svc, svc}
 		_, waitWorkers, sawAlpha, sawBeta, errCh := startCoherenceReaders(svcs, reqRaw, [][32]byte{a1Hash}, [][32]byte{b1Hash, b2Hash, b3Hash})
-		waitSeen := func(flags []atomic.Bool, label string) {
-			for deadline := time.Now().Add(500 * time.Millisecond); time.Now().Before(deadline); runtime.Gosched() {
-				select {
-				case err := <-errCh:
-					waitWorkers(t)
-					t.Fatal(err)
-				default:
-				}
-				for i := range flags {
-					if flags[i].Load() {
-						return
-					}
-				}
-			}
-			waitWorkers(t)
-			t.Fatalf("missing asymmetric branch observation: %s", label)
-		}
-		waitSeen(sawAlpha, "alpha")
+		waitCoherenceFlags(t, errCh, waitWorkers, sawAlpha, 500*time.Millisecond, false, "alpha")
 		if err := store.RestoreCanonicalIndex(branchBeta); err != nil {
 			waitWorkers(t)
 			t.Fatal(err)
 		}
-		waitSeen(sawBeta, "beta")
+		waitCoherenceFlags(t, errCh, waitWorkers, sawBeta, 500*time.Millisecond, false, "beta")
 		for i := 0; i < 30; i++ {
 			select {
 			case err := <-errCh:
@@ -1414,21 +1422,9 @@ func TestHistoricalServingCoherence(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CreateBlockStore: %v", err)
 		}
-		putTagged := func(tag uint64) (string, [32]byte) {
-			header := make([]byte, consensus.BLOCK_HEADER_BYTES)
-			binary.LittleEndian.PutUint64(header[consensus.BLOCK_HEADER_BYTES-8:], tag)
-			h, err := consensus.BlockHash(header)
-			if err != nil {
-				t.Fatalf("BlockHash(%d): %v", tag, err)
-			}
-			if err := store.StoreBlock(h, header, []byte("blk")); err != nil {
-				t.Fatalf("StoreBlock(%d): %v", tag, err)
-			}
-			return hex.EncodeToString(h[:]), h
-		}
-		gHex, _ := putTagged(11)
-		aHex, aHash := putTagged(12)
-		bHex, bHash := putTagged(13)
+		gHex, _ := storeTaggedTestBlock(t, store, 11)
+		aHex, aHash := storeTaggedTestBlock(t, store, 12)
+		bHex, bHash := storeTaggedTestBlock(t, store, 13)
 		branchA, branchB := []string{gHex, aHex}, []string{gHex, bHex}
 		for round := 0; round < 24; round++ {
 			cur, next, want := branchA, branchB, aHash
