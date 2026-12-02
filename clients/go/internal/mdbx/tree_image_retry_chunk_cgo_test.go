@@ -5,6 +5,7 @@ package mdbx
 import (
 	"bytes"
 	"errors"
+	"math"
 	"runtime"
 	"sync"
 	"testing"
@@ -259,6 +260,31 @@ func TestTreeImageRetryChunkHostileV1(t *testing.T) {
 			return TreeImagePublicationV1{Tag: 1, Authority: retryAuth, RecordLimit: 1, Replay: func(*Reader, func(TreeImageRecordV1) error) error {
 				runtime.Goexit()
 				return nil
+			}}, nil
+		})
+	}()
+	wg.Wait()
+
+	// Fixed hold growth capacity refusal keeps Store OPEN.
+	if out := tircRunPub(s, o, LaneMaxBytes-100, 1, retryAuth, 1, []treeImageRecordLaw{tircCounterRec(5, 6, false, zero16)}); !errors.Is(out.r.err, errOperationReservationCapacity) {
+		t.Fatalf("fixed hold refusal = %v, want errOperationReservationCapacity", out.r.err)
+	}
+	if _, err := retryChunkRecordNeedV1(Mutation{BeforePresent: true}, math.MaxUint64, 0); err == nil {
+		t.Fatal("expected overflow error from retryChunkRecordNeedV1")
+	}
+
+	// Goexit in section pass 2 cleans up section cleanly without calling t.Fatal off test goroutine.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		passes := 0
+		_ = tiCall(s, o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) {
+			return TreeImagePublicationV1{Tag: 1, Authority: retryAuth, RecordLimit: 1, Replay: func(_ *Reader, yield func(TreeImageRecordV1) error) error {
+				passes++
+				if passes == 2 {
+					runtime.Goexit()
+				}
+				return yield(tiLawToCgoRecord(tircCounterRec(5, 6, false, zero16)))
 			}}, nil
 		})
 	}()

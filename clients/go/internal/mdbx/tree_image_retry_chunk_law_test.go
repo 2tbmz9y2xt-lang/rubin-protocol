@@ -176,6 +176,10 @@ func TestTreeImageRetryChunkEnvelopeLaw(t *testing.T) {
 		}, false},
 		{"chunk changed exclusion", 2, func() TreeAuthorityV1 { a := oldChunk; a.Authority.ExcludedInvalidBranch = branchA; return a }(), func() TreeAuthorityV1 { a := nextChunk; a.Authority.ExcludedInvalidBranch = branchB; return a }, false},
 		{"chunk changed next gen", 2, oldChunk, func() TreeAuthorityV1 { a := nextChunk; a.Authority.NextGenerationID = 9; return a }, false},
+		{"retry next wrong phase", 1, oldRetry, func() TreeAuthorityV1 { return oldRetry }, false},
+		{"retry changed active profile", 1, oldRetry, func() TreeAuthorityV1 { a := nextRetry; a.Authority.ActiveProfile = StorageProfilePrunedV1; return a }, false},
+		{"chunk valid nil intent", 2, func() TreeAuthorityV1 { a := oldChunk; a.SourceIntent = nil; return a }(), func() TreeAuthorityV1 { a := nextChunk; a.SourceIntent = nil; return a }, true},
+		{"chunk next wrong phase", 2, oldChunk, func() TreeAuthorityV1 { return oldRetry }, false},
 		{"tag 3 refused", 3, oldChunk, func() TreeAuthorityV1 { return nextChunk }, false},
 		{"tag 4 refused", 4, oldChunk, func() TreeAuthorityV1 { return nextChunk }, false},
 	}
@@ -270,5 +274,8 @@ func TestTreeImageRetryChunkStreamLaw(t *testing.T) {
 				t.Fatalf("got err %v, want %v", got, tc.wantErr)
 			}
 		})
+	}
+	if err := (&treeImageRetryChunkStreamLaw{mode: treeImageModeRetry, seenCounter: true, count: 2}).finish(); !errors.Is(err, errTreeImageInvalid) {
+		t.Fatalf("retry count 2 finish = %v, want errTreeImageInvalid", err)
 	}
 }
