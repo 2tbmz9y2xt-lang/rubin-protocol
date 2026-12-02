@@ -47,8 +47,9 @@ type TreeImagePublicationV1 struct {
 }
 
 // TreeImageRecordV1 is the record union passed to the yield callback of TreeImagePublicationV1.Replay:
-// Kind 1 carries a role Mutation pair in Rows[0..1] with Rows[2..3] and Consulted Go-zero; Kind 4 carries
-// Consulted with Rows[0..3] Go-zero.
+// Kind 1 carries a role Mutation pair in Rows[0..1] with Rows[2..3] and Consulted Go-zero; Kind 2 carries
+// a rank 2 and rank 7 quartet in Rows[0..3] with Consulted Go-zero; Kind 3 carries one shared row in Rows[0]
+// with Rows[1..3] and Consulted Go-zero; Kind 4 carries Consulted with Rows[0..3] Go-zero.
 type TreeImageRecordV1 struct {
 	Kind      uint8
 	Rows      [4]Mutation
@@ -123,10 +124,10 @@ func (e *treePublicEntryV1) publicationV1(lane bool, saved error, planner func(*
 }
 
 // publicationDispatchV1 gates descriptor checks, saved hold closure refusal, meta key 0x02 read,
-// and Tag 1 first-install law dispatch before reservation growth, Authority copy, or Replay.
+// and Tag 1, Tag 3, or Tag 4 law dispatch before reservation growth, Authority copy, or Replay.
 func (e *treePublicEntryV1) publicationDispatchV1(lane bool, saved error, publication *TreeImagePublicationV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
 	s := e.store
-	authority, ok := publicationDescriptorV1(lane, publication)
+	authority, carrier, ok := publicationDescriptorV1(lane, publication)
 	if !ok {
 		publication.Authority = nil
 		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, updateInvalidBatch(), false)
@@ -135,29 +136,44 @@ func (e *treePublicEntryV1) publicationDispatchV1(lane bool, saved error, public
 		publication.Authority = nil
 		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, saved, false)
 	}
-	_, present, err := treeAuthorityRead(e.old, s.dbis, s.config, s.databaseID, operationUpdate)
+	oldAuth, present, err := treeAuthorityRead(e.old, s.dbis, s.config, s.databaseID, operationUpdate)
 	if err != nil {
 		publication.Authority = nil
 		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, err, true)
 	}
-	if publication.Tag != 1 || present || !treeImageAdmitEnvelopeV1(authority) {
-		publication.Authority = nil
-		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, updateInvalidBatch(), false)
+	return e.publicationRouteV1(present, oldAuth, authority, carrier, publication)
+}
+
+// publicationRouteV1 dispatches admitted Tag 1, Tag 3, or Tag 4 publications after key 0x02 read.
+func (e *treePublicEntryV1) publicationRouteV1(present bool, oldAuth, authority TreeAuthorityV1, carrier []byte, publication *TreeImagePublicationV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
+	if publication.Tag == 1 && !present && treeImageAdmitEnvelopeV1(authority) {
+		return e.runFirstInstallV1(publication)
 	}
-	return e.runFirstInstallV1(publication)
+	if (publication.Tag == 3 || publication.Tag == 4) && present && treeImageAdmitHistoryCompleteInspectV1(publication.Tag, oldAuth, authority, carrier) {
+		return e.runHistoryCompleteV1(oldAuth, publication)
+	}
+	publication.Authority = nil
+	return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, e.store.abortReadLocked(e.old, updateInvalidBatch(), false)
 }
 
 // publicationDescriptorV1 checks Tag 1..4, non-nil Replay, positive RecordLimit, lane ceiling,
 // and borrowed Authority inspection without allocating or reading Store or account state.
-func publicationDescriptorV1(lane bool, publication *TreeImagePublicationV1) (TreeAuthorityV1, bool) {
+func publicationDescriptorV1(lane bool, publication *TreeImagePublicationV1) (TreeAuthorityV1, []byte, bool) {
 	if publication.Tag < 1 || publication.Tag > 4 || publication.Replay == nil || publication.RecordLimit == 0 || !lane {
-		return TreeAuthorityV1{}, false
+		return TreeAuthorityV1{}, nil, false
 	}
-	return decodeInspectAuthorityV1(publication.Authority)
+	return decodeInspectAuthorityCarrierV1(publication.Authority)
 }
 
 // decodeInspectAuthorityV1 borrows raw to validate and project envelope fields without copying payloads.
 func decodeInspectAuthorityV1(raw []byte) (TreeAuthorityV1, bool) {
+	authority, _, ok := decodeInspectAuthorityCarrierV1(raw)
+	return authority, ok
+}
+
+// decodeInspectAuthorityCarrierV1 borrows raw to validate and project envelope fields and the
+// borrowed SourceIntent payload carrier without copying payloads.
+func decodeInspectAuthorityCarrierV1(raw []byte) (TreeAuthorityV1, []byte, bool) {
 	var control authorityDecodeControl
 	control.ordinary.Cursor = &control.cursor
 	control.ordinary.CapturedSelectedSide = &control.selected
@@ -166,7 +182,12 @@ func decodeInspectAuthorityV1(raw []byte) (TreeAuthorityV1, bool) {
 	control.failure.FailedBlockHash = &control.hash
 	var inspection authorityInspection
 	authority, err := decodeTreeAuthorityV1(raw, &control, &inspection)
-	return authority, err == nil
+	if err != nil {
+		return TreeAuthorityV1{}, nil, false
+	}
+	r := authorityReader{b: raw, ok: true}
+	_, _, carrier := decodeTreeEnvelope(&r)
+	return authority, carrier, r.ok
 }
 
 // imageFixedBytesV1 returns authorityBytes + 4096 + 1184 fixed hold bytes, or capacity failure on uint64 wrap.
@@ -562,10 +583,22 @@ func sealImageBudgetV1(budget *treePairReadBudgetV1, authorityLen uint64) error 
 	return budget.requireV1(imageRangeWindowBytesV1)
 }
 
-// runImageReplayPassV1 runs one Replay pass with fresh expiring Reader and sink admission guards.
+// treeImageStreamV1 is the stream law validator used by treeImageSinkV1.
+type treeImageStreamV1 interface {
+	admitRecord(treeImageRecordLaw) error
+	finish() error
+}
+
+// runImageReplayPassV1 runs one Tag 1 Replay pass with fresh expiring Reader and sink admission guards.
 func runImageReplayPassV1(dbID [32]byte, publication *TreeImagePublicationV1, newReader func() *Reader, onAdmit func(*sync.Mutex, TreeImageRecordV1) (bool, error), onGoexit func(error, bool)) (treeUnwindV1, error, bool) {
+	stream := &treeImageStreamLaw{databaseID: dbID, limit: publication.RecordLimit}
+	return runImageStreamPassV1(stream, publication, newReader, onAdmit, onGoexit)
+}
+
+// runImageStreamPassV1 runs one Replay pass for stream with fresh expiring Reader and sink guards.
+func runImageStreamPassV1(stream treeImageStreamV1, publication *TreeImagePublicationV1, newReader func() *Reader, onAdmit func(*sync.Mutex, TreeImageRecordV1) (bool, error), onGoexit func(error, bool)) (treeUnwindV1, error, bool) {
 	reader := newReader()
-	sink := &treeImageSinkV1{active: true, oldMu: &reader.getMu, stream: treeImageStreamLaw{databaseID: dbID, limit: publication.RecordLimit}, onAdmit: onAdmit}
+	sink := &treeImageSinkV1{active: true, oldMu: &reader.getMu, stream: stream, onAdmit: onAdmit}
 	returned := false
 	defer func() {
 		if !returned {
@@ -605,7 +638,7 @@ type treeImageSinkV1 struct {
 	mu      sync.Mutex
 	active  bool
 	oldMu   *sync.Mutex
-	stream  treeImageStreamLaw
+	stream  treeImageStreamV1
 	refusal error
 	infra   bool
 	onAdmit func(*sync.Mutex, TreeImageRecordV1) (bool, error)

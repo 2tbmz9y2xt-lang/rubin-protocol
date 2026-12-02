@@ -1120,9 +1120,10 @@ func (t *treeSectionV1) rangeEmptyV1(rank uint8, prefix []byte) (bool, error) {
 }
 
 type treeImageReadOpsV1 struct {
-	oldEqual   func(dbi DBI, key []byte) (bool, error)
-	newEqual   func(dbi DBI, key, literal []byte) (bool, error)
-	rangeEmpty func(rank uint8, prefix []byte) (bool, error)
+	oldEqual       func(dbi DBI, key []byte) (bool, error)
+	newEqual       func(dbi DBI, key, literal []byte) (bool, error)
+	rangeEmpty     func(rank uint8, prefix []byte) (bool, error)
+	reverseOwnerOK func(targetCur, targetLag uint64) (bool, error)
 }
 
 type treeImageCommitBoxV1 struct {
@@ -1150,6 +1151,9 @@ func (t *treeSectionV1) newImageReadOpsV1(read *C.MDBX_txn) treeImageReadOpsV1 {
 		rangeEmpty: func(rank uint8, prefix []byte) (bool, error) {
 			return treeRangeEmptyV1(read, t.handles[rank], prefix, nil, t.pairReadLimit)
 		},
+		reverseOwnerOK: func(targetCur, targetLag uint64) (bool, error) {
+			return treeCheckReversePairV1(read, t.handles, targetCur, targetLag, nil, t.pairReadLimit)
+		},
 	}
 }
 
@@ -1175,4 +1179,102 @@ func (t *treeSectionV1) commitImageV1(box *treeImageCommitBoxV1, eval func(ops t
 		box.completed = true
 		return verdict, err
 	})
+}
+
+// imageNotFoundErrorV1 synthesizes a D2305 NOTFOUND StateMismatch update error.
+func imageNotFoundErrorV1() error {
+	return adapterError(operationUpdate, EngineStateMismatch, codeNotFound, nativeDiagnostic(codeNotFound), nil)
+}
+
+// imageKeyExistErrorV1 synthesizes a D2305 KEYEXIST StateMismatch update error.
+func imageKeyExistErrorV1() error {
+	return adapterError(operationUpdate, EngineStateMismatch, codeKeyExist, nativeDiagnostic(codeKeyExist), nil)
+}
+
+// imageOldPresenceV1 reports whether (dbi, key) is present in ORIGINAL OLD and its byte length.
+func imageOldPresenceV1(old *C.MDBX_txn, dbis [9]C.MDBX_dbi, dbi DBI, key []byte) (bool, uint64, error) {
+	image, err := updateNativeImage(old, dbis[dbi.Rank], key)
+	if err != nil {
+		return false, 0, err
+	}
+	return image.present, uint64(image.length), nil
+}
+
+// imageOldMatchLiteralV1 compares an already-funded ORIGINAL OLD row against literal using old=false window n.
+func imageOldMatchLiteralV1(old *C.MDBX_txn, dbis [9]C.MDBX_dbi, dbi DBI, key, literal []byte, budget *treePairReadBudgetV1) (bool, error) {
+	expected, err := updateOwnedImage(literal)
+	if err != nil {
+		return false, err
+	}
+	equal, err := updateNativePairEqual(old, dbis[dbi.Rank], key, expected, false, budget, 0)
+	runtime.KeepAlive(literal)
+	return equal, err
+}
+
+// writeLiteralPriorV1 writes one literal row with explicit prior-presence delete-then-put semantics.
+func (t *treeSectionV1) writeLiteralPriorV1(dbi DBI, key, literal []byte, prior bool) error {
+	target := treeTargetV1{dbi: dbi, key: key, after: treeImageV1{present: true, value: literal}}
+	return t.writeTargetV1(target, prior)
+}
+
+// treeCheckReversePairV1 checks reverse-owner rank 7 -> rank 2 bijection for targetCur and targetLag.
+func treeCheckReversePairV1(txn *C.MDBX_txn, handles [9]C.MDBX_dbi, targetCur, targetLag uint64, budget *treePairReadBudgetV1, limit uint64) (bool, error) {
+	okCur, err := treeCheckReverseOwnerV1(txn, handles, targetCur, budget, limit)
+	if err != nil {
+		return false, err
+	}
+	okLag, err := treeCheckReverseOwnerV1(txn, handles, targetLag, budget, limit)
+	return okCur && okLag, err
+}
+
+// treeCheckReverseOwnerV1 walks rank 7 prefix gen(8) in O(1) RAM and verifies each rank 2 owner row.
+func treeCheckReverseOwnerV1(txn *C.MDBX_txn, handles [9]C.MDBX_dbi, gen uint64, budget *treePairReadBudgetV1, limit uint64) (bool, error) {
+	var prefix [8]byte
+	for i := range 8 {
+		prefix[7-i] = byte(gen >> (8 * i))
+	}
+	seek := prefix[:]
+	var nextSeek [41]byte
+	for {
+		k, v, ok, err := treeReadNextBoundedV1(txn, handles[7], seek, budget, limit)
+		if err != nil || !ok || !bytes.HasPrefix(k, prefix[:]) {
+			return err == nil, err
+		}
+		match, err := treeCheckReverseEntryV1(txn, handles[2], prefix, k, v.value, budget, limit)
+		if err != nil || !match {
+			return false, err
+		}
+		copy(nextSeek[:40], k)
+		nextSeek[40] = 0
+		seek = nextSeek[:]
+	}
+}
+
+// treeCheckReverseEntryV1 verifies one rank 7 (gen,hash)->height entry against its rank 2 owner row.
+func treeCheckReverseEntryV1(txn *C.MDBX_txn, rank2 C.MDBX_dbi, prefix [8]byte, k, v []byte, budget *treePairReadBudgetV1, limit uint64) (bool, error) {
+	if len(k) != 40 || len(v) != 8 {
+		return false, nil
+	}
+	var r2Key [16]byte
+	copy(r2Key[:8], prefix[:])
+	copy(r2Key[8:], v)
+	r2, err := treeReadPointBoundedV1(txn, rank2, r2Key[:], budget, limit)
+	if err != nil {
+		return false, err
+	}
+	return r2.present && len(r2.value) >= 32 && bytes.Equal(r2.value[:32], k[8:40]), nil
+}
+
+// checkReverseOwnerV1 rejects reverse-owner rank 7 shape violations with EngineStateMismatch and diag.
+func (t *treeSectionV1) checkReverseOwnerV1(targetCur, targetLag uint64, diag string) error {
+	budget := treePairReadBudgetV1{credit: t.pairReadLimit, ledger: t.ledger}
+	defer t.publishReadV1(&budget)
+	ok, err := treeCheckReversePairV1(t.write, t.handles, targetCur, targetLag, &budget, 0)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return adapterError(operationUpdate, EngineStateMismatch, codeProblem, diag, nil)
+	}
+	return nil
 }

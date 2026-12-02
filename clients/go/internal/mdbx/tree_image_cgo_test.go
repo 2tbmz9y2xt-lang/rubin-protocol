@@ -909,7 +909,7 @@ func tiAdmissionDispatch(t *testing.T) {
 		name    string
 		present bool
 		tag     uint8
-	}{{"tag 1 present authority", true, 1}, {"tag 2 present authority", true, 2}, {"tag 2 empty store", false, 2}, {"tag 3 empty store", false, 3}, {"tag 4 empty store", false, 4}} {
+	}{{"tag 1 present authority", true, 1}, {"tag 2 present authority", true, 2}, {"tag 2 empty store", false, 2}, {"tag 3 empty store", false, 3}, {"tag 3 stable authority", true, 3}, {"tag 4 empty store", false, 4}, {"tag 4 stable authority", true, 4}} {
 		t.Run(row.name, func(t *testing.T) {
 			s, path, _ := treeNativeStore(t)
 			o := reservationOwner(t, MinReservationLimit)
@@ -1811,7 +1811,7 @@ func makeRetainingImageSink(dbID [32]byte, latchMode string) (*treeImageSinkV1, 
 	sink := &treeImageSinkV1{
 		active: true,
 		oldMu:  new(sync.Mutex),
-		stream: treeImageStreamLaw{databaseID: dbID, limit: 6},
+		stream: &treeImageStreamLaw{databaseID: dbID, limit: 6},
 		onAdmit: func(*sync.Mutex, TreeImageRecordV1) (bool, error) {
 			if retained[0] == 0xff || latchMode == "onAdmit" {
 				return false, admitErr

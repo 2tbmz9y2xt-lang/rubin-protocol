@@ -1,0 +1,379 @@
+package mdbx
+
+import (
+	"bytes"
+	"encoding/binary"
+)
+
+// treeImageHCStreamLaw validates a Tag 3 (HISTORY) or Tag 4 (COMPLETE) record stream
+// without retaining caller slices (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+type treeImageHCStreamLaw struct {
+	tag            uint8
+	targetCur      uint64
+	targetLag      uint64
+	profile        StorageProfileV1
+	databaseID     [32]byte
+	limit, count   uint64
+	havePrev       bool
+	prevRank       uint8
+	prevLen        int
+	prevKey        [46]byte
+	quartetCount   uint64
+	quartetHash    [32]byte
+	seenHeader     bool
+	seenBody       bool
+	seenCounters   bool
+	seenBindings   bool
+	seenEvidence   bool
+	evidenceID     [32]byte
+	origDatabaseID [32]byte
+	origCurrentID  uint64
+	origLagID      uint64
+}
+
+// treeImageAdmitHistoryCompleteInspectV1 checks borrowed descriptor envelope compatibility
+// for Tag 3 or Tag 4 against the existing meta key 0x02 authority, including zero-alloc SourceIntent.
+func treeImageAdmitHistoryCompleteInspectV1(tag uint8, oldAuth, newAuth TreeAuthorityV1, intentCarrier []byte) bool {
+	return treeImageHistoryCompleteBaseOK(tag, oldAuth, newAuth) &&
+		treeImageSameStorageAuthority(oldAuth.Authority, newAuth.Authority, false) &&
+		all(oldAuth.LagGenerationID == newAuth.LagGenerationID,
+			oldAuth.TargetLagGenerationID == newAuth.TargetLagGenerationID,
+			oldAuth.SourceKind == newAuth.SourceKind,
+			treeImageSameIntentCarrier(oldAuth.SourceIntent, intentCarrier))
+}
+
+// treeImageSameIntentCarrier compares oldIntent against a borrowed zero-copy intent carrier slice.
+func treeImageSameIntentCarrier(oldIntent *TreeSourceIntentV1, carrier []byte) bool {
+	if oldIntent == nil {
+		return carrier == nil
+	}
+	return carrier != nil && oldIntent.Kind == TreeSourceIntentImageV1 && bytes.Equal(oldIntent.Payload, carrier)
+}
+
+// treeImageAdmitHistoryCompleteEnvelopeV1 checks full owned envelope delta laws for Tag 3
+// (HISTORY) and Tag 4 (COMPLETE) (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func treeImageAdmitHistoryCompleteEnvelopeV1(tag uint8, oldAuth, newAuth TreeAuthorityV1) bool {
+	return treeImageHistoryCompleteBaseOK(tag, oldAuth, newAuth) &&
+		treeImageSameStorageAuthority(oldAuth.Authority, newAuth.Authority, true) &&
+		all(oldAuth.LagGenerationID == newAuth.LagGenerationID,
+			oldAuth.TargetLagGenerationID == newAuth.TargetLagGenerationID,
+			oldAuth.SourceKind == newAuth.SourceKind,
+			treeImageSameSourceIntent(oldAuth.SourceIntent, newAuth.SourceIntent))
+}
+
+// treeImageHistoryCompleteBaseOK checks tag, OLD REPLAY/RECOVERY_REQUIRED/IMAGE/PARTIAL state,
+// zero Replay.Cursor, Tag 3 ARCHIVE profile, and NEW Progress.Kind.
+func treeImageHistoryCompleteBaseOK(tag uint8, oldAuth, newAuth TreeAuthorityV1) bool {
+	oa := oldAuth.Authority
+	if oa.Replay == nil {
+		return false
+	}
+	base := all(
+		oa.Phase == StoragePhaseReplayV1,
+		oa.Lifecycle == StorageLifecycleRecoveryRequiredV1,
+		oldAuth.SourceKind == TreeSourceImageV1,
+		oldAuth.Progress.Kind == TreeProgressPartialV1,
+		oa.Replay.Cursor == (ReplayCursorV1{}),
+		oa.Replay.TargetGenerationID != 0,
+		oldAuth.TargetLagGenerationID != 0,
+		oa.Replay.TargetGenerationID != oldAuth.TargetLagGenerationID,
+	)
+	if !base {
+		return false
+	}
+	if tag == 3 {
+		return oa.Replay.TargetProfile == StorageProfileArchiveV1 && newAuth.Progress.Kind == TreeProgressPartialV1
+	}
+	return tag == 4 && newAuth.Progress.Kind == TreeProgressCompleteV1
+}
+
+// treeImageSameStorageAuthority reports whether a and b match across all StorageAuthorityV1 fields.
+func treeImageSameStorageAuthority(a, b StorageAuthorityV1, full bool) bool {
+	ac, bc := a, b
+	ac.Replay, bc.Replay = nil, nil
+	ac.PendingTargetProfile, bc.PendingTargetProfile = nil, nil
+	ac.SelectedSide, bc.SelectedSide = nil, nil
+	ac.ExcludedInvalidBranch, bc.ExcludedInvalidBranch = nil, nil
+	return all(
+		ac == bc,
+		a.Cleanup == nil, b.Cleanup == nil,
+		a.Ordinary == nil, b.Ordinary == nil,
+		a.DetachedSuffix == nil, b.DetachedSuffix == nil,
+		treeImageSameReplay(a.Replay, b.Replay),
+		treeImageSamePtr(a.PendingTargetProfile, b.PendingTargetProfile),
+		treeImageSamePtr(a.SelectedSide, b.SelectedSide),
+		treeImageSameInvalidBranch(a.ExcludedInvalidBranch, b.ExcludedInvalidBranch, full),
+	)
+}
+
+// treeImageSameReplay reports whether two ReplayV1 pointers are both non-nil and equal.
+func treeImageSameReplay(a, b *ReplayV1) bool {
+	return a != nil && b != nil && *a == *b
+}
+
+// treeImageSamePtr reports whether two comparable pointer fields are both nil or point to equal values.
+func treeImageSamePtr[T comparable](a, b *T) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+// treeImageSameInvalidBranch reports whether two ExcludedInvalidBranch pointers match.
+func treeImageSameInvalidBranch(a, b *InvalidBranchV1, full bool) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return all(
+		a.FirstInvalidHeight == b.FirstInvalidHeight,
+		a.FirstInvalidBlockHash == b.FirstInvalidBlockHash,
+		!full || bytes.Equal(a.ExactConsensusError, b.ExactConsensusError),
+	)
+}
+
+// treeImageSameSourceIntent reports whether two SourceIntent pointers have identical kind and payload.
+func treeImageSameSourceIntent(a, b *TreeSourceIntentV1) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Kind == b.Kind && bytes.Equal(a.Payload, b.Payload)
+}
+
+// newTreeImageHCStreamLaw constructs a Tag 3 or Tag 4 stream validator bound to oldAuth.
+func newTreeImageHCStreamLaw(tag uint8, databaseID [32]byte, oldAuth TreeAuthorityV1, limit uint64) treeImageHCStreamLaw {
+	return treeImageHCStreamLaw{
+		tag:        tag,
+		targetCur:  oldAuth.Authority.Replay.TargetGenerationID,
+		targetLag:  oldAuth.TargetLagGenerationID,
+		profile:    oldAuth.Authority.Replay.TargetProfile,
+		databaseID: databaseID,
+		limit:      limit,
+	}
+}
+
+// admitRecord enforces RecordLimit, closed 4-kind union, row rules, and strict lead order.
+func (s *treeImageHCStreamLaw) admitRecord(rec treeImageRecordLaw) error {
+	if s.count >= s.limit {
+		return errTreeImageBound
+	}
+	rank, key, err := s.classifyRecord(rec)
+	if err != nil {
+		return err
+	}
+	if s.havePrev && !treeImageLeadOrdered(s.prevRank, s.prevKey[:s.prevLen], rank, key) {
+		return errTreeImageInvalid
+	}
+	s.havePrev, s.prevRank, s.prevLen = true, rank, copy(s.prevKey[:], key)
+	s.count++
+	return nil
+}
+
+// finish verifies Tag 3 or Tag 4 stream completeness after a clean Replay return.
+func (s *treeImageHCStreamLaw) finish() error {
+	ok := all(s.seenCounters, s.seenBindings, s.seenEvidence)
+	if s.tag == 3 {
+		ok = all(s.quartetCount == 1, s.seenHeader, s.seenBody)
+	}
+	if !ok {
+		return errTreeImageInvalid
+	}
+	return nil
+}
+
+// classifyRecord dispatches on the closed 4-kind TreeImageRecordV1 union.
+func (s *treeImageHCStreamLaw) classifyRecord(rec treeImageRecordLaw) (uint8, []byte, error) {
+	switch rec.kind {
+	case 1:
+		return s.classifyKind1(rec)
+	case 2:
+		return s.classifyKind2(rec)
+	case 3:
+		return s.classifyKind3(rec)
+	case 4:
+		_, rank, key, err := classifyConsulted(rec)
+		return rank, key, err
+	default:
+		return 0, nil, errTreeImageInvalid
+	}
+}
+
+// admitImageRowBase checks literal mode, zero references, expected DBI, and ValidateTreeRow.
+func admitImageRowBase(want DBI, r treeImageRowLaw) bool {
+	return all(
+		r.afterKind == treeImageAfterLiteral,
+		r.refDBI == (DBI{}),
+		r.refKey == nil,
+		r.dbi == want,
+		ValidateTreeRow(r.dbi, r.key, r.literal) == nil,
+	)
+}
+
+// classifyKind1 admits Tag 4 target counter pairs (0x10) and paired root bindings (0x11).
+func (s *treeImageHCStreamLaw) classifyKind1(rec treeImageRecordLaw) (uint8, []byte, error) {
+	meta := TreeSchemaV1DBIs()[0]
+	if !all(s.tag == 4, treeImageRowZero(rec.rows[2]), treeImageRowZero(rec.rows[3]),
+		treeImageConsultedZero(rec.consulted), admitImageRowBase(meta, rec.rows[0]), admitImageRowBase(meta, rec.rows[1])) {
+		return 0, nil, errTreeImageInvalid
+	}
+	if err := s.classifyTag4Pair(rec.rows[0], rec.rows[1]); err != nil {
+		return 0, nil, err
+	}
+	return meta.Rank, rec.rows[0].key, nil
+}
+
+// classifyTag4Pair matches either 0x10 target counters (no-rewrite) or 0x11 root bindings (absent).
+func (s *treeImageHCStreamLaw) classifyTag4Pair(cur, lag treeImageRowLaw) error {
+	if !all(len(cur.key) == 9, len(lag.key) == 9, cur.key[0] == lag.key[0],
+		binary.BigEndian.Uint64(cur.key[1:]) == s.targetCur, binary.BigEndian.Uint64(lag.key[1:]) == s.targetLag) {
+		return errTreeImageInvalid
+	}
+	if cur.key[0] == 0x10 {
+		if !all(cur.beforePresent, lag.beforePresent, !s.seenCounters, bytes.Equal(cur.literal, lag.literal)) {
+			return errTreeImageInvalid
+		}
+		s.seenCounters = true
+		return nil
+	}
+	if !all(cur.key[0] == 0x11, !cur.beforePresent, !lag.beforePresent, !s.seenBindings) {
+		return errTreeImageInvalid
+	}
+	return s.admitTag4Bindings(cur.literal, lag.literal)
+}
+
+// treeImageSameTop reports whether two TreeTopV1 values have identical kind and optional node ID.
+func treeImageSameTop(a, b TreeTopV1) bool {
+	return a.Kind == b.Kind && treeImageSamePtr(a.Node, b.Node)
+}
+
+// admitTag4Bindings verifies paired ImportedBase Applied root bindings and records EvidenceID and origin.
+func (s *treeImageHCStreamLaw) admitTag4Bindings(curLit, lagLit []byte) error {
+	cur, err1 := DecodeRootBindingV1(curLit)
+	lag, err2 := DecodeRootBindingV1(lagLit)
+	if !all(err1 == nil, err2 == nil,
+		tag4BindingValid(s.databaseID, cur, TreeOriginalCurrentV1),
+		tag4BindingValid(s.databaseID, lag, TreeOriginalLagV1),
+		cur.ChainID == lag.ChainID, cur.GenesisHash == lag.GenesisHash,
+		cur.Endpoint == lag.Endpoint, cur.RootDigest == lag.RootDigest,
+		treeImageSameTop(cur.Top, lag.Top)) {
+		return errTreeImageInvalid
+	}
+	ci, li := cur.Assurance.Import, lag.Assurance.Import
+	if !all(ci.OriginalDatabaseID == li.OriginalDatabaseID, ci.OriginalCurrentID == li.OriginalCurrentID,
+		ci.OriginalLagID == li.OriginalLagID, ci.EvidenceID == li.EvidenceID) {
+		return errTreeImageInvalid
+	}
+	s.evidenceID, s.origDatabaseID, s.origCurrentID, s.origLagID = ci.EvidenceID, ci.OriginalDatabaseID, ci.OriginalCurrentID, ci.OriginalLagID
+	s.seenBindings = true
+	return nil
+}
+
+// tag4BindingValid checks databaseID, Applied endpoint, ImportedBase assurance, and OriginalRole.
+func tag4BindingValid(databaseID [32]byte, b RootBindingV1, role TreeOriginalRoleV1) bool {
+	return all(
+		b.DatabaseID == databaseID,
+		b.Endpoint.Kind == TreeEndpointAppliedV1,
+		b.Assurance.Kind == TreeAssuranceImportedBaseV1,
+		b.Assurance.Import != nil,
+	) && b.Assurance.Import.OriginalRole == role
+}
+
+// classifyKind2 admits rank 2 / rank 7 bijection quartets for targetCur and targetLag.
+func (s *treeImageHCStreamLaw) classifyKind2(rec treeImageRecordLaw) (uint8, []byte, error) {
+	dbis := TreeSchemaV1DBIs()
+	r0, r1, r2, r3 := rec.rows[0], rec.rows[1], rec.rows[2], rec.rows[3]
+	if !all(treeImageConsultedZero(rec.consulted),
+		admitImageRowBase(dbis[2], r0), admitImageRowBase(dbis[2], r1),
+		admitImageRowBase(dbis[7], r2), admitImageRowBase(dbis[7], r3),
+		s.admitKind2Presence(r0.beforePresent, r1.beforePresent, r2.beforePresent, r3.beforePresent)) {
+		return 0, nil, errTreeImageInvalid
+	}
+	hash, ok := s.admitKind2Bijection(r0, r1, r2, r3)
+	if !ok || (s.tag == 3 && s.quartetCount >= 1) {
+		return 0, nil, errTreeImageInvalid
+	}
+	if s.tag == 3 {
+		s.quartetHash = hash
+	}
+	s.quartetCount++
+	return dbis[2].Rank, r0.key, nil
+}
+
+// admitKind2Presence enforces Tag 3 absent, Tag 4 ARCHIVE no-rewrite, and Tag 4 PRUNED uniform mode.
+func (s *treeImageHCStreamLaw) admitKind2Presence(p0, p1, p2, p3 bool) bool {
+	if !all(p0 == p1, p0 == p2, p0 == p3) {
+		return false
+	}
+	if s.tag == 3 {
+		return !p0
+	}
+	return s.profile != StorageProfileArchiveV1 || p0
+}
+
+// admitKind2Bijection checks (targetCur, targetLag), equal height/literal, and rank 2 <-> rank 7 bijection.
+func (s *treeImageHCStreamLaw) admitKind2Bijection(r0, r1, r2, r3 treeImageRowLaw) ([32]byte, bool) {
+	var hash [32]byte
+	copy(hash[:], r0.literal[:32])
+	ok := all(
+		binary.BigEndian.Uint64(r0.key[:8]) == s.targetCur,
+		binary.BigEndian.Uint64(r1.key[:8]) == s.targetLag,
+		bytes.Equal(r0.key[8:16], r1.key[8:16]),
+		bytes.Equal(r0.literal, r1.literal),
+		binary.BigEndian.Uint64(r2.key[:8]) == s.targetCur,
+		binary.BigEndian.Uint64(r3.key[:8]) == s.targetLag,
+		bytes.Equal(r2.key[8:40], hash[:]),
+		bytes.Equal(r3.key[8:40], hash[:]),
+		bytes.Equal(r2.literal, r0.key[8:16]),
+		bytes.Equal(r3.literal, r0.key[8:16]),
+	)
+	return hash, ok
+}
+
+// classifyKind3 admits shared rows: Tag 3 header/body for quartetHash, Tag 4 0x12 evidence and headers.
+func (s *treeImageHCStreamLaw) classifyKind3(rec treeImageRecordLaw) (uint8, []byte, error) {
+	r := rec.rows[0]
+	if !all(treeImageRowZero(rec.rows[1]), treeImageRowZero(rec.rows[2]), treeImageRowZero(rec.rows[3]),
+		treeImageConsultedZero(rec.consulted), r.afterKind == treeImageAfterLiteral,
+		r.refDBI == (DBI{}), r.refKey == nil, ValidateTreeRow(r.dbi, r.key, r.literal) == nil) {
+		return 0, nil, errTreeImageInvalid
+	}
+	if err := s.classifyKind3Target(r); err != nil {
+		return 0, nil, err
+	}
+	return r.dbi.Rank, r.key, nil
+}
+
+// classifyKind3Target enforces Tag 3 header/body hash match and Tag 4 0x12 evidence / header rules.
+func (s *treeImageHCStreamLaw) classifyKind3Target(r treeImageRowLaw) error {
+	dbis := TreeSchemaV1DBIs()
+	if s.tag == 3 {
+		return s.classifyKind3Tag3(dbis, r)
+	}
+	if all(r.dbi == dbis[0], len(r.key) == 33, s.seenBindings, !s.seenEvidence) && r.key[0] == 0x12 && bytes.Equal(r.key[1:], s.evidenceID[:]) {
+		ev, err := DecodeTreeEvidenceV1(r.literal)
+		if !all(err == nil, ev.OriginalDatabaseID == s.origDatabaseID, ev.OriginalCurrentID == s.origCurrentID, ev.OriginalLagID == s.origLagID) {
+			return errTreeImageInvalid
+		}
+		s.seenEvidence = true
+		return nil
+	}
+	if r.dbi == dbis[3] {
+		return nil
+	}
+	return errTreeImageInvalid
+}
+
+// classifyKind3Tag3 admits one rank 3 header and one rank 4 body matching quartetHash.
+func (s *treeImageHCStreamLaw) classifyKind3Tag3(dbis [9]DBI, r treeImageRowLaw) error {
+	if s.quartetCount != 1 || !bytes.Equal(r.key, s.quartetHash[:]) {
+		return errTreeImageInvalid
+	}
+	if r.dbi == dbis[3] && !s.seenHeader {
+		s.seenHeader = true
+		return nil
+	}
+	if r.dbi == dbis[4] && !s.seenBody {
+		s.seenBody = true
+		return nil
+	}
+	return errTreeImageInvalid
+}
