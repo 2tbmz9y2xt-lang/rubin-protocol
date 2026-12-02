@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -107,16 +108,6 @@ func (used *bodyUnitVector) fits(delta, limit bodyUnitVector) bool {
 	return true
 }
 
-// positiveBodyUnits reports whether every unit in u is strictly positive.
-func positiveBodyUnits(u bodyUnitVector) bool {
-	for _, v := range u {
-		if v == 0 {
-			return false
-		}
-	}
-	return true
-}
-
 type bodySession struct {
 	transport         *peer
 	prunedBelowHeight uint64
@@ -142,20 +133,19 @@ func newBodyRequester() *bodyRequester {
 }
 
 type bodyAttempt struct {
-	round                BodyRound
-	session              *bodySession
-	ctx                  context.Context
-	hash                 [32]byte
-	wireBytes            uint64
-	discovery            bool
-	deadline             time.Time
-	retired, pendingHeld bool
-	terminalRetire       bool
-	end                  error
-	stopCtx, stopRound   func() bool
-	signalStops          [2]func() bool
-	timer                *time.Timer
-	ref                  *atomic.Pointer[bodyAttempt]
+	round                                BodyRound
+	session                              *bodySession
+	ctx                                  context.Context
+	hash                                 [32]byte
+	wireBytes                            uint64
+	discovery                            bool
+	deadline                             time.Time
+	retired, pendingHeld, terminalRetire bool
+	end                                  error
+	stopCtx, stopRound                   func() bool
+	signalStops                          [2]func() bool
+	timer                                *time.Timer
+	ref                                  *atomic.Pointer[bodyAttempt]
 }
 
 // BodyRound tracks bounded historical block assignments and locator discoveries across one round
@@ -250,9 +240,14 @@ func checkBodyRoundConfig(ctx context.Context, config BodyRoundConfig) error {
 
 // checkBodyLimits requires strictly positive lifetimes and per-peer/global unit caps.
 func checkBodyLimits(l BodyLimits) error {
-	if l.AttemptLifetime <= 0 || l.RoundLifetime <= 0 || l.RetryBackoff <= 0 ||
-		!positiveBodyUnits(l.PerPeer.vector()) || !positiveBodyUnits(l.Global.vector()) {
+	if l.AttemptLifetime <= 0 || l.RoundLifetime <= 0 || l.RetryBackoff <= 0 {
 		return errBodyPolicy
+	}
+	perPeer, global := l.PerPeer.vector(), l.Global.vector()
+	for i := range perPeer {
+		if perPeer[i] == 0 || global[i] == 0 {
+			return errBodyPolicy
+		}
 	}
 	return nil
 }
@@ -260,10 +255,7 @@ func checkBodyLimits(l BodyLimits) error {
 // bodyRoundAdmission checks representable lifetimes and retry backoff against now.
 func bodyRoundAdmission(now time.Time, config BodyRoundConfig, sources []bodyResolvedSource) (time.Time, error) {
 	roundDeadline, ok := exactDeadline(now, config.Limits.RoundLifetime)
-	if !ok {
-		return time.Time{}, errBodyPolicy
-	}
-	if _, ok := exactDeadline(now, config.Limits.AttemptLifetime); !ok {
+	if _, okAttempt := exactDeadline(now, config.Limits.AttemptLifetime); !ok || !okAttempt {
 		return time.Time{}, errBodyPolicy
 	}
 	if err := checkBodyPrevEnd(now, config, sources); err != nil {
@@ -278,27 +270,15 @@ func checkBodyPrevEnd(now time.Time, config BodyRoundConfig, sources []bodyResol
 	if prev == nil {
 		return nil
 	}
-	if hasMonotonicReading(prev.endTime) != hasMonotonicReading(now) {
-		return errBodyPolicy
-	}
 	notBefore, ok := exactDeadline(prev.endTime, prev.retryBackoff)
-	if !ok {
+	if hasMonotonicReading(prev.endTime) != hasMonotonicReading(now) || !ok {
 		return errBodyPolicy
 	}
-	if !config.DurableProgress && !hasNewBodySessionLocked(prev, sources) && now.Before(notBefore) {
+	if !config.DurableProgress && now.Before(notBefore) &&
+		!slices.ContainsFunc(sources, func(src bodyResolvedSource) bool { return src.peer.registrationOrder > prev.peerSeq }) {
 		return errBodyBackoff
 	}
 	return nil
-}
-
-// hasNewBodySessionLocked reports whether any candidate peer was registered after prev was recorded.
-func hasNewBodySessionLocked(prev *BodyRoundEnd, sources []bodyResolvedSource) bool {
-	for _, src := range sources {
-		if src.peer.registrationOrder > prev.peerSeq {
-			return true
-		}
-	}
-	return false
 }
 
 // resolveBodySources bounds and snapshots live peers under peersMu, then reads pruned heights outside peersMu.
@@ -415,34 +395,17 @@ func (r *BodyRound) doneErr(ctx context.Context) error {
 	return r.ctx.Err()
 }
 
-type bodyAdmit struct {
-	stops     []func() bool
-	inst      *bodyAttempt
-	transport *peer
-	undo      bodyCommitUndo
-	postAuth  bool
+func bodyChanClosed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
 }
 
-// admit commits attempt state under lock, arms its deadline timer, and registers cancellation hooks unlocked.
+// admit samples clock/OPEN state, sweeps ended owners and evaluates ctx unlocked, then commits under lock.
 func (r *BodyRound) admit(ctx context.Context, sourceID string, spec bodyRequestSpec) (*bodyAttempt, *peer, error) {
-	res, err := r.admitLocked(ctx, sourceID, spec)
-	if err != nil {
-		if res.postAuth {
-			if ctxErr := r.doneErr(ctx); ctxErr != nil {
-				return nil, nil, ctxErr
-			}
-		}
-		return nil, nil, err
-	}
-	if err := r.registerAttemptCallbacks(res.inst, res.undo, res.stops); err != nil {
-		return nil, nil, err
-	}
-	return res.inst, res.transport, nil
-}
-
-// admitLocked runs ordered refusal checks, samples the clock once, checks OPEN state, and commits ownership.
-func (r *BodyRound) admitLocked(ctx context.Context, sourceID string, spec bodyRequestSpec) (bodyAdmit, error) {
-	req := r.service.bodyRequester
 	var stops []func() bool
 	handedOff := false
 	defer func() {
@@ -450,26 +413,106 @@ func (r *BodyRound) admitLocked(ctx context.Context, sourceID string, spec bodyR
 			stopBodyHooks(stops)
 		}
 	}()
+	req, ctxDone, roundDone := r.service.bodyRequester, ctx.Done(), r.ctx.Done()
+	now, active, postAuth, err := r.admitSampleLocked(sourceID, spec, ctxDone, roundDone)
+	if err != nil {
+		return nil, nil, r.finishPostAuthErr(ctx, postAuth, err)
+	}
+	if err := r.doneErr(ctx); err != nil {
+		return nil, nil, err
+	}
+	req.sweepActiveUnlocked(active, now, &stops)
+	inst, transport, undo, postAuth, err := r.admitCommitLocked(ctx, sourceID, spec, now, ctxDone, roundDone, &stops)
+	if err != nil {
+		return nil, nil, r.finishPostAuthErr(ctx, postAuth, err)
+	}
+	handedOff = true
+	if err := r.registerAttemptCallbacks(inst, undo, stops); err != nil {
+		return nil, nil, err
+	}
+	return inst, transport, nil
+}
+
+func (r *BodyRound) finishPostAuthErr(ctx context.Context, postAuth bool, err error) error {
+	if postAuth {
+		if ctxErr := r.doneErr(ctx); ctxErr != nil {
+			return ctxErr
+		}
+	}
+	return err
+}
+
+// admitSampleLocked validates request eligibility, samples Now once, checks OPEN/domain/Done, and snapshots owners.
+func (r *BodyRound) admitSampleLocked(sourceID string, spec bodyRequestSpec, ctxDone, roundDone <-chan struct{}) (time.Time, []*bodyAttempt, bool, error) {
+	req := r.service.bodyRequester
+	req.mu.Lock()
+	defer req.mu.Unlock()
+	if _, err := r.checkRequestLocked(sourceID, spec); err != nil {
+		return time.Time{}, nil, false, err
+	}
+	now := r.service.cfg.Now()
+	if !r.service.workAuthorized() {
+		return time.Time{}, nil, false, errServiceClosed
+	}
+	if hasMonotonicReading(now) != hasMonotonicReading(r.admissionTime) {
+		return time.Time{}, nil, true, errBodyPolicy
+	}
+	if bodyChanClosed(ctxDone) || bodyChanClosed(roundDone) {
+		return time.Time{}, nil, true, context.Canceled
+	}
+	active := make([]*bodyAttempt, 0, len(req.current)+len(req.activeDiscovery))
+	req.retireMatchingLocked(func(*bodyAttempt) (error, bool) { return nil, true }, func(inst *bodyAttempt, _ error) { active = append(active, inst) })
+	return now, active, false, nil
+}
+
+// admitCommitLocked re-validates round/peer state and Done channels under lock, sweeps pure-clock expirations, and commits.
+func (r *BodyRound) admitCommitLocked(ctx context.Context, sourceID string, spec bodyRequestSpec, now time.Time, ctxDone, roundDone <-chan struct{}, stops *[]func() bool) (*bodyAttempt, *peer, bodyCommitUndo, bool, error) {
+	req := r.service.bodyRequester
 	req.mu.Lock()
 	defer req.mu.Unlock()
 	session, err := r.checkRequestLocked(sourceID, spec)
 	if err != nil {
-		return bodyAdmit{}, err
+		return nil, nil, bodyCommitUndo{}, false, err
 	}
-	now := r.service.cfg.Now()
-	if !r.service.workAuthorized() {
-		return bodyAdmit{}, errServiceClosed
+	if bodyChanClosed(ctxDone) || bodyChanClosed(roundDone) {
+		return nil, nil, bodyCommitUndo{}, true, context.Canceled
 	}
-	if hasMonotonicReading(now) != hasMonotonicReading(r.admissionTime) {
-		return bodyAdmit{postAuth: true}, errBodyPolicy
-	}
-	req.retireEndedLocked(now, &stops)
-	inst, err := r.prepareLocked(ctx, now, session, spec)
+	req.retireExpiredLocked(now, stops)
+	deadline, err := r.attemptDeadline(now)
 	if err != nil {
-		return bodyAdmit{postAuth: true}, err
+		return nil, nil, bodyCommitUndo{}, true, err
 	}
-	handedOff = true
-	return bodyAdmit{stops: stops, inst: inst, transport: session.transport, undo: r.commitLocked(inst, now)}, nil
+	if err := r.checkAssignableLocked(session, spec); err != nil {
+		return nil, nil, bodyCommitUndo{}, true, err
+	}
+	inst := &bodyAttempt{round: *r, session: session, ctx: ctx, hash: spec.hash, wireBytes: spec.wireBytes, discovery: spec.discovery, deadline: deadline}
+	return inst, session.transport, r.commitLocked(inst, now), false, nil
+}
+
+func (req *bodyRequester) sweepActiveUnlocked(active []*bodyAttempt, now time.Time, stops *[]func() bool) {
+	for _, inst := range active {
+		end := inst.round.doneErr(inst.ctx)
+		if end == nil && inst.expiredAt(now) {
+			end = errBodyExpired
+		}
+		if end != nil {
+			req.mu.Lock()
+			if !inst.retired {
+				req.retireAppendLocked(inst, end, stops)
+			}
+			req.mu.Unlock()
+		}
+	}
+}
+
+func (req *bodyRequester) retireExpiredLocked(now time.Time, stops *[]func() bool) {
+	req.retireMatchingLocked(func(inst *bodyAttempt) (error, bool) { return errBodyExpired, inst.expiredAt(now) },
+		func(inst *bodyAttempt, end error) { req.retireAppendLocked(inst, end, stops) })
+}
+
+func (req *bodyRequester) retireAppendLocked(inst *bodyAttempt, end error, stops *[]func() bool) {
+	pair := req.retireAttemptLocked(inst, end, true)
+	*stops = append(*stops, pair[0], pair[1])
 }
 
 // checkRequestLocked validates round state, source membership, connection liveness, and domain/eligibility.
@@ -501,18 +544,6 @@ func checkBodySpecLocked(session *bodySession, spec bodyRequestSpec) error {
 	return nil
 }
 
-// prepareLocked verifies deadlines, ownership uniqueness, and unit limits without mutating state.
-func (r *BodyRound) prepareLocked(ctx context.Context, now time.Time, session *bodySession, spec bodyRequestSpec) (*bodyAttempt, error) {
-	deadline, err := r.attemptDeadline(now)
-	if err != nil {
-		return nil, err
-	}
-	if err := r.checkAssignableLocked(session, spec); err != nil {
-		return nil, err
-	}
-	return &bodyAttempt{round: *r, session: session, ctx: ctx, hash: spec.hash, wireBytes: spec.wireBytes, discovery: spec.discovery, deadline: deadline}, nil
-}
-
 // attemptDeadline enforces RD cutoff and exact D = min(now+AttemptLifetime, RD).
 func (r *BodyRound) attemptDeadline(now time.Time) (time.Time, error) {
 	if !now.Before(r.roundDeadline) {
@@ -541,7 +572,11 @@ func (r *BodyRound) checkAssignableLocked(session *bodySession, spec bodyRequest
 		return errBodyAttempted
 	}
 	perPeer, global := r.admissionDelta(spec)
-	if !r.usageFor(session).fits(perPeer, r.limits.PerPeer.vector()) || !r.global.fits(global, r.limits.Global.vector()) {
+	usage := r.perPeer[session]
+	if usage == nil {
+		usage = &bodyUnitVector{}
+	}
+	if !usage.fits(perPeer, r.limits.PerPeer.vector()) || !r.global.fits(global, r.limits.Global.vector()) {
 		return errBodyLimit
 	}
 	return nil
@@ -559,13 +594,6 @@ func (r *BodyRound) admissionDelta(spec bodyRequestSpec) (bodyUnitVector, bodyUn
 		global[unitBodyPendingDistinctHashes] = 0
 	}
 	return perPeer, global
-}
-
-func (r *BodyRound) usageFor(session *bodySession) *bodyUnitVector {
-	if usage := r.perPeer[session]; usage != nil {
-		return usage
-	}
-	return &bodyUnitVector{}
 }
 
 // commitLocked arms the deadline timer at admission now and commits round usage and registries.

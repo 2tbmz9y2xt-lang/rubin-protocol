@@ -56,6 +56,7 @@ func (s *Service) handleConn(conn net.Conn, outboundAddr string) error {
 	defer s.unregisterPeer(current)
 	defer current.finishBlockRetry()
 	defer s.retireImagePeer(current)
+	defer s.retireBodyPeer(current)
 
 	s.cfg.SyncEngine.RecordBestKnownHeight(state.RemoteVersion.BestHeight)
 	if err := s.sendPostHandshakeAnnouncements(current); err != nil {
