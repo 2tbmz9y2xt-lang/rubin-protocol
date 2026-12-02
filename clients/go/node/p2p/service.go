@@ -42,6 +42,9 @@ type ServiceConfig struct {
 	TxPool               TxPool
 	TxMetadataFunc       func([]byte) (node.RelayTxMetadata, error)
 	Now                  func() time.Time
+	// HistoricalView optionally supplies coherent canonical snapshots for
+	// inbound getblocks enumeration; nil defaults to BlockStore.
+	HistoricalView HistoricalCanonicalViewProvider
 	// InboundBlockBudgetBytes is the byte limit of the Service inbound budget under which peer
 	// readers read block message payloads after the handshake. Zero selects 1073741824; any other
 	// value outside 1073741824 to 8589934592 inclusive fails NewService with the budget range

@@ -3,6 +3,8 @@ package node
 import (
 	"errors"
 	"fmt"
+	"sync"
+	"sync/atomic"
 )
 
 func (bs *BlockStore) FindCanonicalHeight(blockHash [32]byte) (uint64, bool, error) {
@@ -40,18 +42,27 @@ func (bs *BlockStore) scanCanonicalHeight(blockHash [32]byte) (uint64, bool, boo
 	defer bs.stateMu.RUnlock()
 
 	if cachedHeight, ok := bs.canonicalHeightByHash[blockHash]; ok {
-		if cachedHeight < uint64(len(bs.index.Canonical)) {
-			hash, err := bs.canonicalHashAtLocked(cachedHeight)
-			if err != nil {
-				return 0, false, false, err
-			}
-			if hash == blockHash {
-				return cachedHeight, true, false, nil
-			}
+		height, hit, err := bs.verifyCachedHeightLocked(blockHash, cachedHeight)
+		if err != nil || hit {
+			return height, hit, false, err
 		}
 		return bs.scanCanonicalHeightFromIndexLocked(blockHash, true)
 	}
 	return bs.scanCanonicalHeightFromIndexLocked(blockHash, false)
+}
+
+func (bs *BlockStore) verifyCachedHeightLocked(blockHash [32]byte, cachedHeight uint64) (uint64, bool, error) {
+	if cachedHeight >= uint64(len(bs.index.Canonical)) {
+		return 0, false, nil
+	}
+	hash, err := bs.canonicalHashAtLocked(cachedHeight)
+	if err != nil {
+		return 0, false, err
+	}
+	if hash != blockHash {
+		return 0, false, nil
+	}
+	return cachedHeight, true, nil
 }
 
 func (bs *BlockStore) scanCanonicalHeightFromIndexLocked(blockHash [32]byte, staleCache bool) (uint64, bool, bool, error) {
@@ -157,56 +168,145 @@ func previousLocatorHeight(height uint64, step uint64, appended int) (uint64, ui
 	return height - step, step
 }
 
-func (bs *BlockStore) HashesAfterLocators(locatorHashes [][32]byte, stopHash [32]byte, limit uint64) ([][32]byte, error) {
+var errExpiredCanonicalSnapshot = errors.New("canonical snapshot expired")
+
+type canonicalSnapshotMemo struct {
+	mu     sync.Mutex
+	byHash atomic.Pointer[map[[32]byte]uint64]
+}
+
+// CanonicalSnapshot exposes a single read-locked canonical view during
+// WithCanonicalSnapshot and fails closed once the callback returns.
+type CanonicalSnapshot struct {
+	bs     *BlockStore
+	memo   *canonicalSnapshotMemo
+	closed *atomic.Bool
+	gate   *sync.RWMutex
+}
+
+// WithCanonicalSnapshot invokes fn under one BlockStore read lock, drains
+// in-flight CanonicalSnapshot method calls while marking the handle expired,
+// and releases the read lock before returning. The callback must read canonical
+// state only through CanonicalSnapshot methods and must not call locking
+// BlockStore methods such as Tip, which can deadlock behind a waiting writer
+// under non-recursive read locking.
+func (bs *BlockStore) WithCanonicalSnapshot(fn func(*CanonicalSnapshot) error) error {
 	if bs == nil {
-		return nil, errors.New("nil blockstore")
+		return errors.New("nil blockstore")
 	}
-	if limit == 0 {
-		limit = 128
+	if fn == nil {
+		return errors.New("nil canonical snapshot callback")
 	}
-	tipHeight, _, ok, err := bs.Tip()
-	if err != nil || !ok {
-		return nil, err
-	}
-	return computeHashesAfterLocators(bs, locatorHashes, stopHash, tipHeight, limit)
+	bs.stateMu.RLock()
+	defer bs.stateMu.RUnlock()
+	closed := &atomic.Bool{}
+	gate := &sync.RWMutex{}
+	memo := &canonicalSnapshotMemo{}
+	defer func() {
+		gate.Lock()
+		defer gate.Unlock()
+		closed.Store(true)
+	}()
+	return fn(&CanonicalSnapshot{bs: bs, memo: memo, closed: closed, gate: gate})
 }
 
-func computeHashesAfterLocators(bs *BlockStore, locatorHashes [][32]byte, stopHash [32]byte, tipHeight uint64, limit uint64) ([][32]byte, error) {
-	startHeight, err := bs.firstHeightAfterLocators(locatorHashes)
+func (s *CanonicalSnapshot) acquireStore() (*BlockStore, error) {
+	if s == nil || s.bs == nil || s.memo == nil || s.closed == nil || s.gate == nil {
+		return nil, errExpiredCanonicalSnapshot
+	}
+	s.gate.RLock()
+	if s.closed.Load() {
+		s.gate.RUnlock()
+		return nil, errExpiredCanonicalSnapshot
+	}
+	return s.bs, nil
+}
+
+// HasTip reports whether the active snapshot contains at least one canonical block.
+func (s *CanonicalSnapshot) HasTip() bool {
+	bs, err := s.acquireStore()
 	if err != nil {
-		return nil, err
+		return false
 	}
-	return bs.canonicalHashesInRange(startHeight, tipHeight, stopHash, limit)
+	defer s.gate.RUnlock()
+	return len(bs.index.Canonical) > 0
 }
 
-func (bs *BlockStore) firstHeightAfterLocators(locatorHashes [][32]byte) (uint64, error) {
-	for _, locator := range locatorHashes {
-		height, found, err := bs.FindCanonicalHeight(locator)
-		if err != nil {
-			return 0, err
-		}
-		if found {
-			return height + 1, nil
-		}
+// TipHeight returns the canonical tip height for the active snapshot, or 0.
+func (s *CanonicalSnapshot) TipHeight() uint64 {
+	bs, err := s.acquireStore()
+	if err != nil {
+		return 0
 	}
-	return 0, nil
+	defer s.gate.RUnlock()
+	height, ok := canonicalTipHeight(bs.index.Canonical)
+	if !ok {
+		return 0
+	}
+	return height
 }
 
-func (bs *BlockStore) canonicalHashesInRange(startHeight uint64, tipHeight uint64, stopHash [32]byte, limit uint64) ([][32]byte, error) {
+// LookupLocator resolves blockHash against the active snapshot without
+// upgrading the read lock.
+func (s *CanonicalSnapshot) LookupLocator(blockHash [32]byte) (uint64, bool, error) {
+	bs, err := s.acquireStore()
+	if err != nil {
+		return 0, false, err
+	}
+	defer s.gate.RUnlock()
+	if len(bs.index.Canonical) == 0 {
+		return 0, false, nil
+	}
+	if m := s.memo.byHash.Load(); m != nil {
+		height, ok := (*m)[blockHash]
+		return height, ok, nil
+	}
+	return s.lookupFromCacheOrIndex(bs, blockHash)
+}
+
+func (s *CanonicalSnapshot) lookupFromCacheOrIndex(bs *BlockStore, blockHash [32]byte) (uint64, bool, error) {
+	if cachedHeight, ok := bs.canonicalHeightByHash[blockHash]; ok {
+		if height, hit, err := bs.verifyCachedHeightLocked(blockHash, cachedHeight); err != nil || hit {
+			return height, hit, err
+		}
+		return s.lookupLocatorByIndex(bs, blockHash)
+	}
+	if bs.canonicalHeightByHash != nil && len(bs.canonicalHeightByHash) == len(bs.index.Canonical) {
+		return 0, false, nil
+	}
+	return s.lookupLocatorByIndex(bs, blockHash)
+}
+
+func (s *CanonicalSnapshot) lookupLocatorByIndex(bs *BlockStore, blockHash [32]byte) (uint64, bool, error) {
+	s.memo.mu.Lock()
+	defer s.memo.mu.Unlock()
+	if m := s.memo.byHash.Load(); m != nil {
+		height, ok := (*m)[blockHash]
+		return height, ok, nil
+	}
+	byHash, err := buildCanonicalHeightIndex(bs.index.Canonical)
+	if err != nil {
+		return 0, false, err
+	}
+	s.memo.byHash.Store(&byHash)
+	height, ok := byHash[blockHash]
+	return height, ok, nil
+}
+
+// HashAt returns the canonical block hash at height in the active snapshot.
+func (s *CanonicalSnapshot) HashAt(height uint64) ([32]byte, bool, error) {
 	var zero [32]byte
-	out := make([][32]byte, 0, limit)
-	for height := startHeight; height <= tipHeight && uint64(len(out)) < limit; height++ {
-		hash, exists, err := bs.CanonicalHash(height)
-		if err != nil {
-			return nil, err
-		}
-		if !exists {
-			break
-		}
-		out = append(out, hash)
-		if stopHash != zero && hash == stopHash {
-			break
-		}
+	bs, err := s.acquireStore()
+	if err != nil {
+		return zero, false, err
 	}
-	return out, nil
+	defer s.gate.RUnlock()
+	if height >= uint64(len(bs.index.Canonical)) {
+		return zero, false, nil
+	}
+	hash, err := bs.canonicalHashAtLocked(height)
+	if err != nil {
+		return zero, false, err
+	}
+	return hash, true, nil
 }
