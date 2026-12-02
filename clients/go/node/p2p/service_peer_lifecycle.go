@@ -133,8 +133,8 @@ func (s *Service) installPeerAliasLocked(p *peer, addr string) {
 
 // retireRequesterPeer retires peer p from both the image and body requesters.
 func (s *Service) retireRequesterPeer(p *peer) {
+	defer s.retireBodyPeer(p)
 	s.retireImagePeer(p)
-	s.retireBodyPeer(p)
 }
 
 func (s *Service) unregisterPeer(p *peer) {
