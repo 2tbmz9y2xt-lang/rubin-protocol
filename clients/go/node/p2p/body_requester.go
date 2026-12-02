@@ -477,7 +477,8 @@ func (r *BodyRound) admitCommitLocked(ctx context.Context, sourceID string, spec
 	if bodyChanClosed(ctxDone) || bodyChanClosed(roundDone) {
 		return nil, nil, bodyCommitUndo{}, true, context.Canceled
 	}
-	req.retireExpiredLocked(now, stops)
+	req.retireMatchingLocked(func(inst *bodyAttempt) (error, bool) { return errBodyExpired, inst.expiredAt(now) },
+		func(inst *bodyAttempt, end error) { req.retireAppendLocked(inst, end, stops) })
 	deadline, err := r.attemptDeadline(now)
 	if err != nil {
 		return nil, nil, bodyCommitUndo{}, true, err
@@ -503,11 +504,6 @@ func (req *bodyRequester) sweepActiveUnlocked(active []*bodyAttempt, now time.Ti
 			req.mu.Unlock()
 		}
 	}
-}
-
-func (req *bodyRequester) retireExpiredLocked(now time.Time, stops *[]func() bool) {
-	req.retireMatchingLocked(func(inst *bodyAttempt) (error, bool) { return errBodyExpired, inst.expiredAt(now) },
-		func(inst *bodyAttempt, end error) { req.retireAppendLocked(inst, end, stops) })
 }
 
 func (req *bodyRequester) retireAppendLocked(inst *bodyAttempt, end error, stops *[]func() bool) {

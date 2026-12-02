@@ -78,22 +78,16 @@ func (req *bodyRequester) rollbackAdmissionLocked(inst *bodyAttempt, undo bodyCo
 			delete(inst.round.hashes, inst.hash)
 		}
 	}
-	req.rollbackUsageLocked(inst, undo)
-	inst.pendingHeld = false
-	return false
-}
-
-// rollbackUsageLocked subtracts admission deltas and removes freshly allocated zero session entries.
-func (req *bodyRequester) rollbackUsageLocked(inst *bodyAttempt, undo bodyCommitUndo) {
-	r := &inst.round
-	usage := r.perPeer[inst.session]
+	usage := inst.round.perPeer[inst.session]
 	for i := range undo.perPeer {
 		usage[i] -= undo.perPeer[i]
-		r.global[i] -= undo.global[i]
+		inst.round.global[i] -= undo.global[i]
 	}
 	if !undo.hadPeer && *usage == (bodyUnitVector{}) {
-		delete(r.perPeer, inst.session)
+		delete(inst.round.perPeer, inst.session)
 	}
+	inst.pendingHeld = false
+	return false
 }
 
 // applyBodyEnd handles timer and context cancellation callbacks under a Service lease.
