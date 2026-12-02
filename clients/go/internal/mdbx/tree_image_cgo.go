@@ -99,13 +99,11 @@ type TreeImageRecordV1 struct {
 // CommitTruthNew, else CommitTruthUnknown. Unwind aborts the active snapshot once and leaves Store OPEN only on clean
 // pre-commit unwind with nil primary; hold releases once on exit and original panic or runtime.Goexit resumes.
 //
-// For present meta key 0x02, both ORIGINAL OLD key 0x02 and publication.Authority are inspected without copying payloads
-// before reservation growth: Tag 1 retry transitions NONE/RECOVERY_REQUIRED (with SourceIntent) to REPLAY/RECOVERY_REQUIRED/
-// IMAGE/PARTIAL allocating NextGenerationID = OLD + 2 (refusing overflow) with one Kind 1 zero target counter pair; Tag 2
-// chunk preserves all envelope fields except Progress.Payload with Kind 1 counter, rank 1 UTXO insert, and rank 8 node
-// insert/replace/delete pairs, checking presence synthesis (EngineStateMismatch KEYEXIST/NOTFOUND), mapping reservation
-// refusals (fixed hold, 2*len(OLD_0x02), per-record, and 131,208-byte range window) to Capacity/update/-30417, verifying
-// untouched rank 1/8 keys via O(1)-RAM lockstep cursor merge (and empty ranks 2/7), and running non-short-circuiting
+// For present meta key 0x02, both ORIGINAL OLD key 0x02 and publication.Authority are inspected zero-copy before hold growth:
+// Tag 1 retry (NONE/RECOVERY_REQUIRED with SourceIntent -> REPLAY/RECOVERY_REQUIRED/IMAGE/PARTIAL, NextGenerationID=OLD+2,
+// one zero Kind 1 counter pair) and Tag 2 chunk (preserving envelope except Progress.Payload, Kind 1 counter/UTXO/node pairs)
+// enforce presence synthesis (KEYEXIST/NOTFOUND), map reservation refusals (fixed, 2*len(OLD_0x02), per-record, 131,208B
+// window) to Capacity/update/-30417, merge untouched rank 1/8 keys in O(1) RAM (ranks 2/7 empty), and run non-short-circuiting
 // OLD-first crossing readback.
 func (s *Store) UpdateImageV1(account *OperationAccount, planner func(*Reader) (TreeImagePublicationV1, error)) (CommitTruth, UpdateStage, int, error) {
 	return s.treeEntryGateV1(account, planner == nil, "nil UpdateImageV1 callback", func() (CommitTruth, UpdateStage, int, treeUnwindV1, error) {

@@ -401,11 +401,11 @@ func stepMergeCursorV1(c *treeImageRangeCursorV1, limitKey []byte, next func(uin
 	if err != nil || !ok {
 		return false, 0, err
 	}
+	if !all(bytes.Compare(k, c.seek[:c.slen]) >= 0, bytes.HasPrefix(k, c.prefix[:]), len(k) <= len(buf)) {
+		return false, 0, errTreeImageNativeKey
+	}
 	if limitKey != nil && bytes.Compare(k, limitKey) >= 0 {
 		return false, 0, nil
-	}
-	if len(k) > len(buf) {
-		return false, 0, errTreeImageNativeKey
 	}
 	return true, copy(buf[:], k), nil
 }

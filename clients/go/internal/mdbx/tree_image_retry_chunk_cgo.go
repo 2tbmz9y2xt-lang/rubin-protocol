@@ -235,13 +235,10 @@ func imageMergeErrV1(ok bool, err error, diag string) error {
 	if errors.Is(err, errTreeImageNativeKey) {
 		return adapterError(operationUpdate, EngineIntegrity, codeProblem, errTreeImageNativeKey.Error(), nil)
 	}
-	if err != nil {
+	if err != nil || ok {
 		return err
 	}
-	if !ok {
-		return adapterError(operationUpdate, EngineStateMismatch, codeProblem, diag, nil)
-	}
-	return nil
+	return adapterError(operationUpdate, EngineStateMismatch, codeProblem, diag, nil)
 }
 
 // runVerifyPassV1 runs prewrite (final=false) or final (final=true) verification against write_txn.

@@ -394,6 +394,24 @@ func TestTreeImageRetryChunkFixtureSectionStagesV1(t *testing.T) {
 		tsExpiredReader(t, keptReader)
 		tiCheckYieldExpired(t, s, o, keptYield, tiLawToCgoRecord(tircCounterRec(5, 6, true, one16)))
 	})
+
+	t.Run("truncated lower-bound key fails fast without infinite cursor loop", func(t *testing.T) {
+		s, o, chunk1, chunk2Auth := tircSeedChunkFixture(t)
+		if out := tircRunPub(s, o, 0, 2, tircEncode(t, chunk1), 4, []treeImageRecordLaw{
+			tircCounterRec(5, 6, true, one16),
+			tircUTXORec(5, 6, 0, false, treeImageAfterLiteral, utxoVal),
+		}); out.r.err != nil {
+			t.Fatalf("seed utxo 0: %v", out.r.err)
+		}
+		var out tiOutcome
+		_, err := fixtureLargeFault(s, 26, 1, tircUTXOKey(5, 0), func() {
+			out = tircRunPub(s, o, 0, 2, chunk2Auth, 4, []treeImageRecordLaw{tircCounterRec(5, 6, true, two16)})
+		})
+		mustEnvironment(t, err)
+		tircAssertEngineErr(t, out.r.err, EngineLocalInvariant, codeProblem)
+		out.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
+		tircAssertTerminalNext(t, s, out.r.err)
+	})
 }
 
 func TestTreeImageRetryChunkFixtureReadbackCausesAndUnwindV1(t *testing.T) {

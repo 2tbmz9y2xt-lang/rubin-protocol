@@ -450,4 +450,33 @@ func TestTreeImageRangeMergeContinuesToLateErrorV1(t *testing.T) {
 	}); ok || !errors.Is(err, sentinel) {
 		t.Fatalf("drainCursorV1 late step error = (%v, %v), want (false, %v)", ok, err, sentinel)
 	}
+
+	// Non-monotonic (k < seek), wrong-prefix, and oversized keys return errTreeImageNativeKey immediately without looping.
+	for _, tc := range []struct {
+		name string
+		key  []byte
+		seek []byte
+	}{
+		{"non-monotonic key", tircUTXOKey(5, 1), tircUTXOKey(5, 2)},
+		{"wrong prefix key", tircUTXOKey(6, 1), tircUTXOKey(5, 1)},
+		{"oversized key with valid prefix", append(tircUTXOKey(5, 1), 1, 2, 3), tircUTXOKey(5, 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mBad := newImageRangeMergeV1(5, 6)
+			c := &mBad.cursors[0][0]
+			c.slen = copy(c.seek[:], tc.seek)
+			calls := 0
+			badNext := func(uint8, []byte, []byte) ([]byte, bool, error) {
+				calls++
+				return tc.key, true, nil
+			}
+			if ok, err := mBad.drainCursorV1(c, nil, treeImageMergeOpsV1{
+				oldNextKey: badNext,
+				nextKey:    nextFrom(nil),
+				oldEqual:   func(DBI, []byte) (bool, error) { return true, nil },
+			}); ok || !errors.Is(err, errTreeImageNativeKey) || calls != 1 {
+				t.Fatalf("drain = (%v, %v, calls=%d), want (false, errTreeImageNativeKey, 1)", ok, err, calls)
+			}
+		})
+	}
 }

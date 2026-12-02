@@ -1140,18 +1140,21 @@ func (t *treeSectionV1) matchImageRowV1(dbi DBI, key, literal []byte, afterPrese
 
 // treeRangeEmptyV1 reports whether txn holds no key with prefix in dbi within the read bound.
 func treeRangeEmptyV1(txn *C.MDBX_txn, dbi C.MDBX_dbi, prefix []byte, budget *treePairReadBudgetV1, limit uint64) (bool, error) {
-	key, _, ok, err := treeReadNextBoundedV1(txn, dbi, prefix, budget, limit)
-	if err != nil || !ok {
-		return !ok, err
-	}
-	return !bytes.HasPrefix(key, prefix), nil
+	_, found, err := treeNextKeyInPrefixV1(txn, dbi, prefix, prefix, budget, limit)
+	return !found && err == nil, err
 }
 
 // treeNextKeyInPrefixV1 returns the next key >= seek with prefix in dbi within the read bound.
 func treeNextKeyInPrefixV1(txn *C.MDBX_txn, dbi C.MDBX_dbi, prefix, seek []byte, budget *treePairReadBudgetV1, limit uint64) ([]byte, bool, error) {
 	key, _, ok, err := treeReadNextBoundedV1(txn, dbi, seek, budget, limit)
-	if err != nil || !ok || !bytes.HasPrefix(key, prefix) {
+	if err != nil || !ok {
 		return nil, false, err
+	}
+	if bytes.Compare(key, seek) < 0 {
+		return nil, false, updateNativeInvariant("mdbx_get returned invalid result shape")
+	}
+	if !bytes.HasPrefix(key, prefix) {
+		return nil, false, nil
 	}
 	return key, true, nil
 }
