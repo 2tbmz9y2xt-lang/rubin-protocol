@@ -4,6 +4,7 @@ package mdbx
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"math"
 	"runtime"
@@ -197,9 +198,8 @@ func TestTreeImageRetryChunkRefusalsAndRetryV1(t *testing.T) {
 
 	// Exact-ceiling funding with 2*len(OLD_0x02) > imageRangeWindowBytesV1 > len(NEW_0x02).
 	out = tircRunPub(s, o, holdTooBig, 2, chunk2Auth, 2, []treeImageRecordLaw{tircCounterRec(5, 6, true, one16)})
-	if !errors.Is(out.r.err, errOperationReservationCapacity) {
-		t.Fatalf("capacity refusal = %v, want errOperationReservationCapacity", out.r.err)
-	}
+	tircAssertEngineErr(t, out.r.err, EngineCapacity, -30417)
+	out.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
 
 	// Same-Store retry at exact funding ceiling succeeds without reopening.
 	out = tircRunPub(s, o, LaneMaxBytes-need, 2, chunk2Auth, 2, []treeImageRecordLaw{
@@ -211,6 +211,181 @@ func TestTreeImageRetryChunkRefusalsAndRetryV1(t *testing.T) {
 	}
 }
 
+func TestTreeImageRetryChunkCapacityBoundariesV1(t *testing.T) {
+	oldRetry := tircRetryOld(5)
+	nextRetry := tircRetryNext(oldRetry)
+	s, _, o := tircSeedRetryStore(t, oldRetry)
+	zero16 := make([]byte, 16)
+	one16 := []byte{0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1}
+	retryAuth := tircEncode(t, nextRetry)
+	if out := tircRunPub(s, o, 0, 1, retryAuth, 1, []treeImageRecordLaw{tircCounterRec(5, 6, false, zero16)}); out.r.err != nil {
+		t.Fatalf("seed retry: %v", out.r.err)
+	}
+	smallChunk := nextRetry
+	smallChunk.Progress.Payload = []byte("ok")
+	smallAuth := tircEncode(t, smallChunk)
+	fixed, _ := imageFixedBytesV1(uint64(len(smallAuth)))
+
+	// 1. Fixed hold boundary: 1 byte short -> EngineCapacity/-30417, OLD/Prewrite/-1, same-Store retry succeeds.
+	out := tircRunPub(s, o, LaneMaxBytes-(fixed-1), 2, smallAuth, 2, []treeImageRecordLaw{tircCounterRec(5, 6, true, one16)})
+	tircAssertEngineErr(t, out.r.err, EngineCapacity, -30417)
+	out.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
+
+	// 2. Range window boundary (131208 dominates small OLD/NEW 0x02): 1 byte short fails, exact ceiling passes.
+	winNeed := fixed + imageRangeWindowBytesV1
+	out = tircRunPub(s, o, LaneMaxBytes-(winNeed-1), 2, smallAuth, 2, []treeImageRecordLaw{tircCounterRec(5, 6, true, one16)})
+	tircAssertEngineErr(t, out.r.err, EngineCapacity, -30417)
+	out.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
+	out = tircRunPub(s, o, LaneMaxBytes-winNeed, 2, smallAuth, 2, []treeImageRecordLaw{tircCounterRec(5, 6, true, one16)})
+	if out.r.err != nil || out.r.truth != CommitTruthNew {
+		t.Fatalf("exact window ceiling = (%d,%v)", out.r.truth, out.r.err)
+	}
+
+	// 3. Per-record funding boundary: observe exact refusing yield ordinal when UTXO literal (53B) exceeds remainder (>32B counter).
+	utxoVal := tircValidUTXOVal()
+	recNeed := fixed + uint64(len(utxoVal))
+	var yieldErrs [2]error
+	out = tiCall(s, o, LaneOperation, LaneMaxBytes-(recNeed-1), func(*Reader) (TreeImagePublicationV1, error) {
+		return TreeImagePublicationV1{Tag: 2, Authority: smallAuth, RecordLimit: 4, Replay: func(_ *Reader, yield func(TreeImageRecordV1) error) error {
+			yieldErrs[0] = yield(tiLawToCgoRecord(tircCounterRec(5, 6, true, one16)))
+			yieldErrs[1] = yield(tiLawToCgoRecord(tircUTXORec(5, 6, 3, false, treeImageAfterLiteral, utxoVal)))
+			return yieldErrs[1]
+		}}, nil
+	})
+	if yieldErrs[0] != nil {
+		t.Fatalf("first yield unexpectedly failed: %v", yieldErrs[0])
+	}
+	tircAssertEngineErr(t, yieldErrs[1], EngineCapacity, -30417)
+	tircAssertEngineErr(t, out.r.err, EngineCapacity, -30417)
+	out.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
+	out = tircRunPub(s, o, LaneMaxBytes-winNeed, 2, smallAuth, 4, []treeImageRecordLaw{
+		tircCounterRec(5, 6, true, one16),
+		tircUTXORec(5, 6, 3, false, treeImageAfterLiteral, utxoVal),
+	})
+	if out.r.err != nil || out.r.truth != CommitTruthNew {
+		t.Fatalf("same-store retry after per-record capacity refusal = (%d,%v)", out.r.truth, out.r.err)
+	}
+}
+
+func TestTreeImageRetryChunkLargeInterleavedMergeV1(t *testing.T) {
+	oldRetry := tircRetryOld(5)
+	nextRetry := tircRetryNext(oldRetry)
+	s, _, o := tircSeedRetryStore(t, oldRetry)
+	zero16 := make([]byte, 16)
+	one16 := []byte{0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1}
+	utxoVal, nodeVal1, nodeVal2 := tircValidUTXOVal(), tircValidNodeVal(), tircValidNodeVal()
+	nodeVal2[0] = 0x7c
+
+	retryAuth := tircEncode(t, nextRetry)
+	if out := tircRunPub(s, o, 0, 1, retryAuth, 1, []treeImageRecordLaw{tircCounterRec(5, 6, false, zero16)}); out.r.err != nil {
+		t.Fatalf("seed retry: %v", out.r.err)
+	}
+	const count = 256
+	seedRecs := make([]treeImageRecordLaw, 0, 1+2*count)
+	seedRecs = append(seedRecs, tircCounterRec(5, 6, true, one16))
+	utxoKey := func(gen uint64, i int) []byte {
+		var k [44]byte
+		binary.BigEndian.PutUint64(k[:8], gen)
+		binary.BigEndian.PutUint32(k[8:12], uint32(i*2))
+		return k[:]
+	}
+	nodeKey := func(gen uint64, i int) []byte {
+		var k [46]byte
+		binary.BigEndian.PutUint64(k[:8], gen)
+		binary.BigEndian.PutUint32(k[8:12], uint32(i*2))
+		return k[:]
+	}
+	utxoDBI, nodeDBI := TreeSchemaV1DBIs()[1], TreeSchemaV1DBIs()[8]
+	for i := range count {
+		seedRecs = append(seedRecs, treeImageRecordLaw{kind: 1, rows: [4]treeImageRowLaw{
+			{dbi: utxoDBI, key: utxoKey(5, i), afterKind: treeImageAfterLiteral, literal: utxoVal},
+			{dbi: utxoDBI, key: utxoKey(6, i), afterKind: treeImageAfterLiteral, literal: utxoVal},
+		}})
+	}
+	for i := range count {
+		seedRecs = append(seedRecs, treeImageRecordLaw{kind: 1, rows: [4]treeImageRowLaw{
+			{dbi: nodeDBI, key: nodeKey(5, i), afterKind: treeImageAfterLiteral, literal: nodeVal1},
+			{dbi: nodeDBI, key: nodeKey(6, i), afterKind: treeImageAfterLiteral, literal: nodeVal1},
+		}})
+	}
+	chunk1 := nextRetry
+	chunk1.Progress.Payload = []byte("bulk1")
+	if out := tircRunPub(s, o, 0, 2, tircEncode(t, chunk1), uint64(len(seedRecs)), seedRecs); out.r.err != nil {
+		t.Fatalf("seed bulk chunk: %v", out.r.err)
+	}
+
+	// Interleave inserts, replaces, and deletes across the 256-key rank 1/8 ranges.
+	oddUTXO := func(gen uint64, i int) []byte {
+		var k [44]byte
+		binary.BigEndian.PutUint64(k[:8], gen)
+		binary.BigEndian.PutUint32(k[8:12], uint32(i*2+1))
+		return k[:]
+	}
+	chunk2 := chunk1
+	chunk2.Progress.Payload = []byte("bulk2")
+	out := tircRunPub(s, o, 0, 2, tircEncode(t, chunk2), 16, []treeImageRecordLaw{
+		tircCounterRec(5, 6, true, one16),
+		{kind: 1, rows: [4]treeImageRowLaw{
+			{dbi: utxoDBI, key: oddUTXO(5, 10), afterKind: treeImageAfterLiteral, literal: utxoVal},
+			{dbi: utxoDBI, key: oddUTXO(6, 10), afterKind: treeImageAfterLiteral, literal: utxoVal},
+		}},
+		{kind: 1, rows: [4]treeImageRowLaw{
+			{dbi: utxoDBI, key: oddUTXO(5, 200), afterKind: treeImageAfterLiteral, literal: utxoVal},
+			{dbi: utxoDBI, key: oddUTXO(6, 200), afterKind: treeImageAfterLiteral, literal: utxoVal},
+		}},
+		{kind: 1, rows: [4]treeImageRowLaw{
+			{dbi: nodeDBI, key: nodeKey(5, 50), beforePresent: true, afterKind: treeImageAfterLiteral, literal: nodeVal2},
+			{dbi: nodeDBI, key: nodeKey(6, 50), beforePresent: true, afterKind: treeImageAfterLiteral, literal: nodeVal2},
+		}},
+		{kind: 1, rows: [4]treeImageRowLaw{
+			{dbi: nodeDBI, key: nodeKey(5, 150), beforePresent: true, afterKind: treeImageAfterDelete},
+			{dbi: nodeDBI, key: nodeKey(6, 150), beforePresent: true, afterKind: treeImageAfterDelete},
+		}},
+	})
+	if out.r.err != nil || out.r.truth != CommitTruthNew {
+		t.Fatalf("interleaved bulk chunk = (%d,%v)", out.r.truth, out.r.err)
+	}
+	mustEnvironment(t, s.View(func(r *Reader) error {
+		for _, gen := range []uint64{5, 6} {
+			if v, ok, err := r.Get(utxoDBI, utxoKey(gen, 128)); err != nil || !ok || !bytes.Equal(v, utxoVal) {
+				t.Fatalf("untouched utxo gen %d = (%v,%v)", gen, ok, err)
+			}
+			if v, ok, err := r.Get(nodeDBI, nodeKey(gen, 50)); err != nil || !ok || !bytes.Equal(v, nodeVal2) {
+				t.Fatalf("replaced node gen %d = (%v,%v)", gen, ok, err)
+			}
+			if _, ok, err := r.Get(nodeDBI, nodeKey(gen, 150)); err != nil || ok {
+				t.Fatalf("deleted node gen %d = (%v,%v)", gen, ok, err)
+			}
+		}
+		return nil
+	}))
+
+	// Verify bounded cursor merge allocates 0 bytes per 256-key drain (no map/slice key retention).
+	keys := make([][]byte, count)
+	for i := range count {
+		keys[i] = utxoKey(5, i)
+	}
+	nextKey := func(_ uint8, _, seek []byte) ([]byte, bool, error) {
+		for _, k := range keys {
+			if bytes.Compare(k, seek) >= 0 {
+				return k, true, nil
+			}
+		}
+		return nil, false, nil
+	}
+	ops := treeImageMergeOpsV1{oldNextKey: nextKey, nextKey: nextKey, oldEqual: func(DBI, []byte) (bool, error) { return true, nil }}
+	m := newImageRangeMergeV1(5, 6)
+	allocs := testing.AllocsPerRun(20, func() {
+		m = newImageRangeMergeV1(5, 6)
+		if ok, err := m.drainCursorV1(&m.cursors[0][0], nil, ops); !ok || err != nil {
+			t.Fatalf("drain = (%v,%v)", ok, err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("bounded cursor merge allocs = %v, want 0", allocs)
+	}
+}
+
 func TestTreeImageRetryChunkHostileV1(t *testing.T) {
 	oldRetry := tircRetryOld(5)
 	nextRetry := tircRetryNext(oldRetry)
@@ -218,19 +393,21 @@ func TestTreeImageRetryChunkHostileV1(t *testing.T) {
 	zero16 := make([]byte, 16)
 	retryAuth := tircEncode(t, nextRetry)
 
-	// Zero-alloc pre-funding refusal on invalid envelope.
+	// Zero-alloc pre-funding descriptor/inspection path on valid-syntax Authority failing transition admission.
 	badAuth := tircEncode(t, func() TreeAuthorityV1 {
 		a := nextRetry
 		a.SourceIntent = &TreeSourceIntentV1{Kind: TreeSourceIntentImageV1, Payload: []byte("wrong")}
 		return a
 	}())
-	allocs := testing.AllocsPerRun(20, func() {
-		if treeImageAdmitPresentRawV1(1, oldRetry, badAuth) {
-			t.Fatal("expected refusal")
+	badPub := TreeImagePublicationV1{Tag: 1, Authority: badAuth, RecordLimit: 1, Replay: func(*Reader, func(TreeImageRecordV1) error) error { return nil }}
+	allocs := testing.AllocsPerRun(50, func() {
+		_, _, ok := publicationDescriptorV1(true, &badPub)
+		if !ok || treeImageAdmitPresentRawV1(badPub.Tag, oldRetry, badPub.Authority) {
+			t.Fatal("expected pre-funding transition refusal")
 		}
 	})
 	if allocs != 0 {
-		t.Fatalf("pre-funding envelope check allocs = %v, want 0", allocs)
+		t.Fatalf("pre-funding inspection allocs = %v, want 0", allocs)
 	}
 
 	// Hostile Replay: yield after return, yield after first refusal, and Goexit mid-pass.
@@ -266,9 +443,8 @@ func TestTreeImageRetryChunkHostileV1(t *testing.T) {
 	wg.Wait()
 
 	// Fixed hold growth capacity refusal keeps Store OPEN.
-	if out := tircRunPub(s, o, LaneMaxBytes-100, 1, retryAuth, 1, []treeImageRecordLaw{tircCounterRec(5, 6, false, zero16)}); !errors.Is(out.r.err, errOperationReservationCapacity) {
-		t.Fatalf("fixed hold refusal = %v, want errOperationReservationCapacity", out.r.err)
-	}
+	out = tircRunPub(s, o, LaneMaxBytes-100, 1, retryAuth, 1, []treeImageRecordLaw{tircCounterRec(5, 6, false, zero16)})
+	tircAssertEngineErr(t, out.r.err, EngineCapacity, -30417)
 	if _, err := retryChunkRecordNeedV1(Mutation{BeforePresent: true}, math.MaxUint64, 0); err == nil {
 		t.Fatal("expected overflow error from retryChunkRecordNeedV1")
 	}
@@ -298,13 +474,13 @@ func TestTreeImageRetryChunkHostileV1(t *testing.T) {
 		calls++
 		return oversized, true, nil
 	}
-	ok, err := merge.drainCursorV1(&merge.cursors[0][0], nil, treeImageReadOpsV1{
+	ok, err := merge.drainCursorV1(&merge.cursors[0][0], nil, treeImageMergeOpsV1{
 		oldNextKey: nextOversized,
 		nextKey:    nextOversized,
 		oldEqual:   func(DBI, []byte) (bool, error) { return true, nil },
 	})
-	if err != nil || ok || calls != 2 {
-		t.Fatalf("oversized drainCursorV1 = (%v,%v,calls=%d), want (false,nil,2)", ok, err, calls)
+	if !errors.Is(err, errTreeImageNativeKey) || ok || calls != 1 {
+		t.Fatalf("oversized drainCursorV1 = (%v,%v,calls=%d), want (false,errTreeImageNativeKey,1)", ok, err, calls)
 	}
 
 	// Store remains OPEN and accepts a valid retry after hostile Goexit.

@@ -4,7 +4,9 @@ package mdbx
 
 import (
 	"bytes"
+	"crypto/sha3"
 	"encoding/binary"
+	"errors"
 	"sync"
 )
 
@@ -15,25 +17,29 @@ const (
 
 var imageChunkEmptyRanks = [2]uint8{2, 7}
 
-// dispatchPresentImageV1 validates Tag 1 retry or Tag 2 chunk against present OLD key 0x02,
-// grows fixed hold bytes, clones and re-validates Authority, and runs preflight and commit.
-func (e *treePublicEntryV1) dispatchPresentImageV1(old, next TreeAuthorityV1, intentCarrier []byte, publication *TreeImagePublicationV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
-	s := e.store
-	if !treeImageAdmitPresentInspectV1(publication.Tag, old, next, intentCarrier) {
-		publication.Authority = nil
-		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, updateInvalidBatch(), false)
+// mapImageCapacityErrV1 translates reservation-capacity refusal into public Capacity/update/-30417 while preserving other errors.
+func mapImageCapacityErrV1(err error) error {
+	if any(err) == any(errOperationReservationCapacity) {
+		return updateBoundError()
 	}
+	return err
+}
+
+// dispatchPresentImageV1 grows fixed hold bytes, clones and re-validates Authority against inspectedHash,
+// and runs preflight and commit for admitted Tag 1 retry or Tag 2 chunk publications.
+func (e *treePublicEntryV1) dispatchPresentImageV1(old TreeAuthorityV1, inspectedHash [32]byte, publication *TreeImagePublicationV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
+	s := e.store
 	fixedBytes, err := imageFixedBytesV1(uint64(len(publication.Authority)))
 	if err == nil {
 		err = e.hold.grow(fixedBytes)
 	}
 	if err != nil {
 		publication.Authority = nil
-		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, err, false)
+		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, mapImageCapacityErrV1(err), false)
 	}
 	authorityBytes := bytes.Clone(publication.Authority)
 	publication.Authority = nil
-	if !treeImageAdmitPresentRawV1(publication.Tag, old, authorityBytes) {
+	if sha3.Sum256(authorityBytes) != inspectedHash || !treeImageAdmitPresentRawV1(publication.Tag, old, authorityBytes) {
 		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, updateInvalidBatch(), false)
 	}
 	mode, targetCur, targetLag := retryChunkTargetRolesV1(publication.Tag, old)
@@ -82,9 +88,9 @@ func (e *treePublicEntryV1) sealRetryChunkBudgetV1(budget *treePairReadBudgetV1,
 	}
 	twoOld, err := treePairReadSizeV1(oldLen, 0, true)
 	if err != nil {
-		return false, err
+		return false, mapImageCapacityErrV1(err)
 	}
-	return false, budget.requireV1(max(twoOld, newLen, imageRangeWindowBytesV1))
+	return false, mapImageCapacityErrV1(budget.requireV1(max(twoOld, newLen, imageRangeWindowBytesV1)))
 }
 
 // fundRetryChunkRecordV1 checks presence synthesis and funds per-record work-read bytes on ORIGINAL OLD.
@@ -103,9 +109,9 @@ func (e *treePublicEntryV1) fundRetryChunkRecordV1(mu *sync.Mutex, budget *treeP
 	}
 	need, err := retryChunkRecordNeedV1(rec.Rows[0], oldLens[0], oldLens[1])
 	if err != nil {
-		return false, err
+		return false, mapImageCapacityErrV1(err)
 	}
-	return false, budget.requireV1(need)
+	return false, mapImageCapacityErrV1(budget.requireV1(need))
 }
 
 // observeOldPresenceMuV1 queries ORIGINAL OLD presence and length under mu.
@@ -231,8 +237,11 @@ func (st *treeRetryChunkStateV1) runPassV1(newReader func() *Reader, onAdmit fun
 	return true
 }
 
-// imageMergeErrV1 returns err if non-nil, else EngineStateMismatch with diag when ok is false.
+// imageMergeErrV1 maps native key integrity errors or mismatch into EngineError.
 func imageMergeErrV1(ok bool, err error, diag string) error {
+	if errors.Is(err, errTreeImageNativeKey) {
+		return adapterError(operationUpdate, EngineIntegrity, codeProblem, errTreeImageNativeKey.Error(), nil)
+	}
 	if err != nil {
 		return err
 	}
@@ -242,13 +251,18 @@ func imageMergeErrV1(ok bool, err error, diag string) error {
 	return nil
 }
 
+// toMergeOpsV1 adapts treeImageReadOpsV1 into pure-Go treeImageMergeOpsV1.
+func toMergeOpsV1(ops treeImageReadOpsV1) treeImageMergeOpsV1 {
+	return treeImageMergeOpsV1{oldNextKey: ops.oldNextKey, nextKey: ops.nextKey, oldEqual: ops.oldEqual}
+}
+
 // runVerifyPassV1 runs prewrite (final=false) or final (final=true) verification against write_txn.
 func (st *treeRetryChunkStateV1) runVerifyPassV1(newReader func() *Reader, final bool, diag string) bool {
 	t := st.section
 	merge := newImageRangeMergeV1(st.targetCur, st.targetLag)
 	onAdmit := func(mu *sync.Mutex, rec TreeImageRecordV1) (bool, error) {
 		if st.mode == treeImageModeChunk {
-			ok, err := merge.advanceRecordV1(rec, sectionMergeOpsV1(t, mu, diag))
+			ok, err := merge.advanceRecordV1(rec.Rows[0].DBI.Rank, rec.Rows[0].Key, rec.Rows[1].Key, toMergeOpsV1(sectionMergeOpsV1(t, mu, diag)))
 			if err := imageMergeErrV1(ok, err, diag); err != nil {
 				return true, err
 			}
@@ -260,7 +274,7 @@ func (st *treeRetryChunkStateV1) runVerifyPassV1(newReader func() *Reader, final
 			return err
 		}
 		if st.mode == treeImageModeChunk {
-			ok, err := merge.finishV1(sectionMergeOpsV1(t, nil, diag))
+			ok, err := merge.finishV1(toMergeOpsV1(sectionMergeOpsV1(t, nil, diag)))
 			if err := imageMergeErrV1(ok, err, diag); err != nil {
 				return err
 			}
@@ -323,9 +337,9 @@ func (st *treeRetryChunkStateV1) runP5TruthV1(newReader func() *Reader, ops tree
 	onAdmit := func(mu *sync.Mutex, rec TreeImageRecordV1) (bool, error) {
 		guarded := guardRetryChunkOpsV1(mu, ops)
 		if st.mode == treeImageModeChunk {
-			untouchedOK, err := merge.advanceRecordV1(rec, guarded)
+			untouchedOK, err := merge.advanceRecordV1(rec.Rows[0].DBI.Rank, rec.Rows[0].Key, rec.Rows[1].Key, toMergeOpsV1(guarded))
 			if err != nil {
-				return true, err
+				return true, imageMergeErrV1(false, err, "")
 			}
 			oldOK, newOK = oldOK && untouchedOK, newOK && untouchedOK
 		}
@@ -360,9 +374,9 @@ func (st *treeRetryChunkStateV1) evalTailP5V1(ops treeImageReadOpsV1, merge *tre
 	}
 	oldOK, newOK = all(oldOK, eqOld), all(newOK, eqNew)
 	if st.mode == treeImageModeChunk {
-		untouchedOK, err := merge.finishV1(ops)
+		untouchedOK, err := merge.finishV1(toMergeOpsV1(ops))
 		if err != nil {
-			return false, false, err
+			return false, false, imageMergeErrV1(false, err, "")
 		}
 		oldOK, newOK = all(oldOK, untouchedOK), all(newOK, untouchedOK)
 	}
@@ -442,115 +456,4 @@ func targetRangesEmptyV1(mode uint8, targetCur, targetLag uint64, rangeEmpty fun
 		}
 	}
 	return allEmpty, nil
-}
-
-// treeImageRangeCursorV1 tracks O(1) bounded cursor progress over one (rank, generation) prefix.
-type treeImageRangeCursorV1 struct {
-	rank   uint8
-	prefix [8]byte
-	seek   [47]byte
-	slen   int
-}
-
-// setAfter advances the cursor strictly past key.
-func (c *treeImageRangeCursorV1) setAfter(key []byte) {
-	n := copy(c.seek[:46], key)
-	c.seek[n] = 0
-	c.slen = n + 1
-}
-
-// treeImageRangeMergeV1 coordinates bounded lockstep cursor merges on ranks 1 and 8 for targetCur and targetLag.
-type treeImageRangeMergeV1 struct {
-	cursors [2][2]treeImageRangeCursorV1
-}
-
-// newImageRangeMergeV1 initializes cursors for ranks 1 and 8 across targetCur and targetLag.
-func newImageRangeMergeV1(targetCur, targetLag uint64) treeImageRangeMergeV1 {
-	var m treeImageRangeMergeV1
-	ranks, gens := [2]uint8{1, 8}, [2]uint64{targetCur, targetLag}
-	for r := range 2 {
-		for g := range 2 {
-			c := &m.cursors[r][g]
-			c.rank = ranks[r]
-			binary.BigEndian.PutUint64(c.prefix[:], gens[g])
-			c.slen = copy(c.seek[:], c.prefix[:])
-		}
-	}
-	return m
-}
-
-// advanceRecordV1 verifies untouched keys strictly before rec on ranks 1 and 8 using O(1) RAM.
-func (m *treeImageRangeMergeV1) advanceRecordV1(rec TreeImageRecordV1, ops treeImageReadOpsV1) (bool, error) {
-	rank := rec.Rows[0].DBI.Rank
-	if rank == 0 {
-		return true, nil
-	}
-	idx := 0
-	if rank == 8 {
-		idx = 1
-	}
-	allOK := true
-	for side := range 2 {
-		c := &m.cursors[idx][side]
-		ok, err := m.drainCursorV1(c, rec.Rows[side].Key, ops)
-		if err != nil {
-			return false, err
-		}
-		allOK = allOK && ok
-		c.setAfter(rec.Rows[side].Key)
-	}
-	return allOK, nil
-}
-
-// finishV1 drains all remaining untouched keys on ranks 1 and 8 after Replay exits.
-func (m *treeImageRangeMergeV1) finishV1(ops treeImageReadOpsV1) (bool, error) {
-	allOK := true
-	for r := range 2 {
-		for side := range 2 {
-			ok, err := m.drainCursorV1(&m.cursors[r][side], nil, ops)
-			if err != nil {
-				return false, err
-			}
-			allOK = allOK && ok
-		}
-	}
-	return allOK, nil
-}
-
-// drainCursorV1 walks ORIGINAL OLD and candidate keys strictly before limitKey in lockstep using O(1) RAM.
-func (m *treeImageRangeMergeV1) drainCursorV1(c *treeImageRangeCursorV1, limitKey []byte, ops treeImageReadOpsV1) (bool, error) {
-	dbi := TreeSchemaV1DBIs()[c.rank]
-	for {
-		okOld, kOld, err := nextBeforeLimitV1(c, limitKey, ops.oldNextKey)
-		if err != nil {
-			return false, err
-		}
-		okCur, kCur, err := nextBeforeLimitV1(c, limitKey, ops.nextKey)
-		if err != nil {
-			return false, err
-		}
-		if all(!okOld, !okCur) {
-			return true, nil
-		}
-		if !all(okOld == okCur, bytes.Equal(kOld, kCur), len(kOld) < len(c.seek)) {
-			return false, nil
-		}
-		eq, err := ops.oldEqual(dbi, kOld)
-		if !all(err == nil, eq) {
-			return false, err
-		}
-		c.setAfter(kOld)
-	}
-}
-
-// nextBeforeLimitV1 returns the next key in c's prefix strictly less than limitKey (or any if limitKey == nil).
-func nextBeforeLimitV1(c *treeImageRangeCursorV1, limitKey []byte, next func(uint8, []byte, []byte) ([]byte, bool, error)) (bool, []byte, error) {
-	k, ok, err := next(c.rank, c.prefix[:], c.seek[:c.slen])
-	if err != nil || !ok {
-		return false, nil, err
-	}
-	if limitKey != nil && bytes.Compare(k, limitKey) >= 0 {
-		return false, nil, nil
-	}
-	return true, k, nil
 }

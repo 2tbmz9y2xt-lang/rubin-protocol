@@ -192,6 +192,15 @@ func TestTreeImageRetryChunkEnvelopeLaw(t *testing.T) {
 			}
 		})
 	}
+
+	// Consistent wrapped-generation overflow controls where only NextGenerationID <= MaxUint64-2 rejects.
+	for _, g := range []uint64{math.MaxUint64 - 1, math.MaxUint64} {
+		oldOv := tircRetryOld(g)
+		nextOv := tircRetryNext(oldOv)
+		if treeImageAdmitRetryEnvelopeV1(oldOv, nextOv, oldOv.SourceIntent.Payload) {
+			t.Fatalf("wrapped overflow gen %d admitted", g)
+		}
+	}
 }
 
 func TestTreeImageRetryChunkStreamLaw(t *testing.T) {
@@ -230,10 +239,11 @@ func TestTreeImageRetryChunkStreamLaw(t *testing.T) {
 			tircCounterRec(5, 6, true, one16),
 			tircCounterRec(5, 6, true, one16),
 		}, errTreeImageInvalid},
-		{"chunk kind 0 rejected", treeImageModeChunk, 4, []treeImageRecordLaw{{kind: 0}}, errTreeImageInvalid},
-		{"chunk kind 2 rejected", treeImageModeChunk, 4, []treeImageRecordLaw{{kind: 2}}, errTreeImageInvalid},
-		{"chunk kind 3 rejected", treeImageModeChunk, 4, []treeImageRecordLaw{{kind: 3}}, errTreeImageInvalid},
-		{"chunk kind 4 rejected", treeImageModeChunk, 4, []treeImageRecordLaw{{kind: 4, consulted: treeImageConsultedLaw{dbi: TreeSchemaV1DBIs()[0], key: []byte{0}}}}, errTreeImageInvalid},
+		{"chunk kind 0 rejected", treeImageModeChunk, 4, []treeImageRecordLaw{func() treeImageRecordLaw { r := tircCounterRec(5, 6, true, one16); r.kind = 0; return r }()}, errTreeImageInvalid},
+		{"chunk kind 2 rejected", treeImageModeChunk, 4, []treeImageRecordLaw{func() treeImageRecordLaw { r := tircCounterRec(5, 6, true, one16); r.kind = 2; return r }()}, errTreeImageInvalid},
+		{"chunk kind 3 rejected", treeImageModeChunk, 4, []treeImageRecordLaw{func() treeImageRecordLaw { r := tircCounterRec(5, 6, true, one16); r.kind = 3; return r }()}, errTreeImageInvalid},
+		{"chunk kind 4 rejected", treeImageModeChunk, 4, []treeImageRecordLaw{func() treeImageRecordLaw { r := tircCounterRec(5, 6, true, one16); r.kind = 4; return r }()}, errTreeImageInvalid},
+		{"chunk kind 5 rejected", treeImageModeChunk, 4, []treeImageRecordLaw{func() treeImageRecordLaw { r := tircCounterRec(5, 6, true, one16); r.kind = 5; return r }()}, errTreeImageInvalid},
 		{"chunk utxo beforePresent true", treeImageModeChunk, 4, []treeImageRecordLaw{
 			tircCounterRec(5, 6, true, one16),
 			tircUTXORec(5, 6, 1, true, treeImageAfterLiteral, utxoVal),
@@ -277,5 +287,85 @@ func TestTreeImageRetryChunkStreamLaw(t *testing.T) {
 	}
 	if err := (&treeImageRetryChunkStreamLaw{mode: treeImageModeRetry, seenCounter: true, count: 2}).finish(); !errors.Is(err, errTreeImageInvalid) {
 		t.Fatalf("retry count 2 finish = %v, want errTreeImageInvalid", err)
+	}
+
+	// Oversized equal-length keys and values are rejected by width bounds before byte comparison.
+	bigKeyA := make([]byte, 1<<16)
+	bigKeyB := make([]byte, 1<<16)
+	binary.BigEndian.PutUint64(bigKeyA[:8], 5)
+	binary.BigEndian.PutUint64(bigKeyB[:8], 6)
+	bigValA, bigValB := make([]byte, 1<<16), make([]byte, 1<<16)
+	for _, rec := range []treeImageRecordLaw{
+		{kind: 1, rows: [4]treeImageRowLaw{
+			{dbi: TreeSchemaV1DBIs()[0], key: tircCounterKey(5), beforePresent: true, afterKind: treeImageAfterLiteral, literal: bigValA},
+			{dbi: TreeSchemaV1DBIs()[0], key: tircCounterKey(6), beforePresent: true, afterKind: treeImageAfterLiteral, literal: bigValB},
+		}},
+		{kind: 1, rows: [4]treeImageRowLaw{
+			{dbi: TreeSchemaV1DBIs()[1], key: bigKeyA, beforePresent: false, afterKind: treeImageAfterLiteral, literal: utxoVal},
+			{dbi: TreeSchemaV1DBIs()[1], key: bigKeyB, beforePresent: false, afterKind: treeImageAfterLiteral, literal: utxoVal},
+		}},
+		{kind: 1, rows: [4]treeImageRowLaw{
+			{dbi: TreeSchemaV1DBIs()[1], key: tircUTXOKey(5, 7), beforePresent: false, afterKind: treeImageAfterLiteral, literal: bigValA},
+			{dbi: TreeSchemaV1DBIs()[1], key: tircUTXOKey(6, 7), beforePresent: false, afterKind: treeImageAfterLiteral, literal: bigValB},
+		}},
+		{kind: 1, rows: [4]treeImageRowLaw{
+			{dbi: TreeSchemaV1DBIs()[8], key: bigKeyA, beforePresent: false, afterKind: treeImageAfterLiteral, literal: nodeVal},
+			{dbi: TreeSchemaV1DBIs()[8], key: bigKeyB, beforePresent: false, afterKind: treeImageAfterLiteral, literal: nodeVal},
+		}},
+		{kind: 1, rows: [4]treeImageRowLaw{
+			{dbi: TreeSchemaV1DBIs()[8], key: tircNodeKey(5, 7), beforePresent: false, afterKind: treeImageAfterLiteral, literal: bigValA},
+			{dbi: TreeSchemaV1DBIs()[8], key: tircNodeKey(6, 7), beforePresent: false, afterKind: treeImageAfterLiteral, literal: bigValB},
+		}},
+	} {
+		s := treeImageRetryChunkStreamLaw{mode: treeImageModeChunk, targetCur: 5, targetLag: 6, limit: 2}
+		if err := s.admitRecord(rec); !errors.Is(err, errTreeImageInvalid) {
+			t.Fatalf("oversized pair = %v, want errTreeImageInvalid", err)
+		}
+	}
+}
+
+func TestTreeImageRangeMergeContinuesToLateErrorV1(t *testing.T) {
+	k0, k1, k2 := tircUTXOKey(5, 1), tircUTXOKey(5, 2), tircUTXOKey(5, 3)
+	sentinel := errors.New("late readback eio")
+	nextFrom := func(keys [][]byte) func(uint8, []byte, []byte) ([]byte, bool, error) {
+		return func(_ uint8, _, seek []byte) ([]byte, bool, error) {
+			for _, k := range keys {
+				if string(k) >= string(seek) {
+					return k, true, nil
+				}
+			}
+			return nil, false, nil
+		}
+	}
+	for _, tc := range []struct {
+		name    string
+		oldKeys [][]byte
+		curKeys [][]byte
+		badKey  []byte
+	}{
+		{"value mismatch before eio", [][]byte{k1, k2}, [][]byte{k1, k2}, k1},
+		{"missing key before eio", [][]byte{k1, k2}, [][]byte{k2}, nil},
+		{"extra key before eio", [][]byte{k2}, [][]byte{k0, k2}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newImageRangeMergeV1(5, 6)
+			ops := treeImageMergeOpsV1{
+				oldNextKey: nextFrom(tc.oldKeys),
+				nextKey:    nextFrom(tc.curKeys),
+				oldEqual: func(_ DBI, key []byte) (bool, error) {
+					if string(key) == string(k2) {
+						return false, sentinel
+					}
+					if tc.badKey != nil && string(key) == string(tc.badKey) {
+						return false, nil
+					}
+					return true, nil
+				},
+			}
+			ok, err := m.drainCursorV1(&m.cursors[0][0], nil, ops)
+			if ok || !errors.Is(err, sentinel) {
+				t.Fatalf("drain = (%v, %v), want (false, %v)", ok, err, sentinel)
+			}
+		})
 	}
 }

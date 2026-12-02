@@ -4,6 +4,7 @@ package mdbx
 
 import (
 	"bytes"
+	"crypto/sha3"
 	"encoding/binary"
 	"errors"
 	"math"
@@ -44,6 +45,7 @@ type TreeImagePublicationV1 struct {
 	// RecordLimit is admitted when positive and bounds the number of yielded records per pass.
 	RecordLimit uint64
 	// Replay is admitted when non-nil and called across preflight, section compare/write/verify, and crossing readback for admitted Tag 1 and Tag 2 publications.
+	// Each call during one UpdateImageV1 invocation must yield the same ordered records and bytes; transient record buffers may be reused between yield calls.
 	Replay func(*Reader, func(TreeImageRecordV1) error) error
 }
 
@@ -127,7 +129,7 @@ func (e *treePublicEntryV1) publicationV1(lane bool, saved error, planner func(*
 // and Tag 1 first-install, Tag 1 retry, or Tag 2 chunk dispatch before reservation growth, Authority copy, or Replay.
 func (e *treePublicEntryV1) publicationDispatchV1(lane bool, saved error, publication *TreeImagePublicationV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
 	s := e.store
-	authority, intentCarrier, ok := publicationDescriptorV1(lane, publication)
+	firstInstallOK, inspectedHash, ok := publicationDescriptorV1(lane, publication)
 	if !ok {
 		publication.Authority = nil
 		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, updateInvalidBatch(), false)
@@ -142,46 +144,30 @@ func (e *treePublicEntryV1) publicationDispatchV1(lane bool, saved error, public
 		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, err, true)
 	}
 	if !present {
-		if publication.Tag != 1 || !treeImageAdmitEnvelopeV1(authority) {
+		if !firstInstallOK {
 			publication.Authority = nil
 			return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, updateInvalidBatch(), false)
 		}
 		return e.runFirstInstallV1(publication)
 	}
-	return e.dispatchPresentImageV1(oldAuth, authority, intentCarrier, publication)
+	if !treeImageAdmitPresentRawV1(publication.Tag, oldAuth, publication.Authority) {
+		publication.Authority = nil
+		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, updateInvalidBatch(), false)
+	}
+	return e.dispatchPresentImageV1(oldAuth, inspectedHash, publication)
 }
 
 // publicationDescriptorV1 checks Tag 1..4, non-nil Replay, positive RecordLimit, lane ceiling,
-// and borrowed Authority inspection without allocating or reading Store or account state.
-func publicationDescriptorV1(lane bool, publication *TreeImagePublicationV1) (TreeAuthorityV1, []byte, bool) {
+// and borrowed Authority validation without heap allocation or Store/account reads.
+func publicationDescriptorV1(lane bool, publication *TreeImagePublicationV1) (bool, [32]byte, bool) {
 	if publication.Tag < 1 || publication.Tag > 4 || publication.Replay == nil || publication.RecordLimit == 0 || !lane {
-		return TreeAuthorityV1{}, nil, false
+		return false, [32]byte{}, false
 	}
-	return decodeInspectAuthorityCarrierV1(publication.Authority)
-}
-
-// decodeInspectAuthorityV1 borrows raw to validate and project envelope fields without copying payloads.
-func decodeInspectAuthorityV1(raw []byte) (TreeAuthorityV1, bool) {
-	authority, _, ok := decodeInspectAuthorityCarrierV1(raw)
-	return authority, ok
-}
-
-// decodeInspectAuthorityCarrierV1 borrows raw to validate and project envelope fields plus the borrowed SourceIntent carrier without copying payloads.
-func decodeInspectAuthorityCarrierV1(raw []byte) (TreeAuthorityV1, []byte, bool) {
-	var control authorityDecodeControl
-	control.ordinary.Cursor = &control.cursor
-	control.ordinary.CapturedSelectedSide = &control.selected
-	control.ordinary.CarriedCleanup = &control.cleanup
-	control.ordinary.RecordedFailure = &control.failure
-	control.failure.FailedBlockHash = &control.hash
-	var inspection authorityInspection
-	authority, err := decodeTreeAuthorityV1(raw, &control, &inspection)
-	if err != nil {
-		return TreeAuthorityV1{}, nil, false
+	firstInstallOK, ok := admitImageDescriptorRawV1(publication.Tag, publication.Authority)
+	if !ok {
+		return false, [32]byte{}, false
 	}
-	r := authorityReader{b: raw, ok: true, tree: true}
-	_, _, carrier := decodeTreeEnvelope(&r)
-	return authority, carrier, r.ok
+	return firstInstallOK, sha3.Sum256(publication.Authority), true
 }
 
 // imageFixedBytesV1 returns authorityBytes + 4096 + 1184 fixed hold bytes, or capacity failure on uint64 wrap.
@@ -207,8 +193,7 @@ func (e *treePublicEntryV1) runFirstInstallV1(publication *TreeImagePublicationV
 	}
 	authorityBytes := bytes.Clone(publication.Authority)
 	publication.Authority = nil
-	ownedAuth, ok := decodeInspectAuthorityV1(authorityBytes)
-	if !ok || !treeImageAdmitEnvelopeV1(ownedAuth) {
+	if fiOK, ok := admitImageDescriptorRawV1(1, authorityBytes); !ok || !fiOK {
 		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, updateInvalidBatch(), false)
 	}
 	w, unwind, err := e.runFirstInstallPreflightV1(publication, authorityBytes)
@@ -612,11 +597,11 @@ func runImageStreamPassV1(stream treeImageStreamV1, publication *TreeImagePublic
 	return treeUnwindV1{}, nil, false
 }
 
-// finishImagePassV1 expires Reader and yield sink, composes primary, and reports infrastructure error.
+// finishImagePassV1 closes yield admission before expiring Reader, composes primary, and reports infrastructure error.
 func finishImagePassV1(reader *Reader, sink *treeImageSinkV1, providerErr error) (error, bool) {
+	refusal, sinkInfra := sink.expire()
 	reader.expire().retire()
 	failure := readerFailureV1(reader)
-	refusal, sinkInfra := sink.expire()
 	return treePrimaryV1(providerErr, failure, refusal), failure != nil || sinkInfra
 }
 
