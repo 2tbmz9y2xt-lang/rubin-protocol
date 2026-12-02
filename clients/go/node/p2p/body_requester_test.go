@@ -575,7 +575,7 @@ func TestBodyRequesterPolicyAndSources(t *testing.T) {
 			r, err := f.s.BeginBodyRound(ctx, cfg)
 			requireEqual(t, err, tc.want, tc.name)
 			require(t, r == nil, "%s: round is not nil", tc.name)
-			require(t, !(errors.Is(tc.want, errBodySourceSet) || errors.Is(tc.want, errBodyNilContext)) || f.clock.readCount() == reads, tc.name+": pre-clock refusal read clock")
+			require(t, !(errors.Is(tc.want, errBodySourceSet) || errors.Is(tc.want, errBodyNilContext)) || f.clock.readCount() == reads, "%s: pre-clock refusal read clock", tc.name)
 		})
 	}
 	t.Run("retired peer rejected and RD/D/clock overflow refused", func(t *testing.T) {
