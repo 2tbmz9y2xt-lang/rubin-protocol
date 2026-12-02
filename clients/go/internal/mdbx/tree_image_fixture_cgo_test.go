@@ -40,6 +40,15 @@ func TestTreeImageLifecycleV1(t *testing.T) {
 			})
 		}
 	}
+	t.Run("descriptor refusals on empty store accept first install", func(t *testing.T) {
+		for _, row := range tiDescriptorRows(t) {
+			t.Run(row.name, func(t *testing.T) {
+				s, path, _ := treeNativeStore(t)
+				tiPublicationCase(t, s, reservationOwner(t, MinReservationLimit), row, 0, 1)
+				retryFirstInstall(t, s, path)
+			})
+		}
+	})
 	t.Run("foreign meta 03 identity beside decodable meta key 0x02 returns invalid Update Batch with the Store OPEN", tiForeignIdentity)
 	for _, row := range tiReadRows(t) {
 		for _, mode := range row.modes {
@@ -597,7 +606,7 @@ func tiNewTerminal(t *testing.T) {
 // at rank 0 key 0x00 otherwise, then checks the end, the planner, Replay and Reader and the next
 // public calls, with caller hold hold on the first call.
 func tiPlannerCase(t *testing.T, outcome string, mode uint32, hold uint64) {
-	s, _, _ := treeNativeStore(t)
+	s, path, _ := treeNativeStore(t)
 	o := reservationOwner(t, MinReservationLimit)
 	replays := 0
 	publication := tiPublication(t, &replays)
@@ -643,6 +652,9 @@ func tiPlannerCase(t *testing.T, outcome string, mode uint32, hold uint64) {
 	native()
 	tsExpiredReader(t, p.kept)
 	tiAfter(t, s, o, LaneOperation, hold, p, returned, check, nil, nil)
+	if mode == 0 && outcome == "nil" {
+		retryFirstInstall(t, s, path)
+	}
 }
 
 // tiFieldError reads its text field in Error and Unwrap, so a call through a nil
@@ -910,7 +922,7 @@ func tiRetryFirstInstall(t *testing.T, s *Store, path string, dbID, chainID, gen
 	oRetry, recs, replays := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, chainID, genesisHash), 0
 	pub := tiFirstInstallPub(auth, recs, &replays)
 	out := tiCall(s, oRetry, LaneOperation, 1, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
-	tiAssertCommittedA1(t, s, oRetry, path, out, replays, auth, dbID, chainID, genesisHash, orig00, orig01, orig03, true)
+	tiAssertFirstInstallCommitted(t, s, oRetry, path, out, replays, auth, dbID, chainID, genesisHash, orig00, orig01, orig03, true)
 }
 
 func tiReplayLifecycleCase(t *testing.T, outcome string, mode uint32, hold uint64) {
@@ -1270,12 +1282,66 @@ func TestTreeImageTruthV1(t *testing.T) {
 		}
 	})
 
-	t.Run("kind 4 OLD drift selects unknown", func(t *testing.T) {
+	t.Run("partial OLD drift selects unknown across record kinds and tail", func(t *testing.T) {
+		for _, row := range []struct {
+			name string
+			key  []byte
+			val  []byte
+		}{
+			{"kind 4 OLD drift", []byte{0}, []byte{0x7f}},
+			{"key 0x02 OLD drift", []byte{2}, auth512},
+			{"kind 1 OLD drift", tiMetaKey9(0x10, 1), []byte{0x7f}},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				s, _, dbID := treeNativeStore(t)
+				recs := tiCgoStream(t, dbID, chainID, genesisHash)
+				var truth CommitTruth
+				mustEnvironment(t, fixtureTreeOldV1(s, func(oldAcc treeOldV1) error {
+					if err := FixtureSeedRawRow(s, 0, row.key, row.val); err != nil {
+						return err
+					}
+					return s.View(func(r *Reader) error {
+						amended, ok := oldAcc.(*treeAmendedV1)
+						if !ok {
+							return fmt.Errorf("unexpected old accessor %T", oldAcc)
+						}
+						sec := &treeSectionV1{old: amended.old, handles: s.dbis, pairReadLimit: specRMin}
+						ops := sec.newImageReadOpsV1(r.txn)
+						oldOK, newOK := true, true
+						for _, rec := range recs {
+							var err error
+							oldOK, newOK, err = evalImageRecordP5V1(rec, ops, oldOK, newOK)
+							if err != nil {
+								return err
+							}
+						}
+						oldOK, newOK, err := evalImageTailP5V1(auth512, ops, oldOK, newOK)
+						if err != nil {
+							return err
+						}
+						truth = selectImageTruthV1(oldOK, newOK)
+						return nil
+					})
+				}))
+				if truth != CommitTruthUnknown {
+					t.Fatalf("truth=%d, want UNKNOWN", truth)
+				}
+			})
+		}
+	})
+
+	t.Run("both predicates false before late 0x11||2 IO preserves error", func(t *testing.T) {
 		s, _, dbID := treeNativeStore(t)
-		recs := tiCgoStream(t, dbID, chainID, genesisHash)
-		var truth CommitTruth
+		recs, replays := tiCgoStream(t, dbID, chainID, genesisHash), 0
+		pub := tiFirstInstallPub(auth512, recs, &replays)
+		ioErr := nativeError(operationUpdate, 5)
+		var gotTruth CommitTruth
+		var gotUnwind treeUnwindV1
+		var gotErr error
 		mustEnvironment(t, fixtureTreeOldV1(s, func(oldAcc treeOldV1) error {
-			mustEnvironment(t, FixtureSeedRawRow(s, 0, []byte{0}, []byte{0x7f}))
+			if err := FixtureSeedRawRow(s, 0, tiMetaKey9(0x10, 1), []byte{0x7f}); err != nil {
+				return err
+			}
 			return s.View(func(r *Reader) error {
 				amended, ok := oldAcc.(*treeAmendedV1)
 				if !ok {
@@ -1283,24 +1349,20 @@ func TestTreeImageTruthV1(t *testing.T) {
 				}
 				sec := &treeSectionV1{old: amended.old, handles: s.dbis, pairReadLimit: specRMin}
 				ops := sec.newImageReadOpsV1(r.txn)
-				oldOK, newOK := true, true
-				for _, rec := range recs {
-					var err error
-					oldOK, newOK, err = evalImageRecordP5V1(rec, ops, oldOK, newOK)
-					if err != nil {
-						return err
+				baseOld := ops.oldEqual
+				ops.oldEqual = func(dbi DBI, key []byte) (bool, error) {
+					if bytes.Equal(key, tiMetaKey9(0x11, 2)) {
+						return false, ioErr
 					}
+					return baseOld(dbi, key)
 				}
-				oldOK, newOK, err := evalImageTailP5V1(auth512, ops, oldOK, newOK)
-				if err != nil {
-					return err
-				}
-				truth = selectImageTruthV1(oldOK, newOK)
+				st := &treeImageStateV1{store: s, publication: &pub, authorityBytes: auth512}
+				gotTruth, gotUnwind, gotErr = st.runP5TruthV1(func() *Reader { return s.newUpdateReaderV1(amended.old) }, ops)
 				return nil
 			})
 		}))
-		if truth != CommitTruthUnknown {
-			t.Fatalf("truth=%d, want UNKNOWN", truth)
+		if replays != 1 || gotTruth != CommitTruthUnknown || gotUnwind.kind != 0 || any(gotErr) != any(ioErr) {
+			t.Fatalf("replays=%d truth=%d unwind=%+v err=%v, want 1/UNKNOWN/%v", replays, gotTruth, gotUnwind, gotErr, ioErr)
 		}
 	})
 
@@ -1476,7 +1538,7 @@ func TestTreeImageTruthV1(t *testing.T) {
 		tiRetryFirstInstall(t, s, path, dbID, chainID, genesisHash, orig00, orig01, orig03)
 	})
 
-	t.Run("owned Authority clone precedes key 0x02 read and publish", func(t *testing.T) {
+	t.Run("Authority mutation between admission and grow is rejected after grow", func(t *testing.T) {
 		s, path, dbID := treeNativeStore(t)
 		orig00, orig01, orig03 := tiReadBaseMeta(t, s)
 		o, recs, replays := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, chainID, genesisHash), 0
@@ -1488,7 +1550,42 @@ func TestTreeImageTruthV1(t *testing.T) {
 			if site == 1 && postPlan && !mutated {
 				mutated = true
 				mutAuth[0] ^= 0xff
+			}
+		}, func() {
+			out = tiCall(s, o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) {
+				postPlan = true
+				return pub, nil
+			})
+		})
+		mustEnvironment(t, obsErr)
+		if !mutated || replays != 0 {
+			t.Fatalf("mutated=%v replays=%d, want true/0", mutated, replays)
+		}
+		tiInvalidBatch(t, tiReturnedCharged(t, out))
+		tiRequireOpen(t, s)
+		tiRetryFirstInstall(t, s, path, dbID, chainID, genesisHash, orig00, orig01, orig03)
+	})
+
+	t.Run("owned Authority clone follows hold grow and ignores pass 1 mutation", func(t *testing.T) {
+		s, path, dbID := treeNativeStore(t)
+		orig00, orig01, orig03 := tiReadBaseMeta(t, s)
+		o, recs, replays := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, chainID, genesisHash), 0
+		mutAuth := bytes.Clone(auth512)
+		var wantAuth []byte
+		var postPlan, mutated bool
+		pub := TreeImagePublicationV1{Tag: 1, Authority: mutAuth, RecordLimit: 6, Replay: func(_ *Reader, yield func(TreeImageRecordV1) error) error {
+			replays++
+			if replays == 1 {
 				mutAuth[len(mutAuth)-1] ^= 0xff
+			}
+			return tiYieldStream(recs, yield)
+		}}
+		var out tiOutcome
+		_, obsErr := FixturePairReadObservation(s, func(site uint32) {
+			if site == 1 && postPlan && !mutated {
+				mutated = true
+				mutAuth[len(mutAuth)-2] ^= 0x01
+				wantAuth = bytes.Clone(mutAuth)
 			}
 		}, func() {
 			out = tiCall(s, o, LaneOperation, 1, func(*Reader) (TreeImagePublicationV1, error) {
@@ -1500,7 +1597,7 @@ func TestTreeImageTruthV1(t *testing.T) {
 		if !mutated {
 			t.Fatal("meta key 0x02 read probe did not fire")
 		}
-		tiAssertCommittedA1(t, s, o, path, out, replays, auth512, dbID, chainID, genesisHash, orig00, orig01, orig03, true)
+		tiAssertFirstInstallCommitted(t, s, o, path, out, replays, wantAuth, dbID, chainID, genesisHash, orig00, orig01, orig03, true)
 	})
 
 	t.Run("mode 1 preflight kind4 read IO consumes Store", func(t *testing.T) {

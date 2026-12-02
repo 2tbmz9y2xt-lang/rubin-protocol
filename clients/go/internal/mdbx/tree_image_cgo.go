@@ -67,18 +67,20 @@ type TreeImageRecordV1 struct {
 // Cause of the busy close error.
 //
 // In exact order after planner returns cleanly: descriptor checks (Tag 1..4, Replay != nil, RecordLimit > 0, LaneOperation
-// ceiling captured before planner runs, owned Authority slice capture and DecodeTreeAuthorityV1, refusing "invalid Update Batch"); saved hold-entry closure
-// refusal; meta key 0x02 admission read and exact-empty census; Tag 1 absent-key-0x02 first-install envelope admission
-// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8 and Section 6.4.1.3: roles (ActiveGenerationID, LagGenerationID,
-// Replay.TargetGenerationID, TargetLagGenerationID, NextGenerationID) = (1, 2, 3, 4, 5), B = U = 0, Replay != nil,
-// ExcludedInvalidBranch == nil, SourceKind TreeSourceImageV1, Progress.Kind TreeProgressPartialV1); fixed hold growth
-// len(Authority)+5280; preflight Replay pass on ORIGINAL OLD (Kind 4 keys {0x00, 0x01, 0x03} with Go-zero Rows[0..3] and
-// Consulted.DBI == TreeSchemaV1DBIs()[0] read OLD and fund 2*len(OLD); Kind 1 CURRENT/LAG meta pairs (0x10||1..4 16 zero
-// bytes; 0x11||1..2 DecodeRootBindingV1 holding DatabaseID, TreeEndpointPreGenesisV1, TreeAssuranceFullHistoryV1) with zero
-// Rows[2..3] and Consulted, BeforePresent == false, AfterKind == AfterLiteral, zero RefDBI, RefKey == nil, valid ValidateTreeRow,
-// equal Literal bytes read zero OLD and fund len(Literal); strictly increasing lead (DBI.Rank, Key); RecordLimit excess yields
-// Capacity/update/-30417 "Update Batch exceeds bound", malformed or incomplete six-record stream yields "invalid Update Batch"),
-// len(Authority), and the 131,208-byte range window sealed before section begin with zero post-begin account calls.
+// ceiling captured before planner runs, borrowed Authority envelope inspection without copying payloads, refusing "invalid
+// Update Batch"); saved hold-entry closure refusal; meta key 0x02 admission read and exact-empty census; Tag 1 absent-key-0x02
+// first-install envelope admission (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8 and Section 6.4.1.3: roles (ActiveGenerationID,
+// LagGenerationID, Replay.TargetGenerationID, TargetLagGenerationID, NextGenerationID) = (1, 2, 3, 4, 5), B = U = 0,
+// Replay != nil, ExcludedInvalidBranch == nil, SourceKind TreeSourceImageV1, Progress.Kind TreeProgressPartialV1); fixed
+// hold growth len(Authority)+5280 followed strictly by cloning Authority bytes, clearing the descriptor slice, and
+// re-validating the owned copy against descriptor/envelope rules; preflight Replay pass on ORIGINAL OLD (Kind 4 keys
+// {0x00, 0x01, 0x03} with Go-zero Rows[0..3] and Consulted.DBI == TreeSchemaV1DBIs()[0] read OLD and fund 2*len(OLD); Kind 1
+// CURRENT/LAG meta pairs (0x10||1..4 16 zero bytes; 0x11||1..2 DecodeRootBindingV1 holding DatabaseID,
+// TreeEndpointPreGenesisV1, TreeAssuranceFullHistoryV1) with zero Rows[2..3] and Consulted, BeforePresent == false, AfterKind ==
+// AfterLiteral, zero RefDBI, RefKey == nil, valid ValidateTreeRow, equal Literal bytes read zero OLD and fund len(Literal);
+// strictly increasing lead (DBI.Rank, Key); RecordLimit excess yields Capacity/update/-30417 "Update Batch exceeds bound",
+// malformed or incomplete six-record stream yields "invalid Update Batch"), len(Authority), and the 131,208-byte range
+// window sealed before section begin with zero post-begin account calls.
 //
 // Within one native write transaction (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8 and Section 6.4.1.9): prewrite compare pass
 // checks write vs ORIGINAL OLD for six admitted record keys, absent key 0x02, and 16 owned ranges (ranks 1, 2, 7, 8 x
@@ -88,9 +90,10 @@ type TreeImageRecordV1 struct {
 // UpdateStageCommitMayHaveCrossed, -1, nil) cleanly; MDBX_RESULT_TRUE and definite commit error codes return CommitError
 // with CommitTruthOld at UpdateStageWriteStartedDefinitelyPrecommit without readback, consuming Store or on THREAD_MISMATCH
 // retaining the write transaction and poisoning Store; other commit failures evaluate one crossing readback snapshot over BOTH
-// OLD and NEW without short-circuiting, returning CommitError (CommitTruthOld, CommitTruthNew, or CommitTruthUnknown) and
-// consuming or poisoning Store. Unwind aborts the active snapshot once and leaves Store OPEN only on clean pre-commit unwind
-// with nil primary; hold releases once on exit and original panic or runtime.Goexit resumes.
+// OLD and NEW without short-circuiting, returning CommitError and consuming or poisoning Store: any readback error returns
+// CommitTruthUnknown with that ReadbackCause, otherwise crossing selects CommitTruthOld if both predicates match, else
+// CommitTruthNew, else CommitTruthUnknown. Unwind aborts the active snapshot once and leaves Store OPEN only on clean
+// pre-commit unwind with nil primary; hold releases once on exit and original panic or runtime.Goexit resumes.
 func (s *Store) UpdateImageV1(account *OperationAccount, planner func(*Reader) (TreeImagePublicationV1, error)) (CommitTruth, UpdateStage, int, error) {
 	return s.treeEntryGateV1(account, planner == nil, "nil UpdateImageV1 callback", func() (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
 		return s.treeImageLockedV1(account, planner)
@@ -120,50 +123,53 @@ func (e *treePublicEntryV1) publicationV1(lane bool, saved error, planner func(*
 }
 
 // publicationDispatchV1 gates descriptor checks, saved hold closure refusal, meta key 0x02 read,
-// and Tag 1 first-install law dispatch before reservation growth or Replay.
+// and Tag 1 first-install law dispatch before reservation growth, Authority copy, or Replay.
 func (e *treePublicEntryV1) publicationDispatchV1(lane bool, saved error, publication *TreeImagePublicationV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
 	s := e.store
-	authority, authorityBytes, ok := publicationDescriptorV1(lane, publication)
-	publication.Authority = nil
+	authority, ok := publicationDescriptorV1(lane, publication)
 	if !ok {
+		publication.Authority = nil
 		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, updateInvalidBatch(), false)
 	}
 	if saved != nil {
+		publication.Authority = nil
 		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, saved, false)
 	}
 	_, present, err := treeAuthorityRead(e.old, s.dbis, s.config, s.databaseID, operationUpdate)
 	if err != nil {
+		publication.Authority = nil
 		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, err, true)
 	}
 	if publication.Tag != 1 || present || !treeImageAdmitEnvelopeV1(authority) {
+		publication.Authority = nil
 		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, updateInvalidBatch(), false)
 	}
-	return e.runFirstInstallV1(publication, authorityBytes)
+	return e.runFirstInstallV1(publication)
 }
 
 // publicationDescriptorV1 checks Tag 1..4, non-nil Replay, positive RecordLimit, lane ceiling,
-// and owned Authority capture and decoding without reading Store or account state.
-func publicationDescriptorV1(lane bool, publication *TreeImagePublicationV1) (TreeAuthorityV1, []byte, bool) {
+// and borrowed Authority inspection without allocating or reading Store or account state.
+func publicationDescriptorV1(lane bool, publication *TreeImagePublicationV1) (TreeAuthorityV1, bool) {
 	if publication.Tag < 1 || publication.Tag > 4 || publication.Replay == nil || publication.RecordLimit == 0 || !lane {
-		return TreeAuthorityV1{}, nil, false
+		return TreeAuthorityV1{}, false
 	}
-	return decodeOwnedAuthorityV1(publication.Authority)
+	return decodeInspectAuthorityV1(publication.Authority)
 }
 
-// decodeOwnedAuthorityV1 bounds, clones once, and decodes Authority bytes.
-func decodeOwnedAuthorityV1(raw []byte) (TreeAuthorityV1, []byte, bool) {
-	if len(raw) < 67 || len(raw) > MaxMetadataBytes {
-		return TreeAuthorityV1{}, nil, false
-	}
-	owned := bytes.Clone(raw)
-	authority, err := DecodeTreeAuthorityV1(owned)
-	if err != nil {
-		return TreeAuthorityV1{}, nil, false
-	}
-	return authority, owned, true
+// decodeInspectAuthorityV1 borrows raw to validate and project envelope fields without copying payloads.
+func decodeInspectAuthorityV1(raw []byte) (TreeAuthorityV1, bool) {
+	var control authorityDecodeControl
+	control.ordinary.Cursor = &control.cursor
+	control.ordinary.CapturedSelectedSide = &control.selected
+	control.ordinary.CarriedCleanup = &control.cleanup
+	control.ordinary.RecordedFailure = &control.failure
+	control.failure.FailedBlockHash = &control.hash
+	var inspection authorityInspection
+	authority, err := decodeTreeAuthorityV1(raw, &control, &inspection)
+	return authority, err == nil
 }
 
-// imageFixedBytesV1 returns F = authorityBytes + 4096 + 1184 or capacity failure on uint64 wrap.
+// imageFixedBytesV1 returns authorityBytes + 4096 + 1184 fixed hold bytes, or capacity failure on uint64 wrap.
 func imageFixedBytesV1(authorityBytes uint64) (uint64, error) {
 	if authorityBytes > math.MaxUint64-imageFixedOverheadBytesV1 {
 		return 0, errOperationReservationCapacity
@@ -171,16 +177,24 @@ func imageFixedBytesV1(authorityBytes uint64) (uint64, error) {
 	return authorityBytes + imageFixedOverheadBytesV1, nil
 }
 
-// runFirstInstallV1 grows F over captured Authority bytes, runs preflight and W seal,
-// and proceeds to section execution.
-func (e *treePublicEntryV1) runFirstInstallV1(publication *TreeImagePublicationV1, authorityBytes []byte) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
+// runFirstInstallV1 grows fixed hold bytes from Authority length, clones Authority strictly after growth,
+// re-validates the owned copy, runs preflight, and proceeds to section execution.
+func (e *treePublicEntryV1) runFirstInstallV1(publication *TreeImagePublicationV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
 	s := e.store
-	fixedBytes, err := imageFixedBytesV1(uint64(len(authorityBytes)))
+	fixedBytes, err := imageFixedBytesV1(uint64(len(publication.Authority)))
 	if err != nil {
+		publication.Authority = nil
 		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, err, false)
 	}
 	if err := e.hold.grow(fixedBytes); err != nil {
+		publication.Authority = nil
 		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, err, false)
+	}
+	authorityBytes := bytes.Clone(publication.Authority)
+	publication.Authority = nil
+	ownedAuth, ok := decodeInspectAuthorityV1(authorityBytes)
+	if !ok || !treeImageAdmitEnvelopeV1(ownedAuth) {
+		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, updateInvalidBatch(), false)
 	}
 	w, unwind, err := e.runFirstInstallPreflightV1(publication, authorityBytes)
 	if err != nil || unwind.kind != 0 {
@@ -500,7 +514,7 @@ func guardOldEqualV1(mu *sync.Mutex, ops treeImageReadOpsV1) treeImageReadOpsV1 
 }
 
 // runFirstInstallPreflightV1 runs preflight on ORIGINAL OLD, funding consulted OLD images and
-// target literals as high-water W, then finishes with meta key 0x02 and the 16-range window before sealing W.
+// target literals as the work-read high-water bound, then finishes with meta key 0x02 and the 16-range window before sealing it.
 func (e *treePublicEntryV1) runFirstInstallPreflightV1(publication *TreeImagePublicationV1, authorityBytes []byte) (uint64, treeUnwindV1, error) {
 	s := e.store
 	budget := &treePairReadBudgetV1{ledger: treeAccountLedgerV1{e.hold}}
@@ -540,7 +554,7 @@ func (e *treePublicEntryV1) fundImageRecordP1V1(mu *sync.Mutex, budget *treePair
 	return false, budget.requireV1(need)
 }
 
-// sealImageBudgetV1 grows W to cover key 0x02 verification and the 16-range emptiness window.
+// sealImageBudgetV1 grows the work-read high-water budget to cover key 0x02 verification and the 16-range emptiness window.
 func sealImageBudgetV1(budget *treePairReadBudgetV1, authorityLen uint64) error {
 	if err := budget.requireV1(authorityLen); err != nil {
 		return err
