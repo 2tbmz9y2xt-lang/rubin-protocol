@@ -136,6 +136,7 @@ func TestTreeImageRetryChunkEnvelopeLaw(t *testing.T) {
 	branchA := &InvalidBranchV1{FirstInvalidHeight: 3, FirstInvalidBlockHash: [32]byte{9}, ExactConsensusError: []byte("TX_ERR_PARSE")}
 	branchB := &InvalidBranchV1{FirstInvalidHeight: 4, FirstInvalidBlockHash: [32]byte{9}, ExactConsensusError: []byte("TX_ERR_PARSE")}
 	branchC := &InvalidBranchV1{FirstInvalidHeight: 3, FirstInvalidBlockHash: [32]byte{9}, ExactConsensusError: []byte("TX_ERR_SIG_INVALID")}
+	branchD := &InvalidBranchV1{FirstInvalidHeight: 3, FirstInvalidBlockHash: [32]byte{10}, ExactConsensusError: []byte("TX_ERR_PARSE")}
 	oldPruned := oldRetry
 	oldPruned.Authority.ActiveProfile, oldPruned.Authority.B, oldPruned.Authority.U = StorageProfilePrunedV1, 1, 13681
 	oldChunkG9 := oldChunk
@@ -175,6 +176,8 @@ func TestTreeImageRetryChunkEnvelopeLaw(t *testing.T) {
 		{"retry changed exclusion", 1, func() TreeAuthorityV1 { a := oldRetry; a.Authority.ExcludedInvalidBranch = branchA; return a }(), func() TreeAuthorityV1 { a := nextRetry; a.Authority.ExcludedInvalidBranch = branchB; return a }, false},
 		{"retry changed exclusion err token", 1, func() TreeAuthorityV1 { a := oldRetry; a.Authority.ExcludedInvalidBranch = branchA; return a }(), func() TreeAuthorityV1 { a := nextRetry; a.Authority.ExcludedInvalidBranch = branchC; return a }, false},
 		{"retry exclusion nil to non-nil", 1, oldRetry, func() TreeAuthorityV1 { a := nextRetry; a.Authority.ExcludedInvalidBranch = branchA; return a }, false},
+		{"retry changed exclusion block hash", 1, func() TreeAuthorityV1 { a := oldRetry; a.Authority.ExcludedInvalidBranch = branchA; return a }(), func() TreeAuthorityV1 { a := nextRetry; a.Authority.ExcludedInvalidBranch = branchD; return a }, false},
+		{"retry exclusion non-nil to nil", 1, func() TreeAuthorityV1 { a := oldRetry; a.Authority.ExcludedInvalidBranch = branchA; return a }(), func() TreeAuthorityV1 { return nextRetry }, false},
 		{"retry wrong replay target profile", 1, oldRetry, func() TreeAuthorityV1 {
 			a := nextRetry
 			r := *a.Authority.Replay
@@ -304,31 +307,12 @@ func TestTreeImageRetryChunkStreamLaw(t *testing.T) {
 		{"chunk kind 3 rejected", treeImageModeChunk, 4, []treeImageRecordLaw{func() treeImageRecordLaw { r := tircCounterRec(5, 6, true, one16); r.kind = 3; return r }()}, errTreeImageInvalid},
 		{"chunk kind 4 rejected", treeImageModeChunk, 4, []treeImageRecordLaw{func() treeImageRecordLaw { r := tircCounterRec(5, 6, true, one16); r.kind = 4; return r }()}, errTreeImageInvalid},
 		{"chunk kind 5 rejected", treeImageModeChunk, 4, []treeImageRecordLaw{func() treeImageRecordLaw { r := tircCounterRec(5, 6, true, one16); r.kind = 5; return r }()}, errTreeImageInvalid},
-		{"chunk utxo beforePresent true", treeImageModeChunk, 4, []treeImageRecordLaw{
-			tircCounterRec(5, 6, true, one16),
-			tircUTXORec(5, 6, 1, true, treeImageAfterLiteral, utxoVal),
-		}, errTreeImageInvalid},
-		{"chunk utxo delete rejected", treeImageModeChunk, 4, []treeImageRecordLaw{
-			tircCounterRec(5, 6, true, one16),
-			tircUTXORec(5, 6, 1, false, treeImageAfterDelete, nil),
-		}, errTreeImageInvalid},
-		{"chunk present utxo delete rejected", treeImageModeChunk, 4, []treeImageRecordLaw{
-			tircCounterRec(5, 6, true, one16),
-			tircUTXORec(5, 6, 1, true, treeImageAfterDelete, nil),
-		}, errTreeImageInvalid},
-		{"chunk node absent delete rejected", treeImageModeChunk, 4, []treeImageRecordLaw{
-			tircCounterRec(5, 6, true, one16),
-			tircNodeRec(5, 6, 1, false, treeImageAfterDelete, nil),
-		}, errTreeImageInvalid},
-		{"chunk out of order utxo keys", treeImageModeChunk, 4, []treeImageRecordLaw{
-			tircCounterRec(5, 6, true, one16),
-			tircUTXORec(5, 6, 2, false, treeImageAfterLiteral, utxoVal),
-			tircUTXORec(5, 6, 1, false, treeImageAfterLiteral, utxoVal),
-		}, errTreeImageInvalid},
-		{"chunk record limit exceeded", treeImageModeChunk, 1, []treeImageRecordLaw{
-			tircCounterRec(5, 6, true, one16),
-			tircUTXORec(5, 6, 1, false, treeImageAfterLiteral, utxoVal),
-		}, errTreeImageBound},
+		{"chunk utxo beforePresent true", treeImageModeChunk, 4, []treeImageRecordLaw{tircCounterRec(5, 6, true, one16), tircUTXORec(5, 6, 1, true, treeImageAfterLiteral, utxoVal)}, errTreeImageInvalid},
+		{"chunk utxo delete rejected", treeImageModeChunk, 4, []treeImageRecordLaw{tircCounterRec(5, 6, true, one16), tircUTXORec(5, 6, 1, false, treeImageAfterDelete, nil)}, errTreeImageInvalid},
+		{"chunk present utxo delete rejected", treeImageModeChunk, 4, []treeImageRecordLaw{tircCounterRec(5, 6, true, one16), tircUTXORec(5, 6, 1, true, treeImageAfterDelete, nil)}, errTreeImageInvalid},
+		{"chunk node absent delete rejected", treeImageModeChunk, 4, []treeImageRecordLaw{tircCounterRec(5, 6, true, one16), tircNodeRec(5, 6, 1, false, treeImageAfterDelete, nil)}, errTreeImageInvalid},
+		{"chunk out of order utxo keys", treeImageModeChunk, 4, []treeImageRecordLaw{tircCounterRec(5, 6, true, one16), tircUTXORec(5, 6, 2, false, treeImageAfterLiteral, utxoVal), tircUTXORec(5, 6, 1, false, treeImageAfterLiteral, utxoVal)}, errTreeImageInvalid},
+		{"chunk record limit exceeded", treeImageModeChunk, 1, []treeImageRecordLaw{tircCounterRec(5, 6, true, one16), tircUTXORec(5, 6, 1, false, treeImageAfterLiteral, utxoVal)}, errTreeImageBound},
 		{"chunk unsupported dbi rank rejected", treeImageModeChunk, 4, []treeImageRecordLaw{
 			tircCounterRec(5, 6, true, one16),
 			{kind: 1, rows: [4]treeImageRowLaw{
@@ -383,6 +367,17 @@ func TestTreeImageRetryChunkStreamLaw(t *testing.T) {
 			return r
 		}()}, errTreeImageInvalid},
 		{"chunk node delete wrong lag gen rejected", treeImageModeChunk, 4, []treeImageRecordLaw{tircCounterRec(5, 6, true, one16), tircNodeRec(5, 99, 1, true, treeImageAfterDelete, nil)}, errTreeImageInvalid},
+		{"retry node rejected", treeImageModeRetry, 2, []treeImageRecordLaw{tircCounterRec(5, 6, false, zero16), tircNodeRec(5, 6, 1, false, treeImageAfterLiteral, nodeVal)}, errTreeImageInvalid},
+		{"chunk node mismatched beforePresent rejected", treeImageModeChunk, 4, []treeImageRecordLaw{tircCounterRec(5, 6, true, one16), func() treeImageRecordLaw {
+			r := tircNodeRec(5, 6, 1, false, treeImageAfterLiteral, nodeVal)
+			r.rows[1].beforePresent = true
+			return r
+		}()}, errTreeImageInvalid},
+		{"chunk node mismatched afterKind rejected", treeImageModeChunk, 4, []treeImageRecordLaw{tircCounterRec(5, 6, true, one16), func() treeImageRecordLaw {
+			r := tircNodeRec(5, 6, 1, true, treeImageAfterLiteral, nodeVal)
+			r.rows[1].afterKind, r.rows[1].literal = treeImageAfterDelete, nil
+			return r
+		}()}, errTreeImageInvalid},
 		{"chunk utxo mismatched literal lengths rejected", treeImageModeChunk, 4, []treeImageRecordLaw{
 			tircCounterRec(5, 6, true, one16),
 			{kind: 1, rows: [4]treeImageRowLaw{
@@ -566,5 +561,50 @@ func TestTreeImageRangeMergeContinuesToLateErrorV1(t *testing.T) {
 				t.Fatalf("drain = (%v, %v, calls=%d), want (false, errTreeImageNativeKey, 1)", ok, err, calls)
 			}
 		})
+	}
+
+	// Trailing extra candidate key and early mismatch followed by late match without read error.
+	mExtra := newImageRangeMergeV1(5, 6)
+	if ok, err := mExtra.drainCursorV1(&mExtra.cursors[0][0], nil, treeImageMergeOpsV1{nextFrom([][]byte{k1}), nextFrom([][]byte{k1, k2}), func(DBI, []byte) (bool, error) { return true, nil }}); ok || err != nil {
+		t.Fatalf("trailing extra key = (%v,%v), want (false,nil)", ok, err)
+	}
+	mEarly := newImageRangeMergeV1(5, 6)
+	if ok, err := mEarly.drainCursorV1(&mEarly.cursors[0][0], nil, treeImageMergeOpsV1{nextFrom([][]byte{k1, k2}), nextFrom([][]byte{k1, k2}), func(_ DBI, k []byte) (bool, error) { return string(k) != string(k1), nil }}); ok || err != nil {
+		t.Fatalf("early mismatch late match = (%v,%v), want (false,nil)", ok, err)
+	}
+
+	// advanceRecordV1 propagates mismatch on either side and inspects keys strictly before limitKey.
+	kLag1, kLag2 := tircUTXOKey(6, 1), tircUTXOKey(6, 2)
+	nextByPrefix := func(keys [][]byte) func(uint8, []byte, []byte) ([]byte, bool, error) {
+		return func(_ uint8, prefix, seek []byte) ([]byte, bool, error) {
+			for _, k := range keys {
+				if len(k) >= len(prefix) && string(k[:len(prefix)]) == string(prefix) && string(k) >= string(seek) {
+					return k, true, nil
+				}
+			}
+			return nil, false, nil
+		}
+	}
+	for _, bad := range [][]byte{k1, kLag1} {
+		mA := newImageRangeMergeV1(5, 6)
+		nx := nextByPrefix([][]byte{k1, kLag1})
+		if ok, err := mA.advanceRecordV1(1, k2, kLag2, treeImageMergeOpsV1{nx, nx, func(_ DBI, k []byte) (bool, error) { return string(k) != string(bad), nil }}); ok || err != nil {
+			t.Fatalf("advanceRecordV1 bad=%x = (%v,%v), want (false,nil)", bad[:9], ok, err)
+		}
+	}
+
+	// finishV1 propagates mismatch on early or final cursor without masking.
+	nLag1 := tircNodeKey(6, 1)
+	for _, bad := range [][]byte{k1, nLag1} {
+		mF := newImageRangeMergeV1(5, 6)
+		nx := func(rank uint8, prefix, seek []byte) ([]byte, bool, error) {
+			if rank == 1 {
+				return nextByPrefix([][]byte{k1})(rank, prefix, seek)
+			}
+			return nextByPrefix([][]byte{nLag1})(rank, prefix, seek)
+		}
+		if ok, err := mF.finishV1(treeImageMergeOpsV1{nx, nx, func(_ DBI, k []byte) (bool, error) { return string(k) != string(bad), nil }}); ok || err != nil {
+			t.Fatalf("finishV1 bad=%x = (%v,%v), want (false,nil)", bad[:9], ok, err)
+		}
 	}
 }

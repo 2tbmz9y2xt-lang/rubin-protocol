@@ -559,4 +559,18 @@ func TestTreeImageRetryChunkErrorPathsV1(t *testing.T) {
 			t.Fatalf("evalRetryChunkRecordP5V1 err = %v, want %v", err, sentinel)
 		}
 	}
+
+	for _, nonEmpty := range [][2]uint64{{1, 5}, {8, 6}} {
+		if ok, err := targetRangesEmptyV1(treeImageModeRetry, 5, 6, func(rank uint8, p []byte) (bool, error) {
+			return uint64(rank) != nonEmpty[0] || binary.BigEndian.Uint64(p) != nonEmpty[1], nil
+		}); ok || err != nil {
+			t.Fatalf("targetRangesEmptyV1 nonEmpty=%v = (%v,%v), want (false,nil)", nonEmpty, ok, err)
+		}
+	}
+	oldRetry := tircRetryOld(5)
+	s, _, o := tircSeedRetryStore(t, oldRetry)
+	tsRun(t, s, o, LaneOperation, TreeOperationV1{Pair: TreePairV1{Mutations: []Mutation{{DBI: TreeSchemaV1DBIs()[1], Key: tircUTXOKey(5, 1), AfterKind: AfterLiteral, Literal: tircValidUTXOVal()}}}})
+	out := tircRunPub(s, o, 0, 1, tircEncode(t, tircRetryNext(oldRetry)), 1, []treeImageRecordLaw{tircCounterRec(5, 6, false, make([]byte, 16))})
+	tircAssertEngineErr(t, out.r.err, EngineStateMismatch, codeProblem)
+	out.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
 }
