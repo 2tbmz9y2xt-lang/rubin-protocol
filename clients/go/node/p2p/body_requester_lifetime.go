@@ -6,10 +6,7 @@ import (
 	"time"
 )
 
-// isBodyTerminalRetire reports whether err comes from terminal round or peer shutdown.
-func isBodyTerminalRetire(err error) bool {
-	return errors.Is(err, errBodyRoundClosed) || errors.Is(err, errBodyDisconnected)
-}
+var errBodyWriteUnwound = errors.New("p2p body write unwound")
 
 // registerAttemptCallbacks installs caller cancellation callbacks unlocked, rolling back on unwind or retirement.
 func (r *BodyRound) registerAttemptCallbacks(inst *bodyAttempt, undo bodyCommitUndo, expiredStops []func() bool) error {
@@ -29,6 +26,9 @@ func (r *BodyRound) registerAttemptCallbacks(inst *bodyAttempt, undo bodyCommitU
 		}
 	}()
 	stopBodyHooks(expiredStops)
+	if err := r.doneErr(inst.ctx); err != nil {
+		return err
+	}
 	ref := inst.ref
 	onCtx := func() { applyBodyEnd(ref, false) }
 	stopCtx, sig0 = afterImageCancel(inst.ctx, onCtx)
@@ -41,18 +41,19 @@ func (r *BodyRound) registerAttemptCallbacks(inst *bodyAttempt, undo bodyCommitU
 
 // finalizeAttemptCallbacks installs cancel stops under lock or finishes early if already retired or ended.
 func (r *BodyRound) finalizeAttemptCallbacks(inst *bodyAttempt, stops, sigs [2]func() bool) ([]func() bool, error) {
+	ctxErr := r.doneErr(inst.ctx)
 	req := r.service.bodyRequester
 	req.mu.Lock()
 	defer req.mu.Unlock()
 	if inst.retired {
 		req.releasePendingLocked(inst)
-		if isBodyTerminalRetire(inst.end) {
+		if inst.terminalRetire {
 			stopBodyHooks(sigs[:])
 			return nil, inst.end
 		}
 		return stops[:], inst.end
 	}
-	if end := inst.preWriteEnd(r.service.cfg.Now); end != nil {
+	if end := inst.preWriteEnd(ctxErr, r.service.cfg.Now); end != nil {
 		req.retireAttemptLocked(inst, end, false)
 		req.releasePendingLocked(inst)
 		return stops[:], end
@@ -68,7 +69,7 @@ func (req *bodyRequester) rollbackAdmissionLocked(inst *bodyAttempt, undo bodyCo
 	inst.stopCtx, inst.stopRound = nil, nil
 	if inst.retired {
 		req.releasePendingLocked(inst)
-		return isBodyTerminalRetire(inst.end)
+		return inst.terminalRetire
 	}
 	inst.retired = true
 	if inst.discovery {
@@ -120,7 +121,7 @@ func (s *Service) retireCallbackAttempt(inst *bodyAttempt, byTimer bool) {
 		return
 	}
 	now := s.cfg.Now()
-	if byTimer && !now.After(inst.deadline) {
+	if byTimer && !inst.expiredAt(now) {
 		return
 	}
 	if end := inst.endAt(now); end != nil {
@@ -128,27 +129,34 @@ func (s *Service) retireCallbackAttempt(inst *bodyAttempt, byTimer bool) {
 	}
 }
 
-// endAt checks cancellation before attempt deadline expiry at now.
+func (inst *bodyAttempt) expiredAt(now time.Time) bool {
+	return hasMonotonicReading(now) == hasMonotonicReading(inst.deadline) && now.After(inst.deadline)
+}
+
+// endAt checks cancellation before domain-compatible attempt deadline expiry at now.
 func (inst *bodyAttempt) endAt(now time.Time) error {
 	if err := inst.round.doneErr(inst.ctx); err != nil {
 		return err
 	}
-	if now.After(inst.deadline) {
+	if inst.expiredAt(now) {
 		return errBodyExpired
 	}
 	return nil
 }
 
 // preWriteEnd evaluates pre-write retirement priority before sampling or writing to the socket.
-func (inst *bodyAttempt) preWriteEnd(sample func() time.Time) error {
+func (inst *bodyAttempt) preWriteEnd(ctxErr error, sample func() time.Time) error {
 	if inst.retired {
 		return inst.end
 	}
-	now := sample()
-	if err := inst.endAt(now); err != nil {
-		return err
+	if ctxErr != nil {
+		return ctxErr
 	}
-	if !now.Before(inst.round.roundDeadline) {
+	now := sample()
+	if inst.expiredAt(now) {
+		return errBodyExpired
+	}
+	if hasMonotonicReading(now) == hasMonotonicReading(inst.round.roundDeadline) && !now.Before(inst.round.roundDeadline) {
 		return errBodyRoundDeadline
 	}
 	return nil
@@ -156,9 +164,17 @@ func (inst *bodyAttempt) preWriteEnd(sample func() time.Time) error {
 
 // sendSpec encodes the payload outside requester locks, acquires writeMu with preWriteEnd, and sends.
 func (r *BodyRound) sendSpec(inst *bodyAttempt, transport *peer, spec bodyRequestSpec, getBlocks *GetBlocksPayload) error {
-	defer r.finishSend(inst, nil)
+	returned := false
+	defer func() {
+		if !returned {
+			r.finishSend(inst, errBodyWriteUnwound)
+			return
+		}
+		r.finishSend(inst, nil)
+	}()
 	command, payload := encodeBodySpec(spec, getBlocks)
 	if acquired, end := r.lockWrite(inst, transport); !acquired {
+		returned = true
 		return end
 	}
 	writeErr := writeAttemptFrame(transport, command, payload)
@@ -166,6 +182,7 @@ func (r *BodyRound) sendSpec(inst *bodyAttempt, transport *peer, spec bodyReques
 		defer transport.setLastError(writeErr.Error())
 		r.finishSend(inst, writeErr)
 	}
+	returned = true
 	return writeErr
 }
 
@@ -216,12 +233,13 @@ func (r *BodyRound) lockWrite(inst *bodyAttempt, transport *peer) (acquired bool
 
 // endBeforeWrite rechecks preWriteEnd under requester lock and stops caller hooks after unlocking.
 func (r *BodyRound) endBeforeWrite(inst *bodyAttempt) (bool, error) {
+	ctxErr := r.doneErr(inst.ctx)
 	req := r.service.bodyRequester
 	var stops [2]func() bool
 	defer func() { stopBodyHooks(stops[:]) }()
 	req.mu.Lock()
 	defer req.mu.Unlock()
-	end := inst.preWriteEnd(r.service.cfg.Now)
+	end := inst.preWriteEnd(ctxErr, r.service.cfg.Now)
 	if end != nil && !inst.retired {
 		stops = req.retireAttemptLocked(inst, end, true)
 	}
@@ -405,6 +423,7 @@ func (req *bodyRequester) detachBodySessionLocked(session *bodySession) {
 
 // detachAttemptLocked removes attempt ownership and stops internal timers without returning caller hooks.
 func (req *bodyRequester) detachAttemptLocked(inst *bodyAttempt, end error) {
+	inst.terminalRetire = true
 	req.retireAttemptLocked(inst, end, false)
 }
 

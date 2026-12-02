@@ -150,6 +150,7 @@ type bodyAttempt struct {
 	discovery            bool
 	deadline             time.Time
 	retired, pendingHeld bool
+	terminalRetire       bool
 	end                  error
 	stopCtx, stopRound   func() bool
 	signalStops          [2]func() bool
@@ -414,20 +415,33 @@ func (r *BodyRound) doneErr(ctx context.Context) error {
 	return r.ctx.Err()
 }
 
+type bodyAdmit struct {
+	stops     []func() bool
+	inst      *bodyAttempt
+	transport *peer
+	undo      bodyCommitUndo
+	postAuth  bool
+}
+
 // admit commits attempt state under lock, arms its deadline timer, and registers cancellation hooks unlocked.
 func (r *BodyRound) admit(ctx context.Context, sourceID string, spec bodyRequestSpec) (*bodyAttempt, *peer, error) {
-	stops, inst, transport, undo, err := r.admitLocked(ctx, sourceID, spec)
+	res, err := r.admitLocked(ctx, sourceID, spec)
 	if err != nil {
+		if res.postAuth {
+			if ctxErr := r.doneErr(ctx); ctxErr != nil {
+				return nil, nil, ctxErr
+			}
+		}
 		return nil, nil, err
 	}
-	if err := r.registerAttemptCallbacks(inst, undo, stops); err != nil {
+	if err := r.registerAttemptCallbacks(res.inst, res.undo, res.stops); err != nil {
 		return nil, nil, err
 	}
-	return inst, transport, nil
+	return res.inst, res.transport, nil
 }
 
 // admitLocked runs ordered refusal checks, samples the clock once, checks OPEN state, and commits ownership.
-func (r *BodyRound) admitLocked(ctx context.Context, sourceID string, spec bodyRequestSpec) ([]func() bool, *bodyAttempt, *peer, bodyCommitUndo, error) {
+func (r *BodyRound) admitLocked(ctx context.Context, sourceID string, spec bodyRequestSpec) (bodyAdmit, error) {
 	req := r.service.bodyRequester
 	var stops []func() bool
 	handedOff := false
@@ -440,22 +454,22 @@ func (r *BodyRound) admitLocked(ctx context.Context, sourceID string, spec bodyR
 	defer req.mu.Unlock()
 	session, err := r.checkRequestLocked(sourceID, spec)
 	if err != nil {
-		return nil, nil, nil, bodyCommitUndo{}, err
+		return bodyAdmit{}, err
 	}
 	now := r.service.cfg.Now()
 	if !r.service.workAuthorized() {
-		return nil, nil, nil, bodyCommitUndo{}, errServiceClosed
+		return bodyAdmit{}, errServiceClosed
 	}
-	if err := r.doneErr(ctx); err != nil {
-		return nil, nil, nil, bodyCommitUndo{}, err
+	if hasMonotonicReading(now) != hasMonotonicReading(r.admissionTime) {
+		return bodyAdmit{postAuth: true}, errBodyPolicy
 	}
 	req.retireEndedLocked(now, &stops)
 	inst, err := r.prepareLocked(ctx, now, session, spec)
 	if err != nil {
-		return nil, nil, nil, bodyCommitUndo{}, err
+		return bodyAdmit{postAuth: true}, err
 	}
 	handedOff = true
-	return stops, inst, session.transport, r.commitLocked(inst, now), nil
+	return bodyAdmit{stops: stops, inst: inst, transport: session.transport, undo: r.commitLocked(inst, now)}, nil
 }
 
 // checkRequestLocked validates round state, source membership, connection liveness, and domain/eligibility.
@@ -499,11 +513,8 @@ func (r *BodyRound) prepareLocked(ctx context.Context, now time.Time, session *b
 	return &bodyAttempt{round: *r, session: session, ctx: ctx, hash: spec.hash, wireBytes: spec.wireBytes, discovery: spec.discovery, deadline: deadline}, nil
 }
 
-// attemptDeadline enforces clock-domain consistency, RD cutoff, and exact D = min(now+AttemptLifetime, RD).
+// attemptDeadline enforces RD cutoff and exact D = min(now+AttemptLifetime, RD).
 func (r *BodyRound) attemptDeadline(now time.Time) (time.Time, error) {
-	if hasMonotonicReading(now) != hasMonotonicReading(r.admissionTime) {
-		return time.Time{}, errBodyPolicy
-	}
 	if !now.Before(r.roundDeadline) {
 		return time.Time{}, errBodyRoundDeadline
 	}
