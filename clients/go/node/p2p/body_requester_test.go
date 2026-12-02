@@ -851,8 +851,8 @@ func TestBodyRequesterDeadlines(t *testing.T) {
 		}
 	}))
 	t.Run("in-flight write at exact RD==D preserves owner, RetireDiscovery, End, and disconnect", inImageBubble(func(t *testing.T) {
-		f, limRD := newBodyTestFixture(t, 0, 0, 0, 0), bodyTestLimits(time.Hour, 20*time.Second)
-		r1, r2, rEnd, rPeer := f.round(t, limRD, 0, 1), f.round(t, bodyTestLimits(time.Hour, time.Hour), 0, 1), f.round(t, limRD, 2), f.round(t, limRD, 3)
+		f, limRD := newBodyTestFixture(t, 0, 0, 0, 0, 0), bodyTestLimits(time.Hour, 20*time.Second)
+		r1, r2, rEnd, rPeer := f.round(t, limRD, 0, 1, 4), f.round(t, bodyTestLimits(time.Hour, time.Hour), 4), f.round(t, limRD, 2), f.round(t, limRD, 3)
 		st := [4]*imageStall{f.wires[0].armStallAfter(0), f.wires[1].armStallAfter(0), f.wires[2].armStallAfter(0), f.wires[3].armStallAfter(0)}
 		ch := [4]<-chan error{f.goBlock(r1, context.Background(), 0, bodyTarget(1, false, 0)), f.goDiscovery(r1, context.Background(), 1, GetBlocksPayload{}), f.goBlock(rEnd, context.Background(), 2, bodyTarget(2, false, 0)), f.goBlock(rPeer, context.Background(), 3, bodyTarget(3, false, 0))}
 		for i := range st {
@@ -860,8 +860,8 @@ func TestBodyRequesterDeadlines(t *testing.T) {
 		}
 		a1, d1, aEnd, aPeer := f.currentAttempt(bodyHash(1)), f.activeDiscovery(1), f.currentAttempt(bodyHash(2)), f.currentAttempt(bodyHash(3))
 		f.clock.add(20 * time.Second)
-		f.requireRefusedBlock(t, r2, context.Background(), 1, bodyTarget(1, false, 0), errBodyAssignmentCurrent)
-		f.requireRefusedBlock(t, r1, context.Background(), 1, bodyTarget(4, false, 0), errBodyRoundDeadline)
+		f.requireRefusedBlock(t, r2, context.Background(), 4, bodyTarget(1, false, 0), errBodyAssignmentCurrent)
+		f.requireRefusedBlock(t, r1, context.Background(), 4, bodyTarget(4, false, 0), errBodyRoundDeadline)
 		require(t, bodyReqVal(f.s, func(r *bodyRequester) bool { return r.current[bodyHash(1)] == a1 && !a1.retired }) && r1.RetireDiscovery(f.ids[1]) && errors.Is(d1.end.resolve(), errBodyDiscoveryRetired), "in-flight owner/RetireDiscovery at RD")
 		rEnd.End()
 		f.s.retireBodyPeer(f.peers[3])
