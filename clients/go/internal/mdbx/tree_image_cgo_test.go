@@ -1811,7 +1811,7 @@ func makeRetainingImageSink(dbID [32]byte, latchMode string) (*treeImageSinkV1, 
 	sink := &treeImageSinkV1{
 		active: true,
 		oldMu:  new(sync.Mutex),
-		stream: treeImageStreamLaw{databaseID: dbID, limit: 6},
+		stream: &treeImageStreamLaw{databaseID: dbID, limit: 6},
 		onAdmit: func(*sync.Mutex, TreeImageRecordV1) (bool, error) {
 			if retained[0] == 0xff || latchMode == "onAdmit" {
 				return false, admitErr

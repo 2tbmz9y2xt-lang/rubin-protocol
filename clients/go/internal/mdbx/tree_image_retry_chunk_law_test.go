@@ -1,0 +1,274 @@
+package mdbx
+
+import (
+	"encoding/binary"
+	"errors"
+	"math"
+	"testing"
+)
+
+func tircEncode(t *testing.T, a TreeAuthorityV1) []byte {
+	t.Helper()
+	raw, err := a.Encode()
+	if err != nil {
+		t.Fatalf("encode authority: %v", err)
+	}
+	return raw
+}
+
+func tircRetryOld(gen uint64) TreeAuthorityV1 {
+	pending := StorageProfileArchiveV1
+	return TreeAuthorityV1{
+		Authority: StorageAuthorityV1{
+			Version:              1,
+			ActiveProfile:        StorageProfileArchiveV1,
+			PendingTargetProfile: &pending,
+			ActiveGenerationID:   1,
+			NextGenerationID:     gen,
+			Phase:                StoragePhaseNoneV1,
+			Lifecycle:            StorageLifecycleRecoveryRequiredV1,
+		},
+		LagGenerationID: 2,
+		SourceIntent:    &TreeSourceIntentV1{Kind: TreeSourceIntentImageV1, Payload: []byte("intent-v1")},
+	}
+}
+
+func tircRetryNext(old TreeAuthorityV1) TreeAuthorityV1 {
+	g := old.Authority.NextGenerationID
+	next := old
+	next.Authority.Phase = StoragePhaseReplayV1
+	next.Authority.PendingTargetProfile = nil
+	next.Authority.Replay = &ReplayV1{
+		TargetProfile:      *old.Authority.PendingTargetProfile,
+		TargetGenerationID: g,
+		Target:             RecoveryTargetV1{ChainID: [32]byte{1}, GenesisHash: [32]byte{2}, TipHash: [32]byte{3}, TipHeight: 10, CumulativeChainwork: [40]byte{39: 1}},
+	}
+	next.TargetLagGenerationID = g + 1
+	next.Authority.NextGenerationID = g + 2
+	next.SourceKind = TreeSourceImageV1
+	next.Progress = TreeProgressV1{Kind: TreeProgressPartialV1, Payload: []byte("p0")}
+	return next
+}
+
+func tircChunkOld() TreeAuthorityV1 {
+	return tircRetryNext(tircRetryOld(5))
+}
+
+func tircCounterKey(gen uint64) []byte {
+	var k [9]byte
+	k[0] = 0x10
+	binary.BigEndian.PutUint64(k[1:], gen)
+	return k[:]
+}
+
+func tircUTXOKey(gen uint64, tag byte) []byte {
+	var k [44]byte
+	binary.BigEndian.PutUint64(k[:8], gen)
+	k[8] = tag
+	return k[:]
+}
+
+func tircNodeKey(gen uint64, tag byte) []byte {
+	var k [46]byte
+	binary.BigEndian.PutUint64(k[:8], gen)
+	k[8] = tag
+	return k[:]
+}
+
+func tircValidUTXOVal() []byte {
+	return []byte{
+		0x00, 0x40, 0x7a, 0x10, 0xf3, 0x5a, 0x00, 0x00, 0x00, 0x00, 0x21, 0x01,
+		0x84, 0x48, 0xb9, 0x1b, 0x88, 0xd1, 0xa6, 0xfb, 0xb6, 0x5e, 0x87, 0x2b,
+		0x72, 0xc3, 0x81, 0xb2, 0xa9, 0xf3, 0xce, 0x28, 0x6a, 0x23, 0x2f, 0x56,
+		0x30, 0x96, 0x67, 0xf6, 0x39, 0xdd, 0x72, 0x79, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0x01,
+	}
+}
+
+func tircValidNodeVal() []byte {
+	v := make([]byte, 32)
+	v[0] = 0x5a
+	return v
+}
+
+func tircCounterRec(cur, lag uint64, before bool, val []byte) treeImageRecordLaw {
+	meta := TreeSchemaV1DBIs()[0]
+	return treeImageRecordLaw{
+		kind: 1,
+		rows: [4]treeImageRowLaw{
+			{dbi: meta, key: tircCounterKey(cur), beforePresent: before, afterKind: treeImageAfterLiteral, literal: val},
+			{dbi: meta, key: tircCounterKey(lag), beforePresent: before, afterKind: treeImageAfterLiteral, literal: val},
+		},
+	}
+}
+
+func tircUTXORec(cur, lag uint64, tag byte, before bool, after uint8, lit []byte) treeImageRecordLaw {
+	utxo := TreeSchemaV1DBIs()[1]
+	return treeImageRecordLaw{
+		kind: 1,
+		rows: [4]treeImageRowLaw{
+			{dbi: utxo, key: tircUTXOKey(cur, tag), beforePresent: before, afterKind: after, literal: lit},
+			{dbi: utxo, key: tircUTXOKey(lag, tag), beforePresent: before, afterKind: after, literal: lit},
+		},
+	}
+}
+
+func tircNodeRec(cur, lag uint64, tag byte, before bool, after uint8, lit []byte) treeImageRecordLaw {
+	node := TreeSchemaV1DBIs()[8]
+	return treeImageRecordLaw{
+		kind: 1,
+		rows: [4]treeImageRowLaw{
+			{dbi: node, key: tircNodeKey(cur, tag), beforePresent: before, afterKind: after, literal: lit},
+			{dbi: node, key: tircNodeKey(lag, tag), beforePresent: before, afterKind: after, literal: lit},
+		},
+	}
+}
+
+func TestTreeImageRetryChunkEnvelopeLaw(t *testing.T) {
+	oldRetry := tircRetryOld(5)
+	nextRetry := tircRetryNext(oldRetry)
+	oldRetryMax := tircRetryOld(math.MaxUint64 - 2)
+	nextRetryMax := tircRetryNext(oldRetryMax)
+	oldChunk := tircChunkOld()
+	nextChunk := oldChunk
+	nextChunk.Progress.Payload = []byte("p1")
+
+	branchA := &InvalidBranchV1{FirstInvalidHeight: 3, FirstInvalidBlockHash: [32]byte{9}, ExactConsensusError: []byte("TX_ERR_PARSE")}
+	branchB := &InvalidBranchV1{FirstInvalidHeight: 4, FirstInvalidBlockHash: [32]byte{9}, ExactConsensusError: []byte("TX_ERR_PARSE")}
+
+	cases := []struct {
+		name string
+		tag  uint8
+		old  TreeAuthorityV1
+		next func() TreeAuthorityV1
+		want bool
+	}{
+		{"retry valid", 1, oldRetry, func() TreeAuthorityV1 { return nextRetry }, true},
+		{"retry max gen boundary", 1, oldRetryMax, func() TreeAuthorityV1 { return nextRetryMax }, true},
+		{"retry overflow max-1", 1, tircRetryOld(math.MaxUint64 - 1), func() TreeAuthorityV1 { return nextRetry }, false},
+		{"retry overflow max", 1, tircRetryOld(math.MaxUint64), func() TreeAuthorityV1 { return nextRetry }, false},
+		{"retry old nil intent", 1, func() TreeAuthorityV1 { a := oldRetry; a.SourceIntent = nil; return a }(), func() TreeAuthorityV1 { return nextRetry }, false},
+		{"retry old wrong phase", 1, oldChunk, func() TreeAuthorityV1 { return nextRetry }, false},
+		{"retry old stable lifecycle", 1, func() TreeAuthorityV1 { a := oldRetry; a.Authority.Lifecycle = StorageLifecycleStableV1; return a }(), func() TreeAuthorityV1 { return nextRetry }, false},
+		{"retry changed intent payload", 1, oldRetry, func() TreeAuthorityV1 {
+			a := nextRetry
+			a.SourceIntent = &TreeSourceIntentV1{Kind: TreeSourceIntentImageV1, Payload: []byte("other")}
+			return a
+		}, false},
+		{"retry changed active gen", 1, oldRetry, func() TreeAuthorityV1 { a := nextRetry; a.Authority.ActiveGenerationID = 3; return a }, false},
+		{"retry changed exclusion", 1, func() TreeAuthorityV1 { a := oldRetry; a.Authority.ExcludedInvalidBranch = branchA; return a }(), func() TreeAuthorityV1 { a := nextRetry; a.Authority.ExcludedInvalidBranch = branchB; return a }, false},
+		{"retry wrong target gen", 1, oldRetry, func() TreeAuthorityV1 {
+			a := nextRetry
+			r := *nextRetry.Authority.Replay
+			r.TargetGenerationID = 6
+			a.Authority.Replay = &r
+			a.TargetLagGenerationID = 7
+			a.Authority.NextGenerationID = 8
+			return a
+		}, false},
+		{"chunk valid updated payload", 2, oldChunk, func() TreeAuthorityV1 { return nextChunk }, true},
+		{"chunk valid identical payload", 2, oldChunk, func() TreeAuthorityV1 { return oldChunk }, true},
+		{"chunk old wrong phase", 2, oldRetry, func() TreeAuthorityV1 { return nextChunk }, false},
+		{"chunk changed intent payload", 2, oldChunk, func() TreeAuthorityV1 {
+			a := nextChunk
+			a.SourceIntent = &TreeSourceIntentV1{Kind: TreeSourceIntentImageV1, Payload: []byte("mutated")}
+			return a
+		}, false},
+		{"chunk changed exclusion", 2, func() TreeAuthorityV1 { a := oldChunk; a.Authority.ExcludedInvalidBranch = branchA; return a }(), func() TreeAuthorityV1 { a := nextChunk; a.Authority.ExcludedInvalidBranch = branchB; return a }, false},
+		{"chunk changed next gen", 2, oldChunk, func() TreeAuthorityV1 { a := nextChunk; a.Authority.NextGenerationID = 9; return a }, false},
+		{"tag 3 refused", 3, oldChunk, func() TreeAuthorityV1 { return nextChunk }, false},
+		{"tag 4 refused", 4, oldChunk, func() TreeAuthorityV1 { return nextChunk }, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := tircEncode(t, tc.next())
+			if got := treeImageAdmitPresentRawV1(tc.tag, tc.old, raw); got != tc.want {
+				t.Fatalf("admit = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTreeImageRetryChunkStreamLaw(t *testing.T) {
+	zero16 := make([]byte, 16)
+	one16 := []byte{0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1}
+	utxoVal, nodeVal := tircValidUTXOVal(), tircValidNodeVal()
+
+	cases := []struct {
+		name    string
+		mode    uint8
+		limit   uint64
+		records []treeImageRecordLaw
+		wantErr error
+	}{
+		{"retry valid single counter", treeImageModeRetry, 1, []treeImageRecordLaw{tircCounterRec(5, 6, false, zero16)}, nil},
+		{"retry non-zero counter", treeImageModeRetry, 1, []treeImageRecordLaw{tircCounterRec(5, 6, false, one16)}, errTreeImageInvalid},
+		{"retry empty stream", treeImageModeRetry, 1, nil, errTreeImageInvalid},
+		{"retry extra utxo record", treeImageModeRetry, 2, []treeImageRecordLaw{
+			tircCounterRec(5, 6, false, zero16),
+			tircUTXORec(5, 6, 1, false, treeImageAfterLiteral, utxoVal),
+		}, errTreeImageInvalid},
+		{"chunk valid counter only", treeImageModeChunk, 4, []treeImageRecordLaw{tircCounterRec(5, 6, true, one16)}, nil},
+		{"chunk valid mixed utxo and node", treeImageModeChunk, 8, []treeImageRecordLaw{
+			tircCounterRec(5, 6, true, one16),
+			tircUTXORec(5, 6, 1, false, treeImageAfterLiteral, utxoVal),
+			tircNodeRec(5, 6, 1, false, treeImageAfterLiteral, nodeVal),
+			tircNodeRec(5, 6, 2, true, treeImageAfterLiteral, nodeVal),
+			tircNodeRec(5, 6, 3, true, treeImageAfterDelete, nil),
+		}, nil},
+		{"chunk missing counter", treeImageModeChunk, 4, []treeImageRecordLaw{
+			tircUTXORec(5, 6, 1, false, treeImageAfterLiteral, utxoVal),
+		}, errTreeImageInvalid},
+		{"chunk zero records", treeImageModeChunk, 4, nil, errTreeImageInvalid},
+		{"chunk counter beforePresent false", treeImageModeChunk, 4, []treeImageRecordLaw{tircCounterRec(5, 6, false, one16)}, errTreeImageInvalid},
+		{"chunk duplicate counter", treeImageModeChunk, 4, []treeImageRecordLaw{
+			tircCounterRec(5, 6, true, one16),
+			tircCounterRec(5, 6, true, one16),
+		}, errTreeImageInvalid},
+		{"chunk kind 0 rejected", treeImageModeChunk, 4, []treeImageRecordLaw{{kind: 0}}, errTreeImageInvalid},
+		{"chunk kind 2 rejected", treeImageModeChunk, 4, []treeImageRecordLaw{{kind: 2}}, errTreeImageInvalid},
+		{"chunk kind 3 rejected", treeImageModeChunk, 4, []treeImageRecordLaw{{kind: 3}}, errTreeImageInvalid},
+		{"chunk kind 4 rejected", treeImageModeChunk, 4, []treeImageRecordLaw{{kind: 4, consulted: treeImageConsultedLaw{dbi: TreeSchemaV1DBIs()[0], key: []byte{0}}}}, errTreeImageInvalid},
+		{"chunk utxo beforePresent true", treeImageModeChunk, 4, []treeImageRecordLaw{
+			tircCounterRec(5, 6, true, one16),
+			tircUTXORec(5, 6, 1, true, treeImageAfterLiteral, utxoVal),
+		}, errTreeImageInvalid},
+		{"chunk utxo delete rejected", treeImageModeChunk, 4, []treeImageRecordLaw{
+			tircCounterRec(5, 6, true, one16),
+			tircUTXORec(5, 6, 1, false, treeImageAfterDelete, nil),
+		}, errTreeImageInvalid},
+		{"chunk node absent delete rejected", treeImageModeChunk, 4, []treeImageRecordLaw{
+			tircCounterRec(5, 6, true, one16),
+			tircNodeRec(5, 6, 1, false, treeImageAfterDelete, nil),
+		}, errTreeImageInvalid},
+		{"chunk out of order utxo keys", treeImageModeChunk, 4, []treeImageRecordLaw{
+			tircCounterRec(5, 6, true, one16),
+			tircUTXORec(5, 6, 2, false, treeImageAfterLiteral, utxoVal),
+			tircUTXORec(5, 6, 1, false, treeImageAfterLiteral, utxoVal),
+		}, errTreeImageInvalid},
+		{"chunk record limit exceeded", treeImageModeChunk, 1, []treeImageRecordLaw{
+			tircCounterRec(5, 6, true, one16),
+			tircUTXORec(5, 6, 1, false, treeImageAfterLiteral, utxoVal),
+		}, errTreeImageBound},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := treeImageRetryChunkStreamLaw{mode: tc.mode, targetCur: 5, targetLag: 6, limit: tc.limit}
+			var got error
+			for _, rec := range tc.records {
+				if err := s.admitRecord(rec); err != nil {
+					got = err
+					break
+				}
+			}
+			if got == nil {
+				got = s.finish()
+			}
+			if !errors.Is(got, tc.wantErr) {
+				t.Fatalf("got err %v, want %v", got, tc.wantErr)
+			}
+		})
+	}
+}

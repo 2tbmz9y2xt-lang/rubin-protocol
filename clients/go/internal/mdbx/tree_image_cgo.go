@@ -24,10 +24,11 @@ const (
 // if a descriptor field is not admitted or the account ceiling captured before the planner runs is not LaneMaxBytes; the saved input refusal if the account closed
 // before hold entry; a meta key 0x02 read error for update, of its get, of the exact-empty census if absent, or Integrity
 // "invalid tree native representation" caused by the DecodeTreeAuthorityV1 error if present; "invalid Update Batch" when Tag
-// is not 1, meta key 0x02 is present, or Authority is outside first-install envelope rules; the fixed/window reservation
-// refusal or preflight pass primary (Capacity/update/-30417 on RecordLimit excess, "invalid Update Batch" on malformed record
-// or incomplete 6-record stream, or Replay error joined before Reader-recorded failure and latched yield refusal, omitting
-// failures equal to the Replay return error).
+// or Authority is outside admitted first-install (Tag 1, absent key 0x02), retry (Tag 1, present key 0x02), or chunk (Tag 2,
+// present key 0x02) envelope rules; the fixed/window reservation refusal or preflight pass primary (Capacity/update/-30417 on
+// RecordLimit excess, "invalid Update Batch" on malformed record or incomplete stream, EngineStateMismatch on target presence
+// synthesis failure, or Replay error joined before Reader-recorded failure and latched yield refusal, omitting failures equal
+// to the Replay return error).
 //
 // Each pass runs Replay once with a fresh expiring Reader on ORIGINAL OLD and a synchronous yield closure that latches
 // its first refusal, rejects calls after Replay exits with "image yield is not active", and never retains record slices.
@@ -36,13 +37,13 @@ const (
 // error and consumes the Store.
 // A panic or runtime.Goexit resumes after cleanup and Store projection, preserving recorded failures.
 type TreeImagePublicationV1 struct {
-	// Tag is admitted from 1 through 4.
+	// Tag is admitted from 1 through 4 (Tag 1 first install/retry and Tag 2 chunk execute; Tag 3 and Tag 4 refuse before Replay).
 	Tag uint8
 	// Authority is admitted when DecodeTreeAuthorityV1 accepts it.
 	Authority []byte
 	// RecordLimit is admitted when positive and bounds the number of yielded records per pass.
 	RecordLimit uint64
-	// Replay is admitted when non-nil and called across preflight, section compare/write/verify, and crossing readback for admitted Tag 1 first install.
+	// Replay is admitted when non-nil and called across preflight, section compare/write/verify, and crossing readback for admitted Tag 1 and Tag 2 publications.
 	Replay func(*Reader, func(TreeImageRecordV1) error) error
 }
 
@@ -123,7 +124,7 @@ func (e *treePublicEntryV1) publicationV1(lane bool, saved error, planner func(*
 }
 
 // publicationDispatchV1 gates descriptor checks, saved hold closure refusal, meta key 0x02 read,
-// and Tag 1 first-install law dispatch before reservation growth, Authority copy, or Replay.
+// and Tag 1 first-install, Tag 1 retry, or Tag 2 chunk dispatch before reservation growth, Authority copy, or Replay.
 func (e *treePublicEntryV1) publicationDispatchV1(lane bool, saved error, publication *TreeImagePublicationV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
 	s := e.store
 	authority, ok := publicationDescriptorV1(lane, publication)
@@ -135,16 +136,19 @@ func (e *treePublicEntryV1) publicationDispatchV1(lane bool, saved error, public
 		publication.Authority = nil
 		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, saved, false)
 	}
-	_, present, err := treeAuthorityRead(e.old, s.dbis, s.config, s.databaseID, operationUpdate)
+	oldAuth, present, err := treeAuthorityRead(e.old, s.dbis, s.config, s.databaseID, operationUpdate)
 	if err != nil {
 		publication.Authority = nil
 		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, err, true)
 	}
-	if publication.Tag != 1 || present || !treeImageAdmitEnvelopeV1(authority) {
-		publication.Authority = nil
-		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, updateInvalidBatch(), false)
+	if !present {
+		if publication.Tag != 1 || !treeImageAdmitEnvelopeV1(authority) {
+			publication.Authority = nil
+			return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, updateInvalidBatch(), false)
+		}
+		return e.runFirstInstallV1(publication)
 	}
-	return e.runFirstInstallV1(publication)
+	return e.dispatchPresentImageV1(oldAuth, publication)
 }
 
 // publicationDescriptorV1 checks Tag 1..4, non-nil Replay, positive RecordLimit, lane ceiling,
@@ -562,10 +566,22 @@ func sealImageBudgetV1(budget *treePairReadBudgetV1, authorityLen uint64) error 
 	return budget.requireV1(imageRangeWindowBytesV1)
 }
 
-// runImageReplayPassV1 runs one Replay pass with fresh expiring Reader and sink admission guards.
+// treeImageStreamV1 is the synchronous stream validator contract shared by first-install, retry, and chunk passes.
+type treeImageStreamV1 interface {
+	admitRecord(treeImageRecordLaw) error
+	finish() error
+}
+
+// runImageReplayPassV1 runs one Replay pass with fresh expiring Reader and first-install sink guards.
 func runImageReplayPassV1(dbID [32]byte, publication *TreeImagePublicationV1, newReader func() *Reader, onAdmit func(*sync.Mutex, TreeImageRecordV1) (bool, error), onGoexit func(error, bool)) (treeUnwindV1, error, bool) {
+	stream := &treeImageStreamLaw{databaseID: dbID, limit: publication.RecordLimit}
+	return runImageStreamPassV1(stream, publication, newReader, onAdmit, onGoexit)
+}
+
+// runImageStreamPassV1 runs one Replay pass with fresh expiring Reader and stream sink guards.
+func runImageStreamPassV1(stream treeImageStreamV1, publication *TreeImagePublicationV1, newReader func() *Reader, onAdmit func(*sync.Mutex, TreeImageRecordV1) (bool, error), onGoexit func(error, bool)) (treeUnwindV1, error, bool) {
 	reader := newReader()
-	sink := &treeImageSinkV1{active: true, oldMu: &reader.getMu, stream: treeImageStreamLaw{databaseID: dbID, limit: publication.RecordLimit}, onAdmit: onAdmit}
+	sink := &treeImageSinkV1{active: true, oldMu: &reader.getMu, stream: stream, onAdmit: onAdmit}
 	returned := false
 	defer func() {
 		if !returned {
@@ -605,7 +621,7 @@ type treeImageSinkV1 struct {
 	mu      sync.Mutex
 	active  bool
 	oldMu   *sync.Mutex
-	stream  treeImageStreamLaw
+	stream  treeImageStreamV1
 	refusal error
 	infra   bool
 	onAdmit func(*sync.Mutex, TreeImageRecordV1) (bool, error)
