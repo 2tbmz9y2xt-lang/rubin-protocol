@@ -138,6 +138,9 @@ func (inst *bodyAttempt) endedAtLocked(now time.Time) bodyEndReason {
 	if inst.expiredAt(now) {
 		return bodyEndReason{err: errBodyExpired}
 	}
+	if inst.pendingHeld && hasMonotonicReading(now) == hasMonotonicReading(inst.round.roundDeadline) && !now.Before(inst.round.roundDeadline) {
+		return bodyEndReason{err: errBodyRoundDeadline}
+	}
 	return bodyEndReason{}
 }
 
@@ -149,14 +152,7 @@ func (inst *bodyAttempt) preWriteEndLocked(sample func() time.Time) bodyEndReaso
 	if reason := inst.closedEndLocked(); reason.active() {
 		return reason
 	}
-	now := sample()
-	if inst.expiredAt(now) {
-		return bodyEndReason{err: errBodyExpired}
-	}
-	if hasMonotonicReading(now) == hasMonotonicReading(inst.round.roundDeadline) && !now.Before(inst.round.roundDeadline) {
-		return bodyEndReason{err: errBodyRoundDeadline}
-	}
-	return bodyEndReason{}
+	return inst.endedAtLocked(sample())
 }
 
 // sendSpec encodes the payload outside requester locks, acquires writeMu with preWriteEnd, and sends.
@@ -341,12 +337,14 @@ func (r *BodyRound) retireDiscovery(s *Service, sourceID string) bool {
 	if disc == nil || disc.round.bodyRoundUsage != r.bodyRoundUsage {
 		return false
 	}
-	if end := disc.closedEndLocked(); end.active() {
-		stops = req.retireAttemptLocked(disc, end, true)
-		return false
+	end, retired := disc.closedEndLocked(), false
+	if !end.active() {
+		if end = disc.endedAtLocked(s.cfg.Now()); !end.active() {
+			end, retired = bodyEndReason{err: errBodyDiscoveryRetired}, true
+		}
 	}
-	stops = req.retireAttemptLocked(disc, bodyEndReason{err: errBodyDiscoveryRetired}, true)
-	return true
+	stops = req.retireAttemptLocked(disc, end, true)
+	return retired
 }
 
 // End transitions the round once under an OPEN Service lease, recording an immutable BodyRoundEnd
@@ -431,11 +429,13 @@ func (req *bodyRequester) retireOwnerLocked(sample func() time.Time, reason erro
 		if end := inst.closedEndLocked(); end.active() {
 			return end, true
 		}
-		if !finished && !sampled {
-			now, sampled = sample(), true
-		}
-		if !finished && inst.expiredAt(now) {
-			return bodyEndReason{err: errBodyExpired}, true
+		if !finished {
+			if !sampled {
+				now, sampled = sample(), true
+			}
+			if end := inst.endedAtLocked(now); end.active() {
+				return end, true
+			}
 		}
 		return bodyEndReason{err: reason}, true
 	}
