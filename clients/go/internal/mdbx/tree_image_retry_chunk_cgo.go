@@ -56,7 +56,6 @@ func (e *treePublicEntryV1) dispatchPresentImageV1(oldRaw []byte, inspectedHash 
 	authorityBytes := bytes.Clone(publication.Authority)
 	publication.Authority = nil
 	_, _, _, ok, recheckErr := treeImageAdmitPresentRawPairV1(publication.Tag, oldRaw, authorityBytes)
-	oldRaw = nil
 	if sha3.Sum256(authorityBytes) != inspectedHash || recheckErr != nil || !ok {
 		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, updateInvalidBatch(), false)
 	}
@@ -72,7 +71,9 @@ func (e *treePublicEntryV1) runRetryChunkPreflightV1(mode uint8, targetCur, targ
 	s := e.store
 	budget := &treePairReadBudgetV1{ledger: treeAccountLedgerV1{e.hold}}
 	newReader := func() *Reader { return s.newUpdateReaderV1(e.old) }
-	onAdmit := func(mu *sync.Mutex, rec TreeImageRecordV1) (bool, error) { return e.fundRetryChunkRecordV1(mu, budget, rec) }
+	onAdmit := func(mu *sync.Mutex, rec TreeImageRecordV1) (bool, error) {
+		return e.fundRetryChunkRecordV1(mu, budget, rec)
+	}
 	stream := &treeImageRetryChunkStreamLaw{mode: mode, targetCur: targetCur, targetLag: targetLag, limit: publication.RecordLimit}
 	unwind, primary, infra := runImageStreamPassV1(stream, publication, newReader, onAdmit, func(p error, goInfra bool) { _ = s.abortReadLocked(e.old, p, goInfra) })
 	if unwind.kind != 0 || primary != nil {
@@ -149,18 +150,18 @@ func checkImagePresenceV1(beforePresent, oldPresent bool) error {
 }
 
 type treeRetryChunkStateV1 struct {
-	store                 *Store
-	mode                  uint8
-	targetCur, targetLag  uint64
-	limit                 uint64
-	publication           *TreeImagePublicationV1
-	authorityBytes        []byte
-	section               *treeSectionV1
-	outcome               updateNativeOutcome
-	unwind                treeUnwindV1
-	recorded              error
-	commitBox             treeImageCommitBoxV1
-	done, committed       bool
+	store                *Store
+	mode                 uint8
+	targetCur, targetLag uint64
+	limit                uint64
+	publication          *TreeImagePublicationV1
+	authorityBytes       []byte
+	section              *treeSectionV1
+	outcome              updateNativeOutcome
+	unwind               treeUnwindV1
+	recorded             error
+	commitBox            treeImageCommitBoxV1
+	done, committed      bool
 }
 
 // commitRetryChunkV1 executes section passes, commit, crossing readback, and Store outcome projection.

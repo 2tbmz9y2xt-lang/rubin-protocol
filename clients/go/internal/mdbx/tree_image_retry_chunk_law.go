@@ -48,11 +48,10 @@ func treeImageAdmitPresentRawPairV1(tag uint8, oldRaw, newRaw []byte) (uint8, ui
 	newCtrl.ordinary.Cursor, newCtrl.ordinary.CapturedSelectedSide = &newCtrl.cursor, &newCtrl.selected
 	newCtrl.ordinary.CarriedCleanup, newCtrl.ordinary.RecordedFailure = &newCtrl.cleanup, &newCtrl.failure
 	newCtrl.failure.FailedBlockHash = &newCtrl.hash
-	next, err := decodeTreeAuthorityV1(newRaw, &newCtrl, &newInsp)
-	if err != nil {
-		return 0, 0, 0, false, nil
+	if next, newErr := decodeTreeAuthorityV1(newRaw, &newCtrl, &newInsp); newErr == nil {
+		return admitPresentDecodedV1(tag, old, oldRaw, next, newRaw)
 	}
-	return admitPresentDecodedV1(tag, old, oldRaw, next, newRaw)
+	return 0, 0, 0, false, nil
 }
 
 // admitPresentDecodedV1 checks borrowed carriers and transition rules for Tag 1 retry or Tag 2 chunk.
@@ -121,12 +120,12 @@ func treeImageIntentSameV1(oldCarrier, nextCarrier []byte) bool {
 
 // treeImageRetryChunkStreamLaw validates Tag 1 retry or Tag 2 chunk streams without retaining slices.
 type treeImageRetryChunkStreamLaw struct {
-	mode, prevRank               uint8
-	targetCur, targetLag         uint64
-	limit, count                 uint64
-	seenCounter, havePrev        bool
-	prevLen                      int
-	prevKey                      [46]byte
+	mode, prevRank        uint8
+	targetCur, targetLag  uint64
+	limit, count          uint64
+	seenCounter, havePrev bool
+	prevLen               int
+	prevKey               [46]byte
 }
 
 // admitRecord enforces RecordLimit, closed Kind 1 union, row rules, and strict lead order.

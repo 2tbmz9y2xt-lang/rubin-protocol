@@ -26,8 +26,8 @@ const (
 // before hold entry; a meta key 0x02 read error for update, of its get, of the exact-empty census if absent, or Integrity
 // "invalid tree native representation" caused by the DecodeTreeAuthorityV1 error if present; "invalid Update Batch" when Tag
 // or Authority is outside admitted first-install (Tag 1, absent key 0x02), retry (Tag 1, present key 0x02), or chunk (Tag 2,
-// present key 0x02) envelope rules; the fixed/window reservation refusal (errOperationReservationCapacity on first install;
-// Capacity/update/-30417 on retry and chunk) or preflight pass primary (Capacity/update/-30417 on RecordLimit excess or
+// present key 0x02) envelope rules; the fixed/window reservation refusal (matched by IsOperationReservationCapacity on first
+// install; Capacity/update/-30417 on retry and chunk) or preflight pass primary (Capacity/update/-30417 on RecordLimit excess or
 // retry/chunk reservation refusal, "invalid Update Batch" on malformed record or incomplete stream, EngineStateMismatch on
 // target presence synthesis failure, or Replay error joined before Reader-recorded failure and latched yield refusal, omitting
 // failures equal to the Replay return error).
