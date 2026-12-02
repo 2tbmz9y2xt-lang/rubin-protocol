@@ -13,7 +13,10 @@ const (
 	_ uint8 = treeImageAfterDelete - uint8(AfterAbsent)
 )
 
-var imageChunkEmptyRanks = [2]uint8{2, 7}
+var (
+	imageChunkEmptyRanks          = [2]uint8{2, 7}
+	testHookBeforeRetryChunkClone func()
+)
 
 // dispatchPresentImageV1 validates Tag 1 retry or Tag 2 chunk against present OLD key 0x02,
 // grows fixed hold bytes, clones and re-validates Authority, and runs preflight and commit.
@@ -31,6 +34,9 @@ func (e *treePublicEntryV1) dispatchPresentImageV1(old TreeAuthorityV1, publicat
 	if err := e.hold.grow(fixedBytes); err != nil {
 		publication.Authority = nil
 		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, err, false)
+	}
+	if testHookBeforeRetryChunkClone != nil {
+		testHookBeforeRetryChunkClone()
 	}
 	authorityBytes := bytes.Clone(publication.Authority)
 	publication.Authority = nil

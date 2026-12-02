@@ -134,7 +134,7 @@ func TestTreeImageRetryChunkRefusalsAndRetryV1(t *testing.T) {
 		t.Fatalf("seed retry: %v", out.r.err)
 	}
 	chunk1 := nextRetry
-	chunk1.Progress.Payload = []byte("long-old-payload-0123456789abcdef0123456789abcdef")
+	chunk1.Progress.Payload = bytes.Repeat([]byte{'a'}, 70*1024)
 	chunk1Auth := tircEncode(t, chunk1)
 	if out := tircRunPub(s, o, 0, 2, chunk1Auth, 4, []treeImageRecordLaw{
 		tircCounterRec(5, 6, true, one16),
@@ -184,26 +184,22 @@ func TestTreeImageRetryChunkRefusalsAndRetryV1(t *testing.T) {
 		}
 	}
 
-	// Exact-ceiling funding with len(OLD_0x02) > len(NEW_0x02): 2*len(OLD_0x02) term checked.
-	// Hold enough bytes so remaining < fixed + imageRangeWindowBytesV1 + 2*len(OLD_0x02) fails with Capacity.
+	// Exact-ceiling funding with 2*len(OLD_0x02) > imageRangeWindowBytesV1 > len(NEW_0x02).
 	fixed, _ := imageFixedBytesV1(uint64(len(chunk2Auth)))
-	need := fixed + imageRangeWindowBytesV1
-	if twoOld := 2 * uint64(len(chunk1Auth)); twoOld > imageRangeWindowBytesV1 {
-		need = fixed + twoOld
-	}
+	need := fixed + 2*uint64(len(chunk1Auth))
 	holdTooBig := LaneMaxBytes - (need - 1)
 	out = tircRunPub(s, o, holdTooBig, 2, chunk2Auth, 2, []treeImageRecordLaw{tircCounterRec(5, 6, true, one16)})
 	if !errors.Is(out.r.err, errOperationReservationCapacity) {
 		t.Fatalf("capacity refusal = %v, want errOperationReservationCapacity", out.r.err)
 	}
 
-	// Same-Store retry after refusals succeeds without reopening.
-	out = tircRunPub(s, o, 0, 2, chunk2Auth, 2, []treeImageRecordLaw{
+	// Same-Store retry at exact funding ceiling succeeds without reopening.
+	out = tircRunPub(s, o, LaneMaxBytes-need, 2, chunk2Auth, 2, []treeImageRecordLaw{
 		tircCounterRec(5, 6, true, one16),
 		tircUTXORec(5, 6, 2, false, treeImageAfterLiteral, utxoVal),
 	})
 	if out.r.err != nil || out.r.truth != CommitTruthNew {
-		t.Fatalf("same-store retry after refusals = (%d,%v)", out.r.truth, out.r.err)
+		t.Fatalf("same-store retry at exact ceiling = (%d,%v)", out.r.truth, out.r.err)
 	}
 }
 
@@ -261,7 +257,16 @@ func TestTreeImageRetryChunkHostileV1(t *testing.T) {
 	}()
 	wg.Wait()
 
-	// Store remains OPEN and accepts a valid retry after hostile Goexit.
+	// Post-grow mutation of caller Authority slice is caught by post-clone re-validation.
+	mutAuth := bytes.Clone(retryAuth)
+	testHookBeforeRetryChunkClone = func() {
+		mutAuth[len(mutAuth)-1] ^= 0xff
+	}
+	mutOut := tircRunPub(s, o, 0, 1, mutAuth, 1, []treeImageRecordLaw{tircCounterRec(5, 6, false, zero16)})
+	testHookBeforeRetryChunkClone = nil
+	tiInvalidBatch(t, mutOut.r.err)
+
+	// Store remains OPEN and accepts a valid retry after hostile Goexit and post-grow mutation.
 	out = tircRunPub(s, o, 0, 1, retryAuth, 1, []treeImageRecordLaw{tircCounterRec(5, 6, false, zero16)})
 	if out.r.err != nil || out.r.truth != CommitTruthNew {
 		t.Fatalf("retry after Goexit = (%d,%v)", out.r.truth, out.r.err)
