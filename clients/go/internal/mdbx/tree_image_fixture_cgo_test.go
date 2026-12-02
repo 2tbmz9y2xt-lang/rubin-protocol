@@ -1539,31 +1539,42 @@ func TestTreeImageTruthV1(t *testing.T) {
 	})
 
 	t.Run("Authority mutation between admission and grow is rejected after grow", func(t *testing.T) {
-		s, path, dbID := treeNativeStore(t)
-		orig00, orig01, orig03 := tiReadBaseMeta(t, s)
-		o, recs, replays := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, chainID, genesisHash), 0
-		mutAuth := bytes.Clone(auth512)
-		var postPlan, mutated bool
-		pub := tiFirstInstallPub(mutAuth, recs, &replays)
-		var out tiOutcome
-		_, obsErr := FixturePairReadObservation(s, func(site uint32) {
-			if site == 1 && postPlan && !mutated {
-				mutated = true
-				mutAuth[0] ^= 0xff
-			}
-		}, func() {
-			out = tiCall(s, o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) {
-				postPlan = true
-				return pub, nil
+		badEnv := tiAuthoritySized(t, len(auth512), func(a *TreeAuthorityV1) { a.Authority.NextGenerationID = 6 })
+		for _, row := range []struct {
+			name   string
+			mutate func([]byte)
+		}{
+			{"decode_error", func(b []byte) { b[0] ^= 0xff }},
+			{"envelope_error", func(b []byte) { copy(b, badEnv) }},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				s, path, dbID := treeNativeStore(t)
+				orig00, orig01, orig03 := tiReadBaseMeta(t, s)
+				o, recs, replays := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, chainID, genesisHash), 0
+				mutAuth := bytes.Clone(auth512)
+				var postPlan, mutated bool
+				pub := tiFirstInstallPub(mutAuth, recs, &replays)
+				var out tiOutcome
+				_, obsErr := FixturePairReadObservation(s, func(site uint32) {
+					if site == 1 && postPlan && !mutated {
+						mutated = true
+						row.mutate(mutAuth)
+					}
+				}, func() {
+					out = tiCall(s, o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) {
+						postPlan = true
+						return pub, nil
+					})
+				})
+				mustEnvironment(t, obsErr)
+				if !mutated || replays != 0 {
+					t.Fatalf("mutated=%v replays=%d, want true/0", mutated, replays)
+				}
+				tiInvalidBatch(t, tiReturnedCharged(t, out))
+				tiRequireOpen(t, s)
+				tiRetryFirstInstall(t, s, path, dbID, chainID, genesisHash, orig00, orig01, orig03)
 			})
-		})
-		mustEnvironment(t, obsErr)
-		if !mutated || replays != 0 {
-			t.Fatalf("mutated=%v replays=%d, want true/0", mutated, replays)
 		}
-		tiInvalidBatch(t, tiReturnedCharged(t, out))
-		tiRequireOpen(t, s)
-		tiRetryFirstInstall(t, s, path, dbID, chainID, genesisHash, orig00, orig01, orig03)
 	})
 
 	t.Run("owned Authority clone follows hold grow and ignores pass 1 mutation", func(t *testing.T) {
