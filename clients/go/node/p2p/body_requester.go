@@ -132,16 +132,34 @@ func newBodyRequester() *bodyRequester {
 	return &bodyRequester{sessions: make(map[*bodySession]struct{}), current: make(map[[32]byte]*bodyAttempt), activeDiscovery: make(map[*bodySession]*bodyAttempt)}
 }
 
+type bodyEndReason struct {
+	err error
+	ctx context.Context
+}
+
+func (e bodyEndReason) active() bool { return e.err != nil || e.ctx != nil }
+
+func (e bodyEndReason) resolve() error {
+	if e.ctx != nil {
+		if err := e.ctx.Err(); err != nil {
+			return err
+		}
+		return context.Canceled
+	}
+	return e.err
+}
+
 type bodyAttempt struct {
 	round                                BodyRound
 	session                              *bodySession
 	ctx                                  context.Context
+	ctxDone, roundDone                   <-chan struct{}
 	hash                                 [32]byte
 	wireBytes                            uint64
 	discovery                            bool
 	deadline                             time.Time
 	retired, pendingHeld, terminalRetire bool
-	end                                  error
+	end                                  bodyEndReason
 	stopCtx, stopRound                   func() bool
 	signalStops                          [2]func() bool
 	timer                                *time.Timer
@@ -404,111 +422,78 @@ func bodyChanClosed(ch <-chan struct{}) bool {
 	}
 }
 
-// admit samples clock/OPEN state, sweeps ended owners and evaluates ctx unlocked, then commits under lock.
+// admit sweeps ended owners and commits one attempt under a single requester lock, running stops unlocked.
 func (r *BodyRound) admit(ctx context.Context, sourceID string, spec bodyRequestSpec) (*bodyAttempt, *peer, error) {
-	var stops []func() bool
-	handedOff := false
-	defer func() {
-		if !handedOff {
-			stopBodyHooks(stops)
-		}
-	}()
-	req, ctxDone, roundDone := r.service.bodyRequester, ctx.Done(), r.ctx.Done()
-	now, active, postAuth, err := r.admitSampleLocked(sourceID, spec, ctxDone, roundDone)
-	if err != nil {
-		return nil, nil, r.finishPostAuthErr(ctx, postAuth, err)
+	inst, transport, undo, stops, reason := r.admitLocked(ctx, sourceID, spec)
+	if reason.active() {
+		return nil, nil, resolveBodyReason(reason, stops)
 	}
-	if err := r.doneErr(ctx); err != nil {
-		return nil, nil, err
-	}
-	req.sweepActiveUnlocked(active, now, &stops)
-	inst, transport, undo, postAuth, err := r.admitCommitLocked(ctx, sourceID, spec, now, ctxDone, roundDone, &stops)
-	if err != nil {
-		return nil, nil, r.finishPostAuthErr(ctx, postAuth, err)
-	}
-	handedOff = true
 	if err := r.registerAttemptCallbacks(inst, undo, stops); err != nil {
 		return nil, nil, err
 	}
 	return inst, transport, nil
 }
 
-func (r *BodyRound) finishPostAuthErr(ctx context.Context, postAuth bool, err error) error {
-	if postAuth {
-		if ctxErr := r.doneErr(ctx); ctxErr != nil {
-			return ctxErr
-		}
-	}
-	return err
-}
-
-// admitSampleLocked validates request eligibility, samples Now once, checks OPEN/domain/Done, and snapshots owners.
-func (r *BodyRound) admitSampleLocked(sourceID string, spec bodyRequestSpec, ctxDone, roundDone <-chan struct{}) (time.Time, []*bodyAttempt, bool, error) {
-	req := r.service.bodyRequester
-	req.mu.Lock()
-	defer req.mu.Unlock()
-	if _, err := r.checkRequestLocked(sourceID, spec); err != nil {
-		return time.Time{}, nil, false, err
+// checkAdmitLocked validates eligibility, samples Now once, checks OPEN/domain/Done under requester lock.
+func (r *BodyRound) checkAdmitLocked(ctx context.Context, ctxDone, roundDone <-chan struct{}, sourceID string, spec bodyRequestSpec) (*bodySession, time.Time, bodyEndReason) {
+	session, err := r.checkRequestLocked(sourceID, spec)
+	if err != nil {
+		return nil, time.Time{}, bodyEndReason{err: err}
 	}
 	now := r.service.cfg.Now()
 	if !r.service.workAuthorized() {
-		return time.Time{}, nil, false, errServiceClosed
+		return nil, time.Time{}, bodyEndReason{err: errServiceClosed}
 	}
 	if hasMonotonicReading(now) != hasMonotonicReading(r.admissionTime) {
-		return time.Time{}, nil, true, errBodyPolicy
+		return nil, time.Time{}, bodyEndReason{err: errBodyPolicy}
 	}
-	if bodyChanClosed(ctxDone) || bodyChanClosed(roundDone) {
-		return time.Time{}, nil, true, context.Canceled
+	if bodyChanClosed(ctxDone) {
+		return nil, time.Time{}, bodyEndReason{ctx: ctx}
 	}
-	active := make([]*bodyAttempt, 0, len(req.current)+len(req.activeDiscovery))
-	req.retireMatchingLocked(func(*bodyAttempt) (error, bool) { return nil, true }, func(inst *bodyAttempt, _ error) { active = append(active, inst) })
-	return now, active, false, nil
+	if bodyChanClosed(roundDone) {
+		return nil, time.Time{}, bodyEndReason{ctx: r.ctx}
+	}
+	return session, now, bodyEndReason{}
 }
 
-// admitCommitLocked re-validates round/peer state and Done channels under lock, sweeps pure-clock expirations, and commits.
-func (r *BodyRound) admitCommitLocked(ctx context.Context, sourceID string, spec bodyRequestSpec, now time.Time, ctxDone, roundDone <-chan struct{}, stops *[]func() bool) (*bodyAttempt, *peer, bodyCommitUndo, bool, error) {
+// admitLocked linearizes validation, in-place sweep, deadline/budget checks, and commit under one lock.
+func (r *BodyRound) admitLocked(ctx context.Context, sourceID string, spec bodyRequestSpec) (*bodyAttempt, *peer, bodyCommitUndo, []func() bool, bodyEndReason) {
+	ctxDone, roundDone := ctx.Done(), r.ctx.Done()
 	req := r.service.bodyRequester
 	req.mu.Lock()
 	defer req.mu.Unlock()
-	session, err := r.checkRequestLocked(sourceID, spec)
-	if err != nil {
-		return nil, nil, bodyCommitUndo{}, false, err
+	session, now, reason := r.checkAdmitLocked(ctx, ctxDone, roundDone, sourceID, spec)
+	if reason.active() {
+		return nil, nil, bodyCommitUndo{}, nil, reason
 	}
-	if bodyChanClosed(ctxDone) || bodyChanClosed(roundDone) {
-		return nil, nil, bodyCommitUndo{}, true, context.Canceled
-	}
-	req.retireMatchingLocked(func(inst *bodyAttempt) (error, bool) { return errBodyExpired, inst.expiredAt(now) },
-		func(inst *bodyAttempt, end error) { req.retireAppendLocked(inst, end, stops) })
+	stops := req.retireEndedLocked(now)
 	deadline, err := r.attemptDeadline(now)
 	if err != nil {
-		return nil, nil, bodyCommitUndo{}, true, err
+		return nil, nil, bodyCommitUndo{}, stops, bodyEndReason{err: err}
 	}
 	if err := r.checkAssignableLocked(session, spec); err != nil {
-		return nil, nil, bodyCommitUndo{}, true, err
+		return nil, nil, bodyCommitUndo{}, stops, bodyEndReason{err: err}
 	}
-	inst := &bodyAttempt{round: *r, session: session, ctx: ctx, hash: spec.hash, wireBytes: spec.wireBytes, discovery: spec.discovery, deadline: deadline}
-	return inst, session.transport, r.commitLocked(inst, now), false, nil
+	inst := &bodyAttempt{round: *r, session: session, ctx: ctx, ctxDone: ctxDone, roundDone: roundDone, hash: spec.hash, wireBytes: spec.wireBytes, discovery: spec.discovery, deadline: deadline}
+	return inst, session.transport, r.commitLocked(inst, now), stops, bodyEndReason{}
 }
 
-func (req *bodyRequester) sweepActiveUnlocked(active []*bodyAttempt, now time.Time, stops *[]func() bool) {
-	for _, inst := range active {
-		end := inst.round.doneErr(inst.ctx)
-		if end == nil && inst.expiredAt(now) {
-			end = errBodyExpired
-		}
-		if end != nil {
-			req.mu.Lock()
-			if !inst.retired {
-				req.retireAppendLocked(inst, end, stops)
-			}
-			req.mu.Unlock()
+// retireEndedLocked sweeps closed or expired active owners in-place with zero allocation when none ended.
+func (req *bodyRequester) retireEndedLocked(now time.Time) []func() bool {
+	var stops []func() bool
+	for _, inst := range req.current {
+		if reason := inst.endedAtLocked(now); reason.active() {
+			pair := req.retireAttemptLocked(inst, reason, true)
+			stops = append(stops, pair[0], pair[1])
 		}
 	}
-}
-
-func (req *bodyRequester) retireAppendLocked(inst *bodyAttempt, end error, stops *[]func() bool) {
-	pair := req.retireAttemptLocked(inst, end, true)
-	*stops = append(*stops, pair[0], pair[1])
+	for _, disc := range req.activeDiscovery {
+		if reason := disc.endedAtLocked(now); reason.active() {
+			pair := req.retireAttemptLocked(disc, reason, true)
+			stops = append(stops, pair[0], pair[1])
+		}
+	}
+	return stops
 }
 
 // checkRequestLocked validates round state, source membership, connection liveness, and domain/eligibility.
