@@ -247,7 +247,7 @@ func (st *treeRetryChunkStateV1) runVerifyPassV1(newReader func() *Reader, final
 	merge := newImageRangeMergeV1(st.targetCur, st.targetLag)
 	onAdmit := func(mu *sync.Mutex, rec TreeImageRecordV1) (bool, error) {
 		if st.mode == treeImageModeChunk {
-			ops := sectionMergeOpsV1(t, mu, diag)
+			ops := sectionMergeOpsV1(t, mu)
 			ok, err := merge.advanceRecordV1(rec.Rows[0].DBI.Rank, rec.Rows[0].Key, rec.Rows[1].Key, treeImageMergeOpsV1{ops.oldNextKey, ops.nextKey, ops.oldEqual})
 			if err := imageMergeErrV1(ok, err, diag); err != nil {
 				return true, err
@@ -260,7 +260,7 @@ func (st *treeRetryChunkStateV1) runVerifyPassV1(newReader func() *Reader, final
 			return err
 		}
 		if st.mode == treeImageModeChunk {
-			ops := sectionMergeOpsV1(t, nil, diag)
+			ops := sectionMergeOpsV1(t, nil)
 			ok, err := merge.finishV1(treeImageMergeOpsV1{ops.oldNextKey, ops.nextKey, ops.oldEqual})
 			if err := imageMergeErrV1(ok, err, diag); err != nil {
 				return err
@@ -395,12 +395,8 @@ func evalRetryChunkRecordP5V1(rec TreeImageRecordV1, ops treeImageReadOpsV1, old
 }
 
 // sectionMergeOpsV1 adapts treeSectionV1 into treeImageReadOpsV1 for bounded cursor merge.
-func sectionMergeOpsV1(t *treeSectionV1, mu *sync.Mutex, diag string) treeImageReadOpsV1 {
-	ops := treeImageReadOpsV1{
-		oldNextKey: t.oldNextKeyInPrefixV1,
-		nextKey:    t.nextKeyInPrefixV1,
-		oldEqual:   func(dbi DBI, key []byte) (bool, error) { err := t.oldMatchV1(dbi, key, diag); return err == nil, err },
-	}
+func sectionMergeOpsV1(t *treeSectionV1, mu *sync.Mutex) treeImageReadOpsV1 {
+	ops := treeImageReadOpsV1{oldNextKey: t.oldNextKeyInPrefixV1, nextKey: t.nextKeyInPrefixV1, oldEqual: t.oldEqualV1}
 	if mu != nil {
 		return guardRetryChunkOpsV1(mu, ops)
 	}
@@ -412,11 +408,7 @@ func guardRetryChunkOpsV1(mu *sync.Mutex, ops treeImageReadOpsV1) treeImageReadO
 	ops = guardOldEqualV1(mu, ops)
 	baseNext := ops.oldNextKey
 	ops.oldNextKey = func(rank uint8, prefix, seek []byte) (key []byte, found bool, err error) {
-		err = withOldMuV1(mu, func() error {
-			var readErr error
-			key, found, readErr = baseNext(rank, prefix, seek)
-			return readErr
-		})
+		err = withOldMuV1(mu, func() error { var e error; key, found, e = baseNext(rank, prefix, seek); return e })
 		return key, found, err
 	}
 	return ops

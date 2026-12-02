@@ -1119,6 +1119,13 @@ func (t *treeSectionV1) writeImageTargetV1(dbi DBI, key, literal []byte, beforeP
 	return t.writeTargetV1(target, beforePresent)
 }
 
+// oldEqualV1 compares ORIGINAL OLD against write_txn without converting inequality into an error.
+func (t *treeSectionV1) oldEqualV1(dbi DBI, key []byte) (bool, error) {
+	budget := treePairReadBudgetV1{credit: t.pairReadLimit, ledger: t.ledger}
+	defer t.publishReadV1(&budget)
+	return updateNativePairOldEqual(t.old, t.write, t.handles[dbi.Rank], key, &budget)
+}
+
 // matchLiteralV1 compares the section's write image against literal using pairReadLimit.
 func (t *treeSectionV1) matchLiteralV1(dbi DBI, key, literal []byte, diagnostic string) error {
 	expected, err := updateOwnedImage(literal)

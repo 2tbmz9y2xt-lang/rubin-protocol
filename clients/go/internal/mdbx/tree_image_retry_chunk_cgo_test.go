@@ -435,35 +435,42 @@ func TestTreeImageRetryChunkHostileV1(t *testing.T) {
 
 	// Hostile Replay: yield after return, yield after first refusal, and Goexit mid-pass.
 	var escapedYield func(TreeImageRecordV1) error
+	var y1Err, y2Err error
 	out := tiCall(s, o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) {
 		return TreeImagePublicationV1{Tag: 1, Authority: retryAuth, RecordLimit: 1, Replay: func(_ *Reader, yield func(TreeImageRecordV1) error) error {
 			escapedYield = yield
-			err1 := yield(TreeImageRecordV1{Kind: 2})
-			err2 := yield(tiLawToCgoRecord(tircCounterRec(5, 6, false, zero16)))
-			if err1 == nil || !errors.Is(err2, err1) {
-				return err2
-			}
-			return err1
+			y1Err = yield(TreeImageRecordV1{Kind: 2})
+			y2Err = yield(tiLawToCgoRecord(tircCounterRec(5, 6, false, zero16)))
+			return y1Err
 		}}, nil
 	})
 	tiInvalidBatch(t, out.r.err)
+	if y1Err == nil || !errors.Is(y2Err, y1Err) {
+		t.Fatalf("second yield err = %v, want same refusal as first %v", y2Err, y1Err)
+	}
 	if err := escapedYield(tiLawToCgoRecord(tircCounterRec(5, 6, false, zero16))); err == nil {
 		t.Fatal("escaped yield succeeded after Replay exit")
 	}
 
 	// Goexit mid-pass cleans up cleanly without calling t.Fatal off test goroutine.
 	var wg sync.WaitGroup
+	var preflightReached bool
+	var preflightOut tiOutcome
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		_ = tiCall(s, o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) {
+		preflightOut = tiCall(s, o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) {
 			return TreeImagePublicationV1{Tag: 1, Authority: retryAuth, RecordLimit: 1, Replay: func(*Reader, func(TreeImageRecordV1) error) error {
+				preflightReached = true
 				runtime.Goexit()
 				return nil
 			}}, nil
 		})
 	}()
 	wg.Wait()
+	if !preflightReached || preflightOut.returned {
+		t.Fatalf("preflight Goexit probe reached=%v returned=%v, want (true,false)", preflightReached, preflightOut.returned)
+	}
 
 	// Fixed hold growth capacity refusal keeps Store OPEN.
 	out = tircRunPub(s, o, LaneMaxBytes-100, 1, retryAuth, 1, []treeImageRecordLaw{tircCounterRec(5, 6, false, zero16)})
@@ -471,14 +478,17 @@ func TestTreeImageRetryChunkHostileV1(t *testing.T) {
 	tircAssertEngineErr(t, requireScaledReadV1(&treePairReadBudgetV1{}, math.MaxUint64, 0), EngineCapacity, -30417)
 
 	// Goexit in section pass 2 cleans up section cleanly without calling t.Fatal off test goroutine.
+	var sectionReached bool
+	var sectionOut tiOutcome
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		passes := 0
-		_ = tiCall(s, o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) {
+		sectionOut = tiCall(s, o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) {
 			return TreeImagePublicationV1{Tag: 1, Authority: retryAuth, RecordLimit: 1, Replay: func(_ *Reader, yield func(TreeImageRecordV1) error) error {
 				passes++
 				if passes == 2 {
+					sectionReached = true
 					runtime.Goexit()
 				}
 				return yield(tiLawToCgoRecord(tircCounterRec(5, 6, false, zero16)))
@@ -486,6 +496,9 @@ func TestTreeImageRetryChunkHostileV1(t *testing.T) {
 		})
 	}()
 	wg.Wait()
+	if !sectionReached || sectionOut.returned {
+		t.Fatalf("section Goexit probe reached=%v returned=%v, want (true,false)", sectionReached, sectionOut.returned)
+	}
 
 	// Oversized 47-byte native key in drainCursorV1 returns mismatch immediately without looping.
 	merge := newImageRangeMergeV1(5, 6)
