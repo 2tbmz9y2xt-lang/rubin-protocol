@@ -317,16 +317,19 @@ func TestPayloadCapFunctions(t *testing.T) {
 	if got := headersPayloadCap(100); got != uint32(100*consensus.BLOCK_HEADER_BYTES) {
 		t.Fatalf("headersPayloadCap(100)=%d, want %d", got, 100*consensus.BLOCK_HEADER_BYTES)
 	}
-	if got := getBlocksPayloadCap(0); got != uint32(2+defaultLocatorLimit*32+32) {
-		t.Fatalf("getBlocksPayloadCap(0)=%d, want %d", got, 2+defaultLocatorLimit*32+32)
-	}
-	if got := getBlocksPayloadCap(5); got != uint32(2+5*32+32) {
-		t.Fatalf("getBlocksPayloadCap(5)=%d, want %d", got, 2+5*32+32)
+	if got := getBlocksPayloadCap(); got != 2_097_154 {
+		t.Fatalf("getBlocksPayloadCap()=%d, want %d", got, 2_097_154)
 	}
 }
 
 func TestPostHandshakePayloadCapAllCommands(t *testing.T) {
 	fn := postHandshakePayloadCap(defaultLocatorLimit, 512)
+	if got := fn(messageGetBlk); got != 2_097_154 {
+		t.Fatalf("postHandshakePayloadCap(default)(%q)=%d, want %d", messageGetBlk, got, 2_097_154)
+	}
+	if got := postHandshakePayloadCap(1, 512)(messageGetBlk); got != 2_097_154 {
+		t.Fatalf("postHandshakePayloadCap(1)(%q)=%d, want %d", messageGetBlk, got, 2_097_154)
+	}
 	cases := []struct {
 		cmd         string
 		wantNonZero bool

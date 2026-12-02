@@ -1,6 +1,10 @@
 package p2p
 
-import "github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus"
+import (
+	"math"
+
+	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus"
+)
 
 const (
 	messageUTXOImage      = "utxoimg"
@@ -28,11 +32,10 @@ func addrPayloadCap() uint32 {
 	return uint32(maxCompactSizeBytes + maxAddrPayloadEntries*addrPayloadEntrySize)
 }
 
-func getBlocksPayloadCap(locatorLimit int) uint32 {
-	if locatorLimit <= 0 {
-		locatorLimit = defaultLocatorLimit
-	}
-	return uint32(2 + locatorLimit*32 + 32)
+// getBlocksPayloadCap returns the fixed inbound getblocks framing cap for
+// up to 65,535 locators and one trailing stop_hash (RUBIN_L1_P2P_AUX.md Section 6.2).
+func getBlocksPayloadCap() uint32 {
+	return uint32(2 + math.MaxUint16*32 + 32)
 }
 
 func headersPayloadCap(headerBatchLimit uint64) uint32 {
@@ -61,7 +64,7 @@ func compactRelayPayloadCap(command string) uint32 {
 	return 0
 }
 
-func postHandshakePayloadCap(locatorLimit int, headerBatchLimit uint64) payloadLimitFn {
+func postHandshakePayloadCap(_ int, headerBatchLimit uint64) payloadLimitFn {
 	return func(command string) uint32 {
 		if cap, ok := fixedPostHandshakePayloadCap(command); ok {
 			return cap
@@ -69,7 +72,7 @@ func postHandshakePayloadCap(locatorLimit int, headerBatchLimit uint64) payloadL
 		if cap := compactRelayPayloadCap(command); cap != 0 {
 			return cap
 		}
-		return variablePostHandshakePayloadCap(command, locatorLimit, headerBatchLimit)
+		return variablePostHandshakePayloadCap(command, 0, headerBatchLimit)
 	}
 }
 
@@ -84,14 +87,14 @@ func fixedPostHandshakePayloadCap(command string) (uint32, bool) {
 	}
 }
 
-func variablePostHandshakePayloadCap(command string, locatorLimit int, headerBatchLimit uint64) uint32 {
+func variablePostHandshakePayloadCap(command string, _ int, headerBatchLimit uint64) uint32 {
 	switch command {
 	case messageInv, messageGetData:
 		return inventoryPayloadCap()
 	case messageAddr:
 		return addrPayloadCap()
 	case messageGetBlk:
-		return getBlocksPayloadCap(locatorLimit)
+		return getBlocksPayloadCap()
 	case messageHeaders:
 		return headersPayloadCap(headerBatchLimit)
 	case messageBlock, messageTx:
