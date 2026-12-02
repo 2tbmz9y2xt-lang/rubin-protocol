@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"runtime"
 	"testing"
+	"weak"
 )
 
 func TestTreeImageLifecycleV1(t *testing.T) {
@@ -39,6 +40,15 @@ func TestTreeImageLifecycleV1(t *testing.T) {
 			})
 		}
 	}
+	t.Run("descriptor refusals on empty store accept first install", func(t *testing.T) {
+		for _, row := range tiDescriptorRows(t) {
+			t.Run(row.name, func(t *testing.T) {
+				s, path, _ := treeNativeStore(t)
+				tiPublicationCase(t, s, reservationOwner(t, MinReservationLimit), row, 0, 1)
+				retryFirstInstall(t, s, path)
+			})
+		}
+	})
 	t.Run("foreign meta 03 identity beside decodable meta key 0x02 returns invalid Update Batch with the Store OPEN", tiForeignIdentity)
 	for _, row := range tiReadRows(t) {
 		for _, mode := range row.modes {
@@ -101,6 +111,7 @@ func TestTreeImageLifecycleV1(t *testing.T) {
 			tiReplayRecordedCase(t, tiReplayRecordedSources()[0], mode, true, 1)
 		})
 	}
+	t.Run("section and crossing lifecycle", tiSectionLifecycle)
 }
 
 // tiAbortName names the Store state that tiDisposition requires for mode and consumed.
@@ -338,7 +349,7 @@ func tiDescriptorRows(t *testing.T) []tiRow {
 		{name: "RecordLimit 0", edit: func(p *TreeImagePublicationV1) { p.RecordLimit = 0 }},
 		{name: "a TreeOperation account", kind: TreeOperation},
 		{name: "nil Authority", edit: func(p *TreeImagePublicationV1) { p.Authority = nil }},
-		{name: "an Authority of 1048577 bytes", edit: func(p *TreeImagePublicationV1) { p.Tag, p.RecordLimit, p.Authority = 4, 1, oversized }},
+		{name: "an Authority of 1048577 bytes", edit: func(p *TreeImagePublicationV1) { p.Tag, p.RecordLimit, p.Authority = 4, 1, oversized }, uncopied: true},
 		{name: "a PRUNED B 1 U 0 Authority", edit: func(p *TreeImagePublicationV1) { p.Authority = pruned }},
 	}
 	for i := range rows {
@@ -595,7 +606,7 @@ func tiNewTerminal(t *testing.T) {
 // at rank 0 key 0x00 otherwise, then checks the end, the planner, Replay and Reader and the next
 // public calls, with caller hold hold on the first call.
 func tiPlannerCase(t *testing.T, outcome string, mode uint32, hold uint64) {
-	s, _, _ := treeNativeStore(t)
+	s, path, _ := treeNativeStore(t)
 	o := reservationOwner(t, MinReservationLimit)
 	replays := 0
 	publication := tiPublication(t, &replays)
@@ -641,6 +652,9 @@ func tiPlannerCase(t *testing.T, outcome string, mode uint32, hold uint64) {
 	native()
 	tsExpiredReader(t, p.kept)
 	tiAfter(t, s, o, LaneOperation, hold, p, returned, check, nil, nil)
+	if mode == 0 && outcome == "nil" {
+		retryFirstInstall(t, s, path)
+	}
 }
 
 // tiFieldError reads its text field in Error and Unwrap, so a call through a nil
@@ -752,20 +766,14 @@ func tiRecordedCase(t *testing.T, source tiRecordedSource, mode string, hold uin
 	terminal := f
 	switch mode {
 	case "panic", "goexit":
-		if out.returned || (mode == "panic") != (out.recovered == any(value)) || (mode == "goexit") != (out.recovered == nil) {
-			t.Fatalf("unwind %v returned %v", out.recovered, out.returned)
-		}
-		tiAccountKept(t, out)
+		tiCheckUnwind(t, out, mode, value)
 	case "ignored", "returned":
 		if any(tiReturned(t, out)) != any(f) {
 			t.Fatalf("recorded failure identity %v", out.r.err)
 		}
 	default:
 		terminal = tiReturned(t, out)
-		joined, ok := terminal.(interface{ Unwrap() []error })
-		if !ok || len(joined.Unwrap()) != 2 || any(joined.Unwrap()[0]) != any(application) || any(joined.Unwrap()[1]) != any(f) {
-			t.Fatalf("planner error and recorded failure order %v", terminal)
-		}
+		tiCheckParts(t, terminal, []error{application, f})
 	}
 	tiDisposition(t, s, 0, true, terminal, true)
 	if p.calls != 1 || reservationLive(o) != 0 {
@@ -810,42 +818,122 @@ func tiReplayFaultCall(t *testing.T, s *Store, o *OperationReservationOwner, mod
 	return out, keptReader, keptYield
 }
 
-func tiYieldStream(stream []TreeImageRecordV1, yield func(TreeImageRecordV1) error) error {
-	for _, rec := range stream {
-		if err := yield(rec); err != nil {
-			return err
-		}
+func tiCheckUnwind(t *testing.T, out tiOutcome, outcome string, value *int) {
+	t.Helper()
+	if out.returned {
+		t.Fatal("unwind call returned normally")
 	}
-	return nil
+	panicked := outcome == "panic" || outcome == "record-panic" || outcome == "recorded-panic"
+	exited := outcome == "goexit" || outcome == "record-goexit" || outcome == "recorded-goexit"
+	if (panicked && out.recovered != any(value)) || (exited && out.recovered != nil) {
+		t.Fatalf("unwind %v returned %v", out.recovered, out.returned)
+	}
+	if panicNil, ok := out.recovered.(*runtime.PanicNilError); outcome == "panic-nil" && (!ok || panicNil == nil) {
+		t.Fatalf("nil panic resumed as %T %v", out.recovered, out.recovered)
+	}
+	tiAccountKept(t, out)
 }
 
-func tiFirstInstallProbe(t *testing.T) {
-	s, _, dbID := treeNativeStore(t)
-	o, stream, replays := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, [32]byte{1}, [32]byte{2}), 0
+func tiCheckParts(t *testing.T, got error, want []error) {
+	t.Helper()
+	parts := tiFlattenJoin(got, nil)
+	if len(parts) != len(want) {
+		t.Fatalf("composed failure %v (%d parts), want %v", got, len(parts), want)
+	}
+	for i := range want {
+		if any(parts[i]) != any(want[i]) {
+			t.Fatalf("composed part %d = %v, want %v", i, parts[i], want[i])
+		}
+	}
+}
+
+func tiFirstInstallProbe(t *testing.T) { tiReplayLifecyclePass(t, 0, 1) }
+
+func tiReplayLifecyclePass(t *testing.T, mode uint32, hold uint64) {
+	s, path, dbID := treeNativeStore(t)
+	orig00, orig01, orig03 := tiReadBaseMeta(t, s)
+	chainID, genesisHash := [32]byte{1}, [32]byte{2}
+	auth := tiFirstInstallAuthority(t, nil)
+	o, stream := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, chainID, genesisHash)
 	var keptReader *Reader
 	var keptYield func(TreeImageRecordV1) error
-	pub := TreeImagePublicationV1{Tag: 1, Authority: tiFirstInstallAuthority(t, nil), RecordLimit: 6, Replay: func(r *Reader, yield func(TreeImageRecordV1) error) error {
+	replays := 0
+	pub := TreeImagePublicationV1{Tag: 1, Authority: auth, RecordLimit: 6, Replay: func(r *Reader, yield func(TreeImageRecordV1) error) error {
 		replays++
 		keptReader, keptYield = r, yield
 		return tiYieldStream(stream, yield)
 	}}
 	var out tiOutcome
-	_, check := tiProbe(t, s, o, 4, func() {
-		out = tiCall(s, o, LaneOperation, 1, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
-	})
-	tiInvalidBatch(t, tiReturned(t, out))
-	check()
-	if replays != 1 || reservationLive(o) != 0 {
-		t.Fatalf("probe replays %d live %d", replays, reservationLive(o))
+	wantReplays := 4
+	tiReleaseRetained(t, s)
+	if mode == 0 {
+		evidence, err := FixtureSelectedDamage(s, o, SelectedDamageProbeOnly, 0, nil, func() {
+			out = tiCall(s, o, LaneOperation, hold, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
+		})
+		mustEnvironment(t, err)
+		if evidence.BeginOld != 1 || evidence.BeginWrite != 1 || evidence.BeginRead != 0 || evidence.Deletes != 0 || evidence.Commits != 1 || evidence.Faults != 0 || evidence.OldAborts != 1 || evidence.OldGets[0] != 20 {
+			t.Fatalf("pass probe evidence %+v", evidence)
+		}
+		mustEnvironment(t, out.r.err)
+	} else {
+		wantReplays = 5
+		evidence, err := fixtureLargeFault(s, mode, 0, []byte{0}, func() {
+			out = tiCall(s, o, LaneOperation, hold, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
+		})
+		mustEnvironment(t, err)
+		if evidence.commits != 1 || evidence.aborts != 1 {
+			t.Fatalf("pass mode %d evidence %+v", mode, evidence)
+		}
+		ce, ok := any(out.r.err).(*CommitError)
+		if !ok || ce.Truth != CommitTruthNew {
+			t.Fatalf("pass mode %d error %T %v", mode, out.r.err, out.r.err)
+		}
+		treeNativeError(t, ce.Cause, operationUpdate, EngineCapacity, 28, expectedNativeDiagnostic(28), nil)
+		if mode == 9 {
+			treeNativeError(t, ce.ReadbackCause, operationAbort, EngineIO, 5, "error 5", nil)
+		} else if engine := requireEnvironmentError(t, ce.ReadbackCause, EngineLocalInvariant, operationAbort, -30416, expectedNativeDiagnostic(-30416)); !engine.ReopenRequired || engine.Cause != nil {
+			t.Fatalf("retained abort identity %+v", engine)
+		}
 	}
+	out.wantCharged = true
+	if !out.returned || out.recovered != nil || replays != wantReplays {
+		t.Fatalf("pass returned=%v recovered=%v replays=%d", out.returned, out.recovered, replays)
+	}
+	out.r.tuple(t, CommitTruthNew, UpdateStageCommitMayHaveCrossed, -1)
+	tiAccountKept(t, out)
 	tsExpiredReader(t, keptReader)
 	tiCheckYieldExpired(t, s, o, keptYield, stream[0])
-	tiCheckRepeatViewAndTree(t, s, o)
+	if mode == 0 {
+		tiCheckViewAndTree(t, s, o, auth, true)
+		mustEnvironment(t, s.Close())
+	} else {
+		retained := s.state == storePOISONEDTHREAD
+		tiTerminal(t, s, o, hold, CommitTruthNew, out.r.err)
+		if retained {
+			mustEnvironment(t, fixtureLargeRelease(s))
+		}
+	}
+	tiVerifyReopenFirstInstall(t, path, auth, dbID, chainID, genesisHash, orig00, orig01, orig03)
+}
+
+func tiRetryFirstInstall(t *testing.T, s *Store, path string, dbID, chainID, genesisHash [32]byte, orig00, orig01, orig03 []byte) {
+	t.Helper()
+	auth := tiFirstInstallAuthority(t, nil)
+	oRetry, recs, replays := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, chainID, genesisHash), 0
+	pub := tiFirstInstallPub(auth, recs, &replays)
+	out := tiCall(s, oRetry, LaneOperation, 1, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
+	tiAssertFirstInstallCommitted(t, s, oRetry, path, out, replays, auth, dbID, chainID, genesisHash, orig00, orig01, orig03, true)
 }
 
 func tiReplayLifecycleCase(t *testing.T, outcome string, mode uint32, hold uint64) {
-	s, _, dbID := treeNativeStore(t)
-	o, stream := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, [32]byte{1}, [32]byte{2})
+	if outcome == "pass" {
+		tiReplayLifecyclePass(t, mode, hold)
+		return
+	}
+	s, path, dbID := treeNativeStore(t)
+	orig00, orig01, orig03 := tiReadBaseMeta(t, s)
+	chainID, genesisHash := [32]byte{1}, [32]byte{2}
+	o, stream := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, chainID, genesisHash)
 	value, marker := new(int), errors.New("replay error")
 	var nilValue any
 	var application error = marker
@@ -857,12 +945,13 @@ func tiReplayLifecycleCase(t *testing.T, outcome string, mode uint32, hold uint6
 		application = typed
 	}
 	limit := uint64(6)
+	gets := uint64(4)
 	if outcome == "bound" {
-		limit = 5
+		limit, gets = 5, 7
 	}
-	out, keptReader, keptYield := tiReplayFaultCall(t, s, o, mode, []byte{0}, 4, hold, limit, func(_ *Reader, yield func(TreeImageRecordV1) error) error {
+	out, keptReader, keptYield := tiReplayFaultCall(t, s, o, mode, []byte{0}, gets, hold, limit, func(_ *Reader, yield func(TreeImageRecordV1) error) error {
 		switch outcome {
-		case "pass", "bound":
+		case "bound":
 			return tiYieldStream(stream, yield)
 		case "record":
 			bad := stream[0]
@@ -890,6 +979,7 @@ func tiReplayLifecycleCase(t *testing.T, outcome string, mode uint32, hold uint6
 	tiCheckYieldExpired(t, s, o, keptYield, stream[0])
 	if s.state == storeOPEN {
 		tiCheckRepeatViewAndTree(t, s, o)
+		tiRetryFirstInstall(t, s, path, dbID, chainID, genesisHash, orig00, orig01, orig03)
 		return
 	}
 	retained := s.state == storePOISONEDTHREAD
@@ -901,17 +991,10 @@ func tiReplayLifecycleCase(t *testing.T, outcome string, mode uint32, hold uint6
 
 func tiReplayEnd(t *testing.T, s *Store, outcome string, mode uint32, out tiOutcome, value *int, application, yieldErr error) error {
 	t.Helper()
+	out.wantCharged = true
 	switch outcome {
 	case "panic", "panic-nil", "goexit", "record-panic", "record-goexit":
-		panicked := outcome == "panic" || outcome == "record-panic"
-		exited := outcome == "goexit" || outcome == "record-goexit"
-		if out.returned || (panicked && out.recovered != value) || (exited && out.recovered != nil) {
-			t.Fatalf("unwind returned=%v recovered=%v", out.returned, out.recovered)
-		}
-		if panicNil, ok := out.recovered.(*runtime.PanicNilError); outcome == "panic-nil" && (!ok || panicNil == nil) {
-			t.Fatalf("nil panic resumed as %T %v", out.recovered, out.recovered)
-		}
-		tiAccountKept(t, out)
+		tiCheckUnwind(t, out, outcome, value)
 		hasRefusal := outcome == "record-panic" || outcome == "record-goexit"
 		if hasRefusal {
 			tiInvalidBatch(t, yieldErr)
@@ -925,7 +1008,7 @@ func tiReplayEnd(t *testing.T, s *Store, outcome string, mode uint32, out tiOutc
 	result := tiReturned(t, out)
 	primary := tiDisposition(t, s, mode, false, result, true)
 	switch outcome {
-	case "pass", "record":
+	case "record":
 		tiInvalidBatch(t, primary)
 	case "bound":
 		treeNativeError(t, primary, operationUpdate, "Capacity", -30417, "Update Batch exceeds bound", nil)
@@ -992,13 +1075,11 @@ func tiReplayRecordedCase(t *testing.T, source tiReplayRecordedSource, mode stri
 
 func tiCheckReplayRecordedResult(t *testing.T, s *Store, mode string, withYield bool, out tiOutcome, value *int, f, application, yieldErr error) error {
 	t.Helper()
+	out.wantCharged = true
 	var got error
 	var want []error
 	if mode == "panic" || mode == "goexit" {
-		if out.returned || (mode == "panic") != (out.recovered == any(value)) || (mode == "goexit") != (out.recovered == nil) {
-			t.Fatalf("unwind %v returned %v", out.recovered, out.returned)
-		}
-		tiAccountKept(t, out)
+		tiCheckUnwind(t, out, mode, value)
 		got = s.terminal
 	} else {
 		got = tiReturned(t, out)
@@ -1010,15 +1091,7 @@ func tiCheckReplayRecordedResult(t *testing.T, s *Store, mode string, withYield 
 	if withYield {
 		want = append(want, yieldErr)
 	}
-	parts := tiFlattenJoin(got, nil)
-	if len(parts) != len(want) {
-		t.Fatalf("composed failure %v (%d parts), want %v", got, len(parts), want)
-	}
-	for i := range want {
-		if any(parts[i]) != any(want[i]) {
-			t.Fatalf("composed part %d = %v, want %v", i, parts[i], want[i])
-		}
-	}
+	tiCheckParts(t, got, want)
 	return got
 }
 
@@ -1030,4 +1103,874 @@ func tiFlattenJoin(err error, out []error) []error {
 		return out
 	}
 	return append(out, err)
+}
+
+func TestTreeImageTruthV1(t *testing.T) {
+	auth512 := tiAuthoritySized(t, 512, nil)
+	chainID, genesisHash := [32]byte{11}, [32]byte{12}
+
+	t.Run("crossing evaluation", func(t *testing.T) {
+		var rank1RangeCalls, rank8RangeCalls uint32
+		for _, row := range []struct {
+			name        string
+			mode        uint32
+			rank        uint8
+			key         []byte
+			wantTruth   CommitTruth
+			wantReplays int
+			wantReadIO  bool
+		}{
+			{"mode 7 pre-commit capacity preserves empty", 7, 0, []byte{0}, CommitTruthOld, 5, false},
+			{"mode 12 crossed commit selects new truth", 12, 0, []byte{0}, CommitTruthNew, 5, false},
+			{"mode 6 meta 0x00 drift selects unknown", 6, 0, []byte{0}, CommitTruthUnknown, 5, false},
+			{"mode 6 counter gen 1 drift selects unknown", 6, 0, tiMetaKey9(0x10, 1), CommitTruthUnknown, 5, false},
+			{"mode 6 counter gen 4 drift selects unknown", 6, 0, tiMetaKey9(0x10, 4), CommitTruthUnknown, 5, false},
+			{"mode 6 meta 0x02 drift selects unknown", 6, 0, []byte{2}, CommitTruthUnknown, 5, false},
+			{"mode 6 rank 1 gen 1 owned range drift selects unknown", 6, 1, tdUTXOKey(1, [32]byte{0xbb}, 7), CommitTruthUnknown, 5, false},
+			{"mode 6 rank 8 gen 4 owned range drift selects unknown", 6, 8, append(tiMetaKey9(0, 4)[1:], 1), CommitTruthUnknown, 5, false},
+			{"mode 8 binding gen 2 read IO preserves unknown", 8, 0, tiMetaKey9(0x11, 2), CommitTruthUnknown, 5, true},
+			{"mode 29 range walk IO preserves unknown", 29, 0, tiMetaKey9(0x10, 4), CommitTruthUnknown, 5, true},
+			{"mode 23 crossed read begin IO returns unknown", 23, 0, []byte{0}, CommitTruthUnknown, 4, true},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				s, path, dbID := treeNativeStore(t)
+				orig00, orig01, orig03 := tiReadBaseMeta(t, s)
+				o, recs, replays, p4Gets, p5Gets := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, chainID, genesisHash), 0, 0, 0
+				var activeReader *Reader
+				var inReplay bool
+				var lockStats [6][2]int
+				pub := TreeImagePublicationV1{Tag: 1, Authority: auth512, RecordLimit: 6, Replay: func(r *Reader, yield func(TreeImageRecordV1) error) error {
+					replays++
+					if replays >= 2 && reservationLive(o) != 137001 {
+						return fmt.Errorf("pass %d live=%d want 137001", replays, reservationLive(o))
+					}
+					activeReader, inReplay = r, true
+					defer func() { inReplay = false }()
+					return tiYieldStream(recs, yield)
+				}}
+				var out tiOutcome
+				var evidence fixtureLargeEvidence
+				var faultErr error
+				var calls uint32
+				_, obsErr := FixturePairReadObservation(s, func(site uint32) {
+					if site != 1 {
+						return
+					}
+					switch replays {
+					case 4:
+						p4Gets++
+					case 5:
+						p5Gets++
+					}
+					if (row.mode == 7 || row.mode == 12) && inReplay {
+						idx := 0
+						if !activeReader.getMu.TryLock() {
+							idx = 1
+						} else {
+							activeReader.getMu.Unlock()
+						}
+						lockStats[replays][idx]++
+					}
+				}, func() {
+					evidence, faultErr = fixtureLargeFault(s, row.mode, row.rank, row.key, func() {
+						out = tiCall(s, o, LaneOperation, 1, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
+						calls = fixtureLargeNativeCalls()
+					})
+				})
+				mustEnvironment(t, obsErr)
+				mustEnvironment(t, faultErr)
+				out.wantCharged = true
+				if !out.returned || out.recovered != nil || replays != row.wantReplays || evidence.commits != 1 {
+					t.Fatalf("returned=%v recovered=%v replays=%d evidence=%+v", out.returned, out.recovered, replays, evidence)
+				}
+				if row.mode == 6 && row.rank == 1 {
+					rank1RangeCalls = calls
+				} else if row.mode == 6 && row.rank == 8 {
+					rank8RangeCalls = calls
+				}
+				if row.mode == 7 || row.mode == 12 {
+					wantLock := [6][2]int{1: {0, 3}, 2: {0, 18}, 3: {6, 0}, 4: {6, 6}, 5: {6, 18}}
+					if p4Gets != 13 || p5Gets != 27 || lockStats != wantLock {
+						t.Fatalf("mode %d gets=%d/%d lockStats=%v want 13/27/%v", row.mode, p4Gets, p5Gets, lockStats, wantLock)
+					}
+				}
+				if (row.mode == 6 || row.mode == 29) && p5Gets != 27 {
+					t.Fatalf("mode %d readback gets=%d, want 27", row.mode, p5Gets)
+				}
+				out.r.tuple(t, row.wantTruth, UpdateStageCommitMayHaveCrossed, -1)
+				tiAccountKept(t, out)
+				ce, ok := any(out.r.err).(*CommitError)
+				if !ok || ce.Truth != row.wantTruth || s.state != storeCLOSED || s.terminalTruth != row.wantTruth || reservationLive(o) != 0 {
+					t.Fatalf("err=%T(%v) state=%s terminalTruth=%d live=%d", out.r.err, out.r.err, s.state, s.terminalTruth, reservationLive(o))
+				}
+				treeNativeError(t, ce.Cause, operationUpdate, EngineCapacity, 28, expectedNativeDiagnostic(28), nil)
+				if row.wantReadIO {
+					treeNativeError(t, ce.ReadbackCause, operationUpdate, EngineIO, 5, expectedNativeDiagnostic(5), nil)
+				} else if ce.ReadbackCause != nil {
+					t.Fatalf("unexpected ReadbackCause %v", ce.ReadbackCause)
+				}
+				tiTerminal(t, s, o, 1, row.wantTruth, out.r.err)
+				switch row.mode {
+				case 7:
+					tiVerifyReopenEmpty(t, path, dbID, orig00, orig01, orig03)
+				case 12:
+					tiVerifyReopenFirstInstall(t, path, auth512, dbID, chainID, genesisHash, orig00, orig01, orig03)
+				case 6:
+					if evidence.drift != 1 {
+						t.Fatalf("mode 6 drift=%d, want 1", evidence.drift)
+					}
+					reopened, openErr := OpenTreeV1(path, environmentConfig(), dbID)
+					if row.rank == 0 && len(row.key) == 1 {
+						if reopened != nil {
+							t.Fatal("mode 6 corrupted control key published a Store")
+						}
+						treeNativeIntegrity(t, openErr, operationOpen, errSchema)
+						return
+					}
+					mustEnvironment(t, openErr)
+					t.Cleanup(func() { _ = reopened.Close() })
+					equalDrift, rawErr := FixtureRawRowEqual(reopened, row.rank, row.key, []byte{0x7f})
+					if rawErr != nil || !equalDrift {
+						t.Fatalf("reopened raw rank %d key %x = (%v, %v), want 7f", row.rank, row.key, equalDrift, rawErr)
+					}
+				}
+			})
+		}
+		if rank1RangeCalls == 0 || rank1RangeCalls != rank8RangeCalls {
+			t.Fatalf("owned range walk calls mismatch rank1=%d rank8=%d", rank1RangeCalls, rank8RangeCalls)
+		}
+		t.Run("mode 7 rank 2 gen 4 owned range drift selects unknown", func(t *testing.T) {
+			s, _, dbID := treeNativeStore(t)
+			o, recs, replays := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, chainID, genesisHash), 0
+			pub := tiFirstInstallPub(auth512, recs, &replays)
+			driftKey := append(tiMetaKey9(0, 4)[1:], 1)
+			var out tiOutcome
+			var evidence fixtureLargeEvidence
+			var faultErr error
+			_, tipErr := fixtureTipCursor(s, 1, 999, 0, 0, func() {
+				mustEnvironment(t, fixtureTipDrift(driftKey, []byte{0x7f}, true))
+				evidence, faultErr = fixtureLargeFault(s, 7, 0, []byte{0}, func() {
+					out = tiCall(s, o, LaneOperation, 1, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
+				})
+			})
+			mustEnvironment(t, tipErr)
+			mustEnvironment(t, faultErr)
+			out.wantCharged = true
+			if !out.returned || out.recovered != nil || replays != 5 || evidence.commits != 1 || evidence.drift != 1 {
+				t.Fatalf("returned=%v recovered=%v replays=%d evidence=%+v", out.returned, out.recovered, replays, evidence)
+			}
+			out.r.tuple(t, CommitTruthUnknown, UpdateStageCommitMayHaveCrossed, -1)
+			tiAccountKept(t, out)
+			ce, ok := any(out.r.err).(*CommitError)
+			if !ok || ce.Truth != CommitTruthUnknown || ce.ReadbackCause != nil || s.state != storeCLOSED || s.terminalTruth != CommitTruthUnknown {
+				t.Fatalf("err=%T(%v) state=%s truth=%d", out.r.err, out.r.err, s.state, s.terminalTruth)
+			}
+			treeNativeError(t, ce.Cause, operationUpdate, EngineCapacity, 28, expectedNativeDiagnostic(28), nil)
+			tiTerminal(t, s, o, 1, CommitTruthUnknown, out.r.err)
+		})
+	})
+
+	t.Run("range emptiness preserves read capacity error", func(t *testing.T) {
+		var empty treeBudgetV1
+		s, _, _ := treeNativeStore(t)
+		mustEnvironment(t, FixtureSeedRawRow(s, 1, tdUTXOKey(1, [32]byte{0xbb}, 7), []byte{1}))
+		err := fixtureTreeSectionV1(s, empty.ledgerV1(), func(sec *treeSectionV1) error {
+			return checkImageRangesEmptyV1(sec, "OLD/write snapshot mismatch")
+		})
+		if any(err) != any(errOperationReservationCapacity) {
+			t.Fatalf("range emptiness err=%v, want capacity", err)
+		}
+	})
+
+	t.Run("partial OLD drift selects unknown across record kinds and tail", func(t *testing.T) {
+		for _, row := range []struct {
+			name string
+			key  []byte
+			val  []byte
+		}{
+			{"kind 4 OLD drift", []byte{0}, []byte{0x7f}},
+			{"key 0x02 OLD drift", []byte{2}, auth512},
+			{"kind 1 OLD drift", tiMetaKey9(0x10, 1), []byte{0x7f}},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				s, _, dbID := treeNativeStore(t)
+				recs := tiCgoStream(t, dbID, chainID, genesisHash)
+				var truth CommitTruth
+				mustEnvironment(t, fixtureTreeOldV1(s, func(oldAcc treeOldV1) error {
+					if err := FixtureSeedRawRow(s, 0, row.key, row.val); err != nil {
+						return err
+					}
+					return s.View(func(r *Reader) error {
+						amended, ok := oldAcc.(*treeAmendedV1)
+						if !ok {
+							return fmt.Errorf("unexpected old accessor %T", oldAcc)
+						}
+						sec := &treeSectionV1{old: amended.old, handles: s.dbis, pairReadLimit: specRMin}
+						ops := sec.newImageReadOpsV1(r.txn)
+						oldOK, newOK := true, true
+						for _, rec := range recs {
+							var err error
+							oldOK, newOK, err = evalImageRecordP5V1(rec, ops, oldOK, newOK)
+							if err != nil {
+								return err
+							}
+						}
+						oldOK, newOK, err := evalImageTailP5V1(auth512, ops, oldOK, newOK)
+						if err != nil {
+							return err
+						}
+						truth = selectImageTruthV1(oldOK, newOK)
+						return nil
+					})
+				}))
+				if truth != CommitTruthUnknown {
+					t.Fatalf("truth=%d, want UNKNOWN", truth)
+				}
+			})
+		}
+	})
+
+	t.Run("both predicates false before late 0x11||2 IO preserves error", func(t *testing.T) {
+		s, _, dbID := treeNativeStore(t)
+		recs, replays := tiCgoStream(t, dbID, chainID, genesisHash), 0
+		pub := tiFirstInstallPub(auth512, recs, &replays)
+		ioErr := nativeError(operationUpdate, 5)
+		var gotTruth CommitTruth
+		var gotUnwind treeUnwindV1
+		var gotErr error
+		mustEnvironment(t, fixtureTreeOldV1(s, func(oldAcc treeOldV1) error {
+			if err := FixtureSeedRawRow(s, 0, tiMetaKey9(0x10, 1), []byte{0x7f}); err != nil {
+				return err
+			}
+			return s.View(func(r *Reader) error {
+				amended, ok := oldAcc.(*treeAmendedV1)
+				if !ok {
+					return fmt.Errorf("unexpected old accessor %T", oldAcc)
+				}
+				sec := &treeSectionV1{old: amended.old, handles: s.dbis, pairReadLimit: specRMin}
+				ops := sec.newImageReadOpsV1(r.txn)
+				baseOld := ops.oldEqual
+				ops.oldEqual = func(dbi DBI, key []byte) (bool, error) {
+					if bytes.Equal(key, tiMetaKey9(0x11, 2)) {
+						return false, ioErr
+					}
+					return baseOld(dbi, key)
+				}
+				st := &treeImageStateV1{store: s, publication: &pub, authorityBytes: auth512}
+				gotTruth, gotUnwind, gotErr = st.runP5TruthV1(func() *Reader { return s.newUpdateReaderV1(amended.old) }, ops)
+				return nil
+			})
+		}))
+		if replays != 1 || gotTruth != CommitTruthUnknown || gotUnwind.kind != 0 || any(gotErr) != any(ioErr) {
+			t.Fatalf("replays=%d truth=%d unwind=%+v err=%v, want 1/UNKNOWN/%v", replays, gotTruth, gotUnwind, gotErr, ioErr)
+		}
+	})
+
+	t.Run("write transaction begin failure closes Store", func(t *testing.T) {
+		s, path, dbID := treeNativeStore(t)
+		orig00, orig01, orig03 := tiReadBaseMeta(t, s)
+		o, recs, replays := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, chainID, genesisHash), 0
+		pub := tiFirstInstallPub(auth512, recs, &replays)
+		var out tiOutcome
+		evidence, err := FixtureSelectedDamage(s, o, SelectedDamageWriteBeginTxnFull, 0, []byte{0}, func() {
+			out = tiCall(s, o, LaneOperation, 1, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
+		})
+		mustEnvironment(t, err)
+		out.wantCharged = true
+		if !out.returned || out.recovered != nil || replays != 1 || evidence.BeginOld != 1 || evidence.BeginWrite != 1 || evidence.BeginRead != 0 || evidence.Faults != 1 || evidence.Commits != 0 || evidence.OldAborts != 1 {
+			t.Fatalf("returned=%v recovered=%v replays=%d evidence=%+v", out.returned, out.recovered, replays, evidence)
+		}
+		out.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
+		tiAccountKept(t, out)
+		treeNativeError(t, out.r.err, operationUpdate, EngineTransaction, -30788, expectedNativeDiagnostic(-30788), nil)
+		if s.state != storeCLOSED || any(s.terminal) != any(out.r.err) || s.terminalTruth != CommitTruthOld || reservationLive(o) != 0 {
+			t.Fatalf("state=%s terminal=%v truth=%d live=%d", s.state, s.terminal, s.terminalTruth, reservationLive(o))
+		}
+		tiTerminal(t, s, o, 1, CommitTruthOld, out.r.err)
+		tiVerifyReopenEmpty(t, path, dbID, orig00, orig01, orig03)
+	})
+
+	t.Run("mode 15 Goexit releases Replay and Authority and parks locked worker", func(t *testing.T) {
+		for _, mode := range []string{"clean", "record", "bound"} {
+			t.Run(mode, func(t *testing.T) {
+				s, path, dbID := treeNativeStore(t)
+				orig00, orig01, orig03 := tiReadBaseMeta(t, s)
+				o, recs := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, chainID, genesisHash)
+				tiReleaseRetained(t, s)
+				beforeWorkers := tiParkedLockedWorkers()
+				makeMode15Pub := func() (TreeImagePublicationV1, weak.Pointer[byte], weak.Pointer[[1024]byte], *int) {
+					auth := bytes.Clone(auth512)
+					guard := new([1024]byte)
+					replays := 0
+					pub := TreeImagePublicationV1{Tag: 1, Authority: auth, RecordLimit: 6, Replay: func(_ *Reader, yield func(TreeImageRecordV1) error) error {
+						_ = guard[0]
+						replays++
+						if replays < 5 {
+							return tiYieldStream(recs, yield)
+						}
+						switch mode {
+						case "clean":
+							_ = tiYieldStream(recs, yield)
+						case "record":
+							bad := recs[0]
+							bad.Kind = 0
+							_ = yield(bad)
+						case "bound":
+							_ = tiYieldStream(recs, yield)
+							_ = yield(recs[0])
+						}
+						runtime.Goexit()
+						return nil
+					}}
+					return pub, weak.Make(&auth[0]), weak.Make(guard), &replays
+				}
+				runMode15 := func() (weak.Pointer[byte], weak.Pointer[[1024]byte], tiOutcome, fixtureLargeEvidence) {
+					pub, wpAuth, wpGuard, replays := makeMode15Pub()
+					var out tiOutcome
+					evidence, faultErr := fixtureLargeFault(s, 15, 0, []byte{0}, func() {
+						out = tiCall(s, o, LaneOperation, 1, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
+					})
+					mustEnvironment(t, faultErr)
+					if *replays != 5 {
+						t.Fatalf("replays=%d, want 5", *replays)
+					}
+					return wpAuth, wpGuard, out, evidence
+				}
+				wpAuth, wpGuard, out, evidence := runMode15()
+				runtime.Gosched()
+				runtime.GC()
+				runtime.GC()
+				if wpAuth.Value() != nil || wpGuard.Value() != nil {
+					t.Fatalf("mode %s Goexit retained auth=%v replay=%v", mode, wpAuth.Value() != nil, wpGuard.Value() != nil)
+				}
+				if gotWorkers := tiParkedLockedWorkers(); gotWorkers != beforeWorkers+1 {
+					t.Fatalf("parked locked workers=%d, want %d", gotWorkers, beforeWorkers+1)
+				}
+				out.wantCharged = true
+				tiCheckUnwind(t, out, "goexit", nil)
+				if evidence.commits != 1 || s.state != storePOISONEDTHREAD || s.terminalTruth != CommitTruthUnknown {
+					t.Fatalf("evidence=%+v state=%s truth=%d", evidence, s.state, s.terminalTruth)
+				}
+				tiTerminal(t, s, o, 1, CommitTruthUnknown, s.terminal)
+				mustEnvironment(t, fixtureLargeRelease(s))
+				runtime.GC()
+				runtime.GC()
+				if wpAuth.Value() != nil || wpGuard.Value() != nil {
+					t.Fatalf("after release retained auth=%v replay=%v", wpAuth.Value() != nil, wpGuard.Value() != nil)
+				}
+				tiVerifyReopenFirstInstall(t, path, auth512, dbID, chainID, genesisHash, orig00, orig01, orig03)
+			})
+		}
+	})
+
+	t.Run("section drift", func(t *testing.T) {
+		gen4Canonical := append(tiMetaKey9(0, 4)[1:], bytes.Repeat([]byte{0x44}, 32)...)
+		for _, row := range []struct {
+			name, wantDiag string
+			mode           uint32
+			rank           uint8
+			key            []byte
+			wantStage      UpdateStage
+		}{
+			{"mode 14 meta 0x02", "OLD/write snapshot mismatch", 14, 0, []byte{2}, UpdateStagePrewrite},
+			{"mode 14 counter gen 1", "OLD/write snapshot mismatch", 14, 0, tiMetaKey9(0x10, 1), UpdateStagePrewrite},
+			{"mode 14 rank 1 gen 3", "OLD/write snapshot mismatch", 14, 1, tdUTXOKey(3, [32]byte{0xaa}, 7), UpdateStagePrewrite},
+			{"mode 14 rank 7 gen 1", "OLD/write snapshot mismatch", 14, 7, tiMetaKey9(0, 1)[1:], UpdateStagePrewrite},
+			{"mode 13 meta 0x01", "final update image mismatch", 13, 0, []byte{1}, UpdateStageWriteStartedDefinitelyPrecommit},
+			{"mode 13 rank 2 gen 4", "final update image mismatch", 13, 2, gen4Canonical, UpdateStageWriteStartedDefinitelyPrecommit},
+			{"mode 13 rank 8 gen 2", "final update image mismatch", 13, 8, append(tiMetaKey9(0, 2)[1:], 1), UpdateStageWriteStartedDefinitelyPrecommit},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				s, path, dbID := treeNativeStore(t)
+				orig00, orig01, orig03 := tiReadBaseMeta(t, s)
+				o, recs := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, chainID, genesisHash)
+				pub := tiFirstInstallPub(auth512, recs, nil)
+				var out tiOutcome
+				evidence, err := fixtureLargeFault(s, row.mode, row.rank, row.key, func() {
+					out = tiCall(s, o, LaneOperation, 1, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
+				})
+				mustEnvironment(t, err)
+				out.wantCharged = true
+				if !out.returned || out.recovered != nil || evidence.commits != 0 || evidence.drift != 1 {
+					t.Fatalf("returned=%v recovered=%v evidence=%+v", out.returned, out.recovered, evidence)
+				}
+				out.r.tuple(t, CommitTruthOld, row.wantStage, -1)
+				tiAccountKept(t, out)
+				treeNativeError(t, out.r.err, operationUpdate, EngineStateMismatch, codeProblem, row.wantDiag, nil)
+				if s.state != storeCLOSED || s.terminalTruth != CommitTruthOld || reservationLive(o) != 0 {
+					t.Fatalf("state=%s terminalTruth=%d live=%d", s.state, s.terminalTruth, reservationLive(o))
+				}
+				tiTerminal(t, s, o, 1, CommitTruthOld, out.r.err)
+				if row.mode == 14 {
+					reopened, openErr := OpenTreeV1(path, environmentConfig(), dbID)
+					if reopened != nil {
+						t.Fatal("mode 14 reopen published a Store")
+					}
+					var wantCause error
+					if row.rank == 0 && len(row.key) == 1 && row.key[0] == 2 {
+						wantCause = errSchema
+					}
+					treeNativeIntegrity(t, openErr, operationOpen, wantCause)
+				} else {
+					tiVerifyReopenEmpty(t, path, dbID, orig00, orig01, orig03)
+				}
+			})
+		}
+	})
+
+	t.Run("mode 28 confirms zero preflight target read", func(t *testing.T) {
+		s, path, dbID := treeNativeStore(t)
+		orig00, orig01, orig03 := tiReadBaseMeta(t, s)
+		o := reservationFilled(t, 136999)
+		baseLive := specRMin - 136999
+		recs, replays := tiCgoStream(t, dbID, chainID, genesisHash), 0
+		pub := tiFirstInstallPub(auth512, recs, &replays)
+		var out tiOutcome
+		evidence, err := fixtureLargeFault(s, 28, 0, tiMetaKey9(0x10, 1), func() {
+			out = tiCall(s, o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
+		})
+		mustEnvironment(t, err)
+		out.baseLive, out.wantCharged = baseLive, true
+		if got := tiReturned(t, out); any(got) != any(errOperationReservationCapacity) || replays != 1 || evidence.gets != 0 || evidence.commits != 0 {
+			t.Fatalf("got=%v replays=%d evidence=%+v", got, replays, evidence)
+		}
+		tiCheckViewAndTree(t, s, o, nil, false)
+		tiRetryFirstInstall(t, s, path, dbID, chainID, genesisHash, orig00, orig01, orig03)
+	})
+
+	t.Run("Authority mutation between admission and grow is rejected after grow", func(t *testing.T) {
+		badEnv := tiAuthoritySized(t, len(auth512), func(a *TreeAuthorityV1) { a.Authority.NextGenerationID = 6 })
+		for _, row := range []struct {
+			name   string
+			mutate func([]byte)
+		}{
+			{"decode_error", func(b []byte) { b[0] ^= 0xff }},
+			{"envelope_error", func(b []byte) { copy(b, badEnv) }},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				s, path, dbID := treeNativeStore(t)
+				orig00, orig01, orig03 := tiReadBaseMeta(t, s)
+				o, recs, replays := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, chainID, genesisHash), 0
+				mutAuth := bytes.Clone(auth512)
+				var postPlan, mutated bool
+				pub := tiFirstInstallPub(mutAuth, recs, &replays)
+				var out tiOutcome
+				_, obsErr := FixturePairReadObservation(s, func(site uint32) {
+					if site == 1 && postPlan && !mutated {
+						mutated = true
+						row.mutate(mutAuth)
+					}
+				}, func() {
+					out = tiCall(s, o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) {
+						postPlan = true
+						return pub, nil
+					})
+				})
+				mustEnvironment(t, obsErr)
+				if !mutated || replays != 0 {
+					t.Fatalf("mutated=%v replays=%d, want true/0", mutated, replays)
+				}
+				tiInvalidBatch(t, tiReturnedCharged(t, out))
+				tiRequireOpen(t, s)
+				tiRetryFirstInstall(t, s, path, dbID, chainID, genesisHash, orig00, orig01, orig03)
+			})
+		}
+	})
+
+	t.Run("owned Authority clone follows hold grow and ignores pass 1 mutation", func(t *testing.T) {
+		s, path, dbID := treeNativeStore(t)
+		orig00, orig01, orig03 := tiReadBaseMeta(t, s)
+		o, recs, replays := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, chainID, genesisHash), 0
+		mutAuth := bytes.Clone(auth512)
+		var wantAuth []byte
+		var postPlan, mutated bool
+		pub := TreeImagePublicationV1{Tag: 1, Authority: mutAuth, RecordLimit: 6, Replay: func(_ *Reader, yield func(TreeImageRecordV1) error) error {
+			replays++
+			if replays == 1 {
+				mutAuth[len(mutAuth)-1] ^= 0xff
+			}
+			return tiYieldStream(recs, yield)
+		}}
+		var out tiOutcome
+		_, obsErr := FixturePairReadObservation(s, func(site uint32) {
+			if site == 1 && postPlan && !mutated {
+				mutated = true
+				mutAuth[len(mutAuth)-2] ^= 0x01
+				wantAuth = bytes.Clone(mutAuth)
+			}
+		}, func() {
+			out = tiCall(s, o, LaneOperation, 1, func(*Reader) (TreeImagePublicationV1, error) {
+				postPlan = true
+				return pub, nil
+			})
+		})
+		mustEnvironment(t, obsErr)
+		if !mutated {
+			t.Fatal("meta key 0x02 read probe did not fire")
+		}
+		tiAssertFirstInstallCommitted(t, s, o, path, out, replays, wantAuth, dbID, chainID, genesisHash, orig00, orig01, orig03, true)
+	})
+
+	t.Run("mode 1 preflight kind4 read IO consumes Store", func(t *testing.T) {
+		s, path, dbID := treeNativeStore(t)
+		orig00, orig01, orig03 := tiReadBaseMeta(t, s)
+		o, recs, replays := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, chainID, genesisHash), 0
+		pub := tiFirstInstallPub(auth512, recs, &replays)
+		var out tiOutcome
+		evidence, err := fixtureLargeFault(s, 1, 0, []byte{0}, func() {
+			out = tiCall(s, o, LaneOperation, 1, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
+		})
+		mustEnvironment(t, err)
+		got := tiReturnedCharged(t, out)
+		treeNativeError(t, got, operationUpdate, EngineIO, 5, "error 5", nil)
+		if replays != 1 || evidence.gets != 2 || evidence.commits != 0 || s.state != storeCLOSED || any(s.terminal) != any(got) {
+			t.Fatalf("replays=%d evidence=%+v state=%s", replays, evidence, s.state)
+		}
+		tiTerminal(t, s, o, 1, CommitTruthOld, got)
+		tiVerifyReopenEmpty(t, path, dbID, orig00, orig01, orig03)
+	})
+}
+
+type tiLifecycleCell struct {
+	pass    int
+	outcome string
+	mode    uint32
+	hold    uint64
+	p3Pre   bool
+	p3Count int
+}
+
+func tiSectionLifecycle(t *testing.T) {
+	var cells []tiLifecycleCell
+	appModes := []string{"error", "typed-nil", "wrapped", "panic", "panic-nil", "goexit"}
+	cleanModes := append(append([]string(nil), appModes...), "recorded-panic", "recorded-goexit", "record", "bound", "incomplete")
+	abortModes := append(append([]string(nil), appModes...), "recorded-goexit")
+	addRound := func(pass int, p3Pre bool, count int) {
+		for _, out := range cleanModes {
+			if !p3Pre || out != "bound" {
+				cells = append(cells, tiLifecycleCell{pass: pass, outcome: out, hold: 1, p3Pre: p3Pre, p3Count: count})
+			}
+		}
+		for _, mode := range []uint32{9, 10} {
+			for _, out := range abortModes {
+				cells = append(cells, tiLifecycleCell{pass: pass, outcome: out, mode: mode, hold: 1, p3Pre: p3Pre, p3Count: count})
+			}
+		}
+		for _, out := range []string{"panic", "goexit"} {
+			cells = append(cells, tiLifecycleCell{pass: pass, outcome: out, mode: 2, hold: 1, p3Pre: p3Pre, p3Count: count})
+		}
+	}
+	for _, pass := range []int{2, 3, 4} {
+		addRound(pass, false, 0)
+	}
+	for _, count := range []int{0, 3} {
+		addRound(3, true, count)
+	}
+	readbackApps := append(append([]string(nil), appModes...), "recorded-goexit", "record", "bound", "incomplete")
+	for _, mode := range []uint32{12, 16, 15, 19} {
+		for _, out := range readbackApps {
+			cells = append(cells, tiLifecycleCell{pass: 5, outcome: out, mode: mode, hold: 1})
+		}
+	}
+	cells = append(cells,
+		tiLifecycleCell{3, "panic", 0, 0, true, 0},
+		tiLifecycleCell{3, "error", 9, 0, true, 3},
+		tiLifecycleCell{3, "goexit", 10, 0, true, 3},
+		tiLifecycleCell{3, "panic", 0, 0, false, 0},
+		tiLifecycleCell{3, "error", 9, 0, false, 0},
+		tiLifecycleCell{4, "goexit", 10, 0, false, 0},
+		tiLifecycleCell{5, "goexit", 12, 0, false, 0},
+		tiLifecycleCell{5, "panic", 16, 0, false, 0},
+		tiLifecycleCell{5, "error", 15, 0, false, 0},
+	)
+	for _, c := range cells {
+		name := fmt.Sprintf("pass%d/%s/mode%d/hold%d", c.pass, c.outcome, c.mode, c.hold)
+		if c.p3Pre {
+			name = fmt.Sprintf("pass3/pre%d/%s/mode%d/hold%d", c.p3Count, c.outcome, c.mode, c.hold)
+		}
+		t.Run(name, func(t *testing.T) { tiRunSectionLifecycleCell(t, c) })
+	}
+}
+
+func tiPrepBadDerivation(t *testing.T, dbID [32]byte) (*OperationReservationOwner, TreeRootReadV1) {
+	t.Helper()
+	oTree := reservationOwner(t, MinReservationLimit)
+	req, events, _ := trRequestV1(t, 0)
+	req.Primitive.Coverage.DatabaseID = dbID
+	events[0].FrameOffset = uint64(len(req.Primitive.Coverage.CurrentBody))
+	req.Primitive.Source = tsSource(func(_ TreePositionV1, _ *Reader, sink *TreeDeltaSinkV1) error {
+		if err := sink.BeginV1(req.Primitive.Coverage.BlockMeta); err != nil {
+			return err
+		}
+		return sink.EventV1(events[0])
+	})
+	return oTree, req
+}
+
+func tiRunSectionLifecycleCell(t *testing.T, c tiLifecycleCell) {
+	s, path, dbID := treeNativeStore(t)
+	orig00, orig01, orig03 := tiReadBaseMeta(t, s)
+	chainID, genesisHash := [32]byte{1}, [32]byte{2}
+	auth := tiFirstInstallAuthority(t, nil)
+	o, stream := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, chainID, genesisHash)
+	var oTree *OperationReservationOwner
+	var deriveReq TreeRootReadV1
+	if c.outcome == "recorded-panic" || c.outcome == "recorded-goexit" {
+		oTree, deriveReq = tiPrepBadDerivation(t, dbID)
+	}
+	value, marker := new(int), errors.New("section replay error")
+	var nilValue any
+	appErr := marker
+	switch c.outcome {
+	case "wrapped":
+		appErr = fmt.Errorf("section context: %w", marker)
+	case "typed-nil":
+		var typed *tiFieldError
+		appErr = typed
+	}
+	replays, preExitCalls, postCalls, deriveLive := 0, uint32(0), uint32(0), uint64(0)
+	var keptReader *Reader
+	var keptYield func(TreeImageRecordV1) error
+	var yieldErr, deriveHoldErr, recordedErr error
+	pub := TreeImagePublicationV1{Tag: 1, Authority: auth, RecordLimit: 6, Replay: func(r *Reader, yield func(TreeImageRecordV1) error) error {
+		replays++
+		keptReader, keptYield = r, yield
+		if replays < c.pass {
+			return tiYieldStream(stream, yield)
+		}
+		if c.pass == 3 || c.outcome == "bound" || c.outcome == "incomplete" {
+			n := len(stream)
+			if c.pass == 3 && c.p3Pre {
+				n = c.p3Count
+			} else if c.pass == 3 && c.outcome != "bound" {
+				n = 4
+			} else if c.outcome == "incomplete" {
+				n = 5
+			}
+			for i := range n {
+				if err := yield(stream[i]); err != nil {
+					yieldErr = err
+					return err
+				}
+			}
+			if c.outcome == "bound" {
+				yieldErr = yield(stream[0])
+				return yieldErr
+			}
+			if c.outcome == "incomplete" {
+				return nil
+			}
+		}
+		switch c.outcome {
+		case "record":
+			idx := 0
+			if c.pass == 3 && c.p3Pre {
+				idx = c.p3Count
+			}
+			bad := stream[idx]
+			bad.Kind = 0
+			yieldErr = yield(bad)
+			return yieldErr
+		case "panic":
+			panic(value)
+		case "panic-nil":
+			panic(nilValue)
+		case "goexit":
+			if c.pass == 5 && c.mode == 12 {
+				preExitCalls = fixtureLargeNativeCalls()
+			}
+			runtime.Goexit()
+		case "recorded-panic", "recorded-goexit":
+			deriveHoldErr = oTree.WithOperation(TreeOperation, func(treeAcc *OperationAccount) error {
+				_, recordedErr = r.DeriveTreeRootV1(treeAcc, deriveReq)
+				return nil
+			})
+			deriveLive = reservationLive(oTree)
+			if c.outcome == "recorded-panic" {
+				panic(value)
+			}
+			runtime.Goexit()
+		}
+		return appErr
+	}}
+	var out tiOutcome
+	tiReleaseRetained(t, s)
+	run := func() {
+		out = tiCall(s, o, LaneOperation, c.hold, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
+	}
+	var evidence fixtureLargeEvidence
+	if c.mode == 0 {
+		run()
+	} else {
+		key := []byte{0}
+		if c.mode == 2 {
+			key = []byte{4}
+		}
+		var faultErr error
+		evidence, faultErr = fixtureLargeFault(s, c.mode, 0, key, func() {
+			run()
+			postCalls = fixtureLargeNativeCalls()
+		})
+		mustEnvironment(t, faultErr)
+	}
+	if replays != c.pass || reservationLive(o) != 0 {
+		t.Fatalf("replays=%d (want %d) live=%d", replays, c.pass, reservationLive(o))
+	}
+	if oTree != nil {
+		mustEnvironment(t, deriveHoldErr)
+		treeNativeIntegrity(t, recordedErr, operationUpdate, nil)
+		if deriveLive != 0 || reservationLive(oTree) != 0 {
+			t.Fatalf("derive tree reservation leaked %d/%d", deriveLive, reservationLive(oTree))
+		}
+	}
+	tsExpiredReader(t, keptReader)
+	tiCheckYieldExpired(t, s, o, keptYield, stream[0])
+	out.wantCharged = true
+	tiVerifyLifecycleUnwindAndState(t, c, s, o, out, value, appErr, recordedErr, yieldErr, evidence, preExitCalls, postCalls)
+	switch {
+	case c.pass < 5 || c.mode == 19:
+		tiVerifyReopenEmpty(t, path, dbID, orig00, orig01, orig03)
+	default:
+		tiVerifyReopenFirstInstall(t, path, auth, dbID, chainID, genesisHash, orig00, orig01, orig03)
+	}
+}
+
+func tiExpectedPrimary(c tiLifecycleCell, appErr, recordedErr, yieldErr error) (error, bool) {
+	switch c.outcome {
+	case "bound", "incomplete", "record":
+		return yieldErr, true
+	case "recorded-panic", "recorded-goexit":
+		return recordedErr, true
+	case "panic", "panic-nil", "goexit":
+		return nil, false
+	}
+	return appErr, true
+}
+
+func tiCheckAbortFooter(t *testing.T, s *Store, err, primary error, mode uint32, outcome string, ioMode, poisonMode1, poisonMode2 uint32, hasPrimary bool) {
+	t.Helper()
+	parts := tiFlattenJoin(err, nil)
+	wantParts := 1
+	if hasPrimary {
+		wantParts = 2
+		tiCheckOutcomePart(t, outcome, parts[0], primary)
+	}
+	if len(parts) != wantParts {
+		t.Fatalf("mode %d parts=%d want %d (%v)", mode, len(parts), wantParts, err)
+	}
+	switch mode {
+	case ioMode:
+		treeNativeError(t, parts[wantParts-1], operationAbort, EngineIO, 5, "error 5", nil)
+	case poisonMode1, poisonMode2:
+		if s.txn == nil {
+			t.Fatal("retained handle nil")
+		}
+		if engine := requireEnvironmentError(t, parts[wantParts-1], EngineLocalInvariant, operationAbort, -30416, expectedNativeDiagnostic(-30416)); !engine.ReopenRequired || engine.Cause != nil {
+			t.Fatalf("retained abort identity %+v", engine)
+		}
+	}
+}
+
+func tiVerifyLifecycleUnwindAndState(t *testing.T, c tiLifecycleCell, s *Store, o *OperationReservationOwner, out tiOutcome, value *int, appErr, recordedErr, yieldErr error, evidence fixtureLargeEvidence, preExitCalls, postCalls uint32) {
+	t.Helper()
+	unwound := c.outcome == "panic" || c.outcome == "panic-nil" || c.outcome == "goexit" || c.outcome == "recorded-panic" || c.outcome == "recorded-goexit"
+	primary, hasPrimary := tiExpectedPrimary(c, appErr, recordedErr, yieldErr)
+	hasWrite := c.pass == 4 || (c.pass == 3 && !c.p3Pre)
+	wantTruth, wantStage, wantCommits := CommitTruthOld, UpdateStagePrewrite, uint32(0)
+	if c.pass == 5 {
+		wantTruth, wantStage, wantCommits = CommitTruthUnknown, UpdateStageCommitMayHaveCrossed, 1
+	} else if hasWrite {
+		wantStage = UpdateStageWriteStartedDefinitelyPrecommit
+	}
+	if evidence.commits != wantCommits {
+		t.Fatalf("pass %d commits=%d, want %d", c.pass, evidence.commits, wantCommits)
+	}
+	errToCheck := s.terminal
+	if unwound {
+		tiCheckUnwind(t, out, c.outcome, value)
+	} else {
+		if !out.returned || out.recovered != nil {
+			t.Fatalf("returned=%v recovered=%v", out.returned, out.recovered)
+		}
+		out.r.tuple(t, wantTruth, wantStage, -1)
+		tiAccountKept(t, out)
+		errToCheck = out.r.err
+	}
+	wantState := storeCLOSED
+	if c.mode == 10 || c.mode == 2 || c.mode == 15 || c.mode == 19 {
+		wantState = storePOISONEDTHREAD
+	}
+	if c.pass < 5 && !unwound && c.mode == 0 {
+		tiCheckOutcomePart(t, c.outcome, errToCheck, appErr)
+	}
+	if c.pass < 5 && c.mode == 0 && !hasPrimary {
+		if s.state != storeOPEN || s.terminal != nil {
+			t.Fatalf("clean unwind state=%s terminal=%v", s.state, s.terminal)
+		}
+		tiCheckViewAndTree(t, s, o, nil, false)
+		mustEnvironment(t, s.Close())
+		return
+	}
+	if s.state != wantState || any(s.terminal) != any(errToCheck) || s.terminalTruth != wantTruth {
+		t.Fatalf("state=%s (want %s) terminal=%v err=%v truth=%d", s.state, wantState, s.terminal, errToCheck, s.terminalTruth)
+	}
+	if c.pass < 5 {
+		if c.mode == 0 {
+			tiCheckOutcomePart(t, c.outcome, errToCheck, primary)
+		} else {
+			tiCheckAbortFooter(t, s, errToCheck, primary, c.mode, c.outcome, 9, 10, 2, hasPrimary)
+		}
+	} else {
+		if c.mode == 12 && c.outcome == "goexit" && (postCalls-preExitCalls != 3 || evidence.aborts != 1) {
+			t.Fatalf("crossing goexit calls delta=%d (want 3) aborts=%d", postCalls-preExitCalls, evidence.aborts)
+		}
+		ce, ok := any(errToCheck).(*CommitError)
+		if !ok || ce.Truth != CommitTruthUnknown {
+			t.Fatalf("crossing terminal=%T %v", errToCheck, errToCheck)
+		}
+		treeNativeError(t, ce.Cause, operationUpdate, EngineCapacity, 28, expectedNativeDiagnostic(28), nil)
+		if c.mode != 12 {
+			tiCheckAbortFooter(t, s, ce.ReadbackCause, primary, c.mode, c.outcome, 16, 15, 19, hasPrimary)
+		} else if !hasPrimary && ce.ReadbackCause != nil {
+			t.Fatalf("mode 12 unwind ReadbackCause=%v", ce.ReadbackCause)
+		} else if hasPrimary {
+			tiCheckOutcomePart(t, c.outcome, ce.ReadbackCause, primary)
+		}
+	}
+	retained := s.state == storePOISONEDTHREAD
+	tiTerminal(t, s, o, c.hold, wantTruth, errToCheck)
+	if retained {
+		mustEnvironment(t, fixtureLargeRelease(s))
+	}
+}
+
+func tiParkedLockedWorkers() int {
+	buf := make([]byte, 1<<18)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			count := 0
+			for g := range bytes.SplitSeq(buf[:n], []byte("\ngoroutine ")) {
+				if bytes.Contains(g, []byte("runTreeLockedV1")) {
+					count++
+				}
+			}
+			return count
+		}
+		buf = make([]byte, len(buf)*2)
+	}
+}
+
+func tiCheckOutcomePart(t *testing.T, outcome string, got, wantPrimary error) {
+	t.Helper()
+	switch outcome {
+	case "bound":
+		treeNativeError(t, got, operationUpdate, EngineCapacity, -30417, "Update Batch exceeds bound", nil)
+	case "incomplete", "record":
+		tiInvalidBatch(t, got)
+	default:
+		if any(got) != any(wantPrimary) {
+			t.Fatalf("outcome=%s got=%v want=%v", outcome, got, wantPrimary)
+		}
+	}
 }
