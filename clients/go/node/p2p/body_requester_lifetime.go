@@ -51,8 +51,7 @@ func (r *BodyRound) finalizeAttemptCallbacks(inst *bodyAttempt, stops, sigs [2]f
 		req.releasePendingLocked(inst)
 		return stops[:], reason
 	}
-	inst.stopCtx, inst.stopRound = stops[0], stops[1]
-	inst.signalStops = sigs
+	inst.stopCtx, inst.stopRound, inst.signalStops = stops[0], stops[1], sigs
 	return nil, bodyEndReason{}
 }
 
@@ -138,7 +137,7 @@ func (inst *bodyAttempt) endedAtLocked(now time.Time) bodyEndReason {
 	if inst.expiredAt(now) {
 		return bodyEndReason{err: errBodyExpired}
 	}
-	if inst.pendingHeld && hasMonotonicReading(now) == hasMonotonicReading(inst.round.roundDeadline) && !now.Before(inst.round.roundDeadline) {
+	if !inst.writeStarted && hasMonotonicReading(now) == hasMonotonicReading(inst.round.roundDeadline) && !now.Before(inst.round.roundDeadline) {
 		return bodyEndReason{err: errBodyRoundDeadline}
 	}
 	return bodyEndReason{}
@@ -231,15 +230,15 @@ func (r *BodyRound) tryLockWriteOnce(inst *bodyAttempt, transport *peer) (bool, 
 			transport.writeMu.Unlock()
 		}
 	}()
-	if reason, stops := r.checkPreWriteLocked(inst); reason.active() {
+	if reason, stops := r.checkPreWriteLocked(inst, locked); reason.active() {
 		return false, reason, stops
 	}
 	writeLocked = false
 	return locked, bodyEndReason{}, [2]func() bool{}
 }
 
-// checkPreWriteLocked rechecks preWriteEndLocked under requester lock and detaches active owners without calling hooks.
-func (r *BodyRound) checkPreWriteLocked(inst *bodyAttempt) (bodyEndReason, [2]func() bool) {
+// checkPreWriteLocked rechecks preWriteEndLocked under requester lock, detaching active owners or marking writeStarted.
+func (r *BodyRound) checkPreWriteLocked(inst *bodyAttempt, locked bool) (bodyEndReason, [2]func() bool) {
 	req := r.service.bodyRequester
 	req.mu.Lock()
 	defer req.mu.Unlock()
@@ -247,6 +246,7 @@ func (r *BodyRound) checkPreWriteLocked(inst *bodyAttempt) (bodyEndReason, [2]fu
 	if reason.active() && !inst.retired {
 		return reason, req.retireAttemptLocked(inst, reason, true)
 	}
+	inst.writeStarted = locked && !reason.active()
 	return reason, [2]func() bool{}
 }
 

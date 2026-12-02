@@ -150,20 +150,20 @@ func (e bodyEndReason) resolve() error {
 }
 
 type bodyAttempt struct {
-	round                                BodyRound
-	session                              *bodySession
-	ctx                                  context.Context
-	ctxDone, roundDone                   <-chan struct{}
-	hash                                 [32]byte
-	wireBytes                            uint64
-	discovery                            bool
-	deadline                             time.Time
-	retired, pendingHeld, terminalRetire bool
-	end                                  bodyEndReason
-	stopCtx, stopRound                   func() bool
-	signalStops                          [2]func() bool
-	timer                                *time.Timer
-	ref                                  *atomic.Pointer[bodyAttempt]
+	round                                              BodyRound
+	session                                            *bodySession
+	ctx                                                context.Context
+	ctxDone, roundDone                                 <-chan struct{}
+	hash                                               [32]byte
+	wireBytes                                          uint64
+	discovery                                          bool
+	deadline                                           time.Time
+	retired, pendingHeld, writeStarted, terminalRetire bool
+	end                                                bodyEndReason
+	stopCtx, stopRound                                 func() bool
+	signalStops                                        [2]func() bool
+	timer                                              *time.Timer
+	ref                                                *atomic.Pointer[bodyAttempt]
 }
 
 // BodyRound tracks bounded historical block assignments and locator discoveries across one round
