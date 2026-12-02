@@ -149,7 +149,11 @@ func TestTreeImageRetryChunkEnvelopeLaw(t *testing.T) {
 		{"retry overflow max", 1, tircRetryOld(math.MaxUint64), func() TreeAuthorityV1 { return nextRetry }, false},
 		{"retry old nil intent", 1, func() TreeAuthorityV1 { a := oldRetry; a.SourceIntent = nil; return a }(), func() TreeAuthorityV1 { return nextRetry }, false},
 		{"retry old wrong phase", 1, oldChunk, func() TreeAuthorityV1 { return nextRetry }, false},
-		{"retry old stable lifecycle", 1, func() TreeAuthorityV1 { a := oldRetry; a.Authority.Lifecycle = StorageLifecycleStableV1; return a }(), func() TreeAuthorityV1 { return nextRetry }, false},
+		{"retry old stable lifecycle", 1, func() TreeAuthorityV1 {
+			a := oldRetry
+			a.Authority.Lifecycle, a.Authority.PendingTargetProfile, a.SourceIntent = StorageLifecycleStableV1, nil, nil
+			return a
+		}(), func() TreeAuthorityV1 { return nextRetry }, false},
 		{"retry changed intent payload", 1, oldRetry, func() TreeAuthorityV1 {
 			a := nextRetry
 			a.SourceIntent = &TreeSourceIntentV1{Kind: TreeSourceIntentImageV1, Payload: []byte("other")}
@@ -186,18 +190,26 @@ func TestTreeImageRetryChunkEnvelopeLaw(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			oldRaw := tircEncode(t, tc.old)
 			raw := tircEncode(t, tc.next())
-			if got := treeImageAdmitPresentRawV1(tc.tag, tc.old, raw); got != tc.want {
-				t.Fatalf("admit = %v, want %v", got, tc.want)
+			_, _, _, got, oldErr := treeImageAdmitPresentRawPairV1(tc.tag, oldRaw, raw)
+			if oldErr != nil || got != tc.want {
+				t.Fatalf("admit = (%v, %v), want (%v, nil)", got, oldErr, tc.want)
 			}
 		})
+	}
+	if _, _, _, got, oldErr := treeImageAdmitPresentRawPairV1(1, []byte{0}, tircEncode(t, nextRetry)); got || oldErr == nil {
+		t.Fatalf("corrupt oldRaw = (%v, %v), want (false, non-nil)", got, oldErr)
+	}
+	if _, _, _, got, oldErr := treeImageAdmitPresentRawPairV1(1, tircEncode(t, oldRetry), []byte{0}); got || oldErr != nil {
+		t.Fatalf("corrupt newRaw = (%v, %v), want (false, nil)", got, oldErr)
 	}
 
 	// Consistent wrapped-generation overflow controls where only NextGenerationID <= MaxUint64-2 rejects.
 	for _, g := range []uint64{math.MaxUint64 - 1, math.MaxUint64} {
 		oldOv := tircRetryOld(g)
 		nextOv := tircRetryNext(oldOv)
-		if treeImageAdmitRetryEnvelopeV1(oldOv, nextOv, oldOv.SourceIntent.Payload) {
+		if treeImageAdmitRetryEnvelopeV1(oldOv, oldOv.SourceIntent.Payload, nextOv, oldOv.SourceIntent.Payload) {
 			t.Fatalf("wrapped overflow gen %d admitted", g)
 		}
 	}

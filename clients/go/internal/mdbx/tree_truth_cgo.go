@@ -1095,6 +1095,18 @@ func imageOldPresenceV1(old *C.MDBX_txn, dbis [9]C.MDBX_dbi, dbi DBI, key []byte
 	return image.present, uint64(image.length), nil
 }
 
+// imageOldAuthorityRawV1 borrows ORIGINAL OLD meta key 0x02 bytes without copying, or verifies exact emptiness if absent.
+func imageOldAuthorityRawV1(old *C.MDBX_txn, dbis [9]C.MDBX_dbi, cfg ConfigV1, id [32]byte) ([]byte, bool, error) {
+	view, err := treeReadPointV1(old, dbis[0], []byte{2})
+	if err != nil {
+		return nil, false, err
+	}
+	if !view.present {
+		return nil, false, treeEmptyCensus(old, dbis, cfg, id, operationUpdate)
+	}
+	return view.value, true, nil
+}
+
 // writeLiteralV1 writes one absent-prior literal row and fuses final equality on write_txn.
 func (t *treeSectionV1) writeLiteralV1(dbi DBI, key, literal []byte) error {
 	target := treeTargetV1{dbi: dbi, key: key, after: treeImageV1{present: true, value: literal}}

@@ -30,45 +30,63 @@ func admitImageDescriptorRawV1(tag uint8, raw []byte) (bool, bool) {
 	return tag == 1 && treeImageAdmitEnvelopeV1(next), true
 }
 
-// treeImageAdmitPresentRawV1 validates raw without heap allocation against old for Tag 1 retry or Tag 2 chunk.
-func treeImageAdmitPresentRawV1(tag uint8, old TreeAuthorityV1, raw []byte) bool {
-	if tag != 1 && tag != 2 {
-		return false
-	}
-	var control authorityDecodeControl
-	control.ordinary.Cursor, control.ordinary.CapturedSelectedSide = &control.cursor, &control.selected
-	control.ordinary.CarriedCleanup, control.ordinary.RecordedFailure = &control.cleanup, &control.failure
-	control.failure.FailedBlockHash = &control.hash
-	var inspection authorityInspection
-	next, err := decodeTreeAuthorityV1(raw, &control, &inspection)
+// treeImageAdmitPresentRawPairV1 validates borrowed OLD and NEW Authority bytes without heap allocation
+// and derives target mode and generation roles for Tag 1 retry or Tag 2 chunk.
+func treeImageAdmitPresentRawPairV1(tag uint8, oldRaw, newRaw []byte) (uint8, uint64, uint64, bool, error) {
+	var oldCtrl, newCtrl authorityDecodeControl
+	oldCtrl.ordinary.Cursor, oldCtrl.ordinary.CapturedSelectedSide = &oldCtrl.cursor, &oldCtrl.selected
+	oldCtrl.ordinary.CarriedCleanup, oldCtrl.ordinary.RecordedFailure = &oldCtrl.cleanup, &oldCtrl.failure
+	oldCtrl.failure.FailedBlockHash = &oldCtrl.hash
+	var oldInsp, newInsp authorityInspection
+	old, err := decodeTreeAuthorityV1(oldRaw, &oldCtrl, &oldInsp)
 	if err != nil {
-		return false
+		return 0, 0, 0, false, err
 	}
-	r := authorityReader{b: raw, ok: true, tree: true}
-	_, _, carrier := decodeTreeEnvelope(&r)
+	if tag != 1 && tag != 2 {
+		return 0, 0, 0, false, nil
+	}
+	newCtrl.ordinary.Cursor, newCtrl.ordinary.CapturedSelectedSide = &newCtrl.cursor, &newCtrl.selected
+	newCtrl.ordinary.CarriedCleanup, newCtrl.ordinary.RecordedFailure = &newCtrl.cleanup, &newCtrl.failure
+	newCtrl.failure.FailedBlockHash = &newCtrl.hash
+	next, err := decodeTreeAuthorityV1(newRaw, &newCtrl, &newInsp)
+	if err != nil {
+		return 0, 0, 0, false, nil
+	}
+	return admitPresentDecodedV1(tag, old, oldRaw, next, newRaw)
+}
+
+// admitPresentDecodedV1 checks borrowed carriers and transition rules for Tag 1 retry or Tag 2 chunk.
+func admitPresentDecodedV1(tag uint8, old TreeAuthorityV1, oldRaw []byte, next TreeAuthorityV1, newRaw []byte) (uint8, uint64, uint64, bool, error) {
+	ro, rn := authorityReader{b: oldRaw, ok: true, tree: true}, authorityReader{b: newRaw, ok: true, tree: true}
+	_, _, oldCarrier := decodeTreeEnvelope(&ro)
+	_, _, nextCarrier := decodeTreeEnvelope(&rn)
 	if tag == 1 {
-		return r.ok && treeImageAdmitRetryEnvelopeV1(old, next, carrier)
+		g := old.Authority.NextGenerationID
+		return treeImageModeRetry, g, g + 1, ro.ok && rn.ok && treeImageAdmitRetryEnvelopeV1(old, oldCarrier, next, nextCarrier), nil
 	}
-	return r.ok && treeImageAdmitChunkEnvelopeV1(old, next, carrier)
+	if !all(ro.ok, rn.ok, treeImageAdmitChunkEnvelopeV1(old, oldCarrier, next, nextCarrier)) {
+		return 0, 0, 0, false, nil
+	}
+	return treeImageModeChunk, old.Authority.Replay.TargetGenerationID, old.TargetLagGenerationID, true, nil
 }
 
 // treeImageAdmitRetryEnvelopeV1 checks Tag 1 retry transition from NONE/RECOVERY_REQUIRED with SourceIntent
 // to REPLAY/RECOVERY_REQUIRED/IMAGE/PARTIAL allocating target generations G, G+1, and next G+2.
-func treeImageAdmitRetryEnvelopeV1(old, next TreeAuthorityV1, nextCarrier []byte) bool {
+func treeImageAdmitRetryEnvelopeV1(old TreeAuthorityV1, oldCarrier []byte, next TreeAuthorityV1, nextCarrier []byte) bool {
 	oa, na := old.Authority, next.Authority
-	if !all(oa.Phase == StoragePhaseNoneV1, oa.Lifecycle == StorageLifecycleRecoveryRequiredV1, old.SourceIntent != nil, oa.PendingTargetProfile != nil, oa.NextGenerationID <= math.MaxUint64-2) {
+	if !all(oa.Phase == StoragePhaseNoneV1, oa.Lifecycle == StorageLifecycleRecoveryRequiredV1, oldCarrier != nil, oa.PendingTargetProfile != nil, oa.NextGenerationID <= math.MaxUint64-2) {
 		return false
 	}
 	if !all(na.Phase == StoragePhaseReplayV1, na.Lifecycle == StorageLifecycleRecoveryRequiredV1, na.Replay != nil, na.PendingTargetProfile == nil) {
 		return false
 	}
 	g := oa.NextGenerationID
-	return all(next.SourceKind == TreeSourceImageV1, next.Progress.Kind == TreeProgressPartialV1, na.Replay.TargetProfile == *oa.PendingTargetProfile, na.Replay.TargetGenerationID == g, next.TargetLagGenerationID == g+1, na.NextGenerationID == g+2, treeImageCommonPreservedV1(old, next, nextCarrier))
+	return all(next.SourceKind == TreeSourceImageV1, next.Progress.Kind == TreeProgressPartialV1, na.Replay.TargetProfile == *oa.PendingTargetProfile, na.Replay.TargetGenerationID == g, next.TargetLagGenerationID == g+1, na.NextGenerationID == g+2, treeImageCommonPreservedV1(old, oldCarrier, next, nextCarrier))
 }
 
 // treeImageAdmitChunkEnvelopeV1 checks Tag 2 chunk transition from REPLAY/RECOVERY_REQUIRED/IMAGE/PARTIAL
 // preserving all authority fields other than Progress.Payload.
-func treeImageAdmitChunkEnvelopeV1(old, next TreeAuthorityV1, nextCarrier []byte) bool {
+func treeImageAdmitChunkEnvelopeV1(old TreeAuthorityV1, oldCarrier []byte, next TreeAuthorityV1, nextCarrier []byte) bool {
 	oa, na := old.Authority, next.Authority
 	if !all(oa.Phase == StoragePhaseReplayV1, oa.Lifecycle == StorageLifecycleRecoveryRequiredV1, oa.Replay != nil, old.SourceKind == TreeSourceImageV1, old.Progress.Kind == TreeProgressPartialV1) {
 		return false
@@ -76,27 +94,13 @@ func treeImageAdmitChunkEnvelopeV1(old, next TreeAuthorityV1, nextCarrier []byte
 	if !all(na.Phase == StoragePhaseReplayV1, na.Lifecycle == StorageLifecycleRecoveryRequiredV1, na.Replay != nil, next.SourceKind == TreeSourceImageV1, next.Progress.Kind == TreeProgressPartialV1) {
 		return false
 	}
-	return all(
-		*na.Replay == *oa.Replay,
-		next.TargetLagGenerationID == old.TargetLagGenerationID,
-		na.NextGenerationID == oa.NextGenerationID,
-		treeImageCommonPreservedV1(old, next, nextCarrier),
-	)
+	return all(*na.Replay == *oa.Replay, next.TargetLagGenerationID == old.TargetLagGenerationID, na.NextGenerationID == oa.NextGenerationID, treeImageCommonPreservedV1(old, oldCarrier, next, nextCarrier))
 }
 
 // treeImageCommonPreservedV1 verifies active roles, profile, B/U, exclusion, and SourceIntent equality.
-func treeImageCommonPreservedV1(old, next TreeAuthorityV1, nextCarrier []byte) bool {
+func treeImageCommonPreservedV1(old TreeAuthorityV1, oldCarrier []byte, next TreeAuthorityV1, nextCarrier []byte) bool {
 	oa, na := old.Authority, next.Authority
-	if oa.ActiveGenerationID != na.ActiveGenerationID || old.LagGenerationID != next.LagGenerationID {
-		return false
-	}
-	if oa.ActiveProfile != na.ActiveProfile || oa.B != na.B || oa.U != na.U {
-		return false
-	}
-	if !treeImageExclusionSameV1(oa.ExcludedInvalidBranch, na.ExcludedInvalidBranch) {
-		return false
-	}
-	return treeImageIntentSameV1(old.SourceIntent, nextCarrier)
+	return all(oa.ActiveGenerationID == na.ActiveGenerationID, old.LagGenerationID == next.LagGenerationID, oa.ActiveProfile == na.ActiveProfile, oa.B == na.B, oa.U == na.U, treeImageExclusionSameV1(oa.ExcludedInvalidBranch, na.ExcludedInvalidBranch), treeImageIntentSameV1(oldCarrier, nextCarrier))
 }
 
 // treeImageExclusionSameV1 reports whether two optional ExcludedInvalidBranch values are equal.
@@ -104,30 +108,25 @@ func treeImageExclusionSameV1(a, b *InvalidBranchV1) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	return a.FirstInvalidHeight == b.FirstInvalidHeight &&
-		a.FirstInvalidBlockHash == b.FirstInvalidBlockHash &&
-		bytes.Equal(a.ExactConsensusError, b.ExactConsensusError)
+	return a.FirstInvalidHeight == b.FirstInvalidHeight && a.FirstInvalidBlockHash == b.FirstInvalidBlockHash && bytes.Equal(a.ExactConsensusError, b.ExactConsensusError)
 }
 
-// treeImageIntentSameV1 reports whether old SourceIntent matches the borrowed next carrier payload.
-func treeImageIntentSameV1(old *TreeSourceIntentV1, nextCarrier []byte) bool {
-	if old == nil {
+// treeImageIntentSameV1 reports whether borrowed OLD and NEW SourceIntent carriers are equal.
+func treeImageIntentSameV1(oldCarrier, nextCarrier []byte) bool {
+	if oldCarrier == nil {
 		return nextCarrier == nil
 	}
-	return nextCarrier != nil && bytes.Equal(old.Payload, nextCarrier)
+	return nextCarrier != nil && bytes.Equal(oldCarrier, nextCarrier)
 }
 
 // treeImageRetryChunkStreamLaw validates Tag 1 retry or Tag 2 chunk streams without retaining slices.
 type treeImageRetryChunkStreamLaw struct {
-	mode         uint8
-	targetCur    uint64
-	targetLag    uint64
-	limit, count uint64
-	seenCounter  bool
-	havePrev     bool
-	prevRank     uint8
-	prevLen      int
-	prevKey      [46]byte
+	mode, prevRank               uint8
+	targetCur, targetLag         uint64
+	limit, count                 uint64
+	seenCounter, havePrev        bool
+	prevLen                      int
+	prevKey                      [46]byte
 }
 
 // admitRecord enforces RecordLimit, closed Kind 1 union, row rules, and strict lead order.
@@ -270,8 +269,7 @@ type treeImageRangeCursorV1 struct {
 // setAfter advances the cursor strictly past key.
 func (c *treeImageRangeCursorV1) setAfter(key []byte) {
 	n := copy(c.seek[:46], key)
-	c.seek[n] = 0
-	c.slen = n + 1
+	c.seek[n], c.slen = 0, n+1
 }
 
 type treeImageMergeCursorStateV1 struct {
@@ -282,20 +280,18 @@ type treeImageMergeCursorStateV1 struct {
 }
 
 // step advances one merge side past its current key into buf.
-func (s *treeImageMergeCursorStateV1) step(limitKey []byte, next func(uint8, []byte, []byte) ([]byte, bool, error)) error {
+func (s *treeImageMergeCursorStateV1) step(limitKey []byte, next func(uint8, []byte, []byte) ([]byte, bool, error)) (err error) {
 	if s.ok {
 		s.cur.setAfter(s.buf[:s.n])
 	}
-	var err error
 	s.ok, s.n, err = stepMergeCursorV1(&s.cur, limitKey, next, &s.buf)
 	return err
 }
 
 // treeImageRangeMergeV1 coordinates bounded lockstep cursor merges on ranks 1 and 8 for targetCur and targetLag.
 type treeImageRangeMergeV1 struct {
-	cursors [2][2]treeImageRangeCursorV1
-	oldSt   treeImageMergeCursorStateV1
-	newSt   treeImageMergeCursorStateV1
+	cursors      [2][2]treeImageRangeCursorV1
+	oldSt, newSt treeImageMergeCursorStateV1
 }
 
 // newImageRangeMergeV1 initializes cursors for ranks 1 and 8 across targetCur and targetLag.

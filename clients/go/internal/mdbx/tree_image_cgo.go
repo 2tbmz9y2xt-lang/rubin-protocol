@@ -26,10 +26,11 @@ const (
 // before hold entry; a meta key 0x02 read error for update, of its get, of the exact-empty census if absent, or Integrity
 // "invalid tree native representation" caused by the DecodeTreeAuthorityV1 error if present; "invalid Update Batch" when Tag
 // or Authority is outside admitted first-install (Tag 1, absent key 0x02), retry (Tag 1, present key 0x02), or chunk (Tag 2,
-// present key 0x02) envelope rules; the fixed/window reservation refusal or preflight pass primary (Capacity/update/-30417 on
-// RecordLimit excess, "invalid Update Batch" on malformed record or incomplete stream, EngineStateMismatch on target presence
-// synthesis failure, or Replay error joined before Reader-recorded failure and latched yield refusal, omitting failures equal
-// to the Replay return error).
+// present key 0x02) envelope rules; the fixed/window reservation refusal (errOperationReservationCapacity on first install;
+// Capacity/update/-30417 on retry and chunk) or preflight pass primary (Capacity/update/-30417 on RecordLimit excess or
+// retry/chunk reservation refusal, "invalid Update Batch" on malformed record or incomplete stream, EngineStateMismatch on
+// target presence synthesis failure, or Replay error joined before Reader-recorded failure and latched yield refusal, omitting
+// failures equal to the Replay return error).
 //
 // Each pass runs Replay once with a fresh expiring Reader on ORIGINAL OLD and a synchronous yield closure that latches
 // its first refusal, rejects calls after Replay exits with "image yield is not active", and never retains record slices.
@@ -97,6 +98,15 @@ type TreeImageRecordV1 struct {
 // CommitTruthUnknown with that ReadbackCause, otherwise crossing selects CommitTruthOld if both predicates match, else
 // CommitTruthNew, else CommitTruthUnknown. Unwind aborts the active snapshot once and leaves Store OPEN only on clean
 // pre-commit unwind with nil primary; hold releases once on exit and original panic or runtime.Goexit resumes.
+//
+// For present meta key 0x02, both ORIGINAL OLD key 0x02 and publication.Authority are inspected without copying payloads
+// before reservation growth: Tag 1 retry transitions NONE/RECOVERY_REQUIRED (with SourceIntent) to REPLAY/RECOVERY_REQUIRED/
+// IMAGE/PARTIAL allocating NextGenerationID = OLD + 2 (refusing overflow) with one Kind 1 zero target counter pair; Tag 2
+// chunk preserves all envelope fields except Progress.Payload with Kind 1 counter, rank 1 UTXO insert, and rank 8 node
+// insert/replace/delete pairs, checking presence synthesis (EngineStateMismatch KEYEXIST/NOTFOUND), mapping reservation
+// refusals (fixed hold, 2*len(OLD_0x02), per-record, and 131,208-byte range window) to Capacity/update/-30417, verifying
+// untouched rank 1/8 keys via O(1)-RAM lockstep cursor merge (and empty ranks 2/7), and running non-short-circuiting
+// OLD-first crossing readback.
 func (s *Store) UpdateImageV1(account *OperationAccount, planner func(*Reader) (TreeImagePublicationV1, error)) (CommitTruth, UpdateStage, int, error) {
 	return s.treeEntryGateV1(account, planner == nil, "nil UpdateImageV1 callback", func() (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
 		return s.treeImageLockedV1(account, planner)
@@ -138,7 +148,7 @@ func (e *treePublicEntryV1) publicationDispatchV1(lane bool, saved error, public
 		publication.Authority = nil
 		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, saved, false)
 	}
-	oldAuth, present, err := treeAuthorityRead(e.old, s.dbis, s.config, s.databaseID, operationUpdate)
+	oldRaw, present, err := imageOldAuthorityRawV1(e.old, s.dbis, s.config, s.databaseID)
 	if err != nil {
 		publication.Authority = nil
 		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, err, true)
@@ -150,11 +160,7 @@ func (e *treePublicEntryV1) publicationDispatchV1(lane bool, saved error, public
 		}
 		return e.runFirstInstallV1(publication)
 	}
-	if !treeImageAdmitPresentRawV1(publication.Tag, oldAuth, publication.Authority) {
-		publication.Authority = nil
-		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, updateInvalidBatch(), false)
-	}
-	return e.dispatchPresentImageV1(oldAuth, inspectedHash, publication)
+	return e.dispatchPresentImageV1(oldRaw, inspectedHash, publication)
 }
 
 // publicationDescriptorV1 checks Tag 1..4, non-nil Replay, positive RecordLimit, lane ceiling,

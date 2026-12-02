@@ -394,6 +394,7 @@ func TestTreeImageRetryChunkHostileV1(t *testing.T) {
 	retryAuth := tircEncode(t, nextRetry)
 
 	// Zero-alloc pre-funding descriptor/inspection path on valid-syntax Authority failing transition admission.
+	oldRetryRaw := tircEncode(t, oldRetry)
 	badAuth := tircEncode(t, func() TreeAuthorityV1 {
 		a := nextRetry
 		a.SourceIntent = &TreeSourceIntentV1{Kind: TreeSourceIntentImageV1, Payload: []byte("wrong")}
@@ -402,12 +403,34 @@ func TestTreeImageRetryChunkHostileV1(t *testing.T) {
 	badPub := TreeImagePublicationV1{Tag: 1, Authority: badAuth, RecordLimit: 1, Replay: func(*Reader, func(TreeImageRecordV1) error) error { return nil }}
 	allocs := testing.AllocsPerRun(50, func() {
 		_, _, ok := publicationDescriptorV1(true, &badPub)
-		if !ok || treeImageAdmitPresentRawV1(badPub.Tag, oldRetry, badPub.Authority) {
+		_, _, _, admitted, oldErr := treeImageAdmitPresentRawPairV1(badPub.Tag, oldRetryRaw, badPub.Authority)
+		if !ok || oldErr != nil || admitted {
 			t.Fatal("expected pre-funding transition refusal")
 		}
 	})
 	if allocs != 0 {
 		t.Fatalf("pre-funding inspection allocs = %v, want 0", allocs)
+	}
+
+	// Public UpdateImageV1 with a MaxMetadataBytes OLD meta[0x02] must not copy OLD bytes before hold growth.
+	bigOld := tircRetryNext(oldRetry)
+	baseLen := len(tircEncode(t, bigOld))
+	bigOld.Progress.Payload = bytes.Repeat([]byte("a"), len(bigOld.Progress.Payload)+(MaxMetadataBytes-baseLen))
+	bigNext := bigOld
+	bigNext.Progress.Payload = []byte("p2")
+	bigNextRaw := tircEncode(t, bigNext)
+	sBig, _, oBig := tircSeedRetryStore(t, bigOld)
+	var m0, m1 runtime.MemStats
+	runtime.ReadMemStats(&m0)
+	for range 5 {
+		res := tircRunPub(sBig, oBig, 0, 3, retryAuth, 1, nil)
+		tiInvalidBatch(t, res.r.err)
+		res = tircRunPub(sBig, oBig, LaneMaxBytes-100, 2, bigNextRaw, 1, nil)
+		tircAssertEngineErr(t, res.r.err, EngineCapacity, -30417)
+	}
+	runtime.ReadMemStats(&m1)
+	if avg := (m1.TotalAlloc - m0.TotalAlloc) / 10; avg >= 32768 {
+		t.Fatalf("public UpdateImageV1 pre-funding avg alloc = %d B, want < 32768 B (MaxMetadataBytes OLD must not copy)", avg)
 	}
 
 	// Hostile Replay: yield after return, yield after first refusal, and Goexit mid-pass.
