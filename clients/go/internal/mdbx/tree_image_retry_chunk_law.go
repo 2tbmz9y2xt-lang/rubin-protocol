@@ -223,6 +223,9 @@ type treeImageRangeMergeV1 struct {
 
 // newImageRangeMergeV1 initializes cursors for ranks 1 and 8 across targetCur and targetLag.
 func newImageRangeMergeV1(targetCur, targetLag, maxKey uint64) treeImageRangeMergeV1 {
+	if maxKey == 0 {
+		maxKey = math.MaxUint64
+	}
 	m := treeImageRangeMergeV1{maxKey: maxKey}
 	ranks, gens := [2]uint8{1, 8}, [2]uint64{targetCur, targetLag}
 	for r := range 2 {
@@ -274,21 +277,11 @@ func (m *treeImageRangeMergeV1) finishV1(ops treeImageMergeOpsV1) (bool, error) 
 // drainCursorV1 keeps the two keys only during this read-only walk. Mismatches do not stop later reads.
 func (m *treeImageRangeMergeV1) drainCursorV1(c *treeImageRangeCursorV1, limitKey []byte, ops treeImageMergeOpsV1) (bool, error) {
 	dbi := TreeSchemaV1DBIs()[c.rank]
-	next := [2]treeImageMergeNextV1{ops.oldNextKey, ops.nextKey}
 	var keys [2][]byte
 	cmp, allOK := 0, true
 	for {
-		for side, pull := range next {
-			if side == 0 && cmp > 0 || side == 1 && cmp < 0 {
-				continue
-			}
-			previous := keys[side]
-			keys[side] = nil
-			var err error
-			keys[side], err = m.stepKeyV1(c, previous, limitKey, pull, ops.limit-uint64(len(keys[1-side])))
-			if err != nil {
-				return false, err
-			}
+		if err := m.advanceKeysV1(c, limitKey, ops, cmp, &keys); err != nil {
+			return false, err
 		}
 		if keys[0] == nil && keys[1] == nil {
 			return allOK, nil
@@ -306,10 +299,32 @@ func (m *treeImageRangeMergeV1) drainCursorV1(c *treeImageRangeCursorV1, limitKe
 	}
 }
 
+// advanceKeysV1 advances the lower side, or OLD then candidate when the keys match.
+func (m *treeImageRangeMergeV1) advanceKeysV1(c *treeImageRangeCursorV1, limitKey []byte, ops treeImageMergeOpsV1, cmp int, keys *[2][]byte) error {
+	first, last := 0, 1
+	if cmp < 0 {
+		last = 0
+	}
+	if cmp > 0 {
+		first = 1
+	}
+	next := [2]treeImageMergeNextV1{ops.oldNextKey, ops.nextKey}
+	for side := first; side <= last; side++ {
+		previous := keys[side]
+		keys[side] = nil
+		var err error
+		keys[side], err = m.stepKeyV1(c, previous, limitKey, next[side], ops.limit-uint64(len(keys[1-side])))
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // seekAfterV1 copies a strict successor while key is still live. The embedded scratch covers short seeks.
 func (m *treeImageRangeMergeV1) seekAfterV1(key []byte, prefixLen int, free uint64) ([]byte, error) {
 	n := len(key) + 1
-	if m.maxKey != 0 && uint64(len(key)) >= m.maxKey {
+	if uint64(len(key)) >= m.maxKey {
 		n = len(key)
 		for n > prefixLen && key[n-1] == 0xff {
 			n--
@@ -336,18 +351,22 @@ func (m *treeImageRangeMergeV1) seekAfterV1(key []byte, prefixLen int, free uint
 	return seek, nil
 }
 
-// stepKeyV1 reuses the departed key's credit after forming the seek, while the other key remains held.
+// keySeekV1 reuses the departed key's credit after forming the seek, while the other key remains held.
+func (m *treeImageRangeMergeV1) keySeekV1(c *treeImageRangeCursorV1, key []byte, limit uint64) ([]byte, uint64, error) {
+	if key == nil {
+		return c.seek[:c.slen], limit, nil
+	}
+	seek, err := m.seekAfterV1(key, len(c.prefix), limit-uint64(len(key)))
+	if len(seek) > len(m.seek) {
+		limit -= uint64(len(seek))
+	}
+	return seek, limit, err
+}
+
 func (m *treeImageRangeMergeV1) stepKeyV1(c *treeImageRangeCursorV1, key, limitKey []byte, next treeImageMergeNextV1, limit uint64) ([]byte, error) {
-	seek := c.seek[:c.slen]
-	if key != nil {
-		var err error
-		seek, err = m.seekAfterV1(key, len(c.prefix), limit-uint64(len(key)))
-		if err != nil || seek == nil {
-			return nil, err
-		}
-		if len(seek) > len(m.seek) {
-			limit -= uint64(len(seek))
-		}
+	seek, limit, err := m.keySeekV1(c, key, limit)
+	if err != nil || seek == nil {
+		return nil, err
 	}
 	k, ok, err := next(c.rank, c.prefix[:], seek, limit)
 	if err != nil || !ok {

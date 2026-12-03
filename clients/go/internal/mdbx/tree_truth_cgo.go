@@ -1108,7 +1108,7 @@ func (e *treePublicEntryV1) imageOldAuthorityRawV1() ([]byte, bool, error) {
 	if !validRawValueLength(length, 67, maxLength) {
 		return nil, true, treeIntegrity(operationUpdate, errSchema)
 	}
-	if err := e.hold.grow(length); err != nil {
+	if err = e.hold.grow(length); err != nil {
 		return nil, false, mapImageCapacityErrV1(err)
 	}
 	view, err := treeBorrowV1(image)
@@ -1157,7 +1157,7 @@ func treeNextKeyInPrefixV1(txn *C.MDBX_txn, dbi C.MDBX_dbi, prefix, seek []byte,
 	if err != nil || !ok {
 		return nil, false, err
 	}
-	if err := budget.coverV1(uint64(image.length), limit); err != nil {
+	if err = budget.coverV1(uint64(image.length), limit); err != nil {
 		return nil, false, err
 	}
 	borrowed, _ := treeBorrowV1(image)

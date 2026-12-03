@@ -58,8 +58,11 @@ func TestTreeImageRetryAndChunkCommitV1(t *testing.T) {
 	}
 	mustEnvironment(t, s.View(func(r *Reader) error {
 		for _, row := range []struct{ key, value []byte }{
-			{[]byte{2}, retryAuth}, {tircCounterKey(5), zero16}, {tircCounterKey(6), zero16},
-			{activeRows[0].Key, activeRows[0].Literal}, {activeRows[1].Key, activeRows[1].Literal},
+			{[]byte{2}, retryAuth},
+			{tircCounterKey(5), zero16},
+			{tircCounterKey(6), zero16},
+			{activeRows[0].Key, activeRows[0].Literal},
+			{activeRows[1].Key, activeRows[1].Literal},
 		} {
 			got, present, err := r.Get(meta, row.key)
 			if err != nil || !present || !bytes.Equal(got, row.value) {

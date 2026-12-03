@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -988,7 +989,7 @@ func TestTreeImageRetryChunkFixtureSectionStagesV1(t *testing.T) {
 			t.Fatalf("abort terminal = %T %v, want Replay and abort errors", out.r.err, out.r.err)
 		}
 		parts := joined.Unwrap()
-		if len(parts) != 2 || parts[0] != replayErr {
+		if len(parts) != 2 || slices.Index(parts, replayErr) != 0 {
 			t.Fatalf("abort terminal causes = %v, want Replay cause first and abort cause second", parts)
 		}
 		abort := requireEnvironmentError(t, parts[1], EngineLocalInvariant, operationAbort, -30416, expectedNativeDiagnostic(-30416))
