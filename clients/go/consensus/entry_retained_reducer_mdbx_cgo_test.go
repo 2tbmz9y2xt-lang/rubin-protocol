@@ -468,6 +468,17 @@ func erReject(t *testing.T, prefix []entryTestRow, row entryTestRow, want byte, 
 func erDomain(t *testing.T) {
 	rows := erObsolete(t, "expanded")
 	rolling, blocks, undo := erRolling(t), erOwed(t, true), erOwed(t, false)
+	keyFields := []struct {
+		name    string
+		offset  int
+		sources []uint8
+	}{
+		{"key tag", 0, []uint8{1, 2, 3, 4, 19, 24}},
+		{"key hash", 0, []uint8{7, 8, 11, 12, 14, 20, 21}},
+		{"key generation", 8, []uint8{1, 2, 3, 4, 19, 24}},
+		{"key generation", 7, []uint8{13, 15, 16, 17, 18, 23}},
+		{"key height", 15, []uint8{13, 15, 17}},
+	}
 	for s := uint8(1); s <= 24; s++ {
 		stream := rows
 		switch s {
@@ -480,6 +491,18 @@ func erDomain(t *testing.T) {
 		}
 		i := erIndex(stream, s)
 		logicalMDBXAssert(t, i >= 0, "missing source %d", s)
+		prefix, valid := stream[:i], stream[i]
+		r := newEntryRetainedReducerV1(LimitsV1{})
+		erFeed(t, &r, stream[:i+1])
+		r.releaseV1()
+		reject := func(name string, edit func(*entryTestRow)) {
+			t.Run(fmt.Sprintf("%d/%s", s, name), func(t *testing.T) {
+				event := valid
+				event.Key = bytes.Clone(event.Key)
+				edit(&event)
+				erReject(t, prefix, event, 'a', 0, valid)
+			})
+		}
 		for _, change := range []struct {
 			name string
 			edit func(*entryTestRow)
@@ -490,54 +513,75 @@ func erDomain(t *testing.T) {
 			{"node", func(e *entryTestRow) { e.Node.Kind = 3 }},
 			{"count", func(e *entryTestRow) { e.Count++ }},
 			{"index count", func(e *entryTestRow) { e.IndexCount++ }},
-			{"presence", func(e *entryTestRow) { e.Present = false; e.Length = 1 }},
 		} {
 			if s == 6 && change.name == "count" || (s == 2 || s == 4) && change.name == "index count" {
 				continue
 			}
-			t.Run(fmt.Sprintf("%d/%s", s, change.name), func(t *testing.T) {
-				event := stream[i]
-				event.Key = bytes.Clone(event.Key)
-				change.edit(&event)
-				erReject(t, stream[:i], event, 'a', 0)
-			})
+			reject(change.name, change.edit)
 		}
-		event := stream[i]
-		if event.Artifact != 8 {
-			event.Key = []byte{0xff}
-			t.Run(fmt.Sprintf("%d/key", s), func(t *testing.T) { erReject(t, stream[:i], event, 'a', 0) })
-		}
-		if s <= 4 || s == 6 || (s >= 7 && s <= 8) || (s >= 11 && s <= 15) || s == 17 || s == 20 {
-			event = stream[i]
-			event.Key = bytes.Clone(event.Key)
-			event.Length = 1
-			t.Run(fmt.Sprintf("%d/length", s), func(t *testing.T) { erReject(t, stream[:i], event, 'a', 0) })
+		for _, field := range keyFields {
+			if slices.Contains(field.sources, s) {
+				reject(field.name, func(e *entryTestRow) { e.Key[field.offset]++ })
+			}
 		}
 		switch s {
-		case 1:
-			for _, tc := range []struct {
-				name   string
-				offset int
-			}{{"counter key tag", 0}, {"counter key generation", 8}} {
-				t.Run(tc.name, func(t *testing.T) {
-					counter := stream[i]
-					counter.Key = bytes.Clone(counter.Key)
-					counter.Key[tc.offset]++
-					erReject(t, stream[:i], counter, 'a', 0)
-				})
-			}
+		case 1, 2, 3, 4, 13, 15, 17, 19, 24:
+			reject("key", func(e *entryTestRow) { e.Key = append(e.Key, 0) })
+		case 7, 8, 11, 12, 14, 16, 18, 20, 21, 23:
+			reject("key", func(e *entryTestRow) { e.Key = e.Key[:1] })
+		}
+		switch s {
+		case 1, 2, 3, 4, 6, 16, 18, 19, 23, 24:
+			erZeroRowIdentity(t, prefix, valid)
+		}
+		switch s {
+		case 1, 2, 3, 4, 7, 8, 11, 12, 13, 14, 15, 17, 20:
+			reject("presence", func(e *entryTestRow) { e.Present = false })
+		case 6:
+			reject("presence", func(e *entryTestRow) { e.Present = true })
+			reject("key", func(e *entryTestRow) { e.Key = []byte{} })
+			reject("length", func(e *entryTestRow) { e.Length = 1 })
+		case 19, 21, 24:
+			t.Run(fmt.Sprintf("%d/absent value length", s), func(t *testing.T) {
+				absent := valid.absent()
+				r := newEntryRetainedReducerV1(LimitsV1{})
+				erFeed(t, &r, prefix)
+				erFeed(t, &r, []entryTestRow{absent})
+				r.releaseV1()
+
+				event := absent
+				event.Key = bytes.Clone(event.Key)
+				event.Length = 1
+				erReject(t, prefix, event, 'a', 0, absent)
+			})
+		}
+		switch s {
+		case 1, 3:
+			reject("length", func(e *entryTestRow) { e.Length = 15 })
+			reject("length above", func(e *entryTestRow) { e.Length = 17 })
+		case 2, 4:
+			reject("length", func(e *entryTestRow) { e.Length = 132 })
+			reject("length above", func(e *entryTestRow) { e.Length = 329 })
 		case 7, 8, 12, 14:
-			t.Run(fmt.Sprintf("%d/body limit", s), func(t *testing.T) { erBodyBound(t, stream[:i], stream[i]) })
-		case 11:
-			event = stream[i]
-			event.Key = bytes.Clone(event.Key)
-			event.Generation = 0
-			t.Run("capture generation zero", func(t *testing.T) { erReject(t, stream[:i], event, 'a', 0) })
+			reject("length", func(e *entryTestRow) { e.Length = 147 })
+			t.Run(fmt.Sprintf("%d/body limit", s), func(t *testing.T) { erBodyBound(t, prefix, valid) })
+			if s == 7 {
+				reject("height overflow", func(e *entryTestRow) { e.Height = uint64(math.MaxUint32) + 1 })
+			}
+		case 11, 20:
+			reject("length", func(e *entryTestRow) { e.Length = 147 })
+			reject("length above", func(e *entryTestRow) { e.Length = 149 })
+			if s == 11 {
+				reject("capture generation zero", func(e *entryTestRow) { e.Generation = 0 })
+			}
+		case 13, 15, 17:
+			reject("length", func(e *entryTestRow) { e.Length = 103 })
+			reject("length above", func(e *entryTestRow) { e.Length = 105 })
 		case 23:
 			branch := stream[i+1]
 			branch.Key = bytes.Clone(branch.Key)
 			branch.Present = false
-			t.Run("absent node", func(t *testing.T) { erReject(t, stream[:i+1], branch, 'a', 0) })
+			t.Run("absent node", func(t *testing.T) { erReject(t, stream[:i+1], branch, 'a', 0, stream[i+1]) })
 			t.Run("node identity mismatch", func(t *testing.T) {
 				r := newEntryRetainedReducerV1(LimitsV1{})
 				erFeed(t, &r, stream[:i+2])
@@ -552,10 +596,27 @@ func erDomain(t *testing.T) {
 	}
 	t.Run("zero-length raw rows", erZeroLengthRawRows)
 	for _, s := range []uint8{0, 25, 26, 27, 28, 29} {
-		row := erRow(1, 1, 0, [32]byte{}, 16)
+		row := rows[0]
+		row.Key = bytes.Clone(row.Key)
 		row.Source = s
-		erReject(t, nil, row, 'a', 0)
+		erReject(t, nil, row, 'a', 0, rows[0])
 	}
+}
+
+func erZeroRowIdentity(t *testing.T, prefix []entryTestRow, row entryTestRow) {
+	t.Helper()
+	t.Run(fmt.Sprintf("%d/nonzero height", row.Source), func(t *testing.T) {
+		event := row
+		event.Key = bytes.Clone(row.Key)
+		event.Height = 1
+		erReject(t, prefix, event, 'a', 0, row)
+	})
+	t.Run(fmt.Sprintf("%d/nonzero hash", row.Source), func(t *testing.T) {
+		event := row
+		event.Key = bytes.Clone(row.Key)
+		event.Hash[0] = 1
+		erReject(t, prefix, event, 'a', 0, row)
+	})
 }
 
 func erZeroLengthRawRows(t *testing.T) {
@@ -569,6 +630,23 @@ func erZeroLengthRawRows(t *testing.T) {
 			absent := rows[i].absent()
 			absent.Key = bytes.Clone(absent.Key)
 			erReject(t, rows[:i], absent, 'a', 0, rows[i])
+			if s == 17 {
+				erZeroRowIdentity(t, rows[:i], rows[i])
+				event := rows[i]
+				event.Key = bytes.Clone(event.Key)
+				event.Key[7]++
+				t.Run("invalid key generation", func(t *testing.T) { erReject(t, rows[:i], event, 'a', 0, rows[i]) })
+			} else {
+				valid := rows[i]
+				valid.Key = append(bytes.Clone(valid.Key), make([]byte, 32742-len(valid.Key))...)
+				r := newEntryRetainedReducerV1(LimitsV1{})
+				erFeed(t, &r, rows[:i])
+				erFeed(t, &r, []entryTestRow{valid})
+				r.releaseV1()
+				event := valid
+				event.Key = append(bytes.Clone(valid.Key), 0)
+				t.Run("key above limit", func(t *testing.T) { erReject(t, rows[:i], event, 'a', 0, valid) })
+			}
 		})
 	}
 	t.Run("16", func(t *testing.T) {
@@ -586,16 +664,20 @@ func erZeroLengthRawRows(t *testing.T) {
 
 func erBodyBound(t *testing.T, prefix []entryTestRow, row entryTestRow) {
 	t.Helper()
-	r := newEntryRetainedReducerV1(LimitsV1{})
-	erFeed(t, &r, prefix)
-	row.Length = 68000157
-	before := r.values.KPair
-	reads, err := erStep(&r, row)
-	logicalMDBXAssert(t, err == nil && reads == 0, "body at the size limit: %v / %d", err, reads)
-	logicalMDBXAssert(t, r.values.KPair-before == 68000157, "body charge at the size limit: %d", r.values.KPair-before)
-	row.Key = bytes.Clone(row.Key)
-	row.Length++
-	erReject(t, prefix, row, 'a', 0)
+	for _, length := range []uint64{148, 68000157} {
+		r := newEntryRetainedReducerV1(LimitsV1{})
+		erFeed(t, &r, prefix)
+		row.Length = length
+		before := r.values.KPair
+		reads, err := erStep(&r, row)
+		logicalMDBXAssert(t, err == nil && reads == 0, "body at size %d: %v / %d", length, err, reads)
+		logicalMDBXAssert(t, r.values.KPair-before == length, "body charge at size %d: %d", length, r.values.KPair-before)
+		r.releaseV1()
+	}
+	event := row
+	event.Key = bytes.Clone(row.Key)
+	event.Length++
+	erReject(t, prefix, event, 'a', 0, row)
 }
 
 func erBindings(t *testing.T) {
