@@ -826,26 +826,29 @@ func (p *peer) writePostHandshakeChunk(chunk []byte, progress *frameWriteProgres
 			return err
 		}
 		n, err := p.conn.Write(chunk)
-		if n < 0 || n > len(chunk) {
-			progress.bytes = math.MaxUint64
-			if n < 0 && err != nil {
-				return err
-			}
-			return io.ErrShortWrite
-		}
-		if n > 0 {
-			progress.bytes += uint64(n)
-			progress.last = time.Now()
-			chunk = chunk[n:]
-		}
-		if err != nil {
+		if err := progress.recordWrite(n, len(chunk), err); err != nil {
 			return err
 		}
-		if n == 0 {
-			return io.ErrShortWrite
-		}
+		chunk = chunk[n:]
 	}
 	return nil
+}
+
+func (progress *frameWriteProgress) recordWrite(n, size int, err error) error {
+	if n < 0 || n > size {
+		progress.bytes = math.MaxUint64
+		if n < 0 && err != nil {
+			return err
+		}
+		return io.ErrShortWrite
+	}
+	if n > 0 {
+		progress.bytes += uint64(n)
+		progress.last = time.Now()
+	} else if err == nil {
+		return io.ErrShortWrite
+	}
+	return err
 }
 
 func shouldIgnoreReadError(err error) bool {
