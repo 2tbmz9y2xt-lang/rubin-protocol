@@ -3083,7 +3083,12 @@ func eicProjectedReadAt(t *testing.T) {
 
 // eicProjectionResult checks Invalid versus Unverifiable; see entryWalkV1.indexV1.
 func eicProjectionResult(t *testing.T) {
-	eicCanonicalProjection(t)
+	for _, name := range []string{
+		"canonical-healthy", "canonical-absent", "canonical-malformed", "canonical-wrong-header-hash",
+		"canonical-parent-conflict", "canonical-and-obsolete-wrong-parent", "canonical-header-io", "candidate-after-invalid",
+	} {
+		t.Run(name, func(t *testing.T) { eicCanonicalProjectionCase(t, name) })
+	}
 	eicCapturedProjection(t)
 	t.Run("canonical-absent-with-captured-literal", eicCanonicalWithLiteral)
 	for _, reverse := range []string{"missing-reverse", "short-reverse", "wrong-reverse"} {
@@ -3172,15 +3177,6 @@ func eicProjectionResult(t *testing.T) {
 	}
 }
 
-func eicCanonicalProjection(t *testing.T) {
-	for _, name := range []string{
-		"canonical-healthy", "canonical-absent", "canonical-malformed", "canonical-wrong-header-hash",
-		"canonical-parent-conflict", "canonical-and-obsolete-wrong-parent", "canonical-header-io", "candidate-after-invalid",
-	} {
-		t.Run(name, func(t *testing.T) { eicCanonicalProjectionCase(t, name) })
-	}
-}
-
 func eicCanonicalProjectionCase(t *testing.T, name string) {
 	t.Helper()
 	f, pair, x := eicHeaderOld(t, 3, 1, 5)
@@ -3208,10 +3204,7 @@ func eicCanonicalProjectionCase(t *testing.T, name string) {
 		}
 		a := eicHeaderRun(t, f, pair, 0, 0, nil, visit)
 		trace.completed(t, a, []byte{17, 18, 24})
-		eicProjectionCommit(t, f, a)
-		if got := a.probe.OldGets[7]; got != 3 {
-			t.Fatalf("rank-7 OLD point requests = %d, want 3", got)
-		}
+		eicProjectionCommit(t, f, a, 3)
 	case "canonical-header-io":
 		a := eicHeaderRun(t, f, pair, 28, 3, x[:], nil)
 		eicHeaderPoint(t, a.failure, x, a.visitErr, a.result.err, operationGet, true)
@@ -3271,10 +3264,14 @@ func eicProjectionRequired(t *testing.T, f *eisFixture, pair TreePairV1, x [32]b
 
 func eicCapturedProjection(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		count      int
-		projection uint8
-	}{{"captured-parent", 1, 1}, {"captured-stored-parent", 2, 1}, {"captured-stored-parent-match", 2, 3}} {
+		name         string
+		count        int
+		projection   uint8
+		oldOwnerGets uint64
+	}{
+		{"captured-parent", 1, 1, 6}, {"captured-stored-parent", 2, 1, 6},
+		{"captured-stored-parent-match", 2, 3, 21},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := eisNew(t, 3, 1, []CleanupSpanV1{{Kind: 1, GenerationID: 5}})
 			pair := eisCapture(t, f, 1, tc.count, false, false)
@@ -3287,7 +3284,7 @@ func eicCapturedProjection(t *testing.T) {
 			trace := eicProjectionTrace{hash: x, forward: eisChain(x, parent, 9), projection: tc.projection}
 			a := eicHeaderRun(t, f, pair, 0, 0, nil, func(row EntryInventoryRowV1) error { return trace.visit(t, row) })
 			trace.completed(t, a, []byte{11, 12, 13, 17, 18, 24})
-			eicProjectionCommit(t, f, a)
+			eicProjectionCommit(t, f, a, tc.oldOwnerGets)
 		})
 	}
 }
@@ -3367,13 +3364,16 @@ func (p *eicProjectionTrace) completed(t *testing.T, a eicHeaderAttempt, sources
 	}
 }
 
-func eicProjectionCommit(t *testing.T, f *eisFixture, a eicHeaderAttempt) {
+func eicProjectionCommit(t *testing.T, f *eisFixture, a eicHeaderAttempt, oldOwnerGets uint64) {
 	t.Helper()
 	a.result.tuple(t, 2, 3, -1)
 	mustEnvironment(t, a.result.err)
 	s := a.token.scope
 	if a.probe.Commits != 1 || !s.completed || !s.retired || s.stream != nil || s.access.active || s.access.reader != nil || reservationLive(f.o) != 0 {
 		t.Fatalf("completed projection did not commit or retire: commits%d hold%d", a.probe.Commits, reservationLive(f.o))
+	}
+	if got := a.probe.OldGets[7]; got != oldOwnerGets {
+		t.Fatalf("rank-7 OLD point requests = %d, want %d", got, oldOwnerGets)
 	}
 }
 
