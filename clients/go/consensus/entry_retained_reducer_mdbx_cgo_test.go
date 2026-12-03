@@ -1279,11 +1279,84 @@ func erSameSource(a, b mdbx.EntryInventoryFailureV1) bool {
 
 func TestEntryRetainedFailureClassifierV1(t *testing.T) {
 	t.Run("native requests", erNativeMatrix)
+	t.Run("state seeks", erNativeStateSeeks)
 	t.Run("node seeks", erNativeNodeSeeks)
 	t.Run("undo seeks", erNativeUndoSeeks)
 	t.Run("undo entry reads", erNativeUndoEntryReads)
 	t.Run("required header", erNativeRequired)
 	t.Run("reservation", erReservation)
+}
+
+func erNativeStateSeeks(t *testing.T) {
+	base := erNative(16, 3, 0, 2, 1)
+	primitive := fmt.Errorf("seek: %w", syscall.EIO)
+	base.SourceError = primitive
+	raw := fmt.Errorf("visit: %w", primitive)
+	key := erKey(5, 0, 44)
+	last := bytes.Repeat([]byte{0xff}, 44)
+	copy(last, base.Prefix)
+	short := append(bytes.Clone(base.Prefix), 0x6a)
+	for _, tc := range []struct {
+		name  string
+		key   []byte
+		class byte
+	}{
+		{"initial prefix", base.Prefix, 'b'},
+		{"canonical successor", append(bytes.Clone(key), 0), 'b'},
+		{"successor of last outpoint", append(last, 0), 'b'},
+		{"short carry", short, 'a'},
+		{"bare key", key, 'a'},
+		{"nonzero successor suffix", append(bytes.Clone(key), 1), 'a'},
+		{"wrong successor generation", append(erKey(6, 0, 44), 0), 'a'},
+		{"terminal carry", erKey(6, 0, 8), 'a'},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			side := base
+			side.Key = bytes.Clone(tc.key)
+			var r entryRetainedReducerV1
+			erNativeWant(t, &r, &side, raw, tc.class, primitive)
+		})
+	}
+	t.Run("wrong declared prefix", func(t *testing.T) {
+		side := base
+		side.Prefix = erKey(6, 0, 8)
+		var r entryRetainedReducerV1
+		erNativeWant(t, &r, &side, raw, 'a', nil)
+	})
+	t.Run("raw index and reverse seeks", func(t *testing.T) {
+		for _, owner := range []struct{ source, artifact uint8 }{{17, 4}, {18, 5}} {
+			for _, key := range [][]byte{short, erKey(6, 0, 8)} {
+				side := erNative(owner.source, owner.artifact, 0, 2, 1)
+				side.Key, side.SourceError = bytes.Clone(key), primitive
+				var r entryRetainedReducerV1
+				erNativeWant(t, &r, &side, raw, 'b', primitive)
+			}
+		}
+	})
+	t.Run("native refusal after local width error", func(t *testing.T) {
+		rows := erObsolete(t, "expanded")
+		i := erIndex(rows, 16)
+		r := newEntryRetainedReducerV1(LimitsV1{})
+		erFeed(t, &r, rows[:i])
+		row := rows[i]
+		row.Key = bytes.Repeat([]byte{0xff}, 32742)
+		binary.BigEndian.PutUint64(row.Key, row.Generation)
+		row.Key[8] = 0x69
+		reads, local := erStep(&r, row)
+		logicalMDBXAssert(t, reads == 0 && retainedCauseV1(local), "local state refusal %v after %d read bytes", local, reads)
+		erCheck(t, r.failure, 'k', local)
+		want := mdbx.EntryInventoryFailureV1{
+			Source: 16, Artifact: 3, Access: 2, Observation: 4, Generation: row.Generation,
+			Key: row.Key, Prefix: row.Key[:8],
+		}
+		logicalMDBXAssert(t, r.failure.Source != nil && erSameSource(*r.failure.Source, want), "local state source %+v", r.failure.Source)
+
+		side := base
+		side.Generation = row.Generation
+		side.Prefix = erKey(row.Generation, 0, 8)
+		side.Key = append(bytes.Clone(side.Prefix), 0x6a)
+		erNativeWant(t, &r, &side, raw, 'a', nil)
+	})
 }
 
 func erNativeNodeSeeks(t *testing.T) {

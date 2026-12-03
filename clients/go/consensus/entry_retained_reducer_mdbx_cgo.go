@@ -808,8 +808,15 @@ func entryRetainedFailureSeekV1(f *mdbx.EntryInventoryFailureV1) bool {
 	if !bytes.Equal(f.Prefix, prefix) {
 		return false
 	}
+	return entryRetainedFailureSeekKeyV1(f, prefix)
+}
+
+// entryRetainedFailureSeekKeyV1 checks the physical key shape for the requested artifact.
+func entryRetainedFailureSeekKeyV1(f *mdbx.EntryInventoryFailureV1, prefix []byte) bool {
 	inPrefix := bytes.HasPrefix(f.Key, prefix)
 	switch {
+	case f.Source == 16:
+		return inPrefix && entryRetainedStateSeekWidthV1(f.Key)
 	case f.Source == 23:
 		return inPrefix && entryRetainedFailureNodeKeyV1(f)
 	case f.Artifact == 8:
@@ -817,6 +824,12 @@ func entryRetainedFailureSeekV1(f *mdbx.EntryInventoryFailureV1) bool {
 	default:
 		return inPrefix || entryRetainedEndSeekV1(f.Key, prefix)
 	}
+}
+
+// entryRetainedStateSeekWidthV1 admits the initial seek and the successor of a canonical UTXO key.
+func entryRetainedStateSeekWidthV1(key []byte) bool {
+	const stateKeyWidth = 44
+	return len(key) == 8 || len(key) == stateKeyWidth+1 && key[stateKeyWidth] == 0
 }
 
 // entryRetainedFailureUndoSeekV1 admits actual undo seeks and positive count or shape failures.
