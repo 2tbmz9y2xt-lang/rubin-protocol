@@ -164,6 +164,7 @@ func (inst *bodyAttempt) preWriteEndLocked(sample func() time.Time) bodyEndReaso
 // sendSpec encodes the payload outside requester locks, acquires writeMu with preWriteEnd, and sends.
 func (r *BodyRound) sendSpec(inst *bodyAttempt, transport *peer, spec bodyRequestSpec, getBlocks *GetBlocksPayload) error {
 	returned, sendErr, writeErr := false, error(nil), error(nil)
+	var writeStops [2]func() bool
 	defer func() {
 		if !returned {
 			sendErr = errBodyWriteUnwound
@@ -171,6 +172,7 @@ func (r *BodyRound) sendSpec(inst *bodyAttempt, transport *peer, spec bodyReques
 		if writeErr != nil {
 			defer func() { transport.setLastError(writeErr.Error()) }()
 		}
+		defer func() { stopBodyHooks(writeStops[:]) }()
 		r.finishSend(inst, sendErr)
 	}()
 	command, payload := encodeBodySpec(spec, getBlocks)
@@ -178,7 +180,7 @@ func (r *BodyRound) sendSpec(inst *bodyAttempt, transport *peer, spec bodyReques
 		returned = true
 		return end
 	}
-	writeAttemptFrame(transport, command, payload, &writeErr)
+	r.writeAttemptFrame(inst, transport, command, payload, &writeErr, &writeStops)
 	sendErr, returned = writeErr, true
 	return writeErr
 }
@@ -195,17 +197,33 @@ func encodeBodySpec(spec bodyRequestSpec, getBlocks *GetBlocksPayload) (string, 
 	return messageGetData, payload
 }
 
-// writeAttemptFrame writes a post-handshake frame and closes failed or unwinding connections under writeMu.
-func writeAttemptFrame(transport *peer, command string, payload []byte, outErr *error) {
+// writeAttemptFrame retires the body session before closing a failed connection under writeMu.
+func (r *BodyRound) writeAttemptFrame(inst *bodyAttempt, transport *peer, command string, payload []byte, outErr *error, stops *[2]func() bool) {
 	returned := false
 	defer transport.writeMu.Unlock()
 	defer func() {
 		if !returned || *outErr != nil {
-			_ = transport.conn.Close()
+			defer func() { _ = transport.conn.Close() }()
+			reason := *outErr
+			if !returned {
+				reason = errBodyWriteUnwound
+			}
+			r.retireFailedBodyWrite(inst, transport, reason, stops)
 		}
 	}()
 	*outErr = transport.writePostHandshakeFrame(command, payload, time.Time{})
 	returned = true
+}
+
+// retireFailedBodyWrite preserves the writer's stop callbacks and retires the rest of its session.
+func (r *BodyRound) retireFailedBodyWrite(inst *bodyAttempt, p *peer, reason error, stops *[2]func() bool) {
+	req := r.service.bodyRequester
+	req.mu.Lock()
+	defer req.mu.Unlock()
+	if !inst.retired {
+		*stops = req.retireAttemptLocked(inst, bodyEndReason{err: reason}, true)
+	}
+	req.retireBodyPeerLocked(p, r.service.cfg.Now)
 }
 
 // lockWrite acquires peer.writeMu while polling preWriteEndLocked and unlocks writeMu before hooks or resolve on refusal.
@@ -397,6 +415,11 @@ func (s *Service) retireBodyPeer(p *peer) {
 	req := s.bodyRequester
 	req.mu.Lock()
 	defer req.mu.Unlock()
+	req.retireBodyPeerLocked(p, s.cfg.Now)
+}
+
+// retireBodyPeerLocked marks the session disconnected and retires its owners without invoking caller stops.
+func (req *bodyRequester) retireBodyPeerLocked(p *peer, sample func() time.Time) {
 	if p.bodyRetired.Load() {
 		return
 	}
@@ -406,7 +429,7 @@ func (s *Service) retireBodyPeer(p *peer) {
 		return
 	}
 	req.detachBodySessionLocked(session)
-	req.retireOwnerLocked(s.cfg.Now, errBodyDisconnected, func(inst *bodyAttempt) bool { return inst.session == session })
+	req.retireOwnerLocked(sample, errBodyDisconnected, func(inst *bodyAttempt) bool { return inst.session == session })
 }
 
 // detachBodySessionLocked clears transport references so ended rounds retain zero peer pointers.
