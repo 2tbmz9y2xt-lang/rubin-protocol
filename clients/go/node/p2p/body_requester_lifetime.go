@@ -57,12 +57,12 @@ func (r *BodyRound) finalizeAttemptCallbacks(inst *bodyAttempt, stops, sigs [2]f
 
 // rollbackAdmissionLocked revokes timers/refs, reverts unretired registration/charges, and reports terminal retirement.
 func (req *bodyRequester) rollbackAdmissionLocked(inst *bodyAttempt, undo bodyCommitUndo) bool {
-	inst.revokeEndNotifications()
-	inst.stopCtx, inst.stopRound = nil, nil
 	if inst.retired {
 		req.releasePendingLocked(inst)
 		return inst.terminalRetire
 	}
+	inst.revokeEndNotifications()
+	inst.stopCtx, inst.stopRound = nil, nil
 	inst.retired = true
 	if inst.discovery {
 		delete(req.activeDiscovery, inst.session)

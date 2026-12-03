@@ -422,8 +422,7 @@ func TestBodyRequesterBackoff(t *testing.T) {
 	require(t, errors.Is(awaitImageResult(t, parkedBlk, "parked block"), errBodyRoundClosed) && errors.Is(awaitImageResult(t, parkedDisc, "parked discovery"), errBodyRoundClosed) && awaitImageResult(t, otherBlk, "roundB block") == nil && awaitImageResult(t, otherDisc, "roundB disc") == nil, "parked/roundB finish")
 	f.clock.set(t0.Add(4 * time.Second))
 	reads, end2 := f.clock.readCount(), round.End()
-	require(t, end1 == end2 && f.clock.readCount() == reads, "repeat End equality and zero clock reads mismatch")
-	f.requireUsage(t, round, 0, bodyUsage(1, 0, 1, 0, 0), bodyUsage(1, 0, 1, 1, 0), "after End")
+	require(t, end1 == end2 && f.clock.readCount() == reads && f.requireUsage(t, round, 0, bodyUsage(1, 0, 1, 0, 0), bodyUsage(1, 0, 1, 1, 0), "after End"), "repeat End / usage")
 	unclosedRound := f.round(t, bodyTestLimits(), 0)
 	requireReturned(t, lifecycleClose(f.s), "Close")
 	require(t, round.End() == end1, "repeat End post-Close returns cached BodyRoundEnd")
@@ -480,8 +479,7 @@ func TestBodyRequesterBackoff(t *testing.T) {
 		require(t, hookEnd != curEnd && rHook.End() == hookEnd, "End distinctness/repeat mismatch")
 		_, err := reqPrev(time.Second, &hookEnd, limits, false, hookIdx)
 		requireEqual(t, err, errBodyBackoff, "peer registered before End Now return bypasses backoff")
-		reqPrevOK(time.Second, &hookEnd, limits, f.addSession(t, "body-after:19217", "192.0.2.77:9", 0))
-		f.requireFault(t, 0, 0, "", "retry backoff refusals leave ban score zero")
+		require(t, reqPrevOK(time.Second, &hookEnd, limits, f.addSession(t, "body-after:19217", "192.0.2.77:9", 0)) != nil && f.requireFault(t, 0, 0, "", "retry backoff refusals leave ban score zero"), "retry backoff fault")
 	})
 }
 
@@ -649,8 +647,7 @@ func TestBodyRequesterAdmissionRefusals(t *testing.T) {
 			}
 			defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 			f.conns[1].writeHook = func(p []byte) (int, error) { return len(p), nil }
-			var before, after runtime.MemStats
-			allocs, bytes := uint64(0), uint64(0)
+			allocs, bytes, before, after := uint64(0), uint64(0), runtime.MemStats{}, runtime.MemStats{}
 			for i := range 21 {
 				seed()
 				f.clock.add(10*time.Second + time.Nanosecond)
@@ -724,8 +721,7 @@ func TestBodyRequesterDeadlines(t *testing.T) {
 				rel(!tc.postLock && tc.wantErr == nil)
 				requireEqual(t, awaitImageResult(t, done, tc.name), tc.wantErr, tc.name)
 				rel(!tc.postLock && tc.wantErr != nil)
-				f.requireLocksFree(t)
-				requireEqual(t, len(f.wires[0].bytes())-(wireHeaderSize+8), tc.wantBytes, tc.name+" written bytes")
+				require(t, f.requireLocksFree(t) && len(f.wires[0].bytes())-(wireHeaderSize+8) == tc.wantBytes, "%s written bytes=%d want=%d", tc.name, len(f.wires[0].bytes())-(wireHeaderSize+8), tc.wantBytes)
 			}))
 		}
 	})
@@ -824,8 +820,7 @@ func TestBodyRequesterDeadlines(t *testing.T) {
 		require(t, errors.Is(r1.RequestBlock(c1, f1.ids[0], bodyTarget(1, false, 0)), errBodyExpired) && sawTryLock && stopErr == nil, "post-TryLock expire: writeMu=%v stopErr=%v", sawTryLock, stopErr)
 		cNow := newImageHookCtx()
 		calls, sawTryLock, delta, onSample = 0, false, time.Hour, func() { cNow.end(context.Canceled) }
-		require(t, errors.Is(r1.RequestBlock(cNow, f1.ids[0], bodyTarget(3, false, 0)), context.Canceled) && sawTryLock, "Now cancel in lockWrite: tryLock=%v", sawTryLock)
-		f1.requireWirePayloads(t, 0, messageGetData, wantBlockWire(bodyHash(2)))
+		require(t, errors.Is(r1.RequestBlock(cNow, f1.ids[0], bodyTarget(3, false, 0)), context.Canceled) && sawTryLock && f1.requireWirePayloads(t, 0, messageGetData, wantBlockWire(bodyHash(2))), "Now cancel in lockWrite: tryLock=%v", sawTryLock)
 		for _, postLock := range []bool{false, true} {
 			f, r, c := newBodyHookRound(t)
 			rel, order, errCall, stopCall := f.holdWrite(t, 0), "", error(nil), error(nil)
@@ -981,9 +976,7 @@ func TestBodyRequesterLifecycle(t *testing.T) {
 		require(t, errors.Is(round.RequestBlock(canceledCtx, "absent:1", bodyTarget(1, false, 0)), context.Canceled) && errors.Is(round.RequestDiscovery(canceledCtx, "absent:1", GetBlocksPayload{}), context.Canceled) && f.clock.readCount() == reads, "pre-lock doneErr")
 		liveCtx, cancelAtRead := context.WithCancel(context.Background())
 		f.clock.cancelOnRead(cancelAtRead)
-		f.requireRefusedBlock(t, round, liveCtx, 0, bodyTarget(9, false, 0), context.Canceled)
-		f.requireRefusedBlock(t, round, &bodyCustomCtx{Context: context.Background(), done: canceledCtx.Done()}, 0, bodyTarget(9, false, 0), context.Canceled)
-		requireEqual(t, round.RequestBlock(context.Background(), f.ids[1], bodyTarget(1, false, 0)), errBodyUnknownSource, "unknown source")
+		require(t, f.requireRefusedBlock(t, round, liveCtx, 0, bodyTarget(9, false, 0), context.Canceled) && f.requireRefusedBlock(t, round, &bodyCustomCtx{Context: context.Background(), done: canceledCtx.Done()}, 0, bodyTarget(9, false, 0), context.Canceled) && errors.Is(round.RequestBlock(context.Background(), f.ids[1], bodyTarget(1, false, 0)), errBodyUnknownSource), "cancel/unknown")
 		f.s.retireBodyPeer(f.peers[0])
 		requireEqual(t, round.RequestBlock(context.Background(), f.ids[0], bodyTarget(1, false, 0)), errBodyDisconnected, "disconnected source")
 		round.End()
@@ -1191,8 +1184,7 @@ func TestBodyRequesterHostileLifecycle(t *testing.T) {
 	must(t, r2.RequestBlock(ctx2, f2.ids[0], bodyTarget(2, false, 0)), "admit block")
 	inst2 := f2.currentAttempt(bodyHash(2))
 	f2.s.cfg.Now = func() time.Time { panic("clock panic") }
-	requireBodyUnwound(t, f2, any("clock panic"), leaseOf(f2.s), func() error { f2.s.retireBodyPeer(f2.peers[0]); return nil })
-	require(t, !stop2.Load() && inst2.ref.Load() == nil && f2.owners(r2, 0).current == 0 && errors.Is(inst2.end.resolve(), errBodyDisconnected), "panic fallback detached without stop")
+	require(t, requireBodyUnwound(t, f2, any("clock panic"), leaseOf(f2.s), func() error { f2.s.retireBodyPeer(f2.peers[0]); return nil }) && !stop2.Load() && inst2.ref.Load() == nil && f2.owners(r2, 0).current == 0 && errors.Is(inst2.end.resolve(), errBodyDisconnected), "panic fallback detached without stop")
 	t.Run("unlocked AfterFunc and stop hooks allow reentrant End", func(t *testing.T) {
 		checkAfterFunc := func(name string, onOwner bool, hook func(*bodyTestFixture, *BodyRound), want error) {
 			f, c, owner := newBodyTestFixture(t, 0), newImageHookCtx(), newImageHookCtx()
@@ -1423,8 +1415,19 @@ func TestBodyRequesterHostileLifecycle(t *testing.T) {
 		require(t, err == nil && round.RequestBlock(context.Background(), f.ids[0], bodyTarget(1, false, 0)) == nil, "admit image and body")
 		inst := f.currentAttempt(bodyHash(1))
 		f.s.cfg.Now = func() time.Time { panic("image retire panic") }
-		requireBodyUnwound(t, f, any("image retire panic"), leaseOf(f.s), func() error { f.s.unregisterPeer(f.peers[0]); return nil })
-		require(t, f.peers[0].bodyRetired.Load() && bodyReqVal(f.s, func(r *bodyRequester) bool { return len(r.current)+len(r.sessions) == 0 }) && inst.retired && errors.Is(inst.end.resolve(), errBodyDisconnected), "body peer not retired after retireImagePeer panic")
+		require(t, requireBodyUnwound(t, f, any("image retire panic"), leaseOf(f.s), func() error { f.s.unregisterPeer(f.peers[0]); return nil }) && f.peers[0].bodyRetired.Load() && bodyReqVal(f.s, func(r *bodyRequester) bool { return len(r.current)+len(r.sessions) == 0 }) && inst.retired && errors.Is(inst.end.resolve(), errBodyDisconnected), "body peer not retired after retireImagePeer panic")
+	})
+	t.Run("sweep vs concurrent admission unwind race", func(t *testing.T) {
+		f, discCtx, roundCtx, sweptFirst, g1Ready := newBodyTestFixture(t, 0, 0), newImageHookCtx(), newImageHookCtx(), make(chan struct{}), make(chan struct{})
+		discCtx.onStop, roundCtx.onAfterFunc = sync.OnceFunc(func() { close(sweptFirst) }), func() { close(g1Ready); <-sweptFirst; panic(imageUnwindSentinel) }
+		rDisc, r1, r2 := f.round(t, bodyTestLimits(), 1), f.roundCtx(t, roundCtx, f.config(bodyTestLimits(), 0)), f.round(t, bodyTestLimits(), 0)
+		must(t, rDisc.RequestDiscovery(discCtx, f.ids[1], GetBlocksPayload{}), "admit discovery")
+		ch1 := goBodyUnwound(func() error { return r1.RequestBlock(context.Background(), f.ids[0], bodyTarget(1, false, 0)) })
+		requireChannelClosed(t, g1Ready, "admission in registerAttemptCallbacks")
+		f.clock.add(10*time.Second + time.Nanosecond)
+		require(t, r2.RequestBlock(context.Background(), f.ids[0], bodyTarget(2, false, 0)) == nil && awaitImageResult(t, ch1, "admission unwind") == imageUnwindSentinel && f.currentAttempt(bodyHash(1)) == nil && f.currentAttempt(bodyHash(2)) != nil && leaseOf(f.s) == 0 && f.requireLocksFree(t), "race sweep/unwind")
+		o := f.owners(r1, 0)
+		require(t, o.current == 1 && o.discoveries == 0 && o.perKeys == 1 && o.attempted == 1 && o.hashes == 1 && o.perPeer == bodyUsage(1, 0, 1, 0, 0) && o.global == bodyUsage(1, 0, 1, 0, 0), "race post-unwind state: %+v", o)
 	})
 }
 

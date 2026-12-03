@@ -492,6 +492,9 @@ func (req *bodyRequester) retireEndedLocked(now time.Time) *bodyAttempt {
 
 func (req *bodyRequester) pushStopLocked(inst *bodyAttempt, reason bodyEndReason, head *bodyAttempt) *bodyAttempt {
 	pair := req.retireAttemptLocked(inst, reason, true)
+	if pair[0] == nil && pair[1] == nil {
+		return head
+	}
 	inst.stopCtx, inst.stopRound, inst.stopNext = pair[0], pair[1], head
 	return inst
 }
