@@ -324,6 +324,8 @@ func TestTreeImageRetryChunkStreamLaw(t *testing.T) {
 		{tircRecMut(c56, func(r *treeImageRecordLaw) { r.rows[1].refKey = []byte{1} })},
 		{c56, tircRecMut(newDel(), func(r *treeImageRecordLaw) { r.rows[0].literal = []byte{} })},
 		{c56, tircRecMut(newDel(), func(r *treeImageRecordLaw) { r.rows[1].literal = []byte{} })},
+		{c56, tircNodeRec(5, 6, 1, true, treeImageAfterDelete, nodeVal)},
+		{c56, tircNodeRec(5, 6, 1, true, 99, nodeVal)},
 		{c56, badDelCode},
 		{c56, badDelMask},
 		{tircRecMut(c56, func(r *treeImageRecordLaw) { r.rows[1].beforePresent = false })},
