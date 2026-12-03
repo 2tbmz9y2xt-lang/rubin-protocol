@@ -249,24 +249,28 @@ func TestTreeImageRetryChunkFixtureTruthV1(t *testing.T) {
 		mustEnvironment(t, err)
 		out.r.tuple(t, CommitTruthOld, UpdateStageCommitMayHaveCrossed, -1)
 	})
-	t.Run("chunk crossed commit selects new", func(t *testing.T) {
-		s, o, chunk1, chunk2Auth := tircSeedChunkFixture(t)
-		if out := tircRunPub(s, o, 0, 2, tircEncode(t, chunk1), 4, []treeImageRecordLaw{tircCounterRec(5, 6, true, one16), tircNodeRec(5, 6, 1, false, treeImageAfterLiteral, tircValidNodeVal())}); out.r.err != nil {
-			t.Fatalf("seed node for delete: %v", out.r.err)
-		}
-		var out tiOutcome
-		_, err := fixtureLargeFault(s, 12, 0, []byte{2}, func() {
-			out = tircRunPub(s, o, 0, 2, chunk2Auth, 4, []treeImageRecordLaw{tircCounterRec(5, 6, true, one16), tircUTXORec(5, 6, 5, false, treeImageAfterLiteral, utxoVal), tircNodeRec(5, 6, 1, true, treeImageAfterDelete, nil)})
+	for _, tc := range []struct {
+		name        string
+		mode, drift uint32
+		truth       CommitTruth
+	}{{"chunk crossed commit selects new", 12, 0, CommitTruthNew}, {"declared deleted node reappears", 6, 1, CommitTruthUnknown}} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, o, _, authority := tircSeedChunkFixture(t)
+			mustEnvironment(t, tircRunPub(s, o, 0, 2, authority, 4, []treeImageRecordLaw{tircCounterRec(5, 6, true, one16), tircNodeRec(5, 6, 1, false, treeImageAfterLiteral, tircValidNodeVal())}).r.err)
+			var out tiOutcome
+			ev, err := fixtureLargeFault(s, tc.mode, 8, tircNodeKey(5, 1), func() {
+				out = tircRunPub(s, o, 0, 2, authority, 4, []treeImageRecordLaw{tircCounterRec(5, 6, true, one16), tircUTXORec(5, 6, 5, false, treeImageAfterLiteral, utxoVal), tircNodeRec(5, 6, 1, true, treeImageAfterDelete, nil)})
+			})
+			mustEnvironment(t, err)
+			tircAssertCrossingCommitV1(t, s, out.r, tc.truth)
+			if ev.drift != tc.drift || ev.commits != 1 {
+				t.Fatalf("evidence drift=%d commits=%d, want %d,1", ev.drift, ev.commits, tc.drift)
+			}
 		})
-		mustEnvironment(t, err)
-		out.r.tuple(t, CommitTruthNew, UpdateStageCommitMayHaveCrossed, -1)
-		tircAssertCrossingCommitV1(t, s, out.r.err, CommitTruthNew)
-	})
+	}
 	t.Run("zero-entry identical chunk selects old first", func(t *testing.T) {
 		s, _, o := prunedTreeSeed(t, oldRetry)
-		if out := tircRunPub(s, o, 0, 1, retryAuth, 1, []treeImageRecordLaw{tircCounterRec(5, 6, false, zero16)}); out.r.err != nil {
-			t.Fatalf("seed retry: %v", out.r.err)
-		}
+		mustEnvironment(t, tircRunPub(s, o, 0, 1, retryAuth, 1, []treeImageRecordLaw{tircCounterRec(5, 6, false, zero16)}).r.err)
 		var out tiOutcome
 		_, err := fixtureLargeFault(s, 12, 0, []byte{2}, func() {
 			out = tircRunPub(s, o, 0, 2, retryAuth, 1, []treeImageRecordLaw{tircCounterRec(5, 6, true, zero16)})
@@ -281,29 +285,27 @@ func TestTreeImageRetryChunkFixtureTruthV1(t *testing.T) {
 	}{{"unannounced CURRENT UTXO", 1, tircUTXOKey(5, 9)}, {"unannounced LAG node", 8, tircNodeKey(6, 9)}} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, _, o := prunedTreeSeed(t, oldRetry)
-			if out := tircRunPub(s, o, 0, 1, retryAuth, 1, []treeImageRecordLaw{tircCounterRec(5, 6, false, zero16)}); out.r.err != nil {
-				t.Fatalf("seed retry: %v", out.r.err)
-			}
+			mustEnvironment(t, tircRunPub(s, o, 0, 1, retryAuth, 1, []treeImageRecordLaw{tircCounterRec(5, 6, false, zero16)}).r.err)
 			var out tiOutcome
 			ev, err := fixtureLargeFault(s, 6, tc.rank, tc.key, func() {
 				out = tircRunPub(s, o, 0, 2, tircEncode(t, tircMut(nextRetry, func(a *TreeAuthorityV1) { a.Progress.Payload = []byte("c2") })), 4, []treeImageRecordLaw{tircCounterRec(5, 6, true, one16), tircUTXORec(5, 6, 1, false, treeImageAfterLiteral, utxoVal)})
 			})
 			mustEnvironment(t, err)
+			tircAssertCrossingCommitV1(t, s, out.r, CommitTruthUnknown)
 			if ev.drift != 1 || ev.commits != 1 {
 				t.Fatalf("evidence drift=%d commits=%d, want 1,1", ev.drift, ev.commits)
 			}
-			out.r.tuple(t, CommitTruthUnknown, UpdateStageCommitMayHaveCrossed, -1)
-			tircAssertCrossingCommitV1(t, s, out.r.err, CommitTruthUnknown)
 		})
 	}
 }
 
-func tircAssertCrossingCommitV1(t *testing.T, s *Store, err error, truth CommitTruth) {
+func tircAssertCrossingCommitV1(t *testing.T, s *Store, result tsResult, truth CommitTruth) {
 	t.Helper()
-	tircAssertTerminalNext(t, s, err)
-	ce, ok := any(err).(*CommitError)
+	tircAssertTerminalNext(t, s, result.err)
+	result.tuple(t, truth, UpdateStageCommitMayHaveCrossed, -1)
+	ce, ok := any(result.err).(*CommitError)
 	if !ok || ce.Truth != truth || ce.ReadbackCause != nil {
-		t.Fatalf("crossing commit = %T %v, want truth %d and no readback error", err, err, truth)
+		t.Fatalf("crossing commit = %T %v, want truth %d and no readback error", result.err, result.err, truth)
 	}
 	treeNativeError(t, ce.Cause, operationUpdate, EngineCapacity, 28, expectedNativeDiagnostic(28), nil)
 }
@@ -319,14 +321,10 @@ func tircSeedChunkFixtureWithPath(t *testing.T) (*Store, string, *OperationReser
 	oldRetry, zero16, one16 := tircRetryOld(5), make([]byte, 16), []byte{0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1}
 	nextRetry, utxoVal, nodeVal := tircRetryNext(oldRetry), tircValidUTXOVal(), tircValidNodeVal()
 	s, path, o := prunedTreeSeed(t, oldRetry)
-	if out := tircRunPub(s, o, 0, 1, tircEncode(t, nextRetry), 1, []treeImageRecordLaw{tircCounterRec(5, 6, false, zero16)}); out.r.err != nil {
-		t.Fatalf("seed retry: %v", out.r.err)
-	}
+	mustEnvironment(t, tircRunPub(s, o, 0, 1, tircEncode(t, nextRetry), 1, []treeImageRecordLaw{tircCounterRec(5, 6, false, zero16)}).r.err)
 	chunk1 := tircMut(nextRetry, func(a *TreeAuthorityV1) { a.Progress.Payload = []byte("c1") })
 	chunk1Auth := tircEncode(t, chunk1)
-	if out := tircRunPub(s, o, 0, 2, chunk1Auth, 8, []treeImageRecordLaw{tircCounterRec(5, 6, true, one16), tircUTXORec(5, 6, 2, false, treeImageAfterLiteral, utxoVal), tircUTXORec(5, 6, 4, false, treeImageAfterLiteral, utxoVal), tircNodeRec(5, 6, 2, false, treeImageAfterLiteral, nodeVal)}); out.r.err != nil {
-		t.Fatalf("seed chunk 1: %v", out.r.err)
-	}
+	mustEnvironment(t, tircRunPub(s, o, 0, 2, chunk1Auth, 8, []treeImageRecordLaw{tircCounterRec(5, 6, true, one16), tircUTXORec(5, 6, 2, false, treeImageAfterLiteral, utxoVal), tircUTXORec(5, 6, 4, false, treeImageAfterLiteral, utxoVal), tircNodeRec(5, 6, 2, false, treeImageAfterLiteral, nodeVal)}).r.err)
 	chunk2 := tircMut(chunk1, func(a *TreeAuthorityV1) { a.Progress.Payload = []byte("c2") })
 	return s, path, o, chunk1Auth, chunk2, tircEncode(t, chunk2)
 }
