@@ -515,9 +515,10 @@ func erDomain(t *testing.T) {
 			})
 		}
 		otherArtifact := uint8(6)
-		if valid.Artifact == 6 {
+		switch valid.Artifact {
+		case 6:
 			otherArtifact = 7
-		} else if valid.Artifact == 9 {
+		case 9:
 			otherArtifact = 8
 		}
 		for _, change := range []struct {
