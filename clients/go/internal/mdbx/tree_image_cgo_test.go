@@ -1805,13 +1805,15 @@ func TestTreeImageReservationV1(t *testing.T) {
 	})
 }
 
-func makeRetainingImageSink(dbID [32]byte, latchMode string) (*treeImageSinkV1, func(TreeImageRecordV1) error, weak.Pointer[[1024]byte]) {
+func makeRetainingImageSink(dbID [32]byte, latchMode string) (*treeImageSinkV1, func(TreeImageRecordV1) error, weak.Pointer[[1024]byte], weak.Pointer[Reader]) {
 	retained := new([1024]byte)
 	admitErr := errors.New("admit failure")
+	reader := &Reader{}
 	sink := &treeImageSinkV1{
-		oldMu:  new(sync.Mutex),
+		oldMu:  &reader.getMu,
 		stream: &treeImageStreamLaw{databaseID: dbID, limit: 6},
 		onAdmit: func(*sync.Mutex, TreeImageRecordV1) (bool, error) {
+			runtime.KeepAlive(reader)
 			if retained[0] == 0xff || latchMode == "onAdmit" {
 				return false, admitErr
 			}
@@ -1819,10 +1821,10 @@ func makeRetainingImageSink(dbID [32]byte, latchMode string) (*treeImageSinkV1, 
 		},
 	}
 	sink.active.Store(true)
-	return sink, sink.yield, weak.Make(retained)
+	return sink, sink.yield, weak.Make(retained), weak.Make(reader)
 }
 
-func tiAssertSinkReleased(t *testing.T, sink *treeImageSinkV1, keptYield func(TreeImageRecordV1) error, wpRetained weak.Pointer[[1024]byte], rec TreeImageRecordV1, wantInactive bool) {
+func tiAssertSinkReleased(t *testing.T, sink *treeImageSinkV1, keptYield func(TreeImageRecordV1) error, wpRetained weak.Pointer[[1024]byte], wpReader weak.Pointer[Reader], rec TreeImageRecordV1, wantInactive bool) {
 	t.Helper()
 	if sink.onAdmit != nil || sink.oldMu != nil {
 		t.Fatal("deactivation retained sink callback or oldMu")
@@ -1835,6 +1837,9 @@ func tiAssertSinkReleased(t *testing.T, sink *treeImageSinkV1, keptYield func(Tr
 	if wpRetained.Value() != nil {
 		t.Fatal("kept yield closure retained payload")
 	}
+	if wpReader.Value() != nil {
+		t.Fatal("kept yield closure retained Reader")
+	}
 	runtime.KeepAlive(keptYield)
 }
 
@@ -1843,11 +1848,14 @@ func tiSinkExpiryClearsRetention(t *testing.T) {
 	rec := TreeImageRecordV1{Kind: 4, Consulted: ConsultedRow{DBI: TreeSchemaV1DBIs()[0], Key: []byte{0}}}
 	for _, mode := range []string{"expire", "record", "onAdmit", "finish"} {
 		t.Run(mode, func(t *testing.T) {
-			sink, keptYield, wpRetained := makeRetainingImageSink(dbID, mode)
+			sink, keptYield, wpRetained, wpReader := makeRetainingImageSink(dbID, mode)
+			if wpReader.Value() == nil {
+				t.Fatal("sink did not capture Reader")
+			}
 			switch mode {
 			case "expire":
 				_, _ = sink.expire()
-				tiAssertSinkReleased(t, sink, keptYield, wpRetained, rec, true)
+				tiAssertSinkReleased(t, sink, keptYield, wpRetained, wpReader, rec, true)
 				return
 			case "record":
 				tiInvalidBatch(t, keptYield(TreeImageRecordV1{Kind: 0}))
@@ -1861,7 +1869,7 @@ func tiSinkExpiryClearsRetention(t *testing.T) {
 				}
 				_ = sink.finish()
 			}
-			tiAssertSinkReleased(t, sink, keptYield, wpRetained, rec, mode == "finish")
+			tiAssertSinkReleased(t, sink, keptYield, wpRetained, wpReader, rec, mode == "finish")
 			_, _ = sink.expire()
 			treeNativeError(t, keptYield(rec), operationUpdate, EngineInvalidInput, codeEINVAL, "image yield is not active", nil)
 			runtime.KeepAlive(keptYield)

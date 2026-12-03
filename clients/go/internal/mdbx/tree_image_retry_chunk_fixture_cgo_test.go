@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -174,8 +175,10 @@ func tircSeedChunkFixtureWithPath(t *testing.T) (*Store, string, *OperationReser
 
 func tircAssertTerminalNext(t *testing.T, s *Store, want error) {
 	t.Helper()
-	if err := s.View(func(*Reader) error { return nil }); err == nil || !errors.Is(err, want) {
-		t.Fatalf("next public View = %v, want terminal %v", err, want)
+	called := false
+	err := s.View(func(*Reader) error { called = true; return nil })
+	if called || err == nil || any(err) != any(want) {
+		t.Fatalf("next public View = (%v, callback=%v), want terminal %v", err, called, want)
 	}
 }
 
@@ -318,6 +321,118 @@ func TestTreeImageRetryChunkFixtureYieldClosedBeforeReaderWaitV1(t *testing.T) {
 	}
 }
 
+func tircCheckP3ReadFailure(t *testing.T, key byte, afterWrite, overlapping bool) {
+	t.Helper()
+	s, o, _, authority := tircSeedChunkFixture(t)
+	meta, readKey := TreeSchemaV1DBIs()[0], []byte{key}
+	counter := tiLawToCgoRecord(tircCounterRec(5, 6, true, []byte{7: 2, 15: 2}))
+	insert := tiLawToCgoRecord(tircUTXORec(5, 6, 9, false, treeImageAfterLiteral, tircValidUTXOVal()))
+	var getErr, yieldErr error
+	var out tiOutcome
+	var obs PairReadObservation
+	var obsErr, faultErr error
+	var fault fixtureLargeEvidence
+	var writes atomic.Uint64
+	var writesAtRead uint64
+	var startRead func()
+	pass, getUnobserved := 0, false
+	run := func() {
+		obs, obsErr = FixturePairReadObservation(s, func(site uint32) {
+			if site == 3 && writes.Add(1) == 1 && startRead != nil {
+				startRead()
+			}
+		}, func() {
+			out = tiCall(s, o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) {
+				return TreeImagePublicationV1{Tag: 2, Authority: authority, RecordLimit: 2, Replay: func(r *Reader, yield func(TreeImageRecordV1) error) error {
+					pass++
+					if pass != 3 {
+						if err := yield(counter); err != nil {
+							return err
+						}
+						return yield(insert)
+					}
+					read := func() { _, _, getErr = r.Get(meta, readKey) }
+					if !afterWrite {
+						read()
+						yieldErr = yield(counter)
+						return nil
+					}
+					var done chan struct{}
+					if overlapping {
+						done = make(chan struct{})
+						startRead = func() {
+							go func() {
+								defer close(done)
+								read()
+								writesAtRead = writes.Load()
+							}()
+							if !waitImageCallLockedV1([]byte("(*Reader).Get("), done) {
+								select {
+								case <-done:
+								default:
+									getUnobserved = true
+								}
+							}
+						}
+					}
+					counterErr := yield(counter)
+					if overlapping {
+						select {
+						case <-done:
+						case <-time.After(500 * time.Millisecond):
+							return errors.New("concurrent Reader.Get did not finish")
+						}
+					}
+					if counterErr != nil {
+						return counterErr
+					}
+					if !overlapping {
+						read()
+					}
+					yieldErr = yield(insert)
+					return nil
+				}}, nil
+			})
+		})
+	}
+	scenario := SelectedDamageGetEIO
+	if key == 2 {
+		scenario = SelectedDamageProbeOnly
+	}
+	ev, err := FixtureSelectedDamage(s, o, scenario, 0, readKey, func() {
+		if key == 2 {
+			fault, faultErr = fixtureLargeFault(s, 30, 0, readKey, run)
+			return
+		}
+		run()
+	})
+	tircAssertTerminalNext(t, s, out.r.err)
+	mustEnvironment(t, err)
+	mustEnvironment(t, faultErr)
+	mustEnvironment(t, obsErr)
+	if key == 2 && (fault.gets != 3 || fault.commits != 0) {
+		t.Fatalf("authority reads=%d commits=%d, want (3,0)", fault.gets, fault.commits)
+	}
+	if key == 0 && ev.Faults != 1 {
+		t.Fatalf("native read faults = %d, want 1", ev.Faults)
+	}
+	wantWrites, wantDeletes, wantStage := uint64(0), uint64(0), UpdateStagePrewrite
+	if afterWrite {
+		wantWrites, wantDeletes, wantStage = 4, 2, UpdateStageWriteStartedDefinitelyPrecommit
+	}
+	if overlapping && (getUnobserved || writesAtRead != wantWrites) {
+		t.Fatalf("native mutations before concurrent Reader.Get returned = %d, want %d (unobserved=%v)", writesAtRead, wantWrites, getUnobserved)
+	}
+	if pass != 3 || ev.Commits != 0 || obs.Writes != wantWrites || ev.Deletes != wantDeletes {
+		t.Fatalf("native read failure: pass=%d commits=%d mutations=%d deletes=%d, want (3,0,%d,%d)", pass, ev.Commits, obs.Writes, ev.Deletes, wantWrites, wantDeletes)
+	}
+	treeNativeError(t, getErr, operationGet, EngineIO, int(syscall.EIO), "error 5", nil)
+	if any(yieldErr) != any(getErr) || any(out.r.err) != any(getErr) {
+		t.Fatalf("native read error identity: Reader.Get=%v yield=%v UpdateImageV1=%v", getErr, yieldErr, out.r.err)
+	}
+	out.r.tuple(t, CommitTruthOld, wantStage, -1)
+}
+
 func TestTreeImageRetryChunkFixtureSectionStagesV1(t *testing.T) {
 	one16 := []byte{0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1}
 	two16 := []byte{0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 2}
@@ -435,48 +550,17 @@ func TestTreeImageRetryChunkFixtureSectionStagesV1(t *testing.T) {
 		}
 		out.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
 		tircAssertTerminalNext(t, s, out.r.err)
-		for _, afterPut := range []bool{false, true} {
-			sN, oN, _, chunk2AuthN := tircSeedChunkFixture(t)
-			var getErr, yErr error
-			passN, outN := 0, tiOutcome{}
-			var obs PairReadObservation
-			var obsErr error
-			sdEv, sdErr := FixtureSelectedDamage(sN, oN, SelectedDamageGetEIO, 0, []byte{0}, func() {
-				obs, obsErr = FixturePairReadObservation(sN, nil, func() {
-					outN = tiCall(sN, oN, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) {
-						return TreeImagePublicationV1{Tag: 2, Authority: chunk2AuthN, RecordLimit: 4, Replay: func(r *Reader, yield func(TreeImageRecordV1) error) error {
-							passN++
-							cRec := tiLawToCgoRecord(tircCounterRec(5, 6, true, two16))
-							if passN != 3 {
-								return yield(cRec)
-							}
-							if afterPut {
-								if err := yield(cRec); err != nil {
-									return err
-								}
-								_, _, getErr = r.Get(TreeSchemaV1DBIs()[0], []byte{0})
-								yErr = yield(tiLawToCgoRecord(tircUTXORec(5, 6, 9, false, treeImageAfterLiteral, utxoVal)))
-								return nil
-							}
-							_, _, getErr = r.Get(TreeSchemaV1DBIs()[0], []byte{0})
-							yErr = yield(cRec)
-							return nil
-						}}, nil
-					})
-				})
-			})
-			mustEnvironment(t, sdErr)
-			mustEnvironment(t, obsErr)
-			wantWrites, wantStage := uint64(0), UpdateStagePrewrite
-			if afterPut {
-				wantWrites, wantStage = 4, UpdateStageWriteStartedDefinitelyPrecommit
-			}
-			if sdEv.Faults != 1 || sdEv.Commits != 0 || obs.Writes != wantWrites || getErr == nil || any(yErr) != any(getErr) || any(outN.r.err) != any(getErr) {
-				t.Fatalf("p3 native get afterPut=%v = (faults=%d,commits=%d,writes=%d,getErr=%v,yErr=%v,outErr=%v)", afterPut, sdEv.Faults, sdEv.Commits, obs.Writes, getErr, yErr, outN.r.err)
-			}
-			treeNativeError(t, outN.r.err, operationGet, EngineIO, int(syscall.EIO), "error 5", nil)
-			outN.r.tuple(t, CommitTruthOld, wantStage, -1)
-			tircAssertTerminalNext(t, sN, outN.r.err)
+		for _, tc := range []struct {
+			name                    string
+			key                     byte
+			afterWrite, overlapping bool
+		}{
+			{"meta 0x00 read before counter", 0, false, false},
+			{"meta 0x00 read after counter", 0, true, false},
+			{"authority read before counter", 2, false, false},
+			{"authority read during counter", 2, true, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) { tircCheckP3ReadFailure(t, tc.key, tc.afterWrite, tc.overlapping) })
 		}
 	})
 	for _, tc := range []struct {
@@ -540,6 +624,7 @@ func TestTreeImageRetryChunkFixtureSectionStagesV1(t *testing.T) {
 		defer func() { _ = fixtureLargeRelease(s) }()
 		var keptReader *Reader
 		var keptYield func(TreeImageRecordV1) error
+		replayErr := errors.New("section replay failure")
 		pass, out := 0, tiOutcome{}
 		_, err := fixtureLargeFault(s, 10, 0, []byte{2}, func() {
 			out = tiCall(s, o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) {
@@ -547,17 +632,30 @@ func TestTreeImageRetryChunkFixtureSectionStagesV1(t *testing.T) {
 					pass++
 					keptReader, keptYield = r, yield
 					if pass == 2 {
-						return errors.New("section replay failure")
+						return replayErr
 					}
 					return yield(tiLawToCgoRecord(tircCounterRec(5, 6, true, one16)))
 				}}, nil
 			})
 		})
+		tircAssertTerminalNext(t, s, out.r.err)
 		mustEnvironment(t, err)
-		if out.r.err == nil || s.state != storePOISONEDTHREAD || s.txn == nil {
+		out.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
+		joined, ok := out.r.err.(interface{ Unwrap() []error })
+		if !ok {
+			t.Fatalf("abort terminal = %T %v, want Replay and abort errors", out.r.err, out.r.err)
+		}
+		parts := joined.Unwrap()
+		if len(parts) != 2 || parts[0] != replayErr {
+			t.Fatalf("abort terminal causes = %v, want Replay cause first and abort cause second", parts)
+		}
+		abort := requireEnvironmentError(t, parts[1], EngineLocalInvariant, operationAbort, -30416, expectedNativeDiagnostic(-30416))
+		if abort.Cause != nil || !abort.ReopenRequired {
+			t.Fatalf("thread-mismatch abort cause=%v reopen=%v", abort.Cause, abort.ReopenRequired)
+		}
+		if pass != 2 || s.state != storePOISONEDTHREAD || s.txn == nil {
 			t.Fatalf("poisoned abort err=%v state=%s retained=%v", out.r.err, s.state, s.txn != nil)
 		}
-		tircAssertTerminalNext(t, s, out.r.err)
 		tsExpiredReader(t, keptReader)
 		tiCheckYieldExpired(t, s, o, keptYield, tiLawToCgoRecord(tircCounterRec(5, 6, true, one16)))
 	})
@@ -720,13 +818,11 @@ func TestTreeImageRetryChunkFixtureReadbackCausesAndUnwindV1(t *testing.T) {
 				}
 				postCalls = fixtureLargeNativeCalls()
 			})
+			nextErr := s.View(func(*Reader) error { return nil })
 			mustEnvironment(t, err)
-			if !reached || out.returned || ev.commits != 1 || ev.aborts != 1 || postCalls-preExitCalls != 3 || (!tc.useGoexit && out.recovered != "readback unwind") {
-				t.Fatalf("unwind reached=%v returned=%v recovered=%v commits=%d oldAborts=%d callsDelta=%d", reached, out.returned, out.recovered, ev.commits, ev.aborts, postCalls-preExitCalls)
-			}
-			ce, ok := any(s.terminal).(*CommitError)
+			ce, ok := any(nextErr).(*CommitError)
 			if !ok || ce.Truth != CommitTruthUnknown {
-				t.Fatalf("crossing terminal=%T %v", s.terminal, s.terminal)
+				t.Fatalf("next public View after crossing = %T %v, want unknown CommitError", nextErr, nextErr)
 			}
 			treeNativeError(t, ce.Cause, operationUpdate, EngineCapacity, 28, expectedNativeDiagnostic(28), nil)
 			if tc.mode == 12 && ce.ReadbackCause != nil {
@@ -735,11 +831,18 @@ func TestTreeImageRetryChunkFixtureReadbackCausesAndUnwindV1(t *testing.T) {
 			if tc.mode == 16 {
 				treeNativeError(t, ce.ReadbackCause, operationAbort, EngineIO, 5, "error 5", nil)
 			}
+			var wantRecovered any
+			if !tc.useGoexit {
+				wantRecovered = "readback unwind"
+			}
+			if !reached || out.returned || out.recovered != wantRecovered || ev.commits != 1 || ev.aborts != 1 || postCalls-preExitCalls != 3 {
+				t.Fatalf("unwind reached=%v returned=%v recovered=%v commits=%d oldAborts=%d callsDelta=%d", reached, out.returned, out.recovered, ev.commits, ev.aborts, postCalls-preExitCalls)
+			}
+			if s.state != storeCLOSED || any(s.terminal) != any(nextErr) || s.terminalTruth != CommitTruthUnknown {
+				t.Fatalf("crossing terminal state=%v cached=%v truth=%v", s.state, s.terminal, s.terminalTruth)
+			}
 			tsExpiredReader(t, keptReader)
 			tiCheckYieldExpired(t, s, o, keptYield, tiLawToCgoRecord(tircCounterRec(5, 6, true, two16)))
-			if err := s.View(func(*Reader) error { return nil }); err == nil {
-				t.Fatal("expected consumed Store after readback unwind")
-			}
 		})
 	}
 }
