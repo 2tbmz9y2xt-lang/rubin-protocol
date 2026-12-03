@@ -1268,6 +1268,7 @@ func TestBodyRequesterHostileLifecycle(t *testing.T) {
 	f2.clock.onNextRead(func(time.Time) time.Time { panic("clock panic") })
 	unregistered := goBodyUnwound(func() error { f2.s.unregisterPeer(f2.peers[0]); return nil })
 	requireEqual(t, awaitImageResult(t, unregistered, "unregister unwind"), any("clock panic"), "unregister unwind")
+	requireEqual(t, len(f2.s.cfg.PeerManager.Snapshot()), 0, "registered peers after unregister unwind")
 	reconnectScheduled := !f2.s.isReconnectDue(addr2, f2.clock.Now())
 	replacement := f2.addSession(t, addr2, "192.0.2.88:9", 7)
 	peerStates := f2.s.cfg.PeerManager.Snapshot()
