@@ -351,9 +351,9 @@ func TestTreeImageRetryChunkStreamLaw(t *testing.T) {
 func TestTreeImageRangeMergeContinuesToLateErrorV1(t *testing.T) {
 	k0, k1, k2 := tircUTXOKey(5, 1), tircUTXOKey(5, 2), tircUTXOKey(5, 3)
 	sentinel := errors.New("late readback eio")
-	okEq := func(DBI, []byte) (bool, error) { return true, nil }
-	nextFrom := func(keys [][]byte) func(uint8, []byte, []byte) ([]byte, bool, error) {
-		return func(_ uint8, _, seek []byte) ([]byte, bool, error) {
+	okEq := func(DBI, []byte, uint64) (bool, error) { return true, nil }
+	nextFrom := func(keys [][]byte) treeImageMergeNextV1 {
+		return func(_ uint8, _, seek []byte, _ uint64) ([]byte, bool, error) {
 			for _, k := range keys {
 				if string(k) >= string(seek) {
 					return k, true, nil
@@ -373,12 +373,12 @@ func TestTreeImageRangeMergeContinuesToLateErrorV1(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := newImageRangeMergeV1(5, 6, 0)
-			ops := treeImageMergeOpsV1{nextFrom(tc.oldKeys), nextFrom(tc.curKeys), func(_ DBI, key []byte) (bool, error) {
+			ops := treeImageMergeOpsV1{nextFrom(tc.oldKeys), nextFrom(tc.curKeys), func(_ DBI, key []byte, _ uint64) (bool, error) {
 				if string(key) == string(k2) {
 					return false, sentinel
 				}
 				return tc.badKey == nil || string(key) != string(tc.badKey), nil
-			}}
+			}, math.MaxUint64}
 			if ok, err := m.drainCursorV1(&m.cursors[0][0], nil, ops); ok || !errors.Is(err, sentinel) {
 				t.Fatalf("drain = (%v, %v), want (false, %v)", ok, err, sentinel)
 			}
@@ -388,37 +388,37 @@ func TestTreeImageRangeMergeContinuesToLateErrorV1(t *testing.T) {
 	for _, tc := range []struct {
 		name             string
 		oldKeys, curKeys [][]byte
-		eq               func(DBI, []byte) (bool, error)
+		eq               func(DBI, []byte, uint64) (bool, error)
 	}{
 		{"trailing missing key", [][]byte{k1, k2}, [][]byte{k1}, okEq},
 		{"trailing extra key", [][]byte{k1}, [][]byte{k1, k2}, okEq},
-		{"early mismatch late match", [][]byte{k1, k2}, [][]byte{k1, k2}, func(_ DBI, k []byte) (bool, error) { return string(k) != string(k1), nil }},
+		{"early mismatch late match", [][]byte{k1, k2}, [][]byte{k1, k2}, func(_ DBI, k []byte, _ uint64) (bool, error) { return string(k) != string(k1), nil }},
 		{"extra 47B candidate key", nil, [][]byte{append(tircUTXOKey(5, 1), 1, 2, 3)}, okEq},
 	} {
 		m := newImageRangeMergeV1(5, 6, 0)
-		if ok, err := m.drainCursorV1(&m.cursors[0][0], nil, treeImageMergeOpsV1{nextFrom(tc.oldKeys), nextFrom(tc.curKeys), tc.eq}); ok || err != nil {
+		if ok, err := m.drainCursorV1(&m.cursors[0][0], nil, treeImageMergeOpsV1{nextFrom(tc.oldKeys), nextFrom(tc.curKeys), tc.eq, math.MaxUint64}); ok || err != nil {
 			t.Fatalf("%s = (%v,%v), want (false,nil)", tc.name, ok, err)
 		}
 	}
 	// Initial and late cursor errors propagate cleanly from advanceRecordV1 and drainCursorV1.
-	errNext := func(uint8, []byte, []byte) ([]byte, bool, error) { return nil, false, sentinel }
+	errNext := func(uint8, []byte, []byte, uint64) ([]byte, bool, error) { return nil, false, sentinel }
 	mAdv := newImageRangeMergeV1(5, 6, 0)
-	if ok, err := mAdv.advanceRecordV1(1, k2, tircUTXOKey(6, 3), treeImageMergeOpsV1{errNext, nextFrom(nil), okEq}); ok || !errors.Is(err, sentinel) {
+	if ok, err := mAdv.advanceRecordV1(1, k2, tircUTXOKey(6, 3), treeImageMergeOpsV1{errNext, nextFrom(nil), okEq, math.MaxUint64}); ok || !errors.Is(err, sentinel) {
 		t.Fatalf("advanceRecordV1 initial old error = (%v, %v), want (false, %v)", ok, err, sentinel)
 	}
 	mInitCur := newImageRangeMergeV1(5, 6, 0)
-	if ok, err := mInitCur.drainCursorV1(&mInitCur.cursors[0][0], nil, treeImageMergeOpsV1{nextFrom(nil), errNext, okEq}); ok || !errors.Is(err, sentinel) {
+	if ok, err := mInitCur.drainCursorV1(&mInitCur.cursors[0][0], nil, treeImageMergeOpsV1{nextFrom(nil), errNext, okEq, math.MaxUint64}); ok || !errors.Is(err, sentinel) {
 		t.Fatalf("drainCursorV1 initial candidate error = (%v, %v), want (false, %v)", ok, err, sentinel)
 	}
 	mLate, lateCalls := newImageRangeMergeV1(5, 6, 0), 0
 	if ok, err := mLate.drainCursorV1(&mLate.cursors[0][0], nil, treeImageMergeOpsV1{
-		func(_ uint8, _, _ []byte) ([]byte, bool, error) {
+		func(_ uint8, _, _ []byte, _ uint64) ([]byte, bool, error) {
 			lateCalls++
 			if lateCalls > 1 {
 				return nil, false, sentinel
 			}
 			return k1, true, nil
-		}, nextFrom([][]byte{k1}), okEq,
+		}, nextFrom([][]byte{k1}), okEq, math.MaxUint64,
 	}); ok || !errors.Is(err, sentinel) {
 		t.Fatalf("drainCursorV1 late step error = (%v, %v), want (false, %v)", ok, err, sentinel)
 	}
@@ -434,8 +434,8 @@ func TestTreeImageRangeMergeContinuesToLateErrorV1(t *testing.T) {
 			mBad, calls := newImageRangeMergeV1(5, 6, 0), 0
 			c := &mBad.cursors[0][0]
 			c.slen = copy(c.seek[:], tc.seek)
-			badNext := func(uint8, []byte, []byte) ([]byte, bool, error) { calls++; return tc.key, true, nil }
-			if ok, err := mBad.drainCursorV1(c, nil, treeImageMergeOpsV1{badNext, nextFrom(nil), okEq}); ok || !errors.Is(err, errTreeImageNativeKey) || calls != 1 {
+			badNext := func(uint8, []byte, []byte, uint64) ([]byte, bool, error) { calls++; return tc.key, true, nil }
+			if ok, err := mBad.drainCursorV1(c, nil, treeImageMergeOpsV1{badNext, nextFrom(nil), okEq, math.MaxUint64}); ok || !errors.Is(err, errTreeImageNativeKey) || calls != 1 {
 				t.Fatalf("drain = (%v, %v, calls=%d), want (false, errTreeImageNativeKey, 1)", ok, err, calls)
 			}
 		})
@@ -447,20 +447,20 @@ func TestTreeImageRangeMergeContinuesToLateErrorV1(t *testing.T) {
 	}
 	for _, extra := range [][]byte{maxKey47, maxKeyFF} {
 		mMax := newImageRangeMergeV1(5, 6, 47)
-		boundedNext := func(rank uint8, prefix, seek []byte) ([]byte, bool, error) {
+		boundedNext := func(rank uint8, prefix, seek []byte, limit uint64) ([]byte, bool, error) {
 			if len(seek) > 47 {
 				t.Fatalf("seek len %d > 47", len(seek))
 			}
-			return nextFrom([][]byte{extra})(rank, prefix, seek)
+			return nextFrom([][]byte{extra})(rank, prefix, seek, limit)
 		}
-		if ok, err := mMax.drainCursorV1(&mMax.cursors[0][0], nil, treeImageMergeOpsV1{nextFrom(nil), boundedNext, okEq}); ok || err != nil {
+		if ok, err := mMax.drainCursorV1(&mMax.cursors[0][0], nil, treeImageMergeOpsV1{nextFrom(nil), boundedNext, okEq, math.MaxUint64}); ok || err != nil {
 			t.Fatalf("maxKey=47 extra = (%v,%v), want (false,nil)", ok, err)
 		}
 	}
 	// advanceRecordV1 propagates mismatch on either side and inspects keys strictly before limitKey.
 	kLag1, kLag2 := tircUTXOKey(6, 1), tircUTXOKey(6, 2)
-	nextByPrefix := func(keys [][]byte) func(uint8, []byte, []byte) ([]byte, bool, error) {
-		return func(_ uint8, prefix, seek []byte) ([]byte, bool, error) {
+	nextByPrefix := func(keys [][]byte) treeImageMergeNextV1 {
+		return func(_ uint8, prefix, seek []byte, _ uint64) ([]byte, bool, error) {
 			for _, k := range keys {
 				if len(k) >= len(prefix) && string(k[:len(prefix)]) == string(prefix) && string(k) >= string(seek) {
 					return k, true, nil
@@ -471,7 +471,7 @@ func TestTreeImageRangeMergeContinuesToLateErrorV1(t *testing.T) {
 	}
 	for _, bad := range [][]byte{k1, kLag1} {
 		mA, nx := newImageRangeMergeV1(5, 6, 0), nextByPrefix([][]byte{k1, kLag1})
-		if ok, err := mA.advanceRecordV1(1, k2, kLag2, treeImageMergeOpsV1{nx, nx, func(_ DBI, k []byte) (bool, error) { return string(k) != string(bad), nil }}); ok || err != nil {
+		if ok, err := mA.advanceRecordV1(1, k2, kLag2, treeImageMergeOpsV1{nx, nx, func(_ DBI, k []byte, _ uint64) (bool, error) { return string(k) != string(bad), nil }, math.MaxUint64}); ok || err != nil {
 			t.Fatalf("advanceRecordV1 bad=%x = (%v,%v), want (false,nil)", bad[:9], ok, err)
 		}
 	}
@@ -479,13 +479,13 @@ func TestTreeImageRangeMergeContinuesToLateErrorV1(t *testing.T) {
 	nLag1 := tircNodeKey(6, 1)
 	for _, bad := range [][]byte{k1, nLag1} {
 		mF := newImageRangeMergeV1(5, 6, 0)
-		nx := func(rank uint8, prefix, seek []byte) ([]byte, bool, error) {
+		nx := func(rank uint8, prefix, seek []byte, limit uint64) ([]byte, bool, error) {
 			if rank == 1 {
-				return nextByPrefix([][]byte{k1})(rank, prefix, seek)
+				return nextByPrefix([][]byte{k1})(rank, prefix, seek, limit)
 			}
-			return nextByPrefix([][]byte{nLag1})(rank, prefix, seek)
+			return nextByPrefix([][]byte{nLag1})(rank, prefix, seek, limit)
 		}
-		if ok, err := mF.finishV1(treeImageMergeOpsV1{nx, nx, func(_ DBI, k []byte) (bool, error) { return string(k) != string(bad), nil }}); ok || err != nil {
+		if ok, err := mF.finishV1(treeImageMergeOpsV1{nx, nx, func(_ DBI, k []byte, _ uint64) (bool, error) { return string(k) != string(bad), nil }, math.MaxUint64}); ok || err != nil {
 			t.Fatalf("finishV1 bad=%x = (%v,%v), want (false,nil)", bad[:9], ok, err)
 		}
 	}

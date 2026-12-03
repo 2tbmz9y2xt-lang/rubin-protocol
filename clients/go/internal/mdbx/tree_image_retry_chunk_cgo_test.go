@@ -372,7 +372,7 @@ func TestTreeImageRetryChunkLargeInterleavedMergeV1(t *testing.T) {
 	for i := range count {
 		keys[i] = seqKey(44, 5, uint32(i*2))
 	}
-	nextKey := func(_ uint8, _, seek []byte) ([]byte, bool, error) {
+	nextKey := func(_ uint8, _, seek []byte, _ uint64) ([]byte, bool, error) {
 		for _, k := range keys {
 			if bytes.Compare(k, seek) >= 0 {
 				return k, true, nil
@@ -380,7 +380,7 @@ func TestTreeImageRetryChunkLargeInterleavedMergeV1(t *testing.T) {
 		}
 		return nil, false, nil
 	}
-	ops := treeImageMergeOpsV1{oldNextKey: nextKey, nextKey: nextKey, oldEqual: func(DBI, []byte) (bool, error) { return true, nil }}
+	ops := treeImageMergeOpsV1{nextKey, nextKey, func(DBI, []byte, uint64) (bool, error) { return true, nil }, math.MaxUint64}
 	var m treeImageRangeMergeV1
 	if allocs := testing.AllocsPerRun(20, func() {
 		m = newImageRangeMergeV1(5, 6, 0)
@@ -563,14 +563,14 @@ func TestTreeImageRetryChunkHostileV1(t *testing.T) {
 	tircAssertEngineErr(t, requireScaledReadV1(&treePairReadBudgetV1{}, math.MaxUint64, 0), EngineCapacity, -30417)
 	// Extra 47-byte candidate key in drainCursorV1 returns mismatch in bounded steps without looping.
 	merge, oversized, calls := newImageRangeMergeV1(5, 6, 0), append(tircUTXOKey(5, 1), 1, 2, 3), 0
-	nextOversized := func(_ uint8, _, seek []byte) ([]byte, bool, error) {
+	nextOversized := func(_ uint8, _, seek []byte, _ uint64) ([]byte, bool, error) {
 		calls++
 		if bytes.Compare(oversized, seek) >= 0 {
 			return oversized, true, nil
 		}
 		return nil, false, nil
 	}
-	ok, err := merge.drainCursorV1(&merge.cursors[0][0], nil, treeImageMergeOpsV1{func(uint8, []byte, []byte) ([]byte, bool, error) { return nil, false, nil }, nextOversized, func(DBI, []byte) (bool, error) { return true, nil }})
+	ok, err := merge.drainCursorV1(&merge.cursors[0][0], nil, treeImageMergeOpsV1{func(uint8, []byte, []byte, uint64) ([]byte, bool, error) { return nil, false, nil }, nextOversized, func(DBI, []byte, uint64) (bool, error) { return true, nil }, math.MaxUint64})
 	if err != nil || ok || calls != 2 {
 		t.Fatalf("oversized candidate drainCursorV1 = (%v,%v,calls=%d), want (false,nil,2)", ok, err, calls)
 	}

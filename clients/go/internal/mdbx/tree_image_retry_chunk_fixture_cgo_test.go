@@ -351,6 +351,39 @@ func TestTreeImageRetryChunkFixtureLargerLagValueV1(t *testing.T) {
 	mustEnvironment(t, retry.r.err)
 }
 
+func TestTreeImageRetryChunkFixtureRangeBudgetV1(t *testing.T) {
+	s, _, _ := prunedTreeSeed(t, tircRetryOld(5))
+	value := make([]byte, 65560)
+	mustEnvironment(t, FixtureSeedRawRow(s, 1, tircUTXOKey(5, 1), value))
+	mustEnvironment(t, FixtureSeedRawRow(s, 1, append(tircUTXOKey(6, 1), 1, 2, 3, 4), value))
+	mustEnvironment(t, FixtureSeedRawRow(s, 8, append(tircNodeKey(6, 1), 1, 2), []byte{1}))
+	mustEnvironment(t, s.View(func(r *Reader) error {
+		read, err := treeBeginV1(s.env, false)
+		if read != nil {
+			defer func() { cleanup, _ := updateAbortOld(read); mustEnvironment(t, cleanup) }()
+		}
+		if err != nil {
+			return err
+		}
+		section := treeSectionV1{old: r.txn, handles: s.dbis}
+		for _, tc := range []struct {
+			rank, side int
+			exact      uint64
+		}{{0, 0, 131208}, {0, 1, 131216}, {1, 1, 145}} {
+			for _, limit := range [2]uint64{tc.exact, tc.exact - 1} {
+				section.pairReadLimit = limit
+				m := newImageRangeMergeV1(5, 6, r.maxKey)
+				c := &m.cursors[tc.rank][tc.side]
+				ok, err := m.drainCursorV1(c, nil, section.imageMergeOpsV1(read))
+				if limit == tc.exact && (!ok || err != nil) || limit < tc.exact && (ok || !errors.Is(err, errOperationReservationCapacity)) {
+					t.Fatalf("rank %d, generation %d, window %d: merge = (%v,%v), exact window %d", c.rank, tc.side+5, limit, ok, err, tc.exact)
+				}
+			}
+		}
+		return nil
+	}))
+}
+
 func tircAssertTerminalNext(t *testing.T, s *Store, want error) {
 	t.Helper()
 	called := false

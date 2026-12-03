@@ -208,7 +208,7 @@ func imageMergeErrV1(ok bool, err error, diag string) error {
 // runVerifyPassV1 runs prewrite (final=false) or final (final=true) verification against write_txn.
 func (st *treeRetryChunkStateV1) runVerifyPassV1(newReader func() *Reader, final bool, diag string) bool {
 	t, merge := st.section, newImageRangeMergeV1(st.targetCur, st.targetLag, st.maxKey)
-	mergeOps := treeImageMergeOpsV1{t.oldNextKeyInPrefixV1, t.nextKeyInPrefixV1, t.oldEqualV1}
+	mergeOps := t.imageMergeOpsV1(t.write)
 	onAdmit := func(rec TreeImageRecordV1) (bool, error) {
 		if st.mode == treeImageModeChunk {
 			ok, err := merge.advanceRecordV1(rec.Rows[0].DBI.Rank, rec.Rows[0].Key, rec.Rows[1].Key, mergeOps)
@@ -243,10 +243,7 @@ func (st *treeRetryChunkStateV1) runVerifyPassV1(newReader func() *Reader, final
 func (st *treeRetryChunkStateV1) verifyTargetEmptyV1(final bool, diag string) error {
 	empty, err := targetRangesEmptyV1(st.mode, st.targetCur, st.targetLag, st.section.rangeEmptyV1)
 	if err == nil && !final {
-		oldEmpty, oldErr := targetRangesEmptyV1(st.mode, st.targetCur, st.targetLag, func(rank uint8, p []byte) (bool, error) {
-			_, found, e := st.section.oldNextKeyInPrefixV1(rank, p, p)
-			return !found && e == nil, e
-		})
+		oldEmpty, oldErr := targetRangesEmptyV1(st.mode, st.targetCur, st.targetLag, st.section.oldRangeEmptyV1)
 		empty, err = empty && oldEmpty, oldErr
 	}
 	return imageMergeErrV1(empty, err, diag)
@@ -292,7 +289,7 @@ func (st *treeRetryChunkStateV1) runP5TruthV1(newReader func() *Reader, ops tree
 	oldOK, newOK, merge := true, true, newImageRangeMergeV1(st.targetCur, st.targetLag, st.maxKey)
 	onAdmit := func(rec TreeImageRecordV1) (bool, error) {
 		if st.mode == treeImageModeChunk {
-			untouchedOK, err := merge.advanceRecordV1(rec.Rows[0].DBI.Rank, rec.Rows[0].Key, rec.Rows[1].Key, treeImageMergeOpsV1{ops.oldNextKey, ops.nextKey, ops.oldEqual})
+			untouchedOK, err := merge.advanceRecordV1(rec.Rows[0].DBI.Rank, rec.Rows[0].Key, rec.Rows[1].Key, ops.merge)
 			if err != nil {
 				return true, imageMergeErrV1(false, err, "")
 			}
@@ -327,7 +324,7 @@ func (st *treeRetryChunkStateV1) evalTailP5V1(ops treeImageReadOpsV1, merge *tre
 	}
 	oldOK, newOK = all(oldOK, eqOld), all(newOK, eqNew)
 	if st.mode == treeImageModeChunk {
-		untouchedOK, err := merge.finishV1(treeImageMergeOpsV1{ops.oldNextKey, ops.nextKey, ops.oldEqual})
+		untouchedOK, err := merge.finishV1(ops.merge)
 		if err != nil {
 			return false, false, imageMergeErrV1(false, err, "")
 		}
