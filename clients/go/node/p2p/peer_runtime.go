@@ -9,6 +9,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"syscall"
 	"time"
 
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/node"
@@ -746,6 +747,44 @@ func (p *peer) readDeadlineAt(wallNow time.Time, includeCompact bool) time.Time 
 }
 
 func (p *peer) writePostHandshakeFrame(command string, payload []byte, absoluteDeadline time.Time) error {
+	return p.writeOutboundFrame(command, payload, absoluteDeadline, false)
+}
+
+type frameWriteProgress struct {
+	last  time.Time
+	bytes uint64
+}
+
+func (p *peer) writeOutboundFrame(command string, payload []byte, absoluteDeadline time.Time, optional bool) error {
+	if p.writeTerminal.Load() {
+		return net.ErrClosed
+	}
+	retire := true
+	defer func() {
+		if retire {
+			p.writeTerminal.Store(true)
+		}
+	}()
+	progress := frameWriteProgress{}
+	err := p.writeFrameBytes(command, payload, absoluteDeadline, &progress)
+	partial := progress.bytes != 0 && progress.bytes != uint64(wireHeaderSize)+uint64(len(payload))
+	retire = err != nil && (!optional || partial || terminalSocketError(err))
+	return err
+}
+
+func terminalSocketError(err error) bool {
+	for _, cause := range [...]error{
+		net.ErrClosed, io.ErrClosedPipe, io.EOF, syscall.EPIPE, syscall.ECONNRESET,
+		syscall.ECONNABORTED, syscall.ENOTCONN, syscall.ESHUTDOWN, syscall.ETIMEDOUT,
+	} {
+		if errors.Is(err, cause) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *peer) writeFrameBytes(command string, payload []byte, absoluteDeadline time.Time, progress *frameWriteProgress) error {
 	if uint64(len(payload)) > uint64(p.service.cfg.PeerRuntimeConfig.MaxMessageSize) {
 		return errors.New("message exceeds cap")
 	}
@@ -757,13 +796,13 @@ func (p *peer) writePostHandshakeFrame(command string, payload []byte, absoluteD
 	if absoluteDeadline.IsZero() {
 		absoluteDeadline = frameStart.Add(frameBudgetDuration(uint64(len(payload))))
 	}
-	lastProgress := frameStart
-	if err := p.writePostHandshakeChunk(header[:], &lastProgress, absoluteDeadline); err != nil {
+	progress.last = frameStart
+	if err := p.writePostHandshakeChunk(header[:], progress, absoluteDeadline); err != nil {
 		return err
 	}
 	for offset := 0; offset < len(payload); {
 		end := min(offset+streamReadChunkBytes, len(payload))
-		if err := p.writePostHandshakeChunk(payload[offset:end], &lastProgress, absoluteDeadline); err != nil {
+		if err := p.writePostHandshakeChunk(payload[offset:end], progress, absoluteDeadline); err != nil {
 			return err
 		}
 		offset = end
@@ -774,9 +813,9 @@ func (p *peer) writePostHandshakeFrame(command string, payload []byte, absoluteD
 	return nil
 }
 
-func (p *peer) writePostHandshakeChunk(chunk []byte, lastProgress *time.Time, absoluteDeadline time.Time) error {
+func (p *peer) writePostHandshakeChunk(chunk []byte, progress *frameWriteProgress, absoluteDeadline time.Time) error {
 	for len(chunk) > 0 {
-		deadline := earlierDeadline(absoluteDeadline, lastProgress.Add(boundedFrameStallBudget(p.service.cfg.PeerRuntimeConfig.WriteDeadline)))
+		deadline := earlierDeadline(absoluteDeadline, progress.last.Add(boundedFrameStallBudget(p.service.cfg.PeerRuntimeConfig.WriteDeadline)))
 		if frameDeadlineExpired(time.Now(), deadline) {
 			return os.ErrDeadlineExceeded
 		}
@@ -784,11 +823,13 @@ func (p *peer) writePostHandshakeChunk(chunk []byte, lastProgress *time.Time, ab
 			return err
 		}
 		n, err := p.conn.Write(chunk)
+		if n < 0 || n > len(chunk) {
+			progress.bytes = math.MaxUint64
+			return io.ErrShortWrite
+		}
 		if n > 0 {
-			if n > len(chunk) {
-				return io.ErrShortWrite
-			}
-			*lastProgress = time.Now()
+			progress.bytes += uint64(n)
+			progress.last = time.Now()
 			chunk = chunk[n:]
 		}
 		if err != nil {
@@ -919,18 +960,22 @@ func unknownCommandPolicyReason(err error) (string, bool) {
 func (p *peer) send(command string, payload []byte) error {
 	announcementHash, hasAnnouncement := compactAnnouncementHashForSentMessage(command, payload)
 	p.writeMu.Lock()
-	if hasAnnouncement {
-		p.beginCompactBlockAnnouncementSend(announcementHash)
+	defer p.writeMu.Unlock()
+	if !hasAnnouncement {
+		return p.writePostHandshakeFrame(command, payload, time.Time{})
 	}
-	err := p.writePostHandshakeFrame(command, payload, time.Time{})
-	if hasAnnouncement {
-		p.finishCompactBlockAnnouncementSend(announcementHash, err)
-	}
-	p.writeMu.Unlock()
-	if err != nil {
-		return err
-	}
-	return nil
+	p.beginCompactBlockAnnouncementSend(announcementHash)
+	err := net.ErrClosed
+	defer func() { p.finishCompactBlockAnnouncementSend(announcementHash, err) }()
+	err = p.writePostHandshakeFrame(command, payload, time.Time{})
+	return err
+}
+
+// sendOptional preserves a usable stream when a best-effort frame fails at a frame boundary.
+func (p *peer) sendOptional(command string, payload []byte) error {
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	return p.writeOutboundFrame(command, payload, time.Time{}, true)
 }
 
 func (p *peer) compactSendBarrier() {
