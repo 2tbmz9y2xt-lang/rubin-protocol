@@ -238,12 +238,12 @@ func (s *Service) admitBodyRound(ctx context.Context, config BodyRoundConfig, so
 	if !s.workAuthorized() {
 		return nil, errServiceClosed
 	}
+	if !bodyResolvedSourcesLive(sources) {
+		return nil, errBodySourceSet
+	}
 	roundDeadline, err := bodyRoundAdmission(now, config, sources)
 	if err != nil {
 		return nil, err
-	}
-	if !bodyResolvedSourcesLive(sources) {
-		return nil, errBodySourceSet
 	}
 	return req.captureBodyRoundLocked(s, ctx, config.Limits, now, roundDeadline, sources), nil
 }
@@ -465,6 +465,9 @@ func (r *BodyRound) checkAdmitLocked(ctx context.Context, ctxDone, roundDone <-c
 	if bodyChanClosed(roundDone) {
 		return nil, time.Time{}, bodyEndReason{ctx: r.ctx}
 	}
+	if !session.liveLocked() {
+		return nil, time.Time{}, bodyEndReason{err: errBodyDisconnected}
+	}
 	if hasMonotonicReading(now) != hasMonotonicReading(r.admissionTime) {
 		return nil, time.Time{}, bodyEndReason{err: errBodyPolicy}
 	}
@@ -482,15 +485,15 @@ func (r *BodyRound) admitLocked(ctx context.Context, sourceID string, spec bodyR
 		return nil, nil, bodyCommitUndo{}, nil, reason
 	}
 	retiredHead := req.retireEndedLocked(now)
+	if !session.liveLocked() {
+		return nil, nil, bodyCommitUndo{}, retiredHead, bodyEndReason{err: errBodyDisconnected}
+	}
 	deadline, err := r.attemptDeadline(now)
 	if err != nil {
 		return nil, nil, bodyCommitUndo{}, retiredHead, bodyEndReason{err: err}
 	}
 	if err := r.checkAssignableLocked(session, spec); err != nil {
 		return nil, nil, bodyCommitUndo{}, retiredHead, bodyEndReason{err: err}
-	}
-	if !session.liveLocked() {
-		return nil, nil, bodyCommitUndo{}, retiredHead, bodyEndReason{err: errBodyDisconnected}
 	}
 	inst := &bodyAttempt{round: *r, session: session, ctx: ctx, ctxDone: ctxDone, roundDone: roundDone, hash: spec.hash, wireBytes: spec.wireBytes, discovery: spec.discovery, deadline: deadline}
 	return inst, session.transport, r.commitLocked(inst, now), retiredHead, bodyEndReason{}
