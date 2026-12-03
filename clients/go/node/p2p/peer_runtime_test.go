@@ -138,6 +138,15 @@ func TestPeerWriteAtFrameBoundary(t *testing.T) {
 		{"payload outstanding", messageGetDAChunk, []byte{1}, wireHeaderSize, io.ErrShortWrite, true, true},
 		{"reset before header", messageGetDAChunk, []byte{1}, 0, fmt.Errorf("write: %w", syscall.ECONNRESET), true, true},
 		{"network lost established connection", messageGetDAChunk, []byte{1}, 0, fmt.Errorf("write: %w", syscall.ENETRESET), true, true},
+		{"saved connection refusal", messageGetAddr, nil, 0, fmt.Errorf("write: %w", syscall.ECONNREFUSED), true, true},
+		{"closed descriptor", messageGetAddr, nil, 0, os.ErrClosed, true, true},
+		{"closed network connection", messageGetAddr, nil, 0, net.ErrClosed, true, true},
+		{"end of stream", messageGetAddr, nil, 0, io.EOF, true, true},
+		{"interrupted write", messageGetAddr, nil, 0, syscall.EINTR, true, false},
+		{"would block", messageGetAddr, nil, 0, syscall.EWOULDBLOCK, true, false},
+		{"socket buffers busy", messageGetAddr, nil, 0, syscall.ENOBUFS, true, false},
+		{"temporary allocation failure", messageGetAddr, nil, 0, syscall.ENOMEM, true, false},
+		{"local deadline", messageGetAddr, nil, 0, os.ErrDeadlineExceeded, true, false},
 		{"broken pipe at full frame", messageGetAddr, nil, wireHeaderSize, syscall.EPIPE, true, true},
 		{"required send failure", messagePing, nil, 0, io.ErrShortWrite, false, true},
 	} {
@@ -178,6 +187,31 @@ func TestPeerWriteOptionalPayload(t *testing.T) {
 	must(t, p.send(messagePing, nil), "send after local size rejection")
 	requireEqual(t, len(conn.writeDeadlines), 4, "socket operations after local rejection")
 	requireEqual(t, conn.Len(), 3*wireHeaderSize+len(payload), "bytes after local rejection")
+}
+
+func TestPeerWriteAfterBlockRetryFailure(t *testing.T) {
+	p, conn := blockRetryPeer(blockRetryService(t, nil), "retry-peer")
+	conn.writeHook = func([]byte) (int, error) { return 0, io.ErrShortWrite }
+	var next error
+	conn.closeHook = func() { next = p.send(messagePing, nil) }
+	slot := &blockRetrySlot{ctx: t.Context(), deadline: time.Now().Add(time.Hour)}
+	require(t, !p.sendBlockRetry(slot), "failed retry reported a completed send")
+	requireEqual(t, next, net.ErrClosed, "next sender before underlying close")
+	requireEqual(t, len(conn.deadlines), 1, "deadline calls across retry failure")
+	requireEqual(t, len(conn.writes), 1, "socket writes across retry failure")
+}
+
+func TestPeerWritePublicationUnderLock(t *testing.T) {
+	p := newPeerRuntimeTestPeer(t)
+	conn := &scriptedConn{writes: []scriptedRead{{data: []byte{1}, err: io.ErrShortWrite}}}
+	p.conn = conn
+	p.writeMu.Lock()
+	err := p.writeOutboundFrame(messageGetAddr, nil, time.Time{}, true)
+	publishedBeforeUnlock := p.writeTerminal.Load()
+	p.writeMu.Unlock()
+	requireEqual(t, p.send(messagePing, nil), net.ErrClosed, "sender after lock handoff")
+	requireEqual(t, err, io.ErrShortWrite, "original frame error")
+	require(t, publishedBeforeUnlock, "failure was invisible to observers while the writer still held the lock")
 }
 
 func (timeoutErr) Error() string   { return "timeout" }

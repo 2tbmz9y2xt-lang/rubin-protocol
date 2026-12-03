@@ -9,6 +9,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"slices"
 	"syscall"
 	"time"
 
@@ -770,16 +771,16 @@ func (p *peer) writeOutboundFrame(command string, payload []byte, absoluteDeadli
 }
 
 func terminalSocketError(err error) bool {
-	for _, cause := range [...]error{
-		net.ErrClosed, os.ErrClosed, io.ErrClosedPipe, io.EOF, syscall.EBADF, syscall.ENOTSOCK,
-		syscall.EPIPE, syscall.ECONNRESET, syscall.ENETRESET, syscall.ECONNABORTED,
-		syscall.ENOTCONN, syscall.ESHUTDOWN, syscall.ETIMEDOUT,
-	} {
-		if errors.Is(err, cause) {
-			return true
-		}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		// A connected TCP socket may report a saved network error when it closes.
+		// Only interrupted writes and temporary resource pressure allow reuse.
+		return !slices.Contains([]syscall.Errno{
+			syscall.EINTR, syscall.EAGAIN, syscall.EWOULDBLOCK, syscall.ENOBUFS, syscall.ENOMEM,
+		}, errno)
 	}
-	return false
+	return errors.Is(err, net.ErrClosed) || errors.Is(err, os.ErrClosed) ||
+		errors.Is(err, io.ErrClosedPipe) || errors.Is(err, io.EOF)
 }
 
 func (p *peer) writeFrameBytes(command string, payload []byte, absoluteDeadline time.Time, progress *frameWriteProgress) error {
