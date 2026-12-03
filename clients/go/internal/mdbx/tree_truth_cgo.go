@@ -1103,12 +1103,10 @@ func (e *treePublicEntryV1) imageOldAuthorityRawV1() ([]byte, bool, error) {
 		return nil, true, treeEmptyCensus(e.old, s.dbis, s.config, s.databaseID, operationUpdate)
 	}
 	length := uint64(image.length)
-	minLength, maxLength := treeMetaBounds(2)
-	if !validRawValueLength(length, minLength, maxLength) {
+	_, maxLength := treeMetaBounds(2)
+	// The Authority envelope decoder requires at least 67 bytes.
+	if !validRawValueLength(length, 67, maxLength) {
 		return nil, true, treeIntegrity(operationUpdate, errSchema)
-	}
-	if length == 0 {
-		return []byte{}, true, nil
 	}
 	if err := e.hold.grow(length); err != nil {
 		return nil, false, mapImageCapacityErrV1(err)

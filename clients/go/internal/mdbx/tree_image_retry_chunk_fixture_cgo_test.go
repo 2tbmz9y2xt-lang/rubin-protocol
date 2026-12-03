@@ -169,9 +169,19 @@ func TestTreeImageRetryChunkFixtureOldAuthorityFundingV1(t *testing.T) {
 
 func TestTreeImageRetryChunkFixtureOldAuthorityShapeV1(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		mode uint32
-	}{{"present empty authority", 0}, {"null pointer with positive length", 17}, {"native width exceeds schema and Go int", 18}} {
+		name        string
+		mode        uint32
+		length      int
+		wantFunding bool
+	}{
+		{"present empty authority", 0, 0, false},
+		{"present one-byte authority", 0, 1, false},
+		{"authority one byte below minimum", 0, 66, false},
+		{"minimum authority length reaches funding", 0, 67, true},
+		{"null pointer with positive length", 17, 0, false},
+		{"native width exceeds schema and Go int", 18, 0, false},
+		{"native IO error before funding", 28, 0, false},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			old := tircRetryOld(5)
 			s, _, o := prunedTreeSeed(t, old)
@@ -181,25 +191,37 @@ func TestTreeImageRetryChunkFixtureOldAuthorityShapeV1(t *testing.T) {
 			var obsErr error
 			run := func() {
 				obs, obsErr = FixturePairReadObservation(s, nil, func() {
-					out = tircRunPub(s, o, LaneMaxBytes-1, 1, auth, 1, []treeImageRecordLaw{tircCounterRec(5, 6, false, make([]byte, 16))})
+					out = tircRunPub(s, o, LaneMaxBytes, 1, auth, 1, []treeImageRecordLaw{tircCounterRec(5, 6, false, make([]byte, 16))})
 				})
 			}
 			var ev fixtureLargeEvidence
 			var err error
 			if tc.mode == 0 {
-				mustEnvironment(t, FixtureSeedRawRow(s, 0, []byte{2}, []byte{}))
+				mustEnvironment(t, FixtureSeedRawRow(s, 0, []byte{2}, make([]byte, tc.length)))
 				run()
 			} else {
 				ev, err = fixtureLargeFault(s, tc.mode, 0, []byte{2}, run)
 			}
-			tircAssertTerminalNext(t, s, out.r.err)
+			if tc.wantFunding {
+				called := false
+				nextErr := s.View(func(*Reader) error { called = true; return nil })
+				if nextErr != nil || !called {
+					t.Fatalf("View after capacity refusal = (%v, callback=%v), want (nil,true)", nextErr, called)
+				}
+				treeNativeError(t, out.r.err, operationUpdate, EngineCapacity, -30417, "Update Batch exceeds bound", nil)
+			} else {
+				tircAssertTerminalNext(t, s, out.r.err)
+				switch tc.mode {
+				case 17:
+					treeNativeError(t, out.r.err, operationUpdate, EngineLocalInvariant, codeProblem, "mdbx_get returned invalid result shape", nil)
+				case 28:
+					treeNativeError(t, out.r.err, operationUpdate, EngineIO, 5, "error 5", nil)
+				default:
+					treeNativeIntegrity(t, out.r.err, operationUpdate, errSchema)
+				}
+			}
 			mustEnvironment(t, err)
 			mustEnvironment(t, obsErr)
-			if tc.mode == 17 {
-				treeNativeError(t, out.r.err, operationUpdate, EngineLocalInvariant, codeProblem, "mdbx_get returned invalid result shape", nil)
-			} else {
-				treeNativeIntegrity(t, out.r.err, operationUpdate, errSchema)
-			}
 			out.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
 			if tc.mode != 0 && ev.gets != 1 {
 				t.Fatalf("native fault observations = %d, want 1", ev.gets)
@@ -552,18 +574,27 @@ func TestTreeImageFirstInstallFixtureReadFailureAfterNativePutsV1(t *testing.T) 
 	publication := tiFirstInstallPub(tiFirstInstallAuthority(t, nil), stream, nil)
 	meta, pass := TreeSchemaV1DBIs()[0], 0
 	var getErr error
+	var puts, putsBeforeGet uint64
 	publication.Replay = func(r *Reader, yield func(TreeImageRecordV1) error) error {
 		pass++
+		if err := tiYieldStream(stream, yield); err != nil {
+			return err
+		}
 		if pass == 3 {
+			putsBeforeGet = puts
 			_, _, getErr = r.Get(meta, []byte{2})
 		}
-		return tiYieldStream(stream, yield)
+		return nil
 	}
 	var out tiOutcome
 	var obs PairReadObservation
 	var obsErr error
 	ev, err := fixtureLargeFault(s, 30, 0, []byte{2}, func() {
-		obs, obsErr = FixturePairReadObservation(s, nil, func() {
+		obs, obsErr = FixturePairReadObservation(s, func(site uint32) {
+			if site == 3 {
+				puts++
+			}
+		}, func() {
 			out = tiCall(s, o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) {
 				return publication, nil
 			})
@@ -572,8 +603,8 @@ func TestTreeImageFirstInstallFixtureReadFailureAfterNativePutsV1(t *testing.T) 
 	tircAssertTerminalNext(t, s, out.r.err)
 	mustEnvironment(t, err)
 	mustEnvironment(t, obsErr)
-	if pass != 3 || ev.gets != 3 || obs.Writes != 6 || ev.commits != 0 {
-		t.Fatalf("first-install passes=%d authority gets=%d puts=%d commits=%d, want (3,3,6,0)", pass, ev.gets, obs.Writes, ev.commits)
+	if pass != 3 || ev.gets != 3 || putsBeforeGet != 6 || obs.Writes != 6 || ev.commits != 0 {
+		t.Fatalf("first-install passes=%d authority gets=%d puts before Get=%d total puts=%d commits=%d, want (3,3,6,6,0)", pass, ev.gets, putsBeforeGet, obs.Writes, ev.commits)
 	}
 	treeNativeError(t, getErr, operationGet, EngineIO, 5, "error 5", nil)
 	if any(out.r.err) != any(getErr) {
