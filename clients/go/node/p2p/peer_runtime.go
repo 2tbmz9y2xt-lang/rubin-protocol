@@ -779,8 +779,12 @@ func terminalSocketError(err error) bool {
 			syscall.EINTR, syscall.EAGAIN, syscall.EWOULDBLOCK, syscall.ENOBUFS, syscall.ENOMEM,
 		}, errno)
 	}
+	var op *net.OpError
+	if errors.As(err, &op) {
+		return !errors.Is(err, os.ErrDeadlineExceeded) && !errors.Is(err, io.ErrShortWrite)
+	}
 	return errors.Is(err, net.ErrClosed) || errors.Is(err, os.ErrClosed) ||
-		errors.Is(err, io.ErrClosedPipe) || errors.Is(err, io.EOF)
+		errors.Is(err, io.ErrClosedPipe) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 func (p *peer) writeFrameBytes(command string, payload []byte, absoluteDeadline time.Time, progress *frameWriteProgress) error {
