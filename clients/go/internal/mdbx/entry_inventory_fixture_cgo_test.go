@@ -2971,16 +2971,18 @@ func eicHeaderCause(t *testing.T, raw, resultErr error, op engineOperation) {
 
 func eicProjectedPrior(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		height     uint64
-		branch     byte
-		mode, gets uint32
-		canonical  bool
-		last       [3]uint64
+		name          string
+		height        uint64
+		branch        byte
+		mode, gets    uint32
+		canonical     bool
+		last          [3]uint64
+		dependentRank uint8
+		dependentGets uint64
 	}{
-		{"disposable", 3, 2, 1, 2, false, [3]uint64{19, 7, 0}},
-		{"unowed-undo", 1440, 1, 30, 3, true, [3]uint64{17, 7, 3}},
-		{"unowed-body", 15120, 1, 30, 3, true, [3]uint64{17, 7, 3}},
+		{"disposable", 3, 2, 1, 2, false, [3]uint64{19, 7, 0}, 0, 0},
+		{"unowed-undo", 1440, 1, 30, 3, true, [3]uint64{17, 7, 3}, 5, 1441},
+		{"unowed-body", 15120, 1, 30, 3, true, [3]uint64{17, 7, 3}, 4, 15122},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, pair, x := eicHeaderOld(t, tc.height, tc.branch, 5, 7)
@@ -2993,6 +2995,9 @@ func eicProjectedPrior(t *testing.T) {
 			eicHeaderFrontier(t, f, a, tc.mode, tc.gets, tc.last)
 			if tc.canonical && a.probe.OldGets[7] != 11 {
 				t.Fatalf("rank-7 OLD point requests = %d, want 11", a.probe.OldGets[7])
+			}
+			if got := a.probe.OldGets[tc.dependentRank]; tc.canonical && got != tc.dependentGets {
+				t.Fatalf("rank-%d OLD point requests = %d, want %d", tc.dependentRank, got, tc.dependentGets)
 			}
 			eicHeaderPoint(t, a.failure, x, a.visitErr, a.result.err, operationGet, tc.canonical)
 		})
