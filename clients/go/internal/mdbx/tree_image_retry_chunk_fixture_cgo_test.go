@@ -62,6 +62,7 @@ func TestTreeImageRetryChunkFixturePostCloneRevalidateV1(t *testing.T) {
 				t.Fatalf("mutated=%v replays=%d held at abort=%d live after=%d, want (true,0,%d,0)", mutated, replays, heldAtAbort, out.live, wantHeld)
 			}
 			tiInvalidBatch(t, out.r.err)
+			out.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
 			retry := tircRunPub(s, o, 0, 1, retryAuth, 1, []treeImageRecordLaw{tircCounterRec(5, 6, false, zero16)})
 			retry.r.tuple(t, CommitTruthNew, UpdateStageCommitMayHaveCrossed, -1)
 			mustEnvironment(t, retry.r.err)
