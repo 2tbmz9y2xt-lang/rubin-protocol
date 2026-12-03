@@ -907,14 +907,22 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	info, config := &types.Info{Uses: map[*ast.Ident]types.Object{}, Defs: map[*ast.Ident]types.Object{}, Types: map[ast.Expr]types.TypeAndValue{}}, &types.Config{FakeImportC: true, DisableUnusedImportCheck: true, Error: func(error) {}, Importer: logicalMDBXStubImporter{native: native, scanner: scanner}}
 	consensusPackage, _ := config.Check("consensus", fset, files, info)
 	entryTypes := map[types.Object]bool{}
-	for _, name := range []string{"EntryRetainedRoleMetricsV1", "EntryRetainedMetricsValuesV1", "EntryRetainedMetricsV1", "EntryRetainedMetricsDamageV1", "EntryRetainedMetricsFailureV1"} {
+	for _, name := range []string{"EntryRetainedRoleMetricsV1", "EntryRetainedMetricsValuesV1", "EntryRetainedMetricsV1", "EntryRetainedMetricsDamageV1", "EntryRetainedMetricsFailureV1", "newEntryRetainedReducerV1", "classifyEntryReservationFailureV1"} {
 		obj := consensusPackage.Scope().Lookup(name)
-		logicalMDBXAssert(t, obj != nil && filepath.Base(fset.Position(obj.Pos()).Filename) == entrySource, "ENTRY reducer type %s", name)
+		logicalMDBXAssert(t, obj != nil && filepath.Base(fset.Position(obj.Pos()).Filename) == entrySource, "ENTRY reducer declaration %s", name)
 		entryTypes[obj] = true
 	}
 	entryValues := types.NewMethodSet(consensusPackage.Scope().Lookup("EntryRetainedMetricsV1").Type()).Lookup(consensusPackage, "ValuesV1")
 	logicalMDBXAssert(t, entryValues != nil, "ENTRY reducer ValuesV1 method")
 	entryTypes[entryValues.Obj()] = true
+	reducer := consensusPackage.Scope().Lookup("entryRetainedReducerV1")
+	logicalMDBXAssert(t, reducer != nil, "ENTRY reducer receiver")
+	entryMethods := types.NewMethodSet(types.NewPointer(reducer.Type()))
+	for _, name := range []string{"stepV1", "finalizeV1", "releaseV1"} {
+		method := entryMethods.Lookup(consensusPackage, name)
+		logicalMDBXAssert(t, method != nil && filepath.Base(fset.Position(method.Obj().Pos()).Filename) == entrySource, "ENTRY reducer method %s", name)
+		entryTypes[method.Obj()] = true
+	}
 	entryRetainedCensusUses(t, fset, info, entryTypes, entrySource)
 	names, declared, resolved := map[string]bool{"newLogicalMDBXStateView": true, "newLogicalMDBXMetadata": true, "logicalMDBXPlanToBatch": true, "genesisMDBXBatch": true, "Counters": true, "Lookup": true}, map[types.Object]bool{}, map[string]bool{}
 	for ident, object := range info.Defs {

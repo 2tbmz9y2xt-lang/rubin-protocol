@@ -447,16 +447,23 @@ func erReject(t *testing.T, prefix []entryTestRow, row entryTestRow, want byte, 
 	out, f, raw := r.finalizeV1(nil, nil)
 	erZero(t, out)
 	erCheck(t, f, want, nil)
-	logicalMDBXAssert(t, raw == nil && any(f.Cause) == any(err) && cap(r.arena) == 0 && cap(r.undo.outpoints) == 0, "refusal provenance or release: %+v / %v", f, raw)
+	logicalMDBXAssert(t, raw == nil && any(f.Cause) == any(err), "refusal provenance: %+v / %v", f, raw)
+	logicalMDBXAssert(t, r.arena == nil && r.undo.outpoints == nil && r.rawKey == nil,
+		"release retained arena=%t undo=%t raw key=%t", r.arena != nil, r.undo.outpoints != nil, r.rawKey != nil)
 	if access == 0 {
 		logicalMDBXAssert(t, reads == 0 && f.Source == nil, "out-of-domain row produced a read or provenance: %+v / %d", f, reads)
 		return f
 	}
 	expected := mdbx.EntryInventoryFailureV1{Source: row.Source, Artifact: row.Artifact, Role: row.Role, Access: access, Observation: 4, Generation: row.Generation, Height: row.Height, Hash: row.Hash, Key: key}
 	if row.Source == 16 && access == 2 {
+		logicalMDBXAssert(t, len(key) >= 8, "local state key width %d", len(key))
 		expected.Prefix = key[:8]
 	}
 	logicalMDBXAssert(t, f.Source != nil && erSameSource(*f.Source, expected), "local source %+v, want %+v", f.Source, expected)
+	if row.Source == 16 && access == 2 {
+		s := f.Source
+		logicalMDBXAssert(t, s != nil && len(s.Prefix) == 8 && len(s.Key) >= 8 && &s.Prefix[0] == &s.Key[0], "local state prefix lost its key backing")
+	}
 	wantReads := 0
 	if access == 3 {
 		wantReads = len(row.value)
@@ -819,12 +826,43 @@ func erOrder(t *testing.T) {
 		{"repeated obsolete", rows, erRow(19, 3, 0, z, 0).absent()},
 		{"decreasing obsolete", rows, erRow(19, 2, 0, z, 0).absent()},
 		{"orphan header", rows[:s17], dependent},
-		{"invalid forward header", invalid[:i+1], dependent},
+		{"invalid forward header", invalid[:i+1], erRow(20, 3, 0, z, 148)},
 		{"mismatched header", rows[:s20], distinct},
+		{"mismatched header height", rows[:s20], erRow(20, 3, 3, rows[s20].Hash, 148)},
 		{"late header", append(slices.Clone(rows[:s20]), rows[s20+1]), rows[s20]},
 		{"repeated raw key", rows[:s17], rows[s17-1]},
 	} {
 		t.Run(tc.name, func(t *testing.T) { e := tc.event; e.Key = bytes.Clone(e.Key); erReject(t, tc.before, e, 'a', 0) })
+	}
+	proved, reverse := rows[:s17+1], invalid[i+1]
+	body := erRow(21, 3, 1, [32]byte{2}, 150)
+	undo := erUndo(22, 3, 1, body.Hash)[0]
+	afterUndo := append(slices.Clone(proved), undo)
+	for _, family := range []struct {
+		event, invalid, wrongHash, wrongHeight, next entryTestRow
+		late                                       []entryTestRow
+	}{
+		{body, erRow(21, 3, 0, z, 150), erRow(21, 3, 1, h, 150), erRow(21, 3, 2, body.Hash, 150), reverse, afterUndo},
+		{undo, erUndo(22, 3, 0, z)[0], erUndo(22, 3, 1, h)[0], erUndo(22, 3, 2, body.Hash)[0], invalid[i+2], append(slices.Clone(afterUndo), reverse)},
+	} {
+		for _, tc := range []struct {
+			name        string
+			before      []entryTestRow
+			event, next entryTestRow
+		}{
+			{"orphan", rows[:s17], family.event, rows[s17]},
+			{"after invalid", invalid[:i+1], family.invalid, reverse},
+			{"mismatched hash", proved, family.wrongHash, family.event},
+			{"mismatched height", proved, family.wrongHeight, family.event},
+			{"late", family.late, family.event, family.next},
+			{"repeated", append(slices.Clone(proved), family.event), family.event, reverse},
+		} {
+			t.Run(fmt.Sprintf("%d/%s dependent", family.event.Source, tc.name), func(t *testing.T) {
+				event := tc.event
+				event.Key = bytes.Clone(event.Key)
+				erReject(t, tc.before, event, 'a', 0, tc.next)
+			})
+		}
 	}
 	for _, cut := range []int{3, 5, s6, s11, s11 + 2, len(rows) - 1} {
 		r := newEntryRetainedReducerV1(LimitsV1{})
@@ -1648,6 +1686,22 @@ func erNativeRequired(t *testing.T) {
 		edit(&f)
 		var r entryRetainedReducerV1
 		erNativeWant(t, &r, &f, syscall.EIO, 'a', nil)
+	}
+	for _, row := range []struct{ source, artifact uint8 }{{11, 6}, {12, 7}, {14, 7}} {
+		for _, obs := range []uint8{2, 4} {
+			for _, field := range []string{"generation", "height"} {
+				t.Run(fmt.Sprintf("selected %d/%d/%s", row.source, obs, field), func(t *testing.T) {
+					f := erNative(row.source, row.artifact, 0, 1, obs)
+					if field == "generation" {
+						f.Generation = 0
+					} else {
+						f.Height = math.MaxUint32 + 1
+					}
+					var r entryRetainedReducerV1
+					erNativeWant(t, &r, &f, ioCause, 'a', nil)
+				})
+			}
+		}
 	}
 	for _, s := range []uint8{1, 5, 7, 25, 26, 27, 28} {
 		a, role := uint8(2), uint8(1)
