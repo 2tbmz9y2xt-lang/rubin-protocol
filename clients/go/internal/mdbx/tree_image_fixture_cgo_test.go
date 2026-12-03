@@ -233,7 +233,8 @@ func tiAfter(t *testing.T, s *Store, o *OperationReservationOwner, kind Operatio
 // changes the Tag 1 publication, zero has the planner replace the caller
 // account with the zero value, want checks the returned primary, consumed
 // tells whether a successful abort consumes the Store, gets is the number
-// of meta DBI gets on ORIGINAL OLD and uncopied requires the call to allocate
+// of meta DBI gets on ORIGINAL OLD, charged expects a positive reservation,
+// and uncopied requires the call to allocate
 // fewer bytes than one copy of the seeded 1048577-byte meta key 0x02 value.
 type tiRow struct {
 	name     string
@@ -248,6 +249,7 @@ type tiRow struct {
 	consumed bool
 	gets     uint64
 	uncopied bool
+	charged  bool
 }
 
 // tiReleaseRetained registers a cleanup, run before the earlier registered Store.Close, that
@@ -313,6 +315,7 @@ func tiExclusionCase(t *testing.T, badNext, presentOld, badOld bool, oldGets uin
 			return p, nil
 		})
 	})
+	out.wantCharged = presentOld && !badNext
 	got := tiReturned(t, out)
 	switch {
 	case badOld:
@@ -449,7 +452,7 @@ func tiPublicationCase(t *testing.T, s *Store, o *OperationReservationOwner, row
 	}
 	p := &tiPlanner{replays: &replays, outcome: func(*Reader) (TreeImagePublicationV1, error) { return publication, nil }}
 	check := func(out tiOutcome) {
-		out.wantZero = row.zero
+		out.wantZero, out.wantCharged = row.zero, row.charged
 		returned = tiReturned(t, out)
 		row.want(t, tiDisposition(t, s, mode, row.consumed, returned, true))
 	}
@@ -497,7 +500,7 @@ func tiForeignIdentityHold(t *testing.T, hold uint64) {
 	replays := 0
 	publication := tiPublication(t, &replays)
 	p := &tiPlanner{replays: &replays, want02: encoded, want02Present: true, outcome: func(*Reader) (TreeImagePublicationV1, error) { return publication, nil }}
-	check := func(out tiOutcome) { tiInvalidBatch(t, tiDisposition(t, s, 0, false, tiReturned(t, out), true)) }
+	check := func(out tiOutcome) { tiInvalidBatch(t, tiDisposition(t, s, 0, false, tiReturnedCharged(t, out), true)) }
 	var out tiOutcome
 	tiReleaseRetained(t, s)
 	native := tiNative(t, s, o, 0, 0, nil, 1, func() { out = tiCall(s, o, LaneOperation, hold, p.imagePlan) })
@@ -544,7 +547,7 @@ func tiReadRows(t *testing.T) []tiRow {
 		{name: "invalid get result shape at census key 0x00", seed: empty, fault: 17, faultKey: []byte{0}, gets: 2, want: func(t *testing.T, err error) {
 			treeNativeError(t, err, operationUpdate, "LocalInvariant", -30779, "mdbx_get returned invalid result shape", nil)
 		}},
-		{name: "decode failure of a one-byte key 0x02", seed: func(t *testing.T, s *Store) { treeNativeSeed(t, s, 0, []byte{2}, []byte{0}) }, want: tiSchemaFailure, gets: 1},
+		{name: "decode failure of a one-byte key 0x02", seed: func(t *testing.T, s *Store) { treeNativeSeed(t, s, 0, []byte{2}, []byte{0}) }, want: tiSchemaFailure, gets: 1, charged: true},
 		{name: "width failure of a 1048577-byte key 0x02", seed: func(t *testing.T, s *Store) { treeNativeSeed(t, s, 0, []byte{2}, make([]byte, 1048577)) }, want: tiSchemaFailure, gets: 1, uncopied: true},
 	}
 	for i := range rows {

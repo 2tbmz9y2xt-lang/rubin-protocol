@@ -20,6 +20,8 @@ func TestTreeImageRetryChunkFixturePostCloneRevalidateV1(t *testing.T) {
 	oldRetry, zero16 := tircRetryOld(5), make([]byte, 16)
 	nextRetry := tircRetryNext(oldRetry)
 	retryAuth := tircEncode(t, nextRetry)
+	oldLen := uint64(len(tircEncode(t, oldRetry)))
+	fixed := uint64(len(retryAuth)) + 5280
 	badEnv := tircEncode(t, tircMut(nextRetry, func(a *TreeAuthorityV1) { a.Authority.NextGenerationID = 8 }))
 	validSwapEnv := tircEncode(t, tircMut(nextRetry, func(a *TreeAuthorityV1) { a.Progress.Payload = []byte("p1") }))
 	for _, tc := range []struct {
@@ -31,10 +33,14 @@ func TestTreeImageRetryChunkFixturePostCloneRevalidateV1(t *testing.T) {
 			s, _, o := prunedTreeSeed(t, oldRetry)
 			buf, postPlan, mutated, replays := bytes.Clone(retryAuth), false, false, 0
 			var out tiOutcome
+			var heldAtAbort uint64
 			_, obsErr := FixturePairReadObservation(s, func(site uint32) {
 				if site == 1 && postPlan && !mutated {
 					mutated = true
 					tc.mutate(buf)
+				}
+				if site == 4 {
+					heldAtAbort = FixtureReservationLive(o)
 				}
 			}, func() {
 				out = tiCall(s, o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) {
@@ -46,8 +52,12 @@ func TestTreeImageRetryChunkFixturePostCloneRevalidateV1(t *testing.T) {
 				})
 			})
 			mustEnvironment(t, obsErr)
-			if !mutated || replays != 0 || out.after.everPositive != tc.wantCharged {
-				t.Fatalf("mutated=%v replays=%d charged=%v, want (true,0,%v)", mutated, replays, out.after.everPositive, tc.wantCharged)
+			wantHeld := oldLen
+			if tc.wantCharged {
+				wantHeld += fixed
+			}
+			if !mutated || replays != 0 || heldAtAbort != wantHeld || !out.after.everPositive || out.live != 0 {
+				t.Fatalf("mutated=%v replays=%d held at abort=%d live after=%d, want (true,0,%d,0)", mutated, replays, heldAtAbort, out.live, wantHeld)
 			}
 			tiInvalidBatch(t, out.r.err)
 			if retryOut := tircRunPub(s, o, 0, 1, retryAuth, 1, []treeImageRecordLaw{tircCounterRec(5, 6, false, zero16)}); retryOut.r.err != nil {
@@ -74,9 +84,9 @@ func TestTreeImageRetryChunkFixturePostCloneRevalidateV1(t *testing.T) {
 				defer s.operations.Unlock()
 				truth, stage, _, _, gotErr = s.treeOriginalOldV1(func(e *treePublicEntryV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
 					return e.withAccountHoldV1(a, false, func(error) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
-						oldRaw, present, err := imageOldAuthorityRawV1(e.old, s.dbis, s.config, s.databaseID)
-						if err != nil || !present {
-							t.Fatalf("read old 0x02: present=%v err=%v", present, err)
+						oldRaw, _, err := e.imageOldAuthorityRawV1()
+						if err != nil || oldRaw == nil {
+							t.Fatalf("read old 0x02: value=%x error=%v", oldRaw, err)
 						}
 						mode, cur, lag, err, _ := e.admitPresentImageV1(oldRaw, &pub)
 						if err != nil {
@@ -94,6 +104,108 @@ func TestTreeImageRetryChunkFixturePostCloneRevalidateV1(t *testing.T) {
 			tiInvalidBatch(t, gotErr)
 			if retryOut := tircRunPub(s, o, 0, 1, retryAuth, 1, []treeImageRecordLaw{tircCounterRec(5, 6, false, zero16)}); retryOut.r.err != nil {
 				t.Fatalf("same-store retry after post-clone semantic refusal: %v", retryOut.r.err)
+			}
+		})
+	}
+}
+
+func TestTreeImageRetryChunkFixtureOldAuthorityFundingV1(t *testing.T) {
+	old := tircRetryOld(5)
+	next := tircRetryNext(old)
+	oldLen := uint64(len(tircEncode(t, old)))
+	retryAuth := tircEncode(t, next)
+	mismatch := tircEncode(t, tircMut(next, func(a *TreeAuthorityV1) {
+		a.SourceIntent = &TreeSourceIntentV1{Kind: TreeSourceIntentImageV1, Payload: []byte("different")}
+	}))
+	rec := tircCounterRec(5, 6, false, make([]byte, 16))
+	for _, tc := range []struct {
+		name        string
+		free        uint64
+		short       bool
+		limitShared bool
+	}{
+		{"lane one byte short before comparison", oldLen - 1, true, false},
+		{"shared one byte short before comparison", oldLen - 1, true, true},
+		{"exact coverage reaches comparison", oldLen, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, o := prunedTreeSeed(t, old)
+			var out tiOutcome
+			replays := 0
+			run := func(hold uint64) {
+				out = tiCall(s, o, LaneOperation, hold, func(*Reader) (TreeImagePublicationV1, error) {
+					return TreeImagePublicationV1{Tag: 1, Authority: mismatch, RecordLimit: 1, Replay: func(_ *Reader, yield func(TreeImageRecordV1) error) error {
+						replays++
+						return yield(tiLawToCgoRecord(rec))
+					}}, nil
+				})
+			}
+			obs, err := FixturePairReadObservation(s, nil, func() {
+				if tc.limitShared {
+					t.Run("with shared reservation", func(t *testing.T) {
+						reservationFill(t, o, specRMin-tc.free)
+						run(0)
+					})
+				} else {
+					run(LaneMaxBytes - tc.free)
+				}
+			})
+			retry := tircRunPub(s, o, 0, 1, retryAuth, 1, []treeImageRecordLaw{rec})
+			mustEnvironment(t, err)
+			if tc.short {
+				treeNativeError(t, out.r.err, operationUpdate, EngineCapacity, -30417, "Update Batch exceeds bound", nil)
+			} else {
+				tiInvalidBatch(t, out.r.err)
+			}
+			out.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
+			if obs.Gets != 1 || replays != 0 || obs.Writes != 0 {
+				t.Fatalf("OLD authority gets=%d replays=%d mutations=%d, want (1,0,0)", obs.Gets, replays, obs.Writes)
+			}
+			retry.r.tuple(t, CommitTruthNew, UpdateStageCommitMayHaveCrossed, -1)
+			mustEnvironment(t, retry.r.err)
+		})
+	}
+}
+
+func TestTreeImageRetryChunkFixtureOldAuthorityShapeV1(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode uint32
+	}{{"present empty authority", 0}, {"null pointer with positive length", 17}, {"native width exceeds schema and Go int", 18}} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := tircRetryOld(5)
+			s, _, o := prunedTreeSeed(t, old)
+			auth := tircEncode(t, tircRetryNext(old))
+			var out tiOutcome
+			var obs PairReadObservation
+			var obsErr error
+			run := func() {
+				obs, obsErr = FixturePairReadObservation(s, nil, func() {
+					out = tircRunPub(s, o, LaneMaxBytes-1, 1, auth, 1, []treeImageRecordLaw{tircCounterRec(5, 6, false, make([]byte, 16))})
+				})
+			}
+			var ev fixtureLargeEvidence
+			var err error
+			if tc.mode == 0 {
+				mustEnvironment(t, FixtureSeedRawRow(s, 0, []byte{2}, []byte{}))
+				run()
+			} else {
+				ev, err = fixtureLargeFault(s, tc.mode, 0, []byte{2}, run)
+			}
+			tircAssertTerminalNext(t, s, out.r.err)
+			mustEnvironment(t, err)
+			mustEnvironment(t, obsErr)
+			if tc.mode == 17 {
+				treeNativeError(t, out.r.err, operationUpdate, EngineLocalInvariant, codeProblem, "mdbx_get returned invalid result shape", nil)
+			} else {
+				treeNativeIntegrity(t, out.r.err, operationUpdate, errSchema)
+			}
+			out.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
+			if tc.mode != 0 && ev.gets != 1 {
+				t.Fatalf("native fault observations = %d, want 1", ev.gets)
+			}
+			if obs.Gets != 1 || ev.commits != 0 || obs.Writes != 0 {
+				t.Fatalf("invalid authority gets=%d commits=%d mutations=%d, want (1,0,0)", obs.Gets, ev.commits, obs.Writes)
 			}
 		})
 	}
@@ -431,6 +543,43 @@ func tircCheckP3ReadFailure(t *testing.T, key byte, afterWrite, overlapping bool
 		t.Fatalf("native read error identity: Reader.Get=%v yield=%v UpdateImageV1=%v", getErr, yieldErr, out.r.err)
 	}
 	out.r.tuple(t, CommitTruthOld, wantStage, -1)
+}
+
+func TestTreeImageFirstInstallFixtureReadFailureAfterNativePutsV1(t *testing.T) {
+	s, _, dbID := treeNativeStore(t)
+	o := reservationOwner(t, MinReservationLimit)
+	stream := tiCgoStream(t, dbID, [32]byte{1}, [32]byte{2})
+	publication := tiFirstInstallPub(tiFirstInstallAuthority(t, nil), stream, nil)
+	meta, pass := TreeSchemaV1DBIs()[0], 0
+	var getErr error
+	publication.Replay = func(r *Reader, yield func(TreeImageRecordV1) error) error {
+		pass++
+		if pass == 3 {
+			_, _, getErr = r.Get(meta, []byte{2})
+		}
+		return tiYieldStream(stream, yield)
+	}
+	var out tiOutcome
+	var obs PairReadObservation
+	var obsErr error
+	ev, err := fixtureLargeFault(s, 30, 0, []byte{2}, func() {
+		obs, obsErr = FixturePairReadObservation(s, nil, func() {
+			out = tiCall(s, o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) {
+				return publication, nil
+			})
+		})
+	})
+	tircAssertTerminalNext(t, s, out.r.err)
+	mustEnvironment(t, err)
+	mustEnvironment(t, obsErr)
+	if pass != 3 || ev.gets != 3 || obs.Writes != 6 || ev.commits != 0 {
+		t.Fatalf("first-install passes=%d authority gets=%d puts=%d commits=%d, want (3,3,6,0)", pass, ev.gets, obs.Writes, ev.commits)
+	}
+	treeNativeError(t, getErr, operationGet, EngineIO, 5, "error 5", nil)
+	if any(out.r.err) != any(getErr) {
+		t.Fatalf("first-install error = %v, want the original Get error %v", out.r.err, getErr)
+	}
+	out.r.tuple(t, CommitTruthOld, UpdateStageWriteStartedDefinitelyPrecommit, -1)
 }
 
 func TestTreeImageRetryChunkFixtureSectionStagesV1(t *testing.T) {

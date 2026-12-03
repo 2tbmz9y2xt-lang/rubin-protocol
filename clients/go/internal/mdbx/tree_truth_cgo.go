@@ -1089,22 +1089,32 @@ func imageOldLenV1(old *C.MDBX_txn, dbis [9]C.MDBX_dbi, key []byte) (uint64, err
 // imageOldPresenceV1 reads ORIGINAL OLD presence and byte length for one DBI key without borrowing bytes.
 func imageOldPresenceV1(old *C.MDBX_txn, dbis [9]C.MDBX_dbi, dbi DBI, key []byte) (bool, uint64, error) {
 	image, err := updateNativeImage(old, dbis[dbi.Rank], key)
-	if err != nil {
-		return false, 0, err
-	}
-	return image.present, uint64(image.length), nil
+	return image.present, uint64(image.length), err
 }
 
-// imageOldAuthorityRawV1 borrows ORIGINAL OLD meta key 0x02 bytes without copying, or verifies exact emptiness if absent.
-func imageOldAuthorityRawV1(old *C.MDBX_txn, dbis [9]C.MDBX_dbi, cfg ConfigV1, id [32]byte) ([]byte, bool, error) {
-	view, err := treeReadPointV1(old, dbis[0], []byte{2})
+// imageOldAuthorityRawV1 funds OLD authority bytes before borrowing them. Only an absent row returns nil without error.
+func (e *treePublicEntryV1) imageOldAuthorityRawV1() ([]byte, bool, error) {
+	s := e.store
+	image, err := updateNativeImage(e.old, s.dbis[0], []byte{2})
 	if err != nil {
-		return nil, false, err
+		return nil, true, err
 	}
-	if !view.present {
-		return nil, false, treeEmptyCensus(old, dbis, cfg, id, operationUpdate)
+	if !image.present {
+		return nil, true, treeEmptyCensus(e.old, s.dbis, s.config, s.databaseID, operationUpdate)
 	}
-	return view.value, true, nil
+	length := uint64(image.length)
+	minLength, maxLength := treeMetaBounds(2)
+	if !validRawValueLength(length, minLength, maxLength) {
+		return nil, true, treeIntegrity(operationUpdate, errSchema)
+	}
+	if length == 0 {
+		return []byte{}, true, nil
+	}
+	if err := e.hold.grow(length); err != nil {
+		return nil, false, mapImageCapacityErrV1(err)
+	}
+	view, err := treeBorrowV1(image)
+	return view.value, true, err
 }
 
 // writeLiteralV1 writes one absent-prior literal row and fuses final equality on write_txn.

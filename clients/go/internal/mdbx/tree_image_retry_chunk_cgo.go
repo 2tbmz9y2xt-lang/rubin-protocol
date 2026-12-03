@@ -5,7 +5,6 @@ package mdbx
 import (
 	"bytes"
 	"crypto/sha3"
-	"encoding/binary"
 	"errors"
 	"sync"
 )
@@ -56,7 +55,9 @@ func (e *treePublicEntryV1) finishPresentImageV1(oldRaw []byte, inspectedHash [3
 	if sha3.Sum256(authorityBytes) != inspectedHash || recheckErr != nil || !ok {
 		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, e.store.abortReadLocked(e.old, updateInvalidBatch(), false)
 	}
-	w, maxKey, unwind, err := e.runRetryChunkPreflightV1(mode, targetCur, targetLag, uint64(len(oldRaw)), publication, authorityBytes)
+	oldLen := uint64(len(oldRaw))
+	_ = e.hold.shrink(oldLen)
+	w, maxKey, unwind, err := e.runRetryChunkPreflightV1(mode, targetCur, targetLag, oldLen, publication, authorityBytes)
 	if err != nil || unwind.kind != 0 {
 		return CommitTruthOld, UpdateStagePrewrite, -1, unwind, err
 	}
@@ -98,15 +99,7 @@ func (e *treePublicEntryV1) fundRetryChunkRecordV1(mu *sync.Mutex, budget *treeP
 		}
 		oldLens[i] = length
 	}
-	row := rec.Rows[0]
-	if !row.BeforePresent {
-		return false, mapImageCapacityErrV1(budget.requireV1(uint64(len(row.Literal))))
-	}
-	var floor uint64
-	if row.AfterKind == AfterLiteral {
-		floor = uint64(len(row.Literal))
-	}
-	return false, requireScaledReadV1(budget, max(oldLens[0], oldLens[1]), floor)
+	return false, requireScaledReadV1(budget, max(oldLens[0], oldLens[1]), uint64(len(rec.Rows[0].Literal)))
 }
 
 // requireScaledReadV1 funds max(2*oldMax, floor), mapping overflow or capacity refusal to EngineCapacity.
@@ -222,8 +215,7 @@ func (st *treeRetryChunkStateV1) runVerifyPassV1(newReader func() *Reader, final
 	t, merge := st.section, newImageRangeMergeV1(st.targetCur, st.targetLag, st.maxKey)
 	onAdmit := func(mu *sync.Mutex, rec TreeImageRecordV1) (bool, error) {
 		if st.mode == treeImageModeChunk {
-			ops := sectionMergeOpsV1(t, mu)
-			ok, err := merge.advanceRecordV1(rec.Rows[0].DBI.Rank, rec.Rows[0].Key, rec.Rows[1].Key, treeImageMergeOpsV1{ops.oldNextKey, ops.nextKey, ops.oldEqual})
+			ok, err := merge.advanceRecordV1(rec.Rows[0].DBI.Rank, rec.Rows[0].Key, rec.Rows[1].Key, sectionMergeOpsV1(t, mu))
 			if err := imageMergeErrV1(ok, err, diag); err != nil {
 				return true, err
 			}
@@ -241,8 +233,7 @@ func (st *treeRetryChunkStateV1) runVerifyPassV1(newReader func() *Reader, final
 			return err
 		}
 		if st.mode == treeImageModeChunk {
-			ops := sectionMergeOpsV1(t, nil)
-			ok, err := merge.finishV1(treeImageMergeOpsV1{ops.oldNextKey, ops.nextKey, ops.oldEqual})
+			ok, err := merge.finishV1(sectionMergeOpsV1(t, nil))
 			if err := imageMergeErrV1(ok, err, diag); err != nil {
 				return err
 			}
@@ -376,13 +367,13 @@ func evalRetryChunkRecordP5V1(rec TreeImageRecordV1, ops treeImageReadOpsV1, old
 	return oldOK, newOK, nil
 }
 
-// sectionMergeOpsV1 adapts treeSectionV1 into treeImageReadOpsV1 for bounded cursor merge.
-func sectionMergeOpsV1(t *treeSectionV1, mu *sync.Mutex) treeImageReadOpsV1 {
+// sectionMergeOpsV1 binds the section's bounded cursor reads and equality check.
+func sectionMergeOpsV1(t *treeSectionV1, mu *sync.Mutex) treeImageMergeOpsV1 {
 	ops := treeImageReadOpsV1{oldNextKey: t.oldNextKeyInPrefixV1, nextKey: t.nextKeyInPrefixV1, oldEqual: t.oldEqualV1}
 	if mu != nil {
-		return guardRetryChunkOpsV1(mu, ops)
+		ops = guardRetryChunkOpsV1(mu, ops)
 	}
-	return ops
+	return treeImageMergeOpsV1{ops.oldNextKey, ops.nextKey, ops.oldEqual}
 }
 
 // guardRetryChunkOpsV1 serializes ORIGINAL OLD readback operations with Reader reads under mu.
@@ -397,20 +388,9 @@ func guardRetryChunkOpsV1(mu *sync.Mutex, ops treeImageReadOpsV1) treeImageReadO
 
 // targetRangesEmptyV1 checks target emptiness on ranks {1,2,7,8} for retry or {2,7} for chunk.
 func targetRangesEmptyV1(mode uint8, targetCur, targetLag uint64, rangeEmpty func(uint8, []byte) (bool, error)) (bool, error) {
-	ranks, allEmpty := imageOwnedRanks[:], true
+	ranks := imageOwnedRanks[:]
 	if mode == treeImageModeChunk {
 		ranks = imageChunkEmptyRanks[:]
 	}
-	var prefix [8]byte
-	for _, rank := range ranks {
-		for _, gen := range [2]uint64{targetCur, targetLag} {
-			binary.BigEndian.PutUint64(prefix[:], gen)
-			empty, err := rangeEmpty(rank, prefix[:])
-			if err != nil {
-				return false, err
-			}
-			allEmpty = allEmpty && empty
-		}
-	}
-	return allEmpty, nil
+	return imageRangesEmptyV1(ranks, []uint64{targetCur, targetLag}, rangeEmpty)
 }

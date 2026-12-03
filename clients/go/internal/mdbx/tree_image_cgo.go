@@ -99,7 +99,7 @@ type TreeImageRecordV1 struct {
 // CommitTruthNew, else CommitTruthUnknown. Unwind aborts the active snapshot once and leaves Store OPEN only on clean
 // pre-commit unwind with nil primary; hold releases once on exit and original panic or runtime.Goexit resumes.
 //
-// For present meta key 0x02, both ORIGINAL OLD key 0x02 and publication.Authority are inspected zero-copy before hold growth:
+// For present meta key 0x02, the full OLD length is reserved before zero-copy comparison and through revalidation of the NEW clone.
 // Tag 1 retry (NONE/RECOVERY_REQUIRED with SourceIntent -> REPLAY/RECOVERY_REQUIRED/IMAGE/PARTIAL, NextGenerationID=OLD+2,
 // one zero Kind 1 counter pair) and Tag 2 chunk (preserving envelope except Progress.Payload, Kind 1 counter/UTXO/node pairs)
 // enforce presence synthesis (KEYEXIST/NOTFOUND), map reservation refusals (fixed, 2*len(OLD_0x02), per-record, 131,208B
@@ -134,7 +134,7 @@ func (e *treePublicEntryV1) publicationV1(lane bool, saved error, planner func(*
 }
 
 // publicationDispatchV1 gates descriptor checks, saved hold closure refusal, meta key 0x02 read,
-// and Tag 1 first-install, Tag 1 retry, or Tag 2 chunk dispatch before reservation growth, Authority copy, or Replay.
+// and Tag 1 first-install, Tag 1 retry, or Tag 2 chunk dispatch before Authority copy or Replay.
 func (e *treePublicEntryV1) publicationDispatchV1(lane bool, saved error, publication *TreeImagePublicationV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
 	s := e.store
 	firstInstallOK, inspectedHash, ok := publicationDescriptorV1(lane, publication)
@@ -146,19 +146,19 @@ func (e *treePublicEntryV1) publicationDispatchV1(lane bool, saved error, public
 		publication.Authority = nil
 		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, saved, false)
 	}
-	oldRaw, present, err := imageOldAuthorityRawV1(e.old, s.dbis, s.config, s.databaseID)
+	oldRaw, infra, err := e.imageOldAuthorityRawV1()
 	if err != nil {
 		publication.Authority = nil
-		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, err, true)
+		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, err, infra)
 	}
-	if !present {
-		if !firstInstallOK {
-			publication.Authority = nil
-			return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, updateInvalidBatch(), false)
-		}
+	if oldRaw != nil {
+		return e.dispatchPresentImageV1(oldRaw, inspectedHash, publication)
+	}
+	if firstInstallOK {
 		return e.runFirstInstallV1(publication)
 	}
-	return e.dispatchPresentImageV1(oldRaw, inspectedHash, publication)
+	publication.Authority = nil
+	return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, updateInvalidBatch(), false)
 }
 
 // publicationDescriptorV1 checks Tag 1..4, non-nil Replay, positive RecordLimit, lane ceiling,
@@ -468,10 +468,15 @@ func evalImageTailP5V1(authorityBytes []byte, ops treeImageReadOpsV1, oldOK, new
 
 // allImageRangesEmptyV1 scans ranks 1, 2, 7, and 8 for generations 1..4 without early exit.
 func allImageRangesEmptyV1(rangeEmpty func(rank uint8, prefix []byte) (bool, error)) (bool, error) {
+	return imageRangesEmptyV1(imageOwnedRanks[:], []uint64{1, 2, 3, 4}, rangeEmpty)
+}
+
+// imageRangesEmptyV1 reads the listed prefixes in order, even after finding a nonempty one.
+func imageRangesEmptyV1(ranks []uint8, generations []uint64, rangeEmpty func(uint8, []byte) (bool, error)) (bool, error) {
 	allEmpty := true
 	var prefix [8]byte
-	for _, rank := range imageOwnedRanks {
-		for gen := uint64(1); gen <= 4; gen++ {
+	for _, rank := range ranks {
+		for _, gen := range generations {
 			binary.BigEndian.PutUint64(prefix[:], gen)
 			empty, err := rangeEmpty(rank, prefix[:])
 			if err != nil {
@@ -574,12 +579,14 @@ type treeImageStreamV1 interface {
 
 // runImageReplayPassV1 runs one Replay pass with fresh expiring Reader and first-install sink guards.
 func runImageReplayPassV1(dbID [32]byte, publication *TreeImagePublicationV1, newReader func() *Reader, onAdmit func(*sync.Mutex, TreeImageRecordV1) (bool, error), onGoexit func(error, bool)) (treeUnwindV1, error, bool) {
+	reader := newReader()
 	stream := &treeImageStreamLaw{databaseID: dbID, limit: publication.RecordLimit}
-	return runImageStreamPassV1(stream, publication, newReader, onAdmit, false, onGoexit)
+	sink := &treeImageSinkV1{oldMu: &reader.getMu, stream: stream, onAdmit: onAdmit}
+	return runImageSinkPassV1(reader, sink, publication, onGoexit)
 }
 
 // runImageStreamPassV1 refuses recorded Reader failures before applying records and serializes retry and chunk writes with Reader calls.
-func runImageStreamPassV1(stream treeImageStreamV1, publication *TreeImagePublicationV1, newReader func() *Reader, onAdmit func(*sync.Mutex, TreeImageRecordV1) (bool, error), writePass bool, onGoexit func(error, bool)) (treeUnwindV1, error, bool) {
+func runImageStreamPassV1(stream *treeImageRetryChunkStreamLaw, publication *TreeImagePublicationV1, newReader func() *Reader, onAdmit func(*sync.Mutex, TreeImageRecordV1) (bool, error), writePass bool, onGoexit func(error, bool)) (treeUnwindV1, error, bool) {
 	reader := newReader()
 	sink := &treeImageSinkV1{oldMu: &reader.getMu, stream: stream, onAdmit: func(mu *sync.Mutex, rec TreeImageRecordV1) (bool, error) {
 		mu.Lock()
@@ -594,12 +601,12 @@ func runImageStreamPassV1(stream treeImageStreamV1, publication *TreeImagePublic
 		}
 		return onAdmit(mu, rec)
 	}}
-	sink.active.Store(true)
 	return runImageSinkPassV1(reader, sink, publication, onGoexit)
 }
 
 // runImageSinkPassV1 runs one Replay pass over reader and sink, closing yield and Reader admission in the Replay defer before draining in-flight yields and retiring reader.
 func runImageSinkPassV1(reader *Reader, sink *treeImageSinkV1, publication *TreeImagePublicationV1, onGoexit func(error, bool)) (treeUnwindV1, error, bool) {
+	sink.active.Store(true)
 	returned, sinkInfra, refusal := false, false, error(nil)
 	defer func() {
 		if !returned {

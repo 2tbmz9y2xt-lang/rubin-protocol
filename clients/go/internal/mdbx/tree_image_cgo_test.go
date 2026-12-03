@@ -490,7 +490,10 @@ func tiAdmissionReadHold(t *testing.T, present bool, hold uint64) {
 	replays := 0
 	publication := tiPublication(t, &replays)
 	p := &tiPlanner{replays: &replays, want02: beforeValue, want02Present: beforePresent, outcome: func(*Reader) (TreeImagePublicationV1, error) { return publication, nil }}
-	check := func(out tiOutcome) { tiInvalidBatch(t, tiReturned(t, out)) }
+	check := func(out tiOutcome) {
+		out.wantCharged = present
+		tiInvalidBatch(t, tiReturned(t, out))
+	}
 	check(tiCall(s, o, LaneOperation, hold, p.imagePlan))
 	if p.calls != 1 || replays != 0 {
 		t.Fatalf("planner %d replay %d", p.calls, replays)
@@ -836,7 +839,10 @@ func tiRunZeroReplayRefusal(t *testing.T, s *Store, o *OperationReservationOwner
 	replays := 0
 	pub := TreeImagePublicationV1{Tag: tag, Authority: auth, RecordLimit: 6, Replay: func(*Reader, func(TreeImageRecordV1) error) error { replays++; return nil }}
 	p := &tiPlanner{replays: &replays, want02: want02, want02Present: wantPresent, outcome: func(*Reader) (TreeImagePublicationV1, error) { return pub, nil }}
-	check := func(out tiOutcome) { tiInvalidBatch(t, tiReturned(t, out)) }
+	check := func(out tiOutcome) {
+		out.wantCharged = wantPresent
+		tiInvalidBatch(t, tiReturned(t, out))
+	}
 	check(tiCall(s, o, LaneOperation, 1, p.imagePlan))
 	if p.calls != 1 || replays != 0 || reservationLive(o) != 0 {
 		t.Fatalf("calls %d replays %d live %d", p.calls, replays, reservationLive(o))
@@ -892,7 +898,7 @@ func tiAdmissionFirstInstallPass(t *testing.T) {
 					t.Fatalf("yield[%d]=%v", yieldIdx, yieldErr)
 				}
 				tiAssertFirstInstallCommitted(t, s, o, path, out, replays, v.raw, dbID, chainID, genesisHash, orig00, orig01, orig03, false)
-				tiInvalidBatch(t, tiReturned(t, tiCall(s, o, LaneOperation, hold, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })))
+				tiInvalidBatch(t, tiReturnedCharged(t, tiCall(s, o, LaneOperation, hold, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })))
 				if replays != 4 || reservationLive(o) != 0 {
 					t.Fatalf("repeat replays=%d live=%d, want replays 4", replays, reservationLive(o))
 				}
@@ -1325,7 +1331,7 @@ func TestTreeImagePublicationV1(t *testing.T) {
 			if p.calls != 1 {
 				t.Fatalf("calls=%d, want 1", p.calls)
 			}
-			tiOpenNext(t, s, o, LaneOperation, 1, p, func(nextOut tiOutcome) { tiInvalidBatch(t, tiReturned(t, nextOut)) }, nil, nil)
+			tiOpenNext(t, s, o, LaneOperation, 1, p, func(nextOut tiOutcome) { tiInvalidBatch(t, tiReturnedCharged(t, nextOut)) }, nil, nil)
 			if p.calls != 2 || repeatReplays != 0 {
 				t.Fatalf("repeat planner calls=%d replays=%d", p.calls, repeatReplays)
 			}
@@ -1692,7 +1698,7 @@ func TestTreeImageReservationV1(t *testing.T) {
 				if row.present {
 					s, _, _ = prunedTreeSeed(t, prunedTreeEnvelope(StorageProfileArchiveV1, StoragePhaseNoneV1, StorageLifecycleStableV1, 0))
 				}
-				out, replays, _, _ := runBounded(t, s, 5791, 0, false, row.tag, row.auth, recs)
+				out, replays, _, _ := runBounded(t, s, 5791, 0, row.present, row.tag, row.auth, recs)
 				tiInvalidBatch(t, tiReturned(t, out))
 				if replays != 0 {
 					t.Fatalf("replays=%d, want 0", replays)
