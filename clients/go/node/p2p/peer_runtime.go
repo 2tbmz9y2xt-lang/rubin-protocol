@@ -771,8 +771,9 @@ func (p *peer) writeOutboundFrame(command string, payload []byte, absoluteDeadli
 
 func terminalSocketError(err error) bool {
 	for _, cause := range [...]error{
-		net.ErrClosed, io.ErrClosedPipe, io.EOF, syscall.EPIPE, syscall.ECONNRESET,
-		syscall.ECONNABORTED, syscall.ENOTCONN, syscall.ESHUTDOWN, syscall.ETIMEDOUT,
+		net.ErrClosed, os.ErrClosed, io.ErrClosedPipe, io.EOF, syscall.EBADF, syscall.ENOTSOCK,
+		syscall.EPIPE, syscall.ECONNRESET, syscall.ENETRESET, syscall.ECONNABORTED,
+		syscall.ENOTCONN, syscall.ESHUTDOWN, syscall.ETIMEDOUT,
 	} {
 		if errors.Is(err, cause) {
 			return true
@@ -822,6 +823,9 @@ func (p *peer) writePostHandshakeChunk(chunk []byte, progress *frameWriteProgres
 		n, err := p.conn.Write(chunk)
 		if n < 0 || n > len(chunk) {
 			progress.bytes = math.MaxUint64
+			if n < 0 && err != nil {
+				return err
+			}
 			return io.ErrShortWrite
 		}
 		if n > 0 {
