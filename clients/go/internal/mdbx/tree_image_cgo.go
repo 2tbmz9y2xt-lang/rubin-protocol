@@ -581,26 +581,15 @@ type treeImageStreamV1 interface {
 func runImageReplayPassV1(dbID [32]byte, publication *TreeImagePublicationV1, newReader func() *Reader, onAdmit func(*sync.Mutex, TreeImageRecordV1) (bool, error), onGoexit func(error, bool)) (treeUnwindV1, error, bool) {
 	reader := newReader()
 	stream := &treeImageStreamLaw{databaseID: dbID, limit: publication.RecordLimit}
-	sink := &treeImageSinkV1{oldMu: &reader.getMu, stream: stream, onAdmit: onAdmit}
+	sink := &treeImageSinkV1{stream: stream, onAdmit: func(rec TreeImageRecordV1) (bool, error) {
+		return onAdmit(&reader.getMu, rec)
+	}}
 	return runImageSinkPassV1(reader, sink, publication, onGoexit)
 }
 
-// runImageStreamPassV1 refuses recorded Reader failures before applying records and serializes retry and chunk writes with Reader calls.
-func runImageStreamPassV1(stream *treeImageRetryChunkStreamLaw, publication *TreeImagePublicationV1, newReader func() *Reader, onAdmit func(*sync.Mutex, TreeImageRecordV1) (bool, error), writePass bool, onGoexit func(error, bool)) (treeUnwindV1, error, bool) {
-	reader := newReader()
-	sink := &treeImageSinkV1{oldMu: &reader.getMu, stream: stream, onAdmit: func(mu *sync.Mutex, rec TreeImageRecordV1) (bool, error) {
-		mu.Lock()
-		failure := reader.failure
-		if writePass {
-			defer mu.Unlock()
-		} else {
-			mu.Unlock()
-		}
-		if failure != nil {
-			return true, failure
-		}
-		return onAdmit(mu, rec)
-	}}
+// runImageStreamPassV1 serializes retry and chunk record admission with Reader calls.
+func runImageStreamPassV1(stream *treeImageRetryChunkStreamLaw, publication *TreeImagePublicationV1, reader *Reader, onAdmit func(TreeImageRecordV1) (bool, error), onGoexit func(error, bool)) (treeUnwindV1, error, bool) {
+	sink := &treeImageSinkV1{reader: reader, stream: stream, onAdmit: onAdmit}
 	return runImageSinkPassV1(reader, sink, publication, onGoexit)
 }
 
@@ -643,11 +632,11 @@ func finishImagePassV1(reader *Reader, refusal error, sinkInfra bool, providerEr
 type treeImageSinkV1 struct {
 	active  atomic.Bool
 	mu      sync.Mutex
-	oldMu   *sync.Mutex
+	reader  *Reader
 	stream  treeImageStreamV1
 	refusal error
 	infra   bool
-	onAdmit func(*sync.Mutex, TreeImageRecordV1) (bool, error)
+	onAdmit func(TreeImageRecordV1) (bool, error)
 }
 
 // yield validates one synchronous record view, latching and returning the first refusal.
@@ -663,25 +652,33 @@ func (s *treeImageSinkV1) yield(rec TreeImageRecordV1) error {
 	if s.refusal != nil {
 		return s.refusal
 	}
-	if err := s.stream.admitRecord(treeImageRecordToLaw(rec)); err != nil {
-		s.refusal = mapTreeImageLawError(err)
-		s.releaseCallbacksLocked()
-		return s.refusal
-	}
-	if s.onAdmit != nil {
-		if infra, err := s.onAdmit(s.oldMu, rec); err != nil {
-			s.refusal, s.infra = err, infra
-			s.releaseCallbacksLocked()
-			return s.refusal
+	if reader := s.reader; reader != nil {
+		reader.getMu.Lock()
+		defer reader.getMu.Unlock()
+		if err := reader.failure; err != nil {
+			return s.refuse(err, true)
 		}
+	}
+	if err := s.stream.admitRecord(treeImageRecordToLaw(rec)); err != nil {
+		return s.refuse(mapTreeImageLawError(err), false)
+	}
+	if infra, err := s.onAdmit(rec); err != nil {
+		return s.refuse(err, infra)
 	}
 	return nil
 }
 
-// releaseCallbacksLocked drops captured pass callbacks and mutex pointers under s.mu.
+// refuse latches the failure and releases the callback captures under s.mu.
+func (s *treeImageSinkV1) refuse(err error, infra bool) error {
+	s.refusal, s.infra = err, infra
+	s.releaseCallbacksLocked()
+	return err
+}
+
+// releaseCallbacksLocked drops captured pass callbacks and the Reader under s.mu.
 func (s *treeImageSinkV1) releaseCallbacksLocked() {
 	s.onAdmit = nil
-	s.oldMu = nil
+	s.reader = nil
 }
 
 // expire publishes closure before waiting for any in-flight yield and returns the latched refusal and infra flag.

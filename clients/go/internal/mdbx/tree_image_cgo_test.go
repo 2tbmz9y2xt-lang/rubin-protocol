@@ -1816,9 +1816,9 @@ func makeRetainingImageSink(dbID [32]byte, latchMode string) (*treeImageSinkV1, 
 	admitErr := errors.New("admit failure")
 	reader := &Reader{}
 	sink := &treeImageSinkV1{
-		oldMu:  &reader.getMu,
+		reader: reader,
 		stream: &treeImageStreamLaw{databaseID: dbID, limit: 6},
-		onAdmit: func(*sync.Mutex, TreeImageRecordV1) (bool, error) {
+		onAdmit: func(TreeImageRecordV1) (bool, error) {
 			runtime.KeepAlive(reader)
 			if retained[0] == 0xff || latchMode == "onAdmit" {
 				return false, admitErr
@@ -1832,8 +1832,8 @@ func makeRetainingImageSink(dbID [32]byte, latchMode string) (*treeImageSinkV1, 
 
 func tiAssertSinkReleased(t *testing.T, sink *treeImageSinkV1, keptYield func(TreeImageRecordV1) error, wpRetained weak.Pointer[[1024]byte], wpReader weak.Pointer[Reader], rec TreeImageRecordV1, wantInactive bool) {
 	t.Helper()
-	if sink.onAdmit != nil || sink.oldMu != nil {
-		t.Fatal("deactivation retained sink callback or oldMu")
+	if sink.onAdmit != nil || sink.reader != nil {
+		t.Fatal("deactivation retained sink callback or Reader")
 	}
 	if wantInactive {
 		treeNativeError(t, keptYield(rec), operationUpdate, EngineInvalidInput, codeEINVAL, "image yield is not active", nil)

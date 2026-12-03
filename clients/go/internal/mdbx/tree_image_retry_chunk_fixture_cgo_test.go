@@ -613,6 +613,76 @@ func TestTreeImageFirstInstallFixtureReadFailureAfterNativePutsV1(t *testing.T) 
 	out.r.tuple(t, CommitTruthOld, UpdateStageWriteStartedDefinitelyPrecommit, -1)
 }
 
+func TestTreeImageRetryChunkFixturePreflightReaderFailureV1(t *testing.T) {
+	meta := TreeSchemaV1DBIs()[0]
+	counter := tiLawToCgoRecord(tircCounterRec(5, 6, true, []byte{7: 2, 15: 2}))
+	mismatch := tiLawToCgoRecord(tircUTXORec(5, 6, 2, false, treeImageAfterLiteral, tircValidUTXOVal()))
+	malformed := mismatch
+	malformed.Kind = 0
+	for _, tc := range []struct {
+		name        string
+		rec         TreeImageRecordV1
+		priorRefuse bool
+	}{
+		{"failed Reader precedes malformed record", malformed, false},
+		{"failed Reader precedes presence mismatch", mismatch, false},
+		{"latched refusal precedes later Reader failure", mismatch, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, o, _, authority := tircSeedChunkFixture(t)
+			var out tiOutcome
+			var obs PairReadObservation
+			var obsErr, getErr, previous, yielded error
+			replays, gets, getsAtFailure := 0, 0, 0
+			ev, err := fixtureLargeFault(s, 1, 0, []byte{2}, func() {
+				obs, obsErr = FixturePairReadObservation(s, func(site uint32) {
+					if site == 1 {
+						gets++
+					}
+				}, func() {
+					out = tiCall(s, o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) {
+						return TreeImagePublicationV1{Tag: 2, Authority: authority, RecordLimit: 2, Replay: func(r *Reader, yield func(TreeImageRecordV1) error) error {
+							replays++
+							if tc.priorRefuse {
+								previous = yield(malformed)
+							} else if err := yield(counter); err != nil {
+								return err
+							}
+							_, _, getErr = r.Get(meta, []byte{2})
+							getsAtFailure = gets
+							yielded = yield(tc.rec)
+							return nil
+						}}, nil
+					})
+				})
+			})
+			tircAssertTerminalNext(t, s, out.r.err)
+			mustEnvironment(t, err)
+			mustEnvironment(t, obsErr)
+			treeNativeError(t, getErr, operationGet, EngineIO, 5, "error 5", nil)
+			wantGets := 4
+			if tc.priorRefuse {
+				wantGets = 2
+			}
+			if replays != 1 || ev.gets != 2 || getsAtFailure != wantGets || obs.Gets != uint64(wantGets) || obs.Writes != 0 || ev.commits != 0 {
+				t.Fatalf("preflight replays=%d authority gets=%d gets at failure=%d total gets=%d writes=%d commits=%d, want (1,2,%d,%d,0,0)", replays, ev.gets, getsAtFailure, obs.Gets, obs.Writes, ev.commits, wantGets, wantGets)
+			}
+			out.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
+			if !tc.priorRefuse {
+				if any(yielded) != any(getErr) || any(out.r.err) != any(getErr) {
+					t.Fatalf("failure identity: Get=%v yield=%v UpdateImageV1=%v", getErr, yielded, out.r.err)
+				}
+				return
+			}
+			tiInvalidBatch(t, previous)
+			if any(yielded) != any(previous) {
+				t.Fatalf("yield after Reader failure = %v, want prior refusal %v", yielded, previous)
+			}
+			tiCheckParts(t, out.r.err, []error{getErr, previous})
+		})
+	}
+}
+
 func TestTreeImageRetryChunkFixtureSectionStagesV1(t *testing.T) {
 	one16 := []byte{0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1}
 	two16 := []byte{0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 2}

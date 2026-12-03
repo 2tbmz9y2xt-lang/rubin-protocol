@@ -45,8 +45,8 @@ func TestTreeImageRetryAndChunkCommitV1(t *testing.T) {
 	nodeVal2[0] = 0x7b
 	meta := TreeSchemaV1DBIs()[0]
 	activeRows := []Mutation{
-		{DBI: meta, Key: tircCounterKey(1), AfterKind: AfterLiteral, Literal: one16},
-		{DBI: meta, Key: tircCounterKey(2), AfterKind: AfterLiteral, Literal: two16},
+		{DBI: meta, Key: tircCounterKey(1), AfterKind: AfterLiteral, Literal: []byte{7: 3, 15: 3}},
+		{DBI: meta, Key: tircCounterKey(2), AfterKind: AfterLiteral, Literal: []byte{7: 4, 15: 4}},
 	}
 	seed := tsRun(t, s, o, LaneOperation, TreeOperationV1{Pair: TreePairV1{Mutations: activeRows}})
 	seed.tuple(t, CommitTruthNew, UpdateStageCommitMayHaveCrossed, -1)
@@ -59,7 +59,7 @@ func TestTreeImageRetryAndChunkCommitV1(t *testing.T) {
 	mustEnvironment(t, s.View(func(r *Reader) error {
 		for _, row := range []struct{ key, value []byte }{
 			{[]byte{2}, retryAuth}, {tircCounterKey(5), zero16}, {tircCounterKey(6), zero16},
-			{activeRows[0].Key, one16}, {activeRows[1].Key, two16},
+			{activeRows[0].Key, activeRows[0].Literal}, {activeRows[1].Key, activeRows[1].Literal},
 		} {
 			got, present, err := r.Get(meta, row.key)
 			if err != nil || !present || !bytes.Equal(got, row.value) {
@@ -87,6 +87,12 @@ func TestTreeImageRetryAndChunkCommitV1(t *testing.T) {
 		t.Fatalf("chunk 2 commit = (%d,%d,%v)", out.r.truth, out.r.stage, out.r.err)
 	}
 	mustEnvironment(t, s.View(func(r *Reader) error {
+		for _, row := range activeRows {
+			got, present, err := r.Get(meta, row.Key)
+			if err != nil || !present || !bytes.Equal(got, row.Literal) {
+				t.Fatalf("active counter %x after chunk = (%x,%v,%v), want %x", row.Key, got, present, err, row.Literal)
+			}
+		}
 		if v, ok, err := r.Get(TreeSchemaV1DBIs()[1], tircUTXOKey(5, 1)); err != nil || !ok || !bytes.Equal(v, utxoVal) {
 			t.Fatalf("untouched utxo 1 = (%v,%v)", ok, err)
 		}
@@ -569,7 +575,7 @@ func TestTreeImageSinkAdmissionBoundaryV1(t *testing.T) {
 			defer release()
 			reader := &Reader{tip: &canonicalTipCell{generation: 1}}
 			reader.active.Store(true)
-			sink := &treeImageSinkV1{oldMu: &reader.getMu, stream: &treeImageRetryChunkStreamLaw{mode: treeImageModeRetry, targetCur: 5, targetLag: 6, limit: 1}, onAdmit: func(*sync.Mutex, TreeImageRecordV1) (bool, error) {
+			sink := &treeImageSinkV1{stream: &treeImageRetryChunkStreamLaw{mode: treeImageModeRetry, targetCur: 5, targetLag: 6, limit: 1}, onAdmit: func(TreeImageRecordV1) (bool, error) {
 				close(inAdmit)
 				<-releaseAdmit
 				if mode == "admit_err" {
@@ -651,6 +657,32 @@ func TestTreeImageSinkAdmissionBoundaryV1(t *testing.T) {
 			}
 		})
 	}
+	t.Run("Reader excluded before admitted record work", func(t *testing.T) {
+		reader := &Reader{}
+		reader.active.Store(true)
+		stream := &treeImageRetryChunkStreamLaw{mode: treeImageModeRetry, targetCur: 5, targetLag: 6, limit: 1}
+		replay := &TreeImagePublicationV1{Tag: 1, Authority: retryAuth, RecordLimit: 1, Replay: func(_ *Reader, yield func(TreeImageRecordV1) error) error {
+			return yield(rec)
+		}}
+		calls, acquired := 0, false
+		unwind, err, infra := runImageStreamPassV1(stream, replay, reader, func(TreeImageRecordV1) (bool, error) {
+			calls++
+			acquired = reader.getMu.TryLock()
+			if acquired {
+				reader.getMu.Unlock()
+			}
+			return false, nil
+		}, func(error, bool) {})
+		if calls != 1 {
+			t.Fatalf("record work calls = %d, want 1", calls)
+		}
+		if acquired {
+			t.Fatal("Reader mutex was available at entry to admitted record work")
+		}
+		if unwind.kind != 0 || err != nil || infra {
+			t.Fatalf("record pass = (unwind=%+v, error=%v, infrastructure=%v)", unwind, err, infra)
+		}
+	})
 	s, _, o := prunedTreeSeed(t, oldRetry)
 	if res := tircRunPub(s, o, 0, 1, retryAuth, 1, []treeImageRecordLaw{tircCounterRec(5, 6, false, zero16)}); res.r.err != nil || res.r.truth != CommitTruthNew {
 		t.Fatalf("public retry commit = (%d,%v)", res.r.truth, res.r.err)
