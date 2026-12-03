@@ -317,8 +317,8 @@ func erMetrics(t *testing.T) {
 		t.Run(tc.mode, func(t *testing.T) { erWant(t, erObsolete(t, tc.mode), LimitsV1{}, tc.k, 56) })
 	}
 	erWant(t, erRolling(t), LimitsV1{}, 427424, 0)
-	t.Run("owed bodies", func(t *testing.T) { erWant(t, erOwed(t, true), LimitsV1{}, 4477888, 0) })
-	t.Run("owed undo", func(t *testing.T) { erWant(t, erOwed(t, false), LimitsV1{}, 4477740, 0) })
+	t.Run("owed bodies", func(t *testing.T) { erWant(t, erOwed(t, true), LimitsV1{}, 4477944, 0) })
+	t.Run("owed undo", func(t *testing.T) { erWant(t, erOwed(t, false), LimitsV1{}, 4477796, 0) })
 	t.Run("equal-roots", erEqualRoots)
 	z := [32]byte{}
 	for _, tc := range []struct {
@@ -384,14 +384,17 @@ func erOwed(t *testing.T, bodies bool) []entryTestRow {
 	for h := uint64(1); h <= tip; h++ {
 		rows = append(rows, erRow(7, 11, h, hash(h), 148))
 	}
+	firstUndo := uint64(u)
 	if bodies {
 		rows = append(rows, erRow(8, 11, 0, hash(0), 148))
+		rows = append(rows, erUndo(9, 11, firstUndo, hash(firstUndo), 0)...)
+		firstUndo++
 	}
-	for h := uint64(u); h <= tip-2; h++ {
+	for h := firstUndo; h <= tip-2; h++ {
 		rows = append(rows, erUndo(9, 11, h, hash(h))...)
 	}
 	if !bodies {
-		rows = append(rows, erUndo(10, 11, u-1, hash(u-1))...)
+		rows = append(rows, erUndo(10, 11, u-1, hash(u-1), 0)...)
 	}
 	rows = append(rows, erCapture(21, tip-1, erForkHash(tip-1, 7), 148, false)...)
 	return append(rows, erCapture(21, tip, erForkHash(tip, 7), 148, false)...)
@@ -431,6 +434,8 @@ func erCheck(t *testing.T, f *EntryRetainedMetricsFailureV1, want byte, cause er
 
 func erReject(t *testing.T, prefix []entryTestRow, row entryTestRow, want byte, access uint8, next ...entryTestRow) *EntryRetainedMetricsFailureV1 {
 	t.Helper()
+	key := row.Key
+	row.Key = bytes.Clone(key)
 	r := newEntryRetainedReducerV1(LimitsV1{})
 	erFeed(t, &r, prefix)
 	before := r.values
@@ -442,7 +447,6 @@ func erReject(t *testing.T, prefix []entryTestRow, row entryTestRow, want byte, 
 	}
 	later, again := erStep(&r, continuation)
 	logicalMDBXAssert(t, any(again) == any(err) && later == 0 && before == r.values, "refusal changed next callback or values: %v / %d", again, later)
-	key := bytes.Clone(row.Key)
 	clear(row.Key)
 	out, f, raw := r.finalizeV1(nil, nil)
 	erZero(t, out)
@@ -510,12 +514,18 @@ func erDomain(t *testing.T) {
 				erReject(t, prefix, event, 'a', 0, valid)
 			})
 		}
+		otherArtifact := uint8(6)
+		if valid.Artifact == 6 {
+			otherArtifact = 7
+		}
 		for _, change := range []struct {
 			name string
 			edit func(*entryTestRow)
 		}{
 			{"artifact", func(e *entryTestRow) { e.Artifact = 12 }},
 			{"role", func(e *entryTestRow) { e.Role = 3 }},
+			{"other artifact", func(e *entryTestRow) { e.Artifact = otherArtifact }},
+			{"other role", func(e *entryTestRow) { e.Role = (e.Role + 1) % 3 }},
 			{"projection", func(e *entryTestRow) { e.Projection = 2 }},
 			{"node", func(e *entryTestRow) { e.Node.Kind = 3 }},
 			{"count", func(e *entryTestRow) { e.Count++ }},
@@ -557,7 +567,6 @@ func erDomain(t *testing.T) {
 				r.releaseV1()
 
 				event := absent
-				event.Key = bytes.Clone(event.Key)
 				event.Length = 1
 				erReject(t, prefix, event, 'a', 0, absent)
 			})
@@ -586,7 +595,6 @@ func erDomain(t *testing.T) {
 			reject("length above", func(e *entryTestRow) { e.Length = 105 })
 		case 23:
 			branch := stream[i+1]
-			branch.Key = bytes.Clone(branch.Key)
 			branch.Present = false
 			t.Run("absent node", func(t *testing.T) { erReject(t, stream[:i+1], branch, 'a', 0, stream[i+1]) })
 			t.Run("node identity mismatch", func(t *testing.T) {
@@ -595,7 +603,6 @@ func erDomain(t *testing.T) {
 				r.releaseV1()
 
 				event := stream[i]
-				event.Key = bytes.Clone(event.Key)
 				event.Node = stream[i+1].Node
 				erReject(t, stream[:i], event, 'a', 0, stream[i])
 			})
@@ -604,7 +611,6 @@ func erDomain(t *testing.T) {
 	t.Run("zero-length raw rows", erZeroLengthRawRows)
 	for _, s := range []uint8{0, 25, 26, 27, 28, 29} {
 		row := rows[0]
-		row.Key = bytes.Clone(row.Key)
 		row.Source = s
 		erReject(t, nil, row, 'a', 0, rows[0])
 	}
@@ -614,13 +620,11 @@ func erZeroRowIdentity(t *testing.T, prefix []entryTestRow, row entryTestRow) {
 	t.Helper()
 	t.Run(fmt.Sprintf("%d/nonzero height", row.Source), func(t *testing.T) {
 		event := row
-		event.Key = bytes.Clone(row.Key)
 		event.Height = 1
 		erReject(t, prefix, event, 'a', 0, row)
 	})
 	t.Run(fmt.Sprintf("%d/nonzero hash", row.Source), func(t *testing.T) {
 		event := row
-		event.Key = bytes.Clone(row.Key)
 		event.Hash[0] = 1
 		erReject(t, prefix, event, 'a', 0, row)
 	})
@@ -635,7 +639,6 @@ func erZeroLengthRawRows(t *testing.T) {
 			erWant(t, rows, LimitsV1{}, 1091, 56)
 
 			absent := rows[i].absent()
-			absent.Key = bytes.Clone(absent.Key)
 			erReject(t, rows[:i], absent, 'a', 0, rows[i])
 			if s == 17 {
 				erZeroRowIdentity(t, rows[:i], rows[i])
@@ -660,11 +663,9 @@ func erZeroLengthRawRows(t *testing.T) {
 		rows := erObsolete(t, "expanded")
 		i := erIndex(rows, 16)
 		present := rows[i].with(nil)
-		present.Key = bytes.Clone(present.Key)
 		erReject(t, rows[:i], present, 'k', 2, rows[i])
 
 		absent := rows[i].absent()
-		absent.Key = bytes.Clone(absent.Key)
 		erReject(t, rows[:i], absent, 'a', 0, rows[i])
 	})
 }
@@ -682,7 +683,6 @@ func erBodyBound(t *testing.T, prefix []entryTestRow, row entryTestRow) {
 		r.releaseV1()
 	}
 	event := row
-	event.Key = bytes.Clone(row.Key)
 	event.Length++
 	erReject(t, prefix, event, 'a', 0, row)
 }
@@ -796,6 +796,8 @@ func erOrder(t *testing.T) {
 	otherAggregate := rows[s6]
 	otherAggregate.Generation++
 	nextCapture := erCapture(5, 2, h, 150, false)
+	s18 := erIndex(rows, 18)
+	higherReverse := append(slices.Clone(rows[:s18]), rows[s18+1])
 	for _, tc := range []struct {
 		name        string
 		before      []entryTestRow
@@ -805,6 +807,8 @@ func erOrder(t *testing.T) {
 		{"capture generation", rows[:s19], erCapture(6, 2, h, 150, false)[0], nextCapture[0]},
 		{"capture body identity", rows[:s11+1], erRow(12, 5, 1, h, 150), rows[s11+1]},
 		{"capture link identity", rows[:s11+2], erRow(13, 5, 2, rows[s11].Hash, 104), rows[s11+2]},
+		{"descending raw key", higherReverse, rows[s18], rows[s18+2]},
+		{"backward raw family", rows[:s17+1], rows[s17-1], rows[s17+1]},
 	} {
 		t.Run(tc.name, func(t *testing.T) { erReject(t, tc.before, tc.event, 'a', 0, tc.next) })
 	}
@@ -832,7 +836,7 @@ func erOrder(t *testing.T) {
 		{"late header", append(slices.Clone(rows[:s20]), rows[s20+1]), rows[s20]},
 		{"repeated raw key", rows[:s17], rows[s17-1]},
 	} {
-		t.Run(tc.name, func(t *testing.T) { e := tc.event; e.Key = bytes.Clone(e.Key); erReject(t, tc.before, e, 'a', 0) })
+		t.Run(tc.name, func(t *testing.T) { erReject(t, tc.before, tc.event, 'a', 0) })
 	}
 	proved, reverse := rows[:s17+1], invalid[i+1]
 	body := erRow(21, 3, 1, [32]byte{2}, 150)
@@ -842,7 +846,6 @@ func erOrder(t *testing.T) {
 	stale := append(slices.Clone(proved), invalidAfterProved)
 	for _, event := range []entryTestRow{dependent, body, undo} {
 		t.Run(fmt.Sprintf("%d/stale projection", event.Source), func(t *testing.T) {
-			event.Key = bytes.Clone(event.Key)
 			erReject(t, stale, event, 'a', 0, reverse)
 		})
 	}
@@ -867,9 +870,7 @@ func erOrder(t *testing.T) {
 			{"repeated", append(slices.Clone(proved), family.event), family.event, reverse},
 		} {
 			t.Run(fmt.Sprintf("%d/%s dependent", family.event.Source, tc.name), func(t *testing.T) {
-				event := tc.event
-				event.Key = bytes.Clone(event.Key)
-				erReject(t, tc.before, event, 'a', 0, tc.next)
+				erReject(t, tc.before, tc.event, 'a', 0, tc.next)
 			})
 		}
 	}
@@ -988,7 +989,6 @@ func erOptionalUndoAbsence(t *testing.T) {
 	})
 	t.Run("entry", func(t *testing.T) {
 		entry := undo[1].absent()
-		entry.Key = bytes.Clone(entry.Key)
 		erReject(t, append(slices.Clone(base), undo[0]), entry, 'a', 0, undo[1])
 	})
 	for _, tc := range []struct {
@@ -1043,15 +1043,12 @@ func erOpenUndoBoundary(t *testing.T, base []entryTestRow, first, next entryTest
 
 	t.Run("required absent manifest", func(t *testing.T) {
 		row := first.absent()
-		row.Key = bytes.Clone(row.Key)
 		erReject(t, base, row, 'a', 0, first)
 	})
 	open := erUndo(first.Source, first.Generation, first.Height, first.Hash, 0)
 	prefix := append(slices.Clone(base), open[0])
 	t.Run("next manifest", func(t *testing.T) {
-		row := next
-		row.Key = bytes.Clone(row.Key)
-		f := erReject(t, prefix, row, 'i', 2, open[1])
+		f := erReject(t, prefix, next, 'i', 2, open[1])
 		logicalMDBXAssert(t, f.Cause.Error() == "invalid ENTRY undo manifest", "open-family cause %v", f.Cause)
 	})
 	for _, field := range []struct {
@@ -1105,7 +1102,6 @@ func erStateEntry(t *testing.T) {
 	})
 	for _, size := range []uint64{19, 65561} {
 		row := valid
-		row.Key = bytes.Clone(row.Key)
 		row.Length = size
 		f := erReject(t, rows[:i], row, 'k', 2)
 		logicalMDBXAssert(t, f.Cause.Error() == "invalid ENTRY UTXO value width", "value diagnostic %v", f.Cause)
@@ -1120,7 +1116,6 @@ func erStateEntry(t *testing.T) {
 		erReject(t, rows[:i], row, 'a', 0)
 	}
 	row = valid
-	row.Key = bytes.Clone(row.Key)
 	row.value = bytes.Clone(row.value)
 	row.value[19] = 2
 	_, cause := mdbx.DecodeUTXOValue(row.value)
