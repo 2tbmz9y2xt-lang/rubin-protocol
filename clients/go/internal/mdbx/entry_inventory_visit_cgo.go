@@ -31,8 +31,8 @@ func entryRankV1(artifact uint8) uint8 {
 }
 
 // pointV1 captures request context before the OLD read and private candidate comparison.
-func (w *entryWalkV1) pointV1(row *EntryInventoryRowV1, key []byte) (updateImage, error) {
-	w.s.requestV1(row, 1, key)
+func (w *entryWalkV1) pointV1(row *EntryInventoryRowV1, key []byte, canonicalHeader bool) (updateImage, error) {
+	w.s.requestV1(row, 1, key, canonicalHeader)
 	image, err := w.old.obsoletePoint(entryRankV1(row.Artifact), key, w.operationV1())
 	if err != nil {
 		return updateImage{}, w.s.stopV1(1, err)
@@ -49,7 +49,7 @@ func (w *entryWalkV1) rowV1(source, artifact, role uint8, generation uint64) *En
 }
 
 func (w *entryWalkV1) requiredV1(row *EntryInventoryRowV1, key []byte) (updateImage, error) {
-	image, err := w.pointV1(row, key)
+	image, err := w.pointV1(row, key, false)
 	if err == nil && !image.present {
 		err = w.s.stopV1(2, nil)
 	}
@@ -332,7 +332,7 @@ func (w *entryWalkV1) literalV1(rank uint8, key []byte) (updateImage, bool, erro
 }
 
 func (w *entryWalkV1) imageV1(row *EntryInventoryRowV1, key []byte) (updateImage, error) {
-	image, err := w.pointV1(row, key)
+	image, err := w.pointV1(row, key, false)
 	if err != nil {
 		return image, err
 	}
@@ -719,7 +719,7 @@ func (w *entryWalkV1) fetchV1(stream *entryStreamV1, row *EntryInventoryRowV1) e
 		stream.done = true
 		return nil
 	}
-	w.s.requestV1(row, 2, stream.seek)
+	w.s.requestV1(row, 2, stream.seek, false)
 	w.s.failure.Prefix = w.s.access.key[:copy(w.s.access.key[:cap(w.s.access.key)], stream.domain.prefix)]
 	next, err := stream.reader.obsoleteFetch(stream.domain, stream.seek, w.operationV1())
 	if err != nil {
@@ -727,7 +727,7 @@ func (w *entryWalkV1) fetchV1(stream *entryStreamV1, row *EntryInventoryRowV1) e
 	}
 	stream.row, stream.done = next, next.done
 	if !next.done {
-		w.s.requestV1(row, 2, next.key) // a positive row owns its actual key
+		w.s.requestV1(row, 2, next.key, false) // a positive row owns its actual key
 		w.s.failure.Prefix = w.s.access.key[:copy(w.s.access.key[:cap(w.s.access.key)], stream.domain.prefix)]
 	}
 	return nil
@@ -752,7 +752,7 @@ func (w *entryWalkV1) scanV1(row *EntryInventoryRowV1) error {
 			stream.reader, stream.domain, stream.row = nil, obsoleteDomain{}, largeNativeRow{}
 			return nil
 		}
-		w.s.requestV1(row, 2, stream.row.key)
+		w.s.requestV1(row, 2, stream.row.key, false)
 		w.s.failure.Prefix = w.s.access.key[:copy(w.s.access.key[:cap(w.s.access.key)], stream.domain.prefix)]
 		if err := w.scanRowV1(row); err != nil {
 			return err
@@ -854,7 +854,7 @@ func (w *entryWalkV1) undoV1(row *EntryInventoryRowV1) error {
 	var key [33]byte
 	copy(key[:32], row.Hash[:])
 	var err error
-	w.stream.row.image, err = w.pointV1(row, key[:])
+	w.stream.row.image, err = w.pointV1(row, key[:], false)
 	if err != nil {
 		return err
 	}
@@ -906,7 +906,7 @@ func (w *entryWalkV1) obsoleteV1() error {
 func (w *entryWalkV1) generationV1(g uint64) error {
 	row := w.rowV1(19, 2, 0, g)
 	key := entryMetaV1(0x10, g)
-	image, err := w.pointV1(row, key[:])
+	image, err := w.pointV1(row, key[:], false)
 	if err != nil {
 		return err
 	}
@@ -921,7 +921,7 @@ func (w *entryWalkV1) generationV1(g uint64) error {
 	}
 	row = w.rowV1(24, 11, 0, g)
 	key[0] = 0x11
-	image, err = w.pointV1(row, key[:])
+	image, err = w.pointV1(row, key[:], false)
 	if err != nil {
 		return err
 	}
@@ -939,7 +939,7 @@ func (w *entryWalkV1) ownerV1(role int, primary *EntryInventoryRowV1) (uint64, b
 	var key [40]byte
 	binary.BigEndian.PutUint64(key[:8], g)
 	copy(key[8:], primary.Hash[:])
-	image, err := w.pointV1(row, key[:])
+	image, err := w.pointV1(row, key[:], false)
 	if err != nil || !image.present {
 		return 0, false, err
 	}
@@ -949,7 +949,7 @@ func (w *entryWalkV1) ownerV1(role int, primary *EntryInventoryRowV1) (uint64, b
 	}
 	row.Height, row.Artifact = binary.BigEndian.Uint64(b.value), 4
 	forward := entryHeightV1(g, row.Height)
-	image, err = w.pointV1(row, forward[:])
+	image, err = w.pointV1(row, forward[:], false)
 	if err != nil {
 		return 0, false, err
 	}
@@ -959,21 +959,26 @@ func (w *entryWalkV1) ownerV1(role int, primary *EntryInventoryRowV1) (uint64, b
 	return row.Height, true, nil
 }
 
-// keptV1 returns 0=none, 1=prior dedup, 2=required keep; see MEMPOOL 6.4.1.3.
-func (w *entryWalkV1) keptV1(row *EntryInventoryRowV1) (uint8, error) {
+// keptV1 returns 0=none, 1=prior dedup, 2=required keep and the independent canonical header proof.
+func (w *entryWalkV1) keptV1(row *EntryInventoryRowV1) (uint8, bool, error) {
+	canonicalHeader := false
 	for role := 0; role < 2; role++ {
 		k, owned, err := w.ownerV1(role, row)
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
-		if owned && w.activeKeepV1(row.Artifact, role, k) {
-			return 2, nil
+		if owned {
+			canonicalHeader = true
+			if w.activeKeepV1(row.Artifact, role, k) {
+				return 2, true, nil
+			}
 		}
 	}
 	if w.phaseKeepV1(row) {
-		return 2, nil
+		return 2, canonicalHeader, nil
 	}
-	return w.priorV1(row)
+	keep, err := w.priorV1(row, canonicalHeader)
+	return keep, canonicalHeader, err
 }
 
 // phaseKeepV1 recognizes the frozen N header/body or O undo promise.
@@ -1016,14 +1021,14 @@ func (w *entryWalkV1) owedV1(kind CleanupSpanKindV1, role int, height uint64) bo
 }
 
 // priorV1 returns prior-only dedup after complete earlier-slot proof; errors stop the caller.
-func (w *entryWalkV1) priorV1(primary *EntryInventoryRowV1) (uint8, error) {
+func (w *entryWalkV1) priorV1(primary *EntryInventoryRowV1, canonicalHeader bool) (uint8, error) {
 	spans := w.s.inspection[0].phase
 	for i := 0; i < spans.len(); i++ {
 		span := spans.at(i)
 		if span.Kind != 1 || span.GenerationID >= primary.Generation {
 			continue
 		}
-		owned, err := w.priorOwnerV1(primary, span.GenerationID)
+		owned, err := w.priorOwnerV1(primary, span.GenerationID, canonicalHeader)
 		if owned || err != nil {
 			return 1, err
 		}
@@ -1032,13 +1037,13 @@ func (w *entryWalkV1) priorV1(primary *EntryInventoryRowV1) (uint8, error) {
 }
 
 // priorOwnerV1 proves an earlier raw reverse/forward/header without granting active priority.
-func (w *entryWalkV1) priorOwnerV1(primary *EntryInventoryRowV1, g uint64) (bool, error) {
+func (w *entryWalkV1) priorOwnerV1(primary *EntryInventoryRowV1, g uint64, canonicalHeader bool) (bool, error) {
 	row := w.context
 	*row = EntryInventoryRowV1{Source: 17, Artifact: 5, Generation: g, Hash: primary.Hash}
 	var key [40]byte
 	binary.BigEndian.PutUint64(key[:8], g)
 	copy(key[8:], primary.Hash[:])
-	image, err := w.pointV1(row, key[:])
+	image, err := w.pointV1(row, key[:], false)
 	if err != nil || !image.present {
 		return false, err
 	}
@@ -1048,7 +1053,7 @@ func (w *entryWalkV1) priorOwnerV1(primary *EntryInventoryRowV1, g uint64) (bool
 	}
 	row.Artifact, row.Height = 4, binary.BigEndian.Uint64(b.value)
 	forward := entryHeightV1(g, row.Height)
-	image, err = w.pointV1(row, forward[:])
+	image, err = w.pointV1(row, forward[:], false)
 	if err != nil {
 		return false, err
 	}
@@ -1058,13 +1063,13 @@ func (w *entryWalkV1) priorOwnerV1(primary *EntryInventoryRowV1, g uint64) (bool
 	b, _ = treeBorrowV1(image)
 	parent := [32]byte(b.value[32:64])
 	row.Source, row.Artifact = 20, 6
-	image, err = w.projectedV1(row, primary.Hash[:])
+	image, err = w.projectedV1(row, primary.Hash[:], canonicalHeader)
 	return entryLinkedV1(&image, &primary.Hash, &parent), err
 }
 
 // projectedV1 admits absent OLD headers supplied by the immutable Pair overlay.
-func (w *entryWalkV1) projectedV1(row *EntryInventoryRowV1, key []byte) (updateImage, error) {
-	image, err := w.pointV1(row, key)
+func (w *entryWalkV1) projectedV1(row *EntryInventoryRowV1, key []byte, canonicalHeader bool) (updateImage, error) {
+	image, err := w.pointV1(row, key, canonicalHeader)
 	if err != nil {
 		return image, err
 	}
@@ -1098,11 +1103,11 @@ func (w *entryWalkV1) indexV1(row *EntryInventoryRowV1, key []byte, image *updat
 	parent := [32]byte(b.value[32:64])
 	b.value = nil
 	row.Source, row.Artifact, row.Projection = 20, 6, 0
-	keep, err := w.keptV1(row)
+	keep, canonicalHeader, err := w.keptV1(row)
 	if err != nil {
 		return err
 	}
-	header, err := w.projectedV1(row, row.Hash[:])
+	header, err := w.projectedV1(row, row.Hash[:], canonicalHeader)
 	if err != nil {
 		return err
 	}
@@ -1149,7 +1154,7 @@ func (w *entryWalkV1) reverseV1(primary *EntryInventoryRowV1) error {
 	var key [40]byte
 	binary.BigEndian.PutUint64(key[:8], primary.Generation)
 	copy(key[8:], primary.Hash[:])
-	image, err := w.pointV1(row, key[:])
+	image, err := w.pointV1(row, key[:], false)
 	if err != nil {
 		return err
 	}
@@ -1164,7 +1169,7 @@ func (w *entryWalkV1) reverseV1(primary *EntryInventoryRowV1) error {
 func (w *entryWalkV1) dependentsV1(row *EntryInventoryRowV1) error {
 	for _, artifact := range [2]uint8{7, 8} {
 		row.Source, row.Artifact = 14+artifact, artifact
-		keep, err := w.keptV1(row)
+		keep, _, err := w.keptV1(row)
 		if err != nil {
 			return err
 		}
@@ -1174,7 +1179,7 @@ func (w *entryWalkV1) dependentsV1(row *EntryInventoryRowV1) error {
 		if artifact == 8 {
 			return w.undoV1(row)
 		}
-		image, err := w.pointV1(row, row.Hash[:])
+		image, err := w.pointV1(row, row.Hash[:], false)
 		if err != nil {
 			return err
 		}
