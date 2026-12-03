@@ -3083,8 +3083,9 @@ func eicProjectedReadAt(t *testing.T) {
 
 // eicProjectionResult checks Invalid versus Unverifiable; see entryWalkV1.indexV1.
 func eicProjectionResult(t *testing.T) {
-	t.Run("canonical-malformed", func(t *testing.T) { eicProjectedPositive(t, true) })
-	t.Run("captured-parent", func(t *testing.T) { eicProjectedPositive(t, false) })
+	eicCanonicalProjection(t)
+	eicCapturedProjection(t)
+	t.Run("canonical-absent-with-captured-literal", eicCanonicalWithLiteral)
 	for _, reverse := range []string{"missing-reverse", "short-reverse", "wrong-reverse"} {
 		t.Run(reverse, func(t *testing.T) {
 			f := eisNew(t, 3, 1, []CleanupSpanV1{{Kind: 1, GenerationID: 5}})
@@ -3171,24 +3172,209 @@ func eicProjectionResult(t *testing.T) {
 	}
 }
 
-func eicProjectedPositive(t *testing.T, canonical bool) {
-	f := eisNew(t, 3, 1, []CleanupSpanV1{{Kind: 1, GenerationID: 5}})
-	pair := eisCapture(t, f, 1, 1, false, false)
-	x, parent, owners := [32]byte(pair.Mutations[1].Key), [32]byte(pair.Mutations[1].Literal[4:36]), uint64(2)
-	if canonical {
-		x, parent, owners = f.hashes[0], [32]byte{}, 1
-		treeNativeSeed(t, f.s, 3, x[:], f.headers[0][:147])
-	} else {
-		parent[0] ^= 1
+func eicCanonicalProjection(t *testing.T) {
+	for _, name := range []string{
+		"canonical-healthy", "canonical-absent", "canonical-malformed", "canonical-wrong-header-hash",
+		"canonical-parent-conflict", "canonical-and-obsolete-wrong-parent", "canonical-header-io", "candidate-after-invalid",
+	} {
+		t.Run(name, func(t *testing.T) { eicCanonicalProjectionCase(t, name) })
 	}
+}
+
+func eicCanonicalProjectionCase(t *testing.T, name string) {
+	t.Helper()
+	f, pair, x := eicHeaderOld(t, 3, 1, 5)
+	root := tsRootKey(5)
+	treeNativeSeed(t, f.s, 0, root, []byte{0x35})
+	wrong := [32]byte{1}
+	obsolete := wrong
+	if name == "canonical-parent-conflict" {
+		obsolete = [32]byte{}
+	}
+	eicHeaderSeed(t, f, x, obsolete, 5)
+	switch name {
+	case "canonical-healthy", "candidate-after-invalid":
+		trace := eicProjectionTrace{hash: x, forward: eisChain(x, obsolete, 9), projection: 1}
+		visit := func(row EntryInventoryRowV1) error { return trace.visit(t, row) }
+		if name == "candidate-after-invalid" {
+			a := eicHeaderRun(t, f, pair, 34, 0, root, visit)
+			trace.completed(t, a, []byte{17, 18, 24})
+			failure := a.token.scope.failure
+			eissFailure(t, failure, 24, 11, 0, 1, 1, 5, 0, [32]byte{}, root, nil, a.result.err)
+			eicHeaderFlag(t, failure, false)
+			eicHeaderCause(t, failure.SourceError, a.result.err, operationUpdate)
+			eicHeaderFrontier(t, f, a, 34, 1, [3]uint64{24, 5, 0})
+			return
+		}
+		a := eicHeaderRun(t, f, pair, 0, 0, nil, visit)
+		trace.completed(t, a, []byte{17, 18, 24})
+		eicProjectionCommit(t, f, a)
+		if got := a.probe.OldGets[7]; got != 3 {
+			t.Fatalf("rank-7 OLD point requests = %d, want 3", got)
+		}
+	case "canonical-header-io":
+		a := eicHeaderRun(t, f, pair, 28, 3, x[:], nil)
+		eicHeaderPoint(t, a.failure, x, a.visitErr, a.result.err, operationGet, true)
+		eicHeaderFrontier(t, f, a, 28, 1, [3]uint64{19, 5, 0})
+	default:
+		eicDamageCanonicalHeader(t, f, x, wrong, name)
+		eicProjectionRequired(t, f, pair, x)
+	}
+}
+
+func eicDamageCanonicalHeader(t *testing.T, f *eisFixture, x, wrong [32]byte, name string) {
+	t.Helper()
+	switch name {
+	case "canonical-absent":
+		mustEnvironment(t, fixtureDeletePrefixRow(f.s, TreeSchemaV1DBIs()[3], x[:]))
+	case "canonical-malformed":
+		treeNativeSeed(t, f.s, 3, x[:], f.headers[0][:147])
+	case "canonical-wrong-header-hash":
+		header := bytes.Clone(f.headers[0])
+		header[147] ^= 1
+		treeNativeSeed(t, f.s, 3, x[:], header)
+	case "canonical-parent-conflict", "canonical-and-obsolete-wrong-parent":
+		treeNativeSeed(t, f.s, 2, eisHeight(11, 0), eisChain(x, wrong, 0))
+	default:
+		t.Fatalf("unknown header damage %s", name)
+	}
+}
+
+func eicCanonicalWithLiteral(t *testing.T) {
+	f := eisNew(t, 3, 1, []CleanupSpanV1{{Kind: 1, GenerationID: 5}})
+	pair := eisCapture(t, f, 1, 1, false, true)
+	parent := f.hashes[2]
+	header := eisHeader(3, parent, 9)
+	x := sha3.Sum256(header)
+	mustEnvironment(t, fixtureDeletePrefixRow(f.s, TreeSchemaV1DBIs()[3], x[:]))
+	pair.Mutations = append(pair.Mutations[:1:1], eisMutation(3, x[:], header), pair.Mutations[1])
+	treeNativeSeed(t, f.s, 7, eisOwner(11, x), CanonicalOwnerValue(1))
+	treeNativeSeed(t, f.s, 2, eisHeight(11, 1), eisChain(x, parent, 1))
+	treeNativeSeed(t, f.s, 5, UndoManifestKey(x), UndoManifestValue(1, [16]byte{}, 0, 0))
+	parent[0] ^= 1
 	eicHeaderSeed(t, f, x, parent, 5)
-	a := eicHeaderRun(t, f, pair, 0, 0, nil, nil)
-	eicHeaderFrontier(t, f, a, 0, 0, [3]uint64{19, 5, 0})
+	eicProjectionRequired(t, f, pair, x)
+}
+
+func eicProjectionRequired(t *testing.T, f *eisFixture, pair TreePairV1, x [32]byte) {
+	t.Helper()
+	var last EntryInventoryRowV1
+	a := eicHeaderRun(t, f, pair, 0, 0, nil, func(row EntryInventoryRowV1) error { last = row; return nil })
 	eissFailure(t, a.failure, 20, 6, 0, 1, 4, 5, 9, x, x[:], nil, nil)
-	if a.visitErr != nil || a.probe.OldGets[7] != owners || a.probe.OldGets[4] != 5 || a.probe.OldGets[5] != 4 {
+	eicHeaderFlag(t, a.failure, true)
+	if a.visitErr != nil || a.probe.OldGets[7] != 1 || a.probe.OldGets[4] != 5 || a.probe.OldGets[5] != 4 {
 		t.Fatalf("positive header stop reached reverse or dependents, rank counts %v, Visit %v", a.probe.OldGets, a.visitErr)
 	}
-	eicHeaderFlag(t, a.failure, canonical)
+	eicHeaderFrontier(t, f, a, 0, 0, [3]uint64{19, 5, 0})
+	eiRowInput(t, last, "ENTRY inventory row is not active")
+}
+
+func eicCapturedProjection(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		count      int
+		projection uint8
+	}{{"captured-parent", 1, 1}, {"captured-stored-parent", 2, 1}, {"captured-stored-parent-match", 2, 3}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := eisNew(t, 3, 1, []CleanupSpanV1{{Kind: 1, GenerationID: 5}})
+			pair := eisCapture(t, f, 1, tc.count, false, false)
+			parent := f.hashes[2]
+			x := sha3.Sum256(eisHeader(3, parent, 9))
+			if tc.projection == 1 {
+				parent[0] ^= 1
+			}
+			eicHeaderSeed(t, f, x, parent, 5)
+			trace := eicProjectionTrace{hash: x, forward: eisChain(x, parent, 9), projection: tc.projection}
+			a := eicHeaderRun(t, f, pair, 0, 0, nil, func(row EntryInventoryRowV1) error { return trace.visit(t, row) })
+			trace.completed(t, a, []byte{11, 12, 13, 17, 18, 24})
+			eicProjectionCommit(t, f, a)
+		})
+	}
+}
+
+type eicProjectionTrace struct {
+	hash       [32]byte
+	forward    []byte
+	projection uint8
+	sources    []byte
+}
+
+func (p *eicProjectionTrace) visit(t *testing.T, row EntryInventoryRowV1) error {
+	t.Helper()
+	if all(row.Generation == 21, row.Height == 3, row.Hash == p.hash) {
+		p.capture(t, row)
+	}
+	if row.Generation != 5 {
+		return nil
+	}
+	switch row.Source {
+	case 17:
+		p.readForward(t, row)
+	case 18:
+		want := EntryInventoryRowV1{Source: 18, Artifact: 5, Generation: 5, Key: eisOwner(5, p.hash), Present: true, Length: 8}
+		eicProjectionRow(t, row, want)
+		p.sources = append(p.sources, 18)
+	case 20, 21, 22:
+		if !all(row.Source == 22, p.projection == 3) {
+			t.Fatalf("unexpected dependent source %+v", row)
+		}
+	case 24:
+		p.sources = append(p.sources, 24)
+	}
+	return nil
+}
+
+func (p *eicProjectionTrace) readForward(t *testing.T, row EntryInventoryRowV1) {
+	t.Helper()
+	want := EntryInventoryRowV1{Source: 17, Artifact: 4, Projection: p.projection, Generation: 5, Key: eisHeight(5, 9), Present: true, Length: 104}
+	if p.projection == 3 {
+		want.Height, want.Hash = 9, p.hash
+	}
+	eicProjectionRow(t, row, want)
+	var value [104]byte
+	n, err := row.ReadAt(value[:], 0)
+	if n != len(value) || err != nil || !bytes.Equal(value[:], p.forward) {
+		t.Fatalf("forward ReadAt = %d/%v/%x, want 104/nil/%x", n, err, value, p.forward)
+	}
+	p.sources = append(p.sources, 17)
+}
+
+func (p *eicProjectionTrace) capture(t *testing.T, row EntryInventoryRowV1) {
+	t.Helper()
+	want := EntryInventoryRowV1{Source: row.Source, Artifact: 6, Generation: 21, Height: 3, Hash: p.hash, Key: p.hash[:], Present: true, Length: 148}
+	switch row.Source {
+	case 12:
+		want.Artifact = 7
+	case 13:
+		want.Artifact, want.Key, want.Length = 9, eisHeight(21, 3), 104
+	}
+	eicProjectionRow(t, row, want)
+	p.sources = append(p.sources, row.Source)
+}
+
+func eicProjectionRow(t *testing.T, row, want EntryInventoryRowV1) {
+	t.Helper()
+	row.access, row.serial = nil, 0
+	if !reflect.DeepEqual(row, want) {
+		t.Fatalf("projection row %+v, want %+v", row, want)
+	}
+}
+
+func (p *eicProjectionTrace) completed(t *testing.T, a eicHeaderAttempt, sources []byte) {
+	t.Helper()
+	if a.last != ([3]uint64{24, 5, 0}) || a.failure != nil || a.visitErr != nil || !bytes.Equal(p.sources, sources) {
+		t.Fatalf("public projection did not finish: last%v failure%+v error%v sources%v, want sources%v", a.last, a.failure, a.visitErr, p.sources, sources)
+	}
+}
+
+func eicProjectionCommit(t *testing.T, f *eisFixture, a eicHeaderAttempt) {
+	t.Helper()
+	a.result.tuple(t, 2, 3, -1)
+	mustEnvironment(t, a.result.err)
+	s := a.token.scope
+	if a.probe.Commits != 1 || !s.completed || !s.retired || s.stream != nil || s.access.active || s.access.reader != nil || reservationLive(f.o) != 0 {
+		t.Fatalf("completed projection did not commit or retire: commits%d hold%d", a.probe.Commits, reservationLive(f.o))
+	}
 }
 
 // eicPriorOrphan prevents orphan reverse rows from gaining prior-owner authority.

@@ -953,10 +953,20 @@ func (w *entryWalkV1) ownerV1(role int, primary *EntryInventoryRowV1) (uint64, b
 	if err != nil {
 		return 0, false, err
 	}
-	if !entryForwardV1(&image, &primary.Hash) {
+	if !w.activeForwardV1(&image, primary) {
 		return 0, false, w.s.stopV1(4, nil)
 	}
 	return row.Height, true, nil
+}
+
+// activeForwardV1 saves the proved parent only for a direct header lookup.
+func (w *entryWalkV1) activeForwardV1(image *updateImage, primary *EntryInventoryRowV1) bool {
+	valid := entryForwardV1(image, &primary.Hash)
+	if valid && primary.Artifact == 6 {
+		b, _ := treeBorrowV1(*image)
+		w.cursor.hashes[1] = [32]byte(b.value[32:64])
+	}
+	return valid
 }
 
 // keptV1 returns 0=none, 1=prior dedup, 2=required keep and the independent canonical header proof.
@@ -1107,12 +1117,12 @@ func (w *entryWalkV1) indexV1(row *EntryInventoryRowV1, key []byte, image *updat
 	if err != nil {
 		return err
 	}
-	header, err := w.projectedV1(row, row.Hash[:], canonicalHeader)
+	header, linked, err := w.indexHeaderV1(row, &parent, keep, canonicalHeader)
 	if err != nil {
 		return err
 	}
-	if !entryLinkedV1(&header, &row.Hash, &parent) {
-		return w.invalidIndexV1(row, key, image, keep)
+	if !linked {
+		return w.invalidIndexV1(row, key, image)
 	}
 	if err := w.reverseV1(row); err != nil {
 		return err
@@ -1126,11 +1136,33 @@ func (w *entryWalkV1) indexV1(row *EntryInventoryRowV1, key []byte, image *updat
 	return w.projectedRowsV1(row, &w.stream.row.image, keep)
 }
 
-// invalidIndexV1 stops only for required keep; prior dedup permits Invalid with zero height/hash.
-func (w *entryWalkV1) invalidIndexV1(row *EntryInventoryRowV1, key []byte, image *updateImage, keep uint8) error {
-	if keep == 2 {
-		return w.s.stopV1(4, nil)
+// indexHeaderV1 checks independently required content before the obsolete link.
+func (w *entryWalkV1) indexHeaderV1(row *EntryInventoryRowV1, parent *[32]byte, keep uint8, canonicalHeader bool) (updateImage, bool, error) {
+	var header updateImage
+	var err error
+	if canonicalHeader {
+		header, err = w.pointV1(row, row.Hash[:], true)
+	} else {
+		header, err = w.projectedV1(row, row.Hash[:], false)
 	}
+	if err != nil {
+		return updateImage{}, false, err
+	}
+	b, _ := treeBorrowV1(header)
+	if validateInitial148Value(row.Hash, b.value, false) != nil {
+		if keep == 2 {
+			return updateImage{}, false, w.s.stopV1(4, nil)
+		}
+		return updateImage{}, false, nil
+	}
+	if canonicalHeader && [32]byte(b.value[4:36]) != w.cursor.hashes[1] {
+		return updateImage{}, false, w.s.stopV1(4, nil)
+	}
+	return header, [32]byte(b.value[4:36]) == *parent, nil
+}
+
+// invalidIndexV1 emits the raw index without a projected identity.
+func (w *entryWalkV1) invalidIndexV1(row *EntryInventoryRowV1, key []byte, image *updateImage) error {
 	row.Source, row.Artifact, row.Projection = 17, 4, 1
 	row.Height, row.Hash = 0, [32]byte{}
 	return w.emitV1(row, key, image)
