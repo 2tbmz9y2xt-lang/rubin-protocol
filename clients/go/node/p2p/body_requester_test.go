@@ -1007,6 +1007,7 @@ func TestBodyRequesterLifecycle(t *testing.T) {
 	} {
 		t.Run(tc.name+" admitted before DRAINING", func(t *testing.T) {
 			f, ctx := newBodyTestFixture(t, 0), newImageHookCtx()
+			f.peers[0].conn = &bodyTrackedConn{Conn: f.conns[0]}
 			now := f.clock.Now()
 			reads := f.clock.readCount()
 			round := f.round(t, bodyTestLimits(), 0)
@@ -1431,6 +1432,8 @@ func TestBodyRequesterHostileLifecycle(t *testing.T) {
 		requireEqual(t, awaitImageResult(t, doneB, "request B"), errBodyDisconnected, "already admitted waiter")
 		unwinding := bodyUsage(3, 0, 3, 1, 33)
 		f.requireUsage(t, round, 0, unwinding, unwinding, "closing write retains pending bytes")
+		discovery := GetBlocksPayload{LocatorHashes: [][32]byte{bodyHash(8), bodyHash(9)}}
+		requireEqual(t, round.RequestDiscovery(bg, f.ids[1], discovery), errBodyLimit, "closing writer still holds bytes against healthy discovery")
 
 		releaseClose()
 		requireEqual(t, awaitImageResult(t, doneA, "request A"), writeErr, "original write error")
@@ -1444,7 +1447,7 @@ func TestBodyRequesterHostileLifecycle(t *testing.T) {
 		must(t, round.RequestBlock(bg, f.ids[1], bodyTarget(3, false, 0)), "reuse sibling assignment hash")
 		must(t, round.RequestBlock(bg, f.ids[1], bodyTarget(1, false, 0)), "reuse failed assignment hash within work budget")
 		f.requireWirePayloads(t, 1, messageGetData, wantBlockWire(bodyHash(3)), wantBlockWire(bodyHash(1)))
-		must(t, round.RequestDiscovery(bg, f.ids[1], GetBlocksPayload{LocatorHashes: [][32]byte{bodyHash(8), bodyHash(9)}}), "healthy discovery within released byte budget")
+		must(t, round.RequestDiscovery(bg, f.ids[1], discovery), "healthy discovery within released byte budget")
 		replacement := f.addSession(t, addr, "192.0.2.88:9", 0)
 		must(t, f.round(t, limits, replacement).RequestBlock(bg, addr, bodyTarget(2, false, 0)), "replacement session admits body work")
 	})
@@ -1579,6 +1582,81 @@ func TestBodyRequesterHostileLifecycle(t *testing.T) {
 		o := f.owners(r1, 0)
 		require(t, o.current == 1 && o.discoveries == 0 && o.perKeys == 1 && o.attempted == 1 && o.hashes == 1 && o.perPeer == bodyUsage(1, 0, 1, 0, 0) && o.global == bodyUsage(1, 0, 1, 0, 0), "race post-unwind state: %+v", o)
 	})
+}
+
+type bodyReadExitGateConn struct {
+	net.Conn
+	holdReadError func()
+}
+
+func (c bodyReadExitGateConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if err != nil {
+		c.holdReadError()
+	}
+	return n, err
+}
+
+func TestBodyRequesterInventoryTerminalClose(t *testing.T) {
+	const addr = "198.51.100.45:19110"
+	bg, f := context.Background(), newBodyTestFixture(t, 0)
+	blockRetryService(t, f.s)
+	local, remote := net.Pipe()
+	t.Cleanup(func() { _ = local.Close(); _ = remote.Close() })
+	readFailed, readGate, releaseRead := newBodyGate(t)
+	holdError := sync.OnceFunc(func() { close(readFailed); <-readGate })
+	conn := newBlockRetryConn(bodyReadExitGateConn{Conn: endpointConn{Conn: local, remote: stubAddr(addr)}, holdReadError: holdError})
+	worker := startImagePipeWorker(t, f.s, conn, remote)
+	readCommand := func() string {
+		cfg := f.s.cfg.PeerRuntimeConfig
+		frame, err := readFrame(remote, networkMagic(cfg.Network), cfg.MaxMessageSize)
+		must(t, err, "read peer frame")
+		return frame.Command
+	}
+	for readCommand() != messageGetAddr {
+	}
+	f.s.peersMu.RLock()
+	current := f.s.peers[addr]
+	f.s.peersMu.RUnlock()
+	require(t, current != nil, "inbound peer missing from registry")
+	limits := bodyTestLimits()
+	limits.Global.SourceAttempts = 2
+	round := f.roundCtx(t, bg, BodyRoundConfig{SourceIDs: []string{addr, f.ids[0]}, Limits: limits})
+	ctx, stopped := newImageHookCtx(), atomic.Int32{}
+	ctx.onStop = func() { stopped.Add(1) }
+	target := bodyTarget(1, false, 0)
+	block := goBodyErr(func() error { return round.RequestBlock(ctx, addr, target) })
+	requireEqual(t, readCommand(), messageGetData, "seeded body request")
+	must(t, awaitImageResult(t, block, "seeded block"), "seeded block")
+	discovery := goBodyErr(func() error { return round.RequestDiscovery(ctx, addr, GetBlocksPayload{}) })
+	requireEqual(t, readCommand(), messageGetBlk, "seeded discovery request")
+	must(t, awaitImageResult(t, discovery, "seeded discovery"), "seeded discovery")
+
+	fault := errors.New("inventory write failed")
+	closing, closeGate, releaseClose := newBodyGate(t)
+	conn.mu.Lock()
+	conn.writeHook = func([]byte) (int, error) { return 0, fault }
+	conn.closeHook = sync.OnceFunc(func() { close(closing); <-closeGate })
+	conn.mu.Unlock()
+	inventory := goBodyErr(func() error {
+		return f.s.broadcastInventoryToPeers([]*peer{current}, []InventoryVector{{Type: MSG_BLOCK, Hash: bodyHash(2)}})
+	})
+	requireChannelClosed(t, closing, "inventory close entered underlying socket")
+	probe := newImageHookCtx()
+	probe.onAfterFunc = func() { probe.end(context.Canceled) }
+	requireEqual(t, round.RequestBlock(probe, addr, bodyTarget(3, false, 0)), errBodyDisconnected, "body refusal while underlying Close is held")
+	releaseClose()
+	must(t, awaitImageResult(t, inventory, "inventory broadcast"), "inventory broadcast")
+	requireChannelClosed(t, readFailed, "worker blocked before handling socket read failure")
+	requireEqual(t, round.RequestBlock(bg, addr, bodyTarget(3, false, 0)), errBodyDisconnected, "next body request after inventory close")
+	requireEqual(t, round.RequestDiscovery(bg, addr, GetBlocksPayload{}), errBodyDisconnected, "next discovery after inventory close")
+	_, err := f.s.BeginBodyRound(bg, BodyRoundConfig{SourceIDs: []string{addr}, Limits: limits})
+	requireEqual(t, err, errBodySourceSet, "new round after inventory close")
+	must(t, round.RequestBlock(bg, f.ids[0], target), "reuse inventory-closed peer's hash")
+	require(t, !round.RetireDiscovery(addr) && current.snapshotState().LastError == fault.Error(), "discovery owner or inventory diagnostic mismatch")
+	requireEqual(t, stopped.Load(), 0, "terminal retirement invoked caller stop")
+	releaseRead()
+	requireChannelClosed(t, worker, "worker exit")
 }
 
 type bodyPipeRig struct {

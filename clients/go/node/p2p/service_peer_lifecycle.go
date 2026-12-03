@@ -4,16 +4,41 @@ import (
 	"net"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/node"
 )
+
+// bodyTrackedConn publishes a local terminal close to the body requester.
+type bodyTrackedConn struct {
+	net.Conn
+	closed atomic.Bool
+}
+
+func (c *bodyTrackedConn) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
+}
+
+// closeDrainingConn closes the socket without publishing a peer-local retirement.
+func closeDrainingConn(conn net.Conn) error {
+	if tracked, ok := conn.(*bodyTrackedConn); ok {
+		conn = tracked.Conn
+	}
+	return conn.Close()
+}
+
+func (p *peer) bodyConnClosed() bool {
+	conn, ok := p.conn.(*bodyTrackedConn)
+	return ok && conn.closed.Load()
+}
 
 func (s *Service) runConn(conn net.Conn, ownsHandshakeSlot bool) {
 	defer s.loopWG.Done()
 	if ownsHandshakeSlot {
 		defer s.releaseHandshakeSlot()
 	}
-	_ = s.handleConn(conn, "")
+	_ = s.handleConn(&bodyTrackedConn{Conn: conn}, "")
 }
 
 func (s *Service) handleConn(conn net.Conn, outboundAddr string) error {

@@ -113,6 +113,10 @@ type bodySession struct {
 	prunedBelowHeight uint64
 }
 
+func (s *bodySession) liveLocked() bool {
+	return s.transport != nil && !s.transport.bodyConnClosed()
+}
+
 type bodyAttemptKey struct {
 	hash    [32]byte
 	session *bodySession
@@ -227,10 +231,8 @@ func (s *Service) admitBodyRound(ctx context.Context, config BodyRoundConfig, so
 	}
 	req.mu.Lock()
 	defer req.mu.Unlock()
-	for _, src := range sources {
-		if src.peer.bodyRetired.Load() {
-			return nil, errBodySourceSet
-		}
+	if !bodyResolvedSourcesLive(sources) {
+		return nil, errBodySourceSet
 	}
 	now := s.cfg.Now()
 	if !s.workAuthorized() {
@@ -240,7 +242,24 @@ func (s *Service) admitBodyRound(ctx context.Context, config BodyRoundConfig, so
 	if err != nil {
 		return nil, err
 	}
+	if !bodyResolvedSourcesLive(sources) {
+		return nil, errBodySourceSet
+	}
 	return req.captureBodyRoundLocked(s, ctx, config.Limits, now, roundDeadline, sources), nil
+}
+
+// bodyResolvedSourcesLive rechecks resolved peers before round admission.
+func bodyResolvedSourcesLive(sources []bodyResolvedSource) bool {
+	for _, src := range sources {
+		if !src.peer.bodySourceLive() {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *peer) bodySourceLive() bool {
+	return !p.bodyRetired.Load() && !p.bodyConnClosed()
 }
 
 // checkBodyRoundConfig validates context, limits, lifetimes, and PrevEnd before peer lookup.
@@ -325,7 +344,7 @@ func (s *Service) resolveBodySources(ids []string) ([]bodyResolvedSource, error)
 func bodySourcesLive(ids []string, peers map[string]*peer) bool {
 	for i, id := range ids {
 		p := peers[id]
-		if p == nil || p.bodyRetired.Load() {
+		if p == nil || !p.bodySourceLive() {
 			return false
 		}
 		for _, prevID := range ids[:i] {
@@ -470,12 +489,18 @@ func (r *BodyRound) admitLocked(ctx context.Context, sourceID string, spec bodyR
 	if err := r.checkAssignableLocked(session, spec); err != nil {
 		return nil, nil, bodyCommitUndo{}, retiredHead, bodyEndReason{err: err}
 	}
+	if !session.liveLocked() {
+		return nil, nil, bodyCommitUndo{}, retiredHead, bodyEndReason{err: errBodyDisconnected}
+	}
 	inst := &bodyAttempt{round: *r, session: session, ctx: ctx, ctxDone: ctxDone, roundDone: roundDone, hash: spec.hash, wireBytes: spec.wireBytes, discovery: spec.discovery, deadline: deadline}
 	return inst, session.transport, r.commitLocked(inst, now), retiredHead, bodyEndReason{}
 }
 
-// retireEndedLocked sweeps closed or expired active owners in-place into an intrusive stop list without allocating.
+// retireEndedLocked detaches disconnected sessions, then collects stops for expired or canceled owners.
 func (req *bodyRequester) retireEndedLocked(now time.Time) *bodyAttempt {
+	for session := range req.sessions {
+		req.retireClosedTransportLocked(session, func() time.Time { return now })
+	}
 	var head *bodyAttempt
 	for _, inst := range req.current {
 		if reason := inst.endedAtLocked(now); reason.active() {
@@ -525,7 +550,7 @@ func (r *BodyRound) checkRequestLocked(sourceID string, spec bodyRequestSpec) (*
 	if session == nil {
 		return nil, errBodyUnknownSource
 	}
-	if session.transport == nil {
+	if !session.liveLocked() {
 		return nil, errBodyDisconnected
 	}
 	if err := checkBodySpecLocked(session, spec); err != nil {
