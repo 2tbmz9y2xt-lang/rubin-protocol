@@ -211,12 +211,20 @@ func entryRetainedRawShapeV1(row mdbx.EntryInventoryRowV1) bool {
 func entryRetainedArtifactShapeV1(row mdbx.EntryInventoryRowV1) bool {
 	switch row.Artifact {
 	case 8:
-		return row.Present || row.Source == 22
+		return entryRetainedUndoShapeV1(row)
 	case 9:
 		return row.Present && row.Length == 104 && entryRetainedHeightKeyV1(row.Key, row.Generation, row.Height)
 	default:
 		return bytes.Equal(row.Key, row.Hash[:]) && entryRetainedHashValueV1(row)
 	}
+}
+
+// entryRetainedUndoShapeV1 admits absence only at a disposable family's manifest key.
+func entryRetainedUndoShapeV1(row mdbx.EntryInventoryRowV1) bool {
+	if row.Present {
+		return true
+	}
+	return row.Source == 22 && len(row.Key) == 33 && entryRetainedUndoKeyV1(row.Key, row.Hash)
 }
 
 // entryRetainedHashValueV1 distinguishes proved and raw optional header/body widths.
@@ -236,8 +244,10 @@ func (r *entryRetainedReducerV1) orderV1(row mdbx.EntryInventoryRowV1) bool {
 	switch {
 	case r.source < 4:
 		return row.Source == r.source+1
-	case r.undoOpen || r.sameUndoEntryV1(row):
-		return row.Source == r.source && entryRetainedPointOfV1(row) == r.last
+	case r.undoOpen:
+		return r.openUndoOrderV1(row)
+	case r.sameUndoEntryV1(row):
+		return true
 	case row.Source <= 10:
 		return row.Generation == r.values.Current.Generation && r.canonicalOrderV1(row)
 	case row.Source <= 15:
@@ -245,6 +255,18 @@ func (r *entryRetainedReducerV1) orderV1(row mdbx.EntryInventoryRowV1) bool {
 	default:
 		return r.obsoleteOrderV1(row)
 	}
+}
+
+// openUndoOrderV1 routes a subsequent canonical manifest to the open-family guard.
+func (r *entryRetainedReducerV1) openUndoOrderV1(row mdbx.EntryInventoryRowV1) bool {
+	if row.Source != r.source {
+		return false
+	}
+	if entryRetainedPointOfV1(row) == r.last {
+		return true
+	}
+	return row.Source <= 10 && row.Generation == r.last.generation &&
+		len(row.Key) == 33 && r.canonicalOrderV1(row)
 }
 
 // sameUndoEntryV1 routes a late entry to the undo guard even after family closure.
