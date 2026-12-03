@@ -169,7 +169,7 @@ func (r *BodyRound) sendSpec(inst *bodyAttempt, transport *peer, spec bodyReques
 			sendErr = errBodyWriteUnwound
 		}
 		if writeErr != nil {
-			defer transport.setLastError(writeErr.Error())
+			defer func() { transport.setLastError(writeErr.Error()) }()
 		}
 		r.finishSend(inst, sendErr)
 	}()

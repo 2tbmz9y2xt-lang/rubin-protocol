@@ -141,7 +141,12 @@ func (s *Service) unregisterPeer(p *peer) {
 	if s == nil || p == nil {
 		return
 	}
+	defer s.finishPeerUnregistration(p)
 	s.retireRequesterPeer(p)
+}
+
+// finishPeerUnregistration removes the peer from the registry and releases inactive DA quota.
+func (s *Service) finishPeerUnregistration(p *peer) {
 	addr := p.addr()
 	// An empty daQuotaIdentity (no IP endpoint) never owned DA quota: no key lock, no lock row, no
 	// DA cleanup; ordinary removal still happens exactly once.
