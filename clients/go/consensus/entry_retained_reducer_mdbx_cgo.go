@@ -59,7 +59,7 @@ type EntryRetainedMetricsFailureV1 struct {
 const (
 	entryRetainedMaxValueV1 = 65560
 	entryRetainedReadSizeV1 = 65536
-	entryRetainedMaxKeyV1   = 65536
+	entryRetainedMaxKeyV1   = 32742 // MDBX default-table key limit at its largest page size.
 )
 
 type entryRetainedPointV1 struct {

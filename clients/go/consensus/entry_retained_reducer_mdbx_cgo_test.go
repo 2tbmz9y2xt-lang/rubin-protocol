@@ -489,6 +489,18 @@ func erDomain(t *testing.T) {
 			t.Run(fmt.Sprintf("%d/length", s), func(t *testing.T) { erReject(t, stream[:i], event, 'a', 0) })
 		}
 		switch s {
+		case 1:
+			for _, tc := range []struct {
+				name   string
+				offset int
+			}{{"counter key tag", 0}, {"counter key generation", 8}} {
+				t.Run(tc.name, func(t *testing.T) {
+					counter := stream[i]
+					counter.Key = bytes.Clone(counter.Key)
+					counter.Key[tc.offset]++
+					erReject(t, stream[:i], counter, 'a', 0)
+				})
+			}
 		case 7, 8, 12, 14:
 			t.Run(fmt.Sprintf("%d/body limit", s), func(t *testing.T) { erBodyBound(t, stream[:i], stream[i]) })
 		case 11:
@@ -747,12 +759,17 @@ func erStateEntry(t *testing.T) {
 	rows := erObsolete(t, "expanded")
 	i := erIndex(rows, 16)
 	valid := rows[i]
-	for _, size := range []int{8, 43, 45, 2022} {
+	for _, size := range []int{8, 43, 45, 2022, 32742} {
 		row := valid
 		row.Key = erKey(3, 0, size)
 		f := erReject(t, rows[:i], row, 'k', 2)
 		logicalMDBXAssert(t, f.Cause.Error() == "invalid ENTRY UTXO key width", "key diagnostic %v", f.Cause)
 	}
+	t.Run("key exceeds physical limit", func(t *testing.T) {
+		row := valid
+		row.Key = erKey(valid.Generation, 0, 32743)
+		erReject(t, rows[:i], row, 'a', 0)
+	})
 	for _, size := range []uint64{19, 65561} {
 		row := valid
 		row.Key = bytes.Clone(row.Key)
@@ -995,6 +1012,8 @@ func erNativeNodeSeeks(t *testing.T) {
 		{"out of generation positive", erKey(6, 0, 8), 4, 'a'},
 		{"decoded node positive", node, 4, 'a'},
 		{"bad node code positive", bad, 4, 'k'},
+		{"malformed node at key limit", erKey(5, 0, 32742), 4, 'k'},
+		{"malformed node above key limit", erKey(5, 0, 32743), 4, 'a'},
 		{"after decoded node", append(bytes.Clone(node), 0), 1, 'b'},
 		{"after malformed node", append(bytes.Clone(bad), 0), 1, 'a'},
 		{"nonzero successor suffix", append(bytes.Clone(node), 1), 1, 'a'},
