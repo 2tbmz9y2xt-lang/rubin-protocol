@@ -1130,9 +1130,9 @@ func erStateEntry(t *testing.T) {
 
 func erArithmetic(t *testing.T) {
 	bound := uint64(math.MaxUint64) / 148
-	charge, err := entryRetainedHeadersV1(bound)
+	charge, err := entryRetainedTariffV1(mdbx.EntryInventoryRowV1{Source: 6, Count: bound})
 	logicalMDBXAssert(t, charge == 148*bound && err == nil, "header frontier %d / %v", charge, err)
-	charge, err = entryRetainedHeadersV1(bound + 1)
+	charge, err = entryRetainedTariffV1(mdbx.EntryInventoryRowV1{Source: 6, Count: bound + 1})
 	logicalMDBXAssert(t, charge == 0 && any(err) == any(errRetainedArithmetic), "header overflow %d / %v", charge, err)
 	rows := erBase(t, 3)
 	for _, owner := range []string{"pair", "undo"} {
@@ -1564,6 +1564,8 @@ func erNativeUndoEntryReads(t *testing.T) {
 }
 
 func erNativeMatrix(t *testing.T) {
+	raw := fmt.Errorf("visit: %w", syscall.EIO)
+	integrity := fmt.Errorf("read: %w", &mdbx.EngineError{Class: mdbx.EngineIntegrity, Operation: "get"})
 	type request struct {
 		s, a, r, access uint8
 		classes         string
@@ -1626,6 +1628,12 @@ func erNativeMatrix(t *testing.T) {
 					f.ProjectedHeaderCanonical = true
 				}
 				erNativeWant(t, &entryRetainedReducerV1{}, &f, nil, test.classes[i], f.SourceError)
+				if f.Observation == 1 && test.classes[i] == 'c' {
+					t.Run("integrity", func(t *testing.T) {
+						f.SourceError = integrity
+						erNativeWant(t, &entryRetainedReducerV1{}, &f, raw, 'i', integrity)
+					})
+				}
 			})
 		}
 	}
@@ -1714,24 +1722,11 @@ func erNativeRequired(t *testing.T) {
 			}
 		}
 	}
-	for _, s := range []uint8{1, 5, 7, 25, 26, 27, 28} {
-		a, role := uint8(2), uint8(1)
-		switch s {
-		case 5:
-			a = 8
-		case 7:
-			a = 7
-		case 25:
-			a, role = 1, 0
-		case 26:
-			a = 12
-		case 27, 28:
-			a = 4
-		}
-		f := erNative(s, a, role, 1, 1)
+	t.Run("authority integrity", func(t *testing.T) {
+		f := erNative(25, 1, 0, 1, 1)
 		f.SourceError = integrity
 		erNativeWant(t, &entryRetainedReducerV1{}, &f, ioCause, 'i', integrity)
-	}
+	})
 }
 
 func erReservation(t *testing.T) {
