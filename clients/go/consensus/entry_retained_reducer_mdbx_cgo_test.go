@@ -1419,6 +1419,7 @@ func erNativeNodeSeeks(t *testing.T) {
 }
 
 func erNativeUndoSeeks(t *testing.T) {
+	raw := fmt.Errorf("visit: %w", syscall.EIO)
 	for _, owner := range []struct{ source, role, transient, positive uint8 }{
 		{5, 1, 'c', 'i'}, {9, 1, 'c', 'i'}, {10, 1, 'c', 'i'}, {22, 0, 'b', 'k'},
 	} {
@@ -1455,8 +1456,33 @@ func erNativeUndoSeeks(t *testing.T) {
 				f := erNative(owner.source, 8, owner.role, 2, tc.obs)
 				f.Key = tc.key
 				var r entryRetainedReducerV1
-				erNativeWant(t, &r, &f, fmt.Errorf("visit: %w", syscall.EIO), tc.class, f.SourceError)
+				erNativeWant(t, &r, &f, raw, tc.class, f.SourceError)
 			})
+		}
+		for _, tc := range []struct {
+			txIndex  uint32
+			admitted bool
+		}{{0, false}, {1_545_453, true}, {1_545_454, false}} {
+			key := bytes.Clone(entry)
+			binary.BigEndian.PutUint32(key[33:37], tc.txIndex)
+			t.Run(fmt.Sprintf("%d/entry successor tx %d", owner.source, tc.txIndex), func(t *testing.T) {
+				f := erNative(owner.source, 8, owner.role, 2, 1)
+				f.Key = key
+				class := byte('a')
+				if tc.admitted {
+					class = owner.transient
+				}
+				var r entryRetainedReducerV1
+				erNativeWant(t, &r, &f, raw, class, f.SourceError)
+			})
+			if !tc.admitted {
+				t.Run(fmt.Sprintf("%d/reached entry tx %d", owner.source, tc.txIndex), func(t *testing.T) {
+					f := erNative(owner.source, 8, owner.role, 2, 4)
+					f.Key = key[:77]
+					var r entryRetainedReducerV1
+					erNativeWant(t, &r, &f, raw, owner.positive, nil)
+				})
+			}
 		}
 	}
 }
@@ -1474,6 +1500,8 @@ func erNativeUndoEntryReads(t *testing.T) {
 			edit  func(*mdbx.EntryInventoryFailureV1)
 		}{
 			{"entry", owner.class, func(*mdbx.EntryInventoryFailureV1) {}},
+			{"entry tx zero", owner.class, func(f *mdbx.EntryInventoryFailureV1) { clear(f.Key[33:37]) }},
+			{"entry tx above limit", owner.class, func(f *mdbx.EntryInventoryFailureV1) { binary.BigEndian.PutUint32(f.Key[33:37], 1_545_454) }},
 			{"wrong tag", 'a', func(f *mdbx.EntryInventoryFailureV1) { f.Key[32] = 0 }},
 			{"different hash", 'a', func(f *mdbx.EntryInventoryFailureV1) { f.Key[0]++ }},
 			{"short key", 'a', func(f *mdbx.EntryInventoryFailureV1) { f.Key = f.Key[:76] }},

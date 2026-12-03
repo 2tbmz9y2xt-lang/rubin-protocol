@@ -820,7 +820,7 @@ func entryRetainedFailureSeekKeyV1(f *mdbx.EntryInventoryFailureV1, prefix []byt
 	case f.Source == 23:
 		return inPrefix && entryRetainedFailureNodeKeyV1(f)
 	case f.Artifact == 8:
-		return entryRetainedFailureUndoSeekV1(f, inPrefix)
+		return inPrefix && entryRetainedFailureUndoSeekV1(f)
 	default:
 		return inPrefix || entryRetainedEndSeekV1(f.Key, prefix)
 	}
@@ -833,10 +833,7 @@ func entryRetainedStateSeekWidthV1(key []byte) bool {
 }
 
 // entryRetainedFailureUndoSeekV1 admits actual undo seeks and positive count or shape failures.
-func entryRetainedFailureUndoSeekV1(f *mdbx.EntryInventoryFailureV1, inPrefix bool) bool {
-	if !inPrefix {
-		return false
-	}
+func entryRetainedFailureUndoSeekV1(f *mdbx.EntryInventoryFailureV1) bool {
 	if f.Observation == 4 {
 		return len(f.Key) != 33 || f.Key[32] != 0
 	}
@@ -844,7 +841,14 @@ func entryRetainedFailureUndoSeekV1(f *mdbx.EntryInventoryFailureV1, inPrefix bo
 		return true
 	}
 	last := len(f.Key) - 1
-	return f.Key[last] == 0 && entryRetainedUndoKeyV1(f.Key[:last], f.Hash)
+	if f.Key[last] != 0 || !entryRetainedUndoKeyV1(f.Key[:last], f.Hash) {
+		return false
+	}
+	if last != 77 {
+		return true
+	}
+	txIndex := binary.BigEndian.Uint32(f.Key[33:37])
+	return txIndex >= 1 && txIndex < 1_545_454
 }
 
 // entryRetainedFailureNodeKeyV1 distinguishes malformed reached nodes from transient seeks.
