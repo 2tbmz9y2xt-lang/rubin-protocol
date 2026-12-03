@@ -833,7 +833,8 @@ func TestBodyRequesterDeadlines(t *testing.T) {
 	monotonicStart := time.Now()
 	t.Run("clock domain mismatch does not retire active owner across rounds", inImageBubble(func(t *testing.T) {
 		f, wallClock := newBodyTestFixture(t, 0, 0, 0), &imageTestClock{t: t, now: time.Unix(1_900_000_000, 0)}
-		require(t, monotonicStart != monotonicStart.Round(0) && wallClock.now == wallClock.now.Round(0), "fixture clocks have distinct domains")
+		require(t, monotonicStart != monotonicStart.Round(0), "fixture start carries a monotonic reading")
+		requireEqual(t, wallClock.now, wallClock.now.Round(0), "fixture wall clock without a monotonic reading")
 		f.clock = &imageTestClock{t: t, now: monotonicStart}
 		f.s.cfg.Now = f.clock.Now
 		r1 := f.round(t, bodyTestLimits(time.Minute, time.Hour), 0, 1)
