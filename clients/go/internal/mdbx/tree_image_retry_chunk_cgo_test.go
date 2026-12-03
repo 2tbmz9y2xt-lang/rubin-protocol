@@ -136,9 +136,17 @@ func TestTreeImageRetryChunkRefusalsAndRetryV1(t *testing.T) {
 	out := tircRunPub(s, o, 0, 2, chunk2Auth, 4, []treeImageRecordLaw{tircCounterRec(5, 6, true, one16), tircUTXORec(5, 6, 1, false, treeImageAfterLiteral, utxoVal)})
 	tircAssertEngineErr(t, out.r.err, EngineStateMismatch, codeKeyExist)
 	retryUnchanged(out)
-	out = tircRunPub(s, o, 0, 2, chunk2Auth, 4, []treeImageRecordLaw{tircCounterRec(5, 6, true, one16), tircNodeRec(5, 6, 9, true, treeImageAfterLiteral, nodeVal)})
-	tircAssertEngineErr(t, out.r.err, EngineStateMismatch, codeNotFound)
-	retryUnchanged(out)
+	presentNode := []treeImageRecordLaw{tircCounterRec(5, 6, true, one16), tircNodeRec(5, 6, 9, true, treeImageAfterLiteral, nodeVal)}
+	for _, currentPresent := range []bool{false, true} {
+		if currentPresent {
+			seed := tsRun(t, s, o, LaneOperation, TreeOperationV1{Pair: TreePairV1{Mutations: []Mutation{{DBI: TreeSchemaV1DBIs()[8], Key: tircNodeKey(5, 9), AfterKind: AfterLiteral, Literal: nodeVal}}}})
+			seed.tuple(t, CommitTruthNew, UpdateStageCommitMayHaveCrossed, -1)
+			mustEnvironment(t, seed.err)
+		}
+		out = tircRunPub(s, o, 0, 2, chunk2Auth, 4, presentNode)
+		tircAssertEngineErr(t, out.r.err, EngineStateMismatch, codeNotFound)
+		retryUnchanged(out)
+	}
 	// RecordLimit exceeded -> Capacity/-30417.
 	out = tircRunPub(s, o, 0, 2, chunk2Auth, 1, []treeImageRecordLaw{tircCounterRec(5, 6, true, one16), tircUTXORec(5, 6, 2, false, treeImageAfterLiteral, utxoVal)})
 	tircAssertEngineErr(t, out.r.err, EngineCapacity, -30417)
@@ -170,6 +178,23 @@ func TestTreeImageRetryChunkRefusalsAndRetryV1(t *testing.T) {
 	if out.r.err != nil || out.r.truth != CommitTruthNew {
 		t.Fatalf("same-store retry at exact ceiling = (%d,%v)", out.r.truth, out.r.err)
 	}
+}
+
+func tircTwoYields(s *Store, o *OperationReservationOwner, auth []byte, oldLen, rowBytes uint64, counter, second treeImageRecordLaw) (tiOutcome, [2]error) {
+	var ye [2]error
+	fixed := uint64(len(auth)) + 5280
+	res := tiCallAccount(s, o, LaneOperation, LaneMaxBytes-(fixed+oldLen), func(a *OperationAccount) func(*Reader) (TreeImagePublicationV1, error) {
+		return func(*Reader) (TreeImagePublicationV1, error) {
+			return TreeImagePublicationV1{Tag: 2, Authority: auth, RecordLimit: 4, Replay: func(_ *Reader, yield func(TreeImageRecordV1) error) error {
+				return a.WithReservation(oldLen-rowBytes, func() error {
+					ye[0] = yield(tiLawToCgoRecord(counter))
+					ye[1] = yield(tiLawToCgoRecord(second))
+					return ye[1]
+				})
+			}}, nil
+		}
+	})
+	return res, ye
 }
 
 func TestTreeImageRetryChunkCapacityBoundariesV1(t *testing.T) {
@@ -234,23 +259,9 @@ func TestTreeImageRetryChunkCapacityBoundariesV1(t *testing.T) {
 			if oldLen <= tc.need || oldLen >= 131208 {
 				t.Fatalf("OLD width = %d, want above row %d and below range window", oldLen, tc.need)
 			}
-			runTwo := func(rowBytes uint64) (tiOutcome, [2]error) {
-				var ye [2]error
-				res := tiCallAccount(s, o, LaneOperation, LaneMaxBytes-(fixed+oldLen), func(a *OperationAccount) func(*Reader) (TreeImagePublicationV1, error) {
-					return func(*Reader) (TreeImagePublicationV1, error) {
-						return TreeImagePublicationV1{Tag: 2, Authority: smallAuth, RecordLimit: 4, Replay: func(_ *Reader, yield func(TreeImageRecordV1) error) error {
-							return a.WithReservation(oldLen-rowBytes, func() error {
-								ye[0] = yield(tiLawToCgoRecord(tircCounterRec(5, 6, true, one16)))
-								ye[1] = yield(tiLawToCgoRecord(tc.rec))
-								return ye[1]
-							})
-						}}, nil
-					}
-				})
-				return res, ye
-			}
+			counter := tircCounterRec(5, 6, true, one16)
 			// exact - 1: counter yield succeeds, second yield refuses Capacity/-30417.
-			resShort, yeShort := runTwo(tc.need - 1)
+			resShort, yeShort := tircTwoYields(s, o, smallAuth, oldLen, tc.need-1, counter, tc.rec)
 			if yeShort[0] != nil {
 				t.Fatalf("short first yield err = %v", yeShort[0])
 			}
@@ -259,7 +270,7 @@ func TestTreeImageRetryChunkCapacityBoundariesV1(t *testing.T) {
 			resShort.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
 			tircRetryUnchangedChunk(t, s, o, smallAuth, one16)
 			// exact: both yields succeed, later range reservation refuses Capacity/-30417.
-			resExact, yeExact := runTwo(tc.need)
+			resExact, yeExact := tircTwoYields(s, o, smallAuth, oldLen, tc.need, counter, tc.rec)
 			if yeExact[0] != nil || yeExact[1] != nil {
 				t.Fatalf("exact yield errs = (%v,%v), want (nil,nil)", yeExact[0], yeExact[1])
 			}
@@ -281,6 +292,29 @@ func TestTreeImageRetryChunkCapacityBoundariesV1(t *testing.T) {
 	tircRetryUnchangedChunk(t, s, o, smallAuth, one16)
 	if out = tircRunPub(s, o, LaneMaxBytes-bigNeed, 2, bigNewAuth, 2, []treeImageRecordLaw{tircCounterRec(5, 6, true, one16)}); out.r.err != nil || out.r.truth != CommitTruthNew {
 		t.Fatalf("exact big NEW_0x02 ceiling = (%d,%v)", out.r.truth, out.r.err)
+	}
+}
+
+func TestTreeImageRetryGenerationOverflowV1(t *testing.T) {
+	representable := tircEncode(t, tircRetryNext(tircRetryOld(math.MaxUint64-2)))
+	for _, gen := range []uint64{math.MaxUint64 - 1, math.MaxUint64} {
+		old := tircRetryOld(gen)
+		if _, err := tircRetryNext(old).Encode(); !errors.Is(err, errSchema) {
+			t.Fatalf("wrapped envelope for generation %d = %v, want schema refusal", gen, err)
+		}
+		s, _, o := prunedTreeSeed(t, old)
+		replays := 0
+		out := tiCall(s, o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) {
+			return TreeImagePublicationV1{Tag: 1, Authority: representable, RecordLimit: 1, Replay: func(*Reader, func(TreeImageRecordV1) error) error { replays++; return nil }}, nil
+		})
+		if got, ok := tiMeta02(t, s); !ok || !bytes.Equal(got, tircEncode(t, old)) {
+			t.Fatalf("generation %d: next View changed authority", gen)
+		}
+		tiInvalidBatch(t, out.r.err)
+		out.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
+		if replays != 0 {
+			t.Fatalf("generation %d: Replay called %d times", gen, replays)
+		}
 	}
 }
 
@@ -397,6 +431,36 @@ func TestTreeImageRetryChunkHostileV1(t *testing.T) {
 	}
 	sBig, _, oBig := prunedTreeSeed(t, bigOld)
 	noopReplay := func(*Reader, func(TreeImageRecordV1) error) error { return nil }
+	bigOldRaw := tircEncode(t, bigOld)
+	pub := TreeImagePublicationV1{Tag: 2, Authority: bigNextRaw, RecordLimit: 1, Replay: noopReplay}
+	mustEnvironment(t, oBig.WithOperation(LaneOperation, func(a *OperationAccount) error {
+		return a.withHold(func(hold *operationHold) error {
+			e := treePublicEntryV1{hold: hold}
+			mustEnvironment(t, hold.grow(uint64(len(bigOldRaw))))
+			if allocs := testing.AllocsPerRun(30, func() {
+				mode, cur, lag, err, infra := e.admitPresentImageV1(bigOldRaw, &pub)
+				if err != nil || infra || mode != treeImageModeChunk || cur != 5 || lag != 6 {
+					t.Fatalf("present authority admission = (%d,%d,%d,%v,%v)", mode, cur, lag, err, infra)
+				}
+				mustEnvironment(t, hold.shrink(uint64(len(pub.Authority))+5280))
+			}); allocs != 0 {
+				t.Fatalf("present authority admission allocations = %v, want 0", allocs)
+			}
+			refused := pub
+			refused.Authority = bigBadRaw
+			var rejection error
+			baseline := testing.AllocsPerRun(30, func() { rejection = updateInvalidBatch() })
+			tiInvalidBatch(t, rejection)
+			allocs := testing.AllocsPerRun(30, func() {
+				_, _, _, rejection, _ = e.admitPresentImageV1(bigOldRaw, &refused)
+			})
+			tiInvalidBatch(t, rejection)
+			if allocs != baseline || hold.amount != uint64(len(bigOldRaw)) {
+				t.Fatalf("authority refusal allocations = %v, invalid error alone = %v, held bytes = %d, want %d", allocs, baseline, hold.amount, len(bigOldRaw))
+			}
+			return nil
+		})
+	}))
 	for _, bc := range []struct {
 		name string
 		hold uint64

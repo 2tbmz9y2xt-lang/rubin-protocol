@@ -41,7 +41,8 @@ const (
 type TreeImagePublicationV1 struct {
 	// Tag is admitted from 1 through 4 (Tag 1 first install/retry and Tag 2 chunk execute; Tag 3 and Tag 4 refuse before Replay).
 	Tag uint8
-	// Authority is admitted when DecodeTreeAuthorityV1 accepts it.
+	// Authority is admitted when DecodeTreeAuthorityV1 accepts it. The caller keeps its bytes stable during engine reads.
+	// Retry and chunk require the owned copy to match the first fingerprint.
 	Authority []byte
 	// RecordLimit is admitted when positive and bounds the number of yielded records per pass.
 	RecordLimit uint64
@@ -51,8 +52,8 @@ type TreeImagePublicationV1 struct {
 }
 
 // TreeImageRecordV1 is the record union passed to the yield callback of TreeImagePublicationV1.Replay:
-// Kind 1 carries a role Mutation pair in Rows[0..1] with Rows[2..3] and Consulted Go-zero; Kind 4 carries
-// Consulted with Rows[0..3] Go-zero.
+// Kind 1 carries a role Mutation pair in Rows[0..1] with Rows[2..3] and Consulted Go-zero.
+// Only first-install also admits Kind 4, which carries Consulted with Rows[0..3] Go-zero.
 type TreeImageRecordV1 struct {
 	Kind      uint8
 	Rows      [4]Mutation
@@ -167,11 +168,15 @@ func publicationDescriptorV1(lane bool, publication *TreeImagePublicationV1) (bo
 	if publication.Tag < 1 || publication.Tag > 4 || publication.Replay == nil || publication.RecordLimit == 0 || !lane {
 		return false, [32]byte{}, false
 	}
+	if !validRawValueLength(uint64(len(publication.Authority)), 67, MaxMetadataBytes) {
+		return false, [32]byte{}, false
+	}
+	inspectedHash := sha3.Sum256(publication.Authority)
 	firstInstallOK, ok := admitImageDescriptorRawV1(publication.Tag, publication.Authority)
 	if !ok {
 		return false, [32]byte{}, false
 	}
-	return firstInstallOK, sha3.Sum256(publication.Authority), true
+	return firstInstallOK, inspectedHash, true
 }
 
 // imageFixedBytesV1 returns authorityBytes + 4096 + 1184 fixed hold bytes, or capacity failure on uint64 wrap.

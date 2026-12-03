@@ -71,7 +71,7 @@ func tircValidNodeVal() []byte {
 
 func tircCounterRec(cur, lag uint64, before bool, val []byte) treeImageRecordLaw {
 	meta := TreeSchemaV1DBIs()[0]
-	return treeImageRecordLaw{kind: 1, rows: [4]treeImageRowLaw{{dbi: meta, key: tircCounterKey(cur), beforePresent: before, afterKind: treeImageAfterLiteral, literal: val}, {dbi: meta, key: tircCounterKey(lag), beforePresent: before, afterKind: treeImageAfterLiteral, literal: val}}}
+	return treeImageRecordLaw{kind: 1, rows: [4]treeImageRowLaw{{dbi: meta, key: tircCounterKey(cur), beforePresent: before, afterKind: 2, literal: val}, {dbi: meta, key: tircCounterKey(lag), beforePresent: before, afterKind: 2, literal: val}}}
 }
 
 func tircUTXORec(cur, lag uint64, tag byte, before bool, after uint8, lit []byte) treeImageRecordLaw {
@@ -212,8 +212,8 @@ func TestTreeImageRetryChunkStreamLaw(t *testing.T) {
 	altUTXO[0] ^= 1
 	altNode[0] ^= 1
 	c56 := tircCounterRec(5, 6, true, one16)
-	u56 := tircUTXORec(5, 6, 1, false, treeImageAfterLiteral, utxoVal)
-	n56 := tircNodeRec(5, 6, 1, false, treeImageAfterLiteral, nodeVal)
+	u56 := tircUTXORec(5, 6, 1, false, 2, utxoVal)
+	n56 := tircNodeRec(5, 6, 1, false, 2, nodeVal)
 	cases := []struct {
 		name    string
 		mode    uint8
@@ -226,16 +226,16 @@ func TestTreeImageRetryChunkStreamLaw(t *testing.T) {
 		{"retry empty stream", treeImageModeRetry, 1, nil, errTreeImageInvalid},
 		{"retry extra utxo record", treeImageModeRetry, 2, []treeImageRecordLaw{tircCounterRec(5, 6, false, zero16), u56}, errTreeImageInvalid},
 		{"chunk valid counter only", treeImageModeChunk, 4, []treeImageRecordLaw{c56}, nil},
-		{"chunk valid mixed utxo and node", treeImageModeChunk, 8, []treeImageRecordLaw{c56, u56, n56, tircNodeRec(5, 6, 2, true, treeImageAfterLiteral, nodeVal), tircNodeRec(5, 6, 3, true, treeImageAfterDelete, nil)}, nil},
+		{"chunk valid mixed utxo and node", treeImageModeChunk, 8, []treeImageRecordLaw{c56, u56, n56, tircNodeRec(5, 6, 2, true, 2, nodeVal), tircNodeRec(5, 6, 3, true, 1, nil)}, nil},
 		{"chunk missing counter", treeImageModeChunk, 4, []treeImageRecordLaw{u56}, errTreeImageInvalid},
 		{"chunk zero records", treeImageModeChunk, 4, nil, errTreeImageInvalid},
 		{"chunk counter beforePresent false", treeImageModeChunk, 4, []treeImageRecordLaw{tircCounterRec(5, 6, false, one16)}, errTreeImageInvalid},
 		{"chunk duplicate counter", treeImageModeChunk, 4, []treeImageRecordLaw{c56, c56}, errTreeImageInvalid},
-		{"chunk utxo beforePresent true", treeImageModeChunk, 4, []treeImageRecordLaw{c56, tircUTXORec(5, 6, 1, true, treeImageAfterLiteral, utxoVal)}, errTreeImageInvalid},
-		{"chunk utxo delete rejected", treeImageModeChunk, 4, []treeImageRecordLaw{c56, tircUTXORec(5, 6, 1, false, treeImageAfterDelete, nil)}, errTreeImageInvalid},
-		{"chunk present utxo delete rejected", treeImageModeChunk, 4, []treeImageRecordLaw{c56, tircUTXORec(5, 6, 1, true, treeImageAfterDelete, nil)}, errTreeImageInvalid},
-		{"chunk node absent delete rejected", treeImageModeChunk, 4, []treeImageRecordLaw{c56, tircNodeRec(5, 6, 1, false, treeImageAfterDelete, nil)}, errTreeImageInvalid},
-		{"chunk out of order utxo keys", treeImageModeChunk, 4, []treeImageRecordLaw{c56, tircUTXORec(5, 6, 2, false, treeImageAfterLiteral, utxoVal), u56}, errTreeImageInvalid},
+		{"chunk utxo beforePresent true", treeImageModeChunk, 4, []treeImageRecordLaw{c56, tircUTXORec(5, 6, 1, true, 2, utxoVal)}, errTreeImageInvalid},
+		{"chunk utxo delete rejected", treeImageModeChunk, 4, []treeImageRecordLaw{c56, tircUTXORec(5, 6, 1, false, 1, nil)}, errTreeImageInvalid},
+		{"chunk present utxo delete rejected", treeImageModeChunk, 4, []treeImageRecordLaw{c56, tircUTXORec(5, 6, 1, true, 1, nil)}, errTreeImageInvalid},
+		{"chunk node absent delete rejected", treeImageModeChunk, 4, []treeImageRecordLaw{c56, tircNodeRec(5, 6, 1, false, 1, nil)}, errTreeImageInvalid},
+		{"chunk out of order utxo keys", treeImageModeChunk, 4, []treeImageRecordLaw{c56, tircUTXORec(5, 6, 2, false, 2, utxoVal), u56}, errTreeImageInvalid},
 		{"chunk record limit exceeded", treeImageModeChunk, 1, []treeImageRecordLaw{c56, u56}, errTreeImageBound},
 		{"chunk unsupported dbi rank rejected", treeImageModeChunk, 4, []treeImageRecordLaw{c56, tircRecMut(u56, func(r *treeImageRecordLaw) {
 			r.rows[0].dbi, r.rows[1].dbi = TreeSchemaV1DBIs()[2], TreeSchemaV1DBIs()[2]
@@ -246,18 +246,18 @@ func TestTreeImageRetryChunkStreamLaw(t *testing.T) {
 		{"chunk wrong counter lag gen rejected", treeImageModeChunk, 4, []treeImageRecordLaw{tircCounterRec(5, 99, true, one16)}, errTreeImageInvalid},
 		{"chunk counter mismatched same-len literals", treeImageModeChunk, 4, []treeImageRecordLaw{tircRecMut(c56, func(r *treeImageRecordLaw) { r.rows[1].literal = zero16 })}, errTreeImageInvalid},
 		{"chunk node invalid after kind rejected", treeImageModeChunk, 4, []treeImageRecordLaw{c56, tircNodeRec(5, 6, 1, true, 99, nil)}, errTreeImageInvalid},
-		{"chunk utxo wrong generation prefix rejected", treeImageModeChunk, 4, []treeImageRecordLaw{c56, tircUTXORec(99, 6, 1, false, treeImageAfterLiteral, utxoVal)}, errTreeImageInvalid},
-		{"chunk utxo wrong lag gen rejected", treeImageModeChunk, 4, []treeImageRecordLaw{c56, tircUTXORec(5, 99, 1, false, treeImageAfterLiteral, utxoVal)}, errTreeImageInvalid},
+		{"chunk utxo wrong generation prefix rejected", treeImageModeChunk, 4, []treeImageRecordLaw{c56, tircUTXORec(99, 6, 1, false, 2, utxoVal)}, errTreeImageInvalid},
+		{"chunk utxo wrong lag gen rejected", treeImageModeChunk, 4, []treeImageRecordLaw{c56, tircUTXORec(5, 99, 1, false, 2, utxoVal)}, errTreeImageInvalid},
 		{"chunk utxo mismatched suffix rejected", treeImageModeChunk, 4, []treeImageRecordLaw{c56, tircRecMut(u56, func(r *treeImageRecordLaw) { r.rows[1].key = tircUTXOKey(6, 2) })}, errTreeImageInvalid},
 		{"chunk utxo mismatched same-len literals", treeImageModeChunk, 4, []treeImageRecordLaw{c56, tircRecMut(u56, func(r *treeImageRecordLaw) { r.rows[1].literal = altUTXO })}, errTreeImageInvalid},
-		{"chunk node wrong cur gen rejected", treeImageModeChunk, 4, []treeImageRecordLaw{c56, tircNodeRec(99, 6, 1, false, treeImageAfterLiteral, nodeVal)}, errTreeImageInvalid},
-		{"chunk node wrong lag gen rejected", treeImageModeChunk, 4, []treeImageRecordLaw{c56, tircNodeRec(5, 99, 1, false, treeImageAfterLiteral, nodeVal)}, errTreeImageInvalid},
+		{"chunk node wrong cur gen rejected", treeImageModeChunk, 4, []treeImageRecordLaw{c56, tircNodeRec(99, 6, 1, false, 2, nodeVal)}, errTreeImageInvalid},
+		{"chunk node wrong lag gen rejected", treeImageModeChunk, 4, []treeImageRecordLaw{c56, tircNodeRec(5, 99, 1, false, 2, nodeVal)}, errTreeImageInvalid},
 		{"chunk node mismatched suffix rejected", treeImageModeChunk, 4, []treeImageRecordLaw{c56, tircRecMut(n56, func(r *treeImageRecordLaw) { r.rows[1].key = tircNodeKey(6, 2) })}, errTreeImageInvalid},
 		{"chunk node mismatched same-len literals", treeImageModeChunk, 4, []treeImageRecordLaw{c56, tircRecMut(n56, func(r *treeImageRecordLaw) { r.rows[1].literal = altNode })}, errTreeImageInvalid},
-		{"chunk node delete wrong lag gen rejected", treeImageModeChunk, 4, []treeImageRecordLaw{c56, tircNodeRec(5, 99, 1, true, treeImageAfterDelete, nil)}, errTreeImageInvalid},
+		{"chunk node delete wrong lag gen rejected", treeImageModeChunk, 4, []treeImageRecordLaw{c56, tircNodeRec(5, 99, 1, true, 1, nil)}, errTreeImageInvalid},
 		{"retry node rejected", treeImageModeRetry, 2, []treeImageRecordLaw{tircCounterRec(5, 6, false, zero16), n56}, errTreeImageInvalid},
 		{"chunk node mismatched beforePresent rejected", treeImageModeChunk, 4, []treeImageRecordLaw{c56, tircRecMut(n56, func(r *treeImageRecordLaw) { r.rows[1].beforePresent = true })}, errTreeImageInvalid},
-		{"chunk node mismatched afterKind rejected", treeImageModeChunk, 4, []treeImageRecordLaw{c56, tircRecMut(tircNodeRec(5, 6, 1, true, treeImageAfterLiteral, nodeVal), func(r *treeImageRecordLaw) { r.rows[1].afterKind, r.rows[1].literal = treeImageAfterDelete, nil })}, errTreeImageInvalid},
+		{"chunk node mismatched afterKind rejected", treeImageModeChunk, 4, []treeImageRecordLaw{c56, tircRecMut(tircNodeRec(5, 6, 1, true, 2, nodeVal), func(r *treeImageRecordLaw) { r.rows[1].afterKind, r.rows[1].literal = 1, nil })}, errTreeImageInvalid},
 		{"chunk utxo mismatched literal lengths rejected", treeImageModeChunk, 4, []treeImageRecordLaw{c56, tircRecMut(u56, func(r *treeImageRecordLaw) { r.rows[1].literal = utxoVal[:10] })}, errTreeImageInvalid},
 	}
 	for _, tc := range cases {
@@ -288,7 +288,7 @@ func TestTreeImageRetryChunkStreamLaw(t *testing.T) {
 	bigValA, bigValB := make([]byte, 1<<16), make([]byte, 1<<16)
 	dbis := TreeSchemaV1DBIs()
 	pair := func(d DBI, k0, k1, v0, v1 []byte, before bool) treeImageRecordLaw {
-		return treeImageRecordLaw{kind: 1, rows: [4]treeImageRowLaw{{dbi: d, key: k0, beforePresent: before, afterKind: treeImageAfterLiteral, literal: v0}, {dbi: d, key: k1, beforePresent: before, afterKind: treeImageAfterLiteral, literal: v1}}}
+		return treeImageRecordLaw{kind: 1, rows: [4]treeImageRowLaw{{dbi: d, key: k0, beforePresent: before, afterKind: 2, literal: v0}, {dbi: d, key: k1, beforePresent: before, afterKind: 2, literal: v1}}}
 	}
 	for _, rec := range []treeImageRecordLaw{
 		pair(dbis[0], tircCounterKey(5), tircCounterKey(6), bigValA, bigValB, true),
@@ -303,7 +303,7 @@ func TestTreeImageRetryChunkStreamLaw(t *testing.T) {
 		}
 	}
 	// Non-Kind-1, non-zero Rows[2..3]/Consulted, mismatched DBI, RefDBI/RefKey, and invalid AfterDelete pairs.
-	newDel := func() treeImageRecordLaw { return tircNodeRec(5, 6, 1, true, treeImageAfterDelete, nil) }
+	newDel := func() treeImageRecordLaw { return tircNodeRec(5, 6, 1, true, 1, nil) }
 	badDelCode := tircRecMut(newDel(), func(r *treeImageRecordLaw) { r.rows[0].key[44], r.rows[1].key[44] = 2, 2 })
 	badDelMask := tircRecMut(newDel(), func(r *treeImageRecordLaw) { r.rows[0].key[45], r.rows[1].key[45] = 1, 1 })
 	for _, k := range []uint8{0, 2, 3, 4, 5} {
@@ -324,16 +324,16 @@ func TestTreeImageRetryChunkStreamLaw(t *testing.T) {
 		{tircRecMut(c56, func(r *treeImageRecordLaw) { r.rows[1].refKey = []byte{1} })},
 		{c56, tircRecMut(newDel(), func(r *treeImageRecordLaw) { r.rows[0].literal = []byte{} })},
 		{c56, tircRecMut(newDel(), func(r *treeImageRecordLaw) { r.rows[1].literal = []byte{} })},
-		{c56, tircNodeRec(5, 6, 1, true, treeImageAfterDelete, nodeVal)},
+		{c56, tircNodeRec(5, 6, 1, true, 1, nodeVal)},
 		{c56, tircNodeRec(5, 6, 1, true, 99, nodeVal)},
 		{c56, badDelCode},
 		{c56, badDelMask},
 		{tircRecMut(c56, func(r *treeImageRecordLaw) { r.rows[1].beforePresent = false })},
-		{tircRecMut(c56, func(r *treeImageRecordLaw) { r.rows[0].afterKind = treeImageAfterDelete })},
-		{tircRecMut(c56, func(r *treeImageRecordLaw) { r.rows[1].afterKind = treeImageAfterDelete })},
+		{tircRecMut(c56, func(r *treeImageRecordLaw) { r.rows[0].afterKind = 1 })},
+		{tircRecMut(c56, func(r *treeImageRecordLaw) { r.rows[1].afterKind = 1 })},
 		{c56, tircRecMut(u56, func(r *treeImageRecordLaw) { r.rows[1].beforePresent = true })},
-		{c56, tircRecMut(u56, func(r *treeImageRecordLaw) { r.rows[0].afterKind = treeImageAfterDelete })},
-		{c56, tircRecMut(u56, func(r *treeImageRecordLaw) { r.rows[1].afterKind = treeImageAfterDelete })},
+		{c56, tircRecMut(u56, func(r *treeImageRecordLaw) { r.rows[0].afterKind = 1 })},
+		{c56, tircRecMut(u56, func(r *treeImageRecordLaw) { r.rows[1].afterKind = 1 })},
 	} {
 		s := treeImageRetryChunkStreamLaw{mode: treeImageModeChunk, targetCur: 5, targetLag: 6, limit: 4}
 		var err error

@@ -1158,12 +1158,18 @@ func treeRangeEmptyV1(txn *C.MDBX_txn, dbi C.MDBX_dbi, prefix []byte, budget *tr
 	return !found && err == nil, err
 }
 
-// treeNextKeyInPrefixV1 returns the next key >= seek with prefix in dbi within the read bound.
+// treeNextKeyInPrefixV1 returns the next key >= seek with prefix in dbi without using its value.
 func treeNextKeyInPrefixV1(txn *C.MDBX_txn, dbi C.MDBX_dbi, prefix, seek []byte, budget *treePairReadBudgetV1, limit uint64) ([]byte, bool, error) {
-	key, _, ok, err := treeReadNextBoundedV1(txn, dbi, seek, budget, limit)
+	image, _, ok, err := treeNextImagesV1(txn, dbi, seek)
 	if err != nil || !ok {
 		return nil, false, err
 	}
+	// The native shape check bounded the key length to MaxInt.
+	if err := budget.coverV1(2*uint64(image.length), limit); err != nil {
+		return nil, false, err
+	}
+	borrowed, _ := treeBorrowV1(image)
+	key := borrowed.value
 	if bytes.Compare(key, seek) < 0 {
 		return nil, false, updateNativeInvariant("mdbx_get returned invalid result shape")
 	}
