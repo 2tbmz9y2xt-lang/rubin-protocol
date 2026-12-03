@@ -1625,8 +1625,7 @@ func erNativeMatrix(t *testing.T) {
 				if f.Source == 20 && f.Observation == 4 {
 					f.ProjectedHeaderCanonical = true
 				}
-				var r entryRetainedReducerV1
-				erNativeWant(t, &r, &f, nil, test.classes[i], f.SourceError)
+				erNativeWant(t, &entryRetainedReducerV1{}, &f, nil, test.classes[i], f.SourceError)
 			})
 		}
 	}
@@ -1665,12 +1664,11 @@ func erNativeRequired(t *testing.T) {
 		f := erNative(28, 4, 1, 1, 1)
 		probe := &candidateInspectionWrapper{error: syscall.EIO}
 		f.SourceError = probe
-		var valid, invalid entryRetainedReducerV1
-		erNativeWant(t, &valid, &f, ioCause, 'c', probe)
+		erNativeWant(t, &entryRetainedReducerV1{}, &f, ioCause, 'c', probe)
 		logicalMDBXAssert(t, probe.calls > 0, "valid request did not inspect its cause")
 		probe.calls = 0
 		f.ProjectedHeaderCanonical = true
-		erNativeWant(t, &invalid, &f, ioCause, 'a', nil)
+		erNativeWant(t, &entryRetainedReducerV1{}, &f, ioCause, 'a', nil)
 		logicalMDBXAssert(t, probe.calls == 0, "invalid owner flag inspected its cause %d times", probe.calls)
 	})
 	for _, edit := range []func(*mdbx.EntryInventoryFailureV1){
@@ -1688,11 +1686,18 @@ func erNativeRequired(t *testing.T) {
 		func(f *mdbx.EntryInventoryFailureV1) { f.SourceError = nil },
 		func(f *mdbx.EntryInventoryFailureV1) { f.SourceError = (*mdbx.EngineError)(nil) },
 		func(f *mdbx.EntryInventoryFailureV1) { f.Observation = 4 },
+		func(f *mdbx.EntryInventoryFailureV1) {
+			*f = erNative(27, 4, 1, 1, 4)
+			f.Hash[0] = 1
+		},
+		func(f *mdbx.EntryInventoryFailureV1) {
+			*f = erNative(28, 5, 1, 1, 4)
+			f.Height = 1
+		},
 	} {
 		f := erNative(11, 6, 0, 1, 1)
 		edit(&f)
-		var r entryRetainedReducerV1
-		erNativeWant(t, &r, &f, syscall.EIO, 'a', nil)
+		erNativeWant(t, &entryRetainedReducerV1{}, &f, syscall.EIO, 'a', nil)
 	}
 	for _, row := range []struct{ source, artifact uint8 }{{11, 6}, {12, 7}, {14, 7}} {
 		for _, obs := range []uint8{2, 4} {
@@ -1704,8 +1709,7 @@ func erNativeRequired(t *testing.T) {
 					} else {
 						f.Height = math.MaxUint32 + 1
 					}
-					var r entryRetainedReducerV1
-					erNativeWant(t, &r, &f, ioCause, 'a', nil)
+					erNativeWant(t, &entryRetainedReducerV1{}, &f, ioCause, 'a', nil)
 				})
 			}
 		}
@@ -1726,8 +1730,7 @@ func erNativeRequired(t *testing.T) {
 		}
 		f := erNative(s, a, role, 1, 1)
 		f.SourceError = integrity
-		var r entryRetainedReducerV1
-		erNativeWant(t, &r, &f, ioCause, 'i', integrity)
+		erNativeWant(t, &entryRetainedReducerV1{}, &f, ioCause, 'i', integrity)
 	}
 }
 
