@@ -503,7 +503,7 @@ func (r *entryRetainedReducerV1) bindingV1(role *EntryRetainedRoleMetricsV1, row
 	if !entryRetainedBindingV1(role, row, &root) || row.Role == 2 && !r.pairV1(role, &root) {
 		return errors.New("invalid ENTRY working-role binding")
 	}
-	role.J, role.BindingLength = row.IndexCount, uint16(len(value))
+	role.J, role.BindingLength = row.IndexCount, uint16(min(row.Length, uint64(len(role.Binding))))
 	clear(role.Binding[:])
 	copy(role.Binding[:], value)
 	return nil
@@ -894,11 +894,12 @@ func classifyEntryNativeFailureV1(native *mdbx.EntryInventoryFailureV1) *EntryRe
 		f.Cause = localLogicalStateFailure("invalid ENTRY inventory failure")
 		return f
 	}
-	if native.Observation == 1 && retainedCauseV1(native.SourceError) {
+	switch {
+	case native.Observation == 1 && retainedCauseV1(native.SourceError):
 		entryRetainedTransientV1(f)
-	} else if native.Observation != 1 && native.SourceError == nil {
+	case native.Observation != 1 && native.SourceError == nil:
 		entryRetainedPositiveV1(f)
-	} else {
+	default:
 		f.Cause = localLogicalStateFailure("invalid ENTRY inventory failure cause")
 	}
 	return f

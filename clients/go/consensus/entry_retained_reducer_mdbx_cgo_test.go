@@ -225,7 +225,7 @@ func erFeed(t *testing.T, r *entryRetainedReducerV1, rows []entryTestRow) {
 			borrowed = append(borrowed[:0], event.Key...)
 			event.Key = borrowed
 		}
-		err, seen := erStep(r, event)
+		seen, err := erStep(r, event)
 		logicalMDBXAssert(t, err == nil, "source %d at %d: %v", event.Source, event.Height, err)
 		want := len(event.value)
 		logicalMDBXAssert(t, seen == want, "source %d read %d, want %d", event.Source, seen, want)
@@ -239,7 +239,7 @@ func erFeed(t *testing.T, r *entryRetainedReducerV1, rows []entryTestRow) {
 	}
 }
 
-func erStep(r *entryRetainedReducerV1, event entryTestRow) (error, int) {
+func erStep(r *entryRetainedReducerV1, event entryTestRow) (int, error) {
 	seen := 0
 	var borrowed []byte
 	err := r.stepV1(event.EntryInventoryRowV1, func(dst []byte, off uint64) (int, error) {
@@ -254,7 +254,7 @@ func erStep(r *entryRetainedReducerV1, event entryTestRow) (error, int) {
 		return n, nil
 	})
 	clear(borrowed)
-	return err, seen
+	return seen, err
 }
 
 func erWant(t *testing.T, rows []entryTestRow, limits LimitsV1, k, u uint64) {
@@ -413,9 +413,9 @@ func erReject(t *testing.T, prefix []entryTestRow, row entryTestRow, want byte, 
 	r := newEntryRetainedReducerV1(LimitsV1{})
 	erFeed(t, &r, prefix)
 	before := r.values
-	err, reads := erStep(&r, row)
+	reads, err := erStep(&r, row)
 	logicalMDBXAssert(t, err != nil, "source %d unexpectedly accepted", row.Source)
-	again, later := erStep(&r, row)
+	later, again := erStep(&r, row)
 	logicalMDBXAssert(t, any(again) == any(err) && later == 0 && before == r.values, "refusal changed next callback or values: %v / %d", again, later)
 	key := bytes.Clone(row.Key)
 	clear(row.Key)
@@ -528,7 +528,7 @@ func erBodyBound(t *testing.T, prefix []entryTestRow, row entryTestRow) {
 	erFeed(t, &r, prefix)
 	row.Length = 68000157
 	before := r.values.KPair
-	err, reads := erStep(&r, row)
+	reads, err := erStep(&r, row)
 	logicalMDBXAssert(t, err == nil && reads == 0, "body at the size limit: %v / %d", err, reads)
 	logicalMDBXAssert(t, r.values.KPair-before == 68000157, "body charge at the size limit: %d", r.values.KPair-before)
 	row.Key = bytes.Clone(row.Key)
@@ -637,8 +637,10 @@ func erOrder(t *testing.T) {
 		before []entryTestRow
 		event  entryTestRow
 	}{
-		{"role successor", nil, rows[1]}, {"lag successor", rows[:2], rows[3]},
-		{"omit aggregate", rows[:s6], rows[s7]}, {"aggregate count", rows[:s6], tooMany},
+		{"role successor", nil, rows[1]},
+		{"lag successor", rows[:2], rows[3]},
+		{"omit aggregate", rows[:s6], rows[s7]},
+		{"aggregate count", rows[:s6], tooMany},
 		{"repeated aggregate", rows[:s6+1], rows[s6]},
 		{"canonical body order", append(slices.Clone(rows[:s7]), erRow(8, 1, 0, h, 148)), rows[s7]},
 		{"canonical undo order", append(slices.Clone(rows[:s9]), erUndo(10, 1, 0, h)[0]), rows[s9]},
@@ -647,7 +649,8 @@ func erOrder(t *testing.T) {
 		{"decreasing capture height", rows[:s19], erCapture(5, 0, h, 148, false)[0]},
 		{"repeated obsolete", rows, erRow(19, 3, 0, z, 0).absent()},
 		{"decreasing obsolete", rows, erRow(19, 2, 0, z, 0).absent()},
-		{"orphan header", rows[:s17], dependent}, {"invalid forward header", invalid[:i+1], dependent},
+		{"orphan header", rows[:s17], dependent},
+		{"invalid forward header", invalid[:i+1], dependent},
 		{"mismatched header", rows[:s20], distinct},
 		{"late header", append(slices.Clone(rows[:s20]), rows[s20+1]), rows[s20]},
 		{"repeated raw key", rows[:s17], rows[s17-1]},
@@ -814,7 +817,7 @@ func erArithmetic(t *testing.T) {
 			}
 			*target = math.MaxUint64 - 56 + excess
 			before := r.values
-			e, read := erStep(&r, rows[5])
+			read, e := erStep(&r, rows[5])
 			logicalMDBXAssert(t, read == 20, "overflow input read %d", read)
 			if excess == 0 {
 				logicalMDBXAssert(t, e == nil && *target == math.MaxUint64, "addition frontier %d / %v", *target, e)
@@ -867,7 +870,7 @@ func erReads(t *testing.T) {
 				logicalMDBXAssert(t, off == offset && len(dst) == length, "read request %d/%d, expected %d/%d", off, len(dst), offset, length)
 				return len(dst) - 1, tc.read
 			})
-			again, reads := erStep(&r, rows[i+1])
+			reads, again := erStep(&r, rows[i+1])
 			want := 1
 			if tc.second {
 				want = 2
@@ -1078,16 +1081,54 @@ func erNativeMatrix(t *testing.T) {
 		classes         string
 	}
 	cases := []request{
-		{1, 2, 1, 1, "ciai"}, {2, 11, 1, 1, "ciai"}, {3, 2, 2, 1, "ciai"}, {4, 11, 2, 1, "ciai"}, {5, 8, 1, 1, "ciai"},
-		{6, 6, 1, 1, "aaaa"}, {7, 7, 1, 1, "ciai"}, {8, 7, 1, 1, "ciai"}, {9, 8, 1, 1, "ciai"}, {10, 8, 1, 1, "ciai"},
-		{11, 6, 0, 1, "bsas"}, {12, 7, 0, 1, "bsas"}, {13, 9, 0, 1, "biai"}, {14, 7, 0, 1, "bsas"}, {15, 9, 0, 1, "biai"},
-		{16, 3, 0, 2, "baaa"}, {17, 5, 0, 1, "baba"}, {18, 5, 0, 2, "baaa"}, {19, 2, 0, 1, "baaa"}, {20, 6, 0, 1, "baai"},
-		{21, 7, 0, 1, "baaa"}, {22, 8, 0, 1, "baak"}, {23, 10, 0, 2, "baak"}, {24, 11, 0, 1, "baaa"}, {25, 1, 0, 1, "eiai"},
-		{26, 12, 1, 1, "ciaa"}, {27, 4, 1, 1, "ciai"}, {28, 4, 1, 1, "caai"},
-		{1, 2, 1, 3, "caaa"}, {2, 11, 1, 3, "caaa"}, {3, 2, 2, 3, "caaa"}, {4, 11, 2, 3, "caaa"},
-		{5, 8, 1, 2, "caai"}, {5, 8, 1, 3, "caaa"}, {9, 8, 1, 2, "caai"}, {9, 8, 1, 3, "caaa"}, {10, 8, 1, 2, "caai"}, {10, 8, 1, 3, "caaa"},
-		{16, 3, 0, 3, "baaa"}, {17, 4, 0, 1, "baaa"}, {17, 4, 0, 2, "baaa"}, {22, 8, 0, 2, "baak"}, {22, 8, 0, 3, "baaa"},
-		{26, 12, 2, 1, "ciaa"}, {27, 6, 1, 1, "ciai"}, {28, 4, 2, 1, "caai"}, {28, 5, 1, 1, "caai"}, {28, 5, 2, 1, "caai"},
+		{1, 2, 1, 1, "ciai"},
+		{2, 11, 1, 1, "ciai"},
+		{3, 2, 2, 1, "ciai"},
+		{4, 11, 2, 1, "ciai"},
+		{5, 8, 1, 1, "ciai"},
+		{6, 6, 1, 1, "aaaa"},
+		{7, 7, 1, 1, "ciai"},
+		{8, 7, 1, 1, "ciai"},
+		{9, 8, 1, 1, "ciai"},
+		{10, 8, 1, 1, "ciai"},
+		{11, 6, 0, 1, "bsas"},
+		{12, 7, 0, 1, "bsas"},
+		{13, 9, 0, 1, "biai"},
+		{14, 7, 0, 1, "bsas"},
+		{15, 9, 0, 1, "biai"},
+		{16, 3, 0, 2, "baaa"},
+		{17, 5, 0, 1, "baba"},
+		{18, 5, 0, 2, "baaa"},
+		{19, 2, 0, 1, "baaa"},
+		{20, 6, 0, 1, "baai"},
+		{21, 7, 0, 1, "baaa"},
+		{22, 8, 0, 1, "baak"},
+		{23, 10, 0, 2, "baak"},
+		{24, 11, 0, 1, "baaa"},
+		{25, 1, 0, 1, "eiai"},
+		{26, 12, 1, 1, "ciaa"},
+		{27, 4, 1, 1, "ciai"},
+		{28, 4, 1, 1, "caai"},
+		{1, 2, 1, 3, "caaa"},
+		{2, 11, 1, 3, "caaa"},
+		{3, 2, 2, 3, "caaa"},
+		{4, 11, 2, 3, "caaa"},
+		{5, 8, 1, 2, "caai"},
+		{5, 8, 1, 3, "caaa"},
+		{9, 8, 1, 2, "caai"},
+		{9, 8, 1, 3, "caaa"},
+		{10, 8, 1, 2, "caai"},
+		{10, 8, 1, 3, "caaa"},
+		{16, 3, 0, 3, "baaa"},
+		{17, 4, 0, 1, "baaa"},
+		{17, 4, 0, 2, "baaa"},
+		{22, 8, 0, 2, "baak"},
+		{22, 8, 0, 3, "baaa"},
+		{26, 12, 2, 1, "ciaa"},
+		{27, 6, 1, 1, "ciai"},
+		{28, 4, 2, 1, "caai"},
+		{28, 5, 1, 1, "caai"},
+		{28, 5, 2, 1, "caai"},
 	}
 	for _, test := range cases {
 		for i := range test.classes {
@@ -1112,8 +1153,12 @@ func erNativeRequired(t *testing.T) {
 		cause error
 		class byte
 	}{
-		{true, 1, ioCause, 'c'}, {false, 1, ioCause, 'b'}, {true, 1, integrity, 'i'}, {false, 1, integrity, 'b'},
-		{true, 4, nil, 'i'}, {false, 4, nil, 'a'},
+		{true, 1, ioCause, 'c'},
+		{false, 1, ioCause, 'b'},
+		{true, 1, integrity, 'i'},
+		{false, 1, integrity, 'b'},
+		{true, 4, nil, 'i'},
+		{false, 4, nil, 'a'},
 	} {
 		f := erNative(20, 6, 0, 1, tc.obs)
 		f.Generation, f.Height, f.Hash = 3, 1, [32]byte{2}
@@ -1123,7 +1168,7 @@ func erNativeRequired(t *testing.T) {
 			r := newEntryRetainedReducerV1(LimitsV1{})
 			erFeed(t, &r, erObsolete(t, "projected"))
 			bad := erRow(19, 3, 0, [32]byte{}, 0).absent()
-			err, _ := erStep(&r, bad)
+			_, err := erStep(&r, bad)
 			logicalMDBXAssert(t, err != nil, "local refusal was not recorded")
 			erNativeWant(t, &r, &f, raw, tc.class, tc.cause)
 		}
