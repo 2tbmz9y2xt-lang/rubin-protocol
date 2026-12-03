@@ -837,10 +837,19 @@ func erOrder(t *testing.T) {
 	proved, reverse := rows[:s17+1], invalid[i+1]
 	body := erRow(21, 3, 1, [32]byte{2}, 150)
 	undo := erUndo(22, 3, 1, body.Hash)[0]
+	invalidAfterProved := invalid[i]
+	invalidAfterProved.Key = erKey(3, 2, 16)
+	stale := append(slices.Clone(proved), invalidAfterProved)
+	for _, event := range []entryTestRow{dependent, body, undo} {
+		t.Run(fmt.Sprintf("%d/stale projection", event.Source), func(t *testing.T) {
+			event.Key = bytes.Clone(event.Key)
+			erReject(t, stale, event, 'a', 0, reverse)
+		})
+	}
 	afterUndo := append(slices.Clone(proved), undo)
 	for _, family := range []struct {
 		event, invalid, wrongHash, wrongHeight, next entryTestRow
-		late                                       []entryTestRow
+		late                                         []entryTestRow
 	}{
 		{body, erRow(21, 3, 0, z, 150), erRow(21, 3, 1, h, 150), erRow(21, 3, 2, body.Hash, 150), reverse, afterUndo},
 		{undo, erUndo(22, 3, 0, z)[0], erUndo(22, 3, 1, h)[0], erUndo(22, 3, 2, body.Hash)[0], invalid[i+2], append(slices.Clone(afterUndo), reverse)},
