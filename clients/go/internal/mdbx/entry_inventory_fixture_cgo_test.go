@@ -3205,19 +3205,12 @@ func eicCanonicalProjectionCase(t *testing.T, name string) {
 		a := eicHeaderRun(t, f, pair, 0, 0, nil, visit)
 		trace.completed(t, a, []byte{17, 18, 24})
 		eicProjectionCommit(t, f, a, 3)
+		return
 	case "canonical-header-io":
 		a := eicHeaderRun(t, f, pair, 28, 3, x[:], nil)
 		eicHeaderPoint(t, a.failure, x, a.visitErr, a.result.err, operationGet, true)
 		eicHeaderFrontier(t, f, a, 28, 1, [3]uint64{19, 5, 0})
-	default:
-		eicDamageCanonicalHeader(t, f, x, wrong, name)
-		eicProjectionRequired(t, f, pair, x)
-	}
-}
-
-func eicDamageCanonicalHeader(t *testing.T, f *eisFixture, x, wrong [32]byte, name string) {
-	t.Helper()
-	switch name {
+		return
 	case "canonical-absent":
 		mustEnvironment(t, fixtureDeletePrefixRow(f.s, TreeSchemaV1DBIs()[3], x[:]))
 	case "canonical-malformed":
@@ -3231,6 +3224,7 @@ func eicDamageCanonicalHeader(t *testing.T, f *eisFixture, x, wrong [32]byte, na
 	default:
 		t.Fatalf("unknown header damage %s", name)
 	}
+	eicProjectionRequired(t, f, pair, x)
 }
 
 func eicCanonicalWithLiteral(t *testing.T) {
@@ -3269,7 +3263,8 @@ func eicCapturedProjection(t *testing.T) {
 		projection   uint8
 		oldOwnerGets uint64
 	}{
-		{"captured-parent", 1, 1, 6}, {"captured-stored-parent", 2, 1, 6},
+		{"captured-parent", 1, 1, 6},
+		{"captured-stored-parent", 2, 1, 6},
 		{"captured-stored-parent-match", 2, 3, 21},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3351,8 +3346,10 @@ func (p *eicProjectionTrace) capture(t *testing.T, row EntryInventoryRowV1) {
 
 func eicProjectionRow(t *testing.T, row, want EntryInventoryRowV1) {
 	t.Helper()
-	row.access, row.serial = nil, 0
-	if !reflect.DeepEqual(row, want) {
+	if !all(row.Source == want.Source, row.Artifact == want.Artifact, row.Role == want.Role, row.Projection == want.Projection,
+		row.Generation == want.Generation, row.Height == want.Height, row.Hash == want.Hash,
+		row.Count == want.Count, row.IndexCount == want.IndexCount, row.Node == want.Node,
+		bytes.Equal(row.Key, want.Key), row.Present == want.Present, row.Length == want.Length) {
 		t.Fatalf("projection row %+v, want %+v", row, want)
 	}
 }
