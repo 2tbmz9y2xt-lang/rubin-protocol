@@ -538,13 +538,50 @@ func erDomain(t *testing.T) {
 			branch.Key = bytes.Clone(branch.Key)
 			branch.Present = false
 			t.Run("absent node", func(t *testing.T) { erReject(t, stream[:i+1], branch, 'a', 0) })
+			t.Run("node identity mismatch", func(t *testing.T) {
+				r := newEntryRetainedReducerV1(LimitsV1{})
+				erFeed(t, &r, stream[:i+2])
+				r.releaseV1()
+
+				event := stream[i]
+				event.Key = bytes.Clone(event.Key)
+				event.Node = stream[i+1].Node
+				erReject(t, stream[:i], event, 'a', 0, stream[i])
+			})
 		}
 	}
+	t.Run("zero-length raw rows", erZeroLengthRawRows)
 	for _, s := range []uint8{0, 25, 26, 27, 28, 29} {
 		row := erRow(1, 1, 0, [32]byte{}, 16)
 		row.Source = s
 		erReject(t, nil, row, 'a', 0)
 	}
+}
+
+func erZeroLengthRawRows(t *testing.T) {
+	for _, s := range []uint8{17, 18} {
+		t.Run(fmt.Sprint(s), func(t *testing.T) {
+			rows := erObsolete(t, "invalid")
+			i := erIndex(rows, s)
+			rows[i].Length = 0
+			erWant(t, rows, LimitsV1{}, 1091, 56)
+
+			absent := rows[i].absent()
+			absent.Key = bytes.Clone(absent.Key)
+			erReject(t, rows[:i], absent, 'a', 0, rows[i])
+		})
+	}
+	t.Run("16", func(t *testing.T) {
+		rows := erObsolete(t, "expanded")
+		i := erIndex(rows, 16)
+		present := rows[i].with(nil)
+		present.Key = bytes.Clone(present.Key)
+		erReject(t, rows[:i], present, 'k', 2, rows[i])
+
+		absent := rows[i].absent()
+		absent.Key = bytes.Clone(absent.Key)
+		erReject(t, rows[:i], absent, 'a', 0, rows[i])
+	})
 }
 
 func erBodyBound(t *testing.T, prefix []entryTestRow, row entryTestRow) {
@@ -967,6 +1004,7 @@ func erArithmetic(t *testing.T) {
 }
 
 func erReads(t *testing.T) {
+	t.Run("reuse", erReadReuse)
 	primitive := fmt.Errorf("direct read: %w", syscall.EIO)
 	var typedNil *mdbx.EngineError
 	wrapped := fmt.Errorf("visitor: %w", primitive)
@@ -1050,6 +1088,34 @@ func erReads(t *testing.T) {
 			erNativeWant(t, &r, &side, raw, 'b', primitive)
 		}
 	})
+}
+
+func erReadReuse(t *testing.T) {
+	rows := erObsolete(t, "expanded")
+	i := erIndex(rows, 16)
+	second := rows[i].with(erUTXO(1))
+	second.Key = bytes.Clone(second.Key)
+	second.Key[43] = 1
+	r := newEntryRetainedReducerV1(LimitsV1{})
+	erFeed(t, &r, rows[:i])
+
+	var backing [2]*byte
+	for index, row := range [2]entryTestRow{rows[i], second} {
+		calls := 0
+		err := r.stepV1(row.EntryInventoryRowV1, func(dst []byte, offset uint64) (int, error) {
+			calls++
+			logicalMDBXAssert(t, offset == 0 && len(dst) == 20+index, "state read %d at offset %d with length %d", index, offset, len(dst))
+			backing[index] = &dst[0]
+			return copy(dst, row.value), nil
+		})
+		logicalMDBXAssert(t, err == nil && calls == 1, "state read %d made %d callbacks: %v", index, calls, err)
+	}
+	logicalMDBXAssert(t, backing[0] != nil && backing[0] == backing[1], "current-row read backing changed")
+	erFeed(t, &r, rows[i+1:])
+	out, failure, raw := r.finalizeV1(nil, nil)
+	values, complete := out.ValuesV1()
+	logicalMDBXAssert(t, complete && failure == nil && raw == nil && values.KPair == 2101 && values.UndoOld == 56,
+		"state reads produced complete=%v K=%d U=%d failure=%+v raw=%v", complete, values.KPair, values.UndoOld, failure, raw)
 }
 
 func erNative(s, a, role, access, obs uint8) mdbx.EntryInventoryFailureV1 {

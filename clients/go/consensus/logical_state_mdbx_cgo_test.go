@@ -994,33 +994,34 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	startupCensusUses(t, fset, files, info, parents, native)
 	blockTreeCensusUsesV1(t, fset, files, info, native, scanner)
 	candidateRootCensusUses(t, fset, info, native, consensusPackage)
-	// Resolve dormant public uses in the actual node and command packages too.
+	// Resolve dormant ENTRY uses in the other Go packages.
 	// The existing incomplete-import checker remains deliberately tolerant of
 	// unrelated types, while every protected spelling must resolve nonvacuously.
 	logicalMDBXAssert(t, consensusPackage != nil, "startup consumer census source")
 	var dirs []string
-	for _, root := range []string{"../node", "../cmd"} {
-		err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
-			if err == nil && entry.IsDir() {
-				if entry.Name() == "testdata" {
-					return filepath.SkipDir
-				}
+	err = filepath.WalkDir("..", func(path string, entry os.DirEntry, err error) error {
+		if err == nil && entry.IsDir() {
+			if entry.Name() == "testdata" {
+				return filepath.SkipDir
+			}
+			if path != "../consensus" {
 				dirs = append(dirs, path)
 			}
-			return err
-		})
-		logicalMDBXAssert(t, err == nil, "startup consumer census walk %s: %v", root, err)
-	}
+		}
+		return err
+	})
+	logicalMDBXAssert(t, err == nil, "ENTRY consumer census walk: %v", err)
 	for _, dir := range dirs {
+		scope, _, _ := strings.Cut(strings.TrimPrefix(filepath.ToSlash(dir), "../"), "/")
 		entries, readErr := os.ReadDir(dir)
-		logicalMDBXAssert(t, readErr == nil, "startup consumer census read %s: %v", dir, readErr)
+		logicalMDBXAssert(t, readErr == nil, "ENTRY consumer census read %s: %v", dir, readErr)
 		packages := map[string][]*ast.File{}
 		for _, entry := range entries {
 			if !strings.HasSuffix(entry.Name(), ".go") || strings.HasSuffix(entry.Name(), "_test.go") {
 				continue
 			}
 			file, parseErr := parser.ParseFile(fset, filepath.Join(dir, entry.Name()), nil, 0)
-			logicalMDBXAssert(t, parseErr == nil, "startup consumer census parse %s: %v", entry.Name(), parseErr)
+			logicalMDBXAssert(t, parseErr == nil, "ENTRY consumer census parse %s: %v", entry.Name(), parseErr)
 			packages[file.Name.Name] = append(packages[file.Name.Name], file)
 		}
 		for name, parsed := range packages {
@@ -1028,6 +1029,9 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 			checker := &types.Config{FakeImportC: true, DisableUnusedImportCheck: true, Error: func(error) {}, Importer: logicalMDBXStubImporter{native: native, consensus: consensusPackage}}
 			_, _ = checker.Check(name, fset, parsed, uses)
 			entryRetainedCensusUses(t, fset, uses, entryTypes, entrySource)
+			if scope != "node" && scope != "cmd" {
+				continue
+			}
 			public := consensusPackage.Scope().Lookup("VerifyPersistedReplayStartupMDBX")
 			candidate := consensusPackage.Scope().Lookup("DeriveCandidateUTXORootV1")
 			step := consensusPackage.Scope().Lookup("NewReplayStepOwner148V1")
