@@ -1446,7 +1446,6 @@ const(TreeNodeLeafV1 TreeNodeKindV1=1; TreeNodeBranchV1 TreeNodeKindV1=2)
 type TreeNodeIDV1 struct{Kind TreeNodeKindV1}
 type EntryInventoryRowV1 struct{Source,Artifact,Role,Projection uint8; Generation,Height,Count,IndexCount,Length uint64; Hash [32]byte; Node TreeNodeIDV1; Key []byte; Present bool}
 type EntryInventoryFailureV1 struct{Source,Artifact,Role,Access,Observation uint8; ProjectedHeaderCanonical bool; Generation,Height uint64; Hash [32]byte; Key,Prefix []byte; SourceError error}
-func IsOperationReservationCapacity(error) bool{return false}
 func DecodeTreeNodeKey([]byte)(uint64,TreeNodeIDV1,error){return 0,TreeNodeIDV1{},nil}
 func ValidateRow(DBI,[]byte,[]byte)error{return nil}
 type StartupCanonicalCompletionV1 uint8
