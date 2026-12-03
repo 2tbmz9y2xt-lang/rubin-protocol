@@ -843,7 +843,7 @@ func tiRunZeroReplayRefusal(t *testing.T, s *Store, o *OperationReservationOwner
 		out.wantCharged = wantPresent
 		tiInvalidBatch(t, tiReturned(t, out))
 	}
-	check(tiCall(s, o, LaneOperation, 1, p.imagePlan))
+	check(tiCall(s, o, LaneOperation, 0, p.imagePlan))
 	if p.calls != 1 || replays != 0 || reservationLive(o) != 0 {
 		t.Fatalf("calls %d replays %d live %d", p.calls, replays, reservationLive(o))
 	}

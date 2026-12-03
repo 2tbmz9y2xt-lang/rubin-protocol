@@ -36,7 +36,6 @@ func treeImageAdmitPresentRawPairV1(tag uint8, oldRaw, newRaw []byte) (uint8, ui
 	return 0, 0, 0, false, nil
 }
 
-// admitPresentDecodedV1 checks borrowed carriers and transition rules for Tag 1 retry or Tag 2 chunk.
 func admitPresentDecodedV1(tag uint8, old TreeAuthorityV1, oldRaw []byte, next TreeAuthorityV1, newRaw []byte) (uint8, uint64, uint64, bool, error) {
 	ro, rn := authorityReader{b: oldRaw, ok: true, tree: true}, authorityReader{b: newRaw, ok: true, tree: true}
 	_, _, oldCarrier := decodeTreeEnvelope(&ro)
@@ -51,8 +50,6 @@ func admitPresentDecodedV1(tag uint8, old TreeAuthorityV1, oldRaw []byte, next T
 	return treeImageModeChunk, old.Authority.Replay.TargetGenerationID, old.TargetLagGenerationID, true, nil
 }
 
-// treeImageAdmitRetryEnvelopeV1 checks Tag 1 retry transition from NONE/RECOVERY_REQUIRED with SourceIntent
-// to REPLAY/RECOVERY_REQUIRED/IMAGE/PARTIAL allocating target generations G, G+1, and next G+2.
 func treeImageAdmitRetryEnvelopeV1(old TreeAuthorityV1, oldCarrier []byte, next TreeAuthorityV1, nextCarrier []byte) bool {
 	oa, na := old.Authority, next.Authority
 	if !all(oa.Phase == StoragePhaseNoneV1, oa.Lifecycle == StorageLifecycleRecoveryRequiredV1, oldCarrier != nil, oa.PendingTargetProfile != nil, oa.NextGenerationID <= math.MaxUint64-2) {
@@ -65,8 +62,6 @@ func treeImageAdmitRetryEnvelopeV1(old TreeAuthorityV1, oldCarrier []byte, next 
 	return all(next.SourceKind == TreeSourceImageV1, next.Progress.Kind == TreeProgressPartialV1, na.Replay.TargetProfile == *oa.PendingTargetProfile, na.Replay.TargetGenerationID == g, next.TargetLagGenerationID == g+1, na.NextGenerationID == g+2, treeImageCommonPreservedV1(old, oldCarrier, next, nextCarrier))
 }
 
-// treeImageAdmitChunkEnvelopeV1 checks Tag 2 chunk transition from REPLAY/RECOVERY_REQUIRED/IMAGE/PARTIAL
-// preserving all authority fields other than Progress.Payload.
 func treeImageAdmitChunkEnvelopeV1(old TreeAuthorityV1, oldCarrier []byte, next TreeAuthorityV1, nextCarrier []byte) bool {
 	oa, na := old.Authority, next.Authority
 	if !all(oa.Phase == StoragePhaseReplayV1, oa.Lifecycle == StorageLifecycleRecoveryRequiredV1, oa.Replay != nil, old.SourceKind == TreeSourceImageV1, old.Progress.Kind == TreeProgressPartialV1) {
@@ -78,13 +73,11 @@ func treeImageAdmitChunkEnvelopeV1(old TreeAuthorityV1, oldCarrier []byte, next 
 	return all(*na.Replay == *oa.Replay, next.TargetLagGenerationID == old.TargetLagGenerationID, na.NextGenerationID == oa.NextGenerationID, treeImageCommonPreservedV1(old, oldCarrier, next, nextCarrier))
 }
 
-// treeImageCommonPreservedV1 verifies active roles, profile, B/U, exclusion, and SourceIntent equality.
 func treeImageCommonPreservedV1(old TreeAuthorityV1, oldCarrier []byte, next TreeAuthorityV1, nextCarrier []byte) bool {
 	oa, na := old.Authority, next.Authority
 	return all(oa.ActiveGenerationID == na.ActiveGenerationID, old.LagGenerationID == next.LagGenerationID, oa.ActiveProfile == na.ActiveProfile, oa.B == na.B, oa.U == na.U, treeImageExclusionSameV1(oa.ExcludedInvalidBranch, na.ExcludedInvalidBranch), treeImageIntentSameV1(oldCarrier, nextCarrier))
 }
 
-// treeImageExclusionSameV1 reports whether two optional ExcludedInvalidBranch values are equal.
 func treeImageExclusionSameV1(a, b *InvalidBranchV1) bool {
 	if a == nil || b == nil {
 		return a == b
@@ -92,7 +85,6 @@ func treeImageExclusionSameV1(a, b *InvalidBranchV1) bool {
 	return a.FirstInvalidHeight == b.FirstInvalidHeight && a.FirstInvalidBlockHash == b.FirstInvalidBlockHash && bytes.Equal(a.ExactConsensusError, b.ExactConsensusError)
 }
 
-// treeImageIntentSameV1 reports whether borrowed OLD and NEW SourceIntent carriers are equal.
 func treeImageIntentSameV1(oldCarrier, nextCarrier []byte) bool {
 	return (oldCarrier == nil) == (nextCarrier == nil) && bytes.Equal(oldCarrier, nextCarrier)
 }
@@ -106,7 +98,6 @@ type treeImageRetryChunkStreamLaw struct {
 	prevKey                            [46]byte
 }
 
-// admitRecord enforces RecordLimit, closed Kind 1 union, row rules, and strict lead order.
 func (s *treeImageRetryChunkStreamLaw) admitRecord(rec treeImageRecordLaw) error {
 	if s.count >= s.limit {
 		return errTreeImageBound
@@ -123,7 +114,6 @@ func (s *treeImageRetryChunkStreamLaw) admitRecord(rec treeImageRecordLaw) error
 	return nil
 }
 
-// finish verifies mandatory target counter presence and Tag 1 retry single-record completeness.
 func (s *treeImageRetryChunkStreamLaw) finish() error {
 	if !s.seenCounter || (s.mode == treeImageModeRetry && s.count != 1) {
 		return errTreeImageInvalid
@@ -131,7 +121,6 @@ func (s *treeImageRetryChunkStreamLaw) finish() error {
 	return nil
 }
 
-// classifyRecord admits only Kind 1 pairs with zero Rows[2..3] and Consulted.
 func (s *treeImageRetryChunkStreamLaw) classifyRecord(rec treeImageRecordLaw) (uint8, []byte, error) {
 	r0, r1 := rec.rows[0], rec.rows[1]
 	if !all(rec.kind == 1, treeImageRowZero(rec.rows[2]), treeImageRowZero(rec.rows[3]), treeImageConsultedZero(rec.consulted), r0.dbi == r1.dbi, r0.refDBI == (DBI{}), r0.refKey == nil, r1.refDBI == (DBI{}), r1.refKey == nil) {
@@ -154,7 +143,6 @@ func validMatchingPairLiterals(r0, r1 treeImageRowLaw) bool {
 	return len(r0.literal) == len(r1.literal) && ValidateTreeRow(r0.dbi, r0.key, r0.literal) == nil && ValidateTreeRow(r1.dbi, r1.key, r1.literal) == nil && bytes.Equal(r0.literal, r1.literal)
 }
 
-// classifyCounterPair validates the single target counter pair on meta rank 0.
 func (s *treeImageRetryChunkStreamLaw) classifyCounterPair(r0, r1 treeImageRowLaw) (uint8, []byte, error) {
 	wantBefore := s.mode == treeImageModeChunk
 	if !all(!s.seenCounter, r0.beforePresent == wantBefore, r1.beforePresent == wantBefore, r0.afterKind == treeImageAfterLiteral, r1.afterKind == treeImageAfterLiteral, len(r0.key) == 9, len(r1.key) == 9, len(r0.literal) == 16, len(r1.literal) == 16) {
@@ -170,7 +158,6 @@ func (s *treeImageRetryChunkStreamLaw) classifyCounterPair(r0, r1 treeImageRowLa
 	return 0, r0.key, nil
 }
 
-// classifyUTXOPair validates a Tag 2 chunk UTXO insert pair on rank 1, bounding key and value widths before byte comparison.
 func (s *treeImageRetryChunkStreamLaw) classifyUTXOPair(r0, r1 treeImageRowLaw) (uint8, []byte, error) {
 	if !all(s.mode == treeImageModeChunk, !r0.beforePresent, !r1.beforePresent, r0.afterKind == treeImageAfterLiteral, r1.afterKind == treeImageAfterLiteral) || !s.pairKeysMatchTarget(44, r0.key, r1.key) || !validMatchingPairLiterals(r0, r1) {
 		return 0, nil, errTreeImageInvalid
@@ -178,7 +165,6 @@ func (s *treeImageRetryChunkStreamLaw) classifyUTXOPair(r0, r1 treeImageRowLaw) 
 	return 1, r0.key, nil
 }
 
-// classifyNodePair validates a Tag 2 chunk node insert, replace, or delete pair on rank 8.
 func (s *treeImageRetryChunkStreamLaw) classifyNodePair(r0, r1 treeImageRowLaw) (uint8, []byte, error) {
 	if !all(s.mode == treeImageModeChunk, r0.beforePresent == r1.beforePresent, r0.afterKind == r1.afterKind) || !s.pairKeysMatchTarget(46, r0.key, r1.key) {
 		return 0, nil, errTreeImageInvalid
@@ -192,7 +178,6 @@ func (s *treeImageRetryChunkStreamLaw) classifyNodePair(r0, r1 treeImageRowLaw) 
 	return 0, nil, errTreeImageInvalid
 }
 
-// pairKeysMatchTarget enforces exact rank key width, 8-byte targetCur/targetLag prefixes, and identical suffixes.
 func (s *treeImageRetryChunkStreamLaw) pairKeysMatchTarget(wantLen int, curKey, lagKey []byte) bool {
 	return len(curKey) == wantLen && len(lagKey) == wantLen && binary.BigEndian.Uint64(curKey[:8]) == s.targetCur && binary.BigEndian.Uint64(lagKey[:8]) == s.targetLag && bytes.Equal(curKey[8:], lagKey[8:])
 }
@@ -214,14 +199,12 @@ type treeImageRangeCursorV1 struct {
 	seek   [47]byte
 }
 
-// treeImageRangeMergeV1 coordinates bounded lockstep cursor merges on ranks 1 and 8 for targetCur and targetLag.
 type treeImageRangeMergeV1 struct {
 	cursors [2][2]treeImageRangeCursorV1
 	seek    [47]byte
 	maxKey  uint64
 }
 
-// newImageRangeMergeV1 initializes cursors for ranks 1 and 8 across targetCur and targetLag.
 func newImageRangeMergeV1(targetCur, targetLag, maxKey uint64) treeImageRangeMergeV1 {
 	if maxKey == 0 {
 		maxKey = math.MaxUint64
@@ -239,7 +222,6 @@ func newImageRangeMergeV1(targetCur, targetLag, maxKey uint64) treeImageRangeMer
 	return m
 }
 
-// advanceRecordV1 verifies untouched keys strictly before (curKey, lagKey) on ranks 1 and 8 in O(1) RAM.
 func (m *treeImageRangeMergeV1) advanceRecordV1(rank uint8, curKey, lagKey []byte, ops treeImageMergeOpsV1) (bool, error) {
 	if rank == 0 {
 		return true, nil
@@ -259,7 +241,6 @@ func (m *treeImageRangeMergeV1) advanceRecordV1(rank uint8, curKey, lagKey []byt
 	return allOK, nil
 }
 
-// finishV1 drains all remaining untouched keys on ranks 1 and 8 after Replay exits.
 func (m *treeImageRangeMergeV1) finishV1(ops treeImageMergeOpsV1) (bool, error) {
 	allOK := true
 	for r := range 2 {
@@ -381,7 +362,6 @@ func (m *treeImageRangeMergeV1) stepKeyV1(c *treeImageRangeCursorV1, key, limitK
 	return k, nil
 }
 
-// compareMergeKeysV1 orders two optional cursor keys with exhausted streams sorting last.
 func compareMergeKeysV1(kOld, kCur []byte) int {
 	if kOld == nil {
 		return 1

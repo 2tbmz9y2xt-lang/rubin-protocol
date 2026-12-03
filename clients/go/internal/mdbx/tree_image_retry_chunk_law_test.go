@@ -283,7 +283,6 @@ func TestTreeImageRetryChunkStreamLaw(t *testing.T) {
 	if err := (&treeImageRetryChunkStreamLaw{mode: treeImageModeRetry, seenCounter: true, count: 2}).finish(); !errors.Is(err, errTreeImageInvalid) {
 		t.Fatalf("retry count 2 finish = %v, want errTreeImageInvalid", err)
 	}
-	// Oversized equal-length keys and values are rejected by width bounds before byte comparison.
 	bigKeyA, bigKeyB := make([]byte, 1<<16), make([]byte, 1<<16)
 	binary.BigEndian.PutUint64(bigKeyA[:8], 5)
 	binary.BigEndian.PutUint64(bigKeyB[:8], 6)
@@ -304,7 +303,6 @@ func TestTreeImageRetryChunkStreamLaw(t *testing.T) {
 			t.Fatalf("oversized pair = %v, want errTreeImageInvalid", err)
 		}
 	}
-	// Non-Kind-1, non-zero Rows[2..3]/Consulted, mismatched DBI, RefDBI/RefKey, and invalid AfterDelete pairs.
 	newDel := func() treeImageRecordLaw { return tircNodeRec(5, 6, 1, true, 1, nil) }
 	badDelCode := tircRecMut(newDel(), func(r *treeImageRecordLaw) { r.rows[0].key[44], r.rows[1].key[44] = 2, 2 })
 	badDelMask := tircRecMut(newDel(), func(r *treeImageRecordLaw) { r.rows[0].key[45], r.rows[1].key[45] = 1, 1 })
@@ -386,7 +384,6 @@ func TestTreeImageRangeMergeContinuesToLateErrorV1(t *testing.T) {
 			}
 		})
 	}
-	// Trailing missing/extra candidate keys and early mismatch followed by late match without read error.
 	for _, tc := range []struct {
 		name             string
 		oldKeys, curKeys [][]byte
@@ -402,7 +399,6 @@ func TestTreeImageRangeMergeContinuesToLateErrorV1(t *testing.T) {
 			t.Fatalf("%s = (%v,%v), want (false,nil)", tc.name, ok, err)
 		}
 	}
-	// Initial and late cursor errors propagate cleanly from advanceRecordV1 and drainCursorV1.
 	errNext := func(uint8, []byte, []byte, uint64) ([]byte, bool, error) { return nil, false, sentinel }
 	mAdv := newImageRangeMergeV1(5, 6, 0)
 	if ok, err := mAdv.advanceRecordV1(1, k2, tircUTXOKey(6, 3), treeImageMergeOpsV1{errNext, nextFrom(nil), okEq, math.MaxUint64}); ok || !errors.Is(err, sentinel) {
@@ -424,7 +420,6 @@ func TestTreeImageRangeMergeContinuesToLateErrorV1(t *testing.T) {
 	}); ok || !errors.Is(err, sentinel) {
 		t.Fatalf("drainCursorV1 late step error = (%v, %v), want (false, %v)", ok, err, sentinel)
 	}
-	// Non-monotonic (k < seek) and wrong-prefix keys return errTreeImageNativeKey immediately without looping.
 	for _, tc := range []struct {
 		name      string
 		key, seek []byte
@@ -442,7 +437,6 @@ func TestTreeImageRangeMergeContinuesToLateErrorV1(t *testing.T) {
 			}
 		})
 	}
-	// Bounded maxKey advance increments lexically and marks exhausted when suffix bytes are 0xff.
 	maxKey47, maxKeyFF := append(tircUTXOKey(5, 1), 1, 2, 3), append(tircUTXOKey(5, 0xff)[:8], make([]byte, 39)...)
 	for i := 8; i < len(maxKeyFF); i++ {
 		maxKeyFF[i] = 0xff
@@ -459,7 +453,6 @@ func TestTreeImageRangeMergeContinuesToLateErrorV1(t *testing.T) {
 			t.Fatalf("maxKey=47 extra = (%v,%v), want (false,nil)", ok, err)
 		}
 	}
-	// advanceRecordV1 propagates mismatch on either side and inspects keys strictly before limitKey.
 	kLag1, kLag2 := tircUTXOKey(6, 1), tircUTXOKey(6, 2)
 	nextByPrefix := func(keys [][]byte) treeImageMergeNextV1 {
 		return func(_ uint8, prefix, seek []byte, _ uint64) ([]byte, bool, error) {
@@ -477,7 +470,6 @@ func TestTreeImageRangeMergeContinuesToLateErrorV1(t *testing.T) {
 			t.Fatalf("advanceRecordV1 bad=%x = (%v,%v), want (false,nil)", bad[:9], ok, err)
 		}
 	}
-	// finishV1 propagates mismatch on early or final cursor without masking.
 	nLag1 := tircNodeKey(6, 1)
 	for _, bad := range [][]byte{k1, nLag1} {
 		mF := newImageRangeMergeV1(5, 6, 0)
