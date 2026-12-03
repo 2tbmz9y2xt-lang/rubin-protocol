@@ -350,6 +350,13 @@ func TestTreeImageRetryChunkFixtureLargerLagValueV1(t *testing.T) {
 	retry := tircRunPub(s, o, 0, 2, next, 4, []treeImageRecordLaw{counter, replace})
 	retry.r.tuple(t, CommitTruthNew, UpdateStageCommitMayHaveCrossed, -1)
 	mustEnvironment(t, retry.r.err)
+	t.Run("current_node_present_lag_absent", func(t *testing.T) {
+		mustEnvironment(t, FixtureSeedRawRow(s, 8, tircNodeKey(5, 9), node))
+		out := tircRunPub(s, o, 0, 2, old, 4, []treeImageRecordLaw{counter, tircNodeRec(5, 6, 9, true, treeImageAfterLiteral, node)})
+		tircAssertEngineErr(t, out.r.err, EngineStateMismatch, codeNotFound)
+		out.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
+		tircRetryUnchangedChunk(t, s, o, next, counter.rows[0].literal)
+	})
 }
 
 func TestTreeImageRetryChunkFixtureRangeBudgetV1(t *testing.T) {

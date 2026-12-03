@@ -139,17 +139,9 @@ func TestTreeImageRetryChunkRefusalsAndRetryV1(t *testing.T) {
 	out := tircRunPub(s, o, 0, 2, chunk2Auth, 4, []treeImageRecordLaw{tircCounterRec(5, 6, true, one16), tircUTXORec(5, 6, 1, false, treeImageAfterLiteral, utxoVal)})
 	tircAssertEngineErr(t, out.r.err, EngineStateMismatch, codeKeyExist)
 	retryUnchanged(out)
-	presentNode := []treeImageRecordLaw{tircCounterRec(5, 6, true, one16), tircNodeRec(5, 6, 9, true, treeImageAfterLiteral, nodeVal)}
-	for _, currentPresent := range []bool{false, true} {
-		if currentPresent {
-			seed := tsRun(t, s, o, LaneOperation, TreeOperationV1{Pair: TreePairV1{Mutations: []Mutation{{DBI: TreeSchemaV1DBIs()[8], Key: tircNodeKey(5, 9), AfterKind: AfterLiteral, Literal: nodeVal}}}})
-			seed.tuple(t, CommitTruthNew, UpdateStageCommitMayHaveCrossed, -1)
-			mustEnvironment(t, seed.err)
-		}
-		out = tircRunPub(s, o, 0, 2, chunk2Auth, 4, presentNode)
-		tircAssertEngineErr(t, out.r.err, EngineStateMismatch, codeNotFound)
-		retryUnchanged(out)
-	}
+	out = tircRunPub(s, o, 0, 2, chunk2Auth, 4, []treeImageRecordLaw{tircCounterRec(5, 6, true, one16), tircNodeRec(5, 6, 9, true, treeImageAfterLiteral, nodeVal)})
+	tircAssertEngineErr(t, out.r.err, EngineStateMismatch, codeNotFound)
+	retryUnchanged(out)
 	// RecordLimit exceeded -> Capacity/-30417.
 	out = tircRunPub(s, o, 0, 2, chunk2Auth, 1, []treeImageRecordLaw{tircCounterRec(5, 6, true, one16), tircUTXORec(5, 6, 2, false, treeImageAfterLiteral, utxoVal)})
 	tircAssertEngineErr(t, out.r.err, EngineCapacity, -30417)
