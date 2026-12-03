@@ -1108,7 +1108,8 @@ func (e *treePublicEntryV1) imageOldAuthorityRawV1() ([]byte, bool, error) {
 	if !validRawValueLength(length, 67, maxLength) {
 		return nil, true, treeIntegrity(operationUpdate, errSchema)
 	}
-	if err = e.hold.grow(length); err != nil {
+	err = e.hold.grow(length)
+	if err != nil {
 		return nil, false, mapImageCapacityErrV1(err)
 	}
 	view, err := treeBorrowV1(image)
@@ -1157,18 +1158,18 @@ func treeNextKeyInPrefixV1(txn *C.MDBX_txn, dbi C.MDBX_dbi, prefix, seek []byte,
 	if err != nil || !ok {
 		return nil, false, err
 	}
-	if err = budget.coverV1(uint64(image.length), limit); err != nil {
+	err = budget.coverV1(uint64(image.length), limit)
+	if err != nil {
 		return nil, false, err
 	}
-	borrowed, _ := treeBorrowV1(image)
-	key := borrowed.value
-	if bytes.Compare(key, seek) < 0 {
+	key, _ := treeBorrowV1(image)
+	if bytes.Compare(key.value, seek) < 0 {
 		return nil, false, updateNativeInvariant("mdbx_get returned invalid result shape")
 	}
-	if !bytes.HasPrefix(key, prefix) {
+	if !bytes.HasPrefix(key.value, prefix) {
 		return nil, false, nil
 	}
-	return key, true, nil
+	return key.value, true, nil
 }
 
 // rangeEmptyV1 checks prefix emptiness in the section's write txn under pairReadLimit.
