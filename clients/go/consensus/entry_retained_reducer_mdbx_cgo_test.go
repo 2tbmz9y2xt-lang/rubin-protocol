@@ -26,7 +26,7 @@ type entryTestRow struct {
 func erRoot(t *testing.T, h uint64, applied bool, edit func(*mdbx.RootBindingV1)) []byte {
 	t.Helper()
 	root := mdbx.RootBindingV1{
-		DatabaseID: [32]byte{0xdb}, CommitmentVersion: 1, ChainID: [32]byte{0xcc}, GenesisHash: [32]byte{0xee},
+		DatabaseID: [32]byte{0xdb}, CommitmentVersion: 1, ChainID: [32]byte{0xcc}, GenesisHash: [32]byte{6},
 		RootDigest: sha3.Sum256([]byte("RUBIN_UTXO_TREE_V1\x00")), Assurance: mdbx.TreeAssuranceV1{Kind: 1},
 	}
 	if applied {
@@ -190,21 +190,29 @@ func erObsolete(t *testing.T, mode string) []entryTestRow {
 	return append(rows, erRow(24, 3, 0, z, 1))
 }
 
+func erForkHash(height uint64, branch byte) [32]byte {
+	hash := [32]byte{branch}
+	binary.BigEndian.PutUint64(hash[24:], height)
+	return hash
+}
+
 func erRolling(t *testing.T) []entryTestRow {
 	t.Helper()
 	rows := erRoles(t, 11, 13, 3)
-	rows[1] = rows[1].with(erRoot(t, 3, true, func(b *mdbx.RootBindingV1) { b.Endpoint.BlockHash = [32]byte{3} }))
-	rows = append(rows, erUndo(5, 11, 3, [32]byte{3})...)
+	oldTip := erForkHash(3, 6)
+	rows[1] = rows[1].with(erRoot(t, 3, true, func(b *mdbx.RootBindingV1) {
+		b.Endpoint.BlockHash, b.Endpoint.CumulativeChainwork[39] = oldTip, 4
+	}))
+	rows = append(rows, erUndo(5, 11, 3, oldTip)...)
 	rows = append(rows, erRow(6, 11, 0, [32]byte{}, 4))
 	for h := uint64(0); h < 4; h++ {
-		rows = append(rows, erRow(7, 11, h, [32]byte{byte(h)}, 148))
+		rows = append(rows, erRow(7, 11, h, erForkHash(h, 6), 148))
 	}
 	for h := uint64(0); h < 3; h++ {
-		rows = append(rows, erUndo(9, 11, h, [32]byte{byte(h)})...)
+		rows = append(rows, erUndo(9, 11, h, erForkHash(h, 6))...)
 	}
 	for h := uint64(3); h <= 1442; h++ {
-		hash := [32]byte{byte(h), byte(h >> 8)}
-		rows = append(rows, erCapture(21, h, hash, 148, h == 3)...)
+		rows = append(rows, erCapture(21, h, erForkHash(h, 7), 148, h == 3)...)
 	}
 	return rows
 }
@@ -304,7 +312,7 @@ func erMetrics(t *testing.T) {
 		t.Run(tc.mode, func(t *testing.T) { erWant(t, erObsolete(t, tc.mode), LimitsV1{}, tc.k, 56) })
 	}
 	erWant(t, erRolling(t), LimitsV1{}, 427424, 0)
-	t.Run("owed bodies", func(t *testing.T) { erWant(t, erOwed(t, true), LimitsV1{}, 4478036, 0) })
+	t.Run("owed bodies", func(t *testing.T) { erWant(t, erOwed(t, true), LimitsV1{}, 4477888, 0) })
 	t.Run("owed undo", func(t *testing.T) { erWant(t, erOwed(t, false), LimitsV1{}, 4477740, 0) })
 	z := [32]byte{}
 	for _, tc := range []struct {
@@ -336,12 +344,17 @@ func erMetrics(t *testing.T) {
 
 func erOwed(t *testing.T, bodies bool) []entryTestRow {
 	t.Helper()
-	const tip = 15125
-	hash := func(h uint64) [32]byte { return [32]byte{byte(h), byte(h >> 8)} }
+	const tip, u = 15125, 13686
+	hash := func(h uint64) [32]byte { return erForkHash(h, 6) }
 	z := [32]byte{}
 	rows := erRoles(t, 11, 13, tip)
-	rows[1] = rows[1].with(erRoot(t, tip, true, func(b *mdbx.RootBindingV1) { b.Endpoint.BlockHash = hash(tip) }))
-	rows[3] = rows[3].with(erRoot(t, 0, true, func(b *mdbx.RootBindingV1) { b.Endpoint.BlockHash = hash(0) }))
+	rows[1] = rows[1].with(erRoot(t, tip, true, func(b *mdbx.RootBindingV1) {
+		b.Endpoint.BlockHash = hash(tip)
+		binary.BigEndian.PutUint64(b.Endpoint.CumulativeChainwork[32:], tip+1)
+	}))
+	rows[3] = rows[3].with(erRoot(t, 0, false, func(b *mdbx.RootBindingV1) {
+		b.Endpoint = mdbx.TreeEndpointV1{Kind: 1, BlockHash: hash(0), CumulativeChainwork: [40]byte{39: 1}}
+	}))
 	rows[3].IndexCount = 1
 	for h := uint64(tip); h > tip-2; h-- {
 		rows = append(rows, erUndo(5, 11, h, hash(h))...)
@@ -351,17 +364,16 @@ func erOwed(t *testing.T, bodies bool) []entryTestRow {
 		rows = append(rows, erRow(7, 11, h, hash(h), 148))
 	}
 	if bodies {
-		rows = append(rows, erRow(8, 11, 3, hash(3), 148), erRow(8, 11, 4, hash(4), 148))
+		rows = append(rows, erRow(8, 11, 0, hash(0), 148))
 	}
-	for h := uint64(tip - 1439); h <= tip-2; h++ {
+	for h := uint64(u); h <= tip-2; h++ {
 		rows = append(rows, erUndo(9, 11, h, hash(h))...)
 	}
 	if !bodies {
-		rows = append(rows, erUndo(10, 11, 2, hash(2))...)
-		rows = append(rows, erUndo(10, 11, 3, hash(3))...)
+		rows = append(rows, erUndo(10, 11, u-1, hash(u-1))...)
 	}
-	rows = append(rows, erCapture(21, tip-1, [32]byte{9}, 148, false)...)
-	return append(rows, erCapture(21, tip, [32]byte{10}, 148, false)...)
+	rows = append(rows, erCapture(21, tip-1, erForkHash(tip-1, 7), 148, false)...)
+	return append(rows, erCapture(21, tip, erForkHash(tip, 7), 148, false)...)
 }
 
 func erLayout(t *testing.T) {
@@ -381,7 +393,7 @@ func erCheck(t *testing.T, f *EntryRetainedMetricsFailureV1, want byte, cause er
 	logicalMDBXAssert(t, f != nil && retainedCauseV1(f.Cause), "missing concrete failure: %+v", f)
 	resource := map[byte]string{'c': "canonical_artifact_read", 'b': "branch_data", 's': "selected_damage", 'k': "storage_capacity"}[want]
 	logicalMDBXAssert(t, f.Resource == resource && (f.Damage != nil) == (want == 's'), "failure class %+v, want %q", f, want)
-	local, ok := f.Cause.(*logicalStateFailure)
+	local, ok := any(f.Cause).(*logicalStateFailure)
 	if want == 'i' || want == 'a' {
 		kind := logicalStateFailureStoreIntegrity
 		if want == 'a' {
@@ -389,10 +401,10 @@ func erCheck(t *testing.T, f *EntryRetainedMetricsFailureV1, want byte, cause er
 		}
 		logicalMDBXAssert(t, ok && local.kind == kind, "logical failure %T %v, want %v", f.Cause, f.Cause, kind)
 		if want == 'i' && cause != nil {
-			logicalMDBXAssert(t, local.cause == cause, "wrapped cause %v, want exact %v", local.cause, cause)
+			logicalMDBXAssert(t, any(local.cause) == any(cause), "wrapped cause %v, want exact %v", local.cause, cause)
 		}
 	} else if cause != nil {
-		logicalMDBXAssert(t, f.Cause == cause, "cause %v, want exact %v", f.Cause, cause)
+		logicalMDBXAssert(t, any(f.Cause) == any(cause), "cause %v, want exact %v", f.Cause, cause)
 	}
 }
 
@@ -404,13 +416,13 @@ func erReject(t *testing.T, prefix []entryTestRow, row entryTestRow, want byte, 
 	err, reads := erStep(&r, row)
 	logicalMDBXAssert(t, err != nil, "source %d unexpectedly accepted", row.Source)
 	again, later := erStep(&r, row)
-	logicalMDBXAssert(t, again == err && later == 0 && before == r.values, "refusal changed next callback or values: %v / %d", again, later)
+	logicalMDBXAssert(t, any(again) == any(err) && later == 0 && before == r.values, "refusal changed next callback or values: %v / %d", again, later)
 	key := bytes.Clone(row.Key)
 	clear(row.Key)
 	out, f, raw := r.finalizeV1(nil, nil)
 	erZero(t, out)
 	erCheck(t, f, want, nil)
-	logicalMDBXAssert(t, raw == nil && f.Cause == err && cap(r.arena) == 0 && cap(r.undo.outpoints) == 0, "refusal provenance or release: %+v / %v", f, raw)
+	logicalMDBXAssert(t, raw == nil && any(f.Cause) == any(err) && cap(r.arena) == 0 && cap(r.undo.outpoints) == 0, "refusal provenance or release: %+v / %v", f, raw)
 	if access == 0 {
 		logicalMDBXAssert(t, reads == 0 && f.Source == nil, "out-of-domain row produced a read or provenance: %+v / %d", f, reads)
 		return f
@@ -430,13 +442,15 @@ func erReject(t *testing.T, prefix []entryTestRow, row entryTestRow, want byte, 
 
 func erDomain(t *testing.T) {
 	rows := erObsolete(t, "expanded")
-	z := [32]byte{}
-	rows = slices.Insert(rows, erIndex(rows, 9), erRow(8, 1, 1, [32]byte{1}, 148))
-	rows = slices.Insert(rows, erIndex(rows, 11), erUndo(10, 1, 1, [32]byte{1})[0])
-	rolling := erRolling(t)
+	rolling, blocks, undo := erRolling(t), erOwed(t, true), erOwed(t, false)
 	for s := uint8(1); s <= 24; s++ {
 		stream := rows
-		if s == 14 || s == 15 {
+		switch s {
+		case 8:
+			stream = blocks
+		case 10:
+			stream = undo
+		case 14, 15:
 			stream = rolling
 		}
 		i := erIndex(stream, s)
@@ -474,12 +488,40 @@ func erDomain(t *testing.T) {
 			event.Length = 1
 			t.Run(fmt.Sprintf("%d/length", s), func(t *testing.T) { erReject(t, stream[:i], event, 'a', 0) })
 		}
+		switch s {
+		case 7, 8, 12, 14:
+			t.Run(fmt.Sprintf("%d/body limit", s), func(t *testing.T) { erBodyBound(t, stream[:i], stream[i]) })
+		case 11:
+			event = stream[i]
+			event.Key = bytes.Clone(event.Key)
+			event.Generation = 0
+			t.Run("capture generation zero", func(t *testing.T) { erReject(t, stream[:i], event, 'a', 0) })
+		case 23:
+			branch := stream[i+1]
+			branch.Key = bytes.Clone(branch.Key)
+			branch.Present = false
+			t.Run("absent node", func(t *testing.T) { erReject(t, stream[:i+1], branch, 'a', 0) })
+		}
 	}
 	for _, s := range []uint8{0, 25, 26, 27, 28, 29} {
-		row := erRow(1, 1, 0, z, 16)
+		row := erRow(1, 1, 0, [32]byte{}, 16)
 		row.Source = s
 		erReject(t, nil, row, 'a', 0)
 	}
+}
+
+func erBodyBound(t *testing.T, prefix []entryTestRow, row entryTestRow) {
+	t.Helper()
+	r := newEntryRetainedReducerV1(LimitsV1{})
+	erFeed(t, &r, prefix)
+	row.Length = 68000157
+	before := r.values.KPair
+	err, reads := erStep(&r, row)
+	logicalMDBXAssert(t, err == nil && reads == 0, "body at the size limit: %v / %d", err, reads)
+	logicalMDBXAssert(t, r.values.KPair-before == 68000157, "body charge at the size limit: %d", r.values.KPair-before)
+	row.Key = bytes.Clone(row.Key)
+	row.Length++
+	erReject(t, prefix, row, 'a', 0)
 }
 
 func erBindings(t *testing.T) {
@@ -585,6 +627,7 @@ func erOrder(t *testing.T) {
 	}{
 		{"role successor", nil, rows[1]}, {"lag successor", rows[:2], rows[3]},
 		{"omit aggregate", rows[:s6], rows[s7]}, {"aggregate count", rows[:s6], tooMany},
+		{"repeated aggregate", rows[:s6+1], rows[s6]},
 		{"canonical body order", append(slices.Clone(rows[:s7]), erRow(8, 1, 0, h, 148)), rows[s7]},
 		{"canonical undo order", append(slices.Clone(rows[:s9]), erUndo(10, 1, 0, h)[0]), rows[s9]},
 		{"decreasing canonical height", append(slices.Clone(rows[:s7]), rows[s7+1]), rows[s7]},
@@ -618,7 +661,9 @@ func erUndoPrefix(t *testing.T, s uint8) ([]entryTestRow, uint64, uint64, [32]by
 	case 9:
 		return rows[:erIndex(rows, 9)], 1, 0, [32]byte{6}
 	case 10:
-		return rows[:erIndex(rows, 11)], 1, 0, [32]byte{7}
+		owed := erOwed(t, false)
+		i := erIndex(owed, 10)
+		return owed[:i], owed[i].Generation, owed[i].Height, owed[i].Hash
 	default:
 		h := [32]byte{2}
 		return append(rows, erRow(19, 3, 0, [32]byte{}, 0).absent(), erRow(17, 3, 1, h, 104)), 3, 1, h
@@ -637,6 +682,7 @@ func erUndoFailures(t *testing.T) {
 			}{
 				{"open manifest", 0, 1, 2, func(*entryTestRow) {}},
 				{"key width", 0, 0, 2, func(e *entryTestRow) { e.Key = e.Key[:31] }},
+				{"entry key width", 1, 1, 2, func(e *entryTestRow) { e.Key = append(e.Key, 0) }},
 				{"manifest tag", 0, 0, 2, func(e *entryTestRow) { e.Key[32] = 1 }},
 				{"entry tag", 1, 1, 2, func(e *entryTestRow) { e.Key[32] = 0 }},
 				{"hash", 0, 0, 2, func(e *entryTestRow) { e.Key[0]++ }},
@@ -729,7 +775,7 @@ func erStateEntry(t *testing.T) {
 	row.value[19] = 2
 	_, cause := mdbx.DecodeUTXOValue(row.value)
 	f = erReject(t, rows[:i], row, 'k', 3)
-	logicalMDBXAssert(t, f.Cause == cause, "decode cause %v, want exact %v", f.Cause, cause)
+	logicalMDBXAssert(t, any(f.Cause) == any(cause), "decode cause %v, want exact %v", f.Cause, cause)
 	rows[i] = valid.with(erUTXO(65536))
 	erWant(t, rows, LimitsV1{}, 2044-56+65596, 56)
 }
@@ -739,7 +785,7 @@ func erArithmetic(t *testing.T) {
 	charge, err := entryRetainedHeadersV1(bound)
 	logicalMDBXAssert(t, charge == 148*bound && err == nil, "header frontier %d / %v", charge, err)
 	charge, err = entryRetainedHeadersV1(bound + 1)
-	logicalMDBXAssert(t, charge == 0 && err == errRetainedArithmetic, "header overflow %d / %v", charge, err)
+	logicalMDBXAssert(t, charge == 0 && any(err) == any(errRetainedArithmetic), "header overflow %d / %v", charge, err)
 	rows := erBase(t, 3)
 	for _, owner := range []string{"pair", "undo"} {
 		for _, excess := range []uint64{0, 1} {
@@ -757,7 +803,7 @@ func erArithmetic(t *testing.T) {
 				logicalMDBXAssert(t, e == nil && *target == math.MaxUint64, "addition frontier %d / %v", *target, e)
 				continue
 			}
-			logicalMDBXAssert(t, e == errRetainedArithmetic && r.values == before, "addition overflow %d / %v", *target, e)
+			logicalMDBXAssert(t, any(e) == any(errRetainedArithmetic) && r.values == before, "addition overflow %d / %v", *target, e)
 			out, f, _ := r.finalizeV1(nil, e)
 			erZero(t, out)
 			erCheck(t, f, 'k', e)
@@ -809,7 +855,7 @@ func erReads(t *testing.T) {
 			if tc.second {
 				want = 2
 			}
-			logicalMDBXAssert(t, err != nil && again == err && reads == 0 && r.values == before && calls == want, "read refusal %v next %v/%d calls %d", err, again, reads, calls)
+			logicalMDBXAssert(t, err != nil && any(again) == any(err) && reads == 0 && r.values == before && calls == want, "read refusal %v next %v/%d calls %d", err, again, reads, calls)
 			out, f, raw := r.finalizeV1(nil, tc.raw)
 			erZero(t, out)
 			class := byte('e')
@@ -817,7 +863,7 @@ func erReads(t *testing.T) {
 				class = 'a'
 			}
 			erCheck(t, f, class, tc.cause)
-			logicalMDBXAssert(t, f.Source == nil && raw == tc.raw, "read/API provenance %+v / %v", f, raw)
+			logicalMDBXAssert(t, f.Source == nil && any(raw) == any(tc.raw), "read/API provenance %+v / %v", f, raw)
 		})
 	}
 	for _, e := range []error{primitive, wrapped, errors.Join(primitive, io.EOF), typedNil} {
@@ -826,11 +872,11 @@ func erReads(t *testing.T) {
 		out, f, raw := r.finalizeV1(nil, e)
 		erZero(t, out)
 		class := byte('e')
-		if e == typedNil {
+		if any(e) == any(typedNil) {
 			class = 'a'
 		}
 		erCheck(t, f, class, e)
-		logicalMDBXAssert(t, raw == e && f.Source == nil, "raw refusal %+v / %v", f, raw)
+		logicalMDBXAssert(t, any(raw) == any(e) && f.Source == nil, "raw refusal %+v / %v", f, raw)
 	}
 	t.Run("native current read", func(t *testing.T) {
 		for _, raw := range []error{nil, wrapped} {
@@ -845,7 +891,7 @@ func erReads(t *testing.T) {
 				side.Generation, side.Key, side.SourceError = e.Generation, bytes.Clone(e.Key), primitive
 				return 0, primitive
 			})
-			logicalMDBXAssert(t, err == primitive, "callback refusal %v", err)
+			logicalMDBXAssert(t, any(err) == any(primitive), "callback refusal %v", err)
 			erNativeWant(t, &r, &side, raw, 'b', primitive)
 		}
 	})
@@ -895,7 +941,10 @@ func erNative(s, a, role, access, obs uint8) mdbx.EntryInventoryFailureV1 {
 		} else {
 			f.Height, f.Hash = 0, [32]byte{}
 		}
-		f.Key = append(bytes.Clone(f.Prefix), 0x6a)
+		f.Key = bytes.Clone(f.Prefix)
+		if obs == 4 {
+			f.Key = append(f.Key, 0x6a)
+		}
 	}
 	return f
 }
@@ -907,7 +956,7 @@ func erNativeWant(t *testing.T, r *entryRetainedReducerV1, side *mdbx.EntryInven
 	out, f, err := r.finalizeV1(side, raw)
 	erZero(t, out)
 	erCheck(t, f, class, cause)
-	logicalMDBXAssert(t, f.Source == side && err == raw && erSameSource(before, *side), "native source/call error changed: %+v / %v", f, err)
+	logicalMDBXAssert(t, f.Source == side && any(err) == any(raw) && erSameSource(before, *side), "native source/call error changed: %+v / %v", f, err)
 	if class == 's' {
 		tag := "body"
 		if side.Source == 11 {
@@ -922,13 +971,80 @@ func erSameSource(a, b mdbx.EntryInventoryFailureV1) bool {
 	request := a.Source == b.Source && a.Artifact == b.Artifact && a.Role == b.Role && a.Access == b.Access && a.Observation == b.Observation
 	context := a.Generation == b.Generation && a.Height == b.Height && a.Hash == b.Hash && a.ProjectedHeaderCanonical == b.ProjectedHeaderCanonical
 	key := bytes.Equal(a.Key, b.Key) && bytes.Equal(a.Prefix, b.Prefix) && (a.Prefix == nil) == (b.Prefix == nil)
-	return request && context && key && a.SourceError == b.SourceError
+	return request && context && key && any(a.SourceError) == any(b.SourceError)
 }
 
 func TestEntryRetainedFailureClassifierV1(t *testing.T) {
 	t.Run("native requests", erNativeMatrix)
+	t.Run("node seeks", erNativeNodeSeeks)
+	t.Run("undo seeks", erNativeUndoSeeks)
 	t.Run("required header", erNativeRequired)
 	t.Run("reservation", erReservation)
+}
+
+func erNativeNodeSeeks(t *testing.T) {
+	node := erKey(5, 0, 46)
+	bad := bytes.Clone(node)
+	binary.BigEndian.PutUint16(bad[44:], 289)
+	for _, tc := range []struct {
+		name  string
+		key   []byte
+		obs   uint8
+		class byte
+	}{
+		{"out of generation positive", erKey(6, 0, 8), 4, 'a'},
+		{"decoded node positive", node, 4, 'a'},
+		{"bad node code positive", bad, 4, 'k'},
+		{"after decoded node", append(bytes.Clone(node), 0), 1, 'b'},
+		{"after malformed node", append(bytes.Clone(bad), 0), 1, 'a'},
+		{"nonzero successor suffix", append(bytes.Clone(node), 1), 1, 'a'},
+		{"short successor", append(erKey(5, 0, 8), 0x6a), 1, 'a'},
+		{"out of generation transient", erKey(6, 0, 8), 1, 'a'},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := erNative(23, 10, 0, 2, tc.obs)
+			f.Key = tc.key
+			var r entryRetainedReducerV1
+			erNativeWant(t, &r, &f, fmt.Errorf("visit: %w", syscall.EIO), tc.class, f.SourceError)
+		})
+	}
+}
+
+func erNativeUndoSeeks(t *testing.T) {
+	for _, owner := range []struct{ source, role, transient, positive uint8 }{
+		{5, 1, 'c', 'i'}, {9, 1, 'c', 'i'}, {10, 1, 'c', 'i'}, {22, 0, 'b', 'k'},
+	} {
+		prefix := erNative(owner.source, 8, owner.role, 2, 1)
+		undo := erUndo(owner.source, prefix.Generation, prefix.Height, prefix.Hash, 0)
+		manifest := append(bytes.Clone(undo[0].Key), 0)
+		entry := append(bytes.Clone(undo[1].Key), 0)
+		malformed := append(bytes.Clone(prefix.Prefix), 0x6a)
+		badManifest := bytes.Clone(manifest)
+		badManifest[32] = 1
+		badEntry := bytes.Clone(entry)
+		badEntry[32] = 0
+		for _, tc := range []struct {
+			name       string
+			key        []byte
+			obs, class uint8
+		}{
+			{"after manifest", manifest, 1, owner.transient},
+			{"after entry", entry, 1, owner.transient},
+			{"manifest successor with wrong tag", badManifest, 1, 'a'},
+			{"entry successor with wrong tag", badEntry, 1, 'a'},
+			{"nonzero successor suffix", append(bytes.Clone(undo[0].Key), 1), 1, 'a'},
+			{"short successor", malformed, 1, 'a'},
+			{"malformed reached key", malformed, 4, owner.positive},
+			{"exhausted after manifest", manifest, 4, owner.positive},
+		} {
+			t.Run(fmt.Sprintf("%d/%s", owner.source, tc.name), func(t *testing.T) {
+				f := erNative(owner.source, 8, owner.role, 2, tc.obs)
+				f.Key = tc.key
+				var r entryRetainedReducerV1
+				erNativeWant(t, &r, &f, f.SourceError, tc.class, f.SourceError)
+			})
+		}
+	}
 }
 
 func erNativeMatrix(t *testing.T) {

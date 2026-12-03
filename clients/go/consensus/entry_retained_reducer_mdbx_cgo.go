@@ -156,7 +156,7 @@ func entryRetainedRowShapeV1(row mdbx.EntryInventoryRowV1) bool {
 	}
 	switch row.Source {
 	case 1, 2, 3, 4, 6, 19, 24:
-		return row.Height == 0 && row.Hash == ([32]byte{}) && entryRetainedControlShapeV1(row)
+		return entryRetainedControlShapeV1(row)
 	case 16, 17, 18, 23:
 		return row.Present && entryRetainedRawShapeV1(row)
 	default:
@@ -166,6 +166,9 @@ func entryRetainedRowShapeV1(row mdbx.EntryInventoryRowV1) bool {
 
 // entryRetainedControlShapeV1 checks working-role and obsolete control shapes.
 func entryRetainedControlShapeV1(row mdbx.EntryInventoryRowV1) bool {
+	if row.Height != 0 || row.Hash != ([32]byte{}) {
+		return false
+	}
 	switch row.Source {
 	case 6:
 		return row.Key == nil && !row.Present
@@ -191,7 +194,7 @@ func entryRetainedWorkingControlV1(row mdbx.EntryInventoryRowV1) bool {
 
 // entryRetainedRawShapeV1 checks raw identities and independently projected forward keys.
 func entryRetainedRawShapeV1(row mdbx.EntryInventoryRowV1) bool {
-	if row.Source == 17 && row.Projection == 3 {
+	if row.Projection == 3 {
 		return row.Length == 104 && entryRetainedHeightKeyV1(row.Key, row.Generation, row.Height)
 	}
 	if row.Height != 0 || row.Hash != ([32]byte{}) {
@@ -255,7 +258,7 @@ func (r *entryRetainedReducerV1) canonicalOrderV1(row mdbx.EntryInventoryRowV1) 
 	if r.source < 6 {
 		return r.aggregateOrderV1(row)
 	}
-	if r.source > 10 || s < 7 || s < r.source {
+	if s < r.source {
 		return false
 	}
 	return s != r.source || row.Height > r.last.height
@@ -453,7 +456,7 @@ func (r *entryRetainedReducerV1) undoGuardV1(row mdbx.EntryInventoryRowV1) error
 		}
 		return nil
 	}
-	if !r.undoOpen || !row.Present || !entryRetainedValueBoundV1(row.Length) {
+	if !r.undoOpen || !entryRetainedValueBoundV1(row.Length) {
 		return errors.New("invalid ENTRY undo entry")
 	}
 	return nil
@@ -749,16 +752,19 @@ func entryRetainedHeaderOwnerV1(f *mdbx.EntryInventoryFailureV1) bool {
 
 // entryRetainedFailureKeyV1 checks the identity carried by the actual request.
 func entryRetainedFailureKeyV1(f *mdbx.EntryInventoryFailureV1) bool {
-	if f.Source == 25 {
-		return f.Generation == 0 && f.Prefix == nil && entryRetainedFailureUnlocatedV1(f) && bytes.Equal(f.Key, []byte{2})
-	}
-	if f.Generation == 0 || f.Height > math.MaxUint32 {
+	if (f.Generation == 0) != (f.Source == 25) || f.Height > math.MaxUint32 {
 		return false
 	}
 	if f.Access == 2 {
-		return entryRetainedFailureSeekV1(f)
+		return len(f.Key) <= entryRetainedMaxKeyV1 && entryRetainedFailureSeekV1(f)
 	}
-	return f.Prefix == nil && entryRetainedFailurePointV1(f)
+	if f.Prefix != nil {
+		return false
+	}
+	if f.Source == 25 {
+		return entryRetainedFailureUnlocatedV1(f) && bytes.Equal(f.Key, []byte{2})
+	}
+	return entryRetainedFailurePointV1(f)
 }
 
 // entryRetainedFailureUnlocatedV1 recognizes requests without a block identity.
@@ -777,10 +783,51 @@ func entryRetainedFailureSeekV1(f *mdbx.EntryInventoryFailureV1) bool {
 		binary.BigEndian.PutUint64(generation[:], f.Generation)
 		prefix = generation[:]
 	}
-	if !bytes.Equal(f.Prefix, prefix) || len(f.Key) > entryRetainedMaxKeyV1 {
+	if !bytes.Equal(f.Prefix, prefix) {
 		return false
 	}
-	return bytes.HasPrefix(f.Key, prefix) || entryRetainedEndSeekV1(f.Key, prefix)
+	inPrefix := bytes.HasPrefix(f.Key, prefix)
+	switch {
+	case f.Source == 23:
+		return inPrefix && entryRetainedFailureNodeKeyV1(f)
+	case f.Artifact == 8:
+		return entryRetainedFailureUndoSeekV1(f, inPrefix)
+	default:
+		return inPrefix || entryRetainedEndSeekV1(f.Key, prefix)
+	}
+}
+
+// entryRetainedFailureUndoSeekV1 admits actual undo seeks and positive count or shape failures.
+func entryRetainedFailureUndoSeekV1(f *mdbx.EntryInventoryFailureV1, inPrefix bool) bool {
+	if f.Observation == 4 {
+		return inPrefix || entryRetainedEndSeekV1(f.Key, f.Prefix)
+	}
+	if !inPrefix {
+		return false
+	}
+	if len(f.Key) == len(f.Prefix) {
+		return true
+	}
+	last := len(f.Key) - 1
+	return f.Key[last] == 0 && entryRetainedUndoKeyV1(f.Key[:last], f.Hash)
+}
+
+// entryRetainedFailureNodeKeyV1 distinguishes malformed reached nodes from transient seeks.
+func entryRetainedFailureNodeKeyV1(f *mdbx.EntryInventoryFailureV1) bool {
+	key := f.Key
+	if f.Observation == 4 {
+		_, _, err := mdbx.DecodeTreeNodeKey(key)
+		return err != nil
+	}
+	if len(key) == len(f.Prefix) {
+		return true
+	}
+	const nodeKeyWidth = 46
+	if len(key) != nodeKeyWidth+1 || key[nodeKeyWidth] != 0 {
+		return false
+	}
+	_, _, err := mdbx.DecodeTreeNodeKey(key[:nodeKeyWidth])
+	return err == nil
 }
 
 // entryRetainedEndSeekV1 recognizes the successor after a full-width terminal key.
