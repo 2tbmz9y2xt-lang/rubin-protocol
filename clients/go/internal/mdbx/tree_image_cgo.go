@@ -581,26 +581,26 @@ func runImageReplayPassV1(dbID [32]byte, publication *TreeImagePublicationV1, ne
 // runImageStreamPassV1 runs one Replay pass with fresh expiring Reader and stream sink guards.
 func runImageStreamPassV1(stream treeImageStreamV1, publication *TreeImagePublicationV1, newReader func() *Reader, onAdmit func(*sync.Mutex, TreeImageRecordV1) (bool, error), onGoexit func(error, bool)) (treeUnwindV1, error, bool) {
 	reader := newReader()
-	sink := &treeImageSinkV1{oldMu: &reader.getMu, stream: stream, onAdmit: onAdmit}
+	sink := &treeImageSinkV1{oldMu: &reader.getMu, reader: reader, stream: stream, onAdmit: onAdmit}
 	sink.active.Store(true)
 	return runImageSinkPassV1(reader, sink, publication, onGoexit)
 }
 
-// runImageSinkPassV1 runs one Replay pass over reader and sink, closing yield admission before waiting for in-flight yields or retiring reader.
+// runImageSinkPassV1 runs one Replay pass over reader and sink, closing yield and Reader admission in the Replay defer before draining in-flight yields and retiring reader.
 func runImageSinkPassV1(reader *Reader, sink *treeImageSinkV1, publication *TreeImagePublicationV1, onGoexit func(error, bool)) (treeUnwindV1, error, bool) {
-	returned := false
+	returned, sinkInfra, refusal := false, false, error(nil)
 	defer func() {
 		if !returned {
-			primary, infra := finishImagePassV1(reader, sink, nil)
+			primary, infra := finishImagePassV1(reader, refusal, sinkInfra, nil)
 			onGoexit(primary, infra)
 		}
 	}()
 	unwind, providerErr := treeCallV1(func() error {
-		defer func() { sink.active.Store(false); reader.active.Store(false); _, _ = sink.expire() }()
+		defer func() { sink.active.Store(false); reader.active.Store(false); refusal, sinkInfra = sink.expire() }()
 		return publication.Replay(reader, sink.yield)
 	})
 	returned = true
-	primary, infra := finishImagePassV1(reader, sink, providerErr)
+	primary, infra := finishImagePassV1(reader, refusal, sinkInfra, providerErr)
 	if unwind.kind != 0 || primary != nil {
 		return unwind, primary, infra
 	}
@@ -610,18 +610,21 @@ func runImageSinkPassV1(reader *Reader, sink *treeImageSinkV1, publication *Tree
 	return treeUnwindV1{}, nil, false
 }
 
-// finishImagePassV1 closes yield and Reader admission before waiting on in-flight yields or expiring Reader.
-func finishImagePassV1(reader *Reader, sink *treeImageSinkV1, providerErr error) (error, bool) {
-	sink.active.Store(false)
-	reader.active.Store(false)
-	refusal, sinkInfra := sink.expire()
+// finishImagePassV1 retires Reader after Replay closure and combines provider, Reader, and sink failures without duplicating identical Reader failures.
+func finishImagePassV1(reader *Reader, refusal error, sinkInfra bool, providerErr error) (error, bool) {
 	reader.expire().retire()
 	failure := readerFailureV1(reader)
+	if treeExactV1(failure, refusal) {
+		refusal = nil
+	}
 	return treePrimaryV1(providerErr, failure, refusal), failure != nil || sinkInfra
 }
 
 // readerFailureV1 reads the Reader's recorded failure under its read lock.
 func readerFailureV1(r *Reader) error {
+	if r == nil {
+		return nil
+	}
 	r.getMu.Lock()
 	defer r.getMu.Unlock()
 	return r.failure
@@ -632,6 +635,7 @@ type treeImageSinkV1 struct {
 	active  atomic.Bool
 	mu      sync.Mutex
 	oldMu   *sync.Mutex
+	reader  *Reader
 	stream  treeImageStreamV1
 	refusal error
 	infra   bool
@@ -656,6 +660,11 @@ func (s *treeImageSinkV1) yield(rec TreeImageRecordV1) error {
 		s.releaseCallbacksLocked()
 		return s.refusal
 	}
+	if err := readerFailureV1(s.reader); err != nil {
+		s.refusal, s.infra = err, true
+		s.releaseCallbacksLocked()
+		return s.refusal
+	}
 	if s.onAdmit != nil {
 		if infra, err := s.onAdmit(s.oldMu, rec); err != nil {
 			s.refusal, s.infra = err, infra
@@ -667,7 +676,7 @@ func (s *treeImageSinkV1) yield(rec TreeImageRecordV1) error {
 }
 
 // releaseCallbacksLocked drops captured pass callbacks and mutex pointers under s.mu.
-func (s *treeImageSinkV1) releaseCallbacksLocked() { s.onAdmit, s.oldMu = nil, nil }
+func (s *treeImageSinkV1) releaseCallbacksLocked() { s.onAdmit, s.oldMu, s.reader = nil, nil, nil }
 
 // expire publishes closure before waiting for any in-flight yield and returns the latched refusal and infra flag.
 func (s *treeImageSinkV1) expire() (error, bool) {

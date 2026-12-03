@@ -24,16 +24,12 @@ func admitImageDescriptorRawV1(tag uint8, raw []byte) (bool, bool) {
 func treeImageAdmitPresentRawPairV1(tag uint8, oldRaw, newRaw []byte) (uint8, uint64, uint64, bool, error) {
 	var oldCtrl, newCtrl authorityDecodeControl
 	var oldInsp, newInsp authorityInspection
-	oldCtrl.ordinary.Cursor, oldCtrl.ordinary.CapturedSelectedSide = &oldCtrl.cursor, &oldCtrl.selected
-	oldCtrl.ordinary.CarriedCleanup, oldCtrl.ordinary.RecordedFailure = &oldCtrl.cleanup, &oldCtrl.failure
-	oldCtrl.failure.FailedBlockHash = &oldCtrl.hash
+	oldCtrl.ordinary.Cursor, oldCtrl.ordinary.CapturedSelectedSide, oldCtrl.ordinary.CarriedCleanup, oldCtrl.ordinary.RecordedFailure, oldCtrl.failure.FailedBlockHash = &oldCtrl.cursor, &oldCtrl.selected, &oldCtrl.cleanup, &oldCtrl.failure, &oldCtrl.hash
 	old, err := decodeTreeAuthorityV1(oldRaw, &oldCtrl, &oldInsp)
 	if err != nil || (tag != 1 && tag != 2) {
 		return 0, 0, 0, false, err
 	}
-	newCtrl.ordinary.Cursor, newCtrl.ordinary.CapturedSelectedSide = &newCtrl.cursor, &newCtrl.selected
-	newCtrl.ordinary.CarriedCleanup, newCtrl.ordinary.RecordedFailure = &newCtrl.cleanup, &newCtrl.failure
-	newCtrl.failure.FailedBlockHash = &newCtrl.hash
+	newCtrl.ordinary.Cursor, newCtrl.ordinary.CapturedSelectedSide, newCtrl.ordinary.CarriedCleanup, newCtrl.ordinary.RecordedFailure, newCtrl.failure.FailedBlockHash = &newCtrl.cursor, &newCtrl.selected, &newCtrl.cleanup, &newCtrl.failure, &newCtrl.hash
 	if next, newErr := decodeTreeAuthorityV1(newRaw, &newCtrl, &newInsp); newErr == nil {
 		return admitPresentDecodedV1(tag, old, oldRaw, next, newRaw)
 	}
@@ -164,9 +160,7 @@ func (s *treeImageRetryChunkStreamLaw) classifyCounterPair(r0, r1 treeImageRowLa
 	if !all(!s.seenCounter, r0.beforePresent == wantBefore, r1.beforePresent == wantBefore, r0.afterKind == treeImageAfterLiteral, r1.afterKind == treeImageAfterLiteral, len(r0.key) == 9, len(r1.key) == 9, len(r0.literal) == 16, len(r1.literal) == 16) {
 		return 0, nil, errTreeImageInvalid
 	}
-	var wantCur, wantLag [9]byte
-	var zero16 [16]byte
-	wantCur[0], wantLag[0] = 0x10, 0x10
+	wantCur, wantLag, zero16 := [9]byte{0x10}, [9]byte{0x10}, [16]byte{}
 	binary.BigEndian.PutUint64(wantCur[1:], s.targetCur)
 	binary.BigEndian.PutUint64(wantLag[1:], s.targetLag)
 	if !bytes.Equal(r0.key, wantCur[:]) || !bytes.Equal(r1.key, wantLag[:]) || !validMatchingPairLiterals(r0, r1) || (s.mode == treeImageModeRetry && !bytes.Equal(r0.literal, zero16[:])) {
@@ -189,20 +183,13 @@ func (s *treeImageRetryChunkStreamLaw) classifyNodePair(r0, r1 treeImageRowLaw) 
 	if !all(s.mode == treeImageModeChunk, r0.beforePresent == r1.beforePresent, r0.afterKind == r1.afterKind) || !s.pairKeysMatchTarget(46, r0.key, r1.key) {
 		return 0, nil, errTreeImageInvalid
 	}
-	switch r0.afterKind {
-	case treeImageAfterLiteral:
-		if !validMatchingPairLiterals(r0, r1) {
-			return 0, nil, errTreeImageInvalid
-		}
+	if r0.afterKind == treeImageAfterLiteral && validMatchingPairLiterals(r0, r1) {
 		return 8, r0.key, nil
-	case treeImageAfterDelete:
-		if !all(r0.beforePresent, r0.literal == nil, r1.literal == nil, treeValidKey(8, r0.key), treeValidKey(8, r1.key)) {
-			return 0, nil, errTreeImageInvalid
-		}
-		return 8, r0.key, nil
-	default:
-		return 0, nil, errTreeImageInvalid
 	}
+	if r0.afterKind == treeImageAfterDelete && all(r0.beforePresent, r0.literal == nil, r1.literal == nil, treeValidKey(8, r0.key), treeValidKey(8, r1.key)) {
+		return 8, r0.key, nil
+	}
+	return 0, nil, errTreeImageInvalid
 }
 
 // pairKeysMatchTarget enforces exact rank key width, 8-byte targetCur/targetLag prefixes, and identical suffixes.
@@ -302,10 +289,7 @@ func (m *treeImageRangeMergeV1) advanceRecordV1(rank uint8, curKey, lagKey []byt
 	if rank == 0 {
 		return true, nil
 	}
-	idx := 0
-	if rank == 8 {
-		idx = 1
-	}
+	idx := int(rank >> 3)
 	keys, allOK := [2][]byte{curKey, lagKey}, true
 	for side := range 2 {
 		c := &m.cursors[idx][side]

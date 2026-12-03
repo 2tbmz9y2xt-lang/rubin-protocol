@@ -303,9 +303,9 @@ func TestTreeImageRetryChunkStreamLaw(t *testing.T) {
 		}
 	}
 	// Non-Kind-1, non-zero Rows[2..3]/Consulted, mismatched DBI, RefDBI/RefKey, and invalid AfterDelete pairs.
-	nDel := tircNodeRec(5, 6, 1, true, treeImageAfterDelete, nil)
-	badDelCode := tircRecMut(nDel, func(r *treeImageRecordLaw) { r.rows[0].key[44], r.rows[1].key[44] = 2, 2 })
-	badDelMask := tircRecMut(nDel, func(r *treeImageRecordLaw) { r.rows[0].key[45], r.rows[1].key[45] = 1, 1 })
+	newDel := func() treeImageRecordLaw { return tircNodeRec(5, 6, 1, true, treeImageAfterDelete, nil) }
+	badDelCode := tircRecMut(newDel(), func(r *treeImageRecordLaw) { r.rows[0].key[44], r.rows[1].key[44] = 2, 2 })
+	badDelMask := tircRecMut(newDel(), func(r *treeImageRecordLaw) { r.rows[0].key[45], r.rows[1].key[45] = 1, 1 })
 	for _, k := range []uint8{0, 2, 3, 4, 5} {
 		s := treeImageRetryChunkStreamLaw{mode: treeImageModeChunk, targetCur: 5, targetLag: 6, limit: 4}
 		if err := s.admitRecord(tircRecMut(c56, func(r *treeImageRecordLaw) { r.kind = k })); !errors.Is(err, errTreeImageInvalid) {
@@ -322,8 +322,8 @@ func TestTreeImageRetryChunkStreamLaw(t *testing.T) {
 		{tircRecMut(c56, func(r *treeImageRecordLaw) { r.rows[0].refKey = []byte{1} })},
 		{tircRecMut(c56, func(r *treeImageRecordLaw) { r.rows[1].refDBI = dbis[0] })},
 		{tircRecMut(c56, func(r *treeImageRecordLaw) { r.rows[1].refKey = []byte{1} })},
-		{c56, tircRecMut(nDel, func(r *treeImageRecordLaw) { r.rows[0].literal = []byte{} })},
-		{c56, tircRecMut(nDel, func(r *treeImageRecordLaw) { r.rows[1].literal = []byte{} })},
+		{c56, tircRecMut(newDel(), func(r *treeImageRecordLaw) { r.rows[0].literal = []byte{} })},
+		{c56, tircRecMut(newDel(), func(r *treeImageRecordLaw) { r.rows[1].literal = []byte{} })},
 		{c56, badDelCode},
 		{c56, badDelMask},
 		{tircRecMut(c56, func(r *treeImageRecordLaw) { r.rows[1].beforePresent = false })},

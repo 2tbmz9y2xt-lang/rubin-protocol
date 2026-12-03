@@ -509,7 +509,7 @@ func TestTreeImageSinkAdmissionBoundaryV1(t *testing.T) {
 			defer release()
 			reader := &Reader{tip: &canonicalTipCell{generation: 1}}
 			reader.active.Store(true)
-			sink := &treeImageSinkV1{oldMu: &reader.getMu, stream: &treeImageRetryChunkStreamLaw{mode: treeImageModeRetry, targetCur: 5, targetLag: 6, limit: 1}, onAdmit: func(*sync.Mutex, TreeImageRecordV1) (bool, error) {
+			sink := &treeImageSinkV1{oldMu: &reader.getMu, reader: reader, stream: &treeImageRetryChunkStreamLaw{mode: treeImageModeRetry, targetCur: 5, targetLag: 6, limit: 1}, onAdmit: func(*sync.Mutex, TreeImageRecordV1) (bool, error) {
 				close(inAdmit)
 				<-releaseAdmit
 				if mode == "admit_err" {
@@ -519,7 +519,7 @@ func TestTreeImageSinkAdmissionBoundaryV1(t *testing.T) {
 			}}
 			sink.active.Store(true)
 			var g1Err, waiterErr, lateErr, primary, goexitPrimary error
-			goexitCalled, infra := false, false
+			goexitCalled, infra, g3Queued := false, false, false
 			var unwind treeUnwindV1
 			var escapedYield func(TreeImageRecordV1) error
 			g1Done, waiterDone, passDone, lateDone := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
@@ -527,12 +527,8 @@ func TestTreeImageSinkAdmissionBoundaryV1(t *testing.T) {
 				escapedYield = yield
 				go func() { defer close(g1Done); g1Err = yield(rec) }()
 				<-inAdmit
-				g3Started := make(chan struct{})
-				go func() { close(g3Started); defer close(waiterDone); waiterErr = yield(TreeImageRecordV1{Kind: 0}) }()
-				<-g3Started
-				for range 16 {
-					runtime.Gosched()
-				}
+				go func() { defer close(waiterDone); waiterErr = yield(TreeImageRecordV1{Kind: 0}) }()
+				g3Queued = waitQueuedYieldLockedV1(500 * time.Millisecond)
 				if mode == "panic" {
 					panic("boundary panic")
 				}
@@ -572,6 +568,9 @@ func TestTreeImageSinkAdmissionBoundaryV1(t *testing.T) {
 			<-g1Done
 			<-waiterDone
 			<-passDone
+			if !g3Queued {
+				t.Fatal("queued yield never blocked on sink.mu before Replay exit")
+			}
 			if reader.active.Load() || reader.tip != nil {
 				t.Fatal("reader remained active or unretired after pass exit")
 			}
@@ -593,5 +592,29 @@ func TestTreeImageSinkAdmissionBoundaryV1(t *testing.T) {
 	s, _, o := prunedTreeSeed(t, oldRetry)
 	if res := tircRunPub(s, o, 0, 1, retryAuth, 1, []treeImageRecordLaw{tircCounterRec(5, 6, false, zero16)}); res.r.err != nil || res.r.truth != CommitTruthNew {
 		t.Fatalf("public retry commit = (%d,%v)", res.r.truth, res.r.err)
+	}
+}
+
+func waitQueuedYieldLockedV1(d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	buf := make([]byte, 1<<17)
+	for {
+		n := runtime.Stack(buf, true)
+		if n == len(buf) {
+			buf = make([]byte, len(buf)*2)
+			continue
+		}
+		for g := range bytes.SplitSeq(buf[:n], []byte("\ngoroutine ")) {
+			if bytes.Contains(g, []byte("(*treeImageSinkV1).yield(")) && (bytes.Contains(g, []byte("[sync.Mutex.Lock]")) || bytes.Contains(g, []byte("lockSlow("))) {
+				return true
+			}
+		}
+		select {
+		case <-timer.C:
+			return false
+		default:
+			runtime.Gosched()
+		}
 	}
 }
