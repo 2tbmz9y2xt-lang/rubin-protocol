@@ -1019,6 +1019,8 @@ func erNativeUndoSeeks(t *testing.T) {
 		manifest := append(bytes.Clone(undo[0].Key), 0)
 		entry := append(bytes.Clone(undo[1].Key), 0)
 		malformed := append(bytes.Clone(prefix.Prefix), 0x6a)
+		outside := bytes.Clone(prefix.Prefix)
+		outside[31]++
 		badManifest := bytes.Clone(manifest)
 		badManifest[32] = 1
 		badEntry := bytes.Clone(entry)
@@ -1034,14 +1036,18 @@ func erNativeUndoSeeks(t *testing.T) {
 			{"entry successor with wrong tag", badEntry, 1, 'a'},
 			{"nonzero successor suffix", append(bytes.Clone(undo[0].Key), 1), 1, 'a'},
 			{"short successor", malformed, 1, 'a'},
+			{"outside prefix positive", outside, 4, 'a'},
+			{"canonical manifest positive", undo[0].Key, 4, 'a'},
 			{"malformed reached key", malformed, 4, owner.positive},
+			{"reached undo entry", undo[1].Key, 4, owner.positive},
 			{"exhausted after manifest", manifest, 4, owner.positive},
+			{"exhausted after entry", entry, 4, owner.positive},
 		} {
 			t.Run(fmt.Sprintf("%d/%s", owner.source, tc.name), func(t *testing.T) {
 				f := erNative(owner.source, 8, owner.role, 2, tc.obs)
 				f.Key = tc.key
 				var r entryRetainedReducerV1
-				erNativeWant(t, &r, &f, f.SourceError, tc.class, f.SourceError)
+				erNativeWant(t, &r, &f, fmt.Errorf("visit: %w", syscall.EIO), tc.class, f.SourceError)
 			})
 		}
 	}

@@ -799,11 +799,11 @@ func entryRetainedFailureSeekV1(f *mdbx.EntryInventoryFailureV1) bool {
 
 // entryRetainedFailureUndoSeekV1 admits actual undo seeks and positive count or shape failures.
 func entryRetainedFailureUndoSeekV1(f *mdbx.EntryInventoryFailureV1, inPrefix bool) bool {
-	if f.Observation == 4 {
-		return inPrefix || entryRetainedEndSeekV1(f.Key, f.Prefix)
-	}
 	if !inPrefix {
 		return false
+	}
+	if f.Observation == 4 {
+		return len(f.Key) != 33 || f.Key[32] != 0
 	}
 	if len(f.Key) == len(f.Prefix) {
 		return true
