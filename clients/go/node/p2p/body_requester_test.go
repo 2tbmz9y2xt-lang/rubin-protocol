@@ -635,7 +635,7 @@ func TestBodyRequesterAdmissionRefusals(t *testing.T) {
 			res := testing.Benchmark(func(b *testing.B) {
 				b.ReportAllocs()
 				for b.Loop() {
-					if err := r.RequestBlock(ctx, f.ids[0], tgt); err != errBodyLimit {
+					if err := r.RequestBlock(ctx, f.ids[0], tgt); !errors.Is(err, errBodyLimit) {
 						b.Fatalf("active-owner refusal: got %v", err)
 					}
 				}
@@ -700,7 +700,7 @@ func BenchmarkBodyRequesterExpiredRefusal(b *testing.B) {
 				elapsed.Add(int64(seedLifetime + time.Nanosecond))
 				wire.Reset()
 				b.StartTimer()
-				if err := r.RequestBlock(ctx, "full", target); err != errBodyLimit {
+				if err := r.RequestBlock(ctx, "full", target); !errors.Is(err, errBodyLimit) {
 					b.Fatalf("expired-owner refusal: got %v", err)
 				}
 			}
@@ -1794,7 +1794,7 @@ func TestBodyRequesterErrorPrecedence(t *testing.T) {
 			f, bg := newBodyTestFixture(t, 0), context.Background()
 			f.peers[0].conn = &bodyTrackedConn{Conn: f.conns[0]}
 			cfg := f.config(bodyTestLimits(), 0)
-			if want == errBodyPolicy {
+			if errors.Is(want, errBodyPolicy) {
 				f.clock.set(maxWall.Add(-time.Hour))
 				cfg.Limits.RoundLifetime = rd
 			} else {
@@ -1802,7 +1802,8 @@ func TestBodyRequesterErrorPrecedence(t *testing.T) {
 				cfg.PrevEnd = &end
 			}
 			round, err := f.s.BeginBodyRound(bg, cfg)
-			require(t, round == nil && err == want, "live source: round=%v err=%v, want %v", round, err, want)
+			require(t, round == nil, "live source returned round on refusal: %v", round)
+			requireEqual(t, err, want, "live source refusal")
 			reads := f.clock.readCount()
 			var closeErr error
 			f.clock.onNextRead(func(now time.Time) time.Time {
@@ -1841,10 +1842,10 @@ func TestBodyRequesterErrorPrecedence(t *testing.T) {
 					must(t, f.reqOp(round, bg, 0, tc.discovery, 0, bodyTarget(1, false, 0)), "seed attempt")
 					now = now.Add(10*time.Second + time.Nanosecond)
 				}
-				switch tc.want {
-				case errBodyRoundDeadline:
+				switch {
+				case errors.Is(tc.want, errBodyRoundDeadline):
 					f.clock.set(now.Add(time.Hour))
-				case errBodyPolicy:
+				case errors.Is(tc.want, errBodyPolicy):
 					domainMismatch := time.Now()
 					f.s.cfg.Now = func() time.Time { f.clock.Now(); return domainMismatch }
 				default:
