@@ -756,9 +756,6 @@ type frameWriteProgress struct {
 }
 
 func (p *peer) writeOutboundFrame(command string, payload []byte, absoluteDeadline time.Time, optional bool) error {
-	if p.writeTerminal.Load() {
-		return net.ErrClosed
-	}
 	retire := true
 	defer func() {
 		if retire {
@@ -961,6 +958,9 @@ func (p *peer) send(command string, payload []byte) error {
 	announcementHash, hasAnnouncement := compactAnnouncementHashForSentMessage(command, payload)
 	p.writeMu.Lock()
 	defer p.writeMu.Unlock()
+	if p.writeTerminal.Load() {
+		return net.ErrClosed
+	}
 	if !hasAnnouncement {
 		return p.writePostHandshakeFrame(command, payload, time.Time{})
 	}
@@ -975,6 +975,9 @@ func (p *peer) send(command string, payload []byte) error {
 func (p *peer) sendOptional(command string, payload []byte) error {
 	p.writeMu.Lock()
 	defer p.writeMu.Unlock()
+	if p.writeTerminal.Load() {
+		return net.ErrClosed
+	}
 	return p.writeOutboundFrame(command, payload, time.Time{}, true)
 }
 

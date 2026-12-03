@@ -27,6 +27,7 @@ func TestPeerWriteAfterClosedPipe(t *testing.T) {
 	must(t, remote.Close(), "close remote endpoint")
 	requireEqual(t, p.sendOptional(messageGetAddr, nil), io.ErrClosedPipe, "optional write to closed pipe")
 	requireEqual(t, p.send(messagePing, nil), net.ErrClosed, "next writer after remote close")
+	requireEqual(t, p.sendOptional(messageGetAddr, nil), net.ErrClosed, "next optional writer after remote close")
 }
 
 func TestPeerWriteBestEffortCallers(t *testing.T) {
