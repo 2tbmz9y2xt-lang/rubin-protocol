@@ -999,18 +999,20 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	// unrelated types, while every protected spelling must resolve nonvacuously.
 	logicalMDBXAssert(t, consensusPackage != nil, "startup consumer census source")
 	var dirs []string
-	err = filepath.WalkDir("..", func(path string, entry os.DirEntry, err error) error {
-		if err == nil && entry.IsDir() {
-			if entry.Name() == "testdata" {
-				return filepath.SkipDir
+	for _, root := range []string{"..", "../../../conformance"} {
+		err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+			if err == nil && entry.IsDir() {
+				if entry.Name() == "testdata" {
+					return filepath.SkipDir
+				}
+				if path != "../consensus" {
+					dirs = append(dirs, path)
+				}
 			}
-			if path != "../consensus" {
-				dirs = append(dirs, path)
-			}
-		}
-		return err
-	})
-	logicalMDBXAssert(t, err == nil, "ENTRY consumer census walk: %v", err)
+			return err
+		})
+		logicalMDBXAssert(t, err == nil, "ENTRY consumer census walk %s: %v", root, err)
+	}
 	for _, dir := range dirs {
 		scope, _, _ := strings.Cut(strings.TrimPrefix(filepath.ToSlash(dir), "../"), "/")
 		entries, readErr := os.ReadDir(dir)

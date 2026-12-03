@@ -681,6 +681,16 @@ func erBodyBound(t *testing.T, prefix []entryTestRow, row entryTestRow) {
 }
 
 func erBindings(t *testing.T) {
+	for _, i := range []int{1, 3} {
+		rows := erBase(t, 3)
+		valid := rows[i]
+		t.Run(fmt.Sprintf("binding generation for role %d", valid.Role), func(t *testing.T) {
+			other := valid
+			other.Generation = 9
+			other.Key = binary.BigEndian.AppendUint64([]byte{0x11}, other.Generation)
+			erReject(t, rows[:i], other, 'i', 3, valid)
+		})
+	}
 	for _, counters := range [][2]uint64{{10, 1}, {100, 0}, {65597, 1}} {
 		for _, i := range []int{0, 2} {
 			rows := erBase(t, 3)
@@ -776,6 +786,21 @@ func erOrder(t *testing.T) {
 	erZero(t, out)
 	erCheck(t, f, 'a', nil)
 	logicalMDBXAssert(t, f.Source == nil && raw == nil, "incomplete SIDE prefix provenance %+v / %v", f, raw)
+	otherAggregate := rows[s6]
+	otherAggregate.Generation++
+	nextCapture := erCapture(5, 2, h, 150, false)
+	for _, tc := range []struct {
+		name        string
+		before      []entryTestRow
+		event, next entryTestRow
+	}{
+		{"aggregate generation", rows[:s6], otherAggregate, rows[s6]},
+		{"capture generation", rows[:s19], erCapture(6, 2, h, 150, false)[0], nextCapture[0]},
+		{"capture body identity", rows[:s11+1], erRow(12, 5, 1, h, 150), rows[s11+1]},
+		{"capture link identity", rows[:s11+2], erRow(13, 5, 2, rows[s11].Hash, 104), rows[s11+2]},
+	} {
+		t.Run(tc.name, func(t *testing.T) { erReject(t, tc.before, tc.event, 'a', 0, tc.next) })
+	}
 	for _, tc := range []struct {
 		name   string
 		before []entryTestRow
@@ -855,14 +880,18 @@ func erUndoFailures(t *testing.T) {
 				{"transaction coordinate limit", 1, 1, 3, func(e *entryTestRow) { e.Key[36] = 3 }},
 				{"duplicate coordinate", 2, 2, 3, func(e *entryTestRow) { e.Key[40] = 0 }},
 				{"descending coordinate", 2, 2, 3, func(e *entryTestRow) { e.Key[40] = 0 }},
-				{"duplicate outpoint", 2, 2, 3, func(e *entryTestRow) { e.Key[41] = 1 }},
+				{"duplicate outpoint", 3, 3, 3, func(e *entryTestRow) { e.Key[41] = 1 }},
 				{"entry before manifest", 1, 0, 2, func(*entryTestRow) {}},
 				{"entry too short", 1, 1, 2, func(e *entryTestRow) { e.Length = 19 }},
 				{"entry too long", 1, 1, 2, func(e *entryTestRow) { e.Length = 65561 }},
 				{"entry encoding", 1, 1, 3, func(e *entryTestRow) { e.value[19] = 2 }},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					undo := erUndo(s, g, h, hash, 0, 1)
+					sizes := []int{0, 1}
+					if tc.name == "duplicate outpoint" {
+						sizes = append(sizes, 0)
+					}
+					undo := erUndo(s, g, h, hash, sizes...)
 					event := undo[tc.at]
 					if tc.name == "descending coordinate" {
 						undo[1].Key[40] = 2
@@ -874,7 +903,7 @@ func erUndoFailures(t *testing.T) {
 					if s == 22 {
 						want = 'k'
 					}
-					erReject(t, append(slices.Clone(base), undo[:tc.advance]...), event, want, tc.access)
+					erReject(t, append(slices.Clone(base), undo[:tc.advance]...), event, want, tc.access, undo[tc.at])
 				})
 			}
 			for _, tc := range []struct {
@@ -1559,31 +1588,36 @@ func erNativeRequired(t *testing.T) {
 			erNativeWant(t, &r, &f, raw, tc.class, tc.cause)
 		}
 	}
-	for _, tc := range []struct {
-		s    uint8
-		edit func(*mdbx.EntryInventoryFailureV1)
-	}{
-		{28, func(f *mdbx.EntryInventoryFailureV1) { f.ProjectedHeaderCanonical = true }},
-		{11, func(f *mdbx.EntryInventoryFailureV1) { f.Generation = 0 }},
-		{11, func(f *mdbx.EntryInventoryFailureV1) { f.Height = math.MaxUint32 + 1 }},
-		{11, func(f *mdbx.EntryInventoryFailureV1) { f.Source = 0 }},
-		{11, func(f *mdbx.EntryInventoryFailureV1) { f.Source = 29 }},
-		{11, func(f *mdbx.EntryInventoryFailureV1) { f.Access = 4 }},
-		{11, func(f *mdbx.EntryInventoryFailureV1) { f.Observation = 0 }},
-		{11, func(f *mdbx.EntryInventoryFailureV1) { f.Observation = 5 }},
-		{11, func(f *mdbx.EntryInventoryFailureV1) { f.Artifact = 7 }},
-		{11, func(f *mdbx.EntryInventoryFailureV1) { f.Role = 1 }},
-		{11, func(f *mdbx.EntryInventoryFailureV1) { f.Key = []byte{1} }},
-		{11, func(f *mdbx.EntryInventoryFailureV1) { f.Prefix = []byte{1} }},
-		{11, func(f *mdbx.EntryInventoryFailureV1) { f.SourceError = nil }},
-		{11, func(f *mdbx.EntryInventoryFailureV1) { f.SourceError = (*mdbx.EngineError)(nil) }},
-		{11, func(f *mdbx.EntryInventoryFailureV1) { f.Observation = 4 }},
+	t.Run("invalid owner flag", func(t *testing.T) {
+		f := erNative(28, 4, 1, 1, 1)
+		probe := &candidateInspectionWrapper{error: syscall.EIO}
+		f.SourceError = probe
+		var valid, invalid entryRetainedReducerV1
+		erNativeWant(t, &valid, &f, ioCause, 'c', probe)
+		logicalMDBXAssert(t, probe.calls > 0, "valid request did not inspect its cause")
+		probe.calls = 0
+		f.ProjectedHeaderCanonical = true
+		erNativeWant(t, &invalid, &f, ioCause, 'a', nil)
+		logicalMDBXAssert(t, probe.calls == 0, "invalid owner flag inspected its cause %d times", probe.calls)
+	})
+	for _, edit := range []func(*mdbx.EntryInventoryFailureV1){
+		func(f *mdbx.EntryInventoryFailureV1) { f.Generation = 0 },
+		func(f *mdbx.EntryInventoryFailureV1) { f.Height = math.MaxUint32 + 1 },
+		func(f *mdbx.EntryInventoryFailureV1) { f.Source = 0 },
+		func(f *mdbx.EntryInventoryFailureV1) { f.Source = 29 },
+		func(f *mdbx.EntryInventoryFailureV1) { f.Access = 4 },
+		func(f *mdbx.EntryInventoryFailureV1) { f.Observation = 0 },
+		func(f *mdbx.EntryInventoryFailureV1) { f.Observation = 5 },
+		func(f *mdbx.EntryInventoryFailureV1) { f.Artifact = 7 },
+		func(f *mdbx.EntryInventoryFailureV1) { f.Role = 1 },
+		func(f *mdbx.EntryInventoryFailureV1) { f.Key = []byte{1} },
+		func(f *mdbx.EntryInventoryFailureV1) { f.Prefix = []byte{1} },
+		func(f *mdbx.EntryInventoryFailureV1) { f.SourceError = nil },
+		func(f *mdbx.EntryInventoryFailureV1) { f.SourceError = (*mdbx.EngineError)(nil) },
+		func(f *mdbx.EntryInventoryFailureV1) { f.Observation = 4 },
 	} {
 		f := erNative(11, 6, 0, 1, 1)
-		if tc.s == 28 {
-			f = erNative(28, 4, 1, 1, 1)
-		}
-		tc.edit(&f)
+		edit(&f)
 		var r entryRetainedReducerV1
 		erNativeWant(t, &r, &f, syscall.EIO, 'a', nil)
 	}
