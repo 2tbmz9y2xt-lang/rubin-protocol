@@ -2977,9 +2977,11 @@ func eicProjectedPrior(t *testing.T) {
 		mode, gets uint32
 		canonical  bool
 		last       [3]uint64
-	}{{"disposable", 3, 2, 1, 2, false, [3]uint64{19, 7, 0}},
+	}{
+		{"disposable", 3, 2, 1, 2, false, [3]uint64{19, 7, 0}},
 		{"unowed-undo", 1440, 1, 30, 3, true, [3]uint64{17, 7, 3}},
-		{"unowed-body", 15120, 1, 30, 3, true, [3]uint64{17, 7, 3}}} {
+		{"unowed-body", 15120, 1, 30, 3, true, [3]uint64{17, 7, 3}},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, pair, x := eicHeaderOld(t, tc.height, tc.branch, 5, 7)
 			a := eicHeaderRun(t, f, pair, tc.mode, 3, x[:], func(row EntryInventoryRowV1) error {
