@@ -1580,8 +1580,9 @@ func TestBodyRequesterHostileLifecycle(t *testing.T) {
 		require(t, requireBodyUnwound(t, f, any("image retire panic"), leaseOf(f.s), func() error { f.s.unregisterPeer(f.peers[0]); return nil }) && f.peers[0].bodyRetired.Load() && bodyReqVal(f.s, func(r *bodyRequester) bool { return len(r.current)+len(r.sessions) == 0 }) && inst.retired && errors.Is(inst.end.resolve(), errBodyDisconnected), "body peer not retired after retireImagePeer panic")
 	})
 	t.Run("sweep vs concurrent admission unwind race", func(t *testing.T) {
-		f, discCtx, roundCtx, sweptFirst, g1Ready := newBodyTestFixture(t, 0, 0), newImageHookCtx(), newImageHookCtx(), make(chan struct{}), make(chan struct{})
-		discCtx.onStop, roundCtx.onAfterFunc = sync.OnceFunc(func() { close(sweptFirst) }), func() { close(g1Ready); <-sweptFirst; panic(imageUnwindSentinel) }
+		f, discCtx, roundCtx := newBodyTestFixture(t, 0, 0), newImageHookCtx(), newImageHookCtx()
+		g1Ready, sweptFirst, releaseSweep := newBodyGate(t)
+		discCtx.onStop, roundCtx.onAfterFunc = releaseSweep, func() { close(g1Ready); <-sweptFirst; panic(imageUnwindSentinel) }
 		rDisc, r1, r2 := f.round(t, bodyTestLimits(), 1), f.roundCtx(t, roundCtx, f.config(bodyTestLimits(), 0)), f.round(t, bodyTestLimits(), 0)
 		must(t, rDisc.RequestDiscovery(discCtx, f.ids[1], GetBlocksPayload{}), "admit discovery")
 		ch1 := goBodyUnwound(func() error { return r1.RequestBlock(context.Background(), f.ids[0], bodyTarget(1, false, 0)) })
@@ -1904,16 +1905,24 @@ func TestBodyRequesterErrorPrecedence(t *testing.T) {
 		requireEqual(t, rLate.RequestBlock(context.Background(), f3.ids[0], bodyTarget(1, false, 0)), errBodyPolicy, "AttemptLifetime overflow before RD")
 		f3.clock.set(maxWall)
 		requireEqual(t, rLate.RequestBlock(context.Background(), f3.ids[0], bodyTarget(1, false, 0)), errBodyRoundDeadline, "RD beats AttemptLifetime overflow")
-		rHold, ctxSweep := f.round(t, bodyTestLimits(10*time.Millisecond), 1), newImageHookCtx()
-		must(t, rHold.RequestBlock(ctxSweep, f.ids[1], bodyTarget(9, false, 0)), "seed sweep")
-		limSweep := bodyTestLimits()
-		limSweep.PerPeer.CurrentAssignments, limSweep.Global.CurrentAssignments = 1, 1
-		rSweepLim := f.round(t, limSweep, 0)
-		must(t, rSweepLim.RequestBlock(context.Background(), f.ids[0], bodyTarget(1, false, 0)), "fill peer 0")
-		f.clock.add(10*time.Millisecond + time.Nanosecond)
-		liveCtx, liveCancel := context.WithCancel(context.Background())
-		ctxSweep.onStop = liveCancel
-		require(t, errors.Is(rSweepLim.RequestBlock(liveCtx, f.ids[0], bodyTarget(2, false, 0)), errBodyLimit) && errors.Is(liveCtx.Err(), context.Canceled), "limit beats sweep-stop cancel")
+		t.Run("limit beats sweep-stop cancel", inImageBubble(func(t *testing.T) {
+			f, bg := newBodyTestFixture(t, 0, 0), context.Background()
+			liveCtx, liveCancel := context.WithCancel(bg)
+			defer liveCancel()
+			ctxSweep := newImageHookCtx()
+			ctxSweep.onStop = liveCancel
+			const lifetime = 10 * time.Millisecond
+			rHold := f.round(t, bodyTestLimits(lifetime), 1)
+			must(t, rHold.RequestBlock(ctxSweep, f.ids[1], bodyTarget(9, false, 0)), "seed sweep")
+			limits := bodyTestLimits()
+			limits.PerPeer.CurrentAssignments, limits.Global.CurrentAssignments = 1, 1
+			rSweepLim := f.round(t, limits, 0)
+			must(t, rSweepLim.RequestBlock(bg, f.ids[0], bodyTarget(1, false, 0)), "fill peer 0")
+			f.clock.add(lifetime + time.Nanosecond)
+			requireEqual(t, liveCtx.Err(), nil, "request context before sweep")
+			requireEqual(t, rSweepLim.RequestBlock(liveCtx, f.ids[0], bodyTarget(2, false, 0)), errBodyLimit, "admission cutoff")
+			requireEqual(t, liveCtx.Err(), context.Canceled, "request context after sweep stop")
+		}))
 		live2, doneCustom := newImageHookCtx(), make(chan struct{})
 		rCustom := &bodyCustomCtx{Context: context.Background(), done: doneCustom}
 		roundCustom := f.roundCtx(t, rCustom, f.config(bodyTestLimits(), 0))
