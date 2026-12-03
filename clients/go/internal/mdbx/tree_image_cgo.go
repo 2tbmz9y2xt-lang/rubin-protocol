@@ -9,6 +9,7 @@ import (
 	"errors"
 	"math"
 	"sync"
+	"sync/atomic"
 )
 
 const (
@@ -32,12 +33,11 @@ const (
 // target presence synthesis failure, or Replay error joined before Reader-recorded failure and latched yield refusal, omitting
 // failures equal to the Replay return error).
 //
-// Each pass runs Replay once with a fresh expiring Reader on ORIGINAL OLD and a synchronous yield closure that latches
-// its first refusal, rejects calls after Replay exits with "image yield is not active", and never retains record slices.
-// A clean pre-section abort returns the primary, or consumes the Store with it if a Reader or native read failed; a
-// THREAD_MISMATCH abort error with primary as Cause poisons the Store; another failed abort joins primary before the abort
-// error and consumes the Store.
-// A panic or runtime.Goexit resumes after cleanup and Store projection, preserving recorded failures.
+// Each pass runs Replay once with a fresh expiring Reader on ORIGINAL OLD and a synchronous yield closure that latches its first refusal,
+// publishes yield and Reader admission closure on Replay exit (return, panic, or runtime.Goexit) before waiting for any in-flight yield or
+// retiring the Reader, rejects post-closure yield/Reader calls as inactive without altering the publication outcome, and never retains slices.
+// A clean pre-section abort returns primary (or consumes the Store if a Reader or native read failed); THREAD_MISMATCH poisons the Store;
+// other abort failures join primary before the abort error and consume the Store. Panic/Goexit resumes after cleanup and projection.
 type TreeImagePublicationV1 struct {
 	// Tag is admitted from 1 through 4 (Tag 1 first install/retry and Tag 2 chunk execute; Tag 3 and Tag 4 refuse before Replay).
 	Tag uint8
@@ -581,7 +581,13 @@ func runImageReplayPassV1(dbID [32]byte, publication *TreeImagePublicationV1, ne
 // runImageStreamPassV1 runs one Replay pass with fresh expiring Reader and stream sink guards.
 func runImageStreamPassV1(stream treeImageStreamV1, publication *TreeImagePublicationV1, newReader func() *Reader, onAdmit func(*sync.Mutex, TreeImageRecordV1) (bool, error), onGoexit func(error, bool)) (treeUnwindV1, error, bool) {
 	reader := newReader()
-	sink := &treeImageSinkV1{active: true, oldMu: &reader.getMu, stream: stream, onAdmit: onAdmit}
+	sink := &treeImageSinkV1{oldMu: &reader.getMu, stream: stream, onAdmit: onAdmit}
+	sink.active.Store(true)
+	return runImageSinkPassV1(reader, sink, publication, onGoexit)
+}
+
+// runImageSinkPassV1 runs one Replay pass over reader and sink, closing yield admission before waiting for in-flight yields or retiring reader.
+func runImageSinkPassV1(reader *Reader, sink *treeImageSinkV1, publication *TreeImagePublicationV1, onGoexit func(error, bool)) (treeUnwindV1, error, bool) {
 	returned := false
 	defer func() {
 		if !returned {
@@ -589,7 +595,10 @@ func runImageStreamPassV1(stream treeImageStreamV1, publication *TreeImagePublic
 			onGoexit(primary, infra)
 		}
 	}()
-	unwind, providerErr := treeCallV1(func() error { defer func() { _, _ = sink.expire() }(); return publication.Replay(reader, sink.yield) })
+	unwind, providerErr := treeCallV1(func() error {
+		defer func() { sink.active.Store(false); reader.active.Store(false); _, _ = sink.expire() }()
+		return publication.Replay(reader, sink.yield)
+	})
 	returned = true
 	primary, infra := finishImagePassV1(reader, sink, providerErr)
 	if unwind.kind != 0 || primary != nil {
@@ -601,8 +610,10 @@ func runImageStreamPassV1(stream treeImageStreamV1, publication *TreeImagePublic
 	return treeUnwindV1{}, nil, false
 }
 
-// finishImagePassV1 closes yield admission before expiring Reader, composes primary, and reports infrastructure error.
+// finishImagePassV1 closes yield and Reader admission before waiting on in-flight yields or expiring Reader.
 func finishImagePassV1(reader *Reader, sink *treeImageSinkV1, providerErr error) (error, bool) {
+	sink.active.Store(false)
+	reader.active.Store(false)
 	refusal, sinkInfra := sink.expire()
 	reader.expire().retire()
 	failure := readerFailureV1(reader)
@@ -618,8 +629,8 @@ func readerFailureV1(r *Reader) error {
 
 // treeImageSinkV1 owns synchronized record admission and first-refusal latching for one Replay call.
 type treeImageSinkV1 struct {
+	active  atomic.Bool
 	mu      sync.Mutex
-	active  bool
 	oldMu   *sync.Mutex
 	stream  treeImageStreamV1
 	refusal error
@@ -629,9 +640,12 @@ type treeImageSinkV1 struct {
 
 // yield validates one synchronous record view, latching and returning the first refusal.
 func (s *treeImageSinkV1) yield(rec TreeImageRecordV1) error {
+	if !s.active.Load() {
+		return adapterError(operationUpdate, EngineInvalidInput, codeEINVAL, "image yield is not active", nil)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.active {
+	if !s.active.Load() {
 		return adapterError(operationUpdate, EngineInvalidInput, codeEINVAL, "image yield is not active", nil)
 	}
 	if s.refusal != nil {
@@ -653,26 +667,23 @@ func (s *treeImageSinkV1) yield(rec TreeImageRecordV1) error {
 }
 
 // releaseCallbacksLocked drops captured pass callbacks and mutex pointers under s.mu.
-func (s *treeImageSinkV1) releaseCallbacksLocked() {
-	s.onAdmit = nil
-	s.oldMu = nil
-}
+func (s *treeImageSinkV1) releaseCallbacksLocked() { s.onAdmit, s.oldMu = nil, nil }
 
-// expire deactivates yield calls and returns the latched first refusal and infrastructure flag.
+// expire publishes closure before waiting for any in-flight yield and returns the latched refusal and infra flag.
 func (s *treeImageSinkV1) expire() (error, bool) {
+	s.active.Store(false)
 	s.mu.Lock()
-	s.active = false
 	s.releaseCallbacksLocked()
 	refusal, infra := s.refusal, s.infra
 	s.mu.Unlock()
 	return refusal, infra
 }
 
-// finish verifies six-record first-install completeness after a clean Replay return.
+// finish closes admission if still open and checks stream completeness after a clean Replay return.
 func (s *treeImageSinkV1) finish() error {
+	s.active.Store(false)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.active = false
 	s.releaseCallbacksLocked()
 	return s.stream.finish()
 }

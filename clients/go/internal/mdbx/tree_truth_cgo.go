@@ -1109,8 +1109,7 @@ func imageOldAuthorityRawV1(old *C.MDBX_txn, dbis [9]C.MDBX_dbi, cfg ConfigV1, i
 
 // writeLiteralV1 writes one absent-prior literal row and fuses final equality on write_txn.
 func (t *treeSectionV1) writeLiteralV1(dbi DBI, key, literal []byte) error {
-	target := treeTargetV1{dbi: dbi, key: key, after: treeImageV1{present: true, value: literal}}
-	return t.writeTargetV1(target, false)
+	return t.writeImageTargetV1(dbi, key, literal, false, true)
 }
 
 // writeImageTargetV1 writes one insert, replace, or delete target row and fuses final equality on write_txn.
