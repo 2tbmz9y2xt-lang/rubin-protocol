@@ -313,6 +313,7 @@ func tiExclusionCase(t *testing.T, badNext, presentOld, badOld bool, oldGets uin
 			return p, nil
 		})
 	})
+	out.wantCharged = presentOld && !badNext
 	got := tiReturned(t, out)
 	switch {
 	case badOld:
@@ -497,7 +498,7 @@ func tiForeignIdentityHold(t *testing.T, hold uint64) {
 	replays := 0
 	publication := tiPublication(t, &replays)
 	p := &tiPlanner{replays: &replays, want02: encoded, want02Present: true, outcome: func(*Reader) (TreeImagePublicationV1, error) { return publication, nil }}
-	check := func(out tiOutcome) { tiInvalidBatch(t, tiDisposition(t, s, 0, false, tiReturned(t, out), true)) }
+	check := func(out tiOutcome) { tiInvalidBatch(t, tiDisposition(t, s, 0, false, tiReturnedCharged(t, out), true)) }
 	var out tiOutcome
 	tiReleaseRetained(t, s)
 	native := tiNative(t, s, o, 0, 0, nil, 1, func() { out = tiCall(s, o, LaneOperation, hold, p.imagePlan) })
