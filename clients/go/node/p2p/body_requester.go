@@ -108,6 +108,8 @@ func (used *bodyUnitVector) fits(delta, limit bodyUnitVector) bool {
 }
 
 type bodySession struct {
+	loss              bodyCutoff
+	lossOrder         uint64
 	transport         *peer
 	prunedBelowHeight uint64
 }
@@ -128,6 +130,7 @@ type bodyRequester struct {
 	watchers        sync.WaitGroup
 	nextRoundID     uint64
 	cutoffRetries   uint64
+	lastLoss        uint64
 	sessions        map[*bodySession]struct{}
 	current         map[[32]byte]*bodyAttempt
 	activeDiscovery map[*bodySession]*bodyAttempt
@@ -449,7 +452,7 @@ func (r *BodyRound) checkAdmitLocked(ctx context.Context, ctxDone, roundDone <-c
 		return nil, bodyCutoff{}, bodyEndReason{err: err}
 	}
 	for {
-		cutoff := r.sampleCutoff()
+		cutoff := r.service.sampleBodyCutoff()
 		if !cutoff.open {
 			return nil, bodyCutoff{}, bodyEndReason{err: errServiceClosed}
 		}
@@ -457,7 +460,7 @@ func (r *BodyRound) checkAdmitLocked(ctx context.Context, ctxDone, roundDone <-c
 		if reason := r.admissionRefusalLocked(ctx, ctxDone, ended, session, cutoff); reason.active() {
 			return nil, bodyCutoff{}, reason
 		}
-		if r.service.bodyRequester.retireEndedLocked(cutoff) {
+		if r.service.retireEndedBodyLocked(cutoff) {
 			return session, cutoff, r.admissionRefusalLocked(ctx, ctxDone, bodyChanClosed(roundDone), session, cutoff)
 		}
 	}
@@ -493,7 +496,7 @@ func (r *BodyRound) expiredAdmissionLocked(cutoff bodyCutoff) error {
 	if r.end.roundID == 0 {
 		return errBodyPolicy
 	}
-	r.service.bodyRequester.retireEndedLocked(cutoff)
+	r.service.retireEndedBodyLocked(cutoff)
 	return errBodyRoundDeadline
 }
 
@@ -518,11 +521,12 @@ func (r *BodyRound) admitLocked(ctx context.Context, ctxDone, roundDone <-chan s
 	return inst, session.transport, bodyEndReason{}
 }
 
-func (req *bodyRequester) retireEndedLocked(cutoff bodyCutoff) bool {
+func (s *Service) retireEndedBodyLocked(cutoff bodyCutoff) bool {
+	req := s.bodyRequester
 	retries := req.cutoffRetries
 	now := cutoff.at
 	for session := range req.sessions {
-		req.retireClosedTransportLocked(session, &cutoff)
+		s.retireClosedTransportLocked(session, &cutoff)
 	}
 	req.retireMatchingLocked(func(inst *bodyAttempt) (bodyEndReason, bool) {
 		end := inst.endedAtLocked(now)
