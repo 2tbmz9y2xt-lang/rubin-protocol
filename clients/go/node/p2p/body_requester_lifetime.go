@@ -368,32 +368,33 @@ func (r *BodyRound) expiredAt(cutoff bodyCutoff) bool {
 	return bodyClockUsable(cutoff.at, r.roundDeadline) && cutoff.at.After(r.roundDeadline)
 }
 
-func (r *BodyRound) captureEndLocked(cutoff bodyCutoff) bool {
+func (r *BodyRound) captureEndLocked(cutoff bodyCutoff) (bodyCutoff, bool) {
 	if r.end.roundID != 0 {
-		return false
+		return cutoff, false
 	}
 	req := r.service.bodyRequester
 	for cutoff.open {
 		if !bodyClockUsable(cutoff.at, r.admissionTime) {
 			r.closed = true
-			return true
+			return cutoff, true
 		}
 		if !cutoff.overlap {
 			req.nextRoundID++
 			r.end = BodyRoundEnd{endTime: cutoff.at, retryBackoff: r.limits.RetryBackoff, roundID: req.nextRoundID, peerSeq: cutoff.peerSeq}
-			return true
+			return cutoff, true
 		}
 		if cutoff.resampled != nil {
 			*cutoff.resampled = true
 		}
 		cutoff = r.sampleCutoff()
 	}
-	return false
+	return cutoff, false
 }
 
-func (r *BodyRound) recordEndLocked(cutoff bodyCutoff) {
-	if !r.captureEndLocked(cutoff) {
-		return
+func (r *BodyRound) recordEndLocked(cutoff bodyCutoff) bodyCutoff {
+	cutoff, first := r.captureEndLocked(cutoff)
+	if !first {
+		return cutoff
 	}
 	req := r.service.bodyRequester
 	req.retireMatchingLocked(func(inst *bodyAttempt) (bodyEndReason, bool) {
@@ -402,6 +403,7 @@ func (r *BodyRound) recordEndLocked(cutoff bodyCutoff) {
 		}
 		return inst.endAtOr(r.end.endTime, errBodyRoundClosed), true
 	}, req.retireAttemptLocked)
+	return cutoff
 }
 
 func (s *Service) retireBodyPeer(p *peer) {

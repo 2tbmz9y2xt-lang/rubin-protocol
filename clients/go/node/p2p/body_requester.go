@@ -1,6 +1,7 @@
 package p2p
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"math"
@@ -145,10 +146,7 @@ func (e bodyEndReason) active() bool { return e.err != nil || e.ctx != nil }
 
 func (e bodyEndReason) resolve() error {
 	if e.ctx != nil {
-		if err := e.ctx.Err(); err != nil {
-			return err
-		}
-		return context.Canceled
+		return cmp.Or(e.ctx.Err(), context.Canceled)
 	}
 	return e.err
 }
@@ -460,19 +458,18 @@ func (r *BodyRound) checkAdmitLocked(ctx context.Context, ctxDone, roundDone <-c
 		if reason := r.admissionRefusalLocked(ctx, ctxDone, ended, session, cutoff); reason.active() {
 			return nil, bodyCutoff{}, reason
 		}
-		var resampled bool
 		if cutoff.overlap {
-			cutoff.resampled = &resampled
+			cutoff.resampled = new(bool)
 		}
 		r.service.bodyRequester.retireEndedLocked(cutoff)
-		if !resampled {
+		if cutoff.resampled == nil || !*cutoff.resampled {
 			return session, cutoff, bodyEndReason{}
 		}
 	}
 }
 
 func (r *BodyRound) admissionRefusalLocked(ctx context.Context, ctxDone <-chan struct{}, ended bool, session *bodySession, cutoff bodyCutoff) bodyEndReason {
-	if ended && r.terminalAdmissionLocked(cutoff) == errServiceClosed {
+	if ended && !r.recordEndLocked(cutoff).open {
 		return bodyEndReason{err: errServiceClosed}
 	}
 	if bodyChanClosed(ctxDone) {
@@ -488,20 +485,21 @@ func (r *BodyRound) admissionRefusalLocked(ctx context.Context, ctxDone <-chan s
 		return bodyEndReason{err: errBodyPolicy}
 	}
 	if cutoff.at.After(r.roundDeadline) {
-		return bodyEndReason{err: r.terminalAdmissionLocked(cutoff)}
+		return bodyEndReason{err: r.expiredAdmissionLocked(cutoff)}
 	}
 	return bodyEndReason{}
 }
 
-func (r *BodyRound) terminalAdmissionLocked(cutoff bodyCutoff) error {
-	r.recordEndLocked(cutoff)
-	if r.end.roundID != 0 {
-		return errBodyRoundDeadline
+func (r *BodyRound) expiredAdmissionLocked(cutoff bodyCutoff) error {
+	cutoff = r.recordEndLocked(cutoff)
+	if !cutoff.open {
+		return errServiceClosed
 	}
-	if r.closed {
+	if r.end.roundID == 0 {
 		return errBodyPolicy
 	}
-	return errServiceClosed
+	r.service.bodyRequester.retireEndedLocked(cutoff)
+	return errBodyRoundDeadline
 }
 
 func (r *BodyRound) admitLocked(ctx context.Context, ctxDone, roundDone <-chan struct{}, sourceID string, spec bodyRequestSpec) (*bodyAttempt, *peer, bodyEndReason) {
