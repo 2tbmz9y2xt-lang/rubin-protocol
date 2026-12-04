@@ -345,12 +345,19 @@ func erMetrics(t *testing.T) {
 		binary.BigEndian.PutUint32(rows[erIndex(rows, 22)+1].Key[73:], 1024)
 		erWant(t, rows, LimitsV1{}, 1148, 56)
 	})
-	t.Run("obsolete spend at projected height", func(t *testing.T) {
-		rows := erObsolete(t, "projected")
-		value := rows[erIndex(rows, 22)+1].value
-		value[len(value)-1] = 1
-		erWant(t, rows, LimitsV1{}, 1148, 56)
-	})
+	for _, tc := range []struct {
+		name     string
+		covenant uint16
+		coinbase byte
+	}{{"projected height", COV_TYPE_P2PK, 1}, {"anchor", COV_TYPE_ANCHOR, 0}, {"DA commitment", COV_TYPE_DA_COMMIT, 0}} {
+		t.Run("obsolete spend/"+tc.name, func(t *testing.T) {
+			rows := erObsolete(t, "projected")
+			value := rows[erIndex(rows, 22)+1].value
+			binary.LittleEndian.PutUint16(value[8:], tc.covenant)
+			value[len(value)-1] = tc.coinbase
+			erWant(t, rows, LimitsV1{}, 1148, 56)
+		})
+	}
 	z := [32]byte{}
 	for _, tc := range []struct {
 		mode string
@@ -725,30 +732,41 @@ func erBodyBound(t *testing.T, prefix []entryTestRow, row entryTestRow) {
 }
 
 func erBindings(t *testing.T) {
-	t.Run("applied genesis identity", func(t *testing.T) {
-		rows := erOwed(t, false)
-		root, err := mdbx.DecodeRootBindingV1(rows[3].value)
-		logicalMDBXAssert(t, err == nil, "binding decode: %v", err)
-		root.Endpoint.BlockHash[0]++
-		value, err := root.Encode()
-		logicalMDBXAssert(t, err == nil, "binding encode: %v", err)
-		erReject(t, rows[:3], rows[3].with(value), 'i', 3, rows[3])
-	})
+	for _, i := range []int{1, 3} {
+		t.Run(fmt.Sprintf("applied genesis identity/%d", i+1), func(t *testing.T) {
+			rows := erRoles(t, 1, 2, 0)
+			if i == 3 {
+				rows = erOwed(t, false)
+			}
+			root, err := mdbx.DecodeRootBindingV1(rows[i].value)
+			logicalMDBXAssert(t, err == nil, "binding decode: %v", err)
+			root.Endpoint.BlockHash[0]++
+			value, err := root.Encode()
+			logicalMDBXAssert(t, err == nil, "binding encode: %v", err)
+			erReject(t, rows[:i], rows[i].with(value), 'i', 3, rows[i])
+		})
+	}
 	for _, tc := range []struct {
+		index int
 		depth uint16
 		count uint64
 		fits  bool
-	}{{287, 2, true}, {287, 3, false}, {286, 4, true}, {286, 5, false}, {224, 3, true}} {
-		t.Run(fmt.Sprintf("branch depth %d count %d", tc.depth, tc.count), func(t *testing.T) {
+	}{{1, 287, 2, true}, {1, 287, 3, false}, {1, 286, 4, true}, {1, 286, 5, false}, {1, 224, 3, true}, {3, 287, 2, true}, {3, 287, 3, false}} {
+		t.Run(fmt.Sprintf("branch depth %d count %d/%d", tc.depth, tc.count, tc.index+1), func(t *testing.T) {
 			rows := erBase(t, 3)
-			rows[0] = rows[0].with(mdbx.LogicalCounterValue(280, tc.count))
-			rows[1] = rows[1].with(erRoot(t, 1, true, func(b *mdbx.RootBindingV1) {
+			charge, undoOld := uint64(947), uint64(56)
+			if tc.index == 3 {
+				rows, charge, undoOld = erOwed(t, false), 4477796, 0
+			}
+			i := tc.index
+			rows[i-1] = rows[i-1].with(mdbx.LogicalCounterValue(280, tc.count))
+			rows[i] = rows[i].with(erRoot(t, rows[i].IndexCount-1, true, func(b *mdbx.RootBindingV1) {
 				b.Top = mdbx.TreeTopV1{Kind: mdbx.TreeTopBranchV1, Node: &mdbx.TreeNodeIDV1{Kind: mdbx.TreeNodeBranchV1, Depth: tc.depth}}
 			}))
 			if tc.fits {
-				erWant(t, rows, LimitsV1{}, 947, 56)
+				erWant(t, rows, LimitsV1{}, charge, undoOld)
 			} else {
-				erReject(t, rows[:1], rows[1], 'i', 3)
+				erReject(t, rows[:i], rows[i], 'i', 3)
 			}
 		})
 	}
