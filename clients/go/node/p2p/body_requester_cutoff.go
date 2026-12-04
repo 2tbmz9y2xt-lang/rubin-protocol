@@ -161,17 +161,17 @@ type bodyCutoff struct {
 
 // exhaustedCutoff returns the last observed source loss when every captured session has detached.
 func (r *BodyRound) exhaustedCutoff() bodyCutoff {
-	var last *bodySession
+	order, best := uint64(0), bodyCutoff{}
 	for _, source := range r.sources {
 		if source.lossOrder == 0 {
 			return bodyCutoff{}
 		}
-		if last == nil || source.lossOrder > last.lossOrder {
-			last = source
+		if source.lossOrder > order {
+			order, best = source.lossOrder, source.loss
 		}
 	}
-	if last != nil && last.loss.open && bodyClockUsable(last.loss.at, r.admissionTime) && !last.loss.at.Before(r.endFloor) {
-		return last.loss
+	if best.open && bodyClockUsable(best.at, r.admissionTime) && !best.at.Before(r.endFloor) {
+		return best
 	}
 	return bodyCutoff{}
 }
