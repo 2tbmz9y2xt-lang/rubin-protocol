@@ -611,7 +611,7 @@ func TestBodyRequesterBackoff(t *testing.T) {
 		require(t, !bodyReqVal(f.s, func(*bodyRequester) bool { return f.s.retireEndedBodyLocked(stale) }), "sweep retired closed transport")
 		lossEnd := rLoss.End()
 		_, qErr := reqPrev(limits.RetryBackoff-time.Nanosecond, &lossEnd, limits, false, qIdx)
-		afterIdx := f.addSession(t, "body-after-loss:19223", "192.0.2.84:9", 0)
+		afterIdx := f.addSession(t, f.ids[pIdx], "192.0.2.84:9", 0)
 		require(t, lossEnd.EndTime().Equal(tLoss) && errors.Is(qErr, errBodyBackoff) && reqPrevOK(limits.RetryBackoff-time.Nanosecond, &lossEnd, limits, afterIdx) != nil, "stale sweep cutoff bypassed backoff: end=%v err=%v", lossEnd.EndTime(), qErr)
 		f.requireFault(t, 0, 0, "", "retry backoff refusals leave ban score zero")
 	})
