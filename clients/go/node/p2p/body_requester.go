@@ -525,11 +525,9 @@ func (req *bodyRequester) retireEndedLocked(cutoff bodyCutoff) bool {
 		req.retireClosedTransportLocked(session, &cutoff)
 	}
 	req.retireMatchingLocked(func(inst *bodyAttempt) (bodyEndReason, bool) {
-		if bodyChanClosed(inst.roundDone) || inst.round.expiredAt(cutoff) {
-			inst.round.captureEndLocked(cutoff, false)
-		}
 		end := inst.endedAtLocked(now)
-		return end, end.active()
+		inst.round.observeEndLocked(cutoff, inst.roundDone)
+		return end, end.active() && !inst.retired
 	}, req.retireAttemptLocked)
 	return req.cutoffRetries == retries
 }
