@@ -815,9 +815,13 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	out, err := exec.CommandContext(t.Context(), "go", "list", "-e", "-json", ".").Output()
 	logicalMDBXAssert(t, err == nil && json.Unmarshal(out, &listed) == nil, "go list: %v", err)
 	candidateBuildCensus(t, listed.GoFiles, listed.TestGoFiles, listed.IgnoredGoFiles)
-	const entrySource, entryTest = "entry_retained_reducer_mdbx_cgo.go", "entry_retained_reducer_mdbx_cgo_test.go"
-	logicalMDBXAssert(t, slices.Contains(listed.GoFiles, entrySource) && slices.Contains(listed.TestGoFiles, entryTest), "ENTRY reducer ordinary build membership")
-	for _, name := range []string{entrySource, entryTest} {
+	const entrySource, entryOrderSource, entryFailureSource, entryTest = "entry_retained_reducer_mdbx_cgo.go", "entry_retained_order_mdbx_cgo.go", "entry_retained_failure_mdbx_cgo.go", "entry_retained_reducer_mdbx_cgo_test.go"
+	entrySources := map[string]bool{entrySource: true, entryOrderSource: true, entryFailureSource: true}
+	for name := range entrySources {
+		logicalMDBXAssert(t, slices.Contains(listed.GoFiles, name), "ENTRY reducer ordinary build membership %s", name)
+	}
+	logicalMDBXAssert(t, slices.Contains(listed.TestGoFiles, entryTest), "ENTRY reducer ordinary test build membership")
+	for _, name := range []string{entrySource, entryOrderSource, entryFailureSource, entryTest} {
 		source, readErr := os.ReadFile(name)
 		logicalMDBXAssert(t, readErr == nil, "ENTRY reducer read %s: %v", name, readErr)
 		expression, parseErr := constraint.Parse(strings.SplitN(string(source), "\n", 2)[0])
@@ -893,7 +897,7 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 		for _, spec := range parsed.Imports {
 			if strings.HasSuffix(spec.Path.Value, `/internal/mdbx"`) {
 				imports++
-				if name == "retained_image_mdbx_cgo.go" || name == "retained_artifact_mdbx_cgo.go" || name == "retained_charge.go" || name == "candidate_root_mdbx_cgo.go" || name == entrySource {
+				if name == "retained_image_mdbx_cgo.go" || name == "retained_artifact_mdbx_cgo.go" || name == "retained_charge.go" || name == "candidate_root_mdbx_cgo.go" || entrySources[name] {
 					continue
 				}
 				logicalMDBXAssert(t, name == "replay_pair_mdbx_cgo.go" || name == "initial148_first_genesis_mdbx_cgo.go" || name == "initial148_complete_block_mdbx_cgo.go" || name == "retained_capacity_mdbx_cgo.go" || name == "initial148_required_state_mdbx_cgo.go" || name == "block_tree_source_mdbx_cgo.go" || name == "logical_state_mdbx_cgo.go" || name == "selected_side_damage_mdbx_cgo.go" || name == "archive_profile_mdbx_cgo.go" || name == "cleanup_generation_mdbx_cgo.go" || name == "detached_drain_mdbx_cgo.go" || name == "replay_entry_mdbx_cgo.go" || name == "replay_recovery_mdbx_cgo.go" || name == "replay_path_mdbx_cgo.go" || name == "canonical_undo_mdbx_cgo.go" || name == "startup_mdbx_cgo.go" || name == "replay_step_mdbx_cgo.go" || name == "replay_header148_mdbx_cgo.go" || name == "replay_qualifier148_mdbx_cgo.go" || name == "replay_tree_route_mdbx_cgo.go", "bridge lost dormancy: %s imports internal/mdbx", name)
@@ -901,7 +905,7 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 		}
 		files = append(files, parsed)
 	}
-	logicalMDBXAssert(t, imports == 25, "bridge lost dormancy: %d non-test internal/mdbx imports, want 25", imports)
+	logicalMDBXAssert(t, imports == 27, "bridge lost dormancy: %d non-test internal/mdbx imports, want 27", imports)
 	native := startupCensusNative(t)
 	scanner := blockTreeCensusPackageV1(t, fset)
 	info, config := &types.Info{Uses: map[*ast.Ident]types.Object{}, Defs: map[*ast.Ident]types.Object{}, Types: map[ast.Expr]types.TypeAndValue{}}, &types.Config{FakeImportC: true, DisableUnusedImportCheck: true, Error: func(error) {}, Importer: logicalMDBXStubImporter{native: native, scanner: scanner}}
@@ -909,7 +913,7 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	entryTypes := map[types.Object]bool{}
 	for _, name := range []string{"EntryRetainedRoleMetricsV1", "EntryRetainedMetricsValuesV1", "EntryRetainedMetricsV1", "EntryRetainedMetricsDamageV1", "EntryRetainedMetricsFailureV1", "newEntryRetainedReducerV1", "classifyEntryReservationFailureV1"} {
 		obj := consensusPackage.Scope().Lookup(name)
-		logicalMDBXAssert(t, obj != nil && filepath.Base(fset.Position(obj.Pos()).Filename) == entrySource, "ENTRY reducer declaration %s", name)
+		logicalMDBXAssert(t, obj != nil && entrySources[filepath.Base(fset.Position(obj.Pos()).Filename)], "ENTRY reducer declaration %s", name)
 		entryTypes[obj] = true
 	}
 	entryValues := types.NewMethodSet(consensusPackage.Scope().Lookup("EntryRetainedMetricsV1").Type()).Lookup(consensusPackage, "ValuesV1")
@@ -956,7 +960,7 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 		}
 		return nil
 	}
-	entryRetainedCensusUses(t, fset, info, entryTypes, entrySource, enclosing)
+	entryRetainedCensusUses(t, fset, info, entryTypes, entrySources, enclosing, parents)
 	for ident, object := range info.Uses {
 		if declared[object] {
 			var owner string
@@ -1040,7 +1044,7 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 			uses := &types.Info{Uses: map[*ast.Ident]types.Object{}, Defs: map[*ast.Ident]types.Object{}}
 			checker := &types.Config{FakeImportC: true, DisableUnusedImportCheck: true, Error: func(error) {}, Importer: logicalMDBXStubImporter{native: native, consensus: consensusPackage}}
 			_, _ = checker.Check(name, fset, parsed, uses)
-			entryRetainedCensusUses(t, fset, uses, entryTypes, entrySource, nil)
+			entryRetainedCensusUses(t, fset, uses, entryTypes, entrySources, nil, nil)
 			if scope != "node" && scope != "cmd" {
 				continue
 			}
@@ -1078,21 +1082,29 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	}
 }
 
-func entryRetainedCensusUses(t *testing.T, fset *token.FileSet, info *types.Info, objects map[types.Object]bool, source string, enclosing func(ast.Node) *ast.FuncDecl) {
+func entryRetainedCensusUses(t *testing.T, fset *token.FileSet, info *types.Info, objects map[types.Object]bool, sources map[string]bool, enclosing func(ast.Node) *ast.FuncDecl, parents map[ast.Node]ast.Node) {
 	t.Helper()
+	releases := 0
 	for id, obj := range info.Uses {
 		if !objects[obj] {
 			continue
 		}
 		position := fset.Position(id.Pos())
-		logicalMDBXAssert(t, position.Filename == source && enclosing != nil, "ENTRY reducer consumer at %s", position)
+		logicalMDBXAssert(t, sources[position.Filename] && enclosing != nil, "ENTRY reducer consumer at %s", position)
 		fn := enclosing(id)
 		if obj.Name() == "entryRetainedReducerV1" {
 			logicalMDBXAssert(t, fn != nil && fn.Name.Name != "init", "ENTRY reducer initialization at %s", position)
 		}
 		if _, callable := obj.(*types.Func); callable {
-			logicalMDBXAssert(t, obj.Name() == "releaseV1" && fn != nil && fn.Name.Name == "finalizeV1" && objects[info.Defs[fn.Name]], "ENTRY reducer call at %s", position)
+			sel, okSel := parents[id].(*ast.SelectorExpr)
+			call, okCall := parents[sel].(*ast.CallExpr)
+			deferStmt, okDefer := parents[call].(*ast.DeferStmt)
+			logicalMDBXAssert(t, obj.Name() == "releaseV1" && fn != nil && fn.Name.Name == "finalizeV1" && objects[info.Defs[fn.Name]] && okSel && sel.Sel == id && okCall && call.Fun == sel && okDefer && deferStmt.Call == call, "ENTRY reducer call at %s", position)
+			releases++
 		}
+	}
+	if enclosing != nil {
+		logicalMDBXAssert(t, releases == 1, "ENTRY reducer finalizeV1 deferred releaseV1 calls %d, want 1", releases)
 	}
 }
 
@@ -1121,7 +1133,7 @@ func candidateBuildCensus(t *testing.T, goFiles, tests, ignored []string) {
 		output, err := cmd.Output()
 		var listed struct{ GoFiles, IgnoredGoFiles, TestGoFiles []string }
 		logicalMDBXAssert(t, err == nil && json.Unmarshal(output, &listed) == nil && slices.Contains(listed.GoFiles, "initial148_block.go"), "no-cgo frame selection %v: %v", flags, err)
-		for _, name := range []string{source, test, fixture, "entry_retained_reducer_mdbx_cgo.go", "entry_retained_reducer_mdbx_cgo_test.go"} {
+		for _, name := range []string{source, test, fixture, "entry_retained_reducer_mdbx_cgo.go", "entry_retained_order_mdbx_cgo.go", "entry_retained_failure_mdbx_cgo.go", "entry_retained_reducer_mdbx_cgo_test.go"} {
 			logicalMDBXAssert(t, slices.Contains(listed.IgnoredGoFiles, name) && !slices.Contains(listed.TestGoFiles, name), "candidate no-cgo membership %s/%v", name, flags)
 		}
 		candidateNoFallback(t, listed.GoFiles)
