@@ -57,8 +57,7 @@ type BodyTarget struct {
 	Height      uint64
 }
 
-// BodyRoundEnd records the terminal transition time, retry backoff, round identity, and peer
-// registration watermark captured when a round ends (RUBIN_L1_P2P_AUX.md Sections 6.5 and 6.6).
+// BodyRoundEnd records end time, backoff, round ID and peer registration watermark (RUBIN_L1_P2P_AUX.md Sections 6.5 and 6.6).
 type BodyRoundEnd struct {
 	endTime      time.Time
 	retryBackoff time.Duration
@@ -167,8 +166,7 @@ type bodyAttempt struct {
 	ref                                *atomic.Pointer[bodyAttempt]
 }
 
-// BodyRound tracks bounded historical block assignments and locator discoveries across one round
-// (RUBIN_L1_P2P_AUX.md Sections 6.1 and 6.5).
+// BodyRound tracks bounded historical block assignments and locator discoveries (RUBIN_L1_P2P_AUX.md Sections 6.1 and 6.5).
 type BodyRound struct {
 	service                      *Service
 	ctx                          context.Context
@@ -458,11 +456,7 @@ func (r *BodyRound) checkAdmitLocked(ctx context.Context, ctxDone, roundDone <-c
 		if reason := r.admissionRefusalLocked(ctx, ctxDone, ended, session, cutoff); reason.active() {
 			return nil, bodyCutoff{}, reason
 		}
-		if cutoff.overlap {
-			cutoff.resampled = new(bool)
-		}
-		r.service.bodyRequester.retireEndedLocked(cutoff)
-		if cutoff.resampled == nil || !*cutoff.resampled {
+		if r.service.bodyRequester.retireEndedLocked(cutoff) {
 			return session, cutoff, bodyEndReason{}
 		}
 	}
@@ -526,7 +520,9 @@ func (r *BodyRound) admitLocked(ctx context.Context, ctxDone, roundDone <-chan s
 	return inst, session.transport, bodyEndReason{}
 }
 
-func (req *bodyRequester) retireEndedLocked(cutoff bodyCutoff) {
+func (req *bodyRequester) retireEndedLocked(cutoff bodyCutoff) bool {
+	var resampled bool
+	cutoff.resampled = &resampled
 	now := cutoff.at
 	for session := range req.sessions {
 		req.retireClosedTransportLocked(session, &cutoff)
@@ -538,6 +534,7 @@ func (req *bodyRequester) retireEndedLocked(cutoff bodyCutoff) {
 		end := inst.endedAtLocked(now)
 		return end, end.active()
 	}, req.retireAttemptLocked)
+	return !resampled
 }
 
 func (r *BodyRound) checkRequestLocked(sourceID string, spec bodyRequestSpec) (*bodySession, error) {

@@ -795,7 +795,7 @@ func TestBodyRequesterAdmissionRefusals(t *testing.T) {
 	r2 := f2.round(t, l2, 0, 1, 2)
 	require(t, r2.RequestBlock(context.Background(), f2.ids[0], bodyTarget(1, false, 0)) == nil && f2.requireRefusedBlock(t, r2, context.Background(), 0, bodyTarget(2, false, 0), errBodyLimit) && r2.RequestBlock(context.Background(), f2.ids[1], bodyTarget(2, false, 0)) == nil && f2.requireRefusedBlock(t, r2, context.Background(), 2, bodyTarget(3, false, 0), errBodyLimit), "PerPeer=1 Global=2")
 	t.Run("limit refusal with unrelated owners", func(t *testing.T) {
-		for _, n := range []int{1, 50} {
+		for _, n := range []int{0, 1, 50} {
 			for _, expired := range []bool{false, true} {
 				t.Run(fmt.Sprintf("owners=%d/expired=%t", n, expired), func(t *testing.T) {
 					bg, tgt := context.Background(), bodyTarget(3, false, 0)
@@ -812,6 +812,9 @@ func TestBodyRequesterAdmissionRefusals(t *testing.T) {
 						if expired {
 							f.clock.add(10*time.Second + time.Nanosecond)
 							before.current -= n
+						}
+						if n == 0 {
+							f.clock.onNextRead(func(at time.Time) time.Time { bodyPeerSequence.Add(1); return at })
 						}
 						refuse[i] = func() error { return r.RequestBlock(bg, f.ids[0], tgt) }
 						verify[i] = func() {
