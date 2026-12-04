@@ -127,6 +127,7 @@ type bodyRequester struct {
 	mu              sync.Mutex
 	watchers        sync.WaitGroup
 	nextRoundID     uint64
+	cutoffRetries   uint64
 	sessions        map[*bodySession]struct{}
 	current         map[[32]byte]*bodyAttempt
 	activeDiscovery map[*bodySession]*bodyAttempt
@@ -521,8 +522,7 @@ func (r *BodyRound) admitLocked(ctx context.Context, ctxDone, roundDone <-chan s
 }
 
 func (req *bodyRequester) retireEndedLocked(cutoff bodyCutoff) bool {
-	var resampled bool
-	cutoff.resampled = &resampled
+	retries := req.cutoffRetries
 	now := cutoff.at
 	for session := range req.sessions {
 		req.retireClosedTransportLocked(session, &cutoff)
@@ -534,7 +534,7 @@ func (req *bodyRequester) retireEndedLocked(cutoff bodyCutoff) bool {
 		end := inst.endedAtLocked(now)
 		return end, end.active()
 	}, req.retireAttemptLocked)
-	return !resampled
+	return req.cutoffRetries == retries
 }
 
 func (r *BodyRound) checkRequestLocked(sourceID string, spec bodyRequestSpec) (*bodySession, error) {

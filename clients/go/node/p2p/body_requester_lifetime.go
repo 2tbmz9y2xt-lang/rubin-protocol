@@ -348,7 +348,6 @@ type bodyCutoff struct {
 	at            time.Time
 	peerSeq       uint64
 	overlap, open bool
-	resampled     *bool
 }
 
 func (r *BodyRound) sampleCutoff() bodyCutoff {
@@ -383,9 +382,7 @@ func (r *BodyRound) captureEndLocked(cutoff bodyCutoff) (bodyCutoff, bool) {
 			r.end = BodyRoundEnd{endTime: cutoff.at, retryBackoff: r.limits.RetryBackoff, roundID: req.nextRoundID, peerSeq: cutoff.peerSeq}
 			return cutoff, true
 		}
-		if cutoff.resampled != nil {
-			*cutoff.resampled = true
-		}
+		req.cutoffRetries++
 		cutoff = r.sampleCutoff()
 	}
 	return cutoff, false
