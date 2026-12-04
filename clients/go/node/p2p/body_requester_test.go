@@ -1288,21 +1288,45 @@ func TestBodyRequesterConcurrency(t *testing.T) {
 
 func TestBodyRequesterLifecycle(t *testing.T) {
 	t.Run("Close while resampling the end after registration", inImageBubble(func(t *testing.T) {
-		f := newBodyTestFixture(t, 0)
-		r := f.round(t, bodyTestLimits(), 0)
-		var closed chan error
+		for _, request := range []bool{false, true} {
+			f := newBodyTestFixture(t, 0)
+			r := f.round(t, bodyTestLimits(), 0)
+			if request {
+				f.clock.add(time.Hour + time.Second)
+			}
+			var closed chan error
+			f.clock.onNextRead(func(at time.Time) time.Time {
+				f.addSession(t, "body-new:19111", "192.0.2.89:9", 0)
+				f.clock.onRead = func(next time.Time) time.Time {
+					closed = lifecycleClose(f.s)
+					waitDraining(t, f.s)
+					return next
+				}
+				return at
+			})
+			if request {
+				requireEqual(t, r.RequestDiscovery(context.Background(), f.ids[0], GetBlocksPayload{}), errServiceClosed, "request crossing service drain")
+			} else {
+				requireEqual(t, r.End(), BodyRoundEnd{}, "end crossing service drain")
+			}
+			requireReturned(t, closed, "Close after end resample")
+			requireEqual(t, r.End(), BodyRoundEnd{}, "repeat end after drain")
+		}
+	}))
+	t.Run("closed source during registration leaves terminal cutoff untouched", inImageBubble(func(t *testing.T) {
+		f, bg := newBodyTestFixture(t, 0, 0), context.Background()
+		f.peers[0].conn = &bodyTrackedConn{Conn: f.conns[0]}
+		r := f.round(t, bodyTestLimits(), 0, 1)
+		must(t, r.RequestBlock(bg, f.ids[1], bodyTarget(1, false, 0)), "admit sibling")
+		f.clock.add(time.Hour + time.Second)
 		f.clock.onNextRead(func(at time.Time) time.Time {
 			f.addSession(t, "body-new:19111", "192.0.2.89:9", 0)
-			f.clock.onRead = func(next time.Time) time.Time {
-				closed = lifecycleClose(f.s)
-				waitDraining(t, f.s)
-				return next
-			}
+			must(t, f.peers[0].conn.Close(), "close selected source")
 			return at
 		})
-		requireEqual(t, r.End(), BodyRoundEnd{}, "end crossing service drain")
-		requireReturned(t, closed, "Close after end resample")
-		requireEqual(t, r.End(), BodyRoundEnd{}, "repeat end after drain")
+		requireEqual(t, r.RequestDiscovery(bg, f.ids[0], GetBlocksPayload{}), errBodyDisconnected, "source closed during admission")
+		later := f.clock.add(time.Second)
+		requireEqual(t, r.End().EndTime(), later, "first observed round end")
 	}))
 	t.Run("DRAINING cutoff after clock sample", inImageBubble(func(t *testing.T) {
 		for _, tc := range []struct {
@@ -1991,6 +2015,9 @@ func startBodyPipe(t *testing.T, addr, hookCmd string, arm *atomic.Bool, hookErr
 		rc = newBlockRetryConn(map[bool]net.Conn{false: ec, true: bodyNoWriteDeadlineConn{ec}}[arm == nil])
 		rc.writeHook = func(b []byte) (int, error) {
 			if failed.Load() {
+				if arm == nil {
+					t.Error("attempted write after terminal announcement")
+				}
 				return 0, hookErr
 			}
 			if (arm == nil || arm.Load()) && len(b) == wireHeaderSize && string(bytes.TrimRight(b[4:16], "\x00")) == hookCmd {
@@ -2058,8 +2085,7 @@ func runBodyHandleConnExit(t *testing.T, mode string) {
 	unlockPeers()
 	requireChannelClosed(t, rig.workerDone, "worker exit")
 	for _, ch := range parked {
-		got := awaitImageResult(t, ch, "parked owner")
-		require(t, errors.Is(got, errBodyDisconnected) || errors.Is(got, wantErr), "parked owner got %v", got)
+		requireEqual(t, awaitImageResult(t, ch, "parked owner"), errBodyDisconnected, "parked owner after terminal frame")
 	}
 	require(t, bodyReqVal(rig.s, func(*bodyRequester) bool { return rig.round.global[unitBodyPendingNetworkBytes] == 0 }) && rig.cur.snapshotState().LastError == wantErr.Error(), "post-exit pending/diag")
 }

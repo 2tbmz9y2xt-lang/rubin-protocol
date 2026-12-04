@@ -9,7 +9,6 @@ import (
 
 var errBodyWriteUnwound = errors.New("p2p body write unwound")
 
-// watchAttempt observes the deadline and captured cancellation channels until retirement.
 func (req *bodyRequester) watchAttempt(ref *atomic.Pointer[bodyAttempt], timer <-chan time.Time, requestDone, roundDone, stop <-chan struct{}) {
 	held := &req.watchers
 	defer func() { held.Done() }()
@@ -146,7 +145,6 @@ func (req *bodyRequester) attemptEndLocked(inst *bodyAttempt, checkClockDomain b
 	return inst.endedAtLocked(now)
 }
 
-// sendSpec encodes the payload outside requester locks, rechecks the owner under writeMu, and sends.
 func (r *BodyRound) sendSpec(inst *bodyAttempt, transport *peer, spec bodyRequestSpec, getBlocks *GetBlocksPayload) error {
 	returned, sendErr, writeErr := false, error(nil), error(nil)
 	defer func() {
@@ -197,7 +195,6 @@ func (r *BodyRound) writeAttemptFrame(inst *bodyAttempt, transport *peer, comman
 	returned = true
 }
 
-// retireFailedBodyWrite keeps the writer's error and retires the other owners on its session.
 func (r *BodyRound) retireFailedBodyWrite(inst *bodyAttempt, p *peer, reason error) {
 	req := r.service.bodyRequester
 	req.mu.Lock()
@@ -208,7 +205,6 @@ func (r *BodyRound) retireFailedBodyWrite(inst *bodyAttempt, p *peer, reason err
 	req.retireBodyPeerLocked(p, nil)
 }
 
-// lockWrite acquires peer.writeMu while checking for retirement and unlocks before hooks or resolving a refusal.
 func (r *BodyRound) lockWrite(inst *bodyAttempt, transport *peer) (bool, error) {
 	for {
 		locked, reason := r.tryLockWriteOnce(inst, transport)
@@ -249,7 +245,6 @@ func (r *BodyRound) checkPreWriteLocked(inst *bodyAttempt, locked bool) bodyEndR
 	return reason
 }
 
-// finishSend releases the actual send's byte reservation and retires its failed owner.
 func (r *BodyRound) finishSend(inst *bodyAttempt, writeErr error) {
 	req := r.service.bodyRequester
 	req.mu.Lock()
@@ -268,7 +263,6 @@ func (req *bodyRequester) releasePendingLocked(inst *bodyAttempt) {
 	}
 }
 
-// retireAttemptLocked releases logical ownership and stops the requester's own notifications.
 func (req *bodyRequester) retireAttemptLocked(inst *bodyAttempt, end bodyEndReason) {
 	inst.retired, inst.end = true, end
 	if inst.discovery {
@@ -278,10 +272,6 @@ func (req *bodyRequester) retireAttemptLocked(inst *bodyAttempt, end bodyEndReas
 		inst.round.perPeer[inst.session][unitBodyCurrentAssignments]--
 		inst.round.global[unitBodyCurrentAssignments]--
 	}
-	inst.revokeEndNotifications()
-}
-
-func (inst *bodyAttempt) revokeEndNotifications() {
 	inst.ref.Store(nil)
 	inst.timer.Stop()
 	close(inst.stopWatch)
@@ -419,7 +409,6 @@ func (r *BodyRound) captureEndLocked(cutoff bodyCutoff) bool {
 	return true
 }
 
-// recordEndLocked detaches logical owners at the round's common cutoff.
 func (r *BodyRound) recordEndLocked(cutoff bodyCutoff) {
 	if !r.captureEndLocked(cutoff) {
 		return

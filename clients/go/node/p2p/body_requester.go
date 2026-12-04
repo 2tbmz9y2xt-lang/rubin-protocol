@@ -218,7 +218,6 @@ func (s *Service) BeginBodyRound(ctx context.Context, config BodyRoundConfig) (*
 	return s.admitBodyRound(ctx, config, sources)
 }
 
-// admitBodyRound linearizes round admission after one clock sample and one OPEN lifecycle check.
 func (s *Service) admitBodyRound(ctx context.Context, config BodyRoundConfig, sources []bodyResolvedSource) (*BodyRound, error) {
 	req := s.bodyRequester
 	if req == nil || s.cfg.Now == nil {
@@ -430,7 +429,6 @@ func bodyChanClosed(ch <-chan struct{}) bool {
 	}
 }
 
-// admit observes caller channels before entering the atomic admission.
 func (r *BodyRound) admit(ctx context.Context, sourceID string, spec bodyRequestSpec) (*bodyAttempt, *peer, error) {
 	ctxDone, roundDone := ctx.Done(), r.ctx.Done()
 	inst, transport, reason := r.admitLocked(ctx, ctxDone, roundDone, sourceID, spec)
@@ -440,7 +438,6 @@ func (r *BodyRound) admit(ctx context.Context, sourceID string, spec bodyRequest
 	return inst, transport, reason.resolve()
 }
 
-// registerBodyWatcher reserves completion before an admitted caller detaches its watcher.
 func (s *Service) registerBodyWatcher() bool {
 	s.lifecycleMu.Lock()
 	defer s.lifecycleMu.Unlock()
@@ -456,29 +453,21 @@ func (r *BodyRound) checkAdmitLocked(ctx context.Context, ctxDone, roundDone <-c
 	if err != nil {
 		return nil, bodyCutoff{}, bodyEndReason{err: err}
 	}
-	cutoff, swept, open := r.prepareAdmissionCutoffLocked(ctxDone, roundDone)
-	if !open {
-		return nil, bodyCutoff{}, bodyEndReason{err: errServiceClosed}
+	for {
+		cutoff := r.sampleCutoff()
+		if reason := r.admissionRefusalLocked(ctx, ctxDone, roundDone, session, cutoff); reason.active() {
+			return nil, bodyCutoff{}, reason
+		}
+		if r.sweepForAdmissionLocked(cutoff) {
+			return session, cutoff, bodyEndReason{}
+		}
 	}
-	if reason := r.admissionContextEndLocked(ctx, ctxDone, roundDone, cutoff); reason.active() {
-		return nil, bodyCutoff{}, reason
-	}
-	if !session.liveLocked() {
-		return nil, bodyCutoff{}, bodyEndReason{err: errBodyDisconnected}
-	}
-	if !bodyClockUsable(cutoff.at, r.admissionTime) {
-		return nil, bodyCutoff{}, bodyEndReason{err: errBodyPolicy}
-	}
-	if r.expiredAt(cutoff) {
-		r.captureEndLocked(cutoff)
-	}
-	if !swept {
-		r.service.bodyRequester.retireEndedLocked(cutoff)
-	}
-	return session, cutoff, bodyEndReason{}
 }
 
-func (r *BodyRound) admissionContextEndLocked(ctx context.Context, ctxDone, roundDone <-chan struct{}, cutoff bodyCutoff) bodyEndReason {
+func (r *BodyRound) admissionRefusalLocked(ctx context.Context, ctxDone, roundDone <-chan struct{}, session *bodySession, cutoff bodyCutoff) bodyEndReason {
+	if !r.service.workAuthorized() {
+		return bodyEndReason{err: errServiceClosed}
+	}
 	ended := bodyChanClosed(roundDone)
 	if ended {
 		r.recordEndLocked(cutoff)
@@ -489,29 +478,30 @@ func (r *BodyRound) admissionContextEndLocked(ctx context.Context, ctxDone, roun
 	if ended {
 		return bodyEndReason{ctx: r.ctx}
 	}
+	if !session.liveLocked() {
+		return bodyEndReason{err: errBodyDisconnected}
+	}
+	if !bodyClockUsable(cutoff.at, r.admissionTime) {
+		return bodyEndReason{err: errBodyPolicy}
+	}
 	return bodyEndReason{}
 }
 
-// A registration overlapping the clock can require another sample for a prior
-// round's end. Finish that work before choosing the new assignment's start.
-func (r *BodyRound) prepareAdmissionCutoffLocked(ctxDone, roundDone <-chan struct{}) (bodyCutoff, bool, bool) {
-	for {
-		cutoff := r.sampleCutoff()
-		open := r.service.workAuthorized()
-		if !open || !cutoff.overlap || !bodyClockUsable(cutoff.at, r.admissionTime) {
-			return cutoff, false, open
+func (r *BodyRound) sweepForAdmissionLocked(cutoff bodyCutoff) bool {
+	if r.expiredAt(cutoff) {
+		if cutoff.overlap && r.end.roundID == 0 {
+			return false
 		}
-		if bodyChanClosed(ctxDone) || bodyChanClosed(roundDone) {
-			return cutoff, false, true
-		}
-		var resampled bool
-		cutoff.resampled = &resampled
-		r.service.bodyRequester.retireEndedLocked(cutoff)
-		if !resampled {
-			cutoff.resampled = nil
-			return cutoff, true, true
-		}
+		r.captureEndLocked(cutoff)
 	}
+	if !cutoff.overlap {
+		r.service.bodyRequester.retireEndedLocked(cutoff)
+		return true
+	}
+	var resampled bool
+	cutoff.resampled = &resampled
+	r.service.bodyRequester.retireEndedLocked(cutoff)
+	return !resampled
 }
 
 // admitLocked linearizes validation, in-place sweep, deadline/budget checks, and commit under one lock.
@@ -539,7 +529,6 @@ func (r *BodyRound) admitLocked(ctx context.Context, ctxDone, roundDone <-chan s
 	return inst, session.transport, bodyEndReason{}
 }
 
-// retireEndedLocked removes disconnected, expired and canceled owners before capacity is checked.
 func (req *bodyRequester) retireEndedLocked(cutoff bodyCutoff) {
 	now := cutoff.at
 	for session := range req.sessions {
@@ -571,7 +560,6 @@ func (r *BodyRound) checkRequestLocked(sourceID string, spec bodyRequestSpec) (*
 	return session, nil
 }
 
-// checkBodySpecLocked enforces getblocks count domain or pruned-height eligibility before sampling Now.
 func checkBodySpecLocked(session *bodySession, spec bodyRequestSpec) error {
 	if spec.discovery && spec.locatorCount > math.MaxUint16 {
 		return errBodyRequestDomain
@@ -585,7 +573,6 @@ func checkBodySpecLocked(session *bodySession, spec bodyRequestSpec) error {
 	return nil
 }
 
-// attemptDeadline enforces RD cutoff and exact D = min(now+AttemptLifetime, RD).
 func (r *BodyRound) attemptDeadline(now time.Time) (time.Time, error) {
 	if r.end.roundID != 0 || !now.Before(r.roundDeadline) {
 		return time.Time{}, errBodyRoundDeadline
@@ -600,7 +587,6 @@ func (r *BodyRound) attemptDeadline(now time.Time) (time.Time, error) {
 	return deadline, nil
 }
 
-// checkAssignableLocked checks Service-wide uniqueness, tried pairs, and per-peer/global budgets.
 func (r *BodyRound) checkAssignableLocked(session *bodySession, spec bodyRequestSpec) error {
 	req := r.service.bodyRequester
 	if spec.discovery {
@@ -636,7 +622,6 @@ func (r *BodyRound) admissionDelta(spec bodyRequestSpec) (bodyUnitVector, bodyUn
 	return perPeer, global
 }
 
-// commitLocked arms the deadline timer at admission now and commits round usage and registries.
 func (r *BodyRound) commitLocked(inst *bodyAttempt, now time.Time) {
 	ref := new(atomic.Pointer[bodyAttempt])
 	ref.Store(inst)
