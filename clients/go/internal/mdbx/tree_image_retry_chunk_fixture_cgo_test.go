@@ -284,7 +284,7 @@ func TestTreeImageRetryChunkFixturePresenceRefusalsV1(t *testing.T) {
 		obs, err := FixturePairReadObservation(s, nil, run)
 		mustEnvironment(t, err)
 		if obs.Writes != 0 {
-			t.Fatalf("refusal attempted %d native mutations, want 0", obs.Writes)
+			t.Errorf("refusal attempted %d native mutations, want 0", obs.Writes)
 		}
 	})
 }
