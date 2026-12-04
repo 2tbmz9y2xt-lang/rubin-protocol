@@ -662,6 +662,9 @@ func erDomain(t *testing.T) {
 		row.Source = s
 		erReject(t, nil, row, 'a', 0, rows[0])
 	}
+	logicalMDBXAssert(t, !entryRetainedWorkingControlV1(mdbx.EntryInventoryRowV1{Source: 1, Present: false}), "absent working control admitted")
+	logicalMDBXAssert(t, !(&entryRetainedReducerV1{}).rawOrderV1(mdbx.EntryInventoryRowV1{Source: 1}), "non-raw source admitted in rawOrderV1")
+	logicalMDBXAssert(t, (&entryRetainedReducerV1{}).roleV1(mdbx.EntryInventoryRowV1{Source: 1, Role: 1}, nil) != nil, "short counter value admitted in roleV1")
 }
 
 func erZeroRowIdentity(t *testing.T, prefix []entryTestRow, row entryTestRow) {
