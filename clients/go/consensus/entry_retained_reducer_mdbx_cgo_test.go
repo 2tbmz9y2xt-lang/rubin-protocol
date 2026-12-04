@@ -870,7 +870,8 @@ func erOrder(t *testing.T) {
 		{"canonical undo order", append(slices.Clone(rows[:s9]), erUndo(10, 1, 0, h)[0]), rows[s9]},
 		{"decreasing canonical height", append(slices.Clone(rows[:s7]), rows[s7+1]), rows[s7]},
 		{"late SIDE body", append(slices.Clone(rows[:s19]), fakeSide[0]), fakeSide[1]},
-		{"decreasing capture height", rows[:s19], erCapture(5, 0, h, 148, false)[0]},
+		{"decreasing capture height", append(slices.Clone(rows[:s19]), nextCapture...), rows[s11]},
+		{"repeated capture height", rows[:s19], rows[s11]},
 		{"repeated obsolete", rows, erRow(19, 3, 0, z, 0).absent()},
 		{"decreasing obsolete", rows, erRow(19, 2, 0, z, 0).absent()},
 		{"orphan header", rows[:s17], dependent},
@@ -995,7 +996,10 @@ func erUndoFailures(t *testing.T) {
 				{"height", 0, 0, 3, func(e *entryTestRow) { e.value[8]++ }},
 				{"zero transactions", 0, 0, 3, func(e *entryTestRow) { clear(e.value[25:29]) }},
 				{"transaction limit", 0, 0, 3, func(e *entryTestRow) { binary.BigEndian.PutUint32(e.value[25:], 1545455) }},
-				{"spent limit", 0, 0, 3, func(e *entryTestRow) { binary.BigEndian.PutUint32(e.value[29:], 414635) }},
+				{"spent limit", 0, 0, 3, func(e *entryTestRow) {
+					binary.BigEndian.PutUint32(e.value[25:], 406)
+					binary.BigEndian.PutUint32(e.value[29:], 414635)
+				}},
 				{"coinbase coordinate", 1, 1, 3, func(e *entryTestRow) { e.Key[36] = 0 }},
 				{"transaction coordinate limit", 1, 1, 3, func(e *entryTestRow) { e.Key[36] = 3 }},
 				{"duplicate coordinate", 2, 2, 3, func(e *entryTestRow) { e.Key[40] = 0 }},
@@ -1726,6 +1730,9 @@ func erNativeMatrix(t *testing.T) {
 					f.ProjectedHeaderCanonical = true
 				}
 				erNativeWant(t, &entryRetainedReducerV1{}, &f, raw, test.classes[i], f.SourceError)
+				if f.Observation != 1 {
+					erNativeWant(t, &entryRetainedReducerV1{}, &f, nil, test.classes[i], f.SourceError)
+				}
 				if f.Observation == 1 && test.classes[i] == 'c' {
 					t.Run("integrity", func(t *testing.T) {
 						f.SourceError = integrity
@@ -1738,6 +1745,14 @@ func erNativeMatrix(t *testing.T) {
 }
 
 func erNativeRequired(t *testing.T) {
+	t.Run("missing next captured link", func(t *testing.T) {
+		r := newEntryRetainedReducerV1(LimitsV1{})
+		erFeed(t, &r, erBase(t, 3))
+		side := erNative(13, 9, 0, 1, 2)
+		side.Generation, side.Height, side.Hash = 3, 2, [32]byte{3}
+		side.Key = erKey(3, 2, 16)
+		erNativeWant(t, &r, &side, nil, 'i', nil)
+	})
 	raw := fmt.Errorf("visitor: %w", syscall.EIO)
 	for _, owner := range []struct{ s, a, role, access, obs, class uint8 }{
 		{5, 8, 1, 1, 2, 'a'}, {5, 8, 1, 2, 1, 'a'}, {5, 8, 1, 3, 1, 'a'},
