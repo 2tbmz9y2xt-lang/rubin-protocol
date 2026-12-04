@@ -1297,7 +1297,7 @@ func TestBodyRequesterLifecycle(t *testing.T) {
 		go func() { ended <- r.End() }()
 		imageSpin(t, func() bool { return leaseOf(f.s) == 1 }, "End lease")
 		closed := lifecycleClose(f.s)
-		waitDraining(t, f.s)
+		<-f.conns[0].closed
 		f.s.bodyRequester.mu.Unlock()
 		requireEqual(t, <-ended, BodyRoundEnd{}, "first End during drain")
 		requireReturned(t, closed, "Close")
