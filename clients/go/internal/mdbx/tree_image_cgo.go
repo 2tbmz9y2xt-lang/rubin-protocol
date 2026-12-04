@@ -44,8 +44,17 @@ type TreeImageRecordV1 struct {
 
 // UpdateImageV1 executes one IMAGE publication on a format-3 Store using a LaneOperation account.
 // Tag 1 installs on an empty tree store or retries from a recovery-required source intent. Tag 2 extends partial IMAGE replay.
+// Argument InvalidInput precedes Concurrency. Store state then yields LocalInvariant, a retained terminal, or InvalidInput on a closed Store.
+// Format StateMismatch precedes snapshot begin and planner errors.
+// After a clean planner, the engine checks the descriptor (InvalidInput), any saved account refusal, stored authority and funding, then mode admission and Replay.
 // Tags 3 and 4 refuse before Replay with Capacity/update/-30417 if valid stored OLD 0x02 cannot be funded, or InvalidInput/update/EINVAL.
-// The result carries commit truth, write stage, and index -1. Crossing readback prefers OLD if both images match and returns UNKNOWN when verification fails.
+// Results default to OLD/Prewrite/-1. State refusal preserves retained truth. Clean commit returns NEW/CommitMayHaveCrossed/-1.
+// Definite commit refusal returns OLD/WriteStartedDefinitelyPrecommit/-1 without readback. Crossing readback prefers OLD when both images match.
+// It returns UNKNOWN if neither matches or readback fails. CommitError retains any readback failure.
+// A clean commit, or a planner or admission refusal with clean abort, leaves the Store open. Snapshot infrastructure,
+// section, commit, and cleanup failures retain a terminal error even if close is busy. Thread mismatch can poison the Store with a retained transaction.
+// The original panic or Goexit resumes after callbacks expire, snapshots are cleaned up, and the hold is released.
+// Only a clean precommit unwind with no primary failure leaves the Store open.
 // Keep Authority stable during engine reads and yield the same ordered records and bytes on every Replay.
 // RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8 and Section 6.4.1.9. RUBIN_COMPACT_BLOCKS.md Section 10.
 func (s *Store) UpdateImageV1(account *OperationAccount, planner func(*Reader) (TreeImagePublicationV1, error)) (CommitTruth, UpdateStage, int, error) {
