@@ -142,7 +142,7 @@ func (s *Service) sendDAPrefetchPlan(peersByKey map[string]*peer, plan node.DARe
 	}
 	payload, err := encodeDAPrefetchPlanPayload(plan)
 	if err == nil {
-		err = current.send(messageGetDAChunk, payload)
+		err = current.sendOptional(messageGetDAChunk, payload)
 	}
 	if err != nil {
 		current.setLastError(fmt.Sprintf("da prefetch send failed: %v", err))

@@ -105,7 +105,7 @@ func (s *Service) sendPostHandshakeAnnouncements(current *peer) error {
 		s.retireRequesterPeer(current)
 		return err
 	}
-	if err := current.send(messageGetAddr, nil); err != nil {
+	if err := current.sendOptional(messageGetAddr, nil); err != nil {
 		current.setLastError(err.Error())
 	}
 	return nil
