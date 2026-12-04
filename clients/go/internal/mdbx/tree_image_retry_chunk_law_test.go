@@ -35,9 +35,7 @@ func tircRetryNext(old TreeAuthorityV1) TreeAuthorityV1 {
 	return next
 }
 
-func tircChunkOld() TreeAuthorityV1 {
-	return tircRetryNext(tircRetryOld(5))
-}
+func tircChunkOld() TreeAuthorityV1 { return tircRetryNext(tircRetryOld(5)) }
 
 func tircCounterKey(gen uint64) []byte {
 	var k [9]byte
@@ -46,13 +44,9 @@ func tircCounterKey(gen uint64) []byte {
 	return k[:]
 }
 
-func tircUTXOKey(gen uint64, tag byte) []byte {
-	return tircSequenceKeyV1(44, gen, uint32(tag)<<24)
-}
+func tircUTXOKey(gen uint64, tag byte) []byte { return tircSequenceKeyV1(44, gen, uint32(tag)<<24) }
 
-func tircNodeKey(gen uint64, tag byte) []byte {
-	return tircSequenceKeyV1(46, gen, uint32(tag)<<24)
-}
+func tircNodeKey(gen uint64, tag byte) []byte { return tircSequenceKeyV1(46, gen, uint32(tag)<<24) }
 
 func tircSequenceKeyV1(n int, gen uint64, seq uint32) []byte {
 	key := make([]byte, n)
@@ -65,9 +59,7 @@ func tircValidUTXOVal() []byte {
 	return []byte{0x00, 0x40, 0x7a, 0x10, 0xf3, 0x5a, 0x00, 0x00, 0x00, 0x00, 0x21, 0x01, 0x84, 0x48, 0xb9, 0x1b, 0x88, 0xd1, 0xa6, 0xfb, 0xb6, 0x5e, 0x87, 0x2b, 0x72, 0xc3, 0x81, 0xb2, 0xa9, 0xf3, 0xce, 0x28, 0x6a, 0x23, 0x2f, 0x56, 0x30, 0x96, 0x67, 0xf6, 0x39, 0xdd, 0x72, 0x79, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01}
 }
 
-func tircValidNodeVal() []byte {
-	return []byte{0x5a, 31: 0}
-}
+func tircValidNodeVal() []byte { return []byte{0x5a, 31: 0} }
 
 func tircCounterRec(cur, lag uint64, before bool, val []byte) treeImageRecordLaw {
 	meta := TreeSchemaV1DBIs()[0]
@@ -205,6 +197,8 @@ func tircRecMut(r treeImageRecordLaw, fn func(*treeImageRecordLaw)) treeImageRec
 	return r
 }
 
+func tircWithKind(r treeImageRecordLaw, kind uint8) treeImageRecordLaw { r.kind = kind; return r }
+
 func TestTreeImageRetryChunkStreamLaw(t *testing.T) {
 	zero16, one16 := make([]byte, 16), []byte{0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1}
 	utxoVal, nodeVal := tircValidUTXOVal(), tircValidNodeVal()
@@ -305,7 +299,6 @@ func TestTreeImageRetryChunkStreamLaw(t *testing.T) {
 	newDel := func() treeImageRecordLaw { return tircNodeRec(5, 6, 1, true, 1, nil) }
 	badDelCode := tircRecMut(newDel(), func(r *treeImageRecordLaw) { r.rows[0].key[44], r.rows[1].key[44] = 2, 2 })
 	badDelMask := tircRecMut(newDel(), func(r *treeImageRecordLaw) { r.rows[0].key[45], r.rows[1].key[45] = 1, 1 })
-	badKind := func(kind uint8) treeImageRecordLaw { return tircRecMut(c56, func(r *treeImageRecordLaw) { r.kind = kind }) }
 	for _, tc := range []struct {
 		name        string
 		withCounter bool
@@ -316,7 +309,11 @@ func TestTreeImageRetryChunkStreamLaw(t *testing.T) {
 		{"oversized UTXO literal", false, pair(dbis[1], tircUTXOKey(5, 7), tircUTXOKey(6, 7), bigValA, bigValB, false)},
 		{"oversized node key", false, pair(dbis[8], bigKeyA, bigKeyB, nodeVal, nodeVal, false)},
 		{"oversized node literal", false, pair(dbis[8], tircNodeKey(5, 7), tircNodeKey(6, 7), bigValA, bigValB, false)},
-		{"kind 0", false, badKind(0)}, {"kind 2", false, badKind(2)}, {"kind 3", false, badKind(3)}, {"kind 4", false, badKind(4)}, {"kind 5", false, badKind(5)},
+		{"kind 0", false, tircWithKind(c56, 0)},
+		{"kind 2", false, tircWithKind(c56, 2)},
+		{"kind 3", false, tircWithKind(c56, 3)},
+		{"kind 4", false, tircWithKind(c56, 4)},
+		{"kind 5", false, tircWithKind(c56, 5)},
 		{"used row 2", false, tircRecMut(c56, func(r *treeImageRecordLaw) { r.rows[2].beforePresent = true })},
 		{"used row 3", false, tircRecMut(c56, func(r *treeImageRecordLaw) { r.rows[3].beforePresent = true })},
 		{"consulted rank", false, tircRecMut(c56, func(r *treeImageRecordLaw) { r.consulted.dbi = dbis[0] })},

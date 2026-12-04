@@ -570,7 +570,8 @@ func tircYieldClosedWhileNativeCallV1(t *testing.T, tag uint8, targetPass, targe
 	var wg sync.WaitGroup
 	var pass uint32
 	var out tiOutcome
-	var syncErr, lateGetErr, lateYieldErr error
+	var syncErr error
+	var lateObs tircClosedObs
 	_, err := FixturePairReadObservation(s, func(site uint32) {
 		if site == targetSite && armed.Swap(false) {
 			close(stalled)
@@ -602,7 +603,7 @@ func tircYieldClosedWhileNativeCallV1(t *testing.T, tag uint8, targetPass, targe
 			case <-stalled:
 				wg.Go(func() {
 					defer close(release)
-					lateGetErr, lateYieldErr, syncErr = tircObserveClosedAdmissionV1(&wg, r, yield, tag == 2)
+					lateObs, syncErr = tircObserveClosedAdmissionV1(&wg, r, yield, tag == 2)
 				})
 			case <-done:
 				close(release)
@@ -614,32 +615,34 @@ func tircYieldClosedWhileNativeCallV1(t *testing.T, tag uint8, targetPass, targe
 	})
 	mustEnvironment(t, errors.Join(err, syncErr))
 	if tag == 2 {
-		treeNativeError(t, lateGetErr, operationGet, "InvalidInput", 22, "Reader is not active", nil)
+		treeNativeError(t, lateObs.getErr, operationGet, "InvalidInput", 22, "Reader is not active", nil)
 	}
-	treeNativeError(t, lateYieldErr, operationUpdate, "InvalidInput", 22, "image yield is not active", nil)
+	treeNativeError(t, lateObs.yieldErr, operationUpdate, "InvalidInput", 22, "image yield is not active", nil)
 	tircAssertCommittedV1(t, out.r)
 }
 
-func tircObserveClosedAdmissionV1(wg *sync.WaitGroup, r *Reader, yield func(TreeImageRecordV1) error, lateGet bool) (error, error, error) {
-	if !waitReaderInactiveV1(r, time.After(500 * time.Millisecond)) {
-		return nil, nil, errors.New("Reader admission stayed active while native work was in flight")
+type tircClosedObs struct{ getErr, yieldErr error }
+
+func tircObserveClosedAdmissionV1(wg *sync.WaitGroup, r *Reader, yield func(TreeImageRecordV1) error, lateGet bool) (tircClosedObs, error) {
+	if !waitReaderInactiveV1(r, time.After(500*time.Millisecond)) {
+		return tircClosedObs{}, errors.New("Reader admission stayed active while native work was in flight")
 	}
-	var getErr error
+	var obs tircClosedObs
+	var finished bool
 	if lateGet {
-		var finished bool
-		getErr, finished = tircBoundedImageCallV1(wg, func() error {
+		obs.getErr, finished = tircBoundedImageCallV1(wg, func() error {
 			_, _, err := r.Get(TreeSchemaV1DBIs()[0], []byte{0})
 			return err
 		})
 		if !finished {
-			return nil, nil, errors.New("late Reader.Get blocked while a native write was in flight")
+			return tircClosedObs{}, errors.New("late Reader.Get blocked while a native write was in flight")
 		}
 	}
-	yieldErr, finished := tircBoundedImageCallV1(wg, func() error { return yield(TreeImageRecordV1{Kind: 0}) })
+	obs.yieldErr, finished = tircBoundedImageCallV1(wg, func() error { return yield(TreeImageRecordV1{Kind: 0}) })
 	if !finished {
-		return getErr, nil, errors.New("late yield blocked while native work was in flight")
+		return obs, errors.New("late yield blocked while native work was in flight")
 	}
-	return getErr, yieldErr, nil
+	return obs, nil
 }
 
 func tircBoundedImageCallV1(wg *sync.WaitGroup, call func() error) (error, bool) {
@@ -705,7 +708,7 @@ func tircCheckP3ReadFailure(t *testing.T, key byte, afterWrite, overlapping bool
 					}
 				}
 				counterErr := yield(counter)
-				if overlapping && !tircImageCallDoneV1(readDone, time.After(500 * time.Millisecond)) {
+				if overlapping && !tircImageCallDoneV1(readDone, time.After(500*time.Millisecond)) {
 					getTimedOut = true
 					return errors.New("concurrent Reader.Get did not finish")
 				}

@@ -75,7 +75,7 @@ func tircCheckRowsV1(r *Reader, dbi DBI, rows ...tircExpectedRow) error {
 	for _, row := range rows {
 		value, present, err := r.Get(dbi, row.key)
 		if err != nil || present != (row.value != nil) || !bytes.Equal(value, row.value) {
-			return fmt.Errorf("read rank %d key %x: matched=%v present=%v err=%v, want matched=true present=%v", dbi.Rank, row.key, bytes.Equal(value, row.value), present, err, row.value != nil)
+			return fmt.Errorf("read rank %d key %x: matched=%v present=%v err=%w, want matched=true present=%v", dbi.Rank, row.key, bytes.Equal(value, row.value), present, err, row.value != nil)
 		}
 	}
 	return nil
@@ -341,9 +341,9 @@ func TestTreeImageAuthorityFirstObservationV1(t *testing.T) {
 		replacement, overlay := filepath.Join(dir, "tree_image_cgo.go"), filepath.Join(dir, "overlay.json")
 		data, err := json.Marshal(map[string]map[string]string{"Replace": {source: replacement}})
 		mustEnvironment(t, err)
-		mustEnvironment(t, os.WriteFile(replacement, []byte(rewritten), 0600))
-		mustEnvironment(t, os.WriteFile(overlay, data, 0600))
-		cmd := exec.CommandContext(t.Context(), filepath.Join(runtime.GOROOT(), "bin", "go"), "test", "-race", "-overlay="+overlay, "-run", "^"+t.Name()+"$", "-count=1", "-v", ".")
+		mustEnvironment(t, os.WriteFile(replacement, []byte(rewritten), 0o600))
+		mustEnvironment(t, os.WriteFile(overlay, data, 0o600))
+		cmd := exec.CommandContext(t.Context(), "go", "test", "-race", "-overlay="+overlay, "-run", "^"+t.Name()+"$", "-count=1", "-v", ".")
 		cmd.Env = append(cmd.Environ(), child+"=1", "GOPROXY=off")
 		if log, err := cmd.CombinedOutput(); err != nil || !bytes.Contains(log, []byte("--- PASS: "+t.Name()+" ")) {
 			t.Fatalf("authority observation test = %v\n%s", err, log)
@@ -650,8 +650,7 @@ func TestTreeImageSinkAdmissionBoundaryV1(t *testing.T) {
 	for _, mode := range []string{"normal", "admit_err", "panic", "goexit"} {
 		t.Run(mode, func(t *testing.T) {
 			inAdmit, releaseAdmit := make(chan struct{}), make(chan struct{})
-			var releaseOnce sync.Once
-			release := func() { releaseOnce.Do(func() { close(releaseAdmit) }) }
+			release := sync.OnceFunc(func() { close(releaseAdmit) })
 			defer release()
 			reader := &Reader{tip: &canonicalTipCell{generation: 1}}
 			reader.active.Store(true)
@@ -758,7 +757,7 @@ func TestTreeImageSinkAdmissionBoundaryV1(t *testing.T) {
 				if err := yield(rec); err != nil {
 					return err
 				}
-				if !tircImageCallDoneV1(done, time.After(500 * time.Millisecond)) {
+				if !tircImageCallDoneV1(done, time.After(500*time.Millisecond)) {
 					return errors.New("Reader.Get did not finish in Replay after record work")
 				}
 				if getErr != nil || !present || !bytes.Equal(value, want) {
