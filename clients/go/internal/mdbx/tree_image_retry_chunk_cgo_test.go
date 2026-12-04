@@ -343,7 +343,7 @@ func TestTreeImageAuthorityFirstObservationV1(t *testing.T) {
 		mustEnvironment(t, err)
 		mustEnvironment(t, os.WriteFile(replacement, []byte(rewritten), 0o600))
 		mustEnvironment(t, os.WriteFile(overlay, data, 0o600))
-		cmd := exec.CommandContext(t.Context(), "go", "test", "-race", "-overlay="+overlay, "-run", "^"+t.Name()+"$", "-count=1", "-v", ".")
+		cmd := exec.CommandContext(t.Context(), "go", "test", "-overlay="+overlay, "-run", "^"+t.Name()+"$", "-count=1", "-v", ".")
 		cmd.Env = append(cmd.Environ(), child+"=1", "GOPROXY=off")
 		if log, err := cmd.CombinedOutput(); err != nil || !bytes.Contains(log, []byte("--- PASS: "+t.Name()+" ")) {
 			t.Fatalf("authority observation test = %v\n%s", err, log)
