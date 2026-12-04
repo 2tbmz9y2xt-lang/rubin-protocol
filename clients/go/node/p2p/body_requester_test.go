@@ -278,6 +278,7 @@ func (c *bodyCustomCtx) Done() <-chan struct{} {
 	}
 	return c.done
 }
+
 func (c *bodyCustomCtx) Err() error {
 	if fn := c.onErr; fn != nil {
 		c.onErr = nil
@@ -1804,7 +1805,6 @@ func TestBodyRequesterHostileLifecycle(t *testing.T) {
 		f.clock.onReadFrom("p2p.(*Service).retireImagePeer", func(time.Time) time.Time { panic("image retire panic") })
 		require(t, requireBodyUnwound(t, f, any("image retire panic"), leaseOf(f.s), func() error { f.s.unregisterPeer(f.peers[0]); return nil }) && f.peers[0].bodyRetired.Load() && bodyReqVal(f.s, func(r *bodyRequester) bool { return len(r.current)+len(r.sessions) == 0 }) && inst.retired && errors.Is(inst.end.resolve(), errBodyDisconnected), "body peer not retired after retireImagePeer panic")
 	}))
-
 }
 
 type bodyReadExitGateConn struct {

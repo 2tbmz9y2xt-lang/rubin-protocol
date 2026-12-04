@@ -460,14 +460,8 @@ func (r *BodyRound) checkAdmitLocked(ctx context.Context, ctxDone, roundDone <-c
 	if !open {
 		return nil, bodyCutoff{}, bodyEndReason{err: errServiceClosed}
 	}
-	if bodyChanClosed(roundDone) {
-		r.recordEndLocked(cutoff)
-		if !bodyChanClosed(ctxDone) {
-			return nil, bodyCutoff{}, bodyEndReason{ctx: r.ctx}
-		}
-	}
-	if bodyChanClosed(ctxDone) {
-		return nil, bodyCutoff{}, bodyEndReason{ctx: ctx}
+	if reason := r.admissionContextEndLocked(ctx, ctxDone, roundDone, cutoff); reason.active() {
+		return nil, bodyCutoff{}, reason
 	}
 	if !session.liveLocked() {
 		return nil, bodyCutoff{}, bodyEndReason{err: errBodyDisconnected}
@@ -482,6 +476,20 @@ func (r *BodyRound) checkAdmitLocked(ctx context.Context, ctxDone, roundDone <-c
 		r.service.bodyRequester.retireEndedLocked(cutoff)
 	}
 	return session, cutoff, bodyEndReason{}
+}
+
+func (r *BodyRound) admissionContextEndLocked(ctx context.Context, ctxDone, roundDone <-chan struct{}, cutoff bodyCutoff) bodyEndReason {
+	ended := bodyChanClosed(roundDone)
+	if ended {
+		r.recordEndLocked(cutoff)
+	}
+	if bodyChanClosed(ctxDone) {
+		return bodyEndReason{ctx: ctx}
+	}
+	if ended {
+		return bodyEndReason{ctx: r.ctx}
+	}
+	return bodyEndReason{}
 }
 
 // A registration overlapping the clock can require another sample for a prior

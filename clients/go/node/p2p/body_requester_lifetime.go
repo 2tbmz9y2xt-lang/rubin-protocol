@@ -14,15 +14,7 @@ func (req *bodyRequester) watchAttempt(ref *atomic.Pointer[bodyAttempt], timer <
 	held := &req.watchers
 	defer func() { held.Done() }()
 	for {
-		byTimer := false
-		select {
-		case <-stop:
-			return
-		case <-timer:
-			byTimer = true
-		case <-requestDone:
-		case <-roundDone:
-		}
+		byTimer := bodyTimerFired(timer, requestDone, roundDone, stop)
 		inst := ref.Load()
 		if inst == nil {
 			return
@@ -38,6 +30,17 @@ func (req *bodyRequester) watchAttempt(ref *atomic.Pointer[bodyAttempt], timer <
 		}
 		held = &req.watchers
 	}
+}
+
+func bodyTimerFired(timer <-chan time.Time, requestDone, roundDone, stop <-chan struct{}) bool {
+	select {
+	case <-timer:
+		return true
+	case <-requestDone:
+	case <-roundDone:
+	case <-stop:
+	}
+	return false
 }
 
 // transferBodyWatcher moves one completion between idle observation and active Service work.
@@ -63,13 +66,8 @@ func (s *Service) retireCallbackAttempt(inst *bodyAttempt, byTimer bool) {
 		req.retireAttemptLocked(inst, bodyEndReason{ctx: inst.ctx})
 		return
 	}
-	cutoff := inst.round.sampleCutoff()
-	inst.round.observeEndLocked(cutoff, inst.roundDone)
-	if inst.retired {
-		return
-	}
-	now := cutoff.at
-	if req.retireClosedTransportLocked(inst.session, &cutoff) {
+	now, retired := req.observeAttemptCutoffLocked(inst)
+	if retired {
 		return
 	}
 	if inst.expiredAt(now) {
@@ -86,6 +84,12 @@ func (s *Service) retireCallbackAttempt(inst *bodyAttempt, byTimer bool) {
 
 func (inst *bodyAttempt) expiredAt(now time.Time) bool {
 	return bodyClockUsable(now, inst.deadline) && now.After(inst.deadline)
+}
+
+func (req *bodyRequester) observeAttemptCutoffLocked(inst *bodyAttempt) (time.Time, bool) {
+	cutoff := inst.round.sampleCutoff()
+	inst.round.observeEndLocked(cutoff, inst.roundDone)
+	return cutoff.at, inst.retired || req.retireClosedTransportLocked(inst.session, &cutoff)
 }
 
 func bodyClockUsable(at, reference time.Time) bool {
@@ -129,13 +133,8 @@ func (req *bodyRequester) attemptEndLocked(inst *bodyAttempt, checkClockDomain b
 	if inst.onlyRequestDone() {
 		return bodyEndReason{ctx: inst.ctx}
 	}
-	cutoff := inst.round.sampleCutoff()
-	inst.round.observeEndLocked(cutoff, inst.roundDone)
-	if inst.retired {
-		return inst.end
-	}
-	now := cutoff.at
-	if req.retireClosedTransportLocked(inst.session, &cutoff) {
+	now, retired := req.observeAttemptCutoffLocked(inst)
+	if retired {
 		return inst.end
 	}
 	if reason := inst.closedEndLocked(); reason.active() {
