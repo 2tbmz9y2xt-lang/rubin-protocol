@@ -1086,10 +1086,44 @@ func imageOldLenV1(old *C.MDBX_txn, dbis [9]C.MDBX_dbi, key []byte) (uint64, err
 	return uint64(image.length), nil
 }
 
+// imageOldPresenceV1 reads ORIGINAL OLD presence and byte length for one DBI key without borrowing bytes.
+func imageOldPresenceV1(old *C.MDBX_txn, dbis [9]C.MDBX_dbi, dbi DBI, key []byte) (bool, uint64, error) {
+	image, err := updateNativeImage(old, dbis[dbi.Rank], key)
+	return image.present, uint64(image.length), err
+}
+
+// imageOldAuthorityRawV1 funds OLD authority bytes before borrowing them. Only an absent row returns nil without error.
+func (e *treePublicEntryV1) imageOldAuthorityRawV1() ([]byte, bool, error) {
+	s := e.store
+	image, err := updateNativeImage(e.old, s.dbis[0], []byte{2})
+	if err != nil {
+		return nil, true, err
+	}
+	if !image.present {
+		return nil, true, treeEmptyCensus(e.old, s.dbis, s.config, s.databaseID, operationUpdate)
+	}
+	length := uint64(image.length)
+	_, maxLength := treeMetaBounds(2)
+	// The Authority envelope decoder requires at least 67 bytes.
+	if !validRawValueLength(length, 67, maxLength) {
+		return nil, true, treeIntegrity(operationUpdate, errSchema)
+	}
+	err = e.hold.grow(length)
+	if err != nil {
+		return nil, false, mapImageCapacityErrV1(err)
+	}
+	view, err := treeBorrowV1(image)
+	return view.value, true, err
+}
+
 // writeLiteralV1 writes one absent-prior literal row and fuses final equality on write_txn.
 func (t *treeSectionV1) writeLiteralV1(dbi DBI, key, literal []byte) error {
-	target := treeTargetV1{dbi: dbi, key: key, after: treeImageV1{present: true, value: literal}}
-	return t.writeTargetV1(target, false)
+	return t.writeImageTargetV1(dbi, key, literal, false, true)
+}
+
+func (t *treeSectionV1) writeImageTargetV1(dbi DBI, key, literal []byte, beforePresent, afterPresent bool) error {
+	target := treeTargetV1{dbi: dbi, key: key, after: treeImageV1{present: afterPresent, value: literal}}
+	return t.writeTargetV1(target, beforePresent)
 }
 
 // matchLiteralV1 compares the section's write image against literal using pairReadLimit.
@@ -1103,6 +1137,13 @@ func (t *treeSectionV1) matchLiteralV1(dbi DBI, key, literal []byte, diagnostic 
 	return err
 }
 
+func (t *treeSectionV1) matchImageRowV1(dbi DBI, key, literal []byte, afterPresent bool, diagnostic string) error {
+	if afterPresent {
+		return t.matchLiteralV1(dbi, key, literal, diagnostic)
+	}
+	return t.matchV1(dbi, key, updateImage{}, diagnostic)
+}
+
 // treeRangeEmptyV1 reports whether txn holds no key with prefix in dbi within the read bound.
 func treeRangeEmptyV1(txn *C.MDBX_txn, dbi C.MDBX_dbi, prefix []byte, budget *treePairReadBudgetV1, limit uint64) (bool, error) {
 	key, _, ok, err := treeReadNextBoundedV1(txn, dbi, prefix, budget, limit)
@@ -1112,6 +1153,31 @@ func treeRangeEmptyV1(txn *C.MDBX_txn, dbi C.MDBX_dbi, prefix []byte, budget *tr
 	return !bytes.HasPrefix(key, prefix), nil
 }
 
+func treeKeyRangeEmptyV1(txn *C.MDBX_txn, dbi C.MDBX_dbi, prefix []byte, budget *treePairReadBudgetV1, limit uint64) (bool, error) {
+	_, found, err := treeNextKeyInPrefixV1(txn, dbi, prefix, prefix, budget, limit)
+	return !found && err == nil, err
+}
+
+// treeNextKeyInPrefixV1 borrows the next key >= seek from the transaction without using its value.
+func treeNextKeyInPrefixV1(txn *C.MDBX_txn, dbi C.MDBX_dbi, prefix, seek []byte, budget *treePairReadBudgetV1, limit uint64) ([]byte, bool, error) {
+	image, _, ok, err := treeNextImagesV1(txn, dbi, seek)
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	err = budget.coverV1(uint64(image.length), limit)
+	if err != nil {
+		return nil, false, err
+	}
+	key, _ := treeBorrowV1(image)
+	if bytes.Compare(key.value, seek) < 0 {
+		return nil, false, updateNativeInvariant("mdbx_get returned invalid result shape")
+	}
+	if !bytes.HasPrefix(key.value, prefix) {
+		return nil, false, nil
+	}
+	return key.value, true, nil
+}
+
 // rangeEmptyV1 checks prefix emptiness in the section's write txn under pairReadLimit.
 func (t *treeSectionV1) rangeEmptyV1(rank uint8, prefix []byte) (bool, error) {
 	budget := treePairReadBudgetV1{credit: t.pairReadLimit, ledger: t.ledger}
@@ -1119,10 +1185,38 @@ func (t *treeSectionV1) rangeEmptyV1(rank uint8, prefix []byte) (bool, error) {
 	return treeRangeEmptyV1(t.write, t.handles[rank], prefix, &budget, 0)
 }
 
+func (t *treeSectionV1) oldRangeEmptyV1(rank uint8, prefix []byte) (bool, error) {
+	return treeKeyRangeEmptyV1(t.old, t.handles[rank], prefix, nil, t.pairReadLimit)
+}
+
+func (t *treeSectionV1) keyRangeEmptyV1(rank uint8, prefix []byte) (bool, error) {
+	return treeKeyRangeEmptyV1(t.write, t.handles[rank], prefix, nil, t.pairReadLimit)
+}
+
+// imageMergeOpsV1 checks native results against the credit left by the resident keys and seek.
+func (t *treeSectionV1) imageMergeOpsV1(candidate *C.MDBX_txn) treeImageMergeOpsV1 {
+	next := func(txn *C.MDBX_txn) treeImageMergeNextV1 {
+		return func(rank uint8, prefix, seek []byte, limit uint64) ([]byte, bool, error) {
+			return treeNextKeyInPrefixV1(txn, t.handles[rank], prefix, seek, nil, limit)
+		}
+	}
+	return treeImageMergeOpsV1{
+		oldNextKey: next(t.old),
+		nextKey:    next(candidate),
+		oldEqual: func(dbi DBI, key []byte, limit uint64) (bool, error) {
+			return treeOldEqualBoundedV1(t.old, candidate, t.handles[dbi.Rank], key, limit)
+		},
+		limit: t.pairReadLimit,
+	}
+}
+
 type treeImageReadOpsV1 struct {
-	oldEqual   func(dbi DBI, key []byte) (bool, error)
-	newEqual   func(dbi DBI, key, literal []byte) (bool, error)
-	rangeEmpty func(rank uint8, prefix []byte) (bool, error)
+	oldEqual       func(dbi DBI, key []byte) (bool, error)
+	newEqual       func(dbi DBI, key, literal []byte) (bool, error)
+	newAbsentEqual func(dbi DBI, key []byte) (bool, error)
+	rangeEmpty     func(rank uint8, prefix []byte) (bool, error)
+	keyRangeEmpty  func(rank uint8, prefix []byte) (bool, error)
+	merge          treeImageMergeOpsV1
 }
 
 type treeImageCommitBoxV1 struct {
@@ -1147,9 +1241,16 @@ func (t *treeSectionV1) newImageReadOpsV1(read *C.MDBX_txn) treeImageReadOpsV1 {
 			runtime.KeepAlive(literal)
 			return equal, err
 		},
+		newAbsentEqual: func(dbi DBI, key []byte) (bool, error) {
+			return updateNativePairEqual(read, t.handles[dbi.Rank], key, updateImage{}, false, nil, t.pairReadLimit)
+		},
 		rangeEmpty: func(rank uint8, prefix []byte) (bool, error) {
 			return treeRangeEmptyV1(read, t.handles[rank], prefix, nil, t.pairReadLimit)
 		},
+		keyRangeEmpty: func(rank uint8, prefix []byte) (bool, error) {
+			return treeKeyRangeEmptyV1(read, t.handles[rank], prefix, nil, t.pairReadLimit)
+		},
+		merge: t.imageMergeOpsV1(read),
 	}
 }
 
