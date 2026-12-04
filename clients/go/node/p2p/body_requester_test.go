@@ -1288,26 +1288,41 @@ func TestBodyRequesterConcurrency(t *testing.T) {
 
 func TestBodyRequesterLifecycle(t *testing.T) {
 	t.Run("Close while resampling the end after registration", inImageBubble(func(t *testing.T) {
-		for _, request := range []bool{false, true} {
+		for _, op := range []string{"end", "expired", "canceled", "retire"} {
 			f := newBodyTestFixture(t, 0)
-			r := f.round(t, bodyTestLimits(), 0)
-			if request {
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			r := f.roundCtx(t, ctx, f.config(bodyTestLimits(), 0))
+			if op == "retire" {
+				must(t, r.RequestDiscovery(ctx, f.ids[0], GetBlocksPayload{}), "admit discovery")
+			}
+			if op == "expired" || op == "retire" {
 				f.clock.add(time.Hour + time.Second)
 			}
 			var closed chan error
+			drain := func(at time.Time) time.Time {
+				closed = lifecycleClose(f.s)
+				waitDraining(t, f.s)
+				return at
+			}
 			f.clock.onNextRead(func(at time.Time) time.Time {
-				f.addSession(t, "body-new:19111", "192.0.2.89:9", 0)
-				f.clock.onRead = func(next time.Time) time.Time {
-					closed = lifecycleClose(f.s)
-					waitDraining(t, f.s)
-					return next
+				if op == "retire" {
+					return drain(at)
 				}
+				f.addSession(t, "body-new:19111", "192.0.2.89:9", 0)
+				if op == "canceled" {
+					cancel()
+				}
+				f.clock.onRead = drain
 				return at
 			})
-			if request {
-				requireEqual(t, r.RequestDiscovery(context.Background(), f.ids[0], GetBlocksPayload{}), errServiceClosed, "request crossing service drain")
-			} else {
+			switch op {
+			case "retire":
+				require(t, !r.RetireDiscovery(f.ids[0]), "retired discovery past deadline")
+			case "end":
 				requireEqual(t, r.End(), BodyRoundEnd{}, "end crossing service drain")
+			default:
+				requireEqual(t, r.RequestDiscovery(context.Background(), f.ids[0], GetBlocksPayload{}), errServiceClosed, "request crossing service drain")
 			}
 			requireReturned(t, closed, "Close after end resample")
 			requireEqual(t, r.End(), BodyRoundEnd{}, "repeat end after drain")

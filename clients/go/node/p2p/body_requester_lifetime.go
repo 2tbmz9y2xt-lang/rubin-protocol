@@ -252,10 +252,6 @@ func (r *BodyRound) finishSend(inst *bodyAttempt, writeErr error) {
 	if writeErr != nil && !inst.retired {
 		req.retireAttemptLocked(inst, bodyEndReason{err: writeErr})
 	}
-	req.releasePendingLocked(inst)
-}
-
-func (req *bodyRequester) releasePendingLocked(inst *bodyAttempt) {
 	if inst.pendingHeld {
 		inst.pendingHeld = false
 		inst.round.perPeer[inst.session][unitBodyPendingNetworkBytes] -= inst.wireBytes
@@ -339,15 +335,9 @@ func (r *BodyRound) endLocked(s *Service, req *bodyRequester, explicit bool) Bod
 	if !s.workAuthorized() || (r.closed && !explicit) {
 		return r.end
 	}
-	if r.end.roundID != 0 {
-		r.closed = true
-		return r.end
+	if r.end.roundID == 0 {
+		r.recordEndLocked(r.sampleCutoff())
 	}
-	cutoff := r.sampleCutoff()
-	if !s.workAuthorized() {
-		return BodyRoundEnd{}
-	}
-	r.recordEndLocked(cutoff)
 	if r.end.roundID != 0 {
 		r.closed = true
 	}
@@ -355,17 +345,16 @@ func (r *BodyRound) endLocked(s *Service, req *bodyRequester, explicit bool) Bod
 }
 
 type bodyCutoff struct {
-	at        time.Time
-	peerSeq   uint64
-	overlap   bool
-	resampled *bool
+	at            time.Time
+	peerSeq       uint64
+	overlap, open bool
+	resampled     *bool
 }
 
-// sampleCutoff reads the registration generation before sampling the Service clock.
 func (r *BodyRound) sampleCutoff() bodyCutoff {
 	seq := bodyPeerSequence.Load()
 	at := r.service.cfg.Now()
-	return bodyCutoff{at: at, peerSeq: seq, overlap: seq != bodyPeerSequence.Load()}
+	return bodyCutoff{at: at, peerSeq: seq, overlap: seq != bodyPeerSequence.Load(), open: r.service.workAuthorized()}
 }
 
 func (r *BodyRound) observeEndLocked(cutoff bodyCutoff, roundDone <-chan struct{}) {
@@ -379,34 +368,31 @@ func (r *BodyRound) expiredAt(cutoff bodyCutoff) bool {
 	return bodyClockUsable(cutoff.at, r.roundDeadline) && cutoff.at.After(r.roundDeadline)
 }
 
-// captureEndLocked preserves the first terminal clock and the registration generation spanning that sample.
+func (r *BodyRound) needsEndSample(cutoff bodyCutoff) bool {
+	return cutoff.overlap && r.end.roundID == 0 && bodyClockUsable(cutoff.at, r.admissionTime)
+}
+
 func (r *BodyRound) captureEndLocked(cutoff bodyCutoff) bool {
 	if r.end.roundID != 0 {
 		return false
 	}
 	req := r.service.bodyRequester
-	for {
+	for cutoff.open {
 		if !bodyClockUsable(cutoff.at, r.admissionTime) {
 			r.closed = true
 			return true
 		}
 		if !cutoff.overlap {
-			break
-		}
-		if !r.service.workAuthorized() {
-			return false
+			req.nextRoundID++
+			r.end = BodyRoundEnd{endTime: cutoff.at, retryBackoff: r.limits.RetryBackoff, roundID: req.nextRoundID, peerSeq: cutoff.peerSeq}
+			return true
 		}
 		if cutoff.resampled != nil {
 			*cutoff.resampled = true
 		}
 		cutoff = r.sampleCutoff()
-		if !r.service.workAuthorized() {
-			return false
-		}
 	}
-	req.nextRoundID++
-	r.end = BodyRoundEnd{endTime: cutoff.at, retryBackoff: r.limits.RetryBackoff, roundID: req.nextRoundID, peerSeq: cutoff.peerSeq}
-	return true
+	return false
 }
 
 func (r *BodyRound) recordEndLocked(cutoff bodyCutoff) {
@@ -455,7 +441,6 @@ func (req *bodyRequester) retireClosedTransportLocked(session *bodySession, cuto
 	return true
 }
 
-// detachBodySessionLocked clears transport references so ended rounds retain zero peer pointers.
 func (req *bodyRequester) detachBodySessionLocked(session *bodySession) {
 	if session.transport != nil {
 		session.transport.bodyRetired.Store(true)
@@ -471,7 +456,6 @@ func (inst *bodyAttempt) endAtOr(now time.Time, fallback error) bodyEndReason {
 	return bodyEndReason{err: fallback}
 }
 
-// retireSessionOwnersLocked observes round termination before removing each disconnected owner.
 func (req *bodyRequester) retireSessionOwnersLocked(session *bodySession, cutoff *bodyCutoff) {
 	complete := false
 	defer func() {

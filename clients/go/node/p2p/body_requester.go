@@ -98,7 +98,6 @@ func (u BodyUnits) vector() bodyUnitVector {
 	return bodyUnitVector{u.PendingDistinctHashes, u.CurrentAssignments, u.SourceAttempts, u.LocatorDiscoveries, u.PendingNetworkBytes}
 }
 
-// fits reports whether used+delta <= limit on every unit without uint64 overflow.
 func (used *bodyUnitVector) fits(delta, limit bodyUnitVector) bool {
 	for i := range used {
 		if delta[i] > limit[i] || used[i] > limit[i]-delta[i] {
@@ -311,7 +310,6 @@ func checkBodyPrevEnd(now time.Time, config BodyRoundConfig, sources []bodyResol
 	return nil
 }
 
-// resolveBodySources bounds and snapshots live peers under peersMu, then reads pruned heights outside peersMu.
 func (s *Service) resolveBodySources(ids []string) ([]bodyResolvedSource, error) {
 	if len(ids) == 0 {
 		return nil, errBodySourceSet
@@ -455,7 +453,14 @@ func (r *BodyRound) checkAdmitLocked(ctx context.Context, ctxDone, roundDone <-c
 	}
 	for {
 		cutoff := r.sampleCutoff()
-		if reason := r.admissionRefusalLocked(ctx, ctxDone, roundDone, session, cutoff); reason.active() {
+		if !cutoff.open {
+			return nil, bodyCutoff{}, bodyEndReason{err: errServiceClosed}
+		}
+		ended := bodyChanClosed(roundDone)
+		if ended && r.needsEndSample(cutoff) {
+			continue
+		}
+		if reason := r.admissionRefusalLocked(ctx, ctxDone, ended, session, cutoff); reason.active() {
 			return nil, bodyCutoff{}, reason
 		}
 		if r.sweepForAdmissionLocked(cutoff) {
@@ -464,11 +469,7 @@ func (r *BodyRound) checkAdmitLocked(ctx context.Context, ctxDone, roundDone <-c
 	}
 }
 
-func (r *BodyRound) admissionRefusalLocked(ctx context.Context, ctxDone, roundDone <-chan struct{}, session *bodySession, cutoff bodyCutoff) bodyEndReason {
-	if !r.service.workAuthorized() {
-		return bodyEndReason{err: errServiceClosed}
-	}
-	ended := bodyChanClosed(roundDone)
+func (r *BodyRound) admissionRefusalLocked(ctx context.Context, ctxDone <-chan struct{}, ended bool, session *bodySession, cutoff bodyCutoff) bodyEndReason {
 	if ended {
 		r.recordEndLocked(cutoff)
 	}
@@ -489,7 +490,7 @@ func (r *BodyRound) admissionRefusalLocked(ctx context.Context, ctxDone, roundDo
 
 func (r *BodyRound) sweepForAdmissionLocked(cutoff bodyCutoff) bool {
 	if r.expiredAt(cutoff) {
-		if cutoff.overlap && r.end.roundID == 0 {
+		if r.needsEndSample(cutoff) {
 			return false
 		}
 		r.captureEndLocked(cutoff)
@@ -504,7 +505,6 @@ func (r *BodyRound) sweepForAdmissionLocked(cutoff bodyCutoff) bool {
 	return !resampled
 }
 
-// admitLocked linearizes validation, in-place sweep, deadline/budget checks, and commit under one lock.
 func (r *BodyRound) admitLocked(ctx context.Context, ctxDone, roundDone <-chan struct{}, sourceID string, spec bodyRequestSpec) (*bodyAttempt, *peer, bodyEndReason) {
 	req := r.service.bodyRequester
 	req.mu.Lock()
