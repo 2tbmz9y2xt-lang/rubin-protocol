@@ -150,6 +150,7 @@ func TestPeerWriteAtFrameBoundary(t *testing.T) {
 		{"interrupted write", messageGetAddr, nil, 0, syscall.EINTR, true, false},
 		{"would block", messageGetAddr, nil, 0, syscall.EWOULDBLOCK, true, false},
 		{"socket buffers busy", messageGetAddr, nil, 0, syscall.ENOBUFS, true, false},
+		{"TCP socket buffers busy", messageGetAddr, nil, 0, &net.OpError{Op: "write", Net: "tcp", Err: os.NewSyscallError("write", syscall.ENOBUFS)}, true, false},
 		{"temporary allocation failure", messageGetAddr, nil, 0, syscall.ENOMEM, true, false},
 		{"local deadline", messageGetAddr, nil, 0, os.ErrDeadlineExceeded, true, false},
 		{"broken pipe at full frame", messageGetAddr, nil, wireHeaderSize, syscall.EPIPE, true, true},
@@ -173,6 +174,9 @@ func TestPeerWriteAtFrameBoundary(t *testing.T) {
 			}
 			must(t, err, "next send at clean boundary")
 			requireEqual(t, conn.Len(), tc.written+wireHeaderSize, "socket bytes")
+			frame, err := readFrame(bytes.NewReader(conn.Bytes()[tc.written:]), networkMagic(p.service.cfg.PeerRuntimeConfig.Network), 0)
+			must(t, err, "decode next frame")
+			requireEqual(t, frame.Command, messagePing, "next command")
 		})
 	}
 }
@@ -204,6 +208,47 @@ func TestPeerWriteAfterBlockRetryFailure(t *testing.T) {
 	requireEqual(t, next, net.ErrClosed, "next sender before underlying close")
 	requireEqual(t, len(conn.deadlines), 1, "deadline calls across retry failure")
 	requireEqual(t, len(conn.writes), 1, "socket writes across retry failure")
+}
+
+func TestPeerWritePayloadTimeout(t *testing.T) {
+	p := newPeerRuntimeTestPeer(t)
+	conn := &scriptedConn{writes: []scriptedRead{{data: make([]byte, wireHeaderSize)}, {err: os.ErrDeadlineExceeded}}}
+	p.conn = conn
+	requireEqual(t, p.sendOptional(messageGetDAChunk, []byte{1}), os.ErrDeadlineExceeded, "payload timeout")
+	requireEqual(t, p.sendOptional(messageGetAddr, nil), net.ErrClosed, "optional send after payload timeout")
+	requireEqual(t, len(conn.writeDeadlines), 2, "deadline calls")
+	requireEqual(t, conn.writeCount, 2, "socket writes")
+}
+
+func TestPeerWriteSuccessfulDirectRetry(t *testing.T) {
+	p := newPeerRuntimeTestPeer(t)
+	conn := &scriptedConn{writes: []scriptedRead{{data: []byte{1}, err: io.ErrShortWrite}}}
+	p.conn = conn
+	requireEqual(t, p.sendOptional(messageGetAddr, nil), io.ErrShortWrite, "partial header")
+	slot := &blockRetrySlot{ctx: t.Context(), deadline: time.Now().Add(time.Hour)}
+	require(t, p.sendBlockRetry(slot), "direct retry did not complete")
+	requireEqual(t, p.send(messagePing, nil), net.ErrClosed, "ordinary send after direct retry")
+	requireEqual(t, len(conn.writeDeadlines), 3, "deadline calls")
+	requireEqual(t, conn.writeCount, 3, "socket writes")
+	frame, err := readFrame(bytes.NewReader(conn.Bytes()[1:]), networkMagic(p.service.cfg.PeerRuntimeConfig.Network), 33)
+	must(t, err, "decode retry")
+	requireEqual(t, frame.Command, messageGetData, "retry command")
+}
+
+func TestPeerWriteSameAddressReplacement(t *testing.T) {
+	h := newTestHarness(t, 1, "127.0.0.1:0", nil)
+	const addr = "configured.example:19111"
+	old := registryPeer(h, addr, "198.51.100.1:1")
+	mustRegister(t, h, old)
+	old.conn.(*scriptedConn).writes = []scriptedRead{{err: syscall.EPIPE}}
+	requireEqual(t, old.sendOptional(messageGetAddr, nil), syscall.EPIPE, "original sender")
+	replacement := registryPeer(h, addr, "198.51.100.2:2")
+	mustRegister(t, h, replacement)
+	must(t, replacement.send(messagePing, nil), "send through replacement")
+	requireEqual(t, old.send(messagePing, nil), net.ErrClosed, "send through old connection")
+	frames := readWrittenFrames(t, &replacement.conn.(*scriptedConn).Buffer)
+	requireEqual(t, len(frames), 1, "replacement frame count")
+	requireEqual(t, frames[0].Command, messagePing, "replacement command")
 }
 
 func TestPeerWritePublicationUnderLock(t *testing.T) {
