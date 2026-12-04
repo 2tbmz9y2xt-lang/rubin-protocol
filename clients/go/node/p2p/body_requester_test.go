@@ -937,6 +937,7 @@ func TestBodyRequesterDeadlines(t *testing.T) {
 	for _, invalidRead := range []int{1, 2, 3} {
 		t.Run(fmt.Sprintf("zero clock read %d", invalidRead), inImageBubble(func(t *testing.T) {
 			f, bg := newBodyTestFixture(t, 0), context.Background()
+			f.clock.now = time.Time{}.Add(-2 * time.Hour)
 			reads := 0
 			f.s.cfg.Now = func() time.Time {
 				reads++
@@ -960,6 +961,7 @@ func TestBodyRequesterDeadlines(t *testing.T) {
 				want = errBodyAttempted
 			}
 			requireEqual(t, r.RequestBlock(bg, f.ids[0], target), want, "retry on same session")
+			must(t, r.RequestDiscovery(bg, f.ids[0], GetBlocksPayload{}), "discovery after clock recovery")
 		}))
 	}
 	t.Run("RD cutoffs and sweep of current and discovery", inImageBubble(func(t *testing.T) {
@@ -1114,7 +1116,7 @@ func TestBodyRequesterDeadlines(t *testing.T) {
 	for _, clock := range []struct {
 		name         string
 		start, fault time.Time
-	}{{"mixed domain", monotonicStart, time.Unix(1, 0)}, {"zero wall time", monotonicStart.Round(0), time.Time{}}} {
+	}{{"mixed domain", monotonicStart, time.Unix(1, 0)}, {"zero wall time", monotonicStart.Round(0), time.Time{}}, {"zero after deadline", time.Time{}.Add(-2 * time.Hour), time.Time{}}} {
 		t.Run("idle assignment expires after a transient invalid timer sample/"+clock.name, inImageBubble(func(t *testing.T) {
 			f := newBodyTestFixture(t, 0, 0)
 			f.clock = &imageTestClock{t: t, now: clock.start}

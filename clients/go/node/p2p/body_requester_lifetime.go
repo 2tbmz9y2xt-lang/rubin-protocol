@@ -85,7 +85,7 @@ func (s *Service) retireCallbackAttempt(inst *bodyAttempt, byTimer bool) {
 }
 
 func (inst *bodyAttempt) expiredAt(now time.Time) bool {
-	return hasMonotonicReading(now) == hasMonotonicReading(inst.deadline) && now.After(inst.deadline)
+	return bodyClockUsable(now, inst.deadline) && now.After(inst.deadline)
 }
 
 func bodyClockUsable(at, reference time.Time) bool {
@@ -116,7 +116,7 @@ func (inst *bodyAttempt) endedAtLocked(now time.Time) bodyEndReason {
 	if inst.expiredAt(now) {
 		return bodyEndReason{err: errBodyExpired}
 	}
-	if !inst.writeStarted && hasMonotonicReading(now) == hasMonotonicReading(inst.round.roundDeadline) && !now.Before(inst.round.roundDeadline) {
+	if !inst.writeStarted && bodyClockUsable(now, inst.round.roundDeadline) && !now.Before(inst.round.roundDeadline) {
 		return bodyEndReason{err: errBodyRoundDeadline}
 	}
 	return bodyEndReason{}
@@ -387,7 +387,7 @@ func (r *BodyRound) observeEndLocked(cutoff bodyCutoff, roundDone <-chan struct{
 
 // An in-flight attempt can still complete on the exact round deadline.
 func (r *BodyRound) expiredAt(cutoff bodyCutoff) bool {
-	return hasMonotonicReading(cutoff.at) == hasMonotonicReading(r.roundDeadline) && cutoff.at.After(r.roundDeadline)
+	return bodyClockUsable(cutoff.at, r.roundDeadline) && cutoff.at.After(r.roundDeadline)
 }
 
 // captureEndLocked preserves the first terminal clock and the registration generation spanning that sample.
