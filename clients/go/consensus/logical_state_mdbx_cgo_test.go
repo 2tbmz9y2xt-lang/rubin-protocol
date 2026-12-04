@@ -1472,7 +1472,7 @@ const PrefixPageExhausted uint8=1
 func (*Reader) ObsoleteGenerationPageV1(uint64,ObsoleteClassV1,[]byte,uint32)(ObsoletePageV1,error){return ObsoletePageV1{},nil}
 type TreeNodeKindV1 uint8
 const(TreeNodeLeafV1 TreeNodeKindV1=1; TreeNodeBranchV1 TreeNodeKindV1=2)
-type TreeNodeIDV1 struct{Kind TreeNodeKindV1}
+type TreeNodeIDV1 struct{Kind TreeNodeKindV1; Depth uint16}
 type EntryInventoryRowV1 struct{Source,Artifact,Role,Projection uint8; Generation,Height,Count,IndexCount,Length uint64; Hash [32]byte; Node TreeNodeIDV1; Key []byte; Present bool}
 type EntryInventoryFailureV1 struct{Source,Artifact,Role,Access,Observation uint8; ProjectedHeaderCanonical bool; Generation,Height uint64; Hash [32]byte; Key,Prefix []byte; SourceError error}
 func DecodeTreeNodeKey([]byte)(uint64,TreeNodeIDV1,error){return 0,TreeNodeIDV1{},nil}

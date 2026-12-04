@@ -553,13 +553,17 @@ func entryRetainedBindingV1(role *EntryRetainedRoleMetricsV1, row mdbx.EntryInve
 }
 
 func entryRetainedTopV1(count uint64, root *mdbx.RootBindingV1) bool {
+	if root.Endpoint.Height == 0 && root.Endpoint.BlockHash != root.GenesisHash {
+		return false
+	}
 	switch count {
 	case 0:
 		return root.Top.Kind == mdbx.TreeTopEmptyV1 && root.RootDigest == canonicalUTXORoot(nil)
 	case 1:
 		return root.Top.Kind == mdbx.TreeTopLeafV1
 	default:
-		return root.Top.Kind == mdbx.TreeTopBranchV1
+		// All routing keys under the top branch share its prefix.
+		return root.Top.Kind == mdbx.TreeTopBranchV1 && bits.Len64(count-1) <= 288-int(root.Top.Node.Depth)
 	}
 }
 
@@ -597,11 +601,8 @@ func (r *entryRetainedReducerV1) undoValueV1(row mdbx.EntryInventoryRowV1, value
 	if err := r.undo.row(row.Key, value); err != nil {
 		return 0, err
 	}
-	if err := r.closeUndoV1(); err != nil {
+	if err := r.closeUndoV1(); err != nil || len(row.Key) == 33 {
 		return 0, err
-	}
-	if len(row.Key) == 33 {
-		return 0, nil
 	}
 	return r.undoEntryChargeV1(row, value)
 }
@@ -610,22 +611,27 @@ func (r *entryRetainedReducerV1) undoEntryChargeV1(row mdbx.EntryInventoryRowV1,
 	if binary.BigEndian.Uint32(row.Key[37:41]) >= MAX_TX_INPUTS {
 		return 0, errors.New("invalid ENTRY undo input index")
 	}
-	// Only full-history canonical undo establishes that the spent output
-	// came from a transaction checked against the output-count limit.
+	// Only full-history canonical undo proves the creating transaction satisfied the output-count limit.
 	if row.Source != 22 && r.currentFullHistory && binary.BigEndian.Uint32(row.Key[73:77]) >= MAX_TX_OUTPUTS {
 		return 0, errors.New("invalid ENTRY undo output index")
 	}
 	charge, err := RetainedStateEntryChargeV1(value)
-	// The validated suffix ends with creation height (8 bytes) and the coinbase flag.
-	if err == nil && binary.LittleEndian.Uint64(value[len(value)-9:]) >= row.Height {
-		return 0, errors.New("invalid ENTRY undo creation height")
+	if err == nil && !entryRetainedUndoSpendV1(row, value) {
+		return 0, errors.New("invalid ENTRY undo spent output")
 	}
 	return charge, err
 }
 
+func entryRetainedUndoSpendV1(row mdbx.EntryInventoryRowV1, value []byte) bool {
+	// The validated suffix ends with creation height (8 bytes) and the coinbase flag.
+	created := binary.LittleEndian.Uint64(value[len(value)-9:])
+	spendable := !isNonSpendableInputCovenant(binary.LittleEndian.Uint16(value[8:]))
+	return created < row.Height && (row.Source == 22 ||
+		spendable && (value[len(value)-1] == 0 || row.Height-created >= COINBASE_MATURITY))
+}
+
 func entryRetainedManifestV1(height uint64, value []byte) bool {
-	// Only non-coinbase transactions can spend pre-block outputs. Check their
-	// combined input bound before the manifest allocates the outpoint vector.
+	// Bound pre-block spends by the non-coinbase input count before allocating the outpoint vector.
 	tx := uint64(binary.BigEndian.Uint32(value[25:29]))
 	spent := uint64(binary.BigEndian.Uint32(value[29:33]))
 	if value[0] != 1 || tx == 0 || spent > (tx-1)*MAX_TX_INPUTS {

@@ -31,6 +31,9 @@ func erRoot(t *testing.T, h uint64, applied bool, edit func(*mdbx.RootBindingV1)
 	}
 	if applied {
 		root.Endpoint = mdbx.TreeEndpointV1{Kind: 1, Height: h, BlockHash: [32]byte{1}}
+		if h == 0 {
+			root.Endpoint.BlockHash = root.GenesisHash
+		}
 		root.Endpoint.CumulativeChainwork[39] = 1
 		node := mdbx.TreeNodeIDV1{Kind: 1, Depth: 288}
 		root.Top = mdbx.TreeTopV1{Kind: 1, Node: &node}
@@ -293,6 +296,7 @@ func TestEntryRetainedReducerV1(t *testing.T) {
 	t.Run("bindings", erBindings)
 	t.Run("order", erOrder)
 	t.Run("undo", erUndoFailures)
+	t.Run("spent output", erSpentOutput)
 	t.Run("optional undo absence", erOptionalUndoAbsence)
 	t.Run("undo family boundary", erUndoFamilyBoundary)
 	t.Run("state-entry", erStateEntry)
@@ -323,6 +327,30 @@ func erMetrics(t *testing.T) {
 	t.Run("owed bodies", func(t *testing.T) { erWant(t, erOwed(t, true), LimitsV1{}, 4477944, 0) })
 	t.Run("owed undo", func(t *testing.T) { erWant(t, erOwed(t, false), LimitsV1{}, 4477796, 0) })
 	t.Run("equal-roots", erEqualRoots)
+	t.Run("single byte obsolete body", func(t *testing.T) {
+		rows := erObsolete(t, "expanded")
+		rows[erIndex(rows, 21)].Length = 1
+		erWant(t, rows, LimitsV1{}, 1895, 56)
+	})
+	for _, s := range []uint8{19, 24} {
+		t.Run(fmt.Sprintf("empty present %d", s), func(t *testing.T) {
+			rows := erObsolete(t, "projected")
+			i := erIndex(rows, s)
+			rows[i].Present, rows[i].Length = true, 0
+			erWant(t, rows, LimitsV1{}, 1148, 56)
+		})
+	}
+	t.Run("obsolete spent output index", func(t *testing.T) {
+		rows := erObsolete(t, "projected")
+		binary.BigEndian.PutUint32(rows[erIndex(rows, 22)+1].Key[73:], 1024)
+		erWant(t, rows, LimitsV1{}, 1148, 56)
+	})
+	t.Run("obsolete spend at projected height", func(t *testing.T) {
+		rows := erObsolete(t, "projected")
+		value := rows[erIndex(rows, 22)+1].value
+		value[len(value)-1] = 1
+		erWant(t, rows, LimitsV1{}, 1148, 56)
+	})
 	z := [32]byte{}
 	for _, tc := range []struct {
 		mode string
@@ -697,6 +725,33 @@ func erBodyBound(t *testing.T, prefix []entryTestRow, row entryTestRow) {
 }
 
 func erBindings(t *testing.T) {
+	t.Run("applied genesis identity", func(t *testing.T) {
+		rows := erOwed(t, false)
+		root, err := mdbx.DecodeRootBindingV1(rows[3].value)
+		logicalMDBXAssert(t, err == nil, "binding decode: %v", err)
+		root.Endpoint.BlockHash[0]++
+		value, err := root.Encode()
+		logicalMDBXAssert(t, err == nil, "binding encode: %v", err)
+		erReject(t, rows[:3], rows[3].with(value), 'i', 3, rows[3])
+	})
+	for _, tc := range []struct {
+		depth uint16
+		count uint64
+		fits  bool
+	}{{287, 2, true}, {287, 3, false}, {286, 4, true}, {286, 5, false}, {224, 3, true}} {
+		t.Run(fmt.Sprintf("branch depth %d count %d", tc.depth, tc.count), func(t *testing.T) {
+			rows := erBase(t, 3)
+			rows[0] = rows[0].with(mdbx.LogicalCounterValue(280, tc.count))
+			rows[1] = rows[1].with(erRoot(t, 1, true, func(b *mdbx.RootBindingV1) {
+				b.Top = mdbx.TreeTopV1{Kind: mdbx.TreeTopBranchV1, Node: &mdbx.TreeNodeIDV1{Kind: mdbx.TreeNodeBranchV1, Depth: tc.depth}}
+			}))
+			if tc.fits {
+				erWant(t, rows, LimitsV1{}, 947, 56)
+			} else {
+				erReject(t, rows[:1], rows[1], 'i', 3)
+			}
+		})
+	}
 	for _, count := range []uint64{0, 1, 2} {
 		for _, kind := range []mdbx.TreeTopKindV1{mdbx.TreeTopEmptyV1, mdbx.TreeTopLeafV1, mdbx.TreeTopBranchV1} {
 			rows := erBase(t, 3)
@@ -938,7 +993,9 @@ func erUndoPrefix(t *testing.T, s uint8) ([]entryTestRow, uint64, uint64, [32]by
 	case 5:
 		return rows[:4], 1, 1, [32]byte{1}
 	case 9:
-		return rows[:erIndex(rows, 9)+1], 1, 1, [32]byte{1}
+		rolling := erRolling(t)
+		i := erIndex(rolling, 9) + 1
+		return rolling[:i], rolling[i].Generation, rolling[i].Height, rolling[i].Hash
 	case 10:
 		owed := erOwed(t, false)
 		i := erIndex(owed, 10)
@@ -946,6 +1003,52 @@ func erUndoPrefix(t *testing.T, s uint8) ([]entryTestRow, uint64, uint64, [32]by
 	default:
 		h := [32]byte{2}
 		return append(rows, erRow(19, 3, 0, [32]byte{}, 0).absent(), erRow(17, 3, 1, h, 104)), 3, 1, h
+	}
+}
+
+func erSpentOutput(t *testing.T) {
+	for _, owner := range []struct {
+		source uint8
+		pair   uint64
+		old    uint64
+	}{{5, 4477796 + 89, 89}, {9, 4477944 + 33, 0}, {10, 4477796 + 33, 0}} {
+		rows := erOwed(t, owner.source == 9)
+		i := erIndex(rows, owner.source)
+		manifest := rows[i]
+		if owner.source == 5 {
+			undo := erUndo(5, manifest.Generation, manifest.Height, manifest.Hash, 0)
+			rows = slices.Replace(rows, i, i+1, undo...)
+		}
+		entry := rows[i+1]
+		value, err := (mdbx.UTXOValue{Value: 1, CovenantType: COV_TYPE_P2PK, CovenantData: validP2PKCovenantData()}).Encode()
+		logicalMDBXAssert(t, err == nil, "spent output encoding: %v", err)
+		for _, tc := range []struct {
+			name     string
+			age      uint64
+			coinbase byte
+			covenant uint16
+			valid    bool
+		}{
+			{"mature", 100, 1, COV_TYPE_P2PK, true},
+			{"immature", 99, 1, COV_TYPE_P2PK, false},
+			{"ordinary", 99, 0, COV_TYPE_P2PK, true},
+			{"anchor", 99, 0, COV_TYPE_ANCHOR, false},
+			{"DA commitment", 99, 0, COV_TYPE_DA_COMMIT, false},
+		} {
+			t.Run(fmt.Sprintf("%d/%s", owner.source, tc.name), func(t *testing.T) {
+				row := entry.with(bytes.Clone(value))
+				row.Key = bytes.Clone(entry.Key)
+				binary.LittleEndian.PutUint16(row.value[8:], tc.covenant)
+				binary.LittleEndian.PutUint64(row.value[len(row.value)-9:], row.Height-tc.age)
+				row.value[len(row.value)-1] = tc.coinbase
+				if tc.valid {
+					rows[i+1] = row
+					erWant(t, rows, LimitsV1{}, owner.pair, owner.old)
+				} else {
+					erReject(t, rows[:i+1], row, 'i', 3, entry)
+				}
+			})
+		}
 	}
 }
 
@@ -1557,6 +1660,13 @@ func erNativeUndoSeeks(t *testing.T) {
 		undo := erUndo(owner.source, prefix.Generation, prefix.Height, prefix.Hash, 0)
 		manifest := append(bytes.Clone(undo[0].Key), 0)
 		entry := append(bytes.Clone(undo[1].Key), 0)
+		if owner.source != 5 {
+			t.Run(fmt.Sprintf("%d/genesis entry successor", owner.source), func(t *testing.T) {
+				f := prefix
+				f.Key, f.Height = entry, 0
+				erNativeWant(t, &entryRetainedReducerV1{}, &f, raw, 'a', f.SourceError)
+			})
+		}
 		malformed := append(bytes.Clone(prefix.Prefix), 0x6a)
 		outside := bytes.Clone(prefix.Prefix)
 		outside[31]++
@@ -1728,7 +1838,7 @@ func erNativeMatrix(t *testing.T) {
 		for i := range test.classes {
 			t.Run(fmt.Sprintf("%d-%d-%d/%d-%d", test.s, test.a, test.r, test.access, i+1), func(t *testing.T) {
 				f := erNative(test.s, test.a, test.r, test.access, uint8(i+1))
-				if f.Source == 20 && f.Observation == 4 {
+				if f.Source == 20 && f.Observation == 4 && f.Access == 1 {
 					f.ProjectedHeaderCanonical = true
 				}
 				erNativeWant(t, &entryRetainedReducerV1{}, &f, raw, test.classes[i], f.SourceError)
@@ -1756,6 +1866,17 @@ func erNativeRequired(t *testing.T) {
 		erNativeWant(t, &r, &side, nil, 'i', nil)
 	})
 	raw := fmt.Errorf("visitor: %w", syscall.EIO)
+	for _, field := range []string{"height", "hash"} {
+		t.Run("prewrite "+field, func(t *testing.T) {
+			f := erNative(25, 1, 0, 1, 1)
+			if field == "height" {
+				f.Height = 1
+			} else {
+				f.Hash[0] = 1
+			}
+			erNativeWant(t, &entryRetainedReducerV1{}, &f, raw, 'a', f.SourceError)
+		})
+	}
 	for _, owner := range []struct{ s, a, role, access, obs, class uint8 }{
 		{5, 8, 1, 1, 2, 'a'},
 		{5, 8, 1, 2, 1, 'a'},
