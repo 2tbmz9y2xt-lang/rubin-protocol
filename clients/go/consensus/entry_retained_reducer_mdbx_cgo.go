@@ -67,6 +67,8 @@ type entryRetainedPointV1 struct {
 	hash               [32]byte
 }
 
+// One reducer consumes one inventory visit. Each successful callback advances
+// the ordering state. Only a complete visit can publish the accumulated totals.
 type entryRetainedReducerV1 struct {
 	values                    EntryRetainedMetricsValuesV1
 	failure                   *EntryRetainedMetricsFailureV1
@@ -371,6 +373,8 @@ func (r *entryRetainedReducerV1) advanceV1(row mdbx.EntryInventoryRowV1) {
 	case 19:
 		r.obsolete, r.rawSource, r.rawLength = row.Generation, 0, 0
 	case 16, 17, 18, 23:
+		// The visitor can reuse row.Key on its next callback. The inline array
+		// keeps the previous key in the reducer's fixed memory footprint.
 		r.rawSource, r.rawLength = row.Source, copy(r.rawKey[:], row.Key)
 		if row.Source == 17 {
 			r.projection = entryRetainedPointV1{}
@@ -606,10 +610,13 @@ func (r *entryRetainedReducerV1) undoEntryChargeV1(row mdbx.EntryInventoryRowV1,
 	if binary.BigEndian.Uint32(row.Key[37:41]) >= MAX_TX_INPUTS {
 		return 0, errors.New("invalid ENTRY undo input index")
 	}
+	// Only full-history canonical undo establishes that the spent output
+	// came from a transaction checked against the output-count limit.
 	if row.Source != 22 && r.currentFullHistory && binary.BigEndian.Uint32(row.Key[73:77]) >= MAX_TX_OUTPUTS {
 		return 0, errors.New("invalid ENTRY undo output index")
 	}
 	charge, err := RetainedStateEntryChargeV1(value)
+	// The validated suffix ends with creation height (8 bytes) and the coinbase flag.
 	if err == nil && binary.LittleEndian.Uint64(value[len(value)-9:]) >= row.Height {
 		return 0, errors.New("invalid ENTRY undo creation height")
 	}
@@ -617,6 +624,8 @@ func (r *entryRetainedReducerV1) undoEntryChargeV1(row mdbx.EntryInventoryRowV1,
 }
 
 func entryRetainedManifestV1(height uint64, value []byte) bool {
+	// Only non-coinbase transactions can spend pre-block outputs. Check their
+	// combined input bound before the manifest allocates the outpoint vector.
 	tx := uint64(binary.BigEndian.Uint32(value[25:29]))
 	spent := uint64(binary.BigEndian.Uint32(value[29:33]))
 	if value[0] != 1 || tx == 0 || spent > (tx-1)*MAX_TX_INPUTS {
@@ -715,7 +724,8 @@ func entryRetainedLocalV1(row mdbx.EntryInventoryRowV1, access uint8, err error)
 	return &EntryRetainedMetricsFailureV1{Source: source, Cause: retainedRequiredV1(err)}
 }
 
-// finalizeV1 preserves raw visit status and prefers the native first-request sidecar.
+// finalizeV1 checks for a native failure first because a missing
+// artifact can stop the visit with a failure record and a nil visit error.
 func (r *entryRetainedReducerV1) finalizeV1(native *mdbx.EntryInventoryFailureV1, visitErr error) (EntryRetainedMetricsV1, *EntryRetainedMetricsFailureV1, error) {
 	defer r.releaseV1()
 	switch {
