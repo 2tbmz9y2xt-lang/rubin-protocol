@@ -1,6 +1,7 @@
 package mdbx
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"math"
@@ -46,17 +47,18 @@ func tircCounterKey(gen uint64) []byte {
 }
 
 func tircUTXOKey(gen uint64, tag byte) []byte {
-	var k [44]byte
-	binary.BigEndian.PutUint64(k[:8], gen)
-	k[8] = tag
-	return k[:]
+	return tircSequenceKeyV1(44, gen, uint32(tag)<<24)
 }
 
 func tircNodeKey(gen uint64, tag byte) []byte {
-	var k [46]byte
-	binary.BigEndian.PutUint64(k[:8], gen)
-	k[8] = tag
-	return k[:]
+	return tircSequenceKeyV1(46, gen, uint32(tag)<<24)
+}
+
+func tircSequenceKeyV1(n int, gen uint64, seq uint32) []byte {
+	key := make([]byte, n)
+	binary.BigEndian.PutUint64(key[:8], gen)
+	binary.BigEndian.PutUint32(key[8:12], seq)
+	return key
 }
 
 func tircValidUTXOVal() []byte {
@@ -348,20 +350,22 @@ func TestTreeImageRetryChunkStreamLaw(t *testing.T) {
 	}
 }
 
+func tircMergeKeysV1(keys [][]byte) treeImageMergeNextV1 {
+	return func(_ uint8, prefix, seek []byte, _ uint64) ([]byte, bool, error) {
+		for _, k := range keys {
+			if bytes.HasPrefix(k, prefix) && bytes.Compare(k, seek) >= 0 {
+				return k, true, nil
+			}
+		}
+		return nil, false, nil
+	}
+}
+
 func TestTreeImageRangeMergeContinuesToLateErrorV1(t *testing.T) {
 	k0, k1, k2 := tircUTXOKey(5, 1), tircUTXOKey(5, 2), tircUTXOKey(5, 3)
 	sentinel := errors.New("late readback eio")
 	okEq := func(DBI, []byte, uint64) (bool, error) { return true, nil }
-	nextFrom := func(keys [][]byte) treeImageMergeNextV1 {
-		return func(_ uint8, _, seek []byte, _ uint64) ([]byte, bool, error) {
-			for _, k := range keys {
-				if string(k) >= string(seek) {
-					return k, true, nil
-				}
-			}
-			return nil, false, nil
-		}
-	}
+	nextFrom := tircMergeKeysV1
 	for _, tc := range []struct {
 		name             string
 		oldKeys, curKeys [][]byte
@@ -454,18 +458,8 @@ func TestTreeImageRangeMergeContinuesToLateErrorV1(t *testing.T) {
 		}
 	}
 	kLag1, kLag2 := tircUTXOKey(6, 1), tircUTXOKey(6, 2)
-	nextByPrefix := func(keys [][]byte) treeImageMergeNextV1 {
-		return func(_ uint8, prefix, seek []byte, _ uint64) ([]byte, bool, error) {
-			for _, k := range keys {
-				if len(k) >= len(prefix) && string(k[:len(prefix)]) == string(prefix) && string(k) >= string(seek) {
-					return k, true, nil
-				}
-			}
-			return nil, false, nil
-		}
-	}
 	for _, bad := range [][]byte{k1, kLag1} {
-		mA, nx := newImageRangeMergeV1(5, 6, 0), nextByPrefix([][]byte{k1, kLag1})
+		mA, nx := newImageRangeMergeV1(5, 6, 0), nextFrom([][]byte{k1, kLag1})
 		if ok, err := mA.advanceRecordV1(1, k2, kLag2, treeImageMergeOpsV1{nx, nx, func(_ DBI, k []byte, _ uint64) (bool, error) { return string(k) != string(bad), nil }, math.MaxUint64}); ok || err != nil {
 			t.Fatalf("advanceRecordV1 bad=%x = (%v,%v), want (false,nil)", bad[:9], ok, err)
 		}
@@ -475,9 +469,9 @@ func TestTreeImageRangeMergeContinuesToLateErrorV1(t *testing.T) {
 		mF := newImageRangeMergeV1(5, 6, 0)
 		nx := func(rank uint8, prefix, seek []byte, limit uint64) ([]byte, bool, error) {
 			if rank == 1 {
-				return nextByPrefix([][]byte{k1})(rank, prefix, seek, limit)
+				return nextFrom([][]byte{k1})(rank, prefix, seek, limit)
 			}
-			return nextByPrefix([][]byte{nLag1})(rank, prefix, seek, limit)
+			return nextFrom([][]byte{nLag1})(rank, prefix, seek, limit)
 		}
 		if ok, err := mF.finishV1(treeImageMergeOpsV1{nx, nx, func(_ DBI, k []byte, _ uint64) (bool, error) { return string(k) != string(bad), nil }, math.MaxUint64}); ok || err != nil {
 			t.Fatalf("finishV1 bad=%x = (%v,%v), want (false,nil)", bad[:9], ok, err)
