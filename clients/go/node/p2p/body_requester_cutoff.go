@@ -170,7 +170,7 @@ func (r *BodyRound) exhaustedCutoff() bodyCutoff {
 			last = source
 		}
 	}
-	if last != nil && bodyClockUsable(last.loss.at, r.admissionTime) && !last.loss.at.Before(r.endFloor) {
+	if last != nil && last.loss.open && bodyClockUsable(last.loss.at, r.admissionTime) && !last.loss.at.Before(r.endFloor) {
 		return last.loss
 	}
 	return bodyCutoff{}
@@ -237,10 +237,10 @@ func (s *Service) retireBodyPeer(p *peer) {
 	req := s.bodyRequester
 	req.mu.Lock()
 	defer req.mu.Unlock()
-	s.retireBodyPeerLocked(p, nil)
+	s.retireBodyPeerLocked(p)
 }
 
-func (s *Service) retireBodyPeerLocked(p *peer, cutoff *bodyCutoff) {
+func (s *Service) retireBodyPeerLocked(p *peer) {
 	req := s.bodyRequester
 	p.bodyRetired.Store(true)
 	session := p.bodySession
@@ -248,19 +248,19 @@ func (s *Service) retireBodyPeerLocked(p *peer, cutoff *bodyCutoff) {
 		return
 	}
 	req.detachBodySessionLocked(session)
-	s.retireSessionOwnersLocked(session, cutoff)
+	s.retireSessionOwnersLocked(session)
 }
 
 func (req *bodyRequester) retiredOrDisconnectedLocked(inst *bodyAttempt) bool {
-	return inst.retired || inst.round.service.retireClosedTransportLocked(inst.session, nil)
+	return inst.retired || inst.round.service.retireClosedTransportLocked(inst.session)
 }
 
-func (s *Service) retireClosedTransportLocked(session *bodySession, cutoff *bodyCutoff) bool {
+func (s *Service) retireClosedTransportLocked(session *bodySession) bool {
 	p := session.transport
 	if p == nil || p.bodySourceLive() {
 		return false
 	}
-	s.retireBodyPeerLocked(p, cutoff)
+	s.retireBodyPeerLocked(p)
 	return true
 }
 
@@ -279,7 +279,7 @@ func (inst *bodyAttempt) endAtOr(now time.Time, fallback error) bodyEndReason {
 	return bodyEndReason{err: fallback}
 }
 
-func (s *Service) retireSessionOwnersLocked(session *bodySession, cutoff *bodyCutoff) {
+func (s *Service) retireSessionOwnersLocked(session *bodySession) {
 	req := s.bodyRequester
 	complete := false
 	defer func() {
@@ -293,19 +293,16 @@ func (s *Service) retireSessionOwnersLocked(session *bodySession, cutoff *bodyCu
 			}, req.retireAttemptLocked)
 		}
 	}()
-	if cutoff == nil {
-		cutoff = &bodyCutoff{}
-		if s.workAuthorized() {
-			*cutoff = s.sampleBodyCutoff()
-		}
+	var cutoff bodyCutoff
+	if s.workAuthorized() {
+		cutoff = s.sampleBodyCutoff()
 	}
 	for cutoff.open && cutoff.overlap {
 		req.cutoffRetries++
-		next := s.sampleBodyCutoff()
-		cutoff = &next
+		cutoff = s.sampleBodyCutoff()
 	}
 	req.lastLoss++
-	session.lossOrder, session.loss = req.lastLoss, *cutoff
+	session.lossOrder, session.loss = req.lastLoss, cutoff
 	req.retireMatchingLocked(func(inst *bodyAttempt) (bodyEndReason, bool) {
 		if inst.session != session {
 			return bodyEndReason{}, false
@@ -313,7 +310,7 @@ func (s *Service) retireSessionOwnersLocked(session *bodySession, cutoff *bodyCu
 		if inst.onlyRequestDone() {
 			return bodyEndReason{ctx: inst.ctx}, true
 		}
-		inst.round.observeEndLocked(*cutoff, inst.roundDone)
+		inst.round.observeEndLocked(cutoff, inst.roundDone)
 		if inst.retired {
 			return bodyEndReason{}, false
 		}

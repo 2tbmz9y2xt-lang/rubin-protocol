@@ -88,7 +88,7 @@ func (inst *bodyAttempt) expiredAt(now time.Time) bool {
 func (req *bodyRequester) observeAttemptCutoffLocked(inst *bodyAttempt) (time.Time, bool) {
 	cutoff := inst.round.service.sampleBodyCutoff()
 	inst.round.observeEndLocked(cutoff, inst.roundDone)
-	return cutoff.at, inst.retired || inst.round.service.retireClosedTransportLocked(inst.session, &cutoff)
+	return cutoff.at, req.retiredOrDisconnectedLocked(inst)
 }
 
 func bodyClockUsable(at, reference time.Time) bool {
