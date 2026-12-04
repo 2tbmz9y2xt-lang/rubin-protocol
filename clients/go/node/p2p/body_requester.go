@@ -5,8 +5,6 @@ import (
 	"context"
 	"errors"
 	"math"
-	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -181,6 +179,7 @@ type BodyRound struct {
 }
 
 type bodyRoundUsage struct {
+	endFloor  time.Time
 	global    bodyUnitVector
 	perPeer   map[*bodySession]*bodyUnitVector
 	attempted map[bodyAttemptKey]struct{}
@@ -244,110 +243,6 @@ func (s *Service) admitBodyRound(ctx context.Context, config BodyRoundConfig, so
 	return req.captureBodyRoundLocked(s, ctx, config.Limits, now, roundDeadline, sources), nil
 }
 
-func bodyResolvedSourcesLive(sources []bodyResolvedSource) bool {
-	for _, src := range sources {
-		if !src.peer.bodySourceLive() {
-			return false
-		}
-	}
-	return true
-}
-
-func (p *peer) bodySourceLive() bool {
-	return !p.bodyRetired.Load() && !p.writeTerminal.Load() && !p.bodyConnClosed()
-}
-
-func checkBodyRoundConfig(ctx context.Context, config BodyRoundConfig) error {
-	if ctx == nil {
-		return errBodyNilContext
-	}
-	if err := checkBodyLimits(config.Limits); err != nil {
-		return err
-	}
-	if prev := config.PrevEnd; prev != nil && (prev.endTime.IsZero() || prev.retryBackoff <= 0) {
-		return errBodyPolicy
-	}
-	return nil
-}
-
-func checkBodyLimits(l BodyLimits) error {
-	if l.AttemptLifetime <= 0 || l.RoundLifetime <= 0 || l.RetryBackoff <= 0 {
-		return errBodyPolicy
-	}
-	perPeer, global := l.PerPeer.vector(), l.Global.vector()
-	for i := range perPeer {
-		if perPeer[i] == 0 || global[i] == 0 {
-			return errBodyPolicy
-		}
-	}
-	return nil
-}
-
-func bodyRoundAdmission(now time.Time, config BodyRoundConfig, sources []bodyResolvedSource) (time.Time, error) {
-	if now.IsZero() {
-		return time.Time{}, errBodyPolicy
-	}
-	roundDeadline, ok := exactDeadline(now, config.Limits.RoundLifetime)
-	if _, okAttempt := exactDeadline(now, config.Limits.AttemptLifetime); !ok || !okAttempt {
-		return time.Time{}, errBodyPolicy
-	}
-	if err := checkBodyPrevEnd(now, config, sources); err != nil {
-		return time.Time{}, err
-	}
-	return roundDeadline, nil
-}
-
-func checkBodyPrevEnd(now time.Time, config BodyRoundConfig, sources []bodyResolvedSource) error {
-	prev := config.PrevEnd
-	if prev == nil {
-		return nil
-	}
-	notBefore, ok := exactDeadline(prev.endTime, prev.retryBackoff)
-	if hasMonotonicReading(prev.endTime) != hasMonotonicReading(now) || !ok {
-		return errBodyPolicy
-	}
-	if !config.DurableProgress && now.Before(notBefore) &&
-		!slices.ContainsFunc(sources, func(src bodyResolvedSource) bool { return src.peer.bodyOrder > prev.peerSeq }) {
-		return errBodyBackoff
-	}
-	return nil
-}
-
-func (s *Service) resolveBodySources(ids []string) ([]bodyResolvedSource, error) {
-	if len(ids) == 0 {
-		return nil, errBodySourceSet
-	}
-	s.peersMu.RLock()
-	if len(ids) > len(s.peers) || !bodySourcesLive(ids, s.peers) {
-		s.peersMu.RUnlock()
-		return nil, errBodySourceSet
-	}
-	resolved := make([]bodyResolvedSource, len(ids))
-	for i, id := range ids {
-		resolved[i] = bodyResolvedSource{id: strings.Clone(id), peer: s.peers[id]}
-	}
-	s.peersMu.RUnlock()
-	for i := range resolved {
-		resolved[i].prunedBelowHeight = resolved[i].peer.snapshotState().RemoteVersion.PrunedBelowHeight
-	}
-	return resolved, nil
-}
-
-func bodySourcesLive(ids []string, peers map[string]*peer) bool {
-	for i, id := range ids {
-		p := peers[id]
-		if p == nil || !p.bodySourceLive() {
-			return false
-		}
-		for _, prevID := range ids[:i] {
-			if prevID == id || peers[prevID] == p {
-				return false
-			}
-		}
-	}
-	return true
-}
-
 func (req *bodyRequester) captureBodyRoundLocked(s *Service, ctx context.Context, limits BodyLimits, now, roundDeadline time.Time, resolved []bodyResolvedSource) *BodyRound {
 	sources := make(map[string]*bodySession, len(resolved))
 	for _, src := range resolved {
@@ -358,7 +253,7 @@ func (req *bodyRequester) captureBodyRoundLocked(s *Service, ctx context.Context
 		}
 		sources[src.id] = p.bodySession
 	}
-	return &BodyRound{service: s, ctx: ctx, limits: limits, sources: sources, admissionTime: now, roundDeadline: roundDeadline, bodyRoundUsage: &bodyRoundUsage{perPeer: make(map[*bodySession]*bodyUnitVector), attempted: make(map[bodyAttemptKey]struct{}), hashes: make(map[[32]byte]struct{})}}
+	return &BodyRound{service: s, ctx: ctx, limits: limits, sources: sources, admissionTime: now, roundDeadline: roundDeadline, bodyRoundUsage: &bodyRoundUsage{endFloor: now, perPeer: make(map[*bodySession]*bodyUnitVector), attempted: make(map[bodyAttemptKey]struct{}), hashes: make(map[[32]byte]struct{})}}
 }
 
 // RequestBlock admits and sends one 33-byte block-only getdata frame under a Service lease, refusing a closed
@@ -430,20 +325,11 @@ func bodyChanClosed(ch <-chan struct{}) bool {
 func (r *BodyRound) admit(ctx context.Context, sourceID string, spec bodyRequestSpec) (*bodyAttempt, *peer, error) {
 	ctxDone, roundDone := ctx.Done(), r.ctx.Done()
 	inst, transport, reason := r.admitLocked(ctx, ctxDone, roundDone, sourceID, spec)
-	if inst != nil && r.service.registerBodyWatcher() {
+	if inst != nil {
+		r.service.bodyRequester.watchers.Add(1)
 		go r.service.bodyRequester.watchAttempt(inst.ref, inst.timer.C, ctxDone, roundDone, inst.stopWatch)
 	}
 	return inst, transport, reason.resolve()
-}
-
-func (s *Service) registerBodyWatcher() bool {
-	s.lifecycleMu.Lock()
-	defer s.lifecycleMu.Unlock()
-	if s.closed.Load() {
-		return false
-	}
-	s.bodyRequester.watchers.Add(1)
-	return true
 }
 
 func (r *BodyRound) checkAdmitLocked(ctx context.Context, ctxDone, roundDone <-chan struct{}, sourceID string, spec bodyRequestSpec) (*bodySession, bodyCutoff, bodyEndReason) {
@@ -567,9 +453,6 @@ func checkBodySpecLocked(session *bodySession, spec bodyRequestSpec) error {
 }
 
 func (r *BodyRound) attemptDeadline(now time.Time) (time.Time, error) {
-	if r.closed {
-		return time.Time{}, errBodyRoundClosed
-	}
 	if r.end.roundID != 0 || !now.Before(r.roundDeadline) {
 		return time.Time{}, errBodyRoundDeadline
 	}
