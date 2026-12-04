@@ -382,11 +382,12 @@ func TestBodyRequesterBackoff(t *testing.T) {
 		end := origin.round(t, bodyTestLimits(), 0).End()
 		requireReturned(t, lifecycleClose(origin.s), "close original service")
 		cfg := existing.config(bodyTestLimits(), 1)
-		cfg.PrevEnd = &end
+		cfg.PrevEnd = new(end)
+		existing.clock.cancelOnRead(func() { *cfg.PrevEnd = BodyRoundEnd{} })
 		_, err := existing.s.BeginBodyRound(bg, cfg)
 		requireEqual(t, err, errBodyBackoff, "existing peer on another service")
 		fresh := newBodyTestFixture(t, 0)
-		cfg.SourceIDs = fresh.ids
+		cfg.SourceIDs, cfg.PrevEnd = fresh.ids, &end
 		_, err = fresh.s.BeginBodyRound(bg, cfg)
 		must(t, err, "new peer on replacement service")
 	})
@@ -506,8 +507,8 @@ func TestBodyRequesterBackoff(t *testing.T) {
 			} else {
 				f.clock.add(time.Second + time.Nanosecond)
 			}
-			first := f.clock.Now()
-			requireEqual(t, r.RequestBlock(bg, f.ids[0], bodyTarget(1, false, 0)), want, "first terminal observation")
+			first := f.clock.add(time.Nanosecond)
+			requireEqual(t, r.RequestBlock(ctx, f.ids[0], bodyTarget(1, false, 0)), want, "first terminal observation")
 			f.s.cfg.Now = func() time.Time { return r.admissionTime }
 			requireEqual(t, r.RequestDiscovery(bg, f.ids[0], GetBlocksPayload{}), want, "terminal round after clock rewind")
 			f.s.cfg.Now = f.clock.Now

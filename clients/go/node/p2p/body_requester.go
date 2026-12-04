@@ -204,6 +204,9 @@ func (s *Service) BeginBodyRound(ctx context.Context, config BodyRoundConfig) (*
 		return nil, errServiceClosed
 	}
 	defer s.releaseWork()
+	if config.PrevEnd != nil {
+		config.PrevEnd = new(*config.PrevEnd)
+	}
 	if err := checkBodyRoundConfig(ctx, config); err != nil {
 		return nil, err
 	}
@@ -405,14 +408,11 @@ func (r *BodyRound) request(ctx context.Context, sourceID string, spec bodyReque
 }
 
 func (r *BodyRound) doneErr(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	err := r.ctx.Err()
-	if err != nil {
+	requestErr, roundErr := ctx.Err(), r.ctx.Err()
+	if roundErr != nil {
 		r.endLocked(r.service, r.service.bodyRequester, false)
 	}
-	return err
+	return cmp.Or(requestErr, roundErr)
 }
 
 func bodyChanClosed(ch <-chan struct{}) bool {
