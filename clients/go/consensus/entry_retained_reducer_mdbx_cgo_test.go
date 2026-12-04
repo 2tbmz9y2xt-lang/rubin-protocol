@@ -105,6 +105,9 @@ func erUndo(s uint8, g, h uint64, hash [32]byte, covenantSizes ...int) []entryTe
 	manifest[0] = 1
 	binary.BigEndian.PutUint64(manifest[1:], h)
 	binary.BigEndian.PutUint32(manifest[25:], 3)
+	if h == 0 {
+		binary.BigEndian.PutUint32(manifest[25:], 1)
+	}
 	binary.BigEndian.PutUint32(manifest[29:], uint32(len(covenantSizes)))
 	b := base.with(manifest)
 	b.Key = append(bytes.Clone(hash[:]), 0)
@@ -356,9 +359,9 @@ func erEqualRoots(t *testing.T) {
 	logicalMDBXAssert(t, firstErr == nil && secondErr == nil && firstRoot.RootDigest == secondRoot.RootDigest &&
 		!bytes.Equal(first, second), "independent root bindings: %v / %v", firstErr, secondErr)
 	z := [32]byte{}
-	rows := append(erBase(t, 5),
+	rows := append(erBase(t, 7),
 		erRow(19, 3, 0, z, 0).absent(), erRow(24, 3, 0, z, 0).with(first),
-		erRow(19, 4, 0, z, 0).absent(), erRow(24, 4, 0, z, 0).with(second),
+		erRow(19, 5, 0, z, 0).absent(), erRow(24, 5, 0, z, 0).with(second),
 	)
 	erWant(t, rows, LimitsV1{}, 947+64, 56)
 }
@@ -401,6 +404,9 @@ func erOwed(t *testing.T, bodies bool) []entryTestRow {
 }
 
 func erLayout(t *testing.T) {
+	var reducer entryRetainedReducerV1
+	// Ordering bytes are part of the fixed visit reservation.
+	logicalMDBXAssert(t, unsafe.Sizeof(reducer.rawKey) == 32742, "inline ordering bytes %d", unsafe.Sizeof(reducer.rawKey))
 	got := [...]uintptr{unsafe.Sizeof(EntryRetainedRoleMetricsV1{}), unsafe.Sizeof(EntryRetainedMetricsValuesV1{}), unsafe.Sizeof(EntryRetainedMetricsV1{}), unsafe.Sizeof(EntryRetainedMetricsDamageV1{}), unsafe.Sizeof(EntryRetainedMetricsFailureV1{})}
 	logicalMDBXAssert(t, got == [5]uintptr{368, 784, 792, 64, 48}, "metrics layout %v", got)
 	erZero(t, EntryRetainedMetricsV1{})
@@ -452,8 +458,8 @@ func erReject(t *testing.T, prefix []entryTestRow, row entryTestRow, want byte, 
 	erZero(t, out)
 	erCheck(t, f, want, nil)
 	logicalMDBXAssert(t, raw == nil && any(f.Cause) == any(err), "refusal provenance: %+v / %v", f, raw)
-	logicalMDBXAssert(t, r.arena == nil && r.undo.outpoints == nil && r.rawKey == nil,
-		"release retained arena=%t undo=%t raw key=%t", r.arena != nil, r.undo.outpoints != nil, r.rawKey != nil)
+	logicalMDBXAssert(t, r.arena == nil && r.undo.outpoints == nil && r.rawLength == 0,
+		"release retained arena=%t undo=%t key length=%d", r.arena != nil, r.undo.outpoints != nil, r.rawLength)
 	if access == 0 {
 		logicalMDBXAssert(t, reads == 0 && f.Source == nil, "out-of-domain row produced a read or provenance: %+v / %d", f, reads)
 		return f
@@ -691,6 +697,29 @@ func erBodyBound(t *testing.T, prefix []entryTestRow, row entryTestRow) {
 }
 
 func erBindings(t *testing.T) {
+	for _, count := range []uint64{0, 1, 2} {
+		for _, kind := range []mdbx.TreeTopKindV1{mdbx.TreeTopEmptyV1, mdbx.TreeTopLeafV1, mdbx.TreeTopBranchV1} {
+			rows := erBase(t, 3)
+			rows[0] = rows[0].with(mdbx.LogicalCounterValue(count*56, count))
+			rows[1] = rows[1].with(erRoot(t, 1, true, func(b *mdbx.RootBindingV1) {
+				switch kind {
+				case mdbx.TreeTopEmptyV1:
+					b.Top, b.RootDigest = mdbx.TreeTopV1{}, canonicalUTXORoot(nil)
+				case mdbx.TreeTopBranchV1:
+					b.Top = mdbx.TreeTopV1{Kind: kind, Node: &mdbx.TreeNodeIDV1{Kind: mdbx.TreeNodeBranchV1}}
+				}
+			}))
+			if uint64(kind) == count {
+				erWant(t, rows, LimitsV1{}, 947, 56)
+			} else {
+				erReject(t, rows[:1], rows[1], 'i', 3)
+			}
+		}
+	}
+	rows := erBase(t, 3)
+	rows[0] = rows[0].with(mdbx.LogicalCounterValue(0, 0))
+	rows[1] = rows[1].with(erRoot(t, 1, true, func(b *mdbx.RootBindingV1) { b.Top = mdbx.TreeTopV1{} }))
+	erReject(t, rows[:1], rows[1], 'i', 3)
 	for _, i := range []int{1, 3} {
 		rows := erBase(t, 3)
 		valid := rows[i]
@@ -775,6 +804,18 @@ func erImport(t *testing.T, rows []entryTestRow, field string) {
 }
 
 func erOrder(t *testing.T) {
+	pre := erRoles(t, 1, 2, 0)
+	zHash := [32]byte{}
+	header := erRow(6, 1, 0, zHash, 1)
+	genesis := append(slices.Clone(pre), header)
+	genesis = append(genesis, erCapture(3, 1, [32]byte{2}, 150, false)...)
+	erWant(t, genesis, LimitsV1{}, 148+148+150, 0)
+	erReject(t, genesis[:5], erCapture(3, 0, [32]byte{2}, 150, false)[0], 'a', 0)
+	erReject(t, pre, erUndo(5, 1, 0, [32]byte{1})[0], 'a', 0)
+	pre[0] = pre[0].with(mdbx.LogicalCounterValue(0, 0))
+	pre[1] = pre[1].with(erRoot(t, 0, false, nil))
+	pre[1].IndexCount, header.Count = 0, 0
+	erReject(t, pre, header, 'a', 0)
 	rows := erObsolete(t, "expanded")
 	z, h := [32]byte{}, [32]byte{9}
 	s6, s7, s9, s11, s19, s17, s20 := erIndex(rows, 6), erIndex(rows, 7), erIndex(rows, 9), erIndex(rows, 11), erIndex(rows, 19), erIndex(rows, 17), erIndex(rows, 20)
@@ -894,7 +935,7 @@ func erUndoPrefix(t *testing.T, s uint8) ([]entryTestRow, uint64, uint64, [32]by
 	case 5:
 		return rows[:4], 1, 1, [32]byte{1}
 	case 9:
-		return rows[:erIndex(rows, 9)], 1, 0, [32]byte{6}
+		return rows[:erIndex(rows, 9)+1], 1, 1, [32]byte{1}
 	case 10:
 		owed := erOwed(t, false)
 		i := erIndex(owed, 10)
@@ -906,9 +947,37 @@ func erUndoPrefix(t *testing.T, s uint8) ([]entryTestRow, uint64, uint64, [32]by
 }
 
 func erUndoFailures(t *testing.T) {
+	rows := erBase(t, 3)
+	i := erIndex(rows, 9)
+	for _, offset := range []int{9, 24, 28, 32} {
+		row := rows[i].with(bytes.Clone(rows[i].value))
+		row.value[offset]++
+		erReject(t, rows[:i], row, 'i', 3, rows[i])
+	}
+	for _, imported := range []bool{false, true} {
+		for _, vout := range []uint32{1023, 1024} {
+			rows := erBase(t, 3)
+			if imported {
+				erImport(t, rows, "current only")
+			}
+			entry := erIndex(rows, 5) + 1
+			binary.BigEndian.PutUint32(rows[entry].Key[37:], 1023)
+			binary.BigEndian.PutUint32(rows[entry].Key[73:], vout)
+			if imported || vout == 1023 {
+				erWant(t, rows, LimitsV1{}, 947, 56)
+			} else {
+				erReject(t, rows[:entry], rows[entry], 'i', 3)
+			}
+		}
+	}
 	for _, s := range []uint8{5, 9, 10, 22} {
 		t.Run(fmt.Sprint(s), func(t *testing.T) {
 			base, g, h, hash := erUndoPrefix(t, s)
+			empty := erUndo(s, g, h, hash)[0]
+			binary.BigEndian.PutUint32(empty.value[25:], 1)
+			closed := newEntryRetainedReducerV1(LimitsV1{})
+			erFeed(t, &closed, append(slices.Clone(base), empty))
+			logicalMDBXAssert(t, !closed.undoOpen, "empty undo remains open")
 			for _, tc := range []struct {
 				name        string
 				at, advance int
@@ -936,6 +1005,14 @@ func erUndoFailures(t *testing.T) {
 				{"entry too short", 1, 1, 2, func(e *entryTestRow) { e.Length = 19 }},
 				{"entry too long", 1, 1, 2, func(e *entryTestRow) { e.Length = 65561 }},
 				{"entry encoding", 1, 1, 3, func(e *entryTestRow) { e.value[19] = 2 }},
+				{"input index", 1, 1, 3, func(e *entryTestRow) { binary.BigEndian.PutUint32(e.Key[37:], 1024) }},
+				{"same block output", 1, 1, 3, func(e *entryTestRow) { binary.LittleEndian.PutUint64(e.value[11:], h) }},
+				{"future output", 1, 1, 3, func(e *entryTestRow) { binary.LittleEndian.PutUint64(e.value[11:], h+1) }},
+				{"coinbase only spends", 0, 0, 3, func(e *entryTestRow) { binary.BigEndian.PutUint32(e.value[25:], 1) }},
+				{"too many inputs", 0, 0, 3, func(e *entryTestRow) {
+					binary.BigEndian.PutUint32(e.value[25:], 2)
+					binary.BigEndian.PutUint32(e.value[29:], 1025)
+				}},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					sizes := []int{0, 1}
@@ -1300,7 +1377,9 @@ func erNative(s, a, role, access, obs uint8) mdbx.EntryInventoryFailureV1 {
 			f.Hash = [32]byte{}
 		}
 	case 5:
-		f.Height = 0
+		if s == 28 {
+			f.Height = 0
+		}
 		f.Key = erKey(5, 0, 40)
 		copy(f.Key[8:], f.Hash[:])
 	case 8:
@@ -1479,6 +1558,10 @@ func erNativeUndoSeeks(t *testing.T) {
 		badManifest[32] = 1
 		badEntry := bytes.Clone(entry)
 		badEntry[32] = 0
+		badInput := bytes.Clone(entry)
+		binary.BigEndian.PutUint32(badInput[37:], 1024)
+		lastInput := bytes.Clone(entry)
+		binary.BigEndian.PutUint32(lastInput[37:], 1023)
 		for _, tc := range []struct {
 			name       string
 			key        []byte
@@ -1486,6 +1569,9 @@ func erNativeUndoSeeks(t *testing.T) {
 		}{
 			{"after manifest", manifest, 1, owner.transient},
 			{"after entry", entry, 1, owner.transient},
+			{"after last input", lastInput, 1, owner.transient},
+			{"after invalid input", badInput, 1, 'a'},
+			{"reached invalid input", badInput[:77], 4, owner.positive},
 			{"manifest successor with wrong tag", badManifest, 1, 'a'},
 			{"entry successor with wrong tag", badEntry, 1, 'a'},
 			{"nonzero successor suffix", append(bytes.Clone(undo[0].Key), 1), 1, 'a'},
@@ -1545,7 +1631,9 @@ func erNativeUndoEntryReads(t *testing.T) {
 			edit  func(*mdbx.EntryInventoryFailureV1)
 		}{
 			{"entry", owner.class, func(*mdbx.EntryInventoryFailureV1) {}},
+			{"genesis entry", 'a', func(f *mdbx.EntryInventoryFailureV1) { f.Height = 0 }},
 			{"entry tx zero", owner.class, func(f *mdbx.EntryInventoryFailureV1) { clear(f.Key[33:37]) }},
+			{"entry input above limit", owner.class, func(f *mdbx.EntryInventoryFailureV1) { binary.BigEndian.PutUint32(f.Key[37:], 1024) }},
 			{"entry tx above limit", owner.class, func(f *mdbx.EntryInventoryFailureV1) { binary.BigEndian.PutUint32(f.Key[33:37], 1_545_454) }},
 			{"wrong tag", 'a', func(f *mdbx.EntryInventoryFailureV1) { f.Key[32] = 0 }},
 			{"different hash", 'a', func(f *mdbx.EntryInventoryFailureV1) { f.Key[0]++ }},
@@ -1620,6 +1708,16 @@ func erNativeMatrix(t *testing.T) {
 		{28, 5, 1, 1, "caai"},
 		{28, 5, 2, 1, "caai"},
 	}
+	for _, test := range slices.Clone(cases) {
+		for access := uint8(1); access <= 3; access++ {
+			missing := request{test.s, test.a, test.r, access, "aaaa"}
+			if !slices.ContainsFunc(cases, func(c request) bool {
+				return c.s == missing.s && c.a == missing.a && c.r == missing.r && c.access == missing.access
+			}) {
+				cases = append(cases, missing)
+			}
+		}
+	}
 	for _, test := range cases {
 		for i := range test.classes {
 			t.Run(fmt.Sprintf("%d-%d-%d/%d-%d", test.s, test.a, test.r, test.access, i+1), func(t *testing.T) {
@@ -1627,7 +1725,7 @@ func erNativeMatrix(t *testing.T) {
 				if f.Source == 20 && f.Observation == 4 {
 					f.ProjectedHeaderCanonical = true
 				}
-				erNativeWant(t, &entryRetainedReducerV1{}, &f, nil, test.classes[i], f.SourceError)
+				erNativeWant(t, &entryRetainedReducerV1{}, &f, raw, test.classes[i], f.SourceError)
 				if f.Observation == 1 && test.classes[i] == 'c' {
 					t.Run("integrity", func(t *testing.T) {
 						f.SourceError = integrity
@@ -1640,6 +1738,20 @@ func erNativeMatrix(t *testing.T) {
 }
 
 func erNativeRequired(t *testing.T) {
+	raw := fmt.Errorf("visitor: %w", syscall.EIO)
+	for _, owner := range []struct{ s, a, role, access, obs, class uint8 }{
+		{5, 8, 1, 1, 2, 'a'}, {5, 8, 1, 2, 1, 'a'}, {5, 8, 1, 3, 1, 'a'},
+		{9, 8, 1, 1, 2, 'i'}, {9, 8, 1, 2, 1, 'c'}, {10, 8, 1, 3, 1, 'c'},
+		{11, 6, 0, 1, 2, 'a'}, {12, 7, 0, 1, 2, 'a'}, {13, 9, 0, 1, 2, 'a'},
+		{14, 7, 0, 1, 2, 'a'}, {15, 9, 0, 1, 2, 'a'}, {7, 7, 1, 1, 2, 'i'},
+	} {
+		f := erNative(owner.s, owner.a, owner.role, owner.access, owner.obs)
+		f.Height = 0
+		if owner.a == 9 {
+			binary.BigEndian.PutUint64(f.Key[8:], 0)
+		}
+		erNativeWant(t, &entryRetainedReducerV1{}, &f, raw, owner.class, f.SourceError)
+	}
 	ioCause := fmt.Errorf("read: %w", syscall.EIO)
 	integrity := fmt.Errorf("read: %w", &mdbx.EngineError{Class: mdbx.EngineIntegrity, Operation: "get"})
 	for _, tc := range []struct {

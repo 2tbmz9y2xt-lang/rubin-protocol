@@ -74,7 +74,9 @@ type entryRetainedReducerV1 struct {
 	undo                      cleanupUndoHealth
 	last, capture, projection entryRetainedPointV1
 	obsolete                  uint64
-	rawKey                    []byte
+	rawKey                    [entryRetainedMaxKeyV1]byte
+	rawLength                 int
+	currentFullHistory        bool
 	source, rawSource         uint8
 	undoOpen, captured        bool
 }
@@ -89,7 +91,7 @@ func newEntryRetainedReducerV1(limits LimitsV1) entryRetainedReducerV1 {
 
 // releaseV1 drops temporary value and outpoint backing.
 func (r *entryRetainedReducerV1) releaseV1() {
-	r.arena, r.undo.outpoints, r.rawKey = nil, nil, nil
+	r.arena, r.undo.outpoints, r.rawLength = nil, nil, 0
 }
 
 // entryRetainedPointOfV1 copies only the immutable identity of an event.
@@ -151,7 +153,7 @@ func entryRetainedRowTagsV1(row mdbx.EntryInventoryRowV1) bool {
 
 // entryRetainedRowShapeV1 validates the metadata the producer exposes with each event.
 func entryRetainedRowShapeV1(row mdbx.EntryInventoryRowV1) bool {
-	if row.Height > math.MaxUint32 || !row.Present && row.Length != 0 {
+	if !entryRetainedHeightV1(row.Source, row.Height) || !row.Present && row.Length != 0 {
 		return false
 	}
 	switch row.Source {
@@ -289,7 +291,7 @@ func (r *entryRetainedReducerV1) canonicalOrderV1(row mdbx.EntryInventoryRowV1) 
 // aggregateOrderV1 accepts the tip-down old undo prefix and the exact aggregate count.
 func (r *entryRetainedReducerV1) aggregateOrderV1(row mdbx.EntryInventoryRowV1) bool {
 	if row.Source == 6 {
-		return row.Count == r.values.Current.J
+		return row.Count != 0 && row.Count == r.values.Current.J
 	}
 	return row.Source == 5 && (r.source == 4 || row.Height < r.last.height)
 }
@@ -352,7 +354,7 @@ func (r *entryRetainedReducerV1) rawOrderV1(row mdbx.EntryInventoryRowV1) bool {
 		return true
 	case 16, 17, 18, 23:
 		return row.Source > r.rawSource ||
-			row.Source == r.rawSource && bytes.Compare(row.Key, r.rawKey) > 0
+			row.Source == r.rawSource && bytes.Compare(row.Key, r.rawKey[:r.rawLength]) > 0
 	default:
 		return false
 	}
@@ -367,9 +369,9 @@ func (r *entryRetainedReducerV1) advanceV1(row mdbx.EntryInventoryRowV1) {
 	case 13, 15:
 		r.captured = true
 	case 19:
-		r.obsolete, r.rawSource = row.Generation, 0
+		r.obsolete, r.rawSource, r.rawLength = row.Generation, 0, 0
 	case 16, 17, 18, 23:
-		r.rawSource, r.rawKey = row.Source, append(r.rawKey[:0], row.Key...)
+		r.rawSource, r.rawLength = row.Source, copy(r.rawKey[:], row.Key)
 		if row.Source == 17 {
 			r.projection = entryRetainedPointV1{}
 			if row.Projection == 3 {
@@ -528,6 +530,9 @@ func (r *entryRetainedReducerV1) bindingV1(role *EntryRetainedRoleMetricsV1, row
 	role.J, role.BindingLength = row.IndexCount, uint16(min(row.Length, uint64(len(role.Binding))))
 	clear(role.Binding[:])
 	copy(role.Binding[:], value)
+	if row.Role == 1 {
+		r.currentFullHistory = root.Assurance.Kind == mdbx.TreeAssuranceFullHistoryV1
+	}
 	return nil
 }
 
@@ -540,7 +545,18 @@ func entryRetainedBindingV1(role *EntryRetainedRoleMetricsV1, row mdbx.EntryInve
 	if root.Endpoint.Kind == mdbx.TreeEndpointPreGenesisV1 {
 		return role.S == 0 && role.N == 0 && row.IndexCount == 0
 	}
-	return row.IndexCount == root.Endpoint.Height+1
+	return row.IndexCount == root.Endpoint.Height+1 && entryRetainedTopV1(role.N, root)
+}
+
+func entryRetainedTopV1(count uint64, root *mdbx.RootBindingV1) bool {
+	switch count {
+	case 0:
+		return root.Top.Kind == mdbx.TreeTopEmptyV1 && root.RootDigest == canonicalUTXORoot(nil)
+	case 1:
+		return root.Top.Kind == mdbx.TreeTopLeafV1
+	default:
+		return root.Top.Kind == mdbx.TreeTopBranchV1
+	}
 }
 
 // pairV1 compares origins and shared import provenance without retaining decoded objects.
@@ -567,8 +583,8 @@ func entryRetainedImportsV1(current, lag *mdbx.TreeImportReferenceV1) bool {
 // undoValueV1 checks increasing coordinates and closes a complete family in its final callback.
 func (r *entryRetainedReducerV1) undoValueV1(row mdbx.EntryInventoryRowV1, value []byte) (uint64, error) {
 	if len(row.Key) == 33 {
-		if value[0] != 1 {
-			return 0, errors.New("invalid ENTRY undo version")
+		if !entryRetainedManifestV1(row.Height, value) {
+			return 0, errors.New("invalid ENTRY undo manifest")
 		}
 		r.undo.height = row.Height
 	} else if len(r.undo.outpoints) != 0 && bytes.Compare(row.Key[33:41], r.undo.previous[:]) <= 0 {
@@ -583,7 +599,30 @@ func (r *entryRetainedReducerV1) undoValueV1(row mdbx.EntryInventoryRowV1, value
 	if len(row.Key) == 33 {
 		return 0, nil
 	}
-	return RetainedStateEntryChargeV1(value)
+	return r.undoEntryChargeV1(row, value)
+}
+
+func (r *entryRetainedReducerV1) undoEntryChargeV1(row mdbx.EntryInventoryRowV1, value []byte) (uint64, error) {
+	if binary.BigEndian.Uint32(row.Key[37:41]) >= MAX_TX_INPUTS {
+		return 0, errors.New("invalid ENTRY undo input index")
+	}
+	if row.Source != 22 && r.currentFullHistory && binary.BigEndian.Uint32(row.Key[73:77]) >= MAX_TX_OUTPUTS {
+		return 0, errors.New("invalid ENTRY undo output index")
+	}
+	charge, err := RetainedStateEntryChargeV1(value)
+	if err == nil && binary.LittleEndian.Uint64(value[len(value)-9:]) >= row.Height {
+		return 0, errors.New("invalid ENTRY undo creation height")
+	}
+	return charge, err
+}
+
+func entryRetainedManifestV1(height uint64, value []byte) bool {
+	tx := uint64(binary.BigEndian.Uint32(value[25:29]))
+	spent := uint64(binary.BigEndian.Uint32(value[29:33]))
+	if value[0] != 1 || tx == 0 || spent > (tx-1)*MAX_TX_INPUTS {
+		return false
+	}
+	return height != 0 || tx == 1 && [16]byte(value[9:25]) == ([16]byte{})
 }
 
 // closeUndoV1 checks outpoint distinctness and frees the vector at the closing entry.
@@ -774,7 +813,7 @@ func entryRetainedHeaderOwnerV1(f *mdbx.EntryInventoryFailureV1) bool {
 
 // entryRetainedFailureKeyV1 checks the identity carried by the actual request.
 func entryRetainedFailureKeyV1(f *mdbx.EntryInventoryFailureV1) bool {
-	if (f.Generation == 0) != (f.Source == 25) || f.Height > math.MaxUint32 {
+	if (f.Generation == 0) != (f.Source == 25) || !entryRetainedHeightV1(f.Source, f.Height) {
 		return false
 	}
 	if f.Access == 2 {
@@ -787,6 +826,11 @@ func entryRetainedFailureKeyV1(f *mdbx.EntryInventoryFailureV1) bool {
 		return entryRetainedFailureUnlocatedV1(f) && bytes.Equal(f.Key, []byte{2})
 	}
 	return entryRetainedFailurePointV1(f)
+}
+
+func entryRetainedHeightV1(source uint8, height uint64) bool {
+	suffix := source == 5 || source >= 11 && source <= 15
+	return height <= math.MaxUint32 && (!suffix || height != 0)
 }
 
 // entryRetainedFailureUnlocatedV1 recognizes requests without a block identity.
@@ -847,8 +891,12 @@ func entryRetainedFailureUndoSeekV1(f *mdbx.EntryInventoryFailureV1) bool {
 	if last != 77 {
 		return true
 	}
-	txIndex := binary.BigEndian.Uint32(f.Key[33:37])
-	return txIndex >= 1 && txIndex < 1_545_454
+	return f.Height != 0 && entryRetainedUndoCoordinateV1(f.Key)
+}
+
+func entryRetainedUndoCoordinateV1(key []byte) bool {
+	txIndex := binary.BigEndian.Uint32(key[33:37])
+	return txIndex >= 1 && txIndex < 1_545_454 && binary.BigEndian.Uint32(key[37:41]) < MAX_TX_INPUTS
 }
 
 // entryRetainedFailureNodeKeyV1 distinguishes malformed reached nodes from transient seeks.
@@ -889,7 +937,7 @@ func entryRetainedFailurePointV1(f *mdbx.EntryInventoryFailureV1) bool {
 	case 3:
 		return entryRetainedFailureStateKeyV1(f)
 	case 8:
-		return entryRetainedUndoKeyV1(f.Key, f.Hash) && (f.Access == 3 || len(f.Key) == 33)
+		return entryRetainedUndoKeyV1(f.Key, f.Hash) && (len(f.Key) == 33 || f.Access == 3 && f.Height != 0)
 	default:
 		return bytes.Equal(f.Key, f.Hash[:])
 	}

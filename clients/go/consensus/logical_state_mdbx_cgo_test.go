@@ -917,13 +917,13 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	entryTypes[entryValues.Obj()] = true
 	reducer := consensusPackage.Scope().Lookup("entryRetainedReducerV1")
 	logicalMDBXAssert(t, reducer != nil, "ENTRY reducer receiver")
+	entryTypes[reducer] = true
 	entryMethods := types.NewMethodSet(types.NewPointer(reducer.Type()))
 	for _, name := range []string{"stepV1", "finalizeV1", "releaseV1"} {
 		method := entryMethods.Lookup(consensusPackage, name)
 		logicalMDBXAssert(t, method != nil && filepath.Base(fset.Position(method.Obj().Pos()).Filename) == entrySource, "ENTRY reducer method %s", name)
 		entryTypes[method.Obj()] = true
 	}
-	entryRetainedCensusUses(t, fset, info, entryTypes, entrySource)
 	names, declared, resolved := map[string]bool{"newLogicalMDBXStateView": true, "newLogicalMDBXMetadata": true, "logicalMDBXPlanToBatch": true, "genesisMDBXBatch": true, "Counters": true, "Lookup": true}, map[types.Object]bool{}, map[string]bool{}
 	for ident, object := range info.Defs {
 		if names[ident.Name] && object != nil && strings.HasSuffix(fset.Position(ident.Pos()).Filename, "logical_state_mdbx_cgo.go") {
@@ -948,14 +948,15 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	}
 	approved := map[string]int{}
 	recheck := 0
-	enclosing := func(n ast.Node) string {
+	enclosing := func(n ast.Node) *ast.FuncDecl {
 		for n = parents[n]; n != nil; n = parents[n] {
 			if fn, ok := n.(*ast.FuncDecl); ok {
-				return fn.Name.Name
+				return fn
 			}
 		}
-		return ""
+		return nil
 	}
+	entryRetainedCensusUses(t, fset, info, entryTypes, entrySource, enclosing)
 	for ident, object := range info.Uses {
 		if declared[object] {
 			var owner string
@@ -983,7 +984,8 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 			// The sole non-test reference is the direct same-file call inside the exported recheck adapter.
 			call, direct := parents[ident].(*ast.CallExpr)
 			recheck++
-			logicalMDBXAssert(t, direct && call.Fun == ident && enclosing(ident) == "RecheckSelectedSideMDBX" && strings.HasSuffix(fset.Position(ident.Pos()).Filename, "selected_side_damage_mdbx_cgo.go"), "selected side damage lost dormancy: production consumer at %s", fset.Position(ident.Pos()))
+			fn := enclosing(ident)
+			logicalMDBXAssert(t, direct && call.Fun == ident && fn != nil && fn.Name.Name == "RecheckSelectedSideMDBX" && strings.HasSuffix(fset.Position(ident.Pos()).Filename, "selected_side_damage_mdbx_cgo.go"), "selected side damage lost dormancy: production consumer at %s", fset.Position(ident.Pos()))
 		}
 		resolved[fset.Position(ident.Pos()).Filename] = true
 	}
@@ -1038,7 +1040,7 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 			uses := &types.Info{Uses: map[*ast.Ident]types.Object{}, Defs: map[*ast.Ident]types.Object{}}
 			checker := &types.Config{FakeImportC: true, DisableUnusedImportCheck: true, Error: func(error) {}, Importer: logicalMDBXStubImporter{native: native, consensus: consensusPackage}}
 			_, _ = checker.Check(name, fset, parsed, uses)
-			entryRetainedCensusUses(t, fset, uses, entryTypes, entrySource)
+			entryRetainedCensusUses(t, fset, uses, entryTypes, entrySource, nil)
 			if scope != "node" && scope != "cmd" {
 				continue
 			}
@@ -1076,11 +1078,21 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	}
 }
 
-func entryRetainedCensusUses(t *testing.T, fset *token.FileSet, info *types.Info, objects map[types.Object]bool, source string) {
+func entryRetainedCensusUses(t *testing.T, fset *token.FileSet, info *types.Info, objects map[types.Object]bool, source string, enclosing func(ast.Node) *ast.FuncDecl) {
 	t.Helper()
 	for id, obj := range info.Uses {
+		if !objects[obj] {
+			continue
+		}
 		position := fset.Position(id.Pos())
-		logicalMDBXAssert(t, !objects[obj] || position.Filename == source, "ENTRY reducer consumer at %s", position)
+		logicalMDBXAssert(t, position.Filename == source && enclosing != nil, "ENTRY reducer consumer at %s", position)
+		fn := enclosing(id)
+		if obj.Name() == "entryRetainedReducerV1" {
+			logicalMDBXAssert(t, fn != nil && fn.Name.Name != "init", "ENTRY reducer initialization at %s", position)
+		}
+		if _, callable := obj.(*types.Func); callable {
+			logicalMDBXAssert(t, obj.Name() == "releaseV1" && fn != nil && fn.Name.Name == "finalizeV1" && objects[info.Defs[fn.Name]], "ENTRY reducer call at %s", position)
+		}
 	}
 }
 
@@ -1428,7 +1440,10 @@ const(StorageProfileArchiveV1 StorageProfileV1=2; StorageLifecycleStableV1 Stora
 type StorageAuthorityV1 struct{Version uint8; ActiveProfile StorageProfileV1; B,U,ActiveGenerationID,NextGenerationID uint64; Phase StoragePhaseV1; Lifecycle StorageLifecycleV1; Cleanup *CleanupV1; SelectedSide *SelectedSideV1; DetachedSuffix *DetachedSuffixV1}
 type TreeAuthorityV1 struct{Authority StorageAuthorityV1; LagGenerationID uint64}
 func (*Reader) ReadTreeAuthorityV1()(TreeAuthorityV1,bool,error){return TreeAuthorityV1{},false,nil}
-type RootBindingV1 struct{DatabaseID,ChainID,GenesisHash [32]byte; Endpoint TreeEndpointV1; Assurance TreeAssuranceV1}
+type TreeTopKindV1 uint8
+const(TreeTopEmptyV1 TreeTopKindV1=iota; TreeTopLeafV1; TreeTopBranchV1)
+type TreeTopV1 struct{Kind TreeTopKindV1; Node *TreeNodeIDV1}
+type RootBindingV1 struct{DatabaseID,ChainID,GenesisHash,RootDigest [32]byte; Endpoint TreeEndpointV1; Assurance TreeAssuranceV1; Top TreeTopV1}
 type TreeAssuranceKindV1 uint8
 const(TreeAssuranceFullHistoryV1 TreeAssuranceKindV1=1; TreeAssuranceImportedBaseV1 TreeAssuranceKindV1=2)
 type TreeOriginalRoleV1 uint8
