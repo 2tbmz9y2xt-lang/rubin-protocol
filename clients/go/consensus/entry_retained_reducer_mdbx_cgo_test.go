@@ -705,6 +705,8 @@ func erBindings(t *testing.T) {
 				switch kind {
 				case mdbx.TreeTopEmptyV1:
 					b.Top, b.RootDigest = mdbx.TreeTopV1{}, canonicalUTXORoot(nil)
+				case mdbx.TreeTopLeafV1:
+					return
 				case mdbx.TreeTopBranchV1:
 					b.Top = mdbx.TreeTopV1{Kind: kind, Node: &mdbx.TreeNodeIDV1{Kind: mdbx.TreeNodeBranchV1}}
 				}
@@ -1755,10 +1757,18 @@ func erNativeRequired(t *testing.T) {
 	})
 	raw := fmt.Errorf("visitor: %w", syscall.EIO)
 	for _, owner := range []struct{ s, a, role, access, obs, class uint8 }{
-		{5, 8, 1, 1, 2, 'a'}, {5, 8, 1, 2, 1, 'a'}, {5, 8, 1, 3, 1, 'a'},
-		{9, 8, 1, 1, 2, 'i'}, {9, 8, 1, 2, 1, 'c'}, {10, 8, 1, 3, 1, 'c'},
-		{11, 6, 0, 1, 2, 'a'}, {12, 7, 0, 1, 2, 'a'}, {13, 9, 0, 1, 2, 'a'},
-		{14, 7, 0, 1, 2, 'a'}, {15, 9, 0, 1, 2, 'a'}, {7, 7, 1, 1, 2, 'i'},
+		{5, 8, 1, 1, 2, 'a'},
+		{5, 8, 1, 2, 1, 'a'},
+		{5, 8, 1, 3, 1, 'a'},
+		{9, 8, 1, 1, 2, 'i'},
+		{9, 8, 1, 2, 1, 'c'},
+		{10, 8, 1, 3, 1, 'c'},
+		{11, 6, 0, 1, 2, 'a'},
+		{12, 7, 0, 1, 2, 'a'},
+		{13, 9, 0, 1, 2, 'a'},
+		{14, 7, 0, 1, 2, 'a'},
+		{15, 9, 0, 1, 2, 'a'},
+		{7, 7, 1, 1, 2, 'i'},
 	} {
 		f := erNative(owner.s, owner.a, owner.role, owner.access, owner.obs)
 		f.Height = 0
