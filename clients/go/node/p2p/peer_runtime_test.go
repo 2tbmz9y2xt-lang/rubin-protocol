@@ -240,13 +240,17 @@ func TestPeerWriteSameAddressReplacement(t *testing.T) {
 	const addr = "configured.example:19111"
 	old := registryPeer(h, addr, "198.51.100.1:1")
 	mustRegister(t, h, old)
-	old.conn.(*scriptedConn).writes = []scriptedRead{{err: syscall.EPIPE}}
+	oldConn, ok := old.conn.(*scriptedConn)
+	require(t, ok, "original socket is %T", old.conn)
+	oldConn.writes = []scriptedRead{{err: syscall.EPIPE}}
 	requireEqual[error](t, old.sendOptional(messageGetAddr, nil), syscall.EPIPE, "original sender")
 	replacement := registryPeer(h, addr, "198.51.100.2:2")
 	mustRegister(t, h, replacement)
 	must(t, replacement.send(messagePing, nil), "send through replacement")
 	requireEqual(t, old.send(messagePing, nil), net.ErrClosed, "send through old connection")
-	frames := readWrittenFrames(t, &replacement.conn.(*scriptedConn).Buffer)
+	newConn, ok := replacement.conn.(*scriptedConn)
+	require(t, ok, "replacement socket is %T", replacement.conn)
+	frames := readWrittenFrames(t, &newConn.Buffer)
 	requireEqual(t, len(frames), 1, "replacement frame count")
 	requireEqual(t, frames[0].Command, messagePing, "replacement command")
 }
