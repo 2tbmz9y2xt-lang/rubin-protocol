@@ -457,21 +457,23 @@ func (r *BodyRound) checkAdmitLocked(ctx context.Context, ctxDone, roundDone <-c
 			return nil, bodyCutoff{}, bodyEndReason{err: errServiceClosed}
 		}
 		ended := bodyChanClosed(roundDone)
-		if ended && r.needsEndSample(cutoff) {
-			continue
-		}
 		if reason := r.admissionRefusalLocked(ctx, ctxDone, ended, session, cutoff); reason.active() {
 			return nil, bodyCutoff{}, reason
 		}
-		if r.sweepForAdmissionLocked(cutoff) {
+		var resampled bool
+		if cutoff.overlap {
+			cutoff.resampled = &resampled
+		}
+		r.service.bodyRequester.retireEndedLocked(cutoff)
+		if !resampled {
 			return session, cutoff, bodyEndReason{}
 		}
 	}
 }
 
 func (r *BodyRound) admissionRefusalLocked(ctx context.Context, ctxDone <-chan struct{}, ended bool, session *bodySession, cutoff bodyCutoff) bodyEndReason {
-	if ended {
-		r.recordEndLocked(cutoff)
+	if ended && r.terminalAdmissionLocked(cutoff) == errServiceClosed {
+		return bodyEndReason{err: errServiceClosed}
 	}
 	if bodyChanClosed(ctxDone) {
 		return bodyEndReason{ctx: ctx}
@@ -485,24 +487,21 @@ func (r *BodyRound) admissionRefusalLocked(ctx context.Context, ctxDone <-chan s
 	if !bodyClockUsable(cutoff.at, r.admissionTime) {
 		return bodyEndReason{err: errBodyPolicy}
 	}
+	if cutoff.at.After(r.roundDeadline) {
+		return bodyEndReason{err: r.terminalAdmissionLocked(cutoff)}
+	}
 	return bodyEndReason{}
 }
 
-func (r *BodyRound) sweepForAdmissionLocked(cutoff bodyCutoff) bool {
-	if r.expiredAt(cutoff) {
-		if r.needsEndSample(cutoff) {
-			return false
-		}
-		r.captureEndLocked(cutoff)
+func (r *BodyRound) terminalAdmissionLocked(cutoff bodyCutoff) error {
+	r.recordEndLocked(cutoff)
+	if r.end.roundID != 0 {
+		return errBodyRoundDeadline
 	}
-	if !cutoff.overlap {
-		r.service.bodyRequester.retireEndedLocked(cutoff)
-		return true
+	if r.closed {
+		return errBodyPolicy
 	}
-	var resampled bool
-	cutoff.resampled = &resampled
-	r.service.bodyRequester.retireEndedLocked(cutoff)
-	return !resampled
+	return errServiceClosed
 }
 
 func (r *BodyRound) admitLocked(ctx context.Context, ctxDone, roundDone <-chan struct{}, sourceID string, spec bodyRequestSpec) (*bodyAttempt, *peer, bodyEndReason) {

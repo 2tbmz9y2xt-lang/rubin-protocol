@@ -439,9 +439,12 @@ func TestBodyRequesterBackoff(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		start, bad time.Time
+		expired    bool
 	}{
-		{"zero wall sample", mono.Round(0), time.Time{}},
-		{"lost monotonic reading", mono, mono.Round(0)},
+		{"zero wall sample", mono.Round(0), time.Time{}, false},
+		{"lost monotonic reading", mono, mono.Round(0), false},
+		{"zero after expired observation", mono.Round(0), time.Time{}, true},
+		{"lost domain after expired observation", mono, mono.Round(0), true},
 	} {
 		t.Run(tc.name, inImageBubble(func(t *testing.T) {
 			f, bg := newBodyTestFixture(t, 0), context.Background()
@@ -455,6 +458,16 @@ func TestBodyRequesterBackoff(t *testing.T) {
 			must(t, r.RequestBlock(bg, f.ids[0], target), "initial block")
 			must(t, r.RequestDiscovery(bg, f.ids[0], GetBlocksPayload{}), "initial discovery")
 			now = tc.bad
+			if tc.expired {
+				clock := f.s.cfg.Now
+				f.s.cfg.Now = func() time.Time {
+					f.s.cfg.Now = clock
+					f.addSession(t, "body-new:19111", "192.0.2.89:9", 0)
+					return r.roundDeadline.Add(time.Nanosecond)
+				}
+				requireEqual(t, r.RequestBlock(bg, f.ids[0], target), errBodyPolicy, "invalid terminal resample")
+				require(t, !r.RetireDiscovery(f.ids[0]), "discovery survived terminal observation")
+			}
 			requireEqual(t, r.End(), BodyRoundEnd{}, "unusable terminal sample")
 			requireEqual(t, r.RequestBlock(bg, f.ids[0], target), errBodyRoundClosed, "admission after failed sample")
 			requireEqual(t, r.End(), BodyRoundEnd{}, "repeat invalid sample")
@@ -616,17 +629,10 @@ func TestBodyRequesterBackoff(t *testing.T) {
 		beforeRegistration := f.clock.Now()
 		f.clock.onNextRead(func(now time.Time) time.Time {
 			hookIdx = f.addSession(t, "body-hook:19218", "192.0.2.78:9", 0)
+			f.clock.onRead = func(next time.Time) time.Time { return next.Add(time.Nanosecond) }
 			return now
 		})
-		clock := f.s.cfg.Now
-		observed := clock
-		f.s.cfg.Now = func() time.Time {
-			at := observed()
-			observed = func() time.Time { return f.clock.add(time.Nanosecond) }
-			return at
-		}
 		hookEnd := rHook.End()
-		f.s.cfg.Now = clock
 		f.clock.set(beforeRegistration.Add(limits.RetryBackoff))
 		cutoffCfg := f.config(limits, hookIdx)
 		cutoffCfg.PrevEnd = &hookEnd

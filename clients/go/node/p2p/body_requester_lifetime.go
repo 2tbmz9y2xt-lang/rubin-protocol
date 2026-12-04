@@ -368,10 +368,6 @@ func (r *BodyRound) expiredAt(cutoff bodyCutoff) bool {
 	return bodyClockUsable(cutoff.at, r.roundDeadline) && cutoff.at.After(r.roundDeadline)
 }
 
-func (r *BodyRound) needsEndSample(cutoff bodyCutoff) bool {
-	return cutoff.overlap && r.end.roundID == 0 && bodyClockUsable(cutoff.at, r.admissionTime)
-}
-
 func (r *BodyRound) captureEndLocked(cutoff bodyCutoff) bool {
 	if r.end.roundID != 0 {
 		return false
