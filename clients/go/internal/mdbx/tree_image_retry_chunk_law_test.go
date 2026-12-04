@@ -66,9 +66,7 @@ func tircValidUTXOVal() []byte {
 }
 
 func tircValidNodeVal() []byte {
-	v := make([]byte, 32)
-	v[0] = 0x5a
-	return v
+	return []byte{0x5a, 31: 0}
 }
 
 func tircCounterRec(cur, lag uint64, before bool, val []byte) treeImageRecordLaw {
@@ -216,6 +214,17 @@ func TestTreeImageRetryChunkStreamLaw(t *testing.T) {
 	c56 := tircCounterRec(5, 6, true, one16)
 	u56 := tircUTXORec(5, 6, 1, false, 2, utxoVal)
 	n56 := tircNodeRec(5, 6, 1, false, 2, nodeVal)
+	t.Run("chunk descending rank", func(t *testing.T) {
+		s := treeImageRetryChunkStreamLaw{mode: treeImageModeChunk, targetCur: 5, targetLag: 6, limit: 3}
+		for i, rec := range []treeImageRecordLaw{c56, n56} {
+			if err := s.admitRecord(rec); err != nil {
+				t.Fatalf("admit record %d: %v", i+1, err)
+			}
+		}
+		if err := s.admitRecord(u56); !errors.Is(err, errTreeImageInvalid) {
+			t.Fatalf("admit rank 1 after rank 8 = %v, want errTreeImageInvalid", err)
+		}
+	})
 	cases := []struct {
 		name    string
 		mode    uint8
@@ -293,59 +302,51 @@ func TestTreeImageRetryChunkStreamLaw(t *testing.T) {
 	pair := func(d DBI, k0, k1, v0, v1 []byte, before bool) treeImageRecordLaw {
 		return treeImageRecordLaw{kind: 1, rows: [4]treeImageRowLaw{{dbi: d, key: k0, beforePresent: before, afterKind: 2, literal: v0}, {dbi: d, key: k1, beforePresent: before, afterKind: 2, literal: v1}}}
 	}
-	for _, rec := range []treeImageRecordLaw{
-		pair(dbis[0], tircCounterKey(5), tircCounterKey(6), bigValA, bigValB, true),
-		pair(dbis[1], bigKeyA, bigKeyB, utxoVal, utxoVal, false),
-		pair(dbis[1], tircUTXOKey(5, 7), tircUTXOKey(6, 7), bigValA, bigValB, false),
-		pair(dbis[8], bigKeyA, bigKeyB, nodeVal, nodeVal, false),
-		pair(dbis[8], tircNodeKey(5, 7), tircNodeKey(6, 7), bigValA, bigValB, false),
-	} {
-		s := treeImageRetryChunkStreamLaw{mode: treeImageModeChunk, targetCur: 5, targetLag: 6, limit: 2}
-		if err := s.admitRecord(rec); !errors.Is(err, errTreeImageInvalid) {
-			t.Fatalf("oversized pair = %v, want errTreeImageInvalid", err)
-		}
-	}
 	newDel := func() treeImageRecordLaw { return tircNodeRec(5, 6, 1, true, 1, nil) }
 	badDelCode := tircRecMut(newDel(), func(r *treeImageRecordLaw) { r.rows[0].key[44], r.rows[1].key[44] = 2, 2 })
 	badDelMask := tircRecMut(newDel(), func(r *treeImageRecordLaw) { r.rows[0].key[45], r.rows[1].key[45] = 1, 1 })
-	for _, k := range []uint8{0, 2, 3, 4, 5} {
-		s := treeImageRetryChunkStreamLaw{mode: treeImageModeChunk, targetCur: 5, targetLag: 6, limit: 4}
-		if err := s.admitRecord(tircRecMut(c56, func(r *treeImageRecordLaw) { r.kind = k })); !errors.Is(err, errTreeImageInvalid) {
-			t.Fatalf("kind %d = %v, want errTreeImageInvalid", k, err)
-		}
-	}
-	for i, recs := range [][]treeImageRecordLaw{
-		{tircRecMut(c56, func(r *treeImageRecordLaw) { r.rows[2].beforePresent = true })},
-		{tircRecMut(c56, func(r *treeImageRecordLaw) { r.rows[3].beforePresent = true })},
-		{tircRecMut(c56, func(r *treeImageRecordLaw) { r.consulted.dbi = dbis[0] })},
-		{tircRecMut(c56, func(r *treeImageRecordLaw) { r.consulted.key = []byte{1} })},
-		{tircRecMut(c56, func(r *treeImageRecordLaw) { r.rows[1].dbi = dbis[1] })},
-		{tircRecMut(c56, func(r *treeImageRecordLaw) { r.rows[0].refDBI = dbis[0] })},
-		{tircRecMut(c56, func(r *treeImageRecordLaw) { r.rows[0].refKey = []byte{1} })},
-		{tircRecMut(c56, func(r *treeImageRecordLaw) { r.rows[1].refDBI = dbis[0] })},
-		{tircRecMut(c56, func(r *treeImageRecordLaw) { r.rows[1].refKey = []byte{1} })},
-		{c56, tircRecMut(newDel(), func(r *treeImageRecordLaw) { r.rows[0].literal = []byte{} })},
-		{c56, tircRecMut(newDel(), func(r *treeImageRecordLaw) { r.rows[1].literal = []byte{} })},
-		{c56, tircNodeRec(5, 6, 1, true, 1, nodeVal)},
-		{c56, tircNodeRec(5, 6, 1, true, 99, nodeVal)},
-		{c56, badDelCode},
-		{c56, badDelMask},
-		{tircRecMut(c56, func(r *treeImageRecordLaw) { r.rows[1].beforePresent = false })},
-		{tircRecMut(c56, func(r *treeImageRecordLaw) { r.rows[0].afterKind = 1 })},
-		{tircRecMut(c56, func(r *treeImageRecordLaw) { r.rows[1].afterKind = 1 })},
-		{c56, tircRecMut(u56, func(r *treeImageRecordLaw) { r.rows[1].beforePresent = true })},
-		{c56, tircRecMut(u56, func(r *treeImageRecordLaw) { r.rows[0].afterKind = 1 })},
-		{c56, tircRecMut(u56, func(r *treeImageRecordLaw) { r.rows[1].afterKind = 1 })},
+	badKind := func(kind uint8) treeImageRecordLaw { return tircRecMut(c56, func(r *treeImageRecordLaw) { r.kind = kind }) }
+	for _, tc := range []struct {
+		name        string
+		withCounter bool
+		record      treeImageRecordLaw
+	}{
+		{"oversized counter literal", false, pair(dbis[0], tircCounterKey(5), tircCounterKey(6), bigValA, bigValB, true)},
+		{"oversized UTXO key", false, pair(dbis[1], bigKeyA, bigKeyB, utxoVal, utxoVal, false)},
+		{"oversized UTXO literal", false, pair(dbis[1], tircUTXOKey(5, 7), tircUTXOKey(6, 7), bigValA, bigValB, false)},
+		{"oversized node key", false, pair(dbis[8], bigKeyA, bigKeyB, nodeVal, nodeVal, false)},
+		{"oversized node literal", false, pair(dbis[8], tircNodeKey(5, 7), tircNodeKey(6, 7), bigValA, bigValB, false)},
+		{"kind 0", false, badKind(0)}, {"kind 2", false, badKind(2)}, {"kind 3", false, badKind(3)}, {"kind 4", false, badKind(4)}, {"kind 5", false, badKind(5)},
+		{"used row 2", false, tircRecMut(c56, func(r *treeImageRecordLaw) { r.rows[2].beforePresent = true })},
+		{"used row 3", false, tircRecMut(c56, func(r *treeImageRecordLaw) { r.rows[3].beforePresent = true })},
+		{"consulted rank", false, tircRecMut(c56, func(r *treeImageRecordLaw) { r.consulted.dbi = dbis[0] })},
+		{"consulted key", false, tircRecMut(c56, func(r *treeImageRecordLaw) { r.consulted.key = []byte{1} })},
+		{"mismatched rank", false, tircRecMut(c56, func(r *treeImageRecordLaw) { r.rows[1].dbi = dbis[1] })},
+		{"CURRENT ref rank", false, tircRecMut(c56, func(r *treeImageRecordLaw) { r.rows[0].refDBI = dbis[0] })},
+		{"CURRENT ref key", false, tircRecMut(c56, func(r *treeImageRecordLaw) { r.rows[0].refKey = []byte{1} })},
+		{"LAG ref rank", false, tircRecMut(c56, func(r *treeImageRecordLaw) { r.rows[1].refDBI = dbis[0] })},
+		{"LAG ref key", false, tircRecMut(c56, func(r *treeImageRecordLaw) { r.rows[1].refKey = []byte{1} })},
+		{"CURRENT empty delete literal", true, tircRecMut(newDel(), func(r *treeImageRecordLaw) { r.rows[0].literal = []byte{} })},
+		{"LAG empty delete literal", true, tircRecMut(newDel(), func(r *treeImageRecordLaw) { r.rows[1].literal = []byte{} })},
+		{"nonempty delete literals", true, tircNodeRec(5, 6, 1, true, 1, nodeVal)},
+		{"unknown node after kind with literals", true, tircNodeRec(5, 6, 1, true, 99, nodeVal)},
+		{"delete key code", true, badDelCode},
+		{"delete key mask", true, badDelMask},
+		{"LAG counter absent", false, tircRecMut(c56, func(r *treeImageRecordLaw) { r.rows[1].beforePresent = false })},
+		{"CURRENT counter delete", false, tircRecMut(c56, func(r *treeImageRecordLaw) { r.rows[0].afterKind = 1 })},
+		{"LAG counter delete", false, tircRecMut(c56, func(r *treeImageRecordLaw) { r.rows[1].afterKind = 1 })},
+		{"LAG UTXO present", true, tircRecMut(u56, func(r *treeImageRecordLaw) { r.rows[1].beforePresent = true })},
+		{"CURRENT UTXO delete", true, tircRecMut(u56, func(r *treeImageRecordLaw) { r.rows[0].afterKind = 1 })},
+		{"LAG UTXO delete", true, tircRecMut(u56, func(r *treeImageRecordLaw) { r.rows[1].afterKind = 1 })},
 	} {
 		s := treeImageRetryChunkStreamLaw{mode: treeImageModeChunk, targetCur: 5, targetLag: 6, limit: 4}
-		var err error
-		for _, rec := range recs {
-			if err = s.admitRecord(rec); err != nil {
-				break
+		if tc.withCounter {
+			if err := s.admitRecord(c56); err != nil {
+				t.Fatalf("%s: valid counter refused: %v", tc.name, err)
 			}
 		}
-		if !errors.Is(err, errTreeImageInvalid) {
-			t.Fatalf("guard case %d = %v, want errTreeImageInvalid", i, err)
+		if err := s.admitRecord(tc.record); !errors.Is(err, errTreeImageInvalid) {
+			t.Fatalf("%s admitted with %v, want errTreeImageInvalid", tc.name, err)
 		}
 	}
 }
@@ -365,44 +366,46 @@ func TestTreeImageRangeMergeContinuesToLateErrorV1(t *testing.T) {
 	k0, k1, k2 := tircUTXOKey(5, 1), tircUTXOKey(5, 2), tircUTXOKey(5, 3)
 	sentinel := errors.New("late readback eio")
 	okEq := func(DBI, []byte, uint64) (bool, error) { return true, nil }
-	nextFrom := tircMergeKeysV1
+	maxKey47 := append(tircUTXOKey(5, 1), 1, 2, 3)
+	maxKeyFF := append(tircUTXOKey(5, 0xff)[:8], bytes.Repeat([]byte{0xff}, 39)...)
 	for _, tc := range []struct {
 		name             string
 		oldKeys, curKeys [][]byte
 		badKey           []byte
+		wantErr          error
+		maxKey           uint64
 	}{
-		{"value mismatch before eio", [][]byte{k1, k2}, [][]byte{k1, k2}, k1},
-		{"missing key before eio", [][]byte{k1, k2}, [][]byte{k2}, nil},
-		{"extra key before eio", [][]byte{k2}, [][]byte{k0, k2}, nil},
+		{"value mismatch before eio", [][]byte{k1, k2}, [][]byte{k1, k2}, k1, sentinel, 0},
+		{"missing key before eio", [][]byte{k1, k2}, [][]byte{k2}, nil, sentinel, 0},
+		{"extra key before eio", [][]byte{k2}, [][]byte{k0, k2}, nil, sentinel, 0},
+		{"trailing missing key", [][]byte{k1, k2}, [][]byte{k1}, nil, nil, 0},
+		{"trailing extra key", [][]byte{k1}, [][]byte{k1, k2}, nil, nil, 0},
+		{"early mismatch late match", [][]byte{k1, k2}, [][]byte{k1, k2}, k1, nil, 0},
+		{"extra 47B candidate key", nil, [][]byte{append(tircUTXOKey(5, 1), 1, 2, 3)}, nil, nil, 0},
+		{"largest key size with successor", nil, [][]byte{maxKey47}, nil, nil, 47},
+		{"largest key size at prefix end", nil, [][]byte{maxKeyFF}, nil, nil, 47},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m := newImageRangeMergeV1(5, 6, 0)
-			ops := treeImageMergeOpsV1{nextFrom(tc.oldKeys), nextFrom(tc.curKeys), func(_ DBI, key []byte, _ uint64) (bool, error) {
-				if string(key) == string(k2) {
-					return false, sentinel
+			m := newImageRangeMergeV1(5, 6, tc.maxKey)
+			next := tircMergeKeysV1(tc.curKeys)
+			candidateNext := func(rank uint8, prefix, seek []byte, limit uint64) ([]byte, bool, error) {
+				if tc.maxKey != 0 && uint64(len(seek)) > tc.maxKey {
+					t.Fatalf("seek len %d > %d", len(seek), tc.maxKey)
 				}
-				return tc.badKey == nil || string(key) != string(tc.badKey), nil
+				return next(rank, prefix, seek, limit)
+			}
+			ops := treeImageMergeOpsV1{tircMergeKeysV1(tc.oldKeys), candidateNext, func(_ DBI, key []byte, _ uint64) (bool, error) {
+				if tc.wantErr != nil && bytes.Equal(key, k2) {
+					return false, tc.wantErr
+				}
+				return !bytes.Equal(key, tc.badKey), nil
 			}, math.MaxUint64}
-			if ok, err := m.drainCursorV1(&m.cursors[0][0], nil, ops); ok || !errors.Is(err, sentinel) {
-				t.Fatalf("drain = (%v, %v), want (false, %v)", ok, err, sentinel)
+			if ok, err := m.drainCursorV1(&m.cursors[0][0], nil, ops); ok || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("drain = (%v, %v), want (false, %v)", ok, err, tc.wantErr)
 			}
 		})
 	}
-	for _, tc := range []struct {
-		name             string
-		oldKeys, curKeys [][]byte
-		eq               func(DBI, []byte, uint64) (bool, error)
-	}{
-		{"trailing missing key", [][]byte{k1, k2}, [][]byte{k1}, okEq},
-		{"trailing extra key", [][]byte{k1}, [][]byte{k1, k2}, okEq},
-		{"early mismatch late match", [][]byte{k1, k2}, [][]byte{k1, k2}, func(_ DBI, k []byte, _ uint64) (bool, error) { return string(k) != string(k1), nil }},
-		{"extra 47B candidate key", nil, [][]byte{append(tircUTXOKey(5, 1), 1, 2, 3)}, okEq},
-	} {
-		m := newImageRangeMergeV1(5, 6, 0)
-		if ok, err := m.drainCursorV1(&m.cursors[0][0], nil, treeImageMergeOpsV1{nextFrom(tc.oldKeys), nextFrom(tc.curKeys), tc.eq, math.MaxUint64}); ok || err != nil {
-			t.Fatalf("%s = (%v,%v), want (false,nil)", tc.name, ok, err)
-		}
-	}
+	nextFrom := tircMergeKeysV1
 	errNext := func(uint8, []byte, []byte, uint64) ([]byte, bool, error) { return nil, false, sentinel }
 	mAdv := newImageRangeMergeV1(5, 6, 0)
 	if ok, err := mAdv.advanceRecordV1(1, k2, tircUTXOKey(6, 3), treeImageMergeOpsV1{errNext, nextFrom(nil), okEq, math.MaxUint64}); ok || !errors.Is(err, sentinel) {
@@ -440,22 +443,6 @@ func TestTreeImageRangeMergeContinuesToLateErrorV1(t *testing.T) {
 				t.Fatalf("drain = (%v, %v, calls=%d), want (false, errTreeImageNativeKey, 1)", ok, err, calls)
 			}
 		})
-	}
-	maxKey47, maxKeyFF := append(tircUTXOKey(5, 1), 1, 2, 3), append(tircUTXOKey(5, 0xff)[:8], make([]byte, 39)...)
-	for i := 8; i < len(maxKeyFF); i++ {
-		maxKeyFF[i] = 0xff
-	}
-	for _, extra := range [][]byte{maxKey47, maxKeyFF} {
-		mMax := newImageRangeMergeV1(5, 6, 47)
-		boundedNext := func(rank uint8, prefix, seek []byte, limit uint64) ([]byte, bool, error) {
-			if len(seek) > 47 {
-				t.Fatalf("seek len %d > 47", len(seek))
-			}
-			return nextFrom([][]byte{extra})(rank, prefix, seek, limit)
-		}
-		if ok, err := mMax.drainCursorV1(&mMax.cursors[0][0], nil, treeImageMergeOpsV1{nextFrom(nil), boundedNext, okEq, math.MaxUint64}); ok || err != nil {
-			t.Fatalf("maxKey=47 extra = (%v,%v), want (false,nil)", ok, err)
-		}
 	}
 	kLag1, kLag2 := tircUTXOKey(6, 1), tircUTXOKey(6, 2)
 	for _, bad := range [][]byte{k1, kLag1} {

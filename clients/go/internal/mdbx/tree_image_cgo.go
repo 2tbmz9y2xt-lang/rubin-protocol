@@ -24,7 +24,7 @@ const (
 // The synchronous yield latches its first refusal. Replay exit closes admission before outstanding calls drain.
 type TreeImagePublicationV1 struct {
 	Tag uint8
-	// Authority is admitted when DecodeTreeAuthorityV1 accepts it.
+	// Authority must remain stable during engine reads and pass DecodeTreeAuthorityV1.
 	// Retry and chunk require the owned copy to match the first fingerprint.
 	Authority []byte
 	// RecordLimit is admitted when positive and bounds the number of yielded records per pass.
@@ -46,8 +46,9 @@ type TreeImageRecordV1 struct {
 // Tag 1 installs on an empty tree store or retries from a recovery-required source intent. Tag 2 extends partial IMAGE replay.
 // Argument InvalidInput precedes Concurrency. Store state then yields LocalInvariant, a retained terminal, or InvalidInput on a closed Store.
 // Format StateMismatch precedes snapshot begin and planner errors.
-// After a clean planner, the engine checks the descriptor (InvalidInput), any saved account refusal, stored authority and funding, then mode admission and Replay.
-// Tags 3 and 4 refuse before Replay with Capacity/update/-30417 if valid stored OLD 0x02 cannot be funded, or InvalidInput/update/EINVAL.
+// After a clean planner, descriptor InvalidInput precedes saved account refusal. OLD 0x02 native result and length checks precede funding.
+// Funding an admitted length such as 67 bytes can return Capacity/update/-30417 before decoding can return Integrity.
+// Decoding precedes mode admission and Replay. Tags 3 and 4 with absent or funded, valid OLD 0x02 return InvalidInput/update/EINVAL.
 // Results default to OLD/Prewrite/-1. State refusal preserves retained truth. Clean commit returns NEW/CommitMayHaveCrossed/-1.
 // Definite commit refusal returns OLD/WriteStartedDefinitelyPrecommit/-1 without readback. Crossing readback prefers OLD when both images match.
 // It returns UNKNOWN if neither matches or readback fails. CommitError retains any readback failure.
@@ -55,7 +56,6 @@ type TreeImageRecordV1 struct {
 // section, commit, and cleanup failures retain a terminal error even if close is busy. Thread mismatch can poison the Store with a retained transaction.
 // The original panic or Goexit resumes after callbacks expire, snapshots are cleaned up, and the hold is released.
 // Only a clean precommit unwind with no primary failure leaves the Store open.
-// Keep Authority stable during engine reads and yield the same ordered records and bytes on every Replay.
 // RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8 and Section 6.4.1.9. RUBIN_COMPACT_BLOCKS.md Section 10.
 func (s *Store) UpdateImageV1(account *OperationAccount, planner func(*Reader) (TreeImagePublicationV1, error)) (CommitTruth, UpdateStage, int, error) {
 	return s.treeEntryGateV1(account, planner == nil, "nil UpdateImageV1 callback", func() (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
@@ -524,13 +524,11 @@ func sealImageBudgetV1(budget *treePairReadBudgetV1, authorityLen uint64) error 
 	return budget.requireV1(imageRangeWindowBytesV1)
 }
 
-// treeImageStreamV1 is the synchronous stream validator contract shared by first-install, retry, and chunk passes.
 type treeImageStreamV1 interface {
 	admitRecord(treeImageRecordLaw) error
 	finish() error
 }
 
-// runImageReplayPassV1 runs one Replay pass with fresh expiring Reader and first-install sink guards.
 func runImageReplayPassV1(dbID [32]byte, publication *TreeImagePublicationV1, newReader func() *Reader, onAdmit func(*sync.Mutex, TreeImageRecordV1) (bool, error), onGoexit func(error, bool)) (treeUnwindV1, error, bool) {
 	reader := newReader()
 	stream := &treeImageStreamLaw{databaseID: dbID, limit: publication.RecordLimit}
@@ -621,7 +619,6 @@ func (s *treeImageSinkV1) yield(rec TreeImageRecordV1) error {
 	return nil
 }
 
-// refuse latches the failure and releases the callback captures under s.mu.
 func (s *treeImageSinkV1) refuse(err error, infra bool) error {
 	s.refusal, s.infra = err, infra
 	s.releaseCallbacksLocked()
@@ -644,7 +641,6 @@ func (s *treeImageSinkV1) expire() (error, bool) {
 	return refusal, infra
 }
 
-// finish closes admission if still open and checks stream completeness after a clean Replay return.
 func (s *treeImageSinkV1) finish() error {
 	s.active.Store(false)
 	s.mu.Lock()
