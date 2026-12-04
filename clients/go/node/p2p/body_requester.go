@@ -458,7 +458,7 @@ func (r *BodyRound) checkAdmitLocked(ctx context.Context, ctxDone, roundDone <-c
 			return nil, bodyCutoff{}, reason
 		}
 		if r.service.bodyRequester.retireEndedLocked(cutoff) {
-			return session, cutoff, bodyEndReason{}
+			return session, cutoff, r.admissionRefusalLocked(ctx, ctxDone, bodyChanClosed(roundDone), session, cutoff)
 		}
 	}
 }
@@ -506,9 +506,6 @@ func (r *BodyRound) admitLocked(ctx context.Context, ctxDone, roundDone <-chan s
 		return nil, nil, reason
 	}
 	now := cutoff.at
-	if !session.liveLocked() {
-		return nil, nil, bodyEndReason{err: errBodyDisconnected}
-	}
 	deadline, err := r.attemptDeadline(now)
 	if err != nil {
 		return nil, nil, bodyEndReason{err: err}
