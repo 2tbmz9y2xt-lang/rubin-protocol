@@ -149,6 +149,7 @@ type peer struct {
 	// The body requester mutex guards capture and retirement. Source observation reads bodyRetired under peersMu.
 	bodySession *bodySession
 	bodyRetired atomic.Bool
+	bodyOrder   uint64
 
 	stateMu sync.Mutex
 	state   node.PeerState

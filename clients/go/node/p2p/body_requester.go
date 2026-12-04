@@ -114,7 +114,7 @@ type bodySession struct {
 }
 
 func (s *bodySession) liveLocked() bool {
-	return s.transport != nil && !s.transport.bodyConnClosed()
+	return s.transport != nil && s.transport.bodySourceLive()
 }
 
 type bodyAttemptKey struct {
@@ -122,16 +122,17 @@ type bodyAttemptKey struct {
 	session *bodySession
 }
 
+var bodyPeerSequence atomic.Uint64
+
 type bodyRequester struct {
 	mu              sync.Mutex
-	peerSeq         atomic.Uint64
+	watchers        sync.WaitGroup
 	nextRoundID     uint64
 	sessions        map[*bodySession]struct{}
 	current         map[[32]byte]*bodyAttempt
 	activeDiscovery map[*bodySession]*bodyAttempt
 }
 
-// newBodyRequester constructs the Service-level historical body acquisition registry.
 func newBodyRequester() *bodyRequester {
 	return &bodyRequester{sessions: make(map[*bodySession]struct{}), current: make(map[[32]byte]*bodyAttempt), activeDiscovery: make(map[*bodySession]*bodyAttempt)}
 }
@@ -154,21 +155,19 @@ func (e bodyEndReason) resolve() error {
 }
 
 type bodyAttempt struct {
-	round                                              BodyRound
-	session                                            *bodySession
-	ctx                                                context.Context
-	ctxDone, roundDone                                 <-chan struct{}
-	hash                                               [32]byte
-	wireBytes                                          uint64
-	discovery                                          bool
-	deadline                                           time.Time
-	retired, pendingHeld, writeStarted, terminalRetire bool
-	end                                                bodyEndReason
-	stopCtx, stopRound                                 func() bool
-	signalStops                                        [2]func() bool
-	timer                                              *time.Timer
-	ref                                                *atomic.Pointer[bodyAttempt]
-	stopNext                                           *bodyAttempt
+	round                              BodyRound
+	session                            *bodySession
+	ctx                                context.Context
+	ctxDone, roundDone                 <-chan struct{}
+	hash                               [32]byte
+	wireBytes                          uint64
+	discovery                          bool
+	deadline                           time.Time
+	retired, pendingHeld, writeStarted bool
+	end                                bodyEndReason
+	stopWatch                          chan struct{}
+	timer                              *time.Timer
+	ref                                *atomic.Pointer[bodyAttempt]
 }
 
 // BodyRound tracks bounded historical block assignments and locator discoveries across one round
@@ -188,17 +187,13 @@ type bodyRoundUsage struct {
 	attempted map[bodyAttemptKey]struct{}
 	hashes    map[[32]byte]struct{}
 	end       BodyRoundEnd
+	closed    bool
 }
 
 type bodyResolvedSource struct {
 	id                string
 	peer              *peer
 	prunedBelowHeight uint64
-}
-
-type bodyCommitUndo struct {
-	perPeer, global bodyUnitVector
-	hadHash         bool
 }
 
 // BeginBodyRound admits a body-acquisition round under one Service lease, capturing round-scoped
@@ -248,7 +243,6 @@ func (s *Service) admitBodyRound(ctx context.Context, config BodyRoundConfig, so
 	return req.captureBodyRoundLocked(s, ctx, config.Limits, now, roundDeadline, sources), nil
 }
 
-// bodyResolvedSourcesLive rechecks resolved peers before round admission.
 func bodyResolvedSourcesLive(sources []bodyResolvedSource) bool {
 	for _, src := range sources {
 		if !src.peer.bodySourceLive() {
@@ -259,10 +253,9 @@ func bodyResolvedSourcesLive(sources []bodyResolvedSource) bool {
 }
 
 func (p *peer) bodySourceLive() bool {
-	return !p.bodyRetired.Load() && !p.bodyConnClosed()
+	return !p.bodyRetired.Load() && !p.writeTerminal.Load() && !p.bodyConnClosed()
 }
 
-// checkBodyRoundConfig validates context, limits, lifetimes, and PrevEnd before peer lookup.
 func checkBodyRoundConfig(ctx context.Context, config BodyRoundConfig) error {
 	if ctx == nil {
 		return errBodyNilContext
@@ -276,7 +269,6 @@ func checkBodyRoundConfig(ctx context.Context, config BodyRoundConfig) error {
 	return nil
 }
 
-// checkBodyLimits requires strictly positive lifetimes and per-peer/global unit caps.
 func checkBodyLimits(l BodyLimits) error {
 	if l.AttemptLifetime <= 0 || l.RoundLifetime <= 0 || l.RetryBackoff <= 0 {
 		return errBodyPolicy
@@ -290,8 +282,10 @@ func checkBodyLimits(l BodyLimits) error {
 	return nil
 }
 
-// bodyRoundAdmission checks representable lifetimes and retry backoff against now.
 func bodyRoundAdmission(now time.Time, config BodyRoundConfig, sources []bodyResolvedSource) (time.Time, error) {
+	if now.IsZero() {
+		return time.Time{}, errBodyPolicy
+	}
 	roundDeadline, ok := exactDeadline(now, config.Limits.RoundLifetime)
 	if _, okAttempt := exactDeadline(now, config.Limits.AttemptLifetime); !ok || !okAttempt {
 		return time.Time{}, errBodyPolicy
@@ -302,7 +296,6 @@ func bodyRoundAdmission(now time.Time, config BodyRoundConfig, sources []bodyRes
 	return roundDeadline, nil
 }
 
-// checkBodyPrevEnd validates PrevEnd clock compatibility, backoff sum, and retry backoff.
 func checkBodyPrevEnd(now time.Time, config BodyRoundConfig, sources []bodyResolvedSource) error {
 	prev := config.PrevEnd
 	if prev == nil {
@@ -313,7 +306,7 @@ func checkBodyPrevEnd(now time.Time, config BodyRoundConfig, sources []bodyResol
 		return errBodyPolicy
 	}
 	if !config.DurableProgress && now.Before(notBefore) &&
-		!slices.ContainsFunc(sources, func(src bodyResolvedSource) bool { return src.peer.registrationOrder > prev.peerSeq }) {
+		!slices.ContainsFunc(sources, func(src bodyResolvedSource) bool { return src.peer.bodyOrder > prev.peerSeq }) {
 		return errBodyBackoff
 	}
 	return nil
@@ -340,7 +333,6 @@ func (s *Service) resolveBodySources(ids []string) ([]bodyResolvedSource, error)
 	return resolved, nil
 }
 
-// bodySourcesLive verifies non-retired live peers and ID/pointer uniqueness without allocating.
 func bodySourcesLive(ids []string, peers map[string]*peer) bool {
 	for i, id := range ids {
 		p := peers[id]
@@ -356,7 +348,6 @@ func bodySourcesLive(ids []string, peers map[string]*peer) bool {
 	return true
 }
 
-// captureBodyRoundLocked initializes per-peer body sessions once and constructs the admitted round.
 func (req *bodyRequester) captureBodyRoundLocked(s *Service, ctx context.Context, limits BodyLimits, now, roundDeadline time.Time, resolved []bodyResolvedSource) *BodyRound {
 	sources := make(map[string]*bodySession, len(resolved))
 	for _, src := range resolved {
@@ -381,7 +372,7 @@ func (r *BodyRound) RequestBlock(ctx context.Context, sourceID string, target Bo
 }
 
 // RequestDiscovery admits and sends one block-only getblocks frame under a Service lease, refusing a closed
-// Service, nil/done ctx, ended round, unknown/disconnected source, >65,535 locators, post-clock drain/done ctx,
+// Service, nil/done ctx, ended round, unknown/disconnected source, excess locators or frame size, post-clock drain/done ctx,
 // clock mismatch, now >= RD, active discovery, or exceeded limits. It sets D = min(now+AttemptLifetime, RD),
 // charges LocatorDiscoveries=1 and PendingNetworkBytes=34+32*n, encodes unlocked, keeps discovery active after
 // write until RetireDiscovery or retirement, and closes that connection on write failure (RUBIN_L1_P2P_AUX.md Sections 2.1, 6.1-6.6).
@@ -397,7 +388,6 @@ type bodyRequestSpec struct {
 	discovery    bool
 }
 
-// request takes one Service lease, admits the block or discovery attempt, and sends its frame.
 func (r *BodyRound) request(ctx context.Context, sourceID string, spec bodyRequestSpec, getBlocks *GetBlocksPayload) error {
 	if r == nil || r.service == nil || r.bodyRoundUsage == nil {
 		return errBodyRoundClosed
@@ -424,7 +414,11 @@ func (r *BodyRound) doneErr(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return r.ctx.Err()
+	err := r.ctx.Err()
+	if err != nil {
+		r.endLocked(r.service, r.service.bodyRequester, false)
+	}
+	return err
 }
 
 func bodyChanClosed(ch <-chan struct{}) bool {
@@ -436,117 +430,124 @@ func bodyChanClosed(ch <-chan struct{}) bool {
 	}
 }
 
-// admit sweeps ended owners and commits one attempt under a single requester lock, running stops unlocked.
+// admit observes caller channels before entering the atomic admission.
 func (r *BodyRound) admit(ctx context.Context, sourceID string, spec bodyRequestSpec) (*bodyAttempt, *peer, error) {
-	inst, transport, undo, retiredHead, reason := r.admitLocked(ctx, sourceID, spec)
-	if reason.active() {
-		defer stopRetiredBodyAttempts(retiredHead)
-		return nil, nil, reason.resolve()
+	ctxDone, roundDone := ctx.Done(), r.ctx.Done()
+	inst, transport, reason := r.admitLocked(ctx, ctxDone, roundDone, sourceID, spec)
+	if inst != nil && r.service.registerBodyWatcher() {
+		go r.service.bodyRequester.watchAttempt(inst.ref, inst.timer.C, ctxDone, roundDone, inst.stopWatch)
 	}
-	if err := r.registerAttemptCallbacks(inst, undo, retiredHead); err != nil {
-		return nil, nil, err
-	}
-	return inst, transport, nil
+	return inst, transport, reason.resolve()
 }
 
-// checkAdmitLocked validates eligibility, samples Now once, checks OPEN/domain/Done under requester lock.
-func (r *BodyRound) checkAdmitLocked(ctx context.Context, ctxDone, roundDone <-chan struct{}, sourceID string, spec bodyRequestSpec) (*bodySession, time.Time, bodyEndReason) {
+// registerBodyWatcher reserves completion before an admitted caller detaches its watcher.
+func (s *Service) registerBodyWatcher() bool {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if s.closed.Load() {
+		return false
+	}
+	s.bodyRequester.watchers.Add(1)
+	return true
+}
+
+func (r *BodyRound) checkAdmitLocked(ctx context.Context, ctxDone, roundDone <-chan struct{}, sourceID string, spec bodyRequestSpec) (*bodySession, bodyCutoff, bodyEndReason) {
 	session, err := r.checkRequestLocked(sourceID, spec)
 	if err != nil {
-		return nil, time.Time{}, bodyEndReason{err: err}
+		return nil, bodyCutoff{}, bodyEndReason{err: err}
 	}
-	now := r.service.cfg.Now()
-	if !r.service.workAuthorized() {
-		return nil, time.Time{}, bodyEndReason{err: errServiceClosed}
-	}
-	if bodyChanClosed(ctxDone) {
-		return nil, time.Time{}, bodyEndReason{ctx: ctx}
+	cutoff, swept, open := r.prepareAdmissionCutoffLocked(ctxDone, roundDone)
+	if !open {
+		return nil, bodyCutoff{}, bodyEndReason{err: errServiceClosed}
 	}
 	if bodyChanClosed(roundDone) {
-		return nil, time.Time{}, bodyEndReason{ctx: r.ctx}
+		r.recordEndLocked(cutoff)
+		if !bodyChanClosed(ctxDone) {
+			return nil, bodyCutoff{}, bodyEndReason{ctx: r.ctx}
+		}
+	}
+	if bodyChanClosed(ctxDone) {
+		return nil, bodyCutoff{}, bodyEndReason{ctx: ctx}
 	}
 	if !session.liveLocked() {
-		return nil, time.Time{}, bodyEndReason{err: errBodyDisconnected}
+		return nil, bodyCutoff{}, bodyEndReason{err: errBodyDisconnected}
 	}
-	if hasMonotonicReading(now) != hasMonotonicReading(r.admissionTime) {
-		return nil, time.Time{}, bodyEndReason{err: errBodyPolicy}
+	if !bodyClockUsable(cutoff.at, r.admissionTime) {
+		return nil, bodyCutoff{}, bodyEndReason{err: errBodyPolicy}
 	}
-	return session, now, bodyEndReason{}
+	if r.expiredAt(cutoff) {
+		r.captureEndLocked(cutoff)
+	}
+	if !swept {
+		r.service.bodyRequester.retireEndedLocked(cutoff)
+	}
+	return session, cutoff, bodyEndReason{}
+}
+
+// A registration overlapping the clock can require another sample for a prior
+// round's end. Finish that work before choosing the new assignment's start.
+func (r *BodyRound) prepareAdmissionCutoffLocked(ctxDone, roundDone <-chan struct{}) (bodyCutoff, bool, bool) {
+	for {
+		cutoff := r.sampleCutoff()
+		open := r.service.workAuthorized()
+		if !open || !cutoff.overlap || !bodyClockUsable(cutoff.at, r.admissionTime) {
+			return cutoff, false, open
+		}
+		if bodyChanClosed(ctxDone) || bodyChanClosed(roundDone) {
+			return cutoff, false, true
+		}
+		var resampled bool
+		cutoff.resampled = &resampled
+		r.service.bodyRequester.retireEndedLocked(cutoff)
+		if !resampled {
+			cutoff.resampled = nil
+			return cutoff, true, true
+		}
+	}
 }
 
 // admitLocked linearizes validation, in-place sweep, deadline/budget checks, and commit under one lock.
-func (r *BodyRound) admitLocked(ctx context.Context, sourceID string, spec bodyRequestSpec) (*bodyAttempt, *peer, bodyCommitUndo, *bodyAttempt, bodyEndReason) {
-	ctxDone, roundDone := ctx.Done(), r.ctx.Done()
+func (r *BodyRound) admitLocked(ctx context.Context, ctxDone, roundDone <-chan struct{}, sourceID string, spec bodyRequestSpec) (*bodyAttempt, *peer, bodyEndReason) {
 	req := r.service.bodyRequester
 	req.mu.Lock()
 	defer req.mu.Unlock()
-	session, now, reason := r.checkAdmitLocked(ctx, ctxDone, roundDone, sourceID, spec)
+	session, cutoff, reason := r.checkAdmitLocked(ctx, ctxDone, roundDone, sourceID, spec)
 	if reason.active() {
-		return nil, nil, bodyCommitUndo{}, nil, reason
+		return nil, nil, reason
 	}
-	retiredHead := req.retireEndedLocked(now)
+	now := cutoff.at
 	if !session.liveLocked() {
-		return nil, nil, bodyCommitUndo{}, retiredHead, bodyEndReason{err: errBodyDisconnected}
+		return nil, nil, bodyEndReason{err: errBodyDisconnected}
 	}
 	deadline, err := r.attemptDeadline(now)
 	if err != nil {
-		return nil, nil, bodyCommitUndo{}, retiredHead, bodyEndReason{err: err}
+		return nil, nil, bodyEndReason{err: err}
 	}
 	if err := r.checkAssignableLocked(session, spec); err != nil {
-		return nil, nil, bodyCommitUndo{}, retiredHead, bodyEndReason{err: err}
+		return nil, nil, bodyEndReason{err: err}
 	}
 	inst := &bodyAttempt{round: *r, session: session, ctx: ctx, ctxDone: ctxDone, roundDone: roundDone, hash: spec.hash, wireBytes: spec.wireBytes, discovery: spec.discovery, deadline: deadline}
-	return inst, session.transport, r.commitLocked(inst, now), retiredHead, bodyEndReason{}
+	r.commitLocked(inst, now)
+	return inst, session.transport, bodyEndReason{}
 }
 
-// retireEndedLocked detaches disconnected sessions, then collects stops for expired or canceled owners.
-func (req *bodyRequester) retireEndedLocked(now time.Time) *bodyAttempt {
+// retireEndedLocked removes disconnected, expired and canceled owners before capacity is checked.
+func (req *bodyRequester) retireEndedLocked(cutoff bodyCutoff) {
+	now := cutoff.at
 	for session := range req.sessions {
-		req.retireClosedTransportLocked(session, func() time.Time { return now })
+		req.retireClosedTransportLocked(session, &cutoff)
 	}
-	var head *bodyAttempt
-	for _, inst := range req.current {
-		if reason := inst.endedAtLocked(now); reason.active() {
-			head = req.pushStopLocked(inst, reason, head)
+	req.retireMatchingLocked(func(inst *bodyAttempt) (bodyEndReason, bool) {
+		if !inst.round.closed && (bodyChanClosed(inst.roundDone) || inst.round.expiredAt(cutoff)) {
+			inst.round.captureEndLocked(cutoff)
 		}
-	}
-	for _, disc := range req.activeDiscovery {
-		if reason := disc.endedAtLocked(now); reason.active() {
-			head = req.pushStopLocked(disc, reason, head)
-		}
-	}
-	return head
+		end := inst.endedAtLocked(now)
+		return end, end.active()
+	}, req.retireAttemptLocked)
 }
 
-func (req *bodyRequester) pushStopLocked(inst *bodyAttempt, reason bodyEndReason, head *bodyAttempt) *bodyAttempt {
-	pair := req.retireAttemptLocked(inst, reason, true)
-	if pair[0] == nil && pair[1] == nil {
-		return head
-	}
-	inst.stopCtx, inst.stopRound, inst.stopNext = pair[0], pair[1], head
-	return inst
-}
-
-// stopRetiredBodyAttempts runs retired attempt stop hooks outside requester locks without allocating.
-func stopRetiredBodyAttempts(head *bodyAttempt) {
-	if head == nil {
-		return
-	}
-	var next *bodyAttempt
-	defer func() { stopRetiredBodyAttempts(next) }()
-	for head != nil {
-		cur := head
-		next, head = cur.stopNext, cur.stopNext
-		stops := [2]func() bool{cur.stopCtx, cur.stopRound}
-		cur.stopCtx, cur.stopRound, cur.stopNext = nil, nil, nil
-		stopBodyHooks(stops[:])
-	}
-	next = nil
-}
-
-// checkRequestLocked validates round state, source membership, connection liveness, and domain/eligibility.
 func (r *BodyRound) checkRequestLocked(sourceID string, spec bodyRequestSpec) (*bodySession, error) {
-	if r.end.roundID != 0 {
+	if r.closed {
 		return nil, errBodyRoundClosed
 	}
 	session := r.sources[sourceID]
@@ -570,12 +571,15 @@ func checkBodySpecLocked(session *bodySession, spec bodyRequestSpec) error {
 	if !spec.discovery && spec.target.KnownHeight && session.prunedBelowHeight != 0 && spec.target.Height < session.prunedBelowHeight {
 		return errBodySourceExcluded
 	}
+	if spec.wireBytes > uint64(session.transport.service.cfg.PeerRuntimeConfig.MaxMessageSize) {
+		return errBodyRequestDomain
+	}
 	return nil
 }
 
 // attemptDeadline enforces RD cutoff and exact D = min(now+AttemptLifetime, RD).
 func (r *BodyRound) attemptDeadline(now time.Time) (time.Time, error) {
-	if !now.Before(r.roundDeadline) {
+	if r.end.roundID != 0 || !now.Before(r.roundDeadline) {
 		return time.Time{}, errBodyRoundDeadline
 	}
 	deadline, ok := exactDeadline(now, r.limits.AttemptLifetime)
@@ -611,7 +615,6 @@ func (r *BodyRound) checkAssignableLocked(session *bodySession, spec bodyRequest
 	return nil
 }
 
-// admissionDelta computes the per-peer and global BodyUnits increments for spec.
 func (r *BodyRound) admissionDelta(spec bodyRequestSpec) (bodyUnitVector, bodyUnitVector) {
 	if spec.discovery {
 		delta := bodyUnitVector{unitBodyLocatorDiscoveries: 1, unitBodyPendingNetworkBytes: spec.wireBytes}
@@ -626,11 +629,12 @@ func (r *BodyRound) admissionDelta(spec bodyRequestSpec) (bodyUnitVector, bodyUn
 }
 
 // commitLocked arms the deadline timer at admission now and commits round usage and registries.
-func (r *BodyRound) commitLocked(inst *bodyAttempt, now time.Time) bodyCommitUndo {
+func (r *BodyRound) commitLocked(inst *bodyAttempt, now time.Time) {
 	ref := new(atomic.Pointer[bodyAttempt])
 	ref.Store(inst)
 	inst.ref = ref
-	inst.timer = time.AfterFunc(imageTimerDuration(inst.deadline.Sub(now)), func() { applyBodyEnd(ref, true) })
+	inst.stopWatch = make(chan struct{})
+	inst.timer = time.NewTimer(imageTimerDuration(inst.deadline.Sub(now)))
 	req := r.service.bodyRequester
 	perPeer, global := r.admissionDelta(bodyRequestSpec{hash: inst.hash, wireBytes: inst.wireBytes, discovery: inst.discovery})
 	usage := r.perPeer[inst.session]
@@ -638,7 +642,6 @@ func (r *BodyRound) commitLocked(inst *bodyAttempt, now time.Time) bodyCommitUnd
 		usage = &bodyUnitVector{}
 		r.perPeer[inst.session] = usage
 	}
-	_, hadHash := r.hashes[inst.hash]
 	for i := range perPeer {
 		usage[i] += perPeer[i]
 		r.global[i] += global[i]
@@ -651,5 +654,4 @@ func (r *BodyRound) commitLocked(inst *bodyAttempt, now time.Time) bodyCommitUnd
 		r.hashes[inst.hash] = struct{}{}
 	}
 	inst.pendingHeld = true
-	return bodyCommitUndo{perPeer: perPeer, global: global, hadHash: hadHash}
 }

@@ -2,127 +2,98 @@ package p2p
 
 import (
 	"errors"
+	"sync"
 	"sync/atomic"
 	"time"
 )
 
 var errBodyWriteUnwound = errors.New("p2p body write unwound")
 
-// registerAttemptCallbacks installs caller cancellation callbacks unlocked, rolling back on unwind or retirement.
-func (r *BodyRound) registerAttemptCallbacks(inst *bodyAttempt, undo bodyCommitUndo, retiredHead *bodyAttempt) error {
-	var stopCtx, stopRound, sig0, sig1 func() bool
-	committed := false
-	defer func() {
-		if !committed {
-			req := r.service.bodyRequester
-			req.mu.Lock()
-			terminal := req.rollbackAdmissionLocked(inst, undo)
-			req.mu.Unlock()
-			if terminal {
-				stopCtx, stopRound = sig0, sig1
-			}
-			stopBodyHooks([]func() bool{stopCtx, stopRound})
+// watchAttempt observes the deadline and captured cancellation channels until retirement.
+func (req *bodyRequester) watchAttempt(ref *atomic.Pointer[bodyAttempt], timer <-chan time.Time, requestDone, roundDone, stop <-chan struct{}) {
+	held := &req.watchers
+	defer func() { held.Done() }()
+	for {
+		byTimer := false
+		select {
+		case <-stop:
+			return
+		case <-timer:
+			byTimer = true
+		case <-requestDone:
+		case <-roundDone:
 		}
-	}()
-	stopRetiredBodyAttempts(retiredHead)
-	ref := inst.ref
-	onCtx := func() { applyBodyEnd(ref, false) }
-	stopCtx, sig0 = afterImageCancel(inst.ctx, onCtx)
-	stopRound, sig1 = afterImageCancel(r.ctx, onCtx)
-	postStops, reason := r.finalizeAttemptCallbacks(inst, [2]func() bool{stopCtx, stopRound}, [2]func() bool{sig0, sig1})
-	committed = true
-	return resolveBodyReason(reason, postStops)
-}
-
-// finalizeAttemptCallbacks installs cancel stops under lock or finishes early if already retired or ended.
-func (r *BodyRound) finalizeAttemptCallbacks(inst *bodyAttempt, stops, sigs [2]func() bool) ([]func() bool, bodyEndReason) {
-	req := r.service.bodyRequester
-	req.mu.Lock()
-	defer req.mu.Unlock()
-	reason := req.attemptEndLocked(inst, r.service.cfg.Now, true)
-	if inst.retired {
-		req.releasePendingLocked(inst)
-		if inst.terminalRetire {
-			return sigs[:], inst.end
-		}
-		return stops[:], inst.end
-	}
-	if reason.active() {
-		req.retireAttemptLocked(inst, reason, false)
-		req.releasePendingLocked(inst)
-		return stops[:], reason
-	}
-	inst.stopCtx, inst.stopRound, inst.signalStops = stops[0], stops[1], sigs
-	return nil, bodyEndReason{}
-}
-
-// rollbackAdmissionLocked revokes timers/refs, reverts unretired registration/charges, and reports terminal retirement.
-func (req *bodyRequester) rollbackAdmissionLocked(inst *bodyAttempt, undo bodyCommitUndo) bool {
-	if inst.retired {
-		req.releasePendingLocked(inst)
-		return inst.terminalRetire
-	}
-	inst.revokeEndNotifications()
-	inst.stopCtx, inst.stopRound = nil, nil
-	inst.retired = true
-	if inst.discovery {
-		delete(req.activeDiscovery, inst.session)
-	} else {
-		delete(req.current, inst.hash)
-		delete(inst.round.attempted, bodyAttemptKey{inst.hash, inst.session})
-		if !undo.hadHash {
-			delete(inst.round.hashes, inst.hash)
-		}
-	}
-	usage := inst.round.perPeer[inst.session]
-	for i := range undo.perPeer {
-		usage[i] -= undo.perPeer[i]
-		inst.round.global[i] -= undo.global[i]
-	}
-	if *usage == (bodyUnitVector{}) {
-		delete(inst.round.perPeer, inst.session)
-	}
-	inst.pendingHeld = false
-	return false
-}
-
-// applyBodyEnd handles timer and context cancellation callbacks under a Service lease.
-func applyBodyEnd(ref *atomic.Pointer[bodyAttempt], byTimer bool) {
-	inst := ref.Load()
-	if inst == nil || !inst.round.service.acquireWork() {
-		return
-	}
-	s := inst.round.service
-	defer s.releaseWork()
-	s.retireCallbackAttempt(inst, byTimer)
-}
-
-// retireCallbackAttempt retires a published unretired attempt when its deadline or context ended.
-func (s *Service) retireCallbackAttempt(inst *bodyAttempt, byTimer bool) {
-	req, stops := s.bodyRequester, [2]func() bool{}
-	defer func() { stopBodyHooks(stops[:]) }()
-	req.mu.Lock()
-	defer req.mu.Unlock()
-	if inst.retired || req.retireClosedTransportLocked(inst.session, s.cfg.Now) {
-		return
-	}
-	if !byTimer {
-		if reason := inst.closedEndLocked(); reason.active() {
-			stops = req.retireAttemptLocked(inst, reason, true)
+		inst := ref.Load()
+		if inst == nil {
 			return
 		}
+		s := inst.round.service
+		if !s.transferBodyWatcher(held, &s.loopWG) {
+			return
+		}
+		held = &s.loopWG
+		s.retireCallbackAttempt(inst, byTimer)
+		if !byTimer || ref.Load() == nil || !s.transferBodyWatcher(held, &req.watchers) {
+			return
+		}
+		held = &req.watchers
 	}
-	now := s.cfg.Now()
-	if req.retireClosedTransportLocked(inst.session, func() time.Time { return now }) {
+}
+
+// transferBodyWatcher moves one completion between idle observation and active Service work.
+func (s *Service) transferBodyWatcher(from, to *sync.WaitGroup) bool {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if s.closed.Load() {
+		return false
+	}
+	to.Add(1)
+	from.Done()
+	return true
+}
+
+func (s *Service) retireCallbackAttempt(inst *bodyAttempt, byTimer bool) {
+	req := s.bodyRequester
+	req.mu.Lock()
+	defer req.mu.Unlock()
+	if req.retiredOrDisconnectedLocked(inst) {
+		return
+	}
+	if !byTimer && inst.onlyRequestDone() {
+		req.retireAttemptLocked(inst, bodyEndReason{ctx: inst.ctx})
+		return
+	}
+	cutoff := inst.round.sampleCutoff()
+	inst.round.observeEndLocked(cutoff, inst.roundDone)
+	if inst.retired {
+		return
+	}
+	now := cutoff.at
+	if req.retireClosedTransportLocked(inst.session, &cutoff) {
 		return
 	}
 	if inst.expiredAt(now) {
-		stops = req.retireAttemptLocked(inst, inst.endedAtLocked(now), true)
+		req.retireAttemptLocked(inst, inst.endedAtLocked(now))
+	} else if byTimer {
+		// A coarser Service clock can still show D after the Go timer fires.
+		delay := time.Millisecond
+		if bodyClockUsable(now, inst.deadline) {
+			delay = max(delay, imageTimerDuration(inst.deadline.Sub(now)))
+		}
+		inst.timer.Reset(delay)
 	}
 }
 
 func (inst *bodyAttempt) expiredAt(now time.Time) bool {
 	return hasMonotonicReading(now) == hasMonotonicReading(inst.deadline) && now.After(inst.deadline)
+}
+
+func bodyClockUsable(at, reference time.Time) bool {
+	return !at.IsZero() && hasMonotonicReading(at) == hasMonotonicReading(reference)
+}
+
+func (inst *bodyAttempt) onlyRequestDone() bool {
+	return bodyChanClosed(inst.ctxDone) && !bodyChanClosed(inst.roundDone)
 }
 
 func (inst *bodyAttempt) closedEndLocked() bodyEndReason {
@@ -139,6 +110,9 @@ func (inst *bodyAttempt) endedAtLocked(now time.Time) bodyEndReason {
 	if reason := inst.closedEndLocked(); reason.active() {
 		return reason
 	}
+	if inst.round.closed && inst.round.end.roundID == 0 {
+		return bodyEndReason{err: errBodyRoundClosed}
+	}
 	if inst.expiredAt(now) {
 		return bodyEndReason{err: errBodyExpired}
 	}
@@ -148,22 +122,26 @@ func (inst *bodyAttempt) endedAtLocked(now time.Time) bodyEndReason {
 	return bodyEndReason{}
 }
 
-// attemptEndLocked evaluates retirement priority and handles a locally closed connection.
-func (req *bodyRequester) attemptEndLocked(inst *bodyAttempt, sample func() time.Time, checkClockDomain bool) bodyEndReason {
-	if inst.retired || req.retireClosedTransportLocked(inst.session, sample) {
+func (req *bodyRequester) attemptEndLocked(inst *bodyAttempt, checkClockDomain bool) bodyEndReason {
+	if req.retiredOrDisconnectedLocked(inst) {
+		return inst.end
+	}
+	if inst.onlyRequestDone() {
+		return bodyEndReason{ctx: inst.ctx}
+	}
+	cutoff := inst.round.sampleCutoff()
+	inst.round.observeEndLocked(cutoff, inst.roundDone)
+	if inst.retired {
+		return inst.end
+	}
+	now := cutoff.at
+	if req.retireClosedTransportLocked(inst.session, &cutoff) {
 		return inst.end
 	}
 	if reason := inst.closedEndLocked(); reason.active() {
 		return reason
 	}
-	now := sample()
-	if req.retireClosedTransportLocked(inst.session, func() time.Time { return now }) {
-		return inst.end
-	}
-	if reason := inst.closedEndLocked(); reason.active() {
-		return reason
-	}
-	if checkClockDomain && hasMonotonicReading(now) != hasMonotonicReading(inst.deadline) {
+	if checkClockDomain && !bodyClockUsable(now, inst.deadline) {
 		return bodyEndReason{err: errBodyPolicy}
 	}
 	return inst.endedAtLocked(now)
@@ -172,7 +150,6 @@ func (req *bodyRequester) attemptEndLocked(inst *bodyAttempt, sample func() time
 // sendSpec encodes the payload outside requester locks, rechecks the owner under writeMu, and sends.
 func (r *BodyRound) sendSpec(inst *bodyAttempt, transport *peer, spec bodyRequestSpec, getBlocks *GetBlocksPayload) error {
 	returned, sendErr, writeErr := false, error(nil), error(nil)
-	var writeStops [2]func() bool
 	defer func() {
 		if !returned {
 			sendErr = errBodyWriteUnwound
@@ -180,7 +157,6 @@ func (r *BodyRound) sendSpec(inst *bodyAttempt, transport *peer, spec bodyReques
 		if writeErr != nil {
 			defer func() { transport.setLastError(writeErr.Error()) }()
 		}
-		defer func() { stopBodyHooks(writeStops[:]) }()
 		r.finishSend(inst, sendErr)
 	}()
 	command, payload := encodeBodySpec(spec, getBlocks)
@@ -188,12 +164,11 @@ func (r *BodyRound) sendSpec(inst *bodyAttempt, transport *peer, spec bodyReques
 		returned = true
 		return end
 	}
-	r.writeAttemptFrame(inst, transport, command, payload, &writeErr, &writeStops)
+	r.writeAttemptFrame(inst, transport, command, payload, &writeErr)
 	sendErr, returned = writeErr, true
 	return writeErr
 }
 
-// encodeBodySpec encodes one block getdata or locator getblocks frame outside locks.
 func encodeBodySpec(spec bodyRequestSpec, getBlocks *GetBlocksPayload) (string, []byte) {
 	if spec.discovery {
 		payload, _ := encodeGetBlocksPayload(*getBlocks)
@@ -206,7 +181,7 @@ func encodeBodySpec(spec bodyRequestSpec, getBlocks *GetBlocksPayload) (string, 
 }
 
 // writeAttemptFrame retires the body session before closing a failed connection under writeMu.
-func (r *BodyRound) writeAttemptFrame(inst *bodyAttempt, transport *peer, command string, payload []byte, outErr *error, stops *[2]func() bool) {
+func (r *BodyRound) writeAttemptFrame(inst *bodyAttempt, transport *peer, command string, payload []byte, outErr *error) {
 	returned := false
 	defer transport.writeMu.Unlock()
 	defer func() {
@@ -216,30 +191,30 @@ func (r *BodyRound) writeAttemptFrame(inst *bodyAttempt, transport *peer, comman
 			if !returned {
 				reason = errBodyWriteUnwound
 			}
-			r.retireFailedBodyWrite(inst, transport, reason, stops)
+			r.retireFailedBodyWrite(inst, transport, reason)
 		}
 	}()
 	*outErr = transport.writePostHandshakeFrame(command, payload, time.Time{})
 	returned = true
 }
 
-// retireFailedBodyWrite preserves the writer's stop callbacks and retires the rest of its session.
-func (r *BodyRound) retireFailedBodyWrite(inst *bodyAttempt, p *peer, reason error, stops *[2]func() bool) {
+// retireFailedBodyWrite keeps the writer's error and retires the other owners on its session.
+func (r *BodyRound) retireFailedBodyWrite(inst *bodyAttempt, p *peer, reason error) {
 	req := r.service.bodyRequester
 	req.mu.Lock()
 	defer req.mu.Unlock()
 	if !inst.retired {
-		*stops = req.retireAttemptLocked(inst, bodyEndReason{err: reason}, true)
+		req.retireAttemptLocked(inst, bodyEndReason{err: reason})
 	}
-	req.retireBodyPeerLocked(p, r.service.cfg.Now)
+	req.retireBodyPeerLocked(p, nil)
 }
 
 // lockWrite acquires peer.writeMu while checking for retirement and unlocks before hooks or resolving a refusal.
 func (r *BodyRound) lockWrite(inst *bodyAttempt, transport *peer) (bool, error) {
 	for {
-		locked, reason, stops := r.tryLockWriteOnce(inst, transport)
+		locked, reason := r.tryLockWriteOnce(inst, transport)
 		if reason.active() {
-			return false, resolveBodyReason(reason, stops[:])
+			return false, reason.resolve()
 		}
 		if locked {
 			return true, nil
@@ -248,12 +223,7 @@ func (r *BodyRound) lockWrite(inst *bodyAttempt, transport *peer) (bool, error) 
 	}
 }
 
-func resolveBodyReason(reason bodyEndReason, stops []func() bool) error {
-	defer stopBodyHooks(stops)
-	return reason.resolve()
-}
-
-func (r *BodyRound) tryLockWriteOnce(inst *bodyAttempt, transport *peer) (bool, bodyEndReason, [2]func() bool) {
+func (r *BodyRound) tryLockWriteOnce(inst *bodyAttempt, transport *peer) (bool, bodyEndReason) {
 	locked := transport.writeMu.TryLock()
 	writeLocked := locked
 	defer func() {
@@ -261,34 +231,32 @@ func (r *BodyRound) tryLockWriteOnce(inst *bodyAttempt, transport *peer) (bool, 
 			transport.writeMu.Unlock()
 		}
 	}()
-	if reason, stops := r.checkPreWriteLocked(inst, locked); reason.active() {
-		return false, reason, stops
+	if reason := r.checkPreWriteLocked(inst, locked); reason.active() {
+		return false, reason
 	}
 	writeLocked = false
-	return locked, bodyEndReason{}, [2]func() bool{}
+	return locked, bodyEndReason{}
 }
 
-// checkPreWriteLocked detaches ended owners or marks the admitted write started.
-func (r *BodyRound) checkPreWriteLocked(inst *bodyAttempt, locked bool) (bodyEndReason, [2]func() bool) {
+func (r *BodyRound) checkPreWriteLocked(inst *bodyAttempt, locked bool) bodyEndReason {
 	req := r.service.bodyRequester
 	req.mu.Lock()
 	defer req.mu.Unlock()
-	reason := req.attemptEndLocked(inst, r.service.cfg.Now, true)
+	reason := req.attemptEndLocked(inst, true)
 	if reason.active() && !inst.retired {
-		return reason, req.retireAttemptLocked(inst, reason, true)
+		req.retireAttemptLocked(inst, reason)
 	}
 	inst.writeStarted = locked && !reason.active()
-	return reason, [2]func() bool{}
+	return reason
 }
 
-// finishSend retires on writeErr if still current, releases PendingNetworkBytes, and stops hooks unlocked.
+// finishSend releases the actual send's byte reservation and retires its failed owner.
 func (r *BodyRound) finishSend(inst *bodyAttempt, writeErr error) {
-	req, stops := r.service.bodyRequester, [2]func() bool{}
-	defer func() { stopBodyHooks(stops[:]) }()
+	req := r.service.bodyRequester
 	req.mu.Lock()
 	defer req.mu.Unlock()
 	if writeErr != nil && !inst.retired {
-		stops = req.retireAttemptLocked(inst, bodyEndReason{err: writeErr}, true)
+		req.retireAttemptLocked(inst, bodyEndReason{err: writeErr})
 	}
 	req.releasePendingLocked(inst)
 }
@@ -301,28 +269,9 @@ func (req *bodyRequester) releasePendingLocked(inst *bodyAttempt) {
 	}
 }
 
-func stopBodyHooks(stops []func() bool) {
-	idx := 0
-	defer func() {
-		if idx < len(stops) {
-			stopBodyHooks(stops[idx+1:])
-		}
-	}()
-	for ; idx < len(stops); idx++ {
-		if stop := stops[idx]; stop != nil {
-			stop()
-		}
-	}
-}
-
-// retireAttemptLocked removes ownership once, stops internal timers, and returns caller stops when requested.
-func (req *bodyRequester) retireAttemptLocked(inst *bodyAttempt, end bodyEndReason, keepCallerStops bool) [2]func() bool {
-	var stops [2]func() bool
-	if keepCallerStops {
-		stops = [2]func() bool{inst.stopCtx, inst.stopRound}
-		inst.signalStops = [2]func() bool{}
-	}
-	inst.retired, inst.end, inst.stopCtx, inst.stopRound = true, end, nil, nil
+// retireAttemptLocked releases logical ownership and stops the requester's own notifications.
+func (req *bodyRequester) retireAttemptLocked(inst *bodyAttempt, end bodyEndReason) {
+	inst.retired, inst.end = true, end
 	if inst.discovery {
 		delete(req.activeDiscovery, inst.session)
 	} else {
@@ -331,15 +280,12 @@ func (req *bodyRequester) retireAttemptLocked(inst *bodyAttempt, end bodyEndReas
 		inst.round.global[unitBodyCurrentAssignments]--
 	}
 	inst.revokeEndNotifications()
-	return stops
 }
 
-// revokeEndNotifications clears callback references, stops the armed timer, and stops Go signals.
 func (inst *bodyAttempt) revokeEndNotifications() {
 	inst.ref.Store(nil)
 	inst.timer.Stop()
-	stopBodyHooks(inst.signalStops[:])
-	inst.signalStops = [2]func() bool{}
+	close(inst.stopWatch)
 }
 
 // RetireDiscovery retires the round's live locator discovery on sourceID once, returning true when
@@ -354,10 +300,8 @@ func (r *BodyRound) RetireDiscovery(sourceID string) bool {
 	return round.retireDiscovery(s, sourceID)
 }
 
-// retireDiscovery verifies round ownership on sourceID, detaches active discovery, and runs stops unlocked.
 func (r *BodyRound) retireDiscovery(s *Service, sourceID string) bool {
-	req, stops := s.bodyRequester, [2]func() bool{}
-	defer func() { stopBodyHooks(stops[:]) }()
+	req := s.bodyRequester
 	req.mu.Lock()
 	defer req.mu.Unlock()
 	session := r.sources[sourceID]
@@ -368,7 +312,7 @@ func (r *BodyRound) retireDiscovery(s *Service, sourceID string) bool {
 	if disc == nil || disc.round.bodyRoundUsage != r.bodyRoundUsage {
 		return false
 	}
-	end := req.attemptEndLocked(disc, s.cfg.Now, false)
+	end := req.attemptEndLocked(disc, false)
 	if disc.retired {
 		return false
 	}
@@ -376,14 +320,15 @@ func (r *BodyRound) retireDiscovery(s *Service, sourceID string) bool {
 	if retired {
 		end = bodyEndReason{err: errBodyDiscoveryRetired}
 	}
-	stops = req.retireAttemptLocked(disc, end, true)
+	req.retireAttemptLocked(disc, end)
 	return retired
 }
 
 // End transitions the round once under an OPEN Service lease, recording an immutable BodyRoundEnd
 // with the peer registration watermark and retiring remaining round owners while keeping in-flight writes
 // and leases intact. Repeat End returns the same BodyRoundEnd even post-Close; first End while
-// draining/closed returns zero without sampling clock (RUBIN_L1_P2P_AUX.md Sections 6.5 and 6.6).
+// draining/closed returns zero without sampling clock. An unusable clock sample closes admission
+// and returns zero until End can record a valid cutoff (RUBIN_L1_P2P_AUX.md Sections 6.5 and 6.6).
 func (r *BodyRound) End() BodyRoundEnd {
 	if r == nil || r.service == nil || r.bodyRoundUsage == nil || r.service.bodyRequester == nil {
 		return BodyRoundEnd{}
@@ -396,28 +341,99 @@ func (r *BodyRound) End() BodyRoundEnd {
 		return end
 	}
 	defer s.releaseWork()
-	return round.endLocked(s, req)
+	return round.endLocked(s, req, true)
 }
 
-// endLocked records the single immutable BodyRoundEnd and detaches active owners of the round.
-func (r *BodyRound) endLocked(s *Service, req *bodyRequester) BodyRoundEnd {
+func (r *BodyRound) endLocked(s *Service, req *bodyRequester, explicit bool) BodyRoundEnd {
 	req.mu.Lock()
 	defer req.mu.Unlock()
-	if r.end.roundID != 0 || !s.workAuthorized() {
+	if !s.workAuthorized() || (r.closed && !explicit) {
 		return r.end
 	}
-	now := s.cfg.Now()
+	if r.end.roundID != 0 {
+		r.closed = true
+		return r.end
+	}
+	cutoff := r.sampleCutoff()
 	if !s.workAuthorized() {
 		return BodyRoundEnd{}
 	}
-	req.nextRoundID++
-	end := BodyRoundEnd{endTime: now, retryBackoff: r.limits.RetryBackoff, roundID: req.nextRoundID, peerSeq: req.peerSeq.Load()}
-	r.end = end
-	req.retireOwnerLocked(func() time.Time { return now }, errBodyRoundClosed, func(inst *bodyAttempt) bool { return inst.round.bodyRoundUsage == r.bodyRoundUsage })
-	return end
+	r.recordEndLocked(cutoff)
+	if r.end.roundID != 0 {
+		r.closed = true
+	}
+	return r.end
 }
 
-// retireBodyPeer marks p retired and detaches active body assignments and discoveries for its session.
+type bodyCutoff struct {
+	at        time.Time
+	peerSeq   uint64
+	overlap   bool
+	resampled *bool
+}
+
+// sampleCutoff reads the registration generation before sampling the Service clock.
+func (r *BodyRound) sampleCutoff() bodyCutoff {
+	seq := bodyPeerSequence.Load()
+	at := r.service.cfg.Now()
+	return bodyCutoff{at: at, peerSeq: seq, overlap: seq != bodyPeerSequence.Load()}
+}
+
+func (r *BodyRound) observeEndLocked(cutoff bodyCutoff, roundDone <-chan struct{}) {
+	if bodyChanClosed(roundDone) || r.expiredAt(cutoff) {
+		r.recordEndLocked(cutoff)
+	}
+}
+
+// An in-flight attempt can still complete on the exact round deadline.
+func (r *BodyRound) expiredAt(cutoff bodyCutoff) bool {
+	return hasMonotonicReading(cutoff.at) == hasMonotonicReading(r.roundDeadline) && cutoff.at.After(r.roundDeadline)
+}
+
+// captureEndLocked preserves the first terminal clock and the registration generation spanning that sample.
+func (r *BodyRound) captureEndLocked(cutoff bodyCutoff) bool {
+	if r.end.roundID != 0 {
+		return false
+	}
+	req := r.service.bodyRequester
+	for {
+		if !bodyClockUsable(cutoff.at, r.admissionTime) {
+			r.closed = true
+			return true
+		}
+		if !cutoff.overlap {
+			break
+		}
+		if !r.service.workAuthorized() {
+			return false
+		}
+		if cutoff.resampled != nil {
+			*cutoff.resampled = true
+		}
+		cutoff = r.sampleCutoff()
+		if !r.service.workAuthorized() {
+			return false
+		}
+	}
+	req.nextRoundID++
+	r.end = BodyRoundEnd{endTime: cutoff.at, retryBackoff: r.limits.RetryBackoff, roundID: req.nextRoundID, peerSeq: cutoff.peerSeq}
+	return true
+}
+
+// recordEndLocked detaches logical owners at the round's common cutoff.
+func (r *BodyRound) recordEndLocked(cutoff bodyCutoff) {
+	if !r.captureEndLocked(cutoff) {
+		return
+	}
+	req := r.service.bodyRequester
+	req.retireMatchingLocked(func(inst *bodyAttempt) (bodyEndReason, bool) {
+		if inst.round.bodyRoundUsage != r.bodyRoundUsage {
+			return bodyEndReason{}, false
+		}
+		return inst.endAtOr(r.end.endTime, errBodyRoundClosed), true
+	}, req.retireAttemptLocked)
+}
+
 func (s *Service) retireBodyPeer(p *peer) {
 	if s == nil || p == nil || s.bodyRequester == nil {
 		return
@@ -425,30 +441,29 @@ func (s *Service) retireBodyPeer(p *peer) {
 	req := s.bodyRequester
 	req.mu.Lock()
 	defer req.mu.Unlock()
-	req.retireBodyPeerLocked(p, s.cfg.Now)
+	req.retireBodyPeerLocked(p, nil)
 }
 
-// retireBodyPeerLocked marks the session disconnected and retires its owners without invoking caller stops.
-func (req *bodyRequester) retireBodyPeerLocked(p *peer, sample func() time.Time) {
-	if p.bodyRetired.Load() {
-		return
-	}
+func (req *bodyRequester) retireBodyPeerLocked(p *peer, cutoff *bodyCutoff) {
+	p.bodyRetired.Store(true)
 	session := p.bodySession
-	if session == nil {
-		p.bodyRetired.Store(true)
+	if session == nil || session.transport == nil {
 		return
 	}
 	req.detachBodySessionLocked(session)
-	req.retireOwnerLocked(sample, errBodyDisconnected, func(inst *bodyAttempt) bool { return inst.session == session })
+	req.retireSessionOwnersLocked(session, cutoff)
 }
 
-// retireClosedTransportLocked applies disconnect retirement to a locally closed session.
-func (req *bodyRequester) retireClosedTransportLocked(session *bodySession, sample func() time.Time) bool {
+func (req *bodyRequester) retiredOrDisconnectedLocked(inst *bodyAttempt) bool {
+	return inst.retired || req.retireClosedTransportLocked(inst.session, nil)
+}
+
+func (req *bodyRequester) retireClosedTransportLocked(session *bodySession, cutoff *bodyCutoff) bool {
 	p := session.transport
-	if p == nil || !p.bodyConnClosed() {
+	if p == nil || p.bodySourceLive() {
 		return false
 	}
-	req.retireBodyPeerLocked(p, sample)
+	req.retireBodyPeerLocked(p, cutoff)
 	return true
 }
 
@@ -461,43 +476,47 @@ func (req *bodyRequester) detachBodySessionLocked(session *bodySession) {
 	delete(req.sessions, session)
 }
 
-// detachAttemptLocked removes attempt ownership and stops internal timers without returning caller hooks.
-func (req *bodyRequester) detachAttemptLocked(inst *bodyAttempt, end bodyEndReason) {
-	inst.terminalRetire = true
-	req.retireAttemptLocked(inst, end, false)
+func (inst *bodyAttempt) endAtOr(now time.Time, fallback error) bodyEndReason {
+	if reason := inst.endedAtLocked(now); reason.active() {
+		return reason
+	}
+	return bodyEndReason{err: fallback}
 }
 
-// retireOwnerLocked detaches matching active assignments or discoveries using one sampled time without invoking caller stop hooks.
-func (req *bodyRequester) retireOwnerLocked(sample func() time.Time, reason error, matches func(*bodyAttempt) bool) {
-	finished, sampled, now := false, false, time.Time{}
-	selectEnd := func(inst *bodyAttempt) (bodyEndReason, bool) {
-		if !matches(inst) {
-			return bodyEndReason{}, false
-		}
-		if end := inst.closedEndLocked(); end.active() {
-			return end, true
-		}
-		if !finished {
-			if !sampled {
-				now, sampled = sample(), true
-			}
-			if end := inst.endedAtLocked(now); end.active() {
-				return end, true
-			}
-		}
-		return bodyEndReason{err: reason}, true
-	}
+// retireSessionOwnersLocked observes round termination before removing each disconnected owner.
+func (req *bodyRequester) retireSessionOwnersLocked(session *bodySession, cutoff *bodyCutoff) {
+	complete := false
 	defer func() {
-		if !finished {
-			finished = true
-			req.retireMatchingLocked(selectEnd, req.detachAttemptLocked)
+		if !complete {
+			req.retireMatchingLocked(func(inst *bodyAttempt) (bodyEndReason, bool) {
+				end := inst.closedEndLocked()
+				if !end.active() {
+					end = bodyEndReason{err: errBodyDisconnected}
+				}
+				return end, inst.session == session
+			}, req.retireAttemptLocked)
 		}
 	}()
-	req.retireMatchingLocked(selectEnd, req.detachAttemptLocked)
-	finished = true
+	req.retireMatchingLocked(func(inst *bodyAttempt) (bodyEndReason, bool) {
+		if inst.session != session {
+			return bodyEndReason{}, false
+		}
+		if inst.onlyRequestDone() {
+			return bodyEndReason{ctx: inst.ctx}, true
+		}
+		if cutoff == nil {
+			first := inst.round.sampleCutoff()
+			cutoff = &first
+		}
+		inst.round.observeEndLocked(*cutoff, inst.roundDone)
+		if inst.retired {
+			return bodyEndReason{}, false
+		}
+		return inst.endAtOr(cutoff.at, errBodyDisconnected), true
+	}, req.retireAttemptLocked)
+	complete = true
 }
 
-// retireMatchingLocked scans active block assignments and discoveries and applies an action to selected items.
 func (req *bodyRequester) retireMatchingLocked(selectFn func(*bodyAttempt) (bodyEndReason, bool), apply func(*bodyAttempt, bodyEndReason)) {
 	for _, inst := range req.current {
 		if end, ok := selectFn(inst); ok {
@@ -511,15 +530,15 @@ func (req *bodyRequester) retireMatchingLocked(selectFn func(*bodyAttempt) (body
 	}
 }
 
-// finishBodyRequester detaches remaining body assignments, discoveries, and sessions during Service.Close.
 func (s *Service) finishBodyRequester() {
 	if s == nil || s.bodyRequester == nil {
 		return
 	}
 	req := s.bodyRequester
+	defer req.watchers.Wait()
 	req.mu.Lock()
 	defer req.mu.Unlock()
-	req.retireMatchingLocked(func(*bodyAttempt) (bodyEndReason, bool) { return bodyEndReason{err: errServiceClosed}, true }, req.detachAttemptLocked)
+	req.retireMatchingLocked(func(*bodyAttempt) (bodyEndReason, bool) { return bodyEndReason{err: errServiceClosed}, true }, req.retireAttemptLocked)
 	for session := range req.sessions {
 		req.detachBodySessionLocked(session)
 	}

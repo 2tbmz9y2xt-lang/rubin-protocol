@@ -128,7 +128,7 @@ func (s *Service) registerPeer(p *peer) error {
 	s.peerRegistrations++
 	p.registrationOrder = s.peerRegistrations
 	if s.bodyRequester != nil {
-		s.bodyRequester.peerSeq.Store(s.peerRegistrations)
+		p.bodyOrder = bodyPeerSequence.Add(1)
 	}
 	if s.livePeers == nil {
 		s.livePeers = make(map[*peer]struct{})
@@ -158,6 +158,7 @@ func (s *Service) installPeerAliasLocked(p *peer, addr string) {
 
 // retireRequesterPeer retires peer p from both the image and body requesters.
 func (s *Service) retireRequesterPeer(p *peer) {
+	p.bodyRetired.Store(true)
 	defer s.retireBodyPeer(p)
 	s.retireImagePeer(p)
 }
