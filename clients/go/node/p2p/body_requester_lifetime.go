@@ -336,7 +336,7 @@ func (r *BodyRound) endLocked(s *Service, req *bodyRequester, explicit bool) Bod
 		return r.end
 	}
 	if r.end.roundID == 0 {
-		r.recordEndLocked(r.sampleCutoff())
+		r.recordEndLocked(r.sampleCutoff(), explicit)
 	}
 	if r.end.roundID != 0 {
 		r.closed = true
@@ -358,7 +358,7 @@ func (r *BodyRound) sampleCutoff() bodyCutoff {
 
 func (r *BodyRound) observeEndLocked(cutoff bodyCutoff, roundDone <-chan struct{}) {
 	if bodyChanClosed(roundDone) || r.expiredAt(cutoff) {
-		r.recordEndLocked(cutoff)
+		r.recordEndLocked(cutoff, false)
 	}
 }
 
@@ -367,8 +367,8 @@ func (r *BodyRound) expiredAt(cutoff bodyCutoff) bool {
 	return bodyClockUsable(cutoff.at, r.roundDeadline) && cutoff.at.After(r.roundDeadline)
 }
 
-func (r *BodyRound) captureEndLocked(cutoff bodyCutoff) (bodyCutoff, bool) {
-	if r.end.roundID != 0 {
+func (r *BodyRound) captureEndLocked(cutoff bodyCutoff, explicit bool) (bodyCutoff, bool) {
+	if r.end.roundID != 0 || (r.closed && !explicit) {
 		return cutoff, false
 	}
 	req := r.service.bodyRequester
@@ -388,8 +388,8 @@ func (r *BodyRound) captureEndLocked(cutoff bodyCutoff) (bodyCutoff, bool) {
 	return cutoff, false
 }
 
-func (r *BodyRound) recordEndLocked(cutoff bodyCutoff) bodyCutoff {
-	cutoff, first := r.captureEndLocked(cutoff)
+func (r *BodyRound) recordEndLocked(cutoff bodyCutoff, explicit bool) bodyCutoff {
+	cutoff, first := r.captureEndLocked(cutoff, explicit)
 	if !first {
 		return cutoff
 	}

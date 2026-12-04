@@ -464,7 +464,7 @@ func (r *BodyRound) checkAdmitLocked(ctx context.Context, ctxDone, roundDone <-c
 }
 
 func (r *BodyRound) admissionRefusalLocked(ctx context.Context, ctxDone <-chan struct{}, ended bool, session *bodySession, cutoff bodyCutoff) bodyEndReason {
-	if ended && !r.recordEndLocked(cutoff).open {
+	if ended && !r.recordEndLocked(cutoff, false).open {
 		return bodyEndReason{err: errServiceClosed}
 	}
 	if bodyChanClosed(ctxDone) {
@@ -486,7 +486,7 @@ func (r *BodyRound) admissionRefusalLocked(ctx context.Context, ctxDone <-chan s
 }
 
 func (r *BodyRound) expiredAdmissionLocked(cutoff bodyCutoff) error {
-	cutoff = r.recordEndLocked(cutoff)
+	cutoff = r.recordEndLocked(cutoff, false)
 	if !cutoff.open {
 		return errServiceClosed
 	}
@@ -528,8 +528,8 @@ func (req *bodyRequester) retireEndedLocked(cutoff bodyCutoff) bool {
 		req.retireClosedTransportLocked(session, &cutoff)
 	}
 	req.retireMatchingLocked(func(inst *bodyAttempt) (bodyEndReason, bool) {
-		if !inst.round.closed && (bodyChanClosed(inst.roundDone) || inst.round.expiredAt(cutoff)) {
-			inst.round.captureEndLocked(cutoff)
+		if bodyChanClosed(inst.roundDone) || inst.round.expiredAt(cutoff) {
+			inst.round.captureEndLocked(cutoff, false)
 		}
 		end := inst.endedAtLocked(now)
 		return end, end.active()
@@ -568,6 +568,9 @@ func checkBodySpecLocked(session *bodySession, spec bodyRequestSpec) error {
 }
 
 func (r *BodyRound) attemptDeadline(now time.Time) (time.Time, error) {
+	if r.closed {
+		return time.Time{}, errBodyRoundClosed
+	}
 	if r.end.roundID != 0 || !now.Before(r.roundDeadline) {
 		return time.Time{}, errBodyRoundDeadline
 	}
