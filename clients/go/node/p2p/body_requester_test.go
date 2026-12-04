@@ -404,7 +404,8 @@ func TestBodyRequesterBackoff(t *testing.T) {
 		t.Run(tc.name, inImageBubble(func(t *testing.T) {
 			f, bg := newBodyTestFixture(t, 0), context.Background()
 			now := tc.start
-			f.s.cfg.Now = func() time.Time { return now }
+			reads := 0
+			f.s.cfg.Now = func() time.Time { reads++; return now }
 			cfg := f.config(bodyTestLimits(), 0)
 			ctx, cancel := context.WithCancel(bg)
 			defer cancel()
@@ -429,7 +430,9 @@ func TestBodyRequesterBackoff(t *testing.T) {
 			require(t, f.currentAttempt(target.Hash) == nil && f.activeDiscovery(0) == nil, "logical owner retained after End")
 			cancel()
 			now = tc.start.Add(time.Second)
+			before := reads
 			requireEqual(t, r.RequestDiscovery(bg, f.ids[0], GetBlocksPayload{}), context.Canceled, "canceled owner during clock recovery")
+			requireEqual(t, reads, before, "passive cancellation sampled the recovery clock")
 			now = tc.start.Add(time.Minute)
 			end := r.End()
 			requireEqual(t, end.EndTime(), now, "first valid cutoff")
@@ -509,6 +512,7 @@ func TestBodyRequesterBackoff(t *testing.T) {
 			requireEqual(t, r.RequestDiscovery(bg, f.ids[0], GetBlocksPayload{}), want, "terminal round after clock rewind")
 			f.s.cfg.Now = f.clock.Now
 			f.clock.add(time.Second)
+			requireEqual(t, r.RequestDiscovery(bg, f.ids[0], GetBlocksPayload{}), want, "repeated terminal observation")
 			end := r.End()
 			cfg.PrevEnd = &end
 			_, err := f.s.BeginBodyRound(bg, cfg)
