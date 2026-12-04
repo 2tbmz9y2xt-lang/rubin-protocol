@@ -414,12 +414,15 @@ func (s *Service) retireEndedBodyLocked(cutoff bodyCutoff) bool {
 	for session := range req.sessions {
 		retired = s.retireClosedTransportLocked(session) || retired
 	}
+	if retired {
+		return false
+	}
 	req.retireMatchingLocked(func(inst *bodyAttempt) (bodyEndReason, bool) {
 		end := inst.endedAtLocked(now)
 		inst.round.observeEndLocked(cutoff, inst.roundDone)
 		return end, end.active() && !inst.retired
 	}, req.retireAttemptLocked)
-	return !retired && req.cutoffRetries == retries
+	return req.cutoffRetries == retries
 }
 
 func (r *BodyRound) checkRequestLocked(sourceID string, spec bodyRequestSpec) (*bodySession, error) {
