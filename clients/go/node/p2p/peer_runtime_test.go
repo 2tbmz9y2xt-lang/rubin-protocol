@@ -241,7 +241,7 @@ func TestPeerWriteSameAddressReplacement(t *testing.T) {
 	old := registryPeer(h, addr, "198.51.100.1:1")
 	mustRegister(t, h, old)
 	old.conn.(*scriptedConn).writes = []scriptedRead{{err: syscall.EPIPE}}
-	requireEqual(t, old.sendOptional(messageGetAddr, nil), syscall.EPIPE, "original sender")
+	requireEqual[error](t, old.sendOptional(messageGetAddr, nil), syscall.EPIPE, "original sender")
 	replacement := registryPeer(h, addr, "198.51.100.2:2")
 	mustRegister(t, h, replacement)
 	must(t, replacement.send(messagePing, nil), "send through replacement")
