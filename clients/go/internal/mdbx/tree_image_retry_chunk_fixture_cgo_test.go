@@ -445,7 +445,7 @@ func TestTreeImageRetryChunkFixtureRangeBudgetV1(t *testing.T) {
 			rank, side int
 			exact      uint64
 		}{{0, 0, 131208}, {0, 1, 131216}, {1, 1, 145}} {
-			for _, limit := range [2]uint64{tc.exact, tc.exact - 1} {
+			for _, limit := range [3]uint64{tc.exact, tc.exact - 1, 43} {
 				section.pairReadLimit = limit
 				m := newImageRangeMergeV1(5, 6, r.maxKey)
 				c := &m.cursors[tc.rank][tc.side]
