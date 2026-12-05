@@ -516,8 +516,10 @@ func erDomain(t *testing.T) {
 		offset  int
 		sources []uint8
 	}{
-		{"key tag", 0, []uint8{1, 2, 3, 4, 19, 24}}, {"key hash", 0, []uint8{7, 8, 11, 12, 14, 20, 21}},
-		{"key generation", 8, []uint8{1, 2, 3, 4, 19, 24}}, {"key generation", 7, []uint8{13, 15, 16, 17, 18, 23}},
+		{"key tag", 0, []uint8{1, 2, 3, 4, 19, 24}},
+		{"key hash", 0, []uint8{7, 8, 11, 12, 14, 20, 21}},
+		{"key generation", 8, []uint8{1, 2, 3, 4, 19, 24}},
+		{"key generation", 7, []uint8{13, 15, 16, 17, 18, 23}},
 		{"key height", 15, []uint8{13, 15, 17}},
 	}
 	for s := uint8(1); s <= 24; s++ {
@@ -549,10 +551,14 @@ func erDomain(t *testing.T) {
 				name string
 				edit func(*entryTestRow)
 			}{
-				{"artifact", func(e *entryTestRow) { e.Artifact = 12 }}, {"role", func(e *entryTestRow) { e.Role = 3 }},
-				{"other artifact", func(e *entryTestRow) { e.Artifact = otherArtifact }}, {"other role", func(e *entryTestRow) { e.Role = (e.Role + 1) % 3 }},
-				{"projection", func(e *entryTestRow) { e.Projection = 2 }}, {"node", func(e *entryTestRow) { e.Node.Kind = 3 }},
-				{"count", func(e *entryTestRow) { e.Count++ }}, {"index count", func(e *entryTestRow) { e.IndexCount++ }},
+				{"artifact", func(e *entryTestRow) { e.Artifact = 12 }},
+				{"role", func(e *entryTestRow) { e.Role = 3 }},
+				{"other artifact", func(e *entryTestRow) { e.Artifact = otherArtifact }},
+				{"other role", func(e *entryTestRow) { e.Role = (e.Role + 1) % 3 }},
+				{"projection", func(e *entryTestRow) { e.Projection = 2 }},
+				{"node", func(e *entryTestRow) { e.Node.Kind = 3 }},
+				{"count", func(e *entryTestRow) { e.Count++ }},
+				{"index count", func(e *entryTestRow) { e.IndexCount++ }},
 			} {
 				if (s != 6 || change.name != "count") && (s != 2 && s != 4 || change.name != "index count") {
 					reject(change.edit)
@@ -899,10 +905,14 @@ func erOrder(t *testing.T) {
 		before      []entryTestRow
 		event, next entryTestRow
 	}{
-		{"aggregate generation", rows[:s6], otherAggregate, rows[s6]}, {"capture generation", rows[:s19], erCapture(6, 2, h, 150, false)[0], nextCapture[0]},
-		{"capture body identity", rows[:s11+1], erRow(12, 5, 1, h, 150), rows[s11+1]}, {"capture link identity", rows[:s11+2], erRow(13, 5, 2, rows[s11].Hash, 104), rows[s11+2]},
-		{"descending raw key", higherReverse, rows[s18], rows[s18+2]}, {"backward raw family", rows[:s17+1], high16, rows[s17+1]},
-		{"backward raw 18 to 17", rows[:s18+1], high17, rows[s18+1]}, {"backward raw 23 to 18", rows[:s23+1], high18, rows[s23+1]},
+		{"aggregate generation", rows[:s6], otherAggregate, rows[s6]},
+		{"capture generation", rows[:s19], erCapture(6, 2, h, 150, false)[0], nextCapture[0]},
+		{"capture body identity", rows[:s11+1], erRow(12, 5, 1, h, 150), rows[s11+1]},
+		{"capture link identity", rows[:s11+2], erRow(13, 5, 2, rows[s11].Hash, 104), rows[s11+2]},
+		{"descending raw key", higherReverse, rows[s18], rows[s18+2]},
+		{"backward raw family", rows[:s17+1], high16, rows[s17+1]},
+		{"backward raw 18 to 17", rows[:s18+1], high17, rows[s18+1]},
+		{"backward raw 23 to 18", rows[:s23+1], high18, rows[s23+1]},
 	} {
 		erReject(t, tc.before, tc.event, 'a', 0, tc.next)
 	}
@@ -911,25 +921,44 @@ func erOrder(t *testing.T) {
 		before []entryTestRow
 		event  entryTestRow
 	}{
-		{"role successor", nil, rows[1]}, {"lag successor", rows[:2], rows[3]},
-		{"omit aggregate", rows[:s6], rows[s7]}, {"5 then 11", rows[:s6], rows[s11]},
-		{"4 then 11", rows[:4], rows[s11]}, {"aggregate count", rows[:s6], tooMany},
-		{"aggregate count low", rows[:s6], tooFew}, {"repeated aggregate", rows[:s6+1], rows[s6]},
-		{"repeated closed old undo", rows[:s6], rows[4]}, {"canonical body order", append(slices.Clone(rows[:s7]), erRow(8, 1, 0, h, 148)), rows[s7]},
-		{"canonical undo order", append(slices.Clone(rows[:s9]), erUndo(10, 1, 0, h)[0]), rows[s9]}, {"decreasing canonical height", append(slices.Clone(rows[:s7]), rows[s7+1]), rows[s7]},
-		{"11 then 13", rows[:s11+1], rows[s11+2]}, {"11 then 12 then 12", rows[:s11+2], rows[s11+1]},
-		{"rolling 11 then 15", rolling[:link-1], rolling[link]}, {"rolling 11 then 14 then 14", rolling[:link], rolling[link-1]},
-		{"11 then 12 then 11", rows[:s11+2], nextCapture[0]}, {"11 then 11", rows[:s11+1], nextCapture[0]},
-		{"late SIDE body", append(slices.Clone(rows[:s19]), fakeSide[0]), fakeSide[1]}, {"decreasing capture height", append(slices.Clone(rows[:s19]), nextCapture...), rows[s11]},
-		{"repeated capture height", rows[:s19], rows[s11]}, {"repeated obsolete", rows, erRow(19, 3, 0, z, 0).absent()},
-		{"decreasing obsolete", rows, erRow(19, 2, 0, z, 0).absent()}, {"second root", rows, rows[len(rows)-1]},
-		{"obsolete other generation", rows[:s19+1], erRow(16, 4, 0, z, 0).with(erUTXO(0))}, {"obsolete before counter", rows[:s19], rows[s19+1]},
-		{"Source 23 branch before leaf", append(slices.Clone(rows[:s23]), rows[s23+1]), rows[s23]}, {"Source 23 leaf twice", rows[:s23+1], rows[s23]},
-		{"orphan header", rows[:s17], dependent}, {"invalid forward header", invalid[:i+1], erRow(20, 3, 0, z, 148)},
-		{"mismatched header", rows[:s20], distinct}, {"mismatched header height", rows[:s20], erRow(20, 3, 3, rows[s20].Hash, 148)},
-		{"late header", append(slices.Clone(rows[:s20]), rows[s20+1]), rows[s20]}, {"repeated raw key", rows[:s17], rows[s17-1]},
-		{"Source 5 at J", rows[:4], erUndo(5, 1, 2, h)[0]}, {"Source 7 at J", rows[:s7], erRow(7, 1, 2, h, 148)},
-		{"Source 8 at J", rows[:s7+2], erRow(8, 1, 2, h, 148)}, {"Source 9 at J", rows[:s9], erUndo(9, 1, 2, h)[0]},
+		{"role successor", nil, rows[1]},
+		{"lag successor", rows[:2], rows[3]},
+		{"omit aggregate", rows[:s6], rows[s7]},
+		{"5 then 11", rows[:s6], rows[s11]},
+		{"4 then 11", rows[:4], rows[s11]},
+		{"aggregate count", rows[:s6], tooMany},
+		{"aggregate count low", rows[:s6], tooFew},
+		{"repeated aggregate", rows[:s6+1], rows[s6]},
+		{"repeated closed old undo", rows[:s6], rows[4]},
+		{"canonical body order", append(slices.Clone(rows[:s7]), erRow(8, 1, 0, h, 148)), rows[s7]},
+		{"canonical undo order", append(slices.Clone(rows[:s9]), erUndo(10, 1, 0, h)[0]), rows[s9]},
+		{"decreasing canonical height", append(slices.Clone(rows[:s7]), rows[s7+1]), rows[s7]},
+		{"11 then 13", rows[:s11+1], rows[s11+2]},
+		{"11 then 12 then 12", rows[:s11+2], rows[s11+1]},
+		{"rolling 11 then 15", rolling[:link-1], rolling[link]},
+		{"rolling 11 then 14 then 14", rolling[:link], rolling[link-1]},
+		{"11 then 12 then 11", rows[:s11+2], nextCapture[0]},
+		{"11 then 11", rows[:s11+1], nextCapture[0]},
+		{"late SIDE body", append(slices.Clone(rows[:s19]), fakeSide[0]), fakeSide[1]},
+		{"decreasing capture height", append(slices.Clone(rows[:s19]), nextCapture...), rows[s11]},
+		{"repeated capture height", rows[:s19], rows[s11]},
+		{"repeated obsolete", rows, erRow(19, 3, 0, z, 0).absent()},
+		{"decreasing obsolete", rows, erRow(19, 2, 0, z, 0).absent()},
+		{"second root", rows, rows[len(rows)-1]},
+		{"obsolete other generation", rows[:s19+1], erRow(16, 4, 0, z, 0).with(erUTXO(0))},
+		{"obsolete before counter", rows[:s19], rows[s19+1]},
+		{"Source 23 branch before leaf", append(slices.Clone(rows[:s23]), rows[s23+1]), rows[s23]},
+		{"Source 23 leaf twice", rows[:s23+1], rows[s23]},
+		{"orphan header", rows[:s17], dependent},
+		{"invalid forward header", invalid[:i+1], erRow(20, 3, 0, z, 148)},
+		{"mismatched header", rows[:s20], distinct},
+		{"mismatched header height", rows[:s20], erRow(20, 3, 3, rows[s20].Hash, 148)},
+		{"late header", append(slices.Clone(rows[:s20]), rows[s20+1]), rows[s20]},
+		{"repeated raw key", rows[:s17], rows[s17-1]},
+		{"Source 5 at J", rows[:4], erUndo(5, 1, 2, h)[0]},
+		{"Source 7 at J", rows[:s7], erRow(7, 1, 2, h, 148)},
+		{"Source 8 at J", rows[:s7+2], erRow(8, 1, 2, h, 148)},
+		{"Source 9 at J", rows[:s9], erUndo(9, 1, 2, h)[0]},
 		{"Source 10 at J", rows[:s9+1], erUndo(10, 1, 2, h)[0]},
 		{"open undo next at J", append(slices.Clone(rows[:s9]), erUndo(9, 1, 1, h, 0)[0]), erUndo(9, 1, 2, [32]byte{10})[0]},
 		{"capture current generation", rows[:s11], erCapture(1, 1, h, 148, false)[0]},
@@ -959,9 +988,12 @@ func erOrder(t *testing.T) {
 			before      []entryTestRow
 			event, next entryTestRow
 		}{
-			{rows[:s17], family.event, rows[s17]}, {invalid[:i+1], family.invalid, reverse},
-			{proved, family.wrongHash, family.event}, {proved, family.wrongHeight, family.event},
-			{family.late, family.event, family.next}, {append(slices.Clone(proved), family.event), family.event, reverse},
+			{rows[:s17], family.event, rows[s17]},
+			{invalid[:i+1], family.invalid, reverse},
+			{proved, family.wrongHash, family.event},
+			{proved, family.wrongHeight, family.event},
+			{family.late, family.event, family.next},
+			{append(slices.Clone(proved), family.event), family.event, reverse},
 		} {
 			erReject(t, tc.before, tc.event, 'a', 0, tc.next)
 		}
@@ -1015,8 +1047,11 @@ func erSpentOutput(t *testing.T) {
 			covenant uint16
 			valid    bool
 		}{
-			{"mature", 100, 1, COV_TYPE_P2PK, true}, {"immature", 99, 1, COV_TYPE_P2PK, false},
-			{"ordinary", 99, 0, COV_TYPE_P2PK, true}, {"anchor", 99, 0, COV_TYPE_ANCHOR, false}, {"DA commitment", 99, 0, COV_TYPE_DA_COMMIT, false},
+			{"mature", 100, 1, COV_TYPE_P2PK, true},
+			{"immature", 99, 1, COV_TYPE_P2PK, false},
+			{"ordinary", 99, 0, COV_TYPE_P2PK, true},
+			{"anchor", 99, 0, COV_TYPE_ANCHOR, false},
+			{"DA commitment", 99, 0, COV_TYPE_DA_COMMIT, false},
 		} {
 			row := entry.with(bytes.Clone(value))
 			row.Key = bytes.Clone(entry.Key)
@@ -1084,20 +1119,32 @@ func erUndoFailures(t *testing.T) {
 				access      uint8
 				change      func(*entryTestRow)
 			}{
-				{"open manifest", 0, 1, 2, func(*entryTestRow) {}}, {"key width", 0, 0, 2, func(e *entryTestRow) { e.Key = e.Key[:31] }},
-				{"key at limit", 0, 0, 2, func(e *entryTestRow) { e.Key = make([]byte, entryRetainedMaxKeyV1) }}, {"entry key width", 1, 1, 2, func(e *entryTestRow) { e.Key = append(e.Key, 0) }},
-				{"manifest tag", 0, 0, 2, func(e *entryTestRow) { e.Key[32] = 1 }}, {"entry tag", 1, 1, 2, func(e *entryTestRow) { e.Key[32] = 0 }},
-				{"hash", 0, 0, 2, func(e *entryTestRow) { e.Key[0]++ }}, {"manifest width", 0, 0, 2, func(e *entryTestRow) { e.Length-- }},
-				{"version", 0, 0, 3, func(e *entryTestRow) { e.value[0] = 2 }}, {"height", 0, 0, 3, func(e *entryTestRow) { e.value[8]++ }},
-				{"zero transactions", 0, 0, 3, func(e *entryTestRow) { clear(e.value[25:29]) }}, {"transaction limit", 0, 0, 3, func(e *entryTestRow) { put32(e.value, 25, 1545455) }},
+				{"open manifest", 0, 1, 2, func(*entryTestRow) {}},
+				{"key width", 0, 0, 2, func(e *entryTestRow) { e.Key = e.Key[:31] }},
+				{"key at limit", 0, 0, 2, func(e *entryTestRow) { e.Key = make([]byte, entryRetainedMaxKeyV1) }},
+				{"entry key width", 1, 1, 2, func(e *entryTestRow) { e.Key = append(e.Key, 0) }},
+				{"manifest tag", 0, 0, 2, func(e *entryTestRow) { e.Key[32] = 1 }},
+				{"entry tag", 1, 1, 2, func(e *entryTestRow) { e.Key[32] = 0 }},
+				{"hash", 0, 0, 2, func(e *entryTestRow) { e.Key[0]++ }},
+				{"manifest width", 0, 0, 2, func(e *entryTestRow) { e.Length-- }},
+				{"version", 0, 0, 3, func(e *entryTestRow) { e.value[0] = 2 }},
+				{"height", 0, 0, 3, func(e *entryTestRow) { e.value[8]++ }},
+				{"zero transactions", 0, 0, 3, func(e *entryTestRow) { clear(e.value[25:29]) }},
+				{"transaction limit", 0, 0, 3, func(e *entryTestRow) { put32(e.value, 25, 1545455) }},
 				{"spent limit", 0, 0, 3, func(e *entryTestRow) { put32(e.value, 25, 406); put32(e.value, 29, 414635) }},
-				{"coinbase coordinate", 1, 1, 3, func(e *entryTestRow) { e.Key[36] = 0 }}, {"transaction coordinate limit", 1, 1, 3, func(e *entryTestRow) { e.Key[36] = 3 }},
-				{"duplicate coordinate", 2, 2, 3, func(e *entryTestRow) { e.Key[40] = 0 }}, {"descending coordinate", 2, 2, 3, func(e *entryTestRow) { e.Key[40] = 0 }},
-				{"duplicate outpoint", 3, 3, 3, func(e *entryTestRow) { e.Key[41] = 1 }}, {"entry before manifest", 1, 0, 2, func(*entryTestRow) {}},
-				{"entry too short", 1, 1, 2, func(e *entryTestRow) { e.Length = 19 }}, {"entry too long", 1, 1, 2, func(e *entryTestRow) { e.Length = 65561 }},
+				{"coinbase coordinate", 1, 1, 3, func(e *entryTestRow) { e.Key[36] = 0 }},
+				{"transaction coordinate limit", 1, 1, 3, func(e *entryTestRow) { e.Key[36] = 3 }},
+				{"duplicate coordinate", 2, 2, 3, func(e *entryTestRow) { e.Key[40] = 0 }},
+				{"descending coordinate", 2, 2, 3, func(e *entryTestRow) { e.Key[40] = 0 }},
+				{"duplicate outpoint", 3, 3, 3, func(e *entryTestRow) { e.Key[41] = 1 }},
+				{"entry before manifest", 1, 0, 2, func(*entryTestRow) {}},
+				{"entry too short", 1, 1, 2, func(e *entryTestRow) { e.Length = 19 }},
+				{"entry too long", 1, 1, 2, func(e *entryTestRow) { e.Length = 65561 }},
 				{"entry encoding", 1, 1, 3, func(e *entryTestRow) { binary.LittleEndian.PutUint64(e.value[11:], e.Height); e.value[19] = 2 }},
-				{"input index", 1, 1, 3, func(e *entryTestRow) { put32(e.Key, 37, 1024) }}, {"same block output", 1, 1, 3, func(e *entryTestRow) { binary.LittleEndian.PutUint64(e.value[11:], h) }},
-				{"future output", 1, 1, 3, func(e *entryTestRow) { binary.LittleEndian.PutUint64(e.value[11:], h+1) }}, {"coinbase only spends", 0, 0, 3, func(e *entryTestRow) { put32(e.value, 25, 1) }},
+				{"input index", 1, 1, 3, func(e *entryTestRow) { put32(e.Key, 37, 1024) }},
+				{"same block output", 1, 1, 3, func(e *entryTestRow) { binary.LittleEndian.PutUint64(e.value[11:], h) }},
+				{"future output", 1, 1, 3, func(e *entryTestRow) { binary.LittleEndian.PutUint64(e.value[11:], h+1) }},
+				{"coinbase only spends", 0, 0, 3, func(e *entryTestRow) { put32(e.value, 25, 1) }},
 				{"too many inputs", 0, 0, 3, func(e *entryTestRow) { put32(e.value, 25, 2); put32(e.value, 29, 1025) }},
 			} {
 				sizes := []int{0, 1}
@@ -1316,9 +1363,12 @@ func erReads(t *testing.T) {
 		read, raw, cause error
 		second           bool
 	}{
-		{"short", nil, nil, io.ErrUnexpectedEOF, false}, {"end", io.EOF, io.EOF, io.EOF, false},
-		{"ignored", primitive, nil, primitive, false}, {"wrapped", wrapped, primitive, wrapped, false},
-		{"typed nil", typedNil, typedNil, nil, false}, {"second chunk", primitive, wrapped, primitive, true},
+		{"short", nil, nil, io.ErrUnexpectedEOF, false},
+		{"end", io.EOF, io.EOF, io.EOF, false},
+		{"ignored", primitive, nil, primitive, false},
+		{"wrapped", wrapped, primitive, wrapped, false},
+		{"typed nil", typedNil, typedNil, nil, false},
+		{"second chunk", primitive, wrapped, primitive, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rows, i, r := new16()
@@ -1582,10 +1632,14 @@ func erNativeStateSeeks(t *testing.T) {
 		name, gKey string
 		class      byte
 	}{
-		{"initial prefix", "base", 'b'}, {"canonical successor", "k0", 'b'},
-		{"successor of last outpoint", "last0", 'b'}, {"short carry", "short", 'a'},
-		{"bare key", "bare", 'a'}, {"nonzero successor suffix", "k1", 'a'},
-		{"wrong successor generation", "g6", 'a'}, {"terminal carry", "t6", 'a'},
+		{"initial prefix", "base", 'b'},
+		{"canonical successor", "k0", 'b'},
+		{"successor of last outpoint", "last0", 'b'},
+		{"short carry", "short", 'a'},
+		{"bare key", "bare", 'a'},
+		{"nonzero successor suffix", "k1", 'a'},
+		{"wrong successor generation", "g6", 'a'},
+		{"terminal carry", "t6", 'a'},
 	} {
 		keys := map[string][]byte{
 			"base": base.Prefix, "k0": append(bytes.Clone(key), 0), "last0": append(last, 0), "short": short,
@@ -1643,9 +1697,16 @@ func erNativeNodeSeeks(t *testing.T) {
 		key        []byte
 		obs, class uint8
 	}{
-		{erKey(6, 0, 8), 4, 'a'}, {node, 4, 'a'}, {bad, 4, 'k'}, {erKey(5, 0, 32742), 4, 'k'}, {erKey(5, 0, 32743), 4, 'a'},
-		{append(bytes.Clone(node), 0), 1, 'b'}, {append(bytes.Clone(bad), 0), 1, 'a'}, {append(bytes.Clone(node), 1), 1, 'a'},
-		{append(erKey(5, 0, 8), 0x6a), 1, 'a'}, {erKey(6, 0, 8), 1, 'a'},
+		{erKey(6, 0, 8), 4, 'a'},
+		{node, 4, 'a'},
+		{bad, 4, 'k'},
+		{erKey(5, 0, 32742), 4, 'k'},
+		{erKey(5, 0, 32743), 4, 'a'},
+		{append(bytes.Clone(node), 0), 1, 'b'},
+		{append(bytes.Clone(bad), 0), 1, 'a'},
+		{append(bytes.Clone(node), 1), 1, 'a'},
+		{append(erKey(5, 0, 8), 0x6a), 1, 'a'},
+		{erKey(6, 0, 8), 1, 'a'},
 	} {
 		f := erNative(23, 10, 0, 2, tc.obs)
 		f.Key = tc.key
@@ -1683,11 +1744,21 @@ func erNativeUndoSeeks(t *testing.T) {
 			key        []byte
 			obs, class uint8
 		}{
-			{manifest, 1, owner.transient}, {entry, 1, owner.transient}, {erClone32(entry, 37, 1023), 1, owner.transient},
-			{badInput, 1, owner.transient}, {badInput[:77], 4, owner.positive}, {erCloneSet(manifest, 32, 1), 1, 'a'},
-			{erCloneSet(entry, 32, 0), 1, 'a'}, {append(bytes.Clone(undo[0].Key), 1), 1, 'a'}, {malformed, 1, 'a'},
-			{outside, 4, 'a'}, {undo[0].Key, 4, 'a'}, {malformed, 4, owner.positive}, {undo[1].Key, 4, owner.positive},
-			{manifest, 4, owner.positive}, {entry, 4, owner.positive},
+			{manifest, 1, owner.transient},
+			{entry, 1, owner.transient},
+			{erClone32(entry, 37, 1023), 1, owner.transient},
+			{badInput, 1, owner.transient},
+			{badInput[:77], 4, owner.positive},
+			{erCloneSet(manifest, 32, 1), 1, 'a'},
+			{erCloneSet(entry, 32, 0), 1, 'a'},
+			{append(bytes.Clone(undo[0].Key), 1), 1, 'a'},
+			{malformed, 1, 'a'},
+			{outside, 4, 'a'},
+			{undo[0].Key, 4, 'a'},
+			{malformed, 4, owner.positive},
+			{undo[1].Key, 4, owner.positive},
+			{manifest, 4, owner.positive},
+			{entry, 4, owner.positive},
 		} {
 			f := erNative(owner.source, 8, owner.role, 2, tc.obs)
 			f.Key = tc.key
@@ -1726,10 +1797,14 @@ func erNativeUndoEntryReads(t *testing.T) {
 			class byte
 			edit  func(*mdbx.EntryInventoryFailureV1)
 		}{
-			{owner.class, func(*mdbx.EntryInventoryFailureV1) {}}, {genesisClass, func(f *mdbx.EntryInventoryFailureV1) { f.Height = 0 }},
-			{owner.class, func(f *mdbx.EntryInventoryFailureV1) { clear(f.Key[33:37]) }}, {owner.class, func(f *mdbx.EntryInventoryFailureV1) { binary.BigEndian.PutUint32(f.Key[37:], 1024) }},
-			{owner.class, func(f *mdbx.EntryInventoryFailureV1) { binary.BigEndian.PutUint32(f.Key[33:37], 1_545_454) }}, {'a', func(f *mdbx.EntryInventoryFailureV1) { f.Key[32] = 0 }},
-			{'a', func(f *mdbx.EntryInventoryFailureV1) { f.Key[0]++ }}, {'a', func(f *mdbx.EntryInventoryFailureV1) { f.Key = f.Key[:76] }},
+			{owner.class, func(*mdbx.EntryInventoryFailureV1) {}},
+			{genesisClass, func(f *mdbx.EntryInventoryFailureV1) { f.Height = 0 }},
+			{owner.class, func(f *mdbx.EntryInventoryFailureV1) { clear(f.Key[33:37]) }},
+			{owner.class, func(f *mdbx.EntryInventoryFailureV1) { binary.BigEndian.PutUint32(f.Key[37:], 1024) }},
+			{owner.class, func(f *mdbx.EntryInventoryFailureV1) { binary.BigEndian.PutUint32(f.Key[33:37], 1_545_454) }},
+			{'a', func(f *mdbx.EntryInventoryFailureV1) { f.Key[32] = 0 }},
+			{'a', func(f *mdbx.EntryInventoryFailureV1) { f.Key[0]++ }},
+			{'a', func(f *mdbx.EntryInventoryFailureV1) { f.Key = f.Key[:76] }},
 			{'a', func(f *mdbx.EntryInventoryFailureV1) { f.Access = 1 }},
 		} {
 			side := f
@@ -1750,18 +1825,54 @@ func erNativeMatrix(t *testing.T) {
 		classes         string
 	}
 	cases := []request{
-		{1, 2, 1, 1, "ciai"}, {2, 11, 1, 1, "ciai"}, {3, 2, 2, 1, "ciai"}, {4, 11, 2, 1, "ciai"},
-		{5, 8, 1, 1, "ciai"}, {6, 6, 1, 1, "aaaa"}, {7, 7, 1, 1, "ciai"}, {8, 7, 1, 1, "ciai"},
-		{9, 8, 1, 1, "ciai"}, {10, 8, 1, 1, "ciai"}, {11, 6, 0, 1, "bsas"}, {12, 7, 0, 1, "bsas"},
-		{13, 9, 0, 1, "biai"}, {14, 7, 0, 1, "bsas"}, {15, 9, 0, 1, "biai"}, {16, 3, 0, 2, "baaa"},
-		{17, 5, 0, 1, "baba"}, {18, 5, 0, 2, "baaa"}, {19, 2, 0, 1, "baaa"}, {20, 6, 0, 1, "baai"},
-		{21, 7, 0, 1, "baaa"}, {22, 8, 0, 1, "baak"}, {23, 10, 0, 2, "baak"}, {24, 11, 0, 1, "baaa"},
-		{25, 1, 0, 1, "eiai"}, {26, 12, 1, 1, "ciaa"}, {27, 4, 1, 1, "ciai"}, {28, 4, 1, 1, "caai"},
-		{1, 2, 1, 3, "caaa"}, {2, 11, 1, 3, "caaa"}, {3, 2, 2, 3, "caaa"}, {4, 11, 2, 3, "caaa"},
-		{5, 8, 1, 2, "caai"}, {5, 8, 1, 3, "caaa"}, {9, 8, 1, 2, "caai"}, {9, 8, 1, 3, "caaa"},
-		{10, 8, 1, 2, "caai"}, {10, 8, 1, 3, "caaa"}, {16, 3, 0, 3, "baaa"}, {17, 4, 0, 1, "baaa"},
-		{17, 4, 0, 2, "baaa"}, {22, 8, 0, 2, "baak"}, {22, 8, 0, 3, "baaa"}, {26, 12, 2, 1, "ciaa"},
-		{27, 6, 1, 1, "ciai"}, {28, 4, 2, 1, "caai"}, {28, 5, 1, 1, "caai"}, {28, 5, 2, 1, "caai"},
+		{1, 2, 1, 1, "ciai"},
+		{2, 11, 1, 1, "ciai"},
+		{3, 2, 2, 1, "ciai"},
+		{4, 11, 2, 1, "ciai"},
+		{5, 8, 1, 1, "ciai"},
+		{6, 6, 1, 1, "aaaa"},
+		{7, 7, 1, 1, "ciai"},
+		{8, 7, 1, 1, "ciai"},
+		{9, 8, 1, 1, "ciai"},
+		{10, 8, 1, 1, "ciai"},
+		{11, 6, 0, 1, "bsas"},
+		{12, 7, 0, 1, "bsas"},
+		{13, 9, 0, 1, "biai"},
+		{14, 7, 0, 1, "bsas"},
+		{15, 9, 0, 1, "biai"},
+		{16, 3, 0, 2, "baaa"},
+		{17, 5, 0, 1, "baba"},
+		{18, 5, 0, 2, "baaa"},
+		{19, 2, 0, 1, "baaa"},
+		{20, 6, 0, 1, "baai"},
+		{21, 7, 0, 1, "baaa"},
+		{22, 8, 0, 1, "baak"},
+		{23, 10, 0, 2, "baak"},
+		{24, 11, 0, 1, "baaa"},
+		{25, 1, 0, 1, "eiai"},
+		{26, 12, 1, 1, "ciaa"},
+		{27, 4, 1, 1, "ciai"},
+		{28, 4, 1, 1, "caai"},
+		{1, 2, 1, 3, "caaa"},
+		{2, 11, 1, 3, "caaa"},
+		{3, 2, 2, 3, "caaa"},
+		{4, 11, 2, 3, "caaa"},
+		{5, 8, 1, 2, "caai"},
+		{5, 8, 1, 3, "caaa"},
+		{9, 8, 1, 2, "caai"},
+		{9, 8, 1, 3, "caaa"},
+		{10, 8, 1, 2, "caai"},
+		{10, 8, 1, 3, "caaa"},
+		{16, 3, 0, 3, "baaa"},
+		{17, 4, 0, 1, "baaa"},
+		{17, 4, 0, 2, "baaa"},
+		{22, 8, 0, 2, "baak"},
+		{22, 8, 0, 3, "baaa"},
+		{26, 12, 2, 1, "ciaa"},
+		{27, 6, 1, 1, "ciai"},
+		{28, 4, 2, 1, "caai"},
+		{28, 5, 1, 1, "caai"},
+		{28, 5, 2, 1, "caai"},
 	}
 	for _, test := range slices.Clone(cases) {
 		for access := uint8(1); access <= 3; access++ {
@@ -1817,10 +1928,18 @@ func erNativeRequired(t *testing.T) {
 		erCheckNative(t, f, raw, 'a', f.SourceError)
 	}
 	for _, owner := range []struct{ s, a, role, access, obs, class uint8 }{
-		{5, 8, 1, 1, 2, 'a'}, {5, 8, 1, 2, 1, 'a'}, {5, 8, 1, 3, 1, 'a'},
-		{9, 8, 1, 1, 2, 'i'}, {9, 8, 1, 2, 1, 'c'}, {10, 8, 1, 3, 1, 'c'},
-		{11, 6, 0, 1, 2, 'a'}, {12, 7, 0, 1, 2, 'a'}, {13, 9, 0, 1, 2, 'a'},
-		{14, 7, 0, 1, 2, 'a'}, {15, 9, 0, 1, 2, 'a'}, {7, 7, 1, 1, 2, 'i'},
+		{5, 8, 1, 1, 2, 'a'},
+		{5, 8, 1, 2, 1, 'a'},
+		{5, 8, 1, 3, 1, 'a'},
+		{9, 8, 1, 1, 2, 'i'},
+		{9, 8, 1, 2, 1, 'c'},
+		{10, 8, 1, 3, 1, 'c'},
+		{11, 6, 0, 1, 2, 'a'},
+		{12, 7, 0, 1, 2, 'a'},
+		{13, 9, 0, 1, 2, 'a'},
+		{14, 7, 0, 1, 2, 'a'},
+		{15, 9, 0, 1, 2, 'a'},
+		{7, 7, 1, 1, 2, 'i'},
 	} {
 		f := erNative(owner.s, owner.a, owner.role, owner.access, owner.obs)
 		f.Height = 0
@@ -1838,12 +1957,18 @@ func erNativeRequired(t *testing.T) {
 		cause error
 		class byte
 	}{
-		{errors.Join((*mdbx.EngineError)(nil), engineIntegrity), 'i'}, {errors.Join(engineIO, engineIntegrity), 'i'},
-		{errors.Join((*mdbx.EngineError)(nil), syscall.EIO), 'c'}, {&mdbx.EngineError{Class: mdbx.EngineIO, Operation: "get", Cause: engineIntegrity}, 'i'},
-		{errors.Join(syscall.EIO, (*selectedSideFailure)(nil)), 'c'}, {errors.Join(syscall.EIO, (*candidateInspectionWrapper)(nil)), 'c'},
-		{fmt.Errorf("wrap: %w", (*selectedSideFailure)(nil)), 'c'}, {&candidateInspectionWrapper{error: (*candidateInspectionWrapper)(nil)}, 'c'},
-		{erAsError{target: engineIntegrity, hit: true}, 'i'}, {erAsError{target: engineIntegrity, hit: false}, 'c'},
-		{erAsError{target: engineIO, hit: true}, 'c'}, {erAsError{target: nil, hit: true}, 'c'},
+		{errors.Join((*mdbx.EngineError)(nil), engineIntegrity), 'i'},
+		{errors.Join(engineIO, engineIntegrity), 'i'},
+		{errors.Join((*mdbx.EngineError)(nil), syscall.EIO), 'c'},
+		{&mdbx.EngineError{Class: mdbx.EngineIO, Operation: "get", Cause: engineIntegrity}, 'i'},
+		{errors.Join(syscall.EIO, (*selectedSideFailure)(nil)), 'c'},
+		{errors.Join(syscall.EIO, (*candidateInspectionWrapper)(nil)), 'c'},
+		{fmt.Errorf("wrap: %w", (*selectedSideFailure)(nil)), 'c'},
+		{&candidateInspectionWrapper{error: (*candidateInspectionWrapper)(nil)}, 'c'},
+		{erAsError{target: engineIntegrity, hit: true}, 'i'},
+		{erAsError{target: engineIntegrity, hit: false}, 'c'},
+		{erAsError{target: engineIO, hit: true}, 'c'},
+		{erAsError{target: nil, hit: true}, 'c'},
 	}
 	check20 := func(owner bool, obs uint8, cause error, class byte) {
 		f := erNative(20, 6, 0, 1, obs)
@@ -1906,17 +2031,35 @@ func erNativeRequired(t *testing.T) {
 		s, a, role, acc, obs uint8
 		ed                   func(failF)
 	}{
-		{27, 4, 1, 1, 4, func(f failF) { f.Hash[0] = 1 }}, {28, 5, 1, 1, 4, badH1}, {17, 5, 0, 1, 1, badGen},
-		{28, 5, 1, 1, 1, badGen}, {28, 5, 2, 1, 4, badGen}, {16, 3, 0, 2, 1, canonFlag}, {1, 2, 1, 3, 1, canonFlag},
-		{20, 6, 0, 1, 2, canonFlag}, {20, 6, 0, 1, 3, canonFlag}, {16, 3, 0, 2, 4, func(f failF) { f.Key = bytes.Clone(f.Prefix) }},
-		{23, 10, 0, 1, 1, keyHash}, {23, 10, 0, 3, 1, keyHash}, {25, 1, 0, 2, 1, func(f failF) { f.Prefix, f.Key = make([]byte, 8), make([]byte, 8) }},
-		{25, 1, 0, 1, 1, func(f failF) { f.Generation = 5 }}, {25, 1, 0, 1, 4, func(f failF) { f.Key = []byte{1} }},
-		{25, 1, 0, 1, 4, keyNil}, {25, 1, 0, 1, 4, func(f failF) { f.Key = []byte{2, 0} }}, {1, 2, 1, 1, 1, badH1},
-		{3, 2, 2, 1, 2, func(f failF) { f.Key[8]++ }}, {26, 12, 1, 1, 1, func(f failF) { f.Key[0] = 0x13 }},
-		{26, 12, 1, 1, 1, func(f failF) { f.Key = []byte{0x12} }}, {26, 12, 1, 1, 1, keyNil},
-		{26, 12, 1, 1, 1, func(f failF) { f.Key = append(bytes.Clone(f.Key), 0) }}, {28, 5, 1, 1, 4, func(f failF) { f.Hash[0]++ }},
-		{18, 5, 0, 2, 1, badH1}, {18, 5, 0, 2, 1, func(f failF) { f.Key[7] = 7 }}, {16, 3, 0, 3, 1, badH1},
-		{16, 3, 0, 3, 1, func(f failF) { f.Key = f.Key[:43] }}, {16, 3, 0, 3, 1, func(f failF) { f.Generation = 7; binary.BigEndian.PutUint64(f.Key[:8], 9) }},
+		{27, 4, 1, 1, 4, func(f failF) { f.Hash[0] = 1 }},
+		{28, 5, 1, 1, 4, badH1},
+		{17, 5, 0, 1, 1, badGen},
+		{28, 5, 1, 1, 1, badGen},
+		{28, 5, 2, 1, 4, badGen},
+		{16, 3, 0, 2, 1, canonFlag},
+		{1, 2, 1, 3, 1, canonFlag},
+		{20, 6, 0, 1, 2, canonFlag},
+		{20, 6, 0, 1, 3, canonFlag},
+		{16, 3, 0, 2, 4, func(f failF) { f.Key = bytes.Clone(f.Prefix) }},
+		{23, 10, 0, 1, 1, keyHash},
+		{23, 10, 0, 3, 1, keyHash},
+		{25, 1, 0, 2, 1, func(f failF) { f.Prefix, f.Key = make([]byte, 8), make([]byte, 8) }},
+		{25, 1, 0, 1, 1, func(f failF) { f.Generation = 5 }},
+		{25, 1, 0, 1, 4, func(f failF) { f.Key = []byte{1} }},
+		{25, 1, 0, 1, 4, keyNil},
+		{25, 1, 0, 1, 4, func(f failF) { f.Key = []byte{2, 0} }},
+		{1, 2, 1, 1, 1, badH1},
+		{3, 2, 2, 1, 2, func(f failF) { f.Key[8]++ }},
+		{26, 12, 1, 1, 1, func(f failF) { f.Key[0] = 0x13 }},
+		{26, 12, 1, 1, 1, func(f failF) { f.Key = []byte{0x12} }},
+		{26, 12, 1, 1, 1, keyNil},
+		{26, 12, 1, 1, 1, func(f failF) { f.Key = append(bytes.Clone(f.Key), 0) }},
+		{28, 5, 1, 1, 4, func(f failF) { f.Hash[0]++ }},
+		{18, 5, 0, 2, 1, badH1},
+		{18, 5, 0, 2, 1, func(f failF) { f.Key[7] = 7 }},
+		{16, 3, 0, 3, 1, badH1},
+		{16, 3, 0, 3, 1, func(f failF) { f.Key = f.Key[:43] }},
+		{16, 3, 0, 3, 1, func(f failF) { f.Generation = 7; binary.BigEndian.PutUint64(f.Key[:8], 9) }},
 	} {
 		f := erNative(tc.s, tc.a, tc.role, tc.acc, tc.obs)
 		tc.ed(&f)
