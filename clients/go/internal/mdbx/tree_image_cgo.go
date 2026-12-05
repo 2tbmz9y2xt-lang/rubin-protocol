@@ -174,6 +174,7 @@ type treeImageStateV1 struct {
 	targetCur      uint64
 	targetLag      uint64
 	profile        StorageProfileV1
+	maxKey         uint64
 	publication    *TreeImagePublicationV1
 	authorityBytes []byte
 	limit          uint64
@@ -219,7 +220,7 @@ func (st *treeImageStateV1) cleanupV1(out *transactionOutcome) {
 	st.publication.Tag, st.publication.Authority, st.publication.RecordLimit, st.publication.Replay = 0, nil, 0, nil
 	st.publication, st.authorityBytes, st.section, st.recorded = nil, nil, nil, nil
 	st.commitBox = treeImageCommitBoxV1{}
-	st.hc, st.targetCur, st.targetLag, st.profile = false, 0, 0, 0
+	st.hc, st.targetCur, st.targetLag, st.profile, st.maxKey = false, 0, 0, 0, 0
 }
 
 // runV1 begins the write section, runs prewrite, write, and final verify passes, then commits.

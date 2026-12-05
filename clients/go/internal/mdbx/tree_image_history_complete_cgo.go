@@ -47,7 +47,7 @@ func (e *treePublicEntryV1) dispatchHistoryCompleteV1(oldRaw []byte, inspectedHa
 	}
 	oldLen := uint64(len(oldRaw))
 	_ = e.hold.shrink(oldLen)
-	w, unwind, err := e.runHCPreflightV1(targetCur, targetLag, profile, oldLen, publication, authorityBytes)
+	w, maxKey, unwind, err := e.runHCPreflightV1(targetCur, targetLag, profile, oldLen, publication, authorityBytes)
 	if anyTrue(err != nil, unwind.kind != 0) {
 		return CommitTruthOld, UpdateStagePrewrite, -1, unwind, err
 	}
@@ -57,6 +57,7 @@ func (e *treePublicEntryV1) dispatchHistoryCompleteV1(oldRaw []byte, inspectedHa
 		targetCur:      targetCur,
 		targetLag:      targetLag,
 		profile:        profile,
+		maxKey:         maxKey,
 		publication:    publication,
 		authorityBytes: authorityBytes,
 		limit:          w,
@@ -64,7 +65,7 @@ func (e *treePublicEntryV1) dispatchHistoryCompleteV1(oldRaw []byte, inspectedHa
 }
 
 // runHCPreflightV1 validates records against ORIGINAL OLD and funds the high-water read window before section begin.
-func (e *treePublicEntryV1) runHCPreflightV1(targetCur, targetLag uint64, profile StorageProfileV1, oldLen uint64, publication *TreeImagePublicationV1, authorityBytes []byte) (uint64, treeUnwindV1, error) {
+func (e *treePublicEntryV1) runHCPreflightV1(targetCur, targetLag uint64, profile StorageProfileV1, oldLen uint64, publication *TreeImagePublicationV1, authorityBytes []byte) (uint64, uint64, treeUnwindV1, error) {
 	s := e.store
 	reader, budget := s.newUpdateReaderV1(e.old), &treePairReadBudgetV1{ledger: treeAccountLedgerV1{e.hold}}
 	stream := newTreeImageHCStreamLaw(publication.Tag, s.databaseID, targetCur, targetLag, profile, publication.RecordLimit)
@@ -87,12 +88,12 @@ func (e *treePublicEntryV1) runHCPreflightV1(targetCur, targetLag uint64, profil
 		_ = s.abortReadLocked(e.old, p, goInfra)
 	})
 	if anyTrue(unwind.kind != 0, primary != nil) {
-		return 0, unwind, s.abortReadLocked(e.old, primary, infra)
+		return 0, 0, unwind, s.abortReadLocked(e.old, primary, infra)
 	}
 	if err := requireScaledReadV1(budget, oldLen, max(uint64(len(authorityBytes)), imageRangeWindowBytesV1)); err != nil {
-		return 0, treeUnwindV1{}, s.abortReadLocked(e.old, err, false)
+		return 0, 0, treeUnwindV1{}, s.abortReadLocked(e.old, err, false)
 	}
-	return budget.extra, treeUnwindV1{}, nil
+	return budget.extra, reader.maxKey, treeUnwindV1{}, nil
 }
 
 // runHCPassV1 executes one verify (phase 0/2) or write (phase 1) stream pass and its meta 0x02 / reverse-owner tail.
@@ -135,7 +136,7 @@ func (st *treeImageStateV1) runHCPassV1(e *treePublicEntryV1, phase uint8) bool 
 				err = t.oldMatchV1(meta, []byte{2}, diag)
 			}
 			if err == nil {
-				err = t.checkReverseOwnerV1(st.targetCur, st.targetLag, diag)
+				err = t.checkReverseOwnerV1(st.targetCur, st.targetLag, st.maxKey, diag)
 			}
 		}
 	}
@@ -180,7 +181,7 @@ func (st *treeImageStateV1) runHCTruthPassV1(e *treePublicEntryV1, ops treeImage
 	if err != nil {
 		return CommitTruthUnknown, treeUnwindV1{}, err
 	}
-	revOK, err := ops.reverseOwnerOK(st.targetCur, st.targetLag)
+	revOK, err := ops.reverseOwnerOK(st.targetCur, st.targetLag, st.maxKey)
 	if err != nil {
 		return CommitTruthUnknown, treeUnwindV1{}, err
 	}
