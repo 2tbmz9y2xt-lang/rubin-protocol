@@ -1299,18 +1299,15 @@ func (e *treePublicEntryV1) imageOldCheckRowV1(budget *treePairReadBudgetV1, row
 		return false, nil
 	}
 	expected, err := updateOwnedImage(row.Literal)
-	if err != nil {
-		return true, err
+	if err == nil {
+		var eq bool
+		eq, err = updatePairImageEqualV1(actual, expected, false, 0, budget, 0)
+		runtime.KeepAlive(row.Literal)
+		if err == nil && !eq {
+			err = adapterError(operationUpdate, EngineStateMismatch, codeKeyExist, nativeDiagnostic(codeKeyExist), nil)
+		}
 	}
-	eq, err := updatePairImageEqualV1(actual, expected, false, 0, budget, 0)
-	runtime.KeepAlive(row.Literal)
-	if err != nil {
-		return false, mapImageCapacityErrV1(err)
-	}
-	if !eq {
-		return false, adapterError(operationUpdate, EngineStateMismatch, codeKeyExist, nativeDiagnostic(codeKeyExist), nil)
-	}
-	return false, nil
+	return false, mapImageCapacityErrV1(err)
 }
 
 type treeReverseDirSpecV1 struct {

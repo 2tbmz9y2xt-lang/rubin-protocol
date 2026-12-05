@@ -443,6 +443,20 @@ func TestTreeImageHistoryCompleteSinkExpiryAndBudget(t *testing.T) {
 				}
 			})
 		}
+		t.Run("tag 3 record row literal budget capacity", func(t *testing.T) {
+			s, _, o, _ := thcSeedStore(t, StorageProfileArchiveV1, []byte{1}, nil, nil)
+			smallAuth := thcEncodeAuthority(t, thcReplayAuthority(StorageProfileArchiveV1, TreeProgressPartialV1, []byte{2}, nil))
+			fixedSmall, _ := imageFixedBytesV1(uint64(len(smallAuth)))
+			largeBodyRecs := thcTag3Records(0x92, 4096, false)
+			replays := 0
+			out := thcRunImageWithHold(s, o, LaneMaxBytes-fixedSmall-1024, 3, smallAuth, 8, largeBodyRecs, &replays)
+			out.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
+			tircAssertEngineErr(t, out.r.err, EngineCapacity, -30417)
+			if replays != 1 {
+				t.Fatalf("replays=%d, want 1", replays)
+			}
+			thcCommitValidTag3(t, s, o, smallAuth, 0x93)
+		})
 	})
 
 	t.Run("Replay panic and Goexit in preflight and write unwind cleanly", func(t *testing.T) {
