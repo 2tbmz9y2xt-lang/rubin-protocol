@@ -4,16 +4,41 @@ import (
 	"net"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/node"
 )
+
+// bodyTrackedConn publishes a local terminal close to the body requester.
+type bodyTrackedConn struct {
+	net.Conn
+	closed atomic.Bool
+}
+
+func (c *bodyTrackedConn) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
+}
+
+// closeDrainingConn closes the socket without publishing a peer-local retirement.
+func closeDrainingConn(conn net.Conn) error {
+	if tracked, ok := conn.(*bodyTrackedConn); ok {
+		conn = tracked.Conn
+	}
+	return conn.Close()
+}
+
+func (p *peer) bodyConnClosed() bool {
+	conn, ok := p.conn.(*bodyTrackedConn)
+	return ok && conn.closed.Load()
+}
 
 func (s *Service) runConn(conn net.Conn, ownsHandshakeSlot bool) {
 	defer s.loopWG.Done()
 	if ownsHandshakeSlot {
 		defer s.releaseHandshakeSlot()
 	}
-	_ = s.handleConn(conn, "")
+	_ = s.handleConn(&bodyTrackedConn{Conn: conn}, "")
 }
 
 func (s *Service) handleConn(conn net.Conn, outboundAddr string) error {
@@ -55,7 +80,7 @@ func (s *Service) handleConn(conn net.Conn, outboundAddr string) error {
 	defer current.releaseCompactOutstandingLease() // runs after finishBlockRetry: a released charge wakes retry slots waiting on the budget
 	defer s.unregisterPeer(current)
 	defer current.finishBlockRetry()
-	defer s.retireImagePeer(current)
+	defer s.retireRequesterPeer(current)
 
 	s.cfg.SyncEngine.RecordBestKnownHeight(state.RemoteVersion.BestHeight)
 	if err := s.sendPostHandshakeAnnouncements(current); err != nil {
@@ -63,7 +88,7 @@ func (s *Service) handleConn(conn net.Conn, outboundAddr string) error {
 	}
 	if err := current.run(s.ctx); err != nil && s.ctx.Err() == nil {
 		defer current.applyPostHandshakeDisconnectError(err)
-		s.retireImagePeer(current)
+		s.retireRequesterPeer(current)
 		return err
 	}
 	return nil
@@ -72,12 +97,12 @@ func (s *Service) handleConn(conn net.Conn, outboundAddr string) error {
 func (s *Service) sendPostHandshakeAnnouncements(current *peer) error {
 	if err := current.advertiseLocalCompactMode(); err != nil {
 		defer func() { current.setLastError(err.Error()) }()
-		s.retireImagePeer(current)
+		s.retireRequesterPeer(current)
 		return err
 	}
 	if err := s.requestBlocksIfBehind(current); err != nil {
 		defer func() { current.setLastError(err.Error()) }()
-		s.retireImagePeer(current)
+		s.retireRequesterPeer(current)
 		return err
 	}
 	if err := current.sendOptional(messageGetAddr, nil); err != nil {
@@ -102,6 +127,9 @@ func (s *Service) registerPeer(p *peer) error {
 	}
 	s.peerRegistrations++
 	p.registrationOrder = s.peerRegistrations
+	if s.bodyRequester != nil {
+		p.bodyOrder = bodyPeerSequence.Add(1)
+	}
 	if s.livePeers == nil {
 		s.livePeers = make(map[*peer]struct{})
 	}
@@ -128,11 +156,22 @@ func (s *Service) installPeerAliasLocked(p *peer, addr string) {
 	}
 }
 
+// retireRequesterPeer retires peer p from both the image and body requesters.
+func (s *Service) retireRequesterPeer(p *peer) {
+	defer s.retireImagePeer(p)
+	s.retireBodyPeer(p)
+}
+
 func (s *Service) unregisterPeer(p *peer) {
 	if s == nil || p == nil {
 		return
 	}
-	s.retireImagePeer(p)
+	defer s.finishPeerUnregistration(p)
+	s.retireRequesterPeer(p)
+}
+
+// finishPeerUnregistration removes the peer from the registry and releases inactive DA quota.
+func (s *Service) finishPeerUnregistration(p *peer) {
 	addr := p.addr()
 	// An empty daQuotaIdentity (no IP endpoint) never owned DA quota: no key lock, no lock row, no
 	// DA cleanup; ordinary removal still happens exactly once.

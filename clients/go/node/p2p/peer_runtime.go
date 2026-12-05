@@ -761,6 +761,7 @@ func (p *peer) writeOutboundFrame(command string, payload []byte, absoluteDeadli
 	defer func() {
 		if retire {
 			p.writeTerminal.Store(true)
+			p.service.retireBodyPeer(p)
 		}
 	}()
 	progress := frameWriteProgress{}
