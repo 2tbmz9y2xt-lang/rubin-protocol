@@ -90,7 +90,8 @@ func (e *treePublicEntryV1) runHCPreflightV1(targetCur, targetLag uint64, profil
 	if anyTrue(unwind.kind != 0, primary != nil) {
 		return 0, 0, unwind, s.abortReadLocked(e.old, primary, infra)
 	}
-	if err := requireScaledReadV1(budget, oldLen, max(uint64(len(authorityBytes)), imageRangeWindowBytesV1)); err != nil {
+	err := requireScaledReadV1(budget, oldLen, max(uint64(len(authorityBytes)), imageRangeWindowBytesV1))
+	if err != nil {
 		return 0, 0, treeUnwindV1{}, s.abortReadLocked(e.old, err, false)
 	}
 	return budget.extra, reader.maxKey, treeUnwindV1{}, nil
@@ -106,13 +107,14 @@ func (st *treeImageStateV1) runHCPassV1(e *treePublicEntryV1, phase uint8) bool 
 		for i := range hcRecordRowCount(rec.Kind) {
 			row := rec.Rows[i]
 			var err error
-			if phase == 1 {
+			switch {
+			case phase == 1:
 				if !row.BeforePresent {
 					err = t.writeImageTargetV1(row.DBI, row.Key, row.Literal, false, true)
 				}
-			} else if anyTrue(phase == 2, row.BeforePresent) {
+			case anyTrue(phase == 2, row.BeforePresent):
 				err = t.matchLiteralV1(row.DBI, row.Key, row.Literal, diag)
-			} else {
+			default:
 				err = t.oldMatchV1(row.DBI, row.Key, diag)
 			}
 			if err != nil {

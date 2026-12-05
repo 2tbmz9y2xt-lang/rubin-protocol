@@ -1174,7 +1174,8 @@ func treeNextEntryInPrefixV1(txn *C.MDBX_txn, dbi C.MDBX_dbi, prefix, seek []byt
 	if !ok {
 		return nil, updateImage{}, false, nil
 	}
-	if err := budget.coverV1(uint64(image.length), limit); err != nil {
+	err = budget.coverV1(uint64(image.length), limit)
+	if err != nil {
 		return nil, updateImage{}, false, err
 	}
 	key, _ := treeBorrowV1(image)
@@ -1297,10 +1298,12 @@ func (e *treePublicEntryV1) imageOldCheckRowV1(budget *treePairReadBudgetV1, row
 	if err != nil {
 		return true, err
 	}
-	if err := checkImagePresenceV1(row.BeforePresent, actual.present); err != nil {
+	err = checkImagePresenceV1(row.BeforePresent, actual.present)
+	if err != nil {
 		return false, err
 	}
-	if err := mapImageCapacityErrV1(budget.requireV1(uint64(len(row.Literal)))); err != nil {
+	err = mapImageCapacityErrV1(budget.requireV1(uint64(len(row.Literal))))
+	if err != nil {
 		return false, err
 	}
 	if !row.BeforePresent {
@@ -1389,7 +1392,8 @@ func treeReverseSeekV1(buf *[64]byte, k []byte, prefixLen int, maxKey uint64, bu
 	if n <= len(buf) {
 		seek = buf[:n]
 	} else {
-		if err := budget.coverV1(uint64(n), limit); err != nil {
+		err := budget.coverV1(uint64(n), limit)
+		if err != nil {
 			return nil, err
 		}
 		seek = make([]byte, n)
@@ -1408,7 +1412,8 @@ func treeCheckReverseEntryV1(txn *C.MDBX_txn, handles [9]C.MDBX_dbi, prefix [8]b
 	if anyTrue(len(k) != spec.wantK, uint64(valImg.length) != uint64(spec.wantV)) {
 		return false, nil
 	}
-	if err := budget.coverV1(uint64(valImg.length), limit); err != nil {
+	err := budget.coverV1(uint64(valImg.length), limit)
+	if err != nil {
 		return false, err
 	}
 	v, _ := treeBorrowV1(valImg)
@@ -1424,7 +1429,8 @@ func treeCheckReverseEntryV1(txn *C.MDBX_txn, handles [9]C.MDBX_dbi, prefix [8]b
 	if anyTrue(!peerImg.present, uint64(peerImg.length) != uint64(spec.wantPeer)) {
 		return false, nil
 	}
-	if err := budget.coverV1(uint64(peerImg.length), limit); err != nil {
+	err = budget.coverV1(uint64(peerImg.length), limit)
+	if err != nil {
 		return false, err
 	}
 	peer, _ := treeBorrowV1(peerImg)

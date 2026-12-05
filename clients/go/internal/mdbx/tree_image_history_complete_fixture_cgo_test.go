@@ -7,7 +7,6 @@ import (
 	"crypto/sha3"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"math"
 	"runtime"
 	"slices"
@@ -166,7 +165,7 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 			}
 		})
 		mustEnvironment(t, errors.Join(tipErr, driftErr, largeErr))
-		thcAssertCommitUnknown(t, out.r, false)
+		_ = thcAssertCommitUnknown(t, out.r, false)
 	})
 
 	t.Run("crossing readback continues past reverse-owner mismatch to report later IO error in ReadbackCause", func(t *testing.T) {
@@ -336,7 +335,7 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 			mustEnvironment(t, err)
 			out.r.tuple(t, tc.want, UpdateStageCommitMayHaveCrossed, -1)
 			if out.r.err == nil {
-				t.Fatal(fmt.Sprintf("expected CommitError on %s", tc.name))
+				t.Fatalf("expected CommitError on %s", tc.name)
 			}
 		})
 	}
@@ -545,7 +544,11 @@ func TestTreeImageHistoryCompleteFixtureFaultBranches(t *testing.T) {
 		var checkErr error
 		_, err := fixtureLargeFault(s, 26, 7, []byte{0}, func() {
 			checkErr = fixtureTreeOldV1(s, func(old treeOldV1) error {
-				_, revErr := treeCheckReversePairV1(old.(*treeAmendedV1).old, s.dbis, 3, 4, 0, nil, math.MaxUint64)
+				amended, ok := old.(*treeAmendedV1)
+				if !ok {
+					return errors.New("unexpected treeOldV1 type")
+				}
+				_, revErr := treeCheckReversePairV1(amended.old, s.dbis, 3, 4, 0, nil, math.MaxUint64)
 				return revErr
 			})
 		})
@@ -574,7 +577,11 @@ func TestTreeImageHistoryCompleteFixtureFaultBranches(t *testing.T) {
 			s, _, _, _ := thcSeedStore(t, StorageProfileArchiveV1, []byte{1}, nil, nil)
 			tc.seed(t, s)
 			checkErr := fixtureTreeOldV1(s, func(old treeOldV1) error {
-				_, revErr := treeCheckReversePairV1(old.(*treeAmendedV1).old, s.dbis, 3, 4, 1024, nil, tc.limit)
+				amended, ok := old.(*treeAmendedV1)
+				if !ok {
+					return errors.New("unexpected treeOldV1 type")
+				}
+				_, revErr := treeCheckReversePairV1(amended.old, s.dbis, 3, 4, 1024, nil, tc.limit)
 				return revErr
 			})
 			if !errors.Is(checkErr, errOperationReservationCapacity) {
@@ -644,7 +651,7 @@ func TestTreeImageHistoryCompleteFixtureFaultBranches(t *testing.T) {
 
 				sP5, _, _, _ := thcSeedStore(t, StorageProfileArchiveV1, []byte{1}, nil, nil)
 				tc.seed(t, sP5)
-				thcAssertCommitUnknown(t, thcCommitCrossingSection(t, sP5, thcTag3Records(0xb0, 4, false), newRaw, nil), false)
+				_ = thcAssertCommitUnknown(t, thcCommitCrossingSection(t, sP5, thcTag3Records(0xb0, 4, false), newRaw, nil), false)
 			})
 		}
 	})
