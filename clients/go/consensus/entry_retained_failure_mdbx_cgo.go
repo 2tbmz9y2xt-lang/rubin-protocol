@@ -12,6 +12,7 @@ import (
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx"
 )
 
+// classifyEntryReservationFailureV1 preserves the primitive reservation refusal.
 func classifyEntryReservationFailureV1(err error) *EntryRetainedMetricsFailureV1 {
 	f := &EntryRetainedMetricsFailureV1{Cause: entryRetainedCauseV1(err)}
 	if mdbx.IsOperationReservationCapacity(err) {
@@ -102,6 +103,7 @@ func entryRetainedFailureKeyV1(f *mdbx.EntryInventoryFailureV1) bool {
 	return entryRetainedFailurePointV1(f)
 }
 
+// entryRetainedHeightV1 checks uint32 height range and nonzero suffix heights.
 func entryRetainedHeightV1(source uint8, height uint64) bool {
 	suffix := source == 5 || source >= 11 && source <= 15
 	return height <= math.MaxUint32 && (!suffix || height != 0)
@@ -168,6 +170,7 @@ func entryRetainedFailureUndoSeekV1(f *mdbx.EntryInventoryFailureV1) bool {
 	return f.Height != 0 && entryRetainedUndoCoordinateV1(f.Key)
 }
 
+// entryRetainedUndoCoordinateV1 bounds undo tx and input indices using the per-height record cap matching logical_state.go.
 func entryRetainedUndoCoordinateV1(key []byte) bool {
 	txIndex := binary.BigEndian.Uint32(key[33:37])
 	return txIndex >= 1 && txIndex < 1_545_454 && binary.BigEndian.Uint32(key[37:41]) < MAX_TX_INPUTS
@@ -217,6 +220,7 @@ func entryRetainedFailurePointV1(f *mdbx.EntryInventoryFailureV1) bool {
 	}
 }
 
+// entryRetainedFailureStateKeyV1 checks the unlocated 44-byte generation-prefixed UTXO key.
 func entryRetainedFailureStateKeyV1(f *mdbx.EntryInventoryFailureV1) bool {
 	return entryRetainedFailureUnlocatedV1(f) && len(f.Key) == 44 && entryRetainedGenerationKeyV1(f.Key, f.Generation)
 }
@@ -282,6 +286,7 @@ func entryRetainedTransientV1(f *EntryRetainedMetricsFailureV1) {
 	}
 }
 
+// entryRetainedEngineIntegrityV1 reports whether err wraps a non-nil EngineIntegrity error.
 func entryRetainedEngineIntegrityV1(err error) bool {
 	var engine *mdbx.EngineError
 	return errors.As(err, &engine) && engine != nil && engine.Class == mdbx.EngineIntegrity

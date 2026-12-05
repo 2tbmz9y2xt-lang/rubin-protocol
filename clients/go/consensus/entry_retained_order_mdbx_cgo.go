@@ -100,9 +100,6 @@ func entryRetainedControlShapeV1(row mdbx.EntryInventoryRowV1) bool {
 
 // entryRetainedWorkingControlV1 checks required counter and binding widths.
 func entryRetainedWorkingControlV1(row mdbx.EntryInventoryRowV1) bool {
-	if !row.Present {
-		return false
-	}
 	if row.Source == 1 || row.Source == 3 {
 		return row.Length == 16 && entryRetainedControlKeyV1(row.Key, 0x10, row.Generation)
 	}
@@ -264,15 +261,11 @@ func (r *entryRetainedReducerV1) dependentOrderV1(row mdbx.EntryInventoryRowV1) 
 
 // rawOrderV1 keeps the key families ascending with the root last.
 func (r *entryRetainedReducerV1) rawOrderV1(row mdbx.EntryInventoryRowV1) bool {
-	switch row.Source {
-	case 24:
+	if row.Source == 24 {
 		return true
-	case 16, 17, 18, 23:
-		return row.Source > r.rawSource ||
-			row.Source == r.rawSource && bytes.Compare(row.Key, r.rawKey[:r.rawLength]) > 0
-	default:
-		return false
 	}
+	return row.Source > r.rawSource ||
+		row.Source == r.rawSource && bytes.Compare(row.Key, r.rawKey[:r.rawLength]) > 0
 }
 
 // advanceV1 stores only bounded owned ordering state, never the callback row.
@@ -297,5 +290,3 @@ func (r *entryRetainedReducerV1) advanceV1(row mdbx.EntryInventoryRowV1) {
 		}
 	}
 }
-
-// readV1 reads a single bounded value into the reusable arena.

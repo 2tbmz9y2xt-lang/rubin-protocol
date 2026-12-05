@@ -602,6 +602,7 @@ func erDomain(t *testing.T) {
 		switch s {
 		case 1, 2, 3, 4, 7, 8, 11, 12, 13, 14, 15, 17, 20:
 			reject("presence", func(e *entryTestRow) { e.Present = false })
+			reject("absent", func(e *entryTestRow) { *e = e.absent() })
 		case 6:
 			reject("presence", func(e *entryTestRow) { e.Present = true })
 			reject("key", func(e *entryTestRow) { e.Key = []byte{} })
@@ -657,14 +658,21 @@ func erDomain(t *testing.T) {
 		}
 	}
 	t.Run("zero-length raw rows", erZeroLengthRawRows)
+	t.Run("unlocated source 17 projection", func(t *testing.T) {
+		invalid := erObsolete(t, "invalid")
+		idx := erIndex(invalid, 17)
+		logicalMDBXAssert(t, invalid[idx].Height == 0 && invalid[idx].Hash == ([32]byte{}), "source 17 invalid row located")
+		for _, proj := range []uint8{0, 2} {
+			event := invalid[idx]
+			event.Projection = proj
+			erReject(t, invalid[:idx], event, 'a', 0, invalid[idx])
+		}
+	})
 	for _, s := range []uint8{0, 25, 26, 27, 28, 29} {
 		row := rows[0]
 		row.Source = s
 		erReject(t, nil, row, 'a', 0, rows[0])
 	}
-	logicalMDBXAssert(t, !entryRetainedWorkingControlV1(mdbx.EntryInventoryRowV1{Source: 1, Present: false}), "absent working control admitted")
-	logicalMDBXAssert(t, !(&entryRetainedReducerV1{}).rawOrderV1(mdbx.EntryInventoryRowV1{Source: 1}), "non-raw source admitted in rawOrderV1")
-	logicalMDBXAssert(t, (&entryRetainedReducerV1{}).roleV1(mdbx.EntryInventoryRowV1{Source: 1, Role: 1}, nil) != nil, "short counter value admitted in roleV1")
 }
 
 func erZeroRowIdentity(t *testing.T, prefix []entryTestRow, row entryTestRow) {
@@ -782,9 +790,12 @@ func erBindings(t *testing.T) {
 			rows := erBase(t, 3)
 			rows[0] = rows[0].with(mdbx.LogicalCounterValue(count*56, count))
 			rows[1] = rows[1].with(erRoot(t, 1, true, func(b *mdbx.RootBindingV1) {
+				if count == 0 {
+					b.RootDigest = canonicalUTXORoot(nil)
+				}
 				switch kind {
 				case mdbx.TreeTopEmptyV1:
-					b.Top, b.RootDigest = mdbx.TreeTopV1{}, canonicalUTXORoot(nil)
+					b.Top = mdbx.TreeTopV1{}
 				case mdbx.TreeTopLeafV1:
 					return
 				case mdbx.TreeTopBranchV1:
@@ -1276,6 +1287,17 @@ func erUndoFamilyBoundary(t *testing.T) {
 		other := erUndo(22, g, h+1, erForkHash(h+1, 7))[0]
 		erReject(t, append(base, undo[0]), other, 'a', 0, undo[1])
 	})
+	t.Run("post-closure late entry", func(t *testing.T) {
+		prefix := erBase(t, 3)[:6]
+		closed := prefix[4]
+		logicalMDBXAssert(t, closed.Source == 5 && prefix[5].Source == 5 && len(prefix[5].Key) == 77, "closed source 5 prefix shape")
+		lateSrc9 := erUndo(9, closed.Generation, closed.Height, closed.Hash, 0)[1]
+		f9 := erReject(t, prefix, lateSrc9, 'a', 0)
+		logicalMDBXAssert(t, f9.Source == nil, "late source 9 entry carried native source: %+v", f9)
+		lateOtherPoint := erUndo(5, closed.Generation, 2, [32]byte{0x99}, 0)[1]
+		f5 := erReject(t, prefix, lateOtherPoint, 'a', 0)
+		logicalMDBXAssert(t, f5.Source == nil, "late different-point entry carried native source: %+v", f5)
+	})
 }
 
 func erOpenUndoBoundary(t *testing.T, base []entryTestRow, first, next entryTestRow) {
@@ -1509,12 +1531,20 @@ func erReads(t *testing.T) {
 		erZero(t, out2)
 		logicalMDBXAssert(t, f2 != nil, "second finalize after raw refusal")
 	}
+	var zero entryRetainedReducerV1
+	firstRow := erBase(t, 3)[0]
+	readFirst := func(b []byte, o uint64) (int, error) { return copy(b, firstRow.value[o:]), nil }
+	logicalMDBXAssert(t, zero.stepV1(firstRow.EntryInventoryRowV1, readFirst) != nil, "zero reducer step admitted")
+	outZ, fZ, _ := zero.finalizeV1(nil, nil)
+	erZero(t, outZ)
+	erCheck(t, fZ, 'a', nil)
 	released := newEntryRetainedReducerV1(LimitsV1{})
 	erFeed(t, &released, erBase(t, 3))
 	released.releaseV1()
+	logicalMDBXAssert(t, released.stepV1(firstRow.EntryInventoryRowV1, readFirst) != nil, "released reducer step admitted")
 	out, f, _ := released.finalizeV1(nil, nil)
 	erZero(t, out)
-	logicalMDBXAssert(t, f != nil, "finalize after release")
+	erCheck(t, f, 'a', nil)
 	t.Run("native current read", func(t *testing.T) {
 		for _, raw := range []error{nil, wrapped} {
 			rows := erObsolete(t, "expanded")
@@ -2133,6 +2163,18 @@ func erNativeRequired(t *testing.T) {
 			f.Generation = 5
 		},
 		func(f *mdbx.EntryInventoryFailureV1) {
+			*f = erNative(25, 1, 0, 1, 4)
+			f.Key = []byte{1}
+		},
+		func(f *mdbx.EntryInventoryFailureV1) {
+			*f = erNative(25, 1, 0, 1, 4)
+			f.Key = nil
+		},
+		func(f *mdbx.EntryInventoryFailureV1) {
+			*f = erNative(25, 1, 0, 1, 4)
+			f.Key = []byte{2, 0}
+		},
+		func(f *mdbx.EntryInventoryFailureV1) {
 			*f = erNative(1, 2, 1, 1, 1)
 			f.Height = 1
 		},
@@ -2143,6 +2185,18 @@ func erNativeRequired(t *testing.T) {
 		func(f *mdbx.EntryInventoryFailureV1) {
 			*f = erNative(26, 12, 1, 1, 1)
 			f.Key[0] = 0x13
+		},
+		func(f *mdbx.EntryInventoryFailureV1) {
+			*f = erNative(26, 12, 1, 1, 1)
+			f.Key = []byte{0x12}
+		},
+		func(f *mdbx.EntryInventoryFailureV1) {
+			*f = erNative(26, 12, 1, 1, 1)
+			f.Key = nil
+		},
+		func(f *mdbx.EntryInventoryFailureV1) {
+			*f = erNative(26, 12, 1, 1, 1)
+			f.Key = append(bytes.Clone(f.Key), 0)
 		},
 		func(f *mdbx.EntryInventoryFailureV1) {
 			*f = erNative(28, 5, 1, 1, 4)
@@ -2163,6 +2217,11 @@ func erNativeRequired(t *testing.T) {
 		func(f *mdbx.EntryInventoryFailureV1) {
 			*f = erNative(16, 3, 0, 3, 1)
 			f.Key = f.Key[:43]
+		},
+		func(f *mdbx.EntryInventoryFailureV1) {
+			*f = erNative(16, 3, 0, 3, 1)
+			f.Generation = 7
+			binary.BigEndian.PutUint64(f.Key[:8], 9)
 		},
 	} {
 		f := erNative(11, 6, 0, 1, 1)

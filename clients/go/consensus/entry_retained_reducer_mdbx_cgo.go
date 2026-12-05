@@ -22,7 +22,8 @@ type EntryRetainedRoleMetricsV1 struct {
 	Role          mdbx.TreeOriginalRoleV1
 }
 
-// EntryRetainedMetricsValuesV1 contains the logical charges and unchanged limits.
+// EntryRetainedMetricsValuesV1 contains the logical charges, zero QCurrentPlus/QLagPlus at ENTRY
+// (RUBIN_COMPACT_BLOCKS.md Section 10.1), and unchanged limits.
 type EntryRetainedMetricsValuesV1 struct {
 	Current, Lag                           EntryRetainedRoleMetricsV1
 	KPair, UndoOld, QCurrentPlus, QLagPlus uint64
@@ -56,8 +57,8 @@ type EntryRetainedMetricsFailureV1 struct {
 }
 
 const (
-	entryRetainedMaxValueV1 = 65560
-	entryRetainedReadSizeV1 = 65536
+	entryRetainedMaxValueV1 = 65560 // DecodeUTXOValue encoded UTXO upper bound.
+	entryRetainedReadSizeV1 = 65536 // Bounded per-chunk current-row read width.
 	entryRetainedMaxKeyV1   = 32742 // MDBX default-table key limit at its largest page size.
 )
 
@@ -95,6 +96,7 @@ func (r *entryRetainedReducerV1) releaseV1() {
 	r.arena, r.undo.outpoints, r.rawLength, r.source = nil, nil, 0, 0
 }
 
+// readV1 reads a single bounded value into the reusable arena.
 func (r *entryRetainedReducerV1) readV1(length uint64, read func([]byte, uint64) (int, error)) ([]byte, error) {
 	if read == nil {
 		return nil, localLogicalStateFailure("missing ENTRY current-row read")
@@ -219,10 +221,7 @@ func (r *entryRetainedReducerV1) roleV1(row mdbx.EntryInventoryRowV1, value []by
 	}
 	if row.Source == 1 || row.Source == 3 {
 		s, n, err := mdbx.DecodeLogicalCounterValue(value)
-		if err != nil {
-			return err
-		}
-		if !validLogicalStateResidualEnvelope(s, n) {
+		if err != nil || !validLogicalStateResidualEnvelope(s, n) {
 			return errors.New("invalid ENTRY logical counter envelope")
 		}
 		*role = EntryRetainedRoleMetricsV1{Generation: row.Generation, Role: mdbx.TreeOriginalRoleV1(row.Role), S: s, N: n}
@@ -261,6 +260,7 @@ func entryRetainedBindingV1(role *EntryRetainedRoleMetricsV1, row mdbx.EntryInve
 	return row.IndexCount == root.Endpoint.Height+1 && entryRetainedTopV1(role.N, root)
 }
 
+// entryRetainedTopV1 validates endpoint genesis identity and top-node cardinality.
 func entryRetainedTopV1(count uint64, root *mdbx.RootBindingV1) bool {
 	if root.Endpoint.Height == 0 && root.Endpoint.BlockHash != root.GenesisHash {
 		return false
@@ -316,6 +316,7 @@ func (r *entryRetainedReducerV1) undoValueV1(row mdbx.EntryInventoryRowV1, value
 	return r.undoEntryChargeV1(row, value)
 }
 
+// undoEntryChargeV1 validates undo coordinates and returns the spent-entry charge.
 func (r *entryRetainedReducerV1) undoEntryChargeV1(row mdbx.EntryInventoryRowV1, value []byte) (uint64, error) {
 	if binary.BigEndian.Uint32(row.Key[37:41]) >= MAX_TX_INPUTS {
 		return 0, errors.New("invalid ENTRY undo input index")
@@ -331,6 +332,7 @@ func (r *entryRetainedReducerV1) undoEntryChargeV1(row mdbx.EntryInventoryRowV1,
 	return charge, err
 }
 
+// entryRetainedUndoSpendV1 checks creation height, spendability and coinbase maturity.
 func entryRetainedUndoSpendV1(row mdbx.EntryInventoryRowV1, value []byte) bool {
 	// The validated suffix ends with creation height (8 bytes) and the coinbase flag.
 	created := binary.LittleEndian.Uint64(value[len(value)-9:])
@@ -339,6 +341,7 @@ func entryRetainedUndoSpendV1(row mdbx.EntryInventoryRowV1, value []byte) bool {
 		spendable && (value[len(value)-1] == 0 || row.Height-created >= COINBASE_MATURITY))
 }
 
+// entryRetainedManifestV1 validates manifest version, tx count and spent-input bounds.
 func entryRetainedManifestV1(height uint64, value []byte) bool {
 	// Bound pre-block spends by the non-coinbase input count before allocating the outpoint vector.
 	tx := uint64(binary.BigEndian.Uint32(value[25:29]))
@@ -461,5 +464,3 @@ func (r *entryRetainedReducerV1) finalizeV1(native *mdbx.EntryInventoryFailureV1
 func (r *entryRetainedReducerV1) completeV1() bool {
 	return !r.undoOpen && (r.source == 13 || r.source == 24)
 }
-
-// classifyEntryReservationFailureV1 preserves the primitive reservation refusal.
