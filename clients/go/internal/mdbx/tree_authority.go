@@ -299,7 +299,7 @@ func (evidence TreeEvidenceV1) Encode() ([]byte, error) {
 	return out, nil
 }
 
-func DecodeTreeEvidenceV1(b []byte) (TreeEvidenceV1, error) {
+func inspectTreeEvidenceV1(b []byte) (TreeEvidenceV1, error) {
 	if len(b) < 54 || len(b) > MaxMetadataBytes || b[0] != 1 {
 		return TreeEvidenceV1{}, errSchema
 	}
@@ -309,7 +309,16 @@ func DecodeTreeEvidenceV1(b []byte) (TreeEvidenceV1, error) {
 	if n == 0 || n != int64(r.remaining()) || !validTreeOrigin(evidence.OriginalDatabaseID, evidence.OriginalCurrentID, evidence.OriginalLagID) {
 		return TreeEvidenceV1{}, errSchema
 	}
-	evidence.Payload = append([]byte(nil), r.take(r.remaining())...)
+	evidence.Payload = r.take(r.remaining())
+	return evidence, nil
+}
+
+func DecodeTreeEvidenceV1(b []byte) (TreeEvidenceV1, error) {
+	evidence, err := inspectTreeEvidenceV1(b)
+	if err != nil {
+		return TreeEvidenceV1{}, err
+	}
+	evidence.Payload = append([]byte(nil), evidence.Payload...)
 	return evidence, nil
 }
 

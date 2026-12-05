@@ -9,6 +9,7 @@ import "C"
 
 import (
 	"bytes"
+	"encoding/binary"
 	"math"
 	"runtime"
 	"slices"
@@ -1160,22 +1161,31 @@ func treeKeyRangeEmptyV1(txn *C.MDBX_txn, dbi C.MDBX_dbi, prefix []byte, budget 
 
 // treeNextKeyInPrefixV1 borrows the next key >= seek from the transaction without using its value.
 func treeNextKeyInPrefixV1(txn *C.MDBX_txn, dbi C.MDBX_dbi, prefix, seek []byte, budget *treePairReadBudgetV1, limit uint64) ([]byte, bool, error) {
-	image, _, ok, err := treeNextImagesV1(txn, dbi, seek)
-	if err != nil || !ok {
-		return nil, false, err
+	k, _, ok, err := treeNextEntryInPrefixV1(txn, dbi, prefix, seek, budget, limit)
+	return k, ok, err
+}
+
+// treeNextEntryInPrefixV1 reads and covers the next key >= seek in prefix without covering or borrowing its value.
+func treeNextEntryInPrefixV1(txn *C.MDBX_txn, dbi C.MDBX_dbi, prefix, seek []byte, budget *treePairReadBudgetV1, limit uint64) ([]byte, updateImage, bool, error) {
+	image, valImg, ok, err := treeNextImagesV1(txn, dbi, seek)
+	if err != nil {
+		return nil, updateImage{}, false, err
+	}
+	if !ok {
+		return nil, updateImage{}, false, nil
 	}
 	err = budget.coverV1(uint64(image.length), limit)
 	if err != nil {
-		return nil, false, err
+		return nil, updateImage{}, false, err
 	}
 	key, _ := treeBorrowV1(image)
 	if bytes.Compare(key.value, seek) < 0 {
-		return nil, false, updateNativeInvariant("mdbx_get returned invalid result shape")
+		return nil, updateImage{}, false, updateNativeInvariant("mdbx_get returned invalid result shape")
 	}
 	if !bytes.HasPrefix(key.value, prefix) {
-		return nil, false, nil
+		return nil, updateImage{}, false, nil
 	}
-	return key.value, true, nil
+	return key.value, valImg, true, nil
 }
 
 // rangeEmptyV1 checks prefix emptiness in the section's write txn under pairReadLimit.
@@ -1216,6 +1226,7 @@ type treeImageReadOpsV1 struct {
 	newAbsentEqual func(dbi DBI, key []byte) (bool, error)
 	rangeEmpty     func(rank uint8, prefix []byte) (bool, error)
 	keyRangeEmpty  func(rank uint8, prefix []byte) (bool, error)
+	reverseOwnerOK func(targetCur, targetLag, maxKey uint64) (bool, error)
 	merge          treeImageMergeOpsV1
 }
 
@@ -1250,6 +1261,9 @@ func (t *treeSectionV1) newImageReadOpsV1(read *C.MDBX_txn) treeImageReadOpsV1 {
 		keyRangeEmpty: func(rank uint8, prefix []byte) (bool, error) {
 			return treeKeyRangeEmptyV1(read, t.handles[rank], prefix, nil, t.pairReadLimit)
 		},
+		reverseOwnerOK: func(targetCur, targetLag, maxKey uint64) (bool, error) {
+			return treeCheckReversePairV1(read, t.handles, targetCur, targetLag, maxKey, nil, t.pairReadLimit)
+		},
 		merge: t.imageMergeOpsV1(read),
 	}
 }
@@ -1276,4 +1290,163 @@ func (t *treeSectionV1) commitImageV1(box *treeImageCommitBoxV1, eval func(ops t
 		box.completed = true
 		return verdict, err
 	})
+}
+
+// imageOldCheckRowV1 verifies ORIGINAL OLD presence and content equality for one row using a single native read.
+func (e *treePublicEntryV1) imageOldCheckRowV1(budget *treePairReadBudgetV1, row Mutation) (bool, error) {
+	actual, err := updateNativeImage(e.old, e.store.dbis[row.DBI.Rank], row.Key)
+	if err != nil {
+		return true, err
+	}
+	err = checkImagePresenceV1(row.BeforePresent, actual.present)
+	if err != nil {
+		return false, err
+	}
+	err = mapImageCapacityErrV1(budget.requireV1(uint64(len(row.Literal))))
+	if err != nil {
+		return false, err
+	}
+	if !row.BeforePresent {
+		return false, nil
+	}
+	expected, err := updateOwnedImage(row.Literal)
+	if err == nil {
+		var eq bool
+		eq, err = updatePairImageEqualV1(actual, expected, false, 0, budget, 0)
+		runtime.KeepAlive(row.Literal)
+		if err == nil && !eq {
+			err = adapterError(operationUpdate, EngineStateMismatch, codeKeyExist, nativeDiagnostic(codeKeyExist), nil)
+		}
+	}
+	return false, mapImageCapacityErrV1(err)
+}
+
+type treeReverseDirSpecV1 struct {
+	scanRank, peerRank         uint8
+	wantK, wantV, wantPeer     int
+	peerKeyLen, copyVLen, want int
+}
+
+var treeReverseDirSpecsV1 = [2]treeReverseDirSpecV1{
+	{scanRank: 7, peerRank: 2, wantK: 40, wantV: 8, wantPeer: 104, peerKeyLen: 16, copyVLen: 8, want: 32},
+	{scanRank: 2, peerRank: 7, wantK: 16, wantV: 104, wantPeer: 8, peerKeyLen: 40, copyVLen: 32, want: 8},
+}
+
+// treeCheckReversePairV1 checks bidirectional rank 7 <-> rank 2 owner integrity for both target generations without short-circuiting on mismatch.
+func treeCheckReversePairV1(txn *C.MDBX_txn, handles [9]C.MDBX_dbi, targetCur, targetLag, maxKey uint64, budget *treePairReadBudgetV1, limit uint64) (bool, error) {
+	if maxKey == 0 {
+		maxKey = math.MaxUint64
+	}
+	gens, allOK := [2]uint64{targetCur, targetLag}, true
+	for i := range 4 {
+		var prefix [8]byte
+		binary.BigEndian.PutUint64(prefix[:], gens[i>>1])
+		ok, err := treeCheckReverseDirV1(txn, handles, prefix, maxKey, treeReverseDirSpecsV1[i&1], budget, limit)
+		if err != nil {
+			return false, err
+		}
+		allOK = all(allOK, ok)
+	}
+	return allOK, nil
+}
+
+// treeCheckReverseDirV1 scans one generation prefix in O(1) RAM and checks each entry against its peer DBI without short-circuiting on mismatch.
+func treeCheckReverseDirV1(txn *C.MDBX_txn, handles [9]C.MDBX_dbi, prefix [8]byte, maxKey uint64, spec treeReverseDirSpecV1, budget *treePairReadBudgetV1, limit uint64) (bool, error) {
+	seek := prefix[:]
+	var nextSeek [64]byte
+	allOK := true
+	for {
+		k, valImg, ok, err := treeNextEntryInPrefixV1(txn, handles[spec.scanRank], prefix[:], seek, budget, limit)
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			return allOK, nil
+		}
+		match, err := treeCheckReverseEntryV1(txn, handles, prefix, spec, k, valImg, budget, limit)
+		if err != nil {
+			return false, err
+		}
+		allOK = all(allOK, match)
+		seek, err = treeReverseSeekV1(&nextSeek, k, len(prefix), maxKey, budget, limit)
+		if err != nil {
+			return false, err
+		}
+		if seek == nil {
+			return allOK, nil
+		}
+	}
+}
+
+// treeReverseSeekV1 builds the strict successor seek key after k within prefixLen and maxKey,
+// using buf for short seeks and charging budget/limit before any heap allocation.
+func treeReverseSeekV1(buf *[64]byte, k []byte, prefixLen int, maxKey uint64, budget *treePairReadBudgetV1, limit uint64) ([]byte, error) {
+	n := len(k) + 1
+	if uint64(len(k)) >= maxKey {
+		n = prefixLen + len(bytes.TrimRight(k[prefixLen:], "\xff"))
+		if n == prefixLen {
+			return nil, nil
+		}
+	}
+	var seek []byte
+	if n <= len(buf) {
+		seek = buf[:n]
+	} else {
+		err := budget.coverV1(uint64(n), limit)
+		if err != nil {
+			return nil, err
+		}
+		seek = make([]byte, n)
+	}
+	copy(seek, k)
+	if n > len(k) {
+		seek[n-1] = 0
+	} else {
+		seek[n-1]++
+	}
+	return seek, nil
+}
+
+// treeCheckReverseEntryV1 checks exact key/value lengths before covering/borrowing values and performs stack-copied cross-DBI point lookup.
+func treeCheckReverseEntryV1(txn *C.MDBX_txn, handles [9]C.MDBX_dbi, prefix [8]byte, spec treeReverseDirSpecV1, k []byte, valImg updateImage, budget *treePairReadBudgetV1, limit uint64) (bool, error) {
+	if anyTrue(len(k) != spec.wantK, uint64(valImg.length) != uint64(spec.wantV)) {
+		return false, nil
+	}
+	err := budget.coverV1(uint64(valImg.length), limit)
+	if err != nil {
+		return false, err
+	}
+	v, _ := treeBorrowV1(valImg)
+	var keyBuf [40]byte
+	var wantBuf [32]byte
+	copy(keyBuf[:8], prefix[:])
+	copy(keyBuf[8:spec.peerKeyLen], v.value[:spec.copyVLen])
+	copy(wantBuf[:spec.want], k[8:8+spec.want])
+	peerImg, err := updateNativeImage(txn, handles[spec.peerRank], keyBuf[:spec.peerKeyLen])
+	if err != nil {
+		return false, err
+	}
+	if anyTrue(!peerImg.present, uint64(peerImg.length) != uint64(spec.wantPeer)) {
+		return false, nil
+	}
+	err = budget.coverV1(uint64(peerImg.length), limit)
+	if err != nil {
+		return false, err
+	}
+	peer, _ := treeBorrowV1(peerImg)
+	return bytes.Equal(peer.value[:spec.want], wantBuf[:spec.want]), nil
+}
+
+// checkReverseOwnerV1 rejects reverse-owner shape violations with EngineStateMismatch and diag.
+func (t *treeSectionV1) checkReverseOwnerV1(targetCur, targetLag, maxKey uint64, diag string) error {
+	budget := treePairReadBudgetV1{credit: t.pairReadLimit, ledger: t.ledger}
+	defer t.publishReadV1(&budget)
+	ok, err := treeCheckReversePairV1(t.write, t.handles, targetCur, targetLag, maxKey, &budget, 0)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return adapterError(operationUpdate, EngineStateMismatch, codeProblem, diag, nil)
+	}
+	return nil
 }
