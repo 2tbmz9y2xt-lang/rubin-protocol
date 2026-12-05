@@ -353,7 +353,7 @@ func (r *BodyRound) checkAdmitLocked(ctx context.Context, ctxDone, roundDone <-c
 }
 
 func (r *BodyRound) admissionRefusalLocked(ctx context.Context, ctxDone <-chan struct{}, ended bool, session *bodySession, cutoff bodyCutoff) bodyEndReason {
-	if ended && !r.recordEndLocked(cutoff, false).open {
+	if ended && !r.recordCanceledEndLocked(cutoff).open {
 		return bodyEndReason{err: errServiceClosed}
 	}
 	if bodyChanClosed(ctxDone) {

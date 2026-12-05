@@ -182,8 +182,20 @@ func (s *Service) sampleBodyCutoff() bodyCutoff {
 	return bodyCutoff{at: at, peerSeq: seq, overlap: seq != bodyPeerSequence.Load(), open: s.workAuthorized()}
 }
 
+func (r *BodyRound) recordCanceledEndLocked(cutoff bodyCutoff) bodyCutoff {
+	if !cutoff.open || r.end.roundID != 0 || r.closed {
+		return cutoff
+	}
+	r.service.bodyRequester.cutoffRetries++
+	return r.recordEndLocked(r.service.sampleBodyCutoff(), false)
+}
+
 func (r *BodyRound) observeEndLocked(cutoff bodyCutoff, roundDone <-chan struct{}) {
-	if bodyChanClosed(roundDone) || r.expiredAt(cutoff) {
+	if bodyChanClosed(roundDone) {
+		r.recordCanceledEndLocked(cutoff)
+		return
+	}
+	if r.expiredAt(cutoff) {
 		r.recordEndLocked(cutoff, false)
 	}
 }
