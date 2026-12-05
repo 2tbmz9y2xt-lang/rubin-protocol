@@ -136,7 +136,7 @@ func entryRetainedArtifactShapeV1(row mdbx.EntryInventoryRowV1) bool {
 // entryRetainedUndoShapeV1 admits absence only at a disposable family's manifest key.
 func entryRetainedUndoShapeV1(row mdbx.EntryInventoryRowV1) bool {
 	if row.Present {
-		return true
+		return len(row.Key) <= entryRetainedMaxKeyV1
 	}
 	return row.Source == 22 && len(row.Key) == 33 && entryRetainedUndoKeyV1(row.Key, row.Hash)
 }

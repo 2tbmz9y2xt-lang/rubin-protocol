@@ -167,13 +167,8 @@ func entryRetainedFailureUndoSeekV1(f *mdbx.EntryInventoryFailureV1) bool {
 	if last != 77 {
 		return true
 	}
-	return f.Height != 0 && entryRetainedUndoCoordinateV1(f.Key)
-}
-
-// entryRetainedUndoCoordinateV1 bounds undo tx and input indices using the per-height record cap matching logical_state.go.
-func entryRetainedUndoCoordinateV1(key []byte) bool {
-	txIndex := binary.BigEndian.Uint32(key[33:37])
-	return txIndex >= 1 && txIndex < 1_545_454 && binary.BigEndian.Uint32(key[37:41]) < MAX_TX_INPUTS
+	txIndex := binary.BigEndian.Uint32(f.Key[33:37])
+	return txIndex >= 1 && txIndex < 1_545_454
 }
 
 // entryRetainedFailureNodeKeyV1 distinguishes malformed reached nodes from transient seeks.
@@ -214,7 +209,7 @@ func entryRetainedFailurePointV1(f *mdbx.EntryInventoryFailureV1) bool {
 	case 3:
 		return entryRetainedFailureStateKeyV1(f)
 	case 8:
-		return entryRetainedUndoKeyV1(f.Key, f.Hash) && (len(f.Key) == 33 || f.Access == 3 && f.Height != 0)
+		return entryRetainedUndoKeyV1(f.Key, f.Hash) && (len(f.Key) == 33 || f.Access == 3)
 	default:
 		return bytes.Equal(f.Key, f.Hash[:])
 	}
@@ -288,8 +283,35 @@ func entryRetainedTransientV1(f *EntryRetainedMetricsFailureV1) {
 
 // entryRetainedEngineIntegrityV1 reports whether err wraps a non-nil EngineIntegrity error.
 func entryRetainedEngineIntegrityV1(err error) bool {
+	if !retainedCauseV1(err) {
+		return false
+	}
+	if entryRetainedUnwrapIntegrityV1(err) {
+		return true
+	}
 	var engine *mdbx.EngineError
 	return errors.As(err, &engine) && engine != nil && engine.Class == mdbx.EngineIntegrity
+}
+
+// entryRetainedUnwrapIntegrityV1 inspects wrapped and joined errors before leaf type checks.
+func entryRetainedUnwrapIntegrityV1(err error) bool {
+	switch x := any(err).(type) {
+	case interface{ Unwrap() error }:
+		return entryRetainedEngineIntegrityV1(x.Unwrap())
+	case interface{ Unwrap() []error }:
+		return slices.ContainsFunc(x.Unwrap(), entryRetainedEngineIntegrityV1)
+	default:
+		return false
+	}
+}
+
+// entryRetainedDisposableCauseV1 strips internal selected-side wrappers from disposable storage errors.
+func entryRetainedDisposableCauseV1(err error) error {
+	var side *selectedSideFailure
+	if errors.As(err, &side) && side != nil && retainedCauseV1(side.cause) {
+		return side.cause
+	}
+	return err
 }
 
 // entryRetainedPositiveV1 classifies native positive absence, damage and unproven projection.

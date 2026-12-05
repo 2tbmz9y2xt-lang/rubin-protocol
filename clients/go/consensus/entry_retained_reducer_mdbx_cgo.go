@@ -436,7 +436,10 @@ func entryRetainedLocalV1(row mdbx.EntryInventoryRowV1, access uint8, err error)
 	if row.Source == 16 && access == 2 {
 		source.Prefix = source.Key[:8]
 	}
-	if row.Source == 16 || row.Source == 22 {
+	if row.Source == 22 {
+		return &EntryRetainedMetricsFailureV1{Resource: "storage_capacity", Source: source, Cause: entryRetainedDisposableCauseV1(err)}
+	}
+	if row.Source == 16 {
 		return &EntryRetainedMetricsFailureV1{Resource: "storage_capacity", Source: source, Cause: err}
 	}
 	return &EntryRetainedMetricsFailureV1{Source: source, Cause: retainedRequiredV1(err)}
