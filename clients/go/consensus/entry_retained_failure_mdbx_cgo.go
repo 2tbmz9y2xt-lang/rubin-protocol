@@ -283,14 +283,17 @@ func entryRetainedTransientV1(f *EntryRetainedMetricsFailureV1) {
 
 // entryRetainedEngineIntegrityV1 reports whether err wraps a non-nil EngineIntegrity error.
 func entryRetainedEngineIntegrityV1(err error) bool {
-	if !retainedCauseV1(err) {
-		return false
-	}
-	if entryRetainedUnwrapIntegrityV1(err) {
-		return true
+	return retainedCauseV1(err) && (entryRetainedNodeIntegrityV1(err) || entryRetainedUnwrapIntegrityV1(err))
+}
+
+// entryRetainedNodeIntegrityV1 checks the non-nil leaf error without recursive unwrap.
+func entryRetainedNodeIntegrityV1(err error) bool {
+	if engine, ok := any(err).(*mdbx.EngineError); ok {
+		return engine.Class == mdbx.EngineIntegrity
 	}
 	var engine *mdbx.EngineError
-	return errors.As(err, &engine) && engine != nil && engine.Class == mdbx.EngineIntegrity
+	as, ok := any(err).(interface{ As(any) bool })
+	return ok && as.As(&engine) && engine != nil && engine.Class == mdbx.EngineIntegrity
 }
 
 // entryRetainedUnwrapIntegrityV1 inspects wrapped and joined errors before leaf type checks.
@@ -307,8 +310,7 @@ func entryRetainedUnwrapIntegrityV1(err error) bool {
 
 // entryRetainedDisposableCauseV1 strips internal selected-side wrappers from disposable storage errors.
 func entryRetainedDisposableCauseV1(err error) error {
-	var side *selectedSideFailure
-	if errors.As(err, &side) && side != nil && retainedCauseV1(side.cause) {
+	if side, ok := any(err).(*selectedSideFailure); ok && side != nil && retainedCauseV1(side.cause) {
 		return side.cause
 	}
 	return err

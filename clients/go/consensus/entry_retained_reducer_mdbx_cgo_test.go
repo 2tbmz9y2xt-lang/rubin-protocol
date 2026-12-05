@@ -1829,7 +1829,10 @@ func erNativeRequired(t *testing.T) {
 	}{
 		{errors.Join((*mdbx.EngineError)(nil), engineIntegrity), 'i'}, {errors.Join(engineIO, engineIntegrity), 'i'},
 		{errors.Join((*mdbx.EngineError)(nil), syscall.EIO), 'c'}, {&mdbx.EngineError{Class: mdbx.EngineIO, Operation: "get", Cause: engineIntegrity}, 'i'},
-		{erAsError{target: engineIntegrity, hit: true}, 'i'}, {erAsError{target: nil, hit: true}, 'c'},
+		{errors.Join(syscall.EIO, (*selectedSideFailure)(nil)), 'c'}, {errors.Join(syscall.EIO, (*candidateInspectionWrapper)(nil)), 'c'},
+		{fmt.Errorf("wrap: %w", (*selectedSideFailure)(nil)), 'c'}, {&candidateInspectionWrapper{error: (*candidateInspectionWrapper)(nil)}, 'c'},
+		{erAsError{target: engineIntegrity, hit: true}, 'i'}, {erAsError{target: engineIntegrity, hit: false}, 'c'},
+		{erAsError{target: engineIO, hit: true}, 'c'}, {erAsError{target: nil, hit: true}, 'c'},
 	}
 	check20 := func(owner bool, obs uint8, cause error, class byte) {
 		f := erNative(20, 6, 0, 1, obs)
@@ -1850,22 +1853,27 @@ func erNativeRequired(t *testing.T) {
 	}{{true, 1, ioCause, 'c'}, {true, 1, engineIO, 'c'}, {true, 1, wrappedIO, 'c'}, {false, 1, ioCause, 'b'}, {true, 1, integrity, 'i'}, {false, 1, integrity, 'b'}, {true, 4, nil, 'i'}, {false, 4, nil, 'a'}} {
 		check20(tc.owner, tc.obs, tc.cause, tc.class)
 	}
+	f25 := erNative(25, 1, 0, 1, 1)
 	for _, tc := range joinCases {
 		check20(true, 1, tc.cause, tc.class)
 		check20(false, 1, tc.cause, 'b')
 		f := erNative(7, 7, 1, 1, 1)
 		f.SourceError = tc.cause
 		erCheckNative(t, f, raw, tc.class, tc.cause)
+		f25.SourceError = tc.cause
+		c25 := tc.class
+		if c25 == 'c' {
+			c25 = 'e'
+		}
+		erCheckNative(t, f25, raw, c25, tc.cause)
 	}
-	t.Run("invalid owner flag", func(t *testing.T) {
-		f, probe := erNative(28, 4, 1, 1, 1), &candidateInspectionWrapper{error: syscall.EIO}
-		f.SourceError = probe
-		erCheckNative(t, f, ioCause, 'c', probe)
-		logicalMDBXAssert(t, probe.calls > 0, "valid request did not inspect its cause")
-		probe.calls, f.ProjectedHeaderCanonical = 0, true
-		erCheckNative(t, f, ioCause, 'a', nil)
-		logicalMDBXAssert(t, probe.calls == 0, "invalid owner flag inspected its cause %d times", probe.calls)
-	})
+	fOwner, probe := erNative(28, 4, 1, 1, 1), &candidateInspectionWrapper{error: syscall.EIO}
+	fOwner.SourceError = probe
+	erCheckNative(t, fOwner, ioCause, 'c', probe)
+	logicalMDBXAssert(t, probe.calls > 0, "valid request did not inspect its cause")
+	probe.calls, fOwner.ProjectedHeaderCanonical = 0, true
+	erCheckNative(t, fOwner, ioCause, 'a', nil)
+	logicalMDBXAssert(t, probe.calls == 0, "invalid owner flag inspected its cause %d times", probe.calls)
 	type failF = *mdbx.EntryInventoryFailureV1
 	badGen := func(f failF) { binary.BigEndian.PutUint64(f.Key[:8], f.Generation+1) }
 	canonFlag := func(f failF) { f.ProjectedHeaderCanonical = true }
@@ -1920,9 +1928,8 @@ func erNativeRequired(t *testing.T) {
 		err   error
 		class byte
 	}{{integrity, 'i'}, {engineIO, 'e'}, {wrappedIO, 'e'}} {
-		f := erNative(25, 1, 0, 1, 1)
-		f.SourceError = tc.err
-		erCheckNative(t, f, ioCause, tc.class, tc.err)
+		f25.SourceError = tc.err
+		erCheckNative(t, f25, ioCause, tc.class, tc.err)
 	}
 	fMax, gJoinNil := erNative(7, 7, 1, 1, 1), erNative(1, 2, 1, 1, 1)
 	fMax.Height, gJoinNil.SourceError = math.MaxUint32, errors.Join((*mdbx.EngineError)(nil))
