@@ -8,6 +8,21 @@ import (
 	"testing"
 )
 
+func thcMaxEvRecs(t *testing.T, dbID, hash [32]byte) ([]byte, []byte, []treeImageRecordLaw) {
+	t.Helper()
+	raw, err := (TreeEvidenceV1{OriginalDatabaseID: [32]byte{9}, OriginalCurrentID: 11, OriginalLagID: 12, Payload: bytes.Repeat([]byte{0xab}, MaxMetadataBytes-53)}).Encode()
+	if err != nil || len(raw) != MaxMetadataBytes {
+		t.Fatalf("encode 1 MiB evidence = (%d, %v), want %d", len(raw), err, MaxMetadataBytes)
+	}
+	h := sha3.Sum256(raw)
+	evKey := append([]byte{0x12}, h[:]...)
+	recs := thcTag4Records(t, dbID, 0x22, false)
+	recs[2].rows[0].literal = thcBindingLit(t, dbID, hash, TreeOriginalCurrentV1, h)
+	recs[2].rows[1].literal = thcBindingLit(t, dbID, hash, TreeOriginalLagV1, h)
+	recs[3].rows[0].key, recs[3].rows[0].literal = evKey, raw
+	return raw, evKey, recs
+}
+
 func thcReplayAuthority(profile StorageProfileV1, progress TreeProgressKindV1, payload []byte, intent *TreeSourceIntentV1) TreeAuthorityV1 {
 	return TreeAuthorityV1{
 		Authority: StorageAuthorityV1{
@@ -170,17 +185,14 @@ func thcTag4Records(t *testing.T, dbID [32]byte, salt byte, quartetPresent bool)
 func TestTreeImageHistoryCompleteLawEnvelope(t *testing.T) {
 	intent := &TreeSourceIntentV1{Kind: TreeSourceIntentImageV1, Payload: []byte{1, 2}}
 	oldArchive := thcReplayAuthority(StorageProfileArchiveV1, TreeProgressPartialV1, []byte{1}, intent)
-	newTag3 := thcReplayAuthority(StorageProfileArchiveV1, TreeProgressPartialV1, []byte{2}, intent)
-	newTag4 := thcReplayAuthority(StorageProfileArchiveV1, TreeProgressCompleteV1, []byte{3}, intent)
-	oldRaw := thcEncodeAuthority(t, oldArchive)
-	newTag3Raw := thcEncodeAuthority(t, newTag3)
-	newTag4Raw := thcEncodeAuthority(t, newTag4)
+	oldRaw, newTag3Raw, newTag4Raw := thcEncodeAuthority(t, oldArchive), thcEncodeAuthority(t, thcReplayAuthority(StorageProfileArchiveV1, TreeProgressPartialV1, []byte{2}, intent)), thcEncodeAuthority(t, thcReplayAuthority(StorageProfileArchiveV1, TreeProgressCompleteV1, []byte{3}, intent))
+	newTag3, newTag4 := thcReplayAuthority(StorageProfileArchiveV1, TreeProgressPartialV1, []byte{2}, intent), thcReplayAuthority(StorageProfileArchiveV1, TreeProgressCompleteV1, []byte{3}, intent)
 
-	if admitted, oldErr, newErr := treeImageAdmitHistoryCompleteRawPairV1(3, oldRaw, newTag3Raw); !admitted || oldErr != nil || newErr != nil {
-		t.Fatalf("valid Tag 3 raw pair rejected: (%v, %v, %v)", admitted, oldErr, newErr)
+	if admitted, oldErr := treeImageAdmitHistoryCompleteRawPairV1(3, oldRaw, newTag3Raw); !admitted || oldErr != nil {
+		t.Fatalf("valid Tag 3 raw pair rejected: (%v, %v)", admitted, oldErr)
 	}
-	if admitted, oldErr, newErr := treeImageAdmitHistoryCompleteRawPairV1(4, oldRaw, newTag4Raw); !admitted || oldErr != nil || newErr != nil {
-		t.Fatalf("valid Tag 4 raw pair rejected: (%v, %v, %v)", admitted, oldErr, newErr)
+	if admitted, oldErr := treeImageAdmitHistoryCompleteRawPairV1(4, oldRaw, newTag4Raw); !admitted || oldErr != nil {
+		t.Fatalf("valid Tag 4 raw pair rejected: (%v, %v)", admitted, oldErr)
 	}
 	if cur, lag, prof, ok := treeImageHCReplayTargetV1(oldRaw); !ok || cur != 3 || lag != 4 || prof != StorageProfileArchiveV1 {
 		t.Fatalf("treeImageHCReplayTargetV1 = (%d, %d, %d, %v), want (3, 4, %d, true)", cur, lag, prof, ok, StorageProfileArchiveV1)
@@ -188,11 +200,11 @@ func TestTreeImageHistoryCompleteLawEnvelope(t *testing.T) {
 	if _, _, _, ok := treeImageHCReplayTargetV1([]byte{1, 2}); ok {
 		t.Fatal("malformed bytes unexpectedly yielded replay target")
 	}
-	if admitted, oldErr, newErr := treeImageAdmitHistoryCompleteRawPairV1(3, []byte{1, 2}, newTag3Raw); admitted || oldErr == nil || newErr != nil {
-		t.Fatalf("corrupt oldRaw = (%v, %v, %v), want oldErr != nil", admitted, oldErr, newErr)
+	if admitted, oldErr := treeImageAdmitHistoryCompleteRawPairV1(3, []byte{1, 2}, newTag3Raw); admitted || oldErr == nil {
+		t.Fatalf("corrupt oldRaw = (%v, %v), want oldErr != nil", admitted, oldErr)
 	}
-	if admitted, oldErr, newErr := treeImageAdmitHistoryCompleteRawPairV1(3, oldRaw, []byte{1, 2}); admitted || oldErr != nil || newErr == nil {
-		t.Fatalf("corrupt newRaw = (%v, %v, %v), want newErr != nil", admitted, oldErr, newErr)
+	if admitted, oldErr := treeImageAdmitHistoryCompleteRawPairV1(3, oldRaw, []byte{1, 2}); admitted || oldErr != nil {
+		t.Fatalf("corrupt newRaw = (%v, %v), want (false, nil)", admitted, oldErr)
 	}
 	if !treeImageAdmitHCEnvelopeV1(3, oldArchive, intent.Payload, newTag3, intent.Payload) {
 		t.Fatal("valid Tag 3 envelope rejected")
@@ -201,9 +213,9 @@ func TestTreeImageHistoryCompleteLawEnvelope(t *testing.T) {
 		t.Fatal("valid Tag 4 envelope rejected")
 	}
 	if allocs := testing.AllocsPerRun(20, func() {
-		admitted, oldErr, newErr := treeImageAdmitHistoryCompleteRawPairV1(3, oldRaw, newTag3Raw)
-		if !admitted || oldErr != nil || newErr != nil {
-			t.Fatalf("zero-alloc raw pair check failed: (%v, %v, %v)", admitted, oldErr, newErr)
+		admitted, oldErr := treeImageAdmitHistoryCompleteRawPairV1(3, oldRaw, newTag3Raw)
+		if !admitted || oldErr != nil {
+			t.Fatalf("zero-alloc raw pair check failed: (%v, %v)", admitted, oldErr)
 		}
 	}); allocs != 0 {
 		t.Fatalf("treeImageAdmitHistoryCompleteRawPairV1 allocs = %v, want 0", allocs)
@@ -225,11 +237,11 @@ func TestTreeImageHistoryCompleteLawEnvelope(t *testing.T) {
 	ibNewSame.Authority.ExcludedInvalidBranch = &InvalidBranchV1{FirstInvalidHeight: 5, FirstInvalidBlockHash: [32]byte{1}, ExactConsensusError: []byte("TX_ERR_PARSE")}
 	ibNewDiff := thcReplayAuthority(StorageProfileArchiveV1, TreeProgressPartialV1, []byte{2}, intent)
 	ibNewDiff.Authority.ExcludedInvalidBranch = ib2
-	if admitted, oldErr, newErr := treeImageAdmitHistoryCompleteRawPairV1(3, thcEncodeAuthority(t, ibOld), thcEncodeAuthority(t, ibNewSame)); !admitted || oldErr != nil || newErr != nil {
-		t.Fatalf("matching ExcludedInvalidBranch = (%v, %v, %v), want (true, nil, nil)", admitted, oldErr, newErr)
+	if admitted, oldErr := treeImageAdmitHistoryCompleteRawPairV1(3, thcEncodeAuthority(t, ibOld), thcEncodeAuthority(t, ibNewSame)); !admitted || oldErr != nil {
+		t.Fatalf("matching ExcludedInvalidBranch = (%v, %v), want (true, nil)", admitted, oldErr)
 	}
-	if admitted, oldErr, newErr := treeImageAdmitHistoryCompleteRawPairV1(3, thcEncodeAuthority(t, ibOld), thcEncodeAuthority(t, ibNewDiff)); admitted || oldErr != nil || newErr != nil {
-		t.Fatalf("mismatched ExactConsensusError = (%v, %v, %v), want (false, nil, nil)", admitted, oldErr, newErr)
+	if admitted, oldErr := treeImageAdmitHistoryCompleteRawPairV1(3, thcEncodeAuthority(t, ibOld), thcEncodeAuthority(t, ibNewDiff)); admitted || oldErr != nil {
+		t.Fatalf("mismatched ExactConsensusError = (%v, %v), want (false, nil)", admitted, oldErr)
 	}
 
 	cloneReplay := func(a *TreeAuthorityV1) *ReplayV1 {
@@ -316,19 +328,12 @@ func TestTreeImageHistoryCompleteLawEvidenceInspection(t *testing.T) {
 	if inspected.Payload[0] != 0x55 || copied.Payload[0] != 0xaa {
 		t.Fatalf("aliasing/cloning mismatch: inspected=%x copied=%x", inspected.Payload, copied.Payload)
 	}
+	mutateEv := func(v byte) []byte { b := bytes.Clone(evRaw); b[len(b)-2] = v; return b }
 	for _, bad := range [][]byte{
 		evRaw[:53],
 		append([]byte{2}, evRaw[1:]...),
-		func() []byte {
-			b := bytes.Clone(evRaw)
-			b[len(b)-2] = 0 // zero u32 payload length while trailing byte remains
-			return b
-		}(),
-		func() []byte {
-			b := bytes.Clone(evRaw)
-			b[len(b)-2] = 2 // u32 payload length exceeds remaining bytes
-			return b
-		}(),
+		mutateEv(0),
+		mutateEv(2),
 	} {
 		if _, err := inspectTreeEvidenceV1(bad); err == nil {
 			t.Fatalf("expected error for malformed evidence len=%d", len(bad))
@@ -362,6 +367,7 @@ func TestTreeImageHistoryCompleteLawStream(t *testing.T) {
 		t.Fatalf("valid Tag 4 PRUNED stream failed at %d: %v", idx, err)
 	}
 
+	_, h11 := thcHeaderAndHash(0x11)
 	_, h12 := thcHeaderAndHash(0x12)
 	_, h22 := thcHeaderAndHash(0x22)
 	_, h99 := thcHeaderAndHash(0x99)
@@ -425,8 +431,8 @@ func TestTreeImageHistoryCompleteLawStream(t *testing.T) {
 		{"record limit exceeded", 3, StorageProfileArchiveV1, 2, thcTag3Records(0x11, 4, false), 2, errTreeImageBound},
 		{"bijection r0 wrong gen", 3, StorageProfileArchiveV1, 8, mut3(func(r []treeImageRecordLaw) { r[1].rows[0].key = thcRank2Key(9, 1) }), 1, errTreeImageInvalid},
 		{"bijection r1 wrong gen", 3, StorageProfileArchiveV1, 8, mut3(func(r []treeImageRecordLaw) { r[1].rows[1].key = thcRank2Key(9, 1) }), 1, errTreeImageInvalid},
-		{"bijection r2 wrong gen", 3, StorageProfileArchiveV1, 8, mut3(func(r []treeImageRecordLaw) { r[1].rows[2].key = thcRank7Key(9, h12) }), 1, errTreeImageInvalid},
-		{"bijection r3 wrong gen", 3, StorageProfileArchiveV1, 8, mut3(func(r []treeImageRecordLaw) { r[1].rows[3].key = thcRank7Key(9, h12) }), 1, errTreeImageInvalid},
+		{"bijection r2 wrong gen", 3, StorageProfileArchiveV1, 8, mut3(func(r []treeImageRecordLaw) { r[1].rows[2].key = thcRank7Key(9, h11) }), 1, errTreeImageInvalid},
+		{"bijection r3 wrong gen", 3, StorageProfileArchiveV1, 8, mut3(func(r []treeImageRecordLaw) { r[1].rows[3].key = thcRank7Key(9, h11) }), 1, errTreeImageInvalid},
 		{"bijection r1 height mismatch", 3, StorageProfileArchiveV1, 8, mut3(func(r []treeImageRecordLaw) { r[1].rows[1].key = thcRank2Key(4, 2) }), 1, errTreeImageInvalid},
 		{"bijection r1 literal mismatch", 3, StorageProfileArchiveV1, 8, mut3(func(r []treeImageRecordLaw) { r[1].rows[1].literal = thcRank2Val(h12, [32]byte{9}) }), 1, errTreeImageInvalid},
 		{"bijection r2 hash mismatch", 3, StorageProfileArchiveV1, 8, mut3(func(r []treeImageRecordLaw) { r[1].rows[2].key = thcRank7Key(3, h99) }), 1, errTreeImageInvalid},
@@ -434,6 +440,8 @@ func TestTreeImageHistoryCompleteLawStream(t *testing.T) {
 		{"bijection r2 height mismatch", 3, StorageProfileArchiveV1, 8, mut3(func(r []treeImageRecordLaw) { r[1].rows[2].literal = thcHeightVal(99) }), 1, errTreeImageInvalid},
 		{"bijection r3 height mismatch", 3, StorageProfileArchiveV1, 8, mut3(func(r []treeImageRecordLaw) { r[1].rows[3].literal = thcHeightVal(99) }), 1, errTreeImageInvalid},
 		{"mixed presence in quartet", 3, StorageProfileArchiveV1, 8, mut3(func(r []treeImageRecordLaw) { r[1].rows[1].beforePresent = true }), 1, errTreeImageInvalid},
+		{"mixed presence in quartet r2", 3, StorageProfileArchiveV1, 8, mut3(func(r []treeImageRecordLaw) { r[1].rows[2].beforePresent = true }), 1, errTreeImageInvalid},
+		{"mixed presence in quartet r3", 3, StorageProfileArchiveV1, 8, mut3(func(r []treeImageRecordLaw) { r[1].rows[3].beforePresent = true }), 1, errTreeImageInvalid},
 		{"tag 4 archive absent quartet", 4, StorageProfileArchiveV1, 8, thcTag4Records(t, dbID, 0x22, false), 4, errTreeImageInvalid},
 		{"duplicate original role lag", 4, StorageProfileArchiveV1, 8, mut4(func(r []treeImageRecordLaw) {
 			r[2].rows[1].literal = thcBindingLit(t, dbID, h22, TreeOriginalCurrentV1, evID)
@@ -443,8 +451,7 @@ func TestTreeImageHistoryCompleteLawStream(t *testing.T) {
 		}), 2, errTreeImageInvalid},
 		{"tag 4 binding wrong databaseID", 4, StorageProfileArchiveV1, 8, makeBothBindMismatch(func(b *RootBindingV1, _ TreeOriginalRoleV1) { b.DatabaseID = [32]byte{88} }), 2, errTreeImageInvalid},
 		{"tag 4 binding non-applied endpoint", 4, StorageProfileArchiveV1, 8, makeBothBindMismatch(func(b *RootBindingV1, _ TreeOriginalRoleV1) {
-			b.Endpoint = TreeEndpointV1{Kind: TreeEndpointPreGenesisV1}
-			b.RootDigest = sha3.Sum256([]byte("RUBIN_UTXO_TREE_V1\x00"))
+			b.Endpoint, b.RootDigest = TreeEndpointV1{Kind: TreeEndpointPreGenesisV1}, sha3.Sum256([]byte("RUBIN_UTXO_TREE_V1\x00"))
 		}), 2, errTreeImageInvalid},
 		{"tag 4 binding non-imported-base", 4, StorageProfileArchiveV1, 8, makeBothBindMismatch(func(b *RootBindingV1, _ TreeOriginalRoleV1) {
 			b.Assurance = TreeAssuranceV1{Kind: TreeAssuranceFullHistoryV1}
@@ -460,14 +467,17 @@ func TestTreeImageHistoryCompleteLawStream(t *testing.T) {
 		}), 2, errTreeImageInvalid},
 		{"mismatched evidence id", 4, StorageProfileArchiveV1, 8, mut4(func(r []treeImageRecordLaw) { r[3].rows[0].key = append([]byte{0x12}, make([]byte, 32)...) }), 3, errTreeImageInvalid},
 		{"valid 0x12 hash mismatched 0x11 evidence id", 4, StorageProfileArchiveV1, 8, mut4(func(r []treeImageRecordLaw) {
-			r[3].rows[0].key = append([]byte{0x12}, otherEvHash[:]...)
-			r[3].rows[0].literal = otherEvRaw
+			r[3].rows[0].key, r[3].rows[0].literal = append([]byte{0x12}, otherEvHash[:]...), otherEvRaw
 		}), 3, errTreeImageInvalid},
 		{"out of order lead", 3, StorageProfileArchiveV1, 8, mut3(func(r []treeImageRecordLaw) { r[2], r[3] = r[3], r[2] }), 3, errTreeImageInvalid},
 		{"non-nil empty unused slot", 3, StorageProfileArchiveV1, 8, mut3(func(r []treeImageRecordLaw) { r[2].rows[1].key = []byte{} }), 2, errTreeImageInvalid},
 		{"tag 4 counter absent flag", 4, StorageProfileArchiveV1, 8, mut4(func(r []treeImageRecordLaw) { r[1].rows[0].beforePresent = false }), 1, errTreeImageInvalid},
+		{"tag 4 lag counter absent flag", 4, StorageProfileArchiveV1, 8, mut4(func(r []treeImageRecordLaw) { r[1].rows[1].beforePresent = false }), 1, errTreeImageInvalid},
 		{"tag 4 binding present flag", 4, StorageProfileArchiveV1, 8, mut4(func(r []treeImageRecordLaw) { r[2].rows[0].beforePresent = true }), 2, errTreeImageInvalid},
+		{"tag 4 lag binding present flag", 4, StorageProfileArchiveV1, 8, mut4(func(r []treeImageRecordLaw) { r[2].rows[1].beforePresent = true }), 2, errTreeImageInvalid},
 		{"tag 4 wrong counter gen", 4, StorageProfileArchiveV1, 8, mut4(func(r []treeImageRecordLaw) { r[1].rows[0].key = thcMetaKey(0x10, 99) }), 1, errTreeImageInvalid},
+		{"tag 4 wrong lag counter gen", 4, StorageProfileArchiveV1, 8, mut4(func(r []treeImageRecordLaw) { r[1].rows[1].key = thcMetaKey(0x10, 99) }), 1, errTreeImageInvalid},
+		{"tag 4 wrong lag binding gen", 4, StorageProfileArchiveV1, 8, mut4(func(r []treeImageRecordLaw) { r[2].rows[1].key = thcMetaKey(0x11, 99) }), 2, errTreeImageInvalid},
 		{"tag 4 unequal counter literals", 4, StorageProfileArchiveV1, 8, mut4(func(r []treeImageRecordLaw) { r[1].rows[1].literal = append(make([]byte, 15), 1) }), 1, errTreeImageInvalid},
 		{"tag 4 mismatched binding digest", 4, StorageProfileArchiveV1, 8, makePairBindMismatch(func(b *RootBindingV1) { b.RootDigest[0] ^= 0xff }), 2, errTreeImageInvalid},
 		{"tag 4 binding original database mismatch", 4, StorageProfileArchiveV1, 8, makePairBindMismatch(func(b *RootBindingV1) { b.Assurance.Import.OriginalDatabaseID = [32]byte{55} }), 2, errTreeImageInvalid},
@@ -478,8 +488,9 @@ func TestTreeImageHistoryCompleteLawStream(t *testing.T) {
 		{"tag 4 evidence original current mismatch", 4, StorageProfileArchiveV1, 8, makeEvMismatch([32]byte{9}, 99, 12), 3, errTreeImageInvalid},
 		{"tag 4 evidence original lag mismatch", 4, StorageProfileArchiveV1, 8, makeEvMismatch([32]byte{9}, 11, 99), 3, errTreeImageInvalid},
 		{"tag 4 short 1-byte meta pair", 4, StorageProfileArchiveV1, 8, mut4(func(r []treeImageRecordLaw) {
-			r[1].rows[0].key, r[1].rows[0].literal = []byte{0x00}, TreeSchemaVersionValue()
-			r[1].rows[1].key, r[1].rows[1].literal = []byte{0x00}, TreeSchemaVersionValue()
+			for i := range 2 {
+				r[1].rows[i].key, r[1].rows[i].literal = []byte{0x00}, TreeSchemaVersionValue()
+			}
 		}), 1, errTreeImageInvalid},
 		{"tag 3 missing quartet", 3, StorageProfileArchiveV1, 8, thcTag3Records(0x11, 4, false)[:1], -1, errTreeImageInvalid},
 		{"tag 3 missing header", 3, StorageProfileArchiveV1, 8, func() []treeImageRecordLaw {
@@ -511,17 +522,8 @@ func TestTreeImageHistoryCompleteLawStream(t *testing.T) {
 	}
 
 	t.Run("1 MiB 0x12 evidence validates without payload copy", func(t *testing.T) {
-		maxEvRaw, err := (TreeEvidenceV1{OriginalDatabaseID: [32]byte{9}, OriginalCurrentID: 11, OriginalLagID: 12, Payload: bytes.Repeat([]byte{0xab}, MaxMetadataBytes-53)}).Encode()
-		if err != nil || len(maxEvRaw) != MaxMetadataBytes {
-			t.Fatalf("encode 1 MiB evidence = (%d, %v), want %d", len(maxEvRaw), err, MaxMetadataBytes)
-		}
-		maxEvHash := sha3.Sum256(maxEvRaw)
-		evKey, meta := append([]byte{0x12}, maxEvHash[:]...), TreeSchemaV1DBIs()[0]
-		recs := mut4(func(r []treeImageRecordLaw) {
-			r[2].rows[0].literal = thcBindingLit(t, dbID, h22, TreeOriginalCurrentV1, maxEvHash)
-			r[2].rows[1].literal = thcBindingLit(t, dbID, h22, TreeOriginalLagV1, maxEvHash)
-			r[3].rows[0].key, r[3].rows[0].literal = evKey, maxEvRaw
-		})
+		maxEvRaw, evKey, recs := thcMaxEvRecs(t, dbID, h22)
+		meta := TreeSchemaV1DBIs()[0]
 		var benchErr error
 		res := testing.Benchmark(func(b *testing.B) {
 			b.ReportAllocs()

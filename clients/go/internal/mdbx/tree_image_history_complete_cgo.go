@@ -17,32 +17,41 @@ func hcRecordRowCount(kind uint8) int {
 	return hcRowCounts[min(int(kind), len(hcRowCounts)-1)]
 }
 
-// dispatchHistoryCompleteV1 admits Tag 3/4 against borrowed OLD 0x02, grows fixed hold, clones Authority,
-// re-validates SHA3-256 and envelope rules in place, releases borrowed 0x02 bytes, runs preflight, and commits.
-func (e *treePublicEntryV1) dispatchHistoryCompleteV1(oldRaw []byte, inspectedHash [32]byte, publication *TreeImagePublicationV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
-	s := e.store
-	admitted, oldErr, _ := treeImageAdmitHistoryCompleteRawPairV1(publication.Tag, oldRaw, publication.Authority)
+// admitHistoryCompleteV1 inspects borrowed OLD and NEW Authority bytes without copying and grows fixed hold bytes.
+func (e *treePublicEntryV1) admitHistoryCompleteV1(oldRaw []byte, publication *TreeImagePublicationV1) (uint64, uint64, StorageProfileV1, error, bool) {
+	admitted, oldErr := treeImageAdmitHistoryCompleteRawPairV1(publication.Tag, oldRaw, publication.Authority)
 	if oldErr != nil {
-		publication.Authority = nil
-		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, treeIntegrity(operationUpdate, oldErr), true)
+		return 0, 0, 0, treeIntegrity(operationUpdate, oldErr), true
 	}
 	targetCur, targetLag, profile, ok := treeImageHCReplayTargetV1(oldRaw)
 	if anyTrue(!admitted, !ok) {
-		publication.Authority = nil
-		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, updateInvalidBatch(), false)
+		return 0, 0, 0, updateInvalidBatch(), false
 	}
 	fixedBytes, err := imageFixedBytesV1(uint64(len(publication.Authority)))
 	if err == nil {
 		err = e.hold.grow(fixedBytes)
 	}
+	return targetCur, targetLag, profile, mapImageCapacityErrV1(err), false
+}
+
+// dispatchHistoryCompleteV1 admits Tag 3/4 against borrowed OLD 0x02, then clones, re-validates, runs preflight, and commits.
+func (e *treePublicEntryV1) dispatchHistoryCompleteV1(oldRaw []byte, inspectedHash [32]byte, publication *TreeImagePublicationV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
+	targetCur, targetLag, profile, err, infra := e.admitHistoryCompleteV1(oldRaw, publication)
 	if err != nil {
 		publication.Authority = nil
-		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, mapImageCapacityErrV1(err), false)
+		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, e.store.abortReadLocked(e.old, err, infra)
 	}
+	return e.finishHistoryCompleteV1(oldRaw, inspectedHash, targetCur, targetLag, profile, publication)
+}
+
+// finishHistoryCompleteV1 clones Authority after fixed hold growth, re-validates SHA3-256 and envelope rules in place,
+// releases borrowed 0x02 bytes, runs preflight, and commits.
+func (e *treePublicEntryV1) finishHistoryCompleteV1(oldRaw []byte, inspectedHash [32]byte, targetCur, targetLag uint64, profile StorageProfileV1, publication *TreeImagePublicationV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
+	s := e.store
 	authorityBytes := bytes.Clone(publication.Authority)
 	publication.Authority = nil
-	recheckOK, recheckOldErr, recheckNewErr := treeImageAdmitHistoryCompleteRawPairV1(publication.Tag, oldRaw, authorityBytes)
-	if anyTrue(sha3.Sum256(authorityBytes) != inspectedHash, recheckOldErr != nil, recheckNewErr != nil, !recheckOK) {
+	recheckOK, _ := treeImageAdmitHistoryCompleteRawPairV1(publication.Tag, oldRaw, authorityBytes)
+	if anyTrue(sha3.Sum256(authorityBytes) != inspectedHash, !recheckOK) {
 		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, updateInvalidBatch(), false)
 	}
 	oldLen := uint64(len(oldRaw))

@@ -46,11 +46,56 @@ func thcCommitCrossingSection(t *testing.T, s *Store, recs []treeImageRecordLaw,
 	return result
 }
 
+func thcPostGrowFinishV1(t *testing.T, s *Store, o *OperationReservationOwner, pub *TreeImagePublicationV1, wantHeld uint64, sameDigest bool, mutate func()) tsResult {
+	t.Helper()
+	fingerprint := sha3.Sum256(pub.Authority)
+	var result tsResult
+	mustEnvironment(t, o.WithOperation(LaneOperation, func(a *OperationAccount) error {
+		s.operations.Lock()
+		defer s.operations.Unlock()
+		result.truth, result.stage, result.index, _, result.err = s.treeOriginalOldV1(func(e *treePublicEntryV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
+			ownsOld := true
+			defer func() {
+				if ownsOld {
+					mustEnvironment(t, s.abortReadLocked(e.old, nil, false))
+				}
+			}()
+			return e.withAccountHoldV1(a, false, func(saved error) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
+				mustEnvironment(t, saved)
+				oldRaw, _, err := e.imageOldAuthorityRawV1()
+				if err != nil || oldRaw == nil {
+					t.Fatalf("read old 0x02: value=%x error=%v", oldRaw, err)
+				}
+				cur, lag, prof, err, _ := e.admitHistoryCompleteV1(oldRaw, pub)
+				mustEnvironment(t, err)
+				if e.hold.amount != wantHeld {
+					t.Fatalf("post-admit held bytes = %d, want %d", e.hold.amount, wantHeld)
+				}
+				mutate()
+				if sameDigest {
+					fingerprint = sha3.Sum256(pub.Authority)
+				}
+				ownsOld = false
+				return e.finishHistoryCompleteV1(oldRaw, fingerprint, cur, lag, prof, pub)
+			})
+		})
+		return nil
+	}))
+	return result
+}
+
 func thcAssertConsumedErr(t *testing.T, s *Store, o *OperationReservationOwner, out tiOutcome, stage UpdateStage, class EngineClass, code int, diag string) {
 	t.Helper()
 	out.r.tuple(t, CommitTruthOld, stage, -1)
 	treeNativeError(t, out.r.err, operationUpdate, class, code, diag, nil)
 	tsConsumed(t, s, o, CommitTruthOld, out.r.err)
+}
+
+func thcCaseSetup(tag uint8, salt byte, t4Recs []treeImageRecordLaw, t4Extra []Mutation) ([]Mutation, []treeImageRecordLaw, TreeProgressKindV1) {
+	if tag == 4 {
+		return t4Extra, t4Recs, TreeProgressCompleteV1
+	}
+	return nil, thcTag3Records(salt, 4, false), TreeProgressPartialV1
 }
 
 func thcAssertCommitUnknown(t *testing.T, res tsResult, wantCause bool) *CommitError {
@@ -76,15 +121,12 @@ func TestTreeImageHistoryCompleteFixtureWriteStages(t *testing.T) {
 		{"write pass failure after no-rewrite row and before first put reports UpdateStagePrewrite", 4, 1, UpdateStagePrewrite},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var extra []Mutation
 			recs, kind := thcTag3Records(0x81+byte(tc.stopAfter), 4, false), TreeProgressPartialV1
+			var extra []Mutation
 			if tc.tag == 4 {
-				kind = TreeProgressCompleteV1
-				recs = thcTag4Records(t, dbID, 0x84, true)
-				extra = thcQuartetMuts(recs[4].rows)
+				extra, recs, kind = thcQuartetMuts(thcTag4Records(t, dbID, 0x84, true)[4].rows), thcTag4Records(t, dbID, 0x84, true), TreeProgressCompleteV1
 			}
-			s, _, o, _ := thcSeedStore(t, StorageProfileArchiveV1, []byte{1}, nil, extra)
-			newRaw := thcEncodeAuthority(t, thcReplayAuthority(StorageProfileArchiveV1, kind, []byte{2}, nil))
+			s, o, newRaw := thcSeedNew(t, extra, kind)
 			pass, boom := 0, errors.New("write stage failure")
 			out := tiCall(s, o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) {
 				return thcPub(tc.tag, newRaw, 8, func(_ *Reader, yield func(TreeImageRecordV1) error) error {
@@ -123,29 +165,32 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 
 	t.Run("public Tag 4 crossing readback with corrupted no-rewrite 0x10 returns CommitTruthUnknown", func(t *testing.T) {
 		recs := thcTag4Records(t, dbID, 0x85, true)
-		s, _, o, _ := thcSeedStore(t, StorageProfileArchiveV1, []byte{1}, nil, thcQuartetMuts(recs[4].rows))
-		newRaw := thcEncodeAuthority(t, thcReplayAuthority(StorageProfileArchiveV1, TreeProgressCompleteV1, []byte{2}, nil))
+		s, o, newRaw := thcSeedNew(t, thcQuartetMuts(recs[4].rows), TreeProgressCompleteV1)
 		var out tiOutcome
 		_, err := fixtureLargeFault(s, 6, 0, thcMetaKey(0x10, 3), func() { out = thcRunImage(s, o, 4, newRaw, 8, recs, nil) })
 		mustEnvironment(t, err)
 		out.r.tuple(t, CommitTruthUnknown, UpdateStageCommitMayHaveCrossed, -1)
 	})
 
-	t.Run("Tag 4 ARCHIVE crossing readback with corrupted no-rewrite rank 2 row returns CommitTruthUnknown", func(t *testing.T) {
-		recs := thcTag4Records(t, dbID, 0x8c, true)
-		s, _, o, _ := thcSeedStore(t, StorageProfileArchiveV1, []byte{1}, nil, thcQuartetMuts(recs[4].rows))
-		newRaw := thcEncodeAuthority(t, thcReplayAuthority(StorageProfileArchiveV1, TreeProgressCompleteV1, []byte{2}, nil))
-		changed104 := bytes.Clone(recs[4].rows[0].literal)
-		changed104[103] ^= 0xff
+	tipDriftRun := func(t *testing.T, s *Store, o *OperationReservationOwner, driftKey, driftVal []byte, mode uint32, key []byte, tag uint8, newRaw []byte, recs []treeImageRecordLaw) (tiOutcome, fixtureLargeEvidence) {
 		var out tiOutcome
 		var largeEv fixtureLargeEvidence
 		var largeErr, driftErr error
 		_, tipErr := fixtureTipCursor(s, 1, 999, 0, 0, func() {
-			if driftErr = fixtureTipDrift(recs[4].rows[0].key, changed104, true); driftErr == nil {
-				largeEv, largeErr = fixtureLargeFault(s, 7, 0, []byte{0}, func() { out = thcRunImage(s, o, 4, newRaw, 8, recs, nil) })
+			if driftErr = fixtureTipDrift(driftKey, driftVal, true); driftErr == nil {
+				largeEv, largeErr = fixtureLargeFault(s, mode, 0, key, func() { out = thcRunImage(s, o, tag, newRaw, 8, recs, nil) })
 			}
 		})
 		mustEnvironment(t, errors.Join(tipErr, driftErr, largeErr))
+		return out, largeEv
+	}
+
+	t.Run("Tag 4 ARCHIVE crossing readback with corrupted no-rewrite rank 2 row returns CommitTruthUnknown", func(t *testing.T) {
+		recs := thcTag4Records(t, dbID, 0x8c, true)
+		s, o, newRaw := thcSeedNew(t, thcQuartetMuts(recs[4].rows), TreeProgressCompleteV1)
+		changed104 := bytes.Clone(recs[4].rows[0].literal)
+		changed104[103] ^= 0xff
+		out, largeEv := tipDriftRun(t, s, o, recs[4].rows[0].key, changed104, 7, []byte{0}, 4, newRaw, recs)
 		if largeEv.drift != 1 || largeEv.commits != 1 {
 			t.Fatalf("unexpected crossing evidence: %+v", largeEv)
 		}
@@ -153,24 +198,13 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 	})
 
 	t.Run("crossing readback with surviving rank 2 owner and missing rank 7 entry returns CommitTruthUnknown", func(t *testing.T) {
-		s, _, o, _ := thcSeedStore(t, StorageProfileArchiveV1, []byte{1}, nil, nil)
-		newRaw := thcEncodeAuthority(t, thcReplayAuthority(StorageProfileArchiveV1, TreeProgressPartialV1, []byte{2}, nil))
-		recs := thcTag3Records(0x89, 4, false)
-		r2Key, r2Val := thcRank2Key(3, 77), thcRank2Val([32]byte{0x77}, [32]byte{5})
-		var out tiOutcome
-		var largeErr, driftErr error
-		_, tipErr := fixtureTipCursor(s, 1, 999, 0, 0, func() {
-			if driftErr = fixtureTipDrift(r2Key, r2Val, true); driftErr == nil {
-				_, largeErr = fixtureLargeFault(s, 6, 0, []byte{2}, func() { out = thcRunImage(s, o, 3, newRaw, 8, recs, nil) })
-			}
-		})
-		mustEnvironment(t, errors.Join(tipErr, driftErr, largeErr))
+		s, o, newRaw := thcSeedNew(t, nil, TreeProgressPartialV1)
+		out, _ := tipDriftRun(t, s, o, thcRank2Key(3, 77), thcRank2Val([32]byte{0x77}, [32]byte{5}), 6, []byte{2}, 3, newRaw, thcTag3Records(0x89, 4, false))
 		_ = thcAssertCommitUnknown(t, out.r, false)
 	})
 
 	t.Run("crossing readback continues past reverse-owner mismatch to report later IO error in ReadbackCause", func(t *testing.T) {
-		s, _, o, _ := thcSeedStore(t, StorageProfileArchiveV1, []byte{1}, nil, nil)
-		newRaw := thcEncodeAuthority(t, thcReplayAuthority(StorageProfileArchiveV1, TreeProgressPartialV1, []byte{2}, nil))
+		s, o, newRaw := thcSeedNew(t, nil, TreeProgressPartialV1)
 		recs := thcTag3Records(0x8b, 4, false)
 		var out tiOutcome
 		_, err := fixtureLargeFault(s, 29, 7, recs[1].rows[2].key, func() { out = thcRunImage(s, o, 3, newRaw, 8, recs, nil) })
@@ -201,9 +235,8 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 		{"105-byte oversized rank 2 owner", func(t *testing.T, s *Store) { seedLenVal(t, s, 105) }},
 	} {
 		t.Run(tc.name+" rejected in prewrite verify and consumes Store", func(t *testing.T) {
-			s, _, o, _ := thcSeedStore(t, StorageProfileArchiveV1, []byte{1}, nil, nil)
+			s, o, newRaw := thcSeedNew(t, nil, TreeProgressPartialV1)
 			tc.seed(t, s)
-			newRaw := thcEncodeAuthority(t, thcReplayAuthority(StorageProfileArchiveV1, TreeProgressPartialV1, []byte{2}, nil))
 			var out tiOutcome
 			obs, obsErr := FixturePairReadObservation(s, nil, func() { out = thcRunImage(s, o, 3, newRaw, 8, thcTag3Records(0x8a, 4, false), nil) })
 			mustEnvironment(t, obsErr)
@@ -218,35 +251,49 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 		altComplete := thcEncodeAuthority(t, thcReplayAuthority(StorageProfileArchiveV1, TreeProgressCompleteV1, []byte{2}, nil))
 		altValidPayload := thcEncodeAuthority(t, thcReplayAuthority(StorageProfileArchiveV1, TreeProgressPartialV1, []byte{3}, nil))
 		retryRaw := thcEncodeAuthority(t, thcReplayAuthority(StorageProfileArchiveV1, TreeProgressPartialV1, []byte{4}, nil))
+		recs := thcTag3Records(0x87, 4, false)
 		for _, tc := range []struct {
-			name string
-			alt  []byte
-		}{{"decode_error", nil}, {"envelope_error", altComplete}, {"valid_same_length_payload", altValidPayload}} {
+			name                        string
+			direct, sameDigest, charged bool
+			alt                         []byte
+		}{
+			{"pre_clone_decode_error", false, false, false, nil},
+			{"pre_clone_envelope_error", false, false, false, altComplete},
+			{"post_clone_valid_same_len_swap", false, false, true, altValidPayload},
+			{"post_clone_semantic_decode_same_digest", true, true, true, nil},
+			{"post_clone_semantic_envelope_same_digest", true, true, true, altComplete},
+			{"post_clone_semantic_valid_same_len", true, false, true, altValidPayload},
+		} {
 			t.Run(tc.name, func(t *testing.T) {
-				s, _, o, _ := thcSeedStore(t, StorageProfileArchiveV1, []byte{1}, nil, nil)
+				s, _, o, old02 := thcSeedStore(t, StorageProfileArchiveV1, []byte{1}, nil, nil)
 				raw := thcEncodeAuthority(t, thcReplayAuthority(StorageProfileArchiveV1, TreeProgressPartialV1, []byte{2}, nil))
 				if tc.alt != nil && (len(tc.alt) != len(raw) || bytes.Equal(tc.alt, raw)) {
 					t.Fatalf("replacement length %d, want %d and distinct", len(tc.alt), len(raw))
 				}
-				recs := thcTag3Records(0x87, 4, false)
-				mutated, replays := false, 0
-				var out tiOutcome
-				obs, obsErr := FixturePairReadObservation(s, func(site uint32) {
-					if site == 1 && !mutated {
-						mutated = true
-						if tc.alt == nil {
-							raw[0] = 0xff
-						} else {
-							copy(raw, tc.alt)
-						}
+				buf, replays := bytes.Clone(raw), 0
+				mutate := func() {
+					if tc.alt == nil {
+						buf[0] = 0xff
+					} else {
+						copy(buf, tc.alt)
 					}
-				}, func() { out = thcRunImage(s, o, 3, raw, 8, recs, &replays) })
-				mustEnvironment(t, obsErr)
-				if !mutated || obs.Writes != 0 || replays != 0 {
-					t.Fatalf("mutated=%v writes=%d replays=%d, want (true,0,0)", mutated, obs.Writes, replays)
 				}
-				out.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
-				tiInvalidBatch(t, out.r.err)
+				pub := thcPub(3, buf, 8, thcYieldRecs(recs, &replays))
+				wantHeld := uint64(len(old02))
+				if tc.direct || tc.charged {
+					wantHeld += uint64(len(raw)) + 5280
+				}
+				var res tsResult
+				if tc.direct {
+					res = thcPostGrowFinishV1(t, s, o, &pub, wantHeld, tc.sameDigest, mutate)
+				} else {
+					res = tircObserveAuthoritySwapV1(t, s, o, pub, wantHeld, mutate)
+				}
+				if replays != 0 {
+					t.Fatalf("authority refusal ran Replay %d times", replays)
+				}
+				tiInvalidBatch(t, res.err)
+				res.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
 				thcCommitValidTag3(t, s, o, retryRaw, 0x88)
 			})
 		}
@@ -279,15 +326,12 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 	t.Run("unrelated keys keep read counts bounded and survive reopen", func(t *testing.T) {
 		_, evID := thcEvidenceLit(t)
 		runWithUnrelated := func(count int) (PairReadObservation, *Store, string, []Mutation) {
-			extra := make([]Mutation, 0, 2+2*count)
-			extra = append(extra,
-				Mutation{DBI: TreeSchemaV1DBIs()[0], Key: thcMetaKey(0x10, 99), AfterKind: AfterLiteral, Literal: make([]byte, 16)},
-				Mutation{DBI: TreeSchemaV1DBIs()[0], Key: thcMetaKey(0x11, 99), AfterKind: AfterLiteral, Literal: thcBindingLit(t, dbID, [32]byte{0xdd}, TreeOriginalCurrentV1, evID)},
-			)
+			extra := []Mutation{
+				{DBI: TreeSchemaV1DBIs()[0], Key: thcMetaKey(0x10, 99), AfterKind: AfterLiteral, Literal: make([]byte, 16)},
+				{DBI: TreeSchemaV1DBIs()[0], Key: thcMetaKey(0x11, 99), AfterKind: AfterLiteral, Literal: thcBindingLit(t, dbID, [32]byte{0xdd}, TreeOriginalCurrentV1, evID)},
+			}
 			for i := range count {
-				hdr := make([]byte, 148)
-				hdr[0], hdr[140], hdr[141] = 1, 0xa0, byte(i)
-				h := sha3.Sum256(hdr)
+				hdr, h := thcHeaderAndHash(0xa0 + byte(i))
 				extra = append(extra,
 					Mutation{DBI: TreeSchemaV1DBIs()[3], Key: h[:], AfterKind: AfterLiteral, Literal: hdr},
 					Mutation{DBI: TreeSchemaV1DBIs()[4], Key: h[:], AfterKind: AfterLiteral, Literal: thcBodyForHeader(hdr, 8)},
@@ -328,8 +372,7 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 		{"ambiguous commit with NEW state returns CommitTruthNew", SelectedDamageCommitNew, CommitTruthNew},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s, _, o, _ := thcSeedStore(t, StorageProfileArchiveV1, []byte{1}, nil, nil)
-			newRaw := thcEncodeAuthority(t, thcReplayAuthority(StorageProfileArchiveV1, TreeProgressPartialV1, []byte{2}, nil))
+			s, o, newRaw := thcSeedNew(t, nil, TreeProgressPartialV1)
 			var out tiOutcome
 			_, err := FixtureSelectedDamage(s, o, tc.scenario, 0, []byte{2}, func() { out = thcRunImage(s, o, 3, newRaw, 8, thcTag3Records(0x83, 4, false), nil) })
 			mustEnvironment(t, err)
@@ -347,9 +390,8 @@ func TestTreeImageHistoryCompleteFixtureFaultBranches(t *testing.T) {
 	t4Extra := thcQuartetMuts(t4Recs[4].rows)
 
 	t.Run("corrupt 67-byte old 0x02 fails dispatch decode with EngineIntegrity", func(t *testing.T) {
-		s, _, o, _ := thcSeedStore(t, StorageProfileArchiveV1, []byte{1}, nil, nil)
+		s, o, newRaw := thcSeedNew(t, nil, TreeProgressPartialV1)
 		mustEnvironment(t, FixtureSeedRawRow(s, 0, []byte{2}, make([]byte, 67)))
-		newRaw := thcEncodeAuthority(t, thcReplayAuthority(StorageProfileArchiveV1, TreeProgressPartialV1, []byte{2}, nil))
 		out := thcRunImage(s, o, 3, newRaw, 8, thcTag3Records(0xa1, 4, false), nil)
 		out.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
 		treeNativeIntegrity(t, out.r.err, operationUpdate, errSchema)
@@ -365,8 +407,7 @@ func TestTreeImageHistoryCompleteFixtureFaultBranches(t *testing.T) {
 		{"preflight record row read EIO", 2, thcTag3Records(0xa2, 4, false)[1].rows[0].key},
 	} {
 		t.Run(tc.name+" consumes Store", func(t *testing.T) {
-			s, _, o, _ := thcSeedStore(t, StorageProfileArchiveV1, []byte{1}, nil, nil)
-			newRaw := thcEncodeAuthority(t, thcReplayAuthority(StorageProfileArchiveV1, TreeProgressPartialV1, []byte{2}, nil))
+			s, o, newRaw := thcSeedNew(t, nil, TreeProgressPartialV1)
 			var out tiOutcome
 			_, err := FixtureSelectedDamage(s, o, SelectedDamageGetEIO, tc.rank, tc.key, func() { out = thcRunImage(s, o, 3, newRaw, 8, thcTag3Records(0xa2, 4, false), nil) })
 			mustEnvironment(t, err)
@@ -390,13 +431,8 @@ func TestTreeImageHistoryCompleteFixtureFaultBranches(t *testing.T) {
 		{"final verify drift BeforePresent true row", "final update image mismatch", 4, 13, 0, thcMetaKey(0x10, 3), UpdateStageWriteStartedDefinitelyPrecommit},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var extra []Mutation
-			recs, kind := thcTag3Records(0xad, 4, false), TreeProgressPartialV1
-			if tc.tag == 4 {
-				extra, recs, kind = t4Extra, t4Recs, TreeProgressCompleteV1
-			}
-			s, _, o, _ := thcSeedStore(t, StorageProfileArchiveV1, []byte{1}, nil, extra)
-			newRaw := thcEncodeAuthority(t, thcReplayAuthority(StorageProfileArchiveV1, kind, []byte{2}, nil))
+			extra, recs, kind := thcCaseSetup(tc.tag, 0xad, t4Recs, t4Extra)
+			s, o, newRaw := thcSeedNew(t, extra, kind)
 			var out tiOutcome
 			_, err := fixtureLargeFault(s, tc.mode, tc.rank, tc.key, func() { out = thcRunImage(s, o, tc.tag, newRaw, 8, recs, nil) })
 			mustEnvironment(t, err)
@@ -406,23 +442,17 @@ func TestTreeImageHistoryCompleteFixtureFaultBranches(t *testing.T) {
 
 	for _, tc := range []struct {
 		name string
+		tag  uint8
 		rank uint8
 		key  []byte
-		recs []treeImageRecordLaw
-		t4   bool
 	}{
-		{"final verify Kind 4 EIO", 0, []byte{0}, thcTag3Records(0xae, 4, false), false},
-		{"final verify BeforePresent true row EIO", 2, t4Recs[4].rows[0].key, t4Recs, true},
+		{"final verify Kind 4 EIO", 3, 0, []byte{0}},
+		{"final verify BeforePresent true row EIO", 4, 2, t4Recs[4].rows[0].key},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var extra []Mutation
-			tag, kind := uint8(3), TreeProgressPartialV1
-			if tc.t4 {
-				extra, tag, kind = t4Extra, 4, TreeProgressCompleteV1
-			}
-			s, _, _, _ := thcSeedStore(t, StorageProfileArchiveV1, []byte{1}, nil, extra)
-			newRaw := thcEncodeAuthority(t, thcReplayAuthority(StorageProfileArchiveV1, kind, []byte{2}, nil))
-			pub := thcPub(tag, newRaw, 8, thcYieldRecs(tc.recs, nil))
+			extra, recs, kind := thcCaseSetup(tc.tag, 0xae, t4Recs, t4Extra)
+			s, _, newRaw := thcSeedNew(t, extra, kind)
+			pub := thcPub(tc.tag, newRaw, 8, thcYieldRecs(recs, nil))
 			st := treeImageStateV1{store: s, hc: true, targetCur: 3, targetLag: 4, profile: StorageProfileArchiveV1, publication: &pub, authorityBytes: newRaw, limit: 131208}
 			var secErr error
 			_, err := fixtureLargeFault(s, 34, tc.rank, tc.key, func() {
@@ -457,13 +487,8 @@ func TestTreeImageHistoryCompleteFixtureFaultBranches(t *testing.T) {
 		{"crossing readback meta 0x02 OLD read EIO", 3, 0, func([]treeImageRecordLaw) []byte { return []byte{2} }},
 	} {
 		t.Run(tc.name+" returns CommitTruthUnknown with ReadbackCause", func(t *testing.T) {
-			var extra []Mutation
-			recs, kind := thcTag3Records(0xa8, 4, false), TreeProgressPartialV1
-			if tc.tag == 4 {
-				recs, kind, extra = t4Recs, TreeProgressCompleteV1, t4Extra
-			}
-			s, _, o, _ := thcSeedStore(t, StorageProfileArchiveV1, []byte{1}, nil, extra)
-			newRaw := thcEncodeAuthority(t, thcReplayAuthority(StorageProfileArchiveV1, kind, []byte{2}, nil))
+			extra, recs, kind := thcCaseSetup(tc.tag, 0xa8, t4Recs, t4Extra)
+			s, o, newRaw := thcSeedNew(t, extra, kind)
 			var out tiOutcome
 			_, err := fixtureLargeFault(s, 8, tc.rank, tc.key(recs), func() { out = thcRunImage(s, o, tc.tag, newRaw, 8, recs, nil) })
 			mustEnvironment(t, err)
@@ -475,14 +500,13 @@ func TestTreeImageHistoryCompleteFixtureFaultBranches(t *testing.T) {
 
 	t.Run("crossing readback Replay error and Goexit", func(t *testing.T) {
 		for _, useGoexit := range []bool{false, true} {
-			s, _, o, _ := thcSeedStore(t, StorageProfileArchiveV1, []byte{1}, nil, nil)
-			newRaw := thcEncodeAuthority(t, thcReplayAuthority(StorageProfileArchiveV1, TreeProgressPartialV1, []byte{2}, nil))
+			s, o, newRaw := thcSeedNew(t, nil, TreeProgressPartialV1)
 			recs := thcTag3Records(0xa6, 4, false)
 			pass, boom := 0, errors.New("crossing readback replay failure")
 			var out tiOutcome
 			_, err := FixtureSelectedDamage(s, o, SelectedDamageCommitNew, 0, []byte{2}, func() {
 				out = tiCall(s, o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) {
-					return thcPub(3, newRaw, 8, func(_ *Reader, yield func(TreeImageRecordV1) error) error {
+					return thcPub(3, newRaw, 8, func(r *Reader, yield func(TreeImageRecordV1) error) error {
 						pass++
 						if pass == 5 {
 							if useGoexit {
@@ -490,12 +514,7 @@ func TestTreeImageHistoryCompleteFixtureFaultBranches(t *testing.T) {
 							}
 							return boom
 						}
-						for _, lr := range recs {
-							if err := yield(tiLawToCgoRecord(lr)); err != nil {
-								return err
-							}
-						}
-						return nil
+						return thcYieldRecs(recs, nil)(r, yield)
 					}), nil
 				})
 			})
@@ -519,8 +538,7 @@ func TestTreeImageHistoryCompleteFixtureFaultBranches(t *testing.T) {
 	})
 
 	t.Run("crossing readback meta 0x02 NEW read error returns CommitTruthUnknown with ReadbackCause", func(t *testing.T) {
-		s, _, _, _ := thcSeedStore(t, StorageProfileArchiveV1, []byte{1}, nil, nil)
-		newRaw := thcEncodeAuthority(t, thcReplayAuthority(StorageProfileArchiveV1, TreeProgressPartialV1, []byte{2}, nil))
+		s, _, newRaw := thcSeedNew(t, nil, TreeProgressPartialV1)
 		sentinel := errors.New("meta 0x02 newEqual readback failure")
 		res := thcCommitCrossingSection(t, s, thcTag3Records(0xa9, 4, false), newRaw, func(ops treeImageReadOpsV1) treeImageReadOpsV1 {
 			baseNew := ops.newEqual
@@ -538,19 +556,20 @@ func TestTreeImageHistoryCompleteFixtureFaultBranches(t *testing.T) {
 		}
 	})
 
+	checkReverse := func(s *Store, old treeOldV1, maxKey, limit uint64) error {
+		amended, ok := old.(*treeAmendedV1)
+		if !ok {
+			return errors.New("unexpected treeOldV1 type")
+		}
+		_, revErr := treeCheckReversePairV1(amended.old, s.dbis, 3, 4, maxKey, nil, limit)
+		return revErr
+	}
 	t.Run("out-of-order cursor key below seek fails reverse-owner scan with LocalInvariant", func(t *testing.T) {
 		s, _, _, _ := thcSeedStore(t, StorageProfileArchiveV1, []byte{1}, nil, nil)
 		treeNativeSeed(t, s, 7, thcRank7Key(3, [32]byte{0x11}), thcHeightVal(1))
 		var checkErr error
 		_, err := fixtureLargeFault(s, 26, 7, []byte{0}, func() {
-			checkErr = fixtureTreeOldV1(s, func(old treeOldV1) error {
-				amended, ok := old.(*treeAmendedV1)
-				if !ok {
-					return errors.New("unexpected treeOldV1 type")
-				}
-				_, revErr := treeCheckReversePairV1(amended.old, s.dbis, 3, 4, 0, nil, math.MaxUint64)
-				return revErr
-			})
+			checkErr = fixtureTreeOldV1(s, func(old treeOldV1) error { return checkReverse(s, old, 0, math.MaxUint64) })
 		})
 		mustEnvironment(t, err)
 		treeNativeError(t, checkErr, operationUpdate, EngineLocalInvariant, codeProblem, "mdbx_get returned invalid result shape", nil)
@@ -576,36 +595,25 @@ func TestTreeImageHistoryCompleteFixtureFaultBranches(t *testing.T) {
 		t.Run("reverse-owner tight "+tc.name+" returns EngineCapacity", func(t *testing.T) {
 			s, _, _, _ := thcSeedStore(t, StorageProfileArchiveV1, []byte{1}, nil, nil)
 			tc.seed(t, s)
-			checkErr := fixtureTreeOldV1(s, func(old treeOldV1) error {
-				amended, ok := old.(*treeAmendedV1)
-				if !ok {
-					return errors.New("unexpected treeOldV1 type")
-				}
-				_, revErr := treeCheckReversePairV1(amended.old, s.dbis, 3, 4, 1024, nil, tc.limit)
-				return revErr
-			})
+			checkErr := fixtureTreeOldV1(s, func(old treeOldV1) error { return checkReverse(s, old, 1024, tc.limit) })
 			if !errors.Is(checkErr, errOperationReservationCapacity) {
 				t.Fatalf("got err %v, want %v", checkErr, errOperationReservationCapacity)
 			}
 		})
 	}
-
 	t.Run("reverse-owner peer lookup EIO in prewrite verify consumes Store", func(t *testing.T) {
-		s, _, o, _ := thcSeedStore(t, StorageProfileArchiveV1, []byte{1}, nil, nil)
+		s, o, newRaw := thcSeedNew(t, nil, TreeProgressPartialV1)
 		h, r2Key := [32]byte{0x11}, thcRank2Key(3, 77)
 		treeNativeSeed(t, s, 7, thcRank7Key(3, h), thcHeightVal(77))
 		treeNativeSeed(t, s, 2, r2Key, thcRank2Val(h, [32]byte{5}))
-		newRaw := thcEncodeAuthority(t, thcReplayAuthority(StorageProfileArchiveV1, TreeProgressPartialV1, []byte{2}, nil))
 		var out tiOutcome
 		_, err := fixtureLargeFault(s, 34, 2, r2Key, func() { out = thcRunImage(s, o, 3, newRaw, 8, thcTag3Records(0xaa, 4, false), nil) })
 		mustEnvironment(t, err)
 		thcAssertConsumedErr(t, s, o, out, UpdateStagePrewrite, EngineIO, 5, expectedNativeDiagnostic(5))
 	})
-
 	t.Run("65-byte rank 2 key exercises long-key seek advance and fails prewrite verify", func(t *testing.T) {
-		s, _, o, _ := thcSeedStore(t, StorageProfileArchiveV1, []byte{1}, nil, nil)
+		s, o, newRaw := thcSeedNew(t, nil, TreeProgressPartialV1)
 		treeNativeSeed(t, s, 2, append(thcRank2Key(3, 79), make([]byte, 49)...), make([]byte, 104))
-		newRaw := thcEncodeAuthority(t, thcReplayAuthority(StorageProfileArchiveV1, TreeProgressPartialV1, []byte{2}, nil))
 		var out tiOutcome
 		obs, obsErr := FixturePairReadObservation(s, nil, func() { out = thcRunImage(s, o, 3, newRaw, 8, thcTag3Records(0xab, 4, false), nil) })
 		mustEnvironment(t, obsErr)
@@ -614,7 +622,6 @@ func TestTreeImageHistoryCompleteFixtureFaultBranches(t *testing.T) {
 		}
 		thcAssertConsumedErr(t, s, o, out, UpdateStagePrewrite, EngineStateMismatch, codeProblem, "OLD/write snapshot mismatch")
 	})
-
 	t.Run("maxKey and oversized reverse-owner entries return StateMismatch in prewrite and CommitTruthUnknown in crossing readback", func(t *testing.T) {
 		maxKey := int(limitsForPage(environmentConfig().PageSize).maxKey)
 		nonFFMax := make([]byte, maxKey)
@@ -623,7 +630,6 @@ func TestTreeImageHistoryCompleteFixtureFaultBranches(t *testing.T) {
 		ffMax := bytes.Repeat([]byte{0xff}, maxKey)
 		binary.BigEndian.PutUint64(ffMax[:8], 3)
 		largeVal := make([]byte, 70_000)
-
 		for _, tc := range []struct {
 			name string
 			seed func(*testing.T, *Store)
@@ -643,13 +649,11 @@ func TestTreeImageHistoryCompleteFixtureFaultBranches(t *testing.T) {
 			}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				sP2, _, oP2, _ := thcSeedStore(t, StorageProfileArchiveV1, []byte{1}, nil, nil)
+				sP2, oP2, newRaw := thcSeedNew(t, nil, TreeProgressPartialV1)
 				tc.seed(t, sP2)
-				newRaw := thcEncodeAuthority(t, thcReplayAuthority(StorageProfileArchiveV1, TreeProgressPartialV1, []byte{2}, nil))
 				out := thcRunImage(sP2, oP2, 3, newRaw, 8, thcTag3Records(0xaf, 4, false), nil)
 				thcAssertConsumedErr(t, sP2, oP2, out, UpdateStagePrewrite, EngineStateMismatch, codeProblem, "OLD/write snapshot mismatch")
-
-				sP5, _, _, _ := thcSeedStore(t, StorageProfileArchiveV1, []byte{1}, nil, nil)
+				sP5, _, _ := thcSeedNew(t, nil, TreeProgressPartialV1)
 				tc.seed(t, sP5)
 				_ = thcAssertCommitUnknown(t, thcCommitCrossingSection(t, sP5, thcTag3Records(0xb0, 4, false), newRaw, nil), false)
 			})

@@ -33,23 +33,23 @@ type treeImageHCStreamLaw struct {
 
 // treeImageAdmitHistoryCompleteRawPairV1 validates borrowed OLD and NEW Authority bytes
 // without heap allocation and checks Tag 3 or Tag 4 envelope compatibility.
-func treeImageAdmitHistoryCompleteRawPairV1(tag uint8, oldRaw, newRaw []byte) (admitted bool, oldErr error, newErr error) {
+func treeImageAdmitHistoryCompleteRawPairV1(tag uint8, oldRaw, newRaw []byte) (admitted bool, oldErr error) {
 	var oldCtrl, newCtrl authorityDecodeControl
 	var oldInsp, newInsp authorityInspection
 	oldCtrl.ordinary.Cursor, oldCtrl.ordinary.CapturedSelectedSide, oldCtrl.ordinary.CarriedCleanup, oldCtrl.ordinary.RecordedFailure, oldCtrl.failure.FailedBlockHash = &oldCtrl.cursor, &oldCtrl.selected, &oldCtrl.cleanup, &oldCtrl.failure, &oldCtrl.hash
 	oldAuth, oldErr := decodeTreeAuthorityV1(oldRaw, &oldCtrl, &oldInsp)
 	if oldErr != nil {
-		return false, oldErr, nil
+		return false, oldErr
 	}
 	newCtrl.ordinary.Cursor, newCtrl.ordinary.CapturedSelectedSide, newCtrl.ordinary.CarriedCleanup, newCtrl.ordinary.RecordedFailure, newCtrl.failure.FailedBlockHash = &newCtrl.cursor, &newCtrl.selected, &newCtrl.cleanup, &newCtrl.failure, &newCtrl.hash
 	newAuth, newErr := decodeTreeAuthorityV1(newRaw, &newCtrl, &newInsp)
-	if newErr != nil {
-		return false, nil, newErr
+	if newErr == nil {
+		ro, rn := authorityReader{b: oldRaw, ok: true, tree: true}, authorityReader{b: newRaw, ok: true, tree: true}
+		_, _, oldCarrier := decodeTreeEnvelope(&ro)
+		_, _, newCarrier := decodeTreeEnvelope(&rn)
+		return all(ro.ok, rn.ok, treeImageAdmitHCEnvelopeV1(tag, oldAuth, oldCarrier, newAuth, newCarrier)), nil
 	}
-	ro, rn := authorityReader{b: oldRaw, ok: true, tree: true}, authorityReader{b: newRaw, ok: true, tree: true}
-	_, _, oldCarrier := decodeTreeEnvelope(&ro)
-	_, _, newCarrier := decodeTreeEnvelope(&rn)
-	return all(ro.ok, rn.ok, treeImageAdmitHCEnvelopeV1(tag, oldAuth, oldCarrier, newAuth, newCarrier)), nil, nil
+	return false, nil
 }
 
 // treeImageHCReplayTargetV1 extracts scalar target generation IDs and target profile from borrowed oldRaw.
