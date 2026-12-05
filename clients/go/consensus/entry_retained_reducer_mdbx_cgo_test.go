@@ -860,6 +860,7 @@ func erOrder(t *testing.T) {
 	pre[1] = pre[1].with(erRoot(t, 0, false, nil))
 	pre[1].IndexCount, header.Count = 0, 0
 	erReject(t, pre, header, 'a', 0)
+	erReject(t, pre, erUndo(5, 1, 1, [32]byte{1})[0], 'a', 0)
 	rows := erObsolete(t, "expanded")
 	z, h := [32]byte{}, [32]byte{9}
 	s6, s7, s9, s11, s19, s17, s20 := erIndex(rows, 6), erIndex(rows, 7), erIndex(rows, 9), erIndex(rows, 11), erIndex(rows, 19), erIndex(rows, 17), erIndex(rows, 20)
@@ -927,6 +928,15 @@ func erOrder(t *testing.T) {
 		{"orphan header", rows[:s17], dependent}, {"invalid forward header", invalid[:i+1], erRow(20, 3, 0, z, 148)},
 		{"mismatched header", rows[:s20], distinct}, {"mismatched header height", rows[:s20], erRow(20, 3, 3, rows[s20].Hash, 148)},
 		{"late header", append(slices.Clone(rows[:s20]), rows[s20+1]), rows[s20]}, {"repeated raw key", rows[:s17], rows[s17-1]},
+		{"Source 5 at J", rows[:4], erUndo(5, 1, 2, h)[0]}, {"Source 7 at J", rows[:s7], erRow(7, 1, 2, h, 148)},
+		{"Source 8 at J", rows[:s7+2], erRow(8, 1, 2, h, 148)}, {"Source 9 at J", rows[:s9], erUndo(9, 1, 2, h)[0]},
+		{"Source 10 at J", rows[:s9+1], erUndo(10, 1, 2, h)[0]},
+		{"open undo next at J", append(slices.Clone(rows[:s9]), erUndo(9, 1, 1, h, 0)[0]), erUndo(9, 1, 2, [32]byte{10})[0]},
+		{"capture current generation", rows[:s11], erCapture(1, 1, h, 148, false)[0]},
+		{"capture lag generation", rows[:s11], erCapture(2, 1, h, 148, false)[0]},
+		{"obsolete current generation", rows[:s19], erRow(19, 1, 0, z, 0).absent()},
+		{"obsolete lag generation", rows[:s19], erRow(19, 2, 0, z, 0).absent()},
+		{"obsolete capture generation", rows[:s19], erRow(19, 5, 0, z, 0).absent()},
 	} {
 		erReject(t, tc.before, tc.event, 'a', 0)
 	}

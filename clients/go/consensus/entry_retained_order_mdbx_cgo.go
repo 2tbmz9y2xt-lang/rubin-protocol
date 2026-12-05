@@ -188,16 +188,15 @@ func (r *entryRetainedReducerV1) sameUndoEntryV1(row mdbx.EntryInventoryRowV1) b
 	return row.Artifact == 8 && row.Source == r.source && len(row.Key) != 33 && entryRetainedPointOfV1(row) == r.last
 }
 
-// canonicalOrderV1 requires the header aggregate before the body and undo groups.
+// canonicalOrderV1 requires canonical heights below Current.J and the header aggregate first.
 func (r *entryRetainedReducerV1) canonicalOrderV1(row mdbx.EntryInventoryRowV1) bool {
-	s := row.Source
+	if row.Height >= r.values.Current.J {
+		return false
+	}
 	if r.source < 6 {
 		return r.aggregateOrderV1(row)
 	}
-	if s < r.source {
-		return false
-	}
-	return s != r.source || row.Height > r.last.height
+	return row.Source > r.source || row.Source == r.source && row.Height > r.last.height
 }
 
 // aggregateOrderV1 accepts the tip-down old undo prefix and the exact aggregate count.
@@ -231,14 +230,15 @@ func (r *entryRetainedReducerV1) captureOrderV1(row mdbx.EntryInventoryRowV1) bo
 // captureHeaderOrderV1 starts a fresh triple only at an ascending member boundary.
 func (r *entryRetainedReducerV1) captureHeaderOrderV1(row mdbx.EntryInventoryRowV1) bool {
 	closed := r.source >= 6 && r.source <= 10 || r.source == 13 || r.source == 15
-	ascending := r.capture.generation == 0 || row.Generation == r.capture.generation && row.Height > r.capture.height
+	ascending := r.capture.generation == 0 && r.distinctGenerationV1(row.Generation, 0) ||
+		row.Generation == r.capture.generation && row.Height > r.capture.height
 	return closed && ascending
 }
 
 // obsoleteOrderV1 checks generation boundaries and the ordered raw/dependent groups.
 func (r *entryRetainedReducerV1) obsoleteOrderV1(row mdbx.EntryInventoryRowV1) bool {
 	if row.Source == 19 {
-		return r.completeV1() && row.Generation > r.obsolete
+		return r.completeV1() && r.distinctGenerationV1(row.Generation, r.obsolete)
 	}
 	if r.obsolete == 0 || row.Generation != r.obsolete || r.source == 24 {
 		return false

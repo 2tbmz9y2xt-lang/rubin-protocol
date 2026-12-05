@@ -55,12 +55,8 @@ func entryRetainedRequestDomainV1(f *mdbx.EntryInventoryFailureV1) bool {
 }
 
 var entryRetainedAlternateRequestsV1 = map[[3]uint8]entryRetainedRequestV1{
-	{17, 5, 0}:  {point: 0b0101},
-	{26, 12, 2}: {point: 0b0011},
-	{27, 6, 1}:  {point: 0b1011},
-	{28, 4, 2}:  {point: 0b1001},
-	{28, 5, 1}:  {point: 0b1001},
-	{28, 5, 2}:  {point: 0b1001},
+	{17, 5, 0}: {point: 0b0101}, {26, 12, 2}: {point: 0b0011}, {27, 6, 1}: {point: 0b1011},
+	{28, 4, 2}: {point: 0b1001}, {28, 5, 1}: {point: 0b1001}, {28, 5, 2}: {point: 0b1001},
 }
 
 // admits checks an observation only in the mask of the actual request access.
@@ -238,8 +234,7 @@ func entryRetainedFailureControlV1(f *mdbx.EntryInventoryFailureV1) bool {
 // entryRetainedFailureIndexV1 checks forward, reverse and link request identities.
 func entryRetainedFailureIndexV1(f *mdbx.EntryInventoryFailureV1) bool {
 	if f.Artifact == 5 {
-		return (f.Source != 28 || f.Height == 0) && len(f.Key) == 40 &&
-			entryRetainedGenerationKeyV1(f.Key, f.Generation) && bytes.Equal(f.Key[8:], f.Hash[:])
+		return (f.Source != 28 || f.Height == 0) && len(f.Key) == 40 && entryRetainedGenerationKeyV1(f.Key, f.Generation) && bytes.Equal(f.Key[8:], f.Hash[:])
 	}
 	if f.Source == 27 && f.Hash != ([32]byte{}) {
 		return false
@@ -314,6 +309,12 @@ func entryRetainedDisposableCauseV1(err error) error {
 		return side.cause
 	}
 	return err
+}
+
+// distinctGenerationV1 rejects working-role, captured-side and non-ascending generations.
+func (r *entryRetainedReducerV1) distinctGenerationV1(generation, after uint64) bool {
+	return generation > after && generation != r.values.Current.Generation &&
+		generation != r.values.Lag.Generation && generation != r.capture.generation
 }
 
 // entryRetainedPositiveV1 classifies native positive absence, damage and unproven projection.
