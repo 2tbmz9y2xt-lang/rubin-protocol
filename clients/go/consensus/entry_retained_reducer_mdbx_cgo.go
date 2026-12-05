@@ -85,10 +85,7 @@ type entryRetainedReducerV1 struct {
 
 // newEntryRetainedReducerV1 gives the stream one reusable current-value arena.
 func newEntryRetainedReducerV1(limits LimitsV1) entryRetainedReducerV1 {
-	return entryRetainedReducerV1{
-		values: EntryRetainedMetricsValuesV1{Limits: limits},
-		arena:  make([]byte, entryRetainedMaxValueV1),
-	}
+	return entryRetainedReducerV1{values: EntryRetainedMetricsValuesV1{Limits: limits}, arena: make([]byte, entryRetainedMaxValueV1)}
 }
 
 // releaseV1 drops temporary value and outpoint backing.
@@ -248,10 +245,14 @@ func (r *entryRetainedReducerV1) bindingV1(role *EntryRetainedRoleMetricsV1, row
 	return nil
 }
 
+// roleOrderV1 keeps each working role's binding on its counter's generation.
+func (r *entryRetainedReducerV1) roleOrderV1(row mdbx.EntryInventoryRowV1) bool {
+	return row.Source == r.source+1 && (row.Source&1 == 1 || row.Generation == r.last.generation)
+}
+
 // entryRetainedBindingV1 checks working-role identity and the endpoint-dependent counters.
 func entryRetainedBindingV1(role *EntryRetainedRoleMetricsV1, row mdbx.EntryInventoryRowV1, root *mdbx.RootBindingV1) bool {
-	ref := root.Assurance.Import
-	if row.Generation != role.Generation || ref != nil && ref.OriginalRole != role.Role {
+	if ref := root.Assurance.Import; ref != nil && ref.OriginalRole != role.Role {
 		return false
 	}
 	if root.Endpoint.Kind == mdbx.TreeEndpointPreGenesisV1 {
@@ -292,8 +293,7 @@ func entryRetainedImportsV1(current, lag *mdbx.TreeImportReferenceV1) bool {
 	if current == nil || lag == nil {
 		return true
 	}
-	return current.OriginalDatabaseID == lag.OriginalDatabaseID &&
-		current.OriginalCurrentID == lag.OriginalCurrentID &&
+	return current.OriginalDatabaseID == lag.OriginalDatabaseID && current.OriginalCurrentID == lag.OriginalCurrentID &&
 		current.OriginalLagID == lag.OriginalLagID && current.EvidenceID == lag.EvidenceID
 }
 

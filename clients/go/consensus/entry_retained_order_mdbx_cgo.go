@@ -157,7 +157,7 @@ func entryRetainedHashValueV1(row mdbx.EntryInventoryRowV1) bool {
 func (r *entryRetainedReducerV1) orderV1(row mdbx.EntryInventoryRowV1) bool {
 	switch {
 	case r.source < 4:
-		return row.Source == r.source+1
+		return r.roleOrderV1(row)
 	case r.undoOpen:
 		return r.openUndoOrderV1(row)
 	case r.sameUndoEntryV1(row):
@@ -173,7 +173,7 @@ func (r *entryRetainedReducerV1) orderV1(row mdbx.EntryInventoryRowV1) bool {
 
 // openUndoOrderV1 routes a subsequent canonical manifest to the open-family guard.
 func (r *entryRetainedReducerV1) openUndoOrderV1(row mdbx.EntryInventoryRowV1) bool {
-	if row.Source != r.source {
+	if !row.Present || row.Source != r.source {
 		return false
 	}
 	if entryRetainedPointOfV1(row) == r.last {

@@ -748,7 +748,7 @@ func erBindings(t *testing.T) {
 			other := valid
 			other.Generation = 9
 			other.Key = binary.BigEndian.AppendUint64([]byte{0x11}, other.Generation)
-			erReject(t, rows[:i], other, 'i', 3, valid)
+			erReject(t, rows[:i], other, 'a', 0, valid)
 		})
 	}
 	for _, counters := range [][2]uint64{{10, 1}, {100, 0}, {65597, 1}} {
@@ -1142,6 +1142,7 @@ func erOptionalUndoAbsence(t *testing.T) {
 	undo := erUndo(22, g, h, hash, 0)
 	manifest := undo[0].absent()
 	erWant(t, append(slices.Clone(base), manifest, erRow(24, g, 0, [32]byte{}, 1)), LimitsV1{}, 1091, 56)
+	erReject(t, append(slices.Clone(base), undo[0]), manifest, 'a', 0, undo[1])
 	erReject(t, append(slices.Clone(base), undo[0]), undo[1].absent(), 'a', 0, undo[1])
 	for _, edit := range []func(*entryTestRow){
 		func(e *entryTestRow) { e.Key[32] = 1 }, func(e *entryTestRow) { e.Key[0]++ },
