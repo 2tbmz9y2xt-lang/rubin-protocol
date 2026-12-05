@@ -166,7 +166,8 @@ type peer struct {
 	// registerPeer under Service.peersMu and read only under it.
 	registrationOrder uint64
 
-	writeMu sync.Mutex
+	writeMu       sync.Mutex
+	writeTerminal atomic.Bool
 
 	compactMu sync.Mutex
 	compact   peerCompactRelayState
