@@ -54,6 +54,16 @@ func thcAssertConsumedErr(t *testing.T, s *Store, o *OperationReservationOwner, 
 	tsConsumed(t, s, o, CommitTruthOld, out.r.err)
 }
 
+func thcAssertCommitUnknown(t *testing.T, res tsResult, wantCause bool) *CommitError {
+	t.Helper()
+	res.tuple(t, CommitTruthUnknown, UpdateStageCommitMayHaveCrossed, -1)
+	ce, ok := any(res.err).(*CommitError)
+	if !ok || ce.Truth != CommitTruthUnknown || (ce.ReadbackCause != nil) != wantCause {
+		t.Fatalf("got err %T (%v), want CommitError(CommitTruthUnknown, cause=%v)", res.err, res.err, wantCause)
+	}
+	return ce
+}
+
 func TestTreeImageHistoryCompleteFixtureWriteStages(t *testing.T) {
 	dbID := [32]byte{7}
 	for _, tc := range []struct {

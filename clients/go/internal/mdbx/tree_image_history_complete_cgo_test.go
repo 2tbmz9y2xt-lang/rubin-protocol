@@ -67,16 +67,6 @@ func thcQuartetMuts(rows [4]treeImageRowLaw) []Mutation {
 	return out
 }
 
-func thcAssertCommitUnknown(t *testing.T, res tsResult, wantCause bool) *CommitError {
-	t.Helper()
-	res.tuple(t, CommitTruthUnknown, UpdateStageCommitMayHaveCrossed, -1)
-	ce, ok := any(res.err).(*CommitError)
-	if !ok || ce.Truth != CommitTruthUnknown || (ce.ReadbackCause != nil) != wantCause {
-		t.Fatalf("got err %T (%v), want CommitError(CommitTruthUnknown, cause=%v)", res.err, res.err, wantCause)
-	}
-	return ce
-}
-
 func thcCommitValid(t *testing.T, s *Store, o *OperationReservationOwner, tag uint8, auth []byte, recs []treeImageRecordLaw) {
 	t.Helper()
 	tiRequireOpen(t, s)
