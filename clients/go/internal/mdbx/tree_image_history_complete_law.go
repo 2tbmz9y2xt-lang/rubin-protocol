@@ -2,7 +2,9 @@ package mdbx
 
 import (
 	"bytes"
+	"crypto/sha3"
 	"encoding/binary"
+	"math/bits"
 )
 
 type treeImageHCTargetV1 struct {
@@ -25,8 +27,15 @@ type treeImageHCStreamLaw struct {
 	prevKey         [46]byte
 	quartetCount    uint64
 	oldQuartetCount uint64
+	headerCount     uint64
 	quartetHash     [32]byte
+	quartetHashSum  [4]uint64
+	headerHashSum   [4]uint64
+	prevHash        [32]byte
+	prevWork        [40]byte
 	endpointHeight  uint64
+	endpointHash    [32]byte
+	endpointWork    [40]byte
 	seenHeader      bool
 	seenBody        bool
 	seenCounters    bool
@@ -181,10 +190,23 @@ func (s *treeImageHCStreamLaw) admitRecord(rec treeImageRecordLaw) error {
 	return nil
 }
 
+// addHash256 accumulates the SHA3-256 digest of h modulo 2^256 without allocation.
+func addHash256(acc *[4]uint64, h [32]byte) {
+	d := sha3.Sum256(h[:])
+	var carry uint64
+	for i := range 4 {
+		acc[i], carry = bits.Add64(acc[i], binary.LittleEndian.Uint64(d[i*8:(i+1)*8]), carry)
+	}
+}
+
 // finish verifies Tag 3 or Tag 4 stream completeness after a clean Replay return.
 func (s *treeImageHCStreamLaw) finish() error {
 	tag4Base := all(s.tag == 4, s.seenCounters, s.seenBindings, s.seenEvidence)
-	prunedDone := s.target.profile == StorageProfilePrunedV1 && s.quartetCount > 0 && s.quartetCount-1 == s.endpointHeight
+	prunedDone := s.target.profile == StorageProfilePrunedV1 &&
+		s.quartetCount > 0 &&
+		s.quartetCount-1 == s.endpointHeight &&
+		s.headerCount == s.quartetCount &&
+		s.headerHashSum == s.quartetHashSum
 	if !anyTrue(
 		all(s.tag == 3, s.quartetCount == 1, s.seenHeader, s.seenBody),
 		all(tag4Base, anyTrue(s.target.profile == StorageProfileArchiveV1, prunedDone)),
@@ -253,13 +275,15 @@ func (s *treeImageHCStreamLaw) classifyTag4Pair(cur, lag treeImageRowLaw) error 
 
 // admitTag4Bindings verifies paired ImportedBase Applied root bindings and records EvidenceID, height, and origin.
 func (s *treeImageHCStreamLaw) admitTag4Bindings(curLit, lagLit []byte) error {
-	cur, err1 := DecodeRootBindingV1(curLit)
-	lag, err2 := DecodeRootBindingV1(lagLit)
+	var curCtrl, lagCtrl rootDecodeControl
+	cur, err1 := decodeRootBindingV1(curLit, &curCtrl)
+	lag, err2 := decodeRootBindingV1(lagLit, &lagCtrl)
 	if !all(err1 == nil, err2 == nil,
 		cur.DatabaseID == s.databaseID, lag.DatabaseID == s.databaseID,
 		cur.ChainID == s.target.chainID, cur.GenesisHash == s.target.genesisHash,
 		cur.ChainID == lag.ChainID, cur.GenesisHash == lag.GenesisHash,
 		cur.Endpoint.Kind == TreeEndpointAppliedV1, lag.Endpoint.Kind == TreeEndpointAppliedV1,
+		anyTrue(cur.Endpoint.Height != 0, cur.Endpoint.BlockHash == s.target.genesisHash),
 		cur.Assurance.Kind == TreeAssuranceImportedBaseV1, lag.Assurance.Kind == TreeAssuranceImportedBaseV1,
 		cur.Assurance.Import != nil, lag.Assurance.Import != nil,
 		cur.Endpoint == lag.Endpoint, cur.RootDigest == lag.RootDigest,
@@ -273,7 +297,7 @@ func (s *treeImageHCStreamLaw) admitTag4Bindings(curLit, lagLit []byte) error {
 		ci.OriginalLagID == li.OriginalLagID, ci.EvidenceID == li.EvidenceID) {
 		return errTreeImageInvalid
 	}
-	s.endpointHeight = cur.Endpoint.Height
+	s.endpointHeight, s.endpointHash, s.endpointWork = cur.Endpoint.Height, cur.Endpoint.BlockHash, cur.Endpoint.CumulativeChainwork
 	s.evidenceID, s.origDatabaseID, s.origCurrentID, s.origLagID = ci.EvidenceID, ci.OriginalDatabaseID, ci.OriginalCurrentID, ci.OriginalLagID
 	s.seenBindings = true
 	return nil
@@ -293,10 +317,16 @@ func (s *treeImageHCStreamLaw) classifyKind2(rec treeImageRecordLaw) (uint8, []b
 		return 0, nil, errTreeImageInvalid
 	}
 	hash, ok := s.admitKind2Bijection(r0, r1, r2, r3)
-	if !all(ok, s.admitKind2Order(r0.key[8:16])) {
+	h := binary.BigEndian.Uint64(r0.key[8:16])
+	parent, work := [32]byte(r0.literal[32:64]), [40]byte(r0.literal[64:104])
+	if !all(ok, s.admitKind2Order(h), s.admitKind2Domain(h, hash, parent, work)) {
 		return 0, nil, errTreeImageInvalid
 	}
 	s.quartetHash = hash
+	s.prevHash, s.prevWork = hash, work
+	if s.tag == 4 {
+		addHash256(&s.quartetHashSum, hash)
+	}
 	s.quartetCount++
 	if r0.beforePresent {
 		s.oldQuartetCount++
@@ -305,12 +335,29 @@ func (s *treeImageHCStreamLaw) classifyKind2(rec treeImageRecordLaw) (uint8, []b
 }
 
 // admitKind2Order checks Tag 3 single-quartet limit and Tag 4 PRUNED contiguous 0..b height coverage.
-func (s *treeImageHCStreamLaw) admitKind2Order(heightKey []byte) bool {
+func (s *treeImageHCStreamLaw) admitKind2Order(height uint64) bool {
 	if s.tag == 3 {
 		return s.quartetCount == 0
 	}
-	h := binary.BigEndian.Uint64(heightKey)
-	return all(s.seenBindings, h == s.quartetCount, h <= s.endpointHeight)
+	return all(s.seenBindings, height == s.quartetCount, height <= s.endpointHeight)
+}
+
+// admitKind2Domain verifies height, cumulative work, height-0 genesis anchor,
+// and Tag 4 PRUNED parent/work linkage and endpoint equality.
+func (s *treeImageHCStreamLaw) admitKind2Domain(height uint64, hash, parent [32]byte, work [40]byte) bool {
+	if !all(height <= maxAuthorityHeight, validWork(work)) {
+		return false
+	}
+	if height == 0 && !all(parent == ([32]byte{}), hash == s.target.genesisHash) {
+		return false
+	}
+	if s.tag != 4 {
+		return true
+	}
+	return all(
+		anyTrue(height == 0, all(parent == s.prevHash, bytes.Compare(work[:], s.prevWork[:]) > 0)),
+		anyTrue(height != s.endpointHeight, all(hash == s.endpointHash, work == s.endpointWork)),
+	)
 }
 
 // admitKind2Presence enforces Tag 3 absent and Tag 4 PRUNED uniform quartet presence.
@@ -357,7 +404,9 @@ func (s *treeImageHCStreamLaw) classifyKind3Target(r treeImageRowLaw) error {
 	if all(r.dbi == dbis[0], len(r.key) == 33, s.seenBindings, !s.seenEvidence) {
 		return s.admitTag4Evidence(r.key, r.literal)
 	}
-	if all(r.dbi == dbis[3], s.target.profile == StorageProfilePrunedV1) {
+	if all(r.dbi == dbis[3], s.target.profile == StorageProfilePrunedV1, s.headerCount < s.quartetCount) {
+		addHash256(&s.headerHashSum, [32]byte(r.key))
+		s.headerCount++
 		return nil
 	}
 	return errTreeImageInvalid

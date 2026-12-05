@@ -1161,12 +1161,20 @@ func treeKeyRangeEmptyV1(txn *C.MDBX_txn, dbi C.MDBX_dbi, prefix []byte, budget 
 
 // treeNextKeyInPrefixV1 borrows the next key >= seek from the transaction without using its value.
 func treeNextKeyInPrefixV1(txn *C.MDBX_txn, dbi C.MDBX_dbi, prefix, seek []byte, budget *treePairReadBudgetV1, limit uint64) ([]byte, bool, error) {
-	k, _, ok, err := treeNextEntryInPrefixV1(txn, dbi, prefix, seek, 0, budget, limit)
+	k, _, ok, err := treeNextEntryInPrefixV1(txn, dbi, prefix, seek, 0, 0, budget, limit)
 	return k, ok, err
 }
 
-// treeNextEntryInPrefixV1 reads and covers the next key >= seek in prefix without covering or borrowing its value.
-func treeNextEntryInPrefixV1(txn *C.MDBX_txn, dbi C.MDBX_dbi, prefix, seek []byte, maxKey uint64, budget *treePairReadBudgetV1, limit uint64) ([]byte, updateImage, bool, error) {
+// treeCoverSumV1 charges liveOverhead + n to budget/limit without uint64 wrap.
+func treeCoverSumV1(budget *treePairReadBudgetV1, liveOverhead, n, limit uint64) error {
+	if liveOverhead > math.MaxUint64-n {
+		return errOperationReservationCapacity
+	}
+	return budget.coverV1(liveOverhead+n, limit)
+}
+
+// treeNextEntryInPrefixV1 reads and covers liveOverhead + next key length >= seek in prefix without borrowing its value.
+func treeNextEntryInPrefixV1(txn *C.MDBX_txn, dbi C.MDBX_dbi, prefix, seek []byte, maxKey, liveOverhead uint64, budget *treePairReadBudgetV1, limit uint64) ([]byte, updateImage, bool, error) {
 	image, valImg, ok, err := treeNextImagesV1(txn, dbi, seek)
 	if err != nil {
 		return nil, updateImage{}, false, err
@@ -1177,7 +1185,7 @@ func treeNextEntryInPrefixV1(txn *C.MDBX_txn, dbi C.MDBX_dbi, prefix, seek []byt
 	if maxKey > 0 && uint64(image.length) > maxKey {
 		return nil, updateImage{}, false, updateNativeInvariant("mdbx_get returned invalid result shape")
 	}
-	err = budget.coverV1(uint64(image.length), limit)
+	err = treeCoverSumV1(budget, liveOverhead, uint64(image.length), limit)
 	if err != nil {
 		return nil, updateImage{}, false, err
 	}
@@ -1348,9 +1356,9 @@ func treeCountPrefixKeysV1(txn *C.MDBX_txn, dbi C.MDBX_dbi, prefix [8]byte, maxK
 	}
 	seek := prefix[:]
 	var nextSeek [64]byte
-	var count uint64
+	var count, liveSeek uint64
 	for {
-		k, _, ok, err := treeNextEntryInPrefixV1(txn, dbi, prefix[:], seek, maxKey, budget, limit)
+		k, _, ok, err := treeNextEntryInPrefixV1(txn, dbi, prefix[:], seek, maxKey, liveSeek, budget, limit)
 		if err != nil {
 			return 0, err
 		}
@@ -1358,7 +1366,7 @@ func treeCountPrefixKeysV1(txn *C.MDBX_txn, dbi C.MDBX_dbi, prefix [8]byte, maxK
 			return count, nil
 		}
 		count++
-		seek, err = treeReverseSeekV1(&nextSeek, k, len(prefix), maxKey, budget, limit)
+		seek, liveSeek, err = treeReverseSeekV1(&nextSeek, k, len(prefix), maxKey, budget, limit)
 		if err != nil {
 			return 0, err
 		}
@@ -1369,8 +1377,8 @@ func treeCountPrefixKeysV1(txn *C.MDBX_txn, dbi C.MDBX_dbi, prefix [8]byte, maxK
 }
 
 // treeReverseSeekV1 builds the strict successor seek key after k within prefixLen and maxKey,
-// using buf for short seeks and charging budget/limit before any heap allocation.
-func treeReverseSeekV1(buf *[64]byte, k []byte, prefixLen int, maxKey uint64, budget *treePairReadBudgetV1, limit uint64) ([]byte, error) {
+// charging len(k) + len(seek) against budget/limit before any heap allocation outside buf.
+func treeReverseSeekV1(buf *[64]byte, k []byte, prefixLen int, maxKey uint64, budget *treePairReadBudgetV1, limit uint64) ([]byte, uint64, error) {
 	n := len(k) + 1
 	if uint64(len(k)) >= maxKey {
 		n = len(k)
@@ -1378,18 +1386,18 @@ func treeReverseSeekV1(buf *[64]byte, k []byte, prefixLen int, maxKey uint64, bu
 			n--
 		}
 		if n == prefixLen {
-			return nil, nil
+			return nil, 0, nil
 		}
 	}
 	var seek []byte
+	var liveSeek uint64
 	if n <= len(buf) {
 		seek = buf[:n]
 	} else {
-		err := budget.coverV1(uint64(n), limit)
-		if err != nil {
-			return nil, err
+		if err := treeCoverSumV1(budget, uint64(len(k)), uint64(n), limit); err != nil {
+			return nil, 0, err
 		}
-		seek = make([]byte, n)
+		seek, liveSeek = make([]byte, n), uint64(n)
 	}
 	copy(seek, k)
 	if n > len(k) {
@@ -1397,7 +1405,7 @@ func treeReverseSeekV1(buf *[64]byte, k []byte, prefixLen int, maxKey uint64, bu
 	} else {
 		seek[n-1]++
 	}
-	return seek, nil
+	return seek, liveSeek, nil
 }
 
 // checkPrunedReverseCountsV1 verifies all four Tag 4 PRUNED prefixes hold want keys on write

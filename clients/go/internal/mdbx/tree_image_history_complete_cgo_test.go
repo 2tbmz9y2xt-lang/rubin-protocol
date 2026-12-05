@@ -307,26 +307,28 @@ func TestTreeImageHistoryCompleteRefusalsAndRetry(t *testing.T) {
 		}
 	})
 
-	t.Run("Tag 4 PRUNED duplicate rank 7 hash across heights rolls back in write pass", func(t *testing.T) {
-		s, path, o, old02 := thcSeedStore(t, StorageProfilePrunedV1, []byte{1}, nil, nil)
-		newRaw := thcEncodeAuthority(t, thcReplayAuthority(StorageProfilePrunedV1, TreeProgressCompleteV1, []byte{2}, nil))
-		recs := thcTag4PrunedRecords(t, dbID, 0x5f, []bool{false, false}, false)
-		_, dupHash := thcHeaderAndHash(0x5f)
-		recs[5] = thcQuartetRecord(1, dupHash, false)
+	t.Run("Tag 4 PRUNED duplicate rank 7 hash across heights refused in preflight with Store OPEN", func(t *testing.T) {
+		s, path, o, _ := thcSeedStore(t, StorageProfilePrunedV1, []byte{1}, nil, nil)
+		newRaw := thcAuthRaw(t, StorageProfilePrunedV1, TreeProgressCompleteV1, []byte{2}, nil)
+		genHdr, genHash := thcGenesisHeader()
+		hdr1, h1 := thcHeaderAndHash(0x5f + 1)
+		hA, hB := thcHeaderPair(genHdr, hdr1, genHash, h1)
+		recs := append(thcTag4PrefixRecords(t, dbID, genHash, 1, false),
+			thcQuartetRecordWith(0, genHash, [32]byte{}, thcWork(1), false),
+			thcQuartetRecordWith(1, genHash, genHash, thcWork(2), false), hA, hB)
 		out := thcRunImage(s, o, 4, newRaw, 16, recs, nil)
-		out.r.tuple(t, CommitTruthOld, UpdateStageWriteStartedDefinitelyPrecommit, -1)
-		treeNativeError(t, out.r.err, operationUpdate, EngineStateMismatch, codeKeyExist, nativeDiagnostic(codeKeyExist), nil)
-		tsConsumed(t, s, o, CommitTruthOld, out.r.err)
+		out.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
+		tiInvalidBatch(t, out.r.err)
+		thcCommitValidTag4(t, s, o, newRaw, thcTag4PrunedRecords(t, dbID, 0x5e, []bool{false, false}, false))
 		reopened := tsReopen(t, s, path)
-		tsRead(t, reopened, TreeSchemaV1DBIs()[0], []byte{2}, old02)
-		tsRead(t, reopened, TreeSchemaV1DBIs()[0], recs[2].rows[0].key, nil)
-		tsRead(t, reopened, TreeSchemaV1DBIs()[2], recs[4].rows[0].key, nil)
+		tsRead(t, reopened, TreeSchemaV1DBIs()[0], []byte{2}, newRaw)
 	})
 
 	t.Run("Tag 4 stream law refusals keep Store OPEN and retry succeeds", func(t *testing.T) {
 		dbis := TreeSchemaV1DBIs()
+		_, genHash := thcGenesisHeader()
 		hdr22, h22 := thcHeaderAndHash(0x22)
-		_, h33 := thcHeaderAndHash(0x33)
+		hdr33, h33 := thcHeaderAndHash(0x33)
 		_, evID := thcEvidenceLit(t, dbID)
 		mutArchive := func(add treeImageRecordLaw) []treeImageRecordLaw {
 			return append(thcTag4ArchiveRecords(t, dbID, 0x22), add)
@@ -352,17 +354,54 @@ func TestTreeImageHistoryCompleteRefusalsAndRetry(t *testing.T) {
 			{"0x11 chainID mismatch", StorageProfileArchiveV1, mutBindings(func(b *RootBindingV1) { b.ChainID = [32]byte{88} }), 2},
 			{"0x11 original database mismatch", StorageProfileArchiveV1, mutBindings(func(b *RootBindingV1) { b.Assurance.Import.OriginalDatabaseID = [32]byte{88} }), 2},
 			{"0x11 original ids swapped", StorageProfileArchiveV1, mutBindings(func(b *RootBindingV1) { b.Assurance.Import.OriginalCurrentID, b.Assurance.Import.OriginalLagID = 4, 3 }), 2},
+			{"0x11 height 0 wrong genesis blockHash", StorageProfilePrunedV1, thcTag4PrefixRecords(t, dbID, h22, 0, false), 2},
 			{"pruned hole in 0..b", StorageProfilePrunedV1, func() []treeImageRecordLaw {
 				r := thcTag4PrunedRecords(t, dbID, 0x33, []bool{false, false, false}, false)
-				return append(r[:5], r[6:]...)
+				r[5] = thcQuartetRecordWith(2, h33, genHash, thcWork(3), false)
+				return append(r[:6], r[7:]...)
 			}(), 5},
-			{"pruned height exceeds b", StorageProfilePrunedV1, append(thcTag4PrunedRecords(t, dbID, 0x33, []bool{false}, false)[:5], thcQuartetRecord(1, h33, false)), 5},
+			{"pruned height exceeds b", StorageProfilePrunedV1, append(thcTag4PrunedRecords(t, dbID, 0x33, []bool{false}, false)[:5], thcQuartetRecordWith(1, h33, genHash, thcWork(2), false)), 5},
 			{"pruned duplicate height", StorageProfilePrunedV1, func() []treeImageRecordLaw {
 				r := thcTag4PrunedRecords(t, dbID, 0x33, []bool{false, false}, false)
-				r[5] = thcQuartetRecord(0, h33, false)
+				r[5] = thcQuartetRecordWith(0, genHash, [32]byte{}, thcWork(1), false)
 				return r
 			}(), 5},
 			{"pruned missing tail at finish", StorageProfilePrunedV1, thcTag4PrunedRecords(t, dbID, 0x33, []bool{false, false}, false)[:5], -1},
+			{"pruned missing rank 3 header", StorageProfilePrunedV1, thcTag4PrunedRecords(t, dbID, 0x33, []bool{false}, false)[:5], -1},
+			{"pruned extra rank 3 header", StorageProfilePrunedV1, func() []treeImageRecordLaw {
+				r := thcTag4PrunedRecords(t, dbID, 0x33, []bool{false}, false)
+				extra := treeImageRecordLaw{kind: 3, rows: [4]treeImageRowLaw{{dbi: dbis[3], key: h33[:], afterKind: treeImageAfterLiteral, literal: hdr33}}}
+				if bytes.Compare(h33[:], genHash[:]) < 0 {
+					return []treeImageRecordLaw{r[0], r[1], r[2], r[3], r[4], extra, r[5]}
+				}
+				return append(r, extra)
+			}(), 6},
+			{"pruned unrelated rank 3 header hash", StorageProfilePrunedV1, func() []treeImageRecordLaw {
+				r := thcTag4PrunedRecords(t, dbID, 0x33, []bool{false}, false)
+				r[5] = treeImageRecordLaw{kind: 3, rows: [4]treeImageRowLaw{{dbi: dbis[3], key: h22[:], afterKind: treeImageAfterLiteral, literal: hdr22}}}
+				return r
+			}(), -1},
+			{"pruned broken parent linkage", StorageProfilePrunedV1, func() []treeImageRecordLaw {
+				r := thcTag4PrunedRecords(t, dbID, 0x33, []bool{false, false}, false)
+				_, h1 := thcHeaderAndHash(0x33 + 1)
+				r[5] = thcQuartetRecordWith(1, h1, [32]byte{0x99}, thcWork(2), false)
+				return r
+			}(), 5},
+			{"pruned non-increasing work", StorageProfilePrunedV1, func() []treeImageRecordLaw {
+				r := thcTag4PrunedRecords(t, dbID, 0x33, []bool{false, false}, false)
+				_, h1 := thcHeaderAndHash(0x33 + 1)
+				r[5] = thcQuartetRecordWith(1, h1, genHash, thcWork(1), false)
+				return r
+			}(), 5},
+			{"pruned endpoint work mismatch at b", StorageProfilePrunedV1, func() []treeImageRecordLaw {
+				r := thcTag4PrunedRecords(t, dbID, 0x33, []bool{false}, false)
+				for idx, role := range [2]TreeOriginalRoleV1{TreeOriginalCurrentV1, TreeOriginalLagV1} {
+					b := thcBindingStruct(dbID, genHash, 0, role, evID)
+					b.Endpoint.CumulativeChainwork = thcWork(9)
+					r[2].rows[idx].literal = thcEncodeBinding(t, b)
+				}
+				return r
+			}(), 4},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				s, _, o, _ := thcSeedStore(t, tc.profile, []byte{1}, nil, nil)

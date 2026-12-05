@@ -11,13 +11,24 @@ import (
 )
 
 func thcTarget(profile StorageProfileV1) treeImageHCTargetV1 {
+	_, genHash := thcGenesisHeader()
 	return treeImageHCTargetV1{
 		cur:         3,
 		lag:         4,
 		profile:     profile,
 		chainID:     [32]byte{2},
-		genesisHash: [32]byte{3},
+		genesisHash: genHash,
 	}
+}
+
+func thcGenesisHeader() ([]byte, [32]byte) {
+	return thcHeaderAndHashRaw(0xfe, 2)
+}
+
+func thcWork(n uint64) [40]byte {
+	var w [40]byte
+	binary.BigEndian.PutUint64(w[32:], n)
+	return w
 }
 
 func thcMaxEvRecs(t *testing.T, dbID [32]byte) ([]byte, []byte, []treeImageRecordLaw) {
@@ -37,13 +48,14 @@ func thcMaxEvRecs(t *testing.T, dbID [32]byte) ([]byte, []byte, []treeImageRecor
 }
 
 func thcReplayAuthority(profile StorageProfileV1, progress TreeProgressKindV1, payload []byte, intent *TreeSourceIntentV1) TreeAuthorityV1 {
+	_, genHash := thcGenesisHeader()
 	return TreeAuthorityV1{
 		Authority: StorageAuthorityV1{
 			Version: 1, ActiveProfile: profile, ActiveGenerationID: 1, NextGenerationID: 5,
 			Phase: StoragePhaseReplayV1, Lifecycle: StorageLifecycleRecoveryRequiredV1,
 			Replay: &ReplayV1{
 				TargetProfile: profile, TargetGenerationID: 3,
-				Target: RecoveryTargetV1{ChainID: [32]byte{2}, GenesisHash: [32]byte{3}, TipHash: [32]byte{1}, TipHeight: 1, CumulativeChainwork: [40]byte{39: 1}},
+				Target: RecoveryTargetV1{ChainID: [32]byte{2}, GenesisHash: genHash, TipHash: [32]byte{1}, TipHeight: 1, CumulativeChainwork: thcWork(1)},
 			},
 		},
 		LagGenerationID: 2, TargetLagGenerationID: 4, SourceKind: TreeSourceImageV1,
@@ -65,11 +77,15 @@ func thcEncodeAuthority(t *testing.T, auth TreeAuthorityV1) []byte {
 	return raw
 }
 
-func thcHeaderAndHash(salt byte) ([]byte, [32]byte) {
+func thcHeaderAndHashRaw(salt, ver byte) ([]byte, [32]byte) {
 	hdr := make([]byte, 148)
-	hdr[0] = 1
+	hdr[0] = ver
 	hdr[140] = salt
 	return hdr, sha3.Sum256(hdr)
+}
+
+func thcHeaderAndHash(salt byte) ([]byte, [32]byte) {
+	return thcHeaderAndHashRaw(salt, 1)
 }
 
 func thcBodyForHeader(hdr []byte, extra int) []byte {
@@ -93,12 +109,16 @@ func thcRank2Key(gen, height uint64) []byte {
 	return k
 }
 
-func thcRank2Val(hash, parent [32]byte) []byte {
+func thcRank2ValWith(hash, parent [32]byte, work [40]byte) []byte {
 	v := make([]byte, 104)
 	copy(v[:32], hash[:])
 	copy(v[32:64], parent[:])
-	v[103] = 1
+	copy(v[64:104], work[:])
 	return v
+}
+
+func thcRank2Val(hash, parent [32]byte) []byte {
+	return thcRank2ValWith(hash, parent, thcWork(1))
 }
 
 func thcRank7Key(gen uint64, hash [32]byte) []byte {
@@ -115,9 +135,10 @@ func thcHeightVal(height uint64) []byte {
 }
 
 func thcBindingStruct(dbID, hash [32]byte, height uint64, role TreeOriginalRoleV1, evID [32]byte) RootBindingV1 {
+	_, genHash := thcGenesisHeader()
 	return RootBindingV1{
-		DatabaseID: dbID, CommitmentVersion: 1, ChainID: [32]byte{2}, GenesisHash: [32]byte{3},
-		Endpoint:   TreeEndpointV1{Kind: TreeEndpointAppliedV1, Height: height, BlockHash: hash, CumulativeChainwork: [40]byte{39: 1}},
+		DatabaseID: dbID, CommitmentVersion: 1, ChainID: [32]byte{2}, GenesisHash: genHash,
+		Endpoint:   TreeEndpointV1{Kind: TreeEndpointAppliedV1, Height: height, BlockHash: hash, CumulativeChainwork: thcWork(height + 1)},
 		RootDigest: [32]byte{4}, Top: TreeTopV1{Kind: TreeTopEmptyV1},
 		Assurance: TreeAssuranceV1{
 			Kind:   TreeAssuranceImportedBaseV1,
@@ -150,9 +171,21 @@ func thcEvidenceLit(t *testing.T, dbID [32]byte) ([]byte, [32]byte) {
 	return raw, sha3.Sum256(raw)
 }
 
-func thcQuartetRecord(height uint64, hash [32]byte, beforePresent bool) treeImageRecordLaw {
+func thcHdrRow(hash [32]byte, beforePresent bool, hdr []byte) treeImageRecordLaw {
+	return treeImageRecordLaw{kind: 3, rows: [4]treeImageRowLaw{{dbi: TreeSchemaV1DBIs()[3], key: hash[:], beforePresent: beforePresent, afterKind: treeImageAfterLiteral, literal: hdr}}}
+}
+
+func thcHeaderPair(hdrA, hdrB []byte, hashA, hashB [32]byte) (treeImageRecordLaw, treeImageRecordLaw) {
+	a, b := thcHdrRow(hashA, false, hdrA), thcHdrRow(hashB, false, hdrB)
+	if bytes.Compare(hashB[:], hashA[:]) < 0 {
+		return b, a
+	}
+	return a, b
+}
+
+func thcQuartetRecordWith(height uint64, hash, parent [32]byte, work [40]byte, beforePresent bool) treeImageRecordLaw {
 	dbis := TreeSchemaV1DBIs()
-	r2v := thcRank2Val(hash, [32]byte{5})
+	r2v := thcRank2ValWith(hash, parent, work)
 	hv := thcHeightVal(height)
 	return treeImageRecordLaw{
 		kind: 2,
@@ -163,6 +196,10 @@ func thcQuartetRecord(height uint64, hash [32]byte, beforePresent bool) treeImag
 			{dbi: dbis[7], key: thcRank7Key(4, hash), beforePresent: beforePresent, afterKind: treeImageAfterLiteral, literal: hv},
 		},
 	}
+}
+
+func thcQuartetRecord(height uint64, hash [32]byte, beforePresent bool) treeImageRecordLaw {
+	return thcQuartetRecordWith(height, hash, [32]byte{5}, thcWork(1), beforePresent)
 }
 
 func thcTag3Records(salt byte, bodyExtra int, sharedPresent bool) []treeImageRecordLaw {
@@ -207,14 +244,21 @@ func thcTag4PrunedRecords(t *testing.T, dbID [32]byte, salt byte, quartetPresent
 	t.Helper()
 	dbis := TreeSchemaV1DBIs()
 	b := uint64(len(quartetPresent) - 1)
-	_, tipHash := thcHeaderAndHash(salt + byte(b))
-	recs := thcTag4PrefixRecords(t, dbID, tipHash, b, false)
+	genHdr, genHash := thcGenesisHeader()
+	quartets := make([]treeImageRecordLaw, len(quartetPresent))
 	headers := make([]treeImageRecordLaw, len(quartetPresent))
+	var prevHash [32]byte
 	for h, present := range quartetPresent {
-		hdr, hash := thcHeaderAndHash(salt + byte(h))
-		recs = append(recs, thcQuartetRecord(uint64(h), hash, present))
+		hdr, hash := genHdr, genHash
+		if h > 0 {
+			hdr, hash = thcHeaderAndHash(salt + byte(h))
+		}
+		quartets[h] = thcQuartetRecordWith(uint64(h), hash, prevHash, thcWork(uint64(h)+1), present)
 		headers[h] = treeImageRecordLaw{kind: 3, rows: [4]treeImageRowLaw{{dbi: dbis[3], key: hash[:], beforePresent: hdrPresent, afterKind: treeImageAfterLiteral, literal: hdr}}}
+		prevHash = hash
 	}
+	recs := thcTag4PrefixRecords(t, dbID, prevHash, b, false)
+	recs = append(recs, quartets...)
 	slices.SortFunc(headers, func(a, b treeImageRecordLaw) int {
 		return bytes.Compare(a.rows[0].key, b.rows[0].key)
 	})
@@ -423,6 +467,16 @@ func TestTreeImageHistoryCompleteLawStream(t *testing.T) {
 	if idx, err := runStream(3, StorageProfileArchiveV1, 8, thcTag3Records(0x11, 4, false)); err != nil {
 		t.Fatalf("valid Tag 3 stream failed at %d: %v", idx, err)
 	}
+	genHdr, genHash := thcGenesisHeader()
+	tag3GenRecs := []treeImageRecordLaw{
+		{kind: 4, consulted: treeImageConsultedLaw{dbi: TreeSchemaV1DBIs()[0], key: []byte{0}}},
+		thcQuartetRecordWith(0, genHash, [32]byte{}, thcWork(1), false),
+		{kind: 3, rows: [4]treeImageRowLaw{{dbi: TreeSchemaV1DBIs()[3], key: genHash[:], afterKind: treeImageAfterLiteral, literal: genHdr}}},
+		{kind: 3, rows: [4]treeImageRowLaw{{dbi: TreeSchemaV1DBIs()[4], key: genHash[:], afterKind: treeImageAfterLiteral, literal: thcBodyForHeader(genHdr, 4)}}},
+	}
+	if idx, err := runStream(3, StorageProfileArchiveV1, 8, tag3GenRecs); err != nil {
+		t.Fatalf("valid Tag 3 genesis anchor stream failed at %d: %v", idx, err)
+	}
 	if idx, err := runStream(4, StorageProfileArchiveV1, 8, thcTag4ArchiveRecords(t, dbID, 0x22)); err != nil {
 		t.Fatalf("valid Tag 4 ARCHIVE stream failed at %d: %v", idx, err)
 	}
@@ -434,10 +488,18 @@ func TestTreeImageHistoryCompleteLawStream(t *testing.T) {
 	}
 
 	_, h11 := thcHeaderAndHash(0x11)
-	_, h12 := thcHeaderAndHash(0x12)
+	hdr12, h12 := thcHeaderAndHash(0x12)
 	hdr22, h22 := thcHeaderAndHash(0x22)
 	_, h99 := thcHeaderAndHash(0x99)
 	_, evID := thcEvidenceLit(t, dbID)
+	mut4P := func(salt byte, n int, edit func([]treeImageRecordLaw)) []treeImageRecordLaw {
+		r := thcTag4PrunedRecords(t, dbID, salt, make([]bool, n), false)
+		edit(r)
+		return r
+	}
+	hA, hB := thcHeaderPair(genHdr, hdr12, genHash, h12)
+	zeroWork := [40]byte{}
+	overWork := [40]byte{0: 1}
 
 	mut3 := func(edit func([]treeImageRecordLaw)) []treeImageRecordLaw {
 		r := thcTag3Records(0x11, 4, false)
@@ -525,21 +587,105 @@ func TestTreeImageHistoryCompleteLawStream(t *testing.T) {
 		{"tag 4 archive rejects present rank 3 header", 4, StorageProfileArchiveV1, 8, append(thcTag4ArchiveRecords(t, dbID, 0x22), treeImageRecordLaw{kind: 3, rows: [4]treeImageRowLaw{{dbi: dbis[3], key: h22[:], beforePresent: true, afterKind: treeImageAfterLiteral, literal: hdr22}}}), 4, errTreeImageInvalid},
 		{"tag 4 pruned hole skips height 1", 4, StorageProfilePrunedV1, 16, func() []treeImageRecordLaw {
 			r := thcTag4PrunedRecords(t, dbID, 0x41, []bool{false, false, false}, false)
-			return append(r[:5], r[6:]...)
+			r[5] = thcQuartetRecordWith(2, h12, genHash, thcWork(3), false)
+			return append(r[:6], r[7:]...)
 		}(), 5, errTreeImageInvalid},
 		{"tag 4 pruned hole starts at height 1", 4, StorageProfilePrunedV1, 16, func() []treeImageRecordLaw {
 			r := thcTag4PrunedRecords(t, dbID, 0x42, []bool{false, false}, false)
 			return append(r[:4], r[5:]...)
 		}(), 4, errTreeImageInvalid},
-		{"tag 4 pruned empty quartet stream", 4, StorageProfilePrunedV1, 8, thcTag4PrefixRecords(t, dbID, h22, 0, false), -1, errTreeImageInvalid},
+		{"tag 4 pruned empty quartet stream", 4, StorageProfilePrunedV1, 8, thcTag4PrefixRecords(t, dbID, h22, 1, false), -1, errTreeImageInvalid},
 		{"tag 4 pruned missing tail height 1", 4, StorageProfilePrunedV1, 8, thcTag4PrunedRecords(t, dbID, 0x43, []bool{false, false}, false)[:5], -1, errTreeImageInvalid},
 		{"tag 4 pruned height exceeds b", 4, StorageProfilePrunedV1, 8, func() []treeImageRecordLaw {
 			r := thcTag4PrunedRecords(t, dbID, 0x44, []bool{false}, false)
-			return append(r[:5], thcQuartetRecord(1, h12, false))
+			return append(r[:5], thcQuartetRecordWith(1, h12, genHash, thcWork(2), false))
 		}(), 5, errTreeImageInvalid},
 		{"tag 4 pruned duplicate height 0", 4, StorageProfilePrunedV1, 8, func() []treeImageRecordLaw {
 			r := thcTag4PrunedRecords(t, dbID, 0x45, []bool{false, false}, false)
-			r[5] = thcQuartetRecord(0, h12, false)
+			r[5] = thcQuartetRecordWith(0, genHash, [32]byte{}, thcWork(1), false)
+			return r
+		}(), 5, errTreeImageInvalid},
+		{"tag 4 pruned zero rank 3 headers", 4, StorageProfilePrunedV1, 8, thcTag4PrunedRecords(t, dbID, 0x46, []bool{false}, false)[:5], -1, errTreeImageInvalid},
+		{"tag 4 pruned missing one of two headers", 4, StorageProfilePrunedV1, 8, thcTag4PrunedRecords(t, dbID, 0x47, []bool{false, false}, false)[:7], -1, errTreeImageInvalid},
+		{"tag 4 pruned extra rank 3 header", 4, StorageProfilePrunedV1, 16, func() []treeImageRecordLaw {
+			r := thcTag4PrunedRecords(t, dbID, 0x48, []bool{false}, false)
+			extra := treeImageRecordLaw{kind: 3, rows: [4]treeImageRowLaw{{dbi: dbis[3], key: h22[:], afterKind: treeImageAfterLiteral, literal: hdr22}}}
+			if bytes.Compare(h22[:], genHash[:]) < 0 {
+				return []treeImageRecordLaw{r[0], r[1], r[2], r[3], r[4], extra, r[5]}
+			}
+			return append(r, extra)
+		}(), 6, errTreeImageInvalid},
+		{"tag 4 pruned swapped unrelated header hash", 4, StorageProfilePrunedV1, 8, func() []treeImageRecordLaw {
+			r := thcTag4PrunedRecords(t, dbID, 0x49, []bool{false}, false)
+			r[5] = treeImageRecordLaw{kind: 3, rows: [4]treeImageRowLaw{{dbi: dbis[3], key: h22[:], afterKind: treeImageAfterLiteral, literal: hdr22}}}
+			return r
+		}(), -1, errTreeImageInvalid},
+		{"tag 4 pruned duplicate quartet hash across heights fails multiset check", 4, StorageProfilePrunedV1, 16, append(thcTag4PrefixRecords(t, dbID, genHash, 1, false),
+			thcQuartetRecordWith(0, genHash, [32]byte{}, thcWork(1), false),
+			thcQuartetRecordWith(1, genHash, genHash, thcWork(2), false), hA, hB), -1, errTreeImageInvalid},
+		{"tag 3 height above maxAuthorityHeight", 3, StorageProfileArchiveV1, 8, mut3(func(r []treeImageRecordLaw) {
+			r[1] = thcQuartetRecordWith(maxAuthorityHeight+1, h11, [32]byte{5}, thcWork(1), false)
+		}), 1, errTreeImageInvalid},
+		{"tag 3 zero work", 3, StorageProfileArchiveV1, 8, mut3(func(r []treeImageRecordLaw) {
+			r[1] = thcQuartetRecordWith(1, h11, [32]byte{5}, zeroWork, false)
+		}), 1, errTreeImageInvalid},
+		{"tag 3 over-bound work", 3, StorageProfileArchiveV1, 8, mut3(func(r []treeImageRecordLaw) {
+			r[1] = thcQuartetRecordWith(1, h11, [32]byte{5}, overWork, false)
+		}), 1, errTreeImageInvalid},
+		{"tag 3 height 0 nonzero parent", 3, StorageProfileArchiveV1, 8, func() []treeImageRecordLaw {
+			r := slices.Clone(tag3GenRecs)
+			r[1] = thcQuartetRecordWith(0, genHash, [32]byte{5}, thcWork(1), false)
+			return r
+		}(), 1, errTreeImageInvalid},
+		{"tag 3 height 0 hash mismatch genesis", 3, StorageProfileArchiveV1, 8, mut3(func(r []treeImageRecordLaw) {
+			r[1] = thcQuartetRecordWith(0, h11, [32]byte{}, thcWork(1), false)
+		}), 1, errTreeImageInvalid},
+		{"tag 4 0x11 height 0 wrong genesis blockHash", 4, StorageProfilePrunedV1, 8, func() []treeImageRecordLaw {
+			r := thcTag4PrefixRecords(t, dbID, h22, 0, false)
+			return r
+		}(), 2, errTreeImageInvalid},
+		{"tag 4 pruned zero work", 4, StorageProfilePrunedV1, 8, mut4P(0x4a, 1, func(r []treeImageRecordLaw) {
+			r[4] = thcQuartetRecordWith(0, genHash, [32]byte{}, zeroWork, false)
+		}), 4, errTreeImageInvalid},
+		{"tag 4 pruned over-bound work", 4, StorageProfilePrunedV1, 8, mut4P(0x4b, 1, func(r []treeImageRecordLaw) {
+			r[4] = thcQuartetRecordWith(0, genHash, [32]byte{}, overWork, false)
+		}), 4, errTreeImageInvalid},
+		{"tag 4 pruned height 0 nonzero parent", 4, StorageProfilePrunedV1, 8, mut4P(0x4c, 1, func(r []treeImageRecordLaw) {
+			r[4] = thcQuartetRecordWith(0, genHash, [32]byte{5}, thcWork(1), false)
+		}), 4, errTreeImageInvalid},
+		{"tag 4 pruned height 0 hash mismatch genesis", 4, StorageProfilePrunedV1, 8, append(thcTag4PrefixRecords(t, dbID, h12, 1, false), thcQuartetRecordWith(0, h12, [32]byte{}, thcWork(1), false)), 4, errTreeImageInvalid},
+		{"tag 4 pruned broken parent linkage", 4, StorageProfilePrunedV1, 16, mut4P(0x4d, 2, func(r []treeImageRecordLaw) {
+			_, h1 := thcHeaderAndHash(0x4d + 1)
+			r[5] = thcQuartetRecordWith(1, h1, [32]byte{0x99}, thcWork(2), false)
+		}), 5, errTreeImageInvalid},
+		{"tag 4 pruned equal work at height 1", 4, StorageProfilePrunedV1, 16, mut4P(0x4e, 2, func(r []treeImageRecordLaw) {
+			_, h1 := thcHeaderAndHash(0x4e + 1)
+			r[5] = thcQuartetRecordWith(1, h1, genHash, thcWork(1), false)
+		}), 5, errTreeImageInvalid},
+		{"tag 4 pruned decreasing work at height 2", 4, StorageProfilePrunedV1, 16, func() []treeImageRecordLaw {
+			r := thcTag4PrefixRecords(t, dbID, h12, 2, false)
+			r[2].rows[0].literal = thcBindingLit(t, dbID, h12, 2, TreeOriginalCurrentV1, evID)
+			r[2].rows[1].literal = thcBindingLit(t, dbID, h12, 2, TreeOriginalLagV1, evID)
+			_, h1 := thcHeaderAndHash(0x4f)
+			q0 := thcQuartetRecordWith(0, genHash, [32]byte{}, thcWork(1), false)
+			q1 := thcQuartetRecordWith(1, h1, genHash, thcWork(4), false)
+			q2 := thcQuartetRecordWith(2, h12, h1, thcWork(3), false)
+			return append(r, q0, q1, q2)
+		}(), 6, errTreeImageInvalid},
+		{"tag 4 pruned endpoint blockHash mismatch at b", 4, StorageProfilePrunedV1, 16, func() []treeImageRecordLaw {
+			r := thcTag4PrefixRecords(t, dbID, h99, 1, false)
+			q0 := thcQuartetRecordWith(0, genHash, [32]byte{}, thcWork(1), false)
+			q1 := thcQuartetRecordWith(1, h12, genHash, thcWork(2), false)
+			return append(r, q0, q1)
+		}(), 5, errTreeImageInvalid},
+		{"tag 4 pruned endpoint work mismatch at b", 4, StorageProfilePrunedV1, 16, func() []treeImageRecordLaw {
+			r := thcTag4PrunedRecords(t, dbID, 0x50, []bool{false, false}, false)
+			for idx, role := range [2]TreeOriginalRoleV1{TreeOriginalCurrentV1, TreeOriginalLagV1} {
+				b := thcBindingStruct(dbID, h12, 1, role, evID)
+				b.Endpoint.BlockHash = [32]byte(r[5].rows[0].literal[:32])
+				b.Endpoint.CumulativeChainwork = thcWork(99)
+				r[2].rows[idx].literal = thcEncodeBinding(t, b)
+			}
 			return r
 		}(), 5, errTreeImageInvalid},
 		{"tag 4 pruned quartet without prior 0x11 bindings", 4, StorageProfilePrunedV1, 8, []treeImageRecordLaw{t4P1[0], t4P1[1], t4P1[4]}, 2, errTreeImageInvalid},
@@ -678,6 +824,25 @@ func TestTreeImageHistoryCompleteLawStream(t *testing.T) {
 		})
 		if allocs != 0 {
 			t.Fatalf("1 MiB 0x12 evidence allocs = %v, want 0", allocs)
+		}
+	})
+
+	t.Run("Tag 4 PRUNED stream validation allocates zero heap bytes", func(t *testing.T) {
+		prunedRecs := thcTag4PrunedRecords(t, dbID, 0x51, []bool{false, false}, false)
+		target := thcTarget(StorageProfilePrunedV1)
+		allocs := testing.AllocsPerRun(20, func() {
+			st := newTreeImageHCStreamLaw(4, dbID, target, 16)
+			for _, rec := range prunedRecs {
+				if err := st.admitRecord(rec); err != nil {
+					t.Fatalf("admitRecord PRUNED: %v", err)
+				}
+			}
+			if err := st.finish(); err != nil {
+				t.Fatalf("finish PRUNED: %v", err)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("Tag 4 PRUNED stream allocs = %v, want 0", allocs)
 		}
 	})
 }

@@ -749,8 +749,12 @@ func TestTreeImageHistoryCompleteFixtureFaultBranches(t *testing.T) {
 		seed  func(*testing.T, *Store)
 	}{
 		{"key budget", 4, func(t *testing.T, s *Store) { treeNativeSeed(t, s, 7, thcRank7Key(3, [32]byte{0x11}), thcHeightVal(1)) }},
-		{"seek budget", 65, func(t *testing.T, s *Store) {
+		{"simultaneous seek budget", 66, func(t *testing.T, s *Store) {
 			treeNativeSeed(t, s, 2, append(thcRank2Key(3, 79), make([]byte, 49)...), make([]byte, 104))
+		}},
+		{"live seek plus next key budget", 131, func(t *testing.T, s *Store) {
+			treeNativeSeed(t, s, 2, append(thcRank2Key(3, 79), make([]byte, 49)...), make([]byte, 104))
+			treeNativeSeed(t, s, 2, append(thcRank2Key(5, 1), make([]byte, 50)...), make([]byte, 104))
 		}},
 	} {
 		t.Run("prefix count tight "+tc.name+" returns EngineCapacity", func(t *testing.T) {
@@ -765,6 +769,39 @@ func TestTreeImageHistoryCompleteFixtureFaultBranches(t *testing.T) {
 			}
 		})
 	}
+	t.Run("prefix count succeeds at exact simultaneous k+seek and liveSeek+next bounds", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			limit uint64
+			seed  func(*Store)
+		}{
+			{"single 65-byte key exact 131", 131, func(s *Store) {
+				treeNativeSeed(t, s, 2, append(thcRank2Key(3, 79), make([]byte, 49)...), make([]byte, 104))
+			}},
+			{"65-byte key plus 66-byte next key exact 132", 132, func(s *Store) {
+				treeNativeSeed(t, s, 2, append(thcRank2Key(3, 79), make([]byte, 49)...), make([]byte, 104))
+				treeNativeSeed(t, s, 2, append(thcRank2Key(5, 1), make([]byte, 50)...), make([]byte, 104))
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s, _, _, _ := thcSeedStore(t, StorageProfilePrunedV1, []byte{1}, nil, nil)
+				tc.seed(s)
+				var counts [4]uint64
+				checkErr := fixtureTreeOldV1(s, func(old treeOldV1) error {
+					var e error
+					counts, e = checkCount(s, old, 1024, tc.limit)
+					return e
+				})
+				mustEnvironment(t, checkErr)
+				if counts[0] != 1 {
+					t.Fatalf("counts = %v, want targetCur rank 2 = 1", counts)
+				}
+			})
+		}
+		if err := treeCoverSumV1(nil, math.MaxUint64, 1, math.MaxUint64); !errors.Is(err, errOperationReservationCapacity) {
+			t.Fatalf("overflow sum err = %v, want %v", err, errOperationReservationCapacity)
+		}
+	})
 
 	t.Run("65-byte rank 2 key exercises long-key seek advance and fails prewrite verify in Tag 4 PRUNED", func(t *testing.T) {
 		s, o, newRaw := thcSeedNewProfile(t, StorageProfilePrunedV1, nil, TreeProgressCompleteV1)
@@ -789,13 +826,13 @@ func TestTreeImageHistoryCompleteFixtureFaultBranches(t *testing.T) {
 		binary.BigEndian.PutUint64(ffMax[:8], 3)
 
 		var buf [64]byte
-		seekAfterFE, err := treeReverseSeekV1(&buf, feMax, 8, uint64(maxKey), nil, math.MaxUint64)
-		if err != nil || !bytes.Equal(seekAfterFE, ffMax) {
-			t.Fatalf("seek after 0xfe maxKey = (%x, %v), want exact ffMax", seekAfterFE, err)
+		seekAfterFE, liveAfterFE, err := treeReverseSeekV1(&buf, feMax, 8, uint64(maxKey), nil, math.MaxUint64)
+		if err != nil || liveAfterFE != uint64(maxKey) || !bytes.Equal(seekAfterFE, ffMax) {
+			t.Fatalf("seek after 0xfe maxKey = (%x, live=%d, %v), want exact ffMax", seekAfterFE, liveAfterFE, err)
 		}
-		seekAfterFF, err := treeReverseSeekV1(&buf, ffMax, 8, uint64(maxKey), nil, math.MaxUint64)
-		if err != nil || seekAfterFF != nil {
-			t.Fatalf("seek after 0xff maxKey = (%x, %v), want nil", seekAfterFF, err)
+		seekAfterFF, liveAfterFF, err := treeReverseSeekV1(&buf, ffMax, 8, uint64(maxKey), nil, math.MaxUint64)
+		if err != nil || liveAfterFF != 0 || seekAfterFF != nil {
+			t.Fatalf("seek after 0xff maxKey = (%x, live=%d, %v), want (nil, 0, nil)", seekAfterFF, liveAfterFF, err)
 		}
 
 		sBoth, _, _, _ := thcSeedStore(t, StorageProfilePrunedV1, []byte{1}, nil, nil)
