@@ -5,30 +5,37 @@ import (
 	"encoding/binary"
 )
 
+type treeImageHCTargetV1 struct {
+	cur, lag    uint64
+	profile     StorageProfileV1
+	chainID     [32]byte
+	genesisHash [32]byte
+}
+
 // treeImageHCStreamLaw validates a Tag 3 (HISTORY) or Tag 4 (COMPLETE) record stream
 // without retaining caller slices (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 type treeImageHCStreamLaw struct {
-	tag            uint8
-	targetCur      uint64
-	targetLag      uint64
-	profile        StorageProfileV1
-	databaseID     [32]byte
-	limit, count   uint64
-	havePrev       bool
-	prevRank       uint8
-	prevLen        int
-	prevKey        [46]byte
-	quartetCount   uint64
-	quartetHash    [32]byte
-	seenHeader     bool
-	seenBody       bool
-	seenCounters   bool
-	seenBindings   bool
-	seenEvidence   bool
-	evidenceID     [32]byte
-	origDatabaseID [32]byte
-	origCurrentID  uint64
-	origLagID      uint64
+	tag             uint8
+	target          treeImageHCTargetV1
+	databaseID      [32]byte
+	limit, count    uint64
+	havePrev        bool
+	prevRank        uint8
+	prevLen         int
+	prevKey         [46]byte
+	quartetCount    uint64
+	oldQuartetCount uint64
+	quartetHash     [32]byte
+	endpointHeight  uint64
+	seenHeader      bool
+	seenBody        bool
+	seenCounters    bool
+	seenBindings    bool
+	seenEvidence    bool
+	evidenceID      [32]byte
+	origDatabaseID  [32]byte
+	origCurrentID   uint64
+	origLagID       uint64
 }
 
 // treeImageAdmitHistoryCompleteRawPairV1 validates borrowed OLD and NEW Authority bytes
@@ -52,16 +59,23 @@ func treeImageAdmitHistoryCompleteRawPairV1(tag uint8, oldRaw, newRaw []byte) (a
 	return false, nil
 }
 
-// treeImageHCReplayTargetV1 extracts scalar target generation IDs and target profile from borrowed oldRaw.
-func treeImageHCReplayTargetV1(oldRaw []byte) (targetCur, targetLag uint64, profile StorageProfileV1, ok bool) {
+// treeImageHCReplayTargetV1 extracts scalar target parameters from borrowed oldRaw.
+func treeImageHCReplayTargetV1(oldRaw []byte) (treeImageHCTargetV1, bool) {
 	var control authorityDecodeControl
 	var inspection authorityInspection
 	control.ordinary.Cursor, control.ordinary.CapturedSelectedSide, control.ordinary.CarriedCleanup, control.ordinary.RecordedFailure, control.failure.FailedBlockHash = &control.cursor, &control.selected, &control.cleanup, &control.failure, &control.hash
 	oldAuth, err := decodeTreeAuthorityV1(oldRaw, &control, &inspection)
 	if err != nil || oldAuth.Authority.Replay == nil {
-		return 0, 0, 0, false
+		return treeImageHCTargetV1{}, false
 	}
-	return oldAuth.Authority.Replay.TargetGenerationID, oldAuth.TargetLagGenerationID, oldAuth.Authority.Replay.TargetProfile, true
+	r := oldAuth.Authority.Replay
+	return treeImageHCTargetV1{
+		cur:         r.TargetGenerationID,
+		lag:         oldAuth.TargetLagGenerationID,
+		profile:     r.TargetProfile,
+		chainID:     r.Target.ChainID,
+		genesisHash: r.Target.GenesisHash,
+	}, true
 }
 
 // treeImageAdmitHCEnvelopeV1 checks Tag 3 (HISTORY) and Tag 4 (COMPLETE) envelope delta laws
@@ -141,12 +155,10 @@ func treeImageSameInvalidBranch(a, b *InvalidBranchV1) bool {
 }
 
 // newTreeImageHCStreamLaw constructs a Tag 3 or Tag 4 stream validator bound to target scalar parameters.
-func newTreeImageHCStreamLaw(tag uint8, databaseID [32]byte, targetCur, targetLag uint64, profile StorageProfileV1, limit uint64) treeImageHCStreamLaw {
+func newTreeImageHCStreamLaw(tag uint8, databaseID [32]byte, target treeImageHCTargetV1, limit uint64) treeImageHCStreamLaw {
 	return treeImageHCStreamLaw{
 		tag:        tag,
-		targetCur:  targetCur,
-		targetLag:  targetLag,
-		profile:    profile,
+		target:     target,
 		databaseID: databaseID,
 		limit:      limit,
 	}
@@ -171,9 +183,11 @@ func (s *treeImageHCStreamLaw) admitRecord(rec treeImageRecordLaw) error {
 
 // finish verifies Tag 3 or Tag 4 stream completeness after a clean Replay return.
 func (s *treeImageHCStreamLaw) finish() error {
+	tag4Base := all(s.tag == 4, s.seenCounters, s.seenBindings, s.seenEvidence)
+	prunedDone := s.target.profile == StorageProfilePrunedV1 && s.quartetCount > 0 && s.quartetCount-1 == s.endpointHeight
 	if !anyTrue(
 		all(s.tag == 3, s.quartetCount == 1, s.seenHeader, s.seenBody),
-		all(s.tag == 4, s.seenCounters, s.seenBindings, s.seenEvidence),
+		all(tag4Base, anyTrue(s.target.profile == StorageProfileArchiveV1, prunedDone)),
 	) {
 		return errTreeImageInvalid
 	}
@@ -224,7 +238,7 @@ func (s *treeImageHCStreamLaw) classifyTag4Pair(cur, lag treeImageRowLaw) error 
 		return errTreeImageInvalid
 	}
 	if !all(cur.key[0] == lag.key[0],
-		binary.BigEndian.Uint64(cur.key[1:]) == s.targetCur, binary.BigEndian.Uint64(lag.key[1:]) == s.targetLag) {
+		binary.BigEndian.Uint64(cur.key[1:]) == s.target.cur, binary.BigEndian.Uint64(lag.key[1:]) == s.target.lag) {
 		return errTreeImageInvalid
 	}
 	if all(cur.key[0] == 0x10, cur.beforePresent, lag.beforePresent, !s.seenCounters, bytes.Equal(cur.literal, lag.literal)) {
@@ -237,26 +251,29 @@ func (s *treeImageHCStreamLaw) classifyTag4Pair(cur, lag treeImageRowLaw) error 
 	return s.admitTag4Bindings(cur.literal, lag.literal)
 }
 
-// admitTag4Bindings verifies paired ImportedBase Applied root bindings and records EvidenceID and origin.
+// admitTag4Bindings verifies paired ImportedBase Applied root bindings and records EvidenceID, height, and origin.
 func (s *treeImageHCStreamLaw) admitTag4Bindings(curLit, lagLit []byte) error {
 	cur, err1 := DecodeRootBindingV1(curLit)
 	lag, err2 := DecodeRootBindingV1(lagLit)
 	if !all(err1 == nil, err2 == nil,
 		cur.DatabaseID == s.databaseID, lag.DatabaseID == s.databaseID,
+		cur.ChainID == s.target.chainID, cur.GenesisHash == s.target.genesisHash,
+		cur.ChainID == lag.ChainID, cur.GenesisHash == lag.GenesisHash,
 		cur.Endpoint.Kind == TreeEndpointAppliedV1, lag.Endpoint.Kind == TreeEndpointAppliedV1,
 		cur.Assurance.Kind == TreeAssuranceImportedBaseV1, lag.Assurance.Kind == TreeAssuranceImportedBaseV1,
 		cur.Assurance.Import != nil, lag.Assurance.Import != nil,
-		cur.ChainID == lag.ChainID, cur.GenesisHash == lag.GenesisHash,
 		cur.Endpoint == lag.Endpoint, cur.RootDigest == lag.RootDigest,
 		cur.Top.Kind == lag.Top.Kind, treeImageSamePtr(cur.Top.Node, lag.Top.Node)) {
 		return errTreeImageInvalid
 	}
 	ci, li := cur.Assurance.Import, lag.Assurance.Import
 	if !all(ci.OriginalRole == TreeOriginalCurrentV1, li.OriginalRole == TreeOriginalLagV1,
+		ci.OriginalDatabaseID == s.databaseID, ci.OriginalCurrentID == s.target.cur, ci.OriginalLagID == s.target.lag,
 		ci.OriginalDatabaseID == li.OriginalDatabaseID, ci.OriginalCurrentID == li.OriginalCurrentID,
 		ci.OriginalLagID == li.OriginalLagID, ci.EvidenceID == li.EvidenceID) {
 		return errTreeImageInvalid
 	}
+	s.endpointHeight = cur.Endpoint.Height
 	s.evidenceID, s.origDatabaseID, s.origCurrentID, s.origLagID = ci.EvidenceID, ci.OriginalDatabaseID, ci.OriginalCurrentID, ci.OriginalLagID
 	s.seenBindings = true
 	return nil
@@ -264,6 +281,9 @@ func (s *treeImageHCStreamLaw) admitTag4Bindings(curLit, lagLit []byte) error {
 
 // classifyKind2 admits rank 2 / rank 7 bijection quartets for targetCur and targetLag.
 func (s *treeImageHCStreamLaw) classifyKind2(rec treeImageRecordLaw) (uint8, []byte, error) {
+	if s.tag == 4 && s.target.profile != StorageProfilePrunedV1 {
+		return 0, nil, errTreeImageInvalid
+	}
 	dbis := TreeSchemaV1DBIs()
 	r0, r1, r2, r3 := rec.rows[0], rec.rows[1], rec.rows[2], rec.rows[3]
 	if !all(treeImageConsultedZero(rec.consulted),
@@ -273,18 +293,29 @@ func (s *treeImageHCStreamLaw) classifyKind2(rec treeImageRecordLaw) (uint8, []b
 		return 0, nil, errTreeImageInvalid
 	}
 	hash, ok := s.admitKind2Bijection(r0, r1, r2, r3)
-	if !all(ok, anyTrue(s.tag == 4, s.quartetCount == 0)) {
+	if !all(ok, s.admitKind2Order(r0.key[8:16])) {
 		return 0, nil, errTreeImageInvalid
 	}
 	s.quartetHash = hash
 	s.quartetCount++
+	if r0.beforePresent {
+		s.oldQuartetCount++
+	}
 	return dbis[2].Rank, r0.key, nil
 }
 
-// admitKind2Presence enforces Tag 3 absent, Tag 4 ARCHIVE no-rewrite, and Tag 4 PRUNED uniform mode.
+// admitKind2Order checks Tag 3 single-quartet limit and Tag 4 PRUNED contiguous 0..b height coverage.
+func (s *treeImageHCStreamLaw) admitKind2Order(heightKey []byte) bool {
+	if s.tag == 3 {
+		return s.quartetCount == 0
+	}
+	h := binary.BigEndian.Uint64(heightKey)
+	return all(s.seenBindings, h == s.quartetCount, h <= s.endpointHeight)
+}
+
+// admitKind2Presence enforces Tag 3 absent and Tag 4 PRUNED uniform quartet presence.
 func (s *treeImageHCStreamLaw) admitKind2Presence(p0, p1, p2, p3 bool) bool {
-	return all(p0 == p1, p0 == p2, p0 == p3,
-		anyTrue(all(s.tag == 3, !p0), all(s.tag == 4, anyTrue(s.profile != StorageProfileArchiveV1, p0))))
+	return all(p0 == p1, p0 == p2, p0 == p3, anyTrue(s.tag != 3, !p0))
 }
 
 // admitKind2Bijection checks (targetCur, targetLag), equal height/literal, and rank 2 <-> rank 7 bijection.
@@ -292,12 +323,12 @@ func (s *treeImageHCStreamLaw) admitKind2Bijection(r0, r1, r2, r3 treeImageRowLa
 	var hash [32]byte
 	copy(hash[:], r0.literal[:32])
 	ok := all(
-		binary.BigEndian.Uint64(r0.key[:8]) == s.targetCur,
-		binary.BigEndian.Uint64(r1.key[:8]) == s.targetLag,
+		binary.BigEndian.Uint64(r0.key[:8]) == s.target.cur,
+		binary.BigEndian.Uint64(r1.key[:8]) == s.target.lag,
 		bytes.Equal(r0.key[8:16], r1.key[8:16]),
 		bytes.Equal(r0.literal, r1.literal),
-		binary.BigEndian.Uint64(r2.key[:8]) == s.targetCur,
-		binary.BigEndian.Uint64(r3.key[:8]) == s.targetLag,
+		binary.BigEndian.Uint64(r2.key[:8]) == s.target.cur,
+		binary.BigEndian.Uint64(r3.key[:8]) == s.target.lag,
 		bytes.Equal(r2.key[8:40], hash[:]),
 		bytes.Equal(r3.key[8:40], hash[:]),
 		bytes.Equal(r2.literal, r0.key[8:16]),
@@ -326,7 +357,7 @@ func (s *treeImageHCStreamLaw) classifyKind3Target(r treeImageRowLaw) error {
 	if all(r.dbi == dbis[0], len(r.key) == 33, s.seenBindings, !s.seenEvidence) {
 		return s.admitTag4Evidence(r.key, r.literal)
 	}
-	if r.dbi == dbis[3] {
+	if all(r.dbi == dbis[3], s.target.profile == StorageProfilePrunedV1) {
 		return nil
 	}
 	return errTreeImageInvalid

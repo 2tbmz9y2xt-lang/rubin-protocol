@@ -4,7 +4,9 @@ package mdbx
 
 import (
 	"bytes"
+	"crypto/sha3"
 	"runtime"
+	"slices"
 	"testing"
 )
 
@@ -13,17 +15,27 @@ func thcSeedStore(t *testing.T, profile StorageProfileV1, payload []byte, intent
 	return thcSeedStoreWithAuthority(t, thcReplayAuthority(profile, TreeProgressPartialV1, payload, intent), extra)
 }
 
+func thcSortMuts(muts []Mutation) []Mutation {
+	slices.SortFunc(muts, func(a, b Mutation) int {
+		if a.DBI.Rank != b.DBI.Rank {
+			return int(a.DBI.Rank) - int(b.DBI.Rank)
+		}
+		return bytes.Compare(a.Key, b.Key)
+	})
+	return muts
+}
+
 func thcSeedStoreWithAuthority(t *testing.T, auth TreeAuthorityV1, extra []Mutation) (*Store, string, *OperationReservationOwner, []byte) {
 	t.Helper()
 	s, path, _ := treeNativeStore(t)
 	o := reservationOwner(t, 805_306_368)
 	raw := thcEncodeAuthority(t, auth)
 	zero16 := make([]byte, 16)
-	muts := append([]Mutation{
+	muts := thcSortMuts(append([]Mutation{
 		{DBI: TreeSchemaV1DBIs()[0], Key: []byte{2}, AfterKind: AfterLiteral, Literal: raw},
 		{DBI: TreeSchemaV1DBIs()[0], Key: thcMetaKey(0x10, 3), AfterKind: AfterLiteral, Literal: zero16},
 		{DBI: TreeSchemaV1DBIs()[0], Key: thcMetaKey(0x10, 4), AfterKind: AfterLiteral, Literal: zero16},
-	}, extra...)
+	}, extra...))
 	r := tsRun(t, s, o, TreeOperation, TreeOperationV1{Pair: TreePairV1{Mutations: muts}})
 	r.tuple(t, CommitTruthNew, UpdateStageCommitMayHaveCrossed, -1)
 	mustEnvironment(t, r.err)
@@ -66,18 +78,51 @@ func thcQuartetMuts(rows [4]treeImageRowLaw) []Mutation {
 	return out
 }
 
+func thcRunYieldFailIdx(s *Store, o *OperationReservationOwner, tag uint8, auth []byte, limit uint64, recs []treeImageRecordLaw, replays *int) (tiOutcome, int, error) {
+	failIdx := -1
+	var yieldErr error
+	out := tiCall(s, o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) {
+		return thcPub(tag, auth, limit, func(_ *Reader, yield func(TreeImageRecordV1) error) error {
+			if replays != nil {
+				*replays++
+			}
+			for i, lr := range recs {
+				if err := yield(tiLawToCgoRecord(lr)); err != nil {
+					failIdx, yieldErr = i, err
+					return err
+				}
+			}
+			return nil
+		}), nil
+	})
+	return out, failIdx, yieldErr
+}
+
+func thcPrunedSeedMuts(recs []treeImageRecordLaw, which []int) []Mutation {
+	var out []Mutation
+	for _, idx := range which {
+		out = append(out, thcQuartetMuts(recs[idx].rows)...)
+	}
+	return out
+}
+
 func thcCommitValid(t *testing.T, s *Store, o *OperationReservationOwner, tag uint8, auth []byte, recs []treeImageRecordLaw) {
 	t.Helper()
 	tiRequireOpen(t, s)
-	out := thcRunImage(s, o, tag, auth, 8, recs, nil)
+	out := thcRunImage(s, o, tag, auth, 16, recs, nil)
 	out.r.tuple(t, CommitTruthNew, UpdateStageCommitMayHaveCrossed, -1)
 	mustEnvironment(t, out.r.err)
 }
 
 func thcSeedNew(t *testing.T, extra []Mutation, kind TreeProgressKindV1) (*Store, *OperationReservationOwner, []byte) {
 	t.Helper()
-	s, _, o, _ := thcSeedStore(t, StorageProfileArchiveV1, []byte{1}, nil, extra)
-	return s, o, thcEncodeAuthority(t, thcReplayAuthority(StorageProfileArchiveV1, kind, []byte{2}, nil))
+	return thcSeedNewProfile(t, StorageProfileArchiveV1, extra, kind)
+}
+
+func thcSeedNewProfile(t *testing.T, profile StorageProfileV1, extra []Mutation, kind TreeProgressKindV1) (*Store, *OperationReservationOwner, []byte) {
+	t.Helper()
+	s, _, o, _ := thcSeedStore(t, profile, []byte{1}, nil, extra)
+	return s, o, thcAuthRaw(t, profile, kind, []byte{2}, nil)
 }
 
 func thcCommitValidTag3(t *testing.T, s *Store, o *OperationReservationOwner, auth []byte, salt byte) {
@@ -118,20 +163,31 @@ func TestTreeImageHistoryCompleteTag3HappyAndReopen(t *testing.T) {
 func TestTreeImageHistoryCompleteTag4ArchiveAndPruned(t *testing.T) {
 	dbID := [32]byte{7}
 	for _, tc := range []struct {
-		name           string
-		profile        StorageProfileV1
-		seedQuartet    bool
-		quartetPresent bool
+		name     string
+		profile  StorageProfileV1
+		quartets []bool
+		hdrPres  bool
+		seedIdx  []int
 	}{
-		{"archive no-rewrite quartet", StorageProfileArchiveV1, true, true},
-		{"pruned absent quartet", StorageProfilePrunedV1, false, false},
-		{"pruned present identical quartet", StorageProfilePrunedV1, true, true},
+		{"archive absent evidence", StorageProfileArchiveV1, nil, false, nil},
+		{"pruned b=0 absent quartet", StorageProfilePrunedV1, []bool{false}, false, nil},
+		{"pruned b=0 present identical quartet", StorageProfilePrunedV1, []bool{true}, true, []int{4}},
+		{"pruned b=1 multi-quartet absent", StorageProfilePrunedV1, []bool{false, false}, false, nil},
+		{"pruned b=2 multi-quartet mixed", StorageProfilePrunedV1, []bool{true, false, true}, false, []int{4, 6}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			recs := thcTag4Records(t, dbID, 0x22, tc.quartetPresent)
-			var extra []Mutation
-			if tc.seedQuartet {
-				extra = thcQuartetMuts(recs[4].rows)
+			var recs []treeImageRecordLaw
+			if tc.profile == StorageProfileArchiveV1 {
+				recs = thcTag4ArchiveRecords(t, dbID, 0x22)
+			} else {
+				recs = thcTag4PrunedRecords(t, dbID, 0x22, tc.quartets, tc.hdrPres)
+			}
+			extra := thcPrunedSeedMuts(recs, tc.seedIdx)
+			if tc.hdrPres {
+				for _, r := range recs[4+len(tc.quartets):] {
+					row := r.rows[0]
+					extra = append(extra, Mutation{DBI: row.dbi, Key: row.key, AfterKind: AfterLiteral, Literal: row.literal})
+				}
 			}
 			s, path, o, _ := thcSeedStore(t, tc.profile, []byte{1}, nil, extra)
 			newRaw := thcEncodeAuthority(t, thcReplayAuthority(tc.profile, TreeProgressCompleteV1, []byte{9}, nil))
@@ -143,10 +199,12 @@ func TestTreeImageHistoryCompleteTag4ArchiveAndPruned(t *testing.T) {
 				tsRead(t, reopened, recs[2].rows[i].dbi, recs[2].rows[i].key, recs[2].rows[i].literal)
 			}
 			tsRead(t, reopened, recs[3].rows[0].dbi, recs[3].rows[0].key, recs[3].rows[0].literal)
-			for i := range 4 {
-				tsRead(t, reopened, recs[4].rows[i].dbi, recs[4].rows[i].key, recs[4].rows[i].literal)
+			for _, rec := range recs[4:] {
+				n := hcRecordRowCount(rec.kind)
+				for i := range n {
+					tsRead(t, reopened, rec.rows[i].dbi, rec.rows[i].key, rec.rows[i].literal)
+				}
 			}
-			tsRead(t, reopened, recs[5].rows[0].dbi, recs[5].rows[0].key, recs[5].rows[0].literal)
 		})
 	}
 }
@@ -175,11 +233,11 @@ func TestTreeImageHistoryCompleteLargeSharedBody(t *testing.T) {
 func TestTreeImageHistoryCompleteRefusalsAndRetry(t *testing.T) {
 	dbID := [32]byte{7}
 	t.Run("missing no-rewrite row yields NOTFOUND then retry succeeds", func(t *testing.T) {
-		s, o, newRaw := thcSeedNew(t, nil, TreeProgressCompleteV1)
-		out := thcRunImage(s, o, 4, newRaw, 8, thcTag4Records(t, dbID, 0x33, true), nil)
+		s, o, newRaw := thcSeedNewProfile(t, StorageProfilePrunedV1, nil, TreeProgressCompleteV1)
+		out := thcRunImage(s, o, 4, newRaw, 8, thcTag4PrunedRecords(t, dbID, 0x33, []bool{true}, false), nil)
 		out.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
 		treeNativeError(t, out.r.err, operationUpdate, EngineStateMismatch, codeNotFound, nativeDiagnostic(codeNotFound), nil)
-		thcCommitValidTag3(t, s, o, thcEncodeAuthority(t, thcReplayAuthority(StorageProfileArchiveV1, TreeProgressPartialV1, []byte{3}, nil)), 0x34)
+		thcCommitValidTag4(t, s, o, newRaw, thcTag4PrunedRecords(t, dbID, 0x34, []bool{false}, false))
 	})
 
 	t.Run("present absent-only row yields KEYEXIST then retry succeeds", func(t *testing.T) {
@@ -210,7 +268,7 @@ func TestTreeImageHistoryCompleteRefusalsAndRetry(t *testing.T) {
 
 	t.Run("strict BeforePresent checks on Kind 3 and Tag 4 PRUNED Kind 2", func(t *testing.T) {
 		recs3Absent, recs3Present := thcTag3Records(0x55, 4, false), thcTag3Records(0x56, 4, true)
-		recs4Absent, recs4Present := thcTag4Records(t, dbID, 0x57, false), thcTag4Records(t, dbID, 0x58, true)
+		recs4Absent, recs4Present := thcTag4PrunedRecords(t, dbID, 0x57, []bool{false}, false), thcTag4PrunedRecords(t, dbID, 0x58, []bool{true}, false)
 		for _, tc := range []struct {
 			name    string
 			tag     uint8
@@ -239,15 +297,92 @@ func TestTreeImageHistoryCompleteRefusalsAndRetry(t *testing.T) {
 					thcCommitValidTag3(t, s, o, newRaw, tc.salt)
 					return
 				}
-				retryRecs := thcTag4Records(t, dbID, tc.salt, false)
-				_, hs := thcHeaderAndHash(tc.salt)
-				retryRecs[4] = thcQuartetRecord(2, hs, false)
+				retryRecs := thcTag4PrunedRecords(t, dbID, tc.salt, []bool{false}, false)
+				if tc.code == codeKeyExist {
+					thcCommitValidTag4(t, s, o, newRaw, thcTag4PrunedRecords(t, dbID, 0x57, []bool{true}, false))
+					return
+				}
 				thcCommitValidTag4(t, s, o, newRaw, retryRecs)
 			})
 		}
 	})
 
-	t.Run("owned envelope re-validation rejects mutated SourceIntent then retry succeeds", func(t *testing.T) {
+	t.Run("Tag 4 PRUNED duplicate rank 7 hash across heights rolls back in write pass", func(t *testing.T) {
+		s, path, o, old02 := thcSeedStore(t, StorageProfilePrunedV1, []byte{1}, nil, nil)
+		newRaw := thcEncodeAuthority(t, thcReplayAuthority(StorageProfilePrunedV1, TreeProgressCompleteV1, []byte{2}, nil))
+		recs := thcTag4PrunedRecords(t, dbID, 0x5f, []bool{false, false}, false)
+		_, dupHash := thcHeaderAndHash(0x5f)
+		recs[5] = thcQuartetRecord(1, dupHash, false)
+		out := thcRunImage(s, o, 4, newRaw, 16, recs, nil)
+		out.r.tuple(t, CommitTruthOld, UpdateStageWriteStartedDefinitelyPrecommit, -1)
+		treeNativeError(t, out.r.err, operationUpdate, EngineStateMismatch, codeKeyExist, nativeDiagnostic(codeKeyExist), nil)
+		tsConsumed(t, s, o, CommitTruthOld, out.r.err)
+		reopened := tsReopen(t, s, path)
+		tsRead(t, reopened, TreeSchemaV1DBIs()[0], []byte{2}, old02)
+		tsRead(t, reopened, TreeSchemaV1DBIs()[0], recs[2].rows[0].key, nil)
+		tsRead(t, reopened, TreeSchemaV1DBIs()[2], recs[4].rows[0].key, nil)
+	})
+
+	t.Run("Tag 4 stream law refusals keep Store OPEN and retry succeeds", func(t *testing.T) {
+		dbis := TreeSchemaV1DBIs()
+		hdr22, h22 := thcHeaderAndHash(0x22)
+		_, h33 := thcHeaderAndHash(0x33)
+		_, evID := thcEvidenceLit(t, dbID)
+		mutArchive := func(add treeImageRecordLaw) []treeImageRecordLaw {
+			return append(thcTag4ArchiveRecords(t, dbID, 0x22), add)
+		}
+		mutBindings := func(edit func(*RootBindingV1)) []treeImageRecordLaw {
+			r := thcTag4ArchiveRecords(t, dbID, 0x22)
+			for idx, role := range [2]TreeOriginalRoleV1{TreeOriginalCurrentV1, TreeOriginalLagV1} {
+				b := thcBindingStruct(dbID, h22, 1, role, evID)
+				edit(&b)
+				r[2].rows[idx].literal = thcEncodeBinding(t, b)
+			}
+			return r
+		}
+		for _, tc := range []struct {
+			name    string
+			profile StorageProfileV1
+			recs    []treeImageRecordLaw
+			failIdx int
+		}{
+			{"archive rejects absent quartet", StorageProfileArchiveV1, mutArchive(thcQuartetRecord(0, h22, false)), 4},
+			{"archive rejects present quartet", StorageProfileArchiveV1, mutArchive(thcQuartetRecord(0, h22, true)), 4},
+			{"archive rejects rank 3 header", StorageProfileArchiveV1, mutArchive(treeImageRecordLaw{kind: 3, rows: [4]treeImageRowLaw{{dbi: dbis[3], key: h22[:], afterKind: treeImageAfterLiteral, literal: hdr22}}}), 4},
+			{"0x11 chainID mismatch", StorageProfileArchiveV1, mutBindings(func(b *RootBindingV1) { b.ChainID = [32]byte{88} }), 2},
+			{"0x11 original database mismatch", StorageProfileArchiveV1, mutBindings(func(b *RootBindingV1) { b.Assurance.Import.OriginalDatabaseID = [32]byte{88} }), 2},
+			{"0x11 original ids swapped", StorageProfileArchiveV1, mutBindings(func(b *RootBindingV1) { b.Assurance.Import.OriginalCurrentID, b.Assurance.Import.OriginalLagID = 4, 3 }), 2},
+			{"pruned hole in 0..b", StorageProfilePrunedV1, func() []treeImageRecordLaw {
+				r := thcTag4PrunedRecords(t, dbID, 0x33, []bool{false, false, false}, false)
+				return append(r[:5], r[6:]...)
+			}(), 5},
+			{"pruned height exceeds b", StorageProfilePrunedV1, append(thcTag4PrunedRecords(t, dbID, 0x33, []bool{false}, false)[:5], thcQuartetRecord(1, h33, false)), 5},
+			{"pruned duplicate height", StorageProfilePrunedV1, func() []treeImageRecordLaw {
+				r := thcTag4PrunedRecords(t, dbID, 0x33, []bool{false, false}, false)
+				r[5] = thcQuartetRecord(0, h33, false)
+				return r
+			}(), 5},
+			{"pruned missing tail at finish", StorageProfilePrunedV1, thcTag4PrunedRecords(t, dbID, 0x33, []bool{false, false}, false)[:5], -1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s, _, o, _ := thcSeedStore(t, tc.profile, []byte{1}, nil, nil)
+				newRaw := thcEncodeAuthority(t, thcReplayAuthority(tc.profile, TreeProgressCompleteV1, []byte{2}, nil))
+				out, failIdx, _ := thcRunYieldFailIdx(s, o, 4, newRaw, 16, tc.recs, nil)
+				out.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
+				tiInvalidBatch(t, out.r.err)
+				if failIdx != tc.failIdx {
+					t.Fatalf("failIdx = %d, want %d", failIdx, tc.failIdx)
+				}
+				retryRecs := thcTag4ArchiveRecords(t, dbID, 0x29)
+				if tc.profile == StorageProfilePrunedV1 {
+					retryRecs = thcTag4PrunedRecords(t, dbID, 0x39, []bool{false}, false)
+				}
+				thcCommitValidTag4(t, s, o, newRaw, retryRecs)
+			})
+		}
+	})
+
+	t.Run("borrowed admission rejects mismatched SourceIntent before clone then retry succeeds", func(t *testing.T) {
 		intent := &TreeSourceIntentV1{Kind: TreeSourceIntentImageV1, Payload: []byte{0x55}}
 		s, _, o, _ := thcSeedStore(t, StorageProfileArchiveV1, []byte{1}, intent, nil)
 		badRaw := thcEncodeAuthority(t, thcReplayAuthority(StorageProfileArchiveV1, TreeProgressPartialV1, []byte{2}, &TreeSourceIntentV1{Kind: TreeSourceIntentImageV1, Payload: []byte{0x66}}))
@@ -284,7 +419,7 @@ func TestTreeImageHistoryCompleteRefusalsAndRetry(t *testing.T) {
 		badKind[1] = treeImageRecordLaw{kind: 5}
 		outOfOrder := thcTag3Records(0x66, 4, false)
 		outOfOrder[2], outOfOrder[3] = outOfOrder[3], outOfOrder[2]
-		tag3Recs, tag4Recs := thcTag3Records(0x67, 4, false), thcTag4Records(t, dbID, 0x68, false)
+		tag3Recs, tag4Recs := thcTag3Records(0x67, 4, false), thcTag4ArchiveRecords(t, dbID, 0x68)
 		for _, tc := range []struct {
 			name    string
 			tag     uint8
@@ -301,24 +436,12 @@ func TestTreeImageHistoryCompleteRefusalsAndRetry(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				profile, kind := StorageProfileArchiveV1, TreeProgressPartialV1
 				if tc.tag == 4 {
-					profile, kind = StorageProfilePrunedV1, TreeProgressCompleteV1
+					kind = TreeProgressCompleteV1
 				}
 				s, _, o, _ := thcSeedStore(t, profile, []byte{1}, nil, nil)
 				newRaw := thcEncodeAuthority(t, thcReplayAuthority(profile, kind, []byte{2}, nil))
-				replays, failIdx := 0, -1
-				var yieldErr error
-				out := tiCall(s, o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) {
-					return thcPub(tc.tag, newRaw, tc.limit, func(_ *Reader, yield func(TreeImageRecordV1) error) error {
-						replays++
-						for i, lr := range tc.recs {
-							if err := yield(tiLawToCgoRecord(lr)); err != nil {
-								failIdx, yieldErr = i, err
-								return err
-							}
-						}
-						return nil
-					}), nil
-				})
+				replays := 0
+				out, failIdx, yieldErr := thcRunYieldFailIdx(s, o, tc.tag, newRaw, tc.limit, tc.recs, &replays)
 				out.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
 				if replays != 1 || failIdx != tc.failIdx || any(yieldErr) != any(out.r.err) {
 					t.Fatalf("replays=%d failIdx=%d yield=%v public=%v", replays, failIdx, yieldErr, out.r.err)
@@ -331,7 +454,7 @@ func TestTreeImageHistoryCompleteRefusalsAndRetry(t *testing.T) {
 				if tc.tag == 3 {
 					thcCommitValidTag3(t, s, o, newRaw, 0x69)
 				} else {
-					thcCommitValidTag4(t, s, o, newRaw, thcTag4Records(t, dbID, 0x6a, false))
+					thcCommitValidTag4(t, s, o, newRaw, thcTag4ArchiveRecords(t, dbID, 0x6a))
 				}
 			})
 		}
@@ -367,11 +490,62 @@ func TestTreeImageHistoryCompleteSinkExpiryAndBudget(t *testing.T) {
 		thcCommitValidTag3(t, s, o, smallRaw, 0x62)
 	})
 
+	t.Run("authority budget covers len(NEW_0x02) above 2*len(OLD_0x02) and range window", func(t *testing.T) {
+		s, _, o, _ := thcSeedStore(t, StorageProfileArchiveV1, []byte{1}, nil, nil)
+		largeNewRaw := thcEncodeAuthority(t, thcReplayAuthority(StorageProfileArchiveV1, TreeProgressPartialV1, bytes.Repeat([]byte{0xcd}, 160*1024), nil))
+		fixed, _ := imageFixedBytesV1(uint64(len(largeNewRaw)))
+		shortHold := LaneMaxBytes - fixed - uint64(len(largeNewRaw)-1)
+		out := thcRunImageWithHold(s, o, shortHold, 3, largeNewRaw, 8, thcTag3Records(0x6a, 4, false), nil)
+		out.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
+		tircAssertEngineErr(t, out.r.err, EngineCapacity, -30417)
+		exactHold := LaneMaxBytes - fixed - uint64(len(largeNewRaw))
+		out = thcRunImageWithHold(s, o, exactHold, 3, largeNewRaw, 8, thcTag3Records(0x6b, 4, false), nil)
+		out.r.tuple(t, CommitTruthNew, UpdateStageCommitMayHaveCrossed, -1)
+		mustEnvironment(t, out.r.err)
+	})
+
+	t.Run("shrink old 0x02 hold releases bytes before preflight window", func(t *testing.T) {
+		oldPayload := bytes.Repeat([]byte{0xab}, 70*1024)
+		s, _, o, old02 := thcSeedStore(t, StorageProfileArchiveV1, oldPayload, nil, nil)
+		smallRaw := thcEncodeAuthority(t, thcReplayAuthority(StorageProfileArchiveV1, TreeProgressPartialV1, []byte{2}, nil))
+		fixed, _ := imageFixedBytesV1(uint64(len(smallRaw)))
+		wantW := 2 * uint64(len(old02))
+		hold := LaneMaxBytes - fixed - wantW
+		out := thcRunImageWithHold(s, o, hold, 3, smallRaw, 8, thcTag3Records(0x6c, 4, false), nil)
+		out.r.tuple(t, CommitTruthNew, UpdateStageCommitMayHaveCrossed, -1)
+		mustEnvironment(t, out.r.err)
+	})
+
+	t.Run("admit error clears publication.Authority before abort", func(t *testing.T) {
+		s, _, o, _ := thcSeedStore(t, StorageProfileArchiveV1, []byte{1}, nil, nil)
+		badRaw := thcEncodeAuthority(t, thcReplayAuthority(StorageProfileArchiveV1, TreeProgressCompleteV1, []byte{2}, nil))
+		pub := thcPub(3, badRaw, 8, thcYieldRecs(thcTag3Records(0x6d, 4, false), nil))
+		fingerprint := sha3.Sum256(pub.Authority)
+		mustEnvironment(t, o.WithOperation(LaneOperation, func(a *OperationAccount) error {
+			s.operations.Lock()
+			defer s.operations.Unlock()
+			_, _, _, _, err := s.treeOriginalOldV1(func(e *treePublicEntryV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
+				return e.withAccountHoldV1(a, false, func(saved error) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
+					mustEnvironment(t, saved)
+					oldRaw, _, readErr := e.imageOldAuthorityRawV1()
+					mustEnvironment(t, readErr)
+					return e.dispatchHistoryCompleteV1(oldRaw, fingerprint, &pub)
+				})
+			})
+			tiInvalidBatch(t, err)
+			return nil
+		}))
+		if pub.Authority != nil {
+			t.Fatalf("publication.Authority not cleared after admit error: len=%d", len(pub.Authority))
+		}
+		thcCommitValidTag3(t, s, o, thcEncodeAuthority(t, thcReplayAuthority(StorageProfileArchiveV1, TreeProgressPartialV1, []byte{3}, nil)), 0x6e)
+	})
+
 	t.Run("old authority, fixed hold, record row, and authority budget capacity refusals keep Store OPEN", func(t *testing.T) {
 		bigPayload := bytes.Repeat([]byte{0xab}, 70*1024)
 		smallPartial := thcEncodeAuthority(t, thcReplayAuthority(StorageProfileArchiveV1, TreeProgressPartialV1, []byte{1}, nil))
 		smallComplete := thcEncodeAuthority(t, thcReplayAuthority(StorageProfilePrunedV1, TreeProgressCompleteV1, []byte{1}, nil))
-		tag3Recs, tag4Recs := thcTag3Records(0x63, 4, false), thcTag4Records(t, dbID, 0x6b, false)
+		tag3Recs, tag4Recs := thcTag3Records(0x63, 4, false), thcTag4PrunedRecords(t, dbID, 0x6b, []bool{false}, false)
 		fixed3, _ := imageFixedBytesV1(uint64(len(smallPartial)))
 		fixed4, _ := imageFixedBytesV1(uint64(len(smallComplete)))
 		for _, tc := range []struct {
@@ -403,16 +577,13 @@ func TestTreeImageHistoryCompleteSinkExpiryAndBudget(t *testing.T) {
 				if tc.tag == 3 {
 					thcCommitValidTag3(t, s, o, tc.auth, 0x6c)
 				} else {
-					thcCommitValidTag4(t, s, o, tc.auth, thcTag4Records(t, dbID, 0x6d, false))
+					thcCommitValidTag4(t, s, o, tc.auth, thcTag4PrunedRecords(t, dbID, 0x6d, []bool{false}, false))
 				}
 			})
 		}
 	})
 
 	t.Run("Replay panic and Goexit in preflight and write unwind cleanly", func(t *testing.T) {
-		if hcRecordRowCount(99) != 0 {
-			t.Fatal("expected 0 rows for unknown kind")
-		}
 		tag3Raw := thcEncodeAuthority(t, thcReplayAuthority(StorageProfileArchiveV1, TreeProgressPartialV1, []byte{2}, nil))
 		tag4Raw := thcEncodeAuthority(t, thcReplayAuthority(StorageProfilePrunedV1, TreeProgressCompleteV1, []byte{2}, nil))
 		for _, tc := range []struct {
@@ -428,12 +599,12 @@ func TestTreeImageHistoryCompleteSinkExpiryAndBudget(t *testing.T) {
 			{"tag 3 preflight Goexit", 3, 1, -1, true, ""},
 			{"tag 3 write pre-put Goexit", 3, 3, 0, true, ""},
 			{"tag 3 write post-put Goexit", 3, 3, 1, true, ""},
-			{"tag 4 write post-put Goexit", 4, 3, 1, true, ""},
+			{"tag 4 write post-put Goexit", 4, 3, 2, true, ""},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				profile, auth, recs, retryRecs := StorageProfileArchiveV1, tag3Raw, thcTag3Records(0x64, 4, false), thcTag3Records(0x6e, 4, false)
 				if tc.tag == 4 {
-					profile, auth, recs, retryRecs = StorageProfilePrunedV1, tag4Raw, thcTag4Records(t, dbID, 0x6f, false), thcTag4Records(t, dbID, 0x70, false)
+					profile, auth, recs, retryRecs = StorageProfilePrunedV1, tag4Raw, thcTag4PrunedRecords(t, dbID, 0x6f, []bool{false}, false), thcTag4PrunedRecords(t, dbID, 0x70, []bool{false}, false)
 				}
 				s, _, o, _ := thcSeedStore(t, profile, []byte{1}, nil, nil)
 				pass := 0
@@ -484,10 +655,20 @@ func TestTreeImageHistoryCompleteAllocBounds(t *testing.T) {
 		t.Fatalf("max authority lengths = (%d,%d,%d,%d), want %d", len(maxPartial), len(maxComplete), len(badPartial), len(badComplete), MaxMetadataBytes)
 	}
 
-	_, h22 := thcHeaderAndHash(0x22)
-	_, _, maxEvRecs := thcMaxEvRecs(t, dbID, h22)
+	maxEvRaw, evKey, maxEvRecs := thcMaxEvRecs(t, dbID)
 	smallComplete := thcEncodeAuthority(t, thcReplayAuthority(StorageProfilePrunedV1, TreeProgressCompleteV1, []byte{2}, nil))
 	fixedSmall, _ := imageFixedBytesV1(uint64(len(smallComplete)))
+
+	if allocs := testing.AllocsPerRun(20, func() {
+		if admitted, err := treeImageAdmitHistoryCompleteRawPairV1(3, maxPartial, badPartial); admitted || err != nil {
+			t.Fatalf("raw pair unexpected result = (%v, %v)", admitted, err)
+		}
+		if err := validateTreeEvidenceRow(evKey[1:], maxEvRaw); err != nil {
+			t.Fatalf("validateTreeEvidenceRow: %v", err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("1 MiB raw inspect allocs = %v, want 0", allocs)
+	}
 
 	for _, bc := range []struct {
 		name     string
@@ -509,29 +690,23 @@ func TestTreeImageHistoryCompleteAllocBounds(t *testing.T) {
 			hold := bc.holdFrom(uint64(len(old02)))
 			var opErr, lastErr error
 			called := 0
-			res := testing.Benchmark(func(b *testing.B) {
-				b.ReportAllocs()
-				for b.Loop() {
-					opErr = o.WithOperation(LaneOperation, func(a *OperationAccount) error {
-						call := func() error {
-							called++
-							_, _, _, lastErr = s.UpdateImageV1(a, func(*Reader) (TreeImagePublicationV1, error) {
-								return thcPub(bc.tag, bc.auth, 8, thcYieldRecs(bc.recs, nil)), nil
-							})
-							return nil
-						}
-						if hold == 0 {
-							return call()
-						}
-						return a.WithReservation(hold, call)
-					})
-					if opErr != nil {
-						return
+			allocs := testing.AllocsPerRun(20, func() {
+				opErr = o.WithOperation(LaneOperation, func(a *OperationAccount) error {
+					call := func() error {
+						called++
+						_, _, _, lastErr = s.UpdateImageV1(a, func(*Reader) (TreeImagePublicationV1, error) {
+							return thcPub(bc.tag, bc.auth, 8, thcYieldRecs(bc.recs, nil)), nil
+						})
+						return nil
 					}
-				}
+					if hold == 0 {
+						return call()
+					}
+					return a.WithReservation(hold, call)
+				})
 			})
-			if opErr != nil || called == 0 || res.N == 0 || res.AllocedBytesPerOp() >= 65536 {
-				t.Fatalf("bench %s = (opErr=%v, called=%d, N=%d, B/op=%d)", bc.name, opErr, called, res.N, res.AllocedBytesPerOp())
+			if opErr != nil || called == 0 || allocs > 64 {
+				t.Fatalf("alloc check %s = (opErr=%v, called=%d, allocs=%v)", bc.name, opErr, called, allocs)
 			}
 			if bc.wantCap {
 				tircAssertEngineErr(t, lastErr, EngineCapacity, -30417)

@@ -14,39 +14,39 @@ var (
 
 // hcRecordRowCount returns the number of active Mutation slots in a record for its Kind.
 func hcRecordRowCount(kind uint8) int {
-	return hcRowCounts[min(int(kind), len(hcRowCounts)-1)]
+	return hcRowCounts[kind]
 }
 
 // admitHistoryCompleteV1 inspects borrowed OLD and NEW Authority bytes without copying and grows fixed hold bytes.
-func (e *treePublicEntryV1) admitHistoryCompleteV1(oldRaw []byte, publication *TreeImagePublicationV1) (uint64, uint64, StorageProfileV1, error, bool) {
+func (e *treePublicEntryV1) admitHistoryCompleteV1(oldRaw []byte, publication *TreeImagePublicationV1) (treeImageHCTargetV1, error, bool) {
 	admitted, oldErr := treeImageAdmitHistoryCompleteRawPairV1(publication.Tag, oldRaw, publication.Authority)
 	if oldErr != nil {
-		return 0, 0, 0, treeIntegrity(operationUpdate, oldErr), true
+		return treeImageHCTargetV1{}, treeIntegrity(operationUpdate, oldErr), true
 	}
-	targetCur, targetLag, profile, ok := treeImageHCReplayTargetV1(oldRaw)
+	target, ok := treeImageHCReplayTargetV1(oldRaw)
 	if anyTrue(!admitted, !ok) {
-		return 0, 0, 0, updateInvalidBatch(), false
+		return treeImageHCTargetV1{}, updateInvalidBatch(), false
 	}
 	fixedBytes, err := imageFixedBytesV1(uint64(len(publication.Authority)))
 	if err == nil {
 		err = e.hold.grow(fixedBytes)
 	}
-	return targetCur, targetLag, profile, mapImageCapacityErrV1(err), false
+	return target, mapImageCapacityErrV1(err), false
 }
 
 // dispatchHistoryCompleteV1 admits Tag 3/4 against borrowed OLD 0x02, then clones, re-validates, runs preflight, and commits.
 func (e *treePublicEntryV1) dispatchHistoryCompleteV1(oldRaw []byte, inspectedHash [32]byte, publication *TreeImagePublicationV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
-	targetCur, targetLag, profile, err, infra := e.admitHistoryCompleteV1(oldRaw, publication)
+	target, err, infra := e.admitHistoryCompleteV1(oldRaw, publication)
 	if err != nil {
 		publication.Authority = nil
 		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, e.store.abortReadLocked(e.old, err, infra)
 	}
-	return e.finishHistoryCompleteV1(oldRaw, inspectedHash, targetCur, targetLag, profile, publication)
+	return e.finishHistoryCompleteV1(oldRaw, inspectedHash, target, publication)
 }
 
 // finishHistoryCompleteV1 clones Authority after fixed hold growth, re-validates SHA3-256 and envelope rules in place,
 // releases borrowed 0x02 bytes, runs preflight, and commits.
-func (e *treePublicEntryV1) finishHistoryCompleteV1(oldRaw []byte, inspectedHash [32]byte, targetCur, targetLag uint64, profile StorageProfileV1, publication *TreeImagePublicationV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
+func (e *treePublicEntryV1) finishHistoryCompleteV1(oldRaw []byte, inspectedHash [32]byte, target treeImageHCTargetV1, publication *TreeImagePublicationV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
 	s := e.store
 	authorityBytes := bytes.Clone(publication.Authority)
 	publication.Authority = nil
@@ -56,16 +56,14 @@ func (e *treePublicEntryV1) finishHistoryCompleteV1(oldRaw []byte, inspectedHash
 	}
 	oldLen := uint64(len(oldRaw))
 	_ = e.hold.shrink(oldLen)
-	w, maxKey, unwind, err := e.runHCPreflightV1(targetCur, targetLag, profile, oldLen, publication, authorityBytes)
+	w, maxKey, unwind, err := e.runHCPreflightV1(target, oldLen, publication, authorityBytes)
 	if anyTrue(err != nil, unwind.kind != 0) {
 		return CommitTruthOld, UpdateStagePrewrite, -1, unwind, err
 	}
 	return e.commitImageStateV1(&treeImageStateV1{
 		store:          s,
 		hc:             true,
-		targetCur:      targetCur,
-		targetLag:      targetLag,
-		profile:        profile,
+		hcTarget:       target,
 		maxKey:         maxKey,
 		publication:    publication,
 		authorityBytes: authorityBytes,
@@ -74,10 +72,10 @@ func (e *treePublicEntryV1) finishHistoryCompleteV1(oldRaw []byte, inspectedHash
 }
 
 // runHCPreflightV1 validates records against ORIGINAL OLD and funds the high-water read window before section begin.
-func (e *treePublicEntryV1) runHCPreflightV1(targetCur, targetLag uint64, profile StorageProfileV1, oldLen uint64, publication *TreeImagePublicationV1, authorityBytes []byte) (uint64, uint64, treeUnwindV1, error) {
+func (e *treePublicEntryV1) runHCPreflightV1(target treeImageHCTargetV1, oldLen uint64, publication *TreeImagePublicationV1, authorityBytes []byte) (uint64, uint64, treeUnwindV1, error) {
 	s := e.store
 	reader, budget := s.newUpdateReaderV1(e.old), &treePairReadBudgetV1{ledger: treeAccountLedgerV1{e.hold}}
-	stream := newTreeImageHCStreamLaw(publication.Tag, s.databaseID, targetCur, targetLag, profile, publication.RecordLimit)
+	stream := newTreeImageHCStreamLaw(publication.Tag, s.databaseID, target, publication.RecordLimit)
 	onAdmit := func(rec TreeImageRecordV1) (bool, error) {
 		if rec.Kind == 4 {
 			length, err := imageOldLenV1(e.old, s.dbis, rec.Consulted.Key)
@@ -106,7 +104,12 @@ func (e *treePublicEntryV1) runHCPreflightV1(targetCur, targetLag uint64, profil
 	return budget.extra, reader.maxKey, treeUnwindV1{}, nil
 }
 
-// runHCPassV1 executes one verify (phase 0/2) or write (phase 1) stream pass and its meta 0x02 / reverse-owner tail.
+// isPrunedTag4V1 reports whether the active state is a Tag 4 PRUNED publication.
+func (st *treeImageStateV1) isPrunedTag4V1() bool {
+	return st.publication.Tag == 4 && st.hcTarget.profile == StorageProfilePrunedV1
+}
+
+// runHCPassV1 executes one verify (phase 0/2) or write (phase 1) stream pass and its meta 0x02 / PRUNED completeness tail.
 func (st *treeImageStateV1) runHCPassV1(e *treePublicEntryV1, phase uint8) bool {
 	t, diag := st.section, hcPassDiags[phase]
 	onAdmit := func(rec TreeImageRecordV1) (bool, error) {
@@ -132,24 +135,12 @@ func (st *treeImageStateV1) runHCPassV1(e *treePublicEntryV1, phase uint8) bool 
 		}
 		return false, nil
 	}
-	stream := newTreeImageHCStreamLaw(st.publication.Tag, st.store.databaseID, st.targetCur, st.targetLag, st.profile, st.publication.RecordLimit)
+	stream := newTreeImageHCStreamLaw(st.publication.Tag, st.store.databaseID, st.hcTarget, st.publication.RecordLimit)
 	unwind, err, _ := runImageStreamPassV1(&stream, st.publication, st.store.newUpdateReaderV1(e.old), onAdmit, func(p error, _ bool) {
 		st.recorded = p
 	})
 	if all(unwind.kind == 0, err == nil) {
-		meta := TreeSchemaV1DBIs()[0]
-		if phase == 1 {
-			err = t.writeImageTargetV1(meta, []byte{2}, st.authorityBytes, true, true)
-		} else {
-			if phase == 2 {
-				err = t.matchLiteralV1(meta, []byte{2}, st.authorityBytes, diag)
-			} else {
-				err = t.oldMatchV1(meta, []byte{2}, diag)
-			}
-			if err == nil {
-				err = t.checkReverseOwnerV1(st.targetCur, st.targetLag, st.maxKey, diag)
-			}
-		}
+		err = st.runHCPassTailV1(phase, &stream, diag)
 	}
 	if anyTrue(unwind.kind != 0, err != nil) {
 		st.unwind, st.outcome, st.done = unwind, t.abortV1(err), true
@@ -158,8 +149,30 @@ func (st *treeImageStateV1) runHCPassV1(e *treePublicEntryV1, phase uint8) bool 
 	return true
 }
 
+// runHCPassTailV1 verifies or writes meta key 0x02 and checks Tag 4 PRUNED 4-prefix completeness.
+func (st *treeImageStateV1) runHCPassTailV1(phase uint8, stream *treeImageHCStreamLaw, diag string) error {
+	t, meta := st.section, TreeSchemaV1DBIs()[0]
+	if phase == 1 {
+		return t.writeImageTargetV1(meta, []byte{2}, st.authorityBytes, true, true)
+	}
+	var err error
+	if phase == 2 {
+		err = t.matchLiteralV1(meta, []byte{2}, st.authorityBytes, diag)
+	} else {
+		err = t.oldMatchV1(meta, []byte{2}, diag)
+	}
+	if err != nil || !st.isPrunedTag4V1() {
+		return err
+	}
+	want, checkOld := stream.quartetCount, phase == 0
+	if checkOld {
+		want = stream.oldQuartetCount
+	}
+	return t.checkPrunedReverseCountsV1(st.hcTarget.cur, st.hcTarget.lag, st.maxKey, want, checkOld, diag)
+}
+
 // runHCTruthPassV1 evaluates BOTH OLD and NEW predicates completely over one crossing read snapshot,
-// folding no-rewrite equality and bidirectional reverse-owner checks into both predicates.
+// folding no-rewrite equality and Tag 4 PRUNED 4-prefix completeness checks into both predicates.
 func (st *treeImageStateV1) runHCTruthPassV1(e *treePublicEntryV1, ops treeImageReadOpsV1) (CommitTruth, treeUnwindV1, error) {
 	oldOK, newOK := true, true
 	onAdmit := func(rec TreeImageRecordV1) (bool, error) {
@@ -176,7 +189,7 @@ func (st *treeImageStateV1) runHCTruthPassV1(e *treePublicEntryV1, ops treeImage
 		}
 		return false, nil
 	}
-	stream := newTreeImageHCStreamLaw(st.publication.Tag, st.store.databaseID, st.targetCur, st.targetLag, st.profile, st.publication.RecordLimit)
+	stream := newTreeImageHCStreamLaw(st.publication.Tag, st.store.databaseID, st.hcTarget, st.publication.RecordLimit)
 	unwind, primary, _ := runImageStreamPassV1(&stream, st.publication, st.store.newUpdateReaderV1(e.old), onAdmit, func(p error, _ bool) {
 		st.commitBox.recorded = p
 	})
@@ -192,11 +205,24 @@ func (st *treeImageStateV1) runHCTruthPassV1(e *treePublicEntryV1, ops treeImage
 	if err != nil {
 		return CommitTruthUnknown, treeUnwindV1{}, err
 	}
-	revOK, err := ops.reverseOwnerOK(st.targetCur, st.targetLag, st.maxKey)
+	revOldOK, revNewOK, err := st.checkPrunedTruthCountsV1(&stream, ops)
 	if err != nil {
 		return CommitTruthUnknown, treeUnwindV1{}, err
 	}
-	return selectImageTruthV1(all(oldOK, eqOld, revOK), all(newOK, eqNew, revOK)), treeUnwindV1{}, nil
+	return selectImageTruthV1(all(oldOK, eqOld, revOldOK), all(newOK, eqNew, revNewOK)), treeUnwindV1{}, nil
+}
+
+// checkPrunedTruthCountsV1 checks Tag 4 PRUNED 4-prefix counts against OLD and NEW quartet counts.
+func (st *treeImageStateV1) checkPrunedTruthCountsV1(stream *treeImageHCStreamLaw, ops treeImageReadOpsV1) (bool, bool, error) {
+	if !st.isPrunedTag4V1() {
+		return true, true, nil
+	}
+	counts, err := ops.reversePrefixCounts(st.hcTarget.cur, st.hcTarget.lag, st.maxKey)
+	if err != nil {
+		return false, false, err
+	}
+	oldQ, newQ := stream.oldQuartetCount, stream.quartetCount
+	return counts == [4]uint64{oldQ, oldQ, oldQ, oldQ}, counts == [4]uint64{newQ, newQ, newQ, newQ}, nil
 }
 
 // evalHCRowP5V1 folds literal equality into both predicates for BeforePresent rows.

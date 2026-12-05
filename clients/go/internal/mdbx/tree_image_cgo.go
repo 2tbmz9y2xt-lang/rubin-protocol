@@ -36,10 +36,10 @@ type TreeImagePublicationV1 struct {
 }
 
 // TreeImageRecordV1 is the closed 4-kind record union passed to the yield callback of TreeImagePublicationV1.Replay:
-// Kind 1 carries a role or meta Mutation pair in Rows[0..1] (Tag 1/2 pairs; Tag 4 0x10 counters and 0x11 bindings) with Rows[2..3] and Consulted Go-zero;
-// Kind 2 carries a rank 2 and rank 7 quartet in Rows[0..3] with Consulted Go-zero (Tags 3 and 4);
-// Kind 3 carries one shared row in Rows[0] with Rows[1..3] and Consulted Go-zero (Tag 3 headers and bodies; Tag 4 0x12 evidence and headers);
-// Kind 4 carries Consulted with Rows[0..3] Go-zero (Tags 1, 3, and 4).
+// Kind 1 carries a role or meta Mutation pair in Rows[0..1] (Tag 1 and Tag 2 pairs; Tag 4 0x10 counters and 0x11 bindings) with Rows[2..3] and Consulted Go-zero;
+// Kind 2 carries a rank 2 and rank 7 quartet in Rows[0..3] with Consulted Go-zero (Tag 3 and Tag 4 StorageProfilePrunedV1; rejected on Tag 4 StorageProfileArchiveV1);
+// Kind 3 carries one shared row in Rows[0] with Rows[1..3] and Consulted Go-zero (Tag 3 rank 3 headers and rank 4 bodies; Tag 4 StorageProfilePrunedV1 0x12 evidence and rank 3 headers; Tag 4 StorageProfileArchiveV1 admits only 0x12 evidence);
+// Kind 4 carries Consulted with Rows[0..3] Go-zero (Tag 1 first-install, Tag 3, and Tag 4; rejected on Tag 1 retry and Tag 2).
 type TreeImageRecordV1 struct {
 	Kind      uint8
 	Rows      [4]Mutation
@@ -50,13 +50,15 @@ type TreeImageRecordV1 struct {
 // Tag 1 installs on an empty tree store or retries from a recovery-required source intent; Tag 2 extends partial IMAGE replay; Tag 3 runs HISTORY; Tag 4 runs COMPLETE.
 // Argument InvalidInput precedes Concurrency. Store state then yields LocalInvariant, a retained terminal, or InvalidInput on a closed Store.
 // Format StateMismatch precedes snapshot begin and planner errors. After a clean planner, descriptor InvalidInput precedes saved account refusal.
-// OLD 0x02 native result and length checks precede funding. Funding 0x02, fixed hold, record budgets, or RecordLimit can return EngineCapacity (-30417) before decoding can return Integrity.
-// Decoding precedes mode admission and Replay. With absent OLD 0x02, Tags 2, 3, and 4 return InvalidInput/update/EINVAL.
+// OLD 0x02 native result and length checks precede funding OLD 0x02, which can return EngineCapacity (-30417) before OLD 0x02 decoding returns EngineIntegrity (-30796).
+// On absent OLD 0x02, Tag 1 first-install checks descriptor and authority (InvalidInput) before fixed hold and record/read funding (EngineCapacity); Tags 2, 3, and 4 return InvalidInput/update/EINVAL.
+// On present OLD 0x02 (Tags 1 retry, 2, 3, and 4), OLD 0x02 integrity decoding (EngineIntegrity) and envelope admission (InvalidInput) precede fixed hold growth, RecordLimit, and record/read funding (EngineCapacity -30417).
 // With present OLD 0x02, Tags 3 and 4 require REPLAY/RECOVERY_REQUIRED/IMAGE/PARTIAL and zero Replay.Cursor (Tag 3 requires StorageProfileArchiveV1/TreeProgressPartialV1; Tag 4 requires TreeProgressCompleteV1);
 // incompatible envelopes or post-clone fingerprint or envelope changes return InvalidInput/update/EINVAL.
-// In Tags 3 and 4, unexpected presence or content mismatch on BeforePresent rows returns EngineStateMismatch (-30799), and unexpected absence returns EngineStateMismatch (-30798).
+// In present-authority modes (Tags 1 retry, 2, 3, and 4), unexpected presence of a BeforePresent == false row returns EngineStateMismatch (-30799) and unexpected absence of a BeforePresent == true row returns EngineStateMismatch (-30798);
+// in Tags 3 and 4, content mismatch on a BeforePresent == true row also returns EngineStateMismatch (-30799).
 // Results default to OLD/Prewrite/-1. State refusal preserves retained truth. Clean commit returns NEW/CommitMayHaveCrossed/-1.
-// Definite commit refusal returns OLD/WriteStartedDefinitelyPrecommit/-1 without readback. Crossing readback prefers OLD when both images match, else UNKNOWN on mismatch or readback failure (retained on CommitError).
+// Definite commit refusal returns OLD/WriteStartedDefinitelyPrecommit/-1 without readback. Crossing readback prefers OLD when both images match, returns NEW when only NEW matches, else UNKNOWN on mismatch or readback failure (retained on CommitError).
 // A clean commit, or a planner or admission refusal with clean abort, leaves the Store open; snapshot, section, commit, and cleanup failures retain a terminal error even if close is busy.
 // Thread mismatch can poison the Store with a retained transaction. Original panic or Goexit resumes after callbacks expire, snapshots are cleaned up, and the hold is released.
 // Only a clean precommit unwind with no primary failure leaves the Store open.
@@ -171,9 +173,7 @@ func (e *treePublicEntryV1) runFirstInstallV1(publication *TreeImagePublicationV
 type treeImageStateV1 struct {
 	store          *Store
 	hc             bool
-	targetCur      uint64
-	targetLag      uint64
-	profile        StorageProfileV1
+	hcTarget       treeImageHCTargetV1
 	maxKey         uint64
 	publication    *TreeImagePublicationV1
 	authorityBytes []byte
@@ -208,19 +208,19 @@ func (e *treePublicEntryV1) commitImageStateV1(st *treeImageStateV1) (CommitTrut
 
 // cleanupV1 finalizes outcome, err, and poisoned flags on runTreeLockedV1 exit and clears retained references.
 func (st *treeImageStateV1) cleanupV1(out *transactionOutcome) {
-	if !st.done {
-		if st.committed {
-			st.outcome = st.commitBox.outcome
-		} else if st.section != nil {
-			st.outcome = st.section.abortV1(st.recorded)
-		}
+	if !st.done && st.committed {
+		st.outcome = st.commitBox.outcome
+	} else if !st.done && !st.committed && st.section != nil {
+		st.outcome = st.section.abortV1(st.recorded)
 	}
 	out.err = st.outcome.primary
-	out.poisoned = anyTrue(st.outcome.retainedWrite != nil, st.outcome.retainedRead != nil)
+	out.poisoned = st.outcome.retainedWrite != nil || st.outcome.retainedRead != nil
 	st.publication.Tag, st.publication.Authority, st.publication.RecordLimit, st.publication.Replay = 0, nil, 0, nil
-	st.publication, st.authorityBytes, st.section, st.recorded = nil, nil, nil, nil
+	st.publication = nil
+	st.hcTarget = treeImageHCTargetV1{}
+	st.authorityBytes = nil
+	st.section = nil
 	st.commitBox = treeImageCommitBoxV1{}
-	st.hc, st.targetCur, st.targetLag, st.profile, st.maxKey = false, 0, 0, 0, 0
 }
 
 // runV1 begins the write section, runs prewrite, write, and final verify passes, then commits.
