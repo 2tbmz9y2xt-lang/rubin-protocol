@@ -210,10 +210,11 @@ func (s *Service) Close() error {
 	live := s.livePeersLocked()
 	s.peersMu.RUnlock()
 	for current := range live {
-		_ = current.conn.Close()
+		_ = closeDrainingConn(current.conn)
 	}
 	s.loopWG.Wait()
 	s.finishImageRequester()
+	s.finishBodyRequester()
 	s.cfg.PeerManager.Release()
 	return nil
 }
@@ -327,7 +328,7 @@ func (s *Service) dialPeer(addr string) {
 		return
 	}
 	defer s.releaseHandshakeSlot()
-	if err := s.handleConn(conn, addr); err != nil && s.ctx != nil && s.ctx.Err() == nil {
+	if err := s.handleConn(&bodyTrackedConn{Conn: conn}, addr); err != nil && s.ctx != nil && s.ctx.Err() == nil {
 		s.recordDialFailure(addr)
 	}
 }
