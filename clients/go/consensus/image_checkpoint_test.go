@@ -556,3 +556,23 @@ func TestImageCheckpointTruncationAndMutationSweep(t *testing.T) {
 		t.Fatal("intent with zero base hash accepted")
 	}
 }
+
+// TestImageCheckpointMaximumLastKeyWithTerminalEvidence pins the acceptance
+// counterpart of the maximum last key rule: the maximum routing key has no
+// successor, so it is valid as the admitted prefix last key exactly when
+// terminal evidence follows it.
+func TestImageCheckpointMaximumLastKeyWithTerminalEvidence(t *testing.T) {
+	ck := imageCheckpointCompleteTestBase()
+	ck.LastKey = imageTerminalRoutingKey()
+	raw, err := ck.Encode()
+	if err != nil {
+		t.Fatalf("encode terminal checkpoint with maximum last key: %v", err)
+	}
+	decoded, err := DecodeImageCheckpointV1(raw)
+	if err != nil {
+		t.Fatalf("decode terminal checkpoint with maximum last key: %v", err)
+	}
+	if !decoded.Terminal || decoded.LastKey != imageTerminalRoutingKey() {
+		t.Fatalf("round trip lost terminal last key: %+v", decoded)
+	}
+}
