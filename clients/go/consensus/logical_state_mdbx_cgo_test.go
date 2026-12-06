@@ -815,6 +815,18 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	out, err := exec.CommandContext(t.Context(), "go", "list", "-e", "-json", ".").Output()
 	logicalMDBXAssert(t, err == nil && json.Unmarshal(out, &listed) == nil, "go list: %v", err)
 	candidateBuildCensus(t, listed.GoFiles, listed.TestGoFiles, listed.IgnoredGoFiles)
+	const entrySource, entryOrderSource, entryFailureSource, entryTest = "entry_retained_reducer_mdbx_cgo.go", "entry_retained_order_mdbx_cgo.go", "entry_retained_failure_mdbx_cgo.go", "entry_retained_reducer_mdbx_cgo_test.go"
+	entrySources := map[string]bool{entrySource: true, entryOrderSource: true, entryFailureSource: true}
+	for name := range entrySources {
+		logicalMDBXAssert(t, slices.Contains(listed.GoFiles, name), "ENTRY reducer ordinary build membership %s", name)
+	}
+	logicalMDBXAssert(t, slices.Contains(listed.TestGoFiles, entryTest), "ENTRY reducer ordinary test build membership")
+	for _, name := range []string{entrySource, entryOrderSource, entryFailureSource, entryTest} {
+		source, readErr := os.ReadFile(name)
+		logicalMDBXAssert(t, readErr == nil, "ENTRY reducer read %s: %v", name, readErr)
+		expression, parseErr := constraint.Parse(strings.SplitN(string(source), "\n", 2)[0])
+		logicalMDBXAssert(t, parseErr == nil && expression.String() == logicalMDBXConstraint, "ENTRY reducer build constraint %s: %v", name, parseErr)
+	}
 	logicalMDBXAssert(t, slices.Contains(listed.GoFiles, "journal_source_export_mdbx_cgo.go") && slices.Contains(listed.TestGoFiles, "journal_source_export_mdbx_cgo_test.go"), "journal source ordinary build membership")
 	for _, name := range []string{"journal_source_export_mdbx_cgo.go", "journal_source_export_mdbx_cgo_test.go"} {
 		source, readErr := os.ReadFile(name)
@@ -883,9 +895,17 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 		parsed, parseErr := parser.ParseFile(fset, name, nil, 0)
 		logicalMDBXAssert(t, parseErr == nil, "parse %s: %v", name, parseErr)
 		for _, spec := range parsed.Imports {
+			if entrySources[name] {
+				path := strings.Trim(spec.Path.Value, `"`)
+				logicalMDBXAssert(t, path != "C" && path != "unsafe", "ENTRY reducer forbidden import %s in %s", path, name)
+				logicalMDBXAssert(t, !strings.Contains(path, "rubin-protocol") || strings.HasSuffix(path, "/internal/mdbx"), "ENTRY reducer forbidden repo import %s in %s", path, name)
+				if strings.HasSuffix(path, "/internal/mdbx") {
+					logicalMDBXAssert(t, spec.Name == nil || spec.Name.Name == "mdbx", "ENTRY reducer aliased mdbx import in %s", name)
+				}
+			}
 			if strings.HasSuffix(spec.Path.Value, `/internal/mdbx"`) {
 				imports++
-				if name == "retained_image_mdbx_cgo.go" || name == "retained_artifact_mdbx_cgo.go" || name == "retained_charge.go" || name == "candidate_root_mdbx_cgo.go" {
+				if name == "retained_image_mdbx_cgo.go" || name == "retained_artifact_mdbx_cgo.go" || name == "retained_charge.go" || name == "candidate_root_mdbx_cgo.go" || entrySources[name] {
 					continue
 				}
 				logicalMDBXAssert(t, name == "replay_pair_mdbx_cgo.go" || name == "initial148_first_genesis_mdbx_cgo.go" || name == "initial148_complete_block_mdbx_cgo.go" || name == "retained_capacity_mdbx_cgo.go" || name == "initial148_required_state_mdbx_cgo.go" || name == "block_tree_source_mdbx_cgo.go" || name == "logical_state_mdbx_cgo.go" || name == "selected_side_damage_mdbx_cgo.go" || name == "archive_profile_mdbx_cgo.go" || name == "cleanup_generation_mdbx_cgo.go" || name == "detached_drain_mdbx_cgo.go" || name == "replay_entry_mdbx_cgo.go" || name == "replay_recovery_mdbx_cgo.go" || name == "replay_path_mdbx_cgo.go" || name == "canonical_undo_mdbx_cgo.go" || name == "startup_mdbx_cgo.go" || name == "replay_step_mdbx_cgo.go" || name == "replay_header148_mdbx_cgo.go" || name == "replay_qualifier148_mdbx_cgo.go" || name == "replay_tree_route_mdbx_cgo.go", "bridge lost dormancy: %s imports internal/mdbx", name)
@@ -893,11 +913,13 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 		}
 		files = append(files, parsed)
 	}
-	logicalMDBXAssert(t, imports == 24, "bridge lost dormancy: %d non-test internal/mdbx imports, want 24", imports)
+	logicalMDBXAssert(t, imports == 27, "bridge lost dormancy: %d non-test internal/mdbx imports, want 27", imports)
 	native := startupCensusNative(t)
 	scanner := blockTreeCensusPackageV1(t, fset)
 	info, config := &types.Info{Uses: map[*ast.Ident]types.Object{}, Defs: map[*ast.Ident]types.Object{}, Types: map[ast.Expr]types.TypeAndValue{}}, &types.Config{FakeImportC: true, DisableUnusedImportCheck: true, Error: func(error) {}, Importer: logicalMDBXStubImporter{native: native, scanner: scanner}}
 	consensusPackage, _ := config.Check("consensus", fset, files, info)
+	entryTypes, entryAll, entryExported := entryRetainedCensusDefs(t, fset, files, info, consensusPackage, entrySources, entrySource)
+	entryRetainedNativeCensus(t, fset, files, info, entrySources, native)
 	names, declared, resolved := map[string]bool{"newLogicalMDBXStateView": true, "newLogicalMDBXMetadata": true, "logicalMDBXPlanToBatch": true, "genesisMDBXBatch": true, "Counters": true, "Lookup": true}, map[types.Object]bool{}, map[string]bool{}
 	for ident, object := range info.Defs {
 		if names[ident.Name] && object != nil && strings.HasSuffix(fset.Position(ident.Pos()).Filename, "logical_state_mdbx_cgo.go") {
@@ -922,13 +944,25 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	}
 	approved := map[string]int{}
 	recheck := 0
-	enclosing := func(n ast.Node) string {
+	enclosing := func(n ast.Node) *ast.FuncDecl {
 		for n = parents[n]; n != nil; n = parents[n] {
 			if fn, ok := n.(*ast.FuncDecl); ok {
-				return fn.Name.Name
+				return fn
 			}
 		}
-		return ""
+		return nil
+	}
+	entryRetainedCensusUses(t, fset, info, entryAll, entryTypes, entrySources, enclosing, parents)
+	for _, file := range files {
+		if entrySources[filepath.Base(fset.Position(file.Pos()).Filename)] {
+			continue
+		}
+		ast.Inspect(file, func(node ast.Node) bool {
+			if id, ok := node.(*ast.Ident); ok && (entryExported[id.Name] || id.Name == "newEntryRetainedReducerV1" || id.Name == "classifyEntryReservationFailureV1") {
+				t.Fatalf("ENTRY reducer cross-file identifier %s at %s", id.Name, fset.Position(id.Pos()))
+			}
+			return true
+		})
 	}
 	for ident, object := range info.Uses {
 		if declared[object] {
@@ -957,7 +991,8 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 			// The sole non-test reference is the direct same-file call inside the exported recheck adapter.
 			call, direct := parents[ident].(*ast.CallExpr)
 			recheck++
-			logicalMDBXAssert(t, direct && call.Fun == ident && enclosing(ident) == "RecheckSelectedSideMDBX" && strings.HasSuffix(fset.Position(ident.Pos()).Filename, "selected_side_damage_mdbx_cgo.go"), "selected side damage lost dormancy: production consumer at %s", fset.Position(ident.Pos()))
+			fn := enclosing(ident)
+			logicalMDBXAssert(t, direct && call.Fun == ident && fn != nil && fn.Name.Name == "RecheckSelectedSideMDBX" && strings.HasSuffix(fset.Position(ident.Pos()).Filename, "selected_side_damage_mdbx_cgo.go"), "selected side damage lost dormancy: production consumer at %s", fset.Position(ident.Pos()))
 		}
 		resolved[fset.Position(ident.Pos()).Filename] = true
 	}
@@ -976,39 +1011,54 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	startupCensusUses(t, fset, files, info, parents, native)
 	blockTreeCensusUsesV1(t, fset, files, info, native, scanner)
 	candidateRootCensusUses(t, fset, info, native, consensusPackage)
-	// Resolve dormant public uses in the actual node and command packages too.
+	// Resolve dormant ENTRY uses in the other Go packages.
 	// The existing incomplete-import checker remains deliberately tolerant of
 	// unrelated types, while every protected spelling must resolve nonvacuously.
 	logicalMDBXAssert(t, consensusPackage != nil, "startup consumer census source")
 	var dirs []string
-	for _, root := range []string{"../node", "../cmd"} {
+	for _, root := range []string{"..", "../../../conformance"} {
 		err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
 			if err == nil && entry.IsDir() {
 				if entry.Name() == "testdata" {
 					return filepath.SkipDir
 				}
-				dirs = append(dirs, path)
+				if path != "../consensus" {
+					dirs = append(dirs, path)
+				}
 			}
 			return err
 		})
-		logicalMDBXAssert(t, err == nil, "startup consumer census walk %s: %v", root, err)
+		logicalMDBXAssert(t, err == nil, "ENTRY consumer census walk %s: %v", root, err)
 	}
 	for _, dir := range dirs {
+		scope, _, _ := strings.Cut(strings.TrimPrefix(filepath.ToSlash(dir), "../"), "/")
 		entries, readErr := os.ReadDir(dir)
-		logicalMDBXAssert(t, readErr == nil, "startup consumer census read %s: %v", dir, readErr)
+		logicalMDBXAssert(t, readErr == nil, "ENTRY consumer census read %s: %v", dir, readErr)
 		packages := map[string][]*ast.File{}
 		for _, entry := range entries {
 			if !strings.HasSuffix(entry.Name(), ".go") || strings.HasSuffix(entry.Name(), "_test.go") {
 				continue
 			}
 			file, parseErr := parser.ParseFile(fset, filepath.Join(dir, entry.Name()), nil, 0)
-			logicalMDBXAssert(t, parseErr == nil, "startup consumer census parse %s: %v", entry.Name(), parseErr)
+			logicalMDBXAssert(t, parseErr == nil, "ENTRY consumer census parse %s: %v", entry.Name(), parseErr)
 			packages[file.Name.Name] = append(packages[file.Name.Name], file)
 		}
 		for name, parsed := range packages {
 			uses := &types.Info{Uses: map[*ast.Ident]types.Object{}, Defs: map[*ast.Ident]types.Object{}}
 			checker := &types.Config{FakeImportC: true, DisableUnusedImportCheck: true, Error: func(error) {}, Importer: logicalMDBXStubImporter{native: native, consensus: consensusPackage}}
 			_, _ = checker.Check(name, fset, parsed, uses)
+			entryRetainedCensusUses(t, fset, uses, entryAll, entryTypes, entrySources, nil, nil)
+			for _, file := range parsed {
+				ast.Inspect(file, func(node ast.Node) bool {
+					if id, ok := node.(*ast.Ident); ok && entryExported[id.Name] {
+						t.Fatalf("ENTRY reducer cross-package reference %s at %s", id.Name, fset.Position(id.Pos()))
+					}
+					return true
+				})
+			}
+			if scope != "node" && scope != "cmd" {
+				continue
+			}
 			public := consensusPackage.Scope().Lookup("VerifyPersistedReplayStartupMDBX")
 			candidate := consensusPackage.Scope().Lookup("DeriveCandidateUTXORootV1")
 			step := consensusPackage.Scope().Lookup("NewReplayStepOwner148V1")
@@ -1043,6 +1093,162 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	}
 }
 
+func entryRetainedCensusDefs(t *testing.T, fset *token.FileSet, files []*ast.File, info *types.Info, pkg *types.Package, sources map[string]bool, entrySource string) (map[types.Object]bool, map[types.Object]bool, map[string]bool) {
+	t.Helper()
+	exportedAllow := map[string]bool{"EntryRetainedRoleMetricsV1": true, "EntryRetainedMetricsValuesV1": true, "EntryRetainedMetricsV1": true, "ValuesV1": true, "EntryRetainedMetricsDamageV1": true, "EntryRetainedMetricsFailureV1": true}
+	varsAllow := map[string]bool{"entryRetainedRequestsV1": true, "entryRetainedAlternateRequestsV1": true}
+	boundary := map[types.Object]bool{}
+	for _, name := range []string{"EntryRetainedRoleMetricsV1", "EntryRetainedMetricsValuesV1", "EntryRetainedMetricsV1", "EntryRetainedMetricsDamageV1", "EntryRetainedMetricsFailureV1", "newEntryRetainedReducerV1", "classifyEntryReservationFailureV1"} {
+		obj := pkg.Scope().Lookup(name)
+		logicalMDBXAssert(t, obj != nil && sources[filepath.Base(fset.Position(obj.Pos()).Filename)], "ENTRY reducer declaration %s", name)
+		boundary[obj] = true
+	}
+	entryValues := types.NewMethodSet(pkg.Scope().Lookup("EntryRetainedMetricsV1").Type()).Lookup(pkg, "ValuesV1")
+	reducer := pkg.Scope().Lookup("entryRetainedReducerV1")
+	logicalMDBXAssert(t, entryValues != nil && reducer != nil, "ENTRY reducer boundary types")
+	boundary[entryValues.Obj()], boundary[reducer] = true, true
+	entryMethods := types.NewMethodSet(types.NewPointer(reducer.Type()))
+	for _, name := range []string{"stepV1", "finalizeV1", "releaseV1"} {
+		method := entryMethods.Lookup(pkg, name)
+		logicalMDBXAssert(t, method != nil && filepath.Base(fset.Position(method.Obj().Pos()).Filename) == entrySource, "ENTRY reducer method %s", name)
+		boundary[method.Obj()] = true
+	}
+	allDefs := map[types.Object]bool{}
+	for _, file := range files {
+		fileName := filepath.Base(fset.Position(file.Pos()).Filename)
+		if !sources[fileName] {
+			continue
+		}
+		for _, decl := range file.Decls {
+			if d, ok := decl.(*ast.FuncDecl); ok {
+				logicalMDBXAssert(t, d.Recv != nil || d.Name.Name != "init", "ENTRY reducer init in %s", fileName)
+				if d.Name.IsExported() {
+					recvID, ok := (*ast.Ident)(nil), false
+					if d.Recv != nil && len(d.Recv.List) == 1 {
+						recvID, ok = d.Recv.List[0].Type.(*ast.Ident)
+					}
+					logicalMDBXAssert(t, d.Name.Name == "ValuesV1" && ok && recvID.Name == "EntryRetainedMetricsV1", "ENTRY reducer exported func %s in %s", d.Name.Name, fileName)
+				}
+				allDefs[info.Defs[d.Name]] = true
+			} else if g, ok := decl.(*ast.GenDecl); ok {
+				for _, spec := range g.Specs {
+					if s, ok := spec.(*ast.TypeSpec); ok {
+						logicalMDBXAssert(t, !s.Name.IsExported() || exportedAllow[s.Name.Name] && s.Name.Name != "ValuesV1", "ENTRY reducer exported type %s in %s", s.Name.Name, fileName)
+						allDefs[info.Defs[s.Name]] = true
+					} else if s, ok := spec.(*ast.ValueSpec); ok {
+						for _, nm := range s.Names {
+							logicalMDBXAssert(t, !nm.IsExported() && (g.Tok != token.VAR || varsAllow[nm.Name]), "ENTRY reducer value %s in %s", nm.Name, fileName)
+							if g.Tok == token.VAR {
+								for _, val := range s.Values {
+									ast.Inspect(val, func(n ast.Node) bool {
+										_, isCall := n.(*ast.CallExpr)
+										_, isLit := n.(*ast.FuncLit)
+										logicalMDBXAssert(t, !isCall && !isLit, "ENTRY reducer var call in %s", fileName)
+										return true
+									})
+								}
+							}
+							allDefs[info.Defs[nm]] = true
+						}
+					}
+				}
+			}
+		}
+	}
+	for id, obj := range info.Defs {
+		if obj != nil && sources[filepath.Base(fset.Position(id.Pos()).Filename)] && obj.Parent() == pkg.Scope() {
+			logicalMDBXAssert(t, allDefs[obj], "ENTRY reducer untracked declaration %s", id.Name)
+		}
+	}
+	logicalMDBXAssert(t, !allDefs[nil], "ENTRY reducer unresolved def")
+	return boundary, allDefs, exportedAllow
+}
+
+func entryRetainedNativeCensus(t *testing.T, fset *token.FileSet, files []*ast.File, info *types.Info, sources map[string]bool, native *types.Package) {
+	t.Helper()
+	allow := map[string]bool{
+		"TreeOriginalRoleV1": true, "EntryInventoryRowV1": true, "EntryInventoryFailureV1": true, "DecodeLogicalCounterValue": true,
+		"DecodeRootBindingV1": true, "RootBindingV1": true, "TreeEndpointPreGenesisV1": true, "TreeTopEmptyV1": true,
+		"TreeTopLeafV1": true, "TreeTopBranchV1": true, "TreeImportReferenceV1": true, "TreeAssuranceFullHistoryV1": true,
+		"TreeNodeIDV1": true, "TreeNodeLeafV1": true, "TreeNodeBranchV1": true, "DecodeTreeNodeKey": true,
+		"IsOperationReservationCapacity": true, "EngineError": true, "EngineIntegrity": true,
+	}
+	for _, file := range files {
+		if !sources[filepath.Base(fset.Position(file.Pos()).Filename)] {
+			continue
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			sel, ok := n.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			if x, ok := sel.X.(*ast.Ident); ok {
+				if pkg, ok := info.Uses[x].(*types.PkgName); ok && pkg.Imported() == native {
+					logicalMDBXAssert(t, info.Uses[sel.Sel] != nil && allow[sel.Sel.Name], "ENTRY reducer forbidden mdbx symbol %s at %s", sel.Sel.Name, fset.Position(sel.Pos()))
+				}
+			}
+			recv := types.Unalias(info.TypeOf(sel.X))
+			for ptr, ok := recv.(*types.Pointer); ok; ptr, ok = recv.(*types.Pointer) {
+				recv = types.Unalias(ptr.Elem())
+			}
+			if named, ok := recv.(*types.Named); ok && named.Obj().Pkg() == native {
+				obj := info.Uses[sel.Sel]
+				_, isFunc := obj.(*types.Func)
+				logicalMDBXAssert(t, obj != nil && !isFunc, "ENTRY reducer forbidden mdbx selector %s at %s", sel.Sel.Name, fset.Position(sel.Pos()))
+			}
+			return true
+		})
+	}
+	for id, obj := range info.Uses {
+		if obj.Pkg() == native && sources[filepath.Base(fset.Position(id.Pos()).Filename)] {
+			if v, isVar := obj.(*types.Var); !isVar || !v.IsField() {
+				logicalMDBXAssert(t, allow[obj.Name()], "ENTRY reducer forbidden mdbx use %s at %s", obj.Name(), fset.Position(id.Pos()))
+			}
+		}
+	}
+}
+
+func entryRetainedCensusUses(t *testing.T, fset *token.FileSet, info *types.Info, objects, boundary map[types.Object]bool, sources map[string]bool, enclosing func(ast.Node) *ast.FuncDecl, parents map[ast.Node]ast.Node) {
+	t.Helper()
+	releases := 0
+	for id, obj := range info.Uses {
+		if !objects[obj] {
+			continue
+		}
+		position := fset.Position(id.Pos())
+		logicalMDBXAssert(t, sources[position.Filename] && enclosing != nil, "ENTRY reducer consumer at %s", position)
+		fn := enclosing(id)
+		if fn != nil {
+			logicalMDBXAssert(t, fn.Name.Name != "init", "ENTRY reducer init use at %s", position)
+		} else {
+			_, isType := obj.(*types.TypeName)
+			_, isConst := obj.(*types.Const)
+			logicalMDBXAssert(t, isType || isConst, "ENTRY reducer package-scope value use of %s at %s", obj.Name(), position)
+			for p := parents[id]; p != nil; p = parents[p] {
+				if gd, ok := p.(*ast.GenDecl); ok && gd.Tok == token.VAR {
+					logicalMDBXAssert(t, !boundary[obj], "ENTRY reducer boundary var use of %s at %s", obj.Name(), position)
+				}
+			}
+		}
+		if !boundary[obj] {
+			continue
+		}
+		if obj.Name() == "entryRetainedReducerV1" {
+			logicalMDBXAssert(t, fn != nil && fn.Name.Name != "init", "ENTRY reducer initialization at %s", position)
+		}
+		if _, callable := obj.(*types.Func); callable {
+			sel, okSel := parents[id].(*ast.SelectorExpr)
+			call, okCall := parents[sel].(*ast.CallExpr)
+			deferStmt, okDefer := parents[call].(*ast.DeferStmt)
+			logicalMDBXAssert(t, obj.Name() == "releaseV1" && fn != nil && fn.Name.Name == "finalizeV1" && objects[info.Defs[fn.Name]] && okSel && sel.Sel == id && okCall && call.Fun == sel && okDefer && deferStmt.Call == call, "ENTRY reducer call at %s", position)
+			releases++
+		}
+	}
+	if enclosing != nil {
+		logicalMDBXAssert(t, releases == 1, "ENTRY reducer finalizeV1 deferred releaseV1 calls %d, want 1", releases)
+	}
+}
+
 func candidateBuildCensus(t *testing.T, goFiles, tests, ignored []string) {
 	t.Helper()
 	const source, test, fixture = "candidate_root_mdbx_cgo.go", "candidate_root_mdbx_cgo_test.go", "candidate_root_mdbx_fixture_cgo_test.go"
@@ -1068,7 +1274,7 @@ func candidateBuildCensus(t *testing.T, goFiles, tests, ignored []string) {
 		output, err := cmd.Output()
 		var listed struct{ GoFiles, IgnoredGoFiles, TestGoFiles []string }
 		logicalMDBXAssert(t, err == nil && json.Unmarshal(output, &listed) == nil && slices.Contains(listed.GoFiles, "initial148_block.go"), "no-cgo frame selection %v: %v", flags, err)
-		for _, name := range []string{source, test, fixture} {
+		for _, name := range []string{source, test, fixture, "entry_retained_reducer_mdbx_cgo.go", "entry_retained_order_mdbx_cgo.go", "entry_retained_failure_mdbx_cgo.go", "entry_retained_reducer_mdbx_cgo_test.go"} {
 			logicalMDBXAssert(t, slices.Contains(listed.IgnoredGoFiles, name) && !slices.Contains(listed.TestGoFiles, name), "candidate no-cgo membership %s/%v", name, flags)
 		}
 		candidateNoFallback(t, listed.GoFiles)
@@ -1387,7 +1593,17 @@ const(StorageProfileArchiveV1 StorageProfileV1=2; StorageLifecycleStableV1 Stora
 type StorageAuthorityV1 struct{Version uint8; ActiveProfile StorageProfileV1; B,U,ActiveGenerationID,NextGenerationID uint64; Phase StoragePhaseV1; Lifecycle StorageLifecycleV1; Cleanup *CleanupV1; SelectedSide *SelectedSideV1; DetachedSuffix *DetachedSuffixV1}
 type TreeAuthorityV1 struct{Authority StorageAuthorityV1; LagGenerationID uint64}
 func (*Reader) ReadTreeAuthorityV1()(TreeAuthorityV1,bool,error){return TreeAuthorityV1{},false,nil}
-type RootBindingV1 struct{DatabaseID,ChainID,GenesisHash [32]byte; Endpoint TreeEndpointV1}
+type TreeTopKindV1 uint8
+const(TreeTopEmptyV1 TreeTopKindV1=iota; TreeTopLeafV1; TreeTopBranchV1)
+type TreeTopV1 struct{Kind TreeTopKindV1; Node *TreeNodeIDV1}
+type RootBindingV1 struct{DatabaseID,ChainID,GenesisHash,RootDigest [32]byte; Endpoint TreeEndpointV1; Assurance TreeAssuranceV1; Top TreeTopV1}
+type TreeAssuranceKindV1 uint8
+const(TreeAssuranceFullHistoryV1 TreeAssuranceKindV1=1; TreeAssuranceImportedBaseV1 TreeAssuranceKindV1=2)
+type TreeOriginalRoleV1 uint8
+const(TreeOriginalCurrentV1 TreeOriginalRoleV1=1; TreeOriginalLagV1 TreeOriginalRoleV1=2)
+type TreeImportReferenceV1 struct{OriginalDatabaseID [32]byte; OriginalCurrentID,OriginalLagID uint64; OriginalRole TreeOriginalRoleV1; EvidenceID [32]byte}
+type TreeAssuranceV1 struct{Kind TreeAssuranceKindV1; Import *TreeImportReferenceV1}
+func DecodeRootBindingV1([]byte)(RootBindingV1,error){return RootBindingV1{},nil}
 func (*Reader) ReadTreeRootBindingV1(uint64)(RootBindingV1,bool,error){return RootBindingV1{},false,nil}
 func DecodeLogicalCounterValue([]byte)(uint64,uint64,error){return 0,0,nil}
 type ConsultedRow struct{DBI DBI; Key []byte}
@@ -1409,7 +1625,9 @@ const PrefixPageExhausted uint8=1
 func (*Reader) ObsoleteGenerationPageV1(uint64,ObsoleteClassV1,[]byte,uint32)(ObsoletePageV1,error){return ObsoletePageV1{},nil}
 type TreeNodeKindV1 uint8
 const(TreeNodeLeafV1 TreeNodeKindV1=1; TreeNodeBranchV1 TreeNodeKindV1=2)
-type TreeNodeIDV1 struct{Kind TreeNodeKindV1}
+type TreeNodeIDV1 struct{Kind TreeNodeKindV1; Depth uint16}
+type EntryInventoryRowV1 struct{Source,Artifact,Role,Projection uint8; Generation,Height,Count,IndexCount,Length uint64; Hash [32]byte; Node TreeNodeIDV1; Key []byte; Present bool}
+type EntryInventoryFailureV1 struct{Source,Artifact,Role,Access,Observation uint8; ProjectedHeaderCanonical bool; Generation,Height uint64; Hash [32]byte; Key,Prefix []byte; SourceError error}
 func DecodeTreeNodeKey([]byte)(uint64,TreeNodeIDV1,error){return 0,TreeNodeIDV1{},nil}
 func ValidateRow(DBI,[]byte,[]byte)error{return nil}
 type StartupCanonicalCompletionV1 uint8
