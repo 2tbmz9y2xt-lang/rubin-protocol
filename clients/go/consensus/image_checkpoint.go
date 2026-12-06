@@ -9,26 +9,25 @@ import (
 	"math/big"
 	"reflect"
 	"slices"
-	"sync"
+	"sync/atomic"
 
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx"
 )
 
 const (
 	// ImageMinBaseTipHeightV1 is the minimum tip height supporting a downloadable IMAGE base (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
-	ImageMinBaseTipHeightV1     uint64 = MIN_DA_RETENTION_BLOCKS
-	imageBaseStepBlocks         uint64 = 720
-	imageSourceIntentEncodedLen int    = 464
-	imageFrontierLevelBytes     int    = 72
-	imageRightEdgeBytes         int    = 34
-	imageTailCursorBytes        int    = 40
-	imageCheckpointMinBytes     int    = 619
-	imageSupplyStride           uint64 = 65536
+	ImageMinBaseTipHeightV1                                                                                                  uint64 = MIN_DA_RETENTION_BLOCKS
+	imageBaseStepBlocks, imageSupplyStride, imageSupplyTailStart, imageSupplyTailStartAG                                     uint64 = 720, 262144, 5_771_107, 4_880_049_936_696_791
+	imageSourceIntentEncodedLen, imageFrontierLevelBytes, imageRightEdgeBytes, imageTailCursorBytes, imageCheckpointMinBytes int    = 464, 72, 34, 40, 619
 )
 
 var (
-	imageZero36                [36]byte
-	intent32Offsets            = [11]int{5, 40, 72, 104, 136, 176, 248, 280, 312, 400, 432}
+	imageZero36            [36]byte
+	intent32Offsets        = [11]int{5, 40, 72, 104, 136, 176, 248, 280, 312, 400, 432}
+	imageSupplyCheckpoints = [23]uint64{
+		0, 1083876617751836, 1928000475782431, 2585404719057033, 3097391597480055, 3496127331785242, 3806662996882005, 4048508387200494, 4236857744109832, 4383544353275380, 4497783985741073, 4586753890357208,
+		4656043713482160, 4710006675557896, 4752033067669314, 4784763250853628, 4810253540108655, 4830105394974811, 4845566033246903, 4857606789004648, 4866984137899891, 4874287223691594, 4879974871947317,
+	}
 	errImageBaseHeightDomain   = errors.New("tip height outside IMAGE base domain")
 	errImageSupplyHeightDomain = errors.New("base height exceeds u32 domain")
 	errImageIntentInvalid      = errors.New("invalid IMAGE source intent")
@@ -138,43 +137,18 @@ func ImageBaseHeightV1(tipHeight uint64) (uint64, error) {
 	return imageBaseStepBlocks * ((tipHeight - ImageMinBaseTipHeightV1) / imageBaseStepBlocks), nil
 }
 
-type imageSupplySchedule struct {
-	once                   sync.Once
-	checkpoints            []uint64
-	tailStart, tailStartAG uint64
-}
-
-var imageSupply imageSupplySchedule
-
-func (s *imageSupplySchedule) init() {
-	ag, cps := uint64(0), []uint64{0}
-	for h := uint64(1); ; h++ {
-		baseReward := (uint64(MINEABLE_CAP) - ag) >> EMISSION_SPEED_FACTOR
-		if baseReward < TAIL_EMISSION_PER_BLOCK {
-			s.tailStart, s.tailStartAG = h, ag
-			break
-		}
-		ag += baseReward
-		if h%imageSupplyStride == 0 {
-			cps = append(cps, ag)
-		}
-	}
-	s.checkpoints = cps
-}
-
 // ImageAfterBaseSupplyV1 returns exact already_generated(baseHeight+1) = sum(block_subsidy(i), i=1..baseHeight) for 0 <= baseHeight <= 0xffffffff.
 func ImageAfterBaseSupplyV1(baseHeight uint64) (*big.Int, error) {
 	if baseHeight > math.MaxUint32 {
 		return nil, errImageSupplyHeightDomain
 	}
-	imageSupply.once.Do(imageSupply.init)
-	if baseHeight >= imageSupply.tailStart {
-		tailCount := new(big.Int).SetUint64(baseHeight - imageSupply.tailStart + 1)
+	if baseHeight >= imageSupplyTailStart {
+		tailCount := new(big.Int).SetUint64(baseHeight - imageSupplyTailStart + 1)
 		tailTotal := new(big.Int).Mul(tailCount, new(big.Int).SetUint64(TAIL_EMISSION_PER_BLOCK))
-		return tailTotal.Add(tailTotal, new(big.Int).SetUint64(imageSupply.tailStartAG)), nil
+		return tailTotal.Add(tailTotal, new(big.Int).SetUint64(imageSupplyTailStartAG)), nil
 	}
 	k := baseHeight / imageSupplyStride
-	ag := imageSupply.checkpoints[k]
+	ag := imageSupplyCheckpoints[k]
 	for h := k*imageSupplyStride + 1; h <= baseHeight; h++ {
 		ag += (uint64(MINEABLE_CAP) - ag) >> EMISSION_SPEED_FACTOR
 	}
@@ -182,6 +156,14 @@ func ImageAfterBaseSupplyV1(baseHeight uint64) (*big.Int, error) {
 }
 
 func allImageChecks(checks ...bool) bool { return !slices.Contains(checks, false) }
+
+func imageRotationPresent(rotation RotationProvider) bool {
+	if rotation == nil {
+		return false
+	}
+	v := reflect.ValueOf(rotation)
+	return !slices.Contains([]reflect.Kind{reflect.Chan, reflect.Func, reflect.Map, reflect.Pointer, reflect.Slice}, v.Kind()) || !v.IsNil()
+}
 
 func validImageWork40(w [40]byte) bool {
 	return allImageChecks(w[0]|w[1]|w[2] == 0, w[3] <= 1, bytes.Equal(w[4:], imageZero36[:]) == (w[3] == 1))
@@ -584,7 +566,7 @@ func ClassifyImageAuthorityBytesV1(raw []byte, outerIntent *ImageSourceIntentV1)
 type imagePrefixSessionStateV1 struct {
 	instanceToken any
 	cpDigest      [32]byte
-	invalidated   bool
+	invalidated   atomic.Bool
 }
 
 // ImagePrefixSessionV1 is an opaque same-process handle binding IMAGE prefix continuation to one live storage instance and checkpoint lineage.
@@ -618,23 +600,27 @@ func newImagePrefixSessionV1(truth mdbx.CommitTruth, commitErr error, instanceTo
 
 // IsValid reports whether s is non-nil, live, unconsumed, and not invalidated.
 func (s *ImagePrefixSessionV1) IsValid() bool {
-	return s != nil && s.state != nil && !s.state.invalidated
+	return s != nil && s.state != nil && !s.state.invalidated.Load()
 }
 
 // Invalidate irreversibly revokes s and any shallow copies sharing its underlying state.
 func (s *ImagePrefixSessionV1) Invalidate() {
 	if s != nil && s.state != nil {
-		s.state.invalidated = true
+		s.state.invalidated.Store(true)
 	}
+}
+
+func (s *ImagePrefixSessionV1) matchesLineageFields(instanceToken any, cp ImageCheckpointV1) bool {
+	if !allImageChecks(s != nil && s.state != nil, comparableImageInstanceToken(instanceToken)) {
+		return false
+	}
+	rawCP, err := cp.Encode()
+	return allImageChecks(err == nil, s.state.instanceToken == instanceToken, sha3.Sum256(rawCP) == s.state.cpDigest)
 }
 
 // MatchesLineage verifies that s is active, matches the comparable live storage token, and matches the canonical digest of cp.
 func (s *ImagePrefixSessionV1) MatchesLineage(instanceToken any, cp ImageCheckpointV1) error {
-	if !allImageChecks(s.IsValid(), comparableImageInstanceToken(instanceToken)) {
-		return errImageSessionInvalid
-	}
-	rawCP, err := cp.Encode()
-	if !allImageChecks(err == nil, s.state.instanceToken == instanceToken, sha3.Sum256(rawCP) == s.state.cpDigest) {
+	if !s.IsValid() || !s.matchesLineageFields(instanceToken, cp) {
 		return errImageSessionInvalid
 	}
 	return nil
@@ -655,10 +641,9 @@ func validPrefixAdvanceProgress(prev, next ImageCheckpointV1) bool {
 }
 
 func (s *ImagePrefixSessionV1) advance(truth mdbx.CommitTruth, commitErr error, instanceToken any, prev, next ImageCheckpointV1) (*ImagePrefixSessionV1, bool, error) {
-	if err := s.MatchesLineage(instanceToken, prev); err != nil {
-		return nil, false, err
+	if !s.matchesLineageFields(instanceToken, prev) || !s.state.invalidated.CompareAndSwap(false, true) {
+		return nil, false, errImageSessionInvalid
 	}
-	s.Invalidate()
 	if !allImageChecks(commitErr == nil, truth == mdbx.CommitTruthNew) {
 		return nil, false, errImageSessionMintRefused
 	}

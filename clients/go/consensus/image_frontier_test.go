@@ -130,7 +130,7 @@ func TestValidateImageEntrySemanticsV1(t *testing.T) {
 		}
 	}
 	okE("retP2PK", testP2PKEntry(Outpoint{Vout: 1}, 0x02, 10, 500, false), rotSuite2At500)
-	okE("immCB", testP2PKEntry(Outpoint{Vout: 2}, SUITE_ID_ML_DSA_87, 10, baseH, true), defRot)
+	okE("immCB", testP2PKEntry(Outpoint{Vout: 2}, SUITE_ID_ML_DSA_87, 10, baseH, true), &defRot)
 	okE("MULTISIG", covE(COV_TYPE_MULTISIG, append([]byte{1, 1}, make([]byte, 32)...), 0, false), defRot)
 	okE("VAULT", covE(COV_TYPE_VAULT, vaultMax, 0, false), defRot)
 	okE("HTLC", covE(COV_TYPE_HTLC, testHTLCCovData(), 0, false), defRot)
@@ -139,36 +139,30 @@ func TestValidateImageEntrySemanticsV1(t *testing.T) {
 	futureAnchor, _ := SimplicityDeploymentSetAnchor(chainID, future)
 	badAnchor := govAnchor
 	badAnchor[0] ^= 0xff
-	simpEntry, p0, z32 := covE(COV_TYPE_CORE_SIMPLICITY, make([]byte, 33), 100, false), testP2PKEntry(Outpoint{}, SUITE_ID_ML_DSA_87, 10, 10, false), make([]byte, 32)
+	simpEntry, p0, z32, nilRot := covE(COV_TYPE_CORE_SIMPLICITY, make([]byte, 33), 100, false), testP2PKEntry(Outpoint{}, SUITE_ID_ML_DSA_87, 10, 10, false), make([]byte, 32), (*DefaultRotationProvider)(nil)
 	sem, enc, unavail := ImageEntryRejectSemanticsV1, ImageEntryRejectEncodingV1, ImageEntryRejectUnavailableContextV1
 	if sem.Diagnostic() != "image_semantics" || enc.Diagnostic() != "image_encoding" || unavail.Diagnostic() != "" {
 		t.Fatalf("diagnostics = (%q,%q,%q)", sem.Diagnostic(), enc.Diagnostic(), unavail.Diagnostic())
 	}
-	rejE := func(n string, e UTXOImageEntry, b uint64, r RotationProvider, wantK ImageEntryRejectKindV1) {
-		if kind, err := ValidateImageEntrySemanticsV1(e, b, chainID, r); err == nil || kind != wantK {
-			t.Fatalf("%s = (%v, %q, %v)", n, kind, kind.Diagnostic(), err)
+	type rejTC struct {
+		n string
+		e UTXOImageEntry
+		b uint64
+		r RotationProvider
+		k ImageEntryRejectKindV1
+	}
+	for _, tc := range append([]rejTC{{"h>b", testP2PKEntry(Outpoint{}, SUITE_ID_ML_DSA_87, 10, baseH+1, false), baseH, defRot, sem}},
+		rejTC{"65536V", covE(COV_TYPE_VAULT, make([]byte, 65536), 0, false), baseH, defRot, sem}, rejTC{"65536P", covE(COV_TYPE_P2PK, make([]byte, 65536), 0, false), baseH, nil, sem}, rejTC{"ANCHOR", UTXOImageEntry{Entry: UtxoEntry{CovenantType: COV_TYPE_ANCHOR, CovenantData: z32}}, baseH, defRot, sem},
+		rejTC{"DACOMM", UTXOImageEntry{Entry: UtxoEntry{CovenantType: COV_TYPE_DA_COMMIT, CovenantData: z32}}, baseH, defRot, sem}, rejTC{"unkCov", covE(0x9999, nil, 0, false), baseH, defRot, sem}, rejTC{"cbVault", covE(COV_TYPE_VAULT, vaultMax, 0, true), baseH, defRot, sem},
+		rejTC{"p2pk0", testP2PKEntry(Outpoint{}, SUITE_ID_ML_DSA_87, 0, 10, false), baseH, nil, sem}, rejTC{"p2pkLen", covE(COV_TYPE_P2PK, make([]byte, 10), 10, false), baseH, nil, sem}, rejTC{"p2pkS", testP2PKEntry(Outpoint{}, 0x09, 10, 10, false), baseH, defRot, sem},
+		rejTC{"simpF", simpEntry, baseH, defRot, sem}, rejTC{"simpP", simpEntry, baseH, testImageRotation{dep: stubDeploymentProvider{set: future, setAnchor: futureAnchor, ok: true}}, sem}, rejTC{"simpBadNil", covE(COV_TYPE_CORE_SIMPLICITY, make([]byte, 10), 100, false), baseH, nil, sem},
+		rejTC{"simpNil", simpEntry, baseH, nil, unavail}, rejTC{"p2pkNil", p0, baseH, nil, unavail}, rejTC{"simpTypedNil", simpEntry, baseH, nilRot, unavail}, rejTC{"p2pkTypedNil", p0, baseH, nilRot, unavail},
+		rejTC{"nilSet", p0, baseH, testImageRotation{createFn: func(uint64) *NativeSuiteSet { return nil }}, unavail}, rejTC{"simpUnav", simpEntry, baseH, testImageRotation{dep: stubDeploymentProvider{ok: false}}, unavail},
+		rejTC{"simpAnch", simpEntry, baseH, testImageRotation{dep: stubDeploymentProvider{set: gov, setAnchor: badAnchor, ok: true}}, unavail}, rejTC{"b>u32", p0, uint64(math.MaxUint32) + 1, defRot, unavail}, rejTC{"cov>65536", covE(COV_TYPE_VAULT, make([]byte, 65537), 0, false), baseH, defRot, enc}) {
+		if kind, err := ValidateImageEntrySemanticsV1(tc.e, tc.b, chainID, tc.r); err == nil || kind != tc.k {
+			t.Fatalf("%s = (%v, %q, %v)", tc.n, kind, kind.Diagnostic(), err)
 		}
 	}
-	rejE("h>b", testP2PKEntry(Outpoint{}, SUITE_ID_ML_DSA_87, 10, baseH+1, false), baseH, defRot, sem)
-	rejE("65536V", covE(COV_TYPE_VAULT, make([]byte, 65536), 0, false), baseH, defRot, sem)
-	rejE("65536P", covE(COV_TYPE_P2PK, make([]byte, 65536), 0, false), baseH, nil, sem)
-	rejE("ANCHOR", UTXOImageEntry{Entry: UtxoEntry{CovenantType: COV_TYPE_ANCHOR, CovenantData: z32}}, baseH, defRot, sem)
-	rejE("DACOMM", UTXOImageEntry{Entry: UtxoEntry{CovenantType: COV_TYPE_DA_COMMIT, CovenantData: z32}}, baseH, defRot, sem)
-	rejE("unkCov", covE(0x9999, nil, 0, false), baseH, defRot, sem)
-	rejE("cbVault", covE(COV_TYPE_VAULT, vaultMax, 0, true), baseH, defRot, sem)
-	rejE("p2pk0", testP2PKEntry(Outpoint{}, SUITE_ID_ML_DSA_87, 0, 10, false), baseH, nil, sem)
-	rejE("p2pkLen", covE(COV_TYPE_P2PK, make([]byte, 10), 10, false), baseH, nil, sem)
-	rejE("p2pkS", testP2PKEntry(Outpoint{}, 0x09, 10, 10, false), baseH, defRot, sem)
-	rejE("simpF", simpEntry, baseH, defRot, sem)
-	rejE("simpP", simpEntry, baseH, testImageRotation{dep: stubDeploymentProvider{set: future, setAnchor: futureAnchor, ok: true}}, sem)
-	rejE("simpBadNil", covE(COV_TYPE_CORE_SIMPLICITY, make([]byte, 10), 100, false), baseH, nil, sem)
-	rejE("simpNil", simpEntry, baseH, nil, unavail)
-	rejE("p2pkNil", p0, baseH, nil, unavail)
-	rejE("nilSet", p0, baseH, testImageRotation{createFn: func(uint64) *NativeSuiteSet { return nil }}, unavail)
-	rejE("simpUnav", simpEntry, baseH, testImageRotation{dep: stubDeploymentProvider{ok: false}}, unavail)
-	rejE("simpAnch", simpEntry, baseH, testImageRotation{dep: stubDeploymentProvider{set: gov, setAnchor: badAnchor, ok: true}}, unavail)
-	rejE("b>u32", p0, uint64(math.MaxUint32)+1, defRot, unavail)
-	rejE("cov>65536", covE(COV_TYPE_VAULT, make([]byte, 65537), 0, false), baseH, defRot, enc)
 	badCBRaw := logicalStateEntryBytes(Outpoint{}, UtxoEntry{Value: 10, CovenantType: COV_TYPE_P2PK, CovenantData: make([]byte, 33)})
 	badCBRaw[len(badCBRaw)-1] = 2
 	_, wk1, we1 := ValidateImageStateEntryBytesV1(badCBRaw, baseH, chainID, defRot)
@@ -192,11 +186,12 @@ func TestImageFrontierV1StreamingResumeAndErrors(t *testing.T) {
 		{Outpoint: opWide, Entry: UtxoEntry{Value: 50, CovenantType: COV_TYPE_VAULT, CovenantData: make([]byte, 65536), CreationHeight: 5}},
 		testP2PKEntry(opFF, SUITE_ID_ML_DSA_87, 60, 6, true),
 	}
-	utxoMap, rawEntries := make(map[Outpoint]UtxoEntry, len(entries)), make([][]byte, len(entries))
+	utxoMap, rawEntries, wantBytes := make(map[Outpoint]UtxoEntry, len(entries)), make([][]byte, len(entries)), uint64(0)
 	for i, e := range entries {
 		utxoMap[e.Outpoint], rawEntries[i] = e.Entry, logicalStateEntryBytes(e.Outpoint, e.Entry)
+		wantBytes += uint64(len(rawEntries[i]))
 	}
-	wantRoot, singleF, f2, f1 := canonicalUTXORoot(utxoMap), NewImageFrontierV1(), NewImageFrontierV1(), NewImageFrontierV1()
+	wantRoot, wantCount, singleF, f2, f1 := canonicalUTXORoot(utxoMap), uint64(len(rawEntries)), NewImageFrontierV1(), NewImageFrontierV1(), NewImageFrontierV1()
 	dSingle, errS := singleF.PushStateEntryBytes(rawEntries[0])
 	testCanonicalMapDeltasCheck(t, dSingle, 1)
 	dFinS, errFinS := singleF.FinalizeExpected(canonicalUTXORoot(map[Outpoint]UtxoEntry{opBitA: entries[0].Entry}), 1, uint64(len(rawEntries[0])))
@@ -242,14 +237,14 @@ func TestImageFrontierV1StreamingResumeAndErrors(t *testing.T) {
 		}
 	}
 	entries[len(entries)-1].Entry.Value++
-	_, errBadRoot := resumed.FinalizeExpected(testHashByte(0xee), resumed.Count(), resumed.Bytes())
-	_, errBadCnt := resumed.FinalizeExpected(wantRoot, resumed.Count()-1, resumed.Bytes())
-	_, errBadLen := resumed.FinalizeExpected(wantRoot, resumed.Count(), resumed.Bytes()-1)
+	_, errBadRoot := resumed.FinalizeExpected(testHashByte(0xee), wantCount, wantBytes)
+	_, errBadCnt := resumed.FinalizeExpected(wantRoot, wantCount-1, wantBytes)
+	_, errBadLen := resumed.FinalizeExpected(wantRoot, wantCount, wantBytes-1)
 	_, errOrd := resumed.PushStateEntryBytes(rawEntries[0])
 	_, errDup := resumed.PushStateEntryBytes(rawEntries[len(rawEntries)-1])
 	_, errDupVal := resumed.PushStateEntryBytes(logicalStateEntryBytes(entries[len(entries)-1].Outpoint, entries[len(entries)-1].Entry))
 	_, errBadBytes := resumed.PushStateEntryBytes(rawEntries[0][:10])
-	finDeltas, errFinExp := resumed.FinalizeExpected(wantRoot, resumed.Count(), resumed.Bytes())
+	finDeltas, errFinExp := resumed.FinalizeExpected(wantRoot, wantCount, wantBytes)
 	if !errors.Is(errBadRoot, errImageFrontierInvalid) || !errors.Is(errBadCnt, errImageFrontierInvalid) || !errors.Is(errBadLen, errImageFrontierInvalid) || !errors.Is(errOrd, errImageFrontierOrder) || !errors.Is(errDup, errImageFrontierOrder) || !errors.Is(errDupVal, errImageFrontierOrder) || errBadBytes == nil || errFinExp != nil {
 		t.Fatalf("finalize failures: (%v,%v,%v,%v,%v,%v,%v,%v)", errBadRoot, errBadCnt, errBadLen, errOrd, errDup, errDupVal, errBadBytes, errFinExp)
 	}
@@ -267,7 +262,7 @@ func TestImageFrontierV1StreamingResumeAndErrors(t *testing.T) {
 	for _, fr := range []*ImageFrontierV1{resumed, nilF} {
 		_, _, eF := fr.Finalize()
 		_, eP := fr.PushStateEntryBytes(rawEntries[0])
-		if _, eE := fr.FinalizeExpected(wantRoot, fr.Count(), fr.Bytes()); !errors.Is(eF, errImageFrontierFinalized) || !errors.Is(eP, errImageFrontierFinalized) || !errors.Is(eE, errImageFrontierFinalized) {
+		if _, eE := fr.FinalizeExpected(wantRoot, wantCount, wantBytes); !errors.Is(eF, errImageFrontierFinalized) || !errors.Is(eP, errImageFrontierFinalized) || !errors.Is(eE, errImageFrontierFinalized) {
 			t.Fatalf("finalized/nil errs = (%v,%v,%v)", eF, eP, eE)
 		}
 	}
@@ -290,29 +285,19 @@ func TestImageFrontierV1StreamingResumeAndErrors(t *testing.T) {
 	}
 	lvlLeaf0, lvlLeaf1, lvlBranch0 := mkLeaf(0, kBranch), mkLeaf(2, kBit1), mkBr(0, 1, kBranch)
 	lvlLeaf287, lvlBr287, lvlSat0, lvlSat1 := mkLeaf(287, kFE), mkBr(286, 287, kFC), mkBr(0, 225, kBranch), mkBr(1, 225, kBit1)
-	badRest := func(n, s uint64, lk *[36]byte, lv []ImageFrontierLevelV1) {
-		if _, err := RestoreImageFrontierV1(n, s, lk, ImageFrontierStateV1{Levels: lv}); !errors.Is(err, errImageFrontierInvalid) {
-			t.Fatalf("bad restore (%d,%d) succeeded", n, s)
+	type restTC struct {
+		n, s uint64
+		lk   *[36]byte
+		lv   []ImageFrontierLevelV1
+	}
+	for _, tc := range append([]restTC{{0, 1, nil, nil}, {0, 0, &lk0, nil}, {1, 56, nil, nil}, {1, 56, &lk0, []ImageFrontierLevelV1{lvlLeaf0}}, {2, 112, &lk0, nil}},
+		restTC{2, 112, &kLast3, []ImageFrontierLevelV1{lvlLeaf0, lvlLeaf1}}, restTC{3, 168, &kLast3, []ImageFrontierLevelV1{lvlBranch0, lvlLeaf1}}, restTC{3, 168, &imageAllFFKey, []ImageFrontierLevelV1{lvlLeaf287}}, restTC{1_000_000, 1_000_000 * 56, &imageAllFFKey, []ImageFrontierLevelV1{lvlLeaf287}},
+		restTC{4, 224, &imageAllFFKey, []ImageFrontierLevelV1{lvlBr287}}, restTC{1_000_000, 1_000_000 * 56, &imageAllFFKey, []ImageFrontierLevelV1{lvlBr287}}, restTC{logicalStateValidTotalLimit / 56, logicalStateValidTotalLimit, &lk0, nil}, restTC{2, 112, &imageAllFFKey, []ImageFrontierLevelV1{mkLeaf(288, kFE)}},
+		restTC{2, 112, &imageAllFFKey, []ImageFrontierLevelV1{mkLeaf(289, kFE)}}, restTC{300, 300 * 56, &imageAllFFKey, make([]ImageFrontierLevelV1, utxoImageMaxEdges+1)}, restTC{3, 168, &kBit1, []ImageFrontierLevelV1{lvlLeaf0, lvlLeaf0}}, restTC{2, 112, &kBit1, []ImageFrontierLevelV1{mkLeaf(1, kBit1)}}, restTC{2, 112, &kBit1, []ImageFrontierLevelV1{{Depth: 0}}}) {
+		if _, err := RestoreImageFrontierV1(tc.n, tc.s, tc.lk, ImageFrontierStateV1{Levels: tc.lv}); !errors.Is(err, errImageFrontierInvalid) {
+			t.Fatalf("bad restore (%d,%d) succeeded", tc.n, tc.s)
 		}
 	}
-	badRest(0, 1, nil, nil)
-	badRest(0, 0, &lk0, nil)
-	badRest(1, 56, nil, nil)
-	badRest(1, 56, &lk0, []ImageFrontierLevelV1{lvlLeaf0})
-	badRest(2, 112, &lk0, nil)
-	badRest(2, 112, &kLast3, []ImageFrontierLevelV1{lvlLeaf0, lvlLeaf1})
-	badRest(3, 168, &kLast3, []ImageFrontierLevelV1{lvlBranch0, lvlLeaf1})
-	badRest(3, 168, &imageAllFFKey, []ImageFrontierLevelV1{lvlLeaf287})
-	badRest(1_000_000, 1_000_000*56, &imageAllFFKey, []ImageFrontierLevelV1{lvlLeaf287})
-	badRest(4, 224, &imageAllFFKey, []ImageFrontierLevelV1{lvlBr287})
-	badRest(1_000_000, 1_000_000*56, &imageAllFFKey, []ImageFrontierLevelV1{lvlBr287})
-	badRest(logicalStateValidTotalLimit/56, logicalStateValidTotalLimit, &lk0, nil)
-	badRest(2, 112, &imageAllFFKey, []ImageFrontierLevelV1{mkLeaf(288, kFE)})
-	badRest(2, 112, &imageAllFFKey, []ImageFrontierLevelV1{mkLeaf(289, kFE)})
-	badRest(300, 300*56, &imageAllFFKey, make([]ImageFrontierLevelV1, utxoImageMaxEdges+1))
-	badRest(3, 168, &kBit1, []ImageFrontierLevelV1{lvlLeaf0, lvlLeaf0})
-	badRest(2, 112, &kBit1, []ImageFrontierLevelV1{mkLeaf(1, kBit1)})
-	badRest(2, 112, &kBit1, []ImageFrontierLevelV1{{Depth: 0}})
 	_, eCap3 := RestoreImageFrontierV1(3, 168, &imageAllFFKey, ImageFrontierStateV1{Levels: []ImageFrontierLevelV1{lvlBr287}})
 	_, eCap100 := RestoreImageFrontierV1(100, 5600, &kSat, ImageFrontierStateV1{Levels: []ImageFrontierLevelV1{lvlSat0, lvlSat1}})
 	nearLimit, errNear := RestoreImageFrontierV1(9_000_000_000_000, logicalStateValidTotalLimit-10, &kBit1, ImageFrontierStateV1{Levels: []ImageFrontierLevelV1{lvlBranch0}})

@@ -201,7 +201,7 @@ func checkImageSpendableWithRotation(entry UTXOImageEntry, rotation RotationProv
 	} else if _, _, err := parseCoreSimplicityCovenantData(entry.Entry.Value, entry.Entry.CovenantData); err != nil {
 		return ImageEntryRejectSemanticsV1, err
 	}
-	if rotation == nil {
+	if !imageRotationPresent(rotation) {
 		return ImageEntryRejectUnavailableContextV1, errImageEntryUnavailableContext
 	}
 	return ImageEntryValidV1, nil
@@ -276,6 +276,7 @@ type ImageTreeNodeDeltaV1 struct {
 }
 
 // ImageFrontierV1 streams routing-key-ordered StateEntryBytes in O(<=288) branch stack memory, producing canonical rank-8 node deltas and Root(U_b).
+// ImageFrontierV1 is pointer-owned and must not be copied by value after first use; snapshot via State and RestoreImageFrontierV1.
 type ImageFrontierV1 struct {
 	hasEntry     bool
 	finalized    bool

@@ -8,6 +8,7 @@ import (
 	"math/big"
 	"reflect"
 	"slices"
+	"sync"
 	"testing"
 
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx"
@@ -113,7 +114,7 @@ func TestImageAfterBaseSupplyV1(t *testing.T) {
 			break
 		}
 		ag.Add(ag, step.SetUint64(sub))
-		if h <= 25 || (h >= 65535 && h <= 65537) {
+		if h <= 25 || h%imageSupplyStride == 0 || h%imageSupplyStride == 1 || (h+1)%imageSupplyStride == 0 {
 			checks[h] = new(big.Int).Set(ag)
 		}
 	}
@@ -178,8 +179,7 @@ func TestImageSourceIntentCodecAndValidation(t *testing.T) {
 	badIn("genesis", func(in *ImageSourceIntentV1) { in.Target.GenesisHash = testHashByte(0xee) })
 	badIn("base!=b(H)", func(in *ImageSourceIntentV1) { in.Base.Height = 720 })
 	badIn("base0 hash", func(in *ImageSourceIntentV1) { in.Target.TipHeight, in.Base.Height = 15120, 0 })
-	zeroBase.Target.TipHeight = 15119
-	badIn("tip<15120", func(in *ImageSourceIntentV1) { *in = zeroBase })
+	badIn("tip<15120", func(in *ImageSourceIntentV1) { *in = zeroBase; in.Target.TipHeight = 15119 })
 }
 
 func TestImageCheckpointCodecAndValidation(t *testing.T) {
@@ -375,19 +375,17 @@ func TestImageAuthorityEnvelopeAndClassification(t *testing.T) {
 		chk(mkAuth(ph, lcR, &pending, nil), &repIntent, ret)
 		chk(mkAuth(ph, lcR, &pending, repCar), nil, inv)
 	}
-	chk(genTree, nil, ImageSourceRouteOrdinaryGenesisReplayV1)
-	chk(genTree, &first, inv)
-	chk(mkAuth(phN, lcR, &pending, nil), nil, mis)
-	chk(mkAuth(phN, lcR, &archProf, nil), &repIntent, inv)
-	chk(repCarReplay, &repIntent, inv)
-	chk(mkAuth(phN, lcS, nil, nil), &first, inv)
-	chk(mkAuth(phN, lcS, nil, nil), &repIntent, oob)
-	chk(ordTree, nil, oob)
-	chk(ordTree, &repIntent, inv)
-	chk(mdbx.TreeAuthorityV1{}, nil, inv)
-	chk(badCarrierTree, nil, inv)
-	chk(badProgTree, &first, inv)
-	chk(kindMisTree, &first, inv)
+	type rtTC struct {
+		tr mdbx.TreeAuthorityV1
+		o  *ImageSourceIntentV1
+		w  ImageSourceRouteV1
+	}
+	for _, tc := range append([]rtTC{{genTree, nil, ImageSourceRouteOrdinaryGenesisReplayV1}, {genTree, &first, inv}, {mkAuth(phN, lcR, &pending, nil), nil, mis}},
+		rtTC{mkAuth(phN, lcR, &archProf, nil), &repIntent, inv}, rtTC{repCarReplay, &repIntent, inv}, rtTC{mkAuth(phN, lcS, nil, nil), &first, inv},
+		rtTC{mkAuth(phN, lcS, nil, nil), &repIntent, oob}, rtTC{ordTree, nil, oob}, rtTC{ordTree, &repIntent, inv},
+		rtTC{mdbx.TreeAuthorityV1{}, nil, inv}, rtTC{badCarrierTree, nil, inv}, rtTC{badProgTree, &first, inv}, rtTC{kindMisTree, &first, inv}) {
+		chk(tc.tr, tc.o, tc.w)
+	}
 	for _, rawTC := range []struct {
 		r []byte
 		o *ImageSourceIntentV1
@@ -412,25 +410,26 @@ func TestImagePrefixSessionV1Lifecycle(t *testing.T) {
 	cpArchZero, cpArchQ1, cpArchComp := testValidCheckpoint(archInt, mdbx.TreeProgressPartialV1, false, &qZero), testValidCheckpoint(archInt, mdbx.TreeProgressPartialV1, true, &qOne), testValidCheckpoint(archInt, mdbx.TreeProgressCompleteV1, true, &qFull)
 	tokA, tokB, typedNil, wrapUncomp, arrUncomp := new(int), new(int), (*int)(nil), struct{ X any }{[]int{1}}, [1]any{[]int{1}}
 	tOld, tNew, tUnk := mdbx.CommitTruthOld, mdbx.CommitTruthNew, mdbx.CommitTruthUnknown
-	sOld, eOld := newImagePrefixSessionV1(tOld, nil, tokA, cp0)
-	if sIO, eIO := newImagePrefixSessionV1(tNew, errors.New("io"), tokA, cp0); eOld == nil || sOld != nil || eIO == nil || sIO != nil {
-		t.Fatalf("mint refused fail: (%+v,%v) (%+v,%v)", sOld, eOld, sIO, eIO)
+	type mintBad struct {
+		tr  mdbx.CommitTruth
+		err error
+		tok any
+		cp  ImageCheckpointV1
 	}
-	for _, tk := range []any{nil, []int{1}, typedNil, wrapUncomp, arrUncomp} {
-		if s, err := newImagePrefixSessionV1(tNew, nil, tk, cp0); err == nil || s != nil {
-			t.Fatalf("mint tok refused fail: (%+v, %v)", s, err)
-		}
-	}
-	for _, cp := range []ImageCheckpointV1{{}, cpEmpty0Term, cpComp, cpArchQ1} {
-		if s, err := newImagePrefixSessionV1(tNew, nil, tokA, cp); err == nil || s != nil {
-			t.Fatalf("mint cp refused fail: (%+v, %v)", s, err)
+	for i, mc := range append([]mintBad{{tOld, nil, tokA, cp0}, {tNew, errors.New("io"), tokA, cp0}},
+		mintBad{tNew, nil, nil, cp0}, mintBad{tNew, nil, []int{1}, cp0}, mintBad{tNew, nil, typedNil, cp0}, mintBad{tNew, nil, wrapUncomp, cp0}, mintBad{tNew, nil, arrUncomp, cp0},
+		mintBad{tNew, nil, tokA, ImageCheckpointV1{}}, mintBad{tNew, nil, tokA, cpEmpty0Term}, mintBad{tNew, nil, tokA, cpComp}, mintBad{tNew, nil, tokA, cpArchQ1}) {
+		if s, err := newImagePrefixSessionV1(mc.tr, mc.err, mc.tok, mc.cp); err == nil || s != nil {
+			t.Fatalf("mint refused[%d]: (%+v, %v)", i, s, err)
 		}
 	}
 	nilSess, zeroSess := (*ImagePrefixSessionV1)(nil), ImagePrefixSessionV1{}
 	nilSess.Invalidate()
+	_, _, eNilAdv := nilSess.advance(tNew, nil, tokA, cp0, cp1)
+	_, _, eZeroAdv := zeroSess.advance(tNew, nil, tokA, cp0, cp1)
 	s0, errMint := newImagePrefixSessionV1(tNew, nil, tokA, cp0)
 	s1, done1, errAdv1 := s0.advance(tNew, nil, tokA, cp0, cp1)
-	if nilSess.IsValid() || zeroSess.IsValid() || !errors.Is(zeroSess.MatchesLineage(tokA, cp0), errImageSessionInvalid) || errMint != nil || errAdv1 != nil || done1 || s1 == nil || !s1.IsValid() || s0.IsValid() || s1.MatchesLineage(tokA, cp1) != nil {
+	if nilSess.IsValid() || zeroSess.IsValid() || !errors.Is(zeroSess.MatchesLineage(tokA, cp0), errImageSessionInvalid) || !errors.Is(eNilAdv, errImageSessionInvalid) || !errors.Is(eZeroAdv, errImageSessionInvalid) || errMint != nil || errAdv1 != nil || done1 || s1 == nil || !s1.IsValid() || s0.IsValid() || s1.MatchesLineage(tokA, cp1) != nil {
 		t.Fatalf("nil/zero/advance fail: (%v,%v,%v)", errMint, done1, errAdv1)
 	}
 	cp2Low, cp2High, cp2BadDest, cp2DiffInt, cp2DropBytes := cp2, cp2, cp2, cp2, cp2
@@ -448,7 +447,9 @@ func TestImagePrefixSessionV1Lifecycle(t *testing.T) {
 	cpK1 := cpK2
 	cpK1.EntryCount, cpK1.LogicalBytes, cpK1.Frontier = 1, 56, ImageFrontierStateV1{LeafDigest: canonicalUTXORoot(map[Outpoint]UtxoEntry{kE0.Outpoint: kE0.Entry, kE1.Outpoint: kE1.Entry})}
 	assertSessionAdvanceFails(t, tokA, cpK1, cpK2, tNew, nil, errImageSessionInvalid)
-	if !errors.Is(s1.MatchesLineage(tokB, cp1), errImageSessionInvalid) || !errors.Is(s1.MatchesLineage(wrapUncomp, cp1), errImageSessionInvalid) || !errors.Is(s1.MatchesLineage(arrUncomp, cp1), errImageSessionInvalid) || !errors.Is(s1.MatchesLineage(tokA, cp1Tamper), errImageSessionInvalid) || !errors.Is(s1.MatchesLineage(tokA, ImageCheckpointV1{}), errImageSessionInvalid) || !s1.IsValid() {
+	_, _, eMisTok := s1.advance(tNew, nil, tokB, cp1, cp2)
+	_, _, eMisCP := s1.advance(tNew, nil, tokA, cp1Tamper, cp2)
+	if !errors.Is(s1.MatchesLineage(tokB, cp1), errImageSessionInvalid) || !errors.Is(s1.MatchesLineage(wrapUncomp, cp1), errImageSessionInvalid) || !errors.Is(s1.MatchesLineage(arrUncomp, cp1), errImageSessionInvalid) || !errors.Is(s1.MatchesLineage(tokA, cp1Tamper), errImageSessionInvalid) || !errors.Is(s1.MatchesLineage(tokA, ImageCheckpointV1{}), errImageSessionInvalid) || !errors.Is(eMisTok, errImageSessionInvalid) || !errors.Is(eMisCP, errImageSessionInvalid) || !s1.IsValid() {
 		t.Fatalf("active lineage mismatch or mutated valid session")
 	}
 	s2, done2, errAdv2 := s1.advance(tNew, nil, tokA, cp1, cp2)
@@ -468,5 +469,37 @@ func TestImagePrefixSessionV1Lifecycle(t *testing.T) {
 	sEnd, doneEnd, errEnd := sEmpty.advance(tNew, nil, tokA, cpEmpty0, cpEmpty0Term)
 	if errDone != nil || !doneTerm || sDone != nil || s2.IsValid() || alias.IsValid() || doneAlias || !errors.Is(eAlias, errImageSessionInvalid) || errEnd != nil || !doneEnd || sEnd != nil || sEmpty.IsValid() {
 		t.Fatalf("terminal/empty = (%v,%v,%v,%v,%v,%v)", doneTerm, errDone, doneAlias, eAlias, doneEnd, errEnd)
+	}
+	sRace, _ := newImagePrefixSessionV1(tNew, nil, tokA, cp1)
+	raceAlias, start, resCh, wins, errs := *sRace, make(chan struct{}), make(chan error, 2), 0, 0
+	var wg sync.WaitGroup
+	for _, h := range []*ImagePrefixSessionV1{sRace, &raceAlias} {
+		wg.Go(func() {
+			<-start
+			nxt, done, err := h.advance(tNew, nil, tokA, cp1, cp2)
+			if (err == nil && (done || nxt == nil || !nxt.IsValid() || nxt.MatchesLineage(tokA, cp2) != nil)) || (err != nil && (done || nxt != nil)) {
+				err = errors.New("unexpected advance result")
+			}
+			resCh <- err
+		})
+	}
+	close(start)
+	wg.Wait()
+	for range 2 {
+		if err := <-resCh; err == nil {
+			wins++
+		} else if errors.Is(err, errImageSessionInvalid) {
+			errs++
+		}
+	}
+	if wins != 1 || errs != 1 || sRace.IsValid() || raceAlias.IsValid() {
+		t.Fatalf("concurrent advance = (%d,%d,%v,%v)", wins, errs, sRace.IsValid(), raceAlias.IsValid())
+	}
+	sInv, _ := newImagePrefixSessionV1(tNew, nil, tokA, cp0)
+	invAlias := *sInv
+	zeroSess.Invalidate()
+	sInv.Invalidate()
+	if _, _, eInv := (&invAlias).advance(tNew, nil, tokA, cp0, cp1); sInv.IsValid() || invAlias.IsValid() || !errors.Is(invAlias.MatchesLineage(tokA, cp0), errImageSessionInvalid) || !errors.Is(eInv, errImageSessionInvalid) {
+		t.Fatalf("invalidate failed: (%v,%v,%v)", sInv.IsValid(), invAlias.IsValid(), eInv)
 	}
 }
