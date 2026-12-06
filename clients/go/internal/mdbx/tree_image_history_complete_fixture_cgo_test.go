@@ -125,6 +125,15 @@ func thcCaseSetup(tag uint8, salt byte, t4Recs []treeImageRecordLaw, t4Extra []M
 	return nil, thcTag3Records(salt, 4, false), StorageProfileArchiveV1, TreeProgressPartialV1
 }
 
+func thcAssertCommitNew(t *testing.T, res tsResult) {
+	t.Helper()
+	res.tuple(t, CommitTruthNew, UpdateStageCommitMayHaveCrossed, -1)
+	ce, ok := any(res.err).(*CommitError)
+	if !ok || ce.Truth != CommitTruthNew || ce.ReadbackCause != nil {
+		t.Fatalf("got err %T (%v), want CommitError(CommitTruthNew, nil cause)", res.err, res.err)
+	}
+}
+
 func thcAssertCommitUnknown(t *testing.T, res tsResult, wantCause bool) *CommitError {
 	t.Helper()
 	res.tuple(t, CommitTruthUnknown, UpdateStageCommitMayHaveCrossed, -1)
@@ -194,13 +203,25 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 		s, path, o, _ := thcSeedStore(t, StorageProfileArchiveV1, []byte{1}, nil, nil)
 		treeNativeSeed(t, s, 0, recs[3].rows[0].key, recs[3].rows[0].literal)
 		newRaw := thcEncodeAuthority(t, thcReplayAuthority(StorageProfileArchiveV1, TreeProgressCompleteV1, []byte{2}, nil))
-		thcCommitValidTag4(t, s, o, newRaw, recs)
+		obs, obsErr := FixturePairReadObservation(s, nil, func() { thcCommitValidTag4(t, s, o, newRaw, recs) })
+		mustEnvironment(t, obsErr)
+		if obs.Writes != 4 {
+			t.Fatalf("present 0x12 evidence writes = %d, want 4", obs.Writes)
+		}
 		reopened := tsReopen(t, s, path)
 		tsRead(t, reopened, TreeSchemaV1DBIs()[0], recs[3].rows[0].key, recs[3].rows[0].literal)
 
+		s2Ctrl, o2Ctrl, newRaw2Ctrl := thcSeedNew(t, nil, TreeProgressCompleteV1)
+		treeNativeSeed(t, s2Ctrl, 0, recs[3].rows[0].key, recs[3].rows[0].literal)
+		var ctrlOut tiOutcome
+		_, ctrlErr := fixtureLargeFault(s2Ctrl, 12, 0, thcMetaKey(0x10, 3), func() { ctrlOut = thcRunImage(s2Ctrl, o2Ctrl, 4, newRaw2Ctrl, 8, recs, nil) })
+		mustEnvironment(t, ctrlErr)
+		thcAssertCommitNew(t, ctrlOut.r)
+
 		s2, o2, newRaw2 := thcSeedNew(t, nil, TreeProgressCompleteV1)
+		treeNativeSeed(t, s2, 0, recs[3].rows[0].key, recs[3].rows[0].literal)
 		var out tiOutcome
-		_, err := fixtureLargeFault(s2, 6, 0, thcMetaKey(0x10, 3), func() { out = thcRunImage(s2, o2, 4, newRaw2, 8, thcTag4ArchiveRecords(t, dbID, 0x85), nil) })
+		_, err := fixtureLargeFault(s2, 6, 0, thcMetaKey(0x10, 3), func() { out = thcRunImage(s2, o2, 4, newRaw2, 8, recs, nil) })
 		mustEnvironment(t, err)
 		_ = thcAssertCommitUnknown(t, out.r, false)
 	})
@@ -251,11 +272,21 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 				thcAssertConsumedErr(t, sP4, oP4, outP4, UpdateStageWriteStartedDefinitelyPrecommit, EngineStateMismatch, codeProblem, "final update image mismatch")
 
 				sCtrl, oCtrl, newRawCtrl := thcSeedNewProfile(t, StorageProfilePrunedV1, nil, TreeProgressCompleteV1)
-				ctrlOut, ctrlEv := thcTipDriftRun(t, sCtrl, oCtrl, tc.key, tc.val, 7, 0, []byte{2}, 4, newRawCtrl, recsP2, false, false)
-				if ctrlEv.drift != 0 {
-					t.Fatalf("control drift=%d, want 0", ctrlEv.drift)
+				if tc.rank == 2 {
+					ctrlOut, ctrlEv := thcTipDriftRun(t, sCtrl, oCtrl, tc.key, tc.val, 7, 0, []byte{2}, 4, newRawCtrl, recsP2, false, false)
+					if ctrlEv.drift != 0 {
+						t.Fatalf("control drift=%d, want 0", ctrlEv.drift)
+					}
+					ctrlOut.r.tuple(t, CommitTruthOld, UpdateStageCommitMayHaveCrossed, -1)
+				} else {
+					var ctrlOut tiOutcome
+					ctrlEv, ctrlErr := fixtureLargeFault(sCtrl, 6, tc.rank, thcRank7Key(99, [32]byte{0x77}), func() { ctrlOut = thcRunImage(sCtrl, oCtrl, 4, newRawCtrl, 16, recsP2, nil) })
+					mustEnvironment(t, ctrlErr)
+					if ctrlEv.drift != 1 {
+						t.Fatalf("control drift=%d, want 1", ctrlEv.drift)
+					}
+					thcAssertCommitNew(t, ctrlOut.r)
 				}
-				ctrlOut.r.tuple(t, CommitTruthOld, UpdateStageCommitMayHaveCrossed, -1)
 
 				sP5, oP5, newRawP5 := thcSeedNewProfile(t, StorageProfilePrunedV1, nil, TreeProgressCompleteV1)
 				var p5Out tiOutcome
@@ -305,21 +336,27 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 			obs   PairReadObservation
 			calls uint32
 		}
+		extraMuts := func() []Mutation {
+			var extra []Mutation
+			for h := uint64(10); h < 16; h++ {
+				_, hash := thcHeaderAndHash(0xc0 + byte(h))
+				extra = append(extra, thcQuartetMuts(thcQuartetRecord(h, hash, false).rows)...)
+			}
+			return thcSortMuts(extra)
+		}
+		tagSetup := func(tag uint8, salt byte) (TreeProgressKindV1, []treeImageRecordLaw) {
+			if tag == 4 {
+				return TreeProgressCompleteV1, thcTag4ArchiveRecords(t, dbID, salt)
+			}
+			return TreeProgressPartialV1, thcTag3Records(salt, 4, false)
+		}
 		measure := func(tag uint8, commitFault bool, seedExtra bool) readSignature {
 			var extra []Mutation
 			if seedExtra {
-				for h := uint64(10); h < 16; h++ {
-					_, hash := thcHeaderAndHash(0xc0 + byte(h))
-					extra = append(extra, thcQuartetMuts(thcQuartetRecord(h, hash, false).rows)...)
-				}
-				extra = thcSortMuts(extra)
+				extra = extraMuts()
 			}
-			s, o, _ := thcSeedNew(t, extra, TreeProgressPartialV1)
-			kind, recs := TreeProgressPartialV1, thcTag3Records(0x90, 4, false)
-			if tag == 4 {
-				kind, recs = TreeProgressCompleteV1, thcTag4ArchiveRecords(t, dbID, 0x90)
-			}
-			newRaw := thcEncodeAuthority(t, thcReplayAuthority(StorageProfileArchiveV1, kind, []byte{2}, nil))
+			kind, recs := tagSetup(tag, 0x90)
+			s, o, newRaw := thcSeedNewProfile(t, StorageProfileArchiveV1, extra, kind)
 			mode := uint32(1)
 			if commitFault {
 				mode = 12
@@ -336,10 +373,7 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 			})
 			mustEnvironment(t, errors.Join(largeErr, obsErr))
 			if commitFault {
-				ce, ok := any(out.r.err).(*CommitError)
-				if !ok || ce.Truth != CommitTruthNew || ce.ReadbackCause != nil {
-					t.Fatalf("crossing commit err = %T (%v), want CommitTruthNew with nil ReadbackCause", out.r.err, out.r.err)
-				}
+				thcAssertCommitNew(t, out.r)
 			} else {
 				out.r.tuple(t, CommitTruthNew, UpdateStageCommitMayHaveCrossed, -1)
 				mustEnvironment(t, out.r.err)
@@ -354,16 +388,22 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 					t.Fatalf("tag %d crossing=%v read set varied: K=0=%+v K>0=%+v", tag, crossing, sig0, sigK)
 				}
 			}
-		}
-		sArch, oArch, _ := thcSeedNew(t, nil, TreeProgressCompleteV1)
-		newArchRaw := thcEncodeAuthority(t, thcReplayAuthority(StorageProfileArchiveV1, TreeProgressCompleteV1, []byte{2}, nil))
-		var archOut tiOutcome
-		_, archErr := fixtureLargeFault(sArch, 29, 0, thcMetaKey(0x10, 99), func() {
-			archOut = thcRunImage(sArch, oArch, 4, newArchRaw, 8, thcTag4ArchiveRecords(t, dbID, 0x92), nil)
-		})
-		mustEnvironment(t, archErr)
-		if ce, ok := any(archOut.r.err).(*CommitError); !ok || ce.Truth != CommitTruthNew || ce.ReadbackCause != nil {
-			t.Fatalf("Tag 4 ARCHIVE P5 err = %T (%v), want CommitTruthNew without non-meta seeks", archOut.r.err, archOut.r.err)
+			for _, probe := range []struct {
+				mode uint32
+				rank uint8
+			}{{29, 0}, {20, 2}, {20, 7}} {
+				kind, recs := tagSetup(tag, 0x92+byte(probe.rank))
+				s, o, newRaw := thcSeedNewProfile(t, StorageProfileArchiveV1, extraMuts(), kind)
+				var out tiOutcome
+				ev, err := fixtureLargeFault(s, probe.mode, probe.rank, thcMetaKey(0x10, 99), func() {
+					out = thcRunImage(s, o, tag, newRaw, 8, recs, nil)
+				})
+				mustEnvironment(t, err)
+				if ev.gets != 0 {
+					t.Fatalf("tag %d mode %d rank %d prefix gets = %d, want 0", tag, probe.mode, probe.rank, ev.gets)
+				}
+				thcAssertCommitNew(t, out.r)
+			}
 		}
 	})
 
@@ -833,6 +873,15 @@ func TestTreeImageHistoryCompleteFixtureFaultBranches(t *testing.T) {
 		seekAfterFF, liveAfterFF, err := treeReverseSeekV1(&buf, ffMax, 8, uint64(maxKey), nil, math.MaxUint64)
 		if err != nil || liveAfterFF != 0 || seekAfterFF != nil {
 			t.Fatalf("seek after 0xff maxKey = (%x, live=%d, %v), want (nil, 0, nil)", seekAfterFF, liveAfterFF, err)
+		}
+		carryMax := make([]byte, maxKey)
+		binary.BigEndian.PutUint64(carryMax[:8], 3)
+		carryMax[maxKey-3], carryMax[maxKey-2], carryMax[maxKey-1] = 0x01, 0xff, 0xff
+		seekCarry, liveCarry, err := treeReverseSeekV1(&buf, carryMax, 8, uint64(maxKey), nil, math.MaxUint64)
+		wantCarry := bytes.Clone(carryMax[:maxKey-2])
+		wantCarry[len(wantCarry)-1] = 0x02
+		if err != nil || len(seekCarry) != maxKey-2 || liveCarry != uint64(maxKey-2) || !bytes.Equal(seekCarry, wantCarry) {
+			t.Fatalf("seek carry maxKey = (%x, len=%d, live=%d, %v), want (%x, %d, %d, nil)", seekCarry, len(seekCarry), liveCarry, err, wantCarry, maxKey-2, maxKey-2)
 		}
 
 		sBoth, _, _, _ := thcSeedStore(t, StorageProfilePrunedV1, []byte{1}, nil, nil)

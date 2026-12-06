@@ -53,7 +53,7 @@ type TreeImageRecordV1 struct {
 // OLD 0x02 native result and length checks precede funding OLD 0x02, which can return EngineCapacity (-30417) before OLD 0x02 decoding returns EngineIntegrity (-30796).
 // On absent OLD 0x02, Tag 1 first-install checks descriptor and authority (InvalidInput) before fixed hold and record/read funding (EngineCapacity); Tags 2, 3, and 4 return InvalidInput/update/EINVAL.
 // On present OLD 0x02 (Tags 1 retry, 2, 3, and 4), OLD 0x02 integrity decoding (EngineIntegrity) and envelope admission (InvalidInput) precede fixed hold growth, RecordLimit, and record/read funding (EngineCapacity -30417).
-// With present OLD 0x02, Tags 3 and 4 require REPLAY/RECOVERY_REQUIRED/IMAGE/PARTIAL and zero Replay.Cursor (Tag 3 requires StorageProfileArchiveV1/TreeProgressPartialV1; Tag 4 requires TreeProgressCompleteV1);
+// With present OLD 0x02, Tags 3 and 4 require OLD REPLAY/RECOVERY_REQUIRED/IMAGE/PARTIAL and zero Replay.Cursor (with OLD StorageProfileArchiveV1 for Tag 3); NEW keeps TreeProgressPartialV1 for Tag 3 and transitions to TreeProgressCompleteV1 for Tag 4;
 // incompatible envelopes or post-clone fingerprint or envelope changes return InvalidInput/update/EINVAL.
 // In present-authority modes (Tags 1 retry, 2, 3, and 4), unexpected presence of a BeforePresent == false row returns EngineStateMismatch (-30799) and unexpected absence of a BeforePresent == true row returns EngineStateMismatch (-30798);
 // in Tags 3 and 4, content mismatch on a BeforePresent == true row also returns EngineStateMismatch (-30799).

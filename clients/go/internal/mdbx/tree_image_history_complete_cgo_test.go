@@ -731,23 +731,29 @@ func TestTreeImageHistoryCompleteAllocBounds(t *testing.T) {
 			hold := bc.holdFrom(uint64(len(old02)))
 			var opErr, lastErr error
 			called := 0
-			allocs := testing.AllocsPerRun(20, func() {
-				opErr = o.WithOperation(LaneOperation, func(a *OperationAccount) error {
-					call := func() error {
-						called++
-						_, _, _, lastErr = s.UpdateImageV1(a, func(*Reader) (TreeImagePublicationV1, error) {
-							return thcPub(bc.tag, bc.auth, 8, thcYieldRecs(bc.recs, nil)), nil
-						})
-						return nil
+			res := testing.Benchmark(func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					err := o.WithOperation(LaneOperation, func(a *OperationAccount) error {
+						call := func() error {
+							called++
+							_, _, _, lastErr = s.UpdateImageV1(a, func(*Reader) (TreeImagePublicationV1, error) {
+								return thcPub(bc.tag, bc.auth, 8, thcYieldRecs(bc.recs, nil)), nil
+							})
+							return nil
+						}
+						if hold == 0 {
+							return call()
+						}
+						return a.WithReservation(hold, call)
+					})
+					if err != nil && opErr == nil {
+						opErr = err
 					}
-					if hold == 0 {
-						return call()
-					}
-					return a.WithReservation(hold, call)
-				})
+				}
 			})
-			if opErr != nil || called == 0 || allocs > 64 {
-				t.Fatalf("alloc check %s = (opErr=%v, called=%d, allocs=%v)", bc.name, opErr, called, allocs)
+			if opErr != nil || called == 0 || res.N == 0 || res.AllocsPerOp() > 64 || res.AllocedBytesPerOp() >= 1<<16 {
+				t.Fatalf("alloc check %s = (opErr=%v, called=%d, N=%d, allocs=%d, bytes=%d)", bc.name, opErr, called, res.N, res.AllocsPerOp(), res.AllocedBytesPerOp())
 			}
 			if bc.wantCap {
 				tircAssertEngineErr(t, lastErr, EngineCapacity, -30417)

@@ -748,7 +748,9 @@ func TestTreeImageHistoryCompleteLawStream(t *testing.T) {
 		{"tag 4 wrong counter gen", 4, StorageProfileArchiveV1, 8, mut4A(func(r []treeImageRecordLaw) { r[1].rows[0].key = thcMetaKey(0x10, 99) }), 1, errTreeImageInvalid},
 		{"tag 4 wrong lag counter gen", 4, StorageProfileArchiveV1, 8, mut4A(func(r []treeImageRecordLaw) { r[1].rows[1].key = thcMetaKey(0x10, 99) }), 1, errTreeImageInvalid},
 		{"tag 4 wrong lag binding gen", 4, StorageProfileArchiveV1, 8, mut4A(func(r []treeImageRecordLaw) { r[2].rows[1].key = thcMetaKey(0x11, 99) }), 2, errTreeImageInvalid},
-		{"tag 4 mixed 0x10 and 0x11 keys", 4, StorageProfileArchiveV1, 8, mut4A(func(r []treeImageRecordLaw) { r[1].rows[1].key = thcMetaKey(0x11, 4) }), 1, errTreeImageInvalid},
+		{"tag 4 mixed 0x10 and 0x11 keys", 4, StorageProfileArchiveV1, 8, mut4A(func(r []treeImageRecordLaw) {
+			r[1].rows[1].key, r[1].rows[1].literal = r[2].rows[1].key, r[2].rows[1].literal
+		}), 1, errTreeImageInvalid},
 		{"tag 4 duplicate 0x12 evidence", 4, StorageProfileArchiveV1, 8, append(thcTag4ArchiveRecords(t, dbID, 0x22), t4A[3]), 4, errTreeImageInvalid},
 		{"tag 4 unequal counter literals", 4, StorageProfileArchiveV1, 8, mut4A(func(r []treeImageRecordLaw) { r[1].rows[1].literal = append(make([]byte, 15), 1) }), 1, errTreeImageInvalid},
 		{"tag 4 mismatched binding digest", 4, StorageProfileArchiveV1, 8, makePairBindMismatch(TreeOriginalLagV1, func(b *RootBindingV1) { b.RootDigest[0] ^= 0xff }), 2, errTreeImageInvalid},
@@ -803,6 +805,15 @@ func TestTreeImageHistoryCompleteLawStream(t *testing.T) {
 		stProf.seenCounters, stProf.seenBindings, stProf.seenEvidence, stProf.quartetCount = true, true, true, 1
 		if !errors.Is(stProf.finish(), errTreeImageInvalid) {
 			t.Fatalf("got %v, want errTreeImageInvalid for invalid profile 0", stProf.finish())
+		}
+	})
+
+	t.Run("classifyTag4Pair rejects mixed 0x10 and 0x11 prefixes", func(t *testing.T) {
+		stMix := newTreeImageHCStreamLaw(4, dbID, thcTarget(StorageProfileArchiveV1), 8)
+		mixLag := t4A[2].rows[1]
+		mixLag.key = thcMetaKey(0x10, 4)
+		if err := stMix.classifyTag4Pair(t4A[2].rows[0], mixLag); !errors.Is(err, errTreeImageInvalid) {
+			t.Fatalf("got %v, want errTreeImageInvalid for mixed 0x11 and 0x10 pair", err)
 		}
 	})
 
