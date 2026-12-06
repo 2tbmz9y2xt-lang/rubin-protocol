@@ -190,12 +190,19 @@ func TestTreeImageRetryChunkRefusalsAndRetryV1(t *testing.T) {
 	out := tircRunPub(s, o, 0, 2, chunk2Auth, 1, []treeImageRecordLaw{tircCounterRec(5, 6, true, one16), tircUTXORec(5, 6, 2, false, treeImageAfterLiteral, utxoVal)})
 	tircAssertEngineErr(t, out.r.err, EngineCapacity, -30417)
 	retryUnchanged(out)
-	for _, tag := range []uint8{3, 4} {
+	chunk2Decoded, err := DecodeTreeAuthorityV1(chunk2Auth)
+	mustEnvironment(t, err)
+	chunk2Decoded.Progress.Kind = TreeProgressCompleteV1
+	tag3RefusedAuth := tircEncode(t, chunk2Decoded)
+	for _, tc := range []struct {
+		tag  uint8
+		auth []byte
+	}{{3, tag3RefusedAuth}, {4, chunk2Auth}} {
 		replays := 0
-		out = tircCallPublicationV1(s, o, 0, tircPublicationV1(tag, chunk2Auth, 1, nil, &replays))
+		out = tircCallPublicationV1(s, o, 0, tircPublicationV1(tc.tag, tc.auth, 1, nil, &replays))
 		tiInvalidBatch(t, out.r.err)
 		if replays != 0 {
-			t.Fatalf("tag %d replays = %d, want 0", tag, replays)
+			t.Fatalf("tag %d replays = %d, want 0", tc.tag, replays)
 		}
 		retryUnchanged(out)
 	}

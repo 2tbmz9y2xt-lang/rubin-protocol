@@ -9,6 +9,7 @@ import "C"
 
 import (
 	"bytes"
+	"encoding/binary"
 	"math"
 	"runtime"
 	"slices"
@@ -1160,22 +1161,42 @@ func treeKeyRangeEmptyV1(txn *C.MDBX_txn, dbi C.MDBX_dbi, prefix []byte, budget 
 
 // treeNextKeyInPrefixV1 borrows the next key >= seek from the transaction without using its value.
 func treeNextKeyInPrefixV1(txn *C.MDBX_txn, dbi C.MDBX_dbi, prefix, seek []byte, budget *treePairReadBudgetV1, limit uint64) ([]byte, bool, error) {
-	image, _, ok, err := treeNextImagesV1(txn, dbi, seek)
-	if err != nil || !ok {
-		return nil, false, err
+	k, _, ok, err := treeNextEntryInPrefixV1(txn, dbi, prefix, seek, 0, 0, budget, limit)
+	return k, ok, err
+}
+
+// treeCoverSumV1 charges liveOverhead + n to budget/limit without uint64 wrap.
+func treeCoverSumV1(budget *treePairReadBudgetV1, liveOverhead, n, limit uint64) error {
+	if liveOverhead > math.MaxUint64-n {
+		return errOperationReservationCapacity
 	}
-	err = budget.coverV1(uint64(image.length), limit)
+	return budget.coverV1(liveOverhead+n, limit)
+}
+
+// treeNextEntryInPrefixV1 reads and covers liveOverhead + next key length >= seek in prefix without borrowing its value.
+func treeNextEntryInPrefixV1(txn *C.MDBX_txn, dbi C.MDBX_dbi, prefix, seek []byte, maxKey, liveOverhead uint64, budget *treePairReadBudgetV1, limit uint64) ([]byte, updateImage, bool, error) {
+	image, valImg, ok, err := treeNextImagesV1(txn, dbi, seek)
 	if err != nil {
-		return nil, false, err
+		return nil, updateImage{}, false, err
+	}
+	if !ok {
+		return nil, updateImage{}, false, nil
+	}
+	if maxKey > 0 && uint64(image.length) > maxKey {
+		return nil, updateImage{}, false, updateNativeInvariant("mdbx_get returned invalid result shape")
+	}
+	err = treeCoverSumV1(budget, liveOverhead, uint64(image.length), limit)
+	if err != nil {
+		return nil, updateImage{}, false, err
 	}
 	key, _ := treeBorrowV1(image)
 	if bytes.Compare(key.value, seek) < 0 {
-		return nil, false, updateNativeInvariant("mdbx_get returned invalid result shape")
+		return nil, updateImage{}, false, updateNativeInvariant("mdbx_get returned invalid result shape")
 	}
 	if !bytes.HasPrefix(key.value, prefix) {
-		return nil, false, nil
+		return nil, updateImage{}, false, nil
 	}
-	return key.value, true, nil
+	return key.value, valImg, true, nil
 }
 
 // rangeEmptyV1 checks prefix emptiness in the section's write txn under pairReadLimit.
@@ -1211,12 +1232,13 @@ func (t *treeSectionV1) imageMergeOpsV1(candidate *C.MDBX_txn) treeImageMergeOps
 }
 
 type treeImageReadOpsV1 struct {
-	oldEqual       func(dbi DBI, key []byte) (bool, error)
-	newEqual       func(dbi DBI, key, literal []byte) (bool, error)
-	newAbsentEqual func(dbi DBI, key []byte) (bool, error)
-	rangeEmpty     func(rank uint8, prefix []byte) (bool, error)
-	keyRangeEmpty  func(rank uint8, prefix []byte) (bool, error)
-	merge          treeImageMergeOpsV1
+	oldEqual            func(dbi DBI, key []byte) (bool, error)
+	newEqual            func(dbi DBI, key, literal []byte) (bool, error)
+	newAbsentEqual      func(dbi DBI, key []byte) (bool, error)
+	rangeEmpty          func(rank uint8, prefix []byte) (bool, error)
+	keyRangeEmpty       func(rank uint8, prefix []byte) (bool, error)
+	reversePrefixCounts func(targetCur, targetLag, maxKey uint64) ([4]uint64, error)
+	merge               treeImageMergeOpsV1
 }
 
 type treeImageCommitBoxV1 struct {
@@ -1250,6 +1272,9 @@ func (t *treeSectionV1) newImageReadOpsV1(read *C.MDBX_txn) treeImageReadOpsV1 {
 		keyRangeEmpty: func(rank uint8, prefix []byte) (bool, error) {
 			return treeKeyRangeEmptyV1(read, t.handles[rank], prefix, nil, t.pairReadLimit)
 		},
+		reversePrefixCounts: func(targetCur, targetLag, maxKey uint64) ([4]uint64, error) {
+			return treeCountReversePairV1(read, t.handles, targetCur, targetLag, maxKey, nil, t.pairReadLimit)
+		},
 		merge: t.imageMergeOpsV1(read),
 	}
 }
@@ -1276,4 +1301,134 @@ func (t *treeSectionV1) commitImageV1(box *treeImageCommitBoxV1, eval func(ops t
 		box.completed = true
 		return verdict, err
 	})
+}
+
+// imageOldCheckRowV1 verifies ORIGINAL OLD presence and content equality for one row using a single native read.
+func (e *treePublicEntryV1) imageOldCheckRowV1(budget *treePairReadBudgetV1, row Mutation) (bool, error) {
+	actual, err := updateNativeImage(e.old, e.store.dbis[row.DBI.Rank], row.Key)
+	if err != nil {
+		return true, err
+	}
+	err = checkImagePresenceV1(row.BeforePresent, actual.present)
+	if err != nil {
+		return false, err
+	}
+	err = mapImageCapacityErrV1(budget.requireV1(uint64(len(row.Literal))))
+	if err != nil {
+		return false, err
+	}
+	if !row.BeforePresent {
+		return false, nil
+	}
+	expected, err := updateOwnedImage(row.Literal)
+	if err == nil {
+		var eq bool
+		eq, err = updatePairImageEqualV1(actual, expected, false, 0, budget, 0)
+		runtime.KeepAlive(row.Literal)
+		if err == nil && !eq {
+			err = adapterError(operationUpdate, EngineStateMismatch, codeKeyExist, nativeDiagnostic(codeKeyExist), nil)
+		}
+	}
+	return false, mapImageCapacityErrV1(err)
+}
+
+// treeCountReversePairV1 counts stored keys across all four Tag 4 PRUNED prefixes
+// (targetCur/targetLag x rank 2/7) using key-only seeks without short-circuiting.
+func treeCountReversePairV1(txn *C.MDBX_txn, handles [9]C.MDBX_dbi, targetCur, targetLag, maxKey uint64, budget *treePairReadBudgetV1, limit uint64) ([4]uint64, error) {
+	gens, ranks := [2]uint64{targetCur, targetLag}, [2]uint8{2, 7}
+	var counts [4]uint64
+	for i := range 4 {
+		var prefix [8]byte
+		binary.BigEndian.PutUint64(prefix[:], gens[i>>1])
+		n, err := treeCountPrefixKeysV1(txn, handles[ranks[i&1]], prefix, maxKey, budget, limit)
+		if err != nil {
+			return [4]uint64{}, err
+		}
+		counts[i] = n
+	}
+	return counts, nil
+}
+
+// treeCountPrefixKeysV1 counts every key in prefix without borrowing values or exiting early.
+func treeCountPrefixKeysV1(txn *C.MDBX_txn, dbi C.MDBX_dbi, prefix [8]byte, maxKey uint64, budget *treePairReadBudgetV1, limit uint64) (uint64, error) {
+	if maxKey == 0 {
+		maxKey = math.MaxUint64
+	}
+	seek := prefix[:]
+	var nextSeek [64]byte
+	var count, liveSeek uint64
+	for {
+		k, _, ok, err := treeNextEntryInPrefixV1(txn, dbi, prefix[:], seek, maxKey, liveSeek, budget, limit)
+		if err != nil {
+			return 0, err
+		}
+		if !ok {
+			return count, nil
+		}
+		count++
+		seek, liveSeek, err = treeReverseSeekV1(&nextSeek, k, len(prefix), maxKey, budget, limit)
+		if err != nil {
+			return 0, err
+		}
+		if seek == nil {
+			return count, nil
+		}
+	}
+}
+
+// treeReverseSeekV1 builds the strict successor seek key after k within prefixLen and maxKey,
+// charging len(k) + len(seek) against budget/limit before any heap allocation outside buf.
+func treeReverseSeekV1(buf *[64]byte, k []byte, prefixLen int, maxKey uint64, budget *treePairReadBudgetV1, limit uint64) ([]byte, uint64, error) {
+	n := len(k) + 1
+	if uint64(len(k)) >= maxKey {
+		n = len(k)
+		for n > prefixLen && k[n-1] == 0xff {
+			n--
+		}
+		if n == prefixLen {
+			return nil, 0, nil
+		}
+	}
+	var seek []byte
+	var liveSeek uint64
+	if n <= len(buf) {
+		seek = buf[:n]
+	} else {
+		if err := treeCoverSumV1(budget, uint64(len(k)), uint64(n), limit); err != nil {
+			return nil, 0, err
+		}
+		seek, liveSeek = make([]byte, n), uint64(n)
+	}
+	copy(seek, k)
+	if n > len(k) {
+		seek[n-1] = 0
+	} else {
+		seek[n-1]++
+	}
+	return seek, liveSeek, nil
+}
+
+// checkPrunedReverseCountsV1 verifies all four Tag 4 PRUNED prefixes hold want keys on write
+// (and on old when checkOld is true), completing both scans before returning EngineStateMismatch.
+func (t *treeSectionV1) checkPrunedReverseCountsV1(targetCur, targetLag, maxKey, want uint64, checkOld bool, diag string) error {
+	budget := treePairReadBudgetV1{credit: t.pairReadLimit, ledger: t.ledger}
+	defer t.publishReadV1(&budget)
+	wantAll := [4]uint64{want, want, want, want}
+	writeCounts, err := treeCountReversePairV1(t.write, t.handles, targetCur, targetLag, maxKey, &budget, 0)
+	if err != nil {
+		return err
+	}
+	oldEqual := true
+	if checkOld {
+		var oldCounts [4]uint64
+		oldCounts, err = treeCountReversePairV1(t.old, t.handles, targetCur, targetLag, maxKey, &budget, 0)
+		if err != nil {
+			return err
+		}
+		oldEqual = oldCounts == wantAll
+	}
+	if writeCounts != wantAll || !oldEqual {
+		return adapterError(operationUpdate, EngineStateMismatch, codeProblem, diag, nil)
+	}
+	return nil
 }

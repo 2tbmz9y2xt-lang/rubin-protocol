@@ -20,22 +20,26 @@ const (
 	imageRangeWindowBytesV1   uint64 = 2 * (44 + 65560)
 )
 
-// TreeImagePublicationV1 is the result of the UpdateImageV1 planner. The planner and each Replay get a fresh Reader on ORIGINAL OLD.
-// The synchronous yield latches its first refusal. Replay exit closes admission before outstanding calls drain.
+// TreeImagePublicationV1 is the result of the UpdateImageV1 planner. Tag 1 is first-install or retry, Tag 2 is chunk,
+// Tag 3 is HISTORY, and Tag 4 is COMPLETE. The planner and each Replay pass receive a fresh Reader on ORIGINAL OLD.
+// The synchronous yield latches its first refusal; Replay exit closes admission before draining active yields.
 type TreeImagePublicationV1 struct {
+	// Tag selects the IMAGE mode: 1 (first-install or retry), 2 (chunk), 3 (HISTORY), or 4 (COMPLETE).
 	Tag uint8
 	// Authority must remain stable during engine reads and pass DecodeTreeAuthorityV1.
-	// Retry and chunk require the owned copy to match the first fingerprint.
+	// All present-authority modes (Tags 1, 2, 3, and 4) require the owned copy to match the initial SHA3-256 fingerprint and envelope rules.
 	Authority []byte
 	// RecordLimit is admitted when positive and bounds the number of yielded records per pass.
 	RecordLimit uint64
-	// Replay is non-nil and yields the same ordered records and bytes on each pass. It may reuse record buffers between yields.
+	// Replay is non-nil and yields the same ordered Kind 1..4 records and bytes on each pass. It may reuse record buffers between yields.
 	Replay func(*Reader, func(TreeImageRecordV1) error) error
 }
 
-// TreeImageRecordV1 is the record union passed to the yield callback of TreeImagePublicationV1.Replay:
-// Kind 1 carries a role Mutation pair in Rows[0..1] with Rows[2..3] and Consulted Go-zero.
-// Only first-install also admits Kind 4, which carries Consulted with Rows[0..3] Go-zero.
+// TreeImageRecordV1 is the closed 4-kind record union passed to the yield callback of TreeImagePublicationV1.Replay:
+// Kind 1 carries a role or meta Mutation pair in Rows[0..1] (Tag 1 and Tag 2 pairs; Tag 4 0x10 counters and 0x11 bindings) with Rows[2..3] and Consulted Go-zero;
+// Kind 2 carries a rank 2 and rank 7 quartet in Rows[0..3] with Consulted Go-zero (Tag 3 and Tag 4 StorageProfilePrunedV1; rejected on Tag 4 StorageProfileArchiveV1);
+// Kind 3 carries one shared row in Rows[0] with Rows[1..3] and Consulted Go-zero (Tag 3 rank 3 headers and rank 4 bodies; Tag 4 StorageProfilePrunedV1 0x12 evidence and rank 3 headers; Tag 4 StorageProfileArchiveV1 admits only 0x12 evidence);
+// Kind 4 carries Consulted with Rows[0..3] Go-zero (Tag 1 first-install, Tag 3, and Tag 4; rejected on Tag 1 retry and Tag 2).
 type TreeImageRecordV1 struct {
 	Kind      uint8
 	Rows      [4]Mutation
@@ -43,18 +47,20 @@ type TreeImageRecordV1 struct {
 }
 
 // UpdateImageV1 executes one IMAGE publication on a format-3 Store using a LaneOperation account.
-// Tag 1 installs on an empty tree store or retries from a recovery-required source intent. Tag 2 extends partial IMAGE replay.
+// Tag 1 installs on an empty tree store or retries from a recovery-required source intent; Tag 2 extends partial IMAGE replay; Tag 3 runs HISTORY; Tag 4 runs COMPLETE.
 // Argument InvalidInput precedes Concurrency. Store state then yields LocalInvariant, a retained terminal, or InvalidInput on a closed Store.
-// Format StateMismatch precedes snapshot begin and planner errors.
-// After a clean planner, descriptor InvalidInput precedes saved account refusal. OLD 0x02 native result and length checks precede funding.
-// Funding an admitted length such as 67 bytes can return Capacity/update/-30417 before decoding can return Integrity.
-// Decoding precedes mode admission and Replay. Tags 3 and 4 with absent or funded, valid OLD 0x02 return InvalidInput/update/EINVAL.
+// Format StateMismatch precedes snapshot begin and planner errors. After a clean planner, descriptor InvalidInput precedes saved account refusal.
+// OLD 0x02 native result and length checks precede funding OLD 0x02, which can return EngineCapacity (-30417) before OLD 0x02 decoding returns EngineIntegrity (-30796).
+// On absent OLD 0x02, Tag 1 first-install checks descriptor and authority (InvalidInput) before fixed hold and record/read funding (EngineCapacity); Tags 2, 3, and 4 return InvalidInput/update/EINVAL.
+// On present OLD 0x02 (Tags 1 retry, 2, 3, and 4), OLD 0x02 integrity decoding (EngineIntegrity) and envelope admission (InvalidInput) precede fixed hold growth, RecordLimit, and record/read funding (EngineCapacity -30417).
+// With present OLD 0x02, Tags 3 and 4 require OLD REPLAY/RECOVERY_REQUIRED/IMAGE/PARTIAL and zero Replay.Cursor (with OLD StorageProfileArchiveV1 for Tag 3); NEW keeps TreeProgressPartialV1 for Tag 3 and transitions to TreeProgressCompleteV1 for Tag 4;
+// incompatible envelopes or post-clone fingerprint or envelope changes return InvalidInput/update/EINVAL.
+// In present-authority modes (Tags 1 retry, 2, 3, and 4), unexpected presence of a BeforePresent == false row returns EngineStateMismatch (-30799) and unexpected absence of a BeforePresent == true row returns EngineStateMismatch (-30798);
+// in Tags 3 and 4, content mismatch on a BeforePresent == true row also returns EngineStateMismatch (-30799).
 // Results default to OLD/Prewrite/-1. State refusal preserves retained truth. Clean commit returns NEW/CommitMayHaveCrossed/-1.
-// Definite commit refusal returns OLD/WriteStartedDefinitelyPrecommit/-1 without readback. Crossing readback prefers OLD when both images match.
-// It returns UNKNOWN if neither matches or readback fails. CommitError retains any readback failure.
-// A clean commit, or a planner or admission refusal with clean abort, leaves the Store open. Snapshot infrastructure,
-// section, commit, and cleanup failures retain a terminal error even if close is busy. Thread mismatch can poison the Store with a retained transaction.
-// The original panic or Goexit resumes after callbacks expire, snapshots are cleaned up, and the hold is released.
+// Definite commit refusal returns OLD/WriteStartedDefinitelyPrecommit/-1 without readback. Crossing readback prefers OLD when both images match, returns NEW when only NEW matches, else UNKNOWN on mismatch or readback failure (retained on CommitError).
+// A clean commit, or a planner or admission refusal with clean abort, leaves the Store open; snapshot, section, commit, and cleanup failures retain a terminal error even if close is busy.
+// Thread mismatch can poison the Store with a retained transaction. Original panic or Goexit resumes after callbacks expire, snapshots are cleaned up, and the hold is released.
 // Only a clean precommit unwind with no primary failure leaves the Store open.
 // RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8 and Section 6.4.1.9. RUBIN_COMPACT_BLOCKS.md Section 10.
 func (s *Store) UpdateImageV1(account *OperationAccount, planner func(*Reader) (TreeImagePublicationV1, error)) (CommitTruth, UpdateStage, int, error) {
@@ -102,6 +108,9 @@ func (e *treePublicEntryV1) publicationDispatchV1(lane bool, saved error, public
 		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, err, infra)
 	}
 	if oldRaw != nil {
+		if publication.Tag > 2 {
+			return e.dispatchHistoryCompleteV1(oldRaw, inspectedHash, publication)
+		}
 		return e.dispatchPresentImageV1(oldRaw, inspectedHash, publication)
 	}
 	if firstInstallOK {
@@ -128,6 +137,7 @@ func publicationDescriptorV1(lane bool, publication *TreeImagePublicationV1) (bo
 	return firstInstallOK, inspectedHash, true
 }
 
+// imageFixedBytesV1 returns authorityBytes + 4096 + 1184 fixed hold bytes, or capacity failure on uint64 wrap.
 func imageFixedBytesV1(authorityBytes uint64) (uint64, error) {
 	if authorityBytes > math.MaxUint64-imageFixedOverheadBytesV1 {
 		return 0, errOperationReservationCapacity
@@ -157,11 +167,14 @@ func (e *treePublicEntryV1) runFirstInstallV1(publication *TreeImagePublicationV
 	if err != nil || unwind.kind != 0 {
 		return CommitTruthOld, UpdateStagePrewrite, -1, unwind, err
 	}
-	return e.commitFirstInstallV1(publication, authorityBytes, w)
+	return e.commitImageStateV1(&treeImageStateV1{store: s, publication: publication, authorityBytes: authorityBytes, limit: w})
 }
 
 type treeImageStateV1 struct {
 	store          *Store
+	hc             bool
+	hcTarget       treeImageHCTargetV1
+	maxKey         uint64
 	publication    *TreeImagePublicationV1
 	authorityBytes []byte
 	limit          uint64
@@ -176,18 +189,17 @@ type treeImageStateV1 struct {
 
 var imageOwnedRanks = [4]uint8{1, 2, 7, 8}
 
-// commitFirstInstallV1 executes section passes, commit, strict readback, and Store outcome projection.
-func (e *treePublicEntryV1) commitFirstInstallV1(publication *TreeImagePublicationV1, authorityBytes []byte, w uint64) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
+// commitImageStateV1 executes section passes, commit, strict readback, and Store outcome projection.
+func (e *treePublicEntryV1) commitImageStateV1(st *treeImageStateV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
 	s := e.store
 	newReader := func() *Reader { return s.newUpdateReaderV1(e.old) }
-	st := &treeImageStateV1{store: s, publication: publication, authorityBytes: authorityBytes, limit: w}
 	_, unwind := runTreeLockedV1(func(out *transactionOutcome) treeUnwindV1 {
 		defer st.cleanupV1(out)
 		st.runV1(e, newReader)
 		return st.unwind
 	})
 	cleanup, oldRetained := updateAbortOld(e.old)
-	if unwind.kind != 0 && st.outcome.primary == nil {
+	if all(unwind.kind != 0, st.outcome.primary == nil) {
 		return st.outcome.truth, st.outcome.stage, -1, unwind, s.treeUnwoundV1(st.outcome, e.old, cleanup, oldRetained)
 	}
 	truth, stage, err := s.applyUpdateOutcome(st.outcome, e.old, cleanup, oldRetained)
@@ -205,6 +217,7 @@ func (st *treeImageStateV1) cleanupV1(out *transactionOutcome) {
 	out.poisoned = st.outcome.retainedWrite != nil || st.outcome.retainedRead != nil
 	st.publication.Tag, st.publication.Authority, st.publication.RecordLimit, st.publication.Replay = 0, nil, 0, nil
 	st.publication = nil
+	st.hcTarget = treeImageHCTargetV1{}
 	st.authorityBytes = nil
 	st.section = nil
 	st.commitBox = treeImageCommitBoxV1{}
@@ -218,16 +231,30 @@ func (st *treeImageStateV1) runV1(e *treePublicEntryV1, newReader func() *Reader
 		st.outcome, st.done = outcome, true
 		return
 	}
-	st.section = t
-	t.pairReadLimit = st.limit
-	if !st.runP2V1(newReader) || !st.runP3V1(newReader) || !st.runP4V1(newReader) {
+	st.section, t.pairReadLimit = t, st.limit
+	if !st.runSectionPassesV1(e, newReader) {
 		return
 	}
 	st.committed = true
 	t.commitImageV1(&st.commitBox, func(ops treeImageReadOpsV1) (CommitTruth, treeUnwindV1, error) {
+		if st.hc {
+			return st.runHCTruthPassV1(e, ops)
+		}
 		return st.runP5TruthV1(newReader, ops)
 	})
 	st.outcome, st.unwind, st.done = st.commitBox.outcome, st.commitBox.unwind, true
+}
+
+func (st *treeImageStateV1) runSectionPassesV1(e *treePublicEntryV1, newReader func() *Reader) bool {
+	if st.hc {
+		for phase := range uint8(3) {
+			if !st.runHCPassV1(e, phase) {
+				return false
+			}
+		}
+		return true
+	}
+	return st.runP2V1(newReader) && st.runP3V1(newReader) && st.runP4V1(newReader)
 }
 
 // runImageSectionPassV1 runs one Replay pass in treeSectionV1, aborts on unwind or failure, and returns whether it passed.
@@ -524,11 +551,13 @@ func sealImageBudgetV1(budget *treePairReadBudgetV1, authorityLen uint64) error 
 	return budget.requireV1(imageRangeWindowBytesV1)
 }
 
+// treeImageStreamV1 is the stream law validator used by treeImageSinkV1.
 type treeImageStreamV1 interface {
 	admitRecord(treeImageRecordLaw) error
 	finish() error
 }
 
+// runImageReplayPassV1 runs one Tag 1 Replay pass with fresh expiring Reader and sink admission guards.
 func runImageReplayPassV1(dbID [32]byte, publication *TreeImagePublicationV1, newReader func() *Reader, onAdmit func(*sync.Mutex, TreeImageRecordV1) (bool, error), onGoexit func(error, bool)) (treeUnwindV1, error, bool) {
 	reader := newReader()
 	stream := &treeImageStreamLaw{databaseID: dbID, limit: publication.RecordLimit}
@@ -538,8 +567,8 @@ func runImageReplayPassV1(dbID [32]byte, publication *TreeImagePublicationV1, ne
 	return runImageSinkPassV1(reader, sink, publication, onGoexit)
 }
 
-// runImageStreamPassV1 serializes retry and chunk record admission with Reader calls.
-func runImageStreamPassV1(stream *treeImageRetryChunkStreamLaw, publication *TreeImagePublicationV1, reader *Reader, onAdmit func(TreeImageRecordV1) (bool, error), onGoexit func(error, bool)) (treeUnwindV1, error, bool) {
+// runImageStreamPassV1 serializes stream record admission with Reader calls.
+func runImageStreamPassV1(stream treeImageStreamV1, publication *TreeImagePublicationV1, reader *Reader, onAdmit func(TreeImageRecordV1) (bool, error), onGoexit func(error, bool)) (treeUnwindV1, error, bool) {
 	sink := &treeImageSinkV1{reader: reader, stream: stream, onAdmit: onAdmit}
 	return runImageSinkPassV1(reader, sink, publication, onGoexit)
 }
