@@ -260,7 +260,7 @@ func treeMetaValue(key, value []byte) error {
 }
 
 func validateTreeEvidenceRow(key, value []byte) error {
-	if _, err := DecodeTreeEvidenceV1(value); err != nil {
+	if _, err := inspectTreeEvidenceV1(value); err != nil {
 		return err
 	}
 	hash := sha3.Sum256(value)
