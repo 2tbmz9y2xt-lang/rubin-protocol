@@ -905,7 +905,7 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 			}
 			if strings.HasSuffix(spec.Path.Value, `/internal/mdbx"`) {
 				imports++
-				if name == "retained_image_mdbx_cgo.go" || name == "retained_artifact_mdbx_cgo.go" || name == "retained_charge.go" || name == "candidate_root_mdbx_cgo.go" || entrySources[name] {
+				if name == "retained_image_mdbx_cgo.go" || name == "retained_artifact_mdbx_cgo.go" || name == "retained_charge.go" || name == "image_checkpoint.go" || name == "image_frontier.go" || name == "candidate_root_mdbx_cgo.go" || entrySources[name] {
 					continue
 				}
 				logicalMDBXAssert(t, name == "replay_pair_mdbx_cgo.go" || name == "initial148_first_genesis_mdbx_cgo.go" || name == "initial148_complete_block_mdbx_cgo.go" || name == "retained_capacity_mdbx_cgo.go" || name == "initial148_required_state_mdbx_cgo.go" || name == "block_tree_source_mdbx_cgo.go" || name == "logical_state_mdbx_cgo.go" || name == "selected_side_damage_mdbx_cgo.go" || name == "archive_profile_mdbx_cgo.go" || name == "cleanup_generation_mdbx_cgo.go" || name == "detached_drain_mdbx_cgo.go" || name == "replay_entry_mdbx_cgo.go" || name == "replay_recovery_mdbx_cgo.go" || name == "replay_path_mdbx_cgo.go" || name == "canonical_undo_mdbx_cgo.go" || name == "startup_mdbx_cgo.go" || name == "replay_step_mdbx_cgo.go" || name == "replay_header148_mdbx_cgo.go" || name == "replay_qualifier148_mdbx_cgo.go" || name == "replay_tree_route_mdbx_cgo.go", "bridge lost dormancy: %s imports internal/mdbx", name)
@@ -913,7 +913,7 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 		}
 		files = append(files, parsed)
 	}
-	logicalMDBXAssert(t, imports == 27, "bridge lost dormancy: %d non-test internal/mdbx imports, want 27", imports)
+	logicalMDBXAssert(t, imports == 29, "bridge lost dormancy: %d non-test internal/mdbx imports, want 29", imports)
 	native := startupCensusNative(t)
 	scanner := blockTreeCensusPackageV1(t, fset)
 	info, config := &types.Info{Uses: map[*ast.Ident]types.Object{}, Defs: map[*ast.Ident]types.Object{}, Types: map[ast.Expr]types.TypeAndValue{}}, &types.Config{FakeImportC: true, DisableUnusedImportCheck: true, Error: func(error) {}, Importer: logicalMDBXStubImporter{native: native, scanner: scanner}}

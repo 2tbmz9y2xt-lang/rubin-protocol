@@ -1,0 +1,505 @@
+package consensus
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"math"
+	"math/big"
+	"reflect"
+	"slices"
+	"sync"
+	"testing"
+
+	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx"
+)
+
+func testHashByte(b byte) [32]byte { return [32]byte(bytes.Repeat([]byte{b}, 32)) }
+func testWork40(val byte) [40]byte { return [40]byte{39: val} }
+func testImageEntryAt(tx0 byte, vout uint32, covLen int) UTXOImageEntry {
+	return UTXOImageEntry{Outpoint: Outpoint{Txid: [32]byte{0: tx0}, Vout: vout}, Entry: UtxoEntry{Value: 10, CovenantType: COV_TYPE_P2PK, CovenantData: make([]byte, covLen), CreationHeight: 1}}
+}
+
+func testValidImageSourceIntent(profile mdbx.StorageProfileV1, replacement bool, mode ImageReplacementModeV1) ImageSourceIntentV1 {
+	c, g := testHashByte(0x11), testHashByte(0x22)
+	return ImageSourceIntentV1{Version: 1, Replacement: replacement, ReplacementMode: mode, Profile: profile, LagDisposition: ImageLagAuthenticatedSeedAndPrefixV1, DatabaseID: testHashByte(0x33), Context: ImageContextV1{CommitmentVersion: 1, HeaderBytes: mdbx.Initial148HeaderBytes, ChainID: c, GenesisHash: g, LawPinDigest: testHashByte(0x44), ReleasePinDigest: testHashByte(0x55), PinHeight: 100, PinBlockHash: testHashByte(0x66), MinChainWork: testWork40(1)}, Target: mdbx.RecoveryTargetV1{ChainID: c, GenesisHash: g, TipHash: testHashByte(0x77), TipHeight: 20160, CumulativeChainwork: testWork40(5)}, Base: ImageBaseV1{Height: 5040, BlockHash: testHashByte(0x88), UTXORoot: canonicalUTXORoot(nil)}}
+}
+
+func testBuildStreamCP(t *testing.T, intent ImageSourceIntentV1, prefix []UTXOImageEntry, rightEdge []UTXOImageEdge, root [32]byte, status mdbx.TreeProgressKindV1, terminal bool, qPtr *uint64) ImageCheckpointV1 {
+	t.Helper()
+	intent.Base.UTXORoot = root
+	cp, f := testValidCheckpoint(intent, status, terminal, qPtr), NewImageFrontierV1()
+	for _, e := range prefix {
+		if _, err := f.PushStateEntryBytes(logicalStateEntryBytes(e.Outpoint, e.Entry)); err != nil {
+			t.Fatalf("push fixture: %v", err)
+		}
+	}
+	lk, _ := f.LastKey()
+	cp.EntryCount, cp.LogicalBytes, cp.LastKey, cp.Frontier, cp.RightEdge = f.Count(), f.Bytes(), &lk, f.State(), rightEdge
+	return cp
+}
+
+func assertSessionAdvanceFails(t *testing.T, tok any, prev, next ImageCheckpointV1, tr mdbx.CommitTruth, cErr, wantErr error) {
+	t.Helper()
+	s, err := newImagePrefixSessionV1(mdbx.CommitTruthNew, nil, tok, prev)
+	alias := *s
+	if nxt, done, aErr := s.advance(tr, cErr, tok, prev, next); err != nil || nxt != nil || done || !errors.Is(aErr, wantErr) || s.IsValid() || alias.IsValid() || !errors.Is(s.MatchesLineage(tok, prev), errImageSessionInvalid) {
+		t.Fatalf("bad advance = (%v, %+v, %v, %v, %v/%v)", err, nxt, done, aErr, s.IsValid(), alias.IsValid())
+	}
+}
+
+func testValidCheckpoint(intent ImageSourceIntentV1, status mdbx.TreeProgressKindV1, terminal bool, qPtr *uint64) ImageCheckpointV1 {
+	cp := ImageCheckpointV1{Version: 1, Status: status, OriginalSourceIntent: intent, Terminal: terminal, ArchiveBodyCount: qPtr, Destination: ImageDestinationV1{DatabaseID: intent.DatabaseID, ActiveCurrentID: 1, ActiveLagID: 2, TargetCurrentID: 3, TargetLagID: 4}}
+	if status == mdbx.TreeProgressCompleteV1 {
+		cp.TailCursor = &ImageTailCursorV1{Height: intent.Base.Height, BlockHash: intent.Base.BlockHash}
+	}
+	return cp
+}
+
+func testReplayTreeForCheckpoint(cp ImageCheckpointV1) mdbx.TreeAuthorityV1 {
+	return mdbx.TreeAuthorityV1{Authority: mdbx.StorageAuthorityV1{Version: 1, ActiveProfile: mdbx.StorageProfilePrunedV1, ActiveGenerationID: cp.Destination.ActiveCurrentID, NextGenerationID: 5, Phase: mdbx.StoragePhaseReplayV1, Lifecycle: mdbx.StorageLifecycleRecoveryRequiredV1, Replay: &mdbx.ReplayV1{TargetProfile: cp.OriginalSourceIntent.Profile, TargetGenerationID: cp.Destination.TargetCurrentID, Target: cp.OriginalSourceIntent.Target}}, LagGenerationID: cp.Destination.ActiveLagID, TargetLagGenerationID: cp.Destination.TargetLagID, SourceKind: mdbx.TreeSourceImageV1}
+}
+
+func assertCodecMutationsFail(t *testing.T, raw []byte, offsets []int, decode func([]byte) error) {
+	t.Helper()
+	for i := range raw {
+		if err := decode(raw[:i]); err == nil {
+			t.Fatalf("prefix %d/%d succeeded", i, len(raw))
+		}
+	}
+	if err := decode(append(slices.Clone(raw), 0)); err == nil {
+		t.Fatalf("trailing byte accepted")
+	}
+	for _, off := range offsets {
+		for bit := range 8 {
+			mut := slices.Clone(raw)
+			mut[off] ^= byte(1 << bit)
+			if err := decode(mut); err == nil {
+				t.Fatalf("bit flip at offset %d bit %d accepted", off, bit)
+			}
+		}
+	}
+}
+
+func assertRouteResult(t *testing.T, name string, got ImageSourceClassificationV1, err error, wantRoute ImageSourceRouteV1, wantErr bool) {
+	t.Helper()
+	if got.Route != wantRoute || (err != nil) != wantErr {
+		t.Fatalf("%s = (%+v, %v), want route=%v err=%v", name, got, err, wantRoute, wantErr)
+	}
+}
+
+func TestImageBaseHeightV1(t *testing.T) {
+	for _, tc := range []struct{ tip, want uint64 }{{15120, 0}, {15839, 0}, {15840, 720}, {20159, 4320}, {20160, 5040}, {math.MaxUint32, 4294951920}} {
+		if got, err := ImageBaseHeightV1(tc.tip); err != nil || got != tc.want {
+			t.Fatalf("b(%d) = (%d, %v)", tc.tip, got, err)
+		}
+	}
+	for _, tip := range []uint64{0, 15119, uint64(math.MaxUint32) + 1, math.MaxUint64} {
+		if got, err := ImageBaseHeightV1(tip); !errors.Is(err, errImageBaseHeightDomain) || got != 0 {
+			t.Fatalf("b(%d) = (%d, %v)", tip, got, err)
+		}
+	}
+}
+
+func TestImageAfterBaseSupplyV1(t *testing.T) {
+	ag, step, tailStart, checks := new(big.Int), new(big.Int), uint64(0), map[uint64]*big.Int{0: new(big.Int)}
+	for h := uint64(1); ; h++ {
+		sub := BlockSubsidyBig(h, ag)
+		if sub == TAIL_EMISSION_PER_BLOCK {
+			tailStart, checks[h-1] = h, new(big.Int).Set(ag)
+			for d := range uint64(3) {
+				ag.Add(ag, step.SetUint64(BlockSubsidyBig(h+d, ag)))
+				checks[h+d] = new(big.Int).Set(ag)
+			}
+			break
+		}
+		ag.Add(ag, step.SetUint64(sub))
+		if h <= 25 || h%imageSupplyStride == 0 || h%imageSupplyStride == 1 || (h+1)%imageSupplyStride == 0 {
+			checks[h] = new(big.Int).Set(ag)
+		}
+	}
+	for h, want := range checks {
+		if got, err := ImageAfterBaseSupplyV1(h); err != nil || got.Cmp(want) != 0 {
+			t.Fatalf("b=%d got (%v, %v) want %v", h, got, err, want)
+		}
+	}
+	maxBase := uint64(4294951920)
+	wantMax := new(big.Int).Add(new(big.Int).Mul(new(big.Int).SetUint64(maxBase-tailStart+1), new(big.Int).SetUint64(TAIL_EMISSION_PER_BLOCK)), checks[tailStart-1])
+	gotMax, errMax := ImageAfterBaseSupplyV1(maxBase)
+	if _, errOver := ImageAfterBaseSupplyV1(uint64(math.MaxUint32) + 1); errMax != nil || gotMax.Cmp(wantMax) != 0 || !errors.Is(errOver, errImageSupplyHeightDomain) {
+		t.Fatalf("max/overflow = (%v, %v, %v)", gotMax, errMax, errOver)
+	}
+}
+
+func TestImageSourceIntentCodecAndValidation(t *testing.T) {
+	first, econ, retOld := testValidImageSourceIntent(mdbx.StorageProfilePrunedV1, false, ImageReplacementNoneV1), testValidImageSourceIntent(mdbx.StorageProfileArchiveV1, true, ImageReplacementEconomyV1), testValidImageSourceIntent(mdbx.StorageProfilePrunedV1, true, ImageReplacementRetainedOldV1)
+	zeroBase := first
+	zeroBase.Target.TipHeight, zeroBase.Base.Height, zeroBase.Base.BlockHash, zeroBase.Context.PinHeight, zeroBase.Context.PinBlockHash = 15120, 0, zeroBase.Context.GenesisHash, 0, zeroBase.Context.GenesisHash
+	zeroBase.Context.MinChainWork, zeroBase.Target.CumulativeChainwork = [40]byte{0, 0, 0, 1}, [40]byte{0, 0, 0, 1}
+	intentTagOffsets := []int{0, 1, 2, 3, 4, 37, 38, 39}
+	for idx, intent := range []ImageSourceIntentV1{first, econ, retOld, zeroBase} {
+		enc, err := intent.Encode()
+		dec, dErr := DecodeImageSourceIntentV1(enc)
+		if err != nil || len(enc) != imageSourceIntentEncodedLen || dErr != nil || dec != intent {
+			t.Fatalf("case %d = (%d, %v, %v)", idx, len(enc), err, dErr)
+		}
+		assertCodecMutationsFail(t, enc, intentTagOffsets, func(b []byte) error { _, e := DecodeImageSourceIntentV1(b); return e })
+	}
+	badIn := func(name string, mut func(*ImageSourceIntentV1)) {
+		bad := first
+		mut(&bad)
+		if _, err := bad.Encode(); !errors.Is(err, errImageIntentInvalid) {
+			t.Fatalf("%s got %v", name, err)
+		}
+	}
+	badIn("version", func(in *ImageSourceIntentV1) { in.Version = 2 })
+	badIn("lag", func(in *ImageSourceIntentV1) { in.LagDisposition = 2 })
+	badIn("profile", func(in *ImageSourceIntentV1) { in.Profile = 9 })
+	badIn("mode first", func(in *ImageSourceIntentV1) { in.ReplacementMode = ImageReplacementEconomyV1 })
+	badIn("mode rep none", func(in *ImageSourceIntentV1) { in.Replacement, in.ReplacementMode = true, ImageReplacementNoneV1 })
+	badIn("mode oob", func(in *ImageSourceIntentV1) { in.Replacement, in.ReplacementMode = true, 3 })
+	for _, pair := range [][2]int{{0, 0}, {1, 6}, {2, 7}, {3, 3}, {4, 4}, {5, 5}, {8, 8}, {9, 9}, {10, 10}} {
+		badIn("zero32", func(in *ImageSourceIntentV1) {
+			p := intent32Ptrs(in)
+			*p[pair[0]], *p[pair[1]] = [32]byte{}, [32]byte{}
+		})
+	}
+	badIn("commit ver", func(in *ImageSourceIntentV1) { in.Context.CommitmentVersion = 2 })
+	badIn("header", func(in *ImageSourceIntentV1) { in.Context.HeaderBytes = 149 })
+	for _, h := range []uint64{first.Target.TipHeight + 1, 0, first.Base.Height, first.Target.TipHeight} {
+		badIn("pinH", func(in *ImageSourceIntentV1) { in.Context.PinHeight = h })
+	}
+	for _, w := range [][40]byte{{}, {0, 0, 0, 1, 1}, {0: 1, 39: 1}, {1: 1, 39: 1}, {2: 1, 39: 1}, {3: 2, 39: 1}, testWork40(6)} {
+		badIn("minWork", func(in *ImageSourceIntentV1) { in.Context.MinChainWork = w })
+	}
+	for _, w := range [][40]byte{{0: 1, 39: 5}, {3: 2, 39: 5}, {0, 0, 0, 1, 1}} {
+		badIn("cumWork", func(in *ImageSourceIntentV1) { in.Target.CumulativeChainwork = w })
+	}
+	badIn("chain", func(in *ImageSourceIntentV1) { in.Target.ChainID = testHashByte(0xee) })
+	badIn("genesis", func(in *ImageSourceIntentV1) { in.Target.GenesisHash = testHashByte(0xee) })
+	badIn("base!=b(H)", func(in *ImageSourceIntentV1) { in.Base.Height = 720 })
+	badIn("base0 hash", func(in *ImageSourceIntentV1) { in.Target.TipHeight, in.Base.Height = 15120, 0 })
+	badIn("tip<15120", func(in *ImageSourceIntentV1) { *in = zeroBase; in.Target.TipHeight = 15119 })
+}
+
+func TestImageCheckpointCodecAndValidation(t *testing.T) {
+	prunedIntent, archIntent := testValidImageSourceIntent(mdbx.StorageProfilePrunedV1, false, ImageReplacementNoneV1), testValidImageSourceIntent(mdbx.StorageProfileArchiveV1, true, ImageReplacementEconomyV1)
+	archIntent.Context.PinHeight, archIntent.Context.PinBlockHash = archIntent.Base.Height+10, testHashByte(0x69)
+	e0, e1, e2, e3, e4 := testImageEntryAt(0x00, 0, 0), testImageEntryAt(0x40, 0, 0), testImageEntryAt(0x80, 0, 0), testImageEntryAt(0xa0, 0, 0), testImageEntryAt(0xc0, 0, 0)
+	rootRich := canonicalUTXORoot(map[Outpoint]UtxoEntry{e0.Outpoint: e0.Entry, e1.Outpoint: e1.Entry, e2.Outpoint: e2.Entry, e3.Outpoint: e3.Entry, e4.Outpoint: e4.Entry})
+	eFF := UTXOImageEntry{Outpoint: Outpoint{Txid: testHashByte(0xff), Vout: 0xffffffff}, Entry: UtxoEntry{Value: 10, CovenantType: COV_TYPE_P2PK, CreationHeight: 1}}
+	kLeaf, qZero, qMid, qFull := [36]byte{0x10}, uint64(0), uint64(5), archIntent.Base.Height+1
+	emptyPruned := testValidCheckpoint(prunedIntent, mdbx.TreeProgressPartialV1, false, nil)
+	emptyPruned.OriginalSourceIntent.Base.UTXORoot = testHashByte(0x99)
+	partialRich := testBuildStreamCP(t, archIntent, []UTXOImageEntry{e0, e1, e2, e3}, []UTXOImageEdge{{Depth: 1, Hash: canonicalUTXOLeafHash(e4.Outpoint, e4.Entry)}}, rootRich, mdbx.TreeProgressPartialV1, false, &qZero)
+	partialTermFF := testBuildStreamCP(t, archIntent, []UTXOImageEntry{eFF}, nil, canonicalUTXOLeafHash(eFF.Outpoint, eFF.Entry), mdbx.TreeProgressPartialV1, true, &qMid)
+	completeArch, completeMid := testValidCheckpoint(archIntent, mdbx.TreeProgressCompleteV1, true, &qFull), testValidCheckpoint(archIntent, mdbx.TreeProgressCompleteV1, true, &qFull)
+	completeArch.TailCursor, completeMid.TailCursor = &ImageTailCursorV1{Height: archIntent.Target.TipHeight, BlockHash: archIntent.Target.TipHash}, &ImageTailCursorV1{Height: archIntent.Base.Height + 1, BlockHash: testHashByte(0xab)}
+	completePruned := testValidCheckpoint(prunedIntent, mdbx.TreeProgressCompleteV1, true, nil)
+	for _, cp := range []ImageCheckpointV1{emptyPruned, partialRich, partialTermFF, completeArch, completeMid, completePruned} {
+		enc, err := cp.Encode()
+		dec, dErr := DecodeImageCheckpointV1(enc)
+		reEnc, rErr := dec.Encode()
+		if err != nil || dErr != nil || rErr != nil || !bytes.Equal(reEnc, enc) || !reflect.DeepEqual(dec, cp) {
+			t.Fatalf("roundtrip = (%v, %v, %v, %+v)", err, dErr, rErr, dec)
+		}
+		offs := []int{0, 1, 2, 3, 4, 5, 6, 7, 40, 41, 42, 547, 548}
+		if cp.EntryCount > 0 {
+			offs = []int{0, 1, 2, 3, 4, 5, 6, 7, 40, 41, 42, 615, 616, 617 + len(cp.Frontier.Levels)*imageFrontierLevelBytes, 618 + len(cp.Frontier.Levels)*imageFrontierLevelBytes}
+		}
+		assertCodecMutationsFail(t, enc, offs, func(b []byte) error { _, e := DecodeImageCheckpointV1(b); return e })
+	}
+	rawRich, _ := partialRich.Encode()
+	rawEmptyTerm, _ := completePruned.Encode()
+	if _, errOver := DecodeImageCheckpointV1(make([]byte, mdbx.MaxMetadataBytes+1)); !errors.Is(errOver, errImageCodecTruncated) {
+		t.Fatalf("bounds decode = %v", errOver)
+	}
+	badLvlCnt, badLvlDepth, badKey, badEdgeCnt, badLeaf, badEmptyRoot := slices.Clone(rawRich), slices.Clone(rawRich), slices.Clone(rawRich), slices.Clone(rawRich), slices.Clone(rawRich), slices.Clone(rawEmptyTerm)
+	binary.BigEndian.PutUint16(badLvlCnt[615:617], 289)
+	binary.BigEndian.PutUint16(badLvlDepth[617:619], 288)
+	binary.BigEndian.PutUint16(badKey[655:657], 289)
+	binary.BigEndian.PutUint16(badEdgeCnt[617+len(partialRich.Frontier.Levels)*imageFrontierLevelBytes:], 289)
+	badLeaf[583], badEmptyRoot[435] = badLeaf[583]^1, badEmptyRoot[435]^1
+	for _, b := range [][]byte{make([]byte, mdbx.MaxMetadataBytes), badLvlCnt, badLvlDepth, badKey, badEdgeCnt, badLeaf, badEmptyRoot} {
+		if _, err := DecodeImageCheckpointV1(b); !errors.Is(err, errImageCheckpointInvalid) {
+			t.Fatalf("corrupt frontier/root decode got %v", err)
+		}
+	}
+	badQ, overS, tail := qFull+1, maxCreatedLogicalStateBytes*(archIntent.Base.Height+1)+1, func(h uint64, b [32]byte) *ImageTailCursorV1 { return &ImageTailCursorV1{Height: h, BlockHash: b} }
+	badCP := func(name string, base ImageCheckpointV1, mut func(*ImageCheckpointV1)) {
+		c := base
+		c.Frontier.Levels, c.RightEdge = slices.Clone(base.Frontier.Levels), slices.Clone(base.RightEdge)
+		mut(&c)
+		if _, err := c.Encode(); !errors.Is(err, errImageCheckpointInvalid) {
+			t.Fatalf("%s got %v", name, err)
+		}
+	}
+	badCP("ver", emptyPruned, func(c *ImageCheckpointV1) { c.Version = 2 })
+	badCP("status", emptyPruned, func(c *ImageCheckpointV1) { c.Status = 0 })
+	badCP("comp!t", completePruned, func(c *ImageCheckpointV1) { c.Terminal = false })
+	badCP("dest", emptyPruned, func(c *ImageCheckpointV1) { c.Destination.DatabaseID = testHashByte(0xff) })
+	for _, ids := range [][4]uint64{{0, 2, 3, 4}, {1, 0, 3, 4}, {1, 2, 0, 4}, {1, 2, 3, 0}, {1, 1, 3, 4}, {1, 2, 1, 4}, {1, 2, 3, 1}, {1, 2, 2, 4}, {1, 2, 3, 2}, {1, 2, 3, 3}} {
+		d := ImageDestinationV1{emptyPruned.Destination.DatabaseID, ids[0], ids[1], ids[2], ids[3]}
+		badCP("roleIDs", emptyPruned, func(c *ImageCheckpointV1) { c.Destination = d })
+	}
+	badCP("n0S", emptyPruned, func(c *ImageCheckpointV1) { c.LogicalBytes = 56 })
+	badCP("n0K", emptyPruned, func(c *ImageCheckpointV1) { c.LastKey = &kLeaf })
+	badCP("n0Leaf", emptyPruned, func(c *ImageCheckpointV1) { c.Frontier.LeafDigest = testHashByte(1) })
+	badCP("n0Lvl", emptyPruned, func(c *ImageCheckpointV1) { c.Frontier.Levels = slices.Clone(partialRich.Frontier.Levels) })
+	badCP("n0Edge", emptyPruned, func(c *ImageCheckpointV1) { c.RightEdge = []UTXOImageEdge{{Depth: 0}} })
+	badCP("emptyTRoot", emptyPruned, func(c *ImageCheckpointV1) { c.Terminal = true })
+	badCP("nilK", partialRich, func(c *ImageCheckpointV1) { c.LastKey = nil })
+	for _, ns := range [][2]uint64{{partialRich.EntryCount, 100}, {overS / 56, overS}, {3, 168}} {
+		badCP("NS", partialRich, func(c *ImageCheckpointV1) { c.EntryCount, c.LogicalBytes = ns[0], ns[1] })
+	}
+	badCP("!tFF", partialTermFF, func(c *ImageCheckpointV1) { c.Terminal = false })
+	badCP("n1L", partialTermFF, func(c *ImageCheckpointV1) { c.Frontier.Levels = slices.Clone(partialRich.Frontier.Levels) })
+	badCP("n2L", partialRich, func(c *ImageCheckpointV1) { c.Frontier.Levels = nil })
+	badCP("lbit0", partialRich, func(c *ImageCheckpointV1) { c.Frontier.Levels[0].Depth = 1 })
+	badCP("ldepth288", partialRich, func(c *ImageCheckpointV1) { c.Frontier.Levels[0].Depth = 288 })
+	badCP("unsort", partialRich, func(c *ImageCheckpointV1) { slices.Reverse(c.Frontier.Levels) })
+	badCP("cd<=d", partialRich, func(c *ImageCheckpointV1) { c.Frontier.Levels[0].Zero.ID.Depth = 0 })
+	badCP("cpref", partialRich, func(c *ImageCheckpointV1) { c.Frontier.Levels[1].Zero.ID.RoutingKey = [36]byte{0xc0} })
+	badCP("czbit", partialRich, func(c *ImageCheckpointV1) { c.Frontier.Levels[1].Zero.ID.RoutingKey = [36]byte{0xa0} })
+	badCP("rootLeaf", partialRich, func(c *ImageCheckpointV1) { c.Frontier.LeafDigest[0] ^= 1 })
+	badCP("rootBase", partialTermFF, func(c *ImageCheckpointV1) { c.OriginalSourceIntent.Base.UTXORoot[0] ^= 1 })
+	badCP("tEdge", partialTermFF, func(c *ImageCheckpointV1) { c.RightEdge = []UTXOImageEdge{{Depth: 0}} })
+	badCP("!tEdge", partialRich, func(c *ImageCheckpointV1) { c.RightEdge = nil })
+	badCP("ebit1", partialRich, func(c *ImageCheckpointV1) { c.RightEdge = []UTXOImageEdge{{Depth: 0}} })
+	badCP("prQ", emptyPruned, func(c *ImageCheckpointV1) { c.ArchiveBodyCount = &qZero })
+	badCP("nilQ", partialRich, func(c *ImageCheckpointV1) { c.ArchiveBodyCount = nil })
+	badCP("q>0!t", partialRich, func(c *ImageCheckpointV1) { c.ArchiveBodyCount = &qMid })
+	badCP("q>b+1", completeArch, func(c *ImageCheckpointV1) { c.ArchiveBodyCount = &badQ })
+	badCP("cq", completeArch, func(c *ImageCheckpointV1) { c.ArchiveBodyCount = &qMid })
+	badCP("ptail", emptyPruned, func(c *ImageCheckpointV1) { c.TailCursor = tail(prunedIntent.Base.Height, prunedIntent.Base.BlockHash) })
+	for _, tc := range []*ImageTailCursorV1{nil, tail(archIntent.Base.Height-1, testHashByte(1)), tail(archIntent.Target.TipHeight+1, testHashByte(1)), tail(archIntent.Base.Height+1, [32]byte{}), tail(archIntent.Base.Height, testHashByte(1)), tail(archIntent.Context.PinHeight, testHashByte(1)), tail(archIntent.Target.TipHeight, testHashByte(1))} {
+		badCP("tail", completeArch, func(c *ImageCheckpointV1) { c.TailCursor = tc })
+	}
+	badCP("!tFFEdge", partialTermFF, func(c *ImageCheckpointV1) { c.Terminal, c.RightEdge = false, partialRich.RightEdge })
+}
+
+func TestImageAuthorityEnvelopeAndClassification(t *testing.T) {
+	first, repIntent := testValidImageSourceIntent(mdbx.StorageProfilePrunedV1, false, ImageReplacementNoneV1), testValidImageSourceIntent(mdbx.StorageProfilePrunedV1, true, ImageReplacementEconomyV1)
+	cp, repCP := testValidCheckpoint(first, mdbx.TreeProgressPartialV1, false, nil), testValidCheckpoint(repIntent, mdbx.TreeProgressPartialV1, false, nil)
+	tree := testReplayTreeForCheckpoint(cp)
+	env, errEnv := EncodeImageAuthorityEnvelopeV1(tree, cp, true)
+	got, errCls := ClassifyImageAuthorityBytesV1(env, &first)
+	assertRouteResult(t, "carrier", got, errCls, ImageSourceRouteImageReplayV1, false)
+	firstEnc, _ := first.Encode()
+	diffEnc := slices.Clone(firstEnc)
+	diffEnc[5] ^= 1
+	decTree := func(b []byte) mdbx.TreeAuthorityV1 { tr, _ := mdbx.DecodeTreeAuthorityV1(b); return tr }
+	noCarrierTree := decTree(env)
+	noCarrierTree.SourceIntent = nil
+	noCarrierEnv, _ := noCarrierTree.Encode()
+	staleTree := testReplayTreeForCheckpoint(repCP)
+	staleTree.SourceIntent = &mdbx.TreeSourceIntentV1{Kind: mdbx.TreeSourceIntentImageV1, Payload: firstEnc}
+	repEnv, errRep := EncodeImageAuthorityEnvelopeV1(staleTree, repCP, false)
+	decRep, errDecRep := mdbx.DecodeTreeAuthorityV1(repEnv)
+	gotRep, errRepCls := ClassifyImageAuthorityBytesV1(repEnv, &repIntent)
+	assertRouteResult(t, "replacement outer", gotRep, errRepCls, ImageSourceRouteImageReplayV1, false)
+	gotRepMiss, errRepMiss := ClassifyImageAuthorityBytesV1(repEnv, nil)
+	assertRouteResult(t, "replacement missing outer", gotRepMiss, errRepMiss, ImageSourceRouteMissingIntentV1, true)
+	if errEnv != nil || got.Checkpoint == nil || got.Intent == nil || !ImageSourceIntentsEqualV1(firstEnc, cp) || ImageSourceIntentsEqualV1(diffEnc, cp) || ImageSourceIntentsEqualV1([]byte{1}, cp) || ImageSourceIntentsEqualV1(firstEnc, ImageCheckpointV1{}) || errRep != nil || errDecRep != nil || decRep.SourceIntent != nil {
+		t.Fatalf("envelope/equality/strip = (%v,%v,%v)", errEnv, errRep, errDecRep)
+	}
+	badEnvMut := func(mut func(*mdbx.TreeAuthorityV1)) {
+		tr := testReplayTreeForCheckpoint(cp)
+		mut(&tr)
+		if _, err := EncodeImageAuthorityEnvelopeV1(tr, cp, true); !errors.Is(err, errImageEnvelopeInvalid) {
+			t.Fatalf("encode mut got %v", err)
+		}
+	}
+	badEnvMut(func(a *mdbx.TreeAuthorityV1) { a.Authority.Replay.Cursor.Kind = mdbx.ReplayCursorPreGenesisV1 })
+	badEnvMut(func(a *mdbx.TreeAuthorityV1) { a.Authority.Phase, a.Authority.Replay = mdbx.StoragePhaseNoneV1, nil })
+	badEnvMut(func(a *mdbx.TreeAuthorityV1) { a.SourceKind = mdbx.TreeSourceGenesisReplayV1 })
+	badEnvMut(func(a *mdbx.TreeAuthorityV1) { a.Authority.Replay.TargetProfile = mdbx.StorageProfileArchiveV1 })
+	badEnvMut(func(a *mdbx.TreeAuthorityV1) { a.Authority.Replay.Target.TipHeight++ })
+	badEnvMut(func(a *mdbx.TreeAuthorityV1) { a.Authority.ActiveGenerationID = 99 })
+	badEnvMut(func(a *mdbx.TreeAuthorityV1) { a.LagGenerationID = 99 })
+	badEnvMut(func(a *mdbx.TreeAuthorityV1) { a.Authority.Replay.TargetGenerationID = 99 })
+	badEnvMut(func(a *mdbx.TreeAuthorityV1) { a.TargetLagGenerationID = 99 })
+	_, eNoCar := EncodeImageAuthorityEnvelopeV1(tree, cp, false)
+	_, eRepCar := EncodeImageAuthorityEnvelopeV1(testReplayTreeForCheckpoint(repCP), repCP, true)
+	if _, eBadCP := EncodeImageAuthorityEnvelopeV1(tree, ImageCheckpointV1{}, true); !errors.Is(eNoCar, errImageEnvelopeInvalid) || !errors.Is(eRepCar, errImageEnvelopeInvalid) || !errors.Is(eBadCP, errImageCheckpointInvalid) {
+		t.Fatalf("encode edge errs = (%v,%v,%v)", eNoCar, eRepCar, eBadCP)
+	}
+	f288, first288 := NewImageFrontierV1(), first
+	for d := range utxoImageMaxEdges {
+		lk := imageAllFFKey
+		lk[d/8] &^= byte(1 << (7 - d%8))
+		_, _ = f288.PushStateEntryBytes(logicalStateEntryBytes(Outpoint{Txid: [32]byte(lk[:32]), Vout: binary.BigEndian.Uint32(lk[32:])}, UtxoEntry{Value: 1, CovenantType: COV_TYPE_P2PK}))
+	}
+	_, _ = f288.PushStateEntryBytes(logicalStateEntryBytes(Outpoint{Txid: testHashByte(0xff), Vout: 0xffffffff}, UtxoEntry{Value: 1, CovenantType: COV_TYPE_P2PK}))
+	first288.Base.UTXORoot, _, _ = f288.Finalize()
+	maxGeomCP := testValidCheckpoint(first288, mdbx.TreeProgressPartialV1, true, nil)
+	maxGeomCP.EntryCount, maxGeomCP.LogicalBytes, maxGeomCP.LastKey, maxGeomCP.Frontier = f288.Count(), f288.Bytes(), &imageAllFFKey, f288.State()
+	maxGeomEnv, err288 := EncodeImageAuthorityEnvelopeV1(testReplayTreeForCheckpoint(maxGeomCP), maxGeomCP, true)
+	got288, err288Cls := ClassifyImageAuthorityBytesV1(maxGeomEnv, &first288)
+	assertRouteResult(t, "288-level replay", got288, err288Cls, ImageSourceRouteImageReplayV1, false)
+	cpEnc, exactTree := func() []byte { b, _ := cp.Encode(); return b }(), testReplayTreeForCheckpoint(cp)
+	exactTree.SourceIntent, exactTree.Progress = &mdbx.TreeSourceIntentV1{Kind: mdbx.TreeSourceIntentImageV1, Payload: firstEnc}, mdbx.TreeProgressV1{Kind: mdbx.TreeProgressPartialV1, Payload: make([]byte, 70000)}
+	baseExact, _ := exactTree.Encode()
+	exactTree.Progress.Payload = append(slices.Clone(cpEnc), make([]byte, 70000+mdbx.MaxMetadataBytes-len(baseExact)-len(cpEnc))...)
+	exactEnv, errExact := exactTree.Encode()
+	decExact, errDecExact := mdbx.DecodeTreeAuthorityV1(exactEnv)
+	exactTree.Progress.Payload = append(exactTree.Progress.Payload, 0)
+	_, errOverEnc := exactTree.Encode()
+	if _, errOverDec := mdbx.DecodeTreeAuthorityV1(append(slices.Clone(exactEnv), 0)); err288 != nil || len(maxGeomEnv) > mdbx.MaxMetadataBytes || errExact != nil || len(exactEnv) != mdbx.MaxMetadataBytes || errDecExact != nil || !ImageSourceIntentsEqualV1(decExact.SourceIntent.Payload, cp) || errOverEnc == nil || errOverDec == nil {
+		t.Fatalf("288/MaxMetadataBytes = (%v,%d,%v,%d,%v,%v)", err288, len(maxGeomEnv), errExact, len(exactEnv), errDecExact, errOverEnc)
+	}
+	pending, archProf := mdbx.StorageProfilePrunedV1, mdbx.StorageProfileArchiveV1
+	mkAuth := func(ph mdbx.StoragePhaseV1, lc mdbx.StorageLifecycleV1, pend *mdbx.StorageProfileV1, car *mdbx.TreeSourceIntentV1) mdbx.TreeAuthorityV1 {
+		a := mdbx.TreeAuthorityV1{Authority: mdbx.StorageAuthorityV1{Version: 1, ActiveProfile: pending, ActiveGenerationID: 1, NextGenerationID: 5, Phase: ph, Lifecycle: lc, PendingTargetProfile: pend}, LagGenerationID: 2, SourceIntent: car}
+		if ph == mdbx.StoragePhasePruneGCV1 {
+			a.Authority.Cleanup = &mdbx.CleanupV1{Spans: []mdbx.CleanupSpanV1{{Kind: mdbx.CleanupSpanGenerationV1, GenerationID: 4}}}
+		}
+		return a
+	}
+	firstCar, repCar := &mdbx.TreeSourceIntentV1{Kind: mdbx.TreeSourceIntentImageV1, Payload: firstEnc}, &mdbx.TreeSourceIntentV1{Kind: mdbx.TreeSourceIntentImageV1, Payload: func() []byte { b, _ := repIntent.Encode(); return b }()}
+	genTree, p1, p2 := testReplayTreeForCheckpoint(cp), mdbx.AuthorityPointV1{Height: 1, BlockHash: testHashByte(0xd1)}, mdbx.AuthorityPointV1{Height: 2, BlockHash: testHashByte(0xd2)}
+	genTree.SourceKind, genTree.Authority.Replay.Cursor = mdbx.TreeSourceGenesisReplayV1, mdbx.ReplayCursorV1{Kind: mdbx.ReplayCursorPreGenesisV1}
+	ordTree := mdbx.TreeAuthorityV1{Authority: mdbx.StorageAuthorityV1{Version: 1, ActiveProfile: archProf, ActiveGenerationID: 1, NextGenerationID: 4, Phase: mdbx.StoragePhaseOrdinaryApplyV1, Lifecycle: mdbx.StorageLifecycleRecoveryRequiredV1, Ordinary: &mdbx.OrdinaryApplyV1{Stage: mdbx.OrdinaryStageConnectV1, Target: p2, NewSuffix: []mdbx.AuthorityPointV1{p1, p2}, CapturedSelectedSide: &mdbx.SelectedSideV1{GenerationID: 3, TipHeight: 2, TipHash: p2.BlockHash, CumulativeChainwork: testWork40(1), RowCount: 2, LogicalBytes: 2}}}, LagGenerationID: 2}
+	badCarrierTree, repCarReplay, badProgTree, kindMisTree := decTree(env), decTree(repEnv), decTree(noCarrierEnv), decTree(env)
+	badCarrierTree.SourceIntent.Payload[0], repCarReplay.SourceIntent, badProgTree.Progress.Payload[len(badProgTree.Progress.Payload)-1], kindMisTree.Progress.Kind = 9, repCar, badProgTree.Progress.Payload[len(badProgTree.Progress.Payload)-1]^0xff, mdbx.TreeProgressCompleteV1
+	phN, phP, lcR, lcS := mdbx.StoragePhaseNoneV1, mdbx.StoragePhasePruneGCV1, mdbx.StorageLifecycleRecoveryRequiredV1, mdbx.StorageLifecycleStableV1
+	inv, mis, oob, ret := ImageSourceRouteInvalidAuthorityV1, ImageSourceRouteMissingIntentV1, ImageSourceRouteNonRecoveryV1, ImageSourceRouteRetainedImageRecoveryV1
+	chk := func(tr mdbx.TreeAuthorityV1, o *ImageSourceIntentV1, w ImageSourceRouteV1) {
+		g, err := ClassifyImageSourceAuthorityV1(tr, o)
+		assertRouteResult(t, "route", g, err, w, w == inv || w == mis)
+	}
+	for _, ph := range []mdbx.StoragePhaseV1{phN, phP} {
+		chk(mkAuth(ph, lcR, &pending, firstCar), nil, ret)
+		chk(mkAuth(ph, lcR, &archProf, firstCar), nil, inv)
+		chk(mkAuth(ph, lcR, &pending, nil), &first, inv)
+		chk(mkAuth(ph, lcR, &pending, nil), &repIntent, ret)
+		chk(mkAuth(ph, lcR, &pending, repCar), nil, inv)
+	}
+	type rtTC struct {
+		tr mdbx.TreeAuthorityV1
+		o  *ImageSourceIntentV1
+		w  ImageSourceRouteV1
+	}
+	for _, tc := range append([]rtTC{{genTree, nil, ImageSourceRouteOrdinaryGenesisReplayV1}, {genTree, &first, inv}, {mkAuth(phN, lcR, &pending, nil), nil, mis}},
+		rtTC{mkAuth(phN, lcR, &archProf, nil), &repIntent, inv}, rtTC{repCarReplay, &repIntent, inv}, rtTC{mkAuth(phN, lcS, nil, nil), &first, inv},
+		rtTC{mkAuth(phN, lcS, nil, nil), &repIntent, oob}, rtTC{ordTree, nil, oob}, rtTC{ordTree, &repIntent, inv},
+		rtTC{mdbx.TreeAuthorityV1{}, nil, inv}, rtTC{badCarrierTree, nil, inv}, rtTC{badProgTree, &first, inv}, rtTC{kindMisTree, &first, inv}) {
+		chk(tc.tr, tc.o, tc.w)
+	}
+	for _, rawTC := range []struct {
+		r []byte
+		o *ImageSourceIntentV1
+	}{{noCarrierEnv, nil}, {noCarrierEnv, &first}, {[]byte{0x01}, nil}, {env, &ImageSourceIntentV1{}}, {env, &repIntent}, {repEnv, &first}} {
+		got, errCls = ClassifyImageAuthorityBytesV1(rawTC.r, rawTC.o)
+		assertRouteResult(t, "raw", got, errCls, inv, true)
+	}
+}
+
+func TestImagePrefixSessionV1Lifecycle(t *testing.T) {
+	emptyInt, archInt := testValidImageSourceIntent(mdbx.StorageProfilePrunedV1, false, ImageReplacementNoneV1), testValidImageSourceIntent(mdbx.StorageProfileArchiveV1, false, ImageReplacementNoneV1)
+	sE0, sE1, sE2 := testImageEntryAt(0x01, 0, 144), testImageEntryAt(0x80, 0, 0), testImageEntryAt(0xc0, 0, 0)
+	root3, intent, qZero, qOne, qFull := canonicalUTXORoot(map[Outpoint]UtxoEntry{sE0.Outpoint: sE0.Entry, sE1.Outpoint: sE1.Entry, sE2.Outpoint: sE2.Entry}), emptyInt, uint64(0), uint64(1), archInt.Base.Height+1
+	intent.Base.UTXORoot = root3
+	cp0 := testValidCheckpoint(intent, mdbx.TreeProgressPartialV1, false, nil)
+	cp1 := testBuildStreamCP(t, intent, []UTXOImageEntry{sE0}, []UTXOImageEdge{{Depth: 0, Hash: canonicalUTXORoot(map[Outpoint]UtxoEntry{sE1.Outpoint: sE1.Entry, sE2.Outpoint: sE2.Entry})}}, root3, mdbx.TreeProgressPartialV1, false, nil)
+	cp2 := testBuildStreamCP(t, intent, []UTXOImageEntry{sE0, sE1}, []UTXOImageEdge{{Depth: 1, Hash: canonicalUTXOLeafHash(sE2.Outpoint, sE2.Entry)}}, root3, mdbx.TreeProgressPartialV1, false, nil)
+	cp3Term := testBuildStreamCP(t, intent, []UTXOImageEntry{sE0, sE1, sE2}, nil, root3, mdbx.TreeProgressPartialV1, true, nil)
+	cp1Tamper, cp1ZeroTerm := cp1, cp1
+	cp1Tamper.LogicalBytes, cp1ZeroTerm.Frontier.LeafDigest, cp1ZeroTerm.Terminal, cp1ZeroTerm.RightEdge = cp1.LogicalBytes+1, root3, true, nil
+	cpEmpty0, cpEmpty0Term, cpComp := testValidCheckpoint(emptyInt, mdbx.TreeProgressPartialV1, false, nil), testValidCheckpoint(emptyInt, mdbx.TreeProgressPartialV1, true, nil), testValidCheckpoint(emptyInt, mdbx.TreeProgressCompleteV1, true, nil)
+	cpArchZero, cpArchQ1, cpArchComp := testValidCheckpoint(archInt, mdbx.TreeProgressPartialV1, false, &qZero), testValidCheckpoint(archInt, mdbx.TreeProgressPartialV1, true, &qOne), testValidCheckpoint(archInt, mdbx.TreeProgressCompleteV1, true, &qFull)
+	tokA, tokB, typedNil, wrapUncomp, arrUncomp := new(int), new(int), (*int)(nil), struct{ X any }{[]int{1}}, [1]any{[]int{1}}
+	tOld, tNew, tUnk := mdbx.CommitTruthOld, mdbx.CommitTruthNew, mdbx.CommitTruthUnknown
+	type mintBad struct {
+		tr  mdbx.CommitTruth
+		err error
+		tok any
+		cp  ImageCheckpointV1
+	}
+	for i, mc := range append([]mintBad{{tOld, nil, tokA, cp0}, {tNew, errors.New("io"), tokA, cp0}},
+		mintBad{tNew, nil, nil, cp0}, mintBad{tNew, nil, []int{1}, cp0}, mintBad{tNew, nil, typedNil, cp0}, mintBad{tNew, nil, wrapUncomp, cp0}, mintBad{tNew, nil, arrUncomp, cp0},
+		mintBad{tNew, nil, tokA, ImageCheckpointV1{}}, mintBad{tNew, nil, tokA, cpEmpty0Term}, mintBad{tNew, nil, tokA, cpComp}, mintBad{tNew, nil, tokA, cpArchQ1}) {
+		if s, err := newImagePrefixSessionV1(mc.tr, mc.err, mc.tok, mc.cp); err == nil || s != nil {
+			t.Fatalf("mint refused[%d]: (%+v, %v)", i, s, err)
+		}
+	}
+	nilSess, zeroSess := (*ImagePrefixSessionV1)(nil), ImagePrefixSessionV1{}
+	nilSess.Invalidate()
+	_, _, eNilAdv := nilSess.advance(tNew, nil, tokA, cp0, cp1)
+	_, _, eZeroAdv := zeroSess.advance(tNew, nil, tokA, cp0, cp1)
+	s0, errMint := newImagePrefixSessionV1(tNew, nil, tokA, cp0)
+	s1, done1, errAdv1 := s0.advance(tNew, nil, tokA, cp0, cp1)
+	if nilSess.IsValid() || zeroSess.IsValid() || !errors.Is(zeroSess.MatchesLineage(tokA, cp0), errImageSessionInvalid) || !errors.Is(eNilAdv, errImageSessionInvalid) || !errors.Is(eZeroAdv, errImageSessionInvalid) || errMint != nil || errAdv1 != nil || done1 || s1 == nil || !s1.IsValid() || s0.IsValid() || s1.MatchesLineage(tokA, cp1) != nil {
+		t.Fatalf("nil/zero/advance fail: (%v,%v,%v)", errMint, done1, errAdv1)
+	}
+	cp2Low, cp2High, cp2BadDest, cp2DiffInt, cp2DropBytes := cp2, cp2, cp2, cp2, cp2
+	cp2Low.LogicalBytes, cp2High.LogicalBytes, cp2BadDest.Destination.ActiveCurrentID, cp2BadDest.Destination.ActiveLagID, cp2DiffInt.OriginalSourceIntent.Replacement, cp2DiffInt.OriginalSourceIntent.ReplacementMode, cp2DropBytes.LogicalBytes = cp1.LogicalBytes+55, cp1.LogicalBytes+maxLogicalStateEntryBytes+1, 2, 1, true, ImageReplacementEconomyV1, 112
+	assertSessionAdvanceFails(t, tokA, cp1, ImageCheckpointV1{}, tNew, nil, errImageSessionInvalid)
+	for _, bn := range []ImageCheckpointV1{cp0, cp1, cp1ZeroTerm, cp2Low, cp2High, cp2BadDest, cp2DiffInt, cp2DropBytes, cpComp, cpArchZero} {
+		if _, encErr := bn.Encode(); encErr != nil {
+			t.Fatalf("bad next encode: %v", encErr)
+		}
+		assertSessionAdvanceFails(t, tokA, cp1, bn, tNew, nil, errImageSessionInvalid)
+	}
+	kE0, kE1, kE2 := testImageEntryAt(0x00, 0, 0), testImageEntryAt(0x01, 0, 0), testImageEntryAt(0x80, 0, 0)
+	rootK := canonicalUTXORoot(map[Outpoint]UtxoEntry{kE0.Outpoint: kE0.Entry, kE1.Outpoint: kE1.Entry, kE2.Outpoint: kE2.Entry})
+	cpK2 := testBuildStreamCP(t, emptyInt, []UTXOImageEntry{kE0, kE1}, []UTXOImageEdge{{Depth: 0, Hash: canonicalUTXOLeafHash(kE2.Outpoint, kE2.Entry)}}, rootK, mdbx.TreeProgressPartialV1, false, nil)
+	cpK1 := cpK2
+	cpK1.EntryCount, cpK1.LogicalBytes, cpK1.Frontier = 1, 56, ImageFrontierStateV1{LeafDigest: canonicalUTXORoot(map[Outpoint]UtxoEntry{kE0.Outpoint: kE0.Entry, kE1.Outpoint: kE1.Entry})}
+	assertSessionAdvanceFails(t, tokA, cpK1, cpK2, tNew, nil, errImageSessionInvalid)
+	_, _, eMisTok := s1.advance(tNew, nil, tokB, cp1, cp2)
+	_, _, eMisCP := s1.advance(tNew, nil, tokA, cp1Tamper, cp2)
+	if !errors.Is(s1.MatchesLineage(tokB, cp1), errImageSessionInvalid) || !errors.Is(s1.MatchesLineage(wrapUncomp, cp1), errImageSessionInvalid) || !errors.Is(s1.MatchesLineage(arrUncomp, cp1), errImageSessionInvalid) || !errors.Is(s1.MatchesLineage(tokA, cp1Tamper), errImageSessionInvalid) || !errors.Is(s1.MatchesLineage(tokA, ImageCheckpointV1{}), errImageSessionInvalid) || !errors.Is(eMisTok, errImageSessionInvalid) || !errors.Is(eMisCP, errImageSessionInvalid) || !s1.IsValid() {
+		t.Fatalf("active lineage mismatch or mutated valid session")
+	}
+	s2, done2, errAdv2 := s1.advance(tNew, nil, tokA, cp1, cp2)
+	if errAdv2 != nil || done2 || s2 == nil || !s2.IsValid() || s1.IsValid() {
+		t.Fatalf("advance cp2 fail: (%v,%v,%+v)", done2, errAdv2, s2)
+	}
+	alias := *s2
+	sDone, doneTerm, errDone := s2.advance(tNew, nil, tokA, cp2, cp3Term)
+	_, doneAlias, eAlias := (&alias).advance(tNew, nil, tokA, cp2, cp3Term)
+	for _, p := range [][2]ImageCheckpointV1{{cpArchZero, cpArchQ1}, {cpArchZero, cpArchComp}, {cpEmpty0, cpEmpty0}, {cpEmpty0, cpComp}} {
+		assertSessionAdvanceFails(t, tokA, p[0], p[1], tNew, nil, errImageSessionInvalid)
+	}
+	assertSessionAdvanceFails(t, tokA, cp0, ImageCheckpointV1{}, tOld, nil, errImageSessionMintRefused)
+	assertSessionAdvanceFails(t, tokA, cp0, ImageCheckpointV1{}, tUnk, nil, errImageSessionMintRefused)
+	assertSessionAdvanceFails(t, tokA, cp0, ImageCheckpointV1{}, tNew, errors.New("io"), errImageSessionMintRefused)
+	sEmpty, _ := newImagePrefixSessionV1(tNew, nil, tokA, cpEmpty0)
+	sEnd, doneEnd, errEnd := sEmpty.advance(tNew, nil, tokA, cpEmpty0, cpEmpty0Term)
+	if errDone != nil || !doneTerm || sDone != nil || s2.IsValid() || alias.IsValid() || doneAlias || !errors.Is(eAlias, errImageSessionInvalid) || errEnd != nil || !doneEnd || sEnd != nil || sEmpty.IsValid() {
+		t.Fatalf("terminal/empty = (%v,%v,%v,%v,%v,%v)", doneTerm, errDone, doneAlias, eAlias, doneEnd, errEnd)
+	}
+	sRace, _ := newImagePrefixSessionV1(tNew, nil, tokA, cp1)
+	raceAlias, start, resCh, wins, errs := *sRace, make(chan struct{}), make(chan error, 2), 0, 0
+	var wg sync.WaitGroup
+	for _, h := range []*ImagePrefixSessionV1{sRace, &raceAlias} {
+		wg.Go(func() {
+			<-start
+			nxt, done, err := h.advance(tNew, nil, tokA, cp1, cp2)
+			if (err == nil && (done || nxt == nil || !nxt.IsValid() || nxt.MatchesLineage(tokA, cp2) != nil)) || (err != nil && (done || nxt != nil)) {
+				err = errors.New("unexpected advance result")
+			}
+			resCh <- err
+		})
+	}
+	close(start)
+	wg.Wait()
+	for range 2 {
+		if err := <-resCh; err == nil {
+			wins++
+		} else if errors.Is(err, errImageSessionInvalid) {
+			errs++
+		}
+	}
+	if wins != 1 || errs != 1 || sRace.IsValid() || raceAlias.IsValid() {
+		t.Fatalf("concurrent advance = (%d,%d,%v,%v)", wins, errs, sRace.IsValid(), raceAlias.IsValid())
+	}
+	sInv, _ := newImagePrefixSessionV1(tNew, nil, tokA, cp0)
+	invAlias := *sInv
+	zeroSess.Invalidate()
+	sInv.Invalidate()
+	if _, _, eInv := (&invAlias).advance(tNew, nil, tokA, cp0, cp1); sInv.IsValid() || invAlias.IsValid() || !errors.Is(invAlias.MatchesLineage(tokA, cp0), errImageSessionInvalid) || !errors.Is(eInv, errImageSessionInvalid) {
+		t.Fatalf("invalidate failed: (%v,%v,%v)", sInv.IsValid(), invAlias.IsValid(), eInv)
+	}
+}
