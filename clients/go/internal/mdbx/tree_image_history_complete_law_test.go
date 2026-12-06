@@ -581,21 +581,23 @@ func TestTreeImageHistoryCompleteLawStream(t *testing.T) {
 		{"mixed presence in quartet", 3, StorageProfileArchiveV1, 8, mut3(func(r []treeImageRecordLaw) { r[1].rows[1].beforePresent = true }), 1, errTreeImageInvalid},
 		{"mixed presence in quartet r2", 3, StorageProfileArchiveV1, 8, mut3(func(r []treeImageRecordLaw) { r[1].rows[2].beforePresent = true }), 1, errTreeImageInvalid},
 		{"mixed presence in quartet r3", 3, StorageProfileArchiveV1, 8, mut3(func(r []treeImageRecordLaw) { r[1].rows[3].beforePresent = true }), 1, errTreeImageInvalid},
-		{"tag 4 archive rejects absent quartet", 4, StorageProfileArchiveV1, 8, append(thcTag4ArchiveRecords(t, dbID, 0x22), thcQuartetRecord(0, h22, false)), 4, errTreeImageInvalid},
-		{"tag 4 archive rejects present quartet", 4, StorageProfileArchiveV1, 8, append(thcTag4ArchiveRecords(t, dbID, 0x22), thcQuartetRecord(0, h22, true)), 4, errTreeImageInvalid},
+		{"tag 4 archive rejects absent quartet", 4, StorageProfileArchiveV1, 8, append(thcTag4PrefixRecords(t, dbID, genHash, 0, false), thcQuartetRecordWith(0, genHash, [32]byte{}, thcWork(1), false)), 4, errTreeImageInvalid},
+		{"tag 4 archive rejects present quartet", 4, StorageProfileArchiveV1, 8, append(thcTag4PrefixRecords(t, dbID, genHash, 0, false), thcQuartetRecordWith(0, genHash, [32]byte{}, thcWork(1), true)), 4, errTreeImageInvalid},
 		{"tag 4 archive rejects absent rank 3 header", 4, StorageProfileArchiveV1, 8, append(thcTag4ArchiveRecords(t, dbID, 0x22), treeImageRecordLaw{kind: 3, rows: [4]treeImageRowLaw{{dbi: dbis[3], key: h22[:], afterKind: treeImageAfterLiteral, literal: hdr22}}}), 4, errTreeImageInvalid},
 		{"tag 4 archive rejects present rank 3 header", 4, StorageProfileArchiveV1, 8, append(thcTag4ArchiveRecords(t, dbID, 0x22), treeImageRecordLaw{kind: 3, rows: [4]treeImageRowLaw{{dbi: dbis[3], key: h22[:], beforePresent: true, afterKind: treeImageAfterLiteral, literal: hdr22}}}), 4, errTreeImageInvalid},
 		{"tag 4 pruned hole skips height 1", 4, StorageProfilePrunedV1, 16, func() []treeImageRecordLaw {
 			r := thcTag4PrunedRecords(t, dbID, 0x41, []bool{false, false, false}, false)
-			r[5] = thcQuartetRecordWith(2, h12, genHash, thcWork(3), false)
-			return append(r[:6], r[7:]...)
+			hdr2, h2 := thcHeaderAndHash(0x41 + 2)
+			q2 := thcQuartetRecordWith(2, h2, genHash, thcWork(3), false)
+			hdrA, hdrB := thcHeaderPair(genHdr, hdr2, genHash, h2)
+			return append(r[:5], q2, hdrA, hdrB)
 		}(), 5, errTreeImageInvalid},
 		{"tag 4 pruned hole starts at height 1", 4, StorageProfilePrunedV1, 16, func() []treeImageRecordLaw {
 			r := thcTag4PrunedRecords(t, dbID, 0x42, []bool{false, false}, false)
 			return append(r[:4], r[5:]...)
 		}(), 4, errTreeImageInvalid},
 		{"tag 4 pruned empty quartet stream", 4, StorageProfilePrunedV1, 8, thcTag4PrefixRecords(t, dbID, h22, 1, false), -1, errTreeImageInvalid},
-		{"tag 4 pruned missing tail height 1", 4, StorageProfilePrunedV1, 8, thcTag4PrunedRecords(t, dbID, 0x43, []bool{false, false}, false)[:5], -1, errTreeImageInvalid},
+		{"tag 4 pruned missing tail height 1", 4, StorageProfilePrunedV1, 8, append(thcTag4PrunedRecords(t, dbID, 0x43, []bool{false, false}, false)[:5], thcHdrRow(genHash, false, genHdr)), -1, errTreeImageInvalid},
 		{"tag 4 pruned height exceeds b", 4, StorageProfilePrunedV1, 8, func() []treeImageRecordLaw {
 			r := thcTag4PrunedRecords(t, dbID, 0x44, []bool{false}, false)
 			return append(r[:5], thcQuartetRecordWith(1, h12, genHash, thcWork(2), false))

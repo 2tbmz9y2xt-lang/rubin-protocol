@@ -326,7 +326,7 @@ func TestTreeImageHistoryCompleteRefusalsAndRetry(t *testing.T) {
 
 	t.Run("Tag 4 stream law refusals keep Store OPEN and retry succeeds", func(t *testing.T) {
 		dbis := TreeSchemaV1DBIs()
-		_, genHash := thcGenesisHeader()
+		genHdr, genHash := thcGenesisHeader()
 		hdr22, h22 := thcHeaderAndHash(0x22)
 		hdr33, h33 := thcHeaderAndHash(0x33)
 		_, evID := thcEvidenceLit(t, dbID)
@@ -348,8 +348,8 @@ func TestTreeImageHistoryCompleteRefusalsAndRetry(t *testing.T) {
 			recs    []treeImageRecordLaw
 			failIdx int
 		}{
-			{"archive rejects absent quartet", StorageProfileArchiveV1, mutArchive(thcQuartetRecord(0, h22, false)), 4},
-			{"archive rejects present quartet", StorageProfileArchiveV1, mutArchive(thcQuartetRecord(0, h22, true)), 4},
+			{"archive rejects absent quartet", StorageProfileArchiveV1, append(thcTag4PrefixRecords(t, dbID, genHash, 0, false), thcQuartetRecordWith(0, genHash, [32]byte{}, thcWork(1), false)), 4},
+			{"archive rejects present quartet", StorageProfileArchiveV1, append(thcTag4PrefixRecords(t, dbID, genHash, 0, false), thcQuartetRecordWith(0, genHash, [32]byte{}, thcWork(1), true)), 4},
 			{"archive rejects rank 3 header", StorageProfileArchiveV1, mutArchive(treeImageRecordLaw{kind: 3, rows: [4]treeImageRowLaw{{dbi: dbis[3], key: h22[:], afterKind: treeImageAfterLiteral, literal: hdr22}}}), 4},
 			{"0x11 chainID mismatch", StorageProfileArchiveV1, mutBindings(func(b *RootBindingV1) { b.ChainID = [32]byte{88} }), 2},
 			{"0x11 original database mismatch", StorageProfileArchiveV1, mutBindings(func(b *RootBindingV1) { b.Assurance.Import.OriginalDatabaseID = [32]byte{88} }), 2},
@@ -357,8 +357,10 @@ func TestTreeImageHistoryCompleteRefusalsAndRetry(t *testing.T) {
 			{"0x11 height 0 wrong genesis blockHash", StorageProfilePrunedV1, thcTag4PrefixRecords(t, dbID, h22, 0, false), 2},
 			{"pruned hole in 0..b", StorageProfilePrunedV1, func() []treeImageRecordLaw {
 				r := thcTag4PrunedRecords(t, dbID, 0x33, []bool{false, false, false}, false)
-				r[5] = thcQuartetRecordWith(2, h33, genHash, thcWork(3), false)
-				return append(r[:6], r[7:]...)
+				hdr2, h2 := thcHeaderAndHash(0x33 + 2)
+				q2 := thcQuartetRecordWith(2, h2, genHash, thcWork(3), false)
+				hdrA, hdrB := thcHeaderPair(genHdr, hdr2, genHash, h2)
+				return append(r[:5], q2, hdrA, hdrB)
 			}(), 5},
 			{"pruned height exceeds b", StorageProfilePrunedV1, append(thcTag4PrunedRecords(t, dbID, 0x33, []bool{false}, false)[:5], thcQuartetRecordWith(1, h33, genHash, thcWork(2), false)), 5},
 			{"pruned duplicate height", StorageProfilePrunedV1, func() []treeImageRecordLaw {
@@ -366,7 +368,7 @@ func TestTreeImageHistoryCompleteRefusalsAndRetry(t *testing.T) {
 				r[5] = thcQuartetRecordWith(0, genHash, [32]byte{}, thcWork(1), false)
 				return r
 			}(), 5},
-			{"pruned missing tail at finish", StorageProfilePrunedV1, thcTag4PrunedRecords(t, dbID, 0x33, []bool{false, false}, false)[:5], -1},
+			{"pruned missing tail at finish", StorageProfilePrunedV1, append(thcTag4PrunedRecords(t, dbID, 0x33, []bool{false, false}, false)[:5], thcHdrRow(genHash, false, genHdr)), -1},
 			{"pruned missing rank 3 header", StorageProfilePrunedV1, thcTag4PrunedRecords(t, dbID, 0x33, []bool{false}, false)[:5], -1},
 			{"pruned extra rank 3 header", StorageProfilePrunedV1, func() []treeImageRecordLaw {
 				r := thcTag4PrunedRecords(t, dbID, 0x33, []bool{false}, false)
