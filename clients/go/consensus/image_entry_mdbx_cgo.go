@@ -66,15 +66,22 @@ func (o *ImageEntryOwnerV1) EnterImageTargetMDBX(store *mdbx.Store, reservations
 	var stage mdbx.UpdateStage
 	var index int
 	var callErr error
+	var reservationErr error
 	_ = reservations.WithOperation(mdbx.LaneOperation, func(account *mdbx.OperationAccount) error {
-		_ = account.WithReservation(imageEntryCallerHoldBytes, func() error {
+		reservationErr = account.WithReservation(imageEntryCallerHoldBytes, func() error {
 			truth, stage, index, callErr = store.UpdateImageV1(account, call.planner)
 			return nil
 		})
 		return nil
 	})
-	out.Truth, out.Stage, out.Err = truth, stage, callErr
 	_ = index
+	if reservationErr != nil {
+		// A refused charge never runs the callback: keep the canonical OLD/Prewrite
+		// projection and surface the capacity refusal (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+		out.Result, out.Err = imageEntryRefusalClass(reservationErr), reservationErr
+	} else {
+		out.Truth, out.Stage, out.Err = truth, stage, callErr
+	}
 	call.runRelease()
 	return o.projectEntry(out, call)
 }
@@ -86,11 +93,11 @@ func (o *ImageEntryOwnerV1) validateEntry(store *mdbx.Store, reservations *mdbx.
 	if o.view == nil {
 		return errors.New("nil header view")
 	}
+	if intent.Target.TipHeight < ImageMinBaseTipHeightV1 {
+		return &selectedSideFailure{result: replayEntryRecovery, cause: errors.New("tip height below IMAGE base domain")}
+	}
 	if err := intent.Validate(); err != nil {
 		return err
-	}
-	if intent.Target.TipHeight < ImageMinBaseTipHeightV1 {
-		return errors.New("tip height below IMAGE base domain")
 	}
 	return nil
 }
@@ -164,6 +171,10 @@ func (c *imageEntryCall) isRetryCase(envelope mdbx.TreeAuthorityV1) bool {
 }
 
 func (c *imageEntryCall) executeRetry(reader *mdbx.Reader, envelope mdbx.TreeAuthorityV1) (mdbx.TreeImagePublicationV1, error) {
+	conflict, err := c.resolveRetryCarrier(envelope)
+	if err != nil {
+		return mdbx.TreeImagePublicationV1{}, err
+	}
 	base, err := ImageBaseHeightV1(c.intent.Target.TipHeight)
 	if err != nil {
 		return mdbx.TreeImagePublicationV1{}, err
@@ -171,12 +182,15 @@ func (c *imageEntryCall) executeRetry(reader *mdbx.Reader, envelope mdbx.TreeAut
 	if err := c.acquireGuard(reader); err != nil {
 		return mdbx.TreeImagePublicationV1{}, err
 	}
-	cp, err := c.buildRetryCheckpoint(envelope, base)
+	if conflict {
+		return mdbx.TreeImagePublicationV1{}, errors.New("outer intent conflicts with retained carrier")
+	}
+	cp, err := c.buildCheckpoint(base)
 	if err != nil {
 		return mdbx.TreeImagePublicationV1{}, err
 	}
 	c.checkpoint = cp
-	authority, err := EncodeImageAuthorityEnvelopeV1(c.buildRetryTree(envelope, cp), cp, false)
+	authority, err := EncodeImageAuthorityEnvelopeV1(c.buildRetryTree(envelope, cp), cp, !cp.OriginalSourceIntent.Replacement)
 	if err != nil {
 		return mdbx.TreeImagePublicationV1{}, err
 	}
@@ -197,15 +211,13 @@ func (c *imageEntryCall) acquireGuard(reader *mdbx.Reader) error {
 	return nil
 }
 
-func (c *imageEntryCall) buildRetryCheckpoint(envelope mdbx.TreeAuthorityV1, base uint64) (ImageCheckpointV1, error) {
+// resolveRetryCarrier decodes the retained carrier and reports whether it conflicts with the outer intent.
+func (c *imageEntryCall) resolveRetryCarrier(envelope mdbx.TreeAuthorityV1) (bool, error) {
 	carrier, err := DecodeImageSourceIntentV1(envelope.SourceIntent.Payload)
 	if err != nil {
-		return ImageCheckpointV1{}, err
+		return false, err
 	}
-	if carrier != c.intent {
-		return ImageCheckpointV1{}, errors.New("outer intent conflicts with retained carrier")
-	}
-	return c.buildCheckpoint(base)
+	return carrier != c.intent, nil
 }
 
 func (c *imageEntryCall) buildCheckpoint(base uint64) (ImageCheckpointV1, error) {
@@ -300,6 +312,9 @@ func imageEntryRefusalClass(err error) string {
 	var sf *selectedSideFailure
 	if errors.As(err, &sf) {
 		return sf.result
+	}
+	if mdbx.IsOperationReservationCapacity(err) {
+		return "LOCAL_RESOURCE_UNAVAILABLE(storage_capacity)"
 	}
 	if errors.Is(err, context.Canceled) {
 		return "LOCAL_CANCELLED"
