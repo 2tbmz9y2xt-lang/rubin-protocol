@@ -12,4 +12,4 @@ resolver = "2"
 # reviewed local/CI runtime surface; lockfiles alone do not constrain fresh
 # dependency resolution for every consumer/workflow entrypoint here.
 serde = { version = "=1.0.228", features = ["derive"] }
-serde_json = { version = "=1.0.149" }
+serde_json = { version = "=1.0.157" }
