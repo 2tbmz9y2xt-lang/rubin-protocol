@@ -289,22 +289,40 @@ func (c *imageEntryCall) buildPublication(authority []byte, records []mdbx.TreeI
 }
 
 func (o *ImageEntryOwnerV1) projectEntry(out ImageEntryOutcomeV1, call *imageEntryCall) ImageEntryOutcomeV1 {
-	switch {
-	case out.Stage == mdbx.UpdateStageCommitMayHaveCrossed && out.Truth == mdbx.CommitTruthNew && out.Err == nil:
-		out.CanonicalTruth = "NEW"
-		if call.store != nil && call.checkpoint.Validate() == nil {
-			session, err := newImagePrefixSessionV1(out.Truth, out.Err, call.store, call.checkpoint)
-			if err == nil {
-				out.Session = session
-			}
-		}
-	case out.Stage == mdbx.UpdateStageCommitMayHaveCrossed && out.Truth == mdbx.CommitTruthNew:
-		out.CanonicalTruth = "NEW"
-	case out.Stage == mdbx.UpdateStageCommitMayHaveCrossed && out.Truth == mdbx.CommitTruthUnknown:
-		out.CanonicalTruth = "UNKNOWN"
-	default:
-		out.CanonicalTruth = "OLD"
+	out.CanonicalTruth = projectEntryTruth(out.Stage, out.Truth)
+	if out.Stage == mdbx.UpdateStageCommitMayHaveCrossed && out.Truth == mdbx.CommitTruthNew && out.Err == nil {
+		out = mintEntrySession(out, call)
 	}
+	return out
+}
+
+// projectEntryTruth maps the commit outcome stage and truth to the canonical
+// projection: NEW on a CommitTruthNew crossing, UNKNOWN on a CommitTruthUnknown
+// crossing, OLD otherwise.
+func projectEntryTruth(stage mdbx.UpdateStage, truth mdbx.CommitTruth) string {
+	if stage != mdbx.UpdateStageCommitMayHaveCrossed {
+		return "OLD"
+	}
+	if truth == mdbx.CommitTruthNew {
+		return "NEW"
+	}
+	if truth == mdbx.CommitTruthUnknown {
+		return "UNKNOWN"
+	}
+	return "OLD"
+}
+
+// mintEntrySession attaches a prefix session to out when the new-crossing commit
+// is clean and the checkpoint admits one; otherwise out is returned unchanged.
+func mintEntrySession(out ImageEntryOutcomeV1, call *imageEntryCall) ImageEntryOutcomeV1 {
+	if call.store == nil || call.checkpoint.Validate() != nil {
+		return out
+	}
+	session, err := newImagePrefixSessionV1(out.Truth, out.Err, call.store, call.checkpoint)
+	if err != nil {
+		return out
+	}
+	out.Session = session
 	return out
 }
 
