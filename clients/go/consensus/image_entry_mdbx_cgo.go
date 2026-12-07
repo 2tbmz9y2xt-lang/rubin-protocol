@@ -317,15 +317,22 @@ func (c *imageEntryCall) planPresent(envelope mdbx.TreeAuthorityV1, dbID [32]byt
 		}
 		return c.planRetry(envelope, dbID)
 	case mdbx.StoragePhasePruneGCV1:
-		if envelope.SourceIntent != nil {
-			if _, err := decodePersistedImageCarrier(envelope.SourceIntent.Payload, dbID, envelope.Authority.PendingTargetProfile); err != nil {
-				return c.decide(ImageEntryDecisionNoneV1, selectedSideIntegrity, err)
-			}
-		}
-		return c.decide(ImageEntryDecisionNoneV1, replayEntryRecovery, errImageEntryPhaseIllegal)
+		return c.planPruneGC(envelope, dbID)
 	default:
 		return c.decide(ImageEntryDecisionNoneV1, replayEntryRecovery, errImageEntryPhaseIllegal)
 	}
+}
+
+func (c *imageEntryCall) planPruneGC(envelope mdbx.TreeAuthorityV1, dbID [32]byte) (mdbx.TreeImagePublicationV1, error) {
+	if envelope.SourceIntent != nil {
+		if _, err := decodePersistedImageCarrier(envelope.SourceIntent.Payload, dbID, envelope.Authority.PendingTargetProfile); err != nil {
+			return c.decide(ImageEntryDecisionNoneV1, selectedSideIntegrity, err)
+		}
+		if result, outerErr := c.checkRetryOuterIntent(envelope); outerErr != nil {
+			return c.decide(ImageEntryDecisionNoneV1, result, outerErr)
+		}
+	}
+	return c.decide(ImageEntryDecisionNoneV1, replayEntryRecovery, errImageEntryPhaseIllegal)
 }
 
 func decodePersistedImageCarrier(payload []byte, dbID [32]byte, pending *mdbx.StorageProfileV1) (ImageSourceIntentV1, error) {
@@ -340,6 +347,13 @@ func (c *imageEntryCall) planReplayRestart(envelope mdbx.TreeAuthorityV1, dbID [
 	if envelope.SourceKind == mdbx.TreeSourceGenesisReplayV1 {
 		return c.decide(ImageEntryDecisionNoneV1, replayEntryRecovery, errImageEntryPhaseIllegal)
 	}
+	cp, err := DecodeImageCheckpointV1(envelope.Progress.Payload)
+	if err != nil {
+		return c.decide(ImageEntryDecisionNoneV1, selectedSideIntegrity, err)
+	}
+	if cp.Destination.DatabaseID != dbID {
+		return c.decide(ImageEntryDecisionNoneV1, selectedSideIntegrity, errImageEntryDatabaseMismatch)
+	}
 	cls, err := ClassifyImageSourceAuthorityV1(envelope, c.cfg.OuterIntent)
 	if err != nil {
 		if cls.Route == ImageSourceRouteMissingIntentV1 {
@@ -347,16 +361,13 @@ func (c *imageEntryCall) planReplayRestart(envelope mdbx.TreeAuthorityV1, dbID [
 		}
 		return c.decide(ImageEntryDecisionNoneV1, selectedSideIntegrity, err)
 	}
-	if cls.Checkpoint.Destination.DatabaseID != dbID {
-		return c.decide(ImageEntryDecisionNoneV1, selectedSideIntegrity, errImageEntryDatabaseMismatch)
-	}
-	if cls.Checkpoint.Status != mdbx.TreeProgressPartialV1 {
+	if cp.Status != mdbx.TreeProgressPartialV1 {
 		return c.decide(ImageEntryDecisionNoneV1, replayEntryRecovery, errImageEntryPhaseIllegal)
 	}
-	if err := validateImageEntryLimits(c.cfg.Limits, cls.Intent.Profile == mdbx.StorageProfileArchiveV1); err != nil {
+	if err := validateImageEntryLimits(c.cfg.Limits, cp.OriginalSourceIntent.Profile == mdbx.StorageProfileArchiveV1); err != nil {
 		return c.decide(ImageEntryDecisionNoneV1, selectedSideCapacity, err)
 	}
-	c.resumedCP = cls.Checkpoint
+	c.resumedCP = &cp
 	return c.decide(ImageEntryDecisionRestartReuseV1, "", nil)
 }
 

@@ -368,6 +368,26 @@ func TestImageEntryFixtureProtectWindowUnwindAndZeroWriteRestart(t *testing.T) {
 			logicalMDBXAssert(t, err == nil && sawCanAbort && canAbortHeldOK, "cancel abort protect window %s: err=%v saw=%v heldOK=%v", modeName, err, sawCanAbort, canAbortHeldOK)
 			logicalMDBXAssert(t, outCan.Decision == ImageEntryDecisionNoneV1 && outCan.Result == imageEntryCanceledResult && outCan.CanonicalTruth == "OLD" && errors.Is(outCan.Err, context.Canceled) && outCan.Session == nil && protCan == 1 && relCan == 1 && !viewCan.held.Load() && !gctxCan.errUnderHold.Load() && errCalls == 2 && sawSentinelErr && sentinelErrOK && mdbx.FixtureReservationLive(wCan.owner) == 0, "cancel refusal post-state %s: %+v (%d/%d) errCalls=%d saw=%v ok=%v live=%d", modeName, outCan, protCan, relCan, errCalls, sawSentinelErr, sentinelErrOK, mdbx.FixtureReservationLive(wCan.owner))
 			_, _ = wCan.readAuthority(t)
+
+			// Stale ProtectV1 releases its guard before native OLD abort completes.
+			wStale, cfgStale := imageEntryFixtureWorld(t, retry)
+			viewStale := &imageEntryView{version: 2}
+			var outStale ImageEntryOutcomeV1
+			var sawStaleAbort bool
+			staleReleasedOK := true
+			_, err = mdbx.FixturePairReadObservation(wStale.store, func(site uint32) {
+				if site == 4 || site == 5 {
+					sawStaleAbort = true
+					_, rel := viewStale.counts()
+					if viewStale.held.Load() || rel != 1 {
+						staleReleasedOK = false
+					}
+				}
+			}, func() { outStale = wStale.run(t, context.Background(), viewStale, cfgStale, 0) })
+			protStale, relStale := viewStale.counts()
+			logicalMDBXAssert(t, err == nil && sawStaleAbort && staleReleasedOK, "stale abort protect release %s: err=%v saw=%v releasedOK=%v", modeName, err, sawStaleAbort, staleReleasedOK)
+			logicalMDBXAssert(t, outStale.Decision == ImageEntryDecisionNoneV1 && outStale.Result == replayEntryStale && outStale.CanonicalTruth == "OLD" && errors.Is(outStale.Err, errImageEntryStaleView) && outStale.Session == nil && protStale == 1 && relStale == 1 && !viewStale.held.Load() && mdbx.FixtureReservationLive(wStale.owner) == 0, "stale refusal post-state %s: %+v (%d/%d) live=%d", modeName, outStale, protStale, relStale, mdbx.FixtureReservationLive(wStale.owner))
+			_, _ = wStale.readAuthority(t)
 		})
 	}
 }
