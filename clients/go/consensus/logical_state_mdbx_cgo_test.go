@@ -913,7 +913,7 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 		}
 		files = append(files, parsed)
 	}
-	logicalMDBXAssert(t, imports == 30, "bridge lost dormancy: %d non-test internal/mdbx imports, want 29", imports)
+	logicalMDBXAssert(t, imports == 30, "bridge lost dormancy: %d non-test internal/mdbx imports, want 30", imports)
 	native := startupCensusNative(t)
 	scanner := blockTreeCensusPackageV1(t, fset)
 	info, config := &types.Info{Uses: map[*ast.Ident]types.Object{}, Defs: map[*ast.Ident]types.Object{}, Types: map[ast.Expr]types.TypeAndValue{}}, &types.Config{FakeImportC: true, DisableUnusedImportCheck: true, Error: func(error) {}, Importer: logicalMDBXStubImporter{native: native, scanner: scanner}}
