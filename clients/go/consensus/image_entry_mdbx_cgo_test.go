@@ -8,6 +8,7 @@ import (
 	"crypto/sha3"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	"path/filepath"
 	"reflect"
@@ -622,6 +623,55 @@ func TestImageEntryLocalRefusalsAndLimits(t *testing.T) {
 		prunedCfg := imageEntryConfigFor(&prunedIntent, mdbx.StorageProfilePrunedV1, 1)
 		prunedCfg.Limits.MaxArchiveHistoryBytes = 0
 		logicalMDBXAssert(t, w.run(t, context.Background(), &imageEntryView{version: 1}, prunedCfg, 0).Decision == ImageEntryDecisionFirstInstallV1, "pruned zero archive limit")
+	})
+
+	t.Run("local_limits_inclusive_bounds_and_exact_authority_limit", func(t *testing.T) {
+		// Exact inclusive limit boundaries and MaxAuthorityBytes equality proceed (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+		wAuth := newImageEntryWorld(t, 0x38)
+		authIntent := imageEntryIntentFor(wAuth.dbID, mdbx.StorageProfilePrunedV1, false, ImageReplacementNoneV1)
+		cp := initialImageCheckpoint(authIntent, ImageDestinationV1{DatabaseID: wAuth.dbID, ActiveCurrentID: 1, ActiveLagID: 2, TargetCurrentID: 3, TargetLagID: 4})
+		authBytes, err := EncodeImageAuthorityEnvelopeV1(testReplayTreeForCheckpoint(cp), cp, true)
+		logicalMDBXAssert(t, err == nil, "encode exact authority: %v", err)
+		exactAuth := uint64(len(authBytes))
+		preAuth := wAuth.snapshot(t)
+		for _, lim := range []uint64{1, exactAuth - 1} {
+			cfg := imageEntryConfigFor(&authIntent, mdbx.StorageProfilePrunedV1, 1)
+			cfg.Limits.MaxAuthorityBytes = lim
+			view := &imageEntryView{version: 1}
+			out := wAuth.run(t, context.Background(), view, cfg, 0)
+			prot, rel := view.counts()
+			logicalMDBXAssert(t, out.Decision == ImageEntryDecisionNoneV1 && out.Result == selectedSideCapacity && errors.Is(out.Err, errImageEntryAuthorityLimit) && out.CanonicalTruth == "OLD" && out.Session == nil && prot == 1 && rel == 1 && !view.held.Load() && reflect.DeepEqual(preAuth, wAuth.snapshot(t)), "authority limit %d: %+v (%d/%d)", lim, out, prot, rel)
+		}
+		exactCfg := imageEntryConfigFor(&authIntent, mdbx.StorageProfilePrunedV1, 1)
+		exactCfg.Limits.MaxAuthorityBytes = exactAuth
+		exactOut := wAuth.run(t, context.Background(), &imageEntryView{version: 1}, exactCfg, 0)
+		logicalMDBXAssert(t, exactOut.Decision == ImageEntryDecisionFirstInstallV1 && exactOut.Result == "" && exactOut.CanonicalTruth == "NEW" && exactOut.Err == nil && exactOut.Session != nil && exactOut.Session.IsValid(), "exact authority limit %d: %+v", exactAuth, exactOut)
+		vErr := wAuth.store.View(func(r *mdbx.Reader) error {
+			raw, ok, gErr := r.Get(mdbx.TreeSchemaV1DBIs()[0], []byte{2})
+			logicalMDBXAssert(t, gErr == nil && ok && uint64(len(raw)) == exactAuth, "persisted 0x02 len=%d want %d (ok=%v err=%v)", len(raw), exactAuth, ok, gErr)
+			return nil
+		})
+		logicalMDBXAssert(t, vErr == nil, "exact authority view: %v", vErr)
+
+		maxI := uint64(math.MaxInt)
+		for _, tc := range []struct {
+			name    string
+			profile mdbx.StorageProfileV1
+			limits  ImageEntryLimitsV1
+		}{
+			{"pruned_min_bounds", mdbx.StorageProfilePrunedV1, ImageEntryLimitsV1{MaxEntries: 1, MaxLogicalBytes: 1, MaxChunkPayloadBytes: 1, MaxScratchBytes: ImageEntryMinScratchBytesV1, MaxAuthorityBytes: exactAuth, MaxAggregateBytes: mdbx.MinReservationLimit, MaxArchiveHistoryBytes: 0}},
+			{"archive_min_bounds", mdbx.StorageProfileArchiveV1, ImageEntryLimitsV1{MaxEntries: 1, MaxLogicalBytes: 1, MaxChunkPayloadBytes: 1, MaxScratchBytes: ImageEntryMinScratchBytesV1, MaxAuthorityBytes: mdbx.MaxMetadataBytes, MaxAggregateBytes: mdbx.MinReservationLimit, MaxArchiveHistoryBytes: 1}},
+			{"archive_max_bounds", mdbx.StorageProfileArchiveV1, ImageEntryLimitsV1{MaxEntries: maxI, MaxLogicalBytes: maxI, MaxChunkPayloadBytes: maxI, MaxScratchBytes: mdbx.LaneMaxBytes, MaxAuthorityBytes: mdbx.MaxMetadataBytes, MaxAggregateBytes: maxI, MaxArchiveHistoryBytes: maxI}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				wb := newImageEntryWorld(t, 0x38)
+				bIntent := imageEntryIntentFor(wb.dbID, tc.profile, false, ImageReplacementNoneV1)
+				bCfg := imageEntryConfigFor(&bIntent, tc.profile, 1)
+				bCfg.Limits = tc.limits
+				bOut := wb.run(t, context.Background(), &imageEntryView{version: 1}, bCfg, 0)
+				logicalMDBXAssert(t, bOut.Decision == ImageEntryDecisionFirstInstallV1 && bOut.Result == "" && bOut.CanonicalTruth == "NEW" && bOut.Err == nil && bOut.Session != nil && bOut.Session.IsValid(), "%s: %+v", tc.name, bOut)
+			})
+		}
 	})
 
 	t.Run("preflight_limits_precede_reservation_phase_and_closed_store", func(t *testing.T) {
@@ -1301,8 +1351,23 @@ func TestImageEntryConcurrentIsolationCancelAndContention(t *testing.T) {
 	})
 
 	t.Run("unknown_error_fallback_and_format2_store_refusal", func(t *testing.T) {
-		logicalMDBXAssert(t, imageEntryErrorCauses(errors.New("plain"), &imageEntryCall{}) == selectedSideInvariant, "plain error fallback")
 		ioErr := &mdbx.EngineError{Class: mdbx.EngineIO, Operation: "get", Code: -5}
+		// Plain, nil, typed-nil EngineError, and wrapped EngineError values fall back to invariant.
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{"plain", errors.New("plain")},
+			{"nil", nil},
+			{"typed_nil_engine_error", (*mdbx.EngineError)(nil)},
+			{"wrapped_integrity", fmt.Errorf("wrap: %w", &mdbx.EngineError{Class: mdbx.EngineIntegrity, Operation: "get", Code: -30796})},
+			{"wrapped_capacity", fmt.Errorf("wrap: %w", &mdbx.EngineError{Class: mdbx.EngineCapacity, Operation: "put", Code: -30417})},
+			{"wrapped_io", fmt.Errorf("wrap: %w", ioErr)},
+		} {
+			gotPart := imageEntryErrorPart(tc.err, &imageEntryCall{})
+			gotCauses := imageEntryErrorCauses(tc.err, &imageEntryCall{})
+			logicalMDBXAssert(t, gotPart == selectedSideInvariant && gotCauses == selectedSideInvariant, "%s: part=%q causes=%q want %q", tc.name, gotPart, gotCauses, selectedSideInvariant)
+		}
 		for _, tc := range []struct {
 			name string
 			err  error
