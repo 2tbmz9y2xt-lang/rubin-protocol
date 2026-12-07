@@ -1099,13 +1099,44 @@ func TestImageEntryConcurrentIsolationCancelAndContention(t *testing.T) {
 		defer waitEnter.Stop()
 		select {
 		case <-entered:
+		case <-done:
+			t.Fatal("holder exited before entering UpdateImageV1")
 		case <-waitEnter.C:
 			t.Fatal("holder did not enter UpdateImageV1")
 		}
 		intent := imageEntryIntentFor(w.dbID, mdbx.StorageProfilePrunedV1, false, ImageReplacementNoneV1)
-		out := w.run(t, context.Background(), &imageEntryView{version: 1}, imageEntryConfigFor(&intent, mdbx.StorageProfilePrunedV1, 1), 0)
+		ctx := t.Context()
+		type contenderResult struct {
+			out ImageEntryOutcomeV1
+			err error
+		}
+		contenderCh := make(chan contenderResult, 1)
+		go func() {
+			var res contenderResult
+			res.err = w.owner.WithOperation(mdbx.LaneOperation, func(acc *mdbx.OperationAccount) error {
+				res.out = EnterImageMDBX(ctx, w.store, acc, &imageEntryView{version: 1}, imageEntryConfigFor(&intent, mdbx.StorageProfilePrunedV1, 1))
+				return nil
+			})
+			contenderCh <- res
+		}()
+		waitContender := time.NewTimer(5 * time.Second)
+		defer waitContender.Stop()
+		var res contenderResult
+		select {
+		case res = <-contenderCh:
+		case <-waitContender.C:
+			unlock()
+			drainContender := time.NewTimer(5 * time.Second)
+			defer drainContender.Stop()
+			select {
+			case <-contenderCh:
+			case <-drainContender.C:
+				t.Errorf("contender did not exit after releasing holder")
+			}
+			t.Fatal("contender did not fail fast with storage_concurrency")
+		}
 		unlock()
-		logicalMDBXAssert(t, out.Result == "LOCAL_RESOURCE_UNAVAILABLE(storage_concurrency)" && out.CanonicalTruth == "OLD" && out.Session == nil, "contention: %+v", out)
+		logicalMDBXAssert(t, res.err == nil && res.out.Result == "LOCAL_RESOURCE_UNAVAILABLE(storage_concurrency)" && res.out.CanonicalTruth == "OLD" && res.out.Session == nil, "contention: err=%v out=%+v", res.err, res.out)
 	})
 
 	t.Run("unknown_error_fallback_and_format2_store_refusal", func(t *testing.T) {

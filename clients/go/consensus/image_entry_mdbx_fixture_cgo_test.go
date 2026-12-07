@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"sync/atomic"
 	"testing"
 
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx"
@@ -263,21 +264,27 @@ func TestImageEntryFixtureProtectWindowUnwindAndZeroWriteRestart(t *testing.T) {
 			w, cfg := imageEntryFixtureWorld(t, retry)
 			view := &imageEntryView{version: 1}
 			var out ImageEntryOutcomeV1
-			var sawWrite, sawAbort bool
+			var sawWrite, sawAbort, writeOK, abortOK atomic.Bool
+			writeOK.Store(true)
+			abortOK.Store(true)
 			obs, err := mdbx.FixturePairReadObservation(w.store, func(site uint32) {
 				if site == 3 {
-					sawWrite = true
+					sawWrite.Store(true)
 					_, rel := view.counts()
-					logicalMDBXAssert(t, view.held.Load() && rel == 0 && mdbx.FixtureReservationLive(w.owner) >= ImageEntryMinScratchBytesV1, "protect/hold dropped before write")
+					if !view.held.Load() || rel != 0 || mdbx.FixtureReservationLive(w.owner) < ImageEntryMinScratchBytesV1 {
+						writeOK.Store(false)
+					}
 				}
 				if site == 4 || site == 5 {
-					sawAbort = true
+					sawAbort.Store(true)
 					_, rel := view.counts()
-					logicalMDBXAssert(t, view.held.Load() && rel == 0, "protect released before OLD cleanup")
+					if !view.held.Load() || rel != 0 {
+						abortOK.Store(false)
+					}
 				}
 			}, func() { out = w.run(t, context.Background(), view, cfg, 0) })
 			prot, rel := view.counts()
-			logicalMDBXAssert(t, err == nil && obs.Writes > 0 && sawWrite && sawAbort && out.Err == nil && out.Session != nil && prot == 1 && rel == 1 && !view.held.Load() && mdbx.FixtureReservationLive(w.owner) == 0, "protect window %s: %v %+v (%d/%d)", name, err, obs, prot, rel)
+			logicalMDBXAssert(t, err == nil && obs.Writes > 0 && sawWrite.Load() && writeOK.Load() && sawAbort.Load() && abortOK.Load() && out.Err == nil && out.Session != nil && prot == 1 && rel == 1 && !view.held.Load() && mdbx.FixtureReservationLive(w.owner) == 0, "protect window %s: %v %+v saw=(%v,%v) ok=(%v,%v) (%d/%d)", name, err, obs, sawWrite.Load(), sawAbort.Load(), writeOK.Load(), abortOK.Load(), prot, rel)
 		})
 	}
 
@@ -319,19 +326,19 @@ func TestImageEntryFixtureProtectWindowUnwindAndZeroWriteRestart(t *testing.T) {
 			viewAuth := &imageEntryView{version: 1}
 			gctxAuth := &imageEntryGuardCtx{Context: context.Background(), held: &viewAuth.held}
 			var outAuth ImageEntryOutcomeV1
-			var sawAuthAbort bool
-			authAbortHeldOK := true
+			var sawAuthAbort, authAbortHeldOK atomic.Bool
+			authAbortHeldOK.Store(true)
 			_, err := mdbx.FixturePairReadObservation(wAuth.store, func(site uint32) {
 				if site == 4 || site == 5 {
-					sawAuthAbort = true
+					sawAuthAbort.Store(true)
 					_, rel := viewAuth.counts()
 					if !viewAuth.held.Load() || rel != 0 {
-						authAbortHeldOK = false
+						authAbortHeldOK.Store(false)
 					}
 				}
 			}, func() { outAuth = wAuth.run(t, gctxAuth, viewAuth, cfgAuth, 0) })
 			protAuth, relAuth := viewAuth.counts()
-			logicalMDBXAssert(t, err == nil && sawAuthAbort && authAbortHeldOK, "authority abort protect window %s: err=%v saw=%v heldOK=%v", modeName, err, sawAuthAbort, authAbortHeldOK)
+			logicalMDBXAssert(t, err == nil && sawAuthAbort.Load() && authAbortHeldOK.Load(), "authority abort protect window %s: err=%v saw=%v heldOK=%v", modeName, err, sawAuthAbort.Load(), authAbortHeldOK.Load())
 			logicalMDBXAssert(t, outAuth.Decision == ImageEntryDecisionNoneV1 && outAuth.Result == selectedSideCapacity && outAuth.CanonicalTruth == "OLD" && outAuth.Session == nil && protAuth == 1 && relAuth == 1 && !viewAuth.held.Load() && !gctxAuth.errUnderHold.Load() && mdbx.FixtureReservationLive(wAuth.owner) == 0, "authority refusal post-state %s: %+v (%d/%d) live=%d", modeName, outAuth, protAuth, relAuth, mdbx.FixtureReservationLive(wAuth.owner))
 			_, _ = wAuth.readAuthority(t)
 
@@ -341,9 +348,10 @@ func TestImageEntryFixtureProtectWindowUnwindAndZeroWriteRestart(t *testing.T) {
 			defer cancel()
 			viewCan := &imageEntryView{version: 1, onProt: cancel}
 			var outCan ImageEntryOutcomeV1
-			var sawCanAbort, sawSentinelErr, sentinelErrOK bool
+			var sawSentinelErr, sentinelErrOK bool
 			var errCalls int
-			canAbortHeldOK := true
+			var sawCanAbort, canAbortHeldOK atomic.Bool
+			canAbortHeldOK.Store(true)
 			gctxCan := &imageEntryGuardCtx{
 				Context: cctx,
 				held:    &viewCan.held,
@@ -357,15 +365,15 @@ func TestImageEntryFixtureProtectWindowUnwindAndZeroWriteRestart(t *testing.T) {
 			}
 			_, err = mdbx.FixturePairReadObservation(wCan.store, func(site uint32) {
 				if site == 4 || site == 5 {
-					sawCanAbort = true
+					sawCanAbort.Store(true)
 					_, rel := viewCan.counts()
 					if !viewCan.held.Load() || rel != 0 {
-						canAbortHeldOK = false
+						canAbortHeldOK.Store(false)
 					}
 				}
 			}, func() { outCan = wCan.run(t, gctxCan, viewCan, cfgCan, 0) })
 			protCan, relCan := viewCan.counts()
-			logicalMDBXAssert(t, err == nil && sawCanAbort && canAbortHeldOK, "cancel abort protect window %s: err=%v saw=%v heldOK=%v", modeName, err, sawCanAbort, canAbortHeldOK)
+			logicalMDBXAssert(t, err == nil && sawCanAbort.Load() && canAbortHeldOK.Load(), "cancel abort protect window %s: err=%v saw=%v heldOK=%v", modeName, err, sawCanAbort.Load(), canAbortHeldOK.Load())
 			logicalMDBXAssert(t, outCan.Decision == ImageEntryDecisionNoneV1 && outCan.Result == imageEntryCanceledResult && outCan.CanonicalTruth == "OLD" && errors.Is(outCan.Err, context.Canceled) && outCan.Session == nil && protCan == 1 && relCan == 1 && !viewCan.held.Load() && !gctxCan.errUnderHold.Load() && errCalls == 2 && sawSentinelErr && sentinelErrOK && mdbx.FixtureReservationLive(wCan.owner) == 0, "cancel refusal post-state %s: %+v (%d/%d) errCalls=%d saw=%v ok=%v live=%d", modeName, outCan, protCan, relCan, errCalls, sawSentinelErr, sentinelErrOK, mdbx.FixtureReservationLive(wCan.owner))
 			_, _ = wCan.readAuthority(t)
 
@@ -373,19 +381,19 @@ func TestImageEntryFixtureProtectWindowUnwindAndZeroWriteRestart(t *testing.T) {
 			wStale, cfgStale := imageEntryFixtureWorld(t, retry)
 			viewStale := &imageEntryView{version: 2}
 			var outStale ImageEntryOutcomeV1
-			var sawStaleAbort bool
-			staleReleasedOK := true
+			var sawStaleAbort, staleReleasedOK atomic.Bool
+			staleReleasedOK.Store(true)
 			_, err = mdbx.FixturePairReadObservation(wStale.store, func(site uint32) {
 				if site == 4 || site == 5 {
-					sawStaleAbort = true
+					sawStaleAbort.Store(true)
 					_, rel := viewStale.counts()
 					if viewStale.held.Load() || rel != 1 {
-						staleReleasedOK = false
+						staleReleasedOK.Store(false)
 					}
 				}
 			}, func() { outStale = wStale.run(t, context.Background(), viewStale, cfgStale, 0) })
 			protStale, relStale := viewStale.counts()
-			logicalMDBXAssert(t, err == nil && sawStaleAbort && staleReleasedOK, "stale abort protect release %s: err=%v saw=%v releasedOK=%v", modeName, err, sawStaleAbort, staleReleasedOK)
+			logicalMDBXAssert(t, err == nil && sawStaleAbort.Load() && staleReleasedOK.Load(), "stale abort protect release %s: err=%v saw=%v releasedOK=%v", modeName, err, sawStaleAbort.Load(), staleReleasedOK.Load())
 			logicalMDBXAssert(t, outStale.Decision == ImageEntryDecisionNoneV1 && outStale.Result == replayEntryStale && outStale.CanonicalTruth == "OLD" && errors.Is(outStale.Err, errImageEntryStaleView) && outStale.Session == nil && protStale == 1 && relStale == 1 && !viewStale.held.Load() && mdbx.FixtureReservationLive(wStale.owner) == 0, "stale refusal post-state %s: %+v (%d/%d) live=%d", modeName, outStale, protStale, relStale, mdbx.FixtureReservationLive(wStale.owner))
 			_, _ = wStale.readAuthority(t)
 		})
