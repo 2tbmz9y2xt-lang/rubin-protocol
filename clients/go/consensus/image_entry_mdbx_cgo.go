@@ -25,8 +25,10 @@ const (
 )
 
 // Compiles only if the caller hold plus the native fixed overhead fills LaneMaxBytes exactly.
-const _ = mdbx.LaneMaxBytes - imageEntryCallerHoldBytes - mdbx.MaxMetadataBytes - 5280
-const _ = imageEntryCallerHoldBytes + mdbx.MaxMetadataBytes + 5280 - mdbx.LaneMaxBytes
+const (
+	_ = mdbx.LaneMaxBytes - imageEntryCallerHoldBytes - mdbx.MaxMetadataBytes - 5280
+	_ = imageEntryCallerHoldBytes + mdbx.MaxMetadataBytes + 5280 - mdbx.LaneMaxBytes
+)
 
 // ImageEntryOutcomeV1 is the logical result of one IMAGE Tag 1 ENTRY attempt.
 type ImageEntryOutcomeV1 struct {
@@ -46,8 +48,8 @@ type ImageEntryLimitsV1 struct {
 	MaxAuthorityBytes uint64
 	// HasOuterOwner declares the entry's outer-owner route: false is required for
 	// non-replacement first-install, restart, and retry, and true is required for replacement
-	// first-install and restart. A declaration disagreeing with the entry's replacement mode
-	// refuses with recovery_artifact before holds or transactions.
+	// first-install, restart, and retry. A declaration disagreeing with the entry's replacement
+	// mode refuses with recovery_artifact before the guard and any write.
 	HasOuterOwner bool
 }
 
@@ -78,7 +80,7 @@ type imageEntryCall struct {
 // through one atomic Store.UpdateImageV1 transaction, or leaves the Store unchanged with the OLD
 // projection (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8). Nil arguments, a missing or unrepresentable
 // authority ceiling (storage_capacity), a nil or cancelled ctx (LOCAL_CANCELLED) or an outer-owner
-// declaration disagreeing with the replacement mode (recovery_artifact) refuse before holds; a lost
+// declaration disagreeing with the replacement mode (recovery_artifact) refuse before the guard and any write; a lost
 // or corrupt retained identity row refuses canonical integrity; restart reuses IDs with zero writes;
 // a session comes strictly on clean CommitTruthNew; a crossing error projects
 // TERMINAL_PERSISTENCE(old|new|neither_or_unreadable); precommit failures project LOCAL_PERSISTENCE_ERROR(precommit) unless integrity or invariant stands.

@@ -239,6 +239,23 @@ func TestImageEntryValidateRejectsNilStore(t *testing.T) {
 	logicalMDBXAssert(t, !errors.As(out.Err, &engine), "nil store refuses before the engine: %v", out.Err)
 }
 
+// TestImageEntryNilStoreRefusesBeforeInvalidLimits pins the validation order: the nil-store
+// argument check runs before the local authority ceiling check, so a nil store entered with an
+// unrepresentable ceiling refuses with the invariant class (RUBIN_MEMPOOL_POLICY.md Section
+// 6.4.1.8).
+func TestImageEntryNilStoreRefusesBeforeInvalidLimits(t *testing.T) {
+	reservations, err := mdbx.NewOperationReservationOwner(mdbx.MinReservationLimit)
+	logicalMDBXAssert(t, err == nil, "reservation owner: %v", err)
+	view := &imageEntryTestView{current: true}
+	owner := NewImageEntryOwnerV1(view, &ImageEntryLimitsV1{})
+	out := owner.EnterImageTargetMDBX(context.Background(), nil, reservations, imageEntryIntent(mdbx.StorageProfileArchiveV1))
+	logicalMDBXAssert(t, out.CanonicalTruth == "OLD", "nil store refuses OLD: %+v", out)
+	logicalMDBXAssert(t, out.Result == selectedSideInvariant, "nil store outranks the invalid ceiling: %q", out.Result)
+	logicalMDBXAssert(t, out.Err != nil, "nil store keeps its error")
+	logicalMDBXAssert(t, out.Session == nil, "nil store mints no session")
+	logicalMDBXAssert(t, view.protects == 0, "nil store refuses before the guard: %d", view.protects)
+}
+
 func TestImageEntryValidateRejectsNilView(t *testing.T) {
 	store, reservations := imageEntryNewStore(t)
 	owner := NewImageEntryOwnerV1(nil, imageEntryLimits())
@@ -1030,6 +1047,52 @@ func TestImageEntryRetryMalformedCarrierBelowBaseTipKeepsIntegrity(t *testing.T)
 	logicalMDBXAssert(t, view.protects == 0, "malformed low-tip retry refuses before the guard: %d", view.protects)
 	after, _ := imageEntryReadEnvelope(t, store)
 	logicalMDBXAssert(t, reflect.DeepEqual(before, after), "malformed low-tip retry wrote nothing")
+	logicalMDBXAssert(t, store.View(func(*mdbx.Reader) error { return nil }) == nil, "store remains open")
+}
+
+// TestImageEntryRetryConflictingCarrierRefusesIntegrity seeds a post-drain retry whose retained
+// carrier differs from the outer intent only in a non-profile field, so the pending target
+// profile still matches and the failure is not the envelope-encode path: the carrier conflict
+// refuses canonical integrity after the guard with zero writes (RUBIN_MEMPOOL_POLICY.md Section
+// 6.4.1.8).
+func TestImageEntryRetryConflictingCarrierRefusesIntegrity(t *testing.T) {
+	store, owner := imageEntryNewStore(t)
+	intent := imageEntryIntent(mdbx.StorageProfileArchiveV1)
+	imageEntrySeedAuthority(t, store, owner, imageEntryRetryEnvelope(intent, 3))
+	before, _ := imageEntryReadEnvelope(t, store)
+	conflicting := intent
+	conflicting.Context.LawPinDigest = testHashByte(0x45)
+	view := &imageEntryTestView{current: true}
+	out := NewImageEntryOwnerV1(view, imageEntryLimits()).EnterImageTargetMDBX(context.Background(), store, owner, conflicting)
+	logicalMDBXAssert(t, out.CanonicalTruth == "OLD", "conflicting carrier refuses OLD: %+v", out)
+	logicalMDBXAssert(t, out.Result == selectedSideIntegrity, "conflicting carrier class: %q", out.Result)
+	logicalMDBXAssert(t, out.Err != nil, "conflicting carrier keeps its error")
+	logicalMDBXAssert(t, out.Session == nil, "conflicting carrier mints no session")
+	logicalMDBXAssert(t, view.protects == 1 && view.releases == 1, "conflicting carrier refuses after the guard: %d/%d", view.protects, view.releases)
+	after, _ := imageEntryReadEnvelope(t, store)
+	logicalMDBXAssert(t, reflect.DeepEqual(before, after), "conflicting carrier wrote nothing")
+	logicalMDBXAssert(t, store.View(func(*mdbx.Reader) error { return nil }) == nil, "store remains open")
+}
+
+// TestImageEntryRetryConflictAndExhaustionOrder pins the retry refusal order: with a conflicting
+// retained carrier and an exhausted generation sequence, the sequence-exhaustion refusal wins
+// over the carrier conflict (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func TestImageEntryRetryConflictAndExhaustionOrder(t *testing.T) {
+	store, owner := imageEntryNewStore(t)
+	intent := imageEntryIntent(mdbx.StorageProfileArchiveV1)
+	imageEntrySeedAuthority(t, store, owner, imageEntryRetryEnvelope(intent, math.MaxUint64))
+	before, _ := imageEntryReadEnvelope(t, store)
+	conflicting := intent
+	conflicting.Context.LawPinDigest = testHashByte(0x45)
+	view := &imageEntryTestView{current: true}
+	out := NewImageEntryOwnerV1(view, imageEntryLimits()).EnterImageTargetMDBX(context.Background(), store, owner, conflicting)
+	logicalMDBXAssert(t, out.CanonicalTruth == "OLD", "conflict plus exhaustion refuses OLD: %+v", out)
+	logicalMDBXAssert(t, out.Result == selectedSideInvariant, "exhaustion outranks the carrier conflict: %q", out.Result)
+	logicalMDBXAssert(t, out.Err != nil, "conflict plus exhaustion keeps its error")
+	logicalMDBXAssert(t, out.Session == nil, "conflict plus exhaustion mints no session")
+	logicalMDBXAssert(t, view.protects == 1 && view.releases == 1, "exhaustion refuses after the guard: %d/%d", view.protects, view.releases)
+	after, _ := imageEntryReadEnvelope(t, store)
+	logicalMDBXAssert(t, reflect.DeepEqual(before, after), "conflict plus exhaustion wrote nothing")
 	logicalMDBXAssert(t, store.View(func(*mdbx.Reader) error { return nil }) == nil, "store remains open")
 }
 
