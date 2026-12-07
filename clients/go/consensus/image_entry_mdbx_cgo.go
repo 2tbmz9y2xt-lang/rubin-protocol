@@ -26,19 +26,20 @@ const (
 const _ = mdbx.LaneMaxBytes - (ImageEntryMinScratchBytesV1 + 3*mdbx.MaxMetadataBytes + 5280)
 
 var (
-	errImageEntryInvalidArg       = errors.New("invalid IMAGE entry argument")
-	errImageEntryInvalidLimits    = errors.New("invalid IMAGE entry local limits")
-	errImageEntryMissingDBID      = errors.New("missing tree database identity row")
-	errImageEntryMissingIntent    = errors.New("missing explicit IMAGE source intent")
-	errImageEntryMissingCarrier   = errors.New("missing retained IMAGE source intent carrier")
-	errImageEntryOuterOwner       = errors.New("first-install IMAGE refused with existing outer owner")
-	errImageEntryProfile          = errors.New("invalid active profile for IMAGE first-install")
-	errImageEntryDatabaseMismatch = errors.New("IMAGE intent database identity mismatch")
-	errImageEntryPhaseIllegal     = errors.New("store phase not eligible for IMAGE Tag 1 entry")
-	errImageEntrySeqExhausted     = errors.New("generation sequence exhausted for IMAGE Tag 1 retry")
-	errImageEntryNilRelease       = errors.New("header candidate view returned nil release")
-	errImageEntryStaleView        = errors.New("protected header candidate view is stale")
-	errImageEntryAuthorityLimit   = errors.New("IMAGE authority envelope exceeds allowed metadata bound")
+	errImageEntryInvalidArg        = errors.New("invalid IMAGE entry argument")
+	errImageEntryInvalidLimits     = errors.New("invalid IMAGE entry local limits")
+	errImageEntryMissingDBID       = errors.New("missing or invalid tree database identity row")
+	errImageEntryMissingIntent     = errors.New("missing explicit IMAGE source intent")
+	errImageEntryMissingCarrier    = errors.New("missing retained IMAGE source intent carrier")
+	errImageEntryOuterOwner        = errors.New("first-install IMAGE refused with existing outer owner")
+	errImageEntryMissingOuterOwner = errors.New("replacement IMAGE refused without outer owner")
+	errImageEntryProfile           = errors.New("invalid active profile for IMAGE first-install")
+	errImageEntryDatabaseMismatch  = errors.New("IMAGE intent database identity mismatch")
+	errImageEntryPhaseIllegal      = errors.New("store phase not eligible for IMAGE Tag 1 entry")
+	errImageEntrySeqExhausted      = errors.New("generation sequence exhausted for IMAGE Tag 1 retry")
+	errImageEntryNilRelease        = errors.New("header candidate view returned nil release")
+	errImageEntryStaleView         = errors.New("protected header candidate view is stale")
+	errImageEntryAuthorityLimit    = errors.New("IMAGE authority envelope exceeds allowed metadata bound")
 )
 
 // ImageEntryDecisionV1 identifies the logical Tag 1 ENTRY transition completed on a format-3 Store (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
@@ -68,7 +69,7 @@ type ImageEntryLimitsV1 struct {
 // ImageEntryConfigV1 configures one dormant Tag 1 IMAGE ENTRY attempt on a format-3 Store (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 // OuterIntent supplies the frozen explicit IMAGE intent (required for first-install and replacement restart; optional when a valid in-store carrier supplies it).
 // ActiveProfile selects the explicit active profile written on first-install and is ignored in favor of the persisted active profile on restart or retry.
-// HasOuterOwner marks an existing outer owner, refusing non-replacement first-install before allocation.
+// HasOuterOwner marks an existing outer owner: false is required for non-replacement first-install, restart, and retry, and true is required for replacement first-install and restart.
 // ExpectedViewVersion is passed once to ReplayHeaderCandidateView148V1.ProtectV1 and held continuously across Store.UpdateImageV1.
 type ImageEntryConfigV1 struct {
 	OuterIntent         *ImageSourceIntentV1
@@ -221,11 +222,12 @@ func (c *imageEntryCall) plan(reader *mdbx.Reader) (mdbx.TreeImagePublicationV1,
 	if c.canceled() {
 		return c.decide(ImageEntryDecisionNoneV1, imageEntryCanceledResult, nil)
 	}
-	rawID, idPresent, err := reader.Get(mdbx.TreeSchemaV1DBIs()[0], []byte{3})
+	meta := mdbx.TreeSchemaV1DBIs()[0]
+	rawID, idPresent, err := reader.Get(meta, []byte{3})
 	if err != nil {
 		return mdbx.TreeImagePublicationV1{}, err
 	}
-	if !idPresent {
+	if !idPresent || mdbx.ValidateTreeRow(meta, []byte{3}, rawID) != nil {
 		return c.decide(ImageEntryDecisionNoneV1, selectedSideIntegrity, errImageEntryMissingDBID)
 	}
 	dbID := [32]byte(rawID)
@@ -252,9 +254,19 @@ func (c *imageEntryCall) planFirstInstall(dbID [32]byte) (mdbx.TreeImagePublicat
 	return c.buildFirstInstallPub(intent, dbID)
 }
 
-func validateFirstInstallIntent(intent ImageSourceIntentV1, activeProfile mdbx.StorageProfileV1, hasOuterOwner bool, dbID [32]byte) error {
-	if !intent.Replacement && hasOuterOwner {
+func validateImageOuterOwner(replacement, hasOuterOwner bool) error {
+	if replacement == hasOuterOwner {
+		return nil
+	}
+	if hasOuterOwner {
 		return errImageEntryOuterOwner
+	}
+	return errImageEntryMissingOuterOwner
+}
+
+func validateFirstInstallIntent(intent ImageSourceIntentV1, activeProfile mdbx.StorageProfileV1, hasOuterOwner bool, dbID [32]byte) error {
+	if err := validateImageOuterOwner(intent.Replacement, hasOuterOwner); err != nil {
+		return err
 	}
 	if !imageEntryValidProfile(activeProfile) {
 		return errImageEntryProfile
@@ -290,17 +302,23 @@ func (c *imageEntryCall) buildFirstInstallPub(intent ImageSourceIntentV1, dbID [
 		},
 		LagGenerationID: 2, TargetLagGenerationID: 4, SourceKind: mdbx.TreeSourceImageV1,
 	}
-	bindingBytes, _ := (mdbx.RootBindingV1{
+	bindingBytes, err := (mdbx.RootBindingV1{
 		DatabaseID: dbID, CommitmentVersion: 1, ChainID: intent.Context.ChainID, GenesisHash: intent.Context.GenesisHash,
 		Endpoint: mdbx.TreeEndpointV1{Kind: mdbx.TreeEndpointPreGenesisV1}, RootDigest: sha3.Sum256([]byte(canonicalUTXOEmptyDomain)),
 		Top: mdbx.TreeTopV1{Kind: mdbx.TreeTopEmptyV1}, Assurance: mdbx.TreeAssuranceV1{Kind: mdbx.TreeAssuranceFullHistoryV1},
 	}).Encode()
+	if err != nil {
+		return c.decide(ImageEntryDecisionNoneV1, selectedSideInvariant, err)
+	}
 	return c.finishPlannedPub(tree, cp, !intent.Replacement, ImageEntryDecisionFirstInstallV1, imageEntryFirstInstallRecords, imageFirstInstallReplay(bindingBytes))
 }
 
 func (c *imageEntryCall) finishPlannedPub(tree mdbx.TreeAuthorityV1, cp ImageCheckpointV1, includeCarrier bool, decision ImageEntryDecisionV1, limit uint64, replay func(*mdbx.Reader, func(mdbx.TreeImageRecordV1) error) error) (mdbx.TreeImagePublicationV1, error) {
 	authBytes, err := EncodeImageAuthorityEnvelopeV1(tree, cp, includeCarrier)
-	if err != nil || uint64(len(authBytes)) > c.cfg.Limits.MaxAuthorityBytes {
+	if err != nil {
+		return c.decide(ImageEntryDecisionNoneV1, selectedSideInvariant, err)
+	}
+	if uint64(len(authBytes)) > c.cfg.Limits.MaxAuthorityBytes {
 		return c.decide(ImageEntryDecisionNoneV1, selectedSideCapacity, errImageEntryAuthorityLimit)
 	}
 	c.planned, c.plannedCP = decision, &cp
@@ -328,7 +346,7 @@ func (c *imageEntryCall) planPruneGC(envelope mdbx.TreeAuthorityV1, dbID [32]byt
 		if _, err := decodePersistedImageCarrier(envelope.SourceIntent.Payload, dbID, envelope.Authority.PendingTargetProfile); err != nil {
 			return c.decide(ImageEntryDecisionNoneV1, selectedSideIntegrity, err)
 		}
-		if result, outerErr := c.checkRetryOuterIntent(envelope); outerErr != nil {
+		if result, outerErr := c.checkOuterIntent(envelope); outerErr != nil {
 			return c.decide(ImageEntryDecisionNoneV1, result, outerErr)
 		}
 	}
@@ -354,21 +372,33 @@ func (c *imageEntryCall) planReplayRestart(envelope mdbx.TreeAuthorityV1, dbID [
 	if cp.Destination.DatabaseID != dbID {
 		return c.decide(ImageEntryDecisionNoneV1, selectedSideIntegrity, errImageEntryDatabaseMismatch)
 	}
-	cls, err := ClassifyImageSourceAuthorityV1(envelope, c.cfg.OuterIntent)
-	if err != nil {
-		if cls.Route == ImageSourceRouteMissingIntentV1 {
-			return c.decide(ImageEntryDecisionNoneV1, replayEntryRecovery, err)
-		}
-		return c.decide(ImageEntryDecisionNoneV1, selectedSideIntegrity, err)
+	if result, outerErr := c.checkReplayOuterIntent(envelope); outerErr != nil {
+		return c.decide(ImageEntryDecisionNoneV1, result, outerErr)
 	}
 	if cp.Status != mdbx.TreeProgressPartialV1 {
 		return c.decide(ImageEntryDecisionNoneV1, replayEntryRecovery, errImageEntryPhaseIllegal)
+	}
+	if err := validateImageOuterOwner(cp.OriginalSourceIntent.Replacement, c.cfg.HasOuterOwner); err != nil {
+		return c.decide(ImageEntryDecisionNoneV1, replayEntryRecovery, err)
 	}
 	if err := validateImageEntryLimits(c.cfg.Limits, cp.OriginalSourceIntent.Profile == mdbx.StorageProfileArchiveV1); err != nil {
 		return c.decide(ImageEntryDecisionNoneV1, selectedSideCapacity, err)
 	}
 	c.resumedCP = &cp
 	return c.decide(ImageEntryDecisionRestartReuseV1, "", nil)
+}
+
+func (c *imageEntryCall) checkReplayOuterIntent(envelope mdbx.TreeAuthorityV1) (string, error) {
+	cls, err := ClassifyImageSourceAuthorityV1(envelope, nil)
+	if err != nil {
+		if cls.Route != ImageSourceRouteMissingIntentV1 {
+			return selectedSideIntegrity, err
+		}
+		if c.cfg.OuterIntent == nil {
+			return replayEntryRecovery, err
+		}
+	}
+	return c.checkOuterIntent(envelope)
 }
 
 func (c *imageEntryCall) planRetry(envelope mdbx.TreeAuthorityV1, dbID [32]byte) (mdbx.TreeImagePublicationV1, error) {
@@ -379,22 +409,25 @@ func (c *imageEntryCall) planRetry(envelope mdbx.TreeAuthorityV1, dbID [32]byte)
 	if err != nil {
 		return c.decide(ImageEntryDecisionNoneV1, selectedSideIntegrity, err)
 	}
-	if result, outerErr := c.checkRetryOuterIntent(envelope); outerErr != nil {
+	if result, outerErr := c.checkOuterIntent(envelope); outerErr != nil {
 		return c.decide(ImageEntryDecisionNoneV1, result, outerErr)
+	}
+	if err := validateImageOuterOwner(carrier.Replacement, c.cfg.HasOuterOwner); err != nil {
+		return c.decide(ImageEntryDecisionNoneV1, replayEntryRecovery, err)
 	}
 	if err := validateImageEntryLimits(c.cfg.Limits, carrier.Profile == mdbx.StorageProfileArchiveV1); err != nil {
 		return c.decide(ImageEntryDecisionNoneV1, selectedSideCapacity, err)
 	}
-	if envelope.Authority.NextGenerationID > math.MaxUint64-2 {
-		return c.decide(ImageEntryDecisionNoneV1, selectedSideInvariant, errImageEntrySeqExhausted)
-	}
 	if err := c.acquireProtect(); err != nil {
 		return mdbx.TreeImagePublicationV1{}, err
+	}
+	if envelope.Authority.NextGenerationID > math.MaxUint64-2 {
+		return c.decide(ImageEntryDecisionNoneV1, selectedSideInvariant, errImageEntrySeqExhausted)
 	}
 	return c.buildRetryPub(envelope, carrier, dbID)
 }
 
-func (c *imageEntryCall) checkRetryOuterIntent(envelope mdbx.TreeAuthorityV1) (string, error) {
+func (c *imageEntryCall) checkOuterIntent(envelope mdbx.TreeAuthorityV1) (string, error) {
 	if c.cfg.OuterIntent == nil {
 		return "", nil
 	}
@@ -480,7 +513,13 @@ func projectImageEntryCrossed(out ImageEntryOutcomeV1, call *imageEntryCall, sto
 	if out.Err != nil {
 		return out
 	}
-	out.Session, _ = newImagePrefixSessionV1(out.Truth, out.Err, store, *call.plannedCP)
+	sess, err := newImagePrefixSessionV1(out.Truth, out.Err, store, *call.plannedCP)
+	if err != nil {
+		out.Session = nil
+		out.Result, out.Err = selectedSideInvariant, err
+		return out
+	}
+	out.Session = sess
 	return out
 }
 

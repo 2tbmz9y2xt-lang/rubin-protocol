@@ -230,12 +230,64 @@ func TestImageEntryFixtureCorruptAuthorityAndReadPrecedence(t *testing.T) {
 		})
 	}
 
-	// Absent meta 0x03 on a present-0x02 store returns canonical integrity while leaving Store open.
+	// Absent or zero-32-byte meta 0x03 on a present-0x02 store returns canonical integrity while leaving Store open.
 	t.Run("missing_meta_0x03_on_present_store", func(t *testing.T) {
 		w, cfg := imageEntryFixtureWorld(t, true)
 		logicalMDBXAssert(t, mdbx.FixtureStartupDeleteRow(w.store, 0, []byte{3}) == nil, "delete meta 0x03")
 		out := w.run(t, context.Background(), &imageEntryView{version: 1}, cfg, 0)
 		logicalMDBXAssert(t, out.Result == selectedSideIntegrity && errors.Is(out.Err, errImageEntryMissingDBID) && out.CanonicalTruth == "OLD" && out.Session == nil, "missing 0x03: %+v", out)
+	})
+
+	t.Run("zero_meta_0x03_on_present_and_empty_stores", func(t *testing.T) {
+		seedEnv := func(dbTag byte, env mdbx.TreeAuthorityV1) *imageEntryWorld {
+			w := newImageEntryWorld(t, dbTag)
+			lit, sErr := env.Encode()
+			logicalMDBXAssert(t, sErr == nil, "encode zero-0x03 env: %v", sErr)
+			w.seedPair(t, mdbx.Mutation{DBI: mdbx.TreeSchemaV1DBIs()[0], Key: []byte{2}, AfterKind: mdbx.AfterLiteral, Literal: lit})
+			return w
+		}
+		p1, p2 := mdbx.AuthorityPointV1{Height: 1, BlockHash: testHashByte(0xd1)}, mdbx.AuthorityPointV1{Height: 2, BlockHash: testHashByte(0xd2)}
+		pend := mdbx.StorageProfilePrunedV1
+		wPendingNoCar := newImageEntryWorld(t, 0x74)
+		imageEntrySeedPending(t, wPendingNoCar, pend, pend, 5, nil, nil)
+		wGen := newImageEntryWorld(t, 0x74)
+		genInt := imageEntryIntentFor(wGen.dbID, pend, false, ImageReplacementNoneV1)
+		genLit, gErr := (mdbx.TreeAuthorityV1{Authority: mdbx.StorageAuthorityV1{Version: 1, ActiveProfile: pend, ActiveGenerationID: 1, NextGenerationID: 5, Phase: mdbx.StoragePhaseReplayV1, Lifecycle: mdbx.StorageLifecycleRecoveryRequiredV1, Replay: &mdbx.ReplayV1{TargetProfile: pend, TargetGenerationID: 3, Target: genInt.Target, Cursor: mdbx.ReplayCursorV1{Kind: mdbx.ReplayCursorPreGenesisV1}}}, LagGenerationID: 2, TargetLagGenerationID: 4, SourceKind: mdbx.TreeSourceGenesisReplayV1}).Encode()
+		logicalMDBXAssert(t, gErr == nil, "encode genesis replay: %v", gErr)
+		wGen.seedPair(t, mdbx.Mutation{DBI: mdbx.TreeSchemaV1DBIs()[0], Key: []byte{2}, AfterKind: mdbx.AfterLiteral, Literal: genLit})
+		wRetryCar, _ := imageEntryFixtureWorld(t, true)
+		wReplayImg, cfgReplayImg := imageEntryFixtureWorld(t, false)
+		logicalMDBXAssert(t, wReplayImg.run(t, context.Background(), &imageEntryView{version: 1}, cfgReplayImg, 0).Decision == ImageEntryDecisionFirstInstallV1, "seed replay zero 0x03")
+		for _, tc := range []struct {
+			name string
+			w    *imageEntryWorld
+		}{
+			{"none_stable", seedEnv(0x74, rtStable())},
+			{"prune_gc_stable", seedEnv(0x74, rtPrune())},
+			{"prune_gc_recovery_no_carrier", seedEnv(0x74, mdbx.TreeAuthorityV1{Authority: mdbx.StorageAuthorityV1{Version: 1, ActiveProfile: pend, ActiveGenerationID: 1, NextGenerationID: 5, Phase: mdbx.StoragePhasePruneGCV1, Lifecycle: mdbx.StorageLifecycleRecoveryRequiredV1, PendingTargetProfile: &pend, Cleanup: &mdbx.CleanupV1{Spans: []mdbx.CleanupSpanV1{{Kind: mdbx.CleanupSpanGenerationV1, GenerationID: 3}}}}, LagGenerationID: 2})},
+			{"ordinary_apply", seedEnv(0x74, mdbx.TreeAuthorityV1{Authority: mdbx.StorageAuthorityV1{Version: 1, ActiveProfile: mdbx.StorageProfileArchiveV1, ActiveGenerationID: 1, NextGenerationID: 4, Phase: mdbx.StoragePhaseOrdinaryApplyV1, Lifecycle: mdbx.StorageLifecycleRecoveryRequiredV1, Ordinary: &mdbx.OrdinaryApplyV1{Stage: mdbx.OrdinaryStageConnectV1, Target: p2, NewSuffix: []mdbx.AuthorityPointV1{p1, p2}, CapturedSelectedSide: &mdbx.SelectedSideV1{GenerationID: 3, TipHeight: 2, TipHash: p2.BlockHash, CumulativeChainwork: testWork40(1), RowCount: 2, LogicalBytes: 2}}}, LagGenerationID: 2})},
+			{"genesis_replay", wGen},
+			{"none_recovery_no_carrier", wPendingNoCar},
+			{"none_recovery_with_carrier", wRetryCar},
+			{"replay_image_partial", wReplayImg},
+		} {
+			logicalMDBXAssert(t, mdbx.FixtureSeedRawRow(tc.w.store, 0, []byte{3}, make([]byte, 32)) == nil, "seed zero 0x03 %s", tc.name)
+			view := &imageEntryView{version: 1}
+			out := tc.w.run(t, context.Background(), view, imageEntryConfigFor(nil, pend, 1), 0)
+			prot, rel := view.counts()
+			logicalMDBXAssert(t, out.Decision == ImageEntryDecisionNoneV1 && out.Result == selectedSideIntegrity && errors.Is(out.Err, errImageEntryMissingDBID) && out.CanonicalTruth == "OLD" && out.Truth == mdbx.CommitTruthOld && out.Stage == mdbx.UpdateStagePrewrite && out.Session == nil && prot == 0 && rel == 0, "zero 0x03 %s: %+v (%d/%d)", tc.name, out, prot, rel)
+			_, present := tc.w.readAuthority(t)
+			logicalMDBXAssert(t, present, "zero 0x03 %s closed store", tc.name)
+		}
+		// Zero 32-byte meta 0x03 on an empty store fails treeEmptyCensus with EngineIntegrity and closes Store.
+		wEmpty, cfgEmpty := imageEntryFixtureWorld(t, false)
+		logicalMDBXAssert(t, mdbx.FixtureSeedRawRow(wEmpty.store, 0, []byte{3}, make([]byte, 32)) == nil, "seed zero 0x03 empty")
+		emptyView := &imageEntryView{version: 1}
+		emptyOut := wEmpty.run(t, context.Background(), emptyView, cfgEmpty, 0)
+		eProt, eRel := emptyView.counts()
+		logicalMDBXAssert(t, emptyOut.Result == selectedSideIntegrity && emptyOut.CanonicalTruth == "OLD" && emptyOut.Stage == mdbx.UpdateStagePrewrite && emptyOut.Session == nil && eProt == 0 && eRel == 0, "zero 0x03 empty: %+v", emptyOut)
+		replayEngineClass(t, emptyOut.Err, mdbx.EngineIntegrity, "zero 0x03 empty")
+		assertImageEntryTerminalClosedRefusal(t, wEmpty, cfgEmpty, mdbx.CommitTruthOld, emptyOut.Err)
 	})
 
 	// Corrupt 0x02 returns EngineIntegrity before ARCHIVE zero MaxArchiveHistoryBytes refusal.
