@@ -52,7 +52,7 @@ func TestImageEntryFixtureCrossingAndTerminalRefusal(t *testing.T) {
 		}
 		control, ctrlCfg := imageEntryFixtureWorld(t, retry)
 		ctrlOut := control.run(t, context.Background(), &imageEntryView{version: 1}, ctrlCfg, 0)
-		logicalMDBXAssert(t, ctrlOut.Decision == wantDec && ctrlOut.Session != nil, "%s control commit: %+v", modeName, ctrlOut)
+		logicalMDBXAssert(t, ctrlOut.Decision == wantDec && ctrlOut.Session != nil && ctrlOut.Checkpoint != nil, "%s control commit: %+v", modeName, ctrlOut)
 		post := control.snapshot(t)
 
 		for _, tc := range []struct {
@@ -76,7 +76,11 @@ func TestImageEntryFixtureCrossingAndTerminalRefusal(t *testing.T) {
 				prot, rel := view.counts()
 				logicalMDBXAssert(t, ev.Commits == 1 && ev.BeginRead == 1 && prot == 1 && rel == 1 && !view.held.Load(), "crossing evidence: %+v prot=%d rel=%d", ev, prot, rel)
 				logicalMDBXAssert(t, out.Stage == mdbx.UpdateStageCommitMayHaveCrossed && out.Truth == tc.truth && out.Result == tc.result && out.CanonicalTruth == tc.canon && out.Decision == tc.dec && out.Err != nil && out.Session == nil, "crossing outcome: %+v", out)
-				logicalMDBXAssert(t, (out.Checkpoint != nil) == (tc.truth == mdbx.CommitTruthNew), "checkpoint presence mismatch")
+				if tc.truth == mdbx.CommitTruthNew {
+					logicalMDBXAssert(t, reflect.DeepEqual(out.Checkpoint, ctrlOut.Checkpoint), "crossed NEW checkpoint mismatch: got %+v want %+v", out.Checkpoint, ctrlOut.Checkpoint)
+				} else {
+					logicalMDBXAssert(t, out.Checkpoint == nil, "unexpected non-nil checkpoint on %s: %+v", tc.name, out.Checkpoint)
+				}
 				replayCrossedErr(t, out.Err, tc.truth, tc.scenario == mdbx.SelectedDamageCommitUnreadable)
 				assertImageEntryTerminalClosedRefusal(t, w, cfg, tc.truth, out.Err)
 				if tc.scenario != mdbx.SelectedDamageCommitThird {
@@ -232,6 +236,21 @@ func TestImageEntryFixtureCorruptAuthorityAndReadPrecedence(t *testing.T) {
 		out := w.run(t, context.Background(), &imageEntryView{version: 1}, cfg, 0)
 		logicalMDBXAssert(t, out.Result == selectedSideIntegrity && errors.Is(out.Err, errImageEntryMissingDBID) && out.CanonicalTruth == "OLD" && out.Session == nil, "missing 0x03: %+v", out)
 	})
+
+	// Corrupt 0x02 returns EngineIntegrity before ARCHIVE zero MaxArchiveHistoryBytes refusal.
+	t.Run("corrupt_0x02_beats_archive_zero_history_limit", func(t *testing.T) {
+		w := newImageEntryWorld(t, 0x74)
+		logicalMDBXAssert(t, mdbx.FixtureSeedRawRow(w.store, 0, []byte{2}, rawNoPending) == nil, "seed corrupt 0x02")
+		archIntent := imageEntryIntentFor(w.dbID, mdbx.StorageProfileArchiveV1, false, ImageReplacementNoneV1)
+		cfg := imageEntryConfigFor(&archIntent, mdbx.StorageProfileArchiveV1, 1)
+		cfg.Limits.MaxArchiveHistoryBytes = 0
+		view := &imageEntryView{version: 1}
+		out := w.run(t, context.Background(), view, cfg, 0)
+		prot, _ := view.counts()
+		logicalMDBXAssert(t, out.Result == selectedSideIntegrity && out.CanonicalTruth == "OLD" && out.Stage == mdbx.UpdateStagePrewrite && out.Session == nil && prot == 0, "corrupt 0x02 archive zero history: %+v prot=%d", out, prot)
+		replayEngineClass(t, out.Err, mdbx.EngineIntegrity, "corrupt 0x02 archive zero history")
+		assertImageEntryTerminalClosedRefusal(t, w, cfg, mdbx.CommitTruthOld, out.Err)
+	})
 }
 
 func TestImageEntryFixtureProtectWindowUnwindAndZeroWriteRestart(t *testing.T) {
@@ -287,4 +306,68 @@ func TestImageEntryFixtureProtectWindowUnwindAndZeroWriteRestart(t *testing.T) {
 		out, ev := imageEntryArmed(t, w, view, cfg, mdbx.SelectedDamageProbeOnly, nil)
 		logicalMDBXAssert(t, out.Decision == ImageEntryDecisionRestartReuseV1 && out.Session == nil && ev.BeginWrite == 0 && ev.Commits == 0 && ev.Faults == 0, "restart native probe: %+v %+v", out, ev)
 	})
+
+	for _, retry := range []bool{false, true} {
+		modeName := "first_install"
+		if retry {
+			modeName = "retry"
+		}
+		t.Run("protect_held_across_planner_refusal_abort/"+modeName, func(t *testing.T) {
+			// MaxAuthorityBytes refusal keeps current ProtectV1 held through native OLD abort.
+			wAuth, cfgAuth := imageEntryFixtureWorld(t, retry)
+			cfgAuth.Limits.MaxAuthorityBytes = 256
+			viewAuth := &imageEntryView{version: 1}
+			gctxAuth := &imageEntryGuardCtx{Context: context.Background(), held: &viewAuth.held}
+			var outAuth ImageEntryOutcomeV1
+			var sawAuthAbort bool
+			authAbortHeldOK := true
+			_, err := mdbx.FixturePairReadObservation(wAuth.store, func(site uint32) {
+				if site == 4 || site == 5 {
+					sawAuthAbort = true
+					_, rel := viewAuth.counts()
+					if !viewAuth.held.Load() || rel != 0 {
+						authAbortHeldOK = false
+					}
+				}
+			}, func() { outAuth = wAuth.run(t, gctxAuth, viewAuth, cfgAuth, 0) })
+			protAuth, relAuth := viewAuth.counts()
+			logicalMDBXAssert(t, err == nil && sawAuthAbort && authAbortHeldOK, "authority abort protect window %s: err=%v saw=%v heldOK=%v", modeName, err, sawAuthAbort, authAbortHeldOK)
+			logicalMDBXAssert(t, outAuth.Decision == ImageEntryDecisionNoneV1 && outAuth.Result == selectedSideCapacity && outAuth.CanonicalTruth == "OLD" && outAuth.Session == nil && protAuth == 1 && relAuth == 1 && !viewAuth.held.Load() && !gctxAuth.errUnderHold.Load() && mdbx.FixtureReservationLive(wAuth.owner) == 0, "authority refusal post-state %s: %+v (%d/%d) live=%d", modeName, outAuth, protAuth, relAuth, mdbx.FixtureReservationLive(wAuth.owner))
+			_, _ = wAuth.readAuthority(t)
+
+			// Mid-flight cancel after ProtectV1 keeps guard held through OLD abort, releases before ctx.Err, and keeps caller hold live during projection.
+			wCan, cfgCan := imageEntryFixtureWorld(t, retry)
+			cctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			viewCan := &imageEntryView{version: 1, onProt: cancel}
+			var outCan ImageEntryOutcomeV1
+			var sawCanAbort, sawSentinelErr, sentinelErrOK bool
+			var errCalls int
+			canAbortHeldOK := true
+			gctxCan := &imageEntryGuardCtx{
+				Context: cctx,
+				held:    &viewCan.held,
+				onErr: func() {
+					errCalls++
+					if cctx.Err() != nil {
+						sawSentinelErr = true
+						sentinelErrOK = !viewCan.held.Load() && mdbx.FixtureReservationLive(wCan.owner) >= ImageEntryMinScratchBytesV1
+					}
+				},
+			}
+			_, err = mdbx.FixturePairReadObservation(wCan.store, func(site uint32) {
+				if site == 4 || site == 5 {
+					sawCanAbort = true
+					_, rel := viewCan.counts()
+					if !viewCan.held.Load() || rel != 0 {
+						canAbortHeldOK = false
+					}
+				}
+			}, func() { outCan = wCan.run(t, gctxCan, viewCan, cfgCan, 0) })
+			protCan, relCan := viewCan.counts()
+			logicalMDBXAssert(t, err == nil && sawCanAbort && canAbortHeldOK, "cancel abort protect window %s: err=%v saw=%v heldOK=%v", modeName, err, sawCanAbort, canAbortHeldOK)
+			logicalMDBXAssert(t, outCan.Decision == ImageEntryDecisionNoneV1 && outCan.Result == imageEntryCanceledResult && outCan.CanonicalTruth == "OLD" && errors.Is(outCan.Err, context.Canceled) && outCan.Session == nil && protCan == 1 && relCan == 1 && !viewCan.held.Load() && !gctxCan.errUnderHold.Load() && errCalls == 2 && sawSentinelErr && sentinelErrOK && mdbx.FixtureReservationLive(wCan.owner) == 0, "cancel refusal post-state %s: %+v (%d/%d) errCalls=%d saw=%v ok=%v live=%d", modeName, outCan, protCan, relCan, errCalls, sawSentinelErr, sentinelErrOK, mdbx.FixtureReservationLive(wCan.owner))
+			_, _ = wCan.readAuthority(t)
+		})
+	}
 }

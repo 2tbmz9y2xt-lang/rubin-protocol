@@ -120,6 +120,8 @@ func EnterImageMDBX(ctx context.Context, store *mdbx.Store, account *mdbx.Operat
 		defer call.runRelease()
 		ran = true
 		out.Truth, out.Stage, _, out.Err = store.UpdateImageV1(account, call.plan)
+		call.runRelease()
+		out = projectImageEntryOutcome(out, call, store, ctx)
 		return nil
 	})
 	if !ran {
@@ -128,7 +130,7 @@ func EnterImageMDBX(ctx context.Context, store *mdbx.Store, account *mdbx.Operat
 		}
 		return imageEntryOldOutcome(selectedSideInvariant, resErr)
 	}
-	return projectImageEntryOutcome(out, call, store, ctx)
+	return out
 }
 
 func imageEntryOldOutcome(result string, err error) ImageEntryOutcomeV1 {
@@ -142,7 +144,7 @@ func imageEntryPreflight(ctx context.Context, store *mdbx.Store, account *mdbx.O
 	if err := ctx.Err(); err != nil {
 		return imageEntryOldOutcome(imageEntryCanceledResult, err), true
 	}
-	if err := validateImageEntryLimits(cfg.Limits, cfg.OuterIntent != nil && cfg.OuterIntent.Profile == mdbx.StorageProfileArchiveV1); err != nil {
+	if err := validateImageEntryLimits(cfg.Limits, false); err != nil {
 		return imageEntryOldOutcome(selectedSideCapacity, err), true
 	}
 	return ImageEntryOutcomeV1{}, false
@@ -201,7 +203,6 @@ func (c *imageEntryCall) acquireProtect() error {
 		return c.decideErr(replayEntryStale, errImageEntryStaleView)
 	}
 	if c.canceled() {
-		c.runRelease()
 		return c.decideErr(imageEntryCanceledResult, nil)
 	}
 	return nil
@@ -241,6 +242,9 @@ func (c *imageEntryCall) planFirstInstall(dbID [32]byte) (mdbx.TreeImagePublicat
 	intent := *c.cfg.OuterIntent
 	if err := validateFirstInstallIntent(intent, c.cfg.ActiveProfile, c.cfg.HasOuterOwner, dbID); err != nil {
 		return c.decide(ImageEntryDecisionNoneV1, replayEntryRecovery, err)
+	}
+	if err := validateImageEntryLimits(c.cfg.Limits, intent.Profile == mdbx.StorageProfileArchiveV1); err != nil {
+		return c.decide(ImageEntryDecisionNoneV1, selectedSideCapacity, err)
 	}
 	if err := c.acquireProtect(); err != nil {
 		return mdbx.TreeImagePublicationV1{}, err
@@ -297,7 +301,6 @@ func (c *imageEntryCall) buildFirstInstallPub(intent ImageSourceIntentV1, dbID [
 func (c *imageEntryCall) finishPlannedPub(tree mdbx.TreeAuthorityV1, cp ImageCheckpointV1, includeCarrier bool, decision ImageEntryDecisionV1, limit uint64, replay func(*mdbx.Reader, func(mdbx.TreeImageRecordV1) error) error) (mdbx.TreeImagePublicationV1, error) {
 	authBytes, err := EncodeImageAuthorityEnvelopeV1(tree, cp, includeCarrier)
 	if err != nil || uint64(len(authBytes)) > c.cfg.Limits.MaxAuthorityBytes {
-		c.runRelease()
 		return c.decide(ImageEntryDecisionNoneV1, selectedSideCapacity, errImageEntryAuthorityLimit)
 	}
 	c.planned, c.plannedCP = decision, &cp
