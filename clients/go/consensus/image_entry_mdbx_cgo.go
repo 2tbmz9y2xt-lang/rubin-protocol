@@ -24,6 +24,10 @@ const (
 	imageEntryCancelled = "LOCAL_CANCELLED"
 )
 
+// Compiles only if the caller hold plus the native fixed overhead fills LaneMaxBytes exactly.
+const _ = mdbx.LaneMaxBytes - imageEntryCallerHoldBytes - mdbx.MaxMetadataBytes - 5280
+const _ = imageEntryCallerHoldBytes + mdbx.MaxMetadataBytes + 5280 - mdbx.LaneMaxBytes
+
 // ImageEntryOutcomeV1 is the logical result of one IMAGE Tag 1 ENTRY attempt.
 type ImageEntryOutcomeV1 struct {
 	Result         string
@@ -34,12 +38,17 @@ type ImageEntryOutcomeV1 struct {
 	Session        *ImagePrefixSessionV1
 }
 
-// ImageEntryLimitsV1 carries the client-local ceilings one IMAGE ENTRY attempt may
-// consume before execution (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+// ImageEntryLimitsV1 carries the client-local ceilings and the caller route declaration one
+// IMAGE ENTRY attempt must satisfy (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 type ImageEntryLimitsV1 struct {
 	// MaxAuthorityBytes bounds the encoded authority envelope one Tag 1 transaction writes;
 	// zero or a value above the native metadata bound refuses with storage_capacity.
 	MaxAuthorityBytes uint64
+	// HasOuterOwner declares the entry's outer-owner route: false is required for
+	// non-replacement first-install, restart, and retry, and true is required for replacement
+	// first-install and restart. A declaration disagreeing with the entry's replacement mode
+	// refuses with recovery_artifact before holds or transactions.
+	HasOuterOwner bool
 }
 
 // ImageEntryOwnerV1 fixes the header view for IMAGE ENTRY ProtectV1 guards and the local ceilings.
@@ -49,8 +58,8 @@ type ImageEntryOwnerV1 struct {
 }
 
 // NewImageEntryOwnerV1 creates an IMAGE ENTRY owner bound to view and limits; limits carry
-// the positive local authority ceiling every attempt must satisfy (RUBIN_MEMPOOL_POLICY.md
-// Section 6.4.1.8).
+// the positive local authority ceiling and the outer-owner route declaration every attempt
+// must satisfy (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func NewImageEntryOwnerV1(view ReplayHeaderCandidateView148V1, limits *ImageEntryLimitsV1) *ImageEntryOwnerV1 {
 	return &ImageEntryOwnerV1{view: view, limits: limits}
 }
@@ -65,14 +74,14 @@ type imageEntryCall struct {
 	store           *mdbx.Store
 }
 
-// EnterImageTargetMDBX executes one IMAGE Tag 1 first-install or post-drain retry attempt on
-// store through one atomic Store.UpdateImageV1 transaction, or leaves the Store unchanged with
-// the OLD projection (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8). Nil arguments, a missing or
-// unrepresentable local authority ceiling (storage_capacity), or a nil or cancelled ctx
-// (LOCAL_CANCELLED) refuse before holds or transactions; restart reuses IDs with zero writes
-// and no session. A fresh ImagePrefixSessionV1 bound to the live store is returned strictly on
-// clean CommitTruthNew with nil error; crossed NEW preserves NEW and withholds the session,
-// crossed UNKNOWN withholds acknowledgement and session; every other projection is OLD.
+// EnterImageTargetMDBX executes one IMAGE Tag 1 first-install or post-drain retry attempt on store
+// through one atomic Store.UpdateImageV1 transaction, or leaves the Store unchanged with the OLD
+// projection (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8). Nil arguments, a missing or unrepresentable
+// authority ceiling (storage_capacity), a nil or cancelled ctx (LOCAL_CANCELLED) or an outer-owner
+// declaration disagreeing with the replacement mode (recovery_artifact) refuse before holds; a lost
+// or corrupt retained identity row refuses canonical integrity; restart reuses IDs with zero writes;
+// a session comes strictly on clean CommitTruthNew; a crossing error projects
+// TERMINAL_PERSISTENCE(old|new|neither_or_unreadable); precommit failures project LOCAL_PERSISTENCE_ERROR(precommit) unless integrity or invariant stands.
 func (o *ImageEntryOwnerV1) EnterImageTargetMDBX(ctx context.Context, store *mdbx.Store, reservations *mdbx.OperationReservationOwner, intent ImageSourceIntentV1) ImageEntryOutcomeV1 {
 	out := ImageEntryOutcomeV1{CanonicalTruth: "OLD", Truth: mdbx.CommitTruthOld, Stage: mdbx.UpdateStagePrewrite}
 	if err := o.validateEntry(ctx, store, reservations); err != nil {
@@ -159,25 +168,62 @@ func (c *imageEntryCall) planner(reader *mdbx.Reader) (mdbx.TreeImagePublication
 	if err != nil {
 		return mdbx.TreeImagePublicationV1{}, err
 	}
+	if present {
+		if err := c.checkRetainedIdentity(reader); err != nil {
+			return mdbx.TreeImagePublicationV1{}, err
+		}
+		return c.presentAuthority(envelope)
+	}
+	if err := c.checkOuterOwner(c.intent.Replacement); err != nil {
+		return mdbx.TreeImagePublicationV1{}, err
+	}
 	if err := c.checkEntryDomain(); err != nil {
 		return mdbx.TreeImagePublicationV1{}, err
 	}
-	if !present {
-		return c.firstInstall()
-	}
-	return c.presentAuthority(envelope)
+	return c.firstInstall()
 }
 
-// checkEntryDomain refuses H < 15120 with recovery_artifact before any allocation, then
-// validates the outer intent (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+// checkRetainedIdentity validates the required retained database-identity row 0x03 of a
+// non-empty Store: loss or positive corruption latches canonical integrity as a pure planner
+// refusal that leaves the Store open (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func (c *imageEntryCall) checkRetainedIdentity(reader *mdbx.Reader) error {
+	meta := mdbx.TreeSchemaV1DBIs()[0]
+	raw, present, err := reader.Get(meta, []byte{3})
+	if err != nil {
+		return err
+	}
+	if !present {
+		return &selectedSideFailure{result: selectedSideIntegrity, cause: errors.New("required retained identity row absent")}
+	}
+	if err := mdbx.ValidateTreeRow(meta, []byte{3}, raw); err != nil {
+		return &selectedSideFailure{result: selectedSideIntegrity, cause: err}
+	}
+	return nil
+}
+
+// checkOuterOwner refuses an outer-owner declaration that disagrees with the entry's
+// replacement mode (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func (c *imageEntryCall) checkOuterOwner(replacement bool) error {
+	if replacement != c.owner.limits.HasOuterOwner {
+		return &selectedSideFailure{result: replayEntryRecovery, cause: errors.New("outer owner declaration does not match replacement mode")}
+	}
+	return nil
+}
+
+// checkEntryDomain refuses a tip height outside the IMAGE base domain with recovery_artifact
+// before any allocation, then validates the outer intent (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func (c *imageEntryCall) checkEntryDomain() error {
-	if c.intent.Target.TipHeight < ImageMinBaseTipHeightV1 {
-		return &selectedSideFailure{result: replayEntryRecovery, cause: errors.New("tip height below IMAGE base domain")}
+	if _, err := ImageBaseHeightV1(c.intent.Target.TipHeight); err != nil {
+		return &selectedSideFailure{result: replayEntryRecovery, cause: err}
 	}
 	return c.intent.Validate()
 }
 
 func (c *imageEntryCall) firstInstall() (mdbx.TreeImagePublicationV1, error) {
+	binding, err := imageEntryPreGenesisBinding(c.intent.DatabaseID, c.intent.Context.ChainID, c.intent.Context.GenesisHash)
+	if err != nil {
+		return mdbx.TreeImagePublicationV1{}, &selectedSideFailure{result: selectedSideInvariant, cause: err}
+	}
 	if err := c.acquireGuard(); err != nil {
 		return mdbx.TreeImagePublicationV1{}, err
 	}
@@ -189,30 +235,20 @@ func (c *imageEntryCall) firstInstall() (mdbx.TreeImagePublicationV1, error) {
 	if err != nil {
 		return mdbx.TreeImagePublicationV1{}, err
 	}
-	return c.buildPublication(authority, firstInstallRecords(cp)), nil
+	return c.buildPublication(authority, firstInstallRecords(cp, binding)), nil
 }
 
 func (c *imageEntryCall) presentAuthority(envelope mdbx.TreeAuthorityV1) (mdbx.TreeImagePublicationV1, error) {
-	if err := c.checkRestartOrRetryPreconditions(envelope); err != nil {
-		return mdbx.TreeImagePublicationV1{}, err
-	}
-	return c.executeRetry(envelope)
-}
-
-func (c *imageEntryCall) checkRestartOrRetryPreconditions(envelope mdbx.TreeAuthorityV1) error {
 	if c.isRestartCase(envelope) {
 		if err := c.verifyRestartAuthority(envelope); err != nil {
-			return err
+			return mdbx.TreeImagePublicationV1{}, err
 		}
-		return &selectedSideFailure{result: selectedSideInvariant, cause: errors.New("restart ID reuse: zero writes")}
+		return mdbx.TreeImagePublicationV1{}, &selectedSideFailure{result: selectedSideInvariant, cause: errors.New("restart ID reuse: zero writes")}
 	}
 	if !c.isRetryCase(envelope) {
-		return &selectedSideFailure{result: selectedSideInvariant, cause: errors.New("illegal phase or precondition mismatch")}
+		return mdbx.TreeImagePublicationV1{}, &selectedSideFailure{result: selectedSideInvariant, cause: errors.New("illegal phase or precondition mismatch")}
 	}
-	if envelope.Authority.NextGenerationID > math.MaxUint64-2 {
-		return &selectedSideFailure{result: selectedSideInvariant, cause: errors.New("generation sequence exhaustion")}
-	}
-	return nil
+	return c.executeRetry(envelope)
 }
 
 func (c *imageEntryCall) isRestartCase(envelope mdbx.TreeAuthorityV1) bool {
@@ -226,14 +262,18 @@ func (c *imageEntryCall) isRetryCase(envelope mdbx.TreeAuthorityV1) bool {
 }
 
 // verifyRestartAuthority decodes the persisted checkpoint and verifies it against the envelope,
-// the outer intent and the retained carrier before restart ID reuse.
+// the outer intent and the retained carrier before restart ID reuse; positive corruption,
+// conflict or loss latches canonical integrity (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func (c *imageEntryCall) verifyRestartAuthority(envelope mdbx.TreeAuthorityV1) error {
 	cp, err := DecodeImageCheckpointV1(envelope.Progress.Payload)
 	if err != nil {
-		return &selectedSideFailure{result: selectedSideCanonical, cause: err}
+		return &selectedSideFailure{result: selectedSideIntegrity, cause: err}
+	}
+	if err := c.checkOuterOwner(cp.OriginalSourceIntent.Replacement); err != nil {
+		return err
 	}
 	if !checkpointMatchesTreeEnvelope(cp, envelope) || cp.OriginalSourceIntent != c.intent {
-		return &selectedSideFailure{result: selectedSideCanonical, cause: errors.New("persisted checkpoint does not match the authority and outer intent")}
+		return &selectedSideFailure{result: selectedSideIntegrity, cause: errors.New("persisted checkpoint does not match the authority and outer intent")}
 	}
 	return c.verifyRestartCarrier(envelope, cp)
 }
@@ -241,13 +281,13 @@ func (c *imageEntryCall) verifyRestartAuthority(envelope mdbx.TreeAuthorityV1) e
 func (c *imageEntryCall) verifyRestartCarrier(envelope mdbx.TreeAuthorityV1, cp ImageCheckpointV1) error {
 	if envelope.SourceIntent == nil {
 		if !cp.OriginalSourceIntent.Replacement {
-			return &selectedSideFailure{result: selectedSideCanonical, cause: errors.New("required first-install carrier absent")}
+			return &selectedSideFailure{result: selectedSideIntegrity, cause: errors.New("required first-install carrier absent")}
 		}
 		return nil
 	}
 	carrier, err := DecodeImageSourceIntentV1(envelope.SourceIntent.Payload)
 	if err != nil || carrier != cp.OriginalSourceIntent || carrier.Replacement {
-		return &selectedSideFailure{result: selectedSideCanonical, cause: errors.New("retained carrier does not match the persisted checkpoint intent")}
+		return &selectedSideFailure{result: selectedSideIntegrity, cause: errors.New("retained carrier does not match the persisted checkpoint intent")}
 	}
 	return nil
 }
@@ -257,11 +297,17 @@ func (c *imageEntryCall) executeRetry(envelope mdbx.TreeAuthorityV1) (mdbx.TreeI
 	if err != nil {
 		return mdbx.TreeImagePublicationV1{}, err
 	}
+	if err := c.checkEntryDomain(); err != nil {
+		return mdbx.TreeImagePublicationV1{}, err
+	}
 	if err := c.acquireGuard(); err != nil {
 		return mdbx.TreeImagePublicationV1{}, err
 	}
+	if envelope.Authority.NextGenerationID > math.MaxUint64-2 {
+		return mdbx.TreeImagePublicationV1{}, &selectedSideFailure{result: selectedSideInvariant, cause: errors.New("generation sequence exhaustion")}
+	}
 	if conflict {
-		return mdbx.TreeImagePublicationV1{}, &selectedSideFailure{result: selectedSideCanonical, cause: errors.New("outer intent conflicts with retained carrier")}
+		return mdbx.TreeImagePublicationV1{}, &selectedSideFailure{result: selectedSideIntegrity, cause: errors.New("outer intent conflicts with retained carrier")}
 	}
 	g := envelope.Authority.NextGenerationID
 	cp := c.buildCheckpoint(ImageDestinationV1{
@@ -291,10 +337,15 @@ func (c *imageEntryCall) acquireGuard() error {
 	return nil
 }
 
-// resolveRetryCarrier decodes the retained carrier and reports whether it conflicts with the outer intent.
+// resolveRetryCarrier decodes the retained carrier and reports whether it conflicts with the
+// outer intent; a positively corrupt carrier latches canonical integrity
+// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func (c *imageEntryCall) resolveRetryCarrier(envelope mdbx.TreeAuthorityV1) (bool, error) {
 	carrier, err := DecodeImageSourceIntentV1(envelope.SourceIntent.Payload)
 	if err != nil {
+		return false, &selectedSideFailure{result: selectedSideIntegrity, cause: err}
+	}
+	if err := c.checkOuterOwner(carrier.Replacement); err != nil {
 		return false, err
 	}
 	return carrier != c.intent, nil
@@ -317,12 +368,12 @@ func (c *imageEntryCall) buildCheckpoint(dest ImageDestinationV1) ImageCheckpoin
 	return cp
 }
 
-// encodeEnvelope encodes the authority envelope and applies the local ceiling
-// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+// encodeEnvelope encodes the authority envelope and applies the local ceiling; a positively
+// malformed envelope latches canonical integrity (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func (c *imageEntryCall) encodeEnvelope(tree mdbx.TreeAuthorityV1, cp ImageCheckpointV1, includeCarrier bool) ([]byte, error) {
 	authority, err := EncodeImageAuthorityEnvelopeV1(tree, cp, includeCarrier)
 	if err != nil {
-		return nil, err
+		return nil, &selectedSideFailure{result: selectedSideIntegrity, cause: err}
 	}
 	if uint64(len(authority)) > c.owner.limits.MaxAuthorityBytes {
 		return nil, &selectedSideFailure{result: selectedSideCapacity, cause: errors.New("encoded authority exceeds the local ceiling")}
@@ -377,6 +428,12 @@ func (c *imageEntryCall) buildPublication(authority []byte, records []mdbx.TreeI
 
 func (o *ImageEntryOwnerV1) projectEntry(out ImageEntryOutcomeV1, call *imageEntryCall) ImageEntryOutcomeV1 {
 	out.CanonicalTruth = projectEntryTruth(out.Stage, out.Truth)
+	switch {
+	case out.Stage == mdbx.UpdateStageCommitMayHaveCrossed && out.Err != nil:
+		out.Result = imageEntryCrossedPersistence(out.Truth)
+	case out.Stage == mdbx.UpdateStageWriteStartedDefinitelyPrecommit && out.Err != nil:
+		out.Result = imageEntryPrecommitClass(out.Result)
+	}
 	if out.Stage == mdbx.UpdateStageCommitMayHaveCrossed && out.Truth == mdbx.CommitTruthNew && out.Err == nil {
 		out = mintEntrySession(out, call)
 	}
@@ -397,6 +454,28 @@ func projectEntryTruth(stage mdbx.UpdateStage, truth mdbx.CommitTruth) string {
 		return "UNKNOWN"
 	}
 	return "OLD"
+}
+
+// imageEntryCrossedPersistence maps a crossing that ended in an error to the exact
+// TERMINAL_PERSISTENCE class of its commit truth (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func imageEntryCrossedPersistence(truth mdbx.CommitTruth) string {
+	switch truth {
+	case mdbx.CommitTruthOld:
+		return "TERMINAL_PERSISTENCE(old)"
+	case mdbx.CommitTruthNew:
+		return "TERMINAL_PERSISTENCE(new)"
+	default:
+		return "TERMINAL_PERSISTENCE(neither_or_unreadable)"
+	}
+}
+
+// imageEntryPrecommitClass is the definite-precommit row: an integrity or invariant class is
+// kept, else LOCAL_PERSISTENCE_ERROR(precommit) (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func imageEntryPrecommitClass(result string) string {
+	if result == selectedSideIntegrity || result == selectedSideInvariant {
+		return result
+	}
+	return selectedSidePrecommit
 }
 
 // mintEntrySession attaches a prefix session to out when the new-crossing commit
@@ -422,8 +501,10 @@ func imageEntryRefusalClass(err error) string {
 		return selectedSideCapacity
 	}
 	var engine *mdbx.EngineError
-	if errors.As(err, &engine) && engine != nil && engine.Class == mdbx.EngineCapacity {
-		return selectedSideCapacity
+	if errors.As(err, &engine) && engine != nil {
+		if class := imageEntryEngineRefusal(engine); class != "" {
+			return class
+		}
 	}
 	if errors.Is(err, context.Canceled) {
 		return imageEntryCancelled
@@ -431,10 +512,24 @@ func imageEntryRefusalClass(err error) string {
 	return selectedSideInvariant
 }
 
-func firstInstallRecords(cp ImageCheckpointV1) []mdbx.TreeImageRecordV1 {
+// imageEntryEngineRefusal maps a native engine class to its logical refusal: capacity,
+// positive integrity damage, or the exact transient storage suffix; "" keeps the default class
+// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func imageEntryEngineRefusal(engine *mdbx.EngineError) string {
+	switch engine.Class {
+	case mdbx.EngineCapacity:
+		return selectedSideCapacity
+	case mdbx.EngineIntegrity:
+		return selectedSideIntegrity
+	case mdbx.EngineIO, mdbx.EngineTransaction, mdbx.EngineConcurrency:
+		return "LOCAL_RESOURCE_UNAVAILABLE(" + selectedSideResource(engine.Class) + ")"
+	}
+	return ""
+}
+
+func firstInstallRecords(cp ImageCheckpointV1, binding []byte) []mdbx.TreeImageRecordV1 {
 	meta := mdbx.TreeSchemaV1DBIs()[0]
 	zero16 := make([]byte, 16)
-	binding := imageEntryPreGenesisBinding(cp.Destination.DatabaseID, cp.OriginalSourceIntent.Context.ChainID, cp.OriginalSourceIntent.Context.GenesisHash)
 	key := func(prefix byte, gen uint64) []byte {
 		k := make([]byte, 9)
 		k[0] = prefix
@@ -472,15 +567,13 @@ func retryRecords(envelope mdbx.TreeAuthorityV1) []mdbx.TreeImageRecordV1 {
 	}
 }
 
-func imageEntryPreGenesisBinding(dbID, chainID, genesisHash [32]byte) []byte {
-	digest := sha3.Sum256([]byte(canonicalUTXOEmptyDomain))
-	out := append(make([]byte, 0, 133), 1)
-	out = append(out, dbID[:]...)
-	out = append(out, 1)
-	out = append(out, chainID[:]...)
-	out = append(out, genesisHash[:]...)
-	out = append(out, byte(mdbx.TreeEndpointPreGenesisV1))
-	out = append(out, digest[:]...)
-	out = append(out, byte(mdbx.TreeTopEmptyV1), byte(mdbx.TreeAssuranceFullHistoryV1))
-	return out
+// imageEntryPreGenesisBinding encodes the empty PRE_GENESIS FULL_HISTORY root binding of one
+// active role (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func imageEntryPreGenesisBinding(dbID, chainID, genesisHash [32]byte) ([]byte, error) {
+	root := mdbx.RootBindingV1{
+		DatabaseID: dbID, CommitmentVersion: 1, ChainID: chainID, GenesisHash: genesisHash,
+		Endpoint: mdbx.TreeEndpointV1{Kind: mdbx.TreeEndpointPreGenesisV1}, RootDigest: sha3.Sum256([]byte(canonicalUTXOEmptyDomain)),
+		Top: mdbx.TreeTopV1{Kind: mdbx.TreeTopEmptyV1}, Assurance: mdbx.TreeAssuranceV1{Kind: mdbx.TreeAssuranceFullHistoryV1},
+	}
+	return root.Encode()
 }
