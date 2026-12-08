@@ -1279,6 +1279,13 @@ func TestImageEntryConcurrentIsolationCancelAndContention(t *testing.T) {
 		out := w.run(t, gctx, view, imageEntryConfigFor(&intent, mdbx.StorageProfilePrunedV1, 1), 0)
 		prot, rel := view.counts()
 		logicalMDBXAssert(t, out.Result == imageEntryCanceledResult && out.CanonicalTruth == "OLD" && errors.Is(out.Err, context.Canceled) && out.Session == nil && prot == 1 && rel == 1 && !view.held.Load() && !gctx.errUnderHold.Load() && reflect.DeepEqual(pre, w.snapshot(t)), "midflight cancel in protect: %+v", out)
+		sctx, sCancel := context.WithCancel(t.Context())
+		defer sCancel()
+		staleView := &imageEntryView{version: 9, onProt: sCancel}
+		sgctx := &imageEntryGuardCtx{Context: sctx, held: &staleView.held}
+		staleOut := w.run(t, sgctx, staleView, imageEntryConfigFor(&intent, mdbx.StorageProfilePrunedV1, 1), 0)
+		sProt, sRel := staleView.counts()
+		logicalMDBXAssert(t, staleOut.Decision == ImageEntryDecisionNoneV1 && staleOut.Result == replayEntryStale && errors.Is(staleOut.Err, errImageEntryStaleView) && staleOut.CanonicalTruth == "OLD" && staleOut.Truth == mdbx.CommitTruthOld && staleOut.Stage == mdbx.UpdateStagePrewrite && staleOut.Session == nil && staleOut.Checkpoint == nil && errors.Is(sctx.Err(), context.Canceled) && sProt == 1 && sRel == 1 && !staleView.held.Load() && !sgctx.errUnderHold.Load() && reflect.DeepEqual(pre, w.snapshot(t)), "stale view beats cancel in protect: %+v (%d/%d)", staleOut, sProt, sRel)
 
 		// Mid-flight cancel observed inside planner right after ReadTreeAuthorityV1 on empty and restart stores.
 		probeAfterRead := func(label string, wantPre [][]byte) {
@@ -1566,6 +1573,13 @@ func imageEntryASTFuncName(fn *ast.FuncDecl) string {
 	return fn.Name.Name
 }
 
+func imageEntryASTIdent(expr ast.Expr) string {
+	if id, ok := expr.(*ast.Ident); ok {
+		return id.Name
+	}
+	return ""
+}
+
 func imageEntryASTCallName(expr ast.Expr) string {
 	call, ok := expr.(*ast.CallExpr)
 	if !ok {
@@ -1574,8 +1588,14 @@ func imageEntryASTCallName(expr ast.Expr) string {
 	if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
 		return sel.Sel.Name
 	}
-	if id, ok := call.Fun.(*ast.Ident); ok {
-		return id.Name
+	return imageEntryASTIdent(call.Fun)
+}
+
+func imageEntryASTAssignIdent(stmt ast.Stmt, lhsLen, idx int, call string) string {
+	if as, ok := stmt.(*ast.AssignStmt); ok && len(as.Lhs) == lhsLen && len(as.Rhs) == 1 && imageEntryASTCallName(as.Rhs[0]) == call {
+		if name := imageEntryASTIdent(as.Lhs[idx]); name != "_" {
+			return name
+		}
 	}
 	return ""
 }
@@ -1663,11 +1683,30 @@ func TestImageEntryPlannerCancellationPollStructure(t *testing.T) {
 	logicalMDBXAssert(t, planFn != nil && acqFn != nil, "missing plan or acquireProtect")
 	readIdx, cancelIdx := stmtCallIdx(planFn.Body.List, "ReadTreeAuthorityV1"), cancelIfIdx(planFn.Body.List)
 	getIdx, firstIdx, presentIdx := stmtCallIdx(planFn.Body.List, "Get"), stmtCallIdx(planFn.Body.List, "planFirstInstall"), stmtCallIdx(planFn.Body.List, "planPresent")
-	logicalMDBXAssert(t, readIdx >= 0 && cancelIdx > readIdx+1 && getIdx > cancelIdx && firstIdx > cancelIdx && presentIdx > cancelIdx, "plan prologue poll order: read=%d cancel=%d get=%d first=%d present=%d", readIdx, cancelIdx, getIdx, firstIdx, presentIdx)
-	_, hasReadErrCheck := planFn.Body.List[readIdx+1].(*ast.IfStmt)
-	logicalMDBXAssert(t, hasReadErrCheck, "plan missing ReadTreeAuthorityV1 error check before prologue cancel poll")
+	logicalMDBXAssert(t, readIdx >= 0 && cancelIdx == readIdx+2 && getIdx > cancelIdx && firstIdx > cancelIdx && presentIdx > cancelIdx, "plan prologue poll order: read=%d cancel=%d get=%d first=%d present=%d", readIdx, cancelIdx, getIdx, firstIdx, presentIdx)
+	errName := imageEntryASTAssignIdent(planFn.Body.List[readIdx], 3, 2, "ReadTreeAuthorityV1")
+	readErrIf, ok := planFn.Body.List[readIdx+1].(*ast.IfStmt)
+	logicalMDBXAssert(t, errName != "" && ok && readErrIf.Init == nil && readErrIf.Else == nil && len(readErrIf.Body.List) > 0 && stmtCallIdx(readErrIf.Body.List, "canceled") == -1, "plan missing ReadTreeAuthorityV1 error check before prologue cancel poll: err=%q", errName)
+	readBin, ok := readErrIf.Cond.(*ast.BinaryExpr)
+	logicalMDBXAssert(t, ok && readBin.Op == token.NEQ && ((imageEntryASTIdent(readBin.X) == errName && imageEntryASTIdent(readBin.Y) == "nil") || (imageEntryASTIdent(readBin.X) == "nil" && imageEntryASTIdent(readBin.Y) == errName)), "plan ReadTreeAuthorityV1 error condition mismatch: err=%q", errName)
+	readRet, ok := readErrIf.Body.List[len(readErrIf.Body.List)-1].(*ast.ReturnStmt)
+	logicalMDBXAssert(t, ok && len(readRet.Results) > 0 && imageEntryASTIdent(readRet.Results[len(readRet.Results)-1]) == errName, "plan ReadTreeAuthorityV1 error return mismatch: err=%q", errName)
 	protIdx, staleIdx, acqCancelIdx := stmtCallIdx(acqFn.Body.List, "ProtectV1"), stmtCallIdx(acqFn.Body.List, "runRelease"), cancelIfIdx(acqFn.Body.List)
 	logicalMDBXAssert(t, protIdx >= 0 && staleIdx > protIdx && acqCancelIdx > staleIdx, "acquireProtect poll order: protect=%d stale=%d cancel=%d", protIdx, staleIdx, acqCancelIdx)
+	curName := imageEntryASTAssignIdent(acqFn.Body.List[protIdx], 2, 0, "ProtectV1")
+	staleIf, ok := acqFn.Body.List[staleIdx].(*ast.IfStmt)
+	logicalMDBXAssert(t, curName != "" && ok && staleIf.Init == nil && staleIf.Else == nil && len(staleIf.Body.List) >= 2 && stmtCallIdx(staleIf.Body.List, "canceled") == -1, "acquireProtect missing stale-view guard before cancel poll: cur=%q", curName)
+	staleNot, ok := staleIf.Cond.(*ast.UnaryExpr)
+	logicalMDBXAssert(t, ok && staleNot.Op == token.NOT && imageEntryASTIdent(staleNot.X) == curName, "acquireProtect stale-view condition mismatch: cur=%q", curName)
+	staleBody := staleIf.Body.List
+	relIdx := stmtCallIdx(staleBody[:len(staleBody)-1], "runRelease")
+	logicalMDBXAssert(t, relIdx >= 0, "acquireProtect stale-view guard missing runRelease before return")
+	relStmt, ok := staleBody[relIdx].(*ast.ExprStmt)
+	logicalMDBXAssert(t, ok && imageEntryASTCallName(relStmt.X) == "runRelease", "acquireProtect stale-view runRelease statement mismatch")
+	staleRet, ok := staleBody[len(staleBody)-1].(*ast.ReturnStmt)
+	logicalMDBXAssert(t, ok && len(staleRet.Results) == 1, "acquireProtect stale-view return mismatch")
+	staleDec, ok := staleRet.Results[0].(*ast.CallExpr)
+	logicalMDBXAssert(t, ok && imageEntryASTCallName(staleDec) == "decideErr" && len(staleDec.Args) >= 1 && imageEntryASTIdent(staleDec.Args[0]) == "replayEntryStale", "acquireProtect stale-view return target mismatch")
 	for _, helper := range []string{
 		"(*imageEntryCall).planFirstInstall", "(*imageEntryCall).planPresent", "(*imageEntryCall).planPruneGC",
 		"(*imageEntryCall).planReplayRestart", "(*imageEntryCall).planRetry", "(*imageEntryCall).buildFirstInstallPub",
