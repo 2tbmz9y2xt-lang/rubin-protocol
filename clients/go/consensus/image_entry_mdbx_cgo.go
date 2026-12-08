@@ -97,18 +97,16 @@ func (o *ImageEntryOwnerV1) EnterImageTargetMDBX(ctx context.Context, store *mdb
 	}
 	call := &imageEntryCall{owner: o, intent: intent, expectedVersion: o.view.VersionV1(), store: store, ctx: ctx}
 	defer call.runRelease()
-	var truth mdbx.CommitTruth
-	var stage mdbx.UpdateStage
-	var index int
-	var callErr, reservationErr, operationErr error
+	var operationErr, reservationErr error
 	operationErr = reservations.WithOperation(mdbx.LaneOperation, func(account *mdbx.OperationAccount) error {
 		reservationErr = account.WithReservation(imageEntryCallerHoldBytes, func() error {
-			truth, stage, index, callErr = store.UpdateImageV1(account, call.planner)
+			truth, stage, _, callErr := store.UpdateImageV1(account, call.planner)
+			call.runRelease()
+			out = o.projectEntry(projectAttempt(out, truth, stage, callErr), call)
 			return nil
 		})
 		return nil
 	})
-	_ = index
 	switch {
 	case operationErr != nil:
 		// A refused charge never runs the callback: keep the canonical OLD/Prewrite
@@ -116,18 +114,22 @@ func (o *ImageEntryOwnerV1) EnterImageTargetMDBX(ctx context.Context, store *mdb
 		out.Result, out.Err = imageEntryRefusalClass(operationErr), operationErr
 	case reservationErr != nil:
 		out.Result, out.Err = imageEntryRefusalClass(reservationErr), reservationErr
-	default:
-		out.Truth, out.Stage, out.Err = truth, stage, callErr
-		switch {
-		case callErr == nil:
-		case errors.Is(callErr, errImageEntryResume):
-			out.Err = nil
-		default:
-			out.Result = imageEntryRefusalClass(callErr)
-		}
 	}
-	call.runRelease()
-	return o.projectEntry(out, call)
+	return out
+}
+
+// projectAttempt maps one UpdateImageV1 attempt result onto the outcome before the crossing
+// projection (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func projectAttempt(out ImageEntryOutcomeV1, truth mdbx.CommitTruth, stage mdbx.UpdateStage, callErr error) ImageEntryOutcomeV1 {
+	out.Truth, out.Stage, out.Err = truth, stage, callErr
+	switch {
+	case callErr == nil:
+	case errors.Is(callErr, errImageEntryResume):
+		out.Err = nil
+	default:
+		out.Result = imageEntryRefusalClass(callErr)
+	}
+	return out
 }
 
 func (o *ImageEntryOwnerV1) validateEntry(ctx context.Context, store *mdbx.Store, reservations *mdbx.OperationReservationOwner) error {
@@ -323,15 +325,15 @@ func (c *imageEntryCall) verifyRestartCarrier(envelope mdbx.TreeAuthorityV1, cp 
 }
 
 func (c *imageEntryCall) executeRetry(envelope mdbx.TreeAuthorityV1) (mdbx.TreeImagePublicationV1, error) {
-	conflict, err := c.resolveRetryCarrier(envelope)
+	carrier, err := c.resolveRetryCarrierIntegrity(envelope)
 	if err != nil {
 		return mdbx.TreeImagePublicationV1{}, err
 	}
-	if conflict {
-		return mdbx.TreeImagePublicationV1{}, &selectedSideFailure{result: selectedSideIntegrity, cause: errors.New("outer intent conflicts with retained carrier")}
-	}
 	if err := c.checkEntryDomain(); err != nil {
 		return mdbx.TreeImagePublicationV1{}, err
+	}
+	if carrier != c.intent {
+		return mdbx.TreeImagePublicationV1{}, &selectedSideFailure{result: selectedSideIntegrity, cause: errors.New("outer intent conflicts with retained carrier")}
 	}
 	if err := c.acquireGuard(); err != nil {
 		return mdbx.TreeImagePublicationV1{}, err
@@ -370,21 +372,21 @@ func (c *imageEntryCall) acquireGuard() error {
 	return nil
 }
 
-// resolveRetryCarrier decodes the retained carrier and reports whether it conflicts with the
-// outer intent; a positively corrupt carrier, a persisted replacement carrier or the reported
-// conflict latch canonical integrity before the guard (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
-func (c *imageEntryCall) resolveRetryCarrier(envelope mdbx.TreeAuthorityV1) (bool, error) {
+// resolveRetryCarrierIntegrity decodes the retained carrier and refuses a positively corrupt
+// carrier or a persisted replacement carrier before the guard; the outer-owner declaration is
+// checked on the carrier mode (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func (c *imageEntryCall) resolveRetryCarrierIntegrity(envelope mdbx.TreeAuthorityV1) (ImageSourceIntentV1, error) {
 	carrier, err := DecodeImageSourceIntentV1(envelope.SourceIntent.Payload)
 	if err != nil {
-		return false, &selectedSideFailure{result: selectedSideIntegrity, cause: err}
+		return ImageSourceIntentV1{}, &selectedSideFailure{result: selectedSideIntegrity, cause: err}
 	}
 	if carrier.Replacement {
-		return false, &selectedSideFailure{result: selectedSideIntegrity, cause: errors.New("persisted replacement carrier on the retry route")}
+		return ImageSourceIntentV1{}, &selectedSideFailure{result: selectedSideIntegrity, cause: errors.New("persisted replacement carrier on the retry route")}
 	}
 	if err := c.checkOuterOwner(carrier.Replacement); err != nil {
-		return false, err
+		return ImageSourceIntentV1{}, err
 	}
-	return carrier != c.intent, nil
+	return carrier, nil
 }
 
 // buildCheckpoint assembles the initial PARTIAL checkpoint; EncodeImageAuthorityEnvelopeV1

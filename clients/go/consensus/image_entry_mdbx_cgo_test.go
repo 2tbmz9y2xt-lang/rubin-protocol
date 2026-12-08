@@ -1152,6 +1152,9 @@ func TestImageEntryForeignDatabaseIDFirstInstallRefusesNativeLaw(t *testing.T) {
 	logicalMDBXAssert(t, store.View(func(*mdbx.Reader) error { return nil }) == nil, "store remains open")
 }
 
+// TestImageEntryConcurrentIndependentStores runs 8 ENTRY attempts against independent Stores
+// behind a start barrier: the gate opens only after the 8 goroutines arrive, so the attempts
+// overlap, and the 8 Stores commit independently with their own sessions.
 func TestImageEntryConcurrentIndependentStores(t *testing.T) {
 	const n = 8
 	type entryWorld struct {
@@ -1166,13 +1169,28 @@ func TestImageEntryConcurrentIndependentStores(t *testing.T) {
 	intent := imageEntryIntent(mdbx.StorageProfileArchiveV1)
 	results := make([]ImageEntryOutcomeV1, n)
 	var wg sync.WaitGroup
+	var ready sync.WaitGroup
+	ready.Add(n)
+	start := make(chan struct{})
 	for i := range worlds {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
+			ready.Done()
+			<-start
 			results[i] = NewImageEntryOwnerV1(&imageEntryTestView{current: true}, imageEntryLimits()).EnterImageTargetMDBX(context.Background(), worlds[i].store, worlds[i].owner, intent)
 		}(i)
 	}
+	arrived := make(chan struct{})
+	go func() { ready.Wait(); close(arrived) }()
+	arrivalTimer := time.NewTimer(60 * time.Second)
+	defer arrivalTimer.Stop()
+	select {
+	case <-arrived:
+	case <-arrivalTimer.C:
+		t.Fatal("concurrent ENTRY goroutines did not all reach the start barrier")
+	}
+	close(start)
 	done := make(chan struct{})
 	go func() { wg.Wait(); close(done) }()
 	timer := time.NewTimer(60 * time.Second)
@@ -1314,11 +1332,12 @@ func TestImageEntryRetryPersistedReplacementCarrierRefusesIntegrity(t *testing.T
 	logicalMDBXAssert(t, store.View(func(*mdbx.Reader) error { return nil }) == nil, "store remains open after replacement carrier retry")
 }
 
-// TestImageEntryRetryConflictBelowBaseTipKeepsIntegrity pins the retry ordering: the carrier
-// conflict zone runs before the base-height check, so a conflicting outer intent whose tip
-// height is below the IMAGE base domain latches canonical integrity, not recovery_artifact
+// TestImageEntryRetryBelowBaseHeightRefusesRecoveryArtifact refuses a post-drain retry whose
+// outer intent declares a tip height below the IMAGE base domain while the retained carrier is
+// healthy: the base-height domain precedes the carrier conflict, so the retry refuses with
+// recovery_artifact before the guard with zero writes and the Store open
 // (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
-func TestImageEntryRetryConflictBelowBaseTipKeepsIntegrity(t *testing.T) {
+func TestImageEntryRetryBelowBaseHeightRefusesRecoveryArtifact(t *testing.T) {
 	store, owner := imageEntryNewStore(t)
 	intent := imageEntryIntent(mdbx.StorageProfileArchiveV1)
 	imageEntrySeedAuthority(t, store, owner, imageEntryRetryEnvelope(intent, 3))
@@ -1327,13 +1346,36 @@ func TestImageEntryRetryConflictBelowBaseTipKeepsIntegrity(t *testing.T) {
 	low.Target.TipHeight = ImageMinBaseTipHeightV1 - 1
 	view := &imageEntryTestView{current: true}
 	out := NewImageEntryOwnerV1(view, imageEntryLimits()).EnterImageTargetMDBX(context.Background(), store, owner, low)
-	logicalMDBXAssert(t, out.CanonicalTruth == "OLD", "low-tip conflict retry refuses OLD: %+v", out)
-	logicalMDBXAssert(t, out.Result == selectedSideIntegrity, "low-tip conflict retry class: %q", out.Result)
-	logicalMDBXAssert(t, out.Err != nil, "low-tip conflict retry keeps its error")
-	logicalMDBXAssert(t, out.Session == nil, "low-tip conflict retry mints no session")
-	logicalMDBXAssert(t, view.protects == 0, "low-tip conflict retry refuses before the guard: %d", view.protects)
+	logicalMDBXAssert(t, out.CanonicalTruth == "OLD", "below-base retry refuses OLD: %+v", out)
+	logicalMDBXAssert(t, out.Result == replayEntryRecovery, "below-base retry class: %q", out.Result)
+	logicalMDBXAssert(t, out.Err != nil, "below-base retry keeps its error")
+	logicalMDBXAssert(t, out.Session == nil, "below-base retry mints no session")
+	logicalMDBXAssert(t, view.protects == 0, "below-base retry refuses before the guard: %d", view.protects)
 	after, _ := imageEntryReadEnvelope(t, store)
-	logicalMDBXAssert(t, reflect.DeepEqual(before, after), "low-tip conflict retry wrote nothing")
+	logicalMDBXAssert(t, reflect.DeepEqual(before, after), "below-base retry wrote nothing")
+	logicalMDBXAssert(t, store.View(func(*mdbx.Reader) error { return nil }) == nil, "store remains open")
+}
+
+// TestImageEntryRetryAboveBaseHeightRefusesRecoveryArtifact mirrors the lower bound: a post-drain
+// retry whose outer intent declares a tip height above the IMAGE base domain refuses with
+// recovery_artifact before the guard with zero writes and the Store open
+// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func TestImageEntryRetryAboveBaseHeightRefusesRecoveryArtifact(t *testing.T) {
+	store, owner := imageEntryNewStore(t)
+	intent := imageEntryIntent(mdbx.StorageProfileArchiveV1)
+	imageEntrySeedAuthority(t, store, owner, imageEntryRetryEnvelope(intent, 3))
+	before, _ := imageEntryReadEnvelope(t, store)
+	high := intent
+	high.Target.TipHeight = math.MaxUint32 + 1
+	view := &imageEntryTestView{current: true}
+	out := NewImageEntryOwnerV1(view, imageEntryLimits()).EnterImageTargetMDBX(context.Background(), store, owner, high)
+	logicalMDBXAssert(t, out.CanonicalTruth == "OLD", "above-base retry refuses OLD: %+v", out)
+	logicalMDBXAssert(t, out.Result == replayEntryRecovery, "above-base retry class: %q", out.Result)
+	logicalMDBXAssert(t, out.Err != nil, "above-base retry keeps its error")
+	logicalMDBXAssert(t, out.Session == nil, "above-base retry mints no session")
+	logicalMDBXAssert(t, view.protects == 0, "above-base retry refuses before the guard: %d", view.protects)
+	after, _ := imageEntryReadEnvelope(t, store)
+	logicalMDBXAssert(t, reflect.DeepEqual(before, after), "above-base retry wrote nothing")
 	logicalMDBXAssert(t, store.View(func(*mdbx.Reader) error { return nil }) == nil, "store remains open")
 }
 
@@ -1972,9 +2014,9 @@ func imageEntryAssertNoCancellationRead(t *testing.T, fn *ast.FuncDecl) {
 
 // TestImageEntryCancellationPollStructurePin pins the structural poll count: the cancellation
 // poll helper holds the only ctx.Done() receive in the file, has exactly two call sites — the
-// planner prologue before the branch dispatch and the post-ProtectV1 poll in acquireGuard — and
-// no other function in the planner call graph reads cancellation
-// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+// planner prologue immediately after the authority read and its error return and before the
+// branch dispatch, and the post-ProtectV1 poll in acquireGuard — and no other function in the
+// planner call graph reads cancellation (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func TestImageEntryCancellationPollStructurePin(t *testing.T) {
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, "image_entry_mdbx_cgo.go", nil, 0)
@@ -2090,6 +2132,37 @@ func TestImageEntryCancellationPollStructurePin(t *testing.T) {
 	logicalMDBXAssert(t, prologue < dispatchPos("checkRetainedIdentity"), "the prologue poll precedes the meta 0x03 read")
 	logicalMDBXAssert(t, prologue < dispatchPos("presentAuthority"), "the prologue poll precedes the present-authority dispatch")
 	logicalMDBXAssert(t, prologue < dispatchPos("firstInstall"), "the prologue poll precedes the first-install dispatch")
+
+	readPos, errBlockPos := -1, -1
+	ast.Inspect(planner.Body, func(n ast.Node) bool {
+		if call, ok := n.(*ast.CallExpr); ok {
+			if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "ReadTreeAuthorityV1" {
+				readPos = fset.Position(call.Pos()).Offset
+			}
+		}
+		if ifStmt, ok := n.(*ast.IfStmt); ok && errBlockPos < 0 {
+			if bin, ok := ifStmt.Cond.(*ast.BinaryExpr); ok && bin.Op == token.NEQ {
+				if id, ok := bin.X.(*ast.Ident); ok && id.Name == "err" {
+					if nilIdent, ok := bin.Y.(*ast.Ident); ok && nilIdent.Name == "nil" {
+						returns := false
+						ast.Inspect(ifStmt.Body, func(inner ast.Node) bool {
+							if _, ok := inner.(*ast.ReturnStmt); ok {
+								returns = true
+							}
+							return true
+						})
+						if p := fset.Position(ifStmt.Pos()).Offset; returns && p > readPos && (errBlockPos < 0 || p < errBlockPos) {
+							errBlockPos = p
+						}
+					}
+				}
+			}
+		}
+		return true
+	})
+	logicalMDBXAssert(t, readPos >= 0, "the planner reads the authority envelope through ReadTreeAuthorityV1")
+	logicalMDBXAssert(t, errBlockPos >= 0, "the planner returns on a failed authority read")
+	logicalMDBXAssert(t, readPos < errBlockPos && errBlockPos < prologue, "the authority read and its error return precede the prologue poll: read=%d err=%d poll=%d", readPos, errBlockPos, prologue)
 
 	guardPos, stalePos, pollPos := -1, -1, -1
 	ast.Inspect(acquireGuard.Body, func(n ast.Node) bool {

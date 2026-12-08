@@ -944,6 +944,7 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	}
 	approved := map[string]int{}
 	recheck := 0
+	imageEntryRefs := 0
 	enclosing := func(n ast.Node) *ast.FuncDecl {
 		for n = parents[n]; n != nil; n = parents[n] {
 			if fn, ok := n.(*ast.FuncDecl); ok {
@@ -994,9 +995,13 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 			fn := enclosing(ident)
 			logicalMDBXAssert(t, direct && call.Fun == ident && fn != nil && fn.Name.Name == "RecheckSelectedSideMDBX" && strings.HasSuffix(fset.Position(ident.Pos()).Filename, "selected_side_damage_mdbx_cgo.go"), "selected side damage lost dormancy: production consumer at %s", fset.Position(ident.Pos()))
 		}
+		if ident.Name == "EnterImageTargetMDBX" {
+			imageEntryRefs++
+		}
 		resolved[fset.Position(ident.Pos()).Filename] = true
 	}
 	logicalMDBXAssert(t, recheck == 1, "selected side damage lost dormancy: %d recheck adapter references, want 1", recheck)
+	logicalMDBXAssert(t, imageEntryRefs == 0, "IMAGE ENTRY producer lost dormancy: %d non-test references, want 0", imageEntryRefs)
 	logicalMDBXAssert(t, reflect.DeepEqual(approved, map[string]int{"newLogicalMDBXStateView": 2, "Counters": 2, "Lookup": 1, "newLogicalMDBXMetadata": 2, "logicalMDBXPlanToBatch": 2, "genesisMDBXBatch": 1}), "bridge lost dormancy: exact owner census %v", approved)
 	// The checker swallows its errors, so a vacuous Uses graph would pass the loop above: every parsed file must have resolved a use, and every entrypoint-named identifier outside a declaration must carry a type object.
 	logicalMDBXAssert(t, len(resolved) == len(sources), "bridge census resolved no uses: %d of %d files resolved, unresolved %v", len(resolved), len(sources), slices.DeleteFunc(slices.Clone(sources), func(name string) bool { return resolved[name] }))
@@ -1050,8 +1055,13 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 			entryRetainedCensusUses(t, fset, uses, entryAll, entryTypes, entrySources, nil, nil)
 			for _, file := range parsed {
 				ast.Inspect(file, func(node ast.Node) bool {
-					if id, ok := node.(*ast.Ident); ok && entryExported[id.Name] {
-						t.Fatalf("ENTRY reducer cross-package reference %s at %s", id.Name, fset.Position(id.Pos()))
+					if id, ok := node.(*ast.Ident); ok {
+						if entryExported[id.Name] {
+							t.Fatalf("ENTRY reducer cross-package reference %s at %s", id.Name, fset.Position(id.Pos()))
+						}
+						if id.Name == "EnterImageTargetMDBX" {
+							t.Fatalf("IMAGE ENTRY producer cross-package reference at %s", fset.Position(id.Pos()))
+						}
 					}
 					return true
 				})

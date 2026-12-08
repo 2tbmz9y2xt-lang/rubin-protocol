@@ -47,8 +47,9 @@ func TestImageEntryFixtureFirstInstallRejection(t *testing.T) {
 }
 
 // TestImageEntryFixtureRetryRejection enters a structurally invalid outer intent (Version 0)
-// over a valid retained carrier: the intent conflicts with the carrier, so the conflict zone
-// latches canonical integrity before the guard (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+// over a valid retained carrier: intent validation precedes the carrier conflict, so the refusal
+// carries the structural intent class before the guard
+// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func TestImageEntryFixtureRetryRejection(t *testing.T) {
 	store, owner := imageEntryNewStore(t)
 	intent := imageEntryIntent(mdbx.StorageProfileArchiveV1)
@@ -59,7 +60,7 @@ func TestImageEntryFixtureRetryRejection(t *testing.T) {
 	view := &imageEntryTestView{current: true}
 	out := NewImageEntryOwnerV1(view, imageEntryLimits()).EnterImageTargetMDBX(context.Background(), store, owner, bad)
 	logicalMDBXAssert(t, out.CanonicalTruth == "OLD" && out.Err != nil, "retry rejection: %+v", out)
-	logicalMDBXAssert(t, out.Result == selectedSideIntegrity, "retry rejection class: %q", out.Result)
+	logicalMDBXAssert(t, out.Result == selectedSideInvariant, "retry rejection class: %q", out.Result)
 	logicalMDBXAssert(t, out.Session == nil, "retry rejection mints no session")
 	logicalMDBXAssert(t, view.protects == 0, "retry rejection refuses before the guard: %d", view.protects)
 	after, _ := imageEntryReadEnvelope(t, store)
@@ -296,6 +297,43 @@ func TestImageEntryFixtureRetryReadFault(t *testing.T) {
 	logicalMDBXAssert(t, out.Session == nil, "retry read fault mints no session")
 	logicalMDBXAssert(t, imageEntryEngineClass(t, out.Err) == mdbx.EngineIO, "retry read fault class: %v", out.Err)
 	imageEntryStoreConsumed(t, store)
+}
+
+// TestImageEntryFixtureRetryEnvelopePutEIOConsumesStoreWithoutLatch exercises a transient write
+// failure on the final 0x02 authority write of a post-drain retry, after the counter writes:
+// the EngineIO cause is preserved under the definite-precommit projection, the Store handle is
+// consumed, and reopening shows the preimage and the counter rows unchanged with no durable latch.
+func TestImageEntryFixtureRetryEnvelopePutEIOConsumesStoreWithoutLatch(t *testing.T) {
+	store, owner, path := imageEntryNewStoreAtPath(t)
+	intent := imageEntryIntent(mdbx.StorageProfileArchiveV1)
+	imageEntrySeedAuthority(t, store, owner, imageEntryRetryEnvelope(intent, 3))
+	before, present := imageEntryReadEnvelope(t, store)
+	logicalMDBXAssert(t, present, "retry seed present")
+	view := &imageEntryTestView{current: true}
+	var out ImageEntryOutcomeV1
+	evidence, err := mdbx.FixtureSelectedDamage(store, owner, mdbx.SelectedDamagePutEIO, 0, []byte{2}, func() {
+		out = NewImageEntryOwnerV1(view, imageEntryLimits()).EnterImageTargetMDBX(context.Background(), store, owner, intent)
+	})
+	logicalMDBXAssert(t, err == nil, "envelope put EIO fixture: %v", err)
+	logicalMDBXAssert(t, evidence.Faults == 1 && evidence.Commits == 0, "envelope put EIO fired once and committed nothing: %+v", evidence)
+	logicalMDBXAssert(t, out.CanonicalTruth == "OLD", "envelope put EIO is OLD: %+v", out)
+	logicalMDBXAssert(t, out.Stage == mdbx.UpdateStageWriteStartedDefinitelyPrecommit, "envelope put EIO stays at definite precommit: %+v", out)
+	logicalMDBXAssert(t, out.Session == nil, "envelope put EIO mints no session")
+	logicalMDBXAssert(t, imageEntryEngineClass(t, out.Err) == mdbx.EngineIO, "envelope put EIO class: %v", out.Err)
+	logicalMDBXAssert(t, out.Result == selectedSidePrecommit, "envelope put EIO Result class: %q", out.Result)
+	logicalMDBXAssert(t, view.protects == 1 && view.releases == 1, "envelope put EIO holds and releases the guard once: %d/%d", view.protects, view.releases)
+	imageEntryStoreConsumed(t, store)
+
+	cfg := mdbx.ConfigV1{Lower: 1 << 20, Now: 2 << 20, Upper: 256 << 20, Growth: 1 << 20, Shrink: 2 << 20, PageSize: 4096, MaxReaders: 492}
+	reopened, err := mdbx.OpenTreeV1(path, cfg, imageEntryDB)
+	logicalMDBXAssert(t, err == nil, "reopen after envelope put EIO: %v", err)
+	t.Cleanup(func() { _ = reopened.Close() })
+	after, present := imageEntryReadEnvelope(t, reopened)
+	logicalMDBXAssert(t, present && reflect.DeepEqual(before, after), "envelope put EIO left the preimage unchanged")
+	for _, gen := range []uint64{3, 4} {
+		_, counterPresent := imageEntryCounter(t, reopened, gen)
+		logicalMDBXAssert(t, !counterPresent, "envelope put EIO left counter %d unwritten", gen)
+	}
 }
 
 // TestImageEntryFixtureRetryCrossingTruths exercises the fault-injection matrix on the
