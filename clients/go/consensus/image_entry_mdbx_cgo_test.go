@@ -9,9 +9,13 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"math"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -86,6 +90,23 @@ func (g *imageEntryGuardCtx) Err() error {
 		g.onErr()
 	}
 	return g.Context.Err()
+}
+
+// imageEntryCancelAfterPreflightCtx cancels the wrapped context on the first Err check while returning nil.
+type imageEntryCancelAfterPreflightCtx struct {
+	context.Context
+	cancel   context.CancelFunc
+	once     sync.Once
+	errCalls atomic.Int32
+}
+
+func (c *imageEntryCancelAfterPreflightCtx) Err() error {
+	n := c.errCalls.Add(1)
+	c.once.Do(c.cancel)
+	if n == 1 {
+		return nil
+	}
+	return c.Context.Err()
 }
 
 type imageEntryWorld struct {
@@ -1212,29 +1233,32 @@ func TestImageEntryIllegalPhasesRetryRefusalsAndIntegrity(t *testing.T) {
 func TestImageEntryConcurrentIsolationCancelAndContention(t *testing.T) {
 	t.Run("concurrent_independent_stores_isolated", func(t *testing.T) {
 		const workers = 4
+		worlds := make([]*imageEntryWorld, workers)
+		for i := range worlds {
+			worlds[i] = newImageEntryWorld(t, byte(0x50+i))
+		}
 		start := make(chan struct{})
 		errs := make(chan error, workers)
 		var wg sync.WaitGroup
-		for i := range workers {
-			w := newImageEntryWorld(t, byte(0x50+i))
+		for i, w := range worlds {
 			intent := imageEntryIntentFor(w.dbID, mdbx.StorageProfilePrunedV1, false, ImageReplacementNoneV1)
 			view := &imageEntryView{version: uint64(i + 1)}
 			wg.Add(1)
-			go func(idx int) {
+			go func(idx int, world *imageEntryWorld) {
 				defer wg.Done()
 				<-start
 				gctx := &imageEntryGuardCtx{Context: context.Background(), held: &view.held}
 				var out ImageEntryOutcomeV1
-				opErr := w.owner.WithOperation(mdbx.LaneOperation, func(acc *mdbx.OperationAccount) error {
-					out = EnterImageMDBX(gctx, w.store, acc, view, imageEntryConfigFor(&intent, mdbx.StorageProfilePrunedV1, uint64(idx+1)))
+				opErr := world.owner.WithOperation(mdbx.LaneOperation, func(acc *mdbx.OperationAccount) error {
+					out = EnterImageMDBX(gctx, world.store, acc, view, imageEntryConfigFor(&intent, mdbx.StorageProfilePrunedV1, uint64(idx+1)))
 					return nil
 				})
-				if opErr != nil || out.Decision != ImageEntryDecisionFirstInstallV1 || out.Session == nil || !out.Session.IsValid() || out.Session.MatchesLineage(w.store, *out.Checkpoint) != nil || gctx.errUnderHold.Load() {
+				if opErr != nil || out.Decision != ImageEntryDecisionFirstInstallV1 || out.Session == nil || !out.Session.IsValid() || out.Session.MatchesLineage(world.store, *out.Checkpoint) != nil || gctx.errUnderHold.Load() {
 					errs <- errors.New("concurrent first-install mismatch")
 					return
 				}
 				errs <- nil
-			}(i)
+			}(i, w)
 		}
 		close(start)
 		wg.Wait()
@@ -1278,6 +1302,72 @@ func TestImageEntryConcurrentIsolationCancelAndContention(t *testing.T) {
 		probeAfterRead("first_install_after_read", pre)
 		logicalMDBXAssert(t, w.run(t, context.Background(), &imageEntryView{version: 1}, imageEntryConfigFor(&intent, mdbx.StorageProfilePrunedV1, 1), 0).Decision == ImageEntryDecisionFirstInstallV1, "seed restart for cancel probe")
 		probeAfterRead("restart_after_read", w.snapshot(t))
+	})
+
+	t.Run("planner_prologue_cancel_precedes_branch_refusals", func(t *testing.T) {
+		// Post-preflight cancellation returns local cancellation ahead of the listed branch refusals without calling ProtectV1.
+		p1, p2 := mdbx.AuthorityPointV1{Height: 1, BlockHash: testHashByte(0xd1)}, mdbx.AuthorityPointV1{Height: 2, BlockHash: testHashByte(0xd2)}
+		genTarget := testValidImageSourceIntent(mdbx.StorageProfilePrunedV1, false, ImageReplacementNoneV1).Target
+		cases := []struct {
+			name        string
+			seed        bool
+			env         mdbx.TreeAuthorityV1
+			wantBaseErr error
+		}{
+			{"empty_first_install_missing_intent", false, mdbx.TreeAuthorityV1{}, errImageEntryMissingIntent},
+			{"none_stable", true, rtStable(), errImageEntryPhaseIllegal},
+			{"prune_gc_without_carrier", true, rtPrune(), errImageEntryPhaseIllegal},
+			{"replay_genesis_source", true, mdbx.TreeAuthorityV1{Authority: mdbx.StorageAuthorityV1{Version: 1, ActiveProfile: mdbx.StorageProfilePrunedV1, ActiveGenerationID: 1, NextGenerationID: 5, Phase: mdbx.StoragePhaseReplayV1, Lifecycle: mdbx.StorageLifecycleRecoveryRequiredV1, Replay: &mdbx.ReplayV1{TargetProfile: mdbx.StorageProfilePrunedV1, TargetGenerationID: 3, Target: genTarget, Cursor: mdbx.ReplayCursorV1{Kind: mdbx.ReplayCursorPreGenesisV1}}}, LagGenerationID: 2, TargetLagGenerationID: 4, SourceKind: mdbx.TreeSourceGenesisReplayV1}, errImageEntryPhaseIllegal},
+			{"ordinary_apply", true, mdbx.TreeAuthorityV1{Authority: mdbx.StorageAuthorityV1{Version: 1, ActiveProfile: mdbx.StorageProfileArchiveV1, ActiveGenerationID: 1, NextGenerationID: 4, Phase: mdbx.StoragePhaseOrdinaryApplyV1, Lifecycle: mdbx.StorageLifecycleRecoveryRequiredV1, Ordinary: &mdbx.OrdinaryApplyV1{Stage: mdbx.OrdinaryStageConnectV1, Target: p2, NewSuffix: []mdbx.AuthorityPointV1{p1, p2}, CapturedSelectedSide: &mdbx.SelectedSideV1{GenerationID: 3, TipHeight: 2, TipHash: p2.BlockHash, CumulativeChainwork: testWork40(1), RowCount: 2, LogicalBytes: 2}}}, LagGenerationID: 2}, errImageEntryPhaseIllegal},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				w := newImageEntryWorld(t, 0x63)
+				if tc.seed {
+					lit, err := tc.env.Encode()
+					logicalMDBXAssert(t, err == nil, "encode %s: %v", tc.name, err)
+					w.seedPair(t, mdbx.Mutation{DBI: mdbx.TreeSchemaV1DBIs()[0], Key: []byte{2}, AfterKind: mdbx.AfterLiteral, Literal: lit})
+				}
+				pre := w.snapshot(t)
+				cfg := imageEntryConfigFor(nil, mdbx.StorageProfilePrunedV1, 1)
+				cctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				canCtx := &imageEntryCancelAfterPreflightCtx{Context: cctx, cancel: cancel}
+				canView := &imageEntryView{version: 1}
+				canOut := w.run(t, canCtx, canView, cfg, 0)
+				cProt, cRel := canView.counts()
+				logicalMDBXAssert(t, canCtx.errCalls.Load() == 2 && canOut.Decision == ImageEntryDecisionNoneV1 && canOut.Result == imageEntryCanceledResult && errors.Is(canOut.Err, context.Canceled) && canOut.CanonicalTruth == "OLD" && canOut.Truth == mdbx.CommitTruthOld && canOut.Stage == mdbx.UpdateStagePrewrite && canOut.Session == nil && canOut.Checkpoint == nil && cProt == 0 && cRel == 0 && !canView.held.Load() && reflect.DeepEqual(pre, w.snapshot(t)), "%s canceled: errCalls=%d out=%+v (%d/%d)", tc.name, canCtx.errCalls.Load(), canOut, cProt, cRel)
+				_, present := w.readAuthority(t)
+				logicalMDBXAssert(t, present == tc.seed, "%s store presence=%v want %v", tc.name, present, tc.seed)
+				baseView := &imageEntryView{version: 1}
+				baseOut := w.run(t, context.Background(), baseView, cfg, 0)
+				bProt, bRel := baseView.counts()
+				logicalMDBXAssert(t, baseOut.Decision == ImageEntryDecisionNoneV1 && baseOut.Result == replayEntryRecovery && errors.Is(baseOut.Err, tc.wantBaseErr) && baseOut.CanonicalTruth == "OLD" && baseOut.Session == nil && baseOut.Checkpoint == nil && bProt == 0 && bRel == 0 && !baseView.held.Load() && reflect.DeepEqual(pre, w.snapshot(t)), "%s baseline: %+v (%d/%d)", tc.name, baseOut, bProt, bRel)
+			})
+		}
+	})
+
+	t.Run("first_install_cancel_during_protect_precedes_authority_limit", func(t *testing.T) {
+		// First-install cancellation raised inside ProtectV1 precedes MaxAuthorityBytes refusal.
+		w := newImageEntryWorld(t, 0x64)
+		pre := w.snapshot(t)
+		intent := imageEntryIntentFor(w.dbID, mdbx.StorageProfilePrunedV1, false, ImageReplacementNoneV1)
+		cfg := imageEntryConfigFor(&intent, mdbx.StorageProfilePrunedV1, 1)
+		cfg.Limits.MaxAuthorityBytes = 256
+		limView := &imageEntryView{version: 1}
+		limOut := w.run(t, context.Background(), limView, cfg, 0)
+		lProt, lRel := limView.counts()
+		logicalMDBXAssert(t, limOut.Decision == ImageEntryDecisionNoneV1 && limOut.Result == selectedSideCapacity && errors.Is(limOut.Err, errImageEntryAuthorityLimit) && limOut.CanonicalTruth == "OLD" && limOut.Session == nil && lProt == 1 && lRel == 1 && !limView.held.Load() && reflect.DeepEqual(pre, w.snapshot(t)), "authority limit baseline: %+v (%d/%d)", limOut, lProt, lRel)
+		cctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		canView := &imageEntryView{version: 1, onProt: cancel}
+		gctx := &imageEntryGuardCtx{Context: cctx, held: &canView.held}
+		canOut := w.run(t, gctx, canView, cfg, 0)
+		cProt, cRel := canView.counts()
+		logicalMDBXAssert(t, canOut.Decision == ImageEntryDecisionNoneV1 && canOut.Result == imageEntryCanceledResult && errors.Is(canOut.Err, context.Canceled) && canOut.CanonicalTruth == "OLD" && canOut.Truth == mdbx.CommitTruthOld && canOut.Stage == mdbx.UpdateStagePrewrite && canOut.Session == nil && canOut.Checkpoint == nil && cProt == 1 && cRel == 1 && !canView.held.Load() && !gctx.errUnderHold.Load() && reflect.DeepEqual(pre, w.snapshot(t)), "cancel before authority limit: %+v (%d/%d)", canOut, cProt, cRel)
+		_, present := w.readAuthority(t)
+		logicalMDBXAssert(t, !present, "store closed or mutated after cancel before authority limit")
+		logicalMDBXAssert(t, w.run(t, context.Background(), &imageEntryView{version: 1}, imageEntryConfigFor(&intent, mdbx.StorageProfilePrunedV1, 1), 0).Decision == ImageEntryDecisionFirstInstallV1, "follow-up first-install failed")
 	})
 
 	t.Run("store_contention_returns_storage_concurrency", func(t *testing.T) {
@@ -1459,4 +1549,130 @@ func TestImageEntryInternalInvariantBranches(t *testing.T) {
 			logicalMDBXAssert(t, got.CanonicalTruth == "NEW" && got.Truth == mdbx.CommitTruthNew && got.Stage == mdbx.UpdateStageCommitMayHaveCrossed && got.Decision == tc.decision && got.Checkpoint == &cpCopy && got.Session == nil && got.Result == selectedSideInvariant && errors.Is(got.Err, tc.wantErr), "%s: %+v", tc.name, got)
 		}
 	})
+}
+
+func imageEntryASTFuncName(fn *ast.FuncDecl) string {
+	if fn.Recv == nil || len(fn.Recv.List) == 0 {
+		return fn.Name.Name
+	}
+	switch r := fn.Recv.List[0].Type.(type) {
+	case *ast.StarExpr:
+		if id, ok := r.X.(*ast.Ident); ok {
+			return "(*" + id.Name + ")." + fn.Name.Name
+		}
+	case *ast.Ident:
+		return r.Name + "." + fn.Name.Name
+	}
+	return fn.Name.Name
+}
+
+func imageEntryASTCallName(expr ast.Expr) string {
+	call, ok := expr.(*ast.CallExpr)
+	if !ok {
+		return ""
+	}
+	if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
+		return sel.Sel.Name
+	}
+	if id, ok := call.Fun.(*ast.Ident); ok {
+		return id.Name
+	}
+	return ""
+}
+
+func TestImageEntryPlannerCancellationPollStructure(t *testing.T) {
+	// Verify that planner cancellation polls route through one non-blocking ctxDone helper at the prologue and post-ProtectV1 sites.
+	_, self, _, ok := runtime.Caller(0)
+	logicalMDBXAssert(t, ok, "locate test source path")
+	file, err := parser.ParseFile(token.NewFileSet(), filepath.Join(filepath.Dir(self), "image_entry_mdbx_cgo.go"), nil, 0)
+	logicalMDBXAssert(t, err == nil, "parse image_entry_mdbx_cgo.go: %v", err)
+
+	type pollHits struct{ arrow, cancel, done, err int }
+	decls, byFn := map[string]*ast.FuncDecl{}, map[string]pollHits{}
+	var total pollHits
+	var cancelIdents int
+	var arrowSels []string
+	hasDefault := false
+	for _, decl := range file.Decls {
+		name := "<decl>"
+		if fn, ok := decl.(*ast.FuncDecl); ok {
+			name = imageEntryASTFuncName(fn)
+			decls[name] = fn
+		}
+		h := byFn[name]
+		ast.Inspect(decl, func(n ast.Node) bool {
+			switch node := n.(type) {
+			case *ast.UnaryExpr:
+				if node.Op == token.ARROW {
+					total.arrow, h.arrow = total.arrow+1, h.arrow+1
+					if sel, ok := node.X.(*ast.SelectorExpr); ok {
+						arrowSels = append(arrowSels, sel.Sel.Name)
+					}
+				}
+			case *ast.CommClause:
+				if name == "(*imageEntryCall).canceled" && node.Comm == nil {
+					hasDefault = true
+				}
+			case *ast.Ident:
+				if node.Name == "canceled" {
+					cancelIdents++
+				}
+			case *ast.CallExpr:
+				switch imageEntryASTCallName(node) {
+				case "canceled":
+					total.cancel, h.cancel = total.cancel+1, h.cancel+1
+				case "Done":
+					total.done, h.done = total.done+1, h.done+1
+				case "Err":
+					total.err, h.err = total.err+1, h.err+1
+				}
+			}
+			return true
+		})
+		byFn[name] = h
+	}
+	logicalMDBXAssert(t, total.arrow == 1 && len(arrowSels) == 1 && arrowSels[0] == "ctxDone" && byFn["(*imageEntryCall).canceled"].arrow == 1 && hasDefault, "channel receives: total=%d sels=%v byFn=%+v default=%v", total.arrow, arrowSels, byFn["(*imageEntryCall).canceled"], hasDefault)
+	logicalMDBXAssert(t, total.done == 1 && byFn["EnterImageMDBX"].done == 1, "Done calls: total=%d enter=%d", total.done, byFn["EnterImageMDBX"].done)
+	logicalMDBXAssert(t, total.cancel == 2 && cancelIdents == 3 && byFn["(*imageEntryCall).plan"].cancel == 1 && byFn["(*imageEntryCall).acquireProtect"].cancel == 1, "canceled calls: total=%d idents=%d plan=%d acq=%d", total.cancel, cancelIdents, byFn["(*imageEntryCall).plan"].cancel, byFn["(*imageEntryCall).acquireProtect"].cancel)
+	logicalMDBXAssert(t, total.err == 2 && byFn["imageEntryPreflight"].err == 1 && byFn["projectImageEntrySentinel"].err == 1, "Err calls: total=%d pre=%d sent=%d", total.err, byFn["imageEntryPreflight"].err, byFn["projectImageEntrySentinel"].err)
+
+	stmtCallIdx := func(stmts []ast.Stmt, target string) int {
+		for i, s := range stmts {
+			hit := false
+			ast.Inspect(s, func(n ast.Node) bool {
+				if call, ok := n.(*ast.CallExpr); ok && imageEntryASTCallName(call) == target {
+					hit = true
+				}
+				return !hit
+			})
+			if hit {
+				return i
+			}
+		}
+		return -1
+	}
+	cancelIfIdx := func(stmts []ast.Stmt) int {
+		for i, s := range stmts {
+			if ifStmt, ok := s.(*ast.IfStmt); ok && ifStmt.Init == nil && ifStmt.Else == nil && imageEntryASTCallName(ifStmt.Cond) == "canceled" {
+				return i
+			}
+		}
+		return -1
+	}
+	planFn, acqFn := decls["(*imageEntryCall).plan"], decls["(*imageEntryCall).acquireProtect"]
+	logicalMDBXAssert(t, planFn != nil && acqFn != nil, "missing plan or acquireProtect")
+	readIdx, cancelIdx := stmtCallIdx(planFn.Body.List, "ReadTreeAuthorityV1"), cancelIfIdx(planFn.Body.List)
+	getIdx, firstIdx, presentIdx := stmtCallIdx(planFn.Body.List, "Get"), stmtCallIdx(planFn.Body.List, "planFirstInstall"), stmtCallIdx(planFn.Body.List, "planPresent")
+	logicalMDBXAssert(t, readIdx >= 0 && cancelIdx > readIdx+1 && getIdx > cancelIdx && firstIdx > cancelIdx && presentIdx > cancelIdx, "plan prologue poll order: read=%d cancel=%d get=%d first=%d present=%d", readIdx, cancelIdx, getIdx, firstIdx, presentIdx)
+	_, hasReadErrCheck := planFn.Body.List[readIdx+1].(*ast.IfStmt)
+	logicalMDBXAssert(t, hasReadErrCheck, "plan missing ReadTreeAuthorityV1 error check before prologue cancel poll")
+	protIdx, staleIdx, acqCancelIdx := stmtCallIdx(acqFn.Body.List, "ProtectV1"), stmtCallIdx(acqFn.Body.List, "runRelease"), cancelIfIdx(acqFn.Body.List)
+	logicalMDBXAssert(t, protIdx >= 0 && staleIdx > protIdx && acqCancelIdx > staleIdx, "acquireProtect poll order: protect=%d stale=%d cancel=%d", protIdx, staleIdx, acqCancelIdx)
+	for _, helper := range []string{
+		"(*imageEntryCall).planFirstInstall", "(*imageEntryCall).planPresent", "(*imageEntryCall).planPruneGC",
+		"(*imageEntryCall).planReplayRestart", "(*imageEntryCall).planRetry", "(*imageEntryCall).buildFirstInstallPub",
+		"(*imageEntryCall).buildRetryPub", "(*imageEntryCall).finishPlannedPub", "(*imageEntryCall).checkOuterIntent", "(*imageEntryCall).checkReplayOuterIntent",
+	} {
+		logicalMDBXAssert(t, decls[helper] != nil && byFn[helper] == (pollHits{}), "helper %s: decl=%v hits=%+v", helper, decls[helper] != nil, byFn[helper])
+	}
 }
