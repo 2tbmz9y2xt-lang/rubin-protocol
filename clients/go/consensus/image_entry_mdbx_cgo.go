@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+	"reflect"
 
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx"
 )
@@ -149,6 +150,9 @@ func (o *ImageEntryOwnerV1) checkOwnerArguments(store *mdbx.Store, reservations 
 	if o.view == nil {
 		return errors.New("nil header view")
 	}
+	if reflect.ValueOf(o.view).Kind() == reflect.Pointer && reflect.ValueOf(o.view).IsNil() {
+		return errors.New("nil header view")
+	}
 	return nil
 }
 
@@ -272,6 +276,10 @@ func (c *imageEntryCall) firstInstall() (mdbx.TreeImagePublicationV1, error) {
 
 func (c *imageEntryCall) presentAuthority(envelope mdbx.TreeAuthorityV1) (mdbx.TreeImagePublicationV1, error) {
 	if c.isRestartCase(envelope) {
+		// A lawful restart resumes with the persisted checkpoint without consulting the expected view
+		// version or calling ProtectV1, so a restart-style resume does not establish that the caller's
+		// view version is current; first-install and retry pass the expected view version to ProtectV1
+		// when they reach the protection step (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 		if err := c.verifyRestartAuthority(envelope); err != nil {
 			return mdbx.TreeImagePublicationV1{}, err
 		}

@@ -61,6 +61,28 @@ func (v *imageEntryNilReleaseView) VersionV1() uint64               { return 0 }
 
 func (v *imageEntryNilReleaseView) Header148V1([32]byte, *[148]byte) bool { return false }
 
+// imageEntryNilReleaseCancellingView cancels the bound context inside ProtectV1 and reports a
+// current guard with a nil release, so the nil-release refusal is the only observable outcome
+// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+type imageEntryNilReleaseCancellingView struct {
+	version  uint64
+	protects int
+	cancel   context.CancelFunc
+}
+
+func (v *imageEntryNilReleaseCancellingView) Inventory148V1(uint64) HeaderCandidateInventory148V1 {
+	return HeaderCandidateInventory148V1{Status: HeaderCandidateIncompleteV1, Version: v.version}
+}
+
+func (v *imageEntryNilReleaseCancellingView) ProtectV1(uint64) (bool, func()) {
+	v.protects++
+	v.cancel()
+	return true, nil
+}
+
+func (v *imageEntryNilReleaseCancellingView) VersionV1() uint64                     { return v.version }
+func (v *imageEntryNilReleaseCancellingView) Header148V1([32]byte, *[148]byte) bool { return false }
+
 // imageEntryDurableReleaseView records whether the commit was already durable when its
 // ProtectV1 release ran: a release inside the planner observes the busy Store handle, a
 // release after Store.UpdateImageV1 returns observes the committed envelope.
@@ -319,6 +341,25 @@ func TestImageEntryValidateRejectsNilView(t *testing.T) {
 	logicalMDBXAssert(t, out.CanonicalTruth == "OLD" && out.Err != nil, "nil view: %+v", out)
 	var engine *mdbx.EngineError
 	logicalMDBXAssert(t, !errors.As(out.Err, &engine), "nil view refuses before the engine: %v", out.Err)
+	logicalMDBXAssert(t, store.View(func(*mdbx.Reader) error { return nil }) == nil, "store remains open")
+}
+
+// TestImageEntryTypedNilViewRefusesWithoutPanic refuses a typed-nil header view with the same
+// invariant class as a plain nil view, before the guard and the write
+// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func TestImageEntryTypedNilViewRefusesWithoutPanic(t *testing.T) {
+	store, reservations := imageEntryNewStore(t)
+	var typedNil *imageEntryTestView
+	owner := NewImageEntryOwnerV1(typedNil, imageEntryLimits())
+	intent := imageEntryIntent(mdbx.StorageProfileArchiveV1)
+	out := owner.EnterImageTargetMDBX(context.Background(), store, reservations, intent)
+	logicalMDBXAssert(t, out.CanonicalTruth == "OLD" && out.Err != nil, "typed-nil view: %+v", out)
+	logicalMDBXAssert(t, out.Result == selectedSideInvariant, "typed-nil view class: %q", out.Result)
+	var engine *mdbx.EngineError
+	logicalMDBXAssert(t, !errors.As(out.Err, &engine), "typed-nil view refuses before the engine: %v", out.Err)
+	logicalMDBXAssert(t, out.Session == nil, "typed-nil view mints no session")
+	_, present := imageEntryReadEnvelope(t, store)
+	logicalMDBXAssert(t, !present, "typed-nil view wrote nothing")
 	logicalMDBXAssert(t, store.View(func(*mdbx.Reader) error { return nil }) == nil, "store remains open")
 }
 
@@ -681,6 +722,27 @@ func TestImageEntryProtectNilReleaseRefusesInvariant(t *testing.T) {
 	logicalMDBXAssert(t, out.Session == nil, "nil release mints no session")
 	_, present := imageEntryReadEnvelope(t, store)
 	logicalMDBXAssert(t, !present, "nil release wrote nothing")
+	logicalMDBXAssert(t, store.View(func(*mdbx.Reader) error { return nil }) == nil, "store remains open")
+}
+
+// TestImageEntryNilReleasePrecedesCancellationPoll pins the guard-acquisition refusal order: a
+// nil ProtectV1 release refuses with TERMINAL_LOCAL_INVARIANT(evidence) ahead of the post-guard
+// cancellation poll, on a first-install input whose ProtectV1 cancels the context
+// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func TestImageEntryNilReleasePrecedesCancellationPoll(t *testing.T) {
+	store, reservations := imageEntryNewStore(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	view := &imageEntryNilReleaseCancellingView{cancel: cancel}
+	out := NewImageEntryOwnerV1(view, imageEntryLimits()).EnterImageTargetMDBX(ctx, store, reservations, imageEntryIntent(mdbx.StorageProfileArchiveV1))
+	logicalMDBXAssert(t, out.Result == selectedSideInvariant, "nil release before poll class: %q", out.Result)
+	logicalMDBXAssert(t, out.Result != imageEntryCancelled, "nil release outranks LOCAL_CANCELLED: %q", out.Result)
+	logicalMDBXAssert(t, out.CanonicalTruth == "OLD", "nil release before poll refuses OLD: %+v", out)
+	logicalMDBXAssert(t, out.Err != nil, "nil release before poll keeps its error: %+v", out)
+	logicalMDBXAssert(t, out.Session == nil, "nil release before poll mints no session")
+	logicalMDBXAssert(t, view.protects == 1, "nil release refuses inside the guard acquisition: %d", view.protects)
+	_, present := imageEntryReadEnvelope(t, store)
+	logicalMDBXAssert(t, !present, "nil release before poll wrote nothing")
 	logicalMDBXAssert(t, store.View(func(*mdbx.Reader) error { return nil }) == nil, "store remains open")
 }
 
