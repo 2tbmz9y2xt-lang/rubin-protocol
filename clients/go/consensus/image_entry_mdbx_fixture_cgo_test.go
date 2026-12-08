@@ -46,6 +46,9 @@ func TestImageEntryFixtureFirstInstallRejection(t *testing.T) {
 	imageEntryStoreOpen(t, store)
 }
 
+// TestImageEntryFixtureRetryRejection enters a structurally invalid outer intent (Version 0)
+// over a valid retained carrier: the intent conflicts with the carrier, so the conflict zone
+// latches canonical integrity before the guard (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func TestImageEntryFixtureRetryRejection(t *testing.T) {
 	store, owner := imageEntryNewStore(t)
 	intent := imageEntryIntent(mdbx.StorageProfileArchiveV1)
@@ -56,7 +59,7 @@ func TestImageEntryFixtureRetryRejection(t *testing.T) {
 	view := &imageEntryTestView{current: true}
 	out := NewImageEntryOwnerV1(view, imageEntryLimits()).EnterImageTargetMDBX(context.Background(), store, owner, bad)
 	logicalMDBXAssert(t, out.CanonicalTruth == "OLD" && out.Err != nil, "retry rejection: %+v", out)
-	logicalMDBXAssert(t, out.Result == selectedSideInvariant, "retry rejection class: %q", out.Result)
+	logicalMDBXAssert(t, out.Result == selectedSideIntegrity, "retry rejection class: %q", out.Result)
 	logicalMDBXAssert(t, out.Session == nil, "retry rejection mints no session")
 	logicalMDBXAssert(t, view.protects == 0, "retry rejection refuses before the guard: %d", view.protects)
 	after, _ := imageEntryReadEnvelope(t, store)
@@ -135,7 +138,7 @@ func TestImageEntryOuterIntentConflictsWithCarrierRefuses(t *testing.T) {
 	logicalMDBXAssert(t, out.Result == selectedSideIntegrity, "conflicting intent class: %q", out.Result)
 	logicalMDBXAssert(t, out.Err != nil, "conflicting intent keeps its error: %+v", out)
 	logicalMDBXAssert(t, out.Session == nil, "conflicting intent mints no session")
-	logicalMDBXAssert(t, view.protects == 1 && view.releases == 1, "conflicting intent acquired and released its header guard: %d/%d", view.protects, view.releases)
+	logicalMDBXAssert(t, view.protects == 0 && view.releases == 0, "conflicting intent refuses before the guard: %d/%d", view.protects, view.releases)
 	after, _ := imageEntryReadEnvelope(t, store)
 	logicalMDBXAssert(t, reflect.DeepEqual(before, after), "conflicting intent wrote nothing")
 	imageEntryStoreOpen(t, store)

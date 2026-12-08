@@ -327,6 +327,9 @@ func (c *imageEntryCall) executeRetry(envelope mdbx.TreeAuthorityV1) (mdbx.TreeI
 	if err != nil {
 		return mdbx.TreeImagePublicationV1{}, err
 	}
+	if conflict {
+		return mdbx.TreeImagePublicationV1{}, &selectedSideFailure{result: selectedSideIntegrity, cause: errors.New("outer intent conflicts with retained carrier")}
+	}
 	if err := c.checkEntryDomain(); err != nil {
 		return mdbx.TreeImagePublicationV1{}, err
 	}
@@ -335,9 +338,6 @@ func (c *imageEntryCall) executeRetry(envelope mdbx.TreeAuthorityV1) (mdbx.TreeI
 	}
 	if envelope.Authority.NextGenerationID > math.MaxUint64-2 {
 		return mdbx.TreeImagePublicationV1{}, &selectedSideFailure{result: selectedSideInvariant, cause: errors.New("generation sequence exhaustion")}
-	}
-	if conflict {
-		return mdbx.TreeImagePublicationV1{}, &selectedSideFailure{result: selectedSideIntegrity, cause: errors.New("outer intent conflicts with retained carrier")}
 	}
 	g := envelope.Authority.NextGenerationID
 	cp := c.buildCheckpoint(ImageDestinationV1{
@@ -371,8 +371,8 @@ func (c *imageEntryCall) acquireGuard() error {
 }
 
 // resolveRetryCarrier decodes the retained carrier and reports whether it conflicts with the
-// outer intent; a positively corrupt carrier or a persisted replacement carrier latches
-// canonical integrity before the guard (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+// outer intent; a positively corrupt carrier, a persisted replacement carrier or the reported
+// conflict latch canonical integrity before the guard (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func (c *imageEntryCall) resolveRetryCarrier(envelope mdbx.TreeAuthorityV1) (bool, error) {
 	carrier, err := DecodeImageSourceIntentV1(envelope.SourceIntent.Payload)
 	if err != nil {
