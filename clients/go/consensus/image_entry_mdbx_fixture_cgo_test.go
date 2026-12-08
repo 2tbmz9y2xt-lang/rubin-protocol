@@ -47,8 +47,8 @@ func TestImageEntryFixtureFirstInstallRejection(t *testing.T) {
 }
 
 // TestImageEntryFixtureRetryRejection enters a structurally invalid outer intent (Version 0)
-// over a valid retained carrier: intent validation precedes the carrier conflict, so the refusal
-// carries the structural intent class before the guard
+// over a valid retained carrier: the carrier conflict precedes intent validation, so the refusal
+// carries canonical integrity before the guard
 // (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func TestImageEntryFixtureRetryRejection(t *testing.T) {
 	store, owner := imageEntryNewStore(t)
@@ -60,7 +60,7 @@ func TestImageEntryFixtureRetryRejection(t *testing.T) {
 	view := &imageEntryTestView{current: true}
 	out := NewImageEntryOwnerV1(view, imageEntryLimits()).EnterImageTargetMDBX(context.Background(), store, owner, bad)
 	logicalMDBXAssert(t, out.CanonicalTruth == "OLD" && out.Err != nil, "retry rejection: %+v", out)
-	logicalMDBXAssert(t, out.Result == selectedSideInvariant, "retry rejection class: %q", out.Result)
+	logicalMDBXAssert(t, out.Result == selectedSideIntegrity, "retry rejection class: %q", out.Result)
 	logicalMDBXAssert(t, out.Session == nil, "retry rejection mints no session")
 	logicalMDBXAssert(t, view.protects == 0, "retry rejection refuses before the guard: %d", view.protects)
 	after, _ := imageEntryReadEnvelope(t, store)

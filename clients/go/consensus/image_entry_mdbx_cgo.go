@@ -283,7 +283,10 @@ func (c *imageEntryCall) presentAuthority(envelope mdbx.TreeAuthorityV1) (mdbx.T
 		return mdbx.TreeImagePublicationV1{}, errImageEntryResume
 	}
 	if !c.isRetryCase(envelope) {
-		return mdbx.TreeImagePublicationV1{}, &selectedSideFailure{result: selectedSideInvariant, cause: errors.New("illegal phase or precondition mismatch")}
+		// A persisted domain that is neither a lawful restart nor a retry is not an eligible
+		// entry domain: the dispatch table refuses it with recovery_artifact as a pure planner
+		// refusal, before any allocation or guard (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+		return mdbx.TreeImagePublicationV1{}, &selectedSideFailure{result: replayEntryRecovery, cause: errors.New("illegal phase or precondition mismatch")}
 	}
 	return c.executeRetry(envelope)
 }
@@ -329,16 +332,20 @@ func (c *imageEntryCall) verifyRestartCarrier(envelope mdbx.TreeAuthorityV1, cp 
 	return nil
 }
 
+// executeRetry runs the Tag 1 retry refusal pipeline in strict order: carrier integrity,
+// then the outer-intent equality conflict, then the entry domain (tip-height base plus intent
+// validation), then guard acquisition, then generation-sequence exhaustion; the first refusal
+// in that order wins (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func (c *imageEntryCall) executeRetry(envelope mdbx.TreeAuthorityV1) (mdbx.TreeImagePublicationV1, error) {
 	carrier, err := c.resolveRetryCarrierIntegrity(envelope)
 	if err != nil {
 		return mdbx.TreeImagePublicationV1{}, err
 	}
-	if err := c.checkEntryDomain(); err != nil {
-		return mdbx.TreeImagePublicationV1{}, err
-	}
 	if carrier != c.intent {
 		return mdbx.TreeImagePublicationV1{}, &selectedSideFailure{result: selectedSideIntegrity, cause: errors.New("outer intent conflicts with retained carrier")}
+	}
+	if err := c.checkEntryDomain(); err != nil {
+		return mdbx.TreeImagePublicationV1{}, err
 	}
 	if err := c.acquireGuard(); err != nil {
 		return mdbx.TreeImagePublicationV1{}, err

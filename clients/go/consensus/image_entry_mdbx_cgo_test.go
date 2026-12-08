@@ -490,7 +490,7 @@ func TestImageEntryRestartReusesIDsAndWritesNothing(t *testing.T) {
 	logicalMDBXAssert(t, store.View(func(*mdbx.Reader) error { return nil }) == nil, "store remains open after restart resume")
 }
 
-// TestImageEntryLawfulRestartResumesWhileIllegalPhaseLatches pins the restart observable split: a lawful restart of a matching IMAGE PARTIAL store resumes with no latched class, while an illegal phase refuses TERMINAL_LOCAL_INVARIANT(evidence) (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+// TestImageEntryLawfulRestartResumesWhileIllegalPhaseLatches pins the restart observable split: a lawful restart of a matching IMAGE PARTIAL store resumes with no latched class, while an illegal phase refuses LOCAL_RESOURCE_UNAVAILABLE(recovery_artifact) (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func TestImageEntryLawfulRestartResumesWhileIllegalPhaseLatches(t *testing.T) {
 	intent := imageEntryIntent(mdbx.StorageProfileArchiveV1)
 
@@ -508,7 +508,7 @@ func TestImageEntryLawfulRestartResumesWhileIllegalPhaseLatches(t *testing.T) {
 	illegal := NewImageEntryOwnerV1(&imageEntryTestView{current: true}, imageEntryLimits()).EnterImageTargetMDBX(context.Background(), noneStore, noneOwner, intent)
 
 	logicalMDBXAssert(t, restart.Result == "" && restart.Err == nil, "lawful restart resumes: %q %v", restart.Result, restart.Err)
-	logicalMDBXAssert(t, illegal.Result == selectedSideInvariant && illegal.Err != nil, "illegal phase latches the invariant class: %q %v", illegal.Result, illegal.Err)
+	logicalMDBXAssert(t, illegal.Result == replayEntryRecovery && illegal.Err != nil, "illegal phase latches the recovery_artifact class: %q %v", illegal.Result, illegal.Err)
 	logicalMDBXAssert(t, restart.Result != illegal.Result, "the two observables differ: %q vs %q", restart.Result, illegal.Result)
 }
 
@@ -776,12 +776,12 @@ func TestImageEntryIllegalPhaseRefusals(t *testing.T) {
 			before, present := imageEntryReadEnvelope(t, store)
 			logicalMDBXAssert(t, present, "preimage seeded")
 			out := NewImageEntryOwnerV1(&imageEntryTestView{current: true}, imageEntryLimits()).EnterImageTargetMDBX(context.Background(), store, owner, intent)
-			imageEntryAssertRefusalOld(t, out, selectedSideInvariant, nil, 0, 0, store, before, true, "illegal phase "+c.name)
+			imageEntryAssertRefusalOld(t, out, replayEntryRecovery, nil, 0, 0, store, before, true, "illegal phase "+c.name)
 		})
 	}
 }
 
-// TestImageEntryPruneGCWithCarrierRefusesBeforeGuard refuses a mid-drain PRUNE_GC store that carries a retained carrier: the retry route admits the NONE phase only, so the entry refuses with the invariant class before the guard (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+// TestImageEntryPruneGCWithCarrierRefusesBeforeGuard refuses a mid-drain PRUNE_GC store that carries a retained carrier: the retry route admits the NONE phase only, so the entry refuses with recovery_artifact before the guard (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func TestImageEntryPruneGCWithCarrierRefusesBeforeGuard(t *testing.T) {
 	store, owner := imageEntryNewStore(t)
 	intent := imageEntryIntent(mdbx.StorageProfileArchiveV1)
@@ -800,9 +800,9 @@ func TestImageEntryPruneGCWithCarrierRefusesBeforeGuard(t *testing.T) {
 	before, _ := imageEntryReadEnvelope(t, store)
 	view := &imageEntryTestView{current: true}
 	out := NewImageEntryOwnerV1(view, imageEntryLimits()).EnterImageTargetMDBX(context.Background(), store, owner, intent)
-	imageEntryAssertRefusalOld(t, out, selectedSideInvariant, view, 0, 0, store, before, true, "prune-gc carrier")
+	imageEntryAssertRefusalOld(t, out, replayEntryRecovery, view, 0, 0, store, before, true, "prune-gc carrier")
 	var failure *selectedSideFailure
-	logicalMDBXAssert(t, errors.As(out.Err, &failure) && failure != nil && failure.result == selectedSideInvariant, "prune-gc carrier planner refusal: %v", out.Err)
+	logicalMDBXAssert(t, errors.As(out.Err, &failure) && failure != nil && failure.result == replayEntryRecovery, "prune-gc carrier planner refusal: %v", out.Err)
 }
 
 // imageEntryRestartEnvelope builds a structurally valid REPLAY/IMAGE/PARTIAL envelope whose
@@ -1208,8 +1208,8 @@ func TestImageEntryRetryPersistedReplacementCarrierRefusesIntegrity(t *testing.T
 	logicalMDBXAssert(t, !errors.As(out.Err, &engine), "replacement carrier retry refuses in the planner before the engine: %v", out.Err)
 }
 
-// TestImageEntryRetryBelowBaseHeightRefusesRecoveryArtifact refuses a post-drain retry whose outer intent declares a tip height below the IMAGE base domain while the retained carrier is healthy: the base-height domain precedes the carrier conflict, so the retry refuses with recovery_artifact before the guard with zero writes and the Store open (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
-func TestImageEntryRetryBelowBaseHeightRefusesRecoveryArtifact(t *testing.T) {
+// TestImageEntryRetryBelowBaseHeightRefusesIntegrity refuses a post-drain retry whose outer intent differs from the retained carrier and declares a tip height below the IMAGE base domain: the carrier equality conflict precedes the base-height domain, so the retry refuses canonical integrity before the guard with zero writes and the Store open (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func TestImageEntryRetryBelowBaseHeightRefusesIntegrity(t *testing.T) {
 	store, owner := imageEntryNewStore(t)
 	intent := imageEntryIntent(mdbx.StorageProfileArchiveV1)
 	imageEntrySeedAuthority(t, store, owner, imageEntryRetryEnvelope(intent, 3))
@@ -1218,11 +1218,11 @@ func TestImageEntryRetryBelowBaseHeightRefusesRecoveryArtifact(t *testing.T) {
 	low.Target.TipHeight = ImageMinBaseTipHeightV1 - 1
 	view := &imageEntryTestView{current: true}
 	out := NewImageEntryOwnerV1(view, imageEntryLimits()).EnterImageTargetMDBX(context.Background(), store, owner, low)
-	imageEntryAssertRefusalOld(t, out, replayEntryRecovery, view, 0, 0, store, before, true, "below-base retry")
+	imageEntryAssertRefusalOld(t, out, selectedSideIntegrity, view, 0, 0, store, before, true, "below-base conflicting retry")
 }
 
-// TestImageEntryRetryAboveBaseHeightRefusesRecoveryArtifact mirrors the lower bound: a post-drain retry whose outer intent declares a tip height above the IMAGE base domain refuses with recovery_artifact before the guard with zero writes and the Store open (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
-func TestImageEntryRetryAboveBaseHeightRefusesRecoveryArtifact(t *testing.T) {
+// TestImageEntryRetryAboveBaseHeightRefusesIntegrity mirrors the lower bound: a post-drain retry whose outer intent differs from the retained carrier and declares a tip height above the IMAGE base domain refuses canonical integrity — the carrier equality conflict precedes the base-height domain — before the guard with zero writes and the Store open (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func TestImageEntryRetryAboveBaseHeightRefusesIntegrity(t *testing.T) {
 	store, owner := imageEntryNewStore(t)
 	intent := imageEntryIntent(mdbx.StorageProfileArchiveV1)
 	imageEntrySeedAuthority(t, store, owner, imageEntryRetryEnvelope(intent, 3))
@@ -1231,7 +1231,7 @@ func TestImageEntryRetryAboveBaseHeightRefusesRecoveryArtifact(t *testing.T) {
 	high.Target.TipHeight = math.MaxUint32 + 1
 	view := &imageEntryTestView{current: true}
 	out := NewImageEntryOwnerV1(view, imageEntryLimits()).EnterImageTargetMDBX(context.Background(), store, owner, high)
-	imageEntryAssertRefusalOld(t, out, replayEntryRecovery, view, 0, 0, store, before, true, "above-base retry")
+	imageEntryAssertRefusalOld(t, out, selectedSideIntegrity, view, 0, 0, store, before, true, "above-base conflicting retry")
 }
 
 // TestImageEntryHighTipHeightRefusesRecoveryArtifact refuses a tip height above the IMAGE base domain with recovery_artifact before the guard: the base-domain check covers both ends, so the high end keeps recovery_artifact instead of the structural intent validation class (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
