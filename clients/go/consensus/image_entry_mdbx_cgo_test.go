@@ -361,15 +361,87 @@ func TestImageEntryRestartReusesIDsAndWritesNothing(t *testing.T) {
 	envBefore, present := imageEntryReadEnvelope(t, store)
 	logicalMDBXAssert(t, present, "envelope present before restart")
 
-	second := NewImageEntryOwnerV1(&imageEntryTestView{current: true}, imageEntryLimits()).EnterImageTargetMDBX(context.Background(), store, owner, intent)
-	logicalMDBXAssert(t, second.CanonicalTruth == "OLD", "restart over matching IMAGE PARTIAL reuses IDs: %+v", second)
-	logicalMDBXAssert(t, second.Result == selectedSideInvariant, "restart reuse class: %q", second.Result)
+	view := &imageEntryTestView{current: true}
+	second := NewImageEntryOwnerV1(view, imageEntryLimits()).EnterImageTargetMDBX(context.Background(), store, owner, intent)
+	logicalMDBXAssert(t, second.CanonicalTruth == "OLD", "restart over matching IMAGE PARTIAL resumes: %+v", second)
+	logicalMDBXAssert(t, second.Result == "" && second.Err == nil, "restart resumes without a latched class: %q %v", second.Result, second.Err)
 	logicalMDBXAssert(t, second.Session == nil, "restart mints no session: %+v", second)
+	logicalMDBXAssert(t, view.protects == 0 && view.releases == 0, "restart resumes before the guard: %d/%d", view.protects, view.releases)
 
 	envAfter, present := imageEntryReadEnvelope(t, store)
 	logicalMDBXAssert(t, present && reflect.DeepEqual(envBefore, envAfter), "restart performed zero writes")
-	// The Store stays OPEN: a fresh read still succeeds after the restart refusal.
-	logicalMDBXAssert(t, store.View(func(*mdbx.Reader) error { return nil }) == nil, "store remains open after restart refusal")
+	// The Store stays OPEN: a fresh read still succeeds after the restart resume.
+	logicalMDBXAssert(t, store.View(func(*mdbx.Reader) error { return nil }) == nil, "store remains open after restart resume")
+}
+
+// TestImageEntryLawfulRestartResumesWhileIllegalPhaseLatches pins the restart observable split:
+// a lawful restart of a matching IMAGE PARTIAL store resumes with no latched class, while an
+// illegal phase refuses TERMINAL_LOCAL_INVARIANT(evidence); the two observables differ
+// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func TestImageEntryLawfulRestartResumesWhileIllegalPhaseLatches(t *testing.T) {
+	intent := imageEntryIntent(mdbx.StorageProfileArchiveV1)
+
+	store, owner := imageEntryNewStore(t)
+	first := NewImageEntryOwnerV1(&imageEntryTestView{current: true}, imageEntryLimits()).EnterImageTargetMDBX(context.Background(), store, owner, intent)
+	logicalMDBXAssert(t, first.CanonicalTruth == "NEW", "seed first install: %+v", first)
+	restart := NewImageEntryOwnerV1(&imageEntryTestView{current: true}, imageEntryLimits()).EnterImageTargetMDBX(context.Background(), store, owner, intent)
+
+	pending := intent.Profile
+	noneStore, noneOwner := imageEntryNewStore(t)
+	imageEntrySeedAuthority(t, noneStore, noneOwner, mdbx.TreeAuthorityV1{
+		Authority:       mdbx.StorageAuthorityV1{Version: 1, ActiveProfile: pending, ActiveGenerationID: 1, NextGenerationID: 5, Phase: mdbx.StoragePhaseNoneV1, Lifecycle: mdbx.StorageLifecycleStableV1},
+		LagGenerationID: 2,
+	})
+	illegal := NewImageEntryOwnerV1(&imageEntryTestView{current: true}, imageEntryLimits()).EnterImageTargetMDBX(context.Background(), noneStore, noneOwner, intent)
+
+	logicalMDBXAssert(t, restart.Result == "" && restart.Err == nil, "lawful restart resumes: %q %v", restart.Result, restart.Err)
+	logicalMDBXAssert(t, illegal.Result == selectedSideInvariant && illegal.Err != nil, "illegal phase latches the invariant class: %q %v", illegal.Result, illegal.Err)
+	logicalMDBXAssert(t, restart.Result != illegal.Result, "the two observables differ: %q vs %q", restart.Result, illegal.Result)
+}
+
+// TestImageEntryRetryForeignDatabaseIDRefusesIntegrity refuses a post-drain retry whose outer
+// intent and retained carrier name a foreign database against the store's retained identity row:
+// canonical integrity before the guard, zero writes, Store open (RUBIN_MEMPOOL_POLICY.md Section
+// 6.4.1.8). The first-install route refuses the same foreign ID through the native binding law.
+func TestImageEntryRetryForeignDatabaseIDRefusesIntegrity(t *testing.T) {
+	store, owner := imageEntryNewStore(t)
+	intent := imageEntryIntent(mdbx.StorageProfileArchiveV1)
+	intent.DatabaseID = testHashByte(0x99)
+	imageEntrySeedAuthority(t, store, owner, imageEntryRetryEnvelope(intent, 3))
+	before, _ := imageEntryReadEnvelope(t, store)
+	view := &imageEntryTestView{current: true}
+	out := NewImageEntryOwnerV1(view, imageEntryLimits()).EnterImageTargetMDBX(context.Background(), store, owner, intent)
+	logicalMDBXAssert(t, out.CanonicalTruth == "OLD", "foreign database retry refuses OLD: %+v", out)
+	logicalMDBXAssert(t, out.Result == selectedSideIntegrity, "foreign database retry class: %q", out.Result)
+	logicalMDBXAssert(t, out.Err != nil, "foreign database retry keeps its error")
+	logicalMDBXAssert(t, out.Session == nil, "foreign database retry mints no session")
+	logicalMDBXAssert(t, view.protects == 0 && view.releases == 0, "foreign database retry refuses before the guard: %d/%d", view.protects, view.releases)
+	after, _ := imageEntryReadEnvelope(t, store)
+	logicalMDBXAssert(t, reflect.DeepEqual(before, after), "foreign database retry wrote nothing")
+	logicalMDBXAssert(t, store.View(func(*mdbx.Reader) error { return nil }) == nil, "store remains open after foreign database retry")
+}
+
+// TestImageEntryRestartForeignDatabaseIDRefusesIntegrity refuses a restart whose outer intent and
+// retained carrier name a foreign database against the store's retained identity row: canonical
+// integrity before the guard, zero writes, Store open (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func TestImageEntryRestartForeignDatabaseIDRefusesIntegrity(t *testing.T) {
+	store, owner := imageEntryNewStore(t)
+	intent := imageEntryIntent(mdbx.StorageProfileArchiveV1)
+	intent.DatabaseID = testHashByte(0x99)
+	carrier, err := intent.Encode()
+	logicalMDBXMust2(carrier, err)
+	imageEntrySeedAuthority(t, store, owner, imageEntryRestartEnvelope(t, intent, &mdbx.TreeSourceIntentV1{Kind: mdbx.TreeSourceIntentImageV1, Payload: carrier}))
+	before, _ := imageEntryReadEnvelope(t, store)
+	view := &imageEntryTestView{current: true}
+	out := NewImageEntryOwnerV1(view, imageEntryLimits()).EnterImageTargetMDBX(context.Background(), store, owner, intent)
+	logicalMDBXAssert(t, out.CanonicalTruth == "OLD", "foreign database restart refuses OLD: %+v", out)
+	logicalMDBXAssert(t, out.Result == selectedSideIntegrity, "foreign database restart class: %q", out.Result)
+	logicalMDBXAssert(t, out.Err != nil, "foreign database restart keeps its error")
+	logicalMDBXAssert(t, out.Session == nil, "foreign database restart mints no session")
+	logicalMDBXAssert(t, view.protects == 0 && view.releases == 0, "foreign database restart refuses before the guard: %d/%d", view.protects, view.releases)
+	after, _ := imageEntryReadEnvelope(t, store)
+	logicalMDBXAssert(t, reflect.DeepEqual(before, after), "foreign database restart wrote nothing")
+	logicalMDBXAssert(t, store.View(func(*mdbx.Reader) error { return nil }) == nil, "store remains open after foreign database restart")
 }
 
 // TestImageEntryRestartConflictingIntentRefusesIntegrity restarts over a matching
@@ -438,11 +510,11 @@ func TestImageEntryReplacementFirstInstallRecordsModeWithoutCarrier(t *testing.T
 	cp, err := DecodeImageCheckpointV1(envelope.Progress.Payload)
 	logicalMDBXAssert(t, err == nil && cp.OriginalSourceIntent.Replacement && cp.OriginalSourceIntent.ReplacementMode == ImageReplacementEconomyV1, "replacement mode recorded in checkpoint: %v %+v", err, cp.OriginalSourceIntent)
 
-	// Restart over the replacement REPLAY/IMAGE/PARTIAL store reuses IDs and writes nothing.
+	// Restart over the replacement REPLAY/IMAGE/PARTIAL store resumes and writes nothing.
 	envBefore, _ := imageEntryReadEnvelope(t, store)
 	second := NewImageEntryOwnerV1(&imageEntryTestView{current: true}, limits).EnterImageTargetMDBX(context.Background(), store, owner, intent)
-	logicalMDBXAssert(t, second.CanonicalTruth == "OLD" && second.Session == nil, "replacement restart reuses IDs: %+v", second)
-	logicalMDBXAssert(t, second.Result == selectedSideInvariant, "replacement restart class: %q", second.Result)
+	logicalMDBXAssert(t, second.CanonicalTruth == "OLD" && second.Session == nil, "replacement restart resumes: %+v", second)
+	logicalMDBXAssert(t, second.Result == "" && second.Err == nil, "replacement restart class: %q %v", second.Result, second.Err)
 	envAfter, _ := imageEntryReadEnvelope(t, store)
 	logicalMDBXAssert(t, reflect.DeepEqual(envBefore, envAfter), "replacement restart wrote nothing")
 }
@@ -574,6 +646,23 @@ func TestImageEntryZeroValueReservationOwnerRefuses(t *testing.T) {
 	logicalMDBXAssert(t, store.View(func(*mdbx.Reader) error { return nil }) == nil, "store remains open")
 }
 
+// TestImageEntryNilReservationsRefusesBeforeCeilingCheck refuses nil reservation owners with the
+// invariant class ahead of the local ceiling check: the argument check outranks the
+// storage_capacity class (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func TestImageEntryNilReservationsRefusesBeforeCeilingCheck(t *testing.T) {
+	store, _ := imageEntryNewStore(t)
+	view := &imageEntryTestView{current: true}
+	out := NewImageEntryOwnerV1(view, &ImageEntryLimitsV1{}).EnterImageTargetMDBX(context.Background(), store, nil, imageEntryIntent(mdbx.StorageProfileArchiveV1))
+	logicalMDBXAssert(t, out.CanonicalTruth == "OLD", "nil reservations refuses OLD: %+v", out)
+	logicalMDBXAssert(t, out.Result == selectedSideInvariant, "nil reservations class: %q", out.Result)
+	logicalMDBXAssert(t, out.Err != nil, "nil reservations keeps its error")
+	logicalMDBXAssert(t, out.Session == nil, "nil reservations mints no session")
+	logicalMDBXAssert(t, view.protects == 0, "nil reservations refuses before the guard: %d", view.protects)
+	_, present := imageEntryReadEnvelope(t, store)
+	logicalMDBXAssert(t, !present, "nil reservations wrote nothing")
+	logicalMDBXAssert(t, store.View(func(*mdbx.Reader) error { return nil }) == nil, "store remains open")
+}
+
 func TestImageEntryInsufficientReservationRefusesWithoutWrite(t *testing.T) {
 	store, _ := imageEntryNewStore(t)
 	tiny, err := mdbx.NewOperationReservationOwner(1000)
@@ -649,6 +738,37 @@ func TestImageEntryIllegalPhaseRefusals(t *testing.T) {
 	}
 }
 
+// TestImageEntryPruneGCWithCarrierRefusesBeforeGuard refuses a mid-drain PRUNE_GC store that
+// carries a retained carrier: the retry route admits the NONE phase only, so the entry refuses
+// with the invariant class before the guard (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func TestImageEntryPruneGCWithCarrierRefusesBeforeGuard(t *testing.T) {
+	store, owner := imageEntryNewStore(t)
+	intent := imageEntryIntent(mdbx.StorageProfileArchiveV1)
+	carrier, err := intent.Encode()
+	logicalMDBXMust2(carrier, err)
+	pending := intent.Profile
+	imageEntrySeedAuthority(t, store, owner, mdbx.TreeAuthorityV1{
+		Authority: mdbx.StorageAuthorityV1{
+			Version: 1, ActiveProfile: pending, PendingTargetProfile: &pending, ActiveGenerationID: 1, NextGenerationID: 5,
+			Phase: mdbx.StoragePhasePruneGCV1, Lifecycle: mdbx.StorageLifecycleRecoveryRequiredV1,
+			Cleanup: &mdbx.CleanupV1{Spans: []mdbx.CleanupSpanV1{{Kind: mdbx.CleanupSpanGenerationV1, GenerationID: 4}}},
+		},
+		LagGenerationID: 2,
+		SourceIntent:    &mdbx.TreeSourceIntentV1{Kind: mdbx.TreeSourceIntentImageV1, Payload: carrier},
+	})
+	before, _ := imageEntryReadEnvelope(t, store)
+	view := &imageEntryTestView{current: true}
+	out := NewImageEntryOwnerV1(view, imageEntryLimits()).EnterImageTargetMDBX(context.Background(), store, owner, intent)
+	logicalMDBXAssert(t, out.CanonicalTruth == "OLD", "prune-gc carrier refuses OLD: %+v", out)
+	logicalMDBXAssert(t, out.Result == selectedSideInvariant, "prune-gc carrier class: %q", out.Result)
+	var failure *selectedSideFailure
+	logicalMDBXAssert(t, errors.As(out.Err, &failure) && failure != nil && failure.result == selectedSideInvariant, "prune-gc carrier planner refusal: %v", out.Err)
+	logicalMDBXAssert(t, view.protects == 0 && view.releases == 0, "prune-gc carrier refuses before the guard: %d/%d", view.protects, view.releases)
+	after, _ := imageEntryReadEnvelope(t, store)
+	logicalMDBXAssert(t, reflect.DeepEqual(before, after), "prune-gc carrier wrote nothing")
+	logicalMDBXAssert(t, store.View(func(*mdbx.Reader) error { return nil }) == nil, "store remains open after prune-gc carrier refusal")
+}
+
 // imageEntryRestartEnvelope builds a structurally valid REPLAY/IMAGE/PARTIAL envelope whose
 // checkpoint payload is the valid PARTIAL checkpoint of intent, with the given carrier.
 func imageEntryRestartEnvelope(t *testing.T, intent ImageSourceIntentV1, carrier *mdbx.TreeSourceIntentV1) mdbx.TreeAuthorityV1 {
@@ -715,6 +835,97 @@ func TestImageEntryRestartCarrierVerificationRefusesIntegrity(t *testing.T) {
 			logicalMDBXAssert(t, store.View(func(*mdbx.Reader) error { return nil }) == nil, "store remains open")
 		})
 	}
+}
+
+// TestImageEntryRestartCheckpointRoleMismatchRefusesIntegrity refuses a restart whose persisted
+// checkpoint destination roles disagree with the envelope roles: the checkpoint-match guard
+// latches canonical integrity before the resume (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func TestImageEntryRestartCheckpointRoleMismatchRefusesIntegrity(t *testing.T) {
+	store, owner := imageEntryNewStore(t)
+	intent := imageEntryIntent(mdbx.StorageProfileArchiveV1)
+	carrier, err := intent.Encode()
+	logicalMDBXMust2(carrier, err)
+	q := uint64(0)
+	cp := testValidCheckpoint(intent, mdbx.TreeProgressPartialV1, false, &q)
+	cp.Destination.TargetLagID = 5
+	payload, err := cp.Encode()
+	logicalMDBXMust2(payload, err)
+	imageEntrySeedAuthority(t, store, owner, mdbx.TreeAuthorityV1{
+		Authority: mdbx.StorageAuthorityV1{
+			Version: 1, ActiveProfile: intent.Profile, ActiveGenerationID: 1, NextGenerationID: 5,
+			Phase: mdbx.StoragePhaseReplayV1, Lifecycle: mdbx.StorageLifecycleRecoveryRequiredV1,
+			Replay: &mdbx.ReplayV1{TargetProfile: intent.Profile, TargetGenerationID: 3, Target: intent.Target},
+		},
+		LagGenerationID: 2, TargetLagGenerationID: 4, SourceKind: mdbx.TreeSourceImageV1,
+		Progress:     mdbx.TreeProgressV1{Kind: mdbx.TreeProgressPartialV1, Payload: payload},
+		SourceIntent: &mdbx.TreeSourceIntentV1{Kind: mdbx.TreeSourceIntentImageV1, Payload: carrier},
+	})
+	before, _ := imageEntryReadEnvelope(t, store)
+	view := &imageEntryTestView{current: true}
+	out := NewImageEntryOwnerV1(view, imageEntryLimits()).EnterImageTargetMDBX(context.Background(), store, owner, intent)
+	logicalMDBXAssert(t, out.CanonicalTruth == "OLD", "role-mismatch restart refuses OLD: %+v", out)
+	logicalMDBXAssert(t, out.Result == selectedSideIntegrity, "role-mismatch restart class: %q (Err=%v)", out.Result, out.Err)
+	logicalMDBXAssert(t, view.protects == 0, "role-mismatch restart refuses before the guard: %d", view.protects)
+	after, _ := imageEntryReadEnvelope(t, store)
+	logicalMDBXAssert(t, reflect.DeepEqual(before, after), "role-mismatch restart wrote nothing")
+	logicalMDBXAssert(t, store.View(func(*mdbx.Reader) error { return nil }) == nil, "store remains open after role-mismatch restart")
+}
+
+// TestImageEntryRestartOwnerCheckUsesPersistedModeRefusesIntegrity refuses a restart whose outer
+// intent replacement mode disagrees with the persisted checkpoint mode while the declaration
+// matches the persisted mode: the persisted checkpoint intent conflict latches canonical
+// integrity, not the declaration route (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func TestImageEntryRestartOwnerCheckUsesPersistedModeRefusesIntegrity(t *testing.T) {
+	store, owner := imageEntryNewStore(t)
+	plain := imageEntryIntent(mdbx.StorageProfileArchiveV1)
+	carrier, err := plain.Encode()
+	logicalMDBXMust2(carrier, err)
+	imageEntrySeedAuthority(t, store, owner, imageEntryRestartEnvelope(t, plain, &mdbx.TreeSourceIntentV1{Kind: mdbx.TreeSourceIntentImageV1, Payload: carrier}))
+	before, _ := imageEntryReadEnvelope(t, store)
+	differing := plain
+	differing.Replacement = true
+	differing.ReplacementMode = ImageReplacementEconomyV1
+	view := &imageEntryTestView{current: true}
+	out := NewImageEntryOwnerV1(view, imageEntryLimits()).EnterImageTargetMDBX(context.Background(), store, owner, differing)
+	logicalMDBXAssert(t, out.CanonicalTruth == "OLD", "persisted-mode restart refuses OLD: %+v", out)
+	logicalMDBXAssert(t, out.Result == selectedSideIntegrity, "persisted-mode restart class: %q (Err=%v)", out.Result, out.Err)
+	logicalMDBXAssert(t, view.protects == 0, "persisted-mode restart refuses before the guard: %d", view.protects)
+	after, _ := imageEntryReadEnvelope(t, store)
+	logicalMDBXAssert(t, reflect.DeepEqual(before, after), "persisted-mode restart wrote nothing")
+	logicalMDBXAssert(t, store.View(func(*mdbx.Reader) error { return nil }) == nil, "store remains open after persisted-mode restart")
+}
+
+// TestImageEntryRestartOwnerCheckPrecedesCheckpointMatch refuses a restart whose declaration
+// disagrees with the persisted replacement mode while the checkpoint roles also disagree: the
+// declaration route wins with recovery_artifact before the checkpoint-match guard
+// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func TestImageEntryRestartOwnerCheckPrecedesCheckpointMatch(t *testing.T) {
+	store, owner := imageEntryNewStore(t)
+	replacement := testValidImageSourceIntent(mdbx.StorageProfileArchiveV1, true, ImageReplacementEconomyV1)
+	q := uint64(0)
+	cp := testValidCheckpoint(replacement, mdbx.TreeProgressPartialV1, false, &q)
+	cp.Destination.TargetLagID = 5
+	payload, err := cp.Encode()
+	logicalMDBXMust2(payload, err)
+	imageEntrySeedAuthority(t, store, owner, mdbx.TreeAuthorityV1{
+		Authority: mdbx.StorageAuthorityV1{
+			Version: 1, ActiveProfile: replacement.Profile, ActiveGenerationID: 1, NextGenerationID: 5,
+			Phase: mdbx.StoragePhaseReplayV1, Lifecycle: mdbx.StorageLifecycleRecoveryRequiredV1,
+			Replay: &mdbx.ReplayV1{TargetProfile: replacement.Profile, TargetGenerationID: 3, Target: replacement.Target},
+		},
+		LagGenerationID: 2, TargetLagGenerationID: 4, SourceKind: mdbx.TreeSourceImageV1,
+		Progress: mdbx.TreeProgressV1{Kind: mdbx.TreeProgressPartialV1, Payload: payload},
+	})
+	before, _ := imageEntryReadEnvelope(t, store)
+	plain := imageEntryIntent(mdbx.StorageProfileArchiveV1)
+	view := &imageEntryTestView{current: true}
+	out := NewImageEntryOwnerV1(view, imageEntryLimits()).EnterImageTargetMDBX(context.Background(), store, owner, plain)
+	logicalMDBXAssert(t, out.CanonicalTruth == "OLD", "owner-check-first restart refuses OLD: %+v", out)
+	logicalMDBXAssert(t, out.Result == replayEntryRecovery, "owner-check-first restart class: %q (Err=%v)", out.Result, out.Err)
+	logicalMDBXAssert(t, view.protects == 0, "owner-check-first restart refuses before the guard: %d", view.protects)
+	after, _ := imageEntryReadEnvelope(t, store)
+	logicalMDBXAssert(t, reflect.DeepEqual(before, after), "owner-check-first restart wrote nothing")
+	logicalMDBXAssert(t, store.View(func(*mdbx.Reader) error { return nil }) == nil, "store remains open after owner-check-first restart")
 }
 
 // TestImageEntryRetryPendingProfileMismatchRefuses refuses a retry whose retained carrier
@@ -786,6 +997,25 @@ func TestImageEntryCancelledContextRefusesBeforeSideEffects(t *testing.T) {
 	logicalMDBXAssert(t, view.protects == 0, "cancelled context leaves the header guard unacquired: %d", view.protects)
 	_, present := imageEntryReadEnvelope(t, store)
 	logicalMDBXAssert(t, !present, "cancelled context wrote nothing")
+	logicalMDBXAssert(t, store.View(func(*mdbx.Reader) error { return nil }) == nil, "store remains open")
+}
+
+// TestImageEntryCeilingCheckPrecedesCancelledContext refuses a cancelled context entered with an
+// unrepresentable ceiling with storage_capacity: the local ceiling check outranks the
+// cancellation class (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func TestImageEntryCeilingCheckPrecedesCancelledContext(t *testing.T) {
+	store, owner := imageEntryNewStore(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	view := &imageEntryTestView{current: true}
+	out := NewImageEntryOwnerV1(view, &ImageEntryLimitsV1{}).EnterImageTargetMDBX(ctx, store, owner, imageEntryIntent(mdbx.StorageProfileArchiveV1))
+	logicalMDBXAssert(t, out.CanonicalTruth == "OLD", "ceiling-first refuses OLD: %+v", out)
+	logicalMDBXAssert(t, out.Result == selectedSideCapacity, "ceiling-first class: %q", out.Result)
+	logicalMDBXAssert(t, out.Err != nil, "ceiling-first keeps its error")
+	logicalMDBXAssert(t, out.Session == nil, "ceiling-first mints no session")
+	logicalMDBXAssert(t, view.protects == 0, "ceiling-first refuses before the guard: %d", view.protects)
+	_, present := imageEntryReadEnvelope(t, store)
+	logicalMDBXAssert(t, !present, "ceiling-first wrote nothing")
 	logicalMDBXAssert(t, store.View(func(*mdbx.Reader) error { return nil }) == nil, "store remains open")
 }
 
@@ -941,6 +1171,25 @@ func TestImageEntryOuterOwnerDeclarationMismatchRefuses(t *testing.T) {
 	}
 }
 
+// TestImageEntryOuterOwnerCheckPrecedesIntentValidation refuses a first install whose invalid
+// intent also disagrees with the outer-owner declaration: the declaration route wins with
+// recovery_artifact before intent validation (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func TestImageEntryOuterOwnerCheckPrecedesIntentValidation(t *testing.T) {
+	store, owner := imageEntryNewStore(t)
+	intent := imageEntryIntent(mdbx.StorageProfileArchiveV1)
+	intent.Version = 0
+	limits := imageEntryLimits()
+	limits.HasOuterOwner = true
+	view := &imageEntryTestView{current: true}
+	out := NewImageEntryOwnerV1(view, limits).EnterImageTargetMDBX(context.Background(), store, owner, intent)
+	logicalMDBXAssert(t, out.CanonicalTruth == "OLD", "owner-check-first install refuses OLD: %+v", out)
+	logicalMDBXAssert(t, out.Result == replayEntryRecovery, "owner-check-first install class: %q (Err=%v)", out.Result, out.Err)
+	logicalMDBXAssert(t, view.protects == 0, "owner-check-first install refuses before the guard: %d", view.protects)
+	_, present := imageEntryReadEnvelope(t, store)
+	logicalMDBXAssert(t, !present, "owner-check-first install wrote nothing")
+	logicalMDBXAssert(t, store.View(func(*mdbx.Reader) error { return nil }) == nil, "store remains open")
+}
+
 // TestImageEntryRestartOuterOwnerDeclarationMismatchRefuses refuses a restart over a
 // replacement store whose outer-owner declaration is false: the persisted replacement intent
 // disagrees with the declaration with recovery_artifact and zero writes.
@@ -961,16 +1210,20 @@ func TestImageEntryRestartOuterOwnerDeclarationMismatchRefuses(t *testing.T) {
 	logicalMDBXAssert(t, store.View(func(*mdbx.Reader) error { return nil }) == nil, "store remains open")
 }
 
-// TestImageEntryRetryOuterOwnerDeclarationMismatchRefuses refuses a retry whose retained
-// replacement carrier disagrees with a false outer-owner declaration: recovery_artifact before
-// the guard with zero writes.
+// TestImageEntryRetryOuterOwnerDeclarationMismatchRefuses refuses a retry whose plain retained
+// carrier disagrees with a replacement outer intent declared true: the declaration check runs on
+// the carrier mode, so recovery_artifact refuses before the guard with zero writes
+// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func TestImageEntryRetryOuterOwnerDeclarationMismatchRefuses(t *testing.T) {
 	store, owner := imageEntryNewStore(t)
-	intent := testValidImageSourceIntent(mdbx.StorageProfileArchiveV1, true, ImageReplacementEconomyV1)
-	imageEntrySeedAuthority(t, store, owner, imageEntryRetryEnvelope(intent, 3))
+	plain := imageEntryIntent(mdbx.StorageProfileArchiveV1)
+	imageEntrySeedAuthority(t, store, owner, imageEntryRetryEnvelope(plain, 3))
 	before, _ := imageEntryReadEnvelope(t, store)
+	replacement := testValidImageSourceIntent(mdbx.StorageProfileArchiveV1, true, ImageReplacementEconomyV1)
+	limits := imageEntryLimits()
+	limits.HasOuterOwner = true
 	view := &imageEntryTestView{current: true}
-	out := NewImageEntryOwnerV1(view, imageEntryLimits()).EnterImageTargetMDBX(context.Background(), store, owner, intent)
+	out := NewImageEntryOwnerV1(view, limits).EnterImageTargetMDBX(context.Background(), store, owner, replacement)
 	logicalMDBXAssert(t, out.CanonicalTruth == "OLD", "retry mismatch refuses OLD: %+v", out)
 	logicalMDBXAssert(t, out.Result == replayEntryRecovery, "retry mismatch class: %q", out.Result)
 	logicalMDBXAssert(t, out.Err != nil, "retry mismatch keeps its error")
@@ -979,6 +1232,31 @@ func TestImageEntryRetryOuterOwnerDeclarationMismatchRefuses(t *testing.T) {
 	after, _ := imageEntryReadEnvelope(t, store)
 	logicalMDBXAssert(t, reflect.DeepEqual(before, after), "retry mismatch wrote nothing")
 	logicalMDBXAssert(t, store.View(func(*mdbx.Reader) error { return nil }) == nil, "store remains open")
+}
+
+// TestImageEntryRetryPersistedReplacementCarrierRefusesIntegrity refuses a post-drain retry whose
+// persisted carrier is a replacement intent: the retry route admits non-replacement carriers
+// only, so canonical integrity refuses before the guard with zero writes and the Store open
+// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func TestImageEntryRetryPersistedReplacementCarrierRefusesIntegrity(t *testing.T) {
+	store, owner := imageEntryNewStore(t)
+	intent := testValidImageSourceIntent(mdbx.StorageProfileArchiveV1, true, ImageReplacementEconomyV1)
+	imageEntrySeedAuthority(t, store, owner, imageEntryRetryEnvelope(intent, 3))
+	before, _ := imageEntryReadEnvelope(t, store)
+	limits := imageEntryLimits()
+	limits.HasOuterOwner = true
+	view := &imageEntryTestView{current: true}
+	out := NewImageEntryOwnerV1(view, limits).EnterImageTargetMDBX(context.Background(), store, owner, intent)
+	logicalMDBXAssert(t, out.CanonicalTruth == "OLD", "replacement carrier retry refuses OLD: %+v", out)
+	logicalMDBXAssert(t, out.Result == selectedSideIntegrity, "replacement carrier retry class: %q", out.Result)
+	logicalMDBXAssert(t, out.Err != nil, "replacement carrier retry keeps its error")
+	var engine *mdbx.EngineError
+	logicalMDBXAssert(t, !errors.As(out.Err, &engine), "replacement carrier retry refuses in the planner before the engine: %v", out.Err)
+	logicalMDBXAssert(t, out.Session == nil, "replacement carrier retry mints no session")
+	logicalMDBXAssert(t, view.protects == 0 && view.releases == 0, "replacement carrier retry refuses before the guard: %d/%d", view.protects, view.releases)
+	after, _ := imageEntryReadEnvelope(t, store)
+	logicalMDBXAssert(t, reflect.DeepEqual(before, after), "replacement carrier retry wrote nothing")
+	logicalMDBXAssert(t, store.View(func(*mdbx.Reader) error { return nil }) == nil, "store remains open after replacement carrier retry")
 }
 
 // TestImageEntryRetryLowTipHeightRefusesRecoveryArtifact refuses a post-drain retry whose

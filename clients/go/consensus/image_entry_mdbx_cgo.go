@@ -24,6 +24,9 @@ const (
 	imageEntryCancelled = "LOCAL_CANCELLED"
 )
 
+// errImageEntryResume marks the lawful restart decision: zero writes, no latched class, no error.
+var errImageEntryResume = errors.New("image entry restart resume")
+
 // Compiles only if the caller hold plus the native fixed overhead fills LaneMaxBytes exactly.
 const (
 	_ = mdbx.LaneMaxBytes - imageEntryCallerHoldBytes - mdbx.MaxMetadataBytes - 5280
@@ -48,8 +51,9 @@ type ImageEntryLimitsV1 struct {
 	MaxAuthorityBytes uint64
 	// HasOuterOwner declares the entry's outer-owner route: false is required for
 	// non-replacement first-install, restart, and retry, and true is required for replacement
-	// first-install, restart, and retry. A declaration disagreeing with the entry's replacement
-	// mode refuses with recovery_artifact before the guard and any write.
+	// first-install and restart. A replacement entry never persists an in-store carrier, so
+	// post-drain retry is non-replacement only. A declaration disagreeing with the entry's
+	// replacement mode refuses with recovery_artifact before the guard and any write.
 	HasOuterOwner bool
 }
 
@@ -80,9 +84,9 @@ type imageEntryCall struct {
 // through one atomic Store.UpdateImageV1 transaction, or leaves the Store unchanged with the OLD
 // projection (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8). Nil arguments, a missing or unrepresentable
 // authority ceiling (storage_capacity), a nil or cancelled ctx (LOCAL_CANCELLED) or an outer-owner
-// declaration disagreeing with the replacement mode (recovery_artifact) refuse before the guard and any write; a lost
-// or corrupt retained identity row refuses canonical integrity; restart reuses IDs with zero writes;
-// a session comes strictly on clean CommitTruthNew; a crossing error projects
+// declaration disagreeing with the replacement mode (recovery_artifact) refuse before the guard and any write; a lost,
+// corrupt or intent-disagreeing retained identity row refuses canonical integrity; a lawful restart resumes with zero
+// writes and no refusal class; a session comes strictly on clean CommitTruthNew; a crossing error projects
 // TERMINAL_PERSISTENCE(old|new|neither_or_unreadable); precommit failures project LOCAL_PERSISTENCE_ERROR(precommit) unless integrity or invariant stands.
 func (o *ImageEntryOwnerV1) EnterImageTargetMDBX(ctx context.Context, store *mdbx.Store, reservations *mdbx.OperationReservationOwner, intent ImageSourceIntentV1) ImageEntryOutcomeV1 {
 	out := ImageEntryOutcomeV1{CanonicalTruth: "OLD", Truth: mdbx.CommitTruthOld, Stage: mdbx.UpdateStagePrewrite}
@@ -113,7 +117,11 @@ func (o *ImageEntryOwnerV1) EnterImageTargetMDBX(ctx context.Context, store *mdb
 		out.Result, out.Err = imageEntryRefusalClass(reservationErr), reservationErr
 	default:
 		out.Truth, out.Stage, out.Err = truth, stage, callErr
-		if callErr != nil {
+		switch {
+		case callErr == nil:
+		case errors.Is(callErr, errImageEntryResume):
+			out.Err = nil
+		default:
 			out.Result = imageEntryRefusalClass(callErr)
 		}
 	}
@@ -186,8 +194,9 @@ func (c *imageEntryCall) planner(reader *mdbx.Reader) (mdbx.TreeImagePublication
 }
 
 // checkRetainedIdentity validates the required retained database-identity row 0x03 of a
-// non-empty Store: loss or positive corruption latches canonical integrity as a pure planner
-// refusal that leaves the Store open (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+// non-empty Store: loss, positive corruption or a disagreement with the intent database ID
+// latches canonical integrity as a pure planner refusal that leaves the Store open
+// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func (c *imageEntryCall) checkRetainedIdentity(reader *mdbx.Reader) error {
 	meta := mdbx.TreeSchemaV1DBIs()[0]
 	raw, present, err := reader.Get(meta, []byte{3})
@@ -199,6 +208,9 @@ func (c *imageEntryCall) checkRetainedIdentity(reader *mdbx.Reader) error {
 	}
 	if err := mdbx.ValidateTreeRow(meta, []byte{3}, raw); err != nil {
 		return &selectedSideFailure{result: selectedSideIntegrity, cause: err}
+	}
+	if !bytes.Equal(raw, c.intent.DatabaseID[:]) {
+		return &selectedSideFailure{result: selectedSideIntegrity, cause: errors.New("retained identity row disagrees with the intent database ID")}
 	}
 	return nil
 }
@@ -245,7 +257,7 @@ func (c *imageEntryCall) presentAuthority(envelope mdbx.TreeAuthorityV1) (mdbx.T
 		if err := c.verifyRestartAuthority(envelope); err != nil {
 			return mdbx.TreeImagePublicationV1{}, err
 		}
-		return mdbx.TreeImagePublicationV1{}, &selectedSideFailure{result: selectedSideInvariant, cause: errors.New("restart ID reuse: zero writes")}
+		return mdbx.TreeImagePublicationV1{}, errImageEntryResume
 	}
 	if !c.isRetryCase(envelope) {
 		return mdbx.TreeImagePublicationV1{}, &selectedSideFailure{result: selectedSideInvariant, cause: errors.New("illegal phase or precondition mismatch")}
@@ -340,12 +352,15 @@ func (c *imageEntryCall) acquireGuard() error {
 }
 
 // resolveRetryCarrier decodes the retained carrier and reports whether it conflicts with the
-// outer intent; a positively corrupt carrier latches canonical integrity
-// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+// outer intent; a positively corrupt carrier or a persisted replacement carrier latches
+// canonical integrity before the guard (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func (c *imageEntryCall) resolveRetryCarrier(envelope mdbx.TreeAuthorityV1) (bool, error) {
 	carrier, err := DecodeImageSourceIntentV1(envelope.SourceIntent.Payload)
 	if err != nil {
 		return false, &selectedSideFailure{result: selectedSideIntegrity, cause: err}
+	}
+	if carrier.Replacement {
+		return false, &selectedSideFailure{result: selectedSideIntegrity, cause: errors.New("persisted replacement carrier on the retry route")}
 	}
 	if err := c.checkOuterOwner(carrier.Replacement); err != nil {
 		return false, err
