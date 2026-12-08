@@ -145,7 +145,7 @@ another repository.
 | serde | 1.0.228 | `MIT OR Apache-2.0` | `MIT` | [manifest](https://docs.rs/crate/serde/1.0.228/source/Cargo.toml) |
 | serde_core | 1.0.228 | `MIT OR Apache-2.0` | `MIT` | [manifest](https://docs.rs/crate/serde_core/1.0.228/source/Cargo.toml) |
 | serde_derive | 1.0.228 | `MIT OR Apache-2.0` | `MIT` | [manifest](https://docs.rs/crate/serde_derive/1.0.228/source/Cargo.toml) |
-| serde_json | 1.0.149 | `MIT OR Apache-2.0` | `MIT` | [manifest](https://docs.rs/crate/serde_json/1.0.149/source/Cargo.toml) |
+| serde_json | 1.0.157 | `MIT OR Apache-2.0` | `MIT` | [manifest](https://docs.rs/crate/serde_json/1.0.157/source/Cargo.toml) |
 | sha2 | 0.10.9 | `MIT OR Apache-2.0` | `MIT` | [manifest](https://docs.rs/crate/sha2/0.10.9/source/Cargo.toml) |
 | sha3 | 0.10.8 | `MIT OR Apache-2.0` | `MIT` | [manifest](https://docs.rs/crate/sha3/0.10.8/source/Cargo.toml) |
 | shlex | 1.3.0 | `MIT OR Apache-2.0` | `MIT` | [manifest](https://docs.rs/crate/shlex/1.3.0/source/Cargo.toml) |
