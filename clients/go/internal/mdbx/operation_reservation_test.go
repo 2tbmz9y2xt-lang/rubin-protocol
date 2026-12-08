@@ -597,7 +597,7 @@ func TestOperationReservationOwnerSurface(t *testing.T) {
 	if !slices.Equal(own.imports, []string{`"errors"`, `"sync"`}) {
 		t.Fatalf("surface imports: %v", own.imports)
 	}
-	if !slices.Equal(own.exports, []string{"IsOperationReservationCapacity", "LaneMaxBytes", "LaneOperation", "MaxOperationDataBytes", "MinReservationLimit", "NewOperationReservationOwner", "OperationAccount", "OperationKind", "OperationReservationOwner", "PrecheckV1", "TreeLaneMaxBytes", "TreeOperation", "WithGrowingReservationV1", "WithOperation", "WithPhaseReservationV1", "WithReservation", "WithReservation"}) {
+	if !slices.Equal(own.exports, []string{"IsLaneOperationV1", "IsOperationReservationCapacity", "LaneMaxBytes", "LaneOperation", "MaxOperationDataBytes", "MinReservationLimit", "NewOperationReservationOwner", "OperationAccount", "OperationKind", "OperationReservationOwner", "PrecheckV1", "TreeLaneMaxBytes", "TreeOperation", "WithGrowingReservationV1", "WithOperation", "WithPhaseReservationV1", "WithReservation", "WithReservation"}) {
 		t.Fatalf("surface exports: %v", own.exports)
 	}
 	if len(own.fields) != 0 {
@@ -2297,5 +2297,19 @@ func phaseExitsV1(t *testing.T) {
 				t.Fatal("phase exit escaped result")
 			}
 		}
+	}
+}
+
+func TestOperationAccountIsLaneOperationV1(t *testing.T) {
+	if (*OperationAccount)(nil).IsLaneOperationV1() || (&OperationAccount{}).IsLaneOperationV1() {
+		t.Fatal("nil or zero-value account reported LaneOperation")
+	}
+	owner := reservationOwner(t, MinReservationLimit)
+	var closedLane, closedTree *OperationAccount
+	var openLane, openTree bool
+	accountRun(t, "lane", owner, LaneOperation, func(a *OperationAccount) { closedLane, openLane = a, a.IsLaneOperationV1() })
+	accountRun(t, "tree", owner, TreeOperation, func(a *OperationAccount) { closedTree, openTree = a, a.IsLaneOperationV1() })
+	if !openLane || openTree || !closedLane.IsLaneOperationV1() || closedTree.IsLaneOperationV1() {
+		t.Fatalf("IsLaneOperationV1: open=(%v,%v) closed=(%v,%v)", openLane, openTree, closedLane.IsLaneOperationV1(), closedTree.IsLaneOperationV1())
 	}
 }

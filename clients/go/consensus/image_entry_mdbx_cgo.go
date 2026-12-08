@@ -9,6 +9,7 @@ import (
 	"errors"
 	"math"
 	"reflect"
+	"slices"
 
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx"
 )
@@ -70,7 +71,7 @@ type ImageEntryLimitsV1 struct {
 // OuterIntent supplies the frozen explicit IMAGE intent (required for first-install and replacement restart; optional when a valid in-store carrier supplies it).
 // ActiveProfile selects the explicit active profile written on first-install and is ignored in favor of the persisted active profile on restart or retry.
 // HasOuterOwner marks an existing outer owner: false is required for non-replacement first-install, restart, and retry, and true is required for replacement first-install and restart.
-// ExpectedViewVersion is passed once to ReplayHeaderCandidateView148V1.ProtectV1 and held continuously across Store.UpdateImageV1.
+// ExpectedViewVersion is passed once to ReplayHeaderCandidateView148V1.ProtectV1 on first-install and retry and held continuously across Store.UpdateImageV1 when they reach the protection step; ImageEntryDecisionRestartReuseV1 returns the persisted checkpoint without calling ProtectV1 and does not establish that the header view is current.
 type ImageEntryConfigV1 struct {
 	OuterIntent         *ImageSourceIntentV1
 	ActiveProfile       mdbx.StorageProfileV1
@@ -111,6 +112,7 @@ type imageEntryCall struct {
 // Crossed CommitTruthUnknown (UpdateStageCommitMayHaveCrossed) withholds acknowledgement and session.
 // On a clean native planner abort (CommitTruthOld, UpdateStagePrewrite, internal planner sentinel), CanonicalTruth is "OLD" with Truth and Stage preserved, nil Session, and unchanged Store: ImageEntryDecisionRestartReuseV1 replaces the sentinel with nil Err and returns the resumed Checkpoint, while clean planner refusals (such as missing or conflicting intent, authority limit, generation exhaustion, stale view, recovery artifact, or local cancellation) replace the sentinel with the classified refusal error (or ctx.Err() on local cancellation).
 // Preflight, reservation, and other definite OLD refusals or UpdateStagePrewrite/UpdateStageWriteStartedDefinitelyPrecommit failures (including native MDBX errors and retained CommitTruthNew or CommitTruthUnknown on an already terminal-closed Store) project CanonicalTruth "OLD" with Truth, Stage, and raw/native Err preserved, nil Session, and unchanged preimage, roles, counters, and source intent.
+// Parameter account must be an open mdbx.LaneOperation account (LaneMaxBytes); nil, zero-value, and TreeOperation accounts fail closed in preflight.
 func EnterImageMDBX(ctx context.Context, store *mdbx.Store, account *mdbx.OperationAccount, view ReplayHeaderCandidateView148V1, cfg *ImageEntryConfigV1) ImageEntryOutcomeV1 {
 	if refused, stop := imageEntryPreflight(ctx, store, account, view, cfg); stop {
 		return refused
@@ -139,8 +141,16 @@ func imageEntryOldOutcome(result string, err error) ImageEntryOutcomeV1 {
 	return ImageEntryOutcomeV1{Result: result, CanonicalTruth: "OLD", Truth: mdbx.CommitTruthOld, Stage: mdbx.UpdateStagePrewrite, Err: err}
 }
 
+func imageEntryInterfacePresent(v any) bool {
+	if v == nil {
+		return false
+	}
+	rv := reflect.ValueOf(v)
+	return !slices.Contains([]reflect.Kind{reflect.Chan, reflect.Func, reflect.Map, reflect.Pointer, reflect.Slice}, rv.Kind()) || !rv.IsNil()
+}
+
 func imageEntryPreflight(ctx context.Context, store *mdbx.Store, account *mdbx.OperationAccount, view ReplayHeaderCandidateView148V1, cfg *ImageEntryConfigV1) (ImageEntryOutcomeV1, bool) {
-	if !allImageChecks(ctx != nil, store != nil, account != nil, view != nil, cfg != nil) {
+	if !allImageChecks(imageEntryInterfacePresent(ctx), store != nil, account != nil, imageEntryInterfacePresent(view), cfg != nil) {
 		return imageEntryOldOutcome(selectedSideInvariant, errImageEntryInvalidArg), true
 	}
 	if err := ctx.Err(); err != nil {
@@ -148,6 +158,9 @@ func imageEntryPreflight(ctx context.Context, store *mdbx.Store, account *mdbx.O
 	}
 	if err := validateImageEntryLimits(cfg.Limits, false); err != nil {
 		return imageEntryOldOutcome(selectedSideCapacity, err), true
+	}
+	if !account.IsLaneOperationV1() {
+		return imageEntryOldOutcome(selectedSideInvariant, errImageEntryInvalidArg), true
 	}
 	return ImageEntryOutcomeV1{}, false
 }
