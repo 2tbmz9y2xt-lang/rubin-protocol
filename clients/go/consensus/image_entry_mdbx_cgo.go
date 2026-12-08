@@ -29,10 +29,7 @@ const (
 var errImageEntryResume = errors.New("image entry restart resume")
 
 // Compiles only if the caller hold plus the native fixed overhead fills LaneMaxBytes exactly.
-const (
-	_ = mdbx.LaneMaxBytes - imageEntryCallerHoldBytes - mdbx.MaxMetadataBytes - 5280
-	_ = imageEntryCallerHoldBytes + mdbx.MaxMetadataBytes + 5280 - mdbx.LaneMaxBytes
-)
+const _ = mdbx.LaneMaxBytes - imageEntryCallerHoldBytes - mdbx.MaxMetadataBytes - 5280
 
 // ImageEntryOutcomeV1 is the logical result of one IMAGE Tag 1 ENTRY attempt.
 type ImageEntryOutcomeV1 struct {
@@ -164,7 +161,7 @@ func (o *ImageEntryOwnerV1) checkLocalLimits() error {
 }
 
 func checkEntryContext(ctx context.Context) error {
-	if ctx == nil {
+	if ctx == nil || (reflect.ValueOf(ctx).Kind() == reflect.Pointer && reflect.ValueOf(ctx).IsNil()) {
 		return &selectedSideFailure{result: imageEntryCancelled, cause: context.Canceled}
 	}
 	if err := ctx.Err(); err != nil {
@@ -573,43 +570,37 @@ func imageEntryEngineRefusal(engine *mdbx.EngineError) string {
 	return ""
 }
 
+// imageEntryMetaKey builds the 9-byte tree meta key: one tag byte plus a big-endian generation
+// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func imageEntryMetaKey(tag byte, gen uint64) []byte {
+	k := make([]byte, 9)
+	k[0] = tag
+	binary.BigEndian.PutUint64(k[1:], gen)
+	return k
+}
+
+// imageEntryLiteralRow builds one literal mutation on the tree meta DBI.
+func imageEntryLiteralRow(key, literal []byte) mdbx.Mutation {
+	return mdbx.Mutation{DBI: mdbx.TreeSchemaV1DBIs()[0], Key: key, AfterKind: mdbx.AfterLiteral, Literal: literal}
+}
+
 func firstInstallRecords(cp ImageCheckpointV1, binding []byte) []mdbx.TreeImageRecordV1 {
-	meta := mdbx.TreeSchemaV1DBIs()[0]
 	zero16 := make([]byte, 16)
-	key := func(prefix byte, gen uint64) []byte {
-		k := make([]byte, 9)
-		k[0] = prefix
-		binary.BigEndian.PutUint64(k[1:], gen)
-		return k
-	}
-	row := func(k, lit []byte) mdbx.Mutation {
-		return mdbx.Mutation{DBI: meta, Key: k, AfterKind: mdbx.AfterLiteral, Literal: lit}
-	}
 	return []mdbx.TreeImageRecordV1{
-		{Kind: 4, Consulted: mdbx.ConsultedRow{DBI: meta, Key: []byte{0}}},
-		{Kind: 4, Consulted: mdbx.ConsultedRow{DBI: meta, Key: []byte{1}}},
-		{Kind: 4, Consulted: mdbx.ConsultedRow{DBI: meta, Key: []byte{3}}},
-		{Kind: 1, Rows: [4]mdbx.Mutation{row(key(0x10, 1), zero16), row(key(0x10, 2), bytes.Clone(zero16))}},
-		{Kind: 1, Rows: [4]mdbx.Mutation{row(key(0x10, 3), zero16), row(key(0x10, 4), bytes.Clone(zero16))}},
-		{Kind: 1, Rows: [4]mdbx.Mutation{row(key(0x11, 1), binding), row(key(0x11, 2), bytes.Clone(binding))}},
+		{Kind: 4, Consulted: mdbx.ConsultedRow{DBI: mdbx.TreeSchemaV1DBIs()[0], Key: []byte{0}}},
+		{Kind: 4, Consulted: mdbx.ConsultedRow{DBI: mdbx.TreeSchemaV1DBIs()[0], Key: []byte{1}}},
+		{Kind: 4, Consulted: mdbx.ConsultedRow{DBI: mdbx.TreeSchemaV1DBIs()[0], Key: []byte{3}}},
+		{Kind: 1, Rows: [4]mdbx.Mutation{imageEntryLiteralRow(imageEntryMetaKey(0x10, 1), zero16), imageEntryLiteralRow(imageEntryMetaKey(0x10, 2), bytes.Clone(zero16))}},
+		{Kind: 1, Rows: [4]mdbx.Mutation{imageEntryLiteralRow(imageEntryMetaKey(0x10, 3), zero16), imageEntryLiteralRow(imageEntryMetaKey(0x10, 4), bytes.Clone(zero16))}},
+		{Kind: 1, Rows: [4]mdbx.Mutation{imageEntryLiteralRow(imageEntryMetaKey(0x11, 1), binding), imageEntryLiteralRow(imageEntryMetaKey(0x11, 2), bytes.Clone(binding))}},
 	}
 }
 
 func retryRecords(envelope mdbx.TreeAuthorityV1) []mdbx.TreeImageRecordV1 {
-	meta := mdbx.TreeSchemaV1DBIs()[0]
 	g := envelope.Authority.NextGenerationID
 	zero16 := make([]byte, 16)
-	key := func(gen uint64) []byte {
-		k := make([]byte, 9)
-		k[0] = 0x10
-		binary.BigEndian.PutUint64(k[1:], gen)
-		return k
-	}
-	row := func(k []byte) mdbx.Mutation {
-		return mdbx.Mutation{DBI: meta, Key: k, AfterKind: mdbx.AfterLiteral, Literal: zero16}
-	}
 	return []mdbx.TreeImageRecordV1{
-		{Kind: 1, Rows: [4]mdbx.Mutation{row(key(g)), row(key(g + 1))}},
+		{Kind: 1, Rows: [4]mdbx.Mutation{imageEntryLiteralRow(imageEntryMetaKey(0x10, g), zero16), imageEntryLiteralRow(imageEntryMetaKey(0x10, g+1), zero16)}},
 	}
 }
 
