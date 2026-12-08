@@ -78,6 +78,7 @@ type imageEntryCall struct {
 	release         func()
 	checkpoint      ImageCheckpointV1
 	store           *mdbx.Store
+	ctx             context.Context
 }
 
 // EnterImageTargetMDBX executes one IMAGE Tag 1 first-install or post-drain retry attempt on store
@@ -94,7 +95,7 @@ func (o *ImageEntryOwnerV1) EnterImageTargetMDBX(ctx context.Context, store *mdb
 		out.Result, out.Err = imageEntryRefusalClass(err), err
 		return out
 	}
-	call := &imageEntryCall{owner: o, intent: intent, expectedVersion: o.view.VersionV1(), store: store}
+	call := &imageEntryCall{owner: o, intent: intent, expectedVersion: o.view.VersionV1(), store: store, ctx: ctx}
 	defer call.runRelease()
 	var truth mdbx.CommitTruth
 	var stage mdbx.UpdateStage
@@ -166,6 +167,18 @@ func checkEntryContext(ctx context.Context) error {
 	return nil
 }
 
+// pollEntryContext is the non-blocking cancellation poll: it reports whether ctx.Done() is
+// already closed and holds the only receive on that channel in the planner call graph
+// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func pollEntryContext(ctx context.Context) bool {
+	select {
+	case <-ctx.Done():
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *imageEntryCall) runRelease() {
 	if release := c.release; release != nil {
 		c.release = nil
@@ -177,6 +190,9 @@ func (c *imageEntryCall) planner(reader *mdbx.Reader) (mdbx.TreeImagePublication
 	envelope, present, err := reader.ReadTreeAuthorityV1()
 	if err != nil {
 		return mdbx.TreeImagePublicationV1{}, err
+	}
+	if pollEntryContext(c.ctx) {
+		return mdbx.TreeImagePublicationV1{}, &selectedSideFailure{result: imageEntryCancelled, cause: context.Canceled}
 	}
 	if present {
 		if err := c.checkRetainedIdentity(reader); err != nil {
@@ -347,6 +363,9 @@ func (c *imageEntryCall) acquireGuard() error {
 	c.release = release
 	if !current {
 		return &selectedSideFailure{result: replayEntryStale, cause: errors.New("header view guard stale")}
+	}
+	if pollEntryContext(c.ctx) {
+		return &selectedSideFailure{result: imageEntryCancelled, cause: context.Canceled}
 	}
 	return nil
 }

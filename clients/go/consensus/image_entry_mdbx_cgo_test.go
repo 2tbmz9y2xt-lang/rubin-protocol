@@ -7,9 +7,13 @@ import (
 	"context"
 	"crypto/sha3"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"math"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -46,13 +50,13 @@ func (v *imageEntryTestView) VersionV1() uint64                     { return v.v
 func (v *imageEntryTestView) Header148V1([32]byte, *[148]byte) bool { return false }
 
 // imageEntryNilReleaseView reports a nil ProtectV1 release.
-type imageEntryNilReleaseView struct{}
+type imageEntryNilReleaseView struct{ protects int }
 
 func (v *imageEntryNilReleaseView) Inventory148V1(uint64) HeaderCandidateInventory148V1 {
 	return HeaderCandidateInventory148V1{Status: HeaderCandidateIncompleteV1}
 }
 
-func (v *imageEntryNilReleaseView) ProtectV1(uint64) (bool, func()) { return false, nil }
+func (v *imageEntryNilReleaseView) ProtectV1(uint64) (bool, func()) { v.protects++; return false, nil }
 func (v *imageEntryNilReleaseView) VersionV1() uint64               { return 0 }
 
 func (v *imageEntryNilReleaseView) Header148V1([32]byte, *[148]byte) bool { return false }
@@ -92,6 +96,57 @@ func (v *imageEntryDurableReleaseView) ProtectV1(uint64) (bool, func()) {
 
 func (v *imageEntryDurableReleaseView) VersionV1() uint64                     { return 0 }
 func (v *imageEntryDurableReleaseView) Header148V1([32]byte, *[148]byte) bool { return false }
+
+// imageEntryPrePlannerCancellingView cancels the bound context in VersionV1 — the last hook
+// that runs after the entry context check and before the planner — so the planner prologue
+// poll is the first observer of the cancellation (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+type imageEntryPrePlannerCancellingView struct {
+	version  uint64
+	cancel   context.CancelFunc
+	protects int
+}
+
+func (v *imageEntryPrePlannerCancellingView) Inventory148V1(uint64) HeaderCandidateInventory148V1 {
+	return HeaderCandidateInventory148V1{Status: HeaderCandidateIncompleteV1, Version: v.version}
+}
+
+func (v *imageEntryPrePlannerCancellingView) ProtectV1(uint64) (bool, func()) {
+	v.protects++
+	return true, func() {}
+}
+
+func (v *imageEntryPrePlannerCancellingView) VersionV1() uint64 {
+	v.cancel()
+	return v.version
+}
+
+func (v *imageEntryPrePlannerCancellingView) Header148V1([32]byte, *[148]byte) bool { return false }
+
+// imageEntryProtectCancellingView cancels the bound context inside ProtectV1 while returning a
+// current guard, so the post-ProtectV1 cancellation poll is the first observer
+// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+type imageEntryProtectCancellingView struct {
+	version     uint64
+	protects    int
+	releases    int
+	releaseOnce sync.Once
+	cancel      context.CancelFunc
+}
+
+func (v *imageEntryProtectCancellingView) Inventory148V1(uint64) HeaderCandidateInventory148V1 {
+	return HeaderCandidateInventory148V1{Status: HeaderCandidateIncompleteV1, Version: v.version}
+}
+
+func (v *imageEntryProtectCancellingView) ProtectV1(uint64) (bool, func()) {
+	v.protects++
+	v.cancel()
+	return true, func() {
+		v.releaseOnce.Do(func() { v.releases++ })
+	}
+}
+
+func (v *imageEntryProtectCancellingView) VersionV1() uint64                     { return v.version }
+func (v *imageEntryProtectCancellingView) Header148V1([32]byte, *[148]byte) bool { return false }
 
 // imageEntryAssertSessionLineage asserts that the session is live and bound to the store's
 // live token and the committed checkpoint lineage.
@@ -1640,4 +1695,395 @@ func TestImageEntryFirstInstallBindingRefusesInvalidIdentity(t *testing.T) {
 	_, err := (&imageEntryCall{intent: ImageSourceIntentV1{}}).firstInstall()
 	var failure *selectedSideFailure
 	logicalMDBXAssert(t, errors.As(err, &failure) && failure != nil && failure.result == selectedSideInvariant, "binding refusal class: %v", err)
+}
+
+// TestImageEntryPlannerBranchCancellationPoll pins the cancellation-poll result cases: a context cancelled
+// after the entry context check and before the planner is first seen by the prologue poll,
+// returning LOCAL_CANCELLED ahead of the branch refusal with zero ProtectV1 calls, an unchanged
+// Store and zero writes (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8). The listed cases cover the
+// first-install branch and the four present-authority illegal-phase branches.
+func TestImageEntryPlannerBranchCancellationPoll(t *testing.T) {
+	intent := imageEntryIntent(mdbx.StorageProfileArchiveV1)
+	lowTip := intent
+	lowTip.Target.TipHeight = ImageMinBaseTipHeightV1 - 1
+	pending := intent.Profile
+	p1 := mdbx.AuthorityPointV1{Height: 1, BlockHash: testHashByte(0xd1)}
+	p2 := mdbx.AuthorityPointV1{Height: 2, BlockHash: testHashByte(0xd2)}
+	noneStable := mdbx.TreeAuthorityV1{Authority: mdbx.StorageAuthorityV1{Version: 1, ActiveProfile: pending, ActiveGenerationID: 1, NextGenerationID: 5, Phase: mdbx.StoragePhaseNoneV1, Lifecycle: mdbx.StorageLifecycleStableV1}, LagGenerationID: 2}
+	pruneGC := mdbx.TreeAuthorityV1{Authority: mdbx.StorageAuthorityV1{Version: 1, ActiveProfile: pending, PendingTargetProfile: &pending, ActiveGenerationID: 1, NextGenerationID: 5, Phase: mdbx.StoragePhasePruneGCV1, Lifecycle: mdbx.StorageLifecycleRecoveryRequiredV1, Cleanup: &mdbx.CleanupV1{Spans: []mdbx.CleanupSpanV1{{Kind: mdbx.CleanupSpanGenerationV1, GenerationID: 4}}}}, LagGenerationID: 2}
+	genesisCursor := mdbx.ReplayV1{TargetProfile: intent.Profile, TargetGenerationID: 3, Target: intent.Target, Cursor: mdbx.ReplayCursorV1{Kind: mdbx.ReplayCursorPreGenesisV1}}
+	genesisReplay := mdbx.TreeAuthorityV1{Authority: mdbx.StorageAuthorityV1{Version: 1, ActiveProfile: pending, ActiveGenerationID: 1, NextGenerationID: 5, Phase: mdbx.StoragePhaseReplayV1, Lifecycle: mdbx.StorageLifecycleRecoveryRequiredV1, Replay: &genesisCursor}, LagGenerationID: 2, TargetLagGenerationID: 4, SourceKind: mdbx.TreeSourceGenesisReplayV1}
+	ordinary := mdbx.TreeAuthorityV1{Authority: mdbx.StorageAuthorityV1{Version: 1, ActiveProfile: pending, ActiveGenerationID: 1, NextGenerationID: 4, Phase: mdbx.StoragePhaseOrdinaryApplyV1, Lifecycle: mdbx.StorageLifecycleRecoveryRequiredV1, Ordinary: &mdbx.OrdinaryApplyV1{Stage: mdbx.OrdinaryStageConnectV1, Target: p2, NewSuffix: []mdbx.AuthorityPointV1{p1, p2}, CapturedSelectedSide: &mdbx.SelectedSideV1{GenerationID: 3, TipHeight: 2, TipHash: p2.BlockHash, CumulativeChainwork: testWork40(1), RowCount: 2, LogicalBytes: 2}}}, LagGenerationID: 2}
+
+	for _, c := range []struct {
+		name     string
+		seeded   bool
+		envelope mdbx.TreeAuthorityV1
+		entry    ImageSourceIntentV1
+	}{
+		{"exact-empty-first-install-no-outer-intent", false, mdbx.TreeAuthorityV1{}, lowTip},
+		{"none-stable", true, noneStable, intent},
+		{"prune-gc-no-carrier", true, pruneGC, intent},
+		{"genesis-replay", true, genesisReplay, intent},
+		{"ordinary-apply", true, ordinary, intent},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			store, reservations := imageEntryNewStore(t)
+			if c.seeded {
+				imageEntrySeedAuthority(t, store, reservations, c.envelope)
+			}
+			before, present := imageEntryReadEnvelope(t, store)
+			logicalMDBXAssert(t, present == c.seeded, "%s seed state: present=%t", c.name, present)
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			view := &imageEntryPrePlannerCancellingView{version: 7, cancel: cancel}
+			out := NewImageEntryOwnerV1(view, imageEntryLimits()).EnterImageTargetMDBX(ctx, store, reservations, c.entry)
+			logicalMDBXAssert(t, out.Result == imageEntryCancelled, "%s prologue poll class: %q", c.name, out.Result)
+			logicalMDBXAssert(t, out.Result != replayEntryRecovery, "%s prologue poll is not recovery_artifact: %q", c.name, out.Result)
+			logicalMDBXAssert(t, out.CanonicalTruth == "OLD", "%s prologue poll refuses OLD: %+v", c.name, out)
+			logicalMDBXAssert(t, out.Err != nil, "%s prologue poll keeps its error: %+v", c.name, out)
+			logicalMDBXAssert(t, out.Session == nil, "%s prologue poll mints no session", c.name)
+			logicalMDBXAssert(t, view.protects == 0, "%s prologue poll leaves the guard unacquired: %d", c.name, view.protects)
+			after, afterPresent := imageEntryReadEnvelope(t, store)
+			logicalMDBXAssert(t, afterPresent == present && reflect.DeepEqual(before, after), "%s prologue poll wrote nothing", c.name)
+			logicalMDBXAssert(t, store.View(func(*mdbx.Reader) error { return nil }) == nil, "store remains open after %s", c.name)
+		})
+	}
+}
+
+// TestImageEntryFirstInstallCancellationDuringProtectPrecedesCeilingRefusal pins the first-install cancellation order:
+// on first-install, a cancellation raised during a current ProtectV1 is seen by the post-guard
+// poll ahead of the encoded-authority ceiling refusal (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func TestImageEntryFirstInstallCancellationDuringProtectPrecedesCeilingRefusal(t *testing.T) {
+	store, reservations := imageEntryNewStore(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	view := &imageEntryProtectCancellingView{version: 7, cancel: cancel}
+	limits := &ImageEntryLimitsV1{MaxAuthorityBytes: 100}
+	out := NewImageEntryOwnerV1(view, limits).EnterImageTargetMDBX(ctx, store, reservations, imageEntryIntent(mdbx.StorageProfileArchiveV1))
+	logicalMDBXAssert(t, out.Result == imageEntryCancelled, "cancel during protect class: %q", out.Result)
+	logicalMDBXAssert(t, out.Result != selectedSideCapacity, "cancel during protect is not storage_capacity: %q", out.Result)
+	logicalMDBXAssert(t, out.CanonicalTruth == "OLD", "cancel during protect refuses OLD: %+v", out)
+	logicalMDBXAssert(t, out.Err != nil, "cancel during protect keeps its error: %+v", out)
+	logicalMDBXAssert(t, out.Session == nil, "cancel during protect mints no session")
+	logicalMDBXAssert(t, view.protects == 1 && view.releases == 1, "guard acquired and released once: %d/%d", view.protects, view.releases)
+	_, present := imageEntryReadEnvelope(t, store)
+	logicalMDBXAssert(t, !present, "cancel during protect wrote nothing")
+	logicalMDBXAssert(t, store.View(func(*mdbx.Reader) error { return nil }) == nil, "store remains open")
+}
+
+// TestImageEntryRetryNilReleasePrecedesExhaustion pins the retry refusal order: a nil
+// ProtectV1 release refuses with TERMINAL_LOCAL_INVARIANT(evidence) ahead of generation-sequence
+// exhaustion on the same exhausted retry input (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func TestImageEntryRetryNilReleasePrecedesExhaustion(t *testing.T) {
+	store, reservations := imageEntryNewStore(t)
+	intent := imageEntryIntent(mdbx.StorageProfileArchiveV1)
+	imageEntrySeedAuthority(t, store, reservations, imageEntryRetryEnvelope(intent, math.MaxUint64-1))
+	before, _ := imageEntryReadEnvelope(t, store)
+	view := &imageEntryNilReleaseView{}
+	out := NewImageEntryOwnerV1(view, imageEntryLimits()).EnterImageTargetMDBX(context.Background(), store, reservations, intent)
+	logicalMDBXAssert(t, out.Result == selectedSideInvariant, "nil release on exhausted retry class: %q", out.Result)
+	logicalMDBXAssert(t, out.CanonicalTruth == "OLD", "nil release on exhausted retry refuses OLD: %+v", out)
+	logicalMDBXAssert(t, out.Err != nil, "nil release on exhausted retry keeps its error: %+v", out)
+	logicalMDBXAssert(t, out.Session == nil, "nil release on exhausted retry mints no session")
+	logicalMDBXAssert(t, view.protects == 1, "nil release refuses inside the guard acquisition: %d", view.protects)
+	after, _ := imageEntryReadEnvelope(t, store)
+	logicalMDBXAssert(t, reflect.DeepEqual(before, after), "nil release on exhausted retry wrote nothing")
+	logicalMDBXAssert(t, store.View(func(*mdbx.Reader) error { return nil }) == nil, "store remains open")
+}
+
+// TestImageEntryRetryStaleGuardPrecedesExhaustion pins the retry refusal order: a stale
+// header-view guard refuses with STALE_LOCAL_PLAN ahead of generation-sequence exhaustion on the
+// same exhausted retry input (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func TestImageEntryRetryStaleGuardPrecedesExhaustion(t *testing.T) {
+	store, reservations := imageEntryNewStore(t)
+	intent := imageEntryIntent(mdbx.StorageProfileArchiveV1)
+	imageEntrySeedAuthority(t, store, reservations, imageEntryRetryEnvelope(intent, math.MaxUint64-1))
+	before, _ := imageEntryReadEnvelope(t, store)
+	view := &imageEntryTestView{current: false}
+	out := NewImageEntryOwnerV1(view, imageEntryLimits()).EnterImageTargetMDBX(context.Background(), store, reservations, intent)
+	logicalMDBXAssert(t, out.Result == replayEntryStale, "stale guard on exhausted retry class: %q", out.Result)
+	logicalMDBXAssert(t, out.CanonicalTruth == "OLD", "stale guard on exhausted retry refuses OLD: %+v", out)
+	logicalMDBXAssert(t, out.Err != nil, "stale guard on exhausted retry keeps its error: %+v", out)
+	logicalMDBXAssert(t, out.Session == nil, "stale guard on exhausted retry mints no session")
+	logicalMDBXAssert(t, view.protects == 1 && view.releases == 1, "stale guard acquired and released once: %d/%d", view.protects, view.releases)
+	after, _ := imageEntryReadEnvelope(t, store)
+	logicalMDBXAssert(t, reflect.DeepEqual(before, after), "stale guard on exhausted retry wrote nothing")
+	logicalMDBXAssert(t, store.View(func(*mdbx.Reader) error { return nil }) == nil, "store remains open")
+}
+
+// TestImageEntryRetryCancellationAfterGuardPrecedesExhaustion pins the retry refusal order: a
+// cancellation seen after a current ProtectV1 refuses with LOCAL_CANCELLED ahead of
+// generation-sequence exhaustion on the same exhausted retry input
+// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func TestImageEntryRetryCancellationAfterGuardPrecedesExhaustion(t *testing.T) {
+	store, reservations := imageEntryNewStore(t)
+	intent := imageEntryIntent(mdbx.StorageProfileArchiveV1)
+	imageEntrySeedAuthority(t, store, reservations, imageEntryRetryEnvelope(intent, math.MaxUint64-1))
+	before, _ := imageEntryReadEnvelope(t, store)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	view := &imageEntryProtectCancellingView{version: 7, cancel: cancel}
+	out := NewImageEntryOwnerV1(view, imageEntryLimits()).EnterImageTargetMDBX(ctx, store, reservations, intent)
+	logicalMDBXAssert(t, out.Result == imageEntryCancelled, "cancel after guard on exhausted retry class: %q", out.Result)
+	logicalMDBXAssert(t, out.Result != selectedSideInvariant, "cancel after guard is not the exhaustion class: %q", out.Result)
+	logicalMDBXAssert(t, out.CanonicalTruth == "OLD", "cancel after guard on exhausted retry refuses OLD: %+v", out)
+	logicalMDBXAssert(t, out.Err != nil, "cancel after guard on exhausted retry keeps its error: %+v", out)
+	logicalMDBXAssert(t, out.Session == nil, "cancel after guard on exhausted retry mints no session")
+	logicalMDBXAssert(t, view.protects == 1 && view.releases == 1, "guard acquired and released once: %d/%d", view.protects, view.releases)
+	after, _ := imageEntryReadEnvelope(t, store)
+	logicalMDBXAssert(t, reflect.DeepEqual(before, after), "cancel after guard on exhausted retry wrote nothing")
+	logicalMDBXAssert(t, store.View(func(*mdbx.Reader) error { return nil }) == nil, "store remains open")
+}
+
+// TestImageEntryRetryExhaustionPrecedesCeilingRefusal pins the retry refusal order: generation-
+// sequence exhaustion refuses ahead of the encoded-authority ceiling refusal on the exhausted
+// retry input with the ceiling below the encoded envelope length
+// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func TestImageEntryRetryExhaustionPrecedesCeilingRefusal(t *testing.T) {
+	store, reservations := imageEntryNewStore(t)
+	intent := imageEntryIntent(mdbx.StorageProfileArchiveV1)
+	imageEntrySeedAuthority(t, store, reservations, imageEntryRetryEnvelope(intent, math.MaxUint64-1))
+	before, _ := imageEntryReadEnvelope(t, store)
+	limits := &ImageEntryLimitsV1{MaxAuthorityBytes: 100}
+	view := &imageEntryTestView{current: true}
+	out := NewImageEntryOwnerV1(view, limits).EnterImageTargetMDBX(context.Background(), store, reservations, intent)
+	logicalMDBXAssert(t, out.Result == selectedSideInvariant, "exhaustion on ceiling-bounded retry class: %q", out.Result)
+	logicalMDBXAssert(t, out.Result != selectedSideCapacity, "exhaustion is not storage_capacity: %q", out.Result)
+	logicalMDBXAssert(t, out.CanonicalTruth == "OLD", "exhaustion on ceiling-bounded retry refuses OLD: %+v", out)
+	logicalMDBXAssert(t, out.Err != nil, "exhaustion on ceiling-bounded retry keeps its error: %+v", out)
+	logicalMDBXAssert(t, out.Session == nil, "exhaustion on ceiling-bounded retry mints no session")
+	logicalMDBXAssert(t, view.protects == 1 && view.releases == 1, "guard acquired and released once: %d/%d", view.protects, view.releases)
+	after, _ := imageEntryReadEnvelope(t, store)
+	logicalMDBXAssert(t, reflect.DeepEqual(before, after), "exhaustion on ceiling-bounded retry wrote nothing")
+	logicalMDBXAssert(t, store.View(func(*mdbx.Reader) error { return nil }) == nil, "store remains open")
+}
+
+// TestImageEntryRetryExhaustionPrecedesNativeCapacityRefusal pins the retry refusal order: on
+// the exhausted retry input the refusal is the pure planner invariant — the native phase that
+// owns the EngineCapacity -30417 class on Tag 1 retry is not reached — with the guard acquired and
+// released once (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func TestImageEntryRetryExhaustionPrecedesNativeCapacityRefusal(t *testing.T) {
+	store, reservations := imageEntryNewStore(t)
+	intent := imageEntryIntent(mdbx.StorageProfileArchiveV1)
+	imageEntrySeedAuthority(t, store, reservations, imageEntryRetryEnvelope(intent, math.MaxUint64-1))
+	before, _ := imageEntryReadEnvelope(t, store)
+	view := &imageEntryTestView{current: true}
+	out := NewImageEntryOwnerV1(view, imageEntryLimits()).EnterImageTargetMDBX(context.Background(), store, reservations, intent)
+	logicalMDBXAssert(t, out.Result == selectedSideInvariant, "exhaustion before the native phase class: %q", out.Result)
+	var engine *mdbx.EngineError
+	logicalMDBXAssert(t, !errors.As(out.Err, &engine), "planner refusal carries no native engine error: %v", out.Err)
+	logicalMDBXAssert(t, out.CanonicalTruth == "OLD", "exhaustion before the native phase refuses OLD: %+v", out)
+	logicalMDBXAssert(t, out.Err != nil, "exhaustion before the native phase keeps its error: %+v", out)
+	logicalMDBXAssert(t, out.Session == nil, "exhaustion before the native phase mints no session")
+	logicalMDBXAssert(t, view.protects == 1 && view.releases == 1, "guard acquired and released once: %d/%d", view.protects, view.releases)
+	after, _ := imageEntryReadEnvelope(t, store)
+	logicalMDBXAssert(t, reflect.DeepEqual(before, after), "exhaustion before the native phase wrote nothing")
+	logicalMDBXAssert(t, store.View(func(*mdbx.Reader) error { return nil }) == nil, "store remains open")
+}
+
+// imageEntryIsContextExpr reports whether an expression reads as a context value by name.
+func imageEntryIsContextExpr(expr ast.Expr) bool {
+	switch x := expr.(type) {
+	case *ast.Ident:
+		lower := strings.ToLower(x.Name)
+		return strings.Contains(lower, "ctx") || strings.Contains(lower, "context")
+	case *ast.SelectorExpr:
+		return strings.Contains(strings.ToLower(x.Sel.Name), "ctx")
+	}
+	return false
+}
+
+// imageEntryAssertNoCancellationRead fails when a planner-reachable function reads cancellation
+// through ctx.Err() or a Done-channel receive instead of the poll helper.
+func imageEntryAssertNoCancellationRead(t *testing.T, fn *ast.FuncDecl) {
+	t.Helper()
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.UnaryExpr:
+			if node.Op != token.ARROW {
+				return true
+			}
+			switch x := node.X.(type) {
+			case *ast.CallExpr:
+				if sel, ok := x.Fun.(*ast.SelectorExpr); ok {
+					logicalMDBXAssert(t, sel.Sel.Name != "Done", "%s receives on ctx.Done() outside the poll helper", fn.Name.Name)
+				}
+			case *ast.SelectorExpr:
+				logicalMDBXAssert(t, x.Sel.Name != "Done", "%s receives on a Done channel outside the poll helper", fn.Name.Name)
+			}
+		case *ast.CallExpr:
+			if sel, ok := node.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Err" && imageEntryIsContextExpr(sel.X) {
+				logicalMDBXAssert(t, false, "%s reads ctx.Err() outside the entry context check", fn.Name.Name)
+			}
+		}
+		return true
+	})
+}
+
+// TestImageEntryCancellationPollStructurePin pins the structural poll count: the cancellation
+// poll helper holds the only ctx.Done() receive in the file, has exactly two call sites — the
+// planner prologue before the branch dispatch and the post-ProtectV1 poll in acquireGuard — and
+// no other function in the planner call graph reads cancellation
+// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func TestImageEntryCancellationPollStructurePin(t *testing.T) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "image_entry_mdbx_cgo.go", nil, 0)
+	logicalMDBXAssert(t, err == nil, "parse image_entry_mdbx_cgo.go: %v", err)
+	if err != nil {
+		return
+	}
+
+	const helper = "pollEntryContext"
+	decls := map[string]*ast.FuncDecl{}
+	for _, decl := range file.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok {
+			decls[fn.Name.Name] = fn
+		}
+	}
+	h := decls[helper]
+	logicalMDBXAssert(t, h != nil, "poll helper %s is not defined", helper)
+	if h == nil {
+		return
+	}
+
+	dontReceive, selectWithDefault := 0, false
+	ast.Inspect(h.Body, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.UnaryExpr:
+			if node.Op == token.ARROW {
+				if sel, ok := node.X.(*ast.SelectorExpr); ok && sel.Sel.Name == "Done" {
+					dontReceive++
+				}
+				if call, ok := node.X.(*ast.CallExpr); ok {
+					if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Done" {
+						dontReceive++
+					}
+				}
+			}
+		case *ast.SelectStmt:
+			for _, clause := range node.Body.List {
+				if cc, ok := clause.(*ast.CommClause); ok && cc.Comm == nil {
+					selectWithDefault = true
+				}
+			}
+		}
+		return true
+	})
+	logicalMDBXAssert(t, dontReceive == 1 && selectWithDefault, "the helper holds one non-blocking Done() receive: %d select-with-default=%t", dontReceive, selectWithDefault)
+
+	fileDone := 0
+	ast.Inspect(file, func(n ast.Node) bool {
+		if recv, ok := n.(*ast.UnaryExpr); ok && recv.Op == token.ARROW {
+			if call, ok := recv.X.(*ast.CallExpr); ok {
+				if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Done" {
+					fileDone++
+				}
+			}
+			if sel, ok := recv.X.(*ast.SelectorExpr); ok && sel.Sel.Name == "Done" {
+				fileDone++
+			}
+		}
+		return true
+	})
+	logicalMDBXAssert(t, fileDone == 1, "the helper holds the only ctx.Done() receive in the file: %d", fileDone)
+
+	countCalls := func(fn *ast.FuncDecl) int {
+		count := 0
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			if call, ok := n.(*ast.CallExpr); ok {
+				if id, ok := call.Fun.(*ast.Ident); ok && id.Name == helper {
+					count++
+				}
+			}
+			return true
+		})
+		return count
+	}
+	planner, acquireGuard := decls["planner"], decls["acquireGuard"]
+	logicalMDBXAssert(t, planner != nil && acquireGuard != nil, "planner and acquireGuard are defined")
+	if planner == nil || acquireGuard == nil {
+		return
+	}
+	logicalMDBXAssert(t, countCalls(planner) == 1, "exactly one poll call in the planner: %d", countCalls(planner))
+	logicalMDBXAssert(t, countCalls(acquireGuard) == 1, "exactly one poll call after ProtectV1: %d", countCalls(acquireGuard))
+	total := 0
+	for _, fn := range decls {
+		total += countCalls(fn)
+	}
+	logicalMDBXAssert(t, total == 2, "the poll helper has exactly two call sites in the file: %d", total)
+
+	prologue := -1
+	for _, stmt := range planner.Body.List {
+		if ifStmt, ok := stmt.(*ast.IfStmt); ok {
+			if call, ok := ifStmt.Cond.(*ast.CallExpr); ok {
+				if id, ok := call.Fun.(*ast.Ident); ok && id.Name == helper {
+					prologue = fset.Position(ifStmt.Pos()).Offset
+				}
+			}
+		}
+	}
+	logicalMDBXAssert(t, prologue >= 0, "the prologue poll guards a top-level if statement in the planner")
+	dispatchPos := func(name string) int {
+		pos := -1
+		ast.Inspect(planner.Body, func(n ast.Node) bool {
+			if call, ok := n.(*ast.CallExpr); ok {
+				if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == name {
+					if p := fset.Position(call.Pos()).Offset; pos < 0 || p < pos {
+						pos = p
+					}
+				}
+			}
+			return true
+		})
+		return pos
+	}
+	logicalMDBXAssert(t, prologue < dispatchPos("checkRetainedIdentity"), "the prologue poll precedes the meta 0x03 read")
+	logicalMDBXAssert(t, prologue < dispatchPos("presentAuthority"), "the prologue poll precedes the present-authority dispatch")
+	logicalMDBXAssert(t, prologue < dispatchPos("firstInstall"), "the prologue poll precedes the first-install dispatch")
+
+	guardPos, stalePos, pollPos := -1, -1, -1
+	ast.Inspect(acquireGuard.Body, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.CallExpr:
+			if sel, ok := node.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "ProtectV1" {
+				guardPos = fset.Position(node.Pos()).Offset
+			}
+			if id, ok := node.Fun.(*ast.Ident); ok && id.Name == helper {
+				pollPos = fset.Position(node.Pos()).Offset
+			}
+		case *ast.Ident:
+			if node.Name == "replayEntryStale" {
+				stalePos = fset.Position(node.Pos()).Offset
+			}
+		}
+		return true
+	})
+	logicalMDBXAssert(t, guardPos >= 0 && stalePos >= 0 && pollPos > guardPos && pollPos > stalePos, "the post-guard poll follows ProtectV1 and the stale refusal: guard=%d stale=%d poll=%d", guardPos, stalePos, pollPos)
+
+	seen := map[string]bool{}
+	var visit func(name string)
+	visit = func(name string) {
+		if seen[name] {
+			return
+		}
+		seen[name] = true
+		fn := decls[name]
+		if fn == nil || fn.Name.Name == helper || fn.Body == nil {
+			return
+		}
+		imageEntryAssertNoCancellationRead(t, fn)
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			if call, ok := n.(*ast.CallExpr); ok {
+				switch fun := call.Fun.(type) {
+				case *ast.Ident:
+					visit(fun.Name)
+				case *ast.SelectorExpr:
+					visit(fun.Sel.Name)
+				}
+			}
+			return true
+		})
+	}
+	visit("planner")
 }
