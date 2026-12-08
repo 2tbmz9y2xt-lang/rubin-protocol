@@ -21,8 +21,8 @@ const (
 	// imageEntryCallerHoldBytes reserves caller scratch for ReadTreeAuthorityV1 inside the
 	// planner plus headroom for native e.hold.grow (authority + 5280 fixed overhead).
 	imageEntryCallerHoldBytes = mdbx.LaneMaxBytes - mdbx.MaxMetadataBytes - 5280
-	// imageEntryCancelled is the logical class of an already-cancelled or absent context.
-	imageEntryCancelled = "LOCAL_CANCELLED"
+	// imageEntryCancelled is the logical class of an already-canceled or absent context.
+	imageEntryCancelled = "LOCAL_CANCELLED" //nolint:misspell // LOCAL_CANCELLED is the normative specification token spelling
 )
 
 // errImageEntryResume marks the lawful restart decision: zero writes, no latched class, no error.
@@ -82,7 +82,7 @@ type imageEntryCall struct {
 // EnterImageTargetMDBX executes one IMAGE Tag 1 first-install or post-drain retry attempt on store
 // through one atomic Store.UpdateImageV1 transaction, or leaves the Store unchanged with the OLD
 // projection (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8). Nil arguments, a missing or unrepresentable
-// authority ceiling (storage_capacity), a nil or cancelled ctx (LOCAL_CANCELLED) or an outer-owner
+// authority ceiling (storage_capacity), a nil or canceled ctx (the cancellation class) or an outer-owner
 // declaration disagreeing with the replacement mode (recovery_artifact) refuse before the guard and any write; a lost,
 // corrupt or intent-disagreeing retained identity row refuses canonical integrity; a lawful restart resumes with zero
 // writes and no refusal class; a session comes strictly on clean CommitTruthNew; a crossing error projects
@@ -264,11 +264,11 @@ func (c *imageEntryCall) firstInstall() (mdbx.TreeImagePublicationV1, error) {
 		DatabaseID: c.intent.DatabaseID, ActiveCurrentID: 1, ActiveLagID: 2, TargetCurrentID: 3, TargetLagID: 4,
 	})
 	c.checkpoint = cp
-	authority, err := c.encodeEnvelope(c.buildFirstInstallTree(cp), cp, !cp.OriginalSourceIntent.Replacement)
+	authority, err := c.encodeEnvelope(c.buildFirstInstallTree(), cp, !cp.OriginalSourceIntent.Replacement)
 	if err != nil {
 		return mdbx.TreeImagePublicationV1{}, err
 	}
-	return c.buildPublication(authority, firstInstallRecords(cp, binding)), nil
+	return c.buildPublication(authority, firstInstallRecords(binding)), nil
 }
 
 func (c *imageEntryCall) presentAuthority(envelope mdbx.TreeAuthorityV1) (mdbx.TreeImagePublicationV1, error) {
@@ -430,7 +430,7 @@ func (c *imageEntryCall) encodeEnvelope(tree mdbx.TreeAuthorityV1, cp ImageCheck
 	return authority, nil
 }
 
-func (c *imageEntryCall) buildFirstInstallTree(cp ImageCheckpointV1) mdbx.TreeAuthorityV1 {
+func (c *imageEntryCall) buildFirstInstallTree() mdbx.TreeAuthorityV1 {
 	target := c.intent.Target
 	profile := c.intent.Profile
 	replay := mdbx.ReplayV1{TargetProfile: profile, TargetGenerationID: 3, Target: target}
@@ -572,8 +572,9 @@ func imageEntryEngineRefusal(engine *mdbx.EngineError) string {
 		return selectedSideIntegrity
 	case mdbx.EngineIO, mdbx.EngineTransaction, mdbx.EngineConcurrency:
 		return "LOCAL_RESOURCE_UNAVAILABLE(" + selectedSideResource(engine.Class) + ")"
+	default:
+		return ""
 	}
-	return ""
 }
 
 // imageEntryMetaKey builds the 9-byte tree meta key: one tag byte plus a big-endian generation
@@ -590,7 +591,7 @@ func imageEntryLiteralRow(key, literal []byte) mdbx.Mutation {
 	return mdbx.Mutation{DBI: mdbx.TreeSchemaV1DBIs()[0], Key: key, AfterKind: mdbx.AfterLiteral, Literal: literal}
 }
 
-func firstInstallRecords(cp ImageCheckpointV1, binding []byte) []mdbx.TreeImageRecordV1 {
+func firstInstallRecords(binding []byte) []mdbx.TreeImageRecordV1 {
 	zero16 := make([]byte, 16)
 	return []mdbx.TreeImageRecordV1{
 		{Kind: 4, Consulted: mdbx.ConsultedRow{DBI: mdbx.TreeSchemaV1DBIs()[0], Key: []byte{0}}},

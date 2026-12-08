@@ -692,11 +692,11 @@ func TestImageEntryNilReleasePrecedesCancellationPoll(t *testing.T) {
 	view := &imageEntryNilReleaseCancellingView{cancel: cancel}
 	out := NewImageEntryOwnerV1(view, imageEntryLimits()).EnterImageTargetMDBX(ctx, store, reservations, imageEntryIntent(mdbx.StorageProfileArchiveV1))
 	imageEntryAssertRefusalOld(t, out, selectedSideInvariant, nil, 0, 0, store, mdbx.TreeAuthorityV1{}, false, "nil release before poll")
-	logicalMDBXAssert(t, out.Result != imageEntryCancelled, "nil release outranks LOCAL_CANCELLED: %q", out.Result)
+	logicalMDBXAssert(t, out.Result != imageEntryCancelled, "nil release outranks the cancellation class: %q", out.Result)
 	logicalMDBXAssert(t, view.protects == 1, "nil release refuses inside the guard acquisition: %d", view.protects)
 }
 
-// TestImageEntryStaleGuardPrecedesCancellation pins the guard-acquisition refusal order: a stale header-view guard refuses with STALE_LOCAL_PLAN ahead of the post-guard cancellation poll on a context cancelled inside ProtectV1, with the guard released once (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+// TestImageEntryStaleGuardPrecedesCancellation pins the guard-acquisition refusal order: a stale header-view guard refuses with STALE_LOCAL_PLAN ahead of the post-guard cancellation poll on a context canceled inside ProtectV1, with the guard released once (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func TestImageEntryStaleGuardPrecedesCancellation(t *testing.T) {
 	store, reservations := imageEntryNewStore(t)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -704,7 +704,7 @@ func TestImageEntryStaleGuardPrecedesCancellation(t *testing.T) {
 	view := &imageEntryStaleCancellingView{cancel: cancel}
 	out := NewImageEntryOwnerV1(view, imageEntryLimits()).EnterImageTargetMDBX(ctx, store, reservations, imageEntryIntent(mdbx.StorageProfileArchiveV1))
 	imageEntryAssertRefusalOld(t, out, replayEntryStale, view, 1, 1, store, mdbx.TreeAuthorityV1{}, false, "stale guard before cancellation")
-	logicalMDBXAssert(t, out.Result != imageEntryCancelled, "stale guard outranks LOCAL_CANCELLED: %q", out.Result)
+	logicalMDBXAssert(t, out.Result != imageEntryCancelled, "stale guard outranks the cancellation class: %q", out.Result)
 }
 
 // TestImageEntryZeroValueReservationOwnerRefuses refuses a zero-value reservation owner with
@@ -967,14 +967,14 @@ func TestImageEntryMintEntrySessionGuards(t *testing.T) {
 }
 
 // TestImageEntryRefusalClassCancellation pins the refusal mapper: a bare or wrapped
-// context.Canceled maps to LOCAL_CANCELLED, while deadline expiry keeps the default class.
+// context.Canceled maps to the cancellation class, while deadline expiry keeps the default class.
 func TestImageEntryRefusalClassCancellation(t *testing.T) {
 	logicalMDBXAssert(t, imageEntryRefusalClass(context.Canceled) == imageEntryCancelled, "bare cancellation class: %q", imageEntryRefusalClass(context.Canceled))
 	logicalMDBXAssert(t, imageEntryRefusalClass(errors.Join(context.Canceled)) == imageEntryCancelled, "wrapped cancellation class: %q", imageEntryRefusalClass(errors.Join(context.Canceled)))
 	logicalMDBXAssert(t, imageEntryRefusalClass(context.DeadlineExceeded) == selectedSideInvariant, "deadline expiry class: %q", imageEntryRefusalClass(context.DeadlineExceeded))
 }
 
-// TestImageEntryCancelledContextRefusesBeforeSideEffects refuses an already-cancelled context with LOCAL_CANCELLED before holds, transactions, guards or writes (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+// TestImageEntryCancelledContextRefusesBeforeSideEffects refuses an already-canceled context with the cancellation class before holds, transactions, guards or writes (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func TestImageEntryCancelledContextRefusesBeforeSideEffects(t *testing.T) {
 	store, owner := imageEntryNewStore(t)
 	view := &imageEntryTestView{current: true}
@@ -982,10 +982,10 @@ func TestImageEntryCancelledContextRefusesBeforeSideEffects(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	out := NewImageEntryOwnerV1(view, imageEntryLimits()).EnterImageTargetMDBX(ctx, store, owner, intent)
-	imageEntryAssertRefusalOld(t, out, imageEntryCancelled, view, 0, 0, store, mdbx.TreeAuthorityV1{}, false, "cancelled context")
+	imageEntryAssertRefusalOld(t, out, imageEntryCancelled, view, 0, 0, store, mdbx.TreeAuthorityV1{}, false, "canceled context")
 }
 
-// TestImageEntryCeilingCheckPrecedesCancelledContext refuses a cancelled context entered with an unrepresentable ceiling with storage_capacity: the local ceiling check outranks the cancellation class (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+// TestImageEntryCeilingCheckPrecedesCancelledContext refuses a canceled context entered with an unrepresentable ceiling with storage_capacity: the local ceiling check outranks the cancellation class (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func TestImageEntryCeilingCheckPrecedesCancelledContext(t *testing.T) {
 	store, owner := imageEntryNewStore(t)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -995,7 +995,7 @@ func TestImageEntryCeilingCheckPrecedesCancelledContext(t *testing.T) {
 	imageEntryAssertRefusalOld(t, out, selectedSideCapacity, view, 0, 0, store, mdbx.TreeAuthorityV1{}, false, "ceiling-first")
 }
 
-// TestImageEntryNilContextRefusesCancelled confirms a nil context refuses LOCAL_CANCELLED
+// TestImageEntryNilContextRefusesCancelled confirms a nil context refuses the cancellation class
 // before holds or transactions.
 func TestImageEntryNilContextRefusesCancelled(t *testing.T) {
 	store, owner := imageEntryNewStore(t)
@@ -1021,7 +1021,7 @@ func (c *imageEntryNilCtx) Err() error {
 }
 func (c *imageEntryNilCtx) Value(any) any { return nil }
 
-// TestImageEntryTypedNilContextRefusesCancelled mirrors the nil-context rejection: a typed-nil context pointer refuses LOCAL_CANCELLED with the context.Canceled cause before holds or transactions (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+// TestImageEntryTypedNilContextRefusesCancelled mirrors the nil-context rejection: a typed-nil context pointer refuses the cancellation class with the context.Canceled cause before holds or transactions (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func TestImageEntryTypedNilContextRefusesCancelled(t *testing.T) {
 	store, owner := imageEntryNewStore(t)
 	view := &imageEntryTestView{current: true}
@@ -1468,13 +1468,13 @@ func TestImageEntryReleaseExactlyOnce(t *testing.T) {
 	logicalMDBXAssert(t, stale.protects == 1 && stale.rawReleases == 1, "refusal path releases exactly once: %d/%d", stale.protects, stale.rawReleases)
 }
 
-// TestImageEntryPrecommitStageClassMapping pins the definite-precommit mapping: an integrity or invariant class stands and the listed capacity, stale and cancelled classes become LOCAL_PERSISTENCE_ERROR(precommit). The fixture retry-envelope PutEIO scenario reaches UpdateStageWriteStartedDefinitelyPrecommit; the mapping is pinned here.
+// TestImageEntryPrecommitStageClassMapping pins the definite-precommit mapping: an integrity or invariant class stands and the listed capacity, stale and canceled classes become LOCAL_PERSISTENCE_ERROR(precommit). The fixture retry-envelope PutEIO scenario reaches UpdateStageWriteStartedDefinitelyPrecommit; the mapping is pinned here.
 func TestImageEntryPrecommitStageClassMapping(t *testing.T) {
 	logicalMDBXAssert(t, imageEntryPrecommitClass(selectedSideIntegrity) == selectedSideIntegrity, "integrity kept at precommit: %q", imageEntryPrecommitClass(selectedSideIntegrity))
 	logicalMDBXAssert(t, imageEntryPrecommitClass(selectedSideInvariant) == selectedSideInvariant, "invariant kept at precommit: %q", imageEntryPrecommitClass(selectedSideInvariant))
 	logicalMDBXAssert(t, imageEntryPrecommitClass(selectedSideCapacity) == selectedSidePrecommit, "capacity becomes precommit: %q", imageEntryPrecommitClass(selectedSideCapacity))
 	logicalMDBXAssert(t, imageEntryPrecommitClass(replayEntryStale) == selectedSidePrecommit, "stale becomes precommit: %q", imageEntryPrecommitClass(replayEntryStale))
-	logicalMDBXAssert(t, imageEntryPrecommitClass(imageEntryCancelled) == selectedSidePrecommit, "cancelled becomes precommit: %q", imageEntryPrecommitClass(imageEntryCancelled))
+	logicalMDBXAssert(t, imageEntryPrecommitClass(imageEntryCancelled) == selectedSidePrecommit, "canceled becomes precommit: %q", imageEntryPrecommitClass(imageEntryCancelled))
 }
 
 // TestImageEntryProjectEntryPrecommitBranch pins the projection branch for a definite precommit failure: the outcome keeps the listed integrity and invariant classes and maps the listed capacity class to LOCAL_PERSISTENCE_ERROR(precommit). The fixture retry-envelope PutEIO scenario reaches UpdateStageWriteStartedDefinitelyPrecommit; the branch is pinned here as well (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
@@ -1550,7 +1550,7 @@ func TestImageEntryFirstInstallBindingRefusesInvalidIdentity(t *testing.T) {
 	logicalMDBXAssert(t, errors.As(err, &failure) && failure != nil && failure.result == selectedSideInvariant, "binding refusal class: %v", err)
 }
 
-// TestImageEntryPlannerBranchCancellationPoll pins the cancellation-poll result cases: a context cancelled after the entry context check and before the planner is first seen by the prologue poll, returning LOCAL_CANCELLED ahead of the branch refusal with zero ProtectV1 calls, an unchanged Store and zero writes (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8); the listed cases cover the first-install branch and the four present-authority illegal-phase branches.
+// TestImageEntryPlannerBranchCancellationPoll pins the cancellation-poll result cases: a context canceled after the entry context check and before the planner is first seen by the prologue poll, returning the cancellation class ahead of the branch refusal with zero ProtectV1 calls, an unchanged Store and zero writes (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8); the listed cases cover the first-install branch and the four present-authority illegal-phase branches.
 func TestImageEntryPlannerBranchCancellationPoll(t *testing.T) {
 	intent := imageEntryIntent(mdbx.StorageProfileArchiveV1)
 	lowTip := intent
@@ -1630,7 +1630,7 @@ func TestImageEntryRetryStaleGuardPrecedesExhaustion(t *testing.T) {
 	imageEntryAssertRefusalOld(t, out, replayEntryStale, view, 1, 1, store, before, true, "stale guard on exhausted retry")
 }
 
-// TestImageEntryRetryCancellationAfterGuardPrecedesExhaustion pins the retry refusal order: a cancellation seen after a current ProtectV1 refuses with LOCAL_CANCELLED ahead of generation-sequence exhaustion on the same exhausted retry input (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+// TestImageEntryRetryCancellationAfterGuardPrecedesExhaustion pins the retry refusal order: a cancellation seen after a current ProtectV1 refuses with the cancellation class ahead of generation-sequence exhaustion on the same exhausted retry input (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func TestImageEntryRetryCancellationAfterGuardPrecedesExhaustion(t *testing.T) {
 	store, reservations := imageEntryNewStore(t)
 	intent := imageEntryIntent(mdbx.StorageProfileArchiveV1)
