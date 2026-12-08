@@ -128,17 +128,22 @@ func TestImageEntryFixturePrewritePrecommitAndDriftFaults(t *testing.T) {
 			w.reopen(t)
 			logicalMDBXAssert(t, reflect.DeepEqual(pre, w.snapshot(t)), "write begin changed image")
 		})
-		t.Run(modeName+"/put_eio_precommit", func(t *testing.T) {
-			w, cfg := imageEntryFixtureWorld(t, retry)
-			pre := w.snapshot(t)
-			view := &imageEntryView{version: 1}
-			out, ev := imageEntryArmed(t, w, view, cfg, mdbx.SelectedDamagePutEIO, putKey)
-			prot, rel := view.counts()
-			logicalMDBXAssert(t, ev.Faults == 1 && ev.Commits == 0 && prot == 1 && rel == 1 && out.Result == selectedSidePrecommit && out.CanonicalTruth == "OLD" && out.Stage == mdbx.UpdateStageWriteStartedDefinitelyPrecommit && out.Session == nil, "put eio: %+v", out)
-			replayEngineClass(t, out.Err, mdbx.EngineIO, "put eio")
-			w.reopen(t)
-			logicalMDBXAssert(t, reflect.DeepEqual(pre, w.snapshot(t)), "put eio changed image")
-		})
+		for _, pt := range []struct {
+			name string
+			key  []byte
+		}{{"put_eio_precommit", putKey}, {"put_eio_precommit_authority", []byte{0x02}}} {
+			t.Run(modeName+"/"+pt.name, func(t *testing.T) {
+				w, cfg := imageEntryFixtureWorld(t, retry)
+				pre := w.snapshot(t)
+				view := &imageEntryView{version: 1}
+				out, ev := imageEntryArmed(t, w, view, cfg, mdbx.SelectedDamagePutEIO, pt.key)
+				prot, rel := view.counts()
+				logicalMDBXAssert(t, ev.Faults == 1 && ev.Commits == 0 && prot == 1 && rel == 1 && out.Result == selectedSidePrecommit && out.CanonicalTruth == "OLD" && out.Stage == mdbx.UpdateStageWriteStartedDefinitelyPrecommit && out.Session == nil, "%s: %+v", pt.name, out)
+				replayEngineClass(t, out.Err, mdbx.EngineIO, pt.name)
+				w.reopen(t)
+				logicalMDBXAssert(t, reflect.DeepEqual(pre, w.snapshot(t)), "%s changed image", pt.name)
+			})
+		}
 		t.Run(modeName+"/snapshot_drift_stale", func(t *testing.T) {
 			w, cfg := imageEntryFixtureWorld(t, retry)
 			view := &imageEntryView{version: 1}

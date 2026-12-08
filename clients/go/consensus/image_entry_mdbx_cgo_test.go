@@ -15,7 +15,6 @@ import (
 	"math"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1237,32 +1236,58 @@ func TestImageEntryConcurrentIsolationCancelAndContention(t *testing.T) {
 		for i := range worlds {
 			worlds[i] = newImageEntryWorld(t, byte(0x50+i))
 		}
-		start := make(chan struct{})
-		errs := make(chan error, workers)
+		entered, release, errs := make(chan struct{}, workers), make(chan struct{}), make(chan error, workers)
+		var releaseOnce sync.Once
+		unlock := func() { releaseOnce.Do(func() { close(release) }) }
+		defer unlock()
 		var wg sync.WaitGroup
 		for i, w := range worlds {
 			intent := imageEntryIntentFor(w.dbID, mdbx.StorageProfilePrunedV1, false, ImageReplacementNoneV1)
-			view := &imageEntryView{version: uint64(i + 1)}
+			var once sync.Once
+			view := &imageEntryView{
+				version: uint64(i + 1),
+				onProt: func() {
+					once.Do(func() { entered <- struct{}{} })
+					<-release
+				},
+			}
 			wg.Add(1)
 			go func(idx int, world *imageEntryWorld) {
 				defer wg.Done()
-				<-start
 				gctx := &imageEntryGuardCtx{Context: context.Background(), held: &view.held}
 				var out ImageEntryOutcomeV1
 				opErr := world.owner.WithOperation(mdbx.LaneOperation, func(acc *mdbx.OperationAccount) error {
 					out = EnterImageMDBX(gctx, world.store, acc, view, imageEntryConfigFor(&intent, mdbx.StorageProfilePrunedV1, uint64(idx+1)))
 					return nil
 				})
-				if opErr != nil || out.Decision != ImageEntryDecisionFirstInstallV1 || out.Session == nil || !out.Session.IsValid() || out.Session.MatchesLineage(world.store, *out.Checkpoint) != nil || gctx.errUnderHold.Load() {
+				prot, rel := view.counts()
+				if opErr != nil || out.Decision != ImageEntryDecisionFirstInstallV1 || out.Checkpoint == nil || out.Session == nil || !out.Session.IsValid() || out.Session.MatchesLineage(world.store, *out.Checkpoint) != nil || gctx.errUnderHold.Load() || prot != 1 || rel != 1 || view.held.Load() {
 					errs <- errors.New("concurrent first-install mismatch")
 					return
 				}
 				errs <- nil
 			}(i, w)
 		}
-		close(start)
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
+		var barrierErr error
+		for arrived := 0; arrived < workers && barrierErr == nil; {
+			select {
+			case <-entered:
+				arrived++
+			case err := <-errs:
+				if err == nil {
+					err = errors.New("worker exited before ProtectV1 barrier")
+				}
+				barrierErr = err
+			case <-timer.C:
+				barrierErr = errors.New("concurrent stores did not overlap in ProtectV1")
+			}
+		}
+		unlock()
 		wg.Wait()
 		close(errs)
+		logicalMDBXAssert(t, barrierErr == nil, "concurrent barrier: %v", barrierErr)
 		for err := range errs {
 			logicalMDBXAssert(t, err == nil, "concurrent store failure: %v", err)
 		}
@@ -1602,9 +1627,7 @@ func imageEntryASTAssignIdent(stmt ast.Stmt, lhsLen, idx int, call string) strin
 
 func TestImageEntryPlannerCancellationPollStructure(t *testing.T) {
 	// Verify that planner cancellation polls route through one non-blocking ctxDone helper at the prologue and post-ProtectV1 sites.
-	_, self, _, ok := runtime.Caller(0)
-	logicalMDBXAssert(t, ok, "locate test source path")
-	file, err := parser.ParseFile(token.NewFileSet(), filepath.Join(filepath.Dir(self), "image_entry_mdbx_cgo.go"), nil, 0)
+	file, err := parser.ParseFile(token.NewFileSet(), "image_entry_mdbx_cgo.go", nil, 0)
 	logicalMDBXAssert(t, err == nil, "parse image_entry_mdbx_cgo.go: %v", err)
 
 	type pollHits struct{ arrow, cancel, done, err int }

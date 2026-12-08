@@ -79,8 +79,8 @@ type ImageEntryConfigV1 struct {
 	Limits              ImageEntryLimitsV1
 }
 
-// ImageEntryOutcomeV1 reports the logical IMAGE ENTRY result alongside the raw Store.UpdateImageV1 commit-truth tuple (RUBIN_MEMPOOL_POLICY.md Sections 6.4.1.8 and 6.4.1.9).
-// CanonicalTruth is "NEW" on proved CommitTruthNew at UpdateStageCommitMayHaveCrossed, "UNKNOWN" on CommitTruthUnknown at UpdateStageCommitMayHaveCrossed, and "OLD" on definite refusals or any UpdateStagePrewrite refusal.
+// ImageEntryOutcomeV1 reports the logical IMAGE ENTRY result alongside the Store.UpdateImageV1 commit-truth fields (RUBIN_MEMPOOL_POLICY.md Sections 6.4.1.8 and 6.4.1.9).
+// CanonicalTruth is "NEW" on proved CommitTruthNew at UpdateStageCommitMayHaveCrossed, "UNKNOWN" on CommitTruthUnknown at UpdateStageCommitMayHaveCrossed, and "OLD" on restart reuse, definite refusals, or any UpdateStagePrewrite refusal.
 // Session is a fresh opaque ImagePrefixSessionV1 bound to the live Store strictly on clean CommitTruthNew with UpdateStageCommitMayHaveCrossed and nil Err; it is nil on restart reuse, crossed terminal-closed NEW, OLD, or UNKNOWN.
 type ImageEntryOutcomeV1 struct {
 	Decision       ImageEntryDecisionV1
@@ -109,7 +109,8 @@ type imageEntryCall struct {
 // A fresh opaque ImagePrefixSessionV1 bound to the live *mdbx.Store is returned strictly on clean CommitTruthNew with UpdateStageCommitMayHaveCrossed and nil Err.
 // Crossed CommitTruthNew (UpdateStageCommitMayHaveCrossed with non-nil Err and closed Store) preserves CanonicalTruth "NEW" without rollback and withholds any session (reopen and PARTIAL restart verification required).
 // Crossed CommitTruthUnknown (UpdateStageCommitMayHaveCrossed) withholds acknowledgement and session.
-// Definite OLD refusals and any UpdateStagePrewrite refusal (including retained CommitTruthNew or CommitTruthUnknown on an already terminal-closed Store) project CanonicalTruth "OLD" with raw Truth, Stage, and Err preserved, nil Session, and unchanged preimage, roles, counters, and source intent.
+// On a clean native planner abort (CommitTruthOld, UpdateStagePrewrite, internal planner sentinel), CanonicalTruth is "OLD" with Truth and Stage preserved, nil Session, and unchanged Store: ImageEntryDecisionRestartReuseV1 replaces the sentinel with nil Err and returns the resumed Checkpoint, while clean planner refusals (such as missing or conflicting intent, authority limit, generation exhaustion, stale view, recovery artifact, or local cancellation) replace the sentinel with the classified refusal error (or ctx.Err() on local cancellation).
+// Preflight, reservation, and other definite OLD refusals or UpdateStagePrewrite/UpdateStageWriteStartedDefinitelyPrecommit failures (including native MDBX errors and retained CommitTruthNew or CommitTruthUnknown on an already terminal-closed Store) project CanonicalTruth "OLD" with Truth, Stage, and raw/native Err preserved, nil Session, and unchanged preimage, roles, counters, and source intent.
 func EnterImageMDBX(ctx context.Context, store *mdbx.Store, account *mdbx.OperationAccount, view ReplayHeaderCandidateView148V1, cfg *ImageEntryConfigV1) ImageEntryOutcomeV1 {
 	if refused, stop := imageEntryPreflight(ctx, store, account, view, cfg); stop {
 		return refused
