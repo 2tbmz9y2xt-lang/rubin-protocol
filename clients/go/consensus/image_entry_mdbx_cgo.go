@@ -333,9 +333,11 @@ func (c *imageEntryCall) verifyRestartCarrier(envelope mdbx.TreeAuthorityV1, cp 
 }
 
 // executeRetry runs the Tag 1 retry refusal pipeline in strict order: carrier integrity,
-// then the outer-intent equality conflict, then the entry domain (tip-height base plus intent
-// validation), then guard acquisition, then generation-sequence exhaustion; the first refusal
-// in that order wins (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+// then the outer-intent equality conflict, then guard acquisition, then generation-sequence
+// exhaustion; the first refusal in that order wins (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+// The entry domain is not re-checked here: a decodable carrier has already passed the same
+// intent validation (tip-height domain included) inside DecodeImageSourceIntentV1, and the
+// equality check above binds the outer intent to that validated carrier.
 func (c *imageEntryCall) executeRetry(envelope mdbx.TreeAuthorityV1) (mdbx.TreeImagePublicationV1, error) {
 	carrier, err := c.resolveRetryCarrierIntegrity(envelope)
 	if err != nil {
@@ -343,9 +345,6 @@ func (c *imageEntryCall) executeRetry(envelope mdbx.TreeAuthorityV1) (mdbx.TreeI
 	}
 	if carrier != c.intent {
 		return mdbx.TreeImagePublicationV1{}, &selectedSideFailure{result: selectedSideIntegrity, cause: errors.New("outer intent conflicts with retained carrier")}
-	}
-	if err := c.checkEntryDomain(); err != nil {
-		return mdbx.TreeImagePublicationV1{}, err
 	}
 	if err := c.acquireGuard(); err != nil {
 		return mdbx.TreeImagePublicationV1{}, err
