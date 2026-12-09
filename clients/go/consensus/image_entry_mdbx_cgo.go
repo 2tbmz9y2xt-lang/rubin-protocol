@@ -122,8 +122,8 @@ func (o *ImageEntryOwnerV1) EnterImageTargetMDBX(
 	return out
 }
 
-// step1Refusal validates the entry arguments in the contract's required order and returns the
-// first refusal (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8, step 1).
+// step1Refusal validates the entry arguments in the required order and returns the first
+// refusal (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8, step 1).
 func (o *ImageEntryOwnerV1) step1Refusal(store *mdbx.Store, account *mdbx.OperationAccount, ctx context.Context, view ReplayHeaderCandidateView148V1, config *ImageEntryConfigV1) error {
 	if err := entryArgumentRefusal(store, account, ctx, view, config); err != nil {
 		return err
