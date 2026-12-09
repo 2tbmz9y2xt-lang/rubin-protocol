@@ -82,6 +82,7 @@ type imageEntryCall struct {
 	checkpoint ImageCheckpointV1
 	store      *mdbx.Store
 	ctx        context.Context
+	plannerRan bool
 }
 
 // EnterImageTargetMDBX executes one IMAGE Tag 1 first-install or post-drain retry attempt on
@@ -162,6 +163,12 @@ func (o *ImageEntryOwnerV1) EnterImageTargetMDBX(
 		truth, stage, _, callErr := store.UpdateImageV1(account, call.planner(view))
 		call.runRelease()
 		out = o.projectEntry(projectAttempt(out, truth, stage, callErr), call)
+		// j3 contract: when the Store was driven terminal-closed by an earlier invocation the
+		// planner never runs; the retained terminal error is this invocation's Err and the class
+		// is TERMINAL_LOCAL_INVARIANT(evidence), not the earlier call's planner value.
+		if callErr != nil && !call.plannerRan {
+			out.Result = selectedSideInvariant
+		}
 		return nil
 	})
 	if reservationErr != nil {
@@ -269,6 +276,7 @@ func (c *imageEntryCall) planner(view ReplayHeaderCandidateView148V1) func(*mdbx
 }
 
 func (c *imageEntryCall) runPlanner(reader *mdbx.Reader, view ReplayHeaderCandidateView148V1) (mdbx.TreeImagePublicationV1, error) {
+	c.plannerRan = true
 	envelope, present, err := reader.ReadTreeAuthorityV1()
 	if err != nil {
 		return mdbx.TreeImagePublicationV1{}, err
