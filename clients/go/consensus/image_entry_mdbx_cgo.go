@@ -170,8 +170,7 @@ func entryInvariantRefusal(cause string) error {
 func projectAttempt(out ImageEntryOutcomeV1, call *imageEntryCall, truth mdbx.CommitTruth, stage mdbx.UpdateStage, callErr error) ImageEntryOutcomeV1 {
 	out.Truth, out.Stage, out.Err = truth, stage, callErr
 	switch {
-	case callErr == errImageEntryResume:
-		// Only exactly the planner's stop value is a restart; a joined abort is not.
+	case callErr == errImageEntryResume: //nolint:errorlint // Only exactly the planner's stop value is a restart; a joined abort is not.
 		out.Err = nil
 	case callErr != nil:
 		out.Result = imageEntryRefusalClassFrom(call.plannerErr, callErr)
@@ -662,7 +661,7 @@ func imageEntryRefusalClassFrom(decided, err error) string {
 func imageEntryCauseClass(decided, err, part error) string {
 	var sf *selectedSideFailure
 	if errors.As(part, &sf) {
-		if part == decided {
+		if part == decided { //nolint:errorlint // This invocation's exact decided value.
 			return sf.result
 		}
 		return selectedSideInvariant

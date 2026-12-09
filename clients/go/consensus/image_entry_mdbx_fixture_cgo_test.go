@@ -584,7 +584,7 @@ func TestImageEntryFixtureJoinedAbortProjection(t *testing.T) {
 		second := imageEntryRun(t, context.Background(), store, owner, secondView, imageEntryCfg(plain))
 		logicalMDBXAssert(t, secondView.protects == 0, "j2 second ENTRY makes zero ProtectV1 calls: %d", secondView.protects)
 		logicalMDBXAssert(t, second.CanonicalTruth == "OLD" && second.Stage == mdbx.UpdateStagePrewrite && second.Session == nil, "j2 second ENTRY tuple: %+v", second)
-		logicalMDBXAssert(t, second.Err != nil && second.Err == out.Err, "j2 second ENTRY retains the same error: %v vs %v", second.Err, out.Err)
+		logicalMDBXAssert(t, second.Err != nil && second.Err == out.Err, "j2 second ENTRY retains the same error: %v vs %v", second.Err, out.Err) //nolint:errorlint // The contract pins the identical error value.
 		logicalMDBXAssert(t, second.Result == selectedSideInvariant, "j2 second ENTRY class: %q", second.Result)
 	})
 
@@ -605,7 +605,7 @@ func TestImageEntryFixtureJoinedAbortProjection(t *testing.T) {
 		second := imageEntryRun(t, context.Background(), store, owner, view, &ImageEntryConfigV1{MaxAuthorityBytes: mdbx.MaxMetadataBytes})
 		logicalMDBXAssert(t, view.protects == 0, "j3 second ENTRY makes zero ProtectV1 calls: %d", view.protects)
 		logicalMDBXAssert(t, second.CanonicalTruth == "OLD" && second.Stage == mdbx.UpdateStagePrewrite && second.Session == nil, "j3 second ENTRY tuple: %+v", second)
-		logicalMDBXAssert(t, second.Err != nil && second.Err == first.Err, "j3 second ENTRY retains the same error: %v vs %v", second.Err, first.Err)
+		logicalMDBXAssert(t, second.Err != nil && second.Err == first.Err, "j3 second ENTRY retains the same error: %v vs %v", second.Err, first.Err) //nolint:errorlint // The contract pins the identical error value.
 		logicalMDBXAssert(t, second.Result == selectedSideInvariant, "j3 second ENTRY class: %q", second.Result)
 	})
 
@@ -635,7 +635,7 @@ func TestImageEntryFixtureJoinedAbortProjection(t *testing.T) {
 		}
 		second := &imageEntryTestView{current: true}
 		again := imageEntryRun(t, context.Background(), store, owner, second, imageEntryCfg(imageEntryIntent(archive)))
-		logicalMDBXAssert(t, second.protects == 0 && again.Result == selectedSideCapacity && again.Err == out.Err && again.CanonicalTruth == "OLD" && again.Stage == mdbx.UpdateStagePrewrite && again.Session == nil, "j5 second ENTRY: %d %q %v %+v", second.protects, again.Result, again.Err, again)
+		logicalMDBXAssert(t, second.protects == 0 && again.Result == selectedSideCapacity && again.Err == out.Err && again.CanonicalTruth == "OLD" && again.Stage == mdbx.UpdateStagePrewrite && again.Session == nil, "j5 second ENTRY: %d %q %v %+v", second.protects, again.Result, again.Err, again) //nolint:errorlint // The contract pins the identical error value.
 	})
 }
 

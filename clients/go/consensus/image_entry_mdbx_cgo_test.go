@@ -318,7 +318,7 @@ func TestImageEntryStep1AccountRefusals(t *testing.T) {
 	store, owner := imageEntryNewStore(t)
 	view := &imageEntryTestView{current: true}
 	cfg := imageEntryCfg(imageEntryIntent(mdbx.StorageProfileArchiveV1))
-	cancelled, cancel := context.WithCancel(context.Background())
+	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
 	var treeAccount, closedAccount *mdbx.OperationAccount
 	logicalMDBXAssert(t, owner.WithOperation(mdbx.TreeOperation, func(a *mdbx.OperationAccount) error { treeAccount = a; return nil }) == nil, "tree account")
@@ -335,7 +335,7 @@ func TestImageEntryStep1AccountRefusals(t *testing.T) {
 		{"closed-account", closedAccount, context.Background(), cfg},
 		// The argument guard precedes the ceiling check and the context check.
 		{"tree-operation-account-zero-ceiling", treeAccount, context.Background(), imageEntryCfgAt(imageEntryIntent(mdbx.StorageProfileArchiveV1), 0)},
-		{"zero-value-account-cancelled-context", &mdbx.OperationAccount{}, cancelled, cfg},
+		{"zero-value-account-canceled-context", &mdbx.OperationAccount{}, canceled, cfg},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			out := NewImageEntryOwnerV1().EnterImageTargetMDBX(c.ctx, store, c.account, view, c.cfg)
@@ -352,7 +352,7 @@ func TestImageEntryStep1ContextRefusals(t *testing.T) {
 	cfg := imageEntryCfg(imageEntryIntent(mdbx.StorageProfileArchiveV1))
 	var absent context.Context
 	var typedNil *imageEntryNilCtx
-	cancelled, cancel := context.WithCancel(context.Background())
+	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
 	for _, c := range []struct {
 		name string
@@ -361,7 +361,7 @@ func TestImageEntryStep1ContextRefusals(t *testing.T) {
 	}{
 		{"nil-context", absent, selectedSideInvariant},
 		{"typed-nil-context", typedNil, selectedSideInvariant},
-		{"cancelled-context", cancelled, imageEntryCancelled},
+		{"canceled-context", canceled, imageEntryCancelled},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			out := imageEntryRun(t, c.ctx, store, owner, view, cfg)
@@ -442,7 +442,7 @@ func TestImageEntryCancelledContextPrecedesReservation(t *testing.T) {
 	cancel()
 	view := &imageEntryTestView{current: true}
 	out := imageEntryRun(t, ctx, store, tiny, view, imageEntryCfg(imageEntryIntent(mdbx.StorageProfileArchiveV1)))
-	imageEntryAssertRefusalOld(t, out, imageEntryCancelled, view, 0, 0, store, mdbx.TreeAuthorityV1{}, false, "cancelled before reservation")
+	imageEntryAssertRefusalOld(t, out, imageEntryCancelled, view, 0, 0, store, mdbx.TreeAuthorityV1{}, false, "canceled before reservation")
 }
 
 // TestImageEntryInsufficientReservationRefusesWithoutWrite refuses the insufficient caller
@@ -1133,7 +1133,11 @@ func TestImageEntryRetryOrderingPins(t *testing.T) {
 		{
 			"nil-release", selectedSideInvariant, nil, func(*testing.T) ReplayHeaderCandidateView148V1 { return &imageEntryTestView{nilRelease: true} },
 			func(t *testing.T, _ ImageEntryOutcomeV1, view ReplayHeaderCandidateView148V1) {
-				logicalMDBXAssert(t, view.(*imageEntryTestView).protects == 1, "nil release refuses inside the guard acquisition: %d", view.(*imageEntryTestView).protects)
+				testView, ok := view.(*imageEntryTestView)
+				if !ok {
+					t.Fatal("view is not an imageEntryTestView")
+				}
+				logicalMDBXAssert(t, testView.protects == 1, "nil release refuses inside the guard acquisition: %d", testView.protects)
 			},
 		},
 		{"stale-guard", replayEntryStale, nil, func(*testing.T) ReplayHeaderCandidateView148V1 { return &imageEntryTestView{current: false} }, nil},
@@ -1275,7 +1279,7 @@ func TestImageEntryPlannerBranchCancellationPoll(t *testing.T) {
 			logicalMDBXAssert(t, view.protects == 0, "%s prologue poll leaves the guard unacquired: %d", c.name, view.protects)
 		})
 	}
-	// c7 second half: a matching restart input returns LOCAL_CANCELLED, not the restart outcome.
+	// c7 second half: a matching restart input returns the cancellation class, not the restart outcome.
 	t.Run("c7-matching-restart", func(t *testing.T) {
 		store, owner := imageEntryNewStore(t)
 		carrier := logicalMDBXMust(intent.Encode())
@@ -1443,8 +1447,9 @@ func TestImageEntryRetryAuthorityExceedsLocalCeilingRefuses(t *testing.T) {
 // reaches this branch.
 func TestImageEntryEncodeEnvelopeLatchesIntegrityOnMalformedCheckpoint(t *testing.T) {
 	_, err := (&imageEntryCall{}).encodeEnvelope(mdbx.TreeAuthorityV1{}, ImageCheckpointV1{Version: 2, Status: mdbx.TreeProgressPartialV1}, true)
-	failure, ok := err.(*selectedSideFailure)
-	logicalMDBXAssert(t, ok && failure.result == selectedSideIntegrity && errors.Is(failure.cause, errImageCheckpointInvalid), "malformed checkpoint latches integrity: %v", err)
+	var failure *selectedSideFailure
+	isFailure := errors.As(err, &failure)
+	logicalMDBXAssert(t, isFailure && failure.result == selectedSideIntegrity && errors.Is(failure.cause, errImageCheckpointInvalid), "malformed checkpoint latches integrity: %v", err)
 }
 
 // TestImageEntryPublicationReplayPropagatesYieldError pins the Replay closure's yield-error
@@ -1466,7 +1471,7 @@ func TestImageEntryPublicationReplayPropagatesYieldError(t *testing.T) {
 	sentinel := errors.New("yield fails")
 	yielded := 0
 	rerr := pub.Replay(nil, func(mdbx.TreeImageRecordV1) error { yielded++; return sentinel })
-	logicalMDBXAssert(t, rerr == sentinel && yielded == 1, "Replay returns the first yield error and stops: %v yielded=%d", rerr, yielded)
+	logicalMDBXAssert(t, rerr == sentinel && yielded == 1, "Replay returns the first yield error and stops: %v yielded=%d", rerr, yielded) //nolint:errorlint // The first yield error is returned verbatim.
 }
 
 // ---- Projection and class mapping ----
