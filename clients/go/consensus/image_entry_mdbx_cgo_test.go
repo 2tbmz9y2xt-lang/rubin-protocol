@@ -13,6 +13,7 @@ import (
 	"go/parser"
 	"go/token"
 	"math"
+	"os"
 	"path/filepath"
 	"reflect"
 	"sync"
@@ -120,6 +121,32 @@ func newImageEntryWorld(t *testing.T, dbTag byte) *imageEntryWorld {
 	w.store, err = mdbx.CreateTreeV1(w.path, w.cfg, w.dbID)
 	logicalMDBXAssert(t, err == nil, "CreateTreeV1 failed: %v", err)
 	t.Cleanup(func() { _ = w.store.Close() })
+	w.owner, err = mdbx.NewOperationReservationOwner(mdbx.MinReservationLimit)
+	logicalMDBXAssert(t, err == nil, "NewOperationReservationOwner failed: %v", err)
+	return w
+}
+
+func newImageEntryDetachedWorld(t *testing.T, dbTag byte, finished <-chan struct{}, started *bool) *imageEntryWorld {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "rubin-image-entry-*")
+	logicalMDBXAssert(t, err == nil, "MkdirTemp failed: %v", err)
+	w := &imageEntryWorld{path: filepath.Join(dir, "image-tree"), cfg: mdbx.ConfigV1{Lower: 1 << 20, Now: 2 << 20, Upper: 256 << 20, Growth: 1 << 20, Shrink: 2 << 20, PageSize: 4096, MaxReaders: 492}, dbID: testHashByte(dbTag)}
+	w.store, err = mdbx.CreateTreeV1(w.path, w.cfg, w.dbID)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		t.Fatalf("CreateTreeV1 failed: %v", err)
+	}
+	t.Cleanup(func() {
+		if *started {
+			select {
+			case <-finished:
+			default:
+				return
+			}
+		}
+		_ = w.store.Close()
+		_ = os.RemoveAll(dir)
+	})
 	w.owner, err = mdbx.NewOperationReservationOwner(mdbx.MinReservationLimit)
 	logicalMDBXAssert(t, err == nil, "NewOperationReservationOwner failed: %v", err)
 	return w
@@ -365,7 +392,12 @@ func imageEntrySeedPending(t *testing.T, w *imageEntryWorld, active mdbx.Storage
 	}
 	lit, err := env.Encode()
 	logicalMDBXAssert(t, err == nil, "pending encode: %v", err)
-	root, rErr := (mdbx.RootBindingV1{DatabaseID: w.dbID, CommitmentVersion: 1, RootDigest: sha3.Sum256([]byte(canonicalUTXOEmptyDomain)), Assurance: mdbx.TreeAssuranceV1{Kind: mdbx.TreeAssuranceFullHistoryV1}}).Encode()
+	binding := mdbx.RootBindingV1{DatabaseID: w.dbID, CommitmentVersion: 1, RootDigest: sha3.Sum256([]byte(canonicalUTXOEmptyDomain)), Assurance: mdbx.TreeAssuranceV1{Kind: mdbx.TreeAssuranceFullHistoryV1}}
+	if intent, dErr := DecodeImageSourceIntentV1(carrier); dErr == nil {
+		binding.ChainID = intent.Context.ChainID
+		binding.GenesisHash = intent.Context.GenesisHash
+	}
+	root, rErr := binding.Encode()
 	logicalMDBXAssert(t, rErr == nil, "binding encode: %v", rErr)
 	meta := mdbx.TreeSchemaV1DBIs()[0]
 	w.seedPair(t,
@@ -412,6 +444,31 @@ func assertImageEntryCleanCommit(t *testing.T, w *imageEntryWorld, out ImageEntr
 	if wantCarrier {
 		logicalMDBXAssert(t, ImageSourceIntentsEqualV1(env.SourceIntent.Payload, *out.Checkpoint), "retained carrier differs from checkpoint")
 	}
+}
+
+func readImageEntryActiveBindings(t *testing.T, w *imageEntryWorld) [2]mdbx.RootBindingV1 {
+	t.Helper()
+	var out [2]mdbx.RootBindingV1
+	err := w.store.View(func(r *mdbx.Reader) error {
+		for i, g := range []uint64{1, 2} {
+			rb, ok, rErr := r.ReadTreeRootBindingV1(g)
+			logicalMDBXAssert(t, rErr == nil && ok, "active binding %d: ok=%v err=%v", g, ok, rErr)
+			out[i] = rb
+		}
+		return nil
+	})
+	logicalMDBXAssert(t, err == nil, "active binding view: %v", err)
+	return out
+}
+
+func cloneTreeImageRecord(rec mdbx.TreeImageRecordV1) mdbx.TreeImageRecordV1 {
+	for i := range rec.Rows {
+		rec.Rows[i].Key = bytes.Clone(rec.Rows[i].Key)
+		rec.Rows[i].Literal = bytes.Clone(rec.Rows[i].Literal)
+		rec.Rows[i].RefKey = bytes.Clone(rec.Rows[i].RefKey)
+	}
+	rec.Consulted.Key = bytes.Clone(rec.Consulted.Key)
+	return rec
 }
 
 func assertImageFirstInstallRows(t *testing.T, w *imageEntryWorld, intent ImageSourceIntentV1) {
@@ -575,6 +632,10 @@ func TestImageEntryRestartReuseAndPostDrainRetry(t *testing.T) {
 		}{{5, &intent}, {7, nil}, {math.MaxUint64 - 2, nil}} {
 			rw := newImageEntryWorld(t, 0x33)
 			imageEntrySeedPending(t, rw, mdbx.StorageProfilePrunedV1, mdbx.StorageProfileArchiveV1, tc.nextGen, carrier, excl)
+			wantActiveBindings := readImageEntryActiveBindings(t, rw)
+			for i, rb := range wantActiveBindings {
+				logicalMDBXAssert(t, rb.ChainID == intent.Context.ChainID && rb.GenesisHash == intent.Context.GenesisHash && rb.ChainID != ([32]byte{}) && rb.GenesisHash != ([32]byte{}), "seeded active binding %d missing context pins: %+v", i+1, rb)
+			}
 			rView := &imageEntryView{version: 5}
 			out := rw.run(t, context.Background(), rView, imageEntryConfigFor(tc.outer, 5), 0)
 			prot, rel := rView.counts()
@@ -583,12 +644,16 @@ func TestImageEntryRestartReuseAndPostDrainRetry(t *testing.T) {
 			assertImageEntryCleanCommit(t, rw, out, ImageEntryDecisionRetryV1, wantDest, true)
 			gotEnv, _ := rw.readAuthority(t)
 			logicalMDBXAssert(t, gotEnv.Authority.ActiveProfile == mdbx.StorageProfilePrunedV1 && gotEnv.Authority.NextGenerationID == tc.nextGen+2 && gotEnv.Authority.ExcludedInvalidBranch != nil && gotEnv.Authority.ExcludedInvalidBranch.FirstInvalidHeight == 9, "retry preserved authority: %+v", gotEnv)
+			gotActiveBindings := readImageEntryActiveBindings(t, rw)
+			logicalMDBXAssert(t, reflect.DeepEqual(gotActiveBindings, wantActiveBindings), "retry altered active bindings: got %+v want %+v", gotActiveBindings, wantActiveBindings)
 			meta := mdbx.TreeSchemaV1DBIs()[0]
 			zero16 := make([]byte, 16)
 			vErr := rw.store.View(func(r *mdbx.Reader) error {
 				for _, g := range []uint64{tc.nextGen, tc.nextGen + 1} {
 					val, ok, gErr := r.Get(meta, btMeta(0x10, g))
 					logicalMDBXAssert(t, gErr == nil && ok && bytes.Equal(val, zero16), "retry counter %d: %v %v", g, ok, gErr)
+					_, rbOK, rbErr := r.ReadTreeRootBindingV1(g)
+					logicalMDBXAssert(t, rbErr == nil && !rbOK, "retry target binding %d unexpectedly present: %v", g, rbErr)
 				}
 				return nil
 			})
@@ -1289,14 +1354,18 @@ func TestImageEntryConcurrentIsolationCancelAndContention(t *testing.T) {
 	t.Run("concurrent_independent_stores_isolated", func(t *testing.T) {
 		const workers = 4
 		worlds := make([]*imageEntryWorld, workers)
+		workerDone := make([]chan struct{}, workers)
+		started := false
 		for i := range worlds {
-			worlds[i] = newImageEntryWorld(t, byte(0x50+i))
+			workerDone[i] = make(chan struct{})
+			worlds[i] = newImageEntryDetachedWorld(t, byte(0x50+i), workerDone[i], &started)
 		}
 		entered, release, errs := make(chan struct{}, workers), make(chan struct{}), make(chan error, workers)
 		var releaseOnce sync.Once
 		unlock := func() { releaseOnce.Do(func() { close(release) }) }
 		defer unlock()
 		var wg sync.WaitGroup
+		started = true
 		for i, w := range worlds {
 			intent := imageEntryIntentFor(w.dbID, mdbx.StorageProfilePrunedV1, false, ImageReplacementNoneV1)
 			var once sync.Once
@@ -1310,6 +1379,7 @@ func TestImageEntryConcurrentIsolationCancelAndContention(t *testing.T) {
 			wg.Add(1)
 			go func(idx int, world *imageEntryWorld) {
 				defer wg.Done()
+				defer close(workerDone[idx])
 				gctx := &imageEntryGuardCtx{Context: context.Background(), held: &view.held}
 				var out ImageEntryOutcomeV1
 				opErr := world.owner.WithOperation(mdbx.LaneOperation, func(acc *mdbx.OperationAccount) error {
@@ -1324,8 +1394,13 @@ func TestImageEntryConcurrentIsolationCancelAndContention(t *testing.T) {
 				errs <- nil
 			}(i, w)
 		}
-		timer := time.NewTimer(5 * time.Second)
-		defer timer.Stop()
+		done := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(done)
+		}()
+		barrierTimer := time.NewTimer(5 * time.Second)
+		defer barrierTimer.Stop()
 		var barrierErr error
 		for arrived := 0; arrived < workers && barrierErr == nil; {
 			select {
@@ -1336,14 +1411,22 @@ func TestImageEntryConcurrentIsolationCancelAndContention(t *testing.T) {
 					err = errors.New("worker exited before ProtectV1 barrier")
 				}
 				barrierErr = err
-			case <-timer.C:
+			case <-barrierTimer.C:
 				barrierErr = errors.New("concurrent stores did not overlap in ProtectV1")
 			}
 		}
 		unlock()
-		wg.Wait()
+		completeTimer := time.NewTimer(5 * time.Second)
+		defer completeTimer.Stop()
+		var completeErr error
+		select {
+		case <-done:
+		case <-completeTimer.C:
+			completeErr = errors.New("concurrent workers did not finish after barrier release")
+		}
+		logicalMDBXAssert(t, barrierErr == nil, "concurrent barrier phase: %v", barrierErr)
+		logicalMDBXAssert(t, completeErr == nil, "concurrent completion phase: %v", completeErr)
 		close(errs)
-		logicalMDBXAssert(t, barrierErr == nil, "concurrent barrier: %v", barrierErr)
 		for err := range errs {
 			logicalMDBXAssert(t, err == nil, "concurrent store failure: %v", err)
 		}
@@ -1715,7 +1798,7 @@ func TestImageEntryInternalInvariantBranches(t *testing.T) {
 		collect := func(replay func(*mdbx.Reader, func(mdbx.TreeImageRecordV1) error) error) []mdbx.TreeImageRecordV1 {
 			var out []mdbx.TreeImageRecordV1
 			rErr := replay(nil, func(rec mdbx.TreeImageRecordV1) error {
-				out = append(out, rec)
+				out = append(out, cloneTreeImageRecord(rec))
 				return nil
 			})
 			logicalMDBXAssert(t, rErr == nil, "replay pass error: %v", rErr)

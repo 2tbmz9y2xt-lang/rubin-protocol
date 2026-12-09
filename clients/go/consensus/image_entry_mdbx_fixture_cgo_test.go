@@ -5,6 +5,7 @@ package consensus
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"reflect"
 	"sync/atomic"
@@ -224,15 +225,18 @@ func TestImageEntryFixtureCorruptAuthorityAndReadPrecedence(t *testing.T) {
 	logicalMDBXAssert(t, present, "valid pending authority absent")
 	encodedPending, err := validPending.Encode()
 	logicalMDBXAssert(t, err == nil, "encode valid pending: %v", err)
-	// Mutate pending_target_profile presence tag inside NONE/RECOVERY_REQUIRED so DecodeTreeAuthorityV1 rejects it.
-	rawNoPending := bytes.Clone(encodedPending)
-	innerLen := int(rawNoPending[20])<<8 | int(rawNoPending[21])
+	// Remove PendingTargetProfile while keeping the inner authority and carrier well-formed so DecodeTreeAuthorityV1 fails phase validation.
 	innerStart := 22
+	innerLen := int(binary.BigEndian.Uint32(encodedPending[18:22]))
 	noPendIdx := innerStart + innerLen - 5
-	logicalMDBXAssert(t, rawNoPending[noPendIdx] == 1, "expected pending tag 1 at %d got %d", noPendIdx, rawNoPending[noPendIdx])
-	rawNoPending[noPendIdx] = 0
+	logicalMDBXAssert(t, bytes.Equal(encodedPending[noPendIdx:innerStart+innerLen], []byte{1, byte(mdbx.StorageProfilePrunedV1), 0, 0, 0}), "unexpected outer options tail: %x", encodedPending[noPendIdx:innerStart+innerLen])
+	rawNoPending := make([]byte, 0, len(encodedPending)-1)
+	rawNoPending = append(rawNoPending, encodedPending[:noPendIdx]...)
+	rawNoPending = append(rawNoPending, 0)
+	rawNoPending = append(rawNoPending, encodedPending[noPendIdx+2:]...)
+	binary.BigEndian.PutUint32(rawNoPending[18:22], uint32(innerLen-1))
 	_, decErr := mdbx.DecodeTreeAuthorityV1(rawNoPending)
-	logicalMDBXAssert(t, decErr != nil, "corrupted NONE/RECOVERY_REQUIRED unexpectedly decoded")
+	logicalMDBXAssert(t, decErr != nil, "NONE/RECOVERY_REQUIRED without PendingTargetProfile unexpectedly decoded")
 
 	rawInnerVer2 := bytes.Clone(encodedPending)
 	rawInnerVer2[innerStart] = 2
