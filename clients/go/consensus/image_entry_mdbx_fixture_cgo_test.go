@@ -724,3 +724,90 @@ func TestImageEntryFixtureTerminalClosedPrewriteRefusals(t *testing.T) {
 		})
 	}
 }
+
+// TestImageEntryFixtureAbsentIntentCarrierCases pins the absent-intent carrier adoption of the
+// D3 retry and the D2 column coincides of the recovery_artifact column (RUBIN_MEMPOOL_POLICY.md
+// Section 6.4.1.8, rows D2-D3).
+func TestImageEntryFixtureAbsentIntentCarrierCases(t *testing.T) {
+	const archive = mdbx.StorageProfileArchiveV1
+	absent := &ImageEntryConfigV1{MaxAuthorityBytes: mdbx.MaxMetadataBytes}
+
+	// Case 1 (A2(b), R5 second sentence): a D3 retry with the outer intent absent adopts the
+	// retained carrier and commits the allocated g/g+1 pair with a live session.
+	t.Run("d3-retry-absent-intent-adopts-carrier", func(t *testing.T) {
+		store, owner := imageEntryNewStore(t)
+		intent := imageEntryIntent(archive)
+		imageEntrySeedAuthority(t, store, owner, imageEntryRetryEnvelope(intent, 3))
+		out := imageEntryRun(t, context.Background(), store, owner, &imageEntryTestView{current: true}, absent)
+		logicalMDBXAssert(t, out.CanonicalTruth == "NEW" && out.Err == nil, "absent-intent retry commits: %+v", out)
+		logicalMDBXAssert(t, out.Session != nil && out.Session.IsValid(), "absent-intent retry mints a live session: %+v", out)
+		envelope, present := imageEntryReadEnvelope(t, store)
+		a := envelope.Authority
+		logicalMDBXAssert(t, present && a.ActiveGenerationID == 1 && envelope.LagGenerationID == 2 && a.Replay != nil && a.Replay.TargetGenerationID == 3 && envelope.TargetLagGenerationID == 4 && a.NextGenerationID == 5, "absent-intent retry allocates g=3/g+1=4: %+v", envelope)
+		logicalMDBXAssert(t, envelope.SourceIntent != nil, "absent-intent retry preserves the retained carrier")
+		imageEntryAssertSessionLineage(t, out.Session, store, envelope)
+		for _, gen := range []uint64{3, 4} {
+			value, counterPresent := imageEntryMetaRow(t, store, 0x10, gen)
+			logicalMDBXAssert(t, counterPresent && isZeroBytes(value), "absent-intent retry writes the zero counter pair gen %d: %x", gen, value)
+		}
+	})
+
+	// Case 2a (A2(a), D2 recovery column): a D2 restart with the outer intent absent over a
+	// non-replacement checkpoint resumes with zero writes and an open Store.
+	t.Run("d2-restart-absent-intent-resumes", func(t *testing.T) {
+		store, owner := imageEntryNewStore(t)
+		plain := imageEntryIntent(archive)
+		carrier := logicalMDBXMust(plain.Encode())
+		imageEntrySeedAuthority(t, store, owner, imageEntryRestartEnvelope(t, plain, &mdbx.TreeSourceIntentV1{Kind: mdbx.TreeSourceIntentImageV1, Payload: carrier}))
+		before, _ := imageEntryReadEnvelope(t, store)
+		view := &imageEntryTestView{current: true}
+		out := imageEntryRun(t, context.Background(), store, owner, view, absent)
+		logicalMDBXAssert(t, out.CanonicalTruth == "OLD" && out.Result == "" && out.Err == nil, "absent-intent restart resumes: %+v", out)
+		logicalMDBXAssert(t, out.Session == nil, "absent-intent restart mints no session")
+		logicalMDBXAssert(t, view.protects == 0 && view.releases == 0 && view.versionReads == 0, "absent-intent restart acquires no guard: %d/%d/%d", view.protects, view.releases, view.versionReads)
+		after, present := imageEntryReadEnvelope(t, store)
+		logicalMDBXAssert(t, present && reflect.DeepEqual(before, after), "absent-intent restart wrote nothing")
+		imageEntryStoreOpen(t, store)
+	})
+
+	// Case 2b (R5, D2 recovery column): a replacement checkpoint with the declaration true and
+	// the outer intent absent refuses with recovery_artifact.
+	t.Run("d2-replacement-absent-intent-declared-refuses", func(t *testing.T) {
+		store, owner := imageEntryNewStore(t)
+		replacement := testValidImageSourceIntent(archive, true, ImageReplacementEconomyV1)
+		imageEntrySeedAuthority(t, store, owner, imageEntryRestartEnvelope(t, replacement, nil))
+		before, _ := imageEntryReadEnvelope(t, store)
+		view := &imageEntryTestView{current: true}
+		cfg := &ImageEntryConfigV1{MaxAuthorityBytes: mdbx.MaxMetadataBytes, HasOuterOwner: true}
+		out := imageEntryRun(t, context.Background(), store, owner, view, cfg)
+		imageEntryAssertRefusalOld(t, out, replayEntryRecovery, view, 0, 0, store, before, true, "replacement checkpoint absent intent")
+	})
+
+	// Case 3 (R2(b) coinciding case 3): a replacement checkpoint whose DatabaseID is unequal to
+	// meta 0x03 with the outer intent absent takes the canonical column over the recovery column.
+	// The in-store carrier stays absent: a replacement carrier is invalid for classification.
+	t.Run("d2-replacement-foreign-db-id-canonical-wins", func(t *testing.T) {
+		store, owner := imageEntryNewStore(t)
+		replacement := testValidImageSourceIntent(archive, true, ImageReplacementEconomyV1)
+		replacement.DatabaseID = testHashByte(0x99)
+		imageEntrySeedAuthority(t, store, owner, imageEntryRestartEnvelope(t, replacement, nil))
+		before, _ := imageEntryReadEnvelope(t, store)
+		view := &imageEntryTestView{current: true}
+		cfg := &ImageEntryConfigV1{MaxAuthorityBytes: mdbx.MaxMetadataBytes, HasOuterOwner: true}
+		out := imageEntryRun(t, context.Background(), store, owner, view, cfg)
+		imageEntryAssertRefusalOld(t, out, selectedSideIntegrity, view, 0, 0, store, before, true, "replacement checkpoint foreign database id")
+	})
+
+	// Case 4 (D3 row, own member): a declaration true with the outer intent absent refuses on the
+	// retry route before the carrier is read, pinning the declaration check itself.
+	t.Run("d3-declared-outer-owner-absent-intent-refuses", func(t *testing.T) {
+		store, owner := imageEntryNewStore(t)
+		intent := imageEntryIntent(archive)
+		imageEntrySeedAuthority(t, store, owner, imageEntryRetryEnvelope(intent, 3))
+		before, _ := imageEntryReadEnvelope(t, store)
+		view := &imageEntryTestView{current: true}
+		cfg := &ImageEntryConfigV1{MaxAuthorityBytes: mdbx.MaxMetadataBytes, HasOuterOwner: true}
+		out := imageEntryRun(t, context.Background(), store, owner, view, cfg)
+		imageEntryAssertRefusalOld(t, out, replayEntryRecovery, view, 0, 0, store, before, true, "declared outer owner absent intent")
+	})
+}

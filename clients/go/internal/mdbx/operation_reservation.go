@@ -110,9 +110,9 @@ type OperationAccount struct {
 	shared *operationAccountState
 }
 
-// IsLaneOperationV1 reports whether this account is an open LaneOperation account.
-// It returns false for a nil account, a zero-value account, and a TreeOperation account.
-// It performs no state mutation and acquires no lock.
+// IsLaneOperationV1 reports the account kind: true exactly for a non-nil account created for
+// LaneOperation; it does not report whether the account is still open. It performs no state
+// mutation and acquires no lock.
 func (a *OperationAccount) IsLaneOperationV1() bool {
 	if a == nil || a.shared == nil {
 		return false

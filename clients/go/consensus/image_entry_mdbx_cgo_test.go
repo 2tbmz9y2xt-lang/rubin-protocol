@@ -1511,6 +1511,7 @@ func TestImageEntryConcurrentIndependentStores(t *testing.T) {
 	}
 	intent := imageEntryIntent(mdbx.StorageProfileArchiveV1)
 	results := make([]ImageEntryOutcomeV1, n)
+	acctErrs := make([]error, n)
 	var wg, ready sync.WaitGroup
 	ready.Add(n)
 	start, arrived, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
@@ -1520,7 +1521,12 @@ func TestImageEntryConcurrentIndependentStores(t *testing.T) {
 			defer wg.Done()
 			ready.Done()
 			<-start
-			results[i] = imageEntryRun(t, context.Background(), worlds[i].store, worlds[i].owner, &imageEntryTestView{current: true}, imageEntryCfg(intent))
+			// No t.* call may run here (testing.T.Fatal* is test-goroutine only), so the
+			// ENTRY run is inlined and the account error is recorded for the test goroutine.
+			acctErrs[i] = worlds[i].owner.WithOperation(mdbx.LaneOperation, func(account *mdbx.OperationAccount) error {
+				results[i] = NewImageEntryOwnerV1().EnterImageTargetMDBX(context.Background(), worlds[i].store, account, &imageEntryTestView{current: true}, imageEntryCfg(intent))
+				return nil
+			})
 		}(i)
 	}
 	go func() { ready.Wait(); close(arrived) }()
@@ -1541,6 +1547,7 @@ func TestImageEntryConcurrentIndependentStores(t *testing.T) {
 		t.Fatal("concurrent ENTRY attempts did not complete within the wait")
 	}
 	for i := range worlds {
+		logicalMDBXAssert(t, acctErrs[i] == nil, "store %d entry account: %v", i, acctErrs[i])
 		logicalMDBXAssert(t, results[i].CanonicalTruth == "NEW", "store %d committed independently: %+v", i, results[i])
 		logicalMDBXAssert(t, results[i].Session != nil && results[i].Session.IsValid(), "store %d minted its own session", i)
 		envelope, present := imageEntryReadEnvelope(t, worlds[i].store)

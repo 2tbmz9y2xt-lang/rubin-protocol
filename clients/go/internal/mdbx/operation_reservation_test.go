@@ -597,7 +597,7 @@ func TestOperationReservationOwnerSurface(t *testing.T) {
 	if !slices.Equal(own.imports, []string{`"errors"`, `"sync"`}) {
 		t.Fatalf("surface imports: %v", own.imports)
 	}
-	if !slices.Equal(own.exports, []string{"IsOperationReservationCapacity", "LaneMaxBytes", "LaneOperation", "MaxOperationDataBytes", "MinReservationLimit", "NewOperationReservationOwner", "OperationAccount", "OperationKind", "OperationReservationOwner", "PrecheckV1", "TreeLaneMaxBytes", "TreeOperation", "WithGrowingReservationV1", "WithOperation", "WithPhaseReservationV1", "WithReservation", "WithReservation"}) {
+	if !slices.Equal(own.exports, []string{"IsLaneOperationV1", "IsOperationReservationCapacity", "LaneMaxBytes", "LaneOperation", "MaxOperationDataBytes", "MinReservationLimit", "NewOperationReservationOwner", "OperationAccount", "OperationKind", "OperationReservationOwner", "PrecheckV1", "TreeLaneMaxBytes", "TreeOperation", "WithGrowingReservationV1", "WithOperation", "WithPhaseReservationV1", "WithReservation", "WithReservation"}) {
 		t.Fatalf("surface exports: %v", own.exports)
 	}
 	if len(own.fields) != 0 {
@@ -620,6 +620,32 @@ func accountRun(t *testing.T, label string, owner *OperationReservationOwner, ki
 func accountHeld(a *OperationAccount) uint64 {
 	held, _ := accountState(a)
 	return held
+}
+
+// TestIsLaneOperationV1 pins the account-kind probe: true exactly for LaneOperation accounts,
+// open or closed, and false for a nil, a zero-value and a TreeOperation account.
+func TestIsLaneOperationV1(t *testing.T) {
+	var nilAccount *OperationAccount
+	zeroAccount := &OperationAccount{}
+	if nilAccount.IsLaneOperationV1() || zeroAccount.IsLaneOperationV1() {
+		t.Fatal("nil and zero-value accounts are not LaneOperation")
+	}
+	owner := reservationOwner(t, MinReservationLimit)
+	accountRun(t, "open tree", owner, TreeOperation, func(a *OperationAccount) {
+		if a.IsLaneOperationV1() {
+			t.Fatal("open TreeOperation account reported as LaneOperation")
+		}
+	})
+	accountRun(t, "open lane", owner, LaneOperation, func(a *OperationAccount) {
+		if !a.IsLaneOperationV1() {
+			t.Fatal("open LaneOperation account not reported")
+		}
+	})
+	var closed *OperationAccount
+	accountRun(t, "capture lane", owner, LaneOperation, func(a *OperationAccount) { closed = a })
+	if !closed.IsLaneOperationV1() {
+		t.Fatal("closed LaneOperation account not reported")
+	}
 }
 
 // TestOperationPrecheckV1 protects the one gross replay charge, distinct from
