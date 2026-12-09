@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -113,14 +114,21 @@ func TestDigestFixturesPropagatesListError(t *testing.T) {
 
 func TestDigestFixturesReturnsReadError(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "CV-A.json")
-	if err := os.WriteFile(path, []byte(`{"gate":"CV-PARSE"}`), 0o000); err != nil {
-		t.Fatalf("write: %v", err)
+	t.Chdir(dir) // Keep the socket address shorter than the Unix path limit.
+	const name = "CV-A.json"
+	listener, err := net.Listen("unix", name)
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
-
-	if _, err := digestFixtures(dir); err == nil {
-		t.Fatalf("expected error")
+	t.Cleanup(func() { _ = listener.Close() })
+	names, err := listFixtureNames(dir)
+	if err != nil || len(names) != 1 || names[0] != name {
+		t.Fatalf("fixture not listed: %v, %v", names, err)
+	}
+	digest, err := digestFixtures(dir)
+	var pathErr *os.PathError
+	if digest != "" || !errors.As(err, &pathErr) || pathErr.Path != name || pathErr.Op != "open" {
+		t.Fatalf("digest = %q, err = %v; want the listed fixture's open error", digest, err)
 	}
 }
 
