@@ -74,7 +74,6 @@ func NewImageEntryOwnerV1() *ImageEntryOwnerV1 {
 
 // imageEntryCall is one invocation's callback state.
 type imageEntryCall struct {
-	owner      *ImageEntryOwnerV1
 	config     *ImageEntryConfigV1
 	intent     ImageSourceIntentV1
 	hasIntent  bool
@@ -152,7 +151,7 @@ func (o *ImageEntryOwnerV1) EnterImageTargetMDBX(
 		return out
 	}
 	call := &imageEntryCall{
-		owner: o, config: config, store: store, ctx: ctx,
+		config: config, store: store, ctx: ctx,
 		hasIntent: config.OuterIntent != nil,
 	}
 	if config.OuterIntent != nil {
@@ -233,12 +232,11 @@ func entryContextNil(ctx context.Context) bool {
 // projection (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func projectAttempt(out ImageEntryOutcomeV1, call *imageEntryCall, truth mdbx.CommitTruth, stage mdbx.UpdateStage, callErr error) ImageEntryOutcomeV1 {
 	out.Truth, out.Stage, out.Err = truth, stage, callErr
-	switch callErr {
-	case nil:
-	case errImageEntryResume:
+	switch {
+	case callErr == errImageEntryResume:
 		// Only exactly the planner's stop value is a restart; a joined abort is not.
 		out.Err = nil
-	default:
+	case callErr != nil:
 		out.Result = imageEntryRefusalClassFrom(call.plannerErr, callErr)
 	}
 	return out
@@ -339,31 +337,15 @@ func (c *imageEntryCall) firstInstall(view ReplayHeaderCandidateView148V1) (mdbx
 // is fixed by the envelope shape alone; D5 is cut before any damage check.
 func (c *imageEntryCall) presentAuthority(reader *mdbx.Reader, envelope mdbx.TreeAuthorityV1, view ReplayHeaderCandidateView148V1) (mdbx.TreeImagePublicationV1, error) {
 	switch {
-	case isD2Row(envelope):
+	case envelope.SourceKind == mdbx.TreeSourceImageV1 && envelope.Authority.Phase == mdbx.StoragePhaseReplayV1:
 		return c.dispatchD2(reader, envelope)
-	case isD3Row(envelope):
+	case envelope.Authority.Phase == mdbx.StoragePhaseNoneV1 && envelope.Authority.Lifecycle == mdbx.StorageLifecycleRecoveryRequiredV1 && envelope.SourceIntent != nil:
 		return c.dispatchD3(reader, envelope, view)
-	case isD4Row(envelope):
+	case envelope.Authority.Phase == mdbx.StoragePhasePruneGCV1 && envelope.SourceIntent != nil:
 		return c.dispatchD4(reader, envelope)
 	default:
 		return mdbx.TreeImagePublicationV1{}, entryRecoveryRefusal("no entry on this Store state")
 	}
-}
-
-// isD2Row reports the D2 row: REPLAY with IMAGE source.
-func isD2Row(envelope mdbx.TreeAuthorityV1) bool {
-	return envelope.SourceKind == mdbx.TreeSourceImageV1 && envelope.Authority.Phase == mdbx.StoragePhaseReplayV1
-}
-
-// isD3Row reports the D3 row: NONE/RECOVERY_REQUIRED holding a carrier.
-func isD3Row(envelope mdbx.TreeAuthorityV1) bool {
-	a := envelope.Authority
-	return a.Phase == mdbx.StoragePhaseNoneV1 && a.Lifecycle == mdbx.StorageLifecycleRecoveryRequiredV1 && envelope.SourceIntent != nil
-}
-
-// isD4Row reports the D4 row: PRUNE_GC holding a carrier.
-func isD4Row(envelope mdbx.TreeAuthorityV1) bool {
-	return envelope.Authority.Phase == mdbx.StoragePhasePruneGCV1 && envelope.SourceIntent != nil
 }
 
 // dispatchD2 handles the D2 row: the canonical integrity column first, then the recovery_artifact

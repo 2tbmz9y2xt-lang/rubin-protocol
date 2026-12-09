@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"math"
-	"path/filepath"
 	"reflect"
 	"testing"
 
@@ -42,7 +41,7 @@ func imageEntryStoreOpen(t *testing.T, store *mdbx.Store) {
 // imageEntryAssertRefusalOldConsumed asserts the refusal tuple of an abort that consumed the
 // Store handle (OLD/prewrite, class, retained error, no session, zero guards). Unlike
 // imageEntryAssertRefusalOld it skips the post-entry envelope read a consumed handle cannot serve.
-func imageEntryAssertRefusalOldConsumed(t *testing.T, out ImageEntryOutcomeV1, class string, view imageEntryGuardCounts, store *mdbx.Store, label string) {
+func imageEntryAssertRefusalOldConsumed(t *testing.T, out ImageEntryOutcomeV1, class string, view *imageEntryTestView, store *mdbx.Store, label string) {
 	t.Helper()
 	logicalMDBXAssert(t, out.CanonicalTruth == "OLD", "%s refuses OLD: %+v", label, out)
 	logicalMDBXAssert(t, out.Truth == mdbx.CommitTruthOld && out.Stage == mdbx.UpdateStagePrewrite, "%s raw tuple: %+v", label, out)
@@ -50,8 +49,7 @@ func imageEntryAssertRefusalOldConsumed(t *testing.T, out ImageEntryOutcomeV1, c
 	logicalMDBXAssert(t, out.Err != nil, "%s keeps its error", label)
 	logicalMDBXAssert(t, out.Session == nil, "%s mints no session", label)
 	if view != nil {
-		gotP, gotR := view.viewCounts()
-		logicalMDBXAssert(t, gotP == 0 && gotR == 0, "%s guard counts: %d/%d", label, gotP, gotR)
+		logicalMDBXAssert(t, view.protects == 0 && view.releases == 0, "%s guard counts: %d/%d", label, view.protects, view.releases)
 	}
 	imageEntryStoreConsumed(t, store)
 }
@@ -91,13 +89,7 @@ func TestImageEntryFixtureRetryRejection(t *testing.T) {
 	bad.Version = 0
 	view := &imageEntryTestView{current: true}
 	out := imageEntryRun(t, context.Background(), store, owner, view, imageEntryCfg(bad))
-	logicalMDBXAssert(t, out.CanonicalTruth == "OLD" && out.Err != nil, "retry rejection: %+v", out)
-	logicalMDBXAssert(t, out.Result == replayEntryRecovery, "retry rejection class: %q", out.Result)
-	logicalMDBXAssert(t, out.Session == nil, "retry rejection mints no session")
-	logicalMDBXAssert(t, view.protects == 0, "retry rejection refuses before the guard: %d", view.protects)
-	after, _ := imageEntryReadEnvelope(t, store)
-	logicalMDBXAssert(t, reflect.DeepEqual(before, after), "retry rejection wrote nothing")
-	imageEntryStoreOpen(t, store)
+	imageEntryAssertRefusalOld(t, out, replayEntryRecovery, view, 0, 0, store, before, true, "retry rejection")
 }
 
 // TestImageEntryCorruptAuthorityClosesStoreWithoutGuard exercises a malformed 0x02: EngineIntegrity,
@@ -170,14 +162,7 @@ func TestImageEntryOuterIntentConflictsWithCarrierRefuses(t *testing.T) {
 	before, _ := imageEntryReadEnvelope(t, store)
 	view := &imageEntryTestView{current: true}
 	out := imageEntryRun(t, context.Background(), store, owner, view, imageEntryCfg(other))
-	logicalMDBXAssert(t, out.CanonicalTruth == "OLD", "conflicting intent is OLD: %+v", out)
-	logicalMDBXAssert(t, out.Result == replayEntryRecovery, "conflicting intent class: %q", out.Result)
-	logicalMDBXAssert(t, out.Err != nil, "conflicting intent keeps its error: %+v", out)
-	logicalMDBXAssert(t, out.Session == nil, "conflicting intent mints no session")
-	logicalMDBXAssert(t, view.protects == 0 && view.releases == 0, "conflicting intent refuses before the guard: %d/%d", view.protects, view.releases)
-	after, _ := imageEntryReadEnvelope(t, store)
-	logicalMDBXAssert(t, reflect.DeepEqual(before, after), "conflicting intent wrote nothing")
-	imageEntryStoreOpen(t, store)
+	imageEntryAssertRefusalOld(t, out, replayEntryRecovery, view, 0, 0, store, before, true, "conflicting intent")
 }
 
 // TestImageEntryMalformedCarrierRefuses seeds a retry envelope whose retained carrier is not
@@ -195,26 +180,7 @@ func TestImageEntryMalformedCarrierRefuses(t *testing.T) {
 	before, _ := imageEntryReadEnvelope(t, store)
 	view := &imageEntryTestView{current: true}
 	out := imageEntryRun(t, context.Background(), store, owner, view, imageEntryCfg(intent))
-	logicalMDBXAssert(t, out.CanonicalTruth == "OLD", "malformed carrier is OLD: %+v", out)
-	logicalMDBXAssert(t, out.Result == selectedSideIntegrity, "malformed carrier class: %q", out.Result)
-	logicalMDBXAssert(t, out.Session == nil, "malformed carrier mints no session")
-	after, _ := imageEntryReadEnvelope(t, store)
-	logicalMDBXAssert(t, reflect.DeepEqual(before, after), "malformed carrier wrote nothing")
-	imageEntryStoreOpen(t, store)
-}
-
-// imageEntryNewStoreAtPath creates an exact-empty Store and also returns its on-disk path so
-// a test can reopen it after a crossing closed the handle.
-func imageEntryNewStoreAtPath(t *testing.T) (*mdbx.Store, *mdbx.OperationReservationOwner, string) {
-	t.Helper()
-	cfg := mdbx.ConfigV1{Lower: 1 << 20, Now: 2 << 20, Upper: 256 << 20, Growth: 1 << 20, Shrink: 2 << 20, PageSize: 4096, MaxReaders: 492}
-	path := filepath.Join(t.TempDir(), "image-entry")
-	store, err := mdbx.CreateTreeV1(path, cfg, imageEntryDB)
-	logicalMDBXAssert(t, err == nil, "create tree store: %v", err)
-	owner, err := mdbx.NewOperationReservationOwner(mdbx.MinReservationLimit)
-	logicalMDBXAssert(t, err == nil, "reservation owner: %v", err)
-	t.Cleanup(func() { _ = store.Close() })
-	return store, owner, path
+	imageEntryAssertRefusalOld(t, out, selectedSideIntegrity, view, 0, 0, store, before, true, "malformed carrier")
 }
 
 // TestImageEntryFixtureCrossingTruths exercises the fault-injection crossing matrix on both paths:
@@ -390,7 +356,7 @@ func TestImageEntryFixtureRetryEnvelopePutEIOConsumesStoreWithoutLatch(t *testin
 				logicalMDBXAssert(t, !present, "%s left the preimage unchanged", name)
 			}
 			for _, gen := range []uint64{3, 4} {
-				_, counterPresent := imageEntryCounter(t, reopened, gen)
+				_, counterPresent := imageEntryMetaRow(t, reopened, 0x10, gen)
 				logicalMDBXAssert(t, !counterPresent, "%s left counter %d unwritten", name, gen)
 			}
 		})
@@ -475,10 +441,8 @@ func TestImageEntryClassificationCorpus(t *testing.T) {
 		store, owner := imageEntryNewStore(t)
 		pruned := imageEntryIntent(mdbx.StorageProfilePrunedV1)
 		cp := testValidCheckpoint(pruned, mdbx.TreeProgressCompleteV1, true, nil)
-		payload, err := cp.Encode()
-		logicalMDBXMust2(payload, err)
-		carrier, err := pruned.Encode()
-		logicalMDBXMust2(carrier, err)
+		payload := logicalMDBXMust(cp.Encode())
+		carrier := logicalMDBXMust(pruned.Encode())
 		imageEntrySeedAuthority(t, store, owner, imageEntryReplayEnvelope(mdbx.StorageProfilePrunedV1, pruned.Target, mdbx.TreeProgressV1{Kind: mdbx.TreeProgressCompleteV1, Payload: payload}, &mdbx.TreeSourceIntentV1{Kind: mdbx.TreeSourceIntentImageV1, Payload: carrier}))
 		out := imageEntryRun(t, context.Background(), store, owner, &imageEntryTestView{current: true}, imageEntryCfg(pruned))
 		logicalMDBXAssert(t, out.CanonicalTruth == "OLD" && out.Session == nil, "d2 complete: %+v", out)
