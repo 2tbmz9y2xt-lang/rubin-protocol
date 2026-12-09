@@ -230,10 +230,8 @@ func (c *imageEntryCall) emptyAuthority(reader *mdbx.Reader, view ReplayHeaderCa
 		// Outer intent failing Validate takes the missing-choice class (recovery_artifact).
 		return mdbx.TreeImagePublicationV1{}, &selectedSideFailure{result: replayEntryRecovery, cause: err}
 	}
-	if disagree, err := entryDatabaseIDDisagrees(reader, c.intent.DatabaseID); err != nil {
+	if err := entryDatabaseIDMismatch(reader, c.intent.DatabaseID, replayEntryRecovery, "outer intent database ID disagrees with meta 0x03"); err != nil {
 		return mdbx.TreeImagePublicationV1{}, err
-	} else if disagree {
-		return mdbx.TreeImagePublicationV1{}, entryClassRefusal(replayEntryRecovery, "outer intent database ID disagrees with meta 0x03")
 	}
 	if err := c.checkOuterOwner(c.intent.Replacement); err != nil {
 		return mdbx.TreeImagePublicationV1{}, err
@@ -308,11 +306,10 @@ func (c *imageEntryCall) d2PersistedDamage(reader *mdbx.Reader, envelope mdbx.Tr
 	if classification.Route == ImageSourceRouteInvalidAuthorityV1 {
 		return ImageCheckpointV1{}, entryClassRefusal(selectedSideIntegrity, "persisted authority damage")
 	}
-	cp, decodeErr := DecodeImageCheckpointV1(envelope.Progress.Payload)
-	if decodeErr != nil {
-		return ImageCheckpointV1{}, entryClassRefusal(selectedSideIntegrity, "persisted checkpoint does not decode")
-	}
-	if err := entryDatabaseIDMismatch(reader, cp.OriginalSourceIntent.DatabaseID); err != nil {
+	// The classifier decoded this exact payload: a checkpoint that does not decode is
+	// InvalidAuthority and was refused above, so this decode cannot fail.
+	cp, _ := DecodeImageCheckpointV1(envelope.Progress.Payload)
+	if err := entryDatabaseIDMismatch(reader, cp.OriginalSourceIntent.DatabaseID, selectedSideIntegrity, "persisted intent database ID disagrees with meta 0x03"); err != nil {
 		return ImageCheckpointV1{}, err
 	}
 	return cp, nil
@@ -378,11 +375,10 @@ func (c *imageEntryCall) d34PersistedDamage(reader *mdbx.Reader, envelope mdbx.T
 	if classification.Route == ImageSourceRouteInvalidAuthorityV1 {
 		return ImageSourceIntentV1{}, entryClassRefusal(selectedSideIntegrity, "persisted authority damage")
 	}
-	carrier, decodeErr := DecodeImageSourceIntentV1(envelope.SourceIntent.Payload)
-	if decodeErr != nil {
-		return ImageSourceIntentV1{}, entryClassRefusal(selectedSideIntegrity, "persisted carrier does not decode")
-	}
-	if err := entryDatabaseIDMismatch(reader, carrier.DatabaseID); err != nil {
+	// The classifier decoded this exact payload: a carrier that does not decode is
+	// InvalidAuthority and was refused above, so this decode cannot fail.
+	carrier, _ := DecodeImageSourceIntentV1(envelope.SourceIntent.Payload)
+	if err := entryDatabaseIDMismatch(reader, carrier.DatabaseID, selectedSideIntegrity, "persisted intent database ID disagrees with meta 0x03"); err != nil {
 		return ImageSourceIntentV1{}, err
 	}
 	return carrier, nil
@@ -393,15 +389,16 @@ func entryClassRefusal(result, cause string) error {
 	return &selectedSideFailure{result: result, cause: errors.New(cause)}
 }
 
-// entryDatabaseIDMismatch reports the canonical-integrity refusal of a persisted IMAGE intent
-// whose DatabaseID is unequal to the required retained database-identity row 0x03.
-func entryDatabaseIDMismatch(reader *mdbx.Reader, dbID [32]byte) error {
+// entryDatabaseIDMismatch reports the refusal of an IMAGE intent whose DatabaseID is unequal to
+// the required retained database-identity row 0x03 with the caller's logical class and cause;
+// the reader-error propagation is shared by the D1 and D2-D4 callers.
+func entryDatabaseIDMismatch(reader *mdbx.Reader, dbID [32]byte, result, cause string) error {
 	disagree, err := entryDatabaseIDDisagrees(reader, dbID)
 	if err != nil {
 		return err
 	}
 	if disagree {
-		return entryClassRefusal(selectedSideIntegrity, "persisted intent database ID disagrees with meta 0x03")
+		return entryClassRefusal(result, cause)
 	}
 	return nil
 }

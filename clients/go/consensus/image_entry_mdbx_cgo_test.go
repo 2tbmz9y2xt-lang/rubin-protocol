@@ -1082,21 +1082,27 @@ func TestImageEntryRetryOrderingPins(t *testing.T) {
 		view  func(t *testing.T) ReplayHeaderCandidateView148V1
 		extra func(t *testing.T, out ImageEntryOutcomeV1, view ReplayHeaderCandidateView148V1)
 	}{
-		{"nil-release", selectedSideInvariant, nil, func(*testing.T) ReplayHeaderCandidateView148V1 { return &imageEntryTestView{nilRelease: true} },
+		{
+			"nil-release", selectedSideInvariant, nil, func(*testing.T) ReplayHeaderCandidateView148V1 { return &imageEntryTestView{nilRelease: true} },
 			func(t *testing.T, _ ImageEntryOutcomeV1, view ReplayHeaderCandidateView148V1) {
 				logicalMDBXAssert(t, view.(*imageEntryTestView).protects == 1, "nil release refuses inside the guard acquisition: %d", view.(*imageEntryTestView).protects)
-			}},
+			},
+		},
 		{"stale-guard", replayEntryStale, nil, func(*testing.T) ReplayHeaderCandidateView148V1 { return &imageEntryTestView{current: false} }, nil},
 		{"cancel-after-guard", imageEntryCancelled, nil, nil, nil},
-		{"exhaustion-precedes-ceiling", selectedSideInvariant, imageEntryCfgAt(intent, 100), func(*testing.T) ReplayHeaderCandidateView148V1 { return &imageEntryTestView{current: true} },
+		{
+			"exhaustion-precedes-ceiling", selectedSideInvariant, imageEntryCfgAt(intent, 100), func(*testing.T) ReplayHeaderCandidateView148V1 { return &imageEntryTestView{current: true} },
 			func(t *testing.T, out ImageEntryOutcomeV1, _ ReplayHeaderCandidateView148V1) {
 				logicalMDBXAssert(t, out.Result != selectedSideCapacity, "exhaustion is not storage_capacity: %q", out.Result)
-			}},
-		{"exhaustion-precedes-native-capacity", selectedSideInvariant, nil, func(*testing.T) ReplayHeaderCandidateView148V1 { return &imageEntryTestView{current: true} },
+			},
+		},
+		{
+			"exhaustion-precedes-native-capacity", selectedSideInvariant, nil, func(*testing.T) ReplayHeaderCandidateView148V1 { return &imageEntryTestView{current: true} },
 			func(t *testing.T, out ImageEntryOutcomeV1, _ ReplayHeaderCandidateView148V1) {
 				var engine *mdbx.EngineError
 				logicalMDBXAssert(t, !errors.As(out.Err, &engine), "planner refusal carries no native engine error: %v", out.Err)
-			}},
+			},
+		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			store, owner := imageEntryNewStore(t)
@@ -1360,6 +1366,51 @@ func TestImageEntryCeilingBoundary(t *testing.T) {
 	view := &imageEntryTestView{current: true}
 	out = imageEntryRun(t, context.Background(), over, overOwner, view, imageEntryCfgAt(intent, ceiling-1))
 	imageEntryAssertRefusalOld(t, out, selectedSideCapacity, view, 1, 1, over, before, true, "ceiling-plus-one")
+}
+
+// TestImageEntryRetryAuthorityExceedsLocalCeilingRefuses refuses a post-drain retry whose encoded
+// authority exceeds the local ceiling with storage_capacity after the guard and zero writes
+// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func TestImageEntryRetryAuthorityExceedsLocalCeilingRefuses(t *testing.T) {
+	store, owner := imageEntryNewStore(t)
+	intent := imageEntryIntent(mdbx.StorageProfileArchiveV1)
+	imageEntrySeedAuthority(t, store, owner, imageEntryRetryEnvelope(intent, 3))
+	before, _ := imageEntryReadEnvelope(t, store)
+	view := &imageEntryTestView{current: true}
+	out := imageEntryRun(t, context.Background(), store, owner, view, imageEntryCfgAt(intent, 100))
+	imageEntryAssertRefusalOld(t, out, selectedSideCapacity, view, 1, 1, store, before, true, "retry ceiling refusal")
+}
+
+// TestImageEntryEncodeEnvelopeLatchesIntegrityOnMalformedCheckpoint pins the encodeEnvelope error
+// mapping: a positively malformed checkpoint latches canonical integrity. Every end-to-end path
+// validates the intent upstream and encodes a well-formed initial checkpoint, so no store case
+// reaches this branch.
+func TestImageEntryEncodeEnvelopeLatchesIntegrityOnMalformedCheckpoint(t *testing.T) {
+	_, err := (&imageEntryCall{}).encodeEnvelope(mdbx.TreeAuthorityV1{}, ImageCheckpointV1{Version: 2, Status: mdbx.TreeProgressPartialV1}, true)
+	failure, ok := err.(*selectedSideFailure)
+	logicalMDBXAssert(t, ok && failure.result == selectedSideIntegrity && errors.Is(failure.cause, errImageCheckpointInvalid), "malformed checkpoint latches integrity: %v", err)
+}
+
+// TestImageEntryPublicationReplayPropagatesYieldError pins the Replay closure's yield-error
+// propagation on the real first-install publication: the first yield failure is returned verbatim
+// and iteration stops. The native sink admits and funds every ENTRY record, so no end-to-end pass
+// reaches this branch.
+func TestImageEntryPublicationReplayPropagatesYieldError(t *testing.T) {
+	store, _ := imageEntryNewStore(t)
+	intent := imageEntryIntent(mdbx.StorageProfileArchiveV1)
+	call := &imageEntryCall{config: imageEntryCfg(intent), intent: intent, hasIntent: true, ctx: context.Background()}
+	view := &imageEntryTestView{current: true}
+	var pub mdbx.TreeImagePublicationV1
+	err := store.View(func(r *mdbx.Reader) error {
+		var perr error
+		pub, perr = call.planner(view)(r)
+		return perr
+	})
+	logicalMDBXAssert(t, err == nil && pub.Tag == 1 && pub.RecordLimit == 6, "planner built the first-install publication: %v %+v", err, pub)
+	sentinel := errors.New("yield fails")
+	yielded := 0
+	rerr := pub.Replay(nil, func(mdbx.TreeImageRecordV1) error { yielded++; return sentinel })
+	logicalMDBXAssert(t, rerr == sentinel && yielded == 1, "Replay returns the first yield error and stops: %v yielded=%d", rerr, yielded)
 }
 
 // ---- Projection and class mapping ----
