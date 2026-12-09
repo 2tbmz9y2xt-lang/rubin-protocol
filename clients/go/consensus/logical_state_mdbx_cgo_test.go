@@ -1124,17 +1124,147 @@ func imageEntryDormantCensus(t *testing.T, fset *token.FileSet, files []*ast.Fil
 	return obj
 }
 
+func imageEntryConsensusImports(file *ast.File) (map[string]bool, bool) {
+	aliases, dot := map[string]bool{}, false
+	for _, imp := range file.Imports {
+		if strings.Trim(imp.Path.Value, "\"`") != "github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus" {
+			continue
+		}
+		switch {
+		case imp.Name == nil:
+			aliases["consensus"] = true
+		case imp.Name.Name == ".":
+			dot = true
+		case imp.Name.Name != "_":
+			aliases[imp.Name.Name] = true
+		}
+	}
+	return aliases, dot
+}
+
+func imageEntryMarkIdents(skip map[*ast.Ident]bool, ids ...*ast.Ident) {
+	for _, id := range ids {
+		skip[id] = true
+	}
+}
+
+func imageEntryMarkNonDotRef(node ast.Node, skip map[*ast.Ident]bool) {
+	switch n := node.(type) {
+	case *ast.SelectorExpr:
+		skip[n.Sel] = true
+	case *ast.Field:
+		imageEntryMarkIdents(skip, n.Names...)
+	case *ast.ValueSpec:
+		imageEntryMarkIdents(skip, n.Names...)
+	case *ast.TypeSpec:
+		skip[n.Name] = true
+	case *ast.FuncDecl:
+		skip[n.Name] = true
+	case *ast.KeyValueExpr:
+		if id, ok := n.Key.(*ast.Ident); ok {
+			skip[id] = true
+		}
+	}
+}
+
+func imageEntryUnresolvedIdent(id *ast.Ident, uses *types.Info) bool {
+	return id.Name == "EnterImageMDBX" && uses.Uses[id] == nil && uses.Defs[id] == nil
+}
+
+func imageEntryUnresolvedSelector(node ast.Node, aliases map[string]bool, uses *types.Info) (token.Pos, bool) {
+	sel, ok := node.(*ast.SelectorExpr)
+	if !ok || !imageEntryUnresolvedIdent(sel.Sel, uses) {
+		return token.NoPos, false
+	}
+	pkgID, ok := sel.X.(*ast.Ident)
+	if !ok || !aliases[pkgID.Name] {
+		return token.NoPos, false
+	}
+	return sel.Sel.Pos(), true
+}
+
+func imageEntryUnresolvedDotRef(node ast.Node, dot bool, skip map[*ast.Ident]bool, uses *types.Info) (token.Pos, bool) {
+	if !dot {
+		return token.NoPos, false
+	}
+	id, ok := node.(*ast.Ident)
+	if !ok || skip[id] || !imageEntryUnresolvedIdent(id, uses) {
+		return token.NoPos, false
+	}
+	return id.Pos(), true
+}
+
+func imageEntryExternalFileRef(file *ast.File, uses *types.Info, entryObj types.Object) (token.Pos, bool) {
+	aliases, dot := imageEntryConsensusImports(file)
+	hasImport := len(aliases) > 0 || dot
+	skip := map[*ast.Ident]bool{}
+	found := token.NoPos
+	ast.Inspect(file, func(node ast.Node) bool {
+		if found.IsValid() {
+			return false
+		}
+		if id, ok := node.(*ast.Ident); ok && uses.Uses[id] == entryObj {
+			found = id.Pos()
+			return false
+		}
+		if !hasImport {
+			return true
+		}
+		imageEntryMarkNonDotRef(node, skip)
+		if pos, hit := imageEntryUnresolvedSelector(node, aliases, uses); hit {
+			found = pos
+			return false
+		}
+		if pos, hit := imageEntryUnresolvedDotRef(node, dot, skip, uses); hit {
+			found = pos
+			return false
+		}
+		return true
+	})
+	return found, found.IsValid()
+}
+
 func imageEntryExternalCensus(t *testing.T, fset *token.FileSet, parsed []*ast.File, uses *types.Info, entryObj types.Object) {
 	t.Helper()
 	for _, file := range parsed {
-		ast.Inspect(file, func(node ast.Node) bool {
-			id, ok := node.(*ast.Ident)
-			if !ok {
+		if pos, hit := imageEntryExternalFileRef(file, uses, entryObj); hit {
+			t.Fatalf("image entry external reference EnterImageMDBX at %s", fset.Position(pos))
+		}
+	}
+}
+
+func TestImageEntryExternalCensusFiltersUnrelatedNames(t *testing.T) {
+	const cons = `"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus"`
+	sentinelObj := types.NewVar(token.NoPos, nil, "EnterImageMDBX", nil)
+	cases := []struct {
+		name    string
+		src     string
+		resolve bool
+		wantHit bool
+	}{
+		{"unrelated_struct_no_import", "package p\ntype reviewLocalNames struct{ EnterImageMDBX string }\n", false, false},
+		{"unrelated_struct_with_import", "package p\nimport " + cons + "\ntype reviewLocalNames struct{ EnterImageMDBX string }\nvar _ = reviewLocalNames{EnterImageMDBX: \"ok\"}.EnterImageMDBX\n", false, false},
+		{"unrelated_struct_with_dot_import", "package p\nimport . " + cons + "\ntype reviewLocalNames struct{ EnterImageMDBX string }\nvar _ = reviewLocalNames{EnterImageMDBX: \"ok\"}.EnterImageMDBX\n", false, false},
+		{"direct_selector_unresolved", "package p\nimport " + cons + "\nvar _ = consensus.EnterImageMDBX\n", false, true},
+		{"direct_selector_resolved", "package p\nimport " + cons + "\nvar _ = consensus.EnterImageMDBX\n", true, true},
+		{"aliased_selector_unresolved", "package p\nimport c " + cons + "\nvar _ = c.EnterImageMDBX\n", false, true},
+		{"dot_import_value_unresolved", "package p\nimport . " + cons + "\nvar _ = EnterImageMDBX\n", false, true},
+	}
+	for _, tc := range cases {
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, tc.name+".go", tc.src, 0)
+		logicalMDBXAssert(t, err == nil, "%s parse: %v", tc.name, err)
+		uses := &types.Info{Uses: map[*ast.Ident]types.Object{}, Defs: map[*ast.Ident]types.Object{}}
+		if tc.resolve {
+			ast.Inspect(file, func(n ast.Node) bool {
+				if id, ok := n.(*ast.Ident); ok && id.Name == "EnterImageMDBX" {
+					uses.Uses[id] = sentinelObj
+				}
 				return true
-			}
-			logicalMDBXAssert(t, uses.Uses[id] != entryObj && id.Name != "EnterImageMDBX", "image entry external reference %s at %s", id.Name, fset.Position(id.Pos()))
-			return true
-		})
+			})
+		}
+		_, hit := imageEntryExternalFileRef(file, uses, sentinelObj)
+		logicalMDBXAssert(t, hit == tc.wantHit, "%s hit=%v want=%v", tc.name, hit, tc.wantHit)
 	}
 }
 

@@ -521,3 +521,37 @@ func TestImageEntryFixtureProtectWindowUnwindAndZeroWriteRestart(t *testing.T) {
 		})
 	}
 }
+
+func TestImageEntryFixtureCancelAtNativeWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		retry   bool
+		wantDec ImageEntryDecisionV1
+		tCur    uint64
+		tLag    uint64
+	}{
+		{"first_install", false, ImageEntryDecisionFirstInstallV1, 3, 4},
+		{"retry", true, ImageEntryDecisionRetryV1, 5, 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, cfg := imageEntryFixtureWorld(t, tc.retry)
+			view := &imageEntryView{version: 1}
+			cctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			gctx := &imageEntryGuardCtx{Context: cctx, held: &view.held}
+			var out ImageEntryOutcomeV1
+			var sawWrite atomic.Bool
+			obs, err := mdbx.FixturePairReadObservation(w.store, func(site uint32) {
+				if site == 3 {
+					sawWrite.Store(true)
+					cancel()
+				}
+			}, func() { out = w.run(t, gctx, view, cfg, 0) })
+			prot, rel := view.counts()
+			logicalMDBXAssert(t, err == nil && obs.Writes > 0 && sawWrite.Load() && errors.Is(cctx.Err(), context.Canceled), "cancel at native write %s: err=%v obs=%+v saw=%v ctxErr=%v", tc.name, err, obs, sawWrite.Load(), cctx.Err())
+			wantDest := ImageDestinationV1{DatabaseID: w.dbID, ActiveCurrentID: 1, ActiveLagID: 2, TargetCurrentID: tc.tCur, TargetLagID: tc.tLag}
+			assertImageEntryCleanCommit(t, w, out, tc.wantDec, wantDest, true)
+			logicalMDBXAssert(t, prot == 1 && rel == 1 && !view.held.Load() && !gctx.errUnderHold.Load() && mdbx.FixtureReservationLive(w.owner) == 0, "cancel at native write post-state %s: (%d/%d) held=%v errUnderHold=%v live=%d", tc.name, prot, rel, view.held.Load(), gctx.errUnderHold.Load(), mdbx.FixtureReservationLive(w.owner))
+		})
+	}
+}
