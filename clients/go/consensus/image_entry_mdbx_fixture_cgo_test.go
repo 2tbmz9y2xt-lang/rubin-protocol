@@ -577,6 +577,15 @@ func TestImageEntryFixtureJoinedAbortProjection(t *testing.T) {
 		logicalMDBXAssert(t, out.Result == "LOCAL_RESOURCE_UNAVAILABLE(storage_io)", "j2 class: %q", out.Result)
 		logicalMDBXAssert(t, out.Session == nil, "j2 mints no session")
 		imageEntryStoreConsumed(t, store)
+		// Right after j2, the next ENTRY call on the same Store runs no callback and returns
+		// OLD/Prewrite with the same Err and the class TERMINAL_LOCAL_INVARIANT(evidence): the
+		// restart stop value is not a value of this invocation.
+		secondView := &imageEntryTestView{current: true}
+		second := imageEntryRun(t, context.Background(), store, owner, secondView, imageEntryCfg(plain))
+		logicalMDBXAssert(t, secondView.protects == 0, "j2 second ENTRY makes zero ProtectV1 calls: %d", secondView.protects)
+		logicalMDBXAssert(t, second.CanonicalTruth == "OLD" && second.Stage == mdbx.UpdateStagePrewrite && second.Session == nil, "j2 second ENTRY tuple: %+v", second)
+		logicalMDBXAssert(t, second.Err != nil && second.Err == out.Err, "j2 second ENTRY retains the same error: %v vs %v", second.Err, out.Err)
+		logicalMDBXAssert(t, second.Result == selectedSideInvariant, "j2 second ENTRY class: %q", second.Result)
 	})
 
 	// Right after the preceding cases, the next View or Update on the same Store runs no callback

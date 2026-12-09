@@ -636,9 +636,12 @@ var imageEntryWinningClasses = map[string]bool{
 // imageEntryRefusalClassFrom follows the merged cause walk of replayEntryCauses over an Err the
 // ENTRY planner did not decide (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8, joined-abort bullet).
 func imageEntryRefusalClassFrom(decided, err error) string {
+	// The restart stop value is skipped only when this invocation's planner decided it; a stop
+	// value left by an earlier call is a direct cause of this Err.
+	resumeDecided := errors.Is(decided, errImageEntryResume)
 	result := ""
 	for _, part := range genesisMDBXCauses(err) {
-		if errors.Is(part, errImageEntryResume) {
+		if resumeDecided && errors.Is(part, errImageEntryResume) {
 			continue
 		}
 		next := imageEntryCauseClass(decided, err, part)
