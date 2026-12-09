@@ -538,11 +538,15 @@ func testCapturedReadOrderedFault(t *testing.T, mode string) {
 	bPath, dPath := filepath.Join(paths.root, b.leaf), filepath.Join(paths.root, d.leaf)
 	held := capturedReadReplace(t, bPath, t.TempDir(), sourceReadFile(t, bPath))
 	names := []string{order[0].leaf, order[1].leaf, order[2].leaf}
+	wantOrdinal := 0
+	if strings.HasPrefix(mode, "sibling-before-") {
+		wantOrdinal = 1
+	}
 	if slices.Contains([]string{"sibling-before-eio", "eio-before-sibling"}, mode) {
 		key := [2]string{paths.root, d.leaf}
 		sourceLookupOnce(t, key, struct{}{})
 		used := capturedReadOrdered(t, o, c, ErrIntegrityV1, names...)
-		sourceFailIf(t, used.read.ordinal != slices.Index(names, d.leaf), "lookup stopped at ordinal %d", used.read.ordinal)
+		sourceFailIf(t, used.read.ordinal != wantOrdinal, "lookup stopped at ordinal %d, want %d", used.read.ordinal, wantOrdinal)
 		checkCapturedLookupConsumed(t, key)
 		sourceLookupOnce(t, key, struct{}{})
 		sourceReadRefusal(t, o, c.m, ErrIntegrityV1, "ordered capture lookup refusal")
@@ -550,7 +554,7 @@ func testCapturedReadOrderedFault(t *testing.T, mode string) {
 		original := sourceReadFile(t, dPath)
 		sourceMust(t, os.Truncate(dPath, int64(limits.Bytes+1)))
 		used := capturedReadOrdered(t, o, c, ErrCapacityV1, names...)
-		sourceFailIf(t, used.read.refusalOrdinal != slices.Index(names, d.leaf), "capacity refused at ordinal %d", used.read.refusalOrdinal)
+		sourceFailIf(t, used.read.refusalOrdinal != wantOrdinal, "capacity refused at ordinal %d, want %d", used.read.refusalOrdinal, wantOrdinal)
 		sourceReadRefusal(t, o, c.m, ErrCapacityV1, "ordered byte refusal")
 		sourceMust(t, os.WriteFile(dPath, original, 0o600))
 	}
@@ -659,8 +663,9 @@ func checkCapturedReadMixedPending(t *testing.T, withStage bool, mode string) {
 	}
 	stage := capturedReadRecordFor('S')
 	stagePath := filepath.Join(paths.root, publicStagePrefix+stage.leaf)
+	var stageInfo os.FileInfo
 	if withStage {
-		writeSourceEntry(t, stagePath, make([]byte, sourceSize(t, stage.m)))
+		stageInfo = writeSourceEntry(t, stagePath, make([]byte, sourceSize(t, stage.m)))
 	}
 	b, d, c := order[0], order[1], order[2]
 	bPath, dPath, cPath := filepath.Join(paths.root, b.leaf), filepath.Join(paths.root, d.leaf), filepath.Join(paths.root, c.leaf)
@@ -702,8 +707,7 @@ func checkCapturedReadMixedPending(t *testing.T, withStage bool, mode string) {
 			o.rememberPublicStage(r, used, false)
 			return nil
 		}))
-		sourceFailIf(t, (o.observedStage == stage.leaf) != used.stageReached || (o.stage.File != nil) != used.stageReached,
-			"stage reach %t did not match its witness", used.stageReached)
+		checkCapturedReadStageWitness(t, o, stage.leaf, stageInfo, used.stageReached)
 	} else {
 		sourceReadRefusal(t, o, c.m, ErrIdentityV1, "shared capture after an independent extent fault")
 	}
@@ -721,6 +725,18 @@ func checkCapturedReadMixedPending(t *testing.T, withStage bool, mode string) {
 	sourceRead(t, o, c.m, c.parts)
 }
 
+func checkCapturedReadStageWitness(t *testing.T, o *SourceOwnerV1, leaf string, original os.FileInfo, reached bool) {
+	t.Helper()
+	if !reached {
+		sourceFailIf(t, o.observedStage != "" || o.stage.File != nil, "unreached stage has a witness")
+		return
+	}
+	sourceFailIf(t, o.observedStage != leaf || o.stage.File == nil, "refusal did not retain stage %q", leaf)
+	pinned, err := o.stage.File.Stat()
+	sourceMust(t, err)
+	sourceFailIf(t, !os.SameFile(pinned, original), "retained a different inode for stage %q", leaf)
+}
+
 // A missing issued target refuses after a complete census. The real public
 // read must retain the funded stage regardless of native enumeration order.
 func testCapturedReadPublicStageRetention(t *testing.T) {
@@ -731,10 +747,7 @@ func testCapturedReadPublicStageRetention(t *testing.T) {
 	held := filepath.Join(t.TempDir(), "issued-target")
 	sourceMust(t, os.Rename(paths.capture, held))
 	sourceReadRefusal(t, o, b.m, ErrIntegrityV1, "issued target missing after full census")
-	sourceFailIf(t, o.observedStage != stage.leaf || o.stage.File == nil, "public refusal did not retain the selected stage")
-	pinned, err := o.stage.File.Stat()
-	sourceMust(t, err)
-	sourceFailIf(t, !os.SameFile(pinned, stageInfo), "public refusal retained a different inode")
+	checkCapturedReadStageWitness(t, o, stage.leaf, stageInfo, true)
 	sourceMust(t, os.Rename(held, paths.capture))
 	checkCapturedReadReplacedStage(t, o, stage, stagePath, ErrIdentityV1)
 	sourceRead(t, o, c.m, c.parts)
@@ -970,7 +983,16 @@ func testCapturedReadActualSharedOmission(t *testing.T, mode string) {
 	sourceMust(t, os.WriteFile(cPath, target, 0o600))
 	sourceUnchangedEntry(t, cPath, holder, target)
 	sourceUnchangedEntry(t, ePath, holder, target)
+	var seen []string
+	for _, leaf := range []string{e.leaf, c.leaf} {
+		sourceLookupOnce(t, [2]string{paths.root, leaf}, func(*sourceRoot) { seen = append(seen, leaf) })
+	}
 	capturedReadOrdered(t, o, c, nil, b.leaf, ordered[1].leaf, ordered[2].leaf)
+	want := []string{e.leaf, c.leaf}
+	if mode == "target-before-holder" {
+		slices.Reverse(want)
+	}
+	sourceFailIf(t, !slices.Equal(seen, want), "%s: capture lookups %v, want %v", mode, seen, want)
 	sourceRead(t, o, c.m, c.parts)
 	outside := t.TempDir()
 	sourceMust(t, os.Rename(bPath, filepath.Join(outside, b.leaf)))
@@ -1068,6 +1090,12 @@ func checkCapturedReadStoppedStageAlias(t *testing.T, mode string) {
 	used := capturedReadOrdered(t, o, c, want, names...)
 	sourceFailIf(t, used.stage.leaf != first || !used.stageReached || used.read.blockedStage != sourceStageSpelling(stopped),
 		"wrong first or stopped stage: first=%q reached=%t stopped=%q", used.stage.leaf, used.stageReached, used.read.blockedStage)
+	// Isolate the stage conflict for the public read; a replaced B would add a competing refusal.
+	replacement := filepath.Join(t.TempDir(), "replacement")
+	sourceMust(t, os.Rename(bPath, replacement))
+	sourceMust(t, os.Rename(bHeld, bPath))
+	sourceReadRefusal(t, o, c.m, ErrBusyV1, "public read with two conflicting stages")
+	sourceMust(t, os.Rename(replacement, bPath))
 	sourceMust(t, os.Remove(filepath.Join(paths.root, first)))
 	sourceMust(t, os.Remove(stoppedPath))
 	sourceRead(t, o, c.m, c.parts)
