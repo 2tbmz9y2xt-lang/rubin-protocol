@@ -604,7 +604,7 @@ func TestImageEntryFixtureRetainedIdentityIOConsumesStore(t *testing.T) {
 	imageEntryStoreConsumed(t, store)
 }
 
-// TestImageEntryFixtureJoinedAbortProjection exercises the H1 j1-j4 joined-abort cases (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+// TestImageEntryFixtureJoinedAbortProjection exercises the H1 j1-j3 and j5 joined-abort cases (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func TestImageEntryFixtureJoinedAbortProjection(t *testing.T) {
 	const archive = mdbx.StorageProfileArchiveV1
 	plain := imageEntryIntent(archive)
@@ -663,18 +663,41 @@ func TestImageEntryFixtureJoinedAbortProjection(t *testing.T) {
 		logicalMDBXAssert(t, err == nil, "j3 first fixture: %v", err)
 		logicalMDBXAssert(t, first.Result == replayEntryRecovery, "j3 first call class: %q", first.Result)
 		imageEntryStoreConsumed(t, store)
-
-		ran := false
-		sameErr := store.View(func(*mdbx.Reader) error { ran = true; return nil })
-		logicalMDBXAssert(t, !ran && sameErr != nil, "j3 next View runs no callback: ran=%t err=%v", ran, sameErr)
 		view := &imageEntryTestView{current: true}
 		second := imageEntryRun(t, context.Background(), store, owner, view, &ImageEntryConfigV1{MaxAuthorityBytes: mdbx.MaxMetadataBytes})
 		logicalMDBXAssert(t, view.protects == 0, "j3 second ENTRY makes zero ProtectV1 calls: %d", view.protects)
-		logicalMDBXAssert(t, second.CanonicalTruth == "OLD", "j3 second ENTRY is OLD: %+v", second)
-		logicalMDBXAssert(t, second.Stage == mdbx.UpdateStagePrewrite, "j3 second ENTRY stays at prewrite: %+v", second)
+		logicalMDBXAssert(t, second.CanonicalTruth == "OLD" && second.Stage == mdbx.UpdateStagePrewrite && second.Session == nil, "j3 second ENTRY tuple: %+v", second)
 		logicalMDBXAssert(t, second.Err != nil && second.Err == first.Err, "j3 second ENTRY retains the same error: %v vs %v", second.Err, first.Err)
 		logicalMDBXAssert(t, second.Result == selectedSideInvariant, "j3 second ENTRY class: %q", second.Result)
-		logicalMDBXAssert(t, second.Session == nil, "j3 second ENTRY mints no session")
+	})
+
+	// j5: the native first-install reservation refusal joined with a native abort failure is not
+	// that exact value, so the step 7 exception classes its capacity cause as storage_capacity.
+	t.Run("j5-reservation-refusal-joined-abort", func(t *testing.T) {
+		store, owner := imageEntryNewStore(t)
+		// Pre-charge all but 1000 bytes of the lane so the caller hold fits and the native grow
+		// (>= 5280) inside UpdateImageV1 is the one refused charge.
+		precharge := mdbx.LaneMaxBytes - imageEntryCallerHoldBytes - 1000
+		var out ImageEntryOutcomeV1
+		wrapped := owner.WithOperation(mdbx.LaneOperation, func(account *mdbx.OperationAccount) error {
+			return account.WithPhaseReservationV1(precharge, precharge, func(func() error) error {
+				_, dmg := mdbx.FixtureSelectedDamage(store, owner, mdbx.SelectedDamageAbortEIO, 0, []byte{2}, func() {
+					out = NewImageEntryOwnerV1().EnterImageTargetMDBX(context.Background(), store, account, &imageEntryTestView{current: true}, imageEntryCfg(imageEntryIntent(archive)))
+				})
+				return dmg
+			})
+		})
+		logicalMDBXAssert(t, wrapped == nil, "j5 fixture: %v", wrapped)
+		imageEntryAssertRefusalOldConsumed(t, out, selectedSideCapacity, nil, store, "j5")
+		joined, ok := out.Err.(interface{ Unwrap() []error })
+		logicalMDBXAssert(t, ok && len(joined.Unwrap()) == 2, "j5 Err is a two-cause join: %T", out.Err)
+		if ok {
+			direct := joined.Unwrap()
+			logicalMDBXAssert(t, mdbx.IsOperationReservationCapacity(direct[0]) && imageEntryEngineClass(t, direct[1]) == mdbx.EngineIO, "j5 cause order: %v / %v", direct[0], direct[1])
+		}
+		second := &imageEntryTestView{current: true}
+		again := imageEntryRun(t, context.Background(), store, owner, second, imageEntryCfg(imageEntryIntent(archive)))
+		logicalMDBXAssert(t, second.protects == 0 && again.Result == selectedSideCapacity && again.Err == out.Err && again.CanonicalTruth == "OLD" && again.Stage == mdbx.UpdateStagePrewrite && again.Session == nil, "j5 second ENTRY: %d %q %v %+v", second.protects, again.Result, again.Err, again)
 	})
 }
 
@@ -682,9 +705,18 @@ func TestImageEntryFixtureJoinedAbortProjection(t *testing.T) {
 func TestImageEntryFixtureProjectionBoundaryJoinedCauses(t *testing.T) {
 	plannerValue := &selectedSideFailure{result: replayEntryRecovery, cause: errors.New("planner decision")}
 	integrityJoin := errors.Join(plannerValue, &mdbx.EngineError{Class: mdbx.EngineIntegrity})
-	logicalMDBXAssert(t, imageEntryRefusalClass(integrityJoin) == selectedSideIntegrity, "joined integrity cause wins: %q", imageEntryRefusalClass(integrityJoin))
+	logicalMDBXAssert(t, imageEntryRefusalClassFrom(plannerValue, integrityJoin) == selectedSideIntegrity, "joined integrity cause wins: %q", imageEntryRefusalClassFrom(plannerValue, integrityJoin))
 	invariantJoin := errors.Join(plannerValue, &mdbx.EngineError{Class: mdbx.EngineLocalInvariant})
-	logicalMDBXAssert(t, imageEntryRefusalClass(invariantJoin) == selectedSideInvariant, "joined invariant cause wins: %q", imageEntryRefusalClass(invariantJoin))
+	logicalMDBXAssert(t, imageEntryRefusalClassFrom(plannerValue, invariantJoin) == selectedSideInvariant, "joined invariant cause wins: %q", imageEntryRefusalClassFrom(plannerValue, invariantJoin))
+	// j6: the owner's capacity refusal joined with an abort cause is not that exact value, so the
+	// step 7 exception counts it as storage_capacity; integrity and invariant still win over it.
+	tiny, _ := mdbx.NewOperationReservationOwner(1000)
+	capacity := tiny.WithReservation(1, func() error { return nil })
+	logicalMDBXAssert(t, mdbx.IsOperationReservationCapacity(capacity), "j6 sentinel captured: %v", capacity)
+	capacityIntegrity := errors.Join(capacity, &mdbx.EngineError{Class: mdbx.EngineIntegrity})
+	logicalMDBXAssert(t, imageEntryRefusalClassFrom(nil, capacityIntegrity) == selectedSideIntegrity, "j6 integrity wins: %q", imageEntryRefusalClassFrom(nil, capacityIntegrity))
+	capacityInvariant := errors.Join(capacity, &mdbx.EngineError{Class: mdbx.EngineLocalInvariant})
+	logicalMDBXAssert(t, imageEntryRefusalClassFrom(nil, capacityInvariant) == selectedSideInvariant, "j6 invariant wins: %q", imageEntryRefusalClassFrom(nil, capacityInvariant))
 }
 
 // TestImageEntryFixtureTerminalClosedPrewriteRefusals pins the terminal-closed Prewrite refusal on both paths (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).

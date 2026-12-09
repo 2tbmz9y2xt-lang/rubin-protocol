@@ -82,7 +82,7 @@ type imageEntryCall struct {
 	checkpoint ImageCheckpointV1
 	store      *mdbx.Store
 	ctx        context.Context
-	plannerRan bool
+	plannerErr error
 }
 
 // EnterImageTargetMDBX executes one IMAGE Tag 1 first-install or post-drain retry attempt on
@@ -162,13 +162,7 @@ func (o *ImageEntryOwnerV1) EnterImageTargetMDBX(
 	reservationErr := account.WithReservation(imageEntryCallerHoldBytes, func() error {
 		truth, stage, _, callErr := store.UpdateImageV1(account, call.planner(view))
 		call.runRelease()
-		out = o.projectEntry(projectAttempt(out, truth, stage, callErr), call)
-		// j3 contract: when the Store was driven terminal-closed by an earlier invocation the
-		// planner never runs; the retained terminal error is this invocation's Err and the class
-		// is TERMINAL_LOCAL_INVARIANT(evidence), not the earlier call's planner value.
-		if callErr != nil && !call.plannerRan {
-			out.Result = selectedSideInvariant
-		}
+		out = o.projectEntry(projectAttempt(out, call, truth, stage, callErr), call)
 		return nil
 	})
 	if reservationErr != nil {
@@ -237,7 +231,7 @@ func entryContextNil(ctx context.Context) bool {
 
 // projectAttempt maps one UpdateImageV1 attempt result onto the outcome before the crossing
 // projection (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
-func projectAttempt(out ImageEntryOutcomeV1, truth mdbx.CommitTruth, stage mdbx.UpdateStage, callErr error) ImageEntryOutcomeV1 {
+func projectAttempt(out ImageEntryOutcomeV1, call *imageEntryCall, truth mdbx.CommitTruth, stage mdbx.UpdateStage, callErr error) ImageEntryOutcomeV1 {
 	out.Truth, out.Stage, out.Err = truth, stage, callErr
 	switch callErr {
 	case nil:
@@ -245,7 +239,7 @@ func projectAttempt(out ImageEntryOutcomeV1, truth mdbx.CommitTruth, stage mdbx.
 		// Only exactly the planner's stop value is a restart; a joined abort is not.
 		out.Err = nil
 	default:
-		out.Result = imageEntryRefusalClass(callErr)
+		out.Result = imageEntryRefusalClassFrom(call.plannerErr, callErr)
 	}
 	return out
 }
@@ -271,12 +265,13 @@ func (c *imageEntryCall) runRelease() {
 
 func (c *imageEntryCall) planner(view ReplayHeaderCandidateView148V1) func(*mdbx.Reader) (mdbx.TreeImagePublicationV1, error) {
 	return func(reader *mdbx.Reader) (mdbx.TreeImagePublicationV1, error) {
-		return c.runPlanner(reader, view)
+		publication, err := c.runPlanner(reader, view)
+		c.plannerErr = err
+		return publication, err
 	}
 }
 
 func (c *imageEntryCall) runPlanner(reader *mdbx.Reader, view ReplayHeaderCandidateView148V1) (mdbx.TreeImagePublicationV1, error) {
-	c.plannerRan = true
 	envelope, present, err := reader.ReadTreeAuthorityV1()
 	if err != nil {
 		return mdbx.TreeImagePublicationV1{}, err
@@ -702,17 +697,24 @@ func mintEntrySession(out ImageEntryOutcomeV1, call *imageEntryCall) ImageEntryO
 	return out
 }
 
-// imageEntryRefusalClass classifies an Err the ENTRY planner did not decide, following the merged
-// cause walk of replayEntryCauses: the direct causes are walked in order with joins flattened,
-// the restart stop value is skipped, the first integrity or invariant cause wins, otherwise the
-// first classified cause (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8, step 7).
+// imageEntryRefusalClass classifies a refusal ENTRY decided itself: the error is its own decided value.
 func imageEntryRefusalClass(err error) string {
+	return imageEntryRefusalClassFrom(err, err)
+}
+
+// imageEntryRefusalClassFrom follows the merged cause walk of replayEntryCauses over an Err the
+// ENTRY planner did not decide: joins are flattened, the restart stop value is skipped, the first
+// integrity or invariant cause wins, otherwise the first classified cause. A planner-decision cause
+// keeps its class only when value-identical to decided, this invocation's own planner value; any
+// other is TERMINAL_LOCAL_INVARIANT(evidence), an earlier invocation's planner value not being a
+// value of this invocation (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8, step 7, joined-abort bullet).
+func imageEntryRefusalClassFrom(decided, err error) string {
 	result := ""
 	for _, part := range genesisMDBXCauses(err) {
 		if errors.Is(part, errImageEntryResume) {
 			continue
 		}
-		next := imageEntryCauseClass(part)
+		next := imageEntryCauseClass(decided, part)
 		if next == selectedSideIntegrity || next == selectedSideInvariant {
 			return next
 		}
@@ -723,24 +725,24 @@ func imageEntryRefusalClass(err error) string {
 	return result
 }
 
-// imageEntryCauseClass classifies one direct cause of a planner-refusal Err: a planner decision
-// keeps its class, a reservation-capacity cause is capacity, an EngineError counts by its native
-// class, a cancellation is LOCAL_CANCELLED, and any other cause is invariant
-// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8, step 7).
-func imageEntryCauseClass(part error) string {
+// imageEntryCauseClass classifies one direct cause of a planner-refusal Err: this invocation's
+// planner decision keeps its class and any other planner-decision cause is invariant, a
+// reservation-capacity cause is capacity, an EngineError counts by its native class, a cancellation
+// is LOCAL_CANCELLED, and any other cause is invariant (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func imageEntryCauseClass(decided, part error) string {
 	var sf *selectedSideFailure
 	if errors.As(part, &sf) && sf != nil {
-		return sf.result
+		if part == decided {
+			return sf.result
+		}
+		return selectedSideInvariant
 	}
 	if mdbx.IsOperationReservationCapacity(part) {
 		return selectedSideCapacity
 	}
 	var engine *mdbx.EngineError
 	if errors.As(part, &engine) && engine != nil {
-		if class := imageEntryEngineRefusal(engine); class != "" {
-			return class
-		}
-		return selectedSideInvariant
+		return imageEntryEngineRefusal(engine)
 	}
 	if errors.Is(part, context.Canceled) {
 		return imageEntryCancelled
@@ -748,9 +750,9 @@ func imageEntryCauseClass(part error) string {
 	return selectedSideInvariant
 }
 
-// imageEntryEngineRefusal maps a native engine class to its logical refusal: capacity,
-// positive integrity damage, or the exact transient storage suffix; "" keeps the default class
-// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+// imageEntryEngineRefusal maps a native engine class to its logical refusal: capacity, positive
+// integrity damage, the exact transient storage suffix, or TERMINAL_LOCAL_INVARIANT(evidence) for
+// every other native class (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func imageEntryEngineRefusal(engine *mdbx.EngineError) string {
 	switch engine.Class {
 	case mdbx.EngineCapacity:
@@ -760,7 +762,7 @@ func imageEntryEngineRefusal(engine *mdbx.EngineError) string {
 	case mdbx.EngineIO, mdbx.EngineTransaction, mdbx.EngineConcurrency:
 		return "LOCAL_RESOURCE_UNAVAILABLE(" + selectedSideResource(engine.Class) + ")"
 	default:
-		return ""
+		return selectedSideInvariant
 	}
 }
 
