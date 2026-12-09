@@ -1747,6 +1747,18 @@ func TestImageEntryCancellationPollStructurePin(t *testing.T) {
 		})
 		return count
 	}
+	countDoneCalls := func(root ast.Node) int {
+		n := 0
+		ast.Inspect(root, func(x ast.Node) bool {
+			if c, ok := x.(*ast.CallExpr); ok {
+				if s, ok := c.Fun.(*ast.SelectorExpr); ok && s.Sel.Name == "Done" {
+					n++
+				}
+			}
+			return true
+		})
+		return n
+	}
 	selectWithDefault := false
 	ast.Inspect(h.Body, func(n ast.Node) bool {
 		if stmt, ok := n.(*ast.SelectStmt); ok {
@@ -1763,6 +1775,9 @@ func TestImageEntryCancellationPollStructurePin(t *testing.T) {
 
 	fileDone := countDone(file)
 	logicalMDBXAssert(t, fileDone == 1, "the helper holds the only ctx.Done() receive in the file: %d", fileDone)
+
+	aliasFile, aliasErr := parser.ParseFile(fset, "alias.go", "package p\nfunc poll(ctx any) bool { done := ctx.Done(); select { case <-done: return true; default: return false } }", 0)
+	logicalMDBXAssert(t, countDoneCalls(file) == 1 && aliasErr == nil && countDone(aliasFile) == 0 && countDoneCalls(aliasFile) == 1, "the helper holds the only Done() call site and an alias-bound poll must fail it: %v", aliasErr)
 
 	countCalls := func(fn *ast.FuncDecl) int {
 		count := 0
