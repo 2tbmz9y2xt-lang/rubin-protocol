@@ -667,8 +667,8 @@ func imageEntryCauseClass(decided, err, part error) string {
 	}
 	var engine *mdbx.EngineError
 	if errors.As(part, &engine) {
-		if engine.Class == mdbx.EngineStateMismatch {
-			return imageEntryStateMismatchClass(err)
+		if engine.Class == mdbx.EngineStateMismatch && replayTreeSnapshotOnly(err) {
+			return replayEntryStale
 		}
 		return imageEntryEngineRefusal(engine)
 	}
@@ -676,19 +676,6 @@ func imageEntryCauseClass(decided, err, part error) string {
 		return imageEntryCancelled
 	}
 	return selectedSideInvariant
-}
-
-// imageEntryStateMismatchClass classifies an EngineStateMismatch cause of err: the write snapshot
-// mismatch is the retryable stale class, any other diagnostic latches the invariant
-// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
-func imageEntryStateMismatchClass(err error) string {
-	for _, part := range genesisMDBXCauses(err) {
-		var e *mdbx.EngineError
-		if errors.As(part, &e) && reflect.TypeOf(part) == reflect.TypeOf(e) && e != nil && e.Class == mdbx.EngineStateMismatch && e.Diagnostic != replayTreeSnapshotMismatch {
-			return selectedSideInvariant
-		}
-	}
-	return replayEntryStale
 }
 
 // imageEntryEngineRefusalClasses maps each native engine class the step 7 exception classifies
