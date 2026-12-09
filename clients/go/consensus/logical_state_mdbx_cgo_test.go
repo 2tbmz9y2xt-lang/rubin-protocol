@@ -1020,6 +1020,7 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	// The existing incomplete-import checker remains deliberately tolerant of
 	// unrelated types, while every protected spelling must resolve nonvacuously.
 	logicalMDBXAssert(t, consensusPackage != nil, "startup consumer census source")
+	imageEntryObj := imageEntryDormantCensus(t, fset, files, info, consensusPackage)
 	var dirs []string
 	for _, root := range []string{"..", "../../../conformance"} {
 		err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
@@ -1053,6 +1054,7 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 			checker := &types.Config{FakeImportC: true, DisableUnusedImportCheck: true, Error: func(error) {}, Importer: logicalMDBXStubImporter{native: native, consensus: consensusPackage}}
 			_, _ = checker.Check(name, fset, parsed, uses)
 			entryRetainedCensusUses(t, fset, uses, entryAll, entryTypes, entrySources, nil, nil)
+			imageEntryExternalCensus(t, fset, parsed, uses, imageEntryObj)
 			for _, file := range parsed {
 				ast.Inspect(file, func(node ast.Node) bool {
 					if id, ok := node.(*ast.Ident); ok && entryExported[id.Name] {
@@ -1095,6 +1097,44 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func imageEntryDormantCensus(t *testing.T, fset *token.FileSet, files []*ast.File, info *types.Info, pkg *types.Package) types.Object {
+	t.Helper()
+	obj := pkg.Scope().Lookup("EnterImageMDBX")
+	logicalMDBXAssert(t, obj != nil && filepath.Base(fset.Position(obj.Pos()).Filename) == "image_entry_mdbx_cgo.go", "image entry declaration missing from image_entry_mdbx_cgo.go")
+	for ident, object := range info.Uses {
+		logicalMDBXAssert(t, object != obj && ident.Name != "EnterImageMDBX", "image entry non-test use %s at %s", ident.Name, fset.Position(ident.Pos()))
+	}
+	defs := 0
+	for _, file := range files {
+		ast.Inspect(file, func(node ast.Node) bool {
+			id, ok := node.(*ast.Ident)
+			if !ok || id.Name != "EnterImageMDBX" {
+				return true
+			}
+			isDecl := info.Defs[id] == obj && filepath.Base(fset.Position(id.Pos()).Filename) == "image_entry_mdbx_cgo.go"
+			logicalMDBXAssert(t, isDecl, "image entry non-test identifier at %s", fset.Position(id.Pos()))
+			defs++
+			return true
+		})
+	}
+	logicalMDBXAssert(t, defs == 1, "image entry declaration count %d, want 1", defs)
+	return obj
+}
+
+func imageEntryExternalCensus(t *testing.T, fset *token.FileSet, parsed []*ast.File, uses *types.Info, entryObj types.Object) {
+	t.Helper()
+	for _, file := range parsed {
+		ast.Inspect(file, func(node ast.Node) bool {
+			id, ok := node.(*ast.Ident)
+			if !ok {
+				return true
+			}
+			logicalMDBXAssert(t, uses.Uses[id] != entryObj && id.Name != "EnterImageMDBX", "image entry external reference %s at %s", id.Name, fset.Position(id.Pos()))
+			return true
+		})
 	}
 }
 
