@@ -53,8 +53,8 @@ const (
 	ImageEntryDecisionRetryV1 ImageEntryDecisionV1 = 3
 )
 
-// ImageEntryLimitsV1 holds the client-local authority envelope ceiling validated before allocation or writes (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
-// MaxAuthorityBytes must lie in 1..MaxMetadataBytes; 0 or values above MaxMetadataBytes refuse in preflight with LOCAL_RESOURCE_UNAVAILABLE(storage_capacity).
+// ImageEntryLimitsV1 holds the client-local authority envelope publication ceiling (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+// MaxAuthorityBytes must lie in 1..MaxMetadataBytes; 0 or values above MaxMetadataBytes refuse in preflight with LOCAL_RESOURCE_UNAVAILABLE(storage_capacity), and an encoded authority exceeding MaxAuthorityBytes refuses before publication rather than capping temporary scratch allocation.
 type ImageEntryLimitsV1 struct{ MaxAuthorityBytes uint64 }
 
 // ImageEntryConfigV1 configures one dormant Tag 1 IMAGE ENTRY attempt on a format-3 Store (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).

@@ -126,7 +126,7 @@ func newImageEntryWorld(t *testing.T, dbTag byte) *imageEntryWorld {
 	return w
 }
 
-func newImageEntryDetachedWorld(t *testing.T, dbTag byte, finished <-chan struct{}, started *bool) *imageEntryWorld {
+func newImageEntryDetachedWorld(t *testing.T, dbTag byte) (*imageEntryWorld, func() func()) {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "rubin-image-entry-*")
 	logicalMDBXAssert(t, err == nil, "MkdirTemp failed: %v", err)
@@ -136,20 +136,25 @@ func newImageEntryDetachedWorld(t *testing.T, dbTag byte, finished <-chan struct
 		_ = os.RemoveAll(dir)
 		t.Fatalf("CreateTreeV1 failed: %v", err)
 	}
+	var cleanOnce sync.Once
+	var workerOwned atomic.Bool
+	cleanup := func() {
+		cleanOnce.Do(func() {
+			_ = w.store.Close()
+			_ = os.RemoveAll(dir)
+		})
+	}
 	t.Cleanup(func() {
-		if *started {
-			select {
-			case <-finished:
-			default:
-				return
-			}
+		if !workerOwned.Load() {
+			cleanup()
 		}
-		_ = w.store.Close()
-		_ = os.RemoveAll(dir)
 	})
 	w.owner, err = mdbx.NewOperationReservationOwner(mdbx.MinReservationLimit)
 	logicalMDBXAssert(t, err == nil, "NewOperationReservationOwner failed: %v", err)
-	return w
+	return w, func() func() {
+		workerOwned.Store(true)
+		return cleanup
+	}
 }
 
 func (w *imageEntryWorld) reopen(t *testing.T) {
@@ -616,13 +621,16 @@ func TestImageEntryRestartReuseAndPostDrainRetry(t *testing.T) {
 		}
 	})
 
-	t.Run("undrained_conversion_refused_then_post_drain_retry_allocates_next_pair", func(t *testing.T) {
+	t.Run("undrained_conversion_refused", func(t *testing.T) {
 		w, intent := imageEntrySeedPruneGC(t, 0x33)
 		preUndrained := w.snapshot(t)
 		undrained, uProt, uRel, uHeld := w.runView(t, 3, imageEntryConfigFor(&intent, 3), 0)
 		assertImageEntryOldRefusal(t, w, preUndrained, undrained, uProt, uRel, uHeld, 0, 0, replayEntryRecovery, errImageEntryPhaseIllegal, "undrained PRUNE_GC")
+	})
 
-		// Legal post-drain NONE/RECOVERY_REQUIRED stores at NextGenerationID 5, 7, and MaxUint64-2.
+	t.Run("post_drain_retry_allocates_next_pair", func(t *testing.T) {
+		// Synthetic post-drain NONE/RECOVERY_REQUIRED stores at NextGenerationID 5, 7, and MaxUint64-2.
+		intent := imageEntryIntentFor(testHashByte(0x33), mdbx.StorageProfileArchiveV1, false, ImageReplacementNoneV1)
 		carrier, cErr := intent.Encode()
 		logicalMDBXAssert(t, cErr == nil, "encode carrier: %v", cErr)
 		excl := &mdbx.InvalidBranchV1{FirstInvalidHeight: 9, FirstInvalidBlockHash: testHashByte(0xab), ExactConsensusError: []byte("BLOCK_ERR_POW_INVALID")}
@@ -1354,18 +1362,15 @@ func TestImageEntryConcurrentIsolationCancelAndContention(t *testing.T) {
 	t.Run("concurrent_independent_stores_isolated", func(t *testing.T) {
 		const workers = 4
 		worlds := make([]*imageEntryWorld, workers)
-		workerDone := make([]chan struct{}, workers)
-		started := false
+		claimCleanups := make([]func() func(), workers)
 		for i := range worlds {
-			workerDone[i] = make(chan struct{})
-			worlds[i] = newImageEntryDetachedWorld(t, byte(0x50+i), workerDone[i], &started)
+			worlds[i], claimCleanups[i] = newImageEntryDetachedWorld(t, byte(0x50+i))
 		}
 		entered, release, errs := make(chan struct{}, workers), make(chan struct{}), make(chan error, workers)
 		var releaseOnce sync.Once
 		unlock := func() { releaseOnce.Do(func() { close(release) }) }
 		defer unlock()
 		var wg sync.WaitGroup
-		started = true
 		for i, w := range worlds {
 			intent := imageEntryIntentFor(w.dbID, mdbx.StorageProfilePrunedV1, false, ImageReplacementNoneV1)
 			var once sync.Once
@@ -1376,10 +1381,11 @@ func TestImageEntryConcurrentIsolationCancelAndContention(t *testing.T) {
 					<-release
 				},
 			}
+			workerCleanup := claimCleanups[i]()
 			wg.Add(1)
-			go func(idx int, world *imageEntryWorld) {
+			go func(idx int, world *imageEntryWorld, cleanup func()) {
 				defer wg.Done()
-				defer close(workerDone[idx])
+				defer cleanup()
 				gctx := &imageEntryGuardCtx{Context: context.Background(), held: &view.held}
 				var out ImageEntryOutcomeV1
 				opErr := world.owner.WithOperation(mdbx.LaneOperation, func(acc *mdbx.OperationAccount) error {
@@ -1392,7 +1398,7 @@ func TestImageEntryConcurrentIsolationCancelAndContention(t *testing.T) {
 					return
 				}
 				errs <- nil
-			}(i, w)
+			}(i, w, workerCleanup)
 		}
 		done := make(chan struct{})
 		go func() {
