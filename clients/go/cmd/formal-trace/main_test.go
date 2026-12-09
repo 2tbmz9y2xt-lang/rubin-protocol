@@ -116,7 +116,8 @@ func TestDigestFixturesReturnsReadError(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir) // Keep the socket address shorter than the Unix path limit.
 	const name = "CV-A.json"
-	listener, err := net.Listen("unix", name)
+	var lc net.ListenConfig
+	listener, err := lc.Listen(t.Context(), "unix", name)
 	if err != nil {
 		t.Fatal(err)
 	}
