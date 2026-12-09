@@ -642,17 +642,17 @@ func testCapturedReadPendingTargetStop(t *testing.T) {
 }
 
 func testCapturedReadMixedPending(t *testing.T, withStage bool) {
-	for _, reversed := range []bool{false, true} {
-		t.Run(fmt.Sprintf("reversed=%t", reversed), func(t *testing.T) {
-			checkCapturedReadMixedPending(t, withStage, reversed)
-		})
-	}
+	modes := []string{"extent-first", "replacement-first"}
 	if withStage {
+		modes = append(modes, "public-mixed-refusal")
 		t.Run("public-retention-after-refusal", testCapturedReadPublicStageRetention)
 	}
+	sourceModes(t, modes, func(t *testing.T, mode string) {
+		checkCapturedReadMixedPending(t, withStage, mode)
+	})
 }
 
-func checkCapturedReadMixedPending(t *testing.T, withStage, reversed bool) {
+func checkCapturedReadMixedPending(t *testing.T, withStage bool, mode string) {
 	o, paths, order := capturedReadRetainedOrder(t, sourceLimits(), 'A', 'B', 'C')
 	for _, record := range order[:2] {
 		sourcePrepare(t, o, record.m, record.parts)
@@ -676,6 +676,15 @@ func checkCapturedReadMixedPending(t *testing.T, withStage, reversed bool) {
 	sourceUnchangedEntry(t, cPath, dOriginal, cBytes)
 	sourceFailIf(t, os.SameFile(dOriginal, bOriginal) || os.SameFile(dOriginal, sourceLstat(t, cHeld)),
 		"shared inode also holds an independent capture")
+	if mode == "public-mixed-refusal" {
+		// Native ordering can affect stage retention, but C shares the
+		// original inode of the replaced D in every order.
+		sourceReadRefusal(t, o, c.m, ErrIdentityV1, "staged mixed faults with shared target")
+		sourceMust(t, os.Rename(cHeld, cPath))
+		sourceRead(t, o, c.m, c.parts)
+		return
+	}
+	reversed := mode == "replacement-first"
 	names := []string{b.leaf, d.leaf, c.leaf}
 	if reversed {
 		names[0], names[1] = names[1], names[0]
