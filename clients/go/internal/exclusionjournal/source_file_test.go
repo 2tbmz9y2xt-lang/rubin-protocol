@@ -681,35 +681,17 @@ func checkCapturedReadMixedPending(t *testing.T, withStage bool, mode string) {
 	sourceUnchangedEntry(t, cPath, dOriginal, cBytes)
 	sourceFailIf(t, os.SameFile(dOriginal, bOriginal) || os.SameFile(dOriginal, sourceLstat(t, cHeld)),
 		"shared inode also holds an independent capture")
+	var reached bool
 	if mode == "public-mixed-refusal" {
-		// Native ordering can affect stage retention, but C shares the
-		// original inode of the replaced D in every order.
-		sourceReadRefusal(t, o, c.m, ErrIdentityV1, "staged mixed faults with shared target")
-		sourceMust(t, os.Rename(cHeld, cPath))
-		sourceRead(t, o, c.m, c.parts)
-		return
-	}
-	reversed := mode == "replacement-first"
-	names := []string{b.leaf, d.leaf, c.leaf}
-	if reversed {
-		names[0], names[1] = names[1], names[0]
-	}
-	if withStage {
-		names = slices.Insert(names, 1, filepath.Base(stagePath))
-	}
-	used := capturedReadOrdered(t, o, c, ErrIdentityV1, names...)
-	sourceFailIf(t, used.read.refusalOrdinal != slices.Index(names, d.leaf), "selected the wrong pending capture at %d", used.read.refusalOrdinal)
-	sourceFailIf(t, used.stageReached != (withStage && !reversed), "stage reached = %t, order %v", used.stageReached, names)
-	if withStage {
-		sourceFailIf(t, used.stage.leaf != filepath.Base(stagePath), "selected stage = %q", used.stage.leaf)
-		// Follow the owner's post-refusal retention decision for this order.
-		sourceMust(t, o.withRoot(o.bindRoot, func(r *sourceRoot) error {
-			o.rememberPublicStage(r, used, false)
-			return nil
-		}))
-		checkCapturedReadStageWitness(t, o, stage.leaf, stageInfo, used.stageReached)
+		reached = capturedReadPublicMixedRefusal(t, o, c, [2]string{paths.root, d.leaf})
 	} else {
-		sourceReadRefusal(t, o, c.m, ErrIdentityV1, "shared capture after an independent extent fault")
+		reached = capturedReadMixedOrder(t, o, b, d, c, filepath.Base(stagePath), withStage, mode == "replacement-first")
+		if !withStage {
+			sourceReadRefusal(t, o, c.m, ErrIdentityV1, "shared capture after an independent extent fault")
+		}
+	}
+	if withStage {
+		checkCapturedReadStageWitness(t, o, stage.leaf, stageInfo, reached)
 	}
 	sourceMust(t, os.Rename(cHeld, cPath))
 	if withStage {
@@ -717,12 +699,50 @@ func checkCapturedReadMixedPending(t *testing.T, withStage bool, mode string) {
 		sourceMust(t, os.WriteFile(dHeld, dBytes, 0o600))
 		sourceMust(t, os.Rename(dHeld, dPath))
 		var want error
-		if !reversed {
+		if reached {
 			want = ErrIdentityV1
 		}
 		checkCapturedReadReplacedStage(t, o, stage, stagePath, want)
 	}
 	sourceRead(t, o, c.m, c.parts)
+}
+
+// The refused read visits D in its census. Only a reached stage starts a second,
+// funding census. Observe that lookup in this call, not a separate directory listing.
+func capturedReadPublicMixedRefusal(t *testing.T, o *SourceOwnerV1, c capturedReadRecord, key [2]string) bool {
+	t.Helper()
+	visits := 0
+	sourceLookupOnce(t, key, func(*sourceRoot) {
+		visits++
+		sourceLookupOnce(t, key, func(*sourceRoot) { visits++ })
+	})
+	sourceReadRefusal(t, o, c.m, ErrIdentityV1, "staged mixed faults with shared target")
+	sourceLookupFaults.Delete(key) // Do not count a subsequent preparation as part of the refused read.
+	sourceFailIf(t, visits == 0, "public mixed read did not look up D")
+	return visits == 2
+}
+
+func capturedReadMixedOrder(t *testing.T, o *SourceOwnerV1, b, d, c capturedReadRecord, stageLeaf string, withStage, reversed bool) bool {
+	t.Helper()
+	names := []string{b.leaf, d.leaf, c.leaf}
+	if reversed {
+		names[0], names[1] = names[1], names[0]
+	}
+	if withStage {
+		names = slices.Insert(names, 1, stageLeaf)
+	}
+	used := capturedReadOrdered(t, o, c, ErrIdentityV1, names...)
+	sourceFailIf(t, used.read.refusalOrdinal != slices.Index(names, d.leaf), "selected the wrong pending capture at %d", used.read.refusalOrdinal)
+	sourceFailIf(t, used.stageReached != (withStage && !reversed), "stage reached = %t, order %v", used.stageReached, names)
+	if withStage {
+		sourceFailIf(t, used.stage.leaf != stageLeaf, "selected stage = %q", used.stage.leaf)
+		// Follow the owner's post-refusal retention decision for this order.
+		sourceMust(t, o.withRoot(o.bindRoot, func(r *sourceRoot) error {
+			o.rememberPublicStage(r, used, false)
+			return nil
+		}))
+	}
+	return used.stageReached
 }
 
 func checkCapturedReadStageWitness(t *testing.T, o *SourceOwnerV1, leaf string, original os.FileInfo, reached bool) {
