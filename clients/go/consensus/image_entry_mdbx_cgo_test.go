@@ -318,20 +318,27 @@ func TestImageEntryStep1AccountRefusals(t *testing.T) {
 	store, owner := imageEntryNewStore(t)
 	view := &imageEntryTestView{current: true}
 	cfg := imageEntryCfg(imageEntryIntent(mdbx.StorageProfileArchiveV1))
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
 	var treeAccount, closedAccount *mdbx.OperationAccount
 	logicalMDBXAssert(t, owner.WithOperation(mdbx.TreeOperation, func(a *mdbx.OperationAccount) error { treeAccount = a; return nil }) == nil, "tree account")
 	logicalMDBXAssert(t, owner.WithOperation(mdbx.LaneOperation, func(a *mdbx.OperationAccount) error { closedAccount = a; return nil }) == nil, "lane account")
 	for _, c := range []struct {
 		name    string
 		account *mdbx.OperationAccount
+		ctx     context.Context
+		cfg     *ImageEntryConfigV1
 	}{
-		{"nil-account", nil},
-		{"zero-value-account", &mdbx.OperationAccount{}},
-		{"tree-operation-account", treeAccount},
-		{"closed-account", closedAccount},
+		{"nil-account", nil, context.Background(), cfg},
+		{"zero-value-account", &mdbx.OperationAccount{}, context.Background(), cfg},
+		{"tree-operation-account", treeAccount, context.Background(), cfg},
+		{"closed-account", closedAccount, context.Background(), cfg},
+		// The argument guard precedes the ceiling check and the context check.
+		{"tree-operation-account-zero-ceiling", treeAccount, context.Background(), imageEntryCfgAt(imageEntryIntent(mdbx.StorageProfileArchiveV1), 0)},
+		{"zero-value-account-cancelled-context", &mdbx.OperationAccount{}, cancelled, cfg},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			out := NewImageEntryOwnerV1().EnterImageTargetMDBX(context.Background(), store, c.account, view, cfg)
+			out := NewImageEntryOwnerV1().EnterImageTargetMDBX(c.ctx, store, c.account, view, c.cfg)
 			imageEntryAssertRefusalOld(t, out, selectedSideInvariant, view, 0, 0, store, mdbx.TreeAuthorityV1{}, false, c.name)
 		})
 	}
@@ -715,7 +722,9 @@ func TestImageEntryD2Refusals(t *testing.T) {
 		{"role-mismatch", roleMismatch, &plain, false, selectedSideIntegrity},
 		{"later-tip-first-install-checkpoint", imageEntryRestartEnvelope(t, laterTip, &mdbx.TreeSourceIntentV1{Kind: mdbx.TreeSourceIntentImageV1, Payload: logicalMDBXMust(laterTip.Encode())}), &plain, false, replayEntryRecovery},
 		{"declared-nonreplacement-checkpoint", imageEntryRestartEnvelope(t, plain, &mdbx.TreeSourceIntentV1{Kind: mdbx.TreeSourceIntentImageV1, Payload: carrier}), &plain, true, replayEntryRecovery},
+		{"declared-nonreplacement-unequal-intent", imageEntryRestartEnvelope(t, plain, &mdbx.TreeSourceIntentV1{Kind: mdbx.TreeSourceIntentImageV1, Payload: carrier}), &conflicting, true, replayEntryRecovery},
 		{"replacement-checkpoint-declaration-false", imageEntryRestartEnvelope(t, replacement, nil), &replacement, false, replayEntryRecovery},
+		{"replacement-checkpoint-unequal-intent-undeclared", imageEntryRestartEnvelope(t, replacement, nil), &differentTip, false, replayEntryRecovery},
 		{"replacement-checkpoint-unequal-intent", imageEntryRestartEnvelope(t, replacement, nil), &differentTip, true, selectedSideIntegrity},
 		{"replacement-checkpoint-h15119-intent", imageEntryRestartEnvelope(t, replacement, nil), &lowTip, true, selectedSideIntegrity},
 		{"restart-h15119-intent", imageEntryRestartEnvelope(t, plain, &mdbx.TreeSourceIntentV1{Kind: mdbx.TreeSourceIntentImageV1, Payload: carrier}), &lowTip, false, replayEntryRecovery},
@@ -1069,6 +1078,36 @@ func TestImageEntryGenerationSequenceExhaustionRefuses(t *testing.T) {
 	imageEntryAssertRefusalOld(t, out, selectedSideInvariant, view, 1, 1, store, before, true, "exhausted sequence")
 }
 
+// TestImageEntryRetryEnvelopeStates exercises two lawful retry envelope states the shared fixture never carries.
+func TestImageEntryRetryEnvelopeStates(t *testing.T) {
+	const archive = mdbx.StorageProfileArchiveV1
+	t.Run("pending-profile-drives-the-replay-target", func(t *testing.T) {
+		env := imageEntryRetryEnvelope(imageEntryIntent(archive), 3)
+		env.Authority.ActiveProfile = mdbx.StorageProfilePrunedV1
+		store, owner := imageEntryNewStore(t)
+		imageEntrySeedAuthority(t, store, owner, env)
+		out := imageEntryRun(t, context.Background(), store, owner, &imageEntryTestView{current: true}, imageEntryCfg(imageEntryIntent(archive)))
+		logicalMDBXAssert(t, out.CanonicalTruth == "NEW" && out.Err == nil, "pending-profile retry commits: %+v", out)
+		envelope, _ := imageEntryReadEnvelope(t, store)
+		logicalMDBXAssert(t, envelope.Authority.ActiveProfile == mdbx.StorageProfilePrunedV1 && envelope.Authority.Replay != nil && envelope.Authority.Replay.TargetProfile == archive, "the replay target follows the pending profile: %+v", envelope)
+	})
+	t.Run("retained-exclusion-and-base-promise", func(t *testing.T) {
+		pruned := imageEntryIntent(mdbx.StorageProfilePrunedV1)
+		hash := testHashByte(0x37)
+		env := imageEntryRetryEnvelope(pruned, 3)
+		env.Authority.B, env.Authority.U = 10, 13690
+		env.Authority.ExcludedInvalidBranch = &mdbx.InvalidBranchV1{FirstInvalidHeight: 37, FirstInvalidBlockHash: hash, ExactConsensusError: []byte("TX_ERR_PARSE")}
+		store, owner := imageEntryNewStore(t)
+		imageEntrySeedAuthority(t, store, owner, env)
+		out := imageEntryRun(t, context.Background(), store, owner, &imageEntryTestView{current: true}, imageEntryCfg(pruned))
+		logicalMDBXAssert(t, out.CanonicalTruth == "NEW" && out.Err == nil, "exclusion retry commits: %+v", out)
+		envelope, _ := imageEntryReadEnvelope(t, store)
+		branch := envelope.Authority.ExcludedInvalidBranch
+		logicalMDBXAssert(t, envelope.Authority.B == 10 && envelope.Authority.U == 13690, "the base promise pair survives: %+v", envelope.Authority)
+		logicalMDBXAssert(t, branch != nil && branch.FirstInvalidHeight == 37 && branch.FirstInvalidBlockHash == hash && string(branch.ExactConsensusError) == "TX_ERR_PARSE", "the exclusion survives: %+v", branch)
+	})
+}
+
 // TestImageEntryRetryOrderingPins pins the retry refusal order on one exhausted input
 // (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func TestImageEntryRetryOrderingPins(t *testing.T) {
@@ -1130,6 +1169,15 @@ func TestImageEntryRetryOrderingPins(t *testing.T) {
 			}
 		})
 	}
+	t.Run("last-allocatable-pair-commits", func(t *testing.T) {
+		store, owner := imageEntryNewStore(t)
+		imageEntrySeedAuthority(t, store, owner, imageEntryRetryEnvelope(intent, math.MaxUint64-2))
+		out := imageEntryRun(t, context.Background(), store, owner, &imageEntryTestView{current: true}, imageEntryCfg(intent))
+		logicalMDBXAssert(t, out.CanonicalTruth == "NEW" && out.Err == nil, "boundary retry commits: %+v", out)
+		envelope, _ := imageEntryReadEnvelope(t, store)
+		r := envelope.Authority.Replay
+		logicalMDBXAssert(t, r != nil && r.TargetGenerationID == math.MaxUint64-2 && envelope.TargetLagGenerationID == math.MaxUint64-1 && envelope.Authority.NextGenerationID == math.MaxUint64, "boundary retry allocates the last pair: %+v", envelope)
+	})
 }
 
 // TestImageEntryFirstInstallCancellationDuringProtectPrecedesCeilingRefusal pins the
