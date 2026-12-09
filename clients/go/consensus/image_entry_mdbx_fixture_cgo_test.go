@@ -75,7 +75,7 @@ func TestImageEntryFixtureRetryRejection(t *testing.T) {
 	view := &imageEntryTestView{current: true}
 	out := imageEntryRun(t, context.Background(), store, owner, view, imageEntryCfg(bad))
 	logicalMDBXAssert(t, out.CanonicalTruth == "OLD" && out.Err != nil, "retry rejection: %+v", out)
-	logicalMDBXAssert(t, out.Result == selectedSideIntegrity, "retry rejection class: %q", out.Result)
+	logicalMDBXAssert(t, out.Result == replayEntryRecovery, "retry rejection class: %q", out.Result)
 	logicalMDBXAssert(t, out.Session == nil, "retry rejection mints no session")
 	logicalMDBXAssert(t, view.protects == 0, "retry rejection refuses before the guard: %d", view.protects)
 	after, _ := imageEntryReadEnvelope(t, store)
@@ -150,7 +150,7 @@ func TestImageEntryOuterIntentConflictsWithCarrierRefuses(t *testing.T) {
 	view := &imageEntryTestView{current: true}
 	out := imageEntryRun(t, context.Background(), store, owner, view, imageEntryCfg(other))
 	logicalMDBXAssert(t, out.CanonicalTruth == "OLD", "conflicting intent is OLD: %+v", out)
-	logicalMDBXAssert(t, out.Result == selectedSideIntegrity, "conflicting intent class: %q", out.Result)
+	logicalMDBXAssert(t, out.Result == replayEntryRecovery, "conflicting intent class: %q", out.Result)
 	logicalMDBXAssert(t, out.Err != nil, "conflicting intent keeps its error: %+v", out)
 	logicalMDBXAssert(t, out.Session == nil, "conflicting intent mints no session")
 	logicalMDBXAssert(t, view.protects == 0 && view.releases == 0, "conflicting intent refuses before the guard: %d/%d", view.protects, view.releases)

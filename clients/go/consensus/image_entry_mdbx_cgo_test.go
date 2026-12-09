@@ -973,7 +973,7 @@ func TestImageEntryRetryConflictPrecedesGuardOrder(t *testing.T) {
 		before, _ := imageEntryReadEnvelope(t, store)
 		view := &imageEntryTestView{current: false}
 		out := imageEntryRun(t, context.Background(), store, owner, view, imageEntryCfg(conflicting))
-		imageEntryAssertRefusalOld(t, out, selectedSideIntegrity, view, 0, 0, store, before, true, "conflicting carrier on stale guard")
+		imageEntryAssertRefusalOld(t, out, replayEntryRecovery, view, 0, 0, store, before, true, "conflicting carrier on stale guard")
 	})
 	t.Run("cancel-after-guard", func(t *testing.T) {
 		store, owner := imageEntryNewStore(t)
@@ -983,7 +983,7 @@ func TestImageEntryRetryConflictPrecedesGuardOrder(t *testing.T) {
 		t.Cleanup(cancel)
 		view := &imageEntryProtectCancellingView{version: 7, cancel: cancel}
 		out := imageEntryRun(t, ctx, store, owner, view, imageEntryCfg(conflicting))
-		imageEntryAssertRefusalOld(t, out, selectedSideIntegrity, nil, 0, 0, store, before, true, "conflicting carrier with cancel after guard")
+		imageEntryAssertRefusalOld(t, out, replayEntryRecovery, nil, 0, 0, store, before, true, "conflicting carrier with cancel after guard")
 		logicalMDBXAssert(t, out.Result != imageEntryCancelled, "conflicting carrier is not the cancellation class: %q", out.Result)
 		logicalMDBXAssert(t, view.protects == 0, "conflicting carrier refuses before the guard acquisition: %d", view.protects)
 	})
