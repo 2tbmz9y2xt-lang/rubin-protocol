@@ -464,6 +464,55 @@ func TestImageEntryFirstInstallAndProfiles(t *testing.T) {
 	}
 }
 
+type imageEntryMutatingErrCtx struct {
+	context.Context
+	onErr func()
+}
+
+func (c *imageEntryMutatingErrCtx) Err() error {
+	if c.onErr != nil {
+		c.onErr()
+	}
+	return c.Context.Err()
+}
+
+func TestImageEntryProtectMutatingConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		duringErr bool
+	}{{"during_ctx_err", true}, {"during_protect", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newImageEntryWorld(t, 0x31)
+			wantIntent := imageEntryIntentFor(w.dbID, mdbx.StorageProfileArchiveV1, false, ImageReplacementNoneV1)
+			mutIntent := wantIntent
+			cfg := imageEntryConfigFor(&mutIntent, 7)
+			mutated := 0
+			mutate := func() {
+				mutated++
+				mutIntent.Target.TipHeight = 15119
+				cfg.OuterIntent = nil
+				cfg.HasOuterOwner = true
+				cfg.ExpectedViewVersion = 999
+				cfg.Limits.MaxAuthorityBytes = 0
+			}
+			ctx := context.Background()
+			view := &imageEntryView{version: 7}
+			if tc.duringErr {
+				ctx = &imageEntryMutatingErrCtx{Context: ctx, onErr: mutate}
+			} else {
+				view.onProt = mutate
+			}
+			out := w.run(t, ctx, view, cfg, 0)
+			dest := ImageDestinationV1{DatabaseID: w.dbID, ActiveCurrentID: 1, ActiveLagID: 2, TargetCurrentID: 3, TargetLagID: 4}
+			assertImageEntryCleanCommit(t, w, out, ImageEntryDecisionFirstInstallV1, dest, true)
+			assertImageFirstInstallRows(t, w, wantIntent)
+			logicalMDBXAssert(t, out.Checkpoint.OriginalSourceIntent == wantIntent, "committed intent mismatch: got %+v want %+v", out.Checkpoint.OriginalSourceIntent, wantIntent)
+			prot, rel := view.counts()
+			logicalMDBXAssert(t, mutated == 1 && prot == 1 && rel == 1 && !view.held.Load(), "mutated=%d ProtectV1 counts=(%d,%d) held=%v", mutated, prot, rel, view.held.Load())
+		})
+	}
+}
+
 func TestImageEntryRestartReuseAndPostDrainRetry(t *testing.T) {
 	t.Run("restart_reuse_preserves_ids_and_withholds_session", func(t *testing.T) {
 		w := newImageEntryWorld(t, 0x32)
@@ -492,14 +541,19 @@ func TestImageEntryRestartReuseAndPostDrainRetry(t *testing.T) {
 		diffTip := intent
 		diffTip.Target.TipHash = testHashByte(0xe4)
 		for _, tc := range []struct {
-			name  string
-			outer ImageSourceIntentV1
-			owner bool
-		}{{"first_install_decl_false_later_tip", laterIntent, false}, {"first_install_decl_false_diff_tip", diffTip, false}, {"first_install_decl_true_replacement_intent", repOuter, true}} {
+			name    string
+			outer   ImageSourceIntentV1
+			owner   bool
+			wantErr error
+		}{
+			{"first_install_decl_false_later_tip", laterIntent, false, errImageEnvelopeInvalid},
+			{"first_install_decl_false_diff_tip", diffTip, false, errImageEnvelopeInvalid},
+			{"first_install_decl_true_replacement_intent", repOuter, true, errImageEntryOuterOwner},
+		} {
 			cfg := imageEntryConfigFor(&tc.outer, 99)
 			cfg.HasOuterOwner = tc.owner
 			out, prot, rel, held := w.runView(t, 99, cfg, 0)
-			assertImageEntryOldRefusal(t, w, pre, out, prot, rel, held, 0, 0, replayEntryRecovery, nil, tc.name)
+			assertImageEntryOldRefusal(t, w, pre, out, prot, rel, held, 0, 0, replayEntryRecovery, tc.wantErr, tc.name)
 			follow, fProt, fRel, _ := w.runView(t, 100, imageEntryConfigFor(nil, 99), 0)
 			logicalMDBXAssert(t, follow.Decision == ImageEntryDecisionRestartReuseV1 && follow.Result == "" && follow.CanonicalTruth == "OLD" && follow.Truth == mdbx.CommitTruthOld && follow.Stage == mdbx.UpdateStagePrewrite && follow.Err == nil && follow.Session == nil && follow.Checkpoint != nil && reflect.DeepEqual(*follow.Checkpoint, *first.Checkpoint) && fProt == 0 && fRel == 0 && reflect.DeepEqual(pre, w.snapshot(t)), "%s follow-up: %+v (%d/%d)", tc.name, follow, fProt, fRel)
 		}
@@ -580,17 +634,25 @@ func TestImageEntryReplacementWithoutCarrier(t *testing.T) {
 			name, wantRes string
 			outer         ImageSourceIntentV1
 			owner         bool
-		}{{"decl_true_diff_tip", selectedSideIntegrity, diffTip, true}, {"decl_true_tip_15119", selectedSideIntegrity, lowTip, true}, {"decl_false_diff_tip", replayEntryRecovery, diffTip, false}, {"decl_false_tip_15119", replayEntryRecovery, lowTip, false}} {
+			wantErr       error
+		}{
+			{"decl_true_diff_tip", selectedSideIntegrity, diffTip, true, errImageEnvelopeInvalid},
+			{"decl_true_tip_15119", selectedSideIntegrity, lowTip, true, errImageEnvelopeInvalid},
+			{"decl_false_diff_tip", replayEntryRecovery, diffTip, false, errImageEntryMissingOuterOwner},
+			{"decl_false_tip_15119", replayEntryRecovery, lowTip, false, errImageEntryMissingOuterOwner},
+		} {
 			uCfg := imageEntryConfigFor(&tc.outer, 2)
 			uCfg.HasOuterOwner = tc.owner
 			uOut, uProt, uRel, uHeld := w.runView(t, 99, uCfg, 0)
-			assertImageEntryOldRefusal(t, w, pre, uOut, uProt, uRel, uHeld, 0, 0, tc.wantRes, nil, tc.name)
+			assertImageEntryOldRefusal(t, w, pre, uOut, uProt, uRel, uHeld, 0, 0, tc.wantRes, tc.wantErr, tc.name)
 			_, open := w.readAuthority(t)
 			logicalMDBXAssert(t, open, "%s closed store", tc.name)
 		}
 
-		resumed := w.run(t, context.Background(), &imageEntryView{version: 2}, cfg, 0)
-		logicalMDBXAssert(t, resumed.Decision == ImageEntryDecisionRestartReuseV1 && resumed.Result == "" && resumed.CanonicalTruth == "OLD" && resumed.Session == nil && resumed.Err == nil && reflect.DeepEqual(pre, w.snapshot(t)), "replacement restart: %+v", resumed)
+		rView := &imageEntryView{version: 99}
+		resumed := w.run(t, context.Background(), rView, cfg, 0)
+		prot, rel := rView.counts()
+		logicalMDBXAssert(t, resumed.Decision == ImageEntryDecisionRestartReuseV1 && resumed.Result == "" && resumed.CanonicalTruth == "OLD" && resumed.Truth == mdbx.CommitTruthOld && resumed.Stage == mdbx.UpdateStagePrewrite && resumed.Session == nil && resumed.Err == nil && resumed.Checkpoint != nil && reflect.DeepEqual(*resumed.Checkpoint, *out.Checkpoint) && prot == 0 && rel == 0 && rView.viewReadCalls.Load() == 0 && reflect.DeepEqual(pre, w.snapshot(t)), "replacement restart: %+v (%d/%d reads=%d)", resumed, prot, rel, rView.viewReadCalls.Load())
 		for _, owner := range []bool{false, true} {
 			missCfg := imageEntryConfigFor(nil, 2)
 			missCfg.HasOuterOwner = owner
@@ -612,28 +674,30 @@ func TestImageEntryTipBelowMinimumBase(t *testing.T) {
 		validIntent := imageEntryIntentFor(w.dbID, mdbx.StorageProfilePrunedV1, false, ImageReplacementNoneV1)
 		validIntent.Target.TipHeight, validIntent.Base.Height, validIntent.Base.BlockHash, validIntent.Context.PinHeight, validIntent.Context.PinBlockHash = 15120, 0, validIntent.Context.GenesisHash, 0, validIntent.Context.GenesisHash
 		okOut := w.run(t, context.Background(), &imageEntryView{version: 1}, imageEntryConfigFor(&validIntent, 1), 0)
-		logicalMDBXAssert(t, okOut.Decision == ImageEntryDecisionFirstInstallV1 && okOut.Session != nil, "followup 15120 failed: %+v", okOut)
+		assertImageEntryCleanCommit(t, w, okOut, ImageEntryDecisionFirstInstallV1, ImageDestinationV1{DatabaseID: w.dbID, ActiveCurrentID: 1, ActiveLagID: 2, TargetCurrentID: 3, TargetLagID: 4}, true)
 		wOver := newImageEntryWorld(t, 0x35)
+		preOver := wOver.snapshot(t)
 		overIntent := imageEntryIntentFor(wOver.dbID, mdbx.StorageProfilePrunedV1, false, ImageReplacementNoneV1)
 		overIntent.Target.TipHeight = uint64(math.MaxUint32) + 1
 		overOut, oProt, oRel, oHeld := wOver.runView(t, 1, imageEntryConfigFor(&overIntent, 1), 0)
-		assertImageEntryOldRefusal(t, wOver, wOver.snapshot(t), overOut, oProt, oRel, oHeld, 0, 0, replayEntryRecovery, errImageBaseHeightDomain, "tip above u32max")
+		assertImageEntryOldRefusal(t, wOver, preOver, overOut, oProt, oRel, oHeld, 0, 0, replayEntryRecovery, errImageBaseHeightDomain, "tip above u32max")
 		maxIntent := imageEntryIntentFor(wOver.dbID, mdbx.StorageProfilePrunedV1, false, ImageReplacementNoneV1)
 		maxIntent.Target.TipHeight, maxIntent.Base.Height = math.MaxUint32, 4294951920
 		maxOut := wOver.run(t, context.Background(), &imageEntryView{version: 1}, imageEntryConfigFor(&maxIntent, 1), 0)
-		logicalMDBXAssert(t, maxOut.Decision == ImageEntryDecisionFirstInstallV1 && maxOut.Session != nil, "tip u32max failed: %+v", maxOut)
+		assertImageEntryCleanCommit(t, wOver, maxOut, ImageEntryDecisionFirstInstallV1, ImageDestinationV1{DatabaseID: wOver.dbID, ActiveCurrentID: 1, ActiveLagID: 2, TargetCurrentID: 3, TargetLagID: 4}, true)
 	})
 
 	t.Run("retry_below_15120", func(t *testing.T) {
 		w := newImageEntryWorld(t, 0x36)
 		carrierIntent := imageEntryIntentFor(w.dbID, mdbx.StorageProfilePrunedV1, false, ImageReplacementNoneV1)
-		carrier, _ := carrierIntent.Encode()
+		carrier, err := carrierIntent.Encode()
+		logicalMDBXAssert(t, err == nil, "encode retry_below_15120 carrier: %v", err)
 		imageEntrySeedPending(t, w, mdbx.StorageProfilePrunedV1, mdbx.StorageProfilePrunedV1, 5, carrier, nil)
 		pre := w.snapshot(t)
 		lowOuter := carrierIntent
 		lowOuter.Target.TipHeight = 15119
 		out, prot, rel, held := w.runView(t, 4, imageEntryConfigFor(&lowOuter, 4), 0)
-		assertImageEntryOldRefusal(t, w, pre, out, prot, rel, held, 0, 0, replayEntryRecovery, nil, "tip 15119 retry")
+		assertImageEntryOldRefusal(t, w, pre, out, prot, rel, held, 0, 0, replayEntryRecovery, errImageEnvelopeInvalid, "tip 15119 retry")
 	})
 
 	t.Run("replay_outer_domain_and_persisted_integrity_precedence", func(t *testing.T) {
@@ -647,16 +711,17 @@ func TestImageEntryTipBelowMinimumBase(t *testing.T) {
 			name, wantRes  string
 			rep, term, own bool
 			status         mdbx.TreeProgressKindV1
+			wantErr        error
 			followDec      ImageEntryDecisionV1
 			followErr      error
 		}{
-			{"first_install_partial_decl_false", replayEntryRecovery, false, false, false, mdbx.TreeProgressPartialV1, ImageEntryDecisionRestartReuseV1, nil},
-			{"first_install_partial_decl_true", replayEntryRecovery, false, false, true, mdbx.TreeProgressPartialV1, ImageEntryDecisionRestartReuseV1, nil},
-			{"replacement_partial_decl_false", replayEntryRecovery, true, false, false, mdbx.TreeProgressPartialV1, ImageEntryDecisionRestartReuseV1, nil},
-			{"replacement_partial_decl_true", selectedSideIntegrity, true, false, true, mdbx.TreeProgressPartialV1, ImageEntryDecisionRestartReuseV1, nil},
-			{"first_install_complete_decl_false", replayEntryRecovery, false, true, false, mdbx.TreeProgressCompleteV1, ImageEntryDecisionNoneV1, errImageEntryPhaseIllegal},
-			{"replacement_complete_decl_false", replayEntryRecovery, true, true, false, mdbx.TreeProgressCompleteV1, ImageEntryDecisionNoneV1, errImageEntryPhaseIllegal},
-			{"replacement_complete_decl_true", selectedSideIntegrity, true, true, true, mdbx.TreeProgressCompleteV1, ImageEntryDecisionNoneV1, errImageEntryPhaseIllegal},
+			{"first_install_partial_decl_false", replayEntryRecovery, false, false, false, mdbx.TreeProgressPartialV1, errImageEnvelopeInvalid, ImageEntryDecisionRestartReuseV1, nil},
+			{"first_install_partial_decl_true", replayEntryRecovery, false, false, true, mdbx.TreeProgressPartialV1, errImageEntryOuterOwner, ImageEntryDecisionRestartReuseV1, nil},
+			{"replacement_partial_decl_false", replayEntryRecovery, true, false, false, mdbx.TreeProgressPartialV1, errImageEntryMissingOuterOwner, ImageEntryDecisionRestartReuseV1, nil},
+			{"replacement_partial_decl_true", selectedSideIntegrity, true, false, true, mdbx.TreeProgressPartialV1, errImageEnvelopeInvalid, ImageEntryDecisionRestartReuseV1, nil},
+			{"first_install_complete_decl_false", replayEntryRecovery, false, true, false, mdbx.TreeProgressCompleteV1, errImageEntryPhaseIllegal, ImageEntryDecisionNoneV1, errImageEntryPhaseIllegal},
+			{"replacement_complete_decl_false", replayEntryRecovery, true, true, false, mdbx.TreeProgressCompleteV1, errImageEntryPhaseIllegal, ImageEntryDecisionNoneV1, errImageEntryPhaseIllegal},
+			{"replacement_complete_decl_true", selectedSideIntegrity, true, true, true, mdbx.TreeProgressCompleteV1, errImageEnvelopeInvalid, ImageEntryDecisionNoneV1, errImageEntryPhaseIllegal},
 		} {
 			w, intent := seedReplay(0x36, tc.rep, tc.status, tc.term)
 			pre := w.snapshot(t)
@@ -666,14 +731,20 @@ func TestImageEntryTipBelowMinimumBase(t *testing.T) {
 				cfg := imageEntryConfigFor(&badOuter, 4)
 				cfg.HasOuterOwner = tc.own
 				out, prot, rel, held := w.runView(t, 4, cfg, 0)
-				assertImageEntryOldRefusal(t, w, pre, out, prot, rel, held, 0, 0, tc.wantRes, nil, fmt.Sprintf("%s tip=%d", tc.name, tip))
+				assertImageEntryOldRefusal(t, w, pre, out, prot, rel, held, 0, 0, tc.wantRes, tc.wantErr, fmt.Sprintf("%s tip=%d", tc.name, tip))
 			}
 			_, present := w.readAuthority(t)
 			logicalMDBXAssert(t, present, "%s closed store", tc.name)
 			followCfg := imageEntryConfigFor(&intent, 4)
 			followCfg.HasOuterOwner = tc.rep
 			follow := w.run(t, context.Background(), &imageEntryView{version: 4}, followCfg, 0)
-			logicalMDBXAssert(t, follow.Decision == tc.followDec && errors.Is(follow.Err, tc.followErr), "%s follow-up: %+v", tc.name, follow)
+			wantFollowRes := replayEntryRecovery
+			wantFollowCP := false
+			if tc.followDec == ImageEntryDecisionRestartReuseV1 {
+				wantFollowRes = ""
+				wantFollowCP = true
+			}
+			logicalMDBXAssert(t, follow.Decision == tc.followDec && follow.Result == wantFollowRes && follow.CanonicalTruth == "OLD" && follow.Truth == mdbx.CommitTruthOld && follow.Stage == mdbx.UpdateStagePrewrite && follow.Session == nil && (follow.Checkpoint != nil) == wantFollowCP && errors.Is(follow.Err, tc.followErr), "%s follow-up: %+v", tc.name, follow)
 		}
 		// Corrupt persisted replay envelope takes canonical integrity ahead of low-tip outer intent.
 		for _, tc := range []struct {
@@ -724,11 +795,11 @@ func TestImageEntryLocalRefusalsAndLimits(t *testing.T) {
 				EnterImageMDBX(t.Context(), w.store, acc, nil, cfg), EnterImageMDBX(t.Context(), w.store, acc, nil, zeroCfg),
 				EnterImageMDBX(t.Context(), w.store, acc, view, nil),
 			} {
-				logicalMDBXAssert(t, out.Decision == ImageEntryDecisionNoneV1 && out.Result == selectedSideInvariant && out.CanonicalTruth == "OLD" && out.Truth == mdbx.CommitTruthOld && out.Stage == mdbx.UpdateStagePrewrite && out.Session == nil && errors.Is(out.Err, errImageEntryInvalidArg), "nil arg: %+v", out)
+				logicalMDBXAssert(t, out.Decision == ImageEntryDecisionNoneV1 && out.Result == selectedSideInvariant && out.CanonicalTruth == "OLD" && out.Truth == mdbx.CommitTruthOld && out.Stage == mdbx.UpdateStagePrewrite && out.Checkpoint == nil && out.Session == nil && errors.Is(out.Err, errImageEntryInvalidArg), "nil arg: %+v", out)
 			}
 			// Typed-nil view pointer is not refused in argument preflight: MaxAuthorityBytes=0 hits limit refusal, first-install runs ProtectV1, and restart succeeds.
 			typedNilLim := EnterImageMDBX(t.Context(), w.store, acc, (*imageEntryView)(nil), zeroCfg)
-			logicalMDBXAssert(t, typedNilLim.Result == selectedSideCapacity && errors.Is(typedNilLim.Err, errImageEntryInvalidLimits), "typed-nil view limit check: %+v", typedNilLim)
+			logicalMDBXAssert(t, typedNilLim.Decision == ImageEntryDecisionNoneV1 && typedNilLim.Result == selectedSideCapacity && typedNilLim.CanonicalTruth == "OLD" && typedNilLim.Truth == mdbx.CommitTruthOld && typedNilLim.Stage == mdbx.UpdateStagePrewrite && typedNilLim.Checkpoint == nil && typedNilLim.Session == nil && errors.Is(typedNilLim.Err, errImageEntryInvalidLimits), "typed-nil view limit check: %+v", typedNilLim)
 			var panVal any
 			func() {
 				defer func() { panVal = recover() }()
@@ -742,17 +813,17 @@ func TestImageEntryLocalRefusalsAndLimits(t *testing.T) {
 				EnterImageMDBX(cctx, nil, acc, view, cfg), EnterImageMDBX(cctx, w.store, nil, view, cfg),
 				EnterImageMDBX(cctx, w.store, acc, nil, cfg), EnterImageMDBX(cctx, w.store, acc, view, nil),
 			} {
-				logicalMDBXAssert(t, out.Decision == ImageEntryDecisionNoneV1 && out.Result == selectedSideInvariant && out.CanonicalTruth == "OLD" && out.Truth == mdbx.CommitTruthOld && out.Stage == mdbx.UpdateStagePrewrite && out.Session == nil && errors.Is(out.Err, errImageEntryInvalidArg), "nil arg canceled: %+v", out)
+				logicalMDBXAssert(t, out.Decision == ImageEntryDecisionNoneV1 && out.Result == selectedSideInvariant && out.CanonicalTruth == "OLD" && out.Truth == mdbx.CommitTruthOld && out.Stage == mdbx.UpdateStagePrewrite && out.Checkpoint == nil && out.Session == nil && errors.Is(out.Err, errImageEntryInvalidArg), "nil arg canceled: %+v", out)
 			}
 			// MaxAuthorityBytes bounds precede pre-canceled context.
 			for _, badCfg := range []*ImageEntryConfigV1{zeroCfg, overCfg} {
 				limOut := EnterImageMDBX(cctx, w.store, acc, view, badCfg)
-				logicalMDBXAssert(t, limOut.Result == selectedSideCapacity && limOut.CanonicalTruth == "OLD" && limOut.Session == nil && errors.Is(limOut.Err, errImageEntryInvalidLimits), "limit before cancel: %+v", limOut)
+				logicalMDBXAssert(t, limOut.Decision == ImageEntryDecisionNoneV1 && limOut.Result == selectedSideCapacity && limOut.CanonicalTruth == "OLD" && limOut.Truth == mdbx.CommitTruthOld && limOut.Stage == mdbx.UpdateStagePrewrite && limOut.Checkpoint == nil && limOut.Session == nil && errors.Is(limOut.Err, errImageEntryInvalidLimits), "limit before cancel: %+v", limOut)
 			}
 			// Pre-canceled context with valid MaxAuthorityBytes precedes insufficient caller reservation.
 			logicalMDBXAssert(t, acc.WithReservation(mdbx.LaneMaxBytes-mdbx.MaxMetadataBytes+1, func() error {
 				cOut := EnterImageMDBX(cctx, w.store, acc, view, cfg)
-				logicalMDBXAssert(t, cOut.Result == imageEntryCanceledResult && cOut.CanonicalTruth == "OLD" && cOut.Session == nil && errors.Is(cOut.Err, context.Canceled), "precanceled before capacity: %+v", cOut)
+				logicalMDBXAssert(t, cOut.Decision == ImageEntryDecisionNoneV1 && cOut.Result == imageEntryCanceledResult && cOut.CanonicalTruth == "OLD" && cOut.Truth == mdbx.CommitTruthOld && cOut.Stage == mdbx.UpdateStagePrewrite && cOut.Checkpoint == nil && cOut.Session == nil && errors.Is(cOut.Err, context.Canceled), "precanceled before capacity: %+v", cOut)
 				return nil
 			}) == nil, "precanceled hold")
 			prot, rel := view.counts()
@@ -765,9 +836,9 @@ func TestImageEntryLocalRefusalsAndLimits(t *testing.T) {
 			valInner := &imageEntryView{version: 1}
 			valOut := EnterImageMDBX(t.Context(), w.store, acc, imageEntryValueView{valInner}, cfg)
 			vProt, vRel := valInner.counts()
-			logicalMDBXAssert(t, valOut.Decision == ImageEntryDecisionFirstInstallV1 && valOut.CanonicalTruth == "NEW" && valOut.Err == nil && valOut.Session != nil && valOut.Session.IsValid() && vProt == 1 && vRel == 1 && !valInner.held.Load(), "value view first-install: %+v (%d/%d)", valOut, vProt, vRel)
+			logicalMDBXAssert(t, valOut.Decision == ImageEntryDecisionFirstInstallV1 && valOut.CanonicalTruth == "NEW" && valOut.Err == nil && valOut.Checkpoint != nil && valOut.Session != nil && valOut.Session.IsValid() && vProt == 1 && vRel == 1 && !valInner.held.Load(), "value view first-install: %+v (%d/%d)", valOut, vProt, vRel)
 			resTypedNil := EnterImageMDBX(t.Context(), w.store, acc, (*imageEntryView)(nil), cfg)
-			logicalMDBXAssert(t, resTypedNil.Decision == ImageEntryDecisionRestartReuseV1 && resTypedNil.Result == "" && resTypedNil.CanonicalTruth == "OLD" && resTypedNil.Err == nil && resTypedNil.Session == nil, "typed-nil view restart: %+v", resTypedNil)
+			logicalMDBXAssert(t, resTypedNil.Decision == ImageEntryDecisionRestartReuseV1 && resTypedNil.Result == "" && resTypedNil.CanonicalTruth == "OLD" && resTypedNil.Truth == mdbx.CommitTruthOld && resTypedNil.Stage == mdbx.UpdateStagePrewrite && resTypedNil.Err == nil && resTypedNil.Session == nil && resTypedNil.Checkpoint != nil && reflect.DeepEqual(*resTypedNil.Checkpoint, *valOut.Checkpoint), "typed-nil view restart: %+v", resTypedNil)
 			return nil
 		}) == nil, "value/typed-nil view op")
 	})
@@ -787,8 +858,8 @@ func TestImageEntryLocalRefusalsAndLimits(t *testing.T) {
 				intent := imageEntryIntentFor(sc.w.dbID, mdbx.StorageProfilePrunedV1, false, ImageReplacementNoneV1)
 				cfg := imageEntryConfigFor(&intent, 1)
 				cfg.Limits.MaxAuthorityBytes = badMax
-				out, prot, rel, _ := sc.w.runView(t, 1, cfg, sc.hold)
-				logicalMDBXAssert(t, out.Decision == ImageEntryDecisionNoneV1 && out.Result == selectedSideCapacity && out.CanonicalTruth == "OLD" && out.Truth == mdbx.CommitTruthOld && out.Stage == mdbx.UpdateStagePrewrite && out.Session == nil && errors.Is(out.Err, errImageEntryInvalidLimits) && !mdbx.IsOperationReservationCapacity(out.Err) && prot == 0 && rel == 0, "limit=%d %s: %+v (%d/%d)", badMax, sc.name, out, prot, rel)
+				out, prot, rel, held := sc.w.runView(t, 1, cfg, sc.hold)
+				logicalMDBXAssert(t, out.Decision == ImageEntryDecisionNoneV1 && out.Result == selectedSideCapacity && out.CanonicalTruth == "OLD" && out.Truth == mdbx.CommitTruthOld && out.Stage == mdbx.UpdateStagePrewrite && out.Checkpoint == nil && out.Session == nil && errors.Is(out.Err, errImageEntryInvalidLimits) && !mdbx.IsOperationReservationCapacity(out.Err) && prot == 0 && rel == 0 && !held, "limit=%d %s: %+v (%d/%d held=%v)", badMax, sc.name, out, prot, rel, held)
 				if sc.pre != nil {
 					logicalMDBXAssert(t, reflect.DeepEqual(sc.pre, sc.w.snapshot(t)), "limit=%d %s mutated store", badMax, sc.name)
 				}
@@ -868,8 +939,10 @@ func TestImageEntryLocalRefusalsAndLimits(t *testing.T) {
 		// Closed Store returns invariant refusal while empty Store stays open.
 		wClosed := newImageEntryWorld(t, 0x39)
 		logicalMDBXAssert(t, wClosed.store.Close() == nil, "close store")
-		closedStoreOut, csProt, csRel, _ := wClosed.runView(t, 1, imageEntryConfigFor(&intent, 1), 0)
-		logicalMDBXAssert(t, closedStoreOut.Result == selectedSideInvariant && closedStoreOut.CanonicalTruth == "OLD" && closedStoreOut.Session == nil && csProt == 0 && csRel == 0, "closed store: %+v (%d/%d)", closedStoreOut, csProt, csRel)
+		closedStoreOut, csProt, csRel, csHeld := wClosed.runView(t, 1, imageEntryConfigFor(&intent, 1), 0)
+		logicalMDBXAssert(t, closedStoreOut.Decision == ImageEntryDecisionNoneV1 && closedStoreOut.Result == selectedSideInvariant && closedStoreOut.CanonicalTruth == "OLD" && closedStoreOut.Truth == mdbx.CommitTruthOld && closedStoreOut.Stage == mdbx.UpdateStagePrewrite && closedStoreOut.Checkpoint == nil && closedStoreOut.Session == nil && csProt == 0 && csRel == 0 && !csHeld, "closed store: %+v (%d/%d held=%v)", closedStoreOut, csProt, csRel, csHeld)
+		var closedEE *mdbx.EngineError
+		logicalMDBXAssert(t, errors.As(closedStoreOut.Err, &closedEE) && closedEE.Class == mdbx.EngineInvalidInput, "closed store class: %v", closedStoreOut.Err)
 		logicalMDBXAssert(t, w.run(t, context.Background(), &imageEntryView{version: 1}, imageEntryConfigFor(&intent, 1), 0).Decision == ImageEntryDecisionFirstInstallV1, "store stayed open")
 	})
 
@@ -913,10 +986,12 @@ func TestImageEntryLocalRefusalsAndLimits(t *testing.T) {
 
 		var closedAcc *mdbx.OperationAccount
 		logicalMDBXAssert(t, wEmpty.owner.WithOperation(mdbx.LaneOperation, func(acc *mdbx.OperationAccount) error { closedAcc = acc; return nil }) == nil, "closed lane setup")
+		wantClosedErr := closedAcc.WithReservation(1, func() error { return nil })
+		logicalMDBXAssert(t, wantClosedErr != nil && !mdbx.IsOperationReservationCapacity(wantClosedErr), "closed lane probe err: %v", wantClosedErr)
 		closedView := &imageEntryView{version: 1}
 		closedOut := EnterImageMDBX(bg, wEmpty.store, closedAcc, closedView, imageEntryConfigFor(&intent, 1))
 		cProt, cRel := closedView.counts()
-		assertImageEntryOldRefusal(t, wEmpty, preEmpty, closedOut, cProt, cRel, closedView.held.Load(), 0, 0, selectedSideInvariant, nil, "closed lane account")
+		assertImageEntryOldRefusal(t, wEmpty, preEmpty, closedOut, cProt, cRel, closedView.held.Load(), 0, 0, selectedSideInvariant, wantClosedErr, "closed lane account")
 		logicalMDBXAssert(t, !mdbx.IsOperationReservationCapacity(closedOut.Err), "closed lane returned capacity: %v", closedOut.Err)
 		zeroLim := imageEntryConfigFor(&intent, 1)
 		zeroLim.Limits.MaxAuthorityBytes = 0
@@ -932,7 +1007,8 @@ func TestImageEntryIllegalPhasesRetryRefusalsAndIntegrity(t *testing.T) {
 		for _, nextGen := range []uint64{math.MaxUint64 - 1, math.MaxUint64} {
 			w := newImageEntryWorld(t, 0x3a)
 			intent := imageEntryIntentFor(w.dbID, mdbx.StorageProfileArchiveV1, false, ImageReplacementNoneV1)
-			carrier, _ := intent.Encode()
+			carrier, err := intent.Encode()
+			logicalMDBXAssert(t, err == nil, "encode exhausted carrier: %v", err)
 			imageEntrySeedPending(t, w, mdbx.StorageProfilePrunedV1, mdbx.StorageProfileArchiveV1, nextGen, carrier, nil)
 			pre := w.snapshot(t)
 			out, prot, rel, held := w.runView(t, 1, imageEntryConfigFor(nil, 1), 0)
@@ -941,7 +1017,8 @@ func TestImageEntryIllegalPhasesRetryRefusalsAndIntegrity(t *testing.T) {
 		// ProtectV1 stale/nil/cancel precede sequence exhaustion; sequence exhaustion precedes MaxAuthorityBytes and native retry capacity.
 		wSeq := newImageEntryWorld(t, 0x3a)
 		seqIntent := imageEntryIntentFor(wSeq.dbID, mdbx.StorageProfileArchiveV1, false, ImageReplacementNoneV1)
-		seqCarrier, _ := seqIntent.Encode()
+		seqCarrier, seqErr := seqIntent.Encode()
+		logicalMDBXAssert(t, seqErr == nil, "encode seq carrier: %v", seqErr)
 		imageEntrySeedPending(t, wSeq, mdbx.StorageProfilePrunedV1, mdbx.StorageProfileArchiveV1, math.MaxUint64-1, seqCarrier, nil)
 		preSeq := wSeq.snapshot(t)
 		for _, tc := range []struct {
@@ -983,7 +1060,8 @@ func TestImageEntryIllegalPhasesRetryRefusalsAndIntegrity(t *testing.T) {
 		// Retry store at g=7: outer-owner true, unequal outer intents (later target and diff tip), small authority, native capacity, stale view, then follow-up commit with g=7, g+1=8.
 		w := newImageEntryWorld(t, 0x3b)
 		intent := imageEntryIntentFor(w.dbID, mdbx.StorageProfileArchiveV1, false, ImageReplacementNoneV1)
-		carrier, _ := intent.Encode()
+		carrier, carErr := intent.Encode()
+		logicalMDBXAssert(t, carErr == nil, "encode retry g=7 carrier: %v", carErr)
 		imageEntrySeedPending(t, w, mdbx.StorageProfilePrunedV1, mdbx.StorageProfileArchiveV1, 7, carrier, nil)
 		pre := w.snapshot(t)
 		for _, outer := range []*ImageSourceIntentV1{nil, &intent} {
@@ -1017,8 +1095,11 @@ func TestImageEntryIllegalPhasesRetryRefusalsAndIntegrity(t *testing.T) {
 		wExist := newImageEntryWorld(t, 0x3b)
 		imageEntrySeedPending(t, wExist, mdbx.StorageProfilePrunedV1, mdbx.StorageProfileArchiveV1, 5, carrier, nil)
 		wExist.seedPair(t, mdbx.Mutation{DBI: mdbx.TreeSchemaV1DBIs()[0], Key: btMeta(0x10, 5), AfterKind: mdbx.AfterLiteral, Literal: make([]byte, 16)})
+		preExist := wExist.snapshot(t)
 		existOut, eProt, eRel, eHeld := wExist.runView(t, 1, imageEntryConfigFor(nil, 1), 0)
-		assertImageEntryOldRefusal(t, wExist, wExist.snapshot(t), existOut, eProt, eRel, eHeld, 1, 1, selectedSideInvariant, nil, "retry key exist")
+		assertImageEntryOldRefusal(t, wExist, preExist, existOut, eProt, eRel, eHeld, 1, 1, selectedSideInvariant, nil, "retry key exist")
+		var existEE *mdbx.EngineError
+		logicalMDBXAssert(t, errors.As(existOut.Err, &existEE) && existEE.Class == mdbx.EngineStateMismatch && existEE.Code == -30799, "retry key exist code: %v", existOut.Err)
 		// Follow-up retry with absent outer intent commits with exact target IDs g=7, g+1=8 and NextGenerationID=9.
 		follow := w.run(t, context.Background(), &imageEntryView{version: 1}, imageEntryConfigFor(nil, 1), 0)
 		wantDest := ImageDestinationV1{DatabaseID: w.dbID, ActiveCurrentID: 1, ActiveLagID: 2, TargetCurrentID: 7, TargetLagID: 8}
@@ -1080,22 +1161,27 @@ func TestImageEntryIllegalPhasesRetryRefusalsAndIntegrity(t *testing.T) {
 		// Persisted damage on REPLAY/IMAGE, NONE/RECOVERY_REQUIRED, and PRUNE_GC returns canonical integrity ahead of wrong declarations, outer intents, and stale views while keeping Store open.
 		wBadCP := newImageEntryWorld(t, 0x3e)
 		badCPIntent := imageEntryIntentFor(wBadCP.dbID, mdbx.StorageProfileArchiveV1, false, ImageReplacementNoneV1)
-		badCar, _ := badCPIntent.Encode()
+		badCar, badCarErr := badCPIntent.Encode()
+		logicalMDBXAssert(t, badCarErr == nil, "encode badCP carrier: %v", badCarErr)
 		wBadCP.seedEnvelope(t, imageEntryCorruptCPEnv(mdbx.StorageProfileArchiveV1, badCPIntent.Target, badCar))
 
 		wNoCarReplay := newImageEntryWorld(t, 0x3e)
 		qZero := uint64(0)
 		noCarCP := testValidCheckpoint(badCPIntent, mdbx.TreeProgressPartialV1, false, &qZero)
-		noCarEnv, _ := EncodeImageAuthorityEnvelopeV1(testReplayTreeForCheckpoint(noCarCP), noCarCP, true)
-		decNoCar, _ := mdbx.DecodeTreeAuthorityV1(noCarEnv)
+		noCarEnv, noCarEnvErr := EncodeImageAuthorityEnvelopeV1(testReplayTreeForCheckpoint(noCarCP), noCarCP, true)
+		logicalMDBXAssert(t, noCarEnvErr == nil, "encode noCarEnv: %v", noCarEnvErr)
+		decNoCar, decNoCarErr := mdbx.DecodeTreeAuthorityV1(noCarEnv)
+		logicalMDBXAssert(t, decNoCarErr == nil, "decode noCarEnv: %v", decNoCarErr)
 		decNoCar.SourceIntent = nil
 		wNoCarReplay.seedEnvelope(t, decNoCar)
 
 		wMismatchCarReplay := newImageEntryWorld(t, 0x3e)
 		otherCarIntent := badCPIntent
 		otherCarIntent.Target.TipHash = testHashByte(0xc9)
-		otherCarBytes, _ := otherCarIntent.Encode()
-		decMismatchCar, _ := mdbx.DecodeTreeAuthorityV1(noCarEnv)
+		otherCarBytes, otherCarErr := otherCarIntent.Encode()
+		logicalMDBXAssert(t, otherCarErr == nil, "encode otherCar: %v", otherCarErr)
+		decMismatchCar, decMismatchErr := mdbx.DecodeTreeAuthorityV1(noCarEnv)
+		logicalMDBXAssert(t, decMismatchErr == nil, "decode mismatchCarEnv: %v", decMismatchErr)
 		decMismatchCar.SourceIntent = &mdbx.TreeSourceIntentV1{Kind: mdbx.TreeSourceIntentImageV1, Payload: otherCarBytes}
 		wMismatchCarReplay.seedEnvelope(t, decMismatchCar)
 
@@ -1328,7 +1414,8 @@ func TestImageEntryConcurrentIsolationCancelAndContention(t *testing.T) {
 			}, ImageEntryDecisionFirstInstallV1, "", nil},
 			{"replay_image_corrupt_checkpoint", func(t *testing.T, w *imageEntryWorld) (*ImageEntryConfigV1, bool) {
 				intent := imageEntryIntentFor(w.dbID, pend, false, ImageReplacementNoneV1)
-				car, _ := intent.Encode()
+				car, err := intent.Encode()
+				logicalMDBXAssert(t, err == nil, "encode corrupt_cp carrier: %v", err)
 				w.seedEnvelope(t, imageEntryCorruptCPEnv(pend, intent.Target, car))
 				return imageEntryConfigFor(nil, 1), true
 			}, ImageEntryDecisionNoneV1, selectedSideIntegrity, errImageCodecTruncated},
@@ -1402,6 +1489,7 @@ func TestImageEntryConcurrentIsolationCancelAndContention(t *testing.T) {
 
 	t.Run("store_contention_returns_storage_concurrency", func(t *testing.T) {
 		w := newImageEntryWorld(t, 0x62)
+		pre := w.snapshot(t)
 		entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
 		var releaseOnce sync.Once
 		unlock := func() { releaseOnce.Do(func() { close(release) }) }
@@ -1435,11 +1523,12 @@ func TestImageEntryConcurrentIsolationCancelAndContention(t *testing.T) {
 			out ImageEntryOutcomeV1
 			err error
 		}
+		view := &imageEntryView{version: 1}
 		contenderCh := make(chan contenderResult, 1)
 		go func() {
 			var res contenderResult
 			res.err = w.owner.WithOperation(mdbx.LaneOperation, func(acc *mdbx.OperationAccount) error {
-				res.out = EnterImageMDBX(ctx, w.store, acc, &imageEntryView{version: 1}, imageEntryConfigFor(&intent, 1))
+				res.out = EnterImageMDBX(ctx, w.store, acc, view, imageEntryConfigFor(&intent, 1))
 				return nil
 			})
 			contenderCh <- res
@@ -1461,17 +1550,31 @@ func TestImageEntryConcurrentIsolationCancelAndContention(t *testing.T) {
 			t.Fatal("contender did not fail fast with storage_concurrency")
 		}
 		unlock()
-		logicalMDBXAssert(t, res.err == nil && res.out.Result == "LOCAL_RESOURCE_UNAVAILABLE(storage_concurrency)" && res.out.CanonicalTruth == "OLD" && res.out.Session == nil, "contention: err=%v out=%+v", res.err, res.out)
+		waitImageEntryDone(t, done, "parked holder exit")
+		prot, rel := view.counts()
+		var ee *mdbx.EngineError
+		logicalMDBXAssert(t, res.err == nil && res.out.Decision == ImageEntryDecisionNoneV1 && res.out.Result == "LOCAL_RESOURCE_UNAVAILABLE(storage_concurrency)" && res.out.CanonicalTruth == "OLD" && res.out.Truth == mdbx.CommitTruthOld && res.out.Stage == mdbx.UpdateStagePrewrite && res.out.Session == nil && res.out.Checkpoint == nil && errors.As(res.out.Err, &ee) && ee.Class == mdbx.EngineConcurrency && prot == 0 && rel == 0 && !view.held.Load() && reflect.DeepEqual(pre, w.snapshot(t)), "contention: err=%v out=%+v (%d/%d held=%v)", res.err, res.out, prot, rel, view.held.Load())
 	})
 
 	t.Run("projection_parity_joined_abort_and_format2_refusal", func(t *testing.T) {
 		ioErr := &mdbx.EngineError{Class: mdbx.EngineIO, Operation: "abort", Code: -5}
 		intErr := &mdbx.EngineError{Class: mdbx.EngineIntegrity, Operation: "abort", Code: -30796}
 		invErr := &mdbx.EngineError{Class: mdbx.EngineLocalInvariant, Operation: "abort", Code: -30416}
+		invInputErr := &mdbx.EngineError{Class: mdbx.EngineInvalidInput, Operation: "abort", Code: -30789}
 		snapErr := &mdbx.EngineError{Class: mdbx.EngineStateMismatch, Operation: "update", Code: -30799, Diagnostic: replayTreeSnapshotMismatch}
 		otherMisErr := &mdbx.EngineError{Class: mdbx.EngineStateMismatch, Operation: "update", Code: -30799, Diagnostic: "other mismatch"}
+		capOwner, capOwnerErr := mdbx.NewOperationReservationOwner(mdbx.MinReservationLimit)
+		logicalMDBXAssert(t, capOwnerErr == nil, "create cap owner: %v", capOwnerErr)
+		var capErr error
+		capOpErr := capOwner.WithOperation(mdbx.LaneOperation, func(acc *mdbx.OperationAccount) error {
+			return acc.WithReservation(mdbx.LaneMaxBytes, func() error {
+				capErr = acc.WithReservation(1, func() error { return nil })
+				return nil
+			})
+		})
+		logicalMDBXAssert(t, capOpErr == nil && mdbx.IsOperationReservationCapacity(capErr), "obtain reservation capacity err: op=%v err=%v", capOpErr, capErr)
 
-		// Joined abort boundary: planner recovery_artifact joined with EngineIntegrity/EngineLocalInvariant/EngineIO, and restart stop joined with EngineIO.
+		// Joined abort boundary: planner decisions and direct reservation-capacity causes joined with native abort causes, plus wrapped-capacity non-match.
 		recCall := &imageEntryCall{sentinel: errors.New("planner recovery probe"), decidedResult: replayEntryRecovery}
 		resCall := &imageEntryCall{sentinel: errors.New("planner restart probe"), decidedDecision: ImageEntryDecisionRestartReuseV1}
 		for _, tc := range []struct {
@@ -1486,6 +1589,11 @@ func TestImageEntryConcurrentIsolationCancelAndContention(t *testing.T) {
 			{"joined_restart_and_snapshot_mismatch", replayEntryStale, resCall, errors.Join(resCall.sentinel, snapErr)},
 			{"joined_restart_and_mixed_mismatch", selectedSideInvariant, resCall, errors.Join(resCall.sentinel, snapErr, otherMisErr)},
 			{"foreign_sentinel_and_io", selectedSideInvariant, &imageEntryCall{sentinel: errors.New("other invocation")}, errors.Join(recCall.sentinel, ioErr)},
+			{"joined_capacity_and_io", selectedSideCapacity, &imageEntryCall{}, errors.Join(capErr, ioErr)},
+			{"joined_capacity_and_integrity", selectedSideIntegrity, &imageEntryCall{}, errors.Join(capErr, intErr)},
+			{"joined_capacity_and_invariant", selectedSideInvariant, &imageEntryCall{}, errors.Join(capErr, invErr)},
+			{"joined_capacity_and_invalid_input", selectedSideInvariant, &imageEntryCall{}, errors.Join(capErr, invInputErr)},
+			{"wrapped_capacity_non_match", selectedSideInvariant, &imageEntryCall{}, fmt.Errorf("wrapped: %w", capErr)},
 		} {
 			proj := projectImageEntryOutcome(ImageEntryOutcomeV1{Truth: mdbx.CommitTruthOld, Stage: mdbx.UpdateStagePrewrite, Err: tc.err}, tc.call, nil, context.Background())
 			logicalMDBXAssert(t, proj.Result == tc.want && proj.CanonicalTruth == "OLD" && proj.Decision == ImageEntryDecisionNoneV1 && proj.Session == nil && proj.Checkpoint == nil && replaySameErr(proj.Err, tc.err), "%s: got %+v want %q", tc.name, proj, tc.want)
@@ -1509,23 +1617,30 @@ func TestImageEntryConcurrentIsolationCancelAndContention(t *testing.T) {
 			{"mixed_state_mismatch", mdbx.UpdateStagePrewrite, errors.Join(snapErr, otherMisErr)},
 			{"precommit_snapshot_mismatch", mdbx.UpdateStageWriteStartedDefinitelyPrecommit, snapErr},
 			{"precommit_io", mdbx.UpdateStageWriteStartedDefinitelyPrecommit, ioErr},
+			{"precommit_joined_capacity_and_io", mdbx.UpdateStageWriteStartedDefinitelyPrecommit, errors.Join(capErr, ioErr)},
 		} {
 			want := ProjectReplayWholeTargetConversionMDBX(mdbx.CommitTruthOld, tc.stage, tc.err).Result
 			got := projectImageEntryOutcome(ImageEntryOutcomeV1{Truth: mdbx.CommitTruthOld, Stage: tc.stage, Err: tc.err}, &imageEntryCall{}, nil, context.Background())
-			logicalMDBXAssert(t, got.Result == want && got.CanonicalTruth == "OLD" && got.Session == nil, "%s: got %+v want %q", tc.name, got, want)
+			logicalMDBXAssert(t, got.Result == want && got.CanonicalTruth == "OLD" && got.Decision == ImageEntryDecisionNoneV1 && got.Truth == mdbx.CommitTruthOld && got.Stage == tc.stage && got.Session == nil && got.Checkpoint == nil && replaySameErr(got.Err, tc.err), "%s: got %+v want %q", tc.name, got, want)
 		}
 
 		path := filepath.Join(t.TempDir(), "format2")
 		f2, err := mdbx.Create(path, mdbx.ConfigV1{Lower: 1 << 20, Now: 2 << 20, Upper: 256 << 20, Growth: 1 << 20, Shrink: 2 << 20, PageSize: 4096, MaxReaders: 492})
 		logicalMDBXAssert(t, err == nil, "create format2: %v", err)
 		t.Cleanup(func() { _ = f2.Close() })
-		owner, _ := mdbx.NewOperationReservationOwner(mdbx.MinReservationLimit)
+		owner, ownerErr := mdbx.NewOperationReservationOwner(mdbx.MinReservationLimit)
+		logicalMDBXAssert(t, ownerErr == nil, "create format2 owner: %v", ownerErr)
 		intent := imageEntryIntentFor(testHashByte(0x70), mdbx.StorageProfilePrunedV1, false, ImageReplacementNoneV1)
-		_ = owner.WithOperation(mdbx.LaneOperation, func(acc *mdbx.OperationAccount) error {
-			out := EnterImageMDBX(context.Background(), f2, acc, &imageEntryView{version: 1}, imageEntryConfigFor(&intent, 1))
-			logicalMDBXAssert(t, out.Result == selectedSideInvariant && out.CanonicalTruth == "OLD" && out.Session == nil, "format2 refusal: %+v", out)
+		view := &imageEntryView{version: 1}
+		opErr := owner.WithOperation(mdbx.LaneOperation, func(acc *mdbx.OperationAccount) error {
+			out := EnterImageMDBX(context.Background(), f2, acc, view, imageEntryConfigFor(&intent, 1))
+			prot, rel := view.counts()
+			logicalMDBXAssert(t, out.Decision == ImageEntryDecisionNoneV1 && out.Result == selectedSideInvariant && out.CanonicalTruth == "OLD" && out.Truth == mdbx.CommitTruthOld && out.Stage == mdbx.UpdateStagePrewrite && out.Checkpoint == nil && out.Session == nil && prot == 0 && rel == 0, "format2 refusal: %+v (%d/%d)", out, prot, rel)
+			var f2EE *mdbx.EngineError
+			logicalMDBXAssert(t, errors.As(out.Err, &f2EE) && f2EE.Class == mdbx.EngineStateMismatch, "format2 refusal class: %v", out.Err)
 			return nil
 		})
+		logicalMDBXAssert(t, opErr == nil, "format2 WithOperation: %v", opErr)
 	})
 }
 
@@ -1551,7 +1666,7 @@ func TestImageEntryInternalInvariantBranches(t *testing.T) {
 		} {
 			cfg := imageEntryConfigFor(&intent, 1)
 			cfg.Limits.MaxAuthorityBytes = tc.maxAuthority
-			call := &imageEntryCall{cfg: cfg, sentinel: errors.New("finish probe")}
+			call := &imageEntryCall{cfg: *cfg, sentinel: errors.New("finish probe")}
 			pub, err := call.finishPlannedPub(tc.tree, tc.cp, tc.includeCarrier, ImageEntryDecisionFirstInstallV1, imageEntryFirstInstallRecords, nil)
 			logicalMDBXAssert(t, pub.Tag == 0 && call.isExactSentinel(err) && call.decidedDecision == ImageEntryDecisionNoneV1 && call.decidedResult == tc.wantResult && errors.Is(call.decidedErr, tc.wantErr) && call.planned == ImageEntryDecisionNoneV1 && call.plannedCP == nil, "%s raw: pub=%+v err=%v dec=%v res=%q derr=%v", tc.name, pub, err, call.decidedDecision, call.decidedResult, call.decidedErr)
 			proj := projectImageEntryOutcome(ImageEntryOutcomeV1{Truth: mdbx.CommitTruthOld, Stage: mdbx.UpdateStagePrewrite, Err: err}, call, nil, context.Background())
@@ -1563,7 +1678,7 @@ func TestImageEntryInternalInvariantBranches(t *testing.T) {
 		_, wantBindingErr := (mdbx.RootBindingV1{}).Encode()
 		logicalMDBXAssert(t, wantBindingErr != nil, "expected RootBindingV1 encode error")
 		intent := imageEntryIntentFor(testHashByte(0x76), mdbx.StorageProfilePrunedV1, false, ImageReplacementNoneV1)
-		call := &imageEntryCall{cfg: imageEntryConfigFor(&intent, 1), sentinel: errors.New("binding probe")}
+		call := &imageEntryCall{cfg: *imageEntryConfigFor(&intent, 1), sentinel: errors.New("binding probe")}
 		pub, err := call.buildFirstInstallPub(intent, [32]byte{})
 		logicalMDBXAssert(t, pub.Tag == 0 && call.isExactSentinel(err) && call.decidedDecision == ImageEntryDecisionNoneV1 && call.decidedResult == selectedSideInvariant && errors.Is(call.decidedErr, wantBindingErr) && call.planned == ImageEntryDecisionNoneV1 && call.plannedCP == nil, "zero dbID raw: pub=%+v err=%v res=%q derr=%v", pub, err, call.decidedResult, call.decidedErr)
 		proj := projectImageEntryOutcome(ImageEntryOutcomeV1{Truth: mdbx.CommitTruthOld, Stage: mdbx.UpdateStagePrewrite, Err: err}, call, nil, context.Background())

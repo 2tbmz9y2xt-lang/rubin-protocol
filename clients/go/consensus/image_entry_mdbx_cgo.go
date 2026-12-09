@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	imageEntryCallerHoldBytes     uint64 = 2*mdbx.MaxMetadataBytes + 4096
+	imageEntryCallerHoldBytes     uint64 = 2*mdbx.MaxMetadataBytes + 262_144
 	imageEntryCanceledResult      string = "LOCAL_CANCELLED" //nolint:misspell // LOCAL_CANCELLED is the normative specification token spelling
 	imageEntryFirstInstallRecords uint64 = 6
 	imageEntryRetryRecords        uint64 = 1
@@ -86,7 +86,7 @@ type ImageEntryOutcomeV1 struct {
 type imageEntryCall struct {
 	ctxDone                  <-chan struct{}
 	view                     ReplayHeaderCandidateView148V1
-	cfg                      *ImageEntryConfigV1
+	cfg                      ImageEntryConfigV1
 	sentinel, decidedErr     error
 	release                  func()
 	decidedResult            string
@@ -94,20 +94,21 @@ type imageEntryCall struct {
 	resumedCP, plannedCP     *ImageCheckpointV1
 }
 
-// EnterImageMDBX runs one atomic Store.UpdateImageV1 Tag 1 first-install or post-drain retry transaction (reading ORIGINAL OLD inside the planner) or leaves the Store unchanged with CanonicalTruth "OLD" (RUBIN_MEMPOOL_POLICY.md Sections 6.4.1.8 and 6.4.1.9).
+// EnterImageMDBX runs one atomic Store.UpdateImageV1 Tag 1 first-install or post-drain retry transaction (reading ORIGINAL OLD inside the planner), reporting the crossed commit's CanonicalTruth as described on ImageEntryOutcomeV1, or leaves the Store unchanged with CanonicalTruth "OLD" on a definite refusal or restart reuse (RUBIN_MEMPOOL_POLICY.md Sections 6.4.1.8 and 6.4.1.9).
 // Inputs in cfg are optional OuterIntent (nil proceeds from the persisted retained intent on non-replacement restart and retry), HasOuterOwner, ExpectedViewVersion passed to the single ReplayHeaderCandidateView148V1.ProtectV1 call, and Limits.MaxAuthorityBytes.
 // Preflight rejects nil ctx/store/view/cfg or non-LaneOperation account with TERMINAL_LOCAL_INVARIANT(evidence), Limits.MaxAuthorityBytes outside 1..MaxMetadataBytes with LOCAL_RESOURCE_UNAVAILABLE(storage_capacity), and pre-canceled ctx with local cancellation; a typed-nil view follows its actual method behavior.
 // Restart on matching REPLAY/RECOVERY_REQUIRED/IMAGE/PARTIAL reuses persisted generation IDs with zero writes or header-view calls and returns CanonicalTruth "OLD", an empty Result, nil Err, nil Session, and the persisted Checkpoint.
 // Fresh opaque ImagePrefixSessionV1 bound to the live Store is returned strictly on clean CommitTruthNew with UpdateStageCommitMayHaveCrossed and nil Err; crossed CommitTruthNew with non-nil Err (Store closed) preserves CanonicalTruth "NEW" without rollback and withholds Session, and crossed CommitTruthUnknown withholds acknowledgement and Session.
-// Persisted authority, checkpoint, or carrier damage and a conflicting outer intent on a replacement checkpoint with HasOuterOwner true refuse with TERMINAL_STORE_INTEGRITY(canonical); missing, invalid, or mismatched first-install intent, HasOuterOwner mismatch, non-PARTIAL progress, absent replacement outer intent, other unequal outer intents, and ineligible Store phases refuse with LOCAL_RESOURCE_UNAVAILABLE(recovery_artifact).
-// Definite OLD and UpdateStagePrewrite refusals (including retained CommitTruthNew or CommitTruthUnknown on a terminal-closed Store) preserve raw Truth, Stage, and Err with CanonicalTruth "OLD", nil Session, and unchanged preimage, roles, counters, and intent.
-// Non-planner errors take the refusal Result of ProjectReplayWholeTargetConversionMDBX(Truth, Stage, Err), and a planner refusal joined with an abort failure walks direct causes in order with integrity or invariant precedence over the first classified cause.
+// Persisted authority, database-identity, checkpoint, or carrier damage and a conflicting outer intent on a replacement checkpoint with HasOuterOwner true refuse with TERMINAL_STORE_INTEGRITY(canonical); missing, invalid, or mismatched first-install intent, HasOuterOwner mismatch, non-PARTIAL progress, absent replacement outer intent, other unequal outer intents, and ineligible Store phases refuse with LOCAL_RESOURCE_UNAVAILABLE(recovery_artifact).
+// Definite OLD and UpdateStagePrewrite refusals (including retained CommitTruthNew or CommitTruthUnknown on a terminal-closed Store) return CanonicalTruth "OLD", nil Session, and unchanged preimage, roles, counters, and intent, preserving raw Truth, Stage, and Err except that clean planner refusals reported through the internal decision sentinel replace the sentinel with the classified refusal error (or ctx.Err() on local cancellation).
+// Non-planner errors take ProjectReplayWholeTargetConversionMDBX(Truth, Stage, Err).Result, except at CommitTruthOld/UpdateStagePrewrite where a direct operation reservation capacity cause or this call's planner decision joined with an abort failure refuses with ImageEntryDecisionNoneV1 and nil Checkpoint, walking direct causes in order (counting direct reservation capacity as LOCAL_RESOURCE_UNAVAILABLE(storage_capacity) and skipping an empty restart result) with integrity or invariant precedence over the first classified cause.
 func EnterImageMDBX(ctx context.Context, store *mdbx.Store, account *mdbx.OperationAccount, view ReplayHeaderCandidateView148V1, cfg *ImageEntryConfigV1) ImageEntryOutcomeV1 {
-	if refused, stop := imageEntryPreflight(ctx, store, account, view, cfg); stop {
+	cfgCopy, refused, stop := imageEntryPreflight(ctx, store, account, view, cfg)
+	if stop {
 		return refused
 	}
 	out := imageEntryOldOutcome("", nil)
-	call := &imageEntryCall{ctxDone: ctx.Done(), view: view, cfg: cfg, sentinel: errors.New("image entry decision")}
+	call := &imageEntryCall{ctxDone: ctx.Done(), view: view, cfg: cfgCopy, sentinel: errors.New("image entry decision")}
 	ran := false
 	resErr := account.WithReservation(imageEntryCallerHoldBytes, func() error {
 		defer call.runRelease()
@@ -144,21 +145,45 @@ func (c *imageEntryCall) isExactSentinel(err error) bool {
 	return c.sentinel != nil && errors.Is(err, c.sentinel) && errors.Is(c.sentinel, err)
 }
 
-func (c *imageEntryCall) hasDirectSentinel(err error) bool {
-	return c.sentinel != nil && slices.ContainsFunc(genesisMDBXCauses(err), c.isExactSentinel)
+func (c *imageEntryCall) hasDirectPrewriteCause(causes []error) bool {
+	return slices.ContainsFunc(causes, func(part error) bool {
+		return c.isExactSentinel(part) || mdbx.IsOperationReservationCapacity(part)
+	})
 }
 
-func imageEntryPreflight(ctx context.Context, store *mdbx.Store, account *mdbx.OperationAccount, view ReplayHeaderCandidateView148V1, cfg *ImageEntryConfigV1) (ImageEntryOutcomeV1, bool) {
-	if !allImageChecks(ctx != nil, store != nil, view != nil, cfg != nil, account.IsLaneOperationV1()) {
-		return imageEntryOldOutcome(selectedSideInvariant, errImageEntryInvalidArg), true
+func imageEntryPrewriteCauses(causes []error, call *replayEntryCall) string {
+	result := ""
+	for _, part := range causes {
+		next := selectedSideCapacity
+		if !mdbx.IsOperationReservationCapacity(part) {
+			next = replayEntryPart(part, call)
+		}
+		if next == selectedSideIntegrity || next == selectedSideInvariant {
+			return next
+		}
+		if result == "" {
+			result = next
+		}
 	}
-	if cfg.Limits.MaxAuthorityBytes == 0 || cfg.Limits.MaxAuthorityBytes > mdbx.MaxMetadataBytes {
-		return imageEntryOldOutcome(selectedSideCapacity, errImageEntryInvalidLimits), true
+	return result
+}
+
+func imageEntryPreflight(ctx context.Context, store *mdbx.Store, account *mdbx.OperationAccount, view ReplayHeaderCandidateView148V1, cfg *ImageEntryConfigV1) (ImageEntryConfigV1, ImageEntryOutcomeV1, bool) {
+	if !allImageChecks(ctx != nil, store != nil, view != nil, cfg != nil, account.IsLaneOperationV1()) {
+		return ImageEntryConfigV1{}, imageEntryOldOutcome(selectedSideInvariant, errImageEntryInvalidArg), true
+	}
+	cfgCopy := *cfg
+	if cfgCopy.OuterIntent != nil {
+		intentCopy := *cfgCopy.OuterIntent
+		cfgCopy.OuterIntent = &intentCopy
+	}
+	if cfgCopy.Limits.MaxAuthorityBytes == 0 || cfgCopy.Limits.MaxAuthorityBytes > mdbx.MaxMetadataBytes {
+		return ImageEntryConfigV1{}, imageEntryOldOutcome(selectedSideCapacity, errImageEntryInvalidLimits), true
 	}
 	if err := ctx.Err(); err != nil {
-		return imageEntryOldOutcome(imageEntryCanceledResult, err), true
+		return ImageEntryConfigV1{}, imageEntryOldOutcome(imageEntryCanceledResult, err), true
 	}
-	return ImageEntryOutcomeV1{}, false
+	return cfgCopy, ImageEntryOutcomeV1{}, false
 }
 
 func (c *imageEntryCall) canceled() bool {
@@ -219,13 +244,14 @@ func (c *imageEntryCall) planFirstInstall(dbID [32]byte) (mdbx.TreeImagePublicat
 	if c.cfg.OuterIntent == nil {
 		return c.decide(ImageEntryDecisionNoneV1, replayEntryRecovery, errImageEntryMissingIntent)
 	}
-	if err := validateFirstInstallIntent(*c.cfg.OuterIntent, c.cfg.HasOuterOwner, dbID); err != nil {
+	intent := *c.cfg.OuterIntent
+	if err := validateFirstInstallIntent(intent, c.cfg.HasOuterOwner, dbID); err != nil {
 		return c.decide(ImageEntryDecisionNoneV1, replayEntryRecovery, err)
 	}
 	if err := c.acquireProtect(); err != nil {
 		return mdbx.TreeImagePublicationV1{}, err
 	}
-	return c.buildFirstInstallPub(*c.cfg.OuterIntent, dbID)
+	return c.buildFirstInstallPub(intent, dbID)
 }
 
 func validateImageOuterOwner(replacement, hasOuterOwner bool) error {
@@ -457,8 +483,8 @@ func projectImageEntryOutcome(out ImageEntryOutcomeV1, call *imageEntryCall, sto
 		if call.isExactSentinel(out.Err) {
 			return projectImageEntrySentinel(out, call, ctx)
 		}
-		if call.hasDirectSentinel(out.Err) {
-			out.Result = replayEntryCauses(out.Err, &replayEntryCall{sentinel: call.sentinel, result: call.decidedResult, planned: replayTreeSnapshotOnly(out.Err)})
+		if causes := genesisMDBXCauses(out.Err); call.hasDirectPrewriteCause(causes) {
+			out.Result = imageEntryPrewriteCauses(causes, &replayEntryCall{sentinel: call.sentinel, result: call.decidedResult, planned: replayTreeSnapshotOnly(out.Err)})
 			return out
 		}
 	}
