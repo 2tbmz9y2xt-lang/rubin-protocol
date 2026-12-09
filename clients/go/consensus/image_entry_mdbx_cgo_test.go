@@ -456,6 +456,23 @@ func TestImageEntryInsufficientReservationRefusesWithoutWrite(t *testing.T) {
 	imageEntryAssertRefusalOld(t, out, selectedSideCapacity, view, 0, 0, store, mdbx.TreeAuthorityV1{}, false, "capacity refusal")
 }
 
+// TestImageEntryBusyStoreRefusesConcurrency drives a real EngineConcurrency refusal through the
+// public entrypoint: a store operation held by an open view refuses the image write with the
+// retryable storage_concurrency class and zero writes (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func TestImageEntryBusyStoreRefusesConcurrency(t *testing.T) {
+	store, owner := imageEntryNewStore(t)
+	view := &imageEntryTestView{current: true}
+	var out ImageEntryOutcomeV1
+	err := store.View(func(*mdbx.Reader) error {
+		out = imageEntryRun(t, context.Background(), store, owner, view, imageEntryCfg(imageEntryIntent(mdbx.StorageProfileArchiveV1)))
+		return nil
+	})
+	logicalMDBXAssert(t, err == nil, "held view: %v", err)
+	imageEntryAssertRefusalOld(t, out, "LOCAL_RESOURCE_UNAVAILABLE(storage_concurrency)", view, 0, 0, store, mdbx.TreeAuthorityV1{}, false, "busy store")
+	var engine *mdbx.EngineError
+	logicalMDBXAssert(t, errors.As(out.Err, &engine) && engine != nil && engine.Class == mdbx.EngineConcurrency, "busy store class: %v", out.Err)
+}
+
 // TestImageEntryCeilingOneRefusesAfterGuard pins MaxAuthorityBytes = 1
 // (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func TestImageEntryCeilingOneRefusesAfterGuard(t *testing.T) {
@@ -909,17 +926,9 @@ func TestImageEntryD4Refusals(t *testing.T) {
 	foreignBytes := logicalMDBXMust(foreignDB.Encode())
 	lowTip := plain
 	lowTip.Target.TipHeight = ImageMinBaseTipHeightV1 - 1
-	_ = imageEntryIntent(mdbx.StorageProfilePrunedV1)
 	prunedPending := mdbx.StorageProfilePrunedV1
-	pruneMismatch := mdbx.TreeAuthorityV1{
-		Authority: mdbx.StorageAuthorityV1{
-			Version: 1, ActiveProfile: archive, PendingTargetProfile: &prunedPending, ActiveGenerationID: 1, NextGenerationID: 5,
-			Phase: mdbx.StoragePhasePruneGCV1, Lifecycle: mdbx.StorageLifecycleRecoveryRequiredV1,
-			Cleanup: &mdbx.CleanupV1{Spans: []mdbx.CleanupSpanV1{{Kind: mdbx.CleanupSpanGenerationV1, GenerationID: 4}}},
-		},
-		LagGenerationID: 2,
-		SourceIntent:    imageCarrier,
-	}
+	pruneMismatch := prune(imageCarrier)
+	pruneMismatch.Authority.PendingTargetProfile = &prunedPending
 
 	for _, c := range []struct {
 		name     string
@@ -1326,23 +1335,29 @@ func TestImageEntryReleaseExactlyOnce(t *testing.T) {
 
 // ---- Capacity sites ----
 
+// imageEntryRunPrecharged runs one entry attempt under a lane account pre-charged to leave only
+// 1000 bytes, so the native grow (>= 5280) inside UpdateImageV1 is the one refused charge
+// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func imageEntryRunPrecharged(t *testing.T, owner *mdbx.OperationReservationOwner, store *mdbx.Store, view ReplayHeaderCandidateView148V1, cfg *ImageEntryConfigV1) ImageEntryOutcomeV1 {
+	t.Helper()
+	precharge := mdbx.LaneMaxBytes - imageEntryCallerHoldBytes - 1000
+	var out ImageEntryOutcomeV1
+	err := owner.WithOperation(mdbx.LaneOperation, func(account *mdbx.OperationAccount) error {
+		return account.WithPhaseReservationV1(precharge, precharge, func(func() error) error {
+			out = NewImageEntryOwnerV1().EnterImageTargetMDBX(context.Background(), store, account, view, cfg)
+			return nil
+		})
+	})
+	logicalMDBXAssert(t, err == nil, "precharged account: %v", err)
+	return out
+}
+
 // TestImageEntryNativeFirstInstallReservationRefused drives the native first-install
 // reservation refusal (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func TestImageEntryNativeFirstInstallReservationRefused(t *testing.T) {
 	store, owner := imageEntryNewStore(t)
 	view := &imageEntryTestView{current: true}
-	intent := imageEntryIntent(mdbx.StorageProfileArchiveV1)
-	// LaneMaxBytes - imageEntryCallerHoldBytes - 5280 = MaxMetadataBytes of headroom after the
-	// caller hold; pre-charging all but 1000 bytes leaves the native grow (>= 5280) refused.
-	precharge := mdbx.LaneMaxBytes - imageEntryCallerHoldBytes - 1000
-	var out ImageEntryOutcomeV1
-	err := owner.WithOperation(mdbx.LaneOperation, func(account *mdbx.OperationAccount) error {
-		return account.WithPhaseReservationV1(precharge, precharge, func(func() error) error {
-			out = NewImageEntryOwnerV1().EnterImageTargetMDBX(context.Background(), store, account, view, imageEntryCfg(intent))
-			return nil
-		})
-	})
-	logicalMDBXAssert(t, err == nil, "precharged account: %v", err)
+	out := imageEntryRunPrecharged(t, owner, store, view, imageEntryCfg(imageEntryIntent(mdbx.StorageProfileArchiveV1)))
 	logicalMDBXAssert(t, out.CanonicalTruth == "OLD", "native capacity refusal is OLD: %+v", out)
 	logicalMDBXAssert(t, out.Result == selectedSideCapacity, "native capacity class: %q", out.Result)
 	logicalMDBXAssert(t, out.Err != nil && mdbx.IsOperationReservationCapacity(out.Err), "native capacity error identity: %v", out.Err)
@@ -1360,15 +1375,7 @@ func TestImageEntryNativeRetryCapacityRefused(t *testing.T) {
 	intent := imageEntryIntent(mdbx.StorageProfileArchiveV1)
 	imageEntrySeedAuthority(t, store, owner, imageEntryRetryEnvelope(intent, 3))
 	before, _ := imageEntryReadEnvelope(t, store)
-	precharge := mdbx.LaneMaxBytes - imageEntryCallerHoldBytes - 1000
-	var out ImageEntryOutcomeV1
-	err := owner.WithOperation(mdbx.LaneOperation, func(account *mdbx.OperationAccount) error {
-		return account.WithPhaseReservationV1(precharge, precharge, func(func() error) error {
-			out = NewImageEntryOwnerV1().EnterImageTargetMDBX(context.Background(), store, account, view, imageEntryCfg(intent))
-			return nil
-		})
-	})
-	logicalMDBXAssert(t, err == nil, "precharged account: %v", err)
+	out := imageEntryRunPrecharged(t, owner, store, view, imageEntryCfg(intent))
 	logicalMDBXAssert(t, out.CanonicalTruth == "OLD", "retry capacity refusal is OLD: %+v", out)
 	logicalMDBXAssert(t, out.Result == selectedSideCapacity, "retry capacity class: %q", out.Result)
 	logicalMDBXAssert(t, out.Err != nil, "retry capacity keeps its error")
@@ -1491,43 +1498,38 @@ func TestImageEntryRefusalClassCancellation(t *testing.T) {
 	logicalMDBXAssert(t, imageEntryRefusalClass(context.DeadlineExceeded) == selectedSideInvariant, "deadline expiry class: %q", imageEntryRefusalClass(context.DeadlineExceeded))
 }
 
-// TestImageEntryPrecommitStageClassMapping pins the definite-precommit mapping.
-func TestImageEntryPrecommitStageClassMapping(t *testing.T) {
-	logicalMDBXAssert(t, imageEntryPrecommitClass(selectedSideIntegrity) == selectedSideIntegrity, "integrity kept at precommit: %q", imageEntryPrecommitClass(selectedSideIntegrity))
-	logicalMDBXAssert(t, imageEntryPrecommitClass(selectedSideInvariant) == selectedSideInvariant, "invariant kept at precommit: %q", imageEntryPrecommitClass(selectedSideInvariant))
-	logicalMDBXAssert(t, imageEntryPrecommitClass(selectedSideCapacity) == selectedSidePrecommit, "capacity becomes precommit: %q", imageEntryPrecommitClass(selectedSideCapacity))
-	logicalMDBXAssert(t, imageEntryPrecommitClass(replayEntryStale) == selectedSidePrecommit, "stale becomes precommit: %q", imageEntryPrecommitClass(replayEntryStale))
-	logicalMDBXAssert(t, imageEntryPrecommitClass(imageEntryCancelled) == selectedSidePrecommit, "canceled becomes precommit: %q", imageEntryPrecommitClass(imageEntryCancelled))
-}
-
-// TestImageEntryProjectEntryPrecommitBranch pins the projection branch for a definite precommit failure.
-func TestImageEntryProjectEntryPrecommitBranch(t *testing.T) {
-	owner := &ImageEntryOwnerV1{}
-	for _, c := range []struct {
-		name string
-		in   string
-		want string
-	}{
-		{"capacity", selectedSideCapacity, selectedSidePrecommit},
-		{"integrity-kept", selectedSideIntegrity, selectedSideIntegrity},
-		{"invariant-kept", selectedSideInvariant, selectedSideInvariant},
+// TestImageEntryProjectionClassMappings pins the precommit mapping, the definite-precommit
+// projection branch and the crossing projection.
+func TestImageEntryProjectionClassMappings(t *testing.T) {
+	for in, want := range map[string]string{
+		selectedSideIntegrity: selectedSideIntegrity,
+		selectedSideInvariant: selectedSideInvariant,
+		selectedSideCapacity:  selectedSidePrecommit,
+		replayEntryStale:      selectedSidePrecommit,
+		imageEntryCancelled:   selectedSidePrecommit,
 	} {
-		out := owner.projectEntry(ImageEntryOutcomeV1{
-			Truth: mdbx.CommitTruthOld, Stage: mdbx.UpdateStageWriteStartedDefinitelyPrecommit,
-			Err: errors.New("write failure"), Result: c.in,
-		}, &imageEntryCall{})
-		logicalMDBXAssert(t, out.Result == c.want && out.CanonicalTruth == "OLD", "precommit branch %s: %q", c.name, out.Result)
+		logicalMDBXAssert(t, imageEntryPrecommitClass(in) == want, "precommit %s: %q", in, imageEntryPrecommitClass(in))
+	}
+	owner := &ImageEntryOwnerV1{}
+	for in, want := range map[string]string{
+		selectedSideCapacity:  selectedSidePrecommit,
+		selectedSideIntegrity: selectedSideIntegrity,
+		selectedSideInvariant: selectedSideInvariant,
+	} {
+		out := owner.projectEntry(ImageEntryOutcomeV1{Truth: mdbx.CommitTruthOld, Stage: mdbx.UpdateStageWriteStartedDefinitelyPrecommit, Err: errors.New("write failure"), Result: in}, &imageEntryCall{})
+		logicalMDBXAssert(t, out.Result == want && out.CanonicalTruth == "OLD", "precommit branch %s: %q", in, out.Result)
+	}
+	for truth, want := range map[mdbx.CommitTruth]string{
+		mdbx.CommitTruthOld:     "TERMINAL_PERSISTENCE(old)",
+		mdbx.CommitTruthNew:     "TERMINAL_PERSISTENCE(new)",
+		mdbx.CommitTruthUnknown: "TERMINAL_PERSISTENCE(neither_or_unreadable)",
+	} {
+		logicalMDBXAssert(t, imageEntryCrossedPersistence(truth) == want, "crossed %d class: %q", truth, imageEntryCrossedPersistence(truth))
 	}
 }
 
-// TestImageEntryCrossedPersistenceClassMapping pins the crossing projection.
-func TestImageEntryCrossedPersistenceClassMapping(t *testing.T) {
-	logicalMDBXAssert(t, imageEntryCrossedPersistence(mdbx.CommitTruthOld) == "TERMINAL_PERSISTENCE(old)", "crossed old class: %q", imageEntryCrossedPersistence(mdbx.CommitTruthOld))
-	logicalMDBXAssert(t, imageEntryCrossedPersistence(mdbx.CommitTruthNew) == "TERMINAL_PERSISTENCE(new)", "crossed new class: %q", imageEntryCrossedPersistence(mdbx.CommitTruthNew))
-	logicalMDBXAssert(t, imageEntryCrossedPersistence(mdbx.CommitTruthUnknown) == "TERMINAL_PERSISTENCE(neither_or_unreadable)", "crossed unknown class: %q", imageEntryCrossedPersistence(mdbx.CommitTruthUnknown))
-}
-
-// TestImageEntryEngineRefusalClassMapping pins the native engine-class mapping.
+// TestImageEntryEngineRefusalClassMapping pins the native engine-class mapping and the
+// StateMismatch diagnostic cell.
 func TestImageEntryEngineRefusalClassMapping(t *testing.T) {
 	for _, c := range []struct {
 		class mdbx.EngineClass
@@ -1539,11 +1541,13 @@ func TestImageEntryEngineRefusalClassMapping(t *testing.T) {
 		{mdbx.EngineTransaction, "LOCAL_RESOURCE_UNAVAILABLE(storage_transaction)"},
 		{mdbx.EngineConcurrency, "LOCAL_RESOURCE_UNAVAILABLE(storage_concurrency)"},
 		{mdbx.EngineInvalidInput, selectedSideInvariant},
-		{mdbx.EngineStateMismatch, selectedSideInvariant},
 		{mdbx.EngineLocalInvariant, selectedSideInvariant},
 	} {
 		logicalMDBXAssert(t, imageEntryRefusalClass(&mdbx.EngineError{Class: c.class}) == c.want, "engine %s class: %q", c.class, imageEntryRefusalClass(&mdbx.EngineError{Class: c.class}))
 	}
+	snapshot := imageEntryRefusalClass(&mdbx.EngineError{Class: mdbx.EngineStateMismatch, Diagnostic: replayTreeSnapshotMismatch})
+	other := imageEntryRefusalClass(&mdbx.EngineError{Class: mdbx.EngineStateMismatch, Diagnostic: "other diagnostic"})
+	logicalMDBXAssert(t, snapshot == replayEntryStale && other == selectedSideInvariant, "mismatch diagnostics: %q %q", snapshot, other)
 }
 
 // TestImageEntryPreGenesisBindingEncoding pins the PRE_GENESIS binding encoding.

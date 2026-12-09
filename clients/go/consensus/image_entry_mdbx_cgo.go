@@ -639,7 +639,7 @@ func imageEntryRefusalClassFrom(decided, err error) string {
 		if errors.Is(part, errImageEntryResume) {
 			continue
 		}
-		next := imageEntryCauseClass(decided, part)
+		next := imageEntryCauseClass(decided, err, part)
 		if imageEntryWinningClasses[next] {
 			return next
 		}
@@ -654,7 +654,7 @@ func imageEntryRefusalClassFrom(decided, err error) string {
 // (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8, step 7). The typed unwraps carry no nil guard:
 // errors.As assigns a matched concrete error, and no cause type in this leaf has a custom
 // As method that could match with a nil target.
-func imageEntryCauseClass(decided, part error) string {
+func imageEntryCauseClass(decided, err, part error) string {
 	var sf *selectedSideFailure
 	if errors.As(part, &sf) {
 		if part == decided {
@@ -667,12 +667,28 @@ func imageEntryCauseClass(decided, part error) string {
 	}
 	var engine *mdbx.EngineError
 	if errors.As(part, &engine) {
+		if engine.Class == mdbx.EngineStateMismatch {
+			return imageEntryStateMismatchClass(err)
+		}
 		return imageEntryEngineRefusal(engine)
 	}
 	if errors.Is(part, context.Canceled) {
 		return imageEntryCancelled
 	}
 	return selectedSideInvariant
+}
+
+// imageEntryStateMismatchClass classifies an EngineStateMismatch cause of err: the write snapshot
+// mismatch is the retryable stale class, any other diagnostic latches the invariant
+// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func imageEntryStateMismatchClass(err error) string {
+	for _, part := range genesisMDBXCauses(err) {
+		var e *mdbx.EngineError
+		if errors.As(part, &e) && reflect.TypeOf(part) == reflect.TypeOf(e) && e != nil && e.Class == mdbx.EngineStateMismatch && e.Diagnostic != replayTreeSnapshotMismatch {
+			return selectedSideInvariant
+		}
+	}
+	return replayEntryStale
 }
 
 // imageEntryEngineRefusalClasses maps each native engine class the step 7 exception classifies

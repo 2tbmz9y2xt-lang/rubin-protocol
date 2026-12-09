@@ -38,6 +38,16 @@ func imageEntryStoreOpen(t *testing.T, store *mdbx.Store) {
 	logicalMDBXAssert(t, store.View(func(*mdbx.Reader) error { return nil }) == nil, "store handle remains open")
 }
 
+// imageEntryReopenStore reopens a test Store from its path for post-refusal durable-state checks.
+func imageEntryReopenStore(t *testing.T, path, label string) *mdbx.Store {
+	t.Helper()
+	cfg := mdbx.ConfigV1{Lower: 1 << 20, Now: 2 << 20, Upper: 256 << 20, Growth: 1 << 20, Shrink: 2 << 20, PageSize: 4096, MaxReaders: 492}
+	reopened, err := mdbx.OpenTreeV1(path, cfg, imageEntryDB)
+	logicalMDBXAssert(t, err == nil, "reopen after %s: %v", label, err)
+	t.Cleanup(func() { _ = reopened.Close() })
+	return reopened
+}
+
 // imageEntryAssertRefusalOldConsumed asserts the refusal tuple of an abort that consumed the
 // Store handle (OLD/prewrite, class, retained error, no session, zero guards). Unlike
 // imageEntryAssertRefusalOld it skips the post-entry envelope read a consumed handle cannot serve.
@@ -121,13 +131,52 @@ func TestImageEntryCorruptAuthorityClosesStoreWithoutGuard(t *testing.T) {
 }
 
 // TestImageEntryTransientIOConsumesStoreWithoutLatch exercises a transient read failure on 0x02
-// on both paths — the retry only reaches a native read before its encoding refusal: the EngineIO
-// class is preserved, the Store handle is consumed, and no durable latch row is written.
+// on both paths — the retry only reaches a native read before its encoding refusal — and on the
+// required retained identity row 0x03: the EngineIO class is preserved, the exact storage_io
+// suffix is reported, the Store handle is consumed, and no durable latch row is written
+// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func TestImageEntryTransientIOConsumesStoreWithoutLatch(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		key   []byte
+		retry bool
+	}{
+		{"transient-IO", []byte{2}, false},
+		{"retry-read-fault", []byte{2}, true},
+		{"identity-read-fault", []byte{3}, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			store, owner := imageEntryNewStore(t)
+			intent := imageEntryIntent(mdbx.StorageProfileArchiveV1)
+			if c.retry {
+				imageEntrySeedAuthority(t, store, owner, imageEntryRetryEnvelope(intent, 3))
+			}
+			view := &imageEntryTestView{current: true}
+			var out ImageEntryOutcomeV1
+			evidence, err := mdbx.FixtureSelectedDamage(store, owner, mdbx.SelectedDamageGetEIO, 0, c.key, func() {
+				out = imageEntryRun(t, context.Background(), store, owner, view, imageEntryCfg(intent))
+			})
+			logicalMDBXAssert(t, err == nil, "%s fixture: %v", c.name, err)
+			logicalMDBXAssert(t, evidence.Faults == 1, "%s fired exactly once: %+v", c.name, evidence)
+			logicalMDBXAssert(t, out.CanonicalTruth == "OLD", "%s is OLD: %+v", c.name, out)
+			logicalMDBXAssert(t, out.Session == nil, "%s mints no session", c.name)
+			logicalMDBXAssert(t, imageEntryEngineClass(t, out.Err) == mdbx.EngineIO, "%s class: %v", c.name, out.Err)
+			logicalMDBXAssert(t, out.Result == "LOCAL_RESOURCE_UNAVAILABLE(storage_io)", "%s Result class: %q", c.name, out.Result)
+			logicalMDBXAssert(t, view.protects == 0, "%s leaves the header guard unacquired: %d", c.name, view.protects)
+			imageEntryStoreConsumed(t, store)
+		})
+	}
+}
+
+// TestImageEntryFixtureSnapshotDrift drifts the retained authority row to 0x7f before the write
+// transaction begins on both paths: the write-snapshot refusal is the retryable stale class with
+// the raw StateMismatch preserved at OLD/Prewrite, the guard released once, and the aborted write
+// leaves the Store handle consumed with its retained terminal error (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func TestImageEntryFixtureSnapshotDrift(t *testing.T) {
 	for _, retry := range []bool{false, true} {
-		name := "transient-IO"
+		name := "first-install"
 		if retry {
-			name = "retry-read-fault"
+			name = "retry"
 		}
 		t.Run(name, func(t *testing.T) {
 			store, owner := imageEntryNewStore(t)
@@ -137,16 +186,15 @@ func TestImageEntryTransientIOConsumesStoreWithoutLatch(t *testing.T) {
 			}
 			view := &imageEntryTestView{current: true}
 			var out ImageEntryOutcomeV1
-			evidence, err := mdbx.FixtureSelectedDamage(store, owner, mdbx.SelectedDamageGetEIO, 0, []byte{2}, func() {
+			drift, err := mdbx.FixtureWriteSnapshotDrift(store, 0, []byte{2}, func() {
 				out = imageEntryRun(t, context.Background(), store, owner, view, imageEntryCfg(intent))
 			})
-			logicalMDBXAssert(t, err == nil, "%s fixture: %v", name, err)
-			logicalMDBXAssert(t, evidence.Faults == 1, "%s fired exactly once: %+v", name, evidence)
-			logicalMDBXAssert(t, out.CanonicalTruth == "OLD", "%s is OLD: %+v", name, out)
-			logicalMDBXAssert(t, out.Session == nil, "%s mints no session", name)
-			logicalMDBXAssert(t, imageEntryEngineClass(t, out.Err) == mdbx.EngineIO, "%s class: %v", name, out.Err)
-			logicalMDBXAssert(t, out.Result == "LOCAL_RESOURCE_UNAVAILABLE(storage_io)", "%s Result class: %q", name, out.Result)
-			logicalMDBXAssert(t, view.protects == 0, "%s leaves the header guard unacquired: %d", name, view.protects)
+			logicalMDBXAssert(t, err == nil && drift == 1, "%s drift: %d %v", name, drift, err)
+			logicalMDBXAssert(t, out.CanonicalTruth == "OLD" && out.Truth == mdbx.CommitTruthOld && out.Stage == mdbx.UpdateStagePrewrite, "%s tuple: %+v", name, out)
+			logicalMDBXAssert(t, out.Result == replayEntryStale, "%s class: %q", name, out.Result)
+			logicalMDBXAssert(t, out.Err != nil && out.Session == nil, "%s error and session: %+v", name, out)
+			logicalMDBXAssert(t, view.protects == 1 && view.releases == 1, "%s guard counts: %d/%d", name, view.protects, view.releases)
+			logicalMDBXAssert(t, imageEntryEngineClass(t, out.Err) == mdbx.EngineStateMismatch, "%s class: %v", name, out.Err)
 			imageEntryStoreConsumed(t, store)
 		})
 	}
@@ -238,7 +286,6 @@ func TestImageEntryFixtureCrossedNewCommitsWithoutRollback(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			store, owner, path := imageEntryNewStoreAtPath(t)
-			cfg := mdbx.ConfigV1{Lower: 1 << 20, Now: 2 << 20, Upper: 256 << 20, Growth: 1 << 20, Shrink: 2 << 20, PageSize: 4096, MaxReaders: 492}
 			intent := imageEntryIntent(mdbx.StorageProfileArchiveV1)
 			if retry {
 				imageEntrySeedAuthority(t, store, owner, imageEntryRetryEnvelope(intent, 3))
@@ -250,10 +297,7 @@ func TestImageEntryFixtureCrossedNewCommitsWithoutRollback(t *testing.T) {
 			logicalMDBXAssert(t, err == nil, "%s fixture: %v", name, err)
 			logicalMDBXAssert(t, out.CanonicalTruth == "NEW" && out.Session == nil, "%s projection: %+v", name, out)
 			imageEntryStoreConsumed(t, store)
-
-			reopened, err := mdbx.OpenTreeV1(path, cfg, imageEntryDB)
-			logicalMDBXAssert(t, err == nil, "reopen after %s: %v", name, err)
-			t.Cleanup(func() { _ = reopened.Close() })
+			reopened := imageEntryReopenStore(t, path, name)
 			envelope, present := imageEntryReadEnvelope(t, reopened)
 			a := envelope.Authority
 			logicalMDBXAssert(t, present && a.Phase == mdbx.StoragePhaseReplayV1 && envelope.SourceKind == mdbx.TreeSourceImageV1, "%s committed without rollback: %+v", name, envelope)
@@ -266,100 +310,62 @@ func TestImageEntryFixtureCrossedNewCommitsWithoutRollback(t *testing.T) {
 	}
 }
 
-// TestImageEntryFixtureDefiniteAbortProjectsOld exercises a failed write-transaction begin on both
-// paths: OLD with no session, a native terminal on the closed handle, and the preimage untouched
-// across a reopen (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
-func TestImageEntryFixtureDefiniteAbortProjectsOld(t *testing.T) {
-	for _, retry := range []bool{false, true} {
-		name := "first-install"
-		if retry {
-			name = "retry"
-		}
-		t.Run(name, func(t *testing.T) {
-			store, owner, path := imageEntryNewStoreAtPath(t)
-			cfg := mdbx.ConfigV1{Lower: 1 << 20, Now: 2 << 20, Upper: 256 << 20, Growth: 1 << 20, Shrink: 2 << 20, PageSize: 4096, MaxReaders: 492}
-			intent := imageEntryIntent(mdbx.StorageProfileArchiveV1)
-			var seeded mdbx.TreeAuthorityV1
+// TestImageEntryFixtureNativeAbortsConsumeStoreWithoutLatch exercises a failed write-transaction
+// begin and a failed final 0x02 envelope write on both paths: the native terminal class is
+// preserved at its stage, the guard is held and released once, the handle is consumed, and the
+// preimage and counter rows stay untouched across a reopen
+// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func TestImageEntryFixtureNativeAbortsConsumeStoreWithoutLatch(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		scenario mdbx.SelectedDamageScenario
+		key      []byte
+		stage    mdbx.UpdateStage
+		class    mdbx.EngineClass
+		result   string
+	}{
+		{"write-begin-txn-full", mdbx.SelectedDamageWriteBeginTxnFull, nil, mdbx.UpdateStagePrewrite, mdbx.EngineTransaction, "LOCAL_RESOURCE_UNAVAILABLE(storage_transaction)"},
+		{"envelope-put-eio", mdbx.SelectedDamagePutEIO, []byte{2}, mdbx.UpdateStageWriteStartedDefinitelyPrecommit, mdbx.EngineIO, selectedSidePrecommit},
+	} {
+		for _, retry := range []bool{false, true} {
+			name := c.name + "/first-install"
 			if retry {
-				imageEntrySeedAuthority(t, store, owner, imageEntryRetryEnvelope(intent, 3))
-				seeded, _ = imageEntryReadEnvelope(t, store)
+				name = c.name + "/retry"
 			}
-			view := &imageEntryTestView{current: true}
-			var out ImageEntryOutcomeV1
-			evidence, err := mdbx.FixtureSelectedDamage(store, owner, mdbx.SelectedDamageWriteBeginTxnFull, 0, nil, func() {
-				out = imageEntryRun(t, context.Background(), store, owner, view, imageEntryCfg(intent))
+			t.Run(name, func(t *testing.T) {
+				store, owner, path := imageEntryNewStoreAtPath(t)
+				intent := imageEntryIntent(mdbx.StorageProfileArchiveV1)
+				var before mdbx.TreeAuthorityV1
+				if retry {
+					imageEntrySeedAuthority(t, store, owner, imageEntryRetryEnvelope(intent, 3))
+					before, _ = imageEntryReadEnvelope(t, store)
+				}
+				view := &imageEntryTestView{current: true}
+				var out ImageEntryOutcomeV1
+				evidence, err := mdbx.FixtureSelectedDamage(store, owner, c.scenario, 0, c.key, func() {
+					out = imageEntryRun(t, context.Background(), store, owner, view, imageEntryCfg(intent))
+				})
+				logicalMDBXAssert(t, err == nil, "%s fixture: %v", name, err)
+				logicalMDBXAssert(t, evidence.Faults == 1 && evidence.Commits == 0, "%s fired once and committed nothing: %+v", name, evidence)
+				logicalMDBXAssert(t, out.CanonicalTruth == "OLD" && out.Session == nil, "%s refuses OLD without a session: %+v", name, out)
+				logicalMDBXAssert(t, out.Stage == c.stage, "%s stage: %+v", name, out)
+				logicalMDBXAssert(t, imageEntryEngineClass(t, out.Err) == c.class, "%s class: %v", name, out.Err)
+				logicalMDBXAssert(t, out.Result == c.result, "%s Result class: %q", name, out.Result)
+				logicalMDBXAssert(t, view.protects == 1 && view.releases == 1, "%s holds and releases the guard once: %d/%d", name, view.protects, view.releases)
+				imageEntryStoreConsumed(t, store)
+				reopened := imageEntryReopenStore(t, path, name)
+				after, present := imageEntryReadEnvelope(t, reopened)
+				if retry {
+					logicalMDBXAssert(t, present && reflect.DeepEqual(before, after), "%s left the preimage unchanged", name)
+				} else {
+					logicalMDBXAssert(t, !present, "%s left the preimage unchanged", name)
+				}
+				for _, gen := range []uint64{3, 4} {
+					_, counterPresent := imageEntryMetaRow(t, reopened, 0x10, gen)
+					logicalMDBXAssert(t, !counterPresent, "%s left counter %d unwritten", name, gen)
+				}
 			})
-			logicalMDBXAssert(t, err == nil, "%s definite abort fixture: %v", name, err)
-			logicalMDBXAssert(t, evidence.Commits == 0, "%s definite abort committed nothing: %+v", name, evidence)
-			logicalMDBXAssert(t, out.CanonicalTruth == "OLD", "%s definite abort is OLD: %+v", name, out)
-			logicalMDBXAssert(t, out.Session == nil, "%s definite abort mints no session", name)
-			logicalMDBXAssert(t, out.Stage == mdbx.UpdateStagePrewrite, "%s definite abort stays at prewrite: %+v", name, out)
-			logicalMDBXAssert(t, imageEntryEngineClass(t, out.Err) == mdbx.EngineTransaction, "%s definite abort class: %v", name, out.Err)
-			logicalMDBXAssert(t, out.Result == "LOCAL_RESOURCE_UNAVAILABLE(storage_transaction)", "%s definite abort Result class: %q", name, out.Result)
-			imageEntryStoreConsumed(t, store)
-
-			reopened, err := mdbx.OpenTreeV1(path, cfg, imageEntryDB)
-			logicalMDBXAssert(t, err == nil, "reopen after %s definite abort: %v", name, err)
-			t.Cleanup(func() { _ = reopened.Close() })
-			after, present := imageEntryReadEnvelope(t, reopened)
-			if retry {
-				logicalMDBXAssert(t, present && reflect.DeepEqual(seeded, after), "%s definite abort wrote nothing", name)
-			} else {
-				logicalMDBXAssert(t, !present, "%s definite abort wrote nothing", name)
-			}
-		})
-	}
-}
-
-// TestImageEntryFixtureRetryEnvelopePutEIOConsumesStoreWithoutLatch exercises a transient write
-// failure on the final 0x02 authority write on both paths: EngineIO survives under the definite-
-// precommit projection, the handle is consumed, and the preimage and counters stay unchanged.
-func TestImageEntryFixtureRetryEnvelopePutEIOConsumesStoreWithoutLatch(t *testing.T) {
-	for _, retry := range []bool{false, true} {
-		name := "first-install-precommit"
-		if retry {
-			name = "envelope-put-eio"
 		}
-		t.Run(name, func(t *testing.T) {
-			store, owner, path := imageEntryNewStoreAtPath(t)
-			intent := imageEntryIntent(mdbx.StorageProfileArchiveV1)
-			var before mdbx.TreeAuthorityV1
-			if retry {
-				imageEntrySeedAuthority(t, store, owner, imageEntryRetryEnvelope(intent, 3))
-				var seeded bool
-				before, seeded = imageEntryReadEnvelope(t, store)
-				logicalMDBXAssert(t, seeded, "retry seed present")
-			}
-			view := &imageEntryTestView{current: true}
-			var out ImageEntryOutcomeV1
-			evidence, err := mdbx.FixtureSelectedDamage(store, owner, mdbx.SelectedDamagePutEIO, 0, []byte{2}, func() {
-				out = imageEntryRun(t, context.Background(), store, owner, view, imageEntryCfg(intent))
-			})
-			logicalMDBXAssert(t, err == nil, "%s fixture: %v", name, err)
-			logicalMDBXAssert(t, evidence.Faults == 1 && evidence.Commits == 0, "%s fired once and committed nothing: %+v", name, evidence)
-			logicalMDBXAssert(t, out.CanonicalTruth == "OLD", "%s is OLD: %+v", name, out)
-			logicalMDBXAssert(t, out.Stage == mdbx.UpdateStageWriteStartedDefinitelyPrecommit, "%s stays at definite precommit: %+v", name, out)
-			logicalMDBXAssert(t, out.Session == nil, "%s mints no session", name)
-			logicalMDBXAssert(t, imageEntryEngineClass(t, out.Err) == mdbx.EngineIO, "%s class: %v", name, out.Err)
-			logicalMDBXAssert(t, out.Result == selectedSidePrecommit, "%s Result class: %q", name, out.Result)
-			logicalMDBXAssert(t, view.protects == 1 && view.releases == 1, "%s holds and releases the guard once: %d/%d", name, view.protects, view.releases)
-			imageEntryStoreConsumed(t, store)
-
-			cfg := mdbx.ConfigV1{Lower: 1 << 20, Now: 2 << 20, Upper: 256 << 20, Growth: 1 << 20, Shrink: 2 << 20, PageSize: 4096, MaxReaders: 492}
-			reopened, err := mdbx.OpenTreeV1(path, cfg, imageEntryDB)
-			logicalMDBXAssert(t, err == nil, "reopen after %s: %v", name, err)
-			t.Cleanup(func() { _ = reopened.Close() })
-			after, present := imageEntryReadEnvelope(t, reopened)
-			if retry {
-				logicalMDBXAssert(t, present && reflect.DeepEqual(before, after), "%s left the preimage unchanged", name)
-			} else {
-				logicalMDBXAssert(t, !present, "%s left the preimage unchanged", name)
-			}
-			for _, gen := range []uint64{3, 4} {
-				_, counterPresent := imageEntryMetaRow(t, reopened, 0x10, gen)
-				logicalMDBXAssert(t, !counterPresent, "%s left counter %d unwritten", name, gen)
-			}
-		})
 	}
 }
 
@@ -546,26 +552,6 @@ func TestImageEntryFixtureRetainedIdentityRowRefusals(t *testing.T) {
 			}
 		})
 	}
-}
-
-// TestImageEntryFixtureRetainedIdentityIOConsumesStore exercises a transient read failure on
-// the required retained identity row 0x03: the EngineIO class is preserved, the exact
-// storage_io suffix is reported and the Store handle is consumed.
-func TestImageEntryFixtureRetainedIdentityIOConsumesStore(t *testing.T) {
-	store, owner, intent := imageEntrySeedRetryForIdentity(t)
-	view := &imageEntryTestView{current: true}
-	var out ImageEntryOutcomeV1
-	evidence, err := mdbx.FixtureSelectedDamage(store, owner, mdbx.SelectedDamageGetEIO, 0, []byte{3}, func() {
-		out = imageEntryRun(t, context.Background(), store, owner, view, imageEntryCfg(intent))
-	})
-	logicalMDBXAssert(t, err == nil, "identity IO fixture: %v", err)
-	logicalMDBXAssert(t, evidence.Faults == 1, "identity IO fired exactly once: %+v", evidence)
-	logicalMDBXAssert(t, out.CanonicalTruth == "OLD", "identity IO is OLD: %+v", out)
-	logicalMDBXAssert(t, out.Session == nil, "identity IO mints no session")
-	logicalMDBXAssert(t, imageEntryEngineClass(t, out.Err) == mdbx.EngineIO, "identity IO class: %v", out.Err)
-	logicalMDBXAssert(t, out.Result == "LOCAL_RESOURCE_UNAVAILABLE(storage_io)", "identity IO Result class: %q", out.Result)
-	logicalMDBXAssert(t, view.protects == 0, "identity IO leaves the header guard unacquired: %d", view.protects)
-	imageEntryStoreConsumed(t, store)
 }
 
 // TestImageEntryFixtureJoinedAbortProjection exercises the H1 j1-j3 and j5 joined-abort cases (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
