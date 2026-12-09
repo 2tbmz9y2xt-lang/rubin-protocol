@@ -1278,7 +1278,8 @@ func TestImageEntryPlannerBranchCancellationPoll(t *testing.T) {
 	// c7 second half: a matching restart input returns LOCAL_CANCELLED, not the restart outcome.
 	t.Run("c7-matching-restart", func(t *testing.T) {
 		store, owner := imageEntryNewStore(t)
-		imageEntrySeedAuthority(t, store, owner, imageEntryRestartEnvelope(t, intent, nil))
+		carrier := logicalMDBXMust(intent.Encode())
+		imageEntrySeedAuthority(t, store, owner, imageEntryRestartEnvelope(t, intent, &mdbx.TreeSourceIntentV1{Kind: mdbx.TreeSourceIntentImageV1, Payload: carrier}))
 		before, _ := imageEntryReadEnvelope(t, store)
 		view := &imageEntryTestView{current: true}
 		out := imageEntryRun(t, imageEntryNewPollCancelledCtx(), store, owner, view, imageEntryCfg(intent))

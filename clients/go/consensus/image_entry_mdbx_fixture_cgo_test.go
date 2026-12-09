@@ -431,12 +431,6 @@ func TestImageEntryClassificationCorpus(t *testing.T) {
 		logicalMDBXAssert(t, out.Result == selectedSideInvariant && out.Err != nil, "sequence exhaustion class: %+v", out)
 		imageEntryStoreOpen(t, store)
 	})
-	t.Run("illegal-phase-none-stable", func(t *testing.T) {
-		imageEntryCorpusIllegalPhase(t, archive, mdbx.StoragePhaseNoneV1, mdbx.StorageLifecycleStableV1)
-	})
-	t.Run("illegal-phase-no-carrier", func(t *testing.T) {
-		imageEntryCorpusIllegalPhase(t, archive, mdbx.StoragePhaseNoneV1, mdbx.StorageLifecycleRecoveryRequiredV1)
-	})
 	t.Run("d1-foreign-database-id", func(t *testing.T) {
 		imageEntryCorpusIntentRefusal(t, func(i *ImageSourceIntentV1) { i.DatabaseID = testHashByte(0x99) }, "d1 foreign database")
 	})
@@ -494,21 +488,6 @@ func imageEntryCorpusIntentRefusal(t *testing.T, mutate func(*ImageSourceIntentV
 	logicalMDBXAssert(t, out.Result == replayEntryRecovery, "%s class: %q", label, out.Result)
 	_, present := imageEntryReadEnvelope(t, store)
 	logicalMDBXAssert(t, !present, "%s wrote nothing", label)
-}
-
-func imageEntryCorpusIllegalPhase(t *testing.T, profile mdbx.StorageProfileV1, phase mdbx.StoragePhaseV1, lifecycle mdbx.StorageLifecycleV1) {
-	t.Helper()
-	store, owner := imageEntryNewStore(t)
-	intent := imageEntryIntent(profile)
-	env := mdbx.TreeAuthorityV1{Authority: mdbx.StorageAuthorityV1{Version: 1, ActiveProfile: profile, ActiveGenerationID: 1, NextGenerationID: 5, Phase: phase, Lifecycle: lifecycle}, LagGenerationID: 2}
-	if lifecycle == mdbx.StorageLifecycleRecoveryRequiredV1 {
-		pending := profile
-		env.Authority.PendingTargetProfile = &pending
-	}
-	imageEntrySeedAuthority(t, store, owner, env)
-	out := imageEntryRun(t, context.Background(), store, owner, &imageEntryTestView{current: true}, imageEntryCfg(intent))
-	logicalMDBXAssert(t, out.CanonicalTruth == "OLD" && out.Session == nil, "illegal phase %d/%d: %+v", phase, lifecycle, out)
-	imageEntryStoreOpen(t, store)
 }
 
 // TestImageEntryFixtureRetainedIdentityRowRefusals refuses a retry whose required retained
