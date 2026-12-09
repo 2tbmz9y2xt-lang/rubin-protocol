@@ -86,10 +86,10 @@ type imageEntryCall struct {
 // planner callback), or leaves the Store unchanged with the OLD projection
 // (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 //
-// The step 1 refusal order, the D-table rows D1–D5 (dispatch before ProtectV1, the row fixed by
-// the envelope shape alone, the canonical integrity column before the recovery_artifact column
-// within a row), the projection boundary rules, and the step 7 planner-error classification are
-// exactly as specified in RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8.
+// The entry-argument refusal order, the dispatch table (dispatch before ProtectV1, the row fixed
+// by the envelope shape alone, the canonical integrity column before the recovery_artifact column
+// within a row), the projection boundary rules, and the planner-error classification are exactly
+// as specified in RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8.
 func (o *ImageEntryOwnerV1) EnterImageTargetMDBX(
 	ctx context.Context,
 	store *mdbx.Store,
@@ -123,7 +123,7 @@ func (o *ImageEntryOwnerV1) EnterImageTargetMDBX(
 }
 
 // step1Refusal validates the entry arguments in the required order and returns the first
-// refusal (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8, step 1).
+// refusal (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func (o *ImageEntryOwnerV1) step1Refusal(store *mdbx.Store, account *mdbx.OperationAccount, ctx context.Context, view ReplayHeaderCandidateView148V1, config *ImageEntryConfigV1) error {
 	if err := entryArgumentRefusal(store, account, ctx, view, config); err != nil {
 		return err
@@ -137,10 +137,10 @@ func (o *ImageEntryOwnerV1) step1Refusal(store *mdbx.Store, account *mdbx.Operat
 	return nil
 }
 
-// entryArgumentRefusal checks the step 1(a) argument members, which refuse with
-// TERMINAL_LOCAL_INVARIANT(evidence) (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8, step 1(a)). A
-// nil or typed-nil context is detected before any method call, because a nil receiver
-// dereferences in Err.
+// entryArgumentRefusal checks the entry-argument members, which refuse with
+// TERMINAL_LOCAL_INVARIANT(evidence) (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8). A nil or
+// typed-nil context is detected before any method call, because a nil receiver dereferences
+// in Err.
 func entryArgumentRefusal(store *mdbx.Store, account *mdbx.OperationAccount, ctx context.Context, view ReplayHeaderCandidateView148V1, config *ImageEntryConfigV1) error {
 	if store == nil {
 		return entryInvariantRefusal("nil store")
@@ -160,7 +160,7 @@ func entryArgumentRefusal(store *mdbx.Store, account *mdbx.OperationAccount, ctx
 	return nil
 }
 
-// entryInvariantRefusal builds a step 1(a) TERMINAL_LOCAL_INVARIANT(evidence) refusal.
+// entryInvariantRefusal builds a TERMINAL_LOCAL_INVARIANT(evidence) refusal.
 func entryInvariantRefusal(cause string) error {
 	return &selectedSideFailure{result: selectedSideInvariant, cause: errors.New(cause)}
 }
@@ -220,9 +220,9 @@ func (c *imageEntryCall) runPlanner(reader *mdbx.Reader, view ReplayHeaderCandid
 	return c.emptyAuthority(reader, view)
 }
 
-// emptyAuthority handles the D1 case (empty Store): first-install or refusal.
+// emptyAuthority handles the empty-Store case: first-install or refusal.
 func (c *imageEntryCall) emptyAuthority(reader *mdbx.Reader, view ReplayHeaderCandidateView148V1) (mdbx.TreeImagePublicationV1, error) {
-	// D1: outer intent absent or failing Validate refuses with recovery_artifact.
+	// Outer intent absent or failing Validate refuses with recovery_artifact.
 	if !c.hasIntent {
 		return mdbx.TreeImagePublicationV1{}, entryClassRefusal(replayEntryRecovery, "outer intent absent on empty store")
 	}
@@ -267,9 +267,9 @@ func (c *imageEntryCall) firstInstall(view ReplayHeaderCandidateView148V1) (mdbx
 	return c.buildPublication(authority, firstInstallRecords(binding)), nil
 }
 
-// presentAuthority dispatches the step 4 D-table after a successful ReadTreeAuthorityV1 and the
+// presentAuthority dispatches the dispatch table after a successful ReadTreeAuthorityV1 and the
 // prologue cancellation poll, before ProtectV1 (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8). The row
-// is fixed by the envelope shape alone; D5 is cut before any damage check.
+// is fixed by the envelope shape alone; the default row is cut before any damage check.
 func (c *imageEntryCall) presentAuthority(reader *mdbx.Reader, envelope mdbx.TreeAuthorityV1, view ReplayHeaderCandidateView148V1) (mdbx.TreeImagePublicationV1, error) {
 	switch {
 	case envelope.SourceKind == mdbx.TreeSourceImageV1 && envelope.Authority.Phase == mdbx.StoragePhaseReplayV1:
@@ -283,8 +283,9 @@ func (c *imageEntryCall) presentAuthority(reader *mdbx.Reader, envelope mdbx.Tre
 	}
 }
 
-// dispatchD2 handles the D2 row: the canonical integrity column first, then the recovery_artifact
-// column, then the restart resume with zero writes (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+// dispatchD2 handles the restart row: the canonical integrity column first, then the
+// recovery_artifact column, then the restart resume with zero writes
+// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func (c *imageEntryCall) dispatchD2(reader *mdbx.Reader, envelope mdbx.TreeAuthorityV1) (mdbx.TreeImagePublicationV1, error) {
 	cp, err := c.d2PersistedDamage(reader, envelope)
 	if err != nil {
@@ -299,8 +300,8 @@ func (c *imageEntryCall) dispatchD2(reader *mdbx.Reader, envelope mdbx.TreeAutho
 	return mdbx.TreeImagePublicationV1{}, errImageEntryResume
 }
 
-// d2PersistedDamage reports the D2 canonical-integrity persisted damage and returns the decoded
-// checkpoint (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8, row D2).
+// d2PersistedDamage reports the restart canonical-integrity persisted damage and returns the
+// decoded checkpoint (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func (c *imageEntryCall) d2PersistedDamage(reader *mdbx.Reader, envelope mdbx.TreeAuthorityV1) (ImageCheckpointV1, error) {
 	classification, _ := ClassifyImageSourceAuthorityV1(envelope, nil)
 	if classification.Route == ImageSourceRouteInvalidAuthorityV1 {
@@ -315,8 +316,8 @@ func (c *imageEntryCall) d2PersistedDamage(reader *mdbx.Reader, envelope mdbx.Tr
 	return cp, nil
 }
 
-// d2CanonicalCell checks the one D2 canonical-integrity cell outside persisted damage
-// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8, row D2).
+// d2CanonicalCell checks the one restart canonical-integrity cell outside persisted damage
+// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func (c *imageEntryCall) d2CanonicalCell(cp ImageCheckpointV1) error {
 	if cp.OriginalSourceIntent.Replacement && c.config.HasOuterOwner && c.hasIntent && cp.OriginalSourceIntent != c.intent {
 		return entryClassRefusal(selectedSideIntegrity, "outer intent conflicts with the replacement checkpoint intent")
@@ -324,8 +325,8 @@ func (c *imageEntryCall) d2CanonicalCell(cp ImageCheckpointV1) error {
 	return nil
 }
 
-// d2RecoveryColumn checks the D2 recovery_artifact members
-// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8, row D2).
+// d2RecoveryColumn checks the restart recovery_artifact members
+// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func (c *imageEntryCall) d2RecoveryColumn(cp ImageCheckpointV1, envelope mdbx.TreeAuthorityV1) error {
 	if envelope.Progress.Kind != mdbx.TreeProgressPartialV1 {
 		return entryClassRefusal(replayEntryRecovery, "progress status other than PARTIAL")
@@ -342,7 +343,7 @@ func (c *imageEntryCall) d2RecoveryColumn(cp ImageCheckpointV1, envelope mdbx.Tr
 	return nil
 }
 
-// dispatchD3 handles the D3 row (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8, row D3).
+// dispatchD3 handles the retry row (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func (c *imageEntryCall) dispatchD3(reader *mdbx.Reader, envelope mdbx.TreeAuthorityV1, view ReplayHeaderCandidateView148V1) (mdbx.TreeImagePublicationV1, error) {
 	carrier, err := c.d34PersistedDamage(reader, envelope)
 	if err != nil {
@@ -360,7 +361,8 @@ func (c *imageEntryCall) dispatchD3(reader *mdbx.Reader, envelope mdbx.TreeAutho
 	return c.executeRetry(envelope, view)
 }
 
-// dispatchD4 handles the D4 row (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8, row D4); no entry.
+// dispatchD4 handles the PRUNE_GC carrier row (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8);
+// no entry.
 func (c *imageEntryCall) dispatchD4(reader *mdbx.Reader, envelope mdbx.TreeAuthorityV1) (mdbx.TreeImagePublicationV1, error) {
 	if _, err := c.d34PersistedDamage(reader, envelope); err != nil {
 		return mdbx.TreeImagePublicationV1{}, err
@@ -368,8 +370,8 @@ func (c *imageEntryCall) dispatchD4(reader *mdbx.Reader, envelope mdbx.TreeAutho
 	return mdbx.TreeImagePublicationV1{}, entryClassRefusal(replayEntryRecovery, "no entry on the PRUNE_GC route")
 }
 
-// d34PersistedDamage reports the D3/D4 canonical-integrity persisted damage and returns the
-// decoded carrier (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8, rows D3–D4).
+// d34PersistedDamage reports the retry and PRUNE_GC canonical-integrity persisted damage and
+// returns the decoded carrier (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func (c *imageEntryCall) d34PersistedDamage(reader *mdbx.Reader, envelope mdbx.TreeAuthorityV1) (ImageSourceIntentV1, error) {
 	classification, _ := ClassifyImageSourceAuthorityV1(envelope, nil)
 	if classification.Route == ImageSourceRouteInvalidAuthorityV1 {
@@ -391,7 +393,7 @@ func entryClassRefusal(result, cause string) error {
 
 // entryDatabaseIDMismatch reports the refusal of an IMAGE intent whose DatabaseID is unequal to
 // the required retained database-identity row 0x03 with the caller's logical class and cause;
-// the reader-error propagation is shared by the D1 and D2-D4 callers.
+// the reader-error propagation is shared by the dispatch-row callers.
 func entryDatabaseIDMismatch(reader *mdbx.Reader, dbID [32]byte, result, cause string) error {
 	disagree, err := entryDatabaseIDDisagrees(reader, dbID)
 	if err != nil {
@@ -624,7 +626,7 @@ func imageEntryRefusalClass(err error) string {
 	return imageEntryRefusalClassFrom(err, err)
 }
 
-// imageEntryWinningClasses are the step 7 classes that win over the first non-resume cause
+// imageEntryWinningClasses are the cause-walk classes that win over the first non-resume cause
 // instead of deferring to the first classified cause.
 var imageEntryWinningClasses = map[string]bool{
 	selectedSideIntegrity: true,
@@ -632,7 +634,7 @@ var imageEntryWinningClasses = map[string]bool{
 }
 
 // imageEntryRefusalClassFrom follows the merged cause walk of replayEntryCauses over an Err the
-// ENTRY planner did not decide (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8, step 7, joined-abort bullet).
+// ENTRY planner did not decide (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8, joined-abort bullet).
 func imageEntryRefusalClassFrom(decided, err error) string {
 	result := ""
 	for _, part := range genesisMDBXCauses(err) {
@@ -651,7 +653,7 @@ func imageEntryRefusalClassFrom(decided, err error) string {
 }
 
 // imageEntryCauseClass classifies one direct cause of a planner-refusal Err
-// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8, step 7). The typed unwraps carry no nil guard:
+// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8). The typed unwraps carry no nil guard:
 // errors.As assigns a matched concrete error, and no cause type in this leaf has a custom
 // As method that could match with a nil target.
 func imageEntryCauseClass(decided, err, part error) string {
@@ -678,8 +680,8 @@ func imageEntryCauseClass(decided, err, part error) string {
 	return selectedSideInvariant
 }
 
-// imageEntryEngineRefusalClasses maps each native engine class the step 7 exception classifies
-// to its logical refusal class; every other class takes the default invariant class.
+// imageEntryEngineRefusalClasses maps each native engine class the cause-walk exception
+// classifies to its logical refusal class; every other class takes the default invariant class.
 var imageEntryEngineRefusalClasses = map[mdbx.EngineClass]string{
 	mdbx.EngineCapacity:    selectedSideCapacity,
 	mdbx.EngineIntegrity:   selectedSideIntegrity,

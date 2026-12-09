@@ -533,12 +533,12 @@ func TestImageEntryFixtureRetainedIdentityRowRefusals(t *testing.T) {
 	}
 }
 
-// TestImageEntryFixtureJoinedAbortProjection exercises the H1 j1-j3 and j5 joined-abort cases (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+// TestImageEntryFixtureJoinedAbortProjection exercises the joined-abort cases (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func TestImageEntryFixtureJoinedAbortProjection(t *testing.T) {
 	const archive = mdbx.StorageProfileArchiveV1
 	plain := imageEntryIntent(archive)
 
-	// j1: a NONE/STABLE Store with the outer intent absent returns recovery_artifact, OLD/Prewrite,
+	// A NONE/STABLE Store with the outer intent absent returns recovery_artifact, OLD/Prewrite,
 	// no session, zero ProtectV1 calls and an Err with exactly two direct causes.
 	t.Run("j1-none-stable-absent-intent", func(t *testing.T) {
 		store, owner := imageEntryNewStore(t)
@@ -559,7 +559,7 @@ func TestImageEntryFixtureJoinedAbortProjection(t *testing.T) {
 		}
 	})
 
-	// j2: a matching restart input on a REPLAY IMAGE PARTIAL Store returns storage_io with a
+	// A matching restart input on a REPLAY IMAGE PARTIAL Store returns storage_io with a
 	// non-nil raw Err and no session, not the restart outcome.
 	t.Run("j2-matching-restart", func(t *testing.T) {
 		store, owner := imageEntryNewStore(t)
@@ -579,9 +579,9 @@ func TestImageEntryFixtureJoinedAbortProjection(t *testing.T) {
 		imageEntryStoreConsumed(t, store)
 	})
 
-	// j3: right after j1 and j2, the next View or Update on the same Store runs no callback and
-	// returns the same error value, and a second ENTRY call makes zero ProtectV1 calls and returns
-	// OLD/Prewrite with the same Err and the class TERMINAL_LOCAL_INVARIANT(evidence).
+	// Right after the preceding cases, the next View or Update on the same Store runs no callback
+	// and returns the same error value, and a second ENTRY call makes zero ProtectV1 calls and
+	// returns OLD/Prewrite with the same Err and the class TERMINAL_LOCAL_INVARIANT(evidence).
 	t.Run("j3-second-entry-on-closed-store", func(t *testing.T) {
 		store, owner := imageEntryNewStore(t)
 		imageEntrySeedAuthority(t, store, owner, mdbx.TreeAuthorityV1{Authority: mdbx.StorageAuthorityV1{Version: 1, ActiveProfile: archive, ActiveGenerationID: 1, NextGenerationID: 5, Phase: mdbx.StoragePhaseNoneV1, Lifecycle: mdbx.StorageLifecycleStableV1}, LagGenerationID: 2})
@@ -600,8 +600,8 @@ func TestImageEntryFixtureJoinedAbortProjection(t *testing.T) {
 		logicalMDBXAssert(t, second.Result == selectedSideInvariant, "j3 second ENTRY class: %q", second.Result)
 	})
 
-	// j5: the native first-install reservation refusal joined with a native abort failure is not
-	// that exact value, so the step 7 exception classes its capacity cause as storage_capacity.
+	// The native first-install reservation refusal joined with a native abort failure is not
+	// that exact value, so the cause-walk exception classes its capacity cause as storage_capacity.
 	t.Run("j5-reservation-refusal-joined-abort", func(t *testing.T) {
 		store, owner := imageEntryNewStore(t)
 		// Pre-charge all but 1000 bytes of the lane so the caller hold fits and the native grow
@@ -630,15 +630,15 @@ func TestImageEntryFixtureJoinedAbortProjection(t *testing.T) {
 	})
 }
 
-// TestImageEntryFixtureProjectionBoundaryJoinedCauses pins the step 7 projection boundary (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+// TestImageEntryFixtureProjectionBoundaryJoinedCauses pins the projection boundary (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func TestImageEntryFixtureProjectionBoundaryJoinedCauses(t *testing.T) {
 	plannerValue := &selectedSideFailure{result: replayEntryRecovery, cause: errors.New("planner decision")}
 	integrityJoin := errors.Join(plannerValue, &mdbx.EngineError{Class: mdbx.EngineIntegrity})
 	logicalMDBXAssert(t, imageEntryRefusalClassFrom(plannerValue, integrityJoin) == selectedSideIntegrity, "joined integrity cause wins: %q", imageEntryRefusalClassFrom(plannerValue, integrityJoin))
 	invariantJoin := errors.Join(plannerValue, &mdbx.EngineError{Class: mdbx.EngineLocalInvariant})
 	logicalMDBXAssert(t, imageEntryRefusalClassFrom(plannerValue, invariantJoin) == selectedSideInvariant, "joined invariant cause wins: %q", imageEntryRefusalClassFrom(plannerValue, invariantJoin))
-	// j6: the owner's capacity refusal joined with an abort cause is not that exact value, so the
-	// step 7 exception counts it as storage_capacity; integrity and invariant still win over it.
+	// The owner's capacity refusal joined with an abort cause is not that exact value, so the
+	// cause-walk exception counts it as storage_capacity; integrity and invariant still win over it.
 	tiny, _ := mdbx.NewOperationReservationOwner(1000)
 	capacity := tiny.WithReservation(1, func() error { return nil })
 	logicalMDBXAssert(t, mdbx.IsOperationReservationCapacity(capacity), "j6 sentinel captured: %v", capacity)
@@ -690,15 +690,15 @@ func TestImageEntryFixtureTerminalClosedPrewriteRefusals(t *testing.T) {
 	}
 }
 
-// TestImageEntryFixtureAbsentIntentCarrierCases pins the absent-intent carrier adoption of the
-// D3 retry and the D2 column coincides of the recovery_artifact column (RUBIN_MEMPOOL_POLICY.md
-// Section 6.4.1.8, rows D2-D3).
+// TestImageEntryFixtureAbsentIntentCarrierCases pins the absent-intent carrier adoption on the
+// retry route and the coinciding restart recovery_artifact column (RUBIN_MEMPOOL_POLICY.md
+// Section 6.4.1.8).
 func TestImageEntryFixtureAbsentIntentCarrierCases(t *testing.T) {
 	const archive = mdbx.StorageProfileArchiveV1
 	absent := &ImageEntryConfigV1{MaxAuthorityBytes: mdbx.MaxMetadataBytes}
 
-	// Case 1 (A2(b), R5 second sentence): a D3 retry with the outer intent absent adopts the
-	// retained carrier and commits the allocated g/g+1 pair with a live session.
+	// Case 1: a retry with the outer intent absent adopts the retained carrier and commits the
+	// allocated g/g+1 pair with a live session.
 	t.Run("d3-retry-absent-intent-adopts-carrier", func(t *testing.T) {
 		store, owner := imageEntryNewStore(t)
 		intent := imageEntryIntent(archive)
@@ -717,8 +717,8 @@ func TestImageEntryFixtureAbsentIntentCarrierCases(t *testing.T) {
 		}
 	})
 
-	// Case 2a (A2(a), D2 recovery column): a D2 restart with the outer intent absent over a
-	// non-replacement checkpoint resumes with zero writes and an open Store.
+	// Case 2a: a restart with the outer intent absent over a non-replacement checkpoint resumes
+	// with zero writes and an open Store.
 	t.Run("d2-restart-absent-intent-resumes", func(t *testing.T) {
 		store, owner := imageEntryNewStore(t)
 		plain := imageEntryIntent(archive)
@@ -735,8 +735,8 @@ func TestImageEntryFixtureAbsentIntentCarrierCases(t *testing.T) {
 		imageEntryStoreOpen(t, store)
 	})
 
-	// Case 2b (R5, D2 recovery column): a replacement checkpoint with the declaration true and
-	// the outer intent absent refuses with recovery_artifact.
+	// Case 2b: a replacement checkpoint with the declaration true and the outer intent absent
+	// refuses with recovery_artifact.
 	t.Run("d2-replacement-absent-intent-declared-refuses", func(t *testing.T) {
 		store, owner := imageEntryNewStore(t)
 		replacement := testValidImageSourceIntent(archive, true, ImageReplacementEconomyV1)
@@ -748,8 +748,8 @@ func TestImageEntryFixtureAbsentIntentCarrierCases(t *testing.T) {
 		imageEntryAssertRefusalOld(t, out, replayEntryRecovery, view, 0, 0, store, before, true, "replacement checkpoint absent intent")
 	})
 
-	// Case 3 (R2(b) coinciding case 3): a replacement checkpoint whose DatabaseID is unequal to
-	// meta 0x03 with the outer intent absent takes the canonical column over the recovery column.
+	// Case 3: a replacement checkpoint whose DatabaseID is unequal to meta 0x03 with the outer
+	// intent absent takes the canonical column over the recovery column.
 	// The in-store carrier stays absent: a replacement carrier is invalid for classification.
 	t.Run("d2-replacement-foreign-db-id-canonical-wins", func(t *testing.T) {
 		store, owner := imageEntryNewStore(t)
@@ -763,8 +763,8 @@ func TestImageEntryFixtureAbsentIntentCarrierCases(t *testing.T) {
 		imageEntryAssertRefusalOld(t, out, selectedSideIntegrity, view, 0, 0, store, before, true, "replacement checkpoint foreign database id")
 	})
 
-	// Case 4 (D3 row, own member): a declaration true with the outer intent absent refuses on the
-	// retry route before the carrier is read, pinning the declaration check itself.
+	// Case 4: a declaration true with the outer intent absent refuses on the retry route before
+	// the carrier is read, pinning the declaration check itself.
 	t.Run("d3-declared-outer-owner-absent-intent-refuses", func(t *testing.T) {
 		store, owner := imageEntryNewStore(t)
 		intent := imageEntryIntent(archive)

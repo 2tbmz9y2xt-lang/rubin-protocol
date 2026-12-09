@@ -310,9 +310,9 @@ func imageEntryBaseDomainIntent() ImageSourceIntentV1 {
 	return intent
 }
 
-// ---- Step 1: argument, local-bounds and context checks ----
+// ---- argument, local-bounds and context checks ----
 
-// TestImageEntryStep1AccountRefusals covers every step 1(a) account member
+// TestImageEntryStep1AccountRefusals covers the entry-argument account members
 // (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func TestImageEntryStep1AccountRefusals(t *testing.T) {
 	store, owner := imageEntryNewStore(t)
@@ -405,7 +405,7 @@ func TestImageEntryStep1ConfigRefusals(t *testing.T) {
 	}
 }
 
-// TestImageEntryStep1NilStoreRefuses pins the nil-Store step 1(a) member
+// TestImageEntryStep1NilStoreRefuses pins the nil-Store entry-argument member
 // (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func TestImageEntryStep1NilStoreRefuses(t *testing.T) {
 	_, owner := imageEntryNewStore(t)
@@ -421,7 +421,7 @@ func TestImageEntryStep1NilStoreRefuses(t *testing.T) {
 	}
 }
 
-// TestImageEntryCeilingCheckPrecedesCancelledContext pins the step 1 order
+// TestImageEntryCeilingCheckPrecedesCancelledContext pins the entry-argument check order
 // (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func TestImageEntryCeilingCheckPrecedesCancelledContext(t *testing.T) {
 	store, owner := imageEntryNewStore(t)
@@ -445,7 +445,7 @@ func TestImageEntryCancelledContextPrecedesReservation(t *testing.T) {
 	imageEntryAssertRefusalOld(t, out, imageEntryCancelled, view, 0, 0, store, mdbx.TreeAuthorityV1{}, false, "cancelled before reservation")
 }
 
-// TestImageEntryInsufficientReservationRefusesWithoutWrite refuses the step 2 caller
+// TestImageEntryInsufficientReservationRefusesWithoutWrite refuses the insufficient caller
 // reservation with storage_capacity before any guard or write.
 func TestImageEntryInsufficientReservationRefusesWithoutWrite(t *testing.T) {
 	store, _ := imageEntryNewStore(t)
@@ -482,7 +482,7 @@ func TestImageEntryCeilingOneRefusesAfterGuard(t *testing.T) {
 	imageEntryAssertRefusalOld(t, out, selectedSideCapacity, view, 1, 1, store, mdbx.TreeAuthorityV1{}, false, "ceiling one")
 }
 
-// ---- D1: exact-empty UNINITIALIZED first install ----
+// ---- exact-empty UNINITIALIZED first install ----
 
 // TestImageEntryFirstInstallCommitsAtomicTag1 pins the full committed first-install state
 // (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
@@ -566,8 +566,8 @@ func imageEntryDispatchRefusal(t *testing.T, label string, seed bool, envelope m
 	imageEntryAssertRefusalOld(t, out, want, view, 0, 0, store, before, seed, label)
 }
 
-// TestImageEntryD1Refusals covers the D1 recovery_artifact column with zero ProtectV1
-// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+// TestImageEntryD1Refusals covers the first-install recovery_artifact column with zero
+// ProtectV1 (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func TestImageEntryD1Refusals(t *testing.T) {
 	base := imageEntryIntent(mdbx.StorageProfileArchiveV1)
 	foreignDB := base
@@ -655,7 +655,7 @@ func TestImageEntryReplacementFirstInstallRecordsModeWithoutCarrier(t *testing.T
 	logicalMDBXAssert(t, reflect.DeepEqual(envBefore, envAfter), "replacement restart wrote nothing")
 }
 
-// ---- D2: REPLAY/IMAGE/PARTIAL restart ----
+// ---- REPLAY/IMAGE/PARTIAL restart ----
 
 // imageEntryReplayEnvelope builds a REPLAY/IMAGE/PARTIAL envelope around one checkpoint payload
 // and carrier.
@@ -693,7 +693,7 @@ func TestImageEntryRestartReusesIDsAndWritesNothing(t *testing.T) {
 	logicalMDBXAssert(t, store.View(func(*mdbx.Reader) error { return nil }) == nil, "store remains open after restart resume")
 }
 
-// TestImageEntryD2Refusals covers the D2 refusal columns with zero ProtectV1
+// TestImageEntryD2Refusals covers the restart refusal columns with zero ProtectV1
 // (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func TestImageEntryD2Refusals(t *testing.T) {
 	const archive = mdbx.StorageProfileArchiveV1
@@ -775,7 +775,7 @@ func TestImageEntryRestartOnRetryProducedStore(t *testing.T) {
 	logicalMDBXAssert(t, reflect.DeepEqual(envBefore, envAfter), "restart wrote nothing")
 }
 
-// ---- D3: NONE/RECOVERY_REQUIRED retry ----
+// ---- NONE/RECOVERY_REQUIRED retry ----
 
 // TestImageEntryPostDrainRetryAllocations commits post-drain retries that keep the persisted
 // active IDs and allocate the exact next two target IDs, advancing NextGenerationID by two
@@ -825,7 +825,7 @@ func TestImageEntryPostDrainRetryAllocations(t *testing.T) {
 	}
 }
 
-// TestImageEntryD3Refusals covers the D3 refusal columns with zero ProtectV1
+// TestImageEntryD3Refusals covers the retry refusal columns with zero ProtectV1
 // (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func TestImageEntryD3Refusals(t *testing.T) {
 	const archive = mdbx.StorageProfileArchiveV1
@@ -898,9 +898,9 @@ func TestImageEntryRetryConflictPrecedesGuardOrder(t *testing.T) {
 	})
 }
 
-// ---- D4: PRUNE_GC holding a carrier ----
+// ---- PRUNE_GC holding a carrier ----
 
-// TestImageEntryD4Refusals covers the D4 columns with zero ProtectV1
+// TestImageEntryD4Refusals covers the PRUNE_GC carrier columns with zero ProtectV1
 // (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func TestImageEntryD4Refusals(t *testing.T) {
 	const archive = mdbx.StorageProfileArchiveV1
@@ -952,9 +952,9 @@ func TestImageEntryD4Refusals(t *testing.T) {
 	}
 }
 
-// ---- D5: every other phase ----
+// ---- the remaining phases ----
 
-// TestImageEntryD5Refusals covers dispatch row D5 with zero ProtectV1
+// TestImageEntryD5Refusals covers the default dispatch row with zero ProtectV1
 // (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func TestImageEntryD5Refusals(t *testing.T) {
 	const archive = mdbx.StorageProfileArchiveV1
