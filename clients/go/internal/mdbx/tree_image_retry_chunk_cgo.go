@@ -419,11 +419,19 @@ func retryLagOKV1(cur, lag TreeEndpointV1) bool {
 	return cur.BlockHash != lag.BlockHash && lag.Height <= b && b-lag.Height <= 1440 && retryWorkStepOKV1(cur.CumulativeChainwork, lag.CumulativeChainwork, cur.Height-lag.Height)
 }
 
+// These two bounded observations live only for ORIGINAL admission. Later phases
+// compare the original bytes, not a reconstruction from these scalars.
+type retryMemberV1 struct {
+	treeRoleBoundV1
+	counters TreeRoleCountersV1
+}
+
 func (e *treePublicEntryV1) admitRetryRowsV1(budget *treePairReadBudgetV1, roles *treeRetryRolesV1) (bool, error) {
 	if infra, err := e.checkRetryIdentityV1(budget); err != nil {
 		return infra, err
 	}
-	members := [2]treeRoleBoundV1{{role: TreeRoleCurrentV1}, {role: TreeRoleLagV1}}
+	var members [2]retryMemberV1
+	members[0].role, members[1].role = TreeRoleCurrentV1, TreeRoleLagV1
 	// Retry target[0] is the checked OLD.NextGenerationID (admitPresentDecodedV1).
 	for i, gen := range roles.active {
 		if infra, err := e.admitRetryRoleV1(budget, gen, roles.target[0], &members[i]); err != nil {
@@ -456,7 +464,7 @@ func (e *treePublicEntryV1) checkRetryIdentityV1(budget *treePairReadBudgetV1) (
 }
 
 // Validate what the completed counter establishes before doing the binding get.
-func (e *treePublicEntryV1) admitRetryRoleV1(budget *treePairReadBudgetV1, gen, nextID uint64, member *treeRoleBoundV1) (bool, error) {
+func (e *treePublicEntryV1) admitRetryRoleV1(budget *treePairReadBudgetV1, gen, nextID uint64, member *retryMemberV1) (bool, error) {
 	counter, infra, err := e.retryMetaV1(budget, retryRoleKeyV1(0x10, gen))
 	if err != nil {
 		return infra, err
@@ -465,12 +473,12 @@ func (e *treePublicEntryV1) admitRetryRoleV1(budget *treePairReadBudgetV1, gen, 
 	if err != nil || !retryCounterSizeOKV1(size, count) {
 		return true, treeIntegrity(operationUpdate, err)
 	}
-	counters := TreeRoleCountersV1{LogicalStateBytes: size, UTXOCount: count}
+	member.counters = TreeRoleCountersV1{LogicalStateBytes: size, UTXOCount: count}
 	raw, infra, err := e.retryMetaV1(budget, retryRoleKeyV1(0x11, gen))
 	if err != nil {
 		return infra, err
 	}
-	err = admitRetryBindingV1(raw, e.store.databaseID, nextID, &counters, member)
+	err = admitRetryBindingV1(raw, e.store.databaseID, nextID, &member.counters, &member.treeRoleBoundV1)
 	return err != nil, err
 }
 
@@ -497,6 +505,11 @@ func retryImportPossibleV1(ref *TreeImportReferenceV1, root *RootBindingV1, next
 	if root.Endpoint.Kind == TreeEndpointPreGenesisV1 {
 		return false
 	}
+	// MEMPOOL §6.4.1.3: each allocation checked-increments the sequence.
+	// Even a foreign pair must leave room for the increment after LAG.
+	if ref.OriginalLagID == ^uint64(0) || ref.OriginalLagID-1 != ref.OriginalCurrentID {
+		return false
+	}
 	// Only the opened database owns this allocation sequence.
 	return ref.OriginalDatabaseID != root.DatabaseID || (ref.OriginalCurrentID < nextID && ref.OriginalLagID < nextID)
 }
@@ -511,29 +524,62 @@ func retryBindingFeasibleV1(root *RootBindingV1, c *TreeRoleCountersV1) bool {
 	return retryEndpointFeasibleV1(root, c)
 }
 
+// CANONICAL §§4,25 (the consensus package depends on mdbx).
+const retryNetGrowthPerBlockV1 uint64 = 773_120
+
 func retryEndpointFeasibleV1(root *RootBindingV1, c *TreeRoleCountersV1) bool {
 	ep := root.Endpoint
 	if ep.Kind != TreeEndpointAppliedV1 {
 		return true
 	}
-	// CANONICAL §§4,25: only FULL_HISTORY accumulates from zero at genesis.
-	// The consensus package depends on mdbx, so cannot supply this constant here.
-	const maxNetGrowthPerBlock uint64 = 773_120
-	if root.Assurance.Kind == TreeAssuranceFullHistoryV1 && c.LogicalStateBytes > (ep.Height+1)*maxNetGrowthPerBlock {
+	// Only FULL_HISTORY accumulates from zero at genesis.
+	if root.Assurance.Kind == TreeAssuranceFullHistoryV1 && c.LogicalStateBytes > (ep.Height+1)*retryNetGrowthPerBlockV1 {
 		return false
 	}
-	return (ep.Height == 0) == (ep.BlockHash == root.GenesisHash) && retryHeightCountersOKV1(ep.Height, c.LogicalStateBytes, c.UTXOCount) && retryWorkStepOKV1(ep.CumulativeChainwork, [40]byte{}, ep.Height+1)
+	return (ep.Height == 0) == (ep.BlockHash == root.GenesisHash) && retryHeightCountersOKV1(ep.Height, c.LogicalStateBytes, c.UTXOCount) && retryEndpointWorkOKV1(ep)
+}
+
+func retryEndpointWorkOKV1(ep TreeEndpointV1) bool {
+	blocks := ep.Height + 1
+	if !retryWorkStepOKV1(ep.CumulativeChainwork, [40]byte{}, blocks) {
+		return false
+	}
+	// CANONICAL §§15,23: genesis through height WINDOW_SIZE-1 share a
+	// target and hence an identical work summand. Not true after retarget.
+	const firstRetarget = 10_080
+	if ep.Height >= firstRetarget {
+		return true
+	}
+	// Each intermediate fits: rem < blocks <= 10080. Consume all 40 big-endian bytes.
+	var rem uint64
+	for _, b := range ep.CumulativeChainwork {
+		rem = (rem*256 + uint64(b)) % blocks
+	}
+	return rem == 0
+}
+
+// Called after retryLagOKV1: for two APPLIED roles the heights satisfy p < H.
+func retrySuffixGrowthOKV1(cur, lag *retryMemberV1) bool {
+	if cur.binding.Endpoint.Kind != TreeEndpointAppliedV1 || lag.binding.Endpoint.Kind != TreeEndpointAppliedV1 {
+		return true
+	}
+	if cur.binding.Assurance.Kind != TreeAssuranceFullHistoryV1 || lag.binding.Assurance.Kind != TreeAssuranceFullHistoryV1 {
+		return true
+	}
+	end, start := cur.counters.LogicalStateBytes, lag.counters.LogicalStateBytes
+	distance := cur.binding.Endpoint.Height - lag.binding.Endpoint.Height
+	return end <= start || end-start <= distance*retryNetGrowthPerBlockV1
 }
 
 // Both roles have been read. None of these pair defects can be resolved by a
 // target probe, a proposed origin, or an evidence lookup.
-func retryPairReferenceV1(cur, lag *treeRoleBoundV1) (*TreeImportReferenceV1, error) {
+func retryPairReferenceV1(cur, lag *retryMemberV1) (*TreeImportReferenceV1, error) {
 	if cur.binding.ChainID != lag.binding.ChainID || cur.binding.GenesisHash != lag.binding.GenesisHash {
 		return nil, treeIntegrity(operationUpdate, nil)
 	}
-	stage := treePairStageV1{current: cur, lag: lag}
+	stage := treePairStageV1{current: &cur.treeRoleBoundV1, lag: &lag.treeRoleBoundV1}
 	ref, _ := treePairRuleV1(&stage)
-	if stage.status == TreePairDefectiveV1 || !retryLagOKV1(cur.binding.Endpoint, lag.binding.Endpoint) {
+	if stage.status == TreePairDefectiveV1 || !retryLagOKV1(cur.binding.Endpoint, lag.binding.Endpoint) || !retrySuffixGrowthOKV1(cur, lag) {
 		return nil, treeIntegrity(operationUpdate, nil)
 	}
 	return ref, nil

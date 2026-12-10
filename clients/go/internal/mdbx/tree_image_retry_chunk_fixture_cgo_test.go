@@ -1480,7 +1480,11 @@ func TestTreeImageEntryRetryOriginalV1(t *testing.T) {
 						*w = thcWork(1)
 						binary.BigEndian.PutUint64(w[:8], b.Endpoint.Height+1)
 					case "relative-low":
-						w[39]++ // Increase LAG by one; both absolute work values still fit.
+						// Keep LAG divisible by its block count, but leave the suffix one work unit short.
+						*w = thcWork(2 * (b.Endpoint.Height + 1))
+						cur := f.active[0].binding
+						cur.Endpoint.CumulativeChainwork = thcWork(cur.Endpoint.Height + b.Endpoint.Height + 1)
+						treeNativeSeed(t, f.s, 0, tiMetaKey9(0x11, f.active[0].g), thcEncodeBinding(t, cur))
 					case "relative-high":
 						*w = thcWork(7)
 						binary.BigEndian.PutUint64(w[:8], b.Endpoint.Height-f.active[1].binding.Endpoint.Height)
@@ -1731,7 +1735,8 @@ func entryEvidenceV1(t *testing.T, f entryPairV1, mask int, defect string, e Tre
 			treeNativeSeed(t, f.s, 0, append([]byte{0x12}, r.EvidenceID[:]...), other)
 		}
 		if defect == "conflict" && i == 1 {
-			r.OriginalLagID++
+			r.OriginalCurrentID += 2
+			r.OriginalLagID += 2
 		}
 		if defect == "origin" {
 			r.OriginalDatabaseID[0]++
@@ -2156,23 +2161,26 @@ func TestTreeImageEntryPairHashV1(t *testing.T) {
 }
 
 func TestTreeImageEntryHistoricalIDsV1(t *testing.T) {
+	const last = ^uint64(0)
 	for role := range 2 {
-		for field := range 2 {
-			for _, id := range []uint64{12, 13, 14} {
-				for _, local := range []bool{false, true} {
-					t.Run(fmt.Sprintf("role%d/id%d=%d/local=%t", role, field, id, local), func(t *testing.T) {
-						f := newEntryPairV1(t)
-						ids := [2]uint64{3, 4}
-						ids[field] = id
-						db := testTreeHash(0x21)
-						if local {
-							db = f.id
-						}
-						e := TreeEvidenceV1{OriginalDatabaseID: db, OriginalCurrentID: ids[0], OriginalLagID: ids[1], Payload: []byte{1, 2, 3}}
-						entryEvidenceV1(t, f, 1<<role, "", e)
-						entryPairOutcomeV1(t, f, !local || id < 13)
-					})
-				}
+		for _, local := range []bool{false, true} {
+			for _, tc := range []struct {
+				cur, lag uint64
+				possible bool
+			}{
+				{3, 4, true}, {11, 12, true}, {12, 13, !local}, {13, 14, !local}, {41, 42, !local},
+				{3, 12, false}, {12, 4, false}, {42, 41, false}, {last - 2, last - 1, !local}, {last - 1, last, false}, {last, 1, false},
+			} {
+				t.Run(fmt.Sprintf("role%d/%d-%d/local=%t", role, tc.cur, tc.lag, local), func(t *testing.T) {
+					f := newEntryPairV1(t)
+					db := testTreeHash(0x21)
+					if local {
+						db = f.id
+					}
+					e := TreeEvidenceV1{OriginalDatabaseID: db, OriginalCurrentID: tc.cur, OriginalLagID: tc.lag, Payload: []byte{1, 2, 3}}
+					entryEvidenceV1(t, f, 1<<role, "", e)
+					entryPairOutcomeV1(t, f, tc.possible)
+				})
 			}
 		}
 	}
@@ -2268,13 +2276,85 @@ func TestTreeImageEntryLocalOriginBeforeReadV1(t *testing.T) {
 				if future {
 					id = 13
 				}
-				entryEvidenceV1(t, f, 1<<role, "", TreeEvidenceV1{OriginalDatabaseID: f.id, OriginalCurrentID: 3, OriginalLagID: id, Payload: []byte{1}})
+				entryEvidenceV1(t, f, 1<<role, "", TreeEvidenceV1{OriginalDatabaseID: f.id, OriginalCurrentID: id - 1, OriginalLagID: id, Payload: []byte{1}})
 				// The next actual row is the LAG counter after CURRENT, or a target binding after LAG.
 				key := tircCounterKey(f.active[1].g)
 				if role == 1 {
 					key = tiMetaKey9(0x11, 13)
 				}
 				entryExpectFixedFaultV1(t, f, key, future)
+			})
+		}
+	}
+}
+
+// Synthetic large counters are only arithmetic discriminators. On an admissible
+// pair the next target get must fire; this does not publish an 11 GB tree.
+func TestTreeImageEntrySuffixGrowthV1(t *testing.T) {
+	const lagS = uint64(4096)
+	for _, p := range []int64{719, 720} {
+		limit := lagS + uint64(15840-p)*773120
+		for _, tc := range []struct {
+			name string
+			curS uint64
+			mask int
+			bad  bool
+		}{
+			{"below", limit - 1, 0, false}, {"edge", limit, 0, false}, {"over", limit + 1, 0, true}, {"equal", lagS, 0, false}, {"decrease", lagS - 1, 0, false},
+			{"cur-import", limit + 1, 1, false}, {"lag-import", limit + 1, 2, false}, {"both-import", limit + 1, 3, false},
+		} {
+			t.Run(fmt.Sprintf("p%d/%s", p, tc.name), func(t *testing.T) {
+				f := entrySeedPairV1(t, [2]int{2, 2}, [2]int64{15840, p})
+				for i, size := range [2]uint64{tc.curS, lagS} {
+					treeNativeSeed(t, f.s, 0, tircCounterKey(f.active[i].g), tsCounterLiteral(size, (size+1023)/1024))
+				}
+				if tc.mask != 0 {
+					entryAssuranceV1(t, f, tc.mask, "")
+				}
+				entryExpectFixedFaultV1(t, f, tiMetaKey9(0x11, 13), tc.bad)
+			})
+		}
+	}
+}
+
+func TestTreeImageEntryFirstWorkWindowV1(t *testing.T) {
+	for role := range 2 {
+		for _, tc := range []struct {
+			name   string
+			height int64
+			hi, lo uint64
+			bad    bool
+		}{
+			{"even", 1, 0, 2, false}, {"odd", 1, 0, 3, true},
+			// 2^256 mod 3 = 1: discarding the high limb reverses BOTH decisions.
+			{"wide-exact", 2, 1, 2, false}, {"wide-residue", 2, 1, 3, true},
+			{"import-exact", 2, 1, 2, false}, {"import-residue", 2, 1, 3, true},
+			{"last-exact", 10079, 0, 10080, false}, {"last-residue", 10079, 0, 10081, true}, {"retarget", 10080, 0, 10082, false}, {"after", 10081, 0, 10083, false},
+		} {
+			t.Run(fmt.Sprintf("role%d/%s", role, tc.name), func(t *testing.T) {
+				heights := [2]int64{tc.height, -1}
+				if role == 1 {
+					heights = [2]int64{15120 + 720*((tc.height+719)/720), tc.height}
+				}
+				f := entrySeedPairV1(t, [2]int{1, 1}, heights)
+				setWork := func(i int, hi, lo uint64) {
+					tr := f.active[i]
+					b := tr.binding
+					b.Endpoint.CumulativeChainwork = thcWork(lo)
+					binary.BigEndian.PutUint64(b.Endpoint.CumulativeChainwork[:8], hi)
+					tr.binding = b
+					treeNativeSeed(t, f.s, 0, tiMetaKey9(0x11, tr.g), thcEncodeBinding(t, b))
+				}
+				setWork(role, tc.hi, tc.lo)
+				key := tircCounterKey(f.active[1].g)
+				if role == 1 {
+					setWork(0, 2, 0)
+					key = tiMetaKey9(0x11, 13)
+				}
+				if strings.HasPrefix(tc.name, "import-") {
+					entryAssuranceV1(t, f, 1<<role, "")
+				}
+				entryExpectFixedFaultV1(t, f, key, tc.bad)
 			})
 		}
 	}
