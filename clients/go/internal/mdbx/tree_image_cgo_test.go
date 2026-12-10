@@ -1278,6 +1278,7 @@ func tiAssertFirstInstallCommitted(t *testing.T, s *Store, o *OperationReservati
 	t.Helper()
 	marker := errors.New("next IMAGE planner after clean install")
 	next := tiCall(s, o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) { return TreeImagePublicationV1{}, marker })
+	next.baseLive = out.baseLive
 	if tiReturned(t, next) != marker {
 		t.Fatal("first install consumed Store")
 	}
