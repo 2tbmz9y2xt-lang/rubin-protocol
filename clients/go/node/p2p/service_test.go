@@ -2000,14 +2000,19 @@ func TestTxRequestWireQualification(t *testing.T) {
 		t.Fatalf("tx_relay byte 2 session: %+v", got)
 	}
 
-	installed := false
+	installed, reassigned := false, false
 	ast.Inspect(p2pFunction(t, "service_peer_lifecycle.go", "handleConn").Body, func(n ast.Node) bool {
 		if kv, ok := n.(*ast.KeyValueExpr); ok && types.ExprString(kv.Key) == "txRelay" && types.ExprString(kv.Value) == "newTxRelaySession(localVersion, state)" {
 			installed = true
 		}
+		if as, ok := n.(*ast.AssignStmt); ok {
+			for _, lhs := range as.Lhs {
+				reassigned = reassigned || strings.Contains(types.ExprString(lhs), "txRelay")
+			}
+		}
 		return true
 	})
-	if !installed {
+	if !installed || reassigned {
 		t.Fatal("handleConn's peer literal does not derive txRelay from the sent local version and the handshake state")
 	}
 }

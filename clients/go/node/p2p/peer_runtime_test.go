@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -2196,16 +2197,8 @@ func newTrwProbe(t *testing.T, localRelay, remoteRelay bool) *trwProbe {
 
 func (pr *trwProbe) run(frames ...[]transportReadStep) error {
 	pr.conn.reset()
-	pr.conn.steps = slicesConcat(frames)
+	pr.conn.steps = slices.Concat(frames...)
 	return pr.p.run(context.Background())
-}
-
-func slicesConcat(frames [][]transportReadStep) []transportReadStep {
-	var out []transportReadStep
-	for _, f := range frames {
-		out = append(out, f...)
-	}
-	return out
 }
 
 func trwFrame(command string, payload []byte) []transportReadStep {
@@ -2258,7 +2251,7 @@ const (
 func TestTxRequestWireDispatch(t *testing.T) {
 	t.Run("invtx records reach the callback whole and in source order", func(t *testing.T) {
 		pr := newTrwProbe(t, true, true)
-		frames := [][]transportReadStep{trwFrame("invtx", nil), trwFrame("invtx", trwInv(3, 0))}
+		frames := [][]transportReadStep{trwFrame("invtx", nil), trwFrame("invtx", trwCat(trwInv(3, 0), trwInvRecord(2, 1)))}
 		want := []txRelayDisposition{trwAccepted, trwAccepted}
 		for _, payload := range trwBadInvPayloads() {
 			if len(payload) <= trwInvCapBytes {
@@ -2269,8 +2262,9 @@ func TestTxRequestWireDispatch(t *testing.T) {
 		frames = append(frames, trwFrame("gettx", trwGetTx1(1, 1)))
 		must(t, pr.run(frames...), "run")
 		pr.requireOutcomes(t, "invtx", append(want, trwAccepted)...)
-		requireEqual(t, len(pr.records), 3, "records from the valid frame only")
-		for i, r := range pr.records {
+		requireEqual(t, len(pr.records), 4, "records from the valid frame only")
+		requireEqual(t, pr.records[3], pr.records[2], "repeated record dispatched again")
+		for i, r := range pr.records[:3] {
 			requireEqual(t, r, invTxRecord{txid: trwDigest(byte(i)), wtxid: trwDigest(byte(i) ^ 0x80), rawLen: uint32(1 + i%2*(trwR-1))}, "record")
 		}
 		requireEqual(t, len(pr.requests), 1, "gettx after malformed invtx frames")
@@ -2426,7 +2420,7 @@ func TestTxRequestWireDrain(t *testing.T) {
 	t.Run("drain returns the supplied late blocktxn state", func(t *testing.T) {
 		pr := newTrwProbe(t, true, true)
 		late := &compactOutstandingRequest{}
-		pr.conn.steps = slicesConcat([][]transportReadStep{trwFrame("txreply", trwReply(1, 0, nil))})
+		pr.conn.steps = trwFrame("txreply", trwReply(1, 0, nil))
 		frame, gotLate, err := pr.p.readPostHandshakeFrame(context.Background(), late)
 		must(t, err, "read")
 		require(t, gotLate == late && frame.Payload == nil && frame.txRelay == trwConsumed, "late=%p frame=%+v", gotLate, frame)
@@ -2461,6 +2455,7 @@ func TestTxRequestWireDrain(t *testing.T) {
 		require(t, gotLate != nil && gotLate.BlockHash == [32]byte{0x78}, "late=%+v", gotLate)
 		must(t, pr.p.handleMessage(frame), "dispatch")
 		requireEqual(t, pr.p.txRelay.lastGetTxID, uint64(6), "scalar with nil hooks")
+		must(t, pr.p.handleMessage(message{Command: "invtx", Payload: trwInv(2, 0), txRelay: txRelayDecode}), "invtx with nil hooks")
 	})
 
 	t.Run("drain keeps the original frame deadline", func(t *testing.T) {
@@ -2475,16 +2470,55 @@ func TestTxRequestWireDrain(t *testing.T) {
 		}
 	})
 
+	t.Run("large drain moves only the stall deadline", func(t *testing.T) {
+		pr := newTrwProbe(t, false, true)
+		payload := bytes.Repeat([]byte{7}, trwTxReplyCap)
+		pr.conn.steps = []transportReadStep{{data: transportBuildHeader("devnet", "txreply", uint32(len(payload)), payload, false)}, {data: payload}}
+		start := time.Now()
+		_, _, err := pr.p.readPostHandshakeFrame(context.Background(), nil)
+		must(t, err, "read")
+		d := pr.conn.deadlines
+		require(t, len(d) > 2 && d[len(d)-1].After(d[0]), "deadlines did not advance: first=%v last=%v", d[0], d[len(d)-1])
+		for i := 1; i < len(d); i++ {
+			require(t, !d[i].Before(d[i-1]) && !d[i].After(start.Add(29_200*time.Millisecond)), "deadline %d=%v", i, d[i])
+		}
+	})
+
+	t.Run("prefix and fallback transport errors", func(t *testing.T) {
+		pr := newTrwProbe(t, true, true)
+		pr.conn.steps = []transportReadStep{{data: transportBuildHeader("devnet", "txreply", 9, trwReply(1, 0, nil), false)}, {data: trwReply(1, 0, nil), err: io.EOF}}
+		frame, _, err := pr.p.readPostHandshakeFrame(context.Background(), nil)
+		require(t, err == nil && frame.txRelay == trwConsumed, "complete 9-byte reply with EOF: frame=%+v err=%v", frame, err)
+		for _, command := range []string{"txreply", "gettx", "tx"} {
+			pr := newTrwProbe(t, true, true)
+			ck := &clock{now: time.Now()}
+			pr.p.service.cfg.Now = ck.Now
+			pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x79}))
+			ck.advance(16 * time.Second)
+			pr.conn.writeHook = func([]byte) (int, error) { return 0, os.ErrDeadlineExceeded }
+			payload := trwGetTx1(1, 1)
+			pr.conn.steps = []transportReadStep{{data: transportBuildHeader("devnet", command, uint32(len(payload)), payload, false)}, {data: payload[:5]}, {err: os.ErrDeadlineExceeded}}
+			_, _, err := pr.p.readPostHandshakeFrame(context.Background(), nil)
+			var partial partialFrameTimeoutError
+			require(t, errors.As(err, &partial) && partial.part == "fallback write", "%s: err=%v", command, err)
+		}
+	})
+
 	t.Run("drain allocation is independent of the payload length", func(t *testing.T) {
-		for _, enabled := range []bool{false, true} {
+		for _, tc := range []struct {
+			enabled bool
+			status  byte
+			want    txRelayDisposition
+		}{{false, 1, trwConsumed}, {true, 1, trwConsumed}, {true, 3, trwMalformed}} {
+			enabled := tc.enabled
 			bench := func(size int) testing.BenchmarkResult {
-				payload := trwReply(1, 1, bytes.Repeat([]byte{0x44}, size-9))
+				payload := trwReply(1, tc.status, bytes.Repeat([]byte{0x44}, size-9))
 				pr := newTrwProbe(t, enabled, true)
 				pr.conn.steps = []transportReadStep{{data: transportBuildHeader("devnet", "txreply", uint32(size), payload, false)}, {data: payload}}
 				return runTransportBench(t, fmt.Sprint("drain ", enabled, size), func() string {
 					pr.conn.reset()
 					frame, _, err := pr.p.readPostHandshakeFrame(context.Background(), nil)
-					if err != nil || frame.Payload != nil || frame.txRelay != trwConsumed {
+					if err != nil || frame.Payload != nil || frame.txRelay != tc.want {
 						return fmt.Sprintf("frame=%+v err=%v", frame, err)
 					}
 					return ""
@@ -2530,18 +2564,22 @@ func TestTxRequestWireCaps(t *testing.T) {
 				pr.requireOutcomes(t, command)
 			}
 		}
-		for _, command := range []string{"gettx", "tx"} {
-			pr := newTrwProbe(t, false, true)
-			header := transportBuildHeader("devnet", command, caps[command]+1, nil, false)
-			res := runTransportBench(t, "reject "+command, func() string {
-				pr.conn.reset()
-				pr.conn.steps = []transportReadStep{{data: header}}
-				if _, _, err := pr.p.readPostHandshakeFrame(context.Background(), nil); !errors.As(err, new(commandPayloadCapError)) {
-					return fmt.Sprint(err)
+		for _, command := range []string{"invtx", "gettx", "txreply", "tx", "getdachunk"} {
+			for _, enabled := range []bool{false, true} {
+				pr := newTrwProbe(t, enabled, true)
+				header := transportBuildHeader("devnet", command, caps[command]+1, nil, false)
+				var before, after runtime.MemStats
+				runtime.ReadMemStats(&before)
+				for range 20 {
+					pr.conn.reset()
+					pr.conn.steps = []transportReadStep{{data: header}}
+					_, _, err := pr.p.readPostHandshakeFrame(context.Background(), nil)
+					require(t, errors.As(err, new(commandPayloadCapError)), "%s: err=%v", command, err)
 				}
-				return ""
-			})
-			require(t, res.AllocedBytesPerOp() <= 4096, "%s rejection alloc=%d B/op", command, res.AllocedBytesPerOp())
+				runtime.ReadMemStats(&after)
+				perOp := (after.TotalAlloc - before.TotalAlloc) / 20
+				require(t, perOp <= 16384, "%s enabled=%v rejection alloc=%d B/op", command, enabled, perOp)
+			}
 		}
 		pr := newTrwProbe(t, true, true)
 		pr.p.service.cfg.PeerRuntimeConfig.MaxMessageSize = 1000
