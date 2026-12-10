@@ -38,6 +38,9 @@ var (
 	errLateBlockTxnIgnored      = errors.New("ignored late blocktxn response")
 	errStaleLateBlockTxnIgnored = errors.New("ignored stale blocktxn response")
 	errInboundBlockDrained      = errors.New("inbound block frame drained for capacity")
+	// errFallbackAfterFailedWrite ends the worker instead of a local close: a required write on
+	// this stream already failed, so no further frame may be written to it.
+	errFallbackAfterFailedWrite = errors.New("compact fallback refused after a failed write on this stream")
 )
 
 type postHandshakeFrameTiming struct {
@@ -608,7 +611,7 @@ func (p *peer) commitCompactFallbackWrite(ctx context.Context, deadline time.Tim
 		return compactOutstandingRequest{}, false, nil
 	}
 	if p.writeTerminal.Load() {
-		return compactOutstandingRequest{}, false, net.ErrClosed
+		return compactOutstandingRequest{}, false, errFallbackAfterFailedWrite
 	}
 	p.releaseCompactOutstandingLease()
 	body := append([]byte{MSG_BLOCK}, req.BlockHash[:]...)
