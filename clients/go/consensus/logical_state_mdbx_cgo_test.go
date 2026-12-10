@@ -1100,26 +1100,45 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	}
 }
 
+func imageEntryIntraIdent(inProducer bool, id *ast.Ident, skip map[*ast.Ident]bool, info *types.Info, obj types.Object) (int, bool) {
+	if obj != nil && info.Defs[id] == obj {
+		return 1, !inProducer
+	}
+	return 0, (obj != nil && info.Uses[id] == obj) || (!skip[id] && imageEntryUnresolvedIdent(id, info))
+}
+
+func imageEntryIntraCensusScan(fset *token.FileSet, files []*ast.File, info *types.Info, obj types.Object) (token.Pos, int, bool) {
+	found, defs := token.NoPos, 0
+	for _, file := range files {
+		skip, inProducer := map[*ast.Ident]bool{}, filepath.Base(fset.Position(file.Pos()).Filename) == "image_entry_mdbx_cgo.go"
+		ast.Inspect(file, func(node ast.Node) bool {
+			if found.IsValid() {
+				return false
+			}
+			imageEntryMarkNonDotRef(node, skip)
+			if id, ok := node.(*ast.Ident); ok {
+				d, bad := imageEntryIntraIdent(inProducer, id, skip, info, obj)
+				defs += d
+				if bad {
+					found = id.Pos()
+					return false
+				}
+			}
+			return true
+		})
+		if found.IsValid() {
+			return found, defs, true
+		}
+	}
+	return token.NoPos, defs, false
+}
+
 func imageEntryDormantCensus(t *testing.T, fset *token.FileSet, files []*ast.File, info *types.Info, pkg *types.Package) types.Object {
 	t.Helper()
 	obj := pkg.Scope().Lookup("EnterImageMDBX")
 	logicalMDBXAssert(t, obj != nil && filepath.Base(fset.Position(obj.Pos()).Filename) == "image_entry_mdbx_cgo.go", "image entry declaration missing from image_entry_mdbx_cgo.go")
-	for ident, object := range info.Uses {
-		logicalMDBXAssert(t, object != obj && ident.Name != "EnterImageMDBX", "image entry non-test use %s at %s", ident.Name, fset.Position(ident.Pos()))
-	}
-	defs := 0
-	for _, file := range files {
-		ast.Inspect(file, func(node ast.Node) bool {
-			id, ok := node.(*ast.Ident)
-			if !ok || id.Name != "EnterImageMDBX" {
-				return true
-			}
-			isDecl := info.Defs[id] == obj && filepath.Base(fset.Position(id.Pos()).Filename) == "image_entry_mdbx_cgo.go"
-			logicalMDBXAssert(t, isDecl, "image entry non-test identifier at %s", fset.Position(id.Pos()))
-			defs++
-			return true
-		})
-	}
+	pos, defs, hit := imageEntryIntraCensusScan(fset, files, info, obj)
+	logicalMDBXAssert(t, !hit, "image entry non-test reference at %s", fset.Position(pos))
 	logicalMDBXAssert(t, defs == 1, "image entry declaration count %d, want 1", defs)
 	return obj
 }
@@ -1280,6 +1299,35 @@ func TestImageEntryExternalCensusFiltersUnrelatedNames(t *testing.T) {
 		}
 		_, hit := imageEntryExternalFileRef(file, uses, sentinelObj)
 		logicalMDBXAssert(t, hit == tc.wantHit, "%s hit=%v want=%v", tc.name, hit, tc.wantHit)
+	}
+}
+
+func TestImageEntryIntraCensusFiltersUnrelatedNames(t *testing.T) {
+	const decl = "package consensus\nfunc EnterImageMDBX() {}\n"
+	const local = "package consensus\ntype localNames struct{ EnterImageMDBX string }\nvar _ = localNames{EnterImageMDBX: \"ok\"}.EnterImageMDBX\n"
+	for _, tc := range []struct {
+		name, src      string
+		check, wantHit bool
+	}{
+		{"unrelated_resolved", local, true, false},
+		{"unrelated_unresolved", local, false, false},
+		{"direct_call_resolved", "package consensus\nfunc f() { EnterImageMDBX() }\n", true, true},
+		{"func_value_resolved", "package consensus\nvar _ = EnterImageMDBX\n", true, true},
+		{"direct_call_unresolved", "package consensus\nfunc f() { EnterImageMDBX() }\n", false, true},
+		{"func_value_unresolved", "package consensus\nvar _ = EnterImageMDBX\n", false, true},
+	} {
+		fset := token.NewFileSet()
+		fDecl, err1 := parser.ParseFile(fset, "image_entry_mdbx_cgo.go", decl, 0)
+		fUse, err2 := parser.ParseFile(fset, tc.name+".go", tc.src, 0)
+		logicalMDBXAssert(t, err1 == nil && err2 == nil, "%s parse: %v %v", tc.name, err1, err2)
+		info := &types.Info{Uses: map[*ast.Ident]types.Object{}, Defs: map[*ast.Ident]types.Object{}}
+		obj := types.Object(types.NewFunc(token.NoPos, nil, "EnterImageMDBX", nil))
+		if tc.check {
+			pkg, _ := (&types.Config{FakeImportC: true, DisableUnusedImportCheck: true, Error: func(error) {}}).Check("consensus", fset, []*ast.File{fDecl, fUse}, info)
+			obj = pkg.Scope().Lookup("EnterImageMDBX")
+		}
+		_, defs, hit := imageEntryIntraCensusScan(fset, []*ast.File{fDecl, fUse}, info, obj)
+		logicalMDBXAssert(t, hit == tc.wantHit && (!tc.check || defs == 1), "%s hit=%v want=%v defs=%d", tc.name, hit, tc.wantHit, defs)
 	}
 }
 

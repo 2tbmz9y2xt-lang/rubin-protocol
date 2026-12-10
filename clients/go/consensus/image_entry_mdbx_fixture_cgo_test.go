@@ -54,12 +54,11 @@ func (w *imageEntryWorld) assertClosedCorruptReopen(t *testing.T, label string) 
 	replayEngineClass(t, err, mdbx.EngineIntegrity, label+" reopen after close")
 }
 
-func assertImageEntryTerminalClosedRefusal(t *testing.T, w *imageEntryWorld, cfg *ImageEntryConfigV1, wantTruth mdbx.CommitTruth, wantErr error) {
+func assertImageEntryTerminalClosedRefusal(t *testing.T, w *imageEntryWorld, cfg *ImageEntryConfigV1, wantTruth mdbx.CommitTruth, wantRes string, wantErr error) {
 	t.Helper()
 	view := &imageEntryView{version: 1}
 	again := w.run(t, context.Background(), view, cfg, 0)
 	prot, rel := view.counts()
-	wantRes := ProjectReplayWholeTargetConversionMDBX(wantTruth, mdbx.UpdateStagePrewrite, wantErr).Result
 	logicalMDBXAssert(t, again.Decision == ImageEntryDecisionNoneV1 && again.Result == wantRes && again.CanonicalTruth == "OLD" && again.Truth == wantTruth && again.Stage == mdbx.UpdateStagePrewrite && again.Checkpoint == nil && again.Session == nil && replaySameErr(again.Err, wantErr) && prot == 0 && rel == 0 && !view.held.Load(), "terminal-closed prewrite refusal: %+v wantRes=%q prot=%d rel=%d", again, wantRes, prot, rel)
 }
 
@@ -123,7 +122,7 @@ func TestImageEntryFixtureCrossingAndTerminalRefusal(t *testing.T) {
 					logicalMDBXAssert(t, out.Checkpoint == nil, "unexpected non-nil checkpoint on %s: %+v", tc.name, out.Checkpoint)
 				}
 				replayCrossedErr(t, out.Err, tc.truth, tc.scenario == mdbx.SelectedDamageCommitUnreadable)
-				assertImageEntryTerminalClosedRefusal(t, w, cfg, tc.truth, out.Err)
+				assertImageEntryTerminalClosedRefusal(t, w, cfg, tc.truth, selectedSideCapacity, out.Err)
 				if tc.scenario == mdbx.SelectedDamageCommitThird {
 					w.assertClosedCorruptReopen(t, tc.name)
 				} else {
@@ -153,7 +152,7 @@ func TestImageEntryFixturePrewritePrecommitAndDriftFaults(t *testing.T) {
 			prot, rel := view.counts()
 			logicalMDBXAssert(t, ev.Faults == 1 && ev.BeginWrite == 0 && prot == 0 && rel == 0 && !view.held.Load() && out.Decision == ImageEntryDecisionNoneV1 && out.Result == "LOCAL_RESOURCE_UNAVAILABLE(storage_io)" && out.CanonicalTruth == "OLD" && out.Truth == mdbx.CommitTruthOld && out.Stage == mdbx.UpdateStagePrewrite && out.Checkpoint == nil && out.Session == nil, "begin eio: %+v (%d/%d)", out, prot, rel)
 			replayEngineClass(t, out.Err, mdbx.EngineIO, "begin eio")
-			assertImageEntryTerminalClosedRefusal(t, w, cfg, mdbx.CommitTruthOld, out.Err)
+			assertImageEntryTerminalClosedRefusal(t, w, cfg, mdbx.CommitTruthOld, "LOCAL_RESOURCE_UNAVAILABLE(storage_io)", out.Err)
 			w.reopenClosed(t)
 			logicalMDBXAssert(t, reflect.DeepEqual(pre, w.snapshot(t)), "begin eio changed image")
 		})
@@ -165,7 +164,7 @@ func TestImageEntryFixturePrewritePrecommitAndDriftFaults(t *testing.T) {
 			prot, rel := view.counts()
 			logicalMDBXAssert(t, ev.Faults == 1 && ev.BeginWrite == 1 && ev.Commits == 0 && prot == 1 && rel == 1 && !view.held.Load() && out.Decision == ImageEntryDecisionNoneV1 && out.Result == "LOCAL_RESOURCE_UNAVAILABLE(storage_transaction)" && out.CanonicalTruth == "OLD" && out.Truth == mdbx.CommitTruthOld && out.Stage == mdbx.UpdateStagePrewrite && out.Checkpoint == nil && out.Session == nil, "write begin: %+v (%d/%d)", out, prot, rel)
 			replayEngineClass(t, out.Err, mdbx.EngineTransaction, "write begin")
-			assertImageEntryTerminalClosedRefusal(t, w, cfg, mdbx.CommitTruthOld, out.Err)
+			assertImageEntryTerminalClosedRefusal(t, w, cfg, mdbx.CommitTruthOld, "LOCAL_RESOURCE_UNAVAILABLE(storage_transaction)", out.Err)
 			w.reopenClosed(t)
 			logicalMDBXAssert(t, reflect.DeepEqual(pre, w.snapshot(t)), "write begin changed image")
 		})
@@ -181,7 +180,7 @@ func TestImageEntryFixturePrewritePrecommitAndDriftFaults(t *testing.T) {
 				prot, rel := view.counts()
 				logicalMDBXAssert(t, ev.Faults == 1 && ev.Commits == 0 && prot == 1 && rel == 1 && !view.held.Load() && out.Decision == ImageEntryDecisionNoneV1 && out.Result == selectedSidePrecommit && out.CanonicalTruth == "OLD" && out.Truth == mdbx.CommitTruthOld && out.Stage == mdbx.UpdateStageWriteStartedDefinitelyPrecommit && out.Checkpoint == nil && out.Session == nil, "%s: %+v (%d/%d)", pt.name, out, prot, rel)
 				replayEngineClass(t, out.Err, mdbx.EngineIO, pt.name)
-				assertImageEntryTerminalClosedRefusal(t, w, cfg, mdbx.CommitTruthOld, out.Err)
+				assertImageEntryTerminalClosedRefusal(t, w, cfg, mdbx.CommitTruthOld, "LOCAL_RESOURCE_UNAVAILABLE(storage_io)", out.Err)
 				w.reopenClosed(t)
 				logicalMDBXAssert(t, reflect.DeepEqual(pre, w.snapshot(t)), "%s changed image", pt.name)
 			})
@@ -196,7 +195,7 @@ func TestImageEntryFixturePrewritePrecommitAndDriftFaults(t *testing.T) {
 			prot, rel := view.counts()
 			var ee *mdbx.EngineError
 			logicalMDBXAssert(t, err == nil && drift == 1 && prot == 1 && rel == 1 && !view.held.Load() && out.Decision == ImageEntryDecisionNoneV1 && out.Result == replayEntryStale && out.CanonicalTruth == "OLD" && out.Truth == mdbx.CommitTruthOld && out.Stage == mdbx.UpdateStagePrewrite && out.Session == nil && out.Checkpoint == nil && errors.As(out.Err, &ee) && ee.Class == mdbx.EngineStateMismatch && ee.Diagnostic == replayTreeSnapshotMismatch, "drift: %v %+v", err, out)
-			assertImageEntryTerminalClosedRefusal(t, w, cfg, mdbx.CommitTruthOld, out.Err)
+			assertImageEntryTerminalClosedRefusal(t, w, cfg, mdbx.CommitTruthOld, replayEntryStale, out.Err)
 			w.assertClosedCorruptReopen(t, modeName+"/snapshot_drift_stale")
 		})
 	}
@@ -291,7 +290,7 @@ func TestImageEntryFixtureCorruptAuthorityAndReadPrecedence(t *testing.T) {
 			prot, rel := view.counts()
 			logicalMDBXAssert(t, out.Decision == ImageEntryDecisionNoneV1 && out.Result == selectedSideIntegrity && out.CanonicalTruth == "OLD" && out.Truth == mdbx.CommitTruthOld && out.Stage == mdbx.UpdateStagePrewrite && out.Checkpoint == nil && out.Session == nil && prot == 0 && rel == 0 && !view.held.Load(), "corrupt 0x02 %s: %+v (%d/%d)", tc.name, out, prot, rel)
 			replayEngineClass(t, out.Err, mdbx.EngineIntegrity, tc.name)
-			assertImageEntryTerminalClosedRefusal(t, w, cfg, mdbx.CommitTruthOld, out.Err)
+			assertImageEntryTerminalClosedRefusal(t, w, cfg, mdbx.CommitTruthOld, selectedSideIntegrity, out.Err)
 			w.assertClosedCorruptReopen(t, tc.name)
 		})
 	}
@@ -315,7 +314,7 @@ func TestImageEntryFixtureCorruptAuthorityAndReadPrecedence(t *testing.T) {
 			prot, rel := view.counts()
 			logicalMDBXAssert(t, ev.Faults == 1 && prot == 0 && rel == 0 && !view.held.Load() && out.Decision == ImageEntryDecisionNoneV1 && out.Result == "LOCAL_RESOURCE_UNAVAILABLE(storage_io)" && out.CanonicalTruth == "OLD" && out.Truth == mdbx.CommitTruthOld && out.Stage == mdbx.UpdateStagePrewrite && out.Checkpoint == nil && out.Session == nil, "%s: %+v (%d/%d)", tc.name, out, prot, rel)
 			replayEngineClass(t, out.Err, mdbx.EngineIO, tc.name)
-			assertImageEntryTerminalClosedRefusal(t, w, cfg, mdbx.CommitTruthOld, out.Err)
+			assertImageEntryTerminalClosedRefusal(t, w, cfg, mdbx.CommitTruthOld, "LOCAL_RESOURCE_UNAVAILABLE(storage_io)", out.Err)
 			w.reopenClosed(t)
 			logicalMDBXAssert(t, reflect.DeepEqual(pre, w.snapshot(t)), "%s mutated preimage after reopen", tc.name)
 			reopenedOut := w.run(t, context.Background(), &imageEntryView{version: 1}, cfg, 0)
@@ -380,7 +379,7 @@ func TestImageEntryFixtureCorruptAuthorityAndReadPrecedence(t *testing.T) {
 		eProt, eRel := emptyView.counts()
 		logicalMDBXAssert(t, emptyOut.Decision == ImageEntryDecisionNoneV1 && emptyOut.Result == selectedSideIntegrity && emptyOut.CanonicalTruth == "OLD" && emptyOut.Truth == mdbx.CommitTruthOld && emptyOut.Stage == mdbx.UpdateStagePrewrite && emptyOut.Checkpoint == nil && emptyOut.Session == nil && eProt == 0 && eRel == 0 && !emptyView.held.Load(), "zero 0x03 empty: %+v (%d/%d)", emptyOut, eProt, eRel)
 		replayEngineClass(t, emptyOut.Err, mdbx.EngineIntegrity, "zero 0x03 empty")
-		assertImageEntryTerminalClosedRefusal(t, wEmpty, cfgEmpty, mdbx.CommitTruthOld, emptyOut.Err)
+		assertImageEntryTerminalClosedRefusal(t, wEmpty, cfgEmpty, mdbx.CommitTruthOld, selectedSideIntegrity, emptyOut.Err)
 		wEmpty.assertClosedCorruptReopen(t, "zero 0x03 empty")
 	})
 }
@@ -402,7 +401,7 @@ func TestImageEntryFixtureProtectWindowUnwindAndZeroWriteRestart(t *testing.T) {
 				if site == 3 {
 					sawWrite.Store(true)
 					_, rel := view.counts()
-					if !view.held.Load() || rel != 0 || mdbx.FixtureReservationLive(w.owner) < imageEntryCallerHoldBytes {
+					if live := mdbx.FixtureReservationLive(w.owner); !view.held.Load() || rel != 0 || live < 2*mdbx.MaxMetadataBytes || live > 6*mdbx.MaxMetadataBytes {
 						writeOK.Store(false)
 					}
 				}
@@ -499,7 +498,8 @@ func TestImageEntryFixtureProtectWindowUnwindAndZeroWriteRestart(t *testing.T) {
 					errCalls++
 					if cctx.Err() != nil {
 						sawSentinelErr = true
-						sentinelErrOK = !viewCan.held.Load() && mdbx.FixtureReservationLive(wCan.owner) >= imageEntryCallerHoldBytes
+						live := mdbx.FixtureReservationLive(wCan.owner)
+						sentinelErrOK = !viewCan.held.Load() && live >= 2*mdbx.MaxMetadataBytes && live <= 6*mdbx.MaxMetadataBytes
 					}
 				},
 			}
