@@ -20,6 +20,7 @@ extern void rubin_tip_disarm(rubin_tip_counts *);
 extern void rubin_tip_wait(void);
 extern void rubin_tip_release(void);
 extern int rubin_tip_drift_arm(const void *, size_t, const void *, size_t, int);
+extern int rubin_image_meta_drift_arm(MDBX_dbi, const void *, size_t, const void *, size_t, int);
 extern int rubin_tip_close_fault(int);
 static int rubin_fixture_large_bulk(MDBX_txn *txn, MDBX_dbi dbi, unsigned kind, unsigned count, size_t width, const unsigned char *hashes) {
 	unsigned char key_bytes[2022] = {0};
@@ -516,6 +517,42 @@ func fixtureTipDrift(key, value []byte, present bool) error {
 	runtime.KeepAlive(key)
 	runtime.KeepAlive(value)
 	return fixtureResult(operationInit, rc)
+}
+
+// fixtureImageMetaFaultV1 reuses the serialized physical drift at the existing
+// section or crossing site. Only format-3 identity, counter and binding rows
+// can be armed. A nil replacement selects deletion, not an empty value.
+func fixtureImageMetaFaultV1(s *Store, mode uint32, key, value []byte, run func()) (ev fixtureLargeEvidence, err error) {
+	if s == nil || s.format.Load() != 3 || run == nil || (mode != 14 && mode != 13 && mode != 7 && mode != 3) || !imageMetaArmShapeV1(key, value) {
+		return ev, errors.New("invalid IMAGE meta drift")
+	}
+	_, tipErr := fixtureTipCursor(s, 1, 999, 0, 0, func() {
+		var present C.int
+		if value != nil {
+			present = 1
+		}
+		rc := C.rubin_image_meta_drift_arm(s.dbis[0], unsafe.Pointer(unsafe.SliceData(key)), C.size_t(len(key)), unsafe.Pointer(unsafe.SliceData(value)), C.size_t(len(value)), present)
+		if err = fixtureResult(operationInit, int(rc)); err == nil {
+			ev, err = fixtureLargeFault(s, mode, 0, key, run)
+		}
+	})
+	return ev, errors.Join(tipErr, err)
+}
+
+func imageMetaArmShapeV1(key, value []byte) bool {
+	if len(key) == 1 && key[0] == 3 {
+		return value == nil || len(value) == 32
+	}
+	if len(key) != 9 || binary.BigEndian.Uint64(key[1:]) == 0 {
+		return false
+	}
+	switch key[0] {
+	case 0x10:
+		return value == nil || len(value) == 16
+	case 0x11:
+		return value == nil || len(value) >= 133 && len(value) <= 328
+	}
+	return false
 }
 
 func fixtureTipCloseFault() error {

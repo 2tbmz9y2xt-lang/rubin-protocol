@@ -1276,6 +1276,11 @@ func retryFirstInstall(t *testing.T, s *Store, path string) {
 
 func tiAssertFirstInstallCommitted(t *testing.T, s *Store, o *OperationReservationOwner, path string, out tiOutcome, replays int, auth []byte, dbID, chainID, genesisHash [32]byte, orig00, orig01, orig03 []byte, closeAndReopen bool) {
 	t.Helper()
+	marker := errors.New("next IMAGE planner after clean install")
+	next := tiCall(s, o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) { return TreeImagePublicationV1{}, marker })
+	if tiReturned(t, next) != marker {
+		t.Fatal("first install consumed Store")
+	}
 	out.wantCharged = true
 	if !out.returned || out.recovered != nil || replays != 4 {
 		t.Fatalf("returned=%v recovered=%v replays=%d, want 4", out.returned, out.recovered, replays)

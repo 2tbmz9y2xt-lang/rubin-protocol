@@ -5,6 +5,7 @@ package mdbx
 import (
 	"bytes"
 	"crypto/sha3"
+	"encoding/binary"
 	"errors"
 )
 
@@ -48,20 +49,20 @@ func (e *treePublicEntryV1) dispatchPresentImageV1(oldRaw []byte, inspectedHash 
 func (e *treePublicEntryV1) finishPresentImageV1(oldRaw []byte, inspectedHash [32]byte, mode uint8, targetCur, targetLag uint64, publication *TreeImagePublicationV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
 	authorityBytes := bytes.Clone(publication.Authority)
 	publication.Authority = nil
-	_, _, _, ok, recheckErr := treeImageAdmitPresentRawPairV1(publication.Tag, oldRaw, authorityBytes)
+	_, roles, ok, recheckErr := treeImageInspectPresentPairV1(publication.Tag, oldRaw, authorityBytes)
 	if sha3.Sum256(authorityBytes) != inspectedHash || recheckErr != nil || !ok {
 		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, e.store.abortReadLocked(e.old, updateInvalidBatch(), false)
 	}
 	oldLen := uint64(len(oldRaw))
 	_ = e.hold.shrink(oldLen)
-	w, maxKey, unwind, err := e.runRetryChunkPreflightV1(mode, targetCur, targetLag, oldLen, publication, authorityBytes)
+	w, maxKey, unwind, err := e.runRetryChunkPreflightV1(mode, targetCur, targetLag, oldLen, publication, authorityBytes, roles)
 	if err != nil || unwind.kind != 0 {
 		return CommitTruthOld, UpdateStagePrewrite, -1, unwind, err
 	}
-	return e.commitRetryChunkV1(mode, targetCur, targetLag, publication, authorityBytes, w, maxKey)
+	return e.commitRetryChunkV1(mode, targetCur, targetLag, publication, authorityBytes, w, maxKey, roles)
 }
 
-func (e *treePublicEntryV1) runRetryChunkPreflightV1(mode uint8, targetCur, targetLag, oldMetaLen uint64, publication *TreeImagePublicationV1, authorityBytes []byte) (uint64, uint64, treeUnwindV1, error) {
+func (e *treePublicEntryV1) runRetryChunkPreflightV1(mode uint8, targetCur, targetLag, oldMetaLen uint64, publication *TreeImagePublicationV1, authorityBytes []byte, roles treeRetryRolesV1) (uint64, uint64, treeUnwindV1, error) {
 	s := e.store
 	reader, budget := s.newUpdateReaderV1(e.old), &treePairReadBudgetV1{ledger: treeAccountLedgerV1{e.hold}}
 	stream := &treeImageRetryChunkStreamLaw{mode: mode, targetCur: targetCur, targetLag: targetLag, limit: publication.RecordLimit}
@@ -73,6 +74,11 @@ func (e *treePublicEntryV1) runRetryChunkPreflightV1(mode uint8, targetCur, targ
 	}
 	if err := requireScaledReadV1(budget, oldMetaLen, max(uint64(len(authorityBytes)), imageRangeWindowBytesV1)); err != nil {
 		return 0, 0, treeUnwindV1{}, s.abortReadLocked(e.old, err, false)
+	}
+	if mode == treeImageModeRetry {
+		if infra, err := e.admitRetryRowsV1(budget, roles); err != nil {
+			return 0, 0, treeUnwindV1{}, s.abortReadLocked(e.old, err, infra)
+		}
 	}
 	return budget.extra, reader.maxKey, treeUnwindV1{}, nil
 }
@@ -113,6 +119,7 @@ func checkImagePresenceV1(beforePresent, oldPresent bool) error {
 }
 
 type treeRetryChunkStateV1 struct {
+	roles                               treeRetryRolesV1
 	store                               *Store
 	mode                                uint8
 	targetCur, targetLag, limit, maxKey uint64
@@ -126,9 +133,9 @@ type treeRetryChunkStateV1 struct {
 	done, committed                     bool
 }
 
-func (e *treePublicEntryV1) commitRetryChunkV1(mode uint8, targetCur, targetLag uint64, publication *TreeImagePublicationV1, authorityBytes []byte, w, maxKey uint64) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
+func (e *treePublicEntryV1) commitRetryChunkV1(mode uint8, targetCur, targetLag uint64, publication *TreeImagePublicationV1, authorityBytes []byte, w, maxKey uint64, roles treeRetryRolesV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
 	s, newReader := e.store, func() *Reader { return e.store.newUpdateReaderV1(e.old) }
-	st := &treeRetryChunkStateV1{store: s, mode: mode, targetCur: targetCur, targetLag: targetLag, publication: publication, authorityBytes: authorityBytes, limit: w, maxKey: maxKey}
+	st := &treeRetryChunkStateV1{roles: roles, store: s, mode: mode, targetCur: targetCur, targetLag: targetLag, publication: publication, authorityBytes: authorityBytes, limit: w, maxKey: maxKey}
 	_, unwind := runTreeLockedV1(func(out *transactionOutcome) treeUnwindV1 {
 		defer st.cleanupV1(out)
 		st.runV1(e, newReader)
@@ -233,7 +240,11 @@ func (st *treeRetryChunkStateV1) verifyTargetEmptyV1(final bool, diag string) er
 		oldEmpty, oldErr := targetRangesEmptyV1(st.mode, st.targetCur, st.targetLag, st.section.oldRangeEmptyV1)
 		empty, err = empty && oldEmpty, oldErr
 	}
-	return imageMergeErrV1(empty, err, diag)
+	if err := imageMergeErrV1(empty, err, diag); err != nil || st.mode != treeImageModeRetry {
+		return err
+	}
+	ok, err := st.roles.unchangedV1(st.section.newImageReadOpsV1(st.section.write).oldEqual)
+	return imageMergeErrV1(ok, err, diag)
 }
 
 func (st *treeRetryChunkStateV1) verifyRecordSectionV1(rec TreeImageRecordV1, final bool, diag string) (bool, error) {
@@ -319,6 +330,13 @@ func (st *treeRetryChunkStateV1) evalTailP5V1(ops treeImageReadOpsV1, merge *tre
 	if err != nil {
 		return false, false, err
 	}
+	if st.mode == treeImageModeRetry {
+		same, err := st.roles.unchangedV1(ops.oldEqual)
+		if err != nil {
+			return false, false, err
+		}
+		emptyOK = emptyOK && same
+	}
 	return all(oldOK, emptyOK), all(newOK, emptyOK), nil
 }
 
@@ -350,4 +368,88 @@ func targetRangesEmptyV1(mode uint8, targetCur, targetLag uint64, rangeEmpty fun
 		ranks = imageChunkEmptyRanks[:]
 	}
 	return imageRangesEmptyV1(ranks, []uint64{targetCur, targetLag}, rangeEmpty)
+}
+
+func retryRoleKeyV1(kind byte, gen uint64) []byte {
+	return binary.BigEndian.AppendUint64([]byte{kind}, gen)
+}
+
+// Read and fund exactly the admitted bytes, rejecting bad widths before borrowing.
+func (e *treePublicEntryV1) retryMetaV1(budget *treePairReadBudgetV1, key []byte) ([]byte, bool, error) {
+	row, err := updateNativeImage(e.old, e.store.dbis[0], key)
+	if err != nil {
+		return nil, true, err
+	}
+	lo, hi := treeMetaBounds(key[0])
+	n := uint64(row.length)
+	if !row.present || !validRawValueLength(n, lo, hi) {
+		return nil, true, treeIntegrity(operationUpdate, errSchema)
+	}
+	if err := requireScaledReadV1(budget, n, 0); err != nil {
+		return nil, false, err
+	}
+	view, err := treeBorrowV1(row)
+	return view.value, true, err
+}
+
+func (e *treePublicEntryV1) admitRetryRowsV1(budget *treePairReadBudgetV1, roles treeRetryRolesV1) (bool, error) {
+	id, infra, err := e.retryMetaV1(budget, []byte{3})
+	if err != nil {
+		return infra, err
+	}
+	if !bytes.Equal(id, e.store.databaseID[:]) {
+		return true, treeIntegrity(operationUpdate, nil)
+	}
+	var chain, genesis [32]byte
+	for i, gen := range roles.active {
+		counter, infra, err := e.retryMetaV1(budget, retryRoleKeyV1(0x10, gen))
+		if err != nil {
+			return infra, err
+		}
+		zero := [16]byte(counter) == [16]byte{}
+		raw, infra, err := e.retryMetaV1(budget, retryRoleKeyV1(0x11, gen))
+		if err != nil {
+			return infra, err
+		}
+		root, err := DecodeRootBindingV1(raw)
+		if err != nil || root.DatabaseID != e.store.databaseID || (root.Top.Kind == TreeTopEmptyV1 && !zero) {
+			return true, treeIntegrity(operationUpdate, err)
+		}
+		if i == 0 {
+			chain, genesis = root.ChainID, root.GenesisHash
+		} else if root.ChainID != chain || root.GenesisHash != genesis {
+			return true, treeIntegrity(operationUpdate, nil)
+		}
+	}
+	for _, gen := range roles.target {
+		present, _, err := imageOldPresenceV1(e.old, e.store.dbis, TreeSchemaV1DBIs()[0], retryRoleKeyV1(0x11, gen))
+		if err != nil {
+			return true, err
+		}
+		if present {
+			return true, treeIntegrity(operationUpdate, nil)
+		}
+	}
+	if chain != roles.chain || genesis != roles.genesis {
+		return false, updateInvalidBatch()
+	}
+	return false, nil
+}
+
+func (roles treeRetryRolesV1) unchangedV1(eq func(DBI, []byte) (bool, error)) (bool, error) {
+	meta := TreeSchemaV1DBIs()[0]
+	same, err := eq(meta, []byte{3})
+	if err != nil {
+		return false, err
+	}
+	for i, gen := range roles.active {
+		for _, key := range [][]byte{retryRoleKeyV1(0x10, gen), retryRoleKeyV1(0x11, gen), retryRoleKeyV1(0x11, roles.target[i])} {
+			ok, err := eq(meta, key)
+			if err != nil {
+				return false, err
+			}
+			same = same && ok
+		}
+	}
+	return same, nil
 }

@@ -285,7 +285,7 @@ func (st *treeImageStateV1) runP2V1(newReader func() *Reader) bool {
 		if err := t.oldMatchV1(TreeSchemaV1DBIs()[0], []byte{2}, diag); err != nil {
 			return err
 		}
-		return checkImageRangesEmptyV1(t, diag)
+		return checkFirstInstallTailV1(t, false, diag)
 	}
 	return st.runImageSectionPassV1(newReader, onAdmit, tail)
 }
@@ -344,7 +344,7 @@ func (st *treeImageStateV1) runP4V1(newReader func() *Reader) bool {
 		if err := t.matchLiteralV1(TreeSchemaV1DBIs()[0], []byte{2}, st.authorityBytes, diag); err != nil {
 			return err
 		}
-		return checkImageRangesEmptyV1(t, diag)
+		return checkFirstInstallTailV1(t, true, diag)
 	}
 	return st.runImageSectionPassV1(newReader, onAdmit, tail)
 }
@@ -443,7 +443,8 @@ func evalImageTailP5V1(authorityBytes []byte, ops treeImageReadOpsV1, oldOK, new
 	if err != nil {
 		return false, false, err
 	}
-	return oldOK && rangesOK, newOK && rangesOK, nil
+	oldCounts, newCounts, err := ops.familyCounts()
+	return oldOK && rangesOK && oldCounts, newOK && rangesOK && newCounts, err
 }
 
 // allImageRangesEmptyV1 scans ranks 1, 2, 7, and 8 for generations 1..4 without early exit.
@@ -466,6 +467,14 @@ func imageRangesEmptyV1(ranks []uint8, generations []uint64, rangeEmpty func(uin
 		}
 	}
 	return allEmpty, nil
+}
+
+func checkFirstInstallTailV1(t *treeSectionV1, final bool, diag string) error {
+	if err := checkImageRangesEmptyV1(t, diag); err != nil {
+		return err
+	}
+	old, next, err := imageFamilyCountsV1(t.write, t.handles)
+	return imageMergeErrV1((!final && old) || (final && next), err, diag)
 }
 
 // checkImageRangesEmptyV1 rejects non-empty owned ranges with EngineStateMismatch and diag.

@@ -1232,6 +1232,7 @@ func (t *treeSectionV1) imageMergeOpsV1(candidate *C.MDBX_txn) treeImageMergeOps
 }
 
 type treeImageReadOpsV1 struct {
+	familyCounts        func() (bool, bool, error)
 	oldEqual            func(dbi DBI, key []byte) (bool, error)
 	newEqual            func(dbi DBI, key, literal []byte) (bool, error)
 	newAbsentEqual      func(dbi DBI, key []byte) (bool, error)
@@ -1251,6 +1252,7 @@ type treeImageCommitBoxV1 struct {
 // newImageReadOpsV1 builds sealed readback predicates comparing read against ORIGINAL OLD and literals.
 func (t *treeSectionV1) newImageReadOpsV1(read *C.MDBX_txn) treeImageReadOpsV1 {
 	return treeImageReadOpsV1{
+		familyCounts: func() (bool, bool, error) { return imageFamilyCountsV1(read, t.handles) },
 		oldEqual: func(dbi DBI, key []byte) (bool, error) {
 			return treeOldEqualBoundedV1(t.old, read, t.handles[dbi.Rank], key, t.pairReadLimit)
 		},

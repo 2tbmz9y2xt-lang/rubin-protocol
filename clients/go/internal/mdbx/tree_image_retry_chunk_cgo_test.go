@@ -88,15 +88,20 @@ func TestTreeImageRetryAndChunkCommitV1(t *testing.T) {
 	nodeVal2[0] = 0x7b
 	meta := TreeSchemaV1DBIs()[0]
 	activeRows := []Mutation{
-		{DBI: meta, Key: tircCounterKey(1), AfterKind: AfterLiteral, Literal: []byte{7: 3, 15: 3}},
-		{DBI: meta, Key: tircCounterKey(2), AfterKind: AfterLiteral, Literal: []byte{7: 4, 15: 4}},
+		{DBI: meta, Key: tircCounterKey(1), BeforePresent: true, AfterKind: AfterLiteral, Literal: []byte{7: 3, 15: 3}},
+		{DBI: meta, Key: tircCounterKey(2), BeforePresent: true, AfterKind: AfterLiteral, Literal: []byte{7: 4, 15: 4}},
 		{DBI: TreeSchemaV1DBIs()[1], Key: tircUTXOKey(1, 1), AfterKind: AfterLiteral, Literal: utxoVal},
 	}
-	tircAssertCommittedV1(t, tsRun(t, s, o, LaneOperation, TreeOperationV1{Pair: TreePairV1{Mutations: activeRows}}))
+	for gen := uint64(1); gen <= 2; gen++ {
+		root := RootBindingV1{DatabaseID: s.databaseID, CommitmentVersion: 1, ChainID: [32]byte{1}, GenesisHash: [32]byte{2}, Endpoint: TreeEndpointV1{Kind: TreeEndpointAppliedV1, Height: 5 - gen, BlockHash: modelHash(5 - gen), CumulativeChainwork: modelWork(false)}, Top: TreeTopV1{Kind: TreeTopLeafV1, Node: &TreeNodeIDV1{Kind: TreeNodeLeafV1, Depth: 288}}, Assurance: TreeAssuranceV1{Kind: TreeAssuranceFullHistoryV1}, RootDigest: [32]byte{byte(gen)}}
+		activeRows = append(activeRows, Mutation{DBI: meta, Key: tiMetaKey9(0x11, gen), BeforePresent: true, AfterKind: AfterLiteral, Literal: thcEncodeBinding(t, root)})
+	}
+	tircAssertCommittedV1(t, tsRun(t, s, o, LaneOperation, TreeOperationV1{Pair: TreePairV1{Mutations: thcSortMuts(append([]Mutation(nil), activeRows...))}}))
 	tircAssertCommittedV1(t, tircRunPub(s, o, 0, 1, retryAuth, 1, []treeImageRecordLaw{tircCounterRec(5, 6, false, zero16)}).r)
 	mustEnvironment(t, s.View(func(r *Reader) error {
 		tircAssertRowsV1(t, r, meta, tircExpectedRow{[]byte{2}, retryAuth}, tircExpectedRow{tircCounterKey(5), zero16}, tircExpectedRow{tircCounterKey(6), zero16},
 			tircExpectedRow{activeRows[0].Key, activeRows[0].Literal}, tircExpectedRow{activeRows[1].Key, activeRows[1].Literal})
+		tircAssertRowsV1(t, r, meta, tircExpectedRow{activeRows[3].Key, activeRows[3].Literal}, tircExpectedRow{activeRows[4].Key, activeRows[4].Literal}, tircExpectedRow{tiMetaKey9(0x11, 5), nil}, tircExpectedRow{tiMetaKey9(0x11, 6), nil})
 		return tircCheckRowsV1(r, activeRows[2].DBI, tircExpectedRow{activeRows[2].Key, activeRows[2].Literal})
 	}))
 	chunk1 := tircMut(nextRetry, func(a *TreeAuthorityV1) { a.Progress.Payload = []byte("c1") })
@@ -126,10 +131,23 @@ func tircRetryUnchangedChunk(t *testing.T, s *Store, o *OperationReservationOwne
 	tircAssertCommittedV1(t, out.r)
 }
 
+func tircSeedEntryV1(t *testing.T, old TreeAuthorityV1) (*Store, string, *OperationReservationOwner) {
+	t.Helper()
+	s, path, o := prunedTreeSeed(t, old)
+	var rows []Mutation
+	for _, gen := range []uint64{old.Authority.ActiveGenerationID, old.LagGenerationID} {
+		for _, kv := range []tircExpectedRow{{tircCounterKey(gen), make([]byte, 16)}, {tiMetaKey9(0x11, gen), tiPreGenesisBinding(t, s.databaseID, [32]byte{1}, [32]byte{2})}} {
+			rows = append(rows, Mutation{DBI: TreeSchemaV1DBIs()[0], Key: kv.key, AfterKind: AfterLiteral, Literal: kv.value})
+		}
+	}
+	tircAssertCommittedV1(t, tsRun(t, s, o, LaneOperation, TreeOperationV1{Pair: TreePairV1{Mutations: thcSortMuts(rows)}}))
+	return s, path, o
+}
+
 func tircSeedRetryOldV1(t *testing.T) (*Store, string, *OperationReservationOwner, TreeAuthorityV1, []byte) {
 	t.Helper()
 	oldRetry := tircRetryOld(5)
-	s, path, o := prunedTreeSeed(t, oldRetry)
+	s, path, o := tircSeedEntryV1(t, oldRetry)
 	next := tircRetryNext(oldRetry)
 	return s, path, o, next, tircEncode(t, next)
 }
@@ -438,7 +456,7 @@ func TestTreeImageRetryChunkLargeInterleavedMergeV1(t *testing.T) {
 func TestTreeImageRetryChunkHostileV1(t *testing.T) {
 	oldRetry := tircRetryOld(5)
 	nextRetry := tircRetryNext(oldRetry)
-	s, _, o := prunedTreeSeed(t, oldRetry)
+	s, _, o := tircSeedEntryV1(t, oldRetry)
 	zero16 := make([]byte, 16)
 	retryAuth := tircEncode(t, nextRetry)
 	oldRetryRaw := tircEncode(t, oldRetry)
@@ -644,7 +662,7 @@ func TestTreeImageRetryChunkErrorPathsV1(t *testing.T) {
 		}
 	}
 	oldRetry := tircRetryOld(5)
-	s, _, o := prunedTreeSeed(t, oldRetry)
+	s, _, o := tircSeedEntryV1(t, oldRetry)
 	tsRun(t, s, o, LaneOperation, TreeOperationV1{Pair: TreePairV1{Mutations: []Mutation{{DBI: TreeSchemaV1DBIs()[1], Key: tircUTXOKey(5, 1), AfterKind: AfterLiteral, Literal: tircValidUTXOVal()}}}})
 	out := tircRunPub(s, o, 0, 1, tircEncode(t, tircRetryNext(oldRetry)), 1, []treeImageRecordLaw{tircCounterRec(5, 6, false, make([]byte, 16))})
 	tircAssertPrewriteErrV1(t, out.r, EngineStateMismatch, codeProblem)
@@ -751,7 +769,7 @@ func TestTreeImageSinkAdmissionBoundaryV1(t *testing.T) {
 			}
 		})
 	}
-	s, _, o := prunedTreeSeed(t, oldRetry)
+	s, _, o := tircSeedEntryV1(t, oldRetry)
 	t.Run("Reader excluded before admitted record work", func(t *testing.T) {
 		mustEnvironment(t, s.View(func(view *Reader) error {
 			reader := s.newUpdateReaderV1(view.txn)
