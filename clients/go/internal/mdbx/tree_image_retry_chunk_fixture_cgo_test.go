@@ -1317,14 +1317,16 @@ func newEntryPairV1(t *testing.T) entryPairV1 {
 	return entryPairCountsV1(t, [2]int{2, 1})
 }
 
-func entryPairCountsV1(t *testing.T, counts [2]int) entryPairV1 {
+func entryPairCountsV1(t *testing.T, counts [2]int, keys ...[36]byte) entryPairV1 {
 	t.Helper()
 	a := tircRetryOld(13)
 	a.Authority.ActiveGenerationID, a.LagGenerationID = 7, 8
 	s, path, o := prunedTreeSeed(t, a)
 	f := entryPairV1{s: s, path: path, o: o, id: s.databaseID, old: tircEncode(t, a), next: tircEncode(t, tircRetryNext(a))}
+	if keys == nil {
+		keys = [][36]byte{{1}, {2}}
+	}
 	for i, gen := range []uint64{7, 8} {
-		keys := [][36]byte{{1}, {2}}
 		tr := treeRoleBuildV1(t, gen, testTreeApplied(uint64(6-i), byte(6-i), byte(7-i)), keys[:counts[i]]...)
 		tr.binding.ChainID, tr.binding.GenesisHash = [32]byte{1}, [32]byte{2}
 		treeRoleSeedAllV1(t, s, o, tr)
@@ -1429,7 +1431,7 @@ func TestTreeImageEntryRetryRetainedV1(t *testing.T) {
 }
 
 func TestTreeImageEntryRetryOriginalV1(t *testing.T) {
-	for _, site := range []string{"identity", "target", "counter-absent", "counter-short", "counter-long", "binding-absent", "binding-short", "binding-long", "binding-encoding", "binding-db", "binding-chain", "binding-genesis", "leaf-many", "branch-one", "empty-bad-digest", "nonzero-empty", "wrong-target-chain", "wrong-target-genesis"} {
+	for _, site := range []string{"identity", "target", "counter-absent", "counter-short", "counter-long", "binding-absent", "binding-short", "binding-long", "binding-encoding", "binding-db", "binding-chain", "binding-genesis", "leaf-many", "branch-one", "deep-branch", "empty-bad-digest", "nonzero-empty", "wrong-target-chain", "wrong-target-genesis"} {
 		for i := range 2 {
 			if i == 1 && (site == "identity" || strings.HasPrefix(site, "wrong-target")) {
 				continue
@@ -1439,12 +1441,12 @@ func TestTreeImageEntryRetryOriginalV1(t *testing.T) {
 				switch site {
 				case "leaf-many":
 					counts[i] = 1
-				case "branch-one":
+				case "branch-one", "deep-branch":
 					counts[i] = 2
 				case "empty-bad-digest":
 					counts[i] = 0
 				}
-				f := entryPairCountsV1(t, counts)
+				f := entryPairCountsV1(t, counts, [36]byte{}, [36]byte{35: 1})
 				tr := f.active[i]
 				key := tiMetaKey9(0x11, tr.g)
 				var value []byte
@@ -1455,7 +1457,7 @@ func TestTreeImageEntryRetryOriginalV1(t *testing.T) {
 					key, value = []byte{3}, bytes.Repeat([]byte{8}, 32)
 				case "target":
 					key, value = tiMetaKey9(0x11, uint64(13+i)), thcEncodeBinding(t, tr.binding)
-				case "leaf-many", "branch-one":
+				case "leaf-many", "branch-one", "deep-branch":
 					n := uint64(3 + i)
 					if site == "branch-one" {
 						n = 1
@@ -1511,11 +1513,7 @@ func TestTreeImageEntryRetryOriginalV1(t *testing.T) {
 				var out tiOutcome
 				ev, err := FixtureSelectedDamage(f.s, f.o, SelectedDamageProbeOnly, 0, nil, func() { out = f.run() })
 				if invalid {
-					marker := errors.New("next planner")
-					next := tiCall(f.s, f.o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) { return TreeImagePublicationV1{}, marker })
-					if tiReturned(t, next) != marker {
-						t.Fatal("descriptor refusal consumed owner")
-					}
+					entryNextOpenV1(t, f)
 					tiInvalidBatch(t, out.r.err)
 				} else {
 					entryTerminalV1(t, f.s, f.o, out, CommitTruthOld, UpdateStagePrewrite)
@@ -1532,13 +1530,9 @@ func TestTreeImageEntryRetryOriginalV1(t *testing.T) {
 }
 
 func TestTreeImageEntryRetryCleanPairV1(t *testing.T) {
-	f := newEntryPairV1(t)
+	f := entryPairCountsV1(t, [2]int{2, 1}, [36]byte{}, [36]byte{35: 1}) // A real depth-287 branch.
 	out := f.run()
-	marker := errors.New("open after retry")
-	next := tiCall(f.s, f.o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) { return TreeImagePublicationV1{}, marker })
-	if tiReturned(t, next) != marker {
-		t.Fatal("clean retry consumed owner")
-	}
+	entryNextOpenV1(t, f)
 	tircAssertCommittedV1(t, out.r)
 	out.wantCharged = true
 	tiAccountKept(t, out)
@@ -1833,12 +1827,12 @@ func entryNumericBoundaryV1(t *testing.T, f entryPairV1, key, value []byte, feas
 }
 func TestTreeImageEntryEnvelopeV1(t *testing.T) {
 	for i := range 2 {
-		for _, size := range []uint64{0, 55, 56, 65596, 65597, ^uint64(0)} {
+		for _, size := range []uint64{0, 55, 56, 308, 309, 310, 311, 65593, 65594, 65595, 65596, 65597, ^uint64(0)} {
 			t.Run(fmt.Sprintf("role%d/S%d", i, size), func(t *testing.T) {
 				f := entryPairCountsV1(t, [2]int{1, 1})
 				key := tircCounterKey(f.active[i].g)
 				value := tsCounterLiteral(size, 1)
-				entryNumericBoundaryV1(t, f, key, value, size == 56 || size == 65596)
+				entryNumericBoundaryV1(t, f, key, value, size == 56 || size == 308 || size == 311 || size == 65593 || size == 65596)
 			})
 		}
 	}
@@ -1948,37 +1942,39 @@ func TestTreeImageEntryGenesisEndpointV1(t *testing.T) {
 	for i := range 2 {
 		for _, bad := range []bool{false, true} {
 			t.Run(fmt.Sprintf("role%d/bad=%t", i, bad), func(t *testing.T) {
-				for _, n := range []int{0, 1} {
-					counts := [2]int{1, 1}
-					counts[i] = n
-					f := entryPairCountsV1(t, counts)
-					tr := f.active[i]
-					b := tr.binding
-					b.Endpoint = testTreeApplied(0, 0, 1)
-					b.Endpoint.BlockHash = b.GenesisHash
-					if bad {
-						b.Endpoint.BlockHash[31] ^= 1
-					}
-					key := tiMetaKey9(0x11, tr.g)
-					v := thcEncodeBinding(t, b)
-					treeNativeSeed(t, f.s, 0, key, v)
-					var out tiOutcome
-					ev, err := FixtureSelectedDamage(f.s, f.o, SelectedDamageProbeOnly, 0, nil, func() { out = f.run() })
-					if bad {
-						entryTerminalV1(t, f.s, f.o, out, CommitTruthOld, UpdateStagePrewrite)
-						treeNativeIntegrity(t, out.r.err, operationUpdate, nil)
-						if ev.BeginWrite != 0 || ev.Commits != 0 {
-							t.Fatal(ev)
+				for _, height := range []uint64{0, 1} {
+					for _, n := range []int{0, 1} {
+						counts := [2]int{1, 1}
+						counts[i] = n
+						f := entryPairCountsV1(t, counts)
+						tr := f.active[i]
+						b := tr.binding
+						b.Endpoint = testTreeApplied(height, 0, 1)
+						b.Endpoint.BlockHash = b.GenesisHash
+						if bad != (height > 0) {
+							b.Endpoint.BlockHash[31] ^= 1
 						}
-					} else {
-						entryNextOpenV1(t, f)
-						tircAssertCommittedV1(t, out.r)
-						entryRawV1(t, f.s, 0, key, v)
-						if ev.BeginWrite != 1 || ev.Commits != 1 {
-							t.Fatal(ev)
+						key := tiMetaKey9(0x11, tr.g)
+						v := thcEncodeBinding(t, b)
+						treeNativeSeed(t, f.s, 0, key, v)
+						var out tiOutcome
+						ev, err := FixtureSelectedDamage(f.s, f.o, SelectedDamageProbeOnly, 0, nil, func() { out = f.run() })
+						if bad {
+							entryTerminalV1(t, f.s, f.o, out, CommitTruthOld, UpdateStagePrewrite)
+							treeNativeIntegrity(t, out.r.err, operationUpdate, nil)
+							if ev.BeginWrite != 0 || ev.Commits != 0 {
+								t.Fatal(ev)
+							}
+						} else {
+							entryNextOpenV1(t, f)
+							tircAssertCommittedV1(t, out.r)
+							entryRawV1(t, f.s, 0, key, v)
+							if ev.BeginWrite != 1 || ev.Commits != 1 {
+								t.Fatal(ev)
+							}
 						}
+						mustEnvironment(t, err)
 					}
-					mustEnvironment(t, err)
 				}
 			})
 		}
@@ -2027,5 +2023,37 @@ func TestTreeImageEntryRetryMixedEvidenceV1(t *testing.T) {
 				mustEnvironment(t, r.Close())
 			}
 		})
+	}
+}
+
+func TestTreeImageEntryCounterBeforeBindingV1(t *testing.T) {
+	for i := range 2 {
+		for _, bad := range []bool{false, true} {
+			t.Run(fmt.Sprintf("role%d/bad=%t", i, bad), func(t *testing.T) {
+				f := entryPairCountsV1(t, [2]int{1, 1})
+				g := f.active[i].g
+				if bad {
+					treeNativeSeed(t, f.s, 0, tircCounterKey(g), tsCounterLiteral(55, 1))
+				}
+				var out tiOutcome
+				var obs SelectedDamageEvidence
+				var probeErr error
+				ev, err := fixtureLargeFault(f.s, 28, 0, tiMetaKey9(0x11, g), func() {
+					obs, probeErr = FixtureSelectedDamage(f.s, f.o, SelectedDamageProbeOnly, 0, nil, func() { out = f.run() })
+				})
+				entryTerminalV1(t, f.s, f.o, out, CommitTruthOld, UpdateStagePrewrite)
+				mustEnvironment(t, errors.Join(err, probeErr))
+				want := uint32(1)
+				if bad {
+					want = 0
+					treeNativeIntegrity(t, out.r.err, operationUpdate, nil)
+				} else {
+					treeNativeError(t, out.r.err, operationUpdate, EngineIO, codeEIO, expectedNativeDiagnostic(codeEIO), nil)
+				}
+				if ev.gets != want || obs.BeginWrite != 0 || ev.commits != 0 || ev.aborts != 1 {
+					t.Fatal(ev, obs)
+				}
+			})
+		}
 	}
 }

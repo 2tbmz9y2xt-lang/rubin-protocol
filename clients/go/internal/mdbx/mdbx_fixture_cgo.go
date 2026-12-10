@@ -536,6 +536,19 @@ func fixtureTipDrift(key, value []byte, present bool) error {
 	return fixtureResult(operationInit, rc)
 }
 
+// Both callers validate the key and value shape before arming. C copies the
+// bounded spans synchronously; nil means deletion, never an empty literal.
+func fixtureImageMetaArmV1(s *Store, key, value []byte) C.int {
+	var present C.int
+	if value != nil {
+		present = 1
+	}
+	rc := C.rubin_image_meta_drift_arm(s.dbis[0], unsafe.Pointer(unsafe.SliceData(key)), C.size_t(len(key)), unsafe.Pointer(unsafe.SliceData(value)), C.size_t(len(value)), present)
+	runtime.KeepAlive(key)
+	runtime.KeepAlive(value)
+	return rc
+}
+
 // fixtureImageMetaFaultV1 reuses the serialized physical drift at the existing
 // section or crossing site. Only format-3 identity, counter and binding rows
 // can be armed. A nil replacement selects deletion, not an empty value.
@@ -544,11 +557,7 @@ func fixtureImageMetaFaultV1(s *Store, mode uint32, key, value []byte, run func(
 		return ev, errors.New("invalid IMAGE meta drift")
 	}
 	_, tipErr := fixtureTipCursor(s, 1, 999, 0, 0, func() {
-		var present C.int
-		if value != nil {
-			present = 1
-		}
-		rc := C.rubin_image_meta_drift_arm(s.dbis[0], unsafe.Pointer(unsafe.SliceData(key)), C.size_t(len(key)), unsafe.Pointer(unsafe.SliceData(value)), C.size_t(len(value)), present)
+		rc := fixtureImageMetaArmV1(s, key, value)
 		if err = fixtureResult(operationInit, int(rc)); err == nil {
 			ev, err = fixtureLargeFault(s, mode, 0, key, run)
 		}
@@ -609,9 +618,7 @@ func fixtureImageLateV1(s *Store, mode uint32, evidence, key, value []byte, head
 		if rc == 0 && header {
 			rc = C.rubin_image_header_drift_arm(s.dbis[3])
 		} else if rc == 0 && key != nil {
-			rc = C.rubin_image_meta_drift_arm(s.dbis[0], unsafe.Pointer(unsafe.SliceData(key)), C.size_t(len(key)), unsafe.Pointer(unsafe.SliceData(value)), C.size_t(len(value)), 1)
-			runtime.KeepAlive(key)
-			runtime.KeepAlive(value)
+			rc = fixtureImageMetaArmV1(s, key, value)
 		}
 		if err = fixtureResult(operationInit, int(rc)); err == nil {
 			ev, err = fixtureLargeFault(s, mode, 0, site, run)

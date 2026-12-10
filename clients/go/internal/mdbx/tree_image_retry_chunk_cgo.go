@@ -7,6 +7,7 @@ import (
 	"crypto/sha3"
 	"encoding/binary"
 	"errors"
+	"math/bits"
 )
 
 const _, _ uint8 = uint8(AfterAbsent) - treeImageAfterDelete, treeImageAfterDelete - uint8(AfterAbsent)
@@ -412,7 +413,7 @@ func (e *treePublicEntryV1) admitRetryRowsV1(budget *treePairReadBudgetV1, roles
 			return infra, err
 		}
 		size, count, err := DecodeLogicalCounterValue(counter)
-		if err != nil {
+		if err != nil || !retryCounterSizeOKV1(size, count) {
 			return true, treeIntegrity(operationUpdate, err)
 		}
 		counters := TreeRoleCountersV1{LogicalStateBytes: size, UTXOCount: count}
@@ -420,14 +421,12 @@ func (e *treePublicEntryV1) admitRetryRowsV1(budget *treePairReadBudgetV1, roles
 		if err != nil {
 			return infra, err
 		}
-		// Use the ordinary tree-delta cap (1<<59), which also bounds the
-		// ceiling division in treeCounterEnvelopeV1 below uint64 overflow.
 		root, err := DecodeRootBindingV1(raw)
-		if err != nil || root.DatabaseID != e.store.databaseID || !treeRoleShapeOKV1(&root, &counters) || !treeCounterEnvelopeV1(size, count, 1<<59) {
+		if err != nil || root.DatabaseID != e.store.databaseID || !treeRoleShapeOKV1(&root, &counters) || (root.Top.Kind == TreeTopBranchV1 && !retryBranchCountOKV1(root.Top.Node.Depth, count)) {
 			return true, treeIntegrity(operationUpdate, err)
 		}
 		if root.Endpoint.Kind == TreeEndpointAppliedV1 {
-			if root.Endpoint.Height == 0 && root.Endpoint.BlockHash != root.GenesisHash {
+			if (root.Endpoint.Height == 0) != (root.Endpoint.BlockHash == root.GenesisHash) {
 				return true, treeIntegrity(operationUpdate, nil)
 			}
 			if !retryHeightCountersOKV1(root.Endpoint.Height, size, count) {
@@ -483,6 +482,21 @@ func (e *treePublicEntryV1) admitRetryRowsV1(budget *treePairReadBudgetV1, roles
 		}
 	}
 	return false, nil
+}
+
+// The tree-delta cap bounds the envelope's ceiling division. CompactSize
+// skips two lengths at each width transition; the high gap also excludes
+// totals one or two below an all-maximal set. Never multiply count by 65596.
+func retryCounterSizeOKV1(size, count uint64) bool {
+	if !treeCounterEnvelopeV1(size, count, 1<<59) || (count == 1 && (size == 309 || size == 310)) {
+		return false
+	}
+	return count != size/65596+1 || size%65596 < 65594
+}
+
+// A decoded branch with N >= 2 needs ceil(log2(N)) remaining routing bits.
+func retryBranchCountOKV1(depth uint16, count uint64) bool {
+	return bits.Len64(count-1) <= 288-int(depth)
 }
 
 // The decoded APPLIED endpoint has h <= 0xffffffff, so both products fit

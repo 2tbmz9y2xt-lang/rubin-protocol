@@ -880,9 +880,28 @@ func TestTreeImageEntryNumericEdgesV1(t *testing.T) {
 			t.Fatalf("end-of-block envelope at height %d", blocks-1)
 		}
 	}
-	for _, size := range []uint64{55, 56, 65596, 65597} {
-		if treeCounterEnvelopeV1(size, 1, 1<<59) != (size == 56 || size == 65596) {
-			t.Fatalf("singleton envelope at S=%d", size)
+	for _, tc := range []struct {
+		s, n uint64
+		ok   bool
+	}{
+		{55, 1, false}, {56, 1, true}, {65596, 1, true}, {65597, 1, false},
+		{2*65596 - 3, 2, true}, {2*65596 - 2, 2, false}, {2*65596 - 1, 2, false}, {2 * 65596, 2, true},
+		{(60 << 48) - 1, 1 << 48, true}, // A wrapped N*65596 would report deficit one.
+	} {
+		if retryCounterSizeOKV1(tc.s, tc.n) != tc.ok {
+			t.Fatalf("counter size: %+v", tc)
+		}
+	}
+	for _, tc := range []struct {
+		depth uint16
+		n     uint64
+		ok    bool
+	}{
+		{287, 2, true}, {287, 3, false}, {286, 4, true}, {286, 5, false},
+		{224, ^uint64(0), true}, {225, 1 << 63, true}, {225, 1<<63 + 1, false},
+	} {
+		if retryBranchCountOKV1(tc.depth, tc.n) != tc.ok {
+			t.Fatalf("branch capacity: %+v", tc)
 		}
 	}
 }
