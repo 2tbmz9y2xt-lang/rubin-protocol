@@ -149,7 +149,7 @@ func imageFixedBytesV1(authorityBytes uint64) (uint64, error) {
 // re-validates the owned copy, runs preflight, and proceeds to section execution.
 func (e *treePublicEntryV1) runFirstInstallV1(publication *TreeImagePublicationV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
 	s := e.store
-	catalog, err := imageCatalogMatchesV1(e.old, s.dbis)
+	catalog, err := imageCatalogMatchesV1(e.old, s.dbis, false)
 	if !catalog || err != nil {
 		if err == nil {
 			err = treeIntegrity(operationUpdate, nil)

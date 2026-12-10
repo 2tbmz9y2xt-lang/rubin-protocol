@@ -30,7 +30,7 @@ static void rubin_pair_note(unsigned site, int alias) {
 typedef struct { unsigned opens, gets, closes, queries, faults; } rubin_tip_counts;
 static pthread_mutex_t rubin_tip_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t rubin_tip_cond = PTHREAD_COND_INITIALIZER;
-static struct { MDBX_env *env; MDBX_dbi dbi; MDBX_cursor *cursor; unsigned mode, query, get, current_get, blocked, released, drift_active, drift_present; int code, close_code; MDBX_dbi drift_dbi; unsigned header_probe, main_probe; MDBX_dbi probe_main; unsigned char drift_key[78], drift_value[328]; size_t drift_key_len, drift_value_len; rubin_tip_counts counts; } rubin_tip;
+static struct { MDBX_env *env; MDBX_dbi dbi; MDBX_cursor *cursor; unsigned mode, query, get, current_get, blocked, released, drift_active, drift_present; int code, close_code; MDBX_dbi drift_dbi; unsigned header_probe, main_probe; unsigned char drift_key[78], drift_value[328]; size_t drift_key_len, drift_value_len; rubin_tip_counts counts; } rubin_tip;
 int rubin_tip_arm(MDBX_env *env, MDBX_dbi dbi, unsigned mode, unsigned query, unsigned get, int code) {
 	pthread_mutex_lock(&rubin_tip_mu);
 	int invalid = rubin_tip.env != NULL || !env || mode < 1 || mode > 14 || query == 0 || get > 2;
@@ -67,6 +67,7 @@ int rubin_image_header_drift_arm(MDBX_dbi headers) {
 	return rc;
 }
 int rubin_image_main_drift_arm(int last_eio) {
+	if (last_eio == 2 && rubin_tip.env) { rubin_tip.main_probe = 3; return MDBX_SUCCESS; }
 	const char key[] = "fixture-main-row", value[] = "ordinary";
 	int rc = rubin_drift_arm(0, sizeof(value) - 1, key, sizeof(key) - 1, value, sizeof(value) - 1, 1);
 	if (rc == MDBX_SUCCESS) rubin_tip.main_probe = last_eio ? 2 : 1;
@@ -76,7 +77,7 @@ static int rubin_tip_drift(MDBX_txn *txn) {
 	MDBX_val key = {rubin_tip.drift_key, rubin_tip.drift_key_len}, value = {rubin_tip.drift_value, rubin_tip.drift_value_len};
 	if (rubin_tip.main_probe) {
 		MDBX_dbi main; int rc = mdbx_dbi_open(txn, NULL, MDBX_DB_ACCEDE, &main);
-		if (rc == MDBX_SUCCESS) { rubin_tip.probe_main = main; rc = mdbx_put(txn, main, &key, &value, MDBX_UPSERT); }
+		if (rc == MDBX_SUCCESS) rc = mdbx_put(txn, main, &key, &value, MDBX_UPSERT);
 		if (rc == MDBX_SUCCESS) rc = mdbx_get(txn, main, &key, &value);
 		if (rc == MDBX_SUCCESS && (value.iov_len != 8 || memcmp(value.iov_base, "ordinary", 8))) return MDBX_PROBLEM;
 		return rc;
@@ -271,9 +272,11 @@ static int rubin_sd_get_fault(const MDBX_txn *txn, MDBX_dbi dbi, const MDBX_val 
 	return dbi == rubin_sd.fault_dbi && key->iov_len != 0 && key->iov_len == rubin_sd.key_len && memcmp(key->iov_base, rubin_sd.key, key->iov_len) == 0;
 }
 static int rubin_sd_get(const MDBX_txn *txn, MDBX_dbi dbi, const MDBX_val *key, MDBX_val *data) {
-	if (rubin_tip.main_probe == 2 && txn && txn == rubin_li.read_txn && mdbx_txn_env(txn) == rubin_tip.env &&
-	    dbi == rubin_tip.probe_main && key->iov_len == sizeof("tree-node-v1")-1 && !memcmp(key->iov_base, "tree-node-v1", key->iov_len)) {
-		rubin_tip.main_probe = 1; rubin_li.gets++; return MDBX_EIO;
+	if (txn && ((rubin_tip.main_probe == 2 && txn == rubin_li.read_txn) || (rubin_tip.main_probe == 3 && txn == rubin_li.old_txn)) &&
+	    mdbx_txn_env(txn) == rubin_tip.env && key->iov_len == sizeof("tree-node-v1")-1 && !memcmp(key->iov_base, "tree-node-v1", key->iov_len)) {
+		MDBX_dbi main; int rc = mdbx_dbi_open((MDBX_txn *)txn, NULL, MDBX_DB_ACCEDE, &main);
+		if (rc != MDBX_SUCCESS) return rc;
+		if (dbi == main) { rubin_tip.main_probe = 0; rubin_li.gets++; return MDBX_EIO; }
 	}
 	if (txn && mdbx_txn_env(txn) == rubin_pair.env) rubin_pair_note(1, 0);
 	if (rubin_li.mode) rubin_li.calls++;
@@ -5141,7 +5144,7 @@ func treeEmptyCensus(txn *C.MDBX_txn, dbis [9]C.MDBX_dbi, cfg ConfigV1, id [32]b
 
 // Recognize the same directory as the factory without opening another environment
 // or creating a family. Named families must resolve to this Store's handles.
-func imageCatalogMatchesV1(txn *C.MDBX_txn, dbis [9]C.MDBX_dbi) (bool, error) {
+func imageCatalogMatchesV1(txn *C.MDBX_txn, dbis [9]C.MDBX_dbi, exhaustive bool) (bool, error) {
 	// Accumulate measured catalog misses; a later real MDBX failure still
 	// prevents a complete snapshot, including after both P5 predicates are false.
 	measuredMiss := func(err error) bool {
@@ -5153,6 +5156,9 @@ func imageCatalogMatchesV1(txn *C.MDBX_txn, dbis [9]C.MDBX_dbi) (bool, error) {
 		return false, err
 	}
 	match := err == nil
+	if !match && !exhaustive {
+		return false, nil
+	}
 	// Looking up a missing name through dbi_open alone can report DBS_FULL
 	// when all nine slots are in use. First establish actual name presence in
 	// this snapshot; never translate a native open failure into absence.
@@ -5166,6 +5172,9 @@ func imageCatalogMatchesV1(txn *C.MDBX_txn, dbis [9]C.MDBX_dbi) (bool, error) {
 			return false, err
 		}
 		if !row.present {
+			if !exhaustive {
+				return false, nil
+			}
 			match = false
 			continue
 		}
@@ -5174,6 +5183,9 @@ func imageCatalogMatchesV1(txn *C.MDBX_txn, dbis [9]C.MDBX_dbi) (bool, error) {
 			return false, err
 		}
 		match = match && err == nil && named == dbis[i]
+		if !match && !exhaustive {
+			return false, nil
+		}
 	}
 	return match, nil
 }
@@ -5193,7 +5205,7 @@ func imageFamilyCountsV1(txn *C.MDBX_txn, dbis [9]C.MDBX_dbi) (bool, bool, error
 			old, next = false, false
 		}
 	}
-	catalog, err := imageCatalogMatchesV1(txn, dbis)
+	catalog, err := imageCatalogMatchesV1(txn, dbis, true)
 	return old && catalog, next && catalog, err
 }
 

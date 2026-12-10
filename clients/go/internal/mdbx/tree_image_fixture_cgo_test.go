@@ -2205,10 +2205,23 @@ func TestTreeImageEntryMainOriginalV1(t *testing.T) {
 				return errors.New("unexpected replay on invalid catalog")
 			}
 			var out tiOutcome
-			ev, err := FixtureSelectedDamage(s, o, SelectedDamageProbeOnly, 0, nil, func() { out = tircCallPublicationV1(s, o, hold, pub) })
+			var obs PairReadObservation
+			var obsErr error
+			ev, err := FixtureSelectedDamage(s, o, SelectedDamageProbeOnly, 0, nil, func() {
+				obs, obsErr = FixturePairReadObservation(s, nil, func() { out = tircCallPublicationV1(s, o, hold, pub) })
+			})
 			entryTerminalV1(t, s, o, out, CommitTruthOld, UpdateStagePrewrite)
 			treeNativeIntegrity(t, out.r.err, operationUpdate, nil)
-			mustEnvironment(t, err)
+			mustEnvironment(t, errors.Join(err, obsErr))
+			// A measured wrong count on ORIGINAL wins immediately: no name read
+			// (in particular the last-name lookup) can replace that first result.
+			want := uint64(4)
+			if site == "rename" {
+				want += 9
+			}
+			if obs.Gets != want {
+				t.Fatalf("original gets=%d want %d", obs.Gets, want)
+			}
 			if replays != 0 || ev.BeginWrite != 0 || ev.Commits != 0 || ev.OldAborts != 1 {
 				t.Fatal(ev)
 			}
@@ -2241,6 +2254,56 @@ func TestTreeImageEntryCatalogReadbackCauseV1(t *testing.T) {
 				t.Fatal("durable sentinel missing")
 			}
 			treeNativeIntegrity(t, err, operationOpen, nil)
+		})
+	}
+}
+
+func TestTreeImageEntryOriginalCatalogSourceV1(t *testing.T) {
+	for _, site := range []string{"io", "surplus", "handles"} {
+		t.Run(site, func(t *testing.T) {
+			s, path, id := treeNativeStore(t)
+			o := reservationOwner(t, MinReservationLimit)
+			if site == "surplus" {
+				mustEnvironment(t, fixtureImageMainRowV1(s))
+			}
+			if site == "handles" { // Both named families exist and are empty, but neither resolves to its expected handle.
+				s.dbis[3], s.dbis[4] = s.dbis[4], s.dbis[3]
+			}
+			pub := tiFirstInstallPub(tiAuthoritySized(t, 512, nil), tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), nil)
+			replay := 0
+			pub.Replay = func(*Reader, func(TreeImageRecordV1) error) error { replay++; return errors.New("unexpected replay") }
+			var out tiOutcome
+			var counts SelectedDamageEvidence
+			var probeErr error
+			ev, err := fixtureImageCatalogFaultV1(s, 12, "original-eio", func() {
+				counts, probeErr = FixtureSelectedDamage(s, o, SelectedDamageProbeOnly, 0, nil, func() { out = tircCallPublicationV1(s, o, 1, pub) })
+			})
+			entryTerminalV1(t, s, o, out, CommitTruthOld, UpdateStagePrewrite)
+			mustEnvironment(t, errors.Join(err, probeErr))
+			if site == "io" {
+				treeNativeError(t, out.r.err, operationUpdate, EngineIO, codeEIO, expectedNativeDiagnostic(codeEIO), nil)
+				if ev.gets != 1 {
+					t.Fatal(ev)
+				}
+			} else {
+				treeNativeIntegrity(t, out.r.err, operationUpdate, nil)
+				if ev.gets != 0 {
+					t.Fatal(ev)
+				}
+			}
+			if replay != 0 || counts.BeginOld != 1 || counts.BeginWrite != 0 || ev.commits != 0 || ev.aborts != 1 {
+				t.Fatal(counts, ev)
+			}
+			r, err := OpenTreeV1(path, environmentConfig(), id)
+			if site == "surplus" {
+				if r != nil {
+					t.Fatal("durable sentinel missing")
+				}
+				treeNativeIntegrity(t, err, operationOpen, nil)
+			} else {
+				mustEnvironment(t, err)
+				mustEnvironment(t, r.Close())
+			}
 		})
 	}
 }

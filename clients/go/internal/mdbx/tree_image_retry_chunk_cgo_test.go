@@ -871,3 +871,18 @@ func waitImageCallLockedV1(frame []byte, returned <-chan struct{}) bool {
 		}
 	}
 }
+
+// Arithmetic only: these counter boundaries do not stand in for tree rows.
+func TestTreeImageEntryNumericEdgesV1(t *testing.T) {
+	for _, blocks := range []uint64{1, 10, 1 << 32} {
+		s, n := blocks*86_545_430, blocks*1_545_454
+		if !retryHeightCountersOKV1(blocks-1, s, n) || retryHeightCountersOKV1(blocks-1, s+1, n) || retryHeightCountersOKV1(blocks-1, s, n+1) {
+			t.Fatalf("end-of-block envelope at height %d", blocks-1)
+		}
+	}
+	for _, size := range []uint64{55, 56, 65596, 65597} {
+		if treeCounterEnvelopeV1(size, 1, 1<<59) != (size == 56 || size == 65596) {
+			t.Fatalf("singleton envelope at S=%d", size)
+		}
+	}
+}

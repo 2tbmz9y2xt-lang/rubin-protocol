@@ -2290,7 +2290,9 @@ func TestTreeReaderMatchesTreeDatabaseIDV1(t *testing.T) {
 	var expired *Reader
 	mustEnvironment(t, s.View(func(r *Reader) error {
 		expired = r
-		for _, candidate := range [][32]byte{id, {8}, {}} {
+		last := id
+		last[31] ^= 1
+		for _, candidate := range [][32]byte{id, last, {8}, {}} {
 			got, err := r.MatchesTreeDatabaseIDV1(candidate)
 			if err != nil || got != (candidate == id) {
 				t.Fatalf("identity %x: matched=%v err=%v", candidate, got, err)

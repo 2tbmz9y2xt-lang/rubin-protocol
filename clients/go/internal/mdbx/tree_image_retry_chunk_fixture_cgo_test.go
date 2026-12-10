@@ -1657,11 +1657,17 @@ func entryPhaseStageV1(mode uint32) UpdateStage {
 func entryAssuranceV1(t *testing.T, f entryPairV1, mask int, defect string) (key, value []byte) {
 	t.Helper()
 	e := TreeEvidenceV1{OriginalDatabaseID: testTreeHash(0x21), OriginalCurrentID: 41, OriginalLagID: 42, Payload: []byte{0xc1, 0xc2, 0xc3}}
+	if defect == "medium" {
+		e.Payload = make([]byte, 256<<10)
+	}
 	if defect == "large" {
 		e.Payload = make([]byte, MaxMetadataBytes-53)
 	}
 	value, err := e.Encode()
 	mustEnvironment(t, err)
+	if defect == "frame" {
+		value[52]++
+	} // Wrong payload length under its own exact digest.
 	ref := TreeImportReferenceV1{OriginalDatabaseID: e.OriginalDatabaseID, OriginalCurrentID: e.OriginalCurrentID, OriginalLagID: e.OriginalLagID, OriginalRole: TreeOriginalCurrentV1, EvidenceID: sha3.Sum256(value)}
 	key = append([]byte{0x12}, ref.EvidenceID[:]...)
 	treeNativeSeed(t, f.s, 0, key, value)
@@ -1709,7 +1715,7 @@ func TestTreeImageEntryAssuranceV1(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		mask int
-	}{{"FF", 0}, {"FC", 2}, {"CF", 1}, {"CC", 3}, {"absent", 3}, {"encoding", 1}, {"oversize", 2}, {"hash", 2}, {"origin", 1}, {"conflict", 3}, {"conflict-evidence", 3}, {"role", 2}, {"io", 1}, {"unreferenced", 0}} {
+	}{{"FF", 0}, {"FC", 2}, {"CF", 1}, {"CC", 3}, {"absent", 3}, {"encoding", 1}, {"frame", 1}, {"oversize", 2}, {"hash", 2}, {"origin", 1}, {"conflict", 3}, {"conflict-evidence", 3}, {"role", 2}, {"io", 1}, {"unreferenced", 0}} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newEntryPairV1(t)
 			key, value := entryAssuranceV1(t, f, tc.mask, tc.name)
@@ -1747,7 +1753,7 @@ func TestTreeImageEntryAssuranceV1(t *testing.T) {
 				} else {
 					var cause error
 					switch tc.name {
-					case "encoding", "absent", "oversize", "hash":
+					case "encoding", "absent", "oversize", "hash", "frame":
 						cause = errSchema
 					}
 					treeNativeIntegrity(t, out.r.err, operationUpdate, cause)
@@ -1760,6 +1766,36 @@ func TestTreeImageEntryAssuranceV1(t *testing.T) {
 		})
 	}
 }
+
+// Use a later, deliberate descriptor refusal as the arithmetic acceptance oracle.
+// This does not publish counters for an artificial multi-million-entry tree.
+func entryNumericBoundaryV1(t *testing.T, f entryPairV1, key, value []byte, feasible bool) {
+	t.Helper()
+	if feasible {
+		next, err := DecodeTreeAuthorityV1(f.next)
+		mustEnvironment(t, err)
+		next.Authority.Replay.Target.GenesisHash[0] ^= 1
+		f.next = tircEncode(t, next)
+	}
+	treeNativeSeed(t, f.s, 0, key, value)
+	var out tiOutcome
+	ev, err := FixtureSelectedDamage(f.s, f.o, SelectedDamageProbeOnly, 0, nil, func() { out = f.run() })
+	if feasible {
+		entryNextOpenV1(t, f)
+		out.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
+		tiInvalidBatch(t, out.r.err)
+		out.wantCharged = true
+		tiAccountKept(t, out)
+		entryRawV1(t, f.s, 0, key, value)
+	} else {
+		entryTerminalV1(t, f.s, f.o, out, CommitTruthOld, UpdateStagePrewrite)
+		treeNativeIntegrity(t, out.r.err, operationUpdate, nil)
+	}
+	mustEnvironment(t, err)
+	if ev.BeginWrite != 0 || ev.Commits != 0 || ev.OldAborts != 1 || reservationLive(f.o) != 0 {
+		t.Fatal(ev)
+	}
+}
 func TestTreeImageEntryEnvelopeV1(t *testing.T) {
 	for i := range 2 {
 		for _, size := range []uint64{0, 55, 56, 65596, 65597, ^uint64(0)} {
@@ -1767,24 +1803,7 @@ func TestTreeImageEntryEnvelopeV1(t *testing.T) {
 				f := entryPairCountsV1(t, [2]int{1, 1})
 				key := tircCounterKey(f.active[i].g)
 				value := tsCounterLiteral(size, 1)
-				treeNativeSeed(t, f.s, 0, key, value)
-				var out tiOutcome
-				ev, err := FixtureSelectedDamage(f.s, f.o, SelectedDamageProbeOnly, 0, nil, func() { out = f.run() })
-				if size == 56 || size == 65596 {
-					entryNextOpenV1(t, f)
-					tircAssertCommittedV1(t, out.r)
-					entryRawV1(t, f.s, 0, key, value)
-					if ev.Commits != 1 {
-						t.Fatal(ev)
-					}
-				} else {
-					entryTerminalV1(t, f.s, f.o, out, CommitTruthOld, UpdateStagePrewrite)
-					treeNativeIntegrity(t, out.r.err, operationUpdate, nil)
-					if ev.BeginWrite != 0 || ev.Commits != 0 {
-						t.Fatal(ev)
-					}
-				}
-				mustEnvironment(t, err)
+				entryNumericBoundaryV1(t, f, key, value, size == 56 || size == 65596)
 			})
 		}
 	}
@@ -1796,10 +1815,14 @@ func TestTreeImageEntryEvidenceFundingV1(t *testing.T) {
 		name  string
 		mask  int
 		short bool
-	}{{"FF", 0, true}, {"FC", 2, false}, {"CF", 1, false}, {"shared", 3, false}, {"short", 3, true}} {
+	}{{"FF", 0, true}, {"FC", 2, false}, {"CF", 1, false}, {"shared", 3, false}, {"short", 3, true}, {"medium-fit", 3, false}, {"medium-short", 3, true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newEntryPairV1(t)
-			key, value := entryAssuranceV1(t, f, tc.mask, "large")
+			scale := "large"
+			if strings.HasPrefix(tc.name, "medium-") {
+				scale = "medium"
+			}
+			key, value := entryAssuranceV1(t, f, tc.mask, scale)
 			fixed, err := imageFixedBytesV1(uint64(len(f.next)))
 			mustEnvironment(t, err)
 			remaining := fixed + uint64(2*len(value))
@@ -1823,7 +1846,7 @@ func TestTreeImageEntryEvidenceFundingV1(t *testing.T) {
 			if out.allocated >= uint64(len(value)-53) {
 				t.Fatalf("payload-sized allocation: %d bytes", out.allocated)
 			}
-			if tc.name == "short" {
+			if tc.short && tc.mask != 0 {
 				tircAssertPrewriteErrV1(t, out.r, EngineCapacity, -30417)
 				if ev.BeginWrite != 0 || ev.Commits != 0 {
 					t.Fatal(ev)
@@ -1868,20 +1891,42 @@ func TestTreeImageEntryHeightV1(t *testing.T) {
 				}
 				key := tircCounterKey(tr.g)
 				v := tsCounterLiteral(size, count)
+				entryNumericBoundaryV1(t, f, key, v, site == "edge")
+			})
+		}
+	}
+}
+
+func TestTreeImageEntryGenesisEndpointV1(t *testing.T) {
+	for i := range 2 {
+		for _, bad := range []bool{false, true} {
+			t.Run(fmt.Sprintf("role%d/bad=%t", i, bad), func(t *testing.T) {
+				counts := [2]int{1, 1}
+				counts[i] = 0
+				f := entryPairCountsV1(t, counts)
+				tr := f.active[i]
+				b := tr.binding
+				b.Endpoint = testTreeApplied(0, 0, 1)
+				b.Endpoint.BlockHash = b.GenesisHash
+				if bad {
+					b.Endpoint.BlockHash[31] ^= 1
+				}
+				key := tiMetaKey9(0x11, tr.g)
+				v := thcEncodeBinding(t, b)
 				treeNativeSeed(t, f.s, 0, key, v)
 				var out tiOutcome
 				ev, err := FixtureSelectedDamage(f.s, f.o, SelectedDamageProbeOnly, 0, nil, func() { out = f.run() })
-				if site == "edge" {
+				if bad {
+					entryTerminalV1(t, f.s, f.o, out, CommitTruthOld, UpdateStagePrewrite)
+					treeNativeIntegrity(t, out.r.err, operationUpdate, nil)
+					if ev.BeginWrite != 0 || ev.Commits != 0 {
+						t.Fatal(ev)
+					}
+				} else {
 					entryNextOpenV1(t, f)
 					tircAssertCommittedV1(t, out.r)
 					entryRawV1(t, f.s, 0, key, v)
 					if ev.BeginWrite != 1 || ev.Commits != 1 {
-						t.Fatal(ev)
-					}
-				} else {
-					entryTerminalV1(t, f.s, f.o, out, CommitTruthOld, UpdateStagePrewrite)
-					treeNativeIntegrity(t, out.r.err, operationUpdate, nil)
-					if ev.BeginWrite != 0 || ev.Commits != 0 {
 						t.Fatal(ev)
 					}
 				}

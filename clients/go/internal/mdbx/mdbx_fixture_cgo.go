@@ -557,7 +557,7 @@ func fixtureImageMetaFaultV1(s *Store, mode uint32, key, value []byte, run func(
 
 // Select one of the two fixed first-install sentinels.
 func fixtureImageCatalogFaultV1(s *Store, mode uint32, site string, run func()) (ev fixtureLargeEvidence, err error) {
-	if s == nil || s.format.Load() != 3 || run == nil || (mode != 14 && mode != 13 && mode != 7 && mode != 3) {
+	if s == nil || s.format.Load() != 3 || run == nil || (mode != 14 && mode != 13 && mode != 7 && mode != 3 && !(mode == 12 && site == "original-eio")) {
 		return ev, errors.New("invalid IMAGE header drift")
 	}
 	_, tipErr := fixtureTipCursor(s, 1, 999, 0, 0, func() {
@@ -565,6 +565,12 @@ func fixtureImageCatalogFaultV1(s *Store, mode uint32, site string, run func()) 
 		switch site {
 		case "main":
 			rc = C.rubin_image_main_drift_arm(0)
+		case "original-eio":
+			if mode != 12 {
+				err = errors.New("invalid original catalog arm")
+				return
+			}
+			rc = C.rubin_image_main_drift_arm(2)
 		case "main-eio":
 			if mode != 3 && mode != 7 {
 				err = errors.New("invalid catalog crossing")

@@ -423,10 +423,10 @@ func (e *treePublicEntryV1) admitRetryRowsV1(budget *treePairReadBudgetV1, roles
 			return true, treeIntegrity(operationUpdate, err)
 		}
 		if root.Endpoint.Kind == TreeEndpointAppliedV1 {
-			// DecodeRootBindingV1 has checked h <= 0xffffffff, so h+1 and both
-			// end-of-block products fit uint64 (treeDeltaV1.counterRecordOKV1).
-			blocks := root.Endpoint.Height + 1
-			if size > blocks*86_545_430 || count > blocks*1_545_454 {
+			if root.Endpoint.Height == 0 && root.Endpoint.BlockHash != root.GenesisHash {
+				return true, treeIntegrity(operationUpdate, nil)
+			}
+			if !retryHeightCountersOKV1(root.Endpoint.Height, size, count) {
 				return true, treeIntegrity(operationUpdate, nil)
 			}
 		}
@@ -472,6 +472,13 @@ func (e *treePublicEntryV1) admitRetryRowsV1(budget *treePairReadBudgetV1, roles
 		}
 	}
 	return false, nil
+}
+
+// The decoded APPLIED endpoint has h <= 0xffffffff, so both products fit
+// uint64, as in treeDeltaV1.counterRecordOKV1 for an end-of-block state.
+func retryHeightCountersOKV1(height, size, count uint64) bool {
+	blocks := height + 1
+	return size <= blocks*86_545_430 && count <= blocks*1_545_454
 }
 
 func (roles treeRetryRolesV1) unchangedV1(eq func(DBI, []byte) (bool, error)) (bool, error) {
