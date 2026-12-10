@@ -314,16 +314,10 @@ func (st *treeRetryChunkStateV1) runP5TruthV1(newReader func() *Reader, ops tree
 }
 
 func (st *treeRetryChunkStateV1) evalTailP5V1(ops treeImageReadOpsV1, merge *treeImageRangeMergeV1, oldOK, newOK bool) (bool, bool, error) {
-	meta := TreeSchemaV1DBIs()[0]
-	eqOld, err := ops.oldEqual(meta, []byte{2})
+	oldOK, newOK, err := ops.authorityP5V1(st.authorityBytes, oldOK, newOK)
 	if err != nil {
 		return false, false, err
 	}
-	eqNew, err := ops.newEqual(meta, []byte{2}, st.authorityBytes)
-	if err != nil {
-		return false, false, err
-	}
-	oldOK, newOK = all(oldOK, eqOld), all(newOK, eqNew)
 	if st.mode == treeImageModeChunk {
 		untouchedOK, err := merge.finishV1(ops.merge)
 		if err != nil {
@@ -397,7 +391,58 @@ func (e *treePublicEntryV1) retryMetaV1(budget *treePairReadBudgetV1, key []byte
 	return view.value, true, err
 }
 
+// From a prefix with work prev, n more blocks contribute between n and
+// n*2^256 inclusive. The endpoints are uint320 big-endian integers: at
+// the upper edge the high limb is n and all four lower limbs are zero.
+func retryWorkStepOKV1(next, prev [40]byte, n uint64) bool {
+	var low, high [40]byte
+	binary.BigEndian.PutUint64(low[32:], n)
+	binary.BigEndian.PutUint64(high[:8], n)
+	var borrow uint64
+	for off := 32; off >= 0; off -= 8 {
+		word, b := bits.Sub64(binary.BigEndian.Uint64(next[off:]), binary.BigEndian.Uint64(prev[off:]), borrow)
+		binary.BigEndian.PutUint64(next[off:], word)
+		borrow = b
+	}
+	return borrow == 0 && bytes.Compare(next[:], low[:]) >= 0 && bytes.Compare(next[:], high[:]) <= 0
+}
+
+func retryLagOKV1(cur, lag TreeEndpointV1) bool {
+	if cur.Kind == TreeEndpointPreGenesisV1 || cur.Height < 15120 {
+		return lag.Kind == TreeEndpointPreGenesisV1
+	}
+	b := ordinaryEnvelopeLag(cur.Height) - 1
+	if lag.Kind == TreeEndpointPreGenesisV1 {
+		return b < 1440
+	}
+	return lag.Height <= b && b-lag.Height <= 1440 && retryWorkStepOKV1(cur.CumulativeChainwork, lag.CumulativeChainwork, cur.Height-lag.Height)
+}
+
 func (e *treePublicEntryV1) admitRetryRowsV1(budget *treePairReadBudgetV1, roles *treeRetryRolesV1) (bool, error) {
+	if infra, err := e.checkRetryIdentityV1(budget); err != nil {
+		return infra, err
+	}
+	members := [2]treeRoleBoundV1{{role: TreeRoleCurrentV1}, {role: TreeRoleLagV1}}
+	for i, gen := range roles.active {
+		if infra, err := e.admitRetryRoleV1(budget, gen, &members[i]); err != nil {
+			return infra, err
+		}
+	}
+	cur, lag := &members[0], &members[1]
+	ref, err := retryPairReferenceV1(cur, lag)
+	if err != nil {
+		return true, err
+	}
+	if err := e.checkRetryTargetsV1(roles); err != nil {
+		return true, err
+	}
+	if cur.binding.ChainID != roles.chain || cur.binding.GenesisHash != roles.genesis {
+		return false, updateInvalidBatch()
+	}
+	return e.admitRetryEvidenceV1(budget, roles, ref)
+}
+
+func (e *treePublicEntryV1) checkRetryIdentityV1(budget *treePairReadBudgetV1) (bool, error) {
 	id, infra, err := e.retryMetaV1(budget, []byte{3})
 	if err != nil {
 		return infra, err
@@ -405,81 +450,103 @@ func (e *treePublicEntryV1) admitRetryRowsV1(budget *treePairReadBudgetV1, roles
 	if !bytes.Equal(id, e.store.databaseID[:]) {
 		return true, treeIntegrity(operationUpdate, nil)
 	}
-	var chain, genesis [32]byte
-	members := [2]treeRoleBoundV1{{role: TreeRoleCurrentV1}, {role: TreeRoleLagV1}}
-	for i, gen := range roles.active {
-		counter, infra, err := e.retryMetaV1(budget, retryRoleKeyV1(0x10, gen))
-		if err != nil {
-			return infra, err
-		}
-		size, count, err := DecodeLogicalCounterValue(counter)
-		if err != nil || !retryCounterSizeOKV1(size, count) {
-			return true, treeIntegrity(operationUpdate, err)
-		}
-		counters := TreeRoleCountersV1{LogicalStateBytes: size, UTXOCount: count}
-		raw, infra, err := e.retryMetaV1(budget, retryRoleKeyV1(0x11, gen))
-		if err != nil {
-			return infra, err
-		}
-		root, err := DecodeRootBindingV1(raw)
-		if err != nil || root.DatabaseID != e.store.databaseID || !treeRoleShapeOKV1(&root, &counters) || (root.Top.Kind == TreeTopBranchV1 && !retryBranchCountOKV1(root.Top.Node.Depth, count)) {
-			return true, treeIntegrity(operationUpdate, err)
-		}
-		if root.Endpoint.Kind == TreeEndpointAppliedV1 {
-			if (root.Endpoint.Height == 0) != (root.Endpoint.BlockHash == root.GenesisHash) {
-				return true, treeIntegrity(operationUpdate, nil)
-			}
-			if !retryHeightCountersOKV1(root.Endpoint.Height, size, count) {
-				return true, treeIntegrity(operationUpdate, nil)
-			}
-		}
-		members[i].binding = root
-		if i == 0 {
-			chain, genesis = root.ChainID, root.GenesisHash
-		} else if root.ChainID != chain || root.GenesisHash != genesis {
-			return true, treeIntegrity(operationUpdate, nil)
-		}
+	return false, nil
+}
+
+// Validate what the completed counter establishes before doing the binding get.
+func (e *treePublicEntryV1) admitRetryRoleV1(budget *treePairReadBudgetV1, gen uint64, member *treeRoleBoundV1) (bool, error) {
+	counter, infra, err := e.retryMetaV1(budget, retryRoleKeyV1(0x10, gen))
+	if err != nil {
+		return infra, err
 	}
+	size, count, err := DecodeLogicalCounterValue(counter)
+	if err != nil || !retryCounterSizeOKV1(size, count) {
+		return true, treeIntegrity(operationUpdate, err)
+	}
+	counters := TreeRoleCountersV1{LogicalStateBytes: size, UTXOCount: count}
+	raw, infra, err := e.retryMetaV1(budget, retryRoleKeyV1(0x11, gen))
+	if err != nil {
+		return infra, err
+	}
+	err = admitRetryBindingV1(raw, e.store.databaseID, &counters, member)
+	return err != nil, err
+}
+
+func admitRetryBindingV1(raw []byte, dbID [32]byte, counters *TreeRoleCountersV1, member *treeRoleBoundV1) error {
+	root, err := DecodeRootBindingV1(raw)
+	if err != nil {
+		return treeIntegrity(operationUpdate, err)
+	}
+	if root.DatabaseID != dbID || !retryBindingFeasibleV1(&root, counters) {
+		return treeIntegrity(operationUpdate, nil)
+	}
+	member.binding = root
+	ref, roleOK := treePairConditionalV1(member)
+	if !roleOK || (ref != nil && root.Endpoint.Kind == TreeEndpointPreGenesisV1) {
+		return treeIntegrity(operationUpdate, nil)
+	}
+	return nil
+}
+
+func retryBindingFeasibleV1(root *RootBindingV1, c *TreeRoleCountersV1) bool {
+	if !treeRoleShapeOKV1(root, c) {
+		return false
+	}
+	if root.Top.Kind == TreeTopBranchV1 && !retryBranchCountOKV1(root.Top.Node.Depth, c.UTXOCount) {
+		return false
+	}
+	ep := root.Endpoint
+	if ep.Kind != TreeEndpointAppliedV1 {
+		return true
+	}
+	return (ep.Height == 0) == (ep.BlockHash == root.GenesisHash) && retryHeightCountersOKV1(ep.Height, c.LogicalStateBytes, c.UTXOCount) && retryWorkStepOKV1(ep.CumulativeChainwork, [40]byte{}, ep.Height+1)
+}
+
+// Both roles have been read. None of these pair defects can be resolved by a
+// target probe, a proposed origin, or an evidence lookup.
+func retryPairReferenceV1(cur, lag *treeRoleBoundV1) (*TreeImportReferenceV1, error) {
+	if cur.binding.ChainID != lag.binding.ChainID || cur.binding.GenesisHash != lag.binding.GenesisHash {
+		return nil, treeIntegrity(operationUpdate, nil)
+	}
+	stage := treePairStageV1{current: cur, lag: lag}
+	ref, _ := treePairRuleV1(&stage)
+	if stage.status == TreePairDefectiveV1 || !retryLagOKV1(cur.binding.Endpoint, lag.binding.Endpoint) {
+		return nil, treeIntegrity(operationUpdate, nil)
+	}
+	return ref, nil
+}
+
+func (e *treePublicEntryV1) checkRetryTargetsV1(roles *treeRetryRolesV1) error {
 	for _, gen := range roles.target {
 		present, _, err := imageOldPresenceV1(e.old, e.store.dbis, TreeSchemaV1DBIs()[0], retryRoleKeyV1(0x11, gen))
 		if err != nil {
-			return true, err
+			return err
 		}
 		if present {
-			return true, treeIntegrity(operationUpdate, nil)
+			return treeIntegrity(operationUpdate, nil)
 		}
 	}
-	// These pair-local facts need no evidence I/O. Preserve the earlier
-	// row/target checks, and reject a bad proposal before resolving 0x12.
-	for _, member := range members {
-		if member.binding.Endpoint.Kind == TreeEndpointPreGenesisV1 && member.binding.Assurance.Kind != TreeAssuranceFullHistoryV1 {
-			return true, treeIntegrity(operationUpdate, nil)
-		}
+	return nil
+}
+
+func (e *treePublicEntryV1) admitRetryEvidenceV1(budget *treePairReadBudgetV1, roles *treeRetryRolesV1, ref *TreeImportReferenceV1) (bool, error) {
+	if ref == nil {
+		return false, nil
 	}
-	stage := treePairStageV1{current: &members[0], lag: &members[1]}
-	ref, _ := treePairRuleV1(&stage)
-	if stage.status == TreePairDefectiveV1 {
+	roles.evidenceKey[0] = 0x12
+	copy(roles.evidenceKey[1:], ref.EvidenceID[:])
+	raw, infra, err := e.retryMetaV1(budget, roles.evidenceKey[:])
+	if err != nil {
+		return infra, err
+	}
+	// Inspect the outer frame in place. P2/P4/P5 still need the sealed
+	// two-span window for equality against this immutable OLD snapshot.
+	evidence, err := inspectTreeEvidenceV1(raw)
+	if err != nil || sha3.Sum256(raw) != ref.EvidenceID {
+		return true, treeIntegrity(operationUpdate, errSchema)
+	}
+	if !treeEvidenceOrigin(evidence, *ref) {
 		return true, treeIntegrity(operationUpdate, nil)
-	}
-	if chain != roles.chain || genesis != roles.genesis {
-		return false, updateInvalidBatch()
-	}
-	if ref != nil {
-		roles.evidenceKey[0] = 0x12
-		copy(roles.evidenceKey[1:], ref.EvidenceID[:])
-		raw, infra, err := e.retryMetaV1(budget, roles.evidenceKey[:])
-		if err != nil {
-			return infra, err
-		}
-		// Inspect the outer frame in place. P2/P4/P5 still need the sealed
-		// two-span window for equality against this immutable OLD snapshot.
-		evidence, err := inspectTreeEvidenceV1(raw)
-		if err != nil || sha3.Sum256(raw) != ref.EvidenceID {
-			return true, treeIntegrity(operationUpdate, errSchema)
-		}
-		if !treeEvidenceOrigin(evidence, *ref) {
-			return true, treeIntegrity(operationUpdate, nil)
-		}
 	}
 	return false, nil
 }
@@ -506,20 +573,36 @@ func retryHeightCountersOKV1(height, size, count uint64) bool {
 	return size <= blocks*86_545_430 && count <= blocks*1_545_454
 }
 
+// A measured miss ends a writer check, not a crossing check. An actual
+// read failure ends either one with the original error.
+func retryComparisonDoneV1(equal, exhaustive bool, err error) bool {
+	return err != nil || (!equal && !exhaustive)
+}
+
+func retryRoleRowsMatchV1(eq func(DBI, []byte) (bool, error), meta DBI, active, target uint64, exhaustive bool) (bool, error) {
+	same := true
+	for _, key := range [][]byte{retryRoleKeyV1(0x10, active), retryRoleKeyV1(0x11, active), retryRoleKeyV1(0x11, target)} {
+		ok, err := eq(meta, key)
+		if retryComparisonDoneV1(ok, exhaustive, err) {
+			return false, err
+		}
+		same = same && ok
+	}
+	return same, nil
+}
+
 func (roles treeRetryRolesV1) unchangedV1(eq func(DBI, []byte) (bool, error), exhaustive bool) (bool, error) {
 	meta := TreeSchemaV1DBIs()[0]
 	same, err := eq(meta, []byte{3})
-	if err != nil || (!exhaustive && !same) {
+	if retryComparisonDoneV1(same, exhaustive, err) {
 		return false, err
 	}
 	for i, gen := range roles.active {
-		for _, key := range [][]byte{retryRoleKeyV1(0x10, gen), retryRoleKeyV1(0x11, gen), retryRoleKeyV1(0x11, roles.target[i])} {
-			ok, err := eq(meta, key)
-			if err != nil || (!exhaustive && !ok) {
-				return false, err
-			}
-			same = same && ok
+		ok, err := retryRoleRowsMatchV1(eq, meta, gen, roles.target[i], exhaustive)
+		if retryComparisonDoneV1(ok, exhaustive, err) {
+			return false, err
 		}
+		same = same && ok
 	}
 	if roles.evidenceKey[0] != 0 {
 		ok, err := eq(meta, roles.evidenceKey[:])

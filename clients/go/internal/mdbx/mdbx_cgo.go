@@ -5151,52 +5151,60 @@ func treeEmptyCensus(txn *C.MDBX_txn, dbis [9]C.MDBX_dbi, cfg ConfigV1, id [32]b
 	return treeControlRows(txn, dbis[0], cfg, id, op)
 }
 
-// Recognize the same directory as the factory without opening another environment
-// or creating a family. Named families must resolve to this Store's handles.
-func imageCatalogMatchesV1(txn *C.MDBX_txn, dbis [9]C.MDBX_dbi, exhaustive bool) (bool, error) {
-	// Accumulate measured catalog misses; a later real MDBX failure still
-	// prevents a complete snapshot, including after both P5 predicates are false.
-	measuredMiss := func(err error) bool {
-		engine, ok := err.(*EngineError)
-		return ok && validTreeIntegrityTerminal(engine)
-	}
-	err := treeMainCount(txn, uint64(len(dbis)), operationUpdate)
-	if err != nil && !measuredMiss(err) {
-		return false, err
-	}
-	match := err == nil
-	if !match && !exhaustive {
+// The two factory primitives report a measured shape mismatch with this exact
+// terminal. Never collapse other native errors into a negative observation.
+func imageCatalogObservationV1(err error) (bool, error) {
+	if engine, ok := err.(*EngineError); ok && validTreeIntegrityTerminal(engine) {
 		return false, nil
 	}
-	// Looking up a missing name through dbi_open alone can report DBS_FULL
-	// when all nine slots are in use. First establish actual name presence in
-	// this snapshot; never translate a native open failure into absence.
+	return err == nil, err
+}
+
+// Check physical presence before open: a missing name can yield DBS_FULL
+// instead of NOTFOUND when the nine handle slots are already occupied.
+func imageNamedFamilyMatchesV1(txn *C.MDBX_txn, main, expected C.MDBX_dbi, d DBI) (bool, error) {
+	row, err := updateNativeImage(txn, main, []byte(d.Name))
+	if err != nil || !row.present {
+		return false, err
+	}
+	named, err := treeOpenFamily(txn, d, false, operationUpdate)
+	if err != nil {
+		return imageCatalogObservationV1(err)
+	}
+	return named == expected, nil
+}
+
+// A writer checks only its required shape. A crossing keeps probing after a
+// measured miss so a reached later native error is retained as ReadbackCause.
+func imageCatalogMatchesV1(txn *C.MDBX_txn, dbis [9]C.MDBX_dbi, exhaustive bool) (bool, error) {
+	match, err := imageCatalogObservationV1(treeMainCount(txn, uint64(len(dbis)), operationUpdate))
+	if err != nil || (!match && !exhaustive) {
+		return false, err
+	}
 	var main C.MDBX_dbi
 	if rc := int(C.mdbx_dbi_open(txn, nil, C.MDBX_DB_DEFAULTS, &main)); rc != codeSuccess {
 		return false, nativeError(operationUpdate, rc)
 	}
+	return imageNamedFamiliesMatchV1(txn, main, dbis, match, exhaustive)
+}
+
+func imageNamedFamiliesMatchV1(txn *C.MDBX_txn, main C.MDBX_dbi, dbis [9]C.MDBX_dbi, match, exhaustive bool) (bool, error) {
 	for i, d := range TreeSchemaV1DBIs() {
-		row, err := updateNativeImage(txn, main, []byte(d.Name))
-		if err != nil {
+		same, err := imageNamedFamilyMatchesV1(txn, main, dbis[i], d)
+		if err != nil || (!same && !exhaustive) {
 			return false, err
 		}
-		if !row.present {
-			if !exhaustive {
-				return false, nil
-			}
-			match = false
-			continue
-		}
-		named, err := treeOpenFamily(txn, d, false, operationUpdate)
-		if err != nil && !measuredMiss(err) {
-			return false, err
-		}
-		match = match && err == nil && named == dbis[i]
-		if !match && !exhaustive {
-			return false, nil
-		}
+		match = match && same
 	}
 	return match, nil
+}
+
+// Only meta can contain rows on either side of first install.
+func imageExpectedEntriesV1(rank int, meta uint64) uint64 {
+	if rank == 0 {
+		return meta
+	}
+	return 0
 }
 
 // imageFamilyCountsV1 complements the six-record first-install stream. The
@@ -5209,17 +5217,18 @@ func imageFamilyCountsV1(txn *C.MDBX_txn, dbis [9]C.MDBX_dbi, expectedMeta uint6
 		if rc := int(C.mdbx_dbi_stat(txn, dbi, &stat, C.size_t(unsafe.Sizeof(stat)))); rc != codeSuccess {
 			return false, false, nativeError(operationUpdate, rc)
 		}
-		if rank == 0 {
-			old, next = stat.ms_entries == 3, stat.ms_entries == 10
-		} else if stat.ms_entries != 0 {
-			old, next = false, false
-		}
-		if expectedMeta != 0 && ((rank == 0 && uint64(stat.ms_entries) != expectedMeta) || (rank != 0 && stat.ms_entries != 0)) {
+		entries := uint64(stat.ms_entries)
+		old = old && entries == imageExpectedEntriesV1(rank, 3)
+		next = next && entries == imageExpectedEntriesV1(rank, 10)
+		if expectedMeta != 0 && entries != imageExpectedEntriesV1(rank, expectedMeta) {
 			return false, false, nil
 		}
 	}
 	catalog, err := imageCatalogMatchesV1(txn, dbis, expectedMeta == 0)
-	return old && catalog, next && catalog, err
+	if !catalog {
+		return false, false, err
+	}
+	return old, next, err
 }
 
 func initializeTreeSchema(txn *C.MDBX_txn, encoded []byte, id [32]byte) ([9]C.MDBX_dbi, error) {

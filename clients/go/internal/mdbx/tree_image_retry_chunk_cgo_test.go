@@ -91,12 +91,13 @@ func TestTreeImageRetryAndChunkCommitV1(t *testing.T) {
 	var activeRows [5]Mutation
 	for i := range 2 {
 		gen := uint64(i + 1)
-		height := uint64(5 - i)
+		height := [2]uint64{15840, 5}[i]
 		tag := byte(0x41 + i)
 		frame := tdFrame(uint64(71+i), 0, make([]byte, i))
 		metaBlock := TreeBlockV1{TxCount: 1, EventCount: 1, Generated: [16]byte{0: 5}}
 		op := tsCoveredDelta(t, height, tag, metaBlock, []TreeEventV1{tsCreate(tag, 0, 0, 148, uint32(len(frame)))}, frame)
 		op.Primitives[0].Generation = gen
+		op.Primitives[0].Endpoint.CumulativeChainwork = eisWork(height)
 		tsCover(&op, metaBlock)
 		tircAssertCommittedV1(t, tsRun(t, s, o, TreeOperation, op))
 		key, value := tdUTXOKey(gen, tdTxid(tag), 0), tdFormed(frame, height, 1)
@@ -873,6 +874,28 @@ func waitImageCallLockedV1(frame []byte, returned <-chan struct{}) bool {
 }
 
 // Arithmetic only: these counter boundaries do not stand in for tree rows.
+// Arithmetic only: at maxAuthorityHeight the upper edge is 2^288,
+// not a truncated uint256. The relative edge also borrows across four limbs.
+func TestTreeImageEntryWorkStepV1(t *testing.T) {
+	for _, n := range []uint64{1, 15835, 1 << 32} {
+		var upper [40]byte
+		binary.BigEndian.PutUint64(upper[:8], n)
+		above := upper
+		above[39] = 1
+		for _, tc := range []struct {
+			next, prev [40]byte
+			ok         bool
+		}{
+			{thcWork(n - 1), [40]byte{}, false}, {thcWork(n), [40]byte{}, true}, {upper, [40]byte{}, true}, {above, [40]byte{}, false},
+			{above, thcWork(1), true}, {upper, thcWork(1), true}, {thcWork(1), upper, false},
+		} {
+			if retryWorkStepOKV1(tc.next, tc.prev, n) != tc.ok {
+				t.Fatalf("n=%d next=%x prev=%x want %t", n, tc.next, tc.prev, tc.ok)
+			}
+		}
+	}
+}
+
 func TestTreeImageEntryNumericEdgesV1(t *testing.T) {
 	for _, blocks := range []uint64{1, 10, 1 << 32} {
 		s, n := blocks*86_545_430, blocks*1_545_454

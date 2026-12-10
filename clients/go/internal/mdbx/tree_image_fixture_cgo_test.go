@@ -1989,6 +1989,15 @@ func tiCheckOutcomePart(t *testing.T, outcome string, got, wantPrimary error) {
 	}
 }
 
+func entryRefuseOpenV1(t *testing.T, path string, id [32]byte) {
+	t.Helper()
+	r, err := OpenTreeV1(path, environmentConfig(), id)
+	if r != nil {
+		t.Fatal("factory accepted damaged catalog")
+	}
+	treeNativeIntegrity(t, err, operationOpen, nil)
+}
+
 func TestTreeImageEntryFirstCensusV1(t *testing.T) {
 	for _, mode := range []uint32{14, 13, 7, 3} {
 		for _, site := range []string{"extra-counter", "target-binding", "outside-ranges", "changed-identity", "headers", "main"} {
@@ -2022,61 +2031,30 @@ func TestTreeImageEntryFirstCensusV1(t *testing.T) {
 					})
 					mustEnvironment(t, tipErr)
 				}
-				want := CommitTruthOld
-				if mode == 3 || mode == 7 {
-					want = CommitTruthUnknown
+				entryDriftOutcomeV1(t, s, o, out, mode, ev, err)
+				if site == "main" && mode != 13 || site == "headers" && (mode == 14 || mode == 7) {
+					entryRefuseOpenV1(t, path, id)
+					return
 				}
-				entryTerminalV1(t, s, o, out, want, entryPhaseStageV1(mode))
+				if site != "headers" && mode != 13 {
+					return
+				}
+				r, err := OpenTreeV1(path, environmentConfig(), id)
 				mustEnvironment(t, err)
-				var commits uint32
-				if want == CommitTruthUnknown {
-					commits = 1
-					tircAssertCrossingCommitV1(t, s, out.r, want, nil)
-				} else {
-					stage, diag := UpdateStagePrewrite, "OLD/write snapshot mismatch"
-					if mode == 13 {
-						stage, diag = UpdateStageWriteStartedDefinitelyPrecommit, "final update image mismatch"
-					}
-					out.r.tuple(t, want, stage, -1)
-					treeNativeError(t, out.r.err, operationUpdate, EngineStateMismatch, codeProblem, diag, nil)
-				}
-				if ev.drift != 1 || ev.commits != commits {
-					t.Fatalf("drift=%d commits=%d want 1,%d", ev.drift, ev.commits, commits)
-				}
-				if site == "main" && mode != 13 {
-					r, err := OpenTreeV1(path, environmentConfig(), id)
-					if r != nil {
-						t.Fatal("extra main row accepted on reopen")
-					}
-					treeNativeIntegrity(t, err, operationOpen, nil)
-				} else if site == "headers" {
+				defer r.Close()
+				if site == "headers" {
 					key := [32]byte{0x93}
-					r, openErr := OpenTreeV1(path, environmentConfig(), id)
-					switch mode {
-					case 14, 7:
-						if r != nil {
-							t.Fatal("surplus hash-global row admitted on absent authority")
-						}
-						treeNativeIntegrity(t, openErr, operationOpen, nil)
-					default:
-						mustEnvironment(t, openErr)
-						defer r.Close()
-						var v []byte
-						if mode == 3 {
-							v = []byte{0x7f}
-						}
-						entryRawV1(t, r, 3, key[:], v)
-						entryRawV1(t, r, 2, key[:], nil)
-						if mode == 13 {
-							entryRawV1(t, r, 0, []byte{2}, nil)
-						}
+					var v []byte
+					if mode == 3 {
+						v = []byte{0x7f}
 					}
-				} else if mode == 13 {
-					r, err := OpenTreeV1(path, environmentConfig(), id)
-					mustEnvironment(t, err)
-					defer r.Close()
-					entryRawV1(t, r, 0, []byte{2}, nil)
+					entryRawV1(t, r, 3, key[:], v)
+					entryRawV1(t, r, 2, key[:], nil)
+				} else {
 					entryRawV1(t, r, 0, []byte{3}, id[:])
+				}
+				if mode == 13 {
+					entryRawV1(t, r, 0, []byte{2}, nil)
 				}
 			})
 		}
@@ -2228,11 +2206,7 @@ func TestTreeImageEntryMainOriginalV1(t *testing.T) {
 			if replays != 0 || ev.BeginWrite != 0 || ev.Commits != 0 || ev.OldAborts != 1 {
 				t.Fatal(ev)
 			}
-			r, err := OpenTreeV1(path, environmentConfig(), id)
-			if r != nil {
-				t.Fatal("factory accepted extra main row")
-			}
-			treeNativeIntegrity(t, err, operationOpen, nil)
+			entryRefuseOpenV1(t, path, id)
 		})
 	}
 }
@@ -2252,11 +2226,7 @@ func TestTreeImageEntryCatalogReadbackCauseV1(t *testing.T) {
 			if ev.drift != 1 || ev.commits != 1 || ev.gets != 1 {
 				t.Fatal(ev)
 			}
-			r, err := OpenTreeV1(path, environmentConfig(), id)
-			if r != nil {
-				t.Fatal("durable sentinel missing")
-			}
-			treeNativeIntegrity(t, err, operationOpen, nil)
+			entryRefuseOpenV1(t, path, id)
 		})
 	}
 }
@@ -2297,13 +2267,10 @@ func TestTreeImageEntryOriginalCatalogSourceV1(t *testing.T) {
 			if replay != 0 || counts.BeginOld != 1 || counts.BeginWrite != 0 || ev.commits != 0 || ev.aborts != 1 {
 				t.Fatal(counts, ev)
 			}
-			r, err := OpenTreeV1(path, environmentConfig(), id)
 			if site == "surplus" {
-				if r != nil {
-					t.Fatal("durable sentinel missing")
-				}
-				treeNativeIntegrity(t, err, operationOpen, nil)
+				entryRefuseOpenV1(t, path, id)
 			} else {
+				r, err := OpenTreeV1(path, environmentConfig(), id)
 				mustEnvironment(t, err)
 				mustEnvironment(t, r.Close())
 			}

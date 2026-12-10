@@ -549,11 +549,23 @@ func fixtureImageMetaArmV1(s *Store, key, value []byte) C.int {
 	return rc
 }
 
+func imageFixtureReadyV1(s *Store, run func()) bool {
+	return s != nil && s.format.Load() == 3 && run != nil
+}
+
+func imageDriftPhaseV1(mode uint32) bool {
+	switch mode {
+	case 14, 13, 7, 3:
+		return true
+	}
+	return false
+}
+
 // fixtureImageMetaFaultV1 reuses the serialized physical drift at the existing
 // section or crossing site. Only format-3 identity, counter and binding rows
 // can be armed. A nil replacement selects deletion, not an empty value.
 func fixtureImageMetaFaultV1(s *Store, mode uint32, key, value []byte, run func()) (ev fixtureLargeEvidence, err error) {
-	if s == nil || s.format.Load() != 3 || run == nil || (mode != 14 && mode != 13 && mode != 7 && mode != 3) || !imageMetaArmShapeV1(key, value) {
+	if !imageFixtureReadyV1(s, run) || !imageDriftPhaseV1(mode) || !imageMetaArmShapeV1(key, value) {
 		return ev, errors.New("invalid IMAGE meta drift")
 	}
 	_, tipErr := fixtureTipCursor(s, 1, 999, 0, 0, func() {
@@ -567,33 +579,11 @@ func fixtureImageMetaFaultV1(s *Store, mode uint32, key, value []byte, run func(
 
 // Select one of the two fixed first-install sentinels.
 func fixtureImageCatalogFaultV1(s *Store, mode uint32, site string, run func()) (ev fixtureLargeEvidence, err error) {
-	if s == nil || s.format.Load() != 3 || run == nil || (mode != 14 && mode != 13 && mode != 7 && mode != 3 && !(mode == 12 && site == "original-eio")) {
+	if !imageFixtureReadyV1(s, run) || !(imageDriftPhaseV1(mode) || (mode == 12 && site == "original-eio")) {
 		return ev, errors.New("invalid IMAGE header drift")
 	}
 	_, tipErr := fixtureTipCursor(s, 1, 999, 0, 0, func() {
-		var rc C.int
-		switch site {
-		case "main":
-			rc = C.rubin_image_main_drift_arm(0)
-		case "original-eio":
-			if mode != 12 {
-				err = errors.New("invalid original catalog arm")
-				return
-			}
-			rc = C.rubin_image_main_drift_arm(2)
-		case "main-eio":
-			if mode != 3 && mode != 7 {
-				err = errors.New("invalid catalog crossing")
-				return
-			}
-			rc = C.rubin_image_main_drift_arm(1)
-		case "headers":
-			rc = C.rubin_image_header_drift_arm(s.dbis[3])
-		default:
-			err = errors.New("unknown catalog arm")
-			return
-		}
-		if err = fixtureResult(operationInit, int(rc)); err == nil {
+		if err = armImageCatalogV1(s, mode, site); err == nil {
 			key := [32]byte{0x93}
 			ev, err = fixtureLargeFault(s, mode, 3, key[:], run)
 		}
@@ -601,9 +591,39 @@ func fixtureImageCatalogFaultV1(s *Store, mode uint32, site string, run func()) 
 	return ev, errors.Join(tipErr, err)
 }
 
+func armImageCatalogV1(s *Store, mode uint32, site string) error {
+	var rc C.int
+	switch site {
+	case "main":
+		rc = C.rubin_image_main_drift_arm(0)
+	case "original-eio":
+		if mode != 12 {
+			return errors.New("invalid original catalog arm")
+		}
+		rc = C.rubin_image_main_drift_arm(2)
+	case "main-eio":
+		if mode != 3 && mode != 7 {
+			return errors.New("invalid catalog crossing")
+		}
+		rc = C.rubin_image_main_drift_arm(1)
+	case "headers":
+		rc = C.rubin_image_header_drift_arm(s.dbis[3])
+	default:
+		return errors.New("unknown catalog arm")
+	}
+	return fixtureResult(operationInit, int(rc))
+}
+
+func imageLateKeysOKV1(evidence, key, value []byte) bool {
+	if evidence != nil && (len(evidence) != 33 || evidence[0] != 0x12) {
+		return false
+	}
+	return key == nil || imageMetaArmShapeV1(key, value)
+}
+
 // Arm only the fixed last family or the named evidence row in the selected phase.
 func fixtureImageLateV1(s *Store, mode uint32, evidence, key, value []byte, header bool, run func()) (ev fixtureLargeEvidence, err error) {
-	if s == nil || s.format.Load() != 3 || run == nil || (mode != 14 && mode != 13 && mode != 7 && mode != 3) || (evidence != nil && (len(evidence) != 33 || evidence[0] != 0x12)) || (key != nil && !imageMetaArmShapeV1(key, value)) {
+	if !imageFixtureReadyV1(s, run) || !imageDriftPhaseV1(mode) || !imageLateKeysOKV1(evidence, key, value) {
 		return ev, errors.New("invalid IMAGE late read")
 	}
 	_, armErr := fixtureTipCursor(s, 1, 999, 0, 0, func() {
@@ -638,22 +658,30 @@ func fixtureImageRenameNodeV1(s *Store) error {
 }
 
 func imageMetaArmShapeV1(key, value []byte) bool {
-	if len(key) == 33 && key[0] == 0x12 {
-		return value == nil || len(value) == 56
+	lo, hi, ok := imageMetaArmWidthsV1(key)
+	return ok && (value == nil || (len(value) >= lo && len(value) <= hi))
+}
+
+// Validate the full key even for a deletion. No zero generation or unlisted
+// key class is admissible just because the replacement is nil.
+func imageMetaArmWidthsV1(key []byte) (int, int, bool) {
+	switch len(key) {
+	case 33:
+		return 56, 56, key[0] == 0x12
+	case 1:
+		return 32, 32, key[0] == 3
+	case 9:
+		if binary.BigEndian.Uint64(key[1:]) == 0 {
+			break
+		}
+		switch key[0] {
+		case 0x10:
+			return 16, 16, true
+		case 0x11:
+			return 133, 328, true
+		}
 	}
-	if len(key) == 1 && key[0] == 3 {
-		return value == nil || len(value) == 32
-	}
-	if len(key) != 9 || binary.BigEndian.Uint64(key[1:]) == 0 {
-		return false
-	}
-	switch key[0] {
-	case 0x10:
-		return value == nil || len(value) == 16
-	case 0x11:
-		return value == nil || len(value) >= 133 && len(value) <= 328
-	}
-	return false
+	return 0, 0, false
 }
 
 func fixtureTipCloseFault() error {

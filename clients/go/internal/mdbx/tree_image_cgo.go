@@ -113,6 +113,11 @@ func (e *treePublicEntryV1) publicationDispatchV1(lane bool, saved error, public
 		}
 		return e.dispatchPresentImageV1(oldRaw, inspectedHash, publication)
 	}
+	return e.dispatchAbsentImageV1(firstInstallOK, publication)
+}
+
+func (e *treePublicEntryV1) dispatchAbsentImageV1(firstInstallOK bool, publication *TreeImagePublicationV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
+	s := e.store
 	if publication.Tag == 1 {
 		catalog, err := imageCatalogMatchesV1(e.old, s.dbis, false)
 		if !catalog || err != nil {
@@ -440,6 +445,21 @@ func evalImageRowP5V1(row Mutation, ops treeImageReadOpsV1, oldOK, newOK bool) (
 
 // evalImageTailP5V1 checks BOTH predicates on meta key 0x02 and across 16 owned ranges.
 func evalImageTailP5V1(authorityBytes []byte, ops treeImageReadOpsV1, oldOK, newOK bool) (bool, bool, error) {
+	oldOK, newOK, err := ops.authorityP5V1(authorityBytes, oldOK, newOK)
+	if err != nil {
+		return false, false, err
+	}
+	rangesOK, err := allImageRangesEmptyV1(ops.rangeEmpty)
+	if err != nil {
+		return false, false, err
+	}
+	oldCounts, newCounts, err := ops.familyCounts()
+	return oldOK && rangesOK && oldCounts, newOK && rangesOK && newCounts, err
+}
+
+// Compare both authority images on the single readback transaction, even if
+// an earlier row has already ruled out one or both shapes.
+func (ops treeImageReadOpsV1) authorityP5V1(authorityBytes []byte, oldOK, newOK bool) (bool, bool, error) {
 	meta := TreeSchemaV1DBIs()[0]
 	eqOld, err := ops.oldEqual(meta, []byte{2})
 	if err != nil {
@@ -449,13 +469,7 @@ func evalImageTailP5V1(authorityBytes []byte, ops treeImageReadOpsV1, oldOK, new
 	if err != nil {
 		return false, false, err
 	}
-	oldOK, newOK = oldOK && eqOld, newOK && eqNew
-	rangesOK, err := allImageRangesEmptyV1(ops.rangeEmpty)
-	if err != nil {
-		return false, false, err
-	}
-	oldCounts, newCounts, err := ops.familyCounts()
-	return oldOK && rangesOK && oldCounts, newOK && rangesOK && newCounts, err
+	return oldOK && eqOld, newOK && eqNew, nil
 }
 
 // allImageRangesEmptyV1 scans ranks 1, 2, 7, and 8 for generations 1..4 without early exit.
