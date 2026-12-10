@@ -1226,7 +1226,7 @@ func entryTerminalV1(t *testing.T, s *Store, o *OperationReservationOwner, out t
 		return TreeImagePublicationV1{}, errors.New("unexpected planner")
 	})
 	out.r.tuple(t, truth, stage, -1)
-	if err := tiReturnedAt(t, next, truth); called || err == nil || err != out.r.err {
+	if err := tiReturnedAt(t, next, truth); called || err == nil || !sameError(err, out.r.err) {
 		t.Fatalf("next IMAGE error %v, want retained %v", err, out.r.err)
 	}
 	out.wantCharged = true
@@ -1341,6 +1341,7 @@ func entryPairCountsV1(t *testing.T, counts [2]int, keys ...[36]byte) entryPairV
 	t.Helper()
 	return entrySeedPairV1(t, counts, [2]int64{15840, 5}, keys...)
 }
+
 func entrySeedPairV1(t *testing.T, counts [2]int, heights [2]int64, keys ...[36]byte) entryPairV1 {
 	t.Helper()
 	return entryBuildPairV1(t, func(i int, gen uint64) *treeRoleTreeV1 {
@@ -1371,6 +1372,7 @@ func entryBuildPairV1(t *testing.T, build func(int, uint64) *treeRoleTreeV1) ent
 	treeNativeSeed(t, s, 0, tircCounterKey(19), tsCounterLiteral(31, 2))
 	return f
 }
+
 func (f entryPairV1) run() tiOutcome {
 	return tircRunPub(f.s, f.o, 0, 1, f.next, 1, []treeImageRecordLaw{tircCounterRec(13, 14, false, make([]byte, 16))})
 }
@@ -1758,7 +1760,7 @@ func entryNextOpenV1(t *testing.T, f entryPairV1) {
 	t.Helper()
 	marker := errors.New("next planner")
 	next := tiCall(f.s, f.o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) { return TreeImagePublicationV1{}, marker })
-	if tiReturned(t, next) != marker {
+	if !sameError(tiReturned(t, next), marker) {
 		t.Fatal("unexpected terminal handle")
 	}
 }
@@ -1885,6 +1887,7 @@ func entryNumericBoundaryV1(t *testing.T, f entryPairV1, key, value []byte, feas
 		t.Fatal(ev)
 	}
 }
+
 func TestTreeImageEntryEnvelopeV1(t *testing.T) {
 	for i := range 2 {
 		for _, size := range []uint64{0, 55, 56, 308, 309, 310, 311, 65593, 65594, 65595, 65596, 65597, ^uint64(0)} {
@@ -1979,6 +1982,7 @@ func entryRoleHeightV1(t *testing.T, i int, h int64, counts [2]int) entryPairV1 
 	heights[i] = h
 	return entrySeedPairV1(t, counts, heights)
 }
+
 func TestTreeImageEntryHeightV1(t *testing.T) {
 	for i := range 2 {
 		for _, site := range []string{"edge", "size", "count"} {
@@ -2174,8 +2178,19 @@ func TestTreeImageEntryHistoricalIDsV1(t *testing.T) {
 				cur, lag uint64
 				possible bool
 			}{
-				{1, 2, false}, {2, 3, false}, {3, 4, true}, {11, 12, true}, {12, 13, !local}, {13, 14, !local}, {41, 42, !local},
-				{3, 12, false}, {12, 4, false}, {42, 41, false}, {last - 2, last - 1, !local}, {last - 1, last, false}, {last, 1, false},
+				{1, 2, false},
+				{2, 3, false},
+				{3, 4, true},
+				{11, 12, true},
+				{12, 13, !local},
+				{13, 14, !local},
+				{41, 42, !local},
+				{3, 12, false},
+				{12, 4, false},
+				{42, 41, false},
+				{last - 2, last - 1, !local},
+				{last - 1, last, false},
+				{last, 1, false},
 			} {
 				t.Run(fmt.Sprintf("role%d/%d-%d/local=%t", role, tc.cur, tc.lag, local), func(t *testing.T) {
 					f := newEntryPairV1(t)
@@ -2260,8 +2275,10 @@ func TestTreeImageEntryUniversalCounterV1(t *testing.T) {
 			s, n uint64
 			bad  bool
 		}{
-			{"count-edge", 56 * maxN, maxN, false}, {"count-over", 56 * (maxN + 1), maxN + 1, true},
-			{"size-edge", maxS, maxN, false}, {"size-over", maxS + 1, maxN, true},
+			{"count-edge", 56 * maxN, maxN, false},
+			{"count-over", 56 * (maxN + 1), maxN + 1, true},
+			{"size-edge", maxS, maxN, false},
+			{"size-over", maxS + 1, maxN, true},
 		} {
 			t.Run(fmt.Sprintf("role%d/%s", i, tc.name), func(t *testing.T) {
 				f := newEntryPairV1(t)
@@ -2306,8 +2323,17 @@ func TestTreeImageEntrySuffixGrowthV1(t *testing.T) {
 			mask int
 			bad  bool
 		}{
-			{"below", limit - 1, 0, false}, {"edge", limit, 0, false}, {"over", limit + 1, 0, true}, {"equal", lagS, 0, false}, {"decrease", lagS - 1, 0, false},
-			{"cur-import", limit + 1, 1, false}, {"lag-import", limit + 1, 2, false}, {"both-import", limit + 1, 3, true}, {"shared-edge", limit, 3, false}, {"shared-equal", lagS, 3, false}, {"shared-decrease", lagS - 1, 3, false},
+			{"below", limit - 1, 0, false},
+			{"edge", limit, 0, false},
+			{"over", limit + 1, 0, true},
+			{"equal", lagS, 0, false},
+			{"decrease", lagS - 1, 0, false},
+			{"cur-import", limit + 1, 1, false},
+			{"lag-import", limit + 1, 2, false},
+			{"both-import", limit + 1, 3, true},
+			{"shared-edge", limit, 3, false},
+			{"shared-equal", lagS, 3, false},
+			{"shared-decrease", lagS - 1, 3, false},
 		} {
 			t.Run(fmt.Sprintf("p%d/%s", p, tc.name), func(t *testing.T) {
 				f := entrySeedPairV1(t, [2]int{2, 2}, [2]int64{15840, p})
@@ -2364,14 +2390,26 @@ func TestTreeImageEntryFirstWorkWindowV1(t *testing.T) {
 			work   [40]byte
 			bad    bool
 		}{
-			{"even", 1, thcWork(2), false}, {"odd", 1, thcWork(3), true},
-			{"wide-exact", 2, aMinusOne, false}, {"wide-hole", 2, wide(1, 2), true}, {"wide-residue", 2, wide(1, 3), true},
-			{"import-exact", 2, aMinusOne, false}, {"import-hole", 2, wide(1, 2), true}, {"import-residue", 2, wide(1, 3), true},
-			{"multi-limb", 2, threeHalves, false}, {"target-one", 2, wide(3, 0), false}, {"adjacent-to-max", 0, aMinusOne, true},
-			{"last-exact", 10079, thcWork(10080), false}, {"last-residue", 10079, thcWork(10081), true},
-			{"retarget", 10080, thcWork(10082), false}, {"after", 10081, thcWork(10083), true}, {"after-even", 10081, thcWork(10082), false},
-			{"partial-gcd", 10101, thcWork(10124), false}, {"partial-odd", 10101, thcWork(10125), true},
-			{"second-end", 20159, thcWork(20160), false}, {"second-end-over", 20159, thcWork(20161), true},
+			{"even", 1, thcWork(2), false},
+			{"odd", 1, thcWork(3), true},
+			{"wide-exact", 2, aMinusOne, false},
+			{"wide-hole", 2, wide(1, 2), true},
+			{"wide-residue", 2, wide(1, 3), true},
+			{"import-exact", 2, aMinusOne, false},
+			{"import-hole", 2, wide(1, 2), true},
+			{"import-residue", 2, wide(1, 3), true},
+			{"multi-limb", 2, threeHalves, false},
+			{"target-one", 2, wide(3, 0), false},
+			{"adjacent-to-max", 0, aMinusOne, true},
+			{"last-exact", 10079, thcWork(10080), false},
+			{"last-residue", 10079, thcWork(10081), true},
+			{"retarget", 10080, thcWork(10082), false},
+			{"after", 10081, thcWork(10083), true},
+			{"after-even", 10081, thcWork(10082), false},
+			{"partial-gcd", 10101, thcWork(10124), false},
+			{"partial-odd", 10101, thcWork(10125), true},
+			{"second-end", 20159, thcWork(20160), false},
+			{"second-end-over", 20159, thcWork(20161), true},
 		} {
 			t.Run(fmt.Sprintf("role%d/%s", role, tc.name), func(t *testing.T) {
 				heights := [2]int64{tc.height, int64(ordinaryEnvelopeLag(uint64(tc.height))) - 1}
@@ -2408,10 +2446,15 @@ func TestTreeImageEntryWindowModelV1(t *testing.T) {
 		c, l        uint64
 		single, bad bool
 	}{
-		{"min", 15120, 0, 15121, 1, true, false}, {"min-plus-one", 15120, 0, 15122, 1, true, true},
-		{"prefix", 15120, 0, 20162, 1, false, false}, {"prefix-lag-only", 15120, 0, 20162, 2, false, true}, {"prefix-new-min", 15120, 0, 25201, 2, false, false},
-		{"residue", 15120, 0, 35281, 3, false, false}, {"residue-miss", 15120, 0, 35281, 2, false, true},
-		{"intermediate", 30240, 15120, 40321, 20162, false, false}, {"intermediate-miss", 30240, 15120, 35282, 20162, false, true},
+		{"min", 15120, 0, 15121, 1, true, false},
+		{"min-plus-one", 15120, 0, 15122, 1, true, true},
+		{"prefix", 15120, 0, 20162, 1, false, false},
+		{"prefix-lag-only", 15120, 0, 20162, 2, false, true},
+		{"prefix-new-min", 15120, 0, 25201, 2, false, false},
+		{"residue", 15120, 0, 35281, 3, false, false},
+		{"residue-miss", 15120, 0, 35281, 2, false, true},
+		{"intermediate", 30240, 15120, 40321, 20162, false, false},
+		{"intermediate-miss", 30240, 15120, 35282, 20162, false, true},
 		// n=26700,l=11040: excesses divisible by W. The shared cut and
 		// trailing progressions change the quotient by 19 and 109. With no
 		// whole window between them, 19 is reachable but 1 is not.
@@ -2458,8 +2501,11 @@ func TestTreeImageEntryWindowWidePairV1(t *testing.T) {
 		h, p, cHalf, lHalf, offset int64
 		single, bad                bool
 	}{
-		{"upper", 15120, 0, 2 * 15121, 2, 0, true, false}, {"upper-minus-one", 15120, 0, 2 * 15121, 2, -1, true, true},
-		{"half", 15840, 2, 15841, 3, 0, false, false}, {"half-lag-only", 15840, 2, 15841, 6, 0, false, true}, {"whole-first-spent", 15840, 2, 20160, 6, 0, false, true},
+		{"upper", 15120, 0, 2 * 15121, 2, 0, true, false},
+		{"upper-minus-one", 15120, 0, 2 * 15121, 2, -1, true, true},
+		{"half", 15840, 2, 15841, 3, 0, false, false},
+		{"half-lag-only", 15840, 2, 15841, 6, 0, false, true},
+		{"whole-first-spent", 15840, 2, 20160, 6, 0, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := entrySeedPairV1(t, [2]int{1, 1}, [2]int64{tc.h, tc.p})

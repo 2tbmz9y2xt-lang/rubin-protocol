@@ -789,19 +789,21 @@ type retryProgressionV1 struct {
 
 // Solve a*x = residue (mod b); b>0. Euclid only sees window-size numbers.
 func retryResidueClassV1(a, b, residue uint64) (uint64, uint64, bool) {
-	g, v := int64(a), int64(b)
-	x, y := int64(1), int64(0)
+	// Track the Bezout coefficient of a modulo b. Its residue suffices since
+	// the solution period b/g divides b. With 0 < b <= W and a <= W,
+	// q*y and residue*x fit in uint64; the reduced term is < b before subtraction.
+	g, v := a, b
+	x, y := uint64(1), uint64(0)
 	for v != 0 {
 		q := g / v
 		g, v = v, g%v
-		x, y = y, x-q*y
+		x, y = y, (x+b-(q*y)%b)%b
 	}
-	if residue%uint64(g) != 0 {
+	if residue%g != 0 {
 		return 0, 0, false
 	}
-	step := int64(b) / g
-	first := ((int64(residue)/g*x)%step + step) % step
-	return uint64(first), uint64(step), true
+	step := b / g
+	return (residue / g * x) % step, step, true
 }
 
 // Clip BOTH ends of the congruence class to the interval. A nonempty

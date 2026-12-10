@@ -2076,7 +2076,7 @@ func TestTreeImageEntryFirstSubstitutedKeyV1(t *testing.T) {
 	var out tiOutcome
 	ev, err := FixtureSelectedDamage(s, o, SelectedDamageProbeOnly, 0, nil, func() { out = tircCallPublicationV1(s, o, 0, pub) })
 	next := tiCall(s, o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) { t.Fatal("terminal planner entered"); return pub, nil })
-	if tiReturned(t, next) != out.r.err {
+	if !sameError(tiReturned(t, next), out.r.err) {
 		t.Fatal("terminal error changed")
 	}
 	mustEnvironment(t, err)
@@ -2121,7 +2121,7 @@ func TestTreeImageEntryFirstOriginV1(t *testing.T) {
 					if ev.commits != 1 || ev.drift != 0 {
 						t.Fatal(ev)
 					}
-					ce := out.r.err.(*CommitError)
+					ce := thcAssertCommitUnknown(t, out.r, true)
 					tiInvalidBatch(t, ce.ReadbackCause)
 					tircAssertCrossingCommitV1(t, s, out.r, CommitTruthUnknown, ce.ReadbackCause)
 					r, err := OpenTreeV1(path, environmentConfig(), id)
@@ -2210,6 +2210,7 @@ func TestTreeImageEntryMainOriginalV1(t *testing.T) {
 		})
 	}
 }
+
 func TestTreeImageEntryCatalogReadbackCauseV1(t *testing.T) {
 	for _, mode := range []uint32{7, 3} {
 		t.Run(fmt.Sprint(mode), func(t *testing.T) {
@@ -2221,7 +2222,7 @@ func TestTreeImageEntryCatalogReadbackCauseV1(t *testing.T) {
 			entryTerminalV1(t, s, o, out, CommitTruthUnknown, UpdateStageCommitMayHaveCrossed)
 			mustEnvironment(t, err)
 			tircAssertReadbackIOV1(t, s, out.r)
-			ce := out.r.err.(*CommitError)
+			ce := thcAssertCommitUnknown(t, out.r, true)
 			treeNativeError(t, ce.Cause, operationUpdate, EngineCapacity, 28, expectedNativeDiagnostic(28), nil)
 			if ev.drift != 1 || ev.commits != 1 || ev.gets != 1 {
 				t.Fatal(ev)
@@ -2323,9 +2324,10 @@ func TestTreeImageEntryLateSourceV1(t *testing.T) {
 					s, o = f.s, f.o
 					evidence, _ = entryAssuranceV1(t, f, 3, "")
 					pub = tircPublicationV1(1, f.next, 1, []treeImageRecordLaw{tircCounterRec(13, 14, false, make([]byte, 16))}, nil)
-					if site == "identity" {
+					switch site {
+					case "identity":
 						key, value = []byte{3}, bytes.Repeat([]byte{9}, 32)
-					} else if site == "lag-binding" {
+					case "lag-binding":
 						key, value = tiMetaKey9(0x11, 8), thcEncodeBinding(t, f.active[0].binding)
 					}
 				}
@@ -2350,7 +2352,7 @@ func TestTreeImageEntryLateSourceV1(t *testing.T) {
 				if cross {
 					commits = 1
 					tircAssertReadbackIOV1(t, s, out.r)
-					ce := out.r.err.(*CommitError)
+					ce := thcAssertCommitUnknown(t, out.r, true)
 					treeNativeError(t, ce.Cause, operationUpdate, EngineCapacity, 28, expectedNativeDiagnostic(28), nil)
 				} else if drift == 1 {
 					gets = 0

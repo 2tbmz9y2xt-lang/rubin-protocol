@@ -5154,7 +5154,7 @@ func treeEmptyCensus(txn *C.MDBX_txn, dbis [9]C.MDBX_dbi, cfg ConfigV1, id [32]b
 // The two factory primitives report a measured shape mismatch with this exact
 // terminal. Never collapse other native errors into a negative observation.
 func imageCatalogObservationV1(err error) (bool, error) {
-	if engine, ok := err.(*EngineError); ok && validTreeIntegrityTerminal(engine) {
+	if engine, ok := directEngineError(err); ok && validTreeIntegrityTerminal(engine) {
 		return false, nil
 	}
 	return err == nil, err

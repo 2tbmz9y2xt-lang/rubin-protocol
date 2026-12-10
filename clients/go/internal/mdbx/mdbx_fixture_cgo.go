@@ -579,7 +579,8 @@ func fixtureImageMetaFaultV1(s *Store, mode uint32, key, value []byte, run func(
 
 // Select one of the two fixed first-install sentinels.
 func fixtureImageCatalogFaultV1(s *Store, mode uint32, site string, run func()) (ev fixtureLargeEvidence, err error) {
-	if !imageFixtureReadyV1(s, run) || !(imageDriftPhaseV1(mode) || (mode == 12 && site == "original-eio")) {
+	original := mode == 12 && site == "original-eio"
+	if !imageFixtureReadyV1(s, run) || (!imageDriftPhaseV1(mode) && !original) {
 		return ev, errors.New("invalid IMAGE header drift")
 	}
 	_, tipErr := fixtureTipCursor(s, 1, 999, 0, 0, func() {
@@ -615,10 +616,8 @@ func armImageCatalogV1(s *Store, mode uint32, site string) error {
 }
 
 func imageLateKeysOKV1(evidence, key, value []byte) bool {
-	if evidence != nil && (len(evidence) != 33 || evidence[0] != 0x12) {
-		return false
-	}
-	return key == nil || imageMetaArmShapeV1(key, value)
+	named := len(evidence) == 33 && evidence[0] == 0x12
+	return (evidence == nil || named) && (key == nil || imageMetaArmShapeV1(key, value))
 }
 
 // Arm only the fixed last family or the named evidence row in the selected phase.

@@ -888,8 +888,13 @@ func TestTreeImageEntryWorkStepV1(t *testing.T) {
 			next, prev [40]byte
 			ok         bool
 		}{
-			{thcWork(n - 1), [40]byte{}, false}, {thcWork(n), [40]byte{}, true}, {upper, [40]byte{}, true}, {above, [40]byte{}, false},
-			{above, thcWork(1), true}, {upper, thcWork(1), true}, {thcWork(1), upper, false},
+			{thcWork(n - 1), [40]byte{}, false},
+			{thcWork(n), [40]byte{}, true},
+			{upper, [40]byte{}, true},
+			{above, [40]byte{}, false},
+			{above, thcWork(1), true},
+			{upper, thcWork(1), true},
+			{thcWork(1), upper, false},
 		} {
 			if retryWorkStepOKV1(tc.next, tc.prev, n) != tc.ok {
 				t.Fatalf("n=%d next=%x prev=%x want %t", n, tc.next, tc.prev, tc.ok)
@@ -945,8 +950,14 @@ func TestTreeImageEntryNumericEdgesV1(t *testing.T) {
 		s, n uint64
 		ok   bool
 	}{
-		{55, 1, false}, {56, 1, true}, {65596, 1, true}, {65597, 1, false},
-		{2*65596 - 3, 2, true}, {2*65596 - 2, 2, false}, {2*65596 - 1, 2, false}, {2 * 65596, 2, true},
+		{55, 1, false},
+		{56, 1, true},
+		{65596, 1, true},
+		{65597, 1, false},
+		{2*65596 - 3, 2, true},
+		{2*65596 - 2, 2, false},
+		{2*65596 - 1, 2, false},
+		{2 * 65596, 2, true},
 		{(60 << 48) - 1, 1 << 48, true}, // A wrapped N*65596 would report deficit one.
 	} {
 		if retryCounterSizeOKV1(tc.s, tc.n) != tc.ok {
@@ -958,8 +969,13 @@ func TestTreeImageEntryNumericEdgesV1(t *testing.T) {
 		n     uint64
 		ok    bool
 	}{
-		{287, 2, true}, {287, 3, false}, {286, 4, true}, {286, 5, false},
-		{224, ^uint64(0), true}, {225, 1 << 63, true}, {225, 1<<63 + 1, false},
+		{287, 2, true},
+		{287, 3, false},
+		{286, 4, true},
+		{286, 5, false},
+		{224, ^uint64(0), true},
+		{225, 1 << 63, true},
+		{225, 1<<63 + 1, false},
 	} {
 		if retryBranchCountOKV1(tc.depth, tc.n) != tc.ok {
 			t.Fatalf("branch capacity: %+v", tc)
