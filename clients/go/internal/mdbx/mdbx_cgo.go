@@ -30,7 +30,7 @@ static void rubin_pair_note(unsigned site, int alias) {
 typedef struct { unsigned opens, gets, closes, queries, faults; } rubin_tip_counts;
 static pthread_mutex_t rubin_tip_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t rubin_tip_cond = PTHREAD_COND_INITIALIZER;
-static struct { MDBX_env *env; MDBX_dbi dbi; MDBX_cursor *cursor; unsigned mode, query, get, current_get, blocked, released, drift_active, drift_present; int code, close_code; MDBX_dbi drift_dbi; unsigned char drift_key[78], drift_value[328]; size_t drift_key_len, drift_value_len; rubin_tip_counts counts; } rubin_tip;
+static struct { MDBX_env *env; MDBX_dbi dbi; MDBX_cursor *cursor; unsigned mode, query, get, current_get, blocked, released, drift_active, drift_present; int code, close_code; MDBX_dbi drift_dbi; unsigned header_probe; unsigned char drift_key[78], drift_value[328]; size_t drift_key_len, drift_value_len; rubin_tip_counts counts; } rubin_tip;
 int rubin_tip_arm(MDBX_env *env, MDBX_dbi dbi, unsigned mode, unsigned query, unsigned get, int code) {
 	pthread_mutex_lock(&rubin_tip_mu);
 	int invalid = rubin_tip.env != NULL || !env || mode < 1 || mode > 14 || query == 0 || get > 2;
@@ -59,9 +59,22 @@ int rubin_tip_drift_arm(const void *key, size_t key_len, const void *value, size
 int rubin_image_meta_drift_arm(MDBX_dbi meta, const void *key, size_t key_len, const void *value, size_t value_len, int present) {
 	return rubin_drift_arm(meta, sizeof(rubin_tip.drift_value), key, key_len, value, value_len, present);
 }
+// One fixed hash-global sentinel, distinct from all meta drift keys.
+int rubin_image_header_drift_arm(MDBX_dbi headers) {
+	const unsigned char key[32] = {0x93}, value = 0x7f;
+	int rc = rubin_drift_arm(headers, 1, key, sizeof(key), &value, 1, 1);
+	if (rc == MDBX_SUCCESS) rubin_tip.header_probe = 1;
+	return rc;
+}
 static int rubin_tip_drift(MDBX_txn *txn) {
 	MDBX_val key = {rubin_tip.drift_key, rubin_tip.drift_key_len}, value = {rubin_tip.drift_value, rubin_tip.drift_value_len};
-	return rubin_tip.drift_present ? mdbx_put(txn, rubin_tip.drift_dbi, &key, &value, MDBX_UPSERT) : mdbx_del(txn, rubin_tip.drift_dbi, &key, NULL);
+	int rc = rubin_tip.drift_present ? mdbx_put(txn, rubin_tip.drift_dbi, &key, &value, MDBX_UPSERT) : mdbx_del(txn, rubin_tip.drift_dbi, &key, NULL);
+	if (rc != MDBX_SUCCESS || !rubin_tip.header_probe) return rc;
+	MDBX_dbi headers;
+	rc = mdbx_dbi_open(txn, "headers-v1", MDBX_DB_ACCEDE, &headers);
+	if (rc == MDBX_SUCCESS) rc = mdbx_get(txn, headers, &key, &value);
+	if (rc == MDBX_SUCCESS && (value.iov_len != 1 || *(const unsigned char *)value.iov_base != 0x7f)) return MDBX_PROBLEM;
+	return rc;
 }
 int rubin_tip_close_fault(int code) {
 	if (!rubin_tip.env || (code != 0 && code != MDBX_EIO)) return MDBX_EINVAL;

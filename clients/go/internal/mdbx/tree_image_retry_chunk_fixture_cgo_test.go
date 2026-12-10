@@ -361,9 +361,9 @@ func tircAssertCrossingCommitV1(t *testing.T, s *Store, result tsResult, truth C
 func TestTreeImageFirstInstallFixtureReadbackPhysicalBoundV1(t *testing.T) {
 	s, _, dbID := treeNativeStore(t)
 	auth, key := tiAuthoritySized(t, 512, nil), [16]byte{7: 5, 15: 1}
-	pub := tiFirstInstallPub(auth, tiCgoStream(t, dbID, [32]byte{11}, [32]byte{12}), nil)
+	pub := tiFirstInstallPub(auth, tiCgoStream(t, dbID, [32]byte{1}, [32]byte{2}), nil)
 	mustEnvironment(t, FixtureSeedRawRow(s, 2, key[:], make([]byte, 65600)))
-	st, result := treeImageStateV1{store: s, publication: &pub, authorityBytes: auth}, tsResult{index: -1}
+	st, result := treeImageStateV1{store: s, origin: treeImageOriginV1{[32]byte{1}, [32]byte{2}}, publication: &pub, authorityBytes: auth}, tsResult{index: -1}
 	var sectionErr error
 	ev, err := fixtureLargeFault(s, 12, 0, []byte{2}, func() {
 		s.operations.Lock()
@@ -1314,13 +1314,18 @@ type entryPairV1 struct {
 
 func newEntryPairV1(t *testing.T) entryPairV1 {
 	t.Helper()
+	return entryPairCountsV1(t, [2]int{2, 1})
+}
+
+func entryPairCountsV1(t *testing.T, counts [2]int) entryPairV1 {
+	t.Helper()
 	a := tircRetryOld(13)
 	a.Authority.ActiveGenerationID, a.LagGenerationID = 7, 8
 	s, path, o := prunedTreeSeed(t, a)
 	f := entryPairV1{s: s, path: path, o: o, id: s.databaseID, old: tircEncode(t, a), next: tircEncode(t, tircRetryNext(a))}
 	for i, gen := range []uint64{7, 8} {
 		keys := [][36]byte{{1}, {2}}
-		tr := treeRoleBuildV1(t, gen, testTreeApplied(uint64(6-i), byte(6-i), byte(7-i)), keys[:2-i]...)
+		tr := treeRoleBuildV1(t, gen, testTreeApplied(uint64(6-i), byte(6-i), byte(7-i)), keys[:counts[i]]...)
 		tr.binding.ChainID, tr.binding.GenesisHash = [32]byte{1}, [32]byte{2}
 		treeRoleSeedAllV1(t, s, o, tr)
 		f.active[i] = tr
@@ -1418,13 +1423,22 @@ func TestTreeImageEntryRetryRetainedV1(t *testing.T) {
 }
 
 func TestTreeImageEntryRetryOriginalV1(t *testing.T) {
-	for _, site := range []string{"identity", "target", "counter-absent", "counter-short", "counter-long", "binding-absent", "binding-short", "binding-long", "binding-encoding", "binding-db", "binding-chain", "binding-genesis", "nonzero-empty", "wrong-target-chain", "wrong-target-genesis"} {
+	for _, site := range []string{"identity", "target", "counter-absent", "counter-short", "counter-long", "binding-absent", "binding-short", "binding-long", "binding-encoding", "binding-db", "binding-chain", "binding-genesis", "leaf-many", "branch-one", "empty-bad-digest", "nonzero-empty", "wrong-target-chain", "wrong-target-genesis"} {
 		for i := range 2 {
 			if i == 1 && (site == "identity" || strings.HasPrefix(site, "wrong-target")) {
 				continue
 			}
 			t.Run(fmt.Sprintf("%s/role%d", site, i), func(t *testing.T) {
-				f := newEntryPairV1(t)
+				counts := [2]int{2, 1}
+				switch site {
+				case "leaf-many":
+					counts[i] = 1
+				case "branch-one":
+					counts[i] = 2
+				case "empty-bad-digest":
+					counts[i] = 0
+				}
+				f := entryPairCountsV1(t, counts)
 				tr := f.active[i]
 				key := tiMetaKey9(0x11, tr.g)
 				var value []byte
@@ -1435,6 +1449,16 @@ func TestTreeImageEntryRetryOriginalV1(t *testing.T) {
 					key, value = []byte{3}, bytes.Repeat([]byte{8}, 32)
 				case "target":
 					key, value = tiMetaKey9(0x11, uint64(13+i)), thcEncodeBinding(t, tr.binding)
+				case "leaf-many", "branch-one":
+					n := uint64(3 + i)
+					if site == "branch-one" {
+						n = 1
+					}
+					key, value = tircCounterKey(tr.g), tsCounterLiteral(tr.counters.LogicalStateBytes, n)
+				case "empty-bad-digest":
+					b := tr.binding
+					b.RootDigest[0] ^= 1
+					value = thcEncodeBinding(t, b)
 				case "nonzero-empty":
 					value = tiPreGenesisBinding(t, f.id, [32]byte{1}, [32]byte{2})
 				case "binding-db", "binding-chain", "binding-genesis":

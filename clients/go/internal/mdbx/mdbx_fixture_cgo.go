@@ -20,6 +20,7 @@ extern void rubin_tip_disarm(rubin_tip_counts *);
 extern void rubin_tip_wait(void);
 extern void rubin_tip_release(void);
 extern int rubin_tip_drift_arm(const void *, size_t, const void *, size_t, int);
+extern int rubin_image_header_drift_arm(MDBX_dbi);
 extern int rubin_image_meta_drift_arm(MDBX_dbi, const void *, size_t, const void *, size_t, int);
 extern int rubin_tip_close_fault(int);
 static int rubin_fixture_large_bulk(MDBX_txn *txn, MDBX_dbi dbi, unsigned kind, unsigned count, size_t width, const unsigned char *hashes) {
@@ -534,6 +535,20 @@ func fixtureImageMetaFaultV1(s *Store, mode uint32, key, value []byte, run func(
 		rc := C.rubin_image_meta_drift_arm(s.dbis[0], unsafe.Pointer(unsafe.SliceData(key)), C.size_t(len(key)), unsafe.Pointer(unsafe.SliceData(value)), C.size_t(len(value)), present)
 		if err = fixtureResult(operationInit, int(rc)); err == nil {
 			ev, err = fixtureLargeFault(s, mode, 0, key, run)
+		}
+	})
+	return ev, errors.Join(tipErr, err)
+}
+
+// fixtureImageHeaderFaultV1 can introduce only the fixed first-install sentinel.
+func fixtureImageHeaderFaultV1(s *Store, mode uint32, run func()) (ev fixtureLargeEvidence, err error) {
+	if s == nil || s.format.Load() != 3 || run == nil || (mode != 14 && mode != 13 && mode != 7 && mode != 3) {
+		return ev, errors.New("invalid IMAGE header drift")
+	}
+	_, tipErr := fixtureTipCursor(s, 1, 999, 0, 0, func() {
+		if err = fixtureResult(operationInit, int(C.rubin_image_header_drift_arm(s.dbis[3]))); err == nil {
+			key := [32]byte{0x93}
+			ev, err = fixtureLargeFault(s, mode, 3, key[:], run)
 		}
 	})
 	return ev, errors.Join(tipErr, err)

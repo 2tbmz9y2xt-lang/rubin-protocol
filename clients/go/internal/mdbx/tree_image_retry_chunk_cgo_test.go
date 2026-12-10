@@ -87,16 +87,29 @@ func TestTreeImageRetryAndChunkCommitV1(t *testing.T) {
 	utxoVal, nodeVal1, nodeVal2 := tircValidUTXOVal(), tircValidNodeVal(), tircValidNodeVal()
 	nodeVal2[0] = 0x7b
 	meta := TreeSchemaV1DBIs()[0]
-	activeRows := []Mutation{
-		{DBI: meta, Key: tircCounterKey(1), BeforePresent: true, AfterKind: AfterLiteral, Literal: []byte{7: 3, 15: 3}},
-		{DBI: meta, Key: tircCounterKey(2), BeforePresent: true, AfterKind: AfterLiteral, Literal: []byte{7: 4, 15: 4}},
-		{DBI: TreeSchemaV1DBIs()[1], Key: tircUTXOKey(1, 1), AfterKind: AfterLiteral, Literal: utxoVal},
+	// Build the retained leaves, nodes, counters and bindings with the ordinary writer.
+	var activeRows [5]Mutation
+	for i := range 2 {
+		gen := uint64(i + 1)
+		height := uint64(5 - i)
+		tag := byte(0x41 + i)
+		frame := tdFrame(uint64(71+i), 0, make([]byte, i))
+		metaBlock := TreeBlockV1{TxCount: 1, EventCount: 1, Generated: [16]byte{0: 5}}
+		op := tsCoveredDelta(t, height, tag, metaBlock, []TreeEventV1{tsCreate(tag, 0, 0, 148, uint32(len(frame)))}, frame)
+		op.Primitives[0].Generation = gen
+		tsCover(&op, metaBlock)
+		tircAssertCommittedV1(t, tsRun(t, s, o, TreeOperation, op))
+		key, value := tdUTXOKey(gen, tdTxid(tag), 0), tdFormed(frame, height, 1)
+		top := testTreeBuild(gen, []testTreeEntry{{k: [36]byte(key[8:]), v: value}}, map[string][]byte{})
+		root := testTreeOldBinding(&top, op.Primitives[0].Endpoint)
+		root.DatabaseID, root.ChainID, root.GenesisHash = s.databaseID, [32]byte{1}, [32]byte{2}
+		activeRows[i] = Mutation{DBI: meta, Key: tircCounterKey(gen), Literal: tsCounterLiteral(uint64(36+len(value)), 1)}
+		activeRows[3+i] = Mutation{DBI: meta, Key: tiMetaKey9(0x11, gen), Literal: thcEncodeBinding(t, root)}
+		if i == 0 {
+			activeRows[2] = Mutation{DBI: TreeSchemaV1DBIs()[1], Key: key, Literal: value}
+		}
 	}
-	for gen := uint64(1); gen <= 2; gen++ {
-		root := RootBindingV1{DatabaseID: s.databaseID, CommitmentVersion: 1, ChainID: [32]byte{1}, GenesisHash: [32]byte{2}, Endpoint: TreeEndpointV1{Kind: TreeEndpointAppliedV1, Height: 5 - gen, BlockHash: modelHash(5 - gen), CumulativeChainwork: modelWork(false)}, Top: TreeTopV1{Kind: TreeTopLeafV1, Node: &TreeNodeIDV1{Kind: TreeNodeLeafV1, Depth: 288}}, Assurance: TreeAssuranceV1{Kind: TreeAssuranceFullHistoryV1}, RootDigest: [32]byte{byte(gen)}}
-		activeRows = append(activeRows, Mutation{DBI: meta, Key: tiMetaKey9(0x11, gen), BeforePresent: true, AfterKind: AfterLiteral, Literal: thcEncodeBinding(t, root)})
-	}
-	tircAssertCommittedV1(t, tsRun(t, s, o, LaneOperation, TreeOperationV1{Pair: TreePairV1{Mutations: thcSortMuts(append([]Mutation(nil), activeRows...))}}))
+
 	tircAssertCommittedV1(t, tircRunPub(s, o, 0, 1, retryAuth, 1, []treeImageRecordLaw{tircCounterRec(5, 6, false, zero16)}).r)
 	mustEnvironment(t, s.View(func(r *Reader) error {
 		tircAssertRowsV1(t, r, meta, tircExpectedRow{[]byte{2}, retryAuth}, tircExpectedRow{tircCounterKey(5), zero16}, tircExpectedRow{tircCounterKey(6), zero16},

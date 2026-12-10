@@ -406,13 +406,17 @@ func (e *treePublicEntryV1) admitRetryRowsV1(budget *treePairReadBudgetV1, roles
 		if err != nil {
 			return infra, err
 		}
-		zero := [16]byte(counter) == [16]byte{}
+		size, count, err := DecodeLogicalCounterValue(counter)
+		if err != nil {
+			return true, treeIntegrity(operationUpdate, err)
+		}
+		counters := TreeRoleCountersV1{LogicalStateBytes: size, UTXOCount: count}
 		raw, infra, err := e.retryMetaV1(budget, retryRoleKeyV1(0x11, gen))
 		if err != nil {
 			return infra, err
 		}
 		root, err := DecodeRootBindingV1(raw)
-		if err != nil || root.DatabaseID != e.store.databaseID || (root.Top.Kind == TreeTopEmptyV1 && !zero) {
+		if err != nil || root.DatabaseID != e.store.databaseID || !treeRoleShapeOKV1(&root, &counters) {
 			return true, treeIntegrity(operationUpdate, err)
 		}
 		if i == 0 {
