@@ -1657,7 +1657,7 @@ func entryPhaseStageV1(mode uint32) UpdateStage {
 func entryAssuranceV1(t *testing.T, f entryPairV1, mask int, defect string) (key, value []byte) {
 	t.Helper()
 	e := TreeEvidenceV1{OriginalDatabaseID: testTreeHash(0x21), OriginalCurrentID: 41, OriginalLagID: 42, Payload: []byte{0xc1, 0xc2, 0xc3}}
-	if defect == "medium" {
+	if strings.HasPrefix(defect, "medium") {
 		e.Payload = make([]byte, 256<<10)
 	}
 	if defect == "large" {
@@ -1665,7 +1665,7 @@ func entryAssuranceV1(t *testing.T, f entryPairV1, mask int, defect string) (key
 	}
 	value, err := e.Encode()
 	mustEnvironment(t, err)
-	if defect == "frame" {
+	if defect == "frame" || defect == "medium-frame" {
 		value[52]++
 	} // Wrong payload length under its own exact digest.
 	ref := TreeImportReferenceV1{OriginalDatabaseID: e.OriginalDatabaseID, OriginalCurrentID: e.OriginalCurrentID, OriginalLagID: e.OriginalLagID, OriginalRole: TreeOriginalCurrentV1, EvidenceID: sha3.Sum256(value)}
@@ -1715,10 +1715,31 @@ func TestTreeImageEntryAssuranceV1(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		mask int
-	}{{"FF", 0}, {"FC", 2}, {"CF", 1}, {"CC", 3}, {"absent", 3}, {"encoding", 1}, {"frame", 1}, {"oversize", 2}, {"hash", 2}, {"origin", 1}, {"conflict", 3}, {"conflict-evidence", 3}, {"role", 2}, {"io", 1}, {"unreferenced", 0}} {
+	}{{"FF", 0}, {"FC", 2}, {"CF", 1}, {"CC", 3}, {"absent", 3}, {"encoding", 1}, {"frame", 1}, {"oversize", 2}, {"hash", 2}, {"origin", 1}, {"conflict", 3}, {"conflict-evidence", 3}, {"role", 2}, {"io", 1}, {"unreferenced", 0}, {"pre-cur-full", 0}, {"pre-lag-full", 0}, {"pre-cur-import", 1}, {"pre-lag-import", 2}, {"role-target", 2}, {"conflict-target", 3}, {"proposal-target", 3}} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newEntryPairV1(t)
-			key, value := entryAssuranceV1(t, f, tc.mask, tc.name)
+			counts := [2]int{2, 1}
+			i := 0
+			if strings.HasPrefix(tc.name, "pre-lag") {
+				i = 1
+			}
+			pre := strings.HasPrefix(tc.name, "pre-")
+			if pre {
+				counts[i] = 0
+			}
+			f := entryPairCountsV1(t, counts)
+			if pre {
+				tr := f.active[i]
+				tr.binding.Endpoint = TreeEndpointV1{}
+				treeNativeSeed(t, f.s, 0, tiMetaKey9(0x11, tr.g), thcEncodeBinding(t, tr.binding))
+			}
+			defect := strings.TrimSuffix(tc.name, "-target")
+			key, value := entryAssuranceV1(t, f, tc.mask, defect)
+			if strings.HasSuffix(tc.name, "-target") {
+				next, err := DecodeTreeAuthorityV1(f.next)
+				mustEnvironment(t, err)
+				next.Authority.Replay.Target.GenesisHash[31] ^= 1
+				f.next = tircEncode(t, next)
+			}
 			scenario := SelectedDamageProbeOnly
 			switch tc.name {
 			case "absent":
@@ -1739,7 +1760,16 @@ func TestTreeImageEntryAssuranceV1(t *testing.T) {
 			var out tiOutcome
 			ev, err := FixtureSelectedDamage(f.s, f.o, scenario, 0, key, func() { out = f.run() })
 			switch tc.name {
-			case "FF", "FC", "CF", "CC", "unreferenced":
+			case "proposal-target":
+				entryNextOpenV1(t, f)
+				out.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
+				tiInvalidBatch(t, out.r.err)
+				out.wantCharged = true
+				tiAccountKept(t, out)
+				if ev.BeginWrite != 0 || ev.Commits != 0 || ev.OldAborts != 1 {
+					t.Fatal(ev)
+				}
+			case "FF", "FC", "CF", "CC", "unreferenced", "pre-cur-full", "pre-lag-full":
 				entryNextOpenV1(t, f)
 				tircAssertCommittedV1(t, out.r)
 				if ev.Commits != 1 || ev.BeginWrite != 1 || ev.Faults != 0 {
@@ -1761,6 +1791,11 @@ func TestTreeImageEntryAssuranceV1(t *testing.T) {
 				if ev.Commits != 0 || ev.BeginWrite != 0 || ev.OldAborts != 1 {
 					t.Fatal(ev)
 				}
+			}
+			// The local pair/proposal cut is after both target checks, but before
+			// the single optional 0x12 read (the resolving control performs eleven).
+			if (strings.HasSuffix(tc.name, "-target") || strings.HasSuffix(tc.name, "-import")) && (ev.OldGets[0] != 10 || ev.Faults != 0) {
+				t.Fatalf("meta reads=%d; expected no evidence read", ev.OldGets[0])
 			}
 			mustEnvironment(t, err)
 		})
@@ -1815,12 +1850,15 @@ func TestTreeImageEntryEvidenceFundingV1(t *testing.T) {
 		name  string
 		mask  int
 		short bool
-	}{{"FF", 0, true}, {"FC", 2, false}, {"CF", 1, false}, {"shared", 3, false}, {"short", 3, true}, {"medium-fit", 3, false}, {"medium-short", 3, true}} {
+	}{{"FF", 0, true}, {"FC", 2, false}, {"CF", 1, false}, {"shared", 3, false}, {"short", 3, true}, {"medium-fit", 3, false}, {"medium-short", 3, true}, {"medium-frame-fit", 3, false}, {"medium-frame-short", 3, true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newEntryPairV1(t)
 			scale := "large"
 			if strings.HasPrefix(tc.name, "medium-") {
 				scale = "medium"
+			}
+			if strings.HasPrefix(tc.name, "medium-frame") {
+				scale = "medium-frame"
 			}
 			key, value := entryAssuranceV1(t, f, tc.mask, scale)
 			fixed, err := imageFixedBytesV1(uint64(len(f.next)))
@@ -1836,6 +1874,15 @@ func TestTreeImageEntryEvidenceFundingV1(t *testing.T) {
 			ev, err := FixtureSelectedDamage(f.s, f.o, SelectedDamageProbeOnly, 0, key, func() {
 				out = tircRunPub(f.s, f.o, LaneMaxBytes-remaining, 1, f.next, 1, []treeImageRecordLaw{tircCounterRec(13, 14, false, make([]byte, 16))})
 			})
+			if tc.name == "medium-frame-fit" {
+				entryTerminalV1(t, f.s, f.o, out, CommitTruthOld, UpdateStagePrewrite)
+				treeNativeIntegrity(t, out.r.err, operationUpdate, errSchema)
+				mustEnvironment(t, err)
+				if ev.BeginWrite != 0 || ev.Commits != 0 || ev.OldAborts != 1 || ev.OldGets[0] != 11 {
+					t.Fatal(ev)
+				}
+				return
+			}
 			entryNextOpenV1(t, f)
 			mustEnvironment(t, err)
 			out.wantCharged = true
@@ -1901,37 +1948,84 @@ func TestTreeImageEntryGenesisEndpointV1(t *testing.T) {
 	for i := range 2 {
 		for _, bad := range []bool{false, true} {
 			t.Run(fmt.Sprintf("role%d/bad=%t", i, bad), func(t *testing.T) {
-				counts := [2]int{1, 1}
-				counts[i] = 0
-				f := entryPairCountsV1(t, counts)
-				tr := f.active[i]
-				b := tr.binding
-				b.Endpoint = testTreeApplied(0, 0, 1)
-				b.Endpoint.BlockHash = b.GenesisHash
-				if bad {
-					b.Endpoint.BlockHash[31] ^= 1
-				}
-				key := tiMetaKey9(0x11, tr.g)
-				v := thcEncodeBinding(t, b)
-				treeNativeSeed(t, f.s, 0, key, v)
-				var out tiOutcome
-				ev, err := FixtureSelectedDamage(f.s, f.o, SelectedDamageProbeOnly, 0, nil, func() { out = f.run() })
-				if bad {
-					entryTerminalV1(t, f.s, f.o, out, CommitTruthOld, UpdateStagePrewrite)
-					treeNativeIntegrity(t, out.r.err, operationUpdate, nil)
-					if ev.BeginWrite != 0 || ev.Commits != 0 {
-						t.Fatal(ev)
+				for _, n := range []int{0, 1} {
+					counts := [2]int{1, 1}
+					counts[i] = n
+					f := entryPairCountsV1(t, counts)
+					tr := f.active[i]
+					b := tr.binding
+					b.Endpoint = testTreeApplied(0, 0, 1)
+					b.Endpoint.BlockHash = b.GenesisHash
+					if bad {
+						b.Endpoint.BlockHash[31] ^= 1
 					}
-				} else {
-					entryNextOpenV1(t, f)
-					tircAssertCommittedV1(t, out.r)
-					entryRawV1(t, f.s, 0, key, v)
-					if ev.BeginWrite != 1 || ev.Commits != 1 {
-						t.Fatal(ev)
+					key := tiMetaKey9(0x11, tr.g)
+					v := thcEncodeBinding(t, b)
+					treeNativeSeed(t, f.s, 0, key, v)
+					var out tiOutcome
+					ev, err := FixtureSelectedDamage(f.s, f.o, SelectedDamageProbeOnly, 0, nil, func() { out = f.run() })
+					if bad {
+						entryTerminalV1(t, f.s, f.o, out, CommitTruthOld, UpdateStagePrewrite)
+						treeNativeIntegrity(t, out.r.err, operationUpdate, nil)
+						if ev.BeginWrite != 0 || ev.Commits != 0 {
+							t.Fatal(ev)
+						}
+					} else {
+						entryNextOpenV1(t, f)
+						tircAssertCommittedV1(t, out.r)
+						entryRawV1(t, f.s, 0, key, v)
+						if ev.BeginWrite != 1 || ev.Commits != 1 {
+							t.Fatal(ev)
+						}
 					}
+					mustEnvironment(t, err)
 				}
-				mustEnvironment(t, err)
 			})
 		}
+	}
+}
+
+// The mixed crossing has neither shape before the last equality. The public
+// result alone cannot distinguish skipping 0x12, so compare readback gets
+// with an otherwise identical F/F control. The separate keyed EIO test checks
+// the error from this read; neither fixture changes shared readback behavior.
+func TestTreeImageEntryRetryMixedEvidenceV1(t *testing.T) {
+	for _, mode := range []uint32{7, 3} {
+		t.Run(fmt.Sprint(mode), func(t *testing.T) {
+			var fullGets uint64
+			for _, mask := range []int{0, 3} {
+				f := newEntryPairV1(t)
+				entryAssuranceV1(t, f, mask, "")
+				key := tiMetaKey9(0x11, 13)
+				value := thcEncodeBinding(t, f.active[0].binding)
+				var out tiOutcome
+				var obs SelectedDamageEvidence
+				var probeErr error
+				ev, err := fixtureImageMetaFaultV1(f.s, mode, key, value, func() {
+					obs, probeErr = FixtureSelectedDamage(f.s, f.o, SelectedDamageProbeOnly, 0, nil, func() { out = f.run() })
+				})
+				entryTerminalV1(t, f.s, f.o, out, CommitTruthUnknown, UpdateStageCommitMayHaveCrossed)
+				mustEnvironment(t, errors.Join(err, probeErr))
+				tircAssertCrossingCommitV1(t, f.s, out.r, CommitTruthUnknown, nil)
+				if ev.drift != 1 || ev.commits != 1 || obs.Faults != 0 || obs.BeginRead != 1 {
+					t.Fatal(ev, obs)
+				}
+				if mask == 0 {
+					fullGets = obs.ReadGets
+				} else if obs.ReadGets != fullGets+1 {
+					t.Fatalf("mixed conditional readback gets=%d; full history=%d", obs.ReadGets, fullGets)
+				}
+				r, err := OpenTreeV1(f.path, environmentConfig(), f.id)
+				mustEnvironment(t, err)
+				entryRawV1(t, r, 0, key, value)
+				entryRawV1(t, r, 2, key, nil)
+				authority := f.old
+				if mode == 3 {
+					authority = f.next
+				}
+				entryRawV1(t, r, 0, []byte{2}, authority)
+				mustEnvironment(t, r.Close())
+			}
+		})
 	}
 }

@@ -2307,3 +2307,27 @@ func TestTreeImageEntryOriginalCatalogSourceV1(t *testing.T) {
 		})
 	}
 }
+
+func TestTreeImageEntryWriteCatalogHandlesV1(t *testing.T) {
+	s, _, id := treeNativeStore(t)
+	o := reservationOwner(t, MinReservationLimit)
+	pub := tiFirstInstallPub(tiAuthoritySized(t, 512, nil), tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), nil)
+	replay := pub.Replay
+	passes := 0
+	pub.Replay = func(r *Reader, yield func(TreeImageRecordV1) error) error {
+		passes++
+		err := replay(r, yield)
+		if passes == 1 { // The directory and all row counts remain intact. Only the handles captured by the writer differ.
+			s.dbis[3], s.dbis[4] = s.dbis[4], s.dbis[3]
+		}
+		return err
+	}
+	var out tiOutcome
+	obs, err := FixtureSelectedDamage(s, o, SelectedDamageProbeOnly, 0, nil, func() { out = tircCallPublicationV1(s, o, 0, pub) })
+	entryTerminalV1(t, s, o, out, CommitTruthOld, UpdateStagePrewrite)
+	mustEnvironment(t, err)
+	treeNativeError(t, out.r.err, operationUpdate, EngineStateMismatch, codeProblem, "OLD/write snapshot mismatch", nil)
+	if obs.BeginWrite != 1 || obs.Commits != 0 || passes != 2 {
+		t.Fatal(obs, passes)
+	}
+}

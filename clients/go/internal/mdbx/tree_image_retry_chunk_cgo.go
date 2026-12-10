@@ -446,13 +446,20 @@ func (e *treePublicEntryV1) admitRetryRowsV1(budget *treePairReadBudgetV1, roles
 			return true, treeIntegrity(operationUpdate, nil)
 		}
 	}
-	if chain != roles.chain || genesis != roles.genesis {
-		return false, updateInvalidBatch()
+	// These pair-local facts need no evidence I/O. Preserve the earlier
+	// row/target checks, and reject a bad proposal before resolving 0x12.
+	for _, member := range members {
+		if member.binding.Endpoint.Kind == TreeEndpointPreGenesisV1 && member.binding.Assurance.Kind != TreeAssuranceFullHistoryV1 {
+			return true, treeIntegrity(operationUpdate, nil)
+		}
 	}
 	stage := treePairStageV1{current: &members[0], lag: &members[1]}
 	ref, _ := treePairRuleV1(&stage)
 	if stage.status == TreePairDefectiveV1 {
 		return true, treeIntegrity(operationUpdate, nil)
+	}
+	if chain != roles.chain || genesis != roles.genesis {
+		return false, updateInvalidBatch()
 	}
 	if ref != nil {
 		roles.evidenceKey[0] = 0x12
