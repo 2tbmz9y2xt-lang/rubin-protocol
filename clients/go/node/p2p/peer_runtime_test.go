@@ -1488,7 +1488,7 @@ func TestBlockTxnHashPrefixStopsAtAWindowError(t *testing.T) {
 			pr.conn.steps = []transportReadStep{{data: transportBuildHeader("devnet", "blocktxn", uint32(size), payload, false)}, {data: payload[:32], err: coErr}, {data: payload[32:]}}
 			_, _, err := pr.p.readPostHandshakeFrame(context.Background(), nil)
 			want := error(io.ErrUnexpectedEOF)
-			if coErr == sentinel {
+			if errors.Is(coErr, sentinel) {
 				want = sentinel
 			}
 			require(t, errors.Is(err, want) && pr.conn.stepIdx == 2, "size %d co-error %v: err=%v step=%d", size, coErr, err, pr.conn.stepIdx)
@@ -1540,7 +1540,7 @@ func TestRunReturnsCompactFallbackWakeErrors(t *testing.T) {
 		t.Fatalf("free-lock expired fallback err=%v outstanding=%+v", err, p.compact.outstanding)
 	}
 	_, committed, err := p.sendExpiredCompactOutstandingFallback(context.Background(), time.Now().Add(time.Hour))
-	if committed || !errors.Is(err, net.ErrClosed) || p.compact.outstanding == nil || p.conn.(*expiryWakeConn).writeCount != beforeWrites {
+	if committed || !errors.Is(err, net.ErrClosed) || p.compact.outstanding == nil || fallbackConn.writeCount != beforeWrites {
 		t.Fatalf("fallback on the failed stream committed=%v err=%v outstanding=%+v", committed, err, p.compact.outstanding)
 	}
 	p, ck = setupCompactFallbackPeer(t)

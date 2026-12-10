@@ -1454,12 +1454,12 @@ func TestImageReplyTransportWireResults(t *testing.T) {
 
 				for _, coErr := range []error{sentinel, io.EOF, os.ErrDeadlineExceeded} {
 					wantErr := io.ErrUnexpectedEOF
-					if coErr != io.EOF {
+					if !errors.Is(coErr, io.EOF) {
 						wantErr = coErr
 					}
 					var partial partialFrameTimeoutError
 					timeoutRead := func(err error, read int) bool {
-						return coErr != os.ErrDeadlineExceeded || errors.As(err, &partial) && partial.read == read
+						return !errors.Is(coErr, os.ErrDeadlineExceeded) || errors.As(err, &partial) && partial.read == read
 					}
 					p, conn := makePeer([]transportReadStep{
 						{data: hdrLarge},
