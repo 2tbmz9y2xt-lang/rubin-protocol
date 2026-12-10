@@ -2225,8 +2225,8 @@ func (pr *trwProbe) requireOutcomes(t *testing.T, label string, want ...txRelayD
 }
 
 // requireOneBacking checks that the recorded reads of the first payload of length size used one
-// buffer of capacity min(size, 32768) and that the first read asked for at most firstMax bytes.
-func (pr *trwProbe) requireOneBacking(t *testing.T, size, firstMax int, label string) {
+// buffer of capacity min(size, 32768) and that the first read asked for exactly first bytes.
+func (pr *trwProbe) requireOneBacking(t *testing.T, size, first int, label string) {
 	t.Helper()
 	var payload []transportReadRecord
 	for _, r := range pr.conn.records {
@@ -2235,7 +2235,7 @@ func (pr *trwProbe) requireOneBacking(t *testing.T, size, firstMax int, label st
 		}
 	}
 	require(t, len(payload) >= (size+32767)/32768, "%s: %d payload reads", label, len(payload))
-	require(t, payload[0].reqLen <= firstMax, "%s: first payload read asked %d bytes", label, payload[0].reqLen)
+	require(t, payload[0].reqLen == first, "%s: first payload read asked %d bytes, want %d", label, payload[0].reqLen, first)
 	for i, r := range payload {
 		require(t, r.ptr == payload[0].ptr && r.capLen == min(size, 32768), "%s: read %d ptr=%x cap=%d", label, i, r.ptr, r.capLen)
 	}
@@ -2341,7 +2341,7 @@ func TestTxRequestWireDrain(t *testing.T) {
 			pr.conn.recordBufs, pr.conn.payloadStart = true, 24
 			must(t, pr.run(trwFrame(tc.command, bytes.Repeat([]byte{0xa5}, tc.size)), trwPing()), tc.command)
 			pr.requireOutcomes(t, tc.command, trwConsumed)
-			pr.requireOneBacking(t, tc.size, 32768, tc.command)
+			pr.requireOneBacking(t, tc.size, min(tc.size, 32768), tc.command)
 		}
 	})
 
@@ -2401,9 +2401,10 @@ func TestTxRequestWireDrain(t *testing.T) {
 			txBytes := minimalValidTxBytes(t)
 			txid, err := canonicalTxID(txBytes)
 			must(t, err, "txid")
-			must(t, pr.run(trwFrame("gettx", trwGetTx1(5, 1)), trwFrame("txreply", trwReply(5, 1, txBytes))), "reply echoing an inbound request id")
+			must(t, pr.run(trwFrame("gettx", trwGetTx1(5, 1)), trwFrame("txreply", trwReply(5, 1, txBytes)), trwFrame("gettx", trwGetTx2(5, 1, 0, 0, nil))), "reply echoing an inbound request id")
 			require(t, !pr.p.service.txSeen.Has(txid) && !pr.p.service.cfg.TxPool.(*MemoryTxPool).Has(txid), "unassociated reply body reached an owner")
-			pr.requireOutcomes(t, "reply after inbound request", trwAccepted, trwConsumed)
+			require(t, pr.p.txRelay.lastGetTxID == 5 && len(pr.requests) == 2, "scalar=%d requests=%d after an echoed reply", pr.p.txRelay.lastGetTxID, len(pr.requests))
+			pr.requireOutcomes(t, "reply after inbound request", trwAccepted, trwConsumed, trwStale)
 		}
 	})
 
@@ -2482,9 +2483,10 @@ func TestTxRequestWireDrain(t *testing.T) {
 		_, _, err := pr.p.readPostHandshakeFrame(context.Background(), nil)
 		must(t, err, "read")
 		d := pr.conn.deadlines
+		end := time.Now()
 		require(t, len(d) > 2 && d[len(d)-1].After(d[0]), "deadlines did not advance: first=%v last=%v", d[0], d[len(d)-1])
 		for i := 1; i < len(d); i++ {
-			require(t, !d[i].Before(d[i-1]) && !d[i].After(start.Add(29_200*time.Millisecond)), "deadline %d=%v", i, d[i])
+			require(t, !d[i].Before(d[i-1]) && !d[i].After(end.Add(15*time.Second)) && !d[i].After(start.Add(29_200*time.Millisecond)), "deadline %d=%v", i, d[i])
 		}
 	})
 
@@ -2729,8 +2731,10 @@ func TestTxRequestWireTransport(t *testing.T) {
 		err := pr.run([]transportReadStep{{data: header}, {data: payload[:32767], err: io.EOF}}, next)
 		requireFailed(t, pr, err, "eof before the window boundary", errors.Is(err, io.ErrUnexpectedEOF), 2)
 		err = pr.run([]transportReadStep{{data: header}, {data: payload[:32768], err: io.EOF}}, next)
-		require(t, errors.Is(err, io.ErrUnexpectedEOF) && pr.conn.totalRead == 24+32768+len(next[0].data)+len(next[1].data), "eof at the window boundary: err=%v read=%d", err, pr.conn.totalRead)
-		require(t, len(pr.outcomes) == 0 && pr.p.txRelay.lastGetTxID == 0, "effects after a window-boundary failure")
+		requireFailed(t, pr, err, "eof at the window boundary", errors.Is(err, io.ErrUnexpectedEOF), 2)
+		err = pr.run([]transportReadStep{{data: header}, {data: payload[:32768], err: os.ErrDeadlineExceeded}}, next)
+		var partial partialFrameTimeoutError
+		requireFailed(t, pr, err, "timeout at the window boundary", errors.As(err, &partial) && partial.read == 24+32768, 2)
 	})
 
 	t.Run("empty payload with bad checksum", func(t *testing.T) {
