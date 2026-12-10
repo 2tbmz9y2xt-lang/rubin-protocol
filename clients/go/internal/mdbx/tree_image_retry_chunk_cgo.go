@@ -415,7 +415,8 @@ func retryLagOKV1(cur, lag TreeEndpointV1) bool {
 	if lag.Kind == TreeEndpointPreGenesisV1 {
 		return b < 1440
 	}
-	return lag.Height <= b && b-lag.Height <= 1440 && retryWorkStepOKV1(cur.CumulativeChainwork, lag.CumulativeChainwork, cur.Height-lag.Height)
+	// Every legal APPLIED prefix here has a strictly lower height than CURRENT.
+	return cur.BlockHash != lag.BlockHash && lag.Height <= b && b-lag.Height <= 1440 && retryWorkStepOKV1(cur.CumulativeChainwork, lag.CumulativeChainwork, cur.Height-lag.Height)
 }
 
 func (e *treePublicEntryV1) admitRetryRowsV1(budget *treePairReadBudgetV1, roles *treeRetryRolesV1) (bool, error) {
@@ -423,8 +424,9 @@ func (e *treePublicEntryV1) admitRetryRowsV1(budget *treePairReadBudgetV1, roles
 		return infra, err
 	}
 	members := [2]treeRoleBoundV1{{role: TreeRoleCurrentV1}, {role: TreeRoleLagV1}}
+	// Retry target[0] is the checked OLD.NextGenerationID (admitPresentDecodedV1).
 	for i, gen := range roles.active {
-		if infra, err := e.admitRetryRoleV1(budget, gen, &members[i]); err != nil {
+		if infra, err := e.admitRetryRoleV1(budget, gen, roles.target[0], &members[i]); err != nil {
 			return infra, err
 		}
 	}
@@ -454,7 +456,7 @@ func (e *treePublicEntryV1) checkRetryIdentityV1(budget *treePairReadBudgetV1) (
 }
 
 // Validate what the completed counter establishes before doing the binding get.
-func (e *treePublicEntryV1) admitRetryRoleV1(budget *treePairReadBudgetV1, gen uint64, member *treeRoleBoundV1) (bool, error) {
+func (e *treePublicEntryV1) admitRetryRoleV1(budget *treePairReadBudgetV1, gen, nextID uint64, member *treeRoleBoundV1) (bool, error) {
 	counter, infra, err := e.retryMetaV1(budget, retryRoleKeyV1(0x10, gen))
 	if err != nil {
 		return infra, err
@@ -468,11 +470,11 @@ func (e *treePublicEntryV1) admitRetryRoleV1(budget *treePairReadBudgetV1, gen u
 	if err != nil {
 		return infra, err
 	}
-	err = admitRetryBindingV1(raw, e.store.databaseID, &counters, member)
+	err = admitRetryBindingV1(raw, e.store.databaseID, nextID, &counters, member)
 	return err != nil, err
 }
 
-func admitRetryBindingV1(raw []byte, dbID [32]byte, counters *TreeRoleCountersV1, member *treeRoleBoundV1) error {
+func admitRetryBindingV1(raw []byte, dbID [32]byte, nextID uint64, counters *TreeRoleCountersV1, member *treeRoleBoundV1) error {
 	root, err := DecodeRootBindingV1(raw)
 	if err != nil {
 		return treeIntegrity(operationUpdate, err)
@@ -482,10 +484,21 @@ func admitRetryBindingV1(raw []byte, dbID [32]byte, counters *TreeRoleCountersV1
 	}
 	member.binding = root
 	ref, roleOK := treePairConditionalV1(member)
-	if !roleOK || (ref != nil && root.Endpoint.Kind == TreeEndpointPreGenesisV1) {
+	if !roleOK || !retryImportPossibleV1(ref, &root, nextID) {
 		return treeIntegrity(operationUpdate, nil)
 	}
 	return nil
+}
+
+func retryImportPossibleV1(ref *TreeImportReferenceV1, root *RootBindingV1, nextID uint64) bool {
+	if ref == nil {
+		return true
+	}
+	if root.Endpoint.Kind == TreeEndpointPreGenesisV1 {
+		return false
+	}
+	// Only the opened database owns this allocation sequence.
+	return ref.OriginalDatabaseID != root.DatabaseID || (ref.OriginalCurrentID < nextID && ref.OriginalLagID < nextID)
 }
 
 func retryBindingFeasibleV1(root *RootBindingV1, c *TreeRoleCountersV1) bool {
@@ -495,9 +508,19 @@ func retryBindingFeasibleV1(root *RootBindingV1, c *TreeRoleCountersV1) bool {
 	if root.Top.Kind == TreeTopBranchV1 && !retryBranchCountOKV1(root.Top.Node.Depth, c.UTXOCount) {
 		return false
 	}
+	return retryEndpointFeasibleV1(root, c)
+}
+
+func retryEndpointFeasibleV1(root *RootBindingV1, c *TreeRoleCountersV1) bool {
 	ep := root.Endpoint
 	if ep.Kind != TreeEndpointAppliedV1 {
 		return true
+	}
+	// CANONICAL §§4,25: only FULL_HISTORY accumulates from zero at genesis.
+	// The consensus package depends on mdbx, so cannot supply this constant here.
+	const maxNetGrowthPerBlock uint64 = 773_120
+	if root.Assurance.Kind == TreeAssuranceFullHistoryV1 && c.LogicalStateBytes > (ep.Height+1)*maxNetGrowthPerBlock {
+		return false
 	}
 	return (ep.Height == 0) == (ep.BlockHash == root.GenesisHash) && retryHeightCountersOKV1(ep.Height, c.LogicalStateBytes, c.UTXOCount) && retryWorkStepOKV1(ep.CumulativeChainwork, [40]byte{}, ep.Height+1)
 }
@@ -555,6 +578,11 @@ func (e *treePublicEntryV1) admitRetryEvidenceV1(budget *treePairReadBudgetV1, r
 // skips two lengths at each width transition; the high gap also excludes
 // totals one or two below an all-maximal set. Never multiply count by 65596.
 func retryCounterSizeOKV1(size, count uint64) bool {
+	// STATE_MACHINE §2.5–2.6: even the largest decoded height cannot
+	// support a larger counter. No binding (or assurance) is needed yet.
+	if !retryHeightCountersOKV1(maxAuthorityHeight, size, count) {
+		return false
+	}
 	if !treeCounterEnvelopeV1(size, count, 1<<59) || (count == 1 && (size == 309 || size == 310)) {
 		return false
 	}
@@ -570,7 +598,7 @@ func retryBranchCountOKV1(depth uint16, count uint64) bool {
 // uint64, as in treeDeltaV1.counterRecordOKV1 for an end-of-block state.
 func retryHeightCountersOKV1(height, size, count uint64) bool {
 	blocks := height + 1
-	return size <= blocks*86_545_430 && count <= blocks*1_545_454
+	return size <= blocks*86_545_430 && count <= blocks*maxUpdateOutputs
 }
 
 // A measured miss ends a writer check, not a crossing check. An actual
