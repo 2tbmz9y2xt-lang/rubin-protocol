@@ -306,12 +306,8 @@ func drainTxRelayPayload(r io.Reader, size uint32, wantChecksum [4]byte, inspect
 	scratch := make([]byte, min(size, txRequestDrainScratchBytes))
 	total, received := int(size), 0
 	read := func(n int) ([]byte, error) {
-		for got := 0; got < n; {
-			k, err := r.Read(scratch[got:n])
-			got += k
-			if err != nil && received+got < total {
-				return nil, payloadReadError(size, received, got, err)
-			}
+		if err := readPayloadWindow(r, scratch[:n], size, received); err != nil {
+			return nil, err
 		}
 		_, _ = hasher.Write(scratch[:n])
 		received += n

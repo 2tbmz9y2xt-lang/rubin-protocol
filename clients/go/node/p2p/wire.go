@@ -279,9 +279,8 @@ func readPayloadChunksFrom(r io.Reader, size uint32, first []byte) ([][]byte, [4
 	for received < size {
 		window := payloadWindowSize(size, received)
 		chunk := make([]byte, int(window))
-		n, err := io.ReadFull(r, chunk)
-		if err != nil {
-			return nil, [4]byte{}, payloadReadError(size, int(received), n, err)
+		if err := readPayloadWindow(r, chunk, size, int(received)); err != nil {
+			return nil, [4]byte{}, err
 		}
 		_, _ = hasher.Write(chunk)
 		chunks = append(chunks, chunk)
@@ -290,6 +289,20 @@ func readPayloadChunksFrom(r io.Reader, size uint32, first []byte) ([][]byte, [4
 	var sumBuf [32]byte
 	sum := hasher.Sum(sumBuf[:0])
 	return chunks, [4]byte{sum[0], sum[1], sum[2], sum[3]}, nil
+}
+
+// readPayloadWindow fills buf with the payload bytes that follow the first received bytes of a
+// size-byte payload. A read error ends the fill, also one returned with bytes, unless those bytes
+// complete the payload (RUBIN_L1_P2P_AUX.md Section 2.1.1).
+func readPayloadWindow(r io.Reader, buf []byte, size uint32, received int) error {
+	for got := 0; got < len(buf); {
+		n, err := r.Read(buf[got:])
+		got += n
+		if err != nil && received+got < int(size) {
+			return payloadReadError(size, received, got, err)
+		}
+	}
+	return nil
 }
 
 func payloadReadError(size uint32, payloadLen int, n int, err error) error {

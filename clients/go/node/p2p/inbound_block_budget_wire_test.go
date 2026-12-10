@@ -359,11 +359,12 @@ func TestInboundBlockPayload(t *testing.T) {
 				if preheld {
 					_ = requireCapacityRefusal(t, err)
 					requireTrue(t, got == nil && lease == nil, "refused frame returned payload=%x lease=%v", got, lease)
+					requireTrue(t, stream.served == 32769, "refused frame read %d bytes, want 32769", stream.served)
 				} else {
-					requireTrue(t, err == nil && bytes.Equal(got, payload) && lease != nil, "suppressed chunk co-error = (%x, %v, %v)", got, lease, err)
-					lease.Release()
+					requireTrue(t, errors.Is(err, sentinel) && got == nil && lease == nil, "chunk co-error = (%x, %v, %v)", got, lease, err)
+					requireUsed(t, b, 0)
+					requireTrue(t, stream.served == 32768, "admitted frame read %d bytes, want 32768", stream.served)
 				}
-				requireTrue(t, stream.served == 32769, "preheld=%v: read %d bytes, want 32769", preheld, stream.served)
 			}
 		}},
 	} {
