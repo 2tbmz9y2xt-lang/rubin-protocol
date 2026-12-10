@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/sha3"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -130,6 +131,29 @@ func TestDigestFixturesReturnsReadError(t *testing.T) {
 	var pathErr *os.PathError
 	if digest != "" || !errors.As(err, &pathErr) || pathErr.Path != name || pathErr.Op != "open" {
 		t.Fatalf("digest = %q, err = %v; want the listed fixture's open error", digest, err)
+	}
+}
+
+func TestDigestFixturesModeZero(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "CV-A.json")
+	if err := os.WriteFile(path, []byte("{}"), 0); err != nil {
+		t.Fatal(err)
+	}
+	_, readErr := os.ReadFile(path)
+	digest, err := digestFixtures(dir)
+	switch {
+	case errors.Is(readErr, os.ErrPermission):
+		if digest != "" || !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("digest = %q, err = %v; want permission error", digest, err)
+		}
+	case readErr == nil:
+		want := sha3.Sum256([]byte("CV-A.json\x00{}\x00"))
+		if err != nil || digest != hex.EncodeToString(want[:]) {
+			t.Fatalf("digest = %q, err = %v; want %x", digest, err, want)
+		}
+	default:
+		t.Fatalf("unexpected fixture read error: %v", readErr)
 	}
 }
 
