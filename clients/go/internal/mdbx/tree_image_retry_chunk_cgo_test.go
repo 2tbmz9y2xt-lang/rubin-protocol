@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -963,5 +964,123 @@ func TestTreeImageEntryNumericEdgesV1(t *testing.T) {
 		if retryBranchCountOKV1(tc.depth, tc.n) != tc.ok {
 			t.Fatalf("branch capacity: %+v", tc)
 		}
+	}
+}
+
+// Enumerate x,y directly, checking the *last* as well as the first reachable
+// x and every gap. Includes singleton/empty intervals at either extreme.
+func TestTreeImageEntryWindowProgressionsV1(t *testing.T) {
+	for a := 1; a <= 5; a++ {
+		for b := 1; b <= 5; b++ {
+			for mx := 0; mx <= 5; mx++ {
+				for my := 0; my <= 5; my++ {
+					for total := 0; total <= a*mx+b*my+1; total++ {
+						sol, ok := retryLinearCutV1(retryWorkWordsV1{uint64(total)}, uint64(a), retryWorkWordsV1{uint64(mx)}, uint64(b), retryWorkWordsV1{uint64(my)})
+						var expect, got []uint64
+						for x := 0; x <= mx; x++ {
+							for y := 0; y <= my; y++ {
+								if a*x+b*y == total {
+									expect = append(expect, uint64(x))
+								}
+							}
+						}
+						if ok {
+							if sol.span[0] > uint64(mx) {
+								t.Fatalf("excess span: %+v", sol)
+							}
+							for i := uint64(0); i <= sol.span[0]; i++ {
+								got = append(got, sol.first[0]+i*sol.step)
+							}
+						}
+						if !slices.Equal(expect, got) {
+							t.Fatalf("%d*x+%d*y=%d limits %d,%d: got %v want %v", a, b, total, mx, my, got, expect)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// Independent reduced-domain oracle: enumerate each whole sequence of
+// per-window excesses and accumulate them block by block. No congruences,
+// formula for a cut, or production range helper is used to form expectations.
+func entryWindowPairsV1(w, cap, n, l int) map[[2]int]bool {
+	pairs := make(map[[2]int]bool)
+	var visit func(int, int, int)
+	visit = func(at, total, lag int) {
+		if at == n {
+			pairs[[2]int{total, lag}] = true
+			return
+		}
+		for x := 0; x <= cap; x++ {
+			c, p := total, lag
+			end := min(n, at+w)
+			for i := at; i < end; i++ {
+				c += x
+				if i+1 == l {
+					p = c
+				}
+			}
+			visit(end, c, p)
+		}
+	}
+	visit(0, 0, 0)
+	return pairs
+}
+
+func TestTreeImageEntrySharedWindowOracleV1(t *testing.T) {
+	for _, w := range []int{3, 4, 5} {
+		t.Run(fmt.Sprintf("W%d", w), func(t *testing.T) {
+			cap := w - 1 // smallest capacity for the continuous middle-window proof
+			model := retryWindowModelV1{uint64(w), retryWorkWordsV1{uint64(cap)}}
+			for n := w + 1; n <= 4*w+1; n++ {
+				for l := 1; l <= n-w; l++ {
+					pairs := entryWindowPairsV1(w, cap, n, l)
+					for c := 0; c <= n*cap; c++ {
+						for p := 0; p <= l*cap; p++ {
+							cv, pv := retryWorkWordsV1{uint64(c)}, retryWorkWordsV1{uint64(p)}
+							_, cOK := model.cut(uint64(n), cv)
+							_, pOK := model.cut(uint64(l), pv)
+							got := cOK && pOK && model.shared(uint64(n), uint64(l), cv, pv)
+							if got != pairs[[2]int{c, p}] {
+								t.Fatalf("n=%d l=%d C=%d P=%d got %t", n, l, c, p, got)
+							}
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+// Arithmetic only: run the production-size model at the largest height.
+// A uniform attainable summand A/2 accounts for every block, without a loop
+// over those blocks or a per-window buffer. Exercise both ends around 2^288.
+func TestTreeImageEntryWindowWidthV1(t *testing.T) {
+	n := int64(1) << 32
+	l := int64(ordinaryEnvelopeLag(uint64(n - 1)))
+	a := new(big.Int).Lsh(big.NewInt(1), 256)
+	ep := func(n int64, q *big.Int, offset int64) TreeEndpointV1 {
+		e := TreeEndpointV1{Height: uint64(n - 1)}
+		sum := new(big.Int).Mul(big.NewInt(n), q)
+		sum.Add(sum, big.NewInt(offset)).FillBytes(e.CumulativeChainwork[:])
+		return e
+	}
+	for _, q := range []*big.Int{big.NewInt(1), new(big.Int).Rsh(new(big.Int).Set(a), 1), a} {
+		c, p := ep(n, q, 0), ep(l, q, 0)
+		if !retryEndpointWorkOKV1(c) || !retryEndpointWorkOKV1(p) || !retrySharedWorkV1(c, p) {
+			t.Fatal(n, l, q)
+		}
+		if alloc := testing.AllocsPerRun(25, func() {
+			if !retrySharedWorkV1(c, p) {
+				panic("lost prefix")
+			}
+		}); alloc != 0 {
+			t.Fatalf("solver allocated %v", alloc)
+		}
+	}
+	if retryEndpointWorkOKV1(ep(n, a, -1)) || retryEndpointWorkOKV1(ep(n, big.NewInt(1), 1)) {
+		t.Fatal("one-unit gap at max height")
 	}
 }

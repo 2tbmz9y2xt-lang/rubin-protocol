@@ -416,7 +416,7 @@ func retryLagOKV1(cur, lag TreeEndpointV1) bool {
 		return b < 1440
 	}
 	// Every legal APPLIED prefix here has a strictly lower height than CURRENT.
-	return cur.BlockHash != lag.BlockHash && lag.Height <= b && b-lag.Height <= 1440 && retryWorkStepOKV1(cur.CumulativeChainwork, lag.CumulativeChainwork, cur.Height-lag.Height)
+	return cur.BlockHash != lag.BlockHash && lag.Height <= b && b-lag.Height <= 1440 && retrySharedWorkV1(cur, lag)
 }
 
 // These two bounded observations live only for ORIGINAL admission. Later phases
@@ -545,31 +545,30 @@ func retryEndpointWorkOKV1(ep TreeEndpointV1) bool {
 	if !retryWorkStepOKV1(ep.CumulativeChainwork, [40]byte{}, blocks) {
 		return false
 	}
-	// Every complete window contributes WINDOW_SIZE identical summands. In
-	// the first window only, the quotient itself is one block's work.
-	const window = 10_080
-	divisor := blocks
-	if blocks > window {
-		divisor = retryGCDV1(window, blocks%window)
+	work := retryWorkValueV1(ep.CumulativeChainwork)
+	if blocks <= retryWindowSizeV1 {
+		q, rem := work.quo(blocks)
+		return rem == 0 && retryAttainableWorkV1(q)
 	}
-	q, rem := retryWorkQuotientV1(ep.CumulativeChainwork, divisor)
-	return rem == 0 && (blocks > window || retryAttainableWorkV1(q))
-}
-
-func retryGCDV1(a, b uint64) uint64 {
-	for b != 0 {
-		a, b = b, a%b
-	}
-	return a
+	excess, _ := work.minus(retryWorkWordsV1{blocks}) // lower bound checked above
+	_, ok := retryWindowsV1().cut(blocks, excess)
+	return ok
 }
 
 // Fixed little-endian limbs, including the bit at position 256. No varying
 // workspace, heap-backed bignums, or retained borrowed bytes.
 type retryWorkWordsV1 [5]uint64
 
-func retryWorkQuotientV1(work [40]byte, divisor uint64) (q retryWorkWordsV1, rem uint64) {
-	for i := range q {
-		q[4-i], rem = bits.Div64(rem, binary.BigEndian.Uint64(work[8*i:]), divisor)
+func retryWorkValueV1(raw [40]byte) (x retryWorkWordsV1) {
+	for i := range x {
+		x[4-i] = binary.BigEndian.Uint64(raw[8*i:])
+	}
+	return
+}
+
+func (x retryWorkWordsV1) quo(d uint64) (q retryWorkWordsV1, rem uint64) {
+	for i := len(x) - 1; i >= 0; i-- {
+		q[i], rem = bits.Div64(rem, x[i], d)
 	}
 	return
 }
@@ -736,4 +735,173 @@ func (roles treeRetryRolesV1) unchangedV1(eq func(DBI, []byte) (bool, error), ex
 		return same && ok, err
 	}
 	return same, nil
+}
+
+// Model excess over unit work per block: every window contributes one integer
+// in [0,2^256-1], times its observed length. Sums over k entire windows fill
+// every integer from 0 to k*cap before multiplication by the window length.
+const retryWindowSizeV1 = 10_080
+
+type retryWindowModelV1 struct {
+	window uint64
+	cap    retryWorkWordsV1
+}
+
+func retryWindowsV1() retryWindowModelV1 {
+	const limb = ^uint64(0)
+	return retryWindowModelV1{retryWindowSizeV1, retryWorkWordsV1{limb, limb, limb, limb}}
+}
+
+// Small-factor products and sums below are exact: decoded n <= 2^32,
+// cap < 2^256. Aggregate window contributions are <= n*cap; even raw
+// offsets of two bounded cut variables add at most 2*10080*cap. Clipping
+// adds at most one period (<=10080). No arithmetic near the uint320 ceiling.
+func (x retryWorkWordsV1) times(f uint64) (z retryWorkWordsV1) {
+	var carry uint64
+	for i, word := range x {
+		hi, lo := bits.Mul64(word, f)
+		var c uint64
+		z[i], c = bits.Add64(lo, carry, 0)
+		carry = hi + c
+	}
+	return
+}
+
+func (x retryWorkWordsV1) plus(y retryWorkWordsV1) (z retryWorkWordsV1) {
+	var carry uint64
+	for i := range x {
+		z[i], carry = bits.Add64(x[i], y[i], carry)
+	}
+	return
+}
+
+func (x retryWorkWordsV1) less(y retryWorkWordsV1) bool {
+	_, borrow := x.minus(y)
+	return borrow != 0
+}
+
+// All x = first + step*i, 0 <= i <= span. A zero coefficient has no
+// effect on the endpoint; its unused representative is zero.
+type retryProgressionV1 struct {
+	first, span retryWorkWordsV1
+	step        uint64
+}
+
+// Solve a*x = residue (mod b); b>0. Euclid only sees window-size numbers.
+func retryResidueClassV1(a, b, residue uint64) (uint64, uint64, bool) {
+	g, v := int64(a), int64(b)
+	x, y := int64(1), int64(0)
+	for v != 0 {
+		q := g / v
+		g, v = v, g%v
+		x, y = y, x-q*y
+	}
+	if residue%uint64(g) != 0 {
+		return 0, 0, false
+	}
+	step := int64(b) / g
+	first := ((int64(residue)/g*x)%step + step) % step
+	return uint64(first), uint64(step), true
+}
+
+// Clip BOTH ends of the congruence class to the interval. A nonempty
+// interval and a soluble congruence separately do not imply a solution.
+func retryClipClassV1(lo, hi retryWorkWordsV1, res, step uint64) (retryProgressionV1, bool) {
+	_, rem := lo.quo(step)
+	first := lo.plus(retryWorkWordsV1{(res + step - rem) % step})
+	width, borrow := hi.minus(first)
+	if borrow != 0 {
+		return retryProgressionV1{}, false
+	}
+	span, _ := width.quo(step)
+	return retryProgressionV1{first, span, step}, true
+}
+
+// Project a*x+b*y=total onto x, 0<=x<=mx, 0<=y<=my. b is positive.
+func retryLinearCutV1(total retryWorkWordsV1, a uint64, mx retryWorkWordsV1, b uint64, my retryWorkWordsV1) (retryProgressionV1, bool) {
+	q, rem := total.quo(b)
+	if a == 0 {
+		return retryProgressionV1{step: 1}, rem == 0 && !my.less(q)
+	}
+	res, step, ok := retryResidueClassV1(a, b, rem)
+	if !ok {
+		return retryProgressionV1{}, false
+	}
+	hi, _ := total.quo(a)
+	if mx.less(hi) {
+		hi = mx
+	}
+	var lo retryWorkWordsV1
+	if d, borrow := total.minus(my.times(b)); borrow == 0 {
+		lo, rem = d.quo(a)
+		if rem != 0 {
+			lo = lo.plus(retryWorkWordsV1{1})
+		}
+	}
+	return retryClipClassV1(lo, hi, res, step)
+}
+
+func (m retryWindowModelV1) cut(n uint64, total retryWorkWordsV1) (retryProgressionV1, bool) {
+	return retryLinearCutV1(total, n%m.window, m.cap, m.window, m.cap.times(n/m.window))
+}
+
+// On this path lag admission has established p<H with H-p>=15120. Each
+// endpoint has passed its own absolute bounds; compare excess over unit work
+// so a negative difference is exactly a suffix below the absolute minimum.
+func retrySharedWorkV1(cur, lag TreeEndpointV1) bool {
+	n, l := cur.Height+1, lag.Height+1
+	if !retryWorkStepOKV1(cur.CumulativeChainwork, lag.CumulativeChainwork, n-l) {
+		return false
+	}
+	c, _ := retryWorkValueV1(cur.CumulativeChainwork).minus(retryWorkWordsV1{n})
+	p, _ := retryWorkValueV1(lag.CumulativeChainwork).minus(retryWorkWordsV1{l})
+	return retryWindowsV1().shared(n, l, c, p)
+}
+
+// n and l are block counts in different windows (or l ends at a boundary).
+// If LAG ends on a boundary there is no shared partial window. Otherwise x
+// supplied the final l%W blocks of LAG and MUST supply the next W-l%W.
+func (m retryWindowModelV1) shared(n, l uint64, c, p retryWorkWordsV1) bool {
+	delta, borrow := c.minus(p)
+	if borrow != 0 {
+		return false
+	}
+	if l%m.window == 0 {
+		_, ok := m.cut(n-l, delta)
+		return ok
+	}
+	// With l=kW+s, n=mW+r, the prefix pays W*U+s*x. The suffix pays
+	// (W-s)*x + W*V + r*y, with m-k-1 entire middle windows in V.
+	// The projected endpoint ranges enforce all bounds on U and the total
+	// of full windows at CURRENT. Only the displayed suffix equation remains.
+	x, xOK := m.cut(l, p)
+	y, yOK := m.cut(n, c)
+	if !xOK || !yOK {
+		return false
+	}
+	tail, r := m.window-l%m.window, n%m.window
+	used := x.first.times(tail).plus(y.first.times(r))
+	rest, borrow := delta.minus(used)
+	if borrow != 0 {
+		return false
+	}
+	total, rem := rest.quo(m.window)
+	// The endpoint congruences make both step coefficients multiples of W
+	// before division, including r=0 (no final partial window).
+	a, b := tail*x.step/m.window, r*y.step/m.window
+	return rem == 0 && m.bridge(total, a, x.span, b, y.span, n/m.window-l/m.window-1)
+}
+
+// After removing the two first representatives, total=a*i+b*j+v,
+// i,j start at zero and v spans [0,middle*cap]. Without a whole middle
+// window, solve the exact bounded equation. Otherwise along a monotone path
+// from (0,0) to (imax,jmax), successive sums differ by at most W. Since
+// cap >= W-1, their v intervals cover every integer between the extremes.
+func (m retryWindowModelV1) bridge(total retryWorkWordsV1, a uint64, imax retryWorkWordsV1, b uint64, jmax retryWorkWordsV1, middle uint64) bool {
+	if middle == 0 {
+		_, ok := retryLinearCutV1(total, b, jmax, a, imax)
+		return ok
+	}
+	upper := imax.times(a).plus(jmax.times(b)).plus(m.cap.times(middle))
+	return !upper.less(total)
 }

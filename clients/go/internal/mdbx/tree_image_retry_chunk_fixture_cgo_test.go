@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math/big"
 	"runtime"
 	"slices"
 	"strings"
@@ -1484,10 +1485,11 @@ func TestTreeImageEntryRetryOriginalV1(t *testing.T) {
 						*w = thcWork(1)
 						binary.BigEndian.PutUint64(w[:8], b.Endpoint.Height+1)
 					case "relative-low":
-						// Keep LAG divisible by its block count, but leave the suffix one work unit short.
-						*w = thcWork(2 * (b.Endpoint.Height + 1))
+						// LAG is 6 blocks of work 4807; CURRENT alone admits w0=1,w1=6.
+						// Their difference is exactly one below the suffix minimum.
+						*w = thcWork(4807 * (b.Endpoint.Height + 1))
 						cur := f.active[0].binding
-						cur.Endpoint.CumulativeChainwork = thcWork(cur.Endpoint.Height + b.Endpoint.Height + 1)
+						cur.Endpoint.CumulativeChainwork = thcWork(10080 + 6*(cur.Endpoint.Height+1-10080))
 						treeNativeSeed(t, f.s, 0, tiMetaKey9(0x11, f.active[0].g), thcEncodeBinding(t, cur))
 					case "relative-high":
 						*w = thcWork(7)
@@ -2321,6 +2323,26 @@ func TestTreeImageEntrySuffixGrowthV1(t *testing.T) {
 	}
 }
 
+// A legal CURRENT companion for an arithmetic LAG control. In the first
+// window LAG fixes its entire summand. Later passing fixtures have w0=1
+// and small w1, and CURRENT includes the whole second window.
+func entryWindowCompanionV1(h, p int64, lag [40]byte, bad bool) (w [40]byte) {
+	total := big.NewInt(h + 1)
+	if !bad {
+		blocks := p + 1
+		q := new(big.Int).SetBytes(lag[:])
+		if blocks > 10080 {
+			q.Sub(q, big.NewInt(10080))
+			blocks -= 10080
+		}
+		q.Quo(q, big.NewInt(blocks))
+		q.Sub(q, big.NewInt(1))
+		total.Add(total, q.Mul(q, big.NewInt(10080)))
+	}
+	total.FillBytes(w[:])
+	return
+}
+
 func TestTreeImageEntryFirstWorkWindowV1(t *testing.T) {
 	wide := func(hi, lo uint64) [40]byte {
 		w := thcWork(lo)
@@ -2367,7 +2389,7 @@ func TestTreeImageEntryFirstWorkWindowV1(t *testing.T) {
 				setWork(role, tc.work)
 				key := tircCounterKey(f.active[1].g)
 				if role == 1 {
-					setWork(0, wide(10080, 0)) // Multiple of every window divisor; well within the relative envelope.
+					setWork(0, entryWindowCompanionV1(heights[0], tc.height, tc.work, tc.bad))
 					key = tiMetaKey9(0x11, 13)
 				}
 				if strings.HasPrefix(tc.name, "import-") {
@@ -2376,5 +2398,87 @@ func TestTreeImageEntryFirstWorkWindowV1(t *testing.T) {
 				entryExpectFixedFaultV1(t, f, key, tc.bad)
 			})
 		}
+	}
+}
+
+func TestTreeImageEntryWindowModelV1(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		h, p        int64
+		c, l        uint64
+		single, bad bool
+	}{
+		{"min", 15120, 0, 15121, 1, true, false}, {"min-plus-one", 15120, 0, 15122, 1, true, true},
+		{"prefix", 15120, 0, 20162, 1, false, false}, {"prefix-lag-only", 15120, 0, 20162, 2, false, true}, {"prefix-new-min", 15120, 0, 25201, 2, false, false},
+		{"residue", 15120, 0, 35281, 3, false, false}, {"residue-miss", 15120, 0, 35281, 2, false, true},
+		{"intermediate", 30240, 15120, 40321, 20162, false, false}, {"intermediate-miss", 30240, 15120, 35282, 20162, false, true},
+		// n=26700,l=11040: excesses divisible by W. The shared cut and
+		// trailing progressions change the quotient by 19 and 109. With no
+		// whole window between them, 19 is reachable but 1 is not.
+		{"bridge-step", 26699, 11039, 26700 + 1019*10080, 11040 + 1000*10080, false, false},
+		{"bridge-hole", 26699, 11039, 26700 + 1001*10080, 11040 + 1000*10080, false, true},
+		// Exactly W blocks in LAG: only the aligned suffix may pay the
+		// excess. Its first partial-window increment is 5767, not one.
+		{"aligned", 25926, 10079, 25927 + 10080*10080 + 5767, 10080 * 10081, false, false},
+		{"aligned-hole", 25926, 10079, 25927 + 10080*10080 + 1, 10080 * 10081, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seed := func() entryPairV1 {
+				f := entrySeedPairV1(t, [2]int{1, 1}, [2]int64{tc.h, tc.p})
+				for i, v := range [2]uint64{tc.c, tc.l} {
+					tr := f.active[i]
+					b := tr.binding
+					b.Endpoint.CumulativeChainwork = thcWork(v)
+					treeNativeSeed(t, f.s, 0, tiMetaKey9(0x11, tr.g), thcEncodeBinding(t, b))
+				}
+				return f
+			}
+			t.Run("later-EIO", func(t *testing.T) {
+				key := tiMetaKey9(0x11, 13)
+				if tc.single {
+					key = tircCounterKey(8)
+				}
+				entryExpectFixedFaultV1(t, seed(), key, tc.bad)
+			})
+			t.Run("no-fault", func(t *testing.T) { entryPairOutcomeV1(t, seed(), !tc.bad) })
+			if tc.name == "prefix-lag-only" {
+				t.Run("before-lag", func(t *testing.T) { entryExpectFixedFaultV1(t, seed(), tiMetaKey9(0x11, 8), false) })
+			}
+		})
+	}
+}
+
+func TestTreeImageEntryWindowWidePairV1(t *testing.T) {
+	// A=2^256. Near the upper edge the full-width deficit must itself be a
+	// weighted sum. For the remaining cases both stored totals pass alone;
+	// a first-window LAG of 3A uses work A for *all* 10080 initial blocks.
+	a := new(big.Int).Lsh(big.NewInt(1), 256)
+	for _, tc := range []struct {
+		name                       string
+		h, p, cHalf, lHalf, offset int64
+		single, bad                bool
+	}{
+		{"upper", 15120, 0, 2 * 15121, 2, 0, true, false}, {"upper-minus-one", 15120, 0, 2 * 15121, 2, -1, true, true},
+		{"half", 15840, 2, 15841, 3, 0, false, false}, {"half-lag-only", 15840, 2, 15841, 6, 0, false, true}, {"whole-first-spent", 15840, 2, 20160, 6, 0, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := entrySeedPairV1(t, [2]int{1, 1}, [2]int64{tc.h, tc.p})
+			for i, v := range [2]int64{tc.cHalf, tc.lHalf} {
+				tr := f.active[i]
+				b := tr.binding
+				value := new(big.Int).Mul(a, big.NewInt(v))
+				value.Rsh(value, 1)
+				if i == 0 {
+					value.Add(value, big.NewInt(tc.offset))
+				}
+				value.FillBytes(b.Endpoint.CumulativeChainwork[:])
+				treeNativeSeed(t, f.s, 0, tiMetaKey9(0x11, tr.g), thcEncodeBinding(t, b))
+			}
+			key := tiMetaKey9(0x11, 13)
+			if tc.single {
+				key = tircCounterKey(8)
+			}
+			entryExpectFixedFaultV1(t, f, key, tc.bad)
+		})
 	}
 }
