@@ -1795,10 +1795,12 @@ func TestBodyRequesterHostileLifecycle(t *testing.T) {
 
 type bodyReadExitGateConn struct {
 	net.Conn
+	beforeRead    func()
 	holdReadError func()
 }
 
 func (c bodyReadExitGateConn) Read(p []byte) (int, error) {
+	c.beforeRead()
 	n, err := c.Conn.Read(p)
 	if err != nil {
 		c.holdReadError()
@@ -1882,10 +1884,25 @@ func checkBodyInventoryTerminalClose(t *testing.T, written int, replace bool) {
 	local, remote := net.Pipe()
 	t.Cleanup(func() { _ = local.Close(); _ = remote.Close() })
 	readHold, releaseRead := newReplyHold(t, 0)
-	conn := newBlockRetryConn(bodyReadExitGateConn{Conn: endpointConn{Conn: local, remote: stubAddr(addr)}, holdReadError: sync.OnceFunc(readHold.wait)})
+	var handshakeDone atomic.Bool
+	reading := make(chan struct{})
+	signalRead := sync.OnceFunc(func() { close(reading) })
+	conn := newBlockRetryConn(bodyReadExitGateConn{
+		Conn: endpointConn{Conn: local, remote: stubAddr(addr)},
+		beforeRead: func() {
+			if handshakeDone.Load() {
+				signalRead()
+			}
+		},
+		holdReadError: sync.OnceFunc(readHold.wait),
+	})
 	worker, readCommand := startImagePipeWorker(t, f.s, conn, remote), bodyPipeReader(t, f.s, remote)
+	// The remote's final verack has been consumed; the worker cannot start its
+	// frame read until we drain getaddr. Closing before Read can fail at SetReadDeadline instead.
+	handshakeDone.Store(true)
 	for readCommand() != messageGetAddr {
 	}
+	requireChannelClosed(t, reading, "worker entered post-handshake socket read")
 	current := f.serviceEntry(addr)
 	require(t, current != nil, "inbound peer missing from registry")
 	limits := bodyTestLimits()
