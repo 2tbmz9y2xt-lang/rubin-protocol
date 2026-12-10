@@ -296,12 +296,12 @@ func decodeTxReplyTooLargeTail(tail []byte) (uint32, [32]byte, error) {
 // drainTxRelayPayload reads exactly size payload bytes through one scratch of min(size, 32,768)
 // bytes in windows ending at absolute 32,768-byte boundaries, hashes each byte once, checks the
 // checksum (also when empty) and retains nothing. A read error before the payload completes ends
-// the drain, except a timeout returned with bytes, which the next read re-checks under the frame
-// deadlines and compact fallback. With inspectReply it first reads the 9-byte txreply prefix and a
+// the drain, except an error returned with bytes for which recoverable reports a pending compact
+// fallback; the next read then performs it. With inspectReply it first reads the 9-byte prefix and a
 // qualifying TOO_LARGE tail: a short declaration, unqualified prefix or out-of-range required_raw
 // yields txRelayMalformed, else txRelayConsumed. Failures return the transport error and no
 // disposition (RUBIN_L1_P2P_AUX.md Sections 2.1.1, 2.1.2, 4.9 and 4.10).
-func drainTxRelayPayload(r io.Reader, size uint32, wantChecksum [4]byte, inspectReply bool) (txRelayDisposition, error) {
+func drainTxRelayPayload(r io.Reader, size uint32, wantChecksum [4]byte, inspectReply bool, recoverable func(error) bool) (txRelayDisposition, error) {
 	hasher := sha3.New256()
 	scratch := make([]byte, min(size, txRequestDrainScratchBytes))
 	total, received := int(size), 0
@@ -309,7 +309,7 @@ func drainTxRelayPayload(r io.Reader, size uint32, wantChecksum [4]byte, inspect
 		for got := 0; got < n; {
 			k, err := r.Read(scratch[got:n])
 			got += k
-			if err != nil && received+got < total && (k == 0 || !isReadTimeout(err)) {
+			if err != nil && received+got < total && (k == 0 || !recoverable(err)) {
 				return nil, payloadReadError(size, received, got, err)
 			}
 		}

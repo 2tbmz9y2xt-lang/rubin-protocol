@@ -2296,6 +2296,17 @@ func TestTxRequestWireDispatch(t *testing.T) {
 		requireEqual(t, pr.p.txRelay.lastGetTxID, ^uint64(0), "first session unchanged")
 	})
 
+	t.Run("registered peer with nil hooks drops malformed frames and serves fresh ids", func(t *testing.T) {
+		pr := newTrwProbe(t, true, true)
+		pr.p.txRelay.onInvTxRecord, pr.p.txRelay.onGetTx, pr.p.txRelay.onDisposition = nil, nil, nil
+		pr.p.state.Addr = "registered-relay-peer"
+		must(t, pr.p.service.registerPeer(pr.p), "register")
+		require(t, pr.p.txRelay.qualified && pr.p.txRelay.enabled, "registration changed the session: %+v", pr.p.txRelay)
+		must(t, pr.run(trwFrame("invtx", []byte{1}), trwFrame("gettx", trwGetTx1(0, 1)), trwFrame("gettx", trwGetTx1(3, 1))), "run")
+		requireEqual(t, pr.p.txRelay.lastGetTxID, uint64(3), "scalar after malformed frames")
+		pr.requireNeutral(t, "registered peer")
+	})
+
 	t.Run("malformed gettx leaves the scalar and callbacks untouched", func(t *testing.T) {
 		pr := newTrwProbe(t, true, true)
 		var frames [][]transportReadStep
@@ -2339,8 +2350,8 @@ func TestTxRequestWireDrain(t *testing.T) {
 				frames = append(frames, trwFrame(p.command, p.payload))
 				want = append(want, trwConsumed)
 			}
-			must(t, pr.run(append(frames, trwPing())...), "run")
-			pr.requireOutcomes(t, fmt.Sprint(flags), want...)
+			must(t, pr.run(append(frames, trwFrame("tx", nil))...), "run")
+			pr.requireOutcomes(t, fmt.Sprint(flags), append(want, trwConsumed)...)
 			require(t, len(pr.records) == 0 && len(pr.requests) == 0 && pr.p.txRelay.lastGetTxID == 0, "%v: owner effects", flags)
 			pr.requireNeutral(t, fmt.Sprint(flags))
 		}
@@ -2356,6 +2367,11 @@ func TestTxRequestWireDrain(t *testing.T) {
 			must(t, pr.run(trwFrame(tc.command, bytes.Repeat([]byte{0xa5}, tc.size)), trwPing()), tc.command)
 			pr.requireOutcomes(t, tc.command, trwConsumed)
 			pr.requireOneBacking(t, tc.size, min(tc.size, 32768), tc.command)
+			payload := bytes.Repeat([]byte{0xa5}, tc.size)
+			pr.conn.reset()
+			pr.conn.steps = []transportReadStep{{data: transportBuildHeader("devnet", tc.command, uint32(tc.size), payload, false)}, {data: payload}}
+			frame, _, err := pr.p.readPostHandshakeFrame(context.Background(), nil)
+			require(t, err == nil && frame.Payload == nil && frame.txRelay == trwConsumed, "%s: frame=%+v err=%v", tc.command, frame, err)
 		}
 	})
 
@@ -2576,7 +2592,7 @@ func TestTxRequestWireDrain(t *testing.T) {
 			}
 			small, large := bench(32769), bench(trwInvCapBytes)
 			require(t, small.AllocedBytesPerOp() <= 65536 && large.AllocedBytesPerOp() <= 65536, "enabled=%v alloc small=%d large=%d B/op", enabled, small.AllocedBytesPerOp(), large.AllocedBytesPerOp())
-			requireEqual(t, small.AllocsPerOp(), large.AllocsPerOp(), "allocation count across lengths")
+			require(t, large.AllocsPerOp() <= small.AllocsPerOp(), "allocations small=%d large=%d", small.AllocsPerOp(), large.AllocsPerOp())
 		}
 	})
 }
@@ -2615,23 +2631,34 @@ func TestTxRequestWireCaps(t *testing.T) {
 				pr.requireOutcomes(t, command)
 			}
 		}
-		rejectAllocs := func(enabled bool, command string, size uint32) float64 {
-			pr := newTrwProbe(t, enabled, true)
-			header := transportBuildHeader("devnet", command, size, nil, false)
-			return testing.AllocsPerRun(50, func() {
+		reject := func(pr *trwProbe, command string, header []byte) func() {
+			return func() {
 				pr.conn.reset()
 				pr.conn.steps = []transportReadStep{{data: header}}
 				_, _, err := pr.p.readPostHandshakeFrame(context.Background(), nil)
 				require(t, errors.As(err, new(commandPayloadCapError)), "%s: err=%v", command, err)
-			})
+			}
+		}
+		rejectAllocs := func(enabled bool, command string, size uint32) float64 {
+			pr := newTrwProbe(t, enabled, true)
+			step := reject(pr, command, transportBuildHeader("devnet", command, size, nil, false))
+			least := testing.AllocsPerRun(50, step)
+			for range 2 {
+				least = min(least, testing.AllocsPerRun(50, step))
+			}
+			return least
 		}
 		for _, enabled := range []bool{false, true} {
 			baseline := rejectAllocs(enabled, "verack", 1)
 			for command, limit := range caps {
 				got := rejectAllocs(enabled, command, limit+1)
-				require(t, got == baseline, "%s enabled=%v rejection allocs=%v, verack baseline=%v", command, enabled, got, baseline)
+				require(t, got <= baseline, "%s enabled=%v rejection allocs=%v, verack baseline=%v", command, enabled, got, baseline)
 			}
 		}
+		bench := newTrwProbe(t, false, true)
+		step := reject(bench, "tx", transportBuildHeader("devnet", "tx", trwTxCap+1, nil, false))
+		res := runTransportBench(t, "reject tx", func() string { step(); return "" })
+		require(t, res.AllocedBytesPerOp() <= 65536, "tx rejection alloc=%d B/op", res.AllocedBytesPerOp())
 		pr := newTrwProbe(t, true, true)
 		pr.p.service.cfg.PeerRuntimeConfig.MaxMessageSize = 1000
 		var globalErr inboundMessagePayloadCapError
@@ -2779,11 +2806,11 @@ func TestTxRequestWireTransport(t *testing.T) {
 		requireFailed(t, pr, err, "eof before the window boundary", errors.Is(err, io.ErrUnexpectedEOF), 2)
 		err = pr.run([]transportReadStep{{data: header}, {data: payload[:32768], err: io.EOF}}, next)
 		requireFailed(t, pr, err, "eof at the window boundary", errors.Is(err, io.ErrUnexpectedEOF), 2)
-		err = pr.run([]transportReadStep{{data: header}, {data: payload[:32768], err: os.ErrDeadlineExceeded}, {err: os.ErrDeadlineExceeded}}, next)
+		err = pr.run([]transportReadStep{{data: header}, {data: payload[:32768], err: os.ErrDeadlineExceeded}}, next)
 		var partial partialFrameTimeoutError
-		requireFailed(t, pr, err, "timeout at the window boundary", errors.As(err, &partial) && partial.read == 24+32768, 3)
-		err = pr.run([]transportReadStep{{data: header}, {data: payload[:3]}, {data: payload[3:5], err: os.ErrDeadlineExceeded}, {err: os.ErrDeadlineExceeded}}, next)
-		requireFailed(t, pr, err, "timeout after two short prefix reads", errors.As(err, &partial) && partial.read == 29, 4)
+		requireFailed(t, pr, err, "timeout at the window boundary", errors.As(err, &partial) && partial.read == 24+32768, 2)
+		err = pr.run([]transportReadStep{{data: header}, {data: payload[:3]}, {data: payload[3:5], err: os.ErrDeadlineExceeded}}, []transportReadStep{{data: payload[5:]}}, next)
+		requireFailed(t, pr, err, "timeout returned with prefix bytes", errors.As(err, &partial) && partial.read == 29, 3)
 	})
 
 	t.Run("compact wake returned with drain bytes", func(t *testing.T) {

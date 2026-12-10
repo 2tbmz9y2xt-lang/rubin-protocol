@@ -315,7 +315,9 @@ func (p *peer) readValidatedPostHandshakePayload(header frameHeader, reader *com
 // the frame's original reader and timing, returning a payload-free message that carries the
 // disposition only after checksum and timing success (RUBIN_L1_P2P_AUX.md Sections 4.9 and 4.10).
 func (p *peer) readTxRelayDrainFrame(header frameHeader, reader *compactFallbackReader, inspectReply bool) (message, *compactOutstandingRequest, error) {
-	disposition, err := drainTxRelayPayload(reader, header.Size, header.Checksum, inspectReply)
+	disposition, err := drainTxRelayPayload(reader, header.Size, header.Checksum, inspectReply, func(err error) bool {
+		return reader.canRecoverReadTimeout(err) && p.expiredCompactOutstandingRequest(nil, false) != nil
+	})
 	err = normalizeNestedPartialFrameTimeout(err)
 	if err := reader.timing.finishPayload(err); err != nil {
 		return message{}, reader.lateBlockTxn, err

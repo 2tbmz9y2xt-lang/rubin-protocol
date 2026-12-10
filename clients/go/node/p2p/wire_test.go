@@ -425,8 +425,11 @@ func TestEncodeDecodeVersionPayload(t *testing.T) {
 	for _, relay := range []bool{false, true} {
 		in.TxRelay = relay
 		encoded, err := encodeVersionPayload(in)
-		if err != nil || len(encoded) != 89 || encoded[4] != map[bool]byte{false: 0, true: 1}[relay] {
-			t.Fatalf("tx_relay=%v encoded byte 4=%x err=%v", relay, encoded[4], err)
+		if err != nil || len(encoded) != 89 {
+			t.Fatalf("tx_relay=%v encoded %d bytes err=%v", relay, len(encoded), err)
+		}
+		if encoded[4] != map[bool]byte{false: 0, true: 1}[relay] {
+			t.Fatalf("tx_relay=%v encoded byte 4=%x", relay, encoded[4])
 		}
 	}
 	for b := range 256 {

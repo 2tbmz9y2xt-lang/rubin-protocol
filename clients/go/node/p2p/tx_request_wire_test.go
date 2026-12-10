@@ -170,7 +170,9 @@ func TestTxRequestWireGrammar(t *testing.T) {
 			requireEqual(t, req, getTxRequest{requestID: tc.id, selector: 1, maxRaw: tc.maxRaw, txid: txid, wtxid: wtxid}, "decoded selector 1")
 			out, err := encodeGetTxSelector1(tc.id, tc.maxRaw, txid, wtxid)
 			must(t, err, "encode selector 1")
-			require(t, bytes.Equal(out, tc.lit), "encoded %x, want %x", out, tc.lit)
+			other, err := encodeGetTxSelector1(tc.id+1, tc.maxRaw, wtxid, txid)
+			must(t, err, "encode another selector 1")
+			require(t, bytes.Equal(out, tc.lit) && !bytes.Equal(other, tc.lit), "encoded %x, want %x after another encode %x", out, tc.lit, other)
 		}
 		for _, bad := range []struct {
 			id     uint64
