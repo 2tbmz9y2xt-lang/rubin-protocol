@@ -168,6 +168,13 @@ func (e *treePublicEntryV1) runFirstInstallV1(publication *TreeImagePublicationV
 	if err != nil || unwind.kind != 0 {
 		return CommitTruthOld, UpdateStagePrewrite, -1, unwind, err
 	}
+	catalog, err := imageCatalogMatchesV1(e.old, s.dbis)
+	if !catalog || err != nil {
+		if err == nil {
+			err = treeIntegrity(operationUpdate, nil)
+		}
+		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, err, true)
+	}
 	return e.commitImageStateV1(&treeImageStateV1{store: s, origin: origin, publication: publication, authorityBytes: authorityBytes, limit: w})
 }
 

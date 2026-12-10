@@ -55,14 +55,14 @@ func (e *treePublicEntryV1) finishPresentImageV1(oldRaw []byte, inspectedHash [3
 	}
 	oldLen := uint64(len(oldRaw))
 	_ = e.hold.shrink(oldLen)
-	w, maxKey, unwind, err := e.runRetryChunkPreflightV1(mode, targetCur, targetLag, oldLen, publication, authorityBytes, roles)
+	w, maxKey, unwind, err := e.runRetryChunkPreflightV1(mode, targetCur, targetLag, oldLen, publication, authorityBytes, &roles)
 	if err != nil || unwind.kind != 0 {
 		return CommitTruthOld, UpdateStagePrewrite, -1, unwind, err
 	}
 	return e.commitRetryChunkV1(mode, targetCur, targetLag, publication, authorityBytes, w, maxKey, roles)
 }
 
-func (e *treePublicEntryV1) runRetryChunkPreflightV1(mode uint8, targetCur, targetLag, oldMetaLen uint64, publication *TreeImagePublicationV1, authorityBytes []byte, roles treeRetryRolesV1) (uint64, uint64, treeUnwindV1, error) {
+func (e *treePublicEntryV1) runRetryChunkPreflightV1(mode uint8, targetCur, targetLag, oldMetaLen uint64, publication *TreeImagePublicationV1, authorityBytes []byte, roles *treeRetryRolesV1) (uint64, uint64, treeUnwindV1, error) {
 	s := e.store
 	reader, budget := s.newUpdateReaderV1(e.old), &treePairReadBudgetV1{ledger: treeAccountLedgerV1{e.hold}}
 	stream := &treeImageRetryChunkStreamLaw{mode: mode, targetCur: targetCur, targetLag: targetLag, limit: publication.RecordLimit}
@@ -392,7 +392,7 @@ func (e *treePublicEntryV1) retryMetaV1(budget *treePairReadBudgetV1, key []byte
 	return view.value, true, err
 }
 
-func (e *treePublicEntryV1) admitRetryRowsV1(budget *treePairReadBudgetV1, roles treeRetryRolesV1) (bool, error) {
+func (e *treePublicEntryV1) admitRetryRowsV1(budget *treePairReadBudgetV1, roles *treeRetryRolesV1) (bool, error) {
 	id, infra, err := e.retryMetaV1(budget, []byte{3})
 	if err != nil {
 		return infra, err
@@ -401,6 +401,7 @@ func (e *treePublicEntryV1) admitRetryRowsV1(budget *treePairReadBudgetV1, roles
 		return true, treeIntegrity(operationUpdate, nil)
 	}
 	var chain, genesis [32]byte
+	members := [2]treeRoleBoundV1{{role: TreeRoleCurrentV1}, {role: TreeRoleLagV1}}
 	for i, gen := range roles.active {
 		counter, infra, err := e.retryMetaV1(budget, retryRoleKeyV1(0x10, gen))
 		if err != nil {
@@ -415,10 +416,13 @@ func (e *treePublicEntryV1) admitRetryRowsV1(budget *treePairReadBudgetV1, roles
 		if err != nil {
 			return infra, err
 		}
+		// Use the ordinary tree-delta cap (1<<59), which also bounds the
+		// ceiling division in treeCounterEnvelopeV1 below uint64 overflow.
 		root, err := DecodeRootBindingV1(raw)
-		if err != nil || root.DatabaseID != e.store.databaseID || !treeRoleShapeOKV1(&root, &counters) {
+		if err != nil || root.DatabaseID != e.store.databaseID || !treeRoleShapeOKV1(&root, &counters) || !treeCounterEnvelopeV1(size, count, 1<<59) {
 			return true, treeIntegrity(operationUpdate, err)
 		}
+		members[i].binding = root
 		if i == 0 {
 			chain, genesis = root.ChainID, root.GenesisHash
 		} else if root.ChainID != chain || root.GenesisHash != genesis {
@@ -437,6 +441,24 @@ func (e *treePublicEntryV1) admitRetryRowsV1(budget *treePairReadBudgetV1, roles
 	if chain != roles.chain || genesis != roles.genesis {
 		return false, updateInvalidBatch()
 	}
+	stage := treePairStageV1{current: &members[0], lag: &members[1]}
+	ref, _ := treePairRuleV1(&stage)
+	if stage.status == TreePairDefectiveV1 {
+		return true, treeIntegrity(operationUpdate, nil)
+	}
+	if ref != nil {
+		roles.evidenceKey[0] = 0x12
+		copy(roles.evidenceKey[1:], ref.EvidenceID[:])
+		raw, infra, err := e.retryMetaV1(budget, roles.evidenceKey[:])
+		if err != nil {
+			return infra, err
+		}
+		// The funded two-span window covers the native bytes and the resolved
+		// helper's temporary payload copy. Only its key survives this preflight.
+		if _, err := treeResolvedEvidence(raw, *ref); err != nil {
+			return true, treeIntegrity(operationUpdate, err)
+		}
+	}
 	return false, nil
 }
 
@@ -454,6 +476,10 @@ func (roles treeRetryRolesV1) unchangedV1(eq func(DBI, []byte) (bool, error)) (b
 			}
 			same = same && ok
 		}
+	}
+	if roles.evidenceKey[0] != 0 {
+		ok, err := eq(meta, roles.evidenceKey[:])
+		return same && ok, err
 	}
 	return same, nil
 }

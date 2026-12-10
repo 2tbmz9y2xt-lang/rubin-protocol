@@ -1339,7 +1339,7 @@ func (f entryPairV1) run() tiOutcome {
 
 func TestTreeImageEntryRetryRetainedV1(t *testing.T) {
 	for _, phase := range []uint32{14, 13, 7, 3} {
-		for _, site := range []string{"identity", "counter-cur", "counter-lag", "binding-cur", "binding-lag", "absent-lag", "target-cur", "target-lag"} {
+		for _, site := range []string{"identity", "counter-cur", "counter-lag", "binding-cur", "binding-lag", "absent-lag", "evidence-delete", "evidence-replace", "target-cur", "target-lag"} {
 			t.Run(fmt.Sprintf("phase%d/%s", phase, site), func(t *testing.T) {
 				f := newEntryPairV1(t)
 				i := 0
@@ -1350,6 +1350,12 @@ func TestTreeImageEntryRetryRetainedV1(t *testing.T) {
 				id := f.id
 				var key, before, after []byte
 				switch {
+				case strings.HasPrefix(site, "evidence-"):
+					key, before = entryAssuranceV1(t, f, 3, "")
+					if site == "evidence-replace" {
+						after = bytes.Clone(before)
+						after[len(after)-1] ^= 1
+					}
 				case site == "identity":
 					key, before, after = []byte{3}, id[:], bytes.Repeat([]byte{9}, 32)
 				case strings.HasPrefix(site, "counter"):
@@ -1454,7 +1460,7 @@ func TestTreeImageEntryRetryOriginalV1(t *testing.T) {
 					if site == "branch-one" {
 						n = 1
 					}
-					key, value = tircCounterKey(tr.g), tsCounterLiteral(tr.counters.LogicalStateBytes, n)
+					key, value = tircCounterKey(tr.g), tsCounterLiteral(56*n, n)
 				case "empty-bad-digest":
 					b := tr.binding
 					b.RootDigest[0] ^= 1
@@ -1639,5 +1645,193 @@ func entryPhaseStageV1(mode uint32) UpdateStage {
 		return UpdateStageWriteStartedDefinitelyPrecommit
 	default:
 		return UpdateStageCommitMayHaveCrossed
+	}
+}
+
+// Mask bits select imported CURRENT and/or LAG. Both references resolve to the
+// same physical historical record, independent of this database and its roles.
+func entryAssuranceV1(t *testing.T, f entryPairV1, mask int, defect string) (key, value []byte) {
+	t.Helper()
+	ref, value := treeRoleImportV1(TreeOriginalCurrentV1, 8)
+	if defect == "large" {
+		e, err := DecodeTreeEvidenceV1(value)
+		mustEnvironment(t, err)
+		e.Payload = make([]byte, 131072)
+		value, err = e.Encode()
+		mustEnvironment(t, err)
+		ref.EvidenceID = sha3.Sum256(value)
+	}
+	key = append([]byte{0x12}, ref.EvidenceID[:]...)
+	treeNativeSeed(t, f.s, 0, key, value)
+	for i, tr := range f.active {
+		if mask&(1<<i) == 0 {
+			continue
+		}
+		r := ref
+		if i == 1 {
+			r.OriginalRole = TreeOriginalLagV1
+		}
+		if defect == "role" {
+			r.OriginalRole = TreeOriginalCurrentV1
+		}
+		if defect == "conflict" && i == 1 {
+			r.OriginalLagID++
+		}
+		if defect == "origin" {
+			r.OriginalDatabaseID[0]++
+		}
+		b := tr.binding
+		b.Assurance = TreeAssuranceV1{Kind: TreeAssuranceImportedBaseV1, Import: &r}
+		treeNativeSeed(t, f.s, 0, tiMetaKey9(0x11, tr.g), thcEncodeBinding(t, b))
+	}
+	return
+}
+
+func entryNextOpenV1(t *testing.T, f entryPairV1) {
+	t.Helper()
+	marker := errors.New("next planner")
+	next := tiCall(f.s, f.o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) { return TreeImagePublicationV1{}, marker })
+	if tiReturned(t, next) != marker {
+		t.Fatal("unexpected terminal handle")
+	}
+}
+
+func TestTreeImageEntryAssuranceV1(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mask int
+	}{{"FF", 0}, {"FC", 2}, {"CF", 1}, {"CC", 3}, {"absent", 3}, {"encoding", 1}, {"oversize", 2}, {"hash", 2}, {"origin", 1}, {"conflict", 3}, {"role", 2}, {"io", 1}, {"unreferenced", 0}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newEntryPairV1(t)
+			key, value := entryAssuranceV1(t, f, tc.mask, tc.name)
+			scenario := SelectedDamageProbeOnly
+			switch tc.name {
+			case "absent":
+				mustEnvironment(t, FixtureStartupDeleteRow(f.s, 0, key))
+			case "oversize":
+				treeNativeSeed(t, f.s, 0, key, make([]byte, MaxMetadataBytes+1))
+			case "encoding":
+				treeNativeSeed(t, f.s, 0, key, make([]byte, len(value)))
+			case "hash":
+				value[len(value)-1] ^= 1
+				treeNativeSeed(t, f.s, 0, key, value)
+			case "unreferenced":
+				value[0] = 0xff
+				treeNativeSeed(t, f.s, 0, key, value)
+			case "io":
+				scenario = SelectedDamageGetEIO
+			}
+			var out tiOutcome
+			ev, err := FixtureSelectedDamage(f.s, f.o, scenario, 0, key, func() { out = f.run() })
+			switch tc.name {
+			case "FF", "FC", "CF", "CC", "unreferenced":
+				entryNextOpenV1(t, f)
+				tircAssertCommittedV1(t, out.r)
+				if ev.Commits != 1 || ev.BeginWrite != 1 || ev.Faults != 0 {
+					t.Fatal(ev)
+				}
+				entryRawV1(t, f.s, 0, key, value)
+			default:
+				entryTerminalV1(t, f.s, f.o, out, CommitTruthOld, UpdateStagePrewrite)
+				if tc.name == "io" {
+					treeNativeError(t, out.r.err, operationUpdate, EngineIO, 5, "error 5", nil)
+				} else {
+					var ee *EngineError
+					if !errors.As(out.r.err, &ee) || ee.Class != EngineIntegrity || ee.Operation != "update" {
+						t.Fatal(out.r.err)
+					}
+				}
+				if ev.Commits != 0 || ev.BeginWrite != 0 || ev.OldAborts != 1 {
+					t.Fatal(ev)
+				}
+			}
+			mustEnvironment(t, err)
+		})
+	}
+}
+func TestTreeImageEntryEnvelopeV1(t *testing.T) {
+	for i := range 2 {
+		for _, size := range []uint64{0, 55, 56, 65596, 65597, ^uint64(0)} {
+			t.Run(fmt.Sprintf("role%d/S%d", i, size), func(t *testing.T) {
+				f := entryPairCountsV1(t, [2]int{1, 1})
+				key := tircCounterKey(f.active[i].g)
+				value := tsCounterLiteral(size, 1)
+				treeNativeSeed(t, f.s, 0, key, value)
+				var out tiOutcome
+				ev, err := FixtureSelectedDamage(f.s, f.o, SelectedDamageProbeOnly, 0, nil, func() { out = f.run() })
+				if size == 56 || size == 65596 {
+					entryNextOpenV1(t, f)
+					tircAssertCommittedV1(t, out.r)
+					entryRawV1(t, f.s, 0, key, value)
+					if ev.Commits != 1 {
+						t.Fatal(ev)
+					}
+				} else {
+					entryTerminalV1(t, f.s, f.o, out, CommitTruthOld, UpdateStagePrewrite)
+					treeNativeIntegrity(t, out.r.err, operationUpdate, nil)
+					if ev.BeginWrite != 0 || ev.Commits != 0 {
+						t.Fatal(ev)
+					}
+				}
+				mustEnvironment(t, err)
+			})
+		}
+	}
+}
+
+func TestTreeImageEntryEvidenceFundingV1(t *testing.T) {
+	// The two native spans dominate other preflight windows for this referenced row.
+	for _, tc := range []struct {
+		name  string
+		mask  int
+		short bool
+	}{{"FF", 0, true}, {"FC", 2, false}, {"CF", 1, false}, {"shared", 3, false}, {"short", 3, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newEntryPairV1(t)
+			key, value := entryAssuranceV1(t, f, tc.mask, "large")
+			fixed, err := imageFixedBytesV1(uint64(len(f.next)))
+			mustEnvironment(t, err)
+			remaining := fixed + uint64(2*len(value))
+			if tc.short {
+				remaining--
+			}
+			if tc.mask == 0 {
+				remaining = fixed + max(uint64(len(f.next)), 2*uint64(len(f.old)), imageRangeWindowBytesV1, uint64(656))
+			}
+			var out tiOutcome
+			ev, err := FixtureSelectedDamage(f.s, f.o, SelectedDamageProbeOnly, 0, key, func() {
+				out = tircRunPub(f.s, f.o, LaneMaxBytes-remaining, 1, f.next, 1, []treeImageRecordLaw{tircCounterRec(13, 14, false, make([]byte, 16))})
+			})
+			entryNextOpenV1(t, f)
+			mustEnvironment(t, err)
+			out.wantCharged = true
+			tiAccountKept(t, out)
+			if reservationLive(f.o) != 0 || ev.OldAborts != 1 {
+				t.Fatal(ev)
+			}
+			if tc.name == "short" {
+				tircAssertPrewriteErrV1(t, out.r, EngineCapacity, -30417)
+				if ev.BeginWrite != 0 || ev.Commits != 0 {
+					t.Fatal(ev)
+				}
+			} else {
+				tircAssertCommittedV1(t, out.r)
+				if ev.BeginWrite != 1 || ev.Commits != 1 {
+					t.Fatal(ev)
+				}
+			}
+			// Beyond the 27 F/F reads: one original resolution, then the OLD
+			// operand of each P2 and P4 comparison. Shared C/C is paid once.
+			wantReads := uint64(30)
+			if tc.mask == 0 {
+				wantReads = 27
+			} else if tc.short {
+				wantReads = 11
+			}
+			if ev.OldGets[0] != wantReads {
+				t.Fatalf("OLD meta reads=%d, want %d", ev.OldGets[0], wantReads)
+			}
+			entryRawV1(t, f.s, 0, key, value)
+		})
 	}
 }

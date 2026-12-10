@@ -1978,7 +1978,7 @@ func tiCheckOutcomePart(t *testing.T, outcome string, got, wantPrimary error) {
 
 func TestTreeImageEntryFirstCensusV1(t *testing.T) {
 	for _, mode := range []uint32{14, 13, 7, 3} {
-		for _, site := range []string{"extra-counter", "target-binding", "outside-ranges", "changed-identity", "headers"} {
+		for _, site := range []string{"extra-counter", "target-binding", "outside-ranges", "changed-identity", "headers", "main"} {
 			t.Run(fmt.Sprintf("phase%d/%s", mode, site), func(t *testing.T) {
 				s, path, id := treeNativeStore(t)
 				o := reservationOwner(t, MinReservationLimit)
@@ -1998,8 +1998,8 @@ func TestTreeImageEntryFirstCensusV1(t *testing.T) {
 				run := func() { out = tircCallPublicationV1(s, o, 0, pub) }
 				var ev fixtureLargeEvidence
 				var err error
-				if site == "headers" {
-					ev, err = fixtureImageHeaderFaultV1(s, mode, run)
+				if site == "headers" || site == "main" {
+					ev, err = fixtureImageCatalogFaultV1(s, mode, site == "main", run)
 				} else if site != "outside-ranges" {
 					ev, err = fixtureImageMetaFaultV1(s, mode, key, value, run)
 				} else {
@@ -2030,7 +2030,13 @@ func TestTreeImageEntryFirstCensusV1(t *testing.T) {
 				if ev.drift != 1 || ev.commits != commits {
 					t.Fatalf("drift=%d commits=%d want 1,%d", ev.drift, ev.commits, commits)
 				}
-				if site == "headers" {
+				if site == "main" && mode != 13 {
+					r, err := OpenTreeV1(path, environmentConfig(), id)
+					if r != nil {
+						t.Fatal("extra main row accepted on reopen")
+					}
+					treeNativeIntegrity(t, err, operationOpen, nil)
+				} else if site == "headers" {
 					key := [32]byte{0x93}
 					r, openErr := OpenTreeV1(path, environmentConfig(), id)
 					switch mode {
@@ -2166,4 +2172,24 @@ func TestTreeImageEntryFirstOriginV1(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestTreeImageEntryMainOriginalV1(t *testing.T) {
+	s, path, id := treeNativeStore(t)
+	o := reservationOwner(t, MinReservationLimit)
+	mustEnvironment(t, fixtureImageMainRowV1(s))
+	pub := tiFirstInstallPub(tiAuthoritySized(t, 512, nil), tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), nil)
+	var out tiOutcome
+	ev, err := FixtureSelectedDamage(s, o, SelectedDamageProbeOnly, 0, nil, func() { out = tircCallPublicationV1(s, o, 0, pub) })
+	entryTerminalV1(t, s, o, out, CommitTruthOld, UpdateStagePrewrite)
+	treeNativeIntegrity(t, out.r.err, operationUpdate, nil)
+	mustEnvironment(t, err)
+	if ev.BeginWrite != 0 || ev.Commits != 0 || ev.OldAborts != 1 {
+		t.Fatal(ev)
+	}
+	r, err := OpenTreeV1(path, environmentConfig(), id)
+	if r != nil {
+		t.Fatal("factory accepted extra main row")
+	}
+	treeNativeIntegrity(t, err, operationOpen, nil)
 }

@@ -30,7 +30,7 @@ static void rubin_pair_note(unsigned site, int alias) {
 typedef struct { unsigned opens, gets, closes, queries, faults; } rubin_tip_counts;
 static pthread_mutex_t rubin_tip_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t rubin_tip_cond = PTHREAD_COND_INITIALIZER;
-static struct { MDBX_env *env; MDBX_dbi dbi; MDBX_cursor *cursor; unsigned mode, query, get, current_get, blocked, released, drift_active, drift_present; int code, close_code; MDBX_dbi drift_dbi; unsigned header_probe; unsigned char drift_key[78], drift_value[328]; size_t drift_key_len, drift_value_len; rubin_tip_counts counts; } rubin_tip;
+static struct { MDBX_env *env; MDBX_dbi dbi; MDBX_cursor *cursor; unsigned mode, query, get, current_get, blocked, released, drift_active, drift_present; int code, close_code; MDBX_dbi drift_dbi; unsigned header_probe, main_probe; unsigned char drift_key[78], drift_value[328]; size_t drift_key_len, drift_value_len; rubin_tip_counts counts; } rubin_tip;
 int rubin_tip_arm(MDBX_env *env, MDBX_dbi dbi, unsigned mode, unsigned query, unsigned get, int code) {
 	pthread_mutex_lock(&rubin_tip_mu);
 	int invalid = rubin_tip.env != NULL || !env || mode < 1 || mode > 14 || query == 0 || get > 2;
@@ -66,8 +66,21 @@ int rubin_image_header_drift_arm(MDBX_dbi headers) {
 	if (rc == MDBX_SUCCESS) rubin_tip.header_probe = 1;
 	return rc;
 }
+int rubin_image_main_drift_arm(void) {
+	const char key[] = "fixture-main-row", value[] = "ordinary";
+	int rc = rubin_drift_arm(0, sizeof(value) - 1, key, sizeof(key) - 1, value, sizeof(value) - 1, 1);
+	if (rc == MDBX_SUCCESS) rubin_tip.main_probe = 1;
+	return rc;
+}
 static int rubin_tip_drift(MDBX_txn *txn) {
 	MDBX_val key = {rubin_tip.drift_key, rubin_tip.drift_key_len}, value = {rubin_tip.drift_value, rubin_tip.drift_value_len};
+	if (rubin_tip.main_probe) {
+		MDBX_dbi main; int rc = mdbx_dbi_open(txn, NULL, MDBX_DB_ACCEDE, &main);
+		if (rc == MDBX_SUCCESS) rc = mdbx_put(txn, main, &key, &value, MDBX_UPSERT);
+		if (rc == MDBX_SUCCESS) rc = mdbx_get(txn, main, &key, &value);
+		if (rc == MDBX_SUCCESS && (value.iov_len != 8 || memcmp(value.iov_base, "ordinary", 8))) return MDBX_PROBLEM;
+		return rc;
+	}
 	int rc = rubin_tip.drift_present ? mdbx_put(txn, rubin_tip.drift_dbi, &key, &value, MDBX_UPSERT) : mdbx_del(txn, rubin_tip.drift_dbi, &key, NULL);
 	if (rc != MDBX_SUCCESS || !rubin_tip.header_probe) return rc;
 	MDBX_dbi headers;
@@ -5122,6 +5135,22 @@ func treeEmptyCensus(txn *C.MDBX_txn, dbis [9]C.MDBX_dbi, cfg ConfigV1, id [32]b
 	return treeControlRows(txn, dbis[0], cfg, id, op)
 }
 
+// Recognize the same directory as the factory without opening another environment
+// or creating a family. Named families must resolve to this Store's handles.
+func imageCatalogMatchesV1(txn *C.MDBX_txn, dbis [9]C.MDBX_dbi) (bool, error) {
+	n, err := treeMainEntriesV1(txn, operationUpdate)
+	if err != nil || n != uint64(len(dbis)) {
+		return false, err
+	}
+	for i, d := range TreeSchemaV1DBIs() {
+		dbi, valid, err := treeFamilyHandleV1(txn, d, false, operationUpdate)
+		if err != nil || !valid || dbi != dbis[i] {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
 // imageFamilyCountsV1 complements the six-record first-install stream. The
 // stream proves the individual rows; counts exclude any unobserved rows.
 func imageFamilyCountsV1(txn *C.MDBX_txn, dbis [9]C.MDBX_dbi) (bool, bool, error) {
@@ -5137,7 +5166,8 @@ func imageFamilyCountsV1(txn *C.MDBX_txn, dbis [9]C.MDBX_dbi) (bool, bool, error
 			old, next = false, false
 		}
 	}
-	return old, next, nil
+	catalog, err := imageCatalogMatchesV1(txn, dbis)
+	return old && catalog, next && catalog, err
 }
 
 func initializeTreeSchema(txn *C.MDBX_txn, encoded []byte, id [32]byte) ([9]C.MDBX_dbi, error) {
@@ -5168,6 +5198,14 @@ func initializeTreeSchema(txn *C.MDBX_txn, encoded []byte, id [32]byte) ([9]C.MD
 }
 
 func treeOpenFamily(txn *C.MDBX_txn, descriptor DBI, create bool, op engineOperation) (C.MDBX_dbi, error) {
+	dbi, valid, err := treeFamilyHandleV1(txn, descriptor, create, op)
+	if err == nil && !valid {
+		err = treeIntegrity(op, nil)
+	}
+	return dbi, err
+}
+
+func treeFamilyHandleV1(txn *C.MDBX_txn, descriptor DBI, create bool, op engineOperation) (C.MDBX_dbi, bool, error) {
 	name := append([]byte(descriptor.Name), 0)
 	flags := C.MDBX_db_flags_t(C.MDBX_DB_ACCEDE)
 	if create {
@@ -5177,19 +5215,19 @@ func treeOpenFamily(txn *C.MDBX_txn, descriptor DBI, create bool, op engineOpera
 	rc := int(C.mdbx_dbi_open(txn, (*C.char)(unsafe.Pointer(&name[0])), flags, &dbi))
 	runtime.KeepAlive(name)
 	if rc == codeNotFound {
-		return 0, treeIntegrity(op, nil)
+		return 0, false, nil
 	}
 	if rc != codeSuccess {
-		return 0, nativeError(op, rc)
+		return 0, false, nativeError(op, rc)
 	}
 	var persistent, state C.uint
 	if rc = int(C.mdbx_dbi_flags_ex(txn, dbi, &persistent, &state)); rc != codeSuccess {
-		return 0, nativeError(op, rc)
+		return 0, false, nativeError(op, rc)
 	}
 	if persistent != 0 {
-		return 0, treeIntegrity(op, nil)
+		return 0, false, nil
 	}
-	return dbi, nil
+	return dbi, true, nil
 }
 
 func treeOpenFamilies(txn *C.MDBX_txn, create bool, format uint8, meta C.MDBX_dbi, op engineOperation) ([9]C.MDBX_dbi, error) {
@@ -5209,18 +5247,23 @@ func treeOpenFamilies(txn *C.MDBX_txn, create bool, format uint8, meta C.MDBX_db
 }
 
 func treeMainCount(txn *C.MDBX_txn, want uint64, op engineOperation) error {
+	count, err := treeMainEntriesV1(txn, op)
+	if err == nil && count != want {
+		return treeIntegrity(op, nil)
+	}
+	return err
+}
+
+func treeMainEntriesV1(txn *C.MDBX_txn, op engineOperation) (uint64, error) {
 	var main C.MDBX_dbi
 	if rc := int(C.mdbx_dbi_open(txn, nil, C.MDBX_DB_DEFAULTS, &main)); rc != codeSuccess {
-		return nativeError(op, rc)
+		return 0, nativeError(op, rc)
 	}
 	var stat C.MDBX_stat
 	if rc := int(C.mdbx_dbi_stat(txn, main, &stat, C.size_t(unsafe.Sizeof(stat)))); rc != codeSuccess {
-		return nativeError(op, rc)
+		return 0, nativeError(op, rc)
 	}
-	if uint64(stat.ms_entries) != want {
-		return treeIntegrity(op, nil)
-	}
-	return nil
+	return uint64(stat.ms_entries), nil
 }
 
 func treeRecognizedFormat(txn *C.MDBX_txn) (C.MDBX_dbi, uint8, error) {

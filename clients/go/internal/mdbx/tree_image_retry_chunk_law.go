@@ -398,6 +398,7 @@ func compareMergeKeysV1(kOld, kCur []byte) int {
 // treeRetryRolesV1 contains only admitted generation IDs and recovery origin;
 // ORIGINAL OLD itself retains the exact row bytes for the later comparisons.
 type treeRetryRolesV1 struct {
+	evidenceKey    [33]byte // zero for F/F, otherwise 0x12 || EvidenceID
 	active, target [2]uint64
 	chain, genesis [32]byte
 }
