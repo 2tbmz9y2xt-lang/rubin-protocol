@@ -308,7 +308,7 @@ func drainTxRelayPayload(r io.Reader, size uint32, wantChecksum [4]byte, inspect
 		for got := 0; got < n; {
 			k, err := r.Read(scratch[got:n])
 			got += k
-			if err != nil && received+got < total {
+			if err != nil && (got < n || received+got < total) {
 				return nil, payloadReadError(size, received, got, err)
 			}
 		}
