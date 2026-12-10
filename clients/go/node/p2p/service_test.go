@@ -2000,6 +2000,16 @@ func TestTxRequestWireQualification(t *testing.T) {
 		t.Fatalf("tx_relay byte 2 session: %+v", got)
 	}
 
+	advertised, err := newPeerRuntimeTestPeer(t).service.localVersion()
+	if err != nil || advertised.ProtocolVersion != 1 || !advertised.TxRelay {
+		t.Fatalf("advertised version=%+v err=%v, want protocol_version 1 with tx_relay", advertised, err)
+	}
+	for _, remote := range []uint32{1, 2, 3, 4} {
+		if got := newTxRelaySession(advertised, node.PeerState{HandshakeComplete: true, RemoteVersion: node.VersionPayloadV1{ProtocolVersion: remote, TxRelay: true}}); got.qualified || got.enabled {
+			t.Fatalf("advertised version qualified against remote %d: %+v", remote, got)
+		}
+	}
+
 	installed, reassigned := false, false
 	ast.Inspect(p2pFunction(t, "service_peer_lifecycle.go", "handleConn").Body, func(n ast.Node) bool {
 		if kv, ok := n.(*ast.KeyValueExpr); ok && types.ExprString(kv.Key) == "txRelay" && types.ExprString(kv.Value) == "newTxRelaySession(localVersion, state)" {

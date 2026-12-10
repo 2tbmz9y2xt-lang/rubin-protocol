@@ -2215,7 +2215,7 @@ func (pr *trwProbe) requireNeutral(t *testing.T, label string) {
 	t.Helper()
 	st := pr.p.snapshotState()
 	require(t, st.BanScore == 0 && st.LastError == "" && pr.p.qualityScore == pr.quality, "%s: ban=%d last_error=%q quality=%d", label, st.BanScore, st.LastError, pr.p.qualityScore)
-	require(t, len(pr.conn.writes) == 0, "%s: %d writes", label, len(pr.conn.writes))
+	require(t, len(pr.conn.writes) == 0 && !pr.conn.closed.Load(), "%s: %d writes, closed=%v", label, len(pr.conn.writes), pr.conn.closed.Load())
 }
 
 func (pr *trwProbe) requireOutcomes(t *testing.T, label string, want ...txRelayDisposition) {
@@ -2401,10 +2401,10 @@ func TestTxRequestWireDrain(t *testing.T) {
 			txBytes := minimalValidTxBytes(t)
 			txid, err := canonicalTxID(txBytes)
 			must(t, err, "txid")
-			must(t, pr.run(trwFrame("gettx", trwGetTx1(5, 1)), trwFrame("txreply", trwReply(5, 1, txBytes)), trwFrame("gettx", trwGetTx2(5, 1, 0, 0, nil))), "reply echoing an inbound request id")
+			must(t, pr.run(trwFrame("gettx", trwGetTx1(5, 1)), trwFrame("txreply", trwReply(5, 1, txBytes)), trwFrame("gettx", trwGetTx2(5, 1, 0, 0, nil)), trwFrame("txreply", trwReply(5, 2, trwTooLargeTail(1)))), "reply echoing an inbound request id")
 			require(t, !pr.p.service.txSeen.Has(txid) && !pr.p.service.cfg.TxPool.(*MemoryTxPool).Has(txid), "unassociated reply body reached an owner")
 			require(t, pr.p.txRelay.lastGetTxID == 5 && len(pr.requests) == 2, "scalar=%d requests=%d after an echoed reply", pr.p.txRelay.lastGetTxID, len(pr.requests))
-			pr.requireOutcomes(t, "reply after inbound request", trwAccepted, trwConsumed, trwStale)
+			pr.requireOutcomes(t, "reply after inbound request", trwAccepted, trwConsumed, trwStale, trwConsumed)
 		}
 	})
 
