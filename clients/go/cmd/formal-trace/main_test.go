@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/sha3"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -113,14 +115,43 @@ func TestDigestFixturesPropagatesListError(t *testing.T) {
 
 func TestDigestFixturesReturnsReadError(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "CV-A.json")
-	if err := os.WriteFile(path, []byte(`{"gate":"CV-PARSE"}`), 0o000); err != nil {
-		t.Fatalf("write: %v", err)
+	t.Chdir(dir) // Keep the socket address shorter than the Unix path limit.
+	const name = "CV-A.json"
+	var lc net.ListenConfig
+	listener, err := lc.Listen(t.Context(), "unix", name)
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+	t.Cleanup(func() { _ = listener.Close() })
+	names, err := listFixtureNames(dir)
+	if err != nil || len(names) != 1 || names[0] != name {
+		t.Fatalf("fixture not listed: %v, %v", names, err)
+	}
+	digest, err := digestFixtures(dir)
+	_, readErr := os.ReadFile(name)
+	var pathErr, want *os.PathError
+	if !errors.As(readErr, &want) || want.Op != "open" || digest != "" || !errors.As(err, &pathErr) || pathErr.Path != name || pathErr.Op != want.Op || !errors.Is(pathErr.Err, want.Err) {
+		t.Fatalf("digest = %q, err = %v; want the listed fixture's open error", digest, err)
+	}
+}
 
-	if _, err := digestFixtures(dir); err == nil {
-		t.Fatalf("expected error")
+func TestDigestFixturesModeZero(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "CV-A.json")
+	if err := os.WriteFile(path, []byte("{}"), 0); err != nil {
+		t.Fatal(err)
+	}
+	_, readErr := os.ReadFile(path)
+	digest, err := digestFixtures(dir)
+	if errors.Is(readErr, os.ErrPermission) {
+		if digest != "" || !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("digest = %q, err = %v; want permission error", digest, err)
+		}
+		return
+	}
+	want := sha3.Sum256([]byte("CV-A.json\x00{}\x00"))
+	if readErr != nil || err != nil || digest != hex.EncodeToString(want[:]) {
+		t.Fatalf("read error = %v, digest = %q, err = %v; want %x", readErr, digest, err, want)
 	}
 }
 
