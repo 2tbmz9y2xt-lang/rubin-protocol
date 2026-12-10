@@ -1171,13 +1171,21 @@ func imageEntryUnresolvedIdent(id *ast.Ident, uses *types.Info) bool {
 	return id.Name == "EnterImageMDBX" && uses.Uses[id] == nil && uses.Defs[id] == nil
 }
 
+func imageEntryIsConsensusPkgUse(obj types.Object) bool {
+	if obj == nil {
+		return true
+	}
+	pkgName, ok := obj.(*types.PkgName)
+	return ok && pkgName.Imported() != nil && pkgName.Imported().Path() == "github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus"
+}
+
 func imageEntryUnresolvedSelector(node ast.Node, aliases map[string]bool, uses *types.Info) (token.Pos, bool) {
 	sel, ok := node.(*ast.SelectorExpr)
 	if !ok || !imageEntryUnresolvedIdent(sel.Sel, uses) {
 		return token.NoPos, false
 	}
 	pkgID, ok := sel.X.(*ast.Ident)
-	if !ok || !aliases[pkgID.Name] {
+	if !ok || !aliases[pkgID.Name] || !imageEntryIsConsensusPkgUse(uses.Uses[pkgID]) {
 		return token.NoPos, false
 	}
 	return sel.Sel.Pos(), true
@@ -1237,24 +1245,31 @@ func TestImageEntryExternalCensusFiltersUnrelatedNames(t *testing.T) {
 	const cons = `"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus"`
 	sentinelObj := types.NewVar(token.NoPos, nil, "EnterImageMDBX", nil)
 	cases := []struct {
-		name    string
-		src     string
-		resolve bool
-		wantHit bool
+		name      string
+		src       string
+		typeCheck bool
+		resolve   bool
+		wantHit   bool
 	}{
-		{"unrelated_struct_no_import", "package p\ntype reviewLocalNames struct{ EnterImageMDBX string }\n", false, false},
-		{"unrelated_struct_with_import", "package p\nimport " + cons + "\ntype reviewLocalNames struct{ EnterImageMDBX string }\nvar _ = reviewLocalNames{EnterImageMDBX: \"ok\"}.EnterImageMDBX\n", false, false},
-		{"unrelated_struct_with_dot_import", "package p\nimport . " + cons + "\ntype reviewLocalNames struct{ EnterImageMDBX string }\nvar _ = reviewLocalNames{EnterImageMDBX: \"ok\"}.EnterImageMDBX\n", false, false},
-		{"direct_selector_unresolved", "package p\nimport " + cons + "\nvar _ = consensus.EnterImageMDBX\n", false, true},
-		{"direct_selector_resolved", "package p\nimport " + cons + "\nvar _ = consensus.EnterImageMDBX\n", true, true},
-		{"aliased_selector_unresolved", "package p\nimport c " + cons + "\nvar _ = c.EnterImageMDBX\n", false, true},
-		{"dot_import_value_unresolved", "package p\nimport . " + cons + "\nvar _ = EnterImageMDBX\n", false, true},
+		{"unrelated_struct_no_import", "package p\ntype reviewLocalNames struct{ EnterImageMDBX string }\n", false, false, false},
+		{"unrelated_struct_with_import", "package p\nimport " + cons + "\ntype reviewLocalNames struct{ EnterImageMDBX string }\nvar _ = reviewLocalNames{EnterImageMDBX: \"ok\"}.EnterImageMDBX\n", false, false, false},
+		{"unrelated_struct_with_dot_import", "package p\nimport . " + cons + "\ntype reviewLocalNames struct{ EnterImageMDBX string }\nvar _ = reviewLocalNames{EnterImageMDBX: \"ok\"}.EnterImageMDBX\n", false, false, false},
+		{"direct_selector_unresolved", "package p\nimport " + cons + "\nvar _ = consensus.EnterImageMDBX\n", false, false, true},
+		{"direct_selector_resolved", "package p\nimport " + cons + "\nvar _ = consensus.EnterImageMDBX\n", false, true, true},
+		{"aliased_selector_unresolved", "package p\nimport c " + cons + "\nvar _ = c.EnterImageMDBX\n", false, false, true},
+		{"aliased_selector_typechecked", "package p\nimport c " + cons + "\nvar _ = c.EnterImageMDBX\n", true, false, true},
+		{"shadowed_alias_typechecked", "package p\nimport (\n\tc " + cons + "\n\t\"example.com/otherpkg\"\n)\nfunc f() { c := otherpkg.New(); _ = c.EnterImageMDBX }\n", true, false, false},
+		{"dot_import_value_unresolved", "package p\nimport . " + cons + "\nvar _ = EnterImageMDBX\n", false, false, true},
 	}
 	for _, tc := range cases {
 		fset := token.NewFileSet()
 		file, err := parser.ParseFile(fset, tc.name+".go", tc.src, 0)
 		logicalMDBXAssert(t, err == nil, "%s parse: %v", tc.name, err)
 		uses := &types.Info{Uses: map[*ast.Ident]types.Object{}, Defs: map[*ast.Ident]types.Object{}}
+		if tc.typeCheck {
+			checker := &types.Config{FakeImportC: true, DisableUnusedImportCheck: true, Error: func(error) {}, Importer: logicalMDBXStubImporter{}}
+			_, _ = checker.Check("p", fset, []*ast.File{file}, uses)
+		}
 		if tc.resolve {
 			ast.Inspect(file, func(n ast.Node) bool {
 				if id, ok := n.(*ast.Ident); ok && id.Name == "EnterImageMDBX" {
