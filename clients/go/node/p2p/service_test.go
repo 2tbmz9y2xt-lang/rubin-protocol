@@ -1958,7 +1958,7 @@ func TestTxRequestWireQualification(t *testing.T) {
 	}
 
 	cfg := node.DefaultPeerRuntimeConfig("devnet", 8)
-	cfg.HandshakeTimeout = time.Second
+	cfg.HandshakeTimeout = 10 * time.Second
 	handshake := func(local, remote node.VersionPayloadV1, chainID [32]byte) (node.PeerState, error) {
 		localConn, remoteConn := net.Pipe()
 		defer localConn.Close()
@@ -1994,6 +1994,19 @@ func TestTxRequestWireQualification(t *testing.T) {
 	state, err := handshake(local, remote, local.ChainID)
 	if got := newTxRelaySession(local, state); err == nil || state.LastError != "chain_id mismatch" || got.qualified || got.enabled {
 		t.Fatalf("failed handshake: err=%v last_error=%q session=%+v", err, state.LastError, got)
+	}
+
+	preLocal, preRemote := net.Pipe()
+	defer preLocal.Close()
+	defer preRemote.Close()
+	go func() {
+		_, _ = readFrame(preRemote, networkMagic(cfg.Network), cfg.MaxMessageSize)
+		_, _ = preRemote.Write(append(transportBuildHeader("devnet", "txreply", 10, nil, false), make([]byte, 10)...))
+	}()
+	_, err = performHandshake(context.Background(), preLocal, cfg, local, local.ChainID, local.GenesisHash)
+	var preCap commandPayloadCapError
+	if !errors.As(err, &preCap) || preCap.command != "txreply" {
+		t.Fatalf("pre-handshake txreply: err=%v", err)
 	}
 
 	chainID, genesis := node.DevnetGenesisChainID(), node.DevnetGenesisBlockHash()

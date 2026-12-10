@@ -2307,6 +2307,14 @@ func TestTxRequestWireDispatch(t *testing.T) {
 		pr.requireNeutral(t, "registered peer")
 	})
 
+	t.Run("fresh selector-2 request without expected_wtxid", func(t *testing.T) {
+		pr := newTrwProbe(t, true, true)
+		must(t, pr.run(trwFrame("gettx", trwGetTx2(4, 9, 7, 0, nil))), "run")
+		pr.requireOutcomes(t, "selector 2 without suffix", trwAccepted)
+		require(t, len(pr.requests) == 1 && pr.requests[0].selector == 2 && !pr.requests[0].hasExpected && pr.requests[0].chunkIndex == 7 && fmt.Sprint(pr.seen) == "[4]",
+			"requests=%+v seen=%v", pr.requests, pr.seen)
+	})
+
 	t.Run("malformed gettx leaves the scalar and callbacks untouched", func(t *testing.T) {
 		pr := newTrwProbe(t, true, true)
 		var frames [][]transportReadStep
@@ -2398,6 +2406,14 @@ func TestTxRequestWireDrain(t *testing.T) {
 				pr.requireNeutral(t, label)
 			}
 		}
+		daRequest, err := encodeGetDAChunkPayload(getDAChunkPayload{Version: daChunkRequestVersion, DAID: trwDigest(0x5e), Indexes: []uint16{0, 1}})
+		must(t, err, "legacy getdachunk")
+		open := newTrwProbe(t, true, true)
+		open.p.service.cfg.EnableCompactReceive = true
+		open.p.setRemoteCompactMode(compactModeSnapshot{Mode: 1, Version: 1})
+		must(t, open.run(trwFrame("getdachunk", daRequest), trwFrame("gettx", trwGetTx1(1, 1))), "valid getdachunk")
+		open.requireOutcomes(t, "valid getdachunk", trwConsumed, trwAccepted)
+		open.requireNeutral(t, "valid getdachunk")
 		txBytes := minimalValidTxBytes(t)
 		txid, err := canonicalTxID(txBytes)
 		must(t, err, "txid")
@@ -2631,21 +2647,30 @@ func TestTxRequestWireCaps(t *testing.T) {
 				pr.requireOutcomes(t, command)
 			}
 		}
-		reject := func(pr *trwProbe, command string, header []byte) func() {
-			return func() {
+		reject := func(pr *trwProbe, command string, header []byte) func() string {
+			return func() string {
 				pr.conn.reset()
 				pr.conn.steps = []transportReadStep{{data: header}}
-				_, _, err := pr.p.readPostHandshakeFrame(context.Background(), nil)
-				require(t, errors.As(err, new(commandPayloadCapError)), "%s: err=%v", command, err)
+				if _, _, err := pr.p.readPostHandshakeFrame(context.Background(), nil); !errors.As(err, new(commandPayloadCapError)) {
+					return fmt.Sprintf("%s: err=%v", command, err)
+				}
+				return ""
 			}
 		}
 		rejectAllocs := func(enabled bool, command string, size uint32) float64 {
 			pr := newTrwProbe(t, enabled, true)
 			step := reject(pr, command, transportBuildHeader("devnet", command, size, nil, false))
-			least := testing.AllocsPerRun(50, step)
-			for range 2 {
-				least = min(least, testing.AllocsPerRun(50, step))
+			failure := ""
+			run := func() {
+				if msg := step(); msg != "" {
+					failure = msg
+				}
 			}
+			least := testing.AllocsPerRun(50, run)
+			for range 2 {
+				least = min(least, testing.AllocsPerRun(50, run))
+			}
+			require(t, failure == "", "%s", failure)
 			return least
 		}
 		for _, enabled := range []bool{false, true} {
@@ -2657,7 +2682,7 @@ func TestTxRequestWireCaps(t *testing.T) {
 		}
 		bench := newTrwProbe(t, false, true)
 		step := reject(bench, "tx", transportBuildHeader("devnet", "tx", trwTxCap+1, nil, false))
-		res := runTransportBench(t, "reject tx", func() string { step(); return "" })
+		res := runTransportBench(t, "reject tx", step)
 		require(t, res.AllocedBytesPerOp() <= 65536, "tx rejection alloc=%d B/op", res.AllocedBytesPerOp())
 		pr := newTrwProbe(t, true, true)
 		pr.p.service.cfg.PeerRuntimeConfig.MaxMessageSize = 1000
@@ -2813,7 +2838,7 @@ func TestTxRequestWireTransport(t *testing.T) {
 		requireFailed(t, pr, err, "timeout returned with prefix bytes", errors.As(err, &partial) && partial.read == 29, 3)
 	})
 
-	t.Run("compact wake returned with drain bytes", func(t *testing.T) {
+	t.Run("timeout returned with drain bytes ends the frame with an expired compact request", func(t *testing.T) {
 		payload := bytes.Repeat([]byte{0x11}, 70_000)
 		header := transportBuildHeader("devnet", "tx", uint32(len(payload)), payload, false)
 		for _, cut := range []int{100, 32768} {
@@ -2821,16 +2846,12 @@ func TestTxRequestWireTransport(t *testing.T) {
 			ck := &clock{now: time.Now()}
 			pr.p.service.cfg.Now = ck.Now
 			pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x7a}))
-			pr.conn.steps = []transportReadStep{
+			err := pr.run([]transportReadStep{
 				{data: header},
 				{data: payload[:cut], err: os.ErrDeadlineExceeded, after: func() { ck.advance(16 * time.Second) }},
-				{err: os.ErrDeadlineExceeded},
-				{data: payload[cut:]},
-			}
-			frame, late, err := pr.p.readPostHandshakeFrame(context.Background(), nil)
-			require(t, err == nil && frame.txRelay == trwConsumed && late != nil && late.BlockHash == [32]byte{0x7a},
-				"cut %d: frame=%+v late=%+v err=%v", cut, frame, late, err)
-			requireEqual(t, len(pr.conn.writes), 2, "fallback getdata header and body writes")
+			}, []transportReadStep{{data: payload[cut:]}}, next)
+			var partial partialFrameTimeoutError
+			requireFailed(t, pr, err, fmt.Sprint("compact expiry at ", cut), errors.As(err, &partial) && partial.read == 24+cut, 2)
 		}
 	})
 

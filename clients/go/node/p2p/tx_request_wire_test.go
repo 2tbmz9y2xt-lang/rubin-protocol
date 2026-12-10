@@ -103,7 +103,7 @@ func trwBadGetTxPayloads() map[string][]byte {
 		"has_expected 1 length 48": trwGetTx2(1, 1, 0, 1, nil),
 		"has_expected 0 length 80": trwGetTx2(1, 1, 0, 0, suffix[:]),
 		"suffix length 79":         trwGetTx2(1, 1, 0, 1, suffix[:31]),
-		"short common":             trwGetTx1(1, 1)[:12],
+		"short common":             bytes.Clone(trwGetTx1(1, 1)[:12]),
 		"short selector 2":         trwGetTx2(1, 1, 0, 0, nil)[:47],
 		"empty":                    nil,
 	}
@@ -172,7 +172,8 @@ func TestTxRequestWireGrammar(t *testing.T) {
 			must(t, err, "encode selector 1")
 			other, err := encodeGetTxSelector1(tc.id+1, tc.maxRaw, wtxid, txid)
 			must(t, err, "encode another selector 1")
-			require(t, bytes.Equal(out, tc.lit) && !bytes.Equal(other, tc.lit), "encoded %x, want %x after another encode %x", out, tc.lit, other)
+			otherLit := trwCat(trwLE(8, tc.id+1), []byte{1}, trwLE(4, uint64(tc.maxRaw)), wtxid[:], txid[:])
+			require(t, bytes.Equal(out, tc.lit) && bytes.Equal(other, otherLit), "encoded %x and %x, want %x and %x", out, other, tc.lit, otherLit)
 		}
 		for _, bad := range []struct {
 			id     uint64
