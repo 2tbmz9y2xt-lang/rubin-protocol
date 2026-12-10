@@ -1496,6 +1496,29 @@ func TestBlockTxnHashPrefixStopsAtAWindowError(t *testing.T) {
 	}
 }
 
+func TestBlockPrefixLatchedFrameErrorStopsBeforeReserving(t *testing.T) {
+	payload := bytes.Repeat([]byte{0x5a}, 116)
+	for _, held := range []uint64{1000, 1 << 30} {
+		pr := newTrwProbe(t, true, true)
+		budget := newTestBudget(t, 1<<30)
+		pr.p.service.inboundBudget = budget
+		mustReserve(t, budget, held)
+		_, refused := budget.TryReserveOrSubscribe(1<<30 - held + 1)
+		var waiter inboundBlockBudgetError
+		require(t, errors.As(refused, &waiter) && waiter.Notification() != nil, "held %d: no waiting notification: %v", held, refused)
+		pr.p.conn = &trwSlowConn{transportProbeConn: pr.conn, failAt: 24 + len(payload)}
+		pr.conn.steps = []transportReadStep{{data: transportBuildHeader("devnet", "block", uint32(len(payload)), payload, false)}, {data: payload}}
+		frame, _, err := pr.p.readPostHandshakeFrame(context.Background(), nil)
+		select {
+		case <-waiter.Notification():
+			t.Fatalf("held %d: the waiting budget notification closed", held)
+		default:
+		}
+		require(t, errors.Is(err, syscall.EINVAL) && frame.Payload == nil && pr.p.inboundLease == nil, "held %d: frame=%d err=%v lease=%v", held, len(frame.Payload), err, pr.p.inboundLease)
+		requireUsed(t, budget, held)
+	}
+}
+
 func TestRunReturnsCompactFallbackWakeErrors(t *testing.T) {
 	deadlineErr := errors.New("deadline failed")
 	p := newPeerRuntimeTestPeer(t)
@@ -3259,20 +3282,133 @@ func TestTxRequestWireTransport(t *testing.T) {
 		}
 	})
 
-	t.Run("idle read deadline around the expiry instant", func(t *testing.T) {
+	t.Run("compact wake takes the owner clock before the socket clock", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			pr := newTrwProbe(t, true, true)
+			pr.p.service.cfg.Now = func() time.Time {
+				time.Sleep(50 * time.Millisecond)
+				return time.Now()
+			}
+			pr.p.service.cfg.PeerRuntimeConfig.ReadDeadline = time.Hour
+			pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x86}))
+			expiry, _ := pr.p.compactOutstandingExpiry()
+			wake := expiry.Add(time.Nanosecond)
+			pr.p.service.cfg.PeerRuntimeConfig.ReadDeadline = time.Second
+			early := &postHandshakeFrameTiming{peer: pr.p}
+			early.recordRead(wireHeaderSize)
+			armed := pr.conn.deadlines[len(pr.conn.deadlines)-1]
+			require(t, early.wake.IsZero() && armed.Equal(early.lastProgress.Add(time.Second)) && armed.Before(expiry), "earlier transport deadline: wake %v armed %v", early.wake, armed)
+			pr.p.service.cfg.PeerRuntimeConfig.ReadDeadline = time.Hour
+			for _, wait := range []time.Duration{0, compactOutstandingRequestTTL - 400*time.Millisecond} {
+				time.Sleep(wait)
+				idle := pr.p.readDeadlineAt(time.Now(), true)
+				timing := &postHandshakeFrameTiming{peer: pr.p}
+				timing.recordRead(wireHeaderSize)
+				armed := pr.conn.deadlines[len(pr.conn.deadlines)-1]
+				require(t, idle.Equal(wake) && timing.wake.Equal(wake) && armed.Equal(wake), "idle %v frame %v armed %v, want W + 1ns = %v", idle, timing.wake, armed, wake)
+			}
+		})
+	})
+
+	t.Run("post-handshake header boundaries", func(t *testing.T) {
+		payload := trwGetTx1(1, 1)
+		header := transportBuildHeader("devnet", "gettx", uint32(len(payload)), payload, false)
+		empty := transportBuildHeader("devnet", "tx", 0, nil, false)
+		socketTimeout := &net.OpError{Op: "read", Net: "tcp", Err: syscall.ETIMEDOUT}
+		for _, tc := range []struct {
+			name     string
+			compact  bool
+			steps    []transportReadStep
+			want     error
+			read     int
+			outcomes []txRelayDisposition
+			writes   int
+		}{
+			{"socket timeout before the first byte", true, []transportReadStep{{err: socketTimeout}}, syscall.ETIMEDOUT, 1, nil, 0},
+			{"idle read deadline before the first byte", true, []transportReadStep{{err: os.ErrDeadlineExceeded}}, nil, 3, []txRelayDisposition{trwAccepted}, 2},
+			{"reset with the bytes completing the header", false, []transportReadStep{{data: header[:20]}, {data: header[20:], err: syscall.ECONNRESET}}, syscall.ECONNRESET, 2, nil, 0},
+			{"EOF with the bytes completing the header", false, []transportReadStep{{data: header[:20]}, {data: header[20:], err: io.EOF}}, io.ErrUnexpectedEOF, 2, nil, 0},
+			{"EOF with the bytes completing an empty frame", false, []transportReadStep{{data: empty[:20]}, {data: empty[20:], err: io.EOF}}, nil, 2, []txRelayDisposition{trwConsumed}, 0},
+		} {
+			synctest.Test(t, func(t *testing.T) {
+				pr := newTrwProbe(t, true, true)
+				pr.p.service.cfg.Now = time.Now
+				if tc.compact {
+					pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x8b}))
+					time.Sleep(14950 * time.Millisecond)
+					pr.p.conn = &trwSlowConn{transportProbeConn: pr.conn, delay: 100 * time.Millisecond}
+				}
+				steps := tc.steps
+				switch {
+				case tc.want != nil:
+					steps = slices.Concat(steps, []transportReadStep{{data: payload}}, trwFrame("gettx", trwGetTx1(2, 1)))
+				case len(tc.outcomes) == 1 && tc.outcomes[0] == trwAccepted:
+					steps = slices.Concat(steps, trwFrame("gettx", payload))
+				}
+				pr.conn.steps = steps
+				err := pr.p.run(context.Background())
+				require(t, errors.Is(err, tc.want) && (tc.want == nil) == (err == nil), "%s: %v", tc.name, err)
+				require(t, pr.conn.stepIdx == tc.read && slices.Equal(pr.outcomes, tc.outcomes) && len(pr.conn.writes) == tc.writes, "%s: step=%d outcomes=%v writes=%d", tc.name, pr.conn.stepIdx, pr.outcomes, len(pr.conn.writes))
+				if tc.want != nil {
+					requireEqual(t, pr.p.txRelay.lastGetTxID, uint64(0), tc.name+": request id")
+				}
+			})
+		}
+	})
+
+	t.Run("fallback waiting for the writer when that write fails", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			pr := newTrwProbe(t, true, true)
+			pr.p.service.cfg.Now = time.Now
+			pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x89}))
+			time.Sleep(16 * time.Second)
+			release, attempts := make(chan struct{}), 0
+			pr.conn.writeHook = func([]byte) (int, error) {
+				attempts++
+				<-release
+				return 5, syscall.EPIPE
+			}
+			sendErr := make(chan error, 1)
+			go func() { sendErr <- pr.p.send(messagePing, make([]byte, 8)) }()
+			synctest.Wait()
+			type result struct {
+				committed bool
+				err       error
+			}
+			fallback := make(chan result, 1)
+			go func() {
+				_, committed, err := pr.p.sendExpiredCompactOutstandingFallback(context.Background(), time.Now().Add(time.Hour))
+				fallback <- result{committed, err}
+			}()
+			synctest.Wait()
+			close(release)
+			require(t, <-sendErr != nil, "the first write succeeded")
+			got := <-fallback
+			require(t, !got.committed && errors.Is(got.err, errFallbackAfterFailedWrite) && errors.Is(got.err, net.ErrClosed) && attempts == 1, "committed=%v err=%v write attempts=%d", got.committed, got.err, attempts)
+		})
+	})
+
+	t.Run("refused fallback keeps the request charge until cleanup", func(t *testing.T) {
 		pr := newTrwProbe(t, true, true)
 		now := time.Now()
 		pr.p.service.cfg.Now = func() time.Time { return now }
-		pr.p.service.cfg.PeerRuntimeConfig.ReadDeadline = time.Hour
-		pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x86}))
-		wall := time.Unix(5000, 0)
-		for _, step := range []struct {
-			advance, want time.Duration
-		}{{0, compactOutstandingRequestTTL + time.Nanosecond}, {compactOutstandingRequestTTL, time.Nanosecond}, {time.Nanosecond, 0}} {
-			now = now.Add(step.advance)
-			got := pr.p.readDeadlineAt(wall, true)
-			require(t, got.Equal(wall.Add(step.want)), "read deadline %v, want wall + %v", got.Sub(wall), step.want)
-		}
+		budget := newTestBudget(t, 1<<30)
+		pr.p.service.inboundBudget = budget
+		lease, err := budget.TryReserveOrSubscribe(4096)
+		must(t, err, "reserve")
+		pr.p.inboundLease = lease
+		must(t, pr.p.sendCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x8a})), "request")
+		pr.conn.writeHook = func([]byte) (int, error) { return 5, syscall.EPIPE }
+		require(t, pr.p.send(messagePing, make([]byte, 8)) != nil && pr.p.writeTerminal.Load(), "failed write left the stream usable")
+		now = now.Add(16 * time.Second)
+		_, committed, err := pr.p.sendExpiredCompactOutstandingFallback(context.Background(), time.Now().Add(time.Hour))
+		require(t, !committed && errors.Is(err, errFallbackAfterFailedWrite), "committed=%v err=%v", committed, err)
+		_, err = budget.TryReserveOrSubscribe(1 << 30)
+		require(t, err != nil, "the full budget was free before cleanup")
+		pr.p.releaseCompactOutstandingLease()
+		full, err := budget.TryReserveOrSubscribe(1 << 30)
+		require(t, err == nil, "the full budget after cleanup: %v", err)
+		full.Release()
 	})
 
 	t.Run("completion decided after the stall deadline", func(t *testing.T) {
@@ -3350,7 +3486,8 @@ func TestTxRequestWireTransport(t *testing.T) {
 				pr.conn.steps = []transportReadStep{{data: transportBuildHeader("devnet", "gettx", uint32(len(payload)), payload, false)}, {data: payload[:10]}, {err: os.ErrDeadlineExceeded}, {data: payload[10:]}}
 				before := pr.p.snapshotState().LastError
 				err := pr.p.run(context.Background())
-				require(t, errors.Is(err, tc.want) && (tc.want != nil || err == nil) && pr.conn.stepIdx == 3 && len(pr.outcomes) == 0, "%s: err=%v step=%d outcomes=%v", tc.name, err, pr.conn.stepIdx, pr.outcomes)
+				require(t, errors.Is(err, tc.want) && (tc.want == nil) == (err == nil) && pr.conn.stepIdx == 3 && len(pr.outcomes) == 0, "%s: err=%v step=%d outcomes=%v", tc.name, err, pr.conn.stepIdx, pr.outcomes)
+				require(t, tc.want == nil || errors.Is(err, net.ErrClosed), "%s: %v does not match net.ErrClosed", tc.name, err)
 				pr.p.applyPostHandshakeDisconnectError(err)
 				wantLast := before
 				if tc.want != nil {
@@ -3395,7 +3532,7 @@ func TestTxRequestWireTransport(t *testing.T) {
 		require(t, pr.p.send(messagePing, make([]byte, 8)) != nil && pr.p.writeTerminal.Load(), "failed write left the stream usable")
 		for range 2 {
 			_, committed, err := pr.p.sendExpiredCompactOutstandingFallback(context.Background(), time.Now().Add(time.Hour))
-			require(t, !committed && errors.Is(err, errFallbackAfterFailedWrite) && attempts == 1, "committed=%v err=%v attempts=%d", committed, err, attempts)
+			require(t, !committed && errors.Is(err, errFallbackAfterFailedWrite) && errors.Is(err, net.ErrClosed) && attempts == 1, "committed=%v err=%v attempts=%d", committed, err, attempts)
 		}
 		_, outstanding := pr.p.compactOutstandingExpiry()
 		require(t, outstanding, "refused fallback dropped the request")

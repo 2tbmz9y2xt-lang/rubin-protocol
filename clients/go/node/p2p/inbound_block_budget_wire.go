@@ -28,6 +28,11 @@ func readInboundBlockPayload(r io.Reader, header frameHeader, budget *inboundBlo
 	if err != nil {
 		return nil, nil, err
 	}
+	// A frame error the reader already latched ends the frame before any reservation
+	// (RUBIN_L1_P2P_AUX.md Section 2.1).
+	if latch, ok := r.(interface{ terminalErr() error }); ok && latch.terminalErr() != nil {
+		return nil, nil, latch.terminalErr()
+	}
 	prefix := storage[:prefixLen]
 	lease, err := budget.TryReserveOrSubscribe(charge)
 	if err != nil {

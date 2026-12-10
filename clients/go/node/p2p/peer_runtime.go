@@ -38,9 +38,9 @@ var (
 	errLateBlockTxnIgnored      = errors.New("ignored late blocktxn response")
 	errStaleLateBlockTxnIgnored = errors.New("ignored stale blocktxn response")
 	errInboundBlockDrained      = errors.New("inbound block frame drained for capacity")
-	// errFallbackAfterFailedWrite ends the worker instead of a local close: a required write on
-	// this stream already failed, so no further frame may be written to it.
-	errFallbackAfterFailedWrite = errors.New("compact fallback refused after a failed write on this stream")
+	// errFallbackAfterFailedWrite refuses a fallback on a stream whose required write already
+	// failed; it matches net.ErrClosed yet ends the worker with this cause, unlike a local close.
+	errFallbackAfterFailedWrite = fmt.Errorf("compact fallback refused after a failed write on this stream: %w", net.ErrClosed)
 )
 
 type postHandshakeFrameTiming struct {
@@ -159,7 +159,7 @@ func (t *postHandshakeFrameTiming) armReadDeadline(includeCompact bool) error {
 	}
 	t.wake = time.Time{}
 	if includeCompact {
-		if compactDeadline, ok := t.peer.compactWakeAt(time.Now()); ok {
+		if compactDeadline, ok := t.peer.compactWakeAt(); ok {
 			if compactDeadline.Before(deadline) {
 				t.wake = compactDeadline
 			}
@@ -181,14 +181,15 @@ func (t *postHandshakeFrameTiming) expired(now time.Time) bool {
 }
 
 // compactWakeAt returns the wall time of the first instant after the outstanding compact request's
-// W, measured from wallNow on the owner clock, or wallNow once W has passed (RUBIN_L1_P2P_AUX.md
-// Section 2.1.2).
-func (p *peer) compactWakeAt(wallNow time.Time) (time.Time, bool) {
+// W: the owner clock's remaining time, taken first, added to a wall instant taken after it, or that
+// instant once W has passed (RUBIN_L1_P2P_AUX.md Section 2.1.2).
+func (p *peer) compactWakeAt() (time.Time, bool) {
 	expiry, ok := p.compactOutstandingExpiry()
 	if !ok {
 		return time.Time{}, false
 	}
 	remaining := expiry.Sub(p.service.cfg.Now())
+	wallNow := time.Now()
 	if remaining < 0 {
 		return wallNow, true
 	}
@@ -324,6 +325,9 @@ func (p *peer) readPostHandshakeFrame(ctx context.Context, lateBlockTxn *compact
 	if err := timing.finishHeader(err); err != nil {
 		return frame, lateBlockTxn, err
 	}
+	if err := p.headerFillError(header, reader); err != nil {
+		return frame, lateBlockTxn, err
+	}
 	if header.Command == messageBlockTxn {
 		if frame, nextLate, handled, err := p.readSpecializedBlockTxnFrame(header, reader, lateBlockTxn); handled {
 			return frame, nextLate, err
@@ -446,6 +450,15 @@ func (p *peer) readSpecializedBlockTxnFrame(header frameHeader, reader *compactF
 	return frame, nextLate, true, err
 }
 
+// headerFillError returns the read error that came back with the bytes completing the header of a
+// nonempty frame within its cap, before any payload read (RUBIN_L1_P2P_AUX.md Section 2.1).
+func (p *peer) headerFillError(header frameHeader, reader *compactFallbackReader) error {
+	if reader.headerErr == nil || header.Size == 0 || header.Size > p.postHandshakePayloadCap()(header.Command) {
+		return nil
+	}
+	return payloadReadError(header.Size, 0, 0, reader.headerErr)
+}
+
 func normalizeNestedPartialFrameTimeout(err error) error {
 	if nested := errors.Unwrap(err); isPartialFrameTimeout(nested) {
 		return nested
@@ -474,7 +487,12 @@ type compactFallbackReader struct {
 	lateBlockTxn *compactOutstandingRequest
 	// unrelated marks a validated payload of a command other than blocktxn.
 	unrelated bool
+	// headerErr is a read error other than a deadline expiry returned with header bytes.
+	headerErr error
 }
+
+// terminalErr returns the frame's latched terminal transport error, if any.
+func (r *compactFallbackReader) terminalErr() error { return r.timing.deadlineErr }
 
 func (r *compactFallbackReader) Read(p []byte) (int, error) {
 	for {
@@ -512,6 +530,9 @@ func (r *compactFallbackReader) afterPositiveRead(n int, err error) error {
 	}
 	if wake {
 		return nil
+	}
+	if err != nil && !r.timing.validated && !errors.Is(err, os.ErrDeadlineExceeded) {
+		r.headerErr = err
 	}
 	return err
 }
@@ -857,7 +878,7 @@ func (p *peer) readDeadlineAt(wallNow time.Time, includeCompact bool) time.Time 
 		deadlineTime = wallNow.Add(deadline)
 	}
 	if includeCompact {
-		if compactDeadline, ok := p.compactWakeAt(wallNow); ok && (deadlineTime.IsZero() || compactDeadline.Before(deadlineTime)) {
+		if compactDeadline, ok := p.compactWakeAt(); ok && (deadlineTime.IsZero() || compactDeadline.Before(deadlineTime)) {
 			deadlineTime = compactDeadline
 		}
 	}
@@ -969,12 +990,16 @@ func (progress *frameWriteProgress) recordWrite(n, size int, err error) error {
 	return err
 }
 
+// shouldIgnoreReadError reports whether err is the expiry of the read deadline armed before a frame's
+// first byte, after which the worker reads again.
 func shouldIgnoreReadError(err error) bool {
-	return !isPartialFrameTimeout(err) && isReadTimeout(err)
+	return !isPartialFrameTimeout(err) && errors.Is(err, os.ErrDeadlineExceeded)
 }
 
 func normalizeReadError(err error) error {
 	switch {
+	case errors.Is(err, errFallbackAfterFailedWrite):
+		return err
 	case errors.Is(err, io.EOF), errors.Is(err, net.ErrClosed):
 		return nil
 	default:
