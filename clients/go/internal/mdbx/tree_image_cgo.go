@@ -113,8 +113,17 @@ func (e *treePublicEntryV1) publicationDispatchV1(lane bool, saved error, public
 		}
 		return e.dispatchPresentImageV1(oldRaw, inspectedHash, publication)
 	}
-	if firstInstallOK {
-		return e.runFirstInstallV1(publication)
+	if publication.Tag == 1 {
+		catalog, err := imageCatalogMatchesV1(e.old, s.dbis, false)
+		if !catalog || err != nil {
+			if err == nil {
+				err = treeIntegrity(operationUpdate, nil)
+			}
+			return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, err, true)
+		}
+		if firstInstallOK {
+			return e.runFirstInstallV1(publication)
+		}
 	}
 	publication.Authority = nil
 	return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, updateInvalidBatch(), false)
@@ -149,13 +158,6 @@ func imageFixedBytesV1(authorityBytes uint64) (uint64, error) {
 // re-validates the owned copy, runs preflight, and proceeds to section execution.
 func (e *treePublicEntryV1) runFirstInstallV1(publication *TreeImagePublicationV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
 	s := e.store
-	catalog, err := imageCatalogMatchesV1(e.old, s.dbis, false)
-	if !catalog || err != nil {
-		if err == nil {
-			err = treeIntegrity(operationUpdate, nil)
-		}
-		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, err, true)
-	}
 	fixedBytes, err := imageFixedBytesV1(uint64(len(publication.Authority)))
 	if err != nil {
 		publication.Authority = nil
@@ -482,20 +484,29 @@ func checkFirstInstallTailV1(t *treeSectionV1, final bool, diag string) error {
 	if err := checkImageRangesEmptyV1(t, diag); err != nil {
 		return err
 	}
-	old, next, err := imageFamilyCountsV1(t.write, t.handles)
+	expected := uint64(3)
+	if final {
+		expected = 10
+	}
+	old, next, err := imageFamilyCountsV1(t.write, t.handles, expected)
 	return imageMergeErrV1((!final && old) || (final && next), err, diag)
 }
 
 // checkImageRangesEmptyV1 rejects non-empty owned ranges with EngineStateMismatch and diag.
 func checkImageRangesEmptyV1(t *treeSectionV1, diag string) error {
-	empty, err := allImageRangesEmptyV1(t.rangeEmptyV1)
-	if err != nil {
-		return err
+	_, err := allImageRangesEmptyV1(imageWriterRangeV1(t.rangeEmptyV1, diag))
+	return err
+}
+
+// Only the writer converts a measured range inequality into a stopping error.
+func imageWriterRangeV1(read func(uint8, []byte) (bool, error), diag string) func(uint8, []byte) (bool, error) {
+	return func(rank uint8, prefix []byte) (bool, error) {
+		empty, err := read(rank, prefix)
+		if !empty && err == nil {
+			err = adapterError(operationUpdate, EngineStateMismatch, codeProblem, diag, nil)
+		}
+		return empty, err
 	}
-	if !empty {
-		return adapterError(operationUpdate, EngineStateMismatch, codeProblem, diag, nil)
-	}
-	return nil
 }
 
 // withOldMuV1 runs fn under mu.

@@ -235,15 +235,19 @@ func (st *treeRetryChunkStateV1) runVerifyPassV1(newReader func() *Reader, final
 }
 
 func (st *treeRetryChunkStateV1) verifyTargetEmptyV1(final bool, diag string) error {
-	empty, err := targetRangesEmptyV1(st.mode, st.targetCur, st.targetLag, st.section.keyRangeEmptyV1)
+	writeRange, oldRange := st.section.keyRangeEmptyV1, st.section.oldRangeEmptyV1
+	if st.mode == treeImageModeRetry {
+		writeRange, oldRange = imageWriterRangeV1(writeRange, diag), imageWriterRangeV1(oldRange, diag)
+	}
+	empty, err := targetRangesEmptyV1(st.mode, st.targetCur, st.targetLag, writeRange)
 	if err == nil && !final {
-		oldEmpty, oldErr := targetRangesEmptyV1(st.mode, st.targetCur, st.targetLag, st.section.oldRangeEmptyV1)
+		oldEmpty, oldErr := targetRangesEmptyV1(st.mode, st.targetCur, st.targetLag, oldRange)
 		empty, err = empty && oldEmpty, oldErr
 	}
 	if err := imageMergeErrV1(empty, err, diag); err != nil || st.mode != treeImageModeRetry {
 		return err
 	}
-	ok, err := st.roles.unchangedV1(st.section.newImageReadOpsV1(st.section.write).oldEqual)
+	ok, err := st.roles.unchangedV1(st.section.newImageReadOpsV1(st.section.write).oldEqual, false)
 	return imageMergeErrV1(ok, err, diag)
 }
 
@@ -331,7 +335,7 @@ func (st *treeRetryChunkStateV1) evalTailP5V1(ops treeImageReadOpsV1, merge *tre
 		return false, false, err
 	}
 	if st.mode == treeImageModeRetry {
-		same, err := st.roles.unchangedV1(ops.oldEqual)
+		same, err := st.roles.unchangedV1(ops.oldEqual, true)
 		if err != nil {
 			return false, false, err
 		}
@@ -488,16 +492,16 @@ func retryHeightCountersOKV1(height, size, count uint64) bool {
 	return size <= blocks*86_545_430 && count <= blocks*1_545_454
 }
 
-func (roles treeRetryRolesV1) unchangedV1(eq func(DBI, []byte) (bool, error)) (bool, error) {
+func (roles treeRetryRolesV1) unchangedV1(eq func(DBI, []byte) (bool, error), exhaustive bool) (bool, error) {
 	meta := TreeSchemaV1DBIs()[0]
 	same, err := eq(meta, []byte{3})
-	if err != nil {
+	if err != nil || (!exhaustive && !same) {
 		return false, err
 	}
 	for i, gen := range roles.active {
 		for _, key := range [][]byte{retryRoleKeyV1(0x10, gen), retryRoleKeyV1(0x11, gen), retryRoleKeyV1(0x11, roles.target[i])} {
 			ok, err := eq(meta, key)
-			if err != nil {
+			if err != nil || (!exhaustive && !ok) {
 				return false, err
 			}
 			same = same && ok

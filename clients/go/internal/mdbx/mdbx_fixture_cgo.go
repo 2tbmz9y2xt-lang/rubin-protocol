@@ -20,6 +20,7 @@ extern void rubin_tip_disarm(rubin_tip_counts *);
 extern void rubin_tip_wait(void);
 extern void rubin_tip_release(void);
 extern int rubin_tip_drift_arm(const void *, size_t, const void *, size_t, int);
+extern int rubin_image_late_eio(int);
 extern int rubin_image_main_drift_arm(int);
 extern int rubin_image_header_drift_arm(MDBX_dbi);
 extern int rubin_image_meta_drift_arm(MDBX_dbi, const void *, size_t, const void *, size_t, int);
@@ -589,6 +590,34 @@ func fixtureImageCatalogFaultV1(s *Store, mode uint32, site string, run func()) 
 		}
 	})
 	return ev, errors.Join(tipErr, err)
+}
+
+// Arm only the fixed last family or the named evidence row in the selected phase.
+func fixtureImageLateV1(s *Store, mode uint32, evidence, key, value []byte, header bool, run func()) (ev fixtureLargeEvidence, err error) {
+	if s == nil || s.format.Load() != 3 || run == nil || (mode != 14 && mode != 13 && mode != 7 && mode != 3) || (evidence != nil && (len(evidence) != 33 || evidence[0] != 0x12)) || (key != nil && !imageMetaArmShapeV1(key, value)) {
+		return ev, errors.New("invalid IMAGE late read")
+	}
+	_, armErr := fixtureTipCursor(s, 1, 999, 0, 0, func() {
+		var ref C.int
+		site := evidence
+		if evidence != nil {
+			ref = 1
+		} else {
+			site = []byte("tree-node-v1")
+		}
+		rc := C.rubin_image_late_eio(ref)
+		if rc == 0 && header {
+			rc = C.rubin_image_header_drift_arm(s.dbis[3])
+		} else if rc == 0 && key != nil {
+			rc = C.rubin_image_meta_drift_arm(s.dbis[0], unsafe.Pointer(unsafe.SliceData(key)), C.size_t(len(key)), unsafe.Pointer(unsafe.SliceData(value)), C.size_t(len(value)), 1)
+			runtime.KeepAlive(key)
+			runtime.KeepAlive(value)
+		}
+		if err = fixtureResult(operationInit, int(rc)); err == nil {
+			ev, err = fixtureLargeFault(s, mode, 0, site, run)
+		}
+	})
+	return ev, errors.Join(armErr, err)
 }
 
 func fixtureImageMainRowV1(s *Store) error {
