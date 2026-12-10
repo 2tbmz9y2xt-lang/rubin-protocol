@@ -2398,7 +2398,11 @@ func TestTxRequestWireDrain(t *testing.T) {
 			}
 			requireEqual(t, len(pr.requests), 1, "next frame dispatched")
 			pr.requireNeutral(t, "reply")
-			must(t, pr.run(trwFrame("gettx", trwGetTx1(5, 1)), trwFrame("txreply", trwReply(5, 1, []byte{0xab}))), "reply echoing an inbound request id")
+			txBytes := minimalValidTxBytes(t)
+			txid, err := canonicalTxID(txBytes)
+			must(t, err, "txid")
+			must(t, pr.run(trwFrame("gettx", trwGetTx1(5, 1)), trwFrame("txreply", trwReply(5, 1, txBytes))), "reply echoing an inbound request id")
+			require(t, !pr.p.service.txSeen.Has(txid) && !pr.p.service.cfg.TxPool.(*MemoryTxPool).Has(txid), "unassociated reply body reached an owner")
 			pr.requireOutcomes(t, "reply after inbound request", trwAccepted, trwConsumed)
 		}
 	})
@@ -2581,6 +2585,25 @@ func TestTxRequestWireCaps(t *testing.T) {
 				require(t, perOp <= 16384, "%s enabled=%v rejection alloc=%d B/op", command, enabled, perOp)
 			}
 		}
+		rejectAlloc := func(command string, size uint32) uint64 {
+			pr := newTrwProbe(t, true, true)
+			header := transportBuildHeader("devnet", command, size, nil, false)
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			for range 200 {
+				pr.conn.reset()
+				pr.conn.steps = []transportReadStep{{data: header}}
+				_, _, err := pr.p.readPostHandshakeFrame(context.Background(), nil)
+				require(t, errors.As(err, new(commandPayloadCapError)), "%s: err=%v", command, err)
+			}
+			runtime.ReadMemStats(&after)
+			return (after.TotalAlloc - before.TotalAlloc) / 200
+		}
+		baseline := rejectAlloc("verack", 1)
+		for command, size := range map[string]uint32{"gettx": trwGetTxCap + 1, "getdachunk": trwGetDAChunkCap + 1} {
+			got := rejectAlloc(command, size)
+			require(t, got < baseline+64, "%s rejection alloc=%d B/op, verack baseline=%d", command, got, baseline)
+		}
 		pr := newTrwProbe(t, true, true)
 		pr.p.service.cfg.PeerRuntimeConfig.MaxMessageSize = 1000
 		var globalErr inboundMessagePayloadCapError
@@ -2664,7 +2687,7 @@ func TestTxRequestWireTransport(t *testing.T) {
 	requireFailed := func(t *testing.T, pr *trwProbe, err error, label string, ok bool, stepsBefore int) {
 		t.Helper()
 		require(t, ok, "%s: err=%v", label, err)
-		require(t, pr.conn.stepIdx == stepsBefore, "%s: stream advanced to step %d, want %d", label, pr.conn.stepIdx, stepsBefore)
+		require(t, pr.conn.stepIdx == stepsBefore && pr.conn.stepOff == 0, "%s: stream at step %d offset %d, want step %d offset 0", label, pr.conn.stepIdx, pr.conn.stepOff, stepsBefore)
 		require(t, len(pr.outcomes) == 0 && len(pr.requests) == 0 && len(pr.records) == 0 && pr.p.txRelay.lastGetTxID == 0, "%s: effects after transport failure", label)
 	}
 	for _, m := range modes {
@@ -2699,6 +2722,17 @@ func TestTxRequestWireTransport(t *testing.T) {
 			pr.requireNeutral(t, m.name)
 		})
 	}
+	t.Run("errors at a full read window", func(t *testing.T) {
+		payload := trwReply(1, 1, bytes.Repeat([]byte{8}, 70_000))
+		header := transportBuildHeader("devnet", "txreply", uint32(len(payload)), payload, false)
+		pr := newTrwProbe(t, true, true)
+		err := pr.run([]transportReadStep{{data: header}, {data: payload[:32767], err: io.EOF}}, next)
+		requireFailed(t, pr, err, "eof before the window boundary", errors.Is(err, io.ErrUnexpectedEOF), 2)
+		err = pr.run([]transportReadStep{{data: header}, {data: payload[:32768], err: io.EOF}}, next)
+		require(t, errors.Is(err, io.ErrUnexpectedEOF) && pr.conn.totalRead == 24+32768+len(next[0].data)+len(next[1].data), "eof at the window boundary: err=%v read=%d", err, pr.conn.totalRead)
+		require(t, len(pr.outcomes) == 0 && pr.p.txRelay.lastGetTxID == 0, "effects after a window-boundary failure")
+	})
+
 	t.Run("empty payload with bad checksum", func(t *testing.T) {
 		for _, enabled := range []bool{false, true} {
 			for _, command := range []string{"invtx", "gettx", "txreply", "tx", "getdachunk"} {

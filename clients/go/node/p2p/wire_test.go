@@ -429,9 +429,11 @@ func TestEncodeDecodeVersionPayload(t *testing.T) {
 			t.Fatalf("tx_relay=%v encoded byte 4=%x err=%v", relay, encoded[4], err)
 		}
 	}
-	encoded[4] = 2
-	if out, err := decodeVersionPayload(encoded); err != nil || out.TxRelay {
-		t.Fatalf("tx_relay byte 2 decoded as %v, err=%v", out.TxRelay, err)
+	for b := range 256 {
+		encoded[4] = byte(b)
+		if out, err := decodeVersionPayload(encoded); err != nil || out.TxRelay != (b == 1) {
+			t.Fatalf("tx_relay byte %d decoded as %v, err=%v", b, out.TxRelay, err)
+		}
 	}
 }
 
