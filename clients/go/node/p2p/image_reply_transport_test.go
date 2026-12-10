@@ -1453,6 +1453,10 @@ func TestImageReplyTransportWireResults(t *testing.T) {
 				}
 
 				for _, coErr := range []error{sentinel, io.EOF} {
+					wantErr := io.ErrUnexpectedEOF
+					if coErr == sentinel {
+						wantErr = sentinel
+					}
 					p, conn := makePeer([]transportReadStep{
 						{data: hdrLarge},
 						{data: large[:3]},
@@ -1460,13 +1464,20 @@ func TestImageReplyTransportWireResults(t *testing.T) {
 						{data: large[streamReadChunkBytes:]},
 					})
 					frame, _, err := p.readPostHandshakeFrame(context.Background(), nil)
-					must(t, err, "split window co-return")
-					requireEqual(t, conn.totalRead, wireHeaderSize+len(large), "full frame consumed after split first window")
-					if admit {
-						require(t, bytes.Equal(frame.Payload, large), "retained payload mismatch")
-					} else {
-						require(t, frame.Payload == nil, "drained payload non-nil")
-					}
+					require(t, errors.Is(err, wantErr) && frame.Command == "" && frame.Payload == nil, "split first window co-return: frame=%q err=%v", frame.Command, err)
+					requireEqual(t, conn.totalRead, wireHeaderSize+streamReadChunkBytes, "bytes consumed at the split first window")
+
+					interior := bytes.Repeat([]byte{0x4f}, 2*streamReadChunkBytes+1)
+					binary.LittleEndian.PutUint64(interior[:8], 1)
+					pTail, connTail := makePeer([]transportReadStep{
+						{data: transportBuildHeader("devnet", replyChunk, uint32(len(interior)), interior, false)},
+						{data: interior[:streamReadChunkBytes]},
+						{data: interior[streamReadChunkBytes : 2*streamReadChunkBytes], err: coErr},
+						{data: interior[2*streamReadChunkBytes:]},
+					})
+					frameTail, _, errTail := pTail.readPostHandshakeFrame(context.Background(), nil)
+					require(t, errors.Is(errTail, wantErr) && frameTail.Command == "" && frameTail.Payload == nil, "interior window co-return: frame=%q err=%v", frameTail.Command, errTail)
+					requireEqual(t, connTail.totalRead, wireHeaderSize+2*streamReadChunkBytes, "bytes consumed at the interior window")
 
 					small := large[:streamReadChunkBytes]
 					hdrSmall := transportBuildHeader("devnet", replyChunk, uint32(len(small)), small, false)

@@ -71,9 +71,9 @@ func inboundBlockPayloadCap(command string) uint32 {
 }
 
 // readInboundBlockPrefix stores the first min(size, 116) payload bytes in storage and
-// reports how many it stored, without any size-dependent allocation. Unlike
-// readPayloadPrefix, whose io.ReadFull drops an error co-returned with a full buffer, this
-// loop keeps that error unless those bytes complete the whole declared payload.
+// reports how many it stored, without any size-dependent allocation. Like readPayloadWindow,
+// this loop keeps an error co-returned with a full buffer unless those bytes complete the
+// whole declared payload.
 func readInboundBlockPrefix(r io.Reader, size uint32, storage *[consensus.BLOCK_HEADER_BYTES]byte) (int, error) {
 	want := len(storage)
 	if size < uint32(want) {
@@ -123,9 +123,8 @@ func discardRefusedInboundBlockPayload(r io.Reader, header frameHeader, prefix [
 	var scratch [streamReadChunkBytes]byte
 	for received := len(prefix); received < int(header.Size); {
 		window := inboundBlockDiscardWindow(received, int(header.Size))
-		n, err := io.ReadFull(r, scratch[:window])
-		if err != nil {
-			return payloadReadError(header.Size, received, n, err)
+		if err := readPayloadWindow(r, scratch[:window], header.Size, received); err != nil {
+			return err
 		}
 		_, _ = hasher.Write(scratch[:window])
 		received += window

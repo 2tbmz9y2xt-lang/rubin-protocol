@@ -319,7 +319,7 @@ func (p *peer) compactOutstandingRequestExpiredLocked() bool {
 	if p.compact.outstanding == nil || p.compact.outstanding.ExpiresAt.IsZero() {
 		return false
 	}
-	return !p.service.cfg.Now().Before(p.compact.outstanding.ExpiresAt)
+	return p.service.cfg.Now().After(p.compact.outstanding.ExpiresAt)
 }
 
 func cloneCompactOutstandingRequest(req compactOutstandingRequest) compactOutstandingRequest {

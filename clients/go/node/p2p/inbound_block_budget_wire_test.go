@@ -349,22 +349,32 @@ func TestInboundBlockPayload(t *testing.T) {
 		{"original_chunk_completed_with_error", func(t *testing.T) {
 			sentinel := errors.New("chunk boundary failure")
 			payload := patternBytes(32769)
-			for _, preheld := range []bool{false, true} {
+			for _, command := range []string{"block", "cmpctblock"} {
+				for _, preheld := range []uint64{0, 1073741824} {
+					b := newTestBudget(t, 1073741824)
+					if preheld > 0 {
+						mustReserve(t, b, preheld)
+					}
+					stream := &blockStream{size: 32769, payload: payload, failAt: 32768, failErr: sentinel}
+					got, lease, err := readInboundBlockPayload(stream, inboundTestHeader(command, payload), b)
+					requireTrue(t, err == sentinel && got == nil && lease == nil && stream.served == 32768, "%s preheld=%d: chunk co-error = (%x, %v, %v) after %d bytes", command, preheld, got, lease, err, stream.served) //nolint:errorlint // the exact error object, not a capacity refusal wrapping it.
+					requireUsed(t, b, preheld)
+				}
+			}
+			for _, preheld := range []uint64{0, 1073741824} {
 				b := newTestBudget(t, 1073741824)
-				if preheld {
-					mustReserve(t, b, 1073741824)
+				if preheld > 0 {
+					mustReserve(t, b, preheld)
 				}
-				stream := &blockStream{size: 32769, payload: payload, failAt: 32768, failErr: sentinel}
+				stream := &blockStream{size: 32769, payload: payload, failAt: 32769, failErr: io.EOF}
 				got, lease, err := readInboundBlockPayload(stream, inboundTestHeader("block", payload), b)
-				if preheld {
+				if preheld > 0 {
 					_ = requireCapacityRefusal(t, err)
-					requireTrue(t, got == nil && lease == nil, "refused frame returned payload=%x lease=%v", got, lease)
-					requireTrue(t, stream.served == 32769, "refused frame read %d bytes, want 32769", stream.served)
-				} else {
-					requireTrue(t, errors.Is(err, sentinel) && got == nil && lease == nil, "chunk co-error = (%x, %v, %v)", got, lease, err)
-					requireUsed(t, b, 0)
-					requireTrue(t, stream.served == 32768, "admitted frame read %d bytes, want 32768", stream.served)
+					requireTrue(t, got == nil && lease == nil && stream.served == 32769, "refused final co-EOF = (%x, %v) after %d bytes", got, lease, stream.served)
+					continue
 				}
+				requireTrue(t, err == nil && bytes.Equal(got, payload) && lease != nil, "admitted final co-EOF = (%v, %v)", lease, err)
+				lease.Release()
 			}
 		}},
 	} {

@@ -157,10 +157,11 @@ func (t *postHandshakeFrameTiming) armReadDeadline(includeCompact bool) error {
 	t.wake = time.Time{}
 	if includeCompact {
 		if expiry, ok := t.peer.compactOutstandingExpiry(); ok {
+			// The wait expires once the time passes W (RUBIN_L1_P2P_AUX.md Section 2.1.2).
 			remaining := expiry.Sub(t.peer.service.cfg.Now())
 			compactDeadline := time.Now()
-			if remaining > 0 {
-				compactDeadline = compactDeadline.Add(remaining)
+			if remaining >= 0 {
+				compactDeadline = compactDeadline.Add(remaining + time.Nanosecond)
 			}
 			if compactDeadline.Before(deadline) {
 				t.wake = compactDeadline
@@ -168,7 +169,13 @@ func (t *postHandshakeFrameTiming) armReadDeadline(includeCompact bool) error {
 			deadline = earlierDeadline(deadline, compactDeadline)
 		}
 	}
-	return t.peer.conn.SetReadDeadline(deadline)
+	if err := t.peer.conn.SetReadDeadline(deadline); err != nil {
+		if isReadTimeout(err) {
+			return partialFrameTimeoutError{part: "read deadline", read: t.bytesRead, err: err}
+		}
+		return err
+	}
+	return nil
 }
 
 func (t *postHandshakeFrameTiming) transportDeadline() time.Time {
@@ -467,37 +474,24 @@ func (r *compactFallbackReader) Read(p []byte) (int, error) {
 	}
 }
 
-// afterPositiveRead records n read bytes once and returns err, except that a compact wake ends in
-// the frame's latched terminal error, in nil after its due fallback, or in the fallback's own error.
+// afterPositiveRead records n read bytes once and returns err, except that a compact wake returns the
+// frame's latched terminal error, nil when there is none; the wake itself writes nothing.
 func (r *compactFallbackReader) afterPositiveRead(n int, err error) error {
-	wake, due := r.compactWake(err)
+	wake := r.compactWake(err)
 	r.timing.recordRead(n)
-	if !wake {
-		return err
-	}
-	if r.timing.deadlineErr != nil {
+	if wake {
 		return r.timing.deadlineErr
 	}
-	if due {
-		if _, sendErr := r.sendCompactFallback(); sendErr != nil {
-			return sendErr
-		}
-	}
-	return nil
+	return err
 }
 
 // compactWake reports whether a timeout returned with payload bytes of an unrelated frame came from
-// the compact wait deadline armed for that read, and whether the wait has passed so the fallback is
-// due (RUBIN_L1_P2P_AUX.md Section 2.1).
-func (r *compactFallbackReader) compactWake(err error) (wake, due bool) {
+// the compact wait deadline armed for that read (RUBIN_L1_P2P_AUX.md Section 2.1).
+func (r *compactFallbackReader) compactWake(err error) bool {
 	if err == nil || !r.unrelated || !r.timing.validated || r.timing.wake.IsZero() || !r.canRecoverReadTimeout(err) {
-		return false, false
+		return false
 	}
-	now := time.Now()
-	if now.Before(r.timing.wake) {
-		return false, false
-	}
-	return true, now.After(r.timing.wake)
+	return !time.Now().Before(r.timing.wake)
 }
 
 // sendCompactFallback sends the due compact fallback under the frame's transport deadline and, on
@@ -708,9 +702,8 @@ func (p *peer) readOversizedBlockTxnStaleHash(header frameHeader, reader *compac
 		return false, nil
 	}
 	var responseHash [32]byte
-	n, err := io.ReadFull(reader, responseHash[:])
-	if err != nil {
-		return false, normalizeNestedPartialFrameTimeout(payloadReadError(header.Size, 0, n, err))
+	if err := readPayloadWindow(reader, responseHash[:], header.Size, 0); err != nil {
+		return false, normalizeNestedPartialFrameTimeout(err)
 	}
 	blockHash, ok := p.compactOutstandingBlockHash()
 	if !ok && reader.lateBlockTxn != nil {

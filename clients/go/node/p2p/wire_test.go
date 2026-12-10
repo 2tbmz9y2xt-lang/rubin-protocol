@@ -247,6 +247,17 @@ func TestReadPayloadPrefixHandlesBoundariesAndShortRead(t *testing.T) {
 	if !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("short prefix err=%v, want unexpected EOF", err)
 	}
+
+	sentinel := errors.New("prefix co-error")
+	prefix := bytes.Repeat([]byte{0xcc}, prefixLargerThanPayload)
+	_, err = readPayloadPrefix(&transportProbeConn{steps: []transportReadStep{{data: prefix, err: sentinel}}}, 40, prefixLargerThanPayload)
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("prefix co-error before the payload end err=%v, want the sentinel", err)
+	}
+	got, err = readPayloadPrefix(&transportProbeConn{steps: []transportReadStep{{data: prefix, err: io.EOF}}}, 32, prefixLargerThanPayload)
+	if err != nil || !bytes.Equal(got, prefix) {
+		t.Fatalf("prefix co-EOF at the payload end got=%x err=%v", got, err)
+	}
 }
 
 func TestReadPayloadWithChecksumPropagatesNonEOFReadError(t *testing.T) {
