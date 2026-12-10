@@ -20,7 +20,7 @@ extern void rubin_tip_disarm(rubin_tip_counts *);
 extern void rubin_tip_wait(void);
 extern void rubin_tip_release(void);
 extern int rubin_tip_drift_arm(const void *, size_t, const void *, size_t, int);
-extern int rubin_image_main_drift_arm(void);
+extern int rubin_image_main_drift_arm(int);
 extern int rubin_image_header_drift_arm(MDBX_dbi);
 extern int rubin_image_meta_drift_arm(MDBX_dbi, const void *, size_t, const void *, size_t, int);
 extern int rubin_tip_close_fault(int);
@@ -77,6 +77,20 @@ static rubin_fixture_path_result rubin_fixture_txn_path(MDBX_txn *txn) { rubin_f
 static int rubin_fixture_named(MDBX_txn *txn) { MDBX_dbi dbi; return mdbx_dbi_open(txn, "fixture-v1", MDBX_DB_DEFAULTS | MDBX_CREATE, &dbi); }
 static int rubin_fixture_meta(MDBX_txn *txn, MDBX_dbi meta) { const unsigned char key = 2; MDBX_val k = {(void *)&key, 1}, v = {NULL, 0}; return mdbx_put(txn, meta, &k, &v, MDBX_NOOVERWRITE); }
 static int rubin_fixture_main_row(MDBX_txn *txn) { MDBX_dbi main; const char key[] = "fixture-main-row", value[] = "ordinary"; MDBX_val k = {(void *)key, sizeof(key) - 1}, v = {(void *)value, sizeof(value) - 1}; int rc = mdbx_dbi_open(txn, NULL, MDBX_DB_DEFAULTS, &main); return rc == MDBX_SUCCESS ? mdbx_put(txn, main, &k, &v, MDBX_UPSERT) : rc; }
+// The only substituted name: verify the physical keys and unchanged cardinality in this transaction.
+static int rubin_fixture_image_rename(MDBX_txn *txn) {
+ const char old[] = "tree-node-v1", other[] = "fixture-node-v1"; MDBX_dbi node, main; MDBX_stat st;
+ int rc = mdbx_dbi_open(txn, old, MDBX_DB_ACCEDE, &node);
+ if (!rc) rc = mdbx_dbi_rename(txn, node, other);
+ if (!rc) rc = mdbx_dbi_open(txn, NULL, MDBX_DB_ACCEDE, &main);
+ if (!rc) rc = mdbx_dbi_stat(txn, main, &st, sizeof(st));
+ if (!rc && st.ms_entries != 9) return MDBX_PROBLEM;
+ MDBX_val k = {(void *)other, sizeof(other)-1}, v;
+ if (!rc) rc = mdbx_get(txn, main, &k, &v);
+ k.iov_base = (void *)old; k.iov_len = sizeof(old)-1;
+ if (!rc && mdbx_get(txn, main, &k, &v) != MDBX_NOTFOUND) return MDBX_PROBLEM;
+ return rc;
+}
 static int rubin_fixture_schema_version(MDBX_txn *txn, MDBX_dbi meta) { const unsigned char key = 0, value[4] = {0, 0, 0, 1}; MDBX_val k = {(void *)&key, 1}, v = {(void *)value, 4}; return mdbx_put(txn, meta, &k, &v, MDBX_UPSERT); }
 static int rubin_fixture_schema_v1(MDBX_txn *txn, MDBX_dbi meta) { MDBX_dbi dbi; int rc = mdbx_dbi_open(txn, "canonical-owner-v1", MDBX_DB_DEFAULTS, &dbi); if (rc == MDBX_SUCCESS) rc = mdbx_drop(txn, dbi, true); return rc == MDBX_SUCCESS ? rubin_fixture_schema_version(txn, meta) : rc; }
 static int rubin_fixture_reverse_utxo(MDBX_txn *txn, unsigned mode) {
@@ -542,16 +556,26 @@ func fixtureImageMetaFaultV1(s *Store, mode uint32, key, value []byte, run func(
 }
 
 // Select one of the two fixed first-install sentinels.
-func fixtureImageCatalogFaultV1(s *Store, mode uint32, main bool, run func()) (ev fixtureLargeEvidence, err error) {
+func fixtureImageCatalogFaultV1(s *Store, mode uint32, site string, run func()) (ev fixtureLargeEvidence, err error) {
 	if s == nil || s.format.Load() != 3 || run == nil || (mode != 14 && mode != 13 && mode != 7 && mode != 3) {
 		return ev, errors.New("invalid IMAGE header drift")
 	}
 	_, tipErr := fixtureTipCursor(s, 1, 999, 0, 0, func() {
 		var rc C.int
-		if main {
-			rc = C.rubin_image_main_drift_arm()
-		} else {
+		switch site {
+		case "main":
+			rc = C.rubin_image_main_drift_arm(0)
+		case "main-eio":
+			if mode != 3 && mode != 7 {
+				err = errors.New("invalid catalog crossing")
+				return
+			}
+			rc = C.rubin_image_main_drift_arm(1)
+		case "headers":
 			rc = C.rubin_image_header_drift_arm(s.dbis[3])
+		default:
+			err = errors.New("unknown catalog arm")
+			return
 		}
 		if err = fixtureResult(operationInit, int(rc)); err == nil {
 			key := [32]byte{0x93}
@@ -563,6 +587,12 @@ func fixtureImageCatalogFaultV1(s *Store, mode uint32, main bool, run func()) (e
 
 func fixtureImageMainRowV1(s *Store) error {
 	return fixtureWrite(s, operationInit, func(txn *C.MDBX_txn) error { return fixtureResult(operationInit, int(C.rubin_fixture_main_row(txn))) })
+}
+
+func fixtureImageRenameNodeV1(s *Store) error {
+	return fixtureWrite(s, operationInit, func(txn *C.MDBX_txn) error {
+		return fixtureResult(operationInit, int(C.rubin_fixture_image_rename(txn)))
+	})
 }
 
 func imageMetaArmShapeV1(key, value []byte) bool {

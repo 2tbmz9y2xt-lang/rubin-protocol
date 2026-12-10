@@ -149,6 +149,13 @@ func imageFixedBytesV1(authorityBytes uint64) (uint64, error) {
 // re-validates the owned copy, runs preflight, and proceeds to section execution.
 func (e *treePublicEntryV1) runFirstInstallV1(publication *TreeImagePublicationV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
 	s := e.store
+	catalog, err := imageCatalogMatchesV1(e.old, s.dbis)
+	if !catalog || err != nil {
+		if err == nil {
+			err = treeIntegrity(operationUpdate, nil)
+		}
+		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, err, true)
+	}
 	fixedBytes, err := imageFixedBytesV1(uint64(len(publication.Authority)))
 	if err != nil {
 		publication.Authority = nil
@@ -167,13 +174,6 @@ func (e *treePublicEntryV1) runFirstInstallV1(publication *TreeImagePublicationV
 	w, unwind, err := e.runFirstInstallPreflightV1(publication, authorityBytes, origin)
 	if err != nil || unwind.kind != 0 {
 		return CommitTruthOld, UpdateStagePrewrite, -1, unwind, err
-	}
-	catalog, err := imageCatalogMatchesV1(e.old, s.dbis)
-	if !catalog || err != nil {
-		if err == nil {
-			err = treeIntegrity(operationUpdate, nil)
-		}
-		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, err, true)
 	}
 	return e.commitImageStateV1(&treeImageStateV1{store: s, origin: origin, publication: publication, authorityBytes: authorityBytes, limit: w})
 }

@@ -422,6 +422,14 @@ func (e *treePublicEntryV1) admitRetryRowsV1(budget *treePairReadBudgetV1, roles
 		if err != nil || root.DatabaseID != e.store.databaseID || !treeRoleShapeOKV1(&root, &counters) || !treeCounterEnvelopeV1(size, count, 1<<59) {
 			return true, treeIntegrity(operationUpdate, err)
 		}
+		if root.Endpoint.Kind == TreeEndpointAppliedV1 {
+			// DecodeRootBindingV1 has checked h <= 0xffffffff, so h+1 and both
+			// end-of-block products fit uint64 (treeDeltaV1.counterRecordOKV1).
+			blocks := root.Endpoint.Height + 1
+			if size > blocks*86_545_430 || count > blocks*1_545_454 {
+				return true, treeIntegrity(operationUpdate, nil)
+			}
+		}
 		members[i].binding = root
 		if i == 0 {
 			chain, genesis = root.ChainID, root.GenesisHash
@@ -453,10 +461,14 @@ func (e *treePublicEntryV1) admitRetryRowsV1(budget *treePairReadBudgetV1, roles
 		if err != nil {
 			return infra, err
 		}
-		// The funded two-span window covers the native bytes and the resolved
-		// helper's temporary payload copy. Only its key survives this preflight.
-		if _, err := treeResolvedEvidence(raw, *ref); err != nil {
-			return true, treeIntegrity(operationUpdate, err)
+		// Inspect the outer frame in place. P2/P4/P5 still need the sealed
+		// two-span window for equality against this immutable OLD snapshot.
+		evidence, err := inspectTreeEvidenceV1(raw)
+		if err != nil || sha3.Sum256(raw) != ref.EvidenceID {
+			return true, treeIntegrity(operationUpdate, errSchema)
+		}
+		if !treeEvidenceOrigin(evidence, *ref) {
+			return true, treeIntegrity(operationUpdate, nil)
 		}
 	}
 	return false, nil

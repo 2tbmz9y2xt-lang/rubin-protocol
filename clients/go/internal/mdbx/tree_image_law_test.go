@@ -64,7 +64,7 @@ func tiPreGenesisBinding(t *testing.T, dbID, chainID, genesisHash [32]byte) []by
 
 func tiTestBindingEncode(t *testing.T, dbID [32]byte, ep TreeEndpointV1, as TreeAssuranceV1) []byte {
 	t.Helper()
-	enc, err := (RootBindingV1{DatabaseID: dbID, CommitmentVersion: 1, Endpoint: ep, RootDigest: sha3.Sum256([]byte("RUBIN_UTXO_TREE_V1\x00")), Assurance: as}).Encode()
+	enc, err := (RootBindingV1{DatabaseID: dbID, ChainID: [32]byte{1}, GenesisHash: [32]byte{2}, CommitmentVersion: 1, Endpoint: ep, RootDigest: sha3.Sum256([]byte("RUBIN_UTXO_TREE_V1\x00")), Assurance: as}).Encode()
 	if err != nil {
 		t.Fatalf("encode binding: %v", err)
 	}
