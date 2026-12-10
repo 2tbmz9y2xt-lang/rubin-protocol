@@ -8,7 +8,6 @@ import (
 	"io"
 	"net"
 	"os"
-	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -2596,41 +2595,22 @@ func TestTxRequestWireCaps(t *testing.T) {
 				pr.requireOutcomes(t, command)
 			}
 		}
-		for _, command := range []string{"invtx", "gettx", "txreply", "tx", "getdachunk"} {
-			for _, enabled := range []bool{false, true} {
-				pr := newTrwProbe(t, enabled, true)
-				header := transportBuildHeader("devnet", command, caps[command]+1, nil, false)
-				var before, after runtime.MemStats
-				runtime.ReadMemStats(&before)
-				for range 20 {
-					pr.conn.reset()
-					pr.conn.steps = []transportReadStep{{data: header}}
-					_, _, err := pr.p.readPostHandshakeFrame(context.Background(), nil)
-					require(t, errors.As(err, new(commandPayloadCapError)), "%s: err=%v", command, err)
-				}
-				runtime.ReadMemStats(&after)
-				perOp := (after.TotalAlloc - before.TotalAlloc) / 20
-				require(t, perOp <= 16384, "%s enabled=%v rejection alloc=%d B/op", command, enabled, perOp)
-			}
-		}
-		rejectAlloc := func(command string, size uint32) uint64 {
-			pr := newTrwProbe(t, true, true)
+		rejectAllocs := func(enabled bool, command string, size uint32) float64 {
+			pr := newTrwProbe(t, enabled, true)
 			header := transportBuildHeader("devnet", command, size, nil, false)
-			var before, after runtime.MemStats
-			runtime.ReadMemStats(&before)
-			for range 200 {
+			return testing.AllocsPerRun(50, func() {
 				pr.conn.reset()
 				pr.conn.steps = []transportReadStep{{data: header}}
 				_, _, err := pr.p.readPostHandshakeFrame(context.Background(), nil)
 				require(t, errors.As(err, new(commandPayloadCapError)), "%s: err=%v", command, err)
-			}
-			runtime.ReadMemStats(&after)
-			return (after.TotalAlloc - before.TotalAlloc) / 200
+			})
 		}
-		baseline := rejectAlloc("verack", 1)
-		for command, size := range map[string]uint32{"gettx": trwGetTxCap + 1, "getdachunk": trwGetDAChunkCap + 1} {
-			got := rejectAlloc(command, size)
-			require(t, got < baseline+64, "%s rejection alloc=%d B/op, verack baseline=%d", command, got, baseline)
+		for _, enabled := range []bool{false, true} {
+			baseline := rejectAllocs(enabled, "verack", 1)
+			for command, limit := range caps {
+				got := rejectAllocs(enabled, command, limit+1)
+				require(t, got == baseline, "%s enabled=%v rejection allocs=%v, verack baseline=%v", command, enabled, got, baseline)
+			}
 		}
 		pr := newTrwProbe(t, true, true)
 		pr.p.service.cfg.PeerRuntimeConfig.MaxMessageSize = 1000
