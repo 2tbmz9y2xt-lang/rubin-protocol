@@ -128,8 +128,9 @@ func TestDigestFixturesReturnsReadError(t *testing.T) {
 		t.Fatalf("fixture not listed: %v, %v", names, err)
 	}
 	digest, err := digestFixtures(dir)
-	var pathErr *os.PathError
-	if digest != "" || !errors.As(err, &pathErr) || pathErr.Path != name || pathErr.Op != "open" {
+	_, readErr := os.ReadFile(name)
+	var pathErr, want *os.PathError
+	if !errors.As(readErr, &want) || want.Op != "open" || digest != "" || !errors.As(err, &pathErr) || pathErr.Path != name || pathErr.Op != want.Op || !errors.Is(pathErr.Err, want.Err) {
 		t.Fatalf("digest = %q, err = %v; want the listed fixture's open error", digest, err)
 	}
 }
@@ -142,18 +143,15 @@ func TestDigestFixturesModeZero(t *testing.T) {
 	}
 	_, readErr := os.ReadFile(path)
 	digest, err := digestFixtures(dir)
-	switch {
-	case errors.Is(readErr, os.ErrPermission):
+	if errors.Is(readErr, os.ErrPermission) {
 		if digest != "" || !errors.Is(err, os.ErrPermission) {
 			t.Fatalf("digest = %q, err = %v; want permission error", digest, err)
 		}
-	case readErr == nil:
-		want := sha3.Sum256([]byte("CV-A.json\x00{}\x00"))
-		if err != nil || digest != hex.EncodeToString(want[:]) {
-			t.Fatalf("digest = %q, err = %v; want %x", digest, err, want)
-		}
-	default:
-		t.Fatalf("unexpected fixture read error: %v", readErr)
+		return
+	}
+	want := sha3.Sum256([]byte("CV-A.json\x00{}\x00"))
+	if readErr != nil || err != nil || digest != hex.EncodeToString(want[:]) {
+		t.Fatalf("read error = %v, digest = %q, err = %v; want %x", readErr, digest, err, want)
 	}
 }
 
