@@ -196,12 +196,23 @@ func decodeGetTxPayload(payload []byte) (getTxRequest, error) {
 	if req.requestID == 0 || req.maxRaw == 0 || req.maxRaw > txRequestMaxRawBytes {
 		return getTxRequest{}, errTxRelayShape
 	}
-	switch {
-	case req.selector == getTxSelectorTx && len(payload) == getTxTxPayloadBytes:
+	switch req.selector {
+	case getTxSelectorTx:
+		if len(payload) != getTxTxPayloadBytes {
+			return getTxRequest{}, errTxRelayShape
+		}
 		copy(req.txid[:], payload[13:45])
 		copy(req.wtxid[:], payload[45:77])
 		return req, nil
-	case req.selector != getTxSelectorDAChunk || len(payload) < getTxDAChunkPayloadBytes:
+	case getTxSelectorDAChunk:
+		return decodeGetTxDAChunk(req, payload)
+	}
+	return getTxRequest{}, errTxRelayShape
+}
+
+// decodeGetTxDAChunk completes a selector-2 gettx whose common fields req already holds.
+func decodeGetTxDAChunk(req getTxRequest, payload []byte) (getTxRequest, error) {
+	if len(payload) < getTxDAChunkPayloadBytes {
 		return getTxRequest{}, errTxRelayShape
 	}
 	copy(req.daID[:], payload[13:45])
@@ -292,44 +303,28 @@ func decodeTxReplyTooLargeTail(tail []byte) (uint32, [32]byte, error) {
 func drainTxRelayPayload(r io.Reader, size uint32, wantChecksum [4]byte, inspectReply bool) (txRelayDisposition, error) {
 	hasher := sha3.New256()
 	scratch := make([]byte, min(size, txRequestDrainScratchBytes))
-	var received uint32
+	total, received := int(size), 0
 	read := func(n int) ([]byte, error) {
 		for got := 0; got < n; {
 			k, err := r.Read(scratch[got:n])
 			got += k
-			if err != nil && received+uint32(got) < size {
-				return nil, payloadReadError(size, int(received), got, err)
+			if err != nil && received+got < total {
+				return nil, payloadReadError(size, received, got, err)
 			}
 		}
 		_, _ = hasher.Write(scratch[:n])
-		received += uint32(n)
+		received += n
 		return scratch[:n], nil
 	}
 	disposition := txRelayConsumed
 	if inspectReply {
-		disposition = txRelayMalformed
-		if size >= txReplyPrefixBytes {
-			prefixBytes, err := read(txReplyPrefixBytes)
-			if err != nil {
-				return txRelayNone, err
-			}
-			prefix, ok := qualifyTxReplyPrefix(prefixBytes, size)
-			if ok {
-				disposition = txRelayConsumed
-			}
-			if ok && prefix.status == txReplyStatusTooLarge {
-				tail, err := read(txReplyTooLargeTailBytes)
-				if err != nil {
-					return txRelayNone, err
-				}
-				if _, _, err := decodeTxReplyTooLargeTail(tail); err != nil {
-					disposition = txRelayMalformed
-				}
-			}
+		var err error
+		if disposition, err = inspectTxReplyPrefix(read, size); err != nil {
+			return txRelayNone, err
 		}
 	}
-	for received < size {
-		if _, err := read(min(inboundBlockDiscardWindow(int(received), int(size)), len(scratch))); err != nil {
+	for received < total {
+		if _, err := read(min(inboundBlockDiscardWindow(received, total), len(scratch))); err != nil {
 			return txRelayNone, err
 		}
 	}
@@ -339,4 +334,33 @@ func drainTxRelayPayload(r io.Reader, size uint32, wantChecksum [4]byte, inspect
 		return txRelayNone, errors.New("invalid envelope checksum")
 	}
 	return disposition, nil
+}
+
+// inspectTxReplyPrefix reads through read the 9-byte txreply prefix and, for a qualifying TOO_LARGE
+// prefix, its 36-byte control tail. A declared size below 9, an unqualified prefix or an
+// out-of-range required_raw yields txRelayMalformed; a read error is returned as is
+// (RUBIN_L1_P2P_AUX.md Sections 4.9 and 4.10).
+func inspectTxReplyPrefix(read func(int) ([]byte, error), size uint32) (txRelayDisposition, error) {
+	if size < txReplyPrefixBytes {
+		return txRelayMalformed, nil
+	}
+	prefixBytes, err := read(txReplyPrefixBytes)
+	if err != nil {
+		return txRelayNone, err
+	}
+	prefix, ok := qualifyTxReplyPrefix(prefixBytes, size)
+	if !ok {
+		return txRelayMalformed, nil
+	}
+	if prefix.status != txReplyStatusTooLarge {
+		return txRelayConsumed, nil
+	}
+	tail, err := read(txReplyTooLargeTailBytes)
+	if err != nil {
+		return txRelayNone, err
+	}
+	if _, _, err := decodeTxReplyTooLargeTail(tail); err != nil {
+		return txRelayMalformed, nil
+	}
+	return txRelayConsumed, nil
 }

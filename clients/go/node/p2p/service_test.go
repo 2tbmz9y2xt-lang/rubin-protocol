@@ -1937,8 +1937,16 @@ func TestTxRequestWireQualification(t *testing.T) {
 		complete      bool
 		qualified     bool
 	}{
-		{3, 3, true, true}, {3, 4, true, true}, {3, 2, true, false}, {3, 5, true, false}, {1, 1, true, false},
-		{1, 2, true, false}, {4, 3, true, false}, {4, 4, true, false}, {3, 3, false, false}, {3, 4, false, false},
+		{3, 3, true, true},
+		{3, 4, true, true},
+		{3, 2, true, false},
+		{3, 5, true, false},
+		{1, 1, true, false},
+		{1, 2, true, false},
+		{4, 3, true, false},
+		{4, 4, true, false},
+		{3, 3, false, false},
+		{3, 4, false, false},
 	} {
 		for _, flags := range [][2]bool{{false, false}, {false, true}, {true, false}, {true, true}} {
 			got := session(tc.local, flags[0], tc.complete, tc.remote, flags[1])

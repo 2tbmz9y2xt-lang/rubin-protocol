@@ -290,21 +290,25 @@ func (p *peer) readPostHandshakeFrame(ctx context.Context, lateBlockTxn *compact
 	if err := timing.validatePayload(header.Size); err != nil {
 		return frame, lateBlockTxn, err
 	}
+	return p.readValidatedPostHandshakePayload(header, reader)
+}
+
+// readValidatedPostHandshakePayload reads the payload of a frame whose header passed the cap and
+// timing checks through the block, transaction-relay drain or ordinary reader.
+func (p *peer) readValidatedPostHandshakePayload(header frameHeader, reader *compactFallbackReader) (message, *compactOutstandingRequest, error) {
 	switch header.Command {
 	case messageBlock, messageCmpctBlock:
 		return p.readBudgetedBlockFrame(header, reader)
 	}
-	switch mode := p.txRelay.readMode(header.Command); mode {
-	case txRelayReadDrain, txRelayReadReply:
+	mode := p.txRelay.readMode(header.Command)
+	if mode == txRelayReadDrain || mode == txRelayReadReply {
 		return p.readTxRelayDrainFrame(header, reader, mode == txRelayReadReply)
-	case txRelayReadDecode:
-		frame, lateBlockTxn, err := p.readPostHandshakePayload(header, reader)
-		if err == nil {
-			frame.txRelay = txRelayDecode
-		}
-		return frame, lateBlockTxn, err
 	}
-	return p.readPostHandshakePayload(header, reader)
+	frame, lateBlockTxn, err := p.readPostHandshakePayload(header, reader)
+	if err == nil && mode == txRelayReadDecode {
+		frame.txRelay = txRelayDecode
+	}
+	return frame, lateBlockTxn, err
 }
 
 // readTxRelayDrainFrame drains a Profile 3 transaction-relay frame through bounded scratch under
