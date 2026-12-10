@@ -359,8 +359,8 @@ func inspectTxReplyPrefix(read func(int) ([]byte, error), size uint32) (txRelayD
 	if err != nil {
 		return txRelayNone, err
 	}
-	if _, _, err := decodeTxReplyTooLargeTail(tail); err != nil {
-		return txRelayMalformed, nil
+	if _, _, err := decodeTxReplyTooLargeTail(tail); err == nil {
+		return txRelayConsumed, nil
 	}
-	return txRelayConsumed, nil
+	return txRelayMalformed, nil
 }
