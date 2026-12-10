@@ -1447,7 +1447,11 @@ func TestTreeImageEntryRetryOriginalV1(t *testing.T) {
 				case "empty-bad-digest":
 					counts[i] = 0
 				}
-				f := entryPairCountsV1(t, counts, [36]byte{}, [36]byte{35: 1})
+				heights := [2]int64{15840, 5}
+				if strings.HasPrefix(site, "relative-") {
+					heights[0] = 15846 // gcd(10080,H+1)=1: isolate relative work.
+				}
+				f := entrySeedPairV1(t, counts, heights, [36]byte{}, [36]byte{35: 1})
 				tr := f.active[i]
 				key := tiMetaKey9(0x11, tr.g)
 				var value []byte
@@ -2168,7 +2172,7 @@ func TestTreeImageEntryHistoricalIDsV1(t *testing.T) {
 				cur, lag uint64
 				possible bool
 			}{
-				{3, 4, true}, {11, 12, true}, {12, 13, !local}, {13, 14, !local}, {41, 42, !local},
+				{1, 2, false}, {2, 3, false}, {3, 4, true}, {11, 12, true}, {12, 13, !local}, {13, 14, !local}, {41, 42, !local},
 				{3, 12, false}, {12, 4, false}, {42, 41, false}, {last - 2, last - 1, !local}, {last - 1, last, false}, {last, 1, false},
 			} {
 				t.Run(fmt.Sprintf("role%d/%d-%d/local=%t", role, tc.cur, tc.lag, local), func(t *testing.T) {
@@ -2269,20 +2273,20 @@ func TestTreeImageEntryUniversalCounterV1(t *testing.T) {
 
 func TestTreeImageEntryLocalOriginBeforeReadV1(t *testing.T) {
 	for role := range 2 {
-		for _, future := range []bool{false, true} {
-			t.Run(fmt.Sprintf("role%d/future=%t", role, future), func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			lagID uint64
+			bad   bool
+		}{{"reserved", 2, true}, {"first-target", 4, false}, {"future=false", 12, false}, {"future=true", 13, true}} {
+			t.Run(fmt.Sprintf("role%d/%s", role, tc.name), func(t *testing.T) {
 				f := newEntryPairV1(t)
-				id := uint64(12)
-				if future {
-					id = 13
-				}
-				entryEvidenceV1(t, f, 1<<role, "", TreeEvidenceV1{OriginalDatabaseID: f.id, OriginalCurrentID: id - 1, OriginalLagID: id, Payload: []byte{1}})
+				entryEvidenceV1(t, f, 1<<role, "", TreeEvidenceV1{OriginalDatabaseID: f.id, OriginalCurrentID: tc.lagID - 1, OriginalLagID: tc.lagID, Payload: []byte{1}})
 				// The next actual row is the LAG counter after CURRENT, or a target binding after LAG.
 				key := tircCounterKey(f.active[1].g)
 				if role == 1 {
 					key = tiMetaKey9(0x11, 13)
 				}
-				entryExpectFixedFaultV1(t, f, key, future)
+				entryExpectFixedFaultV1(t, f, key, tc.bad)
 			})
 		}
 	}
@@ -2301,7 +2305,7 @@ func TestTreeImageEntrySuffixGrowthV1(t *testing.T) {
 			bad  bool
 		}{
 			{"below", limit - 1, 0, false}, {"edge", limit, 0, false}, {"over", limit + 1, 0, true}, {"equal", lagS, 0, false}, {"decrease", lagS - 1, 0, false},
-			{"cur-import", limit + 1, 1, false}, {"lag-import", limit + 1, 2, false}, {"both-import", limit + 1, 3, false},
+			{"cur-import", limit + 1, 1, false}, {"lag-import", limit + 1, 2, false}, {"both-import", limit + 1, 3, true}, {"shared-edge", limit, 3, false}, {"shared-equal", lagS, 3, false}, {"shared-decrease", lagS - 1, 3, false},
 		} {
 			t.Run(fmt.Sprintf("p%d/%s", p, tc.name), func(t *testing.T) {
 				f := entrySeedPairV1(t, [2]int{2, 2}, [2]int64{15840, p})
@@ -2318,37 +2322,52 @@ func TestTreeImageEntrySuffixGrowthV1(t *testing.T) {
 }
 
 func TestTreeImageEntryFirstWorkWindowV1(t *testing.T) {
+	wide := func(hi, lo uint64) [40]byte {
+		w := thcWork(lo)
+		binary.BigEndian.PutUint64(w[:8], hi)
+		return w
+	}
+	// A=2^256. A-1 is three copies of floor(A/3); A+2 is divisible by
+	// three but asks for the adjacent, unrealizable work quotient.
+	var aMinusOne [40]byte
+	for i := 8; i < len(aMinusOne); i++ {
+		aMinusOne[i] = 0xff
+	}
+	threeHalves := wide(1, 0)
+	threeHalves[8] = 0x80 // 3*(A/2): truncating the top limb loses divisibility.
 	for role := range 2 {
 		for _, tc := range []struct {
 			name   string
 			height int64
-			hi, lo uint64
+			work   [40]byte
 			bad    bool
 		}{
-			{"even", 1, 0, 2, false}, {"odd", 1, 0, 3, true},
-			// 2^256 mod 3 = 1: discarding the high limb reverses BOTH decisions.
-			{"wide-exact", 2, 1, 2, false}, {"wide-residue", 2, 1, 3, true},
-			{"import-exact", 2, 1, 2, false}, {"import-residue", 2, 1, 3, true},
-			{"last-exact", 10079, 0, 10080, false}, {"last-residue", 10079, 0, 10081, true}, {"retarget", 10080, 0, 10082, false}, {"after", 10081, 0, 10083, false},
+			{"even", 1, thcWork(2), false}, {"odd", 1, thcWork(3), true},
+			{"wide-exact", 2, aMinusOne, false}, {"wide-hole", 2, wide(1, 2), true}, {"wide-residue", 2, wide(1, 3), true},
+			{"import-exact", 2, aMinusOne, false}, {"import-hole", 2, wide(1, 2), true}, {"import-residue", 2, wide(1, 3), true},
+			{"multi-limb", 2, threeHalves, false}, {"target-one", 2, wide(3, 0), false}, {"adjacent-to-max", 0, aMinusOne, true},
+			{"last-exact", 10079, thcWork(10080), false}, {"last-residue", 10079, thcWork(10081), true},
+			{"retarget", 10080, thcWork(10082), false}, {"after", 10081, thcWork(10083), true}, {"after-even", 10081, thcWork(10082), false},
+			{"partial-gcd", 10101, thcWork(10124), false}, {"partial-odd", 10101, thcWork(10125), true},
+			{"second-end", 20159, thcWork(20160), false}, {"second-end-over", 20159, thcWork(20161), true},
 		} {
 			t.Run(fmt.Sprintf("role%d/%s", role, tc.name), func(t *testing.T) {
-				heights := [2]int64{tc.height, -1}
+				heights := [2]int64{tc.height, int64(ordinaryEnvelopeLag(uint64(tc.height))) - 1}
 				if role == 1 {
 					heights = [2]int64{15120 + 720*((tc.height+719)/720), tc.height}
 				}
 				f := entrySeedPairV1(t, [2]int{1, 1}, heights)
-				setWork := func(i int, hi, lo uint64) {
+				setWork := func(i int, work [40]byte) {
 					tr := f.active[i]
 					b := tr.binding
-					b.Endpoint.CumulativeChainwork = thcWork(lo)
-					binary.BigEndian.PutUint64(b.Endpoint.CumulativeChainwork[:8], hi)
+					b.Endpoint.CumulativeChainwork = work
 					tr.binding = b
 					treeNativeSeed(t, f.s, 0, tiMetaKey9(0x11, tr.g), thcEncodeBinding(t, b))
 				}
-				setWork(role, tc.hi, tc.lo)
+				setWork(role, tc.work)
 				key := tircCounterKey(f.active[1].g)
 				if role == 1 {
-					setWork(0, 2, 0)
+					setWork(0, wide(10080, 0)) // Multiple of every window divisor; well within the relative envelope.
 					key = tiMetaKey9(0x11, 13)
 				}
 				if strings.HasPrefix(tc.name, "import-") {

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -891,6 +892,42 @@ func TestTreeImageEntryWorkStepV1(t *testing.T) {
 		} {
 			if retryWorkStepOKV1(tc.next, tc.prev, n) != tc.ok {
 				t.Fatalf("n=%d next=%x prev=%x want %t", n, tc.next, tc.prev, tc.ok)
+			}
+		}
+	}
+}
+
+// Independent arithmetic oracle, not a physical tree or a header path. Around
+// each target's quotient, the integer target interval is (A/(q+1), A/q].
+func TestTreeImageEntryQuotientIntervalV1(t *testing.T) {
+	one := big.NewInt(1)
+	a := new(big.Int).Lsh(one, 256)
+	maxTarget := new(big.Int).Sub(a, one)
+	for _, width := range []uint{0, 1, 63, 64, 65, 127, 128, 129, 191, 192, 193, 254, 255} {
+		for _, delta := range []int64{-1, 0, 1} {
+			target := new(big.Int).Lsh(one, width)
+			target.Add(target, big.NewInt(delta))
+			if target.Sign() == 0 {
+				continue
+			}
+			at := new(big.Int).Quo(a, target)
+			for i := int64(-1); i <= 1; i++ {
+				q := new(big.Int).Add(at, big.NewInt(i))
+				if q.Sign() == 0 {
+					continue
+				}
+				upper := new(big.Int).Quo(a, q)
+				if upper.Cmp(maxTarget) > 0 {
+					upper.Set(maxTarget)
+				}
+				lower := new(big.Int).Add(q, one)
+				lower.Quo(a, lower)
+				want := upper.Cmp(lower) > 0
+				ep := TreeEndpointV1{Height: 10079}
+				new(big.Int).Mul(q, big.NewInt(10080)).FillBytes(ep.CumulativeChainwork[:])
+				if retryEndpointWorkOKV1(ep) != want {
+					t.Fatalf("target %x q %x want %t", target, q, want)
+				}
 			}
 		}
 	}

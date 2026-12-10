@@ -507,7 +507,8 @@ func retryImportPossibleV1(ref *TreeImportReferenceV1, root *RootBindingV1, next
 	}
 	// MEMPOOL §6.4.1.3: each allocation checked-increments the sequence.
 	// Even a foreign pair must leave room for the increment after LAG.
-	if ref.OriginalLagID == ^uint64(0) || ref.OriginalLagID-1 != ref.OriginalCurrentID {
+	// Initial active roles 1/2 were never COMPLETE targets.
+	if ref.OriginalCurrentID < 3 || ref.OriginalLagID == ^uint64(0) || ref.OriginalLagID-1 != ref.OriginalCurrentID {
 		return false
 	}
 	// Only the opened database owns this allocation sequence.
@@ -544,26 +545,78 @@ func retryEndpointWorkOKV1(ep TreeEndpointV1) bool {
 	if !retryWorkStepOKV1(ep.CumulativeChainwork, [40]byte{}, blocks) {
 		return false
 	}
-	// CANONICAL §§15,23: genesis through height WINDOW_SIZE-1 share a
-	// target and hence an identical work summand. Not true after retarget.
-	const firstRetarget = 10_080
-	if ep.Height >= firstRetarget {
-		return true
+	// Every complete window contributes WINDOW_SIZE identical summands. In
+	// the first window only, the quotient itself is one block's work.
+	const window = 10_080
+	divisor := blocks
+	if blocks > window {
+		divisor = retryGCDV1(window, blocks%window)
 	}
-	// Each intermediate fits: rem < blocks <= 10080. Consume all 40 big-endian bytes.
-	var rem uint64
-	for _, b := range ep.CumulativeChainwork {
-		rem = (rem*256 + uint64(b)) % blocks
-	}
-	return rem == 0
+	q, rem := retryWorkQuotientV1(ep.CumulativeChainwork, divisor)
+	return rem == 0 && (blocks > window || retryAttainableWorkV1(q))
 }
 
-// Called after retryLagOKV1: for two APPLIED roles the heights satisfy p < H.
+func retryGCDV1(a, b uint64) uint64 {
+	for b != 0 {
+		a, b = b, a%b
+	}
+	return a
+}
+
+// Fixed little-endian limbs, including the bit at position 256. No varying
+// workspace, heap-backed bignums, or retained borrowed bytes.
+type retryWorkWordsV1 [5]uint64
+
+func retryWorkQuotientV1(work [40]byte, divisor uint64) (q retryWorkWordsV1, rem uint64) {
+	for i := range q {
+		q[4-i], rem = bits.Div64(rem, binary.BigEndian.Uint64(work[8*i:]), divisor)
+	}
+	return
+}
+
+func (x *retryWorkWordsV1) shiftIn(bit uint64) {
+	for i, word := range x {
+		x[i], bit = word<<1|bit, word>>63
+	}
+}
+
+func (x retryWorkWordsV1) minus(y retryWorkWordsV1) (diff retryWorkWordsV1, borrow uint64) {
+	for i := range x {
+		diff[i], borrow = bits.Sub64(x[i], y[i], borrow)
+	}
+	return
+}
+
+// A=2^256, 1 <= q <= A by the endpoint bounds. For q>=2 the largest
+// candidate target is t=floor(A/q); floor(A/t)==q iff A-q*t < t.
+// For q < 2^128 the remainder is already < q <= t (q=1 uses T=A-1).
+func retryAttainableWorkV1(q retryWorkWordsV1) bool {
+	if q[2]|q[3]|q[4] == 0 {
+		return true
+	}
+	// Binary long division of the single set bit followed by 256 zeroes.
+	// Before shifting, rem < q; even twice that fits the five limbs.
+	rem := retryWorkWordsV1{1}
+	var target retryWorkWordsV1
+	for range 256 {
+		rem.shiftIn(0)
+		diff, borrow := rem.minus(q)
+		if borrow == 0 {
+			rem = diff
+		}
+		target.shiftIn(1 - borrow)
+	}
+	_, borrow := rem.minus(target)
+	return borrow != 0
+}
+
+// Called after the pair provenance and lag checks: two conditional roles
+// here share their original base; the APPLIED suffix above LAG was validated.
 func retrySuffixGrowthOKV1(cur, lag *retryMemberV1) bool {
 	if cur.binding.Endpoint.Kind != TreeEndpointAppliedV1 || lag.binding.Endpoint.Kind != TreeEndpointAppliedV1 {
 		return true
 	}
-	if cur.binding.Assurance.Kind != TreeAssuranceFullHistoryV1 || lag.binding.Assurance.Kind != TreeAssuranceFullHistoryV1 {
+	if cur.binding.Assurance.Kind != lag.binding.Assurance.Kind {
 		return true
 	}
 	end, start := cur.counters.LogicalStateBytes, lag.counters.LogicalStateBytes
