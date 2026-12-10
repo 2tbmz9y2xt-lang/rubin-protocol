@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -11,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus"
+	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx"
 )
 
 type operatorPathFixture struct {
@@ -353,5 +355,71 @@ func TestValidateConfigRejectsInvalidMineAddress(t *testing.T) {
 	cfg.MineAddress = "abcd"
 	if err := ValidateConfig(cfg); err == nil {
 		t.Fatalf("expected error")
+	}
+}
+
+func TestStorageReservationLimitConfig(t *testing.T) {
+	cfg := DefaultConfig()
+	if cfg.StorageReservationLimit != 805306368 {
+		t.Fatalf("default storage reservation limit = %d, want 805306368", cfg.StorageReservationLimit)
+	}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil || string(fields["storage_reservation_limit"]) != "805306368" {
+		t.Fatalf("default storage_reservation_limit = %s, err=%v", fields["storage_reservation_limit"], err)
+	}
+	for _, limit := range []uint64{0, 805306367, 805306368, 4294967296, math.MaxUint64} {
+		cfg.StorageReservationLimit = limit
+		if err := ValidateConfig(cfg); err != nil {
+			t.Errorf("ValidateConfig with limit %d: %v", limit, err)
+		}
+	}
+	for _, initial := range []uint64{0, 17} {
+		cfg := Config{StorageReservationLimit: initial}
+		if err := json.Unmarshal([]byte(`{}`), &cfg); err != nil || cfg.StorageReservationLimit != initial {
+			t.Errorf("omitted limit: got %d, want %d, err=%v", cfg.StorageReservationLimit, initial, err)
+		}
+	}
+}
+
+func TestNewMinerRetainsReservationOwner(t *testing.T) {
+	syncEngine, state, store := newDiagnosticEngine(t)
+	for _, tc := range []struct {
+		name   string
+		limit  uint64
+		refuse bool
+	}{{"nil", 0, false}, {"supplied", 805306368, false}, {"below_min", 805306367, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			var supplied *mdbx.OperationReservationOwner
+			if tc.name != "nil" {
+				var err error
+				supplied, err = mdbx.NewOperationReservationOwner(tc.limit)
+				if err != nil || supplied == nil {
+					t.Fatalf("create owner: owner=%p err=%v", supplied, err)
+				}
+			}
+			cfg := DefaultMinerConfig()
+			cfg.ReservationOwner = supplied
+			miner, err := NewMiner(state, store, syncEngine, cfg)
+			if err != nil {
+				t.Fatalf("NewMiner rejected supplied owner before charge: %v", err)
+			}
+			if miner.cfg.ReservationOwner != supplied {
+				t.Fatalf("stored owner = %p, want %p", miner.cfg.ReservationOwner, supplied)
+			}
+			if tc.refuse {
+				opened, entered := false, false
+				err := miner.cfg.ReservationOwner.WithOperation(mdbx.LaneOperation, func(account *mdbx.OperationAccount) error {
+					opened = true
+					return account.WithReservation(0, func() error { entered = true; return nil })
+				})
+				if !opened || entered || !mdbx.IsOperationReservationCapacity(err) {
+					t.Fatalf("first charge: opened=%v entered=%v err=%v, want capacity refusal", opened, entered, err)
+				}
+			}
+		})
 	}
 }

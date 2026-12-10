@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus"
+	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx"
 )
 
 type Config struct {
@@ -28,6 +29,8 @@ type Config struct {
 	MineAddress        string              `json:"mine_address"`
 	RotationDescriptor *RotationConfigJSON `json:"rotation_descriptor,omitempty"`
 	SuiteRegistry      []SuiteParamsJSON   `json:"suite_registry,omitempty"`
+
+	StorageReservationLimit uint64 `json:"storage_reservation_limit"`
 }
 
 // RotationConfigJSON is the JSON-serializable rotation descriptor for node config.
@@ -381,6 +384,8 @@ func DefaultConfig() Config {
 		MempoolMaxTxs:   mempoolDefaults.MaxTransactions,
 		MempoolMaxBytes: mempoolDefaults.MaxBytes,
 		DAMempoolSize:   daStagedSharedMaxBytes,
+
+		StorageReservationLimit: mdbx.MinReservationLimit,
 	}
 }
 
