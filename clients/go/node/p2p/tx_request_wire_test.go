@@ -78,6 +78,7 @@ func trwBadInvPayloads() map[string][]byte {
 		"last raw_len R+1":    trwInv(4096, trwR+1),
 		"4097 records":        trwInv(4097, 0),
 		"single raw_len zero": trwInvRecord(1, 0),
+		"interior raw_len 0":  trwCat(trwInv(1, 0), trwInvRecord(9, 0), trwInvRecord(10, 1)),
 	}
 }
 

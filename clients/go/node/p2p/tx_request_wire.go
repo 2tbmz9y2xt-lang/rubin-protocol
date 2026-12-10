@@ -334,7 +334,7 @@ func drainTxRelayPayload(r io.Reader, size uint32, wantChecksum [4]byte, inspect
 		}
 	}
 	for received < size {
-		if _, err := read(inboundBlockDiscardWindow(int(received), int(size))); err != nil {
+		if _, err := read(min(inboundBlockDiscardWindow(int(received), int(size)), len(scratch))); err != nil {
 			return txRelayNone, err
 		}
 	}
