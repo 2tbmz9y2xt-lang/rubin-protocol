@@ -48,7 +48,8 @@ type postHandshakeFrameTiming struct {
 	payloadSize      uint32
 	bytesRead        int
 	validated        bool
-	deadlineErr      error
+	// deadlineErr is the terminal transport error latched for the frame.
+	deadlineErr error
 	// wake is the compact wait deadline armed for the next read when it is earlier than the
 	// transport deadline, else zero.
 	wake time.Time
@@ -69,11 +70,18 @@ func (t *postHandshakeFrameTiming) recordRead(n int) {
 		return
 	}
 	now := time.Now()
+	late := !t.frameStart.IsZero() && frameDeadlineExpired(now, t.transportDeadline())
 	if t.frameStart.IsZero() {
 		t.frameStart = now
 	}
 	t.lastProgress = now
 	t.bytesRead += n
+	if late && t.deadlineErr == nil {
+		t.deadlineErr = t.expiredError()
+	}
+	if t.deadlineErr != nil {
+		return
+	}
 	if err := t.armReadDeadline(true); err != nil {
 		t.deadlineErr = err
 	}
@@ -144,11 +152,7 @@ func (t *postHandshakeFrameTiming) finishSpecializedPayload(err error) error {
 func (t *postHandshakeFrameTiming) armReadDeadline(includeCompact bool) error {
 	deadline := t.transportDeadline()
 	if frameDeadlineExpired(time.Now(), deadline) {
-		part, want := "header", wireHeaderSize
-		if t.validated {
-			part, want = "payload", wireHeaderSize+int(t.payloadSize)
-		}
-		return t.timeoutError(part, want)
+		return t.expiredError()
 	}
 	t.wake = time.Time{}
 	if includeCompact {
@@ -176,6 +180,13 @@ func (t *postHandshakeFrameTiming) transportDeadline() time.Time {
 		return earlierDeadline(t.frameStart.Add(frameMinimumBudget), stallDeadline)
 	}
 	return earlierDeadline(t.absoluteDeadline, stallDeadline)
+}
+
+func (t *postHandshakeFrameTiming) expiredError() error {
+	if t.validated {
+		return t.timeoutError("payload", wireHeaderSize+int(t.payloadSize))
+	}
+	return t.timeoutError("header", wireHeaderSize)
 }
 
 func (t *postHandshakeFrameTiming) timeoutError(part string, want int) error {
@@ -457,12 +468,15 @@ func (r *compactFallbackReader) Read(p []byte) (int, error) {
 }
 
 // afterPositiveRead records n read bytes once and returns err, except that a compact wake ends in
-// nil after its due fallback or in the fallback's own error.
+// the frame's latched terminal error, in nil after its due fallback, or in the fallback's own error.
 func (r *compactFallbackReader) afterPositiveRead(n int, err error) error {
 	wake, due := r.compactWake(err)
 	r.timing.recordRead(n)
 	if !wake {
 		return err
+	}
+	if r.timing.deadlineErr != nil {
+		return r.timing.deadlineErr
 	}
 	if due {
 		if _, sendErr := r.sendCompactFallback(); sendErr != nil {
@@ -473,14 +487,14 @@ func (r *compactFallbackReader) afterPositiveRead(n int, err error) error {
 }
 
 // compactWake reports whether a timeout returned with payload bytes of an unrelated frame came from
-// the compact wait deadline armed for that read while the frame's transport deadline is still in
-// time, and whether the wait has passed so the fallback is due (RUBIN_L1_P2P_AUX.md Section 2.1).
+// the compact wait deadline armed for that read, and whether the wait has passed so the fallback is
+// due (RUBIN_L1_P2P_AUX.md Section 2.1).
 func (r *compactFallbackReader) compactWake(err error) (wake, due bool) {
 	if err == nil || !r.unrelated || !r.timing.validated || r.timing.wake.IsZero() || !r.canRecoverReadTimeout(err) {
 		return false, false
 	}
 	now := time.Now()
-	if now.Before(r.timing.wake) || frameDeadlineExpired(now, r.timing.transportDeadline()) {
+	if now.Before(r.timing.wake) {
 		return false, false
 	}
 	return true, now.After(r.timing.wake)
@@ -494,6 +508,7 @@ func (r *compactFallbackReader) sendCompactFallback() (bool, error) {
 		if isReadTimeout(err) {
 			err = partialFrameTimeoutError{part: "fallback write", err: err}
 		}
+		r.timing.deadlineErr = err
 		return false, err
 	}
 	if committed {
@@ -567,6 +582,9 @@ func (p *peer) lockWriteUnless(stop func() (bool, error)) (acquired bool, err er
 func (p *peer) commitCompactFallbackWrite(ctx context.Context, deadline time.Time, req *compactOutstandingRequest) (compactOutstandingRequest, bool, error) {
 	if peerRunContextDone(ctx) || p.expiredCompactOutstandingRequest(req, false) == nil {
 		return compactOutstandingRequest{}, false, nil
+	}
+	if p.writeTerminal.Load() {
+		return compactOutstandingRequest{}, false, net.ErrClosed
 	}
 	p.releaseCompactOutstandingLease()
 	body := append([]byte{MSG_BLOCK}, req.BlockHash[:]...)
