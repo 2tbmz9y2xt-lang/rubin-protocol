@@ -1452,10 +1452,14 @@ func TestImageReplyTransportWireResults(t *testing.T) {
 					})
 				}
 
-				for _, coErr := range []error{sentinel, io.EOF} {
+				for _, coErr := range []error{sentinel, io.EOF, os.ErrDeadlineExceeded} {
 					wantErr := io.ErrUnexpectedEOF
-					if coErr == sentinel {
-						wantErr = sentinel
+					if coErr != io.EOF {
+						wantErr = coErr
+					}
+					var partial partialFrameTimeoutError
+					timeoutRead := func(err error, read int) bool {
+						return coErr != os.ErrDeadlineExceeded || errors.As(err, &partial) && partial.read == read
 					}
 					p, conn := makePeer([]transportReadStep{
 						{data: hdrLarge},
@@ -1464,7 +1468,7 @@ func TestImageReplyTransportWireResults(t *testing.T) {
 						{data: large[streamReadChunkBytes:]},
 					})
 					frame, _, err := p.readPostHandshakeFrame(context.Background(), nil)
-					require(t, errors.Is(err, wantErr) && frame.Command == "" && frame.Payload == nil, "split first window co-return: frame=%q err=%v", frame.Command, err)
+					require(t, errors.Is(err, wantErr) && timeoutRead(err, wireHeaderSize+streamReadChunkBytes) && frame.Command == "" && frame.Payload == nil, "split first window co-return: frame=%q err=%v", frame.Command, err)
 					requireEqual(t, conn.totalRead, wireHeaderSize+streamReadChunkBytes, "bytes consumed at the split first window")
 
 					interior := bytes.Repeat([]byte{0x4f}, 2*streamReadChunkBytes+1)
@@ -1476,7 +1480,7 @@ func TestImageReplyTransportWireResults(t *testing.T) {
 						{data: interior[2*streamReadChunkBytes:]},
 					})
 					frameTail, _, errTail := pTail.readPostHandshakeFrame(context.Background(), nil)
-					require(t, errors.Is(errTail, wantErr) && frameTail.Command == "" && frameTail.Payload == nil, "interior window co-return: frame=%q err=%v", frameTail.Command, errTail)
+					require(t, errors.Is(errTail, wantErr) && timeoutRead(errTail, wireHeaderSize+2*streamReadChunkBytes) && frameTail.Command == "" && frameTail.Payload == nil, "interior window co-return: frame=%q err=%v", frameTail.Command, errTail)
 					requireEqual(t, connTail.totalRead, wireHeaderSize+2*streamReadChunkBytes, "bytes consumed at the interior window")
 
 					small := large[:streamReadChunkBytes]
