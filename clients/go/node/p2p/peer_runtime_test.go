@@ -274,6 +274,9 @@ func (timeoutErr) Error() string   { return "timeout" }
 func (timeoutErr) Timeout() bool   { return true }
 func (timeoutErr) Temporary() bool { return true }
 
+// Is reports timeoutErr as the expiry of a read deadline.
+func (timeoutErr) Is(target error) bool { return target == os.ErrDeadlineExceeded }
+
 type clock struct{ now time.Time }
 
 func (c *clock) Now() time.Time          { return c.now }
@@ -3049,34 +3052,27 @@ func TestTxRequestWireTransport(t *testing.T) {
 	t.Run("timeout with payload bytes that is not a compact wake", func(t *testing.T) {
 		payload := bytes.Repeat([]byte{4}, 70_000)
 		header := transportBuildHeader("devnet", "tx", uint32(len(payload)), payload, false)
+		stalled := func(pr *trwProbe) { pr.p.service.cfg.PeerRuntimeConfig.ReadDeadline = time.Second }
 		for _, tc := range []struct {
 			name  string
 			setup func(pr *trwProbe)
+			wait  time.Duration
+			delay time.Duration
 			fault error
 		}{
-			{"stall before the compact wait", func(pr *trwProbe) {
-				pr.p.service.cfg.PeerRuntimeConfig.ReadDeadline = time.Second
-				pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x7c}))
-			}, os.ErrDeadlineExceeded},
-			{"transport expiry after the compact wait was armed", func(pr *trwProbe) {
-				pr.p.service.cfg.PeerRuntimeConfig.ReadDeadline = time.Second
-				pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x7f}))
-				time.Sleep(14950 * time.Millisecond)
-			}, os.ErrDeadlineExceeded},
-			{"reset at a compact wake", func(pr *trwProbe) {
-				pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x7d}))
-				time.Sleep(14950 * time.Millisecond)
-			}, syscall.ECONNRESET},
+			{"stall before the compact wait", stalled, 0, 1500 * time.Millisecond, os.ErrDeadlineExceeded},
+			{"transport expiry after the compact wait was armed", stalled, 14950 * time.Millisecond, 1500 * time.Millisecond, os.ErrDeadlineExceeded},
+			{"reset at a compact wake", func(*trwProbe) {}, 14950 * time.Millisecond, 60 * time.Millisecond, syscall.ECONNRESET},
+			{"socket timeout that is not a read deadline at a compact wake", func(*trwProbe) {}, 14950 * time.Millisecond, 60 * time.Millisecond, &net.OpError{Op: "read", Net: "tcp", Err: syscall.ETIMEDOUT}},
+			{"timeout before the armed compact wake", func(*trwProbe) {}, 14000 * time.Millisecond, 60 * time.Millisecond, os.ErrDeadlineExceeded},
 		} {
 			synctest.Test(t, func(t *testing.T) {
 				pr := newTrwProbe(t, true, true)
 				pr.p.service.cfg.Now = time.Now
 				tc.setup(pr)
-				slow := &trwSlowConn{transportProbeConn: pr.conn, delay: 60 * time.Millisecond}
-				pr.p.conn = slow
-				if tc.name != "reset at a compact wake" {
-					slow.delay = 1500 * time.Millisecond
-				}
+				pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x7c}))
+				time.Sleep(tc.wait)
+				pr.p.conn = &trwSlowConn{transportProbeConn: pr.conn, delay: tc.delay}
 				pr.conn.reset()
 				pr.conn.steps = []transportReadStep{{data: header}, {data: payload[:100], err: tc.fault}, {data: payload[100:]}}
 				err := pr.p.run(context.Background())
@@ -3097,7 +3093,7 @@ func TestTxRequestWireTransport(t *testing.T) {
 		var partial partialFrameTimeoutError
 		timeout := func(part string) func(error) bool {
 			return func(err error) bool {
-				return errors.As(err, &partial) && partial.part == part && (part != "payload" || partial.read == 24+len(payload))
+				return errors.As(err, &partial) && partial.part == part && (part == "fallback write" || partial.read == 24+len(payload) && partial.want == 24+len(payload))
 			}
 		}
 		final := []transportReadStep{{data: payload, err: os.ErrDeadlineExceeded}}
@@ -3211,6 +3207,65 @@ func TestTxRequestWireTransport(t *testing.T) {
 				require(t, n == len(payload)-32768 && err == nil && timing.bytesRead == 24+len(payload), "n=%d err=%v bytesRead=%d", n, err, timing.bytesRead)
 				require(t, len(pr.conn.writes) == 2 && bytes.Equal(pr.conn.writes[1], fallback) && reader.lateBlockTxn != nil, "writes=%d late=%v", len(pr.conn.writes), reader.lateBlockTxn)
 			})
+		}
+	})
+
+	t.Run("zero-byte timeout after the frame deadline", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			pr := newTrwProbe(t, true, true)
+			pr.p.service.cfg.Now = time.Now
+			pr.p.service.cfg.PeerRuntimeConfig.ReadDeadline = time.Second
+			pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x87}))
+			time.Sleep(15500 * time.Millisecond)
+			pr.p.conn = &trwSlowConn{transportProbeConn: pr.conn, delay: 600 * time.Millisecond}
+			pr.conn.reset()
+			pr.conn.steps = []transportReadStep{{err: os.ErrDeadlineExceeded}, {data: make([]byte, 80)}}
+			start := time.Now().Add(-500 * time.Millisecond)
+			timing := &postHandshakeFrameTiming{peer: pr.p, frameStart: start, lastProgress: start, absoluteDeadline: start.Add(15 * time.Second), payloadSize: 80, bytesRead: 24, validated: true}
+			reader := &compactFallbackReader{peer: pr.p, ctx: context.Background(), timing: timing, unrelated: true}
+			n, err := reader.Read(make([]byte, 80))
+			var partial partialFrameTimeoutError
+			require(t, n == 0 && errors.As(err, &partial) && partial.part == "payload" && partial.read == 24 && partial.want == 104, "n=%d err=%v", n, err)
+			require(t, len(pr.conn.writes) == 0 && pr.conn.stepIdx == 1, "writes=%d step=%d", len(pr.conn.writes), pr.conn.stepIdx)
+		})
+	})
+
+	t.Run("late header bytes", func(t *testing.T) {
+		header := transportBuildHeader("devnet", "gettx", 80, trwGetTx1(1, 1), false)
+		for _, tc := range []struct {
+			name  string
+			steps []transportReadStep
+			read  int
+		}{
+			{"complete header with EOF", []transportReadStep{{data: header[:16]}, {data: header[16:], err: io.EOF}}, 24},
+			{"partial header with EOF", []transportReadStep{{data: header[:8]}, {data: header[8:16], err: io.EOF}}, 16},
+		} {
+			synctest.Test(t, func(t *testing.T) {
+				pr := newTrwProbe(t, true, true)
+				pr.p.service.cfg.PeerRuntimeConfig.ReadDeadline = time.Second
+				pr.p.conn = &trwSlowConn{transportProbeConn: pr.conn, delay: 1500 * time.Millisecond}
+				pr.conn.steps = slices.Concat(tc.steps, []transportReadStep{{data: trwGetTx1(1, 1)}})
+				_, _, err := pr.p.readPostHandshakeFrame(context.Background(), nil)
+				var partial partialFrameTimeoutError
+				require(t, errors.As(err, &partial) && partial.part == "header" && partial.read == tc.read && partial.want == 24, "%s: %v", tc.name, err)
+				require(t, pr.conn.stepIdx == 2 && len(pr.outcomes) == 0, "%s: step=%d outcomes=%v", tc.name, pr.conn.stepIdx, pr.outcomes)
+			})
+		}
+	})
+
+	t.Run("idle read deadline around the expiry instant", func(t *testing.T) {
+		pr := newTrwProbe(t, true, true)
+		now := time.Now()
+		pr.p.service.cfg.Now = func() time.Time { return now }
+		pr.p.service.cfg.PeerRuntimeConfig.ReadDeadline = time.Hour
+		pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x86}))
+		wall := time.Unix(5000, 0)
+		for _, step := range []struct {
+			advance, want time.Duration
+		}{{0, compactOutstandingRequestTTL + time.Nanosecond}, {compactOutstandingRequestTTL, time.Nanosecond}, {time.Nanosecond, 0}} {
+			now = now.Add(step.advance)
+			got := pr.p.readDeadlineAt(wall, true)
+			require(t, got.Equal(wall.Add(step.want)), "read deadline %v, want wall + %v", got.Sub(wall), step.want)
 		}
 	})
 
