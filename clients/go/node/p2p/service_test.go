@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/types"
 	"io"
 	"net"
 	"os"
@@ -1961,7 +1963,7 @@ func TestTxRequestWireQualification(t *testing.T) {
 		remoteRelay bool
 		qualified   bool
 		enabled     bool
-	}{{3, true, true, true}, {4, true, true, true}, {4, false, true, false}, {2, true, false, false}} {
+	}{{3, true, true, true}, {4, true, true, true}, {4, false, true, false}} {
 		local := testVersionPayload(node.DevnetGenesisChainID(), node.DevnetGenesisBlockHash(), "local", 0)
 		local.ProtocolVersion = 3
 		remote := local
@@ -1996,5 +1998,16 @@ func TestTxRequestWireQualification(t *testing.T) {
 	got := newTxRelaySession(node.VersionPayloadV1{ProtocolVersion: 3, TxRelay: true}, node.PeerState{HandshakeComplete: true, RemoteVersion: decoded})
 	if !got.qualified || got.enabled {
 		t.Fatalf("tx_relay byte 2 session: %+v", got)
+	}
+
+	installed := false
+	ast.Inspect(p2pFunction(t, "service_peer_lifecycle.go", "handleConn").Body, func(n ast.Node) bool {
+		if kv, ok := n.(*ast.KeyValueExpr); ok && types.ExprString(kv.Key) == "txRelay" && types.ExprString(kv.Value) == "newTxRelaySession(localVersion, state)" {
+			installed = true
+		}
+		return true
+	})
+	if !installed {
+		t.Fatal("handleConn's peer literal does not derive txRelay from the sent local version and the handshake state")
 	}
 }

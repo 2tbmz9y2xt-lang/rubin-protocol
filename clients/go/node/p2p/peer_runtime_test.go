@@ -2183,6 +2183,7 @@ func newTrwProbe(t *testing.T, localRelay, remoteRelay bool) *trwProbe {
 	pr.p.service.cfg.PeerRuntimeConfig.MaxMessageSize = 96_000_000
 	pr.p.txRelay = newTxRelaySession(node.VersionPayloadV1{ProtocolVersion: 3, TxRelay: localRelay},
 		node.PeerState{HandshakeComplete: true, RemoteVersion: node.VersionPayloadV1{ProtocolVersion: 3, TxRelay: remoteRelay}})
+	pr.p.qualityScore = 50
 	pr.quality = pr.p.qualityScore
 	pr.p.txRelay.onInvTxRecord = func(r invTxRecord) { pr.records = append(pr.records, r) }
 	pr.p.txRelay.onGetTx = func(r getTxRequest) {
@@ -2281,8 +2282,8 @@ func TestTxRequestWireDispatch(t *testing.T) {
 		expected := trwDigest(0x55)
 		must(t, pr.run(trwFrame("gettx", trwGetTx1(5, 1)), trwFrame("gettx", trwGetTx1(3, 1)), trwFrame("gettx", trwGetTx1(5, 1)),
 			trwFrame("gettx", trwGetTx1(7, 0)), trwFrame("gettx", trwGetTx1(9, trwR)), trwFrame("gettx", trwGetTx2(3, 1, 61, 0, nil)),
-			trwFrame("gettx", trwGetTx2(10, 7, 60, 1, expected[:]))), "run")
-		pr.requireOutcomes(t, "ids", trwAccepted, trwStale, trwStale, trwMalformed, trwAccepted, trwMalformed, trwAccepted)
+			trwFrame("gettx", trwGetTx2(10, 7, 60, 1, expected[:])), trwFrame("gettx", trwGetTx1(11, 0)), trwFrame("gettx", trwGetTx1(10, 1))), "run")
+		pr.requireOutcomes(t, "ids", trwAccepted, trwStale, trwStale, trwMalformed, trwAccepted, trwMalformed, trwAccepted, trwMalformed, trwStale)
 		requireEqual(t, fmt.Sprint(pr.seen), "[5 9 10]", "scalar inside the callbacks")
 		requireEqual(t, fmt.Sprint(len(pr.requests)), "3", "request callbacks")
 		requireEqual(t, pr.requests[0].txid, trwDigest(0x11), "selector 1 txid")
@@ -2384,6 +2385,11 @@ func TestTxRequestWireDrain(t *testing.T) {
 			must(t, pr.run(trwFrame("txreply", payload), trwFrame("gettx", trwGetTx1(1, 1))), "run")
 			pr.requireOutcomes(t, "reply", trwConsumed, trwAccepted)
 			pr.requireOneBacking(t, len(payload), 9, "reply")
+			for i, r := range pr.conn.records {
+				if r.offset < len(payload) && i >= 2 {
+					requireEqual(t, r.offset%32768, 0, "reply window start")
+				}
+			}
 			requireEqual(t, len(pr.requests), 1, "next frame dispatched")
 			pr.requireNeutral(t, "reply")
 		}
@@ -2410,6 +2416,40 @@ func TestTxRequestWireDrain(t *testing.T) {
 		frame, gotLate, err := pr.p.readPostHandshakeFrame(context.Background(), late)
 		must(t, err, "read")
 		require(t, gotLate == late && frame.Payload == nil && frame.txRelay == trwConsumed, "late=%p frame=%+v", gotLate, frame)
+
+		pr = newTrwProbe(t, true, true)
+		ck := &clock{now: time.Now()}
+		pr.p.service.cfg.Now = ck.Now
+		pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x77}))
+		ck.advance(16 * time.Second)
+		payload := trwReply(1, 1, bytes.Repeat([]byte{9}, 100))
+		pr.conn.steps = []transportReadStep{{data: transportBuildHeader("devnet", "txreply", uint32(len(payload)), payload, false)},
+			{data: payload[:5]}, {err: os.ErrDeadlineExceeded}, {data: payload[5:]}}
+		frame, gotLate, err = pr.p.readPostHandshakeFrame(context.Background(), nil)
+		must(t, err, "read across a fallback")
+		require(t, gotLate != nil && gotLate.BlockHash == [32]byte{0x77} && frame.txRelay == trwConsumed, "late=%+v frame=%+v", gotLate, frame)
+		requireEqual(t, len(pr.conn.writes), 2, "fallback getdata header and body writes")
+	})
+
+	t.Run("drain allocation is independent of the payload length", func(t *testing.T) {
+		for _, enabled := range []bool{false, true} {
+			bench := func(size int) testing.BenchmarkResult {
+				payload := trwReply(1, 1, bytes.Repeat([]byte{0x44}, size-9))
+				pr := newTrwProbe(t, enabled, true)
+				pr.conn.steps = []transportReadStep{{data: transportBuildHeader("devnet", "txreply", uint32(size), payload, false)}, {data: payload}}
+				return runTransportBench(t, fmt.Sprint("drain ", enabled, size), func() string {
+					pr.conn.reset()
+					frame, _, err := pr.p.readPostHandshakeFrame(context.Background(), nil)
+					if err != nil || frame.Payload != nil || frame.txRelay != trwConsumed {
+						return fmt.Sprintf("frame=%+v err=%v", frame, err)
+					}
+					return ""
+				})
+			}
+			small, large := bench(32769), bench(trwInvCapBytes)
+			require(t, small.AllocedBytesPerOp() <= 65536 && large.AllocedBytesPerOp() <= 65536, "enabled=%v alloc small=%d large=%d B/op", enabled, small.AllocedBytesPerOp(), large.AllocedBytesPerOp())
+			requireEqual(t, small.AllocsPerOp(), large.AllocsPerOp(), "allocation count across lengths")
+		}
 	})
 }
 
@@ -2519,6 +2559,9 @@ func TestTxRequestWireTransport(t *testing.T) {
 		{"enabled txreply", true, "txreply", trwReply(1, 1, bytes.Repeat([]byte{4}, 70_000))},
 		{"enabled invalid prefix", true, "txreply", trwReply(1, 3, bytes.Repeat([]byte{5}, 100))},
 		{"enabled short declaration", true, "txreply", []byte{1, 2, 3, 4, 5}},
+		{"enabled valid invtx", true, "invtx", trwInv(2, 0)},
+		{"enabled valid gettx", true, "gettx", trwGetTx1(1, 1)},
+		{"enabled too large out of range", true, "txreply", trwReply(1, 2, trwTooLargeTail(0))},
 	}
 	next := trwFrame("gettx", trwGetTx1(1, 1))
 	requireFailed := func(t *testing.T, pr *trwProbe, err error, label string, ok bool, stepsBefore int) {
@@ -2541,7 +2584,7 @@ func TestTxRequestWireTransport(t *testing.T) {
 			err = pr.run([]transportReadStep{{data: header(false)}, {data: late}}, next)
 			requireFailed(t, pr, err, "late byte", err != nil && err.Error() == "invalid envelope checksum", 2)
 
-			for _, cut := range []int{3, min(20, len(m.payload)-1), len(m.payload) - 1} {
+			for _, cut := range []int{3, min(9, len(m.payload)-1), min(20, len(m.payload)-1), len(m.payload) - 1} {
 				err = pr.run([]transportReadStep{{data: header(false)}, {data: m.payload[:cut], err: io.EOF}}, next)
 				requireFailed(t, pr, err, fmt.Sprint("eof at ", cut), errors.Is(err, io.ErrUnexpectedEOF), 2)
 				err = pr.run([]transportReadStep{{data: header(false)}, {data: m.payload[:cut], err: os.ErrDeadlineExceeded}}, next)
@@ -2571,8 +2614,11 @@ func TestTxRequestWireTransport(t *testing.T) {
 func TestTxRequestWireLegacy(t *testing.T) {
 	newLegacy := func(t *testing.T) *trwProbe {
 		pr := newTrwProbe(t, true, true)
+		hooks := pr.p.txRelay
 		pr.p.txRelay = newTxRelaySession(node.VersionPayloadV1{ProtocolVersion: 1, TxRelay: true},
 			node.PeerState{HandshakeComplete: true, RemoteVersion: node.VersionPayloadV1{ProtocolVersion: 1, TxRelay: true}})
+		pr.p.txRelay.onInvTxRecord, pr.p.txRelay.onGetTx, pr.p.txRelay.onDisposition = hooks.onInvTxRecord, hooks.onGetTx, hooks.onDisposition
+		require(t, !pr.p.txRelay.qualified, "local protocol_version 1 qualified")
 		return pr
 	}
 	for _, command := range []string{"invtx", "gettx", "txreply", "getdachunk"} {
@@ -2597,9 +2643,9 @@ func TestTxRequestWireLegacy(t *testing.T) {
 	pr = newLegacy(t)
 	pr.p.service.cfg.EnableCompactReceive = true
 	pr.p.setRemoteCompactMode(compactModeSnapshot{Mode: 1, Version: 1})
-	err := pr.run(trwFrame("getdachunk", bytes.Repeat([]byte{0xff}, 20)))
-	var capErr commandPayloadCapError
-	var unknown postHandshakeUnknownCommandError
-	require(t, err != nil && !errors.As(err, &capErr) && !errors.As(err, &unknown), "open compact getdachunk decoder: %v", err)
+	illShaped := bytes.Repeat([]byte{0xff}, 20)
+	_, decodeErr := decodeGetDAChunkPayload(illShaped)
+	err := pr.run(trwFrame("getdachunk", illShaped))
+	require(t, decodeErr != nil && err != nil && err.Error() == decodeErr.Error(), "open compact getdachunk: err=%v, want decoder error %v", err, decodeErr)
 	require(t, len(pr.outcomes) == 0, "legacy getdachunk reported a relay disposition")
 }

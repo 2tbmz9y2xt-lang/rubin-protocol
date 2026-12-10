@@ -95,6 +95,7 @@ func trwBadGetTxPayloads() map[string][]byte {
 		"selector 1 length 76":     trwGetTx1(1, 1)[:76],
 		"selector 1 length 78":     append(trwGetTx1(1, 1), 0),
 		"chunk_index 61":           trwGetTx2(1, 1, 61, 0, nil),
+		"chunk_index 256":          trwGetTx2(1, 1, 256, 0, nil),
 		"has_expected 2 length 48": trwGetTx2(1, 1, 0, 2, nil),
 		"has_expected 2 length 80": trwGetTx2(1, 1, 0, 2, suffix[:]),
 		"has_expected 1 length 48": trwGetTx2(1, 1, 0, 1, nil),
@@ -183,20 +184,20 @@ func TestTxRequestWireGrammar(t *testing.T) {
 		var zero [32]byte
 		for _, tc := range []struct {
 			payload  []byte
+			maxRaw   uint32
 			chunk    uint16
 			has      bool
 			expected [32]byte
 		}{
-			{trwGetTx2(asym, 7, 0, 0, nil), 0, false, zero},
-			{trwGetTx2(asym, 7, 60, 0, nil), 60, false, zero},
-			{trwGetTx2(asym, 7, 2, 1, zero[:]), 2, true, zero},
-			{trwGetTx2(asym, trwR, 60, 1, expected[:]), 60, true, expected},
+			{trwGetTx2(asym, 7, 0, 0, nil), 7, 0, false, zero},
+			{trwGetTx2(asym, 1, 60, 0, nil), 1, 60, false, zero},
+			{trwGetTx2(asym, 0x0201, 2, 1, zero[:]), 0x0201, 2, true, zero},
+			{trwGetTx2(asym, trwR, 60, 1, expected[:]), trwR, 60, true, expected},
 		} {
 			req, err := decodeGetTxPayload(tc.payload)
 			must(t, err, "decode selector 2")
-			want := getTxRequest{requestID: asym, selector: 2, maxRaw: req.maxRaw, daID: daID, chunkIndex: tc.chunk, hasExpected: tc.has, expectedWtxid: tc.expected}
+			want := getTxRequest{requestID: asym, selector: 2, maxRaw: tc.maxRaw, daID: daID, chunkIndex: tc.chunk, hasExpected: tc.has, expectedWtxid: tc.expected}
 			requireEqual(t, req, want, "decoded selector 2")
-			require(t, req.maxRaw == 7 || req.maxRaw == trwR, "max_raw=%d", req.maxRaw)
 		}
 	})
 

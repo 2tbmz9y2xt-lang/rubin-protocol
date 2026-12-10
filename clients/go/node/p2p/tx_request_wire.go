@@ -282,35 +282,43 @@ func decodeTxReplyTooLargeTail(tail []byte) (uint32, [32]byte, error) {
 	return requiredRaw, wtxid, nil
 }
 
-// drainTxRelayPayload consumes exactly size payload bytes from r through one fixed scratch of
-// min(size, 32,768) bytes, hashing every byte once and checking the envelope checksum, even for an
-// empty payload. It retains no payload byte. With inspectReply it reads the 9-byte txreply prefix
-// before any tail byte and, for a qualifying TOO_LARGE prefix, the 36-byte control tail; a short
-// declaration, an unqualified prefix or an out-of-range required_raw yields txRelayMalformed,
-// anything else txRelayConsumed. A read or checksum failure returns its transport error and no
-// disposition (RUBIN_L1_P2P_AUX.md Sections 2.1.1, 4.9 and 4.10).
+// drainTxRelayPayload reads exactly size payload bytes through one scratch of min(size, 32,768)
+// bytes, windows ending at absolute 32,768-byte boundaries, hashes each byte once, checks the
+// checksum (also when empty) and retains nothing. With inspectReply it reads the 9-byte txreply
+// prefix first, keeping an error returned with its last byte unless the payload is complete, and a
+// qualifying TOO_LARGE control tail; a short declaration, an unqualified prefix or an out-of-range
+// required_raw yields txRelayMalformed, else txRelayConsumed. A read or checksum failure returns
+// its transport error and no disposition (RUBIN_L1_P2P_AUX.md Sections 2.1.1, 4.9 and 4.10).
 func drainTxRelayPayload(r io.Reader, size uint32, wantChecksum [4]byte, inspectReply bool) (txRelayDisposition, error) {
 	hasher := sha3.New256()
 	scratch := make([]byte, min(size, txRequestDrainScratchBytes))
 	var received uint32
-	read := func(n uint32) ([]byte, error) {
+	read := func(n int) ([]byte, error) {
 		got, err := io.ReadFull(r, scratch[:n])
 		if err != nil {
 			return nil, payloadReadError(size, int(received), got, err)
 		}
 		_, _ = hasher.Write(scratch[:n])
-		received += n
+		received += uint32(n)
 		return scratch[:n], nil
 	}
 	disposition := txRelayConsumed
 	if inspectReply {
 		disposition = txRelayMalformed
 		if size >= txReplyPrefixBytes {
-			prefixBytes, err := read(txReplyPrefixBytes)
-			if err != nil {
-				return txRelayNone, err
+			for got := 0; got < txReplyPrefixBytes; {
+				n, err := r.Read(scratch[got:txReplyPrefixBytes])
+				got += n
+				if err != nil && uint32(got) < size {
+					return txRelayNone, payloadReadError(size, 0, got, err)
+				}
+				if err != nil {
+					break
+				}
 			}
-			prefix, ok := qualifyTxReplyPrefix(prefixBytes, size)
+			_, _ = hasher.Write(scratch[:txReplyPrefixBytes])
+			received = txReplyPrefixBytes
+			prefix, ok := qualifyTxReplyPrefix(scratch[:txReplyPrefixBytes], size)
 			if ok {
 				disposition = txRelayConsumed
 			}
@@ -326,7 +334,7 @@ func drainTxRelayPayload(r io.Reader, size uint32, wantChecksum [4]byte, inspect
 		}
 	}
 	for received < size {
-		if _, err := read(payloadWindowSize(size, received)); err != nil {
+		if _, err := read(inboundBlockDiscardWindow(int(received), int(size))); err != nil {
 			return txRelayNone, err
 		}
 	}
