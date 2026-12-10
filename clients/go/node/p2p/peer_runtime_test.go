@@ -3009,6 +3009,11 @@ func TestTxRequestWireTransport(t *testing.T) {
 				pr.p.service.cfg.PeerRuntimeConfig.ReadDeadline = time.Second
 				pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x7c}))
 			}, os.ErrDeadlineExceeded, false},
+			{"transport expiry after the compact wait was armed", func(pr *trwProbe) {
+				pr.p.service.cfg.PeerRuntimeConfig.ReadDeadline = time.Second
+				pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x7f}))
+				time.Sleep(14950 * time.Millisecond)
+			}, os.ErrDeadlineExceeded, false},
 			{"reset at a compact wake", func(pr *trwProbe) {
 				pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x7d}))
 				time.Sleep(14950 * time.Millisecond)
@@ -3025,7 +3030,7 @@ func TestTxRequestWireTransport(t *testing.T) {
 				tc.setup(pr)
 				slow := &trwSlowConn{transportProbeConn: pr.conn}
 				pr.p.conn = slow
-				if tc.name == "stall before the compact wait" {
+				if tc.name == "stall before the compact wait" || tc.name == "transport expiry after the compact wait was armed" {
 					slow.delay = 1500 * time.Millisecond
 				}
 				pr.conn.reset()
