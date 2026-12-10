@@ -8,6 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/format"
+	"go/parser"
+	"go/token"
 	"io"
 	"math"
 	"net"
@@ -16,6 +20,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -23,6 +28,7 @@ import (
 	"time"
 
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus"
+	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx"
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/node"
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/node/p2p"
 )
@@ -3053,7 +3059,14 @@ func TestRunDevnetWithRPCBindInvalidMineAddressExitsBeforeStartup(t *testing.T) 
 // override newMinerFn to assert the cfg invariant, then SIGINT the child
 // to unblock its lifecycle ctx and let it exit cleanly.
 func TestRunDevnetWithRPCBindLiveMinerHasCurrentMempoolMinFeeRateFn(t *testing.T) {
-	if os.Getenv("RUBIN_NODE_TEST_LIVE_MINER_FN_CHILD") == "1" {
+	const observedMiners = 41
+	const childMode = "RUBIN_NODE_TEST_LIVE_MINER_FN_CHILD"
+	if mode := os.Getenv(childMode); mode != "" {
+		combined := mode == "combined"
+		wantCalls := 1
+		if combined {
+			wantCalls = 2
+		}
 		// Sentinel rolling-floor value injected into the mempool BEFORE
 		// the live miner is constructed. The non-nil + >= baseline check
 		// alone would silently accept a constant closure returning
@@ -3072,7 +3085,22 @@ func TestRunDevnetWithRPCBindLiveMinerHasCurrentMempoolMinFeeRateFn(t *testing.T
 			capturedMempool = mp
 			return mp, nil
 		}
-		newMinerFn = func(_ *node.ChainState, _ *node.BlockStore, _ *node.SyncEngine, cfg node.MinerConfig) (*node.Miner, error) {
+		var calls int
+		var offline *mdbx.OperationReservationOwner
+		newMinerFn = func(st *node.ChainState, store *node.BlockStore, syncEngine *node.SyncEngine, cfg node.MinerConfig) (*node.Miner, error) {
+			calls++
+			if combined && calls == 1 {
+				offline = cfg.ReservationOwner
+				return node.NewMiner(st, store, syncEngine, cfg)
+			}
+			if calls != wantCalls || st.HasTip != combined {
+				t.Fatalf("live construction: calls=%d has_tip=%v, want %d/%v", calls, st.HasTip, wantCalls, combined)
+			}
+			if combined {
+				checkMinerReservationOwners(t, offline, cfg.ReservationOwner)
+			} else {
+				checkLiveMinerReservationLimit(t, cfg.ReservationOwner)
+			}
 			capturedMempool.SetCurrentMinFeeRateForTest(liveMinerSentinelFloor)
 			if cfg.CurrentMempoolMinFeeRateFn == nil {
 				_, _ = fmt.Fprintln(os.Stderr, "T-D regression: live miner cfg.CurrentMempoolMinFeeRateFn=nil")
@@ -3098,44 +3126,59 @@ func TestRunDevnetWithRPCBindLiveMinerHasCurrentMempoolMinFeeRateFn(t *testing.T
 			}
 			return nil, errors.New("test deliberate miner init abort to unblock SIGINT")
 		}
-		dir := t.TempDir()
-		code := run(
-			[]string{
-				"--create-store",
-				"--datadir", dir,
-				"--bind", "127.0.0.1:0",
-				"--rpc-bind", "127.0.0.1:0",
-				"--mine-address", "0x" + strings.Repeat("11", 32),
-			},
-			os.Stdout,
-			os.Stderr,
-		)
+		args := []string{
+			"--create-store", "--datadir", t.TempDir(),
+			"--bind", "127.0.0.1:0", "--rpc-bind", "127.0.0.1:0",
+			"--mine-address", "0x" + strings.Repeat("11", 32),
+		}
+		if combined {
+			args = append(args, "--mine-blocks", "1")
+		}
+		code := run(args, os.Stdout, os.Stderr)
 		newMinerFn = prevMiner
 		newMempoolFn = prevMempool
+		if t.Failed() {
+			return
+		}
+		if code == 0 && calls == wantCalls {
+			os.Exit(observedMiners)
+		}
 		os.Exit(code)
 	}
 
-	cmd := exec.Command(os.Args[0], "-test.run=TestRunDevnetWithRPCBindLiveMinerHasCurrentMempoolMinFeeRateFn")
-	cmd.Env = append(os.Environ(), "RUBIN_NODE_TEST_LIVE_MINER_FN_CHILD=1")
-	stdout, stderr, err := runChildAfterRunningBanner(t, cmd)
-	if err != nil {
-		var ee *exec.ExitError
-		if errors.As(err, &ee) && ee.ExitCode() == 33 {
-			t.Fatalf("T-D regression: live miner cfg.CurrentMempoolMinFeeRateFn is nil; production wiring missing in main.go around `liveMiner, err = newMinerFn(...)` (stdout=%s stderr=%s)", stdout, stderr)
-		}
-		if errors.As(err, &ee) && ee.ExitCode() == 35 {
-			t.Fatalf("T-D regression: live miner CurrentMempoolMinFeeRateFn does not observe the live mempool snapshot (sentinel mismatch); the closure may be a static fallback that bypasses the rolling rolling-floor source (stdout=%s stderr=%s)", stdout, stderr)
-		}
-		if errors.As(err, &ee) && ee.ExitCode() == 36 {
-			t.Fatalf("DA provider regression: live miner cfg.CompleteDASetProvider is nil; production wiring missing in main.go around `liveMiner, err = newMinerFn(...)` (stdout=%s stderr=%s)", stdout, stderr)
-		}
-		if errors.As(err, &ee) && ee.ExitCode() == 37 {
-			t.Fatalf("RUB-1135 regression: the live-mining site did not receive the startup-parsed --mine-address bytes (stdout=%s stderr=%s)", stdout, stderr)
-		}
-		t.Fatalf("unexpected child error: %v (stdout=%s stderr=%s)", err, stdout, stderr)
-	}
-	if !strings.Contains(stderr, "rpc: live mining disabled:") {
-		t.Fatalf("stderr=%q, want 'rpc: live mining disabled:' (deliberate abort marker)", stderr)
+	for _, mode := range []string{"live_only", "combined"} {
+		t.Run(mode, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRunDevnetWithRPCBindLiveMinerHasCurrentMempoolMinFeeRateFn$")
+			cmd.Env = append(os.Environ(), childMode+"="+mode, "TMPDIR="+t.TempDir())
+			stdout, stderr, err := runChildAfterRunningBanner(t, cmd)
+			var ee *exec.ExitError
+			if !errors.As(err, &ee) || ee.ExitCode() != observedMiners {
+				if errors.As(err, &ee) && ee.ExitCode() == 33 {
+					t.Fatalf("T-D regression: live miner cfg.CurrentMempoolMinFeeRateFn is nil; production wiring missing in main.go around `liveMiner, err = newMinerFn(...)` (stdout=%s stderr=%s)", stdout, stderr)
+				}
+				if errors.As(err, &ee) && ee.ExitCode() == 35 {
+					t.Fatalf("T-D regression: live miner CurrentMempoolMinFeeRateFn does not observe the live mempool snapshot (sentinel mismatch); the closure may be a static fallback that bypasses the rolling rolling-floor source (stdout=%s stderr=%s)", stdout, stderr)
+				}
+				if errors.As(err, &ee) && ee.ExitCode() == 36 {
+					t.Fatalf("DA provider regression: live miner cfg.CompleteDASetProvider is nil; production wiring missing in main.go around `liveMiner, err = newMinerFn(...)` (stdout=%s stderr=%s)", stdout, stderr)
+				}
+				if errors.As(err, &ee) && ee.ExitCode() == 37 {
+					t.Fatalf("RUB-1135 regression: the live-mining site did not receive the startup-parsed --mine-address bytes (stdout=%s stderr=%s)", stdout, stderr)
+				}
+				t.Fatalf("unexpected child error: %v (stdout=%s stderr=%s)", err, stdout, stderr)
+			}
+			if mined := strings.Contains(stdout, "\nmined: height="); mined != (mode == "combined") {
+				t.Fatalf("unexpected mined-block status: stdout=%s", stdout)
+			}
+			running := strings.Index(stdout, "\nrubin-node skeleton running\n")
+			stopped := strings.Index(stdout, "\nrubin-node skeleton stopped\n")
+			if running < 0 || stopped <= running {
+				t.Fatalf("missing ordered running and stopped banners: stdout=%s", stdout)
+			}
+			if !strings.Contains(stderr, "rpc: live mining disabled:") {
+				t.Fatalf("stderr=%q, want 'rpc: live mining disabled:' (deliberate abort marker)", stderr)
+			}
+		})
 	}
 }
 
@@ -4136,6 +4179,18 @@ func TestRunLegacyExposureScanRejectsStaleCheckpoint(t *testing.T) {
 }
 
 func TestRunRejectsInvalidTypedFlagValuesAtFlagParse(t *testing.T) {
+	check := func(t *testing.T, want string, args ...string) {
+		t.Helper()
+		dir := filepath.Join(t.TempDir(), "datadir")
+		var errOut bytes.Buffer
+		code := run(append([]string{"--datadir", dir}, args...), io.Discard, &errOut)
+		if code != 2 || !strings.Contains(errOut.String(), want) || strings.Contains(errOut.String(), "invalid config:") {
+			t.Fatalf("code=%d stderr=%q, want parser rejection %q", code, errOut.String(), want)
+		}
+		if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("datadir effect before flag-parse rejection: stat err=%v", err)
+		}
+	}
 	for _, tc := range []struct {
 		flag  string
 		value string
@@ -4148,16 +4203,329 @@ func TestRunRejectsInvalidTypedFlagValuesAtFlagParse(t *testing.T) {
 		{"--pv-shadow-max", "-1", `invalid value "-1" for flag -pv-shadow-max: parse error`},
 		{"--pv-shadow-max", "18446744073709551616", `invalid value "18446744073709551616" for flag -pv-shadow-max: value out of range`},
 	} {
-		t.Run(tc.flag+"="+tc.value, func(t *testing.T) {
-			dir := filepath.Join(t.TempDir(), "datadir")
-			var errOut bytes.Buffer
-			code := run([]string{"--datadir", dir, tc.flag, tc.value}, io.Discard, &errOut)
-			if code != 2 || !strings.Contains(errOut.String(), tc.want) || strings.Contains(errOut.String(), "invalid config:") {
-				t.Fatalf("code=%d stderr=%q, want parser rejection %q", code, errOut.String(), tc.want)
+		t.Run(tc.flag+"="+tc.value, func(t *testing.T) { check(t, tc.want, tc.flag, tc.value) })
+	}
+	const flag = "--storage-reservation-limit"
+	for _, value := range []string{"abc", "", "-1", "18446744073709551616", " 805306368", "+805306368", "805306368 ", "8e8"} {
+		t.Run(flag+"="+value, func(t *testing.T) {
+			cause := "parse error"
+			if value == "18446744073709551616" {
+				cause = "value out of range"
 			}
-			if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("datadir effect before flag-parse rejection: stat err=%v", err)
+			check(t, fmt.Sprintf("invalid value %q for flag -storage-reservation-limit: %s", value, cause), flag, value)
+		})
+	}
+	t.Run("invalid_first", func(t *testing.T) {
+		check(t, `invalid value "abc" for flag -storage-reservation-limit: parse error`, flag, "abc", flag, "0")
+	})
+}
+
+type storageCharge struct {
+	kind  mdbx.OperationKind
+	bytes uint64
+}
+
+// run opens a fresh operation and observes the charge separately from account creation.
+func (c storageCharge) run(t *testing.T, owner *mdbx.OperationReservationOwner, held func()) (bool, error) {
+	t.Helper()
+	var opened, entered bool
+	err := owner.WithOperation(c.kind, func(a *mdbx.OperationAccount) error {
+		opened = true
+		return a.WithReservation(c.bytes, func() error {
+			entered = true
+			if held != nil {
+				held()
+			}
+			return nil
+		})
+	})
+	if !opened {
+		t.Fatalf("open operation kind=%d: %v", c.kind, err)
+	}
+	return entered, err
+}
+
+func holdStorageCharges(t *testing.T, owner *mdbx.OperationReservationOwner, fill []storageCharge, held func()) {
+	t.Helper()
+	if len(fill) == 0 {
+		held()
+		return
+	}
+	entered, err := fill[0].run(t, owner, func() { holdStorageCharges(t, owner, fill[1:], held) })
+	if !entered || err != nil {
+		t.Fatalf("fill kind=%d bytes=%d: entered=%v err=%v, want grant", fill[0].kind, fill[0].bytes, entered, err)
+	}
+}
+
+type storageProbe struct {
+	entered bool
+	err     error
+}
+
+func probeStorageLane(t *testing.T, owner *mdbx.OperationReservationOwner, n uint64) storageProbe {
+	t.Helper()
+	entered, err := (storageCharge{mdbx.LaneOperation, n}).run(t, owner, nil)
+	return storageProbe{entered, err}
+}
+
+func (p storageProbe) check(t *testing.T, label string, grant bool) {
+	t.Helper()
+	if grant {
+		if !p.entered || p.err != nil {
+			t.Errorf("%s: entered=%v err=%v, want grant", label, p.entered, p.err)
+		}
+	} else if p.entered || !mdbx.IsOperationReservationCapacity(p.err) {
+		t.Errorf("%s: entered=%v err=%v, want capacity refusal", label, p.entered, p.err)
+	}
+}
+
+func TestRunOfflineMinerReservationLimit(t *testing.T) {
+	tree := storageCharge{mdbx.TreeOperation, 402653184}
+	defaultFill := []storageCharge{tree, tree}
+	largeFill := []storageCharge{tree, tree, {mdbx.LaneOperation, 154611183}, {mdbx.LaneOperation, 113824273}}
+	wideFill := append(slices.Repeat([]storageCharge{tree}, 10), storageCharge{mdbx.TreeOperation, 268435456})
+	for _, tc := range []struct {
+		name, value string
+		fill        []storageCharge
+		probe       uint64
+		grant       bool
+	}{
+		{"default", "", defaultFill, 1, false},
+		{"larger", "1073741824", largeFill, 1, false},
+		{"below_min", "805306367", nil, 0, false},
+		{"zero", "0", nil, 0, false},
+		{"uint32_boundary", "4294967296", wideFill, 1, false},
+		{"max", "18446744073709551615", append(largeFill, tree), 1, true},
+		{"max_hex", "0xffffffffffffffff", append(largeFill, tree), 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var owner *mdbx.OperationReservationOwner
+			prev := newMinerFn
+			newMinerFn = func(_ *node.ChainState, _ *node.BlockStore, _ *node.SyncEngine, cfg node.MinerConfig) (*node.Miner, error) {
+				owner = cfg.ReservationOwner
+				return nil, errors.New("captured offline miner")
+			}
+			t.Cleanup(func() { newMinerFn = prev })
+			args := []string{"--create-store", "--datadir", t.TempDir(), "--mine-blocks", "1", "--mine-exit"}
+			if tc.value != "" {
+				args = append(args, "--storage-reservation-limit", tc.value)
+			}
+			var stderr bytes.Buffer
+			if code := run(args, io.Discard, &stderr); code != 2 || owner == nil || !strings.Contains(stderr.String(), "miner init failed: captured offline miner") {
+				t.Fatalf("offline capture: exit=%d owner=%p stderr=%s", code, owner, &stderr)
+			}
+			holdStorageCharges(t, owner, tc.fill, func() { probeStorageLane(t, owner, tc.probe).check(t, "offline probe", tc.grant) })
+		})
+	}
+}
+
+func TestRunDryRunStorageReservationLimit(t *testing.T) {
+	dir := t.TempDir()
+	seedBlockStore(t, dir)
+	for _, tc := range []struct {
+		name   string
+		values []string
+		want   string
+	}{
+		{"default", nil, "805306368"},
+		{"zero", []string{"0"}, "0"},
+		{"below_min", []string{"805306367"}, "805306367"},
+		{"larger", []string{"1073741824"}, "1073741824"},
+		{"uint32_boundary", []string{"4294967296"}, "4294967296"},
+		{"max", []string{"18446744073709551615"}, "18446744073709551615"},
+		{"max_hex", []string{"0xffffffffffffffff"}, "18446744073709551615"},
+		{"last_valid", []string{"0", "0x40000000"}, "1073741824"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prev := newMinerFn
+			newMinerFn = func(*node.ChainState, *node.BlockStore, *node.SyncEngine, node.MinerConfig) (*node.Miner, error) {
+				t.Error("constructed miner during dry-run")
+				return nil, errors.New("unexpected dry-run miner construction")
+			}
+			t.Cleanup(func() { newMinerFn = prev })
+			args := []string{"--dry-run", "--datadir", dir}
+			for _, v := range tc.values {
+				args = append(args, "--storage-reservation-limit", v)
+			}
+			var out, stderr bytes.Buffer
+			if code := run(args, &out, &stderr); code != 0 || stderr.Len() != 0 {
+				t.Fatalf("dry-run exit=%d stderr=%s", code, &stderr)
+			}
+			var fields map[string]json.RawMessage
+			if err := json.NewDecoder(&out).Decode(&fields); err != nil {
+				t.Fatal(err)
+			}
+			if got := string(fields["storage_reservation_limit"]); got != tc.want {
+				t.Fatalf("storage_reservation_limit = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestDefaultMinerHasNoReservationOwner(t *testing.T) {
+	if node.DefaultMinerConfig().ReservationOwner != nil {
+		t.Fatal("default miner config installed an owner")
+	}
+}
+
+func checkLiveMinerReservationLimit(t *testing.T, live *mdbx.OperationReservationOwner) {
+	t.Helper()
+	if live == nil {
+		t.Fatal("missing live owner")
+	}
+	tree := storageCharge{mdbx.TreeOperation, 402653184}
+	holdStorageCharges(t, live, []storageCharge{tree, tree}, func() { probeStorageLane(t, live, 1).check(t, "live probe", false) })
+}
+
+func checkMinerReservationOwners(t *testing.T, offline, live *mdbx.OperationReservationOwner) {
+	t.Helper()
+	if offline == nil || live == nil {
+		t.Fatalf("missing installed owner: offline=%p live=%p", offline, live)
+	}
+	tree := storageCharge{mdbx.TreeOperation, 402653184}
+	full := []storageCharge{tree, tree}
+	var contended storageProbe
+	holdStorageCharges(t, offline, full, func() { contended = probeStorageLane(t, live, 1) })
+	readmitted := probeStorageLane(t, live, 1)
+	if offline != live {
+		t.Errorf("miner owner identity: offline=%p live=%p", offline, live)
+	}
+	contended.check(t, "live probe with offline holds", false)
+	readmitted.check(t, "next live probe after release", true)
+}
+
+func reservationSyntax(t *testing.T, n ast.Node) string {
+	t.Helper()
+	var b strings.Builder
+	if err := format.Node(&b, token.NewFileSet(), n); err != nil {
+		t.Fatal(err)
+	}
+	return b.String()
+}
+
+func checkReservationInstall(t *testing.T, body *ast.BlockStmt, owner, call string) {
+	t.Helper()
+	installed := false
+	for _, stmt := range body.List {
+		a, ok := stmt.(*ast.AssignStmt)
+		if !ok {
+			continue
+		}
+		switch reservationSyntax(t, a) {
+		case "minerCfg.ReservationOwner = " + owner:
+			installed = true
+		case call + " newMinerFn(chainState, blockStore, syncEngine, minerCfg)":
+			if !installed {
+				t.Fatalf("%s: owner not installed directly before miner construction", call)
+			}
+			return
+		}
+	}
+	t.Fatalf("missing direct miner construction: %s", call)
+}
+
+func TestRunStorageReservationWiring(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "main.go", nil, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body *ast.BlockStmt
+	for _, decl := range file.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name.Name == "run" {
+			body = fn.Body
+		}
+	}
+	if body == nil {
+		t.Fatal("missing run function")
+	}
+	const registration = `fs.Uint64Var(&cfg.StorageReservationLimit, "storage-reservation-limit", defaults.StorageReservationLimit, "node-wide storage operation reservation limit R in logical bytes; reservation admission requires at least 805306368")`
+	dry, offline, live := -1, -1, -1
+	var offlineBody, liveBody *ast.BlockStmt
+	var registered bool
+	for i, stmt := range body.List {
+		switch s := stmt.(type) {
+		case *ast.ExprStmt:
+			if reservationSyntax(t, s) == registration {
+				registered = true
+			}
+		case *ast.IfStmt:
+			switch reservationSyntax(t, s.Cond) {
+			case "*dryRun":
+				if len(s.Body.List) == 1 && reservationSyntax(t, s.Body.List[0]) == "return 0" && s.Else == nil {
+					dry = i
+				}
+			case "*mineBlocks > 0":
+				offline, offlineBody = i, s.Body
+			case `cfg.Network == "devnet" && strings.TrimSpace(cfg.RPCBindAddr) != "" && rpcBindHostIsLoopback(cfg.RPCBindAddr)`:
+				live, liveBody = i, s.Body
+			}
+		}
+	}
+	if !registered {
+		t.Fatal("missing exact uint64 reservation flag binding in run")
+	}
+	if dry < 0 || offline != dry+2 || live <= offline || offlineBody == nil || liveBody == nil {
+		t.Fatalf("owner must be bound between dry-run return and mining: dry=%d offline=%d live=%d", dry, offline, live)
+	}
+	a, ok := body.List[dry+1].(*ast.AssignStmt)
+	if !ok || a.Tok != token.DEFINE || len(a.Lhs) != 2 || reservationSyntax(t, a.Lhs[1]) != "_" || len(a.Rhs) != 1 || reservationSyntax(t, a.Rhs[0]) != "mdbx.NewOperationReservationOwner(cfg.StorageReservationLimit)" {
+		t.Fatal("expected direct owner construction from configured uint64 after dry-run")
+	}
+	owner := reservationSyntax(t, a.Lhs[0])
+	checkReservationInstall(t, offlineBody, owner, "miner, err :=")
+	checkReservationInstall(t, liveBody, owner, "liveMiner, err =")
+	checkReservationReferences(t, file, body, owner)
+}
+
+func checkReservationReferences(t *testing.T, file *ast.File, body *ast.BlockStmt, owner string) {
+	t.Helper()
+	counts := make(map[string]int)
+	for n := range ast.Preorder(file) {
+		switch e := n.(type) {
+		case *ast.Ident:
+			counts[e.Name]++
+		case *ast.CallExpr:
+			if id, ok := e.Fun.(*ast.Ident); ok && id.Name == "newMinerFn" {
+				counts["miner calls"]++
+			}
+			method, ok := e.Fun.(*ast.SelectorExpr)
+			if !ok || reservationSyntax(t, method.X) != "fs" {
+				continue
+			}
+			nameArg := 0
+			if strings.HasSuffix(method.Sel.Name, "Var") {
+				nameArg = 1
+			}
+			if len(e.Args) >= 3 && reservationSyntax(t, e.Args[nameArg]) == `"storage-reservation-limit"` {
+				counts["flag name"]++
+			}
+		}
+	}
+	for label, want := range map[string]int{"NewOperationReservationOwner": 1, "ReservationOwner": 2, "StorageReservationLimit": 3, "flag name": 1, "miner calls": 2} {
+		if counts[label] != want {
+			t.Errorf("main.go has %d references to %s, want %d", counts[label], label, want)
+		}
+	}
+	var ownerRefs int
+	for n := range ast.Preorder(body) {
+		switch e := n.(type) {
+		case *ast.Ident:
+			if e.Name == owner {
+				ownerRefs++
+			}
+		case *ast.AssignStmt:
+			for _, lhs := range e.Lhs {
+				if id, ok := ast.Unparen(lhs).(*ast.Ident); ok && id.Name == "cfg" && reservationSyntax(t, e) != "cfg := defaults" {
+					t.Fatal("startup config rebound before owner installation")
+				}
+			}
+		case *ast.UnaryExpr:
+			if e.Op == token.AND && reservationSyntax(t, ast.Unparen(e.X)) == "cfg" {
+				t.Fatal("startup config address escaped the flag bindings")
+			}
+		}
+	}
+	if ownerRefs != 3 {
+		t.Errorf("owner has %d references, want one declaration and two installations", ownerRefs)
 	}
 }

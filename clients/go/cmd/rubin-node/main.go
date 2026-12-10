@@ -21,6 +21,7 @@ import (
 
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus"
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/filelock"
+	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx"
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/node"
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/node/p2p"
 )
@@ -378,6 +379,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fs.IntVar(&cfg.MempoolMaxTxs, "mempool-max-txs", defaults.MempoolMaxTxs, "maximum canonical mempool transactions")
 	fs.IntVar(&cfg.MempoolMaxBytes, "mempool-max-bytes", defaults.MempoolMaxBytes, "maximum canonical mempool serialized transaction bytes")
 	fs.Uint64Var(&cfg.DAMempoolSize, "da-mempool-size", defaults.DAMempoolSize, "maximum retained DA staged bytes")
+	fs.Uint64Var(&cfg.StorageReservationLimit, "storage-reservation-limit", defaults.StorageReservationLimit, "node-wide storage operation reservation limit R in logical bytes; reservation admission requires at least 805306368")
 	fs.StringVar(&cfg.MineAddress, "mine-address", "", "miner pubkey: 64-char hex key_id or 66-char hex suite_id||key_id")
 	mineBlocks := fs.Int("mine-blocks", 0, "mine N blocks locally after startup")
 	mineExit := fs.Bool("mine-exit", false, "exit immediately after local mining")
@@ -687,8 +689,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if *dryRun {
 		return 0
 	}
+	reservationOwner, _ := mdbx.NewOperationReservationOwner(cfg.StorageReservationLimit)
 	if *mineBlocks > 0 {
 		minerCfg := node.DefaultMinerConfig()
+		minerCfg.ReservationOwner = reservationOwner
 		if mineAddress != nil {
 			minerCfg.MineAddress = mineAddress
 		}
@@ -743,6 +747,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	var liveMiner *node.Miner
 	if cfg.Network == "devnet" && strings.TrimSpace(cfg.RPCBindAddr) != "" && rpcBindHostIsLoopback(cfg.RPCBindAddr) {
 		minerCfg := node.DefaultMinerConfig()
+		minerCfg.ReservationOwner = reservationOwner
 		// Reuses the single parse above. A rejected --mine-address never
 		// reaches this site: it exits 2 at config validation, so live mining
 		// is no longer silently disabled on operator input the startup check
