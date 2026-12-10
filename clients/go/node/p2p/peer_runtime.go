@@ -294,7 +294,29 @@ func (p *peer) readPostHandshakeFrame(ctx context.Context, lateBlockTxn *compact
 	case messageBlock, messageCmpctBlock:
 		return p.readBudgetedBlockFrame(header, reader)
 	}
+	switch mode := p.txRelay.readMode(header.Command); mode {
+	case txRelayReadDrain, txRelayReadReply:
+		return p.readTxRelayDrainFrame(header, reader, mode == txRelayReadReply)
+	case txRelayReadDecode:
+		frame, lateBlockTxn, err := p.readPostHandshakePayload(header, reader)
+		if err == nil {
+			frame.txRelay = txRelayDecode
+		}
+		return frame, lateBlockTxn, err
+	}
 	return p.readPostHandshakePayload(header, reader)
+}
+
+// readTxRelayDrainFrame drains a Profile 3 transaction-relay frame through bounded scratch under
+// the frame's original reader and timing, returning a payload-free message that carries the
+// disposition only after checksum and timing success (RUBIN_L1_P2P_AUX.md Sections 4.9 and 4.10).
+func (p *peer) readTxRelayDrainFrame(header frameHeader, reader *compactFallbackReader, inspectReply bool) (message, *compactOutstandingRequest, error) {
+	disposition, err := drainTxRelayPayload(reader, header.Size, header.Checksum, inspectReply)
+	err = normalizeNestedPartialFrameTimeout(err)
+	if err := reader.timing.finishPayload(err); err != nil {
+		return message{}, reader.lateBlockTxn, err
+	}
+	return message{Command: header.Command, txRelay: disposition}, reader.lateBlockTxn, nil
 }
 
 func (p *peer) readPostHandshakePayload(header frameHeader, reader *compactFallbackReader) (message, *compactOutstandingRequest, error) {
@@ -656,6 +678,9 @@ func (p *peer) blockTxnPrefixMatchesOutstanding(prefix []byte) bool {
 func (p *peer) postHandshakePayloadCap() payloadLimitFn {
 	base := postHandshakePayloadCap(p.service.cfg.LocatorLimit, p.service.cfg.SyncConfig.HeaderBatchLimit)
 	return func(command string) uint32 {
+		if cap, ok := profile3PayloadCap(command); ok && p.txRelay.qualified {
+			return cap
+		}
 		switch command {
 		case messageCmpctBlock, messageGetBlockTxn, messageGetDAChunk:
 			if p.acceptsCompactBlocks() {
@@ -866,6 +891,10 @@ func normalizeReadError(err error) error {
 }
 
 func (p *peer) handleMessage(frame message) error {
+	if frame.txRelay != txRelayNone {
+		p.handleTxRelayMessage(frame)
+		return nil
+	}
 	switch frame.Command {
 	case messageInv, messageGetData, messageBlock, messageTx, messageGetBlk, messageCmpctBlock, messageGetBlockTxn, messageBlockTxn, messageGetDAChunk:
 		return p.handleRelayMessage(frame)
@@ -881,6 +910,19 @@ func (p *peer) handleMessage(frame message) error {
 		return errors.New("invalid verack after handshake")
 	default:
 		return p.handleOptionalImageReply(frame)
+	}
+}
+
+// handleTxRelayMessage applies the ordered disposition of a Profile 3 transaction-relay frame. A
+// malformed frame is dropped with no peer penalty or disconnect, as the explicit local policy of
+// RUBIN_L1_P2P_AUX.md Section 4.7.
+func (p *peer) handleTxRelayMessage(frame message) {
+	disposition := frame.txRelay
+	if disposition == txRelayDecode {
+		disposition = p.txRelay.dispatch(frame.Command, frame.Payload)
+	}
+	if p.txRelay.onDisposition != nil {
+		p.txRelay.onDisposition(frame.Command, disposition)
 	}
 }
 

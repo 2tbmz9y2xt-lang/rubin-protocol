@@ -29,6 +29,9 @@ const (
 	messagePing    = "ping"
 	messagePong    = "pong"
 	messageHeaders = "headers"
+	messageInvTx   = "invtx"
+	messageGetTx   = "gettx"
+	messageTxReply = "txreply"
 
 	MSG_BLOCK byte = 0x01
 	MSG_TX    byte = 0x02
@@ -64,6 +67,7 @@ type message struct {
 	Command        string
 	Payload        []byte
 	drainedImageID uint64
+	txRelay        txRelayDisposition
 }
 
 type payloadLimitFn func(command string) uint32
