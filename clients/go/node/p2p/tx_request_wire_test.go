@@ -2,6 +2,7 @@ package p2p
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"testing"
 )
@@ -231,12 +232,16 @@ func TestTxRequestWireGrammar(t *testing.T) {
 			{"tx R+10", prefix(one, 1), trwTxReplyCap + 1, false},
 			{"too large 44", prefix(one, 2), 44, false},
 			{"too large 46", prefix(one, 2), 46, false},
-			{"ten observed bytes", append(prefix(one, 0), 0), 10, false},
+			{"ten observed bytes", append(prefix(one, 0), 0), 9, false},
+			{"high word id", prefix([]byte{0, 0, 0, 0, 1, 0, 0, 0}, 0), 9, true},
+			{"zero id tx", prefix(make([]byte, 8), 1), 10, false},
+			{"zero id too large", prefix(make([]byte, 8), 2), 45, false},
 		} {
 			got, ok := qualifyTxReplyPrefix(tc.prefix, tc.declared)
 			requireEqual(t, ok, tc.want, tc.name)
 			if tc.want {
-				requireEqual(t, got, txReplyPrefix{requestID: asym, status: tc.prefix[8]}, tc.name)
+				requireEqual(t, got, txReplyPrefix{requestID: binary.LittleEndian.Uint64(tc.prefix[:8]), status: tc.prefix[8]}, tc.name)
+				require(t, tc.name == "high word id" || got.requestID == asym, "%s: id=%x", tc.name, got.requestID)
 			} else {
 				requireEqual(t, got, txReplyPrefix{}, tc.name)
 			}
