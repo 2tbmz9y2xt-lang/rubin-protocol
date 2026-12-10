@@ -391,7 +391,7 @@ func TestNewMinerRetainsReservationOwner(t *testing.T) {
 		name   string
 		limit  uint64
 		refuse bool
-	}{{"nil", 0, false}, {"supplied", 805306368, false}, {"below_min", 805306367, true}} {
+	}{{"nil", 0, false}, {"supplied", 805306368, false}, {"partial", 805306368, false}, {"below_min", 805306367, true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			var supplied *mdbx.OperationReservationOwner
 			if tc.name != "nil" {
@@ -402,6 +402,9 @@ func TestNewMinerRetainsReservationOwner(t *testing.T) {
 				}
 			}
 			cfg := DefaultMinerConfig()
+			if tc.name == "partial" {
+				cfg = MinerConfig{}
+			}
 			cfg.ReservationOwner = supplied
 			miner, err := NewMiner(state, store, syncEngine, cfg)
 			if err != nil {
@@ -421,5 +424,54 @@ func TestNewMinerRetainsReservationOwner(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestNewMinerRetainsOccupiedOwnerWithDAProvider(t *testing.T) {
+	syncEngine, state, store := newDiagnosticEngine(t)
+	owner, err := mdbx.NewOperationReservationOwner(805306368)
+	if err != nil || owner == nil {
+		t.Fatalf("create owner: owner=%p err=%v", owner, err)
+	}
+	cfg := DefaultMinerConfig()
+	cfg.ReservationOwner = owner
+	cfg.CompleteDASetProvider = minerTestCompleteDASetProvider{}
+	holdTree := func(next func() error) error {
+		return owner.WithOperation(mdbx.TreeOperation, func(account *mdbx.OperationAccount) error {
+			return account.WithReservation(402653184, next)
+		})
+	}
+	probe := func(candidate *mdbx.OperationReservationOwner) (bool, error) {
+		entered := false
+		err := candidate.WithOperation(mdbx.LaneOperation, func(account *mdbx.OperationAccount) error {
+			return account.WithReservation(1, func() error { entered = true; return nil })
+		})
+		return entered, err
+	}
+	var retained *mdbx.OperationReservationOwner
+	var enteredWhileHeld bool
+	var refusal error
+	if err := holdTree(func() error {
+		return holdTree(func() error {
+			miner, err := NewMiner(state, store, syncEngine, cfg)
+			if err != nil {
+				return err
+			}
+			retained = miner.cfg.ReservationOwner
+			enteredWhileHeld, refusal = probe(retained)
+			return nil
+		})
+	}); err != nil {
+		t.Fatalf("construct miner with both holds live: %v", err)
+	}
+	readmitted, err := probe(retained)
+	if retained != owner {
+		t.Errorf("miner with DA provider retained owner %p, want %p", retained, owner)
+	}
+	if enteredWhileHeld || !mdbx.IsOperationReservationCapacity(refusal) {
+		t.Errorf("constructed miner with both holds live: entered=%v err=%v, want capacity refusal", enteredWhileHeld, refusal)
+	}
+	if !readmitted || err != nil {
+		t.Errorf("next probe on the constructed miner after release: entered=%v err=%v, want grant", readmitted, err)
 	}
 }
