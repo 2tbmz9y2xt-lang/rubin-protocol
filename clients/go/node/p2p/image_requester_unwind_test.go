@@ -552,9 +552,31 @@ func testImageFailedWriteUnwinds(t *testing.T) {
 	for _, tc := range imageRefusalCases("panics", "exits") {
 		t.Run(tc.name(), inImageBubble(func(t *testing.T) { testImageRefusalAfterFailedWrite(t, tc) }))
 	}
-	for _, goexit := range []bool{false, true} {
-		t.Run(fmt.Sprintf("request stop of a refused request unwinds, Goexit %v", goexit), func(t *testing.T) { testImageRefusalStopUnwind(t, goexit) })
+	for _, stop := range []string{"returns", "panics", "exits"} {
+		t.Run("request stop of a refused request "+stop, func(t *testing.T) { testImageRefusalStop(t, stop) })
 	}
+	t.Run("pending bytes released before the failed write's error is recorded", testImagePendingBeforeLastError)
+}
+
+// imageRequestingError runs request when its text is read.
+type imageRequestingError struct{ request func() }
+
+func (e *imageRequestingError) Error() string { e.request(); return "image test write failure" }
+
+func testImagePendingBeforeLastError(t *testing.T) {
+	f, limits := newImageTestFixture(t, 2), imageTestLimits(24*time.Hour, 48*time.Hour)
+	limits.Global.PendingNetworkBytes = 120
+	round, c := f.round(t, limits, 0, 1), newImageHookCtx()
+	c.onStop = imageUnwinder(false)
+	inError := imageResult{err: errImageNoResult}
+	request := sync.OnceFunc(func() {
+		inError = requestWithin(lifecycleWatchdog/2, round, context.Background(), f.ids[1], 2, imageTestByteLimit)
+	})
+	f.wires[0].armStallAfter(0).release <- &imageRequestingError{request}
+	requireImageUnwindReport(t, f.goRecovered(round, c, 0, 1), false)
+	requireImageResult(t, inError, 1, 2, nil, "request on the other session while the failed write's error is recorded")
+	f.requireFault(t, 0, 1, "image test write failure", "after the failed write unwind")
+	requireReturned(t, lifecycleClose(f.s), "Close")
 }
 
 func testImageUnwindAfterFailedWrite(t *testing.T, tc imageFailedWriteUnwindCase) {
@@ -837,37 +859,58 @@ func testImageRefusalAfterFailedWrite(t *testing.T, tc imageRefusalCase) {
 	requireReturned(t, lifecycleClose(f.s), "Close")
 }
 
-func testImageRefusalStopUnwind(t *testing.T, goexit bool) {
+func testImageRefusalStop(t *testing.T, stop string) {
 	f := newImageTestFixture(t, 2)
 	round := f.round(t, imageUnwindLimits(), 0, 1)
 	f.failOptionalWrite(t, 0)
-	p, c, free := f.peers[0], newImageHookCtx(), false
+	p, c, req := f.peers[0], newImageHookCtx(), f.s.imageRequester
+	var inst *imageInstance
+	var atStop [4]bool
 	c.onStop = func() {
-		if free = p.writeMu.TryLock(); free {
+		held := !req.mu.TryLock()
+		inst = currentLocked(req, imageTestAnchor, 1)
+		atStop = [4]bool{p.writeMu.TryLock(), held, inst != nil && inst.sendPhase == imageBeforeWrite, inst != nil && inst.pendingHeld}
+		if !held {
+			req.mu.Unlock()
+		}
+		if atStop[0] {
 			p.writeMu.Unlock()
 		}
-		imageUnwinder(goexit)()
+		if stop != "returns" {
+			imageUnwinder(stop == "exits")()
+		}
 	}
 	leases, calls, faults := f.leases(), f.conns[0].socketCalls(), f.faults()
-	requireImageUnwindReport(t, f.goRecovered(round, c, 0, 1), goexit)
-	requireEqual(t, f.request(round, context.Background(), 1, 1), imageResult{err: errImageAssignmentCurrent}, "request for the same start on the other session")
-	require(t, free, "writeMu held while the request stop of the refused request ran")
-	requireEqual(t, f.leases(), leases, "Service leases after the unwind report")
+	report := awaitImageResult(t, f.goRecovered(round, c, 0, 1), "refused request")
+	if stop == "returns" {
+		requireEqual(t, report, any(imageResult{expectedImageQuery(1, 1), net.ErrClosed}), "refused request")
+		requireImageResult(t, f.request(round, context.Background(), 0, 2), 2, 2, net.ErrClosed, "next request on the refused transport")
+	} else {
+		requireImageUnwindValue(t, report, stop == "exits")
+		requireEqual(t, f.request(round, context.Background(), 1, 1), imageResult{err: errImageAssignmentCurrent}, "request for the same start on the other session")
+	}
+	requireEqual(t, atStop, [4]bool{true, true, true, true}, "writeMu free, requester mutex held, send phase before the write and pending bytes held in the request stop")
+	requireEqual(t, f.leases(), leases, "Service leases after the refused request")
 	f.requireRequesterFree(t)
-	require(t, p.writeMu.TryLock(), "writeMu still held after the unwind report")
+	require(t, p.writeMu.TryLock(), "writeMu still held after the refused request")
 	p.writeMu.Unlock()
-	inst := f.instance(1)
-	f.requireUnwindInstance(t, round, inst)
-	req := f.lockRequester()
+	requireEqual(t, f.conns[0].socketCalls(), calls, "write deadlines, writes and closes after the refused request")
+	requireEqual(t, len(f.wires[0].bytes()), 0, "accepted bytes after the refused request")
+	f.requireFaultsKept(t, faults, "after the refused request")
+	f.lockRequester()
 	indexed, phase := p.imageSession.currentByID[1] == inst, inst.sendPhase
 	req.mu.Unlock()
-	require(t, indexed && phase == imageUnwound, "refused request after its stop unwound: indexed by ID=%v send phase=%d, want indexed and unwound", indexed, phase)
-	requireEqual(t, c.unwindFunctionCount(), 1, "registered functions after the stop call unwound")
-	requireEqual(t, f.conns[0].socketCalls(), calls, "write deadlines, writes and closes after the refused request unwound")
-	requireEqual(t, len(f.wires[0].bytes()), 0, "accepted bytes after the refused request unwound")
-	f.requireFaultsKept(t, faults, "after the refused request unwound")
-	wait, cancel := context.WithCancel(t.Context())
-	cancel()
-	requireImageAbsent(t, round, wait, 1, context.Canceled)
+	if stop == "returns" {
+		f.requireEnd(t, inst, net.ErrClosed, "refused request")
+		requireEqual(t, phase, imageBeforeWrite, "send phase of the refused request")
+		requireImageAbsent(t, round, t.Context(), 1, errImageNoAssignment)
+	} else {
+		f.requireUnwindInstance(t, round, inst)
+		require(t, indexed && phase == imageUnwound, "refused request after its stop unwound: indexed by ID=%v send phase=%d, want indexed and unwound", indexed, phase)
+		requireEqual(t, c.unwindFunctionCount(), 1, "registered functions after the stop call unwound")
+		wait, cancel := context.WithCancel(t.Context())
+		cancel()
+		requireImageAbsent(t, round, wait, 1, context.Canceled)
+	}
 	requireReturned(t, lifecycleClose(f.s), "Close")
 }
