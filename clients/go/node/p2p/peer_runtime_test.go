@@ -1532,6 +1532,21 @@ func TestBlockPrefixLatchedFrameErrorStopsBeforeReserving(t *testing.T) {
 			})
 		}
 	}
+	synctest.Test(t, func(t *testing.T) {
+		pr := newTrwProbe(t, true, true)
+		budget := newTestBudget(t, 1<<30)
+		pr.p.service.cfg.PeerRuntimeConfig.ReadDeadline = time.Second
+		pr.p.conn = &trwSlowConn{transportProbeConn: pr.conn, sleepAt: len(payload), armSleep: time.Second + time.Millisecond}
+		pr.conn.steps = []transportReadStep{{data: payload}}
+		timing := &postHandshakeFrameTiming{peer: pr.p}
+		timing.recordRead(wireHeaderSize)
+		must(t, timing.validatePayload(uint32(len(payload))), "validate")
+		reader := &compactFallbackReader{peer: pr.p, ctx: context.Background(), timing: timing, unrelated: true}
+		got, lease, err := readInboundBlockPayload(reader, frameHeader{Command: messageBlock, Size: uint32(len(payload)), Checksum: wireChecksum(payload)}, budget)
+		var partial partialFrameTimeoutError
+		require(t, got == nil && lease == nil && errors.As(err, &partial) && partial.part == "payload" && partial.read == 140, "expired prefix boundary = (%d, %v, %v)", len(got), lease, err)
+		requireUsed(t, budget, 0)
+	})
 }
 
 func TestBlockReservationChecksTheFrameDeadlineUnderTheBudgetMutex(t *testing.T) {
