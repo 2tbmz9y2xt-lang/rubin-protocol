@@ -117,7 +117,7 @@ func (t *postHandshakeFrameTiming) finishHeader(err error) error {
 	if t.deadlineErr != nil {
 		return t.deadlineErr
 	}
-	if frameDeadlineExpired(time.Now(), t.frameStart.Add(frameMinimumBudget)) {
+	if t.expired(time.Now()) {
 		return t.timeoutError("header", wireHeaderSize)
 	}
 	return err
@@ -453,7 +453,7 @@ func (p *peer) readSpecializedBlockTxnFrame(header frameHeader, reader *compactF
 // headerFillError returns the read error that came back with the bytes completing the header of a
 // nonempty frame within its cap, before any payload read (RUBIN_L1_P2P_AUX.md Section 2.1).
 func (p *peer) headerFillError(header frameHeader, reader *compactFallbackReader) error {
-	if reader.headerErr == nil || header.Size == 0 || header.Size > p.postHandshakePayloadCap()(header.Command) {
+	if reader.headerErr == nil || header.Size == 0 || header.Command != messageBlockTxn && header.Size > p.postHandshakePayloadCap()(header.Command) {
 		return nil
 	}
 	return payloadReadError(header.Size, 0, 0, reader.headerErr)
@@ -487,12 +487,25 @@ type compactFallbackReader struct {
 	lateBlockTxn *compactOutstandingRequest
 	// unrelated marks a validated payload of a command other than blocktxn.
 	unrelated bool
-	// headerErr is a read error other than a deadline expiry returned with header bytes.
+	// headerErr is a read error, other than a compact wake, returned with header bytes.
 	headerErr error
 }
 
-// terminalErr returns the frame's latched terminal transport error, if any.
-func (r *compactFallbackReader) terminalErr() error { return r.timing.deadlineErr }
+// terminalErr returns the frame's terminal transport error, first latching the frame timeout once
+// the frame deadline has passed.
+func (r *compactFallbackReader) terminalErr() error {
+	if r.timing.deadlineErr == nil && r.timing.expired(time.Now()) {
+		r.timing.deadlineErr = r.timing.expiredError()
+	}
+	return r.timing.deadlineErr
+}
+
+// fallbackWriteError is a failed compact fallback write other than a local close; the worker ends
+// with it, unlike a read EOF.
+type fallbackWriteError struct{ err error }
+
+func (e fallbackWriteError) Error() string { return "compact fallback write: " + e.err.Error() }
+func (e fallbackWriteError) Unwrap() error { return e.err }
 
 func (r *compactFallbackReader) Read(p []byte) (int, error) {
 	for {
@@ -531,10 +544,16 @@ func (r *compactFallbackReader) afterPositiveRead(n int, err error) error {
 	if wake {
 		return nil
 	}
-	if err != nil && !r.timing.validated && !errors.Is(err, os.ErrDeadlineExceeded) {
+	if err != nil && !r.timing.validated && !r.headerCompactWake(err) {
 		r.headerErr = err
 	}
 	return err
+}
+
+// headerCompactWake reports whether a deadline error returned with header bytes came from the
+// compact wait armed for that read rather than from the frame's own deadline.
+func (r *compactFallbackReader) headerCompactWake(err error) bool {
+	return errors.Is(err, os.ErrDeadlineExceeded) && !r.timing.wake.IsZero() && !time.Now().Before(r.timing.wake)
 }
 
 // compactWake reports whether a timeout returned with payload bytes of an unrelated frame came from
@@ -551,8 +570,11 @@ func (r *compactFallbackReader) compactWake(err error) bool {
 func (r *compactFallbackReader) sendCompactFallback() (bool, error) {
 	lateBlockTxn, committed, err := r.peer.sendExpiredCompactOutstandingFallback(r.ctx, r.timing.transportDeadline())
 	if err != nil {
-		if isReadTimeout(err) {
+		switch {
+		case isReadTimeout(err):
 			err = partialFrameTimeoutError{part: "fallback write", err: err}
+		case !errors.Is(err, net.ErrClosed):
+			err = fallbackWriteError{err: err}
 		}
 		r.timing.deadlineErr = err
 		return false, err
@@ -997,8 +1019,9 @@ func shouldIgnoreReadError(err error) bool {
 }
 
 func normalizeReadError(err error) error {
+	var writeErr fallbackWriteError
 	switch {
-	case errors.Is(err, errFallbackAfterFailedWrite):
+	case errors.Is(err, errFallbackAfterFailedWrite), errors.As(err, &writeErr):
 		return err
 	case errors.Is(err, io.EOF), errors.Is(err, net.ErrClosed):
 		return nil

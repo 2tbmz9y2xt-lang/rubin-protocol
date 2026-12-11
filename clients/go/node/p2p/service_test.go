@@ -2031,7 +2031,7 @@ func TestTxRequestWireQualification(t *testing.T) {
 		}
 	}
 
-	installed, reassigned, registered, currentAssigns := false, false, false, 0
+	installed, reassigned, registered, currentAssigns, sentAssigns := false, false, false, 0, 0
 	ast.Inspect(p2pFunction(t, "service_peer_lifecycle.go", "handleConn").Body, func(n ast.Node) bool {
 		if as, ok := n.(*ast.AssignStmt); ok && len(as.Lhs) == 1 && types.ExprString(as.Lhs[0]) == "current" {
 			currentAssigns++
@@ -2047,12 +2047,18 @@ func TestTxRequestWireQualification(t *testing.T) {
 		}
 		if as, ok := n.(*ast.AssignStmt); ok {
 			for _, lhs := range as.Lhs {
-				reassigned = reassigned || strings.Contains(types.ExprString(lhs), "txRelay")
+				name := types.ExprString(lhs)
+				reassigned = reassigned || strings.Contains(name, "txRelay")
+				for _, sent := range []string{"localVersion", "state"} {
+					if name == sent || strings.HasPrefix(name, sent+".") {
+						sentAssigns++
+					}
+				}
 			}
 		}
 		return true
 	})
-	if !installed || reassigned || !registered || currentAssigns != 1 {
+	if !installed || reassigned || !registered || currentAssigns != 1 || sentAssigns != 2 {
 		t.Fatal("handleConn's peer literal does not derive txRelay from the sent local version and the handshake state")
 	}
 }
