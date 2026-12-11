@@ -2099,3 +2099,151 @@ func TestTreeImageEntryCloneOriginV1(t *testing.T) {
 		}
 	}
 }
+
+// A borrowed descriptor can still be changed by its owner after the first replay.
+func TestTreeImageEntryOriginAfterCloneV1(t *testing.T) {
+	for _, followBorrowed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("followBorrowed=%t", followBorrowed), func(t *testing.T) {
+			s, _, id := treeNativeStore(t)
+			o := reservationOwner(t, MinReservationLimit)
+			a := tiFirstInstallAuthority(t, nil)
+			owned := bytes.Clone(a)
+			chain, genesis := [32]byte{1}, [32]byte{2}
+			changed := genesis
+			changed[31] ^= 1
+			replacement := tiFirstInstallAuthority(t, func(a *TreeAuthorityV1) { a.Authority.Replay.Target.GenesisHash = changed })
+			good := tiCgoStream(t, id, chain, genesis)
+			other := tiCgoStream(t, id, chain, changed)
+			pass := 0
+			pub := tiFirstInstallPub(a, good, nil)
+			pub.Replay = func(_ *Reader, yield func(TreeImageRecordV1) error) error {
+				pass++
+				if pass == 1 {
+					if err := tiYieldStream(good, yield); err != nil {
+						return err
+					}
+					copy(a, replacement)
+					return nil
+				}
+				if followBorrowed {
+					return tiYieldStream(other, yield)
+				}
+				return tiYieldStream(good, yield)
+			}
+			var out tiOutcome
+			ev, err := FixtureSelectedDamage(s, o, SelectedDamageProbeOnly, 0, nil, func() { out = tircCallPublicationV1(s, o, 0, pub) })
+			mustEnvironment(t, err)
+			if followBorrowed {
+				entryTerminalV1(t, s, o, out, CommitTruthOld, UpdateStagePrewrite)
+				tiInvalidBatch(t, out.r.err)
+				if pass != 2 || ev.BeginWrite != 1 || ev.Commits != 0 {
+					t.Fatalf("passes=%d events=%+v", pass, ev)
+				}
+				return
+			}
+			marker := errors.New("next planner")
+			next := tiCall(s, o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) { return TreeImagePublicationV1{}, marker })
+			if !sameError(tiReturned(t, next), marker) {
+				t.Fatal("store did not admit next planner")
+			}
+			tircAssertCommittedV1(t, out.r)
+			entryRawV1(t, s, 0, []byte{2}, owned)
+			for i := range 2 {
+				entryRawV1(t, s, 0, tiMetaKey9(0x11, uint64(i+1)), good[5].Rows[i].Literal)
+			}
+		})
+	}
+}
+
+func TestTreeImageEntryRoleOriginV1(t *testing.T) {
+	for _, field := range []string{"database", "chain", "genesis"} {
+		for _, role := range []string{"current", "lag", "both"} {
+			t.Run(field+"/"+role, func(t *testing.T) {
+				s, _, id := treeNativeStore(t)
+				o := reservationOwner(t, MinReservationLimit)
+				a := tiFirstInstallAuthority(t, nil)
+				db, chain, genesis := id, [32]byte{1}, [32]byte{2}
+				recs := tiCgoStream(t, id, chain, genesis)
+				switch field {
+				case "database":
+					db[31] ^= 1
+				case "chain":
+					chain[31] ^= 1
+				case "genesis":
+					genesis[31] ^= 1
+				}
+				lit := tiPreGenesisBinding(t, db, chain, genesis)
+				pair := &recs[5]
+				if role != "lag" {
+					pair.Rows[0].Literal = lit
+				}
+				if role != "current" {
+					pair.Rows[1].Literal = bytes.Clone(lit)
+				}
+				pub := tiFirstInstallPub(a, recs, nil)
+				var atBinding bool
+				var bindingErr error
+				pub.Replay = func(_ *Reader, yield func(TreeImageRecordV1) error) error {
+					if err := tiYieldStream(recs[:5], yield); err != nil {
+						return err
+					}
+					atBinding = true
+					bindingErr = yield(*pair)
+					return bindingErr
+				}
+				var out tiOutcome
+				ev, err := FixtureSelectedDamage(s, o, SelectedDamageProbeOnly, 0, nil, func() { out = tircCallPublicationV1(s, o, 0, pub) })
+				mustEnvironment(t, err)
+				out.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
+				tiInvalidBatch(t, out.r.err)
+				tiInvalidBatch(t, bindingErr)
+				if !atBinding || ev.BeginWrite != 0 || ev.Commits != 0 {
+					t.Fatalf("binding=%t events=%+v", atBinding, ev)
+				}
+			})
+		}
+	}
+}
+
+func TestTreeImageEntryOriginBeforeBindingPutV1(t *testing.T) {
+	s, _, id := treeNativeStore(t)
+	o := reservationOwner(t, MinReservationLimit)
+	a := tiFirstInstallAuthority(t, nil)
+	good := tiCgoStream(t, id, [32]byte{1}, [32]byte{2})
+	bad := tiCgoStream(t, id, [32]byte{1}, [32]byte{2, 31: 1})
+	pub := tiFirstInstallPub(a, good, nil)
+	pass := 0
+	var writes, before, after uint64
+	var bindingErr error
+	pub.Replay = func(_ *Reader, yield func(TreeImageRecordV1) error) error {
+		pass++
+		if pass != 3 {
+			return tiYieldStream(good, yield)
+		}
+		if err := tiYieldStream(good[:5], yield); err != nil {
+			return err
+		}
+		before = writes
+		bindingErr = yield(bad[5])
+		after = writes
+		return bindingErr
+	}
+	var out tiOutcome
+	var observed PairReadObservation
+	var obsErr error
+	ev, err := FixtureSelectedDamage(s, o, SelectedDamageProbeOnly, 0, nil, func() {
+		observed, obsErr = FixturePairReadObservation(s, func(site uint32) {
+			if site == 3 {
+				writes++
+			}
+		}, func() { out = tircCallPublicationV1(s, o, 0, pub) })
+	})
+	mustEnvironment(t, err)
+	mustEnvironment(t, obsErr)
+	entryTerminalV1(t, s, o, out, CommitTruthOld, UpdateStageWriteStartedDefinitelyPrecommit)
+	tiInvalidBatch(t, out.r.err)
+	tiInvalidBatch(t, bindingErr)
+	if pass != 3 || before != 4 || after != 4 || observed.Writes != 4 || ev.Commits != 0 {
+		t.Fatalf("P%d: puts before/after binding=%d/%d total=%d commits=%d", pass, before, after, observed.Writes, ev.Commits)
+	}
+}
