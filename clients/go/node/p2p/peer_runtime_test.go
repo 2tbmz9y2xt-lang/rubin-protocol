@@ -1554,18 +1554,28 @@ func TestRunStartedFrameAfterTheOwnerDeclinesItsWake(t *testing.T) {
 		atWake []func(p *peer, ck *clock, cancel context.CancelFunc) // one per zero-byte wake returned at its armed deadline
 		keep   bool
 		sends  bool
+		// afterFrame: the fallback is written only after a read past the last wake, not at a wake
+		afterFrame bool
 	}{
-		{"owner a second before W", []func(*peer, *clock, context.CancelFunc){func(*peer, *clock, context.CancelFunc) {}}, true, false},
-		{"owner exactly at W", []func(*peer, *clock, context.CancelFunc){atW}, true, false},
-		{"owner at W, then strictly after W", []func(*peer, *clock, context.CancelFunc){atW, func(_ *peer, ck *clock, _ context.CancelFunc) { ck.advance(time.Nanosecond) }}, true, true},
+		{"owner a second before W", []func(*peer, *clock, context.CancelFunc){func(*peer, *clock, context.CancelFunc) {}}, true, false, false},
+		{"owner exactly at W", []func(*peer, *clock, context.CancelFunc){atW}, true, false, false},
+		{"owner at W, then strictly after W", []func(*peer, *clock, context.CancelFunc){atW, func(_ *peer, ck *clock, _ context.CancelFunc) { ck.advance(time.Nanosecond) }}, true, true, false},
+		{"owner clock passes W within the declining read", []func(*peer, *clock, context.CancelFunc){func(p *peer, ck *clock, _ context.CancelFunc) {
+			ck.advance(time.Second)
+			p.service.cfg.Now = func() time.Time {
+				now := ck.now
+				ck.advance(time.Nanosecond)
+				return now
+			}
+		}}, true, true, true},
 		{"request replaced", []func(*peer, *clock, context.CancelFunc){func(p *peer, _ *clock, _ context.CancelFunc) {
 			p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x22}))
-		}}, false, false},
-		{"request cleared", []func(*peer, *clock, context.CancelFunc){func(p *peer, _ *clock, _ context.CancelFunc) { p.clearCompactOutstandingRequest() }}, false, false},
+		}}, false, false, false},
+		{"request cleared", []func(*peer, *clock, context.CancelFunc){func(p *peer, _ *clock, _ context.CancelFunc) { p.clearCompactOutstandingRequest() }}, false, false, false},
 		{"run canceled at W", []func(*peer, *clock, context.CancelFunc){func(_ *peer, ck *clock, cancel context.CancelFunc) {
 			ck.advance(time.Second)
 			cancel()
-		}}, false, false},
+		}}, false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -1576,7 +1586,7 @@ func TestRunStartedFrameAfterTheOwnerDeclinesItsWake(t *testing.T) {
 				defer cancel()
 				ping := mustPeerRuntimeFrameBytes(t, p, message{Command: messagePing})
 				stop := transportReadStep{data: mustPeerRuntimeFrameBytes(t, p, message{Command: messageVersion})}
-				conn := &transportProbeConn{}
+				conn := &transportProbeConn{recordEvents: true}
 				conn.steps = []transportReadStep{{data: ping[:1]}}
 				for _, at := range tc.atWake {
 					conn.steps = append(conn.steps, transportReadStep{err: timeoutErr{}, after: func() {
@@ -1603,6 +1613,13 @@ func TestRunStartedFrameAfterTheOwnerDeclinesItsWake(t *testing.T) {
 				}
 				fallback := mustPeerRuntimeFrameBytes(t, p, message{Command: messageGetData, Payload: append([]byte{MSG_BLOCK}, make([]byte, 32)...)})
 				requireFirstGetDataBlock(t, p, written, [32]byte{0x11})
+				reads, wakeReads := 0, len(tc.atWake)+1
+				for _, ev := range conn.events[:max(slices.Index(conn.events, "write"), 0)] {
+					if ev == "read" {
+						reads++
+					}
+				}
+				require(t, reads >= wakeReads && (reads > wakeReads) == tc.afterFrame, "%d reads before the fallback write, %d through the last wake; want it after the frame: %v", reads, wakeReads, tc.afterFrame)
 				require(t, len(written) == len(fallback) && p.compact.outstanding == nil, "wrote %d bytes outstanding=%+v, want one fallback frame of %d bytes", len(written), p.compact.outstanding, len(fallback))
 			})
 		})

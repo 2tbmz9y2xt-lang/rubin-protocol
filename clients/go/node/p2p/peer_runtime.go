@@ -506,6 +506,8 @@ type compactFallbackReader struct {
 	unrelated bool
 	// headerErr is a read error, other than a compact wake, returned with header bytes.
 	headerErr error
+	// declined is the request the fallback owner found still waiting at the last compact wake.
+	declined *compactOutstandingRequest
 }
 
 // frameDeadline returns the frame's effective transport deadline.
@@ -555,12 +557,12 @@ func (r *compactFallbackReader) Read(p []byte) (int, error) {
 }
 
 // continuesFrame reports whether reading goes on after a zero-byte compact wake: the fallback
-// committed, or the fallback owner declined it in a started frame of a run that is not canceled
-// because the request that armed the wake is still outstanding and has not passed W on the owner's
-// clock; that frame keeps its original limits without credit for the zero bytes
+// committed, or, in a started frame of a run that is not canceled, the fallback owner declined it
+// because the request that armed the wake had not passed W on the owner's clock when that wake was
+// decided; that frame keeps its original limits without credit for the zero bytes
 // (RUBIN_L1_P2P_AUX.md Section 2.1.2).
 func (r *compactFallbackReader) continuesFrame(committed bool) bool {
-	return committed || !r.timing.frameStart.IsZero() && !peerRunContextDone(r.ctx) && r.peer.compactRequestWaiting(r.timing.wakeReq)
+	return committed || !r.timing.frameStart.IsZero() && !peerRunContextDone(r.ctx) && r.declined != nil && r.declined == r.timing.wakeReq
 }
 
 // afterPositiveRead records n bytes a read returned at returned once and returns the frame's terminal
@@ -602,9 +604,14 @@ func (r *compactFallbackReader) compactWake(err error, returned time.Time) bool 
 	return r.unrelated && r.timing.validated && r.fallbackWake(err, returned)
 }
 
-// sendCompactFallback sends the due compact fallback under the frame's transport deadline and, on
-// commit, records the late blocktxn request; a write timeout is a fallback-write frame timeout.
+// sendCompactFallback samples the owner's clock once: a request that has not passed W is recorded as
+// declined and nothing is sent; otherwise it sends the due compact fallback under the frame's transport
+// deadline and, on commit, records the late blocktxn request; a write timeout is a fallback-write
+// frame timeout.
 func (r *compactFallbackReader) sendCompactFallback() (bool, error) {
+	if r.declined = r.peer.waitingCompactOutstandingRequest(); r.declined != nil {
+		return false, nil
+	}
 	lateBlockTxn, committed, err := r.peer.sendExpiredCompactOutstandingFallback(r.ctx, r.timing.transportDeadline())
 	if err != nil {
 		switch {
