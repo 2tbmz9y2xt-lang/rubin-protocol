@@ -1220,6 +1220,8 @@ func tiAdmissionConcurrentReaderFailure(t *testing.T) {
 						select {
 						case <-started:
 						case <-done:
+						case <-time.After(10 * time.Second):
+							return errors.New("reader failed to start")
 						}
 						if unwind {
 							runtime.Goexit()
@@ -1227,7 +1229,14 @@ func tiAdmissionConcurrentReaderFailure(t *testing.T) {
 						return nil
 					}}, nil
 				})
-				<-done
+				if keptReader == nil {
+					t.Fatalf("Replay never started: returned=%t result=%+v", out.returned, out.r)
+				}
+				select {
+				case <-done:
+				case <-time.After(10 * time.Second):
+					t.Fatalf("reader failed to finish: returned=%t result=%+v", out.returned, out.r)
+				}
 				engine, direct := directTestEngineError(reqErr)
 				expiredReq := direct && engine.Class == EngineInvalidInput
 				if expiredReq {

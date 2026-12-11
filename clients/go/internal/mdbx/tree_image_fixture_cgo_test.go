@@ -3559,8 +3559,8 @@ func TestTreeImageEntryPhysicalCatalogV1(t *testing.T) {
 			}
 			raw := &Store{databaseID: id, config: environmentConfig()}
 			raw.format.Store(3)
-			mustEnvironment(t, raw.openEnvironment(path, environmentConfig()))
 			defer func() { _, err := raw.consume(nil); mustEnvironment(t, err) }()
+			mustEnvironment(t, raw.openEnvironment(path, environmentConfig()))
 			mustEnvironment(t, fixtureTreeOldV1(raw, func(old treeOldV1) error {
 				a, ok := old.(*treeAmendedV1)
 				if !ok {
@@ -3740,12 +3740,34 @@ func tiCatalogFaultOverlayV1(t *testing.T, child string) {
 	tiRunOverlayChildV1(t, child, file, []byte(s), "-tags=rubin_mdbx_fixture")
 }
 
+// Allow the OLD comparison to read 02 before faulting the NEW comparison.
+func tiSecondAuthorityFaultV1(t *testing.T, child string) {
+	t.Helper()
+	const file = "mdbx_cgo.go"
+	raw, err := os.ReadFile(file)
+	mustEnvironment(t, err)
+	const old = "if (li_old_fault && rubin_li.mode != 28 && rubin_li.gets == 1)"
+	if bytes.Count(raw, []byte(old)) != 1 {
+		t.Fatal("expected one first-get gate")
+	}
+	const next = "if ((li_read_fault || (li_old_fault && rubin_li.mode != 28)) && rubin_li.gets == 1)"
+	tiRunOverlayChildV1(t, child, file, bytes.Replace(raw, []byte(old), []byte(next), 1), "-tags=rubin_mdbx_fixture")
+}
+
 func TestTreeImageEntryCrossedNativeErrorV1(t *testing.T) {
 	const child = "RUBIN_TEST_IMAGE_CATALOG_IO"
-	for i, name := range []string{"main-stat", "main-open", "name-open", "name-flags", "authority"} {
+	for i, name := range []string{"main-stat", "main-open", "name-open", "name-flags", "authority", "authority-second"} {
 		t.Run(name, func(t *testing.T) {
 			key := byte(241 + i)
-			if name == "authority" {
+			wantGets := 1
+			if name == "authority-second" {
+				key = 2
+				wantGets = 2
+				if os.Getenv(child) != "1" {
+					tiSecondAuthorityFaultV1(t, child)
+					return
+				}
+			} else if name == "authority" {
 				key = 2
 			} else if os.Getenv(child) != "1" {
 				tiCatalogFaultOverlayV1(t, child)
@@ -3763,7 +3785,7 @@ func TestTreeImageEntryCrossedNativeErrorV1(t *testing.T) {
 			ce := thcAssertCommitUnknown(t, out.r, true)
 			treeNativeError(t, ce.ReadbackCause, operationUpdate, EngineIO, 5, "error 5", nil)
 			tircAssertCrossingCommitV1(t, s, out.r, CommitTruthUnknown, ce.ReadbackCause)
-			if n != 5 || ev.commits != 1 || ev.drift != 0 || ev.gets != 1 {
+			if n != 5 || ev.commits != 1 || ev.drift != 0 || int(ev.gets) != wantGets {
 				t.Fatal(n, ev)
 			}
 			tiTargetDiskV1(t, path, a, [2][]byte{})
