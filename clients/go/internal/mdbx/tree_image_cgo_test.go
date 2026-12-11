@@ -21,6 +21,37 @@ import (
 	"weak"
 )
 
+// Only a directly observed schema mismatch is a comparable catalog fact.
+func TestTreeImageCatalogObservationV1(t *testing.T) {
+	ioErr := nativeError(operationUpdate, codeEIO)
+	badDBI := nativeError(operationUpdate, codeBadDBI)
+	corrupt := nativeError(operationUpdate, codeCorrupted)
+	withCause := treeIntegrity(operationUpdate, ioErr)
+	measured := treeIntegrity(operationGet, nil)
+	wrapped := fmt.Errorf("catalog: %w", measured)
+	for _, tc := range []struct {
+		name                  string
+		input, wantErr, cause error
+		match                 bool
+	}{
+		{"equal", nil, nil, nil, true},
+		{"measured", measured, nil, nil, false},
+		{"measured-schema", treeIntegrity(operationUpdate, errSchema), nil, nil, false},
+		{"native-io", ioErr, ioErr, nil, false},
+		{"native-bad-dbi", badDBI, badDBI, nil, false},
+		{"native-corruption", corrupt, corrupt, nil, false},
+		{"unrelated-cause", withCause, withCause, ioErr, false},
+		{"wrapped", wrapped, wrapped, measured, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			match, err := imageCatalogObservationV1(tc.input)
+			if match != tc.match || !sameError(err, tc.wantErr) || !sameError(errors.Unwrap(err), tc.cause) {
+				t.Fatalf("observation = (%t, %v), want (%t, %v) with original cause %v", match, err, tc.match, tc.wantErr, tc.cause)
+			}
+		})
+	}
+}
+
 // tiOutcome is how one UpdateImageV1 call ended: returned with r, or unwound with the
 // recovered panic value (nil for Goexit). The rest is observed on the caller's account a
 // inside WithOperation, holding hold bytes (0 or 1), after the call returns or unwinds:

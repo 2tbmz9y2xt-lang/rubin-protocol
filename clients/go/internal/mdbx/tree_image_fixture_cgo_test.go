@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
 	"testing"
 	"weak"
 
@@ -3148,7 +3149,7 @@ func tiDestinationProposal(t *testing.T, name string) []byte {
 }
 
 func TestTreeImageEntryRetainedTargetV1(t *testing.T) {
-	for _, field := range []string{"chain", "genesis", "tip", "height", "work", "zero-chain", "zero-genesis", "outer-sequence", "intent-profile", "invalid-lag-disposition", "context-chain", "context-genesis", "unchanged"} {
+	for _, field := range []string{"chain", "genesis", "tip", "height", "work", "zero-chain", "zero-genesis", "outer-sequence", "intent-version", "intent-replacement-mode", "intent-profile", "invalid-lag-disposition", "context-chain", "context-genesis", "unchanged"} {
 		t.Run(field, func(t *testing.T) {
 			s, path, id := treeNativeStore(t)
 			o := reservationOwner(t, MinReservationLimit)
@@ -3172,6 +3173,12 @@ func TestTreeImageEntryRetainedTargetV1(t *testing.T) {
 				target.GenesisHash = [32]byte{}
 			case "outer-sequence":
 				a.Authority.NextGenerationID++
+			case "intent-version":
+				a.SourceIntent.Payload[0] = 2
+				copy((*imageorigin.Prefix)(a.Progress.Payload).Intent(), a.SourceIntent.Payload)
+			case "intent-replacement-mode":
+				a.SourceIntent.Payload[2] = 1
+				copy((*imageorigin.Prefix)(a.Progress.Payload).Intent(), a.SourceIntent.Payload)
 			case "intent-profile":
 				a.SourceIntent.Payload[3] = byte(StorageProfileArchiveV1)
 				copy((*imageorigin.Prefix)(a.Progress.Payload).Intent(), a.SourceIntent.Payload)
@@ -3432,6 +3439,32 @@ func TestTreeImageCrossedCatalogCountIOV1(t *testing.T) {
 	tiTargetDiskV1(t, path, auth, [2][]byte{})
 }
 
+// Go's CC setting is a command prefix: whitespace separates fields, and a
+// leading single or double quote quotes one field without shell expansion.
+func tiCompilerArgvV1(cc string) ([]string, error) {
+	const sep = " \t\n\r"
+	var argv []string
+	for cc = strings.TrimLeft(cc, sep); cc != ""; cc = strings.TrimLeft(cc, sep) {
+		var arg string
+		if q := cc[0]; q == '\'' || q == '"' {
+			var found bool
+			arg, cc, found = strings.Cut(cc[1:], string(q))
+			if !found {
+				return nil, errors.New("unterminated quoted CC argument")
+			}
+		} else if end := strings.IndexAny(cc, sep); end >= 0 {
+			arg, cc = cc[:end], cc[end:]
+		} else {
+			arg, cc = cc, ""
+		}
+		argv = append(argv, arg)
+	}
+	if len(argv) == 0 || argv[0] == "" {
+		return nil, errors.New("empty CC command")
+	}
+	return argv, nil
+}
+
 // A separate ordinary MDBX writer edits only a disposable test database.
 // This neither changes a Store handle nor introduces a hook in its Go/C bridge.
 func tiCatalogEditorV1(t *testing.T) string {
@@ -3454,7 +3487,11 @@ int main(int argc,char **argv){if(argc!=3)return 1;MDBX_env *env;MDBX_txn *txn;M
  if(rename){MDBX_val k={(void*)old,strlen(old)},v;if(mdbx_get(txn,main_db,&k,&v)!=MDBX_NOTFOUND)return 4;}
  CHECK(mdbx_txn_abort(txn));CHECK(mdbx_env_close(env));return 0;}`
 	mustEnvironment(t, os.WriteFile(src, []byte(program), 0o600))
-	cmd := exec.CommandContext(t.Context(), "cc", "-std=gnu11", "-pthread", "-I", lib, src, filepath.Join(lib, "mdbx.c"), "-o", bin)
+	cc, err := exec.CommandContext(t.Context(), "go", "env", "CC").Output()
+	mustEnvironment(t, err)
+	argv, err := tiCompilerArgvV1(string(cc))
+	mustEnvironment(t, err)
+	cmd := exec.CommandContext(t.Context(), argv[0], append(argv[1:], "-std=gnu11", "-pthread", "-I", lib, src, filepath.Join(lib, "mdbx.c"), "-o", bin)...)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build catalog editor: %v\n%s", err, out)
 	}
