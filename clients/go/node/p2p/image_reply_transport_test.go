@@ -1819,8 +1819,8 @@ func TestImageReplyTransportFrameTail(t *testing.T) {
 			conn := &transportProbeConn{
 				steps: []transportReadStep{
 					{data: hdr},
-					{data: payload[:streamReadChunkBytes]},
-					{err: timeoutErr{}, after: func() { ck.advance(compactOutstandingRequestTTL + time.Second) }},
+					{data: payload[:streamReadChunkBytes], after: func() { ck.advance(compactOutstandingRequestTTL - time.Second) }},
+					{err: timeoutErr{}, after: func() { ck.advance(2 * time.Second) }},
 					{data: payload[streamReadChunkBytes:]},
 					{data: lateBlockTxn},
 					{data: pingFrame},

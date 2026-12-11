@@ -68,21 +68,22 @@ func (t *postHandshakeFrameTiming) beforeRead() error {
 	return t.armReadDeadline(true)
 }
 
-func (t *postHandshakeFrameTiming) recordRead(n int) {
+// recordRead counts n bytes a read returned at at, latches the frame timeout when at is past the
+// frame deadline that governed the read and, when rearm is set, arms the next read.
+func (t *postHandshakeFrameTiming) recordRead(n int, at time.Time, rearm bool) {
 	if n <= 0 {
 		return
 	}
-	now := time.Now()
-	late := t.expired(now)
+	late := t.expired(at)
 	if t.frameStart.IsZero() {
-		t.frameStart = now
+		t.frameStart = at
 	}
-	t.lastProgress = now
+	t.lastProgress = at
 	t.bytesRead += n
 	if late && t.deadlineErr == nil {
 		t.deadlineErr = t.expiredError()
 	}
-	if t.deadlineErr != nil {
+	if t.deadlineErr != nil || !rearm {
 		return
 	}
 	if err := t.armReadDeadline(true); err != nil {
@@ -460,14 +461,20 @@ func (p *peer) readSpecializedBlockTxnFrame(header frameHeader, reader *compactF
 // nonempty frame, before any payload read, unless the header alone already exceeds the command cap
 // of the path that reads it (RUBIN_L1_P2P_AUX.md Section 2.1).
 func (p *peer) headerFillError(header frameHeader, reader *compactFallbackReader, lateBlockTxn *compactOutstandingRequest) error {
-	if reader.headerErr == nil || header.Size == 0 {
-		return nil
-	}
-	specialized := header.Command == messageBlockTxn && (lateBlockTxn != nil || p.acceptsBlockTxnResponses())
-	if !specialized && header.Size > p.postHandshakePayloadCap()(header.Command) {
+	if reader.headerErr == nil || header.Size == 0 || p.headerExceedsCap(header, lateBlockTxn) {
 		return nil
 	}
 	return payloadReadError(header.Size, 0, 0, reader.headerErr)
+}
+
+// headerExceedsCap reports whether the path that reads this frame rejects its declared size from the
+// header alone: the command cap, or for a blocktxn with neither an active request nor a late token
+// the 32-byte hash-only limit.
+func (p *peer) headerExceedsCap(header frameHeader, lateBlockTxn *compactOutstandingRequest) bool {
+	if header.Command == messageBlockTxn && (lateBlockTxn != nil || p.acceptsBlockTxnResponses()) {
+		return lateBlockTxn == nil && p.blockTxnPayloadCap() == 0 && header.Size > blockTxnHashPayloadBytes
+	}
+	return header.Size > p.postHandshakePayloadCap()(header.Command)
 }
 
 func normalizeNestedPartialFrameTimeout(err error) error {
@@ -527,14 +534,15 @@ func (r *compactFallbackReader) Read(p []byte) (int, error) {
 			return 0, err
 		}
 		n, err := r.peer.conn.Read(p)
+		returned := time.Now()
 		if n > 0 {
-			return n, r.afterPositiveRead(n, err)
+			return n, r.afterPositiveRead(n, err, returned)
 		}
-		if r.timing.expired(time.Now()) {
+		if r.timing.expired(returned) {
 			r.timing.deadlineErr = r.timing.expiredError()
 			return 0, r.timing.deadlineErr
 		}
-		if !r.canRecoverReadTimeout(err) {
+		if !r.zeroByteWake(err) {
 			return n, err
 		}
 		committed, sendErr := r.sendCompactFallback()
@@ -547,13 +555,13 @@ func (r *compactFallbackReader) Read(p []byte) (int, error) {
 	}
 }
 
-// afterPositiveRead records n read bytes once and returns the frame's terminal error latched by that
-// read, else nil for a compact wake, else err; the wake itself writes nothing.
-func (r *compactFallbackReader) afterPositiveRead(n int, err error) error {
-	returned := time.Now()
+// afterPositiveRead records n bytes a read returned at returned once and returns the frame's terminal
+// error latched by that read, else nil for a compact wake, else err; the wake itself writes nothing,
+// and a read that ends with another error arms no further read.
+func (r *compactFallbackReader) afterPositiveRead(n int, err error, returned time.Time) error {
 	wake := r.compactWake(err, returned)
 	headerWake := !r.timing.validated && r.armedWake(err, returned)
-	r.timing.recordRead(n)
+	r.timing.recordRead(n, returned, err == nil || wake)
 	if r.timing.deadlineErr != nil {
 		return r.timing.deadlineErr
 	}
@@ -564,6 +572,13 @@ func (r *compactFallbackReader) afterPositiveRead(n int, err error) error {
 		r.headerErr = err
 	}
 	return err
+}
+
+// zeroByteWake reports whether a read that returned no bytes expired the compact wait armed for it,
+// strictly before the transport deadline, before the fallback was sent; whether that wait has passed
+// W is the fallback owner's strict check (RUBIN_L1_P2P_AUX.md Section 2.1.2).
+func (r *compactFallbackReader) zeroByteWake(err error) bool {
+	return r.canRecoverReadTimeout(err) && !r.timing.wake.IsZero()
 }
 
 // armedWake reports whether a deadline error that a read returned at returned came from the compact
