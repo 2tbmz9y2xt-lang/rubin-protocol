@@ -11,6 +11,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -1594,8 +1595,8 @@ func TestRefusedFallbackChargeReleasedAtPeerExit(t *testing.T) {
 	s.cfg.EnableCompactReceive = true
 	s.cfg.PeerRuntimeConfig.ReadDeadline = 0
 	s.cfg.PeerRuntimeConfig.WriteDeadline = 100 * time.Millisecond
-	ck := &clock{now: time.Now()}
-	s.cfg.Now = func() time.Time { return ck.now }
+	var ahead atomic.Int64
+	s.cfg.Now = func() time.Time { return time.Now().Add(time.Duration(ahead.Load())) }
 	cfg := s.cfg.PeerRuntimeConfig
 	local, remote := net.Pipe()
 	defer func() { _ = remote.Close() }()
@@ -1625,7 +1626,7 @@ func TestRefusedFallbackChargeReleasedAtPeerExit(t *testing.T) {
 	s.peersMu.RUnlock()
 	require(t, p != nil, "peer %q is not registered", addr)
 	require(t, p.send(messagePing, nil) != nil && p.writeTerminal.Load(), "an unread ping did not fail the stream")
-	ck.advance(compactOutstandingRequestTTL + time.Second)
+	ahead.Store(int64(compactOutstandingRequestTTL + time.Second))
 	_, err := s.inboundBudget.TryReserveOrSubscribe(s.inboundBudget.limit - before)
 	require(t, err != nil, "the request charge was free before the peer exited")
 	must(t, writeFrame(remote, networkMagic(cfg.Network), message{Command: messagePong}, cfg.MaxMessageSize), "write pong")
