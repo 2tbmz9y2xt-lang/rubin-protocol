@@ -160,14 +160,15 @@ func (e *treePublicEntryV1) runFirstInstallV1(publication *TreeImagePublicationV
 	}
 	authorityBytes := bytes.Clone(publication.Authority)
 	publication.Authority = nil
-	if fiOK, ok := admitImageDescriptorRawV1(1, authorityBytes); !ok || !fiOK {
+	origin, firstOK, ok := inspectImageAuthorityV1(1, authorityBytes)
+	if !ok || !firstOK {
 		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, updateInvalidBatch(), false)
 	}
-	w, unwind, err := e.runFirstInstallPreflightV1(publication, authorityBytes)
+	w, unwind, err := e.runFirstInstallPreflightV1(publication, authorityBytes, origin)
 	if err != nil || unwind.kind != 0 {
 		return CommitTruthOld, UpdateStagePrewrite, -1, unwind, err
 	}
-	return e.commitImageStateV1(&treeImageStateV1{store: s, publication: publication, authorityBytes: authorityBytes, limit: w})
+	return e.commitImageStateV1(&treeImageStateV1{store: s, origin: origin, publication: publication, authorityBytes: authorityBytes, limit: w})
 }
 
 type treeImageStateV1 struct {
@@ -185,6 +186,7 @@ type treeImageStateV1 struct {
 	commitBox      treeImageCommitBoxV1
 	done           bool
 	committed      bool
+	origin         treeImageOriginV1
 }
 
 var imageOwnedRanks = [4]uint8{1, 2, 7, 8}
@@ -258,8 +260,8 @@ func (st *treeImageStateV1) runSectionPassesV1(e *treePublicEntryV1, newReader f
 }
 
 // runImageSectionPassV1 runs one Replay pass in treeSectionV1, aborts on unwind or failure, and returns whether it passed.
-func (st *treeImageStateV1) runImageSectionPassV1(newReader func() *Reader, onAdmit func(*sync.Mutex, TreeImageRecordV1) (bool, error), tail func() error) bool {
-	unwind, err, _ := runImageReplayPassV1(st.store.databaseID, st.publication, newReader, onAdmit, func(p error, _ bool) {
+func (st *treeImageStateV1) runImageSectionPassV1(newReader func() *Reader, onAdmit imageRowAdmissionV1, tail func() error) bool {
+	unwind, err, _ := st.origin.runImageReplayPassV1(st.publication, newReader, onAdmit, func(p error, _ bool) {
 		st.recorded = p
 	})
 	if unwind.kind == 0 && err == nil {
@@ -371,7 +373,7 @@ func (st *treeImageStateV1) runP5TruthV1(newReader func() *Reader, ops treeImage
 		oldOK, newOK, err = evalImageRecordP5V1(rec, guardOldEqualV1(mu, ops), oldOK, newOK)
 		return err != nil, err
 	}
-	unwind, primary, _ := runImageReplayPassV1(st.store.databaseID, st.publication, newReader, onAdmit, func(p error, _ bool) {
+	unwind, primary, _ := st.origin.runImageReplayPassV1(st.publication, newReader, onAdmit, func(p error, _ bool) {
 		st.commitBox.recorded = p
 	})
 	if unwind.kind != 0 || primary != nil {
@@ -504,14 +506,14 @@ func guardOldEqualV1(mu *sync.Mutex, ops treeImageReadOpsV1) treeImageReadOpsV1 
 
 // runFirstInstallPreflightV1 runs preflight on ORIGINAL OLD, funding consulted OLD images and
 // target literals as the work-read high-water bound, then finishes with meta key 0x02 and the 16-range window before sealing it.
-func (e *treePublicEntryV1) runFirstInstallPreflightV1(publication *TreeImagePublicationV1, authorityBytes []byte) (uint64, treeUnwindV1, error) {
+func (e *treePublicEntryV1) runFirstInstallPreflightV1(publication *TreeImagePublicationV1, authorityBytes []byte, origin treeImageOriginV1) (uint64, treeUnwindV1, error) {
 	s := e.store
 	budget := &treePairReadBudgetV1{ledger: treeAccountLedgerV1{e.hold}}
 	newReader := func() *Reader { return s.newUpdateReaderV1(e.old) }
 	onAdmit := func(mu *sync.Mutex, rec TreeImageRecordV1) (bool, error) {
 		return e.fundImageRecordP1V1(mu, budget, rec)
 	}
-	unwind, primary, infra := runImageReplayPassV1(s.databaseID, publication, newReader, onAdmit, func(p error, goInfra bool) {
+	unwind, primary, infra := origin.runImageReplayPassV1(publication, newReader, onAdmit, func(p error, goInfra bool) {
 		_ = s.abortReadLocked(e.old, p, goInfra)
 	})
 	if unwind.kind != 0 || primary != nil {
@@ -558,9 +560,9 @@ type treeImageStreamV1 interface {
 }
 
 // runImageReplayPassV1 runs one Tag 1 Replay pass with fresh expiring Reader and sink admission guards.
-func runImageReplayPassV1(dbID [32]byte, publication *TreeImagePublicationV1, newReader func() *Reader, onAdmit func(*sync.Mutex, TreeImageRecordV1) (bool, error), onGoexit func(error, bool)) (treeUnwindV1, error, bool) {
+func (origin treeImageOriginV1) runImageReplayPassV1(publication *TreeImagePublicationV1, newReader func() *Reader, onAdmit imageRowAdmissionV1, onGoexit func(error, bool)) (treeUnwindV1, error, bool) {
 	reader := newReader()
-	stream := &treeImageStreamLaw{databaseID: dbID, limit: publication.RecordLimit}
+	stream := &treeImageStreamLaw{databaseID: reader.databaseID, origin: origin, limit: publication.RecordLimit}
 	sink := &treeImageSinkV1{stream: stream, onAdmit: func(rec TreeImageRecordV1) (bool, error) {
 		return onAdmit(&reader.getMu, rec)
 	}}
@@ -597,6 +599,8 @@ func runImageSinkPassV1(reader *Reader, sink *treeImageSinkV1, publication *Tree
 	}
 	return treeUnwindV1{}, nil, false
 }
+
+type imageRowAdmissionV1 func(*sync.Mutex, TreeImageRecordV1) (bool, error)
 
 // finishImagePassV1 retires Reader after Replay closure and combines provider, Reader, and sink failures without duplicating identical Reader failures.
 func finishImagePassV1(reader *Reader, refusal error, sinkInfra bool, providerErr error) (error, bool) {

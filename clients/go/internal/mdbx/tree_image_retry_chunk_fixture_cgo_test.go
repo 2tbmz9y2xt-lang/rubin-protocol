@@ -360,9 +360,9 @@ func tircAssertCrossingCommitV1(t *testing.T, s *Store, result tsResult, truth C
 func TestTreeImageFirstInstallFixtureReadbackPhysicalBoundV1(t *testing.T) {
 	s, _, dbID := treeNativeStore(t)
 	auth, key := tiAuthoritySized(t, 512, nil), [16]byte{7: 5, 15: 1}
-	pub := tiFirstInstallPub(auth, tiCgoStream(t, dbID, [32]byte{11}, [32]byte{12}), nil)
+	pub := tiFirstInstallPub(auth, tiCgoStream(t, dbID, [32]byte{1}, [32]byte{2}), nil)
 	mustEnvironment(t, FixtureSeedRawRow(s, 2, key[:], make([]byte, 65600)))
-	st, result := treeImageStateV1{store: s, publication: &pub, authorityBytes: auth}, tsResult{index: -1}
+	st, result := treeImageStateV1{store: s, origin: treeImageOriginV1{[32]byte{1}, [32]byte{2}}, publication: &pub, authorityBytes: auth}, tsResult{index: -1}
 	var sectionErr error
 	ev, err := fixtureLargeFault(s, 12, 0, []byte{2}, func() {
 		s.operations.Lock()
@@ -1212,5 +1212,32 @@ func TestTreeImageRetryChunkFixtureReadbackCausesAndUnwindV1(t *testing.T) {
 			tsExpiredReader(t, keptReader)
 			tiCheckYieldExpired(t, s, o, keptYield, tiLawToCgoRecord(tircCounterRec(5, 6, true, two16)))
 		})
+	}
+}
+
+// entryTerminalV1 must be the first Store operation after a consumed attempt.
+func entryTerminalV1(t *testing.T, s *Store, o *OperationReservationOwner, out tiOutcome, truth CommitTruth, stage UpdateStage) {
+	t.Helper()
+	called := false
+	next := tiCall(s, o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) {
+		called = true
+		return TreeImagePublicationV1{}, errors.New("unexpected planner")
+	})
+	out.r.tuple(t, truth, stage, -1)
+	if err := tiReturnedAt(t, next, truth); called || err == nil || !sameError(err, out.r.err) {
+		t.Fatalf("next IMAGE error %v, want retained %v", err, out.r.err)
+	}
+	out.wantCharged = true
+	tiAccountKept(t, out)
+	if reservationLive(o) != 0 {
+		t.Fatal("entry hold retained")
+	}
+}
+
+func entryRawV1(t *testing.T, s *Store, rank uint8, key, value []byte) {
+	t.Helper()
+	ok, err := FixtureRawRowEqual(s, rank, key, value)
+	if !ok || err != nil {
+		t.Fatalf("physical rank %d key %x: not equal to %x (%v)", rank, key, value, err)
 	}
 }

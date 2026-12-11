@@ -13,11 +13,20 @@ const treeImageAfterDelete, treeImageModeRetry, treeImageModeChunk uint8 = 1, 2,
 
 // admitImageDescriptorRawV1 validates raw without heap allocation and checks Tag 1 first-install law.
 func admitImageDescriptorRawV1(tag uint8, raw []byte) (bool, bool) {
+	_, firstOK, ok := inspectImageAuthorityV1(tag, raw)
+	return firstOK, ok
+}
+
+func inspectImageAuthorityV1(tag uint8, raw []byte) (treeImageOriginV1, bool, bool) {
 	var control authorityDecodeControl
 	var inspection authorityInspection
 	control.ordinary.Cursor, control.ordinary.CapturedSelectedSide, control.ordinary.CarriedCleanup, control.ordinary.RecordedFailure, control.failure.FailedBlockHash = &control.cursor, &control.selected, &control.cleanup, &control.failure, &control.hash
 	next, err := decodeTreeAuthorityV1(raw, &control, &inspection)
-	return err == nil && tag == 1 && treeImageAdmitEnvelopeV1(next), err == nil
+	if err != nil || tag != 1 || !treeImageAdmitEnvelopeV1(next) {
+		return treeImageOriginV1{}, false, err == nil
+	}
+	target := next.Authority.Replay.Target
+	return treeImageOriginV1{target.ChainID, target.GenesisHash}, true, true
 }
 
 // treeImageAdmitPresentRawPairV1 validates borrowed OLD/NEW Authority bytes without heap allocation and derives target mode/roles.

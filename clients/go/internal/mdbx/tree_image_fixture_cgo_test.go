@@ -1108,7 +1108,7 @@ func tiFlattenJoin(err error, out []error) []error {
 
 func TestTreeImageTruthV1(t *testing.T) {
 	auth512 := tiAuthoritySized(t, 512, nil)
-	chainID, genesisHash := [32]byte{11}, [32]byte{12}
+	chainID, genesisHash := [32]byte{1}, [32]byte{2}
 
 	t.Run("crossing evaluation", func(t *testing.T) {
 		var rank1RangeCalls, rank8RangeCalls uint32
@@ -1357,7 +1357,7 @@ func TestTreeImageTruthV1(t *testing.T) {
 					}
 					return baseOld(dbi, key)
 				}
-				st := &treeImageStateV1{store: s, publication: &pub, authorityBytes: auth512}
+				st := &treeImageStateV1{store: s, origin: treeImageOriginV1{[32]byte{1}, [32]byte{2}}, publication: &pub, authorityBytes: auth512}
 				gotTruth, gotUnwind, gotErr = st.runP5TruthV1(func() *Reader { return s.newUpdateReaderV1(amended.old) }, ops)
 				return nil
 			})
@@ -1972,6 +1972,130 @@ func tiCheckOutcomePart(t *testing.T, outcome string, got, wantPrimary error) {
 	default:
 		if any(got) != any(wantPrimary) {
 			t.Fatalf("outcome=%s got=%v want=%v", outcome, got, wantPrimary)
+		}
+	}
+}
+
+func TestTreeImageEntryFirstOriginV1(t *testing.T) {
+	for _, component := range []string{"chain", "genesis"} {
+		for phase := 1; phase <= 5; phase++ {
+			t.Run(fmt.Sprintf("%s/P%d", component, phase), func(t *testing.T) {
+				s, path, id := treeNativeStore(t)
+				o := reservationOwner(t, MinReservationLimit)
+				chain, genesis := [32]byte{0xac}, [32]byte{0xbd}
+				auth := tiFirstInstallAuthority(t, func(a *TreeAuthorityV1) {
+					a.Authority.Replay.Target.ChainID, a.Authority.Replay.Target.GenesisHash = chain, genesis
+				})
+				good := tiCgoStream(t, id, chain, genesis)
+				if component == "chain" {
+					chain[31]++
+				} else {
+					genesis[31]++
+				}
+				bad := tiCgoStream(t, id, chain, genesis)
+				pass := 0
+				pub := tiFirstInstallPub(auth, good, nil)
+				pub.Replay = func(_ *Reader, yield func(TreeImageRecordV1) error) error {
+					pass++
+					if pass == phase {
+						return tiYieldStream(bad, yield)
+					}
+					return tiYieldStream(good, yield)
+				}
+				var out tiOutcome
+				run := func() { out = tircCallPublicationV1(s, o, 0, pub) }
+				if phase == 5 {
+					ev, err := fixtureLargeFault(s, 12, 0, []byte{2}, run)
+					entryTerminalV1(t, s, o, out, CommitTruthUnknown, UpdateStageCommitMayHaveCrossed)
+					mustEnvironment(t, err)
+					if ev.commits != 1 || ev.drift != 0 {
+						t.Fatal(ev)
+					}
+					ce := thcAssertCommitUnknown(t, out.r, true)
+					tiInvalidBatch(t, ce.ReadbackCause)
+					tircAssertCrossingCommitV1(t, s, out.r, CommitTruthUnknown, ce.ReadbackCause)
+					r, err := OpenTreeV1(path, environmentConfig(), id)
+					mustEnvironment(t, err)
+					defer r.Close()
+					entryRawV1(t, r, 0, []byte{2}, auth)
+				} else {
+					ev, err := FixtureSelectedDamage(s, o, SelectedDamageProbeOnly, 0, nil, run)
+					if phase == 1 {
+						clean := tircCallPublicationV1(s, o, 0, tiFirstInstallPub(auth, good, nil))
+						tircAssertCommittedV1(t, clean.r)
+						out.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
+						out.wantCharged = true
+						tiAccountKept(t, out)
+						entryRawV1(t, s, 0, []byte{2}, auth)
+						for i := range 2 {
+							entryRawV1(t, s, 0, tiMetaKey9(0x11, uint64(i+1)), good[5].Rows[i].Literal)
+						}
+					} else {
+						stage := UpdateStagePrewrite
+						if phase > 2 {
+							stage = UpdateStageWriteStartedDefinitelyPrecommit
+						}
+						entryTerminalV1(t, s, o, out, CommitTruthOld, stage)
+					}
+					tiInvalidBatch(t, out.r.err)
+					mustEnvironment(t, err)
+					wantWrite := uint64(1)
+					if phase == 1 {
+						wantWrite = 0
+					}
+					if ev.BeginWrite != wantWrite || ev.Commits != 0 {
+						t.Fatal(ev)
+					}
+				}
+				if pass != phase {
+					t.Fatalf("passes=%d, want %d", pass, phase)
+				}
+			})
+		}
+	}
+}
+
+func TestTreeImageEntryCloneOriginV1(t *testing.T) {
+	for _, matchClone := range []bool{false, true} {
+		s, _, id := treeNativeStore(t)
+		o := reservationOwner(t, MinReservationLimit)
+		a := tiFirstInstallAuthority(t, nil)
+		chain, genesis := [32]byte{1}, [32]byte{2}
+		changed := genesis
+		changed[31] ^= 1
+		replacement := tiFirstInstallAuthority(t, func(a *TreeAuthorityV1) { a.Authority.Replay.Target.GenesisHash = changed })
+		if matchClone {
+			genesis = changed
+		}
+		pub := tiFirstInstallPub(a, tiCgoStream(t, id, chain, genesis), nil)
+		var out tiOutcome
+		post, swapped := false, false
+		obs, err := FixturePairReadObservation(s, func(site uint32) {
+			if site == 1 && post && !swapped {
+				swapped = true
+				copy(a, replacement)
+			}
+		}, func() {
+			out = tiCall(s, o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) { post = true; return pub, nil })
+		})
+		marker := errors.New("next planner")
+		next := tiCall(s, o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) { return TreeImagePublicationV1{}, marker })
+		if !sameError(tiReturned(t, next), marker) {
+			t.Fatal("unexpected terminal handle")
+		}
+		mustEnvironment(t, err)
+		if !swapped {
+			t.Fatal("clone boundary not reached")
+		}
+		if matchClone {
+			tircAssertCommittedV1(t, out.r)
+			entryRawV1(t, s, 0, []byte{2}, replacement)
+		} else {
+			tiInvalidBatch(t, out.r.err)
+			out.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
+			if obs.Writes != 0 {
+				t.Fatal(obs)
+			}
 		}
 	}
 }
