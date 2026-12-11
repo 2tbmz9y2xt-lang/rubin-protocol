@@ -1250,12 +1250,16 @@ func TestRunRejectsNonDevnetWithoutGenesisFileBeforeDataDirCreate(t *testing.T) 
 		t.Fatalf("WriteFile(blocker): %v", err)
 	}
 
-	for _, tc := range []struct{ name, network, limit string }{
-		{"mainnet_default", "mainnet", ""},
-		{"mainnet_below_min", "mainnet", "805306367"},
-		{"testnet_below_min", "testnet", "805306367"},
-		{"mainnet_one", "mainnet", "1"},
-		{"testnet_one", "testnet", "1"},
+	for _, tc := range []struct {
+		name, network, limit string
+		payout               bool
+	}{
+		{"mainnet_default", "mainnet", "", false},
+		{"mainnet_below_min", "mainnet", "805306367", false},
+		{"testnet_below_min", "testnet", "805306367", false},
+		{"mainnet_one", "mainnet", "1", false},
+		{"testnet_one", "testnet", "1", false},
+		{"testnet_one_with_payout", "testnet", "1", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			datadir := blocker
@@ -1265,6 +1269,9 @@ func TestRunRejectsNonDevnetWithoutGenesisFileBeforeDataDirCreate(t *testing.T) 
 			args := []string{"--network", tc.network, "--datadir", datadir}
 			if tc.limit != "" {
 				args = append(args, "--create-store", "--storage-reservation-limit", tc.limit)
+			}
+			if tc.payout {
+				args = append(args, "--mine-address", strings.Repeat("36", 32))
 			}
 			var stderr bytes.Buffer
 			code := run(args, io.Discard, &stderr)
@@ -4826,13 +4833,21 @@ func checkMinerConfigAssignments(t *testing.T, fset *token.FileSet, fn *ast.Func
 	if len(recv.Names) != 1 || reservationSyntax(t, recv.Type) != "*Miner" {
 		return
 	}
-	cfg := recv.Names[0].Name + ".cfg"
+	name := recv.Names[0].Name
+	cfg := name + ".cfg"
 	for n := range ast.Preorder(fn.Body) {
 		switch e := n.(type) {
 		case *ast.AssignStmt:
 			for _, lhs := range e.Lhs {
-				if reservationSyntax(t, ast.Unparen(lhs)) == cfg {
+				expr := ast.Unparen(lhs)
+				switch reservationSyntax(t, expr) {
+				case cfg:
 					t.Errorf("retained Miner config reassigned at %v", fset.Position(lhs.Pos()))
+				case name:
+					t.Errorf("Miner receiver rebound at %v", fset.Position(lhs.Pos()))
+				}
+				if deref, ok := expr.(*ast.StarExpr); ok && reservationSyntax(t, ast.Unparen(deref.X)) == name {
+					t.Errorf("retained Miner receiver overwritten at %v", fset.Position(lhs.Pos()))
 				}
 			}
 		case *ast.UnaryExpr:
