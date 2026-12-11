@@ -360,6 +360,14 @@ func (p *peer) handleExpiredCompactOutstanding(ctx context.Context) (bool, error
 	return true, p.send(messageGetData, body)
 }
 
+// compactRequestWaiting reports whether req is still the outstanding compact request and has not
+// passed its expiry on the owner's clock.
+func (p *peer) compactRequestWaiting(req *compactOutstandingRequest) bool {
+	p.compactMu.Lock()
+	defer p.compactMu.Unlock()
+	return req != nil && p.compact.outstanding == req && !p.compactOutstandingRequestExpiredLocked()
+}
+
 func (p *peer) compactOutstandingExpiry() (time.Time, bool) {
 	p.compactMu.Lock()
 	defer p.compactMu.Unlock()

@@ -1547,6 +1547,90 @@ func TestRunZeroByteTimeoutInAStartedFrameWakesOnlyAtItsArmedW(t *testing.T) {
 	}
 }
 
+func TestRunStartedFrameAfterTheOwnerDeclinesItsWake(t *testing.T) {
+	atW := func(_ *peer, ck *clock, _ context.CancelFunc) { ck.advance(time.Second) }
+	for _, tc := range []struct {
+		name   string
+		atWake []func(p *peer, ck *clock, cancel context.CancelFunc) // one per zero-byte wake returned at its armed deadline
+		keep   bool
+		sends  bool
+	}{
+		{"owner a second before W", []func(*peer, *clock, context.CancelFunc){func(*peer, *clock, context.CancelFunc) {}}, true, false},
+		{"owner exactly at W", []func(*peer, *clock, context.CancelFunc){atW}, true, false},
+		{"owner at W, then strictly after W", []func(*peer, *clock, context.CancelFunc){atW, func(_ *peer, ck *clock, _ context.CancelFunc) { ck.advance(time.Nanosecond) }}, true, true},
+		{"request replaced", []func(*peer, *clock, context.CancelFunc){func(p *peer, _ *clock, _ context.CancelFunc) {
+			p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x22}))
+		}}, false, false},
+		{"request cleared", []func(*peer, *clock, context.CancelFunc){func(p *peer, _ *clock, _ context.CancelFunc) { p.clearCompactOutstandingRequest() }}, false, false},
+		{"run cancelled at W", []func(*peer, *clock, context.CancelFunc){func(_ *peer, ck *clock, cancel context.CancelFunc) {
+			ck.advance(time.Second)
+			cancel()
+		}}, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p, ck := setupCompactFallbackPeer(t)
+				p.service.cfg.PeerRuntimeConfig.ReadDeadline = 0
+				ck.advance(compactOutstandingRequestTTL - time.Second)
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				ping := mustPeerRuntimeFrameBytes(t, p, message{Command: messagePing})
+				stop := transportReadStep{data: mustPeerRuntimeFrameBytes(t, p, message{Command: messageVersion})}
+				conn := &transportProbeConn{}
+				conn.steps = []transportReadStep{{data: ping[:1]}}
+				for _, at := range tc.atWake {
+					conn.steps = append(conn.steps, transportReadStep{err: timeoutErr{}, after: func() {
+						reachDeadline(conn.deadlines)
+						at(p, ck, cancel)
+					}})
+				}
+				conn.steps = append(conn.steps, transportReadStep{data: ping[1:]}, stop)
+				p.conn = conn
+				err := p.run(ctx)
+				written := bytes.Join(conn.writes, nil)
+				if !tc.keep {
+					var partial partialFrameTimeoutError
+					require(t, errors.As(err, &partial) && partial.part == "header" && partial.read == 1, "run err=%v, want a header timeout after one byte", err)
+					require(t, len(written) == 0 && conn.stepIdx == 2, "writes=%d step=%d, want no fallback and no further read", len(written), conn.stepIdx)
+					return
+				}
+				require(t, err != nil && err.Error() == "invalid version message after handshake" && conn.stepIdx == len(conn.steps),
+					"run err=%v step=%d, want the started frame and the stop frame read", err, conn.stepIdx)
+				if !tc.sends {
+					require(t, len(written) == 0 && p.compact.outstanding != nil && p.compact.outstanding.BlockHash == [32]byte{0x11},
+						"writes=%d outstanding=%+v, want no fallback and the request kept", len(written), p.compact.outstanding)
+					return
+				}
+				fallback := mustPeerRuntimeFrameBytes(t, p, message{Command: messageGetData, Payload: append([]byte{MSG_BLOCK}, make([]byte, 32)...)})
+				requireFirstGetDataBlock(t, p, written, [32]byte{0x11})
+				require(t, len(written) == len(fallback) && p.compact.outstanding == nil, "wrote %d bytes outstanding=%+v, want one fallback frame of %d bytes", len(written), p.compact.outstanding, len(fallback))
+			})
+		})
+	}
+
+	t.Run("repeated declines keep the frame's own deadline", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			p, ck := setupCompactFallbackPeer(t)
+			p.service.cfg.PeerRuntimeConfig.ReadDeadline = 5 * time.Second
+			ck.advance(compactOutstandingRequestTTL - time.Second)
+			start := time.Now()
+			ping := mustPeerRuntimeFrameBytes(t, p, message{Command: messagePing})
+			conn := &transportProbeConn{}
+			conn.steps = []transportReadStep{{data: ping[:1]}}
+			for range 10 {
+				conn.steps = append(conn.steps, transportReadStep{err: timeoutErr{}, after: func() { reachDeadline(conn.deadlines) }})
+			}
+			p.conn = conn
+			err := p.run(context.Background())
+			var partial partialFrameTimeoutError
+			require(t, errors.As(err, &partial) && partial.part == "header" && partial.read == 1, "run err=%v, want a header timeout after one byte", err)
+			last := conn.deadlines[len(conn.deadlines)-1]
+			require(t, last.Equal(start.Add(5*time.Second)) && conn.stepIdx == 6 && len(conn.writes) == 0,
+				"last deadline %v step=%d writes=%d, want the frame's stall deadline after four declined wakes", last.Sub(start), conn.stepIdx, len(conn.writes))
+		})
+	})
+}
+
 func TestRunKeepsStartedHeaderAliveAcrossCompactExpiry(t *testing.T) {
 	p, ck := setupCompactFallbackPeer(t)
 	p.service.cfg.PeerRuntimeConfig.ReadDeadline = 0
@@ -3635,6 +3719,23 @@ func TestTxRequestWireTransport(t *testing.T) {
 				armed := pr.conn.deadlines[len(pr.conn.deadlines)-1]
 				require(t, idle.Equal(wake) && timing.wake.Equal(wake) && armed.Equal(wake), "idle %v frame %v armed %v, want W + 1ns = %v", idle, timing.wake, armed, wake)
 			}
+		})
+	})
+
+	t.Run("compact wake at W and at a tie with the idle deadline", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			pr := newTrwProbe(t, true, true)
+			ck := &clock{now: time.Now()}
+			pr.p.service.cfg.Now = func() time.Time { return ck.now }
+			pr.p.service.cfg.PeerRuntimeConfig.ReadDeadline = time.Second
+			pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x87}))
+			ck.advance(compactOutstandingRequestTTL - time.Second + time.Nanosecond)
+			now := time.Now()
+			deadline, wake := pr.p.readDeadlineAt(now, true)
+			require(t, deadline.Equal(now.Add(time.Second)) && wake.IsZero(), "tie: deadline %v wake %v, want the idle deadline without a wake", deadline.Sub(now), wake)
+			ck.advance(time.Second - time.Nanosecond)
+			at, _, ok := pr.p.compactWakeAt()
+			require(t, ok && at.Equal(now.Add(time.Nanosecond)), "owner at W: wake %v, want W + 1ns", at.Sub(now))
 		})
 	})
 

@@ -56,6 +56,8 @@ type postHandshakeFrameTiming struct {
 	// wake is the compact wait deadline armed for the next read when it is earlier than the
 	// transport deadline, else zero.
 	wake time.Time
+	// wakeReq is the outstanding compact request whose expiry armed wake in armReadDeadline.
+	wakeReq *compactOutstandingRequest
 }
 
 func (t *postHandshakeFrameTiming) beforeRead() error {
@@ -144,11 +146,8 @@ func (t *postHandshakeFrameTiming) finishPayload(err error) error {
 }
 
 func (t *postHandshakeFrameTiming) finishSpecializedPayload(err error) error {
-	if t.deadlineErr != nil {
-		return t.deadlineErr
-	}
-	if t.validated && frameDeadlineExpired(time.Now(), t.transportDeadline()) {
-		return t.timeoutError("payload", wireHeaderSize+int(t.payloadSize))
+	if deadlineErr := t.complete(); deadlineErr != nil {
+		return deadlineErr
 	}
 	return err
 }
@@ -158,11 +157,11 @@ func (t *postHandshakeFrameTiming) armReadDeadline(includeCompact bool) error {
 	if frameDeadlineExpired(time.Now(), deadline) {
 		return t.expiredError()
 	}
-	t.wake = time.Time{}
+	t.wake, t.wakeReq = time.Time{}, nil
 	if includeCompact {
-		if compactDeadline, ok := t.peer.compactWakeAt(); ok {
+		if compactDeadline, req, ok := t.peer.compactWakeAt(); ok {
 			if compactDeadline.Before(deadline) {
-				t.wake = compactDeadline
+				t.wake, t.wakeReq = compactDeadline, req
 			}
 			deadline = earlierDeadline(deadline, compactDeadline)
 		}
@@ -181,20 +180,24 @@ func (t *postHandshakeFrameTiming) expired(now time.Time) bool {
 	return !t.frameStart.IsZero() && frameDeadlineExpired(now, t.transportDeadline())
 }
 
-// compactWakeAt returns the wall time of the first instant after the outstanding compact request's
+// compactWakeAt returns the outstanding compact request and the wall time of the first instant after its
 // W: the owner clock's remaining time, taken first, added to a wall instant taken after it, or that
 // instant once W has passed (RUBIN_L1_P2P_AUX.md Section 2.1.2).
-func (p *peer) compactWakeAt() (time.Time, bool) {
-	expiry, ok := p.compactOutstandingExpiry()
-	if !ok {
-		return time.Time{}, false
+func (p *peer) compactWakeAt() (time.Time, *compactOutstandingRequest, bool) {
+	p.compactMu.Lock()
+	req := p.compact.outstanding
+	if req == nil || req.ExpiresAt.IsZero() {
+		p.compactMu.Unlock()
+		return time.Time{}, nil, false
 	}
+	expiry := req.ExpiresAt
+	p.compactMu.Unlock()
 	remaining := expiry.Sub(p.service.cfg.Now())
 	wallNow := time.Now()
 	if remaining < 0 {
-		return wallNow, true
+		return wallNow, req, true
 	}
-	return wallNow.Add(remaining + time.Nanosecond), true
+	return wallNow.Add(remaining + time.Nanosecond), req, true
 }
 
 func (t *postHandshakeFrameTiming) transportDeadline() time.Time {
@@ -545,10 +548,18 @@ func (r *compactFallbackReader) Read(p []byte) (int, error) {
 		if sendErr != nil {
 			return 0, sendErr
 		}
-		if !committed {
+		if !committed && !r.keepsFrameAtW() {
 			return n, err
 		}
 	}
+}
+
+// keepsFrameAtW reports whether a started frame of a run that is not cancelled keeps reading, under
+// its original limits and without credit for the zero bytes, after the fallback owner declined its
+// compact wake because the request that armed it is still outstanding and has not passed W on the
+// owner's clock (RUBIN_L1_P2P_AUX.md Section 2.1.2).
+func (r *compactFallbackReader) keepsFrameAtW() bool {
+	return !r.timing.frameStart.IsZero() && !peerRunContextDone(r.ctx) && r.peer.compactRequestWaiting(r.timing.wakeReq)
 }
 
 // afterPositiveRead records n bytes a read returned at returned once and returns the frame's terminal
@@ -912,7 +923,7 @@ func (p *peer) readDeadlineAt(wallNow time.Time, includeCompact bool) (deadline,
 		deadline = wallNow.Add(idle)
 	}
 	if includeCompact {
-		if compactDeadline, ok := p.compactWakeAt(); ok && (deadline.IsZero() || compactDeadline.Before(deadline)) {
+		if compactDeadline, _, ok := p.compactWakeAt(); ok && (deadline.IsZero() || compactDeadline.Before(deadline)) {
 			return compactDeadline, compactDeadline
 		}
 	}
