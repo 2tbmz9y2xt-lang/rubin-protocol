@@ -2225,8 +2225,13 @@ func TestTreeImageEntryOriginAfterCloneV1(t *testing.T) {
 }
 
 func TestTreeImageEntryRoleOriginV1(t *testing.T) {
-	for _, field := range []string{"database", "chain", "genesis", "zero-database", "zero-chain", "zero-genesis"} {
-		for _, role := range []string{"current", "lag", "both"} {
+	for _, field := range []string{"database", "chain", "genesis", "zero-database", "zero-chain", "zero-genesis", "descriptor-zero-chain", "descriptor-zero-genesis"} {
+		roles := []string{"current", "lag", "both"}
+		if field == "descriptor-zero-chain" || field == "descriptor-zero-genesis" {
+			// Equal, nonzero literals isolate the descriptor comparison from pair equality.
+			roles = []string{"both"}
+		}
+		for _, role := range roles {
 			t.Run(field+"/"+role, func(t *testing.T) {
 				s, _, id := treeNativeStore(t)
 				o := reservationOwner(t, MinReservationLimit)
@@ -2234,6 +2239,16 @@ func TestTreeImageEntryRoleOriginV1(t *testing.T) {
 				db, chain, genesis := id, [32]byte{1}, [32]byte{2}
 				recs := tiCgoStream(t, id, chain, genesis)
 				switch field {
+				case "descriptor-zero-chain", "descriptor-zero-genesis":
+					auth, err := DecodeTreeAuthorityV1(a)
+					mustEnvironment(t, err)
+					if field == "descriptor-zero-chain" {
+						auth.Authority.Replay.Target.ChainID = [32]byte{}
+					} else {
+						auth.Authority.Replay.Target.GenesisHash = [32]byte{}
+					}
+					a, err = auth.Encode()
+					mustEnvironment(t, err)
 				case "zero-database": // Also forbidden by the root-binding codec.
 					db = [32]byte{}
 				case "zero-chain":
