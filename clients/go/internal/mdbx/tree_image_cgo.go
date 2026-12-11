@@ -114,7 +114,7 @@ func (e *treePublicEntryV1) publicationDispatchV1(lane bool, saved error, public
 		return e.dispatchPresentImageV1(oldRaw, inspectedHash, publication)
 	}
 	if firstInstallOK {
-		return e.runFirstInstallV1(publication)
+		return e.runFirstInstallV1(publication, inspectedHash)
 	}
 	publication.Authority = nil
 	return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, updateInvalidBatch(), false)
@@ -146,8 +146,8 @@ func imageFixedBytesV1(authorityBytes uint64) (uint64, error) {
 }
 
 // runFirstInstallV1 grows fixed hold bytes from Authority length, clones Authority strictly after growth,
-// re-validates the owned copy, runs preflight, and proceeds to section execution.
-func (e *treePublicEntryV1) runFirstInstallV1(publication *TreeImagePublicationV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
+// checks that the admitted bytes survived transfer, re-validates the owned copy, runs preflight, and proceeds to section execution.
+func (e *treePublicEntryV1) runFirstInstallV1(publication *TreeImagePublicationV1, inspectedHash [32]byte) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
 	s := e.store
 	fixedBytes, err := imageFixedBytesV1(uint64(len(publication.Authority)))
 	if err != nil {
@@ -161,7 +161,7 @@ func (e *treePublicEntryV1) runFirstInstallV1(publication *TreeImagePublicationV
 	authorityBytes := bytes.Clone(publication.Authority)
 	publication.Authority = nil
 	origin, firstOK, ok := inspectImageAuthorityV1(1, authorityBytes)
-	if !ok || !firstOK {
+	if sha3.Sum256(authorityBytes) != inspectedHash || !ok || !firstOK {
 		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, updateInvalidBatch(), false)
 	}
 	w, unwind, err := e.runFirstInstallPreflightV1(publication, authorityBytes, origin)
@@ -276,7 +276,7 @@ func (st *treeImageStateV1) runImageSectionPassV1(newReader func() *Reader, onAd
 	return true
 }
 
-// runP2V1 verifies write_txn matches ORIGINAL OLD for records, absent key 0x02, and 16 owned ranges.
+// runP2V1 verifies write_txn matches ORIGINAL OLD for records, absent authority and target bindings, and 16 owned ranges.
 func (st *treeImageStateV1) runP2V1(newReader func() *Reader) bool {
 	const diag = "OLD/write snapshot mismatch"
 	t := st.section
@@ -287,9 +287,22 @@ func (st *treeImageStateV1) runP2V1(newReader func() *Reader) bool {
 		if err := t.oldMatchV1(TreeSchemaV1DBIs()[0], []byte{2}, diag); err != nil {
 			return err
 		}
-		return checkImageRangesEmptyV1(t, diag)
+		return checkFirstInstallTailV1(t, diag)
 	}
 	return st.runImageSectionPassV1(newReader, onAdmit, tail)
+}
+
+// First-install allocates targets 3 and 4 for construction, without root bindings.
+var firstInstallTargetBindingKeysV1 = [2][9]byte{{0x11, 8: 3}, {0x11, 8: 4}}
+
+func checkFirstInstallTailV1(t *treeSectionV1, diag string) error {
+	meta := TreeSchemaV1DBIs()[0]
+	for i := range firstInstallTargetBindingKeysV1 {
+		if err := t.matchImageRowV1(meta, firstInstallTargetBindingKeysV1[i][:], nil, false, diag); err != nil {
+			return err
+		}
+	}
+	return checkImageRangesEmptyV1(t, diag)
 }
 
 // checkPairOldV1 checks write_txn against ORIGINAL OLD under mu for one admitted record's keys.
@@ -335,7 +348,7 @@ func (st *treeImageStateV1) writePairV1(rec TreeImageRecordV1) (bool, error) {
 	return false, nil
 }
 
-// runP4V1 verifies candidate write_txn matches expected records, key 0x02, and 16 empty ranges.
+// runP4V1 verifies candidate write_txn matches expected records, key 0x02, absent target bindings and 16 empty ranges.
 func (st *treeImageStateV1) runP4V1(newReader func() *Reader) bool {
 	const diag = "final update image mismatch"
 	t := st.section
@@ -346,7 +359,7 @@ func (st *treeImageStateV1) runP4V1(newReader func() *Reader) bool {
 		if err := t.matchLiteralV1(TreeSchemaV1DBIs()[0], []byte{2}, st.authorityBytes, diag); err != nil {
 			return err
 		}
-		return checkImageRangesEmptyV1(t, diag)
+		return checkFirstInstallTailV1(t, diag)
 	}
 	return st.runImageSectionPassV1(newReader, onAdmit, tail)
 }
@@ -429,7 +442,7 @@ func evalImageRowP5V1(row Mutation, ops treeImageReadOpsV1, oldOK, newOK bool) (
 	return oldOK && eqOld, newOK && eqNew, nil
 }
 
-// evalImageTailP5V1 checks BOTH predicates on meta key 0x02 and across 16 owned ranges.
+// evalImageTailP5V1 checks BOTH predicates on authority, absent target bindings and the 16 owned ranges.
 func evalImageTailP5V1(authorityBytes []byte, ops treeImageReadOpsV1, oldOK, newOK bool) (bool, bool, error) {
 	meta := TreeSchemaV1DBIs()[0]
 	eqOld, err := ops.oldEqual(meta, []byte{2})
@@ -440,12 +453,26 @@ func evalImageTailP5V1(authorityBytes []byte, ops treeImageReadOpsV1, oldOK, new
 	if err != nil {
 		return false, false, err
 	}
-	oldOK, newOK = oldOK && eqOld, newOK && eqNew
-	rangesOK, err := allImageRangesEmptyV1(ops.rangeEmpty)
+	empty, err := firstInstallEmptyP5V1(meta, ops)
 	if err != nil {
 		return false, false, err
 	}
-	return oldOK && rangesOK, newOK && rangesOK, nil
+	return oldOK && eqOld && empty, newOK && eqNew && empty, nil
+}
+
+// Both truths require the same empty construction bindings and ranges. An
+// inequality rules out equality, not a native error on a later observation.
+func firstInstallEmptyP5V1(meta DBI, ops treeImageReadOpsV1) (bool, error) {
+	targetsOK := true
+	for i := range firstInstallTargetBindingKeysV1 {
+		absent, err := ops.newAbsentEqual(meta, firstInstallTargetBindingKeysV1[i][:])
+		if err != nil {
+			return false, err
+		}
+		targetsOK = targetsOK && absent
+	}
+	rangesOK, err := allImageRangesEmptyV1(ops.rangeEmpty)
+	return targetsOK && rangesOK, err
 }
 
 // allImageRangesEmptyV1 scans ranks 1, 2, 7, and 8 for generations 1..4 without early exit.
