@@ -32,13 +32,28 @@ type Target struct {
 type Intent [IntentBytes]byte
 
 const (
-	chainStart   = 248
-	genesisStart = chainStart + 32
-	tipStart     = genesisStart + 32
-	heightStart  = tipStart + 32
-	workStart    = heightStart + 8
-	targetEnd    = workStart + 40
+	contextChainStart   = 40
+	contextGenesisStart = contextChainStart + 32
+	contextOriginEnd    = contextGenesisStart + 32
+	chainStart          = 248
+	genesisStart        = chainStart + 32
+	tipStart            = genesisStart + 32
+	heightStart         = tipStart + 32
+	workStart           = heightStart + 8
+	targetEnd           = workStart + 40
 )
+
+func (i *Intent) ContextChainID() *[32]byte {
+	return (*[32]byte)(i[contextChainStart:contextGenesisStart])
+}
+
+func (i *Intent) ContextGenesisHash() *[32]byte {
+	return (*[32]byte)(i[contextGenesisStart:contextOriginEnd])
+}
+
+func (i *Intent) matchesTarget(t Target) bool {
+	return i.Target() == t && *i.ContextChainID() == t.ChainID && *i.ContextGenesisHash() == t.GenesisHash
+}
 
 func (i *Intent) Target() Target {
 	return Target{[32]byte(i[chainStart:genesisStart]), [32]byte(i[genesisStart:tipStart]), [32]byte(i[tipStart:heightStart]), binary.BigEndian.Uint64(i[heightStart:workStart]), [40]byte(i[workStart:targetEnd])}
@@ -53,8 +68,9 @@ func (i *Intent) SetTarget(t Target) {
 }
 
 // InitialDestination projects an empty PARTIAL checkpoint. The two intent
-// copies must match. Zero means absent or invalid, never a Store identity. Only the identity and initial wire shape are qualified;
-// the application codec remains responsible for intent and checkpoint meaning.
+// copies must match, and the retained context and target must agree with the
+// outer target. Zero means absent or invalid, never a Store identity. The
+// application codec still owns intent and checkpoint semantics.
 func InitialDestination(intent, checkpoint []byte, profile byte, archive bool, outer Target) [32]byte {
 	tail := 2 // empty right-edge count
 	if archive {
@@ -68,7 +84,7 @@ func InitialDestination(intent, checkpoint []byte, profile byte, archive bool, o
 		return [32]byte{}
 	}
 	id := *p.Destination()
-	if id != [32]byte(intent[IntentDatabaseOffset:]) || (*Intent)(intent).Target() != outer {
+	if id != [32]byte(intent[IntentDatabaseOffset:]) || !(*Intent)(intent).matchesTarget(outer) {
 		return [32]byte{}
 	}
 	return id

@@ -25,7 +25,7 @@ const (
 
 var (
 	imageZero36            [36]byte
-	intent32Offsets        = [8]int{imageorigin.IntentDatabaseOffset, 40, 72, 104, 136, 176, 400, 432}
+	intent32Offsets        = [6]int{imageorigin.IntentDatabaseOffset, 104, 136, 176, 400, 432}
 	imageSupplyCheckpoints = [23]uint64{
 		0, 1083876617751836, 1928000475782431, 2585404719057033, 3097391597480055, 3496127331785242, 3806662996882005, 4048508387200494, 4236857744109832, 4383544353275380, 4497783985741073, 4586753890357208,
 		4656043713482160, 4710006675557896, 4752033067669314, 4784763250853628, 4810253540108655, 4830105394974811, 4845566033246903, 4857606789004648, 4866984137899891, 4874287223691594, 4879974871947317,
@@ -198,8 +198,8 @@ func (intent ImageSourceIntentV1) Validate() error {
 	return nil
 }
 
-func intent32Ptrs(in *ImageSourceIntentV1) [8]*[32]byte {
-	return [8]*[32]byte{&in.DatabaseID, &in.Context.ChainID, &in.Context.GenesisHash, &in.Context.LawPinDigest, &in.Context.ReleasePinDigest, &in.Context.PinBlockHash, &in.Base.BlockHash, &in.Base.UTXORoot}
+func intent32Ptrs(in *ImageSourceIntentV1) [6]*[32]byte {
+	return [6]*[32]byte{&in.DatabaseID, &in.Context.LawPinDigest, &in.Context.ReleasePinDigest, &in.Context.PinBlockHash, &in.Base.BlockHash, &in.Base.UTXORoot}
 }
 
 func appendImageSourceIntent(out []byte, intent ImageSourceIntentV1) []byte {
@@ -218,7 +218,9 @@ func putImageSourceIntent(buf []byte, intent ImageSourceIntentV1) {
 	binary.BigEndian.PutUint16(buf[38:40], intent.Context.HeaderBytes)
 	binary.BigEndian.PutUint64(buf[168:176], intent.Context.PinHeight)
 	copy(buf[208:248], intent.Context.MinChainWork[:])
-	(*imageorigin.Intent)(buf).SetTarget(imageorigin.Target(intent.Target))
+	wire := (*imageorigin.Intent)(buf)
+	*wire.ContextChainID(), *wire.ContextGenesisHash() = intent.Context.ChainID, intent.Context.GenesisHash
+	wire.SetTarget(imageorigin.Target(intent.Target))
 	binary.BigEndian.PutUint64(buf[392:400], intent.Base.Height)
 	for i, ptr := range intent32Ptrs(&intent) {
 		copy(buf[intent32Offsets[i]:intent32Offsets[i]+32], ptr[:])
@@ -238,13 +240,15 @@ func DecodeImageSourceIntentV1(raw []byte) (ImageSourceIntentV1, error) {
 	if len(raw) != imageSourceIntentEncodedLen {
 		return ImageSourceIntentV1{}, errImageIntentInvalid
 	}
+	wire := (*imageorigin.Intent)(raw)
 	intent := ImageSourceIntentV1{
 		Version: raw[0], Replacement: raw[1] == 1, ReplacementMode: ImageReplacementModeV1(raw[2]),
 		Profile: mdbx.StorageProfileV1(raw[3]), LagDisposition: ImageLagDispositionV1(raw[4]),
 		Context: ImageContextV1{CommitmentVersion: raw[37], HeaderBytes: binary.BigEndian.Uint16(raw[38:40]), PinHeight: binary.BigEndian.Uint64(raw[168:176])},
-		Target:  mdbx.RecoveryTargetV1((*imageorigin.Intent)(raw).Target()),
+		Target:  mdbx.RecoveryTargetV1(wire.Target()),
 		Base:    ImageBaseV1{Height: binary.BigEndian.Uint64(raw[392:400])},
 	}
+	intent.Context.ChainID, intent.Context.GenesisHash = *wire.ContextChainID(), *wire.ContextGenesisHash()
 	copy(intent.Context.MinChainWork[:], raw[208:248])
 	for i, ptr := range intent32Ptrs(&intent) {
 		copy(ptr[:], raw[intent32Offsets[i]:intent32Offsets[i]+32])

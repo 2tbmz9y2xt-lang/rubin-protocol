@@ -3116,7 +3116,7 @@ func tiDestinationProposal(t *testing.T, name string) []byte {
 }
 
 func TestTreeImageEntryRetainedTargetV1(t *testing.T) {
-	for _, field := range []string{"chain", "genesis", "tip", "height", "work", "zero-chain", "zero-genesis", "outer-sequence", "intent-profile", "unchanged"} {
+	for _, field := range []string{"chain", "genesis", "tip", "height", "work", "zero-chain", "zero-genesis", "outer-sequence", "intent-profile", "context-chain", "context-genesis", "unchanged"} {
 		t.Run(field, func(t *testing.T) {
 			s, path, id := treeNativeStore(t)
 			o := reservationOwner(t, MinReservationLimit)
@@ -3143,6 +3143,14 @@ func TestTreeImageEntryRetainedTargetV1(t *testing.T) {
 			case "intent-profile":
 				a.SourceIntent.Payload[3] = byte(StorageProfileArchiveV1)
 				copy((*imageorigin.Prefix)(a.Progress.Payload).Intent(), a.SourceIntent.Payload)
+			case "context-chain", "context-genesis":
+				intent := (*imageorigin.Intent)(a.SourceIntent.Payload)
+				fieldBytes := intent.ContextChainID()
+				if field == "context-genesis" {
+					fieldBytes = intent.ContextGenesisHash()
+				}
+				fieldBytes[31] ^= 1
+				copy((*imageorigin.Prefix)(a.Progress.Payload).Intent(), intent[:])
 			}
 			raw, err := a.Encode()
 			mustEnvironment(t, err)

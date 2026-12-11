@@ -552,7 +552,7 @@ func TestImageRestartTargetAgreementV1(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, field := range []string{"chain", "genesis", "tip", "height", "work", "unchanged"} {
+	for _, field := range []string{"chain", "genesis", "tip", "height", "work", "context-chain", "context-genesis", "unchanged"} {
 		t.Run(field, func(t *testing.T) {
 			tree, err := mdbx.DecodeTreeAuthorityV1(raw)
 			if err != nil {
@@ -570,6 +570,14 @@ func TestImageRestartTargetAgreementV1(t *testing.T) {
 				target.TipHeight++
 			case "work":
 				target.CumulativeChainwork[39] ^= 1
+			case "context-chain", "context-genesis":
+				intent := (*imageorigin.Intent)(tree.SourceIntent.Payload)
+				fieldBytes := intent.ContextChainID()
+				if field == "context-genesis" {
+					fieldBytes = intent.ContextGenesisHash()
+				}
+				fieldBytes[31] ^= 1
+				copy((*imageorigin.Prefix)(tree.Progress.Payload).Intent(), intent[:])
 			}
 			proposal, err := tree.Encode()
 			if err != nil {
