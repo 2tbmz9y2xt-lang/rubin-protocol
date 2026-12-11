@@ -3550,3 +3550,41 @@ func TestTreeImageEntryReadbackCatalogCauseV1(t *testing.T) {
 	tircAssertCrossingCommitV1(t, s, out.r, CommitTruthUnknown, ce.ReadbackCause)
 	tiTargetDiskV1(t, path, auth, [2][]byte{{0x7f}, nil})
 }
+
+// A surplus target is also caught by the family count. Observe the actual
+// tail lookups on a crossed success so that redundancy cannot hide a skipped
+// target-slot read at any of the three reached phases.
+func TestTreeImageEntryTargetTailReadsV1(t *testing.T) {
+	s, path, id := treeNativeStore(t)
+	o := reservationOwner(t, MinReservationLimit)
+	auth := tiQualified(t, StorageProfilePrunedV1)
+	passes, tail := 0, false
+	pub := tiFirstInstallPub(auth, tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &passes)
+	replay := pub.Replay
+	pub.Replay = func(r *Reader, yield func(TreeImageRecordV1) error) error {
+		tail = false
+		err := replay(r, yield)
+		tail = true
+		return err
+	}
+	var gets [6]int
+	var out tiOutcome
+	_, err := FixturePairReadObservation(s, func(site uint32) {
+		if site == 1 && tail {
+			gets[passes]++
+		}
+	}, func() {
+		_, err := FixtureSelectedDamage(s, o, SelectedDamageCommitNew, 0, nil, func() { out = tircCallPublicationV1(s, o, 0, pub) })
+		mustEnvironment(t, err)
+	})
+	mustEnvironment(t, err)
+	entryTerminalV1(t, s, o, out, CommitTruthNew, UpdateStageCommitMayHaveCrossed)
+	tircAssertCrossingCommitV1(t, s, out.r, CommitTruthNew, nil)
+	const targets, names = 2, 9
+	// Apart from the two target slots and nine names, authority is read
+	// twice at P2 (OLD and writer), once at P4, and three times at P5.
+	if want := [3]int{2 + targets + names, 1 + targets + names, 3 + targets + names}; [3]int{gets[2], gets[4], gets[5]} != want || passes != 5 {
+		t.Fatalf("tail gets by pass: %v, want P2/P4/P5 %v (passes=%d)", gets, want, passes)
+	}
+	tiTargetDiskV1(t, path, auth, [2][]byte{})
+}
