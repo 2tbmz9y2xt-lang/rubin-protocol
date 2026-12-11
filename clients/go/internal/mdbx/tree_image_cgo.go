@@ -118,15 +118,6 @@ func (e *treePublicEntryV1) publicationDispatchV1(lane bool, saved error, public
 
 func (e *treePublicEntryV1) dispatchAbsentImageV1(firstInstallOK bool, inspectedHash [32]byte, publication *TreeImagePublicationV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
 	s := e.store
-	if publication.Tag == 1 {
-		match, err := imageCatalogMatchesV1(e.old, s.dbis, false)
-		if !match || err != nil {
-			if err == nil {
-				err = treeIntegrity(operationUpdate, nil)
-			}
-			return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, err, true)
-		}
-	}
 	if firstInstallOK {
 		return e.runFirstInstallV1(publication, inspectedHash)
 	}

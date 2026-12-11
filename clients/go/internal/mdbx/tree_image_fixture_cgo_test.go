@@ -2883,7 +2883,7 @@ func tiCatalogArmV1(t *testing.T, s *Store) *Store {
 			return fmt.Errorf("unexpected OLD accessor %T", old)
 		}
 		var err error
-		arm.dbis[0], err = imageCatalogMainV1(amended.old)
+		arm.dbis[0], err = imageCatalogMainV1(amended.old, operationUpdate)
 		return err
 	}))
 	return arm
@@ -3187,4 +3187,126 @@ func TestTreeImageEntryFreshOriginV1(t *testing.T) {
 	n = 0
 	out = tircCallPublicationV1(s, o, 0, tiFirstInstallPub(b, rows, &n))
 	tiAssertFirstInstallCommitted(t, s, o, path, out, n, b, id, other.ChainID, other.GenesisHash, k0, k1, k3, true)
+}
+
+func TestTreeImageEntryCommonAbsenceV1(t *testing.T) {
+	for tag := uint8(1); tag <= 4; tag++ {
+		for _, site := range []string{"exact", "extra", "last-get"} {
+			for _, reader := range []bool{false, true} {
+				t.Run(fmt.Sprintf("tag%d/%s/reader=%t", tag, site, reader), func(t *testing.T) { tiCommonAbsenceV1(t, tag, site, reader) })
+			}
+		}
+	}
+}
+
+func tiCommonAbsenceV1(t *testing.T, tag uint8, site string, reader bool) {
+	t.Helper()
+	s, _, id := treeNativeStore(t)
+	arm := tiCatalogArmV1(t, s)
+	key := []byte(TreeSchemaV1DBIs()[8].Name)
+	if site == "extra" {
+		mustEnvironment(t, fixtureSeedPrefixRawRow(arm, TreeSchemaV1DBIs()[0], []byte("extra"), []byte{1}))
+	}
+	if site == "exact" {
+		key = []byte("not-in-catalog")
+	}
+	o := reservationOwner(t, MinReservationLimit)
+	passes := 0
+	pub := tiFirstInstallPub(tiQualified(t, StorageProfilePrunedV1), tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &passes)
+	pub.Tag = tag
+	var out tiOutcome
+	var kept *Reader
+	var readErr error
+	run := func() {
+		out = tiCall(s, o, LaneOperation, 1, func(r *Reader) (TreeImagePublicationV1, error) {
+			kept = r
+			if reader {
+				_, present, e := r.ReadTreeAuthorityV1()
+				if present {
+					t.Error("unexpected authority")
+				}
+				readErr = e
+			}
+			return pub, nil
+		})
+	}
+	var ev fixtureLargeEvidence
+	var commits uint64
+	if site == "exact" {
+		probe, err := FixtureSelectedDamage(s, o, SelectedDamageProbeOnly, 0, nil, run)
+		mustEnvironment(t, err)
+		commits = probe.Commits
+	} else {
+		var err error
+		ev, err = fixtureLargeFault(arm, 28, 0, key, run)
+		commits = uint64(ev.commits)
+		mustEnvironment(t, err)
+	}
+	tsExpiredReader(t, kept)
+	if site == "exact" {
+		mustEnvironment(t, readErr)
+		if tag == 1 {
+			tircAssertCommittedV1(t, out.r)
+			if passes != 4 || commits != 1 {
+				t.Fatal(passes, ev)
+			}
+		} else {
+			tiInvalidBatch(t, tiReturned(t, out))
+			if passes != 0 || commits != 0 {
+				t.Fatal(passes, ev)
+			}
+		}
+		tiNextPlannerV1(t, s, o)
+		return
+	}
+	entryTerminalV1(t, s, o, out, CommitTruthOld, UpdateStagePrewrite)
+	op := operationUpdate
+	if reader {
+		op = operationGet
+		if !sameError(readErr, out.r.err) {
+			t.Fatalf("reader %v vs operation %v", readErr, out.r.err)
+		}
+	}
+	if site == "last-get" {
+		treeNativeError(t, out.r.err, op, EngineIO, 5, "error 5", nil)
+		if ev.gets != 1 {
+			t.Fatal(ev)
+		}
+	} else {
+		treeNativeIntegrity(t, out.r.err, op, nil)
+		if ev.gets != 0 {
+			t.Fatal(ev)
+		}
+	}
+	if passes != 0 || commits != 0 {
+		t.Fatal(ev, passes)
+	}
+}
+
+func TestTreeImageEntryCensusSnapshotV1(t *testing.T) {
+	s, _, id := treeNativeStore(t)
+	arm := tiCatalogArmV1(t, s)
+	o := reservationOwner(t, MinReservationLimit)
+	n := 0
+	pub := tiFirstInstallPub(tiQualified(t, StorageProfilePrunedV1), tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &n)
+	var kept *Reader
+	out := tiCall(s, o, LaneOperation, 1, func(r *Reader) (TreeImagePublicationV1, error) {
+		kept = r
+		check := func() {
+			_, present, err := r.ReadTreeAuthorityV1()
+			if err != nil || present {
+				t.Fatalf("changed ORIGINAL snapshot: %t %v", present, err)
+			}
+		}
+		check()
+		mustEnvironment(t, fixtureSeedPrefixRawRow(arm, TreeSchemaV1DBIs()[0], []byte("new-main-row"), []byte{1}))
+		check()
+		return pub, nil
+	})
+	tsExpiredReader(t, kept)
+	entryTerminalV1(t, s, o, out, CommitTruthOld, UpdateStagePrewrite)
+	treeNativeError(t, out.r.err, operationUpdate, EngineStateMismatch, codeProblem, "OLD/write snapshot mismatch", nil)
+	if n != 2 {
+		t.Fatal(n)
+	}
 }
