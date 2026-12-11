@@ -1676,10 +1676,14 @@ func TestBlockTxnHashPrefixStopsAtAWindowError(t *testing.T) {
 		fault, want error
 		corrupt     bool
 	}{
-		{40, sentinel, sentinel, false}, {100, sentinel, sentinel, false},
-		{40, io.EOF, io.ErrUnexpectedEOF, false}, {100, io.EOF, io.ErrUnexpectedEOF, false},
-		{40, os.ErrDeadlineExceeded, os.ErrDeadlineExceeded, false}, {100, os.ErrDeadlineExceeded, os.ErrDeadlineExceeded, false},
-		{32, io.EOF, nil, false}, {32, io.EOF, nil, true},
+		{40, sentinel, sentinel, false},
+		{100, sentinel, sentinel, false},
+		{40, io.EOF, io.ErrUnexpectedEOF, false},
+		{100, io.EOF, io.ErrUnexpectedEOF, false},
+		{40, os.ErrDeadlineExceeded, os.ErrDeadlineExceeded, false},
+		{100, os.ErrDeadlineExceeded, os.ErrDeadlineExceeded, false},
+		{32, io.EOF, nil, false},
+		{32, io.EOF, nil, true},
 	} {
 		p, _ := setupCompactFallbackPeer(t)
 		payload := append(append([]byte{0x11}, make([]byte, 31)...), bytes.Repeat([]byte{7}, tc.size-32)...)
@@ -2941,22 +2945,23 @@ func TestTxRequestWireDrain(t *testing.T) {
 	t.Run("disabled relay drains invtx gettx and txreply without inspection", func(t *testing.T) {
 		for _, flags := range [][2]bool{{false, false}, {false, true}, {true, false}} {
 			pr := newTrwProbe(t, flags[0], flags[1])
-			payloads := []struct {
-				command string
-				payload []byte
-			}{
-				{"invtx", nil}, {"invtx", []byte{1}}, {"invtx", trwInv(2, 0)},
-				{"gettx", nil}, {"gettx", trwGetTx1(1, 1)}, {"gettx", trwGetTx1(0, 1)},
-				{"txreply", nil}, {"txreply", []byte{1, 2, 3}}, {"txreply", trwReply(1, 0, nil)},
-			}
 			budget := pr.p.service.inboundBudget
-			for _, p := range payloads {
-				label := fmt.Sprintf("%v %s %x", flags, p.command, p.payload)
+			for i, frame := range [][]transportReadStep{
+				trwFrame("invtx", nil),
+				trwFrame("invtx", []byte{1}),
+				trwFrame("invtx", trwInv(2, 0)),
+				trwFrame("gettx", nil),
+				trwFrame("gettx", trwGetTx1(1, 1)),
+				trwFrame("gettx", trwGetTx1(0, 1)),
+				trwFrame("txreply", nil),
+				trwFrame("txreply", []byte{1, 2, 3}),
+				trwFrame("txreply", trwReply(1, 0, nil)),
+			} {
+				label := fmt.Sprintf("%v frame %d", flags, i)
 				used, gen := usedBytes(budget), generationOf(budget)
-				must(t, pr.run(trwFrame(p.command, p.payload), trwFrame("tx", nil)), label)
+				must(t, pr.run(frame, trwFrame("tx", nil)), label)
 				lease, err := budget.TryReserveOrSubscribe(budget.limit + 1)
-				var refusal inboundBlockBudgetError
-				require(t, lease == nil && errors.As(err, &refusal) && refusal.Resource() == inboundBudgetCapacityResource && refusal.Notification() == gen && !isClosed(gen), "%s: capacity refusal=%v generation=%p", label, err, refusal.Notification())
+				require(t, lease == nil && requireCapacityRefusal(t, err).Notification() == gen && !isClosed(gen), "%s: lease=%v capacity refusal=%v expected generation=%p", label, lease, err, gen)
 				requireUsed(t, budget, used)
 				pr.requireOutcomes(t, label, trwConsumed, trwConsumed)
 				require(t, len(pr.records) == 0 && len(pr.requests) == 0 && pr.p.txRelay.lastGetTxID == 0, "%s: owner effects", label)

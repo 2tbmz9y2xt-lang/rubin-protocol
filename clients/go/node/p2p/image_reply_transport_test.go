@@ -1514,7 +1514,8 @@ func TestImageReplyTransportWireResults(t *testing.T) {
 					t.Error("selected IMAGE tail before returning the deadline arm error")
 					return p.decideLargeImageReply(prefix, size)
 				})
-				require(t, err == sentinel && payload == nil && id == 0 && conn.totalRead == 32792, "first window rearm: err=%v body=%d id=%d bytes=%d", err, len(payload), id, conn.totalRead)
+				requireEqual(t, err, sentinel, "first window rearm error identity")
+				require(t, payload == nil && id == 0 && conn.totalRead == 32792, "first window rearm: err=%v body=%d id=%d bytes=%d", err, len(payload), id, conn.totalRead)
 			})
 		}
 	})
