@@ -3396,8 +3396,11 @@ func TestTreeImageEntryCensusSnapshotV1(t *testing.T) {
 		kept = r
 		check := func() error {
 			_, present, err := r.ReadTreeAuthorityV1()
-			if err != nil || present {
-				return fmt.Errorf("changed ORIGINAL snapshot: %t %v", present, err)
+			if err != nil {
+				return fmt.Errorf("read ORIGINAL snapshot: %w", err)
+			}
+			if present {
+				return errors.New("authority appeared in ORIGINAL snapshot")
 			}
 			return nil
 		}
