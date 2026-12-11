@@ -358,6 +358,11 @@ func TestValidateConfigRejectsInvalidMineAddress(t *testing.T) {
 	if err := ValidateConfig(cfg); err == nil {
 		t.Fatalf("expected error")
 	}
+	cfg.StorageReservationLimit = 1
+	cfg.MineAddress = "ff" + strings.Repeat("36", 32)
+	if err := ValidateConfig(cfg); err == nil || err.Error() != "mine_address: unsupported suite_id 0xff" {
+		t.Fatalf("subminimum limit with invalid payout: err=%v, want unsupported suite_id at validation", err)
+	}
 }
 
 func TestStorageReservationLimitConfig(t *testing.T) {
@@ -446,6 +451,14 @@ func TestNewMinerRetainsReservationOwner(t *testing.T) {
 
 func TestNewMinerRetainsOccupiedOwnerWithDAProvider(t *testing.T) {
 	syncEngine, state, store := newDiagnosticEngine(t)
+	seed, err := NewMiner(state, store, syncEngine, DefaultMinerConfig())
+	if err != nil {
+		t.Fatalf("construct seed miner: %v", err)
+	}
+	block, err := seed.MineOne(t.Context(), nil)
+	if err != nil || block == nil || block.Height != 0 || !state.HasTip {
+		t.Fatalf("populate chain before constructing miner: block=%+v err=%v", block, err)
+	}
 	owner, err := mdbx.NewOperationReservationOwner(805306368)
 	if err != nil || owner == nil {
 		t.Fatalf("create owner: owner=%p err=%v", owner, err)
@@ -486,15 +499,26 @@ func TestNewMinerRetainsOccupiedOwnerWithDAProvider(t *testing.T) {
 			if !errors.Is(err, context.Canceled) || outcome.CommitState != CanonicalCommitStateNotCommitted || outcome.Block != nil {
 				t.Errorf("canceled first mine: outcome=%+v err=%v, want not committed", outcome, err)
 			}
+			if retained != owner {
+				t.Errorf("after cancellation: retained owner %p, want %p", retained, owner)
+				return nil
+			}
+			outcome, err = miner.MineOneWithOutcome(t.Context(), nil)
+			committedOwner := miner.cfg.ReservationOwner
+			committedEntered, committedProbeErr := probe(committedOwner)
+			if err != nil || outcome.CommitState != CanonicalCommitStateCommitted || outcome.Block == nil || outcome.Block.Height != 1 {
+				t.Errorf("mine after cancellation: outcome=%+v err=%v, want committed block at height 1", outcome, err)
+			}
+			if committedOwner != owner || committedEntered || !mdbx.IsOperationReservationCapacity(committedProbeErr) {
+				t.Errorf("after commit with both holds live: retained=%p want=%p entered=%v err=%v, want capacity refusal", committedOwner, owner, committedEntered, committedProbeErr)
+			}
+			retained = committedOwner
 			return nil
 		})
 	}); err != nil {
 		t.Fatalf("construct miner with both holds live: %v", err)
 	}
 	readmitted, err := probe(retained)
-	if retained != owner {
-		t.Errorf("after cancellation: retained owner %p, want %p", retained, owner)
-	}
 	if enteredWhileHeld || !mdbx.IsOperationReservationCapacity(refusal) {
 		t.Errorf("constructed miner with both holds live: entered=%v err=%v, want capacity refusal", enteredWhileHeld, refusal)
 	}

@@ -702,6 +702,17 @@ func TestRunRejectsInvalidMineAddressBeforeStorage(t *testing.T) {
 
 	// Mixed-violation row: mine_address is validated inside node.ValidateConfig,
 	// which runs ahead of the pv-mode guard, so its message wins.
+	t.Run("subminimum_preserves_invalid_mine_address", func(t *testing.T) {
+		datadir := filepath.Join(t.TempDir(), "data")
+		runInvalid(t, []string{
+			"--datadir", datadir, "--create-store", "--storage-reservation-limit", "1",
+			"--mine-address", "ff" + keyID,
+		})
+		if _, err := os.Lstat(datadir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("datadir must not be created: lstat err=%v", err)
+		}
+	})
+
 	t.Run("invalid_mine_address_wins_over_invalid_pv_mode", func(t *testing.T) {
 		datadir := filepath.Join(t.TempDir(), "data")
 		runInvalid(t, []string{
@@ -3122,6 +3133,7 @@ func TestRunDevnetWithRPCBindLiveMinerHasCurrentMempoolMinFeeRateFn(t *testing.T
 	if mode := os.Getenv(childMode); mode != "" {
 		combined := mode == "combined"
 		reopened := mode == "reopened"
+		wide := mode == "wide"
 		customAddress := mode != "live_default_address"
 		dir := t.TempDir()
 		if reopened {
@@ -3163,6 +3175,14 @@ func TestRunDevnetWithRPCBindLiveMinerHasCurrentMempoolMinFeeRateFn(t *testing.T
 			}
 			if combined {
 				checkMinerReservationOwners(t, offline, cfg.ReservationOwner)
+			} else if wide {
+				if cfg.ReservationOwner == nil {
+					t.Fatal("missing wide live owner")
+				}
+				fill := append(storageBudgetAtUint32Boundary(), storageCharge{mdbx.LaneOperation, 1})
+				holdStorageCharges(t, cfg.ReservationOwner, fill, func() {
+					probeStorageLane(t, cfg.ReservationOwner, 1).check(t, "wide live probe", false)
+				})
 			} else {
 				checkLiveMinerReservationLimit(t, cfg.ReservationOwner)
 			}
@@ -3201,6 +3221,9 @@ func TestRunDevnetWithRPCBindLiveMinerHasCurrentMempoolMinFeeRateFn(t *testing.T
 		if !reopened {
 			args = append(args, "--create-store")
 		}
+		if wide {
+			args = append(args, "--storage-reservation-limit", "4294967297")
+		}
 		if customAddress {
 			args = append(args, "--mine-address", "0x"+strings.Repeat("11", 32))
 		}
@@ -3219,7 +3242,7 @@ func TestRunDevnetWithRPCBindLiveMinerHasCurrentMempoolMinFeeRateFn(t *testing.T
 		os.Exit(code)
 	}
 
-	for _, mode := range []string{"live_only", "live_default_address", "combined", "reopened"} {
+	for _, mode := range []string{"live_only", "live_default_address", "combined", "reopened", "wide"} {
 		t.Run(mode, func(t *testing.T) {
 			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRunDevnetWithRPCBindLiveMinerHasCurrentMempoolMinFeeRateFn$")
 			cmd.Env = append(os.Environ(), childMode+"="+mode, "TMPDIR="+t.TempDir())
@@ -3386,9 +3409,18 @@ func TestRunDevnetWithRPCBindLiveMinerInitErrorLogsStderr(t *testing.T) {
 			if err != nil {
 				t.Fatalf("reopen after unavailable mining: %v", err)
 			}
-			height, _, ok, err := store.Tip()
+			height, hash, ok, err := store.Tip()
 			if err != nil || ok != tc.offline || (ok && height != 1) {
 				t.Fatalf("unavailable mining changed canonical tip: height=%d present=%v err=%v, want present=%v at height 1 if present", height, ok, err, tc.offline)
+			}
+			if tc.offline {
+				want := fmt.Sprintf("\nmined: height=1 hash=%x ", hash)
+				if !strings.Contains(stdout, want) {
+					t.Fatalf("unavailable mining did not retain the offline block: tip=%x stdout=%q", hash, stdout)
+				}
+				if _, err := store.GetBlockByHash(hash); err != nil {
+					t.Fatalf("load offline block after unavailable mining: %v", err)
+				}
 			}
 		})
 	}
@@ -4455,11 +4487,15 @@ func (p storageProbe) check(t *testing.T, label string, grant bool) {
 	}
 }
 
+func storageBudgetAtUint32Boundary() []storageCharge {
+	return append(slices.Repeat([]storageCharge{{mdbx.TreeOperation, 402653184}}, 10), storageCharge{mdbx.TreeOperation, 268435456})
+}
+
 func TestRunOfflineMinerReservationLimit(t *testing.T) {
 	tree := storageCharge{mdbx.TreeOperation, 402653184}
 	defaultFill := []storageCharge{tree, tree}
 	largeFill := []storageCharge{tree, tree, {mdbx.LaneOperation, 154611183}, {mdbx.LaneOperation, 113824273}}
-	wideFill := append(slices.Repeat([]storageCharge{tree}, 10), storageCharge{mdbx.TreeOperation, 268435456})
+	wideFill := storageBudgetAtUint32Boundary()
 	for _, tc := range []struct {
 		name, value string
 		fill        []storageCharge
