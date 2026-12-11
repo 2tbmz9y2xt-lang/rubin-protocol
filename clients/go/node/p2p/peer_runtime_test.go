@@ -1668,8 +1668,6 @@ func TestBlockReservationChecksTheFrameDeadlineUnderTheBudgetMutex(t *testing.T)
 		require(t, errors.As(refused, &waiter) && waiter.Notification() != nil, "held %d: no waiting notification: %v", held, refused)
 		pr.conn.steps = []transportReadStep{{data: payload[:116]}, {data: payload[116:]}}
 		timing := &postHandshakeFrameTiming{peer: pr.p}
-		timing.recordRead(wireHeaderSize, time.Now(), true)
-		must(t, timing.validatePayload(header.Size), "validate")
 		reader := &trwReservationProbe{compactFallbackReader: &compactFallbackReader{peer: pr.p, ctx: context.Background(), timing: timing, unrelated: true}, reached: make(chan struct{})}
 		type result struct {
 			payload []byte
@@ -1686,11 +1684,19 @@ func TestBlockReservationChecksTheFrameDeadlineUnderTheBudgetMutex(t *testing.T)
 			}
 		}
 		go func() {
+			timing.recordRead(wireHeaderSize, time.Now(), true)
+			if err := timing.validatePayload(header.Size); err != nil {
+				done <- result{err: err}
+				return
+			}
 			got, lease, err := readInboundBlockPayload(reader, header, budget)
 			done <- result{got, lease, err}
 		}()
 		select {
 		case <-reader.reached:
+		case got := <-done:
+			unlock()
+			t.Fatalf("held %d: the reader returned before the reservation: %v", held, got.err)
 		case <-time.After(10 * time.Second):
 			unlock()
 			t.Fatalf("held %d: the reader did not reach the reservation", held)
@@ -1829,6 +1835,11 @@ func TestRefusedFallbackChargeReleasedAtPeerExit(t *testing.T) {
 		require(t, errors.Is(err, errFallbackAfterFailedWrite), "handleConn returned %v", err)
 	case <-time.After(lifecycleWatchdog):
 		t.Fatalf("handleConn did not return within %s", lifecycleWatchdog)
+	}
+	select {
+	case <-waiter.Notification():
+	default:
+		t.Fatal("the peer exit did not notify the waiting reservation")
 	}
 	full, err := s.inboundBudget.TryReserveOrSubscribe(s.inboundBudget.limit - before)
 	require(t, err == nil, "the full budget after handleConn returned: %v", err)
