@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -3507,10 +3508,46 @@ func tiCompilerArgvV1(cc string) ([]string, error) {
 		}
 		argv = append(argv, arg)
 	}
-	if len(argv) == 0 || argv[0] == "" {
-		return nil, errors.New("empty CC command")
-	}
 	return argv, nil
+}
+
+func tiCatalogCommandV1(t *testing.T, lib, src, bin string) *exec.Cmd {
+	t.Helper()
+	const cpp, c, ld = "CGO_CPPFLAGS", "CGO_CFLAGS", "CGO_LDFLAGS"
+	raw, err := exec.CommandContext(t.Context(), "go", "env", "-json", "CC", cpp, c, ld).Output()
+	mustEnvironment(t, err)
+	var settings map[string]string
+	mustEnvironment(t, json.Unmarshal(raw, &settings))
+	fields := func(key string) []string {
+		argv, err := tiCompilerArgvV1(settings[key])
+		mustEnvironment(t, err)
+		return argv
+	}
+	cc := fields("CC")
+	if len(cc) == 0 || cc[0] == "" {
+		t.Fatal("empty CC command")
+	}
+	args := append(cc[1:], fields(cpp)...)
+	args = append(args, fields(c)...)
+	args = append(args, "-std=gnu11", "-pthread", "-I", lib, src, filepath.Join(lib, "mdbx.c"))
+	args = append(args, fields(ld)...)
+	return exec.CommandContext(t.Context(), cc[0], append(args, "-o", bin)...)
+}
+
+func TestTreeImageCatalogCommandV1(t *testing.T) {
+	t.Setenv("CC", `"/test/compiler wrapper" clang`)
+	t.Setenv("CGO_CPPFLAGS", `-I "/test/include dir"`)
+	t.Setenv("CGO_CFLAGS", "-DREQUIRED=1")
+	t.Setenv("CGO_LDFLAGS", `-L '/test/lib dir' -lm`)
+	cmd := tiCatalogCommandV1(t, "mdbx", "catalog.c", "catalog")
+	want := []string{
+		"/test/compiler wrapper", "clang", "-I", "/test/include dir", "-DREQUIRED=1",
+		"-std=gnu11", "-pthread", "-I", "mdbx", "catalog.c", filepath.Join("mdbx", "mdbx.c"),
+		"-L", "/test/lib dir", "-lm", "-o", "catalog",
+	}
+	if !reflect.DeepEqual(cmd.Args, want) {
+		t.Fatalf("catalog compiler argv = %q, want %q", cmd.Args, want)
+	}
 }
 
 // A separate ordinary MDBX writer edits only a disposable test database.
@@ -3535,11 +3572,7 @@ int main(int argc,char **argv){if(argc!=3)return 1;MDBX_env *env;MDBX_txn *txn;M
  if(rename){MDBX_val k={(void*)old,strlen(old)},v;if(mdbx_get(txn,main_db,&k,&v)!=MDBX_NOTFOUND)return 4;}
  CHECK(mdbx_txn_abort(txn));CHECK(mdbx_env_close(env));return 0;}`
 	mustEnvironment(t, os.WriteFile(src, []byte(program), 0o600))
-	cc, err := exec.CommandContext(t.Context(), "go", "env", "CC").Output()
-	mustEnvironment(t, err)
-	argv, err := tiCompilerArgvV1(string(cc))
-	mustEnvironment(t, err)
-	cmd := exec.CommandContext(t.Context(), argv[0], append(argv[1:], "-std=gnu11", "-pthread", "-I", lib, src, filepath.Join(lib, "mdbx.c"), "-o", bin)...)
+	cmd := tiCatalogCommandV1(t, lib, src, bin)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build catalog editor: %v\n%s", err, out)
 	}
