@@ -2,13 +2,18 @@ package p2p
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
+	"runtime"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -272,6 +277,9 @@ func (timeoutErr) Error() string   { return "timeout" }
 func (timeoutErr) Timeout() bool   { return true }
 func (timeoutErr) Temporary() bool { return true }
 
+// Is reports timeoutErr as the expiry of a read deadline.
+func (timeoutErr) Is(target error) bool { return target == os.ErrDeadlineExceeded }
+
 type clock struct{ now time.Time }
 
 func (c *clock) Now() time.Time          { return c.now }
@@ -291,12 +299,39 @@ func (c *expiryWakeConn) Read(p []byte) (int, error) {
 	return c.scriptedConn.Read(p)
 }
 
+// compactWakeLead is how close to W the wake fixtures bring the owner clock before the read the
+// compact wait arms.
+const compactWakeLead = 10 * time.Millisecond
+
+// expireOnRead passes the compact wait's W during read readCount. It first brings W within
+// compactWakeLead, at the previous read or, for the first read, at this call, so the deadline armed
+// for read readCount is the compact wait rather than the frame's own deadline; read readCount returns
+// once that armed deadline has passed and moves the owner clock past W.
 func (c *expiryWakeConn) expireOnRead(ck *clock, readCount int) {
+	if readCount == 1 {
+		ck.advance(compactOutstandingRequestTTL - compactWakeLead)
+	}
 	c.onRead = func(n int) {
-		if n == readCount {
-			ck.advance(compactOutstandingRequestTTL + time.Second)
+		switch n {
+		case readCount - 1:
+			ck.advance(compactOutstandingRequestTTL - compactWakeLead)
+		case readCount:
+			reachDeadline(c.readDeadlines)
+			ck.advance(2 * compactWakeLead)
 		}
 	}
+}
+
+// reachDeadline returns once the last armed read deadline has passed, as a read that times out does.
+func reachDeadline(armed []time.Time) {
+	if len(armed) > 0 {
+		time.Sleep(time.Until(armed[len(armed)-1]))
+	}
+}
+
+// readPostHandshakeFrame reads one frame whose first read the compact wait did not arm.
+func (p *peer) readPostHandshakeFrame(ctx context.Context, lateBlockTxn *compactOutstandingRequest) (message, *compactOutstandingRequest, error) {
+	return p.readArmedPostHandshakeFrame(ctx, lateBlockTxn, time.Time{})
 }
 
 func setupCompactFallbackPeer(t *testing.T) (*peer, *clock) {
@@ -569,6 +604,13 @@ func TestCompactOutstandingRequestUsesDedicatedTTL(t *testing.T) {
 		t.Fatalf("pre-expiry blocktxn cap=%d, want 64", got)
 	}
 	now = now.Add(time.Nanosecond)
+	if got := p.blockTxnPayloadCap(); got != 64 {
+		t.Fatalf("blocktxn cap at the expiry instant=%d, want 64", got)
+	}
+	if gotHash, gotCap, ok := p.popExpiredCompactOutstandingBlockHashAndPayloadCap(); ok {
+		t.Fatalf("pop at the expiry instant hash=%x cap=%d, want no pop", gotHash, gotCap)
+	}
+	now = now.Add(time.Nanosecond)
 	if got := p.blockTxnPayloadCap(); got != 0 {
 		t.Fatalf("expired blocktxn cap=%d, want 0", got)
 	}
@@ -630,6 +672,13 @@ func TestExpiredCompactOutstandingAccessorsPreserveStateForFallbackPop(t *testin
 
 	p.activateCompactOutstandingRequest(req)
 	now = now.Add(compactOutstandingRequestTTL)
+	if snap, ok := p.compactOutstandingRequestSnapshot(); !ok || snap.BlockHash != req.BlockHash {
+		t.Fatalf("snapshot=%+v ok=%v, want the request visible at the expiry instant", snap, ok)
+	}
+	if gotHash, gotCap, ok := p.popExpiredCompactOutstandingBlockHashAndPayloadCap(); ok {
+		t.Fatalf("pop at the expiry instant hash=%x cap=%d, want no pop", gotHash, gotCap)
+	}
+	now = now.Add(time.Nanosecond)
 	if snap, ok := p.compactOutstandingRequestSnapshot(); ok {
 		t.Fatalf("snapshot=%+v ok=%v, want expired request hidden", snap, ok)
 	}
@@ -1125,7 +1174,7 @@ func TestRunFallsBackAndClearsExpiredCompactOutstandingOnIdleTimeout(t *testing.
 	p.service.cfg.Now = func() time.Time { cancel(); return ck.now.Add(compactOutstandingRequestTTL + time.Second) }
 	p.conn = &scriptedConn{}
 	p.writeMu.Lock()
-	_, committed, err := p.sendExpiredCompactOutstandingFallback(ctx, time.Now().Add(time.Minute))
+	_, committed, err := p.sendExpiredCompactOutstandingFallback(ctx, time.Now().Add(time.Minute), nil)
 	p.writeMu.Unlock()
 	if committed || err != nil || p.conn.(*scriptedConn).Len() != 0 || p.compact.outstanding == nil {
 		t.Fatalf("cancel-after-snapshot committed=%v err=%v bytes=%d", committed, err, p.conn.(*scriptedConn).Len())
@@ -1135,7 +1184,7 @@ func TestRunFallsBackAndClearsExpiredCompactOutstandingOnIdleTimeout(t *testing.
 	ctx, cancel = context.WithCancel(context.Background())
 	conn = &expiryWakeConn{scriptedConn: scriptedConn{writeHook: func(int) { cancel() }}}
 	p.conn = conn
-	_, committed, err = p.sendExpiredCompactOutstandingFallback(ctx, time.Now().Add(time.Minute))
+	_, committed, err = p.sendExpiredCompactOutstandingFallback(ctx, time.Now().Add(time.Minute), nil)
 	if committed || err != nil || p.compact.outstanding == nil {
 		t.Fatalf("cancel-during-write committed=%v err=%v outstanding=%+v", committed, err, p.compact.outstanding)
 	}
@@ -1183,13 +1232,13 @@ func TestRunDrainsLateBlockTxnBodyAfterExpiryFallback(t *testing.T) {
 	payload = append(oldHash[:], 0x01)
 	raw := mustPeerRuntimeFrameBytes(t, p, message{Command: messageBlockTxn, Payload: payload})
 	staleConn := &expiryWakeConn{scriptedConn: scriptedConn{reads: []scriptedRead{{data: raw[:wireHeaderSize]}, {data: payload[:blockTxnHashPayloadBytes]}, {err: timeoutErr{}}, {data: payload[blockTxnHashPayloadBytes:]}}}}
+	staleConn.expireOnRead(ck, 3)
+	staleWake := staleConn.onRead
 	staleConn.onRead = func(n int) {
 		if n == 1 {
 			p.activateCompactOutstandingRequest(compactOutstandingTestRequest(activeHash))
 		}
-		if n == 3 {
-			ck.advance(compactOutstandingRequestTTL + time.Second)
-		}
+		staleWake(n)
 	}
 	p.conn = staleConn
 	err = p.run(context.Background())
@@ -1335,10 +1384,11 @@ func TestReadLateBlockTxnActiveCapErrorPreservesLateContext(t *testing.T) {
 		payload := append(responseHash[:], 0x01)
 		raw := mustPeerRuntimeFrameBytes(t, p, message{Command: messageBlockTxn, Payload: payload})
 		conn := &expiryWakeConn{scriptedConn: scriptedConn{reads: []scriptedRead{{data: raw[:wireHeaderSize]}, {data: payload[:1]}, {err: timeoutErr{}}, {data: payload[1:blockTxnHashPayloadBytes]}}}}
+		conn.expireOnRead(ck, 3)
+		wake := conn.onRead
 		conn.onRead = func(n int) {
-			if n == 3 {
-				ck.advance(compactOutstandingRequestTTL + time.Second)
-			} else if i == 1 && n == 4 {
+			wake(n)
+			if i == 1 && n == 4 {
 				p.service.cfg.PeerRuntimeConfig.ReadDeadline = time.Nanosecond
 			}
 		}
@@ -1440,6 +1490,169 @@ func TestRunDoesNotSendExpiredCompactFallbackAfterContextCancelDuringBlockTxn(t 
 	}
 }
 
+func TestRunZeroByteTimeoutInAStartedFrameWakesOnlyAtItsArmedW(t *testing.T) {
+	const headerBudget = 15 * time.Second // RUBIN_L1_P2P_AUX.md Section 2.1
+	for _, tc := range []struct {
+		name       string
+		remaining  time.Duration // the owner's time left to W when the frame starts
+		started    bool
+		atDeadline bool // the timeout returns at its armed deadline rather than at once
+		send       bool
+	}{
+		{"started frame, early return", time.Second, true, false, false},
+		{"started frame, return at W", time.Second, true, true, true},
+		{"started frame, W ties the transport deadline", headerBudget - time.Nanosecond, true, true, false},
+		{"started frame, W after the transport deadline", headerBudget, true, true, false},
+		{"idle control, early return", time.Second, false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p, ck := setupCompactFallbackPeer(t)
+				p.service.cfg.PeerRuntimeConfig.ReadDeadline = 0
+				ck.advance(compactOutstandingRequestTTL - tc.remaining)
+				start := time.Now()
+				ping := mustPeerRuntimeFrameBytes(t, p, message{Command: messagePing})
+				stop := transportReadStep{data: mustPeerRuntimeFrameBytes(t, p, message{Command: messageVersion})}
+				conn := &transportProbeConn{}
+				var armed, returned time.Time
+				timeout := transportReadStep{err: timeoutErr{}, after: func() {
+					if tc.atDeadline {
+						reachDeadline(conn.deadlines)
+					}
+					armed, returned = conn.deadlines[len(conn.deadlines)-1], time.Now()
+					ck.advance(tc.remaining + time.Second)
+				}}
+				conn.steps = []transportReadStep{timeout, {data: ping}, stop}
+				if tc.started {
+					conn.steps = []transportReadStep{{data: ping[:1]}, timeout, {data: ping[1:]}, stop}
+				}
+				p.conn = conn
+				err := p.run(context.Background())
+				wantReturned := start
+				if tc.atDeadline {
+					wantReturned = armed
+				}
+				require(t, armed.Equal(start.Add(min(tc.remaining+time.Nanosecond, headerBudget))) && returned.Equal(wantReturned),
+					"armed=%v returned=%v, want the earlier of W+1ns and the header budget, returned at %v", armed.Sub(start), returned.Sub(start), wantReturned.Sub(start))
+				if tc.send {
+					require(t, err != nil && err.Error() == "invalid version message after handshake", "run err=%v, want the stop frame after the fallback", err)
+					requireFirstGetDataBlock(t, p, bytes.Join(conn.writes, nil), [32]byte{0x11})
+					return
+				}
+				var partial partialFrameTimeoutError
+				require(t, errors.As(err, &partial) && partial.part == "header" && partial.read == 1, "run err=%v, want a header timeout after one byte", err)
+				require(t, len(conn.writes) == 0 && conn.stepIdx == 2 && p.compact.outstanding != nil && p.compact.outstanding.BlockHash == [32]byte{0x11},
+					"writes=%d step=%d outstanding=%+v, want no fallback, no further read and the request kept", len(conn.writes), conn.stepIdx, p.compact.outstanding)
+			})
+		})
+	}
+}
+
+func TestRunStartedFrameAfterTheOwnerDeclinesItsWake(t *testing.T) {
+	atW := func(_ *peer, ck *clock, _ context.CancelFunc) { ck.advance(time.Second) }
+	for _, tc := range []struct {
+		name   string
+		atWake []func(p *peer, ck *clock, cancel context.CancelFunc) // one per zero-byte wake returned at its armed deadline
+		keep   bool
+		sends  bool
+		// afterFrame: the fallback is written only after a read past the last wake, not at a wake
+		afterFrame bool
+	}{
+		{"owner a second before W", []func(*peer, *clock, context.CancelFunc){func(*peer, *clock, context.CancelFunc) {}}, true, false, false},
+		{"owner exactly at W", []func(*peer, *clock, context.CancelFunc){atW}, true, false, false},
+		{"owner at W, then strictly after W", []func(*peer, *clock, context.CancelFunc){atW, func(_ *peer, ck *clock, _ context.CancelFunc) { ck.advance(time.Nanosecond) }}, true, true, false},
+		{"owner clock passes W within the declining read", []func(*peer, *clock, context.CancelFunc){func(p *peer, ck *clock, _ context.CancelFunc) {
+			ck.advance(time.Second)
+			p.service.cfg.Now = func() time.Time {
+				now := ck.now
+				ck.advance(time.Nanosecond)
+				return now
+			}
+		}}, true, true, true},
+		{"request replaced", []func(*peer, *clock, context.CancelFunc){func(p *peer, _ *clock, _ context.CancelFunc) {
+			p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x22}))
+		}}, false, false, false},
+		{"request replaced and already due", []func(*peer, *clock, context.CancelFunc){func(p *peer, ck *clock, _ context.CancelFunc) {
+			p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x22}))
+			ck.advance(compactOutstandingRequestTTL + time.Nanosecond)
+		}}, false, false, false},
+		{"request cleared", []func(*peer, *clock, context.CancelFunc){func(p *peer, _ *clock, _ context.CancelFunc) { p.clearCompactOutstandingRequest() }}, false, false, false},
+		{"run canceled at W", []func(*peer, *clock, context.CancelFunc){func(_ *peer, ck *clock, cancel context.CancelFunc) {
+			ck.advance(time.Second)
+			cancel()
+		}}, false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p, ck := setupCompactFallbackPeer(t)
+				p.service.cfg.PeerRuntimeConfig.ReadDeadline = 0
+				ck.advance(compactOutstandingRequestTTL - time.Second)
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				ping := mustPeerRuntimeFrameBytes(t, p, message{Command: messagePing})
+				stop := transportReadStep{data: mustPeerRuntimeFrameBytes(t, p, message{Command: messageVersion})}
+				conn := &transportProbeConn{recordEvents: true}
+				conn.steps = []transportReadStep{{data: ping[:1]}}
+				for _, at := range tc.atWake {
+					conn.steps = append(conn.steps, transportReadStep{err: timeoutErr{}, after: func() {
+						reachDeadline(conn.deadlines)
+						at(p, ck, cancel)
+					}})
+				}
+				conn.steps = append(conn.steps, transportReadStep{data: ping[1:]}, stop)
+				p.conn = conn
+				err := p.run(ctx)
+				written := bytes.Join(conn.writes, nil)
+				if !tc.keep {
+					var partial partialFrameTimeoutError
+					require(t, errors.As(err, &partial) && partial.part == "header" && partial.read == 1 && partial.want == 24 && errors.Is(err, os.ErrDeadlineExceeded), "run err=%v, want a header timeout after one byte", err)
+					require(t, len(written) == 0 && conn.stepIdx == 2, "writes=%d step=%d, want no fallback and no further read", len(written), conn.stepIdx)
+					return
+				}
+				require(t, err != nil && err.Error() == "invalid version message after handshake" && conn.stepIdx == len(conn.steps),
+					"run err=%v step=%d, want the started frame and the stop frame read", err, conn.stepIdx)
+				if !tc.sends {
+					require(t, len(written) == 0 && p.compact.outstanding != nil && p.compact.outstanding.BlockHash == [32]byte{0x11},
+						"writes=%d outstanding=%+v, want no fallback and the request kept", len(written), p.compact.outstanding)
+					return
+				}
+				fallback := mustPeerRuntimeFrameBytes(t, p, message{Command: messageGetData, Payload: append([]byte{MSG_BLOCK}, make([]byte, 32)...)})
+				requireFirstGetDataBlock(t, p, written, [32]byte{0x11})
+				reads, wakeReads := 0, len(tc.atWake)+1
+				for _, ev := range conn.events[:max(slices.Index(conn.events, "write"), 0)] {
+					if ev == "read" {
+						reads++
+					}
+				}
+				require(t, reads >= wakeReads && (reads > wakeReads) == tc.afterFrame, "%d reads before the fallback write, %d through the last wake; want it after the frame: %v", reads, wakeReads, tc.afterFrame)
+				require(t, len(written) == len(fallback) && p.compact.outstanding == nil, "wrote %d bytes outstanding=%+v, want one fallback frame of %d bytes", len(written), p.compact.outstanding, len(fallback))
+			})
+		})
+	}
+
+	t.Run("repeated declines keep the frame's own deadline", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			p, ck := setupCompactFallbackPeer(t)
+			p.service.cfg.PeerRuntimeConfig.ReadDeadline = 5 * time.Second
+			ck.advance(compactOutstandingRequestTTL - time.Second)
+			start := time.Now()
+			ping := mustPeerRuntimeFrameBytes(t, p, message{Command: messagePing})
+			conn := &transportProbeConn{}
+			conn.steps = []transportReadStep{{data: ping[:1]}}
+			for range 10 {
+				conn.steps = append(conn.steps, transportReadStep{err: timeoutErr{}, after: func() { reachDeadline(conn.deadlines) }})
+			}
+			p.conn = conn
+			err := p.run(context.Background())
+			var partial partialFrameTimeoutError
+			require(t, errors.As(err, &partial) && partial.part == "header" && partial.read == 1, "run err=%v, want a header timeout after one byte", err)
+			last := conn.deadlines[len(conn.deadlines)-1]
+			require(t, last.Equal(start.Add(5*time.Second)) && conn.stepIdx == 6 && len(conn.writes) == 0,
+				"last deadline %v step=%d writes=%d, want the frame's stall deadline after four declined wakes", last.Sub(start), conn.stepIdx, len(conn.writes))
+		})
+	})
+}
+
 func TestRunKeepsStartedHeaderAliveAcrossCompactExpiry(t *testing.T) {
 	p, ck := setupCompactFallbackPeer(t)
 	p.service.cfg.PeerRuntimeConfig.ReadDeadline = 0
@@ -1454,6 +1667,376 @@ func TestRunKeepsStartedHeaderAliveAcrossCompactExpiry(t *testing.T) {
 		t.Fatalf("run err=%v, want post-handshake version stop", err)
 	}
 	requireFirstGetDataBlock(t, p, conn.Bytes(), [32]byte{0x11})
+}
+
+func TestBlockTxnHashPrefixStopsAtAWindowError(t *testing.T) {
+	sentinel := errors.New("hash prefix failure")
+	for _, tc := range []struct {
+		size        int
+		fault, want error
+		corrupt     bool
+	}{
+		{40, sentinel, sentinel, false},
+		{100, sentinel, sentinel, false},
+		{40, io.EOF, io.ErrUnexpectedEOF, false},
+		{100, io.EOF, io.ErrUnexpectedEOF, false},
+		{40, os.ErrDeadlineExceeded, os.ErrDeadlineExceeded, false},
+		{100, os.ErrDeadlineExceeded, os.ErrDeadlineExceeded, false},
+		{32, io.EOF, nil, false},
+		{32, io.EOF, nil, true},
+	} {
+		p, _ := setupCompactFallbackPeer(t)
+		payload := append(append([]byte{0x11}, make([]byte, 31)...), bytes.Repeat([]byte{7}, tc.size-32)...)
+		conn := &transportProbeConn{steps: []transportReadStep{{data: transportBuildHeader("devnet", "blocktxn", uint32(tc.size), payload, tc.corrupt)}, {data: payload[:32], err: tc.fault}, {data: payload[32:]}}}
+		p.conn = conn
+		frame, token, err := p.readPostHandshakeFrame(context.Background(), nil)
+		require(t, conn.stepIdx == 2 && token == nil, "size %d co-error %v: step=%d token=%v", tc.size, tc.fault, conn.stepIdx, token)
+		if tc.size == 32 && !tc.corrupt {
+			require(t, err == nil && frame.Command == "blocktxn" && bytes.Equal(frame.Payload, payload), "final frame=%+v err=%v", frame, err)
+			continue
+		}
+		ok := errors.Is(err, tc.want)
+		if tc.corrupt {
+			ok = err != nil && err.Error() == "invalid envelope checksum"
+		}
+		var timeout partialFrameTimeoutError
+		if errors.Is(tc.fault, os.ErrDeadlineExceeded) {
+			ok = ok && errors.As(err, &timeout) && timeout.part == "payload" && timeout.read == 56 && timeout.want == 24+tc.size
+		}
+		require(t, ok && frame.Command == "" && frame.Payload == nil, "size %d co-error %v: frame=%+v err=%v", tc.size, tc.fault, frame, err)
+	}
+}
+
+func TestBlockPrefixLatchedFrameErrorStopsBeforeReserving(t *testing.T) {
+	payload := bytes.Repeat([]byte{0x5a}, 116)
+	for _, held := range []uint64{1000, 1 << 30} {
+		for _, clock := range []bool{false, true} {
+			synctest.Test(t, func(t *testing.T) {
+				pr := newTrwProbe(t, true, true)
+				budget := newTestBudget(t, 1<<30)
+				pr.p.service.inboundBudget = budget
+				mustReserve(t, budget, held)
+				_, refused := budget.TryReserveOrSubscribe(1<<30 - held + 1)
+				var waiter inboundBlockBudgetError
+				require(t, errors.As(refused, &waiter) && waiter.Notification() != nil, "held %d: no waiting notification: %v", held, refused)
+				slow := &trwSlowConn{transportProbeConn: pr.conn, failAt: 24 + len(payload)}
+				if clock {
+					pr.p.service.cfg.PeerRuntimeConfig.ReadDeadline = time.Second
+					slow = &trwSlowConn{transportProbeConn: pr.conn, sleepAt: 24 + len(payload), armSleep: time.Second + time.Millisecond}
+				}
+				pr.p.conn = slow
+				pr.conn.steps = []transportReadStep{{data: transportBuildHeader("devnet", "block", uint32(len(payload)), payload, false)}, {data: payload}}
+				frame, _, err := pr.p.readPostHandshakeFrame(context.Background(), nil)
+				select {
+				case <-waiter.Notification():
+					t.Fatalf("held %d clock %v: the waiting budget notification closed", held, clock)
+				default:
+				}
+				var partial partialFrameTimeoutError
+				cause := errors.Is(err, syscall.EINVAL)
+				if clock {
+					cause = errors.As(err, &partial) && partial.part == "payload" && partial.read == 140
+				}
+				require(t, cause && frame.Payload == nil && pr.p.inboundLease == nil, "held %d clock %v: frame=%d err=%v lease=%v", held, clock, len(frame.Payload), err, pr.p.inboundLease)
+				requireUsed(t, budget, held)
+			})
+		}
+	}
+	synctest.Test(t, func(t *testing.T) {
+		pr := newTrwProbe(t, true, true)
+		budget := newTestBudget(t, 1<<30)
+		pr.p.service.cfg.PeerRuntimeConfig.ReadDeadline = time.Second
+		pr.p.conn = &trwSlowConn{transportProbeConn: pr.conn, sleepAt: len(payload), armSleep: time.Second + time.Millisecond}
+		pr.conn.steps = []transportReadStep{{data: payload}}
+		timing := &postHandshakeFrameTiming{peer: pr.p}
+		timing.recordRead(wireHeaderSize, time.Now(), true)
+		must(t, timing.validatePayload(uint32(len(payload))), "validate")
+		reader := &compactFallbackReader{peer: pr.p, ctx: context.Background(), timing: timing, unrelated: true}
+		got, lease, err := readInboundBlockPayload(reader, frameHeader{Command: messageBlock, Size: uint32(len(payload)), Checksum: wireChecksum(payload)}, budget)
+		var partial partialFrameTimeoutError
+		require(t, got == nil && lease == nil && errors.As(err, &partial) && partial.part == "payload" && partial.read == 140, "expired prefix boundary = (%d, %v, %v)", len(got), lease, err)
+		requireUsed(t, budget, 0)
+	})
+}
+
+func TestBlockReservationChecksTheFrameDeadlineUnderTheBudgetMutex(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		budget := newTestBudget(t, 1<<30)
+		mustReserve(t, budget, 1000)
+		_, refused := budget.TryReserveOrSubscribe(1<<30 - 999)
+		var waiter inboundBlockBudgetError
+		require(t, errors.As(refused, &waiter) && waiter.Notification() != nil, "no waiting notification: %v", refused)
+		now := time.Now()
+		lease, err := budget.tryReserveOrSubscribeBefore(696, now.Add(-time.Nanosecond))
+		require(t, lease == nil && errors.Is(err, errInboundBlockFrameExpired), "reservation after the deadline: lease=%v err=%v", lease, err)
+		select {
+		case <-waiter.Notification():
+			t.Fatal("a refused expired reservation closed the waiting notification")
+		default:
+		}
+		requireUsed(t, budget, 1000)
+		lease, err = budget.tryReserveOrSubscribeBefore(696, now)
+		require(t, err == nil && lease != nil, "reservation at the deadline: %v", err)
+		lease.Release()
+
+		full := newTestBudget(t, 1<<30)
+		mustReserve(t, full, 1<<30)
+		_, refused = full.TryReserveOrSubscribe(1)
+		require(t, errors.As(refused, &waiter) && waiter.Notification() != nil, "full budget: no waiting notification: %v", refused)
+		lease, err = full.tryReserveOrSubscribeBefore(696, now.Add(-time.Nanosecond))
+		var capacity inboundBlockBudgetError
+		require(t, lease == nil && errors.Is(err, errInboundBlockFrameExpired) && !errors.As(err, &capacity),
+			"full budget after the deadline: lease=%v err=%v, want the frame expiry before the capacity refusal", lease, err)
+		select {
+		case <-waiter.Notification():
+			t.Fatal("a refused expired reservation on a full budget closed the waiting notification")
+		default:
+		}
+		requireUsed(t, full, 1<<30)
+	})
+	payload := bytes.Repeat([]byte{0x5b}, 117)
+	header := frameHeader{Command: messageBlock, Size: uint32(len(payload)), Checksum: wireChecksum(payload)}
+	for _, held := range []uint64{1000, 1 << 30} {
+		pr := newTrwProbe(t, true, true)
+		budget := newTestBudget(t, 1<<30)
+		pr.p.service.cfg.PeerRuntimeConfig.ReadDeadline = 3 * time.Second
+		mustReserve(t, budget, held)
+		_, refused := budget.TryReserveOrSubscribe(1<<30 - held + 1)
+		var waiter inboundBlockBudgetError
+		require(t, errors.As(refused, &waiter) && waiter.Notification() != nil, "held %d: no waiting notification: %v", held, refused)
+		pr.conn.steps = []transportReadStep{{data: payload[:116]}, {data: payload[116:]}}
+		timing := &postHandshakeFrameTiming{peer: pr.p}
+		reader := &trwReservationProbe{compactFallbackReader: &compactFallbackReader{peer: pr.p, ctx: context.Background(), timing: timing, unrelated: true}, reached: make(chan struct{})}
+		type result struct {
+			payload []byte
+			lease   *inboundBlockLease
+			err     error
+		}
+		done := make(chan result, 1)
+		budget.mu.Lock()
+		locked := true
+		unlock := func() {
+			if locked {
+				locked = false
+				budget.mu.Unlock()
+			}
+		}
+		go func() {
+			timing.recordRead(wireHeaderSize, time.Now(), true)
+			if err := timing.validatePayload(header.Size); err != nil {
+				done <- result{err: err}
+				return
+			}
+			got, lease, err := readInboundBlockPayload(reader, header, budget)
+			done <- result{got, lease, err}
+		}()
+		select {
+		case <-reader.reached:
+		case got := <-done:
+			unlock()
+			t.Fatalf("held %d: the reader returned before the reservation: %v", held, got.err)
+		case <-time.After(10 * time.Second):
+			unlock()
+			t.Fatalf("held %d: the reader did not reach the reservation", held)
+		}
+		parked := waitParkedOnBudgetMutex(10 * time.Second)
+		if inTime := !time.Now().After(reader.deadline); !parked || !inTime {
+			unlock()
+			t.Fatalf("held %d: parked on the budget mutex=%v, observed by the frame deadline=%v", held, parked, inTime)
+		}
+		time.Sleep(time.Until(reader.deadline) + time.Millisecond)
+		unlock()
+		var got result
+		select {
+		case got = <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("held %d: the reservation did not return", held)
+		}
+		select {
+		case <-waiter.Notification():
+			t.Fatalf("held %d: the waiting budget notification closed", held)
+		default:
+		}
+		var partial partialFrameTimeoutError
+		require(t, errors.As(got.err, &partial) && partial.part == "payload" && partial.read == 140 && partial.want == 141, "held %d: err=%v", held, got.err)
+		require(t, got.payload == nil && got.lease == nil && pr.conn.stepIdx == 1, "held %d: payload=%d lease=%v step=%d", held, len(got.payload), got.lease, pr.conn.stepIdx)
+		requireUsed(t, budget, held)
+	}
+}
+
+// trwReservationProbe is a frame reader that records the frame deadline the block reservation asks
+// for and then closes reached.
+type trwReservationProbe struct {
+	*compactFallbackReader
+	reached  chan struct{}
+	deadline time.Time
+}
+
+func (r *trwReservationProbe) frameDeadline() time.Time {
+	r.deadline = r.compactFallbackReader.frameDeadline()
+	close(r.reached)
+	return r.deadline
+}
+
+// waitParkedOnBudgetMutex reports whether, within limit, the reader goroutine of
+// TestBlockReservationChecksTheFrameDeadlineUnderTheBudgetMutex is parked in sync.Mutex.Lock called
+// directly from the budget reservation.
+func waitParkedOnBudgetMutex(limit time.Duration) bool {
+	buf := make([]byte, 1<<20)
+	for end := time.Now().Add(limit); time.Now().Before(end); time.Sleep(time.Millisecond) {
+		n := runtime.Stack(buf, true)
+		for n == len(buf) {
+			buf = make([]byte, 2*len(buf))
+			n = runtime.Stack(buf, true)
+		}
+		for _, g := range strings.Split(string(buf[:n]), "\n\n") {
+			lines := strings.Split(g, "\n")
+			if !strings.Contains(lines[0], "[sync.Mutex.Lock") || !strings.Contains(g, "TestBlockReservationChecksTheFrameDeadlineUnderTheBudgetMutex") {
+				continue
+			}
+			for _, line := range lines[1:] {
+				if strings.Contains(line, "/node/p2p.") {
+					if strings.Contains(line, ".(*inboundBlockBudget).tryReserveOrSubscribeBefore(") {
+						return true
+					}
+					break
+				}
+			}
+		}
+	}
+	return false
+}
+
+// trwSlowIsErr is an error whose classification takes wait.
+type trwSlowIsErr struct{ wait time.Duration }
+
+func (e trwSlowIsErr) Error() string { return "slowly classified error" }
+
+func (e trwSlowIsErr) Is(error) bool {
+	time.Sleep(e.wait)
+	return false
+}
+
+func TestRefusedFallbackChargeReleasedAtPeerExit(t *testing.T) {
+	s := blockRetryService(t, newTestHarness(t, 1, "127.0.0.1:0", nil).service)
+	s.cfg.EnableCompactReceive = true
+	s.cfg.PeerRuntimeConfig.ReadDeadline = 0
+	s.cfg.PeerRuntimeConfig.WriteDeadline = 100 * time.Millisecond
+	var ahead atomic.Int64
+	s.cfg.Now = func() time.Time { return time.Now().Add(time.Duration(ahead.Load())) }
+	cfg := s.cfg.PeerRuntimeConfig
+	local, remote := net.Pipe()
+	defer func() { _ = remote.Close() }()
+	const addr = "127.0.0.1:19114"
+	bound := make(chan struct{})
+	var boundOnce sync.Once
+	reading := &readEntryConn{Conn: local, onRead: func() {
+		s.peersMu.RLock()
+		p := s.peers[addr]
+		s.peersMu.RUnlock()
+		if p == nil {
+			return
+		}
+		p.compactMu.Lock()
+		published := p.compact.outstanding != nil && p.compact.outstandingLease != nil
+		p.compactMu.Unlock()
+		if published {
+			boundOnce.Do(func() { close(bound) })
+		}
+	}}
+	handled := make(chan error, 1)
+	go func() { handled <- s.handleConn(reading, addr) }()
+	must(t, remote.SetDeadline(time.Now().Add(lifecycleWatchdog)), "SetDeadline")
+	must(t, completeRemoteHandshake(remote, cfg, testVersionPayload(node.DevnetGenesisChainID(), node.DevnetGenesisBlockHash(), "remote", 0)), "remote handshake")
+	readUntil := func(want string) {
+		for command := ""; command != want; {
+			frame, err := readFrame(remote, networkMagic(cfg.Network), cfg.MaxMessageSize)
+			must(t, err, "read until "+want)
+			command = frame.Command
+		}
+	}
+	readUntil(messageGetAddr)
+	before := usedBytes(s.inboundBudget)
+	header, _, _ := compactPartsFromBlockBytes(t, node.DevnetGenesisBlockBytes())
+	unknownHeader := compactHeaderWithPrev(header, [32]byte{0xab})
+	unknownPartial := message{Command: messageCmpctBlock, Payload: mustEncodeCmpctBlockPayload(t, cmpctBlockPayload{Header: unknownHeader, ShortIDs: []compactShortID{{0xaa}}})}
+	for _, frame := range []message{{Command: messageSendCmpct, Payload: consensus.AppendU64le([]byte{1}, compactRelayVersion)}, unknownPartial} {
+		must(t, writeFrame(remote, networkMagic(cfg.Network), frame, cfg.MaxMessageSize), "write "+frame.Command)
+	}
+	readUntil(messageGetBlockTxn)
+	select {
+	case <-bound:
+	case <-time.After(lifecycleWatchdog):
+		t.Fatalf("the worker did not enter a read with the request published and its lease bound within %s", lifecycleWatchdog)
+	}
+	charge := usedBytes(s.inboundBudget) - before
+	require(t, charge > 1, "the outstanding request holds %d bytes", charge)
+	_, refused := s.inboundBudget.TryReserveOrSubscribe(s.inboundBudget.limit - before - charge + 1)
+	var waiter inboundBlockBudgetError
+	require(t, errors.As(refused, &waiter) && waiter.Notification() != nil, "no waiting notification: %v", refused)
+	s.peersMu.RLock()
+	p := s.peers[addr]
+	s.peersMu.RUnlock()
+	require(t, p != nil, "peer %q is not registered", addr)
+	require(t, p.send(messagePing, nil) != nil && p.writeTerminal.Load(), "an unread ping did not fail the stream")
+	ahead.Store(int64(compactOutstandingRequestTTL + time.Second))
+	_, committed, err := p.sendExpiredCompactOutstandingFallback(context.Background(), time.Now().Add(time.Hour), nil)
+	fullBeforeExit, stillRefused := s.inboundBudget.TryReserveOrSubscribe(s.inboundBudget.limit - before)
+	var stillWaiting inboundBlockBudgetError
+	require(t, fullBeforeExit == nil && errors.As(stillRefused, &stillWaiting) && stillWaiting.Resource() == inboundBudgetCapacityResource && stillWaiting.Notification() == waiter.Notification(), "full budget before exit: %v", stillRefused)
+	require(t, !committed && errors.Is(err, errFallbackAfterFailedWrite) && errors.Is(err, net.ErrClosed), "fallback on the failed stream: committed=%v err=%v", committed, err)
+	requireEqual(t, usedBytes(s.inboundBudget), before+charge, "used bytes after the refusal")
+	select {
+	case <-waiter.Notification():
+		t.Fatal("the refusal published freed capacity before the peer exited")
+	default:
+	}
+	must(t, writeFrame(remote, networkMagic(cfg.Network), message{Command: messagePong}, cfg.MaxMessageSize), "write pong")
+	select {
+	case err := <-handled:
+		require(t, errors.Is(err, errFallbackAfterFailedWrite), "handleConn returned %v", err)
+	case <-time.After(lifecycleWatchdog):
+		t.Fatalf("handleConn did not return within %s", lifecycleWatchdog)
+	}
+	requireEqual(t, p.snapshotState().LastError, errFallbackAfterFailedWrite.Error(), "refused worker diagnostic")
+	select {
+	case <-waiter.Notification():
+	default:
+		t.Fatal("the peer exit did not notify the waiting reservation")
+	}
+	full, err := s.inboundBudget.TryReserveOrSubscribe(s.inboundBudget.limit - before)
+	require(t, err == nil, "the full budget after handleConn returned: %v", err)
+	full.Release()
+	requireReturned(t, lifecycleClose(s), "Close")
+}
+
+// readEntryConn is a net.Conn whose Read calls onRead and then reads from Conn.
+type readEntryConn struct {
+	net.Conn
+	onRead func()
+}
+
+func (c *readEntryConn) Read(p []byte) (int, error) {
+	c.onRead()
+	return c.Conn.Read(p)
+}
+
+func TestWaitingCompactOutstandingRequestSamplesTheOwnerClockOutsideCompactMu(t *testing.T) {
+	p, ck := setupCompactFallbackPeer(t)
+	ck.advance(compactOutstandingRequestTTL)
+	heldDuringNow := false
+	p.service.cfg.Now = func() time.Time {
+		if p.compactMu.TryLock() {
+			p.compactMu.Unlock()
+		} else {
+			heldDuringNow = true
+		}
+		return ck.now
+	}
+	req := p.compact.outstanding
+	require(t, p.waitingCompactOutstandingRequest() == req && !heldDuringNow, "at W: want the request still waiting with the owner clock read outside compactMu (held=%v)", heldDuringNow)
+	ck.advance(time.Nanosecond)
+	require(t, p.waitingCompactOutstandingRequest() == nil && !heldDuringNow && p.compact.outstanding == req, "after W: want no waiting request, the clock read outside compactMu (held=%v) and the request left in place", heldDuringNow)
 }
 
 func TestRunReturnsCompactFallbackWakeErrors(t *testing.T) {
@@ -1485,20 +2068,26 @@ func TestRunReturnsCompactFallbackWakeErrors(t *testing.T) {
 	p.conn = fallbackConn
 	err := p.run(context.Background())
 	var partial partialFrameTimeoutError
-	if !errors.As(err, &partial) || partial.part != "fallback write" || !errors.Is(err, timeoutErr{}) || p.compact.outstanding == nil || fallbackConn.Len() != wireHeaderSize+1 {
+	if !errors.As(err, &partial) || partial.part != "fallback write" || partial.read != 1 || partial.want != 24 || !errors.Is(err, timeoutErr{}) || p.compact.outstanding == nil || fallbackConn.Len() != wireHeaderSize+1 {
 		t.Fatalf("fallback err=%v outstanding=%+v bytes=%x", err, p.compact.outstanding, fallbackConn.Bytes())
 	}
 	p.writeMu.Lock()
 	beforeWrites := p.conn.(*expiryWakeConn).writeCount
-	_, _, err = p.sendExpiredCompactOutstandingFallback(context.Background(), time.Now().Add(-time.Nanosecond))
+	_, _, err = p.sendExpiredCompactOutstandingFallback(context.Background(), time.Now().Add(-time.Nanosecond), nil)
 	p.writeMu.Unlock()
 	if !errors.Is(err, os.ErrDeadlineExceeded) || p.compact.outstanding == nil || p.conn.(*expiryWakeConn).writeCount != beforeWrites {
 		t.Fatalf("expired fallback err=%v outstanding=%+v", err, p.compact.outstanding)
 	}
-	_, _, err = p.sendExpiredCompactOutstandingFallback(context.Background(), time.Now().Add(-time.Nanosecond))
+	_, _, err = p.sendExpiredCompactOutstandingFallback(context.Background(), time.Now().Add(-time.Nanosecond), nil)
 	if !errors.Is(err, os.ErrDeadlineExceeded) || p.compact.outstanding == nil || p.conn.(*expiryWakeConn).writeCount != beforeWrites {
 		t.Fatalf("free-lock expired fallback err=%v outstanding=%+v", err, p.compact.outstanding)
 	}
+	_, committed, err := p.sendExpiredCompactOutstandingFallback(context.Background(), time.Now().Add(time.Hour), nil)
+	if committed || !errors.Is(err, errFallbackAfterFailedWrite) || p.compact.outstanding == nil || fallbackConn.writeCount != beforeWrites {
+		t.Fatalf("fallback on the failed stream committed=%v err=%v outstanding=%+v", committed, err, p.compact.outstanding)
+	}
+	p, ck = setupCompactFallbackPeer(t)
+	ck.advance(compactOutstandingRequestTTL + time.Second)
 	conn := &scriptedConn{reads: []scriptedRead{{err: timeoutErr{}}, {data: []byte{0xaa}, err: io.EOF}}}
 	p.conn = conn
 	p.service.cfg.PeerRuntimeConfig.WriteDeadline = time.Hour
@@ -1507,7 +2096,7 @@ func TestRunReturnsCompactFallbackWakeErrors(t *testing.T) {
 	timing := &postHandshakeFrameTiming{peer: p, frameStart: start, lastProgress: start, absoluteDeadline: absolute, validated: true}
 	reader := &compactFallbackReader{peer: p, ctx: context.Background(), timing: timing}
 	n, err := reader.Read(make([]byte, 1))
-	if n != 1 || !errors.Is(err, io.EOF) || timing.bytesRead != 1 || !timing.lastProgress.After(start) || len(conn.readDeadlines) != 3 || !conn.readDeadlines[1].Equal(start.Add(frameMinimumBudget)) || len(conn.writeDeadlines) != 2 || !conn.writeDeadlines[0].Equal(start.Add(frameMinimumBudget)) || !conn.writeDeadlines[1].Equal(start.Add(frameMinimumBudget)) || !timing.absoluteDeadline.Equal(absolute) || reader.lateBlockTxn == nil || p.compact.outstanding != nil {
+	if n != 1 || !errors.Is(err, io.EOF) || timing.bytesRead != 1 || !timing.lastProgress.After(start) || len(conn.readDeadlines) != 2 || !conn.readDeadlines[1].Equal(start.Add(frameMinimumBudget)) || len(conn.writeDeadlines) != 2 || !conn.writeDeadlines[0].Equal(start.Add(frameMinimumBudget)) || !conn.writeDeadlines[1].Equal(start.Add(frameMinimumBudget)) || !timing.absoluteDeadline.Equal(absolute) || reader.lateBlockTxn == nil || p.compact.outstanding != nil {
 		t.Fatalf("n=%d err=%v timing=%+v deadlines=%v late=%+v outstanding=%+v", n, err, timing, conn.readDeadlines, reader.lateBlockTxn, p.compact.outstanding)
 	}
 }
@@ -1630,7 +2219,7 @@ func TestPostHandshakeFrameTimingUsesOneStartAndAbsoluteBudget(t *testing.T) {
 		t.Fatal(io.EOF)
 	}
 	timing.deadlineErr = nil
-	timing.recordRead(0)
+	timing.recordRead(0, time.Now(), true)
 	timing.validated = true
 	requireNoCompactErr(t, timing.validatePayload(0), "repeat validation")
 	var partial partialFrameTimeoutError
@@ -2161,4 +2750,1607 @@ func TestPeerLifecycleExitsCounter_TwoPeersExitsTotalsTwo(t *testing.T) {
 	if got := h.service.PeerLifecycleExits(); got != 2 {
 		t.Fatalf("counter=%d want 2 after two distinct peer exits", got)
 	}
+}
+
+type trwProbe struct {
+	p        *peer
+	conn     *transportProbeConn
+	quality  uint8
+	records  []invTxRecord
+	requests []getTxRequest
+	seen     []uint64
+	outcomes []txRelayDisposition
+}
+
+// newTrwProbe builds a peer whose session comes from a completed local-3/remote-3 handshake with
+// the given accepted tx_relay values, recording callbacks and final dispositions.
+func newTrwProbe(t *testing.T, localRelay, remoteRelay bool) *trwProbe {
+	t.Helper()
+	pr := &trwProbe{conn: &transportProbeConn{}}
+	pr.p = transportNewPeer(t, false, pr.conn)
+	pr.p.service.cfg.PeerRuntimeConfig.MaxMessageSize = 96_000_000
+	pr.p.txRelay = newTxRelaySession(node.VersionPayloadV1{ProtocolVersion: 3, TxRelay: localRelay},
+		node.PeerState{HandshakeComplete: true, RemoteVersion: node.VersionPayloadV1{ProtocolVersion: 3, TxRelay: remoteRelay}})
+	pr.p.qualityScore = 50
+	pr.quality = pr.p.qualityScore
+	pr.p.txRelay.onInvTxRecord = func(r invTxRecord) { pr.records = append(pr.records, r) }
+	pr.p.txRelay.onGetTx = func(r getTxRequest) {
+		pr.requests = append(pr.requests, r)
+		pr.seen = append(pr.seen, pr.p.txRelay.lastGetTxID)
+	}
+	pr.p.txRelay.onDisposition = func(d txRelayDisposition) { pr.outcomes = append(pr.outcomes, d) }
+	return pr
+}
+
+func (pr *trwProbe) run(frames ...[]transportReadStep) error {
+	pr.conn.reset()
+	pr.conn.steps = slices.Concat(frames...)
+	return pr.p.run(context.Background())
+}
+
+func trwFrame(command string, payload []byte) []transportReadStep {
+	steps := []transportReadStep{{data: transportBuildHeader("devnet", command, uint32(len(payload)), payload, false)}}
+	if len(payload) > 0 {
+		steps = append(steps, transportReadStep{data: payload})
+	}
+	return steps
+}
+
+func trwPing() []transportReadStep { return trwFrame("ping", nil) }
+
+func (pr *trwProbe) requireNeutral(t *testing.T, label string) {
+	t.Helper()
+	st := pr.p.snapshotState()
+	require(t, st.BanScore == 0 && st.LastError == "" && pr.p.qualityScore == pr.quality, "%s: ban=%d last_error=%q quality=%d", label, st.BanScore, st.LastError, pr.p.qualityScore)
+	require(t, len(pr.conn.writes) == 0 && !pr.conn.closed.Load(), "%s: %d writes, closed=%v", label, len(pr.conn.writes), pr.conn.closed.Load())
+}
+
+func (pr *trwProbe) requireOutcomes(t *testing.T, label string, want ...txRelayDisposition) {
+	t.Helper()
+	require(t, slices.Equal(pr.outcomes, want), "%s dispositions=%v, want %v", label, pr.outcomes, want)
+	pr.outcomes = nil
+}
+
+// requireOneBacking checks that the recorded reads of the first payload of length size used one
+// buffer of capacity min(size, 32768) and that the first read asked for exactly first bytes.
+func (pr *trwProbe) requireOneBacking(t *testing.T, size, first int, label string) {
+	t.Helper()
+	var payload []transportReadRecord
+	for _, r := range pr.conn.records {
+		if r.offset < size {
+			payload = append(payload, r)
+		}
+	}
+	require(t, len(payload) >= (size+32767)/32768, "%s: %d payload reads", label, len(payload))
+	require(t, payload[0].reqLen == first, "%s: first payload read asked %d bytes, want %d", label, payload[0].reqLen, first)
+	for i, r := range payload {
+		require(t, r.live != nil && r.live == payload[0].live && r.capLen == min(size, 32768), "%s: read %d ptr=%p cap=%d", label, i, r.live, r.capLen)
+	}
+}
+
+const (
+	trwConsumed  = txRelayConsumed
+	trwMalformed = txRelayMalformed
+	trwAccepted  = txRelayAccepted
+	trwStale     = txRelayStale
+)
+
+func TestTxRequestWireDispatch(t *testing.T) {
+	t.Run("invtx records reach the callback whole and in source order", func(t *testing.T) {
+		pr := newTrwProbe(t, true, true)
+		frames := [][]transportReadStep{trwFrame("invtx", nil), trwFrame("invtx", trwCat(trwInv(3, 0), trwInvRecord(2, 1)))}
+		want := []txRelayDisposition{trwAccepted, trwAccepted}
+		for _, payload := range trwBadInvPayloads() {
+			if len(payload) <= trwInvCapBytes {
+				frames = append(frames, trwFrame("invtx", payload))
+				want = append(want, trwMalformed)
+			}
+		}
+		frames = append(frames, trwFrame("gettx", trwGetTx1(1, 1)))
+		must(t, pr.run(frames...), "run")
+		pr.requireOutcomes(t, "invtx", append(want, trwAccepted)...)
+		requireEqual(t, len(pr.records), 4, "records from the valid frame only")
+		requireEqual(t, pr.records[3], pr.records[2], "repeated record dispatched again")
+		for i, r := range pr.records[:3] {
+			requireEqual(t, r, invTxRecord{txid: trwDigest(byte(i)), wtxid: trwDigest(byte(i) ^ 0x80), rawLen: uint32(1 + i%2*(trwR-1))}, "record")
+		}
+		requireEqual(t, len(pr.requests), 1, "gettx after malformed invtx frames")
+		pr.requireNeutral(t, "invtx")
+	})
+
+	t.Run("gettx ids advance only for fresh valid requests", func(t *testing.T) {
+		pr := newTrwProbe(t, true, true)
+		pool := &spyTxPool{inner: pr.p.service.cfg.TxPool}
+		pr.p.service.cfg.TxPool = pool
+		expected := trwDigest(0x55)
+		must(t, pr.run(trwFrame("gettx", trwGetTx1(5, 1)), trwFrame("gettx", trwGetTx1(3, 1)), trwFrame("gettx", trwGetTx1(5, 1)),
+			trwFrame("gettx", trwGetTx1(7, 0)), trwFrame("gettx", trwGetTx1(9, trwR)), trwFrame("gettx", trwGetTx2(3, 1, 61, 0, nil)),
+			trwFrame("gettx", trwGetTx2(10, 7, 60, 1, expected[:])), trwFrame("gettx", trwGetTx1(11, 0)), trwFrame("gettx", trwGetTx1(10, 1)), trwFrame("gettx", trwGetTx1(11, 1))), "run")
+		requireEqual(t, fmt.Sprint(pr.seen), "[5 9 10 11]", "scalar inside the callbacks")
+		pr.requireOutcomes(t, "ids", trwAccepted, trwStale, trwStale, trwMalformed, trwAccepted, trwMalformed, trwAccepted, trwMalformed, trwStale, trwAccepted)
+		requireEqual(t, len(pr.requests), 4, "request callbacks")
+		requireEqual(t, pr.requests[0].txid, trwDigest(0x11), "selector 1 txid")
+		requireEqual(t, pr.requests[2], getTxRequest{requestID: 10, selector: 2, maxRaw: 7, daID: trwDigest(0x33), chunkIndex: 60, hasExpected: true, expectedWtxid: expected}, "selector 2 request")
+		pr.requireNeutral(t, "ids before the follow-up run")
+		must(t, pr.run(trwFrame("gettx", trwGetTx1(0xffffffff, 1)), trwFrame("gettx", trwGetTx1(0x100000000, 1)),
+			trwFrame("gettx", trwGetTx1(^uint64(0), 1)), trwFrame("gettx", trwGetTx1(11, 1))), "run at the top of the id range")
+		pr.requireOutcomes(t, "no wrap", trwAccepted, trwAccepted, trwAccepted, trwStale)
+		requireEqual(t, pr.p.txRelay.lastGetTxID, ^uint64(0), "scalar at max")
+		requireEqual(t, pool.ops.Load(), int32(0), "pool lookups for gettx")
+		pr.requireNeutral(t, "ids")
+
+		for _, session := range []string{"opposite direction", "reconnect"} {
+			other := newTrwProbe(t, true, true)
+			other.p.state.Addr = "opposite-endpoint"
+			if session == "reconnect" {
+				other.p.service, other.p.state.Addr = pr.p.service, pr.p.state.Addr
+				other.p.txRelay.onGetTx = nil
+			}
+			requireEqual(t, other.p.txRelay.lastGetTxID, uint64(0), session+" initial scalar")
+			must(t, other.run(trwFrame("gettx", trwGetTx1(1, 1))), session)
+			other.requireOutcomes(t, session, trwAccepted)
+			requireEqual(t, other.p.txRelay.lastGetTxID, uint64(1), session+" scalar after request")
+			requireEqual(t, pr.p.txRelay.lastGetTxID, ^uint64(0), "first session unchanged")
+		}
+	})
+
+	t.Run("registered peer with nil hooks drops malformed frames and serves fresh ids", func(t *testing.T) {
+		pr := newTrwProbe(t, true, true)
+		pr.p.txRelay.onInvTxRecord, pr.p.txRelay.onGetTx, pr.p.txRelay.onDisposition = nil, nil, nil
+		pr.p.state.Addr = "registered-relay-peer"
+		must(t, pr.p.service.registerPeer(pr.p), "register")
+		require(t, pr.p.txRelay.qualified && pr.p.txRelay.enabled, "registration changed the session: %+v", pr.p.txRelay)
+		must(t, pr.run(trwFrame("invtx", []byte{1}), trwFrame("gettx", trwGetTx1(0, 1)), trwFrame("gettx", trwGetTx1(3, 1))), "run")
+		requireEqual(t, pr.p.txRelay.lastGetTxID, uint64(3), "scalar after malformed frames")
+		pr.requireNeutral(t, "registered peer")
+	})
+
+	t.Run("block inventory on a qualified session keeps its getdata request", func(t *testing.T) {
+		pr := newTrwProbe(t, true, true)
+		var hash [32]byte
+		hash[0] = 0xb7
+		must(t, pr.run(trwFrame("inv", append([]byte{0x01}, hash[:]...))), "inv")
+		require(t, len(pr.conn.writes) > 0 && bytes.Equal(pr.conn.writes[0][4:16], []byte("getdata\x00\x00\x00\x00\x00")), "writes=%x", pr.conn.writes)
+	})
+
+	t.Run("fresh selector-2 request without expected_wtxid", func(t *testing.T) {
+		pr := newTrwProbe(t, true, true)
+		must(t, pr.run(trwFrame("gettx", trwGetTx2(4, 9, 7, 0, nil))), "run")
+		pr.requireOutcomes(t, "selector 2 without suffix", trwAccepted)
+		require(t, len(pr.requests) == 1 && pr.requests[0].selector == 2 && !pr.requests[0].hasExpected && pr.requests[0].chunkIndex == 7 && fmt.Sprint(pr.seen) == "[4]",
+			"requests=%+v seen=%v", pr.requests, pr.seen)
+	})
+
+	t.Run("malformed gettx leaves the scalar and callbacks untouched", func(t *testing.T) {
+		pr := newTrwProbe(t, true, true)
+		var frames [][]transportReadStep
+		var want []txRelayDisposition
+		for _, payload := range trwBadGetTxPayloads() {
+			frames = append(frames, trwFrame("gettx", payload))
+			want = append(want, trwMalformed)
+		}
+		must(t, pr.run(frames...), "run")
+		pr.requireOutcomes(t, "malformed gettx", want...)
+		requireEqual(t, pr.p.txRelay.lastGetTxID, uint64(0), "scalar")
+		requireEqual(t, len(pr.requests), 0, "request callbacks")
+		pr.requireNeutral(t, "malformed gettx")
+		must(t, pr.run(trwFrame("gettx", trwGetTx1(1, 1))), "valid request after the malformed ones")
+		pr.requireOutcomes(t, "valid request after the malformed ones", trwAccepted)
+		requireEqual(t, len(pr.requests), 1, "request callback after the malformed ones")
+		pr.requireNeutral(t, "malformed gettx")
+	})
+}
+
+func TestTxRequestWireDrain(t *testing.T) {
+	t.Run("disabled relay drains invtx gettx and txreply without inspection", func(t *testing.T) {
+		for _, flags := range [][2]bool{{false, false}, {false, true}, {true, false}} {
+			pr := newTrwProbe(t, flags[0], flags[1])
+			budget := pr.p.service.inboundBudget
+			for i, frame := range [][]transportReadStep{
+				trwFrame("invtx", nil),
+				trwFrame("invtx", []byte{1}),
+				trwFrame("invtx", trwInv(2, 0)),
+				trwFrame("gettx", nil),
+				trwFrame("gettx", trwGetTx1(1, 1)),
+				trwFrame("gettx", trwGetTx1(0, 1)),
+				trwFrame("txreply", nil),
+				trwFrame("txreply", []byte{1, 2, 3}),
+				trwFrame("txreply", trwReply(1, 0, nil)),
+			} {
+				label := fmt.Sprintf("%v frame %d", flags, i)
+				used, gen := usedBytes(budget), generationOf(budget)
+				must(t, pr.run(frame, trwFrame("tx", nil)), label)
+				lease, err := budget.TryReserveOrSubscribe(budget.limit + 1)
+				require(t, lease == nil && requireCapacityRefusal(t, err).Notification() == gen && !isClosed(gen), "%s: lease=%v capacity refusal=%v expected generation=%p", label, lease, err, gen)
+				requireUsed(t, budget, used)
+				pr.requireOutcomes(t, label, trwConsumed, trwConsumed)
+				require(t, len(pr.records) == 0 && len(pr.requests) == 0 && pr.p.txRelay.lastGetTxID == 0, "%s: owner effects", label)
+				pr.requireNeutral(t, label)
+			}
+		}
+	})
+
+	t.Run("blind drain reuses one bounded backing", func(t *testing.T) {
+		for _, tc := range []struct {
+			command string
+			size    int
+		}{{"invtx", trwInvCapBytes}, {"txreply", 100_000}, {"gettx", 77}} {
+			pr := newTrwProbe(t, false, true)
+			pr.conn.recordBufs, pr.conn.payloadStart = true, 24
+			steps := trwFrame(tc.command, bytes.Repeat([]byte{0xa5}, tc.size))
+			must(t, pr.run(steps, trwPing()), tc.command)
+			pr.requireOutcomes(t, tc.command, trwConsumed)
+			pr.requireOneBacking(t, tc.size, min(tc.size, 32768), tc.command)
+			pr.conn.reset()
+			pr.conn.steps = steps
+			frame, _, err := pr.p.readPostHandshakeFrame(context.Background(), nil)
+			require(t, err == nil && frame.Payload == nil && frame.txRelay == trwConsumed, "%s: frame=%+v err=%v", tc.command, frame, err)
+		}
+	})
+
+	t.Run("tx and getdachunk drain across relay flags and compact modes", func(t *testing.T) {
+		offers := []compactModeSnapshot{{}, {Mode: 0, Version: 1}, {Mode: 1, Version: 1}, {Mode: 2, Version: 1}, {Mode: 1, Version: 2}}
+		for _, flags := range [][2]bool{{false, false}, {false, true}, {true, false}, {true, true}} {
+			for _, offer := range offers {
+				pr := newTrwProbe(t, flags[0], flags[1])
+				label := fmt.Sprint(flags, offer)
+				pr.p.service.cfg.EnableCompactReceive = offer.Version != 0
+				if offer.Version != 0 {
+					must(t, pr.run(trwFrame("sendcmpct", trwCat([]byte{offer.Mode}, trwLE(8, offer.Version)))), label)
+				}
+				want := compactModeSnapshot{}
+				if offer.Version == 1 {
+					want = offer
+				}
+				requireEqual(t, pr.p.remoteCompactMode(), want, label+" compact mode")
+				requireEqual(t, pr.p.acceptsCompactBlocks(), offer.Version == 1 && offer.Mode != 0, label+" compact acceptance")
+				must(t, pr.run(trwFrame("tx", bytes.Repeat([]byte{0xff}, 50)), trwFrame("tx", nil), trwFrame("getdachunk", bytes.Repeat([]byte{0xff}, trwGetDAChunkCap)),
+					trwFrame("getdachunk", nil), trwPing()), "run")
+				pr.requireOutcomes(t, label, trwConsumed, trwConsumed, trwConsumed, trwConsumed)
+				pr.requireNeutral(t, label)
+			}
+		}
+		daRequest, err := encodeGetDAChunkPayload(getDAChunkPayload{Version: daChunkRequestVersion, DAID: trwDigest(0x5e), Indexes: []uint16{0, 1}})
+		must(t, err, "legacy getdachunk")
+		open := newTrwProbe(t, true, true)
+		open.p.service.cfg.EnableCompactReceive = true
+		open.p.setRemoteCompactMode(compactModeSnapshot{Mode: 1, Version: 1})
+		must(t, open.run(trwFrame("getdachunk", daRequest), trwFrame("gettx", trwGetTx1(1, 1))), "valid getdachunk")
+		open.requireOutcomes(t, "valid getdachunk", trwConsumed, trwAccepted)
+		open.requireNeutral(t, "valid getdachunk")
+		txBytes := minimalValidTxBytes(t)
+		txid, err := canonicalTxID(txBytes)
+		must(t, err, "txid")
+		for _, qualified := range []bool{true, false} {
+			pr := newTrwProbe(t, true, true)
+			if !qualified {
+				pr.p.txRelay = txRelaySession{}
+			}
+			must(t, pr.run(trwFrame("tx", txBytes), trwPing()), "valid tx")
+			seen, pooled := pr.p.service.txSeen.Has(txid), pr.p.service.cfg.TxPool.Has(txid)
+			require(t, seen == !qualified && pooled == !qualified, "qualified=%v: seen=%v pooled=%v", qualified, seen, pooled)
+		}
+		pr := newTrwProbe(t, true, true)
+		pr.conn.recordBufs, pr.conn.payloadStart = true, 24
+		must(t, pr.run(trwFrame("tx", bytes.Repeat([]byte{0x5a}, trwTxCap)), trwPing()), "exact tx cap")
+		pr.requireOutcomes(t, "exact tx cap", trwConsumed)
+		pr.requireOneBacking(t, trwTxCap, 32768, "exact tx cap")
+		pr.requireNeutral(t, "exact tx cap")
+	})
+
+	t.Run("enabled unassociated replies are neutral", func(t *testing.T) {
+		for _, payload := range [][]byte{
+			trwReply(1, 0, nil), trwReply(1, 2, trwTooLargeTail(1)), trwReply(1, 2, trwTooLargeTail(trwR)),
+			trwReply(1, 1, []byte{0xab}), trwReply(2, 1, bytes.Repeat([]byte{0xcd}, 70_000)),
+		} {
+			pr := newTrwProbe(t, true, true)
+			pr.conn.recordBufs, pr.conn.payloadStart = true, 24
+			must(t, pr.run(trwFrame("txreply", payload), trwFrame("gettx", trwGetTx1(1, 1))), "run")
+			pr.requireOutcomes(t, "reply", trwConsumed, trwAccepted)
+			pr.requireOneBacking(t, len(payload), 9, "reply")
+			for i, r := range pr.conn.records {
+				if r.offset < len(payload) && i >= 2 {
+					requireEqual(t, r.offset%32768, 0, "reply window start")
+				}
+			}
+			requireEqual(t, len(pr.requests), 1, "next frame dispatched")
+			pr.requireNeutral(t, "reply")
+			txBytes := minimalValidTxBytes(t)
+			txid, err := canonicalTxID(txBytes)
+			must(t, err, "txid")
+			must(t, pr.run(trwFrame("gettx", trwGetTx1(5, 1)), trwFrame("txreply", trwReply(5, 1, txBytes)), trwFrame("gettx", trwGetTx2(5, 1, 0, 0, nil)), trwFrame("txreply", trwReply(5, 2, trwTooLargeTail(1)))), "reply echoing an inbound request id")
+			require(t, !pr.p.service.txSeen.Has(txid) && !pr.p.service.cfg.TxPool.Has(txid), "unassociated reply body reached an owner")
+			require(t, pr.p.txRelay.lastGetTxID == 5 && len(pr.requests) == 2, "scalar=%d requests=%d after an echoed reply", pr.p.txRelay.lastGetTxID, len(pr.requests))
+			pr.requireOutcomes(t, "reply after inbound request", trwAccepted, trwConsumed, trwStale, trwConsumed)
+		}
+	})
+
+	t.Run("enabled malformed replies are dropped after transport success", func(t *testing.T) {
+		pr := newTrwProbe(t, true, true)
+		var frames [][]transportReadStep
+		var want []txRelayDisposition
+		for _, payload := range trwBadReplyPayloads() {
+			frames = append(frames, trwFrame("txreply", payload))
+			want = append(want, trwMalformed)
+		}
+		must(t, pr.run(append(frames, trwFrame("gettx", trwGetTx1(1, 1)))...), "run")
+		pr.requireOutcomes(t, "malformed replies", append(want, trwAccepted)...)
+		requireEqual(t, pr.p.txRelay.lastGetTxID, uint64(1), "only the trailing request advanced")
+		pr.requireNeutral(t, "malformed replies")
+	})
+
+	t.Run("drain returns the supplied late blocktxn state", func(t *testing.T) {
+		pr := newTrwProbe(t, true, true)
+		late := &compactOutstandingRequest{}
+		pr.conn.steps = trwFrame("txreply", trwReply(1, 0, nil))
+		frame, gotLate, err := pr.p.readPostHandshakeFrame(context.Background(), late)
+		must(t, err, "read")
+		require(t, gotLate == late && frame.Payload == nil && frame.txRelay == trwConsumed, "late=%p frame=%+v", gotLate, frame)
+
+		pr = newTrwProbe(t, true, true)
+		ck := &clock{now: time.Now()}
+		pr.p.service.cfg.Now = ck.Now
+		pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x77}))
+		ck.advance(16 * time.Second)
+		payload := trwReply(1, 1, bytes.Repeat([]byte{9}, 100))
+		pr.conn.steps = []transportReadStep{
+			{data: transportBuildHeader("devnet", "txreply", uint32(len(payload)), payload, false)},
+			{data: payload[:5]},
+			{err: os.ErrDeadlineExceeded},
+			{data: payload[5:]},
+		}
+		frame, gotLate, err = pr.p.readPostHandshakeFrame(context.Background(), nil)
+		must(t, err, "read across a fallback")
+		require(t, gotLate != nil && gotLate.BlockHash == [32]byte{0x77} && frame.txRelay == trwConsumed, "late=%+v frame=%+v", gotLate, frame)
+		requireEqual(t, len(pr.conn.writes), 2, "fallback getdata header and body writes")
+	})
+
+	t.Run("decode path keeps the fallback token and dispatches with nil hooks", func(t *testing.T) {
+		pr := newTrwProbe(t, true, true)
+		pr.p.txRelay = newTxRelaySession(node.VersionPayloadV1{ProtocolVersion: 3, TxRelay: true},
+			node.PeerState{HandshakeComplete: true, RemoteVersion: node.VersionPayloadV1{ProtocolVersion: 4, TxRelay: true}})
+		ck := &clock{now: time.Now()}
+		pr.p.service.cfg.Now = ck.Now
+		pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x78}))
+		ck.advance(16 * time.Second)
+		payload := trwGetTx1(6, 1)
+		pr.conn.steps = []transportReadStep{
+			{data: transportBuildHeader("devnet", "gettx", uint32(len(payload)), payload, false)},
+			{data: payload[:5]},
+			{err: os.ErrDeadlineExceeded},
+			{data: payload[5:]},
+		}
+		frame, gotLate, err := pr.p.readPostHandshakeFrame(context.Background(), nil)
+		must(t, err, "read across a fallback")
+		require(t, gotLate != nil && gotLate.BlockHash == [32]byte{0x78}, "late=%+v", gotLate)
+		must(t, pr.p.handleMessage(frame), "dispatch")
+		requireEqual(t, pr.p.txRelay.lastGetTxID, uint64(6), "scalar with nil hooks")
+		must(t, pr.p.handleMessage(message{Command: "invtx", Payload: trwInv(2, 0), txRelay: txRelayDecode}), "invtx with nil hooks")
+	})
+
+	t.Run("drain keeps the original frame deadline", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			pr := newTrwProbe(t, true, true)
+			payload := trwReply(1, 1, bytes.Repeat([]byte{6}, 70_000))
+			pr.conn.steps = []transportReadStep{{data: transportBuildHeader("devnet", "txreply", uint32(len(payload)), payload, false)}, {data: payload}}
+			slow := &trwSlowConn{transportProbeConn: pr.conn, delay: 60 * time.Millisecond}
+			pr.p.conn = slow
+			_, _, err := pr.p.readPostHandshakeFrame(context.Background(), nil)
+			must(t, err, "read")
+			// A 70,009-byte frame has the 15 s minimum budget from its first header byte.
+			want := slow.reads[0].Add(15 * time.Second)
+			require(t, len(pr.conn.deadlines) > 5, "deadline arms=%d", len(pr.conn.deadlines))
+			for _, d := range pr.conn.deadlines {
+				require(t, d.Equal(want), "deadline %v, want the frame's original %v", d, want)
+			}
+		})
+	})
+
+	t.Run("large drain deadlines follow progress up to the absolute budget", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			pr := newTrwProbe(t, false, true)
+			payload := bytes.Repeat([]byte{7}, trwTxReplyCap)
+			pr.conn.steps = []transportReadStep{{data: transportBuildHeader("devnet", "txreply", uint32(len(payload)), payload, false)}, {data: payload}}
+			slow := &trwSlowConn{transportProbeConn: pr.conn, delay: 60 * time.Millisecond}
+			pr.p.conn = slow
+			_, _, err := pr.p.readPostHandshakeFrame(context.Background(), nil)
+			var partial partialFrameTimeoutError
+			require(t, errors.As(err, &partial) && partial.part == "payload", "err=%v", err)
+			// 29,114 ms = ceil(120,000 ms * 17,468,228 / 72,000,000) after the first header byte.
+			absolute := slow.reads[0].Add(29_114 * time.Millisecond)
+			armed := map[time.Time]bool{}
+			for _, d := range pr.conn.deadlines {
+				require(t, !d.After(absolute), "deadline %v after the absolute budget %v", d, absolute)
+				armed[d] = true
+			}
+			moving := 0
+			for _, r := range slow.reads[1:] {
+				if stall := r.Add(15 * time.Second); stall.Before(absolute) {
+					require(t, armed[stall], "no deadline armed at %v after the read at %v", stall, r)
+					moving++
+				}
+			}
+			require(t, moving > 100 && armed[absolute], "moving=%d absolute armed=%v", moving, armed[absolute])
+		})
+	})
+
+	t.Run("prefix and fallback transport errors", func(t *testing.T) {
+		pr := newTrwProbe(t, true, true)
+		pr.conn.steps = []transportReadStep{{data: transportBuildHeader("devnet", "txreply", 9, trwReply(1, 0, nil), false)}, {data: trwReply(1, 0, nil), err: io.EOF}}
+		frame, _, err := pr.p.readPostHandshakeFrame(context.Background(), nil)
+		require(t, err == nil && frame.txRelay == trwConsumed, "complete 9-byte reply with EOF: frame=%+v err=%v", frame, err)
+		for _, command := range []string{"txreply", "gettx", "tx"} {
+			pr := newTrwProbe(t, true, true)
+			ck := &clock{now: time.Now()}
+			pr.p.service.cfg.Now = ck.Now
+			pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x79}))
+			pr.conn.writeHook = func([]byte) (int, error) { return 0, os.ErrDeadlineExceeded }
+			payload := trwGetTx1(1, 1)
+			err := pr.run([]transportReadStep{
+				{data: transportBuildHeader("devnet", command, uint32(len(payload)), payload, false)},
+				{data: payload[:5], after: func() { ck.advance(16 * time.Second) }},
+				{err: os.ErrDeadlineExceeded},
+			})
+			var partial partialFrameTimeoutError
+			require(t, errors.As(err, &partial) && partial.part == "fallback write", "%s: err=%v", command, err)
+		}
+	})
+
+	t.Run("drain allocation is independent of the payload length", func(t *testing.T) {
+		for _, tc := range []struct {
+			enabled bool
+			status  byte
+			want    txRelayDisposition
+		}{{false, 1, trwConsumed}, {true, 1, trwConsumed}, {true, 3, trwMalformed}} {
+			enabled := tc.enabled
+			bench := func(size int) testing.BenchmarkResult {
+				payload := trwReply(1, tc.status, bytes.Repeat([]byte{0x44}, size-9))
+				pr := newTrwProbe(t, enabled, true)
+				pr.conn.steps = []transportReadStep{{data: transportBuildHeader("devnet", "txreply", uint32(size), payload, false)}, {data: payload}}
+				return runTransportBench(t, fmt.Sprint("drain ", enabled, size), func() string {
+					pr.conn.reset()
+					frame, _, err := pr.p.readPostHandshakeFrame(context.Background(), nil)
+					if err != nil || frame.Payload != nil || frame.txRelay != tc.want {
+						return fmt.Sprintf("frame=%+v err=%v", frame, err)
+					}
+					return ""
+				})
+			}
+			small, large := bench(32769), bench(trwInvCapBytes)
+			require(t, small.AllocedBytesPerOp() <= 65536 && large.AllocedBytesPerOp() <= 65536, "enabled=%v alloc small=%d large=%d B/op", enabled, small.AllocedBytesPerOp(), large.AllocedBytesPerOp())
+			require(t, large.AllocsPerOp() <= small.AllocsPerOp(), "allocations small=%d large=%d", small.AllocsPerOp(), large.AllocsPerOp())
+		}
+	})
+}
+
+func TestTxRequestWireCaps(t *testing.T) {
+	caps := map[string]uint32{"invtx": trwInvCapBytes, "gettx": trwGetTxCap, "txreply": trwTxReplyCap, "tx": trwTxCap, "getdachunk": trwGetDAChunkCap}
+	t.Run("qualified per-peer caps ignore relay flags and compact mode", func(t *testing.T) {
+		for _, flags := range [][2]bool{{false, false}, {false, true}, {true, false}, {true, true}} {
+			for _, receive := range []bool{false, true} {
+				pr := newTrwProbe(t, flags[0], flags[1])
+				pr.p.service.cfg.EnableCompactReceive = receive
+				pr.p.setRemoteCompactMode(compactModeSnapshot{Mode: 1, Version: 1})
+				limit := pr.p.postHandshakePayloadCap()
+				for command, want := range caps {
+					requireEqual(t, limit(command), want, fmt.Sprint(command, flags, receive))
+				}
+				requireEqual(t, limit("inv"), uint32(135_168), "inv on a qualified peer")
+			}
+		}
+		unqualified := newPeerRuntimeTestPeer(t).postHandshakePayloadCap()
+		for _, command := range []string{"invtx", "gettx", "txreply", "getdachunk"} {
+			requireEqual(t, unqualified(command), uint32(0), "unqualified "+command)
+		}
+	})
+
+	t.Run("excess fails before the payload read", func(t *testing.T) {
+		for _, enabled := range []bool{false, true} {
+			for command, limit := range caps {
+				pr := newTrwProbe(t, enabled, true)
+				pr.conn.recordBufs, pr.conn.payloadStart = true, 24
+				header := transportBuildHeader("devnet", command, limit+1, nil, false)
+				err := pr.run([]transportReadStep{{data: header}, {data: make([]byte, 64)}})
+				var capErr commandPayloadCapError
+				require(t, errors.As(err, &capErr) && capErr.command == command, "%s: err=%v", command, err)
+				require(t, pr.conn.totalRead == 24 && len(pr.conn.records) == 0, "%s: read %d bytes", command, pr.conn.totalRead)
+				pr.requireOutcomes(t, command)
+			}
+		}
+		reject := func(pr *trwProbe, command string, header []byte) func() string {
+			return func() string {
+				pr.conn.reset()
+				pr.conn.steps = []transportReadStep{{data: header}}
+				if _, _, err := pr.p.readPostHandshakeFrame(context.Background(), nil); !errors.As(err, new(commandPayloadCapError)) {
+					return fmt.Sprintf("%s: err=%v", command, err)
+				}
+				return ""
+			}
+		}
+		rejectAllocs := func(enabled bool, command string, size uint32) float64 {
+			pr := newTrwProbe(t, enabled, true)
+			step := reject(pr, command, transportBuildHeader("devnet", command, size, nil, false))
+			failure := ""
+			run := func() {
+				if msg := step(); msg != "" {
+					failure = msg
+				}
+			}
+			least := testing.AllocsPerRun(50, run)
+			for range 2 {
+				least = min(least, testing.AllocsPerRun(50, run))
+			}
+			require(t, failure == "", "%s", failure)
+			return least
+		}
+		for _, enabled := range []bool{false, true} {
+			baseline := rejectAllocs(enabled, "verack", 1)
+			for command, limit := range caps {
+				got := rejectAllocs(enabled, command, limit+1)
+				require(t, got <= baseline, "%s enabled=%v rejection allocs=%v, verack baseline=%v", command, enabled, got, baseline)
+			}
+		}
+		bench := newTrwProbe(t, false, true)
+		step := reject(bench, "tx", transportBuildHeader("devnet", "tx", trwTxCap+1, nil, false))
+		res := runTransportBench(t, "reject tx", step)
+		require(t, res.AllocedBytesPerOp() <= 8192, "tx rejection alloc=%d B/op", res.AllocedBytesPerOp())
+		pr := newTrwProbe(t, true, true)
+		pr.p.service.cfg.PeerRuntimeConfig.MaxMessageSize = 1000
+		var globalErr inboundMessagePayloadCapError
+		require(t, errors.As(pr.run([]transportReadStep{{data: transportBuildHeader("devnet", "invtx", trwInvCapBytes+1, nil, false)}}), &globalErr), "global cap first")
+		badMagic := transportBuildHeader("devnet", "invtx", 0, nil, false)
+		badMagic[0] ^= 0xff
+		err := pr.run([]transportReadStep{{data: badMagic}})
+		require(t, err != nil && strings.Contains(err.Error(), "invalid envelope magic"), "magic: %v", err)
+	})
+
+	t.Run("exact caps complete a neutral drain", func(t *testing.T) {
+		pr := newTrwProbe(t, false, false)
+		var frames [][]transportReadStep
+		for _, command := range []string{"invtx", "gettx", "txreply", "tx", "getdachunk"} {
+			frames = append(frames, trwFrame(command, bytes.Repeat([]byte{0x3c}, int(caps[command]))))
+		}
+		must(t, pr.run(append(frames, trwPing())...), "run")
+		pr.requireOutcomes(t, "exact caps", trwConsumed, trwConsumed, trwConsumed, trwConsumed, trwConsumed)
+		pr.requireNeutral(t, "exact caps")
+	})
+
+	t.Run("pipe end to end", func(t *testing.T) {
+		pr := newTrwProbe(t, true, true)
+		local, remote := net.Pipe()
+		defer local.Close()
+		defer remote.Close()
+		pr.p.conn = local
+		go func() {
+			for _, f := range [][]transportReadStep{trwFrame("invtx", trwInv(2, 0)), trwFrame("txreply", trwReply(1, 1, bytes.Repeat([]byte{1}, 40_000))), trwPing()} {
+				for _, s := range f {
+					if _, err := remote.Write(s.data); err != nil {
+						return
+					}
+				}
+			}
+			_, _ = remote.Write(transportBuildHeader("devnet", "gettx", trwGetTxCap+1, nil, false))
+		}()
+		done := make(chan error, 1)
+		go func() { done <- pr.p.run(context.Background()) }()
+		var err error
+		select {
+		case err = <-done:
+		case <-time.After(30 * time.Second):
+			_ = local.Close()
+			t.Fatal("run did not return after the over-cap header")
+		}
+		var capErr commandPayloadCapError
+		require(t, errors.As(err, &capErr) && capErr.command == "gettx", "err=%v outcomes=%v records=%d", err, pr.outcomes, len(pr.records))
+		pr.requireOutcomes(t, "pipe", trwAccepted, trwConsumed)
+		requireEqual(t, len(pr.records), 2, "records")
+	})
+}
+
+// trwSlowConn sleeps delay before a read, appends the time the read returned to reads and, once
+// failAt or sleepAt (when positive) bytes were read, fails SetReadDeadline with failErr (EINVAL when
+// nil) or sleeps armSleep inside it.
+type trwSlowConn struct {
+	*transportProbeConn
+	delay    time.Duration
+	failAt   int
+	failErr  error
+	sleepAt  int
+	armSleep time.Duration
+	reads    []time.Time
+}
+
+func (c *trwSlowConn) Read(p []byte) (int, error) {
+	time.Sleep(c.delay)
+	n, err := c.transportProbeConn.Read(p)
+	c.reads = append(c.reads, time.Now())
+	return n, err
+}
+
+func (c *trwSlowConn) SetReadDeadline(deadline time.Time) error {
+	if c.failAt > 0 && c.totalRead >= c.failAt {
+		return cmp.Or(c.failErr, error(syscall.EINVAL))
+	}
+	if c.sleepAt > 0 && c.totalRead >= c.sleepAt {
+		time.Sleep(c.armSleep)
+	}
+	return c.transportProbeConn.SetReadDeadline(deadline)
+}
+
+func TestTxRequestWireTransport(t *testing.T) {
+	type mode struct {
+		name    string
+		enabled bool
+		command string
+		payload []byte
+	}
+	modes := []mode{
+		{"disabled invtx", false, "invtx", trwInv(2, 0)},
+		{"disabled gettx", false, "gettx", trwGetTx1(1, 1)},
+		{"disabled txreply", false, "txreply", trwReply(1, 1, bytes.Repeat([]byte{1}, 100))},
+		{"tx", true, "tx", bytes.Repeat([]byte{2}, 100)},
+		{"getdachunk", true, "getdachunk", bytes.Repeat([]byte{3}, 100)},
+		{"enabled invtx shape fault", true, "invtx", trwInv(2, trwR+1)},
+		{"enabled gettx shape fault", true, "gettx", trwGetTx1(0, 1)},
+		{"enabled txreply", true, "txreply", trwReply(1, 1, bytes.Repeat([]byte{4}, 70_000))},
+		{"enabled invalid prefix", true, "txreply", trwReply(1, 3, bytes.Repeat([]byte{5}, 100))},
+		{"enabled short declaration", true, "txreply", []byte{1, 2, 3, 4, 5}},
+		{"enabled valid invtx", true, "invtx", trwInv(2, 0)},
+		{"enabled valid gettx", true, "gettx", trwGetTx1(1, 1)},
+		{"enabled too large out of range", true, "txreply", trwReply(1, 2, trwTooLargeTail(0))},
+	}
+	next := trwFrame("gettx", trwGetTx1(1, 1))
+	requireFailed := func(t *testing.T, pr *trwProbe, err error, label string, ok bool, stepsBefore int) {
+		t.Helper()
+		require(t, ok, "%s: err=%v", label, err)
+		require(t, pr.conn.stepIdx == stepsBefore && pr.conn.stepOff == 0, "%s: stream at step %d offset %d, want step %d offset 0", label, pr.conn.stepIdx, pr.conn.stepOff, stepsBefore)
+		require(t, len(pr.outcomes) == 0 && len(pr.requests) == 0 && len(pr.records) == 0 && pr.p.txRelay.lastGetTxID == 0, "%s: effects after transport failure", label)
+	}
+	for _, m := range modes {
+		header := func(corrupt bool) []byte {
+			return transportBuildHeader("devnet", m.command, uint32(len(m.payload)), m.payload, corrupt)
+		}
+		t.Run(m.name, func(t *testing.T) {
+			pr := newTrwProbe(t, m.enabled, true)
+			err := pr.run([]transportReadStep{{data: header(true)}, {data: m.payload}}, next)
+			requireFailed(t, pr, err, "checksum", err != nil && err.Error() == "invalid envelope checksum", 2)
+
+			late := slices.Clone(m.payload)
+			late[len(late)-1] ^= 0x01
+			err = pr.run([]transportReadStep{{data: header(false)}, {data: late}}, next)
+			requireFailed(t, pr, err, "late byte", err != nil && err.Error() == "invalid envelope checksum", 2)
+
+			for _, cut := range []int{3, min(9, len(m.payload)-1), min(20, len(m.payload)-1), len(m.payload) - 1} {
+				err = pr.run([]transportReadStep{{data: header(false)}, {data: m.payload[:cut], err: io.EOF}}, next)
+				requireFailed(t, pr, err, fmt.Sprint("eof at ", cut), errors.Is(err, io.ErrUnexpectedEOF), 2)
+				err = pr.run([]transportReadStep{{data: header(false)}, {data: m.payload[:cut]}, {err: os.ErrDeadlineExceeded}}, next)
+				var partial partialFrameTimeoutError
+				ok := errors.As(err, &partial) && partial.read == 24+cut && partial.want == 24+len(m.payload)
+				requireFailed(t, pr, err, fmt.Sprint("timeout at ", cut), ok, 3)
+			}
+
+			deadline := &trwSlowConn{transportProbeConn: pr.conn, failAt: 24 + len(m.payload)}
+			pr.p.conn = deadline
+			err = pr.run([]transportReadStep{{data: header(false)}, {data: m.payload}}, next)
+			requireFailed(t, pr, err, "deadline arm failure", errors.Is(err, syscall.EINVAL), 2)
+			err = pr.run([]transportReadStep{{data: header(true)}, {data: m.payload}}, next)
+			requireFailed(t, pr, err, "deadline arm failure with bad checksum", errors.Is(err, syscall.EINVAL), 2)
+			pr.requireNeutral(t, m.name)
+		})
+	}
+	t.Run("errors at a full read window", func(t *testing.T) {
+		payload := trwReply(1, 1, bytes.Repeat([]byte{8}, 70_000))
+		header := transportBuildHeader("devnet", "txreply", uint32(len(payload)), payload, false)
+		pr := newTrwProbe(t, true, true)
+		err := pr.run([]transportReadStep{{data: header}, {data: payload[:32767], err: io.EOF}}, next)
+		requireFailed(t, pr, err, "eof before the window boundary", errors.Is(err, io.ErrUnexpectedEOF), 2)
+		err = pr.run([]transportReadStep{{data: header}, {data: payload[:32768], err: io.EOF}}, next)
+		requireFailed(t, pr, err, "eof at the window boundary", errors.Is(err, io.ErrUnexpectedEOF), 2)
+		err = pr.run([]transportReadStep{{data: header}, {data: payload[:100], err: syscall.ECONNRESET}}, next)
+		requireFailed(t, pr, err, "connection reset returned with bytes", errors.Is(err, syscall.ECONNRESET), 2)
+		err = pr.run([]transportReadStep{{data: header}, {data: payload[:32768], err: os.ErrDeadlineExceeded}}, next)
+		var partial partialFrameTimeoutError
+		requireFailed(t, pr, err, "timeout at the window boundary", errors.As(err, &partial) && partial.read == 24+32768, 2)
+		err = pr.run([]transportReadStep{{data: header}, {data: payload[:3]}, {data: payload[3:5], err: os.ErrDeadlineExceeded}}, []transportReadStep{{data: payload[5:]}}, next)
+		requireFailed(t, pr, err, "timeout returned with prefix bytes", errors.As(err, &partial) && partial.read == 29, 3)
+	})
+
+	t.Run("timeout returned with drain bytes ends the frame with an expired compact request", func(t *testing.T) {
+		payload := bytes.Repeat([]byte{0x11}, 70_000)
+		header := transportBuildHeader("devnet", "tx", uint32(len(payload)), payload, false)
+		for _, cut := range []int{100, 32768} {
+			pr := newTrwProbe(t, true, true)
+			ck := &clock{now: time.Now()}
+			pr.p.service.cfg.Now = ck.Now
+			pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x7a}))
+			err := pr.run([]transportReadStep{
+				{data: header},
+				{data: payload[:cut], err: os.ErrDeadlineExceeded, after: func() { ck.advance(16 * time.Second) }},
+			}, []transportReadStep{{data: payload[cut:]}}, next)
+			var partial partialFrameTimeoutError
+			requireFailed(t, pr, err, fmt.Sprint("compact expiry at ", cut), errors.As(err, &partial) && partial.read == 24+cut, 2)
+		}
+	})
+
+	t.Run("ordinary reader windows", func(t *testing.T) {
+		payload := trwInv(1024, 0)
+		header := transportBuildHeader("devnet", "invtx", uint32(len(payload)), payload, false)
+		for _, coErr := range []error{nil, io.EOF} {
+			pr := newTrwProbe(t, true, true)
+			must(t, pr.run([]transportReadStep{{data: header}, {data: payload[:30000]}, {data: payload[30000:40000]}, {data: payload[40000:], err: coErr}}), "split reads")
+			pr.requireOutcomes(t, "invtx split reads", trwAccepted)
+			trwRequireInvRecords(t, payload, pr.records)
+		}
+		pr := newTrwProbe(t, true, true)
+		gettx := trwFrame("gettx", trwGetTx1(1, 1))
+		gettx[1].err = io.EOF
+		must(t, pr.run(gettx), "enabled gettx with final EOF")
+		pr.requireOutcomes(t, "enabled gettx with final EOF", trwAccepted)
+		requireEqual(t, fmt.Sprint(pr.seen), "[1]", "fresh request with final EOF")
+		for _, cut := range []int{32768, 65536} {
+			for _, fault := range []error{io.EOF, os.ErrDeadlineExceeded, syscall.ECONNRESET} {
+				pr := newTrwProbe(t, true, true)
+				err := pr.run([]transportReadStep{{data: header}, {data: payload[:30000]}, {data: payload[30000:cut], err: fault}}, []transportReadStep{{data: payload[cut:]}}, next)
+				var partial partialFrameTimeoutError
+				ok := map[error]bool{
+					io.EOF: errors.Is(err, io.ErrUnexpectedEOF), syscall.ECONNRESET: errors.Is(err, syscall.ECONNRESET),
+					os.ErrDeadlineExceeded: errors.Is(err, fault) && errors.As(err, &partial) && partial.part == "payload" && partial.read == 24+cut && partial.want == 69656,
+				}[fault]
+				requireFailed(t, pr, err, fmt.Sprint(fault, " at ", cut), ok, 3)
+			}
+		}
+		inv := bytes.Repeat(append([]byte{0x01}, bytes.Repeat([]byte{0xc3}, 32)...), 1000)
+		legacy := newTrwProbe(t, true, true)
+		legacy.p.txRelay = txRelaySession{}
+		err := legacy.run([]transportReadStep{{data: transportBuildHeader("devnet", "inv", uint32(len(inv)), inv, false)}, {data: inv[:32768], err: io.EOF}}, []transportReadStep{{data: inv[32768:]}})
+		require(t, errors.Is(err, io.ErrUnexpectedEOF) && legacy.conn.stepIdx == 2 && legacy.conn.stepOff == 0, "legacy inv: err=%v step=%d", err, legacy.conn.stepIdx)
+		legacy.conn.reset()
+		legacy.conn.steps = slices.Concat([]transportReadStep{{data: transportBuildHeader("devnet", "inv", 32768, inv[:32768], false)}, {data: inv[:32768], err: io.EOF}}, next)
+		frame, _, err := legacy.p.readPostHandshakeFrame(context.Background(), nil)
+		require(t, err == nil && frame.Command == "inv" && bytes.Equal(frame.Payload, inv[:32768]) && legacy.conn.stepIdx == 2, "final full window: %q, err=%v, step=%d", frame.Command, err, legacy.conn.stepIdx)
+		bad := newTrwProbe(t, true, true)
+		err = bad.run([]transportReadStep{{data: transportBuildHeader("devnet", "invtx", uint32(len(payload)), payload, true)}, {data: payload, err: io.EOF}})
+		require(t, err != nil && err.Error() == "invalid envelope checksum", "complete corrupt payload: %v", err)
+	})
+
+	t.Run("completion uses the effective transport deadline", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			for _, tc := range []struct {
+				name           string
+				stall, before  time.Duration
+				wait           time.Duration
+				checksum, late bool
+			}{
+				{"at the stall deadline", 2 * time.Second, 0, 2 * time.Second, false, false},
+				{"after the stall deadline", 2 * time.Second, 0, 2*time.Second + time.Nanosecond, false, true},
+				{"bad checksum after the stall deadline", 2 * time.Second, 0, 2*time.Second + time.Nanosecond, true, true},
+				{"bad checksum at the stall deadline", 2 * time.Second, 0, 2 * time.Second, true, false},
+				{"at the absolute deadline", 0, 5 * time.Second, 10 * time.Second, false, false},
+				{"after the absolute deadline", 0, 5 * time.Second, 10*time.Second + time.Nanosecond, false, true},
+			} {
+				pr := newTrwProbe(t, true, true)
+				pr.p.service.cfg.PeerRuntimeConfig.ReadDeadline = tc.stall
+				timing := &postHandshakeFrameTiming{peer: pr.p}
+				timing.recordRead(wireHeaderSize, time.Now(), true)
+				time.Sleep(tc.before)
+				must(t, timing.validatePayload(100), "validate")
+				timing.recordRead(100, time.Now(), true)
+				time.Sleep(tc.wait)
+				var in error
+				if tc.checksum {
+					in = errors.New("invalid envelope checksum")
+				}
+				err := timing.finishPayload(in)
+				var partial partialFrameTimeoutError
+				if tc.late {
+					require(t, errors.As(err, &partial) && partial.part == "payload" && partial.read == 124 && partial.want == 124, "%s: %v", tc.name, err)
+				} else {
+					require(t, errors.Is(err, in) && (in != nil || err == nil), "%s: %v", tc.name, err)
+				}
+			}
+		})
+	})
+
+	t.Run("compact wake returned with payload bytes", func(t *testing.T) {
+		valid := trwGetTx1(1, 1)
+		inv := trwInv(1024, 0)
+		legacyInv := bytes.Repeat(append([]byte{0x01}, bytes.Repeat([]byte{0xc4}, 32)...), 1000)
+		fallback := append([]byte{0x01, 0x7b}, make([]byte, 31)...)
+		getdata := []byte("getdata\x00\x00\x00\x00\x00")
+		for _, tc := range []struct {
+			name, command string
+			payload       []byte
+			cut           int
+			legacy        bool
+			want          []txRelayDisposition
+		}{
+			{"reply prefix", "txreply", trwReply(1, 1, bytes.Repeat([]byte{2}, 50)), 5, false, []txRelayDisposition{trwConsumed, trwAccepted}},
+			{"tx window", "tx", bytes.Repeat([]byte{3}, 70_000), 32768, false, []txRelayDisposition{trwConsumed, trwAccepted}},
+			{"invtx window", "invtx", inv, 32768, false, []txRelayDisposition{trwAccepted, trwAccepted}},
+			{"legacy inv window", "inv", legacyInv, 32768, true, nil},
+		} {
+			synctest.Test(t, func(t *testing.T) {
+				pr := newTrwProbe(t, true, true)
+				if tc.legacy {
+					pr.p.txRelay = txRelaySession{onDisposition: pr.p.txRelay.onDisposition}
+				}
+				writesAtDispatch := -1
+				record := pr.p.txRelay.onDisposition
+				pr.p.txRelay.onDisposition = func(d txRelayDisposition) {
+					if writesAtDispatch < 0 {
+						writesAtDispatch = len(pr.conn.writes)
+					}
+					record(d)
+				}
+				pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x7b}))
+				time.Sleep(14900 * time.Millisecond)
+				pr.p.conn = &trwSlowConn{transportProbeConn: pr.conn, delay: 60 * time.Millisecond}
+				frames := [][]transportReadStep{{
+					{data: transportBuildHeader("devnet", tc.command, uint32(len(tc.payload)), tc.payload, false)},
+					{data: tc.payload[:tc.cut], err: os.ErrDeadlineExceeded},
+					{data: tc.payload[tc.cut:]},
+				}}
+				if !tc.legacy {
+					frames = append(frames, trwFrame("gettx", valid))
+				}
+				pr.conn.reset()
+				pr.conn.steps = slices.Concat(frames...)
+				err := pr.p.run(context.Background())
+				require(t, err == nil && slices.Equal(pr.outcomes, tc.want), "%s: err=%v outcomes=%v", tc.name, err, pr.outcomes)
+				at, fallbacks := -1, 0
+				for i, w := range pr.conn.writes {
+					if bytes.Equal(w, fallback) {
+						at, fallbacks = i, fallbacks+1
+					}
+				}
+				require(t, fallbacks == 1 && at > 0 && bytes.Equal(pr.conn.writes[at-1][4:16], getdata), "%s: writes=%d fallbacks=%d at=%d", tc.name, len(pr.conn.writes), fallbacks, at)
+				if tc.legacy {
+					require(t, at == len(pr.conn.writes)-1 && at > 2 && bytes.Equal(pr.conn.writes[0][4:16], getdata), "%s: inventory getdata before the fallback, fallback at %d of %d", tc.name, at, len(pr.conn.writes))
+				} else {
+					require(t, writesAtDispatch == 0 && len(pr.conn.writes) == 2, "%s: writes at dispatch=%d total=%d", tc.name, writesAtDispatch, len(pr.conn.writes))
+				}
+			})
+		}
+	})
+
+	t.Run("timeout with payload bytes that is not a compact wake", func(t *testing.T) {
+		payload := bytes.Repeat([]byte{4}, 70_000)
+		header := transportBuildHeader("devnet", "tx", uint32(len(payload)), payload, false)
+		stalled := func(pr *trwProbe) { pr.p.service.cfg.PeerRuntimeConfig.ReadDeadline = time.Second }
+		for _, tc := range []struct {
+			name  string
+			setup func(pr *trwProbe)
+			wait  time.Duration
+			delay time.Duration
+			fault error
+		}{
+			{"stall before the compact wait", stalled, 0, 1500 * time.Millisecond, os.ErrDeadlineExceeded},
+			{"transport expiry after the compact wait was armed", stalled, 14950 * time.Millisecond, 1500 * time.Millisecond, os.ErrDeadlineExceeded},
+			{"reset at a compact wake", func(*trwProbe) {}, 14950 * time.Millisecond, 60 * time.Millisecond, syscall.ECONNRESET},
+			{"socket timeout that is not a read deadline at a compact wake", func(*trwProbe) {}, 14950 * time.Millisecond, 60 * time.Millisecond, &net.OpError{Op: "read", Net: "tcp", Err: syscall.ETIMEDOUT}},
+			{"timeout before the armed compact wake", func(*trwProbe) {}, 14000 * time.Millisecond, 60 * time.Millisecond, os.ErrDeadlineExceeded},
+		} {
+			synctest.Test(t, func(t *testing.T) {
+				pr := newTrwProbe(t, true, true)
+				tc.setup(pr)
+				pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x7c}))
+				time.Sleep(tc.wait)
+				pr.p.conn = &trwSlowConn{transportProbeConn: pr.conn, delay: tc.delay}
+				pr.conn.reset()
+				pr.conn.steps = []transportReadStep{{data: header}, {data: payload[:100], err: tc.fault}, {data: payload[100:]}}
+				err := pr.p.run(context.Background())
+				var partial partialFrameTimeoutError
+				if errors.Is(tc.fault, syscall.ECONNRESET) {
+					require(t, errors.Is(err, syscall.ECONNRESET), "%s: %v", tc.name, err)
+				} else {
+					require(t, errors.As(err, &partial) && partial.part == "payload" && partial.read == 124, "%s: %v", tc.name, err)
+				}
+				require(t, len(pr.outcomes) == 0 && pr.conn.stepIdx == 2 && len(pr.conn.writes) == 0, "%s: outcomes=%v step=%d writes=%d", tc.name, pr.outcomes, pr.conn.stepIdx, len(pr.conn.writes))
+			})
+		}
+	})
+
+	t.Run("terminal transport errors around a compact wake", func(t *testing.T) {
+		payload := trwGetTx1(1, 1)
+		var partial partialFrameTimeoutError
+		timeout := func(part string, read int) func(error) bool {
+			return func(err error) bool {
+				return errors.Is(err, os.ErrDeadlineExceeded) && errors.As(err, &partial) && partial.part == part && partial.read == read && partial.want == 101
+			}
+		}
+		final := []transportReadStep{{data: payload, err: os.ErrDeadlineExceeded}}
+		progress := transportReadStep{data: payload[:10], err: os.ErrDeadlineExceeded}
+		zeroWake := []transportReadStep{{data: payload[:10]}, {err: os.ErrDeadlineExceeded}, {data: payload[10:]}}
+		checksum := func(err error) bool { return err != nil && err.Error() == "invalid envelope checksum" }
+		failArm := func(_ *trwProbe, slow *trwSlowConn, _ *int) { slow.failAt = 101 }
+		failWrite := func(pr *trwProbe, _ *trwSlowConn, attempts *int) {
+			pr.conn.writeHook = func([]byte) (int, error) { *attempts++; return 5, os.ErrDeadlineExceeded }
+		}
+		stall := func(pr *trwProbe, slow *trwSlowConn, _ *int) {
+			pr.p.service.cfg.PeerRuntimeConfig.ReadDeadline = time.Second
+			slow.delay = 1500 * time.Millisecond
+		}
+		for _, tc := range []struct {
+			name       string
+			setup      func(pr *trwProbe, slow *trwSlowConn, attempts *int)
+			steps      []transportReadStep
+			want       func(error) bool
+			read       int
+			attempts   int
+			dispatched int
+			corrupt    bool
+		}{
+			{"loop write failure after a recovered wake with the final bytes", failWrite, final, func(err error) bool { return errors.Is(err, os.ErrDeadlineExceeded) }, 2, 1, 1, false},
+			{"partial fallback write at a zero-byte wake", failWrite, zeroWake, timeout("fallback write", 34), 3, 1, 0, false},
+			{"writer held past the frame deadline at a zero-byte wake", func(pr *trwProbe, _ *trwSlowConn, _ *int) {
+				pr.p.writeMu.Lock()
+				t.Cleanup(pr.p.writeMu.Unlock)
+			}, zeroWake, timeout("fallback write", 34), 3, 0, 0, false},
+			{"stall expiry returned with a timeout", stall, final, timeout("payload", 101), 2, 0, 0, false},
+			{"stall expiry returned without an error", stall, []transportReadStep{{data: payload}}, timeout("payload", 101), 2, 0, 0, false},
+			{"deadline arm failure at a compact wake", failArm, final, func(err error) bool { return errors.Is(err, syscall.EINVAL) }, 2, 0, 0, false},
+			{"deadline arm failure before a bad checksum", failArm, final, func(err error) bool { return errors.Is(err, syscall.EINVAL) }, 2, 0, 0, true},
+			{"timeout-shaped deadline arm failure at a compact wake", func(_ *trwProbe, slow *trwSlowConn, _ *int) {
+				slow.failAt, slow.failErr = 24+len(payload), os.ErrDeadlineExceeded
+			}, final, timeout("read deadline", 101), 2, 0, 0, false},
+			{"bad checksum after positive wake", func(*trwProbe, *trwSlowConn, *int) {}, []transportReadStep{progress, {data: payload[10:]}}, checksum, 3, 0, 0, true},
+			{"bad checksum after zero-byte wake commits", func(*trwProbe, *trwSlowConn, *int) {}, []transportReadStep{progress, zeroWake[1], zeroWake[2]}, checksum, 4, 2, 0, true},
+		} {
+			synctest.Test(t, func(t *testing.T) {
+				pr := newTrwProbe(t, true, true)
+				pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x80}))
+				time.Sleep(14900 * time.Millisecond)
+				slow := &trwSlowConn{transportProbeConn: pr.conn, delay: 60 * time.Millisecond}
+				pr.p.conn = slow
+				attempts := 0
+				tc.setup(pr, slow, &attempts)
+				pr.conn.reset()
+				header := transportBuildHeader("devnet", "gettx", 77, payload, tc.corrupt)
+				pr.conn.steps = slices.Concat([]transportReadStep{{data: header}}, tc.steps, trwFrame("gettx", trwGetTx1(2, 1)))
+				err := pr.p.run(context.Background())
+				require(t, tc.want(err), "%s: %v", tc.name, err)
+				attempts += len(pr.conn.writes)
+				require(t, len(pr.outcomes) == tc.dispatched && pr.conn.stepIdx == tc.read && attempts == tc.attempts, "%s: outcomes=%v step=%d write attempts=%d", tc.name, pr.outcomes, pr.conn.stepIdx, attempts)
+				requireEqual(t, pr.p.txRelay.lastGetTxID, uint64(tc.dispatched), "scalar after wake")
+				if tc.attempts == 2 {
+					requireFirstGetDataBlock(t, pr.p, bytes.Join(pr.conn.writes, nil), [32]byte{0x80})
+				}
+			})
+		}
+	})
+
+	t.Run("failed fallback write in a short blocktxn keeps its cause", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			pr := newTrwProbe(t, true, true)
+			pr.p.service.cfg.EnableCompactReceive = true
+			pr.p.setRemoteCompactMode(compactModeSnapshot{Mode: 1, Version: compactRelayVersion})
+			pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x83}))
+			time.Sleep(14880 * time.Millisecond)
+			pr.p.conn = &trwSlowConn{transportProbeConn: pr.conn, delay: 60 * time.Millisecond}
+			pr.p.writeMu.Lock()
+			defer pr.p.writeMu.Unlock()
+			payload := bytes.Repeat([]byte{9}, 10)
+			pr.conn.reset()
+			pr.conn.steps = []transportReadStep{{data: transportBuildHeader("devnet", "blocktxn", uint32(len(payload)), payload, false)}, {data: payload[:3]}, {err: os.ErrDeadlineExceeded}, {data: payload[3:]}}
+			frame, token, err := pr.p.readPostHandshakeFrame(context.Background(), nil)
+			var partial partialFrameTimeoutError
+			require(t, errors.As(err, &partial) && partial.part == "fallback write" && partial.read == 27 && partial.want == 34 && errors.Is(err, os.ErrDeadlineExceeded), "err=%v", err)
+			require(t, pr.conn.stepIdx == 3 && len(pr.conn.writes) == 0 && frame.Command == "" && frame.Payload == nil && token == nil, "step=%d writes=%d frame=%+v token=%v", pr.conn.stepIdx, len(pr.conn.writes), frame, token)
+		})
+	})
+
+	t.Run("compact wake armed before the wait ends", func(t *testing.T) {
+		for _, failAt := range []int{0, 24 + 32768} {
+			synctest.Test(t, func(t *testing.T) {
+				pr := newTrwProbe(t, true, true)
+				start := time.Now()
+				pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x81}))
+				time.Sleep(14700 * time.Millisecond)
+				pr.p.conn = &trwSlowConn{transportProbeConn: pr.conn, delay: 200 * time.Millisecond, failAt: failAt}
+				payload := bytes.Repeat([]byte{6}, 70_000)
+				pr.conn.reset()
+				pr.conn.steps = []transportReadStep{
+					{data: transportBuildHeader("devnet", "tx", uint32(len(payload)), payload, false)},
+					{data: payload[:32768], err: os.ErrDeadlineExceeded},
+					{err: os.ErrDeadlineExceeded},
+					{data: payload[32768:]},
+				}
+				timing := &postHandshakeFrameTiming{peer: pr.p}
+				reader := &compactFallbackReader{peer: pr.p, ctx: context.Background(), timing: timing, unrelated: true}
+				header, err := readFrameHeader(reader, networkMagic(pr.p.service.cfg.PeerRuntimeConfig.Network), pr.p.service.cfg.PeerRuntimeConfig.MaxMessageSize)
+				must(t, err, "header")
+				must(t, timing.validatePayload(header.Size), "validate")
+				w := start.Add(compactOutstandingRequestTTL + time.Nanosecond)
+				armed := pr.conn.deadlines[len(pr.conn.deadlines)-1]
+				require(t, timing.wake.Equal(w) && armed.Equal(w), "wake %v armed %v, want %v", timing.wake, armed, w)
+				buf := make([]byte, len(payload))
+				n, err := reader.Read(buf)
+				require(t, len(pr.conn.writes) == 0 && reader.lateBlockTxn == nil, "wake wrote %d frames, late=%v", len(pr.conn.writes), reader.lateBlockTxn)
+				if failAt > 0 {
+					require(t, n == 32768 && errors.Is(err, syscall.EINVAL) && timing.bytesRead == 24+32768, "arm failure at the wake: n=%d err=%v bytesRead=%d", n, err, timing.bytesRead)
+					return
+				}
+				require(t, n == 32768 && err == nil && timing.bytesRead == 24+32768, "n=%d err=%v bytesRead=%d", n, err, timing.bytesRead)
+				n, err = reader.Read(buf[32768:])
+				fallback := append([]byte{0x01, 0x81}, make([]byte, 31)...)
+				require(t, n == len(payload)-32768 && err == nil && timing.bytesRead == 24+len(payload), "n=%d err=%v bytesRead=%d", n, err, timing.bytesRead)
+				require(t, len(pr.conn.writes) == 2 && bytes.Equal(pr.conn.writes[1], fallback) && reader.lateBlockTxn != nil, "writes=%d late=%v", len(pr.conn.writes), reader.lateBlockTxn)
+			})
+		}
+	})
+
+	t.Run("zero-byte timeout after the frame deadline", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			pr := newTrwProbe(t, true, true)
+			pr.p.service.cfg.PeerRuntimeConfig.ReadDeadline = time.Second
+			pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x87}))
+			time.Sleep(15500 * time.Millisecond)
+			pr.p.conn = &trwSlowConn{transportProbeConn: pr.conn, delay: 600 * time.Millisecond}
+			pr.conn.reset()
+			pr.conn.steps = []transportReadStep{{err: os.ErrDeadlineExceeded}, {data: make([]byte, 80)}}
+			start := time.Now().Add(-500 * time.Millisecond)
+			timing := &postHandshakeFrameTiming{peer: pr.p, frameStart: start, lastProgress: start, absoluteDeadline: start.Add(15 * time.Second), payloadSize: 80, bytesRead: 24, validated: true}
+			reader := &compactFallbackReader{peer: pr.p, ctx: context.Background(), timing: timing, unrelated: true}
+			n, err := reader.Read(make([]byte, 80))
+			var partial partialFrameTimeoutError
+			require(t, n == 0 && errors.As(err, &partial) && partial.part == "payload" && partial.read == 24 && partial.want == 104, "n=%d err=%v", n, err)
+			require(t, len(pr.conn.writes) == 0 && pr.conn.stepIdx == 1, "writes=%d step=%d", len(pr.conn.writes), pr.conn.stepIdx)
+		})
+	})
+
+	t.Run("late header bytes", func(t *testing.T) {
+		header := transportBuildHeader("devnet", "gettx", 80, trwGetTx1(1, 1), false)
+		for _, tc := range []struct {
+			name  string
+			steps []transportReadStep
+			read  int
+		}{
+			{"complete header with EOF", []transportReadStep{{data: header[:16]}, {data: header[16:], err: io.EOF}}, 24},
+			{"partial header with EOF", []transportReadStep{{data: header[:8]}, {data: header[8:16], err: io.EOF}}, 16},
+		} {
+			synctest.Test(t, func(t *testing.T) {
+				pr := newTrwProbe(t, true, true)
+				pr.p.service.cfg.PeerRuntimeConfig.ReadDeadline = time.Second
+				pr.p.conn = &trwSlowConn{transportProbeConn: pr.conn, delay: 1500 * time.Millisecond}
+				pr.conn.steps = slices.Concat(tc.steps, []transportReadStep{{data: trwGetTx1(1, 1)}})
+				_, _, err := pr.p.readPostHandshakeFrame(context.Background(), nil)
+				var partial partialFrameTimeoutError
+				require(t, errors.As(err, &partial) && partial.part == "header" && partial.read == tc.read && partial.want == 24, "%s: %v", tc.name, err)
+				require(t, pr.conn.stepIdx == 2 && len(pr.outcomes) == 0, "%s: step=%d outcomes=%v", tc.name, pr.conn.stepIdx, pr.outcomes)
+			})
+		}
+	})
+
+	t.Run("compact wake takes the owner clock before the socket clock", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			pr := newTrwProbe(t, true, true)
+			pr.p.service.cfg.Now = func() time.Time {
+				time.Sleep(50 * time.Millisecond)
+				return time.Now()
+			}
+			pr.p.service.cfg.PeerRuntimeConfig.ReadDeadline = time.Hour
+			pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x86}))
+			expiry, _ := pr.p.compactOutstandingExpiry()
+			wake := expiry.Add(time.Nanosecond)
+			pr.p.service.cfg.PeerRuntimeConfig.ReadDeadline = time.Second
+			early := &postHandshakeFrameTiming{peer: pr.p}
+			early.recordRead(wireHeaderSize, time.Now(), true)
+			armed := pr.conn.deadlines[len(pr.conn.deadlines)-1]
+			require(t, early.wake.IsZero() && armed.Equal(early.lastProgress.Add(time.Second)) && armed.Before(expiry), "earlier transport deadline: wake %v armed %v", early.wake, armed)
+			pr.p.service.cfg.PeerRuntimeConfig.ReadDeadline = time.Hour
+			for _, wait := range []time.Duration{0, compactOutstandingRequestTTL - 400*time.Millisecond} {
+				time.Sleep(wait)
+				idle, _ := pr.p.readDeadlineAt(time.Now(), true)
+				timing := &postHandshakeFrameTiming{peer: pr.p}
+				timing.recordRead(wireHeaderSize, time.Now(), true)
+				armed := pr.conn.deadlines[len(pr.conn.deadlines)-1]
+				require(t, idle.Equal(wake) && timing.wake.Equal(wake) && armed.Equal(wake), "idle %v frame %v armed %v, want W + 1ns = %v", idle, timing.wake, armed, wake)
+			}
+		})
+	})
+
+	t.Run("compact wake at W and at a tie with the idle deadline", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			pr := newTrwProbe(t, true, true)
+			ck := &clock{now: time.Now()}
+			pr.p.service.cfg.Now = func() time.Time { return ck.now }
+			pr.p.service.cfg.PeerRuntimeConfig.ReadDeadline = time.Second
+			pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x87}))
+			ck.advance(compactOutstandingRequestTTL - time.Second + time.Nanosecond)
+			now := time.Now()
+			deadline, wake := pr.p.readDeadlineAt(now, true)
+			require(t, deadline.Equal(now.Add(time.Second)) && wake.IsZero(), "tie: deadline %v wake %v, want the idle deadline without a wake", deadline.Sub(now), wake)
+			ck.advance(time.Second - time.Nanosecond)
+			at, _, ok := pr.p.compactWakeAt()
+			require(t, ok && at.Equal(now.Add(time.Nanosecond)), "owner at W: wake %v, want W + 1ns", at.Sub(now))
+		})
+	})
+
+	t.Run("post-handshake header boundaries", func(t *testing.T) {
+		payload := trwGetTx1(1, 1)
+		header := transportBuildHeader("devnet", "gettx", uint32(len(payload)), payload, false)
+		empty := transportBuildHeader("devnet", "tx", 0, nil, false)
+		socketTimeout := &net.OpError{Op: "read", Net: "tcp", Err: syscall.ETIMEDOUT}
+		next := trwFrame("gettx", trwGetTx1(2, 1))
+		overGetTx := transportBuildHeader("devnet", "gettx", trwGetTxCap+1, make([]byte, trwGetTxCap+1), false)
+		overBlockTxn := transportBuildHeader("devnet", "blocktxn", 33, make([]byte, 33), false)
+		for _, tc := range []struct {
+			name     string
+			compact  bool
+			steps    []transportReadStep
+			want     error
+			read     int
+			outcomes []txRelayDisposition
+			writes   int
+		}{
+			{"socket timeout before the first byte", true, slices.Concat([]transportReadStep{{err: socketTimeout}}, trwFrame("gettx", payload)), syscall.ETIMEDOUT, 1, nil, 0},
+			{"idle read deadline before the first byte", true, slices.Concat([]transportReadStep{{err: os.ErrDeadlineExceeded}}, trwFrame("gettx", payload)), nil, 3, []txRelayDisposition{trwAccepted}, 2},
+			{"reset with the bytes completing the header", false, slices.Concat([]transportReadStep{{data: header[:20]}, {data: header[20:], err: syscall.ECONNRESET}, {data: payload}}, next), syscall.ECONNRESET, 2, nil, 0},
+			{"EOF with the bytes completing the header", false, slices.Concat([]transportReadStep{{data: header[:20]}, {data: header[20:], err: io.EOF}, {data: payload}}, next), io.ErrUnexpectedEOF, 2, nil, 0},
+			{"frame deadline with the bytes completing the header", false, slices.Concat([]transportReadStep{{data: header[:20]}, {data: header[20:], err: os.ErrDeadlineExceeded}, {data: payload}}, next), os.ErrDeadlineExceeded, 2, nil, 0},
+			{"compact wake with the bytes completing the header", true, []transportReadStep{{data: header[:20]}, {data: header[20:], err: os.ErrDeadlineExceeded}, {data: payload}}, nil, 3, []txRelayDisposition{trwAccepted}, 2},
+			{"compact wake with the first read completing the header", true, []transportReadStep{{data: header, err: os.ErrDeadlineExceeded}, {data: payload}}, nil, 2, []txRelayDisposition{trwAccepted}, 2},
+			{"EOF with the header of an over-cap gettx", false, slices.Concat([]transportReadStep{{data: overGetTx[:20]}, {data: overGetTx[20:], err: io.EOF}, {data: make([]byte, trwGetTxCap+1)}}, next), commandPayloadCapError{command: messageGetTx}, 2, nil, 0},
+			{"EOF with the header of an over-cap blocktxn without a compact request", false, slices.Concat([]transportReadStep{{data: overBlockTxn[:20]}, {data: overBlockTxn[20:], err: io.EOF}, {data: make([]byte, 33)}}, next), commandPayloadCapError{command: messageBlockTxn}, 2, nil, 0},
+			{"EOF with the bytes completing an empty frame", false, []transportReadStep{{data: empty[:20]}, {data: empty[20:], err: io.EOF}}, nil, 2, []txRelayDisposition{trwConsumed}, 0},
+		} {
+			synctest.Test(t, func(t *testing.T) {
+				pr := newTrwProbe(t, true, true)
+				if tc.compact {
+					pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x8b}))
+					time.Sleep(14950 * time.Millisecond)
+					pr.p.conn = &trwSlowConn{transportProbeConn: pr.conn, delay: 100 * time.Millisecond}
+				}
+				pr.conn.steps = tc.steps
+				err := pr.p.run(context.Background())
+				require(t, errors.Is(err, tc.want) && (tc.want == nil) == (err == nil), "%s: %v", tc.name, err)
+				require(t, pr.conn.stepIdx == tc.read && slices.Equal(pr.outcomes, tc.outcomes) && len(pr.conn.writes) == tc.writes, "%s: step=%d outcomes=%v writes=%d", tc.name, pr.conn.stepIdx, pr.outcomes, len(pr.conn.writes))
+				if tc.want != nil {
+					requireEqual(t, pr.p.txRelay.lastGetTxID, uint64(0), tc.name+": request id")
+				}
+			})
+		}
+	})
+
+	t.Run("late blocktxn header error before the hash", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			pr := newTrwProbe(t, true, true)
+			pr.p.service.cfg.EnableCompactReceive = true
+			pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x8c}))
+			time.Sleep(15100 * time.Millisecond)
+			body := append(append([]byte{0x8c}, make([]byte, 31)...), 0x01)
+			header := transportBuildHeader("devnet", "blocktxn", uint32(len(body)), body, false)
+			pr.conn.steps = []transportReadStep{{data: header[:20]}, {data: header[20:], err: syscall.ECONNRESET}, {data: body}}
+			err := pr.p.run(context.Background())
+			require(t, errors.Is(err, syscall.ECONNRESET) && pr.conn.stepIdx == 2 && len(pr.conn.writes) == 2, "err=%v step=%d writes=%d", err, pr.conn.stepIdx, len(pr.conn.writes))
+		})
+	})
+
+	t.Run("header timeout before the command cap", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			pr := newTrwProbe(t, true, true)
+			pr.p.service.cfg.PeerRuntimeConfig.ReadDeadline = time.Second
+			pr.p.conn = &trwSlowConn{transportProbeConn: pr.conn, sleepAt: wireHeaderSize, armSleep: time.Second + time.Millisecond}
+			over := make([]byte, trwGetTxCap+1)
+			pr.conn.steps = []transportReadStep{{data: transportBuildHeader("devnet", "gettx", uint32(len(over)), over, false)}, {data: over}}
+			_, _, err := pr.p.readPostHandshakeFrame(context.Background(), nil)
+			var partial partialFrameTimeoutError
+			require(t, errors.As(err, &partial) && partial.part == "header" && partial.read == 24 && partial.want == 24 && pr.conn.stepIdx == 1, "err=%v step=%d", err, pr.conn.stepIdx)
+		})
+	})
+
+	t.Run("late fallback token survives a decoded frame", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			pr := newTrwProbe(t, true, true)
+			pr.p.service.cfg.EnableCompactReceive = true
+			pr.p.setRemoteCompactMode(compactModeSnapshot{Mode: 1, Version: compactRelayVersion})
+			pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x8d}))
+			time.Sleep(15100 * time.Millisecond)
+			late := append(append([]byte{0x8d}, make([]byte, 31)...), 0x01)
+			pr.conn.steps = slices.Concat(trwFrame("gettx", trwGetTx1(1, 1)), trwFrame("blocktxn", late), trwFrame("gettx", trwGetTx1(2, 1)))
+			err := pr.p.run(context.Background())
+			require(t, err == nil && pr.p.txRelay.lastGetTxID == 2 && slices.Equal(pr.outcomes, []txRelayDisposition{trwAccepted, trwAccepted}), "err=%v id=%d outcomes=%v", err, pr.p.txRelay.lastGetTxID, pr.outcomes)
+		})
+	})
+
+	t.Run("unassociated TX reply tail is not parsed", func(t *testing.T) {
+		raw := daCommitRelayTxBytes(t, [32]byte{0x8e}, 1, []byte("unassociated"))
+		allocs := func(tail []byte) float64 {
+			pr := newTrwProbe(t, true, true)
+			reply := trwReply(9, 1, tail)
+			steps := trwFrame("txreply", reply)
+			return testing.AllocsPerRun(20, func() {
+				pr.conn.reset()
+				pr.conn.steps = steps
+				frame, _, err := pr.p.readPostHandshakeFrame(context.Background(), nil)
+				if err != nil || frame.Payload != nil {
+					panic(fmt.Sprintf("payload=%d err=%v", len(frame.Payload), err))
+				}
+			})
+		}
+		valid, garbage := allocs(raw), allocs(bytes.Repeat([]byte{0xff}, len(raw)))
+		require(t, valid == garbage, "a valid TX tail allocated %v, a garbage tail of the same length %v", valid, garbage)
+	})
+
+	t.Run("a full invtx frame dispatches its decoded records in order", func(t *testing.T) {
+		pr := newTrwProbe(t, true, true)
+		payload := trwInv(4096, 0)
+		must(t, pr.run(trwFrame("invtx", payload)), "run")
+		trwRequireInvRecords(t, payload, pr.records)
+	})
+
+	t.Run("fallback waiting for the writer when that write fails", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			pr := newTrwProbe(t, true, true)
+			pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x89}))
+			time.Sleep(16 * time.Second)
+			release, attempts := make(chan struct{}), 0
+			pr.conn.writeHook = func([]byte) (int, error) {
+				attempts++
+				<-release
+				return 5, syscall.EPIPE
+			}
+			sendErr := make(chan error, 1)
+			go func() { sendErr <- pr.p.send(messagePing, make([]byte, 8)) }()
+			synctest.Wait()
+			type result struct {
+				committed bool
+				err       error
+			}
+			fallback := make(chan result, 1)
+			go func() {
+				_, committed, err := pr.p.sendExpiredCompactOutstandingFallback(context.Background(), time.Now().Add(time.Hour), nil)
+				fallback <- result{committed, err}
+			}()
+			synctest.Wait()
+			close(release)
+			require(t, <-sendErr != nil, "the first write succeeded")
+			got := <-fallback
+			require(t, !got.committed && errors.Is(got.err, errFallbackAfterFailedWrite) && errors.Is(got.err, net.ErrClosed) && attempts == 1, "committed=%v err=%v write attempts=%d", got.committed, got.err, attempts)
+		})
+	})
+
+	t.Run("refused fallback keeps the request charge until cleanup", func(t *testing.T) {
+		pr := newTrwProbe(t, true, true)
+		now := time.Now()
+		pr.p.service.cfg.Now = func() time.Time { return now }
+		budget := newTestBudget(t, 1<<30)
+		pr.p.service.inboundBudget = budget
+		lease, err := budget.TryReserveOrSubscribe(4096)
+		must(t, err, "reserve")
+		pr.p.inboundLease = lease
+		must(t, pr.p.sendCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x8a})), "request")
+		_, refused := budget.TryReserveOrSubscribe(1<<30 - 4096 + 1)
+		var waiter inboundBlockBudgetError
+		require(t, errors.As(refused, &waiter) && waiter.Notification() != nil, "no waiting notification: %v", refused)
+		pr.conn.writeHook = func([]byte) (int, error) { return 5, syscall.EPIPE }
+		require(t, pr.p.send(messagePing, make([]byte, 8)) != nil && pr.p.writeTerminal.Load(), "failed write left the stream usable")
+		now = now.Add(16 * time.Second)
+		_, committed, err := pr.p.sendExpiredCompactOutstandingFallback(context.Background(), time.Now().Add(time.Hour), nil)
+		fullBeforeCleanup, stillRefused := budget.TryReserveOrSubscribe(1 << 30)
+		var stillWaiting inboundBlockBudgetError
+		require(t, fullBeforeCleanup == nil && errors.As(stillRefused, &stillWaiting) && stillWaiting.Resource() == inboundBudgetCapacityResource && stillWaiting.Notification() == waiter.Notification(), "full budget before cleanup: %v", stillRefused)
+		require(t, !committed && errors.Is(err, errFallbackAfterFailedWrite), "committed=%v err=%v", committed, err)
+		requireUsed(t, budget, 4096)
+		select {
+		case <-waiter.Notification():
+			t.Fatal("the refusal published freed capacity before cleanup")
+		default:
+		}
+		pr.p.releaseCompactOutstandingLease()
+		full, err := budget.TryReserveOrSubscribe(1 << 30)
+		require(t, err == nil, "the full budget after cleanup: %v", err)
+		full.Release()
+	})
+
+	t.Run("completion decided after the stall deadline", func(t *testing.T) {
+		gettx := trwGetTx1(1, 1)
+		inv := bytes.Repeat(append([]byte{0x01}, bytes.Repeat([]byte{0xc5}, 32)...), 3)
+		for _, tc := range []struct {
+			name, command    string
+			payload          []byte
+			legacy, disabled bool
+			corrupt          bool
+		}{
+			{"qualified drain", "gettx", gettx, false, true, false},
+			{"qualified drain with a bad checksum", "gettx", gettx, false, true, true},
+			{"enabled decode", "gettx", gettx, false, false, false},
+			{"legacy ordinary read", "inv", inv, true, false, false},
+		} {
+			synctest.Test(t, func(t *testing.T) {
+				pr := newTrwProbe(t, true, !tc.disabled)
+				if tc.legacy {
+					pr.p.txRelay = txRelaySession{onDisposition: pr.p.txRelay.onDisposition}
+				}
+				pr.p.service.cfg.PeerRuntimeConfig.ReadDeadline = time.Second
+				want := 24 + len(tc.payload)
+				pr.p.conn = &trwSlowConn{transportProbeConn: pr.conn, sleepAt: want, armSleep: time.Second + time.Millisecond}
+				pr.conn.steps = slices.Concat([]transportReadStep{{data: transportBuildHeader("devnet", tc.command, uint32(len(tc.payload)), tc.payload, tc.corrupt)}, {data: tc.payload}}, trwFrame("gettx", trwGetTx1(2, 1)))
+				err := pr.p.run(context.Background())
+				var partial partialFrameTimeoutError
+				require(t, errors.As(err, &partial) && partial.part == "payload" && partial.read == want && partial.want == want, "%s: %v", tc.name, err)
+				require(t, len(pr.outcomes) == 0 && pr.conn.stepIdx == 2 && len(pr.conn.writes) == 0, "%s: outcomes=%v step=%d writes=%d", tc.name, pr.outcomes, pr.conn.stepIdx, len(pr.conn.writes))
+			})
+		}
+	})
+
+	t.Run("disabled gettx drains without materializing its payload", func(t *testing.T) {
+		payload := trwGetTx1(1, 1)
+		steps := []transportReadStep{{data: transportBuildHeader("devnet", "gettx", uint32(len(payload)), payload, false)}, {data: payload}}
+		allocs := func(enabled bool) float64 {
+			pr := newTrwProbe(t, true, enabled)
+			return testing.AllocsPerRun(20, func() {
+				pr.conn.reset()
+				pr.conn.steps = steps
+				frame, _, err := pr.p.readPostHandshakeFrame(context.Background(), nil)
+				if err != nil || enabled == (frame.Payload == nil) {
+					panic(fmt.Sprintf("enabled=%v payload=%d err=%v", enabled, len(frame.Payload), err))
+				}
+			})
+		}
+		drained, decoded := allocs(false), allocs(true)
+		require(t, drained < decoded, "disabled gettx allocations %v, want fewer than the materializing decode path's %v", drained, decoded)
+	})
+
+	t.Run("fallback refused after a failed write ends the worker with its cause", func(t *testing.T) {
+		payload := trwGetTx1(1, 1)
+		for _, tc := range []struct {
+			name      string
+			failWrite func(pr *trwProbe)
+			want      error
+		}{
+			{"earlier required write failed", func(pr *trwProbe) {
+				pr.conn.writeHook = func([]byte) (int, error) { return 5, syscall.EPIPE }
+				require(t, pr.p.send(messagePing, make([]byte, 8)) != nil && pr.p.writeTerminal.Load(), "failed write left the stream usable")
+			}, errFallbackAfterFailedWrite},
+			{"local close at the fallback write", func(pr *trwProbe) {
+				pr.conn.writeHook = func([]byte) (int, error) { return 0, net.ErrClosed }
+			}, nil},
+			{"fallback write failure with EOF", func(pr *trwProbe) {
+				pr.conn.writeHook = func([]byte) (int, error) { return 5, io.EOF }
+			}, io.EOF},
+		} {
+			synctest.Test(t, func(t *testing.T) {
+				pr := newTrwProbe(t, true, true)
+				pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x88}))
+				time.Sleep(14950 * time.Millisecond)
+				pr.p.conn = &trwSlowConn{transportProbeConn: pr.conn, delay: 60 * time.Millisecond}
+				tc.failWrite(pr)
+				pr.conn.reset()
+				pr.conn.steps = []transportReadStep{{data: transportBuildHeader("devnet", "gettx", uint32(len(payload)), payload, false)}, {data: payload[:10]}, {err: os.ErrDeadlineExceeded}, {data: payload[10:]}}
+				before := pr.p.snapshotState().LastError
+				err := pr.p.run(context.Background())
+				require(t, errors.Is(err, tc.want) && (tc.want == nil) == (err == nil) && pr.conn.stepIdx == 3 && len(pr.outcomes) == 0, "%s: err=%v step=%d outcomes=%v", tc.name, err, pr.conn.stepIdx, pr.outcomes)
+				require(t, !errors.Is(tc.want, errFallbackAfterFailedWrite) || errors.Is(err, net.ErrClosed), "%s: %v does not match net.ErrClosed", tc.name, err)
+				pr.p.applyPostHandshakeDisconnectError(err)
+				wantLast := before
+				if tc.want != nil {
+					wantLast = err.Error()
+				}
+				require(t, pr.p.snapshotState().LastError == wantLast, "%s: LastError=%q, want %q", tc.name, pr.p.snapshotState().LastError, wantLast)
+			})
+		}
+	})
+
+	t.Run("first header read classified by the deadline that limited it", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			pr := newTrwProbe(t, true, true)
+			pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x90}))
+			time.Sleep(13900 * time.Millisecond)
+			pr.p.service.cfg.PeerRuntimeConfig.ReadDeadline = time.Second
+			pr.p.conn = &trwSlowConn{transportProbeConn: pr.conn, delay: 1001 * time.Millisecond, sleepAt: wireHeaderSize, armSleep: 200 * time.Millisecond}
+			payload := trwGetTx1(1, 1)
+			pr.conn.steps = slices.Concat([]transportReadStep{{data: transportBuildHeader("devnet", "gettx", uint32(len(payload)), payload, false), err: os.ErrDeadlineExceeded}, {data: payload}}, trwFrame("gettx", trwGetTx1(2, 1)))
+			err := pr.p.run(context.Background())
+			require(t, errors.Is(err, os.ErrDeadlineExceeded) && pr.conn.stepIdx == 1 && len(pr.outcomes) == 0 && len(pr.conn.writes) == 0, "err=%v step=%d outcomes=%v writes=%d", err, pr.conn.stepIdx, pr.outcomes, len(pr.conn.writes))
+		})
+	})
+
+	t.Run("zero-byte EOF after the frame deadline", func(t *testing.T) {
+		payload := trwGetTx1(1, 1)
+		header := transportBuildHeader("devnet", "gettx", uint32(len(payload)), payload, false)
+		for _, late := range []bool{true, false} {
+			synctest.Test(t, func(t *testing.T) {
+				pr := newTrwProbe(t, true, true)
+				pr.p.service.cfg.PeerRuntimeConfig.ReadDeadline = time.Second
+				slow := &trwSlowConn{transportProbeConn: pr.conn, delay: 100 * time.Millisecond}
+				if late {
+					slow.delay, slow.sleepAt, slow.armSleep = 600*time.Millisecond, 29, 900*time.Millisecond
+				}
+				pr.p.conn = slow
+				pr.conn.steps = []transportReadStep{{data: header}, {data: payload[:5]}, {err: io.EOF}, {data: payload[5:]}}
+				_, _, err := pr.p.readPostHandshakeFrame(context.Background(), nil)
+				var partial partialFrameTimeoutError
+				ok := errors.Is(err, io.ErrUnexpectedEOF)
+				if late {
+					ok = errors.As(err, &partial) && partial.part == "payload" && partial.read == 29 && partial.want == 24+len(payload)
+				}
+				require(t, ok && pr.conn.stepIdx == 3, "late %v: err=%v step=%d", late, err, pr.conn.stepIdx)
+			})
+		}
+	})
+
+	t.Run("frame clock starts when the read returns", func(t *testing.T) {
+		empty := transportBuildHeader("devnet", "tx", 0, nil, false)
+		for _, wait := range []time.Duration{15*time.Second + time.Millisecond, 15 * time.Second} {
+			synctest.Test(t, func(t *testing.T) {
+				pr := newTrwProbe(t, true, true)
+				pr.conn.steps = []transportReadStep{{data: empty, err: trwSlowIsErr{wait: wait}}}
+				frame, _, err := pr.p.readPostHandshakeFrame(context.Background(), nil)
+				if wait > 15*time.Second {
+					var partial partialFrameTimeoutError
+					require(t, errors.As(err, &partial) && partial.part == "header" && partial.read == 24 && frame.txRelay == txRelayNone, "classified after %v: frame=%v err=%v", wait, frame.txRelay, err)
+					return
+				}
+				require(t, err == nil && frame.txRelay == trwConsumed, "classified after %v: frame=%v err=%v", wait, frame.txRelay, err)
+			})
+		}
+	})
+
+	t.Run("reset with payload bytes and a failing rearm", func(t *testing.T) {
+		payload := trwReply(1, 1, bytes.Repeat([]byte{2}, 50))
+		pr := newTrwProbe(t, true, true)
+		pr.p.conn = &trwSlowConn{transportProbeConn: pr.conn, failAt: 24 + 5, failErr: net.ErrClosed}
+		pr.conn.steps = []transportReadStep{{data: transportBuildHeader("devnet", "txreply", uint32(len(payload)), payload, false)}, {data: payload[:5], err: syscall.ECONNRESET}, {data: payload[5:]}}
+		err := pr.p.run(context.Background())
+		require(t, errors.Is(err, syscall.ECONNRESET) && pr.conn.stepIdx == 2 && len(pr.outcomes) == 0, "err=%v step=%d outcomes=%v", err, pr.conn.stepIdx, pr.outcomes)
+	})
+
+	t.Run("blocktxn header cap of the selected path", func(t *testing.T) {
+		inactive := make([]byte, 33)
+		inactiveHeader := transportBuildHeader("devnet", "blocktxn", uint32(len(inactive)), inactive, false)
+		for _, coErr := range []error{nil, io.EOF} {
+			pr := newTrwProbe(t, true, true)
+			pr.p.service.cfg.EnableCompactReceive = true
+			pr.p.setRemoteCompactMode(compactModeSnapshot{Mode: 1, Version: compactRelayVersion})
+			pr.conn.steps = []transportReadStep{{data: inactiveHeader[:20]}, {data: inactiveHeader[20:], err: coErr}, {data: inactive}}
+			err := pr.p.run(context.Background())
+			pr.p.applyPostHandshakeDisconnectError(err)
+			require(t, errors.Is(err, commandPayloadCapError{command: messageBlockTxn}) && pr.conn.stepIdx == 2 && pr.p.snapshotState().LastError == "unexpected blocktxn", "inactive, header co-error %v: err=%v step=%d last=%q", coErr, err, pr.conn.stepIdx, pr.p.snapshotState().LastError)
+		}
+		pr := newTrwProbe(t, true, true)
+		pr.p.service.cfg.EnableCompactReceive = true
+		pr.p.setRemoteCompactMode(compactModeSnapshot{Mode: 1, Version: compactRelayVersion})
+		pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x92}))
+		active := append(append([]byte{0x92}, make([]byte, 31)...), make([]byte, 8)...)
+		activeHeader := transportBuildHeader("devnet", "blocktxn", uint32(len(active)), active, false)
+		pr.conn.steps = []transportReadStep{{data: activeHeader[:20]}, {data: activeHeader[20:], err: syscall.ECONNRESET}, {data: active}}
+		err := pr.p.run(context.Background())
+		require(t, errors.Is(err, syscall.ECONNRESET) && pr.conn.stepIdx == 2, "active request, header reset: err=%v step=%d", err, pr.conn.stepIdx)
+	})
+
+	t.Run("positive compact wake on an unrelated payload and on an unresolved blocktxn prefix", func(t *testing.T) {
+		gettx := trwGetTx1(1, 1)
+		hashed := append(append([]byte{0x91}, make([]byte, 31)...), bytes.Repeat([]byte{1}, 8)...)
+		for _, tc := range []struct {
+			name, command string
+			payload       []byte
+			recovered     bool
+		}{
+			{"unrelated gettx", "gettx", gettx, true},
+			{"blocktxn shorter than a hash", "blocktxn", hashed[:17], true},
+			{"hash-only blocktxn with unresolved prefix", "blocktxn", hashed[:32], false},
+			{"blocktxn before its hash resolves", "blocktxn", hashed, false},
+		} {
+			synctest.Test(t, func(t *testing.T) {
+				pr := newTrwProbe(t, true, true)
+				pr.p.service.cfg.EnableCompactReceive = true
+				pr.p.setRemoteCompactMode(compactModeSnapshot{Mode: 1, Version: compactRelayVersion})
+				wake := time.Now().Add(compactOutstandingRequestTTL + time.Nanosecond)
+				pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x91}))
+				req := pr.p.compact.outstanding
+				time.Sleep(14850 * time.Millisecond)
+				slow := &trwSlowConn{transportProbeConn: pr.conn, delay: 100 * time.Millisecond}
+				pr.p.conn = slow
+				var armed time.Time
+				pr.conn.steps = []transportReadStep{{data: transportBuildHeader("devnet", tc.command, uint32(len(tc.payload)), tc.payload, false)}, {data: tc.payload[:16], err: os.ErrDeadlineExceeded, after: func() { armed = pr.conn.deadlines[len(pr.conn.deadlines)-1] }}, {data: tc.payload[16:]}}
+				frame, late, err := pr.p.readPostHandshakeFrame(context.Background(), nil)
+				require(t, armed.Equal(wake) && len(slow.reads) >= 2 && slow.reads[0].Before(armed) && !slow.reads[1].Before(armed), "%s: arm=%v W=%v reads=%v", tc.name, armed, wake, slow.reads)
+				require(t, len(pr.conn.writes) == 0 && late == nil && pr.p.compact.outstanding == req, "%s: writes=%d late=%v", tc.name, len(pr.conn.writes), late)
+				if tc.recovered {
+					require(t, err == nil && frame.Command == tc.command && bytes.Equal(frame.Payload, tc.payload) && pr.conn.stepIdx == 3, "%s: frame=%q err=%v step=%d", tc.name, frame.Command, err, pr.conn.stepIdx)
+					return
+				}
+				var partial partialFrameTimeoutError
+				require(t, errors.Is(err, os.ErrDeadlineExceeded) && errors.As(err, &partial) && partial.part == "payload" && partial.read == 40 && partial.want == 24+len(tc.payload) && frame.Command == "" && frame.Payload == nil && pr.conn.stepIdx == 2, "%s: err=%v step=%d", tc.name, err, pr.conn.stepIdx)
+			})
+		}
+	})
+
+	t.Run("loop checkpoint at the expiry instant", func(t *testing.T) {
+		pr := newTrwProbe(t, true, true)
+		now := time.Now()
+		pr.p.service.cfg.Now = func() time.Time { return now }
+		pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x84}))
+		now = now.Add(compactOutstandingRequestTTL)
+		var writesAtDispatch []int
+		record := pr.p.txRelay.onDisposition
+		pr.p.txRelay.onDisposition = func(d txRelayDisposition) {
+			writesAtDispatch = append(writesAtDispatch, len(pr.conn.writes))
+			if len(writesAtDispatch) == 2 {
+				now = now.Add(time.Nanosecond)
+			}
+			record(d)
+		}
+		pr.conn.reset()
+		pr.conn.steps = slices.Concat(trwFrame("gettx", trwGetTx1(1, 1)), trwFrame("gettx", trwGetTx1(2, 1)))
+		err := pr.p.run(context.Background())
+		fallback := append([]byte{0x01, 0x84}, make([]byte, 31)...)
+		require(t, err == nil && slices.Equal(writesAtDispatch, []int{0, 0}), "err=%v writes at dispatch=%v", err, writesAtDispatch)
+		require(t, len(pr.conn.writes) == 2 && bytes.Equal(pr.conn.writes[1], fallback), "writes=%d", len(pr.conn.writes))
+	})
+
+	t.Run("expired compact fallback after a terminal write", func(t *testing.T) {
+		pr := newTrwProbe(t, true, true)
+		now := time.Now()
+		pr.p.service.cfg.Now = func() time.Time { return now }
+		pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x82}))
+		now = now.Add(16 * time.Second)
+		attempts := 0
+		pr.conn.writeHook = func([]byte) (int, error) { attempts++; return 5, syscall.EPIPE }
+		require(t, pr.p.send(messagePing, make([]byte, 8)) != nil && pr.p.writeTerminal.Load(), "failed write left the stream usable")
+		for range 2 {
+			_, committed, err := pr.p.sendExpiredCompactOutstandingFallback(context.Background(), time.Now().Add(time.Hour), nil)
+			require(t, !committed && errors.Is(err, errFallbackAfterFailedWrite) && errors.Is(err, net.ErrClosed) && attempts == 1, "committed=%v err=%v attempts=%d", committed, err, attempts)
+		}
+		_, outstanding := pr.p.compactOutstandingExpiry()
+		require(t, outstanding, "refused fallback dropped the request")
+	})
+
+	t.Run("failed decode read carries no disposition", func(t *testing.T) {
+		pr := newTrwProbe(t, true, true)
+		payload := trwGetTx1(1, 1)
+		pr.conn.steps = []transportReadStep{{data: transportBuildHeader("devnet", "gettx", uint32(len(payload)), payload, true)}, {data: payload}}
+		frame, _, err := pr.p.readPostHandshakeFrame(context.Background(), nil)
+		require(t, err != nil && frame.txRelay == txRelayNone, "frame=%+v err=%v", frame, err)
+	})
+
+	t.Run("empty payload with bad checksum", func(t *testing.T) {
+		for _, enabled := range []bool{false, true} {
+			for _, command := range []string{"invtx", "gettx", "txreply", "tx", "getdachunk"} {
+				pr := newTrwProbe(t, enabled, true)
+				err := pr.run([]transportReadStep{{data: transportBuildHeader("devnet", command, 0, nil, true)}}, next)
+				requireFailed(t, pr, err, command, err != nil && err.Error() == "invalid envelope checksum", 1)
+			}
+		}
+	})
+}
+
+func TestTxRequestWireLegacy(t *testing.T) {
+	newLegacy := func(t *testing.T) *trwProbe {
+		pr := newTrwProbe(t, true, true)
+		hooks := pr.p.txRelay
+		pr.p.txRelay = newTxRelaySession(node.VersionPayloadV1{ProtocolVersion: 1, TxRelay: true},
+			node.PeerState{HandshakeComplete: true, RemoteVersion: node.VersionPayloadV1{ProtocolVersion: 1, TxRelay: true}})
+		pr.p.txRelay.onInvTxRecord, pr.p.txRelay.onGetTx, pr.p.txRelay.onDisposition = hooks.onInvTxRecord, hooks.onGetTx, hooks.onDisposition
+		require(t, !pr.p.txRelay.qualified, "local protocol_version 1 qualified")
+		return pr
+	}
+	for _, command := range []string{"invtx", "gettx", "txreply", "getdachunk"} {
+		pr := newLegacy(t)
+		pr.conn.recordBufs, pr.conn.payloadStart = true, 24
+		err := pr.run(trwFrame(command, []byte{1, 2, 3}))
+		var capErr commandPayloadCapError
+		require(t, errors.As(err, &capErr) && capErr.command == command && pr.conn.totalRead == 24, "%s nonempty: err=%v read=%d", command, err, pr.conn.totalRead)
+
+		err = pr.run(trwFrame(command, nil))
+		var unknown postHandshakeUnknownCommandError
+		require(t, errors.As(err, &unknown) && unknown.command == command, "%s empty: err=%v", command, err)
+
+		err = pr.run([]transportReadStep{{data: transportBuildHeader("devnet", command, 0, nil, true)}})
+		require(t, err != nil && err.Error() == "invalid envelope checksum", "%s bad checksum: err=%v", command, err)
+		require(t, len(pr.outcomes) == 0, "%s: legacy session reported a relay disposition", command)
+	}
+	pr := newLegacy(t)
+	must(t, pr.run(trwFrame("tx", bytes.Repeat([]byte{0xff}, 50)), trwPing()), "legacy tx")
+	requireEqual(t, pr.p.snapshotState().BanScore, 10, "legacy tx ban score")
+
+	pr = newLegacy(t)
+	pr.p.service.cfg.EnableCompactReceive = true
+	pr.p.setRemoteCompactMode(compactModeSnapshot{Mode: 1, Version: 1})
+	illShaped := bytes.Repeat([]byte{0xff}, 20)
+	_, decodeErr := decodeGetDAChunkPayload(illShaped)
+	err := pr.run(trwFrame("getdachunk", illShaped))
+	require(t, decodeErr != nil && err != nil && err.Error() == decodeErr.Error(), "open compact getdachunk: err=%v, want decoder error %v", err, decodeErr)
+	require(t, len(pr.outcomes) == 0, "legacy getdachunk reported a relay disposition")
 }

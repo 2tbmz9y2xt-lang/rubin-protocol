@@ -29,6 +29,9 @@ const (
 	messagePing    = "ping"
 	messagePong    = "pong"
 	messageHeaders = "headers"
+	messageInvTx   = "invtx"
+	messageGetTx   = "gettx"
+	messageTxReply = "txreply"
 
 	MSG_BLOCK byte = 0x01
 	MSG_TX    byte = 0x02
@@ -64,6 +67,7 @@ type message struct {
 	Command        string
 	Payload        []byte
 	drainedImageID uint64
+	txRelay        txRelayDisposition
 }
 
 type payloadLimitFn func(command string) uint32
@@ -172,8 +176,8 @@ func readImageReplyPayload(r io.Reader, size uint32, wantChecksum [4]byte, admit
 		return payload, 0, err
 	}
 	first := make([]byte, int(payloadWindowSize(size, 0)))
-	if n, err := io.ReadFull(r, first); err != nil {
-		return nil, 0, payloadReadError(size, 0, n, err)
+	if err := readPayloadWindow(r, first, size, 0); err != nil {
+		return nil, 0, err
 	}
 	if size <= streamReadChunkBytes {
 		if wireChecksum(first) != wantChecksum {
@@ -208,9 +212,8 @@ func drainImageReplyTail(r io.Reader, scratch []byte, size uint32, wantChecksum 
 	_, _ = hasher.Write(scratch)
 	for received := uint32(streamReadChunkBytes); received < size; {
 		window := payloadWindowSize(size, received)
-		n, err := io.ReadFull(r, scratch[:int(window)])
-		if err != nil {
-			return payloadReadError(size, int(received), n, err)
+		if err := readPayloadWindow(r, scratch[:int(window)], size, int(received)); err != nil {
+			return err
 		}
 		_, _ = hasher.Write(scratch[:int(window)])
 		received += window
@@ -254,9 +257,8 @@ func readPayloadPrefix(r io.Reader, size uint32, prefixSize uint32) ([]byte, err
 		return nil, nil
 	}
 	prefix := make([]byte, int(prefixSize))
-	n, err := io.ReadFull(r, prefix)
-	if err != nil {
-		return nil, payloadReadError(size, 0, n, err)
+	if err := readPayloadWindow(r, prefix, size, 0); err != nil {
+		return nil, err
 	}
 	return prefix, nil
 }
@@ -275,9 +277,8 @@ func readPayloadChunksFrom(r io.Reader, size uint32, first []byte) ([][]byte, [4
 	for received < size {
 		window := payloadWindowSize(size, received)
 		chunk := make([]byte, int(window))
-		n, err := io.ReadFull(r, chunk)
-		if err != nil {
-			return nil, [4]byte{}, payloadReadError(size, int(received), n, err)
+		if err := readPayloadWindow(r, chunk, size, int(received)); err != nil {
+			return nil, [4]byte{}, err
 		}
 		_, _ = hasher.Write(chunk)
 		chunks = append(chunks, chunk)
@@ -286,6 +287,20 @@ func readPayloadChunksFrom(r io.Reader, size uint32, first []byte) ([][]byte, [4
 	var sumBuf [32]byte
 	sum := hasher.Sum(sumBuf[:0])
 	return chunks, [4]byte{sum[0], sum[1], sum[2], sum[3]}, nil
+}
+
+// readPayloadWindow fills buf with the payload bytes that follow the first received bytes of a
+// size-byte payload. A read error ends the fill, also one returned with bytes, unless those bytes
+// complete the payload (RUBIN_L1_P2P_AUX.md Section 2.1.1).
+func readPayloadWindow(r io.Reader, buf []byte, size uint32, received int) error {
+	for got := 0; got < len(buf); {
+		n, err := r.Read(buf[got:])
+		got += n
+		if err != nil && received+got < int(size) {
+			return payloadReadError(size, received, got, err)
+		}
+	}
+	return nil
 }
 
 func payloadReadError(size uint32, payloadLen int, n int, err error) error {

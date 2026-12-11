@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math"
 	"sync"
+	"time"
 )
 
 const (
@@ -19,6 +20,9 @@ var (
 	errInboundBlockCommand     = errors.New("unsupported inbound block budget command")
 	errInboundBlockLease       = errors.New("invalid inbound block lease")
 	errNilInboundBlockBudget   = errors.New("nil inbound block budget")
+	// errInboundBlockFrameExpired refuses a reservation whose frame deadline passed before the
+	// reservation decision.
+	errInboundBlockFrameExpired = errors.New("inbound block frame expired before reservation")
 )
 
 // inboundBlockBudget owns the inbound byte accounting shared by everything that
@@ -100,8 +104,18 @@ func inboundBlockCharge(command string, payloadBytes uint64) (uint64, error) {
 // leaves used bytes and every existing lease untouched: an arithmetic refusal carries no
 // notification, a capacity refusal carries the generation current at the refusal.
 func (b *inboundBlockBudget) TryReserveOrSubscribe(charge uint64) (*inboundBlockLease, error) {
+	return b.tryReserveOrSubscribeBefore(charge, time.Time{})
+}
+
+// tryReserveOrSubscribeBefore is TryReserveOrSubscribe that, under the budget mutex and before any
+// lease or notification, refuses with errInboundBlockFrameExpired once the time is past a nonzero
+// deadline (RUBIN_L1_P2P_AUX.md Section 2.1).
+func (b *inboundBlockBudget) tryReserveOrSubscribeBefore(charge uint64, deadline time.Time) (*inboundBlockLease, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if !deadline.IsZero() && time.Now().After(deadline) {
+		return nil, errInboundBlockFrameExpired
+	}
 	if charge > math.MaxUint64-b.used {
 		return nil, inboundBlockBudgetError{resource: inboundBudgetOverflowResource}
 	}

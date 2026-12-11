@@ -247,6 +247,17 @@ func TestReadPayloadPrefixHandlesBoundariesAndShortRead(t *testing.T) {
 	if !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("short prefix err=%v, want unexpected EOF", err)
 	}
+
+	sentinel := errors.New("prefix co-error")
+	prefix := bytes.Repeat([]byte{0xcc}, prefixLargerThanPayload)
+	_, err = readPayloadPrefix(&transportProbeConn{steps: []transportReadStep{{data: prefix, err: sentinel}}}, 40, prefixLargerThanPayload)
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("prefix co-error before the payload end err=%v, want the sentinel", err)
+	}
+	got, err = readPayloadPrefix(&transportProbeConn{steps: []transportReadStep{{data: prefix, err: io.EOF}}}, 32, prefixLargerThanPayload)
+	if err != nil || !bytes.Equal(got, prefix) {
+		t.Fatalf("prefix co-EOF at the payload end got=%x err=%v", got, err)
+	}
 }
 
 func TestReadPayloadWithChecksumPropagatesNonEOFReadError(t *testing.T) {
@@ -320,6 +331,14 @@ func TestPayloadCapFunctions(t *testing.T) {
 	if got := getBlocksPayloadCap(); got != 2_097_154 {
 		t.Fatalf("getBlocksPayloadCap()=%d, want %d", got, 2_097_154)
 	}
+	for command, want := range map[string]uint32{"invtx": 278_528, "gettx": 80, "txreply": 17_468_228, "tx": 72_000_000, "getdachunk": 171} {
+		if got, ok := profile3PayloadCap(command); !ok || got != want {
+			t.Fatalf("profile3PayloadCap(%q)=%d,%v, want %d", command, got, ok, want)
+		}
+	}
+	if got, ok := profile3PayloadCap("inv"); ok || got != 0 {
+		t.Fatalf("profile3PayloadCap(inv)=%d,%v, want 0,false", got, ok)
+	}
 }
 
 func TestPostHandshakePayloadCapAllCommands(t *testing.T) {
@@ -347,6 +366,9 @@ func TestPostHandshakePayloadCapAllCommands(t *testing.T) {
 		{messageBlock, true},
 		{messageTx, true},
 		{"unknown_cmd", false},
+		{"invtx", false},
+		{"gettx", false},
+		{"txreply", false},
 	}
 	for _, tc := range cases {
 		got := fn(tc.cmd)
@@ -410,6 +432,22 @@ func TestEncodeDecodeVersionPayload(t *testing.T) {
 	}
 	if out != in {
 		t.Fatalf("roundtrip mismatch: %#v vs %#v", out, in)
+	}
+	for _, relay := range []bool{false, true} {
+		in.TxRelay = relay
+		encoded, err := encodeVersionPayload(in)
+		if err != nil || len(encoded) != 89 {
+			t.Fatalf("tx_relay=%v encoded %d bytes err=%v", relay, len(encoded), err)
+		}
+		if encoded[4] != map[bool]byte{false: 0, true: 1}[relay] {
+			t.Fatalf("tx_relay=%v encoded byte 4=%x", relay, encoded[4])
+		}
+	}
+	for b := range 256 {
+		encoded[4] = byte(b)
+		if out, err := decodeVersionPayload(encoded); err != nil || out.TxRelay != (b == 1) {
+			t.Fatalf("tx_relay byte %d decoded as %v, err=%v", b, out.TxRelay, err)
+		}
 	}
 }
 
