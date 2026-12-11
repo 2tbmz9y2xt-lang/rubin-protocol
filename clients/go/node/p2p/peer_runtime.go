@@ -316,10 +316,6 @@ func (p *peer) run(ctx context.Context) error {
 
 const blockTxnHashPayloadBytes = 32
 
-func (p *peer) readPostHandshakeFrame(ctx context.Context, lateBlockTxn *compactOutstandingRequest) (message, *compactOutstandingRequest, error) {
-	return p.readArmedPostHandshakeFrame(ctx, lateBlockTxn, time.Time{})
-}
-
 // readArmedPostHandshakeFrame reads one frame whose first read was armed with the compact wake
 // wake, zero when the compact wait did not limit that read.
 func (p *peer) readArmedPostHandshakeFrame(ctx context.Context, lateBlockTxn *compactOutstandingRequest, wake time.Time) (message, *compactOutstandingRequest, error) {
@@ -542,7 +538,7 @@ func (r *compactFallbackReader) Read(p []byte) (int, error) {
 			r.timing.deadlineErr = r.timing.expiredError()
 			return 0, r.timing.deadlineErr
 		}
-		if !r.zeroByteWake(err) {
+		if !r.fallbackWake(err, returned) {
 			return n, err
 		}
 		committed, sendErr := r.sendCompactFallback()
@@ -574,15 +570,16 @@ func (r *compactFallbackReader) afterPositiveRead(n int, err error, returned tim
 	return err
 }
 
-// zeroByteWake reports whether a read that returned no bytes expired the compact wait armed for it,
-// strictly before the transport deadline, before the fallback was sent; whether that wait has passed
-// W is the fallback owner's strict check (RUBIN_L1_P2P_AUX.md Section 2.1.2).
-func (r *compactFallbackReader) zeroByteWake(err error) bool {
-	return r.canRecoverReadTimeout(err) && !r.timing.wake.IsZero()
+// fallbackWake reports whether a read that returned at returned ended at the compact wait armed for
+// it, before the fallback was sent; whether that wait has passed W is the fallback owner's strict
+// check (RUBIN_L1_P2P_AUX.md Section 2.1.2).
+func (r *compactFallbackReader) fallbackWake(err error, returned time.Time) bool {
+	return !r.sent && r.armedWake(err, returned)
 }
 
 // armedWake reports whether a deadline error that a read returned at returned came from the compact
-// wait armed for that read rather than from the frame's own deadline; a tie is the frame's.
+// wait armed for that read strictly before the frame's own deadline, reached by that return; a tie
+// with the frame's deadline is the frame's.
 func (r *compactFallbackReader) armedWake(err error, returned time.Time) bool {
 	return errors.Is(err, os.ErrDeadlineExceeded) && !r.timing.wake.IsZero() && !returned.Before(r.timing.wake)
 }
@@ -590,7 +587,7 @@ func (r *compactFallbackReader) armedWake(err error, returned time.Time) bool {
 // compactWake reports whether a timeout returned with payload bytes of an unrelated frame came from
 // the compact wait deadline armed for that read (RUBIN_L1_P2P_AUX.md Section 2.1).
 func (r *compactFallbackReader) compactWake(err error, returned time.Time) bool {
-	return r.unrelated && r.timing.validated && !r.sent && r.armedWake(err, returned)
+	return r.unrelated && r.timing.validated && r.fallbackWake(err, returned)
 }
 
 // sendCompactFallback sends the due compact fallback under the frame's transport deadline and, on
@@ -612,12 +609,6 @@ func (r *compactFallbackReader) sendCompactFallback() (bool, error) {
 		r.lateBlockTxn = &lateBlockTxn
 	}
 	return committed, nil
-}
-
-// canRecoverReadTimeout reports whether err is the expiry of a read deadline this reader armed,
-// before its fallback was sent.
-func (r *compactFallbackReader) canRecoverReadTimeout(err error) bool {
-	return errors.Is(err, os.ErrDeadlineExceeded) && !r.sent
 }
 
 func (p *peer) sendExpiredCompactOutstandingFallback(ctx context.Context, deadline time.Time) (compactOutstandingRequest, bool, error) {
@@ -912,15 +903,6 @@ func peerRunContextDone(ctx context.Context) bool {
 	default:
 		return false
 	}
-}
-
-func (p *peer) setReadDeadline() error {
-	return p.setReadDeadlineAt(time.Now(), true)
-}
-
-func (p *peer) setReadDeadlineAt(wallNow time.Time, includeCompact bool) error {
-	deadline, _ := p.readDeadlineAt(wallNow, includeCompact)
-	return p.conn.SetReadDeadline(deadline)
 }
 
 // readDeadlineAt returns the read deadline armed before a frame's first byte and, when the compact

@@ -1816,11 +1816,12 @@ func TestImageReplyTransportFrameTail(t *testing.T) {
 			pingFrame := mustPeerRuntimeFrameBytes(t, p, message{Command: messagePing})
 			stopFrame := mustPeerRuntimeFrameBytes(t, p, message{Command: messageVersion})
 
-			conn := &transportProbeConn{
+			var conn *transportProbeConn
+			conn = &transportProbeConn{
 				steps: []transportReadStep{
 					{data: hdr},
-					{data: payload[:streamReadChunkBytes], after: func() { ck.advance(compactOutstandingRequestTTL - time.Second) }},
-					{err: timeoutErr{}, after: func() { ck.advance(2 * time.Second) }},
+					{data: payload[:streamReadChunkBytes], after: func() { ck.advance(compactOutstandingRequestTTL - compactWakeLead) }},
+					{err: timeoutErr{}, after: func() { reachDeadline(conn.deadlines); ck.advance(2 * compactWakeLead) }},
 					{data: payload[streamReadChunkBytes:]},
 					{data: lateBlockTxn},
 					{data: pingFrame},

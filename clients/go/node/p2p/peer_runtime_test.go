@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -297,20 +298,39 @@ func (c *expiryWakeConn) Read(p []byte) (int, error) {
 	return c.scriptedConn.Read(p)
 }
 
-// expireOnRead passes the compact wait's W during read readCount. From the second read on it first
-// brings W within a second at the previous read, so the deadline armed for read readCount is the
-// compact wait rather than the frame's own deadline.
+// compactWakeLead is how close to W the wake fixtures bring the owner clock before the read the
+// compact wait arms.
+const compactWakeLead = 10 * time.Millisecond
+
+// expireOnRead passes the compact wait's W during read readCount. It first brings W within
+// compactWakeLead, at the previous read or, for the first read, at this call, so the deadline armed
+// for read readCount is the compact wait rather than the frame's own deadline; read readCount returns
+// once that armed deadline has passed and moves the owner clock past W.
 func (c *expiryWakeConn) expireOnRead(ck *clock, readCount int) {
+	if readCount == 1 {
+		ck.advance(compactOutstandingRequestTTL - compactWakeLead)
+	}
 	c.onRead = func(n int) {
-		switch {
-		case readCount > 1 && n == readCount-1:
-			ck.advance(compactOutstandingRequestTTL - time.Second)
-		case readCount > 1 && n == readCount:
-			ck.advance(2 * time.Second)
-		case n == readCount:
-			ck.advance(compactOutstandingRequestTTL + time.Second)
+		switch n {
+		case readCount - 1:
+			ck.advance(compactOutstandingRequestTTL - compactWakeLead)
+		case readCount:
+			reachDeadline(c.readDeadlines)
+			ck.advance(2 * compactWakeLead)
 		}
 	}
+}
+
+// reachDeadline returns once the last armed read deadline has passed, as a read that times out does.
+func reachDeadline(armed []time.Time) {
+	if len(armed) > 0 {
+		time.Sleep(time.Until(armed[len(armed)-1]))
+	}
+}
+
+// readPostHandshakeFrame reads one frame whose first read the compact wait did not arm.
+func (p *peer) readPostHandshakeFrame(ctx context.Context, lateBlockTxn *compactOutstandingRequest) (message, *compactOutstandingRequest, error) {
+	return p.readArmedPostHandshakeFrame(ctx, lateBlockTxn, time.Time{})
 }
 
 func setupCompactFallbackPeer(t *testing.T) (*peer, *clock) {
@@ -1211,15 +1231,13 @@ func TestRunDrainsLateBlockTxnBodyAfterExpiryFallback(t *testing.T) {
 	payload = append(oldHash[:], 0x01)
 	raw := mustPeerRuntimeFrameBytes(t, p, message{Command: messageBlockTxn, Payload: payload})
 	staleConn := &expiryWakeConn{scriptedConn: scriptedConn{reads: []scriptedRead{{data: raw[:wireHeaderSize]}, {data: payload[:blockTxnHashPayloadBytes]}, {err: timeoutErr{}}, {data: payload[blockTxnHashPayloadBytes:]}}}}
+	staleConn.expireOnRead(ck, 3)
+	staleWake := staleConn.onRead
 	staleConn.onRead = func(n int) {
-		switch n {
-		case 1:
+		if n == 1 {
 			p.activateCompactOutstandingRequest(compactOutstandingTestRequest(activeHash))
-		case 2:
-			ck.advance(compactOutstandingRequestTTL - time.Second)
-		case 3:
-			ck.advance(2 * time.Second)
 		}
+		staleWake(n)
 	}
 	p.conn = staleConn
 	err = p.run(context.Background())
@@ -1365,13 +1383,11 @@ func TestReadLateBlockTxnActiveCapErrorPreservesLateContext(t *testing.T) {
 		payload := append(responseHash[:], 0x01)
 		raw := mustPeerRuntimeFrameBytes(t, p, message{Command: messageBlockTxn, Payload: payload})
 		conn := &expiryWakeConn{scriptedConn: scriptedConn{reads: []scriptedRead{{data: raw[:wireHeaderSize]}, {data: payload[:1]}, {err: timeoutErr{}}, {data: payload[1:blockTxnHashPayloadBytes]}}}}
+		conn.expireOnRead(ck, 3)
+		wake := conn.onRead
 		conn.onRead = func(n int) {
-			switch {
-			case n == 2:
-				ck.advance(compactOutstandingRequestTTL - time.Second)
-			case n == 3:
-				ck.advance(2 * time.Second)
-			case i == 1 && n == 4:
+			wake(n)
+			if i == 1 && n == 4 {
 				p.service.cfg.PeerRuntimeConfig.ReadDeadline = time.Nanosecond
 			}
 		}
@@ -1473,24 +1489,61 @@ func TestRunDoesNotSendExpiredCompactFallbackAfterContextCancelDuringBlockTxn(t 
 	}
 }
 
-func TestRunEndsStartedFrameAtATransportArmedZeroByteTimeout(t *testing.T) {
-	p, ck := setupCompactFallbackPeer(t)
-	p.service.cfg.PeerRuntimeConfig.ReadDeadline = 0
-	frameBytes := mustPeerRuntimeFrameBytes(t, p, message{Command: messagePing})
-	stopFrame := mustPeerRuntimeFrameBytes(t, p, message{Command: messageVersion})
-	conn := &expiryWakeConn{scriptedConn: scriptedConn{reads: []scriptedRead{
-		{data: frameBytes[:1]}, {err: timeoutErr{}}, {data: frameBytes[1:]}, {data: stopFrame},
-	}}}
-	conn.onRead = func(n int) {
-		if n == 2 {
-			ck.advance(compactOutstandingRequestTTL + time.Second)
-		}
-	}
-	p.conn = conn
-	err := p.run(context.Background())
-	var partial partialFrameTimeoutError
-	if !errors.As(err, &partial) || partial.part != "header" || partial.read != 1 || conn.Len() != 0 || p.compact.outstanding == nil {
-		t.Fatalf("run err=%v written=%d outstanding=%v, want a header timeout with no fallback", err, conn.Len(), p.compact.outstanding != nil)
+func TestRunZeroByteTimeoutInAStartedFrameWakesOnlyAtItsArmedW(t *testing.T) {
+	const headerBudget = 15 * time.Second // RUBIN_L1_P2P_AUX.md Section 2.1
+	for _, tc := range []struct {
+		name       string
+		remaining  time.Duration // the owner's time left to W when the frame starts
+		started    bool
+		atDeadline bool // the timeout returns at its armed deadline rather than at once
+		send       bool
+	}{
+		{"started frame, early return", time.Second, true, false, false},
+		{"started frame, return at W", time.Second, true, true, true},
+		{"started frame, W ties the transport deadline", headerBudget - time.Nanosecond, true, true, false},
+		{"started frame, W after the transport deadline", headerBudget, true, true, false},
+		{"idle control, early return", time.Second, false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p, ck := setupCompactFallbackPeer(t)
+				p.service.cfg.PeerRuntimeConfig.ReadDeadline = 0
+				ck.advance(compactOutstandingRequestTTL - tc.remaining)
+				start := time.Now()
+				ping := mustPeerRuntimeFrameBytes(t, p, message{Command: messagePing})
+				stop := transportReadStep{data: mustPeerRuntimeFrameBytes(t, p, message{Command: messageVersion})}
+				conn := &transportProbeConn{}
+				var armed, returned time.Time
+				timeout := transportReadStep{err: timeoutErr{}, after: func() {
+					if tc.atDeadline {
+						reachDeadline(conn.deadlines)
+					}
+					armed, returned = conn.deadlines[len(conn.deadlines)-1], time.Now()
+					ck.advance(tc.remaining + time.Second)
+				}}
+				conn.steps = []transportReadStep{timeout, {data: ping}, stop}
+				if tc.started {
+					conn.steps = []transportReadStep{{data: ping[:1]}, timeout, {data: ping[1:]}, stop}
+				}
+				p.conn = conn
+				err := p.run(context.Background())
+				wantReturned := start
+				if tc.atDeadline {
+					wantReturned = armed
+				}
+				require(t, armed.Equal(start.Add(min(tc.remaining+time.Nanosecond, headerBudget))) && returned.Equal(wantReturned),
+					"armed=%v returned=%v, want the earlier of W+1ns and the header budget, returned at %v", armed.Sub(start), returned.Sub(start), wantReturned.Sub(start))
+				if tc.send {
+					require(t, err != nil && err.Error() == "invalid version message after handshake", "run err=%v, want the stop frame after the fallback", err)
+					requireFirstGetDataBlock(t, p, bytes.Join(conn.writes, nil), [32]byte{0x11})
+					return
+				}
+				var partial partialFrameTimeoutError
+				require(t, errors.As(err, &partial) && partial.part == "header" && partial.read == 1, "run err=%v, want a header timeout after one byte", err)
+				require(t, len(conn.writes) == 0 && conn.stepIdx == 2 && p.compact.outstanding != nil && p.compact.outstanding.BlockHash == [32]byte{0x11},
+					"writes=%d step=%d outstanding=%+v, want no fallback, no further read and the request kept", len(conn.writes), conn.stepIdx, p.compact.outstanding)
+			})
+		})
 	}
 }
 
@@ -1608,7 +1661,7 @@ func TestBlockReservationChecksTheFrameDeadlineUnderTheBudgetMutex(t *testing.T)
 	for _, held := range []uint64{1000, 1 << 30} {
 		pr := newTrwProbe(t, true, true)
 		budget := newTestBudget(t, 1<<30)
-		pr.p.service.cfg.PeerRuntimeConfig.ReadDeadline = 200 * time.Millisecond
+		pr.p.service.cfg.PeerRuntimeConfig.ReadDeadline = 500 * time.Millisecond
 		mustReserve(t, budget, held)
 		_, refused := budget.TryReserveOrSubscribe(1<<30 - held + 1)
 		var waiter inboundBlockBudgetError
@@ -1642,7 +1695,12 @@ func TestBlockReservationChecksTheFrameDeadlineUnderTheBudgetMutex(t *testing.T)
 			unlock()
 			t.Fatalf("held %d: the reader did not reach the reservation", held)
 		}
-		time.Sleep(300 * time.Millisecond)
+		parked := waitParkedOnBudgetMutex(10 * time.Second)
+		if inTime := !time.Now().After(reader.deadline); !parked || !inTime {
+			unlock()
+			t.Fatalf("held %d: parked on the budget mutex=%v, observed by the frame deadline=%v", held, parked, inTime)
+		}
+		time.Sleep(time.Until(reader.deadline) + time.Millisecond)
 		unlock()
 		var got result
 		select {
@@ -1662,16 +1720,47 @@ func TestBlockReservationChecksTheFrameDeadlineUnderTheBudgetMutex(t *testing.T)
 	}
 }
 
-// trwReservationProbe is a frame reader that closes reached when the block reservation asks for its
-// frame deadline.
+// trwReservationProbe is a frame reader that records the frame deadline the block reservation asks
+// for and then closes reached.
 type trwReservationProbe struct {
 	*compactFallbackReader
-	reached chan struct{}
+	reached  chan struct{}
+	deadline time.Time
 }
 
 func (r *trwReservationProbe) frameDeadline() time.Time {
+	r.deadline = r.compactFallbackReader.frameDeadline()
 	close(r.reached)
-	return r.compactFallbackReader.frameDeadline()
+	return r.deadline
+}
+
+// waitParkedOnBudgetMutex reports whether, within limit, the reader goroutine of
+// TestBlockReservationChecksTheFrameDeadlineUnderTheBudgetMutex is parked in sync.Mutex.Lock called
+// directly from the budget reservation.
+func waitParkedOnBudgetMutex(limit time.Duration) bool {
+	buf := make([]byte, 1<<20)
+	for end := time.Now().Add(limit); time.Now().Before(end); time.Sleep(time.Millisecond) {
+		n := runtime.Stack(buf, true)
+		for n == len(buf) {
+			buf = make([]byte, 2*len(buf))
+			n = runtime.Stack(buf, true)
+		}
+		for _, g := range strings.Split(string(buf[:n]), "\n\n") {
+			lines := strings.Split(g, "\n")
+			if !strings.Contains(lines[0], "[sync.Mutex.Lock") || !strings.Contains(g, "TestBlockReservationChecksTheFrameDeadlineUnderTheBudgetMutex") {
+				continue
+			}
+			for _, line := range lines[1:] {
+				if strings.Contains(line, "/node/p2p.") {
+					if strings.Contains(line, ".(*inboundBlockBudget).tryReserveOrSubscribeBefore(") {
+						return true
+					}
+					break
+				}
+			}
+		}
+	}
+	return false
 }
 
 // trwSlowIsErr is an error whose classification takes wait.
