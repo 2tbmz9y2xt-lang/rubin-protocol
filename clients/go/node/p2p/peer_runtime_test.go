@@ -1473,6 +1473,27 @@ func TestRunDoesNotSendExpiredCompactFallbackAfterContextCancelDuringBlockTxn(t 
 	}
 }
 
+func TestRunEndsStartedFrameAtATransportArmedZeroByteTimeout(t *testing.T) {
+	p, ck := setupCompactFallbackPeer(t)
+	p.service.cfg.PeerRuntimeConfig.ReadDeadline = 0
+	frameBytes := mustPeerRuntimeFrameBytes(t, p, message{Command: messagePing})
+	stopFrame := mustPeerRuntimeFrameBytes(t, p, message{Command: messageVersion})
+	conn := &expiryWakeConn{scriptedConn: scriptedConn{reads: []scriptedRead{
+		{data: frameBytes[:1]}, {err: timeoutErr{}}, {data: frameBytes[1:]}, {data: stopFrame},
+	}}}
+	conn.onRead = func(n int) {
+		if n == 2 {
+			ck.advance(compactOutstandingRequestTTL + time.Second)
+		}
+	}
+	p.conn = conn
+	err := p.run(context.Background())
+	var partial partialFrameTimeoutError
+	if !errors.As(err, &partial) || partial.part != "header" || partial.read != 1 || conn.Len() != 0 || p.compact.outstanding == nil {
+		t.Fatalf("run err=%v written=%d outstanding=%v, want a header timeout with no fallback", err, conn.Len(), p.compact.outstanding != nil)
+	}
+}
+
 func TestRunKeepsStartedHeaderAliveAcrossCompactExpiry(t *testing.T) {
 	p, ck := setupCompactFallbackPeer(t)
 	p.service.cfg.PeerRuntimeConfig.ReadDeadline = 0
