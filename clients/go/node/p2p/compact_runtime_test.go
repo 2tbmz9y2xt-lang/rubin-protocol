@@ -300,6 +300,13 @@ func TestPopExpiredCompactOutstandingBlockHashAndPayloadCapClearsOnlyExpired(t *
 	}
 
 	now = now.Add(compactOutstandingRequestTTL)
+	if gotHash, gotCap, ok := p.popExpiredCompactOutstandingBlockHashAndPayloadCap(); ok {
+		t.Fatalf("pop at the expiry instant hash=%x cap=%d ok=%v, want no pop", gotHash, gotCap, ok)
+	}
+	if snap, ok := p.compactOutstandingRequestSnapshot(); !ok || snap.BlockHash != blockHash || p.blockTxnPayloadCap() != 64 {
+		t.Fatalf("expiry instant outstanding=%+v ok=%v cap=%d, want the live request", snap, ok, p.blockTxnPayloadCap())
+	}
+	now = now.Add(time.Nanosecond)
 	gotHash, gotCap, ok := p.popExpiredCompactOutstandingBlockHashAndPayloadCap()
 	if !ok || gotHash != blockHash || gotCap != 64 {
 		t.Fatalf("expired pop hash=%x cap=%d ok=%v, want hash %x cap 64", gotHash, gotCap, ok, blockHash)

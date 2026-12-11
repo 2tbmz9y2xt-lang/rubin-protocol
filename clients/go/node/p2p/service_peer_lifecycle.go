@@ -72,6 +72,7 @@ func (s *Service) handleConn(conn net.Conn, outboundAddr string) error {
 		qualityScore:    qualityScoreInitial,
 		qualityHeight:   s.cfg.SyncEngine.LocalTipHeight(),
 		daQuotaIdentity: daQuotaIdentity,
+		txRelay:         newTxRelaySession(localVersion, state),
 	}
 	current.state.Addr = peerAddressKey(outboundAddr, current.state.Addr)
 	if err := s.registerPeer(current); err != nil {
