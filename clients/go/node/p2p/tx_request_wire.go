@@ -71,7 +71,7 @@ type txRelaySession struct {
 	lastGetTxID   uint64
 	onInvTxRecord func(invTxRecord)
 	onGetTx       func(getTxRequest)
-	onDisposition func(command string, disposition txRelayDisposition)
+	onDisposition func(txRelayDisposition)
 }
 
 // newTxRelaySession derives the session state from the version this node sent and the completed

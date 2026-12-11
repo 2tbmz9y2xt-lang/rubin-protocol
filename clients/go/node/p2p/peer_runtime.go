@@ -1095,7 +1095,7 @@ func (p *peer) handleTxRelayMessage(frame message) {
 		disposition = p.txRelay.dispatch(frame.Command, frame.Payload)
 	}
 	if p.txRelay.onDisposition != nil {
-		p.txRelay.onDisposition(frame.Command, disposition)
+		p.txRelay.onDisposition(disposition)
 	}
 }
 

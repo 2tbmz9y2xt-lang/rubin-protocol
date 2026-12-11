@@ -28,6 +28,7 @@ type transportReadStep struct {
 
 type transportReadRecord struct {
 	ptr    uintptr
+	live   *byte
 	reqLen int
 	capLen int
 	offset int
@@ -56,6 +57,7 @@ func (c *transportProbeConn) reset() {
 	c.stepIdx = 0
 	c.stepOff = 0
 	c.totalRead = 0
+	clear(c.records)
 	c.records = c.records[:0]
 	c.deadlines = c.deadlines[:0]
 	c.writeDeadln = c.writeDeadln[:0]
@@ -71,6 +73,7 @@ func (c *transportProbeConn) Read(p []byte) (int, error) {
 	if c.recordBufs && c.totalRead >= c.payloadStart && len(p) > 0 {
 		c.records = append(c.records, transportReadRecord{
 			ptr:    uintptr(unsafe.Pointer(unsafe.SliceData(p))),
+			live:   unsafe.SliceData(p),
 			reqLen: len(p),
 			capLen: cap(p),
 			offset: c.totalRead - c.payloadStart,
@@ -1489,7 +1492,7 @@ func TestImageReplyTransportWireResults(t *testing.T) {
 					require(t, errors.Is(errTail, wantErr) && timeoutRead(errTail, 65560, 65561) && frameTail.Command == "" && frameTail.Payload == nil && frameTail.drainedImageID == 0, "interior window co-return: frame=%+v err=%v", frameTail, errTail)
 					requireEqual(t, connTail.totalRead, wireHeaderSize+2*streamReadChunkBytes, "bytes consumed at the interior window")
 					if !admit {
-						require(t, len(connTail.records) == 2 && connTail.records[0].ptr == connTail.records[1].ptr && connTail.records[1].capLen == 32768, "refused tail scratch: %+v", connTail.records)
+						require(t, len(connTail.records) == 2 && connTail.records[0].live != nil && connTail.records[0].live == connTail.records[1].live && connTail.records[1].capLen == 32768, "refused tail scratch: %+v", connTail.records)
 					}
 
 					small := large[:streamReadChunkBytes]

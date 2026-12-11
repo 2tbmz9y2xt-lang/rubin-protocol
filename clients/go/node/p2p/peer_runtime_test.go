@@ -2774,7 +2774,7 @@ func newTrwProbe(t *testing.T, localRelay, remoteRelay bool) *trwProbe {
 		pr.requests = append(pr.requests, r)
 		pr.seen = append(pr.seen, pr.p.txRelay.lastGetTxID)
 	}
-	pr.p.txRelay.onDisposition = func(_ string, d txRelayDisposition) { pr.outcomes = append(pr.outcomes, d) }
+	pr.p.txRelay.onDisposition = func(d txRelayDisposition) { pr.outcomes = append(pr.outcomes, d) }
 	return pr
 }
 
@@ -2820,7 +2820,7 @@ func (pr *trwProbe) requireOneBacking(t *testing.T, size, first int, label strin
 	require(t, len(payload) >= (size+32767)/32768, "%s: %d payload reads", label, len(payload))
 	require(t, payload[0].reqLen == first, "%s: first payload read asked %d bytes, want %d", label, payload[0].reqLen, first)
 	for i, r := range payload {
-		require(t, r.ptr == payload[0].ptr && r.capLen == min(size, 32768), "%s: read %d ptr=%x cap=%d", label, i, r.ptr, r.capLen)
+		require(t, r.live != nil && r.live == payload[0].live && r.capLen == min(size, 32768), "%s: read %d ptr=%p cap=%d", label, i, r.live, r.capLen)
 	}
 }
 
@@ -2945,26 +2945,23 @@ func TestTxRequestWireDrain(t *testing.T) {
 				command string
 				payload []byte
 			}{
-				{"invtx", nil},
-				{"invtx", []byte{1}},
-				{"invtx", trwInv(2, 0)},
-				{"gettx", nil},
-				{"gettx", trwGetTx1(1, 1)},
-				{"gettx", trwGetTx1(0, 1)},
-				{"txreply", nil},
-				{"txreply", []byte{1, 2, 3}},
-				{"txreply", trwReply(1, 0, nil)},
+				{"invtx", nil}, {"invtx", []byte{1}}, {"invtx", trwInv(2, 0)},
+				{"gettx", nil}, {"gettx", trwGetTx1(1, 1)}, {"gettx", trwGetTx1(0, 1)},
+				{"txreply", nil}, {"txreply", []byte{1, 2, 3}}, {"txreply", trwReply(1, 0, nil)},
 			}
-			var frames [][]transportReadStep
-			var want []txRelayDisposition
+			budget := pr.p.service.inboundBudget
 			for _, p := range payloads {
-				frames = append(frames, trwFrame(p.command, p.payload))
-				want = append(want, trwConsumed)
+				label := fmt.Sprintf("%v %s %x", flags, p.command, p.payload)
+				used, gen := usedBytes(budget), generationOf(budget)
+				must(t, pr.run(trwFrame(p.command, p.payload), trwFrame("tx", nil)), label)
+				lease, err := budget.TryReserveOrSubscribe(budget.limit + 1)
+				var refusal inboundBlockBudgetError
+				require(t, lease == nil && errors.As(err, &refusal) && refusal.Resource() == inboundBudgetCapacityResource && refusal.Notification() == gen && !isClosed(gen), "%s: capacity refusal=%v generation=%p", label, err, refusal.Notification())
+				requireUsed(t, budget, used)
+				pr.requireOutcomes(t, label, trwConsumed, trwConsumed)
+				require(t, len(pr.records) == 0 && len(pr.requests) == 0 && pr.p.txRelay.lastGetTxID == 0, "%s: owner effects", label)
+				pr.requireNeutral(t, label)
 			}
-			must(t, pr.run(append(frames, trwFrame("tx", nil))...), "run")
-			pr.requireOutcomes(t, fmt.Sprint(flags), append(want, trwConsumed)...)
-			require(t, len(pr.records) == 0 && len(pr.requests) == 0 && pr.p.txRelay.lastGetTxID == 0, "%v: owner effects", flags)
-			pr.requireNeutral(t, fmt.Sprint(flags))
 		}
 	})
 
@@ -2975,36 +2972,35 @@ func TestTxRequestWireDrain(t *testing.T) {
 		}{{"invtx", trwInvCapBytes}, {"txreply", 100_000}, {"gettx", 77}} {
 			pr := newTrwProbe(t, false, true)
 			pr.conn.recordBufs, pr.conn.payloadStart = true, 24
-			must(t, pr.run(trwFrame(tc.command, bytes.Repeat([]byte{0xa5}, tc.size)), trwPing()), tc.command)
+			steps := trwFrame(tc.command, bytes.Repeat([]byte{0xa5}, tc.size))
+			must(t, pr.run(steps, trwPing()), tc.command)
 			pr.requireOutcomes(t, tc.command, trwConsumed)
 			pr.requireOneBacking(t, tc.size, min(tc.size, 32768), tc.command)
-			payload := bytes.Repeat([]byte{0xa5}, tc.size)
 			pr.conn.reset()
-			pr.conn.steps = []transportReadStep{{data: transportBuildHeader("devnet", tc.command, uint32(tc.size), payload, false)}, {data: payload}}
+			pr.conn.steps = steps
 			frame, _, err := pr.p.readPostHandshakeFrame(context.Background(), nil)
 			require(t, err == nil && frame.Payload == nil && frame.txRelay == trwConsumed, "%s: frame=%+v err=%v", tc.command, frame, err)
 		}
 	})
 
 	t.Run("tx and getdachunk drain across relay flags and compact modes", func(t *testing.T) {
-		compact := []struct {
-			receive bool
-			mode    compactModeSnapshot
-		}{
-			{false, compactModeSnapshot{}},
-			{true, compactModeSnapshot{Mode: 0, Version: 1}},
-			{true, compactModeSnapshot{Mode: 1, Version: 1}},
-			{true, compactModeSnapshot{Mode: 2, Version: 1}},
-			{true, compactModeSnapshot{Mode: 1, Version: 2}},
-		}
+		offers := []compactModeSnapshot{{}, {Mode: 0, Version: 1}, {Mode: 1, Version: 1}, {Mode: 2, Version: 1}, {Mode: 1, Version: 2}}
 		for _, flags := range [][2]bool{{false, false}, {false, true}, {true, false}, {true, true}} {
-			for _, c := range compact {
+			for _, offer := range offers {
 				pr := newTrwProbe(t, flags[0], flags[1])
-				pr.p.service.cfg.EnableCompactReceive = c.receive
-				pr.p.setRemoteCompactMode(c.mode)
+				label := fmt.Sprint(flags, offer)
+				pr.p.service.cfg.EnableCompactReceive = offer.Version != 0
+				if offer.Version != 0 {
+					must(t, pr.run(trwFrame("sendcmpct", trwCat([]byte{offer.Mode}, trwLE(8, offer.Version)))), label)
+				}
+				want := compactModeSnapshot{}
+				if offer.Version == 1 {
+					want = offer
+				}
+				requireEqual(t, pr.p.remoteCompactMode(), want, label+" compact mode")
+				requireEqual(t, pr.p.acceptsCompactBlocks(), offer.Version == 1 && offer.Mode != 0, label+" compact acceptance")
 				must(t, pr.run(trwFrame("tx", bytes.Repeat([]byte{0xff}, 50)), trwFrame("tx", nil), trwFrame("getdachunk", bytes.Repeat([]byte{0xff}, trwGetDAChunkCap)),
 					trwFrame("getdachunk", nil), trwPing()), "run")
-				label := fmt.Sprint(flags, c)
 				pr.requireOutcomes(t, label, trwConsumed, trwConsumed, trwConsumed, trwConsumed)
 				pr.requireNeutral(t, label)
 			}
@@ -3575,11 +3571,11 @@ func TestTxRequestWireTransport(t *testing.T) {
 				}
 				writesAtDispatch := -1
 				record := pr.p.txRelay.onDisposition
-				pr.p.txRelay.onDisposition = func(command string, d txRelayDisposition) {
+				pr.p.txRelay.onDisposition = func(d txRelayDisposition) {
 					if writesAtDispatch < 0 {
 						writesAtDispatch = len(pr.conn.writes)
 					}
-					record(command, d)
+					record(d)
 				}
 				pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x7b}))
 				time.Sleep(14900 * time.Millisecond)
@@ -4264,12 +4260,12 @@ func TestTxRequestWireTransport(t *testing.T) {
 		now = now.Add(compactOutstandingRequestTTL)
 		var writesAtDispatch []int
 		record := pr.p.txRelay.onDisposition
-		pr.p.txRelay.onDisposition = func(command string, d txRelayDisposition) {
+		pr.p.txRelay.onDisposition = func(d txRelayDisposition) {
 			writesAtDispatch = append(writesAtDispatch, len(pr.conn.writes))
 			if len(writesAtDispatch) == 2 {
 				now = now.Add(time.Nanosecond)
 			}
-			record(command, d)
+			record(d)
 		}
 		pr.conn.reset()
 		pr.conn.steps = slices.Concat(trwFrame("gettx", trwGetTx1(1, 1)), trwFrame("gettx", trwGetTx1(2, 1)))
