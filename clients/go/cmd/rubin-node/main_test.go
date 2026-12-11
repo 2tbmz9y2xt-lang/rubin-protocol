@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -1249,17 +1250,35 @@ func TestRunRejectsNonDevnetWithoutGenesisFileBeforeDataDirCreate(t *testing.T) 
 		t.Fatalf("WriteFile(blocker): %v", err)
 	}
 
-	var out bytes.Buffer
-	var errOut bytes.Buffer
-	code := run([]string{"--network", "mainnet", "--datadir", blocker}, &out, &errOut)
-	if code != 2 {
-		t.Fatalf("expected exit code 2, got %d", code)
-	}
-	if !strings.Contains(errOut.String(), "requires a genesis file (--genesis-file)") {
-		t.Fatalf("stderr=%q", errOut.String())
-	}
-	if strings.Contains(errOut.String(), "datadir create failed") {
-		t.Fatalf("genesis validation should run before datadir create: %q", errOut.String())
+	for _, tc := range []struct{ name, network, limit string }{
+		{"mainnet_default", "mainnet", ""},
+		{"mainnet_below_min", "mainnet", "805306367"},
+		{"testnet_below_min", "testnet", "805306367"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			datadir := blocker
+			if tc.limit != "" {
+				datadir = filepath.Join(t.TempDir(), "absent")
+			}
+			args := []string{"--network", tc.network, "--datadir", datadir}
+			if tc.limit != "" {
+				args = append(args, "--create-store", "--storage-reservation-limit", tc.limit)
+			}
+			var stderr bytes.Buffer
+			code := run(args, io.Discard, &stderr)
+			want := "error: --network " + tc.network + " requires a genesis file (--genesis-file)"
+			if code != 2 || !strings.Contains(stderr.String(), want) || strings.Contains(stderr.String(), "invalid config:") {
+				t.Fatalf("exit=%d stderr=%q, want first result %q", code, &stderr, want)
+			}
+			if strings.Contains(stderr.String(), "datadir create failed") {
+				t.Fatalf("genesis validation should run before datadir create: %q", &stderr)
+			}
+			if tc.limit != "" {
+				if _, err := os.Lstat(datadir); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("datadir changed before missing-genesis rejection: lstat err=%v", err)
+				}
+			}
+		})
 	}
 }
 
@@ -3078,7 +3097,12 @@ func TestRunDevnetWithRPCBindLiveMinerHasCurrentMempoolMinFeeRateFn(t *testing.T
 	const childMode = "RUBIN_NODE_TEST_LIVE_MINER_FN_CHILD"
 	if mode := os.Getenv(childMode); mode != "" {
 		combined := mode == "combined"
+		reopened := mode == "reopened"
 		customAddress := mode != "live_default_address"
+		dir := t.TempDir()
+		if reopened {
+			dir = preparedDatadir(t)
+		}
 		wantCalls := 1
 		if combined {
 			wantCalls = 2
@@ -3109,8 +3133,9 @@ func TestRunDevnetWithRPCBindLiveMinerHasCurrentMempoolMinFeeRateFn(t *testing.T
 				offline = cfg.ReservationOwner
 				return prevMiner(st, store, syncEngine, cfg)
 			}
-			if calls != wantCalls || st.HasTip != combined {
-				t.Fatalf("live construction: calls=%d has_tip=%v, want %d/%v", calls, st.HasTip, wantCalls, combined)
+			wantTip := combined || reopened
+			if calls != wantCalls || st.HasTip != wantTip || (wantTip && st.Height != 1) {
+				t.Fatalf("live construction: calls=%d has_tip=%v height=%d, want calls=%d has_tip=%v at height 1 if present", calls, st.HasTip, st.Height, wantCalls, wantTip)
 			}
 			if combined {
 				checkMinerReservationOwners(t, offline, cfg.ReservationOwner)
@@ -3143,11 +3168,14 @@ func TestRunDevnetWithRPCBindLiveMinerHasCurrentMempoolMinFeeRateFn(t *testing.T
 				_, _ = fmt.Fprintf(os.Stderr, "RUB-1135 regression: live miner cfg.MineAddress=%x, want %x\n", cfg.MineAddress, wantAddr)
 				os.Exit(37)
 			}
+			if reopened {
+				return prevMiner(st, store, syncEngine, cfg)
+			}
 			return nil, errors.New("test deliberate miner init abort to unblock SIGINT")
 		}
-		args := []string{
-			"--create-store", "--datadir", t.TempDir(),
-			"--bind", "127.0.0.1:0", "--rpc-bind", "127.0.0.1:0",
+		args := []string{"--datadir", dir, "--bind", "127.0.0.1:0", "--rpc-bind", "127.0.0.1:0"}
+		if !reopened {
+			args = append(args, "--create-store")
 		}
 		if customAddress {
 			args = append(args, "--mine-address", "0x"+strings.Repeat("11", 32))
@@ -3167,7 +3195,7 @@ func TestRunDevnetWithRPCBindLiveMinerHasCurrentMempoolMinFeeRateFn(t *testing.T
 		os.Exit(code)
 	}
 
-	for _, mode := range []string{"live_only", "live_default_address", "combined"} {
+	for _, mode := range []string{"live_only", "live_default_address", "combined", "reopened"} {
 		t.Run(mode, func(t *testing.T) {
 			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRunDevnetWithRPCBindLiveMinerHasCurrentMempoolMinFeeRateFn$")
 			cmd.Env = append(os.Environ(), childMode+"="+mode, "TMPDIR="+t.TempDir())
@@ -3196,27 +3224,36 @@ func TestRunDevnetWithRPCBindLiveMinerHasCurrentMempoolMinFeeRateFn(t *testing.T
 			if running < 0 || stopped <= running {
 				t.Fatalf("missing ordered running and stopped banners: stdout=%s", stdout)
 			}
-			if !strings.Contains(stderr, "rpc: live mining disabled:") {
-				t.Fatalf("stderr=%q, want 'rpc: live mining disabled:' (deliberate abort marker)", stderr)
+			if disabled := strings.Contains(stderr, "rpc: live mining disabled:"); disabled != (mode != "reopened") {
+				t.Fatalf("mode=%s stderr=%q, unexpected live mining disabled status", mode, stderr)
 			}
 		})
 	}
 }
 
-func TestRunDevnetRPCMinesWithSubminimumReservationLimit(t *testing.T) {
-	const childDir = "RUBIN_NODE_LIVE_SUBMINIMUM_DATADIR"
-	const childLimit = "RUBIN_NODE_LIVE_SUBMINIMUM_LIMIT"
+func TestRunDevnetRPCMiningWithReservationLimit(t *testing.T) {
+	const childDir = "RUBIN_NODE_RPC_RESERVATION_DATADIR"
+	const childLimit = "RUBIN_NODE_RPC_RESERVATION_LIMIT"
+	const childOffline = "RUBIN_NODE_RPC_RESERVATION_OFFLINE"
 	if dir := os.Getenv(childDir); dir != "" {
-		os.Exit(run([]string{
+		args := []string{
 			"--create-store", "--datadir", dir, "--bind", "127.0.0.1:0",
 			"--rpc-bind", "127.0.0.1:0", "--storage-reservation-limit", os.Getenv(childLimit),
-		}, os.Stdout, os.Stderr))
+		}
+		if os.Getenv(childOffline) == "true" {
+			args = append(args, "--mine-blocks", "1")
+		}
+		os.Exit(run(args, os.Stdout, os.Stderr))
 	}
-	for _, limit := range []string{"0", "805306367"} {
-		t.Run(limit, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, limit string
+		offline     bool
+		wantHeight  uint64
+	}{{"0", "0", false, 1}, {"805306367", "805306367", false, 1}, {"combined", "1073741824", true, 2}} {
+		t.Run(tc.name, func(t *testing.T) {
 			dir := filepath.Join(t.TempDir(), "data")
-			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRunDevnetRPCMinesWithSubminimumReservationLimit$")
-			cmd.Env = append(os.Environ(), childDir+"="+dir, childLimit+"="+limit)
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRunDevnetRPCMiningWithReservationLimit$")
+			cmd.Env = append(os.Environ(), childDir+"="+dir, childLimit+"="+tc.limit, childOffline+"="+strconv.FormatBool(tc.offline))
 			var receipt mineNextResponse
 			stdout, stderr, err := runChildAfterRunningBanner(t, cmd, func(out string) error {
 				for line := range strings.SplitSeq(out, "\n") {
@@ -3230,14 +3267,14 @@ func TestRunDevnetRPCMinesWithSubminimumReservationLimit(t *testing.T) {
 				t.Fatalf("live child: %v (stdout=%q stderr=%q)", err, stdout, stderr)
 			}
 			if stderr != "" {
-				t.Fatalf("successful subminimum startup stderr=%q, want empty", stderr)
+				t.Fatalf("successful startup stderr=%q, want empty", stderr)
 			}
 			store, err := node.OpenBlockStore(node.BlockStorePath(dir))
 			if err != nil {
 				t.Fatalf("reopen live blockstore: %v", err)
 			}
 			height, hash, ok, err := store.Tip()
-			if err != nil || !ok || height != 1 || receipt.Height == nil || *receipt.Height != height || receipt.BlockHash == nil || *receipt.BlockHash != hex.EncodeToString(hash[:]) {
+			if err != nil || !ok || height != tc.wantHeight || receipt.Height == nil || *receipt.Height != height || receipt.BlockHash == nil || *receipt.BlockHash != hex.EncodeToString(hash[:]) {
 				t.Fatalf("first live receipt does not match persisted tip: receipt=%+v tip=%d:%x present=%v err=%v", receipt, height, hash, ok, err)
 			}
 		})
@@ -3245,11 +3282,10 @@ func TestRunDevnetRPCMinesWithSubminimumReservationLimit(t *testing.T) {
 }
 
 func firstLiveMiningReceipt(ctx context.Context, addr string, receipt *mineNextResponse) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+"/mine_next", strings.NewReader("{}"))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+"/mine_next", nil)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Content-Type", "application/json")
 	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
 	if err != nil {
 		return err
@@ -4495,6 +4531,15 @@ func reservationSyntax(t *testing.T, n ast.Node) string {
 
 func checkReservationInstall(t *testing.T, body *ast.BlockStmt, owner, call string) {
 	t.Helper()
+	for n := range ast.Preorder(body) {
+		if a, ok := n.(*ast.AssignStmt); ok {
+			for _, lhs := range a.Lhs {
+				if id, ok := ast.Unparen(lhs).(*ast.Ident); ok && id.Name == "minerCfg" && reservationSyntax(t, a) != "minerCfg := node.DefaultMinerConfig()" {
+					t.Errorf("miner config rebound before construction")
+				}
+			}
+		}
+	}
 	installed := false
 	for _, stmt := range body.List {
 		a, ok := stmt.(*ast.AssignStmt)

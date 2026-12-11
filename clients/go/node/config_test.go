@@ -371,10 +371,13 @@ func TestStorageReservationLimitConfig(t *testing.T) {
 	if err := json.Unmarshal(raw, &fields); err != nil || string(fields["storage_reservation_limit"]) != "805306368" {
 		t.Fatalf("default storage_reservation_limit = %s, err=%v", fields["storage_reservation_limit"], err)
 	}
-	for _, limit := range []uint64{0, 805306367, 805306368, 4294967296, math.MaxUint64} {
-		cfg.StorageReservationLimit = limit
-		if err := ValidateConfig(cfg); err != nil {
-			t.Errorf("ValidateConfig with limit %d: %v", limit, err)
+	for _, network := range []string{"devnet", "testnet", "mainnet"} {
+		cfg.Network = network
+		for _, limit := range []uint64{0, 805306367, 805306368, 4294967296, math.MaxUint64} {
+			cfg.StorageReservationLimit = limit
+			if err := ValidateConfig(cfg); err != nil {
+				t.Errorf("ValidateConfig with limit %d: %v (network=%s)", limit, err, network)
+			}
 		}
 	}
 	for _, tc := range []struct {
