@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -2787,7 +2788,7 @@ func TestTreeImageEntryCloneAbortCauseV1(t *testing.T) {
 func TestTreeImageEntryEntireFamilyV1(t *testing.T) {
 	for _, mode := range []uint32{0, 14, 13, 7, 6} {
 		for rank := range uint8(9) {
-			if rank != 0 && mode != 6 {
+			if rank != 0 && mode != 6 && mode != 7 {
 				continue
 			}
 			t.Run(fmt.Sprintf("mode%d/rank%d", mode, rank), func(t *testing.T) { tiEntireFamilyV1(t, mode, rank) })
@@ -2834,7 +2835,9 @@ func tiEntireFamilyV1(t *testing.T, mode uint32, rank uint8) {
 			}
 		}
 		if mode == 7 {
-			tiOldTargetDriftV1(t, s, key, arm)
+			drift := &Store{env: s.env, dbis: s.dbis}
+			drift.dbis[0] = s.dbis[rank]
+			tiOldTargetDriftV1(t, drift, key, arm)
 		} else {
 			arm()
 		}
@@ -3308,5 +3311,160 @@ func TestTreeImageEntryCensusSnapshotV1(t *testing.T) {
 	treeNativeError(t, out.r.err, operationUpdate, EngineStateMismatch, codeProblem, "OLD/write snapshot mismatch", nil)
 	if n != 2 {
 		t.Fatal(n)
+	}
+}
+
+func TestTreeImageEntryWriterRangeOrderV1(t *testing.T) {
+	for _, early := range []bool{false, true} {
+		t.Run(fmt.Sprint(early), func(t *testing.T) {
+			s, path, id := treeNativeStore(t)
+			o := reservationOwner(t, MinReservationLimit)
+			n := 0
+			auth := tiQualified(t, StorageProfilePrunedV1)
+			pub := tiFirstInstallPub(auth, tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &n)
+			replay := pub.Replay
+			wide := fixtureRawRow{TreeSchemaV1DBIs()[2], tiMetaKey9(0, 5)[1:], make([]byte, 65600)}
+			small := fixtureRawRow{TreeSchemaV1DBIs()[1], tdUTXOKey(1, [32]byte{7}, 0), []byte{1}}
+			pub.Replay = func(r *Reader, y func(TreeImageRecordV1) error) error {
+				if n == 0 {
+					arm := &Store{env: s.env, dbis: s.dbis}
+					if early {
+						mustEnvironment(t, fixtureSeedPrefixRawRow(arm, small.dbi, small.key, small.value))
+					}
+					mustEnvironment(t, fixtureSeedPrefixRawRow(arm, wide.dbi, wide.key, wide.value))
+				}
+				return replay(r, y)
+			}
+			out := tircCallPublicationV1(s, o, 0, pub)
+			entryTerminalV1(t, s, o, out, CommitTruthOld, UpdateStagePrewrite)
+			if early {
+				treeNativeError(t, out.r.err, operationUpdate, EngineStateMismatch, codeProblem, "OLD/write snapshot mismatch", nil)
+			} else if !sameError(out.r.err, errOperationReservationCapacity) {
+				t.Fatal(out.r.err)
+			}
+			if n != 2 {
+				t.Fatal(n)
+			}
+			tiTargetDiskV1(t, path, nil, [2][]byte{}, wide)
+		})
+	}
+}
+
+// Enter at the section owner so a committed surplus main row can coexist with
+// a real ENOSPC crossing and last-name EIO, without bypassing a public precheck.
+func TestTreeImageCrossedCatalogCountIOV1(t *testing.T) {
+	s, path, id := treeNativeStore(t)
+	arm := tiCatalogArmV1(t, s)
+	mustEnvironment(t, fixtureSeedPrefixRawRow(arm, TreeSchemaV1DBIs()[0], []byte("surplus"), []byte{1}))
+	auth := tiQualified(t, StorageProfilePrunedV1)
+	passes := 0
+	pub := tiFirstInstallPub(auth, tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &passes)
+	st := treeImageStateV1{store: s, origin: treeImageOriginV1{[32]byte{1}, [32]byte{2}}, publication: &pub, authorityBytes: auth}
+	result := tsResult{index: -1}
+	ev, err := fixtureLargeFault(arm, 8, 0, []byte(TreeSchemaV1DBIs()[8].Name), func() {
+		s.operations.Lock()
+		defer s.operations.Unlock()
+		var budget treeBudgetV1
+		mustEnvironment(t, fixtureTreeSectionV1(s, budget.ledgerV1(), func(section *treeSectionV1) error {
+			section.pairReadLimit, st.section = imageRangeWindowBytesV1, section
+			newReader := func() *Reader { return s.newUpdateReaderV1(section.old) }
+			if !st.runP3V1(newReader) {
+				return st.outcome.primary
+			}
+			section.commitImageV1(&st.commitBox, func(ops treeImageReadOpsV1) (CommitTruth, treeUnwindV1, error) {
+				return st.runP5TruthV1(newReader, ops)
+			})
+			return nil
+		}))
+		result.truth, result.stage, result.err = s.applyUpdateOutcome(st.commitBox.outcome, nil, nil, false)
+	})
+	mustEnvironment(t, err)
+	ce := thcAssertCommitUnknown(t, result, true)
+	treeNativeError(t, ce.ReadbackCause, operationUpdate, EngineIO, 5, "error 5", nil)
+	tircAssertCrossingCommitV1(t, s, result, CommitTruthUnknown, ce.ReadbackCause)
+	if ev.gets != 1 || ev.commits != 1 || passes != 2 {
+		t.Fatal(ev, passes)
+	}
+	tiTargetDiskV1(t, path, auth, [2][]byte{})
+}
+
+// A separate ordinary MDBX writer edits only a disposable test database.
+// This neither changes a Store handle nor introduces a hook in its Go/C bridge.
+func tiCatalogEditorV1(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	src := filepath.Join(dir, "catalog.c")
+	bin := filepath.Join(dir, "catalog")
+	lib := filepath.Join("..", "..", "..", "..", "third_party", "libmdbx")
+	const program = `#include "mdbx.h"
+#include <string.h>
+#include <stdio.h>
+#define CHECK(x) do {int rc=(x);if(rc!=MDBX_SUCCESS){fprintf(stderr,"%s: %d\n",#x,rc);return 1;}}while(0)
+int main(int argc,char **argv){if(argc!=3)return 1;MDBX_env *env;MDBX_txn *txn;MDBX_dbi db,main_db;MDBX_stat stat;unsigned flags,state;
+ const int rename=!strcmp(argv[2],"rename");const char *old="utxo-v1",*name=rename?"renamed-utxo-v1":old;
+ CHECK(mdbx_env_create(&env));CHECK(mdbx_env_set_maxdbs(env,9));CHECK(mdbx_env_open(env,argv[1],MDBX_NOSTICKYTHREADS,0));
+ CHECK(mdbx_txn_begin(env,NULL,MDBX_TXN_READWRITE,&txn));CHECK(mdbx_dbi_open(txn,old,MDBX_DB_DEFAULTS,&db));
+ if(rename){CHECK(mdbx_dbi_rename(txn,db,name));}else{CHECK(mdbx_drop(txn,db,true));CHECK(mdbx_dbi_open(txn,name,MDBX_REVERSEKEY|MDBX_CREATE,&db));}
+ CHECK(mdbx_txn_commit(txn));CHECK(mdbx_txn_begin(env,NULL,MDBX_TXN_RDONLY,&txn));CHECK(mdbx_dbi_open(txn,NULL,MDBX_DB_DEFAULTS,&main_db));CHECK(mdbx_dbi_stat(txn,main_db,&stat,sizeof(stat)));if(stat.ms_entries!=9)return 2;
+ CHECK(mdbx_dbi_open(txn,name,MDBX_DB_ACCEDE,&db));CHECK(mdbx_dbi_flags_ex(txn,db,&flags,&state));if(flags!=(rename?0:MDBX_REVERSEKEY))return 3;
+ if(rename){MDBX_val k={(void*)old,strlen(old)},v;if(mdbx_get(txn,main_db,&k,&v)!=MDBX_NOTFOUND)return 4;}
+ CHECK(mdbx_txn_abort(txn));CHECK(mdbx_env_close(env));return 0;}`
+	mustEnvironment(t, os.WriteFile(src, []byte(program), 0o600))
+	cmd := exec.CommandContext(t.Context(), "cc", "-std=gnu11", "-pthread", "-I", lib, src, filepath.Join(lib, "mdbx.c"), "-o", bin)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build catalog editor: %v\n%s", err, out)
+	}
+	return bin
+}
+
+// Use fresh handles for the actual catalog. A separate-process drop/recreate
+// with stale live handles would fail earlier at stat, not at name/flag identity.
+func TestTreeImageEntryPhysicalCatalogV1(t *testing.T) {
+	bin := tiCatalogEditorV1(t)
+	for _, mode := range []string{"rename", "flags"} {
+		t.Run(mode, func(t *testing.T) {
+			s, path, id := treeNativeStore(t)
+			mustEnvironment(t, s.Close())
+			if out, err := exec.CommandContext(t.Context(), bin, path, mode).CombinedOutput(); err != nil {
+				t.Fatalf("catalog setup %v: %s", err, out)
+			}
+			raw := &Store{databaseID: id, config: environmentConfig()}
+			raw.format.Store(3)
+			mustEnvironment(t, raw.openEnvironment(path, environmentConfig()))
+			defer func() { _, err := raw.consume(nil); mustEnvironment(t, err) }()
+			mustEnvironment(t, fixtureTreeOldV1(raw, func(old treeOldV1) error {
+				a, ok := old.(*treeAmendedV1)
+				if !ok {
+					return fmt.Errorf("unexpected OLD %T", old)
+				}
+				for i, d := range TreeSchemaV1DBIs() {
+					if i == 1 && mode == "rename" {
+						d.Name = "renamed-utxo-v1"
+					}
+					handle, err := treeFamilyHandleV1(a.old, d, false, operationUpdate)
+					if err != nil {
+						return err
+					}
+					raw.dbis[i] = handle
+				}
+				return nil
+			}))
+			auth := tiQualified(t, StorageProfilePrunedV1)
+			n := 0
+			pub := tiFirstInstallPub(auth, tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &n)
+			var budget treeBudgetV1
+			mustEnvironment(t, fixtureTreeSectionV1(raw, budget.ledgerV1(), func(section *treeSectionV1) error {
+				section.pairReadLimit = imageRangeWindowBytesV1
+				st := treeImageStateV1{store: raw, section: section, origin: treeImageOriginV1{[32]byte{1}, [32]byte{2}}, publication: &pub, authorityBytes: auth}
+				if st.runP2V1(func() *Reader { return raw.newUpdateReaderV1(section.old) }) {
+					t.Fatal("wrong catalog passed writer")
+				}
+				if n != 1 || st.outcome.truth != CommitTruthOld || st.outcome.stage != UpdateStagePrewrite {
+					t.Fatal(n, st.outcome)
+				}
+				treeNativeError(t, st.outcome.primary, operationUpdate, EngineStateMismatch, codeProblem, "OLD/write snapshot mismatch", nil)
+				return nil
+			}))
+		})
 	}
 }

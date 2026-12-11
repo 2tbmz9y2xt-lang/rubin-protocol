@@ -5230,6 +5230,22 @@ func initializeTreeSchema(txn *C.MDBX_txn, encoded []byte, id [32]byte) ([9]C.MD
 }
 
 func treeOpenFamily(txn *C.MDBX_txn, descriptor DBI, create bool, op engineOperation) (C.MDBX_dbi, error) {
+	dbi, err := treeFamilyHandleV1(txn, descriptor, create, op)
+	if err != nil {
+		return 0, err
+	}
+	var persistent, state C.uint
+	if rc := int(C.mdbx_dbi_flags_ex(txn, dbi, &persistent, &state)); rc != codeSuccess {
+		return 0, nativeError(op, rc)
+	}
+	if persistent != 0 {
+		return 0, treeIntegrity(op, nil)
+	}
+	return dbi, nil
+}
+
+// Open with DB_ACCEDE so the caller can observe actual persistent flags.
+func treeFamilyHandleV1(txn *C.MDBX_txn, descriptor DBI, create bool, op engineOperation) (C.MDBX_dbi, error) {
 	name := append([]byte(descriptor.Name), 0)
 	flags := C.MDBX_db_flags_t(C.MDBX_DB_ACCEDE)
 	if create {
@@ -5243,13 +5259,6 @@ func treeOpenFamily(txn *C.MDBX_txn, descriptor DBI, create bool, op engineOpera
 	}
 	if rc != codeSuccess {
 		return 0, nativeError(op, rc)
-	}
-	var persistent, state C.uint
-	if rc = int(C.mdbx_dbi_flags_ex(txn, dbi, &persistent, &state)); rc != codeSuccess {
-		return 0, nativeError(op, rc)
-	}
-	if persistent != 0 {
-		return 0, treeIntegrity(op, nil)
 	}
 	return dbi, nil
 }

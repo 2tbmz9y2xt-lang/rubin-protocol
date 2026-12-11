@@ -5,9 +5,13 @@ package mdbx
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"sync"
@@ -1987,5 +1991,65 @@ func TestTreeImageLegacyBudgetV1(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Observe the actual copy expression in a child test binary. Mark its source
+// AFTER cloning. A funded control proves the probe ran; fixed-minus-one must
+// leave the source untouched. No allocator sampling or production seam.
+func TestTreeImageFundBeforeCloneV1(t *testing.T) {
+	const child = "RUBIN_TEST_IMAGE_FIXED_CLONE"
+	if os.Getenv(child) != "1" {
+		tiObserveCloneChildV1(t, child)
+		return
+	}
+	for _, fund := range []bool{false, true} {
+		s, _, id := treeNativeStore(t)
+		a := tiQualified(t, StorageProfilePrunedV1)
+		before := bytes.Clone(a)
+		remaining := uint64(len(a)) + 5280 - 1
+		if fund {
+			remaining += 1 + imageRangeWindowBytesV1
+		}
+		o := reservationFilled(t, remaining)
+		n := 0
+		out := tiCall(s, o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) {
+			return tiFirstInstallPub(a, tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &n), nil
+		})
+		out.baseLive = specRMin - remaining
+		if fund {
+			out.r.tuple(t, CommitTruthNew, UpdateStageCommitMayHaveCrossed, -1)
+			mustEnvironment(t, out.r.err)
+			if n != 4 || a[0] == before[0] {
+				t.Fatalf("funded copy was not observed: passes=%d", n)
+			}
+			continue
+		}
+		if got := tiReturned(t, out); !sameError(got, errOperationReservationCapacity) || n != 0 || !bytes.Equal(a, before) {
+			t.Fatalf("unfunded copy=%t passes=%d err=%v", !bytes.Equal(a, before), n, got)
+		}
+	}
+}
+
+func tiObserveCloneChildV1(t *testing.T, child string) {
+	t.Helper()
+	const source = "tree_image_cgo.go"
+	raw, err := os.ReadFile(source)
+	mustEnvironment(t, err)
+	const clone = "bytes.Clone(publication.Authority)"
+	if bytes.Count(raw, []byte(clone)) != 1 {
+		t.Fatal("expected one first-install clone site")
+	}
+	dir := t.TempDir()
+	replacement, overlay := filepath.Join(dir, source), filepath.Join(dir, "overlay.json")
+	probe := "func() []byte { owned := " + clone + "; publication.Authority[0]^=1;return owned }()"
+	mustEnvironment(t, os.WriteFile(replacement, bytes.Replace(raw, []byte(clone), []byte(probe), 1), 0o600))
+	data, err := json.Marshal(map[string]map[string]string{"Replace": {source: replacement}})
+	mustEnvironment(t, err)
+	mustEnvironment(t, os.WriteFile(overlay, data, 0o600))
+	cmd := exec.CommandContext(t.Context(), "go", "test", "-count=1", "-v", "-run", "^"+t.Name()+"$", "-overlay="+overlay, ".")
+	cmd.Env = append(cmd.Environ(), child+"=1", "GOPROXY=off")
+	if output, err := cmd.CombinedOutput(); err != nil || !bytes.Contains(output, []byte("--- PASS: "+t.Name()+" ")) {
+		t.Fatalf("copy observation: %v\n%s", err, output)
 	}
 }
