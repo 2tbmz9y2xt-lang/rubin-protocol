@@ -548,18 +548,19 @@ func (r *compactFallbackReader) Read(p []byte) (int, error) {
 		if sendErr != nil {
 			return 0, sendErr
 		}
-		if !committed && !r.keepsFrameAtW() {
+		if !r.continuesFrame(committed) {
 			return n, err
 		}
 	}
 }
 
-// keepsFrameAtW reports whether a started frame of a run that is not cancelled keeps reading, under
-// its original limits and without credit for the zero bytes, after the fallback owner declined its
-// compact wake because the request that armed it is still outstanding and has not passed W on the
-// owner's clock (RUBIN_L1_P2P_AUX.md Section 2.1.2).
-func (r *compactFallbackReader) keepsFrameAtW() bool {
-	return !r.timing.frameStart.IsZero() && !peerRunContextDone(r.ctx) && r.peer.compactRequestWaiting(r.timing.wakeReq)
+// continuesFrame reports whether reading goes on after a zero-byte compact wake: the fallback
+// committed, or the fallback owner declined it in a started frame of a run that is not canceled
+// because the request that armed the wake is still outstanding and has not passed W on the owner's
+// clock; that frame keeps its original limits without credit for the zero bytes
+// (RUBIN_L1_P2P_AUX.md Section 2.1.2).
+func (r *compactFallbackReader) continuesFrame(committed bool) bool {
+	return committed || !r.timing.frameStart.IsZero() && !peerRunContextDone(r.ctx) && r.peer.compactRequestWaiting(r.timing.wakeReq)
 }
 
 // afterPositiveRead records n bytes a read returned at returned once and returns the frame's terminal

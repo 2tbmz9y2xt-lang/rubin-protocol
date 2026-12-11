@@ -1562,7 +1562,7 @@ func TestRunStartedFrameAfterTheOwnerDeclinesItsWake(t *testing.T) {
 			p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x22}))
 		}}, false, false},
 		{"request cleared", []func(*peer, *clock, context.CancelFunc){func(p *peer, _ *clock, _ context.CancelFunc) { p.clearCompactOutstandingRequest() }}, false, false},
-		{"run cancelled at W", []func(*peer, *clock, context.CancelFunc){func(_ *peer, ck *clock, cancel context.CancelFunc) {
+		{"run canceled at W", []func(*peer, *clock, context.CancelFunc){func(_ *peer, ck *clock, cancel context.CancelFunc) {
 			ck.advance(time.Second)
 			cancel()
 		}}, false, false},
