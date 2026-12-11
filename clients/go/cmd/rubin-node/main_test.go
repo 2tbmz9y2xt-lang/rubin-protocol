@@ -1254,6 +1254,8 @@ func TestRunRejectsNonDevnetWithoutGenesisFileBeforeDataDirCreate(t *testing.T) 
 		{"mainnet_default", "mainnet", ""},
 		{"mainnet_below_min", "mainnet", "805306367"},
 		{"testnet_below_min", "testnet", "805306367"},
+		{"mainnet_one", "mainnet", "1"},
+		{"testnet_one", "testnet", "1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			datadir := blocker
@@ -3249,19 +3251,14 @@ func TestRunDevnetRPCMiningWithReservationLimit(t *testing.T) {
 		name, limit string
 		offline     bool
 		wantHeight  uint64
-	}{{"0", "0", false, 1}, {"805306367", "805306367", false, 1}, {"combined", "1073741824", true, 2}} {
+	}{{"0", "0", false, 1}, {"1", "1", false, 1}, {"805306367", "805306367", false, 1}, {"combined", "1073741824", true, 2}} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := filepath.Join(t.TempDir(), "data")
 			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRunDevnetRPCMiningWithReservationLimit$")
 			cmd.Env = append(os.Environ(), childDir+"="+dir, childLimit+"="+tc.limit, childOffline+"="+strconv.FormatBool(tc.offline))
 			var receipt mineNextResponse
 			stdout, stderr, err := runChildAfterRunningBanner(t, cmd, func(out string) error {
-				for line := range strings.SplitSeq(out, "\n") {
-					if addr, ok := strings.CutPrefix(line, "rpc: listening="); ok {
-						return firstLiveMiningReceipt(t.Context(), addr, &receipt)
-					}
-				}
-				return errors.New("missing RPC listener address")
+				return firstLiveMiningReceipt(t.Context(), out, http.StatusOK, &receipt)
 			})
 			if err != nil {
 				t.Fatalf("live child: %v (stdout=%q stderr=%q)", err, stdout, stderr)
@@ -3281,7 +3278,17 @@ func TestRunDevnetRPCMiningWithReservationLimit(t *testing.T) {
 	}
 }
 
-func firstLiveMiningReceipt(ctx context.Context, addr string, receipt *mineNextResponse) error {
+func firstLiveMiningReceipt(ctx context.Context, stdout string, wantStatus int, receipt *mineNextResponse) error {
+	var addr string
+	for line := range strings.SplitSeq(stdout, "\n") {
+		if value, ok := strings.CutPrefix(line, "rpc: listening="); ok {
+			addr = value
+			break
+		}
+	}
+	if addr == "" {
+		return errors.New("missing RPC listener address")
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+"/mine_next", nil)
 	if err != nil {
 		return err
@@ -3298,19 +3305,27 @@ func firstLiveMiningReceipt(ctx context.Context, addr string, receipt *mineNextR
 	if err := json.Unmarshal(raw, receipt); err != nil {
 		return fmt.Errorf("decode first live mining receipt: %w", err)
 	}
-	if resp.StatusCode != http.StatusOK || receipt.Mined == nil || !*receipt.Mined || receipt.CommitState != node.CanonicalCommitStateCommitted {
-		return fmt.Errorf("first live mining receipt: status=%d body=%s, want committed block", resp.StatusCode, raw)
+	wantMined := wantStatus == http.StatusOK
+	wantCommit := node.CanonicalCommitStateNotCommitted
+	if wantMined {
+		wantCommit = node.CanonicalCommitStateCommitted
+	}
+	if resp.StatusCode != wantStatus || receipt.Mined == nil || *receipt.Mined != wantMined || receipt.CommitState != wantCommit {
+		return fmt.Errorf("first live mining receipt: status=%d body=%s, want status=%d commit_state=%s", resp.StatusCode, raw, wantStatus, wantCommit)
+	}
+	if !wantMined && (receipt.Error != "live mining unavailable" || receipt.Height != nil || receipt.BlockHash != nil || receipt.Timestamp != nil || receipt.Nonce != nil || receipt.TxCount != nil) {
+		return fmt.Errorf("first live mining refusal: body=%s, want unavailable without block identity", raw)
 	}
 	return nil
 }
 
 func TestRunDevnetWithRPCBindLiveMinerInitErrorLogsStderr(t *testing.T) {
-	if os.Getenv("RUBIN_NODE_TEST_LIVE_MINER_INIT_ERR_CHILD") == "1" {
+	const childDir = "RUBIN_NODE_TEST_LIVE_MINER_INIT_ERR_CHILD"
+	if dir := os.Getenv(childDir); dir != "" {
 		prev := newMinerFn
 		newMinerFn = func(*node.ChainState, *node.BlockStore, *node.SyncEngine, node.MinerConfig) (*node.Miner, error) {
 			return nil, errors.New("test miner init failed")
 		}
-		dir := t.TempDir()
 		code := run(
 			[]string{
 				"--create-store",
@@ -3326,9 +3341,13 @@ func TestRunDevnetWithRPCBindLiveMinerInitErrorLogsStderr(t *testing.T) {
 		os.Exit(code)
 	}
 
-	cmd := exec.Command(os.Args[0], "-test.run=TestRunDevnetWithRPCBindLiveMinerInitErrorLogsStderr")
-	cmd.Env = append(os.Environ(), "RUBIN_NODE_TEST_LIVE_MINER_INIT_ERR_CHILD=1")
-	stdout, stderr, err := runChildAfterRunningBanner(t, cmd, nil)
+	dir := filepath.Join(t.TempDir(), "data")
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRunDevnetWithRPCBindLiveMinerInitErrorLogsStderr$")
+	cmd.Env = append(os.Environ(), childDir+"="+dir)
+	var receipt mineNextResponse
+	stdout, stderr, err := runChildAfterRunningBanner(t, cmd, func(out string) error {
+		return firstLiveMiningReceipt(t.Context(), out, http.StatusServiceUnavailable, &receipt)
+	})
 	if err != nil {
 		ee, ok := err.(*exec.ExitError)
 		if ok {
@@ -4636,8 +4655,15 @@ func checkReservationReferences(t *testing.T, file *ast.File, body *ast.BlockStm
 				}
 			}
 		case *ast.CallExpr:
-			if id, ok := e.Fun.(*ast.Ident); ok && id.Name == "newMinerFn" {
-				counts["miner calls"]++
+			if id, ok := e.Fun.(*ast.Ident); ok {
+				switch id.Name {
+				case "newMinerFn":
+					counts["miner calls"]++
+				case "newDevnetRPCStateWithLifecycle":
+					if len(e.Args) == 9 && reservationSyntax(t, e.Args[7]) == "liveMiner" {
+						counts["direct RPC miner handoff"]++
+					}
+				}
 			}
 			method, ok := e.Fun.(*ast.SelectorExpr)
 			if !ok || reservationSyntax(t, method.X) != "fs" {
@@ -4657,7 +4683,8 @@ func checkReservationReferences(t *testing.T, file *ast.File, body *ast.BlockStm
 	}
 	for label, want := range map[string]int{
 		"NewOperationReservationOwner": 1, "ReservationOwner": 2, "StorageReservationLimit": 3, "flag name": 1,
-		"newMinerFn": 3, "direct miner factory binding": 1, "miner calls": 2,
+		"NewMiner": 1, "newMinerFn": 3, "direct miner factory binding": 1, "miner calls": 2,
+		"liveMiner": 4, "direct RPC miner handoff": 1,
 	} {
 		if counts[label] != want {
 			t.Errorf("main.go has %d references to %s, want %d", counts[label], label, want)
@@ -4724,22 +4751,37 @@ func startupConfigValueSelectors(t *testing.T) map[string]bool {
 }
 
 func TestMinerReservationOwnerStaysDormant(t *testing.T) {
-	files, err := filepath.Glob("../../node/*.go")
-	if err != nil || len(files) == 0 {
-		t.Fatalf("find miner sources: %v", err)
+	for _, dir := range []string{".", "../../node"} {
+		paths, err := filepath.Glob(filepath.Join(dir, "*.go"))
+		if err != nil || len(paths) == 0 {
+			t.Fatalf("find miner sources in %s: %v", dir, err)
+		}
+		for _, path := range paths {
+			if path != "main.go" && !strings.HasSuffix(path, "_test.go") {
+				checkNoReservationUse(t, path, dir == ".")
+			}
+		}
 	}
+}
+
+func checkNoReservationUse(t *testing.T, path string, commandPackage bool) {
 	fset := token.NewFileSet()
-	for _, path := range files {
-		if strings.HasSuffix(path, "_test.go") {
-			continue
-		}
-		file, err := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for n := range ast.Preorder(file) {
-			if sel, ok := n.(*ast.SelectorExpr); ok && sel.Sel.Name == "ReservationOwner" {
-				t.Errorf("production access to miner reservation owner at %v", fset.Position(sel.Sel.Pos()))
+	file, err := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for n := range ast.Preorder(file) {
+		switch e := n.(type) {
+		case *ast.SelectorExpr:
+			if e.Sel.Name == "ReservationOwner" {
+				t.Errorf("production access to miner reservation owner at %v", fset.Position(e.Sel.Pos()))
+			}
+			if commandPackage && e.Sel.Name == "NewMiner" {
+				t.Errorf("miner factory outside startup wiring at %v", fset.Position(e.Sel.Pos()))
+			}
+		case *ast.KeyValueExpr:
+			if id, ok := e.Key.(*ast.Ident); ok && id.Name == "ReservationOwner" {
+				t.Errorf("miner reservation owner installed outside startup wiring at %v", fset.Position(id.Pos()))
 			}
 		}
 	}

@@ -2,7 +2,9 @@ package node
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"math"
 	"os"
@@ -373,7 +375,7 @@ func TestStorageReservationLimitConfig(t *testing.T) {
 	}
 	for _, network := range []string{"devnet", "testnet", "mainnet"} {
 		cfg.Network = network
-		for _, limit := range []uint64{0, 805306367, 805306368, 4294967296, math.MaxUint64} {
+		for _, limit := range []uint64{0, 1, 805306367, 805306368, 4294967296, math.MaxUint64} {
 			cfg.StorageReservationLimit = limit
 			if err := ValidateConfig(cfg); err != nil {
 				t.Errorf("ValidateConfig with limit %d: %v (network=%s)", limit, err, network)
@@ -473,8 +475,17 @@ func TestNewMinerRetainsOccupiedOwnerWithDAProvider(t *testing.T) {
 			if err != nil {
 				return err
 			}
+			if miner.cfg.ReservationOwner != owner {
+				t.Errorf("miner with DA provider retained owner %p, want %p", miner.cfg.ReservationOwner, owner)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			outcome, err := miner.MineOneWithOutcome(ctx, nil)
 			retained = miner.cfg.ReservationOwner
 			enteredWhileHeld, refusal = probe(retained)
+			if !errors.Is(err, context.Canceled) || outcome.CommitState != CanonicalCommitStateNotCommitted || outcome.Block != nil {
+				t.Errorf("canceled first mine: outcome=%+v err=%v, want not committed", outcome, err)
+			}
 			return nil
 		})
 	}); err != nil {
@@ -482,7 +493,7 @@ func TestNewMinerRetainsOccupiedOwnerWithDAProvider(t *testing.T) {
 	}
 	readmitted, err := probe(retained)
 	if retained != owner {
-		t.Errorf("miner with DA provider retained owner %p, want %p", retained, owner)
+		t.Errorf("after cancellation: retained owner %p, want %p", retained, owner)
 	}
 	if enteredWhileHeld || !mdbx.IsOperationReservationCapacity(refusal) {
 		t.Errorf("constructed miner with both holds live: entered=%v err=%v, want capacity refusal", enteredWhileHeld, refusal)
