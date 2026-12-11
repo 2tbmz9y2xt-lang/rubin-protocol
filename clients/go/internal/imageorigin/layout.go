@@ -31,16 +31,25 @@ type Target struct {
 // Intent is the fixed-width wire owner used by the producer and its admission projection.
 type Intent [IntentBytes]byte
 
+const (
+	chainStart   = 248
+	genesisStart = chainStart + 32
+	tipStart     = genesisStart + 32
+	heightStart  = tipStart + 32
+	workStart    = heightStart + 8
+	targetEnd    = workStart + 40
+)
+
 func (i *Intent) Target() Target {
-	return Target{[32]byte(i[248:280]), [32]byte(i[280:312]), [32]byte(i[312:344]), binary.BigEndian.Uint64(i[344:352]), [40]byte(i[352:392])}
+	return Target{[32]byte(i[chainStart:genesisStart]), [32]byte(i[genesisStart:tipStart]), [32]byte(i[tipStart:heightStart]), binary.BigEndian.Uint64(i[heightStart:workStart]), [40]byte(i[workStart:targetEnd])}
 }
 
 func (i *Intent) SetTarget(t Target) {
-	copy(i[248:280], t.ChainID[:])
-	copy(i[280:312], t.GenesisHash[:])
-	copy(i[312:344], t.TipHash[:])
-	binary.BigEndian.PutUint64(i[344:352], t.TipHeight)
-	copy(i[352:392], t.CumulativeChainwork[:])
+	copy(i[chainStart:genesisStart], t.ChainID[:])
+	copy(i[genesisStart:tipStart], t.GenesisHash[:])
+	copy(i[tipStart:heightStart], t.TipHash[:])
+	binary.BigEndian.PutUint64(i[heightStart:workStart], t.TipHeight)
+	copy(i[workStart:targetEnd], t.CumulativeChainwork[:])
 }
 
 // InitialDestination projects an empty PARTIAL checkpoint. The two intent

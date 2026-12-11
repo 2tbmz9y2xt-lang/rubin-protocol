@@ -163,7 +163,8 @@ func TestImageSourceIntentCodecAndValidation(t *testing.T) {
 	badIn("mode oob", func(in *ImageSourceIntentV1) { in.Replacement, in.ReplacementMode = true, 3 })
 	for _, pair := range [][2]int{{0, 0}, {1, 6}, {2, 7}, {3, 3}, {4, 4}, {5, 5}, {8, 8}, {9, 9}, {10, 10}} {
 		badIn("zero32", func(in *ImageSourceIntentV1) {
-			p := intent32Ptrs(in)
+			// Exercise the semantic fields independently of the codec's packing groups.
+			p := [...]*[32]byte{&in.DatabaseID, &in.Context.ChainID, &in.Context.GenesisHash, &in.Context.LawPinDigest, &in.Context.ReleasePinDigest, &in.Context.PinBlockHash, &in.Target.ChainID, &in.Target.GenesisHash, &in.Target.TipHash, &in.Base.BlockHash, &in.Base.UTXORoot}
 			*p[pair[0]], *p[pair[1]] = [32]byte{}, [32]byte{}
 		})
 	}
