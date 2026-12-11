@@ -2097,6 +2097,8 @@ func tiOriginDescriptorV1(t *testing.T, field string) (original, changed []byte,
 		a.Authority.Replay.Target.ChainID[31] ^= 1
 	case "genesis", "genesis-original-roles":
 		a.Authority.Replay.Target.GenesisHash[31] ^= 1
+	case "active-profile":
+		a.Authority.ActiveProfile = StorageProfileArchiveV1
 	case "source":
 		a.SourceIntent.Payload[len(a.SourceIntent.Payload)-1] ^= 1
 	case "source-both":
@@ -2122,11 +2124,17 @@ func tiNextPlannerV1(t *testing.T, s *Store, o *OperationReservationOwner) {
 }
 
 func TestTreeImageEntryCloneOriginV1(t *testing.T) {
-	for _, field := range []string{"unchanged", "chain", "genesis", "genesis-original-roles", "source", "source-both"} {
+	for _, field := range []string{"unchanged", "chain", "genesis", "genesis-original-roles", "source", "source-both", "active-profile"} {
 		t.Run(field, func(t *testing.T) {
 			s, path, id := treeNativeStore(t)
 			o := reservationOwner(t, MinReservationLimit)
 			a, replacement, target := tiOriginDescriptorV1(t, field)
+			if field == "active-profile" {
+				// Both proposals independently qualify; only the full clone fingerprint rejects the swap.
+				if destination, ok := admitImageDescriptorRawV1(1, replacement); !ok || destination != id {
+					t.Fatal(destination, ok)
+				}
+			}
 			if field == "genesis-original-roles" {
 				orig, err := DecodeTreeAuthorityV1(a)
 				mustEnvironment(t, err)
@@ -2788,7 +2796,7 @@ func TestTreeImageEntryCloneAbortCauseV1(t *testing.T) {
 func TestTreeImageEntryEntireFamilyV1(t *testing.T) {
 	for _, mode := range []uint32{0, 14, 13, 7, 6} {
 		for rank := range uint8(9) {
-			if rank != 0 && mode != 6 && mode != 7 {
+			if rank != 0 && mode != 6 && mode != 7 && mode != 13 {
 				continue
 			}
 			t.Run(fmt.Sprintf("mode%d/rank%d", mode, rank), func(t *testing.T) { tiEntireFamilyV1(t, mode, rank) })
@@ -3027,10 +3035,10 @@ func TestTreeImageEntryOriginalCatalogV1(t *testing.T) {
 }
 
 func TestTreeImageEntryDestinationV1(t *testing.T) {
-	for _, name := range []string{"A-to-A", "A-to-B", "A-to-B-before-funding", "checkpoint-destination", "retained-intent", "original-intent", "absent-intent", "short-intent", "overlong-intent", "matching-malformed-intents", "noninitial-count", "nonempty-right-edge", "short-checkpoint", "padded-checkpoint", "malformed-header", "synthetic-512", "synthetic-maximum"} {
+	for _, name := range []string{"A-to-A", "A-to-B", "B-to-A", "B-to-B", "A-to-B-before-funding", "checkpoint-destination", "retained-intent", "original-intent", "absent-intent", "short-intent", "overlong-intent", "matching-malformed-intents", "noninitial-count", "nonempty-right-edge", "short-checkpoint", "padded-checkpoint", "malformed-header", "synthetic-512", "synthetic-maximum"} {
 		t.Run(name, func(t *testing.T) {
 			id := [32]byte{7}
-			if name == "A-to-B" || name == "A-to-B-before-funding" {
+			if name == "A-to-B" || name == "A-to-B-before-funding" || name == "B-to-B" {
 				id[31] = 1
 			}
 			path := filepath.Join(t.TempDir(), "db")
@@ -3051,7 +3059,7 @@ func TestTreeImageEntryDestinationV1(t *testing.T) {
 			ev, err := FixtureSelectedDamage(s, o, SelectedDamageProbeOnly, 0, nil, func() { out = tircCallPublicationV1(s, o, 0, pub) })
 			mustEnvironment(t, err)
 			out.baseLive = base
-			if name == "A-to-A" {
+			if name == "A-to-A" || name == "B-to-B" {
 				if ev.BeginWrite != 1 || ev.Commits != 1 {
 					t.Fatal(ev)
 				}
@@ -3079,6 +3087,10 @@ func tiDestinationProposal(t *testing.T, name string) []byte {
 	mustEnvironment(t, err)
 	prefix := (*imageorigin.Prefix)(a.Progress.Payload)
 	switch name {
+	case "B-to-A", "B-to-B":
+		prefix.Destination()[31] ^= 1
+		a.SourceIntent.Payload[imageorigin.IntentDatabaseOffset+31] ^= 1
+		copy(prefix.Intent(), a.SourceIntent.Payload)
 	case "checkpoint-destination":
 		prefix.Destination()[31] ^= 1
 	case "original-intent":
@@ -3475,4 +3487,66 @@ func TestTreeImageEntryPhysicalCatalogV1(t *testing.T) {
 			}))
 		})
 	}
+}
+
+// Commit a real surplus row only after P5 acquired its readback transaction.
+// A second census snapshot would see the row and lose crossed NEW.
+func TestTreeImageEntryReadbackSnapshotV1(t *testing.T) {
+	s, path, id := treeNativeStore(t)
+	o := reservationOwner(t, MinReservationLimit)
+	auth := tiQualified(t, StorageProfilePrunedV1)
+	passes := 0
+	pub := tiFirstInstallPub(auth, tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &passes)
+	row := fixtureRawRow{TreeSchemaV1DBIs()[3], tiMetaKey9(0, 5)[1:], []byte{0x7f}}
+	arm := &Store{env: s.env, dbis: s.dbis}
+	var out tiOutcome
+	var seedErr error
+	seeded := false
+	_, err := FixturePairReadObservation(s, func(site uint32) {
+		if site == 1 && passes == 5 && !seeded {
+			seeded = true
+			seedErr = fixtureSeedPrefixRawRow(arm, row.dbi, row.key, row.value)
+		}
+	}, func() {
+		ev, err := FixtureSelectedDamage(s, o, SelectedDamageCommitNew, 0, nil, func() { out = tircCallPublicationV1(s, o, 0, pub) })
+		mustEnvironment(t, err)
+		if ev.BeginOld != 1 || ev.BeginRead != 1 || ev.BeginWrite != 1 || ev.Commits != 1 {
+			t.Fatalf("crossed transaction counts: %+v", ev)
+		}
+	})
+	mustEnvironment(t, err)
+	mustEnvironment(t, seedErr)
+	if !seeded || passes != 5 {
+		t.Fatal(seeded, passes)
+	}
+	entryTerminalV1(t, s, o, out, CommitTruthNew, UpdateStageCommitMayHaveCrossed)
+	tircAssertCrossingCommitV1(t, s, out.r, CommitTruthNew, nil)
+	tiTargetDiskV1(t, path, auth, [2][]byte{}, row)
+}
+
+// The target-3 surplus rules out both images before the catalog walk, but it
+// cannot replace the last-name IO with a measured inequality.
+func TestTreeImageEntryReadbackCatalogCauseV1(t *testing.T) {
+	s, path, id := treeNativeStore(t)
+	o := reservationOwner(t, MinReservationLimit)
+	auth := tiQualified(t, StorageProfilePrunedV1)
+	passes := 0
+	pub := tiFirstInstallPub(auth, tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &passes)
+	arm := tiCatalogArmV1(t, s)
+	var out tiOutcome
+	tiOldTargetDriftV1(t, s, tiMetaKey9(0x11, 3), func() {
+		ev, err := fixtureLargeFault(arm, 8, 0, []byte(TreeSchemaV1DBIs()[8].Name), func() { out = tircCallPublicationV1(s, o, 0, pub) })
+		mustEnvironment(t, err)
+		if ev.gets != 1 || ev.drift != 1 || ev.commits != 1 {
+			t.Fatal(ev)
+		}
+	})
+	if passes != 5 {
+		t.Fatal(passes)
+	}
+	entryTerminalV1(t, s, o, out, CommitTruthUnknown, UpdateStageCommitMayHaveCrossed)
+	ce := thcAssertCommitUnknown(t, out.r, true)
+	treeNativeError(t, ce.ReadbackCause, operationUpdate, EngineIO, 5, "error 5", nil)
+	tircAssertCrossingCommitV1(t, s, out.r, CommitTruthUnknown, ce.ReadbackCause)
+	tiTargetDiskV1(t, path, auth, [2][]byte{{0x7f}, nil})
 }
