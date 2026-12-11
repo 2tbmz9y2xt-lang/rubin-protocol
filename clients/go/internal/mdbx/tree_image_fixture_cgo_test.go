@@ -2612,6 +2612,26 @@ func TestTreeImageEntryTargetReadbackCauseV1(t *testing.T) {
 	}
 }
 
+// A successful lookup on generation 4 must not erase the first target's EIO.
+func TestTreeImageEntryFirstTargetReadbackIOV1(t *testing.T) {
+	s, path, id := treeNativeStore(t)
+	o := reservationOwner(t, MinReservationLimit)
+	auth := tiQualified(t, StorageProfilePrunedV1)
+	passes := 0
+	pub := tiFirstInstallPub(auth, tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &passes)
+	var out tiOutcome
+	ev, err := fixtureLargeFault(s, 8, 0, tiMetaKey9(0x11, 3), func() { out = tircCallPublicationV1(s, o, 0, pub) })
+	mustEnvironment(t, err)
+	if ev.gets != 1 || ev.commits != 1 || ev.drift != 0 || passes != 5 {
+		t.Fatalf("crossed first target: %+v, passes=%d", ev, passes)
+	}
+	entryTerminalV1(t, s, o, out, CommitTruthUnknown, UpdateStageCommitMayHaveCrossed)
+	ce := thcAssertCommitUnknown(t, out.r, true)
+	treeNativeError(t, ce.ReadbackCause, operationUpdate, EngineIO, 5, "error 5", nil)
+	tircAssertCrossingCommitV1(t, s, out.r, CommitTruthUnknown, ce.ReadbackCause)
+	tiTargetDiskV1(t, path, auth, [2][]byte{})
+}
+
 // A real external native writer can add a row after the ORIGINAL census.
 // Seed through its own fixture transaction, without arming a commit failure.
 func TestTreeImageEntryTargetWriterV1(t *testing.T) {
@@ -3128,7 +3148,7 @@ func tiDestinationProposal(t *testing.T, name string) []byte {
 }
 
 func TestTreeImageEntryRetainedTargetV1(t *testing.T) {
-	for _, field := range []string{"chain", "genesis", "tip", "height", "work", "zero-chain", "zero-genesis", "outer-sequence", "intent-profile", "context-chain", "context-genesis", "unchanged"} {
+	for _, field := range []string{"chain", "genesis", "tip", "height", "work", "zero-chain", "zero-genesis", "outer-sequence", "intent-profile", "invalid-lag-disposition", "context-chain", "context-genesis", "unchanged"} {
 		t.Run(field, func(t *testing.T) {
 			s, path, id := treeNativeStore(t)
 			o := reservationOwner(t, MinReservationLimit)
@@ -3154,6 +3174,10 @@ func TestTreeImageEntryRetainedTargetV1(t *testing.T) {
 				a.Authority.NextGenerationID++
 			case "intent-profile":
 				a.SourceIntent.Payload[3] = byte(StorageProfileArchiveV1)
+				copy((*imageorigin.Prefix)(a.Progress.Payload).Intent(), a.SourceIntent.Payload)
+			case "invalid-lag-disposition":
+				// Keep both copies identical; only the required LAG disposition is wrong.
+				a.SourceIntent.Payload[4] = 0
 				copy((*imageorigin.Prefix)(a.Progress.Payload).Intent(), a.SourceIntent.Payload)
 			case "context-chain", "context-genesis":
 				intent := (*imageorigin.Intent)(a.SourceIntent.Payload)
