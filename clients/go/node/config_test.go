@@ -450,14 +450,25 @@ func TestNewMinerRetainsReservationOwner(t *testing.T) {
 }
 
 func TestNewMinerRetainsOccupiedOwnerWithDAProvider(t *testing.T) {
+	t.Run("fresh", func(t *testing.T) { checkMinerRetainsOccupiedOwner(t, false) })
+	t.Run("populated", func(t *testing.T) { checkMinerRetainsOccupiedOwner(t, true) })
+}
+
+func checkMinerRetainsOccupiedOwner(t *testing.T, populated bool) {
+	t.Helper()
 	syncEngine, state, store := newDiagnosticEngine(t)
-	seed, err := NewMiner(state, store, syncEngine, DefaultMinerConfig())
-	if err != nil {
-		t.Fatalf("construct seed miner: %v", err)
-	}
-	block, err := seed.MineOne(t.Context(), nil)
-	if err != nil || block == nil || block.Height != 0 || !state.HasTip {
-		t.Fatalf("populate chain before constructing miner: block=%+v err=%v", block, err)
+	var wantHeight uint64
+	if populated {
+		seed, err := NewMiner(state, store, syncEngine, DefaultMinerConfig())
+		if err != nil {
+			t.Fatalf("construct seed miner: %v", err)
+		}
+		block, err := seed.MineOne(t.Context(), nil)
+		if err != nil || block == nil || block.Height != 0 || !state.HasTip {
+			t.Fatalf("populate chain before constructing miner: block=%+v err=%v", block, err)
+		}
+		assertReservationTestTip(t, store, block)
+		wantHeight = 1
 	}
 	owner, err := mdbx.NewOperationReservationOwner(805306368)
 	if err != nil || owner == nil {
@@ -506,8 +517,10 @@ func TestNewMinerRetainsOccupiedOwnerWithDAProvider(t *testing.T) {
 			outcome, err = miner.MineOneWithOutcome(t.Context(), nil)
 			committedOwner := miner.cfg.ReservationOwner
 			committedEntered, committedProbeErr := probe(committedOwner)
-			if err != nil || outcome.CommitState != CanonicalCommitStateCommitted || outcome.Block == nil || outcome.Block.Height != 1 {
-				t.Errorf("mine after cancellation: outcome=%+v err=%v, want committed block at height 1", outcome, err)
+			if err != nil || outcome.CommitState != CanonicalCommitStateCommitted || outcome.Block == nil || outcome.Block.Height != wantHeight {
+				t.Errorf("mine after cancellation: outcome=%+v err=%v, want committed block at height %d", outcome, err, wantHeight)
+			} else {
+				assertReservationTestTip(t, store, outcome.Block)
 			}
 			if committedOwner != owner || committedEntered || !mdbx.IsOperationReservationCapacity(committedProbeErr) {
 				t.Errorf("after commit with both holds live: retained=%p want=%p entered=%v err=%v, want capacity refusal", committedOwner, owner, committedEntered, committedProbeErr)
@@ -524,5 +537,13 @@ func TestNewMinerRetainsOccupiedOwnerWithDAProvider(t *testing.T) {
 	}
 	if !readmitted || err != nil {
 		t.Errorf("next probe on the constructed miner after release: entered=%v err=%v, want grant", readmitted, err)
+	}
+}
+
+func assertReservationTestTip(t *testing.T, store *BlockStore, block *MinedBlock) {
+	t.Helper()
+	height, hash, ok, err := store.Tip()
+	if err != nil || !ok || height != block.Height || hash != block.Hash {
+		t.Errorf("canonical tip differs from mined block: got=%d:%x present=%v err=%v want=%d:%x", height, hash, ok, err, block.Height, block.Hash)
 	}
 }
