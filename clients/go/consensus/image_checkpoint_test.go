@@ -2,8 +2,10 @@ package consensus
 
 import (
 	"bytes"
+	"crypto/sha3"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	"math/big"
 	"reflect"
@@ -11,6 +13,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/imageorigin"
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx"
 )
 
@@ -501,5 +504,42 @@ func TestImagePrefixSessionV1Lifecycle(t *testing.T) {
 	sInv.Invalidate()
 	if _, _, eInv := (&invAlias).advance(tNew, nil, tokA, cp0, cp1); sInv.IsValid() || invAlias.IsValid() || !errors.Is(invAlias.MatchesLineage(tokA, cp0), errImageSessionInvalid) || !errors.Is(eInv, errImageSessionInvalid) {
 		t.Fatalf("invalidate failed: (%v,%v,%v)", sInv.IsValid(), invAlias.IsValid(), eInv)
+	}
+}
+
+func TestImageFirstInstallWireV1(t *testing.T) {
+	for _, profile := range []mdbx.StorageProfileV1{mdbx.StorageProfilePrunedV1, mdbx.StorageProfileArchiveV1} {
+		intent := testValidImageSourceIntent(profile, false, ImageReplacementNoneV1)
+		intent.DatabaseID = [32]byte{7}
+		intent.Context.ChainID = [32]byte{1}
+		intent.Context.GenesisHash = [32]byte{2}
+		intent.Target.ChainID, intent.Target.GenesisHash = intent.Context.ChainID, intent.Context.GenesisHash
+		var q *uint64
+		if profile == mdbx.StorageProfileArchiveV1 {
+			q = new(uint64)
+		}
+		cp := testValidCheckpoint(intent, mdbx.TreeProgressPartialV1, false, q)
+		raw, err := EncodeImageAuthorityEnvelopeV1(testReplayTreeForCheckpoint(cp), cp, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = ClassifyImageAuthorityBytesV1(raw, nil); err != nil {
+			t.Fatal(err)
+		}
+		tree, err := mdbx.DecodeTreeAuthorityV1(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decoded, err := DecodeImageCheckpointV1(tree.Progress.Payload)
+		if err != nil || !reflect.DeepEqual(decoded, cp) {
+			t.Fatalf("checkpoint round trip: %+v, %v", decoded, err)
+		}
+		if got := imageorigin.InitialDestination(tree.SourceIntent.Payload, tree.Progress.Payload, byte(profile), q != nil); got != intent.DatabaseID {
+			t.Fatalf("projection %x want %x", got, intent.DatabaseID)
+		}
+		want := map[mdbx.StorageProfileV1]string{mdbx.StorageProfilePrunedV1: "6317868e091283a8d2fb2007246835bcd3d9e4f1dc098d463af05a27ee40e251", mdbx.StorageProfileArchiveV1: "6a1747f720c9b163c061955be41ec41cf2717ee775cc45e23bf79854be0f7611"}
+		if got := fmt.Sprintf("%x", sha3.Sum256(raw)); got != want[profile] {
+			t.Fatalf("profile %v wire digest %s", profile, got)
+		}
 	}
 }

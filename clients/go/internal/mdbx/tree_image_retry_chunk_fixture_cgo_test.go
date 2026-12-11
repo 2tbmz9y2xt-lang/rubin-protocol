@@ -359,7 +359,7 @@ func tircAssertCrossingCommitV1(t *testing.T, s *Store, result tsResult, truth C
 
 func TestTreeImageFirstInstallFixtureReadbackPhysicalBoundV1(t *testing.T) {
 	s, _, dbID := treeNativeStore(t)
-	auth, key := tiAuthoritySized(t, 512, nil), [16]byte{7: 5, 15: 1}
+	auth, key := tiQualified(t, StorageProfilePrunedV1), [16]byte{7: 5, 15: 1}
 	pub := tiFirstInstallPub(auth, tiCgoStream(t, dbID, [32]byte{1}, [32]byte{2}), nil)
 	mustEnvironment(t, FixtureSeedRawRow(s, 2, key[:], make([]byte, 65600)))
 	st, result := treeImageStateV1{store: s, origin: treeImageOriginV1{[32]byte{1}, [32]byte{2}}, publication: &pub, authorityBytes: auth}, tsResult{index: -1}
@@ -766,7 +766,7 @@ func TestTreeImageFirstInstallFixtureReadFailureAfterNativePutsV1(t *testing.T) 
 	s, _, dbID := treeNativeStore(t)
 	o := reservationOwner(t, MinReservationLimit)
 	stream := tiCgoStream(t, dbID, [32]byte{1}, [32]byte{2})
-	publication := tiFirstInstallPub(tiFirstInstallAuthority(t, nil), stream, nil)
+	publication := tiFirstInstallPub(tiQualified(t, StorageProfilePrunedV1), stream, nil)
 	meta, pass := TreeSchemaV1DBIs()[0], 0
 	var getErr error
 	var puts, putsBeforeGet uint64

@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+
+	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/imageorigin"
 )
 
 var errTreeImageNativeKey = errors.New("invalid tree native key length")
@@ -12,21 +14,26 @@ var errTreeImageNativeKey = errors.New("invalid tree native key length")
 const treeImageAfterDelete, treeImageModeRetry, treeImageModeChunk uint8 = 1, 2, 3
 
 // admitImageDescriptorRawV1 validates raw without heap allocation and checks Tag 1 first-install law.
-func admitImageDescriptorRawV1(tag uint8, raw []byte) (bool, bool) {
-	_, firstOK, ok := inspectImageAuthorityV1(tag, raw)
-	return firstOK, ok
+func admitImageDescriptorRawV1(tag uint8, raw []byte) ([32]byte, bool) {
+	_, destination, ok := inspectImageAuthorityV1(tag, raw)
+	return destination, ok
 }
 
-func inspectImageAuthorityV1(tag uint8, raw []byte) (treeImageOriginV1, bool, bool) {
+func inspectImageAuthorityV1(tag uint8, raw []byte) (treeImageOriginV1, [32]byte, bool) {
 	var control authorityDecodeControl
 	var inspection authorityInspection
 	control.ordinary.Cursor, control.ordinary.CapturedSelectedSide, control.ordinary.CarriedCleanup, control.ordinary.RecordedFailure, control.failure.FailedBlockHash = &control.cursor, &control.selected, &control.cleanup, &control.failure, &control.hash
 	next, err := decodeTreeAuthorityV1(raw, &control, &inspection)
 	if err != nil || tag != 1 || !treeImageAdmitEnvelopeV1(next) {
-		return treeImageOriginV1{}, false, err == nil
+		return treeImageOriginV1{}, [32]byte{}, err == nil
 	}
 	target := next.Authority.Replay.Target
-	return treeImageOriginV1{target.ChainID, target.GenesisHash}, true, true
+	// Borrow the carrier via the same envelope reader as the validation above.
+	r := authorityReader{b: raw, ok: true, tree: true}
+	_, _, carrier := decodeTreeEnvelope(&r)
+	profile := next.Authority.Replay.TargetProfile
+	destination := imageorigin.InitialDestination(carrier, next.Progress.Payload, byte(profile), profile == StorageProfileArchiveV1)
+	return treeImageOriginV1{target.ChainID, target.GenesisHash}, destination, true
 }
 
 // treeImageAdmitPresentRawPairV1 validates borrowed OLD/NEW Authority bytes without heap allocation and derives target mode/roles.

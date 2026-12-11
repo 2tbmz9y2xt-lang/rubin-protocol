@@ -27,7 +27,7 @@ type TreeImagePublicationV1 struct {
 	// Tag selects the IMAGE mode: 1 (first-install or retry), 2 (chunk), 3 (HISTORY), or 4 (COMPLETE).
 	Tag uint8
 	// Authority must remain stable during engine reads and pass DecodeTreeAuthorityV1.
-	// All present-authority modes (Tags 1, 2, 3, and 4) require the owned copy to match the initial SHA3-256 fingerprint and envelope rules.
+	// All modes bind the funded copy to the first SHA3-256 observation. On first install the retained intent and initial checkpoint must identify this Store.
 	Authority []byte
 	// RecordLimit is admitted when positive and bounds the number of yielded records per pass.
 	RecordLimit uint64
@@ -93,7 +93,7 @@ func (e *treePublicEntryV1) publicationV1(lane bool, saved error, planner func(*
 
 func (e *treePublicEntryV1) publicationDispatchV1(lane bool, saved error, publication *TreeImagePublicationV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
 	s := e.store
-	firstInstallOK, inspectedHash, ok := publicationDescriptorV1(lane, publication)
+	destination, inspectedHash, ok := publicationDescriptorV1(lane, publication)
 	if !ok {
 		publication.Authority = nil
 		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, updateInvalidBatch(), false)
@@ -113,7 +113,7 @@ func (e *treePublicEntryV1) publicationDispatchV1(lane bool, saved error, public
 		}
 		return e.dispatchPresentImageV1(oldRaw, inspectedHash, publication)
 	}
-	return e.dispatchAbsentImageV1(firstInstallOK, inspectedHash, publication)
+	return e.dispatchAbsentImageV1(destination == s.databaseID, inspectedHash, publication)
 }
 
 func (e *treePublicEntryV1) dispatchAbsentImageV1(firstInstallOK bool, inspectedHash [32]byte, publication *TreeImagePublicationV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
@@ -136,19 +136,19 @@ func (e *treePublicEntryV1) dispatchAbsentImageV1(firstInstallOK bool, inspected
 
 // publicationDescriptorV1 checks Tag 1..4, non-nil Replay, positive RecordLimit, lane ceiling,
 // and borrowed Authority validation without heap allocation or Store/account reads.
-func publicationDescriptorV1(lane bool, publication *TreeImagePublicationV1) (bool, [32]byte, bool) {
+func publicationDescriptorV1(lane bool, publication *TreeImagePublicationV1) ([32]byte, [32]byte, bool) {
 	if publication.Tag < 1 || publication.Tag > 4 || publication.Replay == nil || publication.RecordLimit == 0 || !lane {
-		return false, [32]byte{}, false
+		return [32]byte{}, [32]byte{}, false
 	}
 	if !validRawValueLength(uint64(len(publication.Authority)), 67, MaxMetadataBytes) {
-		return false, [32]byte{}, false
+		return [32]byte{}, [32]byte{}, false
 	}
 	inspectedHash := sha3.Sum256(publication.Authority)
-	firstInstallOK, ok := admitImageDescriptorRawV1(publication.Tag, publication.Authority)
+	destination, ok := admitImageDescriptorRawV1(publication.Tag, publication.Authority)
 	if !ok {
-		return false, [32]byte{}, false
+		return [32]byte{}, [32]byte{}, false
 	}
-	return firstInstallOK, inspectedHash, true
+	return destination, inspectedHash, true
 }
 
 // imageFixedBytesV1 returns authorityBytes + 4096 + 1184 fixed hold bytes, or capacity failure on uint64 wrap.
@@ -174,8 +174,8 @@ func (e *treePublicEntryV1) runFirstInstallV1(publication *TreeImagePublicationV
 	}
 	authorityBytes := bytes.Clone(publication.Authority)
 	publication.Authority = nil
-	origin, firstOK, ok := inspectImageAuthorityV1(1, authorityBytes)
-	if sha3.Sum256(authorityBytes) != inspectedHash || !ok || !firstOK {
+	origin, destination, ok := inspectImageAuthorityV1(1, authorityBytes)
+	if sha3.Sum256(authorityBytes) != inspectedHash || !ok || destination != s.databaseID {
 		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, updateInvalidBatch(), false)
 	}
 	w, unwind, err := e.runFirstInstallPreflightV1(publication, authorityBytes, origin)
