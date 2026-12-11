@@ -46,6 +46,7 @@ EXPECTED = {
     "--mempool-max-txs": _anchor(MAIN_TEST, "TestRunInvalidConfigMempoolLimits"),
     "--mempool-max-bytes": _anchor(MAIN_TEST, "TestRunInvalidConfigMempoolLimits"),
     "--da-mempool-size": _anchor(MAIN_TEST, "TestRunDAMempoolSizeFlag"),
+    "--storage-reservation-limit": _anchor(MAIN_TEST, TYPED),
     "--mine-address": _anchor(MAIN_TEST, "TestRunRejectsInvalidMineAddressBeforeStorage"),
     "--mine-blocks": _anchor(MAIN_TEST, TYPED),
     "--featurebits-deployments": _anchor(MAIN_TEST, "TestRunRejectsInvalidFeatureBitsDeploymentsBeforeStorage"),
@@ -317,21 +318,22 @@ class LiveInventoryTests(unittest.TestCase):
                 "peers=String peer=Var network=StringVar datadir=StringVar bind=StringVar "
                 "rpc-bind=StringVar log-level=StringVar genesis-file=String max-peers=IntVar "
                 "mempool-max-txs=IntVar mempool-max-bytes=IntVar da-mempool-size=Uint64Var "
-                "mine-address=StringVar mine-blocks=Int mine-exit=Bool "
+                "storage-reservation-limit=Uint64Var mine-address=StringVar mine-blocks=Int mine-exit=Bool "
                 "featurebits-deployments=String pv-mode=String pv-shadow-max=Uint64 "
                 "legacy-exposure-scan=Bool legacy-suite-id=Var "
                 "legacy-exposure-include-outpoints=Bool dry-run=Bool create-store=Bool"
             ).split()
         )
         self.assertEqual(inventory, want)
-        self.assertEqual(len(EXPECTED), 23)
-        self.assertEqual(sum("anchor" in r for r in EXPECTED.values()), 18)
+        self.assertEqual(len(EXPECTED), 24)
+        self.assertEqual(sum("anchor" in r for r in EXPECTED.values()), 19)
 
     def test_a2_a3_live_check_passes(self) -> None:
         self.assertEqual(check(ROOT, read_main(), EXPECTED), [])
         rows = [r["anchor"] for r in EXPECTED.values() if "anchor" in r]
         typed = [r for r in rows if r["symbol"] == TYPED]
-        self.assertEqual(len(typed), 2)
+        self.assertEqual(len(typed), 3)
+        self.assertEqual(EXPECTED["--storage-reservation-limit"], _anchor(MAIN_TEST, TYPED))
         self.assertEqual(len(rows) - len(typed), 16)
         self.assertEqual(len({r["symbol"] for r in rows if r["symbol"] != TYPED}), 14)
         self.assertEqual(sum("reason" in r for r in EXPECTED.values()), 5)
