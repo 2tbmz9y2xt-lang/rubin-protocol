@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"testing"
 )
 
@@ -34,8 +35,9 @@ func trwDigest(seed byte) [32]byte {
 
 func trwCat(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
 
-func trwInvRecord(seed byte, rawLen uint64) []byte {
-	txid, wtxid := trwDigest(seed), trwDigest(seed^0x80)
+func trwInvRecord(index int, rawLen uint64) []byte {
+	txid, wtxid := trwDigest(byte(index)), trwDigest(byte(index)^0x80)
+	txid[1], wtxid[1] = txid[1]^byte(index>>8), wtxid[1]^byte(index>>8)
 	return trwCat(txid[:], wtxid[:], trwLE(4, rawLen))
 }
 
@@ -47,9 +49,18 @@ func trwInv(n int, last uint64) []byte {
 		if i == n-1 && last != 0 {
 			rawLen = last
 		}
-		out = append(out, trwInvRecord(byte(i), rawLen)...)
+		out = append(out, trwInvRecord(i, rawLen)...)
 	}
 	return out
+}
+
+func trwRequireInvRecords(t *testing.T, payload []byte, records []invTxRecord) {
+	t.Helper()
+	requireEqual(t, len(records), len(payload)/68, "record count")
+	for i, record := range records {
+		wire := payload[68*i : 68*(i+1)]
+		requireEqual(t, record, invTxRecord{txid: [32]byte(wire[:32]), wtxid: [32]byte(wire[32:64]), rawLen: binary.LittleEndian.Uint32(wire[64:68])}, fmt.Sprintf("record %d", i))
+	}
 }
 
 func trwGetTx1(id uint64, maxRaw uint64) []byte {
@@ -137,12 +148,7 @@ func TestTxRequestWireGrammar(t *testing.T) {
 			requireEqual(t, len(payload), 68*n, "payload length")
 			records, err := decodeInvTxPayload(payload)
 			must(t, err, "decode")
-			requireEqual(t, len(records), n, "record count")
-			for i, r := range records {
-				requireEqual(t, r.txid, trwDigest(byte(i)), "txid")
-				requireEqual(t, r.wtxid, trwDigest(byte(i)^0x80), "wtxid")
-				requireEqual(t, r.rawLen, uint32(1+i%2*(trwR-1)), "raw_len")
-			}
+			trwRequireInvRecords(t, payload, records)
 		}
 		requireEqual(t, len(trwInv(4096, 0)), trwInvCapBytes, "4096 records fill the cap")
 	})

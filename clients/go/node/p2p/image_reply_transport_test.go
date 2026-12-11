@@ -1458,8 +1458,8 @@ func TestImageReplyTransportWireResults(t *testing.T) {
 						wantErr = coErr
 					}
 					var partial partialFrameTimeoutError
-					timeoutRead := func(err error, read int) bool {
-						return !errors.Is(coErr, os.ErrDeadlineExceeded) || errors.As(err, &partial) && partial.read == read
+					timeoutRead := func(err error, read, want int) bool {
+						return !errors.Is(coErr, os.ErrDeadlineExceeded) || errors.As(err, &partial) && partial.part == "payload" && partial.read == read && partial.want == want
 					}
 					p, conn := makePeer([]transportReadStep{
 						{data: hdrLarge},
@@ -1468,7 +1468,7 @@ func TestImageReplyTransportWireResults(t *testing.T) {
 						{data: large[streamReadChunkBytes:]},
 					})
 					frame, _, err := p.readPostHandshakeFrame(context.Background(), nil)
-					require(t, errors.Is(err, wantErr) && timeoutRead(err, wireHeaderSize+streamReadChunkBytes) && frame.Command == "" && frame.Payload == nil, "split first window co-return: frame=%q err=%v", frame.Command, err)
+					require(t, errors.Is(err, wantErr) && timeoutRead(err, 32792, 32793) && frame.Command == "" && frame.Payload == nil && frame.drainedImageID == 0, "split first window co-return: frame=%+v err=%v", frame, err)
 					requireEqual(t, conn.totalRead, wireHeaderSize+streamReadChunkBytes, "bytes consumed at the split first window")
 
 					interior := bytes.Repeat([]byte{0x4f}, 2*streamReadChunkBytes+1)
@@ -1479,9 +1479,18 @@ func TestImageReplyTransportWireResults(t *testing.T) {
 						{data: interior[streamReadChunkBytes : 2*streamReadChunkBytes], err: coErr},
 						{data: interior[2*streamReadChunkBytes:]},
 					})
+					connTail.payloadStart, connTail.recordBufs = 24, true
+					if !admit {
+						limits := imageReplyLimits()
+						limits.Global.CopyHoldingBytes = 32768
+						transportRegisterQuery(t, pTail, limits, replyEmptyAnchor, 1, imageChunkPayloadCap)
+					}
 					frameTail, _, errTail := pTail.readPostHandshakeFrame(context.Background(), nil)
-					require(t, errors.Is(errTail, wantErr) && timeoutRead(errTail, wireHeaderSize+2*streamReadChunkBytes) && frameTail.Command == "" && frameTail.Payload == nil, "interior window co-return: frame=%q err=%v", frameTail.Command, errTail)
+					require(t, errors.Is(errTail, wantErr) && timeoutRead(errTail, 65560, 65561) && frameTail.Command == "" && frameTail.Payload == nil && frameTail.drainedImageID == 0, "interior window co-return: frame=%+v err=%v", frameTail, errTail)
 					requireEqual(t, connTail.totalRead, wireHeaderSize+2*streamReadChunkBytes, "bytes consumed at the interior window")
+					if !admit {
+						require(t, len(connTail.records) == 2 && connTail.records[0].ptr == connTail.records[1].ptr && connTail.records[1].capLen == 32768, "refused tail scratch: %+v", connTail.records)
+					}
 
 					small := large[:streamReadChunkBytes]
 					hdrSmall := transportBuildHeader("devnet", replyChunk, uint32(len(small)), small, false)
@@ -1491,6 +1500,18 @@ func TestImageReplyTransportWireResults(t *testing.T) {
 					requireEqual(t, connSmall.totalRead, wireHeaderSize+len(small), "32768 bytes consumed")
 					require(t, bytes.Equal(frameSmall.Payload, small), "32768 payload mismatch")
 				}
+
+				p, conn := makePeer([]transportReadStep{{data: hdrLarge}, {data: large[:32768]}, {data: large[32768:]}})
+				p.conn = &trwSlowConn{transportProbeConn: conn, failAt: 32792, failErr: sentinel}
+				reader := &compactFallbackReader{peer: p, ctx: context.Background(), timing: &postHandshakeFrameTiming{peer: p}}
+				header, err := readFrameHeader(reader, networkMagic("devnet"), p.service.cfg.PeerRuntimeConfig.MaxMessageSize)
+				must(t, err, "IMAGE header")
+				must(t, reader.timing.validatePayload(header.Size), "validate IMAGE payload")
+				payload, id, err := readImageReplyPayload(reader, header.Size, header.Checksum, func(prefix []byte, size uint32) (bool, uint64) {
+					t.Error("selected IMAGE tail before returning the deadline arm error")
+					return p.decideLargeImageReply(prefix, size)
+				})
+				require(t, err == sentinel && payload == nil && id == 0 && conn.totalRead == 32792, "first window rearm: err=%v body=%d id=%d bytes=%d", err, len(payload), id, conn.totalRead)
 			})
 		}
 	})

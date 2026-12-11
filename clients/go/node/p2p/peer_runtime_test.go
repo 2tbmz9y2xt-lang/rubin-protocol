@@ -1174,7 +1174,7 @@ func TestRunFallsBackAndClearsExpiredCompactOutstandingOnIdleTimeout(t *testing.
 	p.service.cfg.Now = func() time.Time { cancel(); return ck.now.Add(compactOutstandingRequestTTL + time.Second) }
 	p.conn = &scriptedConn{}
 	p.writeMu.Lock()
-	_, committed, err := p.sendExpiredCompactOutstandingFallback(ctx, time.Now().Add(time.Minute))
+	_, committed, err := p.sendExpiredCompactOutstandingFallback(ctx, time.Now().Add(time.Minute), nil)
 	p.writeMu.Unlock()
 	if committed || err != nil || p.conn.(*scriptedConn).Len() != 0 || p.compact.outstanding == nil {
 		t.Fatalf("cancel-after-snapshot committed=%v err=%v bytes=%d", committed, err, p.conn.(*scriptedConn).Len())
@@ -1184,7 +1184,7 @@ func TestRunFallsBackAndClearsExpiredCompactOutstandingOnIdleTimeout(t *testing.
 	ctx, cancel = context.WithCancel(context.Background())
 	conn = &expiryWakeConn{scriptedConn: scriptedConn{writeHook: func(int) { cancel() }}}
 	p.conn = conn
-	_, committed, err = p.sendExpiredCompactOutstandingFallback(ctx, time.Now().Add(time.Minute))
+	_, committed, err = p.sendExpiredCompactOutstandingFallback(ctx, time.Now().Add(time.Minute), nil)
 	if committed || err != nil || p.compact.outstanding == nil {
 		t.Fatalf("cancel-during-write committed=%v err=%v outstanding=%+v", committed, err, p.compact.outstanding)
 	}
@@ -1572,6 +1572,10 @@ func TestRunStartedFrameAfterTheOwnerDeclinesItsWake(t *testing.T) {
 		{"request replaced", []func(*peer, *clock, context.CancelFunc){func(p *peer, _ *clock, _ context.CancelFunc) {
 			p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x22}))
 		}}, false, false, false},
+		{"request replaced and already due", []func(*peer, *clock, context.CancelFunc){func(p *peer, ck *clock, _ context.CancelFunc) {
+			p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x22}))
+			ck.advance(compactOutstandingRequestTTL + time.Nanosecond)
+		}}, false, false, false},
 		{"request cleared", []func(*peer, *clock, context.CancelFunc){func(p *peer, _ *clock, _ context.CancelFunc) { p.clearCompactOutstandingRequest() }}, false, false, false},
 		{"run canceled at W", []func(*peer, *clock, context.CancelFunc){func(_ *peer, ck *clock, cancel context.CancelFunc) {
 			ck.advance(time.Second)
@@ -1601,7 +1605,7 @@ func TestRunStartedFrameAfterTheOwnerDeclinesItsWake(t *testing.T) {
 				written := bytes.Join(conn.writes, nil)
 				if !tc.keep {
 					var partial partialFrameTimeoutError
-					require(t, errors.As(err, &partial) && partial.part == "header" && partial.read == 1, "run err=%v, want a header timeout after one byte", err)
+					require(t, errors.As(err, &partial) && partial.part == "header" && partial.read == 1 && partial.want == 24 && errors.Is(err, os.ErrDeadlineExceeded), "run err=%v, want a header timeout after one byte", err)
 					require(t, len(written) == 0 && conn.stepIdx == 2, "writes=%d step=%d, want no fallback and no further read", len(written), conn.stepIdx)
 					return
 				}
@@ -1667,22 +1671,35 @@ func TestRunKeepsStartedHeaderAliveAcrossCompactExpiry(t *testing.T) {
 
 func TestBlockTxnHashPrefixStopsAtAWindowError(t *testing.T) {
 	sentinel := errors.New("hash prefix failure")
-	for _, size := range []int{40, 100} {
-		for _, coErr := range []error{sentinel, io.EOF} {
-			pr := newTrwProbe(t, true, true)
-			pr.p.service.cfg.Now = time.Now
-			pr.p.service.cfg.EnableCompactReceive = true
-			pr.p.setRemoteCompactMode(compactModeSnapshot{Mode: 1, Version: compactRelayVersion})
-			pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x85}))
-			payload := append(append([]byte{0x85}, make([]byte, 31)...), bytes.Repeat([]byte{7}, size-32)...)
-			pr.conn.steps = []transportReadStep{{data: transportBuildHeader("devnet", "blocktxn", uint32(size), payload, false)}, {data: payload[:32], err: coErr}, {data: payload[32:]}}
-			_, _, err := pr.p.readPostHandshakeFrame(context.Background(), nil)
-			want := error(io.ErrUnexpectedEOF)
-			if errors.Is(coErr, sentinel) {
-				want = sentinel
-			}
-			require(t, errors.Is(err, want) && pr.conn.stepIdx == 2, "size %d co-error %v: err=%v step=%d", size, coErr, err, pr.conn.stepIdx)
+	for _, tc := range []struct {
+		size        int
+		fault, want error
+		corrupt     bool
+	}{
+		{40, sentinel, sentinel, false}, {100, sentinel, sentinel, false},
+		{40, io.EOF, io.ErrUnexpectedEOF, false}, {100, io.EOF, io.ErrUnexpectedEOF, false},
+		{40, os.ErrDeadlineExceeded, os.ErrDeadlineExceeded, false}, {100, os.ErrDeadlineExceeded, os.ErrDeadlineExceeded, false},
+		{32, io.EOF, nil, false}, {32, io.EOF, nil, true},
+	} {
+		p, _ := setupCompactFallbackPeer(t)
+		payload := append(append([]byte{0x11}, make([]byte, 31)...), bytes.Repeat([]byte{7}, tc.size-32)...)
+		conn := &transportProbeConn{steps: []transportReadStep{{data: transportBuildHeader("devnet", "blocktxn", uint32(tc.size), payload, tc.corrupt)}, {data: payload[:32], err: tc.fault}, {data: payload[32:]}}}
+		p.conn = conn
+		frame, token, err := p.readPostHandshakeFrame(context.Background(), nil)
+		require(t, conn.stepIdx == 2 && token == nil, "size %d co-error %v: step=%d token=%v", tc.size, tc.fault, conn.stepIdx, token)
+		if tc.size == 32 && !tc.corrupt {
+			require(t, err == nil && frame.Command == "blocktxn" && bytes.Equal(frame.Payload, payload), "final frame=%+v err=%v", frame, err)
+			continue
 		}
+		ok := errors.Is(err, tc.want)
+		if tc.corrupt {
+			ok = err != nil && err.Error() == "invalid envelope checksum"
+		}
+		var timeout partialFrameTimeoutError
+		if errors.Is(tc.fault, os.ErrDeadlineExceeded) {
+			ok = ok && errors.As(err, &timeout) && timeout.part == "payload" && timeout.read == 56 && timeout.want == 24+tc.size
+		}
+		require(t, ok && frame.Command == "" && frame.Payload == nil, "size %d co-error %v: frame=%+v err=%v", tc.size, tc.fault, frame, err)
 	}
 }
 
@@ -1959,8 +1976,11 @@ func TestRefusedFallbackChargeReleasedAtPeerExit(t *testing.T) {
 	require(t, p != nil, "peer %q is not registered", addr)
 	require(t, p.send(messagePing, nil) != nil && p.writeTerminal.Load(), "an unread ping did not fail the stream")
 	ahead.Store(int64(compactOutstandingRequestTTL + time.Second))
-	_, committed, err := p.sendExpiredCompactOutstandingFallback(context.Background(), time.Now().Add(time.Hour))
-	require(t, !committed && errors.Is(err, errFallbackAfterFailedWrite), "fallback on the failed stream: committed=%v err=%v", committed, err)
+	_, committed, err := p.sendExpiredCompactOutstandingFallback(context.Background(), time.Now().Add(time.Hour), nil)
+	fullBeforeExit, stillRefused := s.inboundBudget.TryReserveOrSubscribe(s.inboundBudget.limit - before)
+	var stillWaiting inboundBlockBudgetError
+	require(t, fullBeforeExit == nil && errors.As(stillRefused, &stillWaiting) && stillWaiting.Resource() == inboundBudgetCapacityResource && stillWaiting.Notification() == waiter.Notification(), "full budget before exit: %v", stillRefused)
+	require(t, !committed && errors.Is(err, errFallbackAfterFailedWrite) && errors.Is(err, net.ErrClosed), "fallback on the failed stream: committed=%v err=%v", committed, err)
 	requireEqual(t, usedBytes(s.inboundBudget), before+charge, "used bytes after the refusal")
 	select {
 	case <-waiter.Notification():
@@ -1974,6 +1994,7 @@ func TestRefusedFallbackChargeReleasedAtPeerExit(t *testing.T) {
 	case <-time.After(lifecycleWatchdog):
 		t.Fatalf("handleConn did not return within %s", lifecycleWatchdog)
 	}
+	requireEqual(t, p.snapshotState().LastError, errFallbackAfterFailedWrite.Error(), "refused worker diagnostic")
 	select {
 	case <-waiter.Notification():
 	default:
@@ -2043,21 +2064,21 @@ func TestRunReturnsCompactFallbackWakeErrors(t *testing.T) {
 	p.conn = fallbackConn
 	err := p.run(context.Background())
 	var partial partialFrameTimeoutError
-	if !errors.As(err, &partial) || partial.part != "fallback write" || !errors.Is(err, timeoutErr{}) || p.compact.outstanding == nil || fallbackConn.Len() != wireHeaderSize+1 {
+	if !errors.As(err, &partial) || partial.part != "fallback write" || partial.read != 1 || partial.want != 24 || !errors.Is(err, timeoutErr{}) || p.compact.outstanding == nil || fallbackConn.Len() != wireHeaderSize+1 {
 		t.Fatalf("fallback err=%v outstanding=%+v bytes=%x", err, p.compact.outstanding, fallbackConn.Bytes())
 	}
 	p.writeMu.Lock()
 	beforeWrites := p.conn.(*expiryWakeConn).writeCount
-	_, _, err = p.sendExpiredCompactOutstandingFallback(context.Background(), time.Now().Add(-time.Nanosecond))
+	_, _, err = p.sendExpiredCompactOutstandingFallback(context.Background(), time.Now().Add(-time.Nanosecond), nil)
 	p.writeMu.Unlock()
 	if !errors.Is(err, os.ErrDeadlineExceeded) || p.compact.outstanding == nil || p.conn.(*expiryWakeConn).writeCount != beforeWrites {
 		t.Fatalf("expired fallback err=%v outstanding=%+v", err, p.compact.outstanding)
 	}
-	_, _, err = p.sendExpiredCompactOutstandingFallback(context.Background(), time.Now().Add(-time.Nanosecond))
+	_, _, err = p.sendExpiredCompactOutstandingFallback(context.Background(), time.Now().Add(-time.Nanosecond), nil)
 	if !errors.Is(err, os.ErrDeadlineExceeded) || p.compact.outstanding == nil || p.conn.(*expiryWakeConn).writeCount != beforeWrites {
 		t.Fatalf("free-lock expired fallback err=%v outstanding=%+v", err, p.compact.outstanding)
 	}
-	_, committed, err := p.sendExpiredCompactOutstandingFallback(context.Background(), time.Now().Add(time.Hour))
+	_, committed, err := p.sendExpiredCompactOutstandingFallback(context.Background(), time.Now().Add(time.Hour), nil)
 	if committed || !errors.Is(err, errFallbackAfterFailedWrite) || p.compact.outstanding == nil || fallbackConn.writeCount != beforeWrites {
 		t.Fatalf("fallback on the failed stream committed=%v err=%v outstanding=%+v", committed, err, p.compact.outstanding)
 	}
@@ -2840,10 +2861,10 @@ func TestTxRequestWireDispatch(t *testing.T) {
 		expected := trwDigest(0x55)
 		must(t, pr.run(trwFrame("gettx", trwGetTx1(5, 1)), trwFrame("gettx", trwGetTx1(3, 1)), trwFrame("gettx", trwGetTx1(5, 1)),
 			trwFrame("gettx", trwGetTx1(7, 0)), trwFrame("gettx", trwGetTx1(9, trwR)), trwFrame("gettx", trwGetTx2(3, 1, 61, 0, nil)),
-			trwFrame("gettx", trwGetTx2(10, 7, 60, 1, expected[:])), trwFrame("gettx", trwGetTx1(11, 0)), trwFrame("gettx", trwGetTx1(10, 1))), "run")
-		pr.requireOutcomes(t, "ids", trwAccepted, trwStale, trwStale, trwMalformed, trwAccepted, trwMalformed, trwAccepted, trwMalformed, trwStale)
-		requireEqual(t, fmt.Sprint(pr.seen), "[5 9 10]", "scalar inside the callbacks")
-		requireEqual(t, fmt.Sprint(len(pr.requests)), "3", "request callbacks")
+			trwFrame("gettx", trwGetTx2(10, 7, 60, 1, expected[:])), trwFrame("gettx", trwGetTx1(11, 0)), trwFrame("gettx", trwGetTx1(10, 1)), trwFrame("gettx", trwGetTx1(11, 1))), "run")
+		requireEqual(t, fmt.Sprint(pr.seen), "[5 9 10 11]", "scalar inside the callbacks")
+		pr.requireOutcomes(t, "ids", trwAccepted, trwStale, trwStale, trwMalformed, trwAccepted, trwMalformed, trwAccepted, trwMalformed, trwStale, trwAccepted)
+		requireEqual(t, len(pr.requests), 4, "request callbacks")
 		requireEqual(t, pr.requests[0].txid, trwDigest(0x11), "selector 1 txid")
 		requireEqual(t, pr.requests[2], getTxRequest{requestID: 10, selector: 2, maxRaw: 7, daID: trwDigest(0x33), chunkIndex: 60, hasExpected: true, expectedWtxid: expected}, "selector 2 request")
 		pr.requireNeutral(t, "ids before the follow-up run")
@@ -2854,13 +2875,19 @@ func TestTxRequestWireDispatch(t *testing.T) {
 		requireEqual(t, pool.ops.Load(), int32(0), "pool lookups for gettx")
 		pr.requireNeutral(t, "ids")
 
-		other := newTrwProbe(t, true, true)
-		other.p.service, other.p.state.Addr = pr.p.service, pr.p.state.Addr
-		other.p.txRelay.onGetTx = nil
-		must(t, other.run(trwFrame("gettx", trwGetTx1(1, 1))), "independent session")
-		other.requireOutcomes(t, "independent session", trwAccepted)
-		requireEqual(t, other.p.txRelay.lastGetTxID, uint64(1), "independent scalar advances without a callback")
-		requireEqual(t, pr.p.txRelay.lastGetTxID, ^uint64(0), "first session unchanged")
+		for _, session := range []string{"opposite direction", "reconnect"} {
+			other := newTrwProbe(t, true, true)
+			other.p.state.Addr = "opposite-endpoint"
+			if session == "reconnect" {
+				other.p.service, other.p.state.Addr = pr.p.service, pr.p.state.Addr
+				other.p.txRelay.onGetTx = nil
+			}
+			requireEqual(t, other.p.txRelay.lastGetTxID, uint64(0), session+" initial scalar")
+			must(t, other.run(trwFrame("gettx", trwGetTx1(1, 1))), session)
+			other.requireOutcomes(t, session, trwAccepted)
+			requireEqual(t, other.p.txRelay.lastGetTxID, uint64(1), session+" scalar after request")
+			requireEqual(t, pr.p.txRelay.lastGetTxID, ^uint64(0), "first session unchanged")
+		}
 	})
 
 	t.Run("registered peer with nil hooks drops malformed frames and serves fresh ids", func(t *testing.T) {
@@ -3447,19 +3474,28 @@ func TestTxRequestWireTransport(t *testing.T) {
 	t.Run("ordinary reader windows", func(t *testing.T) {
 		payload := trwInv(1024, 0)
 		header := transportBuildHeader("devnet", "invtx", uint32(len(payload)), payload, false)
+		for _, coErr := range []error{nil, io.EOF} {
+			pr := newTrwProbe(t, true, true)
+			must(t, pr.run([]transportReadStep{{data: header}, {data: payload[:30000]}, {data: payload[30000:40000]}, {data: payload[40000:], err: coErr}}), "split reads")
+			pr.requireOutcomes(t, "invtx split reads", trwAccepted)
+			trwRequireInvRecords(t, payload, pr.records)
+		}
 		pr := newTrwProbe(t, true, true)
-		must(t, pr.run([]transportReadStep{{data: header}, {data: payload[:30000]}, {data: payload[30000:40000]}, {data: payload[40000:], err: io.EOF}}), "split reads")
-		require(t, len(pr.records) == 1024 && slices.Equal(pr.outcomes, []txRelayDisposition{trwAccepted}), "records=%d outcomes=%v", len(pr.records), pr.outcomes)
+		gettx := trwFrame("gettx", trwGetTx1(1, 1))
+		gettx[1].err = io.EOF
+		must(t, pr.run(gettx), "enabled gettx with final EOF")
+		pr.requireOutcomes(t, "enabled gettx with final EOF", trwAccepted)
+		requireEqual(t, fmt.Sprint(pr.seen), "[1]", "fresh request with final EOF")
 		for _, cut := range []int{32768, 65536} {
 			for _, fault := range []error{io.EOF, os.ErrDeadlineExceeded, syscall.ECONNRESET} {
 				pr := newTrwProbe(t, true, true)
-				err := pr.run([]transportReadStep{{data: header}, {data: payload[:cut], err: fault}}, []transportReadStep{{data: payload[cut:]}}, next)
+				err := pr.run([]transportReadStep{{data: header}, {data: payload[:30000]}, {data: payload[30000:cut], err: fault}}, []transportReadStep{{data: payload[cut:]}}, next)
 				var partial partialFrameTimeoutError
 				ok := map[error]bool{
 					io.EOF: errors.Is(err, io.ErrUnexpectedEOF), syscall.ECONNRESET: errors.Is(err, syscall.ECONNRESET),
-					os.ErrDeadlineExceeded: errors.As(err, &partial) && partial.read == 24+cut && partial.want == 24+len(payload),
+					os.ErrDeadlineExceeded: errors.Is(err, fault) && errors.As(err, &partial) && partial.part == "payload" && partial.read == 24+cut && partial.want == 69656,
 				}[fault]
-				requireFailed(t, pr, err, fmt.Sprint(fault, " at ", cut), ok, 2)
+				requireFailed(t, pr, err, fmt.Sprint(fault, " at ", cut), ok, 3)
 			}
 		}
 		inv := bytes.Repeat(append([]byte{0x01}, bytes.Repeat([]byte{0xc3}, 32)...), 1000)
@@ -3467,6 +3503,10 @@ func TestTxRequestWireTransport(t *testing.T) {
 		legacy.p.txRelay = txRelaySession{}
 		err := legacy.run([]transportReadStep{{data: transportBuildHeader("devnet", "inv", uint32(len(inv)), inv, false)}, {data: inv[:32768], err: io.EOF}}, []transportReadStep{{data: inv[32768:]}})
 		require(t, errors.Is(err, io.ErrUnexpectedEOF) && legacy.conn.stepIdx == 2 && legacy.conn.stepOff == 0, "legacy inv: err=%v step=%d", err, legacy.conn.stepIdx)
+		legacy.conn.reset()
+		legacy.conn.steps = slices.Concat([]transportReadStep{{data: transportBuildHeader("devnet", "inv", 32768, inv[:32768], false)}, {data: inv[:32768], err: io.EOF}}, next)
+		frame, _, err := legacy.p.readPostHandshakeFrame(context.Background(), nil)
+		require(t, err == nil && frame.Command == "inv" && bytes.Equal(frame.Payload, inv[:32768]) && legacy.conn.stepIdx == 2, "final full window: %q, err=%v, step=%d", frame.Command, err, legacy.conn.stepIdx)
 		bad := newTrwProbe(t, true, true)
 		err = bad.run([]transportReadStep{{data: transportBuildHeader("devnet", "invtx", uint32(len(payload)), payload, true)}, {data: payload, err: io.EOF}})
 		require(t, err != nil && err.Error() == "invalid envelope checksum", "complete corrupt payload: %v", err)
@@ -3541,9 +3581,8 @@ func TestTxRequestWireTransport(t *testing.T) {
 					}
 					record(command, d)
 				}
-				pr.p.service.cfg.Now = time.Now
 				pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x7b}))
-				time.Sleep(14950 * time.Millisecond)
+				time.Sleep(14900 * time.Millisecond)
 				pr.p.conn = &trwSlowConn{transportProbeConn: pr.conn, delay: 60 * time.Millisecond}
 				frames := [][]transportReadStep{{
 					{data: transportBuildHeader("devnet", tc.command, uint32(len(tc.payload)), tc.payload, false)},
@@ -3592,7 +3631,6 @@ func TestTxRequestWireTransport(t *testing.T) {
 		} {
 			synctest.Test(t, func(t *testing.T) {
 				pr := newTrwProbe(t, true, true)
-				pr.p.service.cfg.Now = time.Now
 				tc.setup(pr)
 				pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x7c}))
 				time.Sleep(tc.wait)
@@ -3613,15 +3651,17 @@ func TestTxRequestWireTransport(t *testing.T) {
 
 	t.Run("terminal transport errors around a compact wake", func(t *testing.T) {
 		payload := trwGetTx1(1, 1)
-		header := transportBuildHeader("devnet", "gettx", uint32(len(payload)), payload, false)
 		var partial partialFrameTimeoutError
-		timeout := func(part string) func(error) bool {
+		timeout := func(part string, read int) func(error) bool {
 			return func(err error) bool {
-				return errors.As(err, &partial) && partial.part == part && (part == "fallback write" || partial.read == 24+len(payload) && partial.want == 24+len(payload))
+				return errors.Is(err, os.ErrDeadlineExceeded) && errors.As(err, &partial) && partial.part == part && partial.read == read && partial.want == 101
 			}
 		}
 		final := []transportReadStep{{data: payload, err: os.ErrDeadlineExceeded}}
+		progress := transportReadStep{data: payload[:10], err: os.ErrDeadlineExceeded}
 		zeroWake := []transportReadStep{{data: payload[:10]}, {err: os.ErrDeadlineExceeded}, {data: payload[10:]}}
+		checksum := func(err error) bool { return err != nil && err.Error() == "invalid envelope checksum" }
+		failArm := func(_ *trwProbe, slow *trwSlowConn, _ *int) { slow.failAt = 101 }
 		failWrite := func(pr *trwProbe, _ *trwSlowConn, attempts *int) {
 			pr.conn.writeHook = func([]byte) (int, error) { *attempts++; return 5, os.ErrDeadlineExceeded }
 		}
@@ -3637,37 +3677,43 @@ func TestTxRequestWireTransport(t *testing.T) {
 			read       int
 			attempts   int
 			dispatched int
+			corrupt    bool
 		}{
-			{"loop write failure after a recovered wake with the final bytes", failWrite, final, func(err error) bool { return errors.Is(err, os.ErrDeadlineExceeded) }, 2, 1, 1},
-			{"partial fallback write at a zero-byte wake", failWrite, zeroWake, timeout("fallback write"), 3, 1, 0},
+			{"loop write failure after a recovered wake with the final bytes", failWrite, final, func(err error) bool { return errors.Is(err, os.ErrDeadlineExceeded) }, 2, 1, 1, false},
+			{"partial fallback write at a zero-byte wake", failWrite, zeroWake, timeout("fallback write", 34), 3, 1, 0, false},
 			{"writer held past the frame deadline at a zero-byte wake", func(pr *trwProbe, _ *trwSlowConn, _ *int) {
 				pr.p.writeMu.Lock()
 				t.Cleanup(pr.p.writeMu.Unlock)
-			}, zeroWake, timeout("fallback write"), 3, 0, 0},
-			{"stall expiry returned with a timeout", stall, final, timeout("payload"), 2, 0, 0},
-			{"stall expiry returned without an error", stall, []transportReadStep{{data: payload}}, timeout("payload"), 2, 0, 0},
-			{"deadline arm failure at a compact wake", func(_ *trwProbe, slow *trwSlowConn, _ *int) {
-				slow.failAt = 24 + len(payload)
-			}, final, func(err error) bool { return errors.Is(err, syscall.EINVAL) }, 2, 0, 0},
+			}, zeroWake, timeout("fallback write", 34), 3, 0, 0, false},
+			{"stall expiry returned with a timeout", stall, final, timeout("payload", 101), 2, 0, 0, false},
+			{"stall expiry returned without an error", stall, []transportReadStep{{data: payload}}, timeout("payload", 101), 2, 0, 0, false},
+			{"deadline arm failure at a compact wake", failArm, final, func(err error) bool { return errors.Is(err, syscall.EINVAL) }, 2, 0, 0, false},
+			{"deadline arm failure before a bad checksum", failArm, final, func(err error) bool { return errors.Is(err, syscall.EINVAL) }, 2, 0, 0, true},
 			{"timeout-shaped deadline arm failure at a compact wake", func(_ *trwProbe, slow *trwSlowConn, _ *int) {
 				slow.failAt, slow.failErr = 24+len(payload), os.ErrDeadlineExceeded
-			}, final, timeout("read deadline"), 2, 0, 0},
+			}, final, timeout("read deadline", 101), 2, 0, 0, false},
+			{"bad checksum after positive wake", func(*trwProbe, *trwSlowConn, *int) {}, []transportReadStep{progress, {data: payload[10:]}}, checksum, 3, 0, 0, true},
+			{"bad checksum after zero-byte wake commits", func(*trwProbe, *trwSlowConn, *int) {}, []transportReadStep{progress, zeroWake[1], zeroWake[2]}, checksum, 4, 2, 0, true},
 		} {
 			synctest.Test(t, func(t *testing.T) {
 				pr := newTrwProbe(t, true, true)
-				pr.p.service.cfg.Now = time.Now
 				pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x80}))
-				time.Sleep(14950 * time.Millisecond)
+				time.Sleep(14900 * time.Millisecond)
 				slow := &trwSlowConn{transportProbeConn: pr.conn, delay: 60 * time.Millisecond}
 				pr.p.conn = slow
 				attempts := 0
 				tc.setup(pr, slow, &attempts)
 				pr.conn.reset()
+				header := transportBuildHeader("devnet", "gettx", 77, payload, tc.corrupt)
 				pr.conn.steps = slices.Concat([]transportReadStep{{data: header}}, tc.steps, trwFrame("gettx", trwGetTx1(2, 1)))
 				err := pr.p.run(context.Background())
 				require(t, tc.want(err), "%s: %v", tc.name, err)
 				attempts += len(pr.conn.writes)
 				require(t, len(pr.outcomes) == tc.dispatched && pr.conn.stepIdx == tc.read && attempts == tc.attempts, "%s: outcomes=%v step=%d write attempts=%d", tc.name, pr.outcomes, pr.conn.stepIdx, attempts)
+				requireEqual(t, pr.p.txRelay.lastGetTxID, uint64(tc.dispatched), "scalar after wake")
+				if tc.attempts == 2 {
+					requireFirstGetDataBlock(t, pr.p, bytes.Join(pr.conn.writes, nil), [32]byte{0x80})
+				}
 			})
 		}
 	})
@@ -3675,7 +3721,6 @@ func TestTxRequestWireTransport(t *testing.T) {
 	t.Run("failed fallback write in a short blocktxn keeps its cause", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			pr := newTrwProbe(t, true, true)
-			pr.p.service.cfg.Now = time.Now
 			pr.p.service.cfg.EnableCompactReceive = true
 			pr.p.setRemoteCompactMode(compactModeSnapshot{Mode: 1, Version: compactRelayVersion})
 			pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x83}))
@@ -3686,10 +3731,10 @@ func TestTxRequestWireTransport(t *testing.T) {
 			payload := bytes.Repeat([]byte{9}, 10)
 			pr.conn.reset()
 			pr.conn.steps = []transportReadStep{{data: transportBuildHeader("devnet", "blocktxn", uint32(len(payload)), payload, false)}, {data: payload[:3]}, {err: os.ErrDeadlineExceeded}, {data: payload[3:]}}
-			_, _, err := pr.p.readPostHandshakeFrame(context.Background(), nil)
+			frame, token, err := pr.p.readPostHandshakeFrame(context.Background(), nil)
 			var partial partialFrameTimeoutError
-			require(t, errors.As(err, &partial) && partial.part == "fallback write" && errors.Is(err, os.ErrDeadlineExceeded), "err=%v", err)
-			require(t, pr.conn.stepIdx == 3 && len(pr.conn.writes) == 0, "step=%d writes=%d", pr.conn.stepIdx, len(pr.conn.writes))
+			require(t, errors.As(err, &partial) && partial.part == "fallback write" && partial.read == 27 && partial.want == 34 && errors.Is(err, os.ErrDeadlineExceeded), "err=%v", err)
+			require(t, pr.conn.stepIdx == 3 && len(pr.conn.writes) == 0 && frame.Command == "" && frame.Payload == nil && token == nil, "step=%d writes=%d frame=%+v token=%v", pr.conn.stepIdx, len(pr.conn.writes), frame, token)
 		})
 	})
 
@@ -3697,7 +3742,6 @@ func TestTxRequestWireTransport(t *testing.T) {
 		for _, failAt := range []int{0, 24 + 32768} {
 			synctest.Test(t, func(t *testing.T) {
 				pr := newTrwProbe(t, true, true)
-				pr.p.service.cfg.Now = time.Now
 				start := time.Now()
 				pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x81}))
 				time.Sleep(14700 * time.Millisecond)
@@ -3737,7 +3781,6 @@ func TestTxRequestWireTransport(t *testing.T) {
 	t.Run("zero-byte timeout after the frame deadline", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			pr := newTrwProbe(t, true, true)
-			pr.p.service.cfg.Now = time.Now
 			pr.p.service.cfg.PeerRuntimeConfig.ReadDeadline = time.Second
 			pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x87}))
 			time.Sleep(15500 * time.Millisecond)
@@ -3852,7 +3895,6 @@ func TestTxRequestWireTransport(t *testing.T) {
 		} {
 			synctest.Test(t, func(t *testing.T) {
 				pr := newTrwProbe(t, true, true)
-				pr.p.service.cfg.Now = time.Now
 				if tc.compact {
 					pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x8b}))
 					time.Sleep(14950 * time.Millisecond)
@@ -3872,7 +3914,6 @@ func TestTxRequestWireTransport(t *testing.T) {
 	t.Run("late blocktxn header error before the hash", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			pr := newTrwProbe(t, true, true)
-			pr.p.service.cfg.Now = time.Now
 			pr.p.service.cfg.EnableCompactReceive = true
 			pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x8c}))
 			time.Sleep(15100 * time.Millisecond)
@@ -3900,7 +3941,6 @@ func TestTxRequestWireTransport(t *testing.T) {
 	t.Run("late fallback token survives a decoded frame", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			pr := newTrwProbe(t, true, true)
-			pr.p.service.cfg.Now = time.Now
 			pr.p.service.cfg.EnableCompactReceive = true
 			pr.p.setRemoteCompactMode(compactModeSnapshot{Mode: 1, Version: compactRelayVersion})
 			pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x8d}))
@@ -3933,18 +3973,14 @@ func TestTxRequestWireTransport(t *testing.T) {
 
 	t.Run("a full invtx frame dispatches its decoded records in order", func(t *testing.T) {
 		pr := newTrwProbe(t, true, true)
-		payload := trwInv(maxInvTxRecords, 0)
-		want, err := decodeInvTxPayload(payload)
-		must(t, err, "decode")
-		pr.conn.steps = trwFrame("invtx", payload)
-		must(t, pr.p.run(context.Background()), "run")
-		require(t, len(want) == maxInvTxRecords && slices.Equal(pr.records, want), "dispatched %d of %d records", len(pr.records), len(want))
+		payload := trwInv(4096, 0)
+		must(t, pr.run(trwFrame("invtx", payload)), "run")
+		trwRequireInvRecords(t, payload, pr.records)
 	})
 
 	t.Run("fallback waiting for the writer when that write fails", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			pr := newTrwProbe(t, true, true)
-			pr.p.service.cfg.Now = time.Now
 			pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x89}))
 			time.Sleep(16 * time.Second)
 			release, attempts := make(chan struct{}), 0
@@ -3962,7 +3998,7 @@ func TestTxRequestWireTransport(t *testing.T) {
 			}
 			fallback := make(chan result, 1)
 			go func() {
-				_, committed, err := pr.p.sendExpiredCompactOutstandingFallback(context.Background(), time.Now().Add(time.Hour))
+				_, committed, err := pr.p.sendExpiredCompactOutstandingFallback(context.Background(), time.Now().Add(time.Hour), nil)
 				fallback <- result{committed, err}
 			}()
 			synctest.Wait()
@@ -3989,7 +4025,10 @@ func TestTxRequestWireTransport(t *testing.T) {
 		pr.conn.writeHook = func([]byte) (int, error) { return 5, syscall.EPIPE }
 		require(t, pr.p.send(messagePing, make([]byte, 8)) != nil && pr.p.writeTerminal.Load(), "failed write left the stream usable")
 		now = now.Add(16 * time.Second)
-		_, committed, err := pr.p.sendExpiredCompactOutstandingFallback(context.Background(), time.Now().Add(time.Hour))
+		_, committed, err := pr.p.sendExpiredCompactOutstandingFallback(context.Background(), time.Now().Add(time.Hour), nil)
+		fullBeforeCleanup, stillRefused := budget.TryReserveOrSubscribe(1 << 30)
+		var stillWaiting inboundBlockBudgetError
+		require(t, fullBeforeCleanup == nil && errors.As(stillRefused, &stillWaiting) && stillWaiting.Resource() == inboundBudgetCapacityResource && stillWaiting.Notification() == waiter.Notification(), "full budget before cleanup: %v", stillRefused)
 		require(t, !committed && errors.Is(err, errFallbackAfterFailedWrite), "committed=%v err=%v", committed, err)
 		requireUsed(t, budget, 4096)
 		select {
@@ -4072,7 +4111,6 @@ func TestTxRequestWireTransport(t *testing.T) {
 		} {
 			synctest.Test(t, func(t *testing.T) {
 				pr := newTrwProbe(t, true, true)
-				pr.p.service.cfg.Now = time.Now
 				pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x88}))
 				time.Sleep(14950 * time.Millisecond)
 				pr.p.conn = &trwSlowConn{transportProbeConn: pr.conn, delay: 60 * time.Millisecond}
@@ -4096,7 +4134,6 @@ func TestTxRequestWireTransport(t *testing.T) {
 	t.Run("first header read classified by the deadline that limited it", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			pr := newTrwProbe(t, true, true)
-			pr.p.service.cfg.Now = time.Now
 			pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x90}))
 			time.Sleep(13900 * time.Millisecond)
 			pr.p.service.cfg.PeerRuntimeConfig.ReadDeadline = time.Second
@@ -4171,7 +4208,6 @@ func TestTxRequestWireTransport(t *testing.T) {
 			require(t, errors.Is(err, commandPayloadCapError{command: messageBlockTxn}) && pr.conn.stepIdx == 2 && pr.p.snapshotState().LastError == "unexpected blocktxn", "inactive, header co-error %v: err=%v step=%d last=%q", coErr, err, pr.conn.stepIdx, pr.p.snapshotState().LastError)
 		}
 		pr := newTrwProbe(t, true, true)
-		pr.p.service.cfg.Now = time.Now
 		pr.p.service.cfg.EnableCompactReceive = true
 		pr.p.setRemoteCompactMode(compactModeSnapshot{Mode: 1, Version: compactRelayVersion})
 		pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x92}))
@@ -4191,25 +4227,31 @@ func TestTxRequestWireTransport(t *testing.T) {
 			recovered     bool
 		}{
 			{"unrelated gettx", "gettx", gettx, true},
+			{"blocktxn shorter than a hash", "blocktxn", hashed[:17], true},
+			{"hash-only blocktxn with unresolved prefix", "blocktxn", hashed[:32], false},
 			{"blocktxn before its hash resolves", "blocktxn", hashed, false},
 		} {
 			synctest.Test(t, func(t *testing.T) {
 				pr := newTrwProbe(t, true, true)
-				pr.p.service.cfg.Now = time.Now
 				pr.p.service.cfg.EnableCompactReceive = true
 				pr.p.setRemoteCompactMode(compactModeSnapshot{Mode: 1, Version: compactRelayVersion})
+				wake := time.Now().Add(compactOutstandingRequestTTL + time.Nanosecond)
 				pr.p.activateCompactOutstandingRequest(compactOutstandingTestRequest([32]byte{0x91}))
+				req := pr.p.compact.outstanding
 				time.Sleep(14850 * time.Millisecond)
-				pr.p.conn = &trwSlowConn{transportProbeConn: pr.conn, delay: 100 * time.Millisecond}
-				pr.conn.steps = []transportReadStep{{data: transportBuildHeader("devnet", tc.command, uint32(len(tc.payload)), tc.payload, false)}, {data: tc.payload[:16], err: os.ErrDeadlineExceeded}, {data: tc.payload[16:]}}
+				slow := &trwSlowConn{transportProbeConn: pr.conn, delay: 100 * time.Millisecond}
+				pr.p.conn = slow
+				var armed time.Time
+				pr.conn.steps = []transportReadStep{{data: transportBuildHeader("devnet", tc.command, uint32(len(tc.payload)), tc.payload, false)}, {data: tc.payload[:16], err: os.ErrDeadlineExceeded, after: func() { armed = pr.conn.deadlines[len(pr.conn.deadlines)-1] }}, {data: tc.payload[16:]}}
 				frame, late, err := pr.p.readPostHandshakeFrame(context.Background(), nil)
-				require(t, len(pr.conn.writes) == 0 && late == nil, "%s: writes=%d late=%v", tc.name, len(pr.conn.writes), late)
+				require(t, armed.Equal(wake) && len(slow.reads) >= 2 && slow.reads[0].Before(armed) && !slow.reads[1].Before(armed), "%s: arm=%v W=%v reads=%v", tc.name, armed, wake, slow.reads)
+				require(t, len(pr.conn.writes) == 0 && late == nil && pr.p.compact.outstanding == req, "%s: writes=%d late=%v", tc.name, len(pr.conn.writes), late)
 				if tc.recovered {
-					require(t, err == nil && frame.Command == messageGetTx && pr.conn.stepIdx == 3, "%s: frame=%q err=%v step=%d", tc.name, frame.Command, err, pr.conn.stepIdx)
+					require(t, err == nil && frame.Command == tc.command && bytes.Equal(frame.Payload, tc.payload) && pr.conn.stepIdx == 3, "%s: frame=%q err=%v step=%d", tc.name, frame.Command, err, pr.conn.stepIdx)
 					return
 				}
 				var partial partialFrameTimeoutError
-				require(t, errors.As(err, &partial) && partial.part == "payload" && partial.read == 24+16 && pr.conn.stepIdx == 2, "%s: err=%v step=%d", tc.name, err, pr.conn.stepIdx)
+				require(t, errors.Is(err, os.ErrDeadlineExceeded) && errors.As(err, &partial) && partial.part == "payload" && partial.read == 40 && partial.want == 24+len(tc.payload) && frame.Command == "" && frame.Payload == nil && pr.conn.stepIdx == 2, "%s: err=%v step=%d", tc.name, err, pr.conn.stepIdx)
 			})
 		}
 	})
@@ -4247,7 +4289,7 @@ func TestTxRequestWireTransport(t *testing.T) {
 		pr.conn.writeHook = func([]byte) (int, error) { attempts++; return 5, syscall.EPIPE }
 		require(t, pr.p.send(messagePing, make([]byte, 8)) != nil && pr.p.writeTerminal.Load(), "failed write left the stream usable")
 		for range 2 {
-			_, committed, err := pr.p.sendExpiredCompactOutstandingFallback(context.Background(), time.Now().Add(time.Hour))
+			_, committed, err := pr.p.sendExpiredCompactOutstandingFallback(context.Background(), time.Now().Add(time.Hour), nil)
 			require(t, !committed && errors.Is(err, errFallbackAfterFailedWrite) && errors.Is(err, net.ErrClosed) && attempts == 1, "committed=%v err=%v attempts=%d", committed, err, attempts)
 		}
 		_, outstanding := pr.p.compactOutstandingExpiry()

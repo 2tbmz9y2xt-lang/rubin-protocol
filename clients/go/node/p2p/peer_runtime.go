@@ -259,7 +259,7 @@ func (p *peer) run(ctx context.Context) error {
 	defer p.releaseInboundLease()
 	var lateBlockTxn *compactOutstandingRequest
 	recordExpiredFallback := func() error {
-		expired, committed, err := p.sendExpiredCompactOutstandingFallback(ctx, time.Time{})
+		expired, committed, err := p.sendExpiredCompactOutstandingFallback(ctx, time.Time{}, nil)
 		if err != nil {
 			return err
 		}
@@ -442,6 +442,7 @@ func (p *peer) readSpecializedBlockTxnFrame(header frameHeader, reader *compactF
 	if err := reader.timing.validatePayload(header.Size); err != nil {
 		return message{}, lateBlockTxn, true, err
 	}
+	reader.unrelated = header.Size < blockTxnHashPayloadBytes
 	frame, nextLate, handled, err := p.readRecognizedBlockTxnFrame(header, reader, lateBlockTxn)
 	if !handled {
 		return frame, nextLate, false, err
@@ -502,7 +503,7 @@ type compactFallbackReader struct {
 	timing       *postHandshakeFrameTiming
 	sent         bool
 	lateBlockTxn *compactOutstandingRequest
-	// unrelated marks a validated payload of a command other than blocktxn.
+	// unrelated marks a validated payload that cannot claim a compact request.
 	unrelated bool
 	// headerErr is a read error, other than a compact wake, returned with header bytes.
 	headerErr error
@@ -613,11 +614,11 @@ func (r *compactFallbackReader) sendCompactFallback() (bool, error) {
 	if r.declined = r.peer.waitingCompactOutstandingRequest(); r.declined != nil {
 		return false, nil
 	}
-	lateBlockTxn, committed, err := r.peer.sendExpiredCompactOutstandingFallback(r.ctx, r.timing.transportDeadline())
+	lateBlockTxn, committed, err := r.peer.sendExpiredCompactOutstandingFallback(r.ctx, r.timing.transportDeadline(), r.timing.wakeReq)
 	if err != nil {
 		switch {
 		case isReadTimeout(err):
-			err = partialFrameTimeoutError{part: "fallback write", err: err}
+			err = partialFrameTimeoutError{part: "fallback write", read: r.timing.bytesRead, want: r.timing.wantBytes(), err: err}
 		case !errors.Is(err, net.ErrClosed):
 			err = fallbackWriteError{err: err}
 		}
@@ -631,11 +632,11 @@ func (r *compactFallbackReader) sendCompactFallback() (bool, error) {
 	return committed, nil
 }
 
-func (p *peer) sendExpiredCompactOutstandingFallback(ctx context.Context, deadline time.Time) (compactOutstandingRequest, bool, error) {
+func (p *peer) sendExpiredCompactOutstandingFallback(ctx context.Context, deadline time.Time, expected *compactOutstandingRequest) (compactOutstandingRequest, bool, error) {
 	if peerRunContextDone(ctx) {
 		return compactOutstandingRequest{}, false, nil
 	}
-	req := p.expiredCompactOutstandingRequest(nil, false)
+	req := p.expiredCompactOutstandingRequest(expected, false)
 	if req == nil {
 		return compactOutstandingRequest{}, false, nil
 	}
