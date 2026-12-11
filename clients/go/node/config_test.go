@@ -377,6 +377,15 @@ func TestStorageReservationLimitConfig(t *testing.T) {
 			t.Errorf("ValidateConfig with limit %d: %v", limit, err)
 		}
 	}
+	for _, tc := range []struct {
+		raw  string
+		want uint64
+	}{{`{"storage_reservation_limit":0}`, 0}, {`{"storage_reservation_limit":18446744073709551615}`, math.MaxUint64}} {
+		cfg := DefaultConfig()
+		if err := json.Unmarshal([]byte(tc.raw), &cfg); err != nil || cfg.StorageReservationLimit != tc.want {
+			t.Errorf("explicit limit: got %d, want %d, err=%v", cfg.StorageReservationLimit, tc.want, err)
+		}
+	}
 	for _, initial := range []uint64{0, 17} {
 		cfg := Config{StorageReservationLimit: initial}
 		if err := json.Unmarshal([]byte(`{}`), &cfg); err != nil || cfg.StorageReservationLimit != initial {
@@ -391,7 +400,7 @@ func TestNewMinerRetainsReservationOwner(t *testing.T) {
 		name   string
 		limit  uint64
 		refuse bool
-	}{{"nil", 0, false}, {"supplied", 805306368, false}, {"partial", 805306368, false}, {"below_min", 805306367, true}} {
+	}{{"nil", 0, false}, {"supplied", 805306368, false}, {"fee_provider", 805306368, false}, {"partial", 805306368, false}, {"below_min", 805306367, true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			var supplied *mdbx.OperationReservationOwner
 			if tc.name != "nil" {
@@ -406,6 +415,9 @@ func TestNewMinerRetainsReservationOwner(t *testing.T) {
 				cfg = MinerConfig{}
 			}
 			cfg.ReservationOwner = supplied
+			if tc.name == "fee_provider" {
+				cfg.CurrentMempoolMinFeeRateFn = syncEngine.mempool.CurrentMinFeeRateSnapshot
+			}
 			miner, err := NewMiner(state, store, syncEngine, cfg)
 			if err != nil {
 				t.Fatalf("NewMiner rejected supplied owner before charge: %v", err)
@@ -436,6 +448,7 @@ func TestNewMinerRetainsOccupiedOwnerWithDAProvider(t *testing.T) {
 	cfg := DefaultMinerConfig()
 	cfg.ReservationOwner = owner
 	cfg.CompleteDASetProvider = minerTestCompleteDASetProvider{}
+	cfg.CurrentMempoolMinFeeRateFn = syncEngine.mempool.CurrentMinFeeRateSnapshot
 	holdTree := func(next func() error) error {
 		return owner.WithOperation(mdbx.TreeOperation, func(account *mdbx.OperationAccount) error {
 			return account.WithReservation(402653184, next)

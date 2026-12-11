@@ -2333,11 +2333,13 @@ func TestRunMineBlocksExitOK(t *testing.T) {
 			if err != nil {
 				t.Fatalf("reopen mined blockstore: %v", err)
 			}
-			if height, _, ok, err := store.Tip(); err != nil || !ok || height != 1 {
+			height, hash, ok, err := store.Tip()
+			if err != nil || !ok || height != 1 {
 				t.Fatalf("persisted tip: height=%d ok=%v err=%v, want height 1", height, ok, err)
 			}
-			if !bytes.Contains(out.Bytes(), []byte("mined:")) {
-				t.Fatalf("expected mined output, got %q", out.String())
+			want := fmt.Sprintf("\nmined: height=%d hash=%x ", height, hash)
+			if !strings.Contains(out.String(), want) {
+				t.Fatalf("mined output does not match persisted tip: want %q, got %q", want, out.String())
 			}
 		})
 	}
@@ -2708,7 +2710,7 @@ func (c *runningBannerCapture) Observed() bool {
 	return c.observed
 }
 
-func runChildAfterRunningBanner(t *testing.T, cmd *exec.Cmd) (string, string, error) {
+func runChildAfterRunningBanner(t *testing.T, cmd *exec.Cmd, beforeSignal func(string) error) (string, string, error) {
 	t.Helper()
 
 	stdout := newRunningBannerCapture()
@@ -2732,6 +2734,11 @@ func runChildAfterRunningBanner(t *testing.T, cmd *exec.Cmd) (string, string, er
 
 	select {
 	case <-stdout.ready:
+		if beforeSignal != nil {
+			if err := beforeSignal(stdout.String()); err != nil {
+				terminateAndReap(err.Error())
+			}
+		}
 		if err := cmd.Process.Signal(syscall.SIGINT); err != nil {
 			killErr := cmd.Process.Kill()
 			waitErr := <-waitDone
@@ -2779,7 +2786,7 @@ func TestRunNonDryRunExitsOnSignal(t *testing.T) {
 
 	cmd := exec.Command(os.Args[0], "-test.run=TestRunNonDryRunExitsOnSignal")
 	cmd.Env = append(os.Environ(), "RUBIN_NODE_SIGNAL_CHILD=1")
-	stdout, stderr, err := runChildAfterRunningBanner(t, cmd)
+	stdout, stderr, err := runChildAfterRunningBanner(t, cmd, nil)
 	if err != nil {
 		ee, ok := err.(*exec.ExitError)
 		if ok {
@@ -2829,7 +2836,7 @@ func TestRunNonDryRunWithRPCBindExitsOnSignal(t *testing.T) {
 
 	cmd := exec.Command(os.Args[0], "-test.run=TestRunNonDryRunWithRPCBindExitsOnSignal")
 	cmd.Env = append(os.Environ(), "RUBIN_NODE_SIGNAL_RPC_CHILD=1")
-	stdout, stderr, err := runChildAfterRunningBanner(t, cmd)
+	stdout, stderr, err := runChildAfterRunningBanner(t, cmd, nil)
 	if err != nil {
 		ee, ok := err.(*exec.ExitError)
 		if ok {
@@ -3128,8 +3135,11 @@ func TestRunDevnetWithRPCBindLiveMinerHasCurrentMempoolMinFeeRateFn(t *testing.T
 			// 0x-prefixed — a value the pre-fix config check refused
 			// before startup — so this row also pins that the accepted
 			// domain is exactly ParseMineAddress's.
-			wantAddr := append([]byte{consensus.SUITE_ID_ML_DSA_87}, bytes.Repeat([]byte{0x11}, 32)...)
-			if customAddress && !bytes.Equal(cfg.MineAddress, wantAddr) {
+			wantAddr := node.DefaultMinerConfig().MineAddress
+			if customAddress {
+				wantAddr = append([]byte{consensus.SUITE_ID_ML_DSA_87}, bytes.Repeat([]byte{0x11}, 32)...)
+			}
+			if !bytes.Equal(cfg.MineAddress, wantAddr) {
 				_, _ = fmt.Fprintf(os.Stderr, "RUB-1135 regression: live miner cfg.MineAddress=%x, want %x\n", cfg.MineAddress, wantAddr)
 				os.Exit(37)
 			}
@@ -3161,7 +3171,7 @@ func TestRunDevnetWithRPCBindLiveMinerHasCurrentMempoolMinFeeRateFn(t *testing.T
 		t.Run(mode, func(t *testing.T) {
 			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRunDevnetWithRPCBindLiveMinerHasCurrentMempoolMinFeeRateFn$")
 			cmd.Env = append(os.Environ(), childMode+"="+mode, "TMPDIR="+t.TempDir())
-			stdout, stderr, err := runChildAfterRunningBanner(t, cmd)
+			stdout, stderr, err := runChildAfterRunningBanner(t, cmd, nil)
 			var ee *exec.ExitError
 			if !errors.As(err, &ee) || ee.ExitCode() != observedMiners {
 				if errors.As(err, &ee) && ee.ExitCode() == 33 {
@@ -3193,6 +3203,71 @@ func TestRunDevnetWithRPCBindLiveMinerHasCurrentMempoolMinFeeRateFn(t *testing.T
 	}
 }
 
+func TestRunDevnetRPCMinesWithSubminimumReservationLimit(t *testing.T) {
+	const childDir = "RUBIN_NODE_LIVE_SUBMINIMUM_DATADIR"
+	const childLimit = "RUBIN_NODE_LIVE_SUBMINIMUM_LIMIT"
+	if dir := os.Getenv(childDir); dir != "" {
+		os.Exit(run([]string{
+			"--create-store", "--datadir", dir, "--bind", "127.0.0.1:0",
+			"--rpc-bind", "127.0.0.1:0", "--storage-reservation-limit", os.Getenv(childLimit),
+		}, os.Stdout, os.Stderr))
+	}
+	for _, limit := range []string{"0", "805306367"} {
+		t.Run(limit, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "data")
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRunDevnetRPCMinesWithSubminimumReservationLimit$")
+			cmd.Env = append(os.Environ(), childDir+"="+dir, childLimit+"="+limit)
+			var receipt mineNextResponse
+			stdout, stderr, err := runChildAfterRunningBanner(t, cmd, func(out string) error {
+				for line := range strings.SplitSeq(out, "\n") {
+					if addr, ok := strings.CutPrefix(line, "rpc: listening="); ok {
+						return firstLiveMiningReceipt(t.Context(), addr, &receipt)
+					}
+				}
+				return errors.New("missing RPC listener address")
+			})
+			if err != nil {
+				t.Fatalf("live child: %v (stdout=%q stderr=%q)", err, stdout, stderr)
+			}
+			if stderr != "" {
+				t.Fatalf("successful subminimum startup stderr=%q, want empty", stderr)
+			}
+			store, err := node.OpenBlockStore(node.BlockStorePath(dir))
+			if err != nil {
+				t.Fatalf("reopen live blockstore: %v", err)
+			}
+			height, hash, ok, err := store.Tip()
+			if err != nil || !ok || height != 1 || receipt.Height == nil || *receipt.Height != height || receipt.BlockHash == nil || *receipt.BlockHash != hex.EncodeToString(hash[:]) {
+				t.Fatalf("first live receipt does not match persisted tip: receipt=%+v tip=%d:%x present=%v err=%v", receipt, height, hash, ok, err)
+			}
+		})
+	}
+}
+
+func firstLiveMiningReceipt(ctx context.Context, addr string, receipt *mineNextResponse) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+"/mine_next", strings.NewReader("{}"))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(raw, receipt); err != nil {
+		return fmt.Errorf("decode first live mining receipt: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK || receipt.Mined == nil || !*receipt.Mined || receipt.CommitState != node.CanonicalCommitStateCommitted {
+		return fmt.Errorf("first live mining receipt: status=%d body=%s, want committed block", resp.StatusCode, raw)
+	}
+	return nil
+}
+
 func TestRunDevnetWithRPCBindLiveMinerInitErrorLogsStderr(t *testing.T) {
 	if os.Getenv("RUBIN_NODE_TEST_LIVE_MINER_INIT_ERR_CHILD") == "1" {
 		prev := newMinerFn
@@ -3217,7 +3292,7 @@ func TestRunDevnetWithRPCBindLiveMinerInitErrorLogsStderr(t *testing.T) {
 
 	cmd := exec.Command(os.Args[0], "-test.run=TestRunDevnetWithRPCBindLiveMinerInitErrorLogsStderr")
 	cmd.Env = append(os.Environ(), "RUBIN_NODE_TEST_LIVE_MINER_INIT_ERR_CHILD=1")
-	stdout, stderr, err := runChildAfterRunningBanner(t, cmd)
+	stdout, stderr, err := runChildAfterRunningBanner(t, cmd, nil)
 	if err != nil {
 		ee, ok := err.(*exec.ExitError)
 		if ok {
