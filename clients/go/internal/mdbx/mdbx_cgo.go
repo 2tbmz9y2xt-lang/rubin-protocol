@@ -5103,6 +5103,94 @@ func treeEmptyCensus(txn *C.MDBX_txn, dbis [9]C.MDBX_dbi, cfg ConfigV1, id [32]b
 	return treeControlRows(txn, dbis[0], cfg, id, op)
 }
 
+// The two factory primitives report a measured shape mismatch with this exact
+// terminal. Never collapse other native errors into a negative observation.
+func imageCatalogObservationV1(err error) (bool, error) {
+	if engine, ok := directEngineError(err); ok && validTreeIntegrityTerminal(engine) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// Check physical presence before open: a missing name can yield DBS_FULL
+// instead of NOTFOUND when the nine handle slots are already occupied.
+func imageNamedFamilyMatchesV1(txn *C.MDBX_txn, main, expected C.MDBX_dbi, d DBI) (bool, error) {
+	row, err := updateNativeImage(txn, main, []byte(d.Name))
+	if err != nil || !row.present {
+		return false, err
+	}
+	named, err := treeOpenFamily(txn, d, false, operationUpdate)
+	if err != nil {
+		return imageCatalogObservationV1(err)
+	}
+	return named == expected, nil
+}
+
+// A writer checks only its required shape. A crossing keeps probing after a
+// measured miss so a reached later native error is retained as ReadbackCause.
+func imageCatalogMatchesV1(txn *C.MDBX_txn, dbis [9]C.MDBX_dbi, exhaustive bool) (bool, error) {
+	match, err := imageCatalogObservationV1(treeMainCount(txn, uint64(len(dbis)), operationUpdate))
+	if err != nil || (!match && !exhaustive) {
+		return false, err
+	}
+	main, err := imageCatalogMainV1(txn)
+	if err != nil {
+		return false, err
+	}
+	return imageNamedFamiliesMatchV1(txn, main, dbis, match, exhaustive)
+}
+
+func imageCatalogMainV1(txn *C.MDBX_txn) (C.MDBX_dbi, error) {
+	var main C.MDBX_dbi
+	if rc := int(C.mdbx_dbi_open(txn, nil, C.MDBX_DB_DEFAULTS, &main)); rc != codeSuccess {
+		return 0, nativeError(operationUpdate, rc)
+	}
+	return main, nil
+}
+
+func imageNamedFamiliesMatchV1(txn *C.MDBX_txn, main C.MDBX_dbi, dbis [9]C.MDBX_dbi, match, exhaustive bool) (bool, error) {
+	for i, d := range TreeSchemaV1DBIs() {
+		same, err := imageNamedFamilyMatchesV1(txn, main, dbis[i], d)
+		if err != nil || (!same && !exhaustive) {
+			return false, err
+		}
+		match = match && same
+	}
+	return match, nil
+}
+
+// Only meta can contain rows on either side of first install.
+func imageExpectedEntriesV1(rank int, meta uint64) uint64 {
+	if rank == 0 {
+		return meta
+	}
+	return 0
+}
+
+// imageFamilyCountsV1 complements the six-record first-install stream. The
+// stream proves the individual rows; counts exclude any unobserved rows.
+// expectedMeta is the required writer count (3 or 10), or zero for both crossing predicates.
+func imageFamilyCountsV1(txn *C.MDBX_txn, dbis [9]C.MDBX_dbi, expectedMeta uint64) (bool, bool, error) {
+	old, next := true, true
+	for rank, dbi := range dbis {
+		var stat C.MDBX_stat
+		if rc := int(C.mdbx_dbi_stat(txn, dbi, &stat, C.size_t(unsafe.Sizeof(stat)))); rc != codeSuccess {
+			return false, false, nativeError(operationUpdate, rc)
+		}
+		entries := uint64(stat.ms_entries)
+		old = old && entries == imageExpectedEntriesV1(rank, 3)
+		next = next && entries == imageExpectedEntriesV1(rank, 10)
+		if expectedMeta != 0 && entries != imageExpectedEntriesV1(rank, expectedMeta) {
+			return false, false, nil
+		}
+	}
+	catalog, err := imageCatalogMatchesV1(txn, dbis, expectedMeta == 0)
+	if !catalog {
+		return false, false, err
+	}
+	return old, next, err
+}
+
 func initializeTreeSchema(txn *C.MDBX_txn, encoded []byte, id [32]byte) ([9]C.MDBX_dbi, error) {
 	dbis, err := treeOpenFamilies(txn, true, 3, 0, operationInit)
 	if err != nil {
