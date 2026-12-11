@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1296,13 +1297,8 @@ func tiAuthoritySized(t *testing.T, targetLen int, edit func(*TreeAuthorityV1)) 
 
 func retryFirstInstall(t *testing.T, s *Store, path string) {
 	t.Helper()
-	dbID, chainID, genesisHash := s.databaseID, [32]byte{1}, [32]byte{2}
-	orig00, orig01, orig03 := tiReadBaseMeta(t, s)
-	authPruned := tiQualified(t, StorageProfilePrunedV1)
-	oRetry, recs, replays := reservationOwner(t, MinReservationLimit), tiCgoStream(t, dbID, chainID, genesisHash), 0
-	pub := tiFirstInstallPub(authPruned, recs, &replays)
-	out := tiCall(s, oRetry, LaneOperation, 1, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
-	tiAssertFirstInstallCommitted(t, s, oRetry, path, out, replays, authPruned, dbID, chainID, genesisHash, orig00, orig01, orig03, true)
+	k0, k1, k3 := tiReadBaseMeta(t, s)
+	tiInstallAndReopenV1(t, s, path, k0, k1, k3)
 }
 
 func tiAssertFirstInstallCommitted(t *testing.T, s *Store, o *OperationReservationOwner, path string, out tiOutcome, replays int, auth []byte, dbID, chainID, genesisHash [32]byte, orig00, orig01, orig03 []byte, closeAndReopen bool) {
@@ -1528,7 +1524,7 @@ func TestTreeImageCaptureV1(t *testing.T) {
 }
 
 func TestTreeImageReservationV1(t *testing.T) {
-	authPruned, authMax := tiQualified(t, StorageProfilePrunedV1), tiMaxSizedFirstInstallAuthority(t)
+	authPruned := tiQualified(t, StorageProfilePrunedV1)
 	authArchive := tiQualified(t, StorageProfileArchiveV1)
 	fixed := uint64(len(authPruned)) + 5280
 	archiveFixed := uint64(len(authArchive)) + 5280
@@ -1669,47 +1665,6 @@ func TestTreeImageReservationV1(t *testing.T) {
 			mustEnvironment(t, s.Close())
 			tiVerifyReopenFirstInstall(t, path, authPruned, dbID, [32]byte{1}, [32]byte{2}, orig00, orig01, orig03)
 		})
-	})
-
-	t.Run("max authority pre-grow refusals avoid payload copy", func(t *testing.T) {
-		badEnvMax := tiAuthoritySized(t, MaxMetadataBytes, func(a *TreeAuthorityV1) { a.Authority.NextGenerationID = 6 })
-		for _, row := range []struct {
-			name      string
-			closeHold bool
-			tag       uint8
-			auth      []byte
-		}{
-			{"closed inside planner", true, 1, authPruned},
-			{"unqualified maximum", false, 1, authMax},
-			{"tag 2 dispatch refusal", false, 2, authMax},
-			{"envelope refusal", false, 1, badEnvMax},
-		} {
-			t.Run(row.name, func(t *testing.T) {
-				s, path, _ := treeNativeStore(t)
-				o, replays := reservationOwner(t, MinReservationLimit), 0
-				out := tiCallAccount(s, o, LaneOperation, 0, func(a *OperationAccount) func(*Reader) (TreeImagePublicationV1, error) {
-					return func(*Reader) (TreeImagePublicationV1, error) {
-						if row.closeHold {
-							a.shared.origin.close(a.shared)
-						}
-						return TreeImagePublicationV1{Tag: row.tag, Authority: row.auth, RecordLimit: 6, Replay: func(*Reader, func(TreeImageRecordV1) error) error { replays++; return nil }}, nil
-					}
-				})
-				if row.closeHold {
-					out.r.tuple(t, 1, 1, -1)
-					if !out.returned || out.recovered != nil || any(out.r.err) != any(errOperationReservationInput) {
-						t.Fatalf("closed hold returned=%v recovered=%v err=%v", out.returned, out.recovered, out.r.err)
-					}
-				} else {
-					tiInvalidBatch(t, tiReturned(t, out))
-				}
-				if replays != 0 || out.allocated >= uint64(MaxMetadataBytes) {
-					t.Fatalf("replays=%d allocated=%d, want 0 and < %d", replays, out.allocated, MaxMetadataBytes)
-				}
-				tiRequireOpen(t, s)
-				retryFirstInstall(t, s, path)
-			})
-		}
 	})
 
 	t.Run("checked formula boundaries", func(t *testing.T) {
@@ -2034,6 +1989,7 @@ func TestTreeImageFundBeforeCloneV1(t *testing.T) {
 		tiObserveCloneChildV1(t, child)
 		return
 	}
+	tiRefusedCloneMatrixV1(t)
 	for _, fund := range []bool{false, true} {
 		s, _, id := treeNativeStore(t)
 		a := tiQualified(t, StorageProfilePrunedV1)
@@ -2044,8 +2000,9 @@ func TestTreeImageFundBeforeCloneV1(t *testing.T) {
 		}
 		o := reservationFilled(t, remaining)
 		n := 0
+		pub := tiFirstInstallPub(a, tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &n)
 		out := tiCall(s, o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) {
-			return tiFirstInstallPub(a, tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &n), nil
+			return pub, nil
 		})
 		out.baseLive = specRMin - remaining
 		if fund {
@@ -2064,13 +2021,70 @@ func TestTreeImageFundBeforeCloneV1(t *testing.T) {
 	a := tiMaxSizedFirstInstallAuthority(t)
 	first := a[0]
 	n := 0
+	pub := tiFirstInstallPub(a, tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &n)
 	out := tiCall(s, reservationOwner(t, MinReservationLimit), LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) {
-		return tiFirstInstallPub(a, tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &n), nil
+		return pub, nil
 	})
 	tiInvalidBatch(t, tiReturned(t, out))
 	if n != 0 || a[0] != first {
 		t.Fatalf("malformed authority: copied=%t passes=%d", a[0] != first, n)
 	}
+}
+
+func tiRefusedCloneMatrixV1(t *testing.T) {
+	authPruned := tiQualified(t, StorageProfilePrunedV1)
+	authMax := tiMaxSizedFirstInstallAuthority(t)
+	badEnvMax := tiAuthoritySized(t, MaxMetadataBytes, func(a *TreeAuthorityV1) { a.Authority.NextGenerationID = 6 })
+	for _, row := range []struct {
+		name      string
+		closeHold bool
+		tag       uint8
+		auth      []byte
+	}{
+		{"closed inside planner", true, 1, authPruned},
+		{"unqualified maximum", false, 1, authMax},
+		{"tag 2 dispatch refusal", false, 2, authMax},
+		{"envelope refusal", false, 1, badEnvMax},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			s, path, _ := treeNativeStore(t)
+			o, replays := reservationOwner(t, MinReservationLimit), 0
+			first := row.auth[0]
+			out := tiCallAccount(s, o, LaneOperation, 0, func(a *OperationAccount) func(*Reader) (TreeImagePublicationV1, error) {
+				return func(*Reader) (TreeImagePublicationV1, error) {
+					if row.closeHold {
+						a.shared.origin.close(a.shared)
+					}
+					return TreeImagePublicationV1{Tag: row.tag, Authority: row.auth, RecordLimit: 6, Replay: func(*Reader, func(TreeImageRecordV1) error) error { replays++; return nil }}, nil
+				}
+			})
+			if row.closeHold {
+				out.r.tuple(t, 1, 1, -1)
+				if !out.returned || out.recovered != nil || any(out.r.err) != any(errOperationReservationInput) {
+					t.Fatalf("closed hold returned=%v recovered=%v err=%v", out.returned, out.recovered, out.r.err)
+				}
+			} else {
+				tiInvalidBatch(t, tiReturned(t, out))
+			}
+			if replays != 0 || row.auth[0] != first {
+				t.Fatalf("refused authority: replays=%d copied=%t", replays, row.auth[0] != first)
+			}
+			tiRequireOpen(t, s)
+			retryFirstInstall(t, s, path)
+		})
+	}
+}
+
+func tiInstallAndReopenV1(t *testing.T, s *Store, path string, orig00, orig01, orig03 []byte) {
+	t.Helper()
+	id := s.databaseID
+	o := reservationOwner(t, MinReservationLimit)
+	n := 0
+	auth := tiQualified(t, StorageProfilePrunedV1)
+	expected := bytes.Clone(auth)
+	pub := tiFirstInstallPub(auth, tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &n)
+	out := tiCall(s, o, LaneOperation, 1, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
+	tiAssertFirstInstallCommitted(t, s, o, path, out, n, expected, id, [32]byte{1}, [32]byte{2}, orig00, orig01, orig03, true)
 }
 
 func tiObserveCloneChildV1(t *testing.T, child string) {
@@ -2082,16 +2096,22 @@ func tiObserveCloneChildV1(t *testing.T, child string) {
 	if bytes.Count(raw, []byte(clone)) != 1 {
 		t.Fatal("expected one first-install clone site")
 	}
+	probe := "func() []byte { owned := " + clone + "; publication.Authority[0]^=1;return owned }()"
+	tiRunOverlayChildV1(t, child, source, bytes.Replace(raw, []byte(clone), []byte(probe), 1))
+}
+
+func tiRunOverlayChildV1(t *testing.T, child, source string, raw []byte, extra ...string) {
+	t.Helper()
 	dir := t.TempDir()
 	replacement, overlay := filepath.Join(dir, source), filepath.Join(dir, "overlay.json")
-	probe := "func() []byte { owned := " + clone + "; publication.Authority[0]^=1;return owned }()"
-	mustEnvironment(t, os.WriteFile(replacement, bytes.Replace(raw, []byte(clone), []byte(probe), 1), 0o600))
+	mustEnvironment(t, os.WriteFile(replacement, raw, 0o600))
 	data, err := json.Marshal(map[string]map[string]string{"Replace": {source: replacement}})
 	mustEnvironment(t, err)
 	mustEnvironment(t, os.WriteFile(overlay, data, 0o600))
-	cmd := exec.CommandContext(t.Context(), "go", "test", "-count=1", "-v", "-run", "^"+t.Name()+"$", "-overlay="+overlay, ".")
+	args := append([]string{"test", "-count=1", "-v", "-run", "^" + strings.ReplaceAll(t.Name(), "/", "$/^") + "$", "-overlay=" + overlay}, extra...)
+	cmd := exec.CommandContext(t.Context(), "go", append(args, ".")...)
 	cmd.Env = append(cmd.Environ(), child+"=1", "GOPROXY=off")
 	if output, err := cmd.CombinedOutput(); err != nil || !bytes.Contains(output, []byte("--- PASS: "+t.Name()+" ")) {
-		t.Fatalf("copy observation: %v\n%s", err, output)
+		t.Fatalf("child observation: %v\n%s", err, output)
 	}
 }
