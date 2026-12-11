@@ -2777,8 +2777,8 @@ func runChildAfterRunningBanner(t *testing.T, cmd *exec.Cmd, beforeSignal func(s
 
 	waitDone := make(chan error, 1)
 	go func() { waitDone <- cmd.Wait() }()
-	timer := time.NewTimer(20 * time.Second)
-	defer timer.Stop()
+	bannerTimer := time.NewTimer(20 * time.Second)
+	defer bannerTimer.Stop()
 
 	terminateAndReap := func(reason string) {
 		killErr := cmd.Process.Kill()
@@ -2788,6 +2788,7 @@ func runChildAfterRunningBanner(t *testing.T, cmd *exec.Cmd, beforeSignal func(s
 
 	select {
 	case <-stdout.ready:
+		bannerTimer.Stop()
 		if beforeSignal != nil {
 			if err := beforeSignal(stdout.String()); err != nil {
 				terminateAndReap(err.Error())
@@ -2809,7 +2810,7 @@ func runChildAfterRunningBanner(t *testing.T, cmd *exec.Cmd, beforeSignal func(s
 			return stdout.String(), stderr.String(), errors.New("child exited after running banner before parent sent SIGINT")
 		}
 		return stdout.String(), stderr.String(), errors.New("child exited before running banner")
-	case <-timer.C:
+	case <-bannerTimer.C:
 		select {
 		case waitErr := <-waitDone:
 			if waitErr != nil {
@@ -2821,10 +2822,12 @@ func runChildAfterRunningBanner(t *testing.T, cmd *exec.Cmd, beforeSignal func(s
 		terminateAndReap("timeout waiting for running banner")
 	}
 
+	shutdownTimer := time.NewTimer(20 * time.Second)
+	defer shutdownTimer.Stop()
 	select {
 	case waitErr := <-waitDone:
 		return stdout.String(), stderr.String(), waitErr
-	case <-timer.C:
+	case <-shutdownTimer.C:
 		terminateAndReap("timeout waiting for child exit after SIGINT")
 	}
 	panic("unreachable")
