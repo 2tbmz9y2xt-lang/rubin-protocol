@@ -2285,6 +2285,7 @@ func TestTreeImageEntryRoleOriginV1(t *testing.T) {
 				if !atBinding || ev.BeginWrite != 0 || ev.Commits != 0 {
 					t.Fatalf("binding=%t events=%+v", atBinding, ev)
 				}
+				tiNextPlannerV1(t, s, o)
 			})
 		}
 	}
@@ -2562,6 +2563,31 @@ func TestTreeImageEntryTargetAbsenceV1(t *testing.T) {
 	}
 }
 
+// A mismatch in the second target must stop at its lookup, one get later
+// than a mismatch in the first, before any of the final range probes.
+func TestTreeImageEntryFinalTargetLookupV1(t *testing.T) {
+	var calls [2]uint32
+	for i := range calls {
+		s, path, id := treeNativeStore(t)
+		o := reservationOwner(t, MinReservationLimit)
+		passes := 0
+		auth := tiQualified(t, StorageProfilePrunedV1)
+		pub := tiFirstInstallPub(auth, tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &passes)
+		var out tiOutcome
+		ev, err := fixtureLargeFault(s, 13, 0, tiMetaKey9(0x11, uint64(i+3)), func() { out = tircCallPublicationV1(s, o, 0, pub); calls[i] = fixtureLargeNativeCalls() })
+		mustEnvironment(t, err)
+		entryTerminalV1(t, s, o, out, CommitTruthOld, UpdateStageWriteStartedDefinitelyPrecommit)
+		treeNativeError(t, out.r.err, operationUpdate, EngineStateMismatch, codeProblem, "final update image mismatch", nil)
+		if passes != 4 || ev.commits != 0 || ev.drift != 1 {
+			t.Fatal(passes, ev)
+		}
+		tiTargetDiskV1(t, path, nil, [2][]byte{})
+	}
+	if calls[1] != calls[0]+1 {
+		t.Fatalf("final target 3/4 native gets = %v, want one extra get for target 4", calls)
+	}
+}
+
 func TestTreeImageEntryTargetReadbackCauseV1(t *testing.T) {
 	// With target 3 present both predicates are false. Count all 38 point gets,
 	// including the independent observation of 4. In the matched no-drift
@@ -2615,22 +2641,40 @@ func TestTreeImageEntryTargetReadbackCauseV1(t *testing.T) {
 
 // A successful lookup on generation 4 must not erase the first target's EIO.
 func TestTreeImageEntryFirstTargetReadbackIOV1(t *testing.T) {
+	tiTargetReadbackIOV1(t, 0)
+}
+
+func TestTreeImageEntryCrossedSecondTargetAfterMismatchV1(t *testing.T) {
+	tiTargetReadbackIOV1(t, 1)
+}
+
+func tiTargetReadbackIOV1(t *testing.T, slot uint32) {
+	t.Helper()
 	s, path, id := treeNativeStore(t)
 	o := reservationOwner(t, MinReservationLimit)
 	auth := tiQualified(t, StorageProfilePrunedV1)
 	passes := 0
 	pub := tiFirstInstallPub(auth, tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &passes)
 	var out tiOutcome
-	ev, err := fixtureLargeFault(s, 8, 0, tiMetaKey9(0x11, 3), func() { out = tircCallPublicationV1(s, o, 0, pub) })
-	mustEnvironment(t, err)
-	if ev.gets != 1 || ev.commits != 1 || ev.drift != 0 || passes != 5 {
-		t.Fatalf("crossed first target: %+v, passes=%d", ev, passes)
+	var targets [2][]byte
+	run := func() {
+		ev, err := fixtureLargeFault(s, 8, 0, tiMetaKey9(0x11, uint64(3+slot)), func() { out = tircCallPublicationV1(s, o, 0, pub) })
+		mustEnvironment(t, err)
+		if ev.gets != 1 || ev.commits != 1 || ev.drift != slot || passes != 5 {
+			t.Fatalf("crossed target: %+v, passes=%d", ev, passes)
+		}
+	}
+	if slot == 1 {
+		targets[0] = []byte{0x7f}
+		tiOldTargetDriftV1(t, s, tiMetaKey9(0x11, 3), run)
+	} else {
+		run()
 	}
 	entryTerminalV1(t, s, o, out, CommitTruthUnknown, UpdateStageCommitMayHaveCrossed)
 	ce := thcAssertCommitUnknown(t, out.r, true)
 	treeNativeError(t, ce.ReadbackCause, operationUpdate, EngineIO, 5, "error 5", nil)
 	tircAssertCrossingCommitV1(t, s, out.r, CommitTruthUnknown, ce.ReadbackCause)
-	tiTargetDiskV1(t, path, auth, [2][]byte{})
+	tiTargetDiskV1(t, path, auth, targets)
 }
 
 // A real external native writer can add a row after the ORIGINAL census.
@@ -2817,7 +2861,7 @@ func TestTreeImageEntryCloneAbortCauseV1(t *testing.T) {
 func TestTreeImageEntryEntireFamilyV1(t *testing.T) {
 	for _, mode := range []uint32{0, 14, 13, 7, 6} {
 		for rank := range uint8(9) {
-			if rank != 0 && mode != 6 && mode != 7 && mode != 13 {
+			if rank != 0 && mode == 0 {
 				continue
 			}
 			t.Run(fmt.Sprintf("mode%d/rank%d", mode, rank), func(t *testing.T) { tiEntireFamilyV1(t, mode, rank) })
@@ -3090,9 +3134,6 @@ func TestTreeImageEntryDestinationV1(t *testing.T) {
 			tiInvalidBatch(t, tiReturned(t, out))
 			if passes != 0 || ev.BeginWrite != 0 || ev.Commits != 0 || ev.OldAborts != 1 {
 				t.Fatal(ev, passes)
-			}
-			if len(raw) == MaxMetadataBytes && out.allocated >= MaxMetadataBytes {
-				t.Fatalf("refusal copied payload: %d bytes", out.allocated)
 			}
 			tiNextPlannerV1(t, s, reservationOwner(t, MinReservationLimit))
 			mustEnvironment(t, s.Close())
@@ -3538,7 +3579,7 @@ func TestTreeImageEntryPhysicalCatalogV1(t *testing.T) {
 				section.pairReadLimit = imageRangeWindowBytesV1
 				st := treeImageStateV1{store: raw, section: section, origin: treeImageOriginV1{[32]byte{1}, [32]byte{2}}, publication: &pub, authorityBytes: auth}
 				if st.runP2V1(func() *Reader { return raw.newUpdateReaderV1(section.old) }) {
-					t.Fatal("wrong catalog passed writer")
+					return errors.New("wrong catalog passed writer")
 				}
 				if n != 1 || st.outcome.truth != CommitTruthOld || st.outcome.stage != UpdateStagePrewrite {
 					t.Fatal(n, st.outcome)

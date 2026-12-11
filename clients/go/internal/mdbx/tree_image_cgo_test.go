@@ -2060,6 +2060,17 @@ func TestTreeImageFundBeforeCloneV1(t *testing.T) {
 			t.Fatalf("unfunded copy=%t passes=%d err=%v", !bytes.Equal(a, before), n, got)
 		}
 	}
+	s, _, id := treeNativeStore(t)
+	a := tiMaxSizedFirstInstallAuthority(t)
+	first := a[0]
+	n := 0
+	out := tiCall(s, reservationOwner(t, MinReservationLimit), LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) {
+		return tiFirstInstallPub(a, tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &n), nil
+	})
+	tiInvalidBatch(t, tiReturned(t, out))
+	if n != 0 || a[0] != first {
+		t.Fatalf("malformed authority: copied=%t passes=%d", a[0] != first, n)
+	}
 }
 
 func tiObserveCloneChildV1(t *testing.T, child string) {
