@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -1756,13 +1757,28 @@ func TestBlockReservationChecksTheFrameDeadlineUnderTheBudgetMutex(t *testing.T)
 		lease, err = budget.tryReserveOrSubscribeBefore(696, now)
 		require(t, err == nil && lease != nil, "reservation at the deadline: %v", err)
 		lease.Release()
+
+		full := newTestBudget(t, 1<<30)
+		mustReserve(t, full, 1<<30)
+		_, refused = full.TryReserveOrSubscribe(1)
+		require(t, errors.As(refused, &waiter) && waiter.Notification() != nil, "full budget: no waiting notification: %v", refused)
+		lease, err = full.tryReserveOrSubscribeBefore(696, now.Add(-time.Nanosecond))
+		var capacity inboundBlockBudgetError
+		require(t, lease == nil && errors.Is(err, errInboundBlockFrameExpired) && !errors.As(err, &capacity),
+			"full budget after the deadline: lease=%v err=%v, want the frame expiry before the capacity refusal", lease, err)
+		select {
+		case <-waiter.Notification():
+			t.Fatal("a refused expired reservation on a full budget closed the waiting notification")
+		default:
+		}
+		requireUsed(t, full, 1<<30)
 	})
 	payload := bytes.Repeat([]byte{0x5b}, 117)
 	header := frameHeader{Command: messageBlock, Size: uint32(len(payload)), Checksum: wireChecksum(payload)}
 	for _, held := range []uint64{1000, 1 << 30} {
 		pr := newTrwProbe(t, true, true)
 		budget := newTestBudget(t, 1<<30)
-		pr.p.service.cfg.PeerRuntimeConfig.ReadDeadline = 500 * time.Millisecond
+		pr.p.service.cfg.PeerRuntimeConfig.ReadDeadline = 3 * time.Second
 		mustReserve(t, budget, held)
 		_, refused := budget.TryReserveOrSubscribe(1<<30 - held + 1)
 		var waiter inboundBlockBudgetError
@@ -1891,8 +1907,24 @@ func TestRefusedFallbackChargeReleasedAtPeerExit(t *testing.T) {
 	local, remote := net.Pipe()
 	defer func() { _ = remote.Close() }()
 	const addr = "127.0.0.1:19114"
+	bound := make(chan struct{})
+	var boundOnce sync.Once
+	reading := &readEntryConn{Conn: local, onRead: func() {
+		s.peersMu.RLock()
+		p := s.peers[addr]
+		s.peersMu.RUnlock()
+		if p == nil {
+			return
+		}
+		p.compactMu.Lock()
+		published := p.compact.outstanding != nil && p.compact.outstandingLease != nil
+		p.compactMu.Unlock()
+		if published {
+			boundOnce.Do(func() { close(bound) })
+		}
+	}}
 	handled := make(chan error, 1)
-	go func() { handled <- s.handleConn(local, addr) }()
+	go func() { handled <- s.handleConn(reading, addr) }()
 	must(t, remote.SetDeadline(time.Now().Add(lifecycleWatchdog)), "SetDeadline")
 	must(t, completeRemoteHandshake(remote, cfg, testVersionPayload(node.DevnetGenesisChainID(), node.DevnetGenesisBlockHash(), "remote", 0)), "remote handshake")
 	readUntil := func(want string) {
@@ -1911,6 +1943,11 @@ func TestRefusedFallbackChargeReleasedAtPeerExit(t *testing.T) {
 		must(t, writeFrame(remote, networkMagic(cfg.Network), frame, cfg.MaxMessageSize), "write "+frame.Command)
 	}
 	readUntil(messageGetBlockTxn)
+	select {
+	case <-bound:
+	case <-time.After(lifecycleWatchdog):
+		t.Fatalf("the worker did not enter a read with the request published and its lease bound within %s", lifecycleWatchdog)
+	}
 	charge := usedBytes(s.inboundBudget) - before
 	require(t, charge > 1, "the outstanding request holds %d bytes", charge)
 	_, refused := s.inboundBudget.TryReserveOrSubscribe(s.inboundBudget.limit - before - charge + 1)
@@ -1946,6 +1983,35 @@ func TestRefusedFallbackChargeReleasedAtPeerExit(t *testing.T) {
 	require(t, err == nil, "the full budget after handleConn returned: %v", err)
 	full.Release()
 	requireReturned(t, lifecycleClose(s), "Close")
+}
+
+// readEntryConn is a net.Conn whose Read calls onRead and then reads from Conn.
+type readEntryConn struct {
+	net.Conn
+	onRead func()
+}
+
+func (c *readEntryConn) Read(p []byte) (int, error) {
+	c.onRead()
+	return c.Conn.Read(p)
+}
+
+func TestWaitingCompactOutstandingRequestSamplesTheOwnerClockOutsideCompactMu(t *testing.T) {
+	p, ck := setupCompactFallbackPeer(t)
+	ck.advance(compactOutstandingRequestTTL)
+	heldDuringNow := false
+	p.service.cfg.Now = func() time.Time {
+		if p.compactMu.TryLock() {
+			p.compactMu.Unlock()
+		} else {
+			heldDuringNow = true
+		}
+		return ck.now
+	}
+	req := p.compact.outstanding
+	require(t, p.waitingCompactOutstandingRequest() == req && !heldDuringNow, "at W: want the request still waiting with the owner clock read outside compactMu (held=%v)", heldDuringNow)
+	ck.advance(time.Nanosecond)
+	require(t, p.waitingCompactOutstandingRequest() == nil && !heldDuringNow && p.compact.outstanding == req, "after W: want no waiting request, the clock read outside compactMu (held=%v) and the request left in place", heldDuringNow)
 }
 
 func TestRunReturnsCompactFallbackWakeErrors(t *testing.T) {

@@ -604,8 +604,9 @@ func (r *compactFallbackReader) compactWake(err error, returned time.Time) bool 
 	return r.unrelated && r.timing.validated && r.fallbackWake(err, returned)
 }
 
-// sendCompactFallback samples the owner's clock once: a request that has not passed W is recorded as
-// declined and nothing is sent; otherwise it sends the due compact fallback under the frame's transport
+// sendCompactFallback decides a refusal from one sample of the owner's clock: a request that has not
+// passed W at that sample is recorded as declined and nothing is sent. Otherwise it sends the due
+// compact fallback, whose owner checks the request again under the writer, under the frame's transport
 // deadline and, on commit, records the late blocktxn request; a write timeout is a fallback-write
 // frame timeout.
 func (r *compactFallbackReader) sendCompactFallback() (bool, error) {
