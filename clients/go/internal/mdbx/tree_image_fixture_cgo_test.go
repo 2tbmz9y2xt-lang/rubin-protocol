@@ -2225,13 +2225,8 @@ func TestTreeImageEntryOriginAfterCloneV1(t *testing.T) {
 }
 
 func TestTreeImageEntryRoleOriginV1(t *testing.T) {
-	for _, field := range []string{"database", "chain", "genesis", "zero-database", "zero-chain", "zero-genesis", "descriptor-zero-chain", "descriptor-zero-genesis"} {
-		roles := []string{"current", "lag", "both"}
-		if field == "descriptor-zero-chain" || field == "descriptor-zero-genesis" {
-			// Equal, nonzero literals isolate the descriptor comparison from pair equality.
-			roles = []string{"both"}
-		}
-		for _, role := range roles {
+	for _, field := range []string{"database", "chain", "genesis", "zero-database", "zero-chain", "zero-genesis"} {
+		for _, role := range []string{"current", "lag", "both"} {
 			t.Run(field+"/"+role, func(t *testing.T) {
 				s, _, id := treeNativeStore(t)
 				o := reservationOwner(t, MinReservationLimit)
@@ -2239,16 +2234,6 @@ func TestTreeImageEntryRoleOriginV1(t *testing.T) {
 				db, chain, genesis := id, [32]byte{1}, [32]byte{2}
 				recs := tiCgoStream(t, id, chain, genesis)
 				switch field {
-				case "descriptor-zero-chain", "descriptor-zero-genesis":
-					auth, err := DecodeTreeAuthorityV1(a)
-					mustEnvironment(t, err)
-					if field == "descriptor-zero-chain" {
-						auth.Authority.Replay.Target.ChainID = [32]byte{}
-					} else {
-						auth.Authority.Replay.Target.GenesisHash = [32]byte{}
-					}
-					a, err = auth.Encode()
-					mustEnvironment(t, err)
 				case "zero-database": // Also forbidden by the root-binding codec.
 					db = [32]byte{}
 				case "zero-chain":
@@ -3125,4 +3110,81 @@ func tiDestinationProposal(t *testing.T, name string) []byte {
 	b, err := a.Encode()
 	mustEnvironment(t, err)
 	return b
+}
+
+func TestTreeImageEntryRetainedTargetV1(t *testing.T) {
+	for _, field := range []string{"chain", "genesis", "tip", "height", "work", "zero-chain", "zero-genesis", "outer-sequence", "intent-profile", "unchanged"} {
+		t.Run(field, func(t *testing.T) {
+			s, path, id := treeNativeStore(t)
+			o := reservationOwner(t, MinReservationLimit)
+			a, err := DecodeTreeAuthorityV1(tiQualified(t, StorageProfilePrunedV1))
+			mustEnvironment(t, err)
+			target := &a.Authority.Replay.Target
+			switch field {
+			case "chain":
+				target.ChainID[31] ^= 1
+			case "genesis":
+				target.GenesisHash[31] ^= 1
+			case "tip":
+				target.TipHash[31] ^= 1
+			case "height":
+				target.TipHeight++
+			case "work":
+				target.CumulativeChainwork[39] ^= 1
+			case "zero-chain":
+				target.ChainID = [32]byte{}
+			case "zero-genesis":
+				target.GenesisHash = [32]byte{}
+			case "outer-sequence":
+				a.Authority.NextGenerationID++
+			case "intent-profile":
+				a.SourceIntent.Payload[3] = byte(StorageProfileArchiveV1)
+				copy((*imageorigin.Prefix)(a.Progress.Payload).Intent(), a.SourceIntent.Payload)
+			}
+			raw, err := a.Encode()
+			mustEnvironment(t, err)
+			k0, k1, k3 := tiReadBaseMeta(t, s)
+			passes := 0
+			pub := tiFirstInstallPub(raw, tiCgoStream(t, id, target.ChainID, target.GenesisHash), &passes)
+			var out tiOutcome
+			ev, err := FixtureSelectedDamage(s, o, SelectedDamageProbeOnly, 0, nil, func() { out = tircCallPublicationV1(s, o, 0, pub) })
+			mustEnvironment(t, err)
+			if field == "unchanged" {
+				if ev.BeginWrite != 1 || ev.Commits != 1 {
+					t.Fatal(ev)
+				}
+				tiAssertFirstInstallCommitted(t, s, o, path, out, passes, raw, id, target.ChainID, target.GenesisHash, k0, k1, k3, true)
+				return
+			}
+			tiInvalidBatch(t, tiReturned(t, out))
+			if ev.BeginWrite != 0 || ev.Commits != 0 || passes != 0 {
+				t.Fatal(ev, passes)
+			}
+			tiNextPlannerV1(t, s, o)
+			mustEnvironment(t, s.Close())
+			tiVerifyReopenEmpty(t, path, id, k0, k1, k3)
+		})
+	}
+}
+
+func TestTreeImageEntryFreshOriginV1(t *testing.T) {
+	s, path, id := treeNativeStore(t)
+	o := reservationOwner(t, MinReservationLimit)
+	k0, k1, k3 := tiReadBaseMeta(t, s)
+	a := tiQualified(t, StorageProfilePrunedV1)
+	b, _, other := tiOriginDescriptorV1(t, "unchanged")
+	if other.ChainID == ([32]byte{1}) || other.GenesisHash == ([32]byte{2}) {
+		t.Fatal("origins not independent")
+	}
+	rows := tiCgoStream(t, id, other.ChainID, other.GenesisHash)
+	n := 0
+	pub := tiFirstInstallPub(a, rows, &n)
+	out := tircCallPublicationV1(s, o, 0, pub)
+	tiInvalidBatch(t, tiReturnedCharged(t, out))
+	if n != 1 {
+		t.Fatal(n)
+	}
+	n = 0
+	out = tircCallPublicationV1(s, o, 0, tiFirstInstallPub(b, rows, &n))
+	tiAssertFirstInstallCommitted(t, s, o, path, out, n, b, id, other.ChainID, other.GenesisHash, k0, k1, k3, true)
 }

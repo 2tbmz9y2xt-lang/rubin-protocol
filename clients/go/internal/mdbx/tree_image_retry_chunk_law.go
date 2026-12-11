@@ -32,7 +32,7 @@ func inspectImageAuthorityV1(tag uint8, raw []byte) (treeImageOriginV1, [32]byte
 	r := authorityReader{b: raw, ok: true, tree: true}
 	_, _, carrier := decodeTreeEnvelope(&r)
 	profile := next.Authority.Replay.TargetProfile
-	destination := imageorigin.InitialDestination(carrier, next.Progress.Payload, byte(profile), profile == StorageProfileArchiveV1)
+	destination := imageorigin.InitialDestination(carrier, next.Progress.Payload, byte(profile), profile == StorageProfileArchiveV1, imageorigin.Target(target))
 	return treeImageOriginV1{target.ChainID, target.GenesisHash}, destination, true
 }
 

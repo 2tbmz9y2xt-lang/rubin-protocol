@@ -22,20 +22,20 @@ func TestInitialDestination(t *testing.T) {
 			p.SetWord(i, uint64(i)+1)
 		}
 		intent := bytes.Clone(p.Intent())
-		if got := InitialDestination(intent, cp, tc.profile, tc.archive); got != id {
+		if got := InitialDestination(intent, cp, tc.profile, tc.archive, Target{}); got != id {
 			t.Fatal(got)
 		}
 		for i := range len(cp) {
-			if InitialDestination(intent, cp[:i], tc.profile, tc.archive) != ([32]byte{}) {
+			if InitialDestination(intent, cp[:i], tc.profile, tc.archive, Target{}) != ([32]byte{}) {
 				t.Fatal("truncated", i)
 			}
 			cp[i] ^= 1
-			if InitialDestination(intent, cp, tc.profile, tc.archive) != ([32]byte{}) {
+			if InitialDestination(intent, cp, tc.profile, tc.archive, Target{}) != ([32]byte{}) {
 				t.Fatal("altered", i)
 			}
 			cp[i] ^= 1
 		}
-		if InitialDestination(intent, append(bytes.Clone(cp), 0), tc.profile, tc.archive) != ([32]byte{}) {
+		if InitialDestination(intent, append(bytes.Clone(cp), 0), tc.profile, tc.archive, Target{}) != ([32]byte{}) {
 			t.Fatal("trailing byte")
 		}
 	}

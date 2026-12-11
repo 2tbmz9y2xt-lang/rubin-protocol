@@ -329,3 +329,30 @@ func TestTreeImageLawV1(t *testing.T) {
 		}
 	})
 }
+
+// Descriptor-side zero never makes an emitted binding a wildcard. A split
+// descriptor is now refused earlier by public qualification; isolate the law here.
+func TestTreeImageZeroOriginLawV1(t *testing.T) {
+	id := [32]byte{7}
+	chain, genesis := [32]byte{1}, [32]byte{2}
+	records := tiLawStream(t, id, chain, genesis)
+	for _, field := range []string{"chain", "genesis"} {
+		t.Run(field, func(t *testing.T) {
+			o := treeImageOriginV1{chain, genesis}
+			if field == "chain" {
+				o.chain = [32]byte{}
+			} else {
+				o.genesis = [32]byte{}
+			}
+			law := treeImageStreamLaw{databaseID: id, origin: o, limit: 6}
+			for _, r := range records[:5] {
+				if err := law.admitRecord(r); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := law.admitRecord(records[5]); !errors.Is(err, errTreeImageInvalid) {
+				t.Fatalf("both foreign, descriptor zero: %v", err)
+			}
+		})
+	}
+}

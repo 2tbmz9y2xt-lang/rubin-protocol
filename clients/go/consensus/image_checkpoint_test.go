@@ -534,12 +534,57 @@ func TestImageFirstInstallWireV1(t *testing.T) {
 		if err != nil || !reflect.DeepEqual(decoded, cp) {
 			t.Fatalf("checkpoint round trip: %+v, %v", decoded, err)
 		}
-		if got := imageorigin.InitialDestination(tree.SourceIntent.Payload, tree.Progress.Payload, byte(profile), q != nil); got != intent.DatabaseID {
+		if got := imageorigin.InitialDestination(tree.SourceIntent.Payload, tree.Progress.Payload, byte(profile), q != nil, imageorigin.Target(intent.Target)); got != intent.DatabaseID {
 			t.Fatalf("projection %x want %x", got, intent.DatabaseID)
 		}
 		want := map[mdbx.StorageProfileV1]string{mdbx.StorageProfilePrunedV1: "6317868e091283a8d2fb2007246835bcd3d9e4f1dc098d463af05a27ee40e251", mdbx.StorageProfileArchiveV1: "6a1747f720c9b163c061955be41ec41cf2717ee775cc45e23bf79854be0f7611"}
 		if got := fmt.Sprintf("%x", sha3.Sum256(raw)); got != want[profile] {
 			t.Fatalf("profile %v wire digest %s", profile, got)
 		}
+	}
+}
+
+func TestImageRestartTargetAgreementV1(t *testing.T) {
+	intent := testValidImageSourceIntent(mdbx.StorageProfilePrunedV1, false, ImageReplacementNoneV1)
+	cp := testValidCheckpoint(intent, mdbx.TreeProgressPartialV1, false, nil)
+	raw, err := EncodeImageAuthorityEnvelopeV1(testReplayTreeForCheckpoint(cp), cp, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"chain", "genesis", "tip", "height", "work", "unchanged"} {
+		t.Run(field, func(t *testing.T) {
+			tree, err := mdbx.DecodeTreeAuthorityV1(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			target := &tree.Authority.Replay.Target
+			switch field {
+			case "chain":
+				target.ChainID[31] ^= 1
+			case "genesis":
+				target.GenesisHash[31] ^= 1
+			case "tip":
+				target.TipHash[31] ^= 1
+			case "height":
+				target.TipHeight++
+			case "work":
+				target.CumulativeChainwork[39] ^= 1
+			}
+			proposal, err := tree.Encode()
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = ClassifyImageAuthorityBytesV1(proposal, nil)
+			dest := imageorigin.InitialDestination(tree.SourceIntent.Payload, tree.Progress.Payload, byte(intent.Profile), false, imageorigin.Target(*target))
+			if field == "unchanged" {
+				if err != nil || dest != intent.DatabaseID {
+					t.Fatal(err, dest)
+				}
+				return
+			}
+			if !errors.Is(err, errImageEnvelopeInvalid) || dest != ([32]byte{}) {
+				t.Fatal(err, dest)
+			}
+		})
 	}
 }
