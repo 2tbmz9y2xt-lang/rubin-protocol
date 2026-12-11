@@ -2338,6 +2338,21 @@ func TestRunInvalidConfigMempoolLimits(t *testing.T) {
 	}
 }
 
+func TestRunSubminimumReservationKeepsOtherLimitRejection(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	var stderr bytes.Buffer
+	code := run([]string{
+		"--datadir", dir, "--create-store", "--mine-blocks", "1", "--mine-exit",
+		"--storage-reservation-limit", "1", "--mempool-max-txs", "0",
+	}, io.Discard, &stderr)
+	if code != 2 || stderr.String() != "invalid config: mempool_max_txs must be > 0\n" {
+		t.Fatalf("exit=%d stderr=%q, want mempool limit rejection", code, &stderr)
+	}
+	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("datadir changed before mempool limit rejection: %v", err)
+	}
+}
+
 func TestRunMineBlocksExitOK(t *testing.T) {
 	for _, limit := range []string{"default", "zero"} {
 		t.Run(limit, func(t *testing.T) {
@@ -3321,43 +3336,54 @@ func firstLiveMiningReceipt(ctx context.Context, stdout string, wantStatus int, 
 
 func TestRunDevnetWithRPCBindLiveMinerInitErrorLogsStderr(t *testing.T) {
 	const childDir = "RUBIN_NODE_TEST_LIVE_MINER_INIT_ERR_CHILD"
+	const childOffline = "RUBIN_NODE_TEST_LIVE_MINER_INIT_ERR_OFFLINE"
 	if dir := os.Getenv(childDir); dir != "" {
 		prev := newMinerFn
-		newMinerFn = func(*node.ChainState, *node.BlockStore, *node.SyncEngine, node.MinerConfig) (*node.Miner, error) {
+		newMinerFn = func(st *node.ChainState, store *node.BlockStore, sync *node.SyncEngine, cfg node.MinerConfig) (*node.Miner, error) {
+			if cfg.CompleteDASetProvider == nil {
+				return prev(st, store, sync, cfg)
+			}
 			return nil, errors.New("test miner init failed")
 		}
-		code := run(
-			[]string{
-				"--create-store",
-				"--datadir", dir,
-				"--bind", "127.0.0.1:0",
-				"--rpc-bind", "127.0.0.1:0",
-				"--mine-address", strings.Repeat("11", 32),
-			},
-			os.Stdout,
-			os.Stderr,
-		)
+		args := []string{
+			"--create-store", "--datadir", dir, "--bind", "127.0.0.1:0",
+			"--rpc-bind", "127.0.0.1:0", "--mine-address", strings.Repeat("11", 32),
+		}
+		if os.Getenv(childOffline) == "true" {
+			args = append(args, "--mine-blocks", "1")
+		}
+		code := run(args, os.Stdout, os.Stderr)
 		newMinerFn = prev
 		os.Exit(code)
 	}
 
-	dir := filepath.Join(t.TempDir(), "data")
-	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRunDevnetWithRPCBindLiveMinerInitErrorLogsStderr$")
-	cmd.Env = append(os.Environ(), childDir+"="+dir)
-	var receipt mineNextResponse
-	stdout, stderr, err := runChildAfterRunningBanner(t, cmd, func(out string) error {
-		return firstLiveMiningReceipt(t.Context(), out, http.StatusServiceUnavailable, &receipt)
-	})
-	if err != nil {
-		ee, ok := err.(*exec.ExitError)
-		if ok {
-			t.Fatalf("exit code=%d, want 0 (stdout=%s stderr=%s)", ee.ExitCode(), stdout, stderr)
-		}
-		t.Fatalf("unexpected error: %v (stdout=%s stderr=%s)", err, stdout, stderr)
-	}
-	s := stderr
-	if !strings.Contains(s, "rpc: live mining disabled:") || !strings.Contains(s, "test miner init failed") {
-		t.Fatalf("stderr=%q, want live mining disabled + test miner init failed", s)
+	for _, tc := range []struct {
+		name    string
+		offline bool
+	}{{"fresh", false}, {"combined", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "data")
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRunDevnetWithRPCBindLiveMinerInitErrorLogsStderr$")
+			cmd.Env = append(os.Environ(), childDir+"="+dir, childOffline+"="+strconv.FormatBool(tc.offline))
+			var receipt mineNextResponse
+			stdout, stderr, err := runChildAfterRunningBanner(t, cmd, func(out string) error {
+				return firstLiveMiningReceipt(t.Context(), out, http.StatusServiceUnavailable, &receipt)
+			})
+			if err != nil {
+				t.Fatalf("unavailable child: %v (stdout=%q stderr=%q)", err, stdout, stderr)
+			}
+			if !strings.Contains(stderr, "rpc: live mining disabled:") || !strings.Contains(stderr, "test miner init failed") {
+				t.Fatalf("stderr=%q, want live mining disabled + test miner init failed", stderr)
+			}
+			store, err := node.OpenBlockStore(node.BlockStorePath(dir))
+			if err != nil {
+				t.Fatalf("reopen after unavailable mining: %v", err)
+			}
+			height, _, ok, err := store.Tip()
+			if err != nil || ok != tc.offline || (ok && height != 1) {
+				t.Fatalf("unavailable mining changed canonical tip: height=%d present=%v err=%v, want present=%v at height 1 if present", height, ok, err, tc.offline)
+			}
+		})
 	}
 }
 
@@ -4772,9 +4798,14 @@ func checkNoReservationUse(t *testing.T, path string, commandPackage bool) {
 	}
 	for n := range ast.Preorder(file) {
 		switch e := n.(type) {
+		case *ast.FuncDecl:
+			checkMinerConfigAssignments(t, fset, e)
 		case *ast.SelectorExpr:
-			if e.Sel.Name == "ReservationOwner" {
+			switch e.Sel.Name {
+			case "ReservationOwner":
 				t.Errorf("production access to miner reservation owner at %v", fset.Position(e.Sel.Pos()))
+			case "NewOperationReservationOwner":
+				t.Errorf("reservation owner constructed outside startup at %v", fset.Position(e.Sel.Pos()))
 			}
 			if commandPackage && e.Sel.Name == "NewMiner" {
 				t.Errorf("miner factory outside startup wiring at %v", fset.Position(e.Sel.Pos()))
@@ -4782,6 +4813,31 @@ func checkNoReservationUse(t *testing.T, path string, commandPackage bool) {
 		case *ast.KeyValueExpr:
 			if id, ok := e.Key.(*ast.Ident); ok && id.Name == "ReservationOwner" {
 				t.Errorf("miner reservation owner installed outside startup wiring at %v", fset.Position(id.Pos()))
+			}
+		}
+	}
+}
+
+func checkMinerConfigAssignments(t *testing.T, fset *token.FileSet, fn *ast.FuncDecl) {
+	if fn.Recv == nil || fn.Body == nil || len(fn.Recv.List) != 1 {
+		return
+	}
+	recv := fn.Recv.List[0]
+	if len(recv.Names) != 1 || reservationSyntax(t, recv.Type) != "*Miner" {
+		return
+	}
+	cfg := recv.Names[0].Name + ".cfg"
+	for n := range ast.Preorder(fn.Body) {
+		switch e := n.(type) {
+		case *ast.AssignStmt:
+			for _, lhs := range e.Lhs {
+				if reservationSyntax(t, ast.Unparen(lhs)) == cfg {
+					t.Errorf("retained Miner config reassigned at %v", fset.Position(lhs.Pos()))
+				}
+			}
+		case *ast.UnaryExpr:
+			if e.Op == token.AND && reservationSyntax(t, ast.Unparen(e.X)) == cfg {
+				t.Errorf("retained Miner config address escaped at %v", fset.Position(e.Pos()))
 			}
 		}
 	}
