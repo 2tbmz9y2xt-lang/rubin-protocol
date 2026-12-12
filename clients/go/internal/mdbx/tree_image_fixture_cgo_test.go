@@ -3954,3 +3954,55 @@ func TestTreeImageCrossedCatalogIdentityV1(t *testing.T) {
 		})
 	}
 }
+
+func TestTreeOrdinaryReaderEmptyCatalogV1(t *testing.T) {
+	for _, candidate := range []bool{false, true} {
+		for _, extra := range []bool{false, true} {
+			t.Run(fmt.Sprintf("candidate=%t/extra=%t", candidate, extra), func(t *testing.T) {
+				s, _, id := treeNativeStore(t)
+				if extra {
+					mustEnvironment(t, fixtureSeedPrefixRawRow(tiCatalogArmV1(t, s), TreeSchemaV1DBIs()[0], []byte("extra"), []byte{1}))
+				}
+				owner := reservationOwner(t, specRMin)
+				var observed error
+				var present bool
+				first := s.View(func(r *Reader) error {
+					if candidate {
+						selection := CandidateRootParentV1{DatabaseID: id, Generation: 1, Height: 6, Parent: TreeEndpointV1{Kind: TreeEndpointAppliedV1, Height: 5, BlockHash: tdTxid(5), CumulativeChainwork: [40]byte{39: 37}}}
+						observed = owner.WithCandidateRootV1(r, selection, make([]byte, 149), func(scope *CandidateRootScopeV1) error {
+							return scope.WithCandidateValidationV1(4245, func(func() error) error { return scope.QualifyCurrentV1() })
+						})
+					} else {
+						_, present, observed = r.ReadTreeAuthorityV1()
+					}
+					return nil // Even a caller ignoring a native failure cannot mask it.
+				})
+				called := false
+				next := s.View(func(*Reader) error { called = true; return nil })
+				if present {
+					t.Fatal("unexpected authority")
+				}
+				if extra {
+					treeNativeIntegrity(t, observed, operationGet, nil)
+					if called || !sameError(first, observed) || !sameError(next, first) || s.state != storeCLOSED {
+						t.Fatalf("read=%v view=%v next=%v callback=%t state=%v", observed, first, next, called, s.state)
+					}
+					return
+				}
+				if candidate {
+					if !treeSameErrorV1(observed, ErrCandidateSourceUnavailable) {
+						t.Fatalf("candidate: %v", observed)
+					}
+				} else {
+					mustEnvironment(t, observed)
+				}
+				mustEnvironment(t, first)
+				mustEnvironment(t, next)
+				if !called {
+					t.Fatal("empty Store refused next View")
+				}
+				tiRequireOpen(t, s)
+			})
+		}
+	}
+}
