@@ -2412,6 +2412,7 @@ func TestTreeImageEntryOriginPrecedenceV1(t *testing.T) {
 						t.Fatalf("yield %v vs operation %v", refusal, got)
 					}
 					tiRequireOpen(t, s)
+					tiCheckEmptyViewV1(t, s)
 				} else {
 					ev, err := fixtureLargeFault(s, tc.mode, 0, key, run)
 					mustEnvironment(t, err)
@@ -3208,7 +3209,7 @@ func tiDestinationProposal(t *testing.T, name string) []byte {
 }
 
 func TestTreeImageEntryRetainedTargetV1(t *testing.T) {
-	for _, field := range []string{"chain", "genesis", "tip", "height", "work", "zero-chain", "zero-genesis", "outer-sequence", "intent-version", "intent-replacement-mode", "intent-profile", "invalid-lag-disposition", "context-chain", "context-genesis", "unchanged"} {
+	for _, field := range []string{"chain", "genesis", "tip", "height", "work", "zero-chain", "zero-genesis", "outer-sequence", "intent-version", "intent-replacement-mode", "intent-profile", "invalid-lag-disposition", "context-chain", "context-genesis", "embedded-chain", "embedded-genesis", "unchanged"} {
 		t.Run(field, func(t *testing.T) {
 			s, path, id := treeNativeStore(t)
 			o := reservationOwner(t, MinReservationLimit)
@@ -3245,6 +3246,16 @@ func TestTreeImageEntryRetainedTargetV1(t *testing.T) {
 				// Keep both copies identical; only the required LAG disposition is wrong.
 				a.SourceIntent.Payload[4] = 0
 				copy((*imageorigin.Prefix)(a.Progress.Payload).Intent(), a.SourceIntent.Payload)
+			case "embedded-chain", "embedded-genesis":
+				intent := (*imageorigin.Intent)(a.SourceIntent.Payload)
+				embedded := intent.Target()
+				if field == "embedded-chain" {
+					embedded.ChainID[31] ^= 1
+				} else {
+					embedded.GenesisHash[31] ^= 1
+				}
+				intent.SetTarget(embedded)
+				copy((*imageorigin.Prefix)(a.Progress.Payload).Intent(), intent[:])
 			case "context-chain", "context-genesis":
 				intent := (*imageorigin.Intent)(a.SourceIntent.Payload)
 				fieldBytes := intent.ContextChainID()
@@ -4047,4 +4058,93 @@ func TestTreeImageCrossedRangeOrderV1(t *testing.T) {
 	if empty || !sameError(err, fault) || !reflect.DeepEqual(got, want) {
 		t.Fatalf("crossed empty=%t error=%v walk=%v, want %v", empty, err, got, want)
 	}
+}
+
+func TestTreeImageTailInequalityV1(t *testing.T) {
+	for _, installed := range []bool{false, true} {
+		for miss := -1; miss < 18; miss++ {
+			n := 0
+			observe := func() (bool, error) { same := n != miss; n++; return same, nil }
+			ops := treeImageReadOpsV1{
+				oldEqual:       func(DBI, []byte) (bool, error) { return !installed, nil },
+				newEqual:       func(DBI, []byte, []byte) (bool, error) { return installed, nil },
+				familyCounts:   func() (bool, bool, error) { return !installed, installed, nil },
+				newAbsentEqual: func(DBI, []byte) (bool, error) { return observe() },
+				rangeEmpty:     func(uint8, []byte) (bool, error) { return observe() },
+			}
+			old, next, err := evalImageTailP5V1(nil, ops, true, true)
+			mustEnvironment(t, err)
+			if n != 18 || old != (miss < 0 && !installed) || next != (miss < 0 && installed) {
+				t.Fatalf("installed=%t miss=%d reads=%d OLD=%t NEW=%t", installed, miss, n, old, next)
+			}
+		}
+	}
+}
+
+func TestTreeImageFinalBindingOrderV1(t *testing.T) {
+	for _, variant := range []string{"matching", "lag-only", "equal-foreign"} {
+		t.Run(variant, func(t *testing.T) { tiFinalBindingOrderV1(t, variant) })
+	}
+}
+
+func tiFinalBindingPairV1(t *testing.T, id [32]byte, good []TreeImageRecordV1, variant string) TreeImageRecordV1 {
+	t.Helper()
+	pair := good[5]
+	if variant != "matching" {
+		pair.Rows[1].Literal = tiPreGenesisBinding(t, id, [32]byte{1}, [32]byte{})
+		if variant == "equal-foreign" {
+			pair.Rows[0].Literal = bytes.Clone(pair.Rows[1].Literal)
+		}
+	}
+	return pair
+}
+
+func tiFinalBindingOrderV1(t *testing.T, variant string) {
+	s, path, id := treeNativeStore(t)
+	o := reservationOwner(t, MinReservationLimit)
+	k0, k1, k3 := tiReadBaseMeta(t, s)
+	auth := tiQualified(t, StorageProfilePrunedV1)
+	good := tiCgoStream(t, id, [32]byte{1}, [32]byte{2})
+	pair := tiFinalBindingPairV1(t, id, good, variant)
+	pub := tiFirstInstallPub(auth, good, nil)
+	pass, gets, delta := 0, 0, -1
+	var refusal error
+	pub.Replay = func(_ *Reader, yield func(TreeImageRecordV1) error) error {
+		pass++
+		if pass != 4 {
+			return tiYieldStream(good, yield)
+		}
+		if err := tiYieldStream(good[:5], yield); err != nil {
+			return err
+		}
+		before := gets
+		refusal = yield(pair)
+		delta = gets - before
+		return refusal
+	}
+	var out tiOutcome
+	var ev SelectedDamageEvidence
+	var probeErr error
+	_, err := FixturePairReadObservation(s, func(site uint32) {
+		if site == 1 {
+			gets++
+		}
+	}, func() {
+		ev, probeErr = FixtureSelectedDamage(s, o, SelectedDamageProbeOnly, 0, nil, func() { out = tircCallPublicationV1(s, o, 0, pub) })
+	})
+	mustEnvironment(t, err)
+	mustEnvironment(t, probeErr)
+	if variant == "matching" {
+		if delta != 2 || ev.Commits != 1 {
+			t.Fatal(delta, ev)
+		}
+		tiAssertFirstInstallCommitted(t, s, o, path, out, pass, auth, id, [32]byte{1}, [32]byte{2}, k0, k1, k3, true)
+		return
+	}
+	entryTerminalV1(t, s, o, out, CommitTruthOld, UpdateStageWriteStartedDefinitelyPrecommit)
+	tiInvalidBatch(t, refusal)
+	if pass != 4 || delta != 0 || ev.Commits != 0 || !sameError(refusal, out.r.err) {
+		t.Fatal(pass, delta, ev, refusal, out.r.err)
+	}
+	tiVerifyReopenEmpty(t, path, id, k0, k1, k3)
 }

@@ -4,6 +4,7 @@ package mdbx
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -1179,6 +1180,19 @@ func tiAdmissionBufferAliasing(t *testing.T) {
 }
 
 func tiAdmissionConcurrentReaderFailure(t *testing.T) {
+	// Bound even the drain of an expired Reader: the operation can still hold
+	// the Store lock, so a timed-out in-process cleanup cannot safely close it.
+	const child = "RUBIN_TEST_IMAGE_READER_DRAIN"
+	if os.Getenv(child) != "1" {
+		ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.v", "-test.timeout=40s", "-test.run=^"+strings.ReplaceAll(t.Name(), "/", "$/^")+"$")
+		cmd.Env = append(cmd.Environ(), child+"=1")
+		if output, err := cmd.CombinedOutput(); err != nil || !bytes.Contains(output, []byte("--- PASS: "+t.Name()+" ")) {
+			t.Fatalf("Reader drain child: %v\n%s", err, output)
+		}
+		return
+	}
 	auth := tiQualified(t, StorageProfilePrunedV1)
 	for _, unwind := range []bool{false, true} {
 		name := "return"
@@ -2025,6 +2039,7 @@ func TestTreeImageFundBeforeCloneV1(t *testing.T) {
 		if got := tiReturned(t, out); !sameError(got, errOperationReservationCapacity) || n != 0 || !bytes.Equal(a, before) {
 			t.Fatalf("unfunded copy=%t passes=%d err=%v", !bytes.Equal(a, before), n, got)
 		}
+		tiCheckEmptyViewV1(t, s)
 	}
 	s, _, id := treeNativeStore(t)
 	a := tiMaxSizedFirstInstallAuthority(t)
@@ -2038,6 +2053,7 @@ func TestTreeImageFundBeforeCloneV1(t *testing.T) {
 	if n != 0 || a[0] != first {
 		t.Fatalf("malformed authority: copied=%t passes=%d", a[0] != first, n)
 	}
+	tiCheckEmptyViewV1(t, s)
 }
 
 func tiRefusedCloneMatrixV1(t *testing.T) {
@@ -2059,14 +2075,20 @@ func tiRefusedCloneMatrixV1(t *testing.T) {
 			s, path, _ := treeNativeStore(t)
 			o, replays := reservationOwner(t, MinReservationLimit), 0
 			first := row.auth[0]
-			out := tiCallAccount(s, o, LaneOperation, 0, func(a *OperationAccount) func(*Reader) (TreeImagePublicationV1, error) {
-				return func(*Reader) (TreeImagePublicationV1, error) {
-					if row.closeHold {
-						a.shared.origin.close(a.shared)
+			run := func() tiOutcome {
+				return tiCallAccount(s, o, LaneOperation, 0, func(a *OperationAccount) func(*Reader) (TreeImagePublicationV1, error) {
+					return func(*Reader) (TreeImagePublicationV1, error) {
+						if row.closeHold {
+							a.shared.origin.close(a.shared)
+						}
+						return TreeImagePublicationV1{Tag: row.tag, Authority: row.auth, RecordLimit: 6, Replay: func(*Reader, func(TreeImageRecordV1) error) error { replays++; return nil }}, nil
 					}
-					return TreeImagePublicationV1{Tag: row.tag, Authority: row.auth, RecordLimit: 6, Replay: func(*Reader, func(TreeImageRecordV1) error) error { replays++; return nil }}, nil
-				}
-			})
+				})
+			}
+			out := run()
+			if len(row.auth) == MaxMetadataBytes {
+				tiMaxRefusalCostV1(t, out, run)
+			}
 			if row.closeHold {
 				out.r.tuple(t, 1, 1, -1)
 				if !out.returned || out.recovered != nil || any(out.r.err) != any(errOperationReservationInput) {
@@ -2076,8 +2098,12 @@ func tiRefusedCloneMatrixV1(t *testing.T) {
 				tiInvalidBatch(t, tiReturned(t, out))
 			}
 			// The clone-site marker cannot observe copies made by the borrowed decoder.
-			if len(row.auth) == MaxMetadataBytes && out.allocated >= uint64(MaxMetadataBytes) {
-				t.Fatalf("pre-funding refusal allocated %d bytes, want < %d", out.allocated, MaxMetadataBytes)
+			if len(row.auth) == MaxMetadataBytes {
+				// A direct, repeated inspection avoids attributing unrelated
+				// allocations during the concurrent public call to the decoder.
+				if allocs := testing.AllocsPerRun(10, func() { _, _, _ = inspectImageAuthorityV1(row.tag, row.auth) }); allocs != 0 {
+					t.Fatalf("maximum decoder allocations: %v", allocs)
+				}
 			}
 			if replays != 0 || row.auth[0] != first {
 				t.Fatalf("refused authority: replays=%d copied=%t", replays, row.auth[0] != first)
@@ -2186,6 +2212,7 @@ func tiPublicBudgetSequenceV1(t *testing.T, auth []byte) {
 		if got := tiReturned(t, out); any(got) != any(errOperationReservationCapacity) || n != 1 {
 			t.Fatalf("window %d: %v replays=%d", window, got, n)
 		}
+		tiCheckEmptyViewV1(t, s)
 	}
 }
 
@@ -2201,4 +2228,66 @@ func TestTreeImageQualifiedInspectionV1(t *testing.T) {
 			t.Fatalf("profile %v: inspection allocated %v times", profile, allocs)
 		}
 	}
+}
+
+func tiCheckEmptyViewV1(t *testing.T, s *Store) {
+	t.Helper()
+	called := false
+	mustEnvironment(t, s.View(func(r *Reader) error {
+		called = true
+		_, present, err := r.ReadTreeAuthorityV1()
+		if present {
+			return errors.New("unexpected authority after refusal")
+		}
+		return err
+	}))
+	if !called {
+		t.Fatal("next View never ran")
+	}
+}
+
+// Keep the bytes and their fingerprint intact; vary only the result of
+// inspecting the owned copy to isolate both defensive revalidation guards.
+func TestTreeImageOwnedQualificationV1(t *testing.T) {
+	const child = "RUBIN_TEST_IMAGE_OWNED_RESULT"
+	if os.Getenv(child) != "1" {
+		const file = "tree_image_cgo.go"
+		raw, err := os.ReadFile(file)
+		mustEnvironment(t, err)
+		const site = "origin, destination, ok := inspectImageAuthorityV1(1, authorityBytes)"
+		if bytes.Count(raw, []byte(site)) != 1 {
+			t.Fatal("owned inspection site")
+		}
+		probe := site + `; switch len(authorityBytes) { case 1239: ok=false; case 1247: destination[31]^=1 }`
+		tiRunOverlayChildV1(t, child, file, bytes.Replace(raw, []byte(site), []byte(probe), 1))
+		return
+	}
+	for _, profile := range []StorageProfileV1{StorageProfilePrunedV1, StorageProfileArchiveV1} {
+		s, _, id := treeNativeStore(t)
+		n := 0
+		pub := tiFirstInstallPub(tiQualified(t, profile), tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &n)
+		out := tiCall(s, reservationOwner(t, MinReservationLimit), LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
+		tiInvalidBatch(t, tiReturnedCharged(t, out))
+		if n != 0 {
+			t.Fatalf("unqualified owned copy reached Replay %d times", n)
+		}
+		tiCheckEmptyViewV1(t, s)
+	}
+}
+
+// Keep the full-call byte ceiling as well as direct decoder observation.
+// A single noisy process-wide sample is inconclusive; a descriptor-sized
+// copy on every attempt must still fail, including outside inspection.
+func tiMaxRefusalCostV1(t *testing.T, out tiOutcome, run func() tiOutcome) {
+	t.Helper()
+	for attempt := 1; attempt <= 3; attempt++ {
+		tiInvalidBatch(t, tiReturned(t, out))
+		if out.allocated < uint64(MaxMetadataBytes) {
+			return
+		}
+		if attempt < 3 {
+			out = run()
+		}
+	}
+	t.Fatalf("pre-funding refusal allocated at least %d bytes on all three attempts", MaxMetadataBytes)
 }
