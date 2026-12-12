@@ -1962,16 +1962,12 @@ func testImageFailedWrite(t *testing.T) {
 			f.onClose(0, func() {
 				inHook = requestWithin(lifecycleWatchdog/2, round, context.Background(), f.ids[0], 2, imageTestByteLimit)
 			})
-			free := false
-			writeErr := &imageTextHookError{sync.OnceFunc(func() {
-				if free = f.peers[0].writeMu.TryLock(); free {
-					f.peers[0].writeMu.Unlock()
-				}
-			})}
+			held := "not probed"
+			writeErr := &imageTextHookError{sync.OnceFunc(func() { held = heldLocks(f.peers[0]) })}
 			f.wires[0].armStallAfter(skip).release <- writeErr
 			requireEqual(t, f.request(round, context.Background(), 0, 1), imageResult{expectedImageQuery(1, 1), writeErr}, "failed write")
 			requireImageResult(t, inHook, 2, 2, net.ErrClosed, "request on the same session in the close hook")
-			require(t, free, "writeMu held in the post-write section of the failed write")
+			requireEqual(t, held, "", "mutexes held when the failed write's error text is read")
 			f.requireFirstHeaderOnly(t, 0, skip != 0)
 			requireEqual(t, f.conns[0].socketCalls(), [3]int{1 + skip, 1 + skip, 1}, "write deadlines, writes and closes after the request in the close hook")
 			f.requireFault(t, 0, 1, "image test write failure", "after the failed write")

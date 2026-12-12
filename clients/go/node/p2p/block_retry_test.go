@@ -221,6 +221,36 @@ func lastErrorNow(p *peer) string {
 	return p.state.LastError
 }
 
+// heldLocks names the mutexes of p and of its service that cannot be taken right now.
+func heldLocks(p *peer) (held string) {
+	for _, lock := range []struct {
+		name string
+		mu   interface {
+			TryLock() bool
+			Unlock()
+		}
+	}{{"writer", &p.writeMu}, {"state", &p.stateMu}, {"retry", &p.retryMu}, {"peers", &p.service.peersMu}, {"requester", &p.service.imageRequester.mu}} {
+		if !lock.mu.TryLock() {
+			held += lock.name + " "
+			continue
+		}
+		lock.mu.Unlock()
+	}
+	return held
+}
+
+// retryPhaseNow reads the slot's phase without waiting for the retry mutex; 0xff stands for a held mutex or no slot.
+func retryPhaseNow(p *peer) blockRetryPhase {
+	if !p.retryMu.TryLock() {
+		return 0xff
+	}
+	defer p.retryMu.Unlock()
+	if p.retry == nil {
+		return 0xff
+	}
+	return p.retry.phase
+}
+
 func requireCallReturns(t *testing.T, label string, call func()) {
 	t.Helper()
 	done := make(chan error, 1)
@@ -436,30 +466,25 @@ func TestBlockRetrySend(t *testing.T) {
 	})
 	t.Run("send_failure_closes_peer", func(t *testing.T) {
 		p, conn := blockRetryPeer(blockRetryService(t, nil), "block-retry-peer")
-		sentinel := errors.New("block retry sentinel write failure")
-		phaseInWrite, writerAtClose, lastAtClose := blockRetryPhase(0xff), "not probed", "not probed" // the assertions below fail unless the probes ran
+		const text = "image test write failure"
+		phases, held, lastAtClose := [3]blockRetryPhase{0xff, 0xff, 0xff}, [2]string{"not probed", "not probed"}, "not probed" // the assertions below fail unless the probes ran
+		sentinel := &imageTextHookError{func() { phases[1], held[0] = retryPhaseNow(p), heldLocks(p) }}
 		conn.writeHook = func([]byte) (int, error) {
-			p.retryMu.Lock()
-			phaseInWrite = p.retry.phase
-			p.retryMu.Unlock()
+			phases[0] = retryPhaseNow(p)
 			return 0, sentinel
 		}
-		conn.closeHook = func() {
-			writerAtClose, lastAtClose = "held", lastErrorNow(p)
-			if p.writeMu.TryLock() {
-				p.writeMu.Unlock()
-				writerAtClose = "free"
-			}
-		}
-		requireEqual(t, p.armBlockRetry(hash, blockRetryReleased(), time.Now()), blockRetryArmed, "arm result")
-		waitBlockRetryAbsent(t, p, "the waiter ending after the send failure")
-		requireEqual(t, lastAtClose, sentinel.Error(), "last error read from the connection Close")
+		conn.closeHook = func() { phases[2], held[1], lastAtClose = retryPhaseNow(p), heldLocks(p), lastErrorNow(p) }
+		notify := make(chan struct{})
+		slot := armBlockRetrySlot(t, p, hash, notify, time.Now())
+		close(notify)
+		waitBlockRetryDone(t, slot, "the waiter ending after the send failure")
+		requireEqual(t, lastAtClose, text, "last error read from the connection Close")
 		written, closes := conn.snapshot()
 		state := p.snapshotState()
-		require(t, state.LastError == sentinel.Error() && state.BanScore == 0 && closes == 1 && len(written) == 24 && blockRetrySlotOf(p) == nil,
-			"lastError=%q ban=%d closes=%d written=%d slot=%v, want the sentinel, no ban, one Close, one header attempt, no slot", state.LastError, state.BanScore, closes, len(written), blockRetrySlotOf(p) != nil)
-		requireEqual(t, phaseInWrite, blockRetryWaiting, "phase observed inside the failing write")
-		requireEqual(t, writerAtClose, "free", "writer mutex state probed from the connection Close")
+		require(t, state.LastError == text && state.BanScore == 0 && closes == 1 && len(written) == 24 && blockRetrySlotOf(p) == nil,
+			"lastError=%q ban=%d closes=%d written=%d slot=%v, want the write error's text, no ban, one Close, one header attempt, no slot", state.LastError, state.BanScore, closes, len(written), blockRetrySlotOf(p) != nil)
+		requireEqual(t, phases, [3]blockRetryPhase{blockRetryWaiting, blockRetryWaiting, blockRetryWaiting}, "slot phase read without waiting for the retry mutex in the failing write, in the error text read and in the Close")
+		requireEqual(t, held, [2]string{}, "mutexes held in the error text read and in the connection Close")
 		requireReturned(t, lifecycleClose(p.service), "Close")
 	})
 	t.Run("own_closed_write_closes_peer", func(t *testing.T) {

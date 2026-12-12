@@ -972,8 +972,9 @@ func testImageTerminalHooks(t *testing.T) {
 	for _, terminal := range []string{"peer exit", "round close", "service close", "receive pass"} {
 		t.Run(terminal, inImageBubble(func(t *testing.T) { checkImageTerminalHooks(t, terminal) }))
 	}
-	t.Run("write failure", func(t *testing.T) { checkImageTransportEndHooks(t, false) })
-	t.Run("write refusal", func(t *testing.T) { checkImageTransportEndHooks(t, true) })
+	for _, end := range []string{"write failure", "write refusal", "frame refused by the message size cap"} {
+		t.Run(end, func(t *testing.T) { checkImageTransportEndHooks(t, end) })
+	}
 	t.Run("Done notification after service close", inImageBubble(testImageDoneNotificationAfterClose))
 	t.Run("Done notifications stop on close", testImageDoneSignalsStopOnClose)
 	t.Run("Done closes during registration", testImageDoneDuringRegistration)
@@ -1113,10 +1114,10 @@ func checkImageTerminalHooks(t *testing.T, terminal string) {
 	requireEqual(t, inst.timer.Stop(), false, "directly owned timer stopped at retirement")
 }
 
-// checkImageTransportEndHooks ends a request by its own failed write, or by the refusal behind another frame's failed
-// write, under contexts whose stop re-enters Receive for an unassigned start and counts a Receive that could not
-// return while the stop ran.
-func checkImageTransportEndHooks(t *testing.T, refused bool) {
+// checkImageTransportEndHooks ends a request by its own failed write, by the refusal behind another frame's failed
+// write, or by the message size cap refusing its frame before the connection, under contexts whose stop re-enters
+// Receive for an unassigned start and counts a Receive that could not return while the stop ran.
+func checkImageTransportEndHooks(t *testing.T, end string) {
 	f := newImageTestFixture(t, 2)
 	ctx, owner := newImageHookCtx(), newImageHookCtx()
 	round := f.roundCtx(t, owner, imageTestLimits(), 0)
@@ -1129,28 +1130,41 @@ func checkImageTransportEndHooks(t *testing.T, refused bool) {
 	}
 	ctx.onStop, owner.onStop = stop, stop
 	want, leases, stall := error(net.ErrClosed), f.leases(), f.wires[0].armStallAfter(0)
-	release := func() { stall.release <- syscall.EPIPE }
-	if refused {
+	release, cfg := func() { stall.release <- syscall.EPIPE }, &f.s.cfg.PeerRuntimeConfig
+	usual := cfg.MaxMessageSize
+	switch end {
+	case "write failure":
+		want = syscall.EPIPE
+	case "write refusal":
 		release()
 		requireEqual[error](t, f.peers[0].sendOptional(messageGetAddr, nil), syscall.EPIPE, "optional frame failed by the connection")
+	default:
+		want, cfg.MaxMessageSize = nil, 119
+	}
+	done := (<-chan imageResult)(nil)
+	if end == "write failure" {
+		done = f.goRequest(round, ctx, 0, 1)
+		requireChannelClosed(t, stall.entered, "write of the request")
+	} else {
 		f.peers[0].writeMu.Lock()
 		release = sync.OnceFunc(f.peers[0].writeMu.Unlock)
 		defer release()
-	} else {
-		want = syscall.EPIPE
-	}
-	done := f.goRequest(round, ctx, 0, 1)
-	if refused {
+		done = f.goRequest(round, ctx, 0, 1)
 		f.waitAdmitted(t, 0, 1, "request waiting for writeMu")
-	} else {
-		requireChannelClosed(t, stall.entered, "write of the request")
 	}
 	original := f.instance(1)
 	req := f.lockRequester()
 	stoppers := original.signalStops
 	req.mu.Unlock()
 	release()
-	requireImageResult(t, awaitImageResult(t, done, "request ended by the transport"), 1, 1, want, "request ended by the transport")
+	got := awaitImageResult(t, done, "request ended by the transport")
+	if cfg.MaxMessageSize = usual; want == nil {
+		require(t, got.err != nil && got.err.Error() == "message exceeds cap", "request refused by the message size cap ended with %v", got.err)
+		want = got.err
+		requireEqual(t, f.conns[0].socketCalls(), [3]int{0, 0, 1}, "write deadlines, writes and closes after the cap refusal")
+		f.requireFault(t, 0, 1, "message exceeds cap", "after the cap refusal")
+	}
+	requireImageResult(t, got, 1, 1, want, "request ended by the transport")
 	require(t, stops.Load() == 0, "context stop calls at the transport end = %d, Receive blocked in %d of them; want no call", stops.Load(), blocked.Load())
 	requireEqual(t, original.ref.Load(), (*imageInstance)(nil), "instance held by the context callbacks after the transport end")
 	requireEqual(t, [3]bool{stoppers[0](), stoppers[1](), original.timer.Stop()}, [3]bool{}, "request notification, round notification and timer still armed after the transport end")

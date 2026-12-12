@@ -57,16 +57,6 @@ type asHookError struct{ hook func() }
 func (e *asHookError) Error() string { return "error that unwinds when classified" }
 func (e *asHookError) As(any) bool   { e.hook(); return false }
 
-// managerLastError returns the last error the peer manager holds for addr.
-func managerLastError(s *Service, addr string) string {
-	for _, state := range s.cfg.PeerManager.Snapshot() {
-		if state.Addr == addr {
-			return state.LastError
-		}
-	}
-	return "peer not in the peer manager"
-}
-
 // directWriteRefused reads the direct senders' refusal bit with the writer mutex held.
 func directWriteRefused(p *peer) bool {
 	p.writeMu.Lock()
@@ -286,6 +276,7 @@ func TestPeerWriteAtFrameBoundary(t *testing.T) {
 		{"saved connection refusal", messageGetAddr, nil, 0, fmt.Errorf("write: %w", syscall.ECONNREFUSED), true, true},
 		{"closed descriptor", messageGetAddr, nil, 0, os.ErrClosed, true, true},
 		{"closed network connection", messageGetAddr, nil, 0, net.ErrClosed, true, true},
+		{"closed network connection text without its identity", messageGetAddr, nil, 0, errors.New(net.ErrClosed.Error()), true, false},
 		{"end of stream", messageGetAddr, nil, 0, io.EOF, true, true},
 		{"truncated stream", messageGetAddr, nil, 0, io.ErrUnexpectedEOF, true, true},
 		{"native unexpected EOF", messageGetAddr, nil, 0, &net.OpError{Op: "write", Net: "tcp", Err: io.ErrUnexpectedEOF}, true, true},
@@ -481,6 +472,27 @@ func TestPeerWriteSuccessfulDirectRetry(t *testing.T) {
 func TestPeerWriteSameAddressReplacement(t *testing.T) {
 	t.Run("returned error", func(t *testing.T) { testPeerWriteSameAddressReplacement(t, false) })
 	t.Run("interrupted write", func(t *testing.T) { testPeerWriteSameAddressReplacement(t, true) })
+	t.Run("registered during a direct write that then fails", func(t *testing.T) {
+		f, round := newImageRound(t, 1, 0)
+		old, stall := f.peers[0], f.wires[0].armStallAfter(0)
+		done := f.goRequest(round, context.Background(), 0, 1)
+		requireChannelClosed(t, stall.entered, "write of the original request")
+		newer := f.addSession(t, f.ids[0], "192.0.2.81:9")
+		replacement := f.peers[newer]
+		_ = replacement.bumpBan(2, "replacement diagnostic")
+		want, atClose := replacement.snapshotState(), "original connection not closed"
+		f.onClose(0, func() { atClose = lastErrorNow(old) })
+		stall.release <- syscall.EPIPE
+		requireImageResult(t, awaitImageResult(t, done, "original request"), 1, 1, syscall.EPIPE, "original request")
+		requireImageResult(t, f.request(round, context.Background(), 0, 2), 2, 2, net.ErrClosed, "request through the original session")
+		requireImageResult(t, f.request(f.round(t, imageTestLimits(), newer), context.Background(), newer, 3), 1, 3, nil, "request through the replacement")
+		f.requireFrames(t, newer, "replacement", expectedImageQuery(1, 3))
+		requireEqual(t, [2][3]int{f.conns[0].socketCalls(), f.conns[newer].socketCalls()}, [2][3]int{{1, 1, 1}, {2, 2, 0}}, "write deadlines, writes and closes of the original connection and of the replacement")
+		requireEqual(t, [2]string{atClose, lastErrorNow(old)}, [2]string{syscall.EPIPE.Error(), syscall.EPIPE.Error()}, "original session's last error in its close and after it")
+		registered := managerStates(f.h, f.ids[0])
+		require(t, want.BanScore == 2 && replacement.snapshotState() == want && len(registered) == 1 && registered[0] == want,
+			"replacement state %+v and peer manager entries %+v, want %+v in both", replacement.snapshotState(), registered, want)
+	})
 }
 
 func testPeerWriteSameAddressReplacement(t *testing.T, interrupted bool) {
@@ -573,9 +585,19 @@ func TestPeerWritePublicationUnderLock(t *testing.T) {
 	})
 	t.Run("connection failure after an ordinary frame refused before the connection", func(t *testing.T) {
 		f, round := newImageRound(t, 1, 0)
-		p, conn, managerAtClose := f.peers[0], f.conns[0], "not probed"
-		addr := p.addr()
-		f.onClose(0, func() { managerAtClose = managerLastError(f.s, addr) })
+		p, conn := f.peers[0], f.conns[0]
+		states := func() (got [2]node.PeerState) { // the peer's own state, then its only peer manager entry
+			if registered := managerStates(f.h, p.addr()); len(registered) == 1 {
+				got[1] = registered[0]
+			}
+			got[0] = p.snapshotState()
+			return got
+		}
+		_ = p.bumpBan(2, "earlier diagnostic")
+		want := p.snapshotState()
+		require(t, want.BanScore == 2 && want.HandshakeComplete && states() == [2]node.PeerState{want, want}, "seeded peer state and peer manager entry %+v", states())
+		atClose, held := [2]node.PeerState{}, "not probed"
+		f.onClose(0, func() { atClose, held = states(), heldLocks(p) })
 		err := p.send("", nil)
 		require(t, err != nil && err.Error() == "invalid command length", "ordinary frame error=%v, want the command length refusal", err)
 		requireEqual(t, p.send(messagePing, nil), net.ErrClosed, "ordinary sender after the refused frame")
@@ -585,8 +607,9 @@ func TestPeerWritePublicationUnderLock(t *testing.T) {
 		requireImageResult(t, f.request(round, context.Background(), 0, 2), 2, 2, net.ErrClosed, "IMAGE request after the failed one")
 		requireEqual(t, conn.socketCalls(), [3]int{1, 1, 1}, "write deadlines, writes and closes after both IMAGE requests")
 		requireEqual(t, len(f.wires[0].bytes()), 0, "accepted bytes after both IMAGE requests")
-		f.requireFault(t, 0, 1, syscall.EPIPE.Error(), "after both IMAGE requests")
-		requireEqual(t, [2]string{managerAtClose, managerLastError(f.s, addr)}, [2]string{syscall.EPIPE.Error(), syscall.EPIPE.Error()}, "last error held by the peer manager in the close and after the refused request")
+		requireEqual(t, held, "", "mutexes held in the close by the failed request")
+		want.LastError = syscall.EPIPE.Error()
+		requireEqual(t, [2][2]node.PeerState{atClose, states()}, [2][2]node.PeerState{{want, want}, {want, want}}, "peer state and peer manager entry in the close and after the refused request")
 	})
 	t.Run("no classification of a required or partial frame error", func(t *testing.T) {
 		f, round := newImageRound(t, 1, 0)

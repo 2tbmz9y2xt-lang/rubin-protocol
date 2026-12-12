@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -564,9 +565,11 @@ func testImageFailedWriteUnwinds(t *testing.T) {
 		t.Run(tc.name(), inImageBubble(func(t *testing.T) { testImageRefusalAfterFailedWrite(t, tc) }))
 	}
 	for _, tc := range []imageRetirementUnwindCase{
-		{"panic in the body retirement after a connection error", false, 0},
-		{"Goexit in the body retirement after a connection error", true, 0},
-		{"panic in the body retirement after a frame refused before the connection", false, 119},
+		{"panic in the body retirement after a connection error", false, 0, nil},
+		{"Goexit in the body retirement after a connection error", true, 0, nil},
+		{"panic in the body retirement after a broken pipe", false, 0, syscall.EPIPE},
+		{"Goexit in the body retirement after a broken pipe", true, 0, syscall.EPIPE},
+		{"panic in the body retirement after a frame refused before the connection", false, 119, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) { testImageRetirementUnwindAfterFrameError(t, tc) })
 	}
@@ -597,21 +600,26 @@ type imageRetirementUnwindCase struct {
 	name   string
 	goexit bool
 	cap    uint32
+	cause  error
 }
 
 // testImageRetirementUnwindAfterFrameError unwinds the body retirement that follows a frame write error; a zero cap
-// leaves the frame to fail on the connection, a non-zero cap refuses it before the connection.
+// leaves the frame to fail on the connection with cause, or with an error that probes when its text is read, and a
+// non-zero cap refuses it before the connection.
 func testImageRetirementUnwindAfterFrameError(t *testing.T, tc imageRetirementUnwindCase) {
 	f := newBodyTestFixture(t, 0, 0)
 	f.round(t, bodyTestLimits(), 0)
 	round := f.imageTestFixture.round(t, imageTestLimits(), 0, 1)
 	wantText, wantCalls, cfg := "message exceeds cap", [3]int{0, 0, 1}, &f.s.cfg.PeerRuntimeConfig
 	usual := cfg.MaxMessageSize
-	var writeErr error
-	atText := "error text not read"
-	if tc.cap != 0 {
+	writeErr, atText := tc.cause, "error text not read"
+	switch {
+	case tc.cap != 0:
 		cfg.MaxMessageSize = tc.cap
-	} else {
+	case writeErr != nil:
+		wantText = writeErr.Error()
+	default:
+		wantText = "image test write failure"
 		writeErr = &imageTextHookError{sync.OnceFunc(func() {
 			snapshot, req := f.unwindCloseSnapshot(round), f.s.imageRequester
 			if snapshot.err != nil || !req.mu.TryLock() {
@@ -621,7 +629,9 @@ func testImageRetirementUnwindAfterFrameError(t *testing.T, tc imageRetirementUn
 			atText = fmt.Sprintf("current=%v indexed=%d pending=%v", currentLocked(req, imageTestAnchor, 1) != nil, len(f.peers[0].imageSession.currentByID), snapshot.pending)
 			req.mu.Unlock()
 		})}
-		wantText, wantCalls = "image test write failure", [3]int{1, 1, 1}
+	}
+	if writeErr != nil {
+		wantCalls = [3]int{1, 1, 1}
 		f.wires[0].armStallAfter(0).release <- writeErr
 	}
 	var inst *imageInstance
@@ -638,7 +648,7 @@ func testImageRetirementUnwindAfterFrameError(t *testing.T, tc imageRetirementUn
 	cfg.MaxMessageSize = usual
 	if writeErr != nil {
 		requireImageResult(t, next, 2, 2, net.ErrClosed, "request after the connection error")
-		requireEqual(t, atText, "current=false indexed=0 pending=[0 0]", "failed write's registration and pending bytes when its error text is read")
+		require(t, tc.cause != nil || atText == "current=false indexed=0 pending=[0 0]", "failed write's registration and pending bytes when its error text is read: %s", atText)
 	} else {
 		wantCalls[2] = 2
 		require(t, next.q == expectedImageQuery(2, 2) && next.err != nil && next.err.Error() == wantText, "request after the frame refused before the connection: %+v, want the second query and %q", next, wantText)
