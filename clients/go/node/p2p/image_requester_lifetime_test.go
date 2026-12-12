@@ -759,8 +759,17 @@ func checkImageReplyAgainstRefusal(t *testing.T, probe, replyFirst bool) {
 	deliver(0, taken)
 	token := take(0, taken)
 	send(0, sibling, nil)
+	blockRetryService(t, f.s)
+	lease, err := f.s.inboundBudget.tryReserveOrSubscribeBefore(1, time.Time{})
+	must(t, err, "inbound budget lease")
+	t.Cleanup(lease.Release)
+	f.peers[0].bindCompactOutstandingLease(lease)
+	slot := armBlockRetrySlot(t, f.peers[0], hash, blockRetryReleased(), time.Now()) // a SENT re-request for the body hash the requests carry
+	waitBlockRetrySent(t, f.peers[0])
 	f.failOptionalWrite(t, 0)
 	calls, accepted, p := f.conns[0].socketCalls(), len(f.wires[0].bytes()), f.peers[0]
+	neighbours := observeNeighbours(p)
+	require(t, neighbours.slot == slot && neighbours.sent && neighbours.live && neighbours.lease == lease && neighbours.leaseActive && neighbours.sessionTransport == p, "other owners' work before the request: %+v", neighbours)
 	p.writeMu.Lock()
 	unlock := sync.OnceFunc(p.writeMu.Unlock)
 	defer unlock()
@@ -793,6 +802,18 @@ func checkImageReplyAgainstRefusal(t *testing.T, probe, replyFirst bool) {
 	}
 	requireEqual(t, f.conns[0].socketCalls(), calls, "write deadlines, writes and closes behind the failed optional frame")
 	requireEqual(t, len(f.wires[0].bytes()), accepted, "accepted bytes behind the failed optional frame")
+	requireEqual(t, observeNeighbours(p), neighbours, "peer state, re-request slot, compact budget lease and IMAGE session after the request ended")
+	p.disposeBlockRetry(hash)
+	waitBlockRetryDone(t, slot, "disposed SENT slot")
+	require(t, !directRetry(t, p, [32]byte{0xe5}), "re-request behind the failed optional frame completed a send")
+	next := uint64(4)
+	if !replyFirst {
+		next = 5
+	}
+	send(0, query(next, 5), net.ErrClosed)
+	neighbours.slot, neighbours.sent, neighbours.live = nil, false, false
+	requireEqual(t, observeNeighbours(p), neighbours, "peer state, compact budget lease and IMAGE session after the refused re-request and the refused request")
+	requireEqual(t, f.conns[0].socketCalls(), calls, "write deadlines, writes and closes after the refused re-request and the refused request")
 	take(1, earlier)
 	if replyFirst {
 		take(0, q)

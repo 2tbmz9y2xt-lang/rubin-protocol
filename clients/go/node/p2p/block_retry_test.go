@@ -143,6 +143,41 @@ func observePeer(p *peer) (got peerObservation) {
 	return got
 }
 
+// peerNeighbours is what a refused or failed direct sender leaves alone on p: its state and quality, a block re-request
+// slot armed by another event, the budget lease of a compact request and the IMAGE session's transport.
+type peerNeighbours struct {
+	peerObservation
+	slot             *blockRetrySlot
+	sent, live       bool
+	lease            *inboundBlockLease
+	leaseActive      bool
+	sessionTransport *peer
+}
+
+func observeNeighbours(p *peer) (got peerNeighbours) {
+	got.peerObservation = observePeer(p)
+	p.retryMu.Lock()
+	if got.slot = p.retry; got.slot != nil {
+		got.sent, got.live = got.slot.phase == blockRetrySent, got.slot.ctx.Err() == nil && !isClosed(got.slot.done)
+	}
+	p.retryMu.Unlock()
+	p.compactMu.Lock()
+	got.lease = p.compact.outstandingLease
+	p.compactMu.Unlock()
+	if got.lease != nil {
+		got.lease.owner.mu.Lock()
+		got.leaseActive = got.lease.active
+		got.lease.owner.mu.Unlock()
+	}
+	req := p.service.imageRequester
+	req.mu.Lock()
+	defer req.mu.Unlock()
+	if p.imageSession != nil {
+		got.sessionTransport = p.imageSession.transport
+	}
+	return got
+}
+
 // seedPeerScores gives p a ban score, an earlier last error and a quality score and height, and returns its observation.
 func seedPeerScores(p *peer) peerObservation {
 	p.stateMu.Lock()
@@ -552,7 +587,7 @@ func TestBlockRetrySend(t *testing.T) {
 			parked := blockRetrySlotOf(p) == slot && !isClosed(slot.done) && slot.ctx.Err() == nil && leases() == base+1
 			p.writeMu.Unlock()
 			waitBlockRetryDone(t, slot, "refusal after the writer handoff")
-			require(t, parked && conn.socketCalls() == [3]int{1, 1, 0} && leases() == base && slot.phase == blockRetryWaiting,
+			require(t, parked && blockRetrySlotOf(p) == nil && conn.socketCalls() == [3]int{1, 1, 0} && leases() == base && slot.phase == blockRetryWaiting,
 				"waiter kept its slot and lease while the writer was held=%v; then write deadlines, writes and closes %v, leases=%d, phase=%d; want true, the first frame's calls, %d, WAITING", parked, conn.socketCalls(), leases(), slot.phase, base)
 			requireReturned(t, lifecycleClose(p.service), "Close")
 		})
@@ -561,6 +596,7 @@ func TestBlockRetrySend(t *testing.T) {
 		f, round := newImageRound(t, 1, 0)
 		blockRetryService(t, f.s)
 		p, conn := f.peers[0], f.conns[0]
+		want := seedPeerScores(p) // a ban score and a quality score do not stop either sender
 		inst, base := f.admitted(t, round, context.Background(), 0, 1, 1), f.leases()
 		slot := armBlockRetrySlot(t, p, hash, blockRetryReleased(), time.Now())
 		waitBlockRetrySent(t, p)
@@ -575,6 +611,7 @@ func TestBlockRetrySend(t *testing.T) {
 		require(t, !directRetry(t, p, [32]byte{0xe5}), "re-request after the failed frame completed a send")
 		retired, end := f.ended(inst)
 		require(t, !retired && end == nil && f.instance(1) == inst, "IMAGE assignment sent before both refusals: retired=%v end=%v current=%v, want it still current", retired, end, f.instance(1) == inst)
+		requireEqual(t, observePeer(p), want, "peer state, quality and peer manager entry after both refusals")
 	})
 	t.Run("cap_refusal_closes_each_time", func(t *testing.T) {
 		p, conn := blockRetryPeer(blockRetryService(t, nil), "block-retry-peer")

@@ -80,7 +80,7 @@ func directRetry(t *testing.T, p *peer, hash [32]byte) bool {
 	waitUntil(t, func() bool { return retryPhaseNow(p) == blockRetrySent || isClosed(slot.done) }, "the re-request waiter's send decision")
 	p.disposeBlockRetry(hash)
 	waitBlockRetryDone(t, slot, "the re-request waiter's exit")
-	require(t, p.writeMu.TryLock(), "writer mutex held after the block re-request ended")
+	require(t, blockRetrySlotOf(p) == nil && p.writeMu.TryLock(), "slot kept or writer mutex held after the block re-request ended") // the slot read waits for the waiter's exit section, which releases its lease
 	p.writeMu.Unlock()
 	return slot.phase == blockRetrySent
 }
@@ -569,24 +569,39 @@ func TestPeerWriteSuccessfulDirectRetry(t *testing.T) {
 func TestPeerWriteSameAddressReplacement(t *testing.T) {
 	t.Run("returned error", func(t *testing.T) { testPeerWriteSameAddressReplacement(t, false) })
 	t.Run("interrupted write", func(t *testing.T) { testPeerWriteSameAddressReplacement(t, true) })
-	t.Run("registered during a direct write that then fails", func(t *testing.T) {
-		f, round := newImageRound(t, 1, 0)
-		old, stall := f.peers[0], f.wires[0].armStallAfter(0)
-		done := f.goRequest(round, context.Background(), 0, 1)
-		requireChannelClosed(t, stall.entered, "write of the original request")
-		newer := f.addSession(t, f.ids[0], "192.0.2.81:9")
-		replacement := f.peers[newer]
-		want, atClose := seedPeerScores(replacement), "original connection not closed"
-		f.onClose(0, func() { atClose = observePeer(old).own.LastError })
-		stall.release <- syscall.EPIPE
-		requireImageResult(t, awaitImageResult(t, done, "original request"), 1, 1, syscall.EPIPE, "original request")
-		requireImageResult(t, f.request(round, context.Background(), 0, 2), 2, 2, net.ErrClosed, "request through the original session")
-		requireImageResult(t, f.request(f.round(t, imageTestLimits(), newer), context.Background(), newer, 3), 1, 3, nil, "request through the replacement")
-		f.requireFrames(t, newer, "replacement", expectedImageQuery(1, 3))
-		requireEqual(t, [2][3]int{f.conns[0].socketCalls(), f.conns[newer].socketCalls()}, [2][3]int{{1, 1, 1}, {2, 2, 0}}, "write deadlines, writes and closes of the original connection and of the replacement")
-		requireEqual(t, [2]string{atClose, observePeer(old).own.LastError}, [2]string{syscall.EPIPE.Error(), syscall.EPIPE.Error()}, "original session's last error in its close and after it")
-		require(t, want.entries == 1 && want.registered == want.own && observePeer(replacement) == want, "replacement state, quality and peer manager entry %+v, want %+v unchanged", observePeer(replacement), want)
-	})
+	for _, owner := range []string{"IMAGE request", "block re-request"} {
+		t.Run("registered during a failing direct write of the "+owner, func(t *testing.T) {
+			f, round := newImageRound(t, 1, 0)
+			blockRetryService(t, f.s)
+			old, stall, hash := f.peers[0], f.wires[0].armStallAfter(0), [32]byte{0xd4}
+			var done <-chan imageResult
+			var slot *blockRetrySlot
+			if owner == "IMAGE request" {
+				done = f.goRequest(round, context.Background(), 0, 1)
+			} else {
+				slot = armBlockRetrySlot(t, old, hash, blockRetryReleased(), time.Now())
+			}
+			requireChannelClosed(t, stall.entered, "the original direct write")
+			newer := f.addSession(t, f.ids[0], "192.0.2.81:9")
+			replacement := f.peers[newer]
+			want, atClose := seedPeerScores(replacement), "original connection not closed"
+			f.onClose(0, func() { atClose = observePeer(old).own.LastError })
+			stall.release <- syscall.EPIPE
+			if slot == nil {
+				requireImageResult(t, awaitImageResult(t, done, "original request"), 1, 1, syscall.EPIPE, "original request")
+				requireImageResult(t, f.request(round, context.Background(), 0, 2), 2, 2, net.ErrClosed, "request through the original session")
+				requireImageResult(t, f.request(f.round(t, imageTestLimits(), newer), context.Background(), newer, 3), 1, 3, nil, "request through the replacement")
+				f.requireFrames(t, newer, "replacement", expectedImageQuery(1, 3))
+			} else {
+				waitBlockRetryDone(t, slot, "original re-request")
+				require(t, !directRetry(t, old, hash) && directRetry(t, replacement, hash) && bytes.Equal(f.wires[newer].bytes(), blockRetryFrame(hash)),
+					"re-requests after the failed one: want a refusal through the original session and one getdata frame through the replacement, replacement bytes %x", f.wires[newer].bytes())
+			}
+			requireEqual(t, [2][3]int{f.conns[0].socketCalls(), f.conns[newer].socketCalls()}, [2][3]int{{1, 1, 1}, {2, 2, 0}}, "write deadlines, writes and closes of the original connection and of the replacement")
+			requireEqual(t, [2]string{atClose, observePeer(old).own.LastError}, [2]string{syscall.EPIPE.Error(), syscall.EPIPE.Error()}, "original session's last error in its close and after it")
+			require(t, want.entries == 1 && want.registered == want.own && observePeer(replacement) == want, "replacement state, quality and peer manager entry %+v, want %+v unchanged", observePeer(replacement), want)
+		})
+	}
 }
 
 func testPeerWriteSameAddressReplacement(t *testing.T, interrupted bool) {
@@ -698,6 +713,32 @@ func TestPeerWritePublicationUnderLock(t *testing.T) {
 		want.own.LastError, want.registered.LastError = "write tcp: write: broken pipe", "write tcp: write: broken pipe"
 		requireEqual(t, [2]peerObservation{atClose, observePeer(p)}, [2]peerObservation{want, want}, "peer state, quality and peer manager entry in the close and after the refused request")
 	})
+	for _, owner := range []string{"IMAGE request", "block re-request"} {
+		t.Run("first write deadline call of the "+owner+" fails", func(t *testing.T) {
+			f, round := newImageRound(t, 1, 0)
+			blockRetryService(t, f.s)
+			p, conn, id := f.peers[0], f.conns[0], uint64(1)
+			cause := &net.OpError{Op: "set", Net: "tcp", Err: net.ErrClosed} // the shape a deadline call on a closed TCP connection returns
+			conn.deadlineHook = func(call int) error {
+				if call == 1 {
+					return cause
+				}
+				return nil
+			}
+			want, atClose := seedPeerScores(p), peerObservation{}
+			f.onClose(0, func() { atClose = observePeer(p) })
+			if owner == "IMAGE request" {
+				requireEqual(t, f.request(round, context.Background(), 0, 1), imageResult{expectedImageQuery(1, 1), cause}, "IMAGE request whose first write deadline call failed")
+				id = 2
+			} else {
+				require(t, !directRetry(t, p, [32]byte{0xd4}), "re-request whose first write deadline call failed completed a send")
+			}
+			requireImageResult(t, f.request(round, context.Background(), 0, 9), id, 9, net.ErrClosed, "IMAGE request after the failed direct sender")
+			want.own.LastError, want.registered.LastError = "set tcp: use of closed network connection", "set tcp: use of closed network connection"
+			requireEqual(t, [2]peerObservation{atClose, observePeer(p)}, [2]peerObservation{want, want}, "peer state, quality and peer manager entry in the close and after the refused request")
+			requireEqual(t, conn.socketCalls(), [3]int{1, 0, 1}, "write deadlines, writes and closes after the refused request")
+		})
+	}
 	t.Run("no classification of a required or partial frame error", func(t *testing.T) {
 		f, round := newImageRound(t, 1, 0)
 		asked := 0
