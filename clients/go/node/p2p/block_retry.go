@@ -122,16 +122,22 @@ func (p *peer) runBlockRetry(slot *blockRetrySlot, timer *time.Timer) {
 // getdata frame was written and SENT published. It returns without writing, and leaves the
 // connection open, when its first check finds the slot context canceled or the engine
 // terminal latch set, or when the bounded writer acquisition observes cancellation or the
-// slot deadline while contended or at its recheck after acquiring. The latch is checked only
-// at that first check, before the acquisition, so a latch set later may let this one getdata
-// go, as may a cancellation after the recheck. Any error from the frame write, including its
-// own deadline checks, is a send failure: the writer mutex is released first, then the error
-// is recorded with setLastError and only this connection is closed.
+// slot deadline while contended or at its recheck after acquiring, or when, with the writer
+// mutex acquired, an earlier frame write on this connection has set directWriteTerminal; that
+// refusal releases the writer mutex once, records no error and closes nothing. The latch is
+// checked only at that first check, before the acquisition, so a latch set later may let this
+// one getdata go, as may a cancellation after the recheck. Any error from the frame write,
+// including its own deadline checks, is a send failure: the writer mutex is released first,
+// then the error is recorded with setLastError and only this connection is closed.
 func (p *peer) sendBlockRetry(slot *blockRetrySlot) bool {
 	if slot.ctx.Err() != nil || p.service.cfg.SyncEngine.TerminalFaulted() {
 		return false
 	}
 	if acquired, err := p.lockCompactFallbackWrite(slot.ctx, slot.deadline); err != nil || !acquired {
+		return false
+	}
+	if p.directWriteTerminal {
+		p.writeMu.Unlock()
 		return false
 	}
 	body := append([]byte{MSG_BLOCK}, slot.hash[:]...)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -806,20 +807,23 @@ func (r *ImageRound) writeRequest(inst *imageInstance, transport *peer, payload 
 	return r.finishWrite(inst, writeErr)
 }
 
-// lockImageWrite can refuse while waiting. Only the check with writeMu held can authorize a write.
+// lockImageWrite can refuse while waiting. Only the check with writeMu held can authorize a write. writeOwned is
+// this call's right to release writeMu when it returns without the write authorized; the check with writeMu held
+// clears it when it releases writeMu itself.
 func (r *ImageRound) lockImageWrite(inst *imageInstance, transport *peer) (acquired bool, err error) {
 	for !transport.writeMu.TryLock() {
-		if terminal, end := r.endBeforeWrite(inst, false); terminal {
+		if terminal, end := r.endBeforeWrite(inst, transport, nil); terminal {
 			return false, end
 		}
 		time.Sleep(time.Millisecond)
 	}
+	writeOwned := true
 	defer func() {
-		if !acquired {
+		if writeOwned && !acquired {
 			transport.writeMu.Unlock()
 		}
 	}()
-	if terminal, end := r.endBeforeWrite(inst, true); terminal {
+	if terminal, end := r.endBeforeWrite(inst, transport, &writeOwned); terminal {
 		return false, end
 	}
 	return true, nil
@@ -839,7 +843,12 @@ func writeImageFrame(session *peer, payload [imageRequestBytes]byte) error {
 	return session.writePostHandshakeFrame(messageGetUTXOImage, payload[:], time.Time{})
 }
 
-func (r *ImageRound) endBeforeWrite(inst *imageInstance, holdsWrite bool) (bool, error) {
+// endBeforeWrite applies the pre-write end of inst under the requester mutex. A nil writeOwned is a caller that does
+// not hold writeMu; it reads nothing of the transport. With writeMu held and no end, a transport whose
+// directWriteTerminal is set refuses the still current instance: writeOwned is cleared and writeMu released once
+// before the end appliers stop, the instance retires with net.ErrClosed and its send phase stays imageBeforeWrite.
+// Otherwise the write is authorized and the send phase becomes imageWriting.
+func (r *ImageRound) endBeforeWrite(inst *imageInstance, transport *peer, writeOwned *bool) (bool, error) {
 	req := r.service.imageRequester
 	req.mu.Lock()
 	defer req.mu.Unlock()
@@ -851,9 +860,16 @@ func (r *ImageRound) endBeforeWrite(inst *imageInstance, holdsWrite bool) (bool,
 		req.retireLocked(inst, end)
 		return true, end
 	}
-	if holdsWrite {
-		inst.sendPhase = imageWriting
+	if writeOwned == nil {
+		return false, nil
 	}
+	if transport.directWriteTerminal {
+		*writeOwned = false
+		transport.writeMu.Unlock()
+		req.retireLocked(inst, net.ErrClosed)
+		return true, net.ErrClosed
+	}
+	inst.sendPhase = imageWriting
 	return false, nil
 }
 

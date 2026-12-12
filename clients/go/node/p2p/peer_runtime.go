@@ -947,8 +947,13 @@ func (p *peer) writePostHandshakeFrame(command string, payload []byte, absoluteD
 type frameWriteProgress struct {
 	last  time.Time
 	bytes uint64
+	// socketAttempted is set just before the frame's first connection call.
+	socketAttempted bool
 }
 
+// writeOutboundFrame writes one frame with writeMu held. A returned error that retires the stream after the
+// frame reached the connection sets directWriteTerminal before the call returns; a frame refused before its
+// first connection call, and a write that unwinds, leave directWriteTerminal unchanged.
 func (p *peer) writeOutboundFrame(command string, payload []byte, absoluteDeadline time.Time, optional bool) error {
 	retire := true
 	defer func() {
@@ -961,6 +966,9 @@ func (p *peer) writeOutboundFrame(command string, payload []byte, absoluteDeadli
 	err := p.writeFrameBytes(command, payload, absoluteDeadline, &progress)
 	partial := progress.bytes != 0 && progress.bytes != uint64(wireHeaderSize)+uint64(len(payload))
 	retire = err != nil && (!optional || partial || terminalSocketError(err))
+	if progress.socketAttempted && retire {
+		p.directWriteTerminal = true
+	}
 	return err
 }
 
@@ -1016,6 +1024,7 @@ func (p *peer) writePostHandshakeChunk(chunk []byte, progress *frameWriteProgres
 		if frameDeadlineExpired(time.Now(), deadline) {
 			return os.ErrDeadlineExceeded
 		}
+		progress.socketAttempted = true
 		if err := p.conn.SetWriteDeadline(deadline); err != nil {
 			return err
 		}

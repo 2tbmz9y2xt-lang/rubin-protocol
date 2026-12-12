@@ -35,6 +35,7 @@ func TestImageRequesterLifetime(t *testing.T) {
 	t.Run("write unwind precedes end", testImageUnwindThenEnd)
 	t.Run("pending capacity", inImageBubble(testImageOutcomePendingCapacity))
 	t.Run("first write error", testImageFirstWriteError)
+	t.Run("reply against transport refusal", testImageReplyAgainstRefusal)
 	t.Run("round close", inImageBubble(testImageRoundOutcomeClose))
 	t.Run("service close", testImageServiceOutcomeClose)
 	t.Run("leased receive", testImageLeasedReceive)
@@ -705,6 +706,103 @@ func testImageFirstWriteError(t *testing.T) {
 	f.s.unregisterPeer(f.peers[0])
 	requireImageAbsent(t, round, wait, 1, context.Canceled)
 	f.requireFault(t, 0, 1, errImageScriptedWrite.Error(), "first failed write")
+}
+
+func testImageReplyAgainstRefusal(t *testing.T) {
+	for _, probe := range []bool{false, true} {
+		for _, replyFirst := range []bool{true, false} {
+			name := map[bool]string{false: "request", true: "probe"}[probe] + map[bool]string{false: ", refusal first", true: ", reply first"}[replyFirst]
+			t.Run(name, inImageBubble(func(t *testing.T) { checkImageReplyAgainstRefusal(t, probe, replyFirst) }))
+		}
+	}
+}
+
+// checkImageReplyAgainstRefusal parks a request behind writeMu on a transport an optional frame failed, then lets
+// either its correlated reply or the transport refusal complete it first. An earlier result for its start from the
+// other session, a taken result and a still current request on its own session surround it.
+func checkImageReplyAgainstRefusal(t *testing.T, probe, replyFirst bool) {
+	base := newImageTestFixture(t, 2)
+	base.s.cfg.EnableImageRequester = true
+	f := &imageReplyFixture{imageTestFixture: base}
+	r := f.beginReplyRound(t.Context(), replyEmptyAnchor, imageReplyLimits(), probe)
+	hash, command, payload := [32]byte{0x26}, replyNegative, imageReplyQBytes
+	if probe {
+		command, payload = replyChunk, func(q consensus.UTXOImageQuery) []byte { return replyChunkBytes(q, nil, nil, nil, nil) }
+	}
+	query := func(id uint64, start byte) consensus.UTXOImageQuery {
+		return imageReplyQuery(replyEmptyAnchor, id, start, replyLimit)
+	}
+	send := func(session int, q consensus.UTXOImageQuery, want error, body ...[32]byte) {
+		t.Helper()
+		requireEqual(t, imageReplyCall(r, t.Context(), f.ids[session], q, append(body, hash)[0]), imageResult{q, want}, "request result")
+	}
+	deliver := func(session int, q consensus.UTXOImageQuery) {
+		t.Helper()
+		must(t, f.peers[session].handleOptionalImageReply(message{Command: command, Payload: payload(q)}), "IMAGE reply")
+	}
+	take := func(session int, q consensus.UTXOImageQuery) *ImageAttribution {
+		t.Helper()
+		if !probe {
+			requireReplyNoRange(t, f.requireReceive(r, q, "", nil))
+			return nil
+		}
+		token := f.takeEmptyRange(r, q, true)
+		f.requireToken(token, r, session, hash, true)
+		return token
+	}
+	earlier, taken, sibling, q := query(1, 1), query(1, 2), query(2, 3), query(3, 1)
+	send(1, earlier, nil)
+	deliver(1, earlier)
+	send(0, taken, nil)
+	deliver(0, taken)
+	token := take(0, taken)
+	send(0, sibling, nil)
+	f.failOptionalWrite(t, 0)
+	calls, accepted, p := f.conns[0].socketCalls(), len(f.wires[0].bytes()), f.peers[0]
+	p.writeMu.Lock()
+	unlock := sync.OnceFunc(p.writeMu.Unlock)
+	defer unlock()
+	parked := f.clock.readFrom(".(*ImageRound).endBeforeWrite")
+	pending := goReplySend(r, t.Context(), f.ids[0], q, hash)
+	requireChannelClosed(t, parked, "pre-write clock read of the request waiting for writeMu")
+	f.waitAdmitted(t, 0, 3, "request waiting for writeMu")
+	synctest.Wait()
+	inst := replyCurrentInstance(f, r, q)
+	if replyFirst {
+		deliver(0, q)
+		retired, end := f.ended(inst)
+		require(t, retired && end == nil, "request after its reply: retired=%v end=%v, want retired with no end", retired, end)
+		reads := f.clock.readCount()
+		unlock()
+		requireReplySent(t, pending, q, nil)
+		requireEqual(t, f.clock.readCount(), reads, "clock reads of the decision on a request its reply completed")
+	} else {
+		unlock()
+		requireReplySent(t, pending, q, net.ErrClosed)
+		fresh := [32]byte{0x27}
+		send(0, query(4, 4), net.ErrClosed, fresh)
+		deliver(0, q)
+		deliver(0, query(4, 4))
+		f.lockRequester()
+		_, qualified := r.qualified[imageQualificationKey{session: p.imageSession, bodyHash: fresh}]
+		indexed := p.imageSession.currentByID[3] != nil || p.imageSession.currentByID[4] != nil
+		f.s.imageRequester.mu.Unlock()
+		require(t, !qualified && !indexed, "refused request with an unqualified body hash: qualification=%v indexed by ID=%v, want neither", qualified, indexed)
+	}
+	requireEqual(t, f.conns[0].socketCalls(), calls, "write deadlines, writes and closes behind the failed optional frame")
+	requireEqual(t, len(f.wires[0].bytes()), accepted, "accepted bytes behind the failed optional frame")
+	take(1, earlier)
+	if replyFirst {
+		take(0, q)
+	}
+	f.requireEmpty(r, 1, errImageNoAssignment)
+	f.requireEmpty(r, 3, context.Canceled)
+	deliver(0, sibling)
+	take(0, sibling)
+	f.requireEmpty(r, 3, errImageNoAssignment)
+	if probe {
+		f.requireToken(token, r, 0, hash, true)
+	}
 }
 
 func testImageRoundOutcomeClose(t *testing.T) {
