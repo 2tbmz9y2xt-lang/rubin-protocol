@@ -197,6 +197,7 @@ func TestPeerWriteInvalidCountAndUnwind(t *testing.T) {
 			result = p.writeOutboundFrame(messageGetAddr, nil, time.Time{}, true)
 		}()
 		requireImageUnwindValue(t, awaitImageResult(t, done, "unwinding frame write"), goexit)
+		conn.writeHook = func(b []byte) (int, error) { return len(b), nil }
 		before := conn.socketCalls()
 		require(t, !directRetry(t, p, [32]byte{0xd4}), "direct retry after the unwinding write completed a send")
 		requireEqual(t, conn.socketCalls(), before, "write deadlines, writes and closes of the refused direct retry")
