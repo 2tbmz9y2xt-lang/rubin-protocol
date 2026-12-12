@@ -3931,7 +3931,11 @@ func TestTreeImageCrossedCatalogIdentityV1(t *testing.T) {
 				mustEnvironment(t, out.r.err)
 			}
 			err := fixtureTreeOldV1(s, func(old treeOldV1) error {
-				txn := old.(*treeAmendedV1).old
+				amended, ok := old.(*treeAmendedV1)
+				if !ok {
+					return fmt.Errorf("unexpected OLD accessor %T", old)
+				}
+				txn := amended.old
 				handles := s.dbis
 				before, after, err := imageFamilyCountsV1(txn, handles, 0)
 				if err != nil {
