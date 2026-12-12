@@ -1146,10 +1146,14 @@ func checkImageTransportEndHooks(t *testing.T, refused bool) {
 		requireChannelClosed(t, stall.entered, "write of the request")
 	}
 	original := f.instance(1)
+	req := f.lockRequester()
+	stoppers := original.signalStops
+	req.mu.Unlock()
 	release()
 	requireImageResult(t, awaitImageResult(t, done, "request ended by the transport"), 1, 1, want, "request ended by the transport")
 	require(t, stops.Load() == 0, "context stop calls at the transport end = %d, Receive blocked in %d of them; want no call", stops.Load(), blocked.Load())
 	requireEqual(t, original.ref.Load(), (*imageInstance)(nil), "instance held by the context callbacks after the transport end")
+	requireEqual(t, [3]bool{stoppers[0](), stoppers[1](), original.timer.Stop()}, [3]bool{}, "request notification, round notification and timer still armed after the transport end")
 	requireEqual(t, f.leases(), leases, "Service leases after the transport end")
 	usage := imageUsage(0, 1, 1, 1, 0)
 	f.requireUsage(t, round, 0, usage, usage, "after the transport end")
