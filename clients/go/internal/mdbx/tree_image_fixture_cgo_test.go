@@ -3851,9 +3851,14 @@ func TestTreeImageEntryCrossedNativeErrorV1(t *testing.T) {
 		key  byte
 		gets uint32
 	}{
-		{"main-stat", 241, 1}, {"main-open", 242, 1}, {"name-open", 243, 1}, {"name-flags", 244, 1},
-		{"authority", 2, 1}, {"authority-second", 2, 2},
-		{"late-family-stat", 245, 0}, {"catalog-identity", 246, 0},
+		{"main-stat", 241, 1},
+		{"main-open", 242, 1},
+		{"name-open", 243, 1},
+		{"name-flags", 244, 1},
+		{"authority", 2, 1},
+		{"authority-second", 2, 2},
+		{"late-family-stat", 245, 0},
+		{"catalog-identity", 246, 0},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			if row.name != "authority" && os.Getenv(child) != "1" {
@@ -4019,9 +4024,7 @@ func TestTreeImageCrossedCatalogIdentityV1(t *testing.T) {
 func TestTreeOrdinaryReaderEmptyCatalogV1(t *testing.T) {
 	for _, candidate := range []bool{false, true} {
 		for _, want := range []EngineClass{"", EngineIntegrity} {
-			t.Run(fmt.Sprintf("candidate=%t/extra=%t", candidate, want == EngineIntegrity), func(t *testing.T) {
-				tiReaderCatalogV1(t, candidate, want)
-			})
+			t.Run(fmt.Sprintf("candidate=%t/extra=%t", candidate, want == EngineIntegrity), func(t *testing.T) { tiReaderCatalogV1(t, candidate, want) })
 		}
 	}
 	const child = "RUBIN_TEST_READER_GET_SHAPE"
