@@ -11,10 +11,10 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"weak"
@@ -3509,8 +3509,7 @@ func TestTreeImageCrossedCatalogCountIOV1(t *testing.T) {
 	tiTargetDiskV1(t, path, auth, [2][]byte{})
 }
 
-// Go's CC setting is a command prefix: whitespace separates fields, and a
-// leading single or double quote quotes one field without shell expansion.
+// Split Go compiler settings into quoted or unquoted fields without shell expansion.
 func tiCompilerArgvV1(cc string) ([]string, error) {
 	const sep = " \t\n\r"
 	var argv []string
@@ -3532,10 +3531,12 @@ func tiCompilerArgvV1(cc string) ([]string, error) {
 	return argv, nil
 }
 
-func tiCatalogCommandV1(t *testing.T, lib, src, bin string) *exec.Cmd {
+func tiCatalogCommandV1(t *testing.T, lib, src, bin string) [][]string {
 	t.Helper()
 	const cpp, c, ld = "CGO_CPPFLAGS", "CGO_CFLAGS", "CGO_LDFLAGS"
-	raw, err := tiBoundedCommandV1(t, "go", "env", "-json", "CC", cpp, c, ld).Output()
+	env := tiBoundedCommandV1(t, "go", "env", "-json", "CC", cpp, c, ld)
+	env.Stderr = os.Stderr
+	raw, err := env.Output()
 	mustEnvironment(t, err)
 	var settings map[string]string
 	mustEnvironment(t, json.Unmarshal(raw, &settings))
@@ -3548,36 +3549,36 @@ func tiCatalogCommandV1(t *testing.T, lib, src, bin string) *exec.Cmd {
 	if len(cc) == 0 || cc[0] == "" {
 		t.Fatal("empty CC command")
 	}
-	args := append(cc[1:], fields(cpp)...)
-	args = append(args, fields(c)...)
-	args = append(args, "-std=gnu11", "-pthread", "-I", lib, src, filepath.Join(lib, "mdbx.c"))
-	args = append(args, fields(ld)...)
-	return tiBoundedCommandV1(t, cc[0], append(args, "-o", bin)...)
+	compile := slices.Concat(cc, fields(cpp), fields(c), []string{"-std=gnu11", "-pthread", "-I", lib, "-c"})
+	editor, db := bin+".o", bin+"-mdbx.o"
+	return [][]string{
+		slices.Concat(compile, []string{src, "-o", editor}),
+		slices.Concat(compile, []string{filepath.Join(lib, "mdbx.c"), "-o", db}),
+		slices.Concat(cc, []string{editor, db, "-pthread"}, fields(ld), []string{"-o", bin}),
+	}
 }
 
 func TestTreeImageCatalogCommandV1(t *testing.T) {
 	t.Setenv("CC", `"/test/compiler wrapper" clang`)
 	t.Setenv("CGO_CPPFLAGS", `-I "/test/include dir"`)
-	t.Setenv("CGO_CFLAGS", "-DREQUIRED=1")
+	t.Setenv("CGO_CFLAGS", "-c -DREQUIRED=1")
 	t.Setenv("CGO_LDFLAGS", `-L '/test/lib dir' -lm`)
-	cmd := tiCatalogCommandV1(t, "mdbx", "catalog.c", "catalog")
-	want := []string{
-		"/test/compiler wrapper", "clang", "-I", "/test/include dir", "-DREQUIRED=1",
-		"-std=gnu11", "-pthread", "-I", "mdbx", "catalog.c", filepath.Join("mdbx", "mdbx.c"),
-		"-L", "/test/lib dir", "-lm", "-o", "catalog",
+	got := tiCatalogCommandV1(t, "mdbx", "catalog.c", "catalog")
+	want := [][]string{
+		{"/test/compiler wrapper", "clang", "-I", "/test/include dir", "-c", "-DREQUIRED=1", "-std=gnu11", "-pthread", "-I", "mdbx", "-c", "catalog.c", "-o", "catalog.o"},
+		{"/test/compiler wrapper", "clang", "-I", "/test/include dir", "-c", "-DREQUIRED=1", "-std=gnu11", "-pthread", "-I", "mdbx", "-c", filepath.Join("mdbx", "mdbx.c"), "-o", "catalog-mdbx.o"},
+		{"/test/compiler wrapper", "clang", "catalog.o", "catalog-mdbx.o", "-pthread", "-L", "/test/lib dir", "-lm", "-o", "catalog"},
 	}
-	if !reflect.DeepEqual(cmd.Args, want) {
-		t.Fatalf("catalog compiler argv = %q, want %q", cmd.Args, want)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("catalog compiler argv = %q, want %q", got, want)
 	}
 }
 
-// A separate ordinary MDBX writer edits only a disposable test database.
-// This neither changes a Store handle nor introduces a hook in its Go/C bridge.
+// A separate MDBX writer edits the disposable database without changing Store handles.
 func tiCatalogEditorV1(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
-	src := filepath.Join(dir, "catalog.c")
-	bin := filepath.Join(dir, "catalog")
+	src, bin := filepath.Join(dir, "catalog.c"), filepath.Join(dir, "catalog")
 	lib := filepath.Join("..", "..", "..", "..", "third_party", "libmdbx")
 	const program = `#include "mdbx.h"
 #include <string.h>
@@ -3593,15 +3594,15 @@ int main(int argc,char **argv){if(argc!=3)return 1;MDBX_env *env;MDBX_txn *txn;M
  if(rename){MDBX_val k={(void*)old,strlen(old)},v;if(mdbx_get(txn,main_db,&k,&v)!=MDBX_NOTFOUND)return 4;}
  CHECK(mdbx_txn_abort(txn));CHECK(mdbx_env_close(env));return 0;}`
 	mustEnvironment(t, os.WriteFile(src, []byte(program), 0o600))
-	cmd := tiCatalogCommandV1(t, lib, src, bin)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("build catalog editor: %v\n%s", err, out)
+	for _, argv := range tiCatalogCommandV1(t, lib, src, bin) {
+		if out, err := tiBoundedCommandV1(t, argv[0], argv[1:]...).CombinedOutput(); err != nil {
+			t.Fatalf("build catalog editor %q: %v\n%s", argv, err, out)
+		}
 	}
 	return bin
 }
 
-// Use fresh handles for the actual catalog. A separate-process drop/recreate
-// with stale live handles would fail earlier at stat, not at name/flag identity.
+// Reopen handles so a stale stat cannot mask the name or flag mismatch.
 func TestTreeImageEntryPhysicalCatalogV1(t *testing.T) {
 	bin := tiCatalogEditorV1(t)
 	for _, mode := range []string{"rename", "flags"} {

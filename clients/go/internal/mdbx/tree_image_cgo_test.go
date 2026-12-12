@@ -1192,26 +1192,26 @@ func tiAdmissionBufferAliasing(t *testing.T) {
 }
 
 func tiAdmissionConcurrentReaderFailure(t *testing.T) {
-	// Bound even the drain of an expired Reader: the operation can still hold
-	// the Store lock, so a timed-out in-process cleanup cannot safely close it.
+	// Isolate the selected drain because a stalled Reader can hold the Store lock.
 	const child = "RUBIN_TEST_IMAGE_READER_DRAIN"
-	if os.Getenv(child) != "1" {
-		ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, os.Args[0], "-test.v", "-test.timeout=40s", "-test.run=^"+strings.ReplaceAll(t.Name(), "/", "$/^")+"$")
-		cmd.Env = append(cmd.Environ(), child+"=1")
-		if output, err := cmd.CombinedOutput(); err != nil || !bytes.Contains(output, []byte("--- PASS: "+t.Name()+" ")) {
-			t.Fatalf("Reader drain child: %v\n%s", err, output)
-		}
-		return
-	}
-	auth := tiQualified(t, StorageProfilePrunedV1)
 	for _, unwind := range []bool{false, true} {
 		name := "return"
 		if unwind {
 			name = "goexit"
 		}
 		t.Run(name, func(t *testing.T) {
+			if os.Getenv(child) != "1" {
+				ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, os.Args[0], "-test.v", "-test.timeout=40s", "-test.run=^"+strings.ReplaceAll(t.Name(), "/", "$/^")+"$")
+				cmd.Env = append(cmd.Environ(), child+"=1")
+				leafRun := []byte("=== RUN   " + strings.TrimSuffix(t.Name(), name))
+				if output, err := cmd.CombinedOutput(); err != nil || bytes.Count(output, leafRun) != 1 || !bytes.Contains(output, []byte("--- PASS: "+t.Name()+" ")) {
+					t.Fatalf("Reader drain child: %v\n%s", err, output)
+				}
+				return
+			}
+			auth := tiQualified(t, StorageProfilePrunedV1)
 			for round := range 16 {
 				waitExpiry := round%2 == 1
 				s, _, dbID := treeNativeStore(t)
