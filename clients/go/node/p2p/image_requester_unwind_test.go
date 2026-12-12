@@ -553,7 +553,8 @@ func testImageFailedWriteUnwinds(t *testing.T) {
 		t.Run(tc.name(), inImageBubble(func(t *testing.T) { testImageRefusalAfterFailedWrite(t, tc) }))
 	}
 	for _, stop := range []string{"returns", "panics", "exits"} {
-		t.Run("request stop of a refused request "+stop, func(t *testing.T) { testImageRefusalStop(t, stop) })
+		t.Run("request stop of a refused request "+stop, func(t *testing.T) { testImageRefusalStop(t, stop, false) })
+		t.Run("round stop of a refused request "+stop, func(t *testing.T) { testImageRefusalStop(t, stop, true) })
 	}
 	t.Run("pending bytes released before the failed write's error is recorded", testImagePendingBeforeLastError)
 }
@@ -815,6 +816,9 @@ func testImageRefusalAfterFailedWrite(t *testing.T, tc imageRefusalCase) {
 		reportFailed()
 	}
 	observe("with writeMu held after the first Close", [2]uint64{120, 120}, leases+running, closed)
+	waiter := goTakeImage(round, t.Context(), 2)
+	synctest.Wait()
+	requireImageWaiting(t, waiter, "Receive on the second request")
 	again := f.clock.readFrom(".(*ImageRound).endBeforeWrite")
 	select {
 	case <-again:
@@ -828,6 +832,13 @@ func testImageRefusalAfterFailedWrite(t *testing.T, tc imageRefusalCase) {
 	observe("after the refusal was published", [2]uint64{120, 120}, leases+running, closed)
 	unlock()
 	requireImageResult(t, awaitImageResult(t, refused, "second request"), 2, 2, net.ErrClosed, "second request after writeMu was released")
+	synctest.Wait()
+	select {
+	case got := <-waiter:
+		requireEqual(t, got, imageResult{err: errImageNoAssignment}, "Receive that waited on the refused request")
+	default:
+		t.Fatal("Receive that waited on the refused request stayed parked after the refusal returned")
+	}
 	if tc.refusalFirst {
 		select {
 		case got := <-failed:
@@ -859,11 +870,12 @@ func testImageRefusalAfterFailedWrite(t *testing.T, tc imageRefusalCase) {
 	requireReturned(t, lifecycleClose(f.s), "Close")
 }
 
-func testImageRefusalStop(t *testing.T, stop string) {
-	f := newImageTestFixture(t, 2)
-	round := f.round(t, imageUnwindLimits(), 0, 1)
+func testImageRefusalStop(t *testing.T, stop string, roundStop bool) {
+	f, c := newImageTestFixture(t, 2), newImageHookCtx()
+	roundCtx, requestCtx := imageUnwindCtx(c, context.Background(), roundStop)
+	round := f.roundCtx(t, roundCtx, imageUnwindLimits(), 0, 1)
 	f.failOptionalWrite(t, 0)
-	p, c, req := f.peers[0], newImageHookCtx(), f.s.imageRequester
+	p, req := f.peers[0], f.s.imageRequester
 	var inst *imageInstance
 	var atStop [4]bool
 	c.onStop = func() {
@@ -881,7 +893,7 @@ func testImageRefusalStop(t *testing.T, stop string) {
 		}
 	}
 	leases, calls, faults := f.leases(), f.conns[0].socketCalls(), f.faults()
-	report := awaitImageResult(t, f.goRecovered(round, c, 0, 1), "refused request")
+	report := awaitImageResult(t, f.goRecovered(round, requestCtx, 0, 1), "refused request")
 	if stop == "returns" {
 		requireEqual(t, report, any(imageResult{expectedImageQuery(1, 1), net.ErrClosed}), "refused request")
 		requireImageResult(t, f.request(round, context.Background(), 0, 2), 2, 2, net.ErrClosed, "next request on the refused transport")
@@ -889,7 +901,7 @@ func testImageRefusalStop(t *testing.T, stop string) {
 		requireImageUnwindValue(t, report, stop == "exits")
 		requireEqual(t, f.request(round, context.Background(), 1, 1), imageResult{err: errImageAssignmentCurrent}, "request for the same start on the other session")
 	}
-	requireEqual(t, atStop, [4]bool{true, true, true, true}, "writeMu free, requester mutex held, send phase before the write and pending bytes held in the request stop")
+	requireEqual(t, atStop, [4]bool{true, true, true, true}, "writeMu free, requester mutex held, send phase before the write and pending bytes held in the stop")
 	requireEqual(t, f.leases(), leases, "Service leases after the refused request")
 	f.requireRequesterFree(t)
 	require(t, p.writeMu.TryLock(), "writeMu still held after the refused request")
