@@ -9,7 +9,6 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -565,9 +564,9 @@ func testImageFailedWriteUnwinds(t *testing.T) {
 		t.Run(tc.name(), inImageBubble(func(t *testing.T) { testImageRefusalAfterFailedWrite(t, tc) }))
 	}
 	for _, tc := range []imageRetirementUnwindCase{
-		{"panic in the body retirement after a connection error", false, syscall.EPIPE, 0, true},
-		{"Goexit in the body retirement after a connection error", true, syscall.EPIPE, 0, true},
-		{"panic in the body retirement after a frame refused before the connection", false, nil, 119, false},
+		{"panic in the body retirement after a connection error", false, 0},
+		{"Goexit in the body retirement after a connection error", true, 0},
+		{"panic in the body retirement after a frame refused before the connection", false, 119},
 	} {
 		t.Run(tc.name, func(t *testing.T) { testImageRetirementUnwindAfterFrameError(t, tc) })
 	}
@@ -595,26 +594,35 @@ func testImagePendingBeforeLastError(t *testing.T) {
 }
 
 type imageRetirementUnwindCase struct {
-	name     string
-	goexit   bool
-	writeErr error
-	cap      uint32
-	refused  bool
+	name   string
+	goexit bool
+	cap    uint32
 }
 
 // testImageRetirementUnwindAfterFrameError unwinds the body retirement that follows a frame write error; a zero cap
-// leaves the frame to fail on the connection with writeErr, a non-zero cap refuses it before the connection.
+// leaves the frame to fail on the connection, a non-zero cap refuses it before the connection.
 func testImageRetirementUnwindAfterFrameError(t *testing.T, tc imageRetirementUnwindCase) {
 	f := newBodyTestFixture(t, 0, 0)
 	f.round(t, bodyTestLimits(), 0)
 	round := f.imageTestFixture.round(t, imageTestLimits(), 0, 1)
 	wantText, wantCalls, cfg := "message exceeds cap", [3]int{0, 0, 1}, &f.s.cfg.PeerRuntimeConfig
 	usual := cfg.MaxMessageSize
+	var writeErr error
+	atText := "error text not read"
 	if tc.cap != 0 {
 		cfg.MaxMessageSize = tc.cap
 	} else {
-		wantText, wantCalls = tc.writeErr.Error(), [3]int{1, 1, 1}
-		f.wires[0].armStallAfter(0).release <- tc.writeErr
+		writeErr = &imageTextHookError{sync.OnceFunc(func() {
+			snapshot, req := f.unwindCloseSnapshot(round), f.s.imageRequester
+			if snapshot.err != nil || !req.mu.TryLock() {
+				atText = "requester or state mutex held"
+				return
+			}
+			atText = fmt.Sprintf("current=%v indexed=%d pending=%v", currentLocked(req, imageTestAnchor, 1) != nil, len(f.peers[0].imageSession.currentByID), snapshot.pending)
+			req.mu.Unlock()
+		})}
+		wantText, wantCalls = "image test write failure", [3]int{1, 1, 1}
+		f.wires[0].armStallAfter(0).release <- writeErr
 	}
 	var inst *imageInstance
 	f.clock.onReadFrom(".(*Service).sampleBodyCutoff", func(time.Time) time.Time {
@@ -628,8 +636,9 @@ func testImageRetirementUnwindAfterFrameError(t *testing.T, tc imageRetirementUn
 	f.requireUnwound(t, f.goRecovered(round, context.Background(), 0, 1), tc.goexit, leases)
 	next := f.request(round, context.Background(), 0, 2)
 	cfg.MaxMessageSize = usual
-	if tc.refused {
+	if writeErr != nil {
 		requireImageResult(t, next, 2, 2, net.ErrClosed, "request after the connection error")
+		requireEqual(t, atText, "current=false indexed=0 pending=[0 0]", "failed write's registration and pending bytes when its error text is read")
 	} else {
 		wantCalls[2] = 2
 		require(t, next.q == expectedImageQuery(2, 2) && next.err != nil && next.err.Error() == wantText, "request after the frame refused before the connection: %+v, want the second query and %q", next, wantText)
@@ -645,8 +654,8 @@ func testImageRetirementUnwindAfterFrameError(t *testing.T, tc imageRetirementUn
 	req.mu.Unlock()
 	require(t, retired && end != nil && end.Error() == wantText && f.instance(1) == nil && !indexed,
 		"failed write instance: retired=%v end=%v current=%v indexed by ID=%v, want retired with the frame error %q, not current and not indexed", retired, end, f.instance(1) != nil, indexed, wantText)
-	if tc.writeErr != nil {
-		requireEqual(t, end, tc.writeErr, "end of the instance whose frame failed on the connection")
+	if writeErr != nil {
+		requireEqual(t, end, writeErr, "end of the instance whose frame failed on the connection")
 	}
 	f.admitted(t, round, context.Background(), 1, 1, 1)
 }
