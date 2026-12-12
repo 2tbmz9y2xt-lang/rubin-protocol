@@ -1552,12 +1552,19 @@ func TestTreeImageTruthV1(t *testing.T) {
 	})
 
 	t.Run("Authority mutation between admission and grow is rejected after grow", func(t *testing.T) {
+		decoded, err := DecodeTreeAuthorityV1(authPruned)
+		mustEnvironment(t, err)
+		progress := decoded.Progress.Payload
+		if len(progress) == 0 || bytes.Count(authPruned, progress) != 1 {
+			t.Fatal("expected unique PRUNED progress payload")
+		}
+		progressEnd := bytes.Index(authPruned, progress) + len(progress)
 		badEnv := tiAuthoritySized(t, len(authPruned), func(a *TreeAuthorityV1) { a.Authority.NextGenerationID = 6 })
 		for _, row := range []struct {
 			name   string
 			mutate func([]byte)
 		}{
-			{"progress_byte", func(b []byte) { b[len(b)-2] ^= 1 }},
+			{"progress_byte", func(b []byte) { b[progressEnd-1] ^= 1 }},
 			{"decode_error", func(b []byte) { b[0] ^= 0xff }},
 			{"envelope_error", func(b []byte) { copy(b, badEnv) }},
 		} {
@@ -2342,6 +2349,9 @@ func tiOriginBeforeBindingPutV1(t *testing.T, equalForeign bool) {
 	entryTerminalV1(t, s, o, out, CommitTruthOld, UpdateStageWriteStartedDefinitelyPrecommit)
 	tiInvalidBatch(t, out.r.err)
 	tiInvalidBatch(t, bindingErr)
+	if !sameError(bindingErr, out.r.err) {
+		t.Fatal("P3 replaced the original binding refusal")
+	}
 	if pass != 3 || before != 4 || after != 4 || observed.Writes != 4 || ev.Commits != 0 {
 		t.Fatalf("P%d: puts before/after binding=%d/%d total=%d commits=%d", pass, before, after, observed.Writes, ev.Commits)
 	}
@@ -4008,5 +4018,33 @@ func TestTreeOrdinaryReaderEmptyCatalogV1(t *testing.T) {
 				tiRequireOpen(t, s)
 			})
 		}
+	}
+}
+
+func TestTreeImageCrossedRangeOrderV1(t *testing.T) {
+	fault := errors.New("last crossed range")
+	var got []string
+	ops := treeImageReadOpsV1{
+		newAbsentEqual: func(_ DBI, key []byte) (bool, error) {
+			got = append(got, fmt.Sprintf("target:%x", key))
+			return false, nil
+		},
+		rangeEmpty: func(rank uint8, prefix []byte) (bool, error) {
+			got = append(got, fmt.Sprintf("%d:%x", rank, prefix))
+			if rank == 8 && bytes.Equal(prefix, []byte{0, 0, 0, 0, 0, 0, 0, 4}) {
+				return false, fault
+			}
+			return true, nil
+		},
+	}
+	empty, err := firstInstallEmptyP5V1(TreeSchemaV1DBIs()[0], ops)
+	want := []string{"target:110000000000000003", "target:110000000000000004"}
+	for _, rank := range []int{1, 2, 7, 8} {
+		for gen := 1; gen <= 4; gen++ {
+			want = append(want, fmt.Sprintf("%d:%016x", rank, gen))
+		}
+	}
+	if empty || !sameError(err, fault) || !reflect.DeepEqual(got, want) {
+		t.Fatalf("crossed empty=%t error=%v walk=%v, want %v", empty, err, got, want)
 	}
 }

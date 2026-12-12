@@ -2115,6 +2115,11 @@ func tiObserveCloneChildV1(t *testing.T, child string) {
 
 func tiRunOverlayChildV1(t *testing.T, child, source string, raw []byte, extra ...string) {
 	t.Helper()
+	_ = tiOverlayOutputV1(t, child, source, raw, extra...)
+}
+
+func tiOverlayOutputV1(t *testing.T, child, source string, raw []byte, extra ...string) []byte {
+	t.Helper()
 	dir := t.TempDir()
 	replacement, overlay := filepath.Join(dir, source), filepath.Join(dir, "overlay.json")
 	mustEnvironment(t, os.WriteFile(replacement, raw, 0o600))
@@ -2124,7 +2129,76 @@ func tiRunOverlayChildV1(t *testing.T, child, source string, raw []byte, extra .
 	args := append([]string{"test", "-count=1", "-v", "-run", "^" + strings.ReplaceAll(t.Name(), "/", "$/^") + "$", "-overlay=" + overlay}, extra...)
 	cmd := exec.CommandContext(t.Context(), "go", append(args, ".")...)
 	cmd.Env = append(cmd.Environ(), child+"=1", "GOPROXY=off")
-	if output, err := cmd.CombinedOutput(); err != nil || !bytes.Contains(output, []byte("--- PASS: "+t.Name()+" ")) {
+	output, err := cmd.CombinedOutput()
+	if err != nil || !bytes.Contains(output, []byte("--- PASS: "+t.Name()+" ")) {
 		t.Fatalf("child observation: %v\n%s", err, output)
+	}
+	return output
+}
+
+// Observe the incoming high water at each real requireV1 call. A missing
+// authority request must not be hidden by the later, larger range refusal.
+func TestTreeImagePublicBudgetSequenceV1(t *testing.T) {
+	const child = "RUBIN_TEST_IMAGE_BUDGET_SEQUENCE"
+	if os.Getenv(child) == "1" {
+		for _, profile := range []StorageProfileV1{StorageProfilePrunedV1, StorageProfileArchiveV1} {
+			tiPublicBudgetSequenceV1(t, tiQualified(t, profile))
+		}
+		return
+	}
+	const file = "tree_engine.go"
+	raw, err := os.ReadFile(file)
+	mustEnvironment(t, err)
+	const site = "func (b *treePairReadBudgetV1) requireV1(n uint64) error {"
+	if bytes.Count(raw, []byte(site)) != 1 {
+		t.Fatal("missing budget observation site")
+	}
+	probe := site + ` if b != nil && n > 133 { println("image-window", b.extra, n) };`
+	output := tiOverlayOutputV1(t, child, file, bytes.Replace(raw, []byte(site), []byte(probe), 1))
+	var got []string
+	for _, line := range strings.Split(string(output), "\n") {
+		if strings.HasPrefix(line, "image-window ") {
+			got = append(got, line)
+		}
+	}
+	var want []string
+	for _, width := range []int{1239, 1247} {
+		authority := fmt.Sprintf("image-window 133 %d", width)
+		grow := fmt.Sprintf("image-window %d %d", width, imageRangeWindowBytesV1)
+		want = append(want, authority, authority, grow, authority, grow)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("budget sequence %v, want %v", got, want)
+	}
+}
+
+func tiPublicBudgetSequenceV1(t *testing.T, auth []byte) {
+	t.Helper()
+	width := uint64(len(auth))
+	for _, window := range []uint64{width - 1, width, imageRangeWindowBytesV1 - 1} {
+		s, _, id := treeNativeStore(t)
+		remaining := width + 5280 + window
+		o := reservationFilled(t, remaining)
+		n := 0
+		pub := tiFirstInstallPub(auth, tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &n)
+		out := tiCall(s, o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
+		out.baseLive, out.wantCharged = specRMin-remaining, true
+		if got := tiReturned(t, out); any(got) != any(errOperationReservationCapacity) || n != 1 {
+			t.Fatalf("window %d: %v replays=%d", window, got, n)
+		}
+	}
+}
+
+func TestTreeImageQualifiedInspectionV1(t *testing.T) {
+	for _, profile := range []StorageProfileV1{StorageProfilePrunedV1, StorageProfileArchiveV1} {
+		raw := tiQualified(t, profile)
+		if allocs := testing.AllocsPerRun(50, func() {
+			_, destination, ok := inspectImageAuthorityV1(1, raw)
+			if !ok || destination != ([32]byte{7}) {
+				t.Fatal("unqualified first-install vector")
+			}
+		}); allocs != 0 {
+			t.Fatalf("profile %v: inspection allocated %v times", profile, allocs)
+		}
 	}
 }
