@@ -3535,7 +3535,7 @@ func tiCompilerArgvV1(cc string) ([]string, error) {
 func tiCatalogCommandV1(t *testing.T, lib, src, bin string) *exec.Cmd {
 	t.Helper()
 	const cpp, c, ld = "CGO_CPPFLAGS", "CGO_CFLAGS", "CGO_LDFLAGS"
-	raw, err := exec.CommandContext(t.Context(), "go", "env", "-json", "CC", cpp, c, ld).Output()
+	raw, err := tiBoundedCommandV1(t, "go", "env", "-json", "CC", cpp, c, ld).Output()
 	mustEnvironment(t, err)
 	var settings map[string]string
 	mustEnvironment(t, json.Unmarshal(raw, &settings))
@@ -3552,7 +3552,7 @@ func tiCatalogCommandV1(t *testing.T, lib, src, bin string) *exec.Cmd {
 	args = append(args, fields(c)...)
 	args = append(args, "-std=gnu11", "-pthread", "-I", lib, src, filepath.Join(lib, "mdbx.c"))
 	args = append(args, fields(ld)...)
-	return exec.CommandContext(t.Context(), cc[0], append(args, "-o", bin)...)
+	return tiBoundedCommandV1(t, cc[0], append(args, "-o", bin)...)
 }
 
 func TestTreeImageCatalogCommandV1(t *testing.T) {
@@ -3608,7 +3608,7 @@ func TestTreeImageEntryPhysicalCatalogV1(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			s, path, id := treeNativeStore(t)
 			mustEnvironment(t, s.Close())
-			if out, err := exec.CommandContext(t.Context(), bin, path, mode).CombinedOutput(); err != nil {
+			if out, err := tiBoundedCommandV1(t, bin, path, mode).CombinedOutput(); err != nil {
 				t.Fatalf("catalog setup %v: %s", err, out)
 			}
 			raw := &Store{databaseID: id, config: environmentConfig()}
@@ -4062,12 +4062,12 @@ func TestTreeImageCrossedRangeOrderV1(t *testing.T) {
 
 func TestTreeImageTailInequalityV1(t *testing.T) {
 	for _, installed := range []bool{false, true} {
-		for miss := -1; miss < 18; miss++ {
+		for miss := -1; miss < 19; miss++ {
 			n := 0
 			observe := func() (bool, error) { same := n != miss; n++; return same, nil }
 			ops := treeImageReadOpsV1{
-				oldEqual:       func(DBI, []byte) (bool, error) { return !installed, nil },
-				newEqual:       func(DBI, []byte, []byte) (bool, error) { return installed, nil },
+				oldEqual:       func(DBI, []byte) (bool, error) { return !installed && miss != 18, nil },
+				newEqual:       func(DBI, []byte, []byte) (bool, error) { return installed && miss != 18, nil },
 				familyCounts:   func() (bool, bool, error) { return !installed, installed, nil },
 				newAbsentEqual: func(DBI, []byte) (bool, error) { return observe() },
 				rangeEmpty:     func(uint8, []byte) (bool, error) { return observe() },

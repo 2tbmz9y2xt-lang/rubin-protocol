@@ -967,6 +967,17 @@ func tiAdmissionDispatch(t *testing.T) {
 func tiAdmissionEnvelopeRefusal(t *testing.T) {
 	for _, row := range tiEnvelopeRejectionRows(t) {
 		t.Run(row.name, func(t *testing.T) {
+			a, err := DecodeTreeAuthorityV1(row.raw)
+			mustEnvironment(t, err)
+			if a.SourceKind == TreeSourceImageV1 {
+				valid, err := DecodeTreeAuthorityV1(tiQualified(t, StorageProfilePrunedV1))
+				mustEnvironment(t, err)
+				a.SourceIntent = valid.SourceIntent
+				a.Progress.Payload = valid.Progress.Payload
+				a.Authority.Replay.Target = valid.Authority.Replay.Target
+				row.raw, err = a.Encode()
+				mustEnvironment(t, err)
+			}
 			s, path, _ := treeNativeStore(t)
 			tiRunZeroReplayRefusal(t, s, reservationOwner(t, MinReservationLimit), nil, false, 1, row.raw)
 			retryFirstInstall(t, s, path)
@@ -1200,7 +1211,8 @@ func tiAdmissionConcurrentReaderFailure(t *testing.T) {
 			name = "goexit"
 		}
 		t.Run(name, func(t *testing.T) {
-			for range 16 {
+			for round := range 16 {
+				waitExpiry := round%2 == 1
 				s, _, dbID := treeNativeStore(t)
 				o := reservationOwner(t, MinReservationLimit)
 				oTree := reservationOwner(t, MinReservationLimit)
@@ -1210,7 +1222,7 @@ func tiAdmissionConcurrentReaderFailure(t *testing.T) {
 				started := make(chan struct{})
 				done := make(chan struct{})
 				var reqErr error
-				req.Primitive.Source = tsSource(func(_ TreePositionV1, _ *Reader, sink *TreeDeltaSinkV1) error {
+				req.Primitive.Source = tsSource(func(_ TreePositionV1, sourceReader *Reader, sink *TreeDeltaSinkV1) error {
 					if err := sink.BeginV1(req.Primitive.Coverage.BlockMeta); err != nil {
 						return err
 					}
@@ -1218,6 +1230,15 @@ func tiAdmissionConcurrentReaderFailure(t *testing.T) {
 						return err
 					}
 					close(started)
+					if waitExpiry {
+						deadline := time.Now().Add(10 * time.Second)
+						for sourceReader.active.Load() {
+							if time.Now().After(deadline) {
+								return errors.New("Reader did not expire")
+							}
+							runtime.Gosched()
+						}
+					}
 					return nil
 				})
 				var keptReader *Reader
@@ -1233,7 +1254,19 @@ func tiAdmissionConcurrentReaderFailure(t *testing.T) {
 						}()
 						select {
 						case <-started:
+							if !waitExpiry {
+								select {
+								case <-done:
+								case <-time.After(10 * time.Second):
+									return errors.New("Reader did not drain before Replay return")
+								}
+							}
 						case <-done:
+							select {
+							case <-started:
+							default:
+								t.Error("Reader missed source entry")
+							}
 						case <-time.After(10 * time.Second):
 							return errors.New("reader failed to start")
 						}
@@ -1253,6 +1286,9 @@ func tiAdmissionConcurrentReaderFailure(t *testing.T) {
 				}
 				engine, direct := directTestEngineError(reqErr)
 				expiredReq := direct && engine.Class == EngineInvalidInput
+				if expiredReq != waitExpiry {
+					t.Fatalf("waitExpiry=%t Reader error=%v", waitExpiry, reqErr)
+				}
 				if expiredReq {
 					treeNativeError(t, reqErr, operationGet, EngineInvalidInput, codeEINVAL, "Reader is not active", nil)
 				} else {
@@ -1277,6 +1313,11 @@ func tiAdmissionConcurrentReaderFailure(t *testing.T) {
 					} else if s.state != storeCLOSED || any(s.terminal) != any(err) || any(err) != any(reqErr) {
 						t.Fatalf("unexpected state %s err %v terminal %v, want CLOSED %v", s.state, err, s.terminal, reqErr)
 					}
+				}
+				if expiredReq {
+					tiCheckEmptyViewV1(t, s)
+				} else if err := s.View(func(*Reader) error { t.Error("closed Store ran callback"); return nil }); !sameError(err, reqErr) {
+					t.Fatalf("next View: %v", err)
 				}
 				if reservationLive(o) != 0 || reservationLive(oTree) != 0 {
 					t.Fatalf("live reservation leaked: lane %d tree %d", reservationLive(o), reservationLive(oTree))
@@ -1594,6 +1635,11 @@ func TestTreeImageReservationV1(t *testing.T) {
 				{"authority window minus one", floor + width - 1, 0, true, 1, -1},
 				{"authority exact refuses range", floor + width, 0, true, 1, -1},
 				{"range minus one", limit - 1, 0, true, 1, -1},
+				{"fixed plus one", floor + 1, 0, true, 1, 0},
+				{"record one plus one", floor + 9, 0, true, 1, 1},
+				{"record two plus one", floor + 97, 0, true, 1, 5},
+				{"binding plus one", floor + 134, 0, true, 1, -1},
+				{"authority plus one", floor + width + 1, 0, true, 1, -1},
 				{"caller hold minus one", limit + 1024 - 1, 1024, true, 1, -1},
 			} {
 				t.Run(tc.name+"/"+row.name, func(t *testing.T) {
@@ -1612,18 +1658,22 @@ func TestTreeImageReservationV1(t *testing.T) {
 				})
 			}
 		}
-		t.Run("lane ceiling one below exact refuses", func(t *testing.T) {
-			s, path, _ := treeNativeStore(t)
-			o, replays := reservationOwner(t, MinReservationLimit), 0
-			pub := tiFirstInstallPub(authPruned, recs, &replays)
-			out := tiCall(s, o, LaneOperation, LaneMaxBytes-(full-1), func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
-			out.wantCharged = true
-			if got := tiReturned(t, out); any(got) != any(errOperationReservationCapacity) || replays != 1 {
-				t.Fatalf("ceiling remainder below exact got=%v replays=%d", got, replays)
-			}
-			tiRequireOpen(t, s)
-			retryFirstInstall(t, s, path)
-		})
+		for _, profile := range []StorageProfileV1{StorageProfilePrunedV1, StorageProfileArchiveV1} {
+			auth := tiQualified(t, profile)
+			limit := uint64(len(auth)) + 5280 + imageRangeWindowBytesV1
+			t.Run(fmt.Sprintf("lane ceiling one below exact refuses %d", profile), func(t *testing.T) {
+				s, path, _ := treeNativeStore(t)
+				o, replays := reservationOwner(t, MinReservationLimit), 0
+				pub := tiFirstInstallPub(auth, recs, &replays)
+				out := tiCall(s, o, LaneOperation, LaneMaxBytes-(limit-1), func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
+				out.wantCharged = true
+				if got := tiReturned(t, out); any(got) != any(errOperationReservationCapacity) || replays != 1 {
+					t.Fatalf("ceiling remainder below exact got=%v replays=%d", got, replays)
+				}
+				tiRequireOpen(t, s)
+				retryFirstInstall(t, s, path)
+			})
+		}
 		for _, row := range []struct {
 			name            string
 			remaining, hold uint64
@@ -1637,6 +1687,9 @@ func TestTreeImageReservationV1(t *testing.T) {
 			{"ARCHIVE plus one", archiveFull + 1, 0, false, authArchive, true},
 			{"caller hold exact", full + 1024, 1024, false, authPruned, false},
 			{"lane ceiling exact", specRMin, LaneMaxBytes - full, true, authPruned, false},
+			{"ARCHIVE lane exact", specRMin, LaneMaxBytes - archiveFull, true, authArchive, false},
+			{"PRUNED lane plus one", specRMin, LaneMaxBytes - full - 1, true, authPruned, false},
+			{"ARCHIVE lane plus one", specRMin, LaneMaxBytes - archiveFull - 1, true, authArchive, false},
 		} {
 			t.Run(row.name, func(t *testing.T) {
 				s, path, dbID := treeNativeStore(t)
@@ -1646,9 +1699,7 @@ func TestTreeImageReservationV1(t *testing.T) {
 					o, baseLive = reservationFilled(t, row.remaining), specRMin-row.remaining
 				}
 				replays, wantSectionLive := 0, baseLive+row.hold+uint64(len(row.auth))+5280+imageRangeWindowBytesV1
-				if row.ceiling {
-					wantSectionLive = LaneMaxBytes
-				}
+
 				pub := TreeImagePublicationV1{Tag: 1, Authority: row.auth, RecordLimit: 6, Replay: func(_ *Reader, yield func(TreeImageRecordV1) error) error {
 					replays++
 					if replays >= 2 && reservationLive(o) != wantSectionLive {
@@ -2152,8 +2203,8 @@ func tiOverlayOutputV1(t *testing.T, child, source string, raw []byte, extra ...
 	data, err := json.Marshal(map[string]map[string]string{"Replace": {source: replacement}})
 	mustEnvironment(t, err)
 	mustEnvironment(t, os.WriteFile(overlay, data, 0o600))
-	args := append([]string{"test", "-count=1", "-v", "-run", "^" + strings.ReplaceAll(t.Name(), "/", "$/^") + "$", "-overlay=" + overlay}, extra...)
-	cmd := exec.CommandContext(t.Context(), "go", append(args, ".")...)
+	args := append([]string{"test", "-timeout=90s", "-count=1", "-v", "-run", "^" + strings.ReplaceAll(t.Name(), "/", "$/^") + "$", "-overlay=" + overlay}, extra...)
+	cmd := tiBoundedCommandV1(t, "go", append(args, ".")...)
 	cmd.Env = append(cmd.Environ(), child+"=1", "GOPROXY=off")
 	output, err := cmd.CombinedOutput()
 	if err != nil || !bytes.Contains(output, []byte("--- PASS: "+t.Name()+" ")) {
@@ -2290,4 +2341,13 @@ func tiMaxRefusalCostV1(t *testing.T, out tiOutcome, run func() tiOutcome) {
 		}
 	}
 	t.Fatalf("pre-funding refusal allocated at least %d bytes on all three attempts", MaxMetadataBytes)
+}
+
+func tiBoundedCommandV1(t *testing.T, name string, args ...string) *exec.Cmd {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	t.Cleanup(cancel)
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.WaitDelay = 5 * time.Second
+	return cmd
 }
