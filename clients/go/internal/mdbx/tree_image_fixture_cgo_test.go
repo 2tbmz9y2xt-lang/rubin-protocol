@@ -3794,37 +3794,70 @@ func tiCatalogFaultOverlayV1(t *testing.T, child string) {
 	tiRunOverlayChildV1(t, child, file, []byte(s), "-tags=rubin_mdbx_fixture")
 }
 
-// Allow the OLD comparison to read 02 before faulting the NEW comparison.
-func tiSecondAuthorityFaultV1(t *testing.T, child string) {
+func tiNativeOverlayV1(t *testing.T, child, anchor, site, probe string) {
 	t.Helper()
 	const file = "mdbx_cgo.go"
 	raw, err := os.ReadFile(file)
 	mustEnvironment(t, err)
-	const old = "if (li_old_fault && rubin_li.mode != 28 && rubin_li.gets == 1)"
-	if bytes.Count(raw, []byte(old)) != 1 {
-		t.Fatal("expected one first-get gate")
+	before, body, found := strings.Cut(string(raw), anchor)
+	if !found || strings.Count(body, site) != 1 {
+		t.Fatal("missing or ambiguous native site", anchor, site)
 	}
-	const next = "if ((li_read_fault || (li_old_fault && rubin_li.mode != 28)) && rubin_li.gets == 1)"
-	tiRunOverlayChildV1(t, child, file, bytes.Replace(raw, []byte(old), []byte(next), 1), "-tags=rubin_mdbx_fixture")
+	src := before + anchor + strings.Replace(body, site, probe, 1)
+	out := tiOverlayOutputV1(t, child, file, []byte(src), "-tags=rubin_mdbx_fixture")
+	if anchor != "" && bytes.Count(out, []byte("native-result-injected")) != 1 {
+		t.Fatalf("expected one native observation at %s\n%s", site, out)
+	}
+}
+
+func tiCrossedFaultV1(t *testing.T, child, name string) {
+	t.Helper()
+	const counts = "func imageFamilyCountsV1("
+	switch name {
+	case "authority-second":
+		const old = "if (li_old_fault && rubin_li.mode != 28 && rubin_li.gets == 1)"
+		const next = "if ((li_read_fault || (li_old_fault && rubin_li.mode != 28)) && rubin_li.gets == 1)"
+		tiNativeOverlayV1(t, child, "", old, next)
+	case "late-family-stat":
+		// Supply EIO only if the earlier count already ruled out both images.
+		const stat = "int(C.mdbx_dbi_stat(txn, dbi, &stat, C.size_t(unsafe.Sizeof(stat))))"
+		tiNativeOverlayV1(t, child, counts, stat, `func() int {
+			rc := `+stat+`
+			if expectedMeta == 0 && rc == codeSuccess {
+				if rank == 0 && stat.ms_entries == 10 { stat.ms_entries++ }
+				if rank == 8 && !old && !next {
+					println("native-result-injected")
+					return codeEIO
+				}
+			}
+			return rc
+		}()`)
+	case "catalog-identity":
+		const site = "catalog, err := imageCatalogMatchesV1("
+		tiNativeOverlayV1(t, child, counts, site, `if expectedMeta == 0 {
+			println("native-result-injected")
+			dbis[3], dbis[4] = dbis[4], dbis[3]
+		}
+		`+site)
+	default:
+		tiCatalogFaultOverlayV1(t, child)
+	}
 }
 
 func TestTreeImageEntryCrossedNativeErrorV1(t *testing.T) {
 	const child = "RUBIN_TEST_IMAGE_CATALOG_IO"
-	for i, name := range []string{"main-stat", "main-open", "name-open", "name-flags", "authority", "authority-second"} {
-		t.Run(name, func(t *testing.T) {
-			key := byte(241 + i)
-			wantGets := 1
-			if name == "authority-second" {
-				key = 2
-				wantGets = 2
-				if os.Getenv(child) != "1" {
-					tiSecondAuthorityFaultV1(t, child)
-					return
-				}
-			} else if name == "authority" {
-				key = 2
-			} else if os.Getenv(child) != "1" {
-				tiCatalogFaultOverlayV1(t, child)
+	for _, row := range []struct {
+		name string
+		key  byte
+		gets uint32
+	}{
+		{"main-stat", 241, 1}, {"main-open", 242, 1}, {"name-open", 243, 1}, {"name-flags", 244, 1},
+		{"authority", 2, 1}, {"authority-second", 2, 2},
+		{"late-family-stat", 245, 0}, {"catalog-identity", 246, 0},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			if row.name != "authority" && os.Getenv(child) != "1" {
+				tiCrossedFaultV1(t, child, row.name)
 				return
 			}
 			s, path, id := treeNativeStore(t)
@@ -3833,13 +3866,16 @@ func TestTreeImageEntryCrossedNativeErrorV1(t *testing.T) {
 			n := 0
 			pub := tiFirstInstallPub(a, tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &n)
 			var out tiOutcome
-			ev, err := fixtureLargeFault(s, 8, 0, []byte{key}, func() { out = tircCallPublicationV1(s, o, 0, pub) })
+			ev, err := fixtureLargeFault(s, 8, 0, []byte{row.key}, func() { out = tircCallPublicationV1(s, o, 0, pub) })
 			mustEnvironment(t, err)
 			entryTerminalV1(t, s, o, out, CommitTruthUnknown, UpdateStageCommitMayHaveCrossed)
-			ce := thcAssertCommitUnknown(t, out.r, true)
-			treeNativeError(t, ce.ReadbackCause, operationUpdate, EngineIO, 5, "error 5", nil)
+			wantIO := row.name != "catalog-identity"
+			ce := thcAssertCommitUnknown(t, out.r, wantIO)
+			if wantIO {
+				treeNativeError(t, ce.ReadbackCause, operationUpdate, EngineIO, 5, "error 5", nil)
+			}
 			tircAssertCrossingCommitV1(t, s, out.r, CommitTruthUnknown, ce.ReadbackCause)
-			if n != 5 || ev.commits != 1 || ev.drift != 0 || int(ev.gets) != wantGets {
+			if n != 5 || [3]uint32{ev.commits, ev.drift, ev.gets} != [3]uint32{1, 0, row.gets} {
 				t.Fatal(n, ev)
 			}
 			tiTargetDiskV1(t, path, a, [2][]byte{})
@@ -3982,53 +4018,90 @@ func TestTreeImageCrossedCatalogIdentityV1(t *testing.T) {
 
 func TestTreeOrdinaryReaderEmptyCatalogV1(t *testing.T) {
 	for _, candidate := range []bool{false, true} {
-		for _, extra := range []bool{false, true} {
-			t.Run(fmt.Sprintf("candidate=%t/extra=%t", candidate, extra), func(t *testing.T) {
-				s, _, id := treeNativeStore(t)
-				if extra {
-					mustEnvironment(t, fixtureSeedPrefixRawRow(tiCatalogArmV1(t, s), TreeSchemaV1DBIs()[0], []byte("extra"), []byte{1}))
-				}
-				owner := reservationOwner(t, specRMin)
-				var observed error
-				var present bool
-				first := s.View(func(r *Reader) error {
-					if candidate {
-						selection := CandidateRootParentV1{DatabaseID: id, Generation: 1, Height: 6, Parent: TreeEndpointV1{Kind: TreeEndpointAppliedV1, Height: 5, BlockHash: tdTxid(5), CumulativeChainwork: [40]byte{39: 37}}}
-						observed = owner.WithCandidateRootV1(r, selection, make([]byte, 149), func(scope *CandidateRootScopeV1) error {
-							return scope.WithCandidateValidationV1(4245, func(func() error) error { return scope.QualifyCurrentV1() })
-						})
-					} else {
-						_, present, observed = r.ReadTreeAuthorityV1()
-					}
-					return nil // Even a caller ignoring a native failure cannot mask it.
-				})
-				called := false
-				next := s.View(func(*Reader) error { called = true; return nil })
-				if present {
-					t.Fatal("unexpected authority")
-				}
-				if extra {
-					treeNativeIntegrity(t, observed, operationGet, nil)
-					if called || !sameError(first, observed) || !sameError(next, first) || s.state != storeCLOSED {
-						t.Fatalf("read=%v view=%v next=%v callback=%t state=%v", observed, first, next, called, s.state)
-					}
-					return
-				}
-				if candidate {
-					if !treeSameErrorV1(observed, ErrCandidateSourceUnavailable) {
-						t.Fatalf("candidate: %v", observed)
-					}
-				} else {
-					mustEnvironment(t, observed)
-				}
-				mustEnvironment(t, first)
-				mustEnvironment(t, next)
-				if !called {
-					t.Fatal("empty Store refused next View")
-				}
-				tiRequireOpen(t, s)
+		for _, want := range []EngineClass{"", EngineIntegrity} {
+			t.Run(fmt.Sprintf("candidate=%t/extra=%t", candidate, want == EngineIntegrity), func(t *testing.T) {
+				tiReaderCatalogV1(t, candidate, want)
 			})
 		}
+	}
+	const child = "RUBIN_TEST_READER_GET_SHAPE"
+	const get = "value := C.rubin_mdbx_get(txn, dbi, keyImage.bytes, keyImage.length)"
+	for _, row := range []struct{ name, result string }{
+		{"success-nil-pointer", "value.bytes, value.length = nil, 1"},
+		{"notfound-pointer", "value.rc, value.length = C.MDBX_NOTFOUND, 0"},
+		{"notfound-length", "value.rc, value.bytes, value.length = C.MDBX_NOTFOUND, nil, 1"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			if os.Getenv(child) != "1" {
+				probe := get + `
+				if op == operationGet && string(key) == TreeSchemaV1DBIs()[8].Name && int(value.rc) == codeSuccess && value.bytes != nil {
+					println("native-result-injected")
+					` + row.result + `
+				}`
+				tiNativeOverlayV1(t, child, "func nativeImageForV1(", get, probe)
+				return
+			}
+			tiReaderCatalogV1(t, false, EngineLocalInvariant)
+		})
+	}
+}
+
+func tiReaderCatalogV1(t *testing.T, candidate bool, want EngineClass) {
+	t.Helper()
+	s, _, id := treeNativeStore(t)
+	if want == EngineIntegrity {
+		mustEnvironment(t, fixtureSeedPrefixRawRow(tiCatalogArmV1(t, s), TreeSchemaV1DBIs()[0], []byte("extra"), []byte{1}))
+	}
+	owner := reservationOwner(t, specRMin)
+	var observed error
+	var present bool
+	first := s.View(func(r *Reader) error {
+		if candidate {
+			selection := CandidateRootParentV1{DatabaseID: id, Generation: 1, Height: 6, Parent: TreeEndpointV1{Kind: TreeEndpointAppliedV1, Height: 5, BlockHash: tdTxid(5), CumulativeChainwork: [40]byte{39: 37}}}
+			observed = owner.WithCandidateRootV1(r, selection, make([]byte, 149), func(scope *CandidateRootScopeV1) error {
+				return scope.WithCandidateValidationV1(4245, func(func() error) error { return scope.QualifyCurrentV1() })
+			})
+		} else {
+			_, present, observed = r.ReadTreeAuthorityV1()
+		}
+		return nil // Ignore the Reader result to check View's retained failure.
+	})
+	called := false
+	next := s.View(func(*Reader) error {
+		called = true
+		return nil
+	})
+	if present {
+		t.Fatal("unexpected authority")
+	}
+	if want != "" {
+		tiReaderTerminalV1(t, s, want, observed, first, next, called)
+		return
+	}
+	if candidate {
+		if !treeSameErrorV1(observed, ErrCandidateSourceUnavailable) {
+			t.Fatalf("candidate: %v", observed)
+		}
+	} else {
+		mustEnvironment(t, observed)
+	}
+	mustEnvironment(t, first)
+	mustEnvironment(t, next)
+	if !called {
+		t.Fatal("empty Store refused next View")
+	}
+	tiRequireOpen(t, s)
+}
+
+func tiReaderTerminalV1(t *testing.T, s *Store, want EngineClass, observed, first, next error, called bool) {
+	t.Helper()
+	if want == EngineLocalInvariant {
+		treeNativeError(t, observed, operationGet, EngineLocalInvariant, codeProblem, "mdbx_get returned invalid result shape", nil)
+	} else {
+		treeNativeIntegrity(t, observed, operationGet, nil)
+	}
+	if called || !sameError(first, observed) || !sameError(next, first) || s.state != storeCLOSED {
+		t.Fatalf("read=%v view=%v next=%v callback=%t state=%v", observed, first, next, called, s.state)
 	}
 }
 

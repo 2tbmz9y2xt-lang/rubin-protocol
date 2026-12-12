@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1793,8 +1794,8 @@ func TestTreeImageReservationV1(t *testing.T) {
 			badAt   int
 			wantCap bool
 		}{
-			{"malformed record 1 precedes record 1 funding on 5792", 0, false},
-			{"record 1 funding precedes malformed record 2 on 5792", 1, true},
+			{"malformed record 1 precedes record 1 funding at fixed hold", 0, false},
+			{"record 1 funding precedes malformed record 2 at fixed hold", 1, true},
 		} {
 			t.Run(row.name, func(t *testing.T) {
 				s, path, _ := treeNativeStore(t)
@@ -1817,7 +1818,7 @@ func TestTreeImageReservationV1(t *testing.T) {
 				retryFirstInstall(t, s, path)
 			})
 		}
-		t.Run("completeness precedes authority window on 5925", func(t *testing.T) {
+		t.Run("completeness precedes authority window at fixed hold plus 133", func(t *testing.T) {
 			s, path, _ := treeNativeStore(t)
 			out, replays, failIdx, _ := runBounded(t, s, fixed+133, 0, true, 1, authPruned, recs[:5])
 			tiInvalidBatch(t, tiReturned(t, out))
@@ -2056,30 +2057,43 @@ func TestTreeImageLegacyBudgetV1(t *testing.T) {
 
 // Observe the actual copy expression in a child test binary. Mark its source
 // AFTER cloning. A funded control proves the probe ran; fixed-minus-one must
-// leave the source untouched. No allocator sampling or production seam.
+// leave the source untouched. Isolate allocation counters in this child.
 func TestTreeImageFundBeforeCloneV1(t *testing.T) {
 	const child = "RUBIN_TEST_IMAGE_FIXED_CLONE"
 	if os.Getenv(child) != "1" {
 		tiObserveCloneChildV1(t, child)
 		return
 	}
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
 	tiRefusedCloneMatrixV1(t)
-	for _, fund := range []bool{false, true} {
+	tiCloneFundingV1(t)
+	s, _, id := treeNativeStore(t)
+	a := tiMaxSizedFirstInstallAuthority(t)
+	first := a[0]
+	n := 0
+	pub := tiFirstInstallPub(a, tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &n)
+	out := tircCallPublicationV1(s, reservationOwner(t, MinReservationLimit), 0, pub)
+	tiCheckEmptyViewV1(t, s)
+	tiInvalidBatch(t, tiReturned(t, out))
+	if n != 0 || a[0] != first || out.allocated >= MaxMetadataBytes {
+		t.Fatalf("malformed authority: copied=%t passes=%d allocated=%d", a[0] != first, n, out.allocated)
+	}
+}
+
+func tiCloneFundingV1(t *testing.T) {
+	t.Helper()
+	for _, growth := range []uint64{0, 1 + imageRangeWindowBytesV1} {
 		s, _, id := treeNativeStore(t)
 		a := tiQualified(t, StorageProfilePrunedV1)
 		before := bytes.Clone(a)
-		remaining := uint64(len(a)) + 5280 - 1
-		if fund {
-			remaining += 1 + imageRangeWindowBytesV1
-		}
+		remaining := uint64(len(a)) + 5280 - 1 + growth
 		o := reservationFilled(t, remaining)
 		n := 0
 		pub := tiFirstInstallPub(a, tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &n)
-		out := tiCall(s, o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) {
-			return pub, nil
-		})
+		out := tircCallPublicationV1(s, o, 0, pub)
 		out.baseLive = specRMin - remaining
-		if fund {
+		if growth != 0 {
 			out.r.tuple(t, CommitTruthNew, UpdateStageCommitMayHaveCrossed, -1)
 			mustEnvironment(t, out.r.err)
 			if n != 4 || a[0] == before[0] {
@@ -2087,24 +2101,11 @@ func TestTreeImageFundBeforeCloneV1(t *testing.T) {
 			}
 			continue
 		}
+		tiCheckEmptyViewV1(t, s)
 		if got := tiReturned(t, out); !sameError(got, errOperationReservationCapacity) || n != 0 || !bytes.Equal(a, before) {
 			t.Fatalf("unfunded copy=%t passes=%d err=%v", !bytes.Equal(a, before), n, got)
 		}
-		tiCheckEmptyViewV1(t, s)
 	}
-	s, _, id := treeNativeStore(t)
-	a := tiMaxSizedFirstInstallAuthority(t)
-	first := a[0]
-	n := 0
-	pub := tiFirstInstallPub(a, tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &n)
-	out := tiCall(s, reservationOwner(t, MinReservationLimit), LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) {
-		return pub, nil
-	})
-	tiInvalidBatch(t, tiReturned(t, out))
-	if n != 0 || a[0] != first {
-		t.Fatalf("malformed authority: copied=%t passes=%d", a[0] != first, n)
-	}
-	tiCheckEmptyViewV1(t, s)
 }
 
 func tiRefusedCloneMatrixV1(t *testing.T) {
@@ -2117,8 +2118,8 @@ func tiRefusedCloneMatrixV1(t *testing.T) {
 		tag       uint8
 		auth      []byte
 	}{
-		{"closed inside planner", true, 1, authPruned},
 		{"unqualified maximum", false, 1, authMax},
+		{"closed inside planner", true, 1, authPruned},
 		{"tag 2 dispatch refusal", false, 2, authMax},
 		{"envelope refusal", false, 1, badEnvMax},
 	} {
@@ -2126,36 +2127,18 @@ func tiRefusedCloneMatrixV1(t *testing.T) {
 			s, path, _ := treeNativeStore(t)
 			o, replays := reservationOwner(t, MinReservationLimit), 0
 			first := row.auth[0]
-			run := func() tiOutcome {
-				return tiCallAccount(s, o, LaneOperation, 0, func(a *OperationAccount) func(*Reader) (TreeImagePublicationV1, error) {
-					return func(*Reader) (TreeImagePublicationV1, error) {
-						if row.closeHold {
-							a.shared.origin.close(a.shared)
-						}
-						return TreeImagePublicationV1{Tag: row.tag, Authority: row.auth, RecordLimit: 6, Replay: func(*Reader, func(TreeImageRecordV1) error) error { replays++; return nil }}, nil
+			pub := tiFirstInstallPub(row.auth, nil, &replays)
+			pub.Tag = row.tag
+			out := tiCallAccount(s, o, LaneOperation, 0, func(a *OperationAccount) func(*Reader) (TreeImagePublicationV1, error) {
+				return func(*Reader) (TreeImagePublicationV1, error) {
+					if row.closeHold {
+						a.shared.origin.close(a.shared)
 					}
-				})
-			}
-			out := run()
-			if len(row.auth) == MaxMetadataBytes {
-				tiMaxRefusalCostV1(t, out, run)
-			}
-			if row.closeHold {
-				out.r.tuple(t, 1, 1, -1)
-				if !out.returned || out.recovered != nil || any(out.r.err) != any(errOperationReservationInput) {
-					t.Fatalf("closed hold returned=%v recovered=%v err=%v", out.returned, out.recovered, out.r.err)
+					return pub, nil
 				}
-			} else {
-				tiInvalidBatch(t, tiReturned(t, out))
-			}
-			// The clone-site marker cannot observe copies made by the borrowed decoder.
-			if len(row.auth) == MaxMetadataBytes {
-				// A direct, repeated inspection avoids attributing unrelated
-				// allocations during the concurrent public call to the decoder.
-				if allocs := testing.AllocsPerRun(10, func() { _, _, _ = inspectImageAuthorityV1(row.tag, row.auth) }); allocs != 0 {
-					t.Fatalf("maximum decoder allocations: %v", allocs)
-				}
-			}
+			})
+			tiCheckEmptyViewV1(t, s)
+			tiCloneRefusalV1(t, out, row.closeHold, row.tag, row.auth)
 			if replays != 0 || row.auth[0] != first {
 				t.Fatalf("refused authority: replays=%d copied=%t", replays, row.auth[0] != first)
 			}
@@ -2326,21 +2309,26 @@ func TestTreeImageOwnedQualificationV1(t *testing.T) {
 	}
 }
 
-// Keep the full-call byte ceiling as well as direct decoder observation.
-// A single noisy process-wide sample is inconclusive; a descriptor-sized
-// copy on every attempt must still fail, including outside inspection.
-func tiMaxRefusalCostV1(t *testing.T, out tiOutcome, run func() tiOutcome) {
+// Check the first public refusal before warming the direct inspection probe.
+func tiCloneRefusalV1(t *testing.T, out tiOutcome, closed bool, tag uint8, raw []byte) {
 	t.Helper()
-	for attempt := 1; attempt <= 3; attempt++ {
-		tiInvalidBatch(t, tiReturned(t, out))
-		if out.allocated < uint64(MaxMetadataBytes) {
-			return
+	if closed {
+		out.r.tuple(t, 1, 1, -1)
+		if !out.returned || out.recovered != nil || any(out.r.err) != any(errOperationReservationInput) {
+			t.Fatalf("closed hold returned=%v recovered=%v err=%v", out.returned, out.recovered, out.r.err)
 		}
-		if attempt < 3 {
-			out = run()
-		}
+		return
 	}
-	t.Fatalf("pre-funding refusal allocated at least %d bytes on all three attempts", MaxMetadataBytes)
+	tiInvalidBatch(t, tiReturned(t, out))
+	if len(raw) != MaxMetadataBytes {
+		return
+	}
+	if out.allocated >= MaxMetadataBytes {
+		t.Fatalf("first pre-funding refusal allocated %d bytes", out.allocated)
+	}
+	if allocs := testing.AllocsPerRun(10, func() { _, _, _ = inspectImageAuthorityV1(tag, raw) }); allocs != 0 {
+		t.Fatalf("maximum decoder allocations: %v", allocs)
+	}
 }
 
 func tiBoundedCommandV1(t *testing.T, name string, args ...string) *exec.Cmd {
