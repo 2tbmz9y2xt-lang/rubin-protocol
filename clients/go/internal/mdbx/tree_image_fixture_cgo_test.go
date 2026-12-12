@@ -3446,6 +3446,7 @@ func tiCatalogCommandV1(t *testing.T, lib, src, bin string) [][]string {
 	if len(cc) == 0 || cc[0] == "" {
 		t.Fatal("empty CC command")
 	}
+	// Instrumented builds require matching runtime flags in CGO_LDFLAGS.
 	compile := slices.Concat(cc, fields(cpp), fields(c), []string{"-std=gnu11", "-pthread", "-I", lib, "-c"})
 	editor, db := bin+".o", bin+"-mdbx.o"
 	return [][]string{

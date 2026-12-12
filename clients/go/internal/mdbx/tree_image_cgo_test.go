@@ -1203,14 +1203,19 @@ func tiAdmissionConcurrentReaderFailure(t *testing.T) {
 			if os.Getenv(child) != "1" {
 				ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 				defer cancel()
-				cmd := exec.CommandContext(ctx, os.Args[0], "-test.v", "-test.timeout=40s", "-test.run=^"+strings.ReplaceAll(t.Name(), "/", "$/^")+"$")
+				cpu := fmt.Sprint(runtime.GOMAXPROCS(0))
+				cmd := exec.CommandContext(ctx, os.Args[0], "-test.v", "-test.timeout=40s", "-test.cpu="+cpu,
+					"-test.run=^"+strings.ReplaceAll(t.Name(), "/", "$/^")+"$")
 				cmd.Env = append(cmd.Environ(), child+"=1")
 				leafRun := []byte("=== RUN   " + strings.TrimSuffix(t.Name(), name))
-				if output, err := cmd.CombinedOutput(); err != nil || bytes.Count(output, leafRun) != 1 || !bytes.Contains(output, []byte("--- PASS: "+t.Name()+" ")) {
-					t.Fatalf("Reader drain child: %v\n%s", err, output)
+				output, err := cmd.CombinedOutput()
+				selected := bytes.Count(output, leafRun) == 1 && bytes.Contains(output, []byte("--- PASS: "+t.Name()+" "))
+				if err != nil || !selected || !bytes.Contains(output, []byte("Reader drain GOMAXPROCS="+cpu+"\n")) {
+					t.Fatalf("Reader drain child (GOMAXPROCS=%s): %v\n%s", cpu, err, output)
 				}
 				return
 			}
+			t.Logf("Reader drain GOMAXPROCS=%d", runtime.GOMAXPROCS(0))
 			auth := tiQualified(t, StorageProfilePrunedV1)
 			for round := range 16 {
 				waitExpiry := round%2 == 1
