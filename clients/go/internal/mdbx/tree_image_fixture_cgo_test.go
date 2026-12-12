@@ -3915,3 +3915,42 @@ func tiFinalCensusFaultV1(t *testing.T, s *Store, key []byte, surplus bool, run 
 	}
 	return ev
 }
+
+// A clean exhaustive census must remember an earlier handle mismatch even
+// when all counts are correct and every later read succeeds.
+func TestTreeImageCrossedCatalogIdentityV1(t *testing.T) {
+	for _, installed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("installed=%t", installed), func(t *testing.T) {
+			s, _, id := treeNativeStore(t)
+			if installed {
+				o := reservationOwner(t, MinReservationLimit)
+				n := 0
+				pub := tiFirstInstallPub(tiQualified(t, StorageProfilePrunedV1), tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &n)
+				out := tircCallPublicationV1(s, o, 0, pub)
+				out.r.tuple(t, CommitTruthNew, UpdateStageCommitMayHaveCrossed, -1)
+				mustEnvironment(t, out.r.err)
+			}
+			err := fixtureTreeOldV1(s, func(old treeOldV1) error {
+				txn := old.(*treeAmendedV1).old
+				handles := s.dbis
+				before, after, err := imageFamilyCountsV1(txn, handles, 0)
+				if err != nil {
+					return err
+				}
+				if before == installed || after != installed {
+					return fmt.Errorf("exact catalog: OLD=%t NEW=%t", before, after)
+				}
+				handles[3], handles[4] = handles[4], handles[3]
+				before, after, err = imageFamilyCountsV1(txn, handles, 0)
+				if err != nil {
+					return err
+				}
+				if before || after {
+					return fmt.Errorf("swapped catalog: OLD=%t NEW=%t", before, after)
+				}
+				return nil
+			})
+			mustEnvironment(t, err)
+		})
+	}
+}

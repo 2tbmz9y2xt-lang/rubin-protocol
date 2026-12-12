@@ -2075,6 +2075,10 @@ func tiRefusedCloneMatrixV1(t *testing.T) {
 			} else {
 				tiInvalidBatch(t, tiReturned(t, out))
 			}
+			// The clone-site marker cannot observe copies made by the borrowed decoder.
+			if len(row.auth) == MaxMetadataBytes && out.allocated >= uint64(MaxMetadataBytes) {
+				t.Fatalf("pre-funding refusal allocated %d bytes, want < %d", out.allocated, MaxMetadataBytes)
+			}
 			if replays != 0 || row.auth[0] != first {
 				t.Fatalf("refused authority: replays=%d copied=%t", replays, row.auth[0] != first)
 			}
