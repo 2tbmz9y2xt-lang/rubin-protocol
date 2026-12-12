@@ -324,7 +324,8 @@ static int rubin_sd_txn_commit(MDBX_txn *txn) {
 		if (rubin_li.mode == 7 || rubin_li.mode == 19) mdbx_txn_break(txn);
 		int rc = mdbx_txn_commit(txn);
 		if (rc != ((rubin_li.mode == 7 || rubin_li.mode == 19) ? MDBX_RESULT_TRUE : MDBX_SUCCESS)) return rc;
-		if ((rubin_li.mode >= 3 && rubin_li.mode <= 6) || rubin_li.mode == 29 || (rubin_li.mode == 7 && rubin_tip.drift_active)) {
+		// Mode 8 can combine its readback get fault with explicitly armed drift.
+		if ((rubin_li.mode >= 3 && rubin_li.mode <= 6) || rubin_li.mode == 29 || ((rubin_li.mode == 7 || rubin_li.mode == 8) && rubin_tip.drift_active)) {
 			rc = rubin_li_drift();
 			if (rc != MDBX_SUCCESS) return rc;
 			rubin_li.drift++;
@@ -1639,6 +1640,10 @@ func updateOwnedImage(value []byte) (updateImage, error) {
 }
 
 func updateNativeImage(txn *C.MDBX_txn, dbi C.MDBX_dbi, key []byte) (updateImage, error) {
+	return nativeImageForV1(txn, dbi, key, operationUpdate)
+}
+
+func nativeImageForV1(txn *C.MDBX_txn, dbi C.MDBX_dbi, key []byte, op engineOperation) (updateImage, error) {
 	keyImage, err := updateOwnedImage(key)
 	if err != nil {
 		return updateImage{}, err
@@ -1649,16 +1654,16 @@ func updateNativeImage(txn *C.MDBX_txn, dbi C.MDBX_dbi, key []byte) (updateImage
 	case codeSuccess:
 		image := updateImage{present: true, bytes: unsafe.Pointer(value.bytes), length: value.length}
 		if !validUpdateImage(image) {
-			return updateImage{}, updateNativeInvariant("mdbx_get returned invalid result shape")
+			return updateImage{}, adapterError(op, EngineLocalInvariant, codeProblem, "mdbx_get returned invalid result shape", nil)
 		}
 		return image, nil
 	case codeNotFound:
 		if value.bytes != nil || value.length != 0 {
-			return updateImage{}, updateNativeInvariant("mdbx_get returned invalid result shape")
+			return updateImage{}, adapterError(op, EngineLocalInvariant, codeProblem, "mdbx_get returned invalid result shape", nil)
 		}
 		return updateImage{}, nil
 	default:
-		return updateImage{}, nativeError(operationUpdate, rc)
+		return updateImage{}, nativeError(op, rc)
 	}
 }
 
@@ -5100,7 +5105,102 @@ func treeEmptyCensus(txn *C.MDBX_txn, dbis [9]C.MDBX_dbi, cfg ConfigV1, id [32]b
 			return treeIntegrity(op, nil)
 		}
 	}
-	return treeControlRows(txn, dbis[0], cfg, id, op)
+	if err := treeControlRows(txn, dbis[0], cfg, id, op); err != nil {
+		return err
+	}
+	match, err := imageCatalogMatchesV1(txn, dbis, false, op)
+	if err == nil && !match {
+		return treeIntegrity(op, nil)
+	}
+	return err
+}
+
+// The two factory primitives report a measured shape mismatch with this exact
+// terminal. Never collapse other native errors into a negative observation.
+func imageCatalogObservationV1(err error) (bool, error) {
+	if engine, ok := directEngineError(err); ok && validTreeIntegrityTerminal(engine) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// Check physical presence before open: a missing name can yield DBS_FULL
+// instead of NOTFOUND when the nine handle slots are already occupied.
+func imageNamedFamilyMatchesV1(txn *C.MDBX_txn, main, expected C.MDBX_dbi, d DBI, op engineOperation) (bool, error) {
+	row, err := nativeImageForV1(txn, main, []byte(d.Name), op)
+	if err != nil || !row.present {
+		return false, err
+	}
+	named, err := treeOpenFamily(txn, d, false, op)
+	if err != nil {
+		return imageCatalogObservationV1(err)
+	}
+	return named == expected, nil
+}
+
+// A writer checks only its required shape. A crossing keeps probing after a
+// measured miss so a reached later native error is retained as ReadbackCause.
+func imageCatalogMatchesV1(txn *C.MDBX_txn, dbis [9]C.MDBX_dbi, exhaustive bool, op engineOperation) (bool, error) {
+	match, err := imageCatalogObservationV1(treeMainCount(txn, uint64(len(dbis)), op))
+	if err != nil || (!match && !exhaustive) {
+		return false, err
+	}
+	main, err := imageCatalogMainV1(txn, op)
+	if err != nil {
+		return false, err
+	}
+	return imageNamedFamiliesMatchV1(txn, main, dbis, match, exhaustive, op)
+}
+
+func imageCatalogMainV1(txn *C.MDBX_txn, op engineOperation) (C.MDBX_dbi, error) {
+	var main C.MDBX_dbi
+	if rc := int(C.mdbx_dbi_open(txn, nil, C.MDBX_DB_DEFAULTS, &main)); rc != codeSuccess {
+		return 0, nativeError(op, rc)
+	}
+	return main, nil
+}
+
+func imageNamedFamiliesMatchV1(txn *C.MDBX_txn, main C.MDBX_dbi, dbis [9]C.MDBX_dbi, match, exhaustive bool, op engineOperation) (bool, error) {
+	for i, d := range TreeSchemaV1DBIs() {
+		same, err := imageNamedFamilyMatchesV1(txn, main, dbis[i], d, op)
+		if err != nil || (!same && !exhaustive) {
+			return false, err
+		}
+		match = match && same
+	}
+	return match, nil
+}
+
+// Only meta can contain rows on either side of first install.
+func imageExpectedEntriesV1(rank int, meta uint64) uint64 {
+	if rank == 0 {
+		return meta
+	}
+	return 0
+}
+
+// imageFamilyCountsV1 complements the six-record first-install stream. The
+// stream proves the individual rows; counts exclude any unobserved rows.
+// expectedMeta is the required writer count (3 or 10), or zero for both crossing predicates.
+func imageFamilyCountsV1(txn *C.MDBX_txn, dbis [9]C.MDBX_dbi, expectedMeta uint64) (bool, bool, error) {
+	old, next := true, true
+	for rank, dbi := range dbis {
+		var stat C.MDBX_stat
+		if rc := int(C.mdbx_dbi_stat(txn, dbi, &stat, C.size_t(unsafe.Sizeof(stat)))); rc != codeSuccess {
+			return false, false, nativeError(operationUpdate, rc)
+		}
+		entries := uint64(stat.ms_entries)
+		old = old && entries == imageExpectedEntriesV1(rank, 3)
+		next = next && entries == imageExpectedEntriesV1(rank, 10)
+		if expectedMeta != 0 && entries != imageExpectedEntriesV1(rank, expectedMeta) {
+			return false, false, nil
+		}
+	}
+	catalog, err := imageCatalogMatchesV1(txn, dbis, expectedMeta == 0, operationUpdate)
+	if !catalog {
+		return false, false, err
+	}
+	return old, next, err
 }
 
 func initializeTreeSchema(txn *C.MDBX_txn, encoded []byte, id [32]byte) ([9]C.MDBX_dbi, error) {
@@ -5131,6 +5231,22 @@ func initializeTreeSchema(txn *C.MDBX_txn, encoded []byte, id [32]byte) ([9]C.MD
 }
 
 func treeOpenFamily(txn *C.MDBX_txn, descriptor DBI, create bool, op engineOperation) (C.MDBX_dbi, error) {
+	dbi, err := treeFamilyHandleV1(txn, descriptor, create, op)
+	if err != nil {
+		return 0, err
+	}
+	var persistent, state C.uint
+	if rc := int(C.mdbx_dbi_flags_ex(txn, dbi, &persistent, &state)); rc != codeSuccess {
+		return 0, nativeError(op, rc)
+	}
+	if persistent != 0 {
+		return 0, treeIntegrity(op, nil)
+	}
+	return dbi, nil
+}
+
+// Open with DB_ACCEDE so the caller can observe actual persistent flags.
+func treeFamilyHandleV1(txn *C.MDBX_txn, descriptor DBI, create bool, op engineOperation) (C.MDBX_dbi, error) {
 	name := append([]byte(descriptor.Name), 0)
 	flags := C.MDBX_db_flags_t(C.MDBX_DB_ACCEDE)
 	if create {
@@ -5144,13 +5260,6 @@ func treeOpenFamily(txn *C.MDBX_txn, descriptor DBI, create bool, op engineOpera
 	}
 	if rc != codeSuccess {
 		return 0, nativeError(op, rc)
-	}
-	var persistent, state C.uint
-	if rc = int(C.mdbx_dbi_flags_ex(txn, dbi, &persistent, &state)); rc != codeSuccess {
-		return 0, nativeError(op, rc)
-	}
-	if persistent != 0 {
-		return 0, treeIntegrity(op, nil)
 	}
 	return dbi, nil
 }

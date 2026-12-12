@@ -11,6 +11,8 @@ import (
 	"slices"
 	"sync/atomic"
 
+	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/imageorigin"
+
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx"
 )
 
@@ -18,12 +20,12 @@ const (
 	// ImageMinBaseTipHeightV1 is the minimum tip height supporting a downloadable IMAGE base (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 	ImageMinBaseTipHeightV1                                                                                                  uint64 = MIN_DA_RETENTION_BLOCKS
 	imageBaseStepBlocks, imageSupplyStride, imageSupplyTailStart, imageSupplyTailStartAG                                     uint64 = 720, 262144, 5_771_107, 4_880_049_936_696_791
-	imageSourceIntentEncodedLen, imageFrontierLevelBytes, imageRightEdgeBytes, imageTailCursorBytes, imageCheckpointMinBytes int    = 464, 72, 34, 40, 619
+	imageSourceIntentEncodedLen, imageFrontierLevelBytes, imageRightEdgeBytes, imageTailCursorBytes, imageCheckpointMinBytes int    = imageorigin.IntentBytes, 72, 34, 40, 619
 )
 
 var (
 	imageZero36            [36]byte
-	intent32Offsets        = [11]int{5, 40, 72, 104, 136, 176, 248, 280, 312, 400, 432}
+	intent32Offsets        = [6]int{imageorigin.IntentDatabaseOffset, 104, 136, 176, 400, 432}
 	imageSupplyCheckpoints = [23]uint64{
 		0, 1083876617751836, 1928000475782431, 2585404719057033, 3097391597480055, 3496127331785242, 3806662996882005, 4048508387200494, 4236857744109832, 4383544353275380, 4497783985741073, 4586753890357208,
 		4656043713482160, 4710006675557896, 4752033067669314, 4784763250853628, 4810253540108655, 4830105394974811, 4845566033246903, 4857606789004648, 4866984137899891, 4874287223691594, 4879974871947317,
@@ -196,14 +198,18 @@ func (intent ImageSourceIntentV1) Validate() error {
 	return nil
 }
 
-func intent32Ptrs(in *ImageSourceIntentV1) [11]*[32]byte {
-	return [11]*[32]byte{&in.DatabaseID, &in.Context.ChainID, &in.Context.GenesisHash, &in.Context.LawPinDigest, &in.Context.ReleasePinDigest, &in.Context.PinBlockHash, &in.Target.ChainID, &in.Target.GenesisHash, &in.Target.TipHash, &in.Base.BlockHash, &in.Base.UTXORoot}
+func intent32Ptrs(in *ImageSourceIntentV1) [6]*[32]byte {
+	return [6]*[32]byte{&in.DatabaseID, &in.Context.LawPinDigest, &in.Context.ReleasePinDigest, &in.Context.PinBlockHash, &in.Base.BlockHash, &in.Base.UTXORoot}
 }
 
 func appendImageSourceIntent(out []byte, intent ImageSourceIntentV1) []byte {
 	base := len(out)
 	out = append(out, make([]byte, imageSourceIntentEncodedLen)...)
-	buf := out[base:]
+	putImageSourceIntent(out[base:], intent)
+	return out
+}
+
+func putImageSourceIntent(buf []byte, intent ImageSourceIntentV1) {
 	buf[0], buf[2], buf[3], buf[4] = intent.Version, byte(intent.ReplacementMode), byte(intent.Profile), byte(intent.LagDisposition)
 	if intent.Replacement {
 		buf[1] = 1
@@ -212,13 +218,13 @@ func appendImageSourceIntent(out []byte, intent ImageSourceIntentV1) []byte {
 	binary.BigEndian.PutUint16(buf[38:40], intent.Context.HeaderBytes)
 	binary.BigEndian.PutUint64(buf[168:176], intent.Context.PinHeight)
 	copy(buf[208:248], intent.Context.MinChainWork[:])
-	binary.BigEndian.PutUint64(buf[344:352], intent.Target.TipHeight)
-	copy(buf[352:392], intent.Target.CumulativeChainwork[:])
+	wire := (*imageorigin.Intent)(buf)
+	*wire.ContextChainID(), *wire.ContextGenesisHash() = intent.Context.ChainID, intent.Context.GenesisHash
+	wire.SetTarget(imageorigin.Target(intent.Target))
 	binary.BigEndian.PutUint64(buf[392:400], intent.Base.Height)
 	for i, ptr := range intent32Ptrs(&intent) {
 		copy(buf[intent32Offsets[i]:intent32Offsets[i]+32], ptr[:])
 	}
-	return out
 }
 
 // Encode serializes intent deterministically into its canonical 464-byte representation after validation.
@@ -234,15 +240,16 @@ func DecodeImageSourceIntentV1(raw []byte) (ImageSourceIntentV1, error) {
 	if len(raw) != imageSourceIntentEncodedLen {
 		return ImageSourceIntentV1{}, errImageIntentInvalid
 	}
+	wire := (*imageorigin.Intent)(raw)
 	intent := ImageSourceIntentV1{
 		Version: raw[0], Replacement: raw[1] == 1, ReplacementMode: ImageReplacementModeV1(raw[2]),
 		Profile: mdbx.StorageProfileV1(raw[3]), LagDisposition: ImageLagDispositionV1(raw[4]),
 		Context: ImageContextV1{CommitmentVersion: raw[37], HeaderBytes: binary.BigEndian.Uint16(raw[38:40]), PinHeight: binary.BigEndian.Uint64(raw[168:176])},
-		Target:  mdbx.RecoveryTargetV1{TipHeight: binary.BigEndian.Uint64(raw[344:352])},
+		Target:  mdbx.RecoveryTargetV1(wire.Target()),
 		Base:    ImageBaseV1{Height: binary.BigEndian.Uint64(raw[392:400])},
 	}
+	intent.Context.ChainID, intent.Context.GenesisHash = *wire.ContextChainID(), *wire.ContextGenesisHash()
 	copy(intent.Context.MinChainWork[:], raw[208:248])
-	copy(intent.Target.CumulativeChainwork[:], raw[352:392])
 	for i, ptr := range intent32Ptrs(&intent) {
 		copy(ptr[:], raw[intent32Offsets[i]:intent32Offsets[i]+32])
 	}
@@ -301,11 +308,13 @@ func (cp ImageCheckpointV1) Encode() ([]byte, error) {
 	if cp.Terminal {
 		term = 1
 	}
-	out := append(make([]byte, 0, capHint), cp.Version, byte(cp.Status), term)
-	out = appendImageSourceIntent(out, cp.OriginalSourceIntent)
-	out = append(out, cp.Destination.DatabaseID[:]...)
-	for _, n := range [...]uint64{cp.Destination.ActiveCurrentID, cp.Destination.ActiveLagID, cp.Destination.TargetCurrentID, cp.Destination.TargetLagID, cp.EntryCount, cp.LogicalBytes} {
-		out = binary.BigEndian.AppendUint64(out, n)
+	out := make([]byte, imageorigin.PrefixBytes, capHint)
+	prefix := (*imageorigin.Prefix)(out)
+	prefix[0], prefix[1], prefix[2] = cp.Version, byte(cp.Status), term
+	putImageSourceIntent(prefix.Intent(), cp.OriginalSourceIntent)
+	*prefix.Destination() = cp.Destination.DatabaseID
+	for i, n := range [...]uint64{cp.Destination.ActiveCurrentID, cp.Destination.ActiveLagID, cp.Destination.TargetCurrentID, cp.Destination.TargetLagID, cp.EntryCount, cp.LogicalBytes} {
+		prefix.SetWord(i, n)
 	}
 	if cp.EntryCount > 0 {
 		out = append(append(out, cp.LastKey[:]...), cp.Frontier.LeafDigest[:]...)
@@ -365,18 +374,21 @@ func (r *imageReader) boundedRows(stride int) []byte {
 }
 
 func decodeCheckpointPrefix(r *imageReader, cp *ImageCheckpointV1) {
-	intent, err := DecodeImageSourceIntentV1(r.take(imageSourceIntentEncodedLen))
+	raw := r.take(imageorigin.PrefixBytes)
+	if raw == nil {
+		return
+	}
+	prefix := (*imageorigin.Prefix)(raw)
+	intent, err := DecodeImageSourceIntentV1(prefix.Intent())
 	if err != nil {
 		r.ok = false
 		return
 	}
 	cp.OriginalSourceIntent = intent
-	if hdr := r.take(80); hdr != nil {
-		copy(cp.Destination.DatabaseID[:], hdr[:32])
-		dst := [...]*uint64{&cp.Destination.ActiveCurrentID, &cp.Destination.ActiveLagID, &cp.Destination.TargetCurrentID, &cp.Destination.TargetLagID, &cp.EntryCount, &cp.LogicalBytes}
-		for i, p := range dst {
-			*p = binary.BigEndian.Uint64(hdr[32+i*8:])
-		}
+	cp.Destination.DatabaseID = *prefix.Destination()
+	dst := [...]*uint64{&cp.Destination.ActiveCurrentID, &cp.Destination.ActiveLagID, &cp.Destination.TargetCurrentID, &cp.Destination.TargetLagID, &cp.EntryCount, &cp.LogicalBytes}
+	for i, p := range dst {
+		*p = prefix.Word(i)
 	}
 }
 
@@ -424,11 +436,11 @@ func decodeCheckpointEdgesAndTail(r *imageReader, cp *ImageCheckpointV1) {
 
 // DecodeImageCheckpointV1 parses, bounds-checks without untrusted pre-allocation, and validates raw checkpoint bytes.
 func DecodeImageCheckpointV1(raw []byte) (ImageCheckpointV1, error) {
-	if !allImageChecks(len(raw) >= 3, len(raw) <= mdbx.MaxMetadataBytes) {
+	if !allImageChecks(len(raw) >= imageorigin.HeaderBytes, len(raw) <= mdbx.MaxMetadataBytes) {
 		return ImageCheckpointV1{}, errImageCodecTruncated
 	}
 	cp := ImageCheckpointV1{Version: raw[0], Status: mdbx.TreeProgressKindV1(raw[1]), Terminal: raw[2] == 1}
-	r := imageReader{b: raw, off: 3, ok: true}
+	r := imageReader{b: raw, ok: true}
 	decodeCheckpointPrefix(&r, &cp)
 	decodeCheckpointFrontier(&r, &cp)
 	decodeCheckpointEdgesAndTail(&r, &cp)

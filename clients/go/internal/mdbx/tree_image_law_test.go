@@ -64,7 +64,7 @@ func tiPreGenesisBinding(t *testing.T, dbID, chainID, genesisHash [32]byte) []by
 
 func tiTestBindingEncode(t *testing.T, dbID [32]byte, ep TreeEndpointV1, as TreeAssuranceV1) []byte {
 	t.Helper()
-	enc, err := (RootBindingV1{DatabaseID: dbID, CommitmentVersion: 1, Endpoint: ep, RootDigest: sha3.Sum256([]byte("RUBIN_UTXO_TREE_V1\x00")), Assurance: as}).Encode()
+	enc, err := (RootBindingV1{DatabaseID: dbID, ChainID: [32]byte{1}, GenesisHash: [32]byte{2}, CommitmentVersion: 1, Endpoint: ep, RootDigest: sha3.Sum256([]byte("RUBIN_UTXO_TREE_V1\x00")), Assurance: as}).Encode()
 	if err != nil {
 		t.Fatalf("encode binding: %v", err)
 	}
@@ -138,14 +138,14 @@ type tiRecordRejectionRow struct {
 
 func tiRecordRejectionRows(t *testing.T, dbID [32]byte) []tiRecordRejectionRow {
 	t.Helper()
-	meta, utxo, base, c1 := TreeSchemaV1DBIs()[0], TreeSchemaV1DBIs()[1], tiLawStream(t, dbID, [32]byte{9}, [32]byte{10}), LogicalCounterValue(1, 0)
+	meta, utxo, base, c1 := TreeSchemaV1DBIs()[0], TreeSchemaV1DBIs()[1], tiLawStream(t, dbID, [32]byte{1}, [32]byte{2}), LogicalCounterValue(1, 0)
 	mut := func(edit func(*[6]treeImageRecordLaw)) []treeImageRecordLaw { cp := base; edit(&cp); return cp[:] }
 	applied := tiTestBindingEncode(t, dbID, TreeEndpointV1{Kind: TreeEndpointAppliedV1, Height: 1, BlockHash: [32]byte{1}, CumulativeChainwork: [40]byte{39: 1}}, TreeAssuranceV1{Kind: TreeAssuranceFullHistoryV1})
 	imported := tiTestBindingEncode(t, dbID, TreeEndpointV1{}, TreeAssuranceV1{Kind: TreeAssuranceImportedBaseV1, Import: &TreeImportReferenceV1{OriginalDatabaseID: [32]byte{8}, OriginalCurrentID: 1, OriginalLagID: 2, OriginalRole: TreeOriginalCurrentV1}})
 	ev, _ := TreeEvidenceV1{OriginalDatabaseID: [32]byte{8}, OriginalCurrentID: 1, OriginalLagID: 2, Payload: []byte{1}}.Encode()
 	evHash := sha3.Sum256(ev)
 	evKey, badB := append([]byte{0x12}, evHash[:]...), bytes.Clone(base[5].rows[0].literal[:132])
-	foreignB := tiPreGenesisBinding(t, [32]byte{99}, [32]byte{9}, [32]byte{10})
+	foreignB := tiPreGenesisBinding(t, [32]byte{99}, [32]byte{1}, [32]byte{2})
 	return []tiRecordRejectionRow{
 		{"kind 0", 0, mut(func(s *[6]treeImageRecordLaw) { s[0].kind = 0 })},
 		{"kind 2", 3, mut(func(s *[6]treeImageRecordLaw) { s[3].kind = 2 })},
@@ -221,7 +221,7 @@ type tiCompletenessRow struct {
 
 func tiCompletenessRows(t *testing.T, dbID [32]byte) []tiCompletenessRow {
 	t.Helper()
-	base := tiLawStream(t, dbID, [32]byte{9}, [32]byte{10})
+	base := tiLawStream(t, dbID, [32]byte{1}, [32]byte{2})
 	rows := []tiCompletenessRow{{name: "zero records"}}
 	names := [6]string{"omit 0x00", "omit 0x01", "omit 0x03", "omit counters 1/2", "omit counters 3/4", "omit bindings 1/2"}
 	for skip := range 6 {
@@ -238,7 +238,7 @@ func tiCompletenessRows(t *testing.T, dbID [32]byte) []tiCompletenessRow {
 
 func tiRunLawRecords(t *testing.T, dbID [32]byte, limit uint64, records []treeImageRecordLaw, failIdx int, wantAdmitErr, wantFinishErr error) {
 	t.Helper()
-	stream := treeImageStreamLaw{databaseID: dbID, limit: limit}
+	stream := treeImageStreamLaw{databaseID: dbID, origin: treeImageOriginV1{[32]byte{1}, [32]byte{2}}, limit: limit}
 	for i, rec := range records {
 		err := stream.admitRecord(rec)
 		if (failIdx < 0 || i < failIdx) && err != nil {
@@ -315,7 +315,7 @@ func TestTreeImageLawV1(t *testing.T) {
 		bad.kind = 0
 		tiRunLawRecords(t, dbID, 0, base[:1], 0, errTreeImageBound, nil)
 		tiRunLawRecords(t, dbID, 6, append(append([]treeImageRecordLaw(nil), base[:]...), bad), 6, errTreeImageBound, nil)
-		incomplete := treeImageStreamLaw{databaseID: dbID, limit: 6}
+		incomplete := treeImageStreamLaw{databaseID: dbID, origin: treeImageOriginV1{[32]byte{1}, [32]byte{2}}, limit: 6}
 		if err := incomplete.admitRecord(bad); !errors.Is(err, errTreeImageInvalid) {
 			t.Fatalf("first refusal %v", err)
 		}
@@ -328,4 +328,31 @@ func TestTreeImageLawV1(t *testing.T) {
 			t.Fatalf("finish after omitted first record %v", err)
 		}
 	})
+}
+
+// Descriptor-side zero never makes an emitted binding a wildcard. A split
+// descriptor is now refused earlier by public qualification; isolate the law here.
+func TestTreeImageZeroOriginLawV1(t *testing.T) {
+	id := [32]byte{7}
+	chain, genesis := [32]byte{1}, [32]byte{2}
+	records := tiLawStream(t, id, chain, genesis)
+	for _, field := range []string{"chain", "genesis"} {
+		t.Run(field, func(t *testing.T) {
+			o := treeImageOriginV1{chain, genesis}
+			if field == "chain" {
+				o.chain = [32]byte{}
+			} else {
+				o.genesis = [32]byte{}
+			}
+			law := treeImageStreamLaw{databaseID: id, origin: o, limit: 6}
+			for _, r := range records[:5] {
+				if err := law.admitRecord(r); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := law.admitRecord(records[5]); !errors.Is(err, errTreeImageInvalid) {
+				t.Fatalf("both foreign, descriptor zero: %v", err)
+			}
+		})
+	}
 }
