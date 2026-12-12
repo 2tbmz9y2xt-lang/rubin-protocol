@@ -644,8 +644,11 @@ func testImageRetirementUnwindAfterFrameError(t *testing.T, tc imageRetirementUn
 	req := f.lockRequester()
 	_, indexed := f.peers[0].imageSession.currentByID[1]
 	req.mu.Unlock()
-	require(t, retired && end != nil && end.Error() == wantText && (tc.writeErr == nil || end == tc.writeErr) && f.instance(1) == nil && !indexed,
+	require(t, retired && end != nil && end.Error() == wantText && f.instance(1) == nil && !indexed,
 		"failed write instance: retired=%v end=%v current=%v indexed by ID=%v, want retired with the frame error %q, not current and not indexed", retired, end, f.instance(1) != nil, indexed, wantText)
+	if tc.writeErr != nil {
+		requireEqual(t, end, tc.writeErr, "end of the instance whose frame failed on the connection")
+	}
 	f.admitted(t, round, context.Background(), 1, 1, 1)
 }
 
