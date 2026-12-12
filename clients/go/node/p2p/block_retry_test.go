@@ -554,6 +554,7 @@ func TestBlockRetrySend(t *testing.T) {
 				require(t, unchanged(), "phase or socket calls changed by the refused direct retry")
 				require(t, p.writeMu.TryLock(), "writer mutex held after the refused direct retry returned")
 				p.writeMu.Unlock()
+				requireEqual(t, ctx.readCounts()[1], 1, "slot context Err calls")
 				requireReturned(t, lifecycleClose(p.service), "Close")
 			})
 		})

@@ -732,9 +732,9 @@ func checkImageReplyAgainstRefusal(t *testing.T, probe, replyFirst bool) {
 	query := func(id uint64, start byte) consensus.UTXOImageQuery {
 		return imageReplyQuery(replyEmptyAnchor, id, start, replyLimit)
 	}
-	send := func(session int, q consensus.UTXOImageQuery, want error) {
+	send := func(session int, q consensus.UTXOImageQuery, want error, body ...[32]byte) {
 		t.Helper()
-		requireEqual(t, imageReplyCall(r, t.Context(), f.ids[session], q, hash), imageResult{q, want}, "request result")
+		requireEqual(t, imageReplyCall(r, t.Context(), f.ids[session], q, append(body, hash)[0]), imageResult{q, want}, "request result")
 	}
 	deliver := func(session int, q consensus.UTXOImageQuery) {
 		t.Helper()
@@ -779,8 +779,15 @@ func checkImageReplyAgainstRefusal(t *testing.T, probe, replyFirst bool) {
 	} else {
 		unlock()
 		requireReplySent(t, pending, q, net.ErrClosed)
-		send(0, query(4, 4), net.ErrClosed)
+		fresh := [32]byte{0x27}
+		send(0, query(4, 4), net.ErrClosed, fresh)
 		deliver(0, q)
+		deliver(0, query(4, 4))
+		f.lockRequester()
+		_, qualified := r.qualified[imageQualificationKey{session: p.imageSession, bodyHash: fresh}]
+		indexed := p.imageSession.currentByID[3] != nil || p.imageSession.currentByID[4] != nil
+		f.s.imageRequester.mu.Unlock()
+		require(t, !qualified && !indexed, "refused request with an unqualified body hash: qualification=%v indexed by ID=%v, want neither", qualified, indexed)
 	}
 	requireEqual(t, f.conns[0].socketCalls(), calls, "write deadlines, writes and closes behind the failed optional frame")
 	requireEqual(t, len(f.wires[0].bytes()), accepted, "accepted bytes behind the failed optional frame")

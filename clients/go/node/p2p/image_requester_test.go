@@ -2767,9 +2767,16 @@ func testImagePreWriteEndBeforeRefusal(t *testing.T) {
 				ctx.end(errImageRequestEnd)
 			}
 			f.clock.set(t0.Add(tc.after))
-			reads := f.clock.readCount()
+			reads, errs := f.clock.readCount(), [2]int64{ctx.readCounts()[1], owner.readCounts()[1]}
 			unlock()
 			requireImageResult(t, awaitImageResult(t, pending, "request after writeMu was released"), 1, 1, tc.want, "pre-write decision with writeMu held")
+			wantErrs := [2]int64{errs[0] + 1, errs[1] + 1}
+			if tc.applied {
+				wantErrs = errs
+			} else if tc.request {
+				wantErrs[1] = errs[1]
+			}
+			requireEqual(t, [2]int64{ctx.readCounts()[1], owner.readCounts()[1]}, wantErrs, "request and round context Err calls of the pre-write decision")
 			requireEqual(t, f.clock.readCount(), reads+map[bool]int{false: 1}[tc.applied], "clock reads of the pre-write decision with writeMu held")
 			if tc.want == nil {
 				f.requireFrames(t, 0, "authorized write", expectedImageQuery(1, 1))

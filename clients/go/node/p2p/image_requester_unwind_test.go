@@ -898,15 +898,16 @@ func testImageRefusalStop(t *testing.T, stop string) {
 	requireEqual(t, len(f.wires[0].bytes()), 0, "accepted bytes after the refused request")
 	f.requireFaultsKept(t, faults, "after the refused request")
 	f.lockRequester()
-	indexed, phase := p.imageSession.currentByID[1] == inst, inst.sendPhase
+	_, indexed := p.imageSession.currentByID[1]
+	phase := inst.sendPhase
 	req.mu.Unlock()
 	if stop == "returns" {
 		f.requireEnd(t, inst, net.ErrClosed, "refused request")
-		requireEqual(t, phase, imageBeforeWrite, "send phase of the refused request")
+		require(t, !indexed && phase == imageBeforeWrite, "refused request: indexed by ID=%v send phase=%d, want unindexed and before the write", indexed, phase)
 		requireImageAbsent(t, round, t.Context(), 1, errImageNoAssignment)
 	} else {
 		f.requireUnwindInstance(t, round, inst)
-		require(t, indexed && phase == imageUnwound, "refused request after its stop unwound: indexed by ID=%v send phase=%d, want indexed and unwound", indexed, phase)
+		require(t, indexed && p.imageSession.currentByID[1] == inst && phase == imageUnwound, "refused request after its stop unwound: indexed by ID=%v send phase=%d, want indexed and unwound", indexed, phase)
 		requireEqual(t, c.unwindFunctionCount(), 1, "registered functions after the stop call unwound")
 		wait, cancel := context.WithCancel(t.Context())
 		cancel()

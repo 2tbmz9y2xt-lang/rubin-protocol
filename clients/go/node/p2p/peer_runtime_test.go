@@ -252,7 +252,9 @@ func TestPeerWriteAtFrameBoundary(t *testing.T) {
 		t.Run(tc.name+map[bool]string{true: ", direct retry first"}[directFirst], func(t *testing.T) {
 			p := newPeerRuntimeTestPeer(t)
 			conn := &scriptedConn{writes: []scriptedRead{{data: make([]byte, tc.written), err: tc.cause}}}
-			p.conn = conn
+			counted := newBlockRetryConn(conn)
+			p.conn = counted
+			defer func() { requireEqual(t, counted.socketCalls()[2], 0, "connection closes") }()
 			send := p.send
 			if tc.optional {
 				send = p.sendOptional
@@ -325,21 +327,32 @@ func TestPeerWriteAfterBlockRetryFailure(t *testing.T) {
 
 func TestPeerWritePayloadTimeout(t *testing.T) {
 	for _, tc := range []struct {
-		payload []byte
-		second  scriptedRead
+		payload  []byte
+		second   scriptedRead
+		terminal bool
 	}{
-		{[]byte{1}, scriptedRead{err: os.ErrDeadlineExceeded}},
-		{[]byte{1, 2}, scriptedRead{data: []byte{1}, err: io.ErrShortWrite}},
+		{[]byte{1}, scriptedRead{err: os.ErrDeadlineExceeded}, true},
+		{[]byte{1, 2}, scriptedRead{data: []byte{1}, err: io.ErrShortWrite}, true},
+		{[]byte{1}, scriptedRead{data: []byte{1}, err: io.ErrShortWrite}, false},
+		{[]byte{1}, scriptedRead{data: []byte{1}, err: os.ErrDeadlineExceeded}, false},
+		{[]byte{1}, scriptedRead{data: []byte{1}, err: syscall.EPIPE}, true},
 	} {
 		p := newPeerRuntimeTestPeer(t)
 		conn := &scriptedConn{writes: []scriptedRead{{data: make([]byte, wireHeaderSize)}, tc.second}}
-		p.conn = conn
+		counted, hash, accepted := newBlockRetryConn(conn), [32]byte{0xd4}, wireHeaderSize+len(tc.second.data)
+		p.conn = counted
 		requireEqual(t, p.sendOptional(messageGetDAChunk, tc.payload), tc.second.err, "payload timeout")
-		require(t, !directRetry(t, p, [32]byte{0xd4}), "direct retry after payload timeout completed a send")
+		requireEqual(t, directRetry(t, p, hash), !tc.terminal, "direct retry right after the payload error")
+		requireEqual(t, counted.socketCalls()[2], 0, "connection closes")
+		if !tc.terminal {
+			require(t, bytes.Equal(conn.Bytes()[accepted:], blockRetryFrame(hash)), "direct retry bytes=%x, want %x", conn.Bytes()[accepted:], blockRetryFrame(hash))
+			must(t, p.sendOptional(messageGetAddr, nil), "optional send after the completed payload")
+			continue
+		}
 		requireEqual(t, p.sendOptional(messageGetAddr, nil), net.ErrClosed, "optional send after payload timeout")
 		requireEqual(t, len(conn.writeDeadlines), 2, "deadline calls")
 		requireEqual(t, conn.writeCount, 2, "socket writes")
-		requireEqual(t, conn.Len(), wireHeaderSize+len(tc.second.data), "accepted bytes")
+		requireEqual(t, conn.Len(), accepted, "accepted bytes")
 		require(t, directWriteRefused(p), "payload timeout left direct senders admitted")
 	}
 	for _, tc := range []struct {
