@@ -2284,3 +2284,33 @@ func TestTreeRootReadConcurrentEvidenceRaceV1(t *testing.T) {
 	}
 	trExpectStoreStateV1(t, s, bgErr)
 }
+
+func TestTreeReaderMatchesTreeDatabaseIDV1(t *testing.T) {
+	s, _, id := treeNativeStore(t)
+	var expired *Reader
+	mustEnvironment(t, s.View(func(r *Reader) error {
+		expired = r
+		last := id
+		last[31] ^= 1
+		for _, candidate := range [][32]byte{id, last, {8}, {}} {
+			got, err := r.MatchesTreeDatabaseIDV1(candidate)
+			if err != nil || got != (candidate == id) {
+				t.Fatalf("identity %x: matched=%v err=%v", candidate, got, err)
+			}
+		}
+		return nil
+	}))
+	refuse := func(r *Reader, diag string) {
+		t.Helper()
+		got, err := r.MatchesTreeDatabaseIDV1(id)
+		if got {
+			t.Fatal("invalid Reader matched")
+		}
+		treeNativeError(t, err, operationGet, EngineInvalidInput, codeEINVAL, diag, nil)
+	}
+	refuse(expired, "Reader is not active")
+	refuse(nil, "Reader is not active")
+	legacy := newUpdateStore(t)
+	defer legacy.Close()
+	mustEnvironment(t, legacy.View(func(r *Reader) error { refuse(r, "tree Reader required"); return nil }))
+}

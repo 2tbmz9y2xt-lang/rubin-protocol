@@ -30,7 +30,7 @@ static void rubin_pair_note(unsigned site, int alias) {
 typedef struct { unsigned opens, gets, closes, queries, faults; } rubin_tip_counts;
 static pthread_mutex_t rubin_tip_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t rubin_tip_cond = PTHREAD_COND_INITIALIZER;
-static struct { MDBX_env *env; MDBX_dbi dbi; MDBX_cursor *cursor; unsigned mode, query, get, current_get, blocked, released, drift_active, drift_present; int code, close_code; unsigned char drift_key[78], drift_value[105]; size_t drift_key_len, drift_value_len; rubin_tip_counts counts; } rubin_tip;
+static struct { MDBX_env *env; MDBX_dbi dbi; MDBX_cursor *cursor; unsigned mode, query, get, current_get, blocked, released, drift_active, drift_present; int code, close_code; MDBX_dbi drift_dbi; unsigned header_probe, main_probe, late_eio, wrote; unsigned char drift_key[78], drift_value[328]; size_t drift_key_len, drift_value_len; rubin_tip_counts counts; } rubin_tip;
 int rubin_tip_arm(MDBX_env *env, MDBX_dbi dbi, unsigned mode, unsigned query, unsigned get, int code) {
 	pthread_mutex_lock(&rubin_tip_mu);
 	int invalid = rubin_tip.env != NULL || !env || mode < 1 || mode > 14 || query == 0 || get > 2;
@@ -47,15 +47,52 @@ void rubin_tip_wait(void) {
 void rubin_tip_release(void) {
 	pthread_mutex_lock(&rubin_tip_mu); rubin_tip.released = 1; pthread_cond_broadcast(&rubin_tip_cond); pthread_mutex_unlock(&rubin_tip_mu);
 }
-int rubin_tip_drift_arm(const void *key, size_t key_len, const void *value, size_t value_len, int present) {
-	if (!rubin_tip.env || !key || key_len == 0 || key_len > 78 || value_len > 105 || (value_len && !value) || (present != 0 && present != 1)) return MDBX_EINVAL;
+static int rubin_drift_arm(MDBX_dbi dbi, size_t limit, const void *key, size_t key_len, const void *value, size_t value_len, int present) {
+	if (!rubin_tip.env || !key || key_len == 0 || key_len > 78 || value_len > limit || (value_len && !value) || (present != 0 && present != 1)) return MDBX_EINVAL;
 	memcpy(rubin_tip.drift_key, key, key_len); if (value_len) memcpy(rubin_tip.drift_value, value, value_len);
-	rubin_tip.drift_key_len = key_len; rubin_tip.drift_value_len = value_len; rubin_tip.drift_present = (unsigned)present; rubin_tip.drift_active = 1;
+	rubin_tip.drift_dbi = dbi; rubin_tip.drift_key_len = key_len; rubin_tip.drift_value_len = value_len; rubin_tip.drift_present = (unsigned)present; rubin_tip.drift_active = 1;
 	return MDBX_SUCCESS;
+}
+int rubin_tip_drift_arm(const void *key, size_t key_len, const void *value, size_t value_len, int present) {
+	return rubin_drift_arm(rubin_tip.dbi, 105, key, key_len, value, value_len, present);
+}
+int rubin_image_meta_drift_arm(MDBX_dbi meta, const void *key, size_t key_len, const void *value, size_t value_len, int present) {
+	return rubin_drift_arm(meta, sizeof(rubin_tip.drift_value), key, key_len, value, value_len, present);
+}
+// One fixed hash-global sentinel, distinct from all meta drift keys.
+int rubin_image_header_drift_arm(MDBX_dbi headers) {
+	const unsigned char key[32] = {0x93}, value = 0x7f;
+	int rc = rubin_drift_arm(headers, 1, key, sizeof(key), &value, 1, 1);
+	if (rc == MDBX_SUCCESS) rubin_tip.header_probe = 1;
+	return rc;
+}
+int rubin_image_main_drift_arm(int last_eio) {
+	if (last_eio == 2 && rubin_tip.env) { rubin_tip.main_probe = 3; return MDBX_SUCCESS; }
+	const char key[] = "fixture-main-row", value[] = "ordinary";
+	int rc = rubin_drift_arm(0, sizeof(value) - 1, key, sizeof(key) - 1, value, sizeof(value) - 1, 1);
+	if (rc == MDBX_SUCCESS) rubin_tip.main_probe = last_eio ? 2 : 1;
+	return rc;
+}
+int rubin_image_late_eio(int evidence) {
+ if (!rubin_tip.env || (evidence != 0 && evidence != 1)) return MDBX_EINVAL;
+ rubin_tip.late_eio = evidence ? 2 : 1; return MDBX_SUCCESS;
 }
 static int rubin_tip_drift(MDBX_txn *txn) {
 	MDBX_val key = {rubin_tip.drift_key, rubin_tip.drift_key_len}, value = {rubin_tip.drift_value, rubin_tip.drift_value_len};
-	return rubin_tip.drift_present ? mdbx_put(txn, rubin_tip.dbi, &key, &value, MDBX_UPSERT) : mdbx_del(txn, rubin_tip.dbi, &key, NULL);
+	if (rubin_tip.main_probe) {
+		MDBX_dbi main; int rc = mdbx_dbi_open(txn, NULL, MDBX_DB_ACCEDE, &main);
+		if (rc == MDBX_SUCCESS) rc = mdbx_put(txn, main, &key, &value, MDBX_UPSERT);
+		if (rc == MDBX_SUCCESS) rc = mdbx_get(txn, main, &key, &value);
+		if (rc == MDBX_SUCCESS && (value.iov_len != 8 || memcmp(value.iov_base, "ordinary", 8))) return MDBX_PROBLEM;
+		return rc;
+	}
+	int rc = rubin_tip.drift_present ? mdbx_put(txn, rubin_tip.drift_dbi, &key, &value, MDBX_UPSERT) : mdbx_del(txn, rubin_tip.drift_dbi, &key, NULL);
+	if (rc != MDBX_SUCCESS || !rubin_tip.header_probe) return rc;
+	MDBX_dbi headers;
+	rc = mdbx_dbi_open(txn, "headers-v1", MDBX_DB_ACCEDE, &headers);
+	if (rc == MDBX_SUCCESS) rc = mdbx_get(txn, headers, &key, &value);
+	if (rc == MDBX_SUCCESS && (value.iov_len != 1 || *(const unsigned char *)value.iov_base != 0x7f)) return MDBX_PROBLEM;
+	return rc;
 }
 int rubin_tip_close_fault(int code) {
 	if (!rubin_tip.env || (code != 0 && code != MDBX_EIO)) return MDBX_EINVAL;
@@ -211,7 +248,7 @@ static int rubin_sd_txn_begin(MDBX_env *env, MDBX_txn *parent, MDBX_txn_flags_t 
 		return MDBX_EIO;
 	}
 	if (probe != 0) rubinSelectedDamageProbe(probe);
-	if (rubin_li.mode == 14 && env == rubin_li.env && (flags & MDBX_TXN_RDONLY) == 0 && !rubin_li.write_txn) {
+	if (rubin_li.mode == 14 && env == rubin_li.env && (flags & MDBX_TXN_RDONLY) == 0 && !rubin_li.write_txn && (!rubin_tip.late_eio || rubin_tip.drift_active)) {
 		int drift_rc = rubin_li_drift();
 		if (drift_rc != MDBX_SUCCESS) { *txn = NULL; return drift_rc; }
 		rubin_li.drift++;
@@ -239,6 +276,16 @@ static int rubin_sd_get_fault(const MDBX_txn *txn, MDBX_dbi dbi, const MDBX_val 
 	return dbi == rubin_sd.fault_dbi && key->iov_len != 0 && key->iov_len == rubin_sd.key_len && memcmp(key->iov_base, rubin_sd.key, key->iov_len) == 0;
 }
 static int rubin_sd_get(const MDBX_txn *txn, MDBX_dbi dbi, const MDBX_val *key, MDBX_val *data) {
+	int late = rubin_tip.late_eio && txn && mdbx_txn_env(txn) == rubin_tip.env &&
+	    ((txn == rubin_li.write_txn && (rubin_li.mode == 14 || (rubin_li.mode == 13 && rubin_tip.wrote))) ||
+	     (txn == rubin_li.read_txn && (rubin_li.mode == 3 || rubin_li.mode == 7)));
+	if (late && rubin_tip.late_eio == 2 && dbi == rubin_li.dbi && key->iov_len == 33 && rubin_li.key_len == 33 && rubin_li.key[0] == 0x12 && !memcmp(key->iov_base, rubin_li.key, 33)) { rubin_li.gets++; return MDBX_EIO; }
+	if (txn && ((late && rubin_tip.late_eio == 1) || (rubin_tip.main_probe == 2 && txn == rubin_li.read_txn) || (rubin_tip.main_probe == 3 && txn == rubin_li.old_txn)) &&
+	    mdbx_txn_env(txn) == rubin_tip.env && key->iov_len == sizeof("tree-node-v1")-1 && !memcmp(key->iov_base, "tree-node-v1", key->iov_len)) {
+		MDBX_dbi main; int rc = mdbx_dbi_open((MDBX_txn *)txn, NULL, MDBX_DB_ACCEDE, &main);
+		if (rc != MDBX_SUCCESS) return rc;
+		if (dbi == main) { rubin_tip.main_probe = 0; rubin_li.gets++; return MDBX_EIO; }
+	}
 	if (txn && mdbx_txn_env(txn) == rubin_pair.env) rubin_pair_note(1, 0);
 	if (rubin_li.mode) rubin_li.calls++;
 	if (rubin_li.mode >= 31 && rubin_li.mode <= 37 && dbi == rubin_li.dbi && key->iov_len == rubin_li.key_len && memcmp(key->iov_base, rubin_li.key, key->iov_len) == 0 && (txn == rubin_li.write_txn || (rubin_li.mode == 35 && txn == rubin_li.old_txn))) {
@@ -324,7 +371,7 @@ static int rubin_sd_txn_commit(MDBX_txn *txn) {
 		if (rubin_li.mode == 7 || rubin_li.mode == 19) mdbx_txn_break(txn);
 		int rc = mdbx_txn_commit(txn);
 		if (rc != ((rubin_li.mode == 7 || rubin_li.mode == 19) ? MDBX_RESULT_TRUE : MDBX_SUCCESS)) return rc;
-		if ((rubin_li.mode >= 3 && rubin_li.mode <= 6) || rubin_li.mode == 29 || (rubin_li.mode == 7 && rubin_tip.drift_active)) {
+		if ((rubin_li.mode >= 3 && rubin_li.mode <= 6 && (!rubin_tip.late_eio || rubin_tip.drift_active)) || rubin_li.mode == 29 || (rubin_li.mode == 7 && rubin_tip.drift_active)) {
 			rc = rubin_li_drift();
 			if (rc != MDBX_SUCCESS) return rc;
 			rubin_li.drift++;
@@ -418,7 +465,8 @@ static int rubin_sd_put(MDBX_txn *txn, MDBX_dbi dbi, const MDBX_val *key, MDBX_v
 	}
 	pthread_mutex_unlock(&rubin_sd_mu);
 	int rc = fault ? MDBX_EIO : mdbx_put(txn, dbi, key, data, flags);
-	if (rc == MDBX_SUCCESS && rubin_li.mode == 13 && txn == rubin_li.write_txn && rubin_li.drift == 0) {
+	if (rc == MDBX_SUCCESS && rubin_tip.late_eio && txn == rubin_li.write_txn) rubin_tip.wrote = 1;
+	if (rc == MDBX_SUCCESS && rubin_li.mode == 13 && txn == rubin_li.write_txn && rubin_li.drift == 0 && (!rubin_tip.late_eio || rubin_tip.drift_active)) {
 		const unsigned char byte = 0x7f;
 		MDBX_val extra_key = {rubin_li.key, rubin_li.key_len}, extra_value = {(void *)&byte, 1};
 		rc = rubin_tip.drift_active ? rubin_tip_drift(txn) : mdbx_put(txn, rubin_li.dbi, &extra_key, &extra_value, MDBX_UPSERT);
@@ -5103,6 +5151,86 @@ func treeEmptyCensus(txn *C.MDBX_txn, dbis [9]C.MDBX_dbi, cfg ConfigV1, id [32]b
 	return treeControlRows(txn, dbis[0], cfg, id, op)
 }
 
+// The two factory primitives report a measured shape mismatch with this exact
+// terminal. Never collapse other native errors into a negative observation.
+func imageCatalogObservationV1(err error) (bool, error) {
+	if engine, ok := directEngineError(err); ok && validTreeIntegrityTerminal(engine) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// Check physical presence before open: a missing name can yield DBS_FULL
+// instead of NOTFOUND when the nine handle slots are already occupied.
+func imageNamedFamilyMatchesV1(txn *C.MDBX_txn, main, expected C.MDBX_dbi, d DBI) (bool, error) {
+	row, err := updateNativeImage(txn, main, []byte(d.Name))
+	if err != nil || !row.present {
+		return false, err
+	}
+	named, err := treeOpenFamily(txn, d, false, operationUpdate)
+	if err != nil {
+		return imageCatalogObservationV1(err)
+	}
+	return named == expected, nil
+}
+
+// A writer checks only its required shape. A crossing keeps probing after a
+// measured miss so a reached later native error is retained as ReadbackCause.
+func imageCatalogMatchesV1(txn *C.MDBX_txn, dbis [9]C.MDBX_dbi, exhaustive bool) (bool, error) {
+	match, err := imageCatalogObservationV1(treeMainCount(txn, uint64(len(dbis)), operationUpdate))
+	if err != nil || (!match && !exhaustive) {
+		return false, err
+	}
+	var main C.MDBX_dbi
+	if rc := int(C.mdbx_dbi_open(txn, nil, C.MDBX_DB_DEFAULTS, &main)); rc != codeSuccess {
+		return false, nativeError(operationUpdate, rc)
+	}
+	return imageNamedFamiliesMatchV1(txn, main, dbis, match, exhaustive)
+}
+
+func imageNamedFamiliesMatchV1(txn *C.MDBX_txn, main C.MDBX_dbi, dbis [9]C.MDBX_dbi, match, exhaustive bool) (bool, error) {
+	for i, d := range TreeSchemaV1DBIs() {
+		same, err := imageNamedFamilyMatchesV1(txn, main, dbis[i], d)
+		if err != nil || (!same && !exhaustive) {
+			return false, err
+		}
+		match = match && same
+	}
+	return match, nil
+}
+
+// Only meta can contain rows on either side of first install.
+func imageExpectedEntriesV1(rank int, meta uint64) uint64 {
+	if rank == 0 {
+		return meta
+	}
+	return 0
+}
+
+// imageFamilyCountsV1 complements the six-record first-install stream. The
+// stream proves the individual rows; counts exclude any unobserved rows.
+// expectedMeta is the required writer count (3 or 10), or zero for both crossing predicates.
+func imageFamilyCountsV1(txn *C.MDBX_txn, dbis [9]C.MDBX_dbi, expectedMeta uint64) (bool, bool, error) {
+	old, next := true, true
+	for rank, dbi := range dbis {
+		var stat C.MDBX_stat
+		if rc := int(C.mdbx_dbi_stat(txn, dbi, &stat, C.size_t(unsafe.Sizeof(stat)))); rc != codeSuccess {
+			return false, false, nativeError(operationUpdate, rc)
+		}
+		entries := uint64(stat.ms_entries)
+		old = old && entries == imageExpectedEntriesV1(rank, 3)
+		next = next && entries == imageExpectedEntriesV1(rank, 10)
+		if expectedMeta != 0 && entries != imageExpectedEntriesV1(rank, expectedMeta) {
+			return false, false, nil
+		}
+	}
+	catalog, err := imageCatalogMatchesV1(txn, dbis, expectedMeta == 0)
+	if !catalog {
+		return false, false, err
+	}
+	return old, next, err
+}
+
 func initializeTreeSchema(txn *C.MDBX_txn, encoded []byte, id [32]byte) ([9]C.MDBX_dbi, error) {
 	dbis, err := treeOpenFamilies(txn, true, 3, 0, operationInit)
 	if err != nil {
@@ -5311,6 +5439,15 @@ func (r *Reader) ReadTreeAuthorityV1() (TreeAuthorityV1, bool, error) {
 	}
 	authority, present, err := treeAuthorityRead(r.txn, r.dbis, r.treeConfig, r.databaseID, operationGet)
 	return authority, present, r.treeRecord(err)
+}
+
+// MatchesTreeDatabaseIDV1 compares a candidate to this live tree Reader's opened identity.
+// It does not read a row or record a Reader failure.
+func (r *Reader) MatchesTreeDatabaseIDV1(candidate [32]byte) (bool, error) {
+	if err := r.treeContext(); err != nil {
+		return false, err
+	}
+	return r.databaseID == candidate, nil
 }
 
 // ReadTreeRootBindingV1 observes only the requested generation and checks its

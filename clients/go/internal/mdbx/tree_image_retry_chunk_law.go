@@ -13,27 +13,47 @@ const treeImageAfterDelete, treeImageModeRetry, treeImageModeChunk uint8 = 1, 2,
 
 // admitImageDescriptorRawV1 validates raw without heap allocation and checks Tag 1 first-install law.
 func admitImageDescriptorRawV1(tag uint8, raw []byte) (bool, bool) {
+	_, firstOK, ok := inspectImageAuthorityV1(tag, raw)
+	return firstOK, ok
+}
+
+func inspectImageAuthorityV1(tag uint8, raw []byte) (treeImageOriginV1, bool, bool) {
 	var control authorityDecodeControl
 	var inspection authorityInspection
 	control.ordinary.Cursor, control.ordinary.CapturedSelectedSide, control.ordinary.CarriedCleanup, control.ordinary.RecordedFailure, control.failure.FailedBlockHash = &control.cursor, &control.selected, &control.cleanup, &control.failure, &control.hash
 	next, err := decodeTreeAuthorityV1(raw, &control, &inspection)
-	return err == nil && tag == 1 && treeImageAdmitEnvelopeV1(next), err == nil
+	if err != nil || tag != 1 || !treeImageAdmitEnvelopeV1(next) {
+		return treeImageOriginV1{}, false, err == nil
+	}
+	target := next.Authority.Replay.Target
+	return treeImageOriginV1{target.ChainID, target.GenesisHash}, true, true
 }
 
 // treeImageAdmitPresentRawPairV1 validates borrowed OLD/NEW Authority bytes without heap allocation and derives target mode/roles.
 func treeImageAdmitPresentRawPairV1(tag uint8, oldRaw, newRaw []byte) (uint8, uint64, uint64, bool, error) {
+	mode, roles, ok, err := treeImageInspectPresentPairV1(tag, oldRaw, newRaw)
+	return mode, roles.target[0], roles.target[1], ok, err
+}
+
+func treeImageInspectPresentPairV1(tag uint8, oldRaw, newRaw []byte) (uint8, treeRetryRolesV1, bool, error) {
 	var oldCtrl, newCtrl authorityDecodeControl
 	var oldInsp, newInsp authorityInspection
 	oldCtrl.ordinary.Cursor, oldCtrl.ordinary.CapturedSelectedSide, oldCtrl.ordinary.CarriedCleanup, oldCtrl.ordinary.RecordedFailure, oldCtrl.failure.FailedBlockHash = &oldCtrl.cursor, &oldCtrl.selected, &oldCtrl.cleanup, &oldCtrl.failure, &oldCtrl.hash
 	old, err := decodeTreeAuthorityV1(oldRaw, &oldCtrl, &oldInsp)
 	if err != nil || (tag != 1 && tag != 2) {
-		return 0, 0, 0, false, err
+		return 0, treeRetryRolesV1{}, false, err
 	}
 	newCtrl.ordinary.Cursor, newCtrl.ordinary.CapturedSelectedSide, newCtrl.ordinary.CarriedCleanup, newCtrl.ordinary.RecordedFailure, newCtrl.failure.FailedBlockHash = &newCtrl.cursor, &newCtrl.selected, &newCtrl.cleanup, &newCtrl.failure, &newCtrl.hash
 	if next, newErr := decodeTreeAuthorityV1(newRaw, &newCtrl, &newInsp); newErr == nil {
-		return admitPresentDecodedV1(tag, old, oldRaw, next, newRaw)
+		mode, g, lag, ok, err := admitPresentDecodedV1(tag, old, oldRaw, next, newRaw)
+		roles := treeRetryRolesV1{target: [2]uint64{g, lag}}
+		if ok && mode == treeImageModeRetry {
+			roles.active = [2]uint64{old.Authority.ActiveGenerationID, old.LagGenerationID}
+			roles.chain, roles.genesis = next.Authority.Replay.Target.ChainID, next.Authority.Replay.Target.GenesisHash
+		}
+		return mode, roles, ok, err
 	}
-	return 0, 0, 0, false, nil
+	return 0, treeRetryRolesV1{}, false, nil
 }
 
 func admitPresentDecodedV1(tag uint8, old TreeAuthorityV1, oldRaw []byte, next TreeAuthorityV1, newRaw []byte) (uint8, uint64, uint64, bool, error) {
@@ -42,7 +62,10 @@ func admitPresentDecodedV1(tag uint8, old TreeAuthorityV1, oldRaw []byte, next T
 	_, _, nextCarrier := decodeTreeEnvelope(&rn)
 	if tag == 1 {
 		g := old.Authority.NextGenerationID
-		return treeImageModeRetry, g, g + 1, ro.ok && rn.ok && treeImageAdmitRetryEnvelopeV1(old, oldCarrier, next, nextCarrier), nil
+		if !ro.ok || !rn.ok || !treeImageAdmitRetryEnvelopeV1(old, oldCarrier, next, nextCarrier) {
+			return treeImageModeRetry, 0, 0, false, nil
+		}
+		return treeImageModeRetry, g, g + 1, true, nil
 	}
 	if !all(ro.ok, rn.ok, treeImageAdmitChunkEnvelopeV1(old, oldCarrier, next, nextCarrier)) {
 		return 0, 0, 0, false, nil
@@ -370,4 +393,12 @@ func compareMergeKeysV1(kOld, kCur []byte) int {
 		return -1
 	}
 	return bytes.Compare(kOld, kCur)
+}
+
+// treeRetryRolesV1 contains only admitted generation IDs and recovery origin;
+// ORIGINAL OLD itself retains the exact row bytes for the later comparisons.
+type treeRetryRolesV1 struct {
+	evidenceKey    [33]byte // zero for F/F, otherwise 0x12 || EvidenceID
+	active, target [2]uint64
+	chain, genesis [32]byte
 }

@@ -9,10 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -87,16 +89,35 @@ func TestTreeImageRetryAndChunkCommitV1(t *testing.T) {
 	utxoVal, nodeVal1, nodeVal2 := tircValidUTXOVal(), tircValidNodeVal(), tircValidNodeVal()
 	nodeVal2[0] = 0x7b
 	meta := TreeSchemaV1DBIs()[0]
-	activeRows := []Mutation{
-		{DBI: meta, Key: tircCounterKey(1), AfterKind: AfterLiteral, Literal: []byte{7: 3, 15: 3}},
-		{DBI: meta, Key: tircCounterKey(2), AfterKind: AfterLiteral, Literal: []byte{7: 4, 15: 4}},
-		{DBI: TreeSchemaV1DBIs()[1], Key: tircUTXOKey(1, 1), AfterKind: AfterLiteral, Literal: utxoVal},
+	// Build the retained leaves, nodes, counters and bindings with the ordinary writer.
+	var activeRows [5]Mutation
+	for i := range 2 {
+		gen := uint64(i + 1)
+		height := [2]uint64{15840, 5}[i]
+		tag := byte(0x41 + i)
+		frame := tdFrame(uint64(71+i), 0, make([]byte, i))
+		metaBlock := TreeBlockV1{TxCount: 1, EventCount: 1, Generated: [16]byte{0: 5}}
+		op := tsCoveredDelta(t, height, tag, metaBlock, []TreeEventV1{tsCreate(tag, 0, 0, 148, uint32(len(frame)))}, frame)
+		op.Primitives[0].Generation = gen
+		op.Primitives[0].Endpoint.CumulativeChainwork = eisWork(height)
+		tsCover(&op, metaBlock)
+		tircAssertCommittedV1(t, tsRun(t, s, o, TreeOperation, op))
+		key, value := tdUTXOKey(gen, tdTxid(tag), 0), tdFormed(frame, height, 1)
+		top := testTreeBuild(gen, []testTreeEntry{{k: [36]byte(key[8:]), v: value}}, map[string][]byte{})
+		root := testTreeOldBinding(&top, op.Primitives[0].Endpoint)
+		root.DatabaseID, root.ChainID, root.GenesisHash = s.databaseID, [32]byte{1}, [32]byte{2}
+		activeRows[i] = Mutation{DBI: meta, Key: tircCounterKey(gen), Literal: tsCounterLiteral(uint64(36+len(value)), 1)}
+		activeRows[3+i] = Mutation{DBI: meta, Key: tiMetaKey9(0x11, gen), Literal: thcEncodeBinding(t, root)}
+		if i == 0 {
+			activeRows[2] = Mutation{DBI: TreeSchemaV1DBIs()[1], Key: key, Literal: value}
+		}
 	}
-	tircAssertCommittedV1(t, tsRun(t, s, o, LaneOperation, TreeOperationV1{Pair: TreePairV1{Mutations: activeRows}}))
+
 	tircAssertCommittedV1(t, tircRunPub(s, o, 0, 1, retryAuth, 1, []treeImageRecordLaw{tircCounterRec(5, 6, false, zero16)}).r)
 	mustEnvironment(t, s.View(func(r *Reader) error {
 		tircAssertRowsV1(t, r, meta, tircExpectedRow{[]byte{2}, retryAuth}, tircExpectedRow{tircCounterKey(5), zero16}, tircExpectedRow{tircCounterKey(6), zero16},
 			tircExpectedRow{activeRows[0].Key, activeRows[0].Literal}, tircExpectedRow{activeRows[1].Key, activeRows[1].Literal})
+		tircAssertRowsV1(t, r, meta, tircExpectedRow{activeRows[3].Key, activeRows[3].Literal}, tircExpectedRow{activeRows[4].Key, activeRows[4].Literal}, tircExpectedRow{tiMetaKey9(0x11, 5), nil}, tircExpectedRow{tiMetaKey9(0x11, 6), nil})
 		return tircCheckRowsV1(r, activeRows[2].DBI, tircExpectedRow{activeRows[2].Key, activeRows[2].Literal})
 	}))
 	chunk1 := tircMut(nextRetry, func(a *TreeAuthorityV1) { a.Progress.Payload = []byte("c1") })
@@ -126,10 +147,23 @@ func tircRetryUnchangedChunk(t *testing.T, s *Store, o *OperationReservationOwne
 	tircAssertCommittedV1(t, out.r)
 }
 
+func tircSeedEntryV1(t *testing.T, old TreeAuthorityV1) (*Store, string, *OperationReservationOwner) {
+	t.Helper()
+	s, path, o := prunedTreeSeed(t, old)
+	var rows []Mutation
+	for _, gen := range []uint64{old.Authority.ActiveGenerationID, old.LagGenerationID} {
+		for _, kv := range []tircExpectedRow{{tircCounterKey(gen), make([]byte, 16)}, {tiMetaKey9(0x11, gen), tiPreGenesisBinding(t, s.databaseID, [32]byte{1}, [32]byte{2})}} {
+			rows = append(rows, Mutation{DBI: TreeSchemaV1DBIs()[0], Key: kv.key, AfterKind: AfterLiteral, Literal: kv.value})
+		}
+	}
+	tircAssertCommittedV1(t, tsRun(t, s, o, LaneOperation, TreeOperationV1{Pair: TreePairV1{Mutations: thcSortMuts(rows)}}))
+	return s, path, o
+}
+
 func tircSeedRetryOldV1(t *testing.T) (*Store, string, *OperationReservationOwner, TreeAuthorityV1, []byte) {
 	t.Helper()
 	oldRetry := tircRetryOld(5)
-	s, path, o := prunedTreeSeed(t, oldRetry)
+	s, path, o := tircSeedEntryV1(t, oldRetry)
 	next := tircRetryNext(oldRetry)
 	return s, path, o, next, tircEncode(t, next)
 }
@@ -438,7 +472,7 @@ func TestTreeImageRetryChunkLargeInterleavedMergeV1(t *testing.T) {
 func TestTreeImageRetryChunkHostileV1(t *testing.T) {
 	oldRetry := tircRetryOld(5)
 	nextRetry := tircRetryNext(oldRetry)
-	s, _, o := prunedTreeSeed(t, oldRetry)
+	s, _, o := tircSeedEntryV1(t, oldRetry)
 	zero16 := make([]byte, 16)
 	retryAuth := tircEncode(t, nextRetry)
 	oldRetryRaw := tircEncode(t, oldRetry)
@@ -644,7 +678,7 @@ func TestTreeImageRetryChunkErrorPathsV1(t *testing.T) {
 		}
 	}
 	oldRetry := tircRetryOld(5)
-	s, _, o := prunedTreeSeed(t, oldRetry)
+	s, _, o := tircSeedEntryV1(t, oldRetry)
 	tsRun(t, s, o, LaneOperation, TreeOperationV1{Pair: TreePairV1{Mutations: []Mutation{{DBI: TreeSchemaV1DBIs()[1], Key: tircUTXOKey(5, 1), AfterKind: AfterLiteral, Literal: tircValidUTXOVal()}}}})
 	out := tircRunPub(s, o, 0, 1, tircEncode(t, tircRetryNext(oldRetry)), 1, []treeImageRecordLaw{tircCounterRec(5, 6, false, make([]byte, 16))})
 	tircAssertPrewriteErrV1(t, out.r, EngineStateMismatch, codeProblem)
@@ -751,7 +785,7 @@ func TestTreeImageSinkAdmissionBoundaryV1(t *testing.T) {
 			}
 		})
 	}
-	s, _, o := prunedTreeSeed(t, oldRetry)
+	s, _, o := tircSeedEntryV1(t, oldRetry)
 	t.Run("Reader excluded before admitted record work", func(t *testing.T) {
 		mustEnvironment(t, s.View(func(view *Reader) error {
 			reader := s.newUpdateReaderV1(view.txn)
@@ -838,5 +872,231 @@ func waitImageCallLockedV1(frame []byte, returned <-chan struct{}) bool {
 		default:
 			runtime.Gosched()
 		}
+	}
+}
+
+// Arithmetic only: these counter boundaries do not stand in for tree rows.
+// Arithmetic only: at maxAuthorityHeight the upper edge is 2^288,
+// not a truncated uint256. The relative edge also borrows across four limbs.
+func TestTreeImageEntryWorkStepV1(t *testing.T) {
+	for _, n := range []uint64{1, 15835, 1 << 32} {
+		var upper [40]byte
+		binary.BigEndian.PutUint64(upper[:8], n)
+		above := upper
+		above[39] = 1
+		for _, tc := range []struct {
+			next, prev [40]byte
+			ok         bool
+		}{
+			{thcWork(n - 1), [40]byte{}, false},
+			{thcWork(n), [40]byte{}, true},
+			{upper, [40]byte{}, true},
+			{above, [40]byte{}, false},
+			{above, thcWork(1), true},
+			{upper, thcWork(1), true},
+			{thcWork(1), upper, false},
+		} {
+			if retryWorkStepOKV1(tc.next, tc.prev, n) != tc.ok {
+				t.Fatalf("n=%d next=%x prev=%x want %t", n, tc.next, tc.prev, tc.ok)
+			}
+		}
+	}
+}
+
+// Independent arithmetic oracle, not a physical tree or a header path. Around
+// each target's quotient, the integer target interval is (A/(q+1), A/q].
+func TestTreeImageEntryQuotientIntervalV1(t *testing.T) {
+	one := big.NewInt(1)
+	a := new(big.Int).Lsh(one, 256)
+	maxTarget := new(big.Int).Sub(a, one)
+	for _, width := range []uint{0, 1, 63, 64, 65, 127, 128, 129, 191, 192, 193, 254, 255} {
+		for _, delta := range []int64{-1, 0, 1} {
+			target := new(big.Int).Lsh(one, width)
+			target.Add(target, big.NewInt(delta))
+			if target.Sign() == 0 {
+				continue
+			}
+			at := new(big.Int).Quo(a, target)
+			for i := int64(-1); i <= 1; i++ {
+				q := new(big.Int).Add(at, big.NewInt(i))
+				if q.Sign() == 0 {
+					continue
+				}
+				upper := new(big.Int).Quo(a, q)
+				if upper.Cmp(maxTarget) > 0 {
+					upper.Set(maxTarget)
+				}
+				lower := new(big.Int).Add(q, one)
+				lower.Quo(a, lower)
+				want := upper.Cmp(lower) > 0
+				ep := TreeEndpointV1{Height: 10079}
+				new(big.Int).Mul(q, big.NewInt(10080)).FillBytes(ep.CumulativeChainwork[:])
+				if retryEndpointWorkOKV1(ep) != want {
+					t.Fatalf("target %x q %x want %t", target, q, want)
+				}
+			}
+		}
+	}
+}
+
+func TestTreeImageEntryNumericEdgesV1(t *testing.T) {
+	for _, blocks := range []uint64{1, 10, 1 << 32} {
+		s, n := blocks*86_545_430, blocks*1_545_454
+		if !retryHeightCountersOKV1(blocks-1, s, n) || retryHeightCountersOKV1(blocks-1, s+1, n) || retryHeightCountersOKV1(blocks-1, s, n+1) {
+			t.Fatalf("end-of-block envelope at height %d", blocks-1)
+		}
+	}
+	for _, tc := range []struct {
+		s, n uint64
+		ok   bool
+	}{
+		{55, 1, false},
+		{56, 1, true},
+		{65596, 1, true},
+		{65597, 1, false},
+		{2*65596 - 3, 2, true},
+		{2*65596 - 2, 2, false},
+		{2*65596 - 1, 2, false},
+		{2 * 65596, 2, true},
+		{(60 << 48) - 1, 1 << 48, true}, // A wrapped N*65596 would report deficit one.
+	} {
+		if retryCounterSizeOKV1(tc.s, tc.n) != tc.ok {
+			t.Fatalf("counter size: %+v", tc)
+		}
+	}
+	for _, tc := range []struct {
+		depth uint16
+		n     uint64
+		ok    bool
+	}{
+		{287, 2, true},
+		{287, 3, false},
+		{286, 4, true},
+		{286, 5, false},
+		{224, ^uint64(0), true},
+		{225, 1 << 63, true},
+		{225, 1<<63 + 1, false},
+	} {
+		if retryBranchCountOKV1(tc.depth, tc.n) != tc.ok {
+			t.Fatalf("branch capacity: %+v", tc)
+		}
+	}
+}
+
+// Enumerate x,y directly, checking the *last* as well as the first reachable
+// x and every gap. Includes singleton/empty intervals at either extreme.
+func TestTreeImageEntryWindowProgressionsV1(t *testing.T) {
+	for a := 1; a <= 5; a++ {
+		for b := 1; b <= 5; b++ {
+			for mx := 0; mx <= 5; mx++ {
+				for my := 0; my <= 5; my++ {
+					for total := 0; total <= a*mx+b*my+1; total++ {
+						sol, ok := retryLinearCutV1(retryWorkWordsV1{uint64(total)}, uint64(a), retryWorkWordsV1{uint64(mx)}, uint64(b), retryWorkWordsV1{uint64(my)})
+						var expect, got []uint64
+						for x := 0; x <= mx; x++ {
+							for y := 0; y <= my; y++ {
+								if a*x+b*y == total {
+									expect = append(expect, uint64(x))
+								}
+							}
+						}
+						if ok {
+							if sol.span[0] > uint64(mx) {
+								t.Fatalf("excess span: %+v", sol)
+							}
+							for i := uint64(0); i <= sol.span[0]; i++ {
+								got = append(got, sol.first[0]+i*sol.step)
+							}
+						}
+						if !slices.Equal(expect, got) {
+							t.Fatalf("%d*x+%d*y=%d limits %d,%d: got %v want %v", a, b, total, mx, my, got, expect)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// Independent reduced-domain oracle: enumerate each whole sequence of
+// per-window excesses and accumulate them block by block. No congruences,
+// formula for a cut, or production range helper is used to form expectations.
+func entryWindowPairsV1(w, cap, n, l int) map[[2]int]bool {
+	pairs := make(map[[2]int]bool)
+	var visit func(int, int, int)
+	visit = func(at, total, lag int) {
+		if at == n {
+			pairs[[2]int{total, lag}] = true
+			return
+		}
+		for x := 0; x <= cap; x++ {
+			c, p := total, lag
+			end := min(n, at+w)
+			for i := at; i < end; i++ {
+				c += x
+				if i+1 == l {
+					p = c
+				}
+			}
+			visit(end, c, p)
+		}
+	}
+	visit(0, 0, 0)
+	return pairs
+}
+
+func TestTreeImageEntrySharedWindowOracleV1(t *testing.T) {
+	for _, w := range []int{3, 4, 5} {
+		t.Run(fmt.Sprintf("W%d", w), func(t *testing.T) {
+			cap := w - 1 // smallest capacity for the continuous middle-window proof
+			model := retryWindowModelV1{uint64(w), retryWorkWordsV1{uint64(cap)}}
+			for n := w + 1; n <= 4*w+1; n++ {
+				for l := 1; l <= n-w; l++ {
+					pairs := entryWindowPairsV1(w, cap, n, l)
+					for c := 0; c <= n*cap; c++ {
+						for p := 0; p <= l*cap; p++ {
+							cv, pv := retryWorkWordsV1{uint64(c)}, retryWorkWordsV1{uint64(p)}
+							_, cOK := model.cut(uint64(n), cv)
+							_, pOK := model.cut(uint64(l), pv)
+							got := cOK && pOK && model.shared(uint64(n), uint64(l), cv, pv)
+							if got != pairs[[2]int{c, p}] {
+								t.Fatalf("n=%d l=%d C=%d P=%d got %t", n, l, c, p, got)
+							}
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+// Arithmetic only: run the production-size model at the largest height.
+// A uniform attainable summand A/2 accounts for every block, without a loop
+// over those blocks or a per-window buffer. Exercise both ends around 2^288.
+func TestTreeImageEntryWindowWidthV1(t *testing.T) {
+	n := int64(1) << 32
+	l := int64(ordinaryEnvelopeLag(uint64(n - 1)))
+	a := new(big.Int).Lsh(big.NewInt(1), 256)
+	ep := func(n int64, q *big.Int, offset int64) TreeEndpointV1 {
+		e := TreeEndpointV1{Height: uint64(n - 1)}
+		sum := new(big.Int).Mul(big.NewInt(n), q)
+		sum.Add(sum, big.NewInt(offset)).FillBytes(e.CumulativeChainwork[:])
+		return e
+	}
+	for _, q := range []*big.Int{big.NewInt(1), new(big.Int).Rsh(new(big.Int).Set(a), 1), a} {
+		c, p := ep(n, q, 0), ep(l, q, 0)
+		if !retryEndpointWorkOKV1(c) || !retryEndpointWorkOKV1(p) || !retrySharedWorkV1(c, p) {
+			t.Fatal(n, l, q)
+		}
+		if alloc := testing.AllocsPerRun(25, func() {
+			if !retrySharedWorkV1(c, p) {
+				panic("lost prefix")
+			}
+		}); alloc != 0 {
+			t.Fatalf("solver allocated %v", alloc)
+		}
+	}
+	if retryEndpointWorkOKV1(ep(n, a, -1)) || retryEndpointWorkOKV1(ep(n, big.NewInt(1), 1)) {
+		t.Fatal("one-unit gap at max height")
 	}
 }

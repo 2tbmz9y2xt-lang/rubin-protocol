@@ -20,6 +20,10 @@ extern void rubin_tip_disarm(rubin_tip_counts *);
 extern void rubin_tip_wait(void);
 extern void rubin_tip_release(void);
 extern int rubin_tip_drift_arm(const void *, size_t, const void *, size_t, int);
+extern int rubin_image_late_eio(int);
+extern int rubin_image_main_drift_arm(int);
+extern int rubin_image_header_drift_arm(MDBX_dbi);
+extern int rubin_image_meta_drift_arm(MDBX_dbi, const void *, size_t, const void *, size_t, int);
 extern int rubin_tip_close_fault(int);
 static int rubin_fixture_large_bulk(MDBX_txn *txn, MDBX_dbi dbi, unsigned kind, unsigned count, size_t width, const unsigned char *hashes) {
 	unsigned char key_bytes[2022] = {0};
@@ -74,6 +78,20 @@ static rubin_fixture_path_result rubin_fixture_txn_path(MDBX_txn *txn) { rubin_f
 static int rubin_fixture_named(MDBX_txn *txn) { MDBX_dbi dbi; return mdbx_dbi_open(txn, "fixture-v1", MDBX_DB_DEFAULTS | MDBX_CREATE, &dbi); }
 static int rubin_fixture_meta(MDBX_txn *txn, MDBX_dbi meta) { const unsigned char key = 2; MDBX_val k = {(void *)&key, 1}, v = {NULL, 0}; return mdbx_put(txn, meta, &k, &v, MDBX_NOOVERWRITE); }
 static int rubin_fixture_main_row(MDBX_txn *txn) { MDBX_dbi main; const char key[] = "fixture-main-row", value[] = "ordinary"; MDBX_val k = {(void *)key, sizeof(key) - 1}, v = {(void *)value, sizeof(value) - 1}; int rc = mdbx_dbi_open(txn, NULL, MDBX_DB_DEFAULTS, &main); return rc == MDBX_SUCCESS ? mdbx_put(txn, main, &k, &v, MDBX_UPSERT) : rc; }
+// The only substituted name: verify the physical keys and unchanged cardinality in this transaction.
+static int rubin_fixture_image_rename(MDBX_txn *txn) {
+ const char old[] = "tree-node-v1", other[] = "fixture-node-v1"; MDBX_dbi node, main; MDBX_stat st;
+ int rc = mdbx_dbi_open(txn, old, MDBX_DB_ACCEDE, &node);
+ if (!rc) rc = mdbx_dbi_rename(txn, node, other);
+ if (!rc) rc = mdbx_dbi_open(txn, NULL, MDBX_DB_ACCEDE, &main);
+ if (!rc) rc = mdbx_dbi_stat(txn, main, &st, sizeof(st));
+ if (!rc && st.ms_entries != 9) return MDBX_PROBLEM;
+ MDBX_val k = {(void *)other, sizeof(other)-1}, v;
+ if (!rc) rc = mdbx_get(txn, main, &k, &v);
+ k.iov_base = (void *)old; k.iov_len = sizeof(old)-1;
+ if (!rc && mdbx_get(txn, main, &k, &v) != MDBX_NOTFOUND) return MDBX_PROBLEM;
+ return rc;
+}
 static int rubin_fixture_schema_version(MDBX_txn *txn, MDBX_dbi meta) { const unsigned char key = 0, value[4] = {0, 0, 0, 1}; MDBX_val k = {(void *)&key, 1}, v = {(void *)value, 4}; return mdbx_put(txn, meta, &k, &v, MDBX_UPSERT); }
 static int rubin_fixture_schema_v1(MDBX_txn *txn, MDBX_dbi meta) { MDBX_dbi dbi; int rc = mdbx_dbi_open(txn, "canonical-owner-v1", MDBX_DB_DEFAULTS, &dbi); if (rc == MDBX_SUCCESS) rc = mdbx_drop(txn, dbi, true); return rc == MDBX_SUCCESS ? rubin_fixture_schema_version(txn, meta) : rc; }
 static int rubin_fixture_reverse_utxo(MDBX_txn *txn, unsigned mode) {
@@ -516,6 +534,153 @@ func fixtureTipDrift(key, value []byte, present bool) error {
 	runtime.KeepAlive(key)
 	runtime.KeepAlive(value)
 	return fixtureResult(operationInit, rc)
+}
+
+// Both callers validate the key and value shape before arming. C copies the
+// bounded spans synchronously; nil means deletion, never an empty literal.
+func fixtureImageMetaArmV1(s *Store, key, value []byte) C.int {
+	var present C.int
+	if value != nil {
+		present = 1
+	}
+	rc := C.rubin_image_meta_drift_arm(s.dbis[0], unsafe.Pointer(unsafe.SliceData(key)), C.size_t(len(key)), unsafe.Pointer(unsafe.SliceData(value)), C.size_t(len(value)), present)
+	runtime.KeepAlive(key)
+	runtime.KeepAlive(value)
+	return rc
+}
+
+func imageFixtureReadyV1(s *Store, run func()) bool {
+	return s != nil && s.format.Load() == 3 && run != nil
+}
+
+func imageDriftPhaseV1(mode uint32) bool {
+	switch mode {
+	case 14, 13, 7, 3:
+		return true
+	}
+	return false
+}
+
+// fixtureImageMetaFaultV1 reuses the serialized physical drift at the existing
+// section or crossing site. Only format-3 identity, counter and binding rows
+// can be armed. A nil replacement selects deletion, not an empty value.
+func fixtureImageMetaFaultV1(s *Store, mode uint32, key, value []byte, run func()) (ev fixtureLargeEvidence, err error) {
+	if !imageFixtureReadyV1(s, run) || !imageDriftPhaseV1(mode) || !imageMetaArmShapeV1(key, value) {
+		return ev, errors.New("invalid IMAGE meta drift")
+	}
+	_, tipErr := fixtureTipCursor(s, 1, 999, 0, 0, func() {
+		rc := fixtureImageMetaArmV1(s, key, value)
+		if err = fixtureResult(operationInit, int(rc)); err == nil {
+			ev, err = fixtureLargeFault(s, mode, 0, key, run)
+		}
+	})
+	return ev, errors.Join(tipErr, err)
+}
+
+// Select one of the two fixed first-install sentinels.
+func fixtureImageCatalogFaultV1(s *Store, mode uint32, site string, run func()) (ev fixtureLargeEvidence, err error) {
+	original := mode == 12 && site == "original-eio"
+	if !imageFixtureReadyV1(s, run) || (!imageDriftPhaseV1(mode) && !original) {
+		return ev, errors.New("invalid IMAGE header drift")
+	}
+	_, tipErr := fixtureTipCursor(s, 1, 999, 0, 0, func() {
+		if err = armImageCatalogV1(s, mode, site); err == nil {
+			key := [32]byte{0x93}
+			ev, err = fixtureLargeFault(s, mode, 3, key[:], run)
+		}
+	})
+	return ev, errors.Join(tipErr, err)
+}
+
+func armImageCatalogV1(s *Store, mode uint32, site string) error {
+	var rc C.int
+	switch site {
+	case "main":
+		rc = C.rubin_image_main_drift_arm(0)
+	case "original-eio":
+		if mode != 12 {
+			return errors.New("invalid original catalog arm")
+		}
+		rc = C.rubin_image_main_drift_arm(2)
+	case "main-eio":
+		if mode != 3 && mode != 7 {
+			return errors.New("invalid catalog crossing")
+		}
+		rc = C.rubin_image_main_drift_arm(1)
+	case "headers":
+		rc = C.rubin_image_header_drift_arm(s.dbis[3])
+	default:
+		return errors.New("unknown catalog arm")
+	}
+	return fixtureResult(operationInit, int(rc))
+}
+
+func imageLateKeysOKV1(evidence, key, value []byte) bool {
+	named := len(evidence) == 33 && evidence[0] == 0x12
+	return (evidence == nil || named) && (key == nil || imageMetaArmShapeV1(key, value))
+}
+
+// Arm only the fixed last family or the named evidence row in the selected phase.
+func fixtureImageLateV1(s *Store, mode uint32, evidence, key, value []byte, header bool, run func()) (ev fixtureLargeEvidence, err error) {
+	if !imageFixtureReadyV1(s, run) || !imageDriftPhaseV1(mode) || !imageLateKeysOKV1(evidence, key, value) {
+		return ev, errors.New("invalid IMAGE late read")
+	}
+	_, armErr := fixtureTipCursor(s, 1, 999, 0, 0, func() {
+		var ref C.int
+		site := evidence
+		if evidence != nil {
+			ref = 1
+		} else {
+			site = []byte("tree-node-v1")
+		}
+		rc := C.rubin_image_late_eio(ref)
+		if rc == 0 && header {
+			rc = C.rubin_image_header_drift_arm(s.dbis[3])
+		} else if rc == 0 && key != nil {
+			rc = fixtureImageMetaArmV1(s, key, value)
+		}
+		if err = fixtureResult(operationInit, int(rc)); err == nil {
+			ev, err = fixtureLargeFault(s, mode, 0, site, run)
+		}
+	})
+	return ev, errors.Join(armErr, err)
+}
+
+func fixtureImageMainRowV1(s *Store) error {
+	return fixtureWrite(s, operationInit, func(txn *C.MDBX_txn) error { return fixtureResult(operationInit, int(C.rubin_fixture_main_row(txn))) })
+}
+
+func fixtureImageRenameNodeV1(s *Store) error {
+	return fixtureWrite(s, operationInit, func(txn *C.MDBX_txn) error {
+		return fixtureResult(operationInit, int(C.rubin_fixture_image_rename(txn)))
+	})
+}
+
+func imageMetaArmShapeV1(key, value []byte) bool {
+	lo, hi, ok := imageMetaArmWidthsV1(key)
+	return ok && (value == nil || (len(value) >= lo && len(value) <= hi))
+}
+
+// Validate the full key even for a deletion. No zero generation or unlisted
+// key class is admissible just because the replacement is nil.
+func imageMetaArmWidthsV1(key []byte) (int, int, bool) {
+	switch len(key) {
+	case 33:
+		return 56, 56, key[0] == 0x12
+	case 1:
+		return 32, 32, key[0] == 3
+	case 9:
+		if binary.BigEndian.Uint64(key[1:]) == 0 {
+			break
+		}
+		switch key[0] {
+		case 0x10:
+			return 16, 16, true
+		case 0x11:
+			return 133, 328, true
+		}
+	}
+	return 0, 0, false
 }
 
 func fixtureTipCloseFault() error {

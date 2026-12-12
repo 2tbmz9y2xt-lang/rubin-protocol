@@ -641,7 +641,10 @@ func tiPlannerCase(t *testing.T, outcome string, mode uint32, hold uint64) {
 	check := func(out tiOutcome) { returned = tiPlannerEnd(t, s, outcome, mode, out, value, application) }
 	gets := uint64(0)
 	if outcome == "nil" {
-		gets = 4
+		gets = 4 // meta-only observation
+		if mode != 0 {
+			gets += 9
+		} // The all-native counter also observes the absent Tag 1 directory.
 	}
 	var out tiOutcome
 	tiReleaseRetained(t, s)
@@ -809,6 +812,10 @@ func tiReplayFaultCall(t *testing.T, s *Store, o *OperationReservationOwner, mod
 	}}
 	var out tiOutcome
 	tiReleaseRetained(t, s)
+	// Large faults count all point reads; probe-only counts only meta.
+	if mode != 0 {
+		gets += 9
+	}
 	native := tiNative(t, s, o, mode, 0, key, gets, func() {
 		out = tiCall(s, o, LaneOperation, hold, func(*Reader) (TreeImagePublicationV1, error) { return pub, nil })
 	})
@@ -1108,7 +1115,7 @@ func tiFlattenJoin(err error, out []error) []error {
 
 func TestTreeImageTruthV1(t *testing.T) {
 	auth512 := tiAuthoritySized(t, 512, nil)
-	chainID, genesisHash := [32]byte{11}, [32]byte{12}
+	chainID, genesisHash := [32]byte{1}, [32]byte{2}
 
 	t.Run("crossing evaluation", func(t *testing.T) {
 		var rank1RangeCalls, rank8RangeCalls uint32
@@ -1191,12 +1198,18 @@ func TestTreeImageTruthV1(t *testing.T) {
 				}
 				if row.mode == 7 || row.mode == 12 {
 					wantLock := [6][2]int{1: {0, 3}, 2: {0, 18}, 3: {6, 0}, 4: {6, 6}, 5: {6, 18}}
-					if p4Gets != 13 || p5Gets != 27 || lockStats != wantLock {
-						t.Fatalf("mode %d gets=%d/%d lockStats=%v want 13/27/%v", row.mode, p4Gets, p5Gets, lockStats, wantLock)
+					if p4Gets != 22 || p5Gets != 36 || lockStats != wantLock {
+						t.Fatalf("mode %d gets=%d/%d lockStats=%v want 22/36/%v", row.mode, p4Gets, p5Gets, lockStats, wantLock)
 					}
 				}
-				if (row.mode == 6 || row.mode == 29) && p5Gets != 27 {
-					t.Fatalf("mode %d readback gets=%d, want 27", row.mode, p5Gets)
+				if row.mode == 6 || row.mode == 29 {
+					want := 36
+					if row.mode == 29 {
+						want = 27
+					} // The range I/O fault precedes the catalog.
+					if p5Gets != want {
+						t.Fatalf("mode %d readback gets=%d, want %d", row.mode, p5Gets, want)
+					}
 				}
 				out.r.tuple(t, row.wantTruth, UpdateStageCommitMayHaveCrossed, -1)
 				tiAccountKept(t, out)
@@ -1357,7 +1370,7 @@ func TestTreeImageTruthV1(t *testing.T) {
 					}
 					return baseOld(dbi, key)
 				}
-				st := &treeImageStateV1{store: s, publication: &pub, authorityBytes: auth512}
+				st := &treeImageStateV1{store: s, origin: treeImageOriginV1{[32]byte{1}, [32]byte{2}}, publication: &pub, authorityBytes: auth512}
 				gotTruth, gotUnwind, gotErr = st.runP5TruthV1(func() *Reader { return s.newUpdateReaderV1(amended.old) }, ops)
 				return nil
 			})
@@ -1973,5 +1986,420 @@ func tiCheckOutcomePart(t *testing.T, outcome string, got, wantPrimary error) {
 		if any(got) != any(wantPrimary) {
 			t.Fatalf("outcome=%s got=%v want=%v", outcome, got, wantPrimary)
 		}
+	}
+}
+
+func entryRefuseOpenV1(t *testing.T, path string, id [32]byte) {
+	t.Helper()
+	r, err := OpenTreeV1(path, environmentConfig(), id)
+	if r != nil {
+		t.Fatal("factory accepted damaged catalog")
+	}
+	treeNativeIntegrity(t, err, operationOpen, nil)
+}
+
+func TestTreeImageEntryFirstCensusV1(t *testing.T) {
+	for _, mode := range []uint32{14, 13, 7, 3} {
+		for _, site := range []string{"extra-counter", "target-binding", "outside-ranges", "changed-identity", "headers", "main"} {
+			t.Run(fmt.Sprintf("phase%d/%s", mode, site), func(t *testing.T) {
+				s, path, id := treeNativeStore(t)
+				o := reservationOwner(t, MinReservationLimit)
+				pub := tiFirstInstallPub(tiAuthoritySized(t, 512, nil), tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), nil)
+				var key, value []byte
+				switch site {
+				case "extra-counter":
+					key, value = tiMetaKey9(0x10, 9), make([]byte, 16)
+				case "target-binding":
+					key, value = tiMetaKey9(0x11, 3), tiPreGenesisBinding(t, id, [32]byte{1}, [32]byte{2})
+				case "changed-identity":
+					key, value = []byte{3}, bytes.Repeat([]byte{9}, 32)
+				default:
+					key, value = tiMetaKey9(0, 9)[1:], []byte{0x7f}
+				}
+				var out tiOutcome
+				run := func() { out = tircCallPublicationV1(s, o, 0, pub) }
+				var ev fixtureLargeEvidence
+				var err error
+				if site == "headers" || site == "main" {
+					ev, err = fixtureImageCatalogFaultV1(s, mode, site, run)
+				} else if site != "outside-ranges" {
+					ev, err = fixtureImageMetaFaultV1(s, mode, key, value, run)
+				} else {
+					_, tipErr := fixtureTipCursor(s, 1, 999, 0, 0, func() {
+						mustEnvironment(t, fixtureTipDrift(key, value, true))
+						ev, err = fixtureLargeFault(s, mode, 2, key, run)
+					})
+					mustEnvironment(t, tipErr)
+				}
+				entryDriftOutcomeV1(t, s, o, out, mode, ev, err)
+				if site == "main" && mode != 13 || site == "headers" && (mode == 14 || mode == 7) {
+					entryRefuseOpenV1(t, path, id)
+					return
+				}
+				if site != "headers" && mode != 13 {
+					return
+				}
+				r, err := OpenTreeV1(path, environmentConfig(), id)
+				mustEnvironment(t, err)
+				defer r.Close()
+				if site == "headers" {
+					key := [32]byte{0x93}
+					var v []byte
+					if mode == 3 {
+						v = []byte{0x7f}
+					}
+					entryRawV1(t, r, 3, key[:], v)
+					entryRawV1(t, r, 2, key[:], nil)
+				} else {
+					entryRawV1(t, r, 0, []byte{3}, id[:])
+				}
+				if mode == 13 {
+					entryRawV1(t, r, 0, []byte{2}, nil)
+				}
+			})
+		}
+	}
+}
+
+func TestTreeImageEntryFirstSubstitutedKeyV1(t *testing.T) {
+	s, _, id := treeNativeStore(t)
+	o := reservationOwner(t, MinReservationLimit)
+	mustEnvironment(t, FixtureStartupDeleteRow(s, 0, []byte{3}))
+	treeNativeSeed(t, s, 0, tiMetaKey9(0x10, 9), make([]byte, 16))
+	mustEnvironment(t, s.View(func(r *Reader) error {
+		if tiCountRankRows(t, r, 0) != 3 {
+			t.Fatal("not a count-preserving substitution")
+		}
+		return nil
+	}))
+	pub := tiFirstInstallPub(tiAuthoritySized(t, 512, nil), tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), nil)
+	var out tiOutcome
+	ev, err := FixtureSelectedDamage(s, o, SelectedDamageProbeOnly, 0, nil, func() { out = tircCallPublicationV1(s, o, 0, pub) })
+	next := tiCall(s, o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) { t.Fatal("terminal planner entered"); return pub, nil })
+	if !sameError(tiReturned(t, next), out.r.err) {
+		t.Fatal("terminal error changed")
+	}
+	mustEnvironment(t, err)
+	tiCensusFailure(t, tiReturned(t, out))
+	if ev.BeginWrite != 0 || ev.Commits != 0 {
+		t.Fatal(ev)
+	}
+}
+
+func TestTreeImageEntryFirstOriginV1(t *testing.T) {
+	for _, component := range []string{"chain", "genesis"} {
+		for phase := 1; phase <= 5; phase++ {
+			t.Run(fmt.Sprintf("%s/P%d", component, phase), func(t *testing.T) {
+				s, path, id := treeNativeStore(t)
+				o := reservationOwner(t, MinReservationLimit)
+				chain, genesis := [32]byte{0xac}, [32]byte{0xbd}
+				auth := tiFirstInstallAuthority(t, func(a *TreeAuthorityV1) {
+					a.Authority.Replay.Target.ChainID, a.Authority.Replay.Target.GenesisHash = chain, genesis
+				})
+				good := tiCgoStream(t, id, chain, genesis)
+				if component == "chain" {
+					chain[31]++
+				} else {
+					genesis[31]++
+				}
+				bad := tiCgoStream(t, id, chain, genesis)
+				pass := 0
+				pub := tiFirstInstallPub(auth, good, nil)
+				pub.Replay = func(_ *Reader, yield func(TreeImageRecordV1) error) error {
+					pass++
+					if pass == phase {
+						return tiYieldStream(bad, yield)
+					}
+					return tiYieldStream(good, yield)
+				}
+				var out tiOutcome
+				run := func() { out = tircCallPublicationV1(s, o, 0, pub) }
+				if phase == 5 {
+					ev, err := fixtureLargeFault(s, 12, 0, []byte{2}, run)
+					entryTerminalV1(t, s, o, out, CommitTruthUnknown, UpdateStageCommitMayHaveCrossed)
+					mustEnvironment(t, err)
+					if ev.commits != 1 || ev.drift != 0 {
+						t.Fatal(ev)
+					}
+					ce := thcAssertCommitUnknown(t, out.r, true)
+					tiInvalidBatch(t, ce.ReadbackCause)
+					tircAssertCrossingCommitV1(t, s, out.r, CommitTruthUnknown, ce.ReadbackCause)
+					r, err := OpenTreeV1(path, environmentConfig(), id)
+					mustEnvironment(t, err)
+					defer r.Close()
+					entryRawV1(t, r, 0, []byte{2}, auth)
+				} else {
+					ev, err := FixtureSelectedDamage(s, o, SelectedDamageProbeOnly, 0, nil, run)
+					if phase == 1 {
+						clean := tircCallPublicationV1(s, o, 0, tiFirstInstallPub(auth, good, nil))
+						tircAssertCommittedV1(t, clean.r)
+						out.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
+						out.wantCharged = true
+						tiAccountKept(t, out)
+						entryRawV1(t, s, 0, []byte{2}, auth)
+						for i := range 2 {
+							entryRawV1(t, s, 0, tiMetaKey9(0x11, uint64(i+1)), good[5].Rows[i].Literal)
+						}
+					} else {
+						stage := UpdateStagePrewrite
+						if phase > 2 {
+							stage = UpdateStageWriteStartedDefinitelyPrecommit
+						}
+						entryTerminalV1(t, s, o, out, CommitTruthOld, stage)
+					}
+					tiInvalidBatch(t, out.r.err)
+					mustEnvironment(t, err)
+					wantWrite := uint64(1)
+					if phase == 1 {
+						wantWrite = 0
+					}
+					if ev.BeginWrite != wantWrite || ev.Commits != 0 {
+						t.Fatal(ev)
+					}
+				}
+				if pass != phase {
+					t.Fatalf("passes=%d, want %d", pass, phase)
+				}
+			})
+		}
+	}
+}
+
+func TestTreeImageEntryMainOriginalV1(t *testing.T) {
+	for _, site := range []string{"replay", "funding", "rename"} {
+		t.Run(site, func(t *testing.T) {
+			s, path, id := treeNativeStore(t)
+			o := reservationOwner(t, MinReservationLimit)
+			if site == "rename" {
+				mustEnvironment(t, fixtureImageRenameNodeV1(s))
+			} else {
+				mustEnvironment(t, fixtureImageMainRowV1(s))
+			}
+			hold := uint64(1)
+			if site == "funding" {
+				hold = LaneMaxBytes - 1
+			}
+			pub := tiFirstInstallPub(tiAuthoritySized(t, 512, nil), tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), nil)
+			replays := 0
+			pub.Replay = func(*Reader, func(TreeImageRecordV1) error) error {
+				replays++
+				return errors.New("unexpected replay on invalid catalog")
+			}
+			var out tiOutcome
+			var obs PairReadObservation
+			var obsErr error
+			ev, err := FixtureSelectedDamage(s, o, SelectedDamageProbeOnly, 0, nil, func() {
+				obs, obsErr = FixturePairReadObservation(s, nil, func() { out = tircCallPublicationV1(s, o, hold, pub) })
+			})
+			entryTerminalV1(t, s, o, out, CommitTruthOld, UpdateStagePrewrite)
+			treeNativeIntegrity(t, out.r.err, operationUpdate, nil)
+			mustEnvironment(t, errors.Join(err, obsErr))
+			// A measured wrong count on ORIGINAL wins immediately: no name read
+			// (in particular the last-name lookup) can replace that first result.
+			want := uint64(4)
+			if site == "rename" {
+				want += 9
+			}
+			if obs.Gets != want {
+				t.Fatalf("original gets=%d want %d", obs.Gets, want)
+			}
+			if replays != 0 || ev.BeginWrite != 0 || ev.Commits != 0 || ev.OldAborts != 1 {
+				t.Fatal(ev)
+			}
+			entryRefuseOpenV1(t, path, id)
+		})
+	}
+}
+
+func TestTreeImageEntryCatalogReadbackCauseV1(t *testing.T) {
+	for _, mode := range []uint32{7, 3} {
+		t.Run(fmt.Sprint(mode), func(t *testing.T) {
+			s, path, id := treeNativeStore(t)
+			o := reservationOwner(t, MinReservationLimit)
+			pub := tiFirstInstallPub(tiAuthoritySized(t, 512, nil), tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), nil)
+			var out tiOutcome
+			ev, err := fixtureImageCatalogFaultV1(s, mode, "main-eio", func() { out = tircCallPublicationV1(s, o, 0, pub) })
+			entryTerminalV1(t, s, o, out, CommitTruthUnknown, UpdateStageCommitMayHaveCrossed)
+			mustEnvironment(t, err)
+			tircAssertReadbackIOV1(t, s, out.r)
+			ce := thcAssertCommitUnknown(t, out.r, true)
+			treeNativeError(t, ce.Cause, operationUpdate, EngineCapacity, 28, expectedNativeDiagnostic(28), nil)
+			if ev.drift != 1 || ev.commits != 1 || ev.gets != 1 {
+				t.Fatal(ev)
+			}
+			entryRefuseOpenV1(t, path, id)
+		})
+	}
+}
+
+func TestTreeImageEntryOriginalCatalogSourceV1(t *testing.T) {
+	for _, site := range []string{"io", "surplus", "handles"} {
+		t.Run(site, func(t *testing.T) {
+			s, path, id := treeNativeStore(t)
+			o := reservationOwner(t, MinReservationLimit)
+			if site == "surplus" {
+				mustEnvironment(t, fixtureImageMainRowV1(s))
+			}
+			if site == "handles" { // Both named families exist and are empty, but neither resolves to its expected handle.
+				s.dbis[3], s.dbis[4] = s.dbis[4], s.dbis[3]
+			}
+			pub := tiFirstInstallPub(tiAuthoritySized(t, 512, nil), tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), nil)
+			replay := 0
+			pub.Replay = func(*Reader, func(TreeImageRecordV1) error) error { replay++; return errors.New("unexpected replay") }
+			var out tiOutcome
+			var counts SelectedDamageEvidence
+			var probeErr error
+			ev, err := fixtureImageCatalogFaultV1(s, 12, "original-eio", func() {
+				counts, probeErr = FixtureSelectedDamage(s, o, SelectedDamageProbeOnly, 0, nil, func() { out = tircCallPublicationV1(s, o, 1, pub) })
+			})
+			entryTerminalV1(t, s, o, out, CommitTruthOld, UpdateStagePrewrite)
+			mustEnvironment(t, errors.Join(err, probeErr))
+			if site == "io" {
+				treeNativeError(t, out.r.err, operationUpdate, EngineIO, codeEIO, expectedNativeDiagnostic(codeEIO), nil)
+				if ev.gets != 1 {
+					t.Fatal(ev)
+				}
+			} else {
+				treeNativeIntegrity(t, out.r.err, operationUpdate, nil)
+				if ev.gets != 0 {
+					t.Fatal(ev)
+				}
+			}
+			if replay != 0 || counts.BeginOld != 1 || counts.BeginWrite != 0 || ev.commits != 0 || ev.aborts != 1 {
+				t.Fatal(counts, ev)
+			}
+			if site == "surplus" {
+				entryRefuseOpenV1(t, path, id)
+			} else {
+				r, err := OpenTreeV1(path, environmentConfig(), id)
+				mustEnvironment(t, err)
+				mustEnvironment(t, r.Close())
+			}
+		})
+	}
+}
+
+func TestTreeImageEntryWriteCatalogHandlesV1(t *testing.T) {
+	s, _, id := treeNativeStore(t)
+	o := reservationOwner(t, MinReservationLimit)
+	pub := tiFirstInstallPub(tiAuthoritySized(t, 512, nil), tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), nil)
+	replay := pub.Replay
+	passes := 0
+	pub.Replay = func(r *Reader, yield func(TreeImageRecordV1) error) error {
+		passes++
+		err := replay(r, yield)
+		if passes == 1 { // The directory and all row counts remain intact. Only the handles captured by the writer differ.
+			s.dbis[3], s.dbis[4] = s.dbis[4], s.dbis[3]
+		}
+		return err
+	}
+	var out tiOutcome
+	obs, err := FixtureSelectedDamage(s, o, SelectedDamageProbeOnly, 0, nil, func() { out = tircCallPublicationV1(s, o, 0, pub) })
+	entryTerminalV1(t, s, o, out, CommitTruthOld, UpdateStagePrewrite)
+	mustEnvironment(t, err)
+	treeNativeError(t, out.r.err, operationUpdate, EngineStateMismatch, codeProblem, "OLD/write snapshot mismatch", nil)
+	if obs.BeginWrite != 1 || obs.Commits != 0 || passes != 2 {
+		t.Fatal(obs, passes)
+	}
+}
+
+func TestTreeImageEntryLateSourceV1(t *testing.T) {
+	for _, mode := range []uint32{14, 13, 7, 3} {
+		for _, site := range []string{"catalog-io", "headers", "meta-count", "evidence-io", "identity", "lag-binding"} {
+			t.Run(fmt.Sprintf("%d/%s", mode, site), func(t *testing.T) {
+				var s *Store
+				var o *OperationReservationOwner
+				var key, value, evidence []byte
+				var pub TreeImagePublicationV1
+				switch site {
+				case "catalog-io", "headers", "meta-count":
+					store, _, id := treeNativeStore(t)
+					s, o = store, reservationOwner(t, MinReservationLimit)
+					pub = tiFirstInstallPub(tiAuthoritySized(t, 512, nil), tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), nil)
+					if site == "meta-count" {
+						key, value = tiMetaKey9(0x10, 9), make([]byte, 16)
+					}
+				default:
+					f := newEntryPairV1(t)
+					s, o = f.s, f.o
+					evidence, _ = entryAssuranceV1(t, f, 3, "")
+					pub = tircPublicationV1(1, f.next, 1, []treeImageRecordLaw{tircCounterRec(13, 14, false, make([]byte, 16))}, nil)
+					switch site {
+					case "identity":
+						key, value = []byte{3}, bytes.Repeat([]byte{9}, 32)
+					case "lag-binding":
+						key, value = tiMetaKey9(0x11, 8), thcEncodeBinding(t, f.active[0].binding)
+					}
+				}
+				var out tiOutcome
+				var obs SelectedDamageEvidence
+				var probeErr error
+				ev, err := fixtureImageLateV1(s, mode, evidence, key, value, site == "headers", func() {
+					obs, probeErr = FixtureSelectedDamage(s, o, SelectedDamageProbeOnly, 0, nil, func() { out = tircCallPublicationV1(s, o, 0, pub) })
+				})
+				truth, stage := CommitTruthOld, entryPhaseStageV1(mode)
+				cross := mode == 3 || mode == 7
+				if cross {
+					truth = CommitTruthUnknown
+				}
+				entryTerminalV1(t, s, o, out, truth, stage)
+				mustEnvironment(t, errors.Join(err, probeErr))
+				drift := uint32(0)
+				if key != nil || site == "headers" {
+					drift = 1
+				}
+				gets, commits := uint32(1), uint32(0)
+				if cross {
+					commits = 1
+					tircAssertReadbackIOV1(t, s, out.r)
+					ce := thcAssertCommitUnknown(t, out.r, true)
+					treeNativeError(t, ce.Cause, operationUpdate, EngineCapacity, 28, expectedNativeDiagnostic(28), nil)
+				} else if drift == 1 {
+					gets = 0
+					diag := "OLD/write snapshot mismatch"
+					if mode == 13 {
+						diag = "final update image mismatch"
+					}
+					treeNativeError(t, out.r.err, operationUpdate, EngineStateMismatch, codeProblem, diag, nil)
+				} else {
+					treeNativeError(t, out.r.err, operationUpdate, EngineIO, codeEIO, expectedNativeDiagnostic(codeEIO), nil)
+				}
+				if ev.gets != gets || ev.commits != commits || ev.drift != drift || obs.BeginWrite != 1 || obs.BeginRead != uint64(commits) || ev.aborts != 1 {
+					t.Fatalf("actual %+v write/read=%d/%d, want get/commit/drift=%d/%d/%d", ev, obs.BeginWrite, obs.BeginRead, gets, commits, drift)
+				}
+			})
+		}
+	}
+}
+
+func TestTreeImageEntryAbsentDispatchV1(t *testing.T) {
+	for _, site := range []string{"intact", "surplus", "bad-descriptor"} {
+		damage := site != "intact"
+		t.Run(site, func(t *testing.T) {
+			s, _, id := treeNativeStore(t)
+			o := reservationOwner(t, MinReservationLimit)
+			if damage {
+				mustEnvironment(t, fixtureImageMainRowV1(s))
+			}
+			replays := 0
+			pub := tiFirstInstallPub(tircEncode(t, tircChunkOld()), tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &replays)
+			if site == "bad-descriptor" {
+				pub.RecordLimit = 0
+			}
+			var out tiOutcome
+			ev, err := FixtureSelectedDamage(s, o, SelectedDamageProbeOnly, 0, nil, func() { out = tircCallPublicationV1(s, o, 1, pub) })
+			if site == "surplus" {
+				entryTerminalV1(t, s, o, out, CommitTruthOld, UpdateStagePrewrite)
+				treeNativeIntegrity(t, out.r.err, operationUpdate, nil)
+			} else {
+				entryNextOpenV1(t, entryPairV1{s: s, o: o})
+				out.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
+				tiInvalidBatch(t, out.r.err)
+			}
+			mustEnvironment(t, err)
+			if replays != 0 || ev.BeginWrite != 0 || ev.Commits != 0 || ev.OldAborts != 1 {
+				t.Fatal(replays, ev)
+			}
+		})
 	}
 }
