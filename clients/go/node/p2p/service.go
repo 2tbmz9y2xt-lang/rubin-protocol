@@ -173,9 +173,10 @@ type peer struct {
 
 	writeMu       sync.Mutex
 	writeTerminal atomic.Bool
-	// directWriteTerminal records, under writeMu, that a frame write reached the connection and returned a
-	// result that retires the stream. It is never cleared; the block re-request and the IMAGE request read
-	// it with writeMu held and refuse before their first connection call.
+	// directWriteTerminal records, under writeMu, that a frame write left the stream unusable for another
+	// frame: it returned a result that retires the stream after reaching the connection, or it unwound with a
+	// frame incomplete or a connection Write not returned. It is never cleared; the block re-request and the
+	// IMAGE request read it with writeMu held and refuse before their first connection call.
 	directWriteTerminal bool
 
 	compactMu sync.Mutex

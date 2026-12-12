@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"runtime"
 	"sync"
 	"syscall"
 	"testing"
@@ -19,8 +20,9 @@ import (
 )
 
 // blockRetryConn records every write, write deadline and Close under mu. writeHook, when set,
-// replaces the default write (forward to Conn, or succeed when Conn is nil); closeHook runs on
-// every Close and closed is closed by the first one. The existing scriptedConn is unsynchronized
+// replaces the default write (forward to Conn, or succeed when Conn is nil); deadlineHook, when
+// set, receives the 1-based number of the write deadline call and its error fails that call;
+// closeHook runs on every Close and closed is closed by the first one. The existing scriptedConn is unsynchronized
 // and counts no Close, and the waiter writes from its own goroutine.
 type blockRetryConn struct {
 	net.Conn
@@ -31,6 +33,8 @@ type blockRetryConn struct {
 	closed    chan struct{}
 	writeHook func([]byte) (int, error)
 	closeHook func()
+
+	deadlineHook func(call int) error
 }
 
 func newBlockRetryConn(inner net.Conn) *blockRetryConn {
@@ -54,7 +58,13 @@ func (c *blockRetryConn) Write(b []byte) (int, error) {
 func (c *blockRetryConn) SetWriteDeadline(deadline time.Time) error {
 	c.mu.Lock()
 	c.deadlines = append(c.deadlines, deadline)
+	hook, call := c.deadlineHook, len(c.deadlines)
 	c.mu.Unlock()
+	if hook != nil {
+		if err := hook(call); err != nil {
+			return err
+		}
+	}
 	if c.Conn != nil {
 		return c.Conn.SetWriteDeadline(deadline)
 	}
@@ -577,6 +587,60 @@ func TestBlockRetrySend(t *testing.T) {
 		written, closes := conn.snapshot()
 		require(t, bytes.Equal(written, blockRetryFrame(hash)) && closes == 0 && slot.phase == blockRetrySent, "written=%x closes=%d phase=%d, want one getdata frame, no Close, SENT", written, closes, slot.phase)
 		requireReturned(t, lifecycleClose(p.service), "Close")
+	})
+	for _, tc := range []struct {
+		name          string
+		goexit, inErr bool
+	}{
+		{"write_panic_refuses_the_next", false, false},
+		{"write_exit_refuses_the_next", true, false},
+		{"error_text_panic_still_closes", false, true},
+		{"error_text_exit_still_closes", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, conn := blockRetryPeer(blockRetryService(t, nil), "block-retry-peer")
+			wantCalls := [3]int{1, 1, 0}
+			conn.writeHook = func([]byte) (int, error) { imageUnwinder(tc.goexit)(); return 0, nil }
+			if tc.inErr {
+				wantCalls[2] = 1
+				conn.writeHook = func([]byte) (int, error) { return 0, &imageTextHookError{imageUnwinder(tc.goexit)} }
+			}
+			slot := &blockRetrySlot{hash: hash, ctx: t.Context(), deadline: time.Now().Add(time.Hour)}
+			unwound := goBodyUnwound(func() error { p.sendBlockRetry(slot); return nil })
+			requireImageUnwindValue(t, awaitImageResult(t, unwound, "re-request that unwinds"), tc.goexit)
+			conn.mu.Lock()
+			conn.writeHook = nil
+			conn.mu.Unlock()
+			require(t, !directRetry(t, p, hash), "re-request after the unwound one completed a send")
+			state := p.snapshotState()
+			require(t, conn.socketCalls() == wantCalls && state.LastError == "" && slot.phase == blockRetryWaiting,
+				"write deadlines, writes and closes %v, lastError=%q, phase=%d; want %v, no recorded error, WAITING", conn.socketCalls(), state.LastError, slot.phase, wantCalls)
+			requireReturned(t, lifecycleClose(p.service), "Close")
+		})
+	}
+	t.Run("exit_in_body_retirement_after_write_error", func(t *testing.T) {
+		f := newBodyTestFixture(t, 0)
+		f.round(t, bodyTestLimits(), 0)
+		round := f.imageTestFixture.round(t, imageTestLimits(), 0)
+		p := f.peers[0]
+		blockRetryService(t, f.s)
+		f.wires[0].armStallAfter(0).release <- syscall.EPIPE
+		f.clock.onReadFrom(".(*Service).sampleBodyCutoff", func(time.Time) time.Time { runtime.Goexit(); return time.Time{} })
+		leases := f.leases()
+		slot := armBlockRetrySlot(t, p, hash, blockRetryReleased(), time.Now())
+		waitBlockRetryDone(t, slot, "waiter that exits in the body retirement")
+		p.retryMu.Lock()
+		current, phase := p.retry, slot.phase
+		p.retryMu.Unlock()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		next := requestWithin(lifecycleWatchdog/2, round, ctx, f.ids[0], 1, imageTestByteLimit)
+		requireImageResult(t, next, 1, 1, net.ErrClosed, "IMAGE request after the re-request exited in the body retirement")
+		require(t, current == nil && phase == blockRetryWaiting && f.leases() == leases, "slot=%v phase=%d leases=%d, want no slot, WAITING, %d leases", current != nil, phase, f.leases(), leases)
+		requireEqual(t, f.conns[0].socketCalls(), [3]int{1, 1, 1}, "write deadlines, writes and closes after the IMAGE request")
+		f.requireFault(t, 0, 1, syscall.EPIPE.Error(), "after the IMAGE request")
+		require(t, p.writeMu.TryLock(), "writer mutex held after the re-request exited in the body retirement")
+		p.writeMu.Unlock()
 	})
 	t.Run("terminal_at_wake", func(t *testing.T) {
 		h := newTestHarness(t, 1, "127.0.0.1:0", nil)

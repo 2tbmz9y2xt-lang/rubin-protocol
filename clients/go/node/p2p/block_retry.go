@@ -128,7 +128,9 @@ func (p *peer) runBlockRetry(slot *blockRetrySlot, timer *time.Timer) {
 // checked only at that first check, before the acquisition, so a latch set later may let this
 // one getdata go, as may a cancellation after the recheck. Any error from the frame write,
 // including its own deadline checks, is a send failure: the writer mutex is released first,
-// then the error is recorded with setLastError and only this connection is closed.
+// then the error is recorded with setLastError and only this connection is closed, also when
+// the frame write unwinds after that error. The writer mutex is released when the frame write
+// unwinds; an unwind with no frame error records nothing and closes nothing.
 func (p *peer) sendBlockRetry(slot *blockRetrySlot) bool {
 	if slot.ctx.Err() != nil || p.service.cfg.SyncEngine.TerminalFaulted() {
 		return false
@@ -141,12 +143,15 @@ func (p *peer) sendBlockRetry(slot *blockRetrySlot) bool {
 		return false
 	}
 	body := append([]byte{MSG_BLOCK}, slot.hash[:]...)
+	var err error
+	defer func() {
+		if err != nil {
+			p.closeFailedDirectWrite(err)
+		}
+	}()
 	// The slot deadline can only shorten the frame's own budget (RUBIN_L1_P2P_AUX.md Section 2.1).
-	err := p.writePostHandshakeFrame(messageGetData, body, earlierDeadline(slot.deadline, time.Now().Add(frameBudgetDuration(uint64(len(body))))))
-	p.writeMu.Unlock()
+	p.writeDirectFrame(messageGetData, body, earlierDeadline(slot.deadline, time.Now().Add(frameBudgetDuration(uint64(len(body))))), &err)
 	if err != nil {
-		p.setLastError(err.Error())
-		_ = p.conn.Close()
 		return false
 	}
 	p.retryMu.Lock()

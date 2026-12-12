@@ -157,9 +157,6 @@ func (w *imageWire) write(b []byte) (int, error) {
 		close(stall.entered)
 		select {
 		case err := <-stall.release:
-			if err == errImageWritePanic { //nolint:errorlint // The sentinel itself selects the panic.
-				panic(imageUnwindSentinel)
-			}
 			if err != nil {
 				return 0, err
 			}
@@ -387,6 +384,25 @@ func (f *imageTestFixture) failOptionalWrite(t *testing.T, session int) {
 	t.Helper()
 	f.wires[session].armStallAfter(0).release <- syscall.EPIPE
 	requireEqual[error](t, f.peers[session].sendOptional(messageGetAddr, nil), syscall.EPIPE, "optional frame failed by the connection")
+}
+
+// requireFirstHeaderOnly requires the session's stream to be empty or, with header set, to hold exactly the frame
+// header of the first expected query and nothing after it.
+func (f *imageTestFixture) requireFirstHeaderOnly(t *testing.T, session int, header bool) {
+	t.Helper()
+	cfg := f.s.cfg.PeerRuntimeConfig
+	reader := bytes.NewReader(f.wires[session].bytes())
+	if header {
+		got, err := readFrameHeader(reader, networkMagic(cfg.Network), cfg.MaxMessageSize)
+		must(t, err, "readFrameHeader for the first frame")
+		require(t, isImageRequestCommand(got.Command), "first frame header command = %q, want getutxoimg", got.Command)
+		requireEqual(t, got.Size, uint32(120), "first frame header payload size")
+		payload, ok := consensus.EncodeUTXOImageRequest(expectedImageQuery(1, 1))
+		require(t, ok, "first expected query does not encode")
+		checksum := sha3.Sum256(payload[:])
+		requireEqual(t, got.Checksum, [4]byte(checksum[:4]), "first frame header payload checksum")
+	}
+	requireEqual(t, reader.Len(), 0, "bytes after the first frame header")
 }
 
 func (f *imageTestFixture) failedOnClosed(t *testing.T, round *ImageRound, session int, start byte, wantID uint64) {
@@ -1946,31 +1962,19 @@ func testImageFailedWrite(t *testing.T) {
 			f.onClose(0, func() {
 				inHook = requestWithin(lifecycleWatchdog/2, round, context.Background(), f.ids[0], 2, imageTestByteLimit)
 			})
-			c, free := newImageHookCtx(), false
-			c.onStop = func() {
+			free := false
+			writeErr := &imageTextHookError{sync.OnceFunc(func() {
 				if free = f.peers[0].writeMu.TryLock(); free {
 					f.peers[0].writeMu.Unlock()
 				}
-			}
-			f.wires[0].armStallAfter(skip).release <- errImageScriptedWrite
-			requireImageResult(t, f.request(round, c, 0, 1), 1, 1, errImageScriptedWrite, "failed write")
+			})}
+			f.wires[0].armStallAfter(skip).release <- writeErr
+			requireEqual(t, f.request(round, context.Background(), 0, 1), imageResult{expectedImageQuery(1, 1), writeErr}, "failed write")
 			requireImageResult(t, inHook, 2, 2, net.ErrClosed, "request on the same session in the close hook")
 			require(t, free, "writeMu held in the post-write section of the failed write")
-			cfg := f.s.cfg.PeerRuntimeConfig
-			reader, magic := bytes.NewReader(f.wires[0].bytes()), networkMagic(cfg.Network)
-			if skip != 0 {
-				header, err := readFrameHeader(reader, magic, cfg.MaxMessageSize)
-				must(t, err, "readFrameHeader for the failed write")
-				require(t, isImageRequestCommand(header.Command), "failed write header command = %q, want getutxoimg", header.Command)
-				requireEqual(t, header.Size, uint32(120), "failed write header payload size")
-				payload, ok := consensus.EncodeUTXOImageRequest(expectedImageQuery(1, 1))
-				require(t, ok, "first expected query does not encode")
-				checksum := sha3.Sum256(payload[:])
-				requireEqual(t, header.Checksum, [4]byte(checksum[:4]), "failed write header payload checksum")
-			}
-			requireEqual(t, reader.Len(), 0, "bytes after the failed write")
+			f.requireFirstHeaderOnly(t, 0, skip != 0)
 			requireEqual(t, f.conns[0].socketCalls(), [3]int{1 + skip, 1 + skip, 1}, "write deadlines, writes and closes after the request in the close hook")
-			f.requireFault(t, 0, 1, errImageScriptedWrite.Error(), "after the failed write")
+			f.requireFault(t, 0, 1, "image test write failure", "after the failed write")
 		})
 	}
 	t.Run("a failed write with a second request held on the session", testImageFailedWriteWithHeldRequest)

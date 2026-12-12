@@ -2034,7 +2034,7 @@ func checkReplyWriteFailure(t *testing.T, delayedLookup bool) {
 func checkReplyStagedUnwind(t *testing.T, name string) {
 	l := imageReplyLimits()
 	l.Global.HolderBytes = 128
-	f, r := newReplyRound(t, 1, replyEmptyAnchor, l, true)
+	f, r := newReplyRound(t, 2, replyEmptyAnchor, l, true)
 	h := [32]byte{0x63}
 	prior := f.positiveEmpty(r, 0, 1, 1, h)
 	f.requireToken(prior, r, 0, h, true)
@@ -2071,7 +2071,10 @@ func checkReplyStagedUnwind(t *testing.T, name string) {
 		held := imageReplyQuery(replyEmptyAnchor, 2, 2, replyLimit)
 		requireReplyRange(t, f.requireReceive(r, held, "", nil), consensus.UTXOImageRange{Terminal: true}, true)
 	}
-	f.requireToken(f.positiveEmpty(r, 0, q.RequestID+1, 4, h), r, 0, h, true)
+	next, calls := imageReplyQuery(replyEmptyAnchor, q.RequestID+1, 4, replyLimit), f.workers[0].conn.socketCalls()
+	requireReplySent(t, goReplySend(r, t.Context(), f.ids[0], next, h), next, net.ErrClosed)
+	requireEqual(t, f.workers[0].conn.socketCalls(), calls, "write deadlines, writes and closes of the probe after the interrupted write")
+	f.requireToken(f.positiveEmpty(r, 1, 1, 5, h), r, 1, h, true)
 }
 
 func requireReplyOutcome(f *imageReplyFixture, r *ImageRound, q consensus.UTXOImageQuery, want imageOutcome, command string, token bool) *imageOutcome {

@@ -13,6 +13,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -970,6 +972,8 @@ func testImageTerminalHooks(t *testing.T) {
 	for _, terminal := range []string{"peer exit", "round close", "service close", "receive pass"} {
 		t.Run(terminal, inImageBubble(func(t *testing.T) { checkImageTerminalHooks(t, terminal) }))
 	}
+	t.Run("write failure", func(t *testing.T) { checkImageTransportEndHooks(t, false) })
+	t.Run("write refusal", func(t *testing.T) { checkImageTransportEndHooks(t, true) })
 	t.Run("Done notification after service close", inImageBubble(testImageDoneNotificationAfterClose))
 	t.Run("Done notifications stop on close", testImageDoneSignalsStopOnClose)
 	t.Run("Done closes during registration", testImageDoneDuringRegistration)
@@ -1107,6 +1111,44 @@ func checkImageTerminalHooks(t *testing.T, terminal string) {
 	checkImageInertHooks(t, f, round, terminal, ctx, owner)
 	requireEqual(t, inst.ref.Load(), (*imageInstance)(nil), "retired callback instance")
 	requireEqual(t, inst.timer.Stop(), false, "directly owned timer stopped at retirement")
+}
+
+// checkImageTransportEndHooks ends a request by its own failed write, or by the refusal behind another frame's failed
+// write, under contexts whose stop re-enters Receive for an unassigned start and counts a Receive that could not
+// return while the stop ran.
+func checkImageTransportEndHooks(t *testing.T, refused bool) {
+	f := newImageTestFixture(t, 2)
+	ctx, owner := newImageHookCtx(), newImageHookCtx()
+	round := f.roundCtx(t, owner, imageTestLimits(), 0)
+	var stops, blocked atomic.Int32
+	stop := func() {
+		stops.Add(1)
+		if _, returned := receiveWithin(goTakeImage(round, t.Context(), 9), lifecycleSettle); !returned {
+			blocked.Add(1)
+		}
+	}
+	ctx.onStop, owner.onStop = stop, stop
+	want := error(net.ErrClosed)
+	if refused {
+		f.failOptionalWrite(t, 0)
+	} else {
+		want = syscall.EPIPE
+		f.wires[0].armStallAfter(0).release <- want
+	}
+	leases := f.leases()
+	requireImageResult(t, f.request(round, ctx, 0, 1), 1, 1, want, "request ended by the transport")
+	require(t, stops.Load() == 0, "context stop calls at the transport end = %d, Receive blocked in %d of them; want no call", stops.Load(), blocked.Load())
+	requireEqual(t, f.leases(), leases, "Service leases after the transport end")
+	usage := imageUsage(0, 1, 1, 1, 0)
+	f.requireUsage(t, round, 0, usage, usage, "after the transport end")
+	replacement := f.round(t, imageTestLimits(), 1)
+	inst := f.admitted(t, replacement, t.Context(), 1, 1, 1)
+	reads, contextReads := f.clock.readCount(), imageContextReads(ctx, owner)
+	requireEqual(t, [2]int{ctx.endAndRun(context.Canceled), owner.endAndRun(context.Canceled)}, [2]int{1, 1}, "retained context functions run after the transport end")
+	requireQueryResult(t, f.request(replacement, t.Context(), 1, 1), consensus.UTXOImageQuery{}, errImageAssignmentCurrent, "Request for the replaced start after the late callbacks")
+	f.requireEnd(t, inst, nil, "replacement after the late callbacks")
+	requireEqual(t, imageContextReads(ctx, owner), contextReads, "caller context Done, Err and Value reads by the late callbacks")
+	requireEqual(t, f.clock.readCount(), reads+1, "clock reads after the late callbacks: the refused Request only")
 }
 
 func imageContextReads(ctx, owner *imageHookCtx) [2][3]int64 {
