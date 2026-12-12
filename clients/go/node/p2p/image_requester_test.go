@@ -1977,6 +1977,7 @@ func testImageFailedWrite(t *testing.T) {
 	t.Run("a frame refused by the message size cap before its first byte", func(t *testing.T) {
 		f := newImageTestFixture(t, 1)
 		f.s.cfg.PeerRuntimeConfig.MaxMessageSize = 119
+		f.peers[0].conn = &bodyTrackedConn{Conn: f.conns[0]} // the wrapper a session's connection runs in; its Close marks the connection closed
 		round := f.round(t, imageTestLimits(), 0)
 		for id := uint64(1); id <= 2; id++ {
 			got := f.request(round, context.Background(), 0, byte(id))

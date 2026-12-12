@@ -229,7 +229,12 @@ func heldLocks(p *peer) (held string) {
 			TryLock() bool
 			Unlock()
 		}
-	}{{"writer", &p.writeMu}, {"state", &p.stateMu}, {"retry", &p.retryMu}, {"peers", &p.service.peersMu}, {"requester", &p.service.imageRequester.mu}} {
+	}{
+		{"writer", &p.writeMu}, {"state", &p.stateMu}, {"compact", &p.compactMu}, {"retry", &p.retryMu},
+		{"peers", &p.service.peersMu}, {"quota", &p.service.peerQuotaLocksMu}, {"lifecycle", &p.service.lifecycleMu},
+		{"dial", &p.service.dialMu}, {"reconnect", &p.service.reconnectMu}, {"chain", &p.service.chainMu},
+		{"image requester", &p.service.imageRequester.mu}, {"body requester", &p.service.bodyRequester.mu},
+	} {
 		if !lock.mu.TryLock() {
 			held += lock.name + " "
 			continue
