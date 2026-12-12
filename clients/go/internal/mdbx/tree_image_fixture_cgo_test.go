@@ -2376,13 +2376,7 @@ func TestTreeImageEntryOriginPrecedenceV1(t *testing.T) {
 					o = reservationFilled(t, remaining)
 				}
 				good := tiCgoStream(t, id, [32]byte{1}, [32]byte{2})
-				pair := good[5]
-				if variant != "matching" {
-					pair.Rows[1].Literal = tiPreGenesisBinding(t, id, [32]byte{1}, [32]byte{})
-					if variant == "equal-foreign" {
-						pair.Rows[0].Literal = bytes.Clone(pair.Rows[1].Literal)
-					}
-				}
+				pair := tiFinalBindingPairV1(t, id, good, variant)
 				pass := 0
 				var refusal error
 				pub := tiFirstInstallPub(auth, good, nil)
@@ -2503,76 +2497,115 @@ func tiTargetDiskV1(t *testing.T, path string, auth []byte, targets [2][]byte, e
 	}
 }
 
-// Mode 7 breaks the write transaction, then applies the existing tip-drift
-// fixture. Direct its fixture-only DBI slot at meta without changing Store handles.
-func tiOldTargetDriftV1(t *testing.T, s *Store, key []byte, run func()) {
+type tiInstallV1 struct {
+	store  *Store
+	path   string
+	id     [32]byte
+	owner  *OperationReservationOwner
+	pub    TreeImagePublicationV1
+	passes int
+	out    tiOutcome
+}
+
+func tiNewInstallV1(t *testing.T, auth []byte, chain, genesis [32]byte) *tiInstallV1 {
+	t.Helper()
+	s, path, id := treeNativeStore(t)
+	f := &tiInstallV1{store: s, path: path, id: id, owner: reservationOwner(t, MinReservationLimit)}
+	f.pub = tiFirstInstallPub(auth, tiCgoStream(t, id, chain, genesis), &f.passes)
+	return f
+}
+
+func tiPrunedInstallV1(t *testing.T) *tiInstallV1 {
+	t.Helper()
+	return tiNewInstallV1(t, tiQualified(t, StorageProfilePrunedV1), [32]byte{1}, [32]byte{2})
+}
+
+func (f *tiInstallV1) run() {
+	f.out = tircCallPublicationV1(f.store, f.owner, 0, f.pub)
+}
+
+// Seed ordered rows in separate writer transactions after the original census.
+func (f *tiInstallV1) seedOnFirstReplay(rows ...fixtureRawRow) {
+	replay := f.pub.Replay
+	f.pub.Replay = func(r *Reader, yield func(TreeImageRecordV1) error) error {
+		if f.passes == 0 {
+			arm := &Store{env: f.store.env, dbis: f.store.dbis}
+			for _, row := range rows {
+				if err := fixtureSeedPrefixRawRow(arm, row.dbi, row.key, row.value); err != nil {
+					return err
+				}
+			}
+		}
+		return replay(r, yield)
+	}
+}
+
+// Redirect the tip fixture's local slot without changing the Store's handles.
+func tiOldTargetDriftV1(t *testing.T, s *Store, rank uint8, key []byte, run func()) {
 	t.Helper()
 	arm := &Store{env: s.env, dbis: s.dbis}
-	arm.dbis[2] = s.dbis[0]
-	_, err := fixtureTipCursor(arm, 1, 999, 0, 0, func() { mustEnvironment(t, fixtureTipDrift(key, []byte{0x7f}, true)); run() })
+	arm.dbis[2] = s.dbis[rank]
+	_, err := fixtureTipCursor(arm, 1, 999, 0, 0, func() {
+		mustEnvironment(t, fixtureTipDrift(key, []byte{0x7f}, true))
+		run()
+	})
 	mustEnvironment(t, err)
+}
+
+func tiCensusDriftV1(t *testing.T, f *tiInstallV1, arm *Store, mode uint32, rank uint8, key []byte) ([]byte, uint32) {
+	t.Helper()
+	var ev fixtureLargeEvidence
+	var calls uint32
+	run := func() {
+		var err error
+		ev, err = fixtureLargeFault(arm, mode, rank, key, func() {
+			f.run()
+			calls = fixtureLargeNativeCalls()
+		})
+		mustEnvironment(t, err)
+	}
+	if mode == 7 {
+		tiOldTargetDriftV1(t, arm, rank, key, run)
+	} else {
+		run()
+	}
+	tiCensusPhaseV1(t, f, mode)
+	var commits uint32
+	if mode == 6 || mode == 7 {
+		commits = 1
+	}
+	if ev.drift != 1 || ev.commits != commits {
+		t.Fatal(ev)
+	}
+	if mode == 6 {
+		return f.pub.Authority, calls
+	}
+	return nil, calls
 }
 
 func TestTreeImageEntryTargetAbsenceV1(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		mode  uint32
-		stage UpdateStage
-		pass  int
-	}{{"P2", 14, UpdateStagePrewrite, 2}, {"P4", 13, UpdateStageWriteStartedDefinitelyPrecommit, 4}, {"P5-old", 7, UpdateStageCommitMayHaveCrossed, 5}, {"P5-new", 6, UpdateStageCommitMayHaveCrossed, 5}} {
+		name string
+		mode uint32
+	}{{"P2", 14}, {"P4", 13}, {"P5-old", 7}, {"P5-new", 6}} {
 		for i := range 2 {
 			t.Run(fmt.Sprintf("%s/gen%d", tc.name, i+3), func(t *testing.T) {
-				s, path, id := treeNativeStore(t)
-				o := reservationOwner(t, MinReservationLimit)
-				auth := tiQualified(t, StorageProfilePrunedV1)
-				passes := 0
-				pub := tiFirstInstallPub(auth, tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &passes)
-				key := tiMetaKey9(0x11, uint64(i+3))
-				var out tiOutcome
-				var ev fixtureLargeEvidence
-				run := func() {
-					var err error
-					ev, err = fixtureLargeFault(s, tc.mode, 0, key, func() { out = tircCallPublicationV1(s, o, 0, pub) })
-					mustEnvironment(t, err)
-				}
-				if tc.mode == 7 {
-					tiOldTargetDriftV1(t, s, key, run)
-				} else {
-					run()
-				}
-				var diskAuth []byte
-				var targets [2][]byte
-				targets[i] = []byte{0x7f}
-				if tc.mode == 6 {
-					diskAuth = auth
-				}
-				if tc.mode == 13 {
-					targets[i] = nil // Drift in the writer rolls back.
-				}
-				if tc.pass == 5 {
-					entryTerminalV1(t, s, o, out, CommitTruthUnknown, tc.stage)
-					tircAssertCrossingCommitV1(t, s, out.r, CommitTruthUnknown, nil)
-					if ev.commits != 1 {
-						t.Fatal(ev)
-					}
-				} else {
-					entryTerminalV1(t, s, o, out, CommitTruthOld, tc.stage)
-					diag := "OLD/write snapshot mismatch"
-					if tc.mode == 13 {
-						diag = "final update image mismatch"
-					}
-					treeNativeError(t, out.r.err, operationUpdate, EngineStateMismatch, codeProblem, diag, nil)
-					if ev.commits != 0 {
-						t.Fatal(ev)
-					}
-				}
-				if passes != tc.pass || ev.drift != 1 {
-					t.Fatal(passes, ev)
-				}
-				tiTargetDiskV1(t, path, diskAuth, targets)
+				tiTargetDriftV1(t, tc.mode, i)
 			})
 		}
 	}
+}
+
+func tiTargetDriftV1(t *testing.T, mode uint32, slot int) uint32 {
+	t.Helper()
+	f := tiPrunedInstallV1(t)
+	auth, calls := tiCensusDriftV1(t, f, f.store, mode, 0, tiMetaKey9(0x11, uint64(slot+3)))
+	var targets [2][]byte
+	if mode != 13 { // Writer drift rolls back.
+		targets[slot] = []byte{0x7f}
+	}
+	tiTargetDiskV1(t, f.path, auth, targets)
+	return calls
 }
 
 // A mismatch in the second target must stop at its lookup, one get later
@@ -2580,20 +2613,7 @@ func TestTreeImageEntryTargetAbsenceV1(t *testing.T) {
 func TestTreeImageEntryFinalTargetLookupV1(t *testing.T) {
 	var calls [2]uint32
 	for i := range calls {
-		s, path, id := treeNativeStore(t)
-		o := reservationOwner(t, MinReservationLimit)
-		passes := 0
-		auth := tiQualified(t, StorageProfilePrunedV1)
-		pub := tiFirstInstallPub(auth, tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &passes)
-		var out tiOutcome
-		ev, err := fixtureLargeFault(s, 13, 0, tiMetaKey9(0x11, uint64(i+3)), func() { out = tircCallPublicationV1(s, o, 0, pub); calls[i] = fixtureLargeNativeCalls() })
-		mustEnvironment(t, err)
-		entryTerminalV1(t, s, o, out, CommitTruthOld, UpdateStageWriteStartedDefinitelyPrecommit)
-		treeNativeError(t, out.r.err, operationUpdate, EngineStateMismatch, codeProblem, "final update image mismatch", nil)
-		if passes != 4 || ev.commits != 0 || ev.drift != 1 {
-			t.Fatal(passes, ev)
-		}
-		tiTargetDiskV1(t, path, nil, [2][]byte{})
+		calls[i] = tiTargetDriftV1(t, 13, i)
 	}
 	if calls[1] != calls[0]+1 {
 		t.Fatalf("final target 3/4 native gets = %v, want one extra get for target 4", calls)
@@ -2606,37 +2626,31 @@ func TestTreeImageEntryTargetReadbackCauseV1(t *testing.T) {
 	// crossing, a real EIO on 4 is retained (commit ENOSPC stays primary).
 	for _, mode := range []uint32{6, 8, 29} {
 		t.Run(fmt.Sprint(mode), func(t *testing.T) {
-			s, path, id := treeNativeStore(t)
-			o := reservationOwner(t, MinReservationLimit)
-			auth := tiQualified(t, StorageProfilePrunedV1)
-			passes, gets := 0, 0
-			pub := tiFirstInstallPub(auth, tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &passes)
-			var out tiOutcome
+			f := tiPrunedInstallV1(t)
 			var targets [2][]byte
 			key := tiMetaKey9(0x11, 4)
 			if mode != 8 {
 				key = tiMetaKey9(0x11, 3)
 				targets[0] = []byte{0x7f}
 			}
-			_, err := FixturePairReadObservation(s, func(site uint32) {
-				if site == 1 && passes == 5 {
+			gets := 0
+			var ev fixtureLargeEvidence
+			_, err := FixturePairReadObservation(f.store, func(site uint32) {
+				if site == 1 && f.passes == 5 {
 					gets++
 				}
 			}, func() {
-				ev, err := fixtureLargeFault(s, mode, 0, key, func() { out = tircCallPublicationV1(s, o, 0, pub) })
+				var err error
+				ev, err = fixtureLargeFault(f.store, mode, 0, key, f.run)
 				mustEnvironment(t, err)
-				if mode == 29 && (ev.gets != 1 || ev.drift != 1) {
-					t.Fatalf("crossed target drift/range IO: %+v", ev)
-				}
-				if ev.commits != 1 {
-					t.Fatal(ev)
-				}
 			})
 			mustEnvironment(t, err)
-			entryTerminalV1(t, s, o, out, CommitTruthUnknown, UpdateStageCommitMayHaveCrossed)
-			ce := thcAssertCommitUnknown(t, out.r, mode != 6)
-			if mode != 6 {
-				treeNativeError(t, ce.ReadbackCause, operationUpdate, EngineIO, 5, "error 5", nil)
+			tiCrossedCauseV1(t, f, mode != 6)
+			if mode == 29 && (ev.gets != 1 || ev.drift != 1) {
+				t.Fatalf("crossed target drift/range IO: %+v", ev)
+			}
+			if ev.commits != 1 {
+				t.Fatal(ev)
 			}
 			want := 29
 			if mode == 6 {
@@ -2645,10 +2659,45 @@ func TestTreeImageEntryTargetReadbackCauseV1(t *testing.T) {
 			if gets != want {
 				t.Fatalf("crossed point reads=%d, want %d", gets, want)
 			}
-			tircAssertCrossingCommitV1(t, s, out.r, CommitTruthUnknown, ce.ReadbackCause)
-			tiTargetDiskV1(t, path, auth, targets)
+			tiTargetDiskV1(t, f.path, f.pub.Authority, targets)
 		})
 	}
+}
+
+func tiCrossedCauseV1(t *testing.T, f *tiInstallV1, wantIO bool) {
+	t.Helper()
+	entryTerminalV1(t, f.store, f.owner, f.out, CommitTruthUnknown, UpdateStageCommitMayHaveCrossed)
+	ce := thcAssertCommitUnknown(t, f.out.r, wantIO)
+	if wantIO {
+		treeNativeError(t, ce.ReadbackCause, operationUpdate, EngineIO, 5, "error 5", nil)
+	}
+	tircAssertCrossingCommitV1(t, f.store, f.out.r, CommitTruthUnknown, ce.ReadbackCause)
+	if f.passes != 5 {
+		t.Fatal(f.passes)
+	}
+}
+
+// A point read can fail on a different DBI from the preceding drift.
+func tiCrossedGetV1(t *testing.T, f *tiInstallV1, arm *Store, key []byte, drift *Store, driftKey []byte, targets [2][]byte) {
+	t.Helper()
+	var ev fixtureLargeEvidence
+	run := func() {
+		var err error
+		ev, err = fixtureLargeFault(arm, 8, 0, key, f.run)
+		mustEnvironment(t, err)
+	}
+	var wantDrift uint32
+	if drift != nil {
+		wantDrift = 1
+		tiOldTargetDriftV1(t, drift, 0, driftKey, run)
+	} else {
+		run()
+	}
+	tiCrossedCauseV1(t, f, true)
+	if ev.gets != 1 || ev.commits != 1 || ev.drift != wantDrift {
+		t.Fatal(ev)
+	}
+	tiTargetDiskV1(t, f.path, f.pub.Authority, targets)
 }
 
 // A successful lookup on generation 4 must not erase the first target's EIO.
@@ -2662,31 +2711,13 @@ func TestTreeImageEntryCrossedSecondTargetAfterMismatchV1(t *testing.T) {
 
 func tiTargetReadbackIOV1(t *testing.T, slot uint32) {
 	t.Helper()
-	s, path, id := treeNativeStore(t)
-	o := reservationOwner(t, MinReservationLimit)
-	auth := tiQualified(t, StorageProfilePrunedV1)
-	passes := 0
-	pub := tiFirstInstallPub(auth, tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &passes)
-	var out tiOutcome
-	var targets [2][]byte
-	run := func() {
-		ev, err := fixtureLargeFault(s, 8, 0, tiMetaKey9(0x11, uint64(3+slot)), func() { out = tircCallPublicationV1(s, o, 0, pub) })
-		mustEnvironment(t, err)
-		if ev.gets != 1 || ev.commits != 1 || ev.drift != slot || passes != 5 {
-			t.Fatalf("crossed target: %+v, passes=%d", ev, passes)
-		}
-	}
+	f := tiPrunedInstallV1(t)
+	key := tiMetaKey9(0x11, uint64(3+slot))
 	if slot == 1 {
-		targets[0] = []byte{0x7f}
-		tiOldTargetDriftV1(t, s, tiMetaKey9(0x11, 3), run)
-	} else {
-		run()
+		tiCrossedGetV1(t, f, f.store, key, f.store, tiMetaKey9(0x11, 3), [2][]byte{{0x7f}, nil})
+		return
 	}
-	entryTerminalV1(t, s, o, out, CommitTruthUnknown, UpdateStageCommitMayHaveCrossed)
-	ce := thcAssertCommitUnknown(t, out.r, true)
-	treeNativeError(t, ce.ReadbackCause, operationUpdate, EngineIO, 5, "error 5", nil)
-	tircAssertCrossingCommitV1(t, s, out.r, CommitTruthUnknown, ce.ReadbackCause)
-	tiTargetDiskV1(t, path, auth, targets)
+	tiCrossedGetV1(t, f, f.store, key, nil, nil, [2][]byte{})
 }
 
 // A real external native writer can add a row after the ORIGINAL census.
@@ -2694,43 +2725,10 @@ func tiTargetReadbackIOV1(t *testing.T, slot uint32) {
 func TestTreeImageEntryTargetWriterV1(t *testing.T) {
 	for _, tc := range []string{"clean", "foreign-binding", "empty-value", "later-EIO", "reached-EIO"} {
 		t.Run(tc, func(t *testing.T) {
-			s, path, id := treeNativeStore(t)
-			o := reservationOwner(t, MinReservationLimit)
-			auth := tiQualified(t, StorageProfilePrunedV1)
-			good := tiCgoStream(t, id, [32]byte{1}, [32]byte{2})
-			pub := tiFirstInstallPub(auth, good, nil)
-			passes := 0
-			var targets [2][]byte
-			if tc != "clean" {
-				targets[0] = tiPreGenesisBinding(t, id, [32]byte{1}, [32]byte{99})
-			}
-			if tc == "empty-value" {
-				targets[0] = []byte{}
-			}
-			if tc == "reached-EIO" {
-				targets[0] = nil
-			}
+			f := tiPrunedInstallV1(t)
+			targets := tiWriterTargetsV1(t, f, tc)
 			if tc == "later-EIO" || tc == "reached-EIO" {
-				targets[1] = []byte{1}
-			}
-			pub.Replay = func(_ *Reader, yield func(TreeImageRecordV1) error) error {
-				passes++
-				if passes == 1 {
-					writer := &Store{env: s.env, dbis: s.dbis}
-					for i, value := range targets {
-						if value != nil {
-							if err := fixtureSeedPrefixRawRow(writer, TreeSchemaV1DBIs()[0], tiMetaKey9(0x11, uint64(i+3)), value); err != nil {
-								return err
-							}
-						}
-					}
-				}
-				return tiYieldStream(good, yield)
-			}
-			var out tiOutcome
-			run := func() { out = tircCallPublicationV1(s, o, 0, pub) }
-			if tc == "later-EIO" || tc == "reached-EIO" {
-				ev, err := fixtureLargeFault(s, 34, 0, tiMetaKey9(0x11, 4), run)
+				ev, err := fixtureLargeFault(f.store, 34, 0, tiMetaKey9(0x11, 4), f.run)
 				mustEnvironment(t, err)
 				var want uint32
 				if tc == "reached-EIO" {
@@ -2740,30 +2738,52 @@ func TestTreeImageEntryTargetWriterV1(t *testing.T) {
 					t.Fatal(ev)
 				}
 			} else {
-				run()
+				f.run()
 			}
 			if tc == "clean" {
-				tiNextPlannerV1(t, s, o)
-				tircAssertCommittedV1(t, out.r)
-				if passes != 4 {
-					t.Fatal(passes)
+				tiNextPlannerV1(t, f.store, f.owner)
+				tircAssertCommittedV1(t, f.out.r)
+				if f.passes != 4 {
+					t.Fatal(f.passes)
 				}
-				mustEnvironment(t, s.Close())
-				tiTargetDiskV1(t, path, auth, targets)
+				mustEnvironment(t, f.store.Close())
+				tiTargetDiskV1(t, f.path, f.pub.Authority, targets)
 				return
 			}
-			entryTerminalV1(t, s, o, out, CommitTruthOld, UpdateStagePrewrite)
+			entryTerminalV1(t, f.store, f.owner, f.out, CommitTruthOld, UpdateStagePrewrite)
 			if tc == "reached-EIO" {
-				treeNativeError(t, out.r.err, operationUpdate, EngineIO, 5, "error 5", nil)
+				treeNativeError(t, f.out.r.err, operationUpdate, EngineIO, 5, "error 5", nil)
 			} else {
-				treeNativeError(t, out.r.err, operationUpdate, EngineStateMismatch, codeProblem, "OLD/write snapshot mismatch", nil)
+				treeNativeError(t, f.out.r.err, operationUpdate, EngineStateMismatch, codeProblem, "OLD/write snapshot mismatch", nil)
 			}
-			if passes != 2 {
-				t.Fatal(passes)
+			if f.passes != 2 {
+				t.Fatal(f.passes)
 			}
-			tiTargetDiskV1(t, path, nil, targets)
+			tiTargetDiskV1(t, f.path, nil, targets)
 		})
 	}
+}
+
+func tiWriterTargetsV1(t *testing.T, f *tiInstallV1, tc string) [2][]byte {
+	t.Helper()
+	var targets [2][]byte
+	if tc == "foreign-binding" || tc == "later-EIO" {
+		targets[0] = tiPreGenesisBinding(t, f.id, [32]byte{1}, [32]byte{99})
+	}
+	if tc == "empty-value" {
+		targets[0] = []byte{}
+	}
+	if tc == "later-EIO" || tc == "reached-EIO" {
+		targets[1] = []byte{1}
+	}
+	var rows []fixtureRawRow
+	for i, value := range targets {
+		if value != nil {
+			rows = append(rows, fixtureRawRow{TreeSchemaV1DBIs()[0], tiMetaKey9(0x11, uint64(i+3)), value})
+		}
+	}
+	f.seedOnFirstReplay(rows...)
+	return targets
 }
 
 func TestTreeImageEntryFirstSubstitutedKeyV1(t *testing.T) {
@@ -2793,50 +2813,36 @@ func TestTreeImageEntryFirstSubstitutedKeyV1(t *testing.T) {
 }
 
 func TestTreeImageEntryWriteCatalogHandlesV1(t *testing.T) {
-	s, _, id := treeNativeStore(t)
-	o := reservationOwner(t, MinReservationLimit)
-	pub := tiFirstInstallPub(tiQualified(t, StorageProfilePrunedV1), tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), nil)
-	replay := pub.Replay
-	passes := 0
-	pub.Replay = func(r *Reader, yield func(TreeImageRecordV1) error) error {
-		passes++
-		err := replay(r, yield)
-		if passes == 1 { // The directory and all row counts remain intact. Only the handles captured by the writer differ.
-			s.dbis[3], s.dbis[4] = s.dbis[4], s.dbis[3]
-		}
-		return err
-	}
-	var out tiOutcome
-	obs, err := FixtureSelectedDamage(s, o, SelectedDamageProbeOnly, 0, nil, func() { out = tircCallPublicationV1(s, o, 0, pub) })
-	entryTerminalV1(t, s, o, out, CommitTruthOld, UpdateStagePrewrite)
-	mustEnvironment(t, err)
-	treeNativeError(t, out.r.err, operationUpdate, EngineStateMismatch, codeProblem, "OLD/write snapshot mismatch", nil)
-	if obs.BeginWrite != 1 || obs.Commits != 0 || passes != 2 {
-		t.Fatal(obs, passes)
-	}
+	err := tiWriterHandleChangeV1(t, func(s *Store) {
+		s.dbis[3], s.dbis[4] = s.dbis[4], s.dbis[3]
+	})
+	treeNativeError(t, err, operationUpdate, EngineStateMismatch, codeProblem, "OLD/write snapshot mismatch", nil)
 }
 
 func TestTreeImageEntryWriterStatCauseV1(t *testing.T) {
-	s, _, id := treeNativeStore(t)
-	o := reservationOwner(t, MinReservationLimit)
-	pub := tiFirstInstallPub(tiQualified(t, StorageProfilePrunedV1), tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), nil)
-	replay, passes := pub.Replay, 0
-	pub.Replay = func(r *Reader, y func(TreeImageRecordV1) error) error {
-		passes++
-		err := replay(r, y)
-		if passes == 1 {
-			s.dbis[3] = 4242
-		} // Unopened header handle, after ORIGINAL. Rank 3 is outside the target ranges.
+	err := tiWriterHandleChangeV1(t, func(s *Store) { s.dbis[3] = 4242 })
+	treeNativeError(t, err, operationUpdate, EngineLocalInvariant, codeBadDBI, expectedNativeDiagnostic(codeBadDBI), nil)
+}
+
+// Change only the handles captured by the writer, after the first Replay.
+func tiWriterHandleChangeV1(t *testing.T, change func(*Store)) error {
+	t.Helper()
+	f := tiPrunedInstallV1(t)
+	replay := f.pub.Replay
+	f.pub.Replay = func(r *Reader, yield func(TreeImageRecordV1) error) error {
+		err := replay(r, yield)
+		if f.passes == 1 {
+			change(f.store)
+		}
 		return err
 	}
-	var out tiOutcome
-	ev, err := FixtureSelectedDamage(s, o, SelectedDamageProbeOnly, 0, nil, func() { out = tircCallPublicationV1(s, o, 0, pub) })
-	entryTerminalV1(t, s, o, out, CommitTruthOld, UpdateStagePrewrite)
+	ev, err := FixtureSelectedDamage(f.store, f.owner, SelectedDamageProbeOnly, 0, nil, f.run)
+	entryTerminalV1(t, f.store, f.owner, f.out, CommitTruthOld, UpdateStagePrewrite)
 	mustEnvironment(t, err)
-	treeNativeError(t, out.r.err, operationUpdate, EngineLocalInvariant, codeBadDBI, expectedNativeDiagnostic(codeBadDBI), nil)
-	if ev.BeginWrite != 1 || ev.Commits != 0 || passes != 2 {
-		t.Fatal(ev, passes)
+	if ev.BeginWrite != 1 || ev.Commits != 0 || f.passes != 2 {
+		t.Fatal(ev, f.passes)
 	}
+	return f.out.r.err
 }
 
 func TestTreeImageEntryCloneAbortCauseV1(t *testing.T) {
@@ -2890,79 +2896,42 @@ func TestTreeImageEntryEntireFamilyV1(t *testing.T) {
 
 func tiEntireFamilyV1(t *testing.T, mode uint32, rank uint8) {
 	t.Helper()
-	s, path, id := treeNativeStore(t)
-	o := reservationOwner(t, MinReservationLimit)
 	a, _, target := tiOriginDescriptorV1(t, "unchanged")
-	passes := 0
-	pub := tiFirstInstallPub(a, tiCgoStream(t, id, target.ChainID, target.GenesisHash), &passes)
+	f := tiNewInstallV1(t, a, target.ChainID, target.GenesisHash)
 	key := tiMetaKey9(0x11, 5)
 	if rank != 0 {
 		key = tiMetaKey9(0, 5)[1:]
 	}
 	row := fixtureRawRow{TreeSchemaV1DBIs()[rank], key, []byte{0x7f}}
-	var out tiOutcome
-	run := func() { out = tircCallPublicationV1(s, o, 0, pub) }
-	if mode == 0 {
-		row.value = tiPreGenesisBinding(t, id, target.ChainID, target.GenesisHash)
-		replay := pub.Replay
-		pub.Replay = func(r *Reader, y func(TreeImageRecordV1) error) error {
-			if passes == 0 {
-				if err := fixtureSeedPrefixRawRow(&Store{env: s.env, dbis: s.dbis}, row.dbi, key, row.value); err != nil {
-					return err
-				}
-			}
-			return replay(r, y)
-		}
-		run()
-	} else {
-		arm := func() {
-			ev, err := fixtureLargeFault(s, mode, rank, key, run)
-			mustEnvironment(t, err)
-			wantCommit := uint32(0)
-			if mode == 7 || mode == 6 {
-				wantCommit = 1
-			}
-			if ev.drift != 1 || ev.commits != wantCommit {
-				t.Fatal(ev)
-			}
-		}
-		if mode == 7 {
-			drift := &Store{env: s.env, dbis: s.dbis}
-			drift.dbis[0] = s.dbis[rank]
-			tiOldTargetDriftV1(t, drift, key, arm)
-		} else {
-			arm()
-		}
-	}
-	tiCensusPhaseV1(t, s, o, out, mode, passes)
 	var auth []byte
-	if mode == 6 {
-		auth = a
+	if mode == 0 {
+		row.value = tiPreGenesisBinding(t, f.id, target.ChainID, target.GenesisHash)
+		f.seedOnFirstReplay(row)
+		f.run()
+		tiCensusPhaseV1(t, f, mode)
+	} else {
+		auth, _ = tiCensusDriftV1(t, f, f.store, mode, rank, key)
 	}
 	if mode == 13 {
 		row.value = nil
 	}
-	tiTargetDiskV1(t, path, auth, [2][]byte{}, row)
+	tiTargetDiskV1(t, f.path, auth, [2][]byte{}, row)
 }
 
-func tiCensusPhaseV1(t *testing.T, s *Store, o *OperationReservationOwner, out tiOutcome, mode uint32, passes int) {
+func tiCensusPhaseV1(t *testing.T, f *tiInstallV1, mode uint32) {
 	t.Helper()
 	if mode == 6 || mode == 7 {
-		entryTerminalV1(t, s, o, out, CommitTruthUnknown, UpdateStageCommitMayHaveCrossed)
-		tircAssertCrossingCommitV1(t, s, out.r, CommitTruthUnknown, nil)
-		if passes != 5 {
-			t.Fatal(passes)
-		}
+		tiCrossedCauseV1(t, f, false)
 		return
 	}
 	stage, diag, want := UpdateStagePrewrite, "OLD/write snapshot mismatch", 2
 	if mode == 13 {
 		stage, diag, want = UpdateStageWriteStartedDefinitelyPrecommit, "final update image mismatch", 4
 	}
-	entryTerminalV1(t, s, o, out, CommitTruthOld, stage)
-	treeNativeError(t, out.r.err, operationUpdate, EngineStateMismatch, codeProblem, diag, nil)
-	if passes != want {
-		t.Fatal(passes)
+	entryTerminalV1(t, f.store, f.owner, f.out, CommitTruthOld, stage)
+	treeNativeError(t, f.out.r.err, operationUpdate, EngineStateMismatch, codeProblem, diag, nil)
+	if f.passes != want {
+		t.Fatal(f.passes)
 	}
 }
 
@@ -2987,45 +2956,14 @@ func tiCatalogArmV1(t *testing.T, s *Store) *Store {
 func TestTreeImageEntryCatalogV1(t *testing.T) {
 	for _, mode := range []uint32{14, 13, 6, 7, 8} {
 		t.Run(fmt.Sprint(mode), func(t *testing.T) {
-			s, path, id := treeNativeStore(t)
-			o := reservationOwner(t, MinReservationLimit)
-			arm := tiCatalogArmV1(t, s)
-			key := []byte("unowned-catalog-row")
+			f := tiPrunedInstallV1(t)
+			arm := tiCatalogArmV1(t, f.store)
 			if mode == 8 {
-				key = []byte(TreeSchemaV1DBIs()[8].Name)
+				tiCrossedGetV1(t, f, arm, []byte(TreeSchemaV1DBIs()[8].Name), nil, nil, [2][]byte{})
+				return
 			}
-			auth := tiQualified(t, StorageProfilePrunedV1)
-			passes := 0
-			pub := tiFirstInstallPub(auth, tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &passes)
-			var out tiOutcome
-			run := func() {
-				ev, err := fixtureLargeFault(arm, mode, 0, key, func() { out = tircCallPublicationV1(s, o, 0, pub) })
-				mustEnvironment(t, err)
-				if mode == 8 {
-					if ev.gets != 1 || ev.commits != 1 {
-						t.Fatal(ev)
-					}
-				} else if ev.drift != 1 {
-					t.Fatal(ev)
-				}
-			}
-			if mode == 7 {
-				tiOldTargetDriftV1(t, arm, key, run)
-			} else {
-				run()
-			}
-			if mode == 8 {
-				entryTerminalV1(t, s, o, out, CommitTruthUnknown, UpdateStageCommitMayHaveCrossed)
-				ce := thcAssertCommitUnknown(t, out.r, true)
-				treeNativeError(t, ce.ReadbackCause, operationUpdate, EngineIO, 5, "error 5", nil)
-				tircAssertCrossingCommitV1(t, s, out.r, CommitTruthUnknown, ce.ReadbackCause)
-			} else {
-				tiCensusPhaseV1(t, s, o, out, mode, passes)
-			}
-			if mode != 6 && mode != 8 {
-				auth = nil
-			}
-			tiTargetDiskV1(t, path, auth, [2][]byte{})
+			auth, _ := tiCensusDriftV1(t, f, arm, mode, 0, []byte("unowned-catalog-row"))
+			tiTargetDiskV1(t, f.path, auth, [2][]byte{})
 		})
 	}
 }
@@ -3125,11 +3063,6 @@ func TestTreeImageEntryDestinationV1(t *testing.T) {
 			if name == "A-to-B" || name == "A-to-B-before-funding" || name == "B-to-B" {
 				id[31] = 1
 			}
-			path := filepath.Join(t.TempDir(), "db")
-			s, err := CreateTreeV1(path, environmentConfig(), id)
-			mustEnvironment(t, err)
-			t.Cleanup(func() { _ = s.Close() })
-			k0, k1, k3 := tiReadBaseMeta(t, s)
 			raw := tiDestinationProposal(t, name)
 			o := reservationOwner(t, MinReservationLimit)
 			var base uint64
@@ -3137,28 +3070,39 @@ func TestTreeImageEntryDestinationV1(t *testing.T) {
 				o = reservationFilled(t, 2)
 				base = specRMin - 2
 			}
-			passes := 0
-			pub := tiFirstInstallPub(raw, tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &passes)
-			var out tiOutcome
-			ev, err := FixtureSelectedDamage(s, o, SelectedDamageProbeOnly, 0, nil, func() { out = tircCallPublicationV1(s, o, 0, pub) })
-			mustEnvironment(t, err)
-			out.baseLive = base
-			if name == "A-to-A" || name == "B-to-B" {
-				if ev.BeginWrite != 1 || ev.Commits != 1 {
-					t.Fatal(ev)
-				}
-				tiAssertFirstInstallCommitted(t, s, o, path, out, passes, raw, id, [32]byte{1}, [32]byte{2}, k0, k1, k3, true)
-				return
-			}
-			tiInvalidBatch(t, tiReturned(t, out))
-			if passes != 0 || ev.BeginWrite != 0 || ev.Commits != 0 || ev.OldAborts != 1 {
-				t.Fatal(ev, passes)
-			}
-			tiNextPlannerV1(t, s, reservationOwner(t, MinReservationLimit))
-			mustEnvironment(t, s.Close())
-			tiVerifyReopenEmpty(t, path, id, k0, k1, k3)
+			commit := name == "A-to-A" || name == "B-to-B"
+			tiCheckQualificationV1(t, raw, id, [32]byte{1}, [32]byte{2}, o, reservationOwner(t, MinReservationLimit), base, commit)
 		})
 	}
+}
+
+func tiCheckQualificationV1(t *testing.T, raw []byte, id, chain, genesis [32]byte, o, next *OperationReservationOwner, base uint64, commit bool) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "db")
+	s, err := CreateTreeV1(path, environmentConfig(), id)
+	mustEnvironment(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+	k0, k1, k3 := tiReadBaseMeta(t, s)
+	passes := 0
+	pub := tiFirstInstallPub(raw, tiCgoStream(t, id, chain, genesis), &passes)
+	var out tiOutcome
+	ev, err := FixtureSelectedDamage(s, o, SelectedDamageProbeOnly, 0, nil, func() { out = tircCallPublicationV1(s, o, 0, pub) })
+	mustEnvironment(t, err)
+	out.baseLive = base
+	if commit {
+		if ev.BeginWrite != 1 || ev.Commits != 1 {
+			t.Fatal(ev)
+		}
+		tiAssertFirstInstallCommitted(t, s, o, path, out, passes, raw, id, chain, genesis, k0, k1, k3, true)
+		return
+	}
+	tiNextPlannerV1(t, s, next)
+	tiInvalidBatch(t, tiReturned(t, out))
+	if passes != 0 || ev.BeginWrite != 0 || ev.Commits != 0 || ev.OldAborts != 1 {
+		t.Fatal(ev, passes)
+	}
+	mustEnvironment(t, s.Close())
+	tiVerifyReopenEmpty(t, path, id, k0, k1, k3)
 }
 
 func tiDestinationProposal(t *testing.T, name string) []byte {
@@ -3211,7 +3155,6 @@ func tiDestinationProposal(t *testing.T, name string) []byte {
 func TestTreeImageEntryRetainedTargetV1(t *testing.T) {
 	for _, field := range []string{"chain", "genesis", "tip", "height", "work", "zero-chain", "zero-genesis", "outer-sequence", "intent-version", "intent-replacement-mode", "intent-profile", "invalid-lag-disposition", "context-chain", "context-genesis", "embedded-chain", "embedded-genesis", "unchanged"} {
 		t.Run(field, func(t *testing.T) {
-			s, path, id := treeNativeStore(t)
 			o := reservationOwner(t, MinReservationLimit)
 			a, err := DecodeTreeAuthorityV1(tiQualified(t, StorageProfilePrunedV1))
 			mustEnvironment(t, err)
@@ -3233,62 +3176,46 @@ func TestTreeImageEntryRetainedTargetV1(t *testing.T) {
 				target.GenesisHash = [32]byte{}
 			case "outer-sequence":
 				a.Authority.NextGenerationID++
-			case "intent-version":
-				a.SourceIntent.Payload[0] = 2
-				copy((*imageorigin.Prefix)(a.Progress.Payload).Intent(), a.SourceIntent.Payload)
-			case "intent-replacement-mode":
-				a.SourceIntent.Payload[2] = 1
-				copy((*imageorigin.Prefix)(a.Progress.Payload).Intent(), a.SourceIntent.Payload)
-			case "intent-profile":
-				a.SourceIntent.Payload[3] = byte(StorageProfileArchiveV1)
-				copy((*imageorigin.Prefix)(a.Progress.Payload).Intent(), a.SourceIntent.Payload)
-			case "invalid-lag-disposition":
-				// Keep both copies identical; only the required LAG disposition is wrong.
-				a.SourceIntent.Payload[4] = 0
-				copy((*imageorigin.Prefix)(a.Progress.Payload).Intent(), a.SourceIntent.Payload)
-			case "embedded-chain", "embedded-genesis":
-				intent := (*imageorigin.Intent)(a.SourceIntent.Payload)
-				embedded := intent.Target()
-				if field == "embedded-chain" {
-					embedded.ChainID[31] ^= 1
-				} else {
-					embedded.GenesisHash[31] ^= 1
-				}
-				intent.SetTarget(embedded)
-				copy((*imageorigin.Prefix)(a.Progress.Payload).Intent(), intent[:])
-			case "context-chain", "context-genesis":
-				intent := (*imageorigin.Intent)(a.SourceIntent.Payload)
-				fieldBytes := intent.ContextChainID()
-				if field == "context-genesis" {
-					fieldBytes = intent.ContextGenesisHash()
-				}
-				fieldBytes[31] ^= 1
-				copy((*imageorigin.Prefix)(a.Progress.Payload).Intent(), intent[:])
+			case "unchanged":
+			default:
+				tiChangeRetainedIntentV1(t, &a, field)
 			}
 			raw, err := a.Encode()
 			mustEnvironment(t, err)
-			k0, k1, k3 := tiReadBaseMeta(t, s)
-			passes := 0
-			pub := tiFirstInstallPub(raw, tiCgoStream(t, id, target.ChainID, target.GenesisHash), &passes)
-			var out tiOutcome
-			ev, err := FixtureSelectedDamage(s, o, SelectedDamageProbeOnly, 0, nil, func() { out = tircCallPublicationV1(s, o, 0, pub) })
-			mustEnvironment(t, err)
-			if field == "unchanged" {
-				if ev.BeginWrite != 1 || ev.Commits != 1 {
-					t.Fatal(ev)
-				}
-				tiAssertFirstInstallCommitted(t, s, o, path, out, passes, raw, id, target.ChainID, target.GenesisHash, k0, k1, k3, true)
-				return
-			}
-			tiInvalidBatch(t, tiReturned(t, out))
-			if ev.BeginWrite != 0 || ev.Commits != 0 || passes != 0 {
-				t.Fatal(ev, passes)
-			}
-			tiNextPlannerV1(t, s, o)
-			mustEnvironment(t, s.Close())
-			tiVerifyReopenEmpty(t, path, id, k0, k1, k3)
+			tiCheckQualificationV1(t, raw, [32]byte{7}, target.ChainID, target.GenesisHash, o, o, 0, field == "unchanged")
 		})
 	}
+}
+
+// Keep the retained and embedded copies identical when changing the intent.
+func tiChangeRetainedIntentV1(t *testing.T, a *TreeAuthorityV1, field string) {
+	t.Helper()
+	intent := (*imageorigin.Intent)(a.SourceIntent.Payload)
+	switch field {
+	case "intent-version":
+		intent[0] = 2
+	case "intent-replacement-mode":
+		intent[2] = 1
+	case "intent-profile":
+		intent[3] = byte(StorageProfileArchiveV1)
+	case "invalid-lag-disposition":
+		intent[4] = 0
+	case "embedded-chain", "embedded-genesis":
+		embedded := intent.Target()
+		if field == "embedded-chain" {
+			embedded.ChainID[31] ^= 1
+		} else {
+			embedded.GenesisHash[31] ^= 1
+		}
+		intent.SetTarget(embedded)
+	case "context-chain":
+		intent.ContextChainID()[31] ^= 1
+	case "context-genesis":
+		intent.ContextGenesisHash()[31] ^= 1
+	default:
+		t.Fatal("unknown intent change", field)
+	}
+	copy((*imageorigin.Prefix)(a.Progress.Payload).Intent(), intent[:])
 }
 
 func TestTreeImageEntryFreshOriginV1(t *testing.T) {
@@ -3448,39 +3375,25 @@ func TestTreeImageEntryCensusSnapshotV1(t *testing.T) {
 func TestTreeImageEntryWriterRangeOrderV1(t *testing.T) {
 	for _, early := range []bool{false, true} {
 		t.Run(fmt.Sprint(early), func(t *testing.T) {
-			s, path, id := treeNativeStore(t)
-			o := reservationOwner(t, MinReservationLimit)
-			n := 0
-			auth := tiQualified(t, StorageProfilePrunedV1)
-			pub := tiFirstInstallPub(auth, tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &n)
-			replay := pub.Replay
+			f := tiPrunedInstallV1(t)
 			wide := fixtureRawRow{TreeSchemaV1DBIs()[2], tiMetaKey9(0, 5)[1:], make([]byte, 65600)}
-			small := fixtureRawRow{TreeSchemaV1DBIs()[1], tdUTXOKey(1, [32]byte{7}, 0), []byte{1}}
-			pub.Replay = func(r *Reader, y func(TreeImageRecordV1) error) error {
-				if n == 0 {
-					arm := &Store{env: s.env, dbis: s.dbis}
-					if early {
-						if err := fixtureSeedPrefixRawRow(arm, small.dbi, small.key, small.value); err != nil {
-							return err
-						}
-					}
-					if err := fixtureSeedPrefixRawRow(arm, wide.dbi, wide.key, wide.value); err != nil {
-						return err
-					}
-				}
-				return replay(r, y)
-			}
-			out := tircCallPublicationV1(s, o, 0, pub)
-			entryTerminalV1(t, s, o, out, CommitTruthOld, UpdateStagePrewrite)
 			if early {
-				treeNativeError(t, out.r.err, operationUpdate, EngineStateMismatch, codeProblem, "OLD/write snapshot mismatch", nil)
-			} else if !sameError(out.r.err, errOperationReservationCapacity) {
-				t.Fatal(out.r.err)
+				small := fixtureRawRow{TreeSchemaV1DBIs()[1], tdUTXOKey(1, [32]byte{7}, 0), []byte{1}}
+				f.seedOnFirstReplay(small, wide)
+			} else {
+				f.seedOnFirstReplay(wide)
 			}
-			if n != 2 {
-				t.Fatal(n)
+			f.run()
+			entryTerminalV1(t, f.store, f.owner, f.out, CommitTruthOld, UpdateStagePrewrite)
+			if early {
+				treeNativeError(t, f.out.r.err, operationUpdate, EngineStateMismatch, codeProblem, "OLD/write snapshot mismatch", nil)
+			} else if !sameError(f.out.r.err, errOperationReservationCapacity) {
+				t.Fatal(f.out.r.err)
 			}
-			tiTargetDiskV1(t, path, nil, [2][]byte{}, wide)
+			if f.passes != 2 {
+				t.Fatal(f.passes)
+			}
+			tiTargetDiskV1(t, f.path, nil, [2][]byte{}, wide)
 		})
 	}
 }
@@ -3488,25 +3401,9 @@ func TestTreeImageEntryWriterRangeOrderV1(t *testing.T) {
 // A post-commit surplus in main invalidates both shapes. A later name read
 // still owns its EIO on that same public readback transaction.
 func TestTreeImageCrossedCatalogCountIOV1(t *testing.T) {
-	s, path, id := treeNativeStore(t)
-	arm := tiCatalogArmV1(t, s)
-	o := reservationOwner(t, MinReservationLimit)
-	auth := tiQualified(t, StorageProfilePrunedV1)
-	passes := 0
-	pub := tiFirstInstallPub(auth, tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &passes)
-	var out tiOutcome
-	tiOldTargetDriftV1(t, arm, []byte("surplus"), func() {
-		ev, err := fixtureLargeFault(arm, 8, 0, []byte(TreeSchemaV1DBIs()[8].Name), func() { out = tircCallPublicationV1(s, o, 0, pub) })
-		mustEnvironment(t, err)
-		if ev.gets != 1 || ev.drift != 1 || ev.commits != 1 || passes != 5 {
-			t.Fatal(ev, passes)
-		}
-	})
-	entryTerminalV1(t, s, o, out, CommitTruthUnknown, UpdateStageCommitMayHaveCrossed)
-	ce := thcAssertCommitUnknown(t, out.r, true)
-	treeNativeError(t, ce.ReadbackCause, operationUpdate, EngineIO, 5, "error 5", nil)
-	tircAssertCrossingCommitV1(t, s, out.r, CommitTruthUnknown, ce.ReadbackCause)
-	tiTargetDiskV1(t, path, auth, [2][]byte{})
+	f := tiPrunedInstallV1(t)
+	arm := tiCatalogArmV1(t, f.store)
+	tiCrossedGetV1(t, f, arm, []byte(TreeSchemaV1DBIs()[8].Name), arm, []byte("surplus"), [2][]byte{})
 }
 
 // Split Go compiler settings into quoted or unquoted fields without shell expansion.
@@ -3656,101 +3553,71 @@ func TestTreeImageEntryPhysicalCatalogV1(t *testing.T) {
 // Commit a real surplus row only after P5 acquired its readback transaction.
 // A second census snapshot would see the row and lose crossed NEW.
 func TestTreeImageEntryReadbackSnapshotV1(t *testing.T) {
-	s, path, id := treeNativeStore(t)
-	o := reservationOwner(t, MinReservationLimit)
-	auth := tiQualified(t, StorageProfilePrunedV1)
-	passes := 0
-	pub := tiFirstInstallPub(auth, tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &passes)
+	f := tiPrunedInstallV1(t)
 	row := fixtureRawRow{TreeSchemaV1DBIs()[3], tiMetaKey9(0, 5)[1:], []byte{0x7f}}
-	arm := &Store{env: s.env, dbis: s.dbis}
-	var out tiOutcome
+	arm := &Store{env: f.store.env, dbis: f.store.dbis}
 	var seedErr error
 	seeded := false
-	_, err := FixturePairReadObservation(s, func(site uint32) {
-		if site == 1 && passes == 5 && !seeded {
+	tiObserveNewReadbackV1(t, f, func(site uint32) {
+		if site == 1 && f.passes == 5 && !seeded {
 			seeded = true
 			seedErr = fixtureSeedPrefixRawRow(arm, row.dbi, row.key, row.value)
 		}
-	}, func() {
-		ev, err := FixtureSelectedDamage(s, o, SelectedDamageCommitNew, 0, nil, func() { out = tircCallPublicationV1(s, o, 0, pub) })
+	})
+	mustEnvironment(t, seedErr)
+	if !seeded || f.passes != 5 {
+		t.Fatal(seeded, f.passes)
+	}
+	tiTargetDiskV1(t, f.path, f.pub.Authority, [2][]byte{}, row)
+}
+
+func tiObserveNewReadbackV1(t *testing.T, f *tiInstallV1, observe func(uint32)) {
+	t.Helper()
+	_, err := FixturePairReadObservation(f.store, observe, func() {
+		ev, err := FixtureSelectedDamage(f.store, f.owner, SelectedDamageCommitNew, 0, nil, f.run)
 		mustEnvironment(t, err)
 		if ev.BeginOld != 1 || ev.BeginRead != 1 || ev.BeginWrite != 1 || ev.Commits != 1 {
 			t.Fatalf("crossed transaction counts: %+v", ev)
 		}
 	})
 	mustEnvironment(t, err)
-	mustEnvironment(t, seedErr)
-	if !seeded || passes != 5 {
-		t.Fatal(seeded, passes)
-	}
-	entryTerminalV1(t, s, o, out, CommitTruthNew, UpdateStageCommitMayHaveCrossed)
-	tircAssertCrossingCommitV1(t, s, out.r, CommitTruthNew, nil)
-	tiTargetDiskV1(t, path, auth, [2][]byte{}, row)
+	entryTerminalV1(t, f.store, f.owner, f.out, CommitTruthNew, UpdateStageCommitMayHaveCrossed)
+	tircAssertCrossingCommitV1(t, f.store, f.out.r, CommitTruthNew, nil)
 }
 
 // The target-3 surplus rules out both images before the catalog walk, but it
 // cannot replace the last-name IO with a measured inequality.
 func TestTreeImageEntryReadbackCatalogCauseV1(t *testing.T) {
-	s, path, id := treeNativeStore(t)
-	o := reservationOwner(t, MinReservationLimit)
-	auth := tiQualified(t, StorageProfilePrunedV1)
-	passes := 0
-	pub := tiFirstInstallPub(auth, tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &passes)
-	arm := tiCatalogArmV1(t, s)
-	var out tiOutcome
-	tiOldTargetDriftV1(t, s, tiMetaKey9(0x11, 3), func() {
-		ev, err := fixtureLargeFault(arm, 8, 0, []byte(TreeSchemaV1DBIs()[8].Name), func() { out = tircCallPublicationV1(s, o, 0, pub) })
-		mustEnvironment(t, err)
-		if ev.gets != 1 || ev.drift != 1 || ev.commits != 1 {
-			t.Fatal(ev)
-		}
-	})
-	if passes != 5 {
-		t.Fatal(passes)
-	}
-	entryTerminalV1(t, s, o, out, CommitTruthUnknown, UpdateStageCommitMayHaveCrossed)
-	ce := thcAssertCommitUnknown(t, out.r, true)
-	treeNativeError(t, ce.ReadbackCause, operationUpdate, EngineIO, 5, "error 5", nil)
-	tircAssertCrossingCommitV1(t, s, out.r, CommitTruthUnknown, ce.ReadbackCause)
-	tiTargetDiskV1(t, path, auth, [2][]byte{{0x7f}, nil})
+	f := tiPrunedInstallV1(t)
+	arm := tiCatalogArmV1(t, f.store)
+	tiCrossedGetV1(t, f, arm, []byte(TreeSchemaV1DBIs()[8].Name), f.store, tiMetaKey9(0x11, 3), [2][]byte{{0x7f}, nil})
 }
 
 // A surplus target is also caught by the family count. Observe the actual
 // tail lookups on a crossed success so that redundancy cannot hide a skipped
 // target-slot read at any of the three reached phases.
 func TestTreeImageEntryTargetTailReadsV1(t *testing.T) {
-	s, path, id := treeNativeStore(t)
-	o := reservationOwner(t, MinReservationLimit)
-	auth := tiQualified(t, StorageProfilePrunedV1)
-	passes, tail := 0, false
-	pub := tiFirstInstallPub(auth, tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &passes)
-	replay := pub.Replay
-	pub.Replay = func(r *Reader, yield func(TreeImageRecordV1) error) error {
+	f := tiPrunedInstallV1(t)
+	replay, tail := f.pub.Replay, false
+	f.pub.Replay = func(r *Reader, yield func(TreeImageRecordV1) error) error {
 		tail = false
 		err := replay(r, yield)
 		tail = true
 		return err
 	}
 	var gets [6]int
-	var out tiOutcome
-	_, err := FixturePairReadObservation(s, func(site uint32) {
+	tiObserveNewReadbackV1(t, f, func(site uint32) {
 		if site == 1 && tail {
-			gets[passes]++
+			gets[f.passes]++
 		}
-	}, func() {
-		_, err := FixtureSelectedDamage(s, o, SelectedDamageCommitNew, 0, nil, func() { out = tircCallPublicationV1(s, o, 0, pub) })
-		mustEnvironment(t, err)
 	})
-	mustEnvironment(t, err)
-	entryTerminalV1(t, s, o, out, CommitTruthNew, UpdateStageCommitMayHaveCrossed)
-	tircAssertCrossingCommitV1(t, s, out.r, CommitTruthNew, nil)
 	const targets, names = 2, 9
 	// Apart from the two target slots and nine names, authority is read
 	// twice at P2 (OLD and writer), once at P4, and three times at P5.
-	if want := [3]int{2 + targets + names, 1 + targets + names, 3 + targets + names}; [3]int{gets[2], gets[4], gets[5]} != want || passes != 5 {
-		t.Fatalf("tail gets by pass: %v, want P2/P4/P5 %v (passes=%d)", gets, want, passes)
+	if want := [3]int{2 + targets + names, 1 + targets + names, 3 + targets + names}; [3]int{gets[2], gets[4], gets[5]} != want || f.passes != 5 {
+		t.Fatalf("tail gets by pass: %v, want P2/P4/P5 %v (passes=%d)", gets, want, f.passes)
 	}
-	tiTargetDiskV1(t, path, auth, [2][]byte{})
+	tiTargetDiskV1(t, f.path, f.pub.Authority, [2][]byte{})
 }
 
 // The native operation runs normally; replace only its successful return code
@@ -3866,25 +3733,14 @@ func TestTreeImageEntryCrossedNativeErrorV1(t *testing.T) {
 				tiCrossedFaultV1(t, child, row.name)
 				return
 			}
-			s, path, id := treeNativeStore(t)
-			o := reservationOwner(t, MinReservationLimit)
-			a := tiQualified(t, StorageProfilePrunedV1)
-			n := 0
-			pub := tiFirstInstallPub(a, tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &n)
-			var out tiOutcome
-			ev, err := fixtureLargeFault(s, 8, 0, []byte{row.key}, func() { out = tircCallPublicationV1(s, o, 0, pub) })
+			f := tiPrunedInstallV1(t)
+			ev, err := fixtureLargeFault(f.store, 8, 0, []byte{row.key}, f.run)
 			mustEnvironment(t, err)
-			entryTerminalV1(t, s, o, out, CommitTruthUnknown, UpdateStageCommitMayHaveCrossed)
-			wantIO := row.name != "catalog-identity"
-			ce := thcAssertCommitUnknown(t, out.r, wantIO)
-			if wantIO {
-				treeNativeError(t, ce.ReadbackCause, operationUpdate, EngineIO, 5, "error 5", nil)
+			tiCrossedCauseV1(t, f, row.name != "catalog-identity")
+			if ev.commits != 1 || ev.drift != 0 || ev.gets != row.gets {
+				t.Fatal(ev)
 			}
-			tircAssertCrossingCommitV1(t, s, out.r, CommitTruthUnknown, ce.ReadbackCause)
-			if n != 5 || [3]uint32{ev.commits, ev.drift, ev.gets} != [3]uint32{1, 0, row.gets} {
-				t.Fatal(n, ev)
-			}
-			tiTargetDiskV1(t, path, a, [2][]byte{})
+			tiTargetDiskV1(t, f.path, f.pub.Authority, [2][]byte{})
 		})
 	}
 }
@@ -3906,52 +3762,39 @@ func TestTreeImageEntryWriterCensusOrderV1(t *testing.T) {
 
 func tiWriterCensusOrderV1(t *testing.T, final, surplus bool) {
 	t.Helper()
-	s, path, id := treeNativeStore(t)
-	o := reservationOwner(t, MinReservationLimit)
-	n := 0
-	pub := tiFirstInstallPub(tiQualified(t, StorageProfilePrunedV1), tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &n)
-	var out tiOutcome
+	f := tiPrunedInstallV1(t)
 	key := tiMetaKey9(0x11, 5)
 	row := fixtureRawRow{TreeSchemaV1DBIs()[0], key, nil}
-	run := func() { out = tircCallPublicationV1(s, o, 0, pub) }
 	var ev fixtureLargeEvidence
 	want, stage, diag := 2, UpdateStagePrewrite, "OLD/write snapshot mismatch"
 	if final {
 		want, stage, diag = 4, UpdateStageWriteStartedDefinitelyPrecommit, "final update image mismatch"
-		ev = tiFinalCensusFaultV1(t, s, key, surplus, run)
+		ev = tiFinalCensusFaultV1(t, f.store, key, surplus, f.run)
 	} else {
-		ev = tiPrewriteCensusFaultV1(t, s, &pub, &n, &row, surplus, run)
+		ev = tiPrewriteCensusFaultV1(t, f, &row, surplus)
 	}
-	entryTerminalV1(t, s, o, out, CommitTruthOld, stage)
+	entryTerminalV1(t, f.store, f.owner, f.out, CommitTruthOld, stage)
 	wantGets := uint32(0)
 	if surplus {
-		treeNativeError(t, out.r.err, operationUpdate, EngineStateMismatch, codeProblem, diag, nil)
+		treeNativeError(t, f.out.r.err, operationUpdate, EngineStateMismatch, codeProblem, diag, nil)
 	} else {
 		wantGets = 1
-		treeNativeError(t, out.r.err, operationUpdate, EngineIO, 5, "error 5", nil)
+		treeNativeError(t, f.out.r.err, operationUpdate, EngineIO, 5, "error 5", nil)
 	}
-	if n != want || ev.gets != wantGets || ev.commits != 0 {
-		t.Fatalf("passes %d, census evidence %+v", n, ev)
+	if f.passes != want || ev.gets != wantGets || ev.commits != 0 {
+		t.Fatalf("passes %d, census evidence %+v", f.passes, ev)
 	}
-	tiTargetDiskV1(t, path, nil, [2][]byte{}, row)
+	tiTargetDiskV1(t, f.path, nil, [2][]byte{}, row)
 }
 
-func tiPrewriteCensusFaultV1(t *testing.T, s *Store, pub *TreeImagePublicationV1, n *int, row *fixtureRawRow, surplus bool, run func()) fixtureLargeEvidence {
+func tiPrewriteCensusFaultV1(t *testing.T, f *tiInstallV1, row *fixtureRawRow, surplus bool) fixtureLargeEvidence {
 	t.Helper()
-	arm := tiCatalogArmV1(t, s)
+	arm := tiCatalogArmV1(t, f.store)
 	if surplus {
 		row.value = []byte{0x7f}
-		replay := pub.Replay
-		pub.Replay = func(r *Reader, y func(TreeImageRecordV1) error) error {
-			if *n == 0 {
-				if err := fixtureSeedPrefixRawRow(&Store{env: s.env, dbis: s.dbis}, row.dbi, row.key, row.value); err != nil {
-					return err
-				}
-			}
-			return replay(r, y)
-		}
+		f.seedOnFirstReplay(*row)
 	}
-	ev, err := fixtureLargeFault(arm, 34, 0, []byte(TreeSchemaV1DBIs()[8].Name), run)
+	ev, err := fixtureLargeFault(arm, 34, 0, []byte(TreeSchemaV1DBIs()[8].Name), f.run)
 	mustEnvironment(t, err)
 	return ev
 }
