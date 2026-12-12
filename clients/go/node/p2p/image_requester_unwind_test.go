@@ -19,6 +19,7 @@ import (
 const (
 	imageUnwindSentinel    = "image requester test unwind"
 	imageUnwindHeaderBytes = 24
+	imageEarlierDiagnostic = "diagnostic recorded before the failed write"
 )
 
 func TestImageRequesterUnwind(t *testing.T) {
@@ -626,17 +627,25 @@ func testImageRetirementUnwindAfterFrameError(t *testing.T, tc imageRetirementUn
 	})
 	leases := f.leases()
 	f.requireUnwound(t, f.goRecovered(round, context.Background(), 0, 1), tc.goexit, leases)
+	next := f.request(round, context.Background(), 0, 2)
 	cfg.MaxMessageSize = usual
 	if tc.refused {
-		requireImageResult(t, f.request(round, context.Background(), 0, 2), 2, 2, net.ErrClosed, "request after the frame error")
+		requireImageResult(t, next, 2, 2, net.ErrClosed, "request after the connection error")
+	} else {
+		wantCalls[2] = 2
+		require(t, next.q == expectedImageQuery(2, 2) && next.err != nil && next.err.Error() == wantText, "request after the frame refused before the connection: %+v, want the second query and %q", next, wantText)
 	}
-	requireEqual(t, f.conns[0].socketCalls(), wantCalls, "write deadlines, writes and closes after the retirement unwound")
-	f.requireFault(t, 0, 1, wantText, "after the retirement unwound")
+	requireEqual(t, f.conns[0].socketCalls(), wantCalls, "write deadlines, writes and closes after the next request")
+	f.requireFault(t, 0, wantCalls[2], wantText, "after the next request")
 	requireEqual(t, awaitImageResult(t, atClose, "close by the failed write"), [2]uint64{}, "pending bytes per peer and global in the close by the failed write")
 	require(t, f.peers[0].writeMu.TryLock(), "writeMu held after the retirement unwound")
 	f.peers[0].writeMu.Unlock()
 	retired, end := f.ended(inst)
-	require(t, inst != nil && retired && end != nil && end.Error() == wantText && f.instance(1) == nil, "failed write instance: retired=%v end=%v current=%v, want retired with %q and not current", retired, end, f.instance(1) != nil, wantText)
+	req := f.lockRequester()
+	_, indexed := f.peers[0].imageSession.currentByID[1]
+	req.mu.Unlock()
+	require(t, retired && end != nil && end.Error() == wantText && (tc.writeErr == nil || end == tc.writeErr) && f.instance(1) == nil && !indexed,
+		"failed write instance: retired=%v end=%v current=%v indexed by ID=%v, want retired with the frame error %q, not current and not indexed", retired, end, f.instance(1) != nil, indexed, wantText)
 	f.admitted(t, round, context.Background(), 1, 1, 1)
 }
 
@@ -647,6 +656,7 @@ func testImageUnwindAfterFailedWrite(t *testing.T, tc imageFailedWriteUnwindCase
 		limits.Global.PendingNetworkBytes = 240
 	}
 	round := f.round(t, limits, 0, 1)
+	f.peers[0].setLastError(imageEarlierDiagnostic)
 	leases := f.leases()
 	stall := f.wires[0].armStallAfter(tc.skip)
 	unwound := f.goRecovered(round, context.Background(), 0, 1)
@@ -733,7 +743,7 @@ func (f *imageTestFixture) unwindCloseSnapshot(round *ImageRound) imageUnwindClo
 func requireUnwindCloseSnapshot(t *testing.T, got imageUnwindClose, holder int, leases uint64) {
 	t.Helper()
 	must(t, got.err, "snapshot in the close hook")
-	want := imageUnwindClose{leases: leases + 1}
+	want := imageUnwindClose{leases: leases + 1, lastError: imageEarlierDiagnostic}
 	if holder >= 0 {
 		want.pending[1] = 120
 		want.leases++
@@ -745,7 +755,7 @@ func requireUnwindCloseSnapshot(t *testing.T, got imageUnwindClose, holder int, 
 
 func (f *imageTestFixture) requireFailedUnwindClose(t *testing.T, closeObserved bool) {
 	t.Helper()
-	f.requireFault(t, 0, 1, "", "after the failed write unwind")
+	f.requireFault(t, 0, 1, imageEarlierDiagnostic, "after the failed write unwind")
 	require(t, closeObserved, "first close hook did not report a snapshot")
 	require(t, f.peers[0].writeMu.TryLock(), "writeMu still held after the failed write unwind")
 	f.peers[0].writeMu.Unlock()
@@ -802,7 +812,8 @@ func testImageRefusalAfterFailedWrite(t *testing.T, tc imageRefusalCase) {
 	f := newImageTestFixture(t, 2)
 	round := f.round(t, imageTestLimits(24*time.Hour, 48*time.Hour), 0, 1)
 	p, conn, leases := f.peers[0], f.conns[0], f.leases()
-	textProbe, read, wantLast := make(chan [2]bool, 1), atomic.Bool{}, ""
+	p.setLastError(imageEarlierDiagnostic)
+	textProbe, read, wantLast := make(chan [2]bool, 1), atomic.Bool{}, imageEarlierDiagnostic
 	writeErr := &imageTextHookError{func() {
 		if read.Swap(true) {
 			return
@@ -857,7 +868,12 @@ func testImageRefusalAfterFailedWrite(t *testing.T, tc imageRefusalCase) {
 	defer releaseClose()
 	ended, cancel := context.WithCancel(t.Context())
 	cancel()
-	f.onClose(0, func() {
+	var closing atomic.Bool
+	conn.mu.Lock()
+	conn.closeHook = func() {
+		if closing.Swap(true) {
+			return
+		}
 		got := imageRefusalClose{imageUnwindClose: f.unwindCloseSnapshot(round), calls: conn.socketCalls()}
 		if req := f.s.imageRequester; got.err == nil && req.mu.TryLock() {
 			got.held = [2]bool{instA.pendingHeld, instB.pendingHeld}
@@ -868,7 +884,8 @@ func testImageRefusalAfterFailedWrite(t *testing.T, tc imageRefusalCase) {
 		if tc.refusalFirst {
 			<-closeGate
 		}
-	})
+	}
+	conn.mu.Unlock()
 	stall.release <- writeErr
 	probe := awaitImageResult(t, textProbe, "first read of the failed write's error text")
 	require(t, probe == [2]bool{true, true}, "first read of the failed write's error text: writeMu acquired=%v refusal published=%v, want both", probe[0], probe[1])
@@ -925,6 +942,10 @@ func testImageRefusalAfterFailedWrite(t *testing.T, tc imageRefusalCase) {
 	requireImageAbsent(t, round, t.Context(), 2, errImageNoAssignment)
 	requireEqual(t, f.lastID(0), uint64(2), "last request ID on the session")
 	f.requireEnd(t, instA, writeErr, "failed write")
+	req := f.lockRequester()
+	phase, byID := instB.sendPhase, len(p.imageSession.currentByID)
+	req.mu.Unlock()
+	require(t, phase == imageBeforeWrite && byID == 0, "refused request send phase=%d, requests indexed by ID on the session=%d; want before the write and none", phase, byID)
 	f.requireUsage(t, round, 0, imageUsage(0, 2, 2, 2, 0), imageUsage(0, 2, 2, 2, 0), "after both requests")
 	f.admitted(t, round, context.Background(), 1, 1, 1)
 	f.requireFrames(t, 1, "request for the failed write's start on the other session", expectedImageQuery(1, 1))

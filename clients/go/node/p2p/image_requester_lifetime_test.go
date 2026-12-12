@@ -1128,16 +1128,28 @@ func checkImageTransportEndHooks(t *testing.T, refused bool) {
 		}
 	}
 	ctx.onStop, owner.onStop = stop, stop
-	want := error(net.ErrClosed)
+	want, leases, stall := error(net.ErrClosed), f.leases(), f.wires[0].armStallAfter(0)
+	release := func() { stall.release <- syscall.EPIPE }
 	if refused {
-		f.failOptionalWrite(t, 0)
+		release()
+		requireEqual[error](t, f.peers[0].sendOptional(messageGetAddr, nil), syscall.EPIPE, "optional frame failed by the connection")
+		f.peers[0].writeMu.Lock()
+		release = sync.OnceFunc(f.peers[0].writeMu.Unlock)
+		defer release()
 	} else {
 		want = syscall.EPIPE
-		f.wires[0].armStallAfter(0).release <- want
 	}
-	leases := f.leases()
-	requireImageResult(t, f.request(round, ctx, 0, 1), 1, 1, want, "request ended by the transport")
+	done := f.goRequest(round, ctx, 0, 1)
+	if refused {
+		f.waitAdmitted(t, 0, 1, "request waiting for writeMu")
+	} else {
+		requireChannelClosed(t, stall.entered, "write of the request")
+	}
+	original := f.instance(1)
+	release()
+	requireImageResult(t, awaitImageResult(t, done, "request ended by the transport"), 1, 1, want, "request ended by the transport")
 	require(t, stops.Load() == 0, "context stop calls at the transport end = %d, Receive blocked in %d of them; want no call", stops.Load(), blocked.Load())
+	requireEqual(t, original.ref.Load(), (*imageInstance)(nil), "instance held by the context callbacks after the transport end")
 	requireEqual(t, f.leases(), leases, "Service leases after the transport end")
 	usage := imageUsage(0, 1, 1, 1, 0)
 	f.requireUsage(t, round, 0, usage, usage, "after the transport end")

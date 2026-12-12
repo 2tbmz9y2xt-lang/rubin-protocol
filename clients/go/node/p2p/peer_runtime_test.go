@@ -51,6 +51,12 @@ func (e countingErrno) As(target any) bool {
 	return ok
 }
 
+// asHookError runs hook when errors.As inspects it.
+type asHookError struct{ hook func() }
+
+func (e *asHookError) Error() string { return "error that unwinds when classified" }
+func (e *asHookError) As(any) bool   { e.hook(); return false }
+
 // directWriteRefused reads the direct senders' refusal bit with the writer mutex held.
 func directWriteRefused(p *peer) bool {
 	p.writeMu.Lock()
@@ -184,14 +190,19 @@ func TestPeerWriteInvalidCountAndUnwind(t *testing.T) {
 		deadline, write int // 1-based connection call that unwinds; 0 is none
 		payload         []byte
 		refused         bool
+		classify        bool // the write returns an error that unwinds when an optional frame classifies it
 	}{
-		{"first write deadline", 1, 0, nil, false},
-		{"header write", 0, 1, nil, true},
-		{"write deadline after the header", 2, 0, []byte{1}, true},
-		{"payload write", 0, 2, []byte{1}, true},
+		{"first write deadline", 1, 0, nil, false, false},
+		{"header write", 0, 1, nil, true, false},
+		{"write deadline after the header", 2, 0, []byte{1}, true, false},
+		{"payload write", 0, 2, []byte{1}, true, false},
+		{"classification of the header write's error", 0, 1, nil, true, true},
 	} {
 		for _, mode := range [][2]bool{{false, false}, {false, true}, {true, false}, {true, true}} {
 			goexit, optional := mode[0], mode[1]
+			if tc.classify && !optional {
+				continue
+			}
 			p, conn, writes := newPeerRuntimeTestPeer(t), newBlockRetryConn(nil), 0
 			p.conn = conn
 			conn.deadlineHook = func(call int) error {
@@ -202,6 +213,9 @@ func TestPeerWriteInvalidCountAndUnwind(t *testing.T) {
 			}
 			conn.writeHook = func(b []byte) (int, error) {
 				if writes++; writes == tc.write {
+					if tc.classify {
+						return 0, &asHookError{imageUnwinder(goexit)}
+					}
 					imageUnwinder(goexit)()
 				}
 				return len(b), nil
@@ -500,6 +514,7 @@ func TestPeerWritePublicationUnderLock(t *testing.T) {
 		{"empty command", "", false, false, nil, nil, nil, false, [2]int{}},
 		{"absolute deadline passed before the first connection call", messagePing, true, false, nil, nil, os.ErrDeadlineExceeded, false, [2]int{}},
 		{"first write deadline call fails", messagePing, false, false, os.ErrDeadlineExceeded, nil, os.ErrDeadlineExceeded, true, [2]int{1, 0}},
+		{"first write deadline call of a required frame fails with a short write", messagePing, false, false, io.ErrShortWrite, nil, io.ErrShortWrite, true, [2]int{1, 0}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := newPeerRuntimeTestPeer(t)
