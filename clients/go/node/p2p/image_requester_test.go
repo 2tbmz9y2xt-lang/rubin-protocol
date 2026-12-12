@@ -236,7 +236,7 @@ func (f *imageTestFixture) addSession(t *testing.T, addr, endpoint string) int {
 	p, conn := daRelayTestPeer(f.h, addr, endpoint), newBlockRetryConn(&scriptedConn{remote: stubAddr(endpoint)})
 	wire := &imageWire{closed: conn.closed}
 	conn.writeHook = wire.write
-	p.conn = conn
+	p.conn = &bodyTrackedConn{Conn: conn} // the wrapper a session's connection runs in; its Close marks the connection closed
 	must(t, callWithin(t, "register "+addr, func() error { return f.s.registerPeer(p) }), "register "+addr)
 	f.peers, f.conns, f.wires, f.ids = append(f.peers, p), append(f.conns, conn), append(f.wires, wire), append(f.ids, addr)
 	return len(f.peers) - 1
@@ -1962,12 +1962,12 @@ func testImageFailedWrite(t *testing.T) {
 			f.onClose(0, func() {
 				inHook = requestWithin(lifecycleWatchdog/2, round, context.Background(), f.ids[0], 2, imageTestByteLimit)
 			})
-			held := "not probed"
-			writeErr := &imageTextHookError{sync.OnceFunc(func() { held = heldLocks(f.peers[0]) })}
+			held, reads := "not probed", 0
+			writeErr := &imageTextHookError{func() { reads++; held = heldLocks(f.peers[0]) }}
 			f.wires[0].armStallAfter(skip).release <- writeErr
 			requireEqual(t, f.request(round, context.Background(), 0, 1), imageResult{expectedImageQuery(1, 1), writeErr}, "failed write")
 			requireImageResult(t, inHook, 2, 2, net.ErrClosed, "request on the same session in the close hook")
-			requireEqual(t, held, "", "mutexes held when the failed write's error text is read")
+			require(t, held == "" && reads == 1, "failed write's error text read %d times, mutexes held at the last read %q; want one read with none held", reads, held)
 			f.requireFirstHeaderOnly(t, 0, skip != 0)
 			requireEqual(t, f.conns[0].socketCalls(), [3]int{1 + skip, 1 + skip, 1}, "write deadlines, writes and closes after the request in the close hook")
 			f.requireFault(t, 0, 1, "image test write failure", "after the failed write")
@@ -1977,7 +1977,6 @@ func testImageFailedWrite(t *testing.T) {
 	t.Run("a frame refused by the message size cap before its first byte", func(t *testing.T) {
 		f := newImageTestFixture(t, 1)
 		f.s.cfg.PeerRuntimeConfig.MaxMessageSize = 119
-		f.peers[0].conn = &bodyTrackedConn{Conn: f.conns[0]} // the wrapper a session's connection runs in; its Close marks the connection closed
 		round := f.round(t, imageTestLimits(), 0)
 		for id := uint64(1); id <= 2; id++ {
 			got := f.request(round, context.Background(), 0, byte(id))

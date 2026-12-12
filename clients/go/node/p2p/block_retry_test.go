@@ -114,9 +114,43 @@ func blockRetryService(t *testing.T, s *Service) *Service {
 	return s
 }
 
+// blockRetryPeer returns a peer on the wrapper a session's connection runs in, whose Close marks the connection closed,
+// and the recording connection inside it.
 func blockRetryPeer(s *Service, addr string) (*peer, *blockRetryConn) {
 	conn := newBlockRetryConn(nil)
-	return &peer{conn: conn, service: s, state: node.PeerState{Addr: addr}}, conn
+	return &peer{conn: &bodyTrackedConn{Conn: conn}, service: s, state: node.PeerState{Addr: addr}}, conn
+}
+
+// peerObservation is a peer's own state and quality with the peer manager's entry and entry count for its address;
+// entries is -1 when the state mutex could not be taken.
+type peerObservation struct {
+	own, registered node.PeerState
+	entries         int
+	qualityScore    uint8
+	qualityHeight   uint64
+}
+
+func observePeer(p *peer) (got peerObservation) {
+	if !p.stateMu.TryLock() {
+		return peerObservation{entries: -1}
+	}
+	got.own, got.qualityScore, got.qualityHeight = p.state, p.qualityScore, p.qualityHeight
+	p.stateMu.Unlock()
+	for _, state := range p.service.cfg.PeerManager.Snapshot() {
+		if state.Addr == got.own.Addr {
+			got.registered, got.entries = state, got.entries+1
+		}
+	}
+	return got
+}
+
+// seedPeerScores gives p a ban score, an earlier last error and a quality score and height, and returns its observation.
+func seedPeerScores(p *peer) peerObservation {
+	p.stateMu.Lock()
+	p.qualityScore, p.qualityHeight = 40, 7
+	p.stateMu.Unlock()
+	_ = p.bumpBan(2, "earlier diagnostic")
+	return observePeer(p)
 }
 
 func blockRetryReleased() chan struct{} {
@@ -471,38 +505,52 @@ func TestBlockRetrySend(t *testing.T) {
 	})
 	t.Run("send_failure_closes_peer", func(t *testing.T) {
 		p, conn := blockRetryPeer(blockRetryService(t, nil), "block-retry-peer")
-		const text = "image test write failure"
-		phases, held, lastAtClose := [3]blockRetryPhase{0xff, 0xff, 0xff}, [2]string{"not probed", "not probed"}, "not probed" // the assertions below fail unless the probes ran
-		sentinel := &imageTextHookError{func() { phases[1], held[0] = retryPhaseNow(p), heldLocks(p) }}
+		leases := (&imageTestFixture{s: p.service}).leases
+		want, reads, base, during := seedPeerScores(p), 0, leases(), [3]uint64{}
+		phases, held, atClose := [3]blockRetryPhase{0xff, 0xff, 0xff}, [2]string{"not probed", "not probed"}, peerObservation{} // the assertions below fail unless the probes ran
+		sentinel := &imageTextHookError{func() { reads++; phases[1], held[0], during[1] = retryPhaseNow(p), heldLocks(p), leases() }}
 		conn.writeHook = func([]byte) (int, error) {
-			phases[0] = retryPhaseNow(p)
+			phases[0], during[0] = retryPhaseNow(p), leases()
 			return 0, sentinel
 		}
-		conn.closeHook = func() { phases[2], held[1], lastAtClose = retryPhaseNow(p), heldLocks(p), lastErrorNow(p) }
+		conn.closeHook = func() {
+			phases[2], held[1], during[2], atClose = retryPhaseNow(p), heldLocks(p), leases(), observePeer(p)
+		}
 		notify := make(chan struct{})
 		slot := armBlockRetrySlot(t, p, hash, notify, time.Now())
 		close(notify)
 		waitBlockRetryDone(t, slot, "the waiter ending after the send failure")
-		requireEqual(t, lastAtClose, text, "last error read from the connection Close")
-		written, closes := conn.snapshot()
-		state := p.snapshotState()
-		require(t, state.LastError == text && state.BanScore == 0 && closes == 1 && len(written) == 24 && blockRetrySlotOf(p) == nil,
-			"lastError=%q ban=%d closes=%d written=%d slot=%v, want the write error's text, no ban, one Close, one header attempt, no slot", state.LastError, state.BanScore, closes, len(written), blockRetrySlotOf(p) != nil)
+		require(t, !directRetry(t, p, hash), "re-request after the failed one completed a send")
+		requireEqual(t, [4]uint64{during[0], during[1], during[2], leases()}, [4]uint64{base + 1, base + 1, base + 1, base}, "Service leases in the failing write, in the error text read, in the Close and after the waiters' exit")
+		want.own.LastError = "image test write failure"
+		requireEqual(t, [2]peerObservation{atClose, observePeer(p)}, [2]peerObservation{want, want}, "peer state, quality and peer manager entries in the connection Close and after the refused re-request")
+		require(t, conn.socketCalls() == [3]int{1, 1, 1} && blockRetrySlotOf(p) == nil && reads == 1,
+			"write deadlines, writes and closes %v, slot=%v, error text reads=%d; want one header attempt and one Close, no slot, one read", conn.socketCalls(), blockRetrySlotOf(p) != nil, reads)
 		requireEqual(t, phases, [3]blockRetryPhase{blockRetryWaiting, blockRetryWaiting, blockRetryWaiting}, "slot phase read without waiting for the retry mutex in the failing write, in the error text read and in the Close")
 		requireEqual(t, held, [2]string{}, "mutexes held in the error text read and in the connection Close")
+		requireReturned(t, lifecycleClose(p.service), "Close")
+	})
+	t.Run("cap_refusal_closes_each_time", func(t *testing.T) {
+		p, conn := blockRetryPeer(blockRetryService(t, nil), "block-retry-peer")
+		p.service.cfg.PeerRuntimeConfig.MaxMessageSize = 32 // one byte below the getdata payload
+		first, second := directRetry(t, p, hash), directRetry(t, p, hash)
+		require(t, !first && !second && conn.socketCalls() == [3]int{0, 0, 2} && p.snapshotState().LastError == "message exceeds cap" && !directWriteRefused(p),
+			"two re-requests refused by the message size cap: sent=%v,%v write deadlines, writes and closes %v, lastError=%q, direct refusal %v; want no send, one Close each, the cap text, no refusal",
+			first, second, conn.socketCalls(), p.snapshotState().LastError, directWriteRefused(p))
 		requireReturned(t, lifecycleClose(p.service), "Close")
 	})
 	t.Run("own_closed_write_closes_peer", func(t *testing.T) {
 		p, conn := blockRetryPeer(blockRetryService(t, nil), "block-retry-peer")
 		lastAtClose := "not probed"
-		conn.writeHook = func([]byte) (int, error) { return 0, net.ErrClosed }
+		cause := &net.OpError{Op: "write", Net: "tcp", Err: net.ErrClosed} // the shape a TCP write on a closed connection returns
+		conn.writeHook = func([]byte) (int, error) { return 0, cause }
 		conn.closeHook = func() { lastAtClose = lastErrorNow(p) }
 		requireEqual(t, p.armBlockRetry(hash, blockRetryReleased(), time.Now()), blockRetryArmed, "arm result")
 		waitBlockRetryAbsent(t, p, "the waiter ending after its own write found the connection closed")
 		_, closes := conn.snapshot()
 		last := p.snapshotState().LastError
-		require(t, closes == 1 && lastAtClose == net.ErrClosed.Error() && last == net.ErrClosed.Error(),
-			"closes=%d, last error in the Close %q and after it %q; want one Close and the closed-connection text in both", closes, lastAtClose, last)
+		const text = "write tcp: use of closed network connection"
+		require(t, closes == 1 && lastAtClose == text && last == text, "closes=%d, last error in the Close %q and after it %q; want one Close and %q in both", closes, lastAtClose, last, text)
 		requireReturned(t, lifecycleClose(p.service), "Close")
 	})
 	t.Run("late_complete_write_is_failure", func(t *testing.T) {
