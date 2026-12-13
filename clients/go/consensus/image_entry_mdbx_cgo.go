@@ -99,7 +99,7 @@ type imageEntryCall struct {
 // Preflight rejects nil ctx/store/view/cfg or non-LaneOperation account with TERMINAL_LOCAL_INVARIANT(evidence), Limits.MaxAuthorityBytes outside 1..MaxMetadataBytes with LOCAL_RESOURCE_UNAVAILABLE(storage_capacity), and pre-canceled ctx with local cancellation; a typed-nil view follows its actual method behavior.
 // Restart on matching REPLAY/RECOVERY_REQUIRED/IMAGE/PARTIAL reuses persisted generation IDs with zero writes or header-view calls and returns CanonicalTruth "OLD", an empty Result, nil Err, nil Session, and the persisted Checkpoint.
 // Fresh opaque ImagePrefixSessionV1 bound to the live Store is returned strictly on clean CommitTruthNew with UpdateStageCommitMayHaveCrossed and nil Err; crossed CommitTruthNew with non-nil Err (Store closed) preserves CanonicalTruth "NEW" without rollback and withholds Session, and crossed CommitTruthUnknown withholds acknowledgement and Session.
-// Persisted authority, database-identity, checkpoint, or carrier damage and a conflicting outer intent on a replacement checkpoint with HasOuterOwner true refuse with TERMINAL_STORE_INTEGRITY(canonical); missing, invalid, or mismatched first-install intent, HasOuterOwner mismatch, non-PARTIAL progress, absent replacement outer intent, other unequal outer intents, and ineligible Store phases refuse with LOCAL_RESOURCE_UNAVAILABLE(recovery_artifact).
+// Damage to the opened database identity, persisted authority, checkpoint, carrier, retry active counters or bindings, occupied retry target bindings, and a conflicting outer intent on a replacement checkpoint with HasOuterOwner true refuse with TERMINAL_STORE_INTEGRITY(canonical). Missing, invalid, or mismatched first-install intent, HasOuterOwner mismatch, non-PARTIAL progress, absent replacement outer intent, other unequal outer intents, and ineligible Store phases refuse with LOCAL_RESOURCE_UNAVAILABLE(recovery_artifact).
 // Definite OLD and UpdateStagePrewrite refusals (including retained CommitTruthNew or CommitTruthUnknown on a terminal-closed Store) return CanonicalTruth "OLD", nil Session, and unchanged preimage, roles, counters, and intent, preserving raw Truth, Stage, and Err except that clean planner refusals reported through the internal decision sentinel replace the sentinel with the classified refusal error (or ctx.Err() on local cancellation).
 // Non-planner errors take ProjectReplayWholeTargetConversionMDBX(Truth, Stage, Err).Result, except at CommitTruthOld/UpdateStagePrewrite where a direct operation reservation capacity cause or this call's planner decision joined with an abort failure refuses with ImageEntryDecisionNoneV1 and nil Checkpoint, walking direct causes in order (counting direct reservation capacity as LOCAL_RESOURCE_UNAVAILABLE(storage_capacity) and skipping an empty restart result) with integrity or invariant precedence over the first classified cause.
 func EnterImageMDBX(ctx context.Context, store *mdbx.Store, account *mdbx.OperationAccount, view ReplayHeaderCandidateView148V1, cfg *ImageEntryConfigV1) ImageEntryOutcomeV1 {
@@ -227,17 +227,25 @@ func (c *imageEntryCall) plan(reader *mdbx.Reader) (mdbx.TreeImagePublicationV1,
 		return c.decide(ImageEntryDecisionNoneV1, imageEntryCanceledResult, nil)
 	}
 	meta := mdbx.TreeSchemaV1DBIs()[0]
-	rawID, idPresent, err := reader.Get(meta, []byte{3})
+	rawID, _, err := reader.Get(meta, []byte{3})
 	if err != nil {
 		return mdbx.TreeImagePublicationV1{}, err
 	}
-	if !idPresent || mdbx.ValidateTreeRow(meta, []byte{3}, rawID) != nil {
+	if mdbx.ValidateTreeRow(meta, []byte{3}, rawID) != nil {
 		return c.decide(ImageEntryDecisionNoneV1, selectedSideIntegrity, errImageEntryMissingDBID)
 	}
-	if !present {
-		return c.planFirstInstall([32]byte(rawID))
+	dbID := [32]byte(rawID)
+	matches, err := reader.MatchesTreeDatabaseIDV1(dbID)
+	if err != nil {
+		return mdbx.TreeImagePublicationV1{}, err
 	}
-	return c.planPresent(envelope, [32]byte(rawID))
+	if !matches {
+		return c.decide(ImageEntryDecisionNoneV1, selectedSideIntegrity, errImageEntryDatabaseMismatch)
+	}
+	if !present {
+		return c.planFirstInstall(dbID)
+	}
+	return c.planPresent(reader, envelope, dbID)
 }
 
 func (c *imageEntryCall) planFirstInstall(dbID [32]byte) (mdbx.TreeImagePublicationV1, error) {
@@ -322,7 +330,7 @@ func (c *imageEntryCall) finishPlannedPub(tree mdbx.TreeAuthorityV1, cp ImageChe
 	return mdbx.TreeImagePublicationV1{Tag: 1, Authority: authBytes, RecordLimit: limit, Replay: replay}, nil
 }
 
-func (c *imageEntryCall) planPresent(envelope mdbx.TreeAuthorityV1, dbID [32]byte) (mdbx.TreeImagePublicationV1, error) {
+func (c *imageEntryCall) planPresent(reader *mdbx.Reader, envelope mdbx.TreeAuthorityV1, dbID [32]byte) (mdbx.TreeImagePublicationV1, error) {
 	switch envelope.Authority.Phase {
 	case mdbx.StoragePhaseReplayV1:
 		return c.planReplayRestart(envelope, dbID)
@@ -330,7 +338,7 @@ func (c *imageEntryCall) planPresent(envelope mdbx.TreeAuthorityV1, dbID [32]byt
 		if envelope.Authority.Lifecycle != mdbx.StorageLifecycleRecoveryRequiredV1 {
 			return c.decide(ImageEntryDecisionNoneV1, replayEntryRecovery, errImageEntryPhaseIllegal)
 		}
-		return c.planRetry(envelope, dbID)
+		return c.planRetry(reader, envelope, dbID)
 	case mdbx.StoragePhasePruneGCV1:
 		return c.planPruneGC(envelope, dbID)
 	default:
@@ -410,13 +418,87 @@ func (c *imageEntryCall) planReplayRestart(envelope mdbx.TreeAuthorityV1, dbID [
 	return c.decide(ImageEntryDecisionRestartReuseV1, "", nil)
 }
 
-func (c *imageEntryCall) planRetry(envelope mdbx.TreeAuthorityV1, dbID [32]byte) (mdbx.TreeImagePublicationV1, error) {
+// checkRetryRows checks the retained pair before probing available target IDs.
+func (c *imageEntryCall) checkRetryRows(reader *mdbx.Reader, envelope mdbx.TreeAuthorityV1, carrier *ImageSourceIntentV1) error {
+	for _, id := range [...]uint64{envelope.Authority.ActiveGenerationID, envelope.LagGenerationID} {
+		if err := c.checkRetryRole(reader, id, carrier); err != nil {
+			return err
+		}
+	}
+	g := envelope.Authority.NextGenerationID
+	if g > math.MaxUint64-2 {
+		return nil
+	}
+	for _, id := range [...]uint64{g, g + 1} {
+		_, present, err := reader.Get(mdbx.TreeSchemaV1DBIs()[0], binary.BigEndian.AppendUint64([]byte{0x11}, id))
+		if err != nil {
+			return err
+		}
+		if present {
+			return c.decideErr(selectedSideIntegrity, errImageEnvelopeInvalid)
+		}
+	}
+	return nil
+}
+
+// checkRetryRole stops on invalid counters before reading the binding. Only Reader errors consume the Store on clean abort.
+func (c *imageEntryCall) checkRetryRole(reader *mdbx.Reader, id uint64, carrier *ImageSourceIntentV1) error {
+	meta := mdbx.TreeSchemaV1DBIs()[0]
+	raw, _, err := reader.Get(meta, binary.BigEndian.AppendUint64([]byte{0x10}, id))
+	if err != nil {
+		return err
+	}
+	size, count, err := mdbx.DecodeLogicalCounterValue(raw)
+	counters := logicalStateCounters{bytes: size, entries: count}
+	if err != nil || !validLogicalStateCounterEnvelope(counters, 1<<32) {
+		return c.decideErr(selectedSideIntegrity, errImageEnvelopeInvalid)
+	}
+	raw, _, err = reader.Get(meta, binary.BigEndian.AppendUint64([]byte{0x11}, id))
+	if err != nil {
+		return err
+	}
+	root, err := mdbx.DecodeRootBindingV1(raw)
+	if err != nil {
+		return c.decideErr(selectedSideIntegrity, err)
+	}
+	if !validImageRetryBinding(root, counters, carrier) {
+		return c.decideErr(selectedSideIntegrity, errImageEnvelopeInvalid)
+	}
+	return nil
+}
+
+// validImageRetryBinding checks the decoded endpoint and top against the verified carrier and role counters.
+func validImageRetryBinding(root mdbx.RootBindingV1, counters logicalStateCounters, carrier *ImageSourceIntentV1) bool {
+	if !allImageChecks(root.DatabaseID == carrier.DatabaseID, root.ChainID == carrier.Context.ChainID, root.GenesisHash == carrier.Context.GenesisHash) {
+		return false
+	}
+	if root.Endpoint.Kind == mdbx.TreeEndpointPreGenesisV1 {
+		return counters == (logicalStateCounters{}) && root.Assurance.Kind == mdbx.TreeAssuranceFullHistoryV1
+	}
+	if !validLogicalStateCounterEnvelope(counters, root.Endpoint.Height+1) {
+		return false
+	}
+	switch counters.entries {
+	case 0:
+		return root.Top.Kind == mdbx.TreeTopEmptyV1 && root.RootDigest == canonicalUTXORoot(nil)
+	case 1:
+		return root.Top.Kind == mdbx.TreeTopLeafV1
+	default:
+		return root.Top.Kind == mdbx.TreeTopBranchV1
+	}
+}
+
+// planRetry verifies persisted metadata before admitting caller input or acquiring the guard.
+func (c *imageEntryCall) planRetry(reader *mdbx.Reader, envelope mdbx.TreeAuthorityV1, dbID [32]byte) (mdbx.TreeImagePublicationV1, error) {
 	if envelope.SourceIntent == nil {
 		return c.decide(ImageEntryDecisionNoneV1, replayEntryRecovery, errImageEntryMissingCarrier)
 	}
 	carrier, err := persistedImageCarrier(envelope, dbID)
 	if err != nil {
 		return c.decide(ImageEntryDecisionNoneV1, selectedSideIntegrity, err)
+	}
+	if err := c.checkRetryRows(reader, envelope, &carrier); err != nil {
+		return mdbx.TreeImagePublicationV1{}, err
 	}
 	if err := validateImageOuterOwner(carrier.Replacement, c.cfg.HasOuterOwner); err != nil {
 		return c.decide(ImageEntryDecisionNoneV1, replayEntryRecovery, err)

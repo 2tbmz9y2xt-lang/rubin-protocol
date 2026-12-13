@@ -1100,34 +1100,24 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	}
 }
 
-func imageEntryIntraIdent(inProducer bool, id *ast.Ident, skip map[*ast.Ident]bool, info *types.Info, obj types.Object) (int, bool) {
-	if obj != nil && info.Defs[id] == obj {
-		return 1, !inProducer
-	}
-	return 0, (obj != nil && info.Uses[id] == obj) || (!skip[id] && imageEntryUnresolvedIdent(id, info))
-}
-
 func imageEntryIntraCensusScan(fset *token.FileSet, files []*ast.File, info *types.Info, obj types.Object) (token.Pos, int, bool) {
-	found, defs := token.NoPos, 0
+	defs := 0
 	for _, file := range files {
-		skip, inProducer := map[*ast.Ident]bool{}, filepath.Base(fset.Position(file.Pos()).Filename) == "image_entry_mdbx_cgo.go"
-		ast.Inspect(file, func(node ast.Node) bool {
-			if found.IsValid() {
-				return false
-			}
+		skip := map[*ast.Ident]bool{}
+		for node := range ast.Preorder(file) {
 			imageEntryMarkNonDotRef(node, skip)
-			if id, ok := node.(*ast.Ident); ok {
-				d, bad := imageEntryIntraIdent(inProducer, id, skip, info, obj)
-				defs += d
-				if bad {
-					found = id.Pos()
-					return false
-				}
+			id, ok := node.(*ast.Ident)
+			if !ok {
+				continue
 			}
-			return true
-		})
-		if found.IsValid() {
-			return found, defs, true
+			if obj != nil && info.Defs[id] == obj {
+				defs++
+				if filepath.Base(fset.Position(file.Pos()).Filename) != "image_entry_mdbx_cgo.go" {
+					return id.Pos(), defs, true
+				}
+			} else if (obj != nil && info.Uses[id] == obj) || (!skip[id] && imageEntryUnresolvedIdent(id, info)) {
+				return id.Pos(), defs, true
+			}
 		}
 	}
 	return token.NoPos, defs, false
@@ -1169,6 +1159,12 @@ func imageEntryMarkIdents(skip map[*ast.Ident]bool, ids ...*ast.Ident) {
 
 func imageEntryMarkNonDotRef(node ast.Node, skip map[*ast.Ident]bool) {
 	switch n := node.(type) {
+	case *ast.TypeSwitchStmt:
+		if guard, ok := n.Assign.(*ast.AssignStmt); ok && guard.Tok == token.DEFINE && len(guard.Lhs) == 1 {
+			if id, ok := guard.Lhs[0].(*ast.Ident); ok {
+				skip[id] = true
+			}
+		}
 	case *ast.SelectorExpr:
 		skip[n.Sel] = true
 	case *ast.Field:
@@ -1198,57 +1194,24 @@ func imageEntryIsConsensusPkgUse(obj types.Object) bool {
 	return ok && pkgName.Imported() != nil && pkgName.Imported().Path() == "github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus"
 }
 
-func imageEntryUnresolvedSelector(node ast.Node, aliases map[string]bool, uses *types.Info) (token.Pos, bool) {
-	sel, ok := node.(*ast.SelectorExpr)
-	if !ok || !imageEntryUnresolvedIdent(sel.Sel, uses) {
-		return token.NoPos, false
-	}
-	pkgID, ok := sel.X.(*ast.Ident)
-	if !ok || !aliases[pkgID.Name] || !imageEntryIsConsensusPkgUse(uses.Uses[pkgID]) {
-		return token.NoPos, false
-	}
-	return sel.Sel.Pos(), true
-}
-
-func imageEntryUnresolvedDotRef(node ast.Node, dot bool, skip map[*ast.Ident]bool, uses *types.Info) (token.Pos, bool) {
-	if !dot {
-		return token.NoPos, false
-	}
-	id, ok := node.(*ast.Ident)
-	if !ok || skip[id] || !imageEntryUnresolvedIdent(id, uses) {
-		return token.NoPos, false
-	}
-	return id.Pos(), true
-}
-
 func imageEntryExternalFileRef(file *ast.File, uses *types.Info, entryObj types.Object) (token.Pos, bool) {
 	aliases, dot := imageEntryConsensusImports(file)
-	hasImport := len(aliases) > 0 || dot
 	skip := map[*ast.Ident]bool{}
-	found := token.NoPos
-	ast.Inspect(file, func(node ast.Node) bool {
-		if found.IsValid() {
-			return false
-		}
-		if id, ok := node.(*ast.Ident); ok && uses.Uses[id] == entryObj {
-			found = id.Pos()
-			return false
-		}
-		if !hasImport {
-			return true
-		}
+	for node := range ast.Preorder(file) {
 		imageEntryMarkNonDotRef(node, skip)
-		if pos, hit := imageEntryUnresolvedSelector(node, aliases, uses); hit {
-			found = pos
-			return false
+		switch n := node.(type) {
+		case *ast.Ident:
+			if uses.Uses[n] == entryObj || (dot && !skip[n] && imageEntryUnresolvedIdent(n, uses)) {
+				return n.Pos(), true
+			}
+		case *ast.SelectorExpr:
+			id, ok := n.X.(*ast.Ident)
+			if ok && aliases[id.Name] && imageEntryUnresolvedIdent(n.Sel, uses) && imageEntryIsConsensusPkgUse(uses.Uses[id]) {
+				return n.Sel.Pos(), true
+			}
 		}
-		if pos, hit := imageEntryUnresolvedDotRef(node, dot, skip, uses); hit {
-			found = pos
-			return false
-		}
-		return true
-	})
-	return found, found.IsValid()
+	}
+	return token.NoPos, false
 }
 
 func imageEntryExternalCensus(t *testing.T, fset *token.FileSet, parsed []*ast.File, uses *types.Info, entryObj types.Object) {
@@ -1279,6 +1242,11 @@ func TestImageEntryExternalCensusFiltersUnrelatedNames(t *testing.T) {
 		{"aliased_selector_typechecked", "package p\nimport c " + cons + "\nvar _ = c.EnterImageMDBX\n", true, false, true},
 		{"shadowed_alias_typechecked", "package p\nimport (\n\tc " + cons + "\n\t\"example.com/otherpkg\"\n)\nfunc f() { c := otherpkg.New(); _ = c.EnterImageMDBX }\n", true, false, false},
 		{"dot_import_value_unresolved", "package p\nimport . " + cons + "\nvar _ = EnterImageMDBX\n", false, false, true},
+		{"dot_local", "package p\nimport . " + cons + "\nfunc f(x any){ switch EnterImageMDBX := x.(type) {} }", false, false, false},
+		{"dot_rhs", "package p\nimport . " + cons + "\nfunc f(){ switch EnterImageMDBX := any(EnterImageMDBX).(type) {} }", false, false, true},
+		{"dot_rhs_call", "package p\nimport . " + cons + "\nfunc f(){ switch x := any(EnterImageMDBX()).(type) {} }", false, false, true},
+		{"dot_case", "package p\nimport . " + cons + "\nfunc f(x any){ switch x.(type) {case int: _ = EnterImageMDBX} }", false, false, true},
+		{"dot_case_call", "package p\nimport . " + cons + "\nfunc f(x any){ switch v := x.(type) {case int: EnterImageMDBX()} }", false, false, true},
 	}
 	for _, tc := range cases {
 		fset := token.NewFileSet()
@@ -1315,6 +1283,12 @@ func TestImageEntryIntraCensusFiltersUnrelatedNames(t *testing.T) {
 		{"func_value_resolved", "package consensus\nvar _ = EnterImageMDBX\n", true, true},
 		{"direct_call_unresolved", "package consensus\nfunc f() { EnterImageMDBX() }\n", false, true},
 		{"func_value_unresolved", "package consensus\nvar _ = EnterImageMDBX\n", false, true},
+		{"switch_local", "package consensus\nfunc f(x any){ switch EnterImageMDBX := x.(type) {case int: _ = EnterImageMDBX} }", true, false},
+		{"switch_local_unresolved", "package consensus\nfunc f(x any){ switch EnterImageMDBX := x.(type) {} }", false, false},
+		{"switch_rhs", "package consensus\nfunc f(){ switch EnterImageMDBX := any(EnterImageMDBX).(type) {} }", false, true},
+		{"switch_rhs_call", "package consensus\nfunc f(){ switch v := any(EnterImageMDBX()).(type) {} }", false, true},
+		{"switch_case", "package consensus\nfunc f(x any){ switch x.(type) {case int: _ = EnterImageMDBX} }", false, true},
+		{"switch_case_call", "package consensus\nfunc f(x any){ switch v := x.(type) {case int: _ = v; EnterImageMDBX()} }", true, true},
 	} {
 		fset := token.NewFileSet()
 		fDecl, err1 := parser.ParseFile(fset, "image_entry_mdbx_cgo.go", decl, 0)
