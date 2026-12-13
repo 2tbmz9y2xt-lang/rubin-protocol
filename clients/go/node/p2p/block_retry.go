@@ -118,19 +118,13 @@ func (p *peer) runBlockRetry(slot *blockRetrySlot, timer *time.Timer) {
 	}
 }
 
-// sendBlockRetry runs the send path after an observed release and reports whether the
-// getdata frame was written and SENT published. It returns without writing, and leaves the
-// connection open, when its first check finds the slot context canceled or the engine
-// terminal latch set, or when the bounded writer acquisition observes cancellation or the
-// slot deadline while contended or at its recheck after acquiring, or when, with the writer
-// mutex acquired, an earlier frame write on this connection has set directWriteTerminal; that
-// refusal releases the writer mutex once, records no error and closes nothing. The latch is
-// checked only at that first check, before the acquisition, so a latch set later may let this
-// one getdata go, as may a cancellation after the recheck. Any error from the frame write,
-// including its own deadline checks, is a send failure: the writer mutex is released first,
-// then the error is recorded with setLastError and only this connection is closed, also when
-// the frame write unwinds after that error. The writer mutex is released when the frame write
-// unwinds; an unwind with no frame error records nothing and closes nothing.
+// sendBlockRetry reports whether the getdata frame was written and SENT published. Without writing or closing, it
+// returns false on a canceled slot context or engine latch at entry (the latch is read only there), on cancellation
+// or the slot deadline during the bounded writer acquisition, and, with the writer mutex held, on directWriteTerminal
+// set by an earlier frame write; that refusal releases the writer mutex once. The writer mutex is released when the
+// frame write returns or unwinds. A frame write error, including its deadline checks, is recorded with setLastError
+// and only this connection is closed, after the mutex release and also when the write unwinds after that error; an
+// unwind with no frame error records and closes nothing (RUBIN_L1_P2P_AUX.md Section 2.1).
 func (p *peer) sendBlockRetry(slot *blockRetrySlot) bool {
 	if slot.ctx.Err() != nil || p.service.cfg.SyncEngine.TerminalFaulted() {
 		return false

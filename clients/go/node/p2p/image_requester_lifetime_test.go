@@ -894,8 +894,9 @@ func testImageVerifiedProbeAcrossFailedWrite(t *testing.T, unwinds bool) {
 	limits.Global.HolderBytes = 128
 	f, r := newReplyRound(t, 2, replyEmptyAnchor, limits, true)
 	hash, q := [32]byte{0x63}, imageReplyQuery(replyEmptyAnchor, 1, 1, replyLimit)
-	usage := func() [2]uint64 {
-		req := f.lockRequester()
+	usage := func() [2]uint64 { // also read inside the error text, on the probe's goroutine: it takes no t
+		req := f.s.imageRequester
+		req.mu.Lock()
 		defer req.mu.Unlock()
 		return [2]uint64{r.global[unitPendingNetworkBytes], r.global[unitHolderBytes]}
 	}

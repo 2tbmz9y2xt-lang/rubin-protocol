@@ -734,8 +734,11 @@ func testImageRetirementUnwindAfterFrameError(t *testing.T, tc imageRetirementUn
 		f.wires[0].armStallAfter(0).release <- writeErr
 	}
 	var inst *imageInstance
-	f.clock.onReadFrom(".(*Service).sampleBodyCutoff", func(time.Time) time.Time {
-		inst = f.instance(1)
+	f.clock.onReadFrom(".(*Service).sampleBodyCutoff", func(time.Time) time.Time { // runs on the request's goroutine: it takes no t
+		req := f.s.imageRequester
+		req.mu.Lock()
+		inst = currentLocked(req, imageTestAnchor, 1)
+		req.mu.Unlock()
 		imageUnwinder(tc.goexit)()
 		return time.Time{}
 	})
