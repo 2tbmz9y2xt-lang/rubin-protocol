@@ -38,6 +38,9 @@ func TestImageRequesterLifetime(t *testing.T) {
 	t.Run("pending capacity", inImageBubble(testImageOutcomePendingCapacity))
 	t.Run("first write error", testImageFirstWriteError)
 	t.Run("reply against transport refusal", testImageReplyAgainstRefusal)
+	t.Run("failed probe write beside the reconstruction of its body hash", testImageFailedProbeBesideReconstruction)
+	t.Run("verified probe reply across a failed write whose error text read returns", func(t *testing.T) { testImageVerifiedProbeAcrossFailedWrite(t, false) })
+	t.Run("verified probe reply across a failed write whose error text read panics", func(t *testing.T) { testImageVerifiedProbeAcrossFailedWrite(t, true) })
 	t.Run("round close", inImageBubble(testImageRoundOutcomeClose))
 	t.Run("service close", testImageServiceOutcomeClose)
 	t.Run("leased receive", testImageLeasedReceive)
@@ -729,7 +732,9 @@ func checkImageReplyAgainstRefusal(t *testing.T, probe, replyFirst bool) {
 	base.s.cfg.EnableImageRequester = true
 	f := &imageReplyFixture{imageTestFixture: base}
 	r := f.beginReplyRound(t.Context(), replyEmptyAnchor, imageReplyLimits(), probe)
-	hash, command, payload := [32]byte{0x26}, replyNegative, imageReplyQBytes
+	blockRetryService(t, f.s)
+	compact := armCompactRequest(t, f.peers[0]) // the probes and the re-request carry the hash of the block under reconstruction
+	hash, command, payload := compact.hash, replyNegative, imageReplyQBytes
 	if probe {
 		command, payload = replyChunk, func(q consensus.UTXOImageQuery) []byte { return replyChunkBytes(q, nil, nil, nil, nil) }
 	}
@@ -761,8 +766,6 @@ func checkImageReplyAgainstRefusal(t *testing.T, probe, replyFirst bool) {
 	deliver(0, taken)
 	token := take(0, taken)
 	send(0, sibling, nil)
-	blockRetryService(t, f.s)
-	compact := armCompactRequest(t, f.peers[0])
 	lease := compact.lease
 	notify := make(chan struct{}) // the re-request for the body hash the requests carry is SENT under Probe and WAITING under Request
 	slot := armBlockRetrySlot(t, f.peers[0], hash, notify, time.Now())
@@ -855,6 +858,71 @@ func checkImageReplyAgainstRefusal(t *testing.T, probe, replyFirst bool) {
 		f.requireToken(token, r, 0, hash, true)
 	}
 	compact.complete(t, p)
+}
+
+// testImageFailedProbeBesideReconstruction fails the write of a probe whose body hash is the block its peer
+// reconstructs.
+func testImageFailedProbeBesideReconstruction(t *testing.T) {
+	base := newImageTestFixture(t, 1)
+	base.s.cfg.EnableImageRequester = true
+	f := &imageReplyFixture{imageTestFixture: base}
+	r, p := f.beginReplyRound(t.Context(), replyEmptyAnchor, imageReplyLimits(), true), f.peers[0]
+	compact, lostAtClose := armCompactRequest(t, p), "not probed"
+	f.onClose(0, func() { lostAtClose = compact.lost(p) })
+	f.wires[0].armStallAfter(0).release <- syscall.EPIPE
+	q := imageReplyQuery(replyEmptyAnchor, 1, 1, replyLimit)
+	requireEqual(t, imageReplyCall(r, t.Context(), f.ids[0], q, compact.hash), imageResult{q, syscall.EPIPE}, "probe whose write failed")
+	requireEqual(t, [2]string{lostAtClose, compact.lost(p)}, [2]string{}, "reconstruction in the close by the failed probe and after it")
+	requireEqual(t, f.conns[0].socketCalls(), [3]int{1, 1, 1}, "write deadlines, writes and closes of the failed probe")
+	compact.complete(t, p)
+}
+
+// testImageVerifiedProbeAcrossFailedWrite lets the verified reply of a probe complete it inside its payload Write, then
+// fails that Write and reads, inside the first read of the error text, Receive for its start and the round's pending
+// and holder bytes. The session's reader is held on a later frame, so the session outlives the close.
+func testImageVerifiedProbeAcrossFailedWrite(t *testing.T, unwinds bool) {
+	limits := imageReplyLimits()
+	limits.Global.HolderBytes = 128
+	f, r := newReplyRound(t, 2, replyEmptyAnchor, limits, true)
+	hash, q := [32]byte{0x63}, imageReplyQuery(replyEmptyAnchor, 1, 1, replyLimit)
+	usage := func() [2]uint64 {
+		req := f.lockRequester()
+		defer req.mu.Unlock()
+		return [2]uint64{r.global[unitPendingNetworkBytes], r.global[unitHolderBytes]}
+	}
+	taken, takenErr, inError := ImageResult{}, errImageNoResult, [2]uint64{math.MaxUint64, math.MaxUint64}
+	writeErr := &imageTextHookError{sync.OnceFunc(func() {
+		taken, takenErr = f.receiveReplyRaw(r, q.StartKey)
+		inError = usage()
+		if unwinds {
+			panic(imageUnwindSentinel)
+		}
+	})}
+	send := f.parkReplySend(r, t.Context(), 0, q, hash, func() error { return writeErr })
+	defer send.release()
+	payload, read := replyChunkBytes(q, nil, nil, nil, nil), f.workers[0].wire.readBytes.Load()
+	f.deliver(0, replyChunk, payload)
+	transportSyncDeliver(t, f, 0, read, len(payload)) // the reader counted the reply and its ping before the hold below is placed
+	requireReplyOutcome(f, r, q, imageOutcome{}, replyChunk, true)
+	requireEqual(t, usage(), [2]uint64{imageRequestBytes, 128}, "pending and holder bytes with the verified reply staged inside the Write")
+	held, resume := holdReplyStage(t, f.workers[0], "checked-frame", len(payload))
+	defer resume()
+	f.sendFrame(0, replyChunk, payload, false)
+	requireChannelClosed(t, held, "reader of the session held on a later frame")
+	send.release()
+	report := awaitImageResult(t, send.done, "probe whose write failed")
+	requireReplyResult(t, taken, takenErr, ImageResult{}, context.Canceled)
+	requireEqual(t, inError, [2]uint64{0, 128}, "pending and holder bytes while the error text is read")
+	requireChannelClosed(t, f.workers[0].conn.closed, "close by the failed probe")
+	if unwinds {
+		requireImageUnwindValue(t, report, false)
+		f.requireEmpty(r, 1, errImageNoAssignment)
+		requireEqual(t, usage(), [2]uint64{}, "pending and holder bytes after the error text read panicked")
+		return
+	}
+	requireEqual(t, report, any(imageResult{q: q}), "probe its verified reply completed")
+	f.requireToken(f.takeEmptyRange(r, q, true), r, 0, hash, true)
+	f.requireEmpty(r, 1, errImageNoAssignment)
 }
 
 func testImageRoundOutcomeClose(t *testing.T) {

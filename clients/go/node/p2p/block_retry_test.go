@@ -749,8 +749,9 @@ func TestBlockRetrySend(t *testing.T) {
 			phases[2], held[1], during[2], atClose = retryPhaseNow(p), heldLocks(p), leases(), observePeer(p)
 		}
 		notify := make(chan struct{})
-		slot := armBlockRetrySlot(t, p, hash, notify, time.Now())
 		compact, lostAtClose := armCompactRequest(t, p), "not probed"
+		hash := compact.hash // the failing re-request is for the block under reconstruction
+		slot := armBlockRetrySlot(t, p, hash, notify, time.Now())
 		before, dumpAtClose, closeHook := peerDump(p, failedFrameFields...), "not probed", conn.closeHook
 		conn.closeHook = func() { closeHook(); dumpAtClose, lostAtClose = peerDump(p, failedFrameFields...), compact.lost(p) }
 		close(notify)

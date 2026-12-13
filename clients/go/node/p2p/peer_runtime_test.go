@@ -699,8 +699,8 @@ func TestPeerWritePublicationUnderLock(t *testing.T) {
 		want := seedPeerScores(p)
 		require(t, want.own.BanScore == 2 && want.own.HandshakeComplete && want.registered == want.own && want.entries == 1 && want.qualityScore == 40 && want.qualityHeight == 7, "seeded peer state, quality and peer manager entry %+v", want)
 		blockRetryService(t, f.s)
-		hash := [32]byte{0xd4}
 		compact, lostAtClose := armCompactRequest(t, p), "not probed"
+		hash := compact.hash                                                   // the waiting re-request is for the block under reconstruction
 		slot := armBlockRetrySlot(t, p, hash, make(chan struct{}), time.Now()) // waits for a release that does not come
 		atClose, held, skip := peerObservation{}, "not probed", append(slices.Clone(failedFrameFields), "imageSession")
 		before, dumpAtClose := peerDump(p, skip...), "not probed"
@@ -729,36 +729,53 @@ func TestPeerWritePublicationUnderLock(t *testing.T) {
 	})
 	closedClose := &net.OpError{Op: "close", Net: "tcp", Err: net.ErrClosed}
 	failedClose := &net.OpError{Op: "close", Net: "tcp", Source: stubAddr("192.0.2.1:4001"), Addr: stubAddr("192.0.2.40:9"), Err: os.NewSyscallError("close", syscall.EIO)}
-	for _, tc := range []struct {
+	type failedSender struct {
 		owner    string
+		write    bool // the first write fails with a broken pipe; otherwise the first write deadline call fails as closed
 		closeErr *net.OpError
-	}{{"IMAGE request", closedClose}, {"block re-request", closedClose}, {"IMAGE request", failedClose}, {"block re-request", failedClose}} {
-		owner, closeErr := tc.owner, tc.closeErr
-		t.Run("first write deadline call of the "+owner+" fails, close fails with "+closeErr.Err.Error(), func(t *testing.T) {
+	}
+	var failed []failedSender
+	for _, owner := range []string{"IMAGE request", "block re-request"} {
+		for _, closeErr := range []*net.OpError{closedClose, failedClose} {
+			failed = append(failed, failedSender{owner, false, closeErr}, failedSender{owner, true, closeErr})
+		}
+	}
+	for _, tc := range failed {
+		owner, closeErr, call := tc.owner, tc.closeErr, "write deadline call"
+		if tc.write {
+			call = "write"
+		}
+		t.Run("first "+call+" of the "+owner+" fails, close fails with "+closeErr.Err.Error(), func(t *testing.T) {
 			f, round := newImageRound(t, 1, 0)
 			blockRetryService(t, f.s)
 			p, conn, id := f.peers[0], f.conns[0], uint64(1)
 			cause := &net.OpError{Op: "set", Net: "tcp", Addr: stubAddr("192.0.2.1:4001"), Err: net.ErrClosed} // the shape a deadline call on a closed TCP connection returns: the local address alone
-			conn.deadlineHook = func(call int) error {
-				if call == 1 {
-					return cause
+			text, calls := "set tcp 192.0.2.1:4001: use of closed network connection", [3]int{1, 0, 1}
+			if tc.write {
+				cause = &net.OpError{Op: "write", Net: "tcp", Source: stubAddr("192.0.2.1:4001"), Addr: stubAddr("192.0.2.40:9"), Err: os.NewSyscallError("write", syscall.EPIPE)} // the shape a TCP write returns
+				text, calls = "write tcp 192.0.2.1:4001->192.0.2.40:9: write: broken pipe", [3]int{1, 1, 1}
+				f.wires[0].armStallAfter(0).release <- cause
+			} else {
+				conn.deadlineHook = func(call int) error {
+					if call == 1 {
+						return cause
+					}
+					return nil
 				}
-				return nil
 			}
 			conn.closeErr = closeErr // the close fails too, as closed already or with its own errno, and is not the recorded error
 			want, atClose := seedPeerScores(p), peerObservation{}
 			f.onClose(0, func() { atClose = observePeer(p) })
 			if owner == "IMAGE request" {
-				requireEqual(t, f.request(round, context.Background(), 0, 1), imageResult{expectedImageQuery(1, 1), cause}, "IMAGE request whose first write deadline call failed")
+				requireEqual(t, f.request(round, context.Background(), 0, 1), imageResult{expectedImageQuery(1, 1), cause}, "IMAGE request whose first "+call+" failed")
 				id = 2
 			} else {
-				require(t, !directRetry(t, p, [32]byte{0xd4}), "re-request whose first write deadline call failed completed a send")
+				require(t, !directRetry(t, p, [32]byte{0xd4}), "re-request whose first %s failed completed a send", call)
 			}
 			requireImageResult(t, f.request(round, context.Background(), 0, 9), id, 9, net.ErrClosed, "IMAGE request after the failed direct sender")
-			const text = "set tcp 192.0.2.1:4001: use of closed network connection"
 			want.own.LastError, want.registered.LastError = text, text
 			requireEqual(t, [2]peerObservation{atClose, observePeer(p)}, [2]peerObservation{want, want}, "peer state, quality and peer manager entry in the close and after the refused request")
-			requireEqual(t, conn.socketCalls(), [3]int{1, 0, 1}, "write deadlines, writes and closes after the refused request")
+			requireEqual(t, conn.socketCalls(), calls, "write deadlines, writes and closes after the refused request")
 		})
 	}
 	t.Run("no classification of a required or partial frame error", func(t *testing.T) {
