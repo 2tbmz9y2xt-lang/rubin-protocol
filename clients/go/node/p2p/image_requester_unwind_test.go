@@ -574,6 +574,16 @@ func testImageFailedWriteUnwinds(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) { testImageRetirementUnwindAfterFrameError(t, tc) })
 	}
 	t.Run("pending bytes released before the failed write's error is recorded", testImagePendingBeforeLastError)
+	t.Run("Receive parked on the start of a request whose write fails", inImageBubble(func(t *testing.T) {
+		f, round := newImageRound(t, 1, 0)
+		stall, pending := f.stalledRequest(t, round, context.Background(), 0, 1)
+		parked := goTakeImage(round, t.Context(), 1)
+		synctest.Wait()
+		requireImageWaiting(t, parked, "Receive on the start of the request inside its write")
+		stall.release <- syscall.EPIPE
+		requireImageResult(t, awaitImageResult(t, pending, "request whose write fails"), 1, 1, syscall.EPIPE, "request whose write fails")
+		requireEqual(t, awaitImageResult(t, parked, "Receive parked on the failed request's start"), imageResult{err: errImageNoAssignment}, "Receive parked on the failed request's start")
+	}))
 }
 
 // imageTextHookError runs hook each time its text is read.

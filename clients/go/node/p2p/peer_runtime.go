@@ -961,10 +961,10 @@ func (p *peer) writeOutboundFrame(command string, payload []byte, absoluteDeadli
 
 // writeFrame writes one frame with writeMu held and stores the error of the frame write in *frameErr before the
 // body retirement runs. Before that retirement, and before the call returns or unwinds, it sets directWriteTerminal
-// when the frame leaves the stream unusable for another frame: an error that retires the stream after the frame
-// reached the connection, or an unwind with the frame incomplete or with a connection Write not returned. A frame
-// refused before its first connection call, and an unwind with no byte accepted and no Write in progress, leave
-// directWriteTerminal unchanged.
+// when the frame leaves the stream unusable for another frame: a frame error after the frame reached the connection
+// that retires the stream or whose classification unwinds, or an unwind with the frame incomplete or with a
+// connection Write not returned. A frame refused before its first connection call, and an unwind with no frame
+// error, no byte accepted and no Write in progress, leave directWriteTerminal unchanged.
 func (p *peer) writeFrame(command string, payload []byte, absoluteDeadline time.Time, optional bool, frameErr *error) {
 	retire := true
 	progress := frameWriteProgress{}
