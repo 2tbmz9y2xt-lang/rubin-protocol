@@ -47,10 +47,10 @@ func (w *imageEntryWorld) assertClosedCorruptReopen(t *testing.T, label string) 
 	replayEngineClass(t, err, mdbx.EngineIntegrity, label+" reopen after close")
 }
 
-func assertImageEntryTerminalClosedRefusal(t *testing.T, w *imageEntryWorld, cfg *ImageEntryConfigV1, wantTruth mdbx.CommitTruth, wantRes string, wantErr error) {
+func assertImageEntryTerminalClosedRefusal(t *testing.T, ctx context.Context, w *imageEntryWorld, cfg *ImageEntryConfigV1, wantTruth mdbx.CommitTruth, wantRes string, wantErr error) {
 	t.Helper()
 	view := &imageEntryView{version: 1}
-	again := w.run(t, context.Background(), view, cfg, 0)
+	again := w.run(t, ctx, view, cfg, 0)
 	prot, rel := view.counts()
 	logicalMDBXAssert(t, again.Decision == ImageEntryDecisionNoneV1 && again.Result == wantRes && again.CanonicalTruth == "OLD" && again.Truth == wantTruth && again.Stage == mdbx.UpdateStagePrewrite && again.Checkpoint == nil && again.Session == nil && replaySameErr(again.Err, wantErr) && prot == 0 && rel == 0 && !view.held.Load(), "terminal-closed prewrite refusal: %+v wantRes=%q prot=%d rel=%d", again, wantRes, prot, rel)
 }
@@ -70,7 +70,7 @@ func assertImageEntryJoinedAbortRetained(t *testing.T, w *imageEntryWorld, cfg *
 	logicalMDBXAssert(t, !viewRan && replaySameErr(vErr, wantErr), "retained View after abort EIO: ran=%v err=%v", viewRan, vErr)
 	uTruth, uStage, uErr := w.store.Update(func(*mdbx.Reader) (mdbx.Batch, error) { updRan = true; return mdbx.Batch{}, nil })
 	logicalMDBXAssert(t, !updRan && uTruth == mdbx.CommitTruthOld && uStage == mdbx.UpdateStagePrewrite && replaySameErr(uErr, wantErr), "retained Update after abort EIO: ran=%v %v %v %v", updRan, uTruth, uStage, uErr)
-	assertImageEntryTerminalClosedRefusal(t, w, cfg, mdbx.CommitTruthOld, wantResult, wantErr)
+	assertImageEntryTerminalClosedRefusal(t, t.Context(), w, cfg, mdbx.CommitTruthOld, wantResult, wantErr)
 }
 
 func imageEntryModeName(retry bool) (string, ImageEntryDecisionV1) {
@@ -114,7 +114,7 @@ func TestImageEntryFixtureCrossingAndTerminalRefusal(t *testing.T) {
 					logicalMDBXAssert(t, out.Checkpoint == nil, "unexpected non-nil checkpoint on %s: %+v", tc.name, out.Checkpoint)
 				}
 				replayCrossedErr(t, out.Err, tc.truth, tc.scenario == mdbx.SelectedDamageCommitUnreadable)
-				assertImageEntryTerminalClosedRefusal(t, w, cfg, tc.truth, selectedSideCapacity, out.Err)
+				assertImageEntryTerminalClosedRefusal(t, t.Context(), w, cfg, tc.truth, selectedSideCapacity, out.Err)
 				if tc.scenario == mdbx.SelectedDamageCommitThird {
 					w.assertClosedCorruptReopen(t, tc.name)
 				} else {
@@ -156,7 +156,7 @@ func TestImageEntryFixturePrewritePrecommitAndDriftFaults(t *testing.T) {
 				logicalMDBXAssert(t, ev.Faults == 1 && ev.BeginWrite == uint64(tc.guards) && ev.Commits == 0 && p == tc.guards && r == tc.guards && !view.held.Load(), "evidence %+v guard=%d/%d", ev, p, r)
 				logicalMDBXAssert(t, out.Decision == ImageEntryDecisionNoneV1 && out.Result == tc.result && out.CanonicalTruth == "OLD" && out.Truth == mdbx.CommitTruthOld && out.Stage == tc.stage && out.Session == nil && out.Checkpoint == nil, "outcome %+v", out)
 				replayEngineClass(t, out.Err, tc.class, tc.name)
-				assertImageEntryTerminalClosedRefusal(t, w, cfg, mdbx.CommitTruthOld, tc.retained, out.Err)
+				assertImageEntryTerminalClosedRefusal(t, t.Context(), w, cfg, mdbx.CommitTruthOld, tc.retained, out.Err)
 				w.reopenClosed(t)
 				logicalMDBXAssert(t, reflect.DeepEqual(pre, w.snapshot(t)), "preimage changed")
 			})
@@ -171,7 +171,7 @@ func TestImageEntryFixturePrewritePrecommitAndDriftFaults(t *testing.T) {
 			prot, rel := view.counts()
 			var ee *mdbx.EngineError
 			logicalMDBXAssert(t, err == nil && drift == 1 && prot == 1 && rel == 1 && !view.held.Load() && out.Decision == ImageEntryDecisionNoneV1 && out.Result == replayEntryStale && out.CanonicalTruth == "OLD" && out.Truth == mdbx.CommitTruthOld && out.Stage == mdbx.UpdateStagePrewrite && out.Session == nil && out.Checkpoint == nil && errors.As(out.Err, &ee) && ee.Class == mdbx.EngineStateMismatch && ee.Diagnostic == replayTreeSnapshotMismatch, "drift: %v %+v", err, out)
-			assertImageEntryTerminalClosedRefusal(t, w, cfg, mdbx.CommitTruthOld, replayEntryStale, out.Err)
+			assertImageEntryTerminalClosedRefusal(t, t.Context(), w, cfg, mdbx.CommitTruthOld, replayEntryStale, out.Err)
 			w.assertClosedCorruptReopen(t, modeName+"/snapshot_drift_stale")
 		})
 	}
@@ -257,7 +257,7 @@ func TestImageEntryFixtureCorruptAuthorityAndReadPrecedence(t *testing.T) {
 			prot, rel := view.counts()
 			assertImageEntryRefusal(t, out, prot, rel, view.held.Load(), 0, 0, selectedSideIntegrity, nil, tc.name)
 			replayEngineClass(t, out.Err, mdbx.EngineIntegrity, tc.name)
-			assertImageEntryTerminalClosedRefusal(t, w, cfg, mdbx.CommitTruthOld, selectedSideIntegrity, out.Err)
+			assertImageEntryTerminalClosedRefusal(t, t.Context(), w, cfg, mdbx.CommitTruthOld, selectedSideIntegrity, out.Err)
 			w.assertClosedCorruptReopen(t, tc.name)
 		})
 	}
@@ -320,7 +320,7 @@ func TestImageEntryFixtureCorruptAuthorityAndReadPrecedence(t *testing.T) {
 		eProt, eRel := emptyView.counts()
 		assertImageEntryRefusal(t, emptyOut, eProt, eRel, emptyView.held.Load(), 0, 0, selectedSideIntegrity, nil, "zero 0x03 empty")
 		replayEngineClass(t, emptyOut.Err, mdbx.EngineIntegrity, "zero 0x03 empty")
-		assertImageEntryTerminalClosedRefusal(t, wEmpty, cfgEmpty, mdbx.CommitTruthOld, selectedSideIntegrity, emptyOut.Err)
+		assertImageEntryTerminalClosedRefusal(t, t.Context(), wEmpty, cfgEmpty, mdbx.CommitTruthOld, selectedSideIntegrity, emptyOut.Err)
 		wEmpty.assertClosedCorruptReopen(t, "zero 0x03 empty")
 	})
 }
@@ -355,7 +355,7 @@ func checkImageEntryRead(t *testing.T, w *imageEntryWorld, ctx context.Context, 
 		replayEngineClass(t, out.Err, class, "get")
 		var ee *mdbx.EngineError
 		logicalMDBXAssert(t, errors.As(out.Err, &ee) && ee.Operation == "get" && ee.Code == code && calls == 0 && replaySameErr(next, out.Err), "retained Get %v next=%v calls=%d", out.Err, next, calls)
-		assertImageEntryTerminalClosedRefusal(t, w, cfg, mdbx.CommitTruthOld, result, out.Err)
+		assertImageEntryTerminalClosedRefusal(t, ctx, w, cfg, mdbx.CommitTruthOld, result, out.Err)
 		if bytes.Equal(badWidth, []byte{3}) {
 			w.assertClosedCorruptReopen(t, "invalid identity width")
 			return

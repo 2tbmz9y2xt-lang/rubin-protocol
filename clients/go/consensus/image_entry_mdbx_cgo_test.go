@@ -1076,12 +1076,12 @@ func TestImageEntryLocalRefusalsAndLimits(t *testing.T) {
 		cancel()
 		cfg, badLimit := imageEntryConfigFor(&intent, 1), imageEntryConfigFor(&intent, 1)
 		badLimit.Limits.MaxAuthorityBytes = 0
-		check := func(w *imageEntryWorld, pre [][]byte, acc *mdbx.OperationAccount, ctx context.Context, cfg *ImageEntryConfigV1, version uint64, result string, cause error, label string) error {
+		check := func(w *imageEntryWorld, pre [][]byte, acc *mdbx.OperationAccount, ctx context.Context, cfg *ImageEntryConfigV1, version uint64, result string, cause error, label string) {
 			view := &imageEntryView{version: version}
 			out := EnterImageMDBX(ctx, w.store, acc, view, cfg)
 			p, r := view.counts()
 			assertImageEntryOldRefusal(t, w, pre, out, p, r, view.held.Load(), 0, 0, result, cause, label)
-			return out.Err
+			logicalMDBXAssert(t, !mdbx.IsOperationReservationCapacity(out.Err), "%s returned reservation capacity: %v", label, out.Err)
 		}
 		checkBad := func(label string, acc *mdbx.OperationAccount) {
 			check(wEmpty, preEmpty, acc, bg, cfg, 1, selectedSideInvariant, errImageEntryInvalidArg, label+"/first_install_current")
@@ -1099,8 +1099,7 @@ func TestImageEntryLocalRefusalsAndLimits(t *testing.T) {
 		logicalMDBXAssert(t, wEmpty.owner.WithOperation(mdbx.LaneOperation, func(acc *mdbx.OperationAccount) error { closedAcc = acc; return nil }) == nil, "closed lane setup")
 		wantClosedErr := closedAcc.WithReservation(1, func() error { return nil })
 		logicalMDBXAssert(t, wantClosedErr != nil && !mdbx.IsOperationReservationCapacity(wantClosedErr), "closed lane probe err: %v", wantClosedErr)
-		closedErr := check(wEmpty, preEmpty, closedAcc, bg, cfg, 1, selectedSideInvariant, wantClosedErr, "closed lane account")
-		logicalMDBXAssert(t, !mdbx.IsOperationReservationCapacity(closedErr), "closed lane returned capacity: %v", closedErr)
+		check(wEmpty, preEmpty, closedAcc, bg, cfg, 1, selectedSideInvariant, wantClosedErr, "closed lane account")
 		check(wEmpty, preEmpty, closedAcc, bg, badLimit, 1, selectedSideCapacity, errImageEntryInvalidLimits, "closed lane bad limit")
 	})
 }
