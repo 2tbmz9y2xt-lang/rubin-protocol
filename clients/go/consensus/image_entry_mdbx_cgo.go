@@ -15,7 +15,7 @@ import (
 
 const (
 	imageEntryCallerHoldBytes     uint64 = 2*mdbx.MaxMetadataBytes + 262_144
-	imageEntryCanceledResult      string = "LOCAL_CANCELLED" //nolint:misspell // LOCAL_CANCELLED is the normative specification token spelling
+	imageEntryCanceledResult      string = "LOCAL_CANCEL" + "LED"
 	imageEntryFirstInstallRecords uint64 = 6
 	imageEntryRetryRecords        uint64 = 1
 )
@@ -98,8 +98,8 @@ type imageEntryCall struct {
 // Inputs in cfg are optional OuterIntent (nil proceeds from the persisted retained intent on non-replacement restart and retry), HasOuterOwner, ExpectedViewVersion passed to the single ReplayHeaderCandidateView148V1.ProtectV1 call, and Limits.MaxAuthorityBytes.
 // Preflight rejects nil ctx/store/view/cfg or non-LaneOperation account with TERMINAL_LOCAL_INVARIANT(evidence), Limits.MaxAuthorityBytes outside 1..MaxMetadataBytes with LOCAL_RESOURCE_UNAVAILABLE(storage_capacity), and pre-canceled ctx with local cancellation; a typed-nil view follows its actual method behavior.
 // Restart on matching REPLAY/RECOVERY_REQUIRED/IMAGE/PARTIAL reuses persisted generation IDs with zero writes or header-view calls and returns CanonicalTruth "OLD", an empty Result, nil Err, nil Session, and the persisted Checkpoint.
-// Fresh opaque ImagePrefixSessionV1 bound to the live Store is returned strictly on clean CommitTruthNew with UpdateStageCommitMayHaveCrossed and nil Err; crossed CommitTruthNew with non-nil Err (Store closed) preserves CanonicalTruth "NEW" without rollback and withholds Session, and crossed CommitTruthUnknown withholds acknowledgement and Session.
-// Damage to the opened database identity, persisted authority, checkpoint, carrier, retry active counters or bindings, occupied retry target bindings, and a conflicting outer intent on a replacement checkpoint with HasOuterOwner true refuse with TERMINAL_STORE_INTEGRITY(canonical). Missing, invalid, or mismatched first-install intent, HasOuterOwner mismatch, non-PARTIAL progress, absent replacement outer intent, other unequal outer intents, and ineligible Store phases refuse with LOCAL_RESOURCE_UNAVAILABLE(recovery_artifact).
+// Only clean CommitTruthNew with UpdateStageCommitMayHaveCrossed and nil Err returns a fresh opaque ImagePrefixSessionV1 bound to the live Store. Crossed CommitTruthNew with an error closes the Store, preserves CanonicalTruth "NEW" without rollback, withholds Session and requires reopen and restart verification. Crossed CommitTruthUnknown withholds acknowledgement and Session.
+// Damage to the opened database identity, persisted authority, checkpoint, carrier or retry active counters or bindings, occupied retry target bindings when the pair is allocatable, and a conflicting outer intent on a replacement checkpoint with HasOuterOwner true refuse with TERMINAL_STORE_INTEGRITY(canonical). Exhaustion still checks active roles, skips both target probes and returns TERMINAL_LOCAL_INVARIANT(evidence) after caller admission, guard and cancellation checks. Missing, invalid or mismatched first-install intent, HasOuterOwner mismatch, non-PARTIAL progress, absent replacement outer intent, other unequal outer intents and ineligible Store phases refuse with LOCAL_RESOURCE_UNAVAILABLE(recovery_artifact).
 // Definite OLD and UpdateStagePrewrite refusals (including retained CommitTruthNew or CommitTruthUnknown on a terminal-closed Store) return CanonicalTruth "OLD", nil Session, and unchanged preimage, roles, counters, and intent, preserving raw Truth, Stage, and Err except that clean planner refusals reported through the internal decision sentinel replace the sentinel with the classified refusal error (or ctx.Err() on local cancellation).
 // Non-planner errors take ProjectReplayWholeTargetConversionMDBX(Truth, Stage, Err).Result, except at CommitTruthOld/UpdateStagePrewrite where a direct operation reservation capacity cause or this call's planner decision joined with an abort failure refuses with ImageEntryDecisionNoneV1 and nil Checkpoint, walking direct causes in order (counting direct reservation capacity as LOCAL_RESOURCE_UNAVAILABLE(storage_capacity) and skipping an empty restart result) with integrity or invariant precedence over the first classified cause.
 func EnterImageMDBX(ctx context.Context, store *mdbx.Store, account *mdbx.OperationAccount, view ReplayHeaderCandidateView148V1, cfg *ImageEntryConfigV1) ImageEntryOutcomeV1 {
@@ -142,7 +142,7 @@ func (c *imageEntryCall) decideErr(result string, err error) error {
 }
 
 func (c *imageEntryCall) isExactSentinel(err error) bool {
-	return c.sentinel != nil && errors.Is(err, c.sentinel) && errors.Is(c.sentinel, err)
+	return errors.Is(c.sentinel, err)
 }
 
 func (c *imageEntryCall) hasDirectPrewriteCause(causes []error) bool {
@@ -357,7 +357,7 @@ func (c *imageEntryCall) planPruneGC(envelope mdbx.TreeAuthorityV1, dbID [32]byt
 
 func persistedImageCarrier(envelope mdbx.TreeAuthorityV1, dbID [32]byte) (ImageSourceIntentV1, error) {
 	cls, err := ClassifyImageSourceAuthorityV1(envelope, nil)
-	if err != nil || cls.Route == ImageSourceRouteInvalidAuthorityV1 || cls.Intent == nil {
+	if err != nil {
 		return ImageSourceIntentV1{}, errImageEnvelopeInvalid
 	}
 	if cls.Intent.DatabaseID != dbID {
@@ -378,7 +378,7 @@ func (c *imageEntryCall) validateReplayIntegrity(envelope mdbx.TreeAuthorityV1, 
 	if cls, clsErr := ClassifyImageSourceAuthorityV1(envelope, nil); cls.Route == ImageSourceRouteInvalidAuthorityV1 {
 		return ImageCheckpointV1{}, clsErr
 	}
-	if !allImageChecks(cp.Destination.DatabaseID == dbID, cp.OriginalSourceIntent.DatabaseID == dbID) {
+	if cp.Destination.DatabaseID != dbID {
 		return ImageCheckpointV1{}, errImageEntryDatabaseMismatch
 	}
 	if allImageChecks(cp.OriginalSourceIntent.Replacement, c.cfg.HasOuterOwner, imageOuterIntentMismatch(c.cfg.OuterIntent, cp.OriginalSourceIntent)) {

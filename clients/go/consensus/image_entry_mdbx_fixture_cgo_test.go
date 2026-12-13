@@ -39,19 +39,10 @@ func imageEntryArmed(t *testing.T, w *imageEntryWorld, view *imageEntryView, cfg
 	return out, ev
 }
 
-func (w *imageEntryWorld) reopenClosed(t *testing.T) {
-	t.Helper()
-	reopened, err := mdbx.OpenTreeV1(w.path, w.cfg, w.dbID)
-	logicalMDBXAssert(t, err == nil, "OpenTreeV1 without prior Close failed: %v", err)
-	w.store = reopened
-}
-
 func (w *imageEntryWorld) assertClosedCorruptReopen(t *testing.T, label string) {
 	t.Helper()
 	reopened, err := mdbx.OpenTreeV1(w.path, w.cfg, w.dbID)
-	if reopened != nil {
-		_ = reopened.Close()
-	}
+	_ = reopened.Close()
 	logicalMDBXAssert(t, reopened == nil, "%s reopened corrupt store unexpectedly", label)
 	replayEngineClass(t, err, mdbx.EngineIntegrity, label+" reopen after close")
 }
@@ -432,6 +423,9 @@ func TestImageEntryFixtureRetryReadOrder(t *testing.T) {
 			checkImageEntryRead(t, w, t.Context(), cfg, 1, key, nil, entryReadIO, nil, 0)
 		})
 	}
+	caller := imageEntryConfigFor(&intent, 1)
+	caller.HasOuterOwner = true
+	other := imageEntryLaterIntent(t, intent, 720, 0x66, 0x77)
 	for _, tc := range []struct {
 		name          string
 		i             int
@@ -470,6 +464,10 @@ func TestImageEntryFixtureRetryReadOrder(t *testing.T) {
 				cause = schemaErr
 			}
 			checkImageEntryRead(t, w, t.Context(), cfg, 1, rows[tc.i+1], nil, selectedSideIntegrity, cause, 0)
+			if tc.i == 5 || tc.i == 6 {
+				checkImageEntryRead(t, w, t.Context(), caller, 9, rows[tc.i+1], nil, selectedSideIntegrity, errImageEnvelopeInvalid, 0)
+				checkImageEntryRead(t, w, t.Context(), imageEntryConfigFor(&other, 1), 9, rows[tc.i+1], nil, selectedSideIntegrity, errImageEnvelopeInvalid, 0)
+			}
 		})
 	}
 	for n, field := range []string{"database", "chain", "genesis"} {
@@ -484,15 +482,12 @@ func TestImageEntryFixtureRetryReadOrder(t *testing.T) {
 					*fields[n] = testHashByte(0xfa)
 					raw(t, w, rows[2+i*2], binding(root))
 				}
-				caller := imageEntryConfigFor(&intent, 1)
-				caller.HasOuterOwner = true
 				checkImageEntryRead(t, w, t.Context(), caller, 9, nil, nil, selectedSideIntegrity, errImageEnvelopeInvalid, 0)
 			})
 		}
 	}
 	t.Run("bad_request", func(t *testing.T) {
 		w := seed(t, 7)
-		other := imageEntryLaterIntent(t, intent, 720, 0x66, 0x77)
 		raw(t, w, rows[2], nil)
 		checkImageEntryRead(t, w, t.Context(), imageEntryConfigFor(&other, 1), 9, nil, nil, selectedSideIntegrity, schemaErr, 0)
 	})
