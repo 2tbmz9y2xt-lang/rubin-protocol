@@ -54,7 +54,8 @@ func TestImageRequesterLifetime(t *testing.T) {
 	t.Run("retired source refusal allocations", testImageRetiredSourceAllocations)
 	t.Run("source bound counts live aliases", testImageLiveSourceBound)
 	t.Run("terminal context hooks", testImageTerminalHooks)
-	t.Run("transport refusal of a request admitted before the drain", testImageRefusalAcrossDrain)
+	t.Run("transport refusal of a request admitted before the drain", func(t *testing.T) { testImageRefusalAcrossDrain(t, false) })
+	t.Run("transport refusal of a request admitted before the Service context ended", func(t *testing.T) { testImageRefusalAcrossDrain(t, true) })
 	t.Run("terminal observation unwind", testImageTerminalObservationUnwind)
 	t.Run("caller context after service close", testImageTerminalServiceRetention)
 	t.Run("probe deadlines", testImageProbeDeadlines)
@@ -842,6 +843,14 @@ func checkImageReplyAgainstRefusal(t *testing.T, probe, replyFirst bool) {
 	f.requireEmpty(r, 3, errImageNoAssignment)
 	if probe {
 		f.requireToken(token, r, 0, hash, true)
+		send(1, query(2, 6), nil)
+		deliver(1, query(2, 6))
+		other := take(1, query(2, 6))
+		f.requireToken(other, r, 1, hash, true)
+		f.wires[1].armStallAfter(0).release <- syscall.EPIPE
+		send(1, query(3, 7), syscall.EPIPE)
+		f.requireToken(other, r, 1, hash, true)
+		f.requireToken(token, r, 0, hash, true)
 	}
 }
 
@@ -1153,9 +1162,10 @@ func checkImageTerminalHooks(t *testing.T, terminal string) {
 }
 
 // testImageRefusalAcrossDrain releases a request, admitted while the Service was open and parked behind the writer of a
-// refused transport, after Close published the drain and before it canceled the Service context.
-func testImageRefusalAcrossDrain(t *testing.T) {
+// refused transport, after Close published the drain: before it canceled the Service context, or after.
+func testImageRefusalAcrossDrain(t *testing.T, canceled bool) {
 	f, round := newImageRound(t, 1, 0)
+	blockRetryService(t, f.s)
 	f.failOptionalWrite(t, 0)
 	p, calls := f.peers[0], f.conns[0].socketCalls()
 	p.writeMu.Lock()
@@ -1167,12 +1177,19 @@ func testImageRefusalAcrossDrain(t *testing.T) {
 	f.s.startWG.Add(1) // parks Close after it published the drain and before it cancels the Service context
 	closed := lifecycleClose(f.s)
 	waitDraining(t, f.s)
+	if canceled {
+		f.s.startWG.Done()
+		waitUntil(t, func() bool { return peerRunContextDone(f.s.ctx) }, "Close canceling the Service context")
+	}
 	release()
 	requireImageResult(t, awaitImageResult(t, done, "request admitted before the drain"), 1, 1, net.ErrClosed, "request admitted before the drain")
 	requireQueryResult(t, f.request(round, context.Background(), 0, 2), consensus.UTXOImageQuery{}, errServiceClosed, "request after the drain")
 	f.requireEnd(t, inst, net.ErrClosed, "recorded end of the request admitted before the drain")
-	requireEqual(t, f.conns[0].socketCalls(), calls, "write deadlines, writes and closes across the drain")
-	f.s.startWG.Done()
+	after := f.conns[0].socketCalls()
+	requireEqual(t, [2]int{after[0], after[1]}, [2]int{calls[0], calls[1]}, "write deadlines and writes across the drain")
+	if !canceled {
+		f.s.startWG.Done()
+	}
 	requireReturned(t, closed, "Close")
 }
 

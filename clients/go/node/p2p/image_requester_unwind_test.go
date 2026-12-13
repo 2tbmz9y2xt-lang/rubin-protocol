@@ -192,6 +192,7 @@ func testImageUnwindWrite(t *testing.T, skip int, goexit bool) {
 	f.peers[0].setLastError(imageEarlierDiagnostic)
 	leases := f.leases()
 	f.requireUnwound(t, f.goRecovered(round, context.Background(), 0, 1), goexit, leases)
+	require(t, f.peers[0].bodyRetired.Load(), "interrupted write left the peer among the body sources")
 	calls := f.conns[0].socketCalls()
 	requireImageResult(t, f.request(round, context.Background(), 0, 2), 2, 2, net.ErrClosed, "request after the interrupted write")
 	requireEqual(t, f.conns[0].socketCalls(), calls, "write deadlines, writes and closes of the request after the interrupted write")
@@ -574,15 +575,49 @@ func testImageFailedWriteUnwinds(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) { testImageRetirementUnwindAfterFrameError(t, tc) })
 	}
 	t.Run("pending bytes released before the failed write's error is recorded", testImagePendingBeforeLastError)
+	t.Run("pending bytes of a request ended during its write released before the error is recorded", inImageBubble(func(t *testing.T) {
+		f, limits := newImageTestFixture(t, 2), imageTestLimits(24*time.Hour, 48*time.Hour)
+		limits.Global.PendingNetworkBytes = 120
+		round, ctx := f.round(t, limits, 0, 1), newImageHookCtx()
+		inError := imageResult{err: errImageNoResult}
+		writeErr := &imageTextHookError{sync.OnceFunc(func() {
+			inError = requestWithin(lifecycleWatchdog/2, round, context.Background(), f.ids[1], 2, imageTestByteLimit)
+		})}
+		stall, pending := f.stalledRequest(t, round, ctx, 0, 1)
+		inst := f.instance(1)
+		requireEqual(t, ctx.endAndRun(errImageRequestEnd), 1, "request context functions")
+		f.waitRetired(t, inst, errImageRequestEnd, "end applied during the write")
+		stall.release <- writeErr
+		got := awaitImageResult(t, pending, "request ended during its write")
+		require(t, got.q == expectedImageQuery(1, 1), "request ended during its write: %+v, want the first query", got)
+		requireImageResult(t, inError, 1, 2, nil, "request on the other session while the failed write's error is recorded")
+		f.requireFault(t, 0, 1, "image test write failure", "after the failed write")
+	}))
 	t.Run("Receive parked on the start of a request whose write fails", inImageBubble(func(t *testing.T) {
 		f, round := newImageRound(t, 1, 0)
+		earlier := f.admitted(t, round, context.Background(), 0, 2, 1)
 		stall, pending := f.stalledRequest(t, round, context.Background(), 0, 1)
 		parked := goTakeImage(round, t.Context(), 1)
 		synctest.Wait()
 		requireImageWaiting(t, parked, "Receive on the start of the request inside its write")
+		inClose, releaseClose := make(chan struct{}), make(chan struct{})
+		f.onClose(0, func() { close(inClose); <-releaseClose })
 		stall.release <- syscall.EPIPE
-		requireImageResult(t, awaitImageResult(t, pending, "request whose write fails"), 1, 1, syscall.EPIPE, "request whose write fails")
-		requireEqual(t, awaitImageResult(t, parked, "Receive parked on the failed request's start"), imageResult{err: errImageNoAssignment}, "Receive parked on the failed request's start")
+		requireChannelClosed(t, inClose, "close by the failed request")
+		synctest.Wait()
+		select {
+		case got := <-parked:
+			requireEqual(t, got, imageResult{err: errImageNoAssignment}, "Receive parked on the failed request's start, with the request's close held")
+		default:
+			t.Fatal("Receive parked on the failed request's start did not return while the request's close was held")
+		}
+		requireImageWaiting(t, pending, "failed request with its close held")
+		req := f.lockRequester()
+		indexed := f.peers[0].imageSession.currentByID[1]
+		req.mu.Unlock()
+		require(t, indexed == earlier && f.instance(2) == earlier, "earlier assignment with the failed request's close held: indexed by ID=%v current=%v, want both", indexed == earlier, f.instance(2) == earlier)
+		close(releaseClose)
+		requireImageResult(t, awaitImageResult(t, pending, "request whose write fails"), 2, 1, syscall.EPIPE, "request whose write fails")
 	}))
 }
 

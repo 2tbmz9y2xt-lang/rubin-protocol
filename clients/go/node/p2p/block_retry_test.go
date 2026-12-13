@@ -38,6 +38,7 @@ type blockRetryConn struct {
 	closed    chan struct{}
 	writeHook func([]byte) (int, error)
 	closeHook func()
+	closeErr  error // returned by Close when set
 
 	deadlineHook func(call int) error
 }
@@ -105,10 +106,10 @@ func (c *blockRetryConn) Close() error {
 	if first {
 		close(c.closed)
 	}
-	if c.Conn != nil {
+	if c.Conn != nil && c.closeErr == nil {
 		return c.Conn.Close()
 	}
-	return nil
+	return c.closeErr
 }
 
 // socketCalls returns the counts of SetWriteDeadline, Write and Close calls.
@@ -244,14 +245,17 @@ func peerDump(p *peer, skip ...string) string {
 	return b.String()
 }
 
-// armCompactRequest gives p a compact request for hash with a budget lease bound to it, released at cleanup.
+// armCompactRequest gives p a compact request for hash that accepts a blocktxn response, with a budget lease bound to
+// it, released at cleanup.
 func armCompactRequest(t *testing.T, p *peer, hash [32]byte) *inboundBlockLease {
 	t.Helper()
 	lease, err := p.service.inboundBudget.tryReserveOrSubscribeBefore(1, time.Time{})
 	must(t, err, "inbound budget lease")
 	t.Cleanup(lease.Release)
-	p.activateCompactOutstandingRequest(compactOutstandingRequest{BlockHash: hash})
+	p.service.cfg.EnableCompactReceive = true
+	p.activateCompactOutstandingRequest(compactOutstandingRequest{BlockHash: hash, BlockTxnPayloadCap: 1})
 	p.bindCompactOutstandingLease(lease)
+	require(t, p.acceptsBlockTxnResponses() && p.blockTxnPayloadCap() == 1, "compact request does not accept a blocktxn response")
 	return lease
 }
 
@@ -572,6 +576,45 @@ func TestBlockRetryArm(t *testing.T) {
 	})
 }
 
+// testBlockRetryLateFrame completes the frame one nanosecond after its end: the slot deadline when the slot is age
+// old at arming, the frame's own budget when the slot deadline is later.
+func testBlockRetryLateFrame(t *testing.T, hash [32]byte, age time.Duration) {
+	synctest.Test(t, func(t *testing.T) {
+		p, conn := blockRetryPeer(blockRetryService(t, nil), "block-retry-peer")
+		receiveStart := time.Now().Add(-age)
+		end := time.Now().Add(15 * time.Second) // the frame's own budget, unless the slot deadline comes first
+		if slotEnd := receiveStart.Add(30 * time.Second); slotEnd.Before(end) {
+			end = slotEnd
+		}
+		conn.writeHook = func(b []byte) (int, error) {
+			if len(b) == 33 {
+				time.Sleep(time.Until(end) + time.Nanosecond)
+			} else {
+				time.Sleep(time.Second) // progress on the header does not move the frame's end
+			}
+			return len(b), nil
+		}
+		slot := armBlockRetrySlot(t, p, hash, blockRetryReleased(), receiveStart)
+		<-slot.done // no watchdog: the frame budget row takes 15 s of the bubble's time, and a stuck waiter ends the bubble as a deadlock
+		p.retryMu.Lock()
+		current, phase := p.retry, slot.phase
+		p.retryMu.Unlock()
+		written, closes := conn.snapshot()
+		state := p.snapshotState()
+		require(t, bytes.Equal(written, blockRetryFrame(hash)) && state.LastError == os.ErrDeadlineExceeded.Error() && state.BanScore == 0 && closes == 1 && current == nil && phase == blockRetryWaiting,
+			"written=%d lastError=%q ban=%d closes=%d slot=%v phase=%d, want the whole frame, the deadline error, no ban, one Close, no slot, WAITING", len(written), state.LastError, state.BanScore, closes, current != nil, phase)
+		conn.mu.Lock()
+		deadlines := slices.Clone(conn.deadlines)
+		conn.mu.Unlock()
+		require(t, len(deadlines) == 2 && deadlines[0].Equal(end) && deadlines[1].Equal(end), "write deadlines %v, want %v for the header and the payload", deadlines, end)
+		before := conn.socketCalls()
+		require(t, !directRetry(t, p, hash), "direct retry after the late complete frame completed a send")
+		requireEqual(t, conn.socketCalls(), before, "write deadlines, writes and closes of the refused direct retry")
+		requireEqual(t, p.snapshotState().LastError, os.ErrDeadlineExceeded.Error(), "last error after the refused direct retry")
+		requireReturned(t, lifecycleClose(p.service), "Close")
+	})
+}
+
 func TestBlockRetrySend(t *testing.T) {
 	hash := [32]byte{0xc3}
 	releaseSends := func(t *testing.T, before bool) {
@@ -757,32 +800,9 @@ func TestBlockRetrySend(t *testing.T) {
 			"written=%d lastError=%q ban=%d closes=%d slot=%v, want the whole frame, the deadline error, no ban, one Close, no slot", len(written), state.LastError, state.BanScore, closes, blockRetrySlotOf(p) != nil)
 		requireReturned(t, lifecycleClose(p.service), "Close")
 	})
-	t.Run("complete_write_past_deadline_is_failure", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			p, conn := blockRetryPeer(blockRetryService(t, nil), "block-retry-peer")
-			receiveStart := time.Now().Add(-29 * time.Second) // slot deadline 1 s away
-			conn.writeHook = func(b []byte) (int, error) {
-				if len(b) == 33 {
-					time.Sleep(time.Until(receiveStart.Add(30*time.Second)) + time.Nanosecond)
-				}
-				return len(b), nil
-			}
-			slot := armBlockRetrySlot(t, p, hash, blockRetryReleased(), receiveStart)
-			waitBlockRetryDone(t, slot, "the waiter ending after the frame completed past its deadline")
-			p.retryMu.Lock()
-			current, phase := p.retry, slot.phase
-			p.retryMu.Unlock()
-			written, closes := conn.snapshot()
-			state := p.snapshotState()
-			require(t, bytes.Equal(written, blockRetryFrame(hash)) && state.LastError == os.ErrDeadlineExceeded.Error() && state.BanScore == 0 && closes == 1 && current == nil && phase == blockRetryWaiting,
-				"written=%d lastError=%q ban=%d closes=%d slot=%v phase=%d, want the whole frame, the deadline error, no ban, one Close, no slot, WAITING", len(written), state.LastError, state.BanScore, closes, current != nil, phase)
-			before := conn.socketCalls()
-			require(t, !directRetry(t, p, hash), "direct retry after the late complete frame completed a send")
-			requireEqual(t, conn.socketCalls(), before, "write deadlines, writes and closes of the refused direct retry")
-			requireEqual(t, p.snapshotState().LastError, os.ErrDeadlineExceeded.Error(), "last error after the refused direct retry")
-			requireReturned(t, lifecycleClose(p.service), "Close")
-		})
-	})
+	for name, age := range map[string]time.Duration{"complete_write_past_deadline_is_failure": 29 * time.Second, "complete_write_past_frame_budget_is_failure": 0} {
+		t.Run(name, func(t *testing.T) { testBlockRetryLateFrame(t, hash, age) })
+	}
 	t.Run("terminal_write_refuses_before_socket", func(t *testing.T) {
 		p, conn := blockRetryPeer(blockRetryService(t, nil), "block-retry-peer")
 		conn.writeHook = func([]byte) (int, error) { return 0, syscall.EPIPE }

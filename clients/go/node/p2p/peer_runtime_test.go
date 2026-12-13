@@ -735,6 +735,7 @@ func TestPeerWritePublicationUnderLock(t *testing.T) {
 				}
 				return nil
 			}
+			conn.closeErr = &net.OpError{Op: "close", Net: "tcp", Err: net.ErrClosed} // the close fails too and is not the recorded error
 			want, atClose := seedPeerScores(p), peerObservation{}
 			f.onClose(0, func() { atClose = observePeer(p) })
 			if owner == "IMAGE request" {
