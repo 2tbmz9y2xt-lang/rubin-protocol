@@ -418,14 +418,25 @@ func (c *imageEntryCall) planReplayRestart(envelope mdbx.TreeAuthorityV1, dbID [
 	return c.decide(ImageEntryDecisionRestartReuseV1, "", nil)
 }
 
+type imageRetryRole struct {
+	binding  mdbx.RootBindingV1
+	counters mdbx.TreeRoleCountersV1
+}
+
 // checkRetryRows checks the retained pair before probing available target IDs.
 func (c *imageEntryCall) checkRetryRows(reader *mdbx.Reader, envelope mdbx.TreeAuthorityV1, carrier *ImageSourceIntentV1) error {
-	for _, id := range [...]uint64{envelope.Authority.ActiveGenerationID, envelope.LagGenerationID} {
-		if err := c.checkRetryRole(reader, id, carrier); err != nil {
-			return err
-		}
-	}
 	g := envelope.Authority.NextGenerationID
+	cur, err := c.checkRetryRole(reader, envelope.Authority.ActiveGenerationID, g, mdbx.TreeRoleCurrentV1, carrier)
+	if err != nil {
+		return err
+	}
+	lag, err := c.checkRetryRole(reader, envelope.LagGenerationID, g, mdbx.TreeRoleLagV1, carrier)
+	if err != nil {
+		return err
+	}
+	if !mdbx.TreeImageRetryPairV1(cur.binding, cur.counters, lag.binding, lag.counters) {
+		return c.decideErr(selectedSideIntegrity, errImageEnvelopeInvalid)
+	}
 	if g > math.MaxUint64-2 {
 		return nil
 	}
@@ -442,50 +453,30 @@ func (c *imageEntryCall) checkRetryRows(reader *mdbx.Reader, envelope mdbx.TreeA
 }
 
 // checkRetryRole stops on invalid counters before reading the binding. Only Reader errors consume the Store on clean abort.
-func (c *imageEntryCall) checkRetryRole(reader *mdbx.Reader, id uint64, carrier *ImageSourceIntentV1) error {
+func (c *imageEntryCall) checkRetryRole(reader *mdbx.Reader, id, next uint64, role mdbx.TreeRoleSelectorV1, carrier *ImageSourceIntentV1) (imageRetryRole, error) {
 	meta := mdbx.TreeSchemaV1DBIs()[0]
 	raw, _, err := reader.Get(meta, binary.BigEndian.AppendUint64([]byte{0x10}, id))
 	if err != nil {
-		return err
+		return imageRetryRole{}, err
 	}
 	size, count, err := mdbx.DecodeLogicalCounterValue(raw)
-	counters := logicalStateCounters{bytes: size, entries: count}
-	if err != nil || !validLogicalStateCounterEnvelope(counters, 1<<32) {
-		return c.decideErr(selectedSideIntegrity, errImageEnvelopeInvalid)
+	if err != nil || !mdbx.TreeImageRetryCountersV1(size, count) {
+		return imageRetryRole{}, c.decideErr(selectedSideIntegrity, errImageEnvelopeInvalid)
 	}
 	raw, _, err = reader.Get(meta, binary.BigEndian.AppendUint64([]byte{0x11}, id))
 	if err != nil {
-		return err
+		return imageRetryRole{}, err
 	}
 	root, err := mdbx.DecodeRootBindingV1(raw)
 	if err != nil {
-		return c.decideErr(selectedSideIntegrity, err)
+		return imageRetryRole{}, c.decideErr(selectedSideIntegrity, err)
 	}
-	if !validImageRetryBinding(root, counters, carrier) {
-		return c.decideErr(selectedSideIntegrity, errImageEnvelopeInvalid)
+	counters := mdbx.TreeRoleCountersV1{LogicalStateBytes: size, UTXOCount: count}
+	origin := allImageChecks(root.DatabaseID == carrier.DatabaseID, root.ChainID == carrier.Context.ChainID, root.GenesisHash == carrier.Context.GenesisHash)
+	if !origin || !mdbx.TreeImageRetryBindingV1(root, counters, role, next) {
+		return imageRetryRole{}, c.decideErr(selectedSideIntegrity, errImageEnvelopeInvalid)
 	}
-	return nil
-}
-
-// validImageRetryBinding checks the decoded endpoint and top against the verified carrier and role counters.
-func validImageRetryBinding(root mdbx.RootBindingV1, counters logicalStateCounters, carrier *ImageSourceIntentV1) bool {
-	if !allImageChecks(root.DatabaseID == carrier.DatabaseID, root.ChainID == carrier.Context.ChainID, root.GenesisHash == carrier.Context.GenesisHash) {
-		return false
-	}
-	if root.Endpoint.Kind == mdbx.TreeEndpointPreGenesisV1 {
-		return counters == (logicalStateCounters{}) && root.Assurance.Kind == mdbx.TreeAssuranceFullHistoryV1
-	}
-	if !validLogicalStateCounterEnvelope(counters, root.Endpoint.Height+1) {
-		return false
-	}
-	switch counters.entries {
-	case 0:
-		return root.Top.Kind == mdbx.TreeTopEmptyV1 && root.RootDigest == canonicalUTXORoot(nil)
-	case 1:
-		return root.Top.Kind == mdbx.TreeTopLeafV1
-	default:
-		return root.Top.Kind == mdbx.TreeTopBranchV1
-	}
+	return imageRetryRole{root, counters}, nil
 }
 
 // planRetry verifies persisted metadata before admitting caller input or acquiring the guard.

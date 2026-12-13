@@ -354,7 +354,7 @@ func checkImageEntryRead(t *testing.T, w *imageEntryWorld, ctx context.Context, 
 		}
 		replayEngineClass(t, out.Err, class, "get")
 		var ee *mdbx.EngineError
-		logicalMDBXAssert(t, errors.As(out.Err, &ee) && ee.Operation == "get" && ee.Code == code && calls == 0 && replaySameErr(next, out.Err), "retained Get %v next=%v calls=%d", out.Err, next, calls)
+		logicalMDBXAssert(t, errors.As(out.Err, &ee) && replaySameErr(out.Err, ee) && ee.Operation == "get" && ee.Code == code && calls == 0 && replaySameErr(next, out.Err), "retained Get %v next=%v calls=%d", out.Err, next, calls)
 		assertImageEntryTerminalClosedRefusal(t, ctx, w, cfg, mdbx.CommitTruthOld, result, out.Err)
 		if bytes.Equal(badWidth, []byte{3}) {
 			w.assertClosedCorruptReopen(t, "invalid identity width")
@@ -368,28 +368,24 @@ func checkImageEntryRead(t *testing.T, w *imageEntryWorld, ctx context.Context, 
 }
 
 func TestImageEntryFixtureRetryReadOrder(t *testing.T) {
-	profile := mdbx.StorageProfilePrunedV1
-	intent := imageEntryIntentFor(testHashByte(0x71), profile, false, ImageReplacementNoneV1)
-	carrier := logicalMDBXMust(intent.Encode())
-	seed := func(t *testing.T, next uint64) *imageEntryWorld {
-		w := newImageEntryWorld(t, 0x71)
-		imageEntrySeedPendingState(t, w, profile, profile, 3, 4, 1, 13681, next, carrier, nil)
-		return w
-	}
+	intent := imageEntryIntentFor(testHashByte(0x71), mdbx.StorageProfilePrunedV1, false, 0)
 	cfg := imageEntryConfigFor(nil, 1)
 	rows := [][]byte{{3}, btMeta(0x10, 3), btMeta(0x11, 3), btMeta(0x10, 4), btMeta(0x11, 4), btMeta(0x11, 7), btMeta(0x11, 8), nil}
-	pair, _ := readImageEntryActive(t, seed(t, 7), 3, 4)
+	pair, _ := readImageEntryActive(t, seedImageRetry(t, 7), 3, 4)
 	cur, lag := pair[0], pair[1]
 	empty := cur
 	empty.Top, empty.RootDigest = mdbx.TreeTopV1{}, canonicalUTXORoot(nil)
 	pre := empty
 	pre.Endpoint = mdbx.TreeEndpointV1{}
-	imported := pre
-	imported.Assurance = mdbx.TreeAssuranceV1{Kind: mdbx.TreeAssuranceImportedBaseV1, Import: &mdbx.TreeImportReferenceV1{OriginalDatabaseID: intent.DatabaseID, OriginalCurrentID: 3, OriginalLagID: 4, OriginalRole: mdbx.TreeOriginalCurrentV1, EvidenceID: testHashByte(0xaa)}}
+	imported := func(root mdbx.RootBindingV1, db [32]byte, first uint64, role mdbx.TreeOriginalRoleV1, evidence byte) mdbx.RootBindingV1 {
+		root.Assurance = mdbx.TreeAssuranceV1{Kind: mdbx.TreeAssuranceImportedBaseV1, Import: &mdbx.TreeImportReferenceV1{OriginalDatabaseID: db, OriginalCurrentID: first, OriginalLagID: first + 1, OriginalRole: role, EvidenceID: testHashByte(evidence)}}
+		return root
+	}
 	badDigest, zeroTop := empty, cur
 	badDigest.RootDigest, zeroTop.RootDigest = cur.RootDigest, empty.RootDigest
 	binding := func(root mdbx.RootBindingV1) []byte { return logicalMDBXMust(root.Encode()) }
 	_, schemaErr := (mdbx.RootBindingV1{}).Encode()
+	logicalMDBXAssert(t, schemaErr != nil, "empty root encoded")
 	counter := mdbx.LogicalCounterValue
 	raw := func(t *testing.T, w *imageEntryWorld, key, value []byte) {
 		t.Helper()
@@ -401,18 +397,48 @@ func TestImageEntryFixtureRetryReadOrder(t *testing.T) {
 		}
 		logicalMDBXAssert(t, err == nil, "seed %x: %v", key, err)
 	}
-	t.Run("applied_height_boundary_and_empty_lag", func(t *testing.T) {
-		w := seed(t, 7)
-		emptyLag := empty
-		emptyLag.Endpoint = lag.Endpoint
-		raw(t, w, rows[1], counter(15841*86545430, 15841*1545454))
-		raw(t, w, rows[3], counter(0, 0))
-		raw(t, w, rows[4], binding(emptyLag))
-		checkImageEntryRead(t, w, t.Context(), cfg, 1, rows[5], nil, entryReadIO, nil, 0)
+	for _, damage := range imageLagCases(t) {
+		for _, mode := range []string{"next", "damaged", "clean"} {
+			t.Run(damage.name+"/"+mode, func(t *testing.T) {
+				w := seedImageRetry(t, 7)
+				if mode == "clean" {
+					checkImageEntryRead(t, w, t.Context(), cfg, 1, damage.next, nil, entryReadIO, nil, 0)
+					out := w.run(t, t.Context(), &imageEntryView{version: 1}, cfg, 0)
+					assertImageEntryCleanCommit(t, w, out, ImageEntryDecisionRetryV1, ImageDestinationV1{DatabaseID: w.dbID, ActiveCurrentID: 3, ActiveLagID: 4, TargetCurrentID: 7, TargetLagID: 8}, true)
+					return
+				}
+				raw(t, w, damage.key, damage.value)
+				if mode == "damaged" {
+					checkImageEntryRead(t, w, t.Context(), cfg, 1, damage.key, nil, entryReadIO, nil, 0)
+				} else {
+					checkImageEntryRead(t, w, t.Context(), cfg, 1, damage.next, nil, selectedSideIntegrity, errImageEnvelopeInvalid, 0)
+					w.reopen(t)
+				}
+				checkImageEntryRead(t, w, t.Context(), cfg, 1, damage.next, nil, selectedSideIntegrity, errImageEnvelopeInvalid, 0)
+			})
+		}
+	}
+	db := intent.DatabaseID
+	conditional := imported(cur, db, 3, mdbx.TreeOriginalCurrentV1, 0xaa)
+	emptyLag, first, wrongGenesis, deep, shared, ahead := empty, cur, cur, cur, cur, lag
+	emptyLag.Endpoint, first.Endpoint = lag.Endpoint, lag.Endpoint
+	wrongGenesis.Endpoint.Height, wrongGenesis.Endpoint.CumulativeChainwork = 0, testWork40(1)
+	deep.Top.Node = &mdbx.TreeNodeIDV1{Kind: mdbx.TreeNodeBranchV1, Depth: 287}
+	binary.BigEndian.PutUint64(shared.Endpoint.CumulativeChainwork[32:], 25921)
+	ahead.Endpoint.Height = 721
+	binary.BigEndian.PutUint64(ahead.Endpoint.CumulativeChainwork[32:], 722)
+	badWork, badGenesis, equalHash := first, lag, lag
+	badWork.Endpoint.CumulativeChainwork, badGenesis.Endpoint.BlockHash, equalHash.Endpoint.BlockHash = testWork40(7), lag.GenesisHash, cur.Endpoint.BlockHash
+	t.Run("exhausted_pair", func(t *testing.T) {
+		w := seedImageRetry(t, math.MaxUint64)
+		duplicate := lag
+		duplicate.Endpoint = cur.Endpoint
+		raw(t, w, rows[4], binding(duplicate))
+		checkImageEntryRead(t, w, t.Context(), cfg, 1, nil, nil, selectedSideIntegrity, errImageEnvelopeInvalid, 0)
 	})
 	for i, key := range rows[:7] {
 		t.Run(fmt.Sprintf("get_%x", key), func(t *testing.T) {
-			w := seed(t, 7)
+			w := seedImageRetry(t, 7)
 			if i < 6 {
 				later := make([]byte, 133)
 				if i == 0 || i == 2 {
@@ -423,57 +449,84 @@ func TestImageEntryFixtureRetryReadOrder(t *testing.T) {
 			checkImageEntryRead(t, w, t.Context(), cfg, 1, key, nil, entryReadIO, nil, 0)
 		})
 	}
-	caller := imageEntryConfigFor(&intent, 1)
-	caller.HasOuterOwner = true
+	caller := imageEntryOwnerConfig(&intent, 1, true)
 	other := imageEntryLaterIntent(t, intent, 720, 0x66, 0x77)
+	const suffix = 56 + 15835*773120
+	damage := errImageEnvelopeInvalid
 	for _, tc := range []struct {
-		name          string
-		i             int
-		value, counts []byte
+		name         string
+		fault, first int
+		values       [][]byte
+		cause        error
 	}{
-		{"absent_counter", 1, nil, nil},
-		{"zero_entries_bytes", 1, counter(1, 0), nil},
-		{"short_sum", 1, counter(111, 2), nil},
-		{"long_sum", 1, counter(131193, 2), nil},
-		{"count_limit", 1, counter(((1545454<<32)+1)*56, (1545454<<32)+1), nil},
-		{"byte_limit", 1, counter((86545430<<32)+1, 1545454<<32), nil},
-		{"absent_binding", 2, nil, nil},
-		{"malformed_binding", 2, make([]byte, 133), nil},
-		{"pre_genesis_count", 2, binding(pre), nil},
-		{"pre_genesis_assurance", 2, binding(imported), counter(0, 0)},
-		{"height_entries", 2, binding(cur), counter((15841*1545454+1)*56, 15841*1545454+1)},
-		{"height_bytes", 2, binding(cur), counter(15841*86545430+1, 15841*1545454)},
-		{"zero_top", 2, binding(zeroTop), counter(0, 0)},
-		{"zero_digest", 2, binding(badDigest), counter(0, 0)},
-		{"one_top", 2, binding(cur), counter(56, 1)},
-		{"many_top", 4, binding(lag), counter(112, 2)},
-		{"lag_counter", 3, nil, nil},
-		{"lag_binding", 4, nil, nil},
-		{"target_current", 5, binding(pre), nil},
-		{"target_lag", 6, make([]byte, 133), nil},
+		{"applied_height_boundary_and_empty_lag", 5, 1, [][]byte{counter(15841*86545430, 15841*1545454), binding(conditional), counter(0, 0), binding(emptyLag)}, nil},
+		{"current_work_7", 3, 2, [][]byte{binding(badWork), counter(0, 0), binding(pre)}, damage},
+		{"current_work_6", 3, 2, [][]byte{binding(first), counter(0, 0), binding(pre)}, nil},
+		{"shared_work", 5, 2, [][]byte{binding(shared)}, damage},
+		{"shared_import", 5, 2, [][]byte{binding(imported(cur, db, 5, mdbx.TreeOriginalCurrentV1, 0xaa)), counter(56, 1), binding(imported(lag, db, 5, mdbx.TreeOriginalLagV1, 0xaa))}, nil},
+		{"provenance", 5, 2, [][]byte{binding(conditional), counter(56, 1), binding(imported(lag, db, 3, mdbx.TreeOriginalLagV1, 0xab))}, damage},
+		{"foreign_import", 3, 2, [][]byte{binding(imported(cur, testHashByte(0xbb), 6, mdbx.TreeOriginalCurrentV1, 0xaa))}, nil},
+		{"suffix_limit", 5, 1, [][]byte{counter(suffix, 200000)}, nil},
+		{"suffix_growth", 5, 1, [][]byte{counter(suffix+1, 200000)}, damage},
+		{"absent_counter", 2, 1, [][]byte{nil}, damage},
+		{"zero_entries_bytes", 2, 1, [][]byte{counter(1, 0)}, damage},
+		{"short_sum", 2, 1, [][]byte{counter(111, 2)}, damage},
+		{"long_sum", 2, 1, [][]byte{counter(131193, 2)}, damage},
+		{"count_limit", 2, 1, [][]byte{counter(((1545454<<32)+1)*56, (1545454<<32)+1)}, damage},
+		{"byte_limit", 2, 1, [][]byte{counter((86545430<<32)+1, 1545454<<32)}, damage},
+		{"absent_binding", 3, 2, [][]byte{nil}, schemaErr},
+		{"malformed_binding", 3, 2, [][]byte{make([]byte, 133)}, schemaErr},
+		{"pre_genesis_count", 3, 2, [][]byte{binding(pre)}, damage},
+		{"pre_genesis_assurance", 3, 1, [][]byte{counter(0, 0), binding(imported(pre, db, 3, mdbx.TreeOriginalCurrentV1, 0xaa))}, damage},
+		{"wrong_role", 3, 2, [][]byte{binding(imported(cur, db, 3, mdbx.TreeOriginalLagV1, 0xaa))}, damage},
+		{"future_import", 3, 2, [][]byte{binding(imported(cur, db, 6, mdbx.TreeOriginalCurrentV1, 0xaa))}, damage},
+		{"future_lag_import", 5, 4, [][]byte{binding(imported(lag, db, 6, mdbx.TreeOriginalLagV1, 0xaa))}, damage},
+		{"low_gap_310", 4, 3, [][]byte{counter(310, 1)}, damage},
+		{"high_gap_65594", 4, 3, [][]byte{counter(65594, 1)}, damage},
+		{"high_gap_65595", 4, 3, [][]byte{counter(65595, 1)}, damage},
+		{"total_gap_131190", 2, 1, [][]byte{counter(131190, 2)}, damage},
+		{"total_gap_131191", 2, 1, [][]byte{counter(131191, 2)}, damage},
+		{"branch_depth", 3, 1, [][]byte{counter(168, 3), binding(deep)}, damage},
+		{"growth", 3, 1, [][]byte{counter(6*773120+1, 100), binding(first)}, damage},
+		{"genesis_at_height", 5, 4, [][]byte{binding(badGenesis)}, damage},
+		{"wrong_genesis", 3, 2, [][]byte{binding(wrongGenesis)}, damage},
+		{"lag_height", 5, 4, [][]byte{binding(ahead)}, damage},
+		{"equal_hash", 5, 4, [][]byte{binding(equalHash)}, damage},
+		{"height_entries", 3, 1, [][]byte{counter((15841*1545454+1)*56, 15841*1545454+1), binding(conditional)}, damage},
+		{"height_bytes", 3, 1, [][]byte{counter(15841*86545430+1, 15841*1545454), binding(conditional)}, damage},
+		{"zero_top", 3, 1, [][]byte{counter(0, 0), binding(zeroTop)}, damage},
+		{"zero_digest", 3, 1, [][]byte{counter(0, 0), binding(badDigest)}, damage},
+		{"one_top", 3, 1, [][]byte{counter(56, 1), binding(cur)}, damage},
+		{"many_top", 5, 3, [][]byte{counter(112, 2), binding(lag)}, damage},
+		{"lag_counter", 4, 3, [][]byte{nil}, damage},
+		{"lag_binding", 5, 4, [][]byte{nil}, schemaErr},
+		{"target_current", 6, 5, [][]byte{binding(pre)}, damage},
+		{"target_lag", 7, 6, [][]byte{make([]byte, 133)}, damage},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			w := seed(t, 7)
-			if tc.counts != nil {
-				raw(t, w, rows[tc.i-1], tc.counts)
+			w := seedImageRetry(t, 7)
+			for i, value := range tc.values {
+				raw(t, w, rows[tc.first+i], value)
 			}
-			raw(t, w, rows[tc.i], tc.value)
-			cause := errImageEnvelopeInvalid
-			switch tc.name {
-			case "absent_binding", "malformed_binding", "lag_binding":
-				cause = schemaErr
+			result := selectedSideIntegrity
+			if tc.cause == nil {
+				result = entryReadIO
 			}
-			checkImageEntryRead(t, w, t.Context(), cfg, 1, rows[tc.i+1], nil, selectedSideIntegrity, cause, 0)
-			if tc.i == 5 || tc.i == 6 {
-				checkImageEntryRead(t, w, t.Context(), caller, 9, rows[tc.i+1], nil, selectedSideIntegrity, errImageEnvelopeInvalid, 0)
-				checkImageEntryRead(t, w, t.Context(), imageEntryConfigFor(&other, 1), 9, rows[tc.i+1], nil, selectedSideIntegrity, errImageEnvelopeInvalid, 0)
+			checkImageEntryRead(t, w, t.Context(), cfg, 1, rows[tc.fault], nil, result, tc.cause, 0)
+			if tc.first >= 5 {
+				checkImageEntryRead(t, w, t.Context(), caller, 9, rows[tc.fault], nil, selectedSideIntegrity, damage, 0)
+				checkImageEntryRead(t, w, t.Context(), imageEntryConfigFor(&other, 1), 9, rows[tc.fault], nil, selectedSideIntegrity, damage, 0)
 			}
 		})
 	}
 	for n, field := range []string{"database", "chain", "genesis"} {
 		for _, roles := range []string{"current", "lag", "both"} {
 			t.Run(field+"/"+roles, func(t *testing.T) {
-				w := seed(t, 7)
+				w := seedImageRetry(t, 7)
+				fault := rows[3]
+				if roles == "lag" {
+					fault = rows[5]
+				}
 				for i, root := range []mdbx.RootBindingV1{cur, lag} {
 					if i == 0 && roles == "lag" || i == 1 && roles == "current" {
 						continue
@@ -482,18 +535,18 @@ func TestImageEntryFixtureRetryReadOrder(t *testing.T) {
 					*fields[n] = testHashByte(0xfa)
 					raw(t, w, rows[2+i*2], binding(root))
 				}
-				checkImageEntryRead(t, w, t.Context(), caller, 9, nil, nil, selectedSideIntegrity, errImageEnvelopeInvalid, 0)
+				checkImageEntryRead(t, w, t.Context(), caller, 9, fault, nil, selectedSideIntegrity, errImageEnvelopeInvalid, 0)
 			})
 		}
 	}
 	t.Run("bad_request", func(t *testing.T) {
-		w := seed(t, 7)
+		w := seedImageRetry(t, 7)
 		raw(t, w, rows[2], nil)
 		checkImageEntryRead(t, w, t.Context(), imageEntryConfigFor(&other, 1), 9, nil, nil, selectedSideIntegrity, schemaErr, 0)
 	})
 	for i := range rows[:7] {
 		t.Run(fmt.Sprintf("width_%x", rows[i]), func(t *testing.T) {
-			w := seed(t, 7)
+			w := seedImageRetry(t, 7)
 			raw(t, w, rows[i], []byte{1})
 			checkImageEntryRead(t, w, t.Context(), cfg, 1, nil, rows[i], selectedSideIntegrity, nil, 0)
 			if i != 0 {
@@ -502,9 +555,9 @@ func TestImageEntryFixtureRetryReadOrder(t *testing.T) {
 			}
 		})
 	}
-	checkImageEntryRead(t, seed(t, math.MaxUint64-2), t.Context(), cfg, 9, btMeta(0x11, math.MaxUint64-1), nil, entryReadIO, nil, 0)
+	checkImageEntryRead(t, seedImageRetry(t, math.MaxUint64-2), t.Context(), cfg, 9, btMeta(0x11, math.MaxUint64-1), nil, entryReadIO, nil, 0)
 	for _, id := range []uint64{math.MaxUint64 - 1, math.MaxUint64} {
-		w, key := seed(t, math.MaxUint64-1), btMeta(0x11, id)
+		w, key := seedImageRetry(t, math.MaxUint64-1), btMeta(0x11, id)
 		raw(t, w, key, binding(pre))
 		checkImageEntryRead(t, w, t.Context(), cfg, 1, key, nil, selectedSideInvariant, errImageEntrySeqExhausted, 1)
 		raw(t, w, rows[4], nil)
@@ -517,18 +570,9 @@ func TestImageEntryFixtureReadDispatch(t *testing.T) {
 	intent := imageEntryIntentFor(testHashByte(0x71), profile, false, ImageReplacementNoneV1)
 	cfg := imageEntryConfigFor(nil, 1)
 	counter := btMeta(0x10, 1)
-	for _, tc := range []struct {
-		name    string
-		carrier []byte
-		result  string
-		cause   error
-	}{
-		{"missing", nil, replayEntryRecovery, errImageEntryMissingCarrier},
-		{"invalid", []byte{0xff}, selectedSideIntegrity, errImageEnvelopeInvalid},
-		{"replacement", logicalMDBXMust(imageEntryIntentFor(intent.DatabaseID, profile, true, ImageReplacementEconomyV1).Encode()), selectedSideIntegrity, errImageEnvelopeInvalid},
-		{"profile", logicalMDBXMust(imageEntryIntentFor(intent.DatabaseID, mdbx.StorageProfileArchiveV1, false, 0).Encode()), selectedSideIntegrity, errImageEnvelopeInvalid},
-		{"foreign", logicalMDBXMust(imageEntryIntentFor(testHashByte(0x99), profile, false, 0).Encode()), selectedSideIntegrity, errImageEntryDatabaseMismatch},
-	} {
+	for _, tc := range append(imageCarrierMismatches(intent.DatabaseID, testHashByte(0x99)),
+		imageCarrierCase{"missing", nil, replayEntryRecovery, errImageEntryMissingCarrier},
+		imageCarrierCase{"invalid", []byte{0xff}, selectedSideIntegrity, errImageEnvelopeInvalid}) {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newImageEntryWorld(t, 0x71)
 			imageEntrySeedPending(t, w, profile, profile, 5, tc.carrier, nil)
@@ -563,33 +607,36 @@ func TestImageEntryFixtureReadDispatch(t *testing.T) {
 }
 
 func TestImageEntryFixtureProtectWindowUnwindAndZeroWriteRestart(t *testing.T) {
+	observe := func(t *testing.T, w *imageEntryWorld, ctx context.Context, view *imageEntryView, cfg *ImageEntryConfigV1, commit bool, abortRel int) ImageEntryOutcomeV1 {
+		t.Helper()
+		var out ImageEntryOutcomeV1
+		var wrote, aborted, badHold atomic.Bool
+		obs, err := mdbx.FixturePairReadObservation(w.store, func(site uint32) {
+			_, rel := view.counts()
+			switch site {
+			case 3:
+				wrote.Store(true)
+				if live := mdbx.FixtureReservationLive(w.owner); !view.held.Load() || rel != 0 || live < 2*mdbx.MaxMetadataBytes || live > mdbx.LaneMaxBytes {
+					badHold.Store(true)
+				}
+			case 4, 5:
+				aborted.Store(true)
+				if view.held.Load() != (abortRel == 0) || rel != abortRel {
+					badHold.Store(true)
+				}
+			}
+		}, func() { out = w.run(t, ctx, view, cfg, 0) })
+		logicalMDBXAssert(t, err == nil && (obs.Writes > 0) == commit && wrote.Load() == commit && aborted.Load() && !badHold.Load(), "protect window: %v %+v write=%v abort=%v bad hold=%v", err, obs, wrote.Load(), aborted.Load(), badHold.Load())
+		return out
+	}
 	for _, retry := range []bool{false, true} {
 		name, _ := imageEntryModeName(retry)
 		t.Run("protect_held_across_commit/"+name, func(t *testing.T) {
 			w, cfg := imageEntryFixtureWorld(t, retry)
 			view := &imageEntryView{version: 1}
-			var out ImageEntryOutcomeV1
-			var sawWrite, sawAbort, writeOK, abortOK atomic.Bool
-			writeOK.Store(true)
-			abortOK.Store(true)
-			obs, err := mdbx.FixturePairReadObservation(w.store, func(site uint32) {
-				if site == 3 {
-					sawWrite.Store(true)
-					_, rel := view.counts()
-					if live := mdbx.FixtureReservationLive(w.owner); !view.held.Load() || rel != 0 || live < 2*mdbx.MaxMetadataBytes || live > mdbx.LaneMaxBytes {
-						writeOK.Store(false)
-					}
-				}
-				if site == 4 || site == 5 {
-					sawAbort.Store(true)
-					_, rel := view.counts()
-					if !view.held.Load() || rel != 0 {
-						abortOK.Store(false)
-					}
-				}
-			}, func() { out = w.run(t, context.Background(), view, cfg, 0) })
+			out := observe(t, w, context.Background(), view, cfg, true, 0)
 			prot, rel := view.counts()
-			logicalMDBXAssert(t, err == nil && obs.Writes > 0 && sawWrite.Load() && writeOK.Load() && sawAbort.Load() && abortOK.Load() && out.Err == nil && out.Session != nil && prot == 1 && rel == 1 && !view.held.Load() && mdbx.FixtureReservationLive(w.owner) == 0, "protect window %s: %v %+v saw=(%v,%v) ok=(%v,%v) (%d/%d)", name, err, obs, sawWrite.Load(), sawAbort.Load(), writeOK.Load(), abortOK.Load(), prot, rel)
+			logicalMDBXAssert(t, out.Err == nil && out.Session != nil && prot == 1 && rel == 1 && !view.held.Load() && mdbx.FixtureReservationLive(w.owner) == 0, "protect window %s: %+v (%d/%d)", name, out, prot, rel)
 		})
 	}
 	t.Run("unwind_releases_protect_and_caller_hold", func(t *testing.T) {
@@ -619,23 +666,6 @@ func TestImageEntryFixtureProtectWindowUnwindAndZeroWriteRestart(t *testing.T) {
 		prot, rel := view.counts()
 		logicalMDBXAssert(t, out.Decision == ImageEntryDecisionRestartReuseV1 && out.Result == "" && out.CanonicalTruth == "OLD" && out.Truth == mdbx.CommitTruthOld && out.Stage == mdbx.UpdateStagePrewrite && out.Err == nil && out.Checkpoint != nil && out.Session == nil && prot == 0 && rel == 0 && !view.held.Load() && ev.BeginWrite == 0 && ev.Commits == 0 && ev.Faults == 0 && reflect.DeepEqual(pre, w.snapshot(t)), "restart native probe: %+v %+v (%d/%d)", out, ev, prot, rel)
 	})
-	observeAbort := func(t *testing.T, w *imageEntryWorld, ctx context.Context, view *imageEntryView, cfg *ImageEntryConfigV1, wantHeld bool, wantAbortRel int, label string) ImageEntryOutcomeV1 {
-		t.Helper()
-		var out ImageEntryOutcomeV1
-		var sawAbort, abortOK atomic.Bool
-		abortOK.Store(true)
-		_, err := mdbx.FixturePairReadObservation(w.store, func(site uint32) {
-			if site == 4 || site == 5 {
-				sawAbort.Store(true)
-				_, rel := view.counts()
-				if view.held.Load() != wantHeld || rel != wantAbortRel {
-					abortOK.Store(false)
-				}
-			}
-		}, func() { out = w.run(t, ctx, view, cfg, 0) })
-		logicalMDBXAssert(t, err == nil && sawAbort.Load() && abortOK.Load(), "%s abort protect window: err=%v saw=%v ok=%v", label, err, sawAbort.Load(), abortOK.Load())
-		return out
-	}
 	for _, retry := range []bool{false, true} {
 		modeName, _ := imageEntryModeName(retry)
 		t.Run("protect_held_across_planner_refusal_abort/"+modeName, func(t *testing.T) {
@@ -665,7 +695,7 @@ func TestImageEntryFixtureProtectWindowUnwindAndZeroWriteRestart(t *testing.T) {
 						projected = !view.held.Load() && live >= 2*mdbx.MaxMetadataBytes && live <= mdbx.LaneMaxBytes-imageEntryNativeHeadroom && live == imageEntryCallerHoldBytes
 					}
 				}}
-				out := observeAbort(t, w, guard, view, cfg, tc.onAbort == 0, tc.onAbort, tc.result)
+				out := observe(t, w, guard, view, cfg, false, tc.onAbort)
 				p, r := view.counts()
 				assertImageEntryOldRefusal(t, w, pre, out, p, r, view.held.Load(), 1, 1, tc.result, tc.want, tc.result)
 				_, present := w.readAuthority(t)
