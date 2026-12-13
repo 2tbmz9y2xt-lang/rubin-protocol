@@ -91,9 +91,12 @@ func treeImageAllRowsZero(rows [4]treeImageRowLaw) bool {
 	return true
 }
 
+type treeImageOriginV1 struct{ chain, genesis [32]byte }
+
 // treeImageStreamLaw validates a Tag 1 first-install record stream without retaining caller slices.
 type treeImageStreamLaw struct {
 	databaseID     [32]byte
+	origin         treeImageOriginV1
 	limit, count   uint64
 	seen, prevRank uint8
 	havePrev       bool
@@ -162,7 +165,7 @@ func (s *treeImageStreamLaw) classifyPair(rec treeImageRecordLaw) (uint8, uint8,
 	if !admitPairRow(meta, rec.rows[0]) || !admitPairRow(meta, rec.rows[1]) || !bytes.Equal(rec.rows[1].literal, rec.rows[0].literal) {
 		return 0, 0, nil, errTreeImageInvalid
 	}
-	bit, err := classifyPairContent(s.databaseID, rec.rows[0].key, rec.rows[1].key, rec.rows[0].literal)
+	bit, err := s.classifyPairContent(rec.rows[0].key, rec.rows[1].key, rec.rows[0].literal)
 	if err != nil {
 		return 0, 0, nil, err
 	}
@@ -178,14 +181,14 @@ func admitPairRow(meta DBI, r treeImageRowLaw) bool {
 }
 
 // classifyPairContent matches one allowed CURRENT/LAG key pair and checks its counter or binding content.
-func classifyPairContent(databaseID [32]byte, curKey, lagKey, lit []byte) (uint8, error) {
+func (s *treeImageStreamLaw) classifyPairContent(curKey, lagKey, lit []byte) (uint8, error) {
 	for i := range firstInstallPairs {
 		p := &firstInstallPairs[i]
 		if !bytes.Equal(curKey, p.cur[:]) || !bytes.Equal(lagKey, p.lag[:]) {
 			continue
 		}
 		if p.binding {
-			return p.bit, admitFirstInstallBinding(databaseID, lit)
+			return p.bit, s.admitFirstInstallBinding(lit)
 		}
 		var zero16 [16]byte
 		if !bytes.Equal(lit, zero16[:]) {
@@ -196,10 +199,10 @@ func classifyPairContent(databaseID [32]byte, curKey, lagKey, lit []byte) (uint8
 	return 0, errTreeImageInvalid
 }
 
-// admitFirstInstallBinding requires PRE_GENESIS FULL_HISTORY RootBindingV1 bound to databaseID.
-func admitFirstInstallBinding(databaseID [32]byte, lit []byte) error {
+// admitFirstInstallBinding requires a PRE_GENESIS FULL_HISTORY binding for this database and recovery origin.
+func (s *treeImageStreamLaw) admitFirstInstallBinding(lit []byte) error {
 	binding, err := DecodeRootBindingV1(lit)
-	if err != nil || binding.DatabaseID != databaseID || binding.Endpoint.Kind != TreeEndpointPreGenesisV1 || binding.Assurance.Kind != TreeAssuranceFullHistoryV1 {
+	if err != nil || binding.DatabaseID != s.databaseID || binding.ChainID != s.origin.chain || binding.GenesisHash != s.origin.genesis || binding.Endpoint.Kind != TreeEndpointPreGenesisV1 || binding.Assurance.Kind != TreeAssuranceFullHistoryV1 {
 		return errTreeImageInvalid
 	}
 	return nil
