@@ -502,9 +502,9 @@ func TestImageEntryFixtureRetryReadOrder(t *testing.T) {
 			}
 		})
 	}
+	checkImageEntryRead(t, seed(t, math.MaxUint64-2), t.Context(), cfg, 9, btMeta(0x11, math.MaxUint64-1), nil, entryReadIO, nil, 0)
 	for _, id := range []uint64{math.MaxUint64 - 1, math.MaxUint64} {
-		w := seed(t, math.MaxUint64-1)
-		key := btMeta(0x11, id)
+		w, key := seed(t, math.MaxUint64-1), btMeta(0x11, id)
 		raw(t, w, key, binding(pre))
 		checkImageEntryRead(t, w, t.Context(), cfg, 1, key, nil, selectedSideInvariant, errImageEntrySeqExhausted, 1)
 		raw(t, w, rows[4], nil)

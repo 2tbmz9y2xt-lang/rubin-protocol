@@ -214,14 +214,9 @@ func (w *imageEntryWorld) seedCheckpoint(t *testing.T, cp ImageCheckpointV1, inc
 
 func (w *imageEntryWorld) snapshot(t *testing.T, omit ...[]byte) [][]byte {
 	t.Helper()
-	insp, err := w.store.Inspect()
-	logicalMDBXAssert(t, err == nil, "inspect: %v", err)
-	counts := []byte{}
-	for _, d := range insp.DBIs {
-		counts = binary.BigEndian.AppendUint64(counts, d.Entries)
-	}
-	out := [][]byte{counts}
-	err = w.store.View(func(r *mdbx.Reader) error {
+	out, calls := [][]byte{{}}, 0
+	err := w.store.View(func(r *mdbx.Reader) error {
+		calls++
 		keys := [][]byte{{0}, {1}, {2}, {3}}
 		for _, g := range []uint64{1, 2, 3, 4, 5, 6, 7, 8, 9, math.MaxUint64 - 2, math.MaxUint64 - 1, math.MaxUint64} {
 			keys = append(keys, btMeta(0x10, g), btMeta(0x11, g))
@@ -236,7 +231,12 @@ func (w *imageEntryWorld) snapshot(t *testing.T, omit ...[]byte) [][]byte {
 		}
 		return nil
 	})
-	logicalMDBXAssert(t, err == nil, "snapshot view: %v", err)
+	logicalMDBXAssert(t, err == nil && calls == 1, "snapshot view: %v calls=%d", err, calls)
+	insp, err := w.store.Inspect()
+	logicalMDBXAssert(t, err == nil, "inspect: %v", err)
+	for _, d := range insp.DBIs {
+		out[0] = binary.BigEndian.AppendUint64(out[0], d.Entries)
+	}
 	return out
 }
 
