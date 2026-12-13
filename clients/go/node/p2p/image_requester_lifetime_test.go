@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net"
@@ -106,8 +107,13 @@ func testImageRoundAdmissionClock(t *testing.T) {
 	f.requireFrames(t, 0, "frame before captured round cutoff", expectedImageQuery(1, 1))
 }
 
+// takeImage returns Receive's query and error; a result whose other fields differ from the zero ImageResult comes
+// back with an error that no expected error equals.
 func takeImage(round *ImageRound, ctx context.Context, start byte) imageResult {
 	result, err := round.Receive(ctx, imageStart(start))
+	if rest := result; !reflect.DeepEqual(ImageResult{Query: rest.Query}, rest) {
+		err = fmt.Errorf("receive error %v with fields beyond the query %+v", err, rest)
+	}
 	return imageResult{result.Query, err}
 }
 
@@ -810,6 +816,8 @@ func checkImageReplyAgainstRefusal(t *testing.T, probe, replyFirst bool) {
 		send(0, query(4, 4), net.ErrClosed, fresh)
 		deliver(0, q)
 		deliver(0, query(4, 4))
+		late, lateErr := f.receiveReplyRaw(r, query(4, 4).StartKey)
+		requireReplyResult(t, late, lateErr, ImageResult{}, errImageNoAssignment)
 		f.lockRequester()
 		_, qualified := r.qualified[imageQualificationKey{session: p.imageSession, bodyHash: fresh}]
 		indexed := p.imageSession.currentByID[3] != nil || p.imageSession.currentByID[4] != nil
@@ -2811,6 +2819,8 @@ func testImageEarlierOutcomeAcrossFailedWrite(t *testing.T, probe, beforeConnect
 		f.wires[0].armStallAfter(0).release <- syscall.EPIPE
 		send(0, 1, 1, syscall.EPIPE)
 		send(0, 2, 2, net.ErrClosed)
+		_, again := call(0, 3, 2)
+		requireEqual(t, again, imageResult{err: errImageAttempted}, "the refused start again on its session")
 		send(0, 3, 3, net.ErrClosed)
 	}
 	token := f.takeEmptyRange(r, earlier, probe)

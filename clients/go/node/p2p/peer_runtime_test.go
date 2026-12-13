@@ -321,6 +321,7 @@ func TestPeerWriteInvalidCountAndUnwind(t *testing.T) {
 			if !tc.refused {
 				written, _ := conn.snapshot()
 				require(t, sent && bytes.Equal(written, blockRetryFrame(hash)), "direct retry after an unwind in the %s: sent=%v bytes=%x, want %x", tc.name, sent, written, blockRetryFrame(hash))
+				requireEqual(t, conn.socketCalls(), [3]int{before[0] + 2, before[1] + 2, before[2]}, "write deadlines, writes and closes of the unwound first deadline call and the sent direct retry")
 				continue
 			}
 			require(t, !sent, "direct retry after an unwind in the %s completed a send", tc.name)
