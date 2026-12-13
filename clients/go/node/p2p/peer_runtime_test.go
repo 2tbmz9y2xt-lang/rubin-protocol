@@ -700,11 +700,13 @@ func TestPeerWritePublicationUnderLock(t *testing.T) {
 		require(t, want.own.BanScore == 2 && want.own.HandshakeComplete && want.registered == want.own && want.entries == 1 && want.qualityScore == 40 && want.qualityHeight == 7, "seeded peer state, quality and peer manager entry %+v", want)
 		blockRetryService(t, f.s)
 		hash := [32]byte{0xd4}
-		armCompactRequest(t, p, hash)
+		compact, lostAtClose := armCompactRequest(t, p), "not probed"
 		slot := armBlockRetrySlot(t, p, hash, make(chan struct{}), time.Now()) // waits for a release that does not come
 		atClose, held, skip := peerObservation{}, "not probed", append(slices.Clone(failedFrameFields), "imageSession")
 		before, dumpAtClose := peerDump(p, skip...), "not probed"
-		f.onClose(0, func() { atClose, held, dumpAtClose = observePeer(p), heldLocks(p), peerDump(p, skip...) })
+		f.onClose(0, func() {
+			atClose, held, dumpAtClose, lostAtClose = observePeer(p), heldLocks(p), peerDump(p, skip...), compact.lost(p)
+		})
 		err := p.send("", nil)
 		require(t, err != nil && err.Error() == "invalid command length", "ordinary frame error=%v, want the command length refusal", err)
 		requireEqual(t, p.send(messagePing, nil), net.ErrClosed, "ordinary sender after the refused frame")
@@ -720,11 +722,16 @@ func TestPeerWritePublicationUnderLock(t *testing.T) {
 		const text = "write tcp 192.0.2.1:4001->192.0.2.40:9: write: broken pipe"
 		want.own.LastError, want.registered.LastError = text, text
 		requireEqual(t, [2]peerObservation{atClose, observePeer(p)}, [2]peerObservation{want, want}, "peer state, quality and peer manager entry in the close and after the refused request")
+		requireEqual(t, lostAtClose, "", "reconstruction in the close by the failed request")
 		p.disposeBlockRetry(hash)
 		waitBlockRetryDone(t, slot, "disposed waiting slot")
+		compact.complete(t, p)
 	})
-	for _, owner := range []string{"IMAGE request", "block re-request"} {
-		t.Run("first write deadline call of the "+owner+" fails", func(t *testing.T) {
+	closedClose := &net.OpError{Op: "close", Net: "tcp", Err: net.ErrClosed}
+	failedClose := &net.OpError{Op: "close", Net: "tcp", Source: stubAddr("192.0.2.1:4001"), Addr: stubAddr("192.0.2.40:9"), Err: os.NewSyscallError("close", syscall.EIO)}
+	for _, tc := range [][2]any{{"IMAGE request", closedClose}, {"block re-request", closedClose}, {"IMAGE request", failedClose}, {"block re-request", failedClose}} {
+		owner, closeErr := tc[0].(string), tc[1].(*net.OpError)
+		t.Run("first write deadline call of the "+owner+" fails, close fails with "+closeErr.Err.Error(), func(t *testing.T) {
 			f, round := newImageRound(t, 1, 0)
 			blockRetryService(t, f.s)
 			p, conn, id := f.peers[0], f.conns[0], uint64(1)
@@ -735,7 +742,7 @@ func TestPeerWritePublicationUnderLock(t *testing.T) {
 				}
 				return nil
 			}
-			conn.closeErr = &net.OpError{Op: "close", Net: "tcp", Err: net.ErrClosed} // the close fails too and is not the recorded error
+			conn.closeErr = closeErr // the close fails too, as closed already or with its own errno, and is not the recorded error
 			want, atClose := seedPeerScores(p), peerObservation{}
 			f.onClose(0, func() { atClose = observePeer(p) })
 			if owner == "IMAGE request" {

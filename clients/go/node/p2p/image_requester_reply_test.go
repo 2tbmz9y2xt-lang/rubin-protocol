@@ -1930,8 +1930,9 @@ func checkReplyWhileWriting(t *testing.T, name string) {
 	ctx := newImageHookCtx()
 	var writeErr error
 	var recorded chan string
+	inError, inErrorErr := ImageResult{}, errImageNoResult
 	if name == "ReplyWinsWriteError" {
-		writeErr = errImageScriptedWrite
+		writeErr = &imageTextHookError{sync.OnceFunc(func() { inError, inErrorErr = f.receiveReplyRaw(r, [36]byte{1}) })}
 		recorded = make(chan string, 1)
 		p := f.workers[0]
 		p.conn.mu.Lock()
@@ -1964,6 +1965,7 @@ func checkReplyWhileWriting(t *testing.T, name string) {
 	}
 	f.requireEmpty(r, 1, errImageNoAssignment)
 	if writeErr != nil {
+		requireReplyResult(t, inError, inErrorErr, ImageResult{}, context.Canceled)
 		requireEqual(t, awaitImageResult(t, recorded, "failed write Close"), writeErr.Error(), "later write error at socket Close")
 		requireChannelClosed(t, f.workers[0].conn.closed, "failed writer closes its transport")
 	}

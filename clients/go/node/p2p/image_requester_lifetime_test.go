@@ -762,7 +762,8 @@ func checkImageReplyAgainstRefusal(t *testing.T, probe, replyFirst bool) {
 	token := take(0, taken)
 	send(0, sibling, nil)
 	blockRetryService(t, f.s)
-	lease := armCompactRequest(t, f.peers[0], hash)
+	compact := armCompactRequest(t, f.peers[0])
+	lease := compact.lease
 	notify := make(chan struct{}) // the re-request for the body hash the requests carry is SENT under Probe and WAITING under Request
 	slot := armBlockRetrySlot(t, f.peers[0], hash, notify, time.Now())
 	if probe {
@@ -826,6 +827,7 @@ func checkImageReplyAgainstRefusal(t *testing.T, probe, replyFirst bool) {
 	require(t, attempted && started, "refused request's start: attempted on its session=%v, counted as a distinct start=%v; want both kept", attempted, started)
 	requireEqual(t, imageReplyCall(r, t.Context(), f.ids[0], query(next+1, 5), hash), imageResult{err: errImageAttempted}, "the refused start again on its session")
 	requireEqual(t, observeNeighbors(p), neighbors, "re-request slot, compact budget lease and IMAGE session after the refused request")
+	requireEqual(t, compact.lost(p), "", "reconstruction after the refused requests")
 	p.disposeBlockRetry(hash)
 	waitBlockRetryDone(t, slot, "disposed slot")
 	before = peerDump(p)
@@ -852,6 +854,7 @@ func checkImageReplyAgainstRefusal(t *testing.T, probe, replyFirst bool) {
 		f.requireToken(other, r, 1, hash, true)
 		f.requireToken(token, r, 0, hash, true)
 	}
+	compact.complete(t, p)
 }
 
 func testImageRoundOutcomeClose(t *testing.T) {
@@ -1177,20 +1180,27 @@ func testImageRefusalAcrossDrain(t *testing.T, canceled bool) {
 	f.s.startWG.Add(1) // parks Close after it published the drain and before it cancels the Service context
 	closed := lifecycleClose(f.s)
 	waitDraining(t, f.s)
-	if canceled {
+	if canceled { // Close goes on to its own close of the connection and is held inside it
+		inClose, held := make(chan struct{}), make(chan struct{})
+		resume := sync.OnceFunc(func() { close(held) })
+		defer resume()
+		f.onClose(0, func() { close(inClose); <-held })
 		f.s.startWG.Done()
-		waitUntil(t, func() bool { return peerRunContextDone(f.s.ctx) }, "Close canceling the Service context")
+		requireChannelClosed(t, inClose, "Close closing the connection")
+		require(t, peerRunContextDone(f.s.ctx), "Close reached the connection with the Service context live")
+		calls[2]++
+		defer func() { resume(); requireReturned(t, closed, "Close") }()
 	}
 	release()
 	requireImageResult(t, awaitImageResult(t, done, "request admitted before the drain"), 1, 1, net.ErrClosed, "request admitted before the drain")
 	requireQueryResult(t, f.request(round, context.Background(), 0, 2), consensus.UTXOImageQuery{}, errServiceClosed, "request after the drain")
 	f.requireEnd(t, inst, net.ErrClosed, "recorded end of the request admitted before the drain")
-	after := f.conns[0].socketCalls()
-	requireEqual(t, [2]int{after[0], after[1]}, [2]int{calls[0], calls[1]}, "write deadlines and writes across the drain")
+	requireEqual(t, f.conns[0].socketCalls(), calls, "write deadlines, writes and closes across the drain, with the close by Close alone")
+	require(t, !p.bodyConnClosed(), "the refused request closed its connection")
 	if !canceled {
 		f.s.startWG.Done()
+		requireReturned(t, closed, "Close")
 	}
-	requireReturned(t, closed, "Close")
 }
 
 // checkImageTransportEndHooks ends a request by its own failed write, by the refusal behind another frame's failed

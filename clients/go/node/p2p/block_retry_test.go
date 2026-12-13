@@ -245,18 +245,85 @@ func peerDump(p *peer, skip ...string) string {
 	return b.String()
 }
 
-// armCompactRequest gives p a compact request for hash that accepts a blocktxn response, with a budget lease bound to
-// it, released at cleanup.
-func armCompactRequest(t *testing.T, p *peer, hash [32]byte) *inboundBlockLease {
+// compactReconstruction is the reconstruction of a block that a peer with negotiated compact relay waits on: the
+// request for the one transaction it misses, the reconstruction charge bound to it, the notification a release of
+// budget fires and the response completing it.
+type compactReconstruction struct {
+	hash     [32]byte
+	lease    *inboundBlockLease
+	used     uint64
+	freed    <-chan struct{}
+	response []byte
+}
+
+// armCompactRequest gives p, whose chain is empty, the outstanding reconstruction of the genesis block.
+func armCompactRequest(t *testing.T, p *peer) compactReconstruction {
 	t.Helper()
-	lease, err := p.service.inboundBudget.tryReserveOrSubscribeBefore(1, time.Time{})
-	must(t, err, "inbound budget lease")
-	t.Cleanup(lease.Release)
+	header, hash, txs := compactPartsFromBlockBytes(t, node.DevnetGenesisBlockBytes())
+	have, err := p.service.hasBlock(hash)
+	require(t, len(txs) == 1 && !have && err == nil, "genesis block before its reconstruction: %d transactions, stored=%v (%v); want one and not stored", len(txs), have, err)
+	response, err := encodeBlockTxnPayload(blockTxnPayload{BlockHash: hash, Transactions: txs})
+	must(t, err, "blocktxn response")
+	budget := p.service.inboundBudget
+	c := compactReconstruction{hash: hash, lease: mustReserve(t, budget, compactReconstructionCharge), response: response}
+	t.Cleanup(c.lease.Release)
+	c.used = usedBytes(budget)
+	_, refused := budget.TryReserveOrSubscribe(budget.limit - c.used + 1)
+	var refusal inboundBlockBudgetError
+	require(t, errors.As(refused, &refusal) && refusal.Notification() != nil, "reservation of the remaining budget and one byte: %v", refused)
+	c.freed = refusal.Notification()
 	p.service.cfg.EnableCompactReceive = true
-	p.activateCompactOutstandingRequest(compactOutstandingRequest{BlockHash: hash, BlockTxnPayloadCap: 1})
-	p.bindCompactOutstandingLease(lease)
-	require(t, p.acceptsBlockTxnResponses() && p.blockTxnPayloadCap() == 1, "compact request does not accept a blocktxn response")
-	return lease
+	p.setRemoteCompactMode(compactModeSnapshot{Mode: 1, Version: compactRelayVersion})
+	p.activateCompactOutstandingRequest(compactOutstandingRequest{
+		BlockHash: hash, Header: header, MissingIndexes: []uint64{0}, MissingShortIDs: []compactShortID{compactShortIDForTx(t, txs[0], 201, 202)},
+		Transactions: [][]byte{nil}, Nonce1: 201, Nonce2: 202, BlockTxnPayloadCap: compactRelayPayloadCap(messageBlockTxn),
+	})
+	p.bindCompactOutstandingLease(c.lease)
+	requireEqual(t, c.lost(p), "", "reconstruction as armed")
+	return c
+}
+
+// lost names the first part of the reconstruction p no longer holds: the request with its response cap, the bound
+// lease, its charge with no release notified, or the budget it keeps from a reservation of everything else plus one
+// byte.
+func (c compactReconstruction) lost(p *peer) string {
+	snap, ok := p.compactOutstandingRequestSnapshot()
+	p.compactMu.Lock()
+	lease := p.compact.outstandingLease
+	p.compactMu.Unlock()
+	budget := p.service.inboundBudget
+	switch full := compactRelayPayloadCap(messageBlockTxn); {
+	case !ok || snap.BlockHash != c.hash || len(snap.MissingIndexes) != 1:
+		return fmt.Sprintf("outstanding request %v for %x", ok, snap.BlockHash[:4])
+	case !p.acceptsCompactBlocks() || p.blockTxnPostHandshakePayloadCap() != full || len(c.response) > int(full):
+		return fmt.Sprintf("response cap %d, want %d", p.blockTxnPostHandshakePayloadCap(), full)
+	case lease != c.lease:
+		return "another bound lease"
+	case usedBytes(budget) != c.used:
+		return fmt.Sprintf("used budget %d, want %d", usedBytes(budget), c.used)
+	case isClosed(c.freed):
+		return "a release of budget was notified"
+	}
+	competing, err := budget.TryReserveOrSubscribe(budget.limit - c.used + 1)
+	var refusal inboundBlockBudgetError
+	if competing.Release(); !errors.As(err, &refusal) || refusal.Resource() != inboundBudgetCapacityResource {
+		return fmt.Sprintf("reservation of the remaining budget and one byte: %v", err)
+	}
+	return ""
+}
+
+// complete dispatches the response on p as its reader does and requires the block stored, the charge moved to the
+// reader's lease and released with it.
+func (c compactReconstruction) complete(t *testing.T, p *peer) {
+	t.Helper()
+	requireEqual(t, c.lost(p), "", "reconstruction before its response")
+	err := p.handleBlockTxn(c.response)
+	have, storeErr := p.service.hasBlock(c.hash)
+	require(t, have && storeErr == nil, "block of the response: stored=%v (%v), dispatch error %v; want it stored", have, storeErr, err)
+	_, outstanding := p.compactOutstandingRequestSnapshot()
+	require(t, !outstanding && p.inboundLease == c.lease && usedBytes(p.service.inboundBudget) == c.used, "after the response: request outstanding=%v, reader holds the lease=%v, used budget %d, want none, held and %d", outstanding, p.inboundLease == c.lease, usedBytes(p.service.inboundBudget), c.used)
+	p.releaseInboundLease()
+	require(t, usedBytes(p.service.inboundBudget) == c.used-compactReconstructionCharge && isClosed(c.freed), "after the reader released its lease: used budget %d, release notified=%v; want %d and notified", usedBytes(p.service.inboundBudget), isClosed(c.freed), c.used-compactReconstructionCharge)
 }
 
 // requireSameDump fails with the first line in which two peer dumps differ.
@@ -683,9 +750,9 @@ func TestBlockRetrySend(t *testing.T) {
 		}
 		notify := make(chan struct{})
 		slot := armBlockRetrySlot(t, p, hash, notify, time.Now())
-		armCompactRequest(t, p, hash)
+		compact, lostAtClose := armCompactRequest(t, p), "not probed"
 		before, dumpAtClose, closeHook := peerDump(p, failedFrameFields...), "not probed", conn.closeHook
-		conn.closeHook = func() { closeHook(); dumpAtClose = peerDump(p, failedFrameFields...) }
+		conn.closeHook = func() { closeHook(); dumpAtClose, lostAtClose = peerDump(p, failedFrameFields...), compact.lost(p) }
 		close(notify)
 		waitBlockRetryDone(t, slot, "the waiter ending after the send failure")
 		requireSameDump(t, dumpAtClose, before, "peer fields the failed write does not own, in the connection Close")
@@ -697,6 +764,8 @@ func TestBlockRetrySend(t *testing.T) {
 			"write deadlines, writes and closes %v, slot=%v, error text reads=%d; want one header attempt and one Close, no slot, one read", conn.socketCalls(), blockRetrySlotOf(p) != nil, reads)
 		requireEqual(t, phases, [3]blockRetryPhase{blockRetryWaiting, blockRetryWaiting, blockRetryWaiting}, "slot phase read without waiting for the retry mutex in the failing write, in the error text read and in the Close")
 		requireEqual(t, held, [2]string{}, "mutexes held in the error text read and in the connection Close")
+		requireEqual(t, lostAtClose, "", "reconstruction in the connection Close")
+		compact.complete(t, p)
 		requireReturned(t, lifecycleClose(p.service), "Close")
 	})
 	t.Run("armed_slot_released_while_draining_sends", func(t *testing.T) {
