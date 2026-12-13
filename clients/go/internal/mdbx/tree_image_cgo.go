@@ -27,7 +27,7 @@ type TreeImagePublicationV1 struct {
 	// Tag selects the IMAGE mode: 1 (first-install or retry), 2 (chunk), 3 (HISTORY), or 4 (COMPLETE).
 	Tag uint8
 	// Authority must remain stable during engine reads and pass DecodeTreeAuthorityV1.
-	// All present-authority modes (Tags 1, 2, 3, and 4) require the owned copy to match the initial SHA3-256 fingerprint and envelope rules.
+	// All modes bind the funded copy to the first SHA3-256 observation. On first install the retained intent and initial checkpoint must identify this Store.
 	Authority []byte
 	// RecordLimit is admitted when positive and bounds the number of yielded records per pass.
 	RecordLimit uint64
@@ -93,7 +93,7 @@ func (e *treePublicEntryV1) publicationV1(lane bool, saved error, planner func(*
 
 func (e *treePublicEntryV1) publicationDispatchV1(lane bool, saved error, publication *TreeImagePublicationV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
 	s := e.store
-	firstInstallOK, inspectedHash, ok := publicationDescriptorV1(lane, publication)
+	destination, inspectedHash, ok := publicationDescriptorV1(lane, publication)
 	if !ok {
 		publication.Authority = nil
 		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, updateInvalidBatch(), false)
@@ -113,8 +113,13 @@ func (e *treePublicEntryV1) publicationDispatchV1(lane bool, saved error, public
 		}
 		return e.dispatchPresentImageV1(oldRaw, inspectedHash, publication)
 	}
+	return e.dispatchAbsentImageV1(destination == s.databaseID, inspectedHash, publication)
+}
+
+func (e *treePublicEntryV1) dispatchAbsentImageV1(firstInstallOK bool, inspectedHash [32]byte, publication *TreeImagePublicationV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
+	s := e.store
 	if firstInstallOK {
-		return e.runFirstInstallV1(publication)
+		return e.runFirstInstallV1(publication, inspectedHash)
 	}
 	publication.Authority = nil
 	return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, updateInvalidBatch(), false)
@@ -122,19 +127,19 @@ func (e *treePublicEntryV1) publicationDispatchV1(lane bool, saved error, public
 
 // publicationDescriptorV1 checks Tag 1..4, non-nil Replay, positive RecordLimit, lane ceiling,
 // and borrowed Authority validation without heap allocation or Store/account reads.
-func publicationDescriptorV1(lane bool, publication *TreeImagePublicationV1) (bool, [32]byte, bool) {
+func publicationDescriptorV1(lane bool, publication *TreeImagePublicationV1) ([32]byte, [32]byte, bool) {
 	if publication.Tag < 1 || publication.Tag > 4 || publication.Replay == nil || publication.RecordLimit == 0 || !lane {
-		return false, [32]byte{}, false
+		return [32]byte{}, [32]byte{}, false
 	}
 	if !validRawValueLength(uint64(len(publication.Authority)), 67, MaxMetadataBytes) {
-		return false, [32]byte{}, false
+		return [32]byte{}, [32]byte{}, false
 	}
 	inspectedHash := sha3.Sum256(publication.Authority)
-	firstInstallOK, ok := admitImageDescriptorRawV1(publication.Tag, publication.Authority)
+	destination, ok := admitImageDescriptorRawV1(publication.Tag, publication.Authority)
 	if !ok {
-		return false, [32]byte{}, false
+		return [32]byte{}, [32]byte{}, false
 	}
-	return firstInstallOK, inspectedHash, true
+	return destination, inspectedHash, true
 }
 
 // imageFixedBytesV1 returns authorityBytes + 4096 + 1184 fixed hold bytes, or capacity failure on uint64 wrap.
@@ -146,8 +151,8 @@ func imageFixedBytesV1(authorityBytes uint64) (uint64, error) {
 }
 
 // runFirstInstallV1 grows fixed hold bytes from Authority length, clones Authority strictly after growth,
-// re-validates the owned copy, runs preflight, and proceeds to section execution.
-func (e *treePublicEntryV1) runFirstInstallV1(publication *TreeImagePublicationV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
+// checks that the admitted bytes survived transfer, re-validates the owned copy, runs preflight, and proceeds to section execution.
+func (e *treePublicEntryV1) runFirstInstallV1(publication *TreeImagePublicationV1, inspectedHash [32]byte) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
 	s := e.store
 	fixedBytes, err := imageFixedBytesV1(uint64(len(publication.Authority)))
 	if err != nil {
@@ -160,14 +165,15 @@ func (e *treePublicEntryV1) runFirstInstallV1(publication *TreeImagePublicationV
 	}
 	authorityBytes := bytes.Clone(publication.Authority)
 	publication.Authority = nil
-	if fiOK, ok := admitImageDescriptorRawV1(1, authorityBytes); !ok || !fiOK {
+	origin, destination, ok := inspectImageAuthorityV1(1, authorityBytes)
+	if sha3.Sum256(authorityBytes) != inspectedHash || !ok || destination != s.databaseID {
 		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, s.abortReadLocked(e.old, updateInvalidBatch(), false)
 	}
-	w, unwind, err := e.runFirstInstallPreflightV1(publication, authorityBytes)
+	w, unwind, err := e.runFirstInstallPreflightV1(publication, authorityBytes, origin)
 	if err != nil || unwind.kind != 0 {
 		return CommitTruthOld, UpdateStagePrewrite, -1, unwind, err
 	}
-	return e.commitImageStateV1(&treeImageStateV1{store: s, publication: publication, authorityBytes: authorityBytes, limit: w})
+	return e.commitImageStateV1(&treeImageStateV1{store: s, origin: origin, publication: publication, authorityBytes: authorityBytes, limit: w})
 }
 
 type treeImageStateV1 struct {
@@ -185,6 +191,7 @@ type treeImageStateV1 struct {
 	commitBox      treeImageCommitBoxV1
 	done           bool
 	committed      bool
+	origin         treeImageOriginV1
 }
 
 var imageOwnedRanks = [4]uint8{1, 2, 7, 8}
@@ -258,8 +265,8 @@ func (st *treeImageStateV1) runSectionPassesV1(e *treePublicEntryV1, newReader f
 }
 
 // runImageSectionPassV1 runs one Replay pass in treeSectionV1, aborts on unwind or failure, and returns whether it passed.
-func (st *treeImageStateV1) runImageSectionPassV1(newReader func() *Reader, onAdmit func(*sync.Mutex, TreeImageRecordV1) (bool, error), tail func() error) bool {
-	unwind, err, _ := runImageReplayPassV1(st.store.databaseID, st.publication, newReader, onAdmit, func(p error, _ bool) {
+func (st *treeImageStateV1) runImageSectionPassV1(newReader func() *Reader, onAdmit imageRowAdmissionV1, tail func() error) bool {
+	unwind, err, _ := st.origin.runImageReplayPassV1(st.publication, newReader, onAdmit, func(p error, _ bool) {
 		st.recorded = p
 	})
 	if unwind.kind == 0 && err == nil {
@@ -274,7 +281,7 @@ func (st *treeImageStateV1) runImageSectionPassV1(newReader func() *Reader, onAd
 	return true
 }
 
-// runP2V1 verifies write_txn matches ORIGINAL OLD for records, absent key 0x02, and 16 owned ranges.
+// runP2V1 verifies write_txn matches ORIGINAL OLD for records, absent authority and target bindings, and 16 owned ranges.
 func (st *treeImageStateV1) runP2V1(newReader func() *Reader) bool {
 	const diag = "OLD/write snapshot mismatch"
 	t := st.section
@@ -285,9 +292,30 @@ func (st *treeImageStateV1) runP2V1(newReader func() *Reader) bool {
 		if err := t.oldMatchV1(TreeSchemaV1DBIs()[0], []byte{2}, diag); err != nil {
 			return err
 		}
-		return checkImageRangesEmptyV1(t, diag)
+		return checkFirstInstallTailV1(t, false, diag)
 	}
 	return st.runImageSectionPassV1(newReader, onAdmit, tail)
+}
+
+// First-install allocates targets 3 and 4 for construction, without root bindings.
+var firstInstallTargetBindingKeysV1 = [2][9]byte{{0x11, 8: 3}, {0x11, 8: 4}}
+
+func checkFirstInstallTailV1(t *treeSectionV1, final bool, diag string) error {
+	meta := TreeSchemaV1DBIs()[0]
+	for i := range firstInstallTargetBindingKeysV1 {
+		if err := t.matchImageRowV1(meta, firstInstallTargetBindingKeysV1[i][:], nil, false, diag); err != nil {
+			return err
+		}
+	}
+	if err := checkImageRangesEmptyV1(t, diag); err != nil {
+		return err
+	}
+	expected := uint64(3)
+	if final {
+		expected = 10
+	}
+	old, next, err := imageFamilyCountsV1(t.write, t.handles, expected)
+	return imageMergeErrV1(!final && old || final && next, err, diag)
 }
 
 // checkPairOldV1 checks write_txn against ORIGINAL OLD under mu for one admitted record's keys.
@@ -333,7 +361,7 @@ func (st *treeImageStateV1) writePairV1(rec TreeImageRecordV1) (bool, error) {
 	return false, nil
 }
 
-// runP4V1 verifies candidate write_txn matches expected records, key 0x02, and 16 empty ranges.
+// runP4V1 verifies candidate write_txn matches expected records, key 0x02, absent target bindings and 16 empty ranges.
 func (st *treeImageStateV1) runP4V1(newReader func() *Reader) bool {
 	const diag = "final update image mismatch"
 	t := st.section
@@ -344,7 +372,7 @@ func (st *treeImageStateV1) runP4V1(newReader func() *Reader) bool {
 		if err := t.matchLiteralV1(TreeSchemaV1DBIs()[0], []byte{2}, st.authorityBytes, diag); err != nil {
 			return err
 		}
-		return checkImageRangesEmptyV1(t, diag)
+		return checkFirstInstallTailV1(t, true, diag)
 	}
 	return st.runImageSectionPassV1(newReader, onAdmit, tail)
 }
@@ -371,7 +399,7 @@ func (st *treeImageStateV1) runP5TruthV1(newReader func() *Reader, ops treeImage
 		oldOK, newOK, err = evalImageRecordP5V1(rec, guardOldEqualV1(mu, ops), oldOK, newOK)
 		return err != nil, err
 	}
-	unwind, primary, _ := runImageReplayPassV1(st.store.databaseID, st.publication, newReader, onAdmit, func(p error, _ bool) {
+	unwind, primary, _ := st.origin.runImageReplayPassV1(st.publication, newReader, onAdmit, func(p error, _ bool) {
 		st.commitBox.recorded = p
 	})
 	if unwind.kind != 0 || primary != nil {
@@ -427,8 +455,23 @@ func evalImageRowP5V1(row Mutation, ops treeImageReadOpsV1, oldOK, newOK bool) (
 	return oldOK && eqOld, newOK && eqNew, nil
 }
 
-// evalImageTailP5V1 checks BOTH predicates on meta key 0x02 and across 16 owned ranges.
+// evalImageTailP5V1 compares authority, target absences, ranges, family counts and catalog on one snapshot.
 func evalImageTailP5V1(authorityBytes []byte, ops treeImageReadOpsV1, oldOK, newOK bool) (bool, bool, error) {
+	oldOK, newOK, err := ops.authorityP5V1(authorityBytes, oldOK, newOK)
+	if err != nil {
+		return false, false, err
+	}
+	empty, err := firstInstallEmptyP5V1(TreeSchemaV1DBIs()[0], ops)
+	if err != nil {
+		return false, false, err
+	}
+	oldCounts, newCounts, err := ops.familyCounts()
+	return oldOK && empty && oldCounts, newOK && empty && newCounts, err
+}
+
+// Compare both authority images on the single readback transaction, even if
+// an earlier row has already ruled out one or both shapes.
+func (ops treeImageReadOpsV1) authorityP5V1(authorityBytes []byte, oldOK, newOK bool) (bool, bool, error) {
 	meta := TreeSchemaV1DBIs()[0]
 	eqOld, err := ops.oldEqual(meta, []byte{2})
 	if err != nil {
@@ -438,12 +481,22 @@ func evalImageTailP5V1(authorityBytes []byte, ops treeImageReadOpsV1, oldOK, new
 	if err != nil {
 		return false, false, err
 	}
-	oldOK, newOK = oldOK && eqOld, newOK && eqNew
-	rangesOK, err := allImageRangesEmptyV1(ops.rangeEmpty)
-	if err != nil {
-		return false, false, err
+	return oldOK && eqOld, newOK && eqNew, nil
+}
+
+// Both truths require the same empty construction bindings and ranges. An
+// inequality rules out equality, not a native error on a later observation.
+func firstInstallEmptyP5V1(meta DBI, ops treeImageReadOpsV1) (bool, error) {
+	targetsOK := true
+	for i := range firstInstallTargetBindingKeysV1 {
+		absent, err := ops.newAbsentEqual(meta, firstInstallTargetBindingKeysV1[i][:])
+		if err != nil {
+			return false, err
+		}
+		targetsOK = targetsOK && absent
 	}
-	return oldOK && rangesOK, newOK && rangesOK, nil
+	rangesOK, err := allImageRangesEmptyV1(ops.rangeEmpty)
+	return targetsOK && rangesOK, err
 }
 
 // allImageRangesEmptyV1 scans ranks 1, 2, 7, and 8 for generations 1..4 without early exit.
@@ -470,14 +523,19 @@ func imageRangesEmptyV1(ranks []uint8, generations []uint64, rangeEmpty func(uin
 
 // checkImageRangesEmptyV1 rejects non-empty owned ranges with EngineStateMismatch and diag.
 func checkImageRangesEmptyV1(t *treeSectionV1, diag string) error {
-	empty, err := allImageRangesEmptyV1(t.rangeEmptyV1)
-	if err != nil {
-		return err
+	_, err := allImageRangesEmptyV1(imageWriterRangeV1(t.rangeEmptyV1, diag))
+	return err
+}
+
+// Only the writer converts a measured range inequality into a stopping error.
+func imageWriterRangeV1(read func(uint8, []byte) (bool, error), diag string) func(uint8, []byte) (bool, error) {
+	return func(rank uint8, prefix []byte) (bool, error) {
+		empty, err := read(rank, prefix)
+		if !empty && err == nil {
+			err = adapterError(operationUpdate, EngineStateMismatch, codeProblem, diag, nil)
+		}
+		return empty, err
 	}
-	if !empty {
-		return adapterError(operationUpdate, EngineStateMismatch, codeProblem, diag, nil)
-	}
-	return nil
 }
 
 // withOldMuV1 runs fn under mu.
@@ -504,14 +562,14 @@ func guardOldEqualV1(mu *sync.Mutex, ops treeImageReadOpsV1) treeImageReadOpsV1 
 
 // runFirstInstallPreflightV1 runs preflight on ORIGINAL OLD, funding consulted OLD images and
 // target literals as the work-read high-water bound, then finishes with meta key 0x02 and the 16-range window before sealing it.
-func (e *treePublicEntryV1) runFirstInstallPreflightV1(publication *TreeImagePublicationV1, authorityBytes []byte) (uint64, treeUnwindV1, error) {
+func (e *treePublicEntryV1) runFirstInstallPreflightV1(publication *TreeImagePublicationV1, authorityBytes []byte, origin treeImageOriginV1) (uint64, treeUnwindV1, error) {
 	s := e.store
 	budget := &treePairReadBudgetV1{ledger: treeAccountLedgerV1{e.hold}}
 	newReader := func() *Reader { return s.newUpdateReaderV1(e.old) }
 	onAdmit := func(mu *sync.Mutex, rec TreeImageRecordV1) (bool, error) {
 		return e.fundImageRecordP1V1(mu, budget, rec)
 	}
-	unwind, primary, infra := runImageReplayPassV1(s.databaseID, publication, newReader, onAdmit, func(p error, goInfra bool) {
+	unwind, primary, infra := origin.runImageReplayPassV1(publication, newReader, onAdmit, func(p error, goInfra bool) {
 		_ = s.abortReadLocked(e.old, p, goInfra)
 	})
 	if unwind.kind != 0 || primary != nil {
@@ -558,9 +616,9 @@ type treeImageStreamV1 interface {
 }
 
 // runImageReplayPassV1 runs one Tag 1 Replay pass with fresh expiring Reader and sink admission guards.
-func runImageReplayPassV1(dbID [32]byte, publication *TreeImagePublicationV1, newReader func() *Reader, onAdmit func(*sync.Mutex, TreeImageRecordV1) (bool, error), onGoexit func(error, bool)) (treeUnwindV1, error, bool) {
+func (origin treeImageOriginV1) runImageReplayPassV1(publication *TreeImagePublicationV1, newReader func() *Reader, onAdmit imageRowAdmissionV1, onGoexit func(error, bool)) (treeUnwindV1, error, bool) {
 	reader := newReader()
-	stream := &treeImageStreamLaw{databaseID: dbID, limit: publication.RecordLimit}
+	stream := &treeImageStreamLaw{databaseID: reader.databaseID, origin: origin, limit: publication.RecordLimit}
 	sink := &treeImageSinkV1{stream: stream, onAdmit: func(rec TreeImageRecordV1) (bool, error) {
 		return onAdmit(&reader.getMu, rec)
 	}}
@@ -597,6 +655,8 @@ func runImageSinkPassV1(reader *Reader, sink *treeImageSinkV1, publication *Tree
 	}
 	return treeUnwindV1{}, nil, false
 }
+
+type imageRowAdmissionV1 func(*sync.Mutex, TreeImageRecordV1) (bool, error)
 
 // finishImagePassV1 retires Reader after Replay closure and combines provider, Reader, and sink failures without duplicating identical Reader failures.
 func finishImagePassV1(reader *Reader, refusal error, sinkInfra bool, providerErr error) (error, bool) {
