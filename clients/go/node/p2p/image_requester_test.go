@@ -1542,7 +1542,7 @@ func testImageEndDuringWrite(t *testing.T) {
 			f.requireFrames(t, 1, "replacement during the write", expectedImageQuery(1, 1))
 			stall.release <- tc.writeErr
 			requireImageResult(t, awaitImageResult(t, pending, "written request"), 1, 1, nil, "after the write")
-			firstFault, calls := f.fault(0), f.conns[0].socketCalls()
+			calls := [3]int{1, 1, 1} // the failed write's own deadline call, write and close
 			var wantNextErr error
 			current := 1
 			if tc.writeErr != nil {
@@ -1557,13 +1557,11 @@ func testImageEndDuringWrite(t *testing.T) {
 			requireEqual(t, f.instance(1), sibling, "replacement after the next request")
 			requireEqual(t, f.instance(2) != nil, current == 1, "next request remains current")
 			if tc.writeErr != nil {
-				requireEqual(t, firstFault, imageFault{closes: 1, lastError: tc.writeErr.Error()}, "after the first failed write")
 				f.requireFault(t, 0, 1, tc.writeErr.Error(), "after the next request")
 				requireEqual(t, f.conns[0].socketCalls(), calls, "write deadlines, writes and closes of the next request")
 				requireEqual(t, len(f.wires[0].bytes()), 0, "bytes written by the failed write and the next request")
 				return
 			}
-			requireEqual(t, firstFault, imageFault{}, "after the first write")
 			f.requireFault(t, 0, 0, "", "after the next write")
 			f.requireFrames(t, 0, "after the two writes", expectedImageQuery(1, 1), expectedImageQuery(2, 2))
 		}))

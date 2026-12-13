@@ -1255,6 +1255,8 @@ func testImageRefusalAcrossDrain(t *testing.T, canceled bool) {
 	f.waitAdmitted(t, 0, 1, "request waiting for writeMu")
 	inst := f.instance(1)
 	f.s.startWG.Add(1) // parks Close after it published the drain and before it cancels the Service context
+	unpark := sync.OnceFunc(f.s.startWG.Done)
+	defer unpark()
 	closed := lifecycleClose(f.s)
 	waitDraining(t, f.s)
 	if canceled { // Close goes on to its own close of the connection and is held inside it
@@ -1262,7 +1264,7 @@ func testImageRefusalAcrossDrain(t *testing.T, canceled bool) {
 		resume := sync.OnceFunc(func() { close(held) })
 		defer resume()
 		f.onClose(0, func() { close(inClose); <-held })
-		f.s.startWG.Done()
+		unpark()
 		requireChannelClosed(t, inClose, "Close closing the connection")
 		require(t, peerRunContextDone(f.s.ctx), "Close reached the connection with the Service context live")
 		calls[2]++
@@ -1275,7 +1277,7 @@ func testImageRefusalAcrossDrain(t *testing.T, canceled bool) {
 	requireEqual(t, f.conns[0].socketCalls(), calls, "write deadlines, writes and closes across the drain, with the close by Close alone")
 	require(t, !p.bodyConnClosed(), "the refused request closed its connection")
 	if !canceled {
-		f.s.startWG.Done()
+		unpark()
 		requireReturned(t, closed, "Close")
 	}
 }
@@ -1319,11 +1321,18 @@ func checkImageTransportEndHooks(t *testing.T, end string) {
 		f.waitAdmitted(t, 0, 1, "request waiting for writeMu")
 	}
 	original := f.instance(1)
+	parked := goTakeImage(round, t.Context(), 1)
+	waitUntil(t, func() bool {
+		req := f.lockRequester()
+		defer req.mu.Unlock()
+		return round.wake != nil
+	}, "Receive parked on the start of the request")
 	req := f.lockRequester()
 	stoppers := original.signalStops
 	req.mu.Unlock()
 	release()
 	got := awaitImageResult(t, done, "request ended by the transport")
+	requireQueryResult(t, awaitImageResult(t, parked, "Receive parked on the start of the request"), consensus.UTXOImageQuery{}, errImageNoAssignment, "Receive parked on the start of the request ended by the transport")
 	if cfg.MaxMessageSize = usual; want == nil {
 		require(t, got.err != nil && got.err.Error() == "message exceeds cap", "request refused by the message size cap ended with %v", got.err)
 		want = got.err
@@ -2647,8 +2656,9 @@ func checkImageReplyAcrossFailedWrite(t *testing.T, tc imageFailedWriteReplyCase
 	}
 	f, r := newReplyRound(t, 2, replyEmptyAnchor, limits, tc.probe)
 	p, hash, q := f.workers[0], [32]byte{0x63}, imageReplyQuery(replyEmptyAnchor, 1, 1, replyLimit)
-	usage := func() [2]uint64 {
-		req := f.lockRequester()
+	usage := func() [2]uint64 { // also read inside the error text, on the request's goroutine: it takes no t
+		req := f.s.imageRequester
+		req.mu.Lock()
 		defer req.mu.Unlock()
 		return [2]uint64{r.global[unitPendingNetworkBytes], r.global[unitHolderBytes]}
 	}
@@ -2680,6 +2690,15 @@ func checkImageReplyAcrossFailedWrite(t *testing.T, tc imageFailedWriteReplyCase
 	f.deliver(0, command, payload)
 	transportSyncDeliver(t, f, 0, read, len(payload)) // the reader counted the reply and its ping before the hold below is placed
 	requireReplyOutcome(f, r, q, want, command, tc.probe)
+	qualified := func() bool {
+		req := f.lockRequester()
+		defer req.mu.Unlock()
+		_, ok := r.qualified[imageQualificationKey{session: p.current.imageSession, bodyHash: hash}]
+		return ok
+	}
+	if tc.probe && tc.holderFull {
+		require(t, !qualified(), "round token of the probe source with the holder refusal staged")
+	}
 	requireEqual(t, usage(), [2]uint64{imageRequestBytes, held}, "pending and holder bytes with the reply staged inside the Write")
 	stalled, resume := holdReplyStage(t, p, "checked-frame", len(payload))
 	defer resume()
@@ -2689,6 +2708,9 @@ func checkImageReplyAcrossFailedWrite(t *testing.T, tc imageFailedWriteReplyCase
 	report := awaitImageResult(t, send.done, "request whose write failed")
 	requireReplyResult(t, taken, takenErr, ImageResult{}, context.Canceled)
 	requireEqual(t, inError, [2]uint64{0, held}, "pending and holder bytes while the error text is read")
+	calls, q2 := p.conn.socketCalls(), imageReplyQuery(replyEmptyAnchor, 2, 2, replyLimit)
+	requireEqual(t, imageReplyCall(r, t.Context(), f.ids[0], q2, hash), imageResult{q2, net.ErrClosed}, "next request on the session of the failed write")
+	requireEqual(t, p.conn.socketCalls(), calls, "write deadlines, writes and closes of the next request")
 	if tc.unwind != 0 {
 		requireImageUnwindValue(t, report, tc.unwind == 2)
 		f.requireEmpty(r, 1, errImageNoAssignment)
@@ -2700,6 +2722,7 @@ func checkImageReplyAcrossFailedWrite(t *testing.T, tc imageFailedWriteReplyCase
 	switch {
 	case tc.holderFull:
 		requireReplyNoRange(t, f.requireReceive(r, q, "", errImageHolderLimit))
+		require(t, !tc.probe || !qualified(), "round token of the probe source after the holder refusal was taken")
 	case tc.negative:
 		requireReplyNoRange(t, f.requireReceive(r, q, "", nil))
 	default:

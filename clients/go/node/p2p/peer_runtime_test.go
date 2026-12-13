@@ -25,7 +25,7 @@ import (
 
 type timeoutErr struct{}
 
-// writeDeadlineErrConn records every SetWriteDeadline and returns err from it.
+// writeDeadlineErrConn records the SetWriteDeadline calls and returns err from them.
 type writeDeadlineErrConn struct {
 	scriptedConn
 	err error
@@ -229,10 +229,10 @@ func TestPeerWriteInvalidCountAndUnwind(t *testing.T) {
 				send = p.sendOptional
 			}
 			requireEqual(t, send(messageGetAddr, nil), tc.want, "invalid count")
-			require(t, directWriteRefused(p), "invalid count %d left direct senders admitted, optional=%v", tc.n, optional)
 			requireEqual(t, p.send(messagePing, nil), net.ErrClosed, "next send after invalid count")
 			require(t, !directRetry(t, p, [32]byte{0xd4}), "direct retry after invalid count %d completed a send", tc.n)
 			requireEqual(t, conn.socketCalls(), [3]int{1, 1, 0}, "write deadlines, writes and closes after invalid count")
+			require(t, directWriteRefused(p), "invalid count %d left direct senders admitted, optional=%v", tc.n, optional)
 		}
 	}
 	for _, optional := range []bool{false, true} {
@@ -323,10 +323,10 @@ func TestPeerWriteInvalidCountAndUnwind(t *testing.T) {
 	}
 }
 
-// TestPeerWriteErrorAtEachConnectionCall returns a recoverable or a terminal error from each connection call of a
-// two-chunk frame in turn. A required frame always retires the stream; an optional one does when the error is terminal
-// or the accepted bytes are neither none nor the whole frame.
-func TestPeerWriteErrorAtEachConnectionCall(t *testing.T) {
+// TestPeerWriteErrorAtListedConnectionCalls returns a recoverable or a terminal error from the six listed connection
+// calls of a two-chunk frame in turn. In these rows a required frame retires the stream; an optional one does when the
+// error is terminal or the accepted bytes are neither none nor the whole frame.
+func TestPeerWriteErrorAtListedConnectionCalls(t *testing.T) {
 	hash := [32]byte{0xd4}
 	payload := append([]byte{MSG_BLOCK}, hash[:]...)
 	for _, at := range []struct {

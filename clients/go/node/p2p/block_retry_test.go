@@ -26,7 +26,7 @@ import (
 // blockRetryConn records every write, write deadline and Close under mu. writeHook, when set,
 // replaces the default write (forward to Conn, or succeed when Conn is nil); deadlineHook, when
 // set, receives the 1-based number of the write deadline call and its error fails that call;
-// closeHook runs on every Close and closed is closed by the first one. The existing scriptedConn is unsynchronized
+// closeHook runs in Close and closed is closed by the first Close. The existing scriptedConn is unsynchronized
 // and counts no Close, and the waiter writes from its own goroutine.
 type blockRetryConn struct {
 	net.Conn
@@ -205,9 +205,9 @@ func observeNeighbors(p *peer) (got peerNeighbors) {
 // failedFrameFields are the peer fields a failed frame write changes itself.
 var failedFrameFields = []string{"state", "writeTerminal", "directWriteTerminal", "bodyRetired", "bodySession", "conn"}
 
-// peerDump prints every field of p except its service, its mutexes and the named ones, one per line, following a
+// peerDump prints the fields of p, read by reflection, except its service, its mutexes and the named ones, one per line, following a
 // pointer field once, then the liveness of its re-request slot, its compact request with the bound budget lease and
-// the calls its recording connection counted ("conn" in skip leaves out all but the other deadline calls).
+// the calls its recording connection counted ("conn" in skip leaves out the counts but keeps the other deadline calls).
 // It holds p's mutexes and both requesters' mutexes while it reads; directWriteTerminal is left out when another
 // goroutine holds the writer.
 func peerDump(p *peer, skip ...string) string {
@@ -254,6 +254,7 @@ type compactReconstruction struct {
 	used     uint64
 	freed    <-chan struct{}
 	response []byte
+	cap      uint32 // the response cap reconstruction derives for the one missing transaction
 }
 
 // armCompactRequest gives p, whose chain is empty, the outstanding reconstruction of the genesis block.
@@ -265,7 +266,9 @@ func armCompactRequest(t *testing.T, p *peer) compactReconstruction {
 	response, err := encodeBlockTxnPayload(blockTxnPayload{BlockHash: hash, Transactions: txs})
 	must(t, err, "blocktxn response")
 	budget := p.service.inboundBudget
-	c := compactReconstruction{hash: hash, lease: mustReserve(t, budget, compactReconstructionCharge), response: response}
+	responseCap, err := compactBlockTxnResponsePayloadCap([][]byte{nil}, 1)
+	must(t, err, "response cap of the reconstruction")
+	c := compactReconstruction{hash: hash, lease: mustReserve(t, budget, compactReconstructionCharge), response: response, cap: responseCap}
 	t.Cleanup(c.lease.Release)
 	c.used = usedBytes(budget)
 	_, refused := budget.TryReserveOrSubscribe(budget.limit - c.used + 1)
@@ -276,7 +279,7 @@ func armCompactRequest(t *testing.T, p *peer) compactReconstruction {
 	p.setRemoteCompactMode(compactModeSnapshot{Mode: 1, Version: compactRelayVersion})
 	p.activateCompactOutstandingRequest(compactOutstandingRequest{
 		BlockHash: hash, Header: header, MissingIndexes: []uint64{0}, MissingShortIDs: []compactShortID{compactShortIDForTx(t, txs[0], 201, 202)},
-		Transactions: [][]byte{nil}, Nonce1: 201, Nonce2: 202, BlockTxnPayloadCap: compactRelayPayloadCap(messageBlockTxn),
+		Transactions: [][]byte{nil}, Nonce1: 201, Nonce2: 202, BlockTxnPayloadCap: responseCap,
 	})
 	p.bindCompactOutstandingLease(c.lease)
 	requireEqual(t, c.lost(p), "", "reconstruction as armed")
@@ -292,11 +295,11 @@ func (c compactReconstruction) lost(p *peer) string {
 	lease := p.compact.outstandingLease
 	p.compactMu.Unlock()
 	budget := p.service.inboundBudget
-	switch full := compactRelayPayloadCap(messageBlockTxn); {
+	switch {
 	case !ok || snap.BlockHash != c.hash || len(snap.MissingIndexes) != 1:
 		return fmt.Sprintf("outstanding request %v for %x", ok, snap.BlockHash[:4])
-	case !p.acceptsCompactBlocks() || p.blockTxnPostHandshakePayloadCap() != full || len(c.response) > int(full):
-		return fmt.Sprintf("response cap %d, want %d", p.blockTxnPostHandshakePayloadCap(), full)
+	case !p.acceptsCompactBlocks() || snap.BlockTxnPayloadCap != c.cap || p.blockTxnPostHandshakePayloadCap() != c.cap || len(c.response) > int(c.cap):
+		return fmt.Sprintf("response cap %d of the request %d, want %d", p.blockTxnPostHandshakePayloadCap(), snap.BlockTxnPayloadCap, c.cap)
 	case lease != c.lease:
 		return "another bound lease"
 	}
@@ -697,18 +700,16 @@ func testBlockRetryLateFrame(t *testing.T, hash [32]byte, age time.Duration) {
 		p.retryMu.Lock()
 		current, phase := p.retry, slot.phase
 		p.retryMu.Unlock()
+		require(t, !directRetry(t, p, hash), "direct retry after the late complete frame completed a send")
 		written, closes := conn.snapshot()
 		state := p.snapshotState()
 		require(t, bytes.Equal(written, blockRetryFrame(hash)) && state.LastError == os.ErrDeadlineExceeded.Error() && state.BanScore == 0 && closes == 1 && current == nil && phase == blockRetryWaiting,
-			"written=%d lastError=%q ban=%d closes=%d slot=%v phase=%d, want the whole frame, the deadline error, no ban, one Close, no slot, WAITING", len(written), state.LastError, state.BanScore, closes, current != nil, phase)
+			"after the refused direct retry: written=%d lastError=%q ban=%d closes=%d slot=%v phase=%d, want the late frame alone, the deadline error, no ban, one Close, no slot, WAITING", len(written), state.LastError, state.BanScore, closes, current != nil, phase)
+		requireEqual(t, conn.socketCalls(), [3]int{2, 2, 1}, "write deadlines, writes and closes of the late frame and the refused direct retry")
 		conn.mu.Lock()
 		deadlines := slices.Clone(conn.deadlines)
 		conn.mu.Unlock()
 		require(t, len(deadlines) == 2 && deadlines[0].Equal(end) && deadlines[1].Equal(end), "write deadlines %v, want %v for the header and the payload", deadlines, end)
-		before := conn.socketCalls()
-		require(t, !directRetry(t, p, hash), "direct retry after the late complete frame completed a send")
-		requireEqual(t, conn.socketCalls(), before, "write deadlines, writes and closes of the refused direct retry")
-		requireEqual(t, p.snapshotState().LastError, os.ErrDeadlineExceeded.Error(), "last error after the refused direct retry")
 		requireReturned(t, lifecycleClose(p.service), "Close")
 	})
 }
@@ -756,10 +757,12 @@ func TestBlockRetrySend(t *testing.T) {
 	t.Run("contended_writer_past_deadline", func(t *testing.T) {
 		p, conn := blockRetryPeer(blockRetryService(t, nil), "block-retry-peer")
 		p.writeMu.Lock()
+		unlock := sync.OnceFunc(p.writeMu.Unlock)
+		defer unlock()
 		receiveStart := time.Now().Add(-28 * time.Second)
 		slot := armBlockRetrySlot(t, p, hash, blockRetryReleased(), receiveStart)
 		waitUntil(t, func() bool { return time.Now().After(receiveStart.Add(30 * time.Second)) }, "the slot deadline passing")
-		p.writeMu.Unlock()
+		unlock()
 		waitBlockRetryDone(t, slot, "contended writer past the deadline")
 		requireNoBlockRetryEffect(t, p, conn, "contended writer past the deadline")
 		requireReturned(t, lifecycleClose(p.service), "Close")
@@ -806,13 +809,15 @@ func TestBlockRetrySend(t *testing.T) {
 		notify := make(chan struct{})
 		slot := armBlockRetrySlot(t, p, hash, notify, time.Now())
 		s.startWG.Add(1) // parks Close after it published the drain and before it cancels the Service context
+		unpark := sync.OnceFunc(s.startWG.Done)
+		defer unpark()
 		closeDone := lifecycleClose(s)
 		waitDraining(t, s)
 		close(notify)
 		waitBlockRetrySent(t, p)
 		written, closes := conn.snapshot()
 		require(t, bytes.Equal(written, blockRetryFrame(hash)) && closes == 0 && blockRetrySlotOf(p) == slot, "armed slot released while draining: written=%x closes=%d slot kept=%v, want one getdata frame, no Close, the slot", written, closes, blockRetrySlotOf(p) == slot)
-		s.startWG.Done()
+		unpark()
 		requireReturned(t, closeDone, "Close")
 		waitBlockRetryDone(t, slot, "Close")
 	})
@@ -824,11 +829,13 @@ func TestBlockRetrySend(t *testing.T) {
 			base, notify := leases(), make(chan struct{})
 			slot := armBlockRetrySlot(t, p, hash, notify, time.Now())
 			p.writeMu.Lock()
+			unlock := sync.OnceFunc(p.writeMu.Unlock)
+			defer unlock()
 			requireEqual(t, p.writeOutboundFrame(messageGetAddr, nil, time.Time{}, true), io.ErrShortWrite, "optional frame with a partial header")
 			close(notify)
 			synctest.Wait()
 			parked := blockRetrySlotOf(p) == slot && !isClosed(slot.done) && slot.ctx.Err() == nil && leases() == base+1
-			p.writeMu.Unlock()
+			unlock()
 			waitBlockRetryDone(t, slot, "refusal after the writer handoff")
 			require(t, parked && blockRetrySlotOf(p) == nil && conn.socketCalls() == [3]int{1, 1, 0} && leases() == base && slot.phase == blockRetryWaiting,
 				"waiter kept its slot and lease while the writer was held=%v; then write deadlines, writes and closes %v, leases=%d, phase=%d; want true, the first frame's calls, %d, WAITING", parked, conn.socketCalls(), leases(), slot.phase, base)
@@ -859,10 +866,15 @@ func TestBlockRetrySend(t *testing.T) {
 		f.s.retireRequesterPeer(p) // what the session's exit runs
 		requireImageTake(t, round, t.Context(), 1, expectedImageQuery(1, 1), errImageDisconnected, "earlier assignment at the session's exit")
 	})
-	t.Run("cap_refusal_closes_each_time", func(t *testing.T) {
+	t.Run("cap_refusal_closes_on_both_re_requests", func(t *testing.T) {
 		p, conn := blockRetryPeer(blockRetryService(t, nil), "block-retry-peer")
 		p.service.cfg.PeerRuntimeConfig.MaxMessageSize = 32 // one byte below the getdata payload
-		first, second := directRetry(t, p, hash), directRetry(t, p, hash)
+		leases := (&imageTestFixture{s: p.service}).leases
+		base := leases()
+		first := directRetry(t, p, hash)
+		requireEqual(t, leases(), base, "Service leases after the first re-request's slot was removed")
+		second := directRetry(t, p, hash)
+		requireEqual(t, leases(), base, "Service leases after the second re-request's slot was removed")
 		require(t, !first && !second && conn.socketCalls() == [3]int{0, 0, 2} && p.snapshotState().LastError == "message exceeds cap" && !directWriteRefused(p),
 			"two re-requests refused by the message size cap: sent=%v,%v write deadlines, writes and closes %v, lastError=%q, direct refusal %v; want no send, one Close each, the cap text, no refusal",
 			first, second, conn.socketCalls(), p.snapshotState().LastError, directWriteRefused(p))
@@ -1041,7 +1053,7 @@ func TestBlockRetrySend(t *testing.T) {
 			conn.mu.Lock()
 			conn.writeHook = nil
 			conn.mu.Unlock()
-			require(t, !callWithin(t, "re-request after the unwound one", func() bool { return directRetry(t, p, hash) }), "re-request after the unwound one completed a send")
+			require(t, !directRetry(t, p, hash), "re-request after the unwound one completed a send")
 			state := p.snapshotState()
 			require(t, conn.socketCalls() == wantCalls && state.LastError == "earlier diagnostic" && slot.phase == blockRetryWaiting,
 				"write deadlines, writes and closes %v, lastError=%q, phase=%d; want %v, the earlier diagnostic, WAITING", conn.socketCalls(), state.LastError, slot.phase, wantCalls)
@@ -1316,21 +1328,25 @@ func testBlockRetryRetirementUnwind(t *testing.T, hash [32]byte, tc blockRetryRe
 	p.retryMu.Lock()
 	current, phase := p.retry, slot.phase
 	p.retryMu.Unlock()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	next := requestWithin(lifecycleWatchdog/2, round, ctx, f.ids[0], 1, imageTestByteLimit)
-	requireImageResult(t, next, 1, 1, net.ErrClosed, "IMAGE request after the re-request unwound in the body retirement")
+	if tc.writeUnwinds {
+		require(t, !directRetry(t, p, hash), "re-request after the double unwind with no frame error completed a send")
+	} else {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		next := requestWithin(lifecycleWatchdog/2, round, ctx, f.ids[0], 1, imageTestByteLimit)
+		requireImageResult(t, next, 1, 1, net.ErrClosed, "IMAGE request after the re-request unwound in the body retirement")
+	}
 	require(t, retired, "the re-request did not reach the body retirement that unwinds")
 	if calls[2] == 0 {
 		want = "not probed"
 	}
 	requireEqual(t, lastAtClose, want, "last error read from the connection Close")
 	require(t, current == nil && phase == blockRetryWaiting && f.leases() == leases, "slot=%v phase=%d leases=%d, want no slot, WAITING, %d leases", current != nil, phase, f.leases(), leases)
-	requireEqual(t, f.conns[0].socketCalls(), calls, "write deadlines, writes and closes after the IMAGE request")
+	requireEqual(t, f.conns[0].socketCalls(), calls, "write deadlines, writes and closes after the next direct sender")
 	if calls[2] == 0 {
 		want = ""
 	}
-	f.requireFault(t, 0, calls[2], want, "after the IMAGE request")
+	f.requireFault(t, 0, calls[2], want, "after the next direct sender")
 	require(t, !tc.textExits || textReads == 1, "error text read %d times, want once", textReads)
 	require(t, p.writeMu.TryLock(), "writer mutex held after the re-request unwound in the body retirement")
 	p.writeMu.Unlock()
