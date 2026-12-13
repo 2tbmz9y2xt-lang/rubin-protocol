@@ -190,6 +190,7 @@ func testImageUnwindWrite(t *testing.T, skip int, goexit bool) {
 	block, discovery, session := body.currentAttempt(bodyHash(1)), body.activeDiscovery(0), f.peers[0].bodySession
 	owned := body.owners(bodyRound, 0)
 	require(t, block != nil && discovery != nil && owned.current == 1 && owned.discoveries == 1 && session.transport == f.peers[0] && owned.perPeer == bodyUsage(1, 1, 1, 1, 0), "body owners on the session before the write: %+v", owned)
+	before := f.conns[0].socketCalls()
 	wire.mu.Lock()
 	wire.sent, wire.panicNext, wire.panicSkip = nil, imageUnwindSentinel, skip
 	if goexit {
@@ -200,7 +201,7 @@ func testImageUnwindWrite(t *testing.T, skip int, goexit bool) {
 	leases := f.leases()
 	requireImageUnwindReport(t, f.goRecovered(round, context.Background(), 0, 1), goexit)
 	requireImageResult(t, f.request(round, context.Background(), 0, 2), 2, 2, net.ErrClosed, "request after the interrupted write")
-	requireEqual(t, f.conns[0].socketCalls(), [3]int{1 + skip, 1 + skip, 0}, "write deadlines, writes and closes after the request behind the interrupted write")
+	requireEqual(t, f.conns[0].socketCalls(), [3]int{before[0] + 1 + skip, before[1] + 1 + skip, before[2]}, "write deadlines, writes and closes after the request behind the interrupted write, over the body frames")
 	requireEqual(t, f.leases(), leases, "Service leases after the request behind the interrupted write")
 	f.requireRequesterFree(t)
 	owned = body.owners(bodyRound, 0)
@@ -735,10 +736,10 @@ func testImageRetirementUnwindAfterFrameError(t *testing.T, tc imageRetirementUn
 	}
 	var inst *imageInstance
 	f.clock.onReadFrom(".(*Service).sampleBodyCutoff", func(time.Time) time.Time { // runs on the request's goroutine: it takes no t
-		req := f.s.imageRequester
-		req.mu.Lock()
-		inst = currentLocked(req, imageTestAnchor, 1)
-		req.mu.Unlock()
+		if req := f.s.imageRequester; req.mu.TryLock() { // a held requester mutex leaves inst nil
+			inst = currentLocked(req, imageTestAnchor, 1)
+			req.mu.Unlock()
+		}
 		imageUnwinder(tc.goexit)()
 		return time.Time{}
 	})
@@ -1111,9 +1112,9 @@ func testImageDoubleUnwind(t *testing.T, textGoexit bool) {
 		want = imageGoexit
 	}
 	requireEqual(t, report, want, "unwind seen by the request's caller")
-	require(t, retired && reads == 1, "body retirement reached=%v, error text reads=%d; want reached and one read", retired, reads)
-	requireEqual(t, f.leases(), leases, "Service leases after the report")
 	requireImageResult(t, f.request(round, context.Background(), 0, 2), 2, 2, net.ErrClosed, "request after the double unwind")
+	require(t, retired && reads == 1, "body retirement reached=%v, error text reads=%d; want reached and one read", retired, reads)
+	requireEqual(t, f.leases(), leases, "Service leases after the next request")
 	requireEqual(t, f.conns[0].socketCalls(), [3]int{1, 1, 1}, "write deadlines, writes and closes after the next request")
 	requireEqual(t, awaitImageResult(t, atClose, "close by the failed write"), imageUnwindClose{leases: leases + 1}, "pending bytes, Service leases and last error in the close by the failed write")
 	f.requireFault(t, 0, 1, "", "after the next request")
@@ -1149,21 +1150,20 @@ func testImageDoubleUnwindAtWrite(t *testing.T, deadline, write int, goexit bool
 	}
 	retired := false
 	f.clock.onReadFrom(".(*Service).sampleBodyCutoff", func(time.Time) time.Time { retired = true; imageUnwinder(goexit)(); return time.Time{} })
-	leases := f.leases()
+	leases, prior, own := f.leases(), conn.socketCalls(), frameCallsUpTo(deadline, write)
+	want := [3]int{prior[0] + own[0], prior[1] + own[1], prior[2]}
 	requireImageUnwindReport(t, f.goRecovered(round, context.Background(), 0, 1), goexit)
-	conn.mu.Lock()
-	conn.deadlineHook = nil
-	conn.mu.Unlock()
-	calls, refused := conn.socketCalls(), deadline != 1
+	refused := deadline != 1
 	next := f.request(round, context.Background(), 0, 2)
 	current := [2]uint64{2, 2}
 	if refused {
 		requireImageResult(t, next, 2, 2, net.ErrClosed, "request after the double unwind")
-		requireEqual(t, conn.socketCalls(), calls, "write deadlines, writes and closes of the request after the double unwind")
+		requireEqual(t, conn.socketCalls(), want, "write deadlines, writes and closes of the unwound write and the request after it")
 		f.requireFirstHeaderOnly(t, 0, deadline == 2 || write == 2)
 		current = [2]uint64{1, 1}
 	} else {
 		requireImageResult(t, next, 2, 2, nil, "request after the double unwind in the first write deadline call")
+		requireEqual(t, conn.socketCalls(), [3]int{want[0] + 2, want[1] + 2, want[2]}, "write deadlines, writes and closes of the unwound write and the written request after it")
 		f.requireFrames(t, 0, "after the double unwind in the first write deadline call", expectedImageQuery(2, 2))
 	}
 	require(t, retired, "the body retirement that unwinds was not reached")

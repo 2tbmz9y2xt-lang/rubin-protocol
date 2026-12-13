@@ -2046,7 +2046,7 @@ func checkReplyStagedUnwind(t *testing.T, name string) {
 		q.RequestID, q.StartKey[0] = 3, 3
 		want.end = errImageHolderLimit
 	}
-	goexit := name == "StagedGoexit"
+	goexit, calls := name == "StagedGoexit", f.workers[0].conn.socketCalls()
 	send := f.parkReplySend(r, t.Context(), 0, q, h, unwindReplyWrite(goexit))
 	defer send.release()
 	cmd, frame := replyChunk, replyChunkBytes(q, nil, nil, nil, nil)
@@ -2071,9 +2071,9 @@ func checkReplyStagedUnwind(t *testing.T, name string) {
 		held := imageReplyQuery(replyEmptyAnchor, 2, 2, replyLimit)
 		requireReplyRange(t, f.requireReceive(r, held, "", nil), consensus.UTXOImageRange{Terminal: true}, true)
 	}
-	next, calls := imageReplyQuery(replyEmptyAnchor, q.RequestID+1, 4, replyLimit), f.workers[0].conn.socketCalls()
+	next := imageReplyQuery(replyEmptyAnchor, q.RequestID+1, 4, replyLimit)
 	requireReplySent(t, goReplySend(r, t.Context(), f.ids[0], next, h), next, net.ErrClosed)
-	requireEqual(t, f.workers[0].conn.socketCalls(), calls, "write deadlines, writes and closes of the probe after the interrupted write")
+	requireEqual(t, f.workers[0].conn.socketCalls(), [3]int{calls[0] + 2, calls[1] + 2, calls[2]}, "write deadlines, writes and closes of the interrupted header and payload writes and the probe after them")
 	f.requireToken(f.positiveEmpty(r, 1, 1, 5, h), r, 1, h, true)
 }
 

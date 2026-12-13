@@ -180,10 +180,10 @@ func TestPeerWriteBestEffortCallers(t *testing.T) {
 				plan := node.DARelayPrefetchPlan{DAID: daRelayTestID(1), PeerKey: p.addr(), Indexes: []uint16{0}}
 				p.service.sendDAPrefetchPlan(map[string]*peer{p.addr(): p}, plan)
 			}
-			before, hash := conn.socketCalls(), [32]byte{0xd4}
+			hash := [32]byte{0xd4}
 			require(t, failed && directRetry(t, p, hash), "optional frame reached the socket: %v; the re-request released right after it did not publish SENT", failed)
 			conn.mu.Lock()
-			retry := bytes.Join(conn.writes[before[1]:], nil)
+			retry := bytes.Join(conn.writes[max(len(conn.writes)-2, 0):], nil) // the re-request's header and payload writes
 			conn.mu.Unlock()
 			last := p.snapshotState().LastError
 			require(t, bytes.Equal(retry, blockRetryFrame(hash)) && conn.socketCalls()[2] == 0 && (command != messageGetAddr || last == cause.Error()),
@@ -239,7 +239,13 @@ func TestPeerWriteInvalidCountAndUnwind(t *testing.T) {
 		p := newPeerRuntimeTestPeer(t)
 		conn := newBlockRetryConn(nil)
 		p.conn = conn
-		conn.writeHook = func([]byte) (int, error) { panic("write interrupted") }
+		writes := 0
+		conn.writeHook = func(b []byte) (int, error) {
+			if writes++; writes == 1 {
+				panic("write interrupted")
+			}
+			return len(b), nil
+		}
 		func() {
 			defer func() { requireEqual(t, recover(), any("write interrupted"), "original panic") }()
 			if optional {
@@ -248,10 +254,8 @@ func TestPeerWriteInvalidCountAndUnwind(t *testing.T) {
 			}
 			_ = p.send(messagePing, nil)
 		}()
-		conn.writeHook = func(b []byte) (int, error) { return len(b), nil }
-		before := conn.socketCalls()
 		require(t, !directRetry(t, p, [32]byte{0xd4}), "direct retry after an interrupted write completed a send")
-		requireEqual(t, conn.socketCalls(), before, "write deadlines, writes and closes of the direct retry after an interrupted write")
+		requireEqual(t, conn.socketCalls(), frameCallsUpTo(0, 1), "write deadlines, writes and closes of the interrupted write and the direct retry after it")
 		err := callWithin(t, "send after unwind", func() error { return p.send(messagePing, nil) })
 		requireEqual(t, err, net.ErrClosed, "next send after unwind")
 	}
@@ -303,24 +307,31 @@ func TestPeerWriteInvalidCountAndUnwind(t *testing.T) {
 			}
 			unwindFrame()
 			requireEqual(t, published, [2]bool{true, tc.refused}, "ordinary and direct refusal under the writer mutex after an unwind in the "+tc.name)
-			conn.mu.Lock()
-			conn.deadlineHook, conn.writeHook = nil, nil
-			conn.mu.Unlock()
-			before, hash := conn.socketCalls(), [32]byte{0xd4}
+			hash := [32]byte{0xd4}
 			sent := directRetry(t, p, hash)
+			before := frameCallsUpTo(tc.deadline, tc.write)
 			if !tc.refused {
 				written, _ := conn.snapshot()
 				require(t, sent && bytes.Equal(written, blockRetryFrame(hash)), "direct retry after an unwind in the %s: sent=%v bytes=%x, want %x", tc.name, sent, written, blockRetryFrame(hash))
 				continue
 			}
 			require(t, !sent, "direct retry after an unwind in the %s completed a send", tc.name)
-			requireEqual(t, conn.socketCalls(), before, "write deadlines, writes and closes of the refused direct retry")
+			requireEqual(t, conn.socketCalls(), before, "write deadlines, writes and closes of the unwound frame and the refused direct retry")
 			conn.deadlineHook = func(int) error { imageUnwinder(goexit)(); return nil }
 			unwindFrame()
 			require(t, published[1] && !directRetry(t, p, hash), "an unwind before the next frame's first byte cleared the direct refusal")
 			requireEqual(t, conn.socketCalls(), [3]int{before[0] + 1, before[1], 0}, "write deadlines, writes and closes after the unwind before the next frame's first byte")
 		}
 	}
+}
+
+// frameCallsUpTo returns the write deadline, Write and Close calls of a frame write on a fresh connection that ends at
+// the 1-based write deadline call deadline or, when deadline is 0, at the 1-based Write call write, with no Close.
+func frameCallsUpTo(deadline, write int) [3]int {
+	if deadline != 0 {
+		return [3]int{deadline, deadline - 1, 0}
+	}
+	return [3]int{write, write, 0}
 }
 
 // TestPeerWriteErrorAtListedConnectionCalls returns a recoverable or a terminal error from the six listed connection
@@ -364,7 +375,7 @@ func TestPeerWriteErrorAtListedConnectionCalls(t *testing.T) {
 				send = p.sendOptional
 			}
 			requireEqual(t, send(messageGetData, payload), cause, "frame error: "+label)
-			before, other := conn.socketCalls(), [32]byte{0xe5}
+			before, other := frameCallsUpTo(at.deadline, at.write), [32]byte{0xe5}
 			sent := directRetry(t, p, other)
 			conn.mu.Lock()
 			retry := bytes.Join(conn.writes[before[1]:], nil)
@@ -729,7 +740,8 @@ func TestPeerWritePublicationUnderLock(t *testing.T) {
 		atClose, held, skip := peerObservation{}, "not probed", append(slices.Clone(failedFrameFields), "imageSession")
 		before, dumpAtClose := peerDump(p, skip...), "not probed"
 		f.onClose(0, func() {
-			atClose, held, dumpAtClose, lostAtClose = observePeer(p), heldLocks(p), peerDump(p, skip...), compact.lost(p)
+			atClose, held = observePeer(p), heldLocks(p)
+			dumpAtClose, lostAtClose = dumpIfFree(p, compact, held, skip...)
 		})
 		err := p.send("", nil)
 		require(t, err != nil && err.Error() == "invalid command length", "ordinary frame error=%v, want the command length refusal", err)
@@ -741,7 +753,7 @@ func TestPeerWritePublicationUnderLock(t *testing.T) {
 		requireImageResult(t, f.request(round, context.Background(), 0, 2), 2, 2, net.ErrClosed, "IMAGE request after the failed one")
 		requireEqual(t, conn.socketCalls(), [3]int{1, 1, 1}, "write deadlines, writes and closes after both IMAGE requests")
 		requireEqual(t, len(f.wires[0].bytes()), 0, "accepted bytes after both IMAGE requests")
-		requireEqual(t, held, "", "mutexes held in the close by the failed request")
+		requireEqual(t, held, "", "the twelve listed mutexes held in the close by the failed request")
 		requireSameDump(t, dumpAtClose, before, "peer fields the failed write does not own, in the close by the failed request")
 		const text = "write tcp 192.0.2.1:4001->192.0.2.40:9: write: broken pipe"
 		want.own.LastError, want.registered.LastError = text, text
