@@ -2767,9 +2767,11 @@ func testImagePreWriteEndBeforeRefusal(t *testing.T) {
 				ctx.end(errImageRequestEnd)
 			}
 			f.clock.set(t0.Add(tc.after))
-			reads, seen := f.clock.readCount(), imageContextReads(ctx, owner)
+			reads, seen, held := f.clock.readCount(), imageContextReads(ctx, owner), "not sampled"
+			f.clock.onReadFrom(".(*ImageRound).endBeforeWrite", func(now time.Time) time.Time { held = heldLocks(p); return now })
 			unlock()
 			requireImageResult(t, awaitImageResult(t, pending, "request after writeMu was released"), 1, 1, tc.want, "pre-write decision with writeMu held")
+			requireEqual(t, held, map[bool]string{false: "writer image requester ", true: "not sampled"}[tc.applied], "mutexes held at the clock read of the pre-write decision")
 			if !tc.applied {
 				seen[0][1]++
 				if !tc.request {

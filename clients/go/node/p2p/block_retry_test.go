@@ -6,10 +6,14 @@ import (
 	"crypto/sha3"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
+	"reflect"
 	"runtime"
+	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -176,6 +180,46 @@ func observeNeighbours(p *peer) (got peerNeighbours) {
 		got.sessionTransport = p.imageSession.transport
 	}
 	return got
+}
+
+// failedFrameFields are the peer fields a failed frame write changes itself.
+var failedFrameFields = []string{"state", "writeTerminal", "directWriteTerminal", "bodyRetired", "bodySession"}
+
+// peerDump prints every field of p except its service, its mutexes and the named ones, one per line, following a
+// pointer field once, then the liveness of its re-request slot and its compact request with the bound budget lease.
+// It holds p's mutexes and both requesters' mutexes while it reads; directWriteTerminal is left out when another
+// goroutine holds the writer.
+func peerDump(p *peer, skip ...string) string {
+	for _, mu := range []sync.Locker{&p.stateMu, &p.compactMu, &p.retryMu, &p.service.imageRequester.mu, &p.service.bodyRequester.mu} {
+		mu.Lock()
+		defer mu.Unlock()
+	}
+	if p.writeMu.TryLock() {
+		defer p.writeMu.Unlock()
+	} else {
+		skip = append(slices.Clone(skip), "directWriteTerminal")
+	}
+	var b strings.Builder
+	for v, i := reflect.ValueOf(p).Elem(), 0; i < v.NumField(); i++ {
+		if name := v.Type().Field(i).Name; name != "service" && !strings.HasSuffix(name, "Mu") && !slices.Contains(skip, name) {
+			fmt.Fprintf(&b, "%s=%+v\n", name, v.Field(i))
+		}
+	}
+	if slot := p.retry; slot != nil && !slices.Contains(skip, "retry") {
+		fmt.Fprintf(&b, "retry live=%v\n", slot.ctx.Err() == nil && !isClosed(slot.done))
+	}
+	fmt.Fprintf(&b, "compact request=%+v lease=%+v\n", p.compact.outstanding, p.compact.outstandingLease)
+	return b.String()
+}
+
+// requireSameDump fails with the first line in which two peer dumps differ.
+func requireSameDump(t *testing.T, got, want, label string) {
+	t.Helper()
+	g, w := strings.Split(got, "\n"), strings.Split(want, "\n")
+	for i := range min(len(g), len(w)) {
+		require(t, g[i] == w[i], "%s: %q, want %q", label, g[i], w[i])
+	}
+	requireEqual(t, len(g), len(w), label+": dump lines")
 }
 
 // seedPeerScores gives p a ban score, an earlier last error and a quality score and height, and returns its observation.
@@ -545,8 +589,11 @@ func TestBlockRetrySend(t *testing.T) {
 		}
 		notify := make(chan struct{})
 		slot := armBlockRetrySlot(t, p, hash, notify, time.Now())
+		before, dumpAtClose, closeHook := peerDump(p, failedFrameFields...), "not probed", conn.closeHook
+		conn.closeHook = func() { closeHook(); dumpAtClose = peerDump(p, failedFrameFields...) }
 		close(notify)
 		waitBlockRetryDone(t, slot, "the waiter ending after the send failure")
+		requireSameDump(t, dumpAtClose, before, "peer fields the failed write does not own, in the connection Close")
 		require(t, !directRetry(t, p, hash), "re-request after the failed one completed a send")
 		requireEqual(t, [4]uint64{during[0], during[1], during[2], leases()}, [4]uint64{base + 1, base + 1, base + 1, base}, "Service leases in the failing write, in the error text read, in the Close and after the waiters' exit")
 		want.own.LastError, want.registered.LastError = "image test write failure", "image test write failure"
@@ -612,6 +659,9 @@ func TestBlockRetrySend(t *testing.T) {
 		retired, end := f.ended(inst)
 		require(t, !retired && end == nil && f.instance(1) == inst, "IMAGE assignment sent before both refusals: retired=%v end=%v current=%v, want it still current", retired, end, f.instance(1) == inst)
 		requireEqual(t, observePeer(p), want, "peer state, quality and peer manager entry after both refusals")
+		requireImageResult(t, f.request(f.round(t, imageTestLimits(), 0), context.Background(), 0, 7), 3, 7, net.ErrClosed, "request of a new round over the same source")
+		f.s.retireRequesterPeer(p) // what the session's exit runs
+		requireImageTake(t, round, t.Context(), 1, expectedImageQuery(1, 1), errImageDisconnected, "earlier assignment at the session's exit")
 	})
 	t.Run("cap_refusal_closes_each_time", func(t *testing.T) {
 		p, conn := blockRetryPeer(blockRetryService(t, nil), "block-retry-peer")
@@ -623,8 +673,8 @@ func TestBlockRetrySend(t *testing.T) {
 		requireReturned(t, lifecycleClose(p.service), "Close")
 	})
 	for text, cause := range map[string]error{ // the bare error, and the shape a TCP write on a closed connection returns
-		"use of closed network connection":            net.ErrClosed,
-		"write tcp: use of closed network connection": &net.OpError{Op: "write", Net: "tcp", Err: net.ErrClosed},
+		"use of closed network connection":                                         net.ErrClosed,
+		"write tcp 192.0.2.1:4001->192.0.2.40:9: use of closed network connection": &net.OpError{Op: "write", Net: "tcp", Source: stubAddr("192.0.2.1:4001"), Addr: stubAddr("192.0.2.40:9"), Err: net.ErrClosed},
 	} {
 		t.Run("own_closed_write_closes_peer, "+text, func(t *testing.T) {
 			p, conn := blockRetryPeer(blockRetryService(t, nil), "block-retry-peer")

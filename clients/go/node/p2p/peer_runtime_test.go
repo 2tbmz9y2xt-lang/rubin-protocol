@@ -697,20 +697,23 @@ func TestPeerWritePublicationUnderLock(t *testing.T) {
 		p, conn := f.peers[0], f.conns[0]
 		want := seedPeerScores(p)
 		require(t, want.own.BanScore == 2 && want.own.HandshakeComplete && want.registered == want.own && want.entries == 1 && want.qualityScore == 40 && want.qualityHeight == 7, "seeded peer state, quality and peer manager entry %+v", want)
-		atClose, held := peerObservation{}, "not probed"
-		f.onClose(0, func() { atClose, held = observePeer(p), heldLocks(p) })
+		atClose, held, skip := peerObservation{}, "not probed", append(slices.Clone(failedFrameFields), "imageSession")
+		before, dumpAtClose := peerDump(p, skip...), "not probed"
+		f.onClose(0, func() { atClose, held, dumpAtClose = observePeer(p), heldLocks(p), peerDump(p, skip...) })
 		err := p.send("", nil)
 		require(t, err != nil && err.Error() == "invalid command length", "ordinary frame error=%v, want the command length refusal", err)
 		requireEqual(t, p.send(messagePing, nil), net.ErrClosed, "ordinary sender after the refused frame")
 		requireEqual(t, conn.socketCalls(), [3]int{}, "write deadlines, writes and closes of the ordinary frames")
-		cause := &net.OpError{Op: "write", Net: "tcp", Err: os.NewSyscallError("write", syscall.EPIPE)} // the shape a TCP write returns
+		cause := &net.OpError{Op: "write", Net: "tcp", Source: stubAddr("192.0.2.1:4001"), Addr: stubAddr("192.0.2.40:9"), Err: os.NewSyscallError("write", syscall.EPIPE)} // the shape a TCP write returns
 		f.wires[0].armStallAfter(0).release <- cause
 		requireImageResult(t, f.request(round, context.Background(), 0, 1), 1, 1, cause, "IMAGE request failed by the connection")
 		requireImageResult(t, f.request(round, context.Background(), 0, 2), 2, 2, net.ErrClosed, "IMAGE request after the failed one")
 		requireEqual(t, conn.socketCalls(), [3]int{1, 1, 1}, "write deadlines, writes and closes after both IMAGE requests")
 		requireEqual(t, len(f.wires[0].bytes()), 0, "accepted bytes after both IMAGE requests")
 		requireEqual(t, held, "", "mutexes held in the close by the failed request")
-		want.own.LastError, want.registered.LastError = "write tcp: write: broken pipe", "write tcp: write: broken pipe"
+		requireSameDump(t, dumpAtClose, before, "peer fields the failed write does not own, in the close by the failed request")
+		const text = "write tcp 192.0.2.1:4001->192.0.2.40:9: write: broken pipe"
+		want.own.LastError, want.registered.LastError = text, text
 		requireEqual(t, [2]peerObservation{atClose, observePeer(p)}, [2]peerObservation{want, want}, "peer state, quality and peer manager entry in the close and after the refused request")
 	})
 	for _, owner := range []string{"IMAGE request", "block re-request"} {
@@ -718,7 +721,7 @@ func TestPeerWritePublicationUnderLock(t *testing.T) {
 			f, round := newImageRound(t, 1, 0)
 			blockRetryService(t, f.s)
 			p, conn, id := f.peers[0], f.conns[0], uint64(1)
-			cause := &net.OpError{Op: "set", Net: "tcp", Err: net.ErrClosed} // the shape a deadline call on a closed TCP connection returns
+			cause := &net.OpError{Op: "set", Net: "tcp", Source: stubAddr("192.0.2.1:4001"), Err: net.ErrClosed} // the shape a deadline call on a closed TCP connection returns
 			conn.deadlineHook = func(call int) error {
 				if call == 1 {
 					return cause
@@ -734,7 +737,8 @@ func TestPeerWritePublicationUnderLock(t *testing.T) {
 				require(t, !directRetry(t, p, [32]byte{0xd4}), "re-request whose first write deadline call failed completed a send")
 			}
 			requireImageResult(t, f.request(round, context.Background(), 0, 9), id, 9, net.ErrClosed, "IMAGE request after the failed direct sender")
-			want.own.LastError, want.registered.LastError = "set tcp: use of closed network connection", "set tcp: use of closed network connection"
+			const text = "set tcp 192.0.2.1:4001: use of closed network connection"
+			want.own.LastError, want.registered.LastError = text, text
 			requireEqual(t, [2]peerObservation{atClose, observePeer(p)}, [2]peerObservation{want, want}, "peer state, quality and peer manager entry in the close and after the refused request")
 			requireEqual(t, conn.socketCalls(), [3]int{1, 0, 1}, "write deadlines, writes and closes after the refused request")
 		})
