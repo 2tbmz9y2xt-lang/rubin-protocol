@@ -909,8 +909,24 @@ func TestTreeImageRetryChunkFixtureSectionStagesV1(t *testing.T) {
 				}
 				mustEnvironment(t, FixtureSeedRawRow(s, 2, k16, make([]byte, 104)))
 				var out tiOutcome
-				ev, err := FixtureCanonicalTipStep(s, 4, k16, nil, false, func() { out = tircRunPub(s, o, 0, tag, auth, 4, recs) })
-				mustEnvironment(t, err)
+				var pulls SelectedDamageEvidence
+				var probeErr error
+				run := func() { out = tircRunPub(s, o, 0, tag, auth, 4, recs) }
+				ev, err := FixtureCanonicalTipStep(s, 4, k16, nil, false, func() {
+					if tag == 1 {
+						pulls, probeErr = FixtureSelectedDamage(s, o, SelectedDamageProbeOnly, 0, nil, run)
+						return
+					}
+					run()
+				})
+				if tag == 1 {
+					entryTerminalV1(t, s, o, out, CommitTruthOld, UpdateStagePrewrite)
+					treeNativeError(t, out.r.err, operationUpdate, EngineStateMismatch, codeProblem, "OLD/write snapshot mismatch", nil)
+				}
+				mustEnvironment(t, errors.Join(err, probeErr))
+				if tag == 1 && (pulls.OldPulls != [8]uint64{1: 2, 2: 1} || pulls.NodePulls != 0) {
+					t.Fatalf("OLD prefix reads after rank 2 mismatch: %v nodes=%d", pulls.OldPulls, pulls.NodePulls)
+				}
 				if ev.Drift != 1 || ev.Commits != 0 {
 					t.Fatalf("ev = (drift=%d, commits=%d), want (1,0)", ev.Drift, ev.Commits)
 				}
@@ -1380,9 +1396,38 @@ func (f entryPairV1) run() tiOutcome {
 	return tircRunPub(f.s, f.o, 0, 1, f.next, 1, []treeImageRecordLaw{tircCounterRec(13, 14, false, make([]byte, 16))})
 }
 
+func TestTreeImageEntryRetryWriterRangeV1(t *testing.T) {
+	for _, mode := range []uint32{14, 13} {
+		t.Run(fmt.Sprint(mode), func(t *testing.T) {
+			var calls [2]uint32
+			for i, gen := range []uint64{13, 14} {
+				f := newEntryPairV1(t)
+				var out tiOutcome
+				ev, err := fixtureLargeFault(f.s, mode, 1, tircUTXOKey(gen, 1), func() {
+					out = f.run()
+					entryTerminalV1(t, f.s, f.o, out, CommitTruthOld, entryPhaseStageV1(mode))
+					calls[i] = fixtureLargeNativeCalls()
+				})
+				mustEnvironment(t, err)
+				diag := "OLD/write snapshot mismatch"
+				if mode == 13 {
+					diag = "final update image mismatch"
+				}
+				treeNativeError(t, out.r.err, operationUpdate, EngineStateMismatch, codeProblem, diag, nil)
+				if ev.drift != 1 || ev.commits != 0 || ev.aborts != 1 {
+					t.Fatal(ev)
+				}
+			}
+			if calls[0] == 0 || calls[1] != calls[0]+1 {
+				t.Fatalf("rank 1 generation 13/14 native calls = %v, want one extra prefix read for 14", calls)
+			}
+		})
+	}
+}
+
 func TestTreeImageEntryRetryRetainedV1(t *testing.T) {
 	for _, phase := range []uint32{14, 13, 7, 3} {
-		for _, site := range []string{"identity", "counter-cur", "counter-lag", "binding-cur", "binding-lag", "absent-lag", "evidence-delete", "evidence-replace", "target-cur", "target-lag"} {
+		for _, site := range []string{"identity", "counter-cur", "counter-lag", "counter-size-cur", "counter-size-lag", "binding-cur", "binding-lag", "absent-lag", "evidence-delete", "evidence-replace", "target-cur", "target-lag"} {
 			t.Run(fmt.Sprintf("phase%d/%s", phase, site), func(t *testing.T) {
 				f := newEntryPairV1(t)
 				i := 0
@@ -1406,6 +1451,9 @@ func TestTreeImageEntryRetryRetainedV1(t *testing.T) {
 					before = tsCounterLiteral(tr.counters.LogicalStateBytes, tr.counters.UTXOCount)
 					other := f.active[1-i].counters
 					after = tsCounterLiteral(other.LogicalStateBytes, other.UTXOCount)
+					if strings.HasPrefix(site, "counter-size-") {
+						after = tsCounterLiteral(tr.counters.LogicalStateBytes+1, tr.counters.UTXOCount)
+					}
 				case strings.HasPrefix(site, "binding"):
 					key = tiMetaKey9(0x11, tr.g)
 					before = thcEncodeBinding(t, tr.binding)
@@ -1904,7 +1952,7 @@ func TestTreeImageEntryEvidenceFundingV1(t *testing.T) {
 		name  string
 		mask  int
 		short bool
-	}{{"FF", 0, true}, {"FC", 2, false}, {"CF", 1, false}, {"shared", 3, false}, {"short", 3, true}, {"medium-fit", 3, false}, {"medium-short", 3, true}, {"medium-frame-fit", 3, false}, {"medium-frame-short", 3, true}} {
+	}{{"FF", 0, true}, {"FC", 2, false}, {"CF", 1, false}, {"shared", 3, false}, {"shared-crossed", 3, false}, {"short", 3, true}, {"medium-fit", 3, false}, {"medium-short", 3, true}, {"medium-frame-fit", 3, false}, {"medium-frame-short", 3, true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newEntryPairV1(t)
 			scale := "large"
@@ -1923,6 +1971,10 @@ func TestTreeImageEntryEvidenceFundingV1(t *testing.T) {
 			}
 			if tc.mask == 0 {
 				remaining = fixed + max(uint64(len(f.next)), 2*uint64(len(f.old)), imageRangeWindowBytesV1, uint64(656))
+			}
+			if tc.name == "shared-crossed" {
+				entryCrossedFundingV1(t, f, key, value, LaneMaxBytes-remaining)
+				return
 			}
 			var out tiOutcome
 			ev, err := FixtureSelectedDamage(f.s, f.o, SelectedDamageProbeOnly, 0, key, func() {
@@ -1972,6 +2024,34 @@ func TestTreeImageEntryEvidenceFundingV1(t *testing.T) {
 			entryRawV1(t, f.s, 0, key, value)
 		})
 	}
+}
+
+func entryCrossedFundingV1(t *testing.T, f entryPairV1, key, value []byte, hold uint64) {
+	t.Helper()
+	pub := tircPublicationV1(1, f.next, 1, []treeImageRecordLaw{tircCounterRec(13, 14, false, make([]byte, 16))}, nil)
+	replay := pub.Replay
+	var live []uint64
+	pub.Replay = func(r *Reader, yield func(TreeImageRecordV1) error) error {
+		live = append(live, FixtureReservationLive(f.o))
+		return replay(r, yield)
+	}
+	var out tiOutcome
+	ev, err := FixtureSelectedDamage(f.s, f.o, SelectedDamageCommitNew, 0, key, func() {
+		out = tircCallPublicationV1(f.s, f.o, hold, pub)
+	})
+	entryTerminalV1(t, f.s, f.o, out, CommitTruthNew, UpdateStageCommitMayHaveCrossed)
+	mustEnvironment(t, err)
+	tircAssertCrossingCommitV1(t, f.s, out.r, CommitTruthNew, nil)
+	if len(live) != 5 || !slices.Equal(live[1:], []uint64{LaneMaxBytes, LaneMaxBytes, LaneMaxBytes, LaneMaxBytes}) {
+		t.Fatalf("reservation during replay = %v, want %d from writer through readback", live, LaneMaxBytes)
+	}
+	if ev.BeginWrite != 1 || ev.Commits != 1 || ev.BeginRead != 1 || ev.OldAborts != 1 || ev.OldGets[0] != 41 || ev.ReadGets != 14 {
+		t.Fatal(ev)
+	}
+	if out.allocated >= uint64(len(value)-53) {
+		t.Fatalf("payload-sized allocation: %d bytes", out.allocated)
+	}
+	entryDurableRetryV1(t, f.path, f.id, key, value, f.old, f.next, true, 13)
 }
 
 func entryRoleHeightV1(t *testing.T, i int, h int64, counts [2]int) entryPairV1 {
@@ -2534,6 +2614,7 @@ func TestTreeImageEntryLateSourceV1(t *testing.T) {
 				var o *OperationReservationOwner
 				var key, value, evidence []byte
 				var pub TreeImagePublicationV1
+				var wantOldGets uint64
 				switch site {
 				case "catalog-io", "headers", "meta-count", "extra-name":
 					f := tiPrunedInstallV1(t)
@@ -2558,11 +2639,24 @@ func TestTreeImageEntryLateSourceV1(t *testing.T) {
 					arm, tip = s, s
 					evidence, _ = entryAssuranceV1(t, f, 3, "")
 					pub = tircPublicationV1(1, f.next, 1, []treeImageRecordLaw{tircCounterRec(13, 14, false, make([]byte, 16))}, nil)
+					comparisons := uint64(8)
 					switch site {
 					case "identity":
 						key, value = []byte{3}, bytes.Repeat([]byte{9}, 32)
+						comparisons = 1
 					case "lag-binding":
 						key, value = tiMetaKey9(0x11, 8), thcEncodeBinding(t, f.active[0].binding)
+						comparisons = 6
+					}
+					// Preflight reads 11 rows. The initial writer check and readback
+					// also compare two streamed counters and the authority against OLD.
+					switch mode {
+					case 14:
+						wantOldGets = 11 + 3 + comparisons
+					case 13:
+						wantOldGets = 11 + 3 + 8 + comparisons
+					default:
+						wantOldGets = 11 + 3 + 8 + 8 + 3 + 8
 					}
 				}
 				var out tiOutcome
@@ -2610,6 +2704,9 @@ func TestTreeImageEntryLateSourceV1(t *testing.T) {
 				}
 				if ev.gets != gets || ev.commits != commits || ev.drift != drift || obs.BeginWrite != 1 || obs.BeginRead != uint64(commits) || ev.aborts != 1 {
 					t.Fatalf("actual %+v write/read=%d/%d, want get/commit/drift=%d/%d/%d", ev, obs.BeginWrite, obs.BeginRead, gets, commits, drift)
+				}
+				if wantOldGets != 0 && obs.OldGets[0] != wantOldGets {
+					t.Fatalf("OLD meta reads=%d, want %d", obs.OldGets[0], wantOldGets)
 				}
 			})
 		}

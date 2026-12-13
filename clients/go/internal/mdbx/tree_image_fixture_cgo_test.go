@@ -3748,6 +3748,30 @@ func TestTreeImageEntryCrossedNativeErrorV1(t *testing.T) {
 
 func TestTreeImageEntryWriterCensusOrderV1(t *testing.T) {
 	const child = "RUBIN_TEST_IMAGE_FINAL_CENSUS"
+	t.Run("new-count-before-write", func(t *testing.T) {
+		f := tiPrunedInstallV1(t)
+		arm := tiCatalogArmV1(t, f.store)
+		var rows [7]fixtureRawRow
+		for i := range rows {
+			gen := uint64(9 + i)
+			rows[i] = fixtureRawRow{TreeSchemaV1DBIs()[0], tircCounterKey(gen), make([]byte, 16)}
+		}
+		f.seedOnFirstReplay(rows[:]...)
+		var ev fixtureLargeEvidence
+		var obs SelectedDamageEvidence
+		var faultErr, probeErr error
+		reads, err := FixturePairReadObservation(f.store, nil, func() {
+			obs, probeErr = FixtureSelectedDamage(f.store, f.owner, SelectedDamageProbeOnly, 0, nil, func() {
+				ev, faultErr = fixtureLargeFault(arm, 34, 0, []byte(TreeSchemaV1DBIs()[8].Name), f.run)
+			})
+		})
+		tiCensusPhaseV1(t, f, 14)
+		mustEnvironment(t, errors.Join(err, probeErr, faultErr))
+		if ev.gets != 0 || reads.Writes != 0 || obs.BeginWrite != 1 || obs.Commits != 0 || ev.aborts != 1 {
+			t.Fatalf("ten rows before write: catalog=%+v writes=%d transactions=%+v", ev, reads.Writes, obs)
+		}
+		tiTargetDiskV1(t, f.path, nil, [2][]byte{}, rows[:]...)
+	})
 	for _, final := range []bool{false, true} {
 		for _, surplus := range []bool{false, true} {
 			t.Run(fmt.Sprintf("final=%t/surplus=%t", final, surplus), func(t *testing.T) {
