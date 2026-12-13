@@ -54,6 +54,7 @@ func TestImageRequesterLifetime(t *testing.T) {
 	t.Run("retired source refusal allocations", testImageRetiredSourceAllocations)
 	t.Run("source bound counts live aliases", testImageLiveSourceBound)
 	t.Run("terminal context hooks", testImageTerminalHooks)
+	t.Run("transport refusal of a request admitted before the drain", testImageRefusalAcrossDrain)
 	t.Run("terminal observation unwind", testImageTerminalObservationUnwind)
 	t.Run("caller context after service close", testImageTerminalServiceRetention)
 	t.Run("probe deadlines", testImageProbeDeadlines)
@@ -760,11 +761,7 @@ func checkImageReplyAgainstRefusal(t *testing.T, probe, replyFirst bool) {
 	token := take(0, taken)
 	send(0, sibling, nil)
 	blockRetryService(t, f.s)
-	lease, err := f.s.inboundBudget.tryReserveOrSubscribeBefore(1, time.Time{})
-	must(t, err, "inbound budget lease")
-	t.Cleanup(lease.Release)
-	f.peers[0].activateCompactOutstandingRequest(compactOutstandingRequest{BlockHash: hash})
-	f.peers[0].bindCompactOutstandingLease(lease)
+	lease := armCompactRequest(t, f.peers[0], hash)
 	notify := make(chan struct{}) // the re-request for the body hash the requests carry is SENT under Probe and WAITING under Request
 	slot := armBlockRetrySlot(t, f.peers[0], hash, notify, time.Now())
 	if probe {
@@ -821,6 +818,12 @@ func checkImageReplyAgainstRefusal(t *testing.T, probe, replyFirst bool) {
 	send(0, query(next, 5), net.ErrClosed)
 	requireSameDump(t, peerDump(p, "imageSession"), before, "peer after the refused request")
 	f.requireUsage(t, r, 0, perPeer, global, "after the refused request")
+	req := f.lockRequester()
+	_, attempted := r.attempted[imageAttemptKey{query(next, 5).StartKey, p.imageSession}]
+	_, started := r.starts[query(next, 5).StartKey]
+	req.mu.Unlock()
+	require(t, attempted && started, "refused request's start: attempted on its session=%v, counted as a distinct start=%v; want both kept", attempted, started)
+	requireEqual(t, imageReplyCall(r, t.Context(), f.ids[0], query(next+1, 5), hash), imageResult{err: errImageAttempted}, "the refused start again on its session")
 	requireEqual(t, observeNeighbors(p), neighbors, "re-request slot, compact budget lease and IMAGE session after the refused request")
 	p.disposeBlockRetry(hash)
 	waitBlockRetryDone(t, slot, "disposed slot")
@@ -1147,6 +1150,30 @@ func checkImageTerminalHooks(t *testing.T, terminal string) {
 	checkImageInertHooks(t, f, round, terminal, ctx, owner)
 	requireEqual(t, inst.ref.Load(), (*imageInstance)(nil), "retired callback instance")
 	requireEqual(t, inst.timer.Stop(), false, "directly owned timer stopped at retirement")
+}
+
+// testImageRefusalAcrossDrain releases a request, admitted while the Service was open and parked behind the writer of a
+// refused transport, after Close published the drain and before it cancelled the Service context.
+func testImageRefusalAcrossDrain(t *testing.T) {
+	f, round := newImageRound(t, 1, 0)
+	f.failOptionalWrite(t, 0)
+	p, calls := f.peers[0], f.conns[0].socketCalls()
+	p.writeMu.Lock()
+	release := sync.OnceFunc(p.writeMu.Unlock)
+	defer release()
+	done := f.goRequest(round, context.Background(), 0, 1)
+	f.waitAdmitted(t, 0, 1, "request waiting for writeMu")
+	inst := f.instance(1)
+	f.s.startWG.Add(1) // parks Close after it published the drain and before it cancels the Service context
+	closed := lifecycleClose(f.s)
+	waitDraining(t, f.s)
+	release()
+	requireImageResult(t, awaitImageResult(t, done, "request admitted before the drain"), 1, 1, net.ErrClosed, "request admitted before the drain")
+	requireQueryResult(t, f.request(round, context.Background(), 0, 2), consensus.UTXOImageQuery{}, errServiceClosed, "request after the drain")
+	f.requireEnd(t, inst, net.ErrClosed, "recorded end of the request admitted before the drain")
+	requireEqual(t, f.conns[0].socketCalls(), calls, "write deadlines, writes and closes across the drain")
+	f.s.startWG.Done()
+	requireReturned(t, closed, "Close")
 }
 
 // checkImageTransportEndHooks ends a request by its own failed write, by the refusal behind another frame's failed

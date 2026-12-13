@@ -78,6 +78,7 @@ func directRetry(t *testing.T, p *peer, hash [32]byte) bool {
 	slot := armBlockRetrySlot(t, p, hash, notify, time.Now())
 	close(notify)
 	waitUntil(t, func() bool { return retryPhaseNow(p) == blockRetrySent || isClosed(slot.done) }, "the re-request waiter's send decision")
+	require(t, !isClosed(slot.done) || slot.ctx.Err() != nil, "the re-request waiter exited and left its slot's context live")
 	p.disposeBlockRetry(hash)
 	waitBlockRetryDone(t, slot, "the re-request waiter's exit")
 	require(t, blockRetrySlotOf(p) == nil && p.writeMu.TryLock(), "slot kept or writer mutex held after the block re-request ended") // the slot read waits for the waiter's exit section, which releases its lease
@@ -697,6 +698,10 @@ func TestPeerWritePublicationUnderLock(t *testing.T) {
 		p, conn := f.peers[0], f.conns[0]
 		want := seedPeerScores(p)
 		require(t, want.own.BanScore == 2 && want.own.HandshakeComplete && want.registered == want.own && want.entries == 1 && want.qualityScore == 40 && want.qualityHeight == 7, "seeded peer state, quality and peer manager entry %+v", want)
+		blockRetryService(t, f.s)
+		hash := [32]byte{0xd4}
+		armCompactRequest(t, p, hash)
+		slot := armBlockRetrySlot(t, p, hash, make(chan struct{}), time.Now()) // waits for a release that does not come
 		atClose, held, skip := peerObservation{}, "not probed", append(slices.Clone(failedFrameFields), "imageSession")
 		before, dumpAtClose := peerDump(p, skip...), "not probed"
 		f.onClose(0, func() { atClose, held, dumpAtClose = observePeer(p), heldLocks(p), peerDump(p, skip...) })
@@ -715,13 +720,15 @@ func TestPeerWritePublicationUnderLock(t *testing.T) {
 		const text = "write tcp 192.0.2.1:4001->192.0.2.40:9: write: broken pipe"
 		want.own.LastError, want.registered.LastError = text, text
 		requireEqual(t, [2]peerObservation{atClose, observePeer(p)}, [2]peerObservation{want, want}, "peer state, quality and peer manager entry in the close and after the refused request")
+		p.disposeBlockRetry(hash)
+		waitBlockRetryDone(t, slot, "disposed waiting slot")
 	})
 	for _, owner := range []string{"IMAGE request", "block re-request"} {
 		t.Run("first write deadline call of the "+owner+" fails", func(t *testing.T) {
 			f, round := newImageRound(t, 1, 0)
 			blockRetryService(t, f.s)
 			p, conn, id := f.peers[0], f.conns[0], uint64(1)
-			cause := &net.OpError{Op: "set", Net: "tcp", Source: stubAddr("192.0.2.1:4001"), Err: net.ErrClosed} // the shape a deadline call on a closed TCP connection returns
+			cause := &net.OpError{Op: "set", Net: "tcp", Addr: stubAddr("192.0.2.1:4001"), Err: net.ErrClosed} // the shape a deadline call on a closed TCP connection returns: the local address alone
 			conn.deadlineHook = func(call int) error {
 				if call == 1 {
 					return cause

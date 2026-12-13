@@ -34,6 +34,7 @@ type blockRetryConn struct {
 	writes    [][]byte
 	deadlines []time.Time
 	closes    int
+	other     int // SetDeadline and SetReadDeadline calls
 	closed    chan struct{}
 	writeHook func([]byte) (int, error)
 	closeHook func()
@@ -43,6 +44,24 @@ type blockRetryConn struct {
 
 func newBlockRetryConn(inner net.Conn) *blockRetryConn {
 	return &blockRetryConn{Conn: inner, closed: make(chan struct{})}
+}
+
+func (c *blockRetryConn) SetDeadline(deadline time.Time) error {
+	return c.countOther(func(inner net.Conn) error { return inner.SetDeadline(deadline) })
+}
+
+func (c *blockRetryConn) SetReadDeadline(deadline time.Time) error {
+	return c.countOther(func(inner net.Conn) error { return inner.SetReadDeadline(deadline) })
+}
+
+func (c *blockRetryConn) countOther(forward func(net.Conn) error) error {
+	c.mu.Lock()
+	c.other++
+	c.mu.Unlock()
+	if c.Conn == nil {
+		return nil
+	}
+	return forward(c.Conn)
 }
 
 func (c *blockRetryConn) Write(b []byte) (int, error) {
@@ -183,10 +202,11 @@ func observeNeighbors(p *peer) (got peerNeighbors) {
 }
 
 // failedFrameFields are the peer fields a failed frame write changes itself.
-var failedFrameFields = []string{"state", "writeTerminal", "directWriteTerminal", "bodyRetired", "bodySession"}
+var failedFrameFields = []string{"state", "writeTerminal", "directWriteTerminal", "bodyRetired", "bodySession", "conn"}
 
 // peerDump prints every field of p except its service, its mutexes and the named ones, one per line, following a
-// pointer field once, then the liveness of its re-request slot and its compact request with the bound budget lease.
+// pointer field once, then the liveness of its re-request slot, its compact request with the bound budget lease and
+// the calls its recording connection counted ("conn" in skip leaves out all but the other deadline calls).
 // It holds p's mutexes and both requesters' mutexes while it reads; directWriteTerminal is left out when another
 // goroutine holds the writer.
 func peerDump(p *peer, skip ...string) string {
@@ -209,7 +229,30 @@ func peerDump(p *peer, skip ...string) string {
 		fmt.Fprintf(&b, "retry live=%v\n", slot.ctx.Err() == nil && !isClosed(slot.done))
 	}
 	fmt.Fprintf(&b, "compact request=%+v lease=%+v\n", p.compact.outstanding, p.compact.outstandingLease)
+	if tracked, ok := p.conn.(*bodyTrackedConn); ok {
+		if conn, ok := tracked.Conn.(*blockRetryConn); ok {
+			calls := conn.socketCalls()
+			conn.mu.Lock()
+			other := conn.other
+			conn.mu.Unlock()
+			if !slices.Contains(skip, "conn") {
+				fmt.Fprintf(&b, "write deadlines, writes and closes=%v\n", calls)
+			}
+			fmt.Fprintf(&b, "other deadline calls=%d\n", other)
+		}
+	}
 	return b.String()
+}
+
+// armCompactRequest gives p a compact request for hash with a budget lease bound to it, released at cleanup.
+func armCompactRequest(t *testing.T, p *peer, hash [32]byte) *inboundBlockLease {
+	t.Helper()
+	lease, err := p.service.inboundBudget.tryReserveOrSubscribeBefore(1, time.Time{})
+	must(t, err, "inbound budget lease")
+	t.Cleanup(lease.Release)
+	p.activateCompactOutstandingRequest(compactOutstandingRequest{BlockHash: hash})
+	p.bindCompactOutstandingLease(lease)
+	return lease
 }
 
 // requireSameDump fails with the first line in which two peer dumps differ.
@@ -597,6 +640,7 @@ func TestBlockRetrySend(t *testing.T) {
 		}
 		notify := make(chan struct{})
 		slot := armBlockRetrySlot(t, p, hash, notify, time.Now())
+		armCompactRequest(t, p, hash)
 		before, dumpAtClose, closeHook := peerDump(p, failedFrameFields...), "not probed", conn.closeHook
 		conn.closeHook = func() { closeHook(); dumpAtClose = peerDump(p, failedFrameFields...) }
 		close(notify)
