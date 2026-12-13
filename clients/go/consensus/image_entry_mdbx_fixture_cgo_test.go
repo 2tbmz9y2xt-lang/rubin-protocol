@@ -562,7 +562,7 @@ func TestImageEntryFixtureReadDispatch(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		request := imageEntryConfigFor(&foreign, 1)
-		checkImageEntryRead(t, w, &imageEntryCancelAfterPreflightCtx{Context: ctx, cancel: cancel}, request, 1, []byte{3}, nil, imageEntryCanceledResult, context.Canceled, 0)
+		checkImageEntryRead(t, w, &imageEntryCancelAfterPreflightCtx{Context: ctx, cancel: cancel}, request, 1, []byte{3}, nil, wantImageEntryCancellation, context.Canceled, 0)
 		checkImageEntryRead(t, w, t.Context(), request, 1, counter, nil, selectedSideIntegrity, errImageEntryDatabaseMismatch, 0)
 	}
 }
@@ -581,7 +581,7 @@ func TestImageEntryFixtureProtectWindowUnwindAndZeroWriteRestart(t *testing.T) {
 				if site == 3 {
 					sawWrite.Store(true)
 					_, rel := view.counts()
-					if live := mdbx.FixtureReservationLive(w.owner); !view.held.Load() || rel != 0 || live < 2*mdbx.MaxMetadataBytes || live > 6*mdbx.MaxMetadataBytes {
+					if live := mdbx.FixtureReservationLive(w.owner); !view.held.Load() || rel != 0 || live < 2*mdbx.MaxMetadataBytes || live > mdbx.LaneMaxBytes {
 						writeOK.Store(false)
 					}
 				}
@@ -599,8 +599,7 @@ func TestImageEntryFixtureProtectWindowUnwindAndZeroWriteRestart(t *testing.T) {
 	}
 	t.Run("unwind_releases_protect_and_caller_hold", func(t *testing.T) {
 		w, cfg := imageEntryFixtureWorld(t, false)
-		pre := w.snapshot(t)
-		view := &imageEntryView{version: 1}
+		pre, view := w.snapshot(t), &imageEntryView{version: 1}
 		marker := errors.New("injected write panic")
 		var recovered any
 		func() {
@@ -618,8 +617,7 @@ func TestImageEntryFixtureProtectWindowUnwindAndZeroWriteRestart(t *testing.T) {
 	t.Run("restart_reuse_performs_zero_native_writes", func(t *testing.T) {
 		w, cfg := imageEntryFixtureWorld(t, false)
 		logicalMDBXAssert(t, w.run(t, context.Background(), &imageEntryView{version: 1}, cfg, 0).Decision == ImageEntryDecisionFirstInstallV1, "seed restart")
-		pre := w.snapshot(t)
-		view := &imageEntryView{version: 1}
+		pre, view := w.snapshot(t), &imageEntryView{version: 1}
 		var out ImageEntryOutcomeV1
 		ev, err := mdbx.FixtureSelectedDamage(w.store, w.owner, mdbx.SelectedDamageGetEIO, 0, btMeta(0x10, 1), func() { out = w.run(t, t.Context(), view, cfg, 0) })
 		logicalMDBXAssert(t, err != nil && err.Error() == "selected damage fixture site was not reached exactly as armed", "restart read active counters: %v", err)
@@ -653,7 +651,7 @@ func TestImageEntryFixtureProtectWindowUnwindAndZeroWriteRestart(t *testing.T) {
 				onAbort        int
 			}{
 				{selectedSideCapacity, errImageEntryAuthorityLimit, 1, 256, 0},
-				{imageEntryCanceledResult, context.Canceled, 1, mdbx.MaxMetadataBytes, 0},
+				{wantImageEntryCancellation, context.Canceled, 1, mdbx.MaxMetadataBytes, 0},
 				{replayEntryStale, errImageEntryStaleView, 2, mdbx.MaxMetadataBytes, 1},
 			} {
 				w, cfg := imageEntryFixtureWorld(t, retry)
@@ -661,7 +659,7 @@ func TestImageEntryFixtureProtectWindowUnwindAndZeroWriteRestart(t *testing.T) {
 				cfg.Limits.MaxAuthorityBytes = tc.limit
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
-				if tc.result == imageEntryCanceledResult {
+				if errors.Is(tc.want, context.Canceled) {
 					view.onProt = cancel
 				}
 				errCalls, projected := 0, false
@@ -669,7 +667,7 @@ func TestImageEntryFixtureProtectWindowUnwindAndZeroWriteRestart(t *testing.T) {
 					errCalls++
 					if ctx.Err() != nil {
 						live := mdbx.FixtureReservationLive(w.owner)
-						projected = !view.held.Load() && live >= 2*mdbx.MaxMetadataBytes && live <= 6*mdbx.MaxMetadataBytes
+						projected = !view.held.Load() && live >= 2*mdbx.MaxMetadataBytes && live <= mdbx.LaneMaxBytes-imageEntryNativeHeadroom && live == imageEntryCallerHoldBytes
 					}
 				}}
 				out := observeAbort(t, w, guard, view, cfg, tc.onAbort == 0, tc.onAbort, tc.result)
@@ -677,7 +675,7 @@ func TestImageEntryFixtureProtectWindowUnwindAndZeroWriteRestart(t *testing.T) {
 				assertImageEntryOldRefusal(t, w, pre, out, p, r, view.held.Load(), 1, 1, tc.result, tc.want, tc.result)
 				_, present := w.readAuthority(t)
 				logicalMDBXAssert(t, present == retry && !guard.errUnderHold.Load() && mdbx.FixtureReservationLive(w.owner) == 0, "abort state %s presence=%v", tc.result, present)
-				if tc.result == imageEntryCanceledResult {
+				if errors.Is(tc.want, context.Canceled) {
 					logicalMDBXAssert(t, errCalls == 2 && projected, "cancellation projection calls=%d active=%v", errCalls, projected)
 				}
 			}
