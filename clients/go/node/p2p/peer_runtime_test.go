@@ -57,6 +57,24 @@ type asHookError struct{ hook func() }
 func (e *asHookError) Error() string { return "error that unwinds when classified" }
 func (e *asHookError) As(any) bool   { e.hook(); return false }
 
+// unwrapHookError runs hook when errors.As or errors.Is unwraps it; it has no As method.
+type unwrapHookError struct{ hook func() }
+
+func (e *unwrapHookError) Error() string { return "error that unwinds when unwrapped" }
+func (e *unwrapHookError) Unwrap() error { e.hook(); return nil }
+
+// unwrapAllHookError runs hook when errors.As or errors.Is unwraps it into a list; it has no As or Unwrap() error.
+type unwrapAllHookError struct{ hook func() }
+
+func (e *unwrapAllHookError) Error() string   { return "error that unwinds when unwrapped into a list" }
+func (e *unwrapAllHookError) Unwrap() []error { e.hook(); return nil }
+
+// isHookError runs hook when errors.Is matches it against a target; it has no As or Unwrap method.
+type isHookError struct{ hook func() }
+
+func (e *isHookError) Error() string { return "error that unwinds when matched" }
+func (e *isHookError) Is(error) bool { e.hook(); return false }
+
 // directWriteRefused reads the direct senders' refusal bit with the writer mutex held.
 func directWriteRefused(p *peer) bool {
 	p.writeMu.Lock()
@@ -201,15 +219,21 @@ func TestPeerWriteInvalidCountAndUnwind(t *testing.T) {
 		{wireHeaderSize + 1, nil, io.ErrShortWrite},
 		{wireHeaderSize + 1, syscall.EPIPE, io.ErrShortWrite},
 	} {
-		p := newPeerRuntimeTestPeer(t)
-		conn := newBlockRetryConn(nil)
-		p.conn = conn
-		conn.writeHook = func([]byte) (int, error) { return tc.n, tc.cause }
-		requireEqual(t, p.sendOptional(messageGetAddr, nil), tc.want, "invalid count")
-		requireEqual(t, p.send(messagePing, nil), net.ErrClosed, "next send after invalid count")
-		require(t, !directRetry(t, p, [32]byte{0xd4}), "direct retry after invalid count %d completed a send", tc.n)
-		requireEqual(t, conn.socketCalls(), [3]int{1, 1, 0}, "write deadlines, writes and closes after invalid count")
-		require(t, directWriteRefused(p), "invalid count %d left direct senders admitted", tc.n)
+		for _, optional := range []bool{true, false} {
+			p := newPeerRuntimeTestPeer(t)
+			conn := newBlockRetryConn(nil)
+			p.conn = conn
+			conn.writeHook = func([]byte) (int, error) { return tc.n, tc.cause }
+			send := p.send
+			if optional {
+				send = p.sendOptional
+			}
+			requireEqual(t, send(messageGetAddr, nil), tc.want, "invalid count")
+			require(t, directWriteRefused(p), "invalid count %d left direct senders admitted, optional=%v", tc.n, optional)
+			requireEqual(t, p.send(messagePing, nil), net.ErrClosed, "next send after invalid count")
+			require(t, !directRetry(t, p, [32]byte{0xd4}), "direct retry after invalid count %d completed a send", tc.n)
+			requireEqual(t, conn.socketCalls(), [3]int{1, 1, 0}, "write deadlines, writes and closes after invalid count")
+		}
 	}
 	for _, optional := range []bool{false, true} {
 		p := newPeerRuntimeTestPeer(t)
@@ -777,6 +801,33 @@ func TestPeerWritePublicationUnderLock(t *testing.T) {
 			requireEqual(t, [2]peerObservation{atClose, observePeer(p)}, [2]peerObservation{want, want}, "peer state, quality and peer manager entry in the close and after the refused request")
 			requireEqual(t, conn.socketCalls(), calls, "write deadlines, writes and closes after the refused request")
 		})
+	}
+	for _, method := range []string{"As", "Unwrap() error", "Unwrap() []error", "Is"} {
+		for _, goexit := range []bool{false, true} {
+			t.Run(fmt.Sprintf("classification unwinds in %s, Goexit=%v", method, goexit), func(t *testing.T) {
+				f, round := newImageRound(t, 1, 0)
+				p, conn := f.peers[0], f.conns[0]
+				p.setLastError("earlier diagnostic")
+				unwind, cause := imageUnwinder(goexit), error(nil)
+				switch method {
+				case "As":
+					cause = &asHookError{unwind}
+				case "Unwrap() error":
+					cause = &unwrapHookError{unwind}
+				case "Unwrap() []error":
+					cause = &unwrapAllHookError{unwind}
+				default:
+					cause = &isHookError{unwind}
+				}
+				f.wires[0].armStallAfter(0).release <- cause
+				unwound := goBodyUnwound(func() error { return p.sendOptional(messageGetAddr, nil) })
+				requireImageUnwindValue(t, awaitImageResult(t, unwound, "optional frame whose error classification unwinds"), goexit)
+				requireImageResult(t, f.request(round, context.Background(), 0, 1), 1, 1, net.ErrClosed, "IMAGE request after the classification unwound")
+				requireEqual(t, conn.socketCalls(), [3]int{1, 1, 0}, "write deadlines, writes and closes after the IMAGE request")
+				requireEqual(t, len(f.wires[0].bytes()), 0, "accepted bytes after the IMAGE request")
+				f.requireFault(t, 0, 0, "earlier diagnostic", "after the IMAGE request")
+			})
+		}
 	}
 	t.Run("no classification of a required or partial frame error", func(t *testing.T) {
 		f, round := newImageRound(t, 1, 0)

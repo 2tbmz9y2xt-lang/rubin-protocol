@@ -299,6 +299,23 @@ func (c compactReconstruction) lost(p *peer) string {
 		return fmt.Sprintf("response cap %d, want %d", p.blockTxnPostHandshakePayloadCap(), full)
 	case lease != c.lease:
 		return "another bound lease"
+	}
+	return c.chargeLost(budget)
+}
+
+// readerLost names the first part of the reconstruction the reader of p no longer holds after the response moved its
+// charge to the reader's lease: that lease, its charge with no release notified, or the budget it keeps.
+func (c compactReconstruction) readerLost(p *peer) string {
+	if p.inboundLease != c.lease {
+		return "another reader lease"
+	}
+	return c.chargeLost(p.service.inboundBudget)
+}
+
+// chargeLost names the first part of the reconstruction charge budget no longer holds: the used bytes, no release
+// notified, or the refusal of a reservation of everything else plus one byte.
+func (c compactReconstruction) chargeLost(budget *inboundBlockBudget) string {
+	switch {
 	case usedBytes(budget) != c.used:
 		return fmt.Sprintf("used budget %d, want %d", usedBytes(budget), c.used)
 	case isClosed(c.freed):
@@ -316,12 +333,26 @@ func (c compactReconstruction) lost(p *peer) string {
 // reader's lease and released with it.
 func (c compactReconstruction) complete(t *testing.T, p *peer) {
 	t.Helper()
+	c.dispatch(t, p)
+	c.releaseByReader(t, p)
+}
+
+// dispatch dispatches the response on p as its reader does and requires the block stored and the charge moved to the
+// reader's lease.
+func (c compactReconstruction) dispatch(t *testing.T, p *peer) {
+	t.Helper()
 	requireEqual(t, c.lost(p), "", "reconstruction before its response")
 	err := p.handleBlockTxn(c.response)
 	have, storeErr := p.service.hasBlock(c.hash)
 	require(t, have && storeErr == nil, "block of the response: stored=%v (%v), dispatch error %v; want it stored", have, storeErr, err)
 	_, outstanding := p.compactOutstandingRequestSnapshot()
 	require(t, !outstanding && p.inboundLease == c.lease && usedBytes(p.service.inboundBudget) == c.used, "after the response: request outstanding=%v, reader holds the lease=%v, used budget %d, want none, held and %d", outstanding, p.inboundLease == c.lease, usedBytes(p.service.inboundBudget), c.used)
+}
+
+// releaseByReader releases the reader's lease as the reader does after the response and requires the charge released
+// and the release notified.
+func (c compactReconstruction) releaseByReader(t *testing.T, p *peer) {
+	t.Helper()
 	p.releaseInboundLease()
 	require(t, usedBytes(p.service.inboundBudget) == c.used-compactReconstructionCharge && isClosed(c.freed), "after the reader released its lease: used budget %d, release notified=%v; want %d and notified", usedBytes(p.service.inboundBudget), isClosed(c.freed), c.used-compactReconstructionCharge)
 }
@@ -968,19 +999,30 @@ func TestBlockRetrySend(t *testing.T) {
 		requireReturned(t, lifecycleClose(p.service), "Close")
 	})
 	for _, tc := range []struct {
-		name          string
-		goexit, inErr bool
+		name                   string
+		goexit, inErr, payload bool
 	}{
-		{"write_panic_refuses_the_next", false, false},
-		{"write_exit_refuses_the_next", true, false},
-		{"error_text_panic_still_closes", false, true},
-		{"error_text_exit_still_closes", true, true},
+		{"write_panic_refuses_the_next", false, false, false},
+		{"write_exit_refuses_the_next", true, false, false},
+		{"payload_write_panic_refuses_the_next", false, false, true},
+		{"payload_write_exit_refuses_the_next", true, false, true},
+		{"error_text_panic_still_closes", false, true, false},
+		{"error_text_exit_still_closes", true, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, conn := blockRetryPeer(blockRetryService(t, nil), "block-retry-peer")
 			p.setLastError("earlier diagnostic")
-			wantCalls, textReads, writerFree := [3]int{1, 1, 0}, 0, false
-			conn.writeHook = func([]byte) (int, error) { imageUnwinder(tc.goexit)(); return 0, nil }
+			wantCalls, textReads, writerFree, writes := [3]int{1, 1, 0}, 0, false, 0
+			conn.writeHook = func(b []byte) (int, error) {
+				if writes++; tc.payload && writes == 1 {
+					return len(b), nil // the header is accepted whole; the payload Write unwinds
+				}
+				imageUnwinder(tc.goexit)()
+				return 0, nil
+			}
+			if tc.payload {
+				wantCalls = [3]int{2, 2, 0}
+			}
 			if tc.inErr {
 				wantCalls[2] = 1
 				conn.writeHook = func([]byte) (int, error) {
@@ -1007,12 +1049,14 @@ func TestBlockRetrySend(t *testing.T) {
 			requireReturned(t, lifecycleClose(p.service), "Close")
 		})
 	}
-	for _, textExits := range []bool{false, true} {
-		name := "exit_in_body_retirement_after_write_error"
-		if textExits {
-			name = "exit_in_body_retirement_then_in_the_error_text_read"
-		}
-		t.Run(name, func(t *testing.T) { testBlockRetryRetirementExit(t, hash, textExits) })
+	for _, tc := range []blockRetryRetirementCase{
+		{name: "exit_in_body_retirement_after_write_error"},
+		{name: "exit_in_body_retirement_then_in_the_error_text_read", textExits: true},
+		{name: "panic_in_body_retirement_after_write_error", direct: true},
+		{name: "panic_in_payload_write_then_in_body_retirement", direct: true, writeUnwinds: true},
+		{name: "exit_in_payload_write_then_in_body_retirement", writeUnwinds: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) { testBlockRetryRetirementUnwind(t, hash, tc) })
 	}
 	t.Run("terminal_at_wake", func(t *testing.T) {
 		h := newTestHarness(t, 1, "127.0.0.1:0", nil)
@@ -1224,40 +1268,70 @@ func TestBlockRetryPeerExit(t *testing.T) {
 	})
 }
 
-// testBlockRetryRetirementExit fails the re-request's write with a broken pipe and exits its waiter in the body
-// retirement and, with textExits, again in the first read of the error text.
-func testBlockRetryRetirementExit(t *testing.T, hash [32]byte, textExits bool) {
+// blockRetryRetirementCase unwinds the body retirement of a block re-request: by panic in a direct call under recover,
+// otherwise by Goexit in the armed waiter. The header Write returns a broken pipe, or its returned error exits when its
+// text is read, or the payload Write unwinds the same way as the retirement with no frame error.
+type blockRetryRetirementCase struct {
+	name                            string
+	direct, writeUnwinds, textExits bool
+}
+
+func testBlockRetryRetirementUnwind(t *testing.T, hash [32]byte, tc blockRetryRetirementCase) {
 	f := newBodyTestFixture(t, 0)
 	f.round(t, bodyTestLimits(), 0)
 	round := f.imageTestFixture.round(t, imageTestLimits(), 0)
-	p := f.peers[0]
+	p, wire := f.peers[0], f.wires[0]
 	blockRetryService(t, f.s)
-	var cause error = syscall.EPIPE
-	want, textReads := syscall.EPIPE.Error(), 0
-	if textExits {
-		cause, want = &imageTextHookError{func() { textReads++; runtime.Goexit() }}, ""
+	want, calls, textReads := syscall.EPIPE.Error(), [3]int{1, 1, 1}, 0
+	switch {
+	case tc.writeUnwinds:
+		want, calls = "", [3]int{2, 2, 0}
+		wire.mu.Lock()
+		wire.panicNext, wire.panicSkip = any(imageGoexit), 1
+		if tc.direct {
+			wire.panicNext = "payload write unwind"
+		}
+		wire.mu.Unlock()
+	case tc.textExits:
+		want = ""
+		wire.armStallAfter(0).release <- &imageTextHookError{func() { textReads++; runtime.Goexit() }}
+	default:
+		wire.armStallAfter(0).release <- syscall.EPIPE
 	}
-	f.wires[0].armStallAfter(0).release <- cause
-	notify, exited, lastAtClose := make(chan struct{}), false, "not probed"
-	f.clock.onReadFrom(".(*Service).sampleBodyCutoff", func(time.Time) time.Time { exited = true; runtime.Goexit(); return time.Time{} })
+	retired, lastAtClose := false, "not probed"
+	f.clock.onReadFrom(".(*Service).sampleBodyCutoff", func(time.Time) time.Time { retired = true; imageUnwinder(!tc.direct)(); return time.Time{} })
 	f.onClose(0, func() { lastAtClose = observePeer(p).own.LastError })
 	leases := f.leases()
-	slot := armBlockRetrySlot(t, p, hash, notify, time.Now())
-	close(notify)
-	waitBlockRetryDone(t, slot, "waiter that exits in the body retirement")
+	var slot *blockRetrySlot
+	if tc.direct {
+		slot = &blockRetrySlot{hash: hash, ctx: t.Context(), deadline: time.Now().Add(time.Hour)}
+		unwound := goBodyUnwound(func() error { p.sendBlockRetry(slot); return nil })
+		requireImageUnwindValue(t, awaitImageResult(t, unwound, "re-request whose body retirement panics"), false)
+	} else {
+		notify := make(chan struct{})
+		slot = armBlockRetrySlot(t, p, hash, notify, time.Now())
+		close(notify)
+		waitBlockRetryDone(t, slot, "waiter that exits in the body retirement")
+	}
 	p.retryMu.Lock()
 	current, phase := p.retry, slot.phase
 	p.retryMu.Unlock()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	next := requestWithin(lifecycleWatchdog/2, round, ctx, f.ids[0], 1, imageTestByteLimit)
-	requireImageResult(t, next, 1, 1, net.ErrClosed, "IMAGE request after the re-request exited in the body retirement")
-	require(t, exited, "the re-request did not reach the body retirement that exits")
+	requireImageResult(t, next, 1, 1, net.ErrClosed, "IMAGE request after the re-request unwound in the body retirement")
+	require(t, retired, "the re-request did not reach the body retirement that unwinds")
+	if calls[2] == 0 {
+		want = "not probed"
+	}
 	requireEqual(t, lastAtClose, want, "last error read from the connection Close")
 	require(t, current == nil && phase == blockRetryWaiting && f.leases() == leases, "slot=%v phase=%d leases=%d, want no slot, WAITING, %d leases", current != nil, phase, f.leases(), leases)
-	requireEqual(t, f.conns[0].socketCalls(), [3]int{1, 1, 1}, "write deadlines, writes and closes after the IMAGE request")
-	f.requireFault(t, 0, 1, want, "after the IMAGE request")
-	require(t, !textExits || textReads == 1, "error text read %d times, want once", textReads)
-	require(t, p.writeMu.TryLock(), "writer mutex held after the re-request exited in the body retirement")
+	requireEqual(t, f.conns[0].socketCalls(), calls, "write deadlines, writes and closes after the IMAGE request")
+	if calls[2] == 0 {
+		want = ""
+	}
+	f.requireFault(t, 0, calls[2], want, "after the IMAGE request")
+	require(t, !tc.textExits || textReads == 1, "error text read %d times, want once", textReads)
+	require(t, p.writeMu.TryLock(), "writer mutex held after the re-request unwound in the body retirement")
 	p.writeMu.Unlock()
 }

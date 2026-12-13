@@ -584,8 +584,18 @@ func testImageFailedWriteUnwinds(t *testing.T) {
 		{"panic in the body retirement after a broken pipe", false, 0, syscall.EPIPE},
 		{"Goexit in the body retirement after a broken pipe", true, 0, syscall.EPIPE},
 		{"panic in the body retirement after a frame refused before the connection", false, 119, nil},
+		{"Goexit in the body retirement after a frame refused before the connection", true, 119, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) { testImageRetirementUnwindAfterFrameError(t, tc) })
+	}
+	for _, at := range []struct {
+		name            string
+		deadline, write int // the 1-based connection call that unwinds
+	}{{"header write", 0, 1}, {"payload write", 0, 2}, {"write deadline after the header", 2, 0}, {"first write deadline", 1, 0}} {
+		for _, goexit := range []bool{false, true} {
+			name := map[bool]string{false: "panic in the ", true: "Goexit in the "}[goexit] + at.name + " and in the body retirement"
+			t.Run(name, func(t *testing.T) { testImageDoubleUnwindAtWrite(t, at.deadline, at.write, goexit) })
+		}
 	}
 	t.Run("panic in the body retirement, then panic in the error text read", func(t *testing.T) { testImageDoubleUnwind(t, false) })
 	t.Run("panic in the body retirement, then Goexit in the error text read", func(t *testing.T) { testImageDoubleUnwind(t, true) })
@@ -1098,4 +1108,59 @@ func testImageDoubleUnwind(t *testing.T, textGoexit bool) {
 	require(t, f.peers[0].writeMu.TryLock(), "writeMu held after the double unwind")
 	f.peers[0].writeMu.Unlock()
 	f.admitted(t, round, context.Background(), 1, 1, 1)
+}
+
+// testImageDoubleUnwindAtWrite unwinds the request's frame write at one connection call with no frame error, and the
+// body retirement that runs during that unwind unwinds the same way.
+func testImageDoubleUnwindAtWrite(t *testing.T, deadline, write int, goexit bool) {
+	f := newBodyTestFixture(t, 0, 0)
+	f.round(t, bodyTestLimits(), 0)
+	round := f.imageTestFixture.round(t, imageUnwindLimits(), 0, 1)
+	conn, wire := f.conns[0], f.wires[0]
+	first := func() { panic("frame write unwind") }
+	if goexit {
+		first = runtime.Goexit
+	}
+	conn.deadlineHook = func(call int) error {
+		if call == deadline {
+			first()
+		}
+		return nil
+	}
+	if write != 0 {
+		wire.mu.Lock()
+		wire.panicNext, wire.panicSkip = any("frame write unwind"), write-1
+		if goexit {
+			wire.panicNext = imageGoexit
+		}
+		wire.mu.Unlock()
+	}
+	retired := false
+	f.clock.onReadFrom(".(*Service).sampleBodyCutoff", func(time.Time) time.Time { retired = true; imageUnwinder(goexit)(); return time.Time{} })
+	leases := f.leases()
+	requireImageUnwindReport(t, f.goRecovered(round, context.Background(), 0, 1), goexit)
+	conn.mu.Lock()
+	conn.deadlineHook = nil
+	conn.mu.Unlock()
+	calls, refused := conn.socketCalls(), deadline != 1
+	next := f.request(round, context.Background(), 0, 2)
+	current := [2]uint64{2, 2}
+	if refused {
+		requireImageResult(t, next, 2, 2, net.ErrClosed, "request after the double unwind")
+		requireEqual(t, conn.socketCalls(), calls, "write deadlines, writes and closes of the request after the double unwind")
+		f.requireFirstHeaderOnly(t, 0, deadline == 2 || write == 2)
+		current = [2]uint64{1, 1}
+	} else {
+		requireImageResult(t, next, 2, 2, nil, "request after the double unwind in the first write deadline call")
+		f.requireFrames(t, 0, "after the double unwind in the first write deadline call", expectedImageQuery(2, 2))
+	}
+	require(t, retired, "the body retirement that unwinds was not reached")
+	requireEqual(t, f.leases(), leases, "Service leases after the next request")
+	f.requireRequesterFree(t)
+	f.requireCurrentAfterUnwind(t, round, f.instance(1), current)
+	perPeer, global := f.usage(round, 0)
+	requireEqual(t, [2]uint64{perPeer[unitPendingNetworkBytes], global[unitPendingNetworkBytes]}, [2]uint64{}, "pending bytes after the double unwind and the next request")
+	f.requireFault(t, 0, 0, "", "after the double unwind")
+	require(t, f.peers[0].writeMu.TryLock(), "writeMu held after the double unwind")
+	f.peers[0].writeMu.Unlock()
 }
