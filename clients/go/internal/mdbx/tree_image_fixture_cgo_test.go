@@ -3076,6 +3076,68 @@ func TestTreeImageEntryDestinationV1(t *testing.T) {
 	}
 }
 
+func TestTreeImageEntryReplacementV1(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		profile    StorageProfileV1
+		flag, mode byte
+		commit     bool
+	}{
+		{"pruned-economy", 1, 1, 1, true},
+		{"pruned-retained", 1, 1, 2, true},
+		{"archive-economy", 2, 1, 1, true},
+		{"archive-retained", 2, 1, 2, true},
+		{"supplied", 1, 1, 1, false},
+		{"unknown-flag", 1, 2, 1, false},
+		{"missing-mode", 1, 1, 0, false},
+		{"unknown-mode", 1, 1, 3, false},
+		{"destination", 1, 1, 1, false},
+		{"foreign", 1, 1, 1, false},
+		{"profile", 1, 1, 1, false},
+		{"context", 1, 1, 1, false},
+		{"target", 1, 1, 1, false},
+		{"nonzero-q", 2, 1, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, err := DecodeTreeAuthorityV1(tiQualified(t, tc.profile))
+			mustEnvironment(t, err)
+			a.Authority.ActiveProfile = tc.profile
+			i := (*imageorigin.Prefix)(a.Progress.Payload).Intent()
+			i[1], i[2] = tc.flag, tc.mode
+			if tc.name == "supplied" {
+				copy(a.SourceIntent.Payload, i)
+			} else {
+				a.SourceIntent = nil
+			}
+			tiChangeReplacementV1(&a, tc.name)
+			raw, err := a.Encode()
+			mustEnvironment(t, err)
+			o := reservationOwner(t, MinReservationLimit)
+			tiCheckQualificationV1(t, raw, [32]byte{7}, [32]byte{1}, [32]byte{2}, o, o, 0, tc.commit)
+		})
+	}
+}
+
+func tiChangeReplacementV1(a *TreeAuthorityV1, field string) {
+	p := (*imageorigin.Prefix)(a.Progress.Payload)
+	i := (*imageorigin.Intent)(p.Intent())
+	switch field {
+	case "foreign":
+		i[imageorigin.IntentDatabaseOffset+31] ^= 1
+		fallthrough
+	case "destination":
+		p.Destination()[31] ^= 1
+	case "profile":
+		i[3] = 2
+	case "context":
+		i.ContextChainID()[31] ^= 1
+	case "target":
+		a.Authority.Replay.Target.CumulativeChainwork[39] ^= 1
+	case "nonzero-q":
+		a.Progress.Payload[len(a.Progress.Payload)-1] = 1
+	}
+}
+
 func tiCheckQualificationV1(t *testing.T, raw []byte, id, chain, genesis [32]byte, o, next *OperationReservationOwner, base uint64, commit bool) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "db")
@@ -3083,22 +3145,29 @@ func tiCheckQualificationV1(t *testing.T, raw []byte, id, chain, genesis [32]byt
 	mustEnvironment(t, err)
 	t.Cleanup(func() { _ = s.Close() })
 	k0, k1, k3 := tiReadBaseMeta(t, s)
+	want := bytes.Clone(raw)
 	passes := 0
 	pub := tiFirstInstallPub(raw, tiCgoStream(t, id, chain, genesis), &passes)
 	var out tiOutcome
 	ev, err := FixtureSelectedDamage(s, o, SelectedDamageProbeOnly, 0, nil, func() { out = tircCallPublicationV1(s, o, 0, pub) })
-	mustEnvironment(t, err)
 	out.baseLive = base
+	if commit {
+		tiAssertFirstInstallCommitted(t, s, o, path, out, passes, want, id, chain, genesis, k0, k1, k3, true)
+	} else {
+		tiNextPlannerV1(t, s, next)
+	}
+	mustEnvironment(t, err)
+	if !bytes.Equal(raw, want) {
+		t.Fatal("caller authority changed")
+	}
 	if commit {
 		if ev.BeginWrite != 1 || ev.Commits != 1 {
 			t.Fatal(ev)
 		}
-		tiAssertFirstInstallCommitted(t, s, o, path, out, passes, raw, id, chain, genesis, k0, k1, k3, true)
 		return
 	}
-	tiNextPlannerV1(t, s, next)
 	tiInvalidBatch(t, tiReturned(t, out))
-	if passes != 0 || ev.BeginWrite != 0 || ev.Commits != 0 || ev.OldAborts != 1 {
+	if passes != 0 || [3]uint64{ev.BeginWrite, ev.Commits, ev.OldAborts} != [3]uint64{0, 0, 1} {
 		t.Fatal(ev, passes)
 	}
 	mustEnvironment(t, s.Close())
