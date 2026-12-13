@@ -390,8 +390,16 @@ func (f *imageTestFixture) failOptionalWrite(t *testing.T, session int) {
 // header of the first expected query and nothing after it.
 func (f *imageTestFixture) requireFirstHeaderOnly(t *testing.T, session int, header bool) {
 	t.Helper()
+	f.requireFirstHeaderOnlyAfter(t, session, nil, header)
+}
+
+// requireFirstHeaderOnlyAfter is requireFirstHeaderOnly for the stream after prefix, which the stream starts with.
+func (f *imageTestFixture) requireFirstHeaderOnlyAfter(t *testing.T, session int, prefix []byte, header bool) {
+	t.Helper()
 	cfg := f.s.cfg.PeerRuntimeConfig
-	reader := bytes.NewReader(f.wires[session].bytes())
+	stream := f.wires[session].bytes()
+	require(t, bytes.HasPrefix(stream, prefix), "stream %x does not start with the %d bytes accepted before the write", stream, len(prefix))
+	reader := bytes.NewReader(stream[len(prefix):])
 	if header {
 		got, err := readFrameHeader(reader, networkMagic(cfg.Network), cfg.MaxMessageSize)
 		must(t, err, "readFrameHeader for the first frame")
@@ -2787,8 +2795,14 @@ func testImagePreWriteEndBeforeRefusal(t *testing.T) {
 			}
 			requireEqual(t, f.conns[0].socketCalls(), calls, "write deadlines, writes and closes after the pre-write end")
 			requireEqual(t, len(f.wires[0].bytes()), 0, "accepted bytes after the pre-write end")
-			stopped := map[bool]int{true: 1}[tc.want != net.ErrClosed] // a pre-write end stops the request's registration on both contexts
-			requireEqual(t, [2]int{ctx.unwindFunctionCount(), owner.unwindFunctionCount()}, [2]int{registered[0] - stopped, registered[1] - stopped}, "request and round context registrations kept after the pre-write decision")
+			kept := [2]int{registered[0] - 1, registered[1] - 1} // a pre-write end stops the request's registration on both contexts
+			switch {
+			case tc.want == net.ErrClosed:
+				kept = registered
+			case tc.applied:
+				kept[1] = registered[1] // the round callback already ran, so its stop finds nothing to remove
+			}
+			requireEqual(t, [2]int{ctx.unwindFunctionCount(), owner.unwindFunctionCount()}, kept, "request and round context registrations kept after the pre-write decision")
 			f.requireEnd(t, inst, tc.want, "recorded end")
 		}))
 	}

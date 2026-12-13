@@ -803,8 +803,10 @@ func TestBlockRetrySend(t *testing.T) {
 		}
 		close(notify)
 		waitBlockRetryDone(t, slot, "the waiter ending after the send failure")
-		requireSameDump(t, dumpAtClose, before, "peer fields the failed write does not own, in the connection Close")
+		p.retryMu.Lock() // the waiter's exit section has released the retry mutex
+		p.retryMu.Unlock()
 		require(t, !directRetry(t, p, hash), "re-request after the failed one completed a send")
+		requireSameDump(t, dumpAtClose, before, "peer fields the failed write does not own, in the connection Close")
 		requireEqual(t, [4]uint64{during[0], during[1], during[2], leases()}, [4]uint64{base + 1, base + 1, base + 1, base}, "Service leases in the failing write, in the error text read, in the Close and after the waiters' exit")
 		want.own.LastError, want.registered.LastError = "image test write failure", "image test write failure"
 		requireEqual(t, [2]peerObservation{atClose, observePeer(p)}, [2]peerObservation{want, want}, "peer state, quality and peer manager entries in the connection Close and after the refused re-request")
@@ -871,6 +873,8 @@ func TestBlockRetrySend(t *testing.T) {
 			"SENT slot after the refused IMAGE request: kept=%v done=%v ctx=%v leases=%d calls=%v; want it live with its lease and no Close", blockRetrySlotOf(p) == slot, isClosed(slot.done), slot.ctx.Err(), f.leases(), conn.socketCalls())
 		p.disposeBlockRetry(hash)
 		waitBlockRetryDone(t, slot, "disposed SENT slot")
+		p.retryMu.Lock() // the waiter's exit section has released the retry mutex
+		p.retryMu.Unlock()
 		require(t, !directRetry(t, p, [32]byte{0xe5}), "re-request after the failed frame completed a send")
 		retired, end := f.ended(inst)
 		require(t, !retired && end == nil && f.instance(1) == inst, "IMAGE assignment sent before both refusals: retired=%v end=%v current=%v, want it still current", retired, end, f.instance(1) == inst)
@@ -883,11 +887,12 @@ func TestBlockRetrySend(t *testing.T) {
 		p, conn := blockRetryPeer(blockRetryService(t, nil), "block-retry-peer")
 		p.service.cfg.PeerRuntimeConfig.MaxMessageSize = 32 // one byte below the getdata payload
 		leases := (&imageTestFixture{s: p.service}).leases
-		base := leases()
+		base, atCloses, closes := leases(), [3]string{"not probed", "not probed", "not probed"}, 0
+		conn.closeHook = func() { atCloses[min(closes, 2)], closes = observePeer(p).own.LastError, closes+1 }
 		first := directRetry(t, p, hash)
-		requireEqual(t, leases(), base, "Service leases after the first re-request's slot was removed")
 		second := directRetry(t, p, hash)
-		requireEqual(t, leases(), base, "Service leases after the second re-request's slot was removed")
+		requireEqual(t, leases(), base, "Service leases after both re-requests' slots were removed")
+		requireEqual(t, atCloses, [3]string{"message exceeds cap", "message exceeds cap", "not probed"}, "last error read in the first two connection Closes, and no third Close")
 		require(t, !first && !second && conn.socketCalls() == [3]int{0, 0, 2} && p.snapshotState().LastError == "message exceeds cap" && !directWriteRefused(p),
 			"two re-requests refused by the message size cap: sent=%v,%v write deadlines, writes and closes %v, lastError=%q, direct refusal %v; want no send, one Close each, the cap text, no refusal",
 			first, second, conn.socketCalls(), p.snapshotState().LastError, directWriteRefused(p))
@@ -1340,6 +1345,8 @@ func testBlockRetryRetirementUnwind(t *testing.T, hash [32]byte, tc blockRetryRe
 		slot = armBlockRetrySlot(t, p, hash, notify, time.Now())
 		close(notify)
 		waitBlockRetryDone(t, slot, "waiter that exits in the body retirement")
+		p.retryMu.Lock() // the waiter's exit section has released the retry mutex
+		p.retryMu.Unlock()
 	}
 	if tc.writeUnwinds {
 		require(t, !directRetry(t, p, hash), "re-request after the double unwind with no frame error completed a send")

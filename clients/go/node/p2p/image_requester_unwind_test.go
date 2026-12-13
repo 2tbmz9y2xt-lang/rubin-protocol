@@ -190,9 +190,9 @@ func testImageUnwindWrite(t *testing.T, skip int, goexit bool) {
 	block, discovery, session := body.currentAttempt(bodyHash(1)), body.activeDiscovery(0), f.peers[0].bodySession
 	owned := body.owners(bodyRound, 0)
 	require(t, block != nil && discovery != nil && owned.current == 1 && owned.discoveries == 1 && session.transport == f.peers[0] && owned.perPeer == bodyUsage(1, 1, 1, 1, 0), "body owners on the session before the write: %+v", owned)
-	before := f.conns[0].socketCalls()
+	before, prefix := f.conns[0].socketCalls(), wire.bytes()
 	wire.mu.Lock()
-	wire.sent, wire.panicNext, wire.panicSkip = nil, imageUnwindSentinel, skip
+	wire.panicNext, wire.panicSkip = imageUnwindSentinel, skip
 	if goexit {
 		wire.panicNext = imageGoexit
 	}
@@ -211,7 +211,7 @@ func testImageUnwindWrite(t *testing.T, skip int, goexit bool) {
 		"body owners of the session after the interrupted write: retired mark=%v, transport detached and both retired=%v, %+v; want none current", f.peers[0].bodyRetired.Load(), detached, owned)
 	requireEqual(t, ends, [2]error{errBodyDisconnected, errBodyDisconnected}, "ends of the block assignment and the discovery")
 	require(t, block.ref.Load() == nil && discovery.ref.Load() == nil && isClosed(block.stopWatch) && isClosed(discovery.stopWatch), "retired body owners kept a reference or a running watcher")
-	f.requireFirstHeaderOnly(t, 0, skip == 1)
+	f.requireFirstHeaderOnlyAfter(t, 0, prefix, skip == 1)
 	f.requireCurrentAfterUnwind(t, round, f.instance(1), [2]uint64{1, 1})
 	f.requireUsage(t, round, 0, imageUsage(1, 2, 2, 2, 0), imageUsage(1, 2, 2, 2, 0), "after the request refused behind the interrupted write")
 	f.refused(t, round, context.Background(), 1, 1, errImageAssignmentCurrent)

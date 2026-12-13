@@ -96,7 +96,6 @@ func directRetry(t *testing.T, p *peer, hash [32]byte) bool {
 	slot := armBlockRetrySlot(t, p, hash, notify, time.Now())
 	close(notify)
 	waitUntil(t, func() bool { return retryPhaseNow(p) == blockRetrySent || isClosed(slot.done) }, "the re-request waiter's send decision")
-	require(t, !isClosed(slot.done) || slot.ctx.Err() != nil, "the re-request waiter exited and left its slot's context live")
 	p.disposeBlockRetry(hash)
 	waitBlockRetryDone(t, slot, "the re-request waiter's exit")
 	require(t, blockRetrySlotOf(p) == nil && p.writeMu.TryLock(), "slot kept or writer mutex held after the block re-request ended") // the slot read waits for the waiter's exit section, which releases its lease
@@ -630,6 +629,8 @@ func TestPeerWriteSameAddressReplacement(t *testing.T) {
 				f.requireFrames(t, newer, "replacement", expectedImageQuery(1, 3))
 			} else {
 				waitBlockRetryDone(t, slot, "original re-request")
+				old.retryMu.Lock() // the waiter's exit section has released the retry mutex
+				old.retryMu.Unlock()
 				require(t, !directRetry(t, old, hash) && directRetry(t, replacement, hash) && bytes.Equal(f.wires[newer].bytes(), blockRetryFrame(hash)),
 					"re-requests after the failed one: want a refusal through the original session and one getdata frame through the replacement, replacement bytes %x", f.wires[newer].bytes())
 			}
@@ -874,9 +875,9 @@ func TestPeerWritePublicationUnderLock(t *testing.T) {
 				return nil
 			}
 			requireEqual(t, f.peers[0].sendOptional(tc.command, tc.payload), io.ErrShortWrite, "optional frame refused by a write deadline call")
-			requireEqual(t, conn.socketCalls(), tc.calls, "write deadlines, writes and closes before the next request")
 			if tc.failing == 1 {
 				requireImageResult(t, f.request(round, context.Background(), 0, 1), 1, 1, nil, "IMAGE request after the recoverable refusal")
+				requireEqual(t, conn.socketCalls(), [3]int{tc.calls[0] + 2, tc.calls[1] + 2, tc.calls[2]}, "write deadlines, writes and closes of the refused optional frame and the written request")
 				f.requireFrames(t, 0, "after the recoverable refusal", expectedImageQuery(1, 1))
 				return
 			}

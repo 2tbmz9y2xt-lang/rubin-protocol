@@ -824,6 +824,12 @@ func checkImageReplyAgainstRefusal(t *testing.T, probe, replyFirst bool) {
 		next = 5
 	}
 	perPeer, global := f.usage(r, 0)
+	admitted := next - 1 // this session's taken, sibling and parked requests, and query(4, 4) when refused first
+	units := func(v imageUnitVector) [5]uint64 {
+		return [5]uint64{v[unitCurrentAssignments], v[unitDistinctStarts], v[unitSourceAttempts], v[unitAdmittedRequests], v[unitPendingNetworkBytes]}
+	}
+	requireEqual(t, [2][5]uint64{units(perPeer), units(global)}, [2][5]uint64{{1, admitted, admitted, admitted, 0}, {1, admitted, admitted + 1, admitted + 1, 0}},
+		"current assignments, distinct starts, source attempts, admitted requests and pending bytes on this session and globally after the refusal")
 	for _, unit := range []int{unitDistinctStarts, unitSourceAttempts, unitAdmittedRequests} {
 		perPeer[unit]++
 		global[unit]++
@@ -845,7 +851,7 @@ func checkImageReplyAgainstRefusal(t *testing.T, probe, replyFirst bool) {
 	before = peerDump(p)
 	require(t, !directRetry(t, p, hash), "re-request for the same hash behind the failed optional frame completed a send")
 	requireSameDump(t, peerDump(p), before, "peer after the refused re-request")
-	requireEqual(t, f.conns[0].socketCalls(), calls, "write deadlines, writes and closes after the refused request and the refused re-request")
+	requireEqual(t, f.conns[0].socketCalls(), [3]int{calls[0] + 1, calls[1] + 1, calls[2]}, "write deadlines, writes and closes of the failed optional frame, the refused request and the refused re-request")
 	take(1, earlier)
 	if replyFirst {
 		take(0, q)
@@ -910,6 +916,7 @@ func testImageVerifiedProbeAcrossFailedWrite(t *testing.T, unwinds bool) {
 			panic(imageUnwindSentinel)
 		}
 	})}
+	closeResult := f.receiveInClose(f.workers[0], r, q.StartKey)
 	send := f.parkReplySend(r, t.Context(), 0, q, hash, func() error { return writeErr })
 	defer send.release()
 	payload, read := replyChunkBytes(q, nil, nil, nil, nil), f.workers[0].wire.readBytes.Load()
@@ -933,6 +940,7 @@ func testImageVerifiedProbeAcrossFailedWrite(t *testing.T, unwinds bool) {
 		return
 	}
 	requireEqual(t, report, any(imageResult{q: q}), "probe its verified reply completed")
+	requireReplyResult(t, closeResult.got, closeResult.err, ImageResult{}, context.Canceled)
 	f.requireToken(f.takeEmptyRange(r, q, true), r, 0, hash, true)
 	f.requireEmpty(r, 1, errImageNoAssignment)
 }
@@ -2649,6 +2657,25 @@ func testImageReplyAcrossFailedWrite(t *testing.T) {
 	}
 }
 
+// receiveInClose reads Receive for start with a canceled context in the first Close of w's connection, when the
+// requester mutex is free there.
+func (f *imageReplyFixture) receiveInClose(w imageReplyPeer, r *ImageRound, start [36]byte) *receivedInClose {
+	got := &receivedInClose{err: errImageNoResult}
+	w.conn.mu.Lock()
+	w.conn.closeHook = sync.OnceFunc(func() {
+		if !strings.Contains(heldLocks(w.current), "image requester") {
+			got.got, got.err = f.receiveReplyRaw(r, start)
+		}
+	})
+	w.conn.mu.Unlock()
+	return got
+}
+
+type receivedInClose struct {
+	got ImageResult
+	err error
+}
+
 // checkImageReplyAcrossFailedWrite completes a request by its reply inside its payload Write, then fails that Write and
 // reads, inside the first read of the error text, Receive for its start and the round's pending and holder bytes. The
 // session's reader is held on a later frame, so the session outlives the close.
@@ -2684,6 +2711,7 @@ func checkImageReplyAcrossFailedWrite(t *testing.T, tc imageFailedWriteReplyCase
 		}
 	}}
 	prior := p.conn.socketCalls()
+	closeResult := f.receiveInClose(p, r, q.StartKey)
 	send := f.parkReplySend(r, t.Context(), 0, q, hash, func() error { return writeErr })
 	defer send.release()
 	command, payload, held, want := replyChunk, replyChunkBytes(q, nil, nil, nil, nil), uint64(128), imageOutcome{}
@@ -2726,6 +2754,7 @@ func checkImageReplyAcrossFailedWrite(t *testing.T, tc imageFailedWriteReplyCase
 		return
 	}
 	requireEqual(t, report, any(imageResult{q: q}), "request its reply completed")
+	requireReplyResult(t, closeResult.got, closeResult.err, ImageResult{}, context.Canceled)
 	switch {
 	case tc.holderFull:
 		requireReplyNoRange(t, f.requireReceive(r, q, "", errImageHolderLimit))
