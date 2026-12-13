@@ -67,31 +67,42 @@ func (i *Intent) SetTarget(t Target) {
 	copy(i[workStart:targetEnd], t.CumulativeChainwork[:])
 }
 
-// InitialDestination projects an empty PARTIAL checkpoint. The two intent
-// copies must match, and the retained context and target must agree with the
-// outer target. Zero means absent or invalid, never a Store identity. The
-// application codec still owns intent and checkpoint semantics.
-func InitialDestination(intent, checkpoint []byte, profile byte, archive bool, outer Target) [32]byte {
+// InitialDestination projects an empty PARTIAL checkpoint. A supplied carrier
+// must match the ordinary intent exactly. A nil carrier requires an ECONOMY
+// or RETAINED_OLD replacement. The embedded context and target must agree with
+// the outer target. Zero means absent or invalid, never a Store identity.
+// The application codec still owns intent and checkpoint semantics.
+func InitialDestination(carrier, checkpoint []byte, profile byte, archive bool, outer Target) [32]byte {
 	tail := 2 // empty right-edge count
 	if archive {
 		tail += 8 // initial q=0
 	}
-	if len(intent) != IntentBytes || len(checkpoint) != PrefixBytes+tail {
+	if len(checkpoint) != PrefixBytes+tail {
 		return [32]byte{}
 	}
 	p := (*Prefix)(checkpoint)
-	if !initialHeader(p, intent, profile) || !initialCounts(p, checkpoint[PrefixBytes:]) {
+	if !initialHeader(p, carrier, profile) || !initialCounts(p, checkpoint[PrefixBytes:]) {
 		return [32]byte{}
 	}
 	id := *p.Destination()
-	if id != [32]byte(intent[IntentDatabaseOffset:]) || !(*Intent)(intent).matchesTarget(outer) {
+	intent := (*Intent)(p.Intent())
+	if id != [32]byte(intent[IntentDatabaseOffset:]) || !intent.matchesTarget(outer) {
 		return [32]byte{}
 	}
 	return id
 }
 
-func initialHeader(p *Prefix, intent []byte, profile byte) bool {
-	return [3]byte(p[:]) == [3]byte{1, 1, 0} && [5]byte(intent) == [5]byte{1, 0, 0, profile, 1} && [IntentBytes]byte(intent) == [IntentBytes]byte(p.Intent())
+// initialHeader binds the embedded intent form to carrier presence.
+func initialHeader(p *Prefix, carrier []byte, profile byte) bool {
+	i := (*Intent)(p.Intent())
+	if [3]byte(p[:]) != [3]byte{1, 1, 0} || [3]byte{i[0], i[3], i[4]} != [3]byte{1, profile, 1} {
+		return false
+	}
+	if carrier == nil {
+		return i[1] == 1 && (i[2] == 1 || i[2] == 2)
+	}
+	ordinary := [2]byte(i[1:]) == [2]byte{}
+	return ordinary && len(carrier) == IntentBytes && *(*Intent)(carrier) == *i
 }
 
 func initialCounts(p *Prefix, tail []byte) bool {
