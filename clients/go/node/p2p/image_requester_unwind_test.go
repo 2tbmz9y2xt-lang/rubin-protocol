@@ -600,8 +600,10 @@ func testImageFailedWriteUnwinds(t *testing.T) {
 		parked := goTakeImage(round, t.Context(), 1)
 		synctest.Wait()
 		requireImageWaiting(t, parked, "Receive on the start of the request inside its write")
-		inClose, releaseClose := make(chan struct{}), make(chan struct{})
-		f.onClose(0, func() { close(inClose); <-releaseClose })
+		inClose, held := make(chan struct{}), make(chan struct{})
+		releaseClose := sync.OnceFunc(func() { close(held) })
+		defer releaseClose() // a failed check must not leave the request inside its close
+		f.onClose(0, func() { close(inClose); <-held })
 		stall.release <- syscall.EPIPE
 		requireChannelClosed(t, inClose, "close by the failed request")
 		synctest.Wait()
@@ -616,7 +618,7 @@ func testImageFailedWriteUnwinds(t *testing.T) {
 		indexed := f.peers[0].imageSession.currentByID[1]
 		req.mu.Unlock()
 		require(t, indexed == earlier && f.instance(2) == earlier, "earlier assignment with the failed request's close held: indexed by ID=%v current=%v, want both", indexed == earlier, f.instance(2) == earlier)
-		close(releaseClose)
+		releaseClose()
 		requireImageResult(t, awaitImageResult(t, pending, "request whose write fails"), 2, 1, syscall.EPIPE, "request whose write fails")
 	}))
 }
