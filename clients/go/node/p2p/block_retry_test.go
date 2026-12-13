@@ -1007,35 +1007,13 @@ func TestBlockRetrySend(t *testing.T) {
 			requireReturned(t, lifecycleClose(p.service), "Close")
 		})
 	}
-	t.Run("exit_in_body_retirement_after_write_error", func(t *testing.T) {
-		f := newBodyTestFixture(t, 0)
-		f.round(t, bodyTestLimits(), 0)
-		round := f.imageTestFixture.round(t, imageTestLimits(), 0)
-		p := f.peers[0]
-		blockRetryService(t, f.s)
-		f.wires[0].armStallAfter(0).release <- syscall.EPIPE
-		notify, exited, lastAtClose := make(chan struct{}), false, "not probed"
-		f.clock.onReadFrom(".(*Service).sampleBodyCutoff", func(time.Time) time.Time { exited = true; runtime.Goexit(); return time.Time{} })
-		f.onClose(0, func() { lastAtClose = observePeer(p).own.LastError })
-		leases := f.leases()
-		slot := armBlockRetrySlot(t, p, hash, notify, time.Now())
-		close(notify)
-		waitBlockRetryDone(t, slot, "waiter that exits in the body retirement")
-		p.retryMu.Lock()
-		current, phase := p.retry, slot.phase
-		p.retryMu.Unlock()
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		next := requestWithin(lifecycleWatchdog/2, round, ctx, f.ids[0], 1, imageTestByteLimit)
-		requireImageResult(t, next, 1, 1, net.ErrClosed, "IMAGE request after the re-request exited in the body retirement")
-		require(t, exited, "the re-request did not reach the body retirement that exits")
-		requireEqual(t, lastAtClose, syscall.EPIPE.Error(), "last error read from the connection Close")
-		require(t, current == nil && phase == blockRetryWaiting && f.leases() == leases, "slot=%v phase=%d leases=%d, want no slot, WAITING, %d leases", current != nil, phase, f.leases(), leases)
-		requireEqual(t, f.conns[0].socketCalls(), [3]int{1, 1, 1}, "write deadlines, writes and closes after the IMAGE request")
-		f.requireFault(t, 0, 1, syscall.EPIPE.Error(), "after the IMAGE request")
-		require(t, p.writeMu.TryLock(), "writer mutex held after the re-request exited in the body retirement")
-		p.writeMu.Unlock()
-	})
+	for _, textExits := range []bool{false, true} {
+		name := "exit_in_body_retirement_after_write_error"
+		if textExits {
+			name = "exit_in_body_retirement_then_in_the_error_text_read"
+		}
+		t.Run(name, func(t *testing.T) { testBlockRetryRetirementExit(t, hash, textExits) })
+	}
 	t.Run("terminal_at_wake", func(t *testing.T) {
 		h := newTestHarness(t, 1, "127.0.0.1:0", nil)
 		latchDAHarness(t, h, newTestHarness(t, 2, "127.0.0.1:0", nil))
@@ -1244,4 +1222,42 @@ func TestBlockRetryPeerExit(t *testing.T) {
 		require(t, closes == 1 && len(written) == 0 && blockRetrySlotOf(p) == nil, "closes=%d written=%d slot=%v, want one Close from the first finish only", closes, len(written), blockRetrySlotOf(p) != nil)
 		requireReturned(t, lifecycleClose(p.service), "Close")
 	})
+}
+
+// testBlockRetryRetirementExit fails the re-request's write with a broken pipe and exits its waiter in the body
+// retirement and, with textExits, again in the first read of the error text.
+func testBlockRetryRetirementExit(t *testing.T, hash [32]byte, textExits bool) {
+	f := newBodyTestFixture(t, 0)
+	f.round(t, bodyTestLimits(), 0)
+	round := f.imageTestFixture.round(t, imageTestLimits(), 0)
+	p := f.peers[0]
+	blockRetryService(t, f.s)
+	var cause error = syscall.EPIPE
+	want, textReads := syscall.EPIPE.Error(), 0
+	if textExits {
+		cause, want = &imageTextHookError{func() { textReads++; runtime.Goexit() }}, ""
+	}
+	f.wires[0].armStallAfter(0).release <- cause
+	notify, exited, lastAtClose := make(chan struct{}), false, "not probed"
+	f.clock.onReadFrom(".(*Service).sampleBodyCutoff", func(time.Time) time.Time { exited = true; runtime.Goexit(); return time.Time{} })
+	f.onClose(0, func() { lastAtClose = observePeer(p).own.LastError })
+	leases := f.leases()
+	slot := armBlockRetrySlot(t, p, hash, notify, time.Now())
+	close(notify)
+	waitBlockRetryDone(t, slot, "waiter that exits in the body retirement")
+	p.retryMu.Lock()
+	current, phase := p.retry, slot.phase
+	p.retryMu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	next := requestWithin(lifecycleWatchdog/2, round, ctx, f.ids[0], 1, imageTestByteLimit)
+	requireImageResult(t, next, 1, 1, net.ErrClosed, "IMAGE request after the re-request exited in the body retirement")
+	require(t, exited, "the re-request did not reach the body retirement that exits")
+	requireEqual(t, lastAtClose, want, "last error read from the connection Close")
+	require(t, current == nil && phase == blockRetryWaiting && f.leases() == leases, "slot=%v phase=%d leases=%d, want no slot, WAITING, %d leases", current != nil, phase, f.leases(), leases)
+	requireEqual(t, f.conns[0].socketCalls(), [3]int{1, 1, 1}, "write deadlines, writes and closes after the IMAGE request")
+	f.requireFault(t, 0, 1, want, "after the IMAGE request")
+	require(t, !textExits || textReads == 1, "error text read %d times, want once", textReads)
+	require(t, p.writeMu.TryLock(), "writer mutex held after the re-request exited in the body retirement")
+	p.writeMu.Unlock()
 }

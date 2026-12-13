@@ -587,6 +587,8 @@ func testImageFailedWriteUnwinds(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) { testImageRetirementUnwindAfterFrameError(t, tc) })
 	}
+	t.Run("panic in the body retirement, then panic in the error text read", func(t *testing.T) { testImageDoubleUnwind(t, false) })
+	t.Run("panic in the body retirement, then Goexit in the error text read", func(t *testing.T) { testImageDoubleUnwind(t, true) })
 	t.Run("pending bytes released before the failed write's error is recorded", testImagePendingBeforeLastError)
 	for _, unwinds := range []bool{false, true} {
 		name := "pending bytes of a request ended during its write released before the error is recorded"
@@ -1057,4 +1059,43 @@ func testImageRefusalAfterFailedWrite(t *testing.T, tc imageRefusalCase) {
 	f.admitted(t, round, context.Background(), 1, 1, 1)
 	f.requireFrames(t, 1, "request for the failed write's start on the other session", expectedImageQuery(1, 1))
 	requireReturned(t, lifecycleClose(f.s), "Close")
+}
+
+// imageDiagnosticSentinel is the panic value of an error text read that unwinds.
+const imageDiagnosticSentinel = "image test diagnostic unwind"
+
+// testImageDoubleUnwind fails the request's write on the connection, panics in the body retirement that follows and,
+// while that panic unwinds, panics or exits again in the first read of the error text.
+func testImageDoubleUnwind(t *testing.T, textGoexit bool) {
+	f := newBodyTestFixture(t, 0, 0)
+	f.round(t, bodyTestLimits(), 0)
+	round := f.imageTestFixture.round(t, imageTestLimits(), 0, 1)
+	reads, retired := 0, false
+	writeErr := &imageTextHookError{func() {
+		reads++
+		if textGoexit {
+			runtime.Goexit()
+		}
+		panic(imageDiagnosticSentinel)
+	}}
+	f.wires[0].armStallAfter(0).release <- writeErr
+	f.clock.onReadFrom(".(*Service).sampleBodyCutoff", func(time.Time) time.Time { retired = true; panic(imageUnwindSentinel) })
+	atClose := make(chan imageUnwindClose, 1)
+	f.onClose(0, func() { atClose <- f.unwindCloseSnapshot(round) })
+	leases := f.leases()
+	report := awaitImageResult(t, f.goRecovered(round, context.Background(), 0, 1), "request whose write failed")
+	want := any(imageDiagnosticSentinel)
+	if textGoexit {
+		want = imageGoexit
+	}
+	requireEqual(t, report, want, "unwind seen by the request's caller")
+	require(t, retired && reads == 1, "body retirement reached=%v, error text reads=%d; want reached and one read", retired, reads)
+	requireEqual(t, f.leases(), leases, "Service leases after the report")
+	requireImageResult(t, f.request(round, context.Background(), 0, 2), 2, 2, net.ErrClosed, "request after the double unwind")
+	requireEqual(t, f.conns[0].socketCalls(), [3]int{1, 1, 1}, "write deadlines, writes and closes after the next request")
+	requireEqual(t, awaitImageResult(t, atClose, "close by the failed write"), imageUnwindClose{leases: leases + 1}, "pending bytes, Service leases and last error in the close by the failed write")
+	f.requireFault(t, 0, 1, "", "after the next request")
+	require(t, f.peers[0].writeMu.TryLock(), "writeMu held after the double unwind")
+	f.peers[0].writeMu.Unlock()
+	f.admitted(t, round, context.Background(), 1, 1, 1)
 }
