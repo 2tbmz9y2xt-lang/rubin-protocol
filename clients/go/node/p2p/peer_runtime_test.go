@@ -729,8 +729,11 @@ func TestPeerWritePublicationUnderLock(t *testing.T) {
 	})
 	closedClose := &net.OpError{Op: "close", Net: "tcp", Err: net.ErrClosed}
 	failedClose := &net.OpError{Op: "close", Net: "tcp", Source: stubAddr("192.0.2.1:4001"), Addr: stubAddr("192.0.2.40:9"), Err: os.NewSyscallError("close", syscall.EIO)}
-	for _, tc := range [][2]any{{"IMAGE request", closedClose}, {"block re-request", closedClose}, {"IMAGE request", failedClose}, {"block re-request", failedClose}} {
-		owner, closeErr := tc[0].(string), tc[1].(*net.OpError)
+	for _, tc := range []struct {
+		owner    string
+		closeErr *net.OpError
+	}{{"IMAGE request", closedClose}, {"block re-request", closedClose}, {"IMAGE request", failedClose}, {"block re-request", failedClose}} {
+		owner, closeErr := tc.owner, tc.closeErr
 		t.Run("first write deadline call of the "+owner+" fails, close fails with "+closeErr.Err.Error(), func(t *testing.T) {
 			f, round := newImageRound(t, 1, 0)
 			blockRetryService(t, f.s)

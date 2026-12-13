@@ -597,11 +597,12 @@ func testImageFailedWriteUnwinds(t *testing.T) {
 			f, limits := newImageTestFixture(t, 2), imageTestLimits(24*time.Hour, 48*time.Hour)
 			limits.Global.PendingNetworkBytes = 120
 			round, ctx := f.round(t, limits, 0, 1), newImageHookCtx()
-			gone, cancel := context.WithCancel(context.Background())
+			live := context.Background()
+			gone, cancel := context.WithCancel(live)
 			cancel()
 			inError, taken := imageResult{err: errImageNoResult}, imageResult{err: errImageNoResult}
 			writeErr := &imageTextHookError{sync.OnceFunc(func() {
-				inError = requestWithin(lifecycleWatchdog/2, round, context.Background(), f.ids[1], 2, imageTestByteLimit)
+				inError = requestWithin(lifecycleWatchdog/2, round, live, f.ids[1], 2, imageTestByteLimit)
 				taken = takeImage(round, gone, 1)
 				if unwinds {
 					panic(imageUnwindSentinel)
