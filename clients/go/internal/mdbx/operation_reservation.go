@@ -110,6 +110,11 @@ type OperationAccount struct {
 	shared *operationAccountState
 }
 
+// IsLaneOperationV1 reports whether a was created for LaneOperation (ceiling LaneMaxBytes); it does not check whether a is still open.
+func (a *OperationAccount) IsLaneOperationV1() bool {
+	return a != nil && a.shared != nil && a.shared.ceiling == LaneMaxBytes
+}
+
 // PrecheckV1 funds a fresh TreeOperation once. Subsequent claims share bytes
 // until account close and the last admitted claim have both completed.
 func (a *OperationAccount) PrecheckV1(bytes uint64) error {

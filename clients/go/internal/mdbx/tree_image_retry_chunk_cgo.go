@@ -429,6 +429,28 @@ type retryMemberV1 struct {
 	counters TreeRoleCountersV1
 }
 
+// TreeImageRetryCountersV1 checks the decoded size and count before the binding read.
+func TreeImageRetryCountersV1(size, count uint64) bool {
+	return retryCounterSizeOKV1(size, count)
+}
+
+// TreeImageRetryBindingV1 checks a decoded active binding against its counters, role and original allocation.
+func TreeImageRetryBindingV1(root RootBindingV1, counters TreeRoleCountersV1, role TreeRoleSelectorV1, nextID uint64) bool {
+	if !retryBindingFeasibleV1(&root, &counters) {
+		return false
+	}
+	ref, ok := treePairConditionalV1(&treeRoleBoundV1{role: role, binding: root})
+	return ok && retryImportPossibleV1(ref, &root, nextID)
+}
+
+// TreeImageRetryPairV1 checks admitted CURRENT and LAG metadata without resolving import evidence.
+func TreeImageRetryPairV1(current RootBindingV1, currentCounters TreeRoleCountersV1, lag RootBindingV1, lagCounters TreeRoleCountersV1) bool {
+	cur := retryMemberV1{treeRoleBoundV1{role: TreeRoleCurrentV1, binding: current}, currentCounters}
+	prev := retryMemberV1{treeRoleBoundV1{role: TreeRoleLagV1, binding: lag}, lagCounters}
+	_, err := retryPairReferenceV1(&cur, &prev)
+	return err == nil
+}
+
 // Classify durable defects before comparing the proposed origin or resolving evidence.
 func (e *treePublicEntryV1) admitRetryRowsV1(budget *treePairReadBudgetV1, roles *treeRetryRolesV1) (bool, error) {
 	if infra, err := e.checkRetryIdentityV1(budget); err != nil {
