@@ -98,10 +98,11 @@ func initialHeader(p *Prefix, carrier []byte, profile byte) bool {
 	if [3]byte(p[:]) != [3]byte{1, 1, 0} || [3]byte{i[0], i[3], i[4]} != [3]byte{1, profile, 1} {
 		return false
 	}
+	form := [2]byte(i[1:])
 	if carrier == nil {
-		return i[1] == 1 && (i[2] == 1 || i[2] == 2)
+		return form == [2]byte{1, 1} || form == [2]byte{1, 2}
 	}
-	ordinary := [2]byte(i[1:]) == [2]byte{}
+	ordinary := form == [2]byte{}
 	return ordinary && len(carrier) == IntentBytes && *(*Intent)(carrier) == *i
 }
 

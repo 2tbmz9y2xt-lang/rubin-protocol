@@ -3083,13 +3083,20 @@ func TestTreeImageEntryReplacementV1(t *testing.T) {
 		flag, mode byte
 		commit     bool
 	}{
-		{"pruned-economy", 1, 1, 1, true}, {"pruned-retained", 1, 1, 2, true},
-		{"archive-economy", 2, 1, 1, true}, {"archive-retained", 2, 1, 2, true},
-		{"supplied", 1, 1, 1, false}, {"unknown-flag", 1, 2, 1, false},
-		{"missing-mode", 1, 1, 0, false}, {"unknown-mode", 1, 1, 3, false},
-		{"destination", 1, 1, 1, false}, {"foreign", 1, 1, 1, false},
-		{"profile", 1, 1, 1, false}, {"context", 1, 1, 1, false},
-		{"target", 1, 1, 1, false}, {"nonzero-q", 2, 1, 1, false},
+		{"pruned-economy", 1, 1, 1, true},
+		{"pruned-retained", 1, 1, 2, true},
+		{"archive-economy", 2, 1, 1, true},
+		{"archive-retained", 2, 1, 2, true},
+		{"supplied", 1, 1, 1, false},
+		{"unknown-flag", 1, 2, 1, false},
+		{"missing-mode", 1, 1, 0, false},
+		{"unknown-mode", 1, 1, 3, false},
+		{"destination", 1, 1, 1, false},
+		{"foreign", 1, 1, 1, false},
+		{"profile", 1, 1, 1, false},
+		{"context", 1, 1, 1, false},
+		{"target", 1, 1, 1, false},
+		{"nonzero-q", 2, 1, 1, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, err := DecodeTreeAuthorityV1(tiQualified(t, tc.profile))
