@@ -4069,3 +4069,156 @@ func tiFinalBindingOrderV1(t *testing.T, variant string) {
 	}
 	tiVerifyReopenEmpty(t, path, id, k0, k1, k3)
 }
+
+func TestTreeImageEntryFirstCensusV1(t *testing.T) {
+	for _, mode := range []uint32{0, 14, 13, 7, 3} {
+		for _, site := range []string{"extra-counter", "target-binding", "outside-ranges", "changed-identity", "headers"} {
+			t.Run(fmt.Sprintf("phase%d/%s", mode, site), func(t *testing.T) {
+				f := tiPrunedInstallV1(t)
+				rank := uint8(0)
+				var key, value []byte
+				switch site {
+				case "extra-counter":
+					key, value = tiMetaKey9(0x10, 9), make([]byte, 16)
+				case "target-binding":
+					key, value = tiMetaKey9(0x11, 3), tiPreGenesisBinding(t, f.id, [32]byte{1}, [32]byte{2})
+				case "changed-identity":
+					key, value = []byte{3}, bytes.Repeat([]byte{9}, 32)
+				case "headers":
+					h := [32]byte{0x93}
+					rank, key, value = 3, h[:], []byte{0x7f}
+				case "outside-ranges":
+					rank, key, value = 2, tiMetaKey9(0, 9)[1:], []byte{0x7f}
+				}
+				var auth []byte
+				switch {
+				case mode == 0:
+					treeNativeSeed(t, f.store, rank, key, value)
+					ev, err := FixtureSelectedDamage(f.store, f.owner, SelectedDamageProbeOnly, 0, nil, func() {
+						f.out = tircCallPublicationV1(f.store, f.owner, 1, f.pub)
+					})
+					entryTerminalV1(t, f.store, f.owner, f.out, CommitTruthOld, UpdateStagePrewrite)
+					mustEnvironment(t, err)
+					treeNativeIntegrity(t, f.out.r.err, operationUpdate, nil)
+					if f.passes != 0 || ev.BeginWrite != 0 || ev.Commits != 0 || ev.OldAborts != 1 {
+						t.Fatal(f.passes, ev)
+					}
+				case rank != 0:
+					phase := mode
+					if mode == 3 {
+						phase = 6
+					}
+					auth, _ = tiCensusDriftV1(t, f, f.store, phase, rank, key)
+				default:
+					ev, err := fixtureImageMetaFaultV1(f.store, mode, key, value, f.run)
+					entryDriftOutcomeV1(t, f.store, f.owner, f.out, mode, ev, err)
+					if mode == 3 {
+						auth = f.pub.Authority
+					}
+				}
+				if mode == 13 {
+					value = nil
+					if site == "changed-identity" {
+						value = f.id[:]
+					}
+				}
+				var targets [2][]byte
+				if site == "target-binding" {
+					targets[0] = value
+				}
+				rows := []fixtureRawRow{{TreeSchemaV1DBIs()[rank], key, value}}
+				if rank == 3 {
+					rows = append(rows, fixtureRawRow{TreeSchemaV1DBIs()[2], key, nil})
+				}
+				tiTargetDiskV1(t, f.path, auth, targets, rows...)
+			})
+		}
+	}
+}
+
+func entryRefuseOpenV1(t *testing.T, path string, id [32]byte) {
+	t.Helper()
+	r, err := OpenTreeV1(path, environmentConfig(), id)
+	if r != nil {
+		t.Fatal("factory accepted damaged catalog")
+	}
+	treeNativeIntegrity(t, err, operationOpen, nil)
+}
+
+func TestTreeImageEntryMainOriginalV1(t *testing.T) {
+	for _, site := range []string{"replay", "funding", "rename"} {
+		t.Run(site, func(t *testing.T) {
+			s, path, id := treeNativeStore(t)
+			o := reservationOwner(t, MinReservationLimit)
+			if site == "rename" {
+				mustEnvironment(t, fixtureImageRenameNodeV1(s))
+			} else {
+				mustEnvironment(t, fixtureSeedPrefixRawRow(tiCatalogArmV1(t, s), TreeSchemaV1DBIs()[0], []byte("unowned-catalog-row"), []byte{0x7f}))
+			}
+			hold := uint64(1)
+			if site == "funding" {
+				hold = LaneMaxBytes - 1
+			}
+			pub := tiFirstInstallPub(tiQualified(t, StorageProfilePrunedV1), tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), nil)
+			replays := 0
+			pub.Replay = func(*Reader, func(TreeImageRecordV1) error) error {
+				replays++
+				return errors.New("unexpected replay on invalid catalog")
+			}
+			var out tiOutcome
+			var obs PairReadObservation
+			var obsErr error
+			ev, err := FixtureSelectedDamage(s, o, SelectedDamageProbeOnly, 0, nil, func() {
+				obs, obsErr = FixturePairReadObservation(s, nil, func() { out = tircCallPublicationV1(s, o, hold, pub) })
+			})
+			entryTerminalV1(t, s, o, out, CommitTruthOld, UpdateStagePrewrite)
+			treeNativeIntegrity(t, out.r.err, operationUpdate, nil)
+			mustEnvironment(t, errors.Join(err, obsErr))
+			// A measured wrong count on the initial read wins immediately: no name read
+			// (in particular the last-name lookup) can replace that first result.
+			want := uint64(4)
+			if site == "rename" {
+				want += 9
+			}
+			if obs.Gets != want {
+				t.Fatalf("original gets=%d want %d", obs.Gets, want)
+			}
+			if replays != 0 || ev.BeginWrite != 0 || ev.Commits != 0 || ev.OldAborts != 1 {
+				t.Fatal(ev)
+			}
+			entryRefuseOpenV1(t, path, id)
+		})
+	}
+}
+
+func TestTreeImageEntryAbsentDispatchV1(t *testing.T) {
+	for _, site := range []string{"intact", "surplus", "bad-descriptor"} {
+		damage := site != "intact"
+		t.Run(site, func(t *testing.T) {
+			s, _, id := treeNativeStore(t)
+			o := reservationOwner(t, MinReservationLimit)
+			if damage {
+				mustEnvironment(t, fixtureSeedPrefixRawRow(tiCatalogArmV1(t, s), TreeSchemaV1DBIs()[0], []byte("unowned-catalog-row"), []byte{0x7f}))
+			}
+			replays := 0
+			pub := tiFirstInstallPub(tircEncode(t, tircChunkOld()), tiCgoStream(t, id, [32]byte{1}, [32]byte{2}), &replays)
+			if site == "bad-descriptor" {
+				pub.RecordLimit = 0
+			}
+			var out tiOutcome
+			ev, err := FixtureSelectedDamage(s, o, SelectedDamageProbeOnly, 0, nil, func() { out = tircCallPublicationV1(s, o, 1, pub) })
+			if site == "surplus" {
+				entryTerminalV1(t, s, o, out, CommitTruthOld, UpdateStagePrewrite)
+				treeNativeIntegrity(t, out.r.err, operationUpdate, nil)
+			} else {
+				tiNextPlannerV1(t, s, o)
+				out.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
+				tiInvalidBatch(t, out.r.err)
+			}
+			mustEnvironment(t, err)
+			if replays != 0 || ev.BeginWrite != 0 || ev.Commits != 0 || ev.OldAborts != 1 {
+				t.Fatal(replays, ev)
+			}
+		})
+	}
+}
