@@ -147,9 +147,9 @@ func observePeer(p *peer) (got peerObservation) {
 	return got
 }
 
-// peerNeighbours is what a refused or failed direct sender leaves alone on p: its state and quality, a block re-request
+// peerNeighbors is what a refused or failed direct sender leaves alone on p: its state and quality, a block re-request
 // slot armed by another event, the budget lease of a compact request and the IMAGE session's transport.
-type peerNeighbours struct {
+type peerNeighbors struct {
 	peerObservation
 	slot             *blockRetrySlot
 	sent, live       bool
@@ -158,7 +158,7 @@ type peerNeighbours struct {
 	sessionTransport *peer
 }
 
-func observeNeighbours(p *peer) (got peerNeighbours) {
+func observeNeighbors(p *peer) (got peerNeighbors) {
 	got.peerObservation = observePeer(p)
 	p.retryMu.Lock()
 	if got.slot = p.retry; got.slot != nil {
@@ -333,10 +333,18 @@ func heldLocks(p *peer) (held string) {
 			Unlock()
 		}
 	}{
-		{"writer", &p.writeMu}, {"state", &p.stateMu}, {"compact", &p.compactMu}, {"retry", &p.retryMu},
-		{"peers", &p.service.peersMu}, {"quota", &p.service.peerQuotaLocksMu}, {"lifecycle", &p.service.lifecycleMu},
-		{"dial", &p.service.dialMu}, {"reconnect", &p.service.reconnectMu}, {"chain", &p.service.chainMu},
-		{"image requester", &p.service.imageRequester.mu}, {"body requester", &p.service.bodyRequester.mu},
+		{"writer", &p.writeMu},
+		{"state", &p.stateMu},
+		{"compact", &p.compactMu},
+		{"retry", &p.retryMu},
+		{"peers", &p.service.peersMu},
+		{"quota", &p.service.peerQuotaLocksMu},
+		{"lifecycle", &p.service.lifecycleMu},
+		{"dial", &p.service.dialMu},
+		{"reconnect", &p.service.reconnectMu},
+		{"chain", &p.service.chainMu},
+		{"image requester", &p.service.imageRequester.mu},
+		{"body requester", &p.service.bodyRequester.mu},
 	} {
 		if !lock.mu.TryLock() {
 			held += lock.name + " "

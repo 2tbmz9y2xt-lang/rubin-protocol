@@ -773,8 +773,8 @@ func checkImageReplyAgainstRefusal(t *testing.T, probe, replyFirst bool) {
 	}
 	f.failOptionalWrite(t, 0)
 	calls, accepted, p := f.conns[0].socketCalls(), len(f.wires[0].bytes()), f.peers[0]
-	neighbours := observeNeighbours(p)
-	require(t, neighbours.slot == slot && neighbours.sent == probe && neighbours.live && neighbours.lease == lease && neighbours.leaseActive && neighbours.sessionTransport == p, "other owners' work before the request: %+v", neighbours)
+	neighbors := observeNeighbors(p)
+	require(t, neighbors.slot == slot && neighbors.sent == probe && neighbors.live && neighbors.lease == lease && neighbors.leaseActive && neighbors.sessionTransport == p, "other owners' work before the request: %+v", neighbors)
 	p.writeMu.Lock()
 	unlock := sync.OnceFunc(p.writeMu.Unlock)
 	defer unlock()
@@ -807,7 +807,7 @@ func checkImageReplyAgainstRefusal(t *testing.T, probe, replyFirst bool) {
 	}
 	requireEqual(t, f.conns[0].socketCalls(), calls, "write deadlines, writes and closes behind the failed optional frame")
 	requireEqual(t, len(f.wires[0].bytes()), accepted, "accepted bytes behind the failed optional frame")
-	requireEqual(t, observeNeighbours(p), neighbours, "peer state, re-request slot, compact budget lease and IMAGE session after the request ended")
+	requireEqual(t, observeNeighbors(p), neighbors, "peer state, re-request slot, compact budget lease and IMAGE session after the request ended")
 	next := uint64(4)
 	if !replyFirst {
 		next = 5
@@ -821,7 +821,7 @@ func checkImageReplyAgainstRefusal(t *testing.T, probe, replyFirst bool) {
 	send(0, query(next, 5), net.ErrClosed)
 	requireSameDump(t, peerDump(p, "imageSession"), before, "peer after the refused request")
 	f.requireUsage(t, r, 0, perPeer, global, "after the refused request")
-	requireEqual(t, observeNeighbours(p), neighbours, "re-request slot, compact budget lease and IMAGE session after the refused request")
+	requireEqual(t, observeNeighbors(p), neighbors, "re-request slot, compact budget lease and IMAGE session after the refused request")
 	p.disposeBlockRetry(hash)
 	waitBlockRetryDone(t, slot, "disposed slot")
 	before = peerDump(p)
