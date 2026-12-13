@@ -549,7 +549,8 @@ func fixtureImageMetaArmV1(s *Store, key, value []byte) error {
 	if s == nil || s.format.Load() != 3 || !imageMetaArmShapeV1(key, value) {
 		return errors.New("invalid IMAGE meta drift")
 	}
-	if err := fixtureResult(operationInit, int(C.rubin_image_drift_meta(s.dbis[0]))); err != nil {
+	err := fixtureResult(operationInit, int(C.rubin_image_drift_meta(s.dbis[0])))
+	if err != nil {
 		return err
 	}
 	return fixtureTipDrift(key, value, value != nil)
@@ -574,7 +575,8 @@ func fixtureImageLateV1(s *Store, mode uint32, key []byte, run func()) (fixtureL
 	if s == nil || s.format.Load() != 3 || !imageDriftPhaseV1(mode) || (!named && string(key) != "tree-node-v1") {
 		return fixtureLargeEvidence{}, errors.New("invalid IMAGE late read")
 	}
-	if err := fixtureResult(operationInit, int(C.rubin_image_late_eio())); err != nil {
+	err := fixtureResult(operationInit, int(C.rubin_image_late_eio()))
+	if err != nil {
 		return fixtureLargeEvidence{}, err
 	}
 	return fixtureLargeFault(s, mode, 0, key, run)
