@@ -933,6 +933,7 @@ func testImageVerifiedProbeAcrossFailedWrite(t *testing.T, unwinds bool) {
 	requireReplyResult(t, taken, takenErr, ImageResult{}, context.Canceled)
 	requireEqual(t, inError, [2]uint64{0, 128}, "pending and holder bytes while the error text is read")
 	requireChannelClosed(t, f.workers[0].conn.closed, "close by the failed probe")
+	requireReplyResult(t, closeResult.got, closeResult.err, ImageResult{}, context.Canceled)
 	if unwinds {
 		requireImageUnwindValue(t, report, false)
 		f.requireEmpty(r, 1, errImageNoAssignment)
@@ -940,7 +941,6 @@ func testImageVerifiedProbeAcrossFailedWrite(t *testing.T, unwinds bool) {
 		return
 	}
 	requireEqual(t, report, any(imageResult{q: q}), "probe its verified reply completed")
-	requireReplyResult(t, closeResult.got, closeResult.err, ImageResult{}, context.Canceled)
 	f.requireToken(f.takeEmptyRange(r, q, true), r, 0, hash, true)
 	f.requireEmpty(r, 1, errImageNoAssignment)
 }
@@ -2746,6 +2746,7 @@ func checkImageReplyAcrossFailedWrite(t *testing.T, tc imageFailedWriteReplyCase
 	requireReplyResult(t, taken, takenErr, ImageResult{}, context.Canceled)
 	requireEqual(t, inError, [2]uint64{0, held}, "pending and holder bytes while the error text is read")
 	requireEqual(t, p.conn.socketCalls(), [3]int{prior[0] + 2, prior[1] + 2, prior[2] + 1}, "write deadlines, writes and closes of the failed header and payload writes and the next request")
+	requireReplyResult(t, closeResult.got, closeResult.err, ImageResult{}, context.Canceled)
 	if tc.unwind != 0 {
 		requireImageUnwindValue(t, report, tc.unwind == 2)
 		f.requireEmpty(r, 1, errImageNoAssignment)
@@ -2754,7 +2755,6 @@ func checkImageReplyAcrossFailedWrite(t *testing.T, tc imageFailedWriteReplyCase
 		return
 	}
 	requireEqual(t, report, any(imageResult{q: q}), "request its reply completed")
-	requireReplyResult(t, closeResult.got, closeResult.err, ImageResult{}, context.Canceled)
 	switch {
 	case tc.holderFull:
 		requireReplyNoRange(t, f.requireReceive(r, q, "", errImageHolderLimit))

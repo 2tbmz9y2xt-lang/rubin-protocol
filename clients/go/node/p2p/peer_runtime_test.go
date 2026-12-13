@@ -96,6 +96,11 @@ func directRetry(t *testing.T, p *peer, hash [32]byte) bool {
 	slot := armBlockRetrySlot(t, p, hash, notify, time.Now())
 	close(notify)
 	waitUntil(t, func() bool { return retryPhaseNow(p) == blockRetrySent || isClosed(slot.done) }, "the re-request waiter's send decision")
+	if isClosed(slot.done) { // the waiter exited on its own, before the dispose below
+		p.retryMu.Lock()
+		p.retryMu.Unlock()
+		requireEqual(t, slot.ctx.Err(), context.Canceled, "context of the slot whose waiter exited, with the Service context live")
+	}
 	p.disposeBlockRetry(hash)
 	waitBlockRetryDone(t, slot, "the re-request waiter's exit")
 	require(t, blockRetrySlotOf(p) == nil && p.writeMu.TryLock(), "slot kept or writer mutex held after the block re-request ended") // the slot read waits for the waiter's exit section, which releases its lease
@@ -179,14 +184,18 @@ func TestPeerWriteBestEffortCallers(t *testing.T) {
 				plan := node.DARelayPrefetchPlan{DAID: daRelayTestID(1), PeerKey: p.addr(), Indexes: []uint16{0}}
 				p.service.sendDAPrefetchPlan(map[string]*peer{p.addr(): p}, plan)
 			}
-			hash := [32]byte{0xd4}
+			hash, earlier := [32]byte{0xd4}, 1 // the failed header; getaddr follows a sendcmpct frame and a getblocks frame, two writes apiece
+			if command == messageGetAddr {
+				earlier = 5
+			}
 			require(t, failed && directRetry(t, p, hash), "optional frame reached the socket: %v; the re-request released right after it did not publish SENT", failed)
+			requireEqual(t, conn.socketCalls(), [3]int{earlier + 2, earlier + 2, 0}, "write deadlines, writes and closes of the optional frames and the re-request")
 			conn.mu.Lock()
-			retry := bytes.Join(conn.writes[max(len(conn.writes)-2, 0):], nil) // the re-request's header and payload writes
+			retry := bytes.Join(conn.writes[earlier:], nil)
 			conn.mu.Unlock()
 			last := p.snapshotState().LastError
-			require(t, bytes.Equal(retry, blockRetryFrame(hash)) && conn.socketCalls()[2] == 0 && (command != messageGetAddr || last == cause.Error()),
-				"re-request bytes=%x, closes=%d, last error=%q; want %x, no Close and after getaddr %q", retry, conn.socketCalls()[2], last, blockRetryFrame(hash), cause)
+			require(t, bytes.Equal(retry, blockRetryFrame(hash)) && (command != messageGetAddr || last == cause.Error()),
+				"re-request bytes=%x, last error=%q; want %x and after getaddr %q", retry, last, blockRetryFrame(hash), cause)
 			must(t, p.send(messagePing, nil), "send after recoverable failure")
 		})
 	}
