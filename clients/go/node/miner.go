@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus"
+	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx"
 )
 
 var unixNow = func() int64 { return time.Now().Unix() }
@@ -20,6 +21,9 @@ type MinerConfig struct {
 	// MineAddress is canonical CORE_P2PK covenant_data (suite_id || key_id)
 	// used for the subsidy-bearing coinbase output.
 	MineAddress []byte
+
+	// ReservationOwner is the single pointer installed at startup for all miners of the node.
+	ReservationOwner *mdbx.OperationReservationOwner
 
 	// PolicyDaAnchorAntiAbuse is the master switch for the whole DA/anchor
 	// anti-abuse miner-template policy package. When false,

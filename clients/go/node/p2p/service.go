@@ -183,6 +183,9 @@ type peer struct {
 	// inboundLease is the budget lease of the block frame this peer is handling, nil between
 	// frames. Only the peer's run loop goroutine touches it, so no lock guards it.
 	inboundLease *inboundBlockLease
+	// txRelay is the connection's transaction-relay session, set before registration; only the
+	// run loop goroutine touches it afterwards.
+	txRelay txRelaySession
 }
 
 // NewService validates and normalizes cfg (its nil cfg.PeerManager check refuses with

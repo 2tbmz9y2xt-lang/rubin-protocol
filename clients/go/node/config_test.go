@@ -2,8 +2,11 @@ package node
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -11,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus"
+	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx"
 )
 
 type operatorPathFixture struct {
@@ -353,5 +357,193 @@ func TestValidateConfigRejectsInvalidMineAddress(t *testing.T) {
 	cfg.MineAddress = "abcd"
 	if err := ValidateConfig(cfg); err == nil {
 		t.Fatalf("expected error")
+	}
+	cfg.StorageReservationLimit = 1
+	cfg.MineAddress = "ff" + strings.Repeat("36", 32)
+	if err := ValidateConfig(cfg); err == nil || err.Error() != "mine_address: unsupported suite_id 0xff" {
+		t.Fatalf("subminimum limit with invalid payout: err=%v, want unsupported suite_id at validation", err)
+	}
+}
+
+func TestStorageReservationLimitConfig(t *testing.T) {
+	cfg := DefaultConfig()
+	if cfg.StorageReservationLimit != 805306368 {
+		t.Fatalf("default storage reservation limit = %d, want 805306368", cfg.StorageReservationLimit)
+	}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil || string(fields["storage_reservation_limit"]) != "805306368" {
+		t.Fatalf("default storage_reservation_limit = %s, err=%v", fields["storage_reservation_limit"], err)
+	}
+	for _, network := range []string{"devnet", "testnet", "mainnet"} {
+		cfg.Network = network
+		for _, limit := range []uint64{0, 1, 805306367, 805306368, 4294967296, math.MaxUint64} {
+			cfg.StorageReservationLimit = limit
+			if err := ValidateConfig(cfg); err != nil {
+				t.Errorf("ValidateConfig with limit %d: %v (network=%s)", limit, err, network)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		raw  string
+		want uint64
+	}{{`{"storage_reservation_limit":0}`, 0}, {`{"storage_reservation_limit":18446744073709551615}`, math.MaxUint64}} {
+		cfg := DefaultConfig()
+		if err := json.Unmarshal([]byte(tc.raw), &cfg); err != nil || cfg.StorageReservationLimit != tc.want {
+			t.Errorf("explicit limit: got %d, want %d, err=%v", cfg.StorageReservationLimit, tc.want, err)
+		}
+	}
+	for _, initial := range []uint64{0, 17} {
+		cfg := Config{StorageReservationLimit: initial}
+		if err := json.Unmarshal([]byte(`{}`), &cfg); err != nil || cfg.StorageReservationLimit != initial {
+			t.Errorf("omitted limit: got %d, want %d, err=%v", cfg.StorageReservationLimit, initial, err)
+		}
+	}
+}
+
+func TestNewMinerRetainsReservationOwner(t *testing.T) {
+	syncEngine, state, store := newDiagnosticEngine(t)
+	for _, tc := range []struct {
+		name   string
+		limit  uint64
+		refuse bool
+	}{{"nil", 0, false}, {"supplied", 805306368, false}, {"fee_provider", 805306368, false}, {"partial", 805306368, false}, {"below_min", 805306367, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			var supplied *mdbx.OperationReservationOwner
+			if tc.name != "nil" {
+				var err error
+				supplied, err = mdbx.NewOperationReservationOwner(tc.limit)
+				if err != nil || supplied == nil {
+					t.Fatalf("create owner: owner=%p err=%v", supplied, err)
+				}
+			}
+			cfg := DefaultMinerConfig()
+			if tc.name == "partial" {
+				cfg = MinerConfig{}
+			}
+			cfg.ReservationOwner = supplied
+			if tc.name == "fee_provider" {
+				cfg.CurrentMempoolMinFeeRateFn = syncEngine.mempool.CurrentMinFeeRateSnapshot
+			}
+			miner, err := NewMiner(state, store, syncEngine, cfg)
+			if err != nil {
+				t.Fatalf("NewMiner rejected supplied owner before charge: %v", err)
+			}
+			if miner.cfg.ReservationOwner != supplied {
+				t.Fatalf("stored owner = %p, want %p", miner.cfg.ReservationOwner, supplied)
+			}
+			if tc.refuse {
+				opened, entered := false, false
+				err := miner.cfg.ReservationOwner.WithOperation(mdbx.LaneOperation, func(account *mdbx.OperationAccount) error {
+					opened = true
+					return account.WithReservation(0, func() error { entered = true; return nil })
+				})
+				if !opened || entered || !mdbx.IsOperationReservationCapacity(err) {
+					t.Fatalf("first charge: opened=%v entered=%v err=%v, want capacity refusal", opened, entered, err)
+				}
+			}
+		})
+	}
+}
+
+func TestNewMinerRetainsOccupiedOwnerWithDAProvider(t *testing.T) {
+	t.Run("fresh", func(t *testing.T) { checkMinerRetainsOccupiedOwner(t, false) })
+	t.Run("populated", func(t *testing.T) { checkMinerRetainsOccupiedOwner(t, true) })
+}
+
+func checkMinerRetainsOccupiedOwner(t *testing.T, populated bool) {
+	t.Helper()
+	syncEngine, state, store := newDiagnosticEngine(t)
+	var wantHeight uint64
+	if populated {
+		seed, err := NewMiner(state, store, syncEngine, DefaultMinerConfig())
+		if err != nil {
+			t.Fatalf("construct seed miner: %v", err)
+		}
+		block, err := seed.MineOne(t.Context(), nil)
+		if err != nil || block == nil || block.Height != 0 || !state.HasTip {
+			t.Fatalf("populate chain before constructing miner: block=%+v err=%v", block, err)
+		}
+		assertReservationTestTip(t, store, block)
+		wantHeight = 1
+	}
+	owner, err := mdbx.NewOperationReservationOwner(805306368)
+	if err != nil || owner == nil {
+		t.Fatalf("create owner: owner=%p err=%v", owner, err)
+	}
+	cfg := DefaultMinerConfig()
+	cfg.ReservationOwner = owner
+	cfg.CompleteDASetProvider = minerTestCompleteDASetProvider{}
+	cfg.CurrentMempoolMinFeeRateFn = syncEngine.mempool.CurrentMinFeeRateSnapshot
+	holdTree := func(next func() error) error {
+		return owner.WithOperation(mdbx.TreeOperation, func(account *mdbx.OperationAccount) error {
+			return account.WithReservation(402653184, next)
+		})
+	}
+	probe := func(candidate *mdbx.OperationReservationOwner) (bool, error) {
+		entered := false
+		err := candidate.WithOperation(mdbx.LaneOperation, func(account *mdbx.OperationAccount) error {
+			return account.WithReservation(1, func() error { entered = true; return nil })
+		})
+		return entered, err
+	}
+	var retained *mdbx.OperationReservationOwner
+	var enteredWhileHeld bool
+	var refusal error
+	if err := holdTree(func() error {
+		return holdTree(func() error {
+			miner, err := NewMiner(state, store, syncEngine, cfg)
+			if err != nil {
+				return err
+			}
+			if miner.cfg.ReservationOwner != owner {
+				t.Errorf("miner with DA provider retained owner %p, want %p", miner.cfg.ReservationOwner, owner)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			outcome, err := miner.MineOneWithOutcome(ctx, nil)
+			retained = miner.cfg.ReservationOwner
+			enteredWhileHeld, refusal = probe(retained)
+			if !errors.Is(err, context.Canceled) || outcome.CommitState != CanonicalCommitStateNotCommitted || outcome.Block != nil {
+				t.Errorf("canceled first mine: outcome=%+v err=%v, want not committed", outcome, err)
+			}
+			if retained != owner {
+				t.Errorf("after cancellation: retained owner %p, want %p", retained, owner)
+				return nil
+			}
+			outcome, err = miner.MineOneWithOutcome(t.Context(), nil)
+			committedOwner := miner.cfg.ReservationOwner
+			committedEntered, committedProbeErr := probe(committedOwner)
+			if err != nil || outcome.CommitState != CanonicalCommitStateCommitted || outcome.Block == nil || outcome.Block.Height != wantHeight {
+				t.Errorf("mine after cancellation: outcome=%+v err=%v, want committed block at height %d", outcome, err, wantHeight)
+			} else {
+				assertReservationTestTip(t, store, outcome.Block)
+			}
+			if committedOwner != owner || committedEntered || !mdbx.IsOperationReservationCapacity(committedProbeErr) {
+				t.Errorf("after commit with both holds live: retained=%p want=%p entered=%v err=%v, want capacity refusal", committedOwner, owner, committedEntered, committedProbeErr)
+			}
+			retained = committedOwner
+			return nil
+		})
+	}); err != nil {
+		t.Fatalf("construct miner with both holds live: %v", err)
+	}
+	readmitted, err := probe(retained)
+	if enteredWhileHeld || !mdbx.IsOperationReservationCapacity(refusal) {
+		t.Errorf("constructed miner with both holds live: entered=%v err=%v, want capacity refusal", enteredWhileHeld, refusal)
+	}
+	if !readmitted || err != nil {
+		t.Errorf("next probe on the constructed miner after release: entered=%v err=%v, want grant", readmitted, err)
+	}
+}
+
+func assertReservationTestTip(t *testing.T, store *BlockStore, block *MinedBlock) {
+	t.Helper()
+	height, hash, ok, err := store.Tip()
+	if err != nil || !ok || height != block.Height || hash != block.Hash {
+		t.Errorf("canonical tip differs from mined block: got=%d:%x present=%v err=%v want=%d:%x", height, hash, ok, err, block.Height, block.Hash)
 	}
 }

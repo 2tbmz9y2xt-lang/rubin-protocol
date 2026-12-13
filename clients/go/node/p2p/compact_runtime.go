@@ -319,7 +319,7 @@ func (p *peer) compactOutstandingRequestExpiredLocked() bool {
 	if p.compact.outstanding == nil || p.compact.outstanding.ExpiresAt.IsZero() {
 		return false
 	}
-	return !p.service.cfg.Now().Before(p.compact.outstanding.ExpiresAt)
+	return p.service.cfg.Now().After(p.compact.outstanding.ExpiresAt)
 }
 
 func cloneCompactOutstandingRequest(req compactOutstandingRequest) compactOutstandingRequest {
@@ -358,6 +358,19 @@ func (p *peer) handleExpiredCompactOutstanding(ctx context.Context) (bool, error
 	}
 	body := append([]byte{MSG_BLOCK}, blockHash[:]...)
 	return true, p.send(messageGetData, body)
+}
+
+// waitingCompactOutstandingRequest returns the outstanding compact request while it has not passed its
+// expiry at one sample of the owner's clock, taken before compactMu, else nil.
+func (p *peer) waitingCompactOutstandingRequest() *compactOutstandingRequest {
+	now := p.service.cfg.Now()
+	p.compactMu.Lock()
+	defer p.compactMu.Unlock()
+	req := p.compact.outstanding
+	if req == nil || !req.ExpiresAt.IsZero() && now.After(req.ExpiresAt) {
+		return nil
+	}
+	return req
 }
 
 func (p *peer) compactOutstandingExpiry() (time.Time, bool) {

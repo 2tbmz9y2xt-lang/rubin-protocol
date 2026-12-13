@@ -5,6 +5,7 @@ import (
 	"crypto/sha3"
 	"errors"
 	"io"
+	"time"
 
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus"
 )
@@ -28,8 +29,17 @@ func readInboundBlockPayload(r io.Reader, header frameHeader, budget *inboundBlo
 	if err != nil {
 		return nil, nil, err
 	}
+	// A frame error the reader latched, or a frame deadline passed by the reservation decision,
+	// ends the frame before any reservation (RUBIN_L1_P2P_AUX.md Section 2.1).
+	clock, deadline, err := frameReservation(r)
+	if err != nil {
+		return nil, nil, err
+	}
 	prefix := storage[:prefixLen]
-	lease, err := budget.TryReserveOrSubscribe(charge)
+	lease, err := budget.tryReserveOrSubscribeBefore(charge, deadline)
+	if errors.Is(err, errInboundBlockFrameExpired) {
+		return nil, nil, clock.terminalErr()
+	}
 	if err != nil {
 		var capacity inboundBlockBudgetError
 		if !errors.As(err, &capacity) || capacity.resource != inboundBudgetCapacityResource {
@@ -38,6 +48,25 @@ func readInboundBlockPayload(r io.Reader, header frameHeader, budget *inboundBlo
 		return nil, nil, discardRefusedInboundBlockPayload(r, header, prefix, capacity)
 	}
 	return readInboundBlockBody(r, header, prefix, lease)
+}
+
+// frameClock is a frame reader that reports its latched terminal error and its frame deadline.
+type frameClock interface {
+	terminalErr() error
+	frameDeadline() time.Time
+}
+
+// frameReservation returns, for a reader that is a frameClock, that reader, its latched terminal
+// error and otherwise its frame deadline; another reader gets no deadline.
+func frameReservation(r io.Reader) (frameClock, time.Time, error) {
+	clock, ok := r.(frameClock)
+	if !ok {
+		return nil, time.Time{}, nil
+	}
+	if err := clock.terminalErr(); err != nil {
+		return nil, time.Time{}, err
+	}
+	return clock, clock.frameDeadline(), nil
 }
 
 // inboundBlockPrechecks answers with the byte charge this frame costs, refusing an
@@ -71,9 +100,9 @@ func inboundBlockPayloadCap(command string) uint32 {
 }
 
 // readInboundBlockPrefix stores the first min(size, 116) payload bytes in storage and
-// reports how many it stored, without any size-dependent allocation. Unlike
-// readPayloadPrefix, whose io.ReadFull drops an error co-returned with a full buffer, this
-// loop keeps that error unless those bytes complete the whole declared payload.
+// reports how many it stored, without any size-dependent allocation. Like readPayloadWindow,
+// this loop keeps an error co-returned with a full buffer unless those bytes complete the
+// whole declared payload.
 func readInboundBlockPrefix(r io.Reader, size uint32, storage *[consensus.BLOCK_HEADER_BYTES]byte) (int, error) {
 	want := len(storage)
 	if size < uint32(want) {
@@ -123,9 +152,8 @@ func discardRefusedInboundBlockPayload(r io.Reader, header frameHeader, prefix [
 	var scratch [streamReadChunkBytes]byte
 	for received := len(prefix); received < int(header.Size); {
 		window := inboundBlockDiscardWindow(received, int(header.Size))
-		n, err := io.ReadFull(r, scratch[:window])
-		if err != nil {
-			return payloadReadError(header.Size, received, n, err)
+		if err := readPayloadWindow(r, scratch[:window], header.Size, received); err != nil {
+			return err
 		}
 		_, _ = hasher.Write(scratch[:window])
 		received += window

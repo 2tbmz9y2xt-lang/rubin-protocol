@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/types"
 	"io"
 	"net"
 	"os"
@@ -1923,4 +1925,140 @@ func requireFirstClaimant(t *testing.T, sink *testHarness, cfg ServiceConfig, se
 	require(t, cfg.SyncEngine.DATTLBindingService() == node.DATTLMutationService(later) && service.Close() == nil, "later binding and close of the first claimant")
 	retained := detachedReorgHookRetains(t, newTestHarness(t, 1, "127.0.0.1:0", nil), sink)
 	require(t, !retained && strings.Contains(diag.String(), errServiceClosed.Error()), "retained=%v diagnostics=%q: the hook is not the closed first claimant's", retained, diag.String())
+}
+
+func TestTxRequestWireQualification(t *testing.T) {
+	session := func(local uint32, localRelay bool, complete bool, remote uint32, remoteRelay bool) txRelaySession {
+		return newTxRelaySession(node.VersionPayloadV1{ProtocolVersion: local, TxRelay: localRelay},
+			node.PeerState{HandshakeComplete: complete, RemoteVersion: node.VersionPayloadV1{ProtocolVersion: remote, TxRelay: remoteRelay}})
+	}
+	for _, tc := range []struct {
+		local, remote uint32
+		complete      bool
+		qualified     bool
+	}{
+		{3, 3, true, true},
+		{3, 4, true, true},
+		{3, 2, true, false},
+		{3, 5, true, false},
+		{1, 1, true, false},
+		{1, 2, true, false},
+		{4, 3, true, false},
+		{4, 4, true, false},
+		{3, 3, false, false},
+		{3, 4, false, false},
+	} {
+		for _, flags := range [][2]bool{{false, false}, {false, true}, {true, false}, {true, true}} {
+			got := session(tc.local, flags[0], tc.complete, tc.remote, flags[1])
+			want := txRelaySession{qualified: tc.qualified, enabled: tc.qualified && flags[0] && flags[1]}
+			if got.qualified != want.qualified || got.enabled != want.enabled || got.lastGetTxID != 0 {
+				t.Fatalf("local=%d remote=%d complete=%v flags=%v: got %+v", tc.local, tc.remote, tc.complete, flags, got)
+			}
+		}
+	}
+
+	cfg := node.DefaultPeerRuntimeConfig("devnet", 8)
+	cfg.HandshakeTimeout = 10 * time.Second
+	handshake := func(local, remote node.VersionPayloadV1, chainID [32]byte) (node.PeerState, error) {
+		localConn, remoteConn := net.Pipe()
+		defer localConn.Close()
+		defer remoteConn.Close()
+		go func() { _ = completeRemoteHandshake(remoteConn, cfg, remote) }()
+		return performHandshake(context.Background(), localConn, cfg, local, chainID, local.GenesisHash)
+	}
+	for _, tc := range []struct {
+		remote      uint32
+		remoteRelay bool
+		qualified   bool
+		enabled     bool
+	}{{3, true, true, true}, {4, true, true, true}, {4, false, true, false}} {
+		local := testVersionPayload(node.DevnetGenesisChainID(), node.DevnetGenesisBlockHash(), "local", 0)
+		local.ProtocolVersion = 3
+		remote := local
+		remote.ProtocolVersion, remote.TxRelay = tc.remote, tc.remoteRelay
+		state, err := handshake(local, remote, local.ChainID)
+		if err != nil {
+			t.Fatalf("remote %d handshake: %v", tc.remote, err)
+		}
+		got := newTxRelaySession(local, state)
+		if got.qualified != tc.qualified || got.enabled != tc.enabled {
+			t.Fatalf("remote %d relay %v: got %+v", tc.remote, tc.remoteRelay, got)
+		}
+	}
+	local := testVersionPayload(node.DevnetGenesisChainID(), node.DevnetGenesisBlockHash(), "local", 0)
+	local.ProtocolVersion = 3
+	var otherChain [32]byte
+	otherChain[0] = 0x42
+	remote := local
+	remote.ChainID = otherChain
+	state, err := handshake(local, remote, local.ChainID)
+	if got := newTxRelaySession(local, state); err == nil || state.LastError != "chain_id mismatch" || got.qualified || got.enabled {
+		t.Fatalf("failed handshake: err=%v last_error=%q session=%+v", err, state.LastError, got)
+	}
+
+	preLocal, preRemote := net.Pipe()
+	defer preLocal.Close()
+	defer preRemote.Close()
+	go func() {
+		_, _ = readFrame(preRemote, networkMagic(cfg.Network), cfg.MaxMessageSize)
+		_, _ = preRemote.Write(append(transportBuildHeader("devnet", "txreply", 10, nil, false), make([]byte, 10)...))
+	}()
+	_, err = performHandshake(context.Background(), preLocal, cfg, local, local.ChainID, local.GenesisHash)
+	var preCap commandPayloadCapError
+	if !errors.As(err, &preCap) || preCap.command != "txreply" {
+		t.Fatalf("pre-handshake txreply: err=%v", err)
+	}
+
+	chainID, genesis := node.DevnetGenesisChainID(), node.DevnetGenesisBlockHash()
+	payload := append(append(append([]byte{3, 0, 0, 0, 2}, make([]byte, 12)...), chainID[:]...), genesis[:]...)
+	payload = append(payload, make([]byte, 8)...)
+	decoded, err := decodeVersionPayload(payload)
+	if err != nil || len(payload) != 89 || decoded.TxRelay {
+		t.Fatalf("tx_relay byte 2: decoded=%+v err=%v", decoded, err)
+	}
+	got := newTxRelaySession(node.VersionPayloadV1{ProtocolVersion: 3, TxRelay: true}, node.PeerState{HandshakeComplete: true, RemoteVersion: decoded})
+	if !got.qualified || got.enabled {
+		t.Fatalf("tx_relay byte 2 session: %+v", got)
+	}
+
+	advertised, err := newPeerRuntimeTestPeer(t).service.localVersion()
+	if err != nil || advertised.ProtocolVersion != 1 || !advertised.TxRelay {
+		t.Fatalf("advertised version=%+v err=%v, want protocol_version 1 with tx_relay", advertised, err)
+	}
+	for _, remote := range []uint32{1, 2, 3, 4} {
+		if got := newTxRelaySession(advertised, node.PeerState{HandshakeComplete: true, RemoteVersion: node.VersionPayloadV1{ProtocolVersion: remote, TxRelay: true}}); got.qualified || got.enabled {
+			t.Fatalf("advertised version qualified against remote %d: %+v", remote, got)
+		}
+	}
+
+	installed, reassigned, registered, currentAssigns, sentAssigns := false, false, false, 0, 0
+	ast.Inspect(p2pFunction(t, "service_peer_lifecycle.go", "handleConn").Body, func(n ast.Node) bool {
+		if as, ok := n.(*ast.AssignStmt); ok && len(as.Lhs) == 1 && types.ExprString(as.Lhs[0]) == "current" {
+			currentAssigns++
+			ast.Inspect(as.Rhs[0], func(m ast.Node) bool {
+				if kv, ok := m.(*ast.KeyValueExpr); ok && types.ExprString(kv.Key) == "txRelay" && types.ExprString(kv.Value) == "newTxRelaySession(localVersion, state)" {
+					installed = true
+				}
+				return true
+			})
+		}
+		if call, ok := n.(*ast.CallExpr); ok && types.ExprString(call.Fun) == "s.registerPeer" && len(call.Args) == 1 && types.ExprString(call.Args[0]) == "current" {
+			registered = true
+		}
+		if as, ok := n.(*ast.AssignStmt); ok {
+			for _, lhs := range as.Lhs {
+				name := types.ExprString(lhs)
+				reassigned = reassigned || strings.Contains(name, "txRelay")
+				for _, sent := range []string{"localVersion", "state"} {
+					if name == sent || strings.HasPrefix(name, sent+".") {
+						sentAssigns++
+					}
+				}
+			}
+		}
+		return true
+	})
+	if !installed || reassigned || !registered || currentAssigns != 1 || sentAssigns != 2 {
+		t.Fatal("handleConn's peer literal does not derive txRelay from the sent local version and the handshake state")
+	}
 }

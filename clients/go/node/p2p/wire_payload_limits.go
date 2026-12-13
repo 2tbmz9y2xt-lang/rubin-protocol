@@ -103,3 +103,22 @@ func variablePostHandshakePayloadCap(command string, _ int, headerBatchLimit uin
 		return 0
 	}
 }
+
+// profile3PayloadCap returns the fixed payload cap of invtx, gettx, txreply, tx and getdachunk on an
+// accepted Profile 3 session, independent of tx_relay and compact mode (RUBIN_L1_P2P_AUX.md Section 2.1).
+func profile3PayloadCap(command string) (uint32, bool) {
+	switch command {
+	case messageInvTx:
+		return invTxRecordBytes * maxInvTxRecords, true
+	case messageGetTx:
+		return getTxDAChunkExpectedPayloadBytes, true
+	case messageTxReply:
+		return txReplyPrefixBytes + txRequestMaxRawBytes, true
+	case messageTx:
+		return uint32(consensus.MAX_BLOCK_BYTES), true
+	case messageGetDAChunk:
+		return profile3GetDAChunkPayloadCap, true
+	default:
+		return 0, false
+	}
+}

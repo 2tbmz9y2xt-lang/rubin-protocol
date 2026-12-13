@@ -28,6 +28,7 @@ type transportReadStep struct {
 
 type transportReadRecord struct {
 	ptr    uintptr
+	live   *byte
 	reqLen int
 	capLen int
 	offset int
@@ -56,6 +57,7 @@ func (c *transportProbeConn) reset() {
 	c.stepIdx = 0
 	c.stepOff = 0
 	c.totalRead = 0
+	clear(c.records)
 	c.records = c.records[:0]
 	c.deadlines = c.deadlines[:0]
 	c.writeDeadln = c.writeDeadln[:0]
@@ -71,6 +73,7 @@ func (c *transportProbeConn) Read(p []byte) (int, error) {
 	if c.recordBufs && c.totalRead >= c.payloadStart && len(p) > 0 {
 		c.records = append(c.records, transportReadRecord{
 			ptr:    uintptr(unsafe.Pointer(unsafe.SliceData(p))),
+			live:   unsafe.SliceData(p),
 			reqLen: len(p),
 			capLen: cap(p),
 			offset: c.totalRead - c.payloadStart,
@@ -1452,7 +1455,15 @@ func TestImageReplyTransportWireResults(t *testing.T) {
 					})
 				}
 
-				for _, coErr := range []error{sentinel, io.EOF} {
+				for _, coErr := range []error{sentinel, io.EOF, os.ErrDeadlineExceeded} {
+					wantErr := io.ErrUnexpectedEOF
+					if !errors.Is(coErr, io.EOF) {
+						wantErr = coErr
+					}
+					var partial partialFrameTimeoutError
+					timeoutRead := func(err error, read, want int) bool {
+						return !errors.Is(coErr, os.ErrDeadlineExceeded) || errors.As(err, &partial) && partial.part == "payload" && partial.read == read && partial.want == want
+					}
 					p, conn := makePeer([]transportReadStep{
 						{data: hdrLarge},
 						{data: large[:3]},
@@ -1460,12 +1471,28 @@ func TestImageReplyTransportWireResults(t *testing.T) {
 						{data: large[streamReadChunkBytes:]},
 					})
 					frame, _, err := p.readPostHandshakeFrame(context.Background(), nil)
-					must(t, err, "split window co-return")
-					requireEqual(t, conn.totalRead, wireHeaderSize+len(large), "full frame consumed after split first window")
-					if admit {
-						require(t, bytes.Equal(frame.Payload, large), "retained payload mismatch")
-					} else {
-						require(t, frame.Payload == nil, "drained payload non-nil")
+					require(t, errors.Is(err, wantErr) && timeoutRead(err, 32792, 32793) && frame.Command == "" && frame.Payload == nil && frame.drainedImageID == 0, "split first window co-return: frame=%+v err=%v", frame, err)
+					requireEqual(t, conn.totalRead, wireHeaderSize+streamReadChunkBytes, "bytes consumed at the split first window")
+
+					interior := bytes.Repeat([]byte{0x4f}, 2*streamReadChunkBytes+1)
+					binary.LittleEndian.PutUint64(interior[:8], 1)
+					pTail, connTail := makePeer([]transportReadStep{
+						{data: transportBuildHeader("devnet", replyChunk, uint32(len(interior)), interior, false)},
+						{data: interior[:streamReadChunkBytes]},
+						{data: interior[streamReadChunkBytes : 2*streamReadChunkBytes], err: coErr},
+						{data: interior[2*streamReadChunkBytes:]},
+					})
+					connTail.payloadStart, connTail.recordBufs = 24, true
+					if !admit {
+						limits := imageReplyLimits()
+						limits.Global.CopyHoldingBytes = 32768
+						transportRegisterQuery(t, pTail, limits, replyEmptyAnchor, 1, imageChunkPayloadCap)
+					}
+					frameTail, _, errTail := pTail.readPostHandshakeFrame(context.Background(), nil)
+					require(t, errors.Is(errTail, wantErr) && timeoutRead(errTail, 65560, 65561) && frameTail.Command == "" && frameTail.Payload == nil && frameTail.drainedImageID == 0, "interior window co-return: frame=%+v err=%v", frameTail, errTail)
+					requireEqual(t, connTail.totalRead, wireHeaderSize+2*streamReadChunkBytes, "bytes consumed at the interior window")
+					if !admit {
+						require(t, len(connTail.records) == 2 && connTail.records[0].live != nil && connTail.records[0].live == connTail.records[1].live && connTail.records[1].capLen == 32768, "refused tail scratch: %+v", connTail.records)
 					}
 
 					small := large[:streamReadChunkBytes]
@@ -1476,6 +1503,19 @@ func TestImageReplyTransportWireResults(t *testing.T) {
 					requireEqual(t, connSmall.totalRead, wireHeaderSize+len(small), "32768 bytes consumed")
 					require(t, bytes.Equal(frameSmall.Payload, small), "32768 payload mismatch")
 				}
+
+				p, conn := makePeer([]transportReadStep{{data: hdrLarge}, {data: large[:32768]}, {data: large[32768:]}})
+				p.conn = &trwSlowConn{transportProbeConn: conn, failAt: 32792, failErr: sentinel}
+				reader := &compactFallbackReader{peer: p, ctx: context.Background(), timing: &postHandshakeFrameTiming{peer: p}}
+				header, err := readFrameHeader(reader, networkMagic("devnet"), p.service.cfg.PeerRuntimeConfig.MaxMessageSize)
+				must(t, err, "IMAGE header")
+				must(t, reader.timing.validatePayload(header.Size), "validate IMAGE payload")
+				payload, id, err := readImageReplyPayload(reader, header.Size, header.Checksum, func(prefix []byte, size uint32) (bool, uint64) {
+					t.Error("selected IMAGE tail before returning the deadline arm error")
+					return p.decideLargeImageReply(prefix, size)
+				})
+				requireEqual(t, err, sentinel, "first window rearm error identity")
+				require(t, payload == nil && id == 0 && conn.totalRead == 32792, "first window rearm: err=%v body=%d id=%d bytes=%d", err, len(payload), id, conn.totalRead)
 			})
 		}
 	})
@@ -1801,11 +1841,12 @@ func TestImageReplyTransportFrameTail(t *testing.T) {
 			pingFrame := mustPeerRuntimeFrameBytes(t, p, message{Command: messagePing})
 			stopFrame := mustPeerRuntimeFrameBytes(t, p, message{Command: messageVersion})
 
-			conn := &transportProbeConn{
+			var conn *transportProbeConn
+			conn = &transportProbeConn{
 				steps: []transportReadStep{
 					{data: hdr},
-					{data: payload[:streamReadChunkBytes]},
-					{err: timeoutErr{}, after: func() { ck.advance(compactOutstandingRequestTTL + time.Second) }},
+					{data: payload[:streamReadChunkBytes], after: func() { ck.advance(compactOutstandingRequestTTL - compactWakeLead) }},
+					{err: timeoutErr{}, after: func() { reachDeadline(conn.deadlines); ck.advance(2 * compactWakeLead) }},
 					{data: payload[streamReadChunkBytes:]},
 					{data: lateBlockTxn},
 					{data: pingFrame},
