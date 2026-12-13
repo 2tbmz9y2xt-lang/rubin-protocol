@@ -1153,7 +1153,7 @@ func checkImageTerminalHooks(t *testing.T, terminal string) {
 }
 
 // testImageRefusalAcrossDrain releases a request, admitted while the Service was open and parked behind the writer of a
-// refused transport, after Close published the drain and before it cancelled the Service context.
+// refused transport, after Close published the drain and before it canceled the Service context.
 func testImageRefusalAcrossDrain(t *testing.T) {
 	f, round := newImageRound(t, 1, 0)
 	f.failOptionalWrite(t, 0)
