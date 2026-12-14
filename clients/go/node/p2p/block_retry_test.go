@@ -545,17 +545,17 @@ func dumpIfFree(p *peer, c compactReconstruction, held string, skip ...string) (
 // heldLocks names those of the twelve mutexes it lists, of p, its service and both requesters, that cannot be taken
 // right now.
 func heldLocks(p *peer) (held string) {
-	for _, lock := range []struct {
+	type namedLock struct {
 		name string
 		mu   interface {
 			TryLock() bool
 			Unlock()
 		}
-	}{
-		{"writer", &p.writeMu}, {"state", &p.stateMu}, {"compact", &p.compactMu}, {"retry", &p.retryMu},
-		{"peers", &p.service.peersMu}, {"quota", &p.service.peerQuotaLocksMu}, {"lifecycle", &p.service.lifecycleMu}, {"dial", &p.service.dialMu},
-		{"reconnect", &p.service.reconnectMu}, {"chain", &p.service.chainMu}, {"image requester", &p.service.imageRequester.mu}, {"body requester", &p.service.bodyRequester.mu},
-	} {
+	}
+	list := []namedLock{{"writer", &p.writeMu}, {"state", &p.stateMu}, {"compact", &p.compactMu}, {"retry", &p.retryMu}}
+	list = append(list, namedLock{"peers", &p.service.peersMu}, namedLock{"quota", &p.service.peerQuotaLocksMu}, namedLock{"lifecycle", &p.service.lifecycleMu}, namedLock{"dial", &p.service.dialMu})
+	list = append(list, namedLock{"reconnect", &p.service.reconnectMu}, namedLock{"chain", &p.service.chainMu}, namedLock{"image requester", &p.service.imageRequester.mu}, namedLock{"body requester", &p.service.bodyRequester.mu})
+	for _, lock := range list {
 		if !lock.mu.TryLock() {
 			held += lock.name + " "
 			continue

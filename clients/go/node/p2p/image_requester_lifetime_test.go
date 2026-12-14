@@ -757,7 +757,9 @@ func checkImageReplyAgainstRefusal(t *testing.T, probe, replyFirst bool) {
 	if probe {
 		command, payload = replyChunk, func(q consensus.UTXOImageQuery) []byte { return replyChunkBytes(q, nil, nil, nil, nil) }
 	}
-	query := func(id uint64, start byte) consensus.UTXOImageQuery { return imageReplyQuery(replyEmptyAnchor, id, start, replyLimit) }
+	query := func(id uint64, start byte) consensus.UTXOImageQuery {
+		return imageReplyQuery(replyEmptyAnchor, id, start, replyLimit)
+	}
 	send := func(session int, q consensus.UTXOImageQuery, want error, body ...[32]byte) {
 		t.Helper()
 		requireEqual(t, imageReplyCallWithin(r, t.Context(), f.ids[session], q, append(body, hash)[0]), imageResult{q, want}, "request result")
@@ -841,7 +843,9 @@ func checkImageReplyAgainstRefusal(t *testing.T, probe, replyFirst bool) {
 	}
 	perPeer, global := f.usage(r, 0)
 	admitted := next - 1 // this session's taken, sibling and parked requests, and query(4, 4) when refused first
-	units := func(v imageUnitVector) [5]uint64 { return [5]uint64{v[unitCurrentAssignments], v[unitDistinctStarts], v[unitSourceAttempts], v[unitAdmittedRequests], v[unitPendingNetworkBytes]} }
+	units := func(v imageUnitVector) [5]uint64 {
+		return [5]uint64{v[unitCurrentAssignments], v[unitDistinctStarts], v[unitSourceAttempts], v[unitAdmittedRequests], v[unitPendingNetworkBytes]}
+	}
 	requireEqual(t, [2][5]uint64{units(perPeer), units(global)}, [2][5]uint64{{1, admitted, admitted, admitted, 0}, {1, admitted, admitted + 1, admitted + 1, 0}},
 		"current assignments, distinct starts, source attempts, admitted requests and pending bytes on this session and globally after the refusal")
 	for _, unit := range []int{unitDistinctStarts, unitSourceAttempts, unitAdmittedRequests} {
