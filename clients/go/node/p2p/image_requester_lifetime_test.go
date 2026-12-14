@@ -973,6 +973,10 @@ func testImageVerifiedProbeAcrossFailedWrite(t *testing.T, unwinds bool) {
 		requireImageUnwindValue(t, report, false)
 		f.requireEmpty(r, 1, errImageNoAssignment)
 		requireEqual(t, usage(), [2]uint64{}, "pending and holder bytes after the error text read panicked")
+		req := f.lockRequester()
+		_, ok := r.qualified[imageQualificationKey{session: p.current.imageSession, bodyHash: hash}]
+		req.mu.Unlock()
+		require(t, !ok, "round token of the probe source after the error text read panicked")
 		return
 	}
 	requireEqual(t, report, any(imageResult{q: q}), "probe its verified reply completed")
@@ -1295,6 +1299,13 @@ func testImageRefusalAcrossDrain(t *testing.T, canceled bool) {
 	p, calls := f.peers[0], f.conns[0].socketCalls()
 	f.failOptionalWrite(t, 0)
 	calls[0], calls[1] = calls[0]+1, calls[1]+1 // the failed optional frame's write deadline and header write
+	var closed <-chan error
+	closeJoined := false
+	defer func() {
+		if !closeJoined {
+			joinChannel(closed)
+		}
+	}()
 	p.writeMu.Lock()
 	release := sync.OnceFunc(p.writeMu.Unlock)
 	defer release()
@@ -1304,18 +1315,18 @@ func testImageRefusalAcrossDrain(t *testing.T, canceled bool) {
 	f.s.startWG.Add(1) // parks Close after it published the drain and before it cancels the Service context
 	unpark := sync.OnceFunc(f.s.startWG.Done)
 	defer unpark()
-	closed := lifecycleClose(f.s)
+	closed = lifecycleClose(f.s)
 	waitDraining(t, f.s)
+	resume := func() {}
 	if canceled { // Close goes on to its own close of the connection and is held inside it
 		inClose, held := make(chan struct{}), make(chan struct{})
-		resume := sync.OnceFunc(func() { close(held) })
+		resume = sync.OnceFunc(func() { close(held) })
 		defer resume()
 		f.onClose(0, func() { close(inClose); <-held })
 		unpark()
 		requireChannelClosed(t, inClose, "Close closing the connection")
 		require(t, peerRunContextDone(f.s.ctx), "Close reached the connection with the Service context live")
 		calls[2]++
-		defer func() { resume(); requireReturned(t, closed, "Close") }()
 	}
 	release()
 	requireImageResult(t, awaitImageResult(t, done, "request admitted before the drain"), 1, 1, net.ErrClosed, "request admitted before the drain")
@@ -1323,10 +1334,10 @@ func testImageRefusalAcrossDrain(t *testing.T, canceled bool) {
 	f.requireEnd(t, inst, net.ErrClosed, "recorded end of the request admitted before the drain")
 	requireEqual(t, f.conns[0].socketCalls(), calls, "write deadlines, writes and closes across the drain, with the close by Close alone")
 	require(t, !p.bodyConnClosed(), "the refused request closed its connection")
-	if !canceled {
-		unpark()
-		requireReturned(t, closed, "Close")
-	}
+	resume()
+	unpark()
+	requireReturned(t, closed, "Close")
+	closeJoined = true
 }
 
 // checkImageTransportEndHooks ends a request by its own failed write, by the refusal behind another frame's failed
@@ -1344,18 +1355,24 @@ func checkImageTransportEndHooks(t *testing.T, end string) {
 		}
 	}
 	ctx.onStop, owner.onStop = stop, stop
-	want, leases, stall := error(net.ErrClosed), f.leases(), f.wires[0].armStallAfter(0)
-	release, cfg := sync.OnceFunc(func() { stall.release <- syscall.EPIPE }), &f.s.cfg.PeerRuntimeConfig
-	defer release()
+	want, leases, cfg := error(net.ErrClosed), f.leases(), &f.s.cfg.PeerRuntimeConfig
 	usual := cfg.MaxMessageSize
+	var stall *imageStall
+	var release func()
 	switch end {
 	case "write failure":
-		want = syscall.EPIPE
+		want, stall = syscall.EPIPE, f.wires[0].armStallAfter(0)
+		release = sync.OnceFunc(func() { stall.release <- syscall.EPIPE })
+		defer release()
 	case "write refusal":
+		stall = f.wires[0].armStallAfter(0)
+		release = sync.OnceFunc(func() { stall.release <- syscall.EPIPE })
+		defer release()
 		release()
 		requireEqual[error](t, f.peers[0].sendOptional(messageGetAddr, nil), syscall.EPIPE, "optional frame failed by the connection")
 	default:
 		want, cfg.MaxMessageSize = nil, 119
+		defer func() { cfg.MaxMessageSize = usual }()
 	}
 	done := (<-chan imageResult)(nil)
 	if end == "write failure" {
@@ -2720,12 +2737,16 @@ func (f *imageReplyFixture) requireReplyAttemptKept(t *testing.T, r *ImageRound,
 // requester mutex is free there.
 func (f *imageReplyFixture) receiveInClose(w imageReplyPeer, r *ImageRound, start [36]byte) *receivedInClose {
 	got := &receivedInClose{err: errImageNoResult}
+	var fired atomic.Bool
 	w.conn.mu.Lock()
-	w.conn.closeHook = sync.OnceFunc(func() {
+	w.conn.closeHook = func() {
+		if fired.Swap(true) {
+			return
+		}
 		if !strings.Contains(heldLocks(w.current), "image requester") {
 			got.got, got.err = f.receiveReplyRaw(r, start)
 		}
-	})
+	}
 	w.conn.mu.Unlock()
 	return got
 }
@@ -2819,6 +2840,7 @@ func checkImageReplyAcrossFailedWrite(t *testing.T, tc imageFailedWriteReplyCase
 		requireEqual(t, [2]any{p.conn.socketCalls()[2], p.current.snapshotState().LastError}, [2]any{1, before}, "closes and last error after the error text read unwound")
 		requireEqual(t, reads, 1, "reads of the error text")
 		requireEqual(t, usage(), [2]uint64{}, "pending and holder bytes after the error text read unwound")
+		require(t, !tc.probe || !qualified(), "round token of the probe source after the error text read unwound")
 		return
 	}
 	requireEqual(t, report, any(imageResult{q: q}), "request its reply completed")
@@ -2902,6 +2924,7 @@ func testImageEarlierOutcomeAcrossFailedWrite(t *testing.T, probe, beforeConnect
 		cfg := &f.s.cfg.PeerRuntimeConfig
 		usual := cfg.MaxMessageSize
 		cfg.MaxMessageSize = 119
+		defer func() { cfg.MaxMessageSize = usual }()
 		for id := uint64(1); id <= 2; id++ {
 			q, got := call(0, id, byte(id))
 			require(t, got.q == q && got.err != nil && got.err.Error() == "message exceeds cap", "request %d refused before the connection: %+v, want its query and the cap refusal", id, got)

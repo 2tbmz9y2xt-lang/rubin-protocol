@@ -614,30 +614,41 @@ func testImageFailedWriteUnwinds(t *testing.T) {
 			f, limits := newImageTestFixture(t, 2), imageTestLimits(24*time.Hour, 48*time.Hour)
 			limits.Global.PendingNetworkBytes = 120
 			round, ctx := f.round(t, limits, 0, 1), newImageHookCtx()
+			f.peers[0].setLastError(imageEarlierDiagnostic)
 			live := context.Background()
 			gone, cancel := context.WithCancel(live)
 			cancel()
-			inError, taken := imageResult{err: errImageNoResult}, imageResult{err: errImageNoResult}
-			writeErr := &imageTextHookError{sync.OnceFunc(func() {
+			inError, taken, reads := imageResult{err: errImageNoResult}, imageResult{err: errImageNoResult}, 0
+			writeErr := &imageTextHookError{func() {
+				if reads++; reads > 1 {
+					return
+				}
 				inError = requestWithin(lifecycleWatchdog/2, round, live, f.ids[1], 2, imageTestByteLimit)
 				taken = takeImage(round, gone, 1)
 				if unwinds {
 					panic(imageUnwindSentinel)
 				}
-			})}
+			}}
 			stall := f.wires[0].armStallAfter(0)
+			release := sync.OnceFunc(func() { stall.release <- writeErr })
+			defer release()
 			pending := f.goRecovered(round, ctx, 0, 1)
 			requireChannelClosed(t, stall.entered, "write of the request")
 			inst := f.instance(1)
 			requireEqual(t, ctx.endAndRun(errImageRequestEnd), 1, "request context functions")
 			f.waitRetired(t, inst, errImageRequestEnd, "end applied during the write")
-			stall.release <- writeErr
+			release()
 			got := awaitImageResult(t, pending, "request ended during its write")
+			requireImageResult(t, f.request(round, live, 0, 3), 2, 3, net.ErrClosed, "next request on the session of the failed write")
+			f.requireAttemptKept(t, round, 0, 3)
+			requireEqual(t, f.conns[0].socketCalls(), [3]int{1, 1, 1}, "write deadlines, writes and closes of the failed write and the refused next request")
+			requireEqual(t, reads, 1, "reads of the error text")
 			requireImageResult(t, inError, 1, 2, nil, "request on the other session while the failed write's error is recorded")
 			requireEqual(t, taken, imageResult{err: context.Canceled}, "Receive for the ended request while the failed write's error is recorded")
 			if unwinds {
 				requireImageUnwindValue(t, got, false)
 				requireImageAbsent(t, round, gone, 1, errImageNoAssignment)
+				f.requireFault(t, 0, 1, imageEarlierDiagnostic, "after the error text read panicked")
 				return
 			}
 			requireEqual(t, got, any(imageResult{q: expectedImageQuery(1, 1)}), "request ended during its write")
@@ -650,6 +661,8 @@ func testImageFailedWriteUnwinds(t *testing.T) {
 		f, round := newImageRound(t, 1, 0)
 		earlier := f.admitted(t, round, context.Background(), 0, 2, 1)
 		stall, pending := f.stalledRequest(t, round, context.Background(), 0, 1)
+		releaseStall := sync.OnceFunc(func() { stall.release <- syscall.EPIPE })
+		defer releaseStall()
 		parked := goTakeImage(round, t.Context(), 1)
 		synctest.Wait()
 		requireImageWaiting(t, parked, "Receive on the start of the request inside its write")
@@ -657,7 +670,7 @@ func testImageFailedWriteUnwinds(t *testing.T) {
 		releaseClose := sync.OnceFunc(func() { close(held) })
 		defer releaseClose() // a failed check must not leave the request inside its close
 		f.onClose(0, func() { close(inClose); <-held })
-		stall.release <- syscall.EPIPE
+		releaseStall()
 		requireChannelClosed(t, inClose, "close by the failed request")
 		synctest.Wait()
 		select {
@@ -685,13 +698,17 @@ func testImagePendingBeforeLastError(t *testing.T) {
 	f, limits := newImageTestFixture(t, 2), imageTestLimits(24*time.Hour, 48*time.Hour)
 	limits.Global.PendingNetworkBytes = 120
 	round := f.round(t, limits, 0, 1)
-	inError := imageResult{err: errImageNoResult}
-	writeErr := &imageTextHookError{sync.OnceFunc(func() {
+	inError, reads := imageResult{err: errImageNoResult}, 0
+	writeErr := &imageTextHookError{func() {
+		if reads++; reads > 1 {
+			return
+		}
 		inError = requestWithin(lifecycleWatchdog/2, round, context.Background(), f.ids[1], 2, imageTestByteLimit)
-	})}
+	}}
 	f.wires[0].armStallAfter(0).release <- writeErr
 	requireEqual(t, f.request(round, context.Background(), 0, 1), imageResult{expectedImageQuery(1, 1), writeErr}, "failed write")
 	requireImageResult(t, inError, 1, 2, nil, "request on the other session while the failed write's error is recorded")
+	requireEqual(t, reads, 1, "reads of the error text")
 	f.requireFault(t, 0, 1, "image test write failure", "after the failed write")
 	requireReturned(t, lifecycleClose(f.s), "Close")
 }
@@ -712,15 +729,19 @@ func testImageRetirementUnwindAfterFrameError(t *testing.T, tc imageRetirementUn
 	round := f.imageTestFixture.round(t, imageTestLimits(), 0, 1)
 	wantText, wantCalls, cfg := "message exceeds cap", [3]int{0, 0, 1}, &f.s.cfg.PeerRuntimeConfig
 	usual := cfg.MaxMessageSize
-	writeErr, atText := tc.cause, "error text not read"
+	writeErr, atText, reads := tc.cause, "error text not read", 0
 	switch {
 	case tc.cap != 0:
 		cfg.MaxMessageSize = tc.cap
+		defer func() { cfg.MaxMessageSize = usual }()
 	case writeErr != nil:
 		wantText = writeErr.Error()
 	default:
 		wantText = "image test write failure"
-		writeErr = &imageTextHookError{sync.OnceFunc(func() {
+		writeErr = &imageTextHookError{func() {
+			if reads++; reads > 1 {
+				return
+			}
 			if !f.peers[0].writeMu.TryLock() {
 				atText = "writer mutex held"
 				return
@@ -733,7 +754,7 @@ func testImageRetirementUnwindAfterFrameError(t *testing.T, tc imageRetirementUn
 			}
 			atText = fmt.Sprintf("current=%v indexed=%d pending=%v", currentLocked(req, imageTestAnchor, 1) != nil, len(f.peers[0].imageSession.currentByID), snapshot.pending)
 			req.mu.Unlock()
-		})}
+		}}
 	}
 	if writeErr != nil {
 		wantCalls = [3]int{1, 1, 1}
@@ -759,7 +780,7 @@ func testImageRetirementUnwindAfterFrameError(t *testing.T, tc imageRetirementUn
 	cfg.MaxMessageSize = usual
 	if writeErr != nil {
 		requireImageResult(t, next, 2, 2, net.ErrClosed, "request after the connection error")
-		require(t, tc.cause != nil || atText == "current=false indexed=0 pending=[0 0]", "failed write's registration and pending bytes when its error text is read: %s", atText)
+		require(t, tc.cause != nil || (reads == 1 && atText == "current=false indexed=0 pending=[0 0]"), "failed write's error text reads %d, registration and pending bytes when its error text is read: %s", reads, atText)
 	} else {
 		wantCalls[2] = 2
 		require(t, next.q == expectedImageQuery(2, 2) && next.err != nil && next.err.Error() == wantText, "request after the frame refused before the connection: %+v, want the second query and %q", next, wantText)

@@ -1945,10 +1945,15 @@ func (f *imageTestFixture) requireTimerSpent(t *testing.T, anchor ImageAnchor, s
 }
 
 func (f *imageTestFixture) onClose(session int, hook func()) {
-	var once sync.Once
+	var fired atomic.Bool
 	conn := f.conns[session]
 	conn.mu.Lock()
-	conn.closeHook = func() { once.Do(hook) }
+	conn.closeHook = func() {
+		if fired.Swap(true) {
+			return
+		}
+		hook()
+	}
 	conn.mu.Unlock()
 }
 
