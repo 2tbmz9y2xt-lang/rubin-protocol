@@ -703,16 +703,11 @@ func TestImageChunkFixtureNativeGrant(t *testing.T) {
 			name                           string
 			old, next, passes, work, bytes uint64
 		}{
-			{"credit", old, next, 5, g, normal.NativeBytes},
-			{"passes", old, next, 4, g, normal.NativeBytes},
-			{"work", old, next, normal.Passes, g - 1, normal.NativeBytes},
-			{"refusal", old, next, normal.Passes, g, normal.NativeBytes},
-			{"old", old - 1, next, normal.Passes, g, normal.NativeBytes},
-			{"candidate", old, next - 1, normal.Passes, g, normal.NativeBytes},
-			{"large old", full - 10, full, normal.Passes, full, normal.NativeBytes},
-			{"sum", old, full, normal.Passes, full, full},
-			{"grant", old, full / 3, normal.Passes, full, full},
-			{"scaled", 1 << 46, 1 << 47, normal.Passes, full, full},
+			{"credit", old, next, 5, g, normal.NativeBytes}, {"passes", old, next, 4, g, normal.NativeBytes},
+			{"work", old, next, normal.Passes, g - 1, normal.NativeBytes}, {"refusal", old, next, normal.Passes, g, normal.NativeBytes},
+			{"old", old - 1, next, normal.Passes, g, normal.NativeBytes}, {"candidate", old, next - 1, normal.Passes, g, normal.NativeBytes},
+			{"large old", full - 10, full, normal.Passes, full, normal.NativeBytes}, {"sum", old, full, normal.Passes, full, full},
+			{"grant", old, full / 3, normal.Passes, full, full}, {"scaled", 1 << 46, 1 << 47, normal.Passes, full, full},
 		} {
 			t.Run(fmt.Sprint(n, tc.name), func(t *testing.T) {
 				w := newChunk(t, []UTXOImageEntry{chunkEntry(0), chunkEntry(4), chunkEntry(6), chunkEntry(7)}, "pruned")
