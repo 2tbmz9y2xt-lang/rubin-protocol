@@ -38,15 +38,13 @@ func (choice ImageChunkChoiceV1) Excluded() bool {
 	return choice.state == nil || choice.state.excluded.Load()
 }
 
-// ImageChunkCreditV1 bounds cumulative planning, retained bytes for both roles,
-// and native operations including a possible crossing. No debit is refundable.
+// ImageChunkCreditV1 sets nonrefundable planning, BOTH retention and native grants including crossing.
 type ImageChunkCreditV1 struct {
 	Attempts, Bytes, Work, Retention uint64
 	Passes, NativeWork, NativeBytes  uint64
 }
 
-// ImageChunkWindowV1 shares the original deadline and remaining grants across
-// copies, retries and destination generations.
+// ImageChunkWindowV1 shares the original deadline and remaining grants across copies, retries and generations.
 type ImageChunkWindowV1 struct{ state *imageChunkWindow }
 
 type imageChunkWindow struct {
@@ -61,36 +59,37 @@ func NewImageChunkWindowV1(deadline time.Time, credit ImageChunkCreditV1) ImageC
 	return ImageChunkWindowV1{&imageChunkWindow{deadline: deadline, initial: credit, left: credit}}
 }
 
-// debit admits a whole grant at once. No callback runs under the lock.
-func (w *imageChunkWindow) debit(d ImageChunkCreditV1) bool {
+// debit polls under the window lock and admits a whole grant before its first use.
+func (c *imageChunkCall) debit(d ImageChunkCreditV1, eligible bool) error {
+	w := c.Window.state
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if err := c.poll(); err != nil {
+		return err
+	}
 	b := &w.left
-	if !allImageChecks(d.Attempts <= b.Attempts, d.Bytes <= b.Bytes, d.Work <= b.Work, d.Retention <= b.Retention,
+	if !allImageChecks(eligible, d.Attempts <= b.Attempts, d.Bytes <= b.Bytes, d.Work <= b.Work, d.Retention <= b.Retention,
 		d.Passes <= b.Passes, d.NativeWork <= b.NativeWork, d.NativeBytes <= b.NativeBytes) {
-		return false
+		return c.stop(selectedSideCapacity, errImageChunkCapacity)
 	}
 	b.Attempts, b.Bytes, b.Work = b.Attempts-d.Attempts, b.Bytes-d.Bytes, b.Work-d.Work
 	b.Retention, b.Passes = b.Retention-d.Retention, b.Passes-d.Passes
 	b.NativeWork, b.NativeBytes = b.NativeWork-d.NativeWork, b.NativeBytes-d.NativeBytes
-	return true
+	return nil
 }
 
-// ImageChunkLimitsV1 bounds one operation and the prospective per-role prefix.
-// Both row bounds must admit a representable native grant for the counter alone.
-// OldRows and CandidateRows are prequalified upper bounds across both roles'
-// entry and node ranks, including surplus rows and possible crossing images.
-// For n entries in either image, even unfinished, its bound is at least 2*(n+max(0,2*n-1)).
-// CandidateRows also covers OldRows + 2*(P-1), where P counts one counter plus new entries and emitted nodes.
-// Published bounds the entire frozen deployment set, including ignored members.
+// ImageChunkLimitsV1 bounds each operation and the prospective per-role prefix.
+// OldRows and CandidateRows cover both roles' entries, nodes, surplus and possible crossing images.
+// Each must admit the counter grant and at least 2*(n+max(0,2*n-1)) rows even for unfinished prefixes.
+// CandidateRows also covers OldRows + 2*(P-1) for P pairs including the counter.
+// Published covers the full frozen deployment set including ignored descriptors.
 type ImageChunkLimitsV1 struct {
 	Scratch, Payload, Entries, LogicalBytes, Nodes uint64
 	OldRows, CandidateRows, Published              uint64
 }
 
-// ImageChunkConfigV1 binds the scheduled query independently of reply context.
-// One contiguous consumer retains Choice and Window and keeps nested inputs,
-// historical providers and their verified bounds immutable through return.
+// ImageChunkConfigV1 binds the query separately from reply context. One contiguous consumer retains
+// Choice and Window and keeps nested inputs, historical providers and verified bounds immutable through return.
 type ImageChunkConfigV1 struct {
 	Session             *ImagePrefixSessionV1
 	Choice              ImageChunkChoiceV1
@@ -102,12 +101,10 @@ type ImageChunkConfigV1 struct {
 	Rotation            RotationProvider
 }
 
-// ImageChunkOutcomeV1 preserves raw Truth, Stage, Index and Err. Cause records
-// the local decision separately. CanonicalTruth describes private progress.
-// Only proved NEW acknowledges Checkpoint and its terminal predicate. Terminal
-// NEW reports supply. Only clean live nonterminal NEW transfers a Session.
-// A target local decision requires independent requalification and whole-pair
-// cleanup before retry. UNKNOWN requires fresh classification.
+// ImageChunkOutcomeV1 keeps raw Truth, Stage, Index and Err apart from the local Cause.
+// CanonicalTruth is private. Only proved NEW acknowledges Checkpoint and Terminal, with supply at terminal.
+// Only clean live nonterminal NEW transfers a Session. Target-local damage requires independent
+// requalification and whole-pair cleanup before retry. UNKNOWN requires fresh classification.
 type ImageChunkOutcomeV1 struct {
 	Result, CanonicalTruth, Diagnostic, Decision, Site string
 	Role                                               mdbx.TreeRoleSelectorV1
@@ -143,13 +140,12 @@ type imageChunkCall struct {
 	grow                  func(uint64) error
 	live                  uint64
 	command               [12]byte
-	payload               []byte
+	payload, saved        []byte
 	typed                 bool
 	echo                  UTXOImageQuery
 	interval              *UTXOImageRange
 	tree                  mdbx.TreeAuthorityV1
 	prev, next            ImageCheckpointV1
-	saved                 []byte
 	records               []mdbx.TreeImageRecordV1
 	supply                *big.Int
 	sentinel, privateRead error
@@ -158,21 +154,18 @@ type imageChunkCall struct {
 	out                   ImageChunkOutcomeV1
 }
 
-// AppendImageChunkMDBX appends a complete admitted utxoimg on one LaneOperation.
-// The caller owns current assignment, source and header qualification. The call
-// checks durable lineage, scalar layout, correlation, proof, membership and
-// guarded BOTH publication in order. Entry into the Store can end serving even
-// on OLD. Only an unspent live session and undamaged lineage permit same-owner
-// retry under remaining grants. No result selects a canonical state.
+// AppendImageChunkMDBX appends a complete admitted utxoimg on one LaneOperation. The caller qualifies
+// the current assignment, source and headers. Durable lineage, scalar layout, correlation, proof,
+// membership and guarded BOTH publication are checked in order. Even OLD can end serving. Same-owner
+// retry requires a live unspent session, undamaged lineage and remaining grants. No canonical state is selected.
 func AppendImageChunkMDBX(ctx context.Context, store *mdbx.Store, account *mdbx.OperationAccount, view ReplayHeaderCandidateView148V1, cfg *ImageChunkConfigV1, command [12]byte, payload []byte) ImageChunkOutcomeV1 {
 	c := imageChunkCall{command: command, payload: payload}
 	return c.run(ctx, store, account, view, cfg)
 }
 
-// AppendVerifiedImageChunkMDBX requires the unchanged Query and Range of a
-// successful current requester result after correlation, size and proof checks.
-// Payload must cover Expected.ByteLimit. Shape and cover checks infer neither
-// wire length nor left proof. Ownership, publication and retry follow AppendImageChunkMDBX.
+// AppendVerifiedImageChunkMDBX requires the unchanged Query and Range of a successful requester result
+// after current correlation, size and proof checks. Payload must cover Expected.ByteLimit. Shape and cover
+// infer neither wire length nor left proof. Ownership, publication and retry follow AppendImageChunkMDBX.
 func AppendVerifiedImageChunkMDBX(ctx context.Context, store *mdbx.Store, account *mdbx.OperationAccount, view ReplayHeaderCandidateView148V1, cfg *ImageChunkConfigV1, query UTXOImageQuery, verified *UTXOImageRange) ImageChunkOutcomeV1 {
 	c := imageChunkCall{typed: true, echo: query}
 	if verified != nil {
@@ -208,8 +201,7 @@ func (c *imageChunkCall) preflight(ctx context.Context, store *mdbx.Store, accou
 
 // validLimits rejects unrepresentable planning bounds before the first hold.
 func (c *imageChunkCall) validLimits() bool {
-	l, w := c.Limits, c.Window.state
-	b := w.initial
+	l, w, b := c.Limits, c.Window.state, c.Window.state.initial
 	return allImageChecks(!w.deadline.IsZero(), b.Attempts > 0, b.Bytes > 0, b.Work > 0, b.Retention > 0, b.Passes > 0, b.NativeWork > 0, b.NativeBytes > 0,
 		l.Scratch > 0, l.Scratch <= mdbx.LaneMaxBytes, l.Payload > 0, l.Payload <= utxoImageMaxPayload, l.Entries > 0, l.LogicalBytes > 0, l.Nodes > 0,
 		l.OldRows > 0, l.CandidateRows >= l.OldRows, l.nativeWork(1) != 0, !c.typed || uint64(c.Expected.ByteLimit) <= l.Payload,
@@ -223,8 +215,7 @@ func (c *imageChunkCall) run(ctx context.Context, store *mdbx.Store, account *md
 	if c.preflight(ctx, store, account, view, cfg) != nil {
 		return c.local(ctx)
 	}
-	if !c.Window.state.debit(ImageChunkCreditV1{Attempts: 1}) {
-		_ = c.stop(selectedSideCapacity, errImageChunkCapacity)
+	if c.debit(ImageChunkCreditV1{Attempts: 1}, true) != nil {
 		return c.local(ctx)
 	}
 	err := account.WithGrowingReservationV1(func(grow func(uint64) error) error {
@@ -280,11 +271,8 @@ func (c *imageChunkCall) poll() error {
 
 // fund prepays planning work and retains the additional workspace on the lane.
 func (c *imageChunkCall) fund(size, work uint64) error {
-	if err := c.poll(); err != nil {
+	if err := c.debit(ImageChunkCreditV1{Bytes: size, Work: work}, size <= c.Limits.Scratch-c.live); err != nil {
 		return err
-	}
-	if size > c.Limits.Scratch-c.live || !c.Window.state.debit(ImageChunkCreditV1{Bytes: size, Work: work}) {
-		return c.stop(selectedSideCapacity, errImageChunkCapacity)
 	}
 	if err := c.grow(size); err != nil {
 		if mdbx.IsOperationReservationCapacity(err) {
@@ -332,9 +320,15 @@ func (c *imageChunkCall) authority(r *mdbx.Reader) error {
 	if err != nil {
 		return err
 	}
-	if !present || tree.SourceKind != mdbx.TreeSourceImageV1 {
-		if cls, e := ClassifyImageSourceAuthorityV1(tree, nil); allImageChecks(present, cls.Route == ImageSourceRouteInvalidAuthorityV1) {
-			return c.stop(selectedSideIntegrity, e)
+	if !allImageChecks(present, tree.SourceKind == mdbx.TreeSourceImageV1) {
+		cls, cause := ClassifyImageSourceAuthorityV1(tree, nil)
+		if allImageChecks(present, cls.Route == ImageSourceRouteInvalidAuthorityV1) {
+			return c.stop(selectedSideIntegrity, cause)
+		}
+		if cls.Route == ImageSourceRouteRetainedImageRecoveryV1 {
+			if err := c.database(r, cls.Intent.DatabaseID); err != nil {
+				return err
+			}
 		}
 		return c.stop(replayEntryStale, errImageChunkPhase)
 	}
@@ -342,18 +336,12 @@ func (c *imageChunkCall) authority(r *mdbx.Reader) error {
 	if err != nil {
 		return c.stop(selectedSideIntegrity, err)
 	}
-	if !allImageChecks(checkpointMatchesTreeEnvelope(cp, tree), (tree.SourceIntent == nil) == cp.OriginalSourceIntent.Replacement) {
-		return c.stop(selectedSideIntegrity, errImageEnvelopeInvalid)
-	}
 	c.tree, c.prev = tree, cp
-	return c.database(r)
+	return c.lineage(r)
 }
 
-// database checks the opened identity and persisted destination before caller lineage.
-func (c *imageChunkCall) database(r *mdbx.Reader) error {
-	if src := c.tree.SourceIntent; src != nil && !ImageSourceIntentsEqualV1(src.Payload, c.prev) {
-		return c.stop(selectedSideIntegrity, errImageEnvelopeInvalid)
-	}
+// database checks the opened identity against the stored row and its persisted IMAGE binding.
+func (c *imageChunkCall) database(r *mdbx.Reader, expected [32]byte) error {
 	if err := c.fund(33, 2); err != nil {
 		return err
 	}
@@ -370,15 +358,21 @@ func (c *imageChunkCall) database(r *mdbx.Reader) error {
 	if err != nil {
 		return err
 	}
-	if !allImageChecks(matches, id == c.prev.Destination.DatabaseID) {
+	if !allImageChecks(matches, id == expected) {
 		return c.stop(selectedSideIntegrity, errImageEntryDatabaseMismatch)
 	}
-	return c.lineage()
+	return nil
 }
 
-// lineage refuses an already completed prefix before matching the whole digest.
-func (c *imageChunkCall) lineage() error {
-	cp, choice := c.prev, c.Choice.state
+// lineage validates the carrier and database before checking phase and caller identity.
+func (c *imageChunkCall) lineage(r *mdbx.Reader) error {
+	cp, choice, src := c.prev, c.Choice.state, c.tree.SourceIntent
+	if !allImageChecks(checkpointMatchesTreeEnvelope(cp, c.tree), (src == nil) == cp.OriginalSourceIntent.Replacement) || src != nil && !ImageSourceIntentsEqualV1(src.Payload, cp) {
+		return c.stop(selectedSideIntegrity, errImageEnvelopeInvalid)
+	}
+	if err := c.database(r, cp.Destination.DatabaseID); err != nil {
+		return err
+	}
 	if cp.Status != mdbx.TreeProgressPartialV1 {
 		return c.stop(replayEntryStale, errImageChunkPhase)
 	}
@@ -394,8 +388,7 @@ func (c *imageChunkCall) lineage() error {
 
 // prefix checks the two targets in role order at each site.
 func (c *imageChunkCall) prefix(r *mdbx.Reader) error {
-	d := c.prev.Destination
-	sites := []string{"binding", "counter", "entry", "leaf"}
+	d, sites := c.prev.Destination, []string{"binding", "counter", "entry", "leaf"}
 	if c.prev.EntryCount == 0 {
 		sites = sites[:2]
 	}
@@ -410,8 +403,7 @@ func (c *imageChunkCall) prefix(r *mdbx.Reader) error {
 	return nil
 }
 
-// read preserves the direct Reader failure. Only qualified private row damage
-// permits a target-local disposition after a clean abort.
+// read preserves Reader errors. Only qualified private row damage permits target-local status on clean abort.
 func (c *imageChunkCall) read(r *mdbx.Reader, site string, g uint64, role mdbx.TreeRoleSelectorV1) error {
 	width, work := uint64(512), uint64(1)
 	if site == "entry" {
@@ -423,8 +415,7 @@ func (c *imageChunkCall) read(r *mdbx.Reader, site string, g uint64, role mdbx.T
 	db, key := c.key(site, g)
 	raw, present, err := r.Get(db, key)
 	if err != nil {
-		c.out.Site, c.out.Role, c.out.Cause = site, role, err
-		c.privateRead = err
+		c.out.Site, c.out.Role, c.out.Cause, c.privateRead = site, role, err, err
 		return err
 	}
 	if site == "binding" {
@@ -528,6 +519,9 @@ func (c *imageChunkCall) checkCover() error {
 
 // correlate binds the complete echo and the independently supplied reply context.
 func (c *imageChunkCall) correlate() error {
+	if err := c.poll(); err != nil {
+		return err
+	}
 	q, in := c.Expected, c.prev.OriginalSourceIntent
 	if !allImageChecks(c.echo == q, q.Height == in.Base.Height, q.BlockHash == in.Base.BlockHash, q.Root == in.Base.UTXORoot, c.ReplyContext == in.Context) {
 		return c.reject("image_identity", errImageChunkInput)
@@ -535,8 +529,7 @@ func (c *imageChunkCall) correlate() error {
 	return nil
 }
 
-// wireRange pays for the scan and copy before decoding, and for exposed
-// descriptors, proof recursion, hashes and cloned data only after correlation.
+// wireRange funds scan and copy before decode, then proof, descriptors, recursion and clones after correlation.
 func (c *imageChunkCall) wireRange() error {
 	size := uint64(len(c.payload))
 	if size > c.Limits.Payload {
@@ -648,8 +641,7 @@ func (c *imageChunkCall) membership() error {
 	return nil
 }
 
-// validationGrant covers provider I/O, both anchor arrays, hash input, sorted
-// comparisons, descriptor copies, filtered set and activation tie counts.
+// validationGrant prepays I/O, anchors, copying, sorting, hashing, filtering and activation tie counts.
 func (c *imageChunkCall) validationGrant(e UtxoEntry) error {
 	size, work := uint64(128+len(e.CovenantData)), uint64(128+len(e.CovenantData))
 	simplicityWithRotation := e.CovenantType == COV_TYPE_CORE_SIMPLICITY && imageRotationPresent(c.Rotation)
@@ -664,11 +656,9 @@ func (c *imageChunkCall) validationGrant(e UtxoEntry) error {
 	return c.fund(size, work)
 }
 
-// advance holds space for the frontier, bounded transient deltas and stable
-// pair bytes. Each push adds one leaf and can close prior unfinished levels.
+// advance funds the frontier, bounded deltas and stable pairs. Each leaf can close unfinished levels.
 func (c *imageChunkCall) advance() error {
-	v, cp := c.interval, c.prev
-	n := uint64(len(v.Entries))
+	v, cp, n := c.interval, c.prev, uint64(len(c.interval.Entries))
 	size, _ := utxoImageEntriesSize(v.Entries, nil)
 	if !c.fits(n, size) {
 		return c.stop(selectedSideCapacity, errImageChunkCapacity)
@@ -696,20 +686,13 @@ func (c *imageChunkCall) advance() error {
 	return nil
 }
 
-// fits uses the base structural bound independently of a later tip's cap.
-// The validated previous prefix and scalar caps bound both additions below 2^60.
+// fits uses the base structural bound. Prior validation and scalar caps keep both sums below 2^60.
 func (c *imageChunkCall) fits(n, size uint64) bool {
-	bound := maxCreatedLogicalStateBytes * (c.prev.OriginalSourceIntent.Base.Height + 1)
-	total := c.prev.EntryCount + n
+	bound, total := maxCreatedLogicalStateBytes*(c.prev.OriginalSourceIntent.Base.Height+1), c.prev.EntryCount+n
 	return allImageChecks(total <= min(c.Limits.Entries, bound/56), c.prev.LogicalBytes+size <= min(c.Limits.LogicalBytes, bound), imageChunkNodes(total) <= c.Limits.Nodes)
 }
 
-func imageChunkNodes(n uint64) uint64 {
-	if n == 0 {
-		return 0
-	}
-	return 2*n - 1
-}
+func imageChunkNodes(n uint64) uint64 { return max(1, 2*n) - 1 }
 
 // push records an insertion and appends the completed nodes in postorder.
 func (c *imageChunkCall) push(f *ImageFrontierV1, i int, e UTXOImageEntry) error {
@@ -717,8 +700,7 @@ func (c *imageChunkCall) push(f *ImageFrontierV1, i int, e UTXOImageEntry) error
 		return err
 	}
 	u, op := e.Entry, e.Outpoint
-	raw := logicalStateEntryBytes(op, u)
-	deltas, err := f.PushStateEntryBytes(raw)
+	deltas, err := f.PushStateEntryBytes(logicalStateEntryBytes(op, u))
 	if err != nil {
 		return c.stop(selectedSideInvariant, err)
 	}
@@ -794,17 +776,16 @@ func (c *imageChunkCall) descriptor() (mdbx.TreeImagePublicationV1, error) {
 	if err := c.poll(); err != nil {
 		return zero, err
 	}
-	cp, d := c.next, c.next.Destination
+	cp, d, pairs := c.next, c.next.Destination, c.records
 	raw, err := EncodeImageAuthorityEnvelopeV1(c.tree, cp, !cp.OriginalSourceIntent.Replacement)
 	if err != nil {
 		return zero, c.stop(selectedSideInvariant, err)
 	}
-	pairs := c.records
+	p := uint64(len(pairs))
 	pairs[0] = imagePairRecord(mdbx.TreeSchemaV1DBIs()[0], 0x10, d.TargetCurrentID, d.TargetLagID, mdbx.LogicalCounterValue(cp.LogicalBytes, cp.EntryCount))
 	pairs[0].Rows[0].BeforePresent, pairs[0].Rows[1].BeforePresent = true, true
-	p := uint64(len(pairs))
-	if !c.nativeGrant(p, uint64(len(raw))) {
-		return zero, c.stop(selectedSideCapacity, errImageChunkCapacity)
+	if err := c.nativeGrant(p, uint64(len(raw))); err != nil {
+		return zero, err
 	}
 	return mdbx.TreeImagePublicationV1{Tag: 2, Authority: raw, RecordLimit: p, Replay: func(_ *mdbx.Reader, yield func(mdbx.TreeImageRecordV1) error) error {
 		for _, rec := range pairs {
@@ -827,16 +808,14 @@ func (l ImageChunkLimitsV1) nativeWork(p uint64) uint64 {
 	return fixed + 9*l.OldRows + 3*l.CandidateRows
 }
 
-// nativeGrant prepays both crossing predicates, complete drains and retained bytes.
-func (c *imageChunkCall) nativeGrant(p, authority uint64) bool {
-	o, k := c.Limits.OldRows, c.Limits.CandidateRows
+// nativeGrant submits the complete crossing and retention charge for a qualified proposal.
+func (c *imageChunkCall) nativeGrant(p, authority uint64) error {
+	o, k, g := c.Limits.OldRows, c.Limits.CandidateRows, c.Limits.nativeWork(p)
 	prev, next := c.prev.EntryCount, c.next.EntryCount
-	g := c.Limits.nativeWork(p)
-	if !allImageChecks(g != 0, o >= 2*(prev+imageChunkNodes(prev)), k >= 2*(next+imageChunkNodes(next)), k-o >= 2*(p-1)) {
-		return false
-	}
 	retained := authority + 2*(25+c.next.LogicalBytes-c.prev.LogicalBytes+8*(next-prev)+186*(p-1-(next-prev)))
-	return c.Window.state.debit(ImageChunkCreditV1{Passes: 5, NativeWork: g, NativeBytes: g*(4*65606) + 32*mdbx.MaxMetadataBytes, Retention: retained})
+	charge := ImageChunkCreditV1{Passes: 5, NativeWork: g, NativeBytes: g*(4*65606) + 32*mdbx.MaxMetadataBytes, Retention: retained}
+	eligible := allImageChecks(g != 0, o >= 2*(prev+imageChunkNodes(prev)), k >= 2*(next+imageChunkNodes(next)), k-o >= 2*(p-1))
+	return c.debit(charge, eligible)
 }
 
 // version checks the scalar before polling for subsequent work.
@@ -921,8 +900,7 @@ func (c *imageChunkCall) project(ctx context.Context) {
 
 // acknowledge transfers only a clean nonterminal winner after guard release.
 func (c *imageChunkCall) acknowledge() {
-	o := &c.out
-	cp := c.next
+	o, cp := &c.out, c.next
 	o.Checkpoint, o.Terminal, o.AfterBaseSupply = &cp, cp.Terminal, c.supply
 	if o.Err != nil || o.Terminal {
 		return
@@ -935,8 +913,7 @@ func (c *imageChunkCall) acknowledge() {
 	o.Session = session
 }
 
-// causes scopes only the recorded private Get. Cleanup retains native order
-// with integrity and invariant precedence over an earlier resource refusal.
+// causes scopes only the recorded Get and keeps native order with integrity and invariant precedence.
 func (c *imageChunkCall) causes() string {
 	call := replayEntryCall{sentinel: c.sentinel, result: c.out.Result, planned: replayTreeSnapshotOnly(c.out.Err)}
 	result := ""
