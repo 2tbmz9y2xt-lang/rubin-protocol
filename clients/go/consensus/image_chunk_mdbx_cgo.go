@@ -79,6 +79,8 @@ func (w *imageChunkWindow) debit(d ImageChunkCreditV1) bool {
 // ImageChunkLimitsV1 bounds one operation and the prospective per-role prefix.
 // OldRows and CandidateRows are prequalified upper bounds across both roles'
 // entry and node ranks, including surplus rows and possible crossing images.
+// For n entries in either image, even unfinished, its bound is at least 2*(n+max(0,2*n-1)).
+// CandidateRows also covers OldRows + 2*(P-1), where P counts one counter plus new entries and emitted nodes.
 // Published bounds the entire frozen deployment set, including ignored members.
 type ImageChunkLimitsV1 struct {
 	Scratch, Payload, Entries, LogicalBytes, Nodes uint64
@@ -643,7 +645,8 @@ func (c *imageChunkCall) membership() error {
 // comparisons, descriptor copies, filtered set and activation tie counts.
 func (c *imageChunkCall) validationGrant(e UtxoEntry) error {
 	size, work := uint64(128+len(e.CovenantData)), uint64(128+len(e.CovenantData))
-	if e.CovenantType == COV_TYPE_CORE_SIMPLICITY && simplicityDeploymentFromRotation(c.Rotation) != nil {
+	simplicityWithRotation := e.CovenantType == COV_TYPE_CORE_SIMPLICITY && imageRotationPresent(c.Rotation)
+	if simplicityWithRotation && simplicityDeploymentFromRotation(c.Rotation) != nil {
 		n := c.Limits.Published
 		size += 4096 + 2048*n
 		work += 32 + 256*n
