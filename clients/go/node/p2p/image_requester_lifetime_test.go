@@ -814,6 +814,7 @@ func checkImageReplyAgainstRefusal(t *testing.T, probe, replyFirst bool) {
 		requireReplySent(t, pending, q, net.ErrClosed)
 		fresh := [32]byte{0x27}
 		send(0, query(4, 4), net.ErrClosed, fresh)
+		f.requireReplyAttemptKept(t, r, 0, 4, fresh)
 		deliver(0, q)
 		deliver(0, query(4, 4))
 		late, lateErr := f.receiveReplyRaw(r, query(4, 4).StartKey)
@@ -2751,6 +2752,7 @@ func checkImageReplyAcrossFailedWrite(t *testing.T, tc imageFailedWriteReplyCase
 	report := awaitImageResult(t, send.done, "request whose write failed")
 	q2 := imageReplyQuery(replyEmptyAnchor, 2, 2, replyLimit)
 	requireEqual(t, imageReplyCall(r, t.Context(), f.ids[0], q2, hash), imageResult{q2, net.ErrClosed}, "next request on the session of the failed write")
+	f.requireReplyAttemptKept(t, r, 0, 2, hash)
 	requireReplyResult(t, taken, takenErr, ImageResult{}, context.Canceled)
 	requireEqual(t, inError, [2]uint64{0, held}, "pending and holder bytes while the error text is read")
 	requireEqual(t, p.conn.socketCalls(), [3]int{prior[0] + 2, prior[1] + 2, prior[2] + 1}, "write deadlines, writes and closes of the failed header and payload writes and the next request")
@@ -2813,6 +2815,7 @@ func testImageEarlierOutcomeAcrossFailedWrite(t *testing.T, probe, beforeConnect
 		for id := uint64(1); id <= 2; id++ {
 			q, got := call(0, id, byte(id))
 			require(t, got.q == q && got.err != nil && got.err.Error() == "message exceeds cap", "request %d refused before the connection: %+v, want its query and the cap refusal", id, got)
+			f.requireReplyAttemptKept(t, r, 0, byte(id), hash)
 		}
 		cfg.MaxMessageSize = usual
 	} else {
@@ -2851,6 +2854,7 @@ func testImageDirectWritesBesideReaderLease(t *testing.T, retryFirst bool) {
 		id = 2
 	}
 	requireImageResult(t, f.request(round, ctx, 0, 5), id, 5, net.ErrClosed, "IMAGE request after the failed direct write")
+	f.requireAttemptKept(t, round, 0, 5)
 	requireEqual(t, compact.readerLost(p), "", "reconstruction charge of the reader after the failed direct write and the refused IMAGE request")
 	require(t, !directRetry(t, p, other), "re-request after the failed direct write completed a send")
 	requireEqual(t, compact.readerLost(p), "", "reconstruction charge of the reader after the refused re-request")

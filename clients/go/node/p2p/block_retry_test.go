@@ -473,7 +473,8 @@ func parkBlockRetryWrite(t *testing.T, p *peer, conn *blockRetryConn, hash [32]b
 }
 
 // dumpIfFree returns peerDump and the reconstruction check, or the held mutexes in place of both when held, a
-// heldLocks result, is not empty: both wait for mutexes of that list.
+// heldLocks result, is not empty: both lock mutexes of that list, and also the recording connection's and the inbound
+// block budget's mutexes, which that list leaves out.
 func dumpIfFree(p *peer, c compactReconstruction, held string, skip ...string) (dump, lost string) {
 	if held != "" {
 		return "not taken, held: " + held, "not taken, held: " + held
@@ -873,6 +874,7 @@ func TestBlockRetrySend(t *testing.T) {
 		f.wires[0].armStallAfter(0).release <- syscall.EPIPE
 		requireEqual[error](t, p.sendOptional(messageGetAddr, nil), syscall.EPIPE, "optional frame failed by the connection")
 		requireImageResult(t, f.request(round, context.Background(), 0, 2), 2, 2, net.ErrClosed, "IMAGE request refused after the failed frame")
+		f.requireAttemptKept(t, round, 0, 2)
 		require(t, blockRetrySlotOf(p) == slot && !isClosed(slot.done) && slot.ctx.Err() == nil && f.leases() == base+1 && conn.socketCalls() == [3]int{calls[0] + 1, calls[1] + 1, 0},
 			"SENT slot after the refused IMAGE request: kept=%v done=%v ctx=%v leases=%d calls=%v; want it live with its lease and no Close", blockRetrySlotOf(p) == slot, isClosed(slot.done), slot.ctx.Err(), f.leases(), conn.socketCalls())
 		p.disposeBlockRetry(hash)
@@ -883,7 +885,9 @@ func TestBlockRetrySend(t *testing.T) {
 		retired, end := f.ended(inst)
 		require(t, !retired && end == nil && f.instance(1) == inst, "IMAGE assignment sent before both refusals: retired=%v end=%v current=%v, want it still current", retired, end, f.instance(1) == inst)
 		requireEqual(t, observePeer(p), want, "peer state, quality and peer manager entry after both refusals")
-		requireImageResult(t, f.request(f.round(t, imageTestLimits(), 0), context.Background(), 0, 7), 3, 7, net.ErrClosed, "request of a new round over the same source")
+		later := f.round(t, imageTestLimits(), 0)
+		requireImageResult(t, f.request(later, context.Background(), 0, 7), 3, 7, net.ErrClosed, "request of a new round over the same source")
+		f.requireAttemptKept(t, later, 0, 7)
 		f.s.retireRequesterPeer(p) // what the session's exit runs
 		requireImageTake(t, round, t.Context(), 1, expectedImageQuery(1, 1), errImageDisconnected, "earlier assignment at the session's exit")
 	})
@@ -1365,6 +1369,7 @@ func testBlockRetryRetirementUnwind(t *testing.T, hash [32]byte, tc blockRetryRe
 		defer cancel()
 		next := requestWithin(lifecycleWatchdog/2, round, ctx, f.ids[0], 1, imageTestByteLimit)
 		requireImageResult(t, next, 1, 1, net.ErrClosed, "IMAGE request after the re-request unwound in the body retirement")
+		f.requireAttemptKept(t, round, 0, 1)
 	}
 	p.retryMu.Lock()
 	current, phase := p.retry, slot.phase

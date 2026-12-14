@@ -315,14 +315,31 @@ func imageReplyQBytes(q consensus.UTXOImageQuery) []byte {
 	return b
 }
 
+// imageReplyCall makes the Request or Probe of q and returns errImageNoResult when it does not return within
+// lifecycleWatchdog; a call left running ends with ctx.
 func imageReplyCall(r *ImageRound, ctx context.Context, source string, q consensus.UTXOImageQuery, body [32]byte) imageResult {
-	var got imageResult
-	if r.probe {
-		got.q, got.err = r.Probe(ctx, source, q.StartKey, q.ByteLimit, body)
-	} else {
-		got.q, got.err = r.Request(ctx, source, q.StartKey, q.ByteLimit)
+	out := make(chan imageResult, 1)
+	go func() {
+		var got imageResult
+		if r.probe {
+			got.q, got.err = r.Probe(ctx, source, q.StartKey, q.ByteLimit, body)
+		} else {
+			got.q, got.err = r.Request(ctx, source, q.StartKey, q.ByteLimit)
+		}
+		out <- got
+	}()
+	got, ok := receiveWithin(out, lifecycleWatchdog)
+	if !ok {
+		got.err = errImageNoResult
 	}
 	return got
+}
+
+// requireReplyAttemptKept repeats start on the session's source in r and requires the attempted refusal with no query.
+func (f *imageReplyFixture) requireReplyAttemptKept(t *testing.T, r *ImageRound, session int, start byte, body [32]byte) {
+	t.Helper()
+	q := imageReplyQuery(replyEmptyAnchor, 0, start, replyLimit)
+	requireEqual(t, imageReplyCall(r, t.Context(), f.ids[session], q, body), imageResult{err: errImageAttempted}, "the refused start again on its session")
 }
 
 func (f *imageReplyFixture) tryReplyAdmission(r *ImageRound, source int, q consensus.UTXOImageQuery, hash [32]byte) imageResult {
@@ -2073,6 +2090,7 @@ func checkReplyStagedUnwind(t *testing.T, name string) {
 	}
 	next := imageReplyQuery(replyEmptyAnchor, q.RequestID+1, 4, replyLimit)
 	requireReplySent(t, goReplySend(r, t.Context(), f.ids[0], next, h), next, net.ErrClosed)
+	f.requireReplyAttemptKept(t, r, 0, 4, h)
 	requireEqual(t, f.workers[0].conn.socketCalls(), [3]int{calls[0] + 2, calls[1] + 2, calls[2]}, "write deadlines, writes and closes of the interrupted header and payload writes and the probe after them")
 	f.requireToken(f.positiveEmpty(r, 1, 1, 5, h), r, 1, h, true)
 }

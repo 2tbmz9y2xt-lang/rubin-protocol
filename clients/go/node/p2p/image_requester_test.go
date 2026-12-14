@@ -415,9 +415,17 @@ func (f *imageTestFixture) requireFirstHeaderOnlyAfter(t *testing.T, session int
 
 // failedOnClosed makes the next request on the session whose one-call frame write failed, before its own state reads, and
 // requires its refusal and the failed write's deadline, write and Close on top of prior, the counts before that write.
+// requireAttemptKept repeats start on the session's source in round and requires the attempted refusal with no query.
+func (f *imageTestFixture) requireAttemptKept(t *testing.T, round *ImageRound, session int, start byte) {
+	t.Helper()
+	got := requestWithin(lifecycleWatchdog, round, t.Context(), f.ids[session], start, imageTestByteLimit)
+	requireEqual(t, got, imageResult{err: errImageAttempted}, "the refused start again on its session")
+}
+
 func (f *imageTestFixture) failedOnClosed(t *testing.T, round *ImageRound, session int, start byte, wantID uint64, prior [3]int) {
 	t.Helper()
 	requireImageResult(t, f.request(round, context.Background(), session, start), wantID, start, net.ErrClosed, "request after the failed write")
+	f.requireAttemptKept(t, round, session, start)
 	requireEqual(t, f.conns[session].socketCalls(), [3]int{prior[0] + 1, prior[1] + 1, prior[2] + 1}, "write deadlines, writes and closes of the failed write and the request after it")
 	requireImageAbsent(t, round, context.Background(), start, errImageNoAssignment)
 }
@@ -1553,6 +1561,9 @@ func testImageEndDuringWrite(t *testing.T) {
 				wantNextErr, current = net.ErrClosed, 0
 			}
 			requireImageResult(t, f.request(round, context.Background(), 0, 2), 2, 2, wantNextErr, "next request after the write")
+			if tc.writeErr != nil {
+				f.requireAttemptKept(t, round, 0, 2)
+			}
 			f.requireEnd(t, inst, wantEnd, "after the write")
 			f.requireOwners(t, round, 0, imageOwners{
 				ids: 3, current: 1 + current, idKeys: 2, peerKeys: 2, peerKey: true, attempted: 3, starts: 2,
@@ -1562,7 +1573,7 @@ func testImageEndDuringWrite(t *testing.T) {
 			requireEqual(t, f.instance(2) != nil, current == 1, "next request remains current")
 			if tc.writeErr != nil {
 				f.requireFault(t, 0, 1, tc.writeErr.Error(), "after the next request")
-				requireEqual(t, f.conns[0].socketCalls(), calls, "write deadlines, writes and closes of the next request")
+				requireEqual(t, f.conns[0].socketCalls(), calls, "write deadlines, writes and closes of the failed write, and none of the refused next request")
 				requireEqual(t, len(f.wires[0].bytes()), 0, "bytes written by the failed write and the next request")
 				return
 			}
@@ -1970,6 +1981,7 @@ func testImageFailedWrite(t *testing.T) {
 			f.wires[0].armStallAfter(skip).release <- writeErr
 			requireEqual(t, f.request(round, context.Background(), 0, 1), imageResult{expectedImageQuery(1, 1), writeErr}, "failed write")
 			requireImageResult(t, inHook, 2, 2, net.ErrClosed, "request on the same session in the close hook")
+			f.requireAttemptKept(t, round, 0, 2)
 			require(t, held == "" && reads == 1, "failed write's error text read %d times, the twelve listed mutexes held at the last read %q; want one read with none of them held", reads, held)
 			f.requireFirstHeaderOnly(t, 0, skip != 0)
 			requireEqual(t, f.conns[0].socketCalls(), [3]int{1 + skip, 1 + skip, 1}, "write deadlines, writes and closes after the request in the close hook")
@@ -1984,6 +1996,7 @@ func testImageFailedWrite(t *testing.T) {
 		for id := uint64(1); id <= 2; id++ {
 			got := f.request(round, context.Background(), 0, byte(id))
 			require(t, got.q == expectedImageQuery(id, byte(id)) && got.err != nil && got.err.Error() == "message exceeds cap", "cap refusal: q=%+v err=%v, want id %d start %d and the frame writer's cap refusal", got.q, got.err, id, id)
+			f.requireAttemptKept(t, round, 0, byte(id))
 			written, _ := f.conns[0].snapshot()
 			f.requireUsage(t, round, 0, imageUsage(0, id, id, id, 0), imageUsage(0, id, id, id, 0), "after the cap refusal")
 			require(t, len(written) == 0, "after the cap refusal: %d bytes written, want none", len(written))
