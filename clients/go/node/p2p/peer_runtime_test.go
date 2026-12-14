@@ -107,8 +107,7 @@ func directRetry(t *testing.T, p *peer, hash [32]byte) bool {
 	close(notify)
 	waitUntil(t, func() bool { return retryPhaseNow(p) == blockRetrySent || isClosed(slot.done) }, "the re-request waiter's send decision")
 	if isClosed(slot.done) { // the waiter exited on its own, before the dispose below
-		p.retryMu.Lock()
-		p.retryMu.Unlock()
+		waitRetryBarrier(p)
 		requireEqual(t, slot.ctx.Err(), context.Canceled, "context of the slot whose waiter exited, with the Service context live")
 	}
 	p.disposeBlockRetry(hash)
@@ -661,8 +660,7 @@ func TestPeerWriteSameAddressReplacement(t *testing.T) {
 				f.requireFrames(t, newer, "replacement", expectedImageQuery(1, 3))
 			} else {
 				waitBlockRetryDone(t, slot, "original re-request")
-				old.retryMu.Lock() // the waiter's exit section has released the retry mutex
-				old.retryMu.Unlock()
+				waitRetryBarrier(old)
 				require(t, !directRetry(t, old, hash) && directRetry(t, replacement, hash) && bytes.Equal(f.wires[newer].bytes(), blockRetryFrame(hash)),
 					"re-requests after the failed one: want a refusal through the original session and one getdata frame through the replacement, replacement bytes %x", f.wires[newer].bytes())
 			}

@@ -112,7 +112,7 @@ func testImageRoundAdmissionClock(t *testing.T) {
 func takeImage(round *ImageRound, ctx context.Context, start byte) imageResult {
 	result, err := round.Receive(ctx, imageStart(start))
 	if rest := result; !reflect.DeepEqual(ImageResult{Query: rest.Query}, rest) {
-		err = fmt.Errorf("receive error %v with fields beyond the query %+v", err, rest)
+		err = fmt.Errorf("receive error %s with fields beyond the query %+v", fmt.Sprint(err), rest)
 	}
 	return imageResult{result.Query, err}
 }

@@ -419,6 +419,12 @@ func waitBlockRetryDone(t *testing.T, slot *blockRetrySlot, label string) {
 	}
 }
 
+// waitRetryBarrier returns once the waiter's exit section has released p.retryMu; it reads no peer field.
+func waitRetryBarrier(p *peer) {
+	p.retryMu.Lock()
+	defer p.retryMu.Unlock()
+}
+
 // waitBlockRetryAbsent waits for the waiter's exit where the slot pointer cannot be captured
 // first: the exit clears the slot, closes done and releases the lease in one retryMu section.
 func waitBlockRetryAbsent(t *testing.T, p *peer, label string) {
@@ -804,8 +810,7 @@ func TestBlockRetrySend(t *testing.T) {
 		}
 		close(notify)
 		waitBlockRetryDone(t, slot, "the waiter ending after the send failure")
-		p.retryMu.Lock() // the waiter's exit section has released the retry mutex
-		p.retryMu.Unlock()
+		waitRetryBarrier(p)
 		require(t, !directRetry(t, p, hash), "re-request after the failed one completed a send")
 		requireEqual(t, slot.ctx.Err(), context.Canceled, "context of the slot whose waiter exited after the send failure")
 		requireSameDump(t, dumpAtClose, before, "peer fields the failed write does not own, in the connection Close")
@@ -859,8 +864,7 @@ func TestBlockRetrySend(t *testing.T) {
 			parked := blockRetrySlotOf(p) == slot && !isClosed(slot.done) && slot.ctx.Err() == nil && leases() == base+1
 			unlock()
 			waitBlockRetryDone(t, slot, "refusal after the writer handoff")
-			p.retryMu.Lock() // the waiter's exit section has released the retry mutex
-			p.retryMu.Unlock()
+			waitRetryBarrier(p)
 			requireEqual(t, slot.ctx.Err(), context.Canceled, "context of the slot whose waiter was refused")
 			require(t, parked && blockRetrySlotOf(p) == nil && conn.socketCalls() == [3]int{1, 1, 0} && leases() == base && slot.phase == blockRetryWaiting,
 				"waiter kept its slot and lease while the writer was held=%v; then write deadlines, writes and closes %v, leases=%d, phase=%d; want true, the first frame's calls, %d, WAITING", parked, conn.socketCalls(), leases(), slot.phase, base)
@@ -884,8 +888,7 @@ func TestBlockRetrySend(t *testing.T) {
 			"SENT slot after the refused IMAGE request: kept=%v done=%v ctx=%v leases=%d calls=%v; want it live with its lease and no Close", blockRetrySlotOf(p) == slot, isClosed(slot.done), slot.ctx.Err(), f.leases(), conn.socketCalls())
 		p.disposeBlockRetry(hash)
 		waitBlockRetryDone(t, slot, "disposed SENT slot")
-		p.retryMu.Lock() // the waiter's exit section has released the retry mutex
-		p.retryMu.Unlock()
+		waitRetryBarrier(p)
 		require(t, !directRetry(t, p, [32]byte{0xe5}), "re-request after the failed frame completed a send")
 		retired, end := f.ended(inst)
 		require(t, !retired && end == nil && f.instance(1) == inst, "IMAGE assignment sent before both refusals: retired=%v end=%v current=%v, want it still current", retired, end, f.instance(1) == inst)
@@ -922,8 +925,7 @@ func TestBlockRetrySend(t *testing.T) {
 			conn.closeHook = func() { lastAtClose = observePeer(p).own.LastError }
 			requireEqual(t, p.armBlockRetry(hash, blockRetryReleased(), time.Now()), blockRetryArmed, "arm result")
 			waitBlockRetryAbsent(t, p, "the waiter ending after its own write found the connection closed")
-			p.retryMu.Lock() // the waiter's exit section has released the retry mutex
-			p.retryMu.Unlock()
+			waitRetryBarrier(p)
 			require(t, !directRetry(t, p, hash), "re-request after the write that found the connection closed completed a send")
 			requireEqual(t, conn.socketCalls(), [3]int{1, 1, 1}, "write deadlines, writes and closes of the failed write and the refused re-request")
 			_, closes := conn.snapshot()
@@ -1364,8 +1366,7 @@ func testBlockRetryRetirementUnwind(t *testing.T, hash [32]byte, tc blockRetryRe
 		slot = armBlockRetrySlot(t, p, hash, notify, time.Now())
 		close(notify)
 		waitBlockRetryDone(t, slot, "waiter that exits in the body retirement")
-		p.retryMu.Lock() // the waiter's exit section has released the retry mutex
-		p.retryMu.Unlock()
+		waitRetryBarrier(p)
 	}
 	if tc.writeUnwinds {
 		require(t, !directRetry(t, p, hash), "re-request after the double unwind with no frame error completed a send")

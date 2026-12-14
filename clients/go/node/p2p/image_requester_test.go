@@ -2810,7 +2810,7 @@ func testImagePreWriteEndBeforeRefusal(t *testing.T) {
 			requireEqual(t, len(f.wires[0].bytes()), 0, "accepted bytes after the pre-write end")
 			kept := [2]int{registered[0] - 1, registered[1] - 1} // a pre-write end stops the request's registration on both contexts
 			switch {
-			case tc.want == net.ErrClosed:
+			case errors.Is(tc.want, net.ErrClosed):
 				kept = registered
 			case tc.applied:
 				kept[1] = registered[1] // the round callback already ran, so its stop finds nothing to remove
