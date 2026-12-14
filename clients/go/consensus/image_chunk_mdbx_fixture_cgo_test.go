@@ -135,7 +135,7 @@ func (w *chunkWorld) readFailure(t *testing.T, lo int, tc chunkRead) {
 		prior.reject(t, t.Context(), bad, chunkOld, "image_semantics", 1)
 		w.cfg.Choice = prior.cfg.Choice
 	}
-	if tc.excluded || tc.site.name == "entry" {
+	if tc.excluded || tc.site.name == "entry" || (tc.site.key == nil && tc.armed.name == "entry") {
 		in.interval.Entries[0].Entry.CreationHeight = 721
 	}
 	scenario := tc.scenario
@@ -198,7 +198,7 @@ func (w *chunkWorld) readFailure(t *testing.T, lo int, tc chunkRead) {
 }
 
 func TestImageChunkFixtureControl(t *testing.T) {
-	for _, name := range []string{"foreign", "both foreign", "checkpoint", "missing", "zero", "width", "role", "carrier", "no carrier", "authority first", "completed", "history", "early history", "empty", "complete route", "other route", "digest", "choice base", "choice law"} {
+	for _, name := range []string{"foreign", "both foreign", "checkpoint", "missing", "zero", "width", "role", "carrier", "no carrier", "pending mismatch", "authority first", "completed", "history", "early history", "empty", "complete route", "other route", "digest", "choice base", "choice law"} {
 		t.Run(name, func(t *testing.T) {
 			w := newChunk(t, chunkSeed(), "archive")
 			keys := chunkSites(w.entries[0])
@@ -223,7 +223,7 @@ func TestImageChunkFixtureControl(t *testing.T) {
 				tc.cause = errImageEntryMissingDBID
 			case "width":
 				tc.site, tc.width, tc.cause = keys[1], make([]byte, 31), nil
-			case "role", "carrier", "no carrier":
+			case "role", "carrier", "no carrier", "pending mismatch":
 				switch name {
 				case "role":
 					tree.LagGenerationID, tree.TargetLagGenerationID = 4, 2
@@ -231,6 +231,8 @@ func TestImageChunkFixtureControl(t *testing.T) {
 					tree.SourceIntent.Payload[104]++
 				case "no carrier":
 					tree.SourceIntent = nil
+				case "pending mismatch":
+					tree = imageEntryPruneRecoveryEnv(w.base.SourceIntent.Payload)
 				}
 				w.raw(t, keys[0], logicalMDBXMust(tree.Encode()))
 				tc.cause, tc.armed = errImageEnvelopeInvalid, keys[1]
@@ -296,6 +298,13 @@ func TestImageChunkFixtureReads(t *testing.T) {
 			result := chunkOld
 			if i < 2 {
 				result = entryReadIO
+			}
+			if site.name == "entry" {
+				n := uint64(i - 6)
+				w.fundThrough(t, chunkPrefixBytes+n*(512+4*65596), chunkPrefixWork+n*5, 512+4*65596, 5, func(t *testing.T) {
+					w.readFailure(t, 1, chunkRead{armed: site, result: chunkCap, cause: errImageChunkCapacity})
+					w.view.version--
+				})
 			}
 			w.readFailure(t, 1, chunkRead{site: site, armed: site, result: result, scenario: mdbx.SelectedDamageGetEIO})
 		})
