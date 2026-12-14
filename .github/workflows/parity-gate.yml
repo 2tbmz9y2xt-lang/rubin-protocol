@@ -3,14 +3,6 @@ name: Go↔Rust Parity Smoke Gate
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled, edited]
-    paths:
-      - 'clients/go/consensus/**'
-      - 'clients/go/cmd/rubin-consensus-cli/**'
-      - 'clients/rust/crates/rubin-consensus/**'
-      - 'clients/rust/crates/rubin-consensus-cli/**'
-      - 'conformance/fixtures/**'
-      - 'conformance/runner/**'
-      - '.github/workflows/parity-gate.yml'
 
 permissions:
   contents: read
