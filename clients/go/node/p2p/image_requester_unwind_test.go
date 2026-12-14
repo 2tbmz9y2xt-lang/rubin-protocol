@@ -32,6 +32,7 @@ func TestImageRequesterUnwind(t *testing.T) {
 	t.Run("write panic in payload", func(t *testing.T) { testImageUnwindWrite(t, 1, false) })
 	t.Run("write Goexit in header", func(t *testing.T) { testImageUnwindWrite(t, 0, true) })
 	t.Run("write Goexit in payload", func(t *testing.T) { testImageUnwindWrite(t, 1, true) })
+	t.Run("write Goexit sentinel stays distinct from recovered panics", testImageGoexitSentinelDistinction)
 	t.Run("write unwind releases global pending bytes once", func(t *testing.T) { testImageUnwindPending(t, false) })
 	t.Run("write unwind releases session pending bytes once", func(t *testing.T) { testImageUnwindPending(t, true) })
 	testImageArmingUnwinds(t)
@@ -84,11 +85,11 @@ func requireImageUnwindReport(t *testing.T, done <-chan any, goexit bool) {
 
 func requireImageUnwindValue(t *testing.T, got any, goexit bool) {
 	t.Helper()
-	want := imageUnwindSentinel
+	want := any(imageUnwindSentinel)
 	if goexit {
 		want = imageGoexit
 	}
-	requireEqual(t, got, any(want), "unwind report")
+	requireEqual(t, got, want, "unwind report")
 }
 
 func (f *imageTestFixture) requireRequesterFree(t *testing.T) {
@@ -195,7 +196,7 @@ func testImageUnwindWrite(t *testing.T, skip int, goexit bool) {
 	wire.mu.Lock()
 	wire.panicNext, wire.panicSkip = imageUnwindSentinel, skip
 	if goexit {
-		wire.panicNext = imageGoexit
+		wire.panicNext = imageWireGoexit{}
 	}
 	wire.mu.Unlock()
 	f.peers[0].setLastError(imageEarlierDiagnostic)
@@ -219,6 +220,35 @@ func testImageUnwindWrite(t *testing.T, skip int, goexit bool) {
 	f.refused(t, round, t.Context(), 1, 1, errImageAssignmentCurrent)
 	f.requireFault(t, 0, 0, imageEarlierDiagnostic, "after the unwind")
 	requireReturned(t, lifecycleClose(f.s), "Close")
+}
+
+func testImageGoexitSentinelDistinction(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		trigger, want any
+		wantGoexit    bool
+	}{
+		{"wire Goexit trigger", imageWireGoexit{}, imageGoexit, true},
+		{"string matching Goexit text", "goroutine exited", "goroutine exited", false},
+		{"panic with Goexit sentinel value", imageGoexit, imageRecoveredPanic{imageGoexit}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, round := newImageRound(t, 1, 0)
+			leases := f.leases()
+			f.wires[0].mu.Lock()
+			f.wires[0].panicNext = tc.trigger
+			f.wires[0].mu.Unlock()
+			got := awaitImageResult(t, f.goRecovered(round, t.Context(), 0, 1), tc.name)
+			requireEqual(t, got, tc.want, "reported unwind value")
+			requireEqual(t, got == any(imageGoexit), tc.wantGoexit, "matches Goexit sentinel")
+			requireImageResult(t, f.request(round, t.Context(), 0, 2), 2, 2, net.ErrClosed, "next request after write unwind")
+			f.requireAttemptKept(t, round, 0, 2)
+			requireEqual(t, f.conns[0].socketCalls(), [3]int{1, 1, 0}, "write deadlines, writes and closes")
+			requireEqual(t, f.leases(), leases, "Service leases after write unwind")
+			f.requireRequesterFree(t)
+			requireReturned(t, lifecycleClose(f.s), "Close")
+		})
+	}
 }
 
 func testImageUnwindPending(t *testing.T, perPeer bool) {
@@ -757,7 +787,6 @@ func testImageRetirementUnwindAfterFrameError(t *testing.T, tc imageRetirementUn
 	switch {
 	case tc.cap != 0:
 		cfg.MaxMessageSize = tc.cap
-		defer func() { cfg.MaxMessageSize = usual }()
 	case writeErr != nil:
 		wantText = writeErr.Error()
 	default:
@@ -1204,7 +1233,6 @@ func testImageRefusalAfterFailedWrite(t *testing.T, tc imageRefusalCase) {
 	observe("after the refusal was published", [2]uint64{120, 120}, leases+running, closed)
 	unlock()
 	requireImageResult(t, awaitImageResult(t, refused, "second request"), 2, 2, net.ErrClosed, "second request after writeMu was released")
-	f.requireAttemptKept(t, round, 0, 2)
 	synctest.Wait()
 	select {
 	case got := <-waiter:
@@ -1212,6 +1240,7 @@ func testImageRefusalAfterFailedWrite(t *testing.T, tc imageRefusalCase) {
 	default:
 		t.Fatal("Receive that waited on the refused request stayed parked after the refusal returned")
 	}
+	f.requireAttemptKept(t, round, 0, 2)
 	if tc.refusalFirst {
 		select {
 		case got := <-failed:
@@ -1296,17 +1325,12 @@ func testImageDoubleUnwindAtWrite(t *testing.T, deadline, write int, goexit bool
 	if goexit {
 		first = runtime.Goexit
 	}
-	conn.deadlineHook = func(call int) error {
-		if call == deadline {
-			first()
-		}
-		return nil
-	}
+	conn.deadlineHook = onDeadlineCall(deadline, func() error { first(); return nil })
 	if write != 0 {
 		wire.mu.Lock()
 		wire.panicNext, wire.panicSkip = any("frame write unwind"), write-1
 		if goexit {
-			wire.panicNext = imageGoexit
+			wire.panicNext = imageWireGoexit{}
 		}
 		wire.mu.Unlock()
 	}

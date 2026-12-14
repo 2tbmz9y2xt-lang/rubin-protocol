@@ -147,7 +147,7 @@ func (w *imageWire) write(b []byte) (int, error) {
 		w.stall = nil
 	}
 	w.mu.Unlock()
-	if value == any(imageGoexit) {
+	if value == (imageWireGoexit{}) {
 		runtime.Goexit()
 	}
 	if value != nil {
@@ -2855,7 +2855,23 @@ func testImagePreWriteEndBeforeRefusal(t *testing.T) {
 	}
 }
 
-const imageGoexit = "goroutine exited"
+type (
+	imageWireGoexit     struct{}
+	imageGoexitKind     struct{}
+	imageRecoveredPanic struct{ value any }
+)
+
+var imageGoexit = imageGoexitKind{}
+
+func imageRecoverResult(recovered, fallback any) any {
+	if recovered == nil {
+		return fallback
+	}
+	if recovered == any(imageGoexit) {
+		return imageRecoveredPanic{recovered}
+	}
+	return recovered
+}
 
 func (f *imageTestFixture) goRecovered(round *ImageRound, ctx context.Context, session int, start byte) <-chan any {
 	done := make(chan any, 1)
@@ -2864,7 +2880,7 @@ func (f *imageTestFixture) goRecovered(round *ImageRound, ctx context.Context, s
 		// Report from a separate deferred call: it runs only after a recovered panic has unwound, so the panicking frames
 		// no longer pin what they reference when a caller checks reachability right after the report.
 		defer func() { done <- result }()
-		defer func() { result = cmp.Or(recover(), result) }()
+		defer func() { result = imageRecoverResult(recover(), result) }()
 		q, err := round.Request(ctx, f.ids[session], imageStart(start), imageTestByteLimit)
 		result = imageResult{q, err}
 	}()

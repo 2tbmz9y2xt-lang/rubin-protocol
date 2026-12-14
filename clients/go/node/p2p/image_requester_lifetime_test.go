@@ -2,7 +2,6 @@ package p2p
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -758,9 +757,7 @@ func checkImageReplyAgainstRefusal(t *testing.T, probe, replyFirst bool) {
 	if probe {
 		command, payload = replyChunk, func(q consensus.UTXOImageQuery) []byte { return replyChunkBytes(q, nil, nil, nil, nil) }
 	}
-	query := func(id uint64, start byte) consensus.UTXOImageQuery {
-		return imageReplyQuery(replyEmptyAnchor, id, start, replyLimit)
-	}
+	query := func(id uint64, start byte) consensus.UTXOImageQuery { return imageReplyQuery(replyEmptyAnchor, id, start, replyLimit) }
 	send := func(session int, q consensus.UTXOImageQuery, want error, body ...[32]byte) {
 		t.Helper()
 		requireEqual(t, imageReplyCallWithin(r, t.Context(), f.ids[session], q, append(body, hash)[0]), imageResult{q, want}, "request result")
@@ -844,14 +841,11 @@ func checkImageReplyAgainstRefusal(t *testing.T, probe, replyFirst bool) {
 	}
 	perPeer, global := f.usage(r, 0)
 	admitted := next - 1 // this session's taken, sibling and parked requests, and query(4, 4) when refused first
-	units := func(v imageUnitVector) [5]uint64 {
-		return [5]uint64{v[unitCurrentAssignments], v[unitDistinctStarts], v[unitSourceAttempts], v[unitAdmittedRequests], v[unitPendingNetworkBytes]}
-	}
+	units := func(v imageUnitVector) [5]uint64 { return [5]uint64{v[unitCurrentAssignments], v[unitDistinctStarts], v[unitSourceAttempts], v[unitAdmittedRequests], v[unitPendingNetworkBytes]} }
 	requireEqual(t, [2][5]uint64{units(perPeer), units(global)}, [2][5]uint64{{1, admitted, admitted, admitted, 0}, {1, admitted, admitted + 1, admitted + 1, 0}},
 		"current assignments, distinct starts, source attempts, admitted requests and pending bytes on this session and globally after the refusal")
 	for _, unit := range []int{unitDistinctStarts, unitSourceAttempts, unitAdmittedRequests} {
-		perPeer[unit]++
-		global[unit]++
+		perPeer[unit], global[unit] = perPeer[unit]+1, global[unit]+1
 	}
 	before := peerDump(p, "imageSession")
 	send(0, query(next, 5), net.ErrClosed)
@@ -1168,7 +1162,7 @@ func requireImageTerminalUnwind(t *testing.T, run func(), goexit bool) {
 	done := make(chan any, 1)
 	go func() {
 		report := any(imageGoexit)
-		defer func() { done <- cmp.Or(recover(), report) }()
+		defer func() { done <- imageRecoverResult(recover(), report) }()
 		run()
 		report = nil
 	}()
@@ -1300,12 +1294,7 @@ func testImageRefusalAcrossDrain(t *testing.T, canceled bool) {
 	f.failOptionalWrite(t, 0)
 	calls[0], calls[1] = calls[0]+1, calls[1]+1 // the failed optional frame's write deadline and header write
 	var closed <-chan error
-	closeJoined := false
-	defer func() {
-		if !closeJoined {
-			joinChannel(closed)
-		}
-	}()
+	defer func() { joinChannel(closed) }()
 	p.writeMu.Lock()
 	release := sync.OnceFunc(p.writeMu.Unlock)
 	defer release()
@@ -1359,7 +1348,7 @@ func testImageRefusalAcrossDrain(t *testing.T, canceled bool) {
 	resume()
 	unpark()
 	requireReturned(t, closed, "Close")
-	closeJoined = true
+	closed = nil
 }
 
 // checkImageTransportEndHooks ends a request by its own failed write, by the refusal behind another frame's failed
@@ -1378,7 +1367,7 @@ func checkImageTransportEndHooks(t *testing.T, end string) {
 	}
 	ctx.onStop, owner.onStop = stop, stop
 	want, leases, cfg := error(net.ErrClosed), f.leases(), &f.s.cfg.PeerRuntimeConfig
-	usual, done, doneJoined := cfg.MaxMessageSize, (<-chan imageResult)(nil), false
+	usual, done := cfg.MaxMessageSize, (<-chan imageResult)(nil)
 	switch end {
 	case "write failure":
 		want = syscall.EPIPE
@@ -1387,13 +1376,8 @@ func checkImageTransportEndHooks(t *testing.T, end string) {
 		requireEqual[error](t, f.peers[0].sendOptional(messageGetAddr, nil), syscall.EPIPE, "optional frame failed by the connection")
 	default:
 		want, cfg.MaxMessageSize = nil, 119
-		defer func() { cfg.MaxMessageSize = usual }()
 	}
-	defer func() {
-		if done != nil && !doneJoined {
-			joinChannel(done)
-		}
-	}()
+	defer func() { joinChannel(done) }()
 	var release func()
 	if end == "write failure" {
 		stall := f.wires[0].armStallAfter(0)
@@ -1421,7 +1405,7 @@ func checkImageTransportEndHooks(t *testing.T, end string) {
 	beforeTransport := imageContextReads(ctx, owner)
 	release()
 	got := awaitImageResult(t, done, "request ended by the transport")
-	doneJoined = true
+	done = nil
 	if end == "write failure" {
 		requireEqual(t, imageContextReads(ctx, owner), beforeTransport, "caller context Done, Err and Value reads while the failed write is completed")
 	}
@@ -2906,8 +2890,7 @@ func testImageUnwoundCorrelationAcrossRefusal(t *testing.T, probe bool) {
 	f, r := newReplyRound(t, 1, replyEmptyAnchor, imageReplyLimits(), probe)
 	p, hash, goexit := f.workers[0], [32]byte{0x63}, !probe
 	p.current.setLastError("prior diagnostic")
-	qA := imageReplyQuery(replyEmptyAnchor, 1, 1, replyLimit)
-	qB := imageReplyQuery(replyEmptyAnchor, 2, 2, replyLimit)
+	qA, qB := imageReplyQuery(replyEmptyAnchor, 1, 1, replyLimit), imageReplyQuery(replyEmptyAnchor, 2, 2, replyLimit)
 	calls := p.conn.socketCalls()
 	send := f.parkReplySend(r, t.Context(), 0, qA, hash, unwindReplyWrite(goexit))
 	defer send.release()
@@ -2960,10 +2943,8 @@ func testImageEarlierOutcomeAcrossFailedWrite(t *testing.T, probe, beforeConnect
 	deliver(1, earlier)
 	calls := f.conns[0].socketCalls()
 	if beforeConnection {
-		cfg := &f.s.cfg.PeerRuntimeConfig
-		usual := cfg.MaxMessageSize
+		cfg, usual := &f.s.cfg.PeerRuntimeConfig, f.s.cfg.PeerRuntimeConfig.MaxMessageSize
 		cfg.MaxMessageSize = 119
-		defer func() { cfg.MaxMessageSize = usual }()
 		for id := uint64(1); id <= 2; id++ {
 			q, got := call(0, id, byte(id))
 			require(t, got.q == q && got.err != nil && got.err.Error() == "message exceeds cap", "request %d refused before the connection: %+v, want its query and the cap refusal", id, got)

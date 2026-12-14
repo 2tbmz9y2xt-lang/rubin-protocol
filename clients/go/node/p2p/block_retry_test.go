@@ -179,11 +179,10 @@ func observePeer(p *peer) (got peerObservation) {
 // slot armed by another event, the budget lease of a compact request and the IMAGE session's transport.
 type peerNeighbors struct {
 	peerObservation
-	slot             *blockRetrySlot
-	sent, live       bool
-	lease            *inboundBlockLease
-	leaseActive      bool
-	sessionTransport *peer
+	slot                    *blockRetrySlot
+	sent, live, leaseActive bool
+	lease                   *inboundBlockLease
+	sessionTransport        *peer
 }
 
 func observeNeighbors(p *peer) (got peerNeighbors) {
@@ -553,18 +552,9 @@ func heldLocks(p *peer) (held string) {
 			Unlock()
 		}
 	}{
-		{"writer", &p.writeMu},
-		{"state", &p.stateMu},
-		{"compact", &p.compactMu},
-		{"retry", &p.retryMu},
-		{"peers", &p.service.peersMu},
-		{"quota", &p.service.peerQuotaLocksMu},
-		{"lifecycle", &p.service.lifecycleMu},
-		{"dial", &p.service.dialMu},
-		{"reconnect", &p.service.reconnectMu},
-		{"chain", &p.service.chainMu},
-		{"image requester", &p.service.imageRequester.mu},
-		{"body requester", &p.service.bodyRequester.mu},
+		{"writer", &p.writeMu}, {"state", &p.stateMu}, {"compact", &p.compactMu}, {"retry", &p.retryMu},
+		{"peers", &p.service.peersMu}, {"quota", &p.service.peerQuotaLocksMu}, {"lifecycle", &p.service.lifecycleMu}, {"dial", &p.service.dialMu},
+		{"reconnect", &p.service.reconnectMu}, {"chain", &p.service.chainMu}, {"image requester", &p.service.imageRequester.mu}, {"body requester", &p.service.bodyRequester.mu},
 	} {
 		if !lock.mu.TryLock() {
 			held += lock.name + " "
@@ -891,12 +881,7 @@ func TestBlockRetrySend(t *testing.T) {
 		p, conn := blockRetryPeer(s, "block-retry-peer")
 		notify := make(chan struct{})
 		var closeDone <-chan error
-		closeJoined := false
-		defer func() {
-			if !closeJoined {
-				joinChannel(closeDone)
-			}
-		}()
+		defer func() { joinChannel(closeDone) }()
 		slot := armBlockRetrySlot(t, p, hash, notify, time.Now())
 		defer joinBlockRetrySlot(p, slot)
 		s.startWG.Add(1) // parks Close after it published the drain and before it cancels the Service context
@@ -910,7 +895,7 @@ func TestBlockRetrySend(t *testing.T) {
 		require(t, bytes.Equal(written, blockRetryFrame(hash)) && closes == 0 && blockRetrySlotOf(p) == slot, "armed slot released while draining: written=%x closes=%d slot kept=%v, want one getdata frame, no Close, the slot", written, closes, blockRetrySlotOf(p) == slot)
 		unpark()
 		requireReturned(t, closeDone, "Close")
-		closeJoined = true
+		closeDone = nil
 		waitBlockRetryDone(t, slot, "Close")
 	})
 	t.Run("released_waiter_stays_until_the_writer_is_handed_over", func(t *testing.T) {
@@ -1164,23 +1149,19 @@ func TestBlockRetrySend(t *testing.T) {
 	t.Run("terminal_after_entry_check_still_sends", func(t *testing.T) {
 		h := newTestHarness(t, 1, "127.0.0.1:0", nil)
 		p, conn := blockRetryPeer(blockRetryService(t, h.service), "block-retry-peer")
-		waited, sent, sentJoined := make(chan struct{}), make(chan bool, 1), false
-		defer func() {
-			if !sentJoined {
-				joinChannel(sent)
-			}
-		}()
+		waited, sent := make(chan struct{}), make(chan bool, 1)
+		defer func() { joinChannel(sent) }()
 		p.writeMu.Lock()
 		unlock := sync.OnceFunc(p.writeMu.Unlock)
 		defer unlock()
 		ctx := &imageUnwindHookCtx{imageHookCtx: newImageHookCtx(), onDone: func() { close(waited) }}
 		slot := &blockRetrySlot{hash: hash, ctx: ctx, deadline: time.Now().Add(time.Hour)}
-		go func() { sent <- p.sendBlockRetry(slot) }()
+		go func(ch chan<- bool) { ch <- p.sendBlockRetry(slot) }(sent)
 		requireChannelClosed(t, waited, "direct retry waiting for the held writer")
 		latchDAHarness(t, h, newTestHarness(t, 2, "127.0.0.1:0", nil))
 		unlock()
 		ok := awaitImageResult(t, sent, "direct retry after the engine latch")
-		sentJoined = true
+		sent = nil
 		require(t, ok, "direct retry did not complete after an engine latch set past its entry check")
 		written, closes := conn.snapshot()
 		require(t, bytes.Equal(written, blockRetryFrame(hash)) && closes == 0 && slot.phase == blockRetrySent, "written=%x closes=%d phase=%d, want one getdata frame, no Close, SENT", written, closes, slot.phase)
@@ -1486,7 +1467,7 @@ func testBlockRetryRetirementUnwind(t *testing.T, hash [32]byte, tc blockRetryRe
 	case tc.writeUnwinds:
 		want, calls = "prior diagnostic", [3]int{2, 2, 0}
 		wire.mu.Lock()
-		wire.panicNext, wire.panicSkip = any(imageGoexit), 1
+		wire.panicNext, wire.panicSkip = imageWireGoexit{}, 1
 		if tc.direct {
 			wire.panicNext = "payload write unwind"
 		}

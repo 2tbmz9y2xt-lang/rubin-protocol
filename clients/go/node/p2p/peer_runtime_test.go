@@ -36,6 +36,15 @@ func (c *writeDeadlineErrConn) SetWriteDeadline(deadline time.Time) error {
 	return c.err
 }
 
+func onDeadlineCall(at int, fn func() error) func(int) error {
+	return func(call int) error {
+		if call == at {
+			return fn()
+		}
+		return nil
+	}
+}
+
 // countingErrno answers errors.As for a syscall.Errno target with errno and counts those answers.
 type countingErrno struct {
 	errno syscall.Errno
@@ -313,11 +322,10 @@ func TestPeerWriteInvalidCountAndUnwind(t *testing.T) {
 		})
 	}
 	for _, tc := range []struct {
-		name            string
-		deadline, write int // 1-based connection call that unwinds; 0 is none
-		payload         []byte
-		refused         bool
-		classify        bool // the write returns an error that unwinds when an optional frame classifies it
+		name              string
+		deadline, write   int // 1-based connection call that unwinds; 0 is none
+		payload           []byte
+		refused, classify bool // classify: the write returns an error that unwinds when an optional frame classifies it
 	}{
 		{"first write deadline", 1, 0, nil, false, false},
 		{"header write", 0, 1, nil, true, false},
@@ -334,12 +342,7 @@ func TestPeerWriteInvalidCountAndUnwind(t *testing.T) {
 				p, conn, writes := newPeerRuntimeTestPeer(t), newBlockRetryConn(nil), 0
 				ensurePeerServiceCtx(t, p.service)
 				p.conn = conn
-				conn.deadlineHook = func(call int) error {
-					if call == tc.deadline {
-						imageUnwinder(goexit)()
-					}
-					return nil
-				}
+				conn.deadlineHook = onDeadlineCall(tc.deadline, func() error { imageUnwinder(goexit)(); return nil })
 				conn.writeHook = func(b []byte) (int, error) {
 					if writes++; writes == tc.write {
 						if tc.classify {
@@ -417,12 +420,7 @@ func TestPeerWriteErrorAtListedConnectionCalls(t *testing.T) {
 				p, conn, writes := newPeerRuntimeTestPeer(t), newBlockRetryConn(nil), 0
 				ensurePeerServiceCtx(t, p.service)
 				p.conn = conn
-				conn.deadlineHook = func(call int) error {
-					if call == at.deadline {
-						return cause
-					}
-					return nil
-				}
+				conn.deadlineHook = onDeadlineCall(at.deadline, func() error { return cause })
 				conn.writeHook = func(b []byte) (int, error) {
 					if writes++; writes == at.write {
 						return at.count, cause
@@ -751,8 +749,7 @@ func testPeerWriteSameAddressReplacement(t *testing.T, interrupted bool) {
 
 func TestPeerWritePublicationUnderLock(t *testing.T) {
 	for _, tc := range []struct {
-		name              string
-		command           string
+		name, command     string
 		expired, optional bool
 		deadlineErr       error
 		writes            []scriptedRead
@@ -861,12 +858,7 @@ func TestPeerWritePublicationUnderLock(t *testing.T) {
 						text, calls = "write tcp 192.0.2.1:4001->192.0.2.40:9: write: broken pipe", [3]int{1, 1, 1}
 						f.wires[0].armStallAfter(0).release <- cause
 					} else {
-						conn.deadlineHook = func(call int) error {
-							if call == 1 {
-								return cause
-							}
-							return nil
-						}
+						conn.deadlineHook = onDeadlineCall(1, func() error { return cause })
 					}
 					conn.closeErr = closeErr // the close fails too, as closed already or with its own errno, and is not the recorded error
 					want, atClose, heldAtClose := seedPeerScores(p), peerObservation{}, "not probed"
@@ -947,12 +939,7 @@ func TestPeerWritePublicationUnderLock(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f, round := newImageRound(t, 1, 0)
 			conn := f.conns[0]
-			conn.deadlineHook = func(call int) error {
-				if call == tc.failing {
-					return io.ErrShortWrite
-				}
-				return nil
-			}
+			conn.deadlineHook = onDeadlineCall(tc.failing, func() error { return io.ErrShortWrite })
 			requireEqual(t, f.peers[0].sendOptional(tc.command, tc.payload), io.ErrShortWrite, "optional frame refused by a write deadline call")
 			if tc.failing == 1 {
 				requireImageResult(t, f.request(round, t.Context(), 0, 1), 1, 1, nil, "IMAGE request after the recoverable refusal")
