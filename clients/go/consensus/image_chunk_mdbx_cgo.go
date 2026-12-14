@@ -293,7 +293,7 @@ func (c *imageChunkCall) fund(size, work uint64) error {
 		return c.stop(selectedSideInvariant, err)
 	}
 	c.live += size
-	return nil
+	return c.poll()
 }
 
 // plan qualifies ORIGINAL OLD and claims only a complete protected descriptor.
@@ -308,7 +308,7 @@ func (c *imageChunkCall) plan(r *mdbx.Reader) (mdbx.TreeImagePublicationV1, erro
 	if c.Choice.Excluded() {
 		return zero, c.stop(replayEntryRecovery, errImageChunkExcluded)
 	}
-	for _, step := range []func() error{c.version, c.receive, c.membership, c.advance} {
+	for _, step := range []func() error{c.version, c.receive, c.checkCover, c.membership, c.advance} {
 		if err := step(); err != nil {
 			return zero, err
 		}
@@ -507,16 +507,16 @@ func (c *imageChunkCall) reject(reason string, cause error) error {
 
 // receive completes scalar validation before correlation and the range proof.
 func (c *imageChunkCall) receive() error {
-	validate := c.typedRange
-	if !c.typed {
-		if string(c.command[:]) != utxoImageChunkCommand || len(c.payload) > utxoImageMaxPayload {
-			return c.stop(replayEntryRecovery, errImageChunkInput)
-		}
-		validate = c.wireRange
+	if c.typed {
+		return c.typedRange()
 	}
-	if err := validate(); err != nil {
-		return err
+	if string(c.command[:]) != utxoImageChunkCommand || len(c.payload) > utxoImageMaxPayload {
+		return c.stop(replayEntryRecovery, errImageChunkInput)
 	}
+	return c.wireRange()
+}
+
+func (c *imageChunkCall) checkCover() error {
 	if err := c.poll(); err != nil {
 		return err
 	}

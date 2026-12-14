@@ -57,14 +57,19 @@ func (w *chunkWorld) raw(t *testing.T, s chunkSite, value []byte) {
 	logicalMDBXAssert(t, err == nil, "seed %x %v", s.key, err)
 }
 
-func (w *chunkWorld) retained(t *testing.T, alias ImagePrefixSessionV1, cp ImageCheckpointV1, live, open bool, want error) {
+func (w *chunkWorld) retained(t *testing.T, alias ImagePrefixSessionV1, cp ImageCheckpointV1, live, open bool, want error, abort ...uint32) {
 	t.Helper()
 	one, two := w.cfg.Session.IsValid(), alias.IsValid()
 	match, copyMatch := w.cfg.Session.MatchesLineage(w.store, cp), alias.MatchesLineage(w.store, cp)
 	calls := 0
-	next := w.store.View(func(*mdbx.Reader) error { calls++; return nil })
+	view := func(*mdbx.Reader) error { calls++; return nil }
+	next := w.store.View(view)
 	logicalMDBXAssert(t, one == live && two == live && (match == nil) == live && (copyMatch == nil) == live, "live %t %t lineage %v %v", one, two, match, copyMatch)
-	logicalMDBXAssert(t, live || errors.Is(match, errImageSessionInvalid) && errors.Is(copyMatch, errImageSessionInvalid), "lineage cause")
+	logicalMDBXAssert(t, live || any(match) == any(errImageSessionInvalid) && any(copyMatch) == any(errImageSessionInvalid), "lineage cause")
+	if len(abort) != 0 && want == nil {
+		btfAbortResult(t, next, abort[0], nil)
+		want = w.store.View(view)
+	}
 	released := open && next == nil || !open && any(want) == any(next)
 	logicalMDBXAssert(t, open == w.store.IsOpenV1() && calls == int(boolByte(open)) && released, "next view calls %d %v want %v", calls, next, want)
 }
@@ -109,14 +114,12 @@ func (w *chunkWorld) readFailure(t *testing.T, lo int, tc chunkRead) {
 		}
 		w.damagedImage(t, tc, pre)
 	}
-	before := w.view.viewReadCalls.Load()
+	before, lookups := w.view.viewReadCalls.Load(), 0
 	p, r := w.view.counts()
-	lookups := 0
 	w.cfg.Rotation = testImageRotation{createFn: func(uint64) *NativeSuiteSet { lookups++; return NewNativeSuiteSet(1) }}
 	w.view.version++
 	if tc.excluded {
-		prior := newChunk(t, w.entries, "pruned")
-		bad := prior.input(t, 0, 1, true)
+		prior, bad := newChunkInput(t, w.entries, "pruned", 1, true)
 		bad.interval.Entries[0].Entry.Value = 0
 		prior.reject(t, t.Context(), bad, chunkOld, "image_semantics", 1)
 		w.cfg.Choice = prior.cfg.Choice
@@ -393,12 +396,10 @@ func TestImageChunkFixtureCrossing(t *testing.T) {
 				pre, alias, choice := w.image(t), *w.cfg.Session, w.cfg.Choice
 				in := w.input(t, 1, hi, true)
 				var out, outer ImageChunkOutcomeV1
-				var ev mdbx.SelectedDamageEvidence
 				var err, armErr error
-				var obs mdbx.PairReadObservation
-				protected, written := true, false
+				ev, obs := mdbx.SelectedDamageEvidence{}, mdbx.PairReadObservation{}
+				protected, written, calls := true, false, 0
 				var gets, atWrite uint64
-				calls := 0
 				run := func() {
 					calls++
 					ev, err = mdbx.FixtureSelectedDamage(w.store, w.owner, tc.scenario, 0, []byte{2}, func() {
@@ -420,8 +421,7 @@ func TestImageChunkFixtureCrossing(t *testing.T) {
 				w.retained(t, alias, cp, false, false, out.Err)
 				w.checkChoice(t, choice)
 				spent := w.attempt(t.Context(), in)
-				p, r := w.view.counts()
-				logicalMDBXAssert(t, calls == 1 && err == nil && ev.Commits == 1 && ev.BeginRead == 1 && ev.ReadGets > 0 && armErr == nil && obs.Gets == gets && gets-atWrite >= ev.ReadGets && written && protected && p == 2 && r == 2 && !w.view.held.Load() && mdbx.FixtureReservationLive(w.owner) == 0, "crossing %+v %v probe %v", ev, err, armErr)
+				logicalMDBXAssert(t, calls == 1 && err == nil && ev.Commits == 1 && ev.BeginRead == 1 && ev.ReadGets > 0 && armErr == nil && obs.Gets == gets && gets-atWrite >= ev.ReadGets && written && protected && w.view.released(2) && mdbx.FixtureReservationLive(w.owner) == 0, "crossing %+v %v probe %v", ev, err, armErr)
 				logicalMDBXAssert(t, out.Truth == tc.truth && out.Index == -1 && out.Stage == mdbx.UpdateStageCommitMayHaveCrossed && out.CanonicalTruth == tc.canonical && out.Result == tc.result && out.Decision == "" && out.Diagnostic == "" && out.Session == nil, "crossing %+v", out)
 				replayCrossedErr(t, out.Err, tc.truth, tc.name == "unreadable")
 				parts := genesisMDBXCauses(out.Err)
@@ -450,13 +450,25 @@ func TestImageChunkFixtureCrossing(t *testing.T) {
 func TestImageChunkFixturePoll(t *testing.T) {
 	w := seededChunk(t, 1, true)
 	cp, _, _ := w.expected(1)
-	in, calls := w.input(t, 1, 2, true), 0
+	in, calls, canceled := w.input(t, 1, 2, true), 0, false
 	w.cfg.Rotation = testImageRotation{createFn: func(uint64) *NativeSuiteSet { calls++; return NewNativeSuiteSet(1) }}
+	before, alias, left := w.image(t), *w.cfg.Session, w.cfg.Window.state.left
+	var stop error
+	obs, arm := mdbx.FixturePairReadObservation(w.store, func(uint32) {}, func() {
+		stop = w.withPlan(t, in, func(c *imageChunkCall) error {
+			cancelChunkGrant(c)
+			err := w.store.View(c.authority)
+			canceled = any(err) == any(c.sentinel) && c.out.Result == wantImageEntryCancellation && c.out.Cause == nil
+			return err
+		})
+	})
+	w.retained(t, alias, cp, true, true, nil)
+	logicalMDBXAssert(t, arm == nil && obs.Gets == 1, "reads across grant %d %v", obs.Gets, arm)
+	logicalMDBXAssert(t, stop != nil && canceled && left.Bytes-w.cfg.Window.state.left.Bytes == 5242913 && left.Work-w.cfg.Window.state.left.Work == 8194 && mdbx.FixtureReservationLive(w.owner) == 0 && !w.cfg.Choice.Excluded() && reflect.DeepEqual(before, w.image(t)), "identity grant %v", stop)
 	for at := 1; at <= 10; at++ {
-		before, alias := w.image(t), *w.cfg.Session
+		before, alias, left := w.image(t), *w.cfg.Session, w.cfg.Window.state.left
 		ctx, cancel := context.WithCancel(t.Context())
-		var out ImageChunkOutcomeV1
-		n := 0
+		out, n := ImageChunkOutcomeV1{}, 0
 		_, err := mdbx.FixturePairReadObservation(w.store, func(site uint32) {
 			n += int(boolByte(site == 1))
 			if site == 1 && n == at {
@@ -465,9 +477,9 @@ func TestImageChunkFixturePoll(t *testing.T) {
 		}, func() { out = w.attempt(ctx, in) })
 		cancel()
 		w.retained(t, alias, cp, true, true, nil)
+		logicalMDBXAssert(t, at != 1 || left.Bytes-w.cfg.Window.state.left.Bytes == 5242880, "identity debit after cancellation")
 		checkChunkOld(t, out, wantImageEntryCancellation, "")
-		p, r := w.view.counts()
-		logicalMDBXAssert(t, err == nil && n == at && errors.Is(out.Cause, context.Canceled) && p == 1 && r == 1 && calls == 0 && !w.cfg.Choice.Excluded() && reflect.DeepEqual(before, w.image(t)), "cancel at read %d reached %d cause %v", at, n, out.Cause)
+		logicalMDBXAssert(t, err == nil && n == at && errors.Is(out.Cause, context.Canceled) && w.view.released(1) && calls == 0 && !w.cfg.Choice.Excluded() && reflect.DeepEqual(before, w.image(t)), "cancel at read %d reached %d cause %v", at, n, out.Cause)
 	}
 	w.commit(t, in)
 }
@@ -490,14 +502,12 @@ func TestImageChunkFixtureNativeFailure(t *testing.T) {
 		{"drift", []byte{2}, 0, 1, chunkStale, mdbx.EngineStateMismatch, -30779, "OLD/write snapshot mismatch"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			w := newChunk(t, chunkSeed(), "archive")
+			w, in := newChunkInput(t, chunkSeed(), "archive", 2, true)
 			pre, alias, choice := w.image(t), *w.cfg.Session, w.cfg.Choice
-			in := w.input(t, 0, 2, true)
 			var out ImageChunkOutcomeV1
 			run := func() { out = w.attempt(t.Context(), in) }
 			var err error
-			var ev mdbx.SelectedDamageEvidence
-			var drift uint32
+			ev, drift := mdbx.SelectedDamageEvidence{}, uint32(0)
 			if tc.scenario == 0 {
 				drift, err = mdbx.FixtureWriteSnapshotDrift(w.store, 0, tc.key, run)
 			} else {
@@ -505,8 +515,7 @@ func TestImageChunkFixtureNativeFailure(t *testing.T) {
 			}
 			w.retained(t, alias, w.initial, false, false, out.Err)
 			w.checkChoice(t, choice)
-			p, r := w.view.counts()
-			logicalMDBXAssert(t, err == nil && ev.Faults+uint64(drift) == 1 && ev.Commits == 0 && p == int(boolByte(tc.name != "begin")) && r == p && !w.view.held.Load() && mdbx.FixtureReservationLive(w.owner) == 0, "fault %+v %v", ev, err)
+			logicalMDBXAssert(t, err == nil && ev.Faults+uint64(drift) == 1 && ev.Commits == 0 && w.view.released(int(boolByte(tc.name != "begin"))) && mdbx.FixtureReservationLive(w.owner) == 0, "fault %+v %v", ev, err)
 			logicalMDBXAssert(t, out.Stage == tc.stage && out.Index == -1 && out.Truth == mdbx.CommitTruthOld && out.CanonicalTruth == "OLD" && out.Result == tc.result && out.Checkpoint == nil && out.Session == nil && out.Diagnostic == "" && !out.Terminal && out.AfterBaseSupply == nil, "definite failure %+v", out)
 			_ = btfEngine(t, out.Err, "update", tc.class, tc.code, tc.diagnostic)
 			if tc.scenario == 0 {
@@ -525,16 +534,15 @@ func TestImageChunkFixtureLifetime(t *testing.T) {
 		busy          bool
 		state, reason string
 	}{
-		{0, true, "CLOSE_BLOCKED", ""},
-		{9, false, "CLOSED", ""},
-		{9, true, "CLOSE_BLOCKED", ""},
-		{10, false, "POISONED_THREAD", ""},
-		{9, false, "CLOSED", "image_semantics"},
-		{9, false, "CLOSED", "image_root"},
+		{0, true, "CLOSE_BLOCKED", ""}, {9, false, "CLOSED", ""},
+		{9, true, "CLOSE_BLOCKED", ""}, {10, false, "POISONED_THREAD", ""},
+		{9, false, "CLOSED", "image_semantics"}, {9, false, "CLOSED", "image_root"},
+		{9, false, "CLOSED", "panic"}, {9, false, "CLOSED", "Goexit"},
+		{10, false, "POISONED_THREAD", "panic"}, {10, false, "POISONED_THREAD", "Goexit"},
 	} {
 		t.Run(fmt.Sprint(tc.mode, tc.busy, tc.reason), func(t *testing.T) {
-			w := newChunk(t, chunkSeed(), "archive")
-			cp := *w.commit(t, w.input(t, 0, 1, false)).Checkpoint
+			w, first := newChunkInput(t, chunkSeed(), "archive", 1, false)
+			cp := *w.commit(t, first).Checkpoint
 			in, cause := w.input(t, 1, 3, true), errImageChunkInput
 			switch tc.reason {
 			case "image_semantics":
@@ -542,13 +550,13 @@ func TestImageChunkFixtureLifetime(t *testing.T) {
 			case "image_root":
 				in.interval.Entries[0].Entry.Value++
 				cause = errImageFrontierInvalid
-			default:
+			case "":
 				in.interval = nil
 			}
 			pre, alias, choice := w.image(t), *w.cfg.Session, w.cfg.Choice
-			var out ImageChunkOutcomeV1
+			out, observed := ImageChunkOutcomeV1{}, false
 			var arm error
-			observed := false
+			var check func()
 			probe := func(site uint32) {
 				if site == 4 {
 					observed = w.store.IsOpenV1() && w.view.held.Load() && !alias.IsValid() && !w.cfg.Session.IsValid()
@@ -557,6 +565,8 @@ func TestImageChunkFixtureLifetime(t *testing.T) {
 			state, _, err := mdbx.FixtureStartupCleanup(w.store, tc.mode, tc.busy, func() {
 				if tc.mode == 0 {
 					out.Err = w.store.Close()
+				} else if tc.reason == "panic" || tc.reason == "Goexit" {
+					check = w.unwind(t, in, "lookup", tc.reason == "Goexit")
 				} else if tc.reason != "" {
 					_, arm = mdbx.FixturePairReadObservation(w.store, probe, func() { out = w.attempt(t.Context(), in) })
 				} else {
@@ -567,23 +577,24 @@ func TestImageChunkFixtureLifetime(t *testing.T) {
 			release := sync.OnceValue(func() error { return mdbx.FixtureStartupRelease(original) })
 			dispose := func() { logicalMDBXAssert(t, state == "CLOSED" || release() == nil, "release retained owner") }
 			t.Cleanup(dispose)
-			w.retained(t, alias, cp, false, false, out.Err)
-			p, r := w.view.counts()
-			logicalMDBXAssert(t, err == nil && state == tc.state && choice == w.cfg.Choice && choice.Excluded() == (tc.reason == "image_semantics") && w.cfg.Choice.Excluded() == choice.Excluded() && p == 1+int(boolByte(tc.reason != "")) && p == r && !w.view.held.Load() && mdbx.FixtureReservationLive(w.owner) == 0, "native lifetime %s %v guard %d/%d", state, err, p, r)
+			w.retained(t, alias, cp, false, false, out.Err, tc.mode)
+			logicalMDBXAssert(t, err == nil && state == tc.state && choice == w.cfg.Choice && choice.Excluded() == (tc.reason == "image_semantics") && w.cfg.Choice.Excluded() == choice.Excluded() && w.view.released(1+int(boolByte(tc.reason != "" && check == nil))) && mdbx.FixtureReservationLive(w.owner) == 0, "native lifetime %s %v", state, err)
 			raw, result := out.Err, chunkOld
 			if tc.busy {
 				busy := chunkEngine(t, raw, mdbx.EngineConcurrency, "close", -30778)
 				logicalMDBXAssert(t, !busy.ReopenRequired && busy.Diagnostic == "MDBX_BUSY: Another write transaction is running, or environment is already used while opening with MDBX_EXCLUSIVE flag" && (busy.Cause == nil) == (tc.mode == 0), "busy primary %v", busy.Cause)
 				raw, result = busy.Cause, chunkBusy
 			}
-			switch tc.mode {
-			case 9:
+			switch {
+			case check != nil:
+				check()
+			case tc.mode == 9:
 				checkChunkOld(t, out, result, tc.reason)
 				parts := genesisMDBXCauses(raw)
 				logicalMDBXAssert(t, arm == nil && observed == (tc.reason != ""), "abort claim %t %v", observed, arm)
 				logicalMDBXAssert(t, len(parts) == 2 && parts[0].Error() == "IMAGE chunk planner decision" && any(out.Cause) == any(cause) && out.Decision == "", "joined abort %v", parts)
 				btfAbortResult(t, raw, 9, parts[0])
-			case 10:
+			case tc.mode == 10:
 				checkChunkOld(t, out, chunkBad, "")
 				abort := chunkEngine(t, out.Err, mdbx.EngineLocalInvariant, "abort", -30416)
 				logicalMDBXAssert(t, abort.Cause != nil && abort.Cause.Error() == "IMAGE chunk planner decision" && errors.Is(out.Cause, errImageChunkInput), "retained primary %v", abort.Cause)
@@ -600,9 +611,8 @@ func TestImageChunkFixtureClaim(t *testing.T) {
 	holds := map[string]uint64{"funding": 154611183 - chunkOneBytes}
 	for _, name := range []string{"commit", "read", "funding", "panic", "cancel", "stale"} {
 		t.Run(name, func(t *testing.T) {
-			w := newChunk(t, chunkSeed()[:1], "pruned")
+			w, in := newChunkInput(t, chunkSeed()[:1], "pruned", 1, true)
 			pre, alias, choice := w.image(t), *w.cfg.Session, w.cfg.Choice
-			in := w.input(t, 0, 1, true)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			gctx := &imageEntryGuardCtx{Context: ctx, held: &w.view.held}
@@ -618,10 +628,9 @@ func TestImageChunkFixtureClaim(t *testing.T) {
 				}
 			}
 			w.view.refuse = name == "stale"
-			var out ImageChunkOutcomeV1
 			var raised any
 			var arm error
-			ok, claim := true, name != "cancel" && name != "stale"
+			out, ok, claim := ImageChunkOutcomeV1{}, true, name != "cancel" && name != "stale"
 			probe := func(site uint32) {
 				h := w.view.held.Load()
 				if site == 1 && !h {
@@ -648,8 +657,7 @@ func TestImageChunkFixtureClaim(t *testing.T) {
 				_, arm = mdbx.FixturePairReadObservation(w.store, probe, func() { out = w.attempt(gctx, in, holds[name]) })
 			}()
 			w.retained(t, alias, w.initial, !claim, true, nil)
-			p, r := w.view.counts()
-			logicalMDBXAssert(t, reads == 6 && (protected > 0) == claim && aborts == 2 && choice == w.cfg.Choice && !choice.Excluded() && !w.cfg.Choice.Excluded() && ok && p == 1 && r == 1 && !w.view.held.Load() && !gctx.errUnderHold.Load() && mdbx.FixtureReservationLive(w.owner) == 0, "claim reads %d protected %d abort %d lifetime %t", reads, protected, aborts, ok)
+			logicalMDBXAssert(t, reads == 6 && (protected > 0) == claim && aborts == 2 && choice == w.cfg.Choice && !choice.Excluded() && !w.cfg.Choice.Excluded() && ok && w.view.released(1) && !gctx.errUnderHold.Load() && mdbx.FixtureReservationLive(w.owner) == 0, "claim reads %d protected %d abort %d lifetime %t", reads, protected, aborts, ok)
 			logicalMDBXAssert(t, arm == nil && (raised != nil) == (name == "panic"), "unwind %v arm %v", raised, arm)
 			switch name {
 			case "commit", "read":
