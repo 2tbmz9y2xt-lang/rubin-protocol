@@ -82,32 +82,51 @@ func directWriteRefused(p *peer) bool {
 	return p.directWriteTerminal
 }
 
+// ensurePeerServiceCtx installs a cancelable context on s when NewService left it nil, without changing WriteDeadline.
+func ensurePeerServiceCtx(t *testing.T, s *Service) {
+	t.Helper()
+	s.lifecycleMu.Lock()
+	var cancel context.CancelFunc
+	if s.ctx == nil {
+		s.ctx, s.cancel = context.WithCancel(context.Background())
+		cancel = s.cancel
+	}
+	s.lifecycleMu.Unlock()
+	if cancel != nil {
+		t.Cleanup(cancel)
+	}
+}
+
 // directRetry arms a block re-request on p, releases it and waits for its waiter to publish SENT or to exit; it then
 // disposes the slot, joins the waiter and reports whether SENT was published.
 func directRetry(t *testing.T, p *peer, hash [32]byte) bool {
 	t.Helper()
 	s := p.service
 	s.lifecycleMu.Lock()
-	if s.ctx == nil {
-		s.ctx, s.cancel = context.WithCancel(context.Background())
-	}
+	ctx, stop := s.ctx, s.cancel
 	s.lifecycleMu.Unlock()
+	require(t, ctx != nil && stop != nil && ctx.Err() == nil, "service context of the peer whose re-request is released")
 	notify := make(chan struct{})
 	slot := armBlockRetrySlot(t, p, hash, notify, time.Now())
 	joined := false
-	defer func() { // a failed check below still disposes the slot and joins its waiter, within the watchdog
+	defer func() { // a failed check below still cancels the slot and joins its waiter, within the watchdog
 		if !joined {
-			p.disposeBlockRetry(hash)
+			slot.cancel()
+			if p.conn != nil {
+				_ = p.conn.Close()
+			}
+			timer := time.NewTimer(lifecycleWatchdog)
+			defer timer.Stop()
 			select {
 			case <-slot.done:
-			case <-time.After(lifecycleWatchdog):
+			case <-timer.C:
 			}
 		}
 	}()
 	close(notify)
 	waitUntil(t, func() bool { return retryPhaseNow(p) == blockRetrySent || isClosed(slot.done) }, "the re-request waiter's send decision")
 	if isClosed(slot.done) { // the waiter exited on its own, before the dispose below
-		waitRetryBarrier(p)
+		waitRetryBarrier(t, p)
 		requireEqual(t, slot.ctx.Err(), context.Canceled, "context of the slot whose waiter exited, with the Service context live")
 	}
 	p.disposeBlockRetry(hash)
@@ -129,6 +148,7 @@ func directRetrySlot(t *testing.T, p *peer, slot *blockRetrySlot) bool {
 
 func TestPeerWriteAfterClosedPipe(t *testing.T) {
 	p := newPeerRuntimeTestPeer(t)
+	ensurePeerServiceCtx(t, p.service)
 	local, remote := net.Pipe()
 	t.Cleanup(func() { _ = local.Close() })
 	conn := newBlockRetryConn(local)
@@ -175,6 +195,7 @@ func TestPeerWriteBestEffortCallers(t *testing.T) {
 	for _, command := range []string{messageGetAddr, messageGetDAChunk} {
 		t.Run(command, func(t *testing.T) {
 			p := newPeerRuntimeTestPeer(t)
+			ensurePeerServiceCtx(t, p.service)
 			conn := newBlockRetryConn(nil)
 			p.conn = conn
 			failed, cause := false, error(io.ErrShortWrite)
@@ -240,6 +261,7 @@ func TestPeerWriteInvalidCountAndUnwind(t *testing.T) {
 		for _, optional := range []bool{true, false} {
 			t.Run(fmt.Sprintf("write count %d with error %v, optional=%v", tc.n, tc.cause, optional), func(t *testing.T) {
 				p := newPeerRuntimeTestPeer(t)
+				ensurePeerServiceCtx(t, p.service)
 				conn := newBlockRetryConn(nil)
 				p.conn = conn
 				conn.writeHook = func([]byte) (int, error) { return tc.n, tc.cause }
@@ -258,6 +280,7 @@ func TestPeerWriteInvalidCountAndUnwind(t *testing.T) {
 	for _, optional := range []bool{false, true} {
 		t.Run(fmt.Sprintf("write interrupted by a panic, optional=%v", optional), func(t *testing.T) {
 			p := newPeerRuntimeTestPeer(t)
+			ensurePeerServiceCtx(t, p.service)
 			conn := newBlockRetryConn(nil)
 			p.conn = conn
 			writes := 0
@@ -301,6 +324,7 @@ func TestPeerWriteInvalidCountAndUnwind(t *testing.T) {
 			}
 			t.Run(fmt.Sprintf("unwind in the %s, Goexit=%v, optional=%v", tc.name, goexit, optional), func(t *testing.T) {
 				p, conn, writes := newPeerRuntimeTestPeer(t), newBlockRetryConn(nil), 0
+				ensurePeerServiceCtx(t, p.service)
 				p.conn = conn
 				conn.deadlineHook = func(call int) error {
 					if call == tc.deadline {
@@ -383,6 +407,7 @@ func TestPeerWriteErrorAtListedConnectionCalls(t *testing.T) {
 			label := fmt.Sprintf("%s returning %v, optional=%v", at.name, cause, optional)
 			t.Run(label, func(t *testing.T) {
 				p, conn, writes := newPeerRuntimeTestPeer(t), newBlockRetryConn(nil), 0
+				ensurePeerServiceCtx(t, p.service)
 				p.conn = conn
 				conn.deadlineHook = func(call int) error {
 					if call == at.deadline {
@@ -465,6 +490,7 @@ func TestPeerWriteAtFrameBoundary(t *testing.T) {
 		tc, directFirst := cases[i/2], i%2 == 1
 		t.Run(tc.name+map[bool]string{true: ", direct retry first"}[directFirst], func(t *testing.T) {
 			p := newPeerRuntimeTestPeer(t)
+			ensurePeerServiceCtx(t, p.service)
 			conn := &scriptedConn{writes: []scriptedRead{{data: make([]byte, tc.written), err: tc.cause}}}
 			counted := newBlockRetryConn(conn)
 			p.conn = counted
@@ -505,6 +531,7 @@ func TestPeerWriteAtFrameBoundary(t *testing.T) {
 
 func TestPeerWriteOptionalPayload(t *testing.T) {
 	p := newPeerRuntimeTestPeer(t)
+	ensurePeerServiceCtx(t, p.service)
 	conn := &scriptedConn{writeErr: io.ErrShortWrite, writeErrAt: 2}
 	p.conn = conn
 	payload := []byte{1, 2}
@@ -553,6 +580,7 @@ func TestPeerWritePayloadTimeout(t *testing.T) {
 	} {
 		t.Run(fmt.Sprintf("payload of %d bytes, payload write accepting %d bytes with %v", len(tc.payload), len(tc.second.data), tc.second.err), func(t *testing.T) {
 			p := newPeerRuntimeTestPeer(t)
+			ensurePeerServiceCtx(t, p.service)
 			conn := &scriptedConn{writes: []scriptedRead{{data: make([]byte, wireHeaderSize)}, tc.second}}
 			counted, hash, accepted := newBlockRetryConn(conn), [32]byte{0xd4}, wireHeaderSize+len(tc.second.data)
 			p.conn = counted
@@ -583,6 +611,7 @@ func TestPeerWritePayloadTimeout(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				p := newPeerRuntimeTestPeer(t)
+				ensurePeerServiceCtx(t, p.service)
 				conn, absolute := newBlockRetryConn(nil), time.Now().Add(time.Second)
 				p.conn = conn
 				conn.writeHook = func(b []byte) (int, error) {
@@ -660,7 +689,7 @@ func TestPeerWriteSameAddressReplacement(t *testing.T) {
 				f.requireFrames(t, newer, "replacement", expectedImageQuery(1, 3))
 			} else {
 				waitBlockRetryDone(t, slot, "original re-request")
-				waitRetryBarrier(old)
+				waitRetryBarrier(t, old)
 				require(t, !directRetry(t, old, hash) && directRetry(t, replacement, hash) && bytes.Equal(f.wires[newer].bytes(), blockRetryFrame(hash)),
 					"re-requests after the failed one: want a refusal through the original session and one getdata frame through the replacement, replacement bytes %x", f.wires[newer].bytes())
 			}
@@ -673,6 +702,7 @@ func TestPeerWriteSameAddressReplacement(t *testing.T) {
 
 func testPeerWriteSameAddressReplacement(t *testing.T, interrupted bool) {
 	h := newTestHarness(t, 1, "127.0.0.1:0", nil)
+	ensurePeerServiceCtx(t, h.service)
 	const addr = "configured.example:19111"
 	old := registryPeer(h, addr, "198.51.100.1:1")
 	mustRegister(t, h, old)
@@ -686,18 +716,21 @@ func testPeerWriteSameAddressReplacement(t *testing.T, interrupted bool) {
 	oldConn.writeHook = nil
 	replacement := registryPeer(h, addr, "198.51.100.2:2")
 	mustRegister(t, h, replacement)
+	hash := [32]byte{0xd4}
+	require(t, !directRetry(t, old, hash), "direct retry through old connection completed a send")
+	requireEqual(t, [2]int{len(oldConn.writeDeadlines), oldConn.writeCount}, [2]int{1, 1}, "write deadlines and writes through old connection after direct retry")
+	require(t, directRetry(t, replacement, hash), "direct retry through replacement did not complete")
 	must(t, replacement.send(messagePing, nil), "send through replacement")
 	requireEqual(t, old.send(messagePing, nil), net.ErrClosed, "send through old connection")
+	requireEqual(t, [2]int{len(oldConn.writeDeadlines), oldConn.writeCount}, [2]int{1, 1}, "write deadlines and writes through old connection")
 	newConn, ok := replacement.conn.(*scriptedConn)
 	require(t, ok, "replacement socket is %T", replacement.conn)
 	frames := readWrittenFrames(t, &newConn.Buffer)
-	requireEqual(t, len(frames), 1, "replacement frame count")
-	requireEqual(t, frames[0].Command, messagePing, "replacement command")
-	hash := [32]byte{0xd4}
-	require(t, !directRetry(t, old, hash), "direct retry through old connection completed a send")
-	requireEqual(t, [2]int{len(oldConn.writeDeadlines), oldConn.writeCount}, [2]int{1, 1}, "write deadlines and writes through old connection")
-	require(t, directRetry(t, replacement, hash), "direct retry through replacement did not complete")
-	retry := newConn.Bytes()[wireHeaderSize:]
+	requireEqual(t, len(frames), 2, "replacement frame count")
+	requireEqual(t, frames[0].Command, messageGetData, "replacement first command")
+	require(t, bytes.Equal(frames[0].Payload, blockRetryFrame(hash)[wireHeaderSize:]), "replacement first payload=%x, want %x", frames[0].Payload, blockRetryFrame(hash)[wireHeaderSize:])
+	requireEqual(t, frames[1].Command, messagePing, "replacement second command")
+	retry := newConn.Bytes()[:len(blockRetryFrame(hash))]
 	require(t, bytes.Equal(retry, blockRetryFrame(hash)), "direct retry bytes through replacement=%x, want %x", retry, blockRetryFrame(hash))
 }
 
@@ -720,6 +753,7 @@ func TestPeerWritePublicationUnderLock(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := newPeerRuntimeTestPeer(t)
+			ensurePeerServiceCtx(t, p.service)
 			conn := &writeDeadlineErrConn{scriptedConn: scriptedConn{writes: tc.writes}, err: tc.deadlineErr}
 			p.conn = conn
 			var absolute time.Time
@@ -752,6 +786,7 @@ func TestPeerWritePublicationUnderLock(t *testing.T) {
 	}
 	t.Run("one errno classification", func(t *testing.T) {
 		p, asked := newPeerRuntimeTestPeer(t), 0
+		ensurePeerServiceCtx(t, p.service)
 		conn := newBlockRetryConn(nil)
 		p.conn = conn
 		conn.writeHook = func([]byte) (int, error) { return 0, countingErrno{syscall.EPIPE, &asked} }
