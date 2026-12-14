@@ -128,6 +128,7 @@ type imageWire struct {
 type imageStall struct {
 	entered chan struct{}
 	release chan error
+	accept  bool
 }
 
 func (w *imageWire) write(b []byte) (int, error) {
@@ -153,23 +154,27 @@ func (w *imageWire) write(b []byte) (int, error) {
 	if value != nil {
 		panic(value)
 	}
+	var writeErr error
 	if stall != nil {
 		close(stall.entered)
 		select {
 		case err := <-stall.release:
 			if err != nil {
-				return 0, err
+				if !stall.accept {
+					return 0, err
+				}
+				writeErr = err
 			}
 		case <-w.closed:
 		}
-		if isClosed(w.closed) {
+		if writeErr == nil && isClosed(w.closed) {
 			return 0, net.ErrClosed
 		}
 	}
 	w.mu.Lock()
 	w.sent = append(w.sent, b...)
 	w.mu.Unlock()
-	return len(b), nil
+	return len(b), writeErr
 }
 
 func (w *imageWire) armStallAfter(skip int) *imageStall {
@@ -2871,6 +2876,16 @@ func imageRecoverResult(recovered, fallback any) any {
 		return imageRecoveredPanic{recovered}
 	}
 	return recovered
+}
+
+func goUnwound(call func() error) <-chan any {
+	done := make(chan any, 1)
+	go func() {
+		result := any(imageGoexit)
+		defer func() { done <- imageRecoverResult(recover(), result) }()
+		result = call()
+	}()
+	return done
 }
 
 func (f *imageTestFixture) goRecovered(round *ImageRound, ctx context.Context, session int, start byte) <-chan any {

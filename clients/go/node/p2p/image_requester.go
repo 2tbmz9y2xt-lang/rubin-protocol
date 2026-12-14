@@ -831,8 +831,9 @@ func (r *ImageRound) closeAfterFailedWrite(inst *imageInstance, transport *peer,
 
 // endBeforeWrite applies the pre-write end of inst under the requester mutex. A nil held is a caller that does not
 // hold writeMu; it reads nothing of the transport. With writeMu of held acquired and no end, a set directWriteTerminal
-// refuses the still current instance: it completes with net.ErrClosed, its send phase stays imageBeforeWrite and no
-// context stop function runs. Otherwise the write is authorized and the send phase becomes imageWriting.
+// refuses the still current instance: it releases its pending bytes atomically before completing it with net.ErrClosed
+// (finishSend remains idempotent), its send phase stays imageBeforeWrite and no context stop function runs. Otherwise
+// the write is authorized and the send phase becomes imageWriting.
 func (r *ImageRound) endBeforeWrite(inst *imageInstance, held *peer) (bool, error) {
 	req := r.service.imageRequester
 	req.mu.Lock()
@@ -849,6 +850,7 @@ func (r *ImageRound) endBeforeWrite(inst *imageInstance, held *peer) (bool, erro
 		return false, nil
 	}
 	if held.directWriteTerminal {
+		inst.releasePendingLocked()
 		req.completeImageEndLocked(inst, net.ErrClosed)
 		return true, net.ErrClosed
 	}

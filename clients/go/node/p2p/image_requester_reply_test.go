@@ -1805,7 +1805,7 @@ func goReplySend(r *ImageRound, ctx context.Context, source string, q consensus.
 	done := make(chan any, 1)
 	go func() {
 		var result any = imageGoexit
-		defer func() { done <- cmp.Or(recover(), result) }()
+		defer func() { done <- imageRecoverResult(recover(), result) }()
 		result = imageReplyCall(r, ctx, source, q, hash)
 	}()
 	return done

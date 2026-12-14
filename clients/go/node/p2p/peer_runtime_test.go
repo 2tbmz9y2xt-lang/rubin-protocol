@@ -60,29 +60,22 @@ func (e countingErrno) As(target any) bool {
 	return ok
 }
 
-// asHookError runs hook when errors.As inspects it.
-type asHookError struct{ hook func() }
+// Hook errors that run hook on As, Unwrap() error, Unwrap() []error, or Is respectively.
+type (
+	asHookError        struct{ hook func() }
+	unwrapHookError    struct{ hook func() }
+	unwrapAllHookError struct{ hook func() }
+	isHookError        struct{ hook func() }
+)
 
-func (e *asHookError) Error() string { return "error that unwinds when classified" }
-func (e *asHookError) As(any) bool   { e.hook(); return false }
-
-// unwrapHookError runs hook when errors.As or errors.Is unwraps it; it has no As method.
-type unwrapHookError struct{ hook func() }
-
-func (e *unwrapHookError) Error() string { return "error that unwinds when unwrapped" }
-func (e *unwrapHookError) Unwrap() error { e.hook(); return nil }
-
-// unwrapAllHookError runs hook when errors.As or errors.Is unwraps it into a list; it has no As or Unwrap() error.
-type unwrapAllHookError struct{ hook func() }
-
+func (e *asHookError) Error() string          { return "error that unwinds when classified" }
+func (e *asHookError) As(any) bool            { e.hook(); return false }
+func (e *unwrapHookError) Error() string      { return "error that unwinds when unwrapped" }
+func (e *unwrapHookError) Unwrap() error      { e.hook(); return nil }
 func (e *unwrapAllHookError) Error() string   { return "error that unwinds when unwrapped into a list" }
 func (e *unwrapAllHookError) Unwrap() []error { e.hook(); return nil }
-
-// isHookError runs hook when errors.Is matches it against a target; it has no As or Unwrap method.
-type isHookError struct{ hook func() }
-
-func (e *isHookError) Error() string { return "error that unwinds when matched" }
-func (e *isHookError) Is(error) bool { e.hook(); return false }
+func (e *isHookError) Error() string          { return "error that unwinds when matched" }
+func (e *isHookError) Is(error) bool          { e.hook(); return false }
 
 // directWriteRefused reads the direct senders' refusal bit with the writer mutex held.
 func directWriteRefused(p *peer) bool {
@@ -106,19 +99,21 @@ func ensurePeerServiceCtx(t *testing.T, s *Service) {
 	}
 }
 
-// directRetry arms a block re-request on p, releases it and waits for its waiter to publish SENT or to exit; it then
-// disposes the slot, joins the waiter and reports whether SENT was published.
-func directRetry(t *testing.T, p *peer, hash [32]byte) bool {
+func armReleasedRetry(t *testing.T, p *peer, hash [32]byte) *blockRetrySlot {
 	t.Helper()
 	s := p.service
 	s.lifecycleMu.Lock()
 	ctx, stop := s.ctx, s.cancel
 	s.lifecycleMu.Unlock()
 	require(t, ctx != nil && stop != nil && ctx.Err() == nil, "service context of the peer whose re-request is released")
-	notify := make(chan struct{})
-	slot := armBlockRetrySlot(t, p, hash, notify, time.Now())
+	return armBlockRetrySlot(t, p, hash, blockRetryReleased(), time.Now())
+}
+
+// directRetry arms a released block re-request on p, waits for SENT or exit, disposes it, and reports whether SENT was published.
+func directRetry(t *testing.T, p *peer, hash [32]byte) bool {
+	t.Helper()
+	slot := armReleasedRetry(t, p, hash)
 	defer joinBlockRetrySlot(p, slot)
-	close(notify)
 	waitUntil(t, func() bool { return retryPhaseNow(p) == blockRetrySent || isClosed(slot.done) }, "the re-request waiter's send decision")
 	if isClosed(slot.done) { // the waiter exited on its own, before the dispose below
 		waitRetryBarrier(t, p)
@@ -131,19 +126,11 @@ func directRetry(t *testing.T, p *peer, hash [32]byte) bool {
 	return slot.phase == blockRetrySent
 }
 
-// directRetryFailed releases a block re-request that fails and waits for its waiter's exit without polling the
-// retry mutex before that exit.
+// directRetryFailed releases a failing block re-request and waits for its waiter's exit without polling retryMu.
 func directRetryFailed(t *testing.T, p *peer, hash [32]byte) {
 	t.Helper()
-	s := p.service
-	s.lifecycleMu.Lock()
-	ctx, stop := s.ctx, s.cancel
-	s.lifecycleMu.Unlock()
-	require(t, ctx != nil && stop != nil && ctx.Err() == nil, "service context of the peer whose re-request is released")
-	notify := make(chan struct{})
-	slot := armBlockRetrySlot(t, p, hash, notify, time.Now())
+	slot := armReleasedRetry(t, p, hash)
 	defer joinBlockRetrySlot(p, slot)
-	close(notify)
 	waitBlockRetryDone(t, slot, "the failed re-request waiter's exit")
 	waitRetryBarrier(t, p)
 	requireEqual(t, slot.ctx.Err(), context.Canceled, "context of the slot whose waiter exited, with the Service context live")
@@ -283,10 +270,7 @@ func TestPeerWriteInvalidCountAndUnwind(t *testing.T) {
 				p, conn := newPeerRuntimeTestPeer(t), newBlockRetryConn(nil)
 				ensurePeerServiceCtx(t, p.service)
 				p.conn, conn.writeHook = conn, func([]byte) (int, error) { return tc.n, tc.cause }
-				send := p.send
-				if optional {
-					send = p.sendOptional
-				}
+				send := map[bool]func(string, []byte) error{false: p.send, true: p.sendOptional}[optional]
 				requireEqual(t, send(messageGetAddr, nil), tc.want, "invalid count")
 				conn.clearWriteHook()
 				requireEqual(t, p.send(messagePing, nil), net.ErrClosed, "next send after invalid count")
@@ -309,11 +293,7 @@ func TestPeerWriteInvalidCountAndUnwind(t *testing.T) {
 			}
 			func() {
 				defer func() { requireEqual(t, recover(), any("write interrupted"), "original panic") }()
-				if optional {
-					_ = p.sendOptional(messageGetAddr, nil)
-					return
-				}
-				_ = p.send(messagePing, nil)
+				_ = map[bool]func(string, []byte) error{false: p.send, true: p.sendOptional}[optional](map[bool]string{false: messagePing, true: messageGetAddr}[optional], nil)
 			}()
 			require(t, !directRetry(t, p, [32]byte{0xd4}), "direct retry after an interrupted write completed a send")
 			requireEqual(t, conn.socketCalls(), frameCallsUpTo(0, 1), "write deadlines, writes and closes of the interrupted write and the direct retry after it")
@@ -355,7 +335,7 @@ func TestPeerWriteInvalidCountAndUnwind(t *testing.T) {
 				var published [2]bool
 				unwindFrame := func() {
 					t.Helper()
-					unwound := goBodyUnwound(func() error {
+					unwound := goUnwound(func() error {
 						p.writeMu.Lock()
 						defer p.writeMu.Unlock()
 						defer func() { published = [2]bool{p.writeTerminal.Load(), p.directWriteTerminal} }()
@@ -427,10 +407,7 @@ func TestPeerWriteErrorAtListedConnectionCalls(t *testing.T) {
 					}
 					return len(b), nil
 				}
-				send := p.send
-				if optional {
-					send = p.sendOptional
-				}
+				send := map[bool]func(string, []byte) error{false: p.send, true: p.sendOptional}[optional]
 				requireEqual(t, send(messageGetData, payload), cause, "frame error: "+label)
 				before, other := frameCallsUpTo(at.deadline, at.write), [32]byte{0xe5}
 				sent := directRetry(t, p, other)
@@ -725,7 +702,7 @@ func testPeerWriteSameAddressReplacement(t *testing.T, interrupted bool) {
 	if oldConn.writes = []scriptedRead{{err: syscall.EPIPE}}; interrupted {
 		oldConn.writes, oldConn.writeHook, want = nil, func(int) { panic("write interrupted") }, "write interrupted"
 	}
-	requireEqual(t, awaitImageResult(t, goBodyUnwound(func() error { return old.sendOptional(messageGetAddr, nil) }), "original sender"), want, "original sender")
+	requireEqual(t, awaitImageResult(t, goUnwound(func() error { return old.sendOptional(messageGetAddr, nil) }), "original sender"), want, "original sender")
 	oldConn.writeHook = nil
 	replacement := registryPeer(h, addr, "198.51.100.2:2")
 	mustRegister(t, h, replacement)
@@ -767,10 +744,7 @@ func TestPeerWritePublicationUnderLock(t *testing.T) {
 			p, conn := newPeerRuntimeTestPeer(t), &writeDeadlineErrConn{scriptedConn: scriptedConn{writes: tc.writes}, err: tc.deadlineErr}
 			ensurePeerServiceCtx(t, p.service)
 			p.conn = conn
-			var absolute time.Time
-			if tc.expired {
-				absolute = time.Now().Add(-time.Second)
-			}
+			absolute := map[bool]time.Time{true: time.Now().Add(-time.Second)}[tc.expired]
 			p.writeMu.Lock()
 			err := p.writeOutboundFrame(tc.command, nil, absolute, tc.optional)
 			publishedBeforeUnlock, directBeforeUnlock := p.writeTerminal.Load(), p.directWriteTerminal
@@ -879,32 +853,28 @@ func TestPeerWritePublicationUnderLock(t *testing.T) {
 			}
 		}
 	}
-	for _, method := range []string{"As", "Unwrap() error", "Unwrap() []error", "Is"} {
-		for _, goexit := range []bool{false, true} {
-			t.Run(fmt.Sprintf("classification unwinds in %s, Goexit=%v", method, goexit), func(t *testing.T) {
-				f, round := newImageRound(t, 1, 0)
-				p, conn := f.peers[0], f.conns[0]
-				p.setLastError("earlier diagnostic")
-				unwind, cause := imageUnwinder(goexit), error(nil)
-				switch method {
-				case "As":
-					cause = &asHookError{unwind}
-				case "Unwrap() error":
-					cause = &unwrapHookError{unwind}
-				case "Unwrap() []error":
-					cause = &unwrapAllHookError{unwind}
-				default:
-					cause = &isHookError{unwind}
-				}
-				f.wires[0].armStallAfter(0).release <- cause
-				unwound := goBodyUnwound(func() error { return p.sendOptional(messageGetAddr, nil) })
-				requireImageUnwindValue(t, awaitImageResult(t, unwound, "optional frame whose error classification unwinds"), goexit)
-				requireImageResult(t, f.request(round, t.Context(), 0, 1), 1, 1, net.ErrClosed, "IMAGE request after the classification unwound")
-				f.requireAttemptKept(t, round, 0, 1)
-				requireEqual(t, conn.socketCalls(), [3]int{1, 1, 0}, "write deadlines, writes and closes after the IMAGE request")
-				requireEqual(t, len(f.wires[0].bytes()), 0, "accepted bytes after the IMAGE request")
-				f.requireFault(t, 0, 0, "earlier diagnostic", "after the IMAGE request")
-			})
+	for _, complete := range []bool{false, true} {
+		suffix, wantBytes := map[bool]string{true: " after complete frame"}[complete], map[bool]int{true: wireHeaderSize}[complete]
+		for _, method := range []string{"As", "Unwrap() error", "Unwrap() []error", "Is"} {
+			for _, goexit := range []bool{false, true} {
+				t.Run(fmt.Sprintf("classification unwinds in %s%s, Goexit=%v", method, suffix, goexit), func(t *testing.T) {
+					f, round := newImageRound(t, 1, 0)
+					p, conn := f.peers[0], f.conns[0]
+					p.setLastError("earlier diagnostic")
+					unwind := imageUnwinder(goexit)
+					causes := map[string]error{"As": &asHookError{unwind}, "Unwrap() error": &unwrapHookError{unwind}, "Unwrap() []error": &unwrapAllHookError{unwind}, "Is": &isHookError{unwind}}
+					stall := f.wires[0].armStallAfter(0)
+					stall.accept = complete
+					stall.release <- causes[method]
+					unwound := goUnwound(func() error { return p.sendOptional(messageGetAddr, nil) })
+					requireImageUnwindValue(t, awaitImageResult(t, unwound, "optional frame whose error classification unwinds"), goexit)
+					requireImageResult(t, f.request(round, t.Context(), 0, 1), 1, 1, net.ErrClosed, "IMAGE request after the classification unwound")
+					f.requireAttemptKept(t, round, 0, 1)
+					requireEqual(t, conn.socketCalls(), [3]int{1, 1, 0}, "write deadlines, writes and closes after the IMAGE request")
+					requireEqual(t, len(f.wires[0].bytes()), wantBytes, "accepted bytes after the IMAGE request")
+					f.requireFault(t, 0, 0, "earlier diagnostic", "after the IMAGE request")
+				})
+			}
 		}
 	}
 	t.Run("no classification of a required or partial frame error", func(t *testing.T) {
@@ -963,11 +933,7 @@ func TestPeerWritePublicationUnderLock(t *testing.T) {
 			published = [2]bool{f.peers[0].writeTerminal.Load(), f.peers[0].directWriteTerminal}
 			panic(imageUnwindSentinel)
 		})
-		unwound := make(chan any, 1)
-		go func() {
-			defer func() { unwound <- recover() }()
-			_ = f.peers[0].sendOptional(messageGetAddr, nil)
-		}()
+		unwound := goUnwound(func() error { return f.peers[0].sendOptional(messageGetAddr, nil) })
 		requireEqual(t, awaitImageResult(t, unwound, "optional write"), any(imageUnwindSentinel), "unwind of the body retirement")
 		requireEqual(t, published, [2]bool{true, true}, "ordinary and direct refusal read inside the body retirement")
 		requireImageResult(t, f.request(round, t.Context(), 0, 1), 1, 1, net.ErrClosed, "IMAGE request after the body retirement unwound")
