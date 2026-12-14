@@ -965,7 +965,7 @@ func TestImageChunkPreflight(t *testing.T) {
 	err := w.owner.WithOperation(mdbx.LaneOperation, func(a *mdbx.OperationAccount) error { closed = a; return nil })
 	logicalMDBXAssert(t, err == nil, "closed account %v", err)
 	accounts := map[string]*mdbx.OperationAccount{"account": nil, "empty account": {}, "closed": closed}
-	for _, field := range []string{"context", "store", "account", "empty account", "view", "choice", "window", "config", "closed", "nonlane", "nil session", "zero", "revoked", "foreign", "cancel", "deadline", "expired"} {
+	for _, field := range []string{"context", "store", "account", "empty account", "view", "choice", "window", "config", "closed", "nonlane", "nil session", "zero", "revoked", "foreign", "cancel", "cancel invalid", "deadline", "expired"} {
 		t.Run(field, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
@@ -989,8 +989,8 @@ func TestImageChunkPreflight(t *testing.T) {
 				cause = nil
 			case "nonlane":
 				kind = mdbx.TreeOperation
-			case "cancel":
-				c, cfg.Limits.Scratch, res, cause = ctx, 1, chunkCancelled, context.Canceled
+			case "cancel", "cancel invalid":
+				c, cfg.Limits.Scratch, res, cause = ctx, uint64(boolByte(field == "cancel")), chunkCancelled, context.Canceled
 			case "deadline":
 				cfg.Window, res, cause = NewImageChunkWindowV1(time.Time{}, chunkCredit()), chunkCap, errImageEntryInvalidLimits
 			case "expired":
