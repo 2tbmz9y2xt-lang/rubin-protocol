@@ -201,12 +201,8 @@ func (w *chunkWorld) input(t *testing.T, lo, hi int, typed bool) chunkInput {
 	if lo != 0 {
 		prior := w.entries[lo-1]
 		q.StartKey = chunkKey(prior)
-		for i := 35; i >= 0; i-- {
-			q.StartKey[i]++
-			if q.StartKey[i] != 0 {
-				break
-			}
-		}
+		start := new(big.Int).SetBytes(q.StartKey[:])
+		start.Add(start, big.NewInt(1)).FillBytes(q.StartKey[:])
 		if hi == lo || chunkKey(w.entries[lo]) != q.StartKey {
 			v.Predecessor = &prior
 			lo--
@@ -416,8 +412,8 @@ func TestImageChunkPrefix(t *testing.T) {
 					prior := newChunk(t, early, mode)
 					prior.cfg.Rotation = w.cfg.Rotation
 					out := prior.reject(t, t.Context(), prior.input(t, 0, 3, typed), chunkOld, "image_semantics", 1)
-					var tx *TxError
-					logicalMDBXAssert(t, errors.As(out.Cause, &tx) && tx.Cause() == TxErrorCauseSimplicityDeploymentInactiveProvider && deploy == 1 && slices.Equal(seen, []uint64{100}), "earlier creation %v %d %v", out.Cause, deploy, seen)
+					tx, _ := any(out.Cause).(*TxError)
+					logicalMDBXAssert(t, tx != nil && tx.Code == TX_ERR_COVENANT_TYPE_INVALID && tx.Cause() == TxErrorCauseSimplicityDeploymentInactiveProvider && deploy == 1 && slices.Equal(seen, []uint64{100}), "earlier creation %v %d %v", out.Cause, deploy, seen)
 					seen, deploy = nil, 0
 				}
 				lo := 0
@@ -447,8 +443,7 @@ func checkChunkOld(t *testing.T, o ImageChunkOutcomeV1, res, reason string) {
 
 func (w *chunkWorld) reject(t *testing.T, ctx context.Context, in chunkInput, res, reason string, guards int, lookups ...*int) ImageChunkOutcomeV1 {
 	t.Helper()
-	pre := w.image(t)
-	alias := *w.cfg.Session
+	pre, alias := w.image(t), *w.cfg.Session
 	window := w.cfg.Window.state
 	before, choice := window.left, w.cfg.Choice
 	excluded := choice.Excluded()
@@ -479,40 +474,37 @@ func (w *chunkWorld) reject(t *testing.T, ctx context.Context, in chunkInput, re
 
 func TestImageChunkMembership(t *testing.T) {
 	p, s := chunkEntry(4), chunkSimp(4)
-	change := func(e UTXOImageEntry, v uint64, k uint16, data []byte, cb bool) UTXOImageEntry {
-		e.Entry.Value, e.Entry.CovenantType, e.Entry.CovenantData, e.Entry.CreatedByCoinbase = v, k, data, cb
-		return e
-	}
 	future, prior := p, s
 	future.Entry.CreationHeight, prior.Entry.CreationHeight = 721, 99
 	bad := chunkDeploymentSet(t, nil)
 	bad.setAnchor[0]++
 	def := DefaultRotationProvider{}
 	for _, tc := range []struct {
-		name        string
-		e           UTXOImageEntry
-		r           RotationProvider
-		unavailable bool
-		cause       TxErrorCause
-		direct      error
+		name   string
+		e      UTXOImageEntry
+		r      RotationProvider
+		reason string
+		code   ErrorCode
+		cause  TxErrorCause
+		direct error
 	}{
-		{"future", future, def, false, 0, errImageEntrySemantics},
-		{"anchor", change(p, 0, 2, []byte{1}, false), def, false, 0, errImageEntrySemantics},
-		{"DA", change(p, 0, 0x103, make([]byte, 32), false), def, false, 0, errImageEntrySemantics},
-		{"unknown", change(p, 1, 77, nil, false), def, false, 0, errImageEntrySemantics},
-		{"zero", change(p, 0, 0, p.Entry.CovenantData, false), nil, false, 0, errImageEntrySemantics},
-		{"form", change(p, 1, 0, nil, false), nil, false, 0, errImageEntrySemantics},
-		{"simplicity form", change(s, 1, 0x106, nil, false), nil, false, 0, nil},
-		{"bad suite", testP2PKEntry(p.Outpoint, 9, 10, 1, false), def, false, 0, nil},
-		{"coinbase vault", change(p, 5, 0x101, testMaxVaultCovData(), true), def, false, 0, errImageEntrySemantics},
-		{"full width", change(p, 5, 0, make([]byte, 65536), false), nil, false, 0, errImageEntrySemantics},
-		{"inactive frozen", s, def, false, TxErrorCauseSimplicityDeploymentInactiveFrozen, nil},
-		{"preactivation", prior, testImageRotation{dep: chunkDeploymentSet(t, nil)}, false, TxErrorCauseSimplicityDeploymentInactiveProvider, nil},
-		{"suite unavailable", p, testImageRotation{createFn: func(uint64) *NativeSuiteSet { return nil }}, true, TxErrorCauseNativeSuiteSetUnavailable, nil},
-		{"set unavailable", s, testImageRotation{dep: stubDeploymentProvider{}}, true, TxErrorCauseSimplicityDeploymentUnavailable, nil},
-		{"set invalid", s, testImageRotation{dep: bad}, true, TxErrorCauseSimplicityDeploymentEvidenceInvalid, nil},
-		{"nil rotation", p, nil, true, 0, errImageEntryUnavailableContext},
-		{"typed nil rotation", s, (*DefaultRotationProvider)(nil), true, 0, errImageEntryUnavailableContext},
+		{"future", future, def, "image_semantics", "", 0, errImageEntrySemantics},
+		{"anchor", UTXOImageEntry{p.Outpoint, btEntry(0, 2, []byte{1}, 100, false)}, def, "image_semantics", "", 0, errImageEntrySemantics},
+		{"DA", UTXOImageEntry{p.Outpoint, btEntry(0, 0x103, make([]byte, 32), 100, false)}, def, "image_semantics", "", 0, errImageEntrySemantics},
+		{"unknown", UTXOImageEntry{p.Outpoint, btEntry(1, 77, nil, 100, false)}, def, "image_semantics", "", 0, errImageEntrySemantics},
+		{"zero", UTXOImageEntry{p.Outpoint, btEntry(0, 0, p.Entry.CovenantData, 100, false)}, nil, "image_semantics", "", 0, errImageEntrySemantics},
+		{"form", UTXOImageEntry{p.Outpoint, btEntry(1, 0, nil, 100, false)}, nil, "image_semantics", "", 0, errImageEntrySemantics},
+		{"simplicity form", UTXOImageEntry{s.Outpoint, btEntry(1, 0x106, nil, 100, false)}, nil, "image_semantics", TX_ERR_COVENANT_TYPE_INVALID, 0, nil},
+		{"bad suite", testP2PKEntry(p.Outpoint, 9, 10, 1, false), def, "image_semantics", TX_ERR_SIG_ALG_INVALID, 0, nil},
+		{"coinbase vault", UTXOImageEntry{p.Outpoint, btEntry(5, 0x101, testMaxVaultCovData(), 100, true)}, def, "image_semantics", "", 0, errImageEntrySemantics},
+		{"full width", UTXOImageEntry{p.Outpoint, btEntry(5, 0, make([]byte, 65536), 100, false)}, nil, "image_semantics", "", 0, errImageEntrySemantics},
+		{"inactive frozen", s, def, "image_semantics", TX_ERR_COVENANT_TYPE_INVALID, TxErrorCauseSimplicityDeploymentInactiveFrozen, nil},
+		{"preactivation", prior, testImageRotation{dep: chunkDeploymentSet(t, nil)}, "image_semantics", TX_ERR_COVENANT_TYPE_INVALID, TxErrorCauseSimplicityDeploymentInactiveProvider, nil},
+		{"suite unavailable", p, testImageRotation{createFn: func(uint64) *NativeSuiteSet { return nil }}, "", TX_ERR_SIG_ALG_INVALID, TxErrorCauseNativeSuiteSetUnavailable, nil},
+		{"set unavailable", s, testImageRotation{dep: stubDeploymentProvider{}}, "", TX_ERR_COVENANT_TYPE_INVALID, TxErrorCauseSimplicityDeploymentUnavailable, nil},
+		{"set invalid", s, testImageRotation{dep: bad}, "", TX_ERR_COVENANT_TYPE_INVALID, TxErrorCauseSimplicityDeploymentEvidenceInvalid, nil},
+		{"nil rotation", p, nil, "", "", 0, errImageEntryUnavailableContext},
+		{"typed nil rotation", s, (*DefaultRotationProvider)(nil), "", "", 0, errImageEntryUnavailableContext},
 	} {
 		for _, typed := range []bool{false, true} {
 			t.Run(fmt.Sprint(tc.name, typed), func(t *testing.T) {
@@ -528,16 +520,12 @@ func TestImageChunkMembership(t *testing.T) {
 				if tc.name == "full width" {
 					logicalMDBXAssert(t, bytes.Equal(in.payload[170:175], []byte{254, 0, 0, 1, 0}), "scalar width")
 				}
-				reason, guards := "image_semantics", 1
-				if tc.unavailable {
-					reason, guards = "", 0
-				}
-				o := w.reject(t, t.Context(), in, chunkOld, reason, guards)
-				var tx *TxError
-				direct := tc.direct != nil && errors.Is(o.Cause, tc.direct)
-				typedCause := tc.direct == nil && errors.As(o.Cause, &tx) && tx.Cause() == tc.cause
-				logicalMDBXAssert(t, direct || typedCause, "entry cause %v want %v or %v", o.Cause, tc.direct, tc.cause)
-				if tc.unavailable {
+				o := w.reject(t, t.Context(), in, chunkOld, tc.reason, int(boolByte(tc.reason != "")))
+				tx, _ := any(o.Cause).(*TxError)
+				direct := tc.direct != nil && any(o.Cause) == any(tc.direct)
+				typedCause := tc.direct == nil && tx != nil && tx.Code == tc.code && tx.Cause() == tc.cause
+				logicalMDBXAssert(t, direct || typedCause, "entry cause %v want %v or %s %v", o.Cause, tc.direct, tc.code, tc.cause)
+				if tc.reason == "" {
 					w.cfg.Rotation = testImageRotation{dep: chunkDeploymentSet(t, nil)}
 					w.commit(t, 0, 2, typed)
 				}
@@ -1052,10 +1040,8 @@ func TestImageChunkPreflight(t *testing.T) {
 		out := w.reject(t, t.Context(), in, chunkCap, "", 0)
 		logicalMDBXAssert(t, errors.Is(out.Err, errImageEntryInvalidLimits) && w.view.viewReadCalls.Load() == 0, "preflight limits %+v cause %v", bad, out.Err)
 	}
-	w.cfg.Limits = l
-	w.cfg.Window = NewImageChunkWindowV1(time.Now().Add(time.Hour), b)
-	o := w.attempt(context.Background(), in)
-	w.checkNew(t, o, 1)
+	w.cfg.Limits, w.cfg.Window = l, NewImageChunkWindowV1(time.Now().Add(time.Hour), b)
+	w.checkNew(t, w.attempt(context.Background(), in), 1)
 }
 
 func chunkGrant(p, old, next uint64) uint64 {
@@ -1200,15 +1186,13 @@ func TestImageChunkDeploymentGrants(t *testing.T) {
 	}
 	x.cfg.Rotation = testImageRotation{dep: chunkDeploymentSet(t, nil)}
 	x.commit(t, 0, 1, true)
-	for _, grants := range []int{1, 2} {
+	const baseBytes, baseWork = 5242880 + 33 + 2048 + 384 + 178, 8192 + 2 + 4 + 312 + 178
+	for i, work := range []uint64{baseWork + 1409, baseWork + 2*1409 + 128*295 + 8*178 + 262144} {
+		grants := i + 1
 		w := newChunk(t, []UTXOImageEntry{chunkSimp(1), chunkSimp(2)}, "archive")
 		pair := w.input(t, 0, 2, true)
 		b := chunkCredit()
-		const baseBytes, baseWork = 5242880 + 33 + 2048 + 384 + 178, 8192 + 2 + 4 + 312 + 178
-		b.Work = baseWork + 2*1409 + 128*295 + 8*178 + 262144
-		if grants == 1 {
-			b.Work = baseWork + 1409
-		}
+		b.Work = work
 		w.cfg.Window = NewImageChunkWindowV1(time.Now().Add(time.Hour), b)
 		n, ok := uint64(0), true
 		var account *mdbx.OperationAccount
@@ -1279,9 +1263,8 @@ func TestImageChunkGuard(t *testing.T) {
 				res, cause, guards := chunkStale, errImageEntryStaleView, 1
 				switch point {
 				case "drift":
-					guards = 0
+					guards, in.interval = 0, nil
 					w.view.version++
-					in.interval = nil
 				case "provider":
 					guards, res, cause = 0, chunkCancelled, context.Canceled
 				case "version":
@@ -1305,16 +1288,14 @@ func TestImageChunkGuard(t *testing.T) {
 				}
 				out := w.reject(t, observed, in, res, "", guards)
 				logicalMDBXAssert(t, errors.Is(out.Cause, cause) && !held && !observed.errUnderHold.Load(), "guard cause %v", out.Cause)
-				if point == "provider" || point == "drift" {
-					logicalMDBXAssert(t, count == int(boolByte(point == "provider")), "provider count %d", count)
+				want := len(entries)
+				if point == "provider" || kind == "semantics" {
+					want = 1
 				}
-				if w.view.at != 0 {
-					want := int(w.view.at-1) * len(entries)
-					if w.view.at == 2 && kind == "semantics" {
-						want = 1
-					}
-					logicalMDBXAssert(t, w.view.viewReadCalls.Load() == w.view.at && count == want, "version read %d provider calls %d", w.view.viewReadCalls.Load(), count)
+				if point == "drift" || w.view.at == 1 {
+					want = 0
 				}
+				logicalMDBXAssert(t, count == want && (w.view.at == 0 || w.view.viewReadCalls.Load() == w.view.at), "version read %d provider calls %d want %d", w.view.viewReadCalls.Load(), count, want)
 				if !w.view.nilRel {
 					w.view = chunkVersionView{imageReleaseView: imageReleaseView{imageEntryView: &imageEntryView{version: 7}}}
 					w.cfg.Rotation = DefaultRotationProvider{}
@@ -1523,7 +1504,9 @@ func TestImageChunkUnwind(t *testing.T) {
 				done := make(chan struct{})
 				var raised any
 				returned := false
+				calls := 0
 				stop := func() {
+					calls++
 					if exit {
 						runtime.Goexit()
 					}
@@ -1552,6 +1535,8 @@ func TestImageChunkUnwind(t *testing.T) {
 				spent := point == "release"
 				next := w.store.View(func(*mdbx.Reader) error { return nil })
 				p, r := w.view.counts()
+				_, nilView := raised.(runtime.Error)
+				logicalMDBXAssert(t, nilView == (point == "nil view") && calls == int(boolByte(point != "nil view")), "view panic %v observer calls %d", raised, calls)
 				logicalMDBXAssert(t, !returned && (raised == nil) == exit && (point == "nil view" || exit || raised == "unwind") && next == nil && alias.IsValid() != spent && w.cfg.Session.IsValid() != spent && p == r && p == int(boolByte(spent)) && !w.view.held.Load(), "unwind %v %v %d %d", raised, next, p, r)
 				btReservationsReleased(t, w.owner)
 				logicalMDBXAssert(t, reflect.DeepEqual(pre, w.image(t)) != spent, "image after unwind")

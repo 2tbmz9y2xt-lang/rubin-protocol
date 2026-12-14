@@ -122,6 +122,7 @@ type ImageChunkOutcomeV1 struct {
 
 var (
 	errImageChunkCapacity = errors.New("insufficient IMAGE chunk grant")
+	errImageChunkPhase    = errors.New("store phase not eligible for IMAGE Tag 2 append")
 	errImageChunkComplete = errors.New("IMAGE prefix already complete")
 	errImageChunkExcluded = errors.New("IMAGE anchor excluded")
 	errImageChunkInput    = errors.New("unavailable IMAGE reply")
@@ -329,7 +330,7 @@ func (c *imageChunkCall) authority(r *mdbx.Reader) error {
 		if cls, e := ClassifyImageSourceAuthorityV1(tree, nil); allImageChecks(present, cls.Route == ImageSourceRouteInvalidAuthorityV1) {
 			return c.stop(selectedSideIntegrity, e)
 		}
-		return c.stop(replayEntryStale, errImageEntryPhaseIllegal)
+		return c.stop(replayEntryStale, errImageChunkPhase)
 	}
 	cp, err := DecodeImageCheckpointV1(tree.Progress.Payload)
 	if err != nil {
@@ -373,7 +374,7 @@ func (c *imageChunkCall) database(r *mdbx.Reader) error {
 func (c *imageChunkCall) lineage() error {
 	cp, choice := c.prev, c.Choice.state
 	if cp.Status != mdbx.TreeProgressPartialV1 {
-		return c.stop(replayEntryStale, errImageEntryPhaseIllegal)
+		return c.stop(replayEntryStale, errImageChunkPhase)
 	}
 	if cp.Terminal {
 		return c.stop(replayEntryStale, errImageChunkComplete)
