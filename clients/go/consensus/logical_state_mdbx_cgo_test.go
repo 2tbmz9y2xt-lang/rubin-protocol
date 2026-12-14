@@ -1249,6 +1249,7 @@ func TestImageEntryExternalCensusFiltersUnrelatedNames(t *testing.T) {
 		t.Run(name, func(t *testing.T) { checkImageExternalCensus(t, name) })
 	}
 }
+
 func checkImageExternalCensus(t *testing.T, name string) {
 	const cons = `"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus"`
 	sentinelObj := types.NewVar(token.NoPos, nil, name, nil)
@@ -1301,6 +1302,7 @@ func TestImageEntryIntraCensusFiltersUnrelatedNames(t *testing.T) {
 		t.Run(name, func(t *testing.T) { checkImageIntraCensus(t, name) })
 	}
 }
+
 func checkImageIntraCensus(t *testing.T, name string) {
 	const decl = "package consensus\nfunc EnterImageMDBX() {}\n"
 	const local = "package consensus\ntype localNames struct{ EnterImageMDBX string }\nvar _ = localNames{EnterImageMDBX: \"ok\"}.EnterImageMDBX\n"

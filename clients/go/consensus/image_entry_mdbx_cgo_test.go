@@ -110,7 +110,7 @@ func TestImageEntryReleaseClosesBeforeIssuance(t *testing.T) {
 		return nil
 	})
 	next := w.store.View(func(*mdbx.Reader) error { t.Error("closed reader ran"); return nil })
-	chunkEngine(t, next, mdbx.EngineInvalidInput, "view", 0)
+	_ = chunkEngine(t, next, mdbx.EngineInvalidInput, "view", 0)
 	p, r := view.counts()
 	want := testValidCheckpoint(intent, mdbx.TreeProgressPartialV1, false, nil)
 	logicalMDBXAssert(t, err == nil && closeErr == nil && p == 1 && r == 1 && !view.held.Load() && got.Truth == mdbx.CommitTruthNew && got.Stage == mdbx.UpdateStageCommitMayHaveCrossed && got.CanonicalTruth == "NEW" && got.Decision == ImageEntryDecisionFirstInstallV1 && got.Result == "" && got.Err == nil && got.Session == nil && reflect.DeepEqual(got.Checkpoint, &want), "release commit %+v %v %v", got, err, closeErr)

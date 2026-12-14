@@ -169,17 +169,17 @@ func (w *chunkWorld) readFailure(t *testing.T, lo int, tc chunkRead) {
 		parts := genesisMDBXCauses(out.Err)
 		if tc.scenario == mdbx.SelectedDamageAbortEIO || tc.scenario == mdbx.SelectedDamageGetAbortEIO {
 			logicalMDBXAssert(t, len(parts) == 2 && out.Decision == "", "joined abort %v", parts)
-			chunkEngine(t, parts[1], mdbx.EngineIO, "abort", 5)
+			_ = chunkEngine(t, parts[1], mdbx.EngineIO, "abort", 5)
 		} else {
 			logicalMDBXAssert(t, len(parts) == 1, "unexpected cleanup %v", parts)
 		}
 		switch {
 		case tc.width != nil:
-			chunkEngine(t, parts[0], mdbx.EngineIntegrity, "get", -30796)
+			_ = chunkEngine(t, parts[0], mdbx.EngineIntegrity, "get", -30796)
 		case tc.scenario == mdbx.SelectedDamageAbortEIO:
 			logicalMDBXAssert(t, parts[0].Error() == "IMAGE chunk planner decision", "lost planner stop")
 		default:
-			chunkEngine(t, parts[0], mdbx.EngineIO, "get", 5)
+			_ = chunkEngine(t, parts[0], mdbx.EngineIO, "get", 5)
 		}
 		if tc.site.role != 0 && tc.scenario != mdbx.SelectedDamageAbortEIO {
 			logicalMDBXAssert(t, any(parts[0]) == any(out.Cause), "private read cause")
@@ -353,7 +353,7 @@ func TestImageChunkFixtureDamage(t *testing.T) {
 					}
 					sites := chunkSites(w.entries[max(0, lo-1)])
 					tc := chunkRead{site: site, decision: "target local", result: chunkOld, excluded: bad == "excluded"}
-					if i+1 < len(sites) && !(lo == 0 && i == 5) {
+					if i+1 < len(sites) && (lo != 0 || i != 5) {
 						tc.armed = sites[i+1]
 					}
 					var val []byte
@@ -484,9 +484,9 @@ func TestImageChunkFixtureCrossing(t *testing.T) {
 				logicalMDBXAssert(t, out.Truth == tc.truth && out.Index == -1 && out.Stage == mdbx.UpdateStageCommitMayHaveCrossed && out.CanonicalTruth == tc.canonical && out.Result == tc.result && out.Decision == "" && out.Diagnostic == "" && out.Session == nil, "crossing %+v", out)
 				replayCrossedErr(t, out.Err, tc.truth, tc.name == "unreadable")
 				parts := genesisMDBXCauses(out.Err)
-				btfEngine(t, parts[0], "update", mdbx.EngineCapacity, 28, "error 28")
+				_ = btfEngine(t, parts[0], "update", mdbx.EngineCapacity, 28, "error 28")
 				if tc.name == "unreadable" {
-					btfEngine(t, parts[1], "update", mdbx.EngineIO, 5, "error 5")
+					_ = btfEngine(t, parts[1], "update", mdbx.EngineIO, 5, "error 5")
 				}
 				if cached {
 					logicalMDBXAssert(t, outer.Stage == mdbx.UpdateStagePrewrite && outer.Index == -1 && outer.Truth == tc.truth && outer.CanonicalTruth == "OLD" && outer.Result == chunkCap && replaySameErr(outer.Err, out.Err) && outer.Session == nil && outer.Checkpoint == nil && !outer.Terminal && outer.AfterBaseSupply == nil && w.view.viewReadCalls.Load() == 4, "retained prewrite %+v", outer)
@@ -580,7 +580,7 @@ func TestImageChunkFixtureNativeFailure(t *testing.T) {
 			p, r := w.view.counts()
 			logicalMDBXAssert(t, err == nil && ev.Faults+uint64(drift) == 1 && ev.Commits == 0 && p == int(boolByte(tc.name != "begin")) && r == p && !w.view.held.Load() && mdbx.FixtureReservationLive(w.owner) == 0, "fault %+v %v", ev, err)
 			logicalMDBXAssert(t, out.Stage == tc.stage && out.Index == -1 && out.Truth == mdbx.CommitTruthOld && out.CanonicalTruth == "OLD" && out.Result == tc.result && out.Checkpoint == nil && out.Session == nil && out.Diagnostic == "" && !out.Terminal && out.AfterBaseSupply == nil, "definite failure %+v", out)
-			btfEngine(t, out.Err, "update", tc.class, tc.code, tc.diagnostic)
+			_ = btfEngine(t, out.Err, "update", tc.class, tc.code, tc.diagnostic)
 			if tc.scenario == 0 {
 				w.assertClosedCorruptReopen(t, tc.name)
 				return
@@ -707,7 +707,7 @@ func TestImageChunkFixtureClaim(t *testing.T) {
 				w.checkNew(t, out, 1)
 			case "funding":
 				checkChunkOld(t, out, chunkCap, "")
-				chunkEngine(t, out.Err, mdbx.EngineCapacity, "update", -30417)
+				_ = chunkEngine(t, out.Err, mdbx.EngineCapacity, "update", -30417)
 			case "panic":
 				logicalMDBXAssert(t, raised == "write interrupted" && writes == 1, "panic %v", raised)
 			case "cancel":

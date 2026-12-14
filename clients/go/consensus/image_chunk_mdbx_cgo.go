@@ -9,7 +9,6 @@ import (
 	"errors"
 	"math"
 	"math/big"
-	"math/bits"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -309,7 +308,7 @@ func (c *imageChunkCall) plan(r *mdbx.Reader) (mdbx.TreeImagePublicationV1, erro
 	if err != nil {
 		return zero, err
 	}
-	if err = c.guard(); err != nil {
+	if err := c.guard(); err != nil {
 		return zero, err
 	}
 	return pub, nil
@@ -647,7 +646,10 @@ func (c *imageChunkCall) validationGrant(e UtxoEntry) error {
 	if e.CovenantType == COV_TYPE_CORE_SIMPLICITY && simplicityDeploymentFromRotation(c.Rotation) != nil {
 		n := c.Limits.Published
 		size += 4096 + 2048*n
-		work += 32 + n*(256+16*uint64(bits.Len64(n)))
+		work += 32 + 256*n
+		for remaining := n; remaining != 0; remaining >>= 1 {
+			work += 16 * n
+		}
 	}
 	return c.fund(size, work)
 }
@@ -671,11 +673,11 @@ func (c *imageChunkCall) advance() error {
 	}
 	c.records = make([]mdbx.TreeImageRecordV1, n+1, maxPairs)
 	for i, e := range v.Entries {
-		if err = c.push(f, i+1, e); err != nil {
+		if err := c.push(f, i+1, e); err != nil {
 			return err
 		}
 	}
-	if err = c.root(f); err != nil {
+	if err := c.root(f); err != nil {
 		return err
 	}
 	if !allImageChecks(c.next.EntryCount == cp.EntryCount+n, c.next.LogicalBytes == cp.LogicalBytes+size, validPrefixAdvanceProgress(cp, c.next)) {
@@ -769,7 +771,7 @@ func (c *imageChunkCall) root(f *ImageFrontierV1) error {
 	if root != base.UTXORoot {
 		return c.disqualify("image_root", errImageFrontierInvalid)
 	}
-	if err = c.nodes(final); err != nil {
+	if err := c.nodes(final); err != nil {
 		return err
 	}
 	c.supply, _ = ImageAfterBaseSupplyV1(base.Height)

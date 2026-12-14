@@ -838,7 +838,7 @@ func TestStoreIsOpen(t *testing.T) {
 				mustEnvironment(t, s.View(func(*Reader) error { busy = s.Close(); open = s.IsOpenV1(); return nil }))
 				calls := 0
 				mustEnvironment(t, s.View(func(*Reader) error { calls++; return nil }))
-				requireEnvironmentError(t, busy, EngineConcurrency, operationClose, -30778, "store operation in progress")
+				_ = requireEnvironmentError(t, busy, EngineConcurrency, operationClose, -30778, "store operation in progress")
 				if !open || calls != 1 {
 					t.Fatal("contended close ended admission")
 				}
