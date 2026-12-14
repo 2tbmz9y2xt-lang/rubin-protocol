@@ -296,7 +296,7 @@ func (c *imageChunkCall) plan(r *mdbx.Reader) (mdbx.TreeImagePublicationV1, erro
 	if c.Choice.Excluded() {
 		return zero, c.stop(replayEntryRecovery, errImageChunkExcluded)
 	}
-	for _, step := range []func() error{c.version, c.receive, c.checkCover, c.membership, c.advance} {
+	for _, step := range []func() error{c.version, c.receive, c.checkCover, c.membership} {
 		if err := step(); err != nil {
 			return zero, err
 		}
@@ -620,13 +620,14 @@ func (c *imageChunkCall) boundary(start [36]byte) bool {
 	return p != nil && bytes.Equal(c.saved, logicalStateEntryBytes(p.Outpoint, p.Entry))
 }
 
-// membership performs historical lookups in key order without a producer guard.
+// membership counts only new entries and checks cancellation after each historical lookup.
 func (c *imageChunkCall) membership() error {
-	in := c.prev.OriginalSourceIntent
+	in, size := c.prev.OriginalSourceIntent, uint64(0)
 	for _, e := range c.interval.Entries {
 		if err := c.validationGrant(e.Entry); err != nil {
 			return err
 		}
+		size += logicalStateEntryLength(e.Entry)
 		kind, err := ValidateImageEntrySemanticsV1(e, in.Base.Height, in.Context.ChainID, c.Rotation)
 		if canceled := c.poll(); canceled != nil {
 			return canceled
@@ -638,7 +639,7 @@ func (c *imageChunkCall) membership() error {
 			return c.reject(kind.Diagnostic(), err)
 		}
 	}
-	return nil
+	return c.advance(size)
 }
 
 // validationGrant prepays I/O, anchors, copying, sorting, hashing, filtering and activation tie counts.
@@ -657,9 +658,8 @@ func (c *imageChunkCall) validationGrant(e UtxoEntry) error {
 }
 
 // advance funds the frontier, bounded deltas and stable pairs. Each leaf can close unfinished levels.
-func (c *imageChunkCall) advance() error {
+func (c *imageChunkCall) advance(size uint64) error {
 	v, cp, n := c.interval, c.prev, uint64(len(c.interval.Entries))
-	size, _ := utxoImageEntriesSize(v.Entries, nil)
 	if !c.fits(n, size) {
 		return c.stop(selectedSideCapacity, errImageChunkCapacity)
 	}

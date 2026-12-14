@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -19,8 +20,7 @@ import (
 )
 
 func TestImageChunkFixtureRetainedIdentity(t *testing.T) {
-	w := newImageEntryWorld(t, 0x71)
-	intent := imageEntryIntentFor(testHashByte(0x99), mdbx.StorageProfilePrunedV1, false, 0)
+	w, intent := newImageEntryWorld(t, 0x71), imageEntryIntentFor(testHashByte(0x99), mdbx.StorageProfilePrunedV1, false, 0)
 	imageEntrySeedPending(t, w, intent.Profile, intent.Profile, 5, logicalMDBXMust(intent.Encode()), nil)
 	logicalMDBXAssert(t, mdbx.FixtureSeedRawRow(w.store, 0, []byte{3}, intent.DatabaseID[:]) == nil, "foreign identity")
 	checkImageEntryRead(t, w, t.Context(), imageEntryConfigFor(nil, 1), 1, btMeta(0x10, 1), nil, selectedSideIntegrity, errImageEntryDatabaseMismatch, 0)
@@ -34,8 +34,7 @@ type chunkSite struct {
 }
 
 func chunkSites(e UTXOImageEntry) []chunkSite {
-	sites := make([]chunkSite, 10)
-	sites[0].key, sites[1].key = []byte{2}, []byte{3}
+	sites := [10]chunkSite{{key: []byte{2}}, {key: []byte{3}}}
 	for i, g := range []uint64{3, 4} {
 		role, key := mdbx.TreeRoleSelectorV1(g), btUTXOKey(g, e.Outpoint)
 		sites[2+i] = chunkSite{"binding", role, 0, btMeta(0x11, g)}
@@ -43,7 +42,7 @@ func chunkSites(e UTXOImageEntry) []chunkSite {
 		sites[6+i] = chunkSite{"entry", role, 1, key}
 		sites[8+i] = chunkSite{"leaf", role, 8, binary.BigEndian.AppendUint16(bytes.Clone(key), 0)}
 	}
-	return sites
+	return sites[:]
 }
 
 func (w *chunkWorld) raw(t *testing.T, s chunkSite, value []byte) {
@@ -101,9 +100,8 @@ func (w *chunkWorld) damagedImage(t *testing.T, tc chunkRead, original chunkSnap
 
 func (w *chunkWorld) readFailure(t *testing.T, lo int, tc chunkRead) {
 	t.Helper()
-	in, alias := w.input(t, lo, lo+1, true), *w.cfg.Session
+	in, alias, pre, out := w.input(t, lo, lo+1, true), *w.cfg.Session, w.image(t), ImageChunkOutcomeV1{}
 	cp, _, _ := w.expected(lo)
-	pre, out := w.image(t), ImageChunkOutcomeV1{}
 	if tc.width != nil {
 		w.raw(t, tc.site, tc.width)
 		if tc.site.rank == 0 {
@@ -220,9 +218,8 @@ func TestImageChunkFixtureControl(t *testing.T) {
 					q := map[string]uint64{"history": 1, "complete route": 721}[name]
 					cp.ArchiveBodyCount, tc.result, tc.cause = &q, chunkStale, errImageChunkComplete
 					if name == "complete route" {
-						cp.Status = mdbx.TreeProgressCompleteV1
+						cp.Status, tc.cause = mdbx.TreeProgressCompleteV1, errImageChunkPhase
 						cp.TailCursor = &ImageTailCursorV1{Height: 720, BlockHash: cp.OriginalSourceIntent.Base.BlockHash}
-						tc.cause = errImageChunkPhase
 					}
 					seed()
 				case "empty":
@@ -384,8 +381,7 @@ func TestImageChunkFixtureCrossing(t *testing.T) {
 				cp := *w.commit(t, w.input(t, 0, 1, false)).Checkpoint
 				pre, alias, choice, in := w.image(t), *w.cfg.Session, w.cfg.Choice, w.input(t, 1, hi, true)
 				var out, outer ImageChunkOutcomeV1
-				var err, armErr error
-				ev, obs := mdbx.SelectedDamageEvidence{}, mdbx.PairReadObservation{}
+				err, armErr, ev, obs := error(nil), error(nil), mdbx.SelectedDamageEvidence{}, mdbx.PairReadObservation{}
 				protected, written, calls, cached := true, false, 0, name == "new" || name == "unreadable"
 				var gets, atWrite uint64
 				run := func() {
@@ -531,9 +527,7 @@ func TestImageChunkFixtureLifetime(t *testing.T) {
 				in.interval = nil
 			}
 			pre, alias, choice := w.image(t), *w.cfg.Session, w.cfg.Choice
-			out, observed := ImageChunkOutcomeV1{}, false
-			var arm error
-			var check func()
+			out, observed, arm, check := ImageChunkOutcomeV1{}, false, error(nil), (func())(nil)
 			probe := func(site uint32) {
 				if site == 4 {
 					observed = w.store.IsOpenV1() && w.view.held.Load() && !alias.IsValid() && !w.cfg.Session.IsValid() && choice.Excluded() == (reason == "image_semantics")
@@ -595,17 +589,17 @@ func TestImageChunkFixtureLifetime(t *testing.T) {
 
 func TestImageChunkFixtureClaim(t *testing.T) {
 	holds := map[string]uint64{"funding": 154611183 - chunkOneBytes}
-	for _, name := range []string{"commit", "read", "funding", "panic", "cancel", "stale"} {
+	for _, name := range []string{"commit", "read", "funding", "panic", "cancel", "stale", "commit prefix", "read prefix"} {
 		t.Run(name, func(t *testing.T) {
-			w, in := newChunkInput(t, chunkSeed()[:1], "pruned", 1, true)
-			pre, alias, choice := w.image(t), *w.cfg.Session, w.cfg.Choice
+			name, _, prefix := strings.Cut(name, " ")
+			w, in := newChunkInput(t, chunkSeed()[:map[bool]int{true: 3, false: 1}[prefix]], "pruned", 1, true)
+			pre, alias, choice, window := w.image(t), *w.cfg.Session, w.cfg.Choice, w.cfg.Window
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			gctx := &imageEntryGuardCtx{Context: ctx, held: &w.view.held}
 			reads, protected, writes, aborts, polls, projected := 0, 0, 0, 0, 0, uint64(0)
 			if name == "cancel" {
-				w.view.onProt = cancel
-				gctx.onErr = func() {
+				w.view.onProt, gctx.onErr = cancel, func() {
 					polls++
 					if aborts == 2 && !w.view.held.Load() {
 						projected = mdbx.FixtureReservationLive(w.owner)
@@ -613,20 +607,17 @@ func TestImageChunkFixtureClaim(t *testing.T) {
 				}
 			}
 			w.view.refuse = name == "stale"
-			raised, arm := any(nil), error(nil)
-			out, ok, claim := ImageChunkOutcomeV1{}, true, name != "cancel" && name != "stale"
+			raised, arm, out, ok, claim := any(nil), error(nil), ImageChunkOutcomeV1{}, true, name != "cancel" && name != "stale"
 			probe := func(site uint32) {
 				h := w.view.held.Load()
 				if site == 1 && !h {
-					reads++
-					ok = ok && alias.IsValid() && w.cfg.Session.IsValid()
+					reads, ok = reads+1, ok && alias.IsValid() && w.cfg.Session.IsValid()
 					return
 				}
-				protected += int(boolByte(site == 1))
-				aborts += int(boolByte(site == 4 || site == 5))
+				protected, aborts = protected+int(boolByte(site == 1)), aborts+int(boolByte(site == 4 || site == 5))
 				ok = ok && h && alias.IsValid() != claim && w.cfg.Session.IsValid() != claim && w.store.IsOpenV1() && mdbx.FixtureReservationLive(w.owner) >= chunkOneBytes
-				if name == "read" && site == 1 && protected == 1 || name == "commit" && site == 3 {
-					ok = ok && (name == "commit" || writes == 0)
+				if name == "read" && site == 1 && protected == 1 || name == "commit" && site == 3 && writes == 0 {
+					ok = ok && writes == 0
 					cancel()
 				}
 				if site == 3 {
@@ -661,6 +652,12 @@ func TestImageChunkFixtureClaim(t *testing.T) {
 			logicalMDBXAssert(t, name == "commit" || name == "read" || reflect.DeepEqual(pre, w.image(t)) && (name == "panic" || writes == 0), "unexpected write")
 			if claim {
 				checkChunkOld(t, w.attempt(t.Context(), in), chunkStale, "")
+				if prefix {
+					logicalMDBXAssert(t, w.cfg.Window == window && out.Session.MatchesLineage(w.store, *out.Checkpoint) == nil, "successor after cancellation")
+					w.cfg.Session = out.Session
+					w.commit(t, w.input(t, 1, 3, true))
+					logicalMDBXAssert(t, w.cfg.Window == window && window.state.left.Attempts == 126, "adjacent attempt window")
+				}
 			} else {
 				w.view = chunkVersionView{imageReleaseView: imageReleaseView{imageEntryView: &imageEntryView{version: 7}}}
 				w.commit(t, in)
@@ -685,14 +682,14 @@ func TestImageChunkFixtureNativeGrant(t *testing.T) {
 		const full = math.MaxUint64
 		grant := func(name string, oldBound, nextBound, passes, work, nativeBytes uint64) {
 			t.Run(fmt.Sprint(n, name), func(t *testing.T) {
-				w := newChunk(t, []UTXOImageEntry{chunkEntry(0), chunkEntry(4), chunkEntry(6), chunkEntry(7)}, "pruned")
+				w := newChunk(t, []UTXOImageEntry{chunkEntry(0), chunkEntry(4), chunkEntry(6), chunkEntry(7)}, map[bool]string{true: "archive", false: "pruned"}[name == "retry"])
 				cp := *w.commit(t, w.input(t, 0, n, true)).Checkpoint
-				in, b := w.input(t, n, n+1, false), normal
+				in, b, deadline, choice := w.input(t, n, n+1, false), normal, time.Now().Add(time.Hour), w.cfg.Choice
 				after, rows, nodes := w.expected(n + 1)
 				logicalMDBXAssert(t, len(rows) == n+1 && len(nodes) == n+1, "single leaf expected")
 				b.Passes, b.NativeWork, b.NativeBytes = passes, work, nativeBytes
-				w.cfg.Limits.OldRows, w.cfg.Limits.CandidateRows = oldBound, nextBound
-				w.cfg.Window = NewImageChunkWindowV1(time.Now().Add(time.Hour), b)
+				window := NewImageChunkWindowV1(deadline, b)
+				w.cfg.Window, w.cfg.Limits.OldRows, w.cfg.Limits.CandidateRows = window, oldBound, nextBound
 				if nextBound > 23431220815239 {
 					w.invalidLimits(t, in)
 					logicalMDBXAssert(t, mdbx.FixtureReservationLive(w.owner) == 0, "preflight reservation")
@@ -700,7 +697,7 @@ func TestImageChunkFixtureNativeGrant(t *testing.T) {
 					w.commit(t, in)
 					return
 				}
-				if name == "refusal" {
+				if name == "refusal" || name == "retry" {
 					var held ImageChunkCreditV1
 					w.view.refuse, w.view.onProt = true, func() { held = w.cfg.Window.state.left }
 					w.reject(t, t.Context(), in, chunkStale, "", 1)
@@ -714,6 +711,15 @@ func TestImageChunkFixtureNativeGrant(t *testing.T) {
 					left := w.cfg.Window.state.left
 					logicalMDBXAssert(t, errors.Is(out.Cause, errImageChunkCapacity) && w.view.viewReadCalls.Load() == reads+1 && mdbx.FixtureReservationLive(w.owner) == 0, "native refusal %v", out.Cause)
 					logicalMDBXAssert(t, left.NativeWork == before.NativeWork && left.NativeBytes == before.NativeBytes && left.Passes == before.Passes && left.Retention == before.Retention, "partial grant %+v", left)
+					if name == "retry" {
+						fresh, first := newChunkInput(t, w.entries, "retry", 1, true)
+						fresh.cfg.Choice, fresh.cfg.Window, fresh.cfg.Limits = choice, window, w.cfg.Limits
+						logicalMDBXAssert(t, fresh.initial.OriginalSourceIntent == w.initial.OriginalSourceIntent && fresh.initial.EntryCount == 0 && w.cfg.Choice == choice && w.cfg.Window == window && left.NativeWork == 0, "retry generation")
+						refused := fresh.reject(t, t.Context(), first, chunkCap, "", 0)
+						left.Attempts, left.Bytes, left.Work = left.Attempts-1, left.Bytes-chunkOneBytes-40, left.Work-chunkOneWork
+						logicalMDBXAssert(t, any(refused.Cause) == any(errImageChunkCapacity) && fresh.view.viewReadCalls.Load() == 1 && mdbx.FixtureReservationLive(fresh.owner) == 0, "retry refusal %+v", refused)
+						logicalMDBXAssert(t, fresh.cfg.Choice == choice && !choice.Excluded() && fresh.cfg.Window == window && window.state.deadline == deadline && window.state.left == left, "retry window %+v want %+v", window.state.left, left)
+					}
 					return
 				}
 				alias, out := *w.cfg.Session, ImageChunkOutcomeV1{}
@@ -729,6 +735,7 @@ func TestImageChunkFixtureNativeGrant(t *testing.T) {
 		grant("passes", old, next, 4, g, normal.NativeBytes)
 		grant("work", old, next, normal.Passes, g-1, normal.NativeBytes)
 		grant("refusal", old, next, normal.Passes, g, normal.NativeBytes)
+		grant("retry", old, next, normal.Passes, g, normal.NativeBytes)
 		grant("old", old-1, next, normal.Passes, g, normal.NativeBytes)
 		grant("candidate", old, next-1, normal.Passes, g, normal.NativeBytes)
 		grant("large old", full-10, full, normal.Passes, full, normal.NativeBytes)
