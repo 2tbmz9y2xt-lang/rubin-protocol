@@ -1,0 +1,1402 @@
+//go:build cgo && (darwin || linux) && (amd64 || arm64)
+
+package consensus
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha3"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math"
+	"math/big"
+	"reflect"
+	"runtime"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx"
+)
+
+const (
+	chunkOld     = "LOCAL_RESOURCE_UNAVAILABLE(recovery_artifact)"
+	chunkCap     = "LOCAL_RESOURCE_UNAVAILABLE(storage_capacity)"
+	chunkBad     = "TERMINAL_LOCAL_INVARIANT(evidence)"
+	chunkCorrupt = "TERMINAL_STORE_INTEGRITY(canonical)"
+	chunkStale   = "STALE_LOCAL_PLAN"
+	chunkBusy    = "LOCAL_RESOURCE_UNAVAILABLE(storage_concurrency)"
+)
+
+var chunkCommand = [12]byte{'u', 't', 'x', 'o', 'i', 'm', 'g'}
+
+func chunkKey(e UTXOImageEntry) [36]byte {
+	k := [36]byte{}
+	copy(k[:], e.Outpoint.Txid[:])
+	binary.BigEndian.PutUint32(k[32:], e.Outpoint.Vout)
+	return k
+}
+
+func chunkBytes(e UTXOImageEntry) []byte {
+	op, v := e.Outpoint, e.Entry
+	b := binary.LittleEndian.AppendUint32(op.Txid[:], op.Vout)
+	b = binary.LittleEndian.AppendUint64(b, v.Value)
+	b = binary.LittleEndian.AppendUint16(b, v.CovenantType)
+	n := len(v.CovenantData)
+	switch {
+	case n < 253:
+		b = append(b, byte(n))
+	case n < 65536:
+		b = binary.LittleEndian.AppendUint16(append(b, 253), uint16(n))
+	default:
+		b = binary.LittleEndian.AppendUint32(append(b, 254), uint32(n))
+	}
+	b = append(b, v.CovenantData...)
+	return append(binary.LittleEndian.AppendUint64(b, v.CreationHeight), boolByte(v.CreatedByCoinbase))
+}
+
+// The expected tree splits full keys recursively, independently of streaming.
+type chunkTree struct {
+	child         mdbx.TreeChildV1
+	suffix, value []byte
+	left, right   *chunkTree
+	size          int
+}
+
+func chunkOracle(entries []UTXOImageEntry) *chunkTree {
+	node := &chunkTree{size: len(entries)}
+	domain := []byte("RUBIN_UTXO_TREE_V1")
+	if len(entries) == 0 {
+		node.child.Digest = sha3.Sum256(append(domain, 0))
+		return node
+	}
+	key := chunkKey(entries[0])
+	if len(entries) == 1 {
+		node.child.ID = mdbx.TreeNodeIDV1{Kind: 1, Depth: 288, RoutingKey: key}
+		node.child.Digest = sha3.Sum256(append(append(domain, 1), chunkBytes(entries[0])...))
+		node.suffix = binary.BigEndian.AppendUint16(key[:], 0)
+		node.value = node.child.Digest[:]
+		return node
+	}
+	last := chunkKey(entries[len(entries)-1])
+	d := uint16(0)
+	for (key[d/8]^last[d/8])&(128>>(d%8)) == 0 {
+		d++
+	}
+	split := slices.IndexFunc(entries, func(e UTXOImageEntry) bool { return chunkKey(e)[d/8]&(128>>(d%8)) != 0 })
+	l, r := chunkOracle(entries[:split]), chunkOracle(entries[split:])
+	node.left, node.right = l, r
+	prefix, upper := key, key
+	for i := d; i < 288; i++ {
+		prefix[i/8] &^= 128 >> (i % 8)
+		upper[i/8] |= 128 >> (i % 8)
+	}
+	node.child.ID = mdbx.TreeNodeIDV1{Kind: 2, Depth: d, Prefix: prefix}
+	pre := append(binary.BigEndian.AppendUint16(append(domain, 2), d), prefix[:]...)
+	node.child.Digest = sha3.Sum256(append(append(pre, l.child.Digest[:]...), r.child.Digest[:]...))
+	node.suffix = binary.BigEndian.AppendUint16(upper[:], 288-d)
+	for _, ch := range []*chunkTree{l, r} {
+		node.value = append(append(node.value, ch.suffix...), ch.child.Digest[:]...)
+	}
+	return node
+}
+
+func (n *chunkTree) proof(lo, hi int, left, right *[]UTXOImageEdge) {
+	if n.size < 2 {
+		return
+	}
+	split := n.left.size
+	switch {
+	case hi <= split:
+		*right = append(*right, UTXOImageEdge{Depth: n.child.ID.Depth, Hash: n.right.child.Digest})
+		n.left.proof(lo, hi, left, right)
+	case lo >= split:
+		*left = append(*left, UTXOImageEdge{Depth: n.child.ID.Depth, Hash: n.left.child.Digest})
+		n.right.proof(lo-split, hi-split, left, right)
+	default:
+		n.left.proof(lo, split, left, right)
+		n.right.proof(0, hi-split, left, right)
+	}
+}
+
+func (n *chunkTree) rows(open bool, rows *[]mdbx.PrefixRow) {
+	if n.size == 0 {
+		return
+	}
+	if n.size > 1 {
+		n.left.rows(false, rows)
+		n.right.rows(open, rows)
+		if open {
+			return
+		}
+	}
+	*rows = append(*rows, mdbx.PrefixRow{Key: n.suffix, Value: n.value})
+}
+
+type chunkInput struct {
+	q        UTXOImageQuery
+	interval *UTXOImageRange
+	command  [12]byte
+	payload  []byte
+	typed    bool
+}
+
+type chunkWorld struct {
+	*imageEntryWorld
+	entries []UTXOImageEntry
+	base    mdbx.TreeAuthorityV1
+	initial ImageCheckpointV1
+	cfg     ImageChunkConfigV1
+	view    imageReleaseView
+}
+
+func chunkEntry(v uint32) UTXOImageEntry { return testP2PKEntry(Outpoint{Vout: v}, 1, 11, 100, false) }
+
+func chunkSeed() []UTXOImageEntry {
+	return []UTXOImageEntry{chunkEntry(5), chunkEntry(6), chunkEntry(19)}
+}
+
+func chunkSimp(v uint32) UTXOImageEntry {
+	e := chunkEntry(v)
+	e.Entry.CovenantType, e.Entry.CovenantData = 0x106, make([]byte, 33)
+	return e
+}
+
+func chunkCredit() ImageChunkCreditV1 {
+	return ImageChunkCreditV1{Attempts: 128, Bytes: 1 << 40, Work: 1 << 40, Retention: 1 << 40, Passes: 640, NativeWork: 1 << 40, NativeBytes: 1 << 55}
+}
+
+func newChunk(t *testing.T, entries []UTXOImageEntry, mode string) *chunkWorld {
+	t.Helper()
+	w := &chunkWorld{imageEntryWorld: newImageEntryWorld(t, 0x71), entries: entries, view: imageReleaseView{imageEntryView: &imageEntryView{version: 7}}}
+	profile, rep := mdbx.StorageProfilePrunedV1, mode == "replacement"
+	if mode == "archive" || mode == "retry" {
+		profile = mdbx.StorageProfileArchiveV1
+	}
+	in := imageEntryIntentFor(w.dbID, profile, rep, imageEntryMode(rep))
+	in.Target.TipHeight, in.Base.Height, in.Base.UTXORoot = 15840, 720, chunkOracle(entries).child.Digest
+	if mode == "genesis" {
+		in.Target.TipHeight, in.Base.Height, in.Base.BlockHash = 15120, 0, in.Context.GenesisHash
+	}
+	cfg, g := imageEntryOwnerConfig(&in, 7, rep), uint64(3)
+	if mode == "retry" {
+		imageEntrySeedPending(t, w.imageEntryWorld, mdbx.StorageProfilePrunedV1, profile, 7, logicalMDBXMust(in.Encode()), nil)
+		cfg.OuterIntent, g = nil, 7
+	}
+	out := w.run(t, t.Context(), &imageEntryView{version: 7}, cfg, 0)
+	logicalMDBXAssert(t, out.Err == nil && out.Truth == mdbx.CommitTruthNew && out.Session.IsValid() && out.Checkpoint != nil, "entry setup %+v", out)
+	w.initial = *out.Checkpoint
+	w.base, _ = w.readAuthority(t)
+	logicalMDBXAssert(t, w.initial.Destination.TargetCurrentID == g && w.initial.Destination.TargetLagID == g+1 && w.initial.OriginalSourceIntent == in, "wrong original destination")
+	w.cfg = ImageChunkConfigV1{Session: out.Session, Choice: NewImageChunkChoiceV1(in.Base, in.Context), Window: NewImageChunkWindowV1(time.Now().Add(time.Hour), chunkCredit()),
+		Limits:       ImageChunkLimitsV1{Scratch: 154611183, Payload: 2097152, Entries: 40000, LogicalBytes: 1 << 30, Nodes: 80000, OldRows: 1000, CandidateRows: 10000, Published: 4},
+		ReplyContext: in.Context, ExpectedViewVersion: 7, Rotation: DefaultRotationProvider{}}
+	return w
+}
+
+// input proves the entire requested interval, including an optional left boundary.
+func (w *chunkWorld) input(t *testing.T, lo, hi int, typed bool) chunkInput {
+	t.Helper()
+	base := w.initial.OriginalSourceIntent.Base
+	q := UTXOImageQuery{RequestID: 9, Height: base.Height, BlockHash: base.BlockHash, Root: base.UTXORoot, ByteLimit: 2097152}
+	v := &UTXOImageRange{Entries: slices.Clone(w.entries[lo:hi]), Terminal: hi == len(w.entries)}
+	if lo != 0 {
+		prior := w.entries[lo-1]
+		q.StartKey = chunkKey(prior)
+		for i := 35; i >= 0; i-- {
+			q.StartKey[i]++
+			if q.StartKey[i] != 0 {
+				break
+			}
+		}
+		if hi == lo || chunkKey(w.entries[lo]) != q.StartKey {
+			v.Predecessor = &prior
+			lo--
+		}
+	}
+	var left []UTXOImageEdge
+	chunkOracle(w.entries).proof(lo, hi, &left, &v.RightEdge)
+	raw, ok, reason := EncodeUTXOImageChunk(q, v.Entries, v.Predecessor, left, v.RightEdge)
+	logicalMDBXAssert(t, ok && reason == "", "input encoding %s", reason)
+	w.cfg.Expected = q
+	return chunkInput{q, v, chunkCommand, raw, typed}
+}
+
+func (w *chunkWorld) invoke(ctx context.Context, a *mdbx.OperationAccount, in chunkInput) ImageChunkOutcomeV1 {
+	if in.typed {
+		return AppendVerifiedImageChunkMDBX(ctx, w.store, a, w.view, &w.cfg, in.q, in.interval)
+	}
+	return AppendImageChunkMDBX(ctx, w.store, a, w.view, &w.cfg, in.command, in.payload)
+}
+
+func (w *chunkWorld) attempt(ctx context.Context, in chunkInput) ImageChunkOutcomeV1 {
+	var out ImageChunkOutcomeV1
+	err := w.owner.WithOperation(mdbx.LaneOperation, func(a *mdbx.OperationAccount) error { out = w.invoke(ctx, a, in); return nil })
+	if err != nil {
+		panic(err)
+	}
+	return out
+}
+
+type chunkSnapshot struct {
+	meta [][]byte
+	rows [4][]mdbx.PrefixRow
+}
+
+func (w *chunkWorld) image(t *testing.T) chunkSnapshot {
+	t.Helper()
+	s := chunkSnapshot{meta: w.snapshot(t)}
+	d := w.initial.Destination
+	err := w.store.View(func(r *mdbx.Reader) error {
+		for i, g := range []uint64{d.TargetCurrentID, d.TargetLagID} {
+			for j, rank := range []int{1, 8} {
+				var after []byte
+				for {
+					page, err := r.PrefixPage(mdbx.TreeSchemaV1DBIs()[rank], binary.BigEndian.AppendUint64(nil, g), after, 2, 1<<20)
+					if err != nil {
+						return err
+					}
+					s.rows[i*2+j] = append(s.rows[i*2+j], page.Rows...)
+					if page.Stop == mdbx.PrefixPageExhausted {
+						break
+					}
+					after = page.Rows[len(page.Rows)-1].Key
+				}
+			}
+		}
+		return nil
+	})
+	logicalMDBXAssert(t, err == nil, "private tuple %v", err)
+	return s
+}
+
+func (w *chunkWorld) expected(n int) (ImageCheckpointV1, []mdbx.PrefixRow, []mdbx.PrefixRow) {
+	cp := w.initial
+	var rows, nodes []mdbx.PrefixRow
+	for _, e := range w.entries[:n] {
+		raw, k := chunkBytes(e), chunkKey(e)
+		rows = append(rows, mdbx.PrefixRow{Key: k[:], Value: raw[36:]})
+		cp.EntryCount++
+		cp.LogicalBytes += uint64(len(raw))
+		cp.LastKey = &k
+	}
+	cp.Terminal = n == len(w.entries)
+	if n > 0 {
+		var left []UTXOImageEdge
+		chunkOracle(w.entries).proof(0, n, &left, &cp.RightEdge)
+		root := chunkOracle(w.entries[:n])
+		root.rows(!cp.Terminal, &nodes)
+		for root.size > 1 {
+			cp.Frontier.Levels = append(cp.Frontier.Levels, ImageFrontierLevelV1{Depth: root.child.ID.Depth, Zero: root.left.child})
+			root = root.right
+		}
+		cp.Frontier.LeafDigest = root.child.Digest
+	}
+	return cp, rows, nodes
+}
+
+func chunkSupply(b uint64) *big.Int {
+	sum := new(big.Int)
+	for range b {
+		reward := new(big.Int).Sub(big.NewInt(4900000000000000), sum)
+		reward.Rsh(reward, 20)
+		if reward.Cmp(big.NewInt(19025875)) < 0 {
+			reward.SetInt64(19025875)
+		}
+		sum.Add(sum, reward)
+	}
+	return sum
+}
+
+func (w *chunkWorld) checkNew(t *testing.T, out ImageChunkOutcomeV1, n int) {
+	t.Helper()
+	cp, rows, nodes := w.expected(n)
+	logicalMDBXAssert(t, out.Truth == mdbx.CommitTruthNew && out.Stage == mdbx.UpdateStageCommitMayHaveCrossed && out.Index == -1 && out.CanonicalTruth == "NEW" && out.Diagnostic == "" && out.Decision == "", "publication %+v", out)
+	logicalMDBXAssert(t, reflect.DeepEqual(&cp, out.Checkpoint) && cp.Terminal == out.Terminal, "checkpoint %+v want %+v", out.Checkpoint, cp)
+	logicalMDBXAssert(t, (out.Session != nil) == (!cp.Terminal && out.Err == nil && w.store.IsOpenV1()) && !w.cfg.Choice.Excluded(), "unexpected continuation %+v", out)
+	if cp.Terminal {
+		logicalMDBXAssert(t, reflect.DeepEqual(out.AfterBaseSupply, chunkSupply(cp.OriginalSourceIntent.Base.Height)) && len(nodes) == max(0, 2*n-1), "terminal supply and nodes %v %d", out.AfterBaseSupply, len(nodes))
+	} else {
+		logicalMDBXAssert(t, out.AfterBaseSupply == nil, "early supply")
+	}
+	s := w.image(t)
+	wantRaw := logicalMDBXMust(EncodeImageAuthorityEnvelopeV1(w.base, cp, !cp.OriginalSourceIntent.Replacement))
+	logicalMDBXAssert(t, bytes.Equal(s.meta[3], append([]byte{1}, wantRaw...)), "published authority or carrier mismatch")
+	counter := binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64([]byte{1}, cp.LogicalBytes), cp.EntryCount)
+	for i, g := range []uint64{cp.Destination.TargetCurrentID, cp.Destination.TargetLagID} {
+		logicalMDBXAssert(t, bytes.Equal(s.meta[3+2*g], counter) && bytes.Equal(s.meta[4+2*g], []byte{0}), "role %d counters or endpoint", g)
+		for j, want := range [][]mdbx.PrefixRow{rows, nodes} {
+			got := s.rows[i*2+j]
+			logicalMDBXAssert(t, len(got) == len(want), "role %d rank index %d rows %d want %d", g, j, len(got), len(want))
+			for k, r := range want {
+				key := append(binary.BigEndian.AppendUint64(nil, g), r.Key...)
+				logicalMDBXAssert(t, bytes.Equal(got[k].Key, key) && bytes.Equal(got[k].Value, r.Value), "role %d key %x mismatch", g, key)
+			}
+		}
+	}
+}
+
+func (w *chunkWorld) commit(t *testing.T, lo, hi int, typed bool) ImageChunkOutcomeV1 {
+	t.Helper()
+	in := w.input(t, lo, hi, typed)
+	old := *w.cfg.Session
+	p, r := w.view.counts()
+	before := w.image(t)
+	out := w.attempt(t.Context(), in)
+	valid := old.IsValid() || w.cfg.Session.IsValid()
+	again := w.attempt(t.Context(), in)
+	logicalMDBXAssert(t, out.Result == "" && out.Err == nil && out.Truth == mdbx.CommitTruthNew, "commit %+v", out)
+	logicalMDBXAssert(t, !valid && again.Result == chunkStale && errors.Is(again.Err, errImageSessionInvalid), "spent retry %+v", again)
+	p2, r2 := w.view.counts()
+	logicalMDBXAssert(t, p2 == p+1 && r2 == r+1 && !w.view.held.Load(), "publication guard %d %d", p2, r2)
+	w.checkNew(t, out, hi)
+	after := w.image(t)
+	logicalMDBXAssert(t, reflect.DeepEqual(before.meta[5:9], after.meta[5:9]), "active pair changed")
+	if !out.Terminal {
+		logicalMDBXAssert(t, out.Session.MatchesLineage(w.store, *out.Checkpoint) == nil, "successor lineage")
+		w.cfg.Session = out.Session
+	}
+	return out
+}
+
+type chunkDeployments struct {
+	stubDeploymentProvider
+	before func()
+}
+
+func (d chunkDeployments) PublishedSimplicityDeployments() ([]SimplicityDeploymentDescriptor, [32]byte, bool, error) {
+	if d.before != nil {
+		d.before()
+	}
+	return d.stubDeploymentProvider.PublishedSimplicityDeployments()
+}
+
+func chunkDeploymentSet(t *testing.T, before func()) chunkDeployments {
+	chain := testHashByte(0x11)
+	set := []SimplicityDeploymentDescriptor{liveValidDescriptor(chain, 100), liveValidDescriptor(chain, 1), liveValidDescriptor(chain, 2), liveValidDescriptor(chain, 3)}
+	set[1].WitnessABIVersion = 2
+	set[2].ChainID[0]++
+	set[3].DAReferenceSchemaHash[0]++
+	anchor, err := SimplicityDeploymentSetAnchor(chain, set)
+	logicalMDBXAssert(t, err == nil, "deployment anchor %v", err)
+	return chunkDeployments{stubDeploymentProvider{set: set, setAnchor: anchor, ok: true}, before}
+}
+
+func TestImageChunkPrefix(t *testing.T) {
+	for _, typed := range []bool{false, true} {
+		for _, mode := range []string{"pruned", "archive", "replacement", "retry"} {
+			t.Run(fmt.Sprint(mode, typed), func(t *testing.T) {
+				vault := chunkEntry(260)
+				vault.Entry.CovenantType, vault.Entry.CovenantData = 0x101, testMaxVaultCovData()
+				logicalMDBXAssert(t, len(vault.Entry.CovenantData) == 33188 && bytes.Equal(chunkBytes(vault)[46:49], []byte{253, 164, 129}), "vault width")
+				entries := []UTXOImageEntry{chunkEntry(0), chunkSimp(254), chunkSimp(255), chunkEntry(256), vault, chunkEntry(math.MaxUint32), chunkEntry(0), chunkEntry(math.MaxUint32)}
+				entries[0].Entry.CovenantData[0] = 2
+				entries[3].Entry.CreatedByCoinbase, entries[3].Entry.CreationHeight = true, 720
+				entries[6].Outpoint.Txid[31] = 1
+				entries[7].Outpoint.Txid = testHashByte(255)
+				w := newChunk(t, entries, mode)
+				seen, deploy := []uint64{}, 0
+				w.cfg.Rotation = testImageRotation{createFn: func(h uint64) *NativeSuiteSet {
+					seen = append(seen, h)
+					if h == 100 {
+						return NewNativeSuiteSet(1, 2)
+					}
+					return NewNativeSuiteSet(1)
+				}, dep: chunkDeploymentSet(t, func() { deploy++ })}
+				lo := 0
+				for _, hi := range []int{3, 4, 5, 6, 7, 8} {
+					w.commit(t, lo, hi, typed)
+					lo = hi
+				}
+				logicalMDBXAssert(t, deploy == 2 && slices.Equal(seen, []uint64{100, 720, 100, 100, 100}), "historical lookups %v %d", seen, deploy)
+			})
+		}
+		for _, mode := range []string{"empty", "singleton", "genesis", "many"} {
+			t.Run(fmt.Sprint(mode, typed), func(t *testing.T) {
+				e := chunkEntry(0)
+				e.Entry.CreationHeight = 0
+				entries := map[string][]UTXOImageEntry{"singleton": {e}, "genesis": {e}, "many": chunkSeed()}[mode]
+				w := newChunk(t, entries, mode)
+				w.commit(t, 0, len(entries), typed)
+			})
+		}
+	}
+}
+
+func checkChunkOld(t *testing.T, o ImageChunkOutcomeV1, res, reason string) {
+	t.Helper()
+	logicalMDBXAssert(t, o.Truth == mdbx.CommitTruthOld && o.Stage == mdbx.UpdateStagePrewrite && o.Index == -1 && o.Err != nil && o.Result == res && o.Diagnostic == reason && o.CanonicalTruth == "OLD" && o.Checkpoint == nil && o.Session == nil && !o.Terminal && o.AfterBaseSupply == nil, "refusal %+v want %s %s", o, res, reason)
+}
+
+func (w *chunkWorld) reject(t *testing.T, ctx context.Context, in chunkInput, res, reason string, guards int) ImageChunkOutcomeV1 {
+	t.Helper()
+	pre := w.image(t)
+	alias := *w.cfg.Session
+	p, r := w.view.counts()
+	o := w.attempt(ctx, in)
+	a, b := w.cfg.Session.IsValid(), alias.IsValid()
+	calls := 0
+	err := w.store.View(func(*mdbx.Reader) error { calls++; return nil })
+	checkChunkOld(t, o, res, reason)
+	exclude := reason == "image_semantics"
+	live := !(exclude || reason == "image_root")
+	logicalMDBXAssert(t, a == live && b == live && w.cfg.Choice.Excluded() == exclude && err == nil && calls == 1, "alias eligibility %t %t choice %t next view %v", a, b, w.cfg.Choice.Excluded(), err)
+	p2, r2 := w.view.counts()
+	logicalMDBXAssert(t, p2-p == guards && r2-r == guards*int(boolByte(!w.view.nilRel)) && !w.view.held.Load(), "guard count %d/%d", p2-p, r2-r)
+	logicalMDBXAssert(t, o.Decision == "" && reflect.DeepEqual(pre, w.image(t)), "refusal changed prefix")
+	if !live {
+		again := w.attempt(t.Context(), in)
+		checkChunkOld(t, again, chunkStale, "")
+		logicalMDBXAssert(t, errors.Is(again.Err, errImageSessionInvalid), "rejected handle reopened")
+	}
+	return o
+}
+
+func TestImageChunkMembership(t *testing.T) {
+	p, s := chunkEntry(4), chunkSimp(4)
+	change := func(e UTXOImageEntry, v uint64, k uint16, data []byte, cb bool) UTXOImageEntry {
+		e.Entry.Value, e.Entry.CovenantType, e.Entry.CovenantData, e.Entry.CreatedByCoinbase = v, k, data, cb
+		return e
+	}
+	future, prior := p, s
+	future.Entry.CreationHeight, prior.Entry.CreationHeight = 721, 99
+	bad := chunkDeploymentSet(t, nil)
+	bad.setAnchor[0]++
+	def := DefaultRotationProvider{}
+	for _, tc := range []struct {
+		name        string
+		e           UTXOImageEntry
+		r           RotationProvider
+		unavailable bool
+		cause       TxErrorCause
+		direct      error
+	}{
+		{"future", future, def, false, 0, errImageEntrySemantics},
+		{"anchor", change(p, 0, 2, []byte{1}, false), def, false, 0, errImageEntrySemantics},
+		{"DA", change(p, 0, 0x103, make([]byte, 32), false), def, false, 0, errImageEntrySemantics},
+		{"unknown", change(p, 1, 77, nil, false), def, false, 0, errImageEntrySemantics},
+		{"zero", change(p, 0, 0, p.Entry.CovenantData, false), nil, false, 0, errImageEntrySemantics},
+		{"form", change(p, 1, 0, nil, false), nil, false, 0, errImageEntrySemantics},
+		{"simplicity form", change(s, 1, 0x106, nil, false), nil, false, 0, nil},
+		{"bad suite", testP2PKEntry(p.Outpoint, 9, 10, 1, false), def, false, 0, nil},
+		{"coinbase vault", change(p, 5, 0x101, testMaxVaultCovData(), true), def, false, 0, errImageEntrySemantics},
+		{"full width", change(p, 5, 0, make([]byte, 65536), false), nil, false, 0, errImageEntrySemantics},
+		{"inactive frozen", s, def, false, TxErrorCauseSimplicityDeploymentInactiveFrozen, nil},
+		{"preactivation", prior, testImageRotation{dep: chunkDeploymentSet(t, nil)}, false, TxErrorCauseSimplicityDeploymentInactiveProvider, nil},
+		{"suite unavailable", p, testImageRotation{createFn: func(uint64) *NativeSuiteSet { return nil }}, true, TxErrorCauseNativeSuiteSetUnavailable, nil},
+		{"set unavailable", s, testImageRotation{dep: stubDeploymentProvider{}}, true, TxErrorCauseSimplicityDeploymentUnavailable, nil},
+		{"set invalid", s, testImageRotation{dep: bad}, true, TxErrorCauseSimplicityDeploymentEvidenceInvalid, nil},
+		{"nil rotation", p, nil, true, 0, errImageEntryUnavailableContext},
+		{"typed nil rotation", s, (*DefaultRotationProvider)(nil), true, 0, errImageEntryUnavailableContext},
+	} {
+		for _, typed := range []bool{false, true} {
+			t.Run(fmt.Sprint(tc.name, typed), func(t *testing.T) {
+				entries := []UTXOImageEntry{tc.e, chunkSimp(7)}
+				w := newChunk(t, entries, "archive")
+				w.cfg.Rotation = tc.r
+				in := w.input(t, 0, 2, typed)
+				if tc.name == "full width" {
+					logicalMDBXAssert(t, bytes.Equal(in.payload[170:175], []byte{254, 0, 0, 1, 0}), "scalar width")
+				}
+				reason, guards := "image_semantics", 1
+				if tc.unavailable {
+					reason, guards = "", 0
+				}
+				o := w.reject(t, t.Context(), in, chunkOld, reason, guards)
+				var tx *TxError
+				if tc.direct != nil {
+					logicalMDBXAssert(t, errors.Is(o.Cause, tc.direct), "entry cause %v", o.Cause)
+				} else {
+					logicalMDBXAssert(t, errors.As(o.Cause, &tx) && tx.Cause() == tc.cause, "typed cause %v want %v", o.Cause, tc.cause)
+				}
+				if tc.unavailable {
+					w.cfg.Rotation = testImageRotation{dep: chunkDeploymentSet(t, nil)}
+					w.commit(t, 0, 2, typed)
+				}
+			})
+		}
+	}
+}
+
+func TestImageChunkChoice(t *testing.T) {
+	entries := chunkSeed()
+	entries[0].Entry.CreationHeight = 721
+	w := newChunk(t, entries, "archive")
+	in := w.input(t, 0, 1, false)
+	w.reject(t, t.Context(), in, chunkOld, "image_semantics", 1)
+	fresh := newChunk(t, entries, "retry")
+	explicit := fresh.cfg.Choice
+	fresh.cfg.Choice = w.cfg.Choice
+	fresh.view.version++
+	bad := fresh.input(t, 0, 1, false)
+	bad.payload = nil
+	pre := fresh.image(t)
+	out := fresh.attempt(t.Context(), bad)
+	err := fresh.store.View(func(*mdbx.Reader) error { return nil })
+	checkChunkOld(t, out, chunkOld, "")
+	logicalMDBXAssert(t, errors.Is(out.Cause, errImageChunkExcluded) && fresh.cfg.Session.IsValid() && fresh.view.viewReadCalls.Load() == 0 && err == nil && reflect.DeepEqual(pre, fresh.image(t)), "excluded retry %+v", out)
+	fresh.cfg.Choice = explicit
+	fresh.view.version--
+	fresh.reject(t, t.Context(), fresh.input(t, 0, 1, true), chunkOld, "image_semantics", 1)
+}
+
+func TestImageChunkRoot(t *testing.T) {
+	for _, terminal := range []bool{false, true} {
+		for _, typed := range []bool{false, true} {
+			w := newChunk(t, chunkSeed(), "pruned")
+			if !typed && !terminal {
+				empty := w.input(t, 0, 1, false)
+				empty.payload = append(empty.payload[:120:120], make([]byte, 9)...)
+				w.reject(t, t.Context(), empty, chunkOld, "image_range", 0)
+			}
+			w.commit(t, 0, 1, typed)
+			hi := 2 + int(boolByte(terminal))
+			in := w.input(t, 1, hi, typed)
+			in.interval.Entries[0].Entry.Value++
+			in.payload[160]++
+			if typed && terminal {
+				w.reject(t, t.Context(), in, chunkOld, "image_root", 1)
+			} else {
+				w.reject(t, t.Context(), in, chunkOld, "image_range", 0)
+				w.commit(t, 1, 3, typed)
+			}
+		}
+	}
+}
+
+func TestImageChunkRange(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		lo, hi int
+		change func(*chunkInput)
+	}{
+		{"first start", 0, 1, func(i *chunkInput) { i.q.StartKey[35] = 1 }},
+		{"first predecessor", 0, 1, func(i *chunkInput) { p := chunkEntry(0); i.interval.Predecessor = &p }},
+		{"off successor", 1, 2, func(i *chunkInput) { i.q.StartKey[35]-- }},
+		{"overlap", 1, 2, func(i *chunkInput) { i.interval.Entries[0] = chunkEntry(5) }},
+		{"overlap with predecessor", 1, 2, func(i *chunkInput) { p := chunkEntry(5); i.interval.Entries[0], i.interval.Predecessor = p, &p }},
+		{"identical", 0, 2, func(i *chunkInput) { i.interval.Entries[1] = i.interval.Entries[0] }},
+		{"conflict", 0, 2, func(i *chunkInput) { i.interval.Entries[1].Outpoint = i.interval.Entries[0].Outpoint }},
+		{"reverse", 0, 2, func(i *chunkInput) { slices.Reverse(i.interval.Entries) }},
+		{"extra predecessor", 1, 2, func(i *chunkInput) { p := chunkEntry(5); i.interval.Predecessor = &p }},
+		{"missing predecessor", 2, 3, func(i *chunkInput) { i.interval.Predecessor = nil }},
+		{"wrong predecessor", 2, 3, func(i *chunkInput) { i.interval.Predecessor.Outpoint.Vout-- }},
+		{"changed predecessor", 2, 3, func(i *chunkInput) { i.interval.Predecessor.Entry.Value++ }},
+		{"after last", 2, 3, func(i *chunkInput) { i.interval.Entries = nil }},
+		{"empty suffix", 2, 3, func(i *chunkInput) { i.interval.Entries, i.interval.Predecessor = nil, nil }},
+		{"empty with predecessor", 0, 3, func(i *chunkInput) { p := chunkEntry(5); i.interval.Entries, i.interval.Predecessor = nil, &p }},
+		{"empty nonterminal", 0, 1, func(i *chunkInput) { i.interval.Entries = nil }},
+		{"missing terminal", 0, 3, func(i *chunkInput) { i.interval.Terminal = false }},
+		{"contradictory terminal", 0, 1, func(i *chunkInput) { i.interval.Terminal = true }},
+		{"repeated edge", 0, 1, func(i *chunkInput) { i.interval.RightEdge[1].Depth = i.interval.RightEdge[0].Depth }},
+		{"wrong side", 0, 1, func(i *chunkInput) { i.interval.RightEdge[1].Depth = 287 }},
+		{"reverse edge", 0, 1, func(i *chunkInput) { slices.Reverse(i.interval.RightEdge) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newChunk(t, chunkSeed(), "pruned")
+			if tc.lo > 0 {
+				w.commit(t, 0, tc.lo, true)
+			}
+			in := w.input(t, tc.lo, tc.hi, true)
+			tc.change(&in)
+			w.cfg.Expected = in.q
+			calls := 0
+			w.cfg.Rotation = testImageRotation{createFn: func(uint64) *NativeSuiteSet { calls++; return NewNativeSuiteSet(1) }}
+			if tc.name == "wrong side" || tc.name == "reverse edge" {
+				pre := w.image(t)
+				out := w.attempt(t.Context(), in)
+				err := w.store.View(func(*mdbx.Reader) error { return nil })
+				logicalMDBXAssert(t, calls == 0, "provider observed invalid right edge %d", calls)
+				checkChunkOld(t, out, chunkOld, "image_range")
+				p, _ := w.view.counts()
+				logicalMDBXAssert(t, p == 0 && err == nil && w.cfg.Session.IsValid() && !w.cfg.Choice.Excluded() && reflect.DeepEqual(pre, w.image(t)), "edge refusal effects")
+			} else {
+				w.reject(t, t.Context(), in, chunkOld, "image_range", 0)
+			}
+			logicalMDBXAssert(t, calls == 0, "lookup before cover")
+			w.commit(t, tc.lo, tc.hi, true)
+			logicalMDBXAssert(t, calls == tc.hi-tc.lo, "valid counterpart calls %d", calls)
+		})
+	}
+	for _, flag := range []bool{false, true} {
+		e := chunkEntry(math.MaxUint32)
+		e.Outpoint.Txid = testHashByte(255)
+		w := newChunk(t, []UTXOImageEntry{e}, "pruned")
+		in := w.input(t, 0, 1, true)
+		in.interval.Terminal = false
+		if flag {
+			in.interval.RightEdge = []UTXOImageEdge{{Depth: 287}}
+		}
+		w.reject(t, t.Context(), in, chunkOld, "image_range", 0)
+		w.commit(t, 0, 1, true)
+	}
+}
+
+func TestImageChunkScalars(t *testing.T) {
+	w := newChunk(t, chunkSeed(), "pruned")
+	calls := 0
+	w.cfg.Rotation = testImageRotation{createFn: func(uint64) *NativeSuiteSet { calls++; return NewNativeSuiteSet(1) }}
+	in := w.input(t, 0, 1, false)
+	in.payload = append(in.payload, make([]byte, 34)...)
+	binary.LittleEndian.PutUint16(in.payload[216:218], 3)
+	binary.BigEndian.PutUint16(in.payload[len(in.payload)-34:], 287)
+	w.reject(t, t.Context(), in, chunkOld, "image_range", 0)
+	base := make([]byte, 185)
+	copy(base, in.payload[:120])
+	base[8]++
+	base[120] = 1
+	for _, tc := range []struct {
+		name         string
+		size, offset int
+		patch        []byte
+		want         string
+	}{
+		{"short query", 119, 0, nil, "image_encoding"}, {"missing count", 123, 0, nil, "image_encoding"},
+		{"short entry span", 184, 0, nil, "image_count"}, {"minimal span", 185, 0, nil, "image_identity"},
+		{"started data", 185, 170, []byte{15}, "image_encoding"}, {"nonminimal", 187, 170, []byte{253}, "image_encoding"},
+		{"excess data", 185, 170, []byte{254, 1, 0, 1}, "image_encoding"}, {"coinbase flag", 185, 179, []byte{2}, "image_encoding"},
+		{"predecessor flag", 185, 180, []byte{2}, "image_encoding"}, {"truncated predecessor", 185, 180, []byte{1}, "image_encoding"},
+		{"truncated flag", 185, 170, []byte{5}, "image_encoding"}, {"trailing", 186, 0, nil, "image_encoding"}, {"edge span", 218, 183, []byte{1}, "image_count"},
+		{"last depth", 219, 183, []byte{1, 0, 1, 31}, "image_identity"}, {"past depth", 219, 183, []byte{1, 0, 1, 32}, "image_encoding"},
+		{"entries", 2097152, 120, []byte{71, 146}, "image_count"}, {"edges", 10011, 183, []byte{33, 1}, "image_count"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in.payload = make([]byte, tc.size)
+			copy(in.payload, base)
+			copy(in.payload[tc.offset:], tc.patch)
+			w.reject(t, t.Context(), in, chunkOld, tc.want, 0)
+		})
+	}
+	for _, cmd := range []string{"alien", "utxonotavail", "utxoimg"} {
+		in.command, in.payload = [12]byte{}, base[:120]
+		copy(in.command[:], cmd)
+		if cmd == "utxoimg" {
+			in.payload = make([]byte, 2097153)
+		}
+		w.reject(t, t.Context(), in, chunkOld, "", 0)
+	}
+	p := chunkEntry(0)
+	p.Entry.CovenantData = make([]byte, 65537)
+	for _, tc := range []struct {
+		v    *UTXOImageRange
+		want string
+	}{
+		{nil, ""}, {&UTXOImageRange{Entries: make([]UTXOImageEntry, 37447)}, "image_count"}, {&UTXOImageRange{Entries: make([]UTXOImageEntry, 37446)}, "image_identity"},
+		{&UTXOImageRange{Entries: []UTXOImageEntry{p}}, "image_encoding"}, {&UTXOImageRange{Predecessor: &p}, "image_encoding"},
+		{&UTXOImageRange{RightEdge: make([]UTXOImageEdge, 289)}, "image_count"}, {&UTXOImageRange{RightEdge: make([]UTXOImageEdge, 288)}, "image_identity"},
+		{&UTXOImageRange{RightEdge: []UTXOImageEdge{{Depth: 288}}}, "image_encoding"}, {&UTXOImageRange{RightEdge: []UTXOImageEdge{{Depth: 287}}}, "image_identity"},
+	} {
+		in := w.input(t, 0, 1, true)
+		in.interval = tc.v
+		in.q.Height++
+		w.reject(t, t.Context(), in, chunkOld, tc.want, 0)
+	}
+	logicalMDBXAssert(t, calls == 0, "early lookups %d", calls)
+	w.commit(t, 0, 1, false)
+}
+
+func TestImageChunkCorrelation(t *testing.T) {
+	for _, typed := range []bool{false, true} {
+		w := newChunk(t, chunkSeed(), "archive")
+		calls := 0
+		w.cfg.Rotation = testImageRotation{createFn: func(uint64) *NativeSuiteSet { calls++; return NewNativeSuiteSet(1) }}
+		original := w.cfg.ReplyContext
+		for _, field := range []string{"id", "height", "hash", "root", "start", "limit", "joint height", "joint hash", "joint root", "chain", "genesis", "law", "release", "pin", "block", "work", "version", "width"} {
+			if field == "id" && !typed {
+				continue
+			}
+			t.Run(fmt.Sprint(field, typed), func(t *testing.T) {
+				in := w.input(t, 0, 1, typed)
+				in.interval.Terminal = true
+				in.payload[160]++
+				q := &in.q
+				w.cfg.ReplyContext = original
+				c := &w.cfg.ReplyContext
+				switch field {
+				case "id":
+					q.RequestID++
+				case "height", "joint height":
+					q.Height++
+				case "hash", "joint hash":
+					q.BlockHash[0]++
+				case "root", "joint root":
+					q.Root[0]++
+				case "start":
+					q.StartKey[0]++
+				case "limit":
+					q.ByteLimit = 1
+				case "chain":
+					c.ChainID[0]++
+				case "genesis":
+					c.GenesisHash[0]++
+				case "law":
+					c.LawPinDigest[0]++
+				case "release":
+					c.ReleasePinDigest[0]++
+				case "pin":
+					c.PinHeight++
+				case "block":
+					c.PinBlockHash[0]++
+				case "work":
+					c.MinChainWork[39]++
+				case "version":
+					c.CommitmentVersion++
+				case "width":
+					c.HeaderBytes++
+				}
+				if field[:min(len(field), 5)] == "joint" {
+					w.cfg.Expected = *q
+				}
+				echo := EncodeUTXOImageNotAvailable(*q)
+				copy(in.payload, echo[:])
+				w.reject(t, t.Context(), in, chunkOld, "image_identity", 0)
+				logicalMDBXAssert(t, calls == 0, "provider before identity")
+			})
+		}
+		w.cfg.ReplyContext = original
+		w.commit(t, 0, 1, typed)
+	}
+	w := newChunk(t, chunkSeed(), "archive")
+	in := w.input(t, 0, 3, false)
+	for i := range in.interval.Entries {
+		in.interval.Entries[i].Entry.CovenantData = make([]byte, 65536)
+	}
+	var ok bool
+	in.payload, ok, _ = EncodeUTXOImageChunk(in.q, in.interval.Entries, nil, nil, nil)
+	logicalMDBXAssert(t, ok && len(in.payload) == 129+3*65596, "large interval length %d", len(in.payload))
+	for d, reason := range []string{"image_range", "image_count"} {
+		w.cfg.Expected.ByteLimit = uint32(len(in.payload) - d)
+		binary.LittleEndian.PutUint32(in.payload[116:], w.cfg.Expected.ByteLimit)
+		w.reject(t, t.Context(), in, chunkOld, reason, 0)
+	}
+	w.commit(t, 0, 3, false)
+}
+
+func TestImageChunkReplay(t *testing.T) {
+	for _, hi := range []int{0, 1, 3} {
+		entries := chunkSeed()
+		if hi == 0 {
+			entries = nil
+		}
+		w := newChunk(t, entries, "archive")
+		pre := w.image(t)
+		in := w.input(t, 0, hi, true)
+		cp, rows, nodes := w.expected(hi)
+		counter := binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64(nil, cp.LogicalBytes), cp.EntryCount)
+		var want []mdbx.TreeImageRecordV1
+		for i, s := range [][]mdbx.PrefixRow{{{Value: counter}}, rows, nodes} {
+			rank := []int{0, 1, 8}[i]
+			for _, r := range s {
+				rec := mdbx.TreeImageRecordV1{Kind: 1}
+				for side, g := range []uint64{3, 4} {
+					k := append(binary.BigEndian.AppendUint64(nil, g), r.Key...)
+					if rank == 0 {
+						k = btMeta(0x10, g)
+					}
+					rec.Rows[side] = mdbx.Mutation{DBI: mdbx.TreeSchemaV1DBIs()[rank], Key: k, BeforePresent: rank == 0, AfterKind: mdbx.AfterLiteral, Literal: r.Value}
+				}
+				want = append(want, rec)
+			}
+		}
+		err := w.owner.WithOperation(mdbx.LaneOperation, func(a *mdbx.OperationAccount) error {
+			c := imageChunkCall{typed: true, echo: in.q, interval: in.interval, sentinel: errors.New("planner")}
+			if e := c.preflight(t.Context(), w.store, a, w.view, &w.cfg); e != nil {
+				return e
+			}
+			return a.WithGrowingReservationV1(func(grow func(uint64) error) error {
+				c.grow = grow
+				defer c.unlock()
+				if e := c.fund(5<<20, 8192); e != nil {
+					return e
+				}
+				return w.store.View(func(r *mdbx.Reader) error {
+					pub, e := c.plan(r)
+					if e != nil {
+						return e
+					}
+					if pub.RecordLimit != uint64(1+len(rows)+len(nodes)) {
+						return fmt.Errorf("pair limit %d for %d rows", pub.RecordLimit, len(want))
+					}
+					if pub.Tag != 2 || !bytes.Equal(pub.Authority, logicalMDBXMust(EncodeImageAuthorityEnvelopeV1(w.base, cp, true))) {
+						return errors.New("publication header")
+					}
+					decline := errors.New("decline")
+					for _, stop := range []int{1, 0, len(want), 0, 0, 0, 0} {
+						n := 0
+						e = pub.Replay(r, func(rec mdbx.TreeImageRecordV1) error {
+							if n >= len(want) || !reflect.DeepEqual(rec, want[n]) {
+								return fmt.Errorf("unexpected pair %d", n)
+							}
+							n++
+							if n == stop {
+								return decline
+							}
+							return nil
+						})
+						if (stop > 0 && (any(e) != any(decline) || n != stop)) || (stop == 0 && (e != nil || n != len(want))) {
+							return fmt.Errorf("replay stop %d count %d error %v", stop, n, e)
+						}
+					}
+					return nil
+				})
+			})
+		})
+		logicalMDBXAssert(t, err == nil, "replay %v", err)
+		logicalMDBXAssert(t, !w.cfg.Session.IsValid() && reflect.DeepEqual(pre, w.image(t)), "unpublished descriptor effects")
+	}
+}
+
+const chunkCancelled = "LOCAL_CANCEL" + "LED"
+
+func TestImageChunkPreflight(t *testing.T) {
+	w := newChunk(t, chunkSeed(), "pruned")
+	other := newChunk(t, chunkSeed(), "pruned")
+	in := w.input(t, 0, 1, false)
+	before := w.image(t)
+	var closed *mdbx.OperationAccount
+	err := w.owner.WithOperation(mdbx.LaneOperation, func(a *mdbx.OperationAccount) error { closed = a; return nil })
+	logicalMDBXAssert(t, err == nil, "closed account %v", err)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, field := range []string{"context", "store", "account", "empty account", "view", "choice", "window", "config", "closed", "nonlane", "nil session", "zero", "revoked", "foreign", "cancel", "deadline", "expired"} {
+		t.Run(field, func(t *testing.T) {
+			c, s, v, cfg := t.Context(), w.store, ReplayHeaderCandidateView148V1(w.view), w.cfg
+			ptr, kind, res, cause := &cfg, mdbx.LaneOperation, chunkBad, errImageEntryInvalidArg
+			var out ImageChunkOutcomeV1
+			switch field {
+			case "context":
+				c = nil
+			case "store":
+				s = nil
+			case "view":
+				v = nil
+			case "choice":
+				cfg.Choice = ImageChunkChoiceV1{}
+			case "window":
+				cfg.Window = ImageChunkWindowV1{}
+			case "config":
+				ptr = nil
+			case "closed":
+				cause = nil
+			case "nonlane":
+				kind = mdbx.TreeOperation
+			case "cancel":
+				c, cfg.Limits.Scratch, res, cause = ctx, 1, chunkCancelled, context.Canceled
+			case "deadline":
+				cfg.Window, res, cause = NewImageChunkWindowV1(time.Time{}, chunkCredit()), chunkCap, errImageEntryInvalidLimits
+			case "expired":
+				c, cfg.Window, res, cause = context.Background(), NewImageChunkWindowV1(time.Unix(1, 0), chunkCredit()), chunkCancelled, context.DeadlineExceeded
+			case "nil session", "zero", "revoked", "foreign":
+				c, res, cause = ctx, chunkStale, errImageSessionInvalid
+				cfg.Session = map[string]*ImagePrefixSessionV1{"zero": {}, "foreign": other.cfg.Session}[field]
+				if field == "revoked" {
+					owner := newChunk(t, chunkSeed(), "pruned")
+					s, cfg.Session = owner.store, owner.cfg.Session
+					cfg.Session.Invalidate()
+				}
+			}
+			err := w.owner.WithOperation(kind, func(a *mdbx.OperationAccount) error {
+				if field == "empty account" {
+					a = new(mdbx.OperationAccount)
+				}
+				if field == "account" {
+					a = nil
+				}
+				if field == "closed" {
+					a = closed
+				}
+				out = AppendImageChunkMDBX(c, s, a, v, ptr, chunkCommand, nil)
+				return nil
+			})
+			if s == nil {
+				s = w.store
+			}
+			next := s.View(func(*mdbx.Reader) error { return nil })
+			checkChunkOld(t, out, res, "")
+			logicalMDBXAssert(t, err == nil && next == nil && (cause == nil || errors.Is(out.Err, cause)) && w.cfg.Session.IsValid() && w.view.viewReadCalls.Load() == 0 && reflect.DeepEqual(before, w.image(t)), "preflight %v %+v", err, out)
+		})
+	}
+	b, l := chunkCredit(), w.cfg.Limits
+	for _, shape := range []any{&b, &l} {
+		v := reflect.ValueOf(shape).Elem()
+		for i := range v.NumField() {
+			val := v.Field(i).Uint()
+			v.Field(i).SetUint(0)
+			w.cfg.Limits, w.cfg.Window = l, NewImageChunkWindowV1(time.Now().Add(time.Hour), b)
+			out := w.reject(t, context.Background(), in, chunkCap, "", 0)
+			logicalMDBXAssert(t, errors.Is(out.Err, errImageEntryInvalidLimits) && w.view.viewReadCalls.Load() == 0, "limit %s", v.Type().Field(i).Name)
+			v.Field(i).SetUint(val)
+		}
+	}
+	for _, bad := range []ImageChunkLimitsV1{func() ImageChunkLimitsV1 { x := l; x.Scratch++; return x }(), func() ImageChunkLimitsV1 { x := l; x.Payload++; return x }(), func() ImageChunkLimitsV1 { x := l; x.CandidateRows = 1; return x }(), func() ImageChunkLimitsV1 { x := l; x.Published = math.MaxUint64; return x }()} {
+		w.cfg.Limits = bad
+		w.reject(t, t.Context(), in, chunkCap, "", 0)
+	}
+	w.cfg.Limits = l
+	w.cfg.Window = NewImageChunkWindowV1(time.Now().Add(time.Hour), b)
+	o := w.attempt(context.Background(), in)
+	w.checkNew(t, o, 1)
+}
+
+func chunkGrant(p, old, next uint64) uint64 {
+	return 7*p + 6*(2*p+1) + 21 + 3*(3*old+next+4*p+4)
+}
+
+const (
+	chunkOneBytes = 5242880 + 33 + 4*512 + 256 + 89 + 161 + 1024*292 + 178 + 1048576
+	chunkOneWork  = 8192 + 2 + 4 + 304 + 89 + 161 + 128*292 + 712 + 262144
+)
+
+func TestImageChunkBounds(t *testing.T) {
+	w := newChunk(t, chunkSeed()[:1], "pruned")
+	in := w.input(t, 0, 1, true)
+	cp, _, _ := w.expected(1)
+	size := uint64(len(logicalMDBXMust(EncodeImageAuthorityEnvelopeV1(w.base, cp, true))))
+	g := chunkGrant(3, 1, 5)
+	b := ImageChunkCreditV1{1, chunkOneBytes, chunkOneWork, size + 2*(25+89+8+186), 5, g, g*262424 + 32*1048576}
+	w.cfg.Limits = ImageChunkLimitsV1{chunkOneBytes, 218, 1, 89, 1, 1, 5, 4}
+	for _, name := range []string{"bytes", "work", "scratch", "logical", "backing", "overflow", "passes", "native", "native bytes", "retention", "early hold", "attempt"} {
+		t.Run(name, func(t *testing.T) {
+			credit, l := b, w.cfg.Limits
+			defer func() { w.cfg.Limits = l }()
+			switch name {
+			case "bytes":
+				credit.Bytes--
+			case "work":
+				credit.Work--
+			case "scratch":
+				w.cfg.Limits.Scratch--
+			case "logical":
+				w.cfg.Limits.LogicalBytes--
+			case "backing":
+				w.cfg.Limits.CandidateRows--
+			case "overflow":
+				w.cfg.Limits.CandidateRows = math.MaxUint64
+			case "passes":
+				credit.Passes--
+			case "native":
+				credit.NativeWork--
+			case "native bytes":
+				credit.NativeBytes--
+			case "retention":
+				credit.Retention--
+			case "early hold":
+				credit.Bytes = 5242879
+			}
+			w.cfg.Window = NewImageChunkWindowV1(time.Now().Add(time.Hour), credit)
+			if name == "attempt" {
+				w.view.version++
+				w.reject(t, t.Context(), in, chunkStale, "", 0)
+				w.view.version--
+			}
+			w.reject(t, t.Context(), in, chunkCap, "", 0)
+		})
+	}
+	w.cfg.Window = NewImageChunkWindowV1(time.Now().Add(time.Hour), b)
+	w.commit(t, 0, 1, true)
+	logicalMDBXAssert(t, w.cfg.Window.state.left == (ImageChunkCreditV1{}), "unspent credit %+v", w.cfg.Window.state.left)
+	x := newChunk(t, chunkSeed(), "archive")
+	wire := x.input(t, 0, 2, false)
+	x.cfg.Limits.Entries, x.cfg.Limits.Nodes, x.cfg.Limits.Payload = 2, 3, uint64(len(wire.payload))
+	for _, field := range []*uint64{&x.cfg.Limits.Nodes, &x.cfg.Limits.Entries, &x.cfg.Limits.Payload} {
+		*field--
+		x.reject(t, t.Context(), wire, chunkCap, "", 0)
+		*field++
+	}
+	x.commit(t, 0, 2, false)
+}
+
+func chunkCompeting(owner *mdbx.OperationReservationOwner, left uint64, f func() error) error {
+	if left == 0 {
+		return f()
+	}
+	n := min(uint64(154611183), left)
+	return owner.WithReservation(n, func() error { return chunkCompeting(owner, left-n, f) })
+}
+
+func TestImageChunkHolds(t *testing.T) {
+	for _, test := range []string{"lane", "lane short", "aggregate", "aggregate short", "low owner", "low lane"} {
+		t.Run(test, func(t *testing.T) {
+			w := newChunk(t, chunkSeed()[:1], "pruned")
+			pre := w.image(t)
+			in := w.input(t, 0, 1, true)
+			cp, _, _ := w.expected(1)
+			need := uint64(chunkOneBytes + 5280 + 131208 + len(logicalMDBXMust(EncodeImageAuthorityEnvelopeV1(w.base, cp, true))))
+			lane, agg := uint64(0), uint64(0)
+			switch test {
+			case "lane":
+				lane = 154611183 - need
+			case "lane short":
+				lane = 154611184 - need
+			case "aggregate":
+				agg = 805306368 - need
+			case "aggregate short":
+				agg = 805306369 - need
+			case "low owner":
+				w.owner, _ = mdbx.NewOperationReservationOwner(805306367)
+			case "low lane":
+				lane = 154611183 - 5242879
+			}
+			var out ImageChunkOutcomeV1
+			alias := *w.cfg.Session
+			err := w.owner.WithOperation(mdbx.LaneOperation, func(a *mdbx.OperationAccount) error {
+				run := func() error { out = w.invoke(t.Context(), a, in); return nil }
+				if agg > 0 {
+					return chunkCompeting(w.owner, agg, run)
+				}
+				if lane > 0 {
+					return a.WithReservation(lane, run)
+				}
+				return run()
+			})
+			next := w.store.View(func(*mdbx.Reader) error { return nil })
+			logicalMDBXAssert(t, err == nil && next == nil, "competing reservation %v next %v", err, next)
+			if test == "aggregate" || test == "lane" {
+				w.checkNew(t, out, 1)
+			} else {
+				checkChunkOld(t, out, chunkCap, "")
+				p, r := w.view.counts()
+				live := test == "low owner" || test == "low lane"
+				logicalMDBXAssert(t, alias.IsValid() == live && w.cfg.Session.IsValid() == live && p == int(boolByte(!live)) && p == r && reflect.DeepEqual(pre, w.image(t)), "capacity claim %t %d %d", live, p, r)
+				if live {
+					logicalMDBXAssert(t, mdbx.IsOperationReservationCapacity(out.Err), "reservation cause %v", out.Err)
+					w.owner, _ = mdbx.NewOperationReservationOwner(805306368)
+					w.commit(t, 0, 1, true)
+				} else {
+					chunkEngine(t, out.Err, mdbx.EngineCapacity, "update", -30417)
+					checkChunkOld(t, w.attempt(t.Context(), in), chunkStale, "")
+				}
+			}
+			logicalMDBXAssert(t, chunkCompeting(w.owner, 805306368, func() error { return nil }) == nil, "leaked reservation")
+		})
+	}
+}
+
+func TestImageChunkDeploymentGrants(t *testing.T) {
+	for _, grants := range []int{1, 2} {
+		w := newChunk(t, []UTXOImageEntry{chunkSimp(1), chunkSimp(2)}, "archive")
+		in := w.input(t, 0, 2, true)
+		b := chunkCredit()
+		const baseBytes, baseWork = 5242880 + 33 + 2048 + 384 + 178, 8192 + 2 + 4 + 312 + 178
+		b.Work = baseWork + 2*1409 + 128*295 + 8*178 + 262144
+		if grants == 1 {
+			b.Work = baseWork + 1409
+		}
+		w.cfg.Window = NewImageChunkWindowV1(time.Now().Add(time.Hour), b)
+		n, ok := uint64(0), true
+		var account *mdbx.OperationAccount
+		w.cfg.Rotation = testImageRotation{dep: chunkDeploymentSet(t, func() {
+			n++
+			live := baseBytes + 12449*n
+			remaining := w.cfg.Window.state.left
+			probe := func() error { return nil }
+			ok = ok && !w.view.held.Load() && remaining.Bytes == b.Bytes-live && remaining.Work == b.Work-baseWork-1409*n &&
+				account.WithReservation(154611183-live, probe) == nil && mdbx.IsOperationReservationCapacity(account.WithReservation(154611184-live, probe))
+		})}
+		pre, alias := w.image(t), *w.cfg.Session
+		var out ImageChunkOutcomeV1
+		err := w.owner.WithOperation(mdbx.LaneOperation, func(a *mdbx.OperationAccount) error {
+			account = a
+			out = w.invoke(t.Context(), a, in)
+			return a.WithReservation(154611183, func() error { return nil })
+		})
+		next := w.store.View(func(*mdbx.Reader) error { return nil })
+		logicalMDBXAssert(t, int(n) == grants, "deployment calls %d want %d", n, grants)
+		logicalMDBXAssert(t, ok && err == nil && next == nil, "deployment prepayment %t %v", ok, err)
+		if grants == 1 {
+			checkChunkOld(t, out, chunkCap, "")
+			p, r := w.view.counts()
+			logicalMDBXAssert(t, p == 0 && r == 0 && alias.IsValid() && w.cfg.Session.IsValid() && !w.cfg.Choice.Excluded() && reflect.DeepEqual(pre, w.image(t)), "unfunded deployment effects")
+		} else {
+			w.checkNew(t, out, 2)
+		}
+	}
+}
+
+func chunkEngine(t *testing.T, err error, class mdbx.EngineClass, op string, code int) {
+	t.Helper()
+	e, ok := any(err).(*mdbx.EngineError)
+	logicalMDBXAssert(t, ok && e != nil && e.Class == class && e.Operation == op && (code == 0 || e.Code == code), "engine error %+v want %s/%s/%d", err, class, op, code)
+}
+
+func TestImageChunkGuard(t *testing.T) {
+	for _, kind := range []string{"commit", "semantics", "root"} {
+		for _, point := range []string{"drift", "provider", "version", "guard", "released", "refuse", "nil", "nil current"} {
+			t.Run(kind+" "+point, func(t *testing.T) {
+				entries := chunkSeed()
+				if kind == "semantics" {
+					entries[1].Entry.CreationHeight = 721
+				}
+				w := newChunk(t, entries, "pruned")
+				in := w.input(t, 0, 3, true)
+				if kind == "root" {
+					in.interval.Entries[1].Entry.Value++
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				observed := &imageEntryGuardCtx{Context: ctx, held: &w.view.held}
+				count, held := 0, false
+				w.cfg.Rotation = testImageRotation{createFn: func(uint64) *NativeSuiteSet {
+					count++
+					held = held || w.view.held.Load()
+					if point == "provider" {
+						cancel()
+						return nil
+					}
+					if point == "version" {
+						w.view.version++
+					}
+					return NewNativeSuiteSet(1)
+				}}
+				res, cause, guards := chunkStale, errImageEntryStaleView, 1
+				switch point {
+				case "drift":
+					guards = 0
+					w.view.version++
+					in.interval = nil
+				case "provider":
+					guards, res, cause = 0, chunkCancelled, context.Canceled
+				case "version":
+					guards = 0
+				case "guard":
+					w.view.onProt, res, cause = cancel, chunkCancelled, context.Canceled
+				case "released":
+					w.view.refuse = true
+				case "refuse":
+					w.view.onProt, w.view.refuse = cancel, true
+				case "nil", "nil current":
+					w.view.nilRel, w.view.onProt, w.view.refuse, res, cause = true, cancel, point == "nil", chunkBad, errImageEntryNilRelease
+				}
+				out := w.reject(t, observed, in, res, "", guards)
+				logicalMDBXAssert(t, errors.Is(out.Cause, cause) && !held && !observed.errUnderHold.Load(), "guard cause %v", out.Cause)
+				if point == "provider" || point == "drift" {
+					logicalMDBXAssert(t, count == int(boolByte(point == "provider")), "provider count %d", count)
+				}
+				if kind == "commit" && !w.view.nilRel {
+					w.view = imageReleaseView{imageEntryView: &imageEntryView{version: 7}}
+					w.cfg.Rotation = DefaultRotationProvider{}
+					w.commit(t, 0, 3, true)
+				}
+			})
+		}
+	}
+	entries := chunkSeed()
+	entries[1].Entry.CreationHeight = 721
+	w := newChunk(t, entries, "pruned")
+	in := w.input(t, 0, 3, false)
+	lookups := 0
+	w.cfg.Rotation = testImageRotation{createFn: func(uint64) *NativeSuiteSet { lookups++; return nil }}
+	in.payload[160]++
+	w.reject(t, t.Context(), in, chunkOld, "image_range", 0)
+	logicalMDBXAssert(t, lookups == 0, "early membership")
+	in.payload[160]--
+	w.reject(t, t.Context(), in, chunkOld, "", 0)
+	logicalMDBXAssert(t, lookups == 1, "lookup order")
+}
+
+func TestImageChunkClaim(t *testing.T) {
+	for _, semantic := range []bool{false, true} {
+		w := newChunk(t, chunkSeed(), "pruned")
+		other := newChunk(t, chunkSeed(), "archive")
+		in := w.input(t, 0, 1, true)
+		if semantic {
+			in.interval.Entries[0].Entry.Value = 0
+		}
+		pre, alias := w.image(t), *w.cfg.Session
+		w.view.onProt = func() { *w.cfg.Session = *other.cfg.Session; alias.Invalidate() }
+		out := w.attempt(t.Context(), in)
+		next := w.store.View(func(*mdbx.Reader) error { return nil })
+		checkChunkOld(t, out, chunkStale, "")
+		p, r := w.view.counts()
+		logicalMDBXAssert(t, next == nil && p == 1 && r == 1 && !alias.IsValid() && w.cfg.Session.IsValid() && !w.cfg.Choice.Excluded() && reflect.DeepEqual(pre, w.image(t)), "substitution claimed a different right")
+		other.commit(t, 0, 1, true)
+	}
+	w := newChunk(t, chunkSeed(), "pruned")
+	in := w.input(t, 0, 1, true)
+	original := w.cfg
+	ctx := &imageEntryGuardCtx{Context: t.Context(), onErr: func() { w.cfg = ImageChunkConfigV1{}; *in.interval = UTXOImageRange{} }}
+	out := w.attempt(ctx, in)
+	w.cfg = original
+	w.checkNew(t, out, 1)
+}
+
+type chunkPure int
+
+func (chunkPure) IsOpenV1() bool { panic("unrelated token") }
+
+func TestImageChunkLifetime(t *testing.T) {
+	for _, closeAtRelease := range []bool{false, true} {
+		w := newChunk(t, chunkSeed(), "pruned")
+		in := w.input(t, 0, 1, true)
+		cp, _, _ := w.expected(1)
+		pure, err := newImagePrefixSessionV1(mdbx.CommitTruthNew, nil, chunkPure(3), w.initial)
+		logicalMDBXAssert(t, err == nil && pure.IsValid() && pure.MatchesLineage(chunkPure(3), w.initial) == nil, "pure issue")
+		successor, terminal, err := pure.advance(mdbx.CommitTruthNew, nil, chunkPure(3), w.initial, cp)
+		logicalMDBXAssert(t, err == nil && !terminal && successor.IsValid(), "pure successor")
+		var closed error
+		if closeAtRelease {
+			w.view.after = func() { closed = w.store.Close() }
+		}
+		o := w.attempt(t.Context(), in)
+		live := w.cfg.Session
+		if !closeAtRelease {
+			live = o.Session
+		}
+		alias := *live
+		if !closeAtRelease {
+			closed = w.store.Close()
+		}
+		valid, copyValid, lineage := live.IsValid(), alias.IsValid(), alias.MatchesLineage(w.store, cp)
+		calls := 0
+		next := w.store.View(func(*mdbx.Reader) error { calls++; return nil })
+		logicalMDBXAssert(t, !valid && !copyValid && errors.Is(lineage, errImageSessionInvalid) && calls == 0 && closed == nil, "closed owner %v %v", closed, lineage)
+		chunkEngine(t, next, mdbx.EngineInvalidInput, "view", 0)
+		w.cfg.Session = live
+		checkChunkOld(t, w.attempt(t.Context(), in), chunkStale, "")
+		p, r := w.view.counts()
+		logicalMDBXAssert(t, p == 1 && r == 1 && o.Err == nil && o.Result == "" && o.Truth == mdbx.CommitTruthNew && reflect.DeepEqual(o.Checkpoint, &cp) && (o.Session == nil) == closeAtRelease, "release outcome %+v", o)
+		w.reopenClosed(t)
+		tree, present := w.readAuthority(t)
+		logicalMDBXAssert(t, !alias.IsValid() && present && bytes.Equal(tree.Progress.Payload, logicalMDBXMust(cp.Encode())), "reopen revived right or lost checkpoint")
+	}
+}
+
+func TestImageChunkServing(t *testing.T) {
+	w := newChunk(t, chunkSeed(), "archive")
+	in := w.input(t, 0, 1, true)
+	before := w.image(t)
+	owner, err := mdbx.NewServingViewOwnerV1(time.Hour)
+	logicalMDBXAssert(t, err == nil, "serving owner %v", err)
+	var early, busy ImageChunkOutcomeV1
+	var first, last error
+	var obs mdbx.ServingViewOutcomeV1
+	err = w.owner.WithOperation(mdbx.LaneOperation, func(a *mdbx.OperationAccount) error {
+		var e error
+		obs, e = owner.WithViewV1(t.Context(), w.store, a, func(_ *mdbx.Reader, epoch *mdbx.ServingEpochV1) error {
+			early = w.invoke(t.Context(), nil, in)
+			first = epoch.CheckV1()
+			busy = w.invoke(t.Context(), a, in)
+			last = epoch.CheckV1()
+			return nil
+		})
+		return e
+	})
+	checkChunkOld(t, early, chunkBad, "")
+	checkChunkOld(t, busy, chunkBusy, "")
+	chunkEngine(t, busy.Err, mdbx.EngineConcurrency, "update", 0)
+	chunkEngine(t, last, mdbx.EngineConcurrency, "view", 0)
+	logicalMDBXAssert(t, first == nil && err == nil && obs.EligibilityEndedV1() && w.cfg.Session.IsValid() && reflect.DeepEqual(before, w.image(t)), "serving refusal %v %v", first, err)
+	w.commit(t, 0, 1, true)
+}
+
+func TestImageChunkContended(t *testing.T) {
+	w := newChunk(t, chunkSeed(), "archive")
+	other := newChunk(t, chunkSeed(), "pruned")
+	in := w.input(t, 0, 1, true)
+	pre := w.image(t)
+	entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var first ImageChunkOutcomeV1
+	gate := sync.OnceFunc(func() { close(release) })
+	w.view.onProt = func() { close(entered); <-release }
+	t.Cleanup(func() { gate(); waitImageEntryDone(t, done, "publisher exit") })
+	go func() { defer close(done); first = w.attempt(t.Context(), in) }()
+	if !waitImageEntryDone(t, entered, "protection") {
+		t.FailNow()
+	}
+	closeErr := w.store.Close()
+	open := w.store.IsOpenV1()
+	busy := w.attempt(t.Context(), in)
+	other.commit(t, 0, 1, false)
+	gate()
+	if !waitImageEntryDone(t, done, "publication") {
+		t.FailNow()
+	}
+	spent := w.attempt(t.Context(), in)
+	chunkEngine(t, closeErr, mdbx.EngineConcurrency, "close", 0)
+	checkChunkOld(t, busy, chunkBusy, "")
+	checkChunkOld(t, spent, chunkStale, "")
+	logicalMDBXAssert(t, open && first.Err == nil && !reflect.DeepEqual(pre, w.image(t)), "publication after contention %+v", first)
+	w.checkNew(t, first, 1)
+}
+
+func TestImageChunkUnwind(t *testing.T) {
+	for _, point := range []string{"lookup", "release", "nil view"} {
+		for _, exit := range []bool{false, true} {
+			if exit && point == "nil view" {
+				continue
+			}
+			t.Run(fmt.Sprint(point, exit), func(t *testing.T) {
+				w := newChunk(t, chunkSeed(), "archive")
+				pre, alias := w.image(t), *w.cfg.Session
+				in := w.input(t, 0, 1, true)
+				done := make(chan struct{})
+				var raised any
+				returned := false
+				stop := func() {
+					if exit {
+						runtime.Goexit()
+					}
+					panic("unwind")
+				}
+				if point == "release" {
+					w.view.after = stop
+				} else {
+					w.cfg.Rotation = testImageRotation{createFn: func(uint64) *NativeSuiteSet { stop(); return nil }}
+				}
+				t.Cleanup(func() { waitImageEntryDone(t, done, "unwind completion") })
+				go func() {
+					defer close(done)
+					defer func() { raised = recover() }()
+					if point == "nil view" {
+						_ = w.owner.WithOperation(mdbx.LaneOperation, func(a *mdbx.OperationAccount) error {
+							AppendImageChunkMDBX(t.Context(), w.store, a, (*imageEntryView)(nil), &w.cfg, in.command, in.payload)
+							return nil
+						})
+					} else {
+						w.attempt(t.Context(), in)
+					}
+					returned = true
+				}()
+				if !waitImageEntryDone(t, done, "unwind") {
+					t.FailNow()
+				}
+				spent := point == "release"
+				next := w.store.View(func(*mdbx.Reader) error { return nil })
+				p, r := w.view.counts()
+				logicalMDBXAssert(t, !returned && (raised == nil) == exit && (point == "nil view" || exit || raised == "unwind") && next == nil && alias.IsValid() != spent && w.cfg.Session.IsValid() != spent && p == r && p == int(boolByte(spent)) && !w.view.held.Load(), "unwind %v %v %d %d", raised, next, p, r)
+				logicalMDBXAssert(t, chunkCompeting(w.owner, 805306368, func() error { return nil }) == nil && reflect.DeepEqual(pre, w.image(t)) != spent, "reservation or image after unwind")
+				if spent {
+					checkChunkOld(t, w.attempt(t.Context(), in), chunkStale, "")
+				} else {
+					w.cfg.Rotation = DefaultRotationProvider{}
+					w.commit(t, 0, 1, true)
+				}
+			})
+		}
+	}
+}
+
+func TestImageChunkProjection(t *testing.T) {
+	sentinel := errors.New("stop")
+	engine := func(class mdbx.EngineClass, code int) error { return &mdbx.EngineError{Class: class, Code: code} }
+	integrity, capacity := engine(mdbx.EngineIntegrity, -30796), engine(mdbx.EngineCapacity, -30417)
+	io, transaction := engine(mdbx.EngineIO, 5), engine(mdbx.EngineTransaction, 7)
+	for _, tc := range []struct {
+		err    error
+		result string
+	}{
+		{sentinel, chunkStale}, {errors.New("stop"), chunkBad}, {fmt.Errorf("outer %w", sentinel), chunkBad},
+		{(*mdbx.EngineError)(nil), chunkBad}, {fmt.Errorf("outer %w", capacity), chunkBad}, {integrity, chunkCorrupt}, {capacity, chunkCap},
+		{engine(mdbx.EngineInvalidInput, 22), chunkBad}, {engine(mdbx.EngineLocalInvariant, 1), chunkBad},
+		{engine(mdbx.EngineStateMismatch, -30798), chunkBad}, {engine(mdbx.EngineStateMismatch, -30799), chunkBad},
+		{&mdbx.EngineError{Class: mdbx.EngineStateMismatch, Diagnostic: "OLD/write snapshot mismatch"}, chunkStale},
+		{errors.Join(sentinel, io), chunkStale}, {errors.Join(transaction, io), "LOCAL_RESOURCE_UNAVAILABLE(storage_transaction)"},
+		{errors.Join(io, transaction), "LOCAL_RESOURCE_UNAVAILABLE(storage_io)"}, {errors.Join(sentinel, integrity), chunkCorrupt},
+	} {
+		c := imageChunkCall{sentinel: sentinel, out: ImageChunkOutcomeV1{Truth: mdbx.CommitTruthOld, Stage: mdbx.UpdateStagePrewrite, Err: tc.err, Result: chunkStale, Cause: context.Canceled}}
+		c.project(t.Context())
+		logicalMDBXAssert(t, c.out.Result == tc.result && any(c.out.Err) == any(tc.err) && errors.Is(c.out.Cause, context.Canceled), "projection %v %+v", tc.err, c.out)
+	}
+}

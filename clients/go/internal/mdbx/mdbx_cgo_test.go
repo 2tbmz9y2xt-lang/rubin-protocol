@@ -804,6 +804,56 @@ func TestEnvironmentPrevalidationAndNormalization(t *testing.T) {
 	}
 }
 
+func TestStoreIsOpen(t *testing.T) {
+	var zero Store
+	zero.self = &zero
+	if (*Store)(nil).IsOpenV1() || zero.IsOpenV1() {
+		t.Fatal("unconstructed owner is open")
+	}
+	for _, tree := range []bool{false, true} {
+		t.Run(fmt.Sprint(tree), func(t *testing.T) {
+			path, cfg, id := filepath.Join(t.TempDir(), "db"), environmentConfig(), [32]byte{1}
+			for _, reopen := range []bool{false, true} {
+				var s *Store
+				var err error
+				switch {
+				case tree && reopen:
+					s, err = OpenTreeV1(path, cfg, id)
+				case tree:
+					s, err = CreateTreeV1(path, cfg, id)
+				case reopen:
+					s, err = Open(path, cfg)
+				default:
+					s, err = Create(path, cfg)
+				}
+				mustEnvironment(t, err)
+				t.Cleanup(func() { _ = s.Close() })
+				copied := new(Store)
+				reflect.ValueOf(copied).Elem().Set(reflect.ValueOf(s).Elem())
+				if !s.IsOpenV1() || copied.IsOpenV1() {
+					t.Fatal("owner identity")
+				}
+				var busy error
+				var open bool
+				mustEnvironment(t, s.View(func(*Reader) error { busy = s.Close(); open = s.IsOpenV1(); return nil }))
+				calls := 0
+				mustEnvironment(t, s.View(func(*Reader) error { calls++; return nil }))
+				requireEnvironmentError(t, busy, EngineConcurrency, operationClose, -30778, "store operation in progress")
+				if !open || calls != 1 {
+					t.Fatal("contended close ended admission")
+				}
+				mustEnvironment(t, s.Close())
+				open = s.IsOpenV1()
+				err = s.View(func(*Reader) error { calls++; return nil })
+				var e *EngineError
+				if open || calls != 1 || !errors.As(err, &e) || e.Class != EngineInvalidInput {
+					t.Fatalf("effective close %v %d %v", open, calls, err)
+				}
+			}
+		})
+	}
+}
+
 func TestEnvironmentCreateOpenCloseAndShapes(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "db")
 	cfg := environmentConfig()
