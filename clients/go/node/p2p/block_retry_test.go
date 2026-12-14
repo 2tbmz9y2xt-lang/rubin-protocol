@@ -809,11 +809,16 @@ func TestBlockRetrySend(t *testing.T) {
 		require(t, !directRetry(t, p, hash), "re-request after the failed one completed a send")
 		requireEqual(t, slot.ctx.Err(), context.Canceled, "context of the slot whose waiter exited after the send failure")
 		requireSameDump(t, dumpAtClose, before, "peer fields the failed write does not own, in the connection Close")
-		requireEqual(t, [4]uint64{during[0], during[1], during[2], leases()}, [4]uint64{base + 1, base + 1, base + 1, base}, "Service leases in the failing write, in the error text read, in the Close and after the waiters' exit")
+		afterLeases := leases()
+		requireEqual(t, [4]uint64{during[0], during[1], during[2], afterLeases}, [4]uint64{base + 1, base + 1, base + 1, base}, "Service leases in the failing write, in the error text read, in the Close and after the waiters' exit")
 		want.own.LastError, want.registered.LastError = "image test write failure", "image test write failure"
-		requireEqual(t, [2]peerObservation{atClose, observePeer(p)}, [2]peerObservation{want, want}, "peer state, quality and peer manager entries in the connection Close and after the refused re-request")
-		require(t, conn.socketCalls() == [3]int{1, 1, 1} && blockRetrySlotOf(p) == nil && reads == 1,
-			"write deadlines, writes and closes %v, slot=%v, error text reads=%d; want one header attempt and one Close, no slot, one read", conn.socketCalls(), blockRetrySlotOf(p) != nil, reads)
+		afterPeer := observePeer(p)
+		requireEqual(t, [2]peerObservation{atClose, afterPeer}, [2]peerObservation{want, want}, "peer state, quality and peer manager entries in the connection Close and after the refused re-request")
+		calls := conn.socketCalls()
+		slotKept := blockRetrySlotOf(p) != nil
+		readCount := reads
+		require(t, calls == [3]int{1, 1, 1} && !slotKept && readCount == 1,
+			"write deadlines, writes and closes %v, slot=%v, error text reads=%d; want one header attempt and one Close, no slot, one read", calls, slotKept, readCount)
 		requireEqual(t, phases, [3]blockRetryPhase{blockRetryWaiting, blockRetryWaiting, blockRetryWaiting}, "slot phase read without waiting for the retry mutex in the failing write, in the error text read and in the Close")
 		requireEqual(t, held, [2]string{}, "the twelve listed mutexes held in the error text read and in the connection Close")
 		requireEqual(t, lostAtClose, "", "reconstruction in the connection Close")

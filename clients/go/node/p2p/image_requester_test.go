@@ -413,8 +413,6 @@ func (f *imageTestFixture) requireFirstHeaderOnlyAfter(t *testing.T, session int
 	requireEqual(t, reader.Len(), 0, "bytes after the first frame header")
 }
 
-// failedOnClosed makes the next request on the session whose one-call frame write failed, before its own state reads, and
-// requires its refusal and the failed write's deadline, write and Close on top of prior, the counts before that write.
 // requireAttemptKept repeats start on the session's source in round and requires the attempted refusal with no query.
 func (f *imageTestFixture) requireAttemptKept(t *testing.T, round *ImageRound, session int, start byte) {
 	t.Helper()
@@ -422,6 +420,8 @@ func (f *imageTestFixture) requireAttemptKept(t *testing.T, round *ImageRound, s
 	requireEqual(t, got, imageResult{err: errImageAttempted}, "the refused start again on its session")
 }
 
+// failedOnClosed makes the next request on the session whose one-call frame write failed, before its own state reads, and
+// requires its refusal and the failed write's deadline, write and Close on top of prior, the counts before that write.
 func (f *imageTestFixture) failedOnClosed(t *testing.T, round *ImageRound, session int, start byte, wantID uint64, prior [3]int) {
 	t.Helper()
 	requireImageResult(t, f.request(round, context.Background(), session, start), wantID, start, net.ErrClosed, "request after the failed write")
