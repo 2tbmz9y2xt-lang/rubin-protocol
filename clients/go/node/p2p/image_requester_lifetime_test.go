@@ -758,7 +758,7 @@ func checkImageReplyAgainstRefusal(t *testing.T, probe, replyFirst bool) {
 	}
 	send := func(session int, q consensus.UTXOImageQuery, want error, body ...[32]byte) {
 		t.Helper()
-		requireEqual(t, imageReplyCall(r, t.Context(), f.ids[session], q, append(body, hash)[0]), imageResult{q, want}, "request result")
+		requireEqual(t, imageReplyCallWithin(r, t.Context(), f.ids[session], q, append(body, hash)[0]), imageResult{q, want}, "request result")
 	}
 	deliver := func(session int, q consensus.UTXOImageQuery) {
 		t.Helper()
@@ -852,7 +852,7 @@ func checkImageReplyAgainstRefusal(t *testing.T, probe, replyFirst bool) {
 	_, started := r.starts[query(next, 5).StartKey]
 	req.mu.Unlock()
 	require(t, attempted && started, "refused request's start: attempted on its session=%v, counted as a distinct start=%v; want both kept", attempted, started)
-	requireEqual(t, imageReplyCall(r, t.Context(), f.ids[0], query(next+1, 5), hash), imageResult{err: errImageAttempted}, "the refused start again on its session")
+	requireEqual(t, imageReplyCallWithin(r, t.Context(), f.ids[0], query(next+1, 5), hash), imageResult{err: errImageAttempted}, "the refused start again on its session")
 	requireEqual(t, observeNeighbors(p), neighbors, "re-request slot, compact budget lease and IMAGE session after the refused request")
 	requireEqual(t, compact.lost(p), "", "reconstruction after the refused requests")
 	p.disposeBlockRetry(hash)
@@ -895,7 +895,7 @@ func testImageFailedProbeBesideReconstruction(t *testing.T) {
 	f.onClose(0, func() { _, lostAtClose = dumpIfFree(p, compact, heldLocks(p)) })
 	f.wires[0].armStallAfter(0).release <- syscall.EPIPE
 	q := imageReplyQuery(replyEmptyAnchor, 1, 1, replyLimit)
-	requireEqual(t, imageReplyCall(r, t.Context(), f.ids[0], q, compact.hash), imageResult{q, syscall.EPIPE}, "probe whose write failed")
+	requireEqual(t, imageReplyCallWithin(r, t.Context(), f.ids[0], q, compact.hash), imageResult{q, syscall.EPIPE}, "probe whose write failed")
 	requireEqual(t, [2]string{lostAtClose, compact.lost(p)}, [2]string{}, "reconstruction in the close by the failed probe and after it")
 	requireEqual(t, f.conns[0].socketCalls(), [3]int{1, 1, 1}, "write deadlines, writes and closes of the failed probe")
 	compact.complete(t, p)
@@ -2666,6 +2666,25 @@ func testImageReplyAcrossFailedWrite(t *testing.T) {
 	}
 }
 
+// imageReplyCallWithin runs imageReplyCall in a goroutine and returns errImageNoResult when it does not return within
+// lifecycleWatchdog; a call left running ends with ctx.
+func imageReplyCallWithin(r *ImageRound, ctx context.Context, source string, q consensus.UTXOImageQuery, body [32]byte) imageResult {
+	out := make(chan imageResult, 1)
+	go func() { out <- imageReplyCall(r, ctx, source, q, body) }()
+	got, ok := receiveWithin(out, lifecycleWatchdog)
+	if !ok {
+		return imageResult{err: errImageNoResult}
+	}
+	return got
+}
+
+// requireReplyAttemptKept repeats start on the session's source in r and requires the attempted refusal with no query.
+func (f *imageReplyFixture) requireReplyAttemptKept(t *testing.T, r *ImageRound, session int, start byte, body [32]byte) {
+	t.Helper()
+	q := imageReplyQuery(replyEmptyAnchor, 0, start, replyLimit)
+	requireEqual(t, imageReplyCallWithin(r, t.Context(), f.ids[session], q, body), imageResult{err: errImageAttempted}, "the refused start again on its session")
+}
+
 // receiveInClose reads Receive for start with a canceled context in the first Close of w's connection, when the
 // requester mutex is free there.
 func (f *imageReplyFixture) receiveInClose(w imageReplyPeer, r *ImageRound, start [36]byte) *receivedInClose {
@@ -2751,7 +2770,7 @@ func checkImageReplyAcrossFailedWrite(t *testing.T, tc imageFailedWriteReplyCase
 	send.release()
 	report := awaitImageResult(t, send.done, "request whose write failed")
 	q2 := imageReplyQuery(replyEmptyAnchor, 2, 2, replyLimit)
-	requireEqual(t, imageReplyCall(r, t.Context(), f.ids[0], q2, hash), imageResult{q2, net.ErrClosed}, "next request on the session of the failed write")
+	requireEqual(t, imageReplyCallWithin(r, t.Context(), f.ids[0], q2, hash), imageResult{q2, net.ErrClosed}, "next request on the session of the failed write")
 	f.requireReplyAttemptKept(t, r, 0, 2, hash)
 	requireReplyResult(t, taken, takenErr, ImageResult{}, context.Canceled)
 	requireEqual(t, inError, [2]uint64{0, held}, "pending and holder bytes while the error text is read")
@@ -2794,7 +2813,7 @@ func testImageEarlierOutcomeAcrossFailedWrite(t *testing.T, probe, beforeConnect
 	blockRetryService(t, f.s)
 	call := func(session int, id uint64, start byte) (consensus.UTXOImageQuery, imageResult) {
 		q := imageReplyQuery(replyEmptyAnchor, id, start, replyLimit)
-		return q, imageReplyCall(r, t.Context(), f.ids[session], q, hash)
+		return q, imageReplyCallWithin(r, t.Context(), f.ids[session], q, hash)
 	}
 	send := func(session int, id uint64, start byte, want error) consensus.UTXOImageQuery {
 		t.Helper()

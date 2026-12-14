@@ -315,31 +315,14 @@ func imageReplyQBytes(q consensus.UTXOImageQuery) []byte {
 	return b
 }
 
-// imageReplyCall makes the Request or Probe of q and returns errImageNoResult when it does not return within
-// lifecycleWatchdog; a call left running ends with ctx.
 func imageReplyCall(r *ImageRound, ctx context.Context, source string, q consensus.UTXOImageQuery, body [32]byte) imageResult {
-	out := make(chan imageResult, 1)
-	go func() {
-		var got imageResult
-		if r.probe {
-			got.q, got.err = r.Probe(ctx, source, q.StartKey, q.ByteLimit, body)
-		} else {
-			got.q, got.err = r.Request(ctx, source, q.StartKey, q.ByteLimit)
-		}
-		out <- got
-	}()
-	got, ok := receiveWithin(out, lifecycleWatchdog)
-	if !ok {
-		got.err = errImageNoResult
+	var got imageResult
+	if r.probe {
+		got.q, got.err = r.Probe(ctx, source, q.StartKey, q.ByteLimit, body)
+	} else {
+		got.q, got.err = r.Request(ctx, source, q.StartKey, q.ByteLimit)
 	}
 	return got
-}
-
-// requireReplyAttemptKept repeats start on the session's source in r and requires the attempted refusal with no query.
-func (f *imageReplyFixture) requireReplyAttemptKept(t *testing.T, r *ImageRound, session int, start byte, body [32]byte) {
-	t.Helper()
-	q := imageReplyQuery(replyEmptyAnchor, 0, start, replyLimit)
-	requireEqual(t, imageReplyCall(r, t.Context(), f.ids[session], q, body), imageResult{err: errImageAttempted}, "the refused start again on its session")
 }
 
 func (f *imageReplyFixture) tryReplyAdmission(r *ImageRound, source int, q consensus.UTXOImageQuery, hash [32]byte) imageResult {
