@@ -721,6 +721,11 @@ func testImageRetirementUnwindAfterFrameError(t *testing.T, tc imageRetirementUn
 	default:
 		wantText = "image test write failure"
 		writeErr = &imageTextHookError{sync.OnceFunc(func() {
+			if !f.peers[0].writeMu.TryLock() {
+				atText = "writer mutex held"
+				return
+			}
+			f.peers[0].writeMu.Unlock()
 			snapshot, req := f.unwindCloseSnapshot(round), f.s.imageRequester
 			if snapshot.err != nil || !req.mu.TryLock() {
 				atText = "requester or state mutex held"
@@ -744,7 +749,7 @@ func testImageRetirementUnwindAfterFrameError(t *testing.T, tc imageRetirementUn
 		return time.Time{}
 	})
 	atClose := make(chan imageUnwindClose, 1)
-	f.onClose(0, func() { atClose <- f.unwindCloseSnapshot(round) })
+	f.onClose(0, func() { atClose <- f.unwindCloseSnapshotWriterFree(round) })
 	leases := f.leases()
 	requireImageUnwindReport(t, f.goRecovered(round, context.Background(), 0, 1), tc.goexit)
 	f.requireAttemptKept(t, round, 0, 1)
@@ -865,6 +870,20 @@ func (f *imageTestFixture) unwindCloseSnapshot(round *ImageRound) imageUnwindClo
 	got.lastError = p.state.LastError
 	p.stateMu.Unlock()
 	return got
+}
+
+// unwindCloseSnapshotWriterFree takes unwindCloseSnapshot and also verifies peer 0's writer mutex is free.
+func (f *imageTestFixture) unwindCloseSnapshotWriterFree(round *ImageRound) imageUnwindClose {
+	snap := f.unwindCloseSnapshot(round)
+	if snap.err != nil {
+		return snap
+	}
+	if !f.peers[0].writeMu.TryLock() {
+		snap.err = errors.New("writer mutex held in the close hook")
+		return snap
+	}
+	f.peers[0].writeMu.Unlock()
+	return snap
 }
 
 func requireUnwindCloseSnapshot(t *testing.T, got imageUnwindClose, holder int, leases uint64) {
@@ -1098,9 +1117,13 @@ func testImageDoubleUnwind(t *testing.T, textGoexit bool) {
 	f.round(t, bodyTestLimits(), 0)
 	round := f.imageTestFixture.round(t, imageTestLimits(), 0, 1)
 	f.peers[0].setLastError("prior diagnostic")
-	reads, retired := 0, false
+	reads, retired, writerFreeAtText := 0, false, false
 	writeErr := &imageTextHookError{func() {
 		reads++
+		if f.peers[0].writeMu.TryLock() {
+			writerFreeAtText = true
+			f.peers[0].writeMu.Unlock()
+		}
 		if textGoexit {
 			runtime.Goexit()
 		}
@@ -1109,7 +1132,7 @@ func testImageDoubleUnwind(t *testing.T, textGoexit bool) {
 	f.wires[0].armStallAfter(0).release <- writeErr
 	f.clock.onReadFrom(".(*Service).sampleBodyCutoff", func(time.Time) time.Time { retired = true; panic(imageUnwindSentinel) })
 	atClose := make(chan imageUnwindClose, 1)
-	f.onClose(0, func() { atClose <- f.unwindCloseSnapshot(round) })
+	f.onClose(0, func() { atClose <- f.unwindCloseSnapshotWriterFree(round) })
 	leases := f.leases()
 	report := awaitImageResult(t, f.goRecovered(round, context.Background(), 0, 1), "request whose write failed")
 	want := any(imageDiagnosticSentinel)
@@ -1120,6 +1143,7 @@ func testImageDoubleUnwind(t *testing.T, textGoexit bool) {
 	requireImageResult(t, f.request(round, context.Background(), 0, 2), 2, 2, net.ErrClosed, "request after the double unwind")
 	f.requireAttemptKept(t, round, 0, 2)
 	require(t, retired && reads == 1, "body retirement reached=%v, error text reads=%d; want reached and one read", retired, reads)
+	require(t, writerFreeAtText, "writer mutex held in the first read of the error text")
 	requireEqual(t, f.leases(), leases, "Service leases after the next request")
 	requireEqual(t, f.conns[0].socketCalls(), [3]int{1, 1, 1}, "write deadlines, writes and closes after the next request")
 	requireEqual(t, awaitImageResult(t, atClose, "close by the failed write"), imageUnwindClose{leases: leases + 1, lastError: "prior diagnostic"}, "pending bytes, Service leases and last error in the close by the failed write")

@@ -789,6 +789,7 @@ func checkImageReplyAgainstRefusal(t *testing.T, probe, replyFirst bool) {
 	lease := compact.lease
 	notify := make(chan struct{}) // the re-request for the body hash the requests carry is SENT under Probe and WAITING under Request
 	slot := armBlockRetrySlot(t, f.peers[0], hash, notify, time.Now())
+	defer joinBlockRetrySlot(f.peers[0], slot)
 	if probe {
 		close(notify)
 		waitBlockRetrySent(t, f.peers[0])
@@ -952,11 +953,11 @@ func testImageVerifiedProbeAcrossFailedWrite(t *testing.T, unwinds bool) {
 	requireChannelClosed(t, held, "reader of the session held on a later frame")
 	send.release()
 	report := awaitImageResult(t, send.done, "probe whose write failed")
-	retired, end = f.ended(inst)
-	require(t, retired && end == nil, "probe after its failed write: retired=%v end=%v, want retired with no end", retired, end)
 	q2 := imageReplyQuery(replyEmptyAnchor, 2, 2, replyLimit)
 	requireEqual(t, imageReplyCallWithin(r, t.Context(), f.ids[0], q2, hash), imageResult{q2, net.ErrClosed}, "next probe on the session of the failed write")
 	f.requireReplyAttemptKept(t, r, 0, 2, hash)
+	retired, end = f.ended(inst)
+	require(t, retired && end == nil, "probe after its failed write: retired=%v end=%v, want retired with no end", retired, end)
 	requireReplyResult(t, taken, takenErr, ImageResult{}, context.Canceled)
 	requireEqual(t, inError, [2]uint64{0, 128}, "pending and holder bytes while the error text is read")
 	requireChannelClosed(t, p.conn.closed, "close by the failed probe")
@@ -1377,8 +1378,12 @@ func checkImageTransportEndHooks(t *testing.T, end string) {
 	req := f.lockRequester()
 	stoppers := original.signalStops
 	req.mu.Unlock()
+	beforeTransport := imageContextReads(ctx, owner)
 	release()
 	got := awaitImageResult(t, done, "request ended by the transport")
+	if end == "write failure" {
+		requireEqual(t, imageContextReads(ctx, owner), beforeTransport, "caller context Done, Err and Value reads while the failed write is completed")
+	}
 	requireQueryResult(t, awaitImageResult(t, parked, "Receive parked on the start of the request"), consensus.UTXOImageQuery{}, errImageNoAssignment, "Receive parked on the start of the request ended by the transport")
 	if cfg.MaxMessageSize = usual; want == nil {
 		require(t, got.err != nil && got.err.Error() == "message exceeds cap", "request refused by the message size cap ended with %v", got.err)
@@ -2934,8 +2939,9 @@ func testImageDirectWritesBesideReaderLease(t *testing.T, retryFirst bool) {
 	compact := armCompactRequest(t, p)
 	notify := make(chan struct{})
 	releaseNotify := sync.OnceFunc(func() { close(notify) })
-	slot := armBlockRetrySlot(t, p, other, notify, time.Now())
 	defer releaseNotify()
+	slot := armBlockRetrySlot(t, p, other, notify, time.Now())
+	defer joinBlockRetrySlot(p, slot)
 	compact.dispatch(t, p)
 	calls := f.conns[0].socketCalls()
 	f.wires[0].armStallAfter(0).release <- syscall.EPIPE
@@ -2943,19 +2949,19 @@ func testImageDirectWritesBesideReaderLease(t *testing.T, retryFirst bool) {
 		releaseNotify()
 		waitBlockRetryDone(t, slot, "re-request whose write failed")
 		waitRetryBarrier(t, p)
-		requireEqual(t, slot.phase, blockRetryWaiting, "phase of the re-request whose write failed")
-		requireEqual(t, slot.ctx.Err(), context.Canceled, "context of the re-request whose write failed")
 		requireImageResult(t, f.request(round, ctx, 0, 5), 1, 5, net.ErrClosed, "IMAGE request after the failed re-request")
 		f.requireAttemptKept(t, round, 0, 5)
+		requireEqual(t, slot.phase, blockRetryWaiting, "phase of the re-request whose write failed")
+		requireEqual(t, slot.ctx.Err(), context.Canceled, "context of the re-request whose write failed")
 	} else {
 		requireImageResult(t, f.request(round, ctx, 0, 1), 1, 1, syscall.EPIPE, "IMAGE request whose write failed")
 		releaseNotify()
 		waitBlockRetryDone(t, slot, "re-request refused after the failed IMAGE write")
 		waitRetryBarrier(t, p)
-		requireEqual(t, slot.phase, blockRetryWaiting, "phase of the refused re-request")
-		requireEqual(t, slot.ctx.Err(), context.Canceled, "context of the refused re-request")
 		requireImageResult(t, f.request(round, ctx, 0, 5), 2, 5, net.ErrClosed, "IMAGE request after the failed direct write")
 		f.requireAttemptKept(t, round, 0, 5)
+		requireEqual(t, slot.phase, blockRetryWaiting, "phase of the refused re-request")
+		requireEqual(t, slot.ctx.Err(), context.Canceled, "context of the refused re-request")
 	}
 	requireEqual(t, compact.readerLost(p), "", "reconstruction charge of the reader after the failed direct write and the refusals")
 	requireEqual(t, f.conns[0].socketCalls(), [3]int{calls[0] + 1, calls[1] + 1, calls[2] + 1}, "write deadlines, writes and closes of the failed direct write and the refused direct senders")

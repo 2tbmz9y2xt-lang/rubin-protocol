@@ -1554,6 +1554,9 @@ func testImageEndDuringWrite(t *testing.T) {
 			f.requireFrames(t, 1, "replacement during the write", expectedImageQuery(1, 1))
 			stall.release <- tc.writeErr
 			requireImageResult(t, awaitImageResult(t, pending, "written request"), 1, 1, nil, "after the write")
+			if tc.writeErr == nil {
+				f.requireFault(t, 0, 0, "", "after the first write")
+			}
 			calls := [3]int{1, 1, 1} // the failed write's own deadline call, write and close
 			var wantNextErr error
 			current := 1

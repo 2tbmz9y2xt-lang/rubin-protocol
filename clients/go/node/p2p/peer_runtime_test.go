@@ -270,6 +270,7 @@ func TestPeerWriteInvalidCountAndUnwind(t *testing.T) {
 					send = p.sendOptional
 				}
 				requireEqual(t, send(messageGetAddr, nil), tc.want, "invalid count")
+				conn.clearWriteHook()
 				requireEqual(t, p.send(messagePing, nil), net.ErrClosed, "next send after invalid count")
 				require(t, !directRetry(t, p, [32]byte{0xd4}), "direct retry after invalid count %d completed a send", tc.n)
 				requireEqual(t, conn.socketCalls(), [3]int{1, 1, 0}, "write deadlines, writes and closes after invalid count")
@@ -674,6 +675,7 @@ func TestPeerWriteSameAddressReplacement(t *testing.T) {
 				done = f.goRequest(round, context.Background(), 0, 1)
 			} else {
 				slot = armBlockRetrySlot(t, old, hash, blockRetryReleased(), time.Now())
+				defer joinBlockRetrySlot(old, slot)
 			}
 			requireChannelClosed(t, stall.entered, "the original direct write")
 			newer := f.addSession(t, f.ids[0], "192.0.2.81:9")
@@ -791,6 +793,7 @@ func TestPeerWritePublicationUnderLock(t *testing.T) {
 		p.conn = conn
 		conn.writeHook = func([]byte) (int, error) { return 0, countingErrno{syscall.EPIPE, &asked} }
 		requireEqual[error](t, p.sendOptional(messageGetAddr, nil), countingErrno{syscall.EPIPE, &asked}, "optional write error")
+		conn.clearWriteHook()
 		require(t, !directRetry(t, p, [32]byte{0xd4}), "direct retry after the broken pipe completed a send")
 		requireEqual(t, asked, 1, "errno classifications of the returned error")
 	})
@@ -803,6 +806,7 @@ func TestPeerWritePublicationUnderLock(t *testing.T) {
 		compact, lostAtClose := armCompactRequest(t, p), "not probed"
 		hash := compact.hash                                                   // the waiting re-request is for the block under reconstruction
 		slot := armBlockRetrySlot(t, p, hash, make(chan struct{}), time.Now()) // waits for a release that does not come
+		defer joinBlockRetrySlot(p, slot)
 		atClose, held, skip := peerObservation{}, "not probed", append(slices.Clone(failedFrameFields), "imageSession")
 		before, dumpAtClose := peerDump(p, skip...), "not probed"
 		f.onClose(0, func() {
@@ -2975,6 +2979,7 @@ func TestPostHandshakeFrameTimingUsesOneStartAndAbsoluteBudget(t *testing.T) {
 	}
 	for _, write := range []scriptedRead{{}, {data: make([]byte, 3), err: io.EOF}} {
 		p := newPeerRuntimeTestPeer(t)
+		ensurePeerServiceCtx(t, p.service)
 		conn := &scriptedConn{writes: []scriptedRead{write}}
 		p.conn = conn
 		err, want := p.send(messagePing, nil), io.ErrShortWrite
@@ -2984,6 +2989,8 @@ func TestPostHandshakeFrameTimingUsesOneStartAndAbsoluteBudget(t *testing.T) {
 		if !errors.Is(err, want) || errors.Is(want, io.EOF) && conn.Len() != 3 {
 			t.Fail()
 		}
+		require(t, !directRetry(t, p, [32]byte{0xd4}), "direct retry after the required write failure completed a send")
+		requireEqual(t, [2]int{len(conn.writeDeadlines), conn.writeCount}, [2]int{1, 1}, "write deadlines and writes after the required write failure and the refused direct retry")
 	}
 }
 

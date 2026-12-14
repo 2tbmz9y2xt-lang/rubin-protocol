@@ -126,6 +126,13 @@ func (c *blockRetryConn) snapshot() ([]byte, int) {
 	return bytes.Join(c.writes, nil), c.closes
 }
 
+// clearWriteHook removes the write hook under mu so later writes use the underlying connection or default success.
+func (c *blockRetryConn) clearWriteHook() {
+	c.mu.Lock()
+	c.writeHook = nil
+	c.mu.Unlock()
+}
+
 // blockRetryService installs the cancellable context and the cancel function Close invokes, and
 // a zero write deadline so the bounded stall budget is 15 s.
 func blockRetryService(t *testing.T, s *Service) *Service {
@@ -134,6 +141,7 @@ func blockRetryService(t *testing.T, s *Service) *Service {
 		s = newTestHarness(t, 0, "127.0.0.1:0", nil).service
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
+	t.Cleanup(s.cancel)
 	s.cfg.PeerRuntimeConfig.WriteDeadline = 0
 	return s
 }
@@ -417,6 +425,32 @@ func waitBlockRetryDone(t *testing.T, slot *blockRetrySlot, label string) {
 	case <-time.After(lifecycleWatchdog):
 		t.Fatalf("%s: the waiter did not exit within %s", label, lifecycleWatchdog)
 	}
+}
+
+// joinChannel waits for one value or close on ch within the watchdog; it returns immediately when ch is nil.
+func joinChannel[T any](ch <-chan T) {
+	if ch == nil {
+		return
+	}
+	timer := time.NewTimer(lifecycleWatchdog)
+	defer timer.Stop()
+	select {
+	case <-ch:
+	case <-timer.C:
+	}
+}
+
+// joinBlockRetrySlot ends the waiter of slot after a failed check: it cancels the slot, closes the connection a
+// parked write may sit in and waits for the waiter's exit within the watchdog.
+func joinBlockRetrySlot(p *peer, slot *blockRetrySlot) {
+	if isClosed(slot.done) {
+		return
+	}
+	slot.cancel()
+	if p.conn != nil {
+		_ = p.conn.Close()
+	}
+	joinChannel(slot.done)
 }
 
 // waitRetryBarrier returns once the waiter's exit section has released p.retryMu; it reads no peer field.
@@ -734,6 +768,7 @@ func testBlockRetryLateFrame(t *testing.T, hash [32]byte, age time.Duration) {
 			return len(b), nil
 		}
 		slot := armBlockRetrySlot(t, p, hash, blockRetryReleased(), receiveStart)
+		defer joinBlockRetrySlot(p, slot)
 		<-slot.done // no watchdog: the frame budget row takes 15 s of the bubble's time, and a stuck waiter ends the bubble as a deadlock
 		waitRetryBarrier(t, p)
 		require(t, !directRetry(t, p, hash), "direct retry after the late complete frame completed a send")
@@ -823,6 +858,7 @@ func TestBlockRetrySend(t *testing.T) {
 		compact, lostAtClose := armCompactRequest(t, p), "not probed"
 		hash := compact.hash // the failing re-request is for the block under reconstruction
 		slot := armBlockRetrySlot(t, p, hash, notify, time.Now())
+		defer joinBlockRetrySlot(p, slot)
 		before, dumpAtClose, closeHook := peerDump(p, failedFrameFields...), "not probed", conn.closeHook
 		conn.closeHook = func() {
 			closeHook()
@@ -855,11 +891,19 @@ func TestBlockRetrySend(t *testing.T) {
 		s := blockRetryService(t, lifecycleService(t))
 		p, conn := blockRetryPeer(s, "block-retry-peer")
 		notify := make(chan struct{})
+		var closeDone <-chan error
+		closeJoined := false
+		defer func() {
+			if !closeJoined {
+				joinChannel(closeDone)
+			}
+		}()
 		slot := armBlockRetrySlot(t, p, hash, notify, time.Now())
+		defer joinBlockRetrySlot(p, slot)
 		s.startWG.Add(1) // parks Close after it published the drain and before it cancels the Service context
 		unpark := sync.OnceFunc(s.startWG.Done)
 		defer unpark()
-		closeDone := lifecycleClose(s)
+		closeDone = lifecycleClose(s)
 		waitDraining(t, s)
 		close(notify)
 		waitBlockRetrySent(t, p)
@@ -867,6 +911,7 @@ func TestBlockRetrySend(t *testing.T) {
 		require(t, bytes.Equal(written, blockRetryFrame(hash)) && closes == 0 && blockRetrySlotOf(p) == slot, "armed slot released while draining: written=%x closes=%d slot kept=%v, want one getdata frame, no Close, the slot", written, closes, blockRetrySlotOf(p) == slot)
 		unpark()
 		requireReturned(t, closeDone, "Close")
+		closeJoined = true
 		waitBlockRetryDone(t, slot, "Close")
 	})
 	t.Run("released_waiter_stays_until_the_writer_is_handed_over", func(t *testing.T) {
@@ -876,10 +921,12 @@ func TestBlockRetrySend(t *testing.T) {
 			conn.writeHook = func([]byte) (int, error) { return 1, io.ErrShortWrite }
 			base, notify := leases(), make(chan struct{})
 			slot := armBlockRetrySlot(t, p, hash, notify, time.Now())
+			defer joinBlockRetrySlot(p, slot)
 			p.writeMu.Lock()
 			unlock := sync.OnceFunc(p.writeMu.Unlock)
 			defer unlock()
 			requireEqual(t, p.writeOutboundFrame(messageGetAddr, nil, time.Time{}, true), io.ErrShortWrite, "optional frame with a partial header")
+			conn.clearWriteHook()
 			close(notify)
 			synctest.Wait()
 			parked := blockRetrySlotOf(p) == slot && !isClosed(slot.done) && slot.ctx.Err() == nil && leases() == base+1
@@ -899,6 +946,7 @@ func TestBlockRetrySend(t *testing.T) {
 		want := seedPeerScores(p) // a ban score and a quality score do not stop either sender
 		inst, base := f.admitted(t, round, context.Background(), 0, 1, 1), f.leases()
 		slot := armBlockRetrySlot(t, p, hash, blockRetryReleased(), time.Now())
+		defer joinBlockRetrySlot(p, slot)
 		waitBlockRetrySent(t, p)
 		calls := conn.socketCalls()
 		f.wires[0].armStallAfter(0).release <- syscall.EPIPE
@@ -946,9 +994,11 @@ func TestBlockRetrySend(t *testing.T) {
 			conn.closeHook = func() { lastAtClose = observePeer(p).own.LastError }
 			notify := make(chan struct{})
 			slot := armBlockRetrySlot(t, p, hash, notify, time.Now())
+			defer joinBlockRetrySlot(p, slot)
 			close(notify)
 			waitBlockRetryDone(t, slot, "the waiter ending after its own write found the connection closed")
 			waitRetryBarrier(t, p)
+			conn.clearWriteHook()
 			require(t, !directRetry(t, p, hash), "re-request after the write that found the connection closed completed a send")
 			requireEqual(t, slot.phase, blockRetryWaiting, "phase of the slot whose write found the connection closed")
 			requireEqual(t, slot.ctx.Err(), context.Canceled, "context of the slot whose write found the connection closed")
@@ -969,13 +1019,17 @@ func TestBlockRetrySend(t *testing.T) {
 		}
 		notify := make(chan struct{})
 		slot := armBlockRetrySlot(t, p, hash, notify, time.Now())
+		defer joinBlockRetrySlot(p, slot)
 		close(notify)
 		waitBlockRetryDone(t, slot, "the waiter ending after the late complete write")
 		waitRetryBarrier(t, p)
+		conn.clearWriteHook()
+		require(t, !directRetry(t, p, hash), "re-request after the late complete write completed a send")
 		written, closes := conn.snapshot()
 		state := p.snapshotState()
 		require(t, bytes.Equal(written, blockRetryFrame(hash)) && state.LastError == os.ErrDeadlineExceeded.Error() && state.BanScore == 0 && closes == 1 && blockRetrySlotOf(p) == nil,
 			"written=%d lastError=%q ban=%d closes=%d slot=%v, want the whole frame, the deadline error, no ban, one Close, no slot", len(written), state.LastError, state.BanScore, closes, blockRetrySlotOf(p) != nil)
+		requireEqual(t, conn.socketCalls(), [3]int{2, 2, 1}, "write deadlines, writes and closes of the late complete write and the refused re-request")
 		requireEqual(t, slot.phase, blockRetryWaiting, "phase of the slot whose late complete write failed")
 		requireEqual(t, slot.ctx.Err(), context.Canceled, "context of the slot whose late complete write failed")
 		requireReturned(t, lifecycleClose(p.service), "Close")
@@ -988,26 +1042,31 @@ func TestBlockRetrySend(t *testing.T) {
 		conn.writeHook = func([]byte) (int, error) { return 0, syscall.EPIPE }
 		p.bumpBan(2, "score before the failed optional frame")
 		p.service.sendDAPrefetchPlan(map[string]*peer{p.addr(): p}, node.DARelayPrefetchPlan{DAID: daRelayTestID(1), PeerKey: p.addr(), Indexes: []uint16{0}})
+		conn.clearWriteHook()
 		leases := (&imageTestFixture{s: p.service}).leases
 		before, notify, receiveStart := leases(), make(chan struct{}), time.Now()
 		slot := armBlockRetrySlot(t, p, hash, notify, receiveStart)
+		defer joinBlockRetrySlot(p, slot)
 		requireBlockRetrySlot(t, p, slot, hash, receiveStart.Add(30*time.Second), blockRetryWaiting, "WAITING slot before the release")
 		requireEqual(t, leases(), before+1, "Service leases with the slot armed")
 		close(notify)
 		waitBlockRetryDone(t, slot, "refusal after the terminal write")
+		waitRetryBarrier(t, p)
+		require(t, !directRetry(t, p, hash), "re-request after the failed optional frame completed a send")
 		p.retryMu.Lock()
 		current, phase := p.retry, slot.phase
 		p.retryMu.Unlock()
 		requireEqual(t, slot.ctx.Err(), context.Canceled, "context of the slot whose waiter was refused")
-		state := p.snapshotState()
-		require(t, current == nil && phase == blockRetryWaiting && conn.socketCalls() == [3]int{1, 1, 0} && state.LastError == "da prefetch send failed: broken pipe" && state.BanScore == 2 && leases() == before,
-			"slot=%v phase=%d socket calls=%v lastError=%q ban=%d leases=%d, want no slot, WAITING, the first frame's one deadline and one write, no Close, the first frame's diagnostic, score 2, %d leases", current != nil, phase, conn.socketCalls(), state.LastError, state.BanScore, leases(), before)
+		state, calls, gotLeases := p.snapshotState(), conn.socketCalls(), leases()
+		require(t, current == nil && phase == blockRetryWaiting && calls == [3]int{1, 1, 0} && state.LastError == "da prefetch send failed: broken pipe" && state.BanScore == 2 && gotLeases == before,
+			"slot=%v phase=%d socket calls=%v lastError=%q ban=%d leases=%d, want no slot, WAITING, the first frame's one deadline and one write, no Close, the first frame's diagnostic, score 2, %d leases", current != nil, phase, calls, state.LastError, state.BanScore, gotLeases, before)
 		requireReturned(t, lifecycleClose(p.service), "Close")
 	})
 	t.Run("refused_waiter_stops_timer", func(t *testing.T) {
 		p, conn := blockRetryPeer(blockRetryService(t, nil), "block-retry-peer")
 		conn.writeHook = func([]byte) (int, error) { return 0, syscall.EPIPE }
 		requireEqual[error](t, p.sendOptional(messageGetAddr, nil), syscall.EPIPE, "optional frame failed by the connection")
+		conn.clearWriteHook()
 		require(t, p.service.acquireWork(), "Service work lease for the waiter")
 		p.service.lifecycleMu.Lock()
 		parent := p.service.ctx
@@ -1020,6 +1079,7 @@ func TestBlockRetrySend(t *testing.T) {
 		timer := time.NewTimer(time.Hour)
 		defer timer.Stop()
 		go p.runBlockRetry(slot, timer)
+		defer joinBlockRetrySlot(p, slot)
 		waitBlockRetryDone(t, slot, "refused waiter")
 		waitRetryBarrier(t, p)
 		require(t, !timer.Stop(), "deadline timer still armed after the refused waiter exited")
@@ -1040,6 +1100,7 @@ func TestBlockRetrySend(t *testing.T) {
 				defer unlock()
 				publish := func() {
 					requireEqual(t, p.writeOutboundFrame(messageGetAddr, nil, time.Time{}, true), io.ErrShortWrite, "partial optional header under the held writer")
+					conn.clearWriteHook()
 				}
 				if !parkedFirst {
 					publish()
@@ -1099,17 +1160,24 @@ func TestBlockRetrySend(t *testing.T) {
 	t.Run("terminal_after_entry_check_still_sends", func(t *testing.T) {
 		h := newTestHarness(t, 1, "127.0.0.1:0", nil)
 		p, conn := blockRetryPeer(blockRetryService(t, h.service), "block-retry-peer")
+		waited, sent, sentJoined := make(chan struct{}), make(chan bool, 1), false
+		defer func() {
+			if !sentJoined {
+				joinChannel(sent)
+			}
+		}()
 		p.writeMu.Lock()
 		unlock := sync.OnceFunc(p.writeMu.Unlock)
 		defer unlock()
-		waited, sent := make(chan struct{}), make(chan bool, 1)
 		ctx := &imageUnwindHookCtx{imageHookCtx: newImageHookCtx(), onDone: func() { close(waited) }}
 		slot := &blockRetrySlot{hash: hash, ctx: ctx, deadline: time.Now().Add(time.Hour)}
 		go func() { sent <- p.sendBlockRetry(slot) }()
 		requireChannelClosed(t, waited, "direct retry waiting for the held writer")
 		latchDAHarness(t, h, newTestHarness(t, 2, "127.0.0.1:0", nil))
 		unlock()
-		require(t, awaitImageResult(t, sent, "direct retry after the engine latch"), "direct retry did not complete after an engine latch set past its entry check")
+		ok := awaitImageResult(t, sent, "direct retry after the engine latch")
+		sentJoined = true
+		require(t, ok, "direct retry did not complete after an engine latch set past its entry check")
 		written, closes := conn.snapshot()
 		require(t, bytes.Equal(written, blockRetryFrame(hash)) && closes == 0 && slot.phase == blockRetrySent, "written=%x closes=%d phase=%d, want one getdata frame, no Close, SENT", written, closes, slot.phase)
 		requireReturned(t, lifecycleClose(p.service), "Close")
@@ -1439,6 +1507,7 @@ func testBlockRetryRetirementUnwind(t *testing.T, hash [32]byte, tc blockRetryRe
 	} else {
 		notify := make(chan struct{})
 		slot = armBlockRetrySlot(t, p, hash, notify, time.Now())
+		defer joinBlockRetrySlot(p, slot)
 		close(notify)
 		waitBlockRetryDone(t, slot, "waiter that exits in the body retirement")
 		waitRetryBarrier(t, p)
