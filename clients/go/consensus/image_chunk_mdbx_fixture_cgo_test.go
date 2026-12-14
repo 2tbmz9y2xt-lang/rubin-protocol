@@ -340,8 +340,7 @@ func TestImageChunkFixtureDamage(t *testing.T) {
 							return e
 						})
 						logicalMDBXAssert(t, err == nil, "paired leaf deletion %v", err)
-						other := i ^ 1
-						if bad != "absent pair" {
+						if other := i ^ 1; bad != "absent pair" {
 							w.raw(t, sites[other], before.rows[(other-8)*2+1][lo-1].Value)
 						}
 					} else {
@@ -522,9 +521,16 @@ func TestImageChunkFixtureLifetime(t *testing.T) {
 		busy          bool
 		state, reason string
 	}{
-		{0, true, "CLOSE_BLOCKED", ""}, {9, false, "CLOSED", ""}, {9, true, "CLOSE_BLOCKED", ""}, {10, false, "POISONED_THREAD", ""},
-		{9, false, "CLOSED", "image_semantics"}, {9, false, "CLOSED", "image_root"},
-		{9, false, "CLOSED", "panic"}, {9, false, "CLOSED", "Goexit"}, {10, false, "POISONED_THREAD", "panic"}, {10, false, "POISONED_THREAD", "Goexit"},
+		{0, true, "CLOSE_BLOCKED", ""},
+		{9, false, "CLOSED", ""},
+		{9, true, "CLOSE_BLOCKED", ""},
+		{10, false, "POISONED_THREAD", ""},
+		{9, false, "CLOSED", "image_semantics"},
+		{9, false, "CLOSED", "image_root"},
+		{9, false, "CLOSED", "panic"},
+		{9, false, "CLOSED", "Goexit"},
+		{10, false, "POISONED_THREAD", "panic"},
+		{10, false, "POISONED_THREAD", "Goexit"},
 	} {
 		t.Run(fmt.Sprint(tc.mode, tc.busy, tc.reason), func(t *testing.T) {
 			w, first := newChunkInput(t, chunkSeed(), "archive", 1, false)
@@ -601,8 +607,7 @@ func TestImageChunkFixtureClaim(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			gctx := &imageEntryGuardCtx{Context: ctx, held: &w.view.held}
-			reads, protected, writes, aborts, polls := 0, 0, 0, 0, 0
-			var projected uint64
+			reads, protected, writes, aborts, polls, projected := 0, 0, 0, 0, 0, uint64(0)
 			if name == "cancel" {
 				w.view.onProt = cancel
 				gctx.onErr = func() {
@@ -688,11 +693,16 @@ func TestImageChunkFixtureNativeGrant(t *testing.T) {
 			name                           string
 			old, next, passes, work, bytes uint64
 		}{
-			{"credit", old, next, 5, g, normal.NativeBytes}, {"passes", old, next, 4, g, normal.NativeBytes},
-			{"work", old, next, normal.Passes, g - 1, normal.NativeBytes}, {"refusal", old, next, normal.Passes, g, normal.NativeBytes},
-			{"old", old - 1, next, normal.Passes, g, normal.NativeBytes}, {"candidate", old, next - 1, normal.Passes, g, normal.NativeBytes},
-			{"large old", full - 10, full, normal.Passes, full, normal.NativeBytes}, {"sum", old, full, normal.Passes, full, full},
-			{"grant", old, full / 3, normal.Passes, full, full}, {"scaled", 1 << 46, 1 << 47, normal.Passes, full, full},
+			{"credit", old, next, 5, g, normal.NativeBytes},
+			{"passes", old, next, 4, g, normal.NativeBytes},
+			{"work", old, next, normal.Passes, g - 1, normal.NativeBytes},
+			{"refusal", old, next, normal.Passes, g, normal.NativeBytes},
+			{"old", old - 1, next, normal.Passes, g, normal.NativeBytes},
+			{"candidate", old, next - 1, normal.Passes, g, normal.NativeBytes},
+			{"large old", full - 10, full, normal.Passes, full, normal.NativeBytes},
+			{"sum", old, full, normal.Passes, full, full},
+			{"grant", old, full / 3, normal.Passes, full, full},
+			{"scaled", 1 << 46, 1 << 47, normal.Passes, full, full},
 		} {
 			t.Run(fmt.Sprint(n, tc.name), func(t *testing.T) {
 				w := newChunk(t, []UTXOImageEntry{chunkEntry(0), chunkEntry(4), chunkEntry(6), chunkEntry(7)}, "pruned")

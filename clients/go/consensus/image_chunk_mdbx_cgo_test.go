@@ -27,18 +27,21 @@ import (
 )
 
 const (
-	chunkOld     = "LOCAL_RESOURCE_UNAVAILABLE(recovery_artifact)"
-	chunkCap     = "LOCAL_RESOURCE_UNAVAILABLE(storage_capacity)"
-	chunkBad     = "TERMINAL_LOCAL_INVARIANT(evidence)"
-	chunkCorrupt = "TERMINAL_STORE_INTEGRITY(canonical)"
-	chunkStale   = "STALE_LOCAL_PLAN"
-	chunkBusy    = "LOCAL_RESOURCE_UNAVAILABLE(storage_concurrency)"
+	chunkOld         = "LOCAL_RESOURCE_UNAVAILABLE(recovery_artifact)"
+	chunkCap         = "LOCAL_RESOURCE_UNAVAILABLE(storage_capacity)"
+	chunkBad         = "TERMINAL_LOCAL_INVARIANT(evidence)"
+	chunkCorrupt     = "TERMINAL_STORE_INTEGRITY(canonical)"
+	chunkStale       = "STALE_LOCAL_PLAN"
+	chunkBusy        = "LOCAL_RESOURCE_UNAVAILABLE(storage_concurrency)"
+	chunkPrefixBytes = 5242880 + 33 + 4*512
+	chunkPrefixWork  = 8192 + 2 + 4
+	chunkOneBytes    = chunkPrefixBytes + 256 + 89 + 161 + 1024*292 + 178 + 1048576
+	chunkOneWork     = chunkPrefixWork + 304 + 89 + 161 + 128*292 + 712 + 262144
 )
 
 var chunkCommand = [12]byte{'u', 't', 'x', 'o', 'i', 'm', 'g'}
 
 func chunkKey(e UTXOImageEntry) [36]byte { return [36]byte(btUTXOKey(0, e.Outpoint)[8:]) }
-
 func chunkBytes(e UTXOImageEntry) []byte {
 	op, v := e.Outpoint, e.Entry
 	b := binary.LittleEndian.AppendUint32(op.Txid[:], op.Vout)
@@ -54,8 +57,7 @@ type chunkTree struct {
 }
 
 func chunkOracle(entries []UTXOImageEntry) *chunkTree {
-	node := &chunkTree{size: len(entries)}
-	domain := []byte("RUBIN_UTXO_TREE_V1")
+	node, domain := &chunkTree{size: len(entries)}, []byte("RUBIN_UTXO_TREE_V1")
 	if len(entries) == 0 {
 		node.child.Digest = sha3.Sum256(append(domain, 0))
 		return node
@@ -64,12 +66,10 @@ func chunkOracle(entries []UTXOImageEntry) *chunkTree {
 	if len(entries) == 1 {
 		node.child.ID = mdbx.TreeNodeIDV1{Kind: 1, Depth: 288, RoutingKey: key}
 		node.child.Digest = sha3.Sum256(append(append(domain, 1), chunkBytes(entries[0])...))
-		node.suffix = binary.BigEndian.AppendUint16(key[:], 0)
-		node.value = node.child.Digest[:]
+		node.suffix, node.value = binary.BigEndian.AppendUint16(key[:], 0), node.child.Digest[:]
 		return node
 	}
-	last := chunkKey(entries[len(entries)-1])
-	d := uint16(0)
+	last, d := chunkKey(entries[len(entries)-1]), uint16(0)
 	for (key[d/8]^last[d/8])&(128>>(d%8)) == 0 {
 		d++
 	}
@@ -265,8 +265,7 @@ func (w *chunkWorld) image(t *testing.T) chunkSnapshot {
 }
 
 func (w *chunkWorld) expected(n int) (ImageCheckpointV1, []mdbx.PrefixRow, []mdbx.PrefixRow) {
-	cp, rows := w.initial, make([]mdbx.PrefixRow, n)
-	var nodes []mdbx.PrefixRow
+	cp, rows, nodes := w.initial, make([]mdbx.PrefixRow, n), []mdbx.PrefixRow(nil)
 	for i, e := range w.entries[:n] {
 		raw, k := chunkBytes(e), chunkKey(e)
 		rows[i], cp.LastKey = mdbx.PrefixRow{Key: k[:], Value: raw[36:]}, &k
@@ -356,8 +355,7 @@ func (d chunkDeployments) PublishedSimplicityDeployments() ([]SimplicityDeployme
 func chunkDeploymentSet(t *testing.T, before func()) chunkDeployments {
 	chain := testHashByte(0x11)
 	set := []SimplicityDeploymentDescriptor{liveValidDescriptor(chain, 100), liveValidDescriptor(chain, 1), liveValidDescriptor(chain, 2), liveValidDescriptor(chain, 3)}
-	set[1].WitnessABIVersion = 2
-	set[2].ChainID[0]++
+	set[1].WitnessABIVersion, set[2].ChainID[0] = 2, set[2].ChainID[0]+1
 	set[3].DAReferenceSchemaHash[0]++
 	anchor, err := SimplicityDeploymentSetAnchor(chain, set)
 	logicalMDBXAssert(t, err == nil, "deployment anchor %v", err)
@@ -372,8 +370,7 @@ func TestImageChunkPrefix(t *testing.T) {
 				vault.Entry.CovenantType, vault.Entry.CovenantData = 0x101, testMaxVaultCovData()
 				logicalMDBXAssert(t, len(vault.Entry.CovenantData) == 33188 && bytes.Equal(chunkBytes(vault)[46:49], []byte{253, 164, 129}), "vault width")
 				entries := []UTXOImageEntry{chunkEntry(0), chunkSimp(254), chunkSimp(255), chunkEntry(256), vault, chunkEntry(math.MaxUint32), chunkEntry(0), chunkEntry(math.MaxUint32)}
-				entries[0].Entry.CovenantData[0] = 2
-				entries[3].Entry.CreatedByCoinbase, entries[3].Entry.CreationHeight = true, 720
+				entries[0].Entry.CovenantData[0], entries[3].Entry.CreatedByCoinbase, entries[3].Entry.CreationHeight = 2, true, 720
 				entries[6].Outpoint.Txid[31], entries[7].Outpoint.Txid = 1, testHashByte(255)
 				w, seen, deploy := newChunk(t, entries, mode), []uint64{}, 0
 				w.cfg.Rotation = testImageRotation{createFn: func(h uint64) *NativeSuiteSet {
@@ -698,23 +695,30 @@ func TestImageChunkScalars(t *testing.T) {
 	w.reject(t, t.Context(), in, chunkOld, "image_range", 0)
 	base := make([]byte, 185)
 	copy(base, in.payload[:120])
-	base[8]++
-	base[120] = 1
+	base[8], base[120] = base[8]+1, 1
 	for _, tc := range []struct {
 		name         string
 		size, offset int
 		patch        []byte
 		want         string
 	}{
-		{"short query", 119, 0, nil, "image_encoding"}, {"missing count", 123, 0, nil, "image_encoding"},
-		{"short entry span", 184, 0, nil, "image_count"}, {"minimal span", 185, 0, nil, "image_identity"},
-		{"started data", 185, 170, []byte{15}, "image_encoding"}, {"nonminimal", 187, 170, []byte{253}, "image_encoding"},
-		{"excess data", 185, 170, []byte{254, 1, 0, 1}, "image_encoding"}, {"coinbase flag", 185, 179, []byte{2}, "image_encoding"},
-		{"predecessor flag", 185, 180, []byte{2}, "image_encoding"}, {"truncated predecessor", 185, 180, []byte{1}, "image_encoding"},
-		{"truncated flag", 185, 170, []byte{5}, "image_encoding"}, {"trailing", 186, 0, nil, "image_encoding"},
-		{"edge span", 218, 183, []byte{1}, "image_count"}, {"last depth", 219, 183, []byte{1, 0, 1, 31}, "image_identity"},
+		{"short query", 119, 0, nil, "image_encoding"},
+		{"missing count", 123, 0, nil, "image_encoding"},
+		{"short entry span", 184, 0, nil, "image_count"},
+		{"minimal span", 185, 0, nil, "image_identity"},
+		{"started data", 185, 170, []byte{15}, "image_encoding"},
+		{"nonminimal", 187, 170, []byte{253}, "image_encoding"},
+		{"excess data", 185, 170, []byte{254, 1, 0, 1}, "image_encoding"},
+		{"coinbase flag", 185, 179, []byte{2}, "image_encoding"},
+		{"predecessor flag", 185, 180, []byte{2}, "image_encoding"},
+		{"truncated predecessor", 185, 180, []byte{1}, "image_encoding"},
+		{"truncated flag", 185, 170, []byte{5}, "image_encoding"},
+		{"trailing", 186, 0, nil, "image_encoding"},
+		{"edge span", 218, 183, []byte{1}, "image_count"},
+		{"last depth", 219, 183, []byte{1, 0, 1, 31}, "image_identity"},
 		{"past depth", 219, 183, []byte{1, 0, 1, 32}, "image_encoding"},
-		{"entries", 2097152, 120, []byte{71, 146}, "image_count"}, {"edges", 10011, 183, []byte{33, 1}, "image_count"},
+		{"entries", 2097152, 120, []byte{71, 146}, "image_count"},
+		{"edges", 10011, 183, []byte{33, 1}, "image_count"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			in.payload = make([]byte, tc.size)
@@ -767,8 +771,7 @@ func TestImageChunkCorrelation(t *testing.T) {
 		for _, name := range slices.Sorted(maps.Keys(fields)) {
 			t.Run(fmt.Sprint(name, typed), func(t *testing.T) {
 				in = w.input(t, 0, 1, typed)
-				in.interval.Terminal = name != "id"
-				in.payload[160] += boolByte(name != "id")
+				in.interval.Terminal, in.payload[160] = name != "id", in.payload[160]+boolByte(name != "id")
 				w.cfg.ReplyContext = original
 				field := reflect.ValueOf(fields[name]).Elem()
 				field.SetUint(map[bool]uint64{true: 1, false: field.Uint() + 1}[name == "limit"])
@@ -914,7 +917,6 @@ type chunkOuterContext struct {
 }
 
 func (c chunkOuterContext) Done() <-chan struct{} { c.run(); return make(chan struct{}) }
-
 func TestImageChunkPreflight(t *testing.T) {
 	w, in := newChunkInput(t, chunkSeed(), "pruned", 1, false)
 	other, before := newChunk(t, chunkSeed(), "pruned"), w.image(t)
@@ -926,8 +928,7 @@ func TestImageChunkPreflight(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
 			c, s, v, cfg := t.Context(), w.store, ReplayHeaderCandidateView148V1(w.view), w.cfg
-			ptr, kind, res, cause := &cfg, mdbx.LaneOperation, chunkBad, errImageEntryInvalidArg
-			var out ImageChunkOutcomeV1
+			ptr, kind, res, cause, out := &cfg, mdbx.LaneOperation, chunkBad, errImageEntryInvalidArg, ImageChunkOutcomeV1{}
 			if target := map[string]any{"context": &c, "store": &s, "view": &v, "choice": &cfg.Choice, "window": &cfg.Window, "config": &ptr}[field]; target != nil {
 				reflect.ValueOf(target).Elem().SetZero()
 			}
@@ -999,16 +1000,7 @@ func TestImageChunkPreflight(t *testing.T) {
 	})
 	logicalMDBXAssert(t, err == nil, "lane restoration %v", err)
 }
-
 func chunkGrant(p, old, next uint64) uint64 { return 7*p + 6*(2*p+1) + 21 + 3*(3*old+next+4*p+4) }
-
-const (
-	chunkPrefixBytes = 5242880 + 33 + 4*512
-	chunkPrefixWork  = 8192 + 2 + 4
-	chunkOneBytes    = chunkPrefixBytes + 256 + 89 + 161 + 1024*292 + 178 + 1048576
-	chunkOneWork     = chunkPrefixWork + 304 + 89 + 161 + 128*292 + 712 + 262144
-)
-
 func TestImageChunkBounds(t *testing.T) {
 	w, in := newChunkInput(t, chunkSeed()[:1], "pruned", 1, true)
 	reply := imageProofReply(t, "singleton", in.payload)
@@ -1275,8 +1267,7 @@ func TestImageChunkGuard(t *testing.T) {
 	w.view.version++
 	scalar, identity, proof := in, w.input(t, 0, 3, false), w.input(t, 0, 3, false)
 	scalar.payload = scalar.payload[:119]
-	identity.payload[8]++
-	proof.payload[160]++
+	identity.payload[8], proof.payload[160] = identity.payload[8]+1, proof.payload[160]+1
 	for i, bad := range []chunkInput{scalar, identity, proof, in} {
 		out := w.reject(t, t.Context(), bad, chunkStale, "", 0)
 		logicalMDBXAssert(t, errors.Is(out.Cause, errImageEntryStaleView) && lookups == 0, "view before %s", []string{"scalar", "identity", "proof", "future"}[i])
@@ -1357,7 +1348,6 @@ func TestImageChunkClaim(t *testing.T) {
 type chunkPure int
 
 func (chunkPure) IsOpenV1() bool { panic("unrelated token") }
-
 func TestImageChunkLifetime(t *testing.T) {
 	for _, closeAtRelease := range []bool{false, true} {
 		w, in := newChunkInput(t, chunkSeed(), "pruned", 1, true)
@@ -1444,8 +1434,7 @@ func TestImageChunkContended(t *testing.T) {
 	for _, closeLane := range []bool{false, true} {
 		w, in := newChunkInput(t, chunkSeed()[:map[bool]int{true: 1, false: 3}[closeLane]], "archive", 1, true)
 		pre, alias, views := w.image(t), *w.cfg.Session, 0
-		entered, release := make(chan struct{}), make(chan struct{})
-		first, timedOut := ImageChunkOutcomeV1{}, false
+		entered, release, first, timedOut := make(chan struct{}), make(chan struct{}), ImageChunkOutcomeV1{}, false
 		gate := sync.OnceFunc(func() { close(release) })
 		pause := func() {
 			close(entered)
@@ -1504,8 +1493,7 @@ func TestImageChunkContended(t *testing.T) {
 
 func (w *chunkWorld) unwind(t *testing.T, in chunkInput, point string, exit bool) func() {
 	t.Helper()
-	var raised any
-	returned, calls := false, 0
+	raised, returned, calls := any(nil), false, 0
 	stop := func() {
 		calls++
 		if exit {
