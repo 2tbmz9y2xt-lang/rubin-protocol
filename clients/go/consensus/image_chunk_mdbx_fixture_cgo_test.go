@@ -4,6 +4,7 @@ package consensus
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -63,9 +64,7 @@ func (w *chunkWorld) retained(t *testing.T, alias ImagePrefixSessionV1, cp Image
 	calls := 0
 	next := w.store.View(func(*mdbx.Reader) error { calls++; return nil })
 	logicalMDBXAssert(t, one == live && two == live && (match == nil) == live && (copyMatch == nil) == live, "live %t %t lineage %v %v", one, two, match, copyMatch)
-	if !live {
-		logicalMDBXAssert(t, errors.Is(match, errImageSessionInvalid) && errors.Is(copyMatch, errImageSessionInvalid), "lineage cause")
-	}
+	logicalMDBXAssert(t, live || errors.Is(match, errImageSessionInvalid) && errors.Is(copyMatch, errImageSessionInvalid), "lineage cause")
 	released := open && next == nil || !open && any(want) == any(next)
 	logicalMDBXAssert(t, open == w.store.IsOpenV1() && calls == int(boolByte(open)) && released, "next view calls %d %v want %v", calls, next, want)
 }
@@ -82,10 +81,7 @@ type chunkRead struct {
 // Raw checks avoid reading through a recorded native width failure.
 func (w *chunkWorld) damagedImage(t *testing.T, tc chunkRead, original chunkSnapshot) {
 	t.Helper()
-	omit := []byte(nil)
-	if tc.site.rank == 0 {
-		omit = tc.site.key
-	}
+	omit := map[uint8][]byte{0: tc.site.key}[tc.site.rank]
 	logicalMDBXAssert(t, reflect.DeepEqual(original.meta, w.snapshot(t, omit)), "metadata or row count changed")
 	for i, rows := range original.rows {
 		for _, row := range rows {
@@ -128,10 +124,7 @@ func (w *chunkWorld) readFailure(t *testing.T, lo int, tc chunkRead) {
 	if tc.excluded || tc.site.name == "entry" || (tc.site.key == nil && tc.armed.name == "entry") {
 		in.interval.Entries[0].Entry.CreationHeight = 721
 	}
-	scenario := tc.scenario
-	if scenario == 0 {
-		scenario = map[bool]mdbx.SelectedDamageScenario{false: mdbx.SelectedDamageProbeOnly, true: mdbx.SelectedDamageGetEIO}[tc.armed.key != nil]
-	}
+	scenario := cmp.Or(tc.scenario, map[bool]mdbx.SelectedDamageScenario{false: mdbx.SelectedDamageProbeOnly, true: mdbx.SelectedDamageGetEIO}[tc.armed.key != nil])
 	var out ImageChunkOutcomeV1
 	ev, err := mdbx.FixtureSelectedDamage(w.store, w.owner, scenario, tc.armed.rank, tc.armed.key, func() { out = w.attempt(t.Context(), in) })
 	clean := tc.scenario == 0 && tc.width == nil
@@ -245,11 +238,8 @@ func TestImageChunkFixtureControl(t *testing.T) {
 					seed()
 				} else {
 					origin := cp.OriginalSourceIntent
-					if name == "choice base" {
-						origin.Base.BlockHash[0]++
-					} else {
-						origin.Context.LawPinDigest[0]++
-					}
+					origin.Base.BlockHash[0] += boolByte(name == "choice base")
+					origin.Context.LawPinDigest[0] += boolByte(name == "choice law")
 					w.cfg.Choice = NewImageChunkChoiceV1(origin.Base, origin.Context)
 				}
 				tc.result, tc.cause = chunkStale, errImageSessionInvalid
@@ -386,6 +376,14 @@ type chunkOuterContext struct {
 
 func (c chunkOuterContext) Done() <-chan struct{} { c.run(); return make(chan struct{}) }
 
+func (w *chunkWorld) checkChoice(t *testing.T, copied ImageChunkChoiceV1) {
+	t.Helper()
+	logicalMDBXAssert(t, copied == w.cfg.Choice && !copied.Excluded() && !w.cfg.Choice.Excluded(), "choice changed or excluded after storage failure")
+	fresh := newChunk(t, w.entries, "retry")
+	fresh.cfg.Choice = copied
+	fresh.commit(t, 0, 1, true)
+}
+
 func TestImageChunkFixtureCrossing(t *testing.T) {
 	for _, hi := range []int{2, 3} {
 		control := seededChunk(t, 1, false)
@@ -405,7 +403,7 @@ func TestImageChunkFixtureCrossing(t *testing.T) {
 			t.Run(fmt.Sprint(tc.name, hi), func(t *testing.T) {
 				w := newChunk(t, chunkSeed(), "pruned")
 				cp := *w.commit(t, 0, 1, false).Checkpoint
-				pre, alias := w.image(t), *w.cfg.Session
+				pre, alias, choice := w.image(t), *w.cfg.Session, w.cfg.Choice
 				in := w.input(t, 1, hi, true)
 				var out, outer ImageChunkOutcomeV1
 				var ev mdbx.SelectedDamageEvidence
@@ -421,9 +419,7 @@ func TestImageChunkFixtureCrossing(t *testing.T) {
 							if site == 3 {
 								written, atWrite = true, gets
 							}
-							if site == 1 {
-								gets++
-							}
+							gets += uint64(boolByte(site == 1))
 							if written {
 								protected = protected && w.view.held.Load() && !alias.IsValid()
 							}
@@ -437,6 +433,7 @@ func TestImageChunkFixtureCrossing(t *testing.T) {
 					run()
 				}
 				w.retained(t, alias, cp, false, false, out.Err)
+				w.checkChoice(t, choice)
 				spent := w.attempt(t.Context(), in)
 				p, r := w.view.counts()
 				logicalMDBXAssert(t, calls == 1 && err == nil && ev.Commits == 1 && ev.BeginRead == 1 && ev.ReadGets > 0 && armErr == nil && obs.Gets == gets && gets-atWrite >= ev.ReadGets && written && protected && p == 2 && r == 2 && !w.view.held.Load() && mdbx.FixtureReservationLive(w.owner) == 0, "crossing %+v %v probe %v", ev, err, armErr)
@@ -481,11 +478,9 @@ func TestImageChunkFixturePoll(t *testing.T) {
 		var out ImageChunkOutcomeV1
 		n := 0
 		_, err := mdbx.FixturePairReadObservation(w.store, func(site uint32) {
-			if site == 1 {
-				n++
-				if n == at {
-					cancel()
-				}
+			n += int(boolByte(site == 1))
+			if site == 1 && n == at {
+				cancel()
 			}
 		}, func() { out = w.attempt(ctx, in) })
 		cancel()
@@ -516,7 +511,7 @@ func TestImageChunkFixtureNativeFailure(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newChunk(t, chunkSeed(), "archive")
-			pre, alias := w.image(t), *w.cfg.Session
+			pre, alias, choice := w.image(t), *w.cfg.Session, w.cfg.Choice
 			in := w.input(t, 0, 2, true)
 			var out ImageChunkOutcomeV1
 			run := func() { out = w.attempt(t.Context(), in) }
@@ -529,6 +524,7 @@ func TestImageChunkFixtureNativeFailure(t *testing.T) {
 				ev, err = mdbx.FixtureSelectedDamage(w.store, w.owner, tc.scenario, 0, tc.key, run)
 			}
 			w.retained(t, alias, w.initial, false, false, out.Err)
+			w.checkChoice(t, choice)
 			p, r := w.view.counts()
 			logicalMDBXAssert(t, err == nil && ev.Faults+uint64(drift) == 1 && ev.Commits == 0 && p == int(boolByte(tc.name != "begin")) && r == p && !w.view.held.Load() && mdbx.FixtureReservationLive(w.owner) == 0, "fault %+v %v", ev, err)
 			logicalMDBXAssert(t, out.Stage == tc.stage && out.Index == -1 && out.Truth == mdbx.CommitTruthOld && out.CanonicalTruth == "OLD" && out.Result == tc.result && out.Checkpoint == nil && out.Session == nil && out.Diagnostic == "" && !out.Terminal && out.AfterBaseSupply == nil, "definite failure %+v", out)
@@ -569,7 +565,7 @@ func TestImageChunkFixtureLifetime(t *testing.T) {
 			default:
 				in.interval = nil
 			}
-			pre, alias := w.image(t), *w.cfg.Session
+			pre, alias, choice := w.image(t), *w.cfg.Session, w.cfg.Choice
 			var out ImageChunkOutcomeV1
 			var arm error
 			observed := false
@@ -593,7 +589,7 @@ func TestImageChunkFixtureLifetime(t *testing.T) {
 			t.Cleanup(dispose)
 			w.retained(t, alias, cp, false, false, out.Err)
 			p, r := w.view.counts()
-			logicalMDBXAssert(t, err == nil && state == tc.state && p == 1+int(boolByte(tc.reason != "")) && p == r && !w.view.held.Load() && mdbx.FixtureReservationLive(w.owner) == 0, "native lifetime %s %v guard %d/%d", state, err, p, r)
+			logicalMDBXAssert(t, err == nil && state == tc.state && choice == w.cfg.Choice && choice.Excluded() == (tc.reason == "image_semantics") && w.cfg.Choice.Excluded() == choice.Excluded() && p == 1+int(boolByte(tc.reason != "")) && p == r && !w.view.held.Load() && mdbx.FixtureReservationLive(w.owner) == 0, "native lifetime %s %v guard %d/%d", state, err, p, r)
 			raw, result := out.Err, chunkOld
 			if tc.busy {
 				busy := chunkEngine(t, raw, mdbx.EngineConcurrency, "close", -30778)
@@ -604,7 +600,7 @@ func TestImageChunkFixtureLifetime(t *testing.T) {
 			case 9:
 				checkChunkOld(t, out, result, tc.reason)
 				parts := genesisMDBXCauses(raw)
-				logicalMDBXAssert(t, arm == nil && observed == (tc.reason != "") && w.cfg.Choice.Excluded() == (tc.reason == "image_semantics"), "abort claim %t %v", observed, arm)
+				logicalMDBXAssert(t, arm == nil && observed == (tc.reason != ""), "abort claim %t %v", observed, arm)
 				logicalMDBXAssert(t, len(parts) == 2 && parts[0].Error() == "IMAGE chunk planner decision" && any(out.Cause) == any(cause) && out.Decision == "", "joined abort %v", parts)
 				btfAbortResult(t, raw, 9, parts[0])
 			case 10:
@@ -625,7 +621,7 @@ func TestImageChunkFixtureClaim(t *testing.T) {
 	for _, name := range []string{"commit", "funding", "panic", "cancel", "stale"} {
 		t.Run(name, func(t *testing.T) {
 			w := newChunk(t, chunkSeed()[:1], "pruned")
-			pre, alias := w.image(t), *w.cfg.Session
+			pre, alias, choice := w.image(t), *w.cfg.Session, w.cfg.Choice
 			in := w.input(t, 0, 1, true)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -654,12 +650,8 @@ func TestImageChunkFixtureClaim(t *testing.T) {
 					ok = ok && alias.IsValid() && w.cfg.Session.IsValid()
 					return
 				}
-				if site == 1 {
-					protected++
-				}
-				if site == 4 || site == 5 {
-					aborts++
-				}
+				protected += int(boolByte(site == 1))
+				aborts += int(boolByte(site == 4 || site == 5))
 				ok = ok && h && alias.IsValid() != claim && w.cfg.Session.IsValid() != claim && w.store.IsOpenV1() && mdbx.FixtureReservationLive(w.owner) >= chunkOneBytes
 				if site == 3 {
 					writes++
@@ -675,7 +667,7 @@ func TestImageChunkFixtureClaim(t *testing.T) {
 			}()
 			w.retained(t, alias, w.initial, !claim, true, nil)
 			p, r := w.view.counts()
-			logicalMDBXAssert(t, reads == 6 && (protected > 0) == claim && aborts == 2 && ok && p == 1 && r == 1 && !w.view.held.Load() && !gctx.errUnderHold.Load() && mdbx.FixtureReservationLive(w.owner) == 0, "claim reads %d protected %d abort %d lifetime %t", reads, protected, aborts, ok)
+			logicalMDBXAssert(t, reads == 6 && (protected > 0) == claim && aborts == 2 && choice == w.cfg.Choice && !choice.Excluded() && !w.cfg.Choice.Excluded() && ok && p == 1 && r == 1 && !w.view.held.Load() && !gctx.errUnderHold.Load() && mdbx.FixtureReservationLive(w.owner) == 0, "claim reads %d protected %d abort %d lifetime %t", reads, protected, aborts, ok)
 			logicalMDBXAssert(t, arm == nil && (raised != nil) == (name == "panic"), "unwind %v arm %v", raised, arm)
 			switch name {
 			case "commit":
