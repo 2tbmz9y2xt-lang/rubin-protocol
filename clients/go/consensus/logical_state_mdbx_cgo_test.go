@@ -1117,7 +1117,7 @@ func imageEntryIntraCensusScan(fset *token.FileSet, files []*ast.File, info *typ
 	for _, file := range files {
 		skip := map[*ast.Ident]bool{}
 		for node := range ast.Preorder(file) {
-			imageEntryMarkNonDotRef(node, skip, file, info)
+			imageEntryMarkNonDotRef(node, skip, info)
 			id, ok := node.(*ast.Ident)
 			if !ok {
 				continue
@@ -1176,7 +1176,7 @@ func imageEntryMarkIdents(skip map[*ast.Ident]bool, ids ...*ast.Ident) {
 	}
 }
 
-func imageEntryMarkNonDotRef(node ast.Node, skip map[*ast.Ident]bool, file *ast.File, info *types.Info) {
+func imageEntryMarkNonDotRef(node ast.Node, skip map[*ast.Ident]bool, info *types.Info) {
 	switch n := node.(type) {
 	case *ast.TypeSwitchStmt:
 		if guard, ok := n.Assign.(*ast.AssignStmt); ok && guard.Tok == token.DEFINE && len(guard.Lhs) == 1 {
@@ -1195,31 +1195,17 @@ func imageEntryMarkNonDotRef(node ast.Node, skip map[*ast.Ident]bool, file *ast.
 	case *ast.FuncDecl:
 		skip[n.Name] = true
 	case *ast.CompositeLit:
-		for _, elem := range n.Elts {
-			if pair, ok := elem.(*ast.KeyValueExpr); ok {
-				if id, bare := pair.Key.(*ast.Ident); bare && imageEntryUnresolvedIdent(id, info) {
-					skip[id] = imageEntryStructLiteral(n, file, info)
+		if typ := info.TypeOf(n); typ != nil {
+			_, fields := typ.Underlying().(*types.Struct)
+			for _, elem := range n.Elts {
+				if pair, ok := elem.(*ast.KeyValueExpr); ok {
+					if id, bare := pair.Key.(*ast.Ident); bare {
+						skip[id] = fields
+					}
 				}
 			}
 		}
 	}
-}
-
-func imageEntryStructLiteral(lit *ast.CompositeLit, file *ast.File, info *types.Info) bool {
-	if t := info.TypeOf(lit); t != nil {
-		_, ok := t.Underlying().(*types.Struct)
-		return ok
-	}
-	if id, ok := lit.Type.(*ast.Ident); ok {
-		for node := range ast.Preorder(file) {
-			if spec, found := node.(*ast.TypeSpec); found && spec.Name.Name == id.Name {
-				_, declared := spec.Type.(*ast.StructType)
-				return declared
-			}
-		}
-	}
-	_, inline := lit.Type.(*ast.StructType)
-	return inline
 }
 
 func imageEntryUnresolvedIdent(id *ast.Ident, uses *types.Info) bool {
@@ -1238,7 +1224,7 @@ func imageEntryExternalFileRef(file *ast.File, uses *types.Info, entryObj types.
 	aliases, dot := imageEntryConsensusImports(file)
 	skip := map[*ast.Ident]bool{}
 	for node := range ast.Preorder(file) {
-		imageEntryMarkNonDotRef(node, skip, file, uses)
+		imageEntryMarkNonDotRef(node, skip, uses)
 		switch n := node.(type) {
 		case *ast.Ident:
 			if uses.Uses[n] == entryObj || (dot && !skip[n] && imageEntryUnresolvedIdent(n, uses)) {
@@ -1261,6 +1247,16 @@ func imageEntryExternalCensus(t *testing.T, fset *token.FileSet, parsed []*ast.F
 			t.Fatalf("image external reference at %s", fset.Position(pos))
 		}
 	}
+}
+
+func imageEntrySampleTypes(fset *token.FileSet, resolve bool, files ...*ast.File) (*types.Info, *types.Package) {
+	info := &types.Info{Types: map[ast.Expr]types.TypeAndValue{}}
+	if resolve {
+		info.Uses, info.Defs = map[*ast.Ident]types.Object{}, map[*ast.Ident]types.Object{}
+	}
+	checker := &types.Config{FakeImportC: true, DisableUnusedImportCheck: true, Error: func(error) {}, Importer: logicalMDBXStubImporter{}}
+	pkg, _ := checker.Check(files[0].Name.Name, fset, files, info)
+	return info, pkg
 }
 
 func TestImageEntryExternalCensusFiltersUnrelatedNames(t *testing.T) {
@@ -1290,6 +1286,7 @@ func checkImageExternalCensus(t *testing.T, name string) {
 		{"dot_import_value_unresolved", "package p\nimport . " + cons + "\nvar _ = EnterImageMDBX\n", false, false, true},
 		{"dot_map_key", "package p\nimport . " + cons + "\nfunc f(){ _ = map[any]int{EnterImageMDBX:1} }", false, false, true},
 		{"dot_named_map_key", "package p\nimport . " + cons + "\ntype values map[any]int\nfunc f(){ _ = values{EnterImageMDBX:1} }", true, false, true},
+		{"dot_local_map_key", "package p\nimport . " + cons + "\ntype values struct{ EnterImageMDBX int }\nfunc f(){ type values map[any]int; _ = values{EnterImageMDBX:1} }", false, false, true},
 		{"dot_map_shadow", "package p\nimport . " + cons + "\nfunc f(){ EnterImageMDBX := 1; _ = map[any]int{EnterImageMDBX:1} }", true, false, false},
 		{"dot_local", "package p\nimport . " + cons + "\nfunc f(x any){ switch EnterImageMDBX := x.(type) {} }", false, false, false},
 		{"dot_rhs", "package p\nimport . " + cons + "\nfunc f(){ switch EnterImageMDBX := any(EnterImageMDBX).(type) {} }", false, false, true},
@@ -1301,12 +1298,9 @@ func checkImageExternalCensus(t *testing.T, name string) {
 		fset := token.NewFileSet()
 		file, err := parser.ParseFile(fset, tc.name+".go", strings.ReplaceAll(tc.src, "EnterImageMDBX", name), 0)
 		logicalMDBXAssert(t, err == nil, "%s parse: %v", tc.name, err)
-		uses := &types.Info{Types: map[ast.Expr]types.TypeAndValue{}, Uses: map[*ast.Ident]types.Object{}, Defs: map[*ast.Ident]types.Object{}}
-		if tc.typeCheck {
-			checker := &types.Config{FakeImportC: true, DisableUnusedImportCheck: true, Error: func(error) {}, Importer: logicalMDBXStubImporter{}}
-			_, _ = checker.Check("p", fset, []*ast.File{file}, uses)
-		}
+		uses, _ := imageEntrySampleTypes(fset, tc.typeCheck, file)
 		if tc.resolve {
+			uses.Uses = map[*ast.Ident]types.Object{}
 			ast.Inspect(file, func(n ast.Node) bool {
 				if id, ok := n.(*ast.Ident); ok && id.Name == name {
 					uses.Uses[id] = sentinelObj
@@ -1339,7 +1333,8 @@ func checkImageIntraCensus(t *testing.T, name string) {
 		{"direct_call_unresolved", "package consensus\nfunc f() { EnterImageMDBX() }\n", false, true},
 		{"func_value_unresolved", "package consensus\nvar _ = EnterImageMDBX\n", false, true},
 		{"map_key_unresolved", "package consensus\nfunc f(){ _ = map[any]int{EnterImageMDBX:1} }", false, true},
-		{"named_map_key_unresolved", "package consensus\ntype values map[any]int\nfunc f(){ _ = values{EnterImageMDBX:1} }", false, true},
+		{"named_map_key", "package consensus\ntype values map[any]int\nfunc f(){ _ = values{EnterImageMDBX:1} }", false, true},
+		{"named_map_key_unresolved", "package consensus\ntype values struct{ EnterImageMDBX int }\nfunc f(){ type values map[any]int; _ = values{EnterImageMDBX:1} }", false, true},
 		{"map_key_shadow", "package consensus\nfunc f(){ EnterImageMDBX := 1; _ = map[any]int{EnterImageMDBX:1} }", true, false},
 		{"switch_local", "package consensus\nfunc f(x any){ switch EnterImageMDBX := x.(type) {case int: _ = EnterImageMDBX} }", true, false},
 		{"switch_local_unresolved", "package consensus\nfunc f(x any){ switch EnterImageMDBX := x.(type) {} }", false, false},
@@ -1352,10 +1347,9 @@ func checkImageIntraCensus(t *testing.T, name string) {
 		fDecl, err1 := parser.ParseFile(fset, imageDormantFiles[name], strings.ReplaceAll(decl, "EnterImageMDBX", name), 0)
 		fUse, err2 := parser.ParseFile(fset, tc.name+".go", strings.ReplaceAll(tc.src, "EnterImageMDBX", name), 0)
 		logicalMDBXAssert(t, err1 == nil && err2 == nil, "%s parse: %v %v", tc.name, err1, err2)
-		info := &types.Info{Uses: map[*ast.Ident]types.Object{}, Defs: map[*ast.Ident]types.Object{}}
+		info, pkg := imageEntrySampleTypes(fset, tc.check, fDecl, fUse)
 		obj := types.Object(types.NewFunc(token.NoPos, nil, name, nil))
 		if tc.check {
-			pkg, _ := (&types.Config{FakeImportC: true, DisableUnusedImportCheck: true, Error: func(error) {}}).Check("consensus", fset, []*ast.File{fDecl, fUse}, info)
 			obj = pkg.Scope().Lookup(name)
 		}
 		_, defs, hit := imageEntryIntraCensusScan(fset, []*ast.File{fDecl, fUse}, info, obj)
