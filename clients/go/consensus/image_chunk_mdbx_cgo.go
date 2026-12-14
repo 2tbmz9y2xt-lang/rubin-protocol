@@ -77,6 +77,7 @@ func (w *imageChunkWindow) debit(d ImageChunkCreditV1) bool {
 }
 
 // ImageChunkLimitsV1 bounds one operation and the prospective per-role prefix.
+// Both row bounds must admit a representable native grant for the counter alone.
 // OldRows and CandidateRows are prequalified upper bounds across both roles'
 // entry and node ranks, including surplus rows and possible crossing images.
 // For n entries in either image, even unfinished, its bound is at least 2*(n+max(0,2*n-1)).
@@ -170,8 +171,8 @@ func AppendImageChunkMDBX(ctx context.Context, store *mdbx.Store, account *mdbx.
 
 // AppendVerifiedImageChunkMDBX requires the unchanged Query and Range of a
 // successful current requester result after correlation, size and proof checks.
-// It checks local shape and cover without reconstructing the absent left proof
-// or wire length. Ownership, publication and retry follow AppendImageChunkMDBX.
+// Payload must cover Expected.ByteLimit. Shape and cover checks infer neither
+// wire length nor left proof. Ownership, publication and retry follow AppendImageChunkMDBX.
 func AppendVerifiedImageChunkMDBX(ctx context.Context, store *mdbx.Store, account *mdbx.OperationAccount, view ReplayHeaderCandidateView148V1, cfg *ImageChunkConfigV1, query UTXOImageQuery, verified *UTXOImageRange) ImageChunkOutcomeV1 {
 	c := imageChunkCall{typed: true, echo: query}
 	if verified != nil {
@@ -211,7 +212,8 @@ func (c *imageChunkCall) validLimits() bool {
 	b := w.initial
 	return allImageChecks(!w.deadline.IsZero(), b.Attempts > 0, b.Bytes > 0, b.Work > 0, b.Retention > 0, b.Passes > 0, b.NativeWork > 0, b.NativeBytes > 0,
 		l.Scratch > 0, l.Scratch <= mdbx.LaneMaxBytes, l.Payload > 0, l.Payload <= utxoImageMaxPayload, l.Entries > 0, l.LogicalBytes > 0, l.Nodes > 0,
-		l.OldRows > 0, l.CandidateRows >= l.OldRows, l.Published > 0, l.Published <= (math.MaxInt-4096)/2048)
+		l.OldRows > 0, l.CandidateRows >= l.OldRows, l.nativeWork(1) != 0, !c.typed || uint64(c.Expected.ByteLimit) <= l.Payload,
+		l.Published > 0, l.Published <= (math.MaxInt-4096)/2048)
 }
 
 // run holds caller funding through native cleanup, release and projection.
@@ -814,22 +816,23 @@ func (c *imageChunkCall) descriptor() (mdbx.TreeImagePublicationV1, error) {
 	}}, nil
 }
 
-// nativeGrant prepays five passes, including complete range drains and both
-// crossing predicates. Byte credit covers two full row spans, copies and hashes
-// per visit plus authority operations. Pair counts are bounded by scalar caps.
+// nativeWork returns zero if five passes exceed the byte grant's integer range.
+// Pair counts are scalar-bounded. For CandidateRows >= OldRows the row cost is 3*C + 9*O.
+func (l ImageChunkLimitsV1) nativeWork(p uint64) uint64 {
+	fixed := 31*p + 39
+	room := ((math.MaxUint64-32*mdbx.MaxMetadataBytes)/(4*65606) - fixed) / 3
+	if l.CandidateRows > room || l.OldRows > (room-l.CandidateRows)/3 {
+		return 0
+	}
+	return fixed + 9*l.OldRows + 3*l.CandidateRows
+}
+
+// nativeGrant prepays both crossing predicates, complete drains and retained bytes.
 func (c *imageChunkCall) nativeGrant(p, authority uint64) bool {
 	o, k := c.Limits.OldRows, c.Limits.CandidateRows
 	prev, next := c.prev.EntryCount, c.next.EntryCount
-	if !allImageChecks(o >= 2*(prev+imageChunkNodes(prev)), k >= 2*(next+imageChunkNodes(next)), k-o >= 2*(p-1)) {
-		return false
-	}
-	t := 2*p + 1
-	d, ok := retainedAddV1(o, k, 2*(2*(p-1)+4), min(o, k), min(o, k))
-	if !ok {
-		return false
-	}
-	g, ok := retainedAddV1(5*p+2*p+t+(3+2*t)+t+2*t+16+2, d, d, d)
-	if !ok || g > (math.MaxUint64-32*mdbx.MaxMetadataBytes)/(4*65606) {
+	g := c.Limits.nativeWork(p)
+	if !allImageChecks(g != 0, o >= 2*(prev+imageChunkNodes(prev)), k >= 2*(next+imageChunkNodes(next)), k-o >= 2*(p-1)) {
 		return false
 	}
 	retained := authority + 2*(25+c.next.LogicalBytes-c.prev.LogicalBytes+8*(next-prev)+186*(p-1-(next-prev)))
