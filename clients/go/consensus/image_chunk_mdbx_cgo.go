@@ -191,10 +191,14 @@ func (c *imageChunkCall) preflight(ctx context.Context, store *mdbx.Store, accou
 		return c.stop(replayEntryStale, errImageSessionInvalid)
 	}
 	c.session = *cfg.Session
+	binding := *account
 	if err := ctx.Err(); err != nil {
 		return c.stop(imageEntryCanceledResult, err)
 	}
 	c.done = ctx.Done()
+	if *account != binding {
+		return c.stop(selectedSideInvariant, errImageEntryInvalidArg)
+	}
 	if !c.validLimits() {
 		return c.stop(selectedSideCapacity, errImageEntryInvalidLimits)
 	}

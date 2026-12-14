@@ -369,13 +369,6 @@ func TestImageChunkFixtureDamage(t *testing.T) {
 	}
 }
 
-type chunkOuterContext struct {
-	context.Context
-	run func()
-}
-
-func (c chunkOuterContext) Done() <-chan struct{} { c.run(); return make(chan struct{}) }
-
 func (w *chunkWorld) checkChoice(t *testing.T, copied ImageChunkChoiceV1) {
 	t.Helper()
 	logicalMDBXAssert(t, copied == w.cfg.Choice && !copied.Excluded() && !w.cfg.Choice.Excluded(), "choice changed or excluded after storage failure")
@@ -448,9 +441,7 @@ func TestImageChunkFixtureCrossing(t *testing.T) {
 					logicalMDBXAssert(t, outer.Stage == mdbx.UpdateStagePrewrite && outer.Index == -1 && outer.Truth == tc.truth && outer.CanonicalTruth == "OLD" && outer.Result == chunkCap && replaySameErr(outer.Err, out.Err) && outer.Session == nil && outer.Checkpoint == nil && !outer.Terminal && outer.AfterBaseSupply == nil && w.view.viewReadCalls.Load() == 4, "retained prewrite %+v", outer)
 				}
 				checkChunkOld(t, spent, chunkStale, "")
-				if tc.name != "new" {
-					logicalMDBXAssert(t, out.Checkpoint == nil && !out.Terminal && out.AfterBaseSupply == nil, "unproved effects")
-				}
+				logicalMDBXAssert(t, tc.name == "new" || out.Checkpoint == nil && !out.Terminal && out.AfterBaseSupply == nil, "unproved effects")
 				if tc.name == "third" {
 					w.assertClosedCorruptReopen(t, tc.name)
 					return
@@ -680,13 +671,11 @@ func TestImageChunkFixtureClaim(t *testing.T) {
 				logicalMDBXAssert(t, raised == "write interrupted" && writes == 1, "panic %v", raised)
 			case "cancel":
 				checkChunkOld(t, out, chunkCancelled, "")
-				logicalMDBXAssert(t, polls == 2 && projected == chunkOneBytes && errors.Is(out.Cause, context.Canceled), "cancel projection calls %d live %d cause %v", polls, projected, out.Cause)
+				logicalMDBXAssert(t, polls == 2 && projected == chunkOneBytes && out.Err.Error() == "IMAGE chunk planner decision" && any(out.Err) != any(out.Cause) && any(out.Cause) == any(context.Canceled), "cancel projection calls %d live %d outcome %+v", polls, projected, out)
 			case "stale":
 				checkChunkOld(t, out, chunkStale, "")
 			}
-			if name != "commit" {
-				logicalMDBXAssert(t, reflect.DeepEqual(pre, w.image(t)) && (name == "panic" || writes == 0), "unexpected write")
-			}
+			logicalMDBXAssert(t, name == "commit" || reflect.DeepEqual(pre, w.image(t)) && (name == "panic" || writes == 0), "unexpected write")
 			if claim {
 				checkChunkOld(t, w.attempt(t.Context(), in), chunkStale, "")
 			} else {
