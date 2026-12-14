@@ -150,11 +150,15 @@ func ImageAfterBaseSupplyV1(baseHeight uint64) (*big.Int, error) {
 		return tailTotal.Add(tailTotal, new(big.Int).SetUint64(imageSupplyTailStartAG)), nil
 	}
 	k := baseHeight / imageSupplyStride
-	ag := imageSupplyCheckpoints[k]
+	ag := new(big.Int).SetUint64(imageSupplyCheckpoints[k])
+	mineableCap := new(big.Int).SetUint64(MINEABLE_CAP)
+	var remaining big.Int
 	for h := k*imageSupplyStride + 1; h <= baseHeight; h++ {
-		ag += (uint64(MINEABLE_CAP) - ag) >> EMISSION_SPEED_FACTOR
+		remaining.Sub(mineableCap, ag)
+		remaining.Rsh(&remaining, uint(EMISSION_SPEED_FACTOR))
+		ag.Add(ag, &remaining)
 	}
-	return new(big.Int).SetUint64(ag), nil
+	return ag, nil
 }
 
 func allImageChecks(checks ...bool) bool { return !slices.Contains(checks, false) }

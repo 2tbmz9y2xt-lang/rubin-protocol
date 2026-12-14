@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"math/big"
 	"reflect"
@@ -117,20 +118,39 @@ func TestImageAfterBaseSupplyV1(t *testing.T) {
 			break
 		}
 		ag.Add(ag, step.SetUint64(sub))
-		if h <= 25 || h%imageSupplyStride == 0 || h%imageSupplyStride == 1 || (h+1)%imageSupplyStride == 0 {
+		if h <= 25 || h == 720 || (h+1)%262144 <= 2 {
 			checks[h] = new(big.Int).Set(ag)
 		}
 	}
-	for h, want := range checks {
-		if got, err := ImageAfterBaseSupplyV1(h); err != nil || got.Cmp(want) != 0 {
+	if tailStart != 5771107 || step.Cmp(big.NewInt(19025875)) != 0 ||
+		checks[5771106].Cmp(big.NewInt(4880049936696791)) != 0 || checks[262144].Cmp(big.NewInt(1083876617751836)) != 0 {
+		t.Fatalf("unexpected subsidy sums at 262144 and %d = %v, %v", tailStart-1, checks[262144], checks[tailStart-1])
+	}
+	checks[4294951920], checks[math.MaxUint32] = big.NewInt(86485467956259041), big.NewInt(86485760479087166)
+	for _, h := range slices.Sorted(maps.Keys(checks)) {
+		want := checks[h]
+		if got, err := ImageAfterBaseSupplyV1(h); err != nil || got == nil || got.Cmp(want) != 0 {
 			t.Fatalf("b=%d got (%v, %v) want %v", h, got, err, want)
 		}
 	}
-	maxBase := uint64(4294951920)
-	wantMax := new(big.Int).Add(new(big.Int).Mul(new(big.Int).SetUint64(maxBase-tailStart+1), new(big.Int).SetUint64(TAIL_EMISSION_PER_BLOCK)), checks[tailStart-1])
-	gotMax, errMax := ImageAfterBaseSupplyV1(maxBase)
-	if _, errOver := ImageAfterBaseSupplyV1(uint64(math.MaxUint32) + 1); errMax != nil || gotMax.Cmp(wantMax) != 0 || !errors.Is(errOver, errImageSupplyHeightDomain) {
-		t.Fatalf("max/overflow = (%v, %v, %v)", gotMax, errMax, errOver)
+	for _, h := range []uint64{math.MaxUint32 + 1, math.MaxUint64} {
+		if got, err := ImageAfterBaseSupplyV1(h); got != nil || any(err) != any(errImageSupplyHeightDomain) {
+			t.Fatalf("b=%d got (%v, %v), want nil and height error", h, got, err)
+		}
+		if got, err := ImageAfterBaseSupplyV1(0); err != nil || got == nil || got.Sign() != 0 {
+			t.Fatalf("b=0 after %d got (%v, %v)", h, got, err)
+		}
+	}
+	a, errA := ImageAfterBaseSupplyV1(720)
+	b, errB := ImageAfterBaseSupplyV1(720)
+	want := big.NewInt(3363409724476)
+	if a == b || errA != nil || errB != nil || a == nil || b == nil || a.Cmp(want) != 0 || b.Cmp(want) != 0 {
+		t.Fatalf("b=720 got (%v, %v), (%v, %v), want distinct results of %v", a, errA, b, errB, want)
+	}
+	a.SetUint64(1)
+	c, err := ImageAfterBaseSupplyV1(720)
+	if a.Cmp(big.NewInt(1)) != 0 || b.Cmp(want) != 0 || err != nil || c == nil || c.Cmp(want) != 0 || a == c || b == c {
+		t.Fatalf("b=720 after update got %v, %v, (%v, %v), want independent results", a, b, c, err)
 	}
 }
 
