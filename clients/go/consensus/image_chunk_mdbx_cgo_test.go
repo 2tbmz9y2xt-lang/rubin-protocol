@@ -556,9 +556,10 @@ func TestImageChunkChoice(t *testing.T) {
 	bad.payload = nil
 	pre := fresh.image(t)
 	out := fresh.attempt(t.Context(), bad)
+	excluded := w.cfg.Choice.Excluded()
 	err := fresh.store.View(func(*mdbx.Reader) error { return nil })
 	checkChunkOld(t, out, chunkOld, "")
-	logicalMDBXAssert(t, errors.Is(out.Cause, errImageChunkExcluded) && fresh.cfg.Session.IsValid() && fresh.view.viewReadCalls.Load() == 0 && err == nil && reflect.DeepEqual(pre, fresh.image(t)), "excluded retry %+v", out)
+	logicalMDBXAssert(t, excluded && !explicit.Excluded() && errors.Is(out.Cause, errImageChunkExcluded) && fresh.cfg.Session.IsValid() && fresh.view.viewReadCalls.Load() == 0 && err == nil && reflect.DeepEqual(pre, fresh.image(t)), "excluded retry retained %t outcome %+v", excluded, out)
 	fresh.cfg.Choice = explicit
 	fresh.view.version--
 	fresh.reject(t, t.Context(), fresh.input(t, 0, 1, true), chunkOld, "image_semantics", 1)
