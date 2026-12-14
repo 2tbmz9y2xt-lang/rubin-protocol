@@ -1740,6 +1740,7 @@ func TestTreeStreamSurfaceV1(t *testing.T) {
 	want = append(want, "TreeRoleDeltaV1", "TreeUndoFamilyEffectV1", "TreeUndoFamilyNoneV1", "TreeUndoFamilyWrittenV1", "TreeUndoFamilyKeptV1", "TreeUndoFamilyDeletedV1", "TreeUndoChargeV1", "TreeDeltaReportV1")
 	want = append(want, "TreeHeaderSlotV1")
 	want = append(want, "TreeImagePublicationV1", "TreeImageRecordV1", "UpdateImageV1")
+	want = append(want, "TreeImageRetryCountersV1", "TreeImageRetryBindingV1", "TreeImageRetryPairV1")
 	var got []string
 	for _, path := range []string{"tree_stream.go", "tree_stream_cgo.go", "tree_read_cgo.go", "tree_image_cgo.go", "tree_image_law.go", "tree_image_retry_chunk_cgo.go", "tree_image_retry_chunk_law.go", "tree_image_history_complete_law.go", "tree_image_history_complete_cgo.go"} {
 		f, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
