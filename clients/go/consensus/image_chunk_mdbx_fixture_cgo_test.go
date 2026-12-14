@@ -721,7 +721,7 @@ func TestImageChunkFixtureClaim(t *testing.T) {
 
 func TestImageChunkFixtureNativeGrant(t *testing.T) {
 	for _, n := range []int{1, 2} {
-		for _, test := range []string{"credit", "passes", "work", "refusal", "old", "candidate", "sum", "scaled"} {
+		for _, test := range []string{"credit", "passes", "work", "refusal", "old", "candidate", "large old", "sum", "grant", "scaled"} {
 			t.Run(fmt.Sprint(n, test), func(t *testing.T) {
 				w := newChunk(t, []UTXOImageEntry{chunkEntry(0), chunkEntry(4), chunkEntry(6), chunkEntry(7)}, "pruned")
 				cp := *w.commit(t, 0, n, true).Checkpoint
@@ -743,10 +743,14 @@ func TestImageChunkFixtureNativeGrant(t *testing.T) {
 					next--
 				case "refusal":
 					w.view.refuse = true
-				case "sum":
+				case "large old":
 					old, next, b.NativeWork = math.MaxUint64-10, math.MaxUint64, math.MaxUint64
+				case "sum":
+					next, b.NativeWork, b.NativeBytes = math.MaxUint64, math.MaxUint64, math.MaxUint64
+				case "grant":
+					next, b.NativeWork, b.NativeBytes = math.MaxUint64/3, math.MaxUint64, math.MaxUint64
 				case "scaled":
-					old, next, b.NativeWork = 1<<46, 1<<47, math.MaxUint64
+					old, next, b.NativeWork, b.NativeBytes = 1<<46, 1<<47, math.MaxUint64, math.MaxUint64
 				}
 				w.cfg.Limits.OldRows, w.cfg.Limits.CandidateRows = old, next
 				window := NewImageChunkWindowV1(time.Now().Add(time.Hour), b)
@@ -757,8 +761,11 @@ func TestImageChunkFixtureNativeGrant(t *testing.T) {
 						w.view.refuse = false
 						w.cfg.Window = window
 					}
-					w.reject(t, t.Context(), in, chunkCap, "", 0)
-					logicalMDBXAssert(t, mdbx.FixtureReservationLive(w.owner) == 0, "lane after refusal")
+					before, reads := window.state.left, w.view.viewReadCalls.Load()
+					out := w.reject(t, t.Context(), in, chunkCap, "", 0)
+					left := window.state.left
+					logicalMDBXAssert(t, errors.Is(out.Cause, errImageChunkCapacity) && w.view.viewReadCalls.Load() == reads+1 && mdbx.FixtureReservationLive(w.owner) == 0, "native refusal %v", out.Cause)
+					logicalMDBXAssert(t, left.NativeWork == before.NativeWork && left.NativeBytes == before.NativeBytes && left.Passes == before.Passes && left.Retention == before.Retention, "partial grant %+v", left)
 					return
 				}
 				b.Passes = 5

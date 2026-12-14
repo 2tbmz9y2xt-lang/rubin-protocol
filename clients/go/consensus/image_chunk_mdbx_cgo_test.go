@@ -964,7 +964,8 @@ func TestImageChunkPreflight(t *testing.T) {
 	}
 	for _, bad := range []ImageChunkLimitsV1{func() ImageChunkLimitsV1 { x := l; x.Scratch++; return x }(), func() ImageChunkLimitsV1 { x := l; x.Payload++; return x }(), func() ImageChunkLimitsV1 { x := l; x.CandidateRows = 1; return x }(), func() ImageChunkLimitsV1 { x := l; x.Published = math.MaxUint64; return x }()} {
 		w.cfg.Limits = bad
-		w.reject(t, t.Context(), in, chunkCap, "", 0)
+		out := w.reject(t, t.Context(), in, chunkCap, "", 0)
+		logicalMDBXAssert(t, errors.Is(out.Err, errImageEntryInvalidLimits) && w.view.viewReadCalls.Load() == 0, "preflight limits %+v cause %v", bad, out.Err)
 	}
 	w.cfg.Limits = l
 	w.cfg.Window = NewImageChunkWindowV1(time.Now().Add(time.Hour), b)
@@ -989,7 +990,7 @@ func TestImageChunkBounds(t *testing.T) {
 	g := chunkGrant(3, 1, 5)
 	b := ImageChunkCreditV1{1, chunkOneBytes, chunkOneWork, size + 2*(25+89+8+186), 5, g, g*262424 + 32*1048576}
 	w.cfg.Limits = ImageChunkLimitsV1{chunkOneBytes, 218, 1, 89, 1, 1, 5, 4}
-	for _, name := range []string{"bytes", "work", "scratch", "logical", "backing", "overflow", "passes", "native", "native bytes", "retention", "early hold", "attempt"} {
+	for _, name := range []string{"bytes", "work", "scratch", "logical", "backing", "overflow", "passes", "native", "native bytes", "retention", "early hold", "exact hold", "attempt"} {
 		t.Run(name, func(t *testing.T) {
 			credit, l := b, w.cfg.Limits
 			defer func() { w.cfg.Limits = l }()
@@ -1016,14 +1017,30 @@ func TestImageChunkBounds(t *testing.T) {
 				credit.Retention--
 			case "early hold":
 				credit.Bytes = 5242879
+			case "exact hold":
+				credit.Bytes = 5242880
+			case "attempt":
+				credit = chunkCredit()
+				credit.Attempts = 1
 			}
 			w.cfg.Window = NewImageChunkWindowV1(time.Now().Add(time.Hour), credit)
 			if name == "attempt" {
+				reads := w.view.viewReadCalls.Load()
 				w.view.version++
-				w.reject(t, t.Context(), in, chunkStale, "", 0)
+				first := w.reject(t, t.Context(), in, chunkStale, "", 0)
 				w.view.version--
+				left := w.cfg.Window.state.left
+				retry := w.reject(t, t.Context(), in, chunkCap, "", 0)
+				logicalMDBXAssert(t, errors.Is(first.Cause, errImageEntryStaleView) && errors.Is(retry.Err, errImageChunkCapacity) && w.view.viewReadCalls.Load() == reads+1 && left == w.cfg.Window.state.left && left.Attempts == 0, "exhausted retry %v %v remaining %+v", first.Cause, retry.Err, w.cfg.Window.state.left)
+				return
 			}
-			w.reject(t, t.Context(), in, chunkCap, "", 0)
+			out := w.reject(t, t.Context(), in, chunkCap, "", 0)
+			switch name {
+			case "early hold":
+				logicalMDBXAssert(t, errors.Is(out.Err, errImageChunkCapacity) && w.cfg.Window.state.left.Bytes == credit.Bytes, "initial hold %v", out.Err)
+			case "exact hold":
+				logicalMDBXAssert(t, errors.Is(out.Cause, errImageChunkCapacity) && w.cfg.Window.state.left.Bytes == 0, "identity hold %v", out.Cause)
+			}
 		})
 	}
 	w.cfg.Window = NewImageChunkWindowV1(time.Now().Add(time.Hour), b)
