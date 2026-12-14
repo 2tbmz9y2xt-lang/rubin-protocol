@@ -59,9 +59,8 @@ func (w *chunkWorld) raw(t *testing.T, s chunkSite, value []byte) {
 
 func (w *chunkWorld) retained(t *testing.T, alias ImagePrefixSessionV1, cp ImageCheckpointV1, live, open bool, want error, abort ...uint32) {
 	t.Helper()
-	one, two := w.cfg.Session.IsValid(), alias.IsValid()
+	one, two, calls := w.cfg.Session.IsValid(), alias.IsValid(), 0
 	match, copyMatch := w.cfg.Session.MatchesLineage(w.store, cp), alias.MatchesLineage(w.store, cp)
-	calls := 0
 	view := func(*mdbx.Reader) error { calls++; return nil }
 	next := w.store.View(view)
 	logicalMDBXAssert(t, one == live && two == live && (match == nil) == live && (copyMatch == nil) == live, "live %t %t lineage %v %v", one, two, match, copyMatch)
@@ -104,9 +103,9 @@ func (w *chunkWorld) damagedImage(t *testing.T, tc chunkRead, original chunkSnap
 
 func (w *chunkWorld) readFailure(t *testing.T, lo int, tc chunkRead) {
 	t.Helper()
-	in := w.input(t, lo, lo+1, true)
+	in, alias := w.input(t, lo, lo+1, true), *w.cfg.Session
 	cp, _, _ := w.expected(lo)
-	pre, alias := w.image(t), *w.cfg.Session
+	pre, out := w.image(t), ImageChunkOutcomeV1{}
 	if tc.width != nil {
 		w.raw(t, tc.site, tc.width)
 		if tc.site.rank == 0 {
@@ -128,7 +127,6 @@ func (w *chunkWorld) readFailure(t *testing.T, lo int, tc chunkRead) {
 		in.interval.Entries[0].Entry.CreationHeight = 721
 	}
 	scenario := cmp.Or(tc.scenario, map[bool]mdbx.SelectedDamageScenario{false: mdbx.SelectedDamageProbeOnly, true: mdbx.SelectedDamageGetEIO}[tc.armed.key != nil])
-	var out ImageChunkOutcomeV1
 	ev, err := mdbx.FixtureSelectedDamage(w.store, w.owner, scenario, tc.armed.rank, tc.armed.key, func() { out = w.attempt(t.Context(), in) })
 	clean := tc.scenario == 0 && tc.width == nil
 	w.retained(t, alias, cp, clean, clean, out.Err)
@@ -178,9 +176,8 @@ func TestImageChunkFixtureControl(t *testing.T) {
 	for _, name := range []string{"foreign", "both foreign", "checkpoint", "missing", "zero", "width", "role", "carrier", "no carrier", "replacement carrier", "pending mismatch", "authority first", "completed", "history", "early history", "empty", "complete route", "other route", "digest", "choice base", "choice law"} {
 		t.Run(name, func(t *testing.T) {
 			w := newChunk(t, chunkSeed(), map[bool]string{true: "replacement", false: "archive"}[name == "replacement carrier"])
-			keys := chunkSites(w.entries[0])
+			keys, cp, tree, id := chunkSites(w.entries[0]), w.initial, w.base, testHashByte(0x99)
 			tc := chunkRead{armed: keys[2], result: chunkCorrupt, cause: errImageEntryDatabaseMismatch}
-			cp, tree, id := w.initial, w.base, testHashByte(0x99)
 			seed := func() { w.raw(t, keys[0], logicalMDBXMust(EncodeImageAuthorityEnvelopeV1(tree, cp, true))) }
 			switch name {
 			case "foreign", "both foreign", "checkpoint":
@@ -254,14 +251,12 @@ func TestImageChunkFixtureControl(t *testing.T) {
 }
 
 func TestImageChunkFixtureReads(t *testing.T) {
-	sites := chunkSites(chunkEntry(5))
+	sites, size, work := chunkSites(chunkEntry(5)), uint64(0), uint64(0)
 	const saved = 512 + 4*65596
 	grants := [][2]uint64{{5242880, 8192}, {33, 2}, {512, 1}, {512, 1}, {512, 1}, {512, 1}, {saved, 5}, {saved, 5}, {512, 1}, {512, 1}}
-	var size, work uint64
 	for i, site := range sites {
 		t.Run(fmt.Sprintf("read %d", i), func(t *testing.T) {
-			w := seededChunk(t, 1, false)
-			result := map[bool]string{true: entryReadIO, false: chunkOld}[i < 2]
+			w, result := seededChunk(t, 1, false), map[bool]string{true: entryReadIO, false: chunkOld}[i < 2]
 			if i != 0 {
 				w.fundThrough(t, size, work, grants[i][0], grants[i][1], func(t *testing.T) {
 					w.readFailure(t, 1, chunkRead{armed: site, result: chunkCap, cause: errImageChunkCapacity})
@@ -275,16 +270,13 @@ func TestImageChunkFixtureReads(t *testing.T) {
 			continue
 		}
 		t.Run(fmt.Sprintf("width %d", i), func(t *testing.T) {
-			w := seededChunk(t, 1, false)
-			result := map[bool]string{true: chunkCorrupt, false: chunkOld}[site.name == "binding"]
+			w, result := seededChunk(t, 1, false), map[bool]string{true: chunkCorrupt, false: chunkOld}[site.name == "binding"]
 			w.readFailure(t, 1, chunkRead{site: site, width: []byte{1}, result: result, decision: map[string]string{chunkOld: "target local"}[result]})
 		})
 	}
-	w := seededChunk(t, 1, false)
-	w.readFailure(t, 1, chunkRead{site: sites[6], width: []byte{1}, scenario: mdbx.SelectedDamageAbortEIO, result: chunkCorrupt})
+	seededChunk(t, 1, false).readFailure(t, 1, chunkRead{site: sites[6], width: []byte{1}, scenario: mdbx.SelectedDamageAbortEIO, result: chunkCorrupt})
 	for _, scenario := range []mdbx.SelectedDamageScenario{mdbx.SelectedDamageGetAbortEIO, mdbx.SelectedDamageAbortEIO} {
-		w := seededChunk(t, 1, false)
-		tc := chunkRead{site: sites[6], armed: sites[6], result: chunkOld, scenario: scenario}
+		w, tc := seededChunk(t, 1, false), chunkRead{site: sites[6], armed: sites[6], result: chunkOld, scenario: scenario}
 		if scenario == mdbx.SelectedDamageAbortEIO {
 			w.raw(t, sites[6], nil)
 			tc.cause = errImageChunkMissing
@@ -303,8 +295,7 @@ func TestImageChunkFixtureDamage(t *testing.T) {
 					continue
 				}
 				t.Run(fmt.Sprintf("%d %s %d %s", lo, site.name, site.role, bad), func(t *testing.T) {
-					w := seededChunk(t, lo, false)
-					tc := chunkRead{site: site, decision: "target local", result: chunkOld, excluded: bad == "excluded"}
+					w, tc := seededChunk(t, lo, false), chunkRead{site: site, decision: "target local", result: chunkOld, excluded: bad == "excluded"}
 					if i+1 < len(sites) && (lo != 0 || i != 5) {
 						tc.armed = sites[i+1]
 					}
@@ -393,12 +384,11 @@ func TestImageChunkFixtureCrossing(t *testing.T) {
 			t.Run(fmt.Sprint(tc.name, hi), func(t *testing.T) {
 				w := newChunk(t, chunkSeed(), "pruned")
 				cp := *w.commit(t, w.input(t, 0, 1, false)).Checkpoint
-				pre, alias, choice := w.image(t), *w.cfg.Session, w.cfg.Choice
-				in := w.input(t, 1, hi, true)
+				pre, alias, choice, in := w.image(t), *w.cfg.Session, w.cfg.Choice, w.input(t, 1, hi, true)
 				var out, outer ImageChunkOutcomeV1
 				var err, armErr error
 				ev, obs := mdbx.SelectedDamageEvidence{}, mdbx.PairReadObservation{}
-				protected, written, calls := true, false, 0
+				protected, written, calls, cached := true, false, 0, tc.name == "new" || tc.name == "unreadable"
 				var gets, atWrite uint64
 				run := func() {
 					calls++
@@ -412,7 +402,6 @@ func TestImageChunkFixtureCrossing(t *testing.T) {
 						}, func() { out = w.attempt(t.Context(), in) })
 					})
 				}
-				cached := tc.name == "new" || tc.name == "unreadable"
 				if cached {
 					outer = w.attempt(chunkOuterContext{t.Context(), run}, in)
 				} else {
@@ -503,8 +492,7 @@ func TestImageChunkFixtureNativeFailure(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w, in := newChunkInput(t, chunkSeed(), "archive", 2, true)
-			pre, alias, choice := w.image(t), *w.cfg.Session, w.cfg.Choice
-			var out ImageChunkOutcomeV1
+			pre, alias, choice, out := w.image(t), *w.cfg.Session, w.cfg.Choice, ImageChunkOutcomeV1{}
 			run := func() { out = w.attempt(t.Context(), in) }
 			var err error
 			ev, drift := mdbx.SelectedDamageEvidence{}, uint32(0)
@@ -534,11 +522,9 @@ func TestImageChunkFixtureLifetime(t *testing.T) {
 		busy          bool
 		state, reason string
 	}{
-		{0, true, "CLOSE_BLOCKED", ""}, {9, false, "CLOSED", ""},
-		{9, true, "CLOSE_BLOCKED", ""}, {10, false, "POISONED_THREAD", ""},
+		{0, true, "CLOSE_BLOCKED", ""}, {9, false, "CLOSED", ""}, {9, true, "CLOSE_BLOCKED", ""}, {10, false, "POISONED_THREAD", ""},
 		{9, false, "CLOSED", "image_semantics"}, {9, false, "CLOSED", "image_root"},
-		{9, false, "CLOSED", "panic"}, {9, false, "CLOSED", "Goexit"},
-		{10, false, "POISONED_THREAD", "panic"}, {10, false, "POISONED_THREAD", "Goexit"},
+		{9, false, "CLOSED", "panic"}, {9, false, "CLOSED", "Goexit"}, {10, false, "POISONED_THREAD", "panic"}, {10, false, "POISONED_THREAD", "Goexit"},
 	} {
 		t.Run(fmt.Sprint(tc.mode, tc.busy, tc.reason), func(t *testing.T) {
 			w, first := newChunkInput(t, chunkSeed(), "archive", 1, false)
@@ -548,8 +534,7 @@ func TestImageChunkFixtureLifetime(t *testing.T) {
 			case "image_semantics":
 				in.interval.Entries[0].Entry.CreationHeight, cause = 721, errImageEntrySemantics
 			case "image_root":
-				in.interval.Entries[0].Entry.Value++
-				cause = errImageFrontierInvalid
+				in.interval.Entries[0].Entry.Value, cause = in.interval.Entries[0].Entry.Value+1, errImageFrontierInvalid
 			case "":
 				in.interval = nil
 			}
@@ -712,10 +697,9 @@ func TestImageChunkFixtureNativeGrant(t *testing.T) {
 			t.Run(fmt.Sprint(n, tc.name), func(t *testing.T) {
 				w := newChunk(t, []UTXOImageEntry{chunkEntry(0), chunkEntry(4), chunkEntry(6), chunkEntry(7)}, "pruned")
 				cp := *w.commit(t, w.input(t, 0, n, true)).Checkpoint
-				in := w.input(t, n, n+1, false)
+				in, b := w.input(t, n, n+1, false), normal
 				_, rows, nodes := w.expected(n + 1)
 				logicalMDBXAssert(t, len(rows) == n+1 && len(nodes) == n+1, "single leaf expected")
-				b := normal
 				b.Passes, b.NativeWork, b.NativeBytes = tc.passes, tc.work, tc.bytes
 				w.cfg.Limits.OldRows, w.cfg.Limits.CandidateRows = tc.old, tc.next
 				w.cfg.Window = NewImageChunkWindowV1(time.Now().Add(time.Hour), b)
@@ -739,8 +723,7 @@ func TestImageChunkFixtureNativeGrant(t *testing.T) {
 					logicalMDBXAssert(t, left.NativeWork == before.NativeWork && left.NativeBytes == before.NativeBytes && left.Passes == before.Passes && left.Retention == before.Retention, "partial grant %+v", left)
 					return
 				}
-				var out ImageChunkOutcomeV1
-				alias := *w.cfg.Session
+				alias, out := *w.cfg.Session, ImageChunkOutcomeV1{}
 				ev, err := mdbx.FixtureSelectedDamage(w.store, w.owner, mdbx.SelectedDamageCommitNew, 0, []byte{2}, func() { out = w.attempt(t.Context(), in) })
 				w.retained(t, alias, cp, false, false, out.Err)
 				logicalMDBXAssert(t, err == nil && ev.BeginRead == 1 && ev.ReadGets > 0 && ev.Commits == 1 && out.Result == "TERMINAL_PERSISTENCE(new)" && w.cfg.Window.state.left.NativeWork == 0 && w.cfg.Window.state.left.Passes == 0, "crossing debit %v %+v %+v", err, ev, out)

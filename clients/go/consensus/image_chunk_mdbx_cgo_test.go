@@ -1016,8 +1016,7 @@ func TestImageChunkBounds(t *testing.T) {
 	logicalMDBXAssert(t, ok && reason == "" && reply.Query() == in.q && len(in.payload) == 218, "verified input %s", reason)
 	in.q, in.interval = reply.Query(), &verified
 	cp, _, _ := w.expected(1)
-	size := uint64(len(logicalMDBXMust(EncodeImageAuthorityEnvelopeV1(w.base, cp, true))))
-	g := chunkGrant(3, 1, 5)
+	size, g := uint64(len(logicalMDBXMust(EncodeImageAuthorityEnvelopeV1(w.base, cp, true)))), chunkGrant(3, 1, 5)
 	b := ImageChunkCreditV1{1, chunkOneBytes, chunkOneWork, size + 2*(25+89+8+186), 5, g, g*262424 + 32*1048576}
 	w.cfg.Limits = ImageChunkLimitsV1{chunkOneBytes, 2097152, 1, 89, 1, 1, 5, 4}
 	credit, limits := b, w.cfg.Limits
@@ -1032,8 +1031,7 @@ func TestImageChunkBounds(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			defer func() { credit, w.cfg.Limits = b, limits }()
 			credit = map[bool]ImageChunkCreditV1{true: chunkCredit(), false: b}[name == "attempt"]
-			target := fields[name]
-			*target = cmp.Or(values[name], *target-1)
+			*fields[name] = cmp.Or(values[name], *fields[name]-1)
 			w.cfg.Window = NewImageChunkWindowV1(time.Now().Add(time.Hour), credit)
 			if name == "attempt" {
 				reads := w.view.viewReadCalls.Load()
@@ -1052,8 +1050,7 @@ func TestImageChunkBounds(t *testing.T) {
 			}
 		})
 	}
-	w.cfg.Window = NewImageChunkWindowV1(time.Now().Add(time.Hour), b)
-	w.cfg.Rotation = testImageRotation{dep: chunkDeploymentSet(t, nil)}
+	w.cfg.Window, w.cfg.Rotation = NewImageChunkWindowV1(time.Now().Add(time.Hour), b), testImageRotation{dep: chunkDeploymentSet(t, nil)}
 	w.cfg.Limits.Payload--
 	w.invalidLimits(t, in)
 	w.cfg.Limits.Payload++
@@ -1072,18 +1069,15 @@ func TestImageChunkBounds(t *testing.T) {
 		}
 		x.commit(t, wire)
 	}
-	x := seededChunk(t, 1, true)
-	credit = chunkCredit()
+	x, credit := seededChunk(t, 1, true), chunkCredit()
 	credit.NativeBytes, credit.NativeWork = math.MaxUint64, math.MaxUint64
-	x.cfg.Window = NewImageChunkWindowV1(time.Now().Add(time.Hour), credit)
-	x.cfg.Limits.OldRows, x.cfg.Limits.CandidateRows = 4, 23431220815210
+	x.cfg.Window, x.cfg.Limits.OldRows, x.cfg.Limits.CandidateRows = NewImageChunkWindowV1(time.Now().Add(time.Hour), credit), 4, 23431220815210
 	reads := x.view.viewReadCalls.Load()
 	out := x.reject(t, t.Context(), x.input(t, 1, 2, true), chunkCap, "", 0)
 	logicalMDBXAssert(t, any(out.Cause) == any(errImageChunkCapacity) && x.view.viewReadCalls.Load() == reads+1 && x.cfg.Window.state.left.Attempts == credit.Attempts-1, "actual grant %v", out.Cause)
 	x.cfg.Limits.CandidateRows = 10
 	x.commit(t, x.input(t, 1, 2, true))
-	x.cfg.Window = NewImageChunkWindowV1(time.Now().Add(time.Hour), credit)
-	x.cfg.Limits.OldRows, x.cfg.Limits.CandidateRows = 10, 23431220815171
+	x.cfg.Window, x.cfg.Limits.OldRows, x.cfg.Limits.CandidateRows = NewImageChunkWindowV1(time.Now().Add(time.Hour), credit), 10, 23431220815171
 	x.commit(t, x.input(t, 2, 3, true))
 	left := x.cfg.Window.state.left
 	logicalMDBXAssert(t, left.NativeBytes == 165255 && left.NativeWork == math.MaxUint64-70293662445797, "maximum native grant %+v", left)
@@ -1100,6 +1094,29 @@ func TestImageChunkBounds(t *testing.T) {
 	suffix.cfg.Window = NewImageChunkWindowV1(time.Now().Add(time.Hour), credit)
 	suffix.commit(t, last)
 	logicalMDBXAssert(t, suffix.cfg.Window.state.left.Retention == 0, "unspent suffix retention")
+	entries := make([]UTXOImageEntry, 1321)
+	for i := range uint32(1321) {
+		entries[i] = testP2PKEntry(Outpoint{Vout: i}, 1, 11, 0, false)
+	}
+	genesis := newChunk(t, entries, "genesis")
+	start, _, _ := genesis.expected(1320)
+	start.LogicalBytes = 86_545_430 - 89 + 1
+	logicalMDBXAssert(t, start.Validate() == nil && len(chunkBytes(entries[1320])) == 89 && genesis.cfg.Limits.LogicalBytes > 86_545_430 && start.OriginalSourceIntent.Base.Height == 0 && start.OriginalSourceIntent.Target.TipHeight == 15120, "base checkpoint")
+	before, refused, exact := genesis.image(t), false, false
+	err := genesis.withPlan(t, genesis.input(t, 1320, 1321, true), func(c *imageChunkCall) error {
+		live, remaining := c.live, c.Window.state.left
+		c.prev = start
+		stop := c.advance()
+		refused = any(stop) == any(c.sentinel) && c.out.Result == chunkCap && c.out.Diagnostic == "" && any(c.out.Cause) == any(errImageChunkCapacity) &&
+			c.live == live && c.Window.state.left == remaining && c.records == nil && c.supply == nil && reflect.DeepEqual(c.next, ImageCheckpointV1{})
+		c.prev.LogicalBytes, c.out = c.prev.LogicalBytes-1, ImageChunkOutcomeV1{}
+		err := c.advance()
+		exact = c.next.Terminal && c.next.EntryCount == 1321 && c.next.LogicalBytes == 86_545_430
+		return err
+	})
+	logicalMDBXAssert(t, reflect.DeepEqual(before, genesis.image(t)) && genesis.cfg.Session.IsValid(), "planner changed the stored prefix")
+	logicalMDBXAssert(t, refused, "excess base bytes reached construction or lost capacity refusal")
+	logicalMDBXAssert(t, err == nil && exact, "exact base bytes refused %v", err)
 }
 
 func TestImageChunkHolds(t *testing.T) {
