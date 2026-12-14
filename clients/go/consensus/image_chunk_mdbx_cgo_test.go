@@ -1354,7 +1354,7 @@ func TestImageChunkClaim(t *testing.T) {
 		out := w.attempt(t.Context(), in)
 		next := w.store.View(func(*mdbx.Reader) error { return nil })
 		checkChunkOld(t, out, chunkStale, "")
-		logicalMDBXAssert(t, next == nil && w.view.released(1) && !alias.IsValid() && w.cfg.Session.IsValid() && !w.cfg.Choice.Excluded() && reflect.DeepEqual(pre, w.image(t)), "substitution claimed a different right")
+		logicalMDBXAssert(t, next == nil && w.view.released(1) && !alias.IsValid() && w.cfg.Session.IsValid() && !w.cfg.Choice.Excluded() && reflect.DeepEqual(pre, w.image(t)) && any(out.Cause) == any(errImageSessionInvalid) && any(out.Err) != any(out.Cause) && out.Err.Error() == "IMAGE chunk planner decision" && out.Decision == "", "revoked claim after substitution %+v", out)
 		other.commit(t, other.input(t, 0, 1, true))
 	}
 	w, in := newChunkInput(t, chunkSeed(), "pruned", 1, true)
