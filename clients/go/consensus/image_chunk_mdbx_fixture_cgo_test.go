@@ -440,13 +440,17 @@ func TestImageChunkFixtureCrossing(t *testing.T) {
 				var ev mdbx.SelectedDamageEvidence
 				var err error
 				protected, written := true, false
+				var gets, atWrite, observed uint64
 				calls := 0
 				run := func() {
 					calls++
 					ev, err = mdbx.FixtureSelectedDamage(w.store, w.owner, tc.scenario, 0, []byte{2}, func() {
-						_, armErr := mdbx.FixturePairReadObservation(w.store, func(site uint32) {
+						obs, armErr := mdbx.FixturePairReadObservation(w.store, func(site uint32) {
 							if site == 3 {
-								written = true
+								written, atWrite = true, gets
+							}
+							if site == 1 {
+								gets++
 							}
 							if written {
 								protected = protected && w.view.held.Load() && !alias.IsValid()
@@ -455,6 +459,7 @@ func TestImageChunkFixtureCrossing(t *testing.T) {
 						if armErr != nil {
 							panic(armErr)
 						}
+						observed = obs.Gets
 					})
 				}
 				cached := tc.name == "new" || tc.name == "unreadable"
@@ -466,10 +471,14 @@ func TestImageChunkFixtureCrossing(t *testing.T) {
 				w.retained(t, alias, cp, false, false, out.Err)
 				spent := w.attempt(t.Context(), in)
 				p, r := w.view.counts()
-				logicalMDBXAssert(t, calls == 1 && err == nil && ev.Commits == 1 && ev.BeginRead == 1 && ev.ReadGets > 0 && written && protected && p == 2 && r == 2 && !w.view.held.Load() && mdbx.FixtureReservationLive(w.owner) == 0, "crossing %+v %v", ev, err)
+				logicalMDBXAssert(t, calls == 1 && err == nil && ev.Commits == 1 && ev.BeginRead == 1 && ev.ReadGets > 0 && observed == gets && gets-atWrite >= ev.ReadGets && written && protected && p == 2 && r == 2 && !w.view.held.Load() && mdbx.FixtureReservationLive(w.owner) == 0, "crossing %+v %v", ev, err)
 				logicalMDBXAssert(t, out.Truth == tc.truth && out.Index == -1 && out.Stage == mdbx.UpdateStageCommitMayHaveCrossed && out.CanonicalTruth == tc.canonical && out.Result == tc.result && out.Decision == "" && out.Diagnostic == "" && out.Session == nil, "crossing %+v", out)
 				replayCrossedErr(t, out.Err, tc.truth, tc.name == "unreadable")
-				chunkEngine(t, genesisMDBXCauses(out.Err)[0], mdbx.EngineCapacity, "update", 28)
+				parts := genesisMDBXCauses(out.Err)
+				btfEngine(t, parts[0], "update", mdbx.EngineCapacity, 28, "error 28")
+				if tc.name == "unreadable" {
+					btfEngine(t, parts[1], "update", mdbx.EngineIO, 5, "error 5")
+				}
 				if cached {
 					logicalMDBXAssert(t, outer.Stage == mdbx.UpdateStagePrewrite && outer.Index == -1 && outer.Truth == tc.truth && outer.CanonicalTruth == "OLD" && outer.Result == chunkCap && replaySameErr(outer.Err, out.Err) && outer.Session == nil && outer.Checkpoint == nil && !outer.Terminal && outer.AfterBaseSupply == nil && w.view.viewReadCalls.Load() == 4, "retained prewrite %+v", outer)
 				}
@@ -526,17 +535,19 @@ func TestImageChunkFixturePoll(t *testing.T) {
 
 func TestImageChunkFixtureNativeFailure(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		scenario mdbx.SelectedDamageScenario
-		stage    mdbx.UpdateStage
-		result   string
-		class    mdbx.EngineClass
+		name       string
+		scenario   mdbx.SelectedDamageScenario
+		stage      mdbx.UpdateStage
+		result     string
+		class      mdbx.EngineClass
+		code       int
+		diagnostic string
 	}{
-		{"begin", mdbx.SelectedDamageBeginEIO, 1, entryReadIO, mdbx.EngineIO},
-		{"writer", mdbx.SelectedDamageWriteBeginTxnFull, 1, "LOCAL_RESOURCE_UNAVAILABLE(storage_transaction)", mdbx.EngineTransaction},
-		{"authority", mdbx.SelectedDamagePutEIO, 2, "LOCAL_PERSISTENCE_ERROR(precommit)", mdbx.EngineIO},
-		{"lag", mdbx.SelectedDamagePutEIO, 2, "LOCAL_PERSISTENCE_ERROR(precommit)", mdbx.EngineIO},
-		{"drift", 0, 1, chunkStale, mdbx.EngineStateMismatch},
+		{"begin", mdbx.SelectedDamageBeginEIO, 1, entryReadIO, mdbx.EngineIO, 5, "error 5"},
+		{"writer", mdbx.SelectedDamageWriteBeginTxnFull, 1, "LOCAL_RESOURCE_UNAVAILABLE(storage_transaction)", mdbx.EngineTransaction, -30788, "MDBX_TXN_FULL: Transaction has too many dirty pages, i.e transaction is too big"},
+		{"authority", mdbx.SelectedDamagePutEIO, 2, "LOCAL_PERSISTENCE_ERROR(precommit)", mdbx.EngineIO, 5, "error 5"},
+		{"lag", mdbx.SelectedDamagePutEIO, 2, "LOCAL_PERSISTENCE_ERROR(precommit)", mdbx.EngineIO, 5, "error 5"},
+		{"drift", 0, 1, chunkStale, mdbx.EngineStateMismatch, -30779, "OLD/write snapshot mismatch"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newChunk(t, chunkSeed(), "archive")
@@ -560,7 +571,7 @@ func TestImageChunkFixtureNativeFailure(t *testing.T) {
 			p, r := w.view.counts()
 			logicalMDBXAssert(t, err == nil && ev.Faults+uint64(drift) == 1 && ev.Commits == 0 && p == int(boolByte(tc.name != "begin")) && r == p && !w.view.held.Load() && mdbx.FixtureReservationLive(w.owner) == 0, "fault %+v %v", ev, err)
 			logicalMDBXAssert(t, out.Stage == tc.stage && out.Index == -1 && out.Truth == mdbx.CommitTruthOld && out.CanonicalTruth == "OLD" && out.Result == tc.result && out.Checkpoint == nil && out.Session == nil && out.Diagnostic == "" && !out.Terminal && out.AfterBaseSupply == nil, "definite failure %+v", out)
-			replayEngineClass(t, out.Err, tc.class, tc.name)
+			btfEngine(t, out.Err, "update", tc.class, tc.code, tc.diagnostic)
 			if tc.scenario == 0 {
 				w.assertClosedCorruptReopen(t, tc.name)
 				return
@@ -595,17 +606,23 @@ func TestImageChunkFixtureLifetime(t *testing.T) {
 			})
 			w.retained(t, alias, cp, false, false, out.Err)
 			logicalMDBXAssert(t, err == nil && state == tc.state && mdbx.FixtureReservationLive(w.owner) == 0, "native lifetime %s %v", state, err)
-			switch {
-			case tc.busy:
-				chunkEngine(t, out.Err, mdbx.EngineConcurrency, "close", -30778)
-			case tc.mode == 9:
-				checkChunkOld(t, out, chunkOld, "")
-				parts := genesisMDBXCauses(out.Err)
+			raw, result := out.Err, chunkOld
+			if tc.busy {
+				busy := chunkEngine(t, raw, mdbx.EngineConcurrency, "close", -30778)
+				logicalMDBXAssert(t, !busy.ReopenRequired && busy.Diagnostic == "MDBX_BUSY: Another write transaction is running, or environment is already used while opening with MDBX_EXCLUSIVE flag" && (busy.Cause == nil) == (tc.mode == 0), "busy primary %v", busy.Cause)
+				raw, result = busy.Cause, chunkBusy
+			}
+			switch tc.mode {
+			case 9:
+				checkChunkOld(t, out, result, "")
+				parts := genesisMDBXCauses(raw)
 				logicalMDBXAssert(t, len(parts) == 2 && parts[0].Error() == "IMAGE chunk planner decision" && errors.Is(out.Cause, errImageChunkInput), "joined abort %v", parts)
-				btfAbortResult(t, out.Err, 9, parts[0])
-			case tc.mode == 10:
+				btfAbortResult(t, raw, 9, parts[0])
+			case 10:
 				checkChunkOld(t, out, chunkBad, "")
-				chunkEngine(t, out.Err, mdbx.EngineLocalInvariant, "abort", -30416)
+				abort := chunkEngine(t, out.Err, mdbx.EngineLocalInvariant, "abort", -30416)
+				logicalMDBXAssert(t, abort.Cause != nil && abort.Cause.Error() == "IMAGE chunk planner decision" && errors.Is(out.Cause, errImageChunkInput), "retained primary %v", abort.Cause)
+				btfAbortResult(t, out.Err, 10, abort.Cause)
 			}
 			if state != "CLOSED" {
 				logicalMDBXAssert(t, mdbx.FixtureStartupRelease(w.store) == nil, "release retained owner")
@@ -695,7 +712,7 @@ func TestImageChunkFixtureClaim(t *testing.T) {
 			if claim {
 				checkChunkOld(t, w.attempt(t.Context(), in), chunkStale, "")
 			} else {
-				w.view = imageReleaseView{imageEntryView: &imageEntryView{version: 7}}
+				w.view = chunkVersionView{imageReleaseView: imageReleaseView{imageEntryView: &imageEntryView{version: 7}}}
 				w.commit(t, 0, 1, true)
 			}
 		})
