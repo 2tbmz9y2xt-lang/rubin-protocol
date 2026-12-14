@@ -340,7 +340,7 @@ func (c *imageChunkCall) authority(r *mdbx.Reader) error {
 	if err != nil {
 		return c.stop(selectedSideIntegrity, err)
 	}
-	if !allImageChecks(checkpointMatchesTreeEnvelope(cp, tree), tree.Authority.Lifecycle == mdbx.StorageLifecycleRecoveryRequiredV1, (tree.SourceIntent == nil) == cp.OriginalSourceIntent.Replacement) {
+	if !allImageChecks(checkpointMatchesTreeEnvelope(cp, tree), (tree.SourceIntent == nil) == cp.OriginalSourceIntent.Replacement) {
 		return c.stop(selectedSideIntegrity, errImageEnvelopeInvalid)
 	}
 	c.tree, c.prev = tree, cp
@@ -796,9 +796,6 @@ func (c *imageChunkCall) descriptor() (mdbx.TreeImagePublicationV1, error) {
 	raw, err := EncodeImageAuthorityEnvelopeV1(c.tree, cp, !cp.OriginalSourceIntent.Replacement)
 	if err != nil {
 		return zero, c.stop(selectedSideInvariant, err)
-	}
-	if len(raw) > mdbx.MaxMetadataBytes {
-		return zero, c.stop(selectedSideCapacity, errImageEntryAuthorityLimit)
 	}
 	pairs := c.records
 	pairs[0] = imagePairRecord(mdbx.TreeSchemaV1DBIs()[0], 0x10, d.TargetCurrentID, d.TargetLagID, mdbx.LogicalCounterValue(cp.LogicalBytes, cp.EntryCount))

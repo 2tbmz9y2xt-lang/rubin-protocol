@@ -132,6 +132,7 @@ func (w *chunkWorld) readFailure(t *testing.T, lo int, tc chunkRead) {
 	checkChunkOld(t, out, tc.result, "")
 	logicalMDBXAssert(t, out.Site == tc.site.name && out.Role == tc.site.role && out.Decision == tc.decision, "read disposition %+v", out)
 	logicalMDBXAssert(t, tc.cause == nil || any(out.Cause) == any(tc.cause), "read cause %v want %v", out.Cause, tc.cause)
+	logicalMDBXAssert(t, any(tc.cause) != any(errImageEnvelopeInvalid) || out.Err.Error() == "IMAGE chunk planner decision" && any(out.Err) != any(out.Cause), "envelope refusal %+v", out)
 	logicalMDBXAssert(t, any(tc.cause) != any(errImageChunkPhase) || out.Cause.Error() == "store phase not eligible for IMAGE Tag 2 append", "chunk phase %v", out.Cause)
 	p2, r2 := w.view.counts()
 	logicalMDBXAssert(t, ev.BeginOld == 1 && ev.OldAborts == 1 && ev.BeginWrite == 0 && ev.Commits == 0 && p == p2 && r == r2 && before == w.view.viewReadCalls.Load() && lookups == 0 && w.cfg.Choice.Excluded() == tc.excluded && mdbx.FixtureReservationLive(w.owner) == 0, "later effects %+v calls %d", ev, lookups)
@@ -173,9 +174,9 @@ func (w *chunkWorld) readFailure(t *testing.T, lo int, tc chunkRead) {
 }
 
 func TestImageChunkFixtureControl(t *testing.T) {
-	for _, name := range []string{"foreign", "both foreign", "checkpoint", "missing", "zero", "width", "role", "carrier", "no carrier", "pending mismatch", "authority first", "completed", "history", "early history", "empty", "complete route", "other route", "digest", "choice base", "choice law"} {
+	for _, name := range []string{"foreign", "both foreign", "checkpoint", "missing", "zero", "width", "role", "carrier", "no carrier", "replacement carrier", "pending mismatch", "authority first", "completed", "history", "early history", "empty", "complete route", "other route", "digest", "choice base", "choice law"} {
 		t.Run(name, func(t *testing.T) {
-			w := newChunk(t, chunkSeed(), "archive")
+			w := newChunk(t, chunkSeed(), map[bool]string{true: "replacement", false: "archive"}[name == "replacement carrier"])
 			keys := chunkSites(w.entries[0])
 			tc := chunkRead{armed: keys[2], result: chunkCorrupt, cause: errImageEntryDatabaseMismatch}
 			cp, tree, id := w.initial, w.base, testHashByte(0x99)
@@ -194,7 +195,7 @@ func TestImageChunkFixtureControl(t *testing.T) {
 				tc.cause = errImageEntryMissingDBID
 			case "width":
 				tc.site, tc.width, tc.cause = keys[1], make([]byte, 31), nil
-			case "role", "carrier", "no carrier", "pending mismatch", "authority first", "early history":
+			case "role", "carrier", "no carrier", "replacement carrier", "pending mismatch", "authority first", "early history":
 				tc.cause, tc.armed = errImageEnvelopeInvalid, keys[1]
 				switch name {
 				case "role":
@@ -203,6 +204,8 @@ func TestImageChunkFixtureControl(t *testing.T) {
 					tree.SourceIntent.Payload[104]++
 				case "no carrier":
 					tree.SourceIntent = nil
+				case "replacement carrier":
+					tree.SourceIntent = &mdbx.TreeSourceIntentV1{Kind: mdbx.TreeSourceIntentImageV1, Payload: logicalMDBXMust(cp.OriginalSourceIntent.Encode())}
 				case "pending mismatch":
 					tree = imageEntryPruneRecoveryEnv(w.base.SourceIntent.Payload)
 				case "authority first":
