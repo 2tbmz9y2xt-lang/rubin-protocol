@@ -395,8 +395,7 @@ func (f *imageTestFixture) failOptionalWrite(t *testing.T, session int) {
 // exactly the frame header of the first expected query and nothing after it.
 func (f *imageTestFixture) requireFirstHeaderOnlyAfter(t *testing.T, session int, prefix []byte, header bool) {
 	t.Helper()
-	cfg := f.s.cfg.PeerRuntimeConfig
-	stream := f.wires[session].bytes()
+	cfg, stream := f.s.cfg.PeerRuntimeConfig, f.wires[session].bytes()
 	require(t, bytes.HasPrefix(stream, prefix), "stream %x does not start with the %d bytes accepted before the write", stream, len(prefix))
 	reader := bytes.NewReader(stream[len(prefix):])
 	if header {
@@ -415,8 +414,7 @@ func (f *imageTestFixture) requireFirstHeaderOnlyAfter(t *testing.T, session int
 // requireAttemptKept repeats start on the session's source in round and requires the attempted refusal with no query.
 func (f *imageTestFixture) requireAttemptKept(t *testing.T, round *ImageRound, session int, start byte) {
 	t.Helper()
-	got := requestWithin(lifecycleWatchdog, round, t.Context(), f.ids[session], start, imageTestByteLimit)
-	requireEqual(t, got, imageResult{err: errImageAttempted}, "the refused start again on its session")
+	requireEqual(t, requestWithin(lifecycleWatchdog, round, t.Context(), f.ids[session], start, imageTestByteLimit), imageResult{err: errImageAttempted}, "the refused start again on its session")
 }
 
 // failedOnClosed makes the next request on the session whose one-call frame write failed, before its own state reads, and
@@ -1556,7 +1554,6 @@ func testImageEndDuringWrite(t *testing.T) {
 			if tc.writeErr == nil {
 				f.requireFault(t, 0, 0, "", "after the first write")
 			}
-			calls := [3]int{1, 1, 1} // the failed write's own deadline call, write and close
 			var wantNextErr error
 			current := 1
 			if tc.writeErr != nil {
@@ -1575,7 +1572,7 @@ func testImageEndDuringWrite(t *testing.T) {
 			requireEqual(t, f.instance(2) != nil, current == 1, "next request remains current")
 			if tc.writeErr != nil {
 				f.requireFault(t, 0, 1, tc.writeErr.Error(), "after the next request")
-				requireEqual(t, f.conns[0].socketCalls(), calls, "write deadlines, writes and closes of the failed write, and none of the refused next request")
+				requireEqual(t, f.conns[0].socketCalls(), [3]int{1, 1, 1}, "write deadlines, writes and closes of the failed write, and none of the refused next request") // the failed write's own deadline call, write and close
 				requireEqual(t, len(f.wires[0].bytes()), 0, "bytes written by the failed write and the next request")
 				return
 			}
@@ -1707,7 +1704,9 @@ type imageHookCtx struct {
 func newImageHookCtx() *imageHookCtx {
 	return &imageHookCtx{done: make(chan struct{}), funcs: make(map[*func()]struct{})}
 }
+
 func (c *imageHookCtx) Deadline() (time.Time, bool) { c.deadlines.Add(1); return time.Time{}, false }
+
 func (c *imageHookCtx) Done() <-chan struct{} {
 	c.doneCalls.Add(1)
 	return c.done
@@ -1724,7 +1723,10 @@ func (c *imageHookCtx) readCounts() [3]int64 {
 	return [3]int64{c.doneCalls.Load(), int64(c.errCalls), c.valueCalls.Load()}
 }
 
-func (c *imageHookCtx) fullReadCounts() [4]int64 { r := c.readCounts(); return [4]int64{r[0], r[1], r[2], c.deadlines.Load()} }
+func (c *imageHookCtx) fullReadCounts() [4]int64 {
+	r := c.readCounts()
+	return [4]int64{r[0], r[1], r[2], c.deadlines.Load()}
+}
 
 func (c *imageHookCtx) Err() error {
 	c.mu.Lock()
@@ -1950,10 +1952,9 @@ func (f *imageTestFixture) onClose(session int, hook func()) {
 	conn := f.conns[session]
 	conn.mu.Lock()
 	conn.closeHook = func() {
-		if fired.Swap(true) {
-			return
+		if !fired.Swap(true) {
+			hook()
 		}
-		hook()
 	}
 	conn.mu.Unlock()
 }

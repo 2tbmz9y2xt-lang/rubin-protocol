@@ -40,7 +40,9 @@ func TestImageRequesterLifetime(t *testing.T) {
 	t.Run("reply against transport refusal", testImageReplyAgainstRefusal)
 	t.Run("failed probe write beside the reconstruction of its body hash", testImageFailedProbeBesideReconstruction)
 	t.Run("verified probe reply across a failed write whose error text read returns", func(t *testing.T) { checkImageReplyAcrossFailedWrite(t, imageFailedWriteReplyCase{probe: true}) })
-	t.Run("verified probe reply across a failed write whose error text read panics", func(t *testing.T) { checkImageReplyAcrossFailedWrite(t, imageFailedWriteReplyCase{probe: true, unwind: 1}) })
+	t.Run("verified probe reply across a failed write whose error text read panics", func(t *testing.T) {
+		checkImageReplyAcrossFailedWrite(t, imageFailedWriteReplyCase{probe: true, unwind: 1})
+	})
 	t.Run("reply across a failed write", testImageReplyAcrossFailedWrite)
 	for _, probe := range []bool{false, true} {
 		t.Run("unwound "+map[bool]string{false: "request", true: "probe"}[probe]+" keeps its correlation across the next refusal", func(t *testing.T) { testImageUnwoundCorrelationAcrossRefusal(t, probe) })
@@ -754,7 +756,9 @@ func checkImageReplyAgainstRefusal(t *testing.T, probe, replyFirst bool) {
 	if probe {
 		command, payload = replyChunk, func(q consensus.UTXOImageQuery) []byte { return replyChunkBytes(q, nil, nil, nil, nil) }
 	}
-	query := func(id uint64, start byte) consensus.UTXOImageQuery { return imageReplyQuery(replyEmptyAnchor, id, start, replyLimit) }
+	query := func(id uint64, start byte) consensus.UTXOImageQuery {
+		return imageReplyQuery(replyEmptyAnchor, id, start, replyLimit)
+	}
 	send := func(session int, q consensus.UTXOImageQuery, want error, body ...[32]byte) {
 		t.Helper()
 		requireEqual(t, imageReplyCallWithin(r, t.Context(), f.ids[session], q, append(body, hash)[0]), imageResult{q, want}, "request result")
@@ -840,11 +844,9 @@ func checkImageReplyAgainstRefusal(t *testing.T, probe, replyFirst bool) {
 	}
 	require(t, f.conns[0].socketCalls() == [3]int{calls[0] + 1, calls[1] + 1, calls[2]} && len(f.wires[0].bytes()) == accepted && observePeer(p) == beforeObs, "across failed optional frame: calls=%v bytes=%d", f.conns[0].socketCalls(), len(f.wires[0].bytes()))
 	requireSameDump(t, peerDump(p, skip...), beforeDump, "peer, re-request slot, compact budget lease and IMAGE session across the failed optional frame and the request")
-	next := map[bool]uint64{true: 4, false: 5}[replyFirst]
 	perPeer, global := f.usage(r, 0)
-	admitted := next - 1 // this session's taken, sibling and parked requests, and query(4, 4) when refused first
-	units := func(v imageUnitVector) [5]uint64 { return [5]uint64{v[unitCurrentAssignments], v[unitDistinctStarts], v[unitSourceAttempts], v[unitAdmittedRequests], v[unitPendingNetworkBytes]} }
-	requireEqual(t, [2][5]uint64{units(perPeer), units(global)}, [2][5]uint64{{1, admitted, admitted, admitted, 0}, {1, admitted, admitted + 1, admitted + 1, 0}}, "usage after the refusal")
+	admitted, next := map[bool]uint64{true: 3, false: 4}[replyFirst], map[bool]uint64{true: 4, false: 5}[replyFirst] // this session's taken, sibling and parked requests, and query(4, 4) when refused first
+	requireEqual(t, [2][5]uint64{{perPeer[unitCurrentAssignments], perPeer[unitDistinctStarts], perPeer[unitSourceAttempts], perPeer[unitAdmittedRequests], perPeer[unitPendingNetworkBytes]}, {global[unitCurrentAssignments], global[unitDistinctStarts], global[unitSourceAttempts], global[unitAdmittedRequests], global[unitPendingNetworkBytes]}}, [2][5]uint64{{1, admitted, admitted, admitted, 0}, {1, admitted, admitted + 1, admitted + 1, 0}}, "usage after the refusal")
 	for _, unit := range []int{unitDistinctStarts, unitSourceAttempts, unitAdmittedRequests} {
 		perPeer[unit], global[unit] = perPeer[unit]+1, global[unit]+1
 	}
@@ -893,9 +895,8 @@ func testImageFailedProbeBesideReconstruction(t *testing.T) {
 	compact, lostAtClose := armCompactRequest(t, p), "not probed"
 	f.onClose(0, func() { _, lostAtClose = dumpIfFree(p, compact, heldLocks(p)) })
 	f.wires[0].armStallAfter(0).release <- syscall.EPIPE
-	q := imageReplyQuery(replyEmptyAnchor, 1, 1, replyLimit)
+	q, q2 := imageReplyQuery(replyEmptyAnchor, 1, 1, replyLimit), imageReplyQuery(replyEmptyAnchor, 2, 2, replyLimit)
 	requireEqual(t, imageReplyCallWithin(r, t.Context(), f.ids[0], q, compact.hash), imageResult{q, syscall.EPIPE}, "probe whose write failed")
-	q2 := imageReplyQuery(replyEmptyAnchor, 2, 2, replyLimit)
 	requireEqual(t, imageReplyCallWithin(r, t.Context(), f.ids[0], q2, compact.hash), imageResult{q2, net.ErrClosed}, "next probe on the session of the failed probe")
 	f.requireReplyAttemptKept(t, r, 0, 2, compact.hash)
 	f.requireEmpty(r, 1, errImageNoAssignment)
@@ -1280,8 +1281,7 @@ func testImageRefusalAcrossDrain(t *testing.T, canceled bool) {
 // write, or by the message size cap refusing its frame before the connection, under contexts whose stop re-enters
 // Receive for an unassigned start and counts a Receive that could not return while the stop ran.
 func checkImageTransportEndHooks(t *testing.T, end string) {
-	f := newImageTestFixture(t, 2)
-	ctx, owner := newImageHookCtx(), newImageHookCtx()
+	f, ctx, owner := newImageTestFixture(t, 2), newImageHookCtx(), newImageHookCtx()
 	round := f.roundCtx(t, owner, imageTestLimits(), 0)
 	var stops, blocked atomic.Int32
 	stop := func() {
@@ -1348,8 +1348,7 @@ func checkImageTransportEndHooks(t *testing.T, end string) {
 	if end != "write failure" && end != "write refusal" {
 		calls = [3]int{calls[0] + 1, calls[1] + 1, calls[2] + 1} // the cap refusal left direct writes allowed, so the next request reaches the closed connection
 	}
-	require(t, f.conns[0].socketCalls() == calls && stops.Load() == 0 && original.ref.Load() == nil && [3]bool{stoppers[0](), stoppers[1](), original.timer.Stop()} == [3]bool{} && f.leases() == leases,
-		"after transport end: calls=%v stops=%d blocked=%d ref=%v leases=%d", f.conns[0].socketCalls(), stops.Load(), blocked.Load(), original.ref.Load() != nil, f.leases())
+	require(t, f.conns[0].socketCalls() == calls && stops.Load() == 0 && original.ref.Load() == nil && [3]bool{stoppers[0](), stoppers[1](), original.timer.Stop()} == [3]bool{} && f.leases() == leases, "after transport end: calls=%v stops=%d blocked=%d ref=%v leases=%d", f.conns[0].socketCalls(), stops.Load(), blocked.Load(), original.ref.Load() != nil, f.leases())
 	usage := imageUsage(0, 1, 1, 1, 0)
 	f.requireUsage(t, round, 0, usage, usage, "after the transport end")
 	replacement := f.round(t, imageTestLimits(), 1)
@@ -2701,8 +2700,7 @@ func checkImageReplyAcrossFailedWrite(t *testing.T, tc imageFailedWriteReplyCase
 			imageUnwinder(tc.unwind == 2)()
 		}
 	}}
-	prior := p.conn.socketCalls()
-	closeGot, closeErr, closeHeld, closeFired := ImageResult{}, errImageNoResult, "not probed", atomic.Bool{}
+	prior, closeGot, closeErr, closeHeld, closeFired := p.conn.socketCalls(), ImageResult{}, errImageNoResult, "not probed", atomic.Bool{}
 	p.conn.mu.Lock()
 	p.conn.closeHook = func() {
 		if !closeFired.Swap(true) {
@@ -2771,8 +2769,7 @@ func checkImageReplyAcrossFailedWrite(t *testing.T, tc imageFailedWriteReplyCase
 	case tc.negative:
 		requireReplyNoRange(t, f.requireReceive(r, q, "", nil))
 	default:
-		tok := f.takeEmptyRange(r, q, tc.probe)
-		if tc.probe {
+		if tok := f.takeEmptyRange(r, q, tc.probe); tc.probe {
 			f.requireToken(tok, r, 0, hash, true)
 		}
 	}
@@ -2787,8 +2784,7 @@ func testImageUnwoundCorrelationAcrossRefusal(t *testing.T, probe bool) {
 	f, r := newReplyRound(t, 1, replyEmptyAnchor, imageReplyLimits(), probe)
 	p, hash, goexit := f.workers[0], [32]byte{0x63}, !probe
 	p.current.setLastError("prior diagnostic")
-	qA, qB := imageReplyQuery(replyEmptyAnchor, 1, 1, replyLimit), imageReplyQuery(replyEmptyAnchor, 2, 2, replyLimit)
-	calls := p.conn.socketCalls()
+	qA, qB, calls := imageReplyQuery(replyEmptyAnchor, 1, 1, replyLimit), imageReplyQuery(replyEmptyAnchor, 2, 2, replyLimit), p.conn.socketCalls()
 	send := f.parkReplySend(r, t.Context(), 0, qA, hash, unwindReplyWrite(goexit))
 	defer send.release()
 	inst := replyCurrentInstance(f, r, qA)
@@ -2822,12 +2818,12 @@ func testImageEarlierOutcomeAcrossFailedWrite(t *testing.T, probe, beforeConnect
 		requireEqual(t, imageReplyCallWithin(r, t.Context(), f.ids[session], q, hash), imageResult{q, want}, "request result")
 		return q
 	}
-	deliver := func(session int, q consensus.UTXOImageQuery) {
+	deliver := func(session int, q consensus.UTXOImageQuery) consensus.UTXOImageQuery {
 		t.Helper()
 		must(t, f.peers[session].handleOptionalImageReply(message{Command: replyChunk, Payload: replyChunkBytes(q, nil, nil, nil, nil)}), "IMAGE reply")
+		return q
 	}
-	earlier := send(1, 1, 1, nil)
-	deliver(1, earlier)
+	earlier := deliver(1, send(1, 1, 1, nil))
 	calls := f.conns[0].socketCalls()
 	if beforeConnection {
 		cfg, usual := &f.s.cfg.PeerRuntimeConfig, f.s.cfg.PeerRuntimeConfig.MaxMessageSize
@@ -2851,20 +2847,17 @@ func testImageEarlierOutcomeAcrossFailedWrite(t *testing.T, probe, beforeConnect
 		requireEqual(t, f.conns[0].socketCalls(), [3]int{calls[0] + 1, calls[1] + 1, calls[2] + 1}, "socket calls after failed write and refusals")
 		f.requireFault(t, 0, 1, syscall.EPIPE.Error(), "after failed write and refusals")
 	}
-	blocked := send(1, 2, 4, nil)
-	deliver(1, blocked)
+	blocked := deliver(1, send(1, 2, 4, nil))
 	requireReplyNoRange(t, f.requireReceive(r, blocked, "", errImageHolderLimit))
 	if token := f.takeEmptyRange(r, earlier, probe); probe {
 		f.requireToken(token, r, 1, hash, true)
 	}
 	f.requireEmpty(r, 1, errImageNoAssignment)
-	next := send(1, 3, 5, nil)
-	deliver(1, next)
+	next := deliver(1, send(1, 3, 5, nil))
 	f.takeEmptyRange(r, next, probe)
 	_, global := f.usage(r, 1)
 	requireEqual(t, global[unitScalarProofWork], uint64(10788), "global scalar proof work after three verified empty ranges")
-	fourth := send(1, 4, 6, nil)
-	deliver(1, fourth)
+	deliver(1, send(1, 4, 6, nil))
 	f.requireEmpty(r, 6, context.Canceled)
 	_, global = f.usage(r, 1)
 	require(t, global[unitScalarProofWork] == 10917 && global[unitHashes] == 3 && global[unitHolderBytes] == 0, "after global scalar proof work refusal: scalarWork=%d hashes=%d holder=%d, want 10917, 3, 0", global[unitScalarProofWork], global[unitHashes], global[unitHolderBytes])
@@ -2893,8 +2886,7 @@ func testImageDirectWritesBesideReaderLease(t *testing.T, retryFirst bool) {
 	waitRetryBarrier(t, p)
 	requireImageResult(t, f.request(round, ctx, 0, 5), wantID, 5, net.ErrClosed, "IMAGE request after failed direct write")
 	f.requireAttemptKept(t, round, 0, 5)
-	wantCalls := [3]int{calls[0] + 1, calls[1] + 1, calls[2] + 1}
-	chargeLost := compact.chargeLost(p.service.inboundBudget)
+	wantCalls, chargeLost := [3]int{calls[0] + 1, calls[1] + 1, calls[2] + 1}, compact.chargeLost(p.service.inboundBudget)
 	require(t, slot.phase == blockRetryWaiting && slot.ctx.Err() == context.Canceled && p.inboundLease == compact.lease && chargeLost == "" && f.conns[0].socketCalls() == wantCalls, "beside reader lease: phase=%d ctxErr=%v leaseSame=%v lost=%q calls=%v", slot.phase, slot.ctx.Err(), p.inboundLease == compact.lease, chargeLost, f.conns[0].socketCalls())
 	compact.releaseByReader(t, p)
 	sent := directRetry(t, p, other)
