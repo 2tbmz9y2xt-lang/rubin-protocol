@@ -168,8 +168,7 @@ func newChunk(t *testing.T, entries []UTXOImageEntry, mode string) *chunkWorld {
 	t.Helper()
 	w := &chunkWorld{entries: entries, view: chunkVersionView{imageReleaseView: imageReleaseView{imageEntryView: &imageEntryView{version: 7}}}}
 	w.imageEntryWorld, w.claimCleanup = newImageEntryDetachedWorld(t, 0x71)
-	profile := map[bool]mdbx.StorageProfileV1{true: mdbx.StorageProfileArchiveV1, false: mdbx.StorageProfilePrunedV1}[mode == "archive" || strings.HasPrefix(mode, "retry")]
-	rep := mode == "replacement"
+	rep, profile := mode == "replacement", map[bool]mdbx.StorageProfileV1{true: mdbx.StorageProfileArchiveV1, false: mdbx.StorageProfilePrunedV1}[mode == "archive" || strings.HasPrefix(mode, "retry")]
 	in := imageEntryIntentFor(w.dbID, profile, rep, imageEntryMode(rep))
 	in.Target.TipHeight, in.Base.Height, in.Base.UTXORoot = 15840, 720, chunkOracle(entries).child.Digest
 	if mode == "genesis" {
@@ -548,13 +547,32 @@ func TestImageChunkRoot(t *testing.T) {
 }
 
 func TestImageChunkRange(t *testing.T) {
-	cover := func(name string, lo, hi int, change func(*chunkInput)) {
-		t.Run(name, func(t *testing.T) {
-			typed := !strings.HasPrefix(name, "wire ")
-			w := seededChunk(t, chunkSeed(), "pruned", lo, typed)
-			in, calls := w.input(t, lo, hi, typed), 0
-			change(&in)
-			if name == "conflict" {
+	type cover struct {
+		name   string
+		lo, hi int
+		change func(*chunkInput)
+	}
+	for _, tc := range slices.Concat(
+		[]cover{{"first start", 0, 1, func(i *chunkInput) { i.q.StartKey[35] = 1 }}, {"wire first", 0, 1, func(i *chunkInput) { i.q.StartKey[35] = 1 }}, {"wire gap", 2, 3, func(i *chunkInput) { i.q.StartKey[35] = 8 }}},
+		[]cover{{"first predecessor", 0, 1, func(i *chunkInput) { p := chunkEntry(0); i.interval.Predecessor = &p }}, {"off successor", 1, 2, func(i *chunkInput) { i.q.StartKey[35]-- }}, {"overlap", 1, 2, func(i *chunkInput) { i.interval.Entries[0] = chunkEntry(5) }}},
+		[]cover{{"overlap with predecessor", 1, 2, func(i *chunkInput) { p := chunkEntry(5); i.interval.Entries[0], i.interval.Predecessor = p, &p }}, {"identical", 0, 2, func(i *chunkInput) { i.interval.Entries[1] = i.interval.Entries[0] }}},
+		[]cover{{"conflict", 0, 2, func(i *chunkInput) {
+			i.interval.Entries[1] = testP2PKEntry(i.interval.Entries[0].Outpoint, 1, 12, 100, false)
+		}}, {"reverse", 0, 2, func(i *chunkInput) { slices.Reverse(i.interval.Entries) }}},
+		[]cover{{"extra predecessor", 1, 2, func(i *chunkInput) { p := chunkEntry(5); i.interval.Predecessor = &p }}, {"missing predecessor", 2, 3, func(i *chunkInput) { i.interval.Predecessor = nil }}, {"wrong predecessor", 2, 3, func(i *chunkInput) { i.interval.Predecessor.Outpoint.Vout-- }}},
+		[]cover{{"predecessor txid", 2, 3, func(i *chunkInput) { i.interval.Predecessor.Outpoint.Txid[31]++ }}, {"predecessor type", 2, 3, func(i *chunkInput) { i.interval.Predecessor.Entry.CovenantType++ }}, {"changed predecessor", 2, 3, func(i *chunkInput) { i.interval.Predecessor.Entry.Value++ }}},
+		[]cover{{"predecessor height", 2, 3, func(i *chunkInput) { i.interval.Predecessor.Entry.CreationHeight++ }}, {"predecessor coinbase", 2, 3, func(i *chunkInput) { i.interval.Predecessor.Entry.CreatedByCoinbase = true }}, {"predecessor data", 2, 3, func(i *chunkInput) { i.interval.Predecessor.Entry.CovenantData[1]++ }}},
+		[]cover{{"after last", 2, 3, func(i *chunkInput) { i.interval.Entries = nil }}, {"empty suffix", 2, 3, func(i *chunkInput) { i.interval.Entries, i.interval.Predecessor = nil, nil }}},
+		[]cover{{"empty with predecessor", 0, 3, func(i *chunkInput) { p := chunkEntry(5); i.interval.Entries, i.interval.Predecessor = nil, &p }}, {"empty nonterminal", 0, 1, func(i *chunkInput) { i.interval.Entries = nil }}},
+		[]cover{{"missing terminal", 0, 3, func(i *chunkInput) { i.interval.Terminal = false }}, {"contradictory terminal", 0, 1, func(i *chunkInput) { i.interval.Terminal = true }}},
+		[]cover{{"repeated edge", 0, 1, func(i *chunkInput) { i.interval.RightEdge[1].Depth = i.interval.RightEdge[0].Depth }}, {"wrong side", 0, 1, func(i *chunkInput) { i.interval.RightEdge[1].Depth = 287 }}, {"reverse edge", 0, 1, func(i *chunkInput) { slices.Reverse(i.interval.RightEdge) }}},
+	) {
+		t.Run(tc.name, func(t *testing.T) {
+			typed := !strings.HasPrefix(tc.name, "wire ")
+			w := seededChunk(t, chunkSeed(), "pruned", tc.lo, typed)
+			in, calls := w.input(t, tc.lo, tc.hi, typed), 0
+			tc.change(&in)
+			if tc.name == "conflict" {
 				a, b := in.interval.Entries[0], in.interval.Entries[1]
 				logicalMDBXAssert(t, a.Outpoint == b.Outpoint && a.Entry.Value > 0 && b.Entry.Value == a.Entry.Value+1, "duplicate amount setup")
 			}
@@ -562,44 +580,14 @@ func TestImageChunkRange(t *testing.T) {
 			if !typed {
 				echo := EncodeUTXOImageNotAvailable(in.q)
 				copy(in.payload, echo[:])
-				imageProofAccept(t, name, in.payload, *in.interval)
+				imageProofAccept(t, tc.name, in.payload, *in.interval)
 			}
 			w.cfg.Rotation = testImageRotation{createFn: func(uint64) *NativeSuiteSet { calls++; return NewNativeSuiteSet(1) }}
 			logicalMDBXAssert(t, any(w.reject(t, t.Context(), in, chunkOld, "image_range", 0, &calls).Cause) == any(errImageChunkInput), "expected direct cover cause")
-			w.commit(t, w.input(t, lo, hi, typed))
-			logicalMDBXAssert(t, calls == hi-lo, "valid counterpart calls %d", calls)
+			w.commit(t, w.input(t, tc.lo, tc.hi, typed))
+			logicalMDBXAssert(t, calls == tc.hi-tc.lo, "valid counterpart calls %d", calls)
 		})
 	}
-	cover("first start", 0, 1, func(i *chunkInput) { i.q.StartKey[35] = 1 })
-	cover("wire first", 0, 1, func(i *chunkInput) { i.q.StartKey[35] = 1 })
-	cover("wire gap", 2, 3, func(i *chunkInput) { i.q.StartKey[35] = 8 })
-	cover("first predecessor", 0, 1, func(i *chunkInput) { p := chunkEntry(0); i.interval.Predecessor = &p })
-	cover("off successor", 1, 2, func(i *chunkInput) { i.q.StartKey[35]-- })
-	cover("overlap", 1, 2, func(i *chunkInput) { i.interval.Entries[0] = chunkEntry(5) })
-	cover("overlap with predecessor", 1, 2, func(i *chunkInput) { p := chunkEntry(5); i.interval.Entries[0], i.interval.Predecessor = p, &p })
-	cover("identical", 0, 2, func(i *chunkInput) { i.interval.Entries[1] = i.interval.Entries[0] })
-	cover("conflict", 0, 2, func(i *chunkInput) {
-		i.interval.Entries[1] = testP2PKEntry(i.interval.Entries[0].Outpoint, 1, 12, 100, false)
-	})
-	cover("reverse", 0, 2, func(i *chunkInput) { slices.Reverse(i.interval.Entries) })
-	cover("extra predecessor", 1, 2, func(i *chunkInput) { p := chunkEntry(5); i.interval.Predecessor = &p })
-	cover("missing predecessor", 2, 3, func(i *chunkInput) { i.interval.Predecessor = nil })
-	cover("wrong predecessor", 2, 3, func(i *chunkInput) { i.interval.Predecessor.Outpoint.Vout-- })
-	cover("predecessor txid", 2, 3, func(i *chunkInput) { i.interval.Predecessor.Outpoint.Txid[31]++ })
-	cover("predecessor type", 2, 3, func(i *chunkInput) { i.interval.Predecessor.Entry.CovenantType++ })
-	cover("changed predecessor", 2, 3, func(i *chunkInput) { i.interval.Predecessor.Entry.Value++ })
-	cover("predecessor height", 2, 3, func(i *chunkInput) { i.interval.Predecessor.Entry.CreationHeight++ })
-	cover("predecessor coinbase", 2, 3, func(i *chunkInput) { i.interval.Predecessor.Entry.CreatedByCoinbase = true })
-	cover("predecessor data", 2, 3, func(i *chunkInput) { i.interval.Predecessor.Entry.CovenantData[1]++ })
-	cover("after last", 2, 3, func(i *chunkInput) { i.interval.Entries = nil })
-	cover("empty suffix", 2, 3, func(i *chunkInput) { i.interval.Entries, i.interval.Predecessor = nil, nil })
-	cover("empty with predecessor", 0, 3, func(i *chunkInput) { p := chunkEntry(5); i.interval.Entries, i.interval.Predecessor = nil, &p })
-	cover("empty nonterminal", 0, 1, func(i *chunkInput) { i.interval.Entries = nil })
-	cover("missing terminal", 0, 3, func(i *chunkInput) { i.interval.Terminal = false })
-	cover("contradictory terminal", 0, 1, func(i *chunkInput) { i.interval.Terminal = true })
-	cover("repeated edge", 0, 1, func(i *chunkInput) { i.interval.RightEdge[1].Depth = i.interval.RightEdge[0].Depth })
-	cover("wrong side", 0, 1, func(i *chunkInput) { i.interval.RightEdge[1].Depth = 287 })
-	cover("reverse edge", 0, 1, func(i *chunkInput) { slices.Reverse(i.interval.RightEdge) })
 	empty, extra := newChunkInput(t, nil, "pruned", 0, false)
 	extra.payload = append(extra.payload, make([]byte, 34)...)
 	binary.LittleEndian.PutUint16(extra.payload[127:], 1)
@@ -673,33 +661,27 @@ func TestImageChunkScalars(t *testing.T) {
 	binary.BigEndian.PutUint16(in.payload[len(in.payload)-34:], 287)
 	scalar(t, in, "image_range", errImageChunkInput)
 	base[8], base[120] = base[8]+1, 1
-	wire := func(name string, size, offset int, patch []byte, want string) {
-		t.Run(name, func(t *testing.T) {
-			in.payload = make([]byte, size)
+	type wire struct {
+		name, want   string
+		size, offset int
+		patch        []byte
+	}
+	for _, tc := range slices.Concat(
+		[]wire{{"short query", "image_encoding", 119, 0, nil}, {"missing count", "image_encoding", 123, 0, nil}, {"short entry span", "image_count", 184, 0, nil}, {"minimal span", "image_identity", 185, 0, nil}},
+		[]wire{{"started data", "image_encoding", 185, 170, []byte{15}}, {"nonminimal", "image_encoding", 187, 170, []byte{253}}, {"excess data", "image_encoding", 185, 170, []byte{254, 1, 0, 1}}},
+		[]wire{{"complete excess data", "image_encoding", 129 + 60 + 65537, 170, []byte{254, 1, 0, 1}}, {"maximum data", "image_identity", 129 + 60 + 65536, 170, []byte{254, 0, 0, 1}}},
+		[]wire{{"coinbase flag", "image_encoding", 185, 179, []byte{2}}, {"predecessor flag", "image_encoding", 185, 180, []byte{2}}, {"truncated predecessor", "image_encoding", 185, 180, []byte{1}}},
+		[]wire{{"truncated flag", "image_encoding", 185, 170, []byte{5}}, {"trailing", "image_encoding", 186, 0, nil}, {"edge span", "image_count", 218, 183, []byte{1}}},
+		[]wire{{"last depth", "image_identity", 219, 183, []byte{1, 0, 1, 31}}, {"past depth", "image_encoding", 219, 183, []byte{1, 0, 1, 32}}},
+		[]wire{{"entries", "image_count", 2097152, 120, []byte{71, 146}}, {"edges", "image_count", 10011, 183, []byte{33, 1}}},
+	) {
+		t.Run(tc.name, func(t *testing.T) {
+			in.payload = make([]byte, tc.size)
 			copy(in.payload, base)
-			copy(in.payload[offset:], patch)
-			scalar(t, in, want, errImageChunkInput)
+			copy(in.payload[tc.offset:], tc.patch)
+			scalar(t, in, tc.want, errImageChunkInput)
 		})
 	}
-	wire("short query", 119, 0, nil, "image_encoding")
-	wire("missing count", 123, 0, nil, "image_encoding")
-	wire("short entry span", 184, 0, nil, "image_count")
-	wire("minimal span", 185, 0, nil, "image_identity")
-	wire("started data", 185, 170, []byte{15}, "image_encoding")
-	wire("nonminimal", 187, 170, []byte{253}, "image_encoding")
-	wire("excess data", 185, 170, []byte{254, 1, 0, 1}, "image_encoding")
-	wire("complete excess data", 129+60+65537, 170, []byte{254, 1, 0, 1}, "image_encoding")
-	wire("maximum data", 129+60+65536, 170, []byte{254, 0, 0, 1}, "image_identity")
-	wire("coinbase flag", 185, 179, []byte{2}, "image_encoding")
-	wire("predecessor flag", 185, 180, []byte{2}, "image_encoding")
-	wire("truncated predecessor", 185, 180, []byte{1}, "image_encoding")
-	wire("truncated flag", 185, 170, []byte{5}, "image_encoding")
-	wire("trailing", 186, 0, nil, "image_encoding")
-	wire("edge span", 218, 183, []byte{1}, "image_count")
-	wire("last depth", 219, 183, []byte{1, 0, 1, 31}, "image_identity")
-	wire("past depth", 219, 183, []byte{1, 0, 1, 32}, "image_encoding")
-	wire("entries", 2097152, 120, []byte{71, 146}, "image_count")
-	wire("edges", 10011, 183, []byte{33, 1}, "image_count")
 	commands := map[string][]byte{"alien": base[:120], "utxonotavail": base[:120], "utxoimg": make([]byte, 2097153)}
 	for _, cmd := range slices.Sorted(maps.Keys(commands)) {
 		in.command, in.payload = [12]byte{}, commands[cmd]
@@ -756,22 +738,25 @@ func TestImageChunkCorrelation(t *testing.T) {
 		w.commit(t, w.input(t, 0, 1, typed))
 	}
 	w, in := newChunkInput(t, append([]UTXOImageEntry{chunkEntry(0)}, chunkSeed()...), "archive", 4, false)
-	calls := 0
+	calls, win, reply := 0, w.cfg.Window, w.cfg.ReplyContext
 	w.cfg.Rotation = testImageRotation{createFn: func(uint64) *NativeSuiteSet { calls++; return NewNativeSuiteSet(1) }}
 	for i := 1; i < len(in.interval.Entries); i++ {
 		in.interval.Entries[i].Entry.CovenantData = make([]byte, 65536)
 	}
 	payload, ok, _ := EncodeUTXOImageChunk(in.q, in.interval.Entries, nil, nil, nil)
-	logicalMDBXAssert(t, ok && len(payload) == 129+89+3*65596, "large interval length %d", len(payload))
-	for d, reason := range []string{"image_range", "image_count"} {
-		in.payload, w.cfg.Expected.ByteLimit = payload, uint32(len(payload)-d)
+	logicalMDBXAssert(t, ok && len(payload) == 129+89+3*65596 && payload[212] == 0, "large interval length or flag %d", len(payload))
+	for d, reason := range []string{"image_range", "image_count", "image_encoding", "image_identity"} {
+		in.payload, w.cfg.Expected.ByteLimit = bytes.Clone(payload), uint32(len(payload)-min(d, 1))
+		in.payload[212], w.cfg.ReplyContext.ChainID[0] = 2*boolByte(reason == "image_encoding"), reply.ChainID[0]+boolByte(reason == "image_identity")
 		binary.LittleEndian.PutUint32(in.payload[116:], w.cfg.Expected.ByteLimit)
-		before, proof, n := w.cfg.Window.state.left, uint64(boolByte(d == 0)), uint64(len(in.payload))
+		left, proof, n := win.state.left, uint64(boolByte(d == 0)), uint64(len(in.payload))
+		left.Attempts, left.Bytes, left.Work = left.Attempts-1, left.Bytes-chunkPrefixBytes-3*n-proof*(8*n+1048576), left.Work-chunkPrefixWork-2*n-1-proof*128*n
 		out := w.reject(t, t.Context(), in, chunkOld, reason, 0, &calls)
-		logicalMDBXAssert(t, any(out.Cause) == any(errImageChunkInput) && before.Bytes-w.cfg.Window.state.left.Bytes == chunkPrefixBytes+3*n+proof*(8*n+1048576) && before.Work-w.cfg.Window.state.left.Work == chunkPrefixWork+2*n+1+proof*128*n, "wire charges for %s before %+v after %+v cause %v", reason, before, w.cfg.Window.state.left, out.Cause)
+		logicalMDBXAssert(t, any(out.Cause) == any(errImageChunkInput) && win == w.cfg.Window && win.state.left == left, "wire charges for %s want %+v after %+v cause %v", reason, left, win.state.left, out.Cause)
 	}
+	w.cfg.ReplyContext = reply
 	w.commit(t, w.input(t, 0, 4, false))
-	logicalMDBXAssert(t, calls == 4, "corrected provider calls %d", calls)
+	logicalMDBXAssert(t, calls == 4 && win == w.cfg.Window, "corrected provider calls %d", calls)
 }
 
 func (w *chunkWorld) withPlan(t *testing.T, in chunkInput, run func(*imageChunkCall) error) error {
@@ -898,8 +883,7 @@ type chunkOuterContext struct {
 func (c chunkOuterContext) Done() <-chan struct{} { c.run(); return make(chan struct{}) }
 func TestImageChunkPreflight(t *testing.T) {
 	w, in := newChunkInput(t, chunkSeed(), "pruned", 1, false)
-	other, before := newChunk(t, chunkSeed(), "pruned"), w.image(t)
-	accounts := map[string]*mdbx.OperationAccount{"account": nil, "empty account": {}}
+	other, before, accounts := newChunk(t, chunkSeed(), "pruned"), w.image(t), map[string]*mdbx.OperationAccount{"account": nil, "empty account": {}}
 	err := w.owner.WithOperation(mdbx.LaneOperation, func(a *mdbx.OperationAccount) error { accounts["closed"] = a; return nil })
 	logicalMDBXAssert(t, err == nil, "closed account %v", err)
 	for _, field := range []string{"context", "store", "account", "empty account", "view", "choice", "window", "config", "closed", "nonlane", "nil session", "zero", "revoked", "foreign", "cancel", "cancel invalid", "deadline", "expired"} {
@@ -1022,15 +1006,13 @@ func TestImageChunkBounds(t *testing.T) {
 			logicalMDBXAssert(t, !check || errors.Is(out.Cause, errImageChunkCapacity) && (name != "early hold" || errors.Is(out.Err, errImageChunkCapacity)) && w.cfg.Window.state.left.Bytes == left, "initial hold %v", out.Err)
 		})
 	}
-	w.cfg.Window, w.cfg.Rotation = NewImageChunkWindowV1(time.Now().Add(time.Hour), b), testImageRotation{dep: chunkDeploymentSet(t, nil)}
-	w.cfg.Limits.Payload--
+	w.cfg.Window, w.cfg.Rotation, w.cfg.Limits.Payload = NewImageChunkWindowV1(time.Now().Add(time.Hour), b), testImageRotation{dep: chunkDeploymentSet(t, nil)}, w.cfg.Limits.Payload-1
 	w.invalidLimits(t, in)
 	w.cfg.Limits.Payload++
 	w.commit(t, in)
 	logicalMDBXAssert(t, w.cfg.Window.state.left == (ImageChunkCreditV1{}), "unspent credit %+v", w.cfg.Window.state.left)
 	one, calls := newChunk(t, chunkSeed()[:1], "pruned"), 0
-	one.cfg.Rotation = testImageRotation{createFn: func(uint64) *NativeSuiteSet { calls++; return NewNativeSuiteSet(1) }}
-	one.cfg.Limits.Payload, one.cfg.Expected, in.q.ByteLimit = 2097151, in.q, 2097151
+	one.cfg.Rotation, one.cfg.Limits.Payload, one.cfg.Expected, in.q.ByteLimit = testImageRotation{createFn: func(uint64) *NativeSuiteSet { calls++; return NewNativeSuiteSet(1) }}, 2097151, in.q, 2097151
 	one.invalidLimits(t, in)
 	one.cfg.Expected.ByteLimit, in.q.ByteLimit = in.q.ByteLimit, one.cfg.Expected.ByteLimit
 	one.reject(t, t.Context(), in, chunkOld, "image_identity", 0, &calls)
@@ -1105,8 +1087,7 @@ func TestImageChunkBounds(t *testing.T) {
 	logicalMDBXAssert(t, refused[0] && refused[1] && err == nil && exact, "base or funding refusal %+v, exact base error %v", refused, err)
 	high := newChunk(t, []UTXOImageEntry{chunkEntry(0), chunkEntry(1 << 30), chunkEntry(1 << 31), chunkEntry(1<<31 + 1)}, "pruned")
 	prev, _, _ := high.expected(3)
-	prev.OriginalSourceIntent.Base.Height, prev.OriginalSourceIntent.Target.TipHeight = 19440, 34560
-	prev.EntryCount, prev.LogicalBytes = 1<<25, 1_649_267_441_665-89
+	prev.OriginalSourceIntent.Base.Height, prev.OriginalSourceIntent.Target.TipHeight, prev.EntryCount, prev.LogicalBytes = 19440, 34560, 1<<25, 1_649_267_441_665-89
 	c := imageChunkCall{ImageChunkConfigV1: high.cfg, prev: prev}
 	c.Limits.Entries, c.Limits.Nodes, c.Limits.LogicalBytes = 1<<26, 1<<27, 1<<41
 	logicalMDBXAssert(t, prev.Validate() == nil && c.fits(1, 89), "qualified high prefix refused")
@@ -1233,8 +1214,7 @@ func TestImageChunkGuard(t *testing.T) {
 					w.view.version += uint64(boolByte(point == "version"))
 					return NewNativeSuiteSet(1)
 				}}
-				w.view.at = map[string]int32{"first poll": 1, "first drift": 1, "last poll": 2, "last drift": 2}[point]
-				w.view.cancel, w.view.drift, w.view.version = cancel, strings.HasSuffix(point, " drift"), w.view.version+uint64(boolByte(point == "drift"))
+				w.view.at, w.view.cancel, w.view.drift, w.view.version = map[string]int32{"first poll": 1, "first drift": 1, "last poll": 2, "last drift": 2}[point], cancel, strings.HasSuffix(point, " drift"), w.view.version+uint64(boolByte(point == "drift"))
 				w.view.nilRel, w.view.refuse = point == "nil" || point == "nil current", point == "released" || point == "refuse" || point == "nil"
 				stop := map[bool]func(){true: func() {}, false: cancel}[point == "released"]
 				w.view.onProt = func() { during = win.state.left; stop() }
@@ -1242,12 +1222,8 @@ func TestImageChunkGuard(t *testing.T) {
 					in.interval, want = nil, 0
 				}
 				guards := int(boolByte(w.view.at == 0 && point != "drift" && point != "version" && point != "provider"))
-				res, cause := chunkStale, errImageEntryStaleView
-				if w.view.nilRel {
-					res, cause = chunkBad, errImageEntryNilRelease
-				} else if point == "provider" || point == "guard" || strings.HasSuffix(point, " poll") {
-					res, cause = wantImageEntryCancellation, context.Canceled
-				}
+				res := cmp.Or(map[string]string{"nil": chunkBad, "nil current": chunkBad, "provider": wantImageEntryCancellation, "guard": wantImageEntryCancellation, "first poll": wantImageEntryCancellation, "last poll": wantImageEntryCancellation}[point], chunkStale)
+				cause := map[string]error{chunkStale: errImageEntryStaleView, chunkBad: errImageEntryNilRelease, wantImageEntryCancellation: context.Canceled}[res]
 				out, checks := w.reject(t, observed, in, res, "", guards), uint64(want)+uint64(boolByte(kind == "semantics" && want == 1 && point != "provider"))
 				logicalMDBXAssert(t, any(out.Cause) == any(cause) && !held && !observed.errUnderHold.Load() && count == want && (w.view.at == 0 || w.view.viewReadCalls.Load() == w.view.at), "guard cause %v reads %d provider calls %d want %d", out.Cause, w.view.viewReadCalls.Load(), count, want)
 				credit := w.guardCredit(3, checks, want == 3, want == 3 && kind == "commit")
