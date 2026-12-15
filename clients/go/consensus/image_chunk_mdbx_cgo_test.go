@@ -640,7 +640,7 @@ func (w *chunkWorld) fundThrough(t *testing.T, priorBytes, priorWork, size, work
 
 func TestImageChunkScalars(t *testing.T) {
 	w, in := newChunkInput(t, chunkSeed(), "pruned", 1, false)
-	calls := 0
+	calls, base := 0, append(in.payload[:120:120], make([]byte, 185-120)...)
 	w.cfg.Rotation = testImageRotation{createFn: func(uint64) *NativeSuiteSet { calls++; return NewNativeSuiteSet(1) }}
 	for _, field := range []string{"image_encoding", "image_range", "image_identity", "width", "echo"} {
 		t.Run(field, func(t *testing.T) {
@@ -680,15 +680,13 @@ func TestImageChunkScalars(t *testing.T) {
 	binary.LittleEndian.PutUint16(in.payload[216:218], 3)
 	binary.BigEndian.PutUint16(in.payload[len(in.payload)-34:], 287)
 	w.reject(t, t.Context(), in, chunkOld, "image_range", 0)
-	base := make([]byte, 185)
-	copy(base, in.payload[:120])
 	base[8], base[120] = base[8]+1, 1
 	wire := func(name string, size, offset int, patch []byte, want string) {
 		t.Run(name, func(t *testing.T) {
 			in.payload = make([]byte, size)
 			copy(in.payload, base)
 			copy(in.payload[offset:], patch)
-			w.reject(t, t.Context(), in, chunkOld, want, 0)
+			w.reject(t, t.Context(), in, chunkOld, want, 0, &calls)
 		})
 	}
 	wire("short query", 119, 0, nil, "image_encoding")
@@ -698,6 +696,8 @@ func TestImageChunkScalars(t *testing.T) {
 	wire("started data", 185, 170, []byte{15}, "image_encoding")
 	wire("nonminimal", 187, 170, []byte{253}, "image_encoding")
 	wire("excess data", 185, 170, []byte{254, 1, 0, 1}, "image_encoding")
+	wire("complete excess data", 129+60+65537, 170, []byte{254, 1, 0, 1}, "image_encoding")
+	wire("maximum data", 129+60+65536, 170, []byte{254, 0, 0, 1}, "image_identity")
 	wire("coinbase flag", 185, 179, []byte{2}, "image_encoding")
 	wire("predecessor flag", 185, 180, []byte{2}, "image_encoding")
 	wire("truncated predecessor", 185, 180, []byte{1}, "image_encoding")
@@ -800,7 +800,7 @@ func cancelChunkGrant(c *imageChunkCall) {
 	c.done, c.grow = done, func(size uint64) error { err := grow(size); close(done); return err }
 }
 
-func (w *chunkWorld) cancelPlan(t *testing.T, c imageChunkCall) {
+func (w *chunkWorld) cancelPlan(t *testing.T, c imageChunkCall, pre chunkSnapshot, cp ImageCheckpointV1) {
 	t.Helper()
 	c.prev, c.records = w.initial, make([]mdbx.TreeImageRecordV1, 3)
 	stopped := func(step string, err error) {
@@ -809,6 +809,10 @@ func (w *chunkWorld) cancelPlan(t *testing.T, c imageChunkCall) {
 		c.out = ImageChunkOutcomeV1{}
 	}
 	logicalMDBXAssert(t, c.receive() == nil, "range refused before cancellation")
+	mismatch := c
+	stop, after := mismatch.advance(90), w.image(t)
+	logicalMDBXAssert(t, any(stop) == any(c.sentinel) && mismatch.out.Result == chunkBad && any(mismatch.out.Cause) == any(errImageCheckpointInvalid) && mismatch.out.Diagnostic == "", "logical byte mismatch %v %+v", stop, mismatch.out)
+	logicalMDBXAssert(t, reflect.DeepEqual(mismatch.next, cp) && reflect.DeepEqual(after, pre) && w.view.released(0) && mismatch.winner == nil && mismatch.out.Session == nil && mismatch.out.Checkpoint == nil && c.session.IsValid() && w.cfg.Session.IsValid() && !w.cfg.Choice.Excluded(), "logical byte refusal changed progress")
 	calls, left, live := 0, c.Window.state.left, c.live
 	c.Rotation = testImageRotation{createFn: func(uint64) *NativeSuiteSet { calls++; return NewNativeSuiteSet(1) }}
 	cancelChunkGrant(&c)
@@ -833,8 +837,7 @@ func (w *chunkWorld) cancelPlan(t *testing.T, c imageChunkCall) {
 	stopped("node", c.nodes(deltas))
 	stopped("root", c.root(f))
 	logicalMDBXAssert(t, len(c.records) == 3 && c.next.EntryCount == 0 && c.supply == nil, "tree changed after cancellation")
-	c.next, _, _ = w.expected(1)
-	c.tree = w.base
+	c.next, c.tree = cp, w.base
 	_, err = c.descriptor()
 	stopped("descriptor", err)
 	stopped("guard", c.guard())
@@ -856,15 +859,14 @@ func TestImageChunkReplay(t *testing.T) {
 	for _, span := range [][2]int{{0, 0}, {0, 1}, {0, 3}, {1, 3}} {
 		lo, hi := span[0], span[1]
 		w := seededChunk(t, map[int][]UTXOImageEntry{0: nil, 1: chunkSeed(), 3: chunkSeed()}[hi], "archive", lo, true)
-		in, pre := w.input(t, lo, hi, true), w.image(t)
+		in, pre, decline := w.input(t, lo, hi, true), w.image(t), errors.New("decline")
 		cp, rows, nodes := w.expected(hi)
 		_, oldRows, oldNodes := w.expected(lo)
 		rows, nodes = rows[len(oldRows):], nodes[len(oldNodes):]
 		counter, want := binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64(nil, cp.LogicalBytes), cp.EntryCount), []mdbx.TreeImageRecordV1(nil)
 		for i, s := range [][]mdbx.PrefixRow{{{Value: counter}}, rows, nodes} {
-			rank := []int{0, 1, 8}[i]
 			for _, r := range s {
-				rec := mdbx.TreeImageRecordV1{Kind: 1}
+				rank, rec := []int{0, 1, 8}[i], mdbx.TreeImageRecordV1{Kind: 1}
 				for side, g := range []uint64{3, 4} {
 					key := btMeta(0x10, g)[boolByte(rank != 0):]
 					rec.Rows[side] = mdbx.Mutation{DBI: mdbx.TreeSchemaV1DBIs()[rank], Key: append(key, r.Key...), BeforePresent: rank == 0, AfterKind: mdbx.AfterLiteral, Literal: r.Value}
@@ -874,13 +876,12 @@ func TestImageChunkReplay(t *testing.T) {
 		}
 		err := w.withPlan(t, in, func(c *imageChunkCall) error {
 			if hi == 1 {
-				w.cancelPlan(t, *c)
+				w.cancelPlan(t, *c, pre, cp)
 			}
 			return w.store.View(func(r *mdbx.Reader) error {
 				pub, e := c.plan(r)
 				logicalMDBXAssert(t, e == nil && pub.RecordLimit == uint64(1+len(rows)+len(nodes)), "planner %v pair limit %d for %d rows", e, pub.RecordLimit, len(want))
 				logicalMDBXAssert(t, pub.Tag == 2 && bytes.Equal(pub.Authority, logicalMDBXMust(EncodeImageAuthorityEnvelopeV1(w.base, cp, true))), "publication header")
-				decline := errors.New("decline")
 				for _, stop := range []int{1, 0, len(want), 0, 0, 0, 0} {
 					n := 0
 					e = pub.Replay(r, func(rec mdbx.TreeImageRecordV1) error {
@@ -888,8 +889,7 @@ func TestImageChunkReplay(t *testing.T) {
 						n++
 						return map[bool]error{true: decline}[n == stop]
 					})
-					stopped := stop > 0 && any(e) == any(decline) && n == stop
-					logicalMDBXAssert(t, stopped || stop == 0 && e == nil && n == len(want), "replay stop %d count %d error %v", stop, n, e)
+					logicalMDBXAssert(t, stop > 0 && any(e) == any(decline) && n == stop || stop == 0 && e == nil && n == len(want), "replay stop %d count %d error %v", stop, n, e)
 				}
 				return nil
 			})
