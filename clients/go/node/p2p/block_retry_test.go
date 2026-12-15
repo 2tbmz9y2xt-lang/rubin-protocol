@@ -1063,18 +1063,18 @@ func TestBlockRetrySend(t *testing.T) {
 				}
 				go func() { sent <- p.sendBlockRetry(slot) }()
 				waitRetryDonePoll(t, dones, sent, "the held writer")
-				wantParked, wantAfter := [3]int64{1, 1, 0}, [3]int64{2, 1, 0}
+				polls := int64(1)
 				if parkedFirst {
 					publish()
 					waitRetryDonePoll(t, dones, sent, "a second writer poll after the refusal was published")
-					wantParked, wantAfter = [3]int64{2, 1, 0}, [3]int64{3, 1, 0}
+					polls = 2
 				}
 				require(t, unchanged(), "phase or socket calls changed while the writer was held")
-				requireEqual(t, ctx.readCounts(), wantParked, "slot context Done, Err and Value calls while parked: failed writer polls, the entry Err, no Value")
+				requireEqual(t, ctx.fullReadCounts(), [4]int64{polls, 1, 0, 0}, "slot context Done, Err, Value and Deadline calls while parked")
 				unlock()
 				got := awaitImageResult(t, sent, "direct retry after the writer was released")
 				retrySent := directRetry(t, p, hash)
-				require(t, !got && !retrySent && unchanged() && bodyMutexFree(&p.writeMu) && ctx.readCounts() == wantAfter, "after refusal: got=%v retrySent=%v unchanged=%v writeMuFree=%v reads=%v", got, retrySent, unchanged(), bodyMutexFree(&p.writeMu), ctx.readCounts())
+				require(t, !got && !retrySent && unchanged() && bodyMutexFree(&p.writeMu) && ctx.fullReadCounts() == [4]int64{polls + 1, 1, 0, 0}, "after refusal: got=%v retrySent=%v unchanged=%v writeMuFree=%v reads=%v", got, retrySent, unchanged(), bodyMutexFree(&p.writeMu), ctx.fullReadCounts())
 				requireReturned(t, lifecycleClose(p.service), "Close")
 			})
 		})
@@ -1102,7 +1102,7 @@ func TestBlockRetrySend(t *testing.T) {
 			unlock()
 			got := awaitImageResult(t, sent, "direct retry canceled at the post-acquisition check")
 			sent = nil
-			require(t, !got && heldAtCheck.Load() && slot.phase == blockRetryWaiting && conn.socketCalls() == [3]int{} && bodyMutexFree(&p.writeMu) && ctx.readCounts() == [3]int64{2, 1, 0}, "post-acquisition cancel: got=%v heldAtCheck=%v phase=%d calls=%v reads=%v", got, heldAtCheck.Load(), slot.phase, conn.socketCalls(), ctx.readCounts())
+			require(t, !got && heldAtCheck.Load() && slot.phase == blockRetryWaiting && conn.socketCalls() == [3]int{} && bodyMutexFree(&p.writeMu) && ctx.fullReadCounts() == [4]int64{2, 1, 0, 0}, "post-acquisition cancel: got=%v heldAtCheck=%v phase=%d calls=%v reads=%v", got, heldAtCheck.Load(), slot.phase, conn.socketCalls(), ctx.fullReadCounts())
 			require(t, directRetry(t, p, hash), "direct retry on healthy peer after post-acquisition cancel did not complete")
 			written, closes := conn.snapshot()
 			require(t, bytes.Equal(written, blockRetryFrame(hash)) && closes == 0 && conn.socketCalls() == [3]int{2, 2, 0}, "follow-up retry: written=%x closes=%d calls=%v", written, closes, conn.socketCalls())

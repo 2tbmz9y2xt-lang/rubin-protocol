@@ -1699,7 +1699,7 @@ type imageHookCtx struct {
 	done                             chan struct{}
 	err                              error
 	errCalls, applierErrs            int
-	doneCalls, valueCalls            atomic.Int64
+	doneCalls, valueCalls, deadlines atomic.Int64
 	funcs                            map[*func()]struct{}
 	onAfterFunc, onStop, onSecondErr func()
 }
@@ -1707,7 +1707,7 @@ type imageHookCtx struct {
 func newImageHookCtx() *imageHookCtx {
 	return &imageHookCtx{done: make(chan struct{}), funcs: make(map[*func()]struct{})}
 }
-func (c *imageHookCtx) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (c *imageHookCtx) Deadline() (time.Time, bool) { c.deadlines.Add(1); return time.Time{}, false }
 func (c *imageHookCtx) Done() <-chan struct{} {
 	c.doneCalls.Add(1)
 	return c.done
@@ -1723,6 +1723,8 @@ func (c *imageHookCtx) readCounts() [3]int64 {
 	defer c.mu.Unlock()
 	return [3]int64{c.doneCalls.Load(), int64(c.errCalls), c.valueCalls.Load()}
 }
+
+func (c *imageHookCtx) fullReadCounts() [4]int64 { r := c.readCounts(); return [4]int64{r[0], r[1], r[2], c.deadlines.Load()} }
 
 func (c *imageHookCtx) Err() error {
 	c.mu.Lock()
@@ -2014,10 +2016,10 @@ func testImageFailedWrite(t *testing.T) {
 	for _, end := range []string{"request ctx", "round ctx", "now after D"} {
 		for _, writeErr := range []error{nil, errImageScriptedWrite} {
 			t.Run(fmt.Sprintf("a write returning %v with the %s ended during it and no end applied", writeErr, end), func(t *testing.T) {
-				f := newImageTestFixture(t, 1)
+				f := newImageTestFixture(t, 2)
 				t0, c := f.clock.Now(), newImageHookCtx()
 				roundC, requestC := imageUnwindCtx(c, context.Background(), end == "round ctx")
-				round := f.roundCtx(t, roundC, imageTestLimits(24*time.Hour, 48*time.Hour), 0)
+				round := f.roundCtx(t, roundC, imageTestLimits(24*time.Hour, 48*time.Hour), 0, 1)
 				stall, pending := f.stalledRequest(t, round, requestC, 0, 1)
 				inst := f.instance(1)
 				if end == "now after D" {
@@ -2027,11 +2029,22 @@ func testImageFailedWrite(t *testing.T) {
 				}
 				stall.release <- writeErr
 				requireImageResult(t, awaitImageResult(t, pending, "written request"), 1, 1, writeErr, "write with an end not applied")
-				retired, _ := f.ended(inst)
+				retired, gotEnd := f.ended(inst)
 				failed := map[bool]int{false: 0, true: 1}[writeErr != nil]
 				require(t, retired == (failed == 1), "instance after the write: retired=%v, want %v", retired, failed == 1)
+				requireEqual(t, gotEnd, writeErr, "recorded end after the write")
 				f.requireOwners(t, round, 0, imageOneInstance(1-failed), "after the write")
 				f.requireFault(t, 0, failed, map[int]string{0: "", 1: errImageScriptedWrite.Error()}[failed], "after the write")
+				if writeErr != nil {
+					req := f.lockRequester()
+					_, indexed := f.peers[0].imageSession.currentByID[1]
+					req.mu.Unlock()
+					require(t, !indexed, "failed write left session ID 1 indexed as current")
+					requireImageAbsent(t, round, t.Context(), 1, errImageNoAssignment)
+					if end != "round ctx" {
+						f.admitted(t, round, t.Context(), 1, 1, 1)
+					}
+				}
 			})
 		}
 	}

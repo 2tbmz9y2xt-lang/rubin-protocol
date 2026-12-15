@@ -216,18 +216,14 @@ func TestPeerWriteBestEffortCallers(t *testing.T) {
 				plan := node.DARelayPrefetchPlan{DAID: daRelayTestID(1), PeerKey: p.addr(), Indexes: []uint16{0}}
 				p.service.sendDAPrefetchPlan(map[string]*peer{p.addr(): p}, plan)
 			}
-			hash, earlier := [32]byte{0xd4}, 1 // the failed header; getaddr follows a sendcmpct frame and a getblocks frame, two writes apiece
-			if command == messageGetAddr {
-				earlier = 5
-			}
+			hash, earlier := [32]byte{0xd4}, map[bool]int{false: 1, true: 5}[command == messageGetAddr] // the failed header; getaddr follows a sendcmpct frame and a getblocks frame, two writes apiece
 			require(t, failed && directRetry(t, p, hash), "optional frame reached the socket: %v; the re-request released right after it did not publish SENT", failed)
 			requireEqual(t, conn.socketCalls(), [3]int{earlier + 2, earlier + 2, 0}, "write deadlines, writes and closes of the optional frames and the re-request")
 			conn.mu.Lock()
 			retry := bytes.Join(conn.writes[earlier:], nil)
 			conn.mu.Unlock()
 			last := p.snapshotState().LastError
-			require(t, bytes.Equal(retry, blockRetryFrame(hash)) && (command != messageGetAddr || last == cause.Error()),
-				"re-request bytes=%x, last error=%q; want %x and after getaddr %q", retry, last, blockRetryFrame(hash), cause)
+			require(t, bytes.Equal(retry, blockRetryFrame(hash)) && (command != messageGetAddr || last == cause.Error()), "re-request bytes=%x, last error=%q; want %x and after getaddr %q", retry, last, blockRetryFrame(hash), cause)
 			must(t, p.send(messagePing, nil), "send after recoverable failure")
 		})
 	}
@@ -352,8 +348,9 @@ func TestPeerWriteInvalidCountAndUnwind(t *testing.T) {
 					return
 				}
 				require(t, !sent && conn.socketCalls() == before, "refused retry after %s: sent=%v calls=%v, want false and %v", tc.name, sent, conn.socketCalls(), before)
-				conn.deadlineHook = func(int) error { imageUnwinder(goexit)(); return nil }
+				conn.deadlineHook = onDeadlineCall(before[0]+1, func() error { imageUnwinder(goexit)(); return nil })
 				unwindFrame()
+				conn.deadlineHook = nil
 				sent = directRetry(t, p, hash)
 				require(t, published[1] && !sent && conn.socketCalls() == [3]int{before[0] + 1, before[1], 0}, "after second clean unwind: published=%v sent=%v calls=%v", published[1], sent, conn.socketCalls())
 			})
@@ -927,8 +924,7 @@ func TestPeerWritePublicationUnderLock(t *testing.T) {
 			}
 			requireImageResult(t, f.request(round, t.Context(), 0, 1), 1, 1, net.ErrClosed, "IMAGE request after the unfinished optional frame")
 			f.requireAttemptKept(t, round, 0, 1)
-			require(t, conn.socketCalls() == tc.calls && bytes.Equal(f.wires[0].bytes(), blockRetryFrame(hash)[:wireHeaderSize]) && directWriteRefused(f.peers[0]),
-				"after the refused IMAGE request: write deadlines, writes and closes %v, accepted bytes %x, direct refusal %v; want %v, the optional frame's header alone and the refusal", conn.socketCalls(), f.wires[0].bytes(), directWriteRefused(f.peers[0]), tc.calls)
+			require(t, conn.socketCalls() == tc.calls && bytes.Equal(f.wires[0].bytes(), blockRetryFrame(hash)[:wireHeaderSize]) && directWriteRefused(f.peers[0]), "after the refused IMAGE request: write deadlines, writes and closes %v, accepted bytes %x, direct refusal %v; want %v, the optional frame's header alone and the refusal", conn.socketCalls(), f.wires[0].bytes(), directWriteRefused(f.peers[0]), tc.calls)
 		})
 	}
 	t.Run("body retirement unwinds after the write returned", func(t *testing.T) {
