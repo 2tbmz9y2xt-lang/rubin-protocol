@@ -570,7 +570,7 @@ func TestPeerWritePayloadTimeout(t *testing.T) {
 				return
 			}
 			optErr := p.sendOptional(messageGetAddr, nil)
-			require(t, optErr == net.ErrClosed && len(conn.writeDeadlines) == 2 && conn.writeCount == 2 && conn.Len() == accepted && directWriteRefused(p), "after payload timeout: err=%v deadlines=%d writes=%d bytes=%d refused=%v", optErr, len(conn.writeDeadlines), conn.writeCount, conn.Len(), directWriteRefused(p))
+			require(t, errors.Is(optErr, net.ErrClosed) && len(conn.writeDeadlines) == 2 && conn.writeCount == 2 && conn.Len() == accepted && directWriteRefused(p), "after payload timeout: err=%v deadlines=%d writes=%d bytes=%d refused=%v", optErr, len(conn.writeDeadlines), conn.writeCount, conn.Len(), directWriteRefused(p))
 		})
 	}
 	for _, tc := range []struct {
@@ -700,7 +700,7 @@ func testPeerWriteSameAddressReplacement(t *testing.T, interrupted bool) {
 	require(t, directRetry(t, replacement, hash), "direct retry through replacement did not complete")
 	must(t, replacement.send(messagePing, nil), "send through replacement")
 	oldPingErr := old.send(messagePing, nil)
-	require(t, oldPingErr == net.ErrClosed && len(oldConn.writeDeadlines) == 1 && oldConn.writeCount == 1, "old connection after ping: err=%v deadlines=%d writes=%d", oldPingErr, len(oldConn.writeDeadlines), oldConn.writeCount)
+	require(t, errors.Is(oldPingErr, net.ErrClosed) && len(oldConn.writeDeadlines) == 1 && oldConn.writeCount == 1, "old connection after ping: err=%v deadlines=%d writes=%d", oldPingErr, len(oldConn.writeDeadlines), oldConn.writeCount)
 	newConn, ok := replacement.conn.(*scriptedConn)
 	require(t, ok, "replacement socket is %T", replacement.conn)
 	frames := readWrittenFrames(t, &newConn.Buffer)

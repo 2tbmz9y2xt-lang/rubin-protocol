@@ -997,7 +997,7 @@ func testImageRetirementUnwindAfterFrameError(t *testing.T, tc imageRetirementUn
 	req := f.lockRequester()
 	_, indexed := f.peers[0].imageSession.currentByID[1]
 	req.mu.Unlock()
-	require(t, retired && end != nil && end.Error() == wantText && (writeErr == nil || end == writeErr) && f.instance(1) == nil && !indexed, "failed write instance: retired=%v end=%v current=%v indexed=%v", retired, end, f.instance(1) != nil, indexed)
+	require(t, retired && end != nil && end.Error() == wantText && (writeErr == nil || errors.Is(end, writeErr)) && f.instance(1) == nil && !indexed, "failed write instance: retired=%v end=%v current=%v indexed=%v", retired, end, f.instance(1) != nil, indexed)
 	requireImageAbsent(t, round, t.Context(), 1, errImageNoAssignment)
 	f.admitted(t, round, t.Context(), 1, 1, 1)
 }

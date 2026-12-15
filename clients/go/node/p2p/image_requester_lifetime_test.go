@@ -2751,7 +2751,7 @@ func checkImageReplyAcrossFailedWrite(t *testing.T, tc imageFailedWriteReplyCase
 		_, ok := r.qualified[imageQualificationKey{session: p.current.imageSession, bodyHash: hash}]
 		return ok
 	}
-	require(t, !(tc.probe && tc.holderFull && qualified()) && usage() == [2][2]uint64{{imageRequestBytes, held}, {imageRequestBytes, held}}, "staged state: qualified=%v usage=%v, want holder=%d", qualified(), usage(), held)
+	require(t, (!tc.probe || !tc.holderFull || !qualified()) && usage() == [2][2]uint64{{imageRequestBytes, held}, {imageRequestBytes, held}}, "staged state: qualified=%v usage=%v, want holder=%d", qualified(), usage(), held)
 	stalled, resume := holdReplyStage(t, p, "checked-frame", len(payload))
 	defer resume()
 	f.sendFrame(0, command, payload, false)
