@@ -1805,7 +1805,7 @@ func goReplySend(r *ImageRound, ctx context.Context, source string, q consensus.
 	done := make(chan any, 1)
 	go func() {
 		var result any = imageGoexit
-		defer func() { done <- cmp.Or(recover(), result) }()
+		defer func() { done <- imageRecoverResult(recover(), result) }()
 		result = imageReplyCall(r, ctx, source, q, hash)
 	}()
 	return done
@@ -2034,7 +2034,7 @@ func checkReplyWriteFailure(t *testing.T, delayedLookup bool) {
 func checkReplyStagedUnwind(t *testing.T, name string) {
 	l := imageReplyLimits()
 	l.Global.HolderBytes = 128
-	f, r := newReplyRound(t, 1, replyEmptyAnchor, l, true)
+	f, r := newReplyRound(t, 2, replyEmptyAnchor, l, true)
 	h := [32]byte{0x63}
 	prior := f.positiveEmpty(r, 0, 1, 1, h)
 	f.requireToken(prior, r, 0, h, true)
@@ -2046,7 +2046,7 @@ func checkReplyStagedUnwind(t *testing.T, name string) {
 		q.RequestID, q.StartKey[0] = 3, 3
 		want.end = errImageHolderLimit
 	}
-	goexit := name == "StagedGoexit"
+	goexit, calls := name == "StagedGoexit", f.workers[0].conn.socketCalls()
 	send := f.parkReplySend(r, t.Context(), 0, q, h, unwindReplyWrite(goexit))
 	defer send.release()
 	cmd, frame := replyChunk, replyChunkBytes(q, nil, nil, nil, nil)
@@ -2071,7 +2071,11 @@ func checkReplyStagedUnwind(t *testing.T, name string) {
 		held := imageReplyQuery(replyEmptyAnchor, 2, 2, replyLimit)
 		requireReplyRange(t, f.requireReceive(r, held, "", nil), consensus.UTXOImageRange{Terminal: true}, true)
 	}
-	f.requireToken(f.positiveEmpty(r, 0, q.RequestID+1, 4, h), r, 0, h, true)
+	next := imageReplyQuery(replyEmptyAnchor, q.RequestID+1, 4, replyLimit)
+	requireReplySent(t, goReplySend(r, t.Context(), f.ids[0], next, h), next, net.ErrClosed)
+	f.requireReplyAttemptKept(t, r, 0, 4, h)
+	requireEqual(t, f.workers[0].conn.socketCalls(), [3]int{calls[0] + 2, calls[1] + 2, calls[2]}, "write deadlines, writes and closes of the interrupted header and payload writes and the probe after them")
+	f.requireToken(f.positiveEmpty(r, 1, 1, 5, h), r, 1, h, true)
 }
 
 func requireReplyOutcome(f *imageReplyFixture, r *ImageRound, q consensus.UTXOImageQuery, want imageOutcome, command string, token bool) *imageOutcome {
