@@ -43,11 +43,13 @@ func chunkSites(e UTXOImageEntry) []chunkSite {
 	}
 	return sites[:]
 }
+
 func (w *chunkWorld) raw(t *testing.T, s chunkSite, value []byte) {
 	t.Helper()
 	err := map[bool]func() error{true: func() error { return mdbx.FixtureStartupDeleteRow(w.store, s.rank, s.key) }, false: func() error { return mdbx.FixtureSeedRawRow(w.store, s.rank, s.key, value) }}[value == nil]()
 	logicalMDBXAssert(t, err == nil, "seed %x %v", s.key, err)
 }
+
 func (w *chunkWorld) retained(t *testing.T, alias ImagePrefixSessionV1, cp ImageCheckpointV1, live, open bool, want error, abort ...uint32) {
 	t.Helper()
 	one, two, calls := w.cfg.Session.IsValid(), alias.IsValid(), 0
@@ -90,6 +92,7 @@ func (w *chunkWorld) damagedImage(t *testing.T, tc chunkRead, original chunkSnap
 	ok, err := mdbx.FixtureRawRowEqual(w.store, tc.site.rank, tc.site.key, tc.width)
 	logicalMDBXAssert(t, ok && err == nil, "damaged value %x %v", tc.site.key, err)
 }
+
 func (w *chunkWorld) readFailure(t *testing.T, lo int, tc chunkRead) {
 	t.Helper()
 	in, alias, pre, out := w.input(t, lo, lo+1, true), *w.cfg.Session, w.image(t), ImageChunkOutcomeV1{}
@@ -336,6 +339,7 @@ func TestImageChunkFixtureDamage(t *testing.T) {
 		}
 	}
 }
+
 func (w *chunkWorld) checkChoice(t *testing.T, copied ImageChunkChoiceV1) {
 	t.Helper()
 	logicalMDBXAssert(t, copied == w.cfg.Choice && !copied.Excluded() && !w.cfg.Choice.Excluded(), "choice changed or excluded after storage failure")

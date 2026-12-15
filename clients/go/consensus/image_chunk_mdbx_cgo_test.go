@@ -100,6 +100,7 @@ func (n *chunkTree) proof(lo, hi int, left, right *[]UTXOImageEdge) {
 		n.right.proof(0, hi-split, left, right)
 	}
 }
+
 func (n *chunkTree) rows(open bool, rows *[]mdbx.PrefixRow) {
 	if n.size > 1 {
 		n.left.rows(false, rows)
@@ -129,15 +130,19 @@ type chunkWorld struct {
 }
 
 func chunkEntry(v uint32) UTXOImageEntry { return testP2PKEntry(Outpoint{Vout: v}, 1, 11, 100, false) }
+
 func chunkSeed() []UTXOImageEntry {
 	return []UTXOImageEntry{chunkEntry(5), chunkEntry(6), chunkEntry(19)}
 }
+
 func chunkSimp(v uint32) UTXOImageEntry {
 	return UTXOImageEntry{Outpoint{Vout: v}, btEntry(11, 0x106, make([]byte, 33), 100, false)}
 }
+
 func chunkCredit() ImageChunkCreditV1 {
 	return ImageChunkCreditV1{Attempts: 128, Bytes: 1 << 40, Work: 1 << 40, Retention: 1 << 40, Passes: 640, NativeWork: 1 << 40, NativeBytes: 1 << 55}
 }
+
 func seededChunk(t *testing.T, entries []UTXOImageEntry, mode string, lo int, typed bool) *chunkWorld {
 	t.Helper()
 	w := newChunk(t, entries, mode)
@@ -146,11 +151,13 @@ func seededChunk(t *testing.T, entries []UTXOImageEntry, mode string, lo int, ty
 	}
 	return w
 }
+
 func newChunkInput(t *testing.T, entries []UTXOImageEntry, mode string, hi int, typed bool) (*chunkWorld, chunkInput) {
 	t.Helper()
 	w := newChunk(t, entries, mode)
 	return w, w.input(t, 0, hi, typed)
 }
+
 func newChunk(t *testing.T, entries []UTXOImageEntry, mode string) *chunkWorld {
 	t.Helper()
 	w := &chunkWorld{entries: entries, view: chunkVersionView{imageReleaseView: imageReleaseView{imageEntryView: &imageEntryView{version: 7}}}}
@@ -205,12 +212,14 @@ func (w *chunkWorld) input(t *testing.T, lo, hi int, typed bool) chunkInput {
 	w.cfg.Expected = q
 	return chunkInput{q, v, chunkCommand, raw, typed, hi}
 }
+
 func (w *chunkWorld) invoke(ctx context.Context, a *mdbx.OperationAccount, in chunkInput) ImageChunkOutcomeV1 {
 	if in.typed {
 		return AppendVerifiedImageChunkMDBX(ctx, w.store, a, w.view, &w.cfg, in.q, in.interval)
 	}
 	return AppendImageChunkMDBX(ctx, w.store, a, w.view, &w.cfg, in.command, in.payload)
 }
+
 func (w *chunkWorld) attempt(ctx context.Context, in chunkInput, lane ...uint64) ImageChunkOutcomeV1 {
 	var out ImageChunkOutcomeV1
 	err := w.owner.WithOperation(mdbx.LaneOperation, func(a *mdbx.OperationAccount) error {
@@ -247,6 +256,7 @@ func (w *chunkWorld) image(t *testing.T) chunkSnapshot {
 	logicalMDBXAssert(t, err == nil, "private tuple %v", err)
 	return s
 }
+
 func (w *chunkWorld) expected(n int) (ImageCheckpointV1, []mdbx.PrefixRow, []mdbx.PrefixRow) {
 	cp, rows, nodes := w.initial, make([]mdbx.PrefixRow, n), []mdbx.PrefixRow(nil)
 	for i, e := range w.entries[:n] {
@@ -267,6 +277,7 @@ func (w *chunkWorld) expected(n int) (ImageCheckpointV1, []mdbx.PrefixRow, []mdb
 	}
 	return cp, rows, nodes
 }
+
 func (w *chunkWorld) checkNew(t *testing.T, out ImageChunkOutcomeV1, n int) {
 	t.Helper()
 	cp, rows, nodes := w.expected(n)
@@ -276,6 +287,7 @@ func (w *chunkWorld) checkNew(t *testing.T, out ImageChunkOutcomeV1, n int) {
 	logicalMDBXAssert(t, !cp.Terminal && out.AfterBaseSupply == nil || cp.Terminal && want != nil && reflect.DeepEqual(out.AfterBaseSupply, want) && len(nodes) == max(0, 2*n-1), "terminal supply and nodes %v %d", out.AfterBaseSupply, len(nodes))
 	w.checkStored(t, cp, rows, nodes)
 }
+
 func (w *chunkWorld) checkStored(t *testing.T, cp ImageCheckpointV1, rows, nodes []mdbx.PrefixRow) {
 	t.Helper()
 	s, wantRaw := w.image(t), logicalMDBXMust(EncodeImageAuthorityEnvelopeV1(w.base, cp, !cp.OriginalSourceIntent.Replacement))
@@ -293,6 +305,7 @@ func (w *chunkWorld) checkStored(t *testing.T, cp ImageCheckpointV1, rows, nodes
 		}
 	}
 }
+
 func (w *chunkWorld) commit(t *testing.T, in chunkInput) ImageChunkOutcomeV1 {
 	t.Helper()
 	hi, old, before, a := in.hi, *w.cfg.Session, w.image(t), 3+2*w.initial.Destination.ActiveCurrentID
@@ -392,6 +405,7 @@ func checkChunkOld(t *testing.T, o ImageChunkOutcomeV1, res, reason string) {
 	t.Helper()
 	logicalMDBXAssert(t, o.Truth == mdbx.CommitTruthOld && o.Stage == mdbx.UpdateStagePrewrite && o.Index == -1 && o.Err != nil && o.Result == res && o.Diagnostic == reason && o.CanonicalTruth == "OLD" && o.Checkpoint == nil && o.Session == nil && !o.Terminal && o.AfterBaseSupply == nil, "refusal %+v want %s %s", o, res, reason)
 }
+
 func (w *chunkWorld) reject(t *testing.T, ctx context.Context, in chunkInput, res, reason string, guards int, lookups ...*int) ImageChunkOutcomeV1 {
 	t.Helper()
 	pre, alias, window, choice := w.image(t), *w.cfg.Session, w.cfg.Window.state, w.cfg.Choice
@@ -418,6 +432,7 @@ func (w *chunkWorld) reject(t *testing.T, ctx context.Context, in chunkInput, re
 	}
 	return o
 }
+
 func (w *chunkWorld) invalidLimits(t *testing.T, in chunkInput) {
 	t.Helper()
 	win, left, reads := w.cfg.Window, w.cfg.Window.state.left, w.view.viewReadCalls.Load()
@@ -748,10 +763,12 @@ func (w *chunkWorld) withPlan(t *testing.T, in chunkInput, run func(*imageChunkC
 		})
 	})
 }
+
 func cancelChunkGrant(c *imageChunkCall) {
 	done, grow := make(chan struct{}), c.grow
 	c.done, c.grow = done, func(size uint64) error { err := grow(size); close(done); return err }
 }
+
 func (w *chunkWorld) cancelPlan(t *testing.T, c imageChunkCall, pre chunkSnapshot, cp ImageCheckpointV1) {
 	t.Helper()
 	c.prev, c.records = w.initial, make([]mdbx.TreeImageRecordV1, 3)
@@ -1304,6 +1321,7 @@ func (v chunkVersionView) VersionV1() uint64 {
 	}
 	return n
 }
+
 func (v chunkVersionView) released(want int) bool {
 	p, r := v.counts()
 	return p == want && r == want && !v.held.Load()
