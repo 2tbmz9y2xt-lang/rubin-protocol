@@ -942,6 +942,7 @@ type Store struct {
 	operations    sync.RWMutex
 	servingOwner  atomic.Pointer[ServingViewOwnerV1]
 	self          *Store
+	open          atomic.Bool
 	env           *C.MDBX_env
 	writer        *filelock.Handle
 	txn           *C.MDBX_txn
@@ -3910,7 +3911,14 @@ func finishConstruction(store *Store, outcome transactionOutcome) (*Store, error
 	if outcome.err != nil {
 		return store.consumeFailure(outcome.err)
 	}
+	store.open.Store(true)
 	return store, nil
+}
+
+// IsOpenV1 reports a live, successfully constructed Store without acquiring an
+// operation. A true observation grants no protection against subsequent Close.
+func (s *Store) IsOpenV1() bool {
+	return s != nil && s.self == s && s.open.Load()
 }
 
 func (s *Store) Close() error {
@@ -4720,6 +4728,7 @@ func (s *Store) abortLocked(txn *C.MDBX_txn, primary error) transactionOutcome {
 }
 
 func (s *Store) poison(txn *C.MDBX_txn, err error) transactionOutcome {
+	s.open.Store(false)
 	s.state, s.txn, s.config, s.dbis, s.terminal = storePOISONEDTHREAD, txn, ConfigV1{}, [9]C.MDBX_dbi{}, err
 	s.format.Store(0)
 	s.databaseID = [32]byte{}
@@ -4845,6 +4854,7 @@ func (s *Store) consumeFailure(primary error) (*Store, error) {
 }
 
 func (s *Store) consume(primary error) (bool, error) {
+	s.open.Store(false)
 	nativeOutcome := primary
 	if s.env != nil {
 		rc := int(C.mdbx_env_close_ex(s.env, false))

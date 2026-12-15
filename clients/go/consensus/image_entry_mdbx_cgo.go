@@ -72,7 +72,7 @@ type ImageEntryConfigV1 struct {
 // ImageEntryOutcomeV1 reports the logical IMAGE ENTRY result alongside the Store.UpdateImageV1 commit-truth fields (RUBIN_MEMPOOL_POLICY.md Sections 6.4.1.8 and 6.4.1.9).
 // CanonicalTruth is "NEW" on proved CommitTruthNew at UpdateStageCommitMayHaveCrossed, "UNKNOWN" on CommitTruthUnknown at UpdateStageCommitMayHaveCrossed, and "OLD" on restart reuse, definite refusals, or any UpdateStagePrewrite refusal.
 // ImageEntryDecisionRestartReuseV1 returns CanonicalTruth "OLD", an empty Result, nil Err, nil Session, and the persisted Checkpoint.
-// Session is a fresh opaque ImagePrefixSessionV1 bound to the live Store strictly on clean CommitTruthNew with UpdateStageCommitMayHaveCrossed and nil Err; it is nil on restart reuse, crossed terminal-closed NEW, OLD, or UNKNOWN.
+// Session is issued only on clean CommitTruthNew at UpdateStageCommitMayHaveCrossed with nil Err and a still-open Store after guard release. Restart reuse, terminal closure, OLD and UNKNOWN return no Session. Later effective closure revokes issued handles.
 type ImageEntryOutcomeV1 struct {
 	Decision               ImageEntryDecisionV1
 	Result, CanonicalTruth string
@@ -98,7 +98,7 @@ type imageEntryCall struct {
 // Inputs in cfg are optional OuterIntent (nil proceeds from the persisted retained intent on non-replacement restart and retry), HasOuterOwner, ExpectedViewVersion passed to the single ReplayHeaderCandidateView148V1.ProtectV1 call, and Limits.MaxAuthorityBytes.
 // Preflight rejects nil ctx/store/view/cfg or non-LaneOperation account with TERMINAL_LOCAL_INVARIANT(evidence), Limits.MaxAuthorityBytes outside 1..MaxMetadataBytes with LOCAL_RESOURCE_UNAVAILABLE(storage_capacity), and pre-canceled ctx with local cancellation; a typed-nil view follows its actual method behavior.
 // Restart on matching REPLAY/RECOVERY_REQUIRED/IMAGE/PARTIAL reuses persisted generation IDs with zero writes or header-view calls and returns CanonicalTruth "OLD", an empty Result, nil Err, nil Session, and the persisted Checkpoint.
-// Only clean CommitTruthNew with UpdateStageCommitMayHaveCrossed and nil Err returns a fresh opaque ImagePrefixSessionV1 bound to the live Store. Crossed CommitTruthNew with an error closes the Store, preserves CanonicalTruth "NEW" without rollback, withholds Session and requires reopen and restart verification. Crossed CommitTruthUnknown withholds acknowledgement and Session.
+// Only clean CommitTruthNew at UpdateStageCommitMayHaveCrossed with nil Err and a still-open Store after guard release issues a session. Closure withholds or revokes the session without changing NEW. Crossed NEW with error closes the Store and requires reopen and restart verification. Crossed UNKNOWN withholds acknowledgement and Session.
 // Damage to the opened database identity, persisted authority, checkpoint, carrier or retry active counters or bindings, occupied retry target bindings when the pair is allocatable, and a conflicting outer intent on a replacement checkpoint with HasOuterOwner true refuse with TERMINAL_STORE_INTEGRITY(canonical). Exhaustion still checks active roles, skips both target probes and returns TERMINAL_LOCAL_INVARIANT(evidence) after caller admission, guard and cancellation checks. Missing, invalid or mismatched first-install intent, HasOuterOwner mismatch, non-PARTIAL progress, absent replacement outer intent, other unequal outer intents and ineligible Store phases refuse with LOCAL_RESOURCE_UNAVAILABLE(recovery_artifact).
 // Definite OLD and UpdateStagePrewrite refusals (including retained CommitTruthNew or CommitTruthUnknown on a terminal-closed Store) return CanonicalTruth "OLD", nil Session, and unchanged preimage, roles, counters, and intent, preserving raw Truth, Stage, and Err except that clean planner refusals reported through the internal decision sentinel replace the sentinel with the classified refusal error (or ctx.Err() on local cancellation).
 // Non-planner errors take ProjectReplayWholeTargetConversionMDBX(Truth, Stage, Err).Result, except at CommitTruthOld/UpdateStagePrewrite where a direct operation reservation capacity cause or this call's planner decision joined with an abort failure refuses with ImageEntryDecisionNoneV1 and nil Checkpoint, walking direct causes in order (counting direct reservation capacity as LOCAL_RESOURCE_UNAVAILABLE(storage_capacity) and skipping an empty restart result) with integrity or invariant precedence over the first classified cause.
@@ -580,7 +580,7 @@ func projectImageEntryCrossed(out ImageEntryOutcomeV1, call *imageEntryCall, sto
 		out.Session, out.Result, out.Err = nil, selectedSideInvariant, err
 		return out
 	}
-	out.Session = sess
+	out.Session = sess.bindLive(store.IsOpenV1)
 	return out
 }
 

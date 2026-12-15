@@ -804,6 +804,48 @@ func TestEnvironmentPrevalidationAndNormalization(t *testing.T) {
 	}
 }
 
+func TestStoreIsOpen(t *testing.T) {
+	var zero Store
+	zero.self = &zero
+	if (*Store)(nil).IsOpenV1() || zero.IsOpenV1() {
+		t.Fatal("unconstructed owner is open")
+	}
+	failed := errors.New("construction failed")
+	if got, err := finishConstruction(&zero, transactionOutcome{poisoned: true, err: failed}); got != &zero || any(err) != any(failed) || zero.IsOpenV1() {
+		t.Fatal("poisoned construction published an open owner or changed the failure")
+	}
+	for _, tree := range []bool{false, true} {
+		t.Run(fmt.Sprint(tree), func(t *testing.T) {
+			path, cfg, id := filepath.Join(t.TempDir(), "db"), environmentConfig(), [32]byte{1}
+			for _, construct := range map[bool][2]func() (*Store, error){
+				false: {func() (*Store, error) { return Create(path, cfg) }, func() (*Store, error) { return Open(path, cfg) }},
+				true:  {func() (*Store, error) { return CreateTreeV1(path, cfg, id) }, func() (*Store, error) { return OpenTreeV1(path, cfg, id) }},
+			}[tree] {
+				s, err := construct()
+				mustEnvironment(t, err)
+				t.Cleanup(func() { _ = s.Close() })
+				copied, busy, open, calls := new(Store), error(nil), false, 0
+				reflect.ValueOf(copied).Elem().Set(reflect.ValueOf(s).Elem())
+				if !s.IsOpenV1() || copied.IsOpenV1() {
+					t.Fatal("owner identity")
+				}
+				mustEnvironment(t, s.View(func(*Reader) error { busy = s.Close(); open = s.IsOpenV1(); return nil }))
+				mustEnvironment(t, s.View(func(*Reader) error { calls++; return nil }))
+				_ = requireEnvironmentError(t, busy, EngineConcurrency, operationClose, -30778, "store operation in progress")
+				if !open || calls != 1 {
+					t.Fatal("contended close ended admission")
+				}
+				mustEnvironment(t, s.Close())
+				open, err = s.IsOpenV1(), s.View(func(*Reader) error { calls++; return nil })
+				var e *EngineError
+				if open || calls != 1 || !errors.As(err, &e) || e.Class != EngineInvalidInput {
+					t.Fatalf("effective close %v %d %v", open, calls, err)
+				}
+			}
+		})
+	}
+}
+
 func TestEnvironmentCreateOpenCloseAndShapes(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "db")
 	cfg := environmentConfig()

@@ -79,6 +79,47 @@ func (v *imageEntryView) ProtectV1(version uint64) (bool, func()) {
 
 type imageEntryValueView struct{ *imageEntryView }
 
+type imageReleaseView struct {
+	*imageEntryView
+	after  func()
+	refuse bool
+}
+
+func (v imageReleaseView) ProtectV1(version uint64) (bool, func()) {
+	current, release := v.imageEntryView.ProtectV1(version)
+	if release == nil {
+		return current && !v.refuse, nil
+	}
+	return current && !v.refuse, func() {
+		release()
+		if v.after != nil {
+			v.after()
+		}
+	}
+}
+
+func TestImageEntryReleaseClosesBeforeIssuance(t *testing.T) {
+	w := newImageEntryWorld(t, 0x71)
+	intent := imageEntryIntentFor(w.dbID, mdbx.StorageProfilePrunedV1, false, 0)
+	view := imageReleaseView{imageEntryView: &imageEntryView{version: 1}}
+	var closeErr error
+	view.after = func() { closeErr = w.store.Close() }
+	var got ImageEntryOutcomeV1
+	err := w.owner.WithOperation(mdbx.LaneOperation, func(a *mdbx.OperationAccount) error {
+		got = EnterImageMDBX(t.Context(), w.store, a, view, imageEntryConfigFor(&intent, 1))
+		return nil
+	})
+	next := w.store.View(func(*mdbx.Reader) error { t.Error("closed reader ran"); return nil })
+	_ = chunkEngine(t, next, mdbx.EngineInvalidInput, "view", 0)
+	p, r := view.counts()
+	want := testValidCheckpoint(intent, mdbx.TreeProgressPartialV1, false, nil)
+	logicalMDBXAssert(t, err == nil && closeErr == nil && p == 1 && r == 1 && !view.held.Load() && got.Truth == mdbx.CommitTruthNew && got.Stage == mdbx.UpdateStageCommitMayHaveCrossed && got.CanonicalTruth == "NEW" && got.Decision == ImageEntryDecisionFirstInstallV1 && got.Result == "" && got.Err == nil && got.Session == nil && reflect.DeepEqual(got.Checkpoint, &want), "release commit %+v %v %v", got, err, closeErr)
+	w.reopenClosed(t)
+	wantRaw := logicalMDBXMust(want.Encode())
+	tree, present := w.readAuthority(t)
+	logicalMDBXAssert(t, present && bytes.Equal(tree.Progress.Payload, wantRaw), "missing released checkpoint")
+}
+
 type imageEntryGuardCtx struct {
 	context.Context
 	held         *atomic.Bool

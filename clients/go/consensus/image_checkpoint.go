@@ -583,6 +583,7 @@ type imagePrefixSessionStateV1 struct {
 	instanceToken any
 	cpDigest      [32]byte
 	invalidated   atomic.Bool
+	live          func() bool
 }
 
 // ImagePrefixSessionV1 is an opaque same-process handle binding IMAGE prefix continuation to one live storage instance and checkpoint lineage.
@@ -616,7 +617,16 @@ func newImagePrefixSessionV1(truth mdbx.CommitTruth, commitErr error, instanceTo
 
 // IsValid reports whether s is non-nil, live, unconsumed, and not invalidated.
 func (s *ImagePrefixSessionV1) IsValid() bool {
-	return s != nil && s.state != nil && !s.state.invalidated.Load()
+	return s != nil && s.state != nil && !s.state.invalidated.Load() && (s.state.live == nil || s.state.live())
+}
+
+// bindLive checks the issuing instance at the point of transfer.
+func (s *ImagePrefixSessionV1) bindLive(live func() bool) *ImagePrefixSessionV1 {
+	s.state.live = live
+	if !s.IsValid() {
+		return nil
+	}
+	return s
 }
 
 // Invalidate irreversibly revokes s and any shallow copies sharing its underlying state.
@@ -656,8 +666,24 @@ func validPrefixAdvanceProgress(prev, next ImageCheckpointV1) bool {
 	return allImageChecks(keyInc, validLogicalStateResidualEnvelope(next.LogicalBytes-prev.LogicalBytes, next.EntryCount-prev.EntryCount))
 }
 
+// claim consumes a previously matched lineage before handing off a publication.
+func (s *ImagePrefixSessionV1) claim() *imagePrefixSessionStateV1 {
+	if !s.IsValid() || !s.state.invalidated.CompareAndSwap(false, true) {
+		return nil
+	}
+	return s.state
+}
+
 func (s *ImagePrefixSessionV1) advance(truth mdbx.CommitTruth, commitErr error, instanceToken any, prev, next ImageCheckpointV1) (*ImagePrefixSessionV1, bool, error) {
-	if !s.matchesLineageFields(instanceToken, prev) || !s.state.invalidated.CompareAndSwap(false, true) {
+	if !s.matchesLineageFields(instanceToken, prev) {
+		return nil, false, errImageSessionInvalid
+	}
+	return s.claim().finish(truth, commitErr, prev, next)
+}
+
+// finish transfers the winner's instance and liveness check only on clean NEW.
+func (winner *imagePrefixSessionStateV1) finish(truth mdbx.CommitTruth, commitErr error, prev, next ImageCheckpointV1) (*ImagePrefixSessionV1, bool, error) {
+	if winner == nil {
 		return nil, false, errImageSessionInvalid
 	}
 	if !allImageChecks(commitErr == nil, truth == mdbx.CommitTruthNew) {
@@ -670,5 +696,6 @@ func (s *ImagePrefixSessionV1) advance(truth mdbx.CommitTruth, commitErr error, 
 	if next.Terminal {
 		return nil, true, nil
 	}
-	return &ImagePrefixSessionV1{state: &imagePrefixSessionStateV1{instanceToken: instanceToken, cpDigest: sha3.Sum256(nextRaw)}}, false, nil
+	s := &ImagePrefixSessionV1{state: &imagePrefixSessionStateV1{instanceToken: winner.instanceToken, cpDigest: sha3.Sum256(nextRaw)}}
+	return s.bindLive(winner.live), false, nil
 }
