@@ -793,13 +793,16 @@ func (r *ImageRound) writeRequest(inst *imageInstance, transport *peer, payload 
 		return end
 	}
 	var writeErr error
+	finished := false
 	defer func() {
 		if writeErr != nil {
-			r.closeAfterFailedWrite(inst, transport, writeErr)
+			r.closeAfterFailedWrite(inst, transport, writeErr, finished)
 		}
 	}()
 	transport.writeDirectFrame(messageGetUTXOImage, payload[:], time.Time{}, &writeErr)
-	return r.finishWrite(inst, writeErr)
+	err := r.finishWrite(inst, writeErr)
+	finished = true
+	return err
 }
 
 // lockImageWrite can refuse while waiting. Only the check with writeMu held can authorize a write.
@@ -821,11 +824,13 @@ func (r *ImageRound) lockImageWrite(inst *imageInstance, transport *peer) (acqui
 	return true, nil
 }
 
-// closeAfterFailedWrite runs after a frame write that returned writeErr, also when that write unwound afterwards: it
-// completes a still current instance with writeErr and releases its pending bytes, records writeErr as the session's
-// last error and closes the connection once, with no mutex held (RUBIN_L1_P2P_AUX.md Section 2.1).
-func (r *ImageRound) closeAfterFailedWrite(inst *imageInstance, transport *peer, writeErr error) {
-	_ = r.finishWrite(inst, writeErr)
+// closeAfterFailedWrite runs after a frame write with a non-nil writeErr: when finishWrite has not already returned
+// normally, it completes a still current instance with writeErr and releases its pending bytes first; it then
+// records writeErr and closes transport once with no mutex held (RUBIN_L1_P2P_AUX.md Section 2.1).
+func (r *ImageRound) closeAfterFailedWrite(inst *imageInstance, transport *peer, writeErr error, finished bool) {
+	if !finished {
+		_ = r.finishWrite(inst, writeErr)
+	}
 	transport.closeFailedDirectWrite(writeErr)
 }
 

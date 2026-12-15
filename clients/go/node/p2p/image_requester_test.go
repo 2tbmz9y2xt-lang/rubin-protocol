@@ -391,14 +391,8 @@ func (f *imageTestFixture) failOptionalWrite(t *testing.T, session int) {
 	requireEqual[error](t, f.peers[session].sendOptional(messageGetAddr, nil), syscall.EPIPE, "optional frame failed by the connection")
 }
 
-// requireFirstHeaderOnly requires the session's stream to be empty or, with header set, to hold exactly the frame
-// header of the first expected query and nothing after it.
-func (f *imageTestFixture) requireFirstHeaderOnly(t *testing.T, session int, header bool) {
-	t.Helper()
-	f.requireFirstHeaderOnlyAfter(t, session, nil, header)
-}
-
-// requireFirstHeaderOnlyAfter is requireFirstHeaderOnly for the stream after prefix, which the stream starts with.
+// requireFirstHeaderOnlyAfter requires the session's stream after prefix to be empty or, with header set, to hold
+// exactly the frame header of the first expected query and nothing after it.
 func (f *imageTestFixture) requireFirstHeaderOnlyAfter(t *testing.T, session int, prefix []byte, header bool) {
 	t.Helper()
 	cfg := f.s.cfg.PeerRuntimeConfig
@@ -1996,7 +1990,7 @@ func testImageFailedWrite(t *testing.T) {
 			requireImageResult(t, inHook, 2, 2, net.ErrClosed, "request on the same session in the close hook")
 			f.requireAttemptKept(t, round, 0, 2)
 			require(t, held == "" && reads == 1, "failed write's error text read %d times, the twelve listed mutexes held at the last read %q; want one read with none of them held", reads, held)
-			f.requireFirstHeaderOnly(t, 0, skip != 0)
+			f.requireFirstHeaderOnlyAfter(t, 0, nil, skip != 0)
 			requireEqual(t, f.conns[0].socketCalls(), [3]int{1 + skip, 1 + skip, 1}, "write deadlines, writes and closes after the request in the close hook")
 			f.requireFault(t, 0, 1, "image test write failure", "after the failed write")
 		})
@@ -2756,25 +2750,33 @@ func testImageFailedWriteWithHeldRequest(t *testing.T) {
 }
 
 func testImagePreWriteEndBeforeRefusal(t *testing.T) {
-	for _, tc := range []struct {
+	type preWriteCase struct {
 		name                            string
 		request, round, applied, direct bool
 		roundLifetime, after            time.Duration
 		want                            error
-	}{
-		{"request ctx before round ctx, D and RD", true, true, false, true, 10 * time.Second, 10*time.Second + 1, errImageRequestEnd},
-		{"round ctx before D and RD", false, true, false, true, 10 * time.Second, 10*time.Second + 1, errImageRoundEnd},
-		{"after D with RD reached", false, false, false, true, 10 * time.Second, 10*time.Second + 1, errImageExpired},
-		{"at D equal to RD", false, false, false, true, 10 * time.Second, 10 * time.Second, errImageRoundDeadline},
-		{"request ctx before round ctx, D and RD on a usable transport", true, true, false, false, 10 * time.Second, 10*time.Second + 1, errImageRequestEnd},
-		{"round ctx before D and RD on a usable transport", false, true, false, false, 10 * time.Second, 10*time.Second + 1, errImageRoundEnd},
-		{"after D with RD reached on a usable transport", false, false, false, false, 10 * time.Second, 10*time.Second + 1, errImageExpired},
-		{"at D equal to RD on a usable transport", false, false, false, false, 10 * time.Second, 10 * time.Second, errImageRoundDeadline},
-		{"at D before RD on a refused transport", false, false, false, true, time.Hour, 10 * time.Second, net.ErrClosed},
-		{"at D before RD on a usable transport", false, false, false, false, time.Hour, 10 * time.Second, nil},
+	}
+	cases := []preWriteCase{
 		{"recorded round end before a later request ctx end and D", true, true, true, true, 10 * time.Second, 10*time.Second + 1, errImageRoundEnd},
 		{"request ctx before refusal on a live round", true, false, false, true, time.Hour, 0, errImageRequestEnd},
-	} {
+	}
+	for _, direct := range []bool{true, false} {
+		for _, tc := range []preWriteCase{
+			{"request ctx before round ctx, D and RD", true, true, false, direct, 10 * time.Second, 10*time.Second + 1, errImageRequestEnd},
+			{"round ctx before D and RD", false, true, false, direct, 10 * time.Second, 10*time.Second + 1, errImageRoundEnd},
+			{"after D with RD reached", false, false, false, direct, 10 * time.Second, 10*time.Second + 1, errImageExpired},
+			{"at D equal to RD", false, false, false, direct, 10 * time.Second, 10 * time.Second, errImageRoundDeadline},
+			{"at D before RD", false, false, false, direct, time.Hour, 10 * time.Second, nil},
+		} {
+			if !direct {
+				tc.name += " on a usable transport"
+			} else if tc.want == nil {
+				tc.name, tc.want = tc.name+" on a refused transport", net.ErrClosed
+			}
+			cases = append(cases, tc)
+		}
+	}
+	for _, tc := range cases {
 		t.Run(tc.name, inImageBubble(func(t *testing.T) {
 			f := newImageTestFixture(t, 1)
 			t0, owner, ctx := f.clock.Now(), newImageHookCtx(), newImageHookCtx()
@@ -2816,15 +2818,13 @@ func testImagePreWriteEndBeforeRefusal(t *testing.T) {
 				if errors.Is(tc.want, net.ErrClosed) {
 					f.requireAttemptKept(t, round, 0, 1)
 				}
-				freshID := uint64(2)
+				freshID, wantUsage := uint64(2), imageUsage(0, 1, 1, 1, 0)
 				if !tc.round && !tc.applied && tc.after < tc.roundLifetime {
 					requireImageResult(t, f.request(round, t.Context(), 0, 2), 2, 2, net.ErrClosed, "next request on the live original round")
 					f.requireAttemptKept(t, round, 0, 2)
-					f.requireUsage(t, round, 0, imageUsage(0, 2, 2, 2, 0), imageUsage(0, 2, 2, 2, 0), "original round after the next request on the refused transport")
-					freshID = 3
-				} else {
-					f.requireUsage(t, round, 0, imageUsage(0, 1, 1, 1, 0), imageUsage(0, 1, 1, 1, 0), "original round after the pre-write decision")
+					freshID, wantUsage = 3, imageUsage(0, 2, 2, 2, 0)
 				}
+				f.requireUsage(t, round, 0, wantUsage, wantUsage, "original round after the pre-write decision")
 				requireImageResult(t, f.request(f.round(t, imageTestLimits(), 0), t.Context(), 0, 1), freshID, 1, map[bool]error{true: net.ErrClosed}[tc.direct], "next request on a fresh round")
 				if tc.direct {
 					requireEqual(t, len(f.wires[0].bytes()), 0, "accepted bytes after the pre-write end and the next request")
@@ -2834,24 +2834,19 @@ func testImagePreWriteEndBeforeRefusal(t *testing.T) {
 				}
 				requireEqual(t, f.conns[0].socketCalls(), calls, "write deadlines, writes and closes after the pre-write end and the next request")
 			}
-			requireEqual(t, gotHeld, map[bool]string{false: "writer image requester ", true: "not sampled"}[tc.applied], "mutexes held at the clock read of the pre-write decision")
 			if !tc.applied {
 				seen[0][1]++
 				if !tc.request {
 					seen[1][1]++
 				}
 			}
-			requireEqual(t, gotCtx, seen, "request and round context Done, Err and Value calls of the pre-write decision")
-			requireEqual(t, gotReads, reads+map[bool]int{false: 1}[tc.applied], "clock reads of the pre-write decision with writeMu held")
+			require(t, gotHeld == map[bool]string{false: "writer image requester ", true: "not sampled"}[tc.applied] && gotCtx == seen && gotReads == reads+map[bool]int{false: 1}[tc.applied], "pre-write probes: held=%q ctx=%v reads=%d", gotHeld, gotCtx, gotReads)
 			if tc.want == nil {
 				f.requireFrames(t, 0, "authorized write", expectedImageQuery(1, 1))
 				return
 			}
-			kept := [2]int{registered[0] - 1, registered[1] - 1} // a pre-write end stops the request's registration on both contexts
-			switch {
-			case errors.Is(tc.want, net.ErrClosed):
-				kept = registered
-			case tc.applied:
+			kept := map[bool][2]int{false: {registered[0] - 1, registered[1] - 1}, true: registered}[errors.Is(tc.want, net.ErrClosed)] // a pre-write end stops the request's registration on both contexts
+			if tc.applied {
 				kept[1] = registered[1] // the round callback already ran, so its stop finds nothing to remove
 			}
 			requireEqual(t, gotKept, kept, "request and round context registrations kept after the pre-write decision")
