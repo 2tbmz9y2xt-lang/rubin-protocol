@@ -1,0 +1,334 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Behavioral tests for scripts/dev-env.sh Go-only profile selection and dispatch.
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+DEV_ENV="${REPO_ROOT}/scripts/dev-env.sh"
+BASE_HOME="${HOME}"
+BASE_PATH="${PATH}"
+
+TMP_PARENT="$(cd -- "${TMPDIR:-/tmp}" && pwd -P)"
+TMP_ROOT="$(mktemp -d "${TMP_PARENT%/}/rubin-go-ci-env-test.XXXXXX")"
+COLD_HOME="${TMP_ROOT}/cold-home"
+GOCACHE_DIR="${TMP_ROOT}/gocache"
+RECORDER="${TMP_ROOT}/record-dispatch.sh"
+
+cleanup() { rm -rf -- "${TMP_ROOT}"; }
+trap cleanup EXIT
+
+mkdir -p "${COLD_HOME}" "${GOCACHE_DIR}"
+cat >"${RECORDER}" <<'EOF'
+#!/usr/bin/env bash
+printf 'ran\n' >> "$1"
+EOF
+chmod +x "${RECORDER}"
+
+LAST_RC=0
+LAST_OUT=""
+LAST_ERR=""
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
+assert_eq() {
+  [[ "$1" == "$2" ]] || fail "$3: expected '$2', got '$1'"
+}
+
+assert_ne() {
+  [[ "$1" != "$2" ]] || fail "$3: unexpected '$2'"
+}
+
+assert_contains() {
+  [[ "$1" == *"$2"* ]] || fail "$3: missing '$2' in '$1'"
+}
+
+assert_not_contains() {
+  [[ "$1" != *"$2"* ]] || fail "$3: unexpected '$2' in '$1'"
+}
+
+assert_file_absent() {
+  [[ ! -e "$1" ]] || fail "$2: unexpected file '$1'"
+}
+
+assert_line_count() {
+  local actual
+  [[ -f "$1" ]] || fail "$3: missing file '$1'"
+  actual="$(wc -l < "$1" | tr -d ' ')"
+  assert_eq "${actual}" "$2" "$3"
+}
+
+build_cold_path() {
+  local -a entries=()
+  local entry kept=""
+  IFS=':' read -r -a entries <<< "${BASE_PATH}"
+  if [[ ${#entries[@]} -gt 0 ]]; then
+    for entry in "${entries[@]}"; do
+      [[ -n "${entry}" ]] || continue
+      if [[ "${entry%/}" == "${BASE_HOME%/}/.cargo/bin" || -x "${entry}/cargo" || -x "${entry}/rustc" ]]; then
+        continue
+      fi
+      kept="${kept:+${kept}:}${entry}"
+    done
+  fi
+  printf '%s' "${kept}"
+}
+
+resolve_openssl_prefix() {
+  local version candidate
+  if [[ -n "${RUBIN_OPENSSL_PREFIX:-}" && -x "${RUBIN_OPENSSL_PREFIX}/bin/openssl" ]]; then
+    printf '%s' "${RUBIN_OPENSSL_PREFIX}"
+    return 0
+  fi
+  if [[ -n "${OPENSSL_DIR:-}" && -x "${OPENSSL_DIR}/bin/openssl" && -f "${OPENSSL_DIR}/ssl/openssl-fips.cnf" ]]; then
+    printf '%s' "${OPENSSL_DIR}"
+    return 0
+  fi
+  if [[ -r "${REPO_ROOT}/scripts/crypto/openssl/VERSION" ]]; then
+    IFS= read -r version < "${REPO_ROOT}/scripts/crypto/openssl/VERSION" || true
+    candidate="${BASE_HOME%/}/.cache/rubin-openssl/bundle-${version}"
+    if [[ -x "${candidate}/bin/openssl" ]]; then
+      printf '%s' "${candidate}"
+      return 0
+    fi
+  fi
+  fail "OpenSSL FIPS bundle prefix is unavailable"
+}
+
+host_has_rust() {
+  local check_path="${BASE_PATH}"
+  if [[ -d "${BASE_HOME%/}/.cargo/bin" ]]; then
+    check_path="${BASE_HOME%/}/.cargo/bin:${check_path}"
+  fi
+  (PATH="${check_path}"; hash -r; command -v cargo >/dev/null 2>&1 && command -v rustc >/dev/null 2>&1)
+}
+
+run_in_env() {
+  local out_file="${TMP_ROOT}/last.out" err_file="${TMP_ROOT}/last.err"
+  LAST_RC=0
+  if env -i "$@" >"${out_file}" 2>"${err_file}"; then
+    LAST_RC=0
+  else
+    LAST_RC=$?
+  fi
+  LAST_OUT="$(cat "${out_file}")"
+  LAST_ERR="$(cat "${err_file}")"
+}
+
+run_with_env() {
+  local home_dir="$1" path_val="$2" openssl_prefix="$3"
+  shift 3
+  run_in_env "HOME=${home_dir}" "PATH=${path_val}" "GOCACHE=${GOCACHE_DIR}" \
+    "TMPDIR=${TMP_ROOT}" "RUBIN_OPENSSL_PREFIX=${openssl_prefix}" "$@"
+}
+
+run_cold_env() {
+  run_with_env "${COLD_HOME}" "${COLD_PATH}" "${HOST_OPENSSL_PREFIX}" "$@"
+}
+
+assert_usage_refusal() {
+  local label="$1" sentinel="$2"
+  shift 2
+  run_cold_env "$@"
+  assert_eq "${LAST_RC}" "2" "${label} exit status"
+  assert_eq "${LAST_ERR}" "ERROR: dev-env.sh: missing command after --" "${label} stderr"
+  assert_file_absent "${sentinel}" "${label} child dispatch"
+}
+
+test_go_profile_cold_home_and_exit_code() {
+  run_cold_env "${DEV_ENV}" --go -- python3 -c 'import os; print(os.environ.get("RUBIN_GO_ONLY", "__UNSET__"))'
+  assert_eq "${LAST_RC}" "0" "go profile cold-home exit status"
+  assert_eq "${LAST_OUT}" "1" "go profile exported child marker"
+
+  run_cold_env "${DEV_ENV}" --go -- bash -c 'exit 37'
+  assert_eq "${LAST_RC}" "37" "go profile nonzero child exit status"
+}
+
+test_go_profile_omits_cargo_bin_from_path() {
+  local cargo_home cargo_bin
+  if [[ -d "${BASE_HOME%/}/.cargo/bin" ]]; then
+    cargo_home="${BASE_HOME%/}"
+  else
+    cargo_home="${TMP_ROOT}/probe-home"
+    mkdir -p "${cargo_home}/.cargo/bin"
+  fi
+  cargo_bin="${cargo_home}/.cargo/bin"
+  assert_not_contains ":${COLD_PATH}:" ":${cargo_bin}:" "initial cold PATH omits cargo bin"
+
+  run_with_env "${cargo_home}" "${COLD_PATH}" "${HOST_OPENSSL_PREFIX}" \
+    "${DEV_ENV}" --go -- python3 -c 'import os; print(os.environ.get("PATH", ""))'
+  assert_eq "${LAST_RC}" "0" "go profile warm-home exit status"
+  assert_not_contains ":${LAST_OUT}:" ":${cargo_bin}:" "go profile child PATH omits cargo bin"
+}
+
+test_go_profile_unsets_p2p_interop() {
+  local probe='import json, os; print(json.dumps([os.environ.get("RUBIN_GO_ONLY"), os.environ.get("RUBIN_P2P_INTEROP")]))'
+  run_cold_env "RUBIN_P2P_INTEROP=1" "${DEV_ENV}" --go -- python3 -c "${probe}"
+  assert_eq "${LAST_RC}" "0" "go profile interop=1 exit status"
+  assert_eq "${LAST_OUT}" '["1", null]' "go profile unsets RUBIN_P2P_INTEROP=1"
+
+  run_cold_env "RUBIN_P2P_INTEROP=" "${DEV_ENV}" --go -- python3 -c "${probe}"
+  assert_eq "${LAST_RC}" "0" "go profile empty interop exit status"
+  assert_eq "${LAST_OUT}" '["1", null]' "go profile unsets empty RUBIN_P2P_INTEROP"
+}
+
+test_go_profile_forwards_argv_exact() {
+  local probe='import json, sys; print(json.dumps([[i, len(a), a] for i, a in enumerate(sys.argv[1:])]))'
+  run_cold_env "${DEV_ENV}" --go -- python3 -c "${probe}" "two words" "--" ""
+  assert_eq "${LAST_RC}" "0" "go profile argv forwarding exit status"
+  assert_eq "${LAST_OUT}" '[[0, 9, "two words"], [1, 2, "--"], [2, 0, ""]]' "go profile argv forwarding elements"
+
+  run_cold_env "${DEV_ENV}" --go -- python3 -c "${probe}" "--go" "--" ""
+  assert_eq "${LAST_RC}" "0" "go profile trailing --go exit status"
+  assert_eq "${LAST_OUT}" '[[0, 4, "--go"], [1, 2, "--"], [2, 0, ""]]' "go profile trailing --go elements"
+
+  run_cold_env "${DEV_ENV}" -- python3 -c "${probe}" "--go"
+  assert_eq "${LAST_RC}" "1" "dual dispatch with trailing --go refuses missing cargo"
+  assert_contains "${LAST_ERR}" "ERROR: missing required tool in PATH: cargo" "dual dispatch with trailing --go stderr"
+}
+
+test_dual_route_and_ambient_marker_refuse_missing_cargo() {
+  local sentinel="${TMP_ROOT}/dual-cold-ran.log"
+  run_cold_env "${DEV_ENV}" -- "${RECORDER}" "${sentinel}"
+  assert_eq "${LAST_RC}" "1" "dual route missing-cargo exit status"
+  assert_contains "${LAST_ERR}" "ERROR: missing required tool in PATH: cargo" "dual route missing-cargo stderr"
+  assert_file_absent "${sentinel}" "dual route missing-cargo child dispatch"
+
+  run_cold_env "RUBIN_GO_ONLY=1" "${DEV_ENV}" -- "${RECORDER}" "${sentinel}"
+  assert_eq "${LAST_RC}" "1" "ambient RUBIN_GO_ONLY on dual route exit status"
+  assert_contains "${LAST_ERR}" "ERROR: missing required tool in PATH: cargo" "ambient RUBIN_GO_ONLY on dual route stderr"
+  assert_file_absent "${sentinel}" "ambient RUBIN_GO_ONLY dual child dispatch"
+
+  run_cold_env "RUBIN_GO_ONLY=1" "${DEV_ENV}"
+  assert_eq "${LAST_RC}" "1" "ambient RUBIN_GO_ONLY on summary exit status"
+  assert_contains "${LAST_ERR}" "ERROR: missing required tool in PATH: cargo" "ambient RUBIN_GO_ONLY on summary stderr"
+}
+
+test_malformed_go_forms_refuse_with_usage() {
+  local sentinel="${TMP_ROOT}/malformed-go-ran.log"
+  assert_usage_refusal "empty double-dash" "${sentinel}" "${DEV_ENV}" --
+  assert_usage_refusal "bare --go" "${sentinel}" "${DEV_ENV}" --go
+  assert_usage_refusal "--go command without separator" "${sentinel}" "${DEV_ENV}" --go "${RECORDER}" "${sentinel}"
+  assert_usage_refusal "ambient marker with --go command" "${sentinel}" "RUBIN_GO_ONLY=1" "${DEV_ENV}" --go "${RECORDER}" "${sentinel}"
+  assert_usage_refusal "repeated --go" "${sentinel}" "${DEV_ENV}" --go --go
+  assert_usage_refusal "empty command after --go --" "${sentinel}" "${DEV_ENV}" --go --
+  assert_usage_refusal "empty string command after --go --" "${sentinel}" "${DEV_ENV}" --go -- ""
+  assert_usage_refusal "empty string command with trailing arg" "${sentinel}" "${DEV_ENV}" --go -- "" "${RECORDER}" "${sentinel}"
+}
+
+test_invalid_openssl_prefix_precedes_usage_and_dispatch() {
+  local bad_prefix="${TMP_ROOT}/missing-openssl-prefix" sentinel="${TMP_ROOT}/bad-prefix-ran.log"
+  local expected_err="ERROR: RUBIN_OPENSSL_PREFIX is set but missing bin/openssl: ${bad_prefix}"
+
+  run_with_env "${COLD_HOME}" "${COLD_PATH}" "${bad_prefix}" "${DEV_ENV}" --go -- "${RECORDER}" "${sentinel}"
+  assert_eq "${LAST_RC}" "1" "invalid OpenSSL prefix dispatch exit status"
+  assert_eq "${LAST_ERR}" "${expected_err}" "invalid OpenSSL prefix dispatch stderr"
+  assert_file_absent "${sentinel}" "invalid OpenSSL prefix child dispatch"
+
+  run_with_env "${COLD_HOME}" "${COLD_PATH}" "${bad_prefix}" "${DEV_ENV}" --go
+  assert_eq "${LAST_RC}" "1" "invalid OpenSSL prefix malformed-go exit status"
+  assert_eq "${LAST_ERR}" "${expected_err}" "invalid OpenSSL prefix malformed-go stderr"
+}
+
+test_absent_go_refusal_and_usage_precedence() {
+  if (PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"; hash -r; command -v go >/dev/null 2>&1); then
+    return 0
+  fi
+  local no_go_bin="${TMP_ROOT}/no-go-bin" sentinel="${TMP_ROOT}/no-go-ran.log" tool resolved
+  mkdir -p "${no_go_bin}"
+  for tool in git python3 node npm openssl pkg-config; do
+    resolved="$(PATH="${HOST_OPENSSL_PREFIX}/bin:${COLD_PATH}" command -v "${tool}")"
+    ln -s "${resolved}" "${no_go_bin}/${tool}"
+  done
+
+  run_with_env "${COLD_HOME}" "${no_go_bin}:/usr/bin:/bin" "${HOST_OPENSSL_PREFIX}" "${DEV_ENV}" --go --
+  assert_eq "${LAST_RC}" "2" "empty --go -- precedes missing go exit status"
+  assert_eq "${LAST_ERR}" "ERROR: dev-env.sh: missing command after --" "empty --go -- precedes missing go stderr"
+
+  run_with_env "${COLD_HOME}" "${no_go_bin}:/usr/bin:/bin" "${HOST_OPENSSL_PREFIX}" "${DEV_ENV}" --go -- "${RECORDER}" "${sentinel}"
+  assert_eq "${LAST_RC}" "1" "absent go refusal exit status"
+  assert_eq "${LAST_ERR}" "ERROR: missing required tool in PATH: go" "absent go refusal stderr"
+  assert_file_absent "${sentinel}" "absent go child dispatch"
+}
+
+test_fips_only_guard_blocks_then_dispatches_and_bypasses_self() {
+  local empty_modules="${TMP_ROOT}/empty-ossl-modules" empty_conf="${TMP_ROOT}/empty-openssl.cnf"
+  local fail_log="${TMP_ROOT}/fips-fail.log" ok_log="${TMP_ROOT}/fips-ok.log" saved_pwd="${PWD}"
+  mkdir -p "${empty_modules}"
+  : >"${empty_conf}"
+
+  run_cold_env "RUBIN_OPENSSL_FIPS_MODE=only" "RUBIN_OPENSSL_MODULES=${empty_modules}" \
+    "RUBIN_OPENSSL_CONF=${empty_conf}" "${DEV_ENV}" --go -- "${RECORDER}" "${fail_log}"
+  assert_file_absent "${fail_log}" "failed FIPS preflight child dispatch"
+  assert_ne "${LAST_RC}" "0" "failed FIPS preflight exit status"
+  assert_contains "${LAST_ERR}" "OpenSSL cannot load provider=fips" "failed FIPS preflight stderr"
+
+  run_cold_env "RUBIN_OPENSSL_FIPS_MODE=only" "${DEV_ENV}" --go -- "${RECORDER}" "${ok_log}"
+  assert_eq "${LAST_RC}" "0" "restored FIPS preflight exit status"
+  assert_line_count "${ok_log}" "1" "restored FIPS preflight child dispatch count"
+  assert_contains "${LAST_OUT}" "enforcing FIPS-only runtime guard" "restored FIPS guard banner"
+
+  cd "${REPO_ROOT}" || fail "cannot enter repository root"
+  run_cold_env "RUBIN_OPENSSL_FIPS_MODE=only" "${DEV_ENV}" --go -- scripts/crypto/openssl/fips-preflight.sh
+  cd "${saved_pwd}" || fail "cannot restore working directory"
+  assert_eq "${LAST_RC}" "0" "direct FIPS preflight exit status"
+  assert_contains "${LAST_OUT}" "OK: fips-preflight passed for mode=only" "direct FIPS preflight output"
+  assert_not_contains "${LAST_OUT}" "enforcing FIPS-only runtime guard" "direct FIPS preflight recursion bypass"
+}
+
+test_cold_host_legacy_refusal() {
+  local sentinel="${TMP_ROOT}/cold-host-legacy-ran.log"
+  run_with_env "${BASE_HOME}" "${BASE_PATH}" "${HOST_OPENSSL_PREFIX}" "${DEV_ENV}" -- "${RECORDER}" "${sentinel}"
+  assert_eq "${LAST_RC}" "1" "cold-host legacy dispatch exit status"
+  assert_contains "${LAST_ERR}" "ERROR: missing required tool in PATH: cargo" "cold-host legacy dispatch stderr"
+  assert_file_absent "${sentinel}" "cold-host legacy child dispatch"
+}
+
+test_dual_host_legacy_controls() {
+  local dual_path="${BASE_PATH}"
+  local probe='import json, os, sys; print(json.dumps({"go_only": os.environ.get("RUBIN_GO_ONLY"), "interop": os.environ.get("RUBIN_P2P_INTEROP"), "argv": [[i, len(a), a] for i, a in enumerate(sys.argv[1:])]}))'
+  if [[ -x "${BASE_HOME%/}/.cargo/bin/cargo" && -x "${BASE_HOME%/}/.cargo/bin/rustc" ]]; then
+    dual_path="${COLD_PATH}"
+  fi
+
+  run_with_env "${BASE_HOME}" "${dual_path}" "${HOST_OPENSSL_PREFIX}" "${DEV_ENV}"
+  assert_eq "${LAST_RC}" "0" "dual-host default summary exit status"
+  assert_contains "${LAST_OUT}" "OK: dev env looks usable" "dual-host default summary status"
+  assert_not_contains "${LAST_OUT}" "cargo: missing" "dual-host summary cargo present"
+  assert_not_contains "${LAST_OUT}" "rustc: missing" "dual-host summary rustc present"
+
+  run_with_env "${BASE_HOME}" "${dual_path}" "${HOST_OPENSSL_PREFIX}" \
+    "RUBIN_GO_ONLY=1" "RUBIN_P2P_INTEROP=1" "${DEV_ENV}" -- python3 -c "${probe}" "--go" "--" ""
+  assert_eq "${LAST_RC}" "0" "dual-host legacy dispatch exit status"
+  assert_eq "${LAST_OUT}" '{"go_only": null, "interop": "1", "argv": [[0, 4, "--go"], [1, 2, "--"], [2, 0, ""]]}' "dual-host legacy env and argv"
+
+  if [[ -x "${BASE_HOME%/}/.cargo/bin/cargo" && -x "${BASE_HOME%/}/.cargo/bin/rustc" ]]; then
+    run_with_env "${BASE_HOME}" "${COLD_PATH}" "${HOST_OPENSSL_PREFIX}" \
+      "${DEV_ENV}" -- python3 -c 'import os; print(os.environ.get("PATH", ""))'
+    assert_eq "${LAST_RC}" "0" "dual-host cargo PATH exit status"
+    assert_contains ":${LAST_OUT}:" ":${BASE_HOME%/}/.cargo/bin:" "dual-host cargo PATH prepended"
+  fi
+}
+
+COLD_PATH="$(build_cold_path)"
+[[ -n "${COLD_PATH}" ]] || fail "filtered cold PATH is empty"
+if (PATH="${COLD_PATH}"; hash -r; command -v cargo >/dev/null 2>&1 || command -v rustc >/dev/null 2>&1); then
+  fail "filtered cold PATH unexpectedly contains cargo or rustc"
+fi
+HOST_OPENSSL_PREFIX="$(resolve_openssl_prefix)"
+
+test_go_profile_cold_home_and_exit_code
+test_go_profile_omits_cargo_bin_from_path
+test_go_profile_unsets_p2p_interop
+test_go_profile_forwards_argv_exact
+test_dual_route_and_ambient_marker_refuse_missing_cargo
+test_malformed_go_forms_refuse_with_usage
+test_invalid_openssl_prefix_precedes_usage_and_dispatch
+test_absent_go_refusal_and_usage_precedence
+test_fips_only_guard_blocks_then_dispatches_and_bypasses_self
+if host_has_rust; then
+  test_dual_host_legacy_controls
+else
+  test_cold_host_legacy_refusal
+fi
+
+echo "OK: go_ci_env_test passed"

@@ -19,6 +19,22 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+# Go-only profile usage: scripts/dev-env.sh --go -- <command> [args...]
+# Clear an inherited profile before adapting the leading --go prefix.
+unset RUBIN_GO_ONLY RUBIN_DEV_ENV_PROFILE
+RUBIN_DEV_ENV_PROFILE="dual"
+if [[ "${1:-}" == "--go" ]]; then
+  if [[ $# -ge 3 && "${2:-}" == "--" && -n "${3:-}" ]]; then
+    RUBIN_DEV_ENV_PROFILE="go"
+    export RUBIN_GO_ONLY=1
+    unset RUBIN_P2P_INTEROP
+    shift
+  else
+    RUBIN_DEV_ENV_PROFILE="invalid"
+    set -- "--"
+  fi
+fi
+
 # Normalize HOME in non-interactive shells (some runners start with HOME=/var/root
 # or another unwritable path even when uid != 0).
 if [[ "$(id -u)" != "0" ]]; then
@@ -64,8 +80,10 @@ prepend_path_if_exists "/opt/homebrew/bin"
 prepend_path_if_exists "/usr/local/bin"
 # Lean/Elan toolchain (lake/lean may be installed only here).
 prepend_path_if_exists "${HOME}/.elan/bin"
-# Rust toolchain in non-login shells.
-prepend_path_if_exists "${HOME}/.cargo/bin"
+if [[ "${RUBIN_DEV_ENV_PROFILE}" == "dual" ]]; then
+  # Rust toolchain in non-login shells.
+  prepend_path_if_exists "${HOME}/.cargo/bin"
+fi
 
 export PATH
 
@@ -273,8 +291,10 @@ check_required() {
   need_cmd node
   need_cmd npm
   need_cmd go
-  need_cmd cargo
-  need_cmd rustc
+  if [[ "${RUBIN_DEV_ENV_PROFILE}" == "dual" ]]; then
+    need_cmd cargo
+    need_cmd rustc
+  fi
   need_cmd openssl
   need_cmd pkg-config
 }
