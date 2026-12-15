@@ -989,31 +989,55 @@ func TestBlockRetrySend(t *testing.T) {
 		require(t, current == nil && phase == blockRetryWaiting && calls == [3]int{1, 1, 0} && state.LastError == "da prefetch send failed: broken pipe" && state.BanScore == 2 && gotLeases == before, "slot=%v phase=%d socket calls=%v lastError=%q ban=%d leases=%d, want no slot, WAITING, the first frame's one deadline and one write, no Close, the first frame's diagnostic, score 2, %d leases", current != nil, phase, calls, state.LastError, state.BanScore, gotLeases, before)
 		requireReturned(t, lifecycleClose(p.service), "Close")
 	})
-	t.Run("refused_waiter_stops_timer", func(t *testing.T) {
-		p, conn := blockRetryPeer(blockRetryService(t, nil), "block-retry-peer")
-		conn.writeHook = func([]byte) (int, error) { return 0, syscall.EPIPE }
-		requireEqual[error](t, p.sendOptional(messageGetAddr, nil), syscall.EPIPE, "optional frame failed by the connection")
-		conn.clearWriteHook()
-		require(t, p.service.acquireWork(), "Service work lease for the waiter")
-		p.service.lifecycleMu.Lock()
-		parent := p.service.ctx
-		p.service.lifecycleMu.Unlock()
-		ctx, cancel := context.WithCancel(parent)
-		slot := &blockRetrySlot{hash: hash, notify: blockRetryReleased(), deadline: time.Now().Add(blockRetryDeadline), ctx: ctx, cancel: cancel, done: make(chan struct{})}
-		p.retryMu.Lock()
-		p.retry = slot
-		p.retryMu.Unlock()
-		timer := time.NewTimer(time.Hour)
-		defer timer.Stop()
-		go p.runBlockRetry(slot, timer)
-		defer joinBlockRetrySlot(p, slot)
-		waitBlockRetryDone(t, slot, "refused waiter")
-		waitRetryBarrier(t, p)
-		require(t, !directRetry(t, p, hash), "re-request after the refused waiter completed a send")
-		slotKept, calls := blockRetrySlotOf(p) != nil, conn.socketCalls()
-		require(t, !timer.Stop() && slot.ctx.Err() == context.Canceled && slot.phase == blockRetryWaiting && !slotKept && calls == [3]int{1, 1, 0}, "refused waiter: ctxErr=%v phase=%d slot=%v calls=%v", slot.ctx.Err(), slot.phase, slotKept, calls)
-		requireReturned(t, lifecycleClose(p.service), "Close")
-	})
+	for _, tc := range []struct {
+		name, wantLast string
+		wantCalls      [3]int
+		prepare        func(*testing.T) (*peer, *blockRetryConn, *bool)
+	}{
+		{"refused_waiter_stops_timer", "", [3]int{1, 1, 0}, func(t *testing.T) (*peer, *blockRetryConn, *bool) {
+			p, conn := blockRetryPeer(blockRetryService(t, nil), "block-retry-peer")
+			conn.writeHook = func([]byte) (int, error) { return 0, syscall.EPIPE }
+			requireEqual[error](t, p.sendOptional(messageGetAddr, nil), syscall.EPIPE, "optional frame failed by the connection")
+			conn.clearWriteHook()
+			return p, conn, nil
+		}},
+		{"failed_write_waiter_stops_timer", syscall.EPIPE.Error(), [3]int{1, 1, 1}, func(t *testing.T) (*peer, *blockRetryConn, *bool) {
+			p, conn := blockRetryPeer(blockRetryService(t, nil), "block-retry-peer")
+			conn.writeHook = func([]byte) (int, error) { return 0, syscall.EPIPE }
+			return p, conn, nil
+		}},
+		{"retirement_exit_waiter_stops_timer", syscall.EPIPE.Error(), [3]int{1, 1, 1}, func(t *testing.T) (*peer, *blockRetryConn, *bool) {
+			f, retired := newBodyTestFixture(t, 0), false
+			f.round(t, bodyTestLimits(), 0)
+			blockRetryService(t, f.s)
+			f.wires[0].armStallAfter(0).release <- syscall.EPIPE
+			f.clock.onReadFrom(".(*Service).sampleBodyCutoff", func(time.Time) time.Time { retired = true; runtime.Goexit(); return time.Time{} })
+			return f.peers[0], f.conns[0], &retired
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, conn, retired := tc.prepare(t)
+			require(t, p.service.acquireWork(), "Service work lease for the waiter")
+			p.service.lifecycleMu.Lock()
+			parent := p.service.ctx
+			p.service.lifecycleMu.Unlock()
+			ctx, cancel := context.WithCancel(parent)
+			slot, timer := &blockRetrySlot{hash: hash, notify: blockRetryReleased(), deadline: time.Now().Add(blockRetryDeadline), ctx: ctx, cancel: cancel, done: make(chan struct{})}, time.NewTimer(time.Hour)
+			p.retryMu.Lock()
+			p.retry = slot
+			p.retryMu.Unlock()
+			defer timer.Stop()
+			go p.runBlockRetry(slot, timer)
+			defer joinBlockRetrySlot(p, slot)
+			waitBlockRetryDone(t, slot, tc.name)
+			waitRetryBarrier(t, p)
+			require(t, !directRetry(t, p, hash), "re-request after %s completed a send", tc.name)
+			requireEqual(t, slot.ctx.Err(), context.Canceled, "slot context after "+tc.name)
+			slotKept, calls, lastErr := blockRetrySlotOf(p) != nil, conn.socketCalls(), p.snapshotState().LastError
+			require(t, !timer.Stop() && slot.phase == blockRetryWaiting && !slotKept && calls == tc.wantCalls && lastErr == tc.wantLast && (retired == nil || *retired), "%s: phase=%d slot=%v calls=%v lastError=%q retired=%v", tc.name, slot.phase, slotKept, calls, lastErr, retired != nil && *retired)
+			requireReturned(t, lifecycleClose(p.service), "Close")
+		})
+	}
 	for _, parkedFirst := range []bool{false, true} {
 		t.Run(map[bool]string{false: "refusal_waits_for_the_writer", true: "refusal_published_while_waiting"}[parkedFirst], func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

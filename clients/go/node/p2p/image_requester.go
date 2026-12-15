@@ -788,21 +788,18 @@ func (inst *imageInstance) releasePendingLocked() {
 
 // writeRequest writes only after the currency decision under writeMu
 // (RUBIN_L1_P2P_AUX.md Section 2.1).
-func (r *ImageRound) writeRequest(inst *imageInstance, transport *peer, payload [imageRequestBytes]byte) error {
+func (r *ImageRound) writeRequest(inst *imageInstance, transport *peer, payload [imageRequestBytes]byte) (err error) {
 	if acquired, end := r.lockImageWrite(inst, transport); !acquired {
 		return end
 	}
 	var writeErr error
-	finished := false
 	defer func() {
 		if writeErr != nil {
-			r.closeAfterFailedWrite(inst, transport, writeErr, finished)
+			err = r.closeAfterFailedWrite(inst, transport, writeErr)
 		}
 	}()
 	transport.writeDirectFrame(messageGetUTXOImage, payload[:], time.Time{}, &writeErr)
-	err := r.finishWrite(inst, writeErr)
-	finished = true
-	return err
+	return nil
 }
 
 // lockImageWrite can refuse while waiting. Only the check with writeMu held can authorize a write.
@@ -824,14 +821,13 @@ func (r *ImageRound) lockImageWrite(inst *imageInstance, transport *peer) (acqui
 	return true, nil
 }
 
-// closeAfterFailedWrite runs after a frame write with a non-nil writeErr: when finishWrite has not already returned
-// normally, it completes a still current instance with writeErr and releases its pending bytes first; it then
-// records writeErr and closes transport once with no mutex held (RUBIN_L1_P2P_AUX.md Section 2.1).
-func (r *ImageRound) closeAfterFailedWrite(inst *imageInstance, transport *peer, writeErr error, finished bool) {
-	if !finished {
-		_ = r.finishWrite(inst, writeErr)
-	}
+// closeAfterFailedWrite runs after a frame write with a non-nil writeErr: it completes a still current instance with
+// writeErr and releases its pending bytes first, then records writeErr and closes transport once with no mutex held
+// (RUBIN_L1_P2P_AUX.md Section 2.1).
+func (r *ImageRound) closeAfterFailedWrite(inst *imageInstance, transport *peer, writeErr error) error {
+	err := r.finishWrite(inst, writeErr)
 	transport.closeFailedDirectWrite(writeErr)
+	return err
 }
 
 // endBeforeWrite applies the pre-write end of inst under the requester mutex. A nil held is a caller that does not
@@ -871,7 +867,7 @@ func (r *ImageRound) finishWrite(inst *imageInstance, writeErr error) error {
 	defer req.mu.Unlock()
 	if inst.retired {
 		writeErr = nil
-	} else if writeErr != nil {
+	} else {
 		inst.sendPhase = imageBeforeWrite
 		req.completeImageEndLocked(inst, writeErr)
 	}

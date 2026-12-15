@@ -2817,10 +2817,10 @@ func testImageUnwoundCorrelationAcrossRefusal(t *testing.T, probe bool) {
 
 // testImageEarlierOutcomeAcrossFailedWrite fails, at the connection or before it, the write of a request on the start
 // of an unread verified result from the other session, sends the next requests on the failed session, then takes that
-// result and admits a further verified range within the holder limit the result held.
+// result and checks the preserved holder-byte and scalar-proof-work limits.
 func testImageEarlierOutcomeAcrossFailedWrite(t *testing.T, probe, beforeConnection bool) {
 	base, limits := newImageTestFixture(t, 2), imageReplyLimits()
-	base.s.cfg.EnableImageRequester, limits.Global.HolderBytes = true, 128
+	base.s.cfg.EnableImageRequester, limits.Global.HolderBytes, limits.Global.ScalarProofWork = true, 128, 10787
 	f := &imageReplyFixture{imageTestFixture: base}
 	r, hash := f.beginReplyRound(t.Context(), replyEmptyAnchor, limits, probe), [32]byte{0x63}
 	blockRetryService(t, f.s)
@@ -2866,6 +2866,13 @@ func testImageEarlierOutcomeAcrossFailedWrite(t *testing.T, probe, beforeConnect
 	next := send(1, 2, 4, nil)
 	deliver(1, next)
 	f.takeEmptyRange(r, next, probe)
+	_, global := f.usage(r, 1)
+	requireEqual(t, global[unitScalarProofWork], uint64(7192), "global scalar proof work after two verified empty ranges")
+	third := send(1, 3, 5, nil)
+	deliver(1, third)
+	f.requireEmpty(r, 5, context.Canceled)
+	_, global = f.usage(r, 1)
+	require(t, global[unitScalarProofWork] == 7321 && global[unitHashes] == 2 && global[unitHolderBytes] == 0, "after global scalar proof work refusal: scalarWork=%d hashes=%d holder=%d, want 7321, 2, 0", global[unitScalarProofWork], global[unitHashes], global[unitHolderBytes])
 }
 
 // testImageDirectWritesBesideReaderLease fails one direct sender's write and refuses both direct senders while the

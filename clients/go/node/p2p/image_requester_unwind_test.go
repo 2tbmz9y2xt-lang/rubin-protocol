@@ -328,7 +328,7 @@ func testImageRefusalAtomicPendingRelease(t *testing.T) {
 	requireImageWaiting(t, waiter, "Receive before transport refusal")
 	var end error
 	acquired, end = round.lockImageWrite(inst, transport)
-	require(t, !acquired && errors.Is(end, net.ErrClosed), "lockImageWrite on failed session: acquired=%v end=%v, want false and net.ErrClosed", acquired, end)
+	requireEqual(t, [2]any{acquired, end}, [2]any{false, net.ErrClosed}, "lockImageWrite on failed session")
 	synctest.Wait()
 	select {
 	case got := <-waiter:
@@ -390,7 +390,7 @@ func testImageRefusalKeepsSiblingPending(t *testing.T) {
 		if acquired {
 			tr.writeMu.Unlock()
 		}
-		require(t, !acquired && errors.Is(end, net.ErrClosed), "%s: acquired=%v end=%v, want false and net.ErrClosed", label, acquired, end)
+		requireEqual(t, [2]any{acquired, end}, [2]any{false, net.ErrClosed}, label)
 	}
 	instA, tr := admit(1)
 	instB, _ := admit(2)
@@ -978,9 +978,30 @@ func testImageRetirementUnwindAfterFrameError(t *testing.T, tc imageRetirementUn
 	})
 	atClose, leases := make(chan imageUnwindClose, 1), f.leases()
 	f.onClose(0, func() { atClose <- f.unwindCloseSnapshot(round, true) })
-	requireImageUnwindReport(t, f.goRecovered(round, t.Context(), 0, 1), tc.goexit)
+	reqCtx, cancelReq := context.WithCancel(t.Context())
+	var first <-chan any
+	var reqDone <-chan imageResult
+	defer func() {
+		cancelReq()
+		f.clock.onNextRead(nil)
+		okFirst, okNext := first == nil, reqDone == nil
+		if !okFirst {
+			_, okFirst = receiveWithin(first, lifecycleWatchdog)
+		}
+		if !okNext {
+			_, okNext = receiveWithin(reqDone, lifecycleWatchdog)
+		}
+		if okFirst && okNext {
+			cfg.MaxMessageSize = usual
+		}
+	}()
+	first = f.goRecovered(round, reqCtx, 0, 1)
+	requireImageUnwindReport(t, first, tc.goexit)
+	first = nil
 	f.requireAttemptKept(t, round, 0, 1)
-	next := f.request(round, t.Context(), 0, 2)
+	reqDone = f.goRequest(round, reqCtx, 0, 2)
+	next := awaitImageResult(t, reqDone, "next request")
+	reqDone = nil
 	cfg.MaxMessageSize = usual
 	if writeErr != nil {
 		requireImageResult(t, next, 2, 2, net.ErrClosed, "request after the connection error")
@@ -997,7 +1018,10 @@ func testImageRetirementUnwindAfterFrameError(t *testing.T, tc imageRetirementUn
 	req := f.lockRequester()
 	_, indexed := f.peers[0].imageSession.currentByID[1]
 	req.mu.Unlock()
-	require(t, retired && end != nil && end.Error() == wantText && (writeErr == nil || errors.Is(end, writeErr)) && f.instance(1) == nil && !indexed, "failed write instance: retired=%v end=%v current=%v indexed=%v", retired, end, f.instance(1) != nil, indexed)
+	if writeErr != nil {
+		requireEqual(t, end, writeErr, "unwind end error")
+	}
+	require(t, retired && end != nil && end.Error() == wantText && f.instance(1) == nil && !indexed, "failed write instance: retired=%v end=%v current=%v indexed=%v", retired, end, f.instance(1) != nil, indexed)
 	requireImageAbsent(t, round, t.Context(), 1, errImageNoAssignment)
 	f.admitted(t, round, t.Context(), 1, 1, 1)
 }
@@ -1237,40 +1261,64 @@ func testImageRefusalAfterFailedWrite(t *testing.T, tc imageRefusalCase) {
 	round := f.round(t, imageTestLimits(24*time.Hour, 48*time.Hour), 0, 1)
 	p, conn, leases := f.peers[0], f.conns[0], f.leases()
 	p.setLastError(imageEarlierDiagnostic)
-	wantLast, textProbe, read, probeHeld := map[bool]string{false: imageEarlierDiagnostic, true: "image test write failure"}[tc.text == "returns"], make(chan [2]bool, 1), atomic.Bool{}, atomic.Bool{}
+	wantLast, textProbe, read := map[bool]string{false: imageEarlierDiagnostic, true: "image test write failure"}[tc.text == "returns"], make(chan [2]bool, 1), atomic.Bool{}
+	var gateMu sync.Mutex
+	var aborted, probeHeld, stallSent, closeOpened bool
+	releaseGate := func(done *bool, fn func()) {
+		gateMu.Lock()
+		if !*done {
+			*done = true
+			fn()
+		}
+		gateMu.Unlock()
+	}
+	stall, closeSnap, closeGate := f.wires[0].armStallAfter(tc.skip), make(chan imageRefusalClose, 1), make(chan struct{})
 	writeErr := &imageTextHookError{func() {
 		if read.Swap(true) {
 			return
 		}
-		locked := p.writeMu.TryLock()
-		if locked {
-			probeHeld.Store(true)
-		}
-		textProbe <- [2]bool{locked, locked && p.directWriteTerminal}
+		gateMu.Lock()
+		locked := !aborted && p.writeMu.TryLock()
+		probeHeld = locked
+		refusedBit := locked && p.directWriteTerminal
+		gateMu.Unlock()
+		textProbe <- [2]bool{locked, refusedBit}
 		if tc.text != "returns" {
 			imageUnwinder(tc.text == "exits")()
 		}
 	}}
-	stall := f.wires[0].armStallAfter(tc.skip)
-	closeSnap, closeGate := make(chan imageRefusalClose, 1), make(chan struct{})
-	releaseStall, releaseClose := sync.OnceFunc(func() { stall.release <- writeErr }), sync.OnceFunc(func() { close(closeGate) })
-	failedDone, unlock := false, sync.OnceFunc(func() {
-		if probeHeld.Swap(false) {
+	releaseStall := func() { releaseGate(&stallSent, func() { stall.release <- writeErr }) }
+	releaseClose := func() { releaseGate(&closeOpened, func() { close(closeGate) }) }
+	releaseProbe := func() {
+		gateMu.Lock()
+		held := probeHeld
+		probeHeld = false
+		gateMu.Unlock()
+		if held {
 			p.writeMu.Unlock()
 		}
-	})
-	failed := f.goRecovered(round, t.Context(), 0, 1)
+	}
+	reqCtx, cancelReq := context.WithCancel(t.Context())
+	waitCtx, cancelWait := context.WithCancel(t.Context())
+	failed, refused, waiter := f.goRecovered(round, reqCtx, 0, 1), (<-chan imageResult)(nil), (<-chan imageResult)(nil)
 	defer func() {
+		gateMu.Lock()
+		aborted = true
+		gateMu.Unlock()
+		cancelWait()
+		cancelReq()
+		f.clock.onNextRead(nil)
 		releaseStall()
 		releaseClose()
-		if !failedDone {
-			joinChannel(failed)
-		}
-		unlock()
+		releaseProbe()
+		joinChannel(failed)
+		releaseProbe()
+		joinChannel(refused)
+		joinChannel(waiter)
 	}()
 	requireChannelClosed(t, stall.entered, "write of the first request")
 	parked := f.clock.readFrom(".(*ImageRound).endBeforeWrite")
-	refused := f.goRequest(round, t.Context(), 0, 2)
+	refused = f.goRequest(round, reqCtx, 0, 2)
 	requireChannelClosed(t, parked, "pre-write clock read of the second request")
 	f.waitAdmitted(t, 0, 2, "second request")
 	synctest.Wait()
@@ -1285,6 +1333,7 @@ func testImageRefusalAfterFailedWrite(t *testing.T, tc imageRefusalCase) {
 		t.Helper()
 		select {
 		case got := <-refused:
+			refused = nil
 			t.Fatalf("%s: second request returned %+v with writeMu held", label, got)
 		default:
 		}
@@ -1292,7 +1341,7 @@ func testImageRefusalAfterFailedWrite(t *testing.T, tc imageRefusalCase) {
 	reportFailed := func() {
 		t.Helper()
 		got := awaitImageResult(t, failed, "first request")
-		failedDone = true
+		failed = nil
 		if tc.text == "returns" {
 			requireEqual(t, got, any(imageResult{expectedImageQuery(1, 1), writeErr}), "first request result")
 			return
@@ -1335,7 +1384,7 @@ func testImageRefusalAfterFailedWrite(t *testing.T, tc imageRefusalCase) {
 		reportFailed()
 	}
 	observe("with writeMu held after the first Close", [2]uint64{120, 120}, leases+running, closed)
-	waiter := goTakeImage(round, t.Context(), 2)
+	waiter = goTakeImage(round, waitCtx, 2)
 	synctest.Wait()
 	requireImageWaiting(t, waiter, "Receive on the second request")
 	again, timer := f.clock.readFrom(".(*ImageRound).endBeforeWrite"), time.NewTimer(lifecycleWatchdog)
@@ -1343,6 +1392,7 @@ func testImageRefusalAfterFailedWrite(t *testing.T, tc imageRefusalCase) {
 	select {
 	case <-again:
 	case got := <-refused:
+		refused = nil
 		t.Fatalf("second request returned %+v before it read the clock while waiting for writeMu", got)
 	case <-timer.C:
 		t.Fatalf("second request did not read the clock while waiting for writeMu within %s", lifecycleWatchdog)
@@ -1350,11 +1400,14 @@ func testImageRefusalAfterFailedWrite(t *testing.T, tc imageRefusalCase) {
 	synctest.Wait()
 	requireParked("after the refusal was published")
 	observe("after the refusal was published", [2]uint64{120, 120}, leases+running, closed)
-	unlock()
-	requireImageResult(t, awaitImageResult(t, refused, "second request"), 2, 2, net.ErrClosed, "second request after writeMu was released")
+	releaseProbe()
+	gotRefused := awaitImageResult(t, refused, "second request")
+	refused = nil
+	requireImageResult(t, gotRefused, 2, 2, net.ErrClosed, "second request after writeMu was released")
 	synctest.Wait()
 	select {
 	case got := <-waiter:
+		waiter = nil
 		requireEqual(t, got, imageResult{err: errImageNoAssignment}, "Receive that waited on the refused request")
 	default:
 		t.Fatal("Receive that waited on the refused request stayed parked after the refusal returned")
@@ -1363,6 +1416,7 @@ func testImageRefusalAfterFailedWrite(t *testing.T, tc imageRefusalCase) {
 	if tc.refusalFirst {
 		select {
 		case got := <-failed:
+			failed = nil
 			t.Fatalf("first request reported %v while its Close was blocked", got)
 		default:
 		}
