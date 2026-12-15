@@ -1022,8 +1022,8 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	// The existing incomplete-import checker remains deliberately tolerant of
 	// unrelated types, while every protected spelling must resolve nonvacuously.
 	logicalMDBXAssert(t, consensusPackage != nil, "startup consumer census source")
-	local := imageEntryImports{}
-	var scans []func(types.Object)
+	imageImports := logicalMDBXStubImporter{native: native, scanner: scanner, local: map[string]*types.Package{}}
+	var scans [][]*ast.File
 	var dirs []string
 	for _, root := range []string{"..", "../../../conformance"} {
 		err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
@@ -1056,9 +1056,9 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 			uses, pkg := imageEntryTypes(fset, name, logicalMDBXStubImporter{native: native, consensus: consensusPackage}, true, parsed...)
 			entryRetainedCensusUses(t, fset, uses, entryAll, entryTypes, entrySources, nil, nil)
 			if len(packages) == 1 {
-				local[filepath.ToSlash(filepath.Join("github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus", dir))] = pkg
+				imageImports.local[filepath.ToSlash(filepath.Join("github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus", dir))] = pkg
 			}
-			scans = append(scans, func(obj types.Object) { local.imageEntryExternalCensus(t, fset, parsed, uses, obj) })
+			scans = append(scans, parsed)
 			for _, file := range parsed {
 				ast.Inspect(file, func(node ast.Node) bool {
 					if id, ok := node.(*ast.Ident); ok && entryExported[id.Name] {
@@ -1102,22 +1102,25 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 			}
 		}
 	}
+	info, imageImports.consensus = imageEntryTypes(fset, "github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus", imageImports, true, files...)
+	var entries []types.Object
 	for _, name := range slices.Sorted(maps.Keys(imageDormantFiles)) {
-		obj := local.imageEntryDormantCensus(t, fset, files, info, consensusPackage, name)
-		for _, scan := range scans {
-			scan(obj)
+		entries = append(entries, imageEntryDormantCensus(t, fset, files, info, imageImports.consensus, name))
+	}
+	for _, parsed := range scans {
+		uses, _ := imageEntryTypes(fset, parsed[0].Name.Name, imageImports, true, parsed...)
+		for _, obj := range entries {
+			imageEntryExternalCensus(t, fset, parsed, uses, obj)
 		}
 	}
 }
 
-type imageEntryImports map[string]*types.Package
-
-func (local imageEntryImports) imageEntryIntraCensusScan(fset *token.FileSet, files []*ast.File, info *types.Info, obj types.Object) (token.Pos, int, bool) {
+func imageEntryIntraCensusScan(fset *token.FileSet, files []*ast.File, info *types.Info, obj types.Object) (token.Pos, int, bool) {
 	defs := 0
 	for _, file := range files {
 		skip := map[*ast.Ident]bool{}
 		for node := range ast.Preorder(file) {
-			local.imageEntryMarkNonDotRef(node, skip, info)
+			imageEntryMarkNonDotRef(node, skip, info)
 			id, ok := node.(*ast.Ident)
 			if !ok {
 				continue
@@ -1141,11 +1144,11 @@ var imageDormantFiles = map[string]string{
 	"AppendVerifiedImageChunkMDBX": "image_chunk_mdbx_cgo.go",
 }
 
-func (local imageEntryImports) imageEntryDormantCensus(t *testing.T, fset *token.FileSet, files []*ast.File, info *types.Info, pkg *types.Package, name string) types.Object {
+func imageEntryDormantCensus(t *testing.T, fset *token.FileSet, files []*ast.File, info *types.Info, pkg *types.Package, name string) types.Object {
 	t.Helper()
 	obj, fn := pkg.Scope().Lookup(name).(*types.Func)
 	logicalMDBXAssert(t, fn && filepath.Base(fset.Position(obj.Pos()).Filename) == imageDormantFiles[name], "missing image declaration %s", name)
-	pos, defs, hit := local.imageEntryIntraCensusScan(fset, files, info, obj)
+	pos, defs, hit := imageEntryIntraCensusScan(fset, files, info, obj)
 	logicalMDBXAssert(t, !hit, "image entry non-test reference at %s", fset.Position(pos))
 	logicalMDBXAssert(t, defs == 1, "image entry declaration count %d, want 1", defs)
 	return obj
@@ -1175,7 +1178,7 @@ func imageEntryMarkIdents(skip map[*ast.Ident]bool, ids ...*ast.Ident) {
 	}
 }
 
-func (local imageEntryImports) imageEntryMarkNonDotRef(node ast.Node, skip map[*ast.Ident]bool, info *types.Info) {
+func imageEntryMarkNonDotRef(node ast.Node, skip map[*ast.Ident]bool, info *types.Info) {
 	switch n := node.(type) {
 	case *ast.TypeSwitchStmt:
 		if guard, ok := n.Assign.(*ast.AssignStmt); ok && guard.Tok == token.DEFINE && len(guard.Lhs) == 1 {
@@ -1197,27 +1200,13 @@ func (local imageEntryImports) imageEntryMarkNonDotRef(node ast.Node, skip map[*
 		for _, elem := range n.Elts {
 			if pair, ok := elem.(*ast.KeyValueExpr); ok {
 				if id, bare := pair.Key.(*ast.Ident); bare && imageEntryUnresolvedIdent(id, info) {
-					skip[id] = local.imageEntryField(n, id, info)
+					field, index, _ := types.LookupFieldOrMethod(cmp.Or(info.TypeOf(n), types.Type(types.Typ[types.Invalid])), false, nil, id.Name)
+					v, ok := field.(*types.Var)
+					skip[id] = ok && v.IsField() && len(index) == 1
 				}
 			}
 		}
 	}
-}
-
-// A missing import permits only a direct field of a known local struct.
-func (local imageEntryImports) imageEntryField(n *ast.CompositeLit, id *ast.Ident, info *types.Info) bool {
-	typ := cmp.Or(info.TypeOf(n), types.Type(types.Typ[types.Invalid]))
-	if sel, ok := n.Type.(*ast.SelectorExpr); ok && typ == types.Typ[types.Invalid] {
-		qualifier, _ := sel.X.(*ast.Ident)
-		if imp, ok := info.Uses[qualifier].(*types.PkgName); ok && local[imp.Imported().Path()] != nil {
-			if obj, ok := local[imp.Imported().Path()].Scope().Lookup(sel.Sel.Name).(*types.TypeName); ok {
-				typ = obj.Type()
-			}
-		}
-	}
-	field, index, _ := types.LookupFieldOrMethod(typ, false, nil, id.Name)
-	v, ok := field.(*types.Var)
-	return ok && v.IsField() && len(index) == 1
 }
 
 func imageEntryLocal(file *ast.File, id *ast.Ident, info *types.Info) bool {
@@ -1241,11 +1230,11 @@ func imageEntryIsConsensusPkgUse(obj types.Object) bool {
 	return ok && pkgName.Imported() != nil && pkgName.Imported().Path() == "github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus"
 }
 
-func (local imageEntryImports) imageEntryExternalFileRef(file *ast.File, uses *types.Info, entryObj types.Object) (token.Pos, bool) {
+func imageEntryExternalFileRef(file *ast.File, uses *types.Info, entryObj types.Object) (token.Pos, bool) {
 	aliases, dot := imageEntryConsensusImports(file)
 	skip := map[*ast.Ident]bool{}
 	for node := range ast.Preorder(file) {
-		local.imageEntryMarkNonDotRef(node, skip, uses)
+		imageEntryMarkNonDotRef(node, skip, uses)
 		switch n := node.(type) {
 		case *ast.Ident:
 			if uses.Uses[n] == entryObj || (dot && !skip[n] && imageEntryUnresolvedIdent(n, uses) && !imageEntryLocal(file, n, uses)) {
@@ -1261,10 +1250,10 @@ func (local imageEntryImports) imageEntryExternalFileRef(file *ast.File, uses *t
 	return token.NoPos, false
 }
 
-func (local imageEntryImports) imageEntryExternalCensus(t *testing.T, fset *token.FileSet, parsed []*ast.File, uses *types.Info, entryObj types.Object) {
+func imageEntryExternalCensus(t *testing.T, fset *token.FileSet, parsed []*ast.File, uses *types.Info, entryObj types.Object) {
 	t.Helper()
 	for _, file := range parsed {
-		if pos, hit := local.imageEntryExternalFileRef(file, uses, entryObj); hit {
+		if pos, hit := imageEntryExternalFileRef(file, uses, entryObj); hit {
 			t.Fatalf("image external reference at %s", fset.Position(pos))
 		}
 	}
@@ -1280,12 +1269,12 @@ func imageEntryTypes(fset *token.FileSet, name string, importer logicalMDBXStubI
 	return info, pkg
 }
 
-func imageEntryTestImports(t *testing.T, name string) imageEntryImports {
+func imageEntryTestImports(t *testing.T, name string) logicalMDBXStubImporter {
 	fset := token.NewFileSet()
 	source, err := parser.ParseFile(fset, "other.go", "package other; type Metadata struct{ "+name+" int }; type Values map[any]int", 0)
 	logicalMDBXAssert(t, err == nil, "import parse %v", err)
 	_, pkg := imageEntryTypes(fset, "example.com/other", logicalMDBXStubImporter{}, true, source)
-	return imageEntryImports{pkg.Path(): pkg}
+	return logicalMDBXStubImporter{local: map[string]*types.Package{pkg.Path(): pkg}}
 }
 
 func TestImageEntryExternalCensusFiltersUnrelatedNames(t *testing.T) {
@@ -1321,6 +1310,12 @@ func checkImageExternalCensus(t *testing.T, name string) {
 		{"dot_Metadata", "package p\nimport . " + cons + "\nimport \"example.com/other\"\nvar _=other.Metadata{EnterImageMDBX:1}", true, false, false},
 		{"dot_Values", "package p\nimport . " + cons + "\nimport \"example.com/other\"\nvar _=other.Values{EnterImageMDBX:1}", true, false, true},
 		{"dot_Missing", "package p\nimport . " + cons + "\nimport \"example.com/other\"\nvar _=other.Missing{EnterImageMDBX:1}", true, false, true},
+		{"dot_nested_Metadata", "package p\nimport . " + cons + "\nimport \"example.com/other\"\nvar _=[]other.Metadata{{EnterImageMDBX:1}}", true, false, false},
+		{"dot_nested_Values", "package p\nimport . " + cons + "\nimport \"example.com/other\"\nvar _=[]other.Values{{EnterImageMDBX:1}}", true, false, true},
+		{"dot_nested_Missing", "package p\nimport . " + cons + "\nimport \"example.com/other\"\nvar _=[]other.Missing{{EnterImageMDBX:1}}", true, false, true},
+		{"dot_alias_Metadata", "package p\nimport . " + cons + "\nimport \"example.com/other\"\ntype Local = other.Metadata\nvar _=Local{EnterImageMDBX:1}", true, false, false},
+		{"dot_alias_Values", "package p\nimport . " + cons + "\nimport \"example.com/other\"\ntype Local = other.Values\nvar _=Local{EnterImageMDBX:1}", true, false, true},
+		{"dot_alias_Missing", "package p\nimport . " + cons + "\nimport \"example.com/other\"\ntype Local = other.Missing\nvar _=Local{EnterImageMDBX:1}", true, false, true},
 		{"dot_header", "package p\nimport . " + cons + "\nimport \"net/http\"\nfunc f(){ _ = http.Header{EnterImageMDBX: []string{\"v\"}} }", true, false, true},
 		{"alias_header_shadow", "package p\nimport c " + cons + "\nimport \"net/http\"\nfunc f(){ c := struct{ EnterImageMDBX string }{}; _ = http.Header{c.EnterImageMDBX: []string{\"v\"}} }", true, false, false},
 		{"alias_header", "package p\nimport c " + cons + "\nimport \"net/http\"\nfunc f(){ _ = http.Header{c.EnterImageMDBX: []string{\"v\"}} }", true, false, true},
@@ -1334,7 +1329,7 @@ func checkImageExternalCensus(t *testing.T, name string) {
 		fset := token.NewFileSet()
 		file, err := parser.ParseFile(fset, tc.name+".go", strings.ReplaceAll(tc.src, "EnterImageMDBX", name), 0)
 		logicalMDBXAssert(t, err == nil, "%s parse: %v", tc.name, err)
-		uses, _ := imageEntryTypes(fset, "p", logicalMDBXStubImporter{}, tc.typeCheck, file)
+		uses, _ := imageEntryTypes(fset, "p", imports, tc.typeCheck, file)
 		if tc.resolve {
 			uses.Uses = map[*ast.Ident]types.Object{}
 			ast.Inspect(file, func(n ast.Node) bool {
@@ -1344,7 +1339,7 @@ func checkImageExternalCensus(t *testing.T, name string) {
 				return true
 			})
 		}
-		_, hit := imports.imageEntryExternalFileRef(file, uses, sentinelObj)
+		_, hit := imageEntryExternalFileRef(file, uses, sentinelObj)
 		logicalMDBXAssert(t, hit == tc.wantHit, "%s hit=%v want=%v", tc.name, hit, tc.wantHit)
 	}
 }
@@ -1377,6 +1372,12 @@ func checkImageIntraCensus(t *testing.T, name string) {
 		{"import_Metadata", "package consensus\nimport \"example.com/other\"\nvar _=other.Metadata{EnterImageMDBX:1}", true, false},
 		{"import_Values", "package consensus\nimport \"example.com/other\"\nvar _=other.Values{EnterImageMDBX:1}", true, true},
 		{"import_Missing", "package consensus\nimport \"example.com/other\"\nvar _=other.Missing{EnterImageMDBX:1}", true, true},
+		{"import_nested_Metadata", "package consensus\nimport \"example.com/other\"\nvar _=[]other.Metadata{{EnterImageMDBX:1}}", true, false},
+		{"import_nested_Values", "package consensus\nimport \"example.com/other\"\nvar _=[]other.Values{{EnterImageMDBX:1}}", true, true},
+		{"import_nested_Missing", "package consensus\nimport \"example.com/other\"\nvar _=[]other.Missing{{EnterImageMDBX:1}}", true, true},
+		{"import_alias_Metadata", "package consensus\nimport \"example.com/other\"\ntype Local = other.Metadata\nvar _=Local{EnterImageMDBX:1}", true, false},
+		{"import_alias_Values", "package consensus\nimport \"example.com/other\"\ntype Local = other.Values\nvar _=Local{EnterImageMDBX:1}", true, true},
+		{"import_alias_Missing", "package consensus\nimport \"example.com/other\"\ntype Local = other.Missing\nvar _=Local{EnterImageMDBX:1}", true, true},
 		{"header_key", "package consensus\nimport \"net/http\"\nfunc f(){ _ = http.Header{EnterImageMDBX: []string{\"v\"}} }", true, true},
 		{"header_later", "package consensus\nimport \"net/http\"\nfunc f(){ _ = http.Header{EnterImageMDBX: []string{\"v\"}}; EnterImageMDBX := \"X-Key\"; _ = EnterImageMDBX }", true, true},
 		{"header_sibling", "package consensus\nimport \"net/http\"\nfunc f(){ { EnterImageMDBX := \"X-Key\"; _ = EnterImageMDBX }; _ = http.Header{EnterImageMDBX: []string{\"v\"}} }", true, true},
@@ -1391,12 +1392,8 @@ func checkImageIntraCensus(t *testing.T, name string) {
 		fDecl, err1 := parser.ParseFile(fset, imageDormantFiles[name], strings.ReplaceAll(decl, "EnterImageMDBX", name), 0)
 		fUse, err2 := parser.ParseFile(fset, tc.name+".go", strings.ReplaceAll(tc.src, "EnterImageMDBX", name), 0)
 		logicalMDBXAssert(t, err1 == nil && err2 == nil, "%s parse: %v %v", tc.name, err1, err2)
-		info, pkg := imageEntryTypes(fset, "consensus", logicalMDBXStubImporter{}, tc.check, fDecl, fUse)
-		obj := types.Object(types.NewFunc(token.NoPos, nil, name, nil))
-		if tc.check {
-			obj = pkg.Scope().Lookup(name)
-		}
-		_, defs, hit := imports.imageEntryIntraCensusScan(fset, []*ast.File{fDecl, fUse}, info, obj)
+		info, pkg := imageEntryTypes(fset, "consensus", imports, tc.check, fDecl, fUse)
+		_, defs, hit := imageEntryIntraCensusScan(fset, []*ast.File{fDecl, fUse}, info, pkg.Scope().Lookup(name))
 		logicalMDBXAssert(t, hit == tc.wantHit && (!tc.check || defs == 1), "%s hit=%v want=%v defs=%d", tc.name, hit, tc.wantHit, defs)
 	}
 }
@@ -2024,7 +2021,10 @@ func startupCensusUses(t *testing.T, fset *token.FileSet, files []*ast.File, inf
 	}
 }
 
-type logicalMDBXStubImporter struct{ native, consensus, scanner *types.Package }
+type logicalMDBXStubImporter struct {
+	native, consensus, scanner *types.Package
+	local                      map[string]*types.Package
+}
 
 func (i logicalMDBXStubImporter) Import(path string) (*types.Package, error) {
 	if i.consensus != nil && path == "github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus" {
@@ -2035,6 +2035,9 @@ func (i logicalMDBXStubImporter) Import(path string) (*types.Package, error) {
 	}
 	if i.scanner != nil && path == i.scanner.Path() {
 		return i.scanner, nil
+	}
+	if pkg := i.local[path]; pkg != nil {
+		return pkg, nil
 	}
 	pkg := types.NewPackage(path, path[strings.LastIndex(path, "/")+1:])
 	pkg.MarkComplete()
