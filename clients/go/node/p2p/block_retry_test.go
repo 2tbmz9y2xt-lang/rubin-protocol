@@ -31,16 +31,15 @@ import (
 // and counts no Close, and the waiter writes from its own goroutine.
 type blockRetryConn struct {
 	net.Conn
-	mu        sync.Mutex
-	writes    [][]byte
-	deadlines []time.Time
-	closes    int
-	other     int // SetDeadline and SetReadDeadline calls
-	closed    chan struct{}
-	writeHook func([]byte) (int, error)
-	closeHook func()
-	closeErr  error // returned by Close when set
-
+	mu           sync.Mutex
+	writes       [][]byte
+	deadlines    []time.Time
+	closes       int
+	other        int // SetDeadline and SetReadDeadline calls
+	closed       chan struct{}
+	writeHook    func([]byte) (int, error)
+	closeHook    func()
+	closeErr     error // returned by Close when set
 	deadlineHook func(call int) error
 }
 
@@ -393,7 +392,7 @@ func joinChannel[T any](ch <-chan T) {
 
 // joinBlockRetrySlot cancels slot, closes p.conn and awaits slot.done within the watchdog.
 func joinBlockRetrySlot(p *peer, slot *blockRetrySlot) {
-	if isClosed(slot.done) {
+	if slot == nil || isClosed(slot.done) {
 		return
 	}
 	slot.cancel()
@@ -406,13 +405,7 @@ func joinBlockRetrySlot(p *peer, slot *blockRetrySlot) {
 // waitRetryBarrier returns once the waiter's exit section has released p.retryMu; it reads no peer field.
 func waitRetryBarrier(t *testing.T, p *peer) {
 	t.Helper()
-	waitUntil(t, func() bool {
-		if !p.retryMu.TryLock() {
-			return false
-		}
-		defer p.retryMu.Unlock()
-		return true
-	}, "the waiter's exit section to release the retry mutex")
+	waitUntil(t, func() bool { return bodyMutexFree(&p.retryMu) }, "the waiter's exit section to release the retry mutex")
 }
 
 // blockRetryDoneCtx sends on dones when Done is called, without blocking the caller.
@@ -710,10 +703,7 @@ func testBlockRetryLateFrame(t *testing.T, hash [32]byte, age time.Duration) {
 	synctest.Test(t, func(t *testing.T) {
 		p, conn := blockRetryPeer(blockRetryService(t, nil), "block-retry-peer")
 		receiveStart := time.Now().Add(-age)
-		end := time.Now().Add(15 * time.Second) // the frame's own budget, unless the slot deadline comes first
-		if slotEnd := receiveStart.Add(30 * time.Second); slotEnd.Before(end) {
-			end = slotEnd
-		}
+		end := earlierDeadline(time.Now().Add(15*time.Second), receiveStart.Add(30*time.Second)) // the frame's own budget, unless the slot deadline comes first
 		conn.writeHook = func(b []byte) (int, error) {
 			if len(b) == 33 {
 				time.Sleep(time.Until(end) + time.Nanosecond)
@@ -732,8 +722,7 @@ func testBlockRetryLateFrame(t *testing.T, hash [32]byte, age time.Duration) {
 		conn.mu.Lock()
 		deadlines := slices.Clone(conn.deadlines)
 		conn.mu.Unlock()
-		require(t, bytes.Equal(written, blockRetryFrame(hash)) && state.LastError == os.ErrDeadlineExceeded.Error() && state.BanScore == 0 && closes == 1 && current == nil && phase == blockRetryWaiting && conn.socketCalls() == [3]int{2, 2, 1} && len(deadlines) == 2 && deadlines[0].Equal(end) && deadlines[1].Equal(end),
-			"late frame: written=%d lastError=%q ban=%d closes=%d slot=%v phase=%d calls=%v deadlines=%v", len(written), state.LastError, state.BanScore, closes, current != nil, phase, conn.socketCalls(), deadlines)
+		require(t, bytes.Equal(written, blockRetryFrame(hash)) && state.LastError == os.ErrDeadlineExceeded.Error() && state.BanScore == 0 && closes == 1 && current == nil && phase == blockRetryWaiting && conn.socketCalls() == [3]int{2, 2, 1} && len(deadlines) == 2 && deadlines[0].Equal(end) && deadlines[1].Equal(end), "late frame: written=%d lastError=%q ban=%d closes=%d slot=%v phase=%d calls=%v deadlines=%v", len(written), state.LastError, state.BanScore, closes, current != nil, phase, conn.socketCalls(), deadlines)
 		requireReturned(t, lifecycleClose(p.service), "Close")
 	})
 }
@@ -778,24 +767,39 @@ func TestBlockRetrySend(t *testing.T) {
 		waitBlockRetryDone(t, slot, "dispose")
 		requireReturned(t, lifecycleClose(p.service), "Close")
 	})
+	requireHealthyRetry := func(t *testing.T, p *peer, conn *blockRetryConn, label string) {
+		t.Helper()
+		require(t, directRetry(t, p, hash), "direct retry on healthy peer after %s did not complete", label)
+		written, closes := conn.snapshot()
+		require(t, bytes.Equal(written, blockRetryFrame(hash)) && closes == 0 && conn.socketCalls() == [3]int{2, 2, 0}, "follow-up retry after %s: written=%x closes=%d calls=%v", label, written, closes, conn.socketCalls())
+	}
 	t.Run("contended_writer_past_deadline", func(t *testing.T) {
-		p, conn := blockRetryPeer(blockRetryService(t, nil), "block-retry-peer")
-		var slot *blockRetrySlot
-		defer func() {
-			if slot != nil {
-				joinBlockRetrySlot(p, slot)
+		synctest.Test(t, func(t *testing.T) {
+			p, conn := blockRetryPeer(blockRetryService(t, nil), "block-retry-peer")
+			leases := (&imageTestFixture{s: p.service}).leases
+			before, slot := leases(), (*blockRetrySlot)(nil)
+			defer func() { joinBlockRetrySlot(p, slot) }()
+			p.writeMu.Lock()
+			unlock := sync.OnceFunc(p.writeMu.Unlock)
+			defer unlock()
+			slot = armAndReleaseBlockRetry(t, p, hash, time.Now().Add(-28*time.Second))
+			time.Sleep(time.Second)
+			synctest.Wait()
+			select {
+			case <-slot.done:
+				t.Fatal("contended waiter exited before its deadline")
+			default:
 			}
-		}()
-		p.writeMu.Lock()
-		unlock := sync.OnceFunc(p.writeMu.Unlock)
-		defer unlock()
-		receiveStart := time.Now().Add(-28 * time.Second)
-		slot = armAndReleaseBlockRetry(t, p, hash, receiveStart)
-		waitUntil(t, func() bool { return time.Now().After(receiveStart.Add(30 * time.Second)) }, "the slot deadline passing")
-		unlock()
-		waitBlockRetryDone(t, slot, "contended writer past the deadline")
-		requireNoBlockRetryEffect(t, p, conn, "contended writer past the deadline")
-		requireReturned(t, lifecycleClose(p.service), "Close")
+			require(t, blockRetrySlotOf(p) == slot && leases() == before+1, "before deadline: slot kept=%v leases=%d, want true and %d", blockRetrySlotOf(p) == slot, leases(), before+1)
+			time.Sleep(2*time.Second + time.Millisecond)
+			waitBlockRetryDone(t, slot, "contended writer past the deadline")
+			waitRetryBarrier(t, p)
+			require(t, blockRetrySlotOf(p) == nil && slot.phase == blockRetryWaiting && errors.Is(slot.ctx.Err(), context.Canceled) && leases() == before && conn.socketCalls() == [3]int{}, "past deadline while writer held: slot=%v phase=%d ctxErr=%v leases=%d calls=%v", blockRetrySlotOf(p) != nil, slot.phase, slot.ctx.Err(), leases(), conn.socketCalls())
+			unlock()
+			requireNoBlockRetryEffect(t, p, conn, "contended writer past the deadline")
+			requireHealthyRetry(t, p, conn, "deadline refusal")
+			requireReturned(t, lifecycleClose(p.service), "Close")
+		})
 	})
 	t.Run("send_failure_closes_peer", func(t *testing.T) {
 		f := newImageTestFixture(t, 1)
@@ -810,8 +814,7 @@ func TestBlockRetrySend(t *testing.T) {
 			return 0, sentinel
 		}
 		notify, compact, lostAtClose := make(chan struct{}), armCompactRequest(t, p), "not probed"
-		hash := compact.hash // the failing re-request is for the block under reconstruction
-		slot := armBlockRetrySlot(t, p, hash, notify, time.Now())
+		slot := armBlockRetrySlot(t, p, compact.hash, notify, time.Now())
 		defer joinBlockRetrySlot(p, slot)
 		before, dumpAtClose := peerDump(p, failedFrameFields...), "not probed"
 		f.onClose(0, func() {
@@ -822,13 +825,12 @@ func TestBlockRetrySend(t *testing.T) {
 		waitBlockRetryDone(t, slot, "the waiter ending after the send failure")
 		waitRetryBarrier(t, p)
 		conn.clearWriteHook()
-		require(t, !directRetry(t, p, hash), "re-request after the failed one completed a send")
+		require(t, !directRetry(t, p, compact.hash), "re-request after the failed one completed a send")
 		requireSameDump(t, dumpAtClose, before, "peer fields the failed write does not own, in the connection Close")
 		want.own.LastError, want.registered.LastError = "image test write failure", "image test write failure"
 		written, _ := conn.snapshot()
-		gotLeases, peerObs, calls, headerOK, slotNil, ctxErr := leases(), observePeer(p), conn.socketCalls(), bytes.Equal(written, blockRetryFrame(hash)[:wireHeaderSize]), blockRetrySlotOf(p) == nil, slot.ctx.Err()
-		require(t, slot.phase == blockRetryWaiting && ctxErr == context.Canceled && [4]uint64{during[0], during[1], during[2], gotLeases} == [4]uint64{base + 1, base + 1, base + 1, base} && atClose == want && peerObs == want && calls == [3]int{1, 1, 1} && headerOK && slotNil && reads == 1 && phases == [3]blockRetryPhase{blockRetryWaiting, blockRetryWaiting, blockRetryWaiting} && held == [2]string{} && lostAtClose == "",
-			"send failure close: phase=%d ctxErr=%v calls=%v reads=%d phases=%v held=%v lost=%q", slot.phase, ctxErr, calls, reads, phases, held, lostAtClose)
+		gotLeases, peerObs, calls, headerOK, slotNil, ctxErr := leases(), observePeer(p), conn.socketCalls(), bytes.Equal(written, blockRetryFrame(compact.hash)[:wireHeaderSize]), blockRetrySlotOf(p) == nil, slot.ctx.Err()
+		require(t, slot.phase == blockRetryWaiting && ctxErr == context.Canceled && [4]uint64{during[0], during[1], during[2], gotLeases} == [4]uint64{base + 1, base + 1, base + 1, base} && atClose == want && peerObs == want && calls == [3]int{1, 1, 1} && headerOK && slotNil && reads == 1 && phases == [3]blockRetryPhase{blockRetryWaiting, blockRetryWaiting, blockRetryWaiting} && held == [2]string{} && lostAtClose == "", "send failure close: phase=%d ctxErr=%v calls=%v reads=%d phases=%v held=%v lost=%q", slot.phase, ctxErr, calls, reads, phases, held, lostAtClose)
 		compact.complete(t, p)
 		requireReturned(t, lifecycleClose(p.service), "Close")
 	})
@@ -936,9 +938,8 @@ func TestBlockRetrySend(t *testing.T) {
 			waitRetryBarrier(t, p)
 			conn.clearWriteHook()
 			sent := directRetry(t, p, hash)
-			_, closes := conn.snapshot()
 			calls, ctxErr, last := conn.socketCalls(), slot.ctx.Err(), p.snapshotState().LastError
-			require(t, !sent && slot.phase == blockRetryWaiting && ctxErr == context.Canceled && calls == [3]int{1, 1, 1} && closes == 1 && heldAtClose == "" && lastAtClose == text && last == text, "own closed write: sent=%v phase=%d ctxErr=%v calls=%v closes=%d held=%q lastAtClose=%q last=%q", sent, slot.phase, ctxErr, calls, closes, heldAtClose, lastAtClose, last)
+			require(t, !sent && slot.phase == blockRetryWaiting && ctxErr == context.Canceled && calls == [3]int{1, 1, 1} && heldAtClose == "" && lastAtClose == text && last == text, "own closed write: sent=%v phase=%d ctxErr=%v calls=%v held=%q lastAtClose=%q last=%q", sent, slot.phase, ctxErr, calls, heldAtClose, lastAtClose, last)
 			requireReturned(t, lifecycleClose(p.service), "Close")
 		})
 	}
@@ -958,8 +959,7 @@ func TestBlockRetrySend(t *testing.T) {
 		require(t, !directRetry(t, p, hash), "re-request after the late complete write completed a send")
 		written, closes := conn.snapshot()
 		state := p.snapshotState()
-		require(t, bytes.Equal(written, blockRetryFrame(hash)) && state.LastError == os.ErrDeadlineExceeded.Error() && state.BanScore == 0 && closes == 1 && blockRetrySlotOf(p) == nil && conn.socketCalls() == [3]int{2, 2, 1} && slot.phase == blockRetryWaiting && slot.ctx.Err() == context.Canceled,
-			"late complete write: written=%d lastError=%q ban=%d closes=%d calls=%v phase=%d ctxErr=%v", len(written), state.LastError, state.BanScore, closes, conn.socketCalls(), slot.phase, slot.ctx.Err())
+		require(t, bytes.Equal(written, blockRetryFrame(hash)) && state.LastError == os.ErrDeadlineExceeded.Error() && state.BanScore == 0 && closes == 1 && blockRetrySlotOf(p) == nil && conn.socketCalls() == [3]int{2, 2, 1} && slot.phase == blockRetryWaiting && slot.ctx.Err() == context.Canceled, "late complete write: written=%d lastError=%q ban=%d closes=%d calls=%v phase=%d ctxErr=%v", len(written), state.LastError, state.BanScore, closes, conn.socketCalls(), slot.phase, slot.ctx.Err())
 		requireReturned(t, lifecycleClose(p.service), "Close")
 	})
 	for name, age := range map[string]time.Duration{"complete_write_past_deadline_is_failure": 29 * time.Second, "complete_write_past_frame_budget_is_failure": 0} {
@@ -1103,11 +1103,19 @@ func TestBlockRetrySend(t *testing.T) {
 			got := awaitImageResult(t, sent, "direct retry canceled at the post-acquisition check")
 			sent = nil
 			require(t, !got && heldAtCheck.Load() && slot.phase == blockRetryWaiting && conn.socketCalls() == [3]int{} && bodyMutexFree(&p.writeMu) && ctx.fullReadCounts() == [4]int64{2, 1, 0, 0}, "post-acquisition cancel: got=%v heldAtCheck=%v phase=%d calls=%v reads=%v", got, heldAtCheck.Load(), slot.phase, conn.socketCalls(), ctx.fullReadCounts())
-			require(t, directRetry(t, p, hash), "direct retry on healthy peer after post-acquisition cancel did not complete")
-			written, closes := conn.snapshot()
-			require(t, bytes.Equal(written, blockRetryFrame(hash)) && closes == 0 && conn.socketCalls() == [3]int{2, 2, 0}, "follow-up retry: written=%x closes=%d calls=%v", written, closes, conn.socketCalls())
+			requireHealthyRetry(t, p, conn, "post-acquisition cancel")
 			requireReturned(t, lifecycleClose(p.service), "Close")
 		})
+	})
+	t.Run("entry_canceled_skips_acquisition", func(t *testing.T) {
+		p, conn := blockRetryPeer(blockRetryService(t, nil), "block-retry-peer")
+		hookCtx := newImageHookCtx()
+		hookCtx.end(context.Canceled)
+		slot := &blockRetrySlot{hash: hash, deadline: time.Now().Add(blockRetryDeadline), ctx: blockRetryDoneCtx{imageHookCtx: hookCtx}}
+		got := p.sendBlockRetry(slot)
+		require(t, !got && slot.phase == blockRetryWaiting && conn.socketCalls() == [3]int{} && bodyMutexFree(&p.writeMu) && hookCtx.fullReadCounts() == [4]int64{0, 1, 0, 0}, "entry cancel: got=%v phase=%d calls=%v reads=%v", got, slot.phase, conn.socketCalls(), hookCtx.fullReadCounts())
+		requireHealthyRetry(t, p, conn, "entry cancel")
+		requireReturned(t, lifecycleClose(p.service), "Close")
 	})
 	t.Run("terminal_after_entry_check_still_sends", func(t *testing.T) {
 		h := newTestHarness(t, 1, "127.0.0.1:0", nil)
@@ -1144,10 +1152,8 @@ func TestBlockRetrySend(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			p, conn := blockRetryPeer(blockRetryService(t, nil), "block-retry-peer")
 			p.setLastError("earlier diagnostic")
-			wantCalls, textReads, heldInError, writes, accepted := map[bool][3]int{false: {1, 1, 0}, true: {2, 2, 0}}[tc.payload], 0, "not probed", 0, []byte(nil)
-			if tc.inErr {
-				wantCalls[2] = 1
-			}
+			n := map[bool]int{false: 1, true: 2}[tc.payload]
+			wantCalls, textReads, heldInError, writes, accepted := [3]int{n, n, map[bool]int{true: 1}[tc.inErr]}, 0, "not probed", 0, []byte(nil)
 			conn.writeHook = func(b []byte) (int, error) {
 				writes++
 				switch {
@@ -1163,10 +1169,8 @@ func TestBlockRetrySend(t *testing.T) {
 			unwound := goUnwound(func() error { p.sendBlockRetry(slot); return nil })
 			requireImageUnwindValue(t, awaitImageResult(t, unwound, "re-request that unwinds"), tc.goexit)
 			require(t, !directRetry(t, p, hash), "re-request after the unwound one completed a send")
-			wantPrefix, state := map[bool]int{false: 0, true: wireHeaderSize}[tc.payload], p.snapshotState()
-			okBytes, calls := bytes.Equal(accepted, blockRetryFrame(hash)[:wantPrefix]), conn.socketCalls()
-			require(t, okBytes && calls == wantCalls && state.LastError == "earlier diagnostic" && slot.phase == blockRetryWaiting && (!tc.inErr || textReads == 1 && heldInError == ""),
-				"after unwound retry: accepted=%x calls=%v lastError=%q phase=%d reads=%d held=%q", accepted, calls, state.LastError, slot.phase, textReads, heldInError)
+			wantPrefix, state, calls := map[bool]int{false: 0, true: wireHeaderSize}[tc.payload], p.snapshotState(), conn.socketCalls()
+			require(t, bytes.Equal(accepted, blockRetryFrame(hash)[:wantPrefix]) && calls == wantCalls && state.LastError == "earlier diagnostic" && slot.phase == blockRetryWaiting && (!tc.inErr || textReads == 1 && heldInError == ""), "after unwound retry: accepted=%x calls=%v lastError=%q phase=%d reads=%d held=%q", accepted, calls, state.LastError, slot.phase, textReads, heldInError)
 			requireReturned(t, lifecycleClose(p.service), "Close")
 		})
 	}
@@ -1417,9 +1421,8 @@ func testBlockRetryRetirementUnwind(t *testing.T, hash [32]byte, tc blockRetryRe
 	retired, obsAtClose, heldAtClose, leases := false, peerObservation{}, "not probed", f.leases()
 	f.clock.onReadFrom(".(*Service).sampleBodyCutoff", func(time.Time) time.Time { retired = true; imageUnwinder(!tc.direct)(); return time.Time{} })
 	f.onClose(0, func() { obsAtClose, heldAtClose = observePeer(p), heldLocks(p) })
-	var slot *blockRetrySlot
+	slot := &blockRetrySlot{hash: hash, ctx: t.Context(), deadline: time.Now().Add(time.Hour)}
 	if tc.direct {
-		slot = &blockRetrySlot{hash: hash, ctx: t.Context(), deadline: time.Now().Add(time.Hour)}
 		unwound := goUnwound(func() error { p.sendBlockRetry(slot); return nil })
 		requireImageUnwindValue(t, awaitImageResult(t, unwound, "re-request whose body retirement panics"), false)
 	} else {
