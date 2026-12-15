@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -777,14 +778,6 @@ func (r *ImageRound) send(inst *imageInstance, transport *peer, payload [imageRe
 	return err
 }
 
-// releasePending releases the instance's pending request bytes once under the requester mutex.
-func (r *ImageRound) releasePending(inst *imageInstance) {
-	req := r.service.imageRequester
-	req.mu.Lock()
-	defer req.mu.Unlock()
-	inst.releasePendingLocked()
-}
-
 // releasePendingLocked releases the instance's pending request bytes in its own round once.
 func (inst *imageInstance) releasePendingLocked() {
 	if inst.pendingHeld {
@@ -795,21 +788,24 @@ func (inst *imageInstance) releasePendingLocked() {
 
 // writeRequest writes only after the currency decision under writeMu
 // (RUBIN_L1_P2P_AUX.md Section 2.1).
-func (r *ImageRound) writeRequest(inst *imageInstance, transport *peer, payload [imageRequestBytes]byte) error {
+func (r *ImageRound) writeRequest(inst *imageInstance, transport *peer, payload [imageRequestBytes]byte) (err error) {
 	if acquired, end := r.lockImageWrite(inst, transport); !acquired {
 		return end
 	}
-	writeErr := writeImageFrame(transport, payload)
-	if writeErr != nil {
-		defer r.closeAfterFailedWrite(inst, transport, writeErr)
-	}
-	return r.finishWrite(inst, writeErr)
+	var writeErr error
+	defer func() {
+		if writeErr != nil {
+			err = r.closeAfterFailedWrite(inst, transport, writeErr)
+		}
+	}()
+	transport.writeDirectFrame(messageGetUTXOImage, payload[:], time.Time{}, &writeErr)
+	return nil
 }
 
 // lockImageWrite can refuse while waiting. Only the check with writeMu held can authorize a write.
 func (r *ImageRound) lockImageWrite(inst *imageInstance, transport *peer) (acquired bool, err error) {
 	for !transport.writeMu.TryLock() {
-		if terminal, end := r.endBeforeWrite(inst, false); terminal {
+		if terminal, end := r.endBeforeWrite(inst, nil); terminal {
 			return false, end
 		}
 		time.Sleep(time.Millisecond)
@@ -819,27 +815,27 @@ func (r *ImageRound) lockImageWrite(inst *imageInstance, transport *peer) (acqui
 			transport.writeMu.Unlock()
 		}
 	}()
-	if terminal, end := r.endBeforeWrite(inst, true); terminal {
+	if terminal, end := r.endBeforeWrite(inst, transport); terminal {
 		return false, end
 	}
 	return true, nil
 }
 
-// closeAfterFailedWrite releases pending bytes still held, records writeErr as the session's last error and closes the
-// connection once, with no mutex held (RUBIN_L1_P2P_AUX.md Section 2.1).
-func (r *ImageRound) closeAfterFailedWrite(inst *imageInstance, transport *peer, writeErr error) {
-	r.releasePending(inst)
-	transport.setLastError(writeErr.Error())
-	_ = transport.conn.Close()
+// closeAfterFailedWrite runs after a frame write with a non-nil writeErr: it completes a still current instance with
+// writeErr and releases its pending bytes first, then records writeErr and closes transport once with no mutex held
+// (RUBIN_L1_P2P_AUX.md Section 2.1).
+func (r *ImageRound) closeAfterFailedWrite(inst *imageInstance, transport *peer, writeErr error) error {
+	err := r.finishWrite(inst, writeErr)
+	transport.closeFailedDirectWrite(writeErr)
+	return err
 }
 
-// writeImageFrame writes the request frame with writeMu held and releases writeMu when the write returns or unwinds.
-func writeImageFrame(session *peer, payload [imageRequestBytes]byte) error {
-	defer session.writeMu.Unlock()
-	return session.writePostHandshakeFrame(messageGetUTXOImage, payload[:], time.Time{})
-}
-
-func (r *ImageRound) endBeforeWrite(inst *imageInstance, holdsWrite bool) (bool, error) {
+// endBeforeWrite applies the pre-write end of inst under the requester mutex. A nil held is a caller that does not
+// hold writeMu; it reads nothing of the transport. With writeMu of held acquired and no end, a set directWriteTerminal
+// refuses the still current instance: it releases its pending bytes atomically before completing it with net.ErrClosed
+// (finishSend remains idempotent), its send phase stays imageBeforeWrite and no context stop function runs. Otherwise
+// the write is authorized and the send phase becomes imageWriting.
+func (r *ImageRound) endBeforeWrite(inst *imageInstance, held *peer) (bool, error) {
 	req := r.service.imageRequester
 	req.mu.Lock()
 	defer req.mu.Unlock()
@@ -851,23 +847,29 @@ func (r *ImageRound) endBeforeWrite(inst *imageInstance, holdsWrite bool) (bool,
 		req.retireLocked(inst, end)
 		return true, end
 	}
-	if holdsWrite {
-		inst.sendPhase = imageWriting
+	if held == nil {
+		return false, nil
 	}
+	if held.directWriteTerminal {
+		inst.releasePendingLocked()
+		req.completeImageEndLocked(inst, net.ErrClosed)
+		return true, net.ErrClosed
+	}
+	inst.sendPhase = imageWriting
 	return false, nil
 }
 
-// finishWrite returns nil for an instance retired during the write, else retires it on writeErr and returns writeErr;
-// it releases the pending bytes last.
+// finishWrite returns nil for an instance already retired, else completes it with a non-nil writeErr, running no
+// context stop function, and returns writeErr; it releases the pending bytes last.
 func (r *ImageRound) finishWrite(inst *imageInstance, writeErr error) error {
 	req := r.service.imageRequester
 	req.mu.Lock()
 	defer req.mu.Unlock()
 	if inst.retired {
 		writeErr = nil
-	} else if writeErr != nil {
+	} else {
 		inst.sendPhase = imageBeforeWrite
-		req.retireLocked(inst, writeErr)
+		req.completeImageEndLocked(inst, writeErr)
 	}
 	inst.releasePendingLocked()
 	return writeErr

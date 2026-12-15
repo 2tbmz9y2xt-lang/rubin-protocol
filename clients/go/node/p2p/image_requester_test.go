@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -127,6 +128,7 @@ type imageWire struct {
 type imageStall struct {
 	entered chan struct{}
 	release chan error
+	accept  bool
 }
 
 func (w *imageWire) write(b []byte) (int, error) {
@@ -146,29 +148,33 @@ func (w *imageWire) write(b []byte) (int, error) {
 		w.stall = nil
 	}
 	w.mu.Unlock()
+	if value == (imageWireGoexit{}) {
+		runtime.Goexit()
+	}
 	if value != nil {
 		panic(value)
 	}
+	var writeErr error
 	if stall != nil {
 		close(stall.entered)
 		select {
 		case err := <-stall.release:
-			if err == errImageWritePanic { //nolint:errorlint // The sentinel itself selects the panic.
-				panic(imageUnwindSentinel)
-			}
 			if err != nil {
-				return 0, err
+				if !stall.accept {
+					return 0, err
+				}
+				writeErr = err
 			}
 		case <-w.closed:
 		}
-		if isClosed(w.closed) {
+		if writeErr == nil && isClosed(w.closed) {
 			return 0, net.ErrClosed
 		}
 	}
 	w.mu.Lock()
 	w.sent = append(w.sent, b...)
 	w.mu.Unlock()
-	return len(b), nil
+	return len(b), writeErr
 }
 
 func (w *imageWire) armStallAfter(skip int) *imageStall {
@@ -235,7 +241,7 @@ func (f *imageTestFixture) addSession(t *testing.T, addr, endpoint string) int {
 	p, conn := daRelayTestPeer(f.h, addr, endpoint), newBlockRetryConn(&scriptedConn{remote: stubAddr(endpoint)})
 	wire := &imageWire{closed: conn.closed}
 	conn.writeHook = wire.write
-	p.conn = conn
+	p.conn = &bodyTrackedConn{Conn: conn} // the wrapper a session's connection runs in; its Close marks the connection closed
 	must(t, callWithin(t, "register "+addr, func() error { return f.s.registerPeer(p) }), "register "+addr)
 	f.peers, f.conns, f.wires, f.ids = append(f.peers, p), append(f.conns, conn), append(f.wires, wire), append(f.ids, addr)
 	return len(f.peers) - 1
@@ -378,16 +384,47 @@ func (f *imageTestFixture) admitted(t *testing.T, round *ImageRound, ctx context
 	return inst
 }
 
-func (f *imageTestFixture) failedOnClosed(t *testing.T, round *ImageRound, session int, start byte, wantID uint64) {
+// failOptionalWrite fails one optional frame on the session with a broken pipe before its first byte.
+func (f *imageTestFixture) failOptionalWrite(t *testing.T, session int) {
 	t.Helper()
-	want := f.snapshot(round, session)
-	requireImageResult(t, f.request(round, context.Background(), session, start), wantID, start, net.ErrClosed, "request on the closed connection")
-	charge := imageUsage(0, 1, 1, 1, 0)
-	want.perPeer.add(charge)
-	want.global.add(charge)
-	want.ids, want.attempted, want.starts, want.closes, want.lastError, want.banScore = want.ids+1, want.attempted+1, want.starts+1, want.closes+1, net.ErrClosed.Error(), 0
-	after := f.snapshot(round, session)
-	require(t, after == want, "request on the closed connection: state %+v, want %+v", after, want)
+	f.wires[session].armStallAfter(0).release <- syscall.EPIPE
+	requireEqual[error](t, f.peers[session].sendOptional(messageGetAddr, nil), syscall.EPIPE, "optional frame failed by the connection")
+}
+
+// requireFirstHeaderOnlyAfter requires the session's stream after prefix to be empty or, with header set, to hold
+// exactly the frame header of the first expected query and nothing after it.
+func (f *imageTestFixture) requireFirstHeaderOnlyAfter(t *testing.T, session int, prefix []byte, header bool) {
+	t.Helper()
+	cfg, stream := f.s.cfg.PeerRuntimeConfig, f.wires[session].bytes()
+	require(t, bytes.HasPrefix(stream, prefix), "stream %x does not start with the %d bytes accepted before the write", stream, len(prefix))
+	reader := bytes.NewReader(stream[len(prefix):])
+	if header {
+		got, err := readFrameHeader(reader, networkMagic(cfg.Network), cfg.MaxMessageSize)
+		must(t, err, "readFrameHeader for the first frame")
+		require(t, isImageRequestCommand(got.Command), "first frame header command = %q, want getutxoimg", got.Command)
+		requireEqual(t, got.Size, uint32(120), "first frame header payload size")
+		payload, ok := consensus.EncodeUTXOImageRequest(expectedImageQuery(1, 1))
+		require(t, ok, "first expected query does not encode")
+		checksum := sha3.Sum256(payload[:])
+		requireEqual(t, got.Checksum, [4]byte(checksum[:4]), "first frame header payload checksum")
+	}
+	requireEqual(t, reader.Len(), 0, "bytes after the first frame header")
+}
+
+// requireAttemptKept repeats start on the session's source in round and requires the attempted refusal with no query.
+func (f *imageTestFixture) requireAttemptKept(t *testing.T, round *ImageRound, session int, start byte) {
+	t.Helper()
+	requireEqual(t, requestWithin(lifecycleWatchdog, round, t.Context(), f.ids[session], start, imageTestByteLimit), imageResult{err: errImageAttempted}, "the refused start again on its session")
+}
+
+// failedOnClosed makes the next request on the session whose one-call frame write failed, before its own state reads, and
+// requires its refusal and the failed write's deadline, write and Close on top of prior, the counts before that write.
+func (f *imageTestFixture) failedOnClosed(t *testing.T, round *ImageRound, session int, start byte, wantID uint64, prior [3]int) {
+	t.Helper()
+	requireImageResult(t, f.request(round, t.Context(), session, start), wantID, start, net.ErrClosed, "request after the failed write")
+	f.requireAttemptKept(t, round, session, start)
+	requireEqual(t, f.conns[session].socketCalls(), [3]int{prior[0] + 1, prior[1] + 1, prior[2] + 1}, "write deadlines, writes and closes of the failed write and the request after it")
+	requireImageAbsent(t, round, t.Context(), start, errImageNoAssignment)
 }
 
 // imageOwners is the state a refusal leaves unchanged: the wrapping sum of the last request IDs, the registry size,
@@ -649,6 +686,7 @@ func TestImageRequesterRound(t *testing.T) {
 	t.Run("attempt and round deadlines and no renewal", inImageBubble(testImageDeadlines))
 	t.Run("pre-write decision at D and one tick after", testImagePreWriteAtDeadline)
 	t.Run("an end while waiting for writeMu stops the write", testImageEndBeforeWrite)
+	t.Run("the pre-write end with writeMu held precedes the transport refusal", testImagePreWriteEndBeforeRefusal)
 	t.Run("a request past the checks that need no registry state retires the ended instances of the service before its round deadline check", testImageRequestRetiresEnded)
 	t.Run("an end during the running write", testImageEndDuringWrite)
 	t.Run("the frame write deadline is the frame budget, not D, RD or a ctx deadline", testImageFrameWriteDeadline)
@@ -680,14 +718,16 @@ func testImageIDsIncrease(t *testing.T) {
 	f.waitRetired(t, inst, context.Canceled, "canceled instance")
 	f.admitted(t, second, context.Background(), 1, 2, 1)
 	f.admitted(t, second, context.Background(), 0, 3, 4)
+	prior := f.conns[0].socketCalls()
 	f.wires[0].armStallAfter(0).release <- errImageScriptedWrite
 	requireImageResult(t, f.request(second, context.Background(), 0, 4), 5, 4, errImageScriptedWrite, "failed write")
-	f.requireFault(t, 0, 1, errImageScriptedWrite.Error(), "after the failed write")
-	f.requireUsage(t, second, 0, imageUsage(2, 4, 4, 4, 0), imageUsage(3, 4, 5, 5, 0), "after the failed write")
-	f.failedOnClosed(t, second, 0, 5, 6)
+	f.failedOnClosed(t, second, 0, 5, 6, prior)
+	f.requireFault(t, 0, 1, errImageScriptedWrite.Error(), "after the failed write and the next request")
+	f.requireUsage(t, second, 0, imageUsage(2, 5, 5, 5, 0), imageUsage(3, 5, 6, 6, 0), "after the failed write and the next request")
 	f.requireFrames(t, 0, "ids across rounds", expectedImageQuery(1, 1), expectedImageQuery(2, 1), expectedImageQuery(3, 2), expectedImageQuery(4, 3))
 	renewed := f.addSession(t, f.ids[0], "192.0.2.80:9")
 	f.admitted(t, f.round(t, imageTestLimits(), renewed), context.Background(), renewed, 6, 1)
+	f.requireFrames(t, renewed, "new session of the same address", expectedImageQuery(1, 6))
 }
 
 func testImageIDMaximum(t *testing.T) {
@@ -1511,13 +1551,18 @@ func testImageEndDuringWrite(t *testing.T) {
 			f.requireFrames(t, 1, "replacement during the write", expectedImageQuery(1, 1))
 			stall.release <- tc.writeErr
 			requireImageResult(t, awaitImageResult(t, pending, "written request"), 1, 1, nil, "after the write")
-			firstFault := f.fault(0)
+			if tc.writeErr == nil {
+				f.requireFault(t, 0, 0, "", "after the first write")
+			}
 			var wantNextErr error
 			current := 1
 			if tc.writeErr != nil {
 				wantNextErr, current = net.ErrClosed, 0
 			}
-			requireImageResult(t, f.request(round, context.Background(), 0, 2), 2, 2, wantNextErr, "next request after the write")
+			requireImageResult(t, f.request(round, t.Context(), 0, 2), 2, 2, wantNextErr, "next request after the write")
+			if tc.writeErr != nil {
+				f.requireAttemptKept(t, round, 0, 2)
+			}
 			f.requireEnd(t, inst, wantEnd, "after the write")
 			f.requireOwners(t, round, 0, imageOwners{
 				ids: 3, current: 1 + current, idKeys: 2, peerKeys: 2, peerKey: true, attempted: 3, starts: 2,
@@ -1526,12 +1571,11 @@ func testImageEndDuringWrite(t *testing.T) {
 			requireEqual(t, f.instance(1), sibling, "replacement after the next request")
 			requireEqual(t, f.instance(2) != nil, current == 1, "next request remains current")
 			if tc.writeErr != nil {
-				requireEqual(t, firstFault, imageFault{closes: 1, lastError: tc.writeErr.Error()}, "after the first failed write")
-				f.requireFault(t, 0, 2, net.ErrClosed.Error(), "after the write on the closed connection")
-				requireEqual(t, len(f.wires[0].bytes()), 0, "bytes written by the two failed writes")
+				f.requireFault(t, 0, 1, tc.writeErr.Error(), "after the next request")
+				requireEqual(t, f.conns[0].socketCalls(), [3]int{1, 1, 1}, "write deadlines, writes and closes of the failed write, and none of the refused next request") // the failed write's own deadline call, write and close
+				requireEqual(t, len(f.wires[0].bytes()), 0, "bytes written by the failed write and the next request")
 				return
 			}
-			requireEqual(t, firstFault, imageFault{}, "after the first write")
 			f.requireFault(t, 0, 0, "", "after the next write")
 			f.requireFrames(t, 0, "after the two writes", expectedImageQuery(1, 1), expectedImageQuery(2, 2))
 		}))
@@ -1652,7 +1696,7 @@ type imageHookCtx struct {
 	done                             chan struct{}
 	err                              error
 	errCalls, applierErrs            int
-	doneCalls, valueCalls            atomic.Int64
+	doneCalls, valueCalls, deadlines atomic.Int64
 	funcs                            map[*func()]struct{}
 	onAfterFunc, onStop, onSecondErr func()
 }
@@ -1660,7 +1704,9 @@ type imageHookCtx struct {
 func newImageHookCtx() *imageHookCtx {
 	return &imageHookCtx{done: make(chan struct{}), funcs: make(map[*func()]struct{})}
 }
-func (c *imageHookCtx) Deadline() (time.Time, bool) { return time.Time{}, false }
+
+func (c *imageHookCtx) Deadline() (time.Time, bool) { c.deadlines.Add(1); return time.Time{}, false }
+
 func (c *imageHookCtx) Done() <-chan struct{} {
 	c.doneCalls.Add(1)
 	return c.done
@@ -1675,6 +1721,11 @@ func (c *imageHookCtx) readCounts() [3]int64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return [3]int64{c.doneCalls.Load(), int64(c.errCalls), c.valueCalls.Load()}
+}
+
+func (c *imageHookCtx) fullReadCounts() [4]int64 {
+	r := c.readCounts()
+	return [4]int64{r[0], r[1], r[2], c.deadlines.Load()}
 }
 
 func (c *imageHookCtx) Err() error {
@@ -1897,10 +1948,14 @@ func (f *imageTestFixture) requireTimerSpent(t *testing.T, anchor ImageAnchor, s
 }
 
 func (f *imageTestFixture) onClose(session int, hook func()) {
-	var once sync.Once
+	var fired atomic.Bool
 	conn := f.conns[session]
 	conn.mu.Lock()
-	conn.closeHook = func() { once.Do(hook) }
+	conn.closeHook = func() {
+		if !fired.Swap(true) {
+			hook()
+		}
+	}
 	conn.mu.Unlock()
 }
 
@@ -1909,18 +1964,19 @@ func testImageFailedWrite(t *testing.T) {
 		f, round := newImageRound(t, 2, 0, 1)
 		var inHook imageResult
 		f.onClose(0, func() {
-			inHook = requestWithin(lifecycleWatchdog/2, round, context.Background(), f.ids[1], 1, imageTestByteLimit)
+			inHook = requestWithin(lifecycleWatchdog/2, round, t.Context(), f.ids[1], 1, imageTestByteLimit)
 		})
+		prior := f.conns[0].socketCalls()
 		stall := f.wires[0].armStallAfter(0)
 		stall.release <- os.ErrDeadlineExceeded
-		got := f.request(round, context.Background(), 0, 1)
+		got := f.request(round, t.Context(), 0, 1)
 		requireChannelClosed(t, stall.entered, "connection write that fails with the scripted error")
 		requireImageResult(t, got, 1, 1, os.ErrDeadlineExceeded, "failed write")
 		require(t, !errors.Is(got.err, errImageExpired), "write failure reported as expiry: %v", got.err)
-		f.requireFault(t, 0, 1, os.ErrDeadlineExceeded.Error(), "after the failed write")
 		requireImageResult(t, inHook, 1, 1, nil, "request in the close hook")
-		f.requireUsage(t, round, 0, imageUsage(0, 1, 1, 1, 0), imageUsage(1, 1, 2, 2, 0), "after the failed write")
-		f.failedOnClosed(t, round, 0, 2, 2)
+		f.failedOnClosed(t, round, 0, 2, 2, prior)
+		f.requireFault(t, 0, 1, os.ErrDeadlineExceeded.Error(), "after the failed write and the next request")
+		f.requireUsage(t, round, 0, imageUsage(0, 2, 2, 2, 0), imageUsage(1, 2, 3, 3, 0), "after the failed write and the next request")
 		f.requireFrames(t, 0, "after the failure")
 	})
 	for skip := range 2 {
@@ -1928,38 +1984,18 @@ func testImageFailedWrite(t *testing.T) {
 			f, round := newImageRound(t, 1, 0)
 			inHook := imageResult{err: errImageNoResult}
 			f.onClose(0, func() {
-				inHook = requestWithin(lifecycleWatchdog/2, round, context.Background(), f.ids[0], 2, imageTestByteLimit)
+				inHook = requestWithin(lifecycleWatchdog/2, round, t.Context(), f.ids[0], 2, imageTestByteLimit)
 			})
-			c, free := newImageHookCtx(), false
-			c.onStop = func() {
-				if free = f.peers[0].writeMu.TryLock(); free {
-					f.peers[0].writeMu.Unlock()
-				}
-			}
-			f.wires[0].armStallAfter(skip).release <- errImageScriptedWrite
-			requireImageResult(t, f.request(round, c, 0, 1), 1, 1, errImageScriptedWrite, "failed write")
-			requireImageResult(t, inHook, 2, 2, nil, "request on the same session in the close hook")
-			require(t, free, "writeMu held in the post-write section of the failed write")
-			cfg := f.s.cfg.PeerRuntimeConfig
-			reader, magic := bytes.NewReader(f.wires[0].bytes()), networkMagic(cfg.Network)
-			if skip != 0 {
-				header, err := readFrameHeader(reader, magic, cfg.MaxMessageSize)
-				must(t, err, "readFrameHeader for the failed write")
-				require(t, isImageRequestCommand(header.Command), "failed write header command = %q, want getutxoimg", header.Command)
-				requireEqual(t, header.Size, uint32(120), "failed write header payload size")
-				payload, ok := consensus.EncodeUTXOImageRequest(expectedImageQuery(1, 1))
-				require(t, ok, "first expected query does not encode")
-				checksum := sha3.Sum256(payload[:])
-				requireEqual(t, header.Checksum, [4]byte(checksum[:4]), "failed write header payload checksum")
-			}
-			frame, err := readFrame(reader, magic, cfg.MaxMessageSize)
-			must(t, err, "readFrame for the request in the close hook")
-			require(t, isImageRequestCommand(frame.Command), "close hook frame command = %q, want getutxoimg", frame.Command)
-			q, ok := consensus.DecodeUTXOImageRequest(frame.Payload)
-			require(t, ok, "close hook request payload does not decode")
-			requireEqual(t, q, expectedImageQuery(2, 2), "query written in the close hook")
-			requireEqual(t, reader.Len(), 0, "bytes after the close hook frame")
-			f.requireFault(t, 0, 1, errImageScriptedWrite.Error(), "after the failed write")
+			held, reads := "not probed", 0
+			writeErr := &imageTextHookError{func() { reads++; held = heldLocks(f.peers[0]) }}
+			f.wires[0].armStallAfter(skip).release <- writeErr
+			requireEqual(t, f.request(round, t.Context(), 0, 1), imageResult{expectedImageQuery(1, 1), writeErr}, "failed write")
+			requireImageResult(t, inHook, 2, 2, net.ErrClosed, "request on the same session in the close hook")
+			f.requireAttemptKept(t, round, 0, 2)
+			require(t, held == "" && reads == 1, "failed write's error text read %d times, the twelve listed mutexes held at the last read %q; want one read with none of them held", reads, held)
+			f.requireFirstHeaderOnlyAfter(t, 0, nil, skip != 0)
+			requireEqual(t, f.conns[0].socketCalls(), [3]int{1 + skip, 1 + skip, 1}, "write deadlines, writes and closes after the request in the close hook")
+			f.requireFault(t, 0, 1, "image test write failure", "after the failed write")
 		})
 	}
 	t.Run("a failed write with a second request held on the session", testImageFailedWriteWithHeldRequest)
@@ -1968,21 +2004,23 @@ func testImageFailedWrite(t *testing.T) {
 		f.s.cfg.PeerRuntimeConfig.MaxMessageSize = 119
 		round := f.round(t, imageTestLimits(), 0)
 		for id := uint64(1); id <= 2; id++ {
-			got := f.request(round, context.Background(), 0, byte(id))
+			got := f.request(round, t.Context(), 0, byte(id))
 			require(t, got.q == expectedImageQuery(id, byte(id)) && got.err != nil && got.err.Error() == "message exceeds cap", "cap refusal: q=%+v err=%v, want id %d start %d and the frame writer's cap refusal", got.q, got.err, id, id)
+			f.requireAttemptKept(t, round, 0, byte(id))
 			written, _ := f.conns[0].snapshot()
 			f.requireUsage(t, round, 0, imageUsage(0, id, id, id, 0), imageUsage(0, id, id, id, 0), "after the cap refusal")
 			require(t, len(written) == 0, "after the cap refusal: %d bytes written, want none", len(written))
+			requireEqual(t, f.conns[0].socketCalls(), [3]int{0, 0, int(id)}, "write deadlines, writes and closes after the cap refusal")
 			f.requireFault(t, 0, int(id), got.err.Error(), "after the cap refusal")
 		}
 	})
 	for _, end := range []string{"request ctx", "round ctx", "now after D"} {
 		for _, writeErr := range []error{nil, errImageScriptedWrite} {
 			t.Run(fmt.Sprintf("a write returning %v with the %s ended during it and no end applied", writeErr, end), func(t *testing.T) {
-				f := newImageTestFixture(t, 1)
+				f := newImageTestFixture(t, 2)
 				t0, c := f.clock.Now(), newImageHookCtx()
 				roundC, requestC := imageUnwindCtx(c, context.Background(), end == "round ctx")
-				round := f.roundCtx(t, roundC, imageTestLimits(24*time.Hour, 48*time.Hour), 0)
+				round := f.roundCtx(t, roundC, imageTestLimits(24*time.Hour, 48*time.Hour), 0, 1)
 				stall, pending := f.stalledRequest(t, round, requestC, 0, 1)
 				inst := f.instance(1)
 				if end == "now after D" {
@@ -1992,24 +2030,44 @@ func testImageFailedWrite(t *testing.T) {
 				}
 				stall.release <- writeErr
 				requireImageResult(t, awaitImageResult(t, pending, "written request"), 1, 1, writeErr, "write with an end not applied")
-				retired, _ := f.ended(inst)
 				failed := map[bool]int{false: 0, true: 1}[writeErr != nil]
+				wantOwners := imageOneInstance(1 - failed)
+				if writeErr != nil {
+					fresh := f.round(t, imageTestLimits(), 0)
+					requireImageResult(t, f.request(fresh, t.Context(), 0, 2), 2, 2, net.ErrClosed, "next request on session 0 after failed write")
+					f.requireAttemptKept(t, fresh, 0, 2)
+					requireEqual(t, f.conns[0].socketCalls(), [3]int{1, 1, 1}, "socket calls on session 0 after failed write and refusal")
+					wantOwners.ids = 2
+				}
+				retired, gotEnd := f.ended(inst)
 				require(t, retired == (failed == 1), "instance after the write: retired=%v, want %v", retired, failed == 1)
-				f.requireOwners(t, round, 0, imageOneInstance(1-failed), "after the write")
+				requireEqual(t, gotEnd, writeErr, "recorded end after the write")
+				f.requireOwners(t, round, 0, wantOwners, "after the write")
 				f.requireFault(t, 0, failed, map[int]string{0: "", 1: errImageScriptedWrite.Error()}[failed], "after the write")
+				if writeErr != nil {
+					req := f.lockRequester()
+					_, indexed := f.peers[0].imageSession.currentByID[1]
+					req.mu.Unlock()
+					require(t, !indexed, "failed write left session ID 1 indexed as current")
+					requireImageAbsent(t, round, t.Context(), 1, errImageNoAssignment)
+					if end != "round ctx" {
+						f.admitted(t, round, t.Context(), 1, 1, 1)
+					}
+				}
 			})
 		}
 	}
 	t.Run("sibling stays current", func(t *testing.T) {
 		f, round := newImageRound(t, 2, 0, 1)
-		f.admitted(t, round, context.Background(), 0, 1, 1)
+		f.admitted(t, round, t.Context(), 0, 1, 1)
+		prior := f.conns[0].socketCalls()
 		f.wires[0].armStallAfter(0).release <- errImageScriptedWrite
-		requireImageResult(t, f.request(round, context.Background(), 0, 2), 2, 2, errImageScriptedWrite, "failed write")
-		f.requireFault(t, 0, 1, errImageScriptedWrite.Error(), "after the failed write")
-		f.requireUsage(t, round, 0, imageUsage(1, 2, 2, 2, 0), imageUsage(1, 2, 2, 2, 0), "after the failed write")
-		f.refused(t, round, context.Background(), 1, 1, errImageAssignmentCurrent)
-		f.admitted(t, round, context.Background(), 1, 2, 1)
-		f.failedOnClosed(t, round, 0, 3, 3)
+		requireImageResult(t, f.request(round, t.Context(), 0, 2), 2, 2, errImageScriptedWrite, "failed write")
+		f.failedOnClosed(t, round, 0, 3, 3, prior)
+		f.requireFault(t, 0, 1, errImageScriptedWrite.Error(), "after the failed write and the next request")
+		f.requireUsage(t, round, 0, imageUsage(1, 3, 3, 3, 0), imageUsage(1, 3, 3, 3, 0), "after the failed write and the next request")
+		f.refused(t, round, t.Context(), 1, 1, errImageAssignmentCurrent)
+		f.admitted(t, round, t.Context(), 1, 2, 1)
 		f.requireFrames(t, 0, "session frames", expectedImageQuery(1, 1))
 		f.requireUsage(t, round, 0, imageUsage(1, 3, 3, 3, 0), imageUsage(2, 3, 4, 4, 0), "after the later requests")
 	})
@@ -2708,37 +2766,144 @@ func (f *imageTestFixture) requireCurrentAfterUnwind(t *testing.T, round *ImageR
 }
 
 func testImageFailedWriteWithHeldRequest(t *testing.T) {
-	f, limits := newImageTestFixture(t, 2), imageTestLimits(24*time.Hour, 48*time.Hour)
-	limits.Global.PendingNetworkBytes = 240
-	round := f.round(t, limits, 0, 1)
-	stall := f.wires[0].armStallAfter(1)
-	failed := f.goRecovered(round, newImageHookCtx(), 0, 1)
-	requireChannelClosed(t, stall.entered, "payload write of the first request")
-	stallB := f.wires[0].armStallAfter(0)
-	held := f.goRequest(round, context.Background(), 0, 2)
-	f.waitAdmitted(t, 0, 2, "second holder")
-	pending := [2]uint64{math.MaxUint64, math.MaxUint64}
-	done := make(chan struct{})
-	defer close(done)
-	f.onClose(0, func() {
-		select {
-		case <-stallB.entered:
-		case <-done:
-			return
-		}
-		perPeer, global := f.usage(round, 0)
-		pending = [2]uint64{perPeer[unitPendingNetworkBytes], global[unitPendingNetworkBytes]}
-	})
-	stall.release <- errImageScriptedWrite
-	requireImageResult(t, awaitImageResult(t, held, "second holder"), 2, 2, net.ErrClosed, "second holder")
-	requireEqual(t, awaitImageResult(t, failed, "failed write"), any(imageResult{expectedImageQuery(1, 1), errImageScriptedWrite}), "failed write result")
-	requireEqual(t, len(f.wires[0].bytes()), wireHeaderSize, "bytes written before the payload write failed")
-	requireEqual(t, pending, [2]uint64{120, 120}, "pending request bytes per peer and global inside the close hook")
-	f.requireFault(t, 0, 2, net.ErrClosed.Error(), "after both writes")
-	requireReturned(t, lifecycleClose(f.s), "Close")
+	for _, tc := range imageRefusalCases("returns") {
+		t.Run(tc.name(), inImageBubble(func(t *testing.T) { testImageRefusalAfterFailedWrite(t, tc) }))
+	}
 }
 
-const imageGoexit = "goroutine exited"
+func testImagePreWriteEndBeforeRefusal(t *testing.T) {
+	type preWriteCase struct {
+		name                            string
+		request, round, applied, direct bool
+		roundLifetime, after            time.Duration
+		want                            error
+	}
+	cases := []preWriteCase{
+		{"recorded round end before a later request ctx end and D", true, true, true, true, 10 * time.Second, 10*time.Second + 1, errImageRoundEnd},
+		{"request ctx before refusal on a live round", true, false, false, true, time.Hour, 0, errImageRequestEnd},
+	}
+	for _, direct := range []bool{true, false} {
+		for _, tc := range []preWriteCase{
+			{"request ctx before round ctx, D and RD", true, true, false, direct, 10 * time.Second, 10*time.Second + 1, errImageRequestEnd},
+			{"round ctx before D and RD", false, true, false, direct, 10 * time.Second, 10*time.Second + 1, errImageRoundEnd},
+			{"after D with RD reached", false, false, false, direct, 10 * time.Second, 10*time.Second + 1, errImageExpired},
+			{"at D equal to RD", false, false, false, direct, 10 * time.Second, 10 * time.Second, errImageRoundDeadline},
+			{"at D before RD", false, false, false, direct, time.Hour, 10 * time.Second, nil},
+		} {
+			if !direct {
+				tc.name += " on a usable transport"
+			} else if tc.want == nil {
+				tc.name, tc.want = tc.name+" on a refused transport", net.ErrClosed
+			}
+			cases = append(cases, tc)
+		}
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, inImageBubble(func(t *testing.T) {
+			f := newImageTestFixture(t, 1)
+			t0, owner, ctx := f.clock.Now(), newImageHookCtx(), newImageHookCtx()
+			limits := imageTestLimits(10*time.Second, tc.roundLifetime)
+			limits.PerPeer.PendingNetworkBytes, limits.Global.PendingNetworkBytes = imageRequestBytes, imageRequestBytes
+			round := f.roundCtx(t, owner, limits, 0)
+			calls, p := f.conns[0].socketCalls(), f.peers[0]
+			if tc.direct {
+				f.failOptionalWrite(t, 0)
+				calls[0], calls[1] = calls[0]+1, calls[1]+1 // the failed optional frame's write deadline and header write
+			}
+			p.writeMu.Lock()
+			unlock := sync.OnceFunc(p.writeMu.Unlock)
+			defer unlock()
+			parked := f.clock.readFrom(".(*ImageRound).endBeforeWrite")
+			pending := f.goRequest(round, ctx, 0, 1)
+			requireChannelClosed(t, parked, "pre-write clock read of the request waiting for writeMu")
+			f.waitAdmitted(t, 0, 1, "request waiting for writeMu")
+			synctest.Wait()
+			inst, registered := f.instance(1), [2]int{ctx.unwindFunctionCount(), owner.unwindFunctionCount()}
+			if tc.applied {
+				requireEqual(t, owner.endAndRun(errImageRoundEnd), 1, "round context functions")
+				f.waitRetired(t, inst, errImageRoundEnd, "end applied while waiting for writeMu")
+			} else if tc.round {
+				owner.end(errImageRoundEnd)
+			}
+			if tc.request {
+				ctx.end(errImageRequestEnd)
+			}
+			f.clock.set(t0.Add(tc.after))
+			reads, seen, held := f.clock.readCount(), imageContextReads(ctx, owner), "not sampled"
+			f.clock.onReadFrom(".(*ImageRound).endBeforeWrite", func(now time.Time) time.Time { held = heldLocks(p); return now })
+			unlock()
+			requireImageResult(t, awaitImageResult(t, pending, "request after writeMu was released"), 1, 1, tc.want, "pre-write decision with writeMu held")
+			gotReads, gotCtx, gotHeld, gotKept := f.clock.readCount(), imageContextReads(ctx, owner), held, [2]int{ctx.unwindFunctionCount(), owner.unwindFunctionCount()}
+			f.clock.onNextRead(nil) // disarm an unused hook before the next round reads the clock
+			if tc.want != nil {
+				requireImageAbsent(t, round, t.Context(), 1, errImageNoAssignment)
+				if errors.Is(tc.want, net.ErrClosed) {
+					f.requireAttemptKept(t, round, 0, 1)
+				}
+				freshID, wantUsage := uint64(2), imageUsage(0, 1, 1, 1, 0)
+				if !tc.round && !tc.applied && tc.after < tc.roundLifetime {
+					requireImageResult(t, f.request(round, t.Context(), 0, 2), 2, 2, net.ErrClosed, "next request on the live original round")
+					f.requireAttemptKept(t, round, 0, 2)
+					freshID, wantUsage = 3, imageUsage(0, 2, 2, 2, 0)
+				}
+				f.requireUsage(t, round, 0, wantUsage, wantUsage, "original round after the pre-write decision")
+				requireImageResult(t, f.request(f.round(t, imageTestLimits(), 0), t.Context(), 0, 1), freshID, 1, map[bool]error{true: net.ErrClosed}[tc.direct], "next request on a fresh round")
+				if tc.direct {
+					requireEqual(t, len(f.wires[0].bytes()), 0, "accepted bytes after the pre-write end and the next request")
+				} else {
+					calls[0], calls[1] = calls[0]+2, calls[1]+2 // header and payload deadline and write of the healthy next request
+					f.requireFrames(t, 0, "next request on a fresh round", expectedImageQuery(freshID, 1))
+				}
+				requireEqual(t, f.conns[0].socketCalls(), calls, "write deadlines, writes and closes after the pre-write end and the next request")
+			}
+			if !tc.applied {
+				seen[0][1]++
+				if !tc.request {
+					seen[1][1]++
+				}
+			}
+			require(t, gotHeld == map[bool]string{false: "writer image requester ", true: "not sampled"}[tc.applied] && gotCtx == seen && gotReads == reads+map[bool]int{false: 1}[tc.applied], "pre-write probes: held=%q ctx=%v reads=%d", gotHeld, gotCtx, gotReads)
+			if tc.want == nil {
+				f.requireFrames(t, 0, "authorized write", expectedImageQuery(1, 1))
+				return
+			}
+			kept := map[bool][2]int{false: {registered[0] - 1, registered[1] - 1}, true: registered}[errors.Is(tc.want, net.ErrClosed)] // a pre-write end stops the request's registration on both contexts
+			if tc.applied {
+				kept[1] = registered[1] // the round callback already ran, so its stop finds nothing to remove
+			}
+			requireEqual(t, gotKept, kept, "request and round context registrations kept after the pre-write decision")
+			f.requireEnd(t, inst, tc.want, "recorded end")
+		}))
+	}
+}
+
+type (
+	imageWireGoexit     struct{}
+	imageGoexitKind     struct{}
+	imageRecoveredPanic struct{ value any }
+)
+
+var imageGoexit = imageGoexitKind{}
+
+func imageRecoverResult(recovered, fallback any) any {
+	if recovered == nil {
+		return fallback
+	}
+	if recovered == any(imageGoexit) {
+		return imageRecoveredPanic{recovered}
+	}
+	return recovered
+}
+
+func goUnwound(call func() error) <-chan any {
+	done := make(chan any, 1)
+	go func() {
+		result := any(imageGoexit)
+		defer func() { done <- imageRecoverResult(recover(), result) }()
+		result = call()
+	}()
+	return done
+}
 
 func (f *imageTestFixture) goRecovered(round *ImageRound, ctx context.Context, session int, start byte) <-chan any {
 	done := make(chan any, 1)
@@ -2747,7 +2912,7 @@ func (f *imageTestFixture) goRecovered(round *ImageRound, ctx context.Context, s
 		// Report from a separate deferred call: it runs only after a recovered panic has unwound, so the panicking frames
 		// no longer pin what they reference when a caller checks reachability right after the report.
 		defer func() { done <- result }()
-		defer func() { result = cmp.Or(recover(), result) }()
+		defer func() { result = imageRecoverResult(recover(), result) }()
 		q, err := round.Request(ctx, f.ids[session], imageStart(start), imageTestByteLimit)
 		result = imageResult{q, err}
 	}()

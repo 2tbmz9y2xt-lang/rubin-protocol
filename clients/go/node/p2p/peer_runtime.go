@@ -947,21 +947,57 @@ func (p *peer) writePostHandshakeFrame(command string, payload []byte, absoluteD
 type frameWriteProgress struct {
 	last  time.Time
 	bytes uint64
+	// socketAttempted is set just before the frame's first connection call.
+	socketAttempted bool
+	// writing is set while a connection Write has not returned; the bytes that Write accepted are then unknown.
+	writing bool
 }
 
 func (p *peer) writeOutboundFrame(command string, payload []byte, absoluteDeadline time.Time, optional bool) error {
-	retire := true
-	defer func() {
-		if retire {
-			p.writeTerminal.Store(true)
-			p.service.retireBodyPeer(p)
-		}
-	}()
-	progress := frameWriteProgress{}
-	err := p.writeFrameBytes(command, payload, absoluteDeadline, &progress)
-	partial := progress.bytes != 0 && progress.bytes != uint64(wireHeaderSize)+uint64(len(payload))
-	retire = err != nil && (!optional || partial || terminalSocketError(err))
+	var err error
+	p.writeFrame(command, payload, absoluteDeadline, optional, &err)
 	return err
+}
+
+// writeFrame writes one frame with writeMu held and stores the error of the frame write in *frameErr before the
+// body retirement runs. Before that retirement, and before the call returns or unwinds, it sets directWriteTerminal
+// when the frame leaves the stream unusable for another frame: a frame error after the frame reached the connection
+// that retires the stream or whose classification unwinds, or an unwind with the frame incomplete or with a
+// connection Write not returned. A frame refused before its first connection call, and an unwind with no frame
+// error, no byte accepted and no Write in progress, leave directWriteTerminal unchanged.
+func (p *peer) writeFrame(command string, payload []byte, absoluteDeadline time.Time, optional bool, frameErr *error) {
+	retire := true
+	progress := frameWriteProgress{}
+	partial := func() bool {
+		return progress.bytes != 0 && progress.bytes != uint64(wireHeaderSize)+uint64(len(payload))
+	}
+	defer func() {
+		if !retire {
+			return
+		}
+		if (*frameErr != nil && progress.socketAttempted) || progress.writing || partial() {
+			p.directWriteTerminal = true
+		}
+		p.writeTerminal.Store(true)
+		p.service.retireBodyPeer(p)
+	}()
+	*frameErr = p.writeFrameBytes(command, payload, absoluteDeadline, &progress)
+	retire = *frameErr != nil && (!optional || partial() || terminalSocketError(*frameErr))
+}
+
+// writeDirectFrame writes one required frame for a sender that holds writeMu and releases writeMu when the write
+// returns or unwinds. *frameErr receives the error of the frame write, also when the body retirement that follows
+// it unwinds; the sender that owned a failed write then calls closeFailedDirectWrite.
+func (p *peer) writeDirectFrame(command string, payload []byte, absoluteDeadline time.Time, frameErr *error) {
+	defer p.writeMu.Unlock()
+	p.writeFrame(command, payload, absoluteDeadline, false, frameErr)
+}
+
+// closeFailedDirectWrite records frameErr as the last error and closes the connection once with no mutex held; the
+// close also runs when recording unwinds.
+func (p *peer) closeFailedDirectWrite(frameErr error) {
+	defer func() { _ = p.conn.Close() }()
+	p.setLastError(frameErr.Error())
 }
 
 func terminalSocketError(err error) bool {
@@ -1016,10 +1052,13 @@ func (p *peer) writePostHandshakeChunk(chunk []byte, progress *frameWriteProgres
 		if frameDeadlineExpired(time.Now(), deadline) {
 			return os.ErrDeadlineExceeded
 		}
+		progress.socketAttempted = true
 		if err := p.conn.SetWriteDeadline(deadline); err != nil {
 			return err
 		}
+		progress.writing = true
 		n, err := p.conn.Write(chunk)
+		progress.writing = false
 		if err := progress.recordWrite(n, len(chunk), err); err != nil {
 			return err
 		}
