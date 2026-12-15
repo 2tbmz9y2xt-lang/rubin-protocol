@@ -810,41 +810,33 @@ func TestStoreIsOpen(t *testing.T) {
 	if (*Store)(nil).IsOpenV1() || zero.IsOpenV1() {
 		t.Fatal("unconstructed owner is open")
 	}
+	failed := errors.New("construction failed")
+	if got, err := finishConstruction(&zero, transactionOutcome{poisoned: true, err: failed}); got != &zero || any(err) != any(failed) || zero.IsOpenV1() {
+		t.Fatal("poisoned construction published an open owner or changed the failure")
+	}
 	for _, tree := range []bool{false, true} {
 		t.Run(fmt.Sprint(tree), func(t *testing.T) {
 			path, cfg, id := filepath.Join(t.TempDir(), "db"), environmentConfig(), [32]byte{1}
-			for _, reopen := range []bool{false, true} {
-				var s *Store
-				var err error
-				switch {
-				case tree && reopen:
-					s, err = OpenTreeV1(path, cfg, id)
-				case tree:
-					s, err = CreateTreeV1(path, cfg, id)
-				case reopen:
-					s, err = Open(path, cfg)
-				default:
-					s, err = Create(path, cfg)
-				}
+			for _, construct := range map[bool][2]func() (*Store, error){
+				false: {func() (*Store, error) { return Create(path, cfg) }, func() (*Store, error) { return Open(path, cfg) }},
+				true:  {func() (*Store, error) { return CreateTreeV1(path, cfg, id) }, func() (*Store, error) { return OpenTreeV1(path, cfg, id) }},
+			}[tree] {
+				s, err := construct()
 				mustEnvironment(t, err)
 				t.Cleanup(func() { _ = s.Close() })
-				copied := new(Store)
+				copied, busy, open, calls := new(Store), error(nil), false, 0
 				reflect.ValueOf(copied).Elem().Set(reflect.ValueOf(s).Elem())
 				if !s.IsOpenV1() || copied.IsOpenV1() {
 					t.Fatal("owner identity")
 				}
-				var busy error
-				var open bool
 				mustEnvironment(t, s.View(func(*Reader) error { busy = s.Close(); open = s.IsOpenV1(); return nil }))
-				calls := 0
 				mustEnvironment(t, s.View(func(*Reader) error { calls++; return nil }))
 				_ = requireEnvironmentError(t, busy, EngineConcurrency, operationClose, -30778, "store operation in progress")
 				if !open || calls != 1 {
 					t.Fatal("contended close ended admission")
 				}
 				mustEnvironment(t, s.Close())
-				open = s.IsOpenV1()
-				err = s.View(func(*Reader) error { calls++; return nil })
+				open, err = s.IsOpenV1(), s.View(func(*Reader) error { calls++; return nil })
 				var e *EngineError
 				if open || calls != 1 || !errors.As(err, &e) || e.Class != EngineInvalidInput {
 					t.Fatalf("effective close %v %d %v", open, calls, err)

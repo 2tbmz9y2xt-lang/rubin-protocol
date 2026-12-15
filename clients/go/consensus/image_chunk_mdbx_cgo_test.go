@@ -734,7 +734,7 @@ func TestImageChunkCorrelation(t *testing.T) {
 		w.cfg.Rotation = testImageRotation{createFn: func(uint64) *NativeSuiteSet { calls++; return NewNativeSuiteSet(1) }}
 		original, q, e, c := w.cfg.ReplyContext, &in.q, &w.cfg.Expected, &w.cfg.ReplyContext
 		fields := map[string]any{
-			"id and range": &q.RequestID, "id": &q.RequestID, "height": &q.Height, "hash": &q.BlockHash[0], "root": &q.Root[0], "start": &q.StartKey[0], "limit": &q.ByteLimit,
+			"high id": &q.RequestID, "high height": &q.Height, "id and range": &q.RequestID, "id": &q.RequestID, "height": &q.Height, "hash": &q.BlockHash[0], "root": &q.Root[0], "start": &q.StartKey[0], "limit": &q.ByteLimit,
 			"expected id": &e.RequestID, "expected height": &e.Height, "expected hash": &e.BlockHash[0], "expected root": &e.Root[0], "expected start": &e.StartKey[0], "expected limit": &e.ByteLimit,
 			"joint height": &q.Height, "joint hash": &q.BlockHash[0], "joint root": &q.Root[0], "chain": &c.ChainID[0], "genesis": &c.GenesisHash[0], "law": &c.LawPinDigest[0], "release": &c.ReleasePinDigest[0],
 			"pin": &c.PinHeight, "block": &c.PinBlockHash[0], "work": &c.MinChainWork[39], "version": &c.CommitmentVersion, "width": &c.HeaderBytes,
@@ -742,12 +742,13 @@ func TestImageChunkCorrelation(t *testing.T) {
 		for _, name := range slices.Sorted(maps.Keys(fields)) {
 			t.Run(fmt.Sprint(name, typed), func(t *testing.T) {
 				in, w.cfg.ReplyContext = w.input(t, 0, 1, typed), original
-				in.interval.Terminal, in.payload[160] = name != "id", in.payload[160]+boolByte(name != "id")
-				field := reflect.ValueOf(fields[name]).Elem()
-				field.SetUint(cmp.Or(map[string]uint64{"limit": 1, "expected limit": 2097151}[name], field.Uint()+1))
+				badRange, field := name != "id" && !strings.HasPrefix(name, "high "), reflect.ValueOf(fields[name]).Elem()
+				in.interval.Terminal, in.payload[160] = badRange, in.payload[160]+boolByte(badRange)
+				field.SetUint(cmp.Or(map[string]uint64{"limit": 1, "expected limit": 2097151, "high id": 1<<32 + 9, "high height": 1<<32 + 720}[name], field.Uint()+1))
 				w.cfg.Expected = map[bool]UTXOImageQuery{true: in.q, false: w.cfg.Expected}[strings.HasPrefix(name, "joint ")]
 				echo := EncodeUTXOImageNotAvailable(in.q)
 				copy(in.payload, echo[:])
+				logicalMDBXAssert(t, binary.LittleEndian.Uint64(in.payload) == q.RequestID && binary.LittleEndian.Uint64(in.payload[8:]) == q.Height, "echo width %s", name)
 				w.reject(t, t.Context(), in, chunkOld, "image_identity", 0, &calls)
 			})
 		}
@@ -1340,14 +1341,22 @@ func (v chunkVersionView) released(want int) bool {
 }
 
 func TestImageChunkClaim(t *testing.T) {
-	for _, semantic := range []bool{false, true} {
+	for _, point := range []string{"commit", "semantics", "commit late", "semantics late"} {
+		semantic, late, fired := strings.HasPrefix(point, "semantics"), strings.HasSuffix(point, " late"), false
 		w, in := newChunkInput(t, chunkSeed(), "pruned", 1, true)
 		in.interval.Entries[0].Entry.Value = map[bool]uint64{false: 11}[semantic]
 		pre, alias, other, win, during := w.image(t), *w.cfg.Session, newChunk(t, chunkSeed(), "archive"), w.cfg.Window, ImageChunkCreditV1{}
-		w.view.onProt = func() { during, *w.cfg.Session = win.state.left, *other.cfg.Session; alias.Invalidate() }
+		live := alias.state.live
+		beforeCAS := func() bool {
+			fired, alias.state.live = w.view.held.Load() && !alias.state.invalidated.Load(), live
+			alias.Invalidate()
+			return live()
+		}
+		invalidate := map[bool]func(){false: alias.Invalidate, true: func() { alias.state.live = beforeCAS }}[late]
+		w.view.onProt = func() { during, *w.cfg.Session = win.state.left, *other.cfg.Session; invalidate() }
 		out, next := w.attempt(t.Context(), in), w.store.View(func(*mdbx.Reader) error { return nil })
 		checkChunkOld(t, out, chunkStale, "")
-		logicalMDBXAssert(t, next == nil && w.view.released(1) && !alias.IsValid() && w.cfg.Session.IsValid() && !w.cfg.Choice.Excluded() && reflect.DeepEqual(pre, w.image(t)) && any(out.Cause) == any(errImageSessionInvalid) && any(out.Err) != any(out.Cause) && out.Err.Error() == "IMAGE chunk planner decision" && out.Decision == "", "revoked claim after substitution %+v", out)
+		logicalMDBXAssert(t, fired == late && next == nil && w.view.released(1) && !alias.IsValid() && w.cfg.Session.IsValid() && !w.cfg.Choice.Excluded() && reflect.DeepEqual(pre, w.image(t)) && any(out.Cause) == any(errImageSessionInvalid) && any(out.Err) != any(out.Cause) && out.Err.Error() == "IMAGE chunk planner decision" && out.Decision == "", "revoked claim after substitution %s fired %t %+v", point, fired, out)
 		logicalMDBXAssert(t, w.cfg.Window == win && win.state.left == during && during == w.guardCredit(1, 1, !semantic, !semantic), "lost claim credit %+v after %+v", during, win.state.left)
 		other.commit(t, other.input(t, 0, 1, true))
 	}
