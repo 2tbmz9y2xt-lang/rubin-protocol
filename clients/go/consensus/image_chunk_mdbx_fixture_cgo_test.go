@@ -344,6 +344,19 @@ func (w *chunkWorld) checkChoice(t *testing.T, copied ImageChunkChoiceV1) {
 	fresh.commit(t, fresh.input(t, 0, 1, true))
 }
 
+// A failed begin or an outer prewrite refusal adds one debit outside protection.
+func (w *chunkWorld) nativeBalance(t *testing.T, initialDebit bool) func() {
+	window, want := w.cfg.Window, w.cfg.Window.state.left
+	w.view.onProt = func() { want = window.state.left }
+	return func() {
+		t.Helper()
+		if initialDebit {
+			want.Attempts, want.Bytes, want.Work = want.Attempts-1, want.Bytes-5242880, want.Work-8192
+		}
+		logicalMDBXAssert(t, w.cfg.Window == window && window.state.left == want, "native balance %+v want %+v", window.state.left, want)
+	}
+}
+
 func TestImageChunkFixtureCrossing(t *testing.T) {
 	for _, hi := range []int{2, 3} {
 		control := seededChunk(t, chunkSeed(), "pruned", 1, false)
@@ -357,6 +370,7 @@ func TestImageChunkFixtureCrossing(t *testing.T) {
 				out, outer, err, armErr := ImageChunkOutcomeV1{}, ImageChunkOutcomeV1{}, error(nil), error(nil)
 				ev, obs, gets, atWrite := mdbx.SelectedDamageEvidence{}, mdbx.PairReadObservation{}, uint64(0), uint64(0)
 				protected, written, calls, cached := true, false, 0, name == "new" || name == "unreadable"
+				checkBalance := w.nativeBalance(t, cached)
 				run := func() {
 					calls++
 					ev, err = mdbx.FixtureSelectedDamage(w.store, w.owner, scenario, 0, []byte{2}, func() {
@@ -371,6 +385,7 @@ func TestImageChunkFixtureCrossing(t *testing.T) {
 				}
 				map[bool]func(){true: func() { outer = w.attempt(chunkOuterContext{t.Context(), run}, in) }, false: run}[cached]()
 				w.retained(t, alias, cp, false, false, out.Err)
+				checkBalance()
 				w.checkChoice(t, choice)
 				spent := w.attempt(t.Context(), in)
 				logicalMDBXAssert(t, calls == 1 && err == nil && ev.Commits == 1 && ev.BeginRead == 1 && ev.ReadGets > 0 && armErr == nil && obs.Gets == gets && gets-atWrite >= ev.ReadGets && written && protected && w.view.released(2) && mdbx.FixtureReservationLive(w.owner) == 0, "crossing %+v %v probe %v", ev, err, armErr)
@@ -456,12 +471,14 @@ func TestImageChunkFixtureNativeFailure(t *testing.T) {
 			pre, alias, choice, out := w.image(t), *w.cfg.Session, w.cfg.Choice, ImageChunkOutcomeV1{}
 			run := func() { out = w.attempt(t.Context(), in) }
 			err, ev, drift := error(nil), mdbx.SelectedDamageEvidence{}, uint32(0)
+			checkBalance := w.nativeBalance(t, name == "begin")
 			if scenario == 0 {
 				drift, err = mdbx.FixtureWriteSnapshotDrift(w.store, 0, key, run)
 			} else {
 				ev, err = mdbx.FixtureSelectedDamage(w.store, w.owner, scenario, 0, key, run)
 			}
 			w.retained(t, alias, w.initial, false, false, out.Err)
+			checkBalance()
 			w.checkChoice(t, choice)
 			logicalMDBXAssert(t, err == nil && ev.Faults+uint64(drift) == 1 && ev.Commits == 0 && w.view.released(int(boolByte(name != "begin"))) && mdbx.FixtureReservationLive(w.owner) == 0, "fault %+v %v", ev, err)
 			logicalMDBXAssert(t, out.Stage == stage && out.Index == -1 && out.Truth == mdbx.CommitTruthOld && out.CanonicalTruth == "OLD" && out.Result == result && out.Checkpoint == nil && out.Session == nil && out.Diagnostic == "" && !out.Terminal && out.AfterBaseSupply == nil, "definite failure %+v", out)
@@ -718,8 +735,10 @@ func TestImageChunkFixtureNativeGrant(t *testing.T) {
 					return
 				}
 				alias, out := *w.cfg.Session, ImageChunkOutcomeV1{}
+				checkBalance := w.nativeBalance(t, false)
 				ev, err := mdbx.FixtureSelectedDamage(w.store, w.owner, mdbx.SelectedDamageCommitNew, 0, []byte{2}, func() { out = w.attempt(t.Context(), in) })
 				w.retained(t, alias, cp, false, false, out.Err)
+				checkBalance()
 				logicalMDBXAssert(t, err == nil && ev.BeginRead == 1 && ev.ReadGets > 0 && ev.Commits == 1 && out.Result == "TERMINAL_PERSISTENCE(new)" && w.cfg.Window.state.left.NativeWork == 0 && w.cfg.Window.state.left.Passes == 0, "crossing debit %v %+v %+v", err, ev, out)
 				replayCrossedErr(t, out.Err, mdbx.CommitTruthNew, false)
 				w.reopenClosed(t)

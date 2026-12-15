@@ -858,7 +858,8 @@ type chunkOuterContext struct {
 func (c chunkOuterContext) Done() <-chan struct{} { c.run(); return make(chan struct{}) }
 func TestImageChunkPreflight(t *testing.T) {
 	w, in := newChunkInput(t, chunkSeed(), "pruned", 1, false)
-	other, before, accounts := newChunk(t, chunkSeed(), "pruned"), w.image(t), map[string]*mdbx.OperationAccount{"account": nil, "empty account": {}}
+	other, foreign := newChunkInput(t, chunkSeed(), "pruned", 1, false)
+	before, accounts := w.image(t), map[string]*mdbx.OperationAccount{"account": nil, "empty account": {}}
 	err := w.owner.WithOperation(mdbx.LaneOperation, func(a *mdbx.OperationAccount) error { accounts["closed"] = a; return nil })
 	logicalMDBXAssert(t, err == nil, "closed account %v", err)
 	for _, field := range []string{"context", "store", "account", "empty account", "view", "choice", "window", "config", "closed", "nonlane", "nil session", "zero", "revoked", "foreign", "cancel", "cancel invalid", "deadline", "expired"} {
@@ -892,6 +893,7 @@ func TestImageChunkPreflight(t *testing.T) {
 					cfg.Session.Invalidate()
 				}
 			}
+			window, views := cfg.Window, 0
 			err := w.owner.WithOperation(kind, func(a *mdbx.OperationAccount) error {
 				if replacement, ok := accounts[field]; ok {
 					a = replacement
@@ -899,10 +901,18 @@ func TestImageChunkPreflight(t *testing.T) {
 				out = AppendImageChunkMDBX(c, s, a, v, ptr, chunkCommand, nil)
 				return nil
 			})
-			next := cmp.Or(s, w.store).View(func(*mdbx.Reader) error { return nil })
+			next := cmp.Or(s, w.store).View(func(*mdbx.Reader) error { views++; return nil })
+			if field == "foreign" {
+				retry := other.attempt(t.Context(), foreign)
+				logicalMDBXAssert(t, retry.Err == nil && retry.Result == "" && retry.Truth == mdbx.CommitTruthNew, "issuing store append %+v", retry)
+				other.checkNew(t, retry, 1)
+			}
 			checkChunkOld(t, out, res, "")
+			logicalMDBXAssert(t, views == 1, "next view calls %d", views)
 			logicalMDBXAssert(t, err == nil && next == nil && cause != nil && any(out.Err) == any(cause) && any(out.Cause) == any(cause) && w.cfg.Session.IsValid() && w.view.viewReadCalls.Load() == 0 && reflect.DeepEqual(before, w.image(t)), "preflight %v %+v", err, out)
-			logicalMDBXAssert(t, field != "closed" && res != wantImageEntryCancellation || cfg.Window.state.left == credit && w.view.released(0) && !w.cfg.Choice.Excluded(), "preflight charge or guard %+v", out)
+			if field == "closed" || res == wantImageEntryCancellation || res == chunkStale {
+				logicalMDBXAssert(t, window == cfg.Window && window.state.left == credit && w.view.released(0) && !w.cfg.Choice.Excluded(), "preflight charge or guard %+v", out)
+			}
 			if strings.HasPrefix(field, "cancel") {
 				w.commit(t, in)
 				logicalMDBXAssert(t, cfg.Window == w.cfg.Window && cfg.Window.state.left.Attempts == 0, "corrected attempt")
@@ -1455,18 +1465,27 @@ func TestImageChunkContended(t *testing.T) {
 			continue
 		}
 		other := newChunk(t, chunkSeed(), "pruned")
+		contender := *w
+		contender.cfg.Session = &alias
 		w.view.onProt = pause
 		done := w.start(t, join, func(ctx context.Context) { first = w.attempt(ctx, in) })
 		logicalMDBXAssert(t, waitImageEntryDone(t, entered, "protection"), "missing protection")
 		closeErr, open, busy := w.store.Close(), w.store.IsOpenV1(), w.attempt(t.Context(), in)
+		copyBusy := contender.attempt(t.Context(), in)
 		other.commit(t, other.input(t, 0, 1, false))
 		gate()
 		logicalMDBXAssert(t, waitImageEntryDone(t, done, "publication"), "missing publication")
-		spent := w.attempt(t.Context(), in)
+		copySpent, spent := contender.attempt(t.Context(), in), w.attempt(t.Context(), in)
 		_ = chunkEngine(t, closeErr, mdbx.EngineConcurrency, "close", 0)
-		checkChunkOld(t, busy, chunkBusy, "")
-		checkChunkOld(t, spent, chunkStale, "")
-		logicalMDBXAssert(t, open && first.Err == nil && !reflect.DeepEqual(pre, w.image(t)), "publication after contention %+v", first)
+		for _, out := range []ImageChunkOutcomeV1{busy, copyBusy} {
+			checkChunkOld(t, out, chunkBusy, "")
+			_ = chunkEngine(t, out.Err, mdbx.EngineConcurrency, "update", 0)
+		}
+		for _, out := range []ImageChunkOutcomeV1{copySpent, spent} {
+			checkChunkOld(t, out, chunkStale, "")
+			logicalMDBXAssert(t, any(out.Err) == any(errImageSessionInvalid) && any(out.Cause) == any(errImageSessionInvalid), "spent session preflight %+v", out)
+		}
+		logicalMDBXAssert(t, open && first.Err == nil && first.Result == "" && w.view.released(1) && !reflect.DeepEqual(pre, w.image(t)), "publication after contention %+v", first)
 		w.checkNew(t, first, 1)
 	}
 }
