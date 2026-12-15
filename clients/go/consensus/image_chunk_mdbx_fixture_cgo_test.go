@@ -127,8 +127,8 @@ func (w *chunkWorld) readFailure(t *testing.T, lo int, tc chunkRead) {
 	w.retained(t, alias, cp, clean, clean, out.Err)
 	checkChunkOld(t, out, tc.result, "")
 	logicalMDBXAssert(t, out.Site == tc.site.name && out.Role == tc.site.role && out.Decision == tc.decision, "read disposition %+v", out)
-	logicalMDBXAssert(t, tc.cause == nil || any(out.Cause) == any(tc.cause), "read cause %v want %v", out.Cause, tc.cause)
-	logicalMDBXAssert(t, any(tc.cause) != any(errImageEnvelopeInvalid) || out.Err.Error() == "IMAGE chunk planner decision" && any(out.Err) != any(out.Cause), "envelope refusal %+v", out)
+	logicalMDBXAssert(t, tc.site.role != 0 && tc.cause == nil || any(out.Cause) == any(tc.cause), "read cause %v want %v", out.Cause, tc.cause)
+	logicalMDBXAssert(t, !clean || tc.cause != nil && out.Err.Error() == "IMAGE chunk planner decision" && any(out.Err) != any(out.Cause), "planner refusal %+v", out)
 	logicalMDBXAssert(t, any(tc.cause) != any(errImageChunkPhase) || out.Cause.Error() == "store phase not eligible for IMAGE Tag 2 append", "chunk phase %v", out.Cause)
 	p2, r2 := w.view.counts()
 	logicalMDBXAssert(t, ev.BeginOld == 1 && ev.OldAborts == 1 && ev.BeginWrite == 0 && ev.Commits == 0 && p == p2 && r == r2 && before == w.view.viewReadCalls.Load() && lookups == 0 && w.cfg.Choice.Excluded() == tc.excluded && mdbx.FixtureReservationLive(w.owner) == 0, "later effects %+v calls %d", ev, lookups)
@@ -474,8 +474,8 @@ func TestImageChunkFixturePoll(t *testing.T) {
 		w.retained(t, alias, cp, true, true, nil)
 		logicalMDBXAssert(t, at != 1 || left.Bytes-w.cfg.Window.state.left.Bytes == 5242880, "identity debit after cancellation")
 		checkChunkOld(t, out, map[bool]string{true: chunkOld, false: wantImageEntryCancellation}[at == 0], "")
-		logicalMDBXAssert(t, at != 0 || out.Decision == "target local" && out.Site == "entry" && out.Role == mdbx.TreeRoleTargetCurrentV1 && any(out.Cause) == any(errImageChunkEntry), "cancelled damage %+v", out)
-		logicalMDBXAssert(t, err == nil && n == cmp.Or(at, 7) && (at == 0 || errors.Is(out.Cause, context.Canceled)) && w.view.released(1) && calls == 0 && !w.cfg.Choice.Excluded() && mdbx.FixtureReservationLive(w.owner) == 0 && reflect.DeepEqual(before, w.image(t)), "cancel at read %d reached %d cause %v", at, n, out.Cause)
+		logicalMDBXAssert(t, out.Err.Error() == "IMAGE chunk planner decision" && any(out.Err) != any(out.Cause) && (at != 0 || out.Decision == "target local" && out.Site == "entry" && out.Role == mdbx.TreeRoleTargetCurrentV1 && any(out.Cause) == any(errImageChunkEntry)), "planner refusal at read %d %+v", at, out)
+		logicalMDBXAssert(t, err == nil && n == cmp.Or(at, 7) && (at == 0 || any(out.Cause) == any(context.Canceled) && out.Decision == "") && w.view.released(1) && calls == 0 && !w.cfg.Choice.Excluded() && mdbx.FixtureReservationLive(w.owner) == 0 && reflect.DeepEqual(before, w.image(t)), "cancel at read %d reached %d cause %v", at, n, out.Cause)
 	}
 	w.commit(t, in)
 }
@@ -568,7 +568,7 @@ func TestImageChunkFixtureLifetime(t *testing.T) {
 			case mode == 10:
 				checkChunkOld(t, out, chunkBad, "")
 				abort := chunkEngine(t, out.Err, mdbx.EngineLocalInvariant, "abort", -30416)
-				logicalMDBXAssert(t, abort.Cause != nil && abort.Cause.Error() == "IMAGE chunk planner decision" && errors.Is(out.Cause, errImageChunkInput), "retained primary %v", abort.Cause)
+				logicalMDBXAssert(t, abort.Cause != nil && abort.Cause.Error() == "IMAGE chunk planner decision" && any(out.Cause) == any(errImageChunkInput), "retained primary %v", abort.Cause)
 				btfAbortResult(t, out.Err, 10, abort.Cause)
 			}
 			dispose()
@@ -643,11 +643,11 @@ func TestImageChunkFixtureClaim(t *testing.T) {
 				_ = chunkEngine(t, out.Err, mdbx.EngineCapacity, "update", -30417)
 			case "panic":
 				logicalMDBXAssert(t, raised == "write interrupted" && writes == 1, "panic %v", raised)
-			case "cancel":
-				checkChunkOld(t, out, wantImageEntryCancellation, "")
-				logicalMDBXAssert(t, polls == 2 && projected == chunkOneBytes && out.Err.Error() == "IMAGE chunk planner decision" && any(out.Err) != any(out.Cause) && any(out.Cause) == any(context.Canceled), "cancel projection calls %d live %d outcome %+v", polls, projected, out)
-			case "stale":
-				checkChunkOld(t, out, chunkStale, "")
+			case "cancel", "stale":
+				checkChunkOld(t, out, map[string]string{"cancel": wantImageEntryCancellation, "stale": chunkStale}[name], "")
+				logicalMDBXAssert(t, name != "cancel" || polls == 2 && projected == chunkOneBytes, "cancel projection calls %d live %d outcome %+v", polls, projected, out)
+				cause := map[string]error{"cancel": context.Canceled, "stale": errImageEntryStaleView}[name]
+				logicalMDBXAssert(t, out.Err.Error() == "IMAGE chunk planner decision" && any(out.Err) != any(out.Cause) && any(out.Cause) == any(cause) && out.Decision == "", "guard refusal %+v", out)
 			}
 			logicalMDBXAssert(t, name == "commit" || name == "read" || reflect.DeepEqual(pre, w.image(t)) && (name == "panic" || writes == 0), "unexpected write")
 			if claim {
@@ -700,7 +700,7 @@ func TestImageChunkFixtureNativeGrant(t *testing.T) {
 				if name == "refusal" || name == "retry" {
 					var held ImageChunkCreditV1
 					w.view.refuse, w.view.onProt = true, func() { held = w.cfg.Window.state.left }
-					w.reject(t, t.Context(), in, chunkStale, "", 1)
+					logicalMDBXAssert(t, any(w.reject(t, t.Context(), in, chunkStale, "", 1).Cause) == any(errImageEntryStaleView), "stale protection cause")
 					w.view.refuse, w.view.onProt = false, nil
 					retained := uint64(len(logicalMDBXMust(EncodeImageAuthorityEnvelopeV1(w.base, after, true)))) + 2*(25+89+8+186)
 					logicalMDBXAssert(t, held == w.cfg.Window.state.left && b.Passes-held.Passes == 5 && b.NativeWork-held.NativeWork == g && b.NativeBytes-held.NativeBytes == 4*65606*g+32*1048576 && b.Retention-held.Retention == retained, "refunded grant %+v", held)
@@ -709,7 +709,7 @@ func TestImageChunkFixtureNativeGrant(t *testing.T) {
 					before, reads := w.cfg.Window.state.left, w.view.viewReadCalls.Load()
 					out := w.reject(t, t.Context(), in, chunkCap, "", 0)
 					left := w.cfg.Window.state.left
-					logicalMDBXAssert(t, errors.Is(out.Cause, errImageChunkCapacity) && w.view.viewReadCalls.Load() == reads+1 && mdbx.FixtureReservationLive(w.owner) == 0, "native refusal %v", out.Cause)
+					logicalMDBXAssert(t, any(out.Cause) == any(errImageChunkCapacity) && w.view.viewReadCalls.Load() == reads+1 && mdbx.FixtureReservationLive(w.owner) == 0, "native refusal %v", out.Cause)
 					logicalMDBXAssert(t, left.NativeWork == before.NativeWork && left.NativeBytes == before.NativeBytes && left.Passes == before.Passes && left.Retention == before.Retention, "partial grant %+v", left)
 					if name == "retry" {
 						fresh, first := newChunkInput(t, w.entries, "retry", 1, true)
