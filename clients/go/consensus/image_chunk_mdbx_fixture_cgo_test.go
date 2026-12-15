@@ -517,53 +517,55 @@ func TestImageChunkFixtureLifetime(t *testing.T) {
 		t.Run(fmt.Sprint(mode, blocked, reason), func(t *testing.T) {
 			w, first := newChunkInput(t, chunkSeed(), "archive", 1, false)
 			cp := *w.commit(t, first).Checkpoint
-			in, cause := w.input(t, 1, 3, true), errImageChunkInput
-			switch reason {
-			case "image_semantics":
-				in.interval.Entries[0].Entry.CreationHeight, cause = 721, errImageEntrySemantics
-			case "image_root":
-				in.interval.Entries[0].Entry.Value, cause = in.interval.Entries[0].Entry.Value+1, errImageFrontierInvalid
-			case "":
-				in.interval = nil
-			}
-			pre, alias, choice := w.image(t), *w.cfg.Session, w.cfg.Choice
+			in, pre, alias, choice, original := w.input(t, 1, 3, true), w.image(t), *w.cfg.Session, w.cfg.Choice, w.store
+			verify := func() { logicalMDBXAssert(t, reflect.DeepEqual(pre, w.image(t)), "lifetime changed image") }
 			out, observed, arm, check := ImageChunkOutcomeV1{}, false, error(nil), (func())(nil)
 			probe := func(site uint32) {
 				if site == 4 {
 					observed = w.store.IsOpenV1() && w.view.held.Load() && !alias.IsValid() && !w.cfg.Session.IsValid() && choice.Excluded() == (reason == "image_semantics")
 				}
 			}
-			state, _, err := mdbx.FixtureStartupCleanup(w.store, mode, blocked, func() {
-				if mode == 0 {
-					out.Err = w.store.Close()
-				} else if reason == "panic" || reason == "Goexit" {
-					check = w.unwind(t, in, "lookup", reason == "Goexit")
-				} else if reason != "" {
-					_, arm = mdbx.FixturePairReadObservation(w.store, probe, func() { out = w.attempt(t.Context(), in) })
-				} else {
-					out = w.attempt(t.Context(), in)
-				}
-			})
-			original := w.store
-			release := sync.OnceValue(func() error { return mdbx.FixtureStartupRelease(original) })
+			attempt, cause := func() { out = w.attempt(t.Context(), in) }, errImageChunkInput
+			run, guarded := attempt, func() { _, arm = mdbx.FixturePairReadObservation(original, probe, attempt) }
+			switch {
+			case reason == "width":
+				tc := chunkRead{site: chunkSites(w.entries[0])[6], width: []byte{1}}
+				w.raw(t, tc.site, tc.width)
+				verify = func() { w.damagedImage(t, tc, pre) }
+				verify()
+			case mode == 0:
+				in.interval, run = nil, func() { out.Err = original.Close() }
+			case reason == "panic" || reason == "Goexit":
+				run = func() { check = w.unwind(t, in, "lookup", reason == "Goexit") }
+			case reason == "":
+				in.interval = nil
+			case reason == "image_semantics":
+				in.interval.Entries[0].Entry.CreationHeight, cause, run = 721, errImageEntrySemantics, guarded
+			case reason == "image_root":
+				in.interval.Entries[0].Entry.Value, cause, run = in.interval.Entries[0].Entry.Value+1, errImageFrontierInvalid, guarded
+			}
+			state, _, err := mdbx.FixtureStartupCleanup(w.store, mode, blocked, run)
+			raw, result, release := out.Err, chunkOld, sync.OnceValue(func() error { return mdbx.FixtureStartupRelease(original) })
 			dispose := func() { logicalMDBXAssert(t, state == "CLOSED" || release() == nil, "release retained owner") }
 			t.Cleanup(dispose)
 			w.retained(t, alias, cp, false, false, out.Err, mode)
-			logicalMDBXAssert(t, err == nil && state == want && choice == w.cfg.Choice && choice.Excluded() == (reason == "image_semantics") && w.cfg.Choice.Excluded() == choice.Excluded() && w.view.released(1+int(boolByte(reason != "" && check == nil))) && mdbx.FixtureReservationLive(w.owner) == 0, "native lifetime %s %v", state, err)
-			raw, result := out.Err, chunkOld
+			logicalMDBXAssert(t, err == nil && state == want && choice == w.cfg.Choice && choice.Excluded() == (reason == "image_semantics") && w.cfg.Choice.Excluded() == choice.Excluded() && w.view.released(1+int(boolByte(reason != "" && reason != "width" && check == nil))) && mdbx.FixtureReservationLive(w.owner) == 0, "native lifetime %s %v", state, err)
 			if blocked {
 				busy := chunkEngine(t, raw, mdbx.EngineConcurrency, "close", -30778)
-				logicalMDBXAssert(t, !busy.ReopenRequired && busy.Diagnostic == "MDBX_BUSY: Another write transaction is running, or environment is already used while opening with MDBX_EXCLUSIVE flag" && (busy.Cause == nil) == (mode == 0), "busy primary %v", busy.Cause)
+				logicalMDBXAssert(t, !busy.ReopenRequired && busy.TreeObservation == nil && busy.Diagnostic == "MDBX_BUSY: Another write transaction is running, or environment is already used while opening with MDBX_EXCLUSIVE flag" && (busy.Cause == nil) == (mode == 0 && reason == ""), "busy primary %v", busy.Cause)
 				raw, result = busy.Cause, chunkBusy
 			}
 			switch {
+			case reason == "width":
+				checkChunkOld(t, out, chunkBusy, "")
+				get := chunkEngine(t, raw, mdbx.EngineIntegrity, "get", -30796)
+				logicalMDBXAssert(t, any(out.Cause) == any(get) && get.Diagnostic == "invalid tree native representation" && get.Cause != nil && get.TreeObservation == nil && !get.ReopenRequired && out.Site == "entry" && out.Role == mdbx.TreeRoleTargetCurrentV1 && out.Decision == "", "busy read %+v", out)
 			case check != nil:
 				check()
 			case mode == 9:
 				checkChunkOld(t, out, result, reason)
 				parts := genesisMDBXCauses(raw)
-				logicalMDBXAssert(t, arm == nil && observed == (reason != ""), "abort claim %t %v", observed, arm)
-				logicalMDBXAssert(t, len(parts) == 2 && parts[0].Error() == "IMAGE chunk planner decision" && any(out.Cause) == any(cause) && out.Decision == "", "joined abort %v", parts)
+				logicalMDBXAssert(t, arm == nil && observed == (reason != "") && len(parts) == 2 && parts[0].Error() == "IMAGE chunk planner decision" && any(out.Cause) == any(cause) && out.Decision == "", "joined abort %v observed %t arm %v", parts, observed, arm)
 				btfAbortResult(t, raw, 9, parts[0])
 			case mode == 10:
 				checkChunkOld(t, out, chunkBad, "")
@@ -573,10 +575,12 @@ func TestImageChunkFixtureLifetime(t *testing.T) {
 			}
 			dispose()
 			w.reopenClosed(t)
-			logicalMDBXAssert(t, !alias.IsValid() && reflect.DeepEqual(pre, w.image(t)), "lifetime changed image")
+			logicalMDBXAssert(t, !alias.IsValid() && !w.cfg.Session.IsValid(), "session revived")
+			verify()
 		})
 	}
 	lifetime(0, true, "CLOSE_BLOCKED", "")
+	lifetime(0, true, "CLOSE_BLOCKED", "width")
 	lifetime(9, false, "CLOSED", "")
 	lifetime(9, true, "CLOSE_BLOCKED", "")
 	lifetime(10, false, "POISONED_THREAD", "")
@@ -588,16 +592,14 @@ func TestImageChunkFixtureLifetime(t *testing.T) {
 }
 
 func TestImageChunkFixtureClaim(t *testing.T) {
-	holds := map[string]uint64{"funding": 154611183 - chunkOneBytes}
 	for _, name := range []string{"commit", "read", "funding", "panic", "cancel", "stale", "commit prefix", "read prefix"} {
 		t.Run(name, func(t *testing.T) {
 			name, _, prefix := strings.Cut(name, " ")
 			w, in := newChunkInput(t, chunkSeed()[:map[bool]int{true: 3, false: 1}[prefix]], "pruned", 1, true)
-			pre, alias, choice, window := w.image(t), *w.cfg.Session, w.cfg.Choice, w.cfg.Window
+			pre, alias, choice, window, hold := w.image(t), *w.cfg.Session, w.cfg.Choice, w.cfg.Window, map[string]uint64{"funding": 154611183 - chunkOneBytes}[name]
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			gctx := &imageEntryGuardCtx{Context: ctx, held: &w.view.held}
-			reads, protected, writes, aborts, polls, projected := 0, 0, 0, 0, 0, uint64(0)
+			gctx, reads, protected, writes, aborts, polls, projected := &imageEntryGuardCtx{Context: ctx, held: &w.view.held}, 0, 0, 0, 0, 0, uint64(0)
 			if name == "cancel" {
 				w.view.onProt, gctx.onErr = cancel, func() {
 					polls++
@@ -629,7 +631,7 @@ func TestImageChunkFixtureClaim(t *testing.T) {
 			}
 			func() {
 				defer func() { raised = recover() }()
-				_, arm = mdbx.FixturePairReadObservation(w.store, probe, func() { out = w.attempt(gctx, in, holds[name]) })
+				_, arm = mdbx.FixturePairReadObservation(w.store, probe, func() { out = w.attempt(gctx, in, hold) })
 			}()
 			w.retained(t, alias, w.initial, !claim, true, nil)
 			logicalMDBXAssert(t, reads == 6 && (protected > 0) == claim && aborts == 2 && choice == w.cfg.Choice && !choice.Excluded() && !w.cfg.Choice.Excluded() && ok && w.view.released(1) && !gctx.errUnderHold.Load() && mdbx.FixtureReservationLive(w.owner) == 0, "claim reads %d protected %d abort %d lifetime %t", reads, protected, aborts, ok)
@@ -646,8 +648,7 @@ func TestImageChunkFixtureClaim(t *testing.T) {
 			case "cancel", "stale":
 				checkChunkOld(t, out, map[string]string{"cancel": wantImageEntryCancellation, "stale": chunkStale}[name], "")
 				logicalMDBXAssert(t, name != "cancel" || polls == 2 && projected == chunkOneBytes, "cancel projection calls %d live %d outcome %+v", polls, projected, out)
-				cause := map[string]error{"cancel": context.Canceled, "stale": errImageEntryStaleView}[name]
-				logicalMDBXAssert(t, out.Err.Error() == "IMAGE chunk planner decision" && any(out.Err) != any(out.Cause) && any(out.Cause) == any(cause) && out.Decision == "", "guard refusal %+v", out)
+				logicalMDBXAssert(t, out.Err.Error() == "IMAGE chunk planner decision" && any(out.Err) != any(out.Cause) && any(out.Cause) == any(map[string]error{"cancel": context.Canceled, "stale": errImageEntryStaleView}[name]) && out.Decision == "", "guard refusal %+v", out)
 			}
 			logicalMDBXAssert(t, name == "commit" || name == "read" || reflect.DeepEqual(pre, w.image(t)) && (name == "panic" || writes == 0), "unexpected write")
 			if claim {
@@ -678,8 +679,7 @@ func TestImageChunkFixtureNativeGrant(t *testing.T) {
 	})
 	for _, n := range []int{1, 2} {
 		old, next := uint64(6*n-2), uint64(6*(n+1)-2)
-		g, normal := chunkGrant(3, old, next), chunkCredit()
-		const full = math.MaxUint64
+		g, normal, full := chunkGrant(3, old, next), chunkCredit(), uint64(math.MaxUint64)
 		grant := func(name string, oldBound, nextBound, passes, work, nativeBytes uint64) {
 			t.Run(fmt.Sprint(n, name), func(t *testing.T) {
 				w := newChunk(t, []UTXOImageEntry{chunkEntry(0), chunkEntry(4), chunkEntry(6), chunkEntry(7)}, map[bool]string{true: "archive", false: "pruned"}[name == "retry"])

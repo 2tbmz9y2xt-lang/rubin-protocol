@@ -870,7 +870,7 @@ func (c *imageChunkCall) unlock() {
 	}
 }
 
-// project separates this invocation's private acknowledgement from retained truth.
+// project separates private progress from retained truth. A direct recorded Get width error can localize damage to either target's counter, entry or leaf.
 func (c *imageChunkCall) project(ctx context.Context) {
 	o := &c.out
 	c.resolveCancellation(ctx)
