@@ -1121,11 +1121,18 @@ func TestBlockRetrySend(t *testing.T) {
 	}
 	t.Run("entry_canceled_skips_acquisition", func(t *testing.T) {
 		p, conn := blockRetryPeer(blockRetryService(t, nil), "block-retry-peer")
-		hookCtx := newImageHookCtx()
+		sent, hookCtx := make(chan bool, 1), newImageHookCtx()
+		defer func() { joinChannel(sent) }()
+		p.writeMu.Lock()
+		unlock := sync.OnceFunc(p.writeMu.Unlock)
+		defer unlock()
 		hookCtx.end(context.Canceled)
 		slot := &blockRetrySlot{hash: hash, deadline: time.Now().Add(blockRetryDeadline), ctx: blockRetryDoneCtx{imageHookCtx: hookCtx}}
-		got := p.sendBlockRetry(slot)
-		require(t, !got && slot.phase == blockRetryWaiting && conn.socketCalls() == [3]int{} && bodyMutexFree(&p.writeMu) && hookCtx.fullReadCounts() == [4]int64{0, 1, 0, 0}, "entry cancel: got=%v phase=%d calls=%v reads=%v", got, slot.phase, conn.socketCalls(), hookCtx.fullReadCounts())
+		go func() { sent <- p.sendBlockRetry(slot) }()
+		got := awaitImageResult(t, sent, "entry canceled while writer held")
+		sent = nil
+		require(t, !got && !bodyMutexFree(&p.writeMu) && slot.phase == blockRetryWaiting && conn.socketCalls() == [3]int{} && hookCtx.fullReadCounts() == [4]int64{0, 1, 0, 0}, "entry cancel: got=%v writeMuFree=%v phase=%d calls=%v reads=%v", got, bodyMutexFree(&p.writeMu), slot.phase, conn.socketCalls(), hookCtx.fullReadCounts())
+		unlock()
 		requireHealthyRetry(t, p, conn, "entry cancel")
 		requireReturned(t, lifecycleClose(p.service), "Close")
 	})

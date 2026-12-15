@@ -2030,11 +2030,19 @@ func testImageFailedWrite(t *testing.T) {
 				}
 				stall.release <- writeErr
 				requireImageResult(t, awaitImageResult(t, pending, "written request"), 1, 1, writeErr, "write with an end not applied")
-				retired, gotEnd := f.ended(inst)
 				failed := map[bool]int{false: 0, true: 1}[writeErr != nil]
+				wantOwners := imageOneInstance(1 - failed)
+				if writeErr != nil {
+					fresh := f.round(t, imageTestLimits(), 0)
+					requireImageResult(t, f.request(fresh, t.Context(), 0, 2), 2, 2, net.ErrClosed, "next request on session 0 after failed write")
+					f.requireAttemptKept(t, fresh, 0, 2)
+					requireEqual(t, f.conns[0].socketCalls(), [3]int{1, 1, 1}, "socket calls on session 0 after failed write and refusal")
+					wantOwners.ids = 2
+				}
+				retired, gotEnd := f.ended(inst)
 				require(t, retired == (failed == 1), "instance after the write: retired=%v, want %v", retired, failed == 1)
 				requireEqual(t, gotEnd, writeErr, "recorded end after the write")
-				f.requireOwners(t, round, 0, imageOneInstance(1-failed), "after the write")
+				f.requireOwners(t, round, 0, wantOwners, "after the write")
 				f.requireFault(t, 0, failed, map[int]string{0: "", 1: errImageScriptedWrite.Error()}[failed], "after the write")
 				if writeErr != nil {
 					req := f.lockRequester()

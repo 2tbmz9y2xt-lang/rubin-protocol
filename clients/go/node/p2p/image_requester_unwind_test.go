@@ -417,6 +417,8 @@ func testImageRefusalKeepsSiblingPending(t *testing.T) {
 		round.finishSend(inst, true, net.ErrClosed)
 		done++
 	}
+	requireImageResult(t, f.request(round, t.Context(), 0, 4), 4, 4, net.ErrClosed, "public request on failed session after finishSend")
+	f.requireAttemptKept(t, round, 0, 4)
 	require(t, pending() == [2]uint64{} && f.conns[0].socketCalls() == [3]int{1, 1, 0} && f.leases() == leases, "after finishSend: pending=%v calls=%v leases=%d, want [0 0], [1 1 0], %d", pending(), f.conns[0].socketCalls(), f.leases(), leases)
 	requireReturned(t, lifecycleClose(f.s), "Close")
 }
@@ -478,7 +480,9 @@ func testImageUnwindPending(t *testing.T, perPeer, inWrite bool) {
 		f.requireAttemptKept(t, round, 0, 5)
 		require(t, f.conns[0].socketCalls() == [3]int{2, 2, 0} && len(f.wires[0].bytes()) == wireHeaderSize, "after follow-up on session 0: calls=%v bytes=%d, want [2 2 0] and %d", f.conns[0].socketCalls(), len(f.wires[0].bytes()), wireHeaderSize)
 	} else if !perPeer {
-		f.requireFrames(t, 0, "holder A after its first write deadline unwound")
+		requireImageResult(t, f.request(round, t.Context(), 0, 5), 2, 5, nil, "next request on session 0 after first deadline unwind")
+		requireEqual(t, f.conns[0].socketCalls(), [3]int{3, 2, 0}, "socket calls on session 0 after first deadline unwind")
+		f.requireFrames(t, 0, "next request on session 0 after first deadline unwind", expectedImageQuery(2, 5))
 	}
 	f.requireFault(t, 0, 0, imageEarlierDiagnostic, "on holder A's session")
 	requireReturned(t, lifecycleClose(f.s), "Close")
