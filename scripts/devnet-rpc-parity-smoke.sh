@@ -89,6 +89,8 @@ cleanup() {
 }
 
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 start_bg() {
   local log_file="$1"
@@ -132,17 +134,23 @@ try:
         raise ValueError("non-positive bounds")
 except (IndexError, ValueError) as exc:
     raise SystemExit(f"invalid p2p_addr_for_pid args: {exc}")
-lsof, pdir, addr_re = shutil.which("lsof"), pathlib.Path(f"/proc/{pid}"), re.compile(r"^127\.0\.0\.1:([1-9][0-9]{0,4})$")
+lsof, ps_bin, pdir, addr_re = shutil.which("lsof"), shutil.which("ps"), pathlib.Path(f"/proc/{pid}"), re.compile(r"^127\.0\.0\.1:([1-9][0-9]{0,4})$")
 fd_dir, tcp_p, stat_p, deadline = pdir / "fd", pdir / "net/tcp", pdir / "stat", time.monotonic() + timeout
 def alive():
     try:
         os.kill(pid, 0)
-        raw = stat_p.read_text(encoding="utf-8", errors="replace") if stat_p.is_file() else ""
+        raw = stat_p.read_text(encoding="utf-8", errors="replace") if stat_p.is_file() else None
     except PermissionError:
         return True
     except OSError:
         return False
-    return (raw[raw.rfind(")") + 1:].split() or [""])[0] not in ("Z", "X") if ")" in raw else True
+    if raw is not None:
+        return (raw[raw.rfind(")") + 1:].split() or [""])[0] not in ("Z", "X") if ")" in raw else True
+    try:
+        pr = subprocess.run([ps_bin, "-o", "stat=", "-p", pid_s], text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False, timeout=2.0) if ps_bin else None
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    return True if pr is None or pr.returncode not in (0, 1) else (bool(pr.stdout.strip()) and not pr.stdout.strip().startswith(("Z", "X")))
 def ok(a):
     m = addr_re.fullmatch(a)
     return bool(m and int(m.group(1)) <= 65535 and a != rpc)

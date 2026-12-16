@@ -51,32 +51,12 @@ LAST_ERR=""
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
-assert_eq() {
-  [[ "$1" == "$2" ]] || fail "$3: expected '$2', got '$1'"
-}
-
-assert_ne() {
-  [[ "$1" != "$2" ]] || fail "$3: unexpected '$2'"
-}
-
-assert_contains() {
-  [[ "$1" == *"$2"* ]] || fail "$3: missing '$2' in '$1'"
-}
-
-assert_not_contains() {
-  [[ "$1" != *"$2"* ]] || fail "$3: unexpected '$2' in '$1'"
-}
-
-assert_file_absent() {
-  [[ ! -e "$1" ]] || fail "$2: unexpected file '$1'"
-}
-
-assert_line_count() {
-  local actual
-  [[ -f "$1" ]] || fail "$3: missing file '$1'"
-  actual="$(wc -l < "$1" | tr -d ' ')"
-  assert_eq "${actual}" "$2" "$3"
-}
+assert_eq() { [[ "$1" == "$2" ]] || fail "$3: expected '$2', got '$1'"; }
+assert_ne() { [[ "$1" != "$2" ]] || fail "$3: unexpected '$2'"; }
+assert_contains() { [[ "$1" == *"$2"* ]] || fail "$3: missing '$2' in '$1'"; }
+assert_not_contains() { [[ "$1" != *"$2"* ]] || fail "$3: unexpected '$2' in '$1'"; }
+assert_file_absent() { [[ ! -e "$1" ]] || fail "$2: unexpected file '$1'"; }
+assert_line_count() { local actual; [[ -f "$1" ]] || fail "$3: missing file '$1'"; actual="$(wc -l < "$1" | tr -d ' ')"; assert_eq "${actual}" "$2" "$3"; }
 
 build_cold_path() {
   local -a entries=()
@@ -125,26 +105,11 @@ host_has_rust() {
 
 run_in_env() {
   local out_file="${TMP_ROOT}/last.out" err_file="${TMP_ROOT}/last.err"
-  LAST_RC=0
-  if env -i "$@" >"${out_file}" 2>"${err_file}"; then
-    LAST_RC=0
-  else
-    LAST_RC=$?
-  fi
-  LAST_OUT="$(cat "${out_file}")"
-  LAST_ERR="$(cat "${err_file}")"
+  LAST_RC=0; env -i "$@" >"${out_file}" 2>"${err_file}" || LAST_RC=$?
+  LAST_OUT="$(cat "${out_file}")"; LAST_ERR="$(cat "${err_file}")"
 }
-
-run_with_env() {
-  local home_dir="$1" path_val="$2" openssl_prefix="$3"
-  shift 3
-  run_in_env "HOME=${home_dir}" "PATH=${path_val}" "GOCACHE=${GOCACHE_DIR}" \
-    "TMPDIR=${TMP_ROOT}" "RUBIN_OPENSSL_PREFIX=${openssl_prefix}" "$@"
-}
-
-run_cold_env() {
-  run_with_env "${COLD_HOME}" "${COLD_PATH}" "${HOST_OPENSSL_PREFIX}" "$@"
-}
+run_with_env() { local home_dir="$1" path_val="$2" openssl_prefix="$3"; shift 3; run_in_env "HOME=${home_dir}" "PATH=${path_val}" "GOCACHE=${GOCACHE_DIR}" "TMPDIR=${TMP_ROOT}" "RUBIN_OPENSSL_PREFIX=${openssl_prefix}" "$@"; }
+run_cold_env() { run_with_env "${COLD_HOME}" "${COLD_PATH}" "${HOST_OPENSSL_PREFIX}" "$@"; }
 
 assert_usage_refusal() {
   local label="$1" sentinel="$2"
@@ -772,7 +737,7 @@ EOF
 
 run_lock_box() {
   local art_dir="$1" fault="$2"; shift 2; chmod -R u+rwx -- "${art_dir}" 2>/dev/null || true; rm -rf -- "${art_dir}" "${LOCK_BUILD_LOG}" "${LOCK_CALL_LOG}"
-  run_cold_env "RUBIN_PROCESS_ARTIFACT_PARENT=${art_dir}" "LOCK_BUILD_LOG=${LOCK_BUILD_LOG}" "LOCK_CALL_LOG=${LOCK_CALL_LOG}" "LOCK_FAKE_BIN=${LOCK_FAKE_BIN}" "LOCK_FAKE_FAULT=${fault}" "$@"
+  run_with_env "${COLD_HOME}" "${LOCK_BIN_DIR}:${COLD_PATH}" "${HOST_OPENSSL_PREFIX}" "RUBIN_PROCESS_ARTIFACT_PARENT=${art_dir}" "LOCK_BUILD_LOG=${LOCK_BUILD_LOG}" "LOCK_CALL_LOG=${LOCK_CALL_LOG}" "LOCK_FAKE_BIN=${LOCK_FAKE_BIN}" "LOCK_FAKE_FAULT=${fault}" "LOCK_REAL_PY3=${LOCK_REAL_PY3}" "$@"
 }
 
 check_lock_call_log() {
@@ -791,26 +756,34 @@ if mode == "datadir":
     refs = [idx for idx, p in enumerate(live) if p[:2] == ["NODE", "contender_refused"]]
     tail = live[refs[-1] + 1:] if refs else []
     tip_i = next((idx for idx, p in enumerate(tail) if p[:3] == ["RPC", "GET", "/get_tip"]), -1)
+    snap_i = next((idx for idx, p in enumerate(tail) if p[:1] == ["SNAPSHOT"]), -1)
     term_i = next((idx for idx, p in enumerate(tail) if p[:2] == ["NODE", "sigterm"]), -1)
-    if not refs or tip_i < 0 or term_i < 0 or tip_i >= term_i or tail[tip_i][-2] != tail[term_i][-2]:
+    if not refs or not (0 <= tip_i < snap_i < term_i) or tail[tip_i][-2] != tail[term_i][-2]:
         raise SystemExit(f"invalid post-refusal live sequence: {tail}")
 else:
-    for suf in ("/fixtures/atomic-go-holder-go-writer-physical", "/fixtures/atomic-go-holder-go-writer-alias-alias"):
-        ev = [line.split("|") for line in lines if line.endswith(suf)]
+    for label in ("atomic-go-holder-go-writer", "atomic-go-holder-go-writer-alias"):
+        ev = [line.split("|") for line in lines if line.endswith((f"/fixtures/{label}-physical", f"/fixtures/{label}-alias"))]
         posts = [idx for idx, p in enumerate(ev) if p[:3] == ["RPC", "POST", "/mine_next"]]
         win = ev[posts[0]:posts[1] + 1] if len(posts) == 2 else []
         terms = [p[-2] for p in (ev[posts[1] + 1:] if len(posts) == 2 else []) if p[:2] == ["NODE", "sigterm"]]
-        if [tuple(p[:3]) for p in win] != [("RPC", "POST", "/mine_next"), ("RPC", "GET", "/get_tip"), ("RPC", "POST", "/mine_next")] or len({p[-2] for p in win}) != 1 or not terms or terms[0] != win[0][-2]:
-            raise SystemExit(f"{suf}: bad atomic writer sequence: {ev}")
+        seq = [tuple(p[:3]) if p[0] == "RPC" else (p[0],) for p in win]
+        if seq != [("RPC", "POST", "/mine_next"), ("RPC", "GET", "/get_tip"), ("SNAPSHOT",), ("RPC", "POST", "/mine_next")] or {p[-2] for p in win if p[0] == "RPC"} != {win[0][-2]} or not terms or terms[0] != win[0][-2]:
+            raise SystemExit(f"{label}: bad atomic writer sequence: {ev}")
 PY
 }
 
 test_storage_lock_parity_modes_and_faults() {
   local box="${TMP_ROOT}/lock-box" lock_script art_dir="${TMP_ROOT}/lock-art" bash_bin bad marker spec mode fault need
   local -a art_roots
-  LOCK_BUILD_LOG="${TMP_ROOT}/lock-build.log"; LOCK_CALL_LOG="${TMP_ROOT}/lock-call.log"; LOCK_FAKE_BIN="${TMP_ROOT}/lock-fake-bin.py"
+  LOCK_BIN_DIR="${box}/bin"; LOCK_REAL_PY3="$(type -P python3)"; LOCK_BUILD_LOG="${TMP_ROOT}/lock-build.log"; LOCK_CALL_LOG="${TMP_ROOT}/lock-call.log"; LOCK_FAKE_BIN="${TMP_ROOT}/lock-fake-bin.py"
   lock_script="${box}/scripts/test_node_storage_lock_parity.sh"; bash_bin="$(type -P bash)"
-  mkdir -p "${box}/scripts"; cp "${REPO_ROOT}/scripts/test_node_storage_lock_parity.sh" "${REPO_ROOT}/scripts/devnet-process-common.sh" "${box}/scripts/"; chmod +x "${lock_script}"
+  mkdir -p "${box}/scripts" "${LOCK_BIN_DIR}"; cp "${REPO_ROOT}/scripts/test_node_storage_lock_parity.sh" "${REPO_ROOT}/scripts/devnet-process-common.sh" "${box}/scripts/"; chmod +x "${lock_script}"
+  cat >"${LOCK_BIN_DIR}/python3" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ -z "${LOCK_CALL_LOG:-}" || $# -ne 2 || "${1:-}" != "-" || "${2:-}" != *"/fixtures/"* ]] || printf 'SNAPSHOT|%s\n' "$2" >>"${LOCK_CALL_LOG}"
+exec "${LOCK_REAL_PY3}" "$@"
+EOF
   cat >"${box}/scripts/dev-env.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -822,7 +795,7 @@ case "${tool}" in
   *) exit 2 ;;
 esac
 EOF
-  chmod +x "${box}/scripts/dev-env.sh"
+  chmod +x "${box}/scripts/dev-env.sh" "${LOCK_BIN_DIR}/python3"
   cat >"${LOCK_FAKE_BIN}" <<'PY'
 #!/usr/bin/env python3
 import base64, binascii, errno, fcntl, http.server, json, os, pathlib, signal, stat, sys, time
@@ -1052,11 +1025,12 @@ PY
 
 run_rpc_box() {
   local fault="$1"; shift; rm -rf -- "${RPC_BUILD_LOG}" "${RPC_CALL_LOG}" "${RPC_STATE_DIR}"; mkdir -p "${RPC_STATE_DIR}"
-  run_with_env "${COLD_HOME}" "${RPC_BIN_DIR}:${COLD_PATH}" "${HOST_OPENSSL_PREFIX}" "RPC_BUILD_LOG=${RPC_BUILD_LOG}" "RPC_CALL_LOG=${RPC_CALL_LOG}" "RPC_STATE_DIR=${RPC_STATE_DIR}" "RPC_FAKE_BIN=${RPC_FAKE_BIN}" "RPC_FAKE_FAULT=${fault}" "$@"
+  run_with_env "${COLD_HOME}" "${RPC_BOX_PATH}" "${HOST_OPENSSL_PREFIX}" "RPC_BUILD_LOG=${RPC_BUILD_LOG}" "RPC_CALL_LOG=${RPC_CALL_LOG}" "RPC_STATE_DIR=${RPC_STATE_DIR}" "RPC_FAKE_BIN=${RPC_FAKE_BIN}" "RPC_FAKE_FAULT=${fault}" "$@"
 }
 test_rpc_smoke_modes_and_faults() {
-  local box="${TMP_ROOT}/rpc-box" rpc_script rpc_tmp="${TMP_ROOT}/rpc-invalid-tmp" bash_bin bad spec fault need
-  RPC_BIN_DIR="${box}/bin"; RPC_BUILD_LOG="${TMP_ROOT}/rpc-build.log"; RPC_CALL_LOG="${TMP_ROOT}/rpc-call.log"; RPC_STATE_DIR="${TMP_ROOT}/rpc-state"; RPC_FAKE_BIN="${TMP_ROOT}/rpc-fake-bin.py"
+  local box="${TMP_ROOT}/rpc-box" rpc_script rpc_tmp="${TMP_ROOT}/rpc-invalid-tmp" bash_bin bad spec fault need t0 log_text tag role p no_lsof_path entry
+  local -a path_entries=()
+  RPC_BIN_DIR="${box}/bin"; RPC_BOX_PATH="${RPC_BIN_DIR}:${COLD_PATH}"; RPC_BUILD_LOG="${TMP_ROOT}/rpc-build.log"; RPC_CALL_LOG="${TMP_ROOT}/rpc-call.log"; RPC_STATE_DIR="${TMP_ROOT}/rpc-state"; RPC_FAKE_BIN="${TMP_ROOT}/rpc-fake-bin.py"
   rpc_script="${box}/scripts/devnet-rpc-parity-smoke.sh"; bash_bin="$(type -P bash)"
   mkdir -p "${box}/scripts" "${RPC_BIN_DIR}" "${box}/clients/rust/target/debug"
   cp "${REPO_ROOT}/scripts/devnet-rpc-parity-smoke.sh" "${rpc_script}"; chmod +x "${rpc_script}"
@@ -1074,6 +1048,7 @@ EOF
   cat >"${RPC_BIN_DIR}/lsof" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+[[ "${RPC_FAKE_FAULT:-}" != "receiver_exits" ]] || exit 1
 pid=""; while [[ $# -gt 0 ]]; do [[ "$1" != "-p" ]] || pid="${2:-}"; shift; done
 rpc_addr="$(cat "${RPC_STATE_DIR}/peer-${pid}.txt")"; port="${rpc_addr##*:}"
 p1=19111; [[ "${port}" != "19111" ]] || p1=19112; p2=19113; [[ "${port}" != "19113" ]] || p2=19114
@@ -1112,6 +1087,7 @@ try:
         log(f"RECEIVER_EMPTY|{0 if os.listdir(dd) else 1}")
         P(dd, "receiver.flag").write_text("ok", encoding="utf-8")
     with socket.create_server(("127.0.0.1", 0)) as sock:
+        sock.settimeout(60.0)
         addr = f"127.0.0.1:{sock.getsockname()[1]}"
         if role == "receiver":
             (SD / f"peer-{os.getpid()}.txt").write_text(addr, encoding="utf-8")
@@ -1119,10 +1095,15 @@ try:
             (SD / "reopened.flag").write_text("1", encoding="utf-8")
         banner = next(SD.glob("peer-*.txt")).read_text(encoding="utf-8") if (role == "reopen" and FAULT == "reopen_same_rpc") else addr
         log(f"NODE|{role}|{addr}|{peer}")
+        log(f"PID|{role}|{os.getpid()}")
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
         if "rust" in P(__file__).name:
             print(f"p2p: listening=127.0.0.1:{19111 if sock.getsockname()[1] != 19111 else 19112}", flush=True)
         print(f"rpc: listening={banner}", flush=True)
+        if FAULT == "receiver_exits" and role == "receiver":
+            sys.exit(1)
+        if FAULT == "cancel_sigterm" and role == "donor":
+            os.kill(os.getppid(), signal.SIGTERM)
         while True:
             conn, _ = sock.accept()
             with conn:
@@ -1169,12 +1150,35 @@ exp = [nd.get("reopen"), nd.get("receiver")]
 if "RECEIVER_EMPTY|1" not in ls or None in exp or exp[0] == exp[1] or not dp or dp[0] == nd["receiver"] or [ln.split("=", 1)[1] for ln in ls if ln.startswith("TXGEN|--submit-to=")] != exp or [p[2] for p in ps if p[0] == "METRICS"] != exp:
     raise SystemExit(f"unexpected call log: {ls}")
 PY
-  for spec in "receiver_hash_mismatch|tip mismatch:" "both_reopen_hash_changed|tip changed after Go reopen:" "receiver_missing_accepted|accepted submit counter" "receiver_mempool_zero|mempool metric" "receiver_dup_metric|mempool metric" "receiver_prefixed_metric|mempool metric" "reopen_same_rpc|reused peer RPC address" "ambiguous_p2p|ambiguous p2p listen addresses"; do
-    fault="${spec%%|*}"; need="${spec#*|}"; run_rpc_box "${fault}" "${DEV_ENV}" --go -- "${rpc_script}"
+  for spec in "receiver_hash_mismatch|tip mismatch:" "both_reopen_hash_changed|tip changed after Go reopen:" "receiver_missing_accepted|accepted submit counter" "receiver_mempool_zero|mempool metric" "receiver_dup_metric|mempool metric" "receiver_prefixed_metric|mempool metric" "reopen_same_rpc|reused peer RPC address" "ambiguous_p2p|ambiguous p2p listen addresses" "receiver_exits|exited before p2p listen address resolved"; do
+    fault="${spec%%|*}"; need="${spec#*|}"; t0="${SECONDS}"; run_rpc_box "${fault}" "${DEV_ENV}" --go -- "${rpc_script}"
     assert_eq "${LAST_RC}" "1" "rpc fault ${fault} exit status"; assert_contains "${LAST_ERR}" "${need}" "rpc fault ${fault} stderr"
     assert_not_contains "${LAST_ERR}" "Traceback" "rpc fault ${fault} omits traceback"; assert_not_contains "${LAST_OUT}" "PASS: Go devnet RPC smoke matched tip" "rpc fault ${fault} omits pass banner"
-    [[ "${fault}" != "ambiguous_p2p" ]] || assert_not_contains "$(cat "${RPC_CALL_LOG}")" "NODE|donor|" "ambiguous_p2p stops before donor"
+    [[ "${fault}" != "ambiguous_p2p" && "${fault}" != "receiver_exits" ]] || assert_not_contains "$(cat "${RPC_CALL_LOG}")" "NODE|donor|" "${fault} stops before donor"
+    [[ "${fault}" != "receiver_exits" ]] || (( SECONDS - t0 <= 15 )) || fail "receiver_exits did not fail fast ($((SECONDS - t0))s)"
   done
+  run_rpc_box "cancel_sigterm" "${DEV_ENV}" --go -- "${rpc_script}"
+  assert_eq "${LAST_RC}" "143" "cancel_sigterm exit status"; assert_not_contains "${LAST_OUT}" "PASS:" "cancel_sigterm omits pass banner"
+  log_text="$(cat "${RPC_CALL_LOG}")"; assert_contains "${log_text}" "PID|receiver|" "cancel_sigterm logs receiver pid"; assert_contains "${log_text}" "PID|donor|" "cancel_sigterm logs donor pid"
+  while IFS='|' read -r tag role p; do
+    [[ "${tag}" == "PID" ]] || continue
+    [[ "${p}" =~ ^[0-9]+$ ]] || fail "cancel_sigterm logged invalid ${role} pid: ${p}"
+    if kill -0 "${p}" 2>/dev/null; then kill "${p}" 2>/dev/null || true; fail "cancel_sigterm left ${role} pid ${p} alive"; fi
+  done <"${RPC_CALL_LOG}"
+  if [[ ! -d /proc/$$ ]]; then
+    no_lsof_path=""; IFS=':' read -r -a path_entries <<< "${COLD_PATH}"
+    if [[ ${#path_entries[@]} -gt 0 ]]; then
+      for entry in "${path_entries[@]}"; do
+        [[ -n "${entry}" && "${entry%/}" != "/usr/sbin" && ! -x "${entry}/lsof" ]] || continue
+        no_lsof_path="${no_lsof_path:+${no_lsof_path}:}${entry}"
+      done
+    fi
+    [[ -n "${no_lsof_path}" ]] || fail "no_lsof_path is empty"
+    (PATH="${no_lsof_path}"; hash -r; ! command -v lsof >/dev/null 2>&1) || fail "no_lsof_path still resolves lsof"
+    RPC_BOX_PATH="${no_lsof_path}"; run_rpc_box "" "RUBIN_GO_ONLY=1" "${rpc_script}"; RPC_BOX_PATH="${RPC_BIN_DIR}:${COLD_PATH}"
+    assert_eq "${LAST_RC}" "1" "no-lsof probe exit status"; assert_contains "${LAST_ERR}" "unavailable socket ownership evidence" "no-lsof probe stderr"
+    assert_not_contains "${LAST_OUT}" "PASS:" "no-lsof probe omits pass banner"; assert_not_contains "$(cat "${RPC_CALL_LOG}")" "NODE|donor|" "no-lsof probe stops before donor"
+  fi
   run_rpc_box "" "RUBIN_GO_ONLY=" "${rpc_script}"
   assert_eq "${LAST_RC}" "0" "dual-mode rpc baseline exit status"; assert_contains "${LAST_OUT}" "PASS: Go/Rust devnet RPC parity smoke matched tip" "dual-mode rpc pass banner"; assert_contains "$(cat "${RPC_BUILD_LOG}")" "dual|cargo|rubin-node" "dual-mode rpc builds rust"
 }
