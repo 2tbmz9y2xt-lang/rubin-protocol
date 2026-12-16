@@ -115,10 +115,61 @@ def build_tools() -> Tuple[pathlib.Path, pathlib.Path]:
     return go_cli, rust_cli
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-JSON constant: {token}")
+
+
+def _reject_dup_json_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key: {_safe_text(k)}")
+        out[k] = v
+    return out
+
+
+MAX_JSON_DEPTH = 256
+
+
+def _exceeds_nesting_depth(root: Any, limit: int = MAX_JSON_DEPTH) -> bool:
+    stack: List[Tuple[Any, int]] = [(root, 0)]
+    while stack:
+        obj, depth = stack.pop()
+        if isinstance(obj, dict):
+            children = obj.values()
+        elif isinstance(obj, (list, tuple, set)):
+            children = obj
+        else:
+            continue
+        if depth + 1 > limit:
+            return True
+        for val in children:
+            stack.append((val, depth + 1))
+    return False
+
+
+def _loads_strict_json(text: str) -> Any:
+    parsed = json.loads(text, parse_constant=_reject_json_constant, object_pairs_hook=_reject_dup_json_keys)
+    if _exceeds_nesting_depth(parsed):
+        raise ValueError(f"JSON nesting exceeds max depth {MAX_JSON_DEPTH}")
+    return parsed
+
+
+def _decode_tool_json(tool_path: pathlib.Path, raw: bytes) -> Dict[str, Any]:
+    try:
+        out = raw.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise RuntimeError(f"tool returned non-utf8: {tool_path}: {e}")
+    try:
+        return _loads_strict_json(out)
+    except (json.JSONDecodeError, ValueError, RecursionError) as e:
+        raise RuntimeError(f"tool returned non-json: {tool_path}\n{_safe_repr(out[:200])}\n{e}")
+
+
 def call_tool(tool_path: pathlib.Path, req: Dict[str, Any]) -> Dict[str, Any]:
     try:
-        payload = (json.dumps(req) + "\n").encode("utf-8")
-    except (TypeError, ValueError) as e:
+        payload = (json.dumps(req, allow_nan=False) + "\n").encode("utf-8")
+    except (TypeError, ValueError, RecursionError, UnicodeEncodeError) as e:
         raise RuntimeError(f"tool request encode failed: {tool_path}: {e}")
     try:
         p = subprocess.run(  # nosec B603
@@ -133,11 +184,7 @@ def call_tool(tool_path: pathlib.Path, req: Dict[str, Any]) -> Dict[str, Any]:
     if p.returncode != 0:
         stderr = p.stderr.decode("utf-8", errors="replace")
         raise RuntimeError(f"tool failed: {tool_path} rc={p.returncode} stderr={stderr}")
-    out = p.stdout.decode("utf-8", errors="replace")
-    try:
-        return json.loads(out)
-    except (json.JSONDecodeError, ValueError) as e:
-        raise RuntimeError(f"tool returned non-json: {tool_path}\n{out}\n{e}")
+    return _decode_tool_json(tool_path, p.stdout)
 
 
 def normalize_suite_ids_field(resp: Dict[str, Any]) -> Any:
@@ -490,10 +537,20 @@ MAX_U128_DIGITS = len(str(MAX_U128))
 ABSENT = object()
 
 
-def _safe_repr(val: Any) -> str:
+def _safe_text(val: str) -> str:
     try:
-        return repr(val)
-    except ValueError:
+        val.encode("utf-8")
+        return val
+    except UnicodeEncodeError:
+        return val.encode("ascii", "backslashreplace").decode("ascii")
+
+
+def _safe_repr(val: Any) -> str:
+    if _exceeds_nesting_depth(val):
+        return f"<{type(val).__name__}>"
+    try:
+        return _safe_text(repr(val))
+    except (ValueError, RecursionError):
         return f"<int bit_length={val.bit_length()}>" if type(val) is int else f"<{type(val).__name__}>"
 
 
@@ -513,7 +570,7 @@ def _exact_uint_int(value: int, problems: List[str], ctx: str) -> Optional[int]:
 
 def _exact_uint_str(value: str, problems: List[str], ctx: str) -> Optional[int]:
     if not CANONICAL_DECIMAL.match(value):
-        problems.append(f"{ctx}: not a canonical unsigned decimal value: {value!r}")
+        problems.append(f"{ctx}: not a canonical unsigned decimal value: {_safe_repr(value)}")
         return None
     parsed = _parse_u128_decimal(value)
     if parsed is None:
@@ -1871,7 +1928,7 @@ def validate_vector(
                     ts[-1] = ts[-2] + last_jump
                 req["window_timestamps"] = ts
             else:
-                return [f"{gate}/{v.get('id','?')}: unknown window_pattern.mode={mode}"]
+                return [f"{gate}/{v.get('id','?')}: unknown window_pattern.mode={_safe_text(mode)}"]
     elif op == "block_basic_check":
         block_hex = v.get("block_hex")
         if not block_hex and gate == "CV-WEIGHT":
@@ -2961,8 +3018,23 @@ GO_SIMPLE_OP_RULES: Dict[str, Tuple[Tuple[str, str, str], ...]] = {
 }
 
 
+def _is_valid_go_ident(val: Any) -> bool:
+    if not isinstance(val, str) or not val or any(ch in val for ch in "\t\n\r\x00"):
+        return False
+    try:
+        val.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def inventory_pairs_sha256(pairs: List[Tuple[str, str]]) -> str:
-    return hashlib.sha256("".join(f"{gate}\t{vid}\n" for gate, vid in pairs).encode("utf-8")).hexdigest()
+    parts: List[str] = []
+    for gate, vid in pairs:
+        if not _is_valid_go_ident(gate) or not _is_valid_go_ident(vid):
+            raise ValueError(f"invalid identity pair ({ascii(gate)}, {ascii(vid)})")
+        parts.append(f"{gate}\t{vid}\n")
+    return hashlib.sha256("".join(parts).encode("utf-8")).hexdigest()
 
 
 def load_go_fixtures(fixtures_dir: Optional[pathlib.Path] = None) -> List[LoadedFixture]:
@@ -2970,11 +3042,11 @@ def load_go_fixtures(fixtures_dir: Optional[pathlib.Path] = None) -> List[Loaded
     loaded: List[LoadedFixture] = []
     for path in sorted(base_dir.glob("CV-*.json")):
         raw = path.read_bytes()
-        parsed = json.loads(raw.decode("utf-8"))
+        parsed = _loads_strict_json(raw.decode("utf-8"))
         if not isinstance(parsed, dict):
-            raise ValueError(f"{path.name}: fixture root must be JSON object")
+            raise ValueError(f"{_safe_text(path.name)}: fixture root must be JSON object")
         if "gate" in parsed and not isinstance(parsed["gate"], str):
-            raise ValueError(f"{path.name}: fixture gate must be string")
+            raise ValueError(f"{_safe_text(path.name)}: fixture gate must be string")
         loaded.append(LoadedFixture(path.name, hashlib.sha256(raw).hexdigest(), parsed))
     return loaded
 
@@ -2982,14 +3054,14 @@ def load_go_fixtures(fixtures_dir: Optional[pathlib.Path] = None) -> List[Loaded
 def check_review_inventory_manifest(loaded: List[LoadedFixture]) -> List[str]:
     seen = {item.filename: item.sha256 for item in loaded}
     problems = [f"inventory {fn}: expected sha256={sha} got={seen.get(fn)}" for fn, sha in sorted(GO_REVIEW_INVENTORY_SHA256.items()) if seen.get(fn) != sha]
-    problems.extend(f"inventory {fn}: unlisted fixture file" for fn in sorted(set(seen) - set(GO_REVIEW_INVENTORY_SHA256)))
+    problems.extend(f"inventory {_safe_text(fn)}: unlisted fixture file" for fn in sorted(set(seen) - set(GO_REVIEW_INVENTORY_SHA256)))
     return problems
 
 
 def _verify_covered_source(source_file: str, source_sha256: str, expected_file: str, prefix: str) -> Optional[str]:
     pinned = GO_REVIEW_INVENTORY_SHA256.get(expected_file)
     if not pinned or source_file != expected_file or source_sha256 != pinned:
-        return f"{prefix}: source binding mismatch expected={expected_file}@{pinned} got={source_file}@{source_sha256}"
+        return f"{prefix}: source binding mismatch expected={expected_file}@{pinned} got={_safe_text(source_file)}@{_safe_text(source_sha256)}"
     return None
 
 
@@ -2998,7 +3070,7 @@ def _verify_stale_negative_row(gate: str, vid: str, v: Dict[str, Any], source_fi
     if entry is None:
         return set(), []
     expected_file, pinned_fields = entry
-    prefix = f"{gate}/{vid}"
+    prefix = f"{_safe_text(gate)}/{_safe_text(vid)}"
     err = _verify_covered_source(source_file, source_sha256, expected_file, prefix)
     if err is not None:
         return set(), [err]
@@ -3010,7 +3082,7 @@ def _lookup_go_supplement(gate: str, vid: str, source_file: str, source_sha256: 
     entry = GO_SUPPLEMENTS.get((gate, vid))
     if entry is None:
         return {}
-    err = _verify_covered_source(source_file, source_sha256, entry[0], f"{gate}/{vid}")
+    err = _verify_covered_source(source_file, source_sha256, entry[0], f"{_safe_text(gate)}/{_safe_text(vid)}")
     if err is not None:
         problems.append(err)
         return {}
@@ -3071,12 +3143,12 @@ def _parse_expected(kind: str, raw: Any, prefix: str, field: str, problems: List
 def _extract_field_source(v: Dict[str, Any], supp: Dict[str, Any], resp_key: str, expect_keys: Tuple[str, ...], prefix: str, problems: List[str]) -> Tuple[Any, Set[str]]:
     present = [k for k in expect_keys if k in v]
     if len(present) > 1:
-        problems.append(f"{prefix}: conflicting alias keys {', '.join(present)}")
+        problems.append(f"{prefix}: conflicting alias keys {', '.join(map(_safe_text, present))}")
         return ABSENT, set(present)
     if present:
         key = present[0]
         if resp_key in supp:
-            problems.append(f"{prefix}: conflicting fixture and supplement key {resp_key}")
+            problems.append(f"{prefix}: conflicting fixture and supplement key {_safe_text(resp_key)}")
             return ABSENT, {key}
         return v[key], {key}
     return (supp[resp_key], set()) if resp_key in supp else (ABSENT, set())
@@ -3278,12 +3350,12 @@ def _resolve_expected_err(op: str, v: Dict[str, Any], supp: Dict[str, Any], expe
 
 def _check_unconsumed_expect_keys(v: Dict[str, Any], consumed: Set[str], prefix: str, problems: List[str]) -> None:
     skip = consumed | _INPUT_EXPECTED_KEYS | {"expect_ok"}
-    problems.extend(f"{prefix}: unsupported expectation key {k}" for k in sorted(v) if k not in skip and (k.startswith("expect_") or k.startswith("expected_")))
+    problems.extend(f"{prefix}: unsupported expectation key {_safe_text(k)}" for k in sorted(v) if k not in skip and (k.startswith("expect_") or k.startswith("expected_")))
 
 
 def resolve_go_expectation(gate: str, v: Dict[str, Any], source_file: str, source_sha256: str) -> Tuple[Optional[GoExpectation], List[str]]:
     vid = str(v.get("id", "?"))
-    prefix = f"{gate}/{vid}"
+    prefix = f"{_safe_text(gate)}/{_safe_text(vid)}"
     op = normalized_vector_op(gate, v)
     if op not in _ALL_GO_OPS:
         return None, [f"{prefix}: unsupported or missing op {_safe_repr(op)}"]
@@ -3317,10 +3389,10 @@ def _chk_u128_str(got: Any, expected: int, prefix: str, key: str) -> Optional[st
     if not isinstance(got, str):
         return f"{prefix}: {key} expected canonical decimal string, got {_safe_repr(got)}"
     if not CANONICAL_DECIMAL.match(got):
-        return f"{prefix}: {key} non-canonical decimal string: {got!r}"
+        return f"{prefix}: {key} non-canonical decimal string: {_safe_repr(got)}"
     parsed = _parse_u128_decimal(got)
     if parsed is None:
-        return f"{prefix}: {key} exceeds u128: {got!r}"
+        return f"{prefix}: {key} exceeds u128: {_safe_repr(got)}"
     return f"{prefix}: {key} expected={expected} got={got}" if parsed != expected else None
 
 
@@ -3345,9 +3417,9 @@ def _chk_b64_u8_ordered(got: Any, expected: List[int], prefix: str, key: str) ->
     try:
         decoded = base64.b64decode(got.encode("ascii"), validate=True)
     except (UnicodeEncodeError, binascii.Error, ValueError):
-        return f"{prefix}: {key} invalid base64 string: {got!r}"
+        return f"{prefix}: {key} invalid base64 string: {_safe_repr(got)}"
     if base64.b64encode(decoded).decode("ascii") != got:
-        return f"{prefix}: {key} non-canonical base64 string: {got!r}"
+        return f"{prefix}: {key} non-canonical base64 string: {_safe_repr(got)}"
     actual = list(decoded)
     return f"{prefix}: {key} expected={expected} got={actual}" if actual != expected else None
 
@@ -3373,7 +3445,7 @@ def _check_present_go_field(resp: Dict[str, Any], actual_key: str, spec: GoField
     err = _check_value(spec.kind, resp[actual_key], spec.expected, prefix, actual_key)
     if err is not None:
         return err
-    return f"{prefix}: {actual_key} violated inequality with {spec.not_equal!r}" if (spec.not_equal is not None and resp[actual_key] == spec.not_equal) else None
+    return f"{prefix}: {actual_key} violated inequality with {_safe_repr(spec.not_equal)}" if (spec.not_equal is not None and resp[actual_key] == spec.not_equal) else None
 
 
 def _check_one_go_field(resp: Dict[str, Any], spec: GoFieldSpec, prefix: str) -> Tuple[Optional[str], Optional[str]]:
@@ -3392,7 +3464,7 @@ def _check_extra_go_key(key: str, val: Any, allow_diagnostics: bool, prefix: str
         return None if isinstance(val, dict) else f"{prefix}: diagnostics expected object, got {_safe_repr(val)}"
     if key in GO_UNCONDITIONAL_ZERO_KEYS:
         return None if (type(val) is int and val == 0) else f"{prefix}: unexpected non-zero {key}={_safe_repr(val)}"
-    return f"{prefix}: unexpected key {key}"
+    return f"{prefix}: unexpected key {_safe_text(key)}"
 
 
 def _check_unexpected_go_keys(resp: Dict[str, Any], checked_keys: Set[str], allow_diagnostics: bool, prefix: str) -> List[str]:
@@ -3412,7 +3484,7 @@ def _check_go_ok_and_err(resp: Dict[str, Any], expectation: GoExpectation, prefi
 
 
 def validate_go_response(gate: str, vid: str, resp: Any, expectation: GoExpectation) -> List[str]:
-    prefix = f"{gate}/{vid}"
+    prefix = f"{_safe_text(gate)}/{_safe_text(vid)}"
     if not isinstance(resp, dict):
         return [f"{prefix}: response must be JSON object, got {type(resp).__name__}"]
     header_err = _check_go_ok_and_err(resp, expectation, prefix)
@@ -3443,15 +3515,15 @@ def _dispatch_and_validate_go_vector(gate: str, v: Dict[str, Any], req: Dict[str
     if exp_problems or expectation is None:
         return exp_problems
     try:
-        json.dumps(req)
-    except (TypeError, ValueError) as exc:
-        return [f"{gate}/{vid}: request build failed: {exc}"]
+        json.dumps(req, allow_nan=False)
+    except (TypeError, ValueError, RecursionError, UnicodeEncodeError) as exc:
+        return [f"{_safe_text(gate)}/{_safe_text(vid)}: request build failed: {_safe_text(str(exc))}"]
     if ctx is not None:
         ctx.dispatched.append((gate, vid))
     try:
         go_resp = call_tool(go_cli, req)
     except (RuntimeError, OSError) as exc:
-        return [f"{gate}/{vid}: dispatch failed: {exc}"]
+        return [f"{_safe_text(gate)}/{_safe_text(vid)}: dispatch failed: {_safe_text(str(exc))}"]
     problems = validate_go_response(gate, vid, go_resp, expectation)
     if not problems and ctx is not None:
         ctx.completed.append((gate, vid))
@@ -3475,7 +3547,7 @@ def _validate_go_only_flag_tokens(ap: argparse.ArgumentParser, raw_args: List[st
             continue
         flag = tok.split("=", 1)[0]
         if flag not in _GO_ONLY_FLAGS:
-            ap.error(f"unrecognized or abbreviated option in --go-only mode: {flag}")
+            ap.error(f"unrecognized or abbreviated option in --go-only mode: {_safe_text(flag)}")
         if flag in seen:
             ap.error(f"duplicate {flag} flag")
         seen.add(flag)
@@ -3503,12 +3575,13 @@ def _parse_cli_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 
 def _append_fixture_pairs(gate: str, vectors: List[Any], planned: List[Tuple[str, str]], seen: Set[Tuple[str, str]], problems: List[str]) -> None:
     for idx, v in enumerate(vectors):
-        if not isinstance(v, dict) or not isinstance(v.get("id"), str) or not v["id"]:
-            problems.append(f"{gate}/#{idx}: missing or invalid vector id")
+        vid = v.get("id") if isinstance(v, dict) else None
+        if not _is_valid_go_ident(vid):
+            problems.append(f"{gate}/#{idx}: missing or invalid vector id ({ascii(vid)})")
             continue
-        pair = (gate, v["id"])
+        pair = (gate, vid)
         if pair in seen:
-            problems.append(f"{gate}/{v['id']}: duplicate fixture identity")
+            problems.append(f"{gate}/{vid}: duplicate fixture identity")
             continue
         seen.add(pair)
         planned.append(pair)
@@ -3518,8 +3591,8 @@ def _collect_planned_pairs(selected: List[LoadedFixture]) -> Tuple[List[Tuple[st
     planned, seen, problems = [], set(), []
     for item in selected:
         gate, vectors = item.data.get("gate"), item.data.get("vectors")
-        if not isinstance(gate, str) or not gate or not isinstance(vectors, list):
-            problems.append(f"{item.filename}: invalid fixture structure")
+        if not _is_valid_go_ident(gate) or not isinstance(vectors, list):
+            problems.append(f"{_safe_text(item.filename)}: invalid fixture structure ({ascii(gate)})")
             continue
         _append_fixture_pairs(gate, vectors, planned, seen, problems)
     return planned, problems
@@ -3537,11 +3610,11 @@ def _filter_loaded_by_selected(loaded: List[LoadedFixture], selected_raw: List[D
 def _select_go_fixtures(loaded: List[LoadedFixture], requested: Optional[List[str]]) -> Tuple[List[LoadedFixture], List[Tuple[str, str]], List[str]]:
     selected_raw, retired_req, unknown = select_requested_fixtures([item.data for item in loaded], requested)
     if unknown:
-        return [], [], [f"unknown gate(s): {', '.join(unknown)}"]
+        return [], [], [f"unknown gate(s): {', '.join(map(_safe_text, unknown))}"]
     selected = _filter_loaded_by_selected(loaded, selected_raw)
     retired = _find_retired_gates(selected, retired_req)
     if retired:
-        return [], [], [f"retired gate(s) not allowed in --go-only mode: {', '.join(sorted(retired))}"]
+        return [], [], [f"retired gate(s) not allowed in --go-only mode: {', '.join(map(_safe_text, sorted(retired)))}"]
     planned, pair_problems = _collect_planned_pairs(selected)
     if pair_problems:
         return [], [], pair_problems
@@ -3590,9 +3663,9 @@ def _execute_go_fixture(item: LoadedFixture, expectations: Dict[Tuple[str, str],
         dispatched_before = len(dispatched)
         try:
             vec_problems, skipped = normalize_validation_result(validate_vector(gate, v, go_cli, None, vectors_by_id, go_only=True, go_context=ctx))
-        except (KeyError, ValueError, TypeError) as exc:
+        except (KeyError, ValueError, TypeError, OverflowError, RecursionError) as exc:
             stage = "response validation" if len(dispatched) > dispatched_before else "request build"
-            problems.append(f"{gate}/{vid}: {stage} failed: {exc}")
+            problems.append(f"{gate}/{vid}: {stage} failed: {_safe_text(str(exc))}")
             continue
         problems.extend(vec_problems)
         if skipped:
@@ -3602,7 +3675,7 @@ def _execute_go_fixture(item: LoadedFixture, expectations: Dict[Tuple[str, str],
 
 def _print_go_failures(problems: List[str], total: int) -> int:
     for p in problems:
-        print("FAIL", p)
+        print("FAIL", _safe_text(p))
     print(f"FAILED: {len(problems)} problems across {total} vectors")
     return 1
 
@@ -3613,13 +3686,13 @@ def _prepare_go_run(args: argparse.Namespace) -> Tuple[List[LoadedFixture], List
         return [], [], {}, 1
     try:
         loaded = load_go_fixtures()
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
-        print(f"FAIL fixture load: {exc}")
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+        print(f"FAIL fixture load: {_safe_text(str(exc))}")
         return [], [], {}, 1
     selected, planned, sel_problems = _select_go_fixtures(loaded, args.only_gates)
     if sel_problems:
         for p in sel_problems:
-            print("FAIL", p)
+            print("FAIL", _safe_text(p))
         return [], [], {}, 1
     expectations, auth_problems = _preflight_go_expectations(selected)
     if auth_problems:
@@ -3634,7 +3707,7 @@ def _run_go_only_mode(args: argparse.Namespace) -> int:
     try:
         go_cli = build_go_tool()
     except (RuntimeError, OSError) as exc:
-        print(f"FAIL build: {exc}")
+        print(f"FAIL build: {_safe_text(str(exc))}")
         return 1
     dispatched, completed, problems = [], [], []
     for item in selected:

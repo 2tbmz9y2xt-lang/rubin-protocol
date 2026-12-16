@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import os
@@ -21,15 +22,7 @@ RUNNER_SCRIPT = pathlib.Path(__file__).resolve().parent / "run_cv_bundle.py"
 FULL_INVENTORY_SHA256 = "e8924500adaa5ba943443e7cc231f80048f778a911e998b5a5c17ab1a59ffbed"
 FILTERED_MEMPOOL_SHA256 = "47c24434a00edf6d7ad907f3158633f1b03e03d6213f537d1e76d681da4f18fa"
 PV_INVENTORY_SHA256 = "aaa277b43a4ec9d47e9957fd3a911ec5fd0e96d724c23c6c0cc5434c5d0ea24e"
-PV_GATES = (
-    "CV-PV-CACHE",
-    "CV-PV-CURSOR",
-    "CV-PV-DA",
-    "CV-PV-DAG",
-    "CV-PV-ERR",
-    "CV-PV-MIXED",
-    "CV-PV-STRESS",
-)
+PV_GATES = ("CV-PV-CACHE", "CV-PV-CURSOR", "CV-PV-DA", "CV-PV-DAG", "CV-PV-ERR", "CV-PV-MIXED", "CV-PV-STRESS")
 GENESIS_DIGEST = "8b172fb3a5e70b56de9ae78ce750c04eccbc4dd8b3be55751252e5a1b4f2e752"
 DEVNET_CHAIN_01_DIGEST = "a26ade4263f7659ef250d13c05a05137c61e223d1fdd585d0c70a5165a94bb5e"
 RELAY_02_ID = "CV-MEMPOOL-RELAY-METADATA-02-ROLLING-FLOOR-UNAVAILABLE-READONLY"
@@ -76,15 +69,7 @@ def _run_single_go_vector(loaded_fixture, vid, resp):
 
     with mock.patch.object(runner, "call_tool", side_effect=fake_call_tool):
         problems, skipped = runner.normalize_validation_result(
-            runner.validate_vector(
-                gate,
-                vector,
-                pathlib.Path("go-cli"),
-                None,
-                _vectors_by_id(loaded_fixture),
-                go_only=True,
-                go_context=ctx,
-            )
+            runner.validate_vector(gate, vector, pathlib.Path("go-cli"), None, _vectors_by_id(loaded_fixture), go_only=True, go_context=ctx)
         )
     return problems, skipped, dispatched, completed, seen_reqs
 
@@ -102,6 +87,17 @@ def _assert_problem(case, problems, needle):
     case.fail(f"expected {needle!r} in {problems!r}")
 
 
+def _capture_strict_utf8_main(argv, fixtures_dir, call_resp=None):
+    raw_buf = io.BytesIO()
+    stream = io.TextIOWrapper(raw_buf, encoding="utf-8", errors="strict")
+    build_kw = {"return_value": pathlib.Path("go-cli")} if call_resp is not None else {}
+    with mock.patch.object(runner, "FIXTURES_DIR", fixtures_dir), mock.patch.object(runner, "build_go_tool", **build_kw) as build_fn, mock.patch.object(runner, "call_tool", return_value=call_resp), mock.patch("sys.stdout", stream):
+        rc = runner.main(argv)
+        stream.flush()
+        stream.detach()
+    return rc, raw_buf.getvalue().decode("utf-8"), build_fn
+
+
 def _make_mempool_tool_spy(trace):
     def spy(_tool_path, req):
         resp = _mempool_fake_call_tool(req)
@@ -116,12 +112,7 @@ def _override_relay_02_required_fee(orig_resolve):
         exp, probs = orig_resolve(gate, v, source_file, source_sha256)
         if exp is None or v.get("id") != RELAY_02_ID:
             return exp, probs
-        updated = tuple(
-            runner.GoFieldSpec(f.key, f.kind, 15659, f.presence, f.alias_key, f.not_equal)
-            if f.key == "required_fee"
-            else f
-            for f in exp.fields
-        )
+        updated = tuple(runner.GoFieldSpec(f.key, f.kind, 15659, f.presence, f.alias_key, f.not_equal) if f.key == "required_fee" else f for f in exp.fields)
         return runner.GoExpectation(exp.ok, exp.err, updated, exp.allow_diagnostics), probs
 
     return controlled
@@ -129,30 +120,17 @@ def _override_relay_02_required_fee(orig_resolve):
 
 def _relay_04_valid_resp():
     return {
-        "ok": False,
-        "err": "TX_ERR_PARSE",
-        "policy_entrypoint": "mempool_relay_metadata",
-        "mutation_checked": True,
-        "mutated": False,
-        "pool_len_before": 0,
-        "pool_len_after": 0,
-        "duplicate_conflict_capacity_checked": False,
-        "weight": 0,
-        "anchor_bytes": 0,
-        "da_bytes": 0,
+        "ok": False, "err": "TX_ERR_PARSE", "policy_entrypoint": "mempool_relay_metadata", "mutation_checked": True,
+        "mutated": False, "pool_len_before": 0, "pool_len_after": 0, "duplicate_conflict_capacity_checked": False,
+        "weight": 0, "anchor_bytes": 0, "da_bytes": 0,
     }
 
 
 def _sub_u128_01_valid_resp():
-    return _zero_envelope(
-        {
-            "sum_fees": "18446744073709551616",
-            "utxo_count": 2,
-            "already_generated": "0",
-            "already_generated_n1": "4673004150",
-            "digest": "748809b8d830a69d8c3b3a07e164d2c4c6f8dccfc3c89a333e02b3d62a8682cc",
-        }
-    )
+    return _zero_envelope({
+        "sum_fees": "18446744073709551616", "utxo_count": 2, "already_generated": "0",
+        "already_generated_n1": "4673004150", "digest": "748809b8d830a69d8c3b3a07e164d2c4c6f8dccfc3c89a333e02b3d62a8682cc",
+    })
 
 
 def _mempool_stub_responses():
@@ -169,12 +147,8 @@ def _relay_metadata_stub_resp(req):
     if req.get("current_mempool_min_fee_rate") == 999:
         return _relay_04_valid_resp()
     common = {
-        "policy_entrypoint": "mempool_relay_metadata",
-        "mutation_checked": True,
-        "mutated": False,
-        "pool_len_before": 0,
-        "pool_len_after": 0,
-        "duplicate_conflict_capacity_checked": False,
+        "policy_entrypoint": "mempool_relay_metadata", "mutation_checked": True, "mutated": False,
+        "pool_len_before": 0, "pool_len_after": 0, "duplicate_conflict_capacity_checked": False,
     }
     if req.get("current_mempool_min_fee_rate") == 2:
         return _zero_envelope({**common, "admit_class": "unavailable", "da_bytes": 0, "da_fee_floor": 0, "da_required_fee": 0, "da_surcharge": 0, "dominant_floor": "relay", "fee": "10000", "reject_reason": "MEMPOOL_FEE_BELOW_ROLLING_MINIMUM", "relay_fee_floor": 15658, "required_fee": 15658, "weight": 7829, "wire_bytes": 7377})
@@ -230,9 +204,7 @@ class _GoProfileTestCase(unittest.TestCase):
             prev_digits = sys.get_int_max_str_digits()
             sys.set_int_max_str_digits(4300)
             self.addCleanup(sys.set_int_max_str_digits, prev_digits)
-        run_patcher = mock.patch.object(
-            runner, "run", side_effect=AssertionError("unexpected runner.run call in unit test")
-        )
+        run_patcher = mock.patch.object(runner, "run", side_effect=AssertionError("unexpected runner.run call in unit test"))
         run_patcher.start()
         self.addCleanup(run_patcher.stop)
 
@@ -279,22 +251,14 @@ class GoProfileInventoryAndCliTests(_GoProfileTestCase):
 
     def test_go_only_cli_syntax_errors_exit_two_without_lookup(self):
         invalid_cases = [
-            ["--go-only", "--go-only"],
-            ["--go-only", "--only-gates"],
-            ["--go-only", "--only-gates", ""],
+            ["--go-only", "--go-only"], ["--go-only", "--only-gates"], ["--go-only", "--only-gates", ""],
             ["--go-only", "--only-gates", "CV-MEMPOOL", "CV-MEMPOOL"],
             ["--go-only", "--only-gates", "CV-MEMPOOL", "--only-gates", "CV-DA-FEE-FLOOR"],
-            ["--go-only", "--list-gates", "--only-gates", "CV-MEMPOOL"],
-            ["--go-only", "--unknown-flag"],
-            ["--go-o"],
-            ["--go-only", "--list-g"],
-            ["--go-only", "--only-g", "CV-POW"],
-            ["--go-only", "--only-g=CV-POW"],
+            ["--go-only", "--list-gates", "--only-gates", "CV-MEMPOOL"], ["--go-only", "--unknown-flag"],
+            ["--go-o"], ["--go-only", "--list-g"], ["--go-only", "--only-g", "CV-POW"], ["--go-only", "--only-g=CV-POW"],
         ]
         for argv in invalid_cases:
-            with self.subTest(argv=argv), mock.patch.object(runner, "load_go_fixtures") as load_fn, mock.patch.object(
-                runner, "build_go_tool"
-            ) as build_fn, mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            with self.subTest(argv=argv), mock.patch.object(runner, "load_go_fixtures") as load_fn, mock.patch.object(runner, "build_go_tool") as build_fn, mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
                 with self.assertRaises(SystemExit) as cm:
                     runner.main(argv)
                 self.assertEqual(cm.exception.code, 2)
@@ -303,9 +267,7 @@ class GoProfileInventoryAndCliTests(_GoProfileTestCase):
                 build_fn.assert_not_called()
 
     def test_legacy_cli_preserves_abbreviated_flags(self):
-        with mock.patch.object(runner, "build_go_tool") as bgo, mock.patch.object(
-            runner, "build_tools"
-        ) as bdual, mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+        with mock.patch.object(runner, "build_go_tool") as bgo, mock.patch.object(runner, "build_tools") as bdual, mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
             rc_list = runner.main(["--list-g"])
         self.assertEqual(rc_list, 0)
         lines = stdout.getvalue().strip().splitlines()
@@ -316,11 +278,7 @@ class GoProfileInventoryAndCliTests(_GoProfileTestCase):
 
         fixtures = _repo_fixtures_by_gate()
         two_fixtures = [deepcopy(fixtures["CV-POW"].data), deepcopy(fixtures["CV-MEMPOOL"].data)]
-        with mock.patch.object(runner, "load_fixtures", return_value=two_fixtures), mock.patch.object(
-            runner, "build_tools", return_value=(pathlib.Path("go-cli"), pathlib.Path("rust-cli"))
-        ) as bdual, mock.patch.object(
-            runner, "validate_vector", return_value=([], False)
-        ) as val_fn, mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+        with mock.patch.object(runner, "load_fixtures", return_value=two_fixtures), mock.patch.object(runner, "build_tools", return_value=(pathlib.Path("go-cli"), pathlib.Path("rust-cli"))) as bdual, mock.patch.object(runner, "validate_vector", return_value=([], False)) as val_fn, mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
             rc_only = runner.main(["--only-g", "CV-POW"])
         self.assertEqual(rc_only, 0)
         self.assertIn(f"PASS: {len(two_fixtures[0]['vectors'])} vectors", stdout.getvalue())
@@ -339,9 +297,7 @@ class GoProfileInventoryAndCliTests(_GoProfileTestCase):
             sys.set_int_max_str_digits(0)
             self.addCleanup(sys.set_int_max_str_digits, prev_digits)
         env_patch = {"RUBIN_CONFORMANCE_LOCAL_OPS": "compact_shortid", "PYTHONINTMAXSTRDIGITS": "0"}
-        with mock.patch.dict(os.environ, env_patch), mock.patch.object(
-            runner, "LOCAL_OPS", frozenset({"compact_shortid"})
-        ):
+        with mock.patch.dict(os.environ, env_patch), mock.patch.object(runner, "LOCAL_OPS", frozenset({"compact_shortid"})):
             probe = _ProbeCase()
             probe.setUp()
             try:
@@ -350,9 +306,7 @@ class GoProfileInventoryAndCliTests(_GoProfileTestCase):
                 self.assertEqual(runner.LOCAL_OPS, frozenset())
                 if has_digits:
                     self.assertEqual(sys.get_int_max_str_digits(), 4300)
-                with mock.patch.object(runner, "build_go_tool", return_value=pathlib.Path("go-cli")), mock.patch.object(
-                    runner, "call_tool", side_effect=lambda _p, req: _mempool_fake_call_tool(req)
-                ), mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                with mock.patch.object(runner, "build_go_tool", return_value=pathlib.Path("go-cli")), mock.patch.object(runner, "call_tool", side_effect=lambda _p, req: _mempool_fake_call_tool(req)), mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
                     rc = runner.main(["--go-only", "--only-gates", "CV-MEMPOOL"])
                 self.assertEqual(rc, 0)
                 self.assertIn("PASS: 12 vectors", stdout.getvalue())
@@ -365,19 +319,12 @@ class GoProfileInventoryAndCliTests(_GoProfileTestCase):
                 self.assertEqual(sys.get_int_max_str_digits(), 0)
 
     def test_go_only_cli_subprocess_empty_only_gates_exits_two(self):
-        proc = subprocess.run(
-            [sys.executable, str(RUNNER_SCRIPT), "--go-only", "--only-gates"],
-            cwd=str(REPO_ROOT),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
+        proc = subprocess.run([sys.executable, str(RUNNER_SCRIPT), "--go-only", "--only-gates"], cwd=str(REPO_ROOT), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertEqual(proc.returncode, 2)
         self.assertIn("usage:", proc.stderr.decode("utf-8").lower())
 
     def test_go_only_rejects_local_ops_override_before_build(self):
-        with mock.patch.dict(os.environ, {"RUBIN_CONFORMANCE_LOCAL_OPS": "compact_shortid"}), mock.patch.object(
-            runner, "build_go_tool"
-        ) as build_fn, mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+        with mock.patch.dict(os.environ, {"RUBIN_CONFORMANCE_LOCAL_OPS": "compact_shortid"}), mock.patch.object(runner, "build_go_tool") as build_fn, mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
             rc = runner.main(["--go-only", "--only-gates", "CV-COMPACT"])
         self.assertEqual(rc, 1)
         self.assertIn("RUBIN_CONFORMANCE_LOCAL_OPS", stdout.getvalue())
@@ -385,21 +332,13 @@ class GoProfileInventoryAndCliTests(_GoProfileTestCase):
 
         env = dict(os.environ)
         env["RUBIN_CONFORMANCE_LOCAL_OPS"] = "compact_shortid"
-        proc = subprocess.run(
-            [sys.executable, str(RUNNER_SCRIPT), "--go-only", "--only-gates", "CV-COMPACT"],
-            cwd=str(REPO_ROOT),
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
+        proc = subprocess.run([sys.executable, str(RUNNER_SCRIPT), "--go-only", "--only-gates", "CV-COMPACT"], cwd=str(REPO_ROOT), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertEqual(proc.returncode, 1)
         self.assertIn("RUBIN_CONFORMANCE_LOCAL_OPS", proc.stdout.decode("utf-8"))
 
     def test_go_only_ignores_and_rejects_module_local_ops(self):
         self.assertNotIn("RUBIN_CONFORMANCE_LOCAL_OPS", os.environ)
-        with mock.patch.object(runner, "LOCAL_OPS", frozenset({"compact_shortid"})), mock.patch.object(
-            runner, "build_go_tool"
-        ) as build_fn, mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+        with mock.patch.object(runner, "LOCAL_OPS", frozenset({"compact_shortid"})), mock.patch.object(runner, "build_go_tool") as build_fn, mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
             rc = runner.main(["--go-only", "--only-gates", "CV-COMPACT"])
         self.assertEqual(rc, 1)
         self.assertIn("RUBIN_CONFORMANCE_LOCAL_OPS", stdout.getvalue())
@@ -409,14 +348,8 @@ class GoProfileInventoryAndCliTests(_GoProfileTestCase):
         vec = _find_vector(lf, "CV-C-01")
         dispatched, completed = [], []
         ctx = runner.GoRunContext(lf.filename, lf.sha256, dispatched, completed)
-        with mock.patch.object(runner, "LOCAL_OPS", frozenset({"compact_shortid"})), mock.patch.object(
-            runner, "validate_local_vector"
-        ) as local_fn, mock.patch.object(
-            runner, "call_tool", return_value=_zero_envelope({"short_id": "b50c6fb86b2f"})
-        ) as call_fn:
-            probs, skipped = runner.normalize_validation_result(
-                runner.validate_vector("CV-COMPACT", vec, pathlib.Path("go-cli"), None, _vectors_by_id(lf), go_only=True, go_context=ctx)
-            )
+        with mock.patch.object(runner, "LOCAL_OPS", frozenset({"compact_shortid"})), mock.patch.object(runner, "validate_local_vector") as local_fn, mock.patch.object(runner, "call_tool", return_value=_zero_envelope({"short_id": "b50c6fb86b2f"})) as call_fn:
+            probs, skipped = runner.normalize_validation_result(runner.validate_vector("CV-COMPACT", vec, pathlib.Path("go-cli"), None, _vectors_by_id(lf), go_only=True, go_context=ctx))
         self.assertFalse(skipped)
         self.assertEqual(probs, [])
         self.assertEqual(completed, [("CV-COMPACT", "CV-C-01")])
@@ -424,9 +357,7 @@ class GoProfileInventoryAndCliTests(_GoProfileTestCase):
         local_fn.assert_not_called()
 
     def test_go_only_selection_failures_outrank_build(self):
-        with mock.patch.object(runner, "build_go_tool") as build_fn, mock.patch(
-            "sys.stdout", new_callable=io.StringIO
-        ) as stdout:
+        with mock.patch.object(runner, "build_go_tool") as build_fn, mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
             rc = runner.main(["--go-only", "--only-gates", "CV-NOT-REAL"])
         self.assertEqual(rc, 1)
         self.assertEqual(stdout.getvalue(), "FAIL unknown gate(s): CV-NOT-REAL\n")
@@ -438,30 +369,20 @@ class GoProfileInventoryAndCliTests(_GoProfileTestCase):
             ("unfiltered_retired", frozenset({"CV-POW"}), ["--go-only"]),
         )
         for label, retired_set, argv in retired_cases:
-            with self.subTest(case=label), mock.patch.object(
-                runner, "RETIRED_GATES", retired_set
-            ), mock.patch.object(runner, "build_go_tool") as build_fn, mock.patch(
-                "sys.stdout", new_callable=io.StringIO
-            ) as stdout:
+            with self.subTest(case=label), mock.patch.object(runner, "RETIRED_GATES", retired_set), mock.patch.object(runner, "build_go_tool") as build_fn, mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
                 rc = runner.main(argv)
             self.assertEqual(rc, 1)
             self.assertIn("retired gate(s)", stdout.getvalue())
             build_fn.assert_not_called()
 
     def test_legacy_dual_mode_skips_retired_gates(self):
-        with mock.patch.object(runner, "RETIRED_GATES", frozenset({"CV-POW"})), mock.patch.object(
-            runner, "build_tools"
-        ) as bdual, mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+        with mock.patch.object(runner, "RETIRED_GATES", frozenset({"CV-POW"})), mock.patch.object(runner, "build_tools") as bdual, mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
             rc_ret = runner.main(["--only-gates", "CV-POW"])
         self.assertEqual(rc_ret, 0)
         self.assertIn("retired gates skipped", stdout.getvalue())
         bdual.assert_not_called()
 
-        with mock.patch.object(runner, "RETIRED_GATES", frozenset({"CV-POW"})), mock.patch.object(
-            runner, "build_tools", return_value=(pathlib.Path("go-cli"), pathlib.Path("rust-cli"))
-        ) as bdual, mock.patch.object(
-            runner, "validate_vector", return_value=([], False)
-        ) as val_fn, mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+        with mock.patch.object(runner, "RETIRED_GATES", frozenset({"CV-POW"})), mock.patch.object(runner, "build_tools", return_value=(pathlib.Path("go-cli"), pathlib.Path("rust-cli"))) as bdual, mock.patch.object(runner, "validate_vector", return_value=([], False)) as val_fn, mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
             rc_mix = runner.main(["--only-gates", "CV-POW", "CV-MEMPOOL"])
         self.assertEqual(rc_mix, 0)
         self.assertIn("PASS: 12 vectors", stdout.getvalue())
@@ -473,30 +394,16 @@ class GoProfileInventoryAndCliTests(_GoProfileTestCase):
     def test_go_only_rejects_duplicate_identities_and_empty_selection_before_build(self):
         with tempfile.TemporaryDirectory() as tmp:
             dup_file = pathlib.Path(tmp) / "CV-DUP.json"
-            dup_file.write_text(
-                json.dumps(
-                    {
-                        "gate": "CV-DUP",
-                        "vectors": [
-                            {"id": "DUP-1", "op": "pow_check", "header_hex": "00", "target_hex": "00", "expect_ok": True},
-                            {"id": "DUP-1", "op": "pow_check", "header_hex": "00", "target_hex": "00", "expect_ok": True},
-                        ],
-                    }
-                ),
-                encoding="utf-8",
-            )
-            with mock.patch.object(runner, "FIXTURES_DIR", pathlib.Path(tmp)), mock.patch.object(
-                runner, "build_go_tool"
-            ) as build_fn, mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            dup_vec = {"id": "DUP-1", "op": "pow_check", "header_hex": "00", "target_hex": "00", "expect_ok": True}
+            dup_file.write_text(json.dumps({"gate": "CV-DUP", "vectors": [dup_vec, dict(dup_vec)]}), encoding="utf-8")
+            with mock.patch.object(runner, "FIXTURES_DIR", pathlib.Path(tmp)), mock.patch.object(runner, "build_go_tool") as build_fn, mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
                 rc_dup = runner.main(["--go-only"])
             self.assertEqual(rc_dup, 1)
             self.assertIn("CV-DUP/DUP-1: duplicate fixture identity", stdout.getvalue())
             build_fn.assert_not_called()
 
         with tempfile.TemporaryDirectory() as empty_tmp:
-            with mock.patch.object(runner, "FIXTURES_DIR", pathlib.Path(empty_tmp)), mock.patch.object(
-                runner, "build_go_tool"
-            ) as build_fn, mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            with mock.patch.object(runner, "FIXTURES_DIR", pathlib.Path(empty_tmp)), mock.patch.object(runner, "build_go_tool") as build_fn, mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
                 rc_empty = runner.main(["--go-only"])
             self.assertEqual(rc_empty, 1)
             self.assertIn("empty active gate selection", stdout.getvalue())
@@ -513,11 +420,7 @@ class GoProfileInventoryAndCliTests(_GoProfileTestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 (pathlib.Path(tmp) / "CV-BAD.json").write_text(payload, encoding="utf-8")
                 for argv in (["--go-only"], ["--go-only", "--only-gates", "CV-BAD"]):
-                    with self.subTest(payload=payload, argv=argv), mock.patch.object(
-                        runner, "FIXTURES_DIR", pathlib.Path(tmp)
-                    ), mock.patch.object(runner, "build_go_tool") as build_fn, mock.patch(
-                        "sys.stdout", new_callable=io.StringIO
-                    ) as stdout:
+                    with self.subTest(payload=payload, argv=argv), mock.patch.object(runner, "FIXTURES_DIR", pathlib.Path(tmp)), mock.patch.object(runner, "build_go_tool") as build_fn, mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
                         rc = runner.main(argv)
                     self.assertEqual(rc, 1)
                     self.assertIn("FAIL", stdout.getvalue())
@@ -525,28 +428,36 @@ class GoProfileInventoryAndCliTests(_GoProfileTestCase):
                     build_fn.assert_not_called()
 
     def test_go_only_preflight_refusals_before_build(self):
+        w_base = {"id": "V1", "op": "tx_weight_and_stats", "tx_hex": "00", "expect_ok": True, "expect_da_bytes": 0, "expect_anchor_bytes": 0}
+        rot_base = {"id": "V1", "op": "rotation_native_create_suites", "height": 0, "rotation_descriptor": {}, "expect_ok": True}
         cases = (
             ("CV-NOAUTH", {"id": "V1", "op": "compact_orphan_limits", "expect_ok": True}, "CV-NOAUTH/V1: missing expected authority for admit"),
             ("CV-NOERR", {"id": "V2", "op": "pow_check", "expect_ok": False}, "CV-NOERR/V2: missing expect_err for refusal"),
             ("CV-BADOP", {"id": "V3", "expect_ok": True}, "CV-BADOP/V3: unsupported or missing op None"),
             ("CV-BADOP", {"id": "V3", "op": "nonexistent_op", "expect_ok": True}, "CV-BADOP/V3: unsupported or missing op 'nonexistent_op'"),
+            *(("CV-U64", {**w_base, "expect_weight": bad}, "weight expected uint64 int") for bad in ("242", True, -1, runner.MAX_U64 + 1)),
+            ("CV-DAU64", {"id": "V1", "op": "da_fee_floor_policy", "tx_hex": "00", "expect_ok": True, "expect_admit": True, "expect_admit_class": "standard", "expect_da_bytes": 0, "expect_da_fee_floor": 0, "expect_da_required_fee": 0, "expect_da_surcharge": 0, "expect_dominant_floor": "relay", "expect_relay_fee_floor": 0, "expect_weight": 0, "expect_required_fee": "2000"}, "required_fee expected uint64 int"),
+            *(("CV-OK", {"id": "V1", "op": "pow_check", "header_hex": "00", "target_hex": "00", "expect_ok": bad}, "expect_ok expected bool") for bad in ("false", 0)),
+            ("CV-TTL", {"id": "V1", "op": "compact_state_machine", "expect_ok": True, "expect_evicted": False, "expect_final_state": "C", "expect_pinned": False, "expect_ttl": True, "expect_ttl_reset_count": 0, "expect_checkblock_results": []}, "ttl expected int"),
+            *(("CV-ROT", {**rot_base, "expect_suite_ids": bad}, "suite_ids byte out of range") for bad in ([256], [-1])),
+            ("CV-MODES", {"id": "V1", "op": "compact_sendcmpct_modes", "expect_ok": True, "expect_modes": [False]}, "invalid_indices expected int list"),
         )
-        for gate, vector, needle in cases:
-            with self.subTest(gate=gate, op=vector.get("op")), tempfile.TemporaryDirectory() as tmp:
+        for idx, (gate, vector, needle) in enumerate(cases):
+            with self.subTest(idx=idx, gate=gate, op=vector.get("op")), tempfile.TemporaryDirectory() as tmp:
                 (pathlib.Path(tmp) / f"{gate}.json").write_text(json.dumps({"gate": gate, "vectors": [vector]}), encoding="utf-8")
-                with mock.patch.object(runner, "FIXTURES_DIR", pathlib.Path(tmp)), mock.patch.object(
-                    runner, "build_go_tool"
-                ) as build_fn, mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                with mock.patch.object(runner, "FIXTURES_DIR", pathlib.Path(tmp)), mock.patch.object(runner, "build_go_tool") as build_fn, mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
                     rc = runner.main(["--go-only"])
                 self.assertEqual(rc, 1)
                 self.assertIn(needle, stdout.getvalue())
                 build_fn.assert_not_called()
+        lf_p = _repo_fixtures_by_gate()["CV-PARSE"]
+        exp_c, probs_c = runner.resolve_go_expectation("CV-PARSE", dict(_find_vector(lf_p, "PARSE-01"), expect_consumed=21), lf_p.filename, lf_p.sha256)
+        self.assertIsNone(exp_c)
+        _assert_problem(self, probs_c, "conflicting fixture and supplement key consumed")
 
     def test_list_gates_enumerates_without_building_clients(self):
         for argv in (["--list-gates"], ["--go-only", "--list-gates"]):
-            with self.subTest(argv=argv), mock.patch.object(runner, "build_go_tool") as bgo, mock.patch.object(
-                runner, "build_tools"
-            ) as bdual, mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            with self.subTest(argv=argv), mock.patch.object(runner, "build_go_tool") as bgo, mock.patch.object(runner, "build_tools") as bdual, mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
                 rc = runner.main(argv)
             self.assertEqual(rc, 0)
             lines = stdout.getvalue().strip().splitlines()
@@ -563,9 +474,7 @@ class GoProfileInventoryAndCliTests(_GoProfileTestCase):
             out_idx = cmd.index("-o") + 1
             pathlib.Path(cmd[out_idx]).write_text("stub", encoding="utf-8")
 
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
-            runner, "BIN_DIR", pathlib.Path(tmp)
-        ), mock.patch.object(runner, "run", side_effect=fake_run):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(runner, "BIN_DIR", pathlib.Path(tmp)), mock.patch.object(runner, "run", side_effect=fake_run):
             go_cli = runner.build_go_tool()
             self.assertTrue(go_cli.exists())
         self.assertEqual(len(recorded_cmds), 1)
@@ -579,11 +488,7 @@ class GoProfileInventoryAndCliTests(_GoProfileTestCase):
             seen_paths.append(tool_path)
             return _mempool_fake_call_tool(req)
 
-        with mock.patch.object(runner, "build_go_tool", return_value=sentinel_cli) as bgo, mock.patch.object(
-            runner, "build_tools"
-        ) as bdual, mock.patch.object(
-            runner, "call_tool", side_effect=fake_call
-        ), mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+        with mock.patch.object(runner, "build_go_tool", return_value=sentinel_cli) as bgo, mock.patch.object(runner, "build_tools") as bdual, mock.patch.object(runner, "call_tool", side_effect=fake_call), mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
             rc = runner.main(["--go-only", "--only-gates", "CV-MEMPOOL"])
         self.assertEqual(rc, 0)
         pairs = [("CV-MEMPOOL", v["id"]) for v in _repo_fixtures_by_gate()["CV-MEMPOOL"].data["vectors"]]
@@ -602,9 +507,7 @@ class GoProfileInventoryAndCliTests(_GoProfileTestCase):
         for label, payload, expected in cases:
             with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
                 (pathlib.Path(tmp) / "CV-X.json").write_text(json.dumps(payload), encoding="utf-8")
-                with mock.patch.object(runner, "FIXTURES_DIR", pathlib.Path(tmp)), mock.patch.object(
-                    runner, "build_go_tool"
-                ) as build_fn, mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                with mock.patch.object(runner, "FIXTURES_DIR", pathlib.Path(tmp)), mock.patch.object(runner, "build_go_tool") as build_fn, mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
                     rc = runner.main(["--go-only"])
                 self.assertEqual(rc, 1)
                 self.assertIn(expected, stdout.getvalue())
@@ -616,9 +519,7 @@ class GoProfileInventoryAndCliTests(_GoProfileTestCase):
             (pathlib.Path(tmp) / "CV-OD-OVF.json").write_text(json.dumps({"gate": "CV-OD-OVF", "vectors": [vec]}), encoding="utf-8")
             marker = pathlib.Path(tmp) / "invoked.marker"
             stub = _write_stub_script(tmp, "go-stub.py", f"import pathlib\npathlib.Path({str(marker)!r}).write_text('called', encoding='utf-8')\n")
-            with mock.patch.object(runner, "FIXTURES_DIR", pathlib.Path(tmp)), mock.patch.object(
-                runner, "build_go_tool", return_value=stub
-            ), mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            with mock.patch.object(runner, "FIXTURES_DIR", pathlib.Path(tmp)), mock.patch.object(runner, "build_go_tool", return_value=stub), mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
                 rc = runner.main(["--go-only"])
             self.assertEqual(rc, 1)
             self.assertFalse(marker.exists())
@@ -637,11 +538,7 @@ class GoProfileInventoryAndCliTests(_GoProfileTestCase):
             ("os_error", FileNotFoundError("go"), "go"),
         )
         for label, exc, detail in cases:
-            with self.subTest(case=label), mock.patch.object(
-                runner, "build_go_tool", side_effect=exc
-            ) as build_fn, mock.patch.object(runner, "call_tool") as call_fn, mock.patch(
-                "sys.stdout", new_callable=io.StringIO
-            ) as stdout:
+            with self.subTest(case=label), mock.patch.object(runner, "build_go_tool", side_effect=exc) as build_fn, mock.patch.object(runner, "call_tool") as call_fn, mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
                 rc = runner.main(["--go-only", "--only-gates", "CV-MEMPOOL"])
             self.assertEqual(rc, 1)
             self.assertIn("FAIL build:", stdout.getvalue())
@@ -665,9 +562,7 @@ class GoProfileInventoryAndCliTests(_GoProfileTestCase):
                 completed.append(first)
             return []
 
-        with mock.patch.object(runner, "build_go_tool", return_value=pathlib.Path("go-cli")), mock.patch.object(
-            runner, "_execute_go_fixture", side_effect=fake_exec_dup
-        ), mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+        with mock.patch.object(runner, "build_go_tool", return_value=pathlib.Path("go-cli")), mock.patch.object(runner, "_execute_go_fixture", side_effect=fake_exec_dup), mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
             rc = runner.main(["--go-only", "--only-gates", "CV-OUTPUT-DESCRIPTOR"])
         self.assertEqual(rc, 1)
         self.assertNotIn("PASS:", stdout.getvalue())
@@ -682,9 +577,7 @@ class GoProfileInventoryAndCliTests(_GoProfileTestCase):
                 completed.append((gate, v["id"]))
             return []
 
-        with mock.patch.object(runner, "build_go_tool", return_value=pathlib.Path("go-cli")), mock.patch.object(
-            runner, "_execute_go_fixture", side_effect=fake_exec_omit_disp
-        ), mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+        with mock.patch.object(runner, "build_go_tool", return_value=pathlib.Path("go-cli")), mock.patch.object(runner, "_execute_go_fixture", side_effect=fake_exec_omit_disp), mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
             rc = runner.main(["--go-only", "--only-gates", "CV-OUTPUT-DESCRIPTOR"])
         self.assertEqual(rc, 1)
         self.assertNotIn("PASS:", stdout.getvalue())
@@ -705,12 +598,7 @@ class GoProfileInventoryAndCliTests(_GoProfileTestCase):
                 f"import json, sys\nreq = json.loads(sys.stdin.read())\nopen({str(log_path)!r}, 'a').write('rust:' + req['op'] + '\\n')\n"
                 "print(json.dumps({'ok': True, 'weight': 418, 'da_bytes': 0, 'anchor_bytes': 0, 'admit': False, 'admit_class': 'unavailable', 'dominant_floor': 'relay', 'fee': '419', 'relay_fee_floor': 418, 'da_fee_floor': 0, 'da_surcharge': 0, 'da_required_fee': 0, 'required_fee': 999}))\n",
             )
-            fixture = [
-                {
-                    "gate": "CV-MEMPOOL",
-                    "vectors": [_find_vector(_repo_fixtures_by_gate()["CV-MEMPOOL"], "CV-MEMPOOL-01-ROLLING-FLOOR-ACCEPTED")],
-                }
-            ]
+            fixture = [{"gate": "CV-MEMPOOL", "vectors": [_find_vector(_repo_fixtures_by_gate()["CV-MEMPOOL"], "CV-MEMPOOL-01-ROLLING-FLOOR-ACCEPTED")]}]
             with mock.patch.object(runner, "load_fixtures", return_value=fixture), mock.patch.object(
                 runner, "build_tools", return_value=(go_stub, rust_stub)
             ), mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
@@ -723,45 +611,221 @@ class GoProfileInventoryAndCliTests(_GoProfileTestCase):
     def test_go_only_request_build_and_response_stage_errors(self):
         with tempfile.TemporaryDirectory() as tmp:
             bad_req = {"id": "BAD-REQ", "op": "block_hash", "expect_ok": True, "expect_block_hash": "aa" * 32}
-            (pathlib.Path(tmp) / "CV-BADREQ.json").write_text(
-                json.dumps({"gate": "CV-BADREQ", "vectors": [bad_req]}), encoding="utf-8"
-            )
-            with mock.patch.object(runner, "FIXTURES_DIR", pathlib.Path(tmp)), mock.patch.object(
-                runner, "build_go_tool", return_value=pathlib.Path("go-cli")
-            ), mock.patch.object(runner, "call_tool") as call_fn, mock.patch(
-                "sys.stdout", new_callable=io.StringIO
-            ) as stdout:
+            (pathlib.Path(tmp) / "CV-BADREQ.json").write_text(json.dumps({"gate": "CV-BADREQ", "vectors": [bad_req]}), encoding="utf-8")
+            with mock.patch.object(runner, "FIXTURES_DIR", pathlib.Path(tmp)), mock.patch.object(runner, "build_go_tool", return_value=pathlib.Path("go-cli")), mock.patch.object(runner, "call_tool") as call_fn, mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
                 rc = runner.main(["--go-only"])
             self.assertEqual(rc, 1)
             self.assertIn("CV-BADREQ/BAD-REQ: request build failed", stdout.getvalue())
             call_fn.assert_not_called()
 
             ok_req = dict(bad_req, id="POST-ERR", header_hex="00")
-            (pathlib.Path(tmp) / "CV-BADREQ.json").write_text(
-                json.dumps({"gate": "CV-BADREQ", "vectors": [ok_req]}), encoding="utf-8"
-            )
-            with mock.patch.object(runner, "FIXTURES_DIR", pathlib.Path(tmp)), mock.patch.object(
-                runner, "build_go_tool", return_value=pathlib.Path("go-cli")
-            ), mock.patch.object(runner, "call_tool", return_value={"ok": True}), mock.patch.object(
-                runner, "validate_go_response", side_effect=ValueError("post-dispatch error")
-            ), mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            (pathlib.Path(tmp) / "CV-BADREQ.json").write_text(json.dumps({"gate": "CV-BADREQ", "vectors": [ok_req]}), encoding="utf-8")
+            with mock.patch.object(runner, "FIXTURES_DIR", pathlib.Path(tmp)), mock.patch.object(runner, "build_go_tool", return_value=pathlib.Path("go-cli")), mock.patch.object(runner, "call_tool", return_value={"ok": True}), mock.patch.object(runner, "validate_go_response", side_effect=ValueError("post-dispatch error")), mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
                 rc_post = runner.main(["--go-only"])
             self.assertEqual(rc_post, 1)
             self.assertIn("CV-BADREQ/POST-ERR: response validation failed", stdout.getvalue())
             self.assertNotIn("request build failed", stdout.getvalue())
+
+    def test_call_tool_and_go_only_reject_invalid_stdout_boundaries(self):
+        vec1 = {"id": "V1", "op": "pow_check", "header_hex": "00", "target_hex": "00", "expect_ok": True}
+        vec2 = {"id": "V2", "op": "pow_check", "header_hex": "01", "target_hex": "00", "expect_ok": True}
+        cases = (
+            ("nan_const", b'{"ok":false,"err":"e","diagnostics":{"x":NaN}}\n', "tool returned non-json", "non-JSON constant: NaN"),
+            ("bad_utf8", b'{"ok":false,"err":"e","diagnostics":{"x":"\xff"}}\n', "tool returned non-utf8", "dispatch failed"),
+            ("deep_nest", b"[" * 1200 + b"]" * 1200 + b"\n", "tool returned non-json", "dispatch failed"),
+            ("deep_obj", b'{"a":' * 300 + b'1' + b'}' * 300 + b'\n', "tool returned non-json", "JSON nesting exceeds max depth"),
+            ("list_257", b'{"ok":false,"err":"e","diagnostics":{"x":' + b"[" * 255 + b"1" + b"]" * 255 + b"}}\n", "tool returned non-json", "JSON nesting exceeds max depth 256"),
+            ("obj_257", b'{"a":' * 257 + b"1" + b"}" * 257 + b"\n", "tool returned non-json", "JSON nesting exceeds max depth 256"),
+            ("dup_key", b'{"ok":false,"ok":true,"weight":0,"anchor_bytes":0,"da_bytes":0}\n', "tool returned non-json", "duplicate JSON key: ok"),
+            ("dup_surr", b'{"ok":false,"diagnostics":{"\\ud800":1,"\\ud800":2}}\n', "tool returned non-json", "duplicate JSON key: \\ud800"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            (tmp_dir / "CV-OUT.json").write_text(json.dumps({"gate": "CV-OUT", "vectors": [vec1, vec2]}), encoding="utf-8")
+            bad_path, log_path = tmp_dir / "bad_out.bin", tmp_dir / "calls.log"
+            stub = _write_stub_script(
+                tmp, "out_stub.py",
+                "import json, pathlib, sys\nreq = json.loads(sys.stdin.read())\n"
+                f"with open({str(log_path)!r}, 'a', encoding='utf-8') as f:\n    f.write(req['header_hex'] + '\\n')\n"
+                f"raw = pathlib.Path({str(bad_path)!r}).read_bytes() if req['header_hex'] == '00' else "
+                'b\'{"ok":true,"weight":0,"anchor_bytes":0,"da_bytes":0}\\n\'\nsys.stdout.buffer.write(raw)\n',
+            )
+            for label, raw_out, needle, detail in cases:
+                with self.subTest(case=label):
+                    bad_path.write_bytes(raw_out)
+                    log_path.write_text("", encoding="utf-8")
+                    with self.assertRaises(RuntimeError) as cm:
+                        runner.call_tool(stub, {"op": "pow_check", "header_hex": "00", "target_hex": "00"})
+                    self.assertIn(needle, str(cm.exception))
+                    str(cm.exception).encode("utf-8")
+                    log_path.write_text("", encoding="utf-8")
+                    with mock.patch.object(runner, "FIXTURES_DIR", tmp_dir), mock.patch.object(runner, "build_go_tool", return_value=stub), mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                        rc = runner.main(["--go-only"])
+                    self.assertEqual(rc, 1)
+                    self.assertEqual(log_path.read_text(encoding="utf-8").splitlines(), ["00", "01"])
+                    out = stdout.getvalue()
+                    self.assertIn(f"CV-OUT/V1: dispatch failed: {needle}", out)
+                    self.assertIn(detail, out)
+                    self.assertIn("CV-OUT/V1: missing from completed identities", out)
+                    self.assertNotIn("CV-OUT/V1: missing from dispatched", out)
+                    self.assertNotIn("CV-OUT/V2:", out)
+                    self.assertNotIn("PASS:", out)
+            bad_path.write_bytes(b'{"ok":false,"err":"e","diagnostics":{"x":' + b"[" * 254 + b"1" + b"]" * 254 + b"}}\n")
+            ok_256 = runner.call_tool(stub, {"op": "pow_check", "header_hex": "00", "target_hex": "00"})
+            self.assertEqual((ok_256["ok"], ok_256["err"], type(ok_256["diagnostics"]["x"])), (False, "e", list))
+            self.assertIsInstance(runner._loads_strict_json('{"a":' * 256 + "1" + "}" * 256), dict)
+
+    def test_go_only_fixture_load_rejects_deep_nesting_and_nan_before_build(self):
+        cases = (
+            ("deep_nest", "[" * 1200 + "]" * 1200, "FAIL fixture load:"),
+            ("deep_obj", '{"gate":"CV-D","vectors":[{"id":"V1","x":' + '{"a":' * 300 + '1' + '}' * 300 + '}]}', "JSON nesting exceeds max depth"),
+            ("list_257", "[" * 257 + "]" * 257, "JSON nesting exceeds max depth 256"),
+            ("obj_257", '{"gate":"CV-D","vectors":[{"id":"V1","x":' + '{"a":' * 254 + "1" + "}" * 254 + "}]}", "JSON nesting exceeds max depth 256"),
+            ("nan_const", '{"gate": "CV-NAN", "vectors": [{"id": "V1", "x": NaN}]}', "non-JSON constant: NaN"),
+            ("inf_const", '{"gate": "CV-INF", "vectors": [{"id": "V1", "x": Infinity}]}', "non-JSON constant: Infinity"),
+            ("dup_key", '{"gate":"CV-DUPK","vectors":[{"id":"V1","op":"pow_check","expect_ok":false,"expect_ok":true}]}', "duplicate JSON key: expect_ok"),
+            ("bad_utf8", b'{"gate":"CV-BADUTF8","vectors":[{"id":"V1","op":"pow_check","header_hex":"00","target_hex":"00","note":"\xff","expect_ok":true}]}', "invalid start byte"),
+        )
+        for label, payload, detail in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                (pathlib.Path(tmp) / "CV-BAD.json").write_bytes(payload if isinstance(payload, bytes) else payload.encode("utf-8"))
+                with mock.patch.object(runner, "FIXTURES_DIR", pathlib.Path(tmp)), mock.patch.object(runner, "build_go_tool") as build_fn, mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                    rc = runner.main(["--go-only"])
+                self.assertEqual(rc, 1)
+                out = stdout.getvalue()
+                self.assertIn("FAIL fixture load:", out)
+                self.assertIn(detail, out)
+                build_fn.assert_not_called()
+        with tempfile.TemporaryDirectory() as tmp:
+            ok_256 = '{"gate":"CV-D256","vectors":[{"id":"V1","op":"pow_check","header_hex":"00","target_hex":"00","expect_ok":true,"note":' + "[" * 253 + "1" + "]" * 253 + "}]}"
+            (pathlib.Path(tmp) / "CV-D256.json").write_text(ok_256, encoding="utf-8")
+            with mock.patch.object(runner, "FIXTURES_DIR", pathlib.Path(tmp)), mock.patch.object(runner, "build_go_tool", return_value=pathlib.Path("go-cli")), mock.patch.object(runner, "call_tool", return_value=_zero_envelope({})), mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                rc_ok = runner.main(["--go-only"])
+            self.assertEqual(rc_ok, 0)
+            self.assertIn("PASS: 1 vectors", stdout.getvalue())
+
+    def test_go_only_identities_reject_delimiters_surrogates_and_allow_utf8(self):
+        ok_vec = {"id": "V1", "op": "pow_check", "header_hex": "00", "target_hex": "00", "expect_ok": True}
+        bad_fixtures = (
+            ("gate_tab", {"gate": "CV-A\tB", "vectors": [ok_vec]}, "invalid fixture structure ('CV-A\\tB')"),
+            ("id_nl", {"gate": "CV-ID", "vectors": [{**ok_vec, "id": "V\n1"}]}, "missing or invalid vector id ('V\\n1')"),
+            ("gate_surr", {"gate": "CV-\ud800", "vectors": [ok_vec]}, "invalid fixture structure ('CV-\\ud800')"),
+            ("id_surr", {"gate": "CV-ID", "vectors": [{**ok_vec, "id": "\ud800"}]}, "missing or invalid vector id ('\\ud800')"),
+            ("expect_surr", {"gate": "CV-ID", "vectors": [{**ok_vec, "expect_\ud800": 1}]}, "unsupported expectation key expect_\\ud800"),
+        )
+        for label, payload, needle in bad_fixtures:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                (pathlib.Path(tmp) / "CV-IDENT.json").write_text(json.dumps(payload), encoding="utf-8")
+                rc, out, build_fn = _capture_strict_utf8_main(["--go-only"], pathlib.Path(tmp))
+                self.assertEqual(rc, 1)
+                self.assertIn(needle, out)
+                self.assertTrue(out.isascii())
+                build_fn.assert_not_called()
+
+        for bad_pair in (("CV-A\tB", "C"), ("CV-A", "V\n1"), ("CV-A", "V\r1"), ("CV-A", "V\x001"), ("\ud800", "C"), ("CV-A", "\ud800")):
+            with self.subTest(pair=ascii(bad_pair)), self.assertRaises(ValueError):
+                runner.inventory_pairs_sha256([bad_pair])
+
+        uni_sha = hashlib.sha256("CV-ТЕСТ\tid-✓\n".encode("utf-8")).hexdigest()
+        self.assertEqual(runner.inventory_pairs_sha256([("CV-ТЕСТ", "id-✓")]), uni_sha)
+        with tempfile.TemporaryDirectory() as tmp:
+            uni_payload = {"gate": "CV-ТЕСТ", "vectors": [{**ok_vec, "id": "id-✓"}]}
+            (pathlib.Path(tmp) / "CV-UNI.json").write_text(json.dumps(uni_payload, ensure_ascii=False), encoding="utf-8")
+            with mock.patch.object(runner, "FIXTURES_DIR", pathlib.Path(tmp)), mock.patch.object(runner, "build_go_tool", return_value=pathlib.Path("go-cli")), mock.patch.object(runner, "call_tool", return_value=_zero_envelope({})), mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                rc_uni = runner.main(["--go-only"])
+            self.assertEqual(rc_uni, 0)
+            self.assertEqual(stdout.getvalue(), f"PASS: 1 vectors (go-only, sha256={uni_sha})\n")
+
+        class _BadRepr:
+            def __repr__(self):
+                return "\ud800"
+
+        deep, d256, deep_obj, o256 = 1, 1, 1, 1
+        for i in range(1200):
+            deep = [deep]
+            if i < 300:
+                deep_obj = {"a": deep_obj}
+            if i == 255:
+                d256, o256 = deep, deep_obj
+        self.assertEqual((runner._safe_repr(_BadRepr()), runner._safe_repr(deep), runner._safe_repr(deep_obj)), ("\\ud800", "<list>", "<dict>"))
+        self.assertEqual((runner._safe_repr([d256]), runner._safe_repr({"a": o256})), ("<list>", "<dict>"))
+        self.assertTrue(runner._safe_repr(d256).startswith("["))
+        self.assertTrue(runner._safe_repr(o256).startswith("{"))
+
+    def test_go_only_diagnostics_escape_surrogates_on_strict_utf8(self):
+        ok_vec = {"id": "V1", "op": "pow_check", "header_hex": "00", "target_hex": "00", "expect_ok": True}
+        cases = (
+            ("extra_key", ["--go-only"], ok_vec, _zero_envelope({"\ud800": 1}), "unexpected key \\ud800"),
+            ("retarget_mode", ["--go-only"], {"id": "V1", "op": "retarget_v1", "target_old": "00" * 32, "timestamp_first": 0, "timestamp_last": 1, "window_pattern": {"mode": "\ud800"}, "expect_ok": True, "expect_target_new": "00" * 32}, {}, "unknown window_pattern.mode=\\ud800"),
+            ("bad_u128", ["--go-only"], {"id": "V1", "op": "utxo_apply_basic", "tx_hex": "00", "utxos": [], "height": 1, "block_timestamp": 1, "expect_ok": True, "expect_fee": "1", "expect_utxo_count": 0}, _zero_envelope({"fee": "\ud800"}), "non-canonical decimal string: '\\ud800'"),
+            ("bad_b64", ["--go-only"], {"id": "V1", "op": "rotation_native_create_suites", "height": 0, "rotation_descriptor": {}, "expect_ok": True, "expect_suite_ids": [1]}, _zero_envelope({"suite_ids": "\ud800"}), "invalid base64 string: '\\ud800'"),
+            ("unknown_gate", ["--go-only", "--only-gates", "CV-\ud800"], ok_vec, None, "unknown gate(s): CV-\\ud800"),
+        )
+        for label, argv, vec, resp, needle in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                (pathlib.Path(tmp) / "CV-SURR.json").write_text(json.dumps({"gate": "CV-SURR", "vectors": [vec]}), encoding="utf-8")
+                rc, out, build_fn = _capture_strict_utf8_main(argv, pathlib.Path(tmp), resp)
+                self.assertEqual(rc, 1)
+                self.assertIn(needle, out)
+                self.assertIn("\\ud800", out)
+                self.assertTrue(out.isascii())
+                (build_fn.assert_not_called if resp is None else build_fn.assert_called_once)()
+        self.assertEqual((runner._safe_text("extra_key"), runner._safe_text("CV-ТЕСТ"), runner._safe_text("expect_\ud800")), ("extra_key", "CV-ТЕСТ", "expect_\\ud800"))
+
+    def test_go_only_nonfinite_request_fails_before_dispatch(self):
+        raw_fixture = '{"gate": "CV-INFREQ", "vectors": [{"id": "V1", "op": "pow_check", "header_hex": 1e309, "target_hex": "00", "expect_ok": true}, {"id": "V2", "op": "pow_check", "header_hex": "00", "target_hex": "00", "expect_ok": true}]}'
+        seen_reqs = []
+
+        def fake_call(_tool_path, req):
+            seen_reqs.append(deepcopy(req))
+            return _zero_envelope({})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            (pathlib.Path(tmp) / "CV-INFREQ.json").write_text(raw_fixture, encoding="utf-8")
+            with mock.patch.object(runner, "FIXTURES_DIR", pathlib.Path(tmp)), mock.patch.object(runner, "build_go_tool", return_value=pathlib.Path("go-cli")), mock.patch.object(runner, "call_tool", side_effect=fake_call), mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                rc = runner.main(["--go-only"])
+        self.assertEqual(rc, 1)
+        self.assertEqual(seen_reqs, [{"op": "pow_check", "header_hex": "00", "target_hex": "00"}])
+        out = stdout.getvalue()
+        self.assertIn("CV-INFREQ/V1: request build failed:", out)
+        self.assertIn("CV-INFREQ/V1: missing from dispatched identities", out)
+        self.assertIn("CV-INFREQ/V1: missing from completed identities", out)
+        self.assertNotIn("CV-INFREQ/V1: dispatch failed", out)
+        self.assertNotIn("CV-INFREQ/V2:", out)
+        with self.assertRaises(RuntimeError) as cm:
+            runner.call_tool(pathlib.Path("go-cli"), {"op": "pow_check", "header_hex": float("inf"), "target_hex": "00"})
+        self.assertIn("tool request encode failed", str(cm.exception))
+
+    def test_go_only_height_overflow_caught_as_request_build_failure(self):
+        raw_fixture = '{"gate": "CV-OVF", "vectors": [{"id": "V1", "op": "tx_weight_and_stats", "tx_hex": "00", "height": 1e309, "expect_ok": false, "expect_err": "TX_ERR_PARSE"}, {"id": "V2", "op": "pow_check", "header_hex": "00", "target_hex": "00", "expect_ok": true}]}'
+        seen_reqs = []
+
+        def fake_call(_tool_path, req):
+            seen_reqs.append(deepcopy(req))
+            return _zero_envelope({})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            (pathlib.Path(tmp) / "CV-OVF.json").write_text(raw_fixture, encoding="utf-8")
+            with mock.patch.object(runner, "FIXTURES_DIR", pathlib.Path(tmp)), mock.patch.object(runner, "build_go_tool", return_value=pathlib.Path("go-cli")), mock.patch.object(runner, "call_tool", side_effect=fake_call), mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                rc = runner.main(["--go-only"])
+        self.assertEqual(rc, 1)
+        self.assertEqual(seen_reqs, [{"op": "pow_check", "header_hex": "00", "target_hex": "00"}])
+        out = stdout.getvalue()
+        self.assertIn("CV-OVF/V1: request build failed:", out)
+        self.assertIn("CV-OVF/V1: missing from dispatched identities", out)
+        self.assertIn("CV-OVF/V1: missing from completed identities", out)
+        self.assertNotIn("response validation failed", out)
+        self.assertNotIn("CV-OVF/V2:", out)
 
 
 class GoProfileSourceBindingAndExpectationTests(_GoProfileTestCase):
     def test_parse_tx_supplement_checks_exact_consumed_txid_and_wtxid(self):
         fixtures = _repo_fixtures_by_gate()
         lf = fixtures["CV-CANONICAL-INVARIANT"]
-        good = _zero_envelope(
-            {
-                "consumed": 50022,
-                "txid": "d205b2f6296a4cc1e4ec65d1b80309ed98d3a1c03d241c675ff761c6a4502bc0",
-                "wtxid": "1f212a9c463bc752002a1e31c7a78a11882780744b5e602157b14d222c403ebe",
-            }
-        )
+        good = _zero_envelope({
+            "consumed": 50022, "txid": "d205b2f6296a4cc1e4ec65d1b80309ed98d3a1c03d241c675ff761c6a4502bc0",
+            "wtxid": "1f212a9c463bc752002a1e31c7a78a11882780744b5e602157b14d222c403ebe",
+        })
         probs, _s, _d, comp, _r = _run_single_go_vector(lf, "CV-CI-04", good)
         self.assertEqual(probs, [])
         self.assertEqual(comp, [("CV-CANONICAL-INVARIANT", "CV-CI-04")])
@@ -790,14 +854,7 @@ class GoProfileSourceBindingAndExpectationTests(_GoProfileTestCase):
     def test_connect_block_digest_rejects_genesis_and_wrong_64hex(self):
         fixtures = _repo_fixtures_by_gate()
         lf_chain = fixtures["CV-DEVNET-CHAIN"]
-        good_chain = _zero_envelope(
-            {
-                "utxo_count": 2,
-                "already_generated": "0",
-                "already_generated_n1": "4673004150",
-                "digest": DEVNET_CHAIN_01_DIGEST,
-            }
-        )
+        good_chain = _zero_envelope({"utxo_count": 2, "already_generated": "0", "already_generated_n1": "4673004150", "digest": DEVNET_CHAIN_01_DIGEST})
         probs, _s, _d, comp, _r = _run_single_go_vector(lf_chain, "DEVNET-CHAIN-01", good_chain)
         self.assertEqual(probs, [])
         self.assertEqual(comp, [("CV-DEVNET-CHAIN", "DEVNET-CHAIN-01")])
@@ -871,17 +928,8 @@ class GoProfileSourceBindingAndExpectationTests(_GoProfileTestCase):
     def test_fixture_without_supplement_is_not_blocked_by_manifest(self):
         with tempfile.TemporaryDirectory() as tmp:
             custom = pathlib.Path(tmp) / "CV-CUSTOM.json"
-            custom.write_text(
-                json.dumps(
-                    {
-                        "gate": "CV-CUSTOM",
-                        "vectors": [
-                            {"id": "C-1", "op": "block_hash", "header_hex": "00", "expect_ok": True, "expect_block_hash": "aa" * 32}
-                        ],
-                    }
-                ),
-                encoding="utf-8",
-            )
+            custom_vec = {"id": "C-1", "op": "block_hash", "header_hex": "00", "expect_ok": True, "expect_block_hash": "aa" * 32}
+            custom.write_text(json.dumps({"gate": "CV-CUSTOM", "vectors": [custom_vec]}), encoding="utf-8")
             loaded = runner.load_go_fixtures(pathlib.Path(tmp))
             exp, probs = runner.resolve_go_expectation(
                 "CV-CUSTOM", loaded[0].data["vectors"][0], loaded[0].filename, loaded[0].sha256
@@ -1026,28 +1074,13 @@ class GoProfileMempoolAndPolicyTests(_GoProfileTestCase):
 
     def test_relay_metadata_05_requires_explicit_policy_err_on_ok_true(self):
         lf = _repo_fixtures_by_gate()["CV-MEMPOOL"]
-        good = _zero_envelope(
-            {
-                "policy_entrypoint": "mempool_relay_metadata",
-                "mutation_checked": True,
-                "mutated": False,
-                "pool_len_before": 0,
-                "pool_len_after": 0,
-                "duplicate_conflict_capacity_checked": False,
-                "admit_class": "rejected",
-                "da_bytes": 0,
-                "da_fee_floor": 0,
-                "da_required_fee": 0,
-                "da_surcharge": 0,
-                "dominant_floor": "relay",
-                "err": "CORE_SIMPLICITY output pre-ACTIVE",
-                "fee": "900000",
-                "relay_fee_floor": 418,
-                "required_fee": 418,
-                "weight": 418,
-                "wire_bytes": 106,
-            }
-        )
+        good = _zero_envelope({
+            "policy_entrypoint": "mempool_relay_metadata", "mutation_checked": True, "mutated": False,
+            "pool_len_before": 0, "pool_len_after": 0, "duplicate_conflict_capacity_checked": False,
+            "admit_class": "rejected", "da_bytes": 0, "da_fee_floor": 0, "da_required_fee": 0, "da_surcharge": 0,
+            "dominant_floor": "relay", "err": "CORE_SIMPLICITY output pre-ACTIVE", "fee": "900000",
+            "relay_fee_floor": 418, "required_fee": 418, "weight": 418, "wire_bytes": 106,
+        })
         probs, _s, _d, comp, _r = _run_single_go_vector(lf, RELAY_05_ID, good)
         self.assertEqual(probs, [])
         self.assertEqual(comp, [("CV-MEMPOOL", RELAY_05_ID)])
@@ -1107,11 +1140,7 @@ class GoProfileMempoolAndPolicyTests(_GoProfileTestCase):
         lf = _repo_fixtures_by_gate()["CV-POW"]
         vector = _find_vector(lf, "POW-04")
         with tempfile.TemporaryDirectory() as tmp:
-            bad_exit = _write_stub_script(
-                tmp,
-                "fail_rc.py",
-                "import sys\nsys.stdout.write('{\"ok\":true,\"block_hash\":\"6df1cafaee3b81e81e298bc474b514cf8f4ba09e36f527a2d715957dd3360fff\"}\\n')\nsys.exit(7)\n",
-            )
+            bad_exit = _write_stub_script(tmp, "fail_rc.py", "import sys\nsys.stdout.write('{\"ok\":true,\"block_hash\":\"6df1cafaee3b81e81e298bc474b514cf8f4ba09e36f527a2d715957dd3360fff\"}\\n')\nsys.exit(7)\n")
             bad_json = _write_stub_script(tmp, "bad_json.py", "print('{not-json')\n")
             non_obj = _write_stub_script(tmp, "list_json.py", "print('[]')\n")
             for label, cli_path, needle in (
@@ -1134,11 +1163,7 @@ class GoProfileMempoolAndPolicyTests(_GoProfileTestCase):
         lf = _repo_fixtures_by_gate()["CV-POW"]
         vector = _find_vector(lf, "POW-04")
         with tempfile.TemporaryDirectory() as tmp:
-            huge_stub = _write_stub_script(
-                tmp,
-                "huge_int.py",
-                "import sys\nsys.stdout.write('{\"ok\":true,\"weight\":' + '9' * 4301 + '}\\n')\n",
-            )
+            huge_stub = _write_stub_script(tmp, "huge_int.py", "import sys\nsys.stdout.write('{\"ok\":true,\"weight\":' + '9' * 4301 + '}\\n')\n")
             dispatched, completed = [], []
             ctx = runner.GoRunContext(lf.filename, lf.sha256, dispatched, completed)
             probs, skipped = runner.normalize_validation_result(
@@ -1228,20 +1253,11 @@ class GoProfileOperationsAndRefusalsTests(_GoProfileTestCase):
         self.assertNotIn("CV-SUBSIDY/CV-SUB-U128-01: request build failed", out_exec)
 
         vec = {
-            "id": "OVF-1",
-            "op": "connect_block_basic",
-            "expect_ok": True,
-            "expect_sum_fees": oversized,
-            "expect_utxo_count": 1,
-            "expect_already_generated": "0",
-            "expect_already_generated_n1": "0",
-            "expect_digest": "00" * 32,
+            "id": "OVF-1", "op": "connect_block_basic", "expect_ok": True, "expect_sum_fees": oversized,
+            "expect_utxo_count": 1, "expect_already_generated": "0", "expect_already_generated_n1": "0", "expect_digest": "00" * 32,
         }
         with tempfile.TemporaryDirectory() as tmp:
-            (pathlib.Path(tmp) / "CV-U128-OVF.json").write_text(
-                json.dumps({"gate": "CV-U128-OVF", "vectors": [vec]}),
-                encoding="utf-8",
-            )
+            (pathlib.Path(tmp) / "CV-U128-OVF.json").write_text(json.dumps({"gate": "CV-U128-OVF", "vectors": [vec]}), encoding="utf-8")
             with mock.patch.object(runner, "FIXTURES_DIR", pathlib.Path(tmp)), mock.patch.object(
                 runner, "build_go_tool"
             ) as build_fn, mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
@@ -1317,12 +1333,9 @@ class GoProfileOperationsAndRefusalsTests(_GoProfileTestCase):
     def test_float_fields_reject_wrong_value_types_and_non_finite(self):
         lf = _repo_fixtures_by_gate()["CV-COMPACT"]
         bad_fill = (
-            (50.0, "fill_pct expected=93.75 got=50.0"),
-            (True, "fill_pct expected finite number"),
-            (None, "fill_pct expected finite number"),
-            ("93.75", "fill_pct expected finite number"),
-            (float("nan"), "fill_pct expected finite number"),
-            (float("inf"), "fill_pct expected finite number"),
+            (50.0, "fill_pct expected=93.75 got=50.0"), (True, "fill_pct expected finite number"),
+            (None, "fill_pct expected finite number"), ("93.75", "fill_pct expected finite number"),
+            (float("nan"), "fill_pct expected finite number"), (float("inf"), "fill_pct expected finite number"),
         )
         for bad_val, needle in bad_fill:
             with self.subTest(fill_pct=bad_val):
@@ -1356,19 +1369,9 @@ class GoProfileOperationsAndRefusalsTests(_GoProfileTestCase):
         self.assertIn("CV-COMPACT/CV-C-24: fill_pct expected finite number", out_exec)
         self.assertIn("CV-COMPACT/CV-C-24: missing from completed identities", out_exec)
 
-        vec = {
-            "id": "FLT-OVF",
-            "op": "compact_orphan_storm",
-            "expect_ok": True,
-            "expect_fill_pct": huge_int,
-            "expect_storm_mode": True,
-            "expect_admit": True,
-        }
+        vec = {"id": "FLT-OVF", "op": "compact_orphan_storm", "expect_ok": True, "expect_fill_pct": huge_int, "expect_storm_mode": True, "expect_admit": True}
         with tempfile.TemporaryDirectory() as tmp:
-            (pathlib.Path(tmp) / "CV-FLT-OVF.json").write_text(
-                json.dumps({"gate": "CV-FLT-OVF", "vectors": [vec]}),
-                encoding="utf-8",
-            )
+            (pathlib.Path(tmp) / "CV-FLT-OVF.json").write_text(json.dumps({"gate": "CV-FLT-OVF", "vectors": [vec]}), encoding="utf-8")
             with mock.patch.object(runner, "FIXTURES_DIR", pathlib.Path(tmp)), mock.patch.object(
                 runner, "build_go_tool"
             ) as build_fn, mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
@@ -1380,14 +1383,7 @@ class GoProfileOperationsAndRefusalsTests(_GoProfileTestCase):
     def test_float_accepts_finite_int_and_float_values(self):
         for val in (93.75, 0, 1):
             with self.subTest(finite_val=val):
-                vec = {
-                    "id": f"FLT-{val}",
-                    "op": "compact_orphan_storm",
-                    "expect_ok": True,
-                    "expect_fill_pct": val,
-                    "expect_storm_mode": True,
-                    "expect_admit": True,
-                }
+                vec = {"id": f"FLT-{val}", "op": "compact_orphan_storm", "expect_ok": True, "expect_fill_pct": val, "expect_storm_mode": True, "expect_admit": True}
                 exp, exp_probs = runner.resolve_go_expectation("CV-FLT", vec, "CV-FLT.json", "00" * 32)
                 self.assertEqual(exp_probs, [])
                 self.assertIsNotNone(exp)
@@ -1417,24 +1413,17 @@ class GoProfileOperationsAndRefusalsTests(_GoProfileTestCase):
     def test_rotation_native_create_suites_requires_strict_ordered_base64(self):
         lf = _repo_fixtures_by_gate()["CV-NATIVE-ROTATION-CREATE"]
         expected_b64 = (
-            ("NATIVE-ROT-CREATE-SET-01", "AQ=="),
-            ("NATIVE-ROT-CREATE-SET-02", "AQI="),
-            ("NATIVE-ROT-CREATE-SET-03", "AQI="),
-            ("NATIVE-ROT-CREATE-SET-04", "Ag=="),
-            ("NATIVE-ROT-CREATE-SET-05", "Ag=="),
-            ("NATIVE-ROT-CREATE-SET-06", "Ag=="),
+            ("NATIVE-ROT-CREATE-SET-01", "AQ=="), ("NATIVE-ROT-CREATE-SET-02", "AQI="), ("NATIVE-ROT-CREATE-SET-03", "AQI="),
+            ("NATIVE-ROT-CREATE-SET-04", "Ag=="), ("NATIVE-ROT-CREATE-SET-05", "Ag=="), ("NATIVE-ROT-CREATE-SET-06", "Ag=="),
         )
         for vid, token in expected_b64:
             with self.subTest(vid=vid):
                 self.assertEqual(_run_single_go_vector(lf, vid, _zero_envelope({"suite_ids": token}))[0], [])
 
         bad_cases = [
-            ("json_list", [1, 2], "expected base64 string"),
-            ("reversed", "AgE=", "expected=[1, 2] got=[2, 1]"),
-            ("bad_pad", "AQI", "invalid base64"),
-            ("non_canonical_pad_bits", "AQJ=", "non-canonical base64"),
-            ("extra_byte", "AQIA", "expected=[1, 2] got=[1, 2, 0]"),
-            ("null_val", None, "expected base64 string"),
+            ("json_list", [1, 2], "expected base64 string"), ("reversed", "AgE=", "expected=[1, 2] got=[2, 1]"),
+            ("bad_pad", "AQI", "invalid base64"), ("non_canonical_pad_bits", "AQJ=", "non-canonical base64"),
+            ("extra_byte", "AQIA", "expected=[1, 2] got=[1, 2, 0]"), ("null_val", None, "expected base64 string"),
         ]
         for label, bad_val, needle in bad_cases:
             with self.subTest(case=label):
@@ -1443,32 +1432,11 @@ class GoProfileOperationsAndRefusalsTests(_GoProfileTestCase):
 
     def test_featurebits_and_flagday_keep_activity_independent_of_signaling(self):
         fixtures = _repo_fixtures_by_gate()
-        fd06 = _zero_envelope(
-            {
-                "state": "DEFINED",
-                "boundary_height": 2016,
-                "prev_window_signal_count": 0,
-                "signal_window": 2016,
-                "signal_threshold": 1815,
-                "activation_height": 2000,
-                "consensus_active": True,
-            }
-        )
+        fd06 = _zero_envelope({"state": "DEFINED", "boundary_height": 2016, "prev_window_signal_count": 0, "signal_window": 2016, "signal_threshold": 1815, "activation_height": 2000, "consensus_active": True})
         self.assertEqual(_run_single_go_vector(fixtures["CV-FLAGDAY"], "CV-FD-06-consensus-active-even-if-defined", fd06)[0], [])
         _assert_problem(self, _run_single_go_vector(fixtures["CV-FLAGDAY"], "CV-FD-06-consensus-active-even-if-defined", dict(fd06, consensus_active=False))[0], "consensus_active expected=True got=False")
 
-        fd04 = _zero_envelope(
-            {
-                "state": "LOCKED_IN",
-                "boundary_height": 2016,
-                "prev_window_signal_count": 1815,
-                "signal_window": 2016,
-                "signal_threshold": 1815,
-                "estimated_activation_height": 4032,
-                "activation_height": 2000,
-                "consensus_active": True,
-            }
-        )
+        fd04 = _zero_envelope({"state": "LOCKED_IN", "boundary_height": 2016, "prev_window_signal_count": 1815, "signal_window": 2016, "signal_threshold": 1815, "estimated_activation_height": 4032, "activation_height": 2000, "consensus_active": True})
         self.assertEqual(_run_single_go_vector(fixtures["CV-FLAGDAY"], "CV-FD-04-signaling-ignored-high", fd04)[0], [])
 
     def test_featurebits_defined_and_locked_in_reject_spurious_fields(self):
@@ -1492,17 +1460,7 @@ class GoProfileOperationsAndRefusalsTests(_GoProfileTestCase):
 
     def test_flagday_requires_zero_and_false_pointer_fields(self):
         lf = _repo_fixtures_by_gate()["CV-FLAGDAY"]
-        fd01 = _zero_envelope(
-            {
-                "state": "STARTED",
-                "boundary_height": 0,
-                "prev_window_signal_count": 0,
-                "signal_window": 2016,
-                "signal_threshold": 1815,
-                "activation_height": 2000,
-                "consensus_active": False,
-            }
-        )
+        fd01 = _zero_envelope({"state": "STARTED", "boundary_height": 0, "prev_window_signal_count": 0, "signal_window": 2016, "signal_threshold": 1815, "activation_height": 2000, "consensus_active": False})
         probs01, _s, _d, comp01, _r = _run_single_go_vector(lf, "CV-FD-01-pre-activation", fd01)
         self.assertEqual(probs01, [])
         self.assertEqual(comp01, [("CV-FLAGDAY", "CV-FD-01-pre-activation")])
@@ -1609,6 +1567,15 @@ class GoProfileOperationsAndRefusalsTests(_GoProfileTestCase):
         rot_refusal = {"ok": False, "err": "descriptor-not-activated", "diagnostics": {"rotation_validation_err": "rotation-invalid"}, "weight": 0, "anchor_bytes": 0, "da_bytes": 0}
         self.assertEqual(_run_single_go_vector(lf_rot, "NATIVE-ROT-DESC-01", rot_refusal)[0], [])
         _assert_problem(self, _run_single_go_vector(lf_rot, "NATIVE-ROT-DESC-01", dict(rot_refusal, diagnostics="bad"))[0], "diagnostics expected object")
+        self.assertEqual(_run_single_go_vector(lf_rot, "NATIVE-ROT-DESC-08", _zero_envelope({}))[0], [])
+        probs_pos_diag, _s, _d, comp_pos_diag, _r = _run_single_go_vector(lf_rot, "NATIVE-ROT-DESC-08", _zero_envelope({"diagnostics": {"rotation_validation_err": "spurious"}}))
+        _assert_problem(self, probs_pos_diag, "unexpected key diagnostics")
+        self.assertEqual(comp_pos_diag, [])
+        merkle_refusal = {"ok": False, "err": "TX_ERR_PARSE", "weight": 0, "anchor_bytes": 0, "da_bytes": 0}
+        self.assertEqual(_run_single_go_vector(lf_m, "NEG-MERKLE-EMPTY-TXIDS", merkle_refusal)[0], [])
+        probs_neg_diag, _s, _d, comp_neg_diag, _r = _run_single_go_vector(lf_m, "NEG-MERKLE-EMPTY-TXIDS", dict(merkle_refusal, diagnostics={"x": 1}))
+        _assert_problem(self, probs_neg_diag, "unexpected key diagnostics")
+        self.assertEqual(comp_neg_diag, [])
 
     def test_ordered_and_sorted_list_semantics_across_operations(self):
         fixtures = _repo_fixtures_by_gate()
