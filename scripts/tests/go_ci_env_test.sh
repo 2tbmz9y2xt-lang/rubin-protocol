@@ -614,6 +614,89 @@ EOF
   assert_not_contains "${LAST_OUT}" "security precheck: PASS" "failing govulncheck omits pass"
 }
 
+run_dry_run_box() {
+  local art_dir="$1" fault="$2"; shift 2; chmod -R u+rwx -- "${art_dir}" 2>/dev/null || true; rm -rf -- "${art_dir}" "${DRY_BUILD_LOG}" "${DRY_RO_FILE}"
+  run_cold_env "RUBIN_PROCESS_ARTIFACT_PARENT=${art_dir}" "DRY_BUILD_LOG=${DRY_BUILD_LOG}" "DRY_FAKE_NODE=${DRY_FAKE_NODE}" "DRY_FAKE_FAULT=${fault}" "DRY_RO_FILE=${DRY_RO_FILE}" "$@"
+}
+test_dry_run_parity_modes_and_faults() {
+  local box="${TMP_ROOT}/dry-run-box" dry_script art_dir="${TMP_ROOT}/dry-run-art" bash_bin bad row_count spec fault need ro_dir ro_mode
+  DRY_BUILD_LOG="${TMP_ROOT}/dry-run-build.log"; DRY_FAKE_NODE="${TMP_ROOT}/dry-run-fake-node.py"; DRY_RO_FILE="${TMP_ROOT}/dry-run-ro-path.txt"; dry_script="${box}/scripts/test_node_dry_run_parity.sh"; bash_bin="$(type -P bash)"
+  mkdir -p "${box}/scripts"; cp "${REPO_ROOT}/scripts/test_node_dry_run_parity.sh" "${REPO_ROOT}/scripts/devnet-process-common.sh" "${box}/scripts/"; chmod +x "${dry_script}"
+  cat >"${box}/scripts/dev-env.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+mode="dual"; if [[ "${1:-}" == "--go" ]]; then mode="go"; shift; fi
+if [[ "${1:-}" != "--" ]]; then exit 2; fi; shift; tool="${1:-}"; printf '%s|%s\n' "${mode}" "${tool}" >>"${DRY_BUILD_LOG}"
+case "${tool}" in
+  go) out=""; while [[ $# -gt 0 ]]; do if [[ "$1" == "-o" ]]; then out="${2:-}"; fi; shift; done; cp "${DRY_FAKE_NODE}" "${out}" && chmod +x "${out}" ;;
+  cargo) out="${DRY_FAKE_NODE}.cargo"; cp "${DRY_FAKE_NODE}" "${out}" && chmod +x "${out}"; printf '{"reason":"compiler-artifact","target":{"name":"rubin-node","kind":["bin"]},"executable":"%s"}\n' "${out}" ;;
+  *) exit 2 ;;
+esac
+EOF
+  chmod +x "${box}/scripts/dev-env.sh"
+  cat >"${DRY_FAKE_NODE}" <<'PY'
+#!/usr/bin/env python3
+import base64, json, os, pathlib, signal, stat, sys, time
+P = pathlib.Path
+def env_w(p, obj): P(p).parent.mkdir(parents=True, exist_ok=True); P(p).write_text(json.dumps({"version": 1, "payload_b64": base64.b64encode(json.dumps(obj).encode()).decode(), "checksum": "0" * 64}))
+def env_r(p): return json.loads(base64.b64decode(json.loads(P(p).read_text())["payload_b64"]))
+args, impl, fault = sys.argv[1:], ("rust" if "rust" in P(__file__).name else "go"), os.environ.get("DRY_FAKE_FAULT", "")
+opts, plist, flags, i = {"--network": "devnet", "--datadir": "", "--bind": "0.0.0.0:19111", "--max-peers": "64", "--mine-blocks": "0"}, [], set(), 0
+while i < len(args):
+    t = args[i]
+    if t in ("--dry-run", "--create-store", "--mine-exit"): flags.add(t); i += 1
+    elif t == "--peer": plist.append(args[i + 1]); i += 2
+    else: opts[t] = args[i + 1]; i += 2
+dd, bn, mblk = opts["--datadir"], P(opts["--datadir"]).name, int(opts["--mine-blocks"])
+if "--create-store" in flags:
+    can = ["{:064x}".format(k) for k in range(1, mblk + 1)]; env_w(P(dd, "blockstore", "index.json"), {"canonical": can})
+    for h in can:
+        for sub, ext in (("headers", "bin"), ("blocks", "bin"), ("undo", "json")):
+            p = P(dd, "blockstore", sub, "{}.{}".format(h, ext)); p.parent.mkdir(parents=True, exist_ok=True); p.write_text("x")
+    env_w(P(dd, "chainstate.json"), {"version": 2, "has_tip": bool(can), "height": max(0, len(can) - 1), "tip_hash": can[-1] if can else "0" * 64, "already_generated": str(len(can) * 50), "utxos": [{"txid": h, "vout": 0} for h in can]})
+    if "--mine-exit" in flags: sys.exit(0)
+if "--dry-run" not in flags: signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); print("rubin-node skeleton running", flush=True); time.sleep(60); sys.exit(0)
+if fault == "sigterm_ro" and bn == "datadir-mode-0500":
+    if stat.S_IMODE(os.stat(dd).st_mode) != 0o500: sys.exit(99)
+    P(os.environ["DRY_RO_FILE"]).write_text(dd); os.kill(os.getppid(), signal.SIGTERM); sys.exit(0)
+if fault == "mutate_datadir" and bn == "healthy": P(dd, "mutated.tmp").write_text("x")
+cid = "88f8a9acdeeb902e27aa2fdcb8c46ecf818bf68dec5273ec1bcc5084e2333103"
+if opts.get("--genesis-file"): raw = json.loads(P(opts["--genesis-file"]).read_text())["chain_id_hex"].strip(); cid = (raw[2:] if raw.startswith(("0x", "0X")) else raw).lower()
+peers = list(dict.fromkeys(p for tok in [opts.get("--peers", "")] + plist for p in (x.strip() for x in tok.split(",")) if p))
+if fault == "sort_peers" and len(peers) > 1: peers.sort()
+can, csp = env_r(P(dd, "blockstore", "index.json"))["canonical"], P(dd, "chainstate.json")
+cs = env_r(csp) if csp.exists() else {"has_tip": False, "height": 0, "utxos": [], "already_generated": "0", "tip_hash": "0" * 64}
+tip = can[-1] if (can and ((fault == "bad_tip_absent" and bn == "absent-chainstate") or (fault == "bad_tip_stale" and bn == "stale-chainstate"))) else cs["tip_hash"]
+ht = str(cs["has_tip"]).lower()
+print(json.dumps({"network": opts["--network"], "data_dir": dd, "bind_addr": opts["--bind"], "max_peers": int(opts["--max-peers"]), "rpc_bind_addr": opts.get("--rpc-bind", ""), "mine_address": opts.get("--mine-address", ""), "chain_id_hex": cid, "peers": peers}))
+print("chainstate: has_tip={} height={} utxos={} already_generated={}{}\n{}\nsync: header_request_has_from={} header_request_limit=512 ibd=true\np2p: peer_slots={} connected={}".format(
+    ht, cs["height"], len(cs["utxos"]), cs["already_generated"], " tip=" + tip if can else "",
+    "blockstore: tip_height={} tip_hash={}".format(len(can) - 1, can[-1]) if can else "blockstore: empty",
+    ht, int(opts["--max-peers"]), 1 if (fault == "rust_mismatch" and impl == "rust") else 0))
+PY
+  for bad in invalid 0; do
+    rm -rf -- "${art_dir}" "${DRY_BUILD_LOG}"; run_in_env "PATH=" "RUBIN_GO_ONLY=${bad}" "RUBIN_PROCESS_ARTIFACT_PARENT=${art_dir}" "DRY_BUILD_LOG=${DRY_BUILD_LOG}" "${bash_bin}" "${dry_script}"
+    assert_eq "${LAST_RC}" "2" "invalid RUBIN_GO_ONLY=${bad} dry-run exit status"; assert_eq "${LAST_OUT}" "" "invalid RUBIN_GO_ONLY=${bad} dry-run stdout"
+    assert_contains "${LAST_ERR}" "RUBIN_GO_ONLY" "invalid RUBIN_GO_ONLY=${bad} dry-run stderr"; assert_file_absent "${art_dir}" "invalid RUBIN_GO_ONLY=${bad} skips artifact init"; assert_file_absent "${DRY_BUILD_LOG}" "invalid RUBIN_GO_ONLY=${bad} skips build"
+  done
+  run_dry_run_box "${art_dir}" "" "${DEV_ENV}" --go -- "${dry_script}"
+  assert_eq "${LAST_RC}" "0" "go-mode dry-run baseline exit status"; assert_eq "$(cat "${DRY_BUILD_LOG}")" "go|go" "go-mode dry-run build log"
+  row_count="$(grep -Ec '^(PASS  .+exit=0|SKIP  )' <<<"${LAST_OUT}")"; assert_eq "${row_count}" "25" "go-mode dry-run row count"
+  assert_contains "${LAST_OUT}" "PASS: Go --dry-run profile" "go-mode dry-run pass banner"; assert_not_contains "${LAST_OUT}" "Go/Rust --dry-run parity" "go-mode dry-run omits dual banner"
+  for spec in "bad_tip_absent|absent-chainstate: go projection differs" "bad_tip_stale|stale-chainstate: go projection differs" "sort_peers|f3-peers-csv-first: go projection differs" "mutate_datadir|healthy-run-1: go --dry-run mutated"; do
+    fault="${spec%%|*}"; need="${spec#*|}"; run_dry_run_box "${art_dir}" "${fault}" "${DEV_ENV}" --go -- "${dry_script}"
+    assert_eq "${LAST_RC}" "1" "fault ${fault} exit status"; assert_contains "${LAST_ERR}" "${need}" "fault ${fault} stderr"; assert_not_contains "${LAST_OUT}" "PASS: Go --dry-run profile" "fault ${fault} omits pass banner"
+  done
+  run_dry_run_box "${art_dir}" "rust_mismatch" "RUBIN_GO_ONLY=" "${dry_script}"
+  assert_eq "${LAST_RC}" "1" "dual rust mismatch exit status"; assert_contains "${LAST_ERR}" "cross-client projection mismatch" "dual rust mismatch stderr"
+  assert_eq "$(cat "${DRY_BUILD_LOG}")" $'dual|go\ndual|cargo' "dual rust mismatch build log"; assert_not_contains "${LAST_OUT}" "PASS: Go/Rust --dry-run parity" "dual rust mismatch omits pass banner"
+  if [[ "$(id -u)" != "0" ]]; then
+    run_dry_run_box "${art_dir}" "sigterm_ro" "${DEV_ENV}" --go -- "${dry_script}"
+    assert_eq "${LAST_RC}" "143" "sigterm mode-0500 exit status"; [[ -s "${DRY_RO_FILE}" ]] || fail "sigterm mode-0500 missing recorded path"
+    ro_dir="$(cat "${DRY_RO_FILE}")"; ro_mode="$(python3 -c 'import os,stat,sys; print(oct(stat.S_IMODE(os.stat(sys.argv[1]).st_mode)))' "${ro_dir}")"; assert_eq "${ro_mode}" "0o700" "sigterm mode-0500 restores 0700"
+  fi
+}
+
 COLD_PATH="$(build_cold_path)"
 [[ -n "${COLD_PATH}" ]] || fail "filtered cold PATH is empty"
 if (PATH="${COLD_PATH}"; hash -r; command -v cargo >/dev/null 2>&1 || command -v rustc >/dev/null 2>&1); then
@@ -639,5 +722,6 @@ else
   test_cold_host_legacy_refusal
 fi
 test_security_precheck_modes_and_refusals
+test_dry_run_parity_modes_and_faults
 
 echo "OK: go_ci_env_test passed"
