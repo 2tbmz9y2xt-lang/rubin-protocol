@@ -127,7 +127,6 @@ run_isolated_dev_env() {
     *) run_with_env "${COLD_HOME}" "${bin_dir}" "${HOST_OPENSSL_PREFIX}" "$@" ;;
   esac
 }
-
 test_go_profile_cold_home_and_exit_code() {
   run_cold_env "${DEV_ENV}" --go -- python3 -c 'import os; print(os.environ.get("RUBIN_GO_ONLY", "__UNSET__"))'
   assert_eq "${LAST_RC}" "0" "go profile cold-home exit status"; assert_eq "${LAST_OUT}" "1" "go profile exported child marker"
@@ -136,7 +135,6 @@ test_go_profile_cold_home_and_exit_code() {
   run_cold_env "${DEV_ENV}" --go -- python3 -c 'import os; print(os.getppid())'
   assert_eq "${LAST_RC}" "0" "go profile exec replacement exit status"; assert_eq "${LAST_OUT}" "$$" "go profile exec replacement parent pid"
 }
-
 test_go_profile_omits_cargo_bin_from_path() {
   local cargo_home cargo_bin
   if [[ -d "${BASE_HOME%/}/.cargo/bin" ]]; then cargo_home="${BASE_HOME%/}"; else cargo_home="${TMP_ROOT}/probe-home"; mkdir -p "${cargo_home}/.cargo/bin"; fi
@@ -145,7 +143,6 @@ test_go_profile_omits_cargo_bin_from_path() {
   run_with_env "${cargo_home}" "${COLD_PATH}" "${HOST_OPENSSL_PREFIX}" "${DEV_ENV}" --go -- python3 -c 'import os; print(os.environ.get("PATH", ""))'
   assert_eq "${LAST_RC}" "0" "go profile warm-home exit status"; assert_not_contains ":${LAST_OUT}:" ":${cargo_bin}:" "go profile child PATH omits cargo bin"
 }
-
 test_go_profile_unsets_p2p_interop() {
   local probe='import json, os; print(json.dumps([os.environ.get("RUBIN_GO_ONLY"), os.environ.get("RUBIN_P2P_INTEROP")]))'
   run_cold_env "RUBIN_P2P_INTEROP=1" "${DEV_ENV}" --go -- python3 -c "${probe}"
@@ -153,7 +150,6 @@ test_go_profile_unsets_p2p_interop() {
   run_cold_env "RUBIN_P2P_INTEROP=" "${DEV_ENV}" --go -- python3 -c "${probe}"
   assert_eq "${LAST_RC}" "0" "go profile empty interop exit status"; assert_eq "${LAST_OUT}" '["1", null]' "go profile unsets empty RUBIN_P2P_INTEROP"
 }
-
 test_go_profile_forwards_argv_exact() {
   local probe='import json, sys; print(json.dumps([[i, len(a), a] for i, a in enumerate(sys.argv[1:])]))'
   run_cold_env "${DEV_ENV}" --go -- python3 -c "${probe}" "two words" "--" ""
@@ -163,7 +159,6 @@ test_go_profile_forwards_argv_exact() {
   run_cold_env "${DEV_ENV}" -- python3 -c "${probe}" "--go"
   assert_eq "${LAST_RC}" "1" "dual dispatch with trailing --go refuses missing cargo"; assert_contains "${LAST_ERR}" "ERROR: missing required tool in PATH: cargo" "dual dispatch with trailing --go stderr"
 }
-
 test_dual_route_and_ambient_marker_refuse_missing_cargo() {
   local sentinel="${TMP_ROOT}/dual-cold-ran.log"
   run_cold_env "${DEV_ENV}" -- "${RECORDER}" "${sentinel}"
@@ -177,7 +172,6 @@ test_dual_route_and_ambient_marker_refuse_missing_cargo() {
   run_cold_env "RUBIN_GO_ONLY=invalid" "${DEV_ENV}" -- "${RECORDER}" "${sentinel}"
   assert_eq "${LAST_RC}" "1" "ambient invalid RUBIN_GO_ONLY on dual route exit status"; assert_contains "${LAST_ERR}" "ERROR: missing required tool in PATH: cargo" "ambient invalid RUBIN_GO_ONLY on dual route stderr"; assert_file_absent "${sentinel}" "ambient invalid RUBIN_GO_ONLY dual child dispatch"
 }
-
 test_malformed_go_forms_refuse_with_usage() {
   local sentinel="${TMP_ROOT}/malformed-go-ran.log"
   assert_usage_refusal "empty double-dash" "${sentinel}" "${DEV_ENV}" --
@@ -190,7 +184,6 @@ test_malformed_go_forms_refuse_with_usage() {
   assert_usage_refusal "empty string command after --go --" "${sentinel}" "${DEV_ENV}" --go -- ""
   assert_usage_refusal "empty string command with trailing arg" "${sentinel}" "${DEV_ENV}" --go -- "" "${RECORDER}" "${sentinel}"
 }
-
 test_invalid_openssl_prefix_precedes_usage_and_dispatch() {
   local bad_prefix="${TMP_ROOT}/missing-openssl-prefix" sentinel="${TMP_ROOT}/bad-prefix-ran.log" expected_err="ERROR: RUBIN_OPENSSL_PREFIX is set but missing bin/openssl: ${TMP_ROOT}/missing-openssl-prefix"
   run_with_env "${COLD_HOME}" "${COLD_PATH}" "${bad_prefix}" "${DEV_ENV}" --go -- "${RECORDER}" "${sentinel}"
@@ -200,7 +193,6 @@ test_invalid_openssl_prefix_precedes_usage_and_dispatch() {
   run_with_env "${COLD_HOME}" "${COLD_PATH}" "${bad_prefix}" "${DEV_ENV}" --
   assert_eq "${LAST_RC}" "1" "invalid OpenSSL prefix empty double-dash exit status"; assert_eq "${LAST_ERR}" "${expected_err}" "invalid OpenSSL prefix empty double-dash stderr"
 }
-
 assert_missing_go_tool_refusal() {
   local tool="$1" pinned bin_dir sentinel
   pinned="$(hardcoded_tool_path "${tool}" || true)"
@@ -213,7 +205,6 @@ assert_missing_go_tool_refusal() {
   assert_eq "${LAST_RC}" "1" "absent ${tool} refusal exit status"; assert_eq "${LAST_ERR}" "ERROR: missing required tool in PATH: ${tool}" "absent ${tool} refusal stderr"; assert_file_absent "${sentinel}" "absent ${tool} child dispatch"
 }
 test_go_profile_required_tools_refusal() { local tool; for tool in git python3 node npm go openssl pkg-config; do assert_missing_go_tool_refusal "${tool}"; done; }
-
 test_dual_missing_rustc_refusal() {
   local pinned cargo_only_bin sentinel
   pinned="$(hardcoded_tool_path rustc || true)"
@@ -224,7 +215,6 @@ test_dual_missing_rustc_refusal() {
   run_with_env "${COLD_HOME}" "${cargo_only_bin}" "${HOST_OPENSSL_PREFIX}" "${DEV_ENV}" -- "${RECORDER}" "${sentinel}"
   assert_eq "${LAST_RC}" "1" "dual route missing-rustc exit status"; assert_eq "${LAST_ERR}" "ERROR: missing required tool in PATH: rustc" "dual route missing-rustc stderr"; assert_file_absent "${sentinel}" "dual route missing-rustc child dispatch"
 }
-
 assert_missing_pair_order() {
   local mode="$1" first="$2" second="$3" tool pinned bin_dir sentinel
   local -a prefix_args=(--)
@@ -239,13 +229,11 @@ assert_missing_pair_order() {
   run_isolated_dev_env "${bin_dir}" "${first} ${second}" "${DEV_ENV}" "${prefix_args[@]}" "${RECORDER}" "${sentinel}"
   assert_eq "${LAST_RC}" "1" "order ${mode} ${first} before ${second} exit status"; assert_eq "${LAST_ERR}" "ERROR: missing required tool in PATH: ${first}" "order ${mode} ${first} before ${second} stderr"; assert_file_absent "${sentinel}" "order ${mode} ${first} before ${second} child dispatch"
 }
-
 test_check_required_ordering() {
   local pair
   for pair in git:python3 python3:node node:npm npm:go go:openssl openssl:pkg-config; do assert_missing_pair_order go "${pair%:*}" "${pair#*:}"; done
   for pair in go:cargo cargo:rustc rustc:openssl; do assert_missing_pair_order dual "${pair%:*}" "${pair#*:}"; done
 }
-
 test_check_required_precedes_fips_only_guard() {
   local empty_modules="${TMP_ROOT}/order-empty-ossl-modules" empty_conf="${TMP_ROOT}/order-empty-openssl.cnf" sentinel="${TMP_ROOT}/order-tool-before-fips.log" tool="" candidate bin_dir
   mkdir -p "${empty_modules}"; : >"${empty_conf}"
@@ -851,6 +839,8 @@ test_rpc_smoke_modes_and_faults() {
 set -euo pipefail
 mode="dual"; [[ "${1:-}" != "--go" ]] || { mode="go"; shift; }
 [[ "${1:-}" == "--" ]] || exit 2; shift; tool="${1:-}"
+if [[ "${tool}" == *fips-preflight.sh ]]; then printf 'FIPS_PREFLIGHT|%s\n' "${mode}" >>"${RPC_BUILD_LOG}"; echo "OK: fips-preflight"; exit "${STUB_FIPS_RC:-0}"; fi
+if [[ "${RUBIN_OPENSSL_FIPS_MODE:-off}" == "only" && "${RUBIN_OPENSSL_SKIP_FIPS_GUARD:-0}" != "1" ]]; then echo "[dev-env] enforcing FIPS-only runtime guard via fips-preflight.sh"; fi
 case "${tool}" in
   go) if [[ " $* " == *" run "* ]]; then printf '%s|go|run|keygen\n' "${mode}" >>"${RPC_BUILD_LOG}"; printf '{"from_der_hex":"aa","mine_address_hex":"bb","to_address_hex":"cc"}\n'; else out=""; while [[ $# -gt 0 ]]; do [[ "$1" != "-o" ]] || out="${2:-}"; shift; done; printf '%s|go|build|%s\n' "${mode}" "${out##*/}" >>"${RPC_BUILD_LOG}"; cp "${RPC_FAKE_BIN}" "${out}" && chmod +x "${out}"; fi ;;
   bash|cargo) printf '%s|cargo|rubin-node\n' "${mode}" >>"${RPC_BUILD_LOG}"; dst="$(dirname "${BASH_SOURCE[0]}")/../clients/rust/target/debug/rubin-node"; cp "${RPC_FAKE_BIN}" "${dst}" && chmod +x "${dst}" ;;
@@ -1052,6 +1042,11 @@ PY
   fi
   run_rpc_box "" "RUBIN_GO_ONLY=" "${rpc_script}"
   assert_eq "${LAST_RC}" "0" "dual-mode rpc baseline exit status"; assert_contains "${LAST_OUT}" "PASS: Go/Rust devnet RPC parity smoke matched tip" "dual-mode rpc pass banner"; assert_contains "$(cat "${RPC_BUILD_LOG}")" "dual|cargo|rubin-node" "dual-mode rpc builds rust"
+  run_rpc_box "" "RUBIN_GO_ONLY=1" "RUBIN_OPENSSL_FIPS_MODE=only" "${rpc_script}"
+  assert_eq "${LAST_RC}" "0" "fips-only rpc exit status"; assert_contains "${LAST_OUT}" "PASS: Go devnet RPC smoke matched tip" "fips-only rpc pass banner"; assert_contains "${LAST_ERR}" "OK: fips-preflight" "fips-only rpc preflight stderr"; assert_not_contains "${LAST_OUT}" "OK: fips-preflight" "fips-only rpc preflight omits stdout"
+  assert_eq "$(cat "${RPC_BUILD_LOG}")" $'go|go|build|rubin-node-go\ngo|go|build|rubin-txgen\nFIPS_PREFLIGHT|go\ngo|go|run|keygen' "fips-only rpc build log"
+  run_rpc_box "" "RUBIN_GO_ONLY=1" "RUBIN_OPENSSL_FIPS_MODE=only" "STUB_FIPS_RC=19" "${rpc_script}"
+  assert_eq "${LAST_RC}" "19" "fips-fail rpc exit status"; assert_contains "$(cat "${RPC_BUILD_LOG}")" "FIPS_PREFLIGHT|go" "fips-fail rpc logs preflight"; assert_not_contains "$(cat "${RPC_BUILD_LOG}")" "go|run|keygen" "fips-fail rpc stops before keygen"; assert_not_contains "${LAST_OUT}" "PASS:" "fips-fail rpc omits pass banner"; assert_file_absent "${RPC_CALL_LOG}" "fips-fail rpc skips nodes"
 }
 
 run_gate_box() {
@@ -1078,6 +1073,8 @@ case "${0##*/}" in
     mode="dual"
     if [[ "${1:-}" == "--go" ]]; then mode="go"; export RUBIN_GO_ONLY=1; unset RUBIN_P2P_INTEROP; shift; else unset RUBIN_GO_ONLY; fi
     [[ "${1:-}" == "--" ]] || exit 2; shift
+    if [[ "${1:-}" == *fips-preflight.sh ]]; then printf 'FIPS_PREFLIGHT|%s\n' "${mode}" >>"${GATE_CALL_LOG}"; echo "OK: fips-preflight"; exit "${STUB_FIPS_RC:-0}"; fi
+    if [[ "${RUBIN_OPENSSL_FIPS_MODE:-off}" == "only" && "${RUBIN_OPENSSL_SKIP_FIPS_GUARD:-0}" != "1" ]]; then echo "[dev-env] enforcing FIPS-only runtime guard via fips-preflight.sh"; fi
     printf 'DEVENV|%s|%s\n' "${mode}" "$1" >>"${GATE_CALL_LOG}"
     export PATH="${GATE_BIN}:${PATH}"
     exec "$@" ;;
@@ -1098,24 +1095,26 @@ case "${0##*/}" in
     printf 'GO|%s|%s|%s\n' "${RUBIN_GO_ONLY:-}" "${RUBIN_P2P_INTEROP:-}" "$*" >>"${GATE_CALL_LOG}"
     case " $* " in
       *"TestAnnounceTx"*)
-        if [[ "${GATE_FAULT:-}" == "skip_relay" ]]; then
-          printf '{"Action":"skip","Test":"TestAnnounceTx"}\n'
-        else
-          printf '{"Action":"pass","Test":"TestAnnounceTx"}\n{"Action":"pass","Test":"TestAnnounceTxMetadataError"}\n'
-        fi ;;
+        case "${GATE_FAULT:-}" in
+          skip_relay) printf '{"Action":"skip","Test":"TestAnnounceTx"}\n' ;;
+          subtest_relay) printf '%s\n' '{"Action":"pass","Test":"TestAnnounceTx/sub"}' '{"Action":"pass","Test":"TestAnnounceTxMetadataError"}' ;;
+          *) printf '%s\n' '{"Action":"pass","Test":"TestAnnounceTx"}' '{"Action":"pass","Test":"TestAnnounceTxMetadataError"}' ;;
+        esac ;;
       *"TestApplyBlockWithReorgRequeuesDisconnectedTransactionsIntoMempool"*) printf '{"Action":"pass","Test":"TestApplyBlockWithReorgRequeuesDisconnectedTransactionsIntoMempool"}\n' ;;
       *"TestParallel|TestPV|TestShadow"*)
-        if [[ "${GATE_FAULT:-}" == "no_tests_pv" ]]; then
-          printf 'testing: warning: no tests to run\n'
-        else
-          for t in TestPV14_CollectValues_AllOK TestPV14_CollectValues_WithError TestPV14_DeterministicReplay_MultiTxBlock_Parity \
-            TestPV14_FirstTxError_AllValid TestPV14_FirstTxError_Empty TestPV14_FirstTxError_FirstByIndex TestPV14_FirstTxError_SingleError \
-            TestPV14_RunTxValidationWorkers_CancelledContext TestPV14_RunTxValidationWorkers_ValidP2PK TestPV14_RunTxValidationWorkers_WithSigCache \
-            TestPV14_SigCache_HitMissTracking TestPV14_SigCheckQueue_AssertFlushedNonEmpty TestPV14_SigCheckQueue_FlushEmpty \
-            TestPV14_SigCheckQueue_NilErrOnFail TestPV14_ValidateTxLocal_WitnessUnderflow TestPV14_WorkerPool_EmptyTasks TestPV14_WorkerPool_PanicRecovery; do
-            printf '{"Action":"pass","Test":"%s"}\n' "${t}"
-          done
-        fi ;;
+        case "${GATE_FAULT:-}" in
+          no_tests_pv) printf '%s\n' '{"Action":"start","Package":"p"}' '{"Action":"output","Package":"p","Output":"testing: warning: no tests to run\n"}' '{"Action":"pass","Package":"p"}' ;;
+          bad_json_pv) printf 'testing: warning: no tests to run\n' ;;
+          *)
+            for t in TestPV14_CollectValues_AllOK TestPV14_CollectValues_WithError TestPV14_DeterministicReplay_MultiTxBlock_Parity \
+              TestPV14_FirstTxError_AllValid TestPV14_FirstTxError_Empty TestPV14_FirstTxError_FirstByIndex TestPV14_FirstTxError_SingleError \
+              TestPV14_RunTxValidationWorkers_CancelledContext TestPV14_RunTxValidationWorkers_ValidP2PK TestPV14_RunTxValidationWorkers_WithSigCache \
+              TestPV14_SigCache_HitMissTracking TestPV14_SigCheckQueue_AssertFlushedNonEmpty TestPV14_SigCheckQueue_FlushEmpty \
+              TestPV14_SigCheckQueue_NilErrOnFail TestPV14_ValidateTxLocal_WitnessUnderflow TestPV14_WorkerPool_EmptyTasks TestPV14_WorkerPool_PanicRecovery; do
+              [[ "${GATE_FAULT:-}" != "partial_pv" || "${t}" != "TestPV14_WorkerPool_PanicRecovery" ]] || continue
+              printf '{"Action":"pass","Test":"%s"}\n' "${t}"
+            done ;;
+        esac ;;
     esac ;;
   cargo) printf 'CARGO|%s\n' "$*" >>"${GATE_CALL_LOG}" ;;
   git) if [[ "$*" == *"rev-parse HEAD"* ]]; then printf '0000000000000000000000000000000000000000\n'; else exit 1; fi ;;
@@ -1151,14 +1150,20 @@ EOF
   run_gate_box "${COLD_PATH}" "fail_atomic" "${DEV_ENV}" --go -- bash "${gate_script}"
   assert_eq "${LAST_RC}" "9" "atomic-parent fault exit status"; assert_not_contains "${LAST_OUT}" "[node-runtime-go-profile] PASS" "atomic-parent fault omits pass banner"
   assert_not_contains "$(cat "${GATE_CALL_LOG}")" "RPC_SMOKE|" "atomic-parent fault stops before rpc smoke"; assert_file_absent "${GATE_REPORT}" "atomic-parent fault skips report"; assert_file_absent "${GATE_PV_REPORT}" "atomic-parent fault skips pv report"
-  for spec in "empty_dry_run|missing required banner: PASS: Go --dry-run profile" "skip_relay|action=skip" "no_tests_pv|invalid go test -json"; do
+  for spec in "empty_dry_run|missing required banner: PASS: Go --dry-run profile" "skip_relay|action=skip" "subtest_relay|missing required passing Go tests: TestAnnounceTx" \
+    "no_tests_pv|missing required passing Go tests:" "bad_json_pv|invalid go test -json line 1" "partial_pv|missing required passing Go tests: TestPV14_WorkerPool_PanicRecovery"; do
     fault="${spec%%|*}"; need="${spec#*|}"; run_gate_box "${COLD_PATH}" "${fault}" "${DEV_ENV}" --go -- bash "${gate_script}"
     assert_eq "${LAST_RC}" "1" "runtime fault ${fault} exit status"; assert_contains "${LAST_ERR}" "${need}" "runtime fault ${fault} stderr"
     assert_not_contains "${LAST_ERR}" "Traceback" "runtime fault ${fault} omits traceback"; assert_not_contains "${LAST_OUT}" "[node-runtime-go-profile] PASS" "runtime fault ${fault} omits pass banner"
     assert_file_absent "${GATE_REPORT}" "runtime fault ${fault} skips report"; assert_file_absent "${GATE_PV_REPORT}" "runtime fault ${fault} skips pv report"
     [[ "${fault}" != "empty_dry_run" ]] || assert_not_contains "$(cat "${GATE_CALL_LOG}")" "LOCK|" "empty_dry_run stops before storage lock"
-    [[ "${fault}" != "skip_relay" ]] || assert_not_contains "$(cat "${GATE_CALL_LOG}")" "TestApplyBlockWithReorg" "skip_relay stops before reorg"
+    [[ "${fault}" != "skip_relay" && "${fault}" != "subtest_relay" ]] || assert_not_contains "$(cat "${GATE_CALL_LOG}")" "TestApplyBlockWithReorg" "${fault} stops before reorg"
   done
+  run_gate_box "${COLD_PATH}" "" "RUBIN_GO_ONLY=1" "RUBIN_OPENSSL_FIPS_MODE=only" "${bash_bin}" "${gate_script}"
+  assert_eq "${LAST_RC}" "0" "fips-only runtime exit status"; assert_contains "${LAST_OUT}" "[node-runtime-go-profile] PASS" "fips-only runtime pass banner"; assert_contains "${LAST_OUT}" '"Test":"TestPV14_CollectValues_AllOK"' "fips-only runtime propagates pv json"; assert_contains "${LAST_ERR}" "OK: fips-preflight" "fips-only runtime preflight stderr"; assert_not_contains "${LAST_OUT}" "OK: fips-preflight" "fips-only runtime preflight omits stdout"
+  log="$(cat "${GATE_CALL_LOG}")"; assert_contains "${log}" "FIPS_PREFLIGHT|go" "fips-only runtime logs preflight"; assert_contains "${log}" "GO|1||-C ${box}/clients/go test -json ./consensus/" "fips-only runtime runs pv"; assert_file_absent "${GATE_REPORT}" "fips-only runtime skips report"; assert_file_absent "${GATE_PV_REPORT}" "fips-only runtime skips pv report"
+  run_gate_box "${COLD_PATH}" "" "RUBIN_GO_ONLY=1" "RUBIN_OPENSSL_FIPS_MODE=only" "STUB_FIPS_RC=19" "${bash_bin}" "${gate_script}"
+  assert_eq "${LAST_RC}" "19" "fips-fail runtime exit status"; log="$(cat "${GATE_CALL_LOG}")"; assert_contains "${log}" "FIPS_PREFLIGHT|go" "fips-fail runtime logs preflight"; assert_not_contains "${log}" "GO|1||-C " "fips-fail runtime stops before go test"; assert_not_contains "${LAST_OUT}" "[node-runtime-go-profile] PASS" "fips-fail runtime omits pass banner"; assert_file_absent "${GATE_REPORT}" "fips-fail runtime skips report"; assert_file_absent "${GATE_PV_REPORT}" "fips-fail runtime skips pv report"
   run_gate_box "${GATE_BIN}:${COLD_PATH}" "" "${bash_bin}" "${gate_script}"
   assert_eq "${LAST_RC}" "0" "dual-mode unset runtime exit status"; assert_contains "${LAST_OUT}" "[node-runtime-total-parity] PASS" "dual-mode unset runtime pass banner"
   log="$(cat "${GATE_CALL_LOG}")"

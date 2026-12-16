@@ -54,7 +54,10 @@ if (( RUBIN_GO_ONLY_MODE == 1 )); then
     local required_csv="$1" json_out="${GATE_TMP}/json.out" rc=0
     shift
     : >"${json_out}"
-    "$@" >"${json_out}" || rc=$?
+    if [[ "${RUBIN_OPENSSL_FIPS_MODE:-off}" == "only" && "${RUBIN_OPENSSL_SKIP_FIPS_GUARD:-0}" != "1" ]]; then
+      "${DEV_ENV}" --go -- "${REPO_ROOT}/scripts/crypto/openssl/fips-preflight.sh" >&2 || return $?
+    fi
+    RUBIN_OPENSSL_SKIP_FIPS_GUARD=1 "$@" >"${json_out}" || rc=$?
     cat "${json_out}"
     (( rc == 0 )) || return "${rc}"
     python3 - "${json_out}" "${required_csv}" <<'PY'

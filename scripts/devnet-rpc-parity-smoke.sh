@@ -391,7 +391,10 @@ func main() {
 EOF
 
 echo "Generating temporary devnet key material"
-"${DEV_ENV}" "${DEV_ENV_ARGS[@]}" go -C "${GO_MODULE_ROOT}" run "${KEYGEN_GO}" >"${KEYGEN_JSON}"
+if [[ "${RUBIN_OPENSSL_FIPS_MODE:-off}" == "only" && "${RUBIN_OPENSSL_SKIP_FIPS_GUARD:-0}" != "1" ]]; then
+  "${DEV_ENV}" "${DEV_ENV_ARGS[@]}" "${REPO_ROOT}/scripts/crypto/openssl/fips-preflight.sh" >&2
+fi
+RUBIN_OPENSSL_SKIP_FIPS_GUARD=1 "${DEV_ENV}" "${DEV_ENV_ARGS[@]}" go -C "${GO_MODULE_ROOT}" run "${KEYGEN_GO}" >"${KEYGEN_JSON}"
 
 FROM_DER_HEX="$(python3 - "${KEYGEN_JSON}" <<'PY'
 import json, sys
