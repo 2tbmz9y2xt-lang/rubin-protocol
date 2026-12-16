@@ -129,7 +129,7 @@ def call_tool(tool_path: pathlib.Path, req: Dict[str, Any]) -> Dict[str, Any]:
     out = p.stdout.decode("utf-8", errors="replace")
     try:
         return json.loads(out)
-    except json.JSONDecodeError as e:
+    except (json.JSONDecodeError, ValueError) as e:
         raise RuntimeError(f"tool returned non-json: {tool_path}\n{out}\n{e}")
 
 
@@ -483,6 +483,13 @@ MAX_U128_DIGITS = len(str(MAX_U128))
 ABSENT = object()
 
 
+def _safe_repr(val: Any) -> str:
+    try:
+        return repr(val)
+    except ValueError:
+        return f"<int bit_length={val.bit_length()}>" if type(val) is int else f"<{type(val).__name__}>"
+
+
 def _parse_u128_decimal(value: str) -> Optional[int]:
     if len(value) > MAX_U128_DIGITS:
         return None
@@ -492,7 +499,7 @@ def _parse_u128_decimal(value: str) -> Optional[int]:
 
 def _exact_uint_int(value: int, problems: List[str], ctx: str) -> Optional[int]:
     if value < 0 or value > MAX_U64:
-        problems.append(f"{ctx}: legacy numeric token out of u64 range: {value}")
+        problems.append(f"{ctx}: legacy numeric token out of u64 range: {_safe_repr(value)}")
         return None
     return value
 
@@ -535,7 +542,7 @@ def exact_uint(value: Any, problems: List[str], ctx: str) -> Optional[int]:
         return _exact_uint_int(value, problems, ctx)
     if isinstance(value, str):
         return _exact_uint_str(value, problems, ctx)
-    problems.append(f"{ctx}: not a canonical unsigned decimal value: {value!r}")
+    problems.append(f"{ctx}: not a canonical unsigned decimal value: {_safe_repr(value)}")
     return None
 
 
@@ -545,7 +552,7 @@ def canonical_uint128_output(value: Any, problems: List[str], ctx: str) -> Optio
         problems.append(f"{ctx}: missing canonical decimal string")
         return None
     if not isinstance(value, str):
-        problems.append(f"{ctx}: expected canonical decimal string, got {value!r}")
+        problems.append(f"{ctx}: expected canonical decimal string, got {_safe_repr(value)}")
         return None
     return exact_uint(value, problems, ctx)
 
@@ -3023,22 +3030,22 @@ def _exp_numeric(kind: str, raw: Any, prefix: str, field: str, problems: List[st
     if kind == "u64":
         if type(raw) is int and 0 <= raw <= MAX_U64:
             return raw
-        problems.append(f"{prefix}: {field} expected uint64 int, got {raw!r}")
+        problems.append(f"{prefix}: {field} expected uint64 int, got {_safe_repr(raw)}")
         return None
     num = _as_finite_float(raw)
     if num is not None:
         return num
-    problems.append(f"{prefix}: {field} expected finite number, got {raw!r}")
+    problems.append(f"{prefix}: {field} expected finite number, got {_safe_repr(raw)}")
     return None
 
 
 def _exp_list(kind: str, raw: Any, prefix: str, field: str, problems: List[str]) -> Any:
     elem_type = _LIST_ELEM_TYPES[kind]
     if not _is_typed_list(raw, elem_type):
-        problems.append(f"{prefix}: {field} expected {elem_type.__name__} list, got {raw!r}")
+        problems.append(f"{prefix}: {field} expected {elem_type.__name__} list, got {_safe_repr(raw)}")
         return None
     if kind == "b64_u8_ordered" and any(x < 0 or x > 255 for x in raw):
-        problems.append(f"{prefix}: {field} byte out of range: {raw!r}")
+        problems.append(f"{prefix}: {field} byte out of range: {_safe_repr(raw)}")
         return None
     return list(raw)
 
@@ -3049,7 +3056,7 @@ def _parse_expected(kind: str, raw: Any, prefix: str, field: str, problems: List
     if kind in _SCALAR_TYPES:
         if type(raw) is _SCALAR_TYPES[kind]:
             return raw
-        problems.append(f"{prefix}: {field} expected {kind}, got {raw!r}")
+        problems.append(f"{prefix}: {field} expected {kind}, got {_safe_repr(raw)}")
         return None
     return _exp_list(kind, raw, prefix, field, problems)
 
@@ -3199,8 +3206,12 @@ def _check_no_mutation_consistency(v: Dict[str, Any], fields: List[GoFieldSpec],
     by_key = {spec.key: spec.expected for spec in fields}
     if by_key.get("mutated") is not (not no_mut):
         problems.append(f"{prefix}: expect_no_mutation conflicts with expect_mutated")
-    if no_mut and by_key.get("mutation_checked") is not True:
+    if not no_mut:
+        return
+    if by_key.get("mutation_checked") is not True:
         problems.append(f"{prefix}: expect_no_mutation requires expect_mutation_checked=true")
+    if (by_key.get("pool_len_before"), by_key.get("pool_len_after")) != (0, 0):
+        problems.append(f"{prefix}: expect_no_mutation requires zero pool lengths")
 
 
 def _build_relay_meta_fields(v: Dict[str, Any], prefix: str, problems: List[str]) -> Tuple[List[GoFieldSpec], Set[str]]:
@@ -3268,7 +3279,7 @@ def resolve_go_expectation(gate: str, v: Dict[str, Any], source_file: str, sourc
     prefix = f"{gate}/{vid}"
     op = normalized_vector_op(gate, v)
     if op not in _ALL_GO_OPS:
-        return None, [f"{prefix}: unsupported or missing op {op!r}"]
+        return None, [f"{prefix}: unsupported or missing op {_safe_repr(op)}"]
     problems: List[str] = []
     expected_ok = True if "expect_ok" not in v else _parse_expected("bool", v["expect_ok"], prefix, "expect_ok", problems)
     if expected_ok is None:
@@ -3289,15 +3300,15 @@ def resolve_go_expectation(gate: str, v: Dict[str, Any], source_file: str, sourc
 def _chk_scalar(kind: str, got: Any, expected: Any, prefix: str, key: str) -> Optional[str]:
     want = int if kind == "u64" else _SCALAR_TYPES[kind]
     if type(got) is not want:
-        return f"{prefix}: {key} expected {kind}, got {got!r}"
+        return f"{prefix}: {key} expected {kind}, got {_safe_repr(got)}"
     if kind == "u64" and (got < 0 or got > MAX_U64):
-        return f"{prefix}: {key} out of uint64 range: {got}"
-    return f"{prefix}: {key} expected={expected!r} got={got!r}" if got != expected else None
+        return f"{prefix}: {key} out of uint64 range: {_safe_repr(got)}"
+    return f"{prefix}: {key} expected={_safe_repr(expected)} got={_safe_repr(got)}" if got != expected else None
 
 
 def _chk_u128_str(got: Any, expected: int, prefix: str, key: str) -> Optional[str]:
     if not isinstance(got, str):
-        return f"{prefix}: {key} expected canonical decimal string, got {got!r}"
+        return f"{prefix}: {key} expected canonical decimal string, got {_safe_repr(got)}"
     if not CANONICAL_DECIMAL.match(got):
         return f"{prefix}: {key} non-canonical decimal string: {got!r}"
     parsed = _parse_u128_decimal(got)
@@ -3309,21 +3320,21 @@ def _chk_u128_str(got: Any, expected: int, prefix: str, key: str) -> Optional[st
 def _chk_float(got: Any, expected: float, prefix: str, key: str) -> Optional[str]:
     num = _as_finite_float(got)
     if num is None:
-        return f"{prefix}: {key} expected finite number, got {got!r}"
-    return f"{prefix}: {key} expected={expected} got={got}" if abs(num - expected) > 1e-9 else None
+        return f"{prefix}: {key} expected finite number, got {_safe_repr(got)}"
+    return f"{prefix}: {key} expected={expected} got={_safe_repr(got)}" if abs(num - expected) > 1e-9 else None
 
 
 def _chk_list(kind: str, got: Any, expected: Any, prefix: str, key: str) -> Optional[str]:
     elem_type = _LIST_ELEM_TYPES[kind]
     if not _is_typed_list(got, elem_type):
-        return f"{prefix}: {key} expected {elem_type.__name__} list, got {got!r}"
+        return f"{prefix}: {key} expected {elem_type.__name__} list, got {_safe_repr(got)}"
     lhs, rhs = (sorted(got), sorted(expected)) if kind.endswith("_sorted") else (got, expected)
-    return f"{prefix}: {key} expected={expected} got={got}" if lhs != rhs else None
+    return f"{prefix}: {key} expected={_safe_repr(expected)} got={_safe_repr(got)}" if lhs != rhs else None
 
 
 def _chk_b64_u8_ordered(got: Any, expected: List[int], prefix: str, key: str) -> Optional[str]:
     if not isinstance(got, str):
-        return f"{prefix}: {key} expected base64 string, got {got!r}"
+        return f"{prefix}: {key} expected base64 string, got {_safe_repr(got)}"
     try:
         decoded = base64.b64decode(got.encode("ascii"), validate=True)
     except (UnicodeEncodeError, binascii.Error, ValueError):
@@ -3363,7 +3374,7 @@ def _check_one_go_field(resp: Dict[str, Any], spec: GoFieldSpec, prefix: str) ->
     if alias_err is not None:
         return None, alias_err
     if spec.presence == "absent" or (spec.presence == "omit_zero" and spec.expected in (False, 0, 0.0, "", [])):
-        return (actual_key, f"{prefix}: {actual_key} must be absent, got {resp[actual_key]!r}") if actual_key is not None else (None, None)
+        return (actual_key, f"{prefix}: {actual_key} must be absent, got {_safe_repr(resp[actual_key])}") if actual_key is not None else (None, None)
     if actual_key is None:
         return None, f"{prefix}: missing required {spec.key}"
     return actual_key, _check_present_go_field(resp, actual_key, spec, prefix)
@@ -3371,9 +3382,9 @@ def _check_one_go_field(resp: Dict[str, Any], spec: GoFieldSpec, prefix: str) ->
 
 def _check_extra_go_key(key: str, val: Any, allow_diagnostics: bool, prefix: str) -> Optional[str]:
     if key == "diagnostics" and allow_diagnostics:
-        return None if isinstance(val, dict) else f"{prefix}: diagnostics expected object, got {val!r}"
+        return None if isinstance(val, dict) else f"{prefix}: diagnostics expected object, got {_safe_repr(val)}"
     if key in GO_UNCONDITIONAL_ZERO_KEYS:
-        return None if (type(val) is int and val == 0) else f"{prefix}: unexpected non-zero {key}={val!r}"
+        return None if (type(val) is int and val == 0) else f"{prefix}: unexpected non-zero {key}={_safe_repr(val)}"
     return f"{prefix}: unexpected key {key}"
 
 
@@ -3389,7 +3400,7 @@ def _check_go_ok_and_err(resp: Dict[str, Any], expectation: GoExpectation, prefi
     if ok_err is not None:
         return ok_err
     if expectation.err is None:
-        return f"{prefix}: err must be absent, got {resp['err']!r}" if "err" in resp else None
+        return f"{prefix}: err must be absent, got {_safe_repr(resp['err'])}" if "err" in resp else None
     return f"{prefix}: missing required err" if "err" not in resp else _chk_scalar("str", resp["err"], expectation.err, prefix, "err")
 
 
@@ -3565,10 +3576,12 @@ def _execute_go_fixture(item: LoadedFixture, expectations: Dict[Tuple[str, str],
     for v in vectors:
         vid = v["id"]
         ctx = GoRunContext(item.filename, item.sha256, dispatched, completed, expectations[(gate, vid)])
+        dispatched_before = len(dispatched)
         try:
             vec_problems, skipped = normalize_validation_result(validate_vector(gate, v, go_cli, None, vectors_by_id, go_only=True, go_context=ctx))
         except (KeyError, ValueError, TypeError) as exc:
-            problems.append(f"{gate}/{vid}: request build failed: {exc}")
+            stage = "response validation" if len(dispatched) > dispatched_before else "request build"
+            problems.append(f"{gate}/{vid}: {stage} failed: {exc}")
             continue
         problems.extend(vec_problems)
         if skipped:
