@@ -313,50 +313,91 @@ PY
 
 cat >"${EXPECT_PY}" <<'PY'
 """Independent 20-field dry-run expectation derived from pre-run inputs."""
-import base64, json, os, re, sys
-HEX64, UINT = re.compile(r"^[0-9a-f]{64}$"), re.compile(r"^(0|[1-9][0-9]*)$")
+import base64
+import json
+import os
+import re
+import sys
+
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
+UINT = re.compile(r"^(0|[1-9][0-9]*)$")
 DEFAULT_CID = "88f8a9acdeeb902e27aa2fdcb8c46ecf818bf68dec5273ec1bcc5084e2333103"
 VFLAGS = {"--network", "--datadir", "--genesis-file", "--bind", "--peers", "--max-peers", "--rpc-bind", "--mine-address", "--mine-blocks", "--pv-mode", "--pv-shadow-max"}
-def die(msg): sys.stderr.write("expectation error: {}\n".format(msg)); raise SystemExit(1)
+
+
+def die(msg):
+    sys.stderr.write("expectation error: {}\n".format(msg))
+    raise SystemExit(1)
+
+
+def load_json(path, label):
+    try:
+        with open(path, "rb") as fh:
+            return json.load(fh)
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+        die("failed to read {}: {}".format(label, exc))
+
+
 def unwrap(path):
-    with open(path, "rb") as fh: env = json.load(fh)
-    if not isinstance(env, dict) or isinstance(env.get("version"), bool) or env.get("version") != 1 or not isinstance(env.get("payload_b64"), str): die("invalid store envelope: {}".format(path))
-    data = json.loads(base64.b64decode(env["payload_b64"], validate=True))
-    if not isinstance(data, dict): die("invalid store payload: {}".format(path))
+    env = load_json(path, "store envelope {}".format(path))
+    if (not isinstance(env, dict) or isinstance(env.get("version"), bool)
+            or env.get("version") != 1 or not isinstance(env.get("payload_b64"), str)):
+        die("invalid store envelope: {}".format(path))
+    try:
+        data = json.loads(base64.b64decode(env["payload_b64"], validate=True))
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+        die("invalid store payload {}: {}".format(path, exc))
+    if not isinstance(data, dict):
+        die("invalid store payload: {}".format(path))
     return data
+
+
+if len(sys.argv) < 2:
+    die("missing datadir argument")
 opts = {"--network": "devnet", "--datadir": sys.argv[1], "--bind": "0.0.0.0:19111", "--max-peers": "64"}
 argv, peer_items, i = sys.argv[2:], [], 0
 while i < len(argv):
     tok = argv[i]
-    if tok in ("--dry-run", "--mine-exit") or tok.startswith(("--dry-run=", "--mine-exit=")): i += 1; continue
-    if tok.startswith("--") and "=" in tok: flag, val = tok.split("=", 1); i += 1
-    elif i + 1 < len(argv): flag, val, i = tok, argv[i + 1], i + 2
-    else: die("missing value for {!r}".format(tok))
-    if flag == "--peer": peer_items.append(val)
-    elif flag in VFLAGS: opts[flag] = val
-    else: die("unexpected flag: {!r}".format(flag))
+    if tok in ("--dry-run", "--mine-exit") or tok.startswith(("--dry-run=", "--mine-exit=")):
+        i += 1
+        continue
+    if tok.startswith("--") and "=" in tok:
+        flag, val = tok.split("=", 1)
+        i += 1
+    elif i + 1 < len(argv):
+        flag, val, i = tok, argv[i + 1], i + 2
+    else:
+        die("missing value for {!r}".format(tok))
+    if flag == "--peer":
+        peer_items.append(val)
+    elif flag in VFLAGS:
+        opts[flag] = val
+    else:
+        die("unexpected flag: {!r}".format(flag))
 mp_raw = opts["--max-peers"]
-if not UINT.match(mp_raw) or int(mp_raw) <= 0: die("invalid --max-peers: {!r}".format(mp_raw))
+if not UINT.match(mp_raw) or len(mp_raw) > 18 or int(mp_raw) <= 0:
+    die("invalid --max-peers: {!r}".format(mp_raw))
 max_peers, datadir = int(mp_raw), opts["--datadir"]
 chain_id, gfile = DEFAULT_CID, opts.get("--genesis-file", "").strip()
 if gfile:
-    with open(gfile, "rb") as fh: gdoc = json.load(fh)
+    gdoc = load_json(gfile, "genesis file {}".format(gfile))
     rcid = gdoc.get("chain_id_hex") if isinstance(gdoc, dict) else None
-    if not isinstance(rcid, str): die("invalid chain_id_hex in {}".format(gfile))
+    if not isinstance(rcid, str):
+        die("invalid chain_id_hex in {}".format(gfile))
     cid = rcid.strip()
     chain_id = (cid[2:] if cid.startswith(("0x", "0X")) else cid).lower()
-if not HEX64.match(chain_id): die("invalid chain_id_hex: {!r}".format(chain_id))
-peers, seen = [], set()
-for tok in [opts.get("--peers", "")] + peer_items:
-    for p in (x.strip() for x in tok.split(",")):
-        if p and p not in seen: seen.add(p); peers.append(p)
+if not HEX64.match(chain_id):
+    die("invalid chain_id_hex: {!r}".format(chain_id))
+peers = list(dict.fromkeys(p for tok in [opts.get("--peers", "")] + peer_items for p in (x.strip() for x in tok.split(",")) if p))
 bs_path, bs_has_tip, bs_height, bs_hash = os.path.join(datadir, "blockstore", "index.json"), False, "<empty>", "<empty>"
 if os.path.exists(bs_path):
     can = unwrap(bs_path).get("canonical")
-    if not isinstance(can, list): die("invalid blockstore canonical list")
+    if not isinstance(can, list):
+        die("invalid blockstore canonical list")
     if can:
         bs_has_tip, bs_height, bs_hash = True, str(len(can) - 1), can[-1]
-        if not isinstance(bs_hash, str) or not HEX64.match(bs_hash): die("invalid blockstore tip_hash: {!r}".format(bs_hash))
+        if not isinstance(bs_hash, str) or not HEX64.match(bs_hash):
+            die("invalid blockstore tip_hash: {!r}".format(bs_hash))
 cs_path = os.path.join(datadir, "chainstate.json")
 cs_has_tip, cs_height, cs_utxos, cs_ag, cs_tip_raw = False, 0, 0, "0", "0" * 64
 if os.path.exists(cs_path):
