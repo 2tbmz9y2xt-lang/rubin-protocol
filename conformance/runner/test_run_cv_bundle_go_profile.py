@@ -1464,6 +1464,38 @@ class GoProfileOperationsAndRefusalsTests(_GoProfileTestCase):
         self.assertEqual(_run_single_go_vector(lf, "CV-SE-PE-007", pe07)[0], [])
         _assert_problem(self, _run_single_go_vector(lf, "CV-SE-PE-007", dict(pe07, accepted=False))[0], "accepted must be absent")
 
+        mem02 = {"ok": False, "err": "TX_ERR_SIMPLICITY_BUDGET_EXCEEDED", "accepted": False, "final_counter": 0, "weight": 0, "anchor_bytes": 0, "da_bytes": 0}
+        self.assertEqual(_run_single_go_vector(lf, "CV-SE-MEM-002", mem02)[0], [])
+        for key in ("accepted", "final_counter"):
+            with self.subTest(missing=key):
+                bad_m = dict(mem02)
+                bad_m.pop(key)
+                _assert_problem(self, _run_single_go_vector(lf, "CV-SE-MEM-002", bad_m)[0], f"missing required {key}")
+
+        pe01 = _zero_envelope({"accepted": True, "final_counter": 1})
+        self.assertEqual(_run_single_go_vector(lf, "CV-SE-PE-001", pe01)[0], [])
+        _assert_problem(self, _run_single_go_vector(lf, "CV-SE-PE-001", dict(pe01, accepted=False))[0], "accepted expected=True got=False")
+        _assert_problem(self, _run_single_go_vector(lf, "CV-SE-PE-001", dict(pe01, final_counter=2))[0], "final_counter expected=1 got=2")
+        no_acc = dict(pe01)
+        no_acc.pop("accepted")
+        _assert_problem(self, _run_single_go_vector(lf, "CV-SE-PE-001", no_acc)[0], "missing required accepted")
+
+    def test_tx_weight_positive_vectors_require_zero_counters_and_exact_values(self):
+        lf_w = _repo_fixtures_by_gate()["CV-WEIGHT"]
+        w01 = {"ok": True, "weight": 242, "da_bytes": 0, "anchor_bytes": 0}
+        self.assertEqual(_run_single_go_vector(lf_w, "WEIGHT-01", w01)[0], [])
+        for key in ("weight", "da_bytes", "anchor_bytes"):
+            with self.subTest(missing=key):
+                bad_w = dict(w01)
+                bad_w.pop(key)
+                _assert_problem(self, _run_single_go_vector(lf_w, "WEIGHT-01", bad_w)[0], f"missing required {key}")
+        _assert_problem(self, _run_single_go_vector(lf_w, "WEIGHT-01", dict(w01, weight=241))[0], "weight expected=242 got=241")
+
+        w04 = {"ok": True, "weight": 1107, "da_bytes": 1, "anchor_bytes": 32}
+        self.assertEqual(_run_single_go_vector(lf_w, "WEIGHT-04", w04)[0], [])
+        _assert_problem(self, _run_single_go_vector(lf_w, "WEIGHT-04", dict(w04, da_bytes=0))[0], "da_bytes expected=1 got=0")
+        _assert_problem(self, _run_single_go_vector(lf_w, "WEIGHT-04", dict(w04, anchor_bytes=31))[0], "anchor_bytes expected=32 got=31")
+
     def test_stale_negative_rows_and_weight_02_zero_counters(self):
         fixtures = _repo_fixtures_by_gate()
         lf_w = fixtures["CV-WEIGHT"]
