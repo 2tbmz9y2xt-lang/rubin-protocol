@@ -751,6 +751,269 @@ PY
   fi
 }
 
+run_lock_box() {
+  local art_dir="$1" fault="$2"; shift 2; chmod -R u+rwx -- "${art_dir}" 2>/dev/null || true; rm -rf -- "${art_dir}" "${LOCK_BUILD_LOG}" "${LOCK_CALL_LOG}"
+  run_cold_env "RUBIN_PROCESS_ARTIFACT_PARENT=${art_dir}" "LOCK_BUILD_LOG=${LOCK_BUILD_LOG}" "LOCK_CALL_LOG=${LOCK_CALL_LOG}" "LOCK_FAKE_BIN=${LOCK_FAKE_BIN}" "LOCK_FAKE_FAULT=${fault}" "$@"
+}
+
+check_lock_call_log() {
+  python3 - "$1" "$2" <<'PY' || fail "go-mode $1 call log assertions failed"
+import pathlib, sys
+mode = sys.argv[1]
+try:
+    lines = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8").splitlines()
+except (OSError, UnicodeError) as exc:
+    raise SystemExit(f"cannot read call log: {exc}")
+if mode == "datadir":
+    for pre, suf in (("FILELOCK|challenger|", "/fixtures/reacquire/.rubin.lock|acquired"), ("FILELOCK|challenger|", "/fixtures/crash-reacquire/.rubin.lock|acquired"), ("NODE|legacy|", "/fixtures/readonly-no-lock")):
+        if not any(line.startswith(pre) and line.endswith(suf) for line in lines):
+            raise SystemExit(f"missing {pre}...{suf}")
+    live = [line.split("|") for line in lines if line.endswith("/fixtures/live-go-holds-go")]
+    refs = [idx for idx, p in enumerate(live) if p[:2] == ["NODE", "contender_refused"]]
+    tail = live[refs[-1] + 1:] if refs else []
+    tip_i = next((idx for idx, p in enumerate(tail) if p[:3] == ["RPC", "GET", "/get_tip"]), -1)
+    term_i = next((idx for idx, p in enumerate(tail) if p[:2] == ["NODE", "sigterm"]), -1)
+    if not refs or tip_i < 0 or term_i < 0 or tip_i >= term_i or tail[tip_i][-2] != tail[term_i][-2]:
+        raise SystemExit(f"invalid post-refusal live sequence: {tail}")
+else:
+    for suf in ("/fixtures/atomic-go-holder-go-writer-physical", "/fixtures/atomic-go-holder-go-writer-alias-alias"):
+        ev = [line.split("|") for line in lines if line.endswith(suf)]
+        posts = [idx for idx, p in enumerate(ev) if p[:3] == ["RPC", "POST", "/mine_next"]]
+        win = ev[posts[0]:posts[1] + 1] if len(posts) == 2 else []
+        terms = [p[-2] for p in (ev[posts[1] + 1:] if len(posts) == 2 else []) if p[:2] == ["NODE", "sigterm"]]
+        if [tuple(p[:3]) for p in win] != [("RPC", "POST", "/mine_next"), ("RPC", "GET", "/get_tip"), ("RPC", "POST", "/mine_next")] or len({p[-2] for p in win}) != 1 or not terms or terms[0] != win[0][-2]:
+            raise SystemExit(f"{suf}: bad atomic writer sequence: {ev}")
+PY
+}
+
+test_storage_lock_parity_modes_and_faults() {
+  local box="${TMP_ROOT}/lock-box" lock_script art_dir="${TMP_ROOT}/lock-art" bash_bin bad marker spec mode fault need
+  local -a art_roots
+  LOCK_BUILD_LOG="${TMP_ROOT}/lock-build.log"; LOCK_CALL_LOG="${TMP_ROOT}/lock-call.log"; LOCK_FAKE_BIN="${TMP_ROOT}/lock-fake-bin.py"
+  lock_script="${box}/scripts/test_node_storage_lock_parity.sh"; bash_bin="$(type -P bash)"
+  mkdir -p "${box}/scripts"; cp "${REPO_ROOT}/scripts/test_node_storage_lock_parity.sh" "${REPO_ROOT}/scripts/devnet-process-common.sh" "${box}/scripts/"; chmod +x "${lock_script}"
+  cat >"${box}/scripts/dev-env.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+mode="dual"; if [[ "${1:-}" == "--go" ]]; then mode="go"; shift; fi
+if [[ "${1:-}" != "--" ]]; then exit 2; fi; shift; tool="${1:-}"
+case "${tool}" in
+  go) sub="build"; out=""; while [[ $# -gt 0 ]]; do if [[ "$1" == "test" && "${2:-}" == "-c" ]]; then sub="test-c"; fi; if [[ "$1" == "-o" ]]; then out="${2:-}"; fi; shift; done; printf '%s|go|%s\n' "${mode}" "${sub}" >>"${LOCK_BUILD_LOG}"; cp "${LOCK_FAKE_BIN}" "${out}" && chmod +x "${out}" ;;
+  cargo) printf '%s|cargo|%s\n' "${mode}" "${2:-}" >>"${LOCK_BUILD_LOG}"; exit 2 ;;
+  *) exit 2 ;;
+esac
+EOF
+  chmod +x "${box}/scripts/dev-env.sh"
+  cat >"${LOCK_FAKE_BIN}" <<'PY'
+#!/usr/bin/env python3
+import base64, binascii, errno, fcntl, http.server, json, os, pathlib, signal, stat, sys, time
+P, LOG_PATH, FAULT = pathlib.Path, os.environ.get("LOCK_CALL_LOG", ""), os.environ.get("LOCK_FAKE_FAULT", "")
+def log_call(line):
+    if not LOG_PATH:
+        return
+    try:
+        with open(LOG_PATH, "ab", buffering=0) as fh:
+            fh.write((line + "\n").encode("utf-8"))
+    except OSError:
+        pass
+def acquire_lock(path):
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    except OSError:
+        return None, "invalid_or_unopenable"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size != 0 or st.st_nlink != 1:
+            os.close(fd)
+            return None, "invalid_or_unopenable"
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd, "acquired"
+    except OSError as exc:
+        os.close(fd)
+        return None, ("contended" if isinstance(exc, BlockingIOError) or exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK) else "invalid_or_unopenable")
+def env_json(obj):
+    return json.dumps({"version": 1, "payload_b64": base64.b64encode(json.dumps(obj).encode("utf-8")).decode("ascii"), "checksum": "0" * 64})
+def env_read(path):
+    try:
+        env = json.loads(P(path).read_text(encoding="utf-8"))
+        return json.loads(base64.b64decode(env["payload_b64"], validate=True))
+    except (OSError, UnicodeError, ValueError, KeyError, binascii.Error, RecursionError) as exc:
+        raise SystemExit(f"store read failed: {exc}")
+def write_blocks(dd, canonical):
+    try:
+        for sub, ext in (("blocks", "bin"), ("headers", "bin"), ("undo", "json")):
+            P(dd, "blockstore", sub).mkdir(parents=True, exist_ok=True)
+            for h in canonical:
+                entry = P(dd, "blockstore", sub, f"{h}.{ext}")
+                if not entry.exists():
+                    entry.write_text(f"data-{h}", encoding="utf-8")
+        P(dd, "blockstore", "index.json").write_text(env_json({"canonical": canonical}), encoding="utf-8")
+        P(dd, "chainstate.json").write_text(env_json({"version": 2, "has_tip": True, "height": len(canonical) - 1, "tip_hash": canonical[-1]}), encoding="utf-8")
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"store write failed: {exc}")
+if "filelock" in P(__file__).name:
+    mode, lp = os.environ.get("RUBIN_FILELOCK_PROTOCOL_MODE", ""), os.environ.get("RUBIN_FILELOCK_PROTOCOL_LOCK_PATH", "")
+    fd, out = acquire_lock(lp)
+    log_call(f"FILELOCK|{mode}|{lp}|{out}")
+    try:
+        if mode == "holder":
+            if fd is None:
+                sys.exit(1)
+            P(os.environ["RUBIN_FILELOCK_PROTOCOL_READY_PATH"]).write_text("ready\n", encoding="utf-8")
+            rel, end = os.environ["RUBIN_FILELOCK_PROTOCOL_RELEASE_PATH"], time.monotonic() + 30.0
+            while not os.path.exists(rel) and time.monotonic() < end:
+                time.sleep(0.005)
+            sys.exit(0 if os.path.exists(rel) else 1)
+        P(os.environ["RUBIN_FILELOCK_PROTOCOL_RESULT_PATH"]).write_text(out + "\n", encoding="utf-8")
+    except (KeyError, OSError):
+        sys.exit(1)
+    finally:
+        if fd is not None:
+            os.close(fd)
+    sys.exit(0)
+try:
+    args, flags = sys.argv[1:], set(sys.argv[1:])
+    dd = args[args.index("--datadir") + 1]
+    mblk = int(args[args.index("--mine-blocks") + 1]) if "--mine-blocks" in args else 0
+except (ValueError, IndexError):
+    sys.exit(2)
+bn = P(dd).name
+if "--dry-run" in flags:
+    log_call(f"NODE|dry-run|{dd}")
+    print(json.dumps({"data_dir": dd}) + "\nblockstore: ok")
+    sys.exit(0)
+if "--legacy-exposure-scan" in flags:
+    log_call(f"NODE|legacy|{dd}")
+    print(json.dumps({"status": "bad"} if (FAULT == "bad_legacy_no_lock" and bn == "readonly-no-lock") else {"report_version": 1}))
+    sys.exit(0)
+if FAULT == "race_both_zero" and bn.startswith("create-race-"):
+    sys.exit(0)
+if "--create-store" in flags:
+    try:
+        P(dd).mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise SystemExit(f"datadir create failed: {exc}")
+lock_fd, _ = acquire_lock(str(P(dd, ".rubin.lock")))
+if lock_fd is None:
+    if FAULT == "contender_mutates" and bn == "live-go-holds-go":
+        try:
+            P(dd, "mutated.tmp").write_text("x", encoding="utf-8")
+        except OSError:
+            pass
+    log_call(f"NODE|contender_refused|{dd}")
+    sys.stderr.write(f"datadir is already in use by another rubin-node: {dd}\n")
+    sys.exit(2)
+srv = None
+try:
+    if "--create-store" in flags:
+        if P(dd, "blockstore").exists():
+            sys.stderr.write(f"blockstore create failed: blockstore root already exists: {dd}/blockstore\n")
+            sys.exit(2)
+        scratch = P(dd, ".rubin-atomic-write.tmp")
+        if scratch.exists() or scratch.is_symlink():
+            scratch.unlink()
+        write_blocks(dd, [f"{k:064x}" for k in range(1, max(1, mblk) + 1)])
+    else:
+        for rel in ("", "blockstore", "blockstore/blocks", "blockstore/headers", "blockstore/undo"):
+            parent = P(dd, rel) if rel else P(dd)
+            if not parent.is_dir():
+                continue
+            scratch, alock = parent / ".rubin-atomic-write.tmp", parent / ".rubin-atomic-write.lock"
+            if scratch.exists() or scratch.is_symlink():
+                if FAULT == "reclaim_corrupt_dest" and not rel and os.lstat(scratch).st_nlink > 1:
+                    scratch.write_bytes(b"corrupt")
+                scratch.unlink()
+            if not alock.exists():
+                alock.write_bytes(b"")
+    if "--mine-exit" in flags:
+        sys.exit(0)
+    canonical = env_read(P(dd, "blockstore", "index.json"))["canonical"]
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            return
+        def send_json(self, code, obj):
+            try:
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            except OSError:
+                pass
+        def do_GET(self):
+            if self.path != "/get_tip":
+                return self.send_json(404, {"error": "not found"})
+            log_call(f"RPC|GET|/get_tip|{os.getpid()}|{dd}")
+            h = len(canonical) - 1
+            self.send_json(200, {"has_tip": True, "height": h, "tip_hash": canonical[-1], "best_known_height": h, "in_ibd": False})
+        def do_POST(self):
+            try:
+                n = int(self.headers.get("Content-Length", "0"))
+                if n > 0:
+                    self.rfile.read(n)
+            except (ValueError, OSError):
+                pass
+            if self.path != "/mine_next":
+                return self.send_json(404, {"error": "not found"})
+            log_call(f"RPC|POST|/mine_next|{os.getpid()}|{dd}")
+            afd, _ = acquire_lock(str(P(dd, "blockstore", "blocks", ".rubin-atomic-write.lock")))
+            if afd is None:
+                msg = f"atomic write lock failed: {dd}/blockstore/blocks/{len(canonical) + 1:064x}.bin: before_namespace_commit create_if_absent contended"
+                if FAULT == "go_refusal_422":
+                    return self.send_json(422, {"mined": False, "error": msg})
+                return self.send_json(503, {"mined": False, "commit_state": "not_committed", "error": msg + (" persistence fault" if FAULT == "persistence_fault_503" else "")})
+            try:
+                for _ in range(2 if FAULT == "retry_skip_two" else 1):
+                    canonical.append(f"{len(canonical) + 1:064x}")
+                write_blocks(dd, canonical)
+            finally:
+                os.close(afd)
+            self.send_json(200, {"mined": True, "commit_state": "committed", "height": len(canonical) - 1, "block_hash": canonical[-1], "timestamp": 1700000000, "nonce": 1, "tx_count": 1})
+    srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    signal.signal(signal.SIGTERM, lambda *_: (log_call(f"NODE|sigterm|{os.getpid()}|{dd}"), sys.exit(0)))
+    print(f"rpc: listening=127.0.0.1:{srv.server_address[1]}", flush=True)
+    srv.serve_forever()
+except (OSError, ValueError) as exc:
+    raise SystemExit(f"fake node failed: {exc}")
+finally:
+    try:
+        if srv is not None:
+            srv.server_close()
+    finally:
+        os.close(lock_fd)
+PY
+  for bad in invalid 0; do
+    rm -rf -- "${art_dir}" "${LOCK_BUILD_LOG}" "${LOCK_CALL_LOG}"
+    run_in_env "PATH=" "RUBIN_GO_ONLY=${bad}" "RUBIN_PROCESS_ARTIFACT_PARENT=${art_dir}" "LOCK_BUILD_LOG=${LOCK_BUILD_LOG}" "${bash_bin}" "${lock_script}" bad-mode
+    assert_eq "${LAST_RC}" "2" "invalid RUBIN_GO_ONLY=${bad} lock exit status"; assert_eq "${LAST_OUT}" "" "invalid RUBIN_GO_ONLY=${bad} lock stdout"
+    assert_contains "${LAST_ERR}" "RUBIN_GO_ONLY" "invalid RUBIN_GO_ONLY=${bad} lock stderr"; assert_file_absent "${art_dir}" "invalid RUBIN_GO_ONLY=${bad} skips artifact dir"; assert_file_absent "${LOCK_BUILD_LOG}" "invalid RUBIN_GO_ONLY=${bad} skips build"
+  done
+  run_lock_box "${art_dir}" "" "KEEP_TMP=1" "${DEV_ENV}" --go -- "${lock_script}" datadir
+  assert_eq "${LAST_RC}" "0" "go-mode datadir baseline exit status"; assert_eq "$(cat "${LOCK_BUILD_LOG}")" $'go|go|build\ngo|go|test-c' "go-mode datadir build log"
+  assert_contains "${LAST_OUT}" "PASS: go storage lock profile (datadir)" "go-mode datadir pass banner"; assert_not_contains "${LAST_OUT}" "parity" "go-mode datadir omits parity"
+  art_roots=("${art_dir}"/rubin-go-storage-lock.*); assert_eq "${#art_roots[@]}" "1" "go-mode datadir preserved root count"; [[ -d "${art_roots[0]}" ]] || fail "go-mode datadir missing preserved root"
+  for marker in create-race-go-a-b.go-a create-race-go-a-b.go-b create-race-go-b-a.go-b create-race-go-b-a.go-a; do
+    [[ -f "${art_roots[0]}/markers/${marker}.race.ready" ]] || fail "go-mode datadir missing race marker ${marker}"
+  done
+  rm -rf -- "${art_dir}"
+  check_lock_call_log datadir "${LOCK_CALL_LOG}"
+  run_lock_box "${art_dir}" "" "${DEV_ENV}" --go -- "${lock_script}" atomic-parent
+  assert_eq "${LAST_RC}" "0" "go-mode atomic-parent baseline exit status"; assert_eq "$(cat "${LOCK_BUILD_LOG}")" $'go|go|build\ngo|go|test-c' "go-mode atomic-parent build log"
+  assert_contains "${LAST_OUT}" "PASS: go storage lock profile (atomic-parent)" "go-mode atomic-parent pass banner"; assert_not_contains "${LAST_OUT}" "parity" "go-mode atomic-parent omits parity"
+  check_lock_call_log atomic-parent "${LOCK_CALL_LOG}"
+  for spec in "datadir|race_both_zero|race exits must be exactly one 0 and one 2" \
+    "datadir|contender_mutates|contender changed held datadir" 'datadir|bad_legacy_no_lock|output missing "report_version"' \
+    "atomic-parent|go_refusal_422|refusal HTTP disposition/root/keys changed" "atomic-parent|persistence_fault_503|atomic writer took the wrong refusal path" \
+    "atomic-parent|retry_skip_two|retry is not exactly one bound transition" "atomic-parent|reclaim_corrupt_dest|unlinking hardlink scratch changed live destination bytes"; do
+    IFS='|' read -r mode fault need <<<"${spec}"
+    run_lock_box "${art_dir}" "${fault}" "${DEV_ENV}" --go -- "${lock_script}" "${mode}"
+    assert_eq "${LAST_RC}" "1" "lock fault ${fault} exit status"; assert_contains "${LAST_ERR}" "${need}" "lock fault ${fault} stderr"
+    assert_not_contains "${LAST_ERR}" "Traceback" "lock fault ${fault} omits traceback"; assert_not_contains "${LAST_OUT}" "PASS: go storage lock profile (${mode})" "lock fault ${fault} omits pass banner"
+  done
+  chmod -R u+rwx -- "${art_dir}" 2>/dev/null || true; rm -rf -- "${art_dir}"
+}
+
 COLD_PATH="$(build_cold_path)"
 [[ -n "${COLD_PATH}" ]] || fail "filtered cold PATH is empty"
 if (PATH="${COLD_PATH}"; hash -r; command -v cargo >/dev/null 2>&1 || command -v rustc >/dev/null 2>&1); then
@@ -777,5 +1040,6 @@ else
 fi
 test_security_precheck_modes_and_refusals
 test_dry_run_parity_modes_and_faults
+test_storage_lock_parity_modes_and_faults
 
 echo "OK: go_ci_env_test passed"

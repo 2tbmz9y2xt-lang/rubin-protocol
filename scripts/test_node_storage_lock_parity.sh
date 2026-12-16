@@ -2,6 +2,12 @@
 # RUB-1078: cross-client datadir writer-lock evidence.
 set -euo pipefail
 
+case "${RUBIN_GO_ONLY:-}" in
+  "") RUBIN_GO_ONLY_MODE=0; IMPLS=(go rust) ;;
+  1) RUBIN_GO_ONLY_MODE=1; IMPLS=(go) ;;
+  *) printf 'ERROR: invalid RUBIN_GO_ONLY value: %s\n' "${RUBIN_GO_ONLY}" >&2; exit 2 ;;
+esac
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEV_ENV="${REPO_ROOT}/scripts/dev-env.sh"
 MODE="${1:-}"
@@ -15,7 +21,9 @@ done
 
 # shellcheck source=scripts/devnet-process-common.sh
 source "${REPO_ROOT}/scripts/devnet-process-common.sh"
-rubin_process_init rubin-storage-lock-parity
+PROC_PREFIX=rubin-storage-lock-parity
+(( RUBIN_GO_ONLY_MODE == 0 )) || PROC_PREFIX=rubin-go-storage-lock
+rubin_process_init "${PROC_PREFIX}"
 ART="${RUBIN_PROCESS_ARTIFACT_ROOT}"
 RESTORE_MODE_DIR=""
 storage_lock_exit_trap() {
@@ -31,8 +39,8 @@ trap 'exit 143' TERM
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 node_bin() {
   case "$1" in
-    go) printf '%s\n' "${GO_NODE}" ;;
-    rust) printf '%s\n' "${RUST_NODE}" ;;
+    go|go-a|go-b) printf '%s\n' "${GO_NODE}" ;;
+    rust) (( RUBIN_GO_ONLY_MODE == 0 )) || fail "rust node requested in go-only mode"; printf '%s\n' "${RUST_NODE}" ;;
     *) fail "unknown implementation: $1" ;;
   esac
 }
@@ -107,15 +115,17 @@ assert_absent() { [[ ! -e "$2" && ! -L "$2" ]] || fail "$1: unexpected artifact 
 
 mkdir -p "${ART}/markers" "${ART}/fixtures"
 GO_NODE="${ART}/rubin-node-go"
-RUST_NODE="${ART}/rubin-node-rust"
+RUST_NODE=""
 GO_LOCK_TEST="${ART}/go-filelock.test"
-RUST_LOCK_TEST="${ART}/rust-filelock.test"
+RUST_LOCK_TEST=""
 BASH_BIN="${BASH}"
 [[ "${BASH_BIN}" == /* && -x "${BASH_BIN}" ]] || fail 'current Bash binary is not absolute and executable'
 
 echo 'Building Go node and test-only filelock protocol from this checkout'
-"${DEV_ENV}" -- go -C "${REPO_ROOT}/clients/go" build -o "${GO_NODE}" ./cmd/rubin-node
-"${DEV_ENV}" -- go -C "${REPO_ROOT}/clients/go" test -c -o "${GO_LOCK_TEST}" ./internal/filelock
+DEV_ENV_ARGS=(--)
+if (( RUBIN_GO_ONLY_MODE == 1 )); then DEV_ENV_ARGS=(--go --); fi
+"${DEV_ENV}" "${DEV_ENV_ARGS[@]}" go -C "${REPO_ROOT}/clients/go" build -o "${GO_NODE}" ./cmd/rubin-node
+"${DEV_ENV}" "${DEV_ENV_ARGS[@]}" go -C "${REPO_ROOT}/clients/go" test -c -o "${GO_LOCK_TEST}" ./internal/filelock
 rust_artifact() {
   python3 - "$1" "$2" <<'PY'
 import json
@@ -154,19 +164,23 @@ if found is None:
 print(found)
 PY
 }
-echo 'Building Rust node and test-only filelock protocol from this checkout'
-RUST_BUILD_LOG="${ART}/rust-node-build.jsonl"
-"${DEV_ENV}" -- cargo build --manifest-path "${REPO_ROOT}/clients/rust/Cargo.toml" -p rubin-node \
-  --message-format=json-render-diagnostics >"${RUST_BUILD_LOG}"
-RUST_NODE_SOURCE="$(rust_artifact "${RUST_BUILD_LOG}" node)" || fail 'cargo did not report the Rust node binary'
-[[ -x "${RUST_NODE_SOURCE}" ]] || fail "cargo-reported Rust node is not executable: ${RUST_NODE_SOURCE}"
-cp -- "${RUST_NODE_SOURCE}" "${RUST_NODE}"
-RUST_TEST_LOG="${ART}/rust-filelock-test-build.jsonl"
-"${DEV_ENV}" -- cargo test --manifest-path "${REPO_ROOT}/clients/rust/Cargo.toml" -p rubin-node --no-run \
-  --message-format=json-render-diagnostics >"${RUST_TEST_LOG}"
-RUST_TEST_SOURCE="$(rust_artifact "${RUST_TEST_LOG}" test)" || fail 'cargo did not report the Rust filelock test binary'
-[[ -x "${RUST_TEST_SOURCE}" ]] || fail "cargo-reported Rust test binary is not executable: ${RUST_TEST_SOURCE}"
-cp -- "${RUST_TEST_SOURCE}" "${RUST_LOCK_TEST}"
+if (( RUBIN_GO_ONLY_MODE == 0 )); then
+  RUST_NODE="${ART}/rubin-node-rust"
+  RUST_LOCK_TEST="${ART}/rust-filelock.test"
+  echo 'Building Rust node and test-only filelock protocol from this checkout'
+  RUST_BUILD_LOG="${ART}/rust-node-build.jsonl"
+  "${DEV_ENV}" -- cargo build --manifest-path "${REPO_ROOT}/clients/rust/Cargo.toml" -p rubin-node \
+    --message-format=json-render-diagnostics >"${RUST_BUILD_LOG}"
+  RUST_NODE_SOURCE="$(rust_artifact "${RUST_BUILD_LOG}" node)" || fail 'cargo did not report the Rust node binary'
+  [[ -x "${RUST_NODE_SOURCE}" ]] || fail "cargo-reported Rust node is not executable: ${RUST_NODE_SOURCE}"
+  cp -- "${RUST_NODE_SOURCE}" "${RUST_NODE}"
+  RUST_TEST_LOG="${ART}/rust-filelock-test-build.jsonl"
+  "${DEV_ENV}" -- cargo test --manifest-path "${REPO_ROOT}/clients/rust/Cargo.toml" -p rubin-node --no-run \
+    --message-format=json-render-diagnostics >"${RUST_TEST_LOG}"
+  RUST_TEST_SOURCE="$(rust_artifact "${RUST_TEST_LOG}" test)" || fail 'cargo did not report the Rust filelock test binary'
+  [[ -x "${RUST_TEST_SOURCE}" ]] || fail "cargo-reported Rust test binary is not executable: ${RUST_TEST_SOURCE}"
+  cp -- "${RUST_TEST_SOURCE}" "${RUST_LOCK_TEST}"
+fi
 
 wait_managed_exit() {
   local marker="$1" label="$2" pid="$3"
@@ -205,7 +219,8 @@ exit "${rc}"
       RUBIN_FILELOCK_PROTOCOL_LOCK_PATH="${lock}" RUBIN_FILELOCK_PROTOCOL_READY_PATH="${ready}" \
       RUBIN_FILELOCK_PROTOCOL_RELEASE_PATH="${HOLDER_RELEASE}" "${GO_LOCK_TEST}" \
       -test.run '^TestFileLockExternalProtocol$' -test.count=1 ;;
-    rust) rubin_process_start "${log}" "${BASH_BIN}" -c '
+    rust) (( RUBIN_GO_ONLY_MODE == 0 )) || fail "${label}: rust holder requested in go-only mode"
+      rubin_process_start "${log}" "${BASH_BIN}" -c '
 set -euo pipefail
 status="$1"
 shift
@@ -242,7 +257,8 @@ protocol_challenger() {
     go) env RUBIN_FILELOCK_PROTOCOL_MODE=challenger RUBIN_FILELOCK_PROTOCOL_LOCK_PATH="${lock}" \
       RUBIN_FILELOCK_PROTOCOL_RESULT_PATH="${result}" "${GO_LOCK_TEST}" -test.run '^TestFileLockExternalProtocol$' \
       -test.count=1 >"${ART}/${label}.${impl}.stdout" 2>"${ART}/${label}.${impl}.stderr" || rc=$? ;;
-    rust) env RUBIN_FILE_LOCK_PROTOCOL_MODE=challenger RUBIN_FILE_LOCK_PROTOCOL_LOCK_PATH="${lock}" \
+    rust) (( RUBIN_GO_ONLY_MODE == 0 )) || fail "${label}: rust challenger requested in go-only mode"
+      env RUBIN_FILE_LOCK_PROTOCOL_MODE=challenger RUBIN_FILE_LOCK_PROTOCOL_LOCK_PATH="${lock}" \
       RUBIN_FILE_LOCK_PROTOCOL_RESULT_PATH="${result}" "${RUST_LOCK_TEST}" file_lock::tests::external_file_lock_protocol \
       --exact --nocapture >"${ART}/${label}.${impl}.stdout" 2>"${ART}/${label}.${impl}.stderr" || rc=$? ;;
     *) fail "${label}: unknown challenger ${impl}" ;;
@@ -268,33 +284,44 @@ assert_alias_contention() {
   release_holder "${label}"
 }
 assert_invalid() {
-  protocol_challenger go "$1" "$2" invalid_or_unopenable
-  protocol_challenger rust "$1" "$2" invalid_or_unopenable
+  local impl
+  for impl in "${IMPLS[@]}"; do protocol_challenger "${impl}" "$1" "$2" invalid_or_unopenable; done
 }
 
-echo 'Checking test-only same-client and cross-client lock contention'
-assert_contention go go same-go
-assert_contention rust rust same-rust
-assert_contention go rust go-holds-rust-protocol
-assert_contention rust go rust-holds-go-protocol
+PEER_IMPL=rust
+if (( RUBIN_GO_ONLY_MODE == 1 )); then
+  PEER_IMPL=go
+  echo 'Checking test-only Go lock contention'
+  assert_contention go go same-go
+else
+  echo 'Checking test-only same-client and cross-client lock contention'
+  assert_contention go go same-go
+  assert_contention rust rust same-rust
+  assert_contention go rust go-holds-rust-protocol
+  assert_contention rust go rust-holds-go-protocol
+fi
 REACQUIRE_DIR="${ART}/fixtures/reacquire"
 mkdir -p "${REACQUIRE_DIR}"
 start_holder go release-reacquire "${REACQUIRE_DIR}/.rubin.lock"
 release_holder release-reacquire
 [[ -f "${REACQUIRE_DIR}/.rubin.lock" && ! -s "${REACQUIRE_DIR}/.rubin.lock" ]] || fail 'released lock is not persistent and empty'
-protocol_challenger rust release-reacquire.reopen "${REACQUIRE_DIR}/.rubin.lock" acquired
+protocol_challenger "${PEER_IMPL}" release-reacquire.reopen "${REACQUIRE_DIR}/.rubin.lock" acquired
 CRASH_DIR="${ART}/fixtures/crash-reacquire"
 mkdir -p "${CRASH_DIR}"
-start_holder rust crash-reacquire "${CRASH_DIR}/.rubin.lock"
+start_holder "${PEER_IMPL}" crash-reacquire "${CRASH_DIR}/.rubin.lock"
 crash_holder crash-reacquire
 protocol_challenger go crash-reacquire.reopen "${CRASH_DIR}/.rubin.lock" acquired
-assert_alias_contention go rust parent-alias-go-rust
-assert_alias_contention rust go parent-alias-rust-go
+if (( RUBIN_GO_ONLY_MODE == 1 )); then
+  assert_alias_contention go go parent-alias-go-go
+else
+  assert_alias_contention go rust parent-alias-go-rust
+  assert_alias_contention rust go parent-alias-rust-go
+fi
 DISTINCT_A="${ART}/fixtures/distinct-a"
 DISTINCT_B="${ART}/fixtures/distinct-b"
 mkdir -p "${DISTINCT_A}" "${DISTINCT_B}"
 start_holder go distinct-roots "${DISTINCT_A}/.rubin.lock"
-protocol_challenger rust distinct-roots.challenger "${DISTINCT_B}/.rubin.lock" acquired
+protocol_challenger "${PEER_IMPL}" distinct-roots.challenger "${DISTINCT_B}/.rubin.lock" acquired
 release_holder distinct-roots
 
 echo 'Checking unsafe lock leaves, permission denial, and strict missing parents'
@@ -366,22 +393,26 @@ RUN_RC=0
 RUN_OUT=""
 RUN_ERR=""
 run_node() {
-  local impl="$1" label="$2"
+  local impl="$1" label="$2" bin
   shift 2
+  bin="$(node_bin "${impl}")"
   RUN_OUT="${ART}/${label}.${impl}.stdout"
   RUN_ERR="${ART}/${label}.${impl}.stderr"
   RUN_RC=0
-  "$(node_bin "${impl}")" "$@" >"${RUN_OUT}" 2>"${RUN_ERR}" || RUN_RC=$?
+  "${bin}" "$@" >"${RUN_OUT}" 2>"${RUN_ERR}" || RUN_RC=$?
 }
 assert_contention_error() { assert_exact_file "$1" "${RUN_ERR}" "datadir is already in use by another rubin-node: $2"; }
 assert_live_cross_contention() {
-  local holder="$1" challenger="$2" label="$3" datadir="${ART}/fixtures/${3}" before="${ART}/${3}.before" after="${ART}/${3}.after"
+  local holder="$1" challenger="$2" label="$3" datadir="${ART}/fixtures/${3}" before="${ART}/${3}.before" after="${ART}/${3}.after" pre_tip="${ART}/${3}.tip.before" post_tip="${ART}/${3}.tip.after"
   initialize_store "${holder}" "${datadir}" "${label}.init"
   start_live "${holder}" "${datadir}" "${label}.holder"
+  tip_projection "${label}.pre-tip" "${LIVE_RPC}" "${pre_tip}"
   take_snapshot "${label}.before" "${datadir}" "${before}"
   run_node "${challenger}" "${label}.challenger" --network devnet --datadir "${datadir}" --mine-blocks 1 --mine-exit --bind 127.0.0.1:0 --rpc-bind 127.0.0.1:0
   [[ "${RUN_RC}" == 2 ]] || fail "${label}: contender exit=${RUN_RC}, want=2"
   assert_contention_error "${label}.challenger.contention" "${datadir}"
+  tip_projection "${label}.post-tip" "${LIVE_RPC}" "${post_tip}"
+  cmp -s "${pre_tip}" "${post_tip}" || fail "${label}: holder tip changed across contender refusal"
   take_snapshot "${label}.after" "${datadir}" "${after}"
   assert_same_snapshot "${label}: contender changed held datadir" "${before}" "${after}"
   stop_live "${label}.holder"
@@ -442,7 +473,7 @@ assert_store_readable() {
   local label="$1" datadir="$2" impl
   [[ -d "${datadir}/blockstore" && -f "${datadir}/chainstate.json" && -f "${datadir}/.rubin.lock" && ! -s "${datadir}/.rubin.lock" ]] ||
     fail "${label}: winner did not leave one readable store, chainstate, and persistent lock"
-  for impl in go rust; do
+  for impl in "${IMPLS[@]}"; do
     run_node "${impl}" "${label}.${impl}.read" --network devnet --datadir "${datadir}" --dry-run
     [[ "${RUN_RC}" == 0 && ! -s "${RUN_ERR}" ]] || fail "${label}: ${impl} cannot read winning store (exit=${RUN_RC})"
     grep -F -q 'blockstore:' "${RUN_OUT}" || fail "${label}: ${impl} read produced no blockstore observation"
@@ -454,7 +485,8 @@ post_winner_create_refusal() {
   assert_exact_file "$2.$1.post-create.root-exists" "${RUN_ERR}" "blockstore create failed: blockstore root already exists: $3/blockstore"
 }
 assert_create_race() {
-  local first="$1" second="$2" label="$3" datadir="${ART}/fixtures/${3}" first_gate second_gate first_pid second_pid first_err second_err first_status second_status first_rc=0 second_rc=0 winner loser loser_err actual before after
+  local first="$1" second="$2" label="$3" datadir="${ART}/fixtures/${3}" first_gate second_gate first_pid second_pid first_err second_err first_status second_status first_rc=0 second_rc=0 winner loser loser_err actual before after impl
+  [[ "${first}" != "${second}" ]] || fail "${label}: race participants must have distinct role keys"
   assert_absent "${label}: initial datadir" "${datadir}"
   first_gate="${ART}/markers/${label}.${first}.gate"
   second_gate="${ART}/markers/${label}.${second}.gate"
@@ -480,8 +512,7 @@ assert_create_race() {
   esac
   before="${ART}/${label}.post.before"; after="${ART}/${label}.post.after"
   take_snapshot "${label}.post.before" "${datadir}" "${before}"
-  post_winner_create_refusal go "${label}" "${datadir}"
-  post_winner_create_refusal rust "${label}" "${datadir}"
+  for impl in "${IMPLS[@]}"; do post_winner_create_refusal "${impl}" "${label}" "${datadir}"; done
   take_snapshot "${label}.post.after" "${datadir}" "${after}"
   assert_same_snapshot "${label}: post-winner create mutated store" "${before}" "${after}"
   assert_store_readable "${label}" "${datadir}"
@@ -505,7 +536,7 @@ assert_readers_with_holder() {
   local holder="$1" label="$2" datadir="${ART}/fixtures/${2}" mode reader
   initialize_store "${holder}" "${datadir}" "${label}.init"
   start_live "${holder}" "${datadir}" "${label}.holder"
-  for mode in dry-run legacy; do for reader in go rust; do assert_reader "${reader}" "${mode}" "${label}.${reader}-${mode}" "${datadir}" "${LIVE_PID}"; done; done
+  for mode in dry-run legacy; do for reader in "${IMPLS[@]}"; do assert_reader "${reader}" "${mode}" "${label}.${reader}-${mode}" "${datadir}" "${LIVE_PID}"; done; done
   stop_live "${label}.holder"
 }
 assert_readers_without_lock() {
@@ -514,7 +545,7 @@ assert_readers_without_lock() {
   [[ -f "${lock}" && ! -s "${lock}" ]] || fail "${label}: prepared store has no removable lock"
   rm -f -- "${lock}"
   assert_absent "${label}: pre-reader lock" "${lock}"
-  for mode in dry-run legacy; do for reader in go rust; do assert_reader "${reader}" "${mode}" "${label}.${reader}-${mode}" "${datadir}"; done; done
+  for mode in dry-run legacy; do for reader in "${IMPLS[@]}"; do assert_reader "${reader}" "${mode}" "${label}.${reader}-${mode}" "${datadir}"; done; done
   assert_absent "${label}: readers created a lock" "${lock}"
 }
 
@@ -694,6 +725,7 @@ assert_atomic_writer_contention() {
   esac
   initialize_store "${writer}" "${datadir}" "${label}.init"
   start_live "${writer}" "${datadir}" "${label}.writer"
+  local writer_pid="${LIVE_PID}"
   holder_parent="${physical}/blockstore/blocks"
   writer_parent="${datadir}/blockstore/blocks"
   [[ "${holder_parent}" == /* && "${writer_parent}" == /* ]] || fail "${label}: atomic lock paths must be absolute"
@@ -703,15 +735,16 @@ assert_atomic_writer_contention() {
   rpc_result "${label}.refusal" "${LIVE_RPC}" POST /mine_next || fail "${label}: refused mine_next request"
   validate_atomic_rpc "${label}" refusal "${RPC_RESULT}" "${writer_parent}" "" "" "${writer}"
   rubin_process_is_alive "${LIVE_PID}" || fail "${label}: ordinary writer did not survive pre-commit refusal"
-  take_snapshot "${label}.after" "${physical}" "${after}"
-  assert_same_atomic_semantic_snapshot "${label}: same-parent different-destination writer mutated state" "${before}" "${after}"
   tip_projection "${label}.post-refusal" "${LIVE_RPC}" "${refused_tip}"
   cmp -s "${pre_tip}" "${refused_tip}" || fail "${label}: tip changed across refused mine_next"
+  take_snapshot "${label}.after" "${physical}" "${after}"
+  assert_same_atomic_semantic_snapshot "${label}: same-parent different-destination writer mutated state" "${before}" "${after}"
   release_holder "${label}.atomic-holder"
   rpc_result "${label}.retry" "${LIVE_RPC}" POST /mine_next || fail "${label}: retry mine_next request"
   local retry_result="${RPC_RESULT}"
   tip_projection "${label}.post-retry" "${LIVE_RPC}" "${success_tip}"
   validate_atomic_rpc "${label}" success "${retry_result}" "${pre_tip}" "${success_tip}" "" "${writer}"
+  [[ "${LIVE_PID}" == "${writer_pid}" ]] && rubin_process_is_alive "${writer_pid}" || fail "${label}: writer pid changed across retry"
   stop_live "${label}.writer"
 }
 assert_atomic_reclaim() {
@@ -721,7 +754,7 @@ assert_atomic_reclaim() {
   backup="${ART}/${label}.live-block.before"
   cp -- "${live_block}" "${backup}" || fail "${label}: capture live block before hardlink residue"
   seed_atomic_residues "${label}" "${datadir}" "${live_block}"
-  for mode in dry-run legacy; do for reader in go rust; do
+  for mode in dry-run legacy; do for reader in "${IMPLS[@]}"; do
     assert_reader "${reader}" "${mode}" "${label}.${reader}-${mode}" "${datadir}"
     assert_atomic_reserved_state "${label}: ${reader} ${mode} changed a reserved leaf" 5 0
   done; done
@@ -731,6 +764,13 @@ assert_atomic_reclaim() {
   stop_live "${label}.reclaim"
 }
 run_atomic_parent() {
+  if (( RUBIN_GO_ONLY_MODE == 1 )); then
+    assert_fresh_create_reclaims_datadir_scratch go
+    assert_atomic_writer_contention go go atomic-go-holder-go-writer direct
+    assert_atomic_writer_contention go go atomic-go-holder-go-writer-alias alias
+    assert_atomic_reclaim go go atomic-reclaim-go-go
+    return 0
+  fi
   assert_fresh_create_reclaims_datadir_scratch go
   assert_fresh_create_reclaims_datadir_scratch rust
   assert_atomic_writer_contention go rust atomic-go-holder-rust-writer direct
@@ -743,7 +783,25 @@ run_atomic_parent() {
 
 if [[ "${MODE}" == atomic-parent ]]; then
   run_atomic_parent
-  echo 'PASS: storage lock parity (atomic-parent)'
+  if (( RUBIN_GO_ONLY_MODE == 1 )); then
+    echo 'PASS: go storage lock profile (atomic-parent)'
+  else
+    echo 'PASS: storage lock parity (atomic-parent)'
+  fi
+  exit 0
+fi
+
+if (( RUBIN_GO_ONLY_MODE == 1 )); then
+  echo 'Checking create-path lock acquisition before store creation'
+  assert_create_path_contention go go create-lock-go-holds-go
+  echo 'Checking real Go datadir contention'
+  assert_live_cross_contention go go live-go-holds-go
+  echo 'Checking concurrent create/store losers and read-only modes'
+  assert_create_race go-a go-b create-race-go-a-b
+  assert_create_race go-b go-a create-race-go-b-a
+  assert_readers_with_holder go readonly-go-holder
+  assert_readers_without_lock
+  echo 'PASS: go storage lock profile (datadir)'
   exit 0
 fi
 
