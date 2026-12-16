@@ -21,17 +21,17 @@ run_stage() {
   "$@"
 }
 
+cleanup_go_gate() {
+  local status=$? cleanup_status=0
+  if [[ -n "${GATE_TMP:-}" && -d "${GATE_TMP}" && ! -L "${GATE_TMP}" ]]; then
+    rm -rf -- "${GATE_TMP}" || cleanup_status=$?
+  fi
+  (( status == 0 )) || exit "${status}"
+  exit "${cleanup_status}"
+}
 if (( RUBIN_GO_ONLY_MODE == 1 )); then
   GATE_TMP_BASE="${TMPDIR:-/tmp}"
   GATE_TMP="$(mktemp -d "${GATE_TMP_BASE%/}/rubin-node-go-gate.XXXXXX")"
-  cleanup_go_gate() {
-    local status=$? cleanup_status=0
-    if [[ -n "${GATE_TMP:-}" && -d "${GATE_TMP}" && ! -L "${GATE_TMP}" ]]; then
-      rm -rf -- "${GATE_TMP}" || cleanup_status=$?
-    fi
-    (( status == 0 )) || exit "${status}"
-    exit "${cleanup_status}"
-  }
   trap cleanup_go_gate EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
