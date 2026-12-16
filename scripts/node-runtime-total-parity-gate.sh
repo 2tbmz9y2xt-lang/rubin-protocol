@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+case "${RUBIN_GO_ONLY:-}" in
+  "") RUBIN_GO_ONLY_MODE=0; GATE_TAG="node-runtime-total-parity" ;;
+  1) RUBIN_GO_ONLY_MODE=1; GATE_TAG="node-runtime-go-profile" ;;
+  *) printf 'ERROR: invalid RUBIN_GO_ONLY value: %s\n' "${RUBIN_GO_ONLY}" >&2; exit 2 ;;
+esac
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEV_ENV="${REPO_ROOT}/scripts/dev-env.sh"
 GO_MODULE_ROOT="${REPO_ROOT}/clients/go"
@@ -11,9 +17,27 @@ PV_REPORT_PATH="${PV_REPORT_PATH:-/tmp/pv-soak-total-parity-report.json}"
 run_stage() {
   local label="$1"
   shift
-  echo "[node-runtime-total-parity] ${label}"
+  echo "[${GATE_TAG}] ${label}"
   "$@"
 }
+
+if (( RUBIN_GO_ONLY_MODE == 1 )); then
+  run_stage "Stage 1/6: dry-run profile" \
+    "${DEV_ENV}" --go -- bash "${REPO_ROOT}/scripts/test_node_dry_run_parity.sh"
+  run_stage "Stage 2/6: storage writer-lock profile" \
+    "${DEV_ENV}" --go -- bash "${REPO_ROOT}/scripts/test_node_storage_lock_parity.sh" datadir
+  run_stage "Stage 3/6: atomic parent writer-lock profile" \
+    "${DEV_ENV}" --go -- bash "${REPO_ROOT}/scripts/test_node_storage_lock_parity.sh" atomic-parent
+  run_stage "Stage 4/6: live Go devnet RPC smoke" \
+    "${DEV_ENV}" --go -- "${REPO_ROOT}/scripts/devnet-rpc-parity-smoke.sh"
+  echo "[${GATE_TAG}] Stage 5/6: Go relay + txpool lifecycle checks"
+  "${DEV_ENV}" --go -- go -C "${GO_MODULE_ROOT}" test -json ./node/p2p -run '^(TestAnnounceTx|TestAnnounceTxMetadataError)$' -count=1
+  "${DEV_ENV}" --go -- go -C "${GO_MODULE_ROOT}" test -json ./node -run '^TestApplyBlockWithReorgRequeuesDisconnectedTransactionsIntoMempool$' -count=1
+  run_stage "Stage 6/6: Go PV/shadow consensus checks" \
+    "${DEV_ENV}" --go -- go -C "${GO_MODULE_ROOT}" test -json ./consensus/ -run 'TestParallel|TestPV|TestShadow' -count=1 -timeout=120s
+  echo "[${GATE_TAG}] PASS"
+  exit 0
+fi
 
 run_stage "Stage 1/8: dry-run storage parity" \
   "${DEV_ENV}" -- bash -lc "cd '${REPO_ROOT}' && bash scripts/test_node_dry_run_parity.sh"

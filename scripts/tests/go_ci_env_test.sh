@@ -1143,6 +1143,99 @@ PY
   assert_eq "${LAST_RC}" "0" "dual-mode rpc baseline exit status"; assert_contains "${LAST_OUT}" "PASS: Go/Rust devnet RPC parity smoke matched tip" "dual-mode rpc pass banner"; assert_contains "$(cat "${RPC_BUILD_LOG}")" "dual|cargo|rubin-node" "dual-mode rpc builds rust"
 }
 
+run_gate_box() {
+  local path_val="$1" fault="$2"; shift 2
+  rm -f -- "${GATE_CALL_LOG}" "${GATE_REPORT}" "${GATE_PV_REPORT}"
+  run_with_env "${GATE_HOME}" "${path_val}" "${HOST_OPENSSL_PREFIX}" "GATE_BIN=${GATE_BIN}" "GATE_CALL_LOG=${GATE_CALL_LOG}" "GATE_FAULT=${fault}" "REPORT_PATH=${GATE_REPORT}" "PV_REPORT_PATH=${GATE_PV_REPORT}" "$@"
+}
+
+test_runtime_gate_modes_and_faults() {
+  local box="${TMP_ROOT}/runtime-box" stub="${TMP_ROOT}/runtime-stub.sh" gate_script bash_bin bad log exp_go link
+  GATE_BIN="${box}/bin"; GATE_HOME="${box}/home"; GATE_CALL_LOG="${TMP_ROOT}/runtime-calls.log"
+  GATE_REPORT="${TMP_ROOT}/runtime-report.json"; GATE_PV_REPORT="${TMP_ROOT}/runtime-pv-report.json"
+  gate_script="${box}/scripts/node-runtime-total-parity-gate.sh"; bash_bin="$(type -P bash)"
+  mkdir -p "${box}/scripts" "${box}/clients/go" "${box}/clients/rust" "${GATE_HOME}" "${GATE_BIN}"
+  cp "${REPO_ROOT}/scripts/node-runtime-total-parity-gate.sh" "${gate_script}"; chmod +x "${gate_script}"
+  cat >"${GATE_HOME}/.bash_profile" <<'EOF'
+export PATH="${GATE_BIN}:${PATH}"
+EOF
+  cat >"${stub}" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${0##*/}" in
+  dev-env.sh)
+    mode="dual"
+    if [[ "${1:-}" == "--go" ]]; then mode="go"; export RUBIN_GO_ONLY=1; unset RUBIN_P2P_INTEROP; shift; else unset RUBIN_GO_ONLY; fi
+    [[ "${1:-}" == "--" ]] || exit 2; shift
+    printf 'DEVENV|%s|%s\n' "${mode}" "$1" >>"${GATE_CALL_LOG}"
+    export PATH="${GATE_BIN}:${PATH}"
+    exec "$@" ;;
+  test_node_dry_run_parity.sh) printf 'DRY_RUN|%s\n' "${RUBIN_GO_ONLY:-}" >>"${GATE_CALL_LOG}" ;;
+  test_node_storage_lock_parity.sh)
+    printf 'LOCK|%s|%s\n' "${1:-}" "${RUBIN_GO_ONLY:-}" >>"${GATE_CALL_LOG}"
+    [[ "${GATE_FAULT:-}" != "fail_atomic" || "${1:-}" != "atomic-parent" ]] || exit 9 ;;
+  devnet-rpc-parity-smoke.sh) printf 'RPC_SMOKE|%s\n' "${RUBIN_GO_ONLY:-}" >>"${GATE_CALL_LOG}" ;;
+  pv-soak-ci-gate.sh)
+    printf 'PV_SOAK|%s\n' "$*" >>"${GATE_CALL_LOG}"
+    [[ "${1:-}" != "--report" || -z "${2:-}" ]] || printf '{}\n' >"$2" ;;
+  go)
+    printf 'GO|%s|%s|%s\n' "${RUBIN_GO_ONLY:-}" "${RUBIN_P2P_INTEROP:-}" "$*" >>"${GATE_CALL_LOG}"
+    case " $* " in
+      *"TestAnnounceTx"*) printf '{"Action":"pass","Test":"TestAnnounceTx"}\n{"Action":"pass","Test":"TestAnnounceTxMetadataError"}\n' ;;
+      *"TestApplyBlockWithReorgRequeuesDisconnectedTransactionsIntoMempool"*) printf '{"Action":"pass","Test":"TestApplyBlockWithReorgRequeuesDisconnectedTransactionsIntoMempool"}\n' ;;
+      *"TestParallel|TestPV|TestShadow"*) printf '{"Action":"pass","Test":"TestPV14_CollectValues_AllOK"}\n' ;;
+    esac ;;
+  cargo) printf 'CARGO|%s\n' "$*" >>"${GATE_CALL_LOG}" ;;
+  git) if [[ "$*" == *"rev-parse HEAD"* ]]; then printf '0000000000000000000000000000000000000000\n'; else exit 1; fi ;;
+  *) exit 2 ;;
+esac
+EOF
+  chmod +x "${stub}"
+  for link in "${box}/scripts/dev-env.sh" "${box}/scripts/test_node_dry_run_parity.sh" "${box}/scripts/test_node_storage_lock_parity.sh" \
+    "${box}/scripts/devnet-rpc-parity-smoke.sh" "${box}/scripts/pv-soak-ci-gate.sh" "${GATE_BIN}/go" "${GATE_BIN}/cargo" "${GATE_BIN}/git"; do
+    ln -sf "${stub}" "${link}"
+  done
+  for bad in invalid 0; do
+    rm -f -- "${GATE_CALL_LOG}" "${GATE_REPORT}" "${GATE_PV_REPORT}"
+    run_in_env "PATH=" "RUBIN_GO_ONLY=${bad}" "REPORT_PATH=${GATE_REPORT}" "PV_REPORT_PATH=${GATE_PV_REPORT}" "GATE_CALL_LOG=${GATE_CALL_LOG}" "${bash_bin}" "${gate_script}"
+    assert_eq "${LAST_RC}" "2" "invalid RUBIN_GO_ONLY=${bad} runtime exit status"; assert_eq "${LAST_OUT}" "" "invalid RUBIN_GO_ONLY=${bad} runtime stdout"
+    assert_contains "${LAST_ERR}" "RUBIN_GO_ONLY" "invalid RUBIN_GO_ONLY=${bad} runtime stderr"; assert_file_absent "${GATE_CALL_LOG}" "invalid RUBIN_GO_ONLY=${bad} runtime skips stages"
+    assert_file_absent "${GATE_REPORT}" "invalid RUBIN_GO_ONLY=${bad} runtime skips report"; assert_file_absent "${GATE_PV_REPORT}" "invalid RUBIN_GO_ONLY=${bad} runtime skips pv report"
+  done
+  run_gate_box "${COLD_PATH}" "" "RUBIN_P2P_INTEROP=1" "${DEV_ENV}" --go -- bash "${gate_script}"
+  assert_eq "${LAST_RC}" "0" "go-mode runtime exit status"; assert_contains "${LAST_OUT}" "[node-runtime-go-profile] PASS" "go-mode runtime pass banner"
+  assert_not_contains "${LAST_OUT}" "parity" "go-mode runtime omits parity"; assert_not_contains "${LAST_OUT}" "Rust" "go-mode runtime omits Rust"; assert_not_contains "${LAST_OUT}" "cargo" "go-mode runtime omits cargo"
+  assert_file_absent "${GATE_REPORT}" "go-mode runtime skips report"; assert_file_absent "${GATE_PV_REPORT}" "go-mode runtime skips pv report"
+  log="$(cat "${GATE_CALL_LOG}")"
+  assert_contains "${log}" "DRY_RUN|1" "go-mode runtime runs dry-run"; assert_contains "${log}" "LOCK|datadir|1" "go-mode runtime runs datadir lock"
+  assert_contains "${log}" "LOCK|atomic-parent|1" "go-mode runtime runs atomic-parent lock"; assert_contains "${log}" "RPC_SMOKE|1" "go-mode runtime runs rpc smoke"
+  assert_contains "${log}" "GO|1||-C ${box}/clients/go test -json ./node/p2p -run ^(TestAnnounceTx|TestAnnounceTxMetadataError)\$ -count=1" "go-mode runtime runs relay test"
+  assert_contains "${log}" "GO|1||-C ${box}/clients/go test -json ./node -run ^TestApplyBlockWithReorgRequeuesDisconnectedTransactionsIntoMempool\$ -count=1" "go-mode runtime runs reorg test"
+  assert_contains "${log}" "GO|1||-C ${box}/clients/go test -json ./consensus/ -run TestParallel|TestPV|TestShadow -count=1 -timeout=120s" "go-mode runtime runs pv test"
+  assert_contains "${LAST_OUT}" '"Test":"TestAnnounceTx"' "go-mode runtime propagates relay completion"; assert_contains "${LAST_OUT}" '"Test":"TestPV14_CollectValues_AllOK"' "go-mode runtime propagates pv completion"
+  assert_not_contains "${log}" "TestRustInterop" "go-mode runtime omits rust interop"; assert_not_contains "${log}" "CARGO|" "go-mode runtime omits cargo"; assert_not_contains "${log}" "PV_SOAK|" "go-mode runtime omits pv soak"
+  exp_go="$(printf '%s\n' "DEVENV|go|bash" "DRY_RUN|1" "DEVENV|go|bash" "LOCK|datadir|1" "DEVENV|go|bash" "LOCK|atomic-parent|1" "DEVENV|go|${box}/scripts/devnet-rpc-parity-smoke.sh" "RPC_SMOKE|1" "DEVENV|go|go" "GO|1||-C ${box}/clients/go test -json ./node/p2p -run ^(TestAnnounceTx|TestAnnounceTxMetadataError)\$ -count=1" "DEVENV|go|go" "GO|1||-C ${box}/clients/go test -json ./node -run ^TestApplyBlockWithReorgRequeuesDisconnectedTransactionsIntoMempool\$ -count=1" "DEVENV|go|go" "GO|1||-C ${box}/clients/go test -json ./consensus/ -run TestParallel|TestPV|TestShadow -count=1 -timeout=120s")"
+  assert_eq "${log}" "${exp_go}" "go-mode runtime exact stage sequence"
+  run_gate_box "${COLD_PATH}" "fail_atomic" "${DEV_ENV}" --go -- bash "${gate_script}"
+  assert_eq "${LAST_RC}" "9" "atomic-parent fault exit status"; assert_not_contains "${LAST_OUT}" "[node-runtime-go-profile] PASS" "atomic-parent fault omits pass banner"
+  assert_not_contains "$(cat "${GATE_CALL_LOG}")" "RPC_SMOKE|" "atomic-parent fault stops before rpc smoke"; assert_file_absent "${GATE_REPORT}" "atomic-parent fault skips report"; assert_file_absent "${GATE_PV_REPORT}" "atomic-parent fault skips pv report"
+  run_gate_box "${GATE_BIN}:${COLD_PATH}" "" "${bash_bin}" "${gate_script}"
+  assert_eq "${LAST_RC}" "0" "dual-mode unset runtime exit status"; assert_contains "${LAST_OUT}" "[node-runtime-total-parity] PASS" "dual-mode unset runtime pass banner"
+  log="$(cat "${GATE_CALL_LOG}")"
+  assert_contains "${log}" "TestRustInterop" "dual-mode unset runtime runs rust interop"; assert_contains "${log}" "CARGO|" "dual-mode unset runtime runs cargo"; assert_contains "${log}" "PV_SOAK|" "dual-mode unset runtime runs pv soak"
+  python3 - "${GATE_REPORT}" <<'PY' || fail "dual-mode runtime report JSON check failed"
+import json, pathlib, sys
+try:
+    data = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+except (OSError, UnicodeError, ValueError) as exc:
+    raise SystemExit(f"invalid report json: {exc}")
+if data.get("gate") != "node-runtime-total-parity" or data.get("verdict") != "PASS" or data.get("head_sha") != "0" * 40 or len(data.get("stages", [])) != 8:
+    raise SystemExit(f"unexpected report payload: {data}")
+PY
+  run_gate_box "${GATE_BIN}:${COLD_PATH}" "" "RUBIN_GO_ONLY=" "${bash_bin}" "${gate_script}"
+  assert_eq "${LAST_RC}" "0" "dual-mode empty runtime exit status"; assert_contains "${LAST_OUT}" "[node-runtime-total-parity] PASS" "dual-mode empty runtime pass banner"; assert_contains "$(cat "${GATE_CALL_LOG}")" "CARGO|" "dual-mode empty runtime runs cargo"
+}
+
 COLD_PATH="$(build_cold_path)"
 [[ -n "${COLD_PATH}" ]] || fail "filtered cold PATH is empty"
 if (PATH="${COLD_PATH}"; hash -r; command -v cargo >/dev/null 2>&1 || command -v rustc >/dev/null 2>&1); then
@@ -1171,5 +1264,6 @@ test_security_precheck_modes_and_refusals
 test_dry_run_parity_modes_and_faults
 test_storage_lock_parity_modes_and_faults
 test_rpc_smoke_modes_and_faults
+test_runtime_gate_modes_and_faults
 
 echo "OK: go_ci_env_test passed"
