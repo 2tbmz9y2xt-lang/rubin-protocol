@@ -1014,6 +1014,135 @@ PY
   chmod -R u+rwx -- "${art_dir}" 2>/dev/null || true; rm -rf -- "${art_dir}"
 }
 
+run_rpc_box() {
+  local fault="$1"; shift; rm -rf -- "${RPC_BUILD_LOG}" "${RPC_CALL_LOG}" "${RPC_STATE_DIR}"; mkdir -p "${RPC_STATE_DIR}"
+  run_with_env "${COLD_HOME}" "${RPC_BIN_DIR}:${COLD_PATH}" "${HOST_OPENSSL_PREFIX}" "RPC_BUILD_LOG=${RPC_BUILD_LOG}" "RPC_CALL_LOG=${RPC_CALL_LOG}" "RPC_STATE_DIR=${RPC_STATE_DIR}" "RPC_FAKE_BIN=${RPC_FAKE_BIN}" "RPC_FAKE_FAULT=${fault}" "$@"
+}
+test_rpc_smoke_modes_and_faults() {
+  local box="${TMP_ROOT}/rpc-box" rpc_script rpc_tmp="${TMP_ROOT}/rpc-invalid-tmp" bash_bin bad spec fault need
+  RPC_BIN_DIR="${box}/bin"; RPC_BUILD_LOG="${TMP_ROOT}/rpc-build.log"; RPC_CALL_LOG="${TMP_ROOT}/rpc-call.log"; RPC_STATE_DIR="${TMP_ROOT}/rpc-state"; RPC_FAKE_BIN="${TMP_ROOT}/rpc-fake-bin.py"
+  rpc_script="${box}/scripts/devnet-rpc-parity-smoke.sh"; bash_bin="$(type -P bash)"
+  mkdir -p "${box}/scripts" "${RPC_BIN_DIR}" "${box}/clients/rust/target/debug"
+  cp "${REPO_ROOT}/scripts/devnet-rpc-parity-smoke.sh" "${rpc_script}"; chmod +x "${rpc_script}"
+  cat >"${box}/scripts/dev-env.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+mode="dual"; [[ "${1:-}" != "--go" ]] || { mode="go"; shift; }
+[[ "${1:-}" == "--" ]] || exit 2; shift; tool="${1:-}"
+case "${tool}" in
+  go) if [[ " $* " == *" run "* ]]; then printf '%s|go|run|keygen\n' "${mode}" >>"${RPC_BUILD_LOG}"; printf '{"from_der_hex":"aa","mine_address_hex":"bb","to_address_hex":"cc"}\n'; else out=""; while [[ $# -gt 0 ]]; do [[ "$1" != "-o" ]] || out="${2:-}"; shift; done; printf '%s|go|build|%s\n' "${mode}" "${out##*/}" >>"${RPC_BUILD_LOG}"; cp "${RPC_FAKE_BIN}" "${out}" && chmod +x "${out}"; fi ;;
+  bash|cargo) printf '%s|cargo|rubin-node\n' "${mode}" >>"${RPC_BUILD_LOG}"; dst="$(dirname "${BASH_SOURCE[0]}")/../clients/rust/target/debug/rubin-node"; cp "${RPC_FAKE_BIN}" "${dst}" && chmod +x "${dst}" ;;
+  *) exit 2 ;;
+esac
+EOF
+  cat >"${RPC_BIN_DIR}/lsof" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+pid=""; while [[ $# -gt 0 ]]; do [[ "$1" != "-p" ]] || pid="${2:-}"; shift; done
+rpc_addr="$(cat "${RPC_STATE_DIR}/peer-${pid}.txt")"; port="${rpc_addr##*:}"
+p1=19111; [[ "${port}" != "19111" ]] || p1=19112; p2=19113; [[ "${port}" != "19113" ]] || p2=19114
+printf 'p%s\nn%s\nn127.0.0.1:%s\n' "${pid}" "${rpc_addr}" "${p1}"; [[ "${RPC_FAKE_FAULT:-}" != "ambiguous_p2p" ]] || printf 'n127.0.0.1:%s\n' "${p2}"
+EOF
+  chmod +x "${box}/scripts/dev-env.sh" "${RPC_BIN_DIR}/lsof"
+  cat >"${RPC_FAKE_BIN}" <<'PY'
+#!/usr/bin/env python3
+import json, os, pathlib, signal, socket, sys
+P, LOG, SD, FAULT = pathlib.Path, os.environ.get("RPC_CALL_LOG", ""), pathlib.Path(os.environ["RPC_STATE_DIR"]), os.environ.get("RPC_FAKE_FAULT", "")
+def log(line):
+    try:
+        with open(LOG, "ab", buffering=0) as fh:
+            fh.write((line + "\n").encode("utf-8"))
+    except OSError:
+        pass
+args = sys.argv[1:]
+OK = ["rubin_node_mempool_txs 1", 'rubin_node_submit_tx_total{result="accepted"} 1']
+BAD = {
+    "receiver_missing_accepted": [OK[0], 'rubin_node_submit_tx_total{result="rejected"} 0'],
+    "receiver_mempool_zero": ["rubin_node_mempool_txs 0", OK[1]],
+    "receiver_dup_metric": ["rubin_node_mempool_txs 0", OK[0], OK[1]],
+    "receiver_prefixed_metric": ["rubin_node_mempool_txs 0", "fake_rubin_node_mempool_txs 1", OK[1]],
+}
+try:
+    if "txgen" in P(__file__).name:
+        log(f"TXGEN|--submit-to={args[args.index('--submit-to') + 1]}")
+        print("deadbeef")
+        sys.exit(0)
+    dd, peer = args[args.index("--datadir") + 1], (args[args.index("--peer") + 1] if "--peer" in args else "")
+    if "--mine-exit" in args:
+        P(dd, "mined.flag").write_text("101", encoding="utf-8")
+        sys.exit(0)
+    role = "receiver" if "--create-store" in args else ("donor" if peer else "reopen")
+    if role == "receiver":
+        log(f"RECEIVER_EMPTY|{0 if os.listdir(dd) else 1}")
+        P(dd, "receiver.flag").write_text("ok", encoding="utf-8")
+    with socket.create_server(("127.0.0.1", 0)) as sock:
+        addr = f"127.0.0.1:{sock.getsockname()[1]}"
+        if role == "receiver":
+            (SD / f"peer-{os.getpid()}.txt").write_text(addr, encoding="utf-8")
+        elif role == "reopen":
+            (SD / "reopened.flag").write_text("1", encoding="utf-8")
+        banner = next(SD.glob("peer-*.txt")).read_text(encoding="utf-8") if (role == "reopen" and FAULT == "reopen_same_rpc") else addr
+        log(f"NODE|{role}|{addr}|{peer}")
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+        if "rust" in P(__file__).name:
+            print(f"p2p: listening=127.0.0.1:{19111 if sock.getsockname()[1] != 19111 else 19112}", flush=True)
+        print(f"rpc: listening={banner}", flush=True)
+        while True:
+            conn, _ = sock.accept()
+            with conn:
+                try:
+                    conn.settimeout(5.0)
+                    req = conn.recv(4096).decode("ascii", errors="ignore").split()
+                    path = req[1] if len(req) > 1 else ""
+                    if path == "/get_tip":
+                        h = "b" * 64 if ((role == "receiver" and FAULT == "receiver_hash_mismatch") or (FAULT == "both_reopen_hash_changed" and (SD / "reopened.flag").exists())) else "a" * 64
+                        res = ("200 OK", "application/json", json.dumps({"has_tip": True, "height": 101, "tip_hash": h}).encode("utf-8"))
+                    elif path == "/peers":
+                        res = ("200 OK", "application/json", b'{"count":0,"peers":[]}')
+                    elif path == "/metrics":
+                        log(f"METRICS|{role}|{addr}")
+                        rows = ["rubin_node_tip_height 101", "rubin_node_best_known_height 101", "rubin_node_in_ibd 0", "rubin_node_peer_count 0", 'rubin_node_rpc_requests_total{route="/get_tip",status="200"} 1'] + (BAD.get(FAULT, OK) if role == "receiver" else OK)
+                        res = ("200 OK", "text/plain", ("\n".join(rows) + "\n").encode("utf-8"))
+                    else:
+                        res = ("404 Not Found", "text/plain", b"")
+                    conn.sendall(f"HTTP/1.1 {res[0]}\r\nContent-Type: {res[1]}\r\nContent-Length: {len(res[2])}\r\nConnection: close\r\n\r\n".encode("ascii") + res[2])
+                except OSError:
+                    continue
+except (OSError, ValueError, IndexError, StopIteration) as exc:
+    raise SystemExit(f"fake rpc node failed: {exc}")
+PY
+  for bad in invalid 0; do
+    rm -rf -- "${rpc_tmp}" "${RPC_BUILD_LOG}"; mkdir -p "${rpc_tmp}"
+    run_in_env "PATH=" "TMPDIR=${rpc_tmp}" "RUBIN_GO_ONLY=${bad}" "RPC_BUILD_LOG=${RPC_BUILD_LOG}" "${bash_bin}" "${rpc_script}"
+    assert_eq "${LAST_RC}" "2" "invalid RUBIN_GO_ONLY=${bad} rpc exit status"; assert_eq "${LAST_OUT}" "" "invalid RUBIN_GO_ONLY=${bad} rpc stdout"
+    assert_contains "${LAST_ERR}" "RUBIN_GO_ONLY" "invalid RUBIN_GO_ONLY=${bad} rpc stderr"; assert_file_absent "${RPC_BUILD_LOG}" "invalid RUBIN_GO_ONLY=${bad} rpc skips build"; assert_eq "$(find "${rpc_tmp}" -mindepth 1 -maxdepth 1)" "" "invalid RUBIN_GO_ONLY=${bad} rpc skips mktemp"
+  done
+  run_rpc_box "" "${DEV_ENV}" --go -- "${rpc_script}"
+  assert_eq "${LAST_RC}" "0" "go-mode rpc baseline exit status"; assert_contains "${LAST_OUT}" "PASS: Go devnet RPC smoke matched tip" "go-mode rpc pass banner"
+  assert_not_contains "${LAST_OUT}" "parity" "go-mode rpc omits parity"; assert_not_contains "${LAST_OUT}" "Rust" "go-mode rpc omits Rust"
+  assert_eq "$(cat "${RPC_BUILD_LOG}")" $'go|go|build|rubin-node-go\ngo|go|build|rubin-txgen\ngo|go|run|keygen' "go-mode rpc build log"
+  python3 - "${RPC_CALL_LOG}" <<'PY' || fail "go-mode rpc call log assertions failed"
+import pathlib, sys
+try:
+    ls = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+except (OSError, UnicodeError) as exc:
+    raise SystemExit(f"cannot read rpc call log: {exc}")
+ps = [ln.split("|") for ln in ls]
+nd, dp = {p[1]: p[2] for p in ps if p[0] == "NODE"}, [p[3] for p in ps if p[:2] == ["NODE", "donor"]]
+exp = [nd.get("reopen"), nd.get("receiver")]
+if "RECEIVER_EMPTY|1" not in ls or None in exp or exp[0] == exp[1] or not dp or dp[0] == nd["receiver"] or [ln.split("=", 1)[1] for ln in ls if ln.startswith("TXGEN|--submit-to=")] != exp or [p[2] for p in ps if p[0] == "METRICS"] != exp:
+    raise SystemExit(f"unexpected call log: {ls}")
+PY
+  for spec in "receiver_hash_mismatch|tip mismatch:" "both_reopen_hash_changed|tip changed after Go reopen:" "receiver_missing_accepted|accepted submit counter" "receiver_mempool_zero|mempool metric" "receiver_dup_metric|mempool metric" "receiver_prefixed_metric|mempool metric" "reopen_same_rpc|reused peer RPC address" "ambiguous_p2p|ambiguous p2p listen addresses"; do
+    fault="${spec%%|*}"; need="${spec#*|}"; run_rpc_box "${fault}" "${DEV_ENV}" --go -- "${rpc_script}"
+    assert_eq "${LAST_RC}" "1" "rpc fault ${fault} exit status"; assert_contains "${LAST_ERR}" "${need}" "rpc fault ${fault} stderr"
+    assert_not_contains "${LAST_ERR}" "Traceback" "rpc fault ${fault} omits traceback"; assert_not_contains "${LAST_OUT}" "PASS: Go devnet RPC smoke matched tip" "rpc fault ${fault} omits pass banner"
+    [[ "${fault}" != "ambiguous_p2p" ]] || assert_not_contains "$(cat "${RPC_CALL_LOG}")" "NODE|donor|" "ambiguous_p2p stops before donor"
+  done
+  run_rpc_box "" "RUBIN_GO_ONLY=" "${rpc_script}"
+  assert_eq "${LAST_RC}" "0" "dual-mode rpc baseline exit status"; assert_contains "${LAST_OUT}" "PASS: Go/Rust devnet RPC parity smoke matched tip" "dual-mode rpc pass banner"; assert_contains "$(cat "${RPC_BUILD_LOG}")" "dual|cargo|rubin-node" "dual-mode rpc builds rust"
+}
+
 COLD_PATH="$(build_cold_path)"
 [[ -n "${COLD_PATH}" ]] || fail "filtered cold PATH is empty"
 if (PATH="${COLD_PATH}"; hash -r; command -v cargo >/dev/null 2>&1 || command -v rustc >/dev/null 2>&1); then
@@ -1041,5 +1170,6 @@ fi
 test_security_precheck_modes_and_refusals
 test_dry_run_parity_modes_and_faults
 test_storage_lock_parity_modes_and_faults
+test_rpc_smoke_modes_and_faults
 
 echo "OK: go_ci_env_test passed"

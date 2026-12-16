@@ -1,11 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+case "${RUBIN_GO_ONLY:-}" in
+  "") RUBIN_GO_ONLY_MODE=0; DEV_ENV_ARGS=(--); TMP_PREFIX="rubin-devnet-rpc-parity" ;;
+  1) RUBIN_GO_ONLY_MODE=1; DEV_ENV_ARGS=(--go --); TMP_PREFIX="rubin-devnet-rpc-go" ;;
+  *) printf 'ERROR: invalid RUBIN_GO_ONLY value: %s\n' "${RUBIN_GO_ONLY}" >&2; exit 2 ;;
+esac
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEV_ENV="${REPO_ROOT}/scripts/dev-env.sh"
 GO_MODULE_ROOT="${REPO_ROOT}/clients/go"
 RUST_MODULE_ROOT="${REPO_ROOT}/clients/rust"
-TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/rubin-devnet-rpc-parity.XXXXXX")"
+TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/${TMP_PREFIX}.XXXXXX")"
 GO_NODE_BIN="${TMP_ROOT}/rubin-node-go"
 GO_TXGEN_BIN="${TMP_ROOT}/rubin-txgen"
 RUST_NODE_BIN="${TMP_ROOT}/rubin-node-rust"
@@ -13,6 +19,7 @@ KEEP_TMP="${KEEP_TMP:-0}"
 
 GO_DATA_DIR="${TMP_ROOT}/go-node"
 RUST_DATA_DIR="${TMP_ROOT}/rust-node"
+RECEIVER_DATA_DIR="${TMP_ROOT}/go-receiver"; RECEIVER_LOG="${TMP_ROOT}/go-receiver.log"
 GO_LOG="${TMP_ROOT}/go-node.log"
 GO_DONOR_LOG="${TMP_ROOT}/go-donor.log"
 RUST_LOG="${TMP_ROOT}/rust-node.log"
@@ -66,7 +73,7 @@ cleanup() {
   for index in "${!PIDS[@]}"; do stop_bg "${index}" >/dev/null 2>&1 || true; done
   if [[ ${status} -ne 0 ]]; then
     echo "FAIL: artifacts preserved at ${TMP_ROOT}" >&2
-    for log in "${MINE_LOG}" "${GO_DONOR_LOG}" "${GO_LOG}" "${RUST_LOG}"; do
+    for log in "${MINE_LOG}" "${GO_DONOR_LOG}" "${GO_LOG}" "${RUST_LOG}" "${RECEIVER_LOG}"; do
       if [[ -f "${log}" ]]; then
         echo "----- $(basename "${log}") -----" >&2
         tail -n 80 "${log}" >&2 || true
@@ -116,6 +123,70 @@ extract_rpc_addr() {
   printf '%s\n' "${addr}"
 }
 
+p2p_addr_for_pid() {
+  python3 - "$1" "$2" "$3" <<'PY'
+import os, pathlib, re, shutil, subprocess, sys, time
+try:
+    pid_s, rpc, pid, timeout = sys.argv[1], sys.argv[2], int(sys.argv[1]), int(sys.argv[3])
+    if pid <= 0 or timeout <= 0:
+        raise ValueError("non-positive bounds")
+except (IndexError, ValueError) as exc:
+    raise SystemExit(f"invalid p2p_addr_for_pid args: {exc}")
+lsof, pdir, addr_re = shutil.which("lsof"), pathlib.Path(f"/proc/{pid}"), re.compile(r"^127\.0\.0\.1:([1-9][0-9]{0,4})$")
+fd_dir, tcp_p, stat_p, deadline = pdir / "fd", pdir / "net/tcp", pdir / "stat", time.monotonic() + timeout
+def alive():
+    try:
+        os.kill(pid, 0)
+        raw = stat_p.read_text(encoding="utf-8", errors="replace") if stat_p.is_file() else ""
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return (raw[raw.rfind(")") + 1:].split() or [""])[0] not in ("Z", "X") if ")" in raw else True
+def ok(a):
+    m = addr_re.fullmatch(a)
+    return bool(m and int(m.group(1)) <= 65535 and a != rpc)
+while time.monotonic() < deadline:
+    if not alive():
+        raise SystemExit(f"process {pid_s} exited before p2p listen address resolved")
+    if lsof:
+        try:
+            pr = subprocess.run([lsof, "-nP", "-a", "-p", pid_s, "-iTCP", "-sTCP:LISTEN", "-Fn"], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=max(1.0, deadline - time.monotonic()))
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise SystemExit(f"lsof execution failed: {exc}")
+        if pr.returncode not in (0, 1):
+            raise SystemExit(f"lsof failed for pid={pid_s} rc={pr.returncode}: {pr.stderr.strip()}")
+        addrs = sorted({s for ln in pr.stdout.splitlines() if ln.startswith("n") for s in (ln[1:].strip(),) if ok(s)})
+    elif fd_dir.is_dir() and tcp_p.is_file():
+        inodes = set()
+        try:
+            for p in fd_dir.iterdir():
+                try:
+                    t = os.readlink(p)
+                    if t.startswith("socket:[") and t.endswith("]"):
+                        inodes.add(t[8:-1])
+                except OSError:
+                    pass
+            rows = tcp_p.read_text(encoding="utf-8", errors="replace").splitlines()[1:]
+        except OSError:
+            rows = []
+        addrs = sorted({
+            cand for c in (r.split() for r in rows) if len(c) >= 10 and c[3].upper() == "0A" and c[9] in inodes and ":" in c[1]
+            for ip_h, port_h in (c[1].split(":", 1),) if len(ip_h) == 8 and port_h and all(ch in "0123456789abcdefABCDEF" for ch in ip_h + port_h)
+            for cand in (f"{'.'.join(str(b) for b in int(ip_h, 16).to_bytes(4, sys.byteorder))}:{int(port_h, 16)}",) if ok(cand)
+        })
+    else:
+        raise SystemExit("process exited" if not alive() else "unavailable socket ownership evidence")
+    if len(addrs) == 1:
+        print(addrs[0])
+        sys.exit(0)
+    if addrs:
+        raise SystemExit(f"ambiguous p2p listen addresses for pid={pid_s}: {addrs}")
+    time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
+raise SystemExit(f"timeout resolving p2p listen address for pid={pid_s}")
+PY
+}
+
 observe_pair() {
   python3 - "${RPC_REQUEST_TIMEOUT_SECONDS}" "$@" <<'PY'
 import http.client
@@ -127,6 +198,8 @@ import time
 from contextlib import closing
 
 request_timeout, go, rust, *pinned_hash = sys.argv[1:]
+if go == rust:
+    raise SystemExit(f"RPC endpoints must be distinct: {go}")
 def expired(*_):
     raise TimeoutError
 def invalid_constant(token):
@@ -157,7 +230,7 @@ def tip(addr, deadline):
         return height, digest
 
 def mismatch(go_tip, rust_tip):
-    raise SystemExit(f"tip mismatch: go={go_tip[0]}:{go_tip[1]} rust={rust_tip[0]}:{rust_tip[1]}")
+    raise SystemExit(f"tip mismatch: go={go_tip[0]}:{go_tip[1]} peer={rust_tip[0]}:{rust_tip[1]}")
 
 def wait_tip(addr, expected=None):
     deadline, last = time.monotonic() + 30, None
@@ -169,6 +242,8 @@ def wait_tip(addr, expected=None):
             last = sample
             if (sample[0] == 101 if expected is None else sample == expected):
                 return sample
+            if expected is not None and sample[0] == expected[0]:
+                mismatch(expected, sample)
         time.sleep(max(0, min(1, deadline - time.monotonic())))
     if last is not None and expected is not None:
         mismatch(expected, last)
@@ -224,30 +299,40 @@ try:
         body = resp.read().decode("utf-8")
 except Exception as exc:
     raise SystemExit(f"/metrics request failed for {rpc_addr} with request_timeout={request_timeout}s: {exc}")
-names = set()
+sample_re = re.compile(r"^([A-Za-z_:][A-Za-z0-9_:]*)(?:\{([^}]*)\})?\s+(\S+)(?:\s+\S+)?$")
+names, mempool_samples, accepted_samples = set(), [], []
 for line in body.splitlines():
     line = line.strip()
     if not line or line.startswith("#"):
         continue
-    name = re.split(r"[{ ]", line, maxsplit=1)[0]
+    match = sample_re.fullmatch(line)
+    if match is None:
+        raise SystemExit(f"malformed metric line for {rpc_addr}: {line}")
+    name, labels, val = match.group(1), match.group(2) or "", match.group(3)
     names.add(name)
+    if name == "rubin_node_mempool_txs":
+        mempool_samples.append("" if labels else val)
+    elif name == "rubin_node_submit_tx_total" and labels == 'result="accepted"':
+        accepted_samples.append(val)
 missing = sorted(expected - names)
 if missing:
     raise SystemExit(f"missing metrics for {rpc_addr}: {', '.join(missing)}")
-if 'rubin_node_mempool_txs 1' not in body:
-    raise SystemExit(f"mempool metric did not reach 1 for {rpc_addr}")
-if 'rubin_node_submit_tx_total{result=\"accepted\"} 1' not in body:
-    raise SystemExit(f"accepted submit counter missing for {rpc_addr}")
+if mempool_samples != ["1"]:
+    raise SystemExit(f"mempool metric must have one sample equal to 1 for {rpc_addr}: {mempool_samples}")
+if accepted_samples != ["1"]:
+    raise SystemExit(f"accepted submit counter must have one sample equal to 1 for {rpc_addr}: {accepted_samples}")
 PY
 }
 
 echo "Building Go binaries"
-"${DEV_ENV}" -- go -C "${GO_MODULE_ROOT}" build -o "${GO_NODE_BIN}" ./cmd/rubin-node
-"${DEV_ENV}" -- go -C "${GO_MODULE_ROOT}" build -o "${GO_TXGEN_BIN}" ./cmd/rubin-txgen
+"${DEV_ENV}" "${DEV_ENV_ARGS[@]}" go -C "${GO_MODULE_ROOT}" build -o "${GO_NODE_BIN}" ./cmd/rubin-node
+"${DEV_ENV}" "${DEV_ENV_ARGS[@]}" go -C "${GO_MODULE_ROOT}" build -o "${GO_TXGEN_BIN}" ./cmd/rubin-txgen
 
-echo "Building Rust binary"
-"${DEV_ENV}" -- bash -lc "cd '${RUST_MODULE_ROOT}' && cargo build -p rubin-node >/dev/null"
-cp "${RUST_MODULE_ROOT}/target/debug/rubin-node" "${RUST_NODE_BIN}"
+if (( RUBIN_GO_ONLY_MODE == 0 )); then
+  echo "Building Rust binary"
+  "${DEV_ENV}" -- bash -lc "cd '${RUST_MODULE_ROOT}' && cargo build -p rubin-node >/dev/null"
+  cp "${RUST_MODULE_ROOT}/target/debug/rubin-node" "${RUST_NODE_BIN}"
+fi
 
 cat >"${KEYGEN_GO}" <<'EOF'
 package main
@@ -293,7 +378,7 @@ func main() {
 EOF
 
 echo "Generating temporary devnet key material"
-"${DEV_ENV}" -- go -C "${GO_MODULE_ROOT}" run "${KEYGEN_GO}" >"${KEYGEN_JSON}"
+"${DEV_ENV}" "${DEV_ENV_ARGS[@]}" go -C "${GO_MODULE_ROOT}" run "${KEYGEN_GO}" >"${KEYGEN_JSON}"
 
 FROM_DER_HEX="$(python3 - "${KEYGEN_JSON}" <<'PY'
 import json, sys
@@ -311,31 +396,38 @@ print(json.load(open(sys.argv[1]))["to_address_hex"])
 PY
 )"
 
-mkdir -p "${GO_DATA_DIR}" "${RUST_DATA_DIR}"
+PEER_LABEL="Rust"; PEER_DATA_DIR="${RUST_DATA_DIR}"; PEER_LOG="${RUST_LOG}"; PEER_NODE_BIN="${RUST_NODE_BIN}"; PEER_RPC_BIND="${RUST_RPC_ADDR}"
+if (( RUBIN_GO_ONLY_MODE == 1 )); then PEER_LABEL="Go receiver"; PEER_DATA_DIR="${RECEIVER_DATA_DIR}"; PEER_LOG="${RECEIVER_LOG}"; PEER_NODE_BIN="${GO_NODE_BIN}"; PEER_RPC_BIND="127.0.0.1:0"; fi
+mkdir -p "${GO_DATA_DIR}" "${PEER_DATA_DIR}"
 
 echo "Mining mature chainstate with Go node"
 "${GO_NODE_BIN}" --create-store --datadir "${GO_DATA_DIR}" --mine-address "${MINE_ADDRESS_HEX}" --mine-blocks 101 --mine-exit >"${MINE_LOG}" 2>&1
 
-python3 -c 'import os, sys; sys.exit(bool(os.listdir(sys.argv[1])))' "${RUST_DATA_DIR}" 2>/dev/null || fail "Rust exact-empty preflight failed for ${RUST_DATA_DIR}"
-echo "Starting Rust RPC node at ${RUST_RPC_ADDR}"
-start_bg "${RUST_LOG}" "${RUST_NODE_BIN}" --create-store --datadir "${RUST_DATA_DIR}" --bind "127.0.0.1:0" --rpc-bind "${RUST_RPC_ADDR}"
-wait_for_log "${RUST_LOG}" "rpc: listening=" 30
-RUST_RPC_ADDR="$(extract_rpc_addr "${RUST_LOG}")"
-RUST_P2P_ADDR="$(awk '/^p2p: listening=/ { sub(/^p2p: listening=/, ""); addr=$0; n++ } END { if (n == 1) print addr }' "${RUST_LOG}")"
-[[ "${RUST_P2P_ADDR}" =~ ^127\.0\.0\.1:([1-9][0-9]{0,4})$ ]] &&
-  (( BASH_REMATCH[1] <= 65535 )) || fail "missing or invalid Rust P2P listening banner in ${RUST_LOG}"
+[[ -d "${PEER_DATA_DIR}" && ! -L "${PEER_DATA_DIR}" && -z "$(find "${PEER_DATA_DIR}" -mindepth 1 -maxdepth 1 2>/dev/null || echo err)" ]] || fail "${PEER_LABEL} exact-empty preflight failed for ${PEER_DATA_DIR}"
+echo "Starting ${PEER_LABEL} RPC node at ${PEER_RPC_BIND}"
+start_bg "${PEER_LOG}" "${PEER_NODE_BIN}" --create-store --datadir "${PEER_DATA_DIR}" --bind "127.0.0.1:0" --rpc-bind "${PEER_RPC_BIND}"
+wait_for_log "${PEER_LOG}" "rpc: listening=" 30
+PEER_RPC_ADDR="$(extract_rpc_addr "${PEER_LOG}")"
+if (( RUBIN_GO_ONLY_MODE == 1 )); then
+  PEER_P2P_ADDR="$(p2p_addr_for_pid "${PIDS[0]}" "${PEER_RPC_ADDR}" 30)"
+else
+  PEER_P2P_ADDR="$(awk '/^p2p: listening=/ { sub(/^p2p: listening=/, ""); addr=$0; n++ } END { if (n == 1) print addr }' "${PEER_LOG}")"
+  [[ "${PEER_P2P_ADDR}" =~ ^127\.0\.0\.1:([1-9][0-9]{0,4})$ ]] && (( BASH_REMATCH[1] <= 65535 )) || fail "missing or invalid Rust P2P listening banner in ${PEER_LOG}"
+fi
 
-start_bg "${GO_DONOR_LOG}" "${GO_NODE_BIN}" --datadir "${GO_DATA_DIR}" --bind "127.0.0.1:0" --rpc-bind "${GO_RPC_BIND}" --peer "${RUST_P2P_ADDR}"
+start_bg "${GO_DONOR_LOG}" "${GO_NODE_BIN}" --datadir "${GO_DATA_DIR}" --bind "127.0.0.1:0" --rpc-bind "${GO_RPC_BIND}" --peer "${PEER_P2P_ADDR}"
 wait_for_log "${GO_DONOR_LOG}" "rpc: listening=" 30
 DONOR_RPC_ADDR="$(extract_rpc_addr "${GO_DONOR_LOG}")"
-DONOR_HASH="$(observe_pair "${DONOR_RPC_ADDR}" "${RUST_RPC_ADDR}")"
+[[ "${DONOR_RPC_ADDR}" != "${PEER_RPC_ADDR}" ]] || fail "donor and peer RPC addresses collided: ${DONOR_RPC_ADDR}"
+DONOR_HASH="$(observe_pair "${DONOR_RPC_ADDR}" "${PEER_RPC_ADDR}")"
 stop_bg 1 || fail "could not stop and reap Go donor"
 
 echo "Starting Go RPC node at ${GO_RPC_BIND}"
 start_bg "${GO_LOG}" "${GO_NODE_BIN}" --datadir "${GO_DATA_DIR}" --bind "127.0.0.1:0" --rpc-bind "${GO_RPC_BIND}"
 wait_for_log "${GO_LOG}" "rpc: listening=" 30
 GO_RPC_ADDR="$(extract_rpc_addr "${GO_LOG}")"
-TIP="$(observe_pair "${GO_RPC_ADDR}" "${RUST_RPC_ADDR}" "${DONOR_HASH}")"
+[[ "${GO_RPC_ADDR}" != "${PEER_RPC_ADDR}" ]] || fail "Go donor reused peer RPC address: ${GO_RPC_ADDR}"
+TIP="$(observe_pair "${GO_RPC_ADDR}" "${PEER_RPC_ADDR}" "${DONOR_HASH}")"
 IFS=$'\t' read -r GO_HEIGHT GO_HASH <<<"${TIP}"
 
 echo "Submitting deterministic tx against Go RPC"
@@ -351,20 +443,22 @@ if [[ -z "${GO_TX_HEX}" ]]; then
   exit 1
 fi
 
-echo "Submitting deterministic tx against Rust RPC"
-RUST_TX_HEX="$("${GO_TXGEN_BIN}" \
+echo "Submitting deterministic tx against ${PEER_LABEL} RPC"
+PEER_TX_HEX="$("${GO_TXGEN_BIN}" \
   --datadir "${GO_DATA_DIR}" \
   --from-key "${FROM_DER_HEX}" \
   --to-key "${TO_ADDRESS_HEX}" \
   --amount 1 \
   --fee "${DETERMINISTIC_TX_FEE}" \
-  --submit-to "${RUST_RPC_ADDR}")"
-if [[ -z "${RUST_TX_HEX}" ]]; then
-  echo "rust txgen produced empty tx hex" >&2
+  --submit-to "${PEER_RPC_ADDR}")"
+if [[ -z "${PEER_TX_HEX}" ]]; then
+  echo "${PEER_LABEL} txgen produced empty tx hex" >&2
   exit 1
 fi
 
 check_metrics "${GO_RPC_ADDR}"
-check_metrics "${RUST_RPC_ADDR}"
+check_metrics "${PEER_RPC_ADDR}"
 
-echo "PASS: Go/Rust devnet RPC parity smoke matched tip ${GO_HEIGHT}:${GO_HASH} and accepted tx via both clients"
+PASS_MSG="PASS: Go/Rust devnet RPC parity smoke matched tip ${GO_HEIGHT}:${GO_HASH} and accepted tx via both clients"
+(( RUBIN_GO_ONLY_MODE == 0 )) || PASS_MSG="PASS: Go devnet RPC smoke matched tip ${GO_HEIGHT}:${GO_HASH} and accepted tx via both Go nodes"
+echo "${PASS_MSG}"
