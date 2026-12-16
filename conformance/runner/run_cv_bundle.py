@@ -116,13 +116,20 @@ def build_tools() -> Tuple[pathlib.Path, pathlib.Path]:
 
 
 def call_tool(tool_path: pathlib.Path, req: Dict[str, Any]) -> Dict[str, Any]:
-    p = subprocess.run(  # nosec B603
-        [str(tool_path)],
-        input=(json.dumps(req) + "\n").encode("utf-8"),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=dict(os.environ),
-    )
+    try:
+        payload = (json.dumps(req) + "\n").encode("utf-8")
+    except (TypeError, ValueError) as e:
+        raise RuntimeError(f"tool request encode failed: {tool_path}: {e}")
+    try:
+        p = subprocess.run(  # nosec B603
+            [str(tool_path)],
+            input=payload,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=dict(os.environ),
+        )
+    except ValueError as e:
+        raise RuntimeError(f"tool spawn failed: {tool_path}: {e}")
     if p.returncode != 0:
         stderr = p.stderr.decode("utf-8", errors="replace")
         raise RuntimeError(f"tool failed: {tool_path} rc={p.returncode} stderr={stderr}")
@@ -3435,6 +3442,10 @@ def _dispatch_and_validate_go_vector(gate: str, v: Dict[str, Any], req: Dict[str
     expectation, exp_problems = _resolve_ctx_expectation(gate, v, ctx)
     if exp_problems or expectation is None:
         return exp_problems
+    try:
+        json.dumps(req)
+    except (TypeError, ValueError) as exc:
+        return [f"{gate}/{vid}: request build failed: {exc}"]
     if ctx is not None:
         ctx.dispatched.append((gate, vid))
     try:
