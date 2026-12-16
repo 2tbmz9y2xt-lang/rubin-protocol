@@ -69,9 +69,11 @@ stop_bg() {
 }
 
 cleanup() {
-  local status=$? index
-  for index in "${!PIDS[@]}"; do stop_bg "${index}" >/dev/null 2>&1 || true; done
-  if [[ ${status} -ne 0 ]]; then
+  local status=$? cleanup_status=0 index
+  if (( ${#PIDS[@]} > 0 )); then
+    for index in "${!PIDS[@]}"; do stop_bg "${index}" >/dev/null 2>&1 || cleanup_status=1; done
+  fi
+  if (( status != 0 )); then
     echo "FAIL: artifacts preserved at ${TMP_ROOT}" >&2
     for log in "${MINE_LOG}" "${GO_DONOR_LOG}" "${GO_LOG}" "${RUST_LOG}" "${RECEIVER_LOG}"; do
       if [[ -f "${log}" ]]; then
@@ -82,10 +84,13 @@ cleanup() {
     exit "${status}"
   fi
   if [[ "${KEEP_TMP}" == "1" ]]; then
-    echo "OK: artifacts preserved at ${TMP_ROOT}"
-    exit 0
+    if (( cleanup_status == 0 )); then
+      echo "OK: artifacts preserved at ${TMP_ROOT}"
+    fi
+    exit "${cleanup_status}"
   fi
-  rm -rf "${TMP_ROOT}"
+  rm -rf "${TMP_ROOT}" || cleanup_status=$?
+  exit "${cleanup_status}"
 }
 
 trap cleanup EXIT
@@ -466,6 +471,10 @@ fi
 
 check_metrics "${GO_RPC_ADDR}"
 check_metrics "${PEER_RPC_ADDR}"
+
+if (( ${#PIDS[@]} > 0 )); then
+  for index in "${!PIDS[@]}"; do stop_bg "${index}" || fail "could not stop background node ${index}"; done
+fi
 
 PASS_MSG="PASS: Go/Rust devnet RPC parity smoke matched tip ${GO_HEIGHT}:${GO_HASH} and accepted tx via both clients"
 (( RUBIN_GO_ONLY_MODE == 0 )) || PASS_MSG="PASS: Go devnet RPC smoke matched tip ${GO_HEIGHT}:${GO_HASH} and accepted tx via both Go nodes"

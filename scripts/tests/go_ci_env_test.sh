@@ -19,19 +19,11 @@ cleanup() {
   if [[ -n "${TMP_ROOT:-}" && -d "${TMP_ROOT}" && ! -L "${TMP_ROOT}" ]]; then
     case "${TMP_ROOT}" in
       "${TMP_PARENT%/}"/rubin-go-ci-env-test.*)
-        if ! rm -rf -- "${TMP_ROOT}" 2>/dev/null; then
-          chmod -R u+rwx -- "${TMP_ROOT}" 2>/dev/null || true
-          rm -rf -- "${TMP_ROOT}" || cleanup_status=$?
-        fi
-        ;;
-      *)
-        cleanup_status=1
-        ;;
+        rm -rf -- "${TMP_ROOT}" 2>/dev/null || { chmod -R u+rwx -- "${TMP_ROOT}" 2>/dev/null || true; rm -rf -- "${TMP_ROOT}" || cleanup_status=$?; } ;;
+      *) cleanup_status=1 ;;
     esac
   fi
-  if (( status != 0 )); then
-    exit "${status}"
-  fi
+  (( status == 0 )) || exit "${status}"
   exit "${cleanup_status}"
 }
 trap cleanup EXIT
@@ -39,18 +31,10 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 mkdir -p "${COLD_HOME}" "${GOCACHE_DIR}"
-cat >"${RECORDER}" <<'EOF'
-#!/usr/bin/env bash
-printf 'ran\n' >> "$1"
-EOF
+printf '#!/usr/bin/env bash\nprintf '\''ran\\n'\'' >> "$1"\n' >"${RECORDER}"
 chmod +x "${RECORDER}"
-
-LAST_RC=0
-LAST_OUT=""
-LAST_ERR=""
-
+LAST_RC=0; LAST_OUT=""; LAST_ERR=""
 fail() { echo "FAIL: $*" >&2; exit 1; }
-
 assert_eq() { [[ "$1" == "$2" ]] || fail "$3: expected '$2', got '$1'"; }
 assert_ne() { [[ "$1" != "$2" ]] || fail "$3: unexpected '$2'"; }
 assert_contains() { [[ "$1" == *"$2"* ]] || fail "$3: missing '$2' in '$1'"; }
@@ -65,9 +49,7 @@ build_cold_path() {
   if [[ ${#entries[@]} -gt 0 ]]; then
     for entry in "${entries[@]}"; do
       [[ -n "${entry}" ]] || continue
-      if [[ "${entry%/}" == "${BASE_HOME%/}/.cargo/bin" || -x "${entry}/cargo" || -x "${entry}/rustc" ]]; then
-        continue
-      fi
+      if [[ "${entry%/}" == "${BASE_HOME%/}/.cargo/bin" || -x "${entry}/cargo" || -x "${entry}/rustc" ]]; then continue; fi
       kept="${kept:+${kept}:}${entry}"
     done
   fi
@@ -76,30 +58,19 @@ build_cold_path() {
 
 resolve_openssl_prefix() {
   local version candidate
-  if [[ -n "${RUBIN_OPENSSL_PREFIX:-}" && -x "${RUBIN_OPENSSL_PREFIX}/bin/openssl" ]]; then
-    printf '%s' "${RUBIN_OPENSSL_PREFIX}"
-    return 0
-  fi
-  if [[ -n "${OPENSSL_DIR:-}" && -x "${OPENSSL_DIR}/bin/openssl" && -f "${OPENSSL_DIR}/ssl/openssl-fips.cnf" ]]; then
-    printf '%s' "${OPENSSL_DIR}"
-    return 0
-  fi
+  if [[ -n "${RUBIN_OPENSSL_PREFIX:-}" && -x "${RUBIN_OPENSSL_PREFIX}/bin/openssl" ]]; then printf '%s' "${RUBIN_OPENSSL_PREFIX}"; return 0; fi
+  if [[ -n "${OPENSSL_DIR:-}" && -x "${OPENSSL_DIR}/bin/openssl" && -f "${OPENSSL_DIR}/ssl/openssl-fips.cnf" ]]; then printf '%s' "${OPENSSL_DIR}"; return 0; fi
   if [[ -r "${REPO_ROOT}/scripts/crypto/openssl/VERSION" ]]; then
     IFS= read -r version < "${REPO_ROOT}/scripts/crypto/openssl/VERSION" || true
     candidate="${BASE_HOME%/}/.cache/rubin-openssl/bundle-${version}"
-    if [[ -x "${candidate}/bin/openssl" ]]; then
-      printf '%s' "${candidate}"
-      return 0
-    fi
+    if [[ -x "${candidate}/bin/openssl" ]]; then printf '%s' "${candidate}"; return 0; fi
   fi
   fail "OpenSSL FIPS bundle prefix is unavailable"
 }
 
 host_has_rust() {
   local check_path="${BASE_PATH}"
-  if [[ -d "${BASE_HOME%/}/.cargo/bin" ]]; then
-    check_path="${BASE_HOME%/}/.cargo/bin:${check_path}"
-  fi
+  [[ ! -d "${BASE_HOME%/}/.cargo/bin" ]] || check_path="${BASE_HOME%/}/.cargo/bin:${check_path}"
   (PATH="${check_path}"; hash -r; command -v cargo >/dev/null 2>&1 && command -v rustc >/dev/null 2>&1)
 }
 
@@ -112,25 +83,17 @@ run_with_env() { local home_dir="$1" path_val="$2" openssl_prefix="$3"; shift 3;
 run_cold_env() { run_with_env "${COLD_HOME}" "${COLD_PATH}" "${HOST_OPENSSL_PREFIX}" "$@"; }
 
 assert_usage_refusal() {
-  local label="$1" sentinel="$2"
-  shift 2
+  local label="$1" sentinel="$2"; shift 2
   run_cold_env "$@"
-  assert_eq "${LAST_RC}" "2" "${label} exit status"
-  assert_eq "${LAST_ERR}" "ERROR: dev-env.sh: missing command after --" "${label} stderr"
-  assert_file_absent "${sentinel}" "${label} child dispatch"
+  assert_eq "${LAST_RC}" "2" "${label} exit status"; assert_eq "${LAST_ERR}" "ERROR: dev-env.sh: missing command after --" "${label} stderr"; assert_file_absent "${sentinel}" "${label} child dispatch"
 }
 
 hardcoded_tool_path() {
   local tool="$1" dir
   local -a dirs=(/opt/homebrew/bin /usr/local/bin)
-  if [[ "${tool}" != "openssl" && -n "${HOST_OPENSSL_PREFIX:-}" ]]; then
-    dirs+=("${HOST_OPENSSL_PREFIX%/}/bin")
-  fi
+  [[ "${tool}" == "openssl" || -z "${HOST_OPENSSL_PREFIX:-}" ]] || dirs+=("${HOST_OPENSSL_PREFIX%/}/bin")
   for dir in "${dirs[@]}"; do
-    if [[ -f "${dir}/${tool}" && -x "${dir}/${tool}" ]]; then
-      printf '%s' "${dir}/${tool}"
-      return 0
-    fi
+    if [[ -f "${dir}/${tool}" && -x "${dir}/${tool}" ]]; then printf '%s' "${dir}/${tool}"; return 0; fi
   done
   return 1
 }
@@ -144,120 +107,75 @@ resolve_tool_path() {
 
 make_isolated_bin_dir() {
   local dir="$1" omit_tools="$2" tool resolved
-  case "${dir}" in
-    "${TMP_ROOT}"/*) ;;
-    *) fail "isolated bin dir must stay under TMP_ROOT: ${dir}" ;;
-  esac
-  rm -rf -- "${dir}"
-  mkdir -p "${dir}"
+  case "${dir}" in "${TMP_ROOT}"/*) ;; *) fail "isolated bin dir must stay under TMP_ROOT: ${dir}" ;; esac
+  rm -rf -- "${dir}"; mkdir -p "${dir}"
   for tool in bash dirname id mkdir; do
     case " ${omit_tools} " in *" ${tool} "*) continue ;; esac
-    resolved="$(resolve_tool_path "${tool}" "${COLD_PATH}:/usr/bin:/bin")"
-    ln -s "${resolved}" "${dir}/${tool}"
+    resolved="$(resolve_tool_path "${tool}" "${COLD_PATH}:/usr/bin:/bin")"; ln -s "${resolved}" "${dir}/${tool}"
   done
   for tool in git python3 node npm go openssl pkg-config; do
     case " ${omit_tools} " in *" ${tool} "*) continue ;; esac
     [[ ! -e "${dir}/${tool}" ]] || continue
-    resolved="$(resolve_tool_path "${tool}" "${HOST_OPENSSL_PREFIX}/bin:${COLD_PATH}:/usr/bin:/bin")"
-    ln -s "${resolved}" "${dir}/${tool}"
+    resolved="$(resolve_tool_path "${tool}" "${HOST_OPENSSL_PREFIX}/bin:${COLD_PATH}:/usr/bin:/bin")"; ln -s "${resolved}" "${dir}/${tool}"
   done
 }
 
 run_isolated_dev_env() {
-  local bin_dir="$1" omit_tools="$2"
-  shift 2
+  local bin_dir="$1" omit_tools="$2"; shift 2
   case " ${omit_tools} " in
-    *" openssl "*)
-      assert_file_absent "${TMP_ROOT}/absent-openssl-dir" "absent OpenSSL directory"
-      run_with_env "${COLD_HOME}" "${bin_dir}" "" "OPENSSL_DIR=${TMP_ROOT}/absent-openssl-dir" "$@"
-      ;;
-    *)
-      run_with_env "${COLD_HOME}" "${bin_dir}" "${HOST_OPENSSL_PREFIX}" "$@"
-      ;;
+    *" openssl "*) assert_file_absent "${TMP_ROOT}/absent-openssl-dir" "absent OpenSSL directory"; run_with_env "${COLD_HOME}" "${bin_dir}" "" "OPENSSL_DIR=${TMP_ROOT}/absent-openssl-dir" "$@" ;;
+    *) run_with_env "${COLD_HOME}" "${bin_dir}" "${HOST_OPENSSL_PREFIX}" "$@" ;;
   esac
 }
 
 test_go_profile_cold_home_and_exit_code() {
   run_cold_env "${DEV_ENV}" --go -- python3 -c 'import os; print(os.environ.get("RUBIN_GO_ONLY", "__UNSET__"))'
-  assert_eq "${LAST_RC}" "0" "go profile cold-home exit status"
-  assert_eq "${LAST_OUT}" "1" "go profile exported child marker"
-
+  assert_eq "${LAST_RC}" "0" "go profile cold-home exit status"; assert_eq "${LAST_OUT}" "1" "go profile exported child marker"
   run_cold_env "${DEV_ENV}" --go -- bash -c 'exit 37'
   assert_eq "${LAST_RC}" "37" "go profile nonzero child exit status"
-
   run_cold_env "${DEV_ENV}" --go -- python3 -c 'import os; print(os.getppid())'
-  assert_eq "${LAST_RC}" "0" "go profile exec replacement exit status"
-  assert_eq "${LAST_OUT}" "$$" "go profile exec replacement parent pid"
+  assert_eq "${LAST_RC}" "0" "go profile exec replacement exit status"; assert_eq "${LAST_OUT}" "$$" "go profile exec replacement parent pid"
 }
 
 test_go_profile_omits_cargo_bin_from_path() {
   local cargo_home cargo_bin
-  if [[ -d "${BASE_HOME%/}/.cargo/bin" ]]; then
-    cargo_home="${BASE_HOME%/}"
-  else
-    cargo_home="${TMP_ROOT}/probe-home"
-    mkdir -p "${cargo_home}/.cargo/bin"
-  fi
+  if [[ -d "${BASE_HOME%/}/.cargo/bin" ]]; then cargo_home="${BASE_HOME%/}"; else cargo_home="${TMP_ROOT}/probe-home"; mkdir -p "${cargo_home}/.cargo/bin"; fi
   cargo_bin="${cargo_home}/.cargo/bin"
   assert_not_contains ":${COLD_PATH}:" ":${cargo_bin}:" "initial cold PATH omits cargo bin"
-
-  run_with_env "${cargo_home}" "${COLD_PATH}" "${HOST_OPENSSL_PREFIX}" \
-    "${DEV_ENV}" --go -- python3 -c 'import os; print(os.environ.get("PATH", ""))'
-  assert_eq "${LAST_RC}" "0" "go profile warm-home exit status"
-  assert_not_contains ":${LAST_OUT}:" ":${cargo_bin}:" "go profile child PATH omits cargo bin"
+  run_with_env "${cargo_home}" "${COLD_PATH}" "${HOST_OPENSSL_PREFIX}" "${DEV_ENV}" --go -- python3 -c 'import os; print(os.environ.get("PATH", ""))'
+  assert_eq "${LAST_RC}" "0" "go profile warm-home exit status"; assert_not_contains ":${LAST_OUT}:" ":${cargo_bin}:" "go profile child PATH omits cargo bin"
 }
 
 test_go_profile_unsets_p2p_interop() {
   local probe='import json, os; print(json.dumps([os.environ.get("RUBIN_GO_ONLY"), os.environ.get("RUBIN_P2P_INTEROP")]))'
   run_cold_env "RUBIN_P2P_INTEROP=1" "${DEV_ENV}" --go -- python3 -c "${probe}"
-  assert_eq "${LAST_RC}" "0" "go profile interop=1 exit status"
-  assert_eq "${LAST_OUT}" '["1", null]' "go profile unsets RUBIN_P2P_INTEROP=1"
-
+  assert_eq "${LAST_RC}" "0" "go profile interop=1 exit status"; assert_eq "${LAST_OUT}" '["1", null]' "go profile unsets RUBIN_P2P_INTEROP=1"
   run_cold_env "RUBIN_P2P_INTEROP=" "${DEV_ENV}" --go -- python3 -c "${probe}"
-  assert_eq "${LAST_RC}" "0" "go profile empty interop exit status"
-  assert_eq "${LAST_OUT}" '["1", null]' "go profile unsets empty RUBIN_P2P_INTEROP"
+  assert_eq "${LAST_RC}" "0" "go profile empty interop exit status"; assert_eq "${LAST_OUT}" '["1", null]' "go profile unsets empty RUBIN_P2P_INTEROP"
 }
 
 test_go_profile_forwards_argv_exact() {
   local probe='import json, sys; print(json.dumps([[i, len(a), a] for i, a in enumerate(sys.argv[1:])]))'
   run_cold_env "${DEV_ENV}" --go -- python3 -c "${probe}" "two words" "--" ""
-  assert_eq "${LAST_RC}" "0" "go profile argv forwarding exit status"
-  assert_eq "${LAST_OUT}" '[[0, 9, "two words"], [1, 2, "--"], [2, 0, ""]]' "go profile argv forwarding elements"
-
+  assert_eq "${LAST_RC}" "0" "go profile argv forwarding exit status"; assert_eq "${LAST_OUT}" '[[0, 9, "two words"], [1, 2, "--"], [2, 0, ""]]' "go profile argv forwarding elements"
   run_cold_env "${DEV_ENV}" --go -- python3 -c "${probe}" "--go" "--" ""
-  assert_eq "${LAST_RC}" "0" "go profile trailing --go exit status"
-  assert_eq "${LAST_OUT}" '[[0, 4, "--go"], [1, 2, "--"], [2, 0, ""]]' "go profile trailing --go elements"
-
+  assert_eq "${LAST_RC}" "0" "go profile trailing --go exit status"; assert_eq "${LAST_OUT}" '[[0, 4, "--go"], [1, 2, "--"], [2, 0, ""]]' "go profile trailing --go elements"
   run_cold_env "${DEV_ENV}" -- python3 -c "${probe}" "--go"
-  assert_eq "${LAST_RC}" "1" "dual dispatch with trailing --go refuses missing cargo"
-  assert_contains "${LAST_ERR}" "ERROR: missing required tool in PATH: cargo" "dual dispatch with trailing --go stderr"
+  assert_eq "${LAST_RC}" "1" "dual dispatch with trailing --go refuses missing cargo"; assert_contains "${LAST_ERR}" "ERROR: missing required tool in PATH: cargo" "dual dispatch with trailing --go stderr"
 }
 
 test_dual_route_and_ambient_marker_refuse_missing_cargo() {
   local sentinel="${TMP_ROOT}/dual-cold-ran.log"
   run_cold_env "${DEV_ENV}" -- "${RECORDER}" "${sentinel}"
-  assert_eq "${LAST_RC}" "1" "dual route missing-cargo exit status"
-  assert_contains "${LAST_ERR}" "ERROR: missing required tool in PATH: cargo" "dual route missing-cargo stderr"
-  assert_file_absent "${sentinel}" "dual route missing-cargo child dispatch"
-
+  assert_eq "${LAST_RC}" "1" "dual route missing-cargo exit status"; assert_contains "${LAST_ERR}" "ERROR: missing required tool in PATH: cargo" "dual route missing-cargo stderr"; assert_file_absent "${sentinel}" "dual route missing-cargo child dispatch"
   run_cold_env "RUBIN_GO_ONLY=1" "${DEV_ENV}" -- "${RECORDER}" "${sentinel}"
-  assert_eq "${LAST_RC}" "1" "ambient RUBIN_GO_ONLY on dual route exit status"
-  assert_contains "${LAST_ERR}" "ERROR: missing required tool in PATH: cargo" "ambient RUBIN_GO_ONLY on dual route stderr"
-  assert_file_absent "${sentinel}" "ambient RUBIN_GO_ONLY dual child dispatch"
-
+  assert_eq "${LAST_RC}" "1" "ambient RUBIN_GO_ONLY on dual route exit status"; assert_contains "${LAST_ERR}" "ERROR: missing required tool in PATH: cargo" "ambient RUBIN_GO_ONLY on dual route stderr"; assert_file_absent "${sentinel}" "ambient RUBIN_GO_ONLY dual child dispatch"
   run_cold_env "RUBIN_GO_ONLY=1" "${DEV_ENV}"
-  assert_eq "${LAST_RC}" "1" "ambient RUBIN_GO_ONLY on summary exit status"
-  assert_contains "${LAST_ERR}" "ERROR: missing required tool in PATH: cargo" "ambient RUBIN_GO_ONLY on summary stderr"
-
+  assert_eq "${LAST_RC}" "1" "ambient RUBIN_GO_ONLY on summary exit status"; assert_contains "${LAST_ERR}" "ERROR: missing required tool in PATH: cargo" "ambient RUBIN_GO_ONLY on summary stderr"
   run_cold_env "RUBIN_DEV_ENV_PROFILE=go" "${DEV_ENV}" -- "${RECORDER}" "${sentinel}"
-  assert_eq "${LAST_RC}" "1" "ambient RUBIN_DEV_ENV_PROFILE on dual route exit status"
-  assert_contains "${LAST_ERR}" "ERROR: missing required tool in PATH: cargo" "ambient RUBIN_DEV_ENV_PROFILE on dual route stderr"
-  assert_file_absent "${sentinel}" "ambient RUBIN_DEV_ENV_PROFILE dual child dispatch"
-
+  assert_eq "${LAST_RC}" "1" "ambient RUBIN_DEV_ENV_PROFILE on dual route exit status"; assert_contains "${LAST_ERR}" "ERROR: missing required tool in PATH: cargo" "ambient RUBIN_DEV_ENV_PROFILE on dual route stderr"; assert_file_absent "${sentinel}" "ambient RUBIN_DEV_ENV_PROFILE dual child dispatch"
   run_cold_env "RUBIN_GO_ONLY=invalid" "${DEV_ENV}" -- "${RECORDER}" "${sentinel}"
-  assert_eq "${LAST_RC}" "1" "ambient invalid RUBIN_GO_ONLY on dual route exit status"
-  assert_contains "${LAST_ERR}" "ERROR: missing required tool in PATH: cargo" "ambient invalid RUBIN_GO_ONLY on dual route stderr"
-  assert_file_absent "${sentinel}" "ambient invalid RUBIN_GO_ONLY dual child dispatch"
+  assert_eq "${LAST_RC}" "1" "ambient invalid RUBIN_GO_ONLY on dual route exit status"; assert_contains "${LAST_ERR}" "ERROR: missing required tool in PATH: cargo" "ambient invalid RUBIN_GO_ONLY on dual route stderr"; assert_file_absent "${sentinel}" "ambient invalid RUBIN_GO_ONLY dual child dispatch"
 }
 
 test_malformed_go_forms_refuse_with_usage() {
@@ -274,74 +192,37 @@ test_malformed_go_forms_refuse_with_usage() {
 }
 
 test_invalid_openssl_prefix_precedes_usage_and_dispatch() {
-  local bad_prefix="${TMP_ROOT}/missing-openssl-prefix" sentinel="${TMP_ROOT}/bad-prefix-ran.log"
-  local expected_err="ERROR: RUBIN_OPENSSL_PREFIX is set but missing bin/openssl: ${bad_prefix}"
-
+  local bad_prefix="${TMP_ROOT}/missing-openssl-prefix" sentinel="${TMP_ROOT}/bad-prefix-ran.log" expected_err="ERROR: RUBIN_OPENSSL_PREFIX is set but missing bin/openssl: ${TMP_ROOT}/missing-openssl-prefix"
   run_with_env "${COLD_HOME}" "${COLD_PATH}" "${bad_prefix}" "${DEV_ENV}" --go -- "${RECORDER}" "${sentinel}"
-  assert_eq "${LAST_RC}" "1" "invalid OpenSSL prefix dispatch exit status"
-  assert_eq "${LAST_ERR}" "${expected_err}" "invalid OpenSSL prefix dispatch stderr"
-  assert_file_absent "${sentinel}" "invalid OpenSSL prefix child dispatch"
-
+  assert_eq "${LAST_RC}" "1" "invalid OpenSSL prefix dispatch exit status"; assert_eq "${LAST_ERR}" "${expected_err}" "invalid OpenSSL prefix dispatch stderr"; assert_file_absent "${sentinel}" "invalid OpenSSL prefix child dispatch"
   run_with_env "${COLD_HOME}" "${COLD_PATH}" "${bad_prefix}" "${DEV_ENV}" --go
-  assert_eq "${LAST_RC}" "1" "invalid OpenSSL prefix malformed-go exit status"
-  assert_eq "${LAST_ERR}" "${expected_err}" "invalid OpenSSL prefix malformed-go stderr"
-
+  assert_eq "${LAST_RC}" "1" "invalid OpenSSL prefix malformed-go exit status"; assert_eq "${LAST_ERR}" "${expected_err}" "invalid OpenSSL prefix malformed-go stderr"
   run_with_env "${COLD_HOME}" "${COLD_PATH}" "${bad_prefix}" "${DEV_ENV}" --
-  assert_eq "${LAST_RC}" "1" "invalid OpenSSL prefix empty double-dash exit status"
-  assert_eq "${LAST_ERR}" "${expected_err}" "invalid OpenSSL prefix empty double-dash stderr"
+  assert_eq "${LAST_RC}" "1" "invalid OpenSSL prefix empty double-dash exit status"; assert_eq "${LAST_ERR}" "${expected_err}" "invalid OpenSSL prefix empty double-dash stderr"
 }
 
 assert_missing_go_tool_refusal() {
   local tool="$1" pinned bin_dir sentinel
   pinned="$(hardcoded_tool_path "${tool}" || true)"
-  if [[ -n "${pinned}" ]]; then
-    echo "NOTE: absent-${tool} check skipped on host with ${pinned}; required on Linux guest"
-    return 0
-  fi
-
-  bin_dir="${TMP_ROOT}/no-${tool}-bin"
-  sentinel="${TMP_ROOT}/no-${tool}-ran.log"
+  if [[ -n "${pinned}" ]]; then echo "NOTE: absent-${tool} check skipped on host with ${pinned}; required on Linux guest"; return 0; fi
+  bin_dir="${TMP_ROOT}/no-${tool}-bin"; sentinel="${TMP_ROOT}/no-${tool}-ran.log"
   make_isolated_bin_dir "${bin_dir}" "${tool}"
-
   run_isolated_dev_env "${bin_dir}" "${tool}" "${DEV_ENV}" --go --
-  assert_eq "${LAST_RC}" "2" "empty --go -- precedes missing ${tool} exit status"
-  assert_eq "${LAST_ERR}" "ERROR: dev-env.sh: missing command after --" "empty --go -- precedes missing ${tool} stderr"
-
+  assert_eq "${LAST_RC}" "2" "empty --go -- precedes missing ${tool} exit status"; assert_eq "${LAST_ERR}" "ERROR: dev-env.sh: missing command after --" "empty --go -- precedes missing ${tool} stderr"
   run_isolated_dev_env "${bin_dir}" "${tool}" "${DEV_ENV}" --go -- "${RECORDER}" "${sentinel}"
-  assert_eq "${LAST_RC}" "1" "absent ${tool} refusal exit status"
-  assert_eq "${LAST_ERR}" "ERROR: missing required tool in PATH: ${tool}" "absent ${tool} refusal stderr"
-  assert_file_absent "${sentinel}" "absent ${tool} child dispatch"
+  assert_eq "${LAST_RC}" "1" "absent ${tool} refusal exit status"; assert_eq "${LAST_ERR}" "ERROR: missing required tool in PATH: ${tool}" "absent ${tool} refusal stderr"; assert_file_absent "${sentinel}" "absent ${tool} child dispatch"
 }
-
-test_go_profile_required_tools_refusal() {
-  local tool
-  for tool in git python3 node npm go openssl pkg-config; do
-    assert_missing_go_tool_refusal "${tool}"
-  done
-}
+test_go_profile_required_tools_refusal() { local tool; for tool in git python3 node npm go openssl pkg-config; do assert_missing_go_tool_refusal "${tool}"; done; }
 
 test_dual_missing_rustc_refusal() {
   local pinned cargo_only_bin sentinel
   pinned="$(hardcoded_tool_path rustc || true)"
-  if [[ -n "${pinned}" ]]; then
-    echo "NOTE: absent-rustc check skipped on host with ${pinned}; required on Linux guest"
-    return 0
-  fi
-
-  cargo_only_bin="${TMP_ROOT}/cargo-only-bin"
-  sentinel="${TMP_ROOT}/missing-rustc-ran.log"
+  if [[ -n "${pinned}" ]]; then echo "NOTE: absent-rustc check skipped on host with ${pinned}; required on Linux guest"; return 0; fi
+  cargo_only_bin="${TMP_ROOT}/cargo-only-bin"; sentinel="${TMP_ROOT}/missing-rustc-ran.log"
   make_isolated_bin_dir "${cargo_only_bin}" ""
-  cat >"${cargo_only_bin}/cargo" <<'EOF'
-#!/usr/bin/env bash
-exit 99
-EOF
-  chmod +x "${cargo_only_bin}/cargo"
-
-  run_with_env "${COLD_HOME}" "${cargo_only_bin}" "${HOST_OPENSSL_PREFIX}" \
-    "${DEV_ENV}" -- "${RECORDER}" "${sentinel}"
-  assert_eq "${LAST_RC}" "1" "dual route missing-rustc exit status"
-  assert_eq "${LAST_ERR}" "ERROR: missing required tool in PATH: rustc" "dual route missing-rustc stderr"
-  assert_file_absent "${sentinel}" "dual route missing-rustc child dispatch"
+  printf '#!/usr/bin/env bash\nexit 99\n' >"${cargo_only_bin}/cargo"; chmod +x "${cargo_only_bin}/cargo"
+  run_with_env "${COLD_HOME}" "${cargo_only_bin}" "${HOST_OPENSSL_PREFIX}" "${DEV_ENV}" -- "${RECORDER}" "${sentinel}"
+  assert_eq "${LAST_RC}" "1" "dual route missing-rustc exit status"; assert_eq "${LAST_ERR}" "ERROR: missing required tool in PATH: rustc" "dual route missing-rustc stderr"; assert_file_absent "${sentinel}" "dual route missing-rustc child dispatch"
 }
 
 assert_missing_pair_order() {
@@ -350,151 +231,76 @@ assert_missing_pair_order() {
   [[ "${mode}" != "go" ]] || prefix_args=(--go --)
   for tool in "${first}" "${second}"; do
     pinned="$(hardcoded_tool_path "${tool}" || true)"
-    if [[ -n "${pinned}" ]]; then
-      echo "NOTE: order-${mode}-${first}-${second} check skipped on host with ${pinned}; required on Linux guest"
-      return 0
-    fi
+    if [[ -n "${pinned}" ]]; then echo "NOTE: order-${mode}-${first}-${second} check skipped on host with ${pinned}; required on Linux guest"; return 0; fi
   done
-  bin_dir="${TMP_ROOT}/order-${mode}-${first}-${second}-bin"
-  sentinel="${TMP_ROOT}/order-${mode}-${first}-${second}-ran.log"
+  bin_dir="${TMP_ROOT}/order-${mode}-${first}-${second}-bin"; sentinel="${TMP_ROOT}/order-${mode}-${first}-${second}-ran.log"
   make_isolated_bin_dir "${bin_dir}" "${first} ${second}"
-  if [[ "${mode}" == "dual" && "${first}" == "rustc" ]]; then
-    printf '#!/usr/bin/env bash\nexit 99\n' >"${bin_dir}/cargo"
-    chmod +x "${bin_dir}/cargo"
-  fi
+  if [[ "${mode}" == "dual" && "${first}" == "rustc" ]]; then printf '#!/usr/bin/env bash\nexit 99\n' >"${bin_dir}/cargo"; chmod +x "${bin_dir}/cargo"; fi
   run_isolated_dev_env "${bin_dir}" "${first} ${second}" "${DEV_ENV}" "${prefix_args[@]}" "${RECORDER}" "${sentinel}"
-  assert_eq "${LAST_RC}" "1" "order ${mode} ${first} before ${second} exit status"
-  assert_eq "${LAST_ERR}" "ERROR: missing required tool in PATH: ${first}" "order ${mode} ${first} before ${second} stderr"
-  assert_file_absent "${sentinel}" "order ${mode} ${first} before ${second} child dispatch"
+  assert_eq "${LAST_RC}" "1" "order ${mode} ${first} before ${second} exit status"; assert_eq "${LAST_ERR}" "ERROR: missing required tool in PATH: ${first}" "order ${mode} ${first} before ${second} stderr"; assert_file_absent "${sentinel}" "order ${mode} ${first} before ${second} child dispatch"
 }
 
 test_check_required_ordering() {
   local pair
-  for pair in git:python3 python3:node node:npm npm:go go:openssl openssl:pkg-config; do
-    assert_missing_pair_order go "${pair%:*}" "${pair#*:}"
-  done
-  for pair in go:cargo cargo:rustc rustc:openssl; do
-    assert_missing_pair_order dual "${pair%:*}" "${pair#*:}"
-  done
+  for pair in git:python3 python3:node node:npm npm:go go:openssl openssl:pkg-config; do assert_missing_pair_order go "${pair%:*}" "${pair#*:}"; done
+  for pair in go:cargo cargo:rustc rustc:openssl; do assert_missing_pair_order dual "${pair%:*}" "${pair#*:}"; done
 }
 
 test_check_required_precedes_fips_only_guard() {
-  local empty_modules="${TMP_ROOT}/order-empty-ossl-modules"
-  local empty_conf="${TMP_ROOT}/order-empty-openssl.cnf"
-  local sentinel="${TMP_ROOT}/order-tool-before-fips.log"
-  mkdir -p "${empty_modules}"
-  : >"${empty_conf}"
-
-  run_cold_env "RUBIN_OPENSSL_FIPS_MODE=only" "RUBIN_OPENSSL_MODULES=${empty_modules}" \
-    "RUBIN_OPENSSL_CONF=${empty_conf}" "${DEV_ENV}" -- "${RECORDER}" "${sentinel}"
-  assert_eq "${LAST_RC}" "1" "missing cargo before FIPS guard exit status"
-  assert_eq "${LAST_ERR}" "ERROR: missing required tool in PATH: cargo" "missing cargo before FIPS guard stderr"
-  assert_not_contains "${LAST_OUT}" "enforcing FIPS-only runtime guard" "missing cargo before FIPS guard stdout"
-  assert_file_absent "${sentinel}" "missing cargo before FIPS guard child dispatch"
-
-  run_cold_env "RUBIN_OPENSSL_FIPS_MODE=only" "RUBIN_OPENSSL_MODULES=${empty_modules}" \
-    "RUBIN_OPENSSL_CONF=${empty_conf}" "${DEV_ENV}" --go --
-  assert_eq "${LAST_RC}" "2" "empty --go -- before FIPS guard exit status"
-  assert_eq "${LAST_ERR}" "ERROR: dev-env.sh: missing command after --" "empty --go -- before FIPS guard stderr"
-  assert_not_contains "${LAST_OUT}" "enforcing FIPS-only runtime guard" "empty --go -- before FIPS guard stdout"
-
-  run_cold_env "RUBIN_OPENSSL_FIPS_MODE=only" "RUBIN_OPENSSL_MODULES=${empty_modules}" \
-    "RUBIN_OPENSSL_CONF=${empty_conf}" "${DEV_ENV}"
-  assert_eq "${LAST_RC}" "1" "summary missing cargo before FIPS guard exit status"
-  assert_eq "${LAST_ERR}" "ERROR: missing required tool in PATH: cargo" "summary missing cargo before FIPS guard stderr"
-  assert_not_contains "${LAST_OUT}" "enforcing FIPS-only runtime guard" "summary missing cargo before FIPS guard stdout"
-
-  local tool="" candidate bin_dir
+  local empty_modules="${TMP_ROOT}/order-empty-ossl-modules" empty_conf="${TMP_ROOT}/order-empty-openssl.cnf" sentinel="${TMP_ROOT}/order-tool-before-fips.log" tool="" candidate bin_dir
+  mkdir -p "${empty_modules}"; : >"${empty_conf}"
+  run_cold_env "RUBIN_OPENSSL_FIPS_MODE=only" "RUBIN_OPENSSL_MODULES=${empty_modules}" "RUBIN_OPENSSL_CONF=${empty_conf}" "${DEV_ENV}" -- "${RECORDER}" "${sentinel}"
+  assert_eq "${LAST_RC}" "1" "missing cargo before FIPS guard exit status"; assert_eq "${LAST_ERR}" "ERROR: missing required tool in PATH: cargo" "missing cargo before FIPS guard stderr"; assert_not_contains "${LAST_OUT}" "enforcing FIPS-only runtime guard" "missing cargo before FIPS guard stdout"; assert_file_absent "${sentinel}" "missing cargo before FIPS guard child dispatch"
+  run_cold_env "RUBIN_OPENSSL_FIPS_MODE=only" "RUBIN_OPENSSL_MODULES=${empty_modules}" "RUBIN_OPENSSL_CONF=${empty_conf}" "${DEV_ENV}" --go --
+  assert_eq "${LAST_RC}" "2" "empty --go -- before FIPS guard exit status"; assert_eq "${LAST_ERR}" "ERROR: dev-env.sh: missing command after --" "empty --go -- before FIPS guard stderr"; assert_not_contains "${LAST_OUT}" "enforcing FIPS-only runtime guard" "empty --go -- before FIPS guard stdout"
+  run_cold_env "RUBIN_OPENSSL_FIPS_MODE=only" "RUBIN_OPENSSL_MODULES=${empty_modules}" "RUBIN_OPENSSL_CONF=${empty_conf}" "${DEV_ENV}"
+  assert_eq "${LAST_RC}" "1" "summary missing cargo before FIPS guard exit status"; assert_eq "${LAST_ERR}" "ERROR: missing required tool in PATH: cargo" "summary missing cargo before FIPS guard stderr"; assert_not_contains "${LAST_OUT}" "enforcing FIPS-only runtime guard" "summary missing cargo before FIPS guard stdout"
   for candidate in go pkg-config npm node python3 git openssl; do
-    if ! hardcoded_tool_path "${candidate}" >/dev/null; then
-      tool="${candidate}"
-      break
-    fi
+    if ! hardcoded_tool_path "${candidate}" >/dev/null; then tool="${candidate}"; break; fi
   done
-  if [[ -z "${tool}" ]]; then
-    echo "NOTE: go-profile missing-tool before FIPS guard check skipped on host (listed Go tools pinned); required on Linux guest"
-    return 0
-  fi
-  bin_dir="${TMP_ROOT}/order-go-${tool}-before-fips-bin"
-  make_isolated_bin_dir "${bin_dir}" "${tool}"
-  run_isolated_dev_env "${bin_dir}" "${tool}" "RUBIN_OPENSSL_FIPS_MODE=only" \
-    "RUBIN_OPENSSL_MODULES=${empty_modules}" "RUBIN_OPENSSL_CONF=${empty_conf}" \
-    "${DEV_ENV}" --go -- "${RECORDER}" "${sentinel}"
-  assert_eq "${LAST_RC}" "1" "go missing ${tool} before FIPS guard exit status"
-  assert_eq "${LAST_ERR}" "ERROR: missing required tool in PATH: ${tool}" "go missing ${tool} before FIPS guard stderr"
-  assert_not_contains "${LAST_OUT}" "enforcing FIPS-only runtime guard" "go missing ${tool} before FIPS guard stdout"
-  assert_file_absent "${sentinel}" "go missing ${tool} before FIPS guard child dispatch"
+  if [[ -z "${tool}" ]]; then echo "NOTE: go-profile missing-tool before FIPS guard check skipped on host (listed Go tools pinned); required on Linux guest"; return 0; fi
+  bin_dir="${TMP_ROOT}/order-go-${tool}-before-fips-bin"; make_isolated_bin_dir "${bin_dir}" "${tool}"
+  run_isolated_dev_env "${bin_dir}" "${tool}" "RUBIN_OPENSSL_FIPS_MODE=only" "RUBIN_OPENSSL_MODULES=${empty_modules}" "RUBIN_OPENSSL_CONF=${empty_conf}" "${DEV_ENV}" --go -- "${RECORDER}" "${sentinel}"
+  assert_eq "${LAST_RC}" "1" "go missing ${tool} before FIPS guard exit status"; assert_eq "${LAST_ERR}" "ERROR: missing required tool in PATH: ${tool}" "go missing ${tool} before FIPS guard stderr"; assert_not_contains "${LAST_OUT}" "enforcing FIPS-only runtime guard" "go missing ${tool} before FIPS guard stdout"; assert_file_absent "${sentinel}" "go missing ${tool} before FIPS guard child dispatch"
 }
 
 test_fips_only_guard_blocks_then_dispatches_and_bypasses_self() {
-  local empty_modules="${TMP_ROOT}/empty-ossl-modules" empty_conf="${TMP_ROOT}/empty-openssl.cnf"
-  local fail_log="${TMP_ROOT}/fips-fail.log" ok_log="${TMP_ROOT}/fips-ok.log" saved_pwd="${PWD}"
-  mkdir -p "${empty_modules}"
-  : >"${empty_conf}"
-
-  run_cold_env "RUBIN_OPENSSL_FIPS_MODE=only" "RUBIN_OPENSSL_MODULES=${empty_modules}" \
-    "RUBIN_OPENSSL_CONF=${empty_conf}" "${DEV_ENV}" --go -- "${RECORDER}" "${fail_log}"
-  assert_file_absent "${fail_log}" "failed FIPS preflight child dispatch"
-  assert_ne "${LAST_RC}" "0" "failed FIPS preflight exit status"
-  assert_contains "${LAST_ERR}" "OpenSSL cannot load provider=fips" "failed FIPS preflight stderr"
-
+  local empty_modules="${TMP_ROOT}/empty-ossl-modules" empty_conf="${TMP_ROOT}/empty-openssl.cnf" fail_log="${TMP_ROOT}/fips-fail.log" ok_log="${TMP_ROOT}/fips-ok.log" saved_pwd="${PWD}"
+  mkdir -p "${empty_modules}"; : >"${empty_conf}"
+  run_cold_env "RUBIN_OPENSSL_FIPS_MODE=only" "RUBIN_OPENSSL_MODULES=${empty_modules}" "RUBIN_OPENSSL_CONF=${empty_conf}" "${DEV_ENV}" --go -- "${RECORDER}" "${fail_log}"
+  assert_file_absent "${fail_log}" "failed FIPS preflight child dispatch"; assert_ne "${LAST_RC}" "0" "failed FIPS preflight exit status"; assert_contains "${LAST_ERR}" "OpenSSL cannot load provider=fips" "failed FIPS preflight stderr"
   run_cold_env "RUBIN_OPENSSL_FIPS_MODE=only" "${DEV_ENV}" --go -- "${RECORDER}" "${ok_log}"
-  assert_eq "${LAST_RC}" "0" "restored FIPS preflight exit status"
-  assert_line_count "${ok_log}" "1" "restored FIPS preflight child dispatch count"
-  assert_contains "${LAST_OUT}" "enforcing FIPS-only runtime guard" "restored FIPS guard banner"
-
+  assert_eq "${LAST_RC}" "0" "restored FIPS preflight exit status"; assert_line_count "${ok_log}" "1" "restored FIPS preflight child dispatch count"; assert_contains "${LAST_OUT}" "enforcing FIPS-only runtime guard" "restored FIPS guard banner"
   cd "${REPO_ROOT}" || fail "cannot enter repository root"
   run_cold_env "RUBIN_OPENSSL_FIPS_MODE=only" "${DEV_ENV}" --go -- scripts/crypto/openssl/fips-preflight.sh
   cd "${saved_pwd}" || fail "cannot restore working directory"
-  assert_eq "${LAST_RC}" "0" "direct FIPS preflight exit status"
-  assert_contains "${LAST_OUT}" "OK: fips-preflight passed for mode=only" "direct FIPS preflight output"
-  assert_not_contains "${LAST_OUT}" "enforcing FIPS-only runtime guard" "direct FIPS preflight recursion bypass"
-
+  assert_eq "${LAST_RC}" "0" "direct FIPS preflight exit status"; assert_contains "${LAST_OUT}" "OK: fips-preflight passed for mode=only" "direct FIPS preflight output"; assert_not_contains "${LAST_OUT}" "enforcing FIPS-only runtime guard" "direct FIPS preflight recursion bypass"
   run_cold_env "RUBIN_OPENSSL_FIPS_MODE=only" "${DEV_ENV}" --go -- "${REPO_ROOT}/scripts/crypto/openssl/fips-preflight.sh"
-  assert_eq "${LAST_RC}" "0" "absolute FIPS preflight exit status"
-  assert_contains "${LAST_OUT}" "OK: fips-preflight passed for mode=only" "absolute FIPS preflight output"
-  assert_not_contains "${LAST_OUT}" "enforcing FIPS-only runtime guard" "absolute FIPS preflight recursion bypass"
+  assert_eq "${LAST_RC}" "0" "absolute FIPS preflight exit status"; assert_contains "${LAST_OUT}" "OK: fips-preflight passed for mode=only" "absolute FIPS preflight output"; assert_not_contains "${LAST_OUT}" "enforcing FIPS-only runtime guard" "absolute FIPS preflight recursion bypass"
 }
 
 test_cold_host_legacy_refusal() {
   local sentinel="${TMP_ROOT}/cold-host-legacy-ran.log"
   run_with_env "${BASE_HOME}" "${BASE_PATH}" "${HOST_OPENSSL_PREFIX}" "${DEV_ENV}" -- "${RECORDER}" "${sentinel}"
-  assert_eq "${LAST_RC}" "1" "cold-host legacy dispatch exit status"
-  assert_contains "${LAST_ERR}" "ERROR: missing required tool in PATH: cargo" "cold-host legacy dispatch stderr"
-  assert_file_absent "${sentinel}" "cold-host legacy child dispatch"
+  assert_eq "${LAST_RC}" "1" "cold-host legacy dispatch exit status"; assert_contains "${LAST_ERR}" "ERROR: missing required tool in PATH: cargo" "cold-host legacy dispatch stderr"; assert_file_absent "${sentinel}" "cold-host legacy child dispatch"
 }
 
 test_dual_host_legacy_controls() {
   local dual_path="${BASE_PATH}" marker
   local probe='import json, os, sys; print(json.dumps({"go_only": os.environ.get("RUBIN_GO_ONLY"), "profile": os.environ.get("RUBIN_DEV_ENV_PROFILE"), "interop": os.environ.get("RUBIN_P2P_INTEROP"), "argv": [[i, len(a), a] for i, a in enumerate(sys.argv[1:])]}))'
   local env_probe='import json, os; print(json.dumps([os.environ.get("RUBIN_GO_ONLY"), os.environ.get("RUBIN_DEV_ENV_PROFILE")]))'
-  if [[ -x "${BASE_HOME%/}/.cargo/bin/cargo" && -x "${BASE_HOME%/}/.cargo/bin/rustc" ]]; then
-    dual_path="${COLD_PATH}"
-  fi
-
+  [[ ! -x "${BASE_HOME%/}/.cargo/bin/cargo" || ! -x "${BASE_HOME%/}/.cargo/bin/rustc" ]] || dual_path="${COLD_PATH}"
   run_with_env "${BASE_HOME}" "${dual_path}" "${HOST_OPENSSL_PREFIX}" "${DEV_ENV}"
-  assert_eq "${LAST_RC}" "0" "dual-host default summary exit status"
-  assert_contains "${LAST_OUT}" "OK: dev env looks usable" "dual-host default summary status"
-  assert_not_contains "${LAST_OUT}" "cargo: missing" "dual-host summary cargo present"
-  assert_not_contains "${LAST_OUT}" "rustc: missing" "dual-host summary rustc present"
-
-  run_with_env "${BASE_HOME}" "${dual_path}" "${HOST_OPENSSL_PREFIX}" \
-    "RUBIN_GO_ONLY=1" "RUBIN_DEV_ENV_PROFILE=go" "RUBIN_P2P_INTEROP=1" "${DEV_ENV}" -- python3 -c "${probe}" "--go" "--" ""
-  assert_eq "${LAST_RC}" "0" "dual-host legacy dispatch exit status"
-  assert_eq "${LAST_OUT}" '{"go_only": null, "profile": null, "interop": "1", "argv": [[0, 4, "--go"], [1, 2, "--"], [2, 0, ""]]}' "dual-host legacy env and argv"
-
+  assert_eq "${LAST_RC}" "0" "dual-host default summary exit status"; assert_contains "${LAST_OUT}" "OK: dev env looks usable" "dual-host default summary status"; assert_not_contains "${LAST_OUT}" "cargo: missing" "dual-host summary cargo present"; assert_not_contains "${LAST_OUT}" "rustc: missing" "dual-host summary rustc present"
+  run_with_env "${BASE_HOME}" "${dual_path}" "${HOST_OPENSSL_PREFIX}" "RUBIN_GO_ONLY=1" "RUBIN_DEV_ENV_PROFILE=go" "RUBIN_P2P_INTEROP=1" "${DEV_ENV}" -- python3 -c "${probe}" "--go" "--" ""
+  assert_eq "${LAST_RC}" "0" "dual-host legacy dispatch exit status"; assert_eq "${LAST_OUT}" '{"go_only": null, "profile": null, "interop": "1", "argv": [[0, 4, "--go"], [1, 2, "--"], [2, 0, ""]]}' "dual-host legacy env and argv"
   for marker in "invalid" ""; do
-    run_with_env "${BASE_HOME}" "${dual_path}" "${HOST_OPENSSL_PREFIX}" \
-      "RUBIN_GO_ONLY=${marker}" "RUBIN_DEV_ENV_PROFILE=${marker}" "${DEV_ENV}" -- python3 -c "${env_probe}"
-    assert_eq "${LAST_RC}" "0" "dual-host clears ambient marker '${marker}' exit status"
-    assert_eq "${LAST_OUT}" '[null, null]' "dual-host clears ambient marker '${marker}' child env"
+    run_with_env "${BASE_HOME}" "${dual_path}" "${HOST_OPENSSL_PREFIX}" "RUBIN_GO_ONLY=${marker}" "RUBIN_DEV_ENV_PROFILE=${marker}" "${DEV_ENV}" -- python3 -c "${env_probe}"
+    assert_eq "${LAST_RC}" "0" "dual-host clears ambient marker '${marker}' exit status"; assert_eq "${LAST_OUT}" '[null, null]' "dual-host clears ambient marker '${marker}' child env"
   done
-
   if [[ -x "${BASE_HOME%/}/.cargo/bin/cargo" && -x "${BASE_HOME%/}/.cargo/bin/rustc" ]]; then
-    run_with_env "${BASE_HOME}" "${COLD_PATH}" "${HOST_OPENSSL_PREFIX}" \
-      "${DEV_ENV}" -- python3 -c 'import os; print(os.environ.get("PATH", ""))'
-    assert_eq "${LAST_RC}" "0" "dual-host cargo PATH exit status"
-    assert_contains ":${LAST_OUT}:" ":${BASE_HOME%/}/.cargo/bin:" "dual-host cargo PATH prepended"
+    run_with_env "${BASE_HOME}" "${COLD_PATH}" "${HOST_OPENSSL_PREFIX}" "${DEV_ENV}" -- python3 -c 'import os; print(os.environ.get("PATH", ""))'
+    assert_eq "${LAST_RC}" "0" "dual-host cargo PATH exit status"; assert_contains ":${LAST_OUT}:" ":${BASE_HOME%/}/.cargo/bin:" "dual-host cargo PATH prepended"
   fi
 }
 
@@ -992,6 +798,12 @@ PY
     assert_eq "${LAST_RC}" "2" "invalid RUBIN_GO_ONLY=${bad} lock exit status"; assert_eq "${LAST_OUT}" "" "invalid RUBIN_GO_ONLY=${bad} lock stdout"
     assert_contains "${LAST_ERR}" "RUBIN_GO_ONLY" "invalid RUBIN_GO_ONLY=${bad} lock stderr"; assert_file_absent "${art_dir}" "invalid RUBIN_GO_ONLY=${bad} skips artifact dir"; assert_file_absent "${LOCK_BUILD_LOG}" "invalid RUBIN_GO_ONLY=${bad} skips build"
   done
+  run_lock_box "${art_dir}" "" "${DEV_ENV}" --go -- "${lock_script}"
+  assert_eq "${LAST_RC}" "2" "missing lock mode exit status"; assert_eq "${LAST_OUT}" "" "missing lock mode stdout"
+  assert_contains "${LAST_ERR}" "usage:" "missing lock mode stderr"; assert_file_absent "${art_dir}" "missing lock mode skips artifact dir"; assert_file_absent "${LOCK_BUILD_LOG}" "missing lock mode skips build"
+  run_lock_box "${art_dir}" "" "${DEV_ENV}" --go -- "${lock_script}" bad-mode
+  assert_eq "${LAST_RC}" "2" "invalid lock mode exit status"; assert_eq "${LAST_OUT}" "" "invalid lock mode stdout"
+  assert_contains "${LAST_ERR}" "usage:" "invalid lock mode stderr"; assert_file_absent "${art_dir}" "invalid lock mode skips artifact dir"; assert_file_absent "${LOCK_BUILD_LOG}" "invalid lock mode skips build"
   run_lock_box "${art_dir}" "" "KEEP_TMP=1" "${DEV_ENV}" --go -- "${lock_script}" datadir
   assert_eq "${LAST_RC}" "0" "go-mode datadir baseline exit status"; assert_eq "$(cat "${LOCK_BUILD_LOG}")" $'go|go|build\ngo|go|test-c' "go-mode datadir build log"
   assert_contains "${LAST_OUT}" "PASS: go storage lock profile (datadir)" "go-mode datadir pass banner"; assert_not_contains "${LAST_OUT}" "parity" "go-mode datadir omits parity"
@@ -1028,7 +840,7 @@ run_rpc_box() {
   run_with_env "${COLD_HOME}" "${RPC_BOX_PATH}" "${HOST_OPENSSL_PREFIX}" "RPC_BUILD_LOG=${RPC_BUILD_LOG}" "RPC_CALL_LOG=${RPC_CALL_LOG}" "RPC_STATE_DIR=${RPC_STATE_DIR}" "RPC_FAKE_BIN=${RPC_FAKE_BIN}" "RPC_FAKE_FAULT=${fault}" "$@"
 }
 test_rpc_smoke_modes_and_faults() {
-  local box="${TMP_ROOT}/rpc-box" rpc_script rpc_tmp="${TMP_ROOT}/rpc-invalid-tmp" bash_bin bad spec fault need t0 log_text tag role p no_lsof_path entry
+  local box="${TMP_ROOT}/rpc-box" rpc_script rpc_tmp="${TMP_ROOT}/rpc-invalid-tmp" bash_bin bad spec fault need t0 log_text tag role p no_lsof_bin no_lsof_path entry bad_rm_bin bad_rm_tmp
   local -a path_entries=()
   RPC_BIN_DIR="${box}/bin"; RPC_BOX_PATH="${RPC_BIN_DIR}:${COLD_PATH}"; RPC_BUILD_LOG="${TMP_ROOT}/rpc-build.log"; RPC_CALL_LOG="${TMP_ROOT}/rpc-call.log"; RPC_STATE_DIR="${TMP_ROOT}/rpc-state"; RPC_FAKE_BIN="${TMP_ROOT}/rpc-fake-bin.py"
   rpc_script="${box}/scripts/devnet-rpc-parity-smoke.sh"; bash_bin="$(type -P bash)"
@@ -1073,6 +885,7 @@ BAD = {
     "receiver_dup_metric": ["rubin_node_mempool_txs 0", OK[0], OK[1]],
     "receiver_prefixed_metric": ["rubin_node_mempool_txs 0", "fake_rubin_node_mempool_txs 1", OK[1]],
 }
+extra_socks = []
 try:
     if "txgen" in P(__file__).name:
         log(f"TXGEN|--submit-to={args[args.index('--submit-to') + 1]}")
@@ -1091,12 +904,17 @@ try:
         addr = f"127.0.0.1:{sock.getsockname()[1]}"
         if role == "receiver":
             (SD / f"peer-{os.getpid()}.txt").write_text(addr, encoding="utf-8")
+            if FAULT in ("procfs_ok", "procfs_ambiguous"):
+                for _ in range(2 if FAULT == "procfs_ambiguous" else 1):
+                    psock = socket.create_server(("127.0.0.1", 0))
+                    extra_socks.append(psock)
+                    log(f"P2P_BOUND|127.0.0.1:{psock.getsockname()[1]}")
         elif role == "reopen":
             (SD / "reopened.flag").write_text("1", encoding="utf-8")
         banner = next(SD.glob("peer-*.txt")).read_text(encoding="utf-8") if (role == "reopen" and FAULT == "reopen_same_rpc") else addr
         log(f"NODE|{role}|{addr}|{peer}")
         log(f"PID|{role}|{os.getpid()}")
-        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(1 if (role == "receiver" and FAULT == "bad_shutdown") else 0))
         if "rust" in P(__file__).name:
             print(f"p2p: listening=127.0.0.1:{19111 if sock.getsockname()[1] != 19111 else 19112}", flush=True)
         print(f"rpc: listening={banner}", flush=True)
@@ -1115,7 +933,12 @@ try:
                         h = "b" * 64 if ((role == "receiver" and FAULT == "receiver_hash_mismatch") or (FAULT == "both_reopen_hash_changed" and (SD / "reopened.flag").exists())) else "a" * 64
                         res = ("200 OK", "application/json", json.dumps({"has_tip": True, "height": 101, "tip_hash": h}).encode("utf-8"))
                     elif path == "/peers":
-                        res = ("200 OK", "application/json", b'{"count":0,"peers":[]}')
+                        log(f"PEERS|{role}|{addr}")
+                        if FAULT == "nonempty_peers":
+                            body = {"count": 1, "peers": [{"addr": "127.0.0.1:19111"}]} if role == "receiver" else {"count": 0, "peers": None}
+                        else:
+                            body = {"count": 0, "peers": []}
+                        res = ("200 OK", "application/json", json.dumps(body).encode("utf-8"))
                     elif path == "/metrics":
                         log(f"METRICS|{role}|{addr}")
                         rows = ["rubin_node_tip_height 101", "rubin_node_best_known_height 101", "rubin_node_in_ibd 0", "rubin_node_peer_count 0", 'rubin_node_rpc_requests_total{route="/get_tip",status="200"} 1'] + (BAD.get(FAULT, OK) if role == "receiver" else OK)
@@ -1127,6 +950,9 @@ try:
                     continue
 except (OSError, ValueError, IndexError, StopIteration) as exc:
     raise SystemExit(f"fake rpc node failed: {exc}")
+finally:
+    for psock in extra_socks:
+        psock.close()
 PY
   for bad in invalid 0; do
     rm -rf -- "${rpc_tmp}" "${RPC_BUILD_LOG}"; mkdir -p "${rpc_tmp}"
@@ -1145,16 +971,25 @@ try:
 except (OSError, UnicodeError) as exc:
     raise SystemExit(f"cannot read rpc call log: {exc}")
 ps = [ln.split("|") for ln in ls]
-nd, dp = {p[1]: p[2] for p in ps if p[0] == "NODE"}, [p[3] for p in ps if p[:2] == ["NODE", "donor"]]
+nd = {p[1]: p[2] for p in ps if p[0] == "NODE"}
+dp = [p[3] for p in ps if p[:2] == ["NODE", "donor"]]
 exp = [nd.get("reopen"), nd.get("receiver")]
-if "RECEIVER_EMPTY|1" not in ls or None in exp or exp[0] == exp[1] or not dp or dp[0] == nd["receiver"] or [ln.split("=", 1)[1] for ln in ls if ln.startswith("TXGEN|--submit-to=")] != exp or [p[2] for p in ps if p[0] == "METRICS"] != exp:
+tx_idx = [i for i, ln in enumerate(ls) if ln.startswith("TXGEN|--submit-to=")]
+pr_reopen = [i for i, ln in enumerate(ls) if ln == f"PEERS|reopen|{exp[0]}"]
+pr_recv = [i for i, ln in enumerate(ls) if ln == f"PEERS|receiver|{exp[1]}"]
+if (
+    "RECEIVER_EMPTY|1" not in ls or None in exp or exp[0] == exp[1] or not dp or dp[0] == nd["receiver"]
+    or [ls[i].split("=", 1)[1] for i in tx_idx] != exp or [p[2] for p in ps if p[0] == "METRICS"] != exp
+    or not pr_reopen or not pr_recv or not (pr_reopen[0] < tx_idx[0] and pr_recv[0] < tx_idx[0])
+):
     raise SystemExit(f"unexpected call log: {ls}")
 PY
-  for spec in "receiver_hash_mismatch|tip mismatch:" "both_reopen_hash_changed|tip changed after Go reopen:" "receiver_missing_accepted|accepted submit counter" "receiver_mempool_zero|mempool metric" "receiver_dup_metric|mempool metric" "receiver_prefixed_metric|mempool metric" "reopen_same_rpc|reused peer RPC address" "ambiguous_p2p|ambiguous p2p listen addresses" "receiver_exits|exited before p2p listen address resolved"; do
+  for spec in "receiver_hash_mismatch|tip mismatch:" "both_reopen_hash_changed|tip changed after Go reopen:" "receiver_missing_accepted|accepted submit counter" "receiver_mempool_zero|mempool metric" "receiver_dup_metric|mempool metric" "receiver_prefixed_metric|mempool metric" "reopen_same_rpc|reused peer RPC address" "ambiguous_p2p|ambiguous p2p listen addresses" "receiver_exits|exited before p2p listen address resolved" "nonempty_peers|timeout waiting for /peers isolation" "bad_shutdown|could not stop background node"; do
     fault="${spec%%|*}"; need="${spec#*|}"; t0="${SECONDS}"; run_rpc_box "${fault}" "${DEV_ENV}" --go -- "${rpc_script}"
     assert_eq "${LAST_RC}" "1" "rpc fault ${fault} exit status"; assert_contains "${LAST_ERR}" "${need}" "rpc fault ${fault} stderr"
-    assert_not_contains "${LAST_ERR}" "Traceback" "rpc fault ${fault} omits traceback"; assert_not_contains "${LAST_OUT}" "PASS: Go devnet RPC smoke matched tip" "rpc fault ${fault} omits pass banner"
+    assert_not_contains "${LAST_ERR}" "Traceback" "rpc fault ${fault} omits traceback"; assert_not_contains "${LAST_OUT}" "PASS:" "rpc fault ${fault} omits pass banner"
     [[ "${fault}" != "ambiguous_p2p" && "${fault}" != "receiver_exits" ]] || assert_not_contains "$(cat "${RPC_CALL_LOG}")" "NODE|donor|" "${fault} stops before donor"
+    [[ "${fault}" != "nonempty_peers" ]] || assert_not_contains "$(cat "${RPC_CALL_LOG}")" "TXGEN|--submit-to=" "nonempty_peers stops before txgen"
     [[ "${fault}" != "receiver_exits" ]] || (( SECONDS - t0 <= 15 )) || fail "receiver_exits did not fail fast ($((SECONDS - t0))s)"
   done
   run_rpc_box "cancel_sigterm" "${DEV_ENV}" --go -- "${rpc_script}"
@@ -1165,19 +1000,55 @@ PY
     [[ "${p}" =~ ^[0-9]+$ ]] || fail "cancel_sigterm logged invalid ${role} pid: ${p}"
     if kill -0 "${p}" 2>/dev/null; then kill "${p}" 2>/dev/null || true; fail "cancel_sigterm left ${role} pid ${p} alive"; fi
   done <"${RPC_CALL_LOG}"
+  bad_rm_bin="${TMP_ROOT}/rpc-bad-rm-bin"; bad_rm_tmp="${TMP_ROOT}/rpc-bad-rm-tmp"
+  rm -rf -- "${bad_rm_bin}" "${bad_rm_tmp}"; mkdir -p "${bad_rm_bin}" "${bad_rm_tmp}"
+  cat >"${bad_rm_bin}/rm" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+case " $* " in *rubin-devnet-rpc-go.*|*rubin-devnet-rpc-parity.*) exit 1 ;; esac
+exec "${RPC_REAL_RM}" "$@"
+EOF
+  chmod +x "${bad_rm_bin}/rm"
+  RPC_BOX_PATH="${bad_rm_bin}:${RPC_BIN_DIR}:${COLD_PATH}"
+  run_rpc_box "" "TMPDIR=${bad_rm_tmp}" "RPC_REAL_RM=$(type -P rm)" "RUBIN_GO_ONLY=1" "${rpc_script}"
+  RPC_BOX_PATH="${RPC_BIN_DIR}:${COLD_PATH}"
+  assert_eq "${LAST_RC}" "1" "bad_rm exit status"
+  [[ -n "$(find "${bad_rm_tmp}" -mindepth 1 -maxdepth 1 -name 'rubin-devnet-rpc-go.*')" ]] || fail "bad_rm did not intercept temp root removal"
+  rm -rf -- "${bad_rm_tmp}"
+  no_lsof_bin="${TMP_ROOT}/rpc-no-lsof-bin"; rm -rf -- "${no_lsof_bin}"; mkdir -p "${no_lsof_bin}"
+  for entry in bash env python3 dirname mktemp rm cp mkdir find grep awk tail tr basename sleep chmod cat ps; do
+    p="$(PATH="${COLD_PATH}:/usr/bin:/bin"; hash -r; type -P "${entry}" 2>/dev/null || true)"
+    [[ -z "${p}" ]] || ln -sf "${p}" "${no_lsof_bin}/${entry}"
+  done
+  no_lsof_path="${no_lsof_bin}"; IFS=':' read -r -a path_entries <<< "${COLD_PATH}"
+  if [[ ${#path_entries[@]} -gt 0 ]]; then
+    for entry in "${path_entries[@]}"; do
+      [[ -n "${entry}" && "${entry%/}" != "${RPC_BIN_DIR%/}" && "${entry%/}" != "/usr/sbin" && ! -x "${entry}/lsof" ]] || continue
+      no_lsof_path="${no_lsof_path}:${entry}"
+    done
+  fi
+  (PATH="${no_lsof_path}"; hash -r; ! command -v lsof >/dev/null 2>&1) || fail "no_lsof_path still resolves lsof"
   if [[ ! -d /proc/$$ ]]; then
-    no_lsof_path=""; IFS=':' read -r -a path_entries <<< "${COLD_PATH}"
-    if [[ ${#path_entries[@]} -gt 0 ]]; then
-      for entry in "${path_entries[@]}"; do
-        [[ -n "${entry}" && "${entry%/}" != "/usr/sbin" && ! -x "${entry}/lsof" ]] || continue
-        no_lsof_path="${no_lsof_path:+${no_lsof_path}:}${entry}"
-      done
-    fi
-    [[ -n "${no_lsof_path}" ]] || fail "no_lsof_path is empty"
-    (PATH="${no_lsof_path}"; hash -r; ! command -v lsof >/dev/null 2>&1) || fail "no_lsof_path still resolves lsof"
     RPC_BOX_PATH="${no_lsof_path}"; run_rpc_box "" "RUBIN_GO_ONLY=1" "${rpc_script}"; RPC_BOX_PATH="${RPC_BIN_DIR}:${COLD_PATH}"
     assert_eq "${LAST_RC}" "1" "no-lsof probe exit status"; assert_contains "${LAST_ERR}" "unavailable socket ownership evidence" "no-lsof probe stderr"
     assert_not_contains "${LAST_OUT}" "PASS:" "no-lsof probe omits pass banner"; assert_not_contains "$(cat "${RPC_CALL_LOG}")" "NODE|donor|" "no-lsof probe stops before donor"
+  else
+    RPC_BOX_PATH="${no_lsof_path}"; run_rpc_box "procfs_ok" "RUBIN_GO_ONLY=1" "${rpc_script}"; RPC_BOX_PATH="${RPC_BIN_DIR}:${COLD_PATH}"
+    assert_eq "${LAST_RC}" "0" "procfs_ok exit status"; assert_contains "${LAST_OUT}" "PASS: Go devnet RPC smoke matched tip" "procfs_ok pass banner"
+    python3 - "${RPC_CALL_LOG}" <<'PY' || fail "procfs_ok peer address check failed"
+import pathlib, sys
+try:
+    ps = [ln.split("|") for ln in pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()]
+except (OSError, UnicodeError) as exc:
+    raise SystemExit(f"cannot read procfs_ok call log: {exc}")
+bound = [p[1] for p in ps if p[0] == "P2P_BOUND" and len(p) > 1]
+donor = [p[3] for p in ps if p[:2] == ["NODE", "donor"] and len(p) > 3]
+if len(bound) != 1 or donor != bound:
+    raise SystemExit(f"procfs_ok peer mismatch: bound={bound} donor={donor}")
+PY
+    RPC_BOX_PATH="${no_lsof_path}"; run_rpc_box "procfs_ambiguous" "RUBIN_GO_ONLY=1" "${rpc_script}"; RPC_BOX_PATH="${RPC_BIN_DIR}:${COLD_PATH}"
+    assert_eq "${LAST_RC}" "1" "procfs_ambiguous exit status"; assert_contains "${LAST_ERR}" "ambiguous p2p listen addresses" "procfs_ambiguous stderr"
+    assert_not_contains "${LAST_OUT}" "PASS:" "procfs_ambiguous omits pass banner"; assert_not_contains "$(cat "${RPC_CALL_LOG}")" "NODE|donor|" "procfs_ambiguous stops before donor"
   fi
   run_rpc_box "" "RUBIN_GO_ONLY=" "${rpc_script}"
   assert_eq "${LAST_RC}" "0" "dual-mode rpc baseline exit status"; assert_contains "${LAST_OUT}" "PASS: Go/Rust devnet RPC parity smoke matched tip" "dual-mode rpc pass banner"; assert_contains "$(cat "${RPC_BUILD_LOG}")" "dual|cargo|rubin-node" "dual-mode rpc builds rust"
@@ -1190,7 +1061,7 @@ run_gate_box() {
 }
 
 test_runtime_gate_modes_and_faults() {
-  local box="${TMP_ROOT}/runtime-box" stub="${TMP_ROOT}/runtime-stub.sh" gate_script bash_bin bad log exp_go link
+  local box="${TMP_ROOT}/runtime-box" stub="${TMP_ROOT}/runtime-stub.sh" gate_script bash_bin bad log exp_go link spec fault need
   GATE_BIN="${box}/bin"; GATE_HOME="${box}/home"; GATE_CALL_LOG="${TMP_ROOT}/runtime-calls.log"
   GATE_REPORT="${TMP_ROOT}/runtime-report.json"; GATE_PV_REPORT="${TMP_ROOT}/runtime-pv-report.json"
   gate_script="${box}/scripts/node-runtime-total-parity-gate.sh"; bash_bin="$(type -P bash)"
@@ -1210,20 +1081,41 @@ case "${0##*/}" in
     printf 'DEVENV|%s|%s\n' "${mode}" "$1" >>"${GATE_CALL_LOG}"
     export PATH="${GATE_BIN}:${PATH}"
     exec "$@" ;;
-  test_node_dry_run_parity.sh) printf 'DRY_RUN|%s\n' "${RUBIN_GO_ONLY:-}" >>"${GATE_CALL_LOG}" ;;
+  test_node_dry_run_parity.sh)
+    printf 'DRY_RUN|%s\n' "${RUBIN_GO_ONLY:-}" >>"${GATE_CALL_LOG}"
+    [[ "${RUBIN_GO_ONLY:-}" != "1" || "${GATE_FAULT:-}" == "empty_dry_run" ]] || printf 'PASS: Go --dry-run profile and zero-write hold on the 25 listed rows\n' ;;
   test_node_storage_lock_parity.sh)
     printf 'LOCK|%s|%s\n' "${1:-}" "${RUBIN_GO_ONLY:-}" >>"${GATE_CALL_LOG}"
-    [[ "${GATE_FAULT:-}" != "fail_atomic" || "${1:-}" != "atomic-parent" ]] || exit 9 ;;
-  devnet-rpc-parity-smoke.sh) printf 'RPC_SMOKE|%s\n' "${RUBIN_GO_ONLY:-}" >>"${GATE_CALL_LOG}" ;;
+    [[ "${GATE_FAULT:-}" != "fail_atomic" || "${1:-}" != "atomic-parent" ]] || exit 9
+    [[ "${RUBIN_GO_ONLY:-}" != "1" ]] || printf 'PASS: go storage lock profile (%s)\n' "${1:-}" ;;
+  devnet-rpc-parity-smoke.sh)
+    printf 'RPC_SMOKE|%s\n' "${RUBIN_GO_ONLY:-}" >>"${GATE_CALL_LOG}"
+    [[ "${RUBIN_GO_ONLY:-}" != "1" ]] || printf 'PASS: Go devnet RPC smoke matched tip 101:0000 and accepted tx via both Go nodes\n' ;;
   pv-soak-ci-gate.sh)
     printf 'PV_SOAK|%s\n' "$*" >>"${GATE_CALL_LOG}"
     [[ "${1:-}" != "--report" || -z "${2:-}" ]] || printf '{}\n' >"$2" ;;
   go)
     printf 'GO|%s|%s|%s\n' "${RUBIN_GO_ONLY:-}" "${RUBIN_P2P_INTEROP:-}" "$*" >>"${GATE_CALL_LOG}"
     case " $* " in
-      *"TestAnnounceTx"*) printf '{"Action":"pass","Test":"TestAnnounceTx"}\n{"Action":"pass","Test":"TestAnnounceTxMetadataError"}\n' ;;
+      *"TestAnnounceTx"*)
+        if [[ "${GATE_FAULT:-}" == "skip_relay" ]]; then
+          printf '{"Action":"skip","Test":"TestAnnounceTx"}\n'
+        else
+          printf '{"Action":"pass","Test":"TestAnnounceTx"}\n{"Action":"pass","Test":"TestAnnounceTxMetadataError"}\n'
+        fi ;;
       *"TestApplyBlockWithReorgRequeuesDisconnectedTransactionsIntoMempool"*) printf '{"Action":"pass","Test":"TestApplyBlockWithReorgRequeuesDisconnectedTransactionsIntoMempool"}\n' ;;
-      *"TestParallel|TestPV|TestShadow"*) printf '{"Action":"pass","Test":"TestPV14_CollectValues_AllOK"}\n' ;;
+      *"TestParallel|TestPV|TestShadow"*)
+        if [[ "${GATE_FAULT:-}" == "no_tests_pv" ]]; then
+          printf 'testing: warning: no tests to run\n'
+        else
+          for t in TestPV14_CollectValues_AllOK TestPV14_CollectValues_WithError TestPV14_DeterministicReplay_MultiTxBlock_Parity \
+            TestPV14_FirstTxError_AllValid TestPV14_FirstTxError_Empty TestPV14_FirstTxError_FirstByIndex TestPV14_FirstTxError_SingleError \
+            TestPV14_RunTxValidationWorkers_CancelledContext TestPV14_RunTxValidationWorkers_ValidP2PK TestPV14_RunTxValidationWorkers_WithSigCache \
+            TestPV14_SigCache_HitMissTracking TestPV14_SigCheckQueue_AssertFlushedNonEmpty TestPV14_SigCheckQueue_FlushEmpty \
+            TestPV14_SigCheckQueue_NilErrOnFail TestPV14_ValidateTxLocal_WitnessUnderflow TestPV14_WorkerPool_EmptyTasks TestPV14_WorkerPool_PanicRecovery; do
+            printf '{"Action":"pass","Test":"%s"}\n' "${t}"
+          done
+        fi ;;
     esac ;;
   cargo) printf 'CARGO|%s\n' "$*" >>"${GATE_CALL_LOG}" ;;
   git) if [[ "$*" == *"rev-parse HEAD"* ]]; then printf '0000000000000000000000000000000000000000\n'; else exit 1; fi ;;
@@ -1259,6 +1151,14 @@ EOF
   run_gate_box "${COLD_PATH}" "fail_atomic" "${DEV_ENV}" --go -- bash "${gate_script}"
   assert_eq "${LAST_RC}" "9" "atomic-parent fault exit status"; assert_not_contains "${LAST_OUT}" "[node-runtime-go-profile] PASS" "atomic-parent fault omits pass banner"
   assert_not_contains "$(cat "${GATE_CALL_LOG}")" "RPC_SMOKE|" "atomic-parent fault stops before rpc smoke"; assert_file_absent "${GATE_REPORT}" "atomic-parent fault skips report"; assert_file_absent "${GATE_PV_REPORT}" "atomic-parent fault skips pv report"
+  for spec in "empty_dry_run|missing required banner: PASS: Go --dry-run profile" "skip_relay|action=skip" "no_tests_pv|invalid go test -json"; do
+    fault="${spec%%|*}"; need="${spec#*|}"; run_gate_box "${COLD_PATH}" "${fault}" "${DEV_ENV}" --go -- bash "${gate_script}"
+    assert_eq "${LAST_RC}" "1" "runtime fault ${fault} exit status"; assert_contains "${LAST_ERR}" "${need}" "runtime fault ${fault} stderr"
+    assert_not_contains "${LAST_ERR}" "Traceback" "runtime fault ${fault} omits traceback"; assert_not_contains "${LAST_OUT}" "[node-runtime-go-profile] PASS" "runtime fault ${fault} omits pass banner"
+    assert_file_absent "${GATE_REPORT}" "runtime fault ${fault} skips report"; assert_file_absent "${GATE_PV_REPORT}" "runtime fault ${fault} skips pv report"
+    [[ "${fault}" != "empty_dry_run" ]] || assert_not_contains "$(cat "${GATE_CALL_LOG}")" "LOCK|" "empty_dry_run stops before storage lock"
+    [[ "${fault}" != "skip_relay" ]] || assert_not_contains "$(cat "${GATE_CALL_LOG}")" "TestApplyBlockWithReorg" "skip_relay stops before reorg"
+  done
   run_gate_box "${GATE_BIN}:${COLD_PATH}" "" "${bash_bin}" "${gate_script}"
   assert_eq "${LAST_RC}" "0" "dual-mode unset runtime exit status"; assert_contains "${LAST_OUT}" "[node-runtime-total-parity] PASS" "dual-mode unset runtime pass banner"
   log="$(cat "${GATE_CALL_LOG}")"
