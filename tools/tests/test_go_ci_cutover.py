@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -13,6 +15,8 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+COVERAGE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "codacy-coverage.yml"
+COVERAGE_SCRIPT = REPO_ROOT / "scripts" / "run-codacy-coverage.sh"
 SELECTOR_PATH = REPO_ROOT / "tools" / "ci_test_relevance.py"
 LEGACY_SELECTOR_BLOB = "c2de2ecc28f7a693dd382d7eb2fe92a8e279ab12"
 
@@ -73,7 +77,7 @@ def _write_exec(path: Path, content: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 def _ndjson_passes(names: tuple[str, ...]) -> str:
-    return "\n".join(json.dumps({"Action": "pass", "Test": name}, allow_nan=False) for name in names) + "\n"
+    return "\n".join(json.dumps({"Action": "pass", "Test": name}, separators=(",", ":"), allow_nan=False) for name in names) + "\n"
 
 def _outcome(active: bool) -> str:
     return "success" if active else "skipped"
@@ -306,7 +310,7 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
             proc_extra = _run_bash(race_script, cwd=ws, env={**env_race, "STUB_OUT": _ndjson_passes(MDBX_REQUIRED)})
             self.assertEqual(proc_extra.returncode, 1)
             self.assertIn("TestTreeRootReadExtra", proc_extra.stderr)
-            skip_line = json.dumps({"Action": "skip", "Test": "TestTreeRootReadV1"}, allow_nan=False) + "\n"
+            skip_line = json.dumps({"Action": "skip", "Test": "TestTreeRootReadV1"}, separators=(",", ":"), allow_nan=False) + "\n"
             self.assertEqual(_run_bash(race_script, cwd=ws, env={**env_race, "STUB_OUT": _ndjson_passes(ten_tests[:-1]) + skip_line}).returncode, 1)
 
             self.assertEqual(_run_bash(fixture_script, cwd=ws, env={**os.environ, "STUB_OUT": _ndjson_passes(MDBX_TAGGED)}).returncode, 0)
@@ -334,8 +338,8 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
             self.assertEqual(_run_bash(precheck_script, cwd=ws, env={**base_env, "GO_ONLY": "false"}).returncode, 0)
             self.assertEqual(_run_bash(node_parity_script, cwd=ws, env={**base_env, "GO_ONLY": "true"}).returncode, 0)
 
-            pass_ev = json.dumps({"Action": "pass", "Test": "TestCanonicalBlockRelayFixtureRows"}, allow_nan=False)
-            skip_ev = json.dumps({"Action": "skip", "Test": "TestCanonicalBlockRelayFixtureRows"}, allow_nan=False)
+            pass_ev = json.dumps({"Action": "pass", "Test": "TestCanonicalBlockRelayFixtureRows"}, separators=(",", ":"), allow_nan=False)
+            skip_ev = json.dumps({"Action": "skip", "Test": "TestCanonicalBlockRelayFixtureRows"}, separators=(",", ":"), allow_nan=False)
             self.assertEqual(_run_bash(go_tests_script, cwd=ws, env={**base_env, "GO_ONLY": "true", "RUBIN_SPEC_ROOT": str(ws), "RELAY_EVENT": pass_ev}).returncode, 0)
             self.assertEqual(_run_bash(go_tests_script, cwd=ws, env={**base_env, "GO_ONLY": "true", "RELAY_EVENT": skip_ev}).returncode, 0)
             self.assertNotEqual(_run_bash(go_tests_script, cwd=ws, env={**base_env, "GO_ONLY": "true", "RUBIN_SPEC_ROOT": str(ws), "RELAY_EVENT": skip_ev}).returncode, 0)
@@ -400,6 +404,168 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
             proc = _run_bash(go_route_script, cwd=repo, env=env)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(_parse_kv_output(out_legacy)["go_only"], "false")
+
+
+def _setup_cov_ws(td: str) -> tuple[Path, Path, Path, Path]:
+    ws, stub_bin, log = Path(td) / "ws", Path(td) / "bin", Path(td) / "calls.log"
+    (ws / "clients" / "go").mkdir(parents=True)
+    (ws / "clients" / "rust").mkdir(parents=True)
+    sentinel = ws / "clients" / "rust" / "lcov.info"
+    sentinel.write_text("SF:sentinel.rs\nend_of_record\n", encoding="utf-8")
+    _write_exec(stub_bin / "go", '#!/usr/bin/env bash\nset -euo pipefail\nprintf "GO|%s\\n" "$*" >> "$STUB_LOG"\nif [[ "${1:-}" == "list" ]]; then [[ "${STUB_GO_LIST_RC:-0}" == "0" ]] || exit "${STUB_GO_LIST_RC}"; if [[ -n "${STUB_GO_LIST_OUT+x}" ]]; then printf "%s\\n" "$STUB_GO_LIST_OUT"; else printf "%s\\n" github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/cmd/extra; fi; exit 0; fi\nprof=""\nfor arg in "$@"; do case "$arg" in -coverprofile=*) prof="${arg#-coverprofile=}" ;; esac; done\nif [[ -n "$prof" && -n "${STUB_GO_PROFILE+x}" ]]; then printf "%s" "$STUB_GO_PROFILE" > "$prof"; fi\n[[ "${STUB_GO_TEST_RC:-0}" == "0" ]] || exit "${STUB_GO_TEST_RC}"\nif [[ -n "$prof" && -z "${STUB_GO_PROFILE+x}" ]]; then printf "mode: set\\ngithub.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx/mdbx_fixture_cgo.go:10.1,12.2 1 1\\ngithub.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx/reader.go:20.1,25.2 2 1\\n" > "$prof"; fi\n')
+    _write_exec(stub_bin / "cargo", '#!/usr/bin/env bash\nset -euo pipefail\nprintf "CARGO|%s\\n" "$*" >> "$STUB_LOG"\nout_dir=""\nwhile [[ $# -gt 0 ]]; do if [[ "$1" == "--output-dir" ]]; then out_dir="$2"; shift 2; else shift; fi; done\nprintf "SF:clients/rust/lib.rs\\nDA:1,1\\nend_of_record\\n" > "${out_dir}/lcov.info"\n')
+    return ws, stub_bin, log, sentinel
+
+
+def _run_cov_script(ws: Path, stub_bin: Path, log: Path, extra_env: dict[str, str], args: tuple[str, ...] | None = None) -> subprocess.CompletedProcess[str]:
+    env = {**os.environ, "PATH": f"{stub_bin}:{os.environ['PATH']}", "STUB_LOG": str(log)}
+    for key in ("RUBIN_GO_ONLY", "GO_COVER_OUT", "RUST_LCOV_OUT"):
+        env.pop(key, None)
+    env.update(extra_env)
+    return subprocess.run(["bash", str(COVERAGE_SCRIPT), *(args if args is not None else (str(ws),))], cwd=ws, env=env, capture_output=True, text=True, check=False)
+
+
+class GoCiCoverageCutoverTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.cov_doc = yaml.safe_load(COVERAGE_WORKFLOW.read_text(encoding="utf-8"))
+
+    def test_coverage_script_go_only_filters_and_keeps_sentinel(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws, stub_bin, log, sentinel = _setup_cov_ws(td)
+            go_out = Path(td) / "private" / "go-only.out"
+            proc = _run_cov_script(ws, stub_bin, log, {"RUBIN_GO_ONLY": "1", "GO_COVER_OUT": str(go_out)})
+            self.assertEqual((proc.returncode, f"go coverage: {go_out}" in proc.stdout, "rust lcov:" in proc.stdout), (0, True, False), proc.stderr)
+            text, calls = go_out.read_text(encoding="utf-8"), log.read_text(encoding="utf-8")
+            self.assertEqual((text.startswith("mode: set\n"), "internal/mdbx/reader.go:20.1,25.2 2 1" in text, "mdbx_fixture_cgo.go:" in text), (True, True, False))
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "SF:sentinel.rs\nend_of_record\n")
+            self.assertEqual(("CARGO|" in calls, "./cmd/rubin-node" in calls, "./cmd/rubin-txgen" in calls, "cmd/extra" in calls), (False, True, True, False))
+            shutil.rmtree(ws / "clients" / "rust")
+            self.assertEqual(_run_cov_script(ws, stub_bin, log, {"RUBIN_GO_ONLY": "1"}).returncode, 0)
+            self.assertEqual(((ws / "clients" / "go" / "coverage.out").is_file(), (ws / "clients" / "rust").exists()), (True, False))
+
+    def test_coverage_script_failure_and_bad_args_preserve_state(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws, stub_bin, log, sentinel = _setup_cov_ws(td)
+            go_out = Path(td) / "go.out"
+            go_out.write_text("mode: set\nstale:1.1,1.2 1 1\n", encoding="utf-8")
+            self.assertNotEqual(_run_cov_script(ws, stub_bin, log, {"RUBIN_GO_ONLY": "1", "GO_COVER_OUT": str(go_out), "STUB_GO_LIST_RC": "1"}).returncode, 0)
+            self.assertEqual((go_out.exists(), "GO|test" in log.read_text(encoding="utf-8")), (False, False))
+            log.write_text("", encoding="utf-8")
+            self.assertNotEqual(_run_cov_script(ws, stub_bin, log, {"RUBIN_GO_ONLY": "1", "GO_COVER_OUT": str(go_out), "STUB_GO_LIST_OUT": "github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/cmd/only"}).returncode, 0)
+            self.assertNotIn("GO|test", log.read_text(encoding="utf-8"))
+            go_out.write_text("stale\n", encoding="utf-8")
+            self.assertNotEqual(_run_cov_script(ws, stub_bin, log, {"RUBIN_GO_ONLY": "1", "GO_COVER_OUT": str(go_out), "STUB_GO_TEST_RC": "1", "STUB_GO_PROFILE": "mode: set\npartial:1.1,1.2 1 1\n"}).returncode, 0)
+            self.assertFalse(go_out.exists())
+            fixture_only = "mode: set\ngithub.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx/mdbx_fixture_cgo.go:10.1,12.2 1 1\n"
+            self.assertNotEqual(_run_cov_script(ws, stub_bin, log, {"RUBIN_GO_ONLY": "1", "GO_COVER_OUT": str(go_out), "STUB_GO_PROFILE": fixture_only}).returncode, 0)
+            self.assertFalse(go_out.exists())
+            go_out.write_text("keep\n", encoding="utf-8")
+            link_out, alias_rust = Path(td) / "link.out", Path(td) / "alias_rust"
+            link_out.symlink_to(go_out)
+            alias_rust.symlink_to(ws / "clients" / "rust")
+            for extra_env, args in (({"RUBIN_GO_ONLY": "2", "GO_COVER_OUT": str(go_out)}, None), ({"RUBIN_GO_ONLY": "1", "GO_COVER_OUT": str(go_out)}, (str(ws), "extra")), ({"RUBIN_GO_ONLY": "1", "GO_COVER_OUT": str(link_out)}, None), ({"RUBIN_GO_ONLY": "1", "GO_COVER_OUT": str(sentinel)}, None), ({"RUBIN_GO_ONLY": "1", "GO_COVER_OUT": str(alias_rust / "lcov.info")}, None)):
+                log.write_text("", encoding="utf-8")
+                self.assertEqual(_run_cov_script(ws, stub_bin, log, extra_env, args).returncode, 2)
+                self.assertEqual((go_out.read_text(encoding="utf-8"), sentinel.read_text(encoding="utf-8"), log.read_text(encoding="utf-8")), ("keep\n", "SF:sentinel.rs\nend_of_record\n", ""))
+
+    def test_coverage_script_dual_runs_both_and_rejects_alias(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws, stub_bin, log, _ = _setup_cov_ws(td)
+            go_out, rust_out = Path(td) / "out" / "go.out", Path(td) / "out" / "rust.info"
+            proc = _run_cov_script(ws, stub_bin, log, {"GO_COVER_OUT": str(go_out), "RUST_LCOV_OUT": str(rust_out)})
+            calls = log.read_text(encoding="utf-8")
+            self.assertEqual((proc.returncode, f"go coverage: {go_out}" in proc.stdout, f"rust lcov: {rust_out}" in proc.stdout), (0, True, True), proc.stderr)
+            self.assertEqual(("internal/mdbx/reader.go:20.1,25.2 2 1" in go_out.read_text(encoding="utf-8"), "SF:clients/rust/lib.rs" in rust_out.read_text(encoding="utf-8"), "GO|test" in calls, "CARGO|tarpaulin" in calls), (True, True, True, True))
+            self.assertEqual(_run_cov_script(ws, stub_bin, log, {"GO_COVER_OUT": str(rust_out), "RUST_LCOV_OUT": str(rust_out)}).returncode, 2)
+
+    def test_coverage_workflow_step_wiring_and_dual_guards(self) -> None:
+        steps = self.cov_doc["jobs"]["coverage"]["steps"]
+        rust_names = {"Resolve Rust cache identity", "Cache Cargo registry", "Cache Rust coverage target", "Cache cargo-tarpaulin", "Install cargo-tarpaulin"}
+        rust_ifs = [s.get("if") for s in steps if (s.get("name") in rust_names) or str(s.get("uses", "")).startswith("dtolnay/rust-toolchain@")]
+        self.assertEqual(rust_ifs, ["steps.go_route.outputs.go_only != 'true'"] * 6)
+        upload_go = _step_by_id(self.cov_doc, "coverage", "upload_go")
+        self.assertEqual(upload_go.get("if"), "steps.go_route.outputs.go_only == 'true' && steps.gen_go.outcome == 'success'")
+        self.assertEqual(upload_go["with"], {"name": "codacy-coverage-${{ steps.go_route.outputs.head_sha }}-${{ github.run_id }}-${{ github.run_attempt }}", "path": "clients/go/coverage.out", "if-no-files-found": "error", "retention-days": 7})
+        report_if, final_if = _step_by_id(self.cov_doc, "coverage", "report_go").get("if", ""), _step_by_id(self.cov_doc, "coverage", "final_go").get("if", "")
+        self.assertEqual(("steps.gen_go.outcome == 'success' && steps.upload_go.outcome == 'success'" in report_if, "steps.report_go.outcome == 'success'" in final_if, ".conclusion" in report_if + final_if), (True, True, False))
+        self.assertEqual([_step_by_name(self.cov_doc, "coverage", n).get("if") for n in ("Generate coverage artifacts", "Upload coverage artifacts", "Upload to Codacy")], ["steps.go_route.outputs.go_only != 'true'"] * 3)
+        dual_path = _step_by_name(self.cov_doc, "coverage", "Upload coverage artifacts")["with"]["path"]
+        self.assertEqual(("clients/go/coverage.out" in dual_path, "clients/rust/lcov.info" in dual_path), (True, True))
+
+    def test_coverage_workflow_route_and_gen_go_step(self) -> None:
+        route_script, gen_script = _step_by_id(self.cov_doc, "coverage", "go_route")["run"], _step_by_id(self.cov_doc, "coverage", "gen_go")["run"]
+        self.assertIn(LEGACY_SELECTOR_BLOB, route_script)
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            _git(repo, "init", "-q")
+            base_sha = _commit_files(repo, {"tools/ci_test_relevance.py": SELECTOR_PATH.read_text(encoding="utf-8"), "clients/go/go.mod": "module example.com/go\n", "clients/go/a.go": "package a\n", "clients/rust/lib.rs": "pub fn x() {}\n"}, "base")
+            head_go = _commit_files(repo, {"clients/go/a.go": "package a\n// go\n"}, "go")
+            _git(repo, "checkout", "-q", base_sha)
+            head_mix = _commit_files(repo, {"clients/go/a.go": "package a\n// mix\n", "clients/rust/lib.rs": "pub fn y() {}\n"}, "mix")
+            _git(repo, "checkout", "--detach", "-q", head_go)
+            common = {**os.environ, "RUNNER_TEMP": td, "EVENT_NAME": "pull_request", "REPO_FULL_NAME": "2tbmz9y2xt-lang/rubin-protocol", "EVENT_SHA": head_go, "PR_BASE_REF": "main", "PR_BASE_SHA": base_sha, "PR_HEAD_REPO": "2tbmz9y2xt-lang/rubin-protocol"}
+            out_go, out_mix = Path(td) / "go.out", Path(td) / "mix.out"
+            self.assertEqual(_run_bash(route_script, cwd=repo, env={**common, "PR_HEAD_SHA": head_go, "GITHUB_OUTPUT": str(out_go)}).returncode, 0)
+            self.assertEqual((_parse_kv_output(out_go)["go_only"], _parse_kv_output(out_go)["head_sha"]), ("true", head_go))
+            self.assertEqual(_run_bash(route_script, cwd=repo, env={**common, "PR_HEAD_SHA": head_mix, "GITHUB_OUTPUT": str(out_mix)}).returncode, 0)
+            self.assertEqual(_parse_kv_output(out_mix)["go_only"], "false")
+            _git(repo, "checkout", "--detach", "-q", head_mix)
+            self.assertNotEqual(_run_bash(route_script, cwd=repo, env={**common, "PR_HEAD_SHA": head_go, "GITHUB_OUTPUT": str(Path(td) / "drift.out")}).returncode, 0)
+            _git(repo, "checkout", "--detach", "-q", head_go)
+            _write_exec(repo / "scripts" / "run-codacy-coverage.sh", "#!/usr/bin/env bash\nexit 0\n")
+            _write_exec(repo / "scripts" / "dev-env.sh", '#!/usr/bin/env bash\nset -euo pipefail\nif [[ -n "${STUB_COV+x}" ]]; then printf "%s" "$STUB_COV" > clients/go/coverage.out; else rm -f clients/go/coverage.out; fi\n')
+            valid_cov, gen_out, bad_out = "mode: set\nexample.com/a.go:1.1,2.2 1 1\n", Path(td) / "gen.out", Path(td) / "bad_gen.out"
+            self.assertEqual(_run_bash(gen_script, cwd=repo, env={**os.environ, "EXPECTED_HEAD_SHA": head_go, "GITHUB_OUTPUT": str(gen_out), "STUB_COV": valid_cov}).returncode, 0)
+            self.assertEqual(_parse_kv_output(gen_out)["go_sha256"], hashlib.sha256(valid_cov.encode("utf-8")).hexdigest())
+            for bad_env in ({"EXPECTED_HEAD_SHA": head_go}, {"EXPECTED_HEAD_SHA": head_go, "STUB_COV": ""}, {"EXPECTED_HEAD_SHA": head_go, "STUB_COV": "mode: set\n"}, {"EXPECTED_HEAD_SHA": head_mix, "STUB_COV": valid_cov}):
+                bad_out.write_text("", encoding="utf-8")
+                self.assertNotEqual(_run_bash(gen_script, cwd=repo, env={**os.environ, "GITHUB_OUTPUT": str(bad_out), **bad_env}).returncode, 0)
+                self.assertEqual(bad_out.read_text(encoding="utf-8"), "")
+
+    def test_coverage_workflow_route_legacy_selector_blob(self) -> None:
+        if subprocess.run(["git", "cat-file", "-e", LEGACY_SELECTOR_BLOB], cwd=REPO_ROOT, check=False).returncode != 0:
+            self.skipTest("legacy selector blob absent from shallow clone")
+        legacy_bytes = subprocess.run(["git", "cat-file", "blob", LEGACY_SELECTOR_BLOB], cwd=REPO_ROOT, stdout=subprocess.PIPE, check=True).stdout
+        route_script = _step_by_id(self.cov_doc, "coverage", "go_route")["run"]
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            (repo / "tools").mkdir(parents=True)
+            _git(repo, "init", "-q")
+            (repo / "tools" / "ci_test_relevance.py").write_bytes(legacy_bytes)
+            _git(repo, "add", "tools/ci_test_relevance.py")
+            base_sha = _commit_files(repo, {"clients/go/go.mod": "module example.com/go\n", "clients/go/a.go": "package a\n"}, "legacy")
+            head_sha = _commit_files(repo, {"clients/go/a.go": "package a\n// go\n"}, "go")
+            out_legacy = Path(td) / "legacy.out"
+            env = {**os.environ, "RUNNER_TEMP": td, "EVENT_NAME": "pull_request", "REPO_FULL_NAME": "2tbmz9y2xt-lang/rubin-protocol", "EVENT_SHA": head_sha, "PR_BASE_REF": "main", "PR_BASE_SHA": base_sha, "PR_HEAD_SHA": head_sha, "PR_HEAD_REPO": "2tbmz9y2xt-lang/rubin-protocol", "GITHUB_OUTPUT": str(out_legacy)}
+            self.assertEqual((_run_bash(route_script, cwd=repo, env=env).returncode, _parse_kv_output(out_legacy)["go_only"]), (0, "false"))
+
+    def test_coverage_workflow_report_final_and_dual_dispatch(self) -> None:
+        report_script, final_script, dual_script = _step_by_id(self.cov_doc, "coverage", "report_go")["run"], _step_by_id(self.cov_doc, "coverage", "final_go")["run"], _step_by_name(self.cov_doc, "coverage", "Upload to Codacy")["run"]
+        head_sha, valid_cov = "a" * 40, "mode: set\nexample.com/a.go:1.1,2.2 1 1\n"
+        with tempfile.TemporaryDirectory() as td:
+            ws, log = Path(td) / "ws", Path(td) / "rep.log"
+            (ws / "clients" / "go").mkdir(parents=True)
+            (ws / "clients" / "rust").mkdir(parents=True)
+            (ws / "clients" / "go" / "coverage.out").write_text(valid_cov, encoding="utf-8")
+            (ws / "clients" / "rust" / "lcov.info").write_text("SF:lib.rs\nDA:1,1\nend_of_record\n", encoding="utf-8")
+            _write_exec(ws / "scripts" / "codacy-coverage-reporter.sh", '#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "$STUB_LOG"\nexit "${STUB_RC:-0}"\n')
+            base_env = {**os.environ, "STUB_LOG": str(log), "CODACY_API_TOKEN": "tok", "CODACY_ORGANIZATION_PROVIDER": "gh", "CODACY_USERNAME": "2tbmz9y2xt-lang", "CODACY_PROJECT_NAME": "rubin-protocol", "CODACY_COMMIT_UUID": head_sha, "EXPECTED_GO_SHA256": hashlib.sha256(valid_cov.encode("utf-8")).hexdigest()}
+            self.assertEqual(_run_bash(report_script, cwd=ws, env=base_env).returncode, 0)
+            rep_lines = log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual((len(rep_lines), "--force-coverage-parser go --partial" in rep_lines[0], "lcov" in rep_lines[0]), (1, True, False))
+            for bad in ({"CODACY_API_TOKEN": ""}, {"EXPECTED_GO_SHA256": "0" * 64}, {"STUB_RC": "1"}):
+                self.assertNotEqual(_run_bash(report_script, cwd=ws, env={**base_env, **bad}).returncode, 0)
+            log.write_text("", encoding="utf-8")
+            self.assertEqual(_run_bash(final_script, cwd=ws, env=base_env).returncode, 0)
+            self.assertIn(f"final -a tok --organization-provider gh -u 2tbmz9y2xt-lang -p rubin-protocol --commit-uuid {head_sha}", log.read_text(encoding="utf-8"))
+            for bad in ({"CODACY_API_TOKEN": ""}, {"STUB_RC": "1"}):
+                self.assertNotEqual(_run_bash(final_script, cwd=ws, env={**base_env, **bad}).returncode, 0)
+            log.write_text("", encoding="utf-8")
+            self.assertEqual(_run_bash(dual_script, cwd=ws, env=base_env).returncode, 0)
+            dual_log = log.read_text(encoding="utf-8")
+            self.assertEqual(("--force-coverage-parser go" in dual_log, "--force-coverage-parser lcov" in dual_log, "final " in dual_log), (True, True, True))
 
 
 if __name__ == "__main__":
