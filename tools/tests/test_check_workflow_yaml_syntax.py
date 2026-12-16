@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import importlib.util
 import json
 import math
 import os
@@ -12,9 +13,15 @@ from pathlib import Path
 from unittest import mock
 
 TOOLS_DIR = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(TOOLS_DIR))
-
-import check_workflow_yaml_syntax as m
+_SPEC = importlib.util.spec_from_file_location(
+    "check_workflow_yaml_syntax",
+    TOOLS_DIR / "check_workflow_yaml_syntax.py",
+)
+if _SPEC is None or _SPEC.loader is None:
+    raise RuntimeError("failed to load check_workflow_yaml_syntax module")
+m = importlib.util.module_from_spec(_SPEC)
+sys.modules["check_workflow_yaml_syntax"] = m
+_SPEC.loader.exec_module(m)
 
 HAS_PYYAML = m.load_yaml_module() is not None
 
