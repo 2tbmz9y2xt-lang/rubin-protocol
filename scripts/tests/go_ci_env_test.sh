@@ -158,9 +158,7 @@ assert_usage_refusal() {
 hardcoded_tool_path() {
   local tool="$1" dir
   local -a dirs=(/opt/homebrew/bin /usr/local/bin)
-  if [[ "${tool}" == "openssl" ]]; then
-    dirs+=(/opt/homebrew/opt/openssl@3/bin /usr/local/opt/openssl@3/bin)
-  elif [[ -n "${HOST_OPENSSL_PREFIX:-}" ]]; then
+  if [[ "${tool}" != "openssl" && -n "${HOST_OPENSSL_PREFIX:-}" ]]; then
     dirs+=("${HOST_OPENSSL_PREFIX%/}/bin")
   fi
   for dir in "${dirs[@]}"; do
@@ -204,8 +202,13 @@ run_isolated_dev_env() {
   local bin_dir="$1" omit_tools="$2"
   shift 2
   case " ${omit_tools} " in
-    *" openssl "*) run_with_env "${COLD_HOME}" "${bin_dir}" "" "OPENSSL_DIR=" "$@" ;;
-    *) run_with_env "${COLD_HOME}" "${bin_dir}" "${HOST_OPENSSL_PREFIX}" "$@" ;;
+    *" openssl "*)
+      assert_file_absent "${TMP_ROOT}/absent-openssl-dir" "absent OpenSSL directory"
+      run_with_env "${COLD_HOME}" "${bin_dir}" "" "OPENSSL_DIR=${TMP_ROOT}/absent-openssl-dir" "$@"
+      ;;
+    *)
+      run_with_env "${COLD_HOME}" "${bin_dir}" "${HOST_OPENSSL_PREFIX}" "$@"
+      ;;
   esac
 }
 
@@ -285,6 +288,11 @@ test_dual_route_and_ambient_marker_refuse_missing_cargo() {
   assert_eq "${LAST_RC}" "1" "ambient RUBIN_DEV_ENV_PROFILE on dual route exit status"
   assert_contains "${LAST_ERR}" "ERROR: missing required tool in PATH: cargo" "ambient RUBIN_DEV_ENV_PROFILE on dual route stderr"
   assert_file_absent "${sentinel}" "ambient RUBIN_DEV_ENV_PROFILE dual child dispatch"
+
+  run_cold_env "RUBIN_GO_ONLY=invalid" "${DEV_ENV}" -- "${RECORDER}" "${sentinel}"
+  assert_eq "${LAST_RC}" "1" "ambient invalid RUBIN_GO_ONLY on dual route exit status"
+  assert_contains "${LAST_ERR}" "ERROR: missing required tool in PATH: cargo" "ambient invalid RUBIN_GO_ONLY on dual route stderr"
+  assert_file_absent "${sentinel}" "ambient invalid RUBIN_GO_ONLY dual child dispatch"
 }
 
 test_malformed_go_forms_refuse_with_usage() {
@@ -294,6 +302,7 @@ test_malformed_go_forms_refuse_with_usage() {
   assert_usage_refusal "--go command without separator" "${sentinel}" "${DEV_ENV}" --go "${RECORDER}" "${sentinel}"
   assert_usage_refusal "ambient marker with --go command" "${sentinel}" "RUBIN_GO_ONLY=1" "${DEV_ENV}" --go "${RECORDER}" "${sentinel}"
   assert_usage_refusal "repeated --go" "${sentinel}" "${DEV_ENV}" --go --go
+  assert_usage_refusal "repeated --go before separator" "${sentinel}" "${DEV_ENV}" --go --go -- "${RECORDER}" "${sentinel}"
   assert_usage_refusal "empty command after --go --" "${sentinel}" "${DEV_ENV}" --go --
   assert_usage_refusal "empty string command after --go --" "${sentinel}" "${DEV_ENV}" --go -- ""
   assert_usage_refusal "empty string command with trailing arg" "${sentinel}" "${DEV_ENV}" --go -- "" "${RECORDER}" "${sentinel}"
@@ -329,11 +338,9 @@ assert_missing_go_tool_refusal() {
   sentinel="${TMP_ROOT}/no-${tool}-ran.log"
   make_isolated_bin_dir "${bin_dir}" "${tool}"
 
-  if [[ "${tool}" == "go" ]]; then
-    run_with_env "${COLD_HOME}" "${bin_dir}" "${HOST_OPENSSL_PREFIX}" "${DEV_ENV}" --go --
-    assert_eq "${LAST_RC}" "2" "empty --go -- precedes missing go exit status"
-    assert_eq "${LAST_ERR}" "ERROR: dev-env.sh: missing command after --" "empty --go -- precedes missing go stderr"
-  fi
+  run_isolated_dev_env "${bin_dir}" "${tool}" "${DEV_ENV}" --go --
+  assert_eq "${LAST_RC}" "2" "empty --go -- precedes missing ${tool} exit status"
+  assert_eq "${LAST_ERR}" "ERROR: dev-env.sh: missing command after --" "empty --go -- precedes missing ${tool} stderr"
 
   run_isolated_dev_env "${bin_dir}" "${tool}" "${DEV_ENV}" --go -- "${RECORDER}" "${sentinel}"
   assert_eq "${LAST_RC}" "1" "absent ${tool} refusal exit status"
@@ -493,8 +500,9 @@ test_cold_host_legacy_refusal() {
 }
 
 test_dual_host_legacy_controls() {
-  local dual_path="${BASE_PATH}"
-  local probe='import json, os, sys; print(json.dumps({"go_only": os.environ.get("RUBIN_GO_ONLY"), "interop": os.environ.get("RUBIN_P2P_INTEROP"), "argv": [[i, len(a), a] for i, a in enumerate(sys.argv[1:])]}))'
+  local dual_path="${BASE_PATH}" marker
+  local probe='import json, os, sys; print(json.dumps({"go_only": os.environ.get("RUBIN_GO_ONLY"), "profile": os.environ.get("RUBIN_DEV_ENV_PROFILE"), "interop": os.environ.get("RUBIN_P2P_INTEROP"), "argv": [[i, len(a), a] for i, a in enumerate(sys.argv[1:])]}))'
+  local env_probe='import json, os; print(json.dumps([os.environ.get("RUBIN_GO_ONLY"), os.environ.get("RUBIN_DEV_ENV_PROFILE")]))'
   if [[ -x "${BASE_HOME%/}/.cargo/bin/cargo" && -x "${BASE_HOME%/}/.cargo/bin/rustc" ]]; then
     dual_path="${COLD_PATH}"
   fi
@@ -506,9 +514,16 @@ test_dual_host_legacy_controls() {
   assert_not_contains "${LAST_OUT}" "rustc: missing" "dual-host summary rustc present"
 
   run_with_env "${BASE_HOME}" "${dual_path}" "${HOST_OPENSSL_PREFIX}" \
-    "RUBIN_GO_ONLY=1" "RUBIN_P2P_INTEROP=1" "${DEV_ENV}" -- python3 -c "${probe}" "--go" "--" ""
+    "RUBIN_GO_ONLY=1" "RUBIN_DEV_ENV_PROFILE=go" "RUBIN_P2P_INTEROP=1" "${DEV_ENV}" -- python3 -c "${probe}" "--go" "--" ""
   assert_eq "${LAST_RC}" "0" "dual-host legacy dispatch exit status"
-  assert_eq "${LAST_OUT}" '{"go_only": null, "interop": "1", "argv": [[0, 4, "--go"], [1, 2, "--"], [2, 0, ""]]}' "dual-host legacy env and argv"
+  assert_eq "${LAST_OUT}" '{"go_only": null, "profile": null, "interop": "1", "argv": [[0, 4, "--go"], [1, 2, "--"], [2, 0, ""]]}' "dual-host legacy env and argv"
+
+  for marker in "invalid" ""; do
+    run_with_env "${BASE_HOME}" "${dual_path}" "${HOST_OPENSSL_PREFIX}" \
+      "RUBIN_GO_ONLY=${marker}" "RUBIN_DEV_ENV_PROFILE=${marker}" "${DEV_ENV}" -- python3 -c "${env_probe}"
+    assert_eq "${LAST_RC}" "0" "dual-host clears ambient marker '${marker}' exit status"
+    assert_eq "${LAST_OUT}" '[null, null]' "dual-host clears ambient marker '${marker}' child env"
+  done
 
   if [[ -x "${BASE_HOME%/}/.cargo/bin/cargo" && -x "${BASE_HOME%/}/.cargo/bin/rustc" ]]; then
     run_with_env "${BASE_HOME}" "${COLD_PATH}" "${HOST_OPENSSL_PREFIX}" \
