@@ -475,11 +475,37 @@ def as_int(x: Any) -> int:
 CANONICAL_DECIMAL = re.compile(r"^(0|[1-9][0-9]*)\Z")
 MAX_U64 = (1 << 64) - 1
 MAX_U128 = (1 << 128) - 1
+MAX_U128_DIGITS = len(str(MAX_U128))
 
 # Sentinel separating an ABSENT key from a PRESENT JSON null. Read an optional
 # field as `d.get(key, ABSENT)`: absence keeps its optional semantics, while a
 # null reaching `exact_uint` is a value-position null and fails the gate.
 ABSENT = object()
+
+
+def _parse_u128_decimal(value: str) -> Optional[int]:
+    if len(value) > MAX_U128_DIGITS:
+        return None
+    parsed = int(value)
+    return parsed if parsed <= MAX_U128 else None
+
+
+def _exact_uint_int(value: int, problems: List[str], ctx: str) -> Optional[int]:
+    if value < 0 or value > MAX_U64:
+        problems.append(f"{ctx}: legacy numeric token out of u64 range: {value}")
+        return None
+    return value
+
+
+def _exact_uint_str(value: str, problems: List[str], ctx: str) -> Optional[int]:
+    if not CANONICAL_DECIMAL.match(value):
+        problems.append(f"{ctx}: not a canonical unsigned decimal value: {value!r}")
+        return None
+    parsed = _parse_u128_decimal(value)
+    if parsed is None:
+        problems.append(f"{ctx}: value exceeds u128: {value}")
+        return None
+    return parsed
 
 
 def exact_uint(value: Any, problems: List[str], ctx: str) -> Optional[int]:
@@ -506,16 +532,9 @@ def exact_uint(value: Any, problems: List[str], ctx: str) -> Optional[int]:
         problems.append(f"{ctx}: expected an unsigned integer, got bool")
         return None
     if isinstance(value, int):
-        if value < 0 or value > MAX_U64:
-            problems.append(f"{ctx}: legacy numeric token out of u64 range: {value}")
-            return None
-        return value
-    if isinstance(value, str) and CANONICAL_DECIMAL.match(value):
-        parsed = int(value)
-        if parsed > MAX_U128:
-            problems.append(f"{ctx}: value exceeds u128: {value}")
-            return None
-        return parsed
+        return _exact_uint_int(value, problems, ctx)
+    if isinstance(value, str):
+        return _exact_uint_str(value, problems, ctx)
     problems.append(f"{ctx}: not a canonical unsigned decimal value: {value!r}")
     return None
 
@@ -2988,6 +3007,16 @@ def _is_typed_list(got: Any, elem_type: type) -> bool:
     return isinstance(got, list) and all(type(x) is elem_type for x in got)
 
 
+def _as_finite_float(val: Any) -> Optional[float]:
+    if type(val) not in (int, float):
+        return None
+    try:
+        num = float(val)
+    except OverflowError:
+        return None
+    return num if math.isfinite(num) else None
+
+
 def _exp_numeric(kind: str, raw: Any, prefix: str, field: str, problems: List[str]) -> Any:
     if kind == "u128_str":
         return exact_uint(raw, problems, f"{prefix}: {field}")
@@ -2996,8 +3025,9 @@ def _exp_numeric(kind: str, raw: Any, prefix: str, field: str, problems: List[st
             return raw
         problems.append(f"{prefix}: {field} expected uint64 int, got {raw!r}")
         return None
-    if type(raw) in (int, float) and math.isfinite(raw):
-        return float(raw)
+    num = _as_finite_float(raw)
+    if num is not None:
+        return num
     problems.append(f"{prefix}: {field} expected finite number, got {raw!r}")
     return None
 
@@ -3270,16 +3300,17 @@ def _chk_u128_str(got: Any, expected: int, prefix: str, key: str) -> Optional[st
         return f"{prefix}: {key} expected canonical decimal string, got {got!r}"
     if not CANONICAL_DECIMAL.match(got):
         return f"{prefix}: {key} non-canonical decimal string: {got!r}"
-    parsed = int(got)
-    if parsed > MAX_U128:
+    parsed = _parse_u128_decimal(got)
+    if parsed is None:
         return f"{prefix}: {key} exceeds u128: {got!r}"
     return f"{prefix}: {key} expected={expected} got={got}" if parsed != expected else None
 
 
 def _chk_float(got: Any, expected: float, prefix: str, key: str) -> Optional[str]:
-    if type(got) not in (int, float) or not math.isfinite(got):
+    num = _as_finite_float(got)
+    if num is None:
         return f"{prefix}: {key} expected finite number, got {got!r}"
-    return f"{prefix}: {key} expected={expected} got={got}" if abs(float(got) - expected) > 1e-9 else None
+    return f"{prefix}: {key} expected={expected} got={got}" if abs(num - expected) > 1e-9 else None
 
 
 def _chk_list(kind: str, got: Any, expected: Any, prefix: str, key: str) -> Optional[str]:
@@ -3412,11 +3443,24 @@ def _validate_go_only_gates_arg(ap: argparse.ArgumentParser, only_gates: List[st
         ap.error("duplicate gate name in --only-gates")
 
 
-def _validate_go_only_cli_args(ap: argparse.ArgumentParser, raw_args: List[str], args: argparse.Namespace) -> None:
-    flag_names = [tok.split("=", 1)[0] for tok in raw_args]
-    for flag in ("--go-only", "--only-gates", "--list-gates"):
-        if flag_names.count(flag) > 1:
+_GO_ONLY_FLAGS = ("--go-only", "--only-gates", "--list-gates")
+
+
+def _validate_go_only_flag_tokens(ap: argparse.ArgumentParser, raw_args: List[str]) -> None:
+    seen: Set[str] = set()
+    for tok in raw_args:
+        if not tok.startswith("-"):
+            continue
+        flag = tok.split("=", 1)[0]
+        if flag not in _GO_ONLY_FLAGS:
+            ap.error(f"unrecognized or abbreviated option in --go-only mode: {flag}")
+        if flag in seen:
             ap.error(f"duplicate {flag} flag")
+        seen.add(flag)
+
+
+def _validate_go_only_cli_args(ap: argparse.ArgumentParser, raw_args: List[str], args: argparse.Namespace) -> None:
+    _validate_go_only_flag_tokens(ap, raw_args)
     if args.list_gates and args.only_gates is not None:
         ap.error("--list-gates cannot be combined with --only-gates")
     if args.only_gates is not None:
@@ -3425,7 +3469,7 @@ def _validate_go_only_cli_args(ap: argparse.ArgumentParser, raw_args: List[str],
 
 def _parse_cli_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     raw_args = list(sys.argv[1:] if argv is None else argv)
-    ap = argparse.ArgumentParser(allow_abbrev=False)
+    ap = argparse.ArgumentParser()
     ap.add_argument("--only-gates", nargs="*", default=None)
     ap.add_argument("--list-gates", action="store_true")
     ap.add_argument("--go-only", action="store_true")

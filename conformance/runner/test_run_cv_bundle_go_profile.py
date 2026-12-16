@@ -196,7 +196,25 @@ def _mempool_fake_call_tool(req):
     return _mempool_stub_responses()[("da_fee_floor_policy", utxos[0]["value"])]
 
 
-class GoProfileInventoryAndCliTests(unittest.TestCase):
+def _restore_env_var(name, previous):
+    if previous is None:
+        os.environ.pop(name, None)
+    else:
+        os.environ[name] = previous
+
+
+class _GoProfileTestCase(unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        prev_env = os.environ.get("RUBIN_CONFORMANCE_LOCAL_OPS")
+        prev_local_ops = runner.LOCAL_OPS
+        os.environ.pop("RUBIN_CONFORMANCE_LOCAL_OPS", None)
+        runner.LOCAL_OPS = frozenset()
+        self.addCleanup(_restore_env_var, "RUBIN_CONFORMANCE_LOCAL_OPS", prev_env)
+        self.addCleanup(setattr, runner, "LOCAL_OPS", prev_local_ops)
+
+
+class GoProfileInventoryAndCliTests(_GoProfileTestCase):
     def test_inventory_manifest_and_selection_hashes_match_corpus(self):
         loaded = runner.load_go_fixtures()
         self.assertEqual(len(loaded), 48)
@@ -241,16 +259,71 @@ class GoProfileInventoryAndCliTests(unittest.TestCase):
             ["--go-only", "--only-gates", "CV-MEMPOOL", "--only-gates", "CV-DA-FEE-FLOOR"],
             ["--go-only", "--list-gates", "--only-gates", "CV-MEMPOOL"],
             ["--go-only", "--unknown-flag"],
+            ["--go-o"],
+            ["--go-only", "--list-g"],
+            ["--go-only", "--only-g", "CV-POW"],
+            ["--go-only", "--only-g=CV-POW"],
         ]
         for argv in invalid_cases:
-            with self.subTest(argv=argv), mock.patch.object(runner, "load_go_fixtures") as load_fn, mock.patch(
-                "sys.stderr", new_callable=io.StringIO
-            ) as stderr:
+            with self.subTest(argv=argv), mock.patch.object(runner, "load_go_fixtures") as load_fn, mock.patch.object(
+                runner, "build_go_tool"
+            ) as build_fn, mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
                 with self.assertRaises(SystemExit) as cm:
                     runner.main(argv)
                 self.assertEqual(cm.exception.code, 2)
                 self.assertIn("usage:", stderr.getvalue().lower())
                 load_fn.assert_not_called()
+                build_fn.assert_not_called()
+
+    def test_legacy_cli_preserves_abbreviated_flags(self):
+        with mock.patch.object(runner, "build_go_tool") as bgo, mock.patch.object(
+            runner, "build_tools"
+        ) as bdual, mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            rc_list = runner.main(["--list-g"])
+        self.assertEqual(rc_list, 0)
+        lines = stdout.getvalue().strip().splitlines()
+        self.assertEqual(len(lines), 48)
+        self.assertIn("CV-POW", lines)
+        bgo.assert_not_called()
+        bdual.assert_not_called()
+
+        fixtures = _repo_fixtures_by_gate()
+        two_fixtures = [deepcopy(fixtures["CV-POW"].data), deepcopy(fixtures["CV-MEMPOOL"].data)]
+        with mock.patch.object(runner, "load_fixtures", return_value=two_fixtures), mock.patch.object(
+            runner, "build_tools", return_value=(pathlib.Path("go-cli"), pathlib.Path("rust-cli"))
+        ) as bdual, mock.patch.object(
+            runner, "validate_vector", return_value=([], False)
+        ) as val_fn, mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            rc_only = runner.main(["--only-g", "CV-POW"])
+        self.assertEqual(rc_only, 0)
+        self.assertIn(f"PASS: {len(two_fixtures[0]['vectors'])} vectors", stdout.getvalue())
+        bdual.assert_called_once()
+        self.assertEqual(val_fn.call_count, len(two_fixtures[0]["vectors"]))
+        self.assertEqual({call.args[0] for call in val_fn.call_args_list}, {"CV-POW"})
+
+    def test_setup_isolates_ambient_local_ops_and_restores_on_cleanup(self):
+        class _ProbeCase(_GoProfileTestCase):
+            def runTest(self):
+                pass
+
+        with mock.patch.dict(os.environ, {"RUBIN_CONFORMANCE_LOCAL_OPS": "compact_shortid"}), mock.patch.object(
+            runner, "LOCAL_OPS", frozenset({"compact_shortid"})
+        ):
+            probe = _ProbeCase()
+            probe.setUp()
+            try:
+                self.assertNotIn("RUBIN_CONFORMANCE_LOCAL_OPS", os.environ)
+                self.assertEqual(runner.LOCAL_OPS, frozenset())
+                with mock.patch.object(runner, "build_go_tool", return_value=pathlib.Path("go-cli")), mock.patch.object(
+                    runner, "call_tool", side_effect=lambda _p, req: _mempool_fake_call_tool(req)
+                ), mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                    rc = runner.main(["--go-only", "--only-gates", "CV-MEMPOOL"])
+                self.assertEqual(rc, 0)
+                self.assertIn("PASS: 12 vectors", stdout.getvalue())
+            finally:
+                probe.doCleanups()
+            self.assertEqual(os.environ.get("RUBIN_CONFORMANCE_LOCAL_OPS"), "compact_shortid")
+            self.assertEqual(runner.LOCAL_OPS, frozenset({"compact_shortid"}))
 
     def test_go_only_cli_subprocess_empty_only_gates_exits_two(self):
         proc = subprocess.run(
@@ -504,7 +577,7 @@ class GoProfileInventoryAndCliTests(unittest.TestCase):
             self.assertEqual(calls, ["go:da_fee_floor_policy", "rust:da_fee_floor_policy"])
 
 
-class GoProfileSourceBindingAndExpectationTests(unittest.TestCase):
+class GoProfileSourceBindingAndExpectationTests(_GoProfileTestCase):
     def test_parse_tx_supplement_checks_exact_consumed_txid_and_wtxid(self):
         fixtures = _repo_fixtures_by_gate()
         lf = fixtures["CV-CANONICAL-INVARIANT"]
@@ -695,7 +768,7 @@ class GoProfileSourceBindingAndExpectationTests(unittest.TestCase):
                 self.assertEqual(resp, resp_snap)
 
 
-class GoProfileMempoolAndPolicyTests(unittest.TestCase):
+class GoProfileMempoolAndPolicyTests(_GoProfileTestCase):
     def test_relay_metadata_02_controlled_override_fails_required_fee(self):
         baseline_trace = []
         override_trace = []
@@ -857,7 +930,7 @@ class GoProfileMempoolAndPolicyTests(unittest.TestCase):
                     _assert_problem(self, probs, needle)
 
 
-class GoProfileOperationsAndRefusalsTests(unittest.TestCase):
+class GoProfileOperationsAndRefusalsTests(_GoProfileTestCase):
     def test_u128_exact_boundaries_and_adjacent_float_rounding_rejection(self):
         fixtures = _repo_fixtures_by_gate()
         lf = fixtures["CV-SUBSIDY"]
@@ -899,6 +972,47 @@ class GoProfileOperationsAndRefusalsTests(unittest.TestCase):
         exp_zero_omit = runner.GoExpectation(True, None, (runner.GoFieldSpec("sum_fees", "u128_str", 0, "omit_zero"),))
         self.assertEqual(runner.validate_go_response("CV-T", "U3", {"ok": True}, exp_zero_omit), [])
         self.assertTrue(runner.validate_go_response("CV-T", "U3", {"ok": True, "sum_fees": "0"}, exp_zero_omit))
+
+    def test_u128_oversized_decimal_rejected_before_int_conversion(self):
+        oversized = "9" * 4301
+        lf = _repo_fixtures_by_gate()["CV-SUBSIDY"]
+        bad_resp = dict(_sub_u128_01_valid_resp(), sum_fees=oversized)
+        probs, _s, _d, comp, _r = _run_single_go_vector(lf, "CV-SUB-U128-01", bad_resp)
+        self.assertEqual(comp, [])
+        _assert_problem(self, probs, "CV-SUBSIDY/CV-SUB-U128-01: sum_fees exceeds u128:")
+        self.assertFalse(any("request build failed" in item for item in probs))
+
+        with mock.patch.object(runner, "build_go_tool", return_value=pathlib.Path("go-cli")), mock.patch.object(
+            runner, "call_tool", return_value=bad_resp
+        ), mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            rc_exec = runner.main(["--go-only", "--only-gates", "CV-SUBSIDY"])
+        self.assertEqual(rc_exec, 1)
+        out_exec = stdout.getvalue()
+        self.assertIn("CV-SUBSIDY/CV-SUB-U128-01: sum_fees exceeds u128:", out_exec)
+        self.assertNotIn("CV-SUBSIDY/CV-SUB-U128-01: request build failed", out_exec)
+
+        vec = {
+            "id": "OVF-1",
+            "op": "connect_block_basic",
+            "expect_ok": True,
+            "expect_sum_fees": oversized,
+            "expect_utxo_count": 1,
+            "expect_already_generated": "0",
+            "expect_already_generated_n1": "0",
+            "expect_digest": "00" * 32,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            (pathlib.Path(tmp) / "CV-U128-OVF.json").write_text(
+                json.dumps({"gate": "CV-U128-OVF", "vectors": [vec]}),
+                encoding="utf-8",
+            )
+            with mock.patch.object(runner, "FIXTURES_DIR", pathlib.Path(tmp)), mock.patch.object(
+                runner, "build_go_tool"
+            ) as build_fn, mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                rc = runner.main(["--go-only"])
+        self.assertEqual(rc, 1)
+        self.assertIn("CV-U128-OVF/OVF-1: sum_fees: value exceeds u128:", stdout.getvalue())
+        build_fn.assert_not_called()
 
     def test_telemetry_validation_order_htlc_and_replay_refusals(self):
         fixtures = _repo_fixtures_by_gate()
@@ -980,6 +1094,66 @@ class GoProfileOperationsAndRefusalsTests(unittest.TestCase):
         probs_r, _s, _d, comp_r, _r = _run_single_go_vector(lf, "CV-C-18", _zero_envelope({"rate": 0.5}))
         self.assertEqual(comp_r, [])
         _assert_problem(self, probs_r, "rate expected=0.97 got=0.5")
+
+    def test_float_oversized_int_overflow_rejected_in_response_and_preflight(self):
+        lf = _repo_fixtures_by_gate()["CV-COMPACT"]
+        huge_int = 10**309
+        bad_resp = _zero_envelope({"fill_pct": huge_int, "storm_mode": True, "admit": True})
+        probs, _s, _d, comp, _r = _run_single_go_vector(lf, "CV-C-24", bad_resp)
+        self.assertEqual(comp, [])
+        _assert_problem(self, probs, "CV-COMPACT/CV-C-24: fill_pct expected finite number")
+
+        single_c24 = runner.LoadedFixture(
+            lf.filename, lf.sha256, {"gate": "CV-COMPACT", "vectors": [_find_vector(lf, "CV-C-24")]}
+        )
+        with mock.patch.object(runner, "load_go_fixtures", return_value=[single_c24]), mock.patch.object(
+            runner, "build_go_tool", return_value=pathlib.Path("go-cli")
+        ), mock.patch.object(runner, "call_tool", return_value=bad_resp), mock.patch(
+            "sys.stdout", new_callable=io.StringIO
+        ) as stdout:
+            rc_exec = runner.main(["--go-only", "--only-gates", "CV-COMPACT"])
+        self.assertEqual(rc_exec, 1)
+        out_exec = stdout.getvalue()
+        self.assertIn("CV-COMPACT/CV-C-24: fill_pct expected finite number", out_exec)
+        self.assertIn("CV-COMPACT/CV-C-24: missing from completed identities", out_exec)
+
+        vec = {
+            "id": "FLT-OVF",
+            "op": "compact_orphan_storm",
+            "expect_ok": True,
+            "expect_fill_pct": huge_int,
+            "expect_storm_mode": True,
+            "expect_admit": True,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            (pathlib.Path(tmp) / "CV-FLT-OVF.json").write_text(
+                json.dumps({"gate": "CV-FLT-OVF", "vectors": [vec]}),
+                encoding="utf-8",
+            )
+            with mock.patch.object(runner, "FIXTURES_DIR", pathlib.Path(tmp)), mock.patch.object(
+                runner, "build_go_tool"
+            ) as build_fn, mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                rc = runner.main(["--go-only"])
+        self.assertEqual(rc, 1)
+        self.assertIn("CV-FLT-OVF/FLT-OVF: fill_pct expected finite number", stdout.getvalue())
+        build_fn.assert_not_called()
+
+    def test_float_accepts_finite_int_and_float_values(self):
+        for val in (93.75, 0, 1):
+            with self.subTest(finite_val=val):
+                vec = {
+                    "id": f"FLT-{val}",
+                    "op": "compact_orphan_storm",
+                    "expect_ok": True,
+                    "expect_fill_pct": val,
+                    "expect_storm_mode": True,
+                    "expect_admit": True,
+                }
+                exp, exp_probs = runner.resolve_go_expectation("CV-FLT", vec, "CV-FLT.json", "00" * 32)
+                self.assertEqual(exp_probs, [])
+                self.assertIsNotNone(exp)
+                req_exp = runner.GoExpectation(True, None, (runner.GoFieldSpec("fill_pct", "float", float(val), "required"),))
+                self.assertEqual(runner.validate_go_response("CV-FLT", vec["id"], {"ok": True, "fill_pct": val}, req_exp), [])
 
     def test_typed_list_element_types_containers_and_sorted_order(self):
         fixtures = _repo_fixtures_by_gate()
