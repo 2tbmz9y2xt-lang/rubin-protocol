@@ -708,12 +708,14 @@ for shape in absent dangling-symlink zero-length malformed mode-000 directory; d
   HEADER_LABEL="tip-header-${shape}"
   HEADER_DIR="${ART}/${HEADER_LABEL}"
   if [[ "${shape}" == "dangling-symlink" && "${SYMLINK_SUPPORTED}" == "0" ]]; then
+    [[ "${RUBIN_GO_ONLY_MODE}" == "0" ]] || fail "${HEADER_LABEL}: symlinks are mandatory in Go-only mode"
     printf 'SKIP  %-32s reason=symlink_unsupported\n' "${HEADER_LABEL}"
     record_skip "${HEADER_LABEL}"
     continue
   fi
   # A mode-000 file does not block uid 0, so as root the row would prove nothing.
   if [[ "${shape}" == "mode-000" && "$(id -u)" == "0" ]]; then
+    [[ "${RUBIN_GO_ONLY_MODE}" == "0" ]] || fail "${HEADER_LABEL}: non-root uid is mandatory in Go-only mode"
     printf 'SKIP  %-32s reason=euid_is_root\n' "${HEADER_LABEL}"
     record_skip "${HEADER_LABEL}"
     continue
@@ -745,6 +747,7 @@ diff -u "${WITNESS_BEFORE}" "${WITNESS_AFTER}" ||
   fail "hardlinked chainstate lost its bytes, inode or link count"
 
 if [[ "$(id -u)" == "0" ]]; then
+  [[ "${RUBIN_GO_ONLY_MODE}" == "0" ]] || fail "datadir-mode-0500: non-root uid is mandatory in Go-only mode"
   printf 'SKIP  %-32s reason=euid_is_root\n' "datadir-mode-0500"
   record_skip "datadir-mode-0500"
 else
@@ -830,6 +833,7 @@ verify_completed_rows() {
     f3-peers-last-wins f4-rpc f5-miner f6-pv f7-all
   )
   local i row count item
+  [[ "${RUBIN_GO_ONLY_MODE}" == "0" ]] || (( ${#SKIPPED_ROWS[@]} == 0 )) || fail "skips are forbidden in Go-only mode: ${SKIPPED_ROWS[*]}"
   (( ${#OBSERVED_ROWS[@]} == ${#expected[@]} && ${#COMPLETED_ROWS[@]} + ${#SKIPPED_ROWS[@]} == ${#expected[@]} )) ||
     fail "row count mismatch: observed=${#OBSERVED_ROWS[@]} completed=${#COMPLETED_ROWS[@]} skipped=${#SKIPPED_ROWS[@]} expected=${#expected[@]}"
   for ((i = 0; i < ${#expected[@]}; i++)); do
@@ -845,11 +849,7 @@ verify_completed_rows
 
 echo
 if [[ "${RUBIN_GO_ONLY_MODE}" == "1" ]]; then
-  if ((${#SKIPPED_ROWS[@]} > 0)); then
-    printf 'PASS: Go --dry-run profile and zero-write hold on the 25 listed rows except %d allowed skip(s): %s\n' "${#SKIPPED_ROWS[@]}" "${SKIPPED_ROWS[*]}"
-  else
-    echo "PASS: Go --dry-run profile and zero-write hold on the 25 listed rows"
-  fi
+  echo "PASS: Go --dry-run profile and zero-write hold on the 25 listed rows"
   exit 0
 fi
 

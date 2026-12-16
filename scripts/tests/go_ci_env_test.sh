@@ -550,7 +550,7 @@ case ":${PATH}:" in *":${HOME%/}/.cargo/bin:"*|*":${HOME%/}/.cargo/bin/:"*) cpat
 printf '%s|%s|%s' "${name}" "$(pwd -P)" "${cpath}" >> "${PRECHECK_LOG}"
 if [[ $# -gt 0 ]]; then printf '|%s' "$@" >> "${PRECHECK_LOG}"; fi
 printf '\n' >> "${PRECHECK_LOG}"
-case "${name}" in go) printf '%s\n' "${STUB_GOPATH:-}" ;; semgrep) exit "${STUB_SEMGREP_RC:-0}" ;; gosec) exit "${STUB_GOSEC_RC:-0}" ;; govulncheck) exit "${STUB_GOVULN_RC:-0}" ;; esac
+case "${name}" in go) printf '%s\n' "${STUB_GOPATH:-}" ;; semgrep) exit "${STUB_SEMGREP_RC:-0}" ;; gosec) exit "${STUB_GOSEC_RC:-0}" ;; govulncheck) exit "${STUB_GOVULN_RC:-0}" ;; cargo) exit "${STUB_CARGO_RC:-0}" ;; esac
 EOF
   chmod +x "${stub}"
   for link in "${PRECHECK_HOME}/.local/bin/semgrep" "${PRECHECK_GOPATH}/bin/gosec" "${PRECHECK_GOPATH}/bin/govulncheck" \
@@ -612,6 +612,10 @@ EOF
   assert_eq "${LAST_RC}" "11" "failing govulncheck exit status"
   assert_eq "$(cat "${PRECHECK_LOG}")" "${exp_go}" "failing govulncheck log"
   assert_not_contains "${LAST_OUT}" "security precheck: PASS" "failing govulncheck omits pass"
+  run_precheck_env "${COLD_PATH}" "STUB_CARGO_RC=13" "${DEV_ENV}" -- "${precheck}" --ci
+  assert_eq "${LAST_RC}" "13" "failing cargo audit exit status"; assert_eq "$(cat "${PRECHECK_LOG}")" "${exp_dual}" "failing cargo audit log"; assert_not_contains "${LAST_OUT}" "security precheck: PASS" "failing cargo audit omits pass"
+  run_precheck_env "${go_bin}:${COLD_PATH}" "RUBIN_GO_ONLY=" "HOME=${no_rules}" "${precheck}" --ci
+  assert_eq "${LAST_RC}" "1" "dual missing cargo exit status"; assert_contains "${LAST_ERR}" "ERROR: required command not found: cargo" "dual missing cargo stderr"; assert_not_contains "$(cat "${PRECHECK_LOG}")" "semgrep|" "dual missing cargo precedes semgrep"
 }
 
 run_dry_run_box() {
@@ -619,7 +623,7 @@ run_dry_run_box() {
   run_cold_env "RUBIN_PROCESS_ARTIFACT_PARENT=${art_dir}" "DRY_BUILD_LOG=${DRY_BUILD_LOG}" "DRY_FAKE_NODE=${DRY_FAKE_NODE}" "DRY_FAKE_FAULT=${fault}" "DRY_RO_FILE=${DRY_RO_FILE}" "$@"
 }
 test_dry_run_parity_modes_and_faults() {
-  local box="${TMP_ROOT}/dry-run-box" dry_script art_dir="${TMP_ROOT}/dry-run-art" bash_bin bad row_count spec fault need ro_dir ro_mode
+  local box="${TMP_ROOT}/dry-run-box" dry_script art_dir="${TMP_ROOT}/dry-run-art" bash_bin bad row_count spec fault need ro_dir ro_mode skip_bin
   DRY_BUILD_LOG="${TMP_ROOT}/dry-run-build.log"; DRY_FAKE_NODE="${TMP_ROOT}/dry-run-fake-node.py"; DRY_RO_FILE="${TMP_ROOT}/dry-run-ro-path.txt"; dry_script="${box}/scripts/test_node_dry_run_parity.sh"; bash_bin="$(type -P bash)"
   mkdir -p "${box}/scripts"; cp "${REPO_ROOT}/scripts/test_node_dry_run_parity.sh" "${REPO_ROOT}/scripts/devnet-process-common.sh" "${box}/scripts/"; chmod +x "${dry_script}"
   cat >"${box}/scripts/dev-env.sh" <<'EOF'
@@ -735,7 +739,7 @@ PY
   done
   run_dry_run_box "${art_dir}" "" "${DEV_ENV}" --go -- "${dry_script}"
   assert_eq "${LAST_RC}" "0" "go-mode dry-run baseline exit status"; assert_eq "$(cat "${DRY_BUILD_LOG}")" "go|go" "go-mode dry-run build log"
-  row_count="$(grep -Ec '^(PASS  .+exit=0|SKIP  )' <<<"${LAST_OUT}")"; assert_eq "${row_count}" "25" "go-mode dry-run row count"
+  row_count="$(grep -Ec '^PASS  .+exit=0' <<<"${LAST_OUT}")"; assert_eq "${row_count}" "25" "go-mode dry-run row count"
   assert_contains "${LAST_OUT}" "PASS: Go --dry-run profile" "go-mode dry-run pass banner"; assert_not_contains "${LAST_OUT}" "Go/Rust --dry-run parity" "go-mode dry-run omits dual banner"
   for spec in "bad_tip_absent|absent-chainstate: go projection differs" "bad_tip_stale|stale-chainstate: go projection differs" "sort_peers|f3-peers-csv-first: go projection differs" "mutate_datadir|healthy-run-1: go --dry-run mutated" "bad_cs_json|expectation error: failed to read store envelope" "bad_cs_b64|expectation error: invalid store payload"; do
     fault="${spec%%|*}"; need="${spec#*|}"; run_dry_run_box "${art_dir}" "${fault}" "${DEV_ENV}" --go -- "${dry_script}"
@@ -749,6 +753,21 @@ PY
     assert_eq "${LAST_RC}" "143" "sigterm mode-0500 exit status"; [[ -s "${DRY_RO_FILE}" ]] || fail "sigterm mode-0500 missing recorded path"
     ro_dir="$(cat "${DRY_RO_FILE}")"; ro_mode="$(python3 -c 'import os,stat,sys; print(oct(stat.S_IMODE(os.stat(sys.argv[1]).st_mode)))' "${ro_dir}")"; assert_eq "${ro_mode}" "0o700" "sigterm mode-0500 restores 0700"
   fi
+  skip_bin="${TMP_ROOT}/dry-skip-bin"; mkdir -p "${skip_bin}"
+  cat >"${TMP_ROOT}/dry-skip-stub.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${0##*/}:${DRY_SKIP_KIND:-}:${1:-}" in
+  ln:ln:-s) exit 1 ;; ln:*) exec "${DRY_REAL_LN}" "$@" ;;
+  id:id0:-u) echo 0 ;; id:id1:-u) if [[ -f "${DRY_ID_SEEN}" ]]; then echo 0; else : >"${DRY_ID_SEEN}"; echo 1000; fi ;; id:*) exec "${DRY_REAL_ID}" "$@" ;;
+esac
+EOF
+  chmod +x "${TMP_ROOT}/dry-skip-stub.sh"; ln -sf "${TMP_ROOT}/dry-skip-stub.sh" "${skip_bin}/ln"; ln -sf "${TMP_ROOT}/dry-skip-stub.sh" "${skip_bin}/id"
+  for spec in "ln|tip-header-dangling-symlink: symlinks are mandatory in Go-only mode" "id0|tip-header-mode-000: non-root uid is mandatory in Go-only mode" "id1|datadir-mode-0500: non-root uid is mandatory in Go-only mode"; do
+    rm -f -- "${TMP_ROOT}/dry-id.seen"
+    run_dry_run_box "${art_dir}" "" "PATH=${skip_bin}:${COLD_PATH}" "DRY_REAL_LN=$(type -P ln)" "DRY_REAL_ID=$(type -P id)" "DRY_SKIP_KIND=${spec%%|*}" "DRY_ID_SEEN=${TMP_ROOT}/dry-id.seen" "RUBIN_GO_ONLY=1" "${dry_script}"
+    assert_eq "${LAST_RC}" "1" "go-only skip ${spec%%|*} exit status"; assert_contains "${LAST_ERR}" "${spec#*|}" "go-only skip ${spec%%|*} stderr"; assert_not_contains "${LAST_OUT}" "PASS:" "go-only skip ${spec%%|*} omits pass banner"
+  done
 }
 
 run_lock_box() {
@@ -799,7 +818,7 @@ mode="dual"; if [[ "${1:-}" == "--go" ]]; then mode="go"; shift; fi
 if [[ "${1:-}" != "--" ]]; then exit 2; fi; shift; tool="${1:-}"
 case "${tool}" in
   go) sub="build"; out=""; while [[ $# -gt 0 ]]; do if [[ "$1" == "test" && "${2:-}" == "-c" ]]; then sub="test-c"; fi; if [[ "$1" == "-o" ]]; then out="${2:-}"; fi; shift; done; printf '%s|go|%s\n' "${mode}" "${sub}" >>"${LOCK_BUILD_LOG}"; cp "${LOCK_FAKE_BIN}" "${out}" && chmod +x "${out}" ;;
-  cargo) printf '%s|cargo|%s\n' "${mode}" "${2:-}" >>"${LOCK_BUILD_LOG}"; exit 2 ;;
+  cargo) sub="${2:-}"; is_t=false; if [[ " $* " == *" --no-run "* ]]; then is_t=true; fi; out="${LOCK_FAKE_BIN}.${sub}"; printf '%s|cargo|%s\n' "${mode}" "${sub}" >>"${LOCK_BUILD_LOG}"; cp "${LOCK_FAKE_BIN}" "${out}" && chmod +x "${out}"; printf '{"reason":"compiler-artifact","target":{"name":"rubin-node","kind":["bin"]},"profile":{"test":%s},"executable":"%s"}\n' "${is_t}" "${out}" ;;
   *) exit 2 ;;
 esac
 EOF
@@ -807,7 +826,7 @@ EOF
   cat >"${LOCK_FAKE_BIN}" <<'PY'
 #!/usr/bin/env python3
 import base64, binascii, errno, fcntl, http.server, json, os, pathlib, signal, stat, sys, time
-P, LOG_PATH, FAULT = pathlib.Path, os.environ.get("LOCK_CALL_LOG", ""), os.environ.get("LOCK_FAKE_FAULT", "")
+P, LOG_PATH, FAULT, IS_RUST = pathlib.Path, os.environ.get("LOCK_CALL_LOG", ""), os.environ.get("LOCK_FAKE_FAULT", ""), "rust" in pathlib.Path(__file__).name
 def log_call(line):
     if not LOG_PATH:
         return
@@ -852,19 +871,20 @@ def write_blocks(dd, canonical):
     except (OSError, ValueError) as exc:
         raise SystemExit(f"store write failed: {exc}")
 if "filelock" in P(__file__).name:
-    mode, lp = os.environ.get("RUBIN_FILELOCK_PROTOCOL_MODE", ""), os.environ.get("RUBIN_FILELOCK_PROTOCOL_LOCK_PATH", "")
+    pfx = "RUBIN_FILE_LOCK_PROTOCOL_" if IS_RUST else "RUBIN_FILELOCK_PROTOCOL_"
+    mode, lp = os.environ.get(f"{pfx}MODE", ""), os.environ.get(f"{pfx}LOCK_PATH", "")
     fd, out = acquire_lock(lp)
     log_call(f"FILELOCK|{mode}|{lp}|{out}")
     try:
         if mode == "holder":
             if fd is None:
                 sys.exit(1)
-            P(os.environ["RUBIN_FILELOCK_PROTOCOL_READY_PATH"]).write_text("ready\n", encoding="utf-8")
-            rel, end = os.environ["RUBIN_FILELOCK_PROTOCOL_RELEASE_PATH"], time.monotonic() + 30.0
+            P(os.environ[f"{pfx}READY_PATH"]).write_text("ready\n", encoding="utf-8")
+            rel, end = os.environ[f"{pfx}RELEASE_PATH"], time.monotonic() + 30.0
             while not os.path.exists(rel) and time.monotonic() < end:
                 time.sleep(0.005)
             sys.exit(0 if os.path.exists(rel) else 1)
-        P(os.environ["RUBIN_FILELOCK_PROTOCOL_RESULT_PATH"]).write_text(out + "\n", encoding="utf-8")
+        P(os.environ[f"{pfx}RESULT_PATH"]).write_text(out + "\n", encoding="utf-8")
     except (KeyError, OSError):
         sys.exit(1)
     finally:
@@ -878,6 +898,12 @@ try:
 except (ValueError, IndexError):
     sys.exit(2)
 bn = P(dd).name
+tipflip = P(os.environ.get("RUBIN_PROCESS_ARTIFACT_PARENT", "."), f"{bn}.tipflip")
+def touch_tipflip():
+    try:
+        tipflip.write_text("1", encoding="utf-8")
+    except OSError as exc:
+        raise SystemExit(f"tipflip write failed: {exc}")
 if "--dry-run" in flags:
     log_call(f"NODE|dry-run|{dd}")
     print(json.dumps({"data_dir": dd}) + "\nblockstore: ok")
@@ -900,6 +926,8 @@ if lock_fd is None:
             P(dd, "mutated.tmp").write_text("x", encoding="utf-8")
         except OSError:
             pass
+    if FAULT == "tip_changes_datadir":
+        touch_tipflip()
     log_call(f"NODE|contender_refused|{dd}")
     sys.stderr.write(f"datadir is already in use by another rubin-node: {dd}\n")
     sys.exit(2)
@@ -946,7 +974,7 @@ try:
                 return self.send_json(404, {"error": "not found"})
             log_call(f"RPC|GET|/get_tip|{os.getpid()}|{dd}")
             h = len(canonical) - 1
-            self.send_json(200, {"has_tip": True, "height": h, "tip_hash": canonical[-1], "best_known_height": h, "in_ibd": False})
+            self.send_json(200, {"has_tip": True, "height": h, "tip_hash": "f" * 64 if tipflip.exists() else canonical[-1], "best_known_height": h, "in_ibd": False})
         def do_POST(self):
             try:
                 n = int(self.headers.get("Content-Length", "0"))
@@ -959,8 +987,10 @@ try:
             log_call(f"RPC|POST|/mine_next|{os.getpid()}|{dd}")
             afd, _ = acquire_lock(str(P(dd, "blockstore", "blocks", ".rubin-atomic-write.lock")))
             if afd is None:
+                if FAULT == "tip_changes_atomic":
+                    touch_tipflip()
                 msg = f"atomic write lock failed: {dd}/blockstore/blocks/{len(canonical) + 1:064x}.bin: before_namespace_commit create_if_absent contended"
-                if FAULT == "go_refusal_422":
+                if IS_RUST or FAULT == "go_refusal_422":
                     return self.send_json(422, {"mined": False, "error": msg})
                 return self.send_json(503, {"mined": False, "commit_state": "not_committed", "error": msg + (" persistence fault" if FAULT == "persistence_fault_503" else "")})
             try:
@@ -969,7 +999,7 @@ try:
                 write_blocks(dd, canonical)
             finally:
                 os.close(afd)
-            self.send_json(200, {"mined": True, "commit_state": "committed", "height": len(canonical) - 1, "block_hash": canonical[-1], "timestamp": 1700000000, "nonce": 1, "tx_count": 1})
+            self.send_json(200, {"mined": True, "height": len(canonical) - 1, "block_hash": canonical[-1], "timestamp": 1700000000, "nonce": 1, "tx_count": 1, **({} if IS_RUST else {"commit_state": "committed"})})
     srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
     signal.signal(signal.SIGTERM, lambda *_: (log_call(f"NODE|sigterm|{os.getpid()}|{dd}"), sys.exit(0)))
     print(f"rpc: listening=127.0.0.1:{srv.server_address[1]}", flush=True)
@@ -1004,12 +1034,18 @@ PY
   check_lock_call_log atomic-parent "${LOCK_CALL_LOG}"
   for spec in "datadir|race_both_zero|race exits must be exactly one 0 and one 2" \
     "datadir|contender_mutates|contender changed held datadir" 'datadir|bad_legacy_no_lock|output missing "report_version"' \
+    "datadir|tip_changes_datadir|holder tip changed across contender refusal" "atomic-parent|tip_changes_atomic|tip changed across refused mine_next" \
     "atomic-parent|go_refusal_422|refusal HTTP disposition/root/keys changed" "atomic-parent|persistence_fault_503|atomic writer took the wrong refusal path" \
     "atomic-parent|retry_skip_two|retry is not exactly one bound transition" "atomic-parent|reclaim_corrupt_dest|unlinking hardlink scratch changed live destination bytes"; do
     IFS='|' read -r mode fault need <<<"${spec}"
     run_lock_box "${art_dir}" "${fault}" "${DEV_ENV}" --go -- "${lock_script}" "${mode}"
     assert_eq "${LAST_RC}" "1" "lock fault ${fault} exit status"; assert_contains "${LAST_ERR}" "${need}" "lock fault ${fault} stderr"
     assert_not_contains "${LAST_ERR}" "Traceback" "lock fault ${fault} omits traceback"; assert_not_contains "${LAST_OUT}" "PASS: go storage lock profile (${mode})" "lock fault ${fault} omits pass banner"
+  done
+  for mode in datadir atomic-parent; do
+    run_lock_box "${art_dir}" "" "RUBIN_GO_ONLY=" "${lock_script}" "${mode}"
+    assert_eq "${LAST_RC}" "0" "dual-mode ${mode} exit status"; assert_contains "${LAST_OUT}" "PASS: storage lock parity (${mode})" "dual-mode ${mode} pass banner"
+    assert_eq "$(cat "${LOCK_BUILD_LOG}")" $'dual|go|build\ndual|go|test-c\ndual|cargo|build\ndual|cargo|test' "dual-mode ${mode} build log"
   done
   chmod -R u+rwx -- "${art_dir}" 2>/dev/null || true; rm -rf -- "${art_dir}"
 }
