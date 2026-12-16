@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import shutil
 import stat
@@ -19,6 +20,8 @@ COVERAGE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "codacy-coverage.yml"
 COVERAGE_SCRIPT = REPO_ROOT / "scripts" / "run-codacy-coverage.sh"
 PERF_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "runtime-perf-guardrails.yml"
 PERF_SUITE = REPO_ROOT / "scripts" / "runtime_perf" / "run_runtime_perf_suite.sh"
+CODEQL_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "codeql.yml"
+DEPSUB_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "dependency-submission.yml"
 SELECTOR_PATH = REPO_ROOT / "tools" / "ci_test_relevance.py"
 LEGACY_SELECTOR_BLOB = "c2de2ecc28f7a693dd382d7eb2fe92a8e279ab12"
 
@@ -641,6 +644,103 @@ class GoCiRuntimePerfCutoverTests(unittest.TestCase):
             calls = log.read_text(encoding="utf-8")
             for expected in ("DEV_ENV|UNSET|UNSET|--go -- scripts/runtime_perf/run_runtime_perf_suite.sh", "DIRECT_SUITE|UNSET|/tmp/target|--repo-root", "DEV_ENV|UNSET|/tmp/target|--go -- python3 scripts/runtime_perf/compare_runtime_perf.py", "DIRECT_PY|UNSET|scripts/runtime_perf/compare_runtime_perf.py", f"--go -- python3 scripts/runtime_perf/build_runtime_perf_trend.py --run-dir artifacts/runtime-perf/head --output artifacts/runtime-perf/trend.json --summary artifacts/runtime-perf/trend.md --run-id 9 --run-attempt 2 --run-number 3 --sha {head_go}", f"DIRECT_PY|UNSET|scripts/runtime_perf/build_runtime_perf_trend.py --run-dir artifacts/runtime-perf/head --output artifacts/runtime-perf/trend.json --summary artifacts/runtime-perf/trend.md --run-id 9 --run-attempt 2 --run-number 3 --sha {merge_sha}"):
                 self.assertIn(expected, calls)
+
+
+def _parse_finite(tok: str) -> float:
+    val = float(tok)
+    if not math.isfinite(val):
+        raise ValueError(tok)
+    return val
+
+def _pr_route_env(td: str, base_sha: str, event_sha: str, **extra: str) -> dict[str, str]:
+    return {**os.environ, "RUNNER_TEMP": td, "EVENT_NAME": "pull_request", "REPO_FULL_NAME": "2tbmz9y2xt-lang/rubin-protocol", "EVENT_SHA": event_sha, "PR_BASE_REF": "main", "PR_BASE_SHA": base_sha, "PR_HEAD_REPO": "2tbmz9y2xt-lang/rubin-protocol", **extra}
+
+def _setup_origin_route_repo(td: str, selector_bytes: bytes | None = None) -> tuple[Path, str, str, str, str]:
+    origin, repo = Path(td) / "origin.git", Path(td) / "repo"
+    _git(Path(td), "init", "--bare", "-q", str(origin))
+    _git(Path(td), "init", "-q", str(repo))
+    _git(repo, "remote", "add", "origin", str(origin))
+    (repo / "tools").mkdir(parents=True)
+    (repo / "tools" / "ci_test_relevance.py").write_bytes(SELECTOR_PATH.read_bytes() if selector_bytes is None else selector_bytes)
+    _git(repo, "add", "tools/ci_test_relevance.py")
+    base_sha = _commit_files(repo, {"clients/go/go.mod": "module example.com/go\n", "clients/go/a.go": "package a\n", "clients/rust/lib.rs": "pub fn x() {}\n"}, "base")
+    _git(repo, "branch", "-M", "main")
+    _git(repo, "checkout", "-q", "-b", "feat-go", base_sha)
+    head_go = _commit_files(repo, {"clients/go/a.go": "package a\n// go\n"}, "go")
+    _git(repo, "checkout", "-q", "-b", "feat-mix", base_sha)
+    head_mix = _commit_files(repo, {"clients/go/a.go": "package a\n// mix\n", "clients/rust/lib.rs": "pub fn y() {}\n"}, "mix")
+    _git(repo, "push", "-q", "origin", "main", "feat-go", "feat-mix")
+    merge_sha = _commit_files(repo, {"README.md": "merge\n"}, "merge")
+    _git(repo, "checkout", "--detach", "-q", merge_sha)
+    return repo, base_sha, head_go, head_mix, merge_sha
+
+
+class GoCiCodeqlAndDepsubCutoverTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.codeql_doc = yaml.safe_load(CODEQL_WORKFLOW.read_text(encoding="utf-8"))
+        cls.depsub_doc = yaml.safe_load(DEPSUB_WORKFLOW.read_text(encoding="utf-8"))
+
+    def test_codeql_workflow_wiring_and_matrix_routing(self) -> None:
+        classify, analyze = self.codeql_doc["jobs"]["classify"], self.codeql_doc["jobs"]["analyze"]
+        route_s = _step_by_id(self.codeql_doc, "classify", "go_route")["run"]
+        self.assertIn(LEGACY_SELECTOR_BLOB, route_s)
+        self.assertEqual((classify["permissions"], analyze["needs"], analyze["permissions"], analyze["strategy"]["matrix"], _step_by_name(self.codeql_doc, "analyze", "Checkout")["with"]["ref"], [s.get("name") for s in analyze["steps"]]), ({"contents": "read"}, "classify", {"actions": "read", "contents": "read", "security-events": "write"}, "${{ fromJson(needs.classify.outputs.matrix) }}", "${{ needs.classify.outputs.go_only == 'true' && needs.classify.outputs.head_sha || '' }}", ["Checkout", "Prepare OpenSSL bundle", "Initialize CodeQL", "Autobuild", "Perform CodeQL Analysis"]))
+        go_m = [{"language": "go", "build-mode": "autobuild"}, {"language": "actions", "build-mode": "none"}]
+        dual_m = [{"language": "go", "build-mode": "autobuild"}, {"language": "rust", "build-mode": "none"}, {"language": "actions", "build-mode": "none"}]
+        with tempfile.TemporaryDirectory() as td:
+            repo, base_sha, head_go, head_mix, merge_sha = _setup_origin_route_repo(td)
+            out_go = Path(td) / "go.out"
+            self.assertEqual(_run_bash(route_s, cwd=repo, env=_pr_route_env(td, base_sha, merge_sha, PR_HEAD_SHA=head_go, GITHUB_OUTPUT=str(out_go))).returncode, 0)
+            kv_go = _parse_kv_output(out_go)
+            self.assertEqual((kv_go["go_only"], kv_go["head_sha"], json.loads(kv_go["matrix"], parse_constant=_parse_finite, parse_float=_parse_finite)["include"]), ("true", head_go, go_m))
+            for idx, ov in enumerate(({"PR_HEAD_SHA": head_mix}, {"EVENT_NAME": "push", "PR_HEAD_SHA": ""}, {"EVENT_NAME": "schedule", "PR_HEAD_SHA": ""}, {"PR_HEAD_SHA": head_go, "PR_HEAD_REPO": "fork/rubin-protocol"})):
+                out_p = Path(td) / f"dual_{idx}.out"
+                self.assertEqual(_run_bash(route_s, cwd=repo, env=_pr_route_env(td, base_sha, merge_sha, GITHUB_OUTPUT=str(out_p), **ov)).returncode, 0)
+                kv = _parse_kv_output(out_p)
+                self.assertEqual((kv["go_only"], json.loads(kv["matrix"], parse_constant=_parse_finite, parse_float=_parse_finite)["include"]), ("false", dual_m))
+            _git(repo, "checkout", "--detach", "-q", base_sha)
+            broken_base = _commit_files(repo, {"tools/ci_test_relevance.py": "raise SystemExit(1)\n"}, "broken")
+            broken_head = _commit_files(repo, {"clients/go/a.go": "package a\n// broken\n"}, "broken head")
+            for idx, bad in enumerate(({"PR_BASE_SHA": merge_sha, "PR_HEAD_SHA": head_go}, {"PR_HEAD_SHA": "not-a-sha"}, {"PR_BASE_SHA": broken_base, "PR_HEAD_SHA": broken_head})):
+                bad_out = Path(td) / f"bad_{idx}.out"
+                self.assertNotEqual(_run_bash(route_s, cwd=repo, env=_pr_route_env(td, base_sha, merge_sha, GITHUB_OUTPUT=str(bad_out), **bad)).returncode, 0)
+                self.assertFalse(bad_out.exists())
+
+    def test_depsub_workflow_wiring_and_snapshot_routing(self) -> None:
+        job = self.depsub_doc["jobs"]["dependency-submission"]
+        steps, route_s, submit = job["steps"], _step_by_id(self.depsub_doc, "dependency-submission", "go_route")["run"], _step_by_name(self.depsub_doc, "dependency-submission", "Submit dependency snapshot")
+        self.assertIn(LEGACY_SELECTOR_BLOB, route_s)
+        self.assertEqual((self.depsub_doc["permissions"], job["if"], len(steps), steps[0]["with"]["fetch-depth"], steps[1]["uses"].startswith("step-security/harden-runner@"), steps[2]["id"], steps[3]["name"], submit["uses"], submit["with"]), ({"contents": "write", "id-token": "write"}, "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository", 4, 0, True, "go_route", "Submit dependency snapshot", "advanced-security/component-detection-dependency-submission-action@9887d3a4295305f4e7b03a1cfdb2099d44cadf52", {"detectorsCategories": "${{ steps.go_route.outputs.detectors_categories }}", "correlator": "${{ steps.go_route.outputs.correlator }}", "fail-on-empty": "${{ steps.go_route.outputs.fail_on_empty }}", "snapshot-sha": "${{ steps.go_route.outputs.snapshot_sha }}", "snapshot-ref": "${{ steps.go_route.outputs.snapshot_ref }}"}))
+        with tempfile.TemporaryDirectory() as td:
+            repo, base_sha, head_go, head_mix, merge_sha = _setup_origin_route_repo(td)
+            out_go = Path(td) / "go.out"
+            self.assertEqual(_run_bash(route_s, cwd=repo, env=_pr_route_env(td, base_sha, merge_sha, PR_HEAD_SHA=head_go, PR_HEAD_REF="feat-go", GITHUB_OUTPUT=str(out_go))).returncode, 0)
+            kv_go = _parse_kv_output(out_go)
+            self.assertEqual((kv_go["go_only"], kv_go["detectors_categories"], kv_go["correlator"], kv_go["fail_on_empty"], kv_go["snapshot_sha"], kv_go["snapshot_ref"], _git(repo, "rev-parse", "HEAD")), ("true", "GoMod", "repo-manifests-go-pr", "true", head_go, "refs/heads/feat-go", head_go))
+            for idx, ov in enumerate(({"PR_HEAD_SHA": head_mix, "PR_HEAD_REF": "feat-mix"}, {"EVENT_NAME": "push", "PR_HEAD_SHA": "", "PR_HEAD_REF": ""}, {"PR_HEAD_SHA": head_go, "PR_HEAD_REF": "feat-go", "PR_HEAD_REPO": "fork/rubin-protocol"})):
+                _git(repo, "checkout", "--detach", "-q", merge_sha)
+                out_p = Path(td) / f"dual_{idx}.out"
+                self.assertEqual(_run_bash(route_s, cwd=repo, env=_pr_route_env(td, base_sha, merge_sha, GITHUB_OUTPUT=str(out_p), **ov)).returncode, 0)
+                kv = _parse_kv_output(out_p)
+                self.assertEqual((kv["go_only"], kv["detectors_categories"], kv["correlator"], kv["fail_on_empty"], kv["snapshot_sha"], kv["snapshot_ref"], _git(repo, "rev-parse", "HEAD")), ("false", "Cargo,GoMod", "repo-manifests", "false", "", "", merge_sha))
+            _git(repo, "push", "-q", "origin", f"{head_go}:refs/heads/main")
+            for idx, bad in enumerate(({"PR_HEAD_SHA": head_go, "PR_HEAD_REF": "main"}, {"PR_HEAD_SHA": head_go, "PR_HEAD_REF": "feat-mix"}, {"PR_HEAD_SHA": head_go, "PR_HEAD_REF": "missing-branch"}, {"PR_HEAD_SHA": head_go, "PR_HEAD_REF": ""}, {"PR_HEAD_SHA": head_go, "PR_HEAD_REF": "bad..ref"}, {"PR_HEAD_SHA": head_go, "PR_HEAD_REF": "bad ref"}, {"PR_HEAD_SHA": head_go, "PR_HEAD_REF": "feat\tgo"}, {"PR_HEAD_SHA": head_go, "PR_HEAD_REF": "feat-*"}, {"PR_BASE_SHA": merge_sha, "PR_HEAD_SHA": head_go, "PR_HEAD_REF": "feat-go"})):
+                bad_out = Path(td) / f"bad_{idx}.out"
+                self.assertNotEqual(_run_bash(route_s, cwd=repo, env=_pr_route_env(td, base_sha, merge_sha, GITHUB_OUTPUT=str(bad_out), **bad)).returncode, 0)
+                self.assertFalse(bad_out.exists())
+
+    def test_codeql_and_depsub_recognize_legacy_selector_blob(self) -> None:
+        if subprocess.run(["git", "cat-file", "-e", LEGACY_SELECTOR_BLOB], cwd=REPO_ROOT, check=False).returncode != 0:
+            self.skipTest("legacy selector blob absent from shallow clone")
+        legacy_bytes = subprocess.run(["git", "cat-file", "blob", LEGACY_SELECTOR_BLOB], cwd=REPO_ROOT, stdout=subprocess.PIPE, check=True).stdout
+        codeql_s, depsub_s = _step_by_id(self.codeql_doc, "classify", "go_route")["run"], _step_by_id(self.depsub_doc, "dependency-submission", "go_route")["run"]
+        with tempfile.TemporaryDirectory() as td:
+            repo, base_sha, head_go, _, _ = _setup_origin_route_repo(td, selector_bytes=legacy_bytes)
+            out_cql, out_dep = Path(td) / "cql.out", Path(td) / "dep.out"
+            self.assertEqual((_run_bash(codeql_s, cwd=repo, env=_pr_route_env(td, base_sha, head_go, PR_HEAD_SHA=head_go, PR_HEAD_REF="feat-go", GITHUB_OUTPUT=str(out_cql))).returncode, _run_bash(depsub_s, cwd=repo, env=_pr_route_env(td, base_sha, head_go, PR_HEAD_SHA=head_go, PR_HEAD_REF="feat-go", GITHUB_OUTPUT=str(out_dep))).returncode), (0, 0))
+            kv_cql, kv_dep = _parse_kv_output(out_cql), _parse_kv_output(out_dep)
+            self.assertEqual((_git(repo, "rev-parse", f"{base_sha}:tools/ci_test_relevance.py"), kv_cql["go_only"], len(json.loads(kv_cql["matrix"], parse_constant=_parse_finite, parse_float=_parse_finite)["include"]), kv_dep["go_only"], kv_dep["detectors_categories"], kv_dep["correlator"], kv_dep["fail_on_empty"], kv_dep["snapshot_sha"], kv_dep["snapshot_ref"]), (LEGACY_SELECTOR_BLOB, "false", 3, "false", "Cargo,GoMod", "repo-manifests", "false", "", ""))
 
 
 if __name__ == "__main__":

@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import json
+import math
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -64,6 +68,37 @@ def workflow_files() -> list[Path]:
 def job_steps(document: object) -> list[tuple[str, list]]:
     return [(job_id, (job or {}).get("steps") or [])
             for job_id, job in ((document or {}).get("jobs") or {}).items()]
+
+def _git_cmd(repo: Path, *args: str) -> str:
+    cmd = ["git", "-c", "commit.gpgsign=false", "-c", "user.name=Test", "-c", "user.email=t@example.com", *args]
+    return subprocess.run(cmd, cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True).stdout.strip()
+
+def _commit_tree(repo: Path, files: dict[str, str], msg: str) -> str:
+    for rel, content in files.items():
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        _git_cmd(repo, "add", rel)
+    _git_cmd(repo, "commit", "-m", msg)
+    return _git_cmd(repo, "rev-parse", "HEAD")
+
+def _parse_finite(tok: str) -> float:
+    val = float(tok)
+    if not math.isfinite(val):
+        raise ValueError(tok)
+    return val
+
+def _classify_codeql(script: str, repo: Path, base_sha: str, head_sha: str, td: str, tag: str) -> dict[str, str]:
+    out = Path(td) / f"{tag}.out"
+    env = {**os.environ, "RUNNER_TEMP": td, "GITHUB_OUTPUT": str(out), "EVENT_NAME": "pull_request", "REPO_FULL_NAME": "2tbmz9y2xt-lang/rubin-protocol", "EVENT_SHA": head_sha, "PR_BASE_REF": "main", "PR_BASE_SHA": base_sha, "PR_HEAD_SHA": head_sha, "PR_HEAD_REPO": "2tbmz9y2xt-lang/rubin-protocol"}
+    proc = subprocess.run(["bash", "-c", script], cwd=repo, env=env, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise AssertionError(f"codeql classify failed: {proc.stderr}")
+    return dict(line.split("=", 1) for line in out.read_text(encoding="utf-8").splitlines())
+
+def _matrix_profile(raw: str) -> tuple[list[tuple[str, str]], list[str], list[str], list[str]]:
+    entries = json.loads(raw, parse_constant=_parse_finite, parse_float=_parse_finite)["include"]
+    return ([(e["language"], e["build-mode"]) for e in entries], [e["language"] for e in entries if e["language"] in {"go", "rust"}], [e["language"] for e in entries if e["build-mode"] == "autobuild"], [f"/language:{e['language']}" for e in entries])
 
 class WorkflowYamlSyntaxTests(unittest.TestCase):
     @unittest.skipUnless(HAS_PYYAML, "PyYAML unavailable")
@@ -216,6 +251,26 @@ class OpenSSLBundleCacheIdentityTests(unittest.TestCase):
             for job_id, steps in job_steps(document):
                 for step in (item for item in steps if isinstance(item, dict)):
                     self.assertNotIn("libssl-dev", str(step.get("run", "")), f"{path.name}:{job_id}: distribution OpenSSL package bypasses the bundle")
+
+    @unittest.skipUnless(HAS_PYYAML, "PyYAML unavailable")
+    def test_codeql_routed_matrices_bind_openssl_and_analysis_steps(self):
+        doc = m.load_yaml_module().safe_load((WORKFLOWS_DIR / "codeql.yml").read_text(encoding="utf-8"))
+        script = next(step["run"] for step in doc["jobs"]["classify"]["steps"] if step.get("id") == "go_route")
+        analyze, steps = doc["jobs"]["analyze"], doc["jobs"]["analyze"]["steps"]
+        self.assertEqual((analyze["strategy"]["matrix"], steps[step_index(steps, "Checkout")]["with"]["ref"]), ("${{ fromJson(needs.classify.outputs.matrix) }}", "${{ needs.classify.outputs.go_only == 'true' && needs.classify.outputs.head_sha || '' }}"))
+        self.assertTrue(step_index(steps, "Checkout") < step_index(steps, "Prepare OpenSSL bundle") < step_index(steps, "Initialize CodeQL"))
+        ssl_step, init_step, build_step, done_step = (steps[step_index(steps, n)] for n in ("Prepare OpenSSL bundle", "Initialize CodeQL", "Autobuild", "Perform CodeQL Analysis"))
+        self.assertEqual((ssl_step.get("if"), ssl_step.get("uses"), init_step.get("if"), build_step.get("if"), done_step.get("if"), init_step["uses"], build_step["uses"], done_step["uses"], init_step["with"], done_step["with"]["category"]), ("matrix.language == 'go' || matrix.language == 'rust'", ACTION_REF, None, "matrix.build-mode == 'autobuild'", None, "github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3", "github/codeql-action/autobuild@819595899d1cfe1cc8699600736abce75d59edb3", "github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3", {"languages": "${{ matrix.language }}", "build-mode": "${{ matrix.build-mode }}", "config-file": "./.github/codeql/codeql-config.yml"}, "/language:${{ matrix.language }}"))
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            _git_cmd(Path(td), "init", "-q", str(repo))
+            base_sha = _commit_tree(repo, {"tools/ci_test_relevance.py": (TOOLS_DIR / "ci_test_relevance.py").read_text(encoding="utf-8"), "clients/go/go.mod": "module example.com/go\n", "clients/go/a.go": "package a\n", "clients/rust/lib.rs": "pub fn x() {}\n"}, "base")
+            head_go = _commit_tree(repo, {"clients/go/a.go": "package a\n// go\n"}, "go")
+            _git_cmd(repo, "checkout", "-q", base_sha)
+            head_mix = _commit_tree(repo, {"clients/go/a.go": "package a\n// mix\n", "clients/rust/lib.rs": "pub fn y() {}\n"}, "mix")
+            for tag, head, want in (("go", head_go, ("true", [("go", "autobuild"), ("actions", "none")], ["go"], ["go"], ["/language:go", "/language:actions"])), ("mix", head_mix, ("false", [("go", "autobuild"), ("rust", "none"), ("actions", "none")], ["go", "rust"], ["go"], ["/language:go", "/language:rust", "/language:actions"]))):
+                kv = _classify_codeql(script, repo, base_sha, head, td, tag)
+                self.assertEqual((kv["go_only"], *_matrix_profile(kv["matrix"])), want)
 
 
 if __name__ == "__main__":
