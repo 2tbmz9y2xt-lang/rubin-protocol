@@ -34,27 +34,15 @@ def load_module(path: Path, name: str):
 
 
 class RuntimePerfAdvisoryTests(unittest.TestCase):
-    def run_compare(self, base: Path, head: Path, out: Path) -> dict:
+    def _run_cli(self, script: Path, args: list[str], *, go_only: str | None = None) -> subprocess.CompletedProcess[str]:
+        env = {**os.environ, "RUBIN_GO_ONLY": go_only} if go_only is not None else {k: v for k, v in os.environ.items() if k != "RUBIN_GO_ONLY"}
+        # The command is a repo-local script through sys.executable with temp file arguments only.
+        return subprocess.run([sys.executable, str(script), *args], check=False, capture_output=True, text=True, env=env)  # nosec B603
+
+    def run_compare(self, base: Path, head: Path, out: Path, *, go_only: str | None = None) -> dict:
         summary = out / "summary.md"
         delta = out / "delta.json"
-        # The command is a repo-local script through sys.executable with temp file arguments only.
-        proc = subprocess.run(  # nosec B603
-            [
-                sys.executable,
-                str(COMPARE),
-                "--base-dir",
-                str(base),
-                "--head-dir",
-                str(head),
-                "--summary",
-                str(summary),
-                "--output",
-                str(delta),
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
+        proc = self._run_cli(COMPARE, ["--base-dir", str(base), "--head-dir", str(head), "--summary", str(summary), "--output", str(delta)], go_only=go_only)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertTrue(summary.exists())
         self.assertTrue(delta.exists())
@@ -1024,6 +1012,66 @@ class RuntimePerfAdvisoryTests(unittest.TestCase):
         }
 
         self.assertEqual(threshold_keys, trend_keys)
+
+    def test_go_only_compare_excludes_rust_and_checks_threshold_boundaries(self):
+        def go_doc(add_ns: float, relay_ns: float, clone_ns: float, miner_ns: float = 100.0) -> dict:
+            pairs = (("BenchmarkMempoolAddTx", add_ns), ("BenchmarkMempoolRelayMetadata", relay_ns), ("BenchmarkCloneChainState", clone_ns), ("BenchmarkMinerBuildContext", miner_ns))
+            return {"suite": "go", "metrics": {name: {"iterations": 1, "ns_per_op": ns, "b_per_op": 10.0, "allocs_per_op": 1.0} for name, ns in pairs}}
+        with tempfile.TemporaryDirectory() as td:
+            root, base, head = Path(td), Path(td) / "base", Path(td) / "head"
+            write_json(base / "go_metrics.json", go_doc(100.0, 100.0, 100.0))
+            (base / "rust_metrics.json").write_text("{broken-rust\n", encoding="utf-8")
+            write_json(head / "rust_metrics.json", {"suite": "rust", "metrics": {"rubin_node_txpool/admit": {"ns_per_op": 500.0}}})
+            write_json(head / "go_metrics.json", go_doc(120.0, 120.0, 125.0, 1000.0))
+            doc = self.run_compare(base, head, root / "pass_out", go_only="1")
+            summary_text = (root / "pass_out" / "summary.md").read_text(encoding="utf-8")
+            self.assertEqual((doc["input_issues"], "rust" in doc, list(doc["missing"]), doc["advisory_status"]), ([], False, ["go"], "pass"))
+            self.assertEqual([t["suite"] for t in doc["advisory_thresholds"]], ["go", "go", "go"])
+            self.assertEqual([(d["suite"], d["benchmark"], d["status"]) for d in doc["advisory"]], [("go", "BenchmarkMempoolAddTx", "pass"), ("go", "BenchmarkMempoolRelayMetadata", "pass"), ("go", "BenchmarkCloneChainState", "pass")])
+            self.assertEqual(("rust" in summary_text.lower(), "Overall advisory status: `pass`" in summary_text), (False, True))
+            write_json(head / "go_metrics.json", go_doc(121.0, 121.0, 126.0))
+            doc_warn = self.run_compare(base, head, root / "warn_out", go_only="1")
+            self.assertEqual((doc_warn["advisory_status"], [(d["benchmark"], d["status"]) for d in doc_warn["advisory"]]), ("warn", [("BenchmarkMempoolAddTx", "warn"), ("BenchmarkMempoolRelayMetadata", "warn"), ("BenchmarkCloneChainState", "warn")]))
+            rust_names = ("rubin_node_txpool/admit", "rubin_node_txpool/relay_metadata", "rubin_node_chainstate_clone")
+            write_json(base / "rust_metrics.json", {"suite": "rust", "metrics": {k: {"ns_per_op": 100.0} for k in rust_names}})
+            write_json(head / "rust_metrics.json", {"suite": "rust", "metrics": {k: {"ns_per_op": 110.0} for k in rust_names}})
+            doc_dual = self.run_compare(base, head, root / "dual_out", go_only="")
+            self.assertEqual(("rust" in doc_dual, len(doc_dual["rust"]), [t["suite"] for t in doc_dual["advisory_thresholds"]]), (True, 3, ["go", "go", "go", "rust", "rust", "rust"]))
+
+    def test_compare_rejects_invalid_go_only_and_aliased_directories(self):
+        with tempfile.TemporaryDirectory() as td:
+            root, base, head, alias = Path(td), Path(td) / "base", Path(td) / "head", Path(td) / "alias"
+            base.mkdir()
+            head.mkdir()
+            alias.symlink_to(base)
+            for b_dir, h_dir, go_only, needle in ((base, head, "bogus", "RUBIN_GO_ONLY"), (base, base, "1", "disjoint"), (base, alias, "1", "disjoint")):
+                out = root / f"out_{needle}_{h_dir.name}"
+                proc = self._run_cli(COMPARE, ["--base-dir", str(b_dir), "--head-dir", str(h_dir), "--summary", str(out / "s.md"), "--output", str(out / "d.json")], go_only=go_only)
+                self.assertEqual((proc.returncode, (out / "d.json").exists(), needle in proc.stderr), (2, False, True))
+
+    def test_go_only_trend_excludes_rust_and_rejects_invalid_profile(self):
+        with tempfile.TemporaryDirectory() as td:
+            root, run_dir = Path(td), Path(td) / "head"
+            write_json(run_dir / "go_metrics.json", {"suite": "go", "metrics": {"BenchmarkMempoolAddTx": {"ns_per_op": 100.0, "b_per_op": 10.0, "allocs_per_op": 1.0}}})
+            write_json(run_dir / "rust_metrics.json", {"suite": "rust", "metrics": {"rubin_node_txpool/admit": {"ns_per_op": 100.0}}})
+            write_json(run_dir / "combined_load_metrics.json", {"benchmark": "BenchmarkValidateBlockBasicCombinedLoad", "ns_per_op": 200.0, "b_per_op": 10.0, "allocs_per_op": 1.0})
+            def run_trend(tag: str, go_only: str) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
+                out_j, out_m = root / f"{tag}.json", root / f"{tag}.md"
+                return self._run_cli(TREND, ["--run-dir", str(run_dir), "--output", str(out_j), "--summary", str(out_m), "--sha", "a" * 40, "--run-id", "1", "--run-attempt", "2"], go_only=go_only), out_j, out_m
+            proc_go, go_j, go_m = run_trend("go", "1")
+            doc_go, md_go = json.loads(go_j.read_text(encoding="utf-8")), go_m.read_text(encoding="utf-8")
+            self.assertEqual((proc_go.returncode, list(doc_go["suites"]), doc_go["source_runs"][0]["suites_present"], doc_go["source_runs"][0]["missing_suites"], doc_go["source_runs"][0]["invalid_suites"]), (0, ["go"], ["go"], [], []))
+            self.assertEqual(([c["suite"] for c in doc_go["low_noise_benchmark_candidates"]], "rust" in md_go.lower(), "combined_load" in md_go.lower()), (["go", "go", "go"], False, False))
+            proc_dual, dual_j, _ = run_trend("dual", "")
+            doc_dual = json.loads(dual_j.read_text(encoding="utf-8"))
+            self.assertEqual((proc_dual.returncode, sorted(doc_dual["suites"]), "rust" in {c["suite"] for c in doc_dual["low_noise_benchmark_candidates"]}), (0, ["combined_load", "go", "rust"], True))
+            (run_dir / "go_metrics.json").unlink()
+            (run_dir / "rust_metrics.json").write_text("{broken\n", encoding="utf-8")
+            proc_miss, miss_j, _ = run_trend("miss", "1")
+            doc_miss = json.loads(miss_j.read_text(encoding="utf-8"))
+            self.assertEqual((proc_miss.returncode, doc_miss["source_runs"][0]["missing_suites"], doc_miss["source_runs"][0]["invalid_suites"]), (0, ["go"], []))
+            proc_bad, bad_j, _ = run_trend("bad", "bogus")
+            self.assertEqual((proc_bad.returncode, bad_j.exists(), "RUBIN_GO_ONLY" in proc_bad.stderr), (2, False, True))
 
 
 if __name__ == "__main__":

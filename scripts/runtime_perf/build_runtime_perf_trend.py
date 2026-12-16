@@ -4,7 +4,9 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import statistics
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -71,12 +73,31 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def selected_suites() -> tuple[str, ...]:
+    raw = os.environ.get("RUBIN_GO_ONLY", "")
+    if raw in ("", "1"):
+        return ("go",) if raw == "1" else ("go", "rust", "combined_load")
+    print(f"ERROR: invalid RUBIN_GO_ONLY value: {raw!a}", file=sys.stderr)
+    raise SystemExit(2)
+
+
+def _reject_const(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number: {token}")
+    return value
+
+
 def load_metric_json(path: Path) -> tuple[dict[str, Any] | None, str | None]:
     if not path.exists():
         return None, None
     try:
-        payload = json.loads(path.read_text(encoding="utf-8", errors="strict"))
-    except json.JSONDecodeError as exc:
+        payload = json.loads(path.read_text(encoding="utf-8", errors="strict"), parse_constant=_reject_const, parse_float=_finite_float)
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError, ValueError) as exc:
         return None, f"malformed metric JSON: {exc}"
     if not isinstance(payload, dict):
         return None, f"metric JSON root is {type(payload).__name__}, expected object"
@@ -160,57 +181,26 @@ def collect_combined_load(
     return collected
 
 
+def collect_run_record(run_dir: Path, metadata: dict[str, str | None], active_suites: tuple[str, ...], trend_samples: dict[str, Any]) -> dict[str, Any]:
+    present, missing, invalid = [], [], []
+    for suite in active_suites:
+        path = run_dir / METRIC_FILES[suite]
+        payload, reason = load_metric_json(path)
+        if reason is not None:
+            invalid.append({"suite": suite, "path": str(path), "reason": reason})
+        elif payload is None:
+            missing.append(suite)
+        elif collect_combined_load(payload, metadata, trend_samples) if suite == "combined_load" else collect_go_or_rust(suite, payload, metadata, trend_samples):
+            present.append(suite)
+        else:
+            invalid.append({"suite": suite, "path": str(path), "reason": "metric JSON file exists but contains no collectable metric rows"})
+    return {**metadata, "suites_present": present, "missing_suites": missing, "invalid_suites": invalid}
+
+
 def build_trend(args: argparse.Namespace) -> dict[str, Any]:
+    suites_to_collect = selected_suites()
     trend_samples: dict[str, dict[str, dict[str, list[dict[str, Any]]]]] = {}
-    source_runs: list[dict[str, Any]] = []
-
-    for run_dir_arg in args.run_dir:
-        run_dir = Path(run_dir_arg)
-        metadata = run_metadata(args, run_dir)
-        suites_present: list[str] = []
-        missing_suites: list[str] = []
-        invalid_suites: list[dict[str, str]] = []
-
-        for suite, filename in METRIC_FILES.items():
-            path = run_dir / filename
-            payload, invalid_reason = load_metric_json(path)
-            if invalid_reason is not None:
-                invalid_suites.append(
-                    {
-                        "suite": suite,
-                        "path": str(path),
-                        "reason": invalid_reason,
-                    }
-                )
-                continue
-            if payload is None:
-                missing_suites.append(suite)
-                continue
-            if suite in {"go", "rust"}:
-                collected = collect_go_or_rust(suite, payload, metadata, trend_samples)
-            elif suite == "combined_load":
-                collected = collect_combined_load(payload, metadata, trend_samples)
-            else:
-                collected = 0
-            if collected:
-                suites_present.append(suite)
-            else:
-                invalid_suites.append(
-                    {
-                        "suite": suite,
-                        "path": str(path),
-                        "reason": "metric JSON file exists but contains no collectable metric rows",
-                    }
-                )
-
-        source_runs.append(
-            {
-                **metadata,
-                "suites_present": suites_present,
-                "missing_suites": missing_suites,
-                "invalid_suites": invalid_suites,
-            }
-        )
+    source_runs = [collect_run_record(Path(d), run_metadata(args, Path(d)), suites_to_collect, trend_samples) for d in args.run_dir]
 
     suites: dict[str, dict[str, dict[str, Any]]] = {}
     for suite, benchmarks in sorted(trend_samples.items()):
@@ -226,7 +216,7 @@ def build_trend(args: argparse.Namespace) -> dict[str, Any]:
         "generated_at": args.generated_at,
         "source_runs": source_runs,
         "required_trend_fields": ["sample_count", "median", "p90", "variance", "samples"],
-        "low_noise_benchmark_candidates": LOW_NOISE_CANDIDATES,
+        "low_noise_benchmark_candidates": [c for c in LOW_NOISE_CANDIDATES if c["suite"] in suites_to_collect],
         "threshold_policy": "informational_only_no_thresholds",
         "suites": suites,
     }
@@ -286,7 +276,7 @@ def main() -> int:
     summary_path = Path(args.summary)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     summary_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    output_path.write_text(json.dumps(doc, allow_nan=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     summary_path.write_text(render_summary(doc), encoding="utf-8")
     return 0
 

@@ -17,6 +17,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 COVERAGE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "codacy-coverage.yml"
 COVERAGE_SCRIPT = REPO_ROOT / "scripts" / "run-codacy-coverage.sh"
+PERF_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "runtime-perf-guardrails.yml"
+PERF_SUITE = REPO_ROOT / "scripts" / "runtime_perf" / "run_runtime_perf_suite.sh"
 SELECTOR_PATH = REPO_ROOT / "tools" / "ci_test_relevance.py"
 LEGACY_SELECTOR_BLOB = "c2de2ecc28f7a693dd382d7eb2fe92a8e279ab12"
 
@@ -566,6 +568,79 @@ class GoCiCoverageCutoverTests(unittest.TestCase):
             self.assertEqual(_run_bash(dual_script, cwd=ws, env=base_env).returncode, 0)
             dual_log = log.read_text(encoding="utf-8")
             self.assertEqual(("--force-coverage-parser go" in dual_log, "--force-coverage-parser lcov" in dual_log, "final " in dual_log), (True, True, True))
+
+
+class GoCiRuntimePerfCutoverTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.perf_doc = yaml.safe_load(PERF_WORKFLOW.read_text(encoding="utf-8"))
+
+    def test_perf_suite_go_only_and_failure_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo, out_dir, stub_bin, log = Path(td) / "repo", Path(td) / "out", Path(td) / "bin", Path(td) / "calls.log"
+            for sub in ("clients/go", "clients/rust"):
+                (repo / sub).mkdir(parents=True)
+            out_dir.mkdir()
+            (out_dir / "rust_metrics.json").write_text('{"stale":true}\n', encoding="utf-8")
+            crit_sentinel = Path(td) / "target" / "criterion" / "rubin_node_txpool" / "sentinel.txt"
+            crit_sentinel.parent.mkdir(parents=True)
+            crit_sentinel.write_text("keep\n", encoding="utf-8")
+            _write_exec(stub_bin / "go", '#!/usr/bin/env bash\nprintf "GO|%s\\n" "$*" >> "$STUB_LOG"\nprintf "%s\\n" "${STUB_GO_OUT:-BenchmarkMempoolAddTx-8 1 100.0 ns/op 10 B/op 1 allocs/op}"\nexit "${STUB_GO_RC:-0}"\n')
+            _write_exec(stub_bin / "cargo", '#!/usr/bin/env bash\nprintf "CARGO|%s\\n" "$*" >> "$STUB_LOG"\n')
+            def run_suite(extra_env: dict[str, str], args: tuple[str, ...] | None = None) -> subprocess.CompletedProcess[str]:
+                env = {**{k: v for k, v in os.environ.items() if k not in {"RUBIN_GO_ONLY", "RUBIN_P2P_INTEROP", "CARGO_TARGET_DIR"}}, "PATH": f"{stub_bin}:{os.environ['PATH']}", "STUB_LOG": str(log), **extra_env}
+                return subprocess.run(["bash", str(PERF_SUITE), *(args if args is not None else ("--repo-root", str(repo), "--output-dir", str(out_dir)))], cwd=repo, env=env, capture_output=True, text=True, check=False)
+            proc_ok = run_suite({"RUBIN_GO_ONLY": "1"})
+            self.assertEqual((proc_ok.returncode, (out_dir / "go_metrics.json").is_file(), (out_dir / "rust_metrics.json").read_text(encoding="utf-8"), crit_sentinel.exists(), "CARGO|" in log.read_text(encoding="utf-8")), (0, True, '{"stale":true}\n', True, False), proc_ok.stderr)
+            self.assertEqual(run_suite({"RUBIN_GO_ONLY": "1", "CARGO_TARGET_DIR": "relative/path"}).returncode, 0)
+            for fail_env in ({"RUBIN_GO_ONLY": "1", "STUB_GO_OUT": "no benchmark rows"}, {"RUBIN_GO_ONLY": "1", "STUB_GO_RC": "1"}):
+                (out_dir / "go_metrics.json").write_text('{"stale":true}\n', encoding="utf-8")
+                self.assertEqual((run_suite(fail_env).returncode, (out_dir / "go_metrics.json").exists()), (1, False))
+            out_bad = Path(td) / "uncreated"
+            proc_bad, proc_dual = run_suite({"RUBIN_GO_ONLY": "2"}, ("--repo-root", str(repo), "--output-dir", str(out_bad))), run_suite({})
+            self.assertEqual((proc_bad.returncode, out_bad.exists(), "RUBIN_GO_ONLY" in proc_bad.stderr, run_suite({"RUBIN_GO_ONLY": "1"}, ("--repo-root",)).returncode, proc_dual.returncode, "CARGO_TARGET_DIR must be an absolute path" in proc_dual.stderr), (2, False, True, 2, 2, True))
+
+    def test_perf_workflow_route_wiring_and_dispatch(self) -> None:
+        steps = self.perf_doc["jobs"]["runtime-perf"]["steps"]
+        rust_names = {"Resolve Rust cache identity", "Cache Cargo registry", "Cache Rust runtime perf target"}
+        self.assertEqual([s.get("if") for s in steps if (s.get("name") in rust_names) or str(s.get("uses", "")).startswith("dtolnay/rust-toolchain@")], ["steps.go_route.outputs.go_only != 'true'"] * 4)
+        route_s, prep_s, base_s, head_s, cmp_s, trend_s = (_step_by_id(self.perf_doc, "runtime-perf", sid)["run"] for sid in ("go_route", "prepare_base", "run_base", "run_head", "compare_perf", "build_trend"))
+        self.assertIn(LEGACY_SELECTOR_BLOB, route_s)
+        with tempfile.TemporaryDirectory() as td:
+            repo, log, stub_bin = Path(td) / "repo", Path(td) / "perf.log", Path(td) / "bin"
+            repo.mkdir()
+            _git(repo, "init", "-q")
+            base_sha = _commit_files(repo, {"tools/ci_test_relevance.py": SELECTOR_PATH.read_text(encoding="utf-8"), "clients/go/go.mod": "module example.com/go\n", "clients/go/node/a.go": "package node\n", "clients/rust/lib.rs": "pub fn x() {}\n"}, "base")
+            head_go = _commit_files(repo, {"clients/go/node/a.go": "package node\n// go\n"}, "go")
+            _git(repo, "checkout", "-q", base_sha)
+            head_mix = _commit_files(repo, {"clients/go/node/a.go": "package node\n// mix\n", "clients/rust/lib.rs": "pub fn y() {}\n"}, "mix")
+            merge_sha = _commit_files(repo, {"README.md": "merge\n"}, "merge")
+            common = {**os.environ, "RUNNER_TEMP": td, "EVENT_NAME": "pull_request", "REPO_FULL_NAME": "2tbmz9y2xt-lang/rubin-protocol", "EVENT_SHA": merge_sha, "PR_BASE_REF": "main", "PR_BASE_SHA": base_sha, "PR_HEAD_REPO": "2tbmz9y2xt-lang/rubin-protocol"}
+            out_go, out_mix = Path(td) / "go.out", Path(td) / "mix.out"
+            self.assertEqual(_run_bash(route_s, cwd=repo, env={**common, "PR_HEAD_SHA": head_go, "GITHUB_OUTPUT": str(out_go)}).returncode, 0)
+            kv_go = _parse_kv_output(out_go)
+            prep_env = {**os.environ, "RUNNER_TEMP": td, "GO_ONLY": "true", "BASE_SHA": base_sha, "HEAD_SHA": head_go, "PR_BASE_SHA": base_sha}
+            self.assertEqual((kv_go["go_only"], kv_go["base_sha"], kv_go["head_sha"], _git(repo, "rev-parse", "HEAD"), _run_bash(prep_s, cwd=repo, env=prep_env).returncode, _git(Path(td) / "runtime-perf-base", "rev-parse", "HEAD")), ("true", base_sha, head_go, head_go, 0, base_sha))
+            for bad_prep in ({"BASE_SHA": head_go}, {"GO_ONLY": ""}):
+                self.assertNotEqual(_run_bash(prep_s, cwd=repo, env={**prep_env, **bad_prep}).returncode, 0)
+            _git(repo, "checkout", "--detach", "-q", merge_sha)
+            self.assertEqual((_run_bash(route_s, cwd=repo, env={**common, "PR_HEAD_SHA": head_mix, "GITHUB_OUTPUT": str(out_mix)}).returncode, _parse_kv_output(out_mix)["go_only"], _git(repo, "rev-parse", "HEAD")), (0, "false", merge_sha))
+            _git(repo, "checkout", "--detach", "-q", head_go)
+            _write_exec(repo / "scripts" / "dev-env.sh", f'#!/usr/bin/env bash\nprintf "DEV_ENV|%s|%s|%s\\n" "${{RUBIN_GO_ONLY:-UNSET}}" "${{CARGO_TARGET_DIR:-UNSET}}" "$*" >> "{log}"\nif [[ "$*" == *"compare_runtime_perf.py"* ]]; then mkdir -p artifacts/runtime-perf; printf "ok\\n" > artifacts/runtime-perf/summary.md; fi\nexit "${{STUB_RC:-0}}"\n')
+            _write_exec(repo / "scripts" / "runtime_perf" / "run_runtime_perf_suite.sh", f'#!/usr/bin/env bash\nprintf "DIRECT_SUITE|%s|%s|%s\\n" "${{RUBIN_GO_ONLY:-UNSET}}" "${{CARGO_TARGET_DIR:-UNSET}}" "$*" >> "{log}"\nexit "${{STUB_RC:-0}}"\n')
+            _write_exec(stub_bin / "python3", f'#!/usr/bin/env bash\nprintf "DIRECT_PY|%s|%s\\n" "${{RUBIN_GO_ONLY:-UNSET}}" "$*" >> "{log}"\nif [[ "$*" == *"compare_runtime_perf.py"* ]]; then mkdir -p artifacts/runtime-perf; printf "ok\\n" > artifacts/runtime-perf/summary.md; fi\n')
+            denv = {**os.environ, "PATH": f"{stub_bin}:{os.environ['PATH']}", "RUNNER_TEMP": td, "RUBIN_GO_ONLY": "1", "CARGO_TARGET_DIR": "/tmp/target", "GITHUB_STEP_SUMMARY": str(Path(td) / "summary.md"), "GITHUB_RUN_ID": "9", "GITHUB_RUN_ATTEMPT": "2", "GITHUB_RUN_NUMBER": "3", "GITHUB_SHA": merge_sha, "GITHUB_REF": "refs/pull/1/merge", "GITHUB_EVENT_NAME": "pull_request", "GITHUB_WORKFLOW": "runtime-perf-guardrails"}
+            self.assertEqual((_run_bash(base_s, cwd=repo, env={**denv, "GO_ONLY": "true", "BASE_SHA": base_sha, "STUB_RC": "1"}).returncode, (repo / "artifacts/runtime-perf/base/exit_code.txt").read_text(encoding="utf-8").strip()), (0, "1"))
+            self.assertNotEqual(_run_bash(base_s, cwd=repo, env={**denv, "GO_ONLY": "true", "BASE_SHA": head_go}).returncode, 0)
+            self.assertEqual((_run_bash(head_s, cwd=repo, env={**denv, "GO_ONLY": "true", "HEAD_SHA": head_go, "STUB_RC": "1"}).returncode, (repo / "artifacts/runtime-perf/head/exit_code.txt").read_text(encoding="utf-8").strip()), (0, "1"))
+            self.assertNotEqual(_run_bash(head_s, cwd=repo, env={**denv, "GO_ONLY": "true", "HEAD_SHA": base_sha}).returncode, 0)
+            self.assertEqual((_run_bash(head_s, cwd=repo, env={**denv, "GO_ONLY": "false", "HEAD_SHA": head_go}).returncode, (repo / "artifacts/runtime-perf/head/exit_code.txt").read_text(encoding="utf-8").strip()), (0, "0"))
+            for step_s in (cmp_s, trend_s):
+                self.assertEqual((_run_bash(step_s, cwd=repo, env={**denv, "GO_ONLY": "true", "HEAD_SHA": head_go}).returncode, _run_bash(step_s, cwd=repo, env={**denv, "GO_ONLY": "false", "HEAD_SHA": head_go}).returncode), (0, 0))
+                self.assertNotEqual(_run_bash(step_s, cwd=repo, env={**denv, "GO_ONLY": "", "HEAD_SHA": head_go}).returncode, 0)
+            calls = log.read_text(encoding="utf-8")
+            for expected in ("DEV_ENV|UNSET|UNSET|--go -- scripts/runtime_perf/run_runtime_perf_suite.sh", "DIRECT_SUITE|UNSET|/tmp/target|--repo-root", "DEV_ENV|UNSET|/tmp/target|--go -- python3 scripts/runtime_perf/compare_runtime_perf.py", "DIRECT_PY|UNSET|scripts/runtime_perf/compare_runtime_perf.py", f"--go -- python3 scripts/runtime_perf/build_runtime_perf_trend.py --run-dir artifacts/runtime-perf/head --output artifacts/runtime-perf/trend.json --summary artifacts/runtime-perf/trend.md --run-id 9 --run-attempt 2 --run-number 3 --sha {head_go}", f"DIRECT_PY|UNSET|scripts/runtime_perf/build_runtime_perf_trend.py --run-dir artifacts/runtime-perf/head --output artifacts/runtime-perf/trend.json --summary artifacts/runtime-perf/trend.md --run-id 9 --run-attempt 2 --run-number 3 --sha {merge_sha}"):
+                self.assertIn(expected, calls)
 
 
 if __name__ == "__main__":

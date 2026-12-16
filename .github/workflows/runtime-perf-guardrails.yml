@@ -28,6 +28,38 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Classify Go CI route
+        id: go_route
+        env: {EVENT_NAME: "${{ github.event_name }}", REPO_FULL_NAME: "${{ github.repository }}", EVENT_SHA: "${{ github.sha }}", PR_BASE_REF: "${{ github.event.pull_request.base.ref }}", PR_BASE_SHA: "${{ github.event.pull_request.base.sha }}", PR_HEAD_SHA: "${{ github.event.pull_request.head.sha }}", PR_HEAD_REPO: "${{ github.event.pull_request.head.repo.full_name }}"}
+        run: |
+          set -euo pipefail
+          unset RUBIN_GO_ONLY RUBIN_P2P_INTEROP
+          go_only="false"; base_sha=""; event_sha="$(printf '%s' "${EVENT_SHA}" | tr '[:upper:]' '[:lower:]')"; head_sha="${event_sha}"
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then base_sha="$(printf '%s' "${PR_BASE_SHA}" | tr '[:upper:]' '[:lower:]')"; head_sha="$(printf '%s' "${PR_HEAD_SHA}" | tr '[:upper:]' '[:lower:]')"; fi
+          if [[ "${EVENT_NAME}" == "pull_request" && "${REPO_FULL_NAME}" == "2tbmz9y2xt-lang/rubin-protocol" && "${PR_HEAD_REPO}" == "${REPO_FULL_NAME}" && "${PR_BASE_REF}" == "main" ]]; then
+            [[ "${base_sha}" =~ ^[0-9a-f]{40}$ && "${head_sha}" =~ ^[0-9a-f]{40}$ ]] || { echo "ERROR: invalid PR base or head SHA" >&2; exit 1; }
+            [[ "$(git rev-parse --verify "${base_sha}^{commit}")" == "${base_sha}" && "$(git rev-parse --verify "${head_sha}^{commit}")" == "${head_sha}" ]] || { echo "ERROR: PR commit unavailable" >&2; exit 1; }
+            git merge-base --is-ancestor "${base_sha}" "${head_sha}" || { echo "ERROR: base commit is not an ancestor of head" >&2; exit 1; }
+            blob_oid="$(git rev-parse --verify "${base_sha}:tools/ci_test_relevance.py")"
+            if [[ "${blob_oid}" == "c2de2ecc28f7a693dd382d7eb2fe92a8e279ab12" ]]; then
+              echo "DUAL: legacy pre-interface selector blob at ${base_sha}"
+            else
+              tmp_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/go-route.XXXXXX")"; wt_dir="${tmp_dir}/head"; out_file="${tmp_dir}/route.out"
+              trap 'git worktree remove --force "${wt_dir}" >/dev/null 2>&1 || true; rm -rf -- "${tmp_dir}"' EXIT
+              git cat-file blob "${base_sha}:tools/ci_test_relevance.py" > "${tmp_dir}/selector.py"
+              git worktree add --detach "${wt_dir}" "${head_sha}" >/dev/null
+              [[ "$(git -C "${wt_dir}" rev-parse --verify "HEAD^{commit}")" == "${head_sha}" ]] || { echo "ERROR: worktree checkout mismatch" >&2; exit 1; }
+              : > "${out_file}"
+              (cd "${wt_dir}" && env -u RUBIN_GO_ONLY -u RUBIN_P2P_INTEROP GITHUB_EVENT_NAME="pull_request" RUBIN_TEST_RELEVANCE_BASE_SHA="${base_sha}" RUBIN_TEST_RELEVANCE_HEAD_SHA="${head_sha}" GITHUB_OUTPUT="${out_file}" python3 -I "${tmp_dir}/selector.py" --go-route)
+              route_lines="$(wc -l < "${out_file}" | tr -d '[:space:]')"; route_line="$(< "${out_file}")"
+              [[ "${route_lines}" == "1" ]] || { echo "ERROR: selector must emit one line (got ${route_lines})" >&2; exit 1; }
+              case "${route_line}" in go_only=true) go_only="true" ;; go_only=false) go_only="false" ;; *) echo "ERROR: invalid selector output: ${route_line}" >&2; exit 1 ;; esac
+              git worktree remove --force "${wt_dir}" >/dev/null 2>&1 || true
+              if [[ "${go_only}" == "true" ]]; then git checkout --detach "${head_sha}" >/dev/null; [[ "$(git rev-parse --verify "HEAD^{commit}")" == "${head_sha}" ]] || { echo "ERROR: head checkout mismatch" >&2; exit 1; }; fi
+            fi
+          fi
+          printf 'go_only=%s\nbase_sha=%s\nhead_sha=%s\nevent_sha=%s\n' "${go_only}" "${base_sha}" "${head_sha}" "${event_sha}" >> "${GITHUB_OUTPUT}"
+
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.27.5'
@@ -36,11 +68,13 @@ jobs:
             clients/go/go.mod
 
       - uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
+        if: steps.go_route.outputs.go_only != 'true'
         with:
           toolchain: 1.99.0
 
       - name: Resolve Rust cache identity
         id: rust_cache_identity
+        if: steps.go_route.outputs.go_only != 'true'
         run: |
           release="$(rustc --version --verbose | sed -n 's/^release: //p')"
           if [[ ! "$release" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
@@ -50,6 +84,7 @@ jobs:
           echo "release=$release" >> "$GITHUB_OUTPUT"
 
       - name: Cache Cargo registry
+        if: steps.go_route.outputs.go_only != 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
         with:
           path: |
@@ -61,6 +96,7 @@ jobs:
             cargo-registry-v2-${{ runner.os }}-
 
       - name: Cache Rust runtime perf target
+        if: steps.go_route.outputs.go_only != 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
         with:
           path: ${{ runner.temp }}/runtime-perf-target
@@ -78,40 +114,63 @@ jobs:
           openssl list -signature-algorithms | grep -E 'ML-DSA-87'
 
       - name: Prepare base worktree
+        id: prepare_base
         if: ${{ github.event_name == 'pull_request' }}
+        env: {GO_ONLY: "${{ steps.go_route.outputs.go_only }}", BASE_SHA: "${{ steps.go_route.outputs.base_sha }}", HEAD_SHA: "${{ steps.go_route.outputs.head_sha }}", PR_BASE_SHA: "${{ github.event.pull_request.base.sha }}"}
         run: |
           set -euo pipefail
-          git worktree add "$RUNNER_TEMP/runtime-perf-base" "${{ github.event.pull_request.base.sha }}"
+          case "${GO_ONLY:-}" in
+            true) [[ "${BASE_SHA:-}" =~ ^[0-9a-f]{40}$ && "${HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ && "${BASE_SHA}" != "${HEAD_SHA}" && "$(git rev-parse --verify "HEAD^{commit}")" == "${HEAD_SHA}" ]] || { echo "ERROR: invalid base/head binding" >&2; exit 1; }; git worktree add --detach "$RUNNER_TEMP/runtime-perf-base" "${BASE_SHA}"; [[ "$(git -C "$RUNNER_TEMP/runtime-perf-base" rev-parse --verify "HEAD^{commit}")" == "${BASE_SHA}" ]] || { echo "ERROR: base worktree checkout mismatch" >&2; exit 1; } ;;
+            false) git worktree add "$RUNNER_TEMP/runtime-perf-base" "${PR_BASE_SHA}" ;;
+            *) echo "ERROR: missing or invalid go_only route output: ${GO_ONLY:-<empty>}" >&2; exit 1 ;;
+          esac
 
       - name: Run base runtime perf suite
+        id: run_base
         if: ${{ github.event_name == 'pull_request' }}
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/runtime-perf-target
+          GO_ONLY: ${{ steps.go_route.outputs.go_only }}
+          BASE_SHA: ${{ steps.go_route.outputs.base_sha }}
         run: |
-          set +e
+          set -euo pipefail
+          unset RUBIN_GO_ONLY RUBIN_P2P_INTEROP
+          case "${GO_ONLY:-}" in true) [[ "${BASE_SHA:-}" =~ ^[0-9a-f]{40}$ && "$(git -C "$RUNNER_TEMP/runtime-perf-base" rev-parse --verify "HEAD^{commit}")" == "${BASE_SHA}" ]] || { echo "ERROR: base worktree checkout mismatch" >&2; exit 1; }; unset CARGO_TARGET_DIR; cmd=(scripts/dev-env.sh --go -- scripts/runtime_perf/run_runtime_perf_suite.sh) ;; false) cmd=(scripts/runtime_perf/run_runtime_perf_suite.sh) ;; *) echo "ERROR: missing or invalid go_only route output: ${GO_ONLY:-<empty>}" >&2; exit 1 ;; esac
           mkdir -p artifacts/runtime-perf/base
-          scripts/runtime_perf/run_runtime_perf_suite.sh \
+          set +e
+          "${cmd[@]}" \
             --repo-root "$RUNNER_TEMP/runtime-perf-base" \
             --output-dir "$PWD/artifacts/runtime-perf/base"
           echo "$?" > artifacts/runtime-perf/base/exit_code.txt
           exit 0
 
       - name: Run head runtime perf suite
+        id: run_head
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/runtime-perf-target
+          GO_ONLY: ${{ steps.go_route.outputs.go_only }}
+          HEAD_SHA: ${{ steps.go_route.outputs.head_sha }}
         run: |
-          set +e
+          set -euo pipefail
+          unset RUBIN_GO_ONLY RUBIN_P2P_INTEROP
+          case "${GO_ONLY:-}" in true) [[ "${HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ && "$(git rev-parse --verify "HEAD^{commit}")" == "${HEAD_SHA}" ]] || { echo "ERROR: head worktree checkout mismatch" >&2; exit 1; }; unset CARGO_TARGET_DIR; cmd=(scripts/dev-env.sh --go -- scripts/runtime_perf/run_runtime_perf_suite.sh) ;; false) cmd=(scripts/runtime_perf/run_runtime_perf_suite.sh) ;; *) echo "ERROR: missing or invalid go_only route output: ${GO_ONLY:-<empty>}" >&2; exit 1 ;; esac
           mkdir -p artifacts/runtime-perf/head
-          scripts/runtime_perf/run_runtime_perf_suite.sh \
+          set +e
+          "${cmd[@]}" \
             --repo-root "$PWD" \
             --output-dir "$PWD/artifacts/runtime-perf/head"
           echo "$?" > artifacts/runtime-perf/head/exit_code.txt
           exit 0
 
       - name: Compare base vs head runtime perf
+        id: compare_perf
         if: ${{ github.event_name == 'pull_request' }}
+        env: {GO_ONLY: "${{ steps.go_route.outputs.go_only }}"}
         run: |
-          python3 scripts/runtime_perf/compare_runtime_perf.py \
+          set -euo pipefail
+          unset RUBIN_GO_ONLY RUBIN_P2P_INTEROP
+          case "${GO_ONLY:-}" in true) cmd=(scripts/dev-env.sh --go -- python3) ;; false) cmd=(python3) ;; *) echo "ERROR: missing or invalid go_only route output: ${GO_ONLY:-<empty>}" >&2; exit 1 ;; esac
+          "${cmd[@]}" scripts/runtime_perf/compare_runtime_perf.py \
             --base-dir artifacts/runtime-perf/base \
             --head-dir artifacts/runtime-perf/head \
             --summary artifacts/runtime-perf/summary.md \
@@ -133,16 +192,21 @@ jobs:
           cat artifacts/runtime-perf/summary.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build runtime perf trend artifact
+        id: build_trend
         if: always()
+        env: {GO_ONLY: "${{ steps.go_route.outputs.go_only }}", HEAD_SHA: "${{ steps.go_route.outputs.head_sha }}"}
         run: |
-          python3 scripts/runtime_perf/build_runtime_perf_trend.py \
+          set -euo pipefail
+          unset RUBIN_GO_ONLY RUBIN_P2P_INTEROP
+          case "${GO_ONLY:-}" in true) [[ "${HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || { echo "ERROR: missing head_sha for Go trend artifact" >&2; exit 1; }; target_sha="${HEAD_SHA}"; cmd=(scripts/dev-env.sh --go -- python3) ;; false) target_sha="${GITHUB_SHA}"; cmd=(python3) ;; *) echo "ERROR: missing or invalid go_only route output: ${GO_ONLY:-<empty>}" >&2; exit 1 ;; esac
+          "${cmd[@]}" scripts/runtime_perf/build_runtime_perf_trend.py \
             --run-dir artifacts/runtime-perf/head \
             --output artifacts/runtime-perf/trend.json \
             --summary artifacts/runtime-perf/trend.md \
             --run-id "${GITHUB_RUN_ID}" \
             --run-attempt "${GITHUB_RUN_ATTEMPT}" \
             --run-number "${GITHUB_RUN_NUMBER}" \
-            --sha "${GITHUB_SHA}" \
+            --sha "${target_sha}" \
             --ref "${GITHUB_REF}" \
             --event-name "${GITHUB_EVENT_NAME}" \
             --workflow "${GITHUB_WORKFLOW}"
