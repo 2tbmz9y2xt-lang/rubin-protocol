@@ -180,7 +180,7 @@ resolve_tool_path() {
 }
 
 make_isolated_bin_dir() {
-  local dir="$1" omit_tool="$2" tool resolved
+  local dir="$1" omit_tools="$2" tool resolved
   case "${dir}" in
     "${TMP_ROOT}"/*) ;;
     *) fail "isolated bin dir must stay under TMP_ROOT: ${dir}" ;;
@@ -188,19 +188,25 @@ make_isolated_bin_dir() {
   rm -rf -- "${dir}"
   mkdir -p "${dir}"
   for tool in bash dirname id mkdir; do
-    if [[ "${tool}" == "${omit_tool}" ]]; then
-      continue
-    fi
+    case " ${omit_tools} " in *" ${tool} "*) continue ;; esac
     resolved="$(resolve_tool_path "${tool}" "${COLD_PATH}:/usr/bin:/bin")"
     ln -s "${resolved}" "${dir}/${tool}"
   done
   for tool in git python3 node npm go openssl pkg-config; do
-    if [[ "${tool}" == "${omit_tool}" || -e "${dir}/${tool}" ]]; then
-      continue
-    fi
+    case " ${omit_tools} " in *" ${tool} "*) continue ;; esac
+    [[ ! -e "${dir}/${tool}" ]] || continue
     resolved="$(resolve_tool_path "${tool}" "${HOST_OPENSSL_PREFIX}/bin:${COLD_PATH}:/usr/bin:/bin")"
     ln -s "${resolved}" "${dir}/${tool}"
   done
+}
+
+run_isolated_dev_env() {
+  local bin_dir="$1" omit_tools="$2"
+  shift 2
+  case " ${omit_tools} " in
+    *" openssl "*) run_with_env "${COLD_HOME}" "${bin_dir}" "" "OPENSSL_DIR=" "$@" ;;
+    *) run_with_env "${COLD_HOME}" "${bin_dir}" "${HOST_OPENSSL_PREFIX}" "$@" ;;
+  esac
 }
 
 test_go_profile_cold_home_and_exit_code() {
@@ -329,13 +335,7 @@ assert_missing_go_tool_refusal() {
     assert_eq "${LAST_ERR}" "ERROR: dev-env.sh: missing command after --" "empty --go -- precedes missing go stderr"
   fi
 
-  if [[ "${tool}" == "openssl" ]]; then
-    run_with_env "${COLD_HOME}" "${bin_dir}" "" "OPENSSL_DIR=" \
-      "${DEV_ENV}" --go -- "${RECORDER}" "${sentinel}"
-  else
-    run_with_env "${COLD_HOME}" "${bin_dir}" "${HOST_OPENSSL_PREFIX}" \
-      "${DEV_ENV}" --go -- "${RECORDER}" "${sentinel}"
-  fi
+  run_isolated_dev_env "${bin_dir}" "${tool}" "${DEV_ENV}" --go -- "${RECORDER}" "${sentinel}"
   assert_eq "${LAST_RC}" "1" "absent ${tool} refusal exit status"
   assert_eq "${LAST_ERR}" "ERROR: missing required tool in PATH: ${tool}" "absent ${tool} refusal stderr"
   assert_file_absent "${sentinel}" "absent ${tool} child dispatch"
@@ -372,6 +372,40 @@ EOF
   assert_file_absent "${sentinel}" "dual route missing-rustc child dispatch"
 }
 
+assert_missing_pair_order() {
+  local mode="$1" first="$2" second="$3" tool pinned bin_dir sentinel
+  local -a prefix_args=(--)
+  [[ "${mode}" != "go" ]] || prefix_args=(--go --)
+  for tool in "${first}" "${second}"; do
+    pinned="$(hardcoded_tool_path "${tool}" || true)"
+    if [[ -n "${pinned}" ]]; then
+      echo "NOTE: order-${mode}-${first}-${second} check skipped on host with ${pinned}; required on Linux guest"
+      return 0
+    fi
+  done
+  bin_dir="${TMP_ROOT}/order-${mode}-${first}-${second}-bin"
+  sentinel="${TMP_ROOT}/order-${mode}-${first}-${second}-ran.log"
+  make_isolated_bin_dir "${bin_dir}" "${first} ${second}"
+  if [[ "${mode}" == "dual" && "${first}" == "rustc" ]]; then
+    printf '#!/usr/bin/env bash\nexit 99\n' >"${bin_dir}/cargo"
+    chmod +x "${bin_dir}/cargo"
+  fi
+  run_isolated_dev_env "${bin_dir}" "${first} ${second}" "${DEV_ENV}" "${prefix_args[@]}" "${RECORDER}" "${sentinel}"
+  assert_eq "${LAST_RC}" "1" "order ${mode} ${first} before ${second} exit status"
+  assert_eq "${LAST_ERR}" "ERROR: missing required tool in PATH: ${first}" "order ${mode} ${first} before ${second} stderr"
+  assert_file_absent "${sentinel}" "order ${mode} ${first} before ${second} child dispatch"
+}
+
+test_check_required_ordering() {
+  local pair
+  for pair in git:python3 python3:node node:npm npm:go go:openssl openssl:pkg-config; do
+    assert_missing_pair_order go "${pair%:*}" "${pair#*:}"
+  done
+  for pair in go:cargo cargo:rustc rustc:openssl; do
+    assert_missing_pair_order dual "${pair%:*}" "${pair#*:}"
+  done
+}
+
 test_check_required_precedes_fips_only_guard() {
   local empty_modules="${TMP_ROOT}/order-empty-ossl-modules"
   local empty_conf="${TMP_ROOT}/order-empty-openssl.cnf"
@@ -397,6 +431,27 @@ test_check_required_precedes_fips_only_guard() {
   assert_eq "${LAST_RC}" "1" "summary missing cargo before FIPS guard exit status"
   assert_eq "${LAST_ERR}" "ERROR: missing required tool in PATH: cargo" "summary missing cargo before FIPS guard stderr"
   assert_not_contains "${LAST_OUT}" "enforcing FIPS-only runtime guard" "summary missing cargo before FIPS guard stdout"
+
+  local tool="" candidate bin_dir
+  for candidate in go pkg-config npm node python3 git openssl; do
+    if ! hardcoded_tool_path "${candidate}" >/dev/null; then
+      tool="${candidate}"
+      break
+    fi
+  done
+  if [[ -z "${tool}" ]]; then
+    echo "NOTE: go-profile missing-tool before FIPS guard check skipped on host (listed Go tools pinned); required on Linux guest"
+    return 0
+  fi
+  bin_dir="${TMP_ROOT}/order-go-${tool}-before-fips-bin"
+  make_isolated_bin_dir "${bin_dir}" "${tool}"
+  run_isolated_dev_env "${bin_dir}" "${tool}" "RUBIN_OPENSSL_FIPS_MODE=only" \
+    "RUBIN_OPENSSL_MODULES=${empty_modules}" "RUBIN_OPENSSL_CONF=${empty_conf}" \
+    "${DEV_ENV}" --go -- "${RECORDER}" "${sentinel}"
+  assert_eq "${LAST_RC}" "1" "go missing ${tool} before FIPS guard exit status"
+  assert_eq "${LAST_ERR}" "ERROR: missing required tool in PATH: ${tool}" "go missing ${tool} before FIPS guard stderr"
+  assert_not_contains "${LAST_OUT}" "enforcing FIPS-only runtime guard" "go missing ${tool} before FIPS guard stdout"
+  assert_file_absent "${sentinel}" "go missing ${tool} before FIPS guard child dispatch"
 }
 
 test_fips_only_guard_blocks_then_dispatches_and_bypasses_self() {
@@ -479,6 +534,7 @@ test_malformed_go_forms_refuse_with_usage
 test_invalid_openssl_prefix_precedes_usage_and_dispatch
 test_go_profile_required_tools_refusal
 test_dual_missing_rustc_refusal
+test_check_required_ordering
 test_check_required_precedes_fips_only_guard
 test_fips_only_guard_blocks_then_dispatches_and_bypasses_self
 if host_has_rust; then
