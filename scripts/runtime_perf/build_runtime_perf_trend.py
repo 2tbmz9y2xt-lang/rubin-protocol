@@ -5,6 +5,7 @@ import argparse
 import json
 import math
 import os
+import re
 import statistics
 import sys
 from datetime import datetime, timezone
@@ -81,9 +82,10 @@ def selected_suites() -> tuple[str, ...]:
     raise SystemExit(2)
 
 
-def _reject_const(token: str) -> Any:
-    raise ValueError(f"non-standard JSON constant: {token}")
+_JSON_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"')
 
+def _reject_const(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
 
 def _finite_float(token: str) -> float:
     value = float(token)
@@ -91,13 +93,30 @@ def _finite_float(token: str) -> float:
         raise ValueError(f"non-finite JSON number: {token}")
     return value
 
+def _no_dup_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key}")
+        out[key] = value
+    return out
+
+def _check_json_depth(raw: str, limit: int = 64) -> None:
+    depth = 0
+    for ch in _JSON_STR_RE.sub("", raw):
+        depth += 1 if ch in "{[" else (-1 if ch in "}]" and depth > 0 else 0)
+        if depth > limit:
+            raise ValueError(f"JSON nesting depth exceeds {limit}")
+
 
 def load_metric_json(path: Path) -> tuple[dict[str, Any] | None, str | None]:
     if not path.exists():
         return None, None
     try:
-        payload = json.loads(path.read_text(encoding="utf-8", errors="strict"), parse_constant=_reject_const, parse_float=_finite_float)
-    except (json.JSONDecodeError, OSError, UnicodeDecodeError, ValueError) as exc:
+        raw = path.read_text(encoding="utf-8", errors="strict")
+        _check_json_depth(raw)
+        payload = json.loads(raw, parse_constant=_reject_const, parse_float=_finite_float, object_pairs_hook=_no_dup_pairs)
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError, ValueError, TypeError, RecursionError) as exc:
         return None, f"malformed metric JSON: {exc}"
     if not isinstance(payload, dict):
         return None, f"metric JSON root is {type(payload).__name__}, expected object"
@@ -137,49 +156,56 @@ def run_metadata(args: argparse.Namespace, run_dir: Path) -> dict[str, str | Non
     }
 
 
-def collect_go_or_rust(
-    suite: str,
-    payload: dict[str, Any],
-    metadata: dict[str, str | None],
-    trend: dict[str, dict[str, dict[str, list[dict[str, Any]]]]],
-) -> int:
-    collected = 0
-    metrics = payload.get("metrics")
-    if not isinstance(metrics, dict):
-        return collected
-    for benchmark, metric_values in metrics.items():
-        if not isinstance(metric_values, dict):
-            continue
-        for metric_name in DEFAULT_METRICS[suite]:
-            value = metric_values.get(metric_name)
-            if value is None:
-                continue
-            trend.setdefault(suite, {}).setdefault(benchmark, {}).setdefault(metric_name, []).append(
-                {"value": float(value), **metadata}
-            )
-            collected += 1
-    return collected
+def _valid_metric_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        num = float(value)
+    except OverflowError:
+        return None
+    return num if (math.isfinite(num) and num >= 0.0) else None
 
-
-def collect_combined_load(
-    payload: dict[str, Any],
-    metadata: dict[str, str | None],
-    trend: dict[str, dict[str, dict[str, list[dict[str, Any]]]]],
-) -> int:
-    collected = 0
-    benchmark = payload.get("benchmark")
-    if not isinstance(benchmark, str) or not benchmark:
-        return collected
-    for metric_name in DEFAULT_METRICS["combined_load"]:
-        value = payload.get(metric_name)
+def _extract_rows(suite: str, benchmark: str, values: Any) -> tuple[list[tuple[str, str, float]], str | None]:
+    if not isinstance(values, dict):
+        return [], f"metric entry for {benchmark} is not an object"
+    rows: list[tuple[str, str, float]] = []
+    for metric_name in DEFAULT_METRICS[suite]:
+        value = values.get(metric_name)
         if value is None:
             continue
-        trend.setdefault("combined_load", {}).setdefault(benchmark, {}).setdefault(metric_name, []).append(
-            {"value": float(value), **metadata}
-        )
-        collected += 1
-    return collected
+        num = _valid_metric_float(value)
+        if num is None:
+            return [], f"invalid {metric_name} value for {benchmark}"
+        rows.append((benchmark, metric_name, num))
+    return rows, None
 
+def collect_go_or_rust(suite: str, payload: dict[str, Any], metadata: dict[str, str | None], trend: dict[str, Any]) -> tuple[int, str | None]:
+    metrics = payload.get("metrics")
+    if not isinstance(metrics, dict):
+        return 0, "metric JSON missing object field 'metrics'"
+    pending: list[tuple[str, str, float]] = []
+    for benchmark, metric_values in metrics.items():
+        rows, err = _extract_rows(suite, benchmark, metric_values)
+        if err is not None:
+            return 0, err
+        pending.extend(rows)
+    for benchmark, metric_name, num in pending:
+        trend.setdefault(suite, {}).setdefault(benchmark, {}).setdefault(metric_name, []).append({"value": num, **metadata})
+    return len(pending), None
+
+def collect_combined_load(payload: dict[str, Any], metadata: dict[str, str | None], trend: dict[str, Any]) -> tuple[int, str | None]:
+    benchmark = payload.get("benchmark")
+    if not isinstance(benchmark, str) or not benchmark:
+        return 0, "combined_load JSON missing string field 'benchmark'"
+    rows, err = _extract_rows("combined_load", benchmark, payload)
+    if err is not None:
+        return 0, err
+    for b_name, metric_name, num in rows:
+        trend.setdefault("combined_load", {}).setdefault(b_name, {}).setdefault(metric_name, []).append({"value": num, **metadata})
+    return len(rows), None
+
+def _collect_suite(suite: str, payload: dict[str, Any], metadata: dict[str, str | None], trend: dict[str, Any]) -> tuple[int, str | None]:
+    return collect_combined_load(payload, metadata, trend) if suite == "combined_load" else collect_go_or_rust(suite, payload, metadata, trend)
 
 def collect_run_record(run_dir: Path, metadata: dict[str, str | None], active_suites: tuple[str, ...], trend_samples: dict[str, Any]) -> dict[str, Any]:
     present, missing, invalid = [], [], []
@@ -190,10 +216,12 @@ def collect_run_record(run_dir: Path, metadata: dict[str, str | None], active_su
             invalid.append({"suite": suite, "path": str(path), "reason": reason})
         elif payload is None:
             missing.append(suite)
-        elif collect_combined_load(payload, metadata, trend_samples) if suite == "combined_load" else collect_go_or_rust(suite, payload, metadata, trend_samples):
-            present.append(suite)
         else:
-            invalid.append({"suite": suite, "path": str(path), "reason": "metric JSON file exists but contains no collectable metric rows"})
+            collected, err = _collect_suite(suite, payload, metadata, trend_samples)
+            if err is None and collected:
+                present.append(suite)
+            else:
+                invalid.append({"suite": suite, "path": str(path), "reason": err or "metric JSON file exists but contains no collectable metric rows"})
     return {**metadata, "suites_present": present, "missing_suites": missing, "invalid_suites": invalid}
 
 

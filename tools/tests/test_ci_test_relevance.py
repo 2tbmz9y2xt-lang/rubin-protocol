@@ -204,11 +204,22 @@ class TestRelevanceTests(unittest.TestCase):
         self.assertEqual(steps[5].splitlines(), ["id: relay_sha256", f"        if: {trusted}", "        run: |", "          echo '1655fb765d696df6fd81a606bf8be86d09143aa7ed5379434a16d9c0c5e60576  .ci/rubin-spec/conformance/CV-P2P-CANONICAL-BLOCK-RELAY.json' | sha256sum -c -", '          echo "RUBIN_SPEC_ROOT=${GITHUB_WORKSPACE}/.ci/rubin-spec" >> "$GITHUB_ENV"'])
         self.assertIn("TestCanonicalBlockRelayFixtureRows", steps[18])
         self.assertIn("-skip '^(TestRubinConsensusCLI_RustParity_SeedRequests|FuzzRubinConsensusCLI_RustParity_(MerkleRoots|ParseTx|Sighash))$'", steps[18])
-        allowed_ifs = {f"if: {gate}", f"if: {dual_gate}", f"if: {go_gate}"}
-        for step in steps[6:-1]:
-            ifs = [line.strip() for line in step.splitlines() if line.startswith("        if:")]
-            self.assertEqual(len(ifs), 1, step)
-            self.assertIn(ifs[0], allowed_ifs, step)
+        expected_ifs = {
+            "strict_json": None, "relay_key": trusted, "relay_checkout": trusted, "relay_sha256": trusted,
+            "Prepare OpenSSL bundle": gate, "openssl_pq": gate, "fips_preflight": gate, "setup_go": gate,
+            "mldsa_smoke": gate, "setup_node": gate, "go_fmt": gate, "conformance_go_fmt": gate,
+            "go_tests": gate, "conformance_go_tests": gate, "go_vet": gate, "conformance_go_vet": gate,
+            "simplicity_drift": gate, "node_parity": gate,
+            **{k: dual_gate for k in ("rust_toolchain", "rust_cache_identity", "cache_cargo_registry", "cache_rust_target", "rust_fmt", "rust_tests", "rust_clippy", "rust_parity")},
+            **{k: go_gate for k in ("go_cv_full", "go_cv_pv", "go_fuzz_inventory", "go_mdbx_fixture")},
+        }
+        observed_ifs = {}
+        for step in steps[2:-1]:
+            label = next((ln.strip()[4:] for ln in step.splitlines() if ln.startswith(("id: ", "        id: "))), step.splitlines()[0].split(": ", 1)[1])
+            ifs = [ln.strip()[4:] for ln in step.splitlines() if ln.startswith("        if: ")]
+            self.assertLessEqual(len(ifs), 1, step)
+            observed_ifs[label] = ifs[0] if ifs else None
+        self.assertEqual(observed_ifs, expected_ifs)
         self.assertIn("id: summary", steps[-1])
         self.assertIn("if: always()", steps[-1])
         setup_node = next(step for step in steps if "uses: actions/setup-node@" in step)
@@ -217,10 +228,12 @@ class TestRelevanceTests(unittest.TestCase):
 
 class TestGoRouteSelectionTests(unittest.TestCase):
     def test_go_only_and_single_companion_group_select_go_route(self):
+        group1 = ("scripts/devnet-smoke.sh", "scripts/test_node_dry_run_parity.sh", "scripts/test_node_storage_lock_parity.sh", "scripts/devnet-go-two-node-full-block.sh")
+        group2 = ("conformance/fixtures/CV-MEMPOOL.json", "conformance/fixtures/CHANGELOG.md", "rubin-formal/RubinFormal/Conformance/CVMempoolVectors.lean", "proof_coverage.json", "scripts/ci/run_fuzz_stage2.sh")
         base_tree = {
             "clients/go/go.mod": "100644", "conformance/go.mod": "100644", "clients/go/node/mempool.go": "100644",
             "clients/go/cmd/rubin-node/main.go": "100644", "clients/go/node/old_test.go": "100644",
-            "scripts/devnet-smoke.sh": "100755", "rubin-formal/RubinFormal/Conformance/CVMempoolVectors.lean": "100644", "proof_coverage.json": "100644",
+            **{p: ("100755" if p.endswith(".sh") else "100644") for p in group1 + group2},
         }
         head_tree = {k: v for k, v in base_tree.items() if k != "clients/go/node/old_test.go"}
         head_tree["conformance/helper.go"] = "100644"
@@ -229,10 +242,8 @@ class TestGoRouteSelectionTests(unittest.TestCase):
             ("pull_request", diff(("M", "clients/go/cmd/rubin-node/main.go"))),
             ("pull_request", diff(("A", "conformance/helper.go"))),
             ("pull_request", diff(("D", "clients/go/node/old_test.go"))),
-            ("pull_request", diff(("M", "clients/go/node/mempool.go"), ("M", "scripts/devnet-smoke.sh"))),
-            ("pull_request", diff(("M", "clients/go/node/mempool.go"), ("M", "rubin-formal/RubinFormal/Conformance/CVMempoolVectors.lean"))),
-            ("pull_request", diff(("M", "clients/go/node/mempool.go"), ("M", "proof_coverage.json"))),
             ("local_candidate", diff(("M", "clients/go/node/mempool.go"))),
+            *(("pull_request", diff(("M", "clients/go/node/mempool.go"), ("M", p))) for p in group1 + group2),
         )
         for event, payload in cases:
             with self.subTest(event=event, payload=payload):
@@ -252,6 +263,8 @@ class TestGoRouteSelectionTests(unittest.TestCase):
             ("pull_request", diff(("M", "clients/go/node/a.go"), ("M", "scripts/devnet-smoke.sh"), ("M", "proof_coverage.json"))),
             ("pull_request", diff(("R100", "clients/rust/src/a.rs", "clients/go/node/a.go"))),
             ("pull_request", diff(("C100", "clients/rust/src/a.rs", "clients/go/node/a.go"))),
+            ("pull_request", diff(("R100", "clients/go/node/a.go", "clients/rust/src/a.rs"))),
+            ("pull_request", diff(("C100", "clients/go/node/a.go", ".github/workflows/ci.yml"))),
             ("pull_request", diff(("M", "clients/go/node/a.go"), ("M", ".github/workflows/ci.yml"))),
             ("pull_request", diff(("M", "clients/go/node/a.go"), ("M", "clients/go/go.mod"))),
             ("pull_request", diff(("M", "clients/go2/x.go"))),
@@ -297,6 +310,7 @@ class TestGoRouteSelectionTests(unittest.TestCase):
             subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(b""), lambda _p: False),
             subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(b"M\0../escape.go\0"), lambda _p: False),
             subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(ls_h_code=1), lambda _p: False),
+            subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(diff(("A", "conformance/helper.go")), tree_h={"clients/go/go.mod": "100644", "conformance/go.mod": "100644", "conformance/helper.go": "100644"}, ls_b_code=1), lambda _p: False),
             subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(diff(("M", "clients/go/missing.go"))), lambda _p: False),
         )
         for idx, res in enumerate(invalid_cases):

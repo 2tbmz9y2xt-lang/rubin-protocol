@@ -5,6 +5,7 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -96,7 +97,7 @@ def coerce_metric(value: Any) -> tuple[float | None, str | None]:
         return None, f"non-numeric metric value: {value!r}"
     try:
         metric = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None, f"non-numeric metric value: {value!r}"
     if not math.isfinite(metric):
         return None, f"non-finite metric value: {value!r}"
@@ -115,6 +116,33 @@ def json_safe_value(value: Any) -> Any:
     return value
 
 
+_JSON_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"')
+
+def _reject_const(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number: {token}")
+    return value
+
+def _no_dup_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key}")
+        out[key] = value
+    return out
+
+def _check_json_depth(raw: str, limit: int = 64) -> None:
+    depth = 0
+    for ch in _JSON_STR_RE.sub("", raw):
+        depth += 1 if ch in "{[" else (-1 if ch in "}]" and depth > 0 else 0)
+        if depth > limit:
+            raise ValueError(f"JSON nesting depth exceeds {limit}")
+
+
 def load_json(path: Path) -> tuple[dict[str, Any] | None, str | None]:
     if not path.exists():
         return None, f"missing artifact: {path}"
@@ -125,8 +153,9 @@ def load_json(path: Path) -> tuple[dict[str, Any] | None, str | None]:
     except OSError as exc:
         return None, f"cannot read artifact {path}: {exc}"
     try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError as exc:
+        _check_json_depth(raw)
+        payload = json.loads(raw, parse_constant=_reject_const, parse_float=_finite_float, object_pairs_hook=_no_dup_pairs)
+    except (json.JSONDecodeError, ValueError, TypeError, RecursionError) as exc:
         return None, f"malformed JSON in {path}: {exc}"
     if not isinstance(payload, dict):
         return None, f"JSON root in {path} is {type(payload).__name__}, expected object"
@@ -151,7 +180,11 @@ def load_exit_code(path: Path) -> tuple[int | None, str | None]:
 def pct_delta(base: float, head: float) -> float | None:
     if base == 0:
         return None
-    return ((head - base) / base) * 100.0
+    try:
+        delta = ((head - base) / base) * 100.0
+    except OverflowError:
+        return None
+    return delta if math.isfinite(delta) else None
 
 
 def missing_from_payload(suite: str, payload: dict[str, Any] | None) -> tuple[list[str], str | None]:

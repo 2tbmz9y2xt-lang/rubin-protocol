@@ -181,6 +181,8 @@ jobs:
       - name: Generate coverage artifacts
         if: steps.go_route.outputs.go_only != 'true'
         run: |
+          set -euo pipefail
+          unset RUBIN_GO_ONLY RUBIN_P2P_INTEROP
           chmod +x scripts/run-codacy-coverage.sh
           ./scripts/run-codacy-coverage.sh
 

@@ -10,24 +10,31 @@ go_cover_out="${GO_COVER_OUT-$repo_root/clients/go/coverage.out}"
 rust_lcov_out="${RUST_LCOV_OUT-$repo_root/clients/rust/lcov.info}"
 check_target() {
   local label="$1" target="$2" base
-  [[ -n "$target" && "$target" != */ ]] || { echo "ERROR: invalid ${label} destination: ${target:-<empty>}" >&2; return 2; }
+  [[ -n "$target" && "$target" != */ && "$target" != *$'\n'* ]] || { echo "ERROR: invalid ${label} destination: ${target:-<empty>}" >&2; return 2; }
   base="$(basename -- "$target")"
   [[ "$base" != "." && "$base" != ".." && "$base" != "/" && ! -L "$target" && ! -d "$target" && ( ! -e "$target" || -f "$target" ) ]] || { echo "ERROR: refusing invalid or symlink ${label} destination: ${target}" >&2; return 2; }
 }
 canonical_path() {
-  local cur tail parent real_cur
-  cur="$(dirname -- "$1")"; tail="$(basename -- "$1")"
-  while [[ ! -d "$cur" ]]; do
-    [[ ! -e "$cur" && ! -L "$cur" ]] || return 1
-    tail="$(basename -- "$cur")/${tail}"; parent="$(dirname -- "$cur")"
-    [[ "$parent" != "$cur" ]] || return 1; cur="$parent"
+  local raw="$1" cur="/" i last seg
+  local segs=()
+  [[ "$raw" == /* && "$raw" != *$'\n'* ]] || return 1
+  IFS=/ read -r -a segs <<< "$raw"; [[ "${#segs[@]}" -gt 0 ]] || return 1
+  last=$(( ${#segs[@]} - 1 ))
+  for (( i = 0; i <= last; i++ )); do
+    seg="${segs[i]}"
+    if [[ -z "$seg" || "$seg" == "." ]]; then [[ "$seg" != "." || -d "$cur" || ( ! -e "$cur" && ! -L "$cur" ) ]] || return 1; continue; fi
+    if [[ "$seg" == ".." ]]; then [[ -d "$cur" || ( ! -e "$cur" && ! -L "$cur" ) ]] || return 1; cur="${cur%/*}"; [[ -n "$cur" ]] || cur="/"; continue; fi
+    if [[ "$cur" == "/" ]]; then cur="/$seg"; else cur="$cur/$seg"; fi
+    if [[ "$i" -lt "$last" ]]; then
+      if [[ -d "$cur" ]]; then cur="$(cd -P -- "$cur" && pwd -P)" || return 1; elif [[ -e "$cur" || -L "$cur" ]]; then return 1; fi
+    elif [[ -d "$cur" && ! -L "$cur" ]]; then cur="$(cd -P -- "$cur" && pwd -P)" || return 1; fi
   done
-  real_cur="$(cd -- "$cur" && pwd -P)" || return 1
-  if [[ "$real_cur" == "/" ]]; then printf '/%s\n' "$tail"; else printf '%s/%s\n' "$real_cur" "$tail"; fi
+  printf '%s\n' "$cur"
 }
 check_target "Go coverage" "$go_cover_out" || exit $?
 [[ "$go_cover_out" == /* ]] || go_cover_out="$PWD/$go_cover_out"
 go_canon="$(canonical_path "$go_cover_out")" || { echo "ERROR: invalid Go coverage parent path: $go_cover_out" >&2; exit 2; }
+check_target "Go coverage (resolved)" "$go_canon" || exit $?
 default_rust_canon="$(canonical_path "$repo_root/clients/rust/lcov.info" 2>/dev/null || true)"
 if [[ "$go_only" -eq 1 ]]; then
   rust_canon=""
@@ -40,11 +47,14 @@ else
   check_target "Rust coverage" "$rust_lcov_out" || exit $?
   [[ "$rust_lcov_out" == /* ]] || rust_lcov_out="$PWD/$rust_lcov_out"
   rust_canon="$(canonical_path "$rust_lcov_out")" || { echo "ERROR: invalid Rust coverage parent path: $rust_lcov_out" >&2; exit 2; }
+  check_target "Rust coverage (resolved)" "$rust_canon" || exit $?
   rust_lcov_dir="$(dirname -- "$rust_lcov_out")"
+  rust_inter_canon="$(dirname -- "$rust_canon")/lcov.info"
   check_target "Rust coverage intermediate" "$rust_lcov_dir/lcov.info" || exit $?
-  [[ "$go_canon" != "$rust_canon" && "$go_canon" != "$(dirname -- "$rust_canon")/lcov.info" ]] || { echo "ERROR: Go and Rust coverage destinations alias: $go_cover_out" >&2; exit 2; }
-  mkdir -p "$(dirname "$go_cover_out")" "$rust_lcov_dir"
-  rm -f "$go_cover_out" "$rust_lcov_out" "$rust_lcov_dir/lcov.info"
+  check_target "Rust coverage intermediate (resolved)" "$rust_inter_canon" || exit $?
+  [[ "$go_canon" != "$rust_canon" && "$go_canon" != "$rust_inter_canon" ]] || { echo "ERROR: Go and Rust coverage destinations alias: $go_cover_out" >&2; exit 2; }
+  mkdir -p -- "$(dirname -- "$go_cover_out")" "$rust_lcov_dir"
+  rm -f -- "$go_cover_out" "$rust_lcov_out" "$rust_lcov_dir/lcov.info"
 fi
 
 go_raw=""; go_filtered=""

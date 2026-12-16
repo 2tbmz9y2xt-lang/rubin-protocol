@@ -506,7 +506,7 @@ class RuntimePerfAdvisoryTests(unittest.TestCase):
         self.assertIsNone(add_tx["observed"])
         self.assertIsNone(add_tx["delta_pct"])
         row = next(item for item in doc["go"] if item["name"] == "BenchmarkMempoolAddTx")
-        self.assertIsNone(row["head"]["ns_per_op"])
+        self.assertIsNone(row["head"])
 
     def test_negative_selected_metric_is_no_data_not_pass(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1037,6 +1037,21 @@ class RuntimePerfAdvisoryTests(unittest.TestCase):
             write_json(head / "rust_metrics.json", {"suite": "rust", "metrics": {k: {"ns_per_op": 110.0} for k in rust_names}})
             doc_dual = self.run_compare(base, head, root / "dual_out", go_only="")
             self.assertEqual(("rust" in doc_dual, len(doc_dual["rust"]), [t["suite"] for t in doc_dual["advisory_thresholds"]]), (True, 3, ["go", "go", "go", "rust", "rust", "rust"]))
+            ok_100 = '{"suite":"go","metrics":{"BenchmarkMempoolAddTx":{"ns_per_op":100.0}}}'
+            edge_cases = (
+                ("ovf", '{"suite":"go","metrics":{"BenchmarkMempoolAddTx":{"ns_per_op":1e-308}}}', '{"suite":"go","metrics":{"BenchmarkMempoolAddTx":{"ns_per_op":1e308}}}', False),
+                ("int", ok_100, '{"suite":"go","metrics":{"BenchmarkMempoolAddTx":{"ns_per_op":' + ("1" + "0" * 309) + '}}}', False),
+                ("flt", ok_100, '{"suite":"go","metrics":{"BenchmarkMempoolAddTx":{"ns_per_op":1e309}}}', True),
+                ("dup", ok_100, '{"suite":"go","metrics":{"BenchmarkMempoolAddTx":{"ns_per_op":100.0,"ns_per_op":120.0}}}', True),
+                ("nest", ok_100, "[" * 2000 + "]" * 2000, True),
+            )
+            for tag, b_raw, h_raw, has_issue in edge_cases:
+                with self.subTest(edge=tag):
+                    (base / "go_metrics.json").write_text(b_raw, encoding="utf-8")
+                    (head / "go_metrics.json").write_text(h_raw, encoding="utf-8")
+                    c_doc = self.run_compare(base, head, root / f"edge_{tag}", go_only="1")
+                    item = next(d for d in c_doc["advisory"] if d["benchmark"] == "BenchmarkMempoolAddTx")
+                    self.assertEqual((item["status"], item["delta_pct"], bool(c_doc["input_issues"])), ("no_data", None, has_issue))
 
     def test_compare_rejects_invalid_go_only_and_aliased_directories(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1072,6 +1087,20 @@ class RuntimePerfAdvisoryTests(unittest.TestCase):
             self.assertEqual((proc_miss.returncode, doc_miss["source_runs"][0]["missing_suites"], doc_miss["source_runs"][0]["invalid_suites"]), (0, ["go"], []))
             proc_bad, bad_j, _ = run_trend("bad", "bogus")
             self.assertEqual((proc_bad.returncode, bad_j.exists(), "RUBIN_GO_ONLY" in proc_bad.stderr), (2, False, True))
+            def _reject_const(tok: str):
+                raise AssertionError(tok)
+            bad_docs = tuple('{"suite":"go","metrics":{"BenchmarkMempoolAddTx":{"ns_per_op":' + v + '}}}' for v in ("NaN", '"NaN"', "1e309", "1" + "0" * 309, "true", "-1.0", "{}")) + (
+                '{"suite":"go","metrics":{"BenchmarkMempoolAddTx":{"ns_per_op":100.0,"ns_per_op":110.0}}}',
+                '{"suite":"go","metrics":{"BenchmarkMempoolAddTx":{"ns_per_op":100.0,"b_per_op":-1.0}}}',
+                "[" * 2000 + "]" * 2000,
+            )
+            for idx, raw_doc in enumerate(bad_docs):
+                with self.subTest(bad_trend=idx):
+                    (run_dir / "go_metrics.json").write_text(raw_doc, encoding="utf-8")
+                    proc_inv, inv_j, _ = run_trend(f"inv_{idx}", "1")
+                    self.assertEqual((proc_inv.returncode, "Traceback" in proc_inv.stderr), (0, False), proc_inv.stderr)
+                    doc_inv = json.loads(inv_j.read_text(encoding="utf-8"), parse_constant=_reject_const)
+                    self.assertEqual((doc_inv["suites"], doc_inv["source_runs"][0]["suites_present"], len(doc_inv["source_runs"][0]["invalid_suites"])), ({}, [], 1))
 
 
 if __name__ == "__main__":
