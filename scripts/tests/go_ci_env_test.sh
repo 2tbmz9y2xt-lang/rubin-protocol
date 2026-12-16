@@ -533,6 +533,79 @@ test_dual_host_legacy_controls() {
   fi
 }
 
+run_precheck_env() {
+  local p="$1"; shift; rm -f -- "${PRECHECK_LOG}"
+  run_with_env "${PRECHECK_HOME}" "${p}" "${HOST_OPENSSL_PREFIX}" "GOPATH=${PRECHECK_GOPATH}" "PRECHECK_LOG=${PRECHECK_LOG}" "STUB_GOPATH=${PRECHECK_GOPATH}" "$@"
+}
+
+test_security_precheck_modes_and_refusals() {
+  local stub="${TMP_ROOT}/precheck-stub.sh" go_bin="${TMP_ROOT}/precheck-go-bin" repo_real pwd_real precheck rules no_rules mode bad link nl=$'\n' sa ga exp_gosec_fail exp_go exp_dual
+  PRECHECK_HOME="${TMP_ROOT}/precheck-home"; PRECHECK_GOPATH="${TMP_ROOT}/precheck-gopath"; PRECHECK_LOG="${TMP_ROOT}/precheck-calls.log"
+  mkdir -p "${PRECHECK_HOME}/.local/bin" "${PRECHECK_HOME}/.cargo/bin" "${PRECHECK_GOPATH}/bin" "${go_bin}"
+  cat >"${stub}" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+name="${0##*/}"; cpath="no-cargo-path"
+case ":${PATH}:" in *":${HOME%/}/.cargo/bin:"*|*":${HOME%/}/.cargo/bin/:"*) cpath="has-cargo-path" ;; esac
+printf '%s|%s|%s' "${name}" "$(pwd -P)" "${cpath}" >> "${PRECHECK_LOG}"
+if [[ $# -gt 0 ]]; then printf '|%s' "$@" >> "${PRECHECK_LOG}"; fi
+printf '\n' >> "${PRECHECK_LOG}"
+case "${name}" in go) printf '%s\n' "${STUB_GOPATH:-}" ;; gosec) exit "${STUB_GOSEC_RC:-0}" ;; govulncheck) exit "${STUB_GOVULN_RC:-0}" ;; esac
+EOF
+  chmod +x "${stub}"
+  for link in "${PRECHECK_HOME}/.local/bin/semgrep" "${PRECHECK_GOPATH}/bin/gosec" "${PRECHECK_GOPATH}/bin/govulncheck" \
+    "${PRECHECK_HOME}/.cargo/bin/cargo" "${PRECHECK_HOME}/.cargo/bin/cargo-audit" "${PRECHECK_HOME}/.cargo/bin/rustc" "${go_bin}/go"; do
+    ln -sf "${stub}" "${link}"
+  done
+  repo_real="$(cd "${REPO_ROOT}" && pwd -P)"; pwd_real="$(pwd -P)"
+  precheck="${repo_real}/scripts/security/precheck.sh"; rules="${repo_real}/tools/security/semgrep-rules.yml"
+  sa="scan|--config|${rules}|--error|--metrics=off|${repo_real}/clients/go"; ga="-severity|high|-confidence|high|-fmt|text|./..."
+  exp_gosec_fail="semgrep|${pwd_real}|no-cargo-path|${sa}${nl}gosec|${repo_real}/clients/go|no-cargo-path|${ga}"
+  exp_go="${exp_gosec_fail}${nl}govulncheck|${repo_real}/clients/go|no-cargo-path|./..."
+  exp_dual="semgrep|${pwd_real}|has-cargo-path|${sa}|${repo_real}/clients/rust${nl}gosec|${repo_real}/clients/go|has-cargo-path|${ga}${nl}govulncheck|${repo_real}/clients/go|has-cargo-path|./...${nl}cargo|${repo_real}/clients/rust|has-cargo-path|audit|--deny|warnings"
+  for mode in --ci --local; do
+    run_precheck_env "${COLD_PATH}" "${DEV_ENV}" --go -- "${precheck}" "${mode}"
+    assert_eq "${LAST_RC}" "0" "go-mode precheck ${mode} exit status"
+    assert_eq "$(cat "${PRECHECK_LOG}")" "${exp_go}" "go-mode precheck ${mode} log"
+    assert_contains "${LAST_OUT}" "security precheck: PASS" "go-mode precheck ${mode} pass banner"
+    assert_not_contains "${LAST_OUT}" "cargo audit" "go-mode precheck ${mode} omits cargo audit"
+  done
+  run_precheck_env "${COLD_PATH}" "${DEV_ENV}" -- "${precheck}" --ci
+  assert_eq "${LAST_RC}" "0" "dual-mode precheck exit status"
+  assert_eq "$(cat "${PRECHECK_LOG}")" "${exp_dual}" "dual-mode precheck log"
+  assert_contains "${LAST_OUT}" "security precheck: PASS" "dual-mode precheck pass banner"
+  run_precheck_env "${go_bin}:${COLD_PATH}" "RUBIN_GO_ONLY=" "${precheck}" --ci
+  assert_eq "${LAST_RC}" "0" "empty RUBIN_GO_ONLY dual precheck exit status"
+  assert_eq "$(cat "${PRECHECK_LOG}")" "go|${pwd_real}|no-cargo-path|env|GOPATH${nl}${exp_dual}" "empty RUBIN_GO_ONLY dual precheck log"
+  for bad in invalid 0; do
+    run_precheck_env "${go_bin}:${COLD_PATH}" "RUBIN_GO_ONLY=${bad}" "${precheck}" --ci
+    assert_eq "${LAST_RC}" "2" "invalid RUBIN_GO_ONLY=${bad} exit status"
+    assert_contains "${LAST_ERR}" "RUBIN_GO_ONLY" "invalid RUBIN_GO_ONLY=${bad} stderr"
+    assert_file_absent "${PRECHECK_LOG}" "invalid RUBIN_GO_ONLY=${bad} precedes go env GOPATH"
+  done
+  run_precheck_env "${COLD_PATH}" "${DEV_ENV}" --go -- "${precheck}" --help
+  assert_eq "${LAST_RC}" "0" "precheck --help exit status"
+  assert_contains "${LAST_OUT}" "Usage:" "precheck --help usage"
+  assert_file_absent "${PRECHECK_LOG}" "precheck --help skips scanners"
+  run_precheck_env "${COLD_PATH}" "${DEV_ENV}" --go -- "${precheck}" --bad-mode
+  assert_eq "${LAST_RC}" "1" "precheck --bad-mode exit status"
+  assert_contains "${LAST_ERR}" "ERROR: unknown mode: --bad-mode" "precheck --bad-mode stderr"
+  assert_file_absent "${PRECHECK_LOG}" "precheck --bad-mode skips scanners"
+  no_rules="${TMP_ROOT}/no-rules-repo"; mkdir -p "${no_rules}/scripts/security" "${no_rules}/clients/go"; cp "${precheck}" "${no_rules}/scripts/security/precheck.sh"
+  run_precheck_env "${COLD_PATH}" "${DEV_ENV}" --go -- "${no_rules}/scripts/security/precheck.sh" --ci
+  assert_eq "${LAST_RC}" "1" "missing semgrep rules exit status"
+  assert_contains "${LAST_ERR}" "ERROR: semgrep rules file not found:" "missing semgrep rules stderr"
+  assert_file_absent "${PRECHECK_LOG}" "missing semgrep rules precedes semgrep"
+  run_precheck_env "${COLD_PATH}" "STUB_GOSEC_RC=9" "STUB_GOVULN_RC=11" "${DEV_ENV}" --go -- "${precheck}" --ci
+  assert_eq "${LAST_RC}" "9" "failing gosec exit status"
+  assert_eq "$(cat "${PRECHECK_LOG}")" "${exp_gosec_fail}" "failing gosec stops before govulncheck"
+  assert_not_contains "${LAST_OUT}" "security precheck: PASS" "failing gosec omits pass"
+  run_precheck_env "${COLD_PATH}" "STUB_GOVULN_RC=11" "${DEV_ENV}" --go -- "${precheck}" --ci
+  assert_eq "${LAST_RC}" "11" "failing govulncheck exit status"
+  assert_eq "$(cat "${PRECHECK_LOG}")" "${exp_go}" "failing govulncheck log"
+  assert_not_contains "${LAST_OUT}" "security precheck: PASS" "failing govulncheck omits pass"
+}
+
 COLD_PATH="$(build_cold_path)"
 [[ -n "${COLD_PATH}" ]] || fail "filtered cold PATH is empty"
 if (PATH="${COLD_PATH}"; hash -r; command -v cargo >/dev/null 2>&1 || command -v rustc >/dev/null 2>&1); then
@@ -557,5 +630,6 @@ if host_has_rust; then
 else
   test_cold_host_legacy_refusal
 fi
+test_security_precheck_modes_and_refusals
 
 echo "OK: go_ci_env_test passed"

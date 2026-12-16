@@ -1,10 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+case "${RUBIN_GO_ONLY:-}" in
+  "") rubin_go_only=0 ;;
+  1) rubin_go_only=1 ;;
+  *)
+    echo "ERROR: invalid RUBIN_GO_ONLY value: ${RUBIN_GO_ONLY}" >&2
+    exit 2
+    ;;
+esac
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 MODE="${1:---local}"
 go_bin_dir="$(go env GOPATH)/bin"
-export PATH="${go_bin_dir}:$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
+if [[ "${rubin_go_only}" == "1" ]]; then
+  export PATH="${go_bin_dir}:$HOME/.local/bin:$PATH"
+else
+  export PATH="${go_bin_dir}:$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
+fi
 
 usage() {
   cat <<'EOF'
@@ -81,11 +94,15 @@ case "$MODE" in
 esac
 
 require_cmd go
-require_cmd cargo
+if [[ "${rubin_go_only}" == "0" ]]; then
+  require_cmd cargo
+fi
 ensure_semgrep
 ensure_go_tool gosec github.com/securego/gosec/v2/cmd/gosec@latest
 ensure_go_tool govulncheck golang.org/x/vuln/cmd/govulncheck@latest
-ensure_cargo_tool cargo-audit cargo-audit
+if [[ "${rubin_go_only}" == "0" ]]; then
+  ensure_cargo_tool cargo-audit cargo-audit
+fi
 
 log_step "Semgrep (ERROR severity)"
 SEMGREP_RULES="$ROOT_DIR/tools/security/semgrep-rules.yml"
@@ -93,12 +110,15 @@ if [[ ! -f "$SEMGREP_RULES" ]]; then
   echo "ERROR: semgrep rules file not found: $SEMGREP_RULES" >&2
   exit 1
 fi
+semgrep_targets=("$ROOT_DIR/clients/go")
+if [[ "${rubin_go_only}" == "0" ]]; then
+  semgrep_targets+=("$ROOT_DIR/clients/rust")
+fi
 semgrep scan \
   --config "$SEMGREP_RULES" \
   --error \
   --metrics=off \
-  "$ROOT_DIR/clients/go" \
-  "$ROOT_DIR/clients/rust"
+  "${semgrep_targets[@]}"
 
 log_step "gosec (high/high)"
 (
@@ -112,11 +132,13 @@ log_step "govulncheck"
   govulncheck ./...
 )
 
-log_step "cargo audit"
-(
-  cd "$ROOT_DIR/clients/rust"
-  cargo audit --deny warnings
-)
+if [[ "${rubin_go_only}" == "0" ]]; then
+  log_step "cargo audit"
+  (
+    cd "$ROOT_DIR/clients/rust"
+    cargo audit --deny warnings
+  )
+fi
 
 echo
 echo "security precheck: PASS"
