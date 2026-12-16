@@ -1044,12 +1044,17 @@ class RuntimePerfAdvisoryTests(unittest.TestCase):
                 ("flt", ok_100, '{"suite":"go","metrics":{"BenchmarkMempoolAddTx":{"ns_per_op":1e309}}}', True),
                 ("dup", ok_100, '{"suite":"go","metrics":{"BenchmarkMempoolAddTx":{"ns_per_op":100.0,"ns_per_op":120.0}}}', True),
                 ("nest", ok_100, "[" * 2000 + "]" * 2000, True),
+                ("surr_val", ok_100, '{"suite":"go","metrics":{"BenchmarkMempoolAddTx":{"ns_per_op":"\\ud800"}}}', True),
+                ("surr_key", ok_100, '{"suite":"go","metrics":{"\\ud800":{"ns_per_op":100.0}}}', True),
+                ("surr_dup", ok_100, '{"suite":"go","metrics":{"\\ud800":1,"\\ud800":2}}', True),
             )
             for tag, b_raw, h_raw, has_issue in edge_cases:
                 with self.subTest(edge=tag):
                     (base / "go_metrics.json").write_text(b_raw, encoding="utf-8")
                     (head / "go_metrics.json").write_text(h_raw, encoding="utf-8")
                     c_doc = self.run_compare(base, head, root / f"edge_{tag}", go_only="1")
+                    for issue in c_doc["input_issues"]:
+                        issue.encode("utf-8")
                     item = next(d for d in c_doc["advisory"] if d["benchmark"] == "BenchmarkMempoolAddTx")
                     self.assertEqual((item["status"], item["delta_pct"], bool(c_doc["input_issues"])), ("no_data", None, has_issue))
 
@@ -1093,14 +1098,27 @@ class RuntimePerfAdvisoryTests(unittest.TestCase):
                 '{"suite":"go","metrics":{"BenchmarkMempoolAddTx":{"ns_per_op":100.0,"ns_per_op":110.0}}}',
                 '{"suite":"go","metrics":{"BenchmarkMempoolAddTx":{"ns_per_op":100.0,"b_per_op":-1.0}}}',
                 "[" * 2000 + "]" * 2000,
+                '{"suite":"go","metrics":{"\\ud800":{"ns_per_op":100.0}}}',
+                '{"suite":"go","metrics":{"\\ud800":1,"\\ud800":2}}',
             )
             for idx, raw_doc in enumerate(bad_docs):
                 with self.subTest(bad_trend=idx):
                     (run_dir / "go_metrics.json").write_text(raw_doc, encoding="utf-8")
-                    proc_inv, inv_j, _ = run_trend(f"inv_{idx}", "1")
-                    self.assertEqual((proc_inv.returncode, "Traceback" in proc_inv.stderr), (0, False), proc_inv.stderr)
+                    proc_inv, inv_j, inv_m = run_trend(f"inv_{idx}", "1")
+                    self.assertEqual((proc_inv.returncode, inv_j.is_file(), inv_m.is_file(), "Traceback" in proc_inv.stderr), (0, True, True, False), proc_inv.stderr)
                     doc_inv = json.loads(inv_j.read_text(encoding="utf-8"), parse_constant=_reject_const)
-                    self.assertEqual((doc_inv["suites"], doc_inv["source_runs"][0]["suites_present"], len(doc_inv["source_runs"][0]["invalid_suites"])), ({}, [], 1))
+                    inv_list = doc_inv["source_runs"][0]["invalid_suites"]
+                    self.assertEqual((doc_inv["suites"], doc_inv["source_runs"][0]["suites_present"], len(inv_list)), ({}, [], 1))
+                    inv_list[0]["reason"].encode("utf-8")
+            for tag, (v0, v1), exp_med, exp_var in (("var_ovf", (0.0, 1e200), 5e199, None), ("med_ovf", (1e308, 1e308), 1e308, 0.0)):
+                with self.subTest(overflow=tag):
+                    d0, d1, out_j, out_m = root / f"{tag}_0", root / f"{tag}_1", root / f"{tag}.json", root / f"{tag}.md"
+                    write_json(d0 / "go_metrics.json", {"suite": "go", "metrics": {"BenchmarkMempoolAddTx": {"ns_per_op": v0}}})
+                    write_json(d1 / "go_metrics.json", {"suite": "go", "metrics": {"BenchmarkMempoolAddTx": {"ns_per_op": v1}}})
+                    proc = self._run_cli(TREND, ["--run-dir", str(d0), "--run-dir", str(d1), "--output", str(out_j), "--summary", str(out_m), "--sha", "a" * 40], go_only="1")
+                    self.assertEqual((proc.returncode, out_j.is_file(), out_m.is_file(), "Traceback" in proc.stderr), (0, True, True, False), proc.stderr)
+                    summary = json.loads(out_j.read_text(encoding="utf-8"), parse_constant=_reject_const)["suites"]["go"]["BenchmarkMempoolAddTx"]["ns_per_op"]
+                    self.assertEqual((summary["median"], summary["variance"]), (exp_med, exp_var))
 
 
 if __name__ == "__main__":

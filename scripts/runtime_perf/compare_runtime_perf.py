@@ -131,7 +131,7 @@ def _no_dup_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, value in pairs:
         if key in out:
-            raise ValueError(f"duplicate JSON key: {key}")
+            raise ValueError(f"duplicate JSON key: {key!a}")
         out[key] = value
     return out
 
@@ -141,6 +141,20 @@ def _check_json_depth(raw: str, limit: int = 64) -> None:
         depth += 1 if ch in "{[" else (-1 if ch in "}]" and depth > 0 else 0)
         if depth > limit:
             raise ValueError(f"JSON nesting depth exceeds {limit}")
+
+def _check_no_surrogates(value: Any) -> None:
+    stack: list[Any] = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            try:
+                item.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise ValueError(f"lone UTF-16 surrogate in JSON: {item!a}") from exc
+        elif isinstance(item, dict):
+            stack.extend(item.items())
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
 
 
 def load_json(path: Path) -> tuple[dict[str, Any] | None, str | None]:
@@ -155,6 +169,7 @@ def load_json(path: Path) -> tuple[dict[str, Any] | None, str | None]:
     try:
         _check_json_depth(raw)
         payload = json.loads(raw, parse_constant=_reject_const, parse_float=_finite_float, object_pairs_hook=_no_dup_pairs)
+        _check_no_surrogates(payload)
     except (json.JSONDecodeError, ValueError, TypeError, RecursionError) as exc:
         return None, f"malformed JSON in {path}: {exc}"
     if not isinstance(payload, dict):

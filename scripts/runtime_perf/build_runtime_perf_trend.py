@@ -97,7 +97,7 @@ def _no_dup_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, value in pairs:
         if key in out:
-            raise ValueError(f"duplicate JSON key: {key}")
+            raise ValueError(f"duplicate JSON key: {key!a}")
         out[key] = value
     return out
 
@@ -108,6 +108,20 @@ def _check_json_depth(raw: str, limit: int = 64) -> None:
         if depth > limit:
             raise ValueError(f"JSON nesting depth exceeds {limit}")
 
+def _check_no_surrogates(value: Any) -> None:
+    stack: list[Any] = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            try:
+                item.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise ValueError(f"lone UTF-16 surrogate in JSON: {item!a}") from exc
+        elif isinstance(item, dict):
+            stack.extend(item.items())
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
+
 
 def load_metric_json(path: Path) -> tuple[dict[str, Any] | None, str | None]:
     if not path.exists():
@@ -116,6 +130,7 @@ def load_metric_json(path: Path) -> tuple[dict[str, Any] | None, str | None]:
         raw = path.read_text(encoding="utf-8", errors="strict")
         _check_json_depth(raw)
         payload = json.loads(raw, parse_constant=_reject_const, parse_float=_finite_float, object_pairs_hook=_no_dup_pairs)
+        _check_no_surrogates(payload)
     except (json.JSONDecodeError, OSError, UnicodeDecodeError, ValueError, TypeError, RecursionError) as exc:
         return None, f"malformed metric JSON: {exc}"
     if not isinstance(payload, dict):
@@ -131,13 +146,29 @@ def percentile_nearest_rank(values: list[float], percentile: float) -> float | N
     return ordered[min(rank - 1, len(ordered) - 1)]
 
 
+def _safe_median(ordered: list[float]) -> float | None:
+    if not ordered:
+        return None
+    mid = len(ordered) // 2
+    val = ordered[mid] if len(ordered) % 2 else ordered[mid - 1] + (ordered[mid] - ordered[mid - 1]) / 2.0
+    return val if math.isfinite(val) else None
+
+def _safe_pvariance(values: list[float]) -> float | None:
+    if len(values) < 2:
+        return 0.0 if values else None
+    try:
+        val = float(statistics.pvariance(values))
+    except OverflowError:
+        return None
+    return val if math.isfinite(val) else None
+
 def summarize_values(samples: list[dict[str, Any]]) -> dict[str, Any]:
     values = [float(sample["value"]) for sample in samples]
     return {
         "sample_count": len(values),
-        "median": statistics.median(values) if values else None,
+        "median": _safe_median(sorted(values)),
         "p90": percentile_nearest_rank(values, 90.0),
-        "variance": statistics.pvariance(values) if len(values) > 1 else 0.0 if values else None,
+        "variance": _safe_pvariance(values),
         "samples": samples,
     }
 
