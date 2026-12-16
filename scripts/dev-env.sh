@@ -331,7 +331,7 @@ if [[ "${1:-}" == "--" ]]; then
   fi
   check_required
   run_fips_only_guard "${1}"
-  exec "$@"
+  exec -- "$@"
 fi
 
 print_versions

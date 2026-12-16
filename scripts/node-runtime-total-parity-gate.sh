@@ -21,6 +21,7 @@ run_stage() {
   "$@"
 }
 
+# shellcheck disable=SC2329
 cleanup_go_gate() {
   local status=$? cleanup_status=0
   if [[ -n "${GATE_TMP:-}" && -d "${GATE_TMP}" && ! -L "${GATE_TMP}" ]]; then

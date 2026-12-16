@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+[[ "$(id -u)" != "0" ]] || { echo "FAIL: go_ci_env_test.sh requires a non-root user (rerun with uid != 0)" >&2; exit 1; }
 
 # Behavioral tests for scripts/dev-env.sh Go-only profile selection and dispatch.
 
@@ -151,11 +152,12 @@ test_go_profile_unsets_p2p_interop() {
   assert_eq "${LAST_RC}" "0" "go profile empty interop exit status"; assert_eq "${LAST_OUT}" '["1", null]' "go profile unsets empty RUBIN_P2P_INTEROP"
 }
 test_go_profile_forwards_argv_exact() {
-  local probe='import json, sys; print(json.dumps([[i, len(a), a] for i, a in enumerate(sys.argv[1:])]))'
+  local bad_cmd probe='import json, sys; print(json.dumps([[i, len(a), a] for i, a in enumerate(sys.argv[1:])]))'
   run_cold_env "${DEV_ENV}" --go -- python3 -c "${probe}" "two words" "--" ""
   assert_eq "${LAST_RC}" "0" "go profile argv forwarding exit status"; assert_eq "${LAST_OUT}" '[[0, 9, "two words"], [1, 2, "--"], [2, 0, ""]]' "go profile argv forwarding elements"
   run_cold_env "${DEV_ENV}" --go -- python3 -c "${probe}" "--go" "--" ""
   assert_eq "${LAST_RC}" "0" "go profile trailing --go exit status"; assert_eq "${LAST_OUT}" '[[0, 4, "--go"], [1, 2, "--"], [2, 0, ""]]' "go profile trailing --go elements"
+  for bad_cmd in "--" "-c"; do run_cold_env "${DEV_ENV}" --go -- "${bad_cmd}"; assert_ne "${LAST_RC}" "0" "--go -- ${bad_cmd} fails exec"; assert_not_contains "${LAST_OUT}" "OK: dev env looks usable" "--go -- ${bad_cmd} omits summary"; done
   run_cold_env "${DEV_ENV}" -- python3 -c "${probe}" "--go"
   assert_eq "${LAST_RC}" "1" "dual dispatch with trailing --go refuses missing cargo"; assert_contains "${LAST_ERR}" "ERROR: missing required tool in PATH: cargo" "dual dispatch with trailing --go stderr"
 }
@@ -268,9 +270,10 @@ test_fips_only_guard_blocks_then_dispatches_and_bypasses_self() {
 }
 
 test_cold_host_legacy_refusal() {
-  local sentinel="${TMP_ROOT}/cold-host-legacy-ran.log"
+  local sentinel="${TMP_ROOT}/cold-host-legacy-ran.log" missing="cargo" check_path="${BASE_PATH}"
+  [[ ! -d "${BASE_HOME%/}/.cargo/bin" ]] || check_path="${BASE_HOME%/}/.cargo/bin:${check_path}"; if (PATH="${check_path}"; hash -r; command -v cargo >/dev/null 2>&1); then missing="rustc"; fi
   run_with_env "${BASE_HOME}" "${BASE_PATH}" "${HOST_OPENSSL_PREFIX}" "${DEV_ENV}" -- "${RECORDER}" "${sentinel}"
-  assert_eq "${LAST_RC}" "1" "cold-host legacy dispatch exit status"; assert_contains "${LAST_ERR}" "ERROR: missing required tool in PATH: cargo" "cold-host legacy dispatch stderr"; assert_file_absent "${sentinel}" "cold-host legacy child dispatch"
+  assert_eq "${LAST_RC}" "1" "cold-host legacy dispatch exit status"; assert_contains "${LAST_ERR}" "ERROR: missing required tool in PATH: ${missing}" "cold-host legacy dispatch stderr"; assert_file_absent "${sentinel}" "cold-host legacy child dispatch"
 }
 
 test_dual_host_legacy_controls() {
@@ -514,11 +517,9 @@ PY
   run_dry_run_box "${art_dir}" "rust_mismatch" "RUBIN_GO_ONLY=" "${dry_script}"
   assert_eq "${LAST_RC}" "1" "dual rust mismatch exit status"; assert_contains "${LAST_ERR}" "cross-client projection mismatch" "dual rust mismatch stderr"
   assert_eq "$(cat "${DRY_BUILD_LOG}")" $'dual|go\ndual|cargo' "dual rust mismatch build log"; assert_not_contains "${LAST_OUT}" "PASS: Go/Rust --dry-run parity" "dual rust mismatch omits pass banner"
-  if [[ "$(id -u)" != "0" ]]; then
-    run_dry_run_box "${art_dir}" "sigterm_ro" "${DEV_ENV}" --go -- "${dry_script}"
-    assert_eq "${LAST_RC}" "143" "sigterm mode-0500 exit status"; [[ -s "${DRY_RO_FILE}" ]] || fail "sigterm mode-0500 missing recorded path"
-    ro_dir="$(cat "${DRY_RO_FILE}")"; ro_mode="$(python3 -c 'import os,stat,sys; print(oct(stat.S_IMODE(os.stat(sys.argv[1]).st_mode)))' "${ro_dir}")"; assert_eq "${ro_mode}" "0o700" "sigterm mode-0500 restores 0700"
-  fi
+  run_dry_run_box "${art_dir}" "sigterm_ro" "${DEV_ENV}" --go -- "${dry_script}"
+  assert_eq "${LAST_RC}" "143" "sigterm mode-0500 exit status"; [[ -s "${DRY_RO_FILE}" ]] || fail "sigterm mode-0500 missing recorded path"
+  ro_dir="$(cat "${DRY_RO_FILE}")"; ro_mode="$(python3 -c 'import os,stat,sys; print(oct(stat.S_IMODE(os.stat(sys.argv[1]).st_mode)))' "${ro_dir}")"; assert_eq "${ro_mode}" "0o700" "sigterm mode-0500 restores 0700"
   skip_bin="${TMP_ROOT}/dry-skip-bin"; mkdir -p "${skip_bin}"
   cat >"${TMP_ROOT}/dry-skip-stub.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -861,7 +862,7 @@ set -euo pipefail
 pid=""; while [[ $# -gt 0 ]]; do [[ "$1" != "-p" ]] || pid="${2:-}"; shift; done
 rpc_addr="$(cat "${RPC_STATE_DIR}/peer-${pid}.txt")"; port="${rpc_addr##*:}"
 p1=19111; [[ "${port}" != "19111" ]] || p1=19112; p2=19113; [[ "${port}" != "19113" ]] || p2=19114
-printf 'p%s\nn%s\nn127.0.0.1:%s\n' "${pid}" "${rpc_addr}" "${p1}"; [[ "${RPC_FAKE_FAULT:-}" != "ambiguous_p2p" ]] || printf 'n127.0.0.1:%s\n' "${p2}"
+printf 'p%s\nn%s\nn127.0.0.1:%s\n' "${pid}" "${rpc_addr}" "${p1}"; [[ "${RPC_FAKE_FAULT:-}" != "ambiguous_p2p" ]] || printf 'n127.0.0.1:%s\n' "${p2}"; [[ -z "${RPC_CALL_LOG:-}" ]] || printf 'LSOF_P2P|127.0.0.1:%s\n' "${p1}" >>"${RPC_CALL_LOG}"
 EOF
   chmod +x "${box}/scripts/dev-env.sh" "${RPC_BIN_DIR}/lsof"
   cat >"${RPC_FAKE_BIN}" <<'PY'
@@ -969,13 +970,13 @@ except (OSError, UnicodeError) as exc:
     raise SystemExit(f"cannot read rpc call log: {exc}")
 ps = [ln.split("|") for ln in ls]
 nd = {p[1]: p[2] for p in ps if p[0] == "NODE"}
-dp = [p[3] for p in ps if p[:2] == ["NODE", "donor"]]
+dp, lp = [p[3] for p in ps if p[:2] == ["NODE", "donor"]], [p[1] for p in ps if p[0] == "LSOF_P2P"]
 exp = [nd.get("reopen"), nd.get("receiver")]
 tx_idx = [i for i, ln in enumerate(ls) if ln.startswith("TXGEN|--submit-to=")]
 pr_reopen = [i for i, ln in enumerate(ls) if ln == f"PEERS|reopen|{exp[0]}"]
 pr_recv = [i for i, ln in enumerate(ls) if ln == f"PEERS|receiver|{exp[1]}"]
 if (
-    "RECEIVER_EMPTY|1" not in ls or None in exp or exp[0] == exp[1] or not dp or dp[0] == nd["receiver"]
+    "RECEIVER_EMPTY|1" not in ls or None in exp or exp[0] == exp[1] or len(dp) != 1 or not lp or dp[0] != lp[-1] or dp[0] == nd["receiver"]
     or [ls[i].split("=", 1)[1] for i in tx_idx] != exp or [p[2] for p in ps if p[0] == "METRICS"] != exp
     or not pr_reopen or not pr_recv or not (pr_reopen[0] < tx_idx[0] and pr_recv[0] < tx_idx[0])
 ):
