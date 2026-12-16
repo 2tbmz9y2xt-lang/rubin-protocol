@@ -539,7 +539,7 @@ run_precheck_env() {
 }
 
 test_security_precheck_modes_and_refusals() {
-  local stub="${TMP_ROOT}/precheck-stub.sh" go_bin="${TMP_ROOT}/precheck-go-bin" repo_real pwd_real precheck rules no_rules mode bad link nl=$'\n' sa ga exp_gosec_fail exp_go exp_dual
+  local stub="${TMP_ROOT}/precheck-stub.sh" go_bin="${TMP_ROOT}/precheck-go-bin" repo_real pwd_real precheck rules no_rules mode bad link nl=$'\n' sa ga exp_semgrep_fail exp_gosec_fail exp_go exp_dual
   PRECHECK_HOME="${TMP_ROOT}/precheck-home"; PRECHECK_GOPATH="${TMP_ROOT}/precheck-gopath"; PRECHECK_LOG="${TMP_ROOT}/precheck-calls.log"
   mkdir -p "${PRECHECK_HOME}/.local/bin" "${PRECHECK_HOME}/.cargo/bin" "${PRECHECK_GOPATH}/bin" "${go_bin}"
   cat >"${stub}" <<'EOF'
@@ -550,7 +550,7 @@ case ":${PATH}:" in *":${HOME%/}/.cargo/bin:"*|*":${HOME%/}/.cargo/bin/:"*) cpat
 printf '%s|%s|%s' "${name}" "$(pwd -P)" "${cpath}" >> "${PRECHECK_LOG}"
 if [[ $# -gt 0 ]]; then printf '|%s' "$@" >> "${PRECHECK_LOG}"; fi
 printf '\n' >> "${PRECHECK_LOG}"
-case "${name}" in go) printf '%s\n' "${STUB_GOPATH:-}" ;; gosec) exit "${STUB_GOSEC_RC:-0}" ;; govulncheck) exit "${STUB_GOVULN_RC:-0}" ;; esac
+case "${name}" in go) printf '%s\n' "${STUB_GOPATH:-}" ;; semgrep) exit "${STUB_SEMGREP_RC:-0}" ;; gosec) exit "${STUB_GOSEC_RC:-0}" ;; govulncheck) exit "${STUB_GOVULN_RC:-0}" ;; esac
 EOF
   chmod +x "${stub}"
   for link in "${PRECHECK_HOME}/.local/bin/semgrep" "${PRECHECK_GOPATH}/bin/gosec" "${PRECHECK_GOPATH}/bin/govulncheck" \
@@ -560,7 +560,8 @@ EOF
   repo_real="$(cd "${REPO_ROOT}" && pwd -P)"; pwd_real="$(pwd -P)"
   precheck="${repo_real}/scripts/security/precheck.sh"; rules="${repo_real}/tools/security/semgrep-rules.yml"
   sa="scan|--config|${rules}|--error|--metrics=off|${repo_real}/clients/go"; ga="-severity|high|-confidence|high|-fmt|text|./..."
-  exp_gosec_fail="semgrep|${pwd_real}|no-cargo-path|${sa}${nl}gosec|${repo_real}/clients/go|no-cargo-path|${ga}"
+  exp_semgrep_fail="semgrep|${pwd_real}|no-cargo-path|${sa}"
+  exp_gosec_fail="${exp_semgrep_fail}${nl}gosec|${repo_real}/clients/go|no-cargo-path|${ga}"
   exp_go="${exp_gosec_fail}${nl}govulncheck|${repo_real}/clients/go|no-cargo-path|./..."
   exp_dual="semgrep|${pwd_real}|has-cargo-path|${sa}|${repo_real}/clients/rust${nl}gosec|${repo_real}/clients/go|has-cargo-path|${ga}${nl}govulncheck|${repo_real}/clients/go|has-cargo-path|./...${nl}cargo|${repo_real}/clients/rust|has-cargo-path|audit|--deny|warnings"
   for mode in --ci --local; do
@@ -578,10 +579,13 @@ EOF
   assert_eq "${LAST_RC}" "0" "empty RUBIN_GO_ONLY dual precheck exit status"
   assert_eq "$(cat "${PRECHECK_LOG}")" "go|${pwd_real}|no-cargo-path|env|GOPATH${nl}${exp_dual}" "empty RUBIN_GO_ONLY dual precheck log"
   for bad in invalid 0; do
-    run_precheck_env "${go_bin}:${COLD_PATH}" "RUBIN_GO_ONLY=${bad}" "${precheck}" --ci
-    assert_eq "${LAST_RC}" "2" "invalid RUBIN_GO_ONLY=${bad} exit status"
-    assert_contains "${LAST_ERR}" "RUBIN_GO_ONLY" "invalid RUBIN_GO_ONLY=${bad} stderr"
-    assert_file_absent "${PRECHECK_LOG}" "invalid RUBIN_GO_ONLY=${bad} precedes go env GOPATH"
+    for mode in --ci --help --bad-mode; do
+      run_precheck_env "${go_bin}:${COLD_PATH}" "RUBIN_GO_ONLY=${bad}" "${precheck}" "${mode}"
+      assert_eq "${LAST_RC}" "2" "invalid RUBIN_GO_ONLY=${bad} ${mode} exit status"
+      assert_eq "${LAST_OUT}" "" "invalid RUBIN_GO_ONLY=${bad} ${mode} stdout"
+      assert_contains "${LAST_ERR}" "RUBIN_GO_ONLY" "invalid RUBIN_GO_ONLY=${bad} ${mode} stderr"
+      assert_file_absent "${PRECHECK_LOG}" "invalid RUBIN_GO_ONLY=${bad} ${mode} precedes go env GOPATH"
+    done
   done
   run_precheck_env "${COLD_PATH}" "${DEV_ENV}" --go -- "${precheck}" --help
   assert_eq "${LAST_RC}" "0" "precheck --help exit status"
@@ -596,6 +600,10 @@ EOF
   assert_eq "${LAST_RC}" "1" "missing semgrep rules exit status"
   assert_contains "${LAST_ERR}" "ERROR: semgrep rules file not found:" "missing semgrep rules stderr"
   assert_file_absent "${PRECHECK_LOG}" "missing semgrep rules precedes semgrep"
+  run_precheck_env "${COLD_PATH}" "STUB_SEMGREP_RC=7" "STUB_GOSEC_RC=9" "STUB_GOVULN_RC=11" "${DEV_ENV}" --go -- "${precheck}" --ci
+  assert_eq "${LAST_RC}" "7" "failing semgrep exit status"
+  assert_eq "$(cat "${PRECHECK_LOG}")" "${exp_semgrep_fail}" "failing semgrep stops before gosec"
+  assert_not_contains "${LAST_OUT}" "security precheck: PASS" "failing semgrep omits pass"
   run_precheck_env "${COLD_PATH}" "STUB_GOSEC_RC=9" "STUB_GOVULN_RC=11" "${DEV_ENV}" --go -- "${precheck}" --ci
   assert_eq "${LAST_RC}" "9" "failing gosec exit status"
   assert_eq "$(cat "${PRECHECK_LOG}")" "${exp_gosec_fail}" "failing gosec stops before govulncheck"
