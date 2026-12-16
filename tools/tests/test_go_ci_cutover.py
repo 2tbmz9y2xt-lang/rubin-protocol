@@ -1,0 +1,406 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+SELECTOR_PATH = REPO_ROOT / "tools" / "ci_test_relevance.py"
+LEGACY_SELECTOR_BLOB = "c2de2ecc28f7a693dd382d7eb2fe92a8e279ab12"
+
+SEVEN_JOBS = ("policy", "security_ai", "formal", "test", "formal_refinement", "conformance_fixtures_drift", "go_race_node")
+MDBX_REQUIRED = (
+    "TestTreeRootReadCandidate", "TestTreeRootReadConcurrentEvidenceRaceV1", "TestTreeRootReadConcurrentExpiryV1",
+    "TestTreeRootReadExpiredReaderV1", "TestTreeRootReadFailurePreservationV1", "TestTreeRootReadGenesisV1",
+    "TestTreeRootReadOutcomeV1", "TestTreeRootReadRecordBoundaryV1", "TestTreeRootReadV1",
+)
+MDBX_TAGGED = MDBX_REQUIRED + ("TestTreeRootReadFaultV1",)
+NODE_RACE_REQUIRED = (
+    "TestMempoolAddTxWaitsForChainStateWriter", "TestMempoolAddTxRejectsWhenWriterInvalidatesSnapshotBeforeAdmission",
+    "TestMempoolAddTxWaitsForPolicyWriterBeforeSnapshot", "TestApplyBlockWithReorgRequeuesDisconnectedTransactionsIntoMempool",
+    "TestApplyBlockWithReorgRollbackRestoresMempoolAfterPersistFailure",
+)
+POLICY_STEPS = ("go_route", "sensitive_files", "pv_doc", "mainnet_genesis", "keygen_profile", "legacy_exposure", "openssl_cve", "tools_tests", "consensus_openssl")
+FORMAL_STEPS = ("lean_checks", "formal_coverage", "formal_bridge", "formal_claims", "formal_risk", "map_determinism")
+REFINEMENT_STEPS = ("openssl", "openssl_pq", "setup_go", "go_trace", "lean_expected", "lean_staleness", "lean_build", "refinement_run")
+TEST_COMMON_STEPS = (
+    "openssl_pq", "fips_preflight", "setup_go", "mldsa_smoke", "setup_node", "go_fmt", "conformance_go_fmt",
+    "go_tests", "conformance_go_tests", "go_vet", "conformance_go_vet", "simplicity_drift", "node_parity",
+)
+TEST_DUAL_STEPS = ("rust_toolchain", "rust_cache_identity", "cache_cargo_registry", "cache_rust_target", "rust_fmt", "rust_tests", "rust_clippy", "rust_parity")
+TEST_GO_STEPS = ("go_cv_full", "go_cv_pv", "go_fuzz_inventory", "go_mdbx_fixture")
+
+
+def _load_ci() -> dict:
+    return yaml.safe_load(CI_WORKFLOW.read_text(encoding="utf-8"))
+
+def _step_by_id(doc: dict, job: str, step_id: str) -> dict:
+    return next(step for step in doc["jobs"][job]["steps"] if step.get("id") == step_id)
+
+def _step_by_name(doc: dict, job: str, name: str) -> dict:
+    return next(step for step in doc["jobs"][job]["steps"] if step.get("name") == name)
+
+def _parse_kv_output(path: Path) -> dict[str, str]:
+    return dict(line.split("=", 1) for line in path.read_text(encoding="utf-8").splitlines())
+
+def _run_bash(script: str, *, cwd: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["bash", "-c", script], cwd=cwd, env=env, capture_output=True, text=True, check=False)
+
+def _git(repo: Path, *args: str) -> str:
+    cmd = ["git", "-c", "commit.gpgsign=false", "-c", "user.name=Test", "-c", "user.email=t@example.com", *args]
+    return subprocess.run(cmd, cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True).stdout.strip()
+
+def _commit_files(repo: Path, files: dict[str, str], message: str) -> str:
+    for rel, content in files.items():
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        _git(repo, "add", rel)
+    _git(repo, "commit", "-m", message)
+    return _git(repo, "rev-parse", "HEAD")
+
+def _write_exec(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+def _ndjson_passes(names: tuple[str, ...]) -> str:
+    return "\n".join(json.dumps({"Action": "pass", "Test": name}, allow_nan=False) for name in names) + "\n"
+
+def _outcome(active: bool) -> str:
+    return "success" if active else "skipped"
+
+def _security_defaults(go_only: bool, cargo_hit: bool) -> tuple[dict[str, str], dict[str, str]]:
+    dual = not go_only
+    steps = {
+        "setup_go": "success", "install_semgrep": "success", "install_go_tools": "success", "precheck": "success",
+        "rust_toolchain": _outcome(dual), "cache_cargo_audit": _outcome(dual), "install_cargo_audit": _outcome(dual and not cargo_hit),
+    }
+    return steps, {"cache_cargo_audit_hit": "true" if (dual and cargo_hit) else ""}
+
+def _formal_defaults(step_names: tuple[str, ...], run_formal: bool) -> tuple[dict[str, str], dict[str, str]]:
+    state = _outcome(run_formal)
+    return {"formal_gate": "success", **{s: state for s in step_names}}, {"run_formal": "true" if run_formal else "false"}
+
+def _race_defaults(go_only: bool) -> tuple[dict[str, str], dict[str, str]]:
+    steps = {"openssl_pq": "success", "setup_go": "success", "node_race": "success", "mdbx_list": _outcome(go_only), "mdbx_race": "success"}
+    extra = {"mdbx_has_all_required": "true" if go_only else "", "mdbx_missing_tests": "", "mdbx_discovered_tests": ",".join(MDBX_REQUIRED) if go_only else ""}
+    return steps, extra
+
+def _test_defaults(go_only: bool, run_test: bool, relay_trusted: bool) -> tuple[dict[str, str], dict[str, str]]:
+    steps = {"test_gate": "success", "strict_json": "success"}
+    steps.update({s: _outcome(run_test and relay_trusted) for s in ("relay_key", "relay_checkout", "relay_sha256")})
+    steps.update({s: _outcome(run_test) for s in TEST_COMMON_STEPS})
+    steps.update({s: _outcome(run_test and not go_only) for s in TEST_DUAL_STEPS})
+    steps.update({s: _outcome(run_test and go_only) for s in TEST_GO_STEPS})
+    return steps, {"run_test": "true" if run_test else "false", "relay_trusted": "true" if relay_trusted else "false"}
+
+def _default_steps(job: str, *, go_only: bool, run_formal: bool, run_test: bool, relay_trusted: bool, cargo_hit: bool) -> tuple[dict[str, str], dict[str, str]]:
+    if job == "policy":
+        return {s: "success" for s in POLICY_STEPS}, {}
+    if job == "security_ai":
+        return _security_defaults(go_only, cargo_hit)
+    if job == "formal":
+        return _formal_defaults(FORMAL_STEPS, run_formal)
+    if job == "formal_refinement":
+        return _formal_defaults(REFINEMENT_STEPS, run_formal)
+    if job == "conformance_fixtures_drift":
+        return {"openssl_pq": "success", "setup_go": "success", "drift": "success"}, {}
+    if job == "go_race_node":
+        return _race_defaults(go_only)
+    return _test_defaults(go_only, run_test, relay_trusted)
+
+def _produce_summary(doc: dict, job: str, repo: Path, meta: dict[str, str], steps: dict[str, str], extra: dict[str, str]) -> dict[str, str]:
+    script = _step_by_id(doc, job, "summary")["run"]
+    with tempfile.TemporaryDirectory() as td:
+        out = Path(td) / "github.out"
+        env = {**os.environ, "GITHUB_OUTPUT": str(out), "JOB_NAME": job, **meta}
+        env.update({f"RUBIN_STEP_{k}": v for k, v in steps.items()})
+        env.update({f"RUBIN_EXTRA_{k}": v for k, v in extra.items()})
+        proc = _run_bash(script, cwd=repo, env=env)
+        if proc.returncode != 0:
+            raise AssertionError(f"summary step failed for {job}: {proc.stderr}")
+        return _parse_kv_output(out)
+
+def _apply_overrides(target: dict[str, str], overrides: dict[str, dict[str, str]] | None, job: str) -> None:
+    if overrides and job in overrides:
+        target.update(overrides[job])
+
+def _build_validator_env(
+    doc: dict, repo: Path, meta: dict[str, str], *, go_only: bool,
+    run_formal: bool = True, run_test: bool = True, relay_trusted: bool = True,
+    cargo_hit: bool = False, step_overrides: dict[str, dict[str, str]] | None = None,
+    extra_overrides: dict[str, dict[str, str]] | None = None,
+) -> dict[str, str]:
+    rf_str = "true" if run_formal else "false"
+    val_env = {
+        **os.environ, "EXPECTED_RUN_ID": meta["RUN_ID"], "EXPECTED_RUN_ATTEMPT": meta["RUN_ATTEMPT"],
+        "POLICY_GO_ONLY": meta["GO_ONLY"], "POLICY_BASE_SHA": meta["BASE_SHA"], "POLICY_HEAD_SHA": meta["HEAD_SHA"],
+        "POLICY_EVENT_SHA": meta["EVENT_SHA"], "OUTPUT_formal_run_formal": rf_str,
+        "OUTPUT_formal_refinement_run_formal": rf_str, "OUTPUT_test_run_test": "true" if run_test else "false",
+    }
+    for job in SEVEN_JOBS:
+        steps, extra = _default_steps(job, go_only=go_only, run_formal=run_formal, run_test=run_test, relay_trusted=relay_trusted, cargo_hit=cargo_hit)
+        _apply_overrides(steps, step_overrides, job)
+        _apply_overrides(extra, extra_overrides, job)
+        val_env[f"RESULT_{job}"] = "success"
+        val_env[f"SUMMARY_{job}"] = _produce_summary(doc, job, repo, meta, steps, extra)["summary"]
+    return val_env
+
+
+class GoCiCutoverWorkflowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.doc = _load_ci()
+        cls.validator_script = _step_by_name(cls.doc, "validator", "Enforce validator-gate dependencies")["run"]
+
+    def _make_meta_and_repo(self, td: str, *, go_only: bool) -> tuple[Path, dict[str, str], str, str]:
+        repo = Path(td) / "repo"
+        repo.mkdir()
+        _git(repo, "init", "-q")
+        base_sha = _commit_files(repo, {"clients/go/go.mod": "module example.com/go\n", "clients/go/a.go": "package a\n"}, "base")
+        head_sha = _commit_files(repo, {"clients/go/a.go": "package a\n// change\n"}, "head")
+        event_sha = _commit_files(repo, {"README.md": "merge\n"}, "merge")
+        _git(repo, "checkout", "--detach", head_sha if go_only else event_sha)
+        meta = {"GO_ONLY": "true" if go_only else "false", "BASE_SHA": base_sha, "HEAD_SHA": head_sha, "EVENT_SHA": event_sha, "RUN_ID": "49558938012", "RUN_ATTEMPT": "2"}
+        return repo, meta, head_sha, event_sha
+
+    def test_ci_workflow_bindings_and_outcome_wiring(self) -> None:
+        self.assertEqual(self.doc["jobs"]["validator"]["needs"], list(SEVEN_JOBS))
+        for job in SEVEN_JOBS:
+            summary = _step_by_id(self.doc, job, "summary")
+            self.assertEqual(summary.get("if"), "always()")
+            env_text = json.dumps(summary.get("env", {}), allow_nan=False)
+            self.assertIn(".outcome", env_text)
+            self.assertNotIn(".conclusion", env_text)
+        for step_id in ("rust_toolchain", "cache-cargo-audit-sec", "install_cargo_audit"):
+            self.assertIn("needs.policy.outputs.go_only != 'true'", _step_by_id(self.doc, "security_ai", step_id)["if"])
+        self.assertIn("--go-only", _step_by_id(self.doc, "test", "go_cv_full")["run"])
+        self.assertIn("--only-gates CV-PV-CACHE CV-PV-CURSOR CV-PV-DA CV-PV-DAG CV-PV-ERR CV-PV-MIXED CV-PV-STRESS", _step_by_id(self.doc, "test", "go_cv_pv")["run"])
+        self.assertIn("scripts/ci/run_fuzz_stage2.sh --check-inventory", _step_by_id(self.doc, "test", "go_fuzz_inventory")["run"])
+        self.assertIn("-tags=rubin_mdbx_fixture", _step_by_id(self.doc, "test", "go_mdbx_fixture")["run"])
+
+    def test_validator_accepts_go_only_and_dual_runs_from_producer_summaries(self) -> None:
+        scenarios = ((True, True, True, True, False), (True, False, True, False, False), (False, True, True, True, False), (False, False, True, False, True), (False, False, False, False, True))
+        for go_only, run_formal, run_test, relay_trusted, cargo_hit in scenarios:
+            with self.subTest(go_only=go_only, run_formal=run_formal, run_test=run_test, cargo_hit=cargo_hit):
+                with tempfile.TemporaryDirectory() as td:
+                    repo, meta, _, _ = self._make_meta_and_repo(td, go_only=go_only)
+                    env = _build_validator_env(self.doc, repo, meta, go_only=go_only, run_formal=run_formal, run_test=run_test, relay_trusted=relay_trusted, cargo_hit=cargo_hit)
+                    proc = _run_bash(self.validator_script, cwd=repo, env=env)
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertIn("validator gate passed", proc.stdout)
+
+    def test_validator_blocks_missing_job_stale_attempt_checkout_drift_and_contradictions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo, meta, _, event_sha = self._make_meta_and_repo(td, go_only=True)
+            base_env = _build_validator_env(self.doc, repo, meta, go_only=True)
+            proc = _run_bash(self.validator_script, cwd=repo, env={**base_env, "RESULT_go_race_node": "", "SUMMARY_go_race_node": ""})
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("go_race_node", proc.stderr)
+
+            stale_steps, stale_extra = _default_steps("test", go_only=True, run_formal=True, run_test=True, relay_trusted=True, cargo_hit=False)
+            stale_summary = _produce_summary(self.doc, "test", repo, {**meta, "RUN_ATTEMPT": "1"}, stale_steps, stale_extra)["summary"]
+            proc = _run_bash(self.validator_script, cwd=repo, env={**base_env, "SUMMARY_test": stale_summary})
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("run_attempt", proc.stderr)
+
+            _git(repo, "checkout", "--detach", event_sha)
+            drift_summary = _produce_summary(self.doc, "test", repo, meta, stale_steps, stale_extra)["summary"]
+            proc = _run_bash(self.validator_script, cwd=repo, env={**base_env, "SUMMARY_test": drift_summary})
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("actual_checkout", proc.stderr)
+
+            for fjob in ("formal", "formal_refinement"):
+                env_rf = _build_validator_env(self.doc, repo, meta, go_only=True, extra_overrides={fjob: {"run_formal": ""}})
+                env_rf[f"OUTPUT_{fjob}_run_formal"] = ""
+                proc = _run_bash(self.validator_script, cwd=repo, env=env_rf)
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn("run_formal", proc.stderr)
+
+            proc = _run_bash(self.validator_script, cwd=repo, env=_build_validator_env(self.doc, repo, meta, go_only=True, run_test=False))
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("run_test", proc.stderr)
+
+            proc = _run_bash(self.validator_script, cwd=repo, env=_build_validator_env(self.doc, repo, meta, go_only=True, step_overrides={"security_ai": {"cache_cargo_audit": "success"}}))
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("cache_cargo_audit", proc.stderr)
+
+    def test_validator_rejects_single_step_failure_or_skip_across_producers(self) -> None:
+        targets = (
+            ("policy", POLICY_STEPS),
+            ("security_ai", ("setup_go", "install_semgrep", "install_go_tools", "precheck")),
+            ("formal", ("formal_gate",) + FORMAL_STEPS),
+            ("formal_refinement", ("formal_gate",) + REFINEMENT_STEPS),
+            ("conformance_fixtures_drift", ("openssl_pq", "setup_go", "drift")),
+            ("go_race_node", ("openssl_pq", "setup_go", "node_race", "mdbx_list", "mdbx_race")),
+            ("test", ("test_gate", "strict_json", "relay_key", "relay_checkout", "relay_sha256") + TEST_COMMON_STEPS + TEST_GO_STEPS),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            repo, meta, _, _ = self._make_meta_and_repo(td, go_only=True)
+            base_env = _build_validator_env(self.doc, repo, meta, go_only=True)
+            for job, step_names in targets:
+                steps, extra = _default_steps(job, go_only=True, run_formal=True, run_test=True, relay_trusted=True, cargo_hit=False)
+                for step_name in step_names:
+                    for bad_outcome in ("failure", "skipped"):
+                        summary = _produce_summary(self.doc, job, repo, meta, {**steps, step_name: bad_outcome}, extra)["summary"]
+                        proc = _run_bash(self.validator_script, cwd=repo, env={**base_env, f"SUMMARY_{job}": summary})
+                        self.assertEqual(proc.returncode, 1, f"{job}:{step_name}={bad_outcome}")
+                        self.assertIn(step_name, proc.stderr)
+
+    def test_validator_rejects_dual_missing_rust_or_uncached_audit_skip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo, meta, _, _ = self._make_meta_and_repo(td, go_only=False)
+            for rust_step in ("rust_fmt", "rust_tests", "rust_clippy", "rust_parity"):
+                proc = _run_bash(self.validator_script, cwd=repo, env=_build_validator_env(self.doc, repo, meta, go_only=False, step_overrides={"test": {rust_step: "skipped"}}))
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn(rust_step, proc.stderr)
+            proc = _run_bash(self.validator_script, cwd=repo, env=_build_validator_env(self.doc, repo, meta, go_only=False, cargo_hit=False, step_overrides={"security_ai": {"install_cargo_audit": "skipped"}}))
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("install_cargo_audit", proc.stderr)
+
+    def test_mdbx_discovery_and_omission_blocking(self) -> None:
+        list_script = _step_by_id(self.doc, "go_race_node", "mdbx_list")["run"]
+        pkg_footer = "ok  \tgithub.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx\t0.01s\n"
+        with tempfile.TemporaryDirectory() as td:
+            repo, meta, _, _ = self._make_meta_and_repo(td, go_only=True)
+            _write_exec(repo / "scripts" / "dev-env.sh", '#!/usr/bin/env bash\nprintf "%s" "${STUB_OUT:-}"\nexit "${STUB_RC:-0}"\n')
+            out_ok, out_miss = Path(td) / "list_ok.out", Path(td) / "list_miss.out"
+            ten_tests, replaced = MDBX_REQUIRED + ("TestTreeRootReadExtra",), MDBX_REQUIRED[:-1] + ("TestTreeRootReadExtra",)
+            self.assertEqual(_run_bash(list_script, cwd=repo, env={**os.environ, "GITHUB_OUTPUT": str(out_ok), "STUB_OUT": "\n".join(ten_tests) + "\n" + pkg_footer}).returncode, 0)
+            self.assertEqual(_parse_kv_output(out_ok)["has_all_required"], "true")
+
+            self.assertEqual(_run_bash(list_script, cwd=repo, env={**os.environ, "GITHUB_OUTPUT": str(out_miss), "STUB_OUT": "\n".join(replaced) + "\n" + pkg_footer}).returncode, 0)
+            kv_miss = _parse_kv_output(out_miss)
+            self.assertEqual((kv_miss["has_all_required"], kv_miss["missing_tests"]), ("false", "TestTreeRootReadV1"))
+
+            env_omitted = _build_validator_env(
+                self.doc, repo, meta, go_only=True, step_overrides={"go_race_node": {"mdbx_race": "skipped"}},
+                extra_overrides={"go_race_node": {"mdbx_has_all_required": kv_miss["has_all_required"], "mdbx_missing_tests": kv_miss["missing_tests"], "mdbx_discovered_tests": kv_miss["discovered_tests"]}},
+            )
+            val_proc = _run_bash(self.validator_script, cwd=repo, env=env_omitted)
+            self.assertEqual(val_proc.returncode, 1)
+            self.assertIn("mdbx_race", val_proc.stderr)
+            self.assertIn("TestTreeRootReadV1", val_proc.stderr)
+            for bad_out, bad_rc in (("", "0"), (pkg_footer, "0"), ("TestTreeRootReadV1\n", "0"), ("garbage\n" + pkg_footer, "0"), ("", "1")):
+                self.assertNotEqual(_run_bash(list_script, cwd=repo, env={**os.environ, "GITHUB_OUTPUT": str(Path(td) / "bad.out"), "STUB_OUT": bad_out, "STUB_RC": bad_rc}).returncode, 0)
+
+    def test_ndjson_verifiers_enforce_named_passes(self) -> None:
+        race_script = _step_by_id(self.doc, "go_race_node", "mdbx_race")["run"]
+        node_script = _step_by_id(self.doc, "go_race_node", "node_race")["run"]
+        fixture_script = _step_by_id(self.doc, "test", "go_mdbx_fixture")["run"]
+        ten_tests = MDBX_REQUIRED + ("TestTreeRootReadExtra",)
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "ws"
+            _write_exec(ws / "scripts" / "dev-env.sh", '#!/usr/bin/env bash\nprintf "%s" "${STUB_OUT:-}"\nexit "${STUB_RC:-0}"\n')
+            env_race = {**os.environ, "GO_ONLY": "true", "DISCOVERED_TESTS": ",".join(ten_tests)}
+            self.assertEqual(_run_bash(race_script, cwd=ws, env={**env_race, "STUB_OUT": _ndjson_passes(ten_tests)}).returncode, 0)
+            proc_extra = _run_bash(race_script, cwd=ws, env={**env_race, "STUB_OUT": _ndjson_passes(MDBX_REQUIRED)})
+            self.assertEqual(proc_extra.returncode, 1)
+            self.assertIn("TestTreeRootReadExtra", proc_extra.stderr)
+            skip_line = json.dumps({"Action": "skip", "Test": "TestTreeRootReadV1"}, allow_nan=False) + "\n"
+            self.assertEqual(_run_bash(race_script, cwd=ws, env={**env_race, "STUB_OUT": _ndjson_passes(ten_tests[:-1]) + skip_line}).returncode, 1)
+
+            self.assertEqual(_run_bash(fixture_script, cwd=ws, env={**os.environ, "STUB_OUT": _ndjson_passes(MDBX_TAGGED)}).returncode, 0)
+            proc_fix = _run_bash(fixture_script, cwd=ws, env={**os.environ, "STUB_OUT": _ndjson_passes(MDBX_REQUIRED)})
+            self.assertEqual(proc_fix.returncode, 1)
+            self.assertIn("TestTreeRootReadFaultV1", proc_fix.stderr)
+            self.assertEqual(_run_bash(node_script, cwd=ws, env={**os.environ, "GO_ONLY": "true", "STUB_OUT": _ndjson_passes(NODE_RACE_REQUIRED)}).returncode, 0)
+            self.assertEqual(_run_bash(node_script, cwd=ws, env={**os.environ, "GO_ONLY": "true", "STUB_OUT": _ndjson_passes(NODE_RACE_REQUIRED[:-1])}).returncode, 1)
+
+    def test_dispatch_steps_honor_go_only_and_dual_profiles(self) -> None:
+        precheck_script = _step_by_id(self.doc, "security_ai", "precheck")["run"]
+        go_tests_script = _step_by_id(self.doc, "test", "go_tests")["run"]
+        node_parity_script = _step_by_id(self.doc, "test", "node_parity")["run"]
+        with tempfile.TemporaryDirectory() as td:
+            ws, log, stub_bin = Path(td) / "ws", Path(td) / "calls.log", Path(td) / "bin"
+            (ws / "clients" / "go").mkdir(parents=True)
+            _write_exec(ws / "scripts" / "dev-env.sh", f'#!/usr/bin/env bash\nprintf "DEV_ENV|%s|%s|%s\\n" "${{RUBIN_GO_ONLY:-UNSET}}" "${{RUBIN_P2P_INTEROP:-UNSET}}" "$*" >> "{log}"\nif [[ "$*" == *"TestCanonicalBlockRelayFixtureRows"* ]]; then printf "%s\\n" "${{RELAY_EVENT}}"; fi\n')
+            _write_exec(ws / "scripts" / "security" / "precheck.sh", f'#!/usr/bin/env bash\nprintf "PRECHECK|%s|%s\\n" "${{RUBIN_GO_ONLY:-UNSET}}" "$*" >> "{log}"\n')
+            _write_exec(ws / "scripts" / "node-runtime-total-parity-gate.sh", f'#!/usr/bin/env bash\nprintf "NODE_PARITY|%s\\n" "${{RUBIN_GO_ONLY:-UNSET}}" >> "{log}"\n')
+            _write_exec(stub_bin / "go", f'#!/usr/bin/env bash\nprintf "GO|%s\\n" "$*" >> "{log}"\nif [[ "$*" == *"TestCanonicalBlockRelayFixtureRows"* ]]; then printf "%s\\n" "${{RELAY_EVENT}}"; fi\n')
+
+            base_env = {**os.environ, "PATH": f"{stub_bin}:{os.environ['PATH']}", "RUBIN_GO_ONLY": "1", "RUBIN_P2P_INTEROP": "1"}
+            base_env.pop("RUBIN_SPEC_ROOT", None)
+            self.assertEqual(_run_bash(precheck_script, cwd=ws, env={**base_env, "GO_ONLY": "true"}).returncode, 0)
+            self.assertEqual(_run_bash(precheck_script, cwd=ws, env={**base_env, "GO_ONLY": "false"}).returncode, 0)
+            self.assertEqual(_run_bash(node_parity_script, cwd=ws, env={**base_env, "GO_ONLY": "true"}).returncode, 0)
+
+            pass_ev = json.dumps({"Action": "pass", "Test": "TestCanonicalBlockRelayFixtureRows"}, allow_nan=False)
+            skip_ev = json.dumps({"Action": "skip", "Test": "TestCanonicalBlockRelayFixtureRows"}, allow_nan=False)
+            self.assertEqual(_run_bash(go_tests_script, cwd=ws, env={**base_env, "GO_ONLY": "true", "RUBIN_SPEC_ROOT": str(ws), "RELAY_EVENT": pass_ev}).returncode, 0)
+            self.assertEqual(_run_bash(go_tests_script, cwd=ws, env={**base_env, "GO_ONLY": "true", "RELAY_EVENT": skip_ev}).returncode, 0)
+            self.assertNotEqual(_run_bash(go_tests_script, cwd=ws, env={**base_env, "GO_ONLY": "true", "RUBIN_SPEC_ROOT": str(ws), "RELAY_EVENT": skip_ev}).returncode, 0)
+            self.assertEqual(_run_bash(go_tests_script, cwd=ws, env={**base_env, "GO_ONLY": "false", "RELAY_EVENT": skip_ev}).returncode, 0)
+
+            lines = log.read_text(encoding="utf-8").splitlines()
+            self.assertIn("DEV_ENV|UNSET|UNSET|--go -- scripts/security/precheck.sh --ci", lines)
+            self.assertIn("PRECHECK|UNSET|--ci", lines)
+            self.assertIn("DEV_ENV|UNSET|UNSET|--go -- bash scripts/node-runtime-total-parity-gate.sh", lines)
+            self.assertIn("DEV_ENV|UNSET|UNSET|--go -- go -C clients/go test -count=1 -skip ^(TestRubinConsensusCLI_RustParity_SeedRequests|FuzzRubinConsensusCLI_RustParity_(MerkleRoots|ParseTx|Sighash))$ ./...", lines)
+            self.assertIn("GO|test ./...", lines)
+
+    def test_policy_go_route_script_classification_and_fail_closed(self) -> None:
+        go_route_script = _step_by_id(self.doc, "policy", "go_route")["run"]
+        self.assertIn(LEGACY_SELECTOR_BLOB, go_route_script)
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            _git(repo, "init", "-q")
+            base_sha = _commit_files(repo, {"tools/ci_test_relevance.py": SELECTOR_PATH.read_text(encoding="utf-8"), "clients/go/go.mod": "module example.com/go\n", "clients/go/node/a.go": "package node\n", "clients/rust/lib.rs": "pub fn x() {}\n"}, "base")
+            head_go = _commit_files(repo, {"clients/go/node/a.go": "package node\n// go edit\n"}, "go")
+            _git(repo, "checkout", "-q", base_sha)
+            head_mix = _commit_files(repo, {"clients/go/node/a.go": "package node\n// mix\n", "clients/rust/lib.rs": "pub fn y() {}\n"}, "mix")
+            merge_sha = _commit_files(repo, {"README.md": "integration\n"}, "merge")
+            common = {**os.environ, "RUNNER_TEMP": td, "EVENT_NAME": "pull_request", "REPO_FULL_NAME": "2tbmz9y2xt-lang/rubin-protocol", "EVENT_SHA": merge_sha, "PR_BASE_REF": "main", "PR_BASE_SHA": base_sha, "PR_HEAD_REPO": "2tbmz9y2xt-lang/rubin-protocol"}
+
+            out_go, out_mix, out_fork = Path(td) / "go.out", Path(td) / "mix.out", Path(td) / "fork.out"
+            self.assertEqual(_run_bash(go_route_script, cwd=repo, env={**common, "PR_HEAD_SHA": head_go, "GITHUB_OUTPUT": str(out_go)}).returncode, 0)
+            kv_go = _parse_kv_output(out_go)
+            self.assertEqual((kv_go["go_only"], kv_go["head_sha"], kv_go["event_sha"], _git(repo, "rev-parse", "HEAD")), ("true", head_go, merge_sha, head_go))
+
+            _git(repo, "checkout", "--detach", "-q", merge_sha)
+            self.assertEqual(_run_bash(go_route_script, cwd=repo, env={**common, "PR_HEAD_SHA": head_mix, "GITHUB_OUTPUT": str(out_mix)}).returncode, 0)
+            self.assertEqual((_parse_kv_output(out_mix)["go_only"], _git(repo, "rev-parse", "HEAD")), ("false", merge_sha))
+            self.assertEqual(_run_bash(go_route_script, cwd=repo, env={**common, "PR_HEAD_SHA": head_go, "PR_HEAD_REPO": "fork/rubin-protocol", "GITHUB_OUTPUT": str(out_fork)}).returncode, 0)
+            self.assertEqual(_parse_kv_output(out_fork)["go_only"], "false")
+            self.assertNotEqual(_run_bash(go_route_script, cwd=repo, env={**common, "PR_BASE_SHA": merge_sha, "PR_HEAD_SHA": head_go, "GITHUB_OUTPUT": str(Path(td) / "bad.out")}).returncode, 0)
+
+            _git(repo, "checkout", "--detach", "-q", base_sha)
+            broken_base = _commit_files(repo, {"tools/ci_test_relevance.py": "raise SystemExit(1)\n"}, "broken")
+            broken_head = _commit_files(repo, {"clients/go/node/a.go": "package node\n// broken\n"}, "broken head")
+            self.assertNotEqual(_run_bash(go_route_script, cwd=repo, env={**common, "PR_BASE_SHA": broken_base, "PR_HEAD_SHA": broken_head, "GITHUB_OUTPUT": str(Path(td) / "broken.out")}).returncode, 0)
+
+    def test_policy_go_route_recognizes_legacy_selector_blob(self) -> None:
+        if subprocess.run(["git", "cat-file", "-e", LEGACY_SELECTOR_BLOB], cwd=REPO_ROOT, check=False).returncode != 0:
+            self.skipTest("legacy selector blob absent from shallow clone")
+        legacy_bytes = subprocess.run(["git", "cat-file", "blob", LEGACY_SELECTOR_BLOB], cwd=REPO_ROOT, stdout=subprocess.PIPE, check=True).stdout
+        go_route_script = _step_by_id(self.doc, "policy", "go_route")["run"]
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            _git(repo, "init", "-q")
+            sel = repo / "tools" / "ci_test_relevance.py"
+            sel.parent.mkdir(parents=True, exist_ok=True)
+            sel.write_bytes(legacy_bytes)
+            _git(repo, "add", "tools/ci_test_relevance.py")
+            base_sha = _commit_files(repo, {"clients/go/go.mod": "module example.com/go\n", "clients/go/node/a.go": "package node\n"}, "legacy")
+            self.assertEqual(_git(repo, "rev-parse", f"{base_sha}:tools/ci_test_relevance.py"), LEGACY_SELECTOR_BLOB)
+            head_sha = _commit_files(repo, {"clients/go/node/a.go": "package node\n// edit\n"}, "go edit")
+            out_legacy = Path(td) / "legacy.out"
+            env = {**os.environ, "RUNNER_TEMP": td, "EVENT_NAME": "pull_request", "REPO_FULL_NAME": "2tbmz9y2xt-lang/rubin-protocol", "EVENT_SHA": head_sha, "PR_BASE_REF": "main", "PR_BASE_SHA": base_sha, "PR_HEAD_SHA": head_sha, "PR_HEAD_REPO": "2tbmz9y2xt-lang/rubin-protocol", "GITHUB_OUTPUT": str(out_legacy)}
+            proc = _run_bash(go_route_script, cwd=repo, env=env)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(_parse_kv_output(out_legacy)["go_only"], "false")
+
+
+if __name__ == "__main__":
+    unittest.main()

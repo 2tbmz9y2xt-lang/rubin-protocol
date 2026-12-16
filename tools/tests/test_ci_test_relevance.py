@@ -1,12 +1,71 @@
+import io
+import os
 import subprocess
+import sys
+import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 from tools import ci_test_relevance as subject
 
 
+BASE_OID = "a" * 40
+HEAD_OID = "b" * 40
+
+
 def diff(*records):
     return b"".join(b"\0".join(item.encode() for item in record) + b"\0" for record in records)
+
+
+def tree_bytes(entries: dict[str, str]) -> bytes:
+    oid = "0" * 40
+    return b"".join(f"{mode} {'commit' if mode == '160000' else 'blob'} {oid}\t{path}\0".encode("utf-8") for path, mode in sorted(entries.items()))
+
+def _rev_parse_reply(target: str, head_oid: str, codes: tuple[int, int, int]) -> tuple[int, bytes]:
+    if target.startswith(BASE_OID):
+        return codes[0], f"{BASE_OID}\n".encode()
+    if target.startswith(HEAD_OID):
+        return codes[1], f"{HEAD_OID}\n".encode()
+    return codes[2], f"{head_oid}\n".encode()
+
+def go_runner(
+    payload=b"M\0clients/go/node/a.go\0", *, tree_b: dict[str, str] | None = None, tree_h: dict[str, str] | None = None,
+    head_oid: str = HEAD_OID, base_code: int = 0, head_code: int = 0, checkout_code: int = 0,
+    ancestor_code: int = 0, status_code: int = 0, status_out: bytes = b"", diff_code: int = 0, ls_b_code: int = 0, ls_h_code: int = 0,
+):
+    default_tree = {"clients/go/go.mod": "100644", "conformance/go.mod": "100644", "clients/go/node/a.go": "100644"}
+    tb, th = (default_tree if tree_b is None else tree_b), (default_tree if tree_h is None else tree_h)
+    rev_codes = (base_code, head_code, checkout_code)
+
+    def run(command, **_kwargs):
+        sub = command[1]
+        if sub == "rev-parse":
+            code, out = _rev_parse_reply(command[-1], head_oid, rev_codes)
+        elif sub == "merge-base":
+            code, out = ancestor_code, b""
+        elif sub == "status":
+            code, out = status_code, status_out
+        elif sub == "ls-tree":
+            code, out = (ls_b_code, tree_bytes(tb)) if command[-1] == BASE_OID else (ls_h_code, tree_bytes(th))
+        else:
+            code, out = diff_code, payload
+        return subprocess.CompletedProcess(command, code, out, b"")
+
+    return run
+
+def git_run(repo: Path, *args: str) -> str:
+    cmd = ["git", "-c", "commit.gpgsign=false", "-c", "user.name=Test", "-c", "user.email=t@example.com", *args]
+    return subprocess.run(cmd, cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True).stdout.strip()
+
+def commit_file(repo: Path, rel: str, content: str, msg: str) -> str:
+    path = repo / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    git_run(repo, "add", rel)
+    git_run(repo, "commit", "-m", msg)
+    return git_run(repo, "rev-parse", "HEAD")
 
 
 def runner(payload=b"M\0docs/readme.md\0", *, verify_code=0, ancestor_code=0, diff_code=0):
@@ -115,25 +174,179 @@ class TestRelevanceTests(unittest.TestCase):
         job = workflow.split("\n  test:\n", 1)[1].split("\n  go_race_node:", 1)[0]
         steps = job.split("\n      - ")[1:]
         gate = "steps.test_gate.outputs.run_test == 'true'"
+        dual_gate = gate + " && needs.policy.outputs.go_only != 'true'"
+        go_gate = gate + " && needs.policy.outputs.go_only == 'true'"
         self.assertIn("\n    env:\n      PYTHONSAFEPATH: '1'\n", job)
         self.assertIn("\n        with:\n          fetch-depth: 0\n", steps[0])
-        self.assertEqual(steps[1].splitlines()[:5], ["name: Classify test relevance", "        id: test_gate", "        env:", "          RUBIN_TEST_RELEVANCE_BASE_SHA: ${{ github.event.pull_request.base.sha }}", "        run: python3 tools/ci_test_relevance.py"])
+        self.assertIn("needs.policy.outputs.go_only == 'true' && needs.policy.outputs.head_sha", steps[0])
+        self.assertEqual(
+            steps[1].splitlines()[:5],
+            [
+                "name: Classify test relevance",
+                "        id: test_gate",
+                "        env:",
+                "          RUBIN_TEST_RELEVANCE_BASE_SHA: ${{ github.event.pull_request.base.sha }}",
+                "        run: python3 tools/ci_test_relevance.py",
+            ],
+        )
         self.assertTrue(steps[2].startswith("name: Strict JSON parse (tracked)\n"))
         self.assertNotIn("\n        if:", steps[1])
         self.assertNotIn("\n        if:", steps[2])
         self.assertTrue(workflow.startswith("name: ci\non:\n  push:\n    branches: [ main ]\n  pull_request:\n"))
-        self.assertEqual(len(steps), 28)
+        self.assertEqual(len(steps), 33)
         self.assertEqual(workflow.count("RUBIN_FORMAL_DEPLOY_KEY"), 4)
         self.assertEqual(workflow.count("RUBIN_SPEC_ROOT"), 2)
         trusted = gate + " && github.repository == '2tbmz9y2xt-lang/rubin-protocol' && github.actor == '2tbmz9y2xt-lang' && github.triggering_actor == '2tbmz9y2xt-lang' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == '2tbmz9y2xt-lang'))"
-        self.assertEqual(steps[3].splitlines(), [f"if: {trusted}", '        env: {RUBIN_FORMAL_DEPLOY_KEY: "${{ secrets.RUBIN_FORMAL_DEPLOY_KEY }}"}', "        run: |", '          key="$(mktemp)"; trap \'rm -f "$key"\' EXIT', "          printf '%s\\n' \"$RUBIN_FORMAL_DEPLOY_KEY\" > \"$key\"", '          test "$(ssh-keygen -y -f "$key" | awk \'{print $1, $2}\')" = \'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINvdTwflUW8AaJ7VkIOwURD5MQcmn5JCZtD3geiYFSqZ\''])
-        self.assertEqual(steps[4].splitlines(), [f"if: {trusted}", "        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", '        with: {repository: 2tbmz9y2xt-lang/rubin-spec, ref: 991df8ea2f44b79446506bbd51ad6c8c97467a4d, path: .ci/rubin-spec, sparse-checkout: conformance/CV-P2P-CANONICAL-BLOCK-RELAY.json, sparse-checkout-cone-mode: false, ssh-key: "${{ secrets.RUBIN_FORMAL_DEPLOY_KEY }}", persist-credentials: false}'])
-        self.assertEqual(steps[5].splitlines(), [f"if: {trusted}", "        run: |", "          echo '1655fb765d696df6fd81a606bf8be86d09143aa7ed5379434a16d9c0c5e60576  .ci/rubin-spec/conformance/CV-P2P-CANONICAL-BLOCK-RELAY.json' | sha256sum -c -", '          echo "RUBIN_SPEC_ROOT=${GITHUB_WORKSPACE}/.ci/rubin-spec" >> "$GITHUB_ENV"'])
-        self.assertEqual(steps[18].splitlines(), ["name: Go tests", f"        if: {gate}", "        run: |", "          cd clients/go", "          set -o pipefail", "          go test -json ./node/p2p -run '^TestCanonicalBlockRelayFixtureRows$' -count=1 | awk -v require_pass=\"${RUBIN_SPEC_ROOT:+1}\" '{print} /\"Action\":\"pass\"/ && /\"Test\":\"TestCanonicalBlockRelayFixtureRows\"/ {passed=1} /\"Action\":\"skip\"/ && /\"Test\":\"TestCanonicalBlockRelayFixtureRows\"/ {skipped=1} END {exit require_pass ? !passed : !skipped}'", "          go test ./..."])
-        for step in steps[6:]:
-            self.assertEqual([line.strip() for line in step.splitlines() if line.startswith("        if:")], [f"if: {gate}"], step)
+        self.assertEqual(steps[3].splitlines(), ["id: relay_key", f"        if: {trusted}", '        env: {RUBIN_FORMAL_DEPLOY_KEY: "${{ secrets.RUBIN_FORMAL_DEPLOY_KEY }}"}', "        run: |", '          key="$(mktemp)"; trap \'rm -f "$key"\' EXIT', "          printf '%s\\n' \"$RUBIN_FORMAL_DEPLOY_KEY\" > \"$key\"", '          test "$(ssh-keygen -y -f "$key" | awk \'{print $1, $2}\')" = \'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINvdTwflUW8AaJ7VkIOwURD5MQcmn5JCZtD3geiYFSqZ\''])
+        self.assertEqual(steps[4].splitlines(), ["id: relay_checkout", f"        if: {trusted}", "        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", '        with: {repository: 2tbmz9y2xt-lang/rubin-spec, ref: 991df8ea2f44b79446506bbd51ad6c8c97467a4d, path: .ci/rubin-spec, sparse-checkout: conformance/CV-P2P-CANONICAL-BLOCK-RELAY.json, sparse-checkout-cone-mode: false, ssh-key: "${{ secrets.RUBIN_FORMAL_DEPLOY_KEY }}", persist-credentials: false}'])
+        self.assertEqual(steps[5].splitlines(), ["id: relay_sha256", f"        if: {trusted}", "        run: |", "          echo '1655fb765d696df6fd81a606bf8be86d09143aa7ed5379434a16d9c0c5e60576  .ci/rubin-spec/conformance/CV-P2P-CANONICAL-BLOCK-RELAY.json' | sha256sum -c -", '          echo "RUBIN_SPEC_ROOT=${GITHUB_WORKSPACE}/.ci/rubin-spec" >> "$GITHUB_ENV"'])
+        self.assertIn("TestCanonicalBlockRelayFixtureRows", steps[18])
+        self.assertIn("-skip '^(TestRubinConsensusCLI_RustParity_SeedRequests|FuzzRubinConsensusCLI_RustParity_(MerkleRoots|ParseTx|Sighash))$'", steps[18])
+        allowed_ifs = {f"if: {gate}", f"if: {dual_gate}", f"if: {go_gate}"}
+        for step in steps[6:-1]:
+            ifs = [line.strip() for line in step.splitlines() if line.startswith("        if:")]
+            self.assertEqual(len(ifs), 1, step)
+            self.assertIn(ifs[0], allowed_ifs, step)
+        self.assertIn("id: summary", steps[-1])
+        self.assertIn("if: always()", steps[-1])
         setup_node = next(step for step in steps if "uses: actions/setup-node@" in step)
         self.assertIn("\n          package-manager-cache: false\n", setup_node)
+
+
+class TestGoRouteSelectionTests(unittest.TestCase):
+    def test_go_only_and_single_companion_group_select_go_route(self):
+        base_tree = {
+            "clients/go/go.mod": "100644", "conformance/go.mod": "100644", "clients/go/node/mempool.go": "100644",
+            "clients/go/cmd/rubin-node/main.go": "100644", "clients/go/node/old_test.go": "100644",
+            "scripts/devnet-smoke.sh": "100755", "rubin-formal/RubinFormal/Conformance/CVMempoolVectors.lean": "100644", "proof_coverage.json": "100644",
+        }
+        head_tree = {k: v for k, v in base_tree.items() if k != "clients/go/node/old_test.go"}
+        head_tree["conformance/helper.go"] = "100644"
+        cases = (
+            ("pull_request", diff(("M", "clients/go/node/mempool.go"))),
+            ("pull_request", diff(("M", "clients/go/cmd/rubin-node/main.go"))),
+            ("pull_request", diff(("A", "conformance/helper.go"))),
+            ("pull_request", diff(("D", "clients/go/node/old_test.go"))),
+            ("pull_request", diff(("M", "clients/go/node/mempool.go"), ("M", "scripts/devnet-smoke.sh"))),
+            ("pull_request", diff(("M", "clients/go/node/mempool.go"), ("M", "rubin-formal/RubinFormal/Conformance/CVMempoolVectors.lean"))),
+            ("pull_request", diff(("M", "clients/go/node/mempool.go"), ("M", "proof_coverage.json"))),
+            ("local_candidate", diff(("M", "clients/go/node/mempool.go"))),
+        )
+        for event, payload in cases:
+            with self.subTest(event=event, payload=payload):
+                res = subject.decide_go_route(event, BASE_OID, HEAD_OID, go_runner(payload, tree_b=base_tree, tree_h=head_tree), lambda _p: False)
+                self.assertEqual((res.valid, res.go_only), (True, True))
+
+    def test_companion_only_mixed_groups_lookalikes_and_rust_rename_copy_stay_dual(self):
+        tree = {
+            "clients/go/go.mod": "100644", "conformance/go.mod": "100644", "clients/go/node/a.go": "100644",
+            "clients/rust/src/a.rs": "100644", "scripts/devnet-smoke.sh": "100755", "proof_coverage.json": "100644",
+            "clients/go2/x.go": "100644", "conformance2/x.go": "100644", "clients/go/x.go.bak": "100644",
+            "clients/go/.go": "100644", ".github/workflows/ci.yml": "100644",
+        }
+        cases = (
+            ("pull_request", diff(("M", "scripts/devnet-smoke.sh"))),
+            ("pull_request", diff(("M", "proof_coverage.json"))),
+            ("pull_request", diff(("M", "clients/go/node/a.go"), ("M", "scripts/devnet-smoke.sh"), ("M", "proof_coverage.json"))),
+            ("pull_request", diff(("R100", "clients/rust/src/a.rs", "clients/go/node/a.go"))),
+            ("pull_request", diff(("C100", "clients/rust/src/a.rs", "clients/go/node/a.go"))),
+            ("pull_request", diff(("M", "clients/go/node/a.go"), ("M", ".github/workflows/ci.yml"))),
+            ("pull_request", diff(("M", "clients/go/node/a.go"), ("M", "clients/go/go.mod"))),
+            ("pull_request", diff(("M", "clients/go2/x.go"))),
+            ("pull_request", diff(("M", "conformance2/x.go"))),
+            ("pull_request", diff(("M", "clients/go/x.go.bak"))),
+            ("pull_request", diff(("M", "clients/go/.go"))),
+            ("local_candidate", diff(("M", "clients/go/node/a.go"), ("M", "clients/rust/src/a.rs"))),
+        )
+        for event, payload in cases:
+            with self.subTest(event=event, payload=payload):
+                res = subject.decide_go_route(event, BASE_OID, HEAD_OID, go_runner(payload, tree_b=tree, tree_h=tree), lambda _p: False)
+                self.assertEqual((res.valid, res.go_only), (True, False))
+
+    def test_type_change_symlink_gitlink_nested_module_and_delegating_config_stay_dual(self):
+        base = {"clients/go/go.mod": "100644", "conformance/go.mod": "100644", "clients/go/node/a.go": "100644"}
+        cases = (
+            (diff(("T", "clients/go/node/a.go")), base, {**base, "clients/go/node/a.go": "120000"}, lambda _p: False),
+            (diff(("M", "clients/go/node/a.go")), base, {**base, "clients/go/node/a.go": "120000"}, lambda _p: False),
+            (diff(("M", "clients/go/node/a.go"), ("A", "clients/go/sub")), base, {**base, "clients/go/sub": "160000"}, lambda _p: False),
+            (diff(("M", "clients/go/node/a.go")), base, {**base, "clients/go/sub/go.mod": "100644"}, lambda _p: False),
+            (diff(("M", "clients/go/node/a.go")), {"clients/go/node/a.go": "100644"}, {"clients/go/node/a.go": "100644"}, lambda _p: False),
+            (diff(("M", "clients/go/node/a.go")), base, base, lambda p: p == "go.work"),
+        )
+        for payload, tb, th, present in cases:
+            with self.subTest(payload=payload):
+                res = subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(payload, tree_b=tb, tree_h=th), present)
+                self.assertEqual((res.valid, res.go_only), (True, False))
+
+    def test_invalid_proof_aborts_and_non_pr_events_stay_dual(self):
+        for event in ("push", "schedule", "workflow_dispatch"):
+            res = subject.decide_go_route(event, "", "", go_runner(), lambda _p: False)
+            self.assertEqual((res.valid, res.go_only), (True, False))
+        invalid_cases = (
+            subject.decide_go_route("", BASE_OID, HEAD_OID, go_runner(), lambda _p: False),
+            subject.decide_go_route("BAD!", BASE_OID, HEAD_OID, go_runner(), lambda _p: False),
+            subject.decide_go_route("pull_request", "short", HEAD_OID, go_runner(), lambda _p: False),
+            subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(base_code=1), lambda _p: False),
+            subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(head_code=1), lambda _p: False),
+            subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(head_oid=BASE_OID), lambda _p: False),
+            subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(ancestor_code=1), lambda _p: False),
+            subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(status_out=b" M clients/go/node/a.go\0"), lambda _p: False),
+            subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(diff_code=1), lambda _p: False),
+            subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(b""), lambda _p: False),
+            subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(b"M\0../escape.go\0"), lambda _p: False),
+            subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(ls_h_code=1), lambda _p: False),
+            subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(diff(("M", "clients/go/missing.go"))), lambda _p: False),
+        )
+        for idx, res in enumerate(invalid_cases):
+            with self.subTest(case=idx):
+                self.assertEqual((res.valid, res.go_only), (False, False))
+
+    def test_cli_unknown_option_and_missing_output_exit_codes(self):
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(subject.main(["--unknown"]), 2)
+        with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": ""}, clear=False), redirect_stderr(io.StringIO()):
+            self.assertEqual(subject.main(["--go-route"]), 1)
+
+    def test_real_git_repository_go_route_cli_end_to_end(self):
+        script = Path(__file__).resolve().parents[1] / "ci_test_relevance.py"
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            git_run(repo, "init", "-q")
+            commit_file(repo, "clients/go/go.mod", "module example.com/go\n", "init mod")
+            base = commit_file(repo, "clients/go/node/a.go", "package node\n", "base")
+            head = commit_file(repo, "clients/go/node/a.go", "package node\n// change\n", "go change")
+            out_ok, out_local, out_dirty, out_mm = Path(td) / "ok.out", Path(td) / "local.out", Path(td) / "dirty.out", Path(td) / "mm.out"
+            env = {**os.environ, "GITHUB_EVENT_NAME": "pull_request", "RUBIN_TEST_RELEVANCE_BASE_SHA": base, "RUBIN_TEST_RELEVANCE_HEAD_SHA": head, "GITHUB_OUTPUT": str(out_ok)}
+            self.assertEqual(subprocess.run([sys.executable, "-I", str(script), "--go-route"], cwd=repo, env=env, capture_output=True, text=True, check=False).returncode, 0)
+            self.assertEqual(out_ok.read_text(encoding="utf-8"), "go_only=true\n")
+            self.assertEqual(subprocess.run([sys.executable, "-I", str(script), "--go-route"], cwd=repo, env={**env, "GITHUB_EVENT_NAME": "local_candidate", "GITHUB_OUTPUT": str(out_local)}, capture_output=True, text=True, check=False).returncode, 0)
+            self.assertEqual(out_local.read_text(encoding="utf-8"), "go_only=true\n")
+            (repo / "untracked.txt").write_text("dirty\n", encoding="utf-8")
+            self.assertEqual(subprocess.run([sys.executable, "-I", str(script), "--go-route"], cwd=repo, env={**env, "GITHUB_OUTPUT": str(out_dirty)}, capture_output=True, text=True, check=False).returncode, 1)
+            self.assertFalse(out_dirty.exists())
+            (repo / "untracked.txt").unlink()
+            git_run(repo, "checkout", "--detach", base)
+            self.assertEqual(subprocess.run([sys.executable, "-I", str(script), "--go-route"], cwd=repo, env={**env, "GITHUB_OUTPUT": str(out_mm)}, capture_output=True, text=True, check=False).returncode, 1)
+            self.assertFalse(out_mm.exists())
+
+    def test_real_git_rename_from_rust_emits_dual(self):
+        script = Path(__file__).resolve().parents[1] / "ci_test_relevance.py"
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            git_run(repo, "init", "-q")
+            commit_file(repo, "clients/go/go.mod", "module example.com/go\n", "mod")
+            base = commit_file(repo, "clients/rust/src/a.rs", "fn main() {}\n", "rust")
+            (repo / "clients/go/node").mkdir(parents=True, exist_ok=True)
+            git_run(repo, "mv", "clients/rust/src/a.rs", "clients/go/node/a.go")
+            git_run(repo, "commit", "-m", "rename rust to go")
+            head, out_file = git_run(repo, "rev-parse", "HEAD"), Path(td) / "rename.out"
+            env = {**os.environ, "GITHUB_EVENT_NAME": "pull_request", "RUBIN_TEST_RELEVANCE_BASE_SHA": base, "RUBIN_TEST_RELEVANCE_HEAD_SHA": head, "GITHUB_OUTPUT": str(out_file)}
+            self.assertEqual(subprocess.run([sys.executable, "-I", str(script), "--go-route"], cwd=repo, env=env, capture_output=True, text=True, check=False).returncode, 0)
+            self.assertEqual(out_file.read_text(encoding="utf-8"), "go_only=false\n")
+            with redirect_stdout(io.StringIO()):
+                self.assertTrue(subject.decide("pull_request", base, runner(b"invalid"), lambda _p: False).run_test)
 
 
 if __name__ == "__main__":
