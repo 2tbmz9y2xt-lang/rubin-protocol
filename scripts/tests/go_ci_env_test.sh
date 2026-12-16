@@ -469,6 +469,13 @@ if fault == "sigterm_ro" and bn == "datadir-mode-0500":
     sys.exit(0)
 if fault == "mutate_datadir" and bn == "healthy":
     P(dd, "mutated.tmp").write_text("x", encoding="utf-8")
+if bn == "hardlinked-chainstate":
+    csf = P(dd, "chainstate.json")
+    wlf = P(dd).parent / "hardlink-witness" / "chainstate.link"
+    if not csf.exists() or not wlf.exists() or wlf.is_symlink() or os.lstat(csf).st_nlink != 2 or not os.path.samefile(csf, wlf):
+        sys.exit(98)
+    if fault == "mutate_witness":
+        wlf.rename(wlf.with_name("chainstate.link.moved"))
 cid = "88f8a9acdeeb902e27aa2fdcb8c46ecf818bf68dec5273ec1bcc5084e2333103"
 if opts.get("--genesis-file"):
     raw = json.loads(P(opts["--genesis-file"]).read_text(encoding="utf-8"))["chain_id_hex"].strip()
@@ -500,7 +507,7 @@ PY
   assert_eq "${LAST_RC}" "0" "go-mode dry-run baseline exit status"; assert_eq "$(cat "${DRY_BUILD_LOG}")" "go|go" "go-mode dry-run build log"
   row_count="$(grep -Ec '^PASS  .+exit=0' <<<"${LAST_OUT}")"; assert_eq "${row_count}" "25" "go-mode dry-run row count"
   assert_contains "${LAST_OUT}" "PASS: Go --dry-run profile" "go-mode dry-run pass banner"; assert_not_contains "${LAST_OUT}" "Go/Rust --dry-run parity" "go-mode dry-run omits dual banner"
-  for spec in "bad_tip_absent|absent-chainstate: go projection differs" "bad_tip_stale|stale-chainstate: go projection differs" "sort_peers|f3-peers-csv-first: go projection differs" "mutate_datadir|healthy-run-1: go --dry-run mutated" "bad_cs_json|expectation error: failed to read store envelope" "bad_cs_b64|expectation error: invalid store payload"; do
+  for spec in "bad_tip_absent|absent-chainstate: go projection differs" "bad_tip_stale|stale-chainstate: go projection differs" "sort_peers|f3-peers-csv-first: go projection differs" "mutate_datadir|healthy-run-1: go --dry-run mutated" "bad_cs_json|expectation error: failed to read store envelope" "bad_cs_b64|expectation error: invalid store payload" "mutate_witness|hardlinked chainstate lost its bytes, inode or link count"; do
     fault="${spec%%|*}"; need="${spec#*|}"; run_dry_run_box "${art_dir}" "${fault}" "${DEV_ENV}" --go -- "${dry_script}"
     assert_eq "${LAST_RC}" "1" "fault ${fault} exit status"; assert_contains "${LAST_ERR}" "${need}" "fault ${fault} stderr"; assert_not_contains "${LAST_ERR}" "Traceback" "fault ${fault} omits traceback"; assert_not_contains "${LAST_OUT}" "PASS: Go --dry-run profile" "fault ${fault} omits pass banner"
   done
