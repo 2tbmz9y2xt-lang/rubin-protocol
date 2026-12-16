@@ -18,6 +18,12 @@
 # artifacts on success (they are always preserved on failure).
 set -euo pipefail
 
+case "${RUBIN_GO_ONLY:-}" in
+  "") RUBIN_GO_ONLY_MODE=0; IMPLS=(go rust) ;;
+  1) RUBIN_GO_ONLY_MODE=1; IMPLS=(go) ;;
+  *) printf 'ERROR: invalid RUBIN_GO_ONLY value: %s\n' "${RUBIN_GO_ONLY}" >&2; exit 2 ;;
+esac
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEV_ENV="${REPO_ROOT}/scripts/dev-env.sh"
 
@@ -66,9 +72,13 @@ fail() {
 # Rows the contract allows to be skipped (uid 0, no symlink support). The final
 # summary must name them rather than claim every row held.
 SKIPPED_ROWS=()
+COMPLETED_ROWS=()
+OBSERVED_ROWS=()
+record_skip() { SKIPPED_ROWS+=("$1"); OBSERVED_ROWS+=("$1"); }
 
 SNAPSHOT_PY="${ART}/snapshot_datadir.py"
 PROJECT_PY="${ART}/project_dry_run.py"
+EXPECT_PY="${ART}/expect_dry_run.py"
 
 cat >"${SNAPSHOT_PY}" <<'PY'
 """Exact filesystem snapshot of one datadir, as defined by the RUB-1083 contract.
@@ -301,25 +311,133 @@ out = [
 sys.stdout.write("".join("{}={}\n".format(key, value) for key, value in out))
 PY
 
+cat >"${EXPECT_PY}" <<'PY'
+"""Independent 20-field dry-run expectation derived from pre-run inputs."""
+import base64
+import json
+import os
+import re
+import sys
+
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
+UINT = re.compile(r"^(0|[1-9][0-9]*)$")
+DEFAULT_CID = "88f8a9acdeeb902e27aa2fdcb8c46ecf818bf68dec5273ec1bcc5084e2333103"
+VFLAGS = {"--network", "--datadir", "--genesis-file", "--bind", "--peers", "--max-peers", "--rpc-bind", "--mine-address", "--mine-blocks", "--pv-mode", "--pv-shadow-max"}
+
+
+def die(msg):
+    sys.stderr.write("expectation error: {}\n".format(msg))
+    raise SystemExit(1)
+
+
+def load_json(path, label):
+    try:
+        with open(path, "rb") as fh:
+            return json.load(fh)
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+        die("failed to read {}: {}".format(label, exc))
+
+
+def unwrap(path):
+    env = load_json(path, "store envelope {}".format(path))
+    if (not isinstance(env, dict) or isinstance(env.get("version"), bool)
+            or env.get("version") != 1 or not isinstance(env.get("payload_b64"), str)):
+        die("invalid store envelope: {}".format(path))
+    try:
+        data = json.loads(base64.b64decode(env["payload_b64"], validate=True))
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+        die("invalid store payload {}: {}".format(path, exc))
+    if not isinstance(data, dict):
+        die("invalid store payload: {}".format(path))
+    return data
+
+
+if len(sys.argv) < 2:
+    die("missing datadir argument")
+opts = {"--network": "devnet", "--datadir": sys.argv[1], "--bind": "0.0.0.0:19111", "--max-peers": "64"}
+argv, peer_items, i = sys.argv[2:], [], 0
+while i < len(argv):
+    tok = argv[i]
+    if tok in ("--dry-run", "--mine-exit") or tok.startswith(("--dry-run=", "--mine-exit=")):
+        i += 1
+        continue
+    if tok.startswith("--") and "=" in tok:
+        flag, val = tok.split("=", 1)
+        i += 1
+    elif i + 1 < len(argv):
+        flag, val, i = tok, argv[i + 1], i + 2
+    else:
+        die("missing value for {!r}".format(tok))
+    if flag == "--peer":
+        peer_items.append(val)
+    elif flag in VFLAGS:
+        opts[flag] = val
+    else:
+        die("unexpected flag: {!r}".format(flag))
+mp_raw = opts["--max-peers"]
+if not UINT.match(mp_raw) or len(mp_raw) > 18 or int(mp_raw) <= 0:
+    die("invalid --max-peers: {!r}".format(mp_raw))
+max_peers, datadir = int(mp_raw), opts["--datadir"]
+chain_id, gfile = DEFAULT_CID, opts.get("--genesis-file", "").strip()
+if gfile:
+    gdoc = load_json(gfile, "genesis file {}".format(gfile))
+    rcid = gdoc.get("chain_id_hex") if isinstance(gdoc, dict) else None
+    if not isinstance(rcid, str):
+        die("invalid chain_id_hex in {}".format(gfile))
+    cid = rcid.strip()
+    chain_id = (cid[2:] if cid.startswith(("0x", "0X")) else cid).lower()
+if not HEX64.match(chain_id):
+    die("invalid chain_id_hex: {!r}".format(chain_id))
+peers = list(dict.fromkeys(p for tok in [opts.get("--peers", "")] + peer_items for p in (x.strip() for x in tok.split(",")) if p))
+bs_path, bs_has_tip, bs_height, bs_hash = os.path.join(datadir, "blockstore", "index.json"), False, "<empty>", "<empty>"
+if os.path.exists(bs_path):
+    can = unwrap(bs_path).get("canonical")
+    if not isinstance(can, list):
+        die("invalid blockstore canonical list")
+    if can:
+        bs_has_tip, bs_height, bs_hash = True, str(len(can) - 1), can[-1]
+        if not isinstance(bs_hash, str) or not HEX64.match(bs_hash):
+            die("invalid blockstore tip_hash: {!r}".format(bs_hash))
+cs_path = os.path.join(datadir, "chainstate.json")
+cs_has_tip, cs_height, cs_utxos, cs_ag, cs_tip_raw = False, 0, 0, "0", "0" * 64
+if os.path.exists(cs_path):
+    cs = unwrap(cs_path)
+    cs_has_tip, cs_height, utxos, ag, cs_tip_raw = cs.get("has_tip"), cs.get("height"), cs.get("utxos"), cs.get("already_generated"), cs.get("tip_hash")
+    if not (isinstance(cs_has_tip, bool) and isinstance(cs_height, int) and not isinstance(cs_height, bool) and cs_height >= 0
+            and isinstance(utxos, list) and not isinstance(ag, bool) and isinstance(ag, (int, str)) and UINT.match(str(ag))
+            and isinstance(cs_tip_raw, str) and HEX64.match(cs_tip_raw)):
+        die("invalid chainstate payload")
+    cs_utxos, cs_ag = len(utxos), str(ag)
+cs_tip = "<absent>" if not bs_has_tip else (cs_tip_raw if cs_has_tip else "0" * 64)
+has_tip_tok = "true" if cs_has_tip else "false"
+pairs = (
+    ("json.network", opts["--network"].strip().lower()), ("json.data_dir", re.sub(r"^/+", "/", os.path.normpath(datadir))),
+    ("json.chain_id_hex", chain_id), ("json.bind_addr", opts["--bind"]),
+    ("json.peers", json.dumps(peers)), ("json.max_peers", str(max_peers)),
+    ("json.rpc_bind_addr", opts.get("--rpc-bind") or "<unset>"), ("json.mine_address", opts.get("--mine-address") or "<unset>"),
+    ("chainstate.has_tip", has_tip_tok), ("chainstate.height", str(cs_height)), ("chainstate.utxos", str(cs_utxos)),
+    ("chainstate.already_generated", cs_ag), ("chainstate.tip", cs_tip), ("blockstore.tip_height", bs_height),
+    ("blockstore.tip_hash", bs_hash), ("sync.header_request_has_from", has_tip_tok), ("sync.header_request_limit", "512"),
+    ("sync.ibd", "true"), ("p2p.peer_slots", str(max_peers)), ("p2p.connected", "0"),
+)
+sys.stdout.write("".join("{}={}\n".format(k, v) for k, v in pairs))
+PY
+
 GO_BIN="${ART}/rubin-node-go"
-RUST_BIN="${ART}/rubin-node-rust"
+RUST_BIN=""
 
 echo "Building the Go node from the current checkout"
-"${DEV_ENV}" -- go -C "${REPO_ROOT}/clients/go" build -o "${GO_BIN}" ./cmd/rubin-node
-echo "Building the Rust node from the current checkout"
-# The binary path comes from cargo's own machine-readable artifact event, not a
-# guessed `target/debug/` layout: under `CARGO_TARGET_DIR`, `build.target-dir`
-# or a configured target triple the guess either fails outright or — the
-# dangerous branch — copies a stale binary from an earlier build. Same pattern
-# as `scripts/devnet-rust-binary-soak.sh`.
-CARGO_BUILD_LOG="${ART}/cargo-build.jsonl"
-"${DEV_ENV}" -- cargo build --manifest-path "${REPO_ROOT}/clients/rust/Cargo.toml" \
-  -p rubin-node --message-format=json-render-diagnostics >"${CARGO_BUILD_LOG}"
-# Fail-closed: cargo routes JSON events to stdout and rendered diagnostics to
-# stderr, so a non-JSON line is contamination, and zero matching
-# compiler-artifact events means cargo never linked the binary we are about to
-# run. Both exit non-zero rather than falling back to a path guess.
-CARGO_RUST_BIN="$(python3 - "${CARGO_BUILD_LOG}" <<'PY'
+if [[ "${RUBIN_GO_ONLY_MODE}" == "1" ]]; then
+  "${DEV_ENV}" --go -- go -C "${REPO_ROOT}/clients/go" build -o "${GO_BIN}" ./cmd/rubin-node
+else
+  "${DEV_ENV}" -- go -C "${REPO_ROOT}/clients/go" build -o "${GO_BIN}" ./cmd/rubin-node
+  RUST_BIN="${ART}/rubin-node-rust"
+  echo "Building the Rust node from the current checkout"
+  # Binary path comes from cargo compiler-artifact output rather than a guessed layout.
+  CARGO_BUILD_LOG="${ART}/cargo-build.jsonl"
+  "${DEV_ENV}" -- cargo build --manifest-path "${REPO_ROOT}/clients/rust/Cargo.toml" \
+    -p rubin-node --message-format=json-render-diagnostics >"${CARGO_BUILD_LOG}"
+  CARGO_RUST_BIN="$(python3 - "${CARGO_BUILD_LOG}" <<'PY'
 import json
 import sys
 
@@ -348,9 +466,10 @@ if selected is None:
     raise SystemExit("no rubin-node bin artifact in the cargo build log")
 print(selected)
 PY
-)" || fail "cargo did not report a rubin-node executable (raw log: ${CARGO_BUILD_LOG})"
-[[ -x "${CARGO_RUST_BIN}" ]] || fail "cargo-reported executable is not executable: ${CARGO_RUST_BIN}"
-cp -- "${CARGO_RUST_BIN}" "${RUST_BIN}"
+  )" || fail "cargo did not report a rubin-node executable (raw log: ${CARGO_BUILD_LOG})"
+  [[ -x "${CARGO_RUST_BIN}" ]] || fail "cargo-reported executable is not executable: ${CARGO_RUST_BIN}"
+  cp -- "${CARGO_RUST_BIN}" "${RUST_BIN}"
+fi
 
 artifact() { printf '%s/%s.%s' "${ART}" "$1" "$2"; }
 
@@ -386,10 +505,15 @@ compare_row() {
   [[ "${seen}" == "1" && "${declared}" == "${datadir}" ]] ||
     fail "${label}: argv must name --datadir exactly once as ${datadir}, got ${seen} occurrence(s) naming ${declared:-<none>}"
 
-  for impl in go rust; do
+  if [[ "${RUBIN_GO_ONLY_MODE}" == "1" ]]; then
+    python3 "${EXPECT_PY}" "${datadir}" "${args[@]}" >"$(artifact "${label}" "go.expected")" || fail "${label}: failed to derive expected Go dry-run projection"
+  fi
+
+  for impl in "${IMPLS[@]}"; do
     case "${impl}" in
       go) bin="${GO_BIN}" ;;
-      *) bin="${RUST_BIN}" ;;
+      rust) bin="${RUST_BIN}" ;;
+      *) fail "${label}: unknown implementation: ${impl}" ;;
     esac
     before="$(artifact "${label}" "${impl}.snapshot.before")"
     after="$(artifact "${label}" "${impl}.snapshot.after")"
@@ -406,30 +530,26 @@ compare_row() {
 
   local go_rc rust_rc
   go_rc="$(cat "$(artifact "${label}" "go.exit")")"
-  rust_rc="$(cat "$(artifact "${label}" "rust.exit")")"
-  [[ "${go_rc}" == "${rust_rc}" ]] ||
-    fail "${label}: exit code mismatch go=${go_rc} rust=${rust_rc}"
-  cmp -s "$(artifact "${label}" "go.stderr")" "$(artifact "${label}" "rust.stderr")" || {
-    diff -u "$(artifact "${label}" "go.stderr")" "$(artifact "${label}" "rust.stderr")" >&2 || true
-    fail "${label}: stderr bytes differ"
-  }
-  [[ "${go_rc}" == "0" ]] ||
-    fail "${label}: every listed row must exit 0 on both clients, got ${go_rc}"
-  # Byte-identity above already ties the two together, so one emptiness check
-  # covers both clients.
-  [[ ! -s "$(artifact "${label}" "go.stderr")" ]] || {
-    cat "$(artifact "${label}" "go.stderr")" >&2
-    fail "${label}: every listed row must leave stderr empty"
-  }
+  if [[ "${RUBIN_GO_ONLY_MODE}" == "0" ]]; then
+    rust_rc="$(cat "$(artifact "${label}" "rust.exit")")"
+    [[ "${go_rc}" == "${rust_rc}" ]] || fail "${label}: exit code mismatch go=${go_rc} rust=${rust_rc}"
+    cmp -s "$(artifact "${label}" "go.stderr")" "$(artifact "${label}" "rust.stderr")" || { diff -u "$(artifact "${label}" "go.stderr")" "$(artifact "${label}" "rust.stderr")" >&2 || true; fail "${label}: stderr bytes differ"; }
+  fi
+  [[ "${go_rc}" == "0" ]] || fail "${label}: dry-run exited ${go_rc}, expected 0"
+  [[ ! -s "$(artifact "${label}" "go.stderr")" ]] || { cat "$(artifact "${label}" "go.stderr")" >&2; fail "${label}: dry-run wrote unexpected stderr"; }
 
-  for impl in go rust; do
+  for impl in "${IMPLS[@]}"; do
     python3 "${PROJECT_PY}" "$(artifact "${label}" "${impl}.stdout")" \
       >"$(artifact "${label}" "${impl}.projection")" ||
       fail "${label}: ${impl} stdout does not match the frozen dry-run layout"
   done
-  diff -u "$(artifact "${label}" "go.projection")" "$(artifact "${label}" "rust.projection")" ||
-    fail "${label}: cross-client projection mismatch"
+  if [[ "${RUBIN_GO_ONLY_MODE}" == "0" ]]; then
+    diff -u "$(artifact "${label}" "go.projection")" "$(artifact "${label}" "rust.projection")" || fail "${label}: cross-client projection mismatch"
+  else
+    diff -u "$(artifact "${label}" "go.expected")" "$(artifact "${label}" "go.projection")" || fail "${label}: go projection differs from pre-run expectation"
+  fi
 
+  COMPLETED_ROWS+=("${label}"); OBSERVED_ROWS+=("${label}")
   printf 'PASS  %-32s exit=%s\n' "${label}" "${go_rc}"
 }
 
@@ -588,19 +708,21 @@ for shape in absent dangling-symlink zero-length malformed mode-000 directory; d
   HEADER_LABEL="tip-header-${shape}"
   HEADER_DIR="${ART}/${HEADER_LABEL}"
   if [[ "${shape}" == "dangling-symlink" && "${SYMLINK_SUPPORTED}" == "0" ]]; then
+    [[ "${RUBIN_GO_ONLY_MODE}" == "0" ]] || fail "${HEADER_LABEL}: symlinks are mandatory in Go-only mode"
     printf 'SKIP  %-32s reason=symlink_unsupported\n' "${HEADER_LABEL}"
-    SKIPPED_ROWS+=("${HEADER_LABEL}")
+    record_skip "${HEADER_LABEL}"
     continue
   fi
   # A mode-000 file does not block uid 0, so as root the row would prove nothing.
   if [[ "${shape}" == "mode-000" && "$(id -u)" == "0" ]]; then
+    [[ "${RUBIN_GO_ONLY_MODE}" == "0" ]] || fail "${HEADER_LABEL}: non-root uid is mandatory in Go-only mode"
     printf 'SKIP  %-32s reason=euid_is_root\n' "${HEADER_LABEL}"
-    SKIPPED_ROWS+=("${HEADER_LABEL}")
+    record_skip "${HEADER_LABEL}"
     continue
   fi
   prepare_header_shape "${shape}"
   compare_row "${HEADER_LABEL}" "${HEADER_DIR}" --datadir "${HEADER_DIR}" --dry-run
-  for impl in go rust; do
+  for impl in "${IMPLS[@]}"; do
     for expected in \
       "chainstate.tip=${TIP_HASH}" \
       "blockstore.tip_hash=${TIP_HASH}" \
@@ -625,8 +747,9 @@ diff -u "${WITNESS_BEFORE}" "${WITNESS_AFTER}" ||
   fail "hardlinked chainstate lost its bytes, inode or link count"
 
 if [[ "$(id -u)" == "0" ]]; then
+  [[ "${RUBIN_GO_ONLY_MODE}" == "0" ]] || fail "datadir-mode-0500: non-root uid is mandatory in Go-only mode"
   printf 'SKIP  %-32s reason=euid_is_root\n' "datadir-mode-0500"
-  SKIPPED_ROWS+=("datadir-mode-0500")
+  record_skip "datadir-mode-0500"
 else
   RESTORE_MODE_DIR="${RO_DIR}"
   chmod 0500 "${RO_DIR}"
@@ -682,7 +805,7 @@ compare_row "f7-all" "${HEALTHY_DIR}" \
 
 # Both argv permutations must yield the same ordered peer list on both clients:
 # every `--peers` CSV entry precedes every repeated `--peer` entry.
-for impl in go rust; do
+for impl in "${IMPLS[@]}"; do
   diff -u "$(artifact "f3-peers-csv-first" "${impl}.projection")" \
     "$(artifact "f3-peers-repeat-first" "${impl}.projection")" ||
     fail "${impl}: peer argv permutation changed the projection"
@@ -695,14 +818,41 @@ printf 'PASS  %-32s\n' "peer-argv-permutation"
 # compare_row's cross-client diff reddens if exactly one client accumulated, but
 # not if both accumulate alike, so pin the exact ordered list per client.
 PEERS_LAST_WINS_EXPECTED='json.peers=["127.0.0.1:29117", "127.0.0.1:29112", "127.0.0.1:29113"]'
-for impl in go rust; do
+for impl in "${IMPLS[@]}"; do
   grep -Fxq -- "${PEERS_LAST_WINS_EXPECTED}" \
     "$(artifact "f3-peers-last-wins" "${impl}.projection")" ||
     fail "${impl}: a repeated --peers must keep only the final CSV; expected ${PEERS_LAST_WINS_EXPECTED}"
 done
 printf 'PASS  %-32s\n' "peers-last-occurrence-wins"
 
+verify_completed_rows() {
+  local -a expected=(
+    healthy-run-1 healthy-run-2 healthy-run-3 absent-chainstate stale-chainstate tip-undo-absent tip-block-blob-absent
+    tip-header-absent tip-header-dangling-symlink tip-header-zero-length tip-header-malformed tip-header-mode-000 tip-header-directory
+    hardlinked-chainstate datadir-mode-0500 live-node-holds-datadir f1-network-genesis f2-bind f3-peers-csv-first f3-peers-repeat-first
+    f3-peers-last-wins f4-rpc f5-miner f6-pv f7-all
+  )
+  local i row count item
+  [[ "${RUBIN_GO_ONLY_MODE}" == "0" ]] || (( ${#SKIPPED_ROWS[@]} == 0 )) || fail "skips are forbidden in Go-only mode: ${SKIPPED_ROWS[*]}"
+  (( ${#OBSERVED_ROWS[@]} == ${#expected[@]} && ${#COMPLETED_ROWS[@]} + ${#SKIPPED_ROWS[@]} == ${#expected[@]} )) ||
+    fail "row count mismatch: observed=${#OBSERVED_ROWS[@]} completed=${#COMPLETED_ROWS[@]} skipped=${#SKIPPED_ROWS[@]} expected=${#expected[@]}"
+  for ((i = 0; i < ${#expected[@]}; i++)); do
+    row="${expected[i]}"
+    [[ "${OBSERVED_ROWS[i]}" == "${row}" ]] || fail "row order mismatch at ${i}: expected ${row}, got ${OBSERVED_ROWS[i]}"
+    count=0
+    if (( ${#COMPLETED_ROWS[@]} > 0 )); then for item in "${COMPLETED_ROWS[@]}"; do if [[ "${item}" == "${row}" ]]; then count=$((count + 1)); fi; done; fi
+    if (( ${#SKIPPED_ROWS[@]} > 0 )); then for item in "${SKIPPED_ROWS[@]}"; do if [[ "${item}" == "${row}" ]]; then count=$((count + 1)); fi; done; fi
+    (( count == 1 )) || fail "row ${row} count across completed/skipped was ${count}, expected 1"
+  done
+}
+verify_completed_rows
+
 echo
+if [[ "${RUBIN_GO_ONLY_MODE}" == "1" ]]; then
+  echo "PASS: Go --dry-run profile and zero-write hold on the 25 listed rows"
+  exit 0
+fi
+
 if ((${#SKIPPED_ROWS[@]} > 0)); then
   printf 'PASS: Go/Rust --dry-run parity and zero-write hold on every RUB-1083 row except %d allowed skip(s): %s\n' \
     "${#SKIPPED_ROWS[@]}" "${SKIPPED_ROWS[*]}"

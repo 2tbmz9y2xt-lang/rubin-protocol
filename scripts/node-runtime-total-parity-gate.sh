@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+case "${RUBIN_GO_ONLY:-}" in
+  "") RUBIN_GO_ONLY_MODE=0; GATE_TAG="node-runtime-total-parity" ;;
+  1) RUBIN_GO_ONLY_MODE=1; GATE_TAG="node-runtime-go-profile" ;;
+  *) printf 'ERROR: invalid RUBIN_GO_ONLY value: %s\n' "${RUBIN_GO_ONLY}" >&2; exit 2 ;;
+esac
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEV_ENV="${REPO_ROOT}/scripts/dev-env.sh"
 GO_MODULE_ROOT="${REPO_ROOT}/clients/go"
@@ -11,9 +17,110 @@ PV_REPORT_PATH="${PV_REPORT_PATH:-/tmp/pv-soak-total-parity-report.json}"
 run_stage() {
   local label="$1"
   shift
-  echo "[node-runtime-total-parity] ${label}"
+  echo "[${GATE_TAG}] ${label}"
   "$@"
 }
+
+# shellcheck disable=SC2329
+cleanup_go_gate() {
+  local status=$? cleanup_status=0
+  if [[ -n "${GATE_TMP:-}" && -d "${GATE_TMP}" && ! -L "${GATE_TMP}" ]]; then
+    rm -rf -- "${GATE_TMP}" || cleanup_status=$?
+  fi
+  (( status == 0 )) || exit "${status}"
+  exit "${cleanup_status}"
+}
+if (( RUBIN_GO_ONLY_MODE == 1 )); then
+  GATE_TMP_BASE="${TMPDIR:-/tmp}"
+  GATE_TMP="$(mktemp -d "${GATE_TMP_BASE%/}/rubin-node-go-gate.XXXXXX")"
+  trap cleanup_go_gate EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  run_go_driver_stage() {
+    local label="$1" required_banner="$2" out="${GATE_TMP}/stage.out" rc=0
+    shift 2
+    echo "[${GATE_TAG}] ${label}"
+    : >"${out}"
+    "$@" >"${out}" || rc=$?
+    cat "${out}"
+    (( rc == 0 )) || return "${rc}"
+    if [[ ! -s "${out}" ]] || ! grep -F -q -- "${required_banner}" "${out}"; then
+      printf '[%s] FAIL: %s missing required banner: %s\n' "${GATE_TAG}" "${label}" "${required_banner}" >&2
+      return 1
+    fi
+  }
+
+  run_go_json_test() {
+    local required_csv="$1" json_out="${GATE_TMP}/json.out" rc=0
+    shift
+    : >"${json_out}"
+    if [[ "${RUBIN_OPENSSL_FIPS_MODE:-off}" == "only" && "${RUBIN_OPENSSL_SKIP_FIPS_GUARD:-0}" != "1" ]]; then
+      "${DEV_ENV}" --go -- "${REPO_ROOT}/scripts/crypto/openssl/fips-preflight.sh" >&2 || return $?
+    fi
+    RUBIN_OPENSSL_SKIP_FIPS_GUARD=1 "$@" >"${json_out}" || rc=$?
+    cat "${json_out}"
+    (( rc == 0 )) || return "${rc}"
+    python3 - "${json_out}" "${required_csv}" <<'PY'
+import json
+import pathlib
+import sys
+
+json_path, required_csv = pathlib.Path(sys.argv[1]), sys.argv[2]
+required = [name for name in required_csv.split(",") if name]
+if not required:
+    raise SystemExit("empty required test list")
+try:
+    lines = json_path.read_text(encoding="utf-8").splitlines()
+except (OSError, UnicodeError) as exc:
+    raise SystemExit(f"cannot read go test -json output: {exc}")
+passed = set()
+non_empty = 0
+for line_no, raw in enumerate(lines, 1):
+    line = raw.strip()
+    if not line:
+        continue
+    non_empty += 1
+    try:
+        event = json.loads(line)
+    except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+        raise SystemExit(f"invalid go test -json line {line_no}: {exc}")
+    if not isinstance(event, dict):
+        raise SystemExit(f"go test -json line {line_no} is not a JSON object")
+    action = event.get("Action")
+    test_name = event.get("Test")
+    if action in ("skip", "fail"):
+        raise SystemExit(f"go test -json reported action={action} for test={test_name!r}")
+    if action == "pass" and isinstance(test_name, str) and test_name and "/" not in test_name:
+        passed.add(test_name)
+if non_empty == 0:
+    raise SystemExit("empty go test -json output")
+missing = [name for name in required if name not in passed]
+if missing:
+    raise SystemExit(f"missing required passing Go tests: {', '.join(missing)}")
+PY
+  }
+
+  run_go_driver_stage "Stage 1/6: dry-run profile" "PASS: Go --dry-run profile" \
+    "${DEV_ENV}" --go -- bash "${REPO_ROOT}/scripts/test_node_dry_run_parity.sh"
+  run_go_driver_stage "Stage 2/6: storage writer-lock profile" "PASS: go storage lock profile (datadir)" \
+    "${DEV_ENV}" --go -- bash "${REPO_ROOT}/scripts/test_node_storage_lock_parity.sh" datadir
+  run_go_driver_stage "Stage 3/6: atomic parent writer-lock profile" "PASS: go storage lock profile (atomic-parent)" \
+    "${DEV_ENV}" --go -- bash "${REPO_ROOT}/scripts/test_node_storage_lock_parity.sh" atomic-parent
+  run_go_driver_stage "Stage 4/6: live Go devnet RPC smoke" "PASS: Go devnet RPC smoke matched tip" \
+    "${DEV_ENV}" --go -- "${REPO_ROOT}/scripts/devnet-rpc-parity-smoke.sh"
+  echo "[${GATE_TAG}] Stage 5/6: Go relay + txpool lifecycle checks"
+  run_go_json_test "TestAnnounceTx,TestAnnounceTxMetadataError" \
+    "${DEV_ENV}" --go -- go -C "${GO_MODULE_ROOT}" test -json ./node/p2p -run '^(TestAnnounceTx|TestAnnounceTxMetadataError)$' -count=1
+  run_go_json_test "TestApplyBlockWithReorgRequeuesDisconnectedTransactionsIntoMempool" \
+    "${DEV_ENV}" --go -- go -C "${GO_MODULE_ROOT}" test -json ./node -run '^TestApplyBlockWithReorgRequeuesDisconnectedTransactionsIntoMempool$' -count=1
+  echo "[${GATE_TAG}] Stage 6/6: Go PV/shadow consensus checks"
+  run_go_json_test \
+    "TestPV14_CollectValues_AllOK,TestPV14_CollectValues_WithError,TestPV14_DeterministicReplay_MultiTxBlock_Parity,TestPV14_FirstTxError_AllValid,TestPV14_FirstTxError_Empty,TestPV14_FirstTxError_FirstByIndex,TestPV14_FirstTxError_SingleError,TestPV14_RunTxValidationWorkers_CancelledContext,TestPV14_RunTxValidationWorkers_ValidP2PK,TestPV14_RunTxValidationWorkers_WithSigCache,TestPV14_SigCache_HitMissTracking,TestPV14_SigCheckQueue_AssertFlushedNonEmpty,TestPV14_SigCheckQueue_FlushEmpty,TestPV14_SigCheckQueue_NilErrOnFail,TestPV14_ValidateTxLocal_WitnessUnderflow,TestPV14_WorkerPool_EmptyTasks,TestPV14_WorkerPool_PanicRecovery" \
+    "${DEV_ENV}" --go -- go -C "${GO_MODULE_ROOT}" test -json ./consensus/ -run 'TestParallel|TestPV|TestShadow' -count=1 -timeout=120s
+  echo "[${GATE_TAG}] PASS"
+  exit 0
+fi
 
 run_stage "Stage 1/8: dry-run storage parity" \
   "${DEV_ENV}" -- bash -lc "cd '${REPO_ROOT}' && bash scripts/test_node_dry_run_parity.sh"
