@@ -148,8 +148,16 @@ def _exceeds_nesting_depth(root: Any, limit: int = MAX_JSON_DEPTH) -> bool:
     return False
 
 
-def _loads_strict_json(text: str) -> Any:
-    parsed = json.loads(text, parse_constant=_reject_json_constant, object_pairs_hook=_reject_dup_json_keys)
+def _parse_finite_json_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError(f"non-finite JSON float: {_safe_text(token)}")
+    return val
+
+
+def _loads_strict_json(text: str, reject_overflow_float: bool = False) -> Any:
+    parse_float = _parse_finite_json_float if reject_overflow_float else float
+    parsed = json.loads(text, parse_constant=_reject_json_constant, parse_float=parse_float, object_pairs_hook=_reject_dup_json_keys)
     if _exceeds_nesting_depth(parsed):
         raise ValueError(f"JSON nesting exceeds max depth {MAX_JSON_DEPTH}")
     return parsed
@@ -161,7 +169,7 @@ def _decode_tool_json(tool_path: pathlib.Path, raw: bytes) -> Dict[str, Any]:
     except UnicodeDecodeError as e:
         raise RuntimeError(f"tool returned non-utf8: {tool_path}: {e}")
     try:
-        return _loads_strict_json(out)
+        return _loads_strict_json(out, reject_overflow_float=True)
     except (json.JSONDecodeError, ValueError, RecursionError) as e:
         raise RuntimeError(f"tool returned non-json: {tool_path}\n{_safe_repr(out[:200])}\n{e}")
 
@@ -543,6 +551,18 @@ def _safe_text(val: str) -> str:
         return val
     except UnicodeEncodeError:
         return val.encode("ascii", "backslashreplace").decode("ascii")
+
+
+def _safe_stream_text(val: str, stream: Any = None) -> str:
+    text = _safe_text(val)
+    enc = getattr(sys.stdout if stream is None else stream, "encoding", None) or "utf-8"
+    try:
+        text.encode(enc)
+        return text
+    except UnicodeEncodeError:
+        return text.encode(enc, "backslashreplace").decode(enc)
+    except LookupError:
+        return text.encode("ascii", "backslashreplace").decode("ascii")
 
 
 def _safe_repr(val: Any) -> str:
@@ -3472,9 +3492,15 @@ def _check_unexpected_go_keys(resp: Dict[str, Any], checked_keys: Set[str], allo
     return [err for err in errs if err is not None]
 
 
+def _is_go_boundary_err(err: Any) -> bool:
+    return isinstance(err, str) and (err.startswith("bad request:") or err == "unknown op")
+
+
 def _check_go_ok_and_err(resp: Dict[str, Any], expectation: GoExpectation, prefix: str) -> Optional[str]:
     if "ok" not in resp:
         return f"{prefix}: missing required ok"
+    if _is_go_boundary_err(resp.get("err")):
+        return f"{prefix}: Go CLI request boundary error: {_safe_repr(resp['err'])}"
     ok_err = _chk_scalar("bool", resp["ok"], expectation.ok, prefix, "ok")
     if ok_err is not None:
         return ok_err
@@ -3509,13 +3535,25 @@ def _resolve_ctx_expectation(gate: str, v: Dict[str, Any], ctx: Optional[GoRunCo
     return resolve_go_expectation(gate, v, "" if ctx is None else ctx.source_file, "" if ctx is None else ctx.source_sha256)
 
 
+def _encode_go_request(req: Dict[str, Any]) -> None:
+    json.dumps(req, allow_nan=False)
+    seen_ci: Dict[str, str] = {}
+    for key, val in req.items():
+        folded = key.casefold()
+        if folded in seen_ci or key != folded:
+            raise ValueError(f"non-canonical request key: {_safe_text(key)}")
+        seen_ci[folded] = key
+        if folded.endswith("_hex") and not isinstance(val, str):
+            raise ValueError(f"{_safe_text(key)} must be string, got {type(val).__name__}")
+
+
 def _dispatch_and_validate_go_vector(gate: str, v: Dict[str, Any], req: Dict[str, Any], go_cli: pathlib.Path, ctx: Optional[GoRunContext]) -> List[str]:
     vid = str(v.get("id", "?"))
     expectation, exp_problems = _resolve_ctx_expectation(gate, v, ctx)
     if exp_problems or expectation is None:
         return exp_problems
     try:
-        json.dumps(req, allow_nan=False)
+        _encode_go_request(req)
     except (TypeError, ValueError, RecursionError, UnicodeEncodeError) as exc:
         return [f"{_safe_text(gate)}/{_safe_text(vid)}: request build failed: {_safe_text(str(exc))}"]
     if ctx is not None:
@@ -3547,7 +3585,7 @@ def _validate_go_only_flag_tokens(ap: argparse.ArgumentParser, raw_args: List[st
             continue
         flag = tok.split("=", 1)[0]
         if flag not in _GO_ONLY_FLAGS:
-            ap.error(f"unrecognized or abbreviated option in --go-only mode: {_safe_text(flag)}")
+            ap.error(f"unrecognized or abbreviated option in --go-only mode: {_safe_stream_text(flag, sys.stderr)}")
         if flag in seen:
             ap.error(f"duplicate {flag} flag")
         seen.add(flag)
@@ -3675,7 +3713,7 @@ def _execute_go_fixture(item: LoadedFixture, expectations: Dict[Tuple[str, str],
 
 def _print_go_failures(problems: List[str], total: int) -> int:
     for p in problems:
-        print("FAIL", _safe_text(p))
+        print("FAIL", _safe_stream_text(p))
     print(f"FAILED: {len(problems)} problems across {total} vectors")
     return 1
 
@@ -3687,12 +3725,12 @@ def _prepare_go_run(args: argparse.Namespace) -> Tuple[List[LoadedFixture], List
     try:
         loaded = load_go_fixtures()
     except (OSError, json.JSONDecodeError, UnicodeDecodeError, ValueError, RecursionError) as exc:
-        print(f"FAIL fixture load: {_safe_text(str(exc))}")
+        print(f"FAIL fixture load: {_safe_stream_text(str(exc))}")
         return [], [], {}, 1
     selected, planned, sel_problems = _select_go_fixtures(loaded, args.only_gates)
     if sel_problems:
         for p in sel_problems:
-            print("FAIL", _safe_text(p))
+            print("FAIL", _safe_stream_text(p))
         return [], [], {}, 1
     expectations, auth_problems = _preflight_go_expectations(selected)
     if auth_problems:
@@ -3707,7 +3745,7 @@ def _run_go_only_mode(args: argparse.Namespace) -> int:
     try:
         go_cli = build_go_tool()
     except (RuntimeError, OSError) as exc:
-        print(f"FAIL build: {_safe_text(str(exc))}")
+        print(f"FAIL build: {_safe_stream_text(str(exc))}")
         return 1
     dispatched, completed, problems = [], [], []
     for item in selected:
