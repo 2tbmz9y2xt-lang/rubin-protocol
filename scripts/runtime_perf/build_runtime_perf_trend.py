@@ -4,7 +4,9 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import statistics
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -71,12 +73,74 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def selected_suites() -> tuple[str, ...]:
+    raw = os.environ.get("RUBIN_GO_ONLY", "")
+    if raw in ("", "1"):
+        return ("go",) if raw == "1" else ("go", "rust", "combined_load")
+    print(f"ERROR: invalid RUBIN_GO_ONLY value: {raw!a}", file=sys.stderr)
+    raise SystemExit(2)
+
+
+_BRACKET_DELTA = {"{": 1, "[": 1, "}": -1, "]": -1}
+
+def _reject_const(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number: {token}")
+    return value
+
+def _bounded_int(token: str) -> int:
+    if len(token.lstrip("+-")) > 4300:
+        raise ValueError("JSON integer exceeds 4300 digits")
+    return int(token)
+
+def _no_dup_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!a}")
+        out[key] = value
+    return out
+
+def _check_json_depth(raw: str, limit: int = 64) -> None:
+    depth, in_str, esc = 0, False, False
+    for ch in raw:
+        if in_str:
+            in_str, esc = (True, False) if esc else (ch != '"', ch == "\\")
+        elif ch == '"':
+            in_str = True
+        elif ch in _BRACKET_DELTA:
+            depth = max(0, depth + _BRACKET_DELTA[ch])
+            if depth > limit:
+                raise ValueError(f"JSON nesting depth exceeds {limit}")
+
+def _check_no_surrogates(value: Any) -> None:
+    stack: list[Any] = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            try:
+                item.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise ValueError(f"lone UTF-16 surrogate in JSON: {item!a}") from exc
+        elif isinstance(item, dict):
+            stack.extend(item.items())
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
+
+
 def load_metric_json(path: Path) -> tuple[dict[str, Any] | None, str | None]:
     if not path.exists():
         return None, None
     try:
-        payload = json.loads(path.read_text(encoding="utf-8", errors="strict"))
-    except json.JSONDecodeError as exc:
+        raw = path.read_text(encoding="utf-8", errors="strict")
+        _check_json_depth(raw)
+        payload = json.loads(raw, parse_constant=_reject_const, parse_float=_finite_float, parse_int=_bounded_int, object_pairs_hook=_no_dup_pairs)
+        _check_no_surrogates(payload)
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError, ValueError, TypeError, RecursionError) as exc:
         return None, f"malformed metric JSON: {exc}"
     if not isinstance(payload, dict):
         return None, f"metric JSON root is {type(payload).__name__}, expected object"
@@ -91,13 +155,33 @@ def percentile_nearest_rank(values: list[float], percentile: float) -> float | N
     return ordered[min(rank - 1, len(ordered) - 1)]
 
 
+def _safe_median(ordered: list[float]) -> float | None:
+    if not ordered:
+        return None
+    mid = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[mid] if math.isfinite(ordered[mid]) else None
+    lo, hi = ordered[mid - 1], ordered[mid]
+    total = lo + hi
+    val = (total / 2.0) if math.isfinite(total) else (lo / 2.0 + hi / 2.0)
+    return val if math.isfinite(val) else None
+
+def _safe_pvariance(values: list[float]) -> float | None:
+    if len(values) < 2:
+        return 0.0 if values else None
+    try:
+        val = float(statistics.pvariance(values))
+    except OverflowError:
+        return None
+    return val if math.isfinite(val) else None
+
 def summarize_values(samples: list[dict[str, Any]]) -> dict[str, Any]:
     values = [float(sample["value"]) for sample in samples]
     return {
         "sample_count": len(values),
-        "median": statistics.median(values) if values else None,
+        "median": _safe_median(sorted(values)),
         "p90": percentile_nearest_rank(values, 90.0),
-        "variance": statistics.pvariance(values) if len(values) > 1 else 0.0 if values else None,
+        "variance": _safe_pvariance(values),
         "samples": samples,
     }
 
@@ -116,101 +200,79 @@ def run_metadata(args: argparse.Namespace, run_dir: Path) -> dict[str, str | Non
     }
 
 
-def collect_go_or_rust(
-    suite: str,
-    payload: dict[str, Any],
-    metadata: dict[str, str | None],
-    trend: dict[str, dict[str, dict[str, list[dict[str, Any]]]]],
-) -> int:
-    collected = 0
-    metrics = payload.get("metrics")
-    if not isinstance(metrics, dict):
-        return collected
-    for benchmark, metric_values in metrics.items():
-        if not isinstance(metric_values, dict):
-            continue
-        for metric_name in DEFAULT_METRICS[suite]:
-            value = metric_values.get(metric_name)
-            if value is None:
-                continue
-            trend.setdefault(suite, {}).setdefault(benchmark, {}).setdefault(metric_name, []).append(
-                {"value": float(value), **metadata}
-            )
-            collected += 1
-    return collected
+def _valid_metric_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        num = float(value)
+    except OverflowError:
+        return None
+    return num if (math.isfinite(num) and num >= 0.0) else None
 
-
-def collect_combined_load(
-    payload: dict[str, Any],
-    metadata: dict[str, str | None],
-    trend: dict[str, dict[str, dict[str, list[dict[str, Any]]]]],
-) -> int:
-    collected = 0
-    benchmark = payload.get("benchmark")
-    if not isinstance(benchmark, str) or not benchmark:
-        return collected
-    for metric_name in DEFAULT_METRICS["combined_load"]:
-        value = payload.get(metric_name)
+def _extract_rows(suite: str, benchmark: str, values: Any) -> tuple[list[tuple[str, str, float]], str | None]:
+    if not isinstance(values, dict):
+        return [], f"metric entry for {benchmark} is not an object"
+    rows: list[tuple[str, str, float]] = []
+    for metric_name in DEFAULT_METRICS[suite]:
+        value = values.get(metric_name)
         if value is None:
             continue
-        trend.setdefault("combined_load", {}).setdefault(benchmark, {}).setdefault(metric_name, []).append(
-            {"value": float(value), **metadata}
-        )
-        collected += 1
-    return collected
+        num = _valid_metric_float(value)
+        if num is None:
+            return [], f"invalid {metric_name} value for {benchmark}"
+        rows.append((benchmark, metric_name, num))
+    return rows, None
+
+def collect_go_or_rust(suite: str, payload: dict[str, Any], metadata: dict[str, str | None], trend: dict[str, Any]) -> tuple[int, str | None]:
+    metrics = payload.get("metrics")
+    if not isinstance(metrics, dict):
+        return 0, "metric JSON missing object field 'metrics'"
+    pending: list[tuple[str, str, float]] = []
+    for benchmark, metric_values in metrics.items():
+        rows, err = _extract_rows(suite, benchmark, metric_values)
+        if err is not None:
+            return 0, err
+        pending.extend(rows)
+    for benchmark, metric_name, num in pending:
+        trend.setdefault(suite, {}).setdefault(benchmark, {}).setdefault(metric_name, []).append({"value": num, **metadata})
+    return len(pending), None
+
+def collect_combined_load(payload: dict[str, Any], metadata: dict[str, str | None], trend: dict[str, Any]) -> tuple[int, str | None]:
+    benchmark = payload.get("benchmark")
+    if not isinstance(benchmark, str) or not benchmark:
+        return 0, "combined_load JSON missing string field 'benchmark'"
+    rows, err = _extract_rows("combined_load", benchmark, payload)
+    if err is not None:
+        return 0, err
+    for b_name, metric_name, num in rows:
+        trend.setdefault("combined_load", {}).setdefault(b_name, {}).setdefault(metric_name, []).append({"value": num, **metadata})
+    return len(rows), None
+
+def _collect_suite(suite: str, payload: dict[str, Any], metadata: dict[str, str | None], trend: dict[str, Any]) -> tuple[int, str | None]:
+    return collect_combined_load(payload, metadata, trend) if suite == "combined_load" else collect_go_or_rust(suite, payload, metadata, trend)
+
+def collect_run_record(run_dir: Path, metadata: dict[str, str | None], active_suites: tuple[str, ...], trend_samples: dict[str, Any]) -> dict[str, Any]:
+    present, missing, invalid = [], [], []
+    for suite in active_suites:
+        path = run_dir / METRIC_FILES[suite]
+        payload, reason = load_metric_json(path)
+        if reason is not None:
+            invalid.append({"suite": suite, "path": str(path), "reason": reason})
+        elif payload is None:
+            missing.append(suite)
+        else:
+            collected, err = _collect_suite(suite, payload, metadata, trend_samples)
+            if err is None and collected:
+                present.append(suite)
+            else:
+                invalid.append({"suite": suite, "path": str(path), "reason": err or "metric JSON file exists but contains no collectable metric rows"})
+    return {**metadata, "suites_present": present, "missing_suites": missing, "invalid_suites": invalid}
 
 
 def build_trend(args: argparse.Namespace) -> dict[str, Any]:
+    suites_to_collect = selected_suites()
     trend_samples: dict[str, dict[str, dict[str, list[dict[str, Any]]]]] = {}
-    source_runs: list[dict[str, Any]] = []
-
-    for run_dir_arg in args.run_dir:
-        run_dir = Path(run_dir_arg)
-        metadata = run_metadata(args, run_dir)
-        suites_present: list[str] = []
-        missing_suites: list[str] = []
-        invalid_suites: list[dict[str, str]] = []
-
-        for suite, filename in METRIC_FILES.items():
-            path = run_dir / filename
-            payload, invalid_reason = load_metric_json(path)
-            if invalid_reason is not None:
-                invalid_suites.append(
-                    {
-                        "suite": suite,
-                        "path": str(path),
-                        "reason": invalid_reason,
-                    }
-                )
-                continue
-            if payload is None:
-                missing_suites.append(suite)
-                continue
-            if suite in {"go", "rust"}:
-                collected = collect_go_or_rust(suite, payload, metadata, trend_samples)
-            elif suite == "combined_load":
-                collected = collect_combined_load(payload, metadata, trend_samples)
-            else:
-                collected = 0
-            if collected:
-                suites_present.append(suite)
-            else:
-                invalid_suites.append(
-                    {
-                        "suite": suite,
-                        "path": str(path),
-                        "reason": "metric JSON file exists but contains no collectable metric rows",
-                    }
-                )
-
-        source_runs.append(
-            {
-                **metadata,
-                "suites_present": suites_present,
-                "missing_suites": missing_suites,
-                "invalid_suites": invalid_suites,
-            }
-        )
+    source_runs = [collect_run_record(Path(d), run_metadata(args, Path(d)), suites_to_collect, trend_samples) for d in args.run_dir]
 
     suites: dict[str, dict[str, dict[str, Any]]] = {}
     for suite, benchmarks in sorted(trend_samples.items()):
@@ -226,7 +288,7 @@ def build_trend(args: argparse.Namespace) -> dict[str, Any]:
         "generated_at": args.generated_at,
         "source_runs": source_runs,
         "required_trend_fields": ["sample_count", "median", "p90", "variance", "samples"],
-        "low_noise_benchmark_candidates": LOW_NOISE_CANDIDATES,
+        "low_noise_benchmark_candidates": [c for c in LOW_NOISE_CANDIDATES if c["suite"] in suites_to_collect],
         "threshold_policy": "informational_only_no_thresholds",
         "suites": suites,
     }
@@ -286,7 +348,7 @@ def main() -> int:
     summary_path = Path(args.summary)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     summary_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    output_path.write_text(json.dumps(doc, allow_nan=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     summary_path.write_text(render_summary(doc), encoding="utf-8")
     return 0
 

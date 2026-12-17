@@ -13,25 +13,70 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
+    outputs: {go_only: "${{ steps.go_route.outputs.go_only }}", base_sha: "${{ steps.go_route.outputs.base_sha }}", head_sha: "${{ steps.go_route.outputs.head_sha }}", event_sha: "${{ steps.go_route.outputs.event_sha }}", run_attempt: "${{ steps.summary.outputs.run_attempt }}", summary: "${{ steps.summary.outputs.summary }}"}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+
+      - name: Classify Go CI route
+        id: go_route
+        env: {EVENT_NAME: "${{ github.event_name }}", REPO_FULL_NAME: "${{ github.repository }}", EVENT_SHA: "${{ github.sha }}", PR_BASE_REF: "${{ github.event.pull_request.base.ref }}", PR_BASE_SHA: "${{ github.event.pull_request.base.sha }}", PR_HEAD_SHA: "${{ github.event.pull_request.head.sha }}", PR_HEAD_REPO: "${{ github.event.pull_request.head.repo.full_name }}"}
+        run: |
+          set -euo pipefail
+          unset RUBIN_GO_ONLY RUBIN_P2P_INTEROP
+          go_only="false"; base_sha=""; event_sha="$(printf '%s' "${EVENT_SHA}" | tr '[:upper:]' '[:lower:]')"; head_sha="${event_sha}"
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then base_sha="$(printf '%s' "${PR_BASE_SHA}" | tr '[:upper:]' '[:lower:]')"; head_sha="$(printf '%s' "${PR_HEAD_SHA}" | tr '[:upper:]' '[:lower:]')"; fi
+
+          if [[ "${EVENT_NAME}" == "pull_request" && "${REPO_FULL_NAME}" == "2tbmz9y2xt-lang/rubin-protocol" && "${PR_HEAD_REPO}" == "${REPO_FULL_NAME}" && "${PR_BASE_REF}" == "main" ]]; then
+            [[ "${base_sha}" =~ ^[0-9a-f]{40}$ && "${head_sha}" =~ ^[0-9a-f]{40}$ ]] || { echo "ERROR: invalid PR base or head SHA" >&2; exit 1; }
+            [[ "$(git rev-parse --verify "${base_sha}^{commit}")" == "${base_sha}" ]] || { echo "ERROR: base commit unavailable: ${base_sha}" >&2; exit 1; }
+            [[ "$(git rev-parse --verify "${head_sha}^{commit}")" == "${head_sha}" ]] || { echo "ERROR: head commit unavailable: ${head_sha}" >&2; exit 1; }
+            anc_rc=0; git merge-base --is-ancestor "${base_sha}" "${head_sha}" || anc_rc=$?
+            if [[ "${anc_rc}" -eq 1 ]]; then echo "DUAL: base commit ${base_sha} is not an ancestor of ${head_sha}"; elif [[ "${anc_rc}" -ne 0 ]]; then echo "ERROR: git merge-base failed (${anc_rc})" >&2; exit 1; else
+              blob_oid="$(git rev-parse --verify "${base_sha}:tools/ci_test_relevance.py")"
+
+              if [[ "${blob_oid}" == "c2de2ecc28f7a693dd382d7eb2fe92a8e279ab12" ]]; then go_only="false"; echo "DUAL: legacy pre-interface selector blob at ${base_sha}"; else
+                tmp_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/go-route.XXXXXX")"; wt_dir="${tmp_dir}/head"; out_file="${tmp_dir}/route.out"
+                trap 'git worktree remove --force "${wt_dir}" >/dev/null 2>&1 || true; rm -rf -- "${tmp_dir}"' EXIT
+
+                git cat-file blob "${base_sha}:tools/ci_test_relevance.py" > "${tmp_dir}/selector.py"
+                git worktree add --detach "${wt_dir}" "${head_sha}" >/dev/null
+                [[ "$(git -C "${wt_dir}" rev-parse --verify "HEAD^{commit}")" == "${head_sha}" ]] || { echo "ERROR: worktree checkout mismatch" >&2; exit 1; }
+                : > "${out_file}"
+
+                (cd "${wt_dir}" && env -u RUBIN_GO_ONLY -u RUBIN_P2P_INTEROP GITHUB_EVENT_NAME="pull_request" RUBIN_TEST_RELEVANCE_BASE_SHA="${base_sha}" RUBIN_TEST_RELEVANCE_HEAD_SHA="${head_sha}" GITHUB_OUTPUT="${out_file}" python3 -I "${tmp_dir}/selector.py" --go-route)
+
+                route_lines="$(wc -l < "${out_file}" | tr -d '[:space:]')"; route_line="$(< "${out_file}")"
+                [[ "${route_lines}" == "1" ]] || { echo "ERROR: selector must emit one line (got ${route_lines})" >&2; exit 1; }
+                case "${route_line}" in go_only=true) go_only="true" ;; go_only=false) go_only="false" ;; *) echo "ERROR: invalid selector output: ${route_line}" >&2; exit 1 ;; esac
+                git worktree remove --force "${wt_dir}" >/dev/null 2>&1 || true
+                if [[ "${go_only}" == "true" ]]; then git checkout --detach "${head_sha}" >/dev/null; [[ "$(git rev-parse --verify "HEAD^{commit}")" == "${head_sha}" ]] || { echo "ERROR: policy checkout mismatch" >&2; exit 1; }; fi
+              fi
+            fi
+          fi
+
+          printf 'go_only=%s\nbase_sha=%s\nhead_sha=%s\nevent_sha=%s\n' "${go_only}" "${base_sha}" "${head_sha}" "${event_sha}" >> "${GITHUB_OUTPUT}"
+
       - name: Sensitive files/content gate
+        id: sensitive_files
         run: python3 tools/check_sensitive_files.py
 
       - name: PV/sensitive PR template compliance (policy)
+        id: pv_doc
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 tools/check_pv_doc_compliance.py
 
       - name: Mainnet genesis anti-devnet guard (policy)
+        id: mainnet_genesis
         run: |
           python3 tools/check_mainnet_genesis_guard.py \
             --context-root . \
             --code-root .
 
       - name: Key-generation runtime guard policy (Go/Rust)
+        id: keygen_profile
         run: |
           python3 tools/check_keygen_security_profile.py \
             --context-root . \
@@ -40,33 +85,40 @@ jobs:
 
       # Self-contained: do not rely on jsonschema being installed by another step.
       - name: Legacy exposure report v1 contract (policy)
+        id: legacy_exposure
         run: |
           python3 -m pip install --quiet 'jsonschema==4.26.0'
           python3 tools/check_legacy_exposure_report_contract.py
 
       - name: OpenSSL CVE response policy
+        id: openssl_cve
         run: |
           python3 tools/check_openssl_cve_response.py --code-root .
 
       - name: Crypto backend policy tooling tests
+        id: tools_tests
         run: |
           python3 -m pip install --quiet 'PyYAML==6.0.3'
           python3 -m unittest discover -s tools/tests -p 'test_*.py'
 
       - name: Consensus OpenSSL isolation policy
+        id: consensus_openssl
+        env: {GO_ONLY: "${{ steps.go_route.outputs.go_only }}", GO_ROUTE_BASE_SHA: "${{ steps.go_route.outputs.base_sha }}", EVENT_NAME: "${{ github.event_name }}", BASE_REF: "${{ github.base_ref }}", EVENT_BEFORE: "${{ github.event.before }}"}
         run: |
           set -euo pipefail
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            base_ref="origin/${{ github.base_ref }}"
-          else
-            base_ref="${{ github.event.before }}"
-          fi
-          verify_changed="$(git diff --name-only "${base_ref}"..HEAD -- \
-            clients/go/consensus/verify_sig_openssl.go \
-            clients/rust/crates/rubin-consensus/src/verify_sig_openssl.rs || true)"
-          tooling_changed="$(git diff --name-only "${base_ref}"..HEAD -- \
-            .github/workflows/ci.yml \
-            tools/check_consensus_openssl_isolation.py || true)"
+          case "${GO_ONLY:-}" in
+            true)
+              [[ "${GO_ROUTE_BASE_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || { echo "ERROR: invalid GO_ROUTE_BASE_SHA=${GO_ROUTE_BASE_SHA:-<empty>}" >&2; exit 1; }
+              if ! actual_base="$(git rev-parse --verify "${GO_ROUTE_BASE_SHA}^{commit}")" || [[ "${actual_base}" != "${GO_ROUTE_BASE_SHA}" ]]; then echo "ERROR: base commit unavailable: ${GO_ROUTE_BASE_SHA}" >&2; exit 1; fi
+              git merge-base --is-ancestor "${GO_ROUTE_BASE_SHA}" HEAD || { echo "ERROR: base commit ${GO_ROUTE_BASE_SHA} is not ancestor of HEAD" >&2; exit 1; }
+              verify_changed="$(git diff --name-only "${GO_ROUTE_BASE_SHA}"..HEAD -- clients/go/consensus/verify_sig_openssl.go clients/rust/crates/rubin-consensus/src/verify_sig_openssl.rs)"
+              tooling_changed="$(git diff --name-only "${GO_ROUTE_BASE_SHA}"..HEAD -- .github/workflows/ci.yml tools/check_consensus_openssl_isolation.py)" ;;
+            false)
+              if [[ "${EVENT_NAME:-}" == "pull_request" ]]; then base_ref="origin/${BASE_REF:-}"; else base_ref="${EVENT_BEFORE:-}"; fi
+              verify_changed="$(git diff --name-only "${base_ref}"..HEAD -- clients/go/consensus/verify_sig_openssl.go clients/rust/crates/rubin-consensus/src/verify_sig_openssl.rs || true)"
+              tooling_changed="$(git diff --name-only "${base_ref}"..HEAD -- .github/workflows/ci.yml tools/check_consensus_openssl_isolation.py || true)" ;;
+            *) echo "ERROR: invalid GO_ONLY=${GO_ONLY:-<empty>}" >&2; exit 1 ;;
+          esac
           if [[ -n "${verify_changed}" ]]; then
             python3 tools/check_consensus_openssl_isolation.py \
               clients/go/consensus/verify_sig_openssl.go \
@@ -80,13 +132,23 @@ jobs:
           fi
           echo "SKIP: consensus OpenSSL verify files and policy tooling unchanged"
 
+      - name: Publish policy job summary
+        id: summary
+        if: always()
+        env: {JOB_NAME: policy, GO_ONLY: "${{ steps.go_route.outputs.go_only }}", BASE_SHA: "${{ steps.go_route.outputs.base_sha }}", HEAD_SHA: "${{ steps.go_route.outputs.head_sha }}", EVENT_SHA: "${{ steps.go_route.outputs.event_sha }}", RUN_ID: "${{ github.run_id }}", RUN_ATTEMPT: "${{ github.run_attempt }}", RUBIN_STEP_go_route: "${{ steps.go_route.outcome }}", RUBIN_STEP_sensitive_files: "${{ steps.sensitive_files.outcome }}", RUBIN_STEP_pv_doc: "${{ steps.pv_doc.outcome }}", RUBIN_STEP_mainnet_genesis: "${{ steps.mainnet_genesis.outcome }}", RUBIN_STEP_keygen_profile: "${{ steps.keygen_profile.outcome }}", RUBIN_STEP_legacy_exposure: "${{ steps.legacy_exposure.outcome }}", RUBIN_STEP_openssl_cve: "${{ steps.openssl_cve.outcome }}", RUBIN_STEP_tools_tests: "${{ steps.tools_tests.outcome }}", RUBIN_STEP_consensus_openssl: "${{ steps.consensus_openssl.outcome }}"}
+        run: |
+          python3 -c 'import json, os, pathlib, subprocess; p = subprocess.run(["git", "rev-parse", "HEAD"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False); d = {"job": os.environ["JOB_NAME"], "go_only": os.environ.get("GO_ONLY", ""), "base_sha": os.environ.get("BASE_SHA", ""), "head_sha": os.environ.get("HEAD_SHA", ""), "event_sha": os.environ.get("EVENT_SHA", ""), "actual_checkout": p.stdout.strip().lower() if p.returncode == 0 else "", "run_id": os.environ.get("RUN_ID", ""), "run_attempt": os.environ.get("RUN_ATTEMPT", ""), "steps": {k[11:]: v for k, v in sorted(os.environ.items()) if k.startswith("RUBIN_STEP_")}}; f = pathlib.Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8"); f.write("run_attempt=" + d["run_attempt"] + "\nsummary=" + json.dumps(d, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"); f.close()'
+
   security_ai:
     needs: policy
     runs-on: ubuntu-latest
+    outputs: {summary: "${{ steps.summary.outputs.summary }}"}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {ref: "${{ needs.policy.outputs.go_only == 'true' && needs.policy.outputs.head_sha || '' }}"}
 
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      - id: setup_go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.27.5'
           cache: true
@@ -94,16 +156,20 @@ jobs:
             clients/go/go.mod
             conformance/go.mod
 
-      - uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
+      - id: rust_toolchain
+        if: needs.policy.outputs.go_only != 'true'
+        uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
         with:
           toolchain: 1.99.0
 
       - name: Install Semgrep
+        id: install_semgrep
         run: |
           python3 -m pip install --upgrade pip
           python3 -m pip install semgrep==1.185.0
 
       - name: Install gosec + govulncheck
+        id: install_go_tools
         run: |
           GOTOOLCHAIN=auto go install github.com/securego/gosec/v2/cmd/gosec@5eb1d104ef85ff2c905c877eb600e8c1dee33a22 # v2.30.0
           GOTOOLCHAIN=auto go install golang.org/x/vuln/cmd/govulncheck@v1.8.0
@@ -111,20 +177,38 @@ jobs:
 
       - name: Cache cargo-audit binary
         id: cache-cargo-audit-sec
+        if: needs.policy.outputs.go_only != 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
         with:
           path: ~/.cargo/bin/cargo-audit
           key: cargo-audit-${{ runner.os }}-v0.23.0
 
       - name: Install cargo-audit
-        if: steps.cache-cargo-audit-sec.outputs.cache-hit != 'true'
+        id: install_cargo_audit
+        if: needs.policy.outputs.go_only != 'true' && steps.cache-cargo-audit-sec.outputs.cache-hit != 'true'
         run: cargo install cargo-audit@0.23.0 --locked
 
       - name: Prepare OpenSSL bundle
         uses: ./.github/actions/openssl-bundle
 
       - name: Security precheck gate
-        run: scripts/security/precheck.sh --ci
+        id: precheck
+        env: {GO_ONLY: "${{ needs.policy.outputs.go_only }}"}
+        run: |
+          set -euo pipefail
+          unset RUBIN_GO_ONLY RUBIN_P2P_INTEROP
+          if [[ "${GO_ONLY}" == "true" ]]; then
+            scripts/dev-env.sh --go -- scripts/security/precheck.sh --ci
+          else
+            scripts/security/precheck.sh --ci
+          fi
+
+      - name: Publish security_ai job summary
+        id: summary
+        if: always()
+        env: {JOB_NAME: security_ai, GO_ONLY: "${{ needs.policy.outputs.go_only }}", BASE_SHA: "${{ needs.policy.outputs.base_sha }}", HEAD_SHA: "${{ needs.policy.outputs.head_sha }}", EVENT_SHA: "${{ needs.policy.outputs.event_sha }}", RUN_ID: "${{ github.run_id }}", RUN_ATTEMPT: "${{ github.run_attempt }}", RUBIN_EXTRA_cache_cargo_audit_hit: "${{ steps.cache-cargo-audit-sec.outputs.cache-hit }}", RUBIN_STEP_setup_go: "${{ steps.setup_go.outcome }}", RUBIN_STEP_rust_toolchain: "${{ steps.rust_toolchain.outcome }}", RUBIN_STEP_install_semgrep: "${{ steps.install_semgrep.outcome }}", RUBIN_STEP_install_go_tools: "${{ steps.install_go_tools.outcome }}", RUBIN_STEP_cache_cargo_audit: "${{ steps.cache-cargo-audit-sec.outcome }}", RUBIN_STEP_install_cargo_audit: "${{ steps.install_cargo_audit.outcome }}", RUBIN_STEP_precheck: "${{ steps.precheck.outcome }}"}
+        run: |
+          python3 -c 'import json, os, pathlib, subprocess; p = subprocess.run(["git", "rev-parse", "HEAD"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False); d = {"job": os.environ["JOB_NAME"], "go_only": os.environ.get("GO_ONLY", ""), "base_sha": os.environ.get("BASE_SHA", ""), "head_sha": os.environ.get("HEAD_SHA", ""), "event_sha": os.environ.get("EVENT_SHA", ""), "actual_checkout": p.stdout.strip().lower() if p.returncode == 0 else "", "run_id": os.environ.get("RUN_ID", ""), "run_attempt": os.environ.get("RUN_ATTEMPT", ""), "steps": {k[11:]: v for k, v in sorted(os.environ.items()) if k.startswith("RUBIN_STEP_")}}; d.update({k[12:]: v for k, v in sorted(os.environ.items()) if k.startswith("RUBIN_EXTRA_")}); f = pathlib.Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8"); f.write("summary=" + json.dumps(d, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"); f.close()'
 
   cpd-check:
     name: "Duplication check (jscpd)"
@@ -143,16 +227,32 @@ jobs:
   formal:
     needs: policy
     runs-on: ubuntu-latest
-    outputs:
-      run_formal: ${{ steps.formal_gate.outputs.run_formal }}
+    outputs: {run_formal: "${{ steps.formal_gate.outputs.run_formal }}", summary: "${{ steps.summary.outputs.summary }}"}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          ref: "${{ needs.policy.outputs.go_only == 'true' && needs.policy.outputs.head_sha || '' }}"
 
       - name: Classify formal relevance
         id: formal_gate
-        run: python3 tools/ci_formal_relevance.py --job formal
+        env: {GO_ONLY: "${{ needs.policy.outputs.go_only }}", BASE_SHA: "${{ needs.policy.outputs.base_sha }}", HEAD_SHA: "${{ needs.policy.outputs.head_sha }}"}
+        run: |
+          set -euo pipefail
+          case "${GO_ONLY:-}" in
+            true)
+              [[ "${GITHUB_EVENT_NAME:-}" == "pull_request" && "${BASE_SHA:-}" =~ ^[0-9a-f]{40}$ && "${HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || { echo "ERROR: invalid Go-only formal gate metadata" >&2; exit 1; }
+              [[ "$(git rev-parse --verify "${BASE_SHA}^{commit}" 2>/dev/null || true)" == "${BASE_SHA}" && "$(git rev-parse --verify "HEAD^{commit}" 2>/dev/null || true)" == "${HEAD_SHA}" ]] || { echo "ERROR: formal checkout or base commit mismatch" >&2; exit 1; }
+              git merge-base --is-ancestor "${BASE_SHA}" "${HEAD_SHA}" || { echo "ERROR: base commit ${BASE_SHA} is not ancestor of ${HEAD_SHA}" >&2; exit 1; }
+              ref_name="rubin-go-base-$$-${RANDOM}"
+              git update-ref "refs/remotes/origin/${ref_name}" "${BASE_SHA}" 0000000000000000000000000000000000000000
+              trap 'git update-ref -d "refs/remotes/origin/${ref_name}" >/dev/null 2>&1 || true' EXIT
+              [[ "$(git rev-parse --verify "origin/${ref_name}^{commit}" 2>/dev/null || true)" == "${BASE_SHA}" ]] || { echo "ERROR: temporary base ref resolution mismatch" >&2; exit 1; }
+              GITHUB_BASE_REF="${ref_name}" python3 tools/ci_formal_relevance.py --job formal
+              ;;
+            false) python3 tools/ci_formal_relevance.py --job formal ;;
+            *) echo "ERROR: invalid GO_ONLY=${GO_ONLY:-}" >&2; exit 1 ;;
+          esac
 
       - name: Cache Lean toolchain
         if: steps.formal_gate.outputs.run_formal == 'true'
@@ -193,7 +293,7 @@ jobs:
               exit 0
             fi
             printf '%s\n' "$install_output" >&2
-            if printf '%s\n' "$install_output" | grep -Fq "is already installed"; then
+            if grep -Fq "is already installed" <<< "$install_output"; then
               elan default "$TOOLCHAIN"
               exit 0
             fi
@@ -214,6 +314,7 @@ jobs:
             lake-formal-v2-${{ runner.os }}-${{ hashFiles('rubin-formal/lean-toolchain', 'rubin-formal/lakefile.lean', 'rubin-formal/lake-manifest.json') }}-
 
       - name: Lean package checks (rubin-formal)
+        id: lean_checks
         if: steps.formal_gate.outputs.run_formal == 'true'
         run: |
           cd rubin-formal
@@ -223,34 +324,48 @@ jobs:
           python3 -m tools.check_formal_registry_truth
 
       - name: Formal coverage baseline check
+        id: formal_coverage
         if: steps.formal_gate.outputs.run_formal == 'true'
         run: python3 tools/check_formal_coverage.py
 
       - name: Formal refinement bridge check
+        id: formal_bridge
         if: steps.formal_gate.outputs.run_formal == 'true'
         run: python3 tools/check_formal_refinement_bridge.py
 
       - name: Formal claims lint
+        id: formal_claims
         if: steps.formal_gate.outputs.run_formal == 'true'
         run: python3 tools/check_formal_claims_lint.py
 
       - name: Formal risk gate (Phase-0/devnet)
+        id: formal_risk
         if: steps.formal_gate.outputs.run_formal == 'true'
         run: python3 tools/check_formal_risk_gate.py --profile phase0
 
       - name: Map iteration determinism lint (Go/Rust)
+        id: map_determinism
         if: steps.formal_gate.outputs.run_formal == 'true'
         run: python3 tools/check_map_iteration_determinism.py
+
+      - name: Publish formal job summary
+        id: summary
+        if: always()
+        env: {JOB_NAME: formal, GO_ONLY: "${{ needs.policy.outputs.go_only }}", BASE_SHA: "${{ needs.policy.outputs.base_sha }}", HEAD_SHA: "${{ needs.policy.outputs.head_sha }}", EVENT_SHA: "${{ needs.policy.outputs.event_sha }}", RUN_ID: "${{ github.run_id }}", RUN_ATTEMPT: "${{ github.run_attempt }}", RUBIN_EXTRA_run_formal: "${{ steps.formal_gate.outputs.run_formal }}", RUBIN_STEP_formal_gate: "${{ steps.formal_gate.outcome }}", RUBIN_STEP_lean_checks: "${{ steps.lean_checks.outcome }}", RUBIN_STEP_formal_coverage: "${{ steps.formal_coverage.outcome }}", RUBIN_STEP_formal_bridge: "${{ steps.formal_bridge.outcome }}", RUBIN_STEP_formal_claims: "${{ steps.formal_claims.outcome }}", RUBIN_STEP_formal_risk: "${{ steps.formal_risk.outcome }}", RUBIN_STEP_map_determinism: "${{ steps.map_determinism.outcome }}"}
+        run: |
+          python3 -c 'import json, os, pathlib, subprocess; p = subprocess.run(["git", "rev-parse", "HEAD"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False); d = {"job": os.environ["JOB_NAME"], "go_only": os.environ.get("GO_ONLY", ""), "base_sha": os.environ.get("BASE_SHA", ""), "head_sha": os.environ.get("HEAD_SHA", ""), "event_sha": os.environ.get("EVENT_SHA", ""), "actual_checkout": p.stdout.strip().lower() if p.returncode == 0 else "", "run_id": os.environ.get("RUN_ID", ""), "run_attempt": os.environ.get("RUN_ATTEMPT", ""), "steps": {k[11:]: v for k, v in sorted(os.environ.items()) if k.startswith("RUBIN_STEP_")}}; d.update({k[12:]: v for k, v in sorted(os.environ.items()) if k.startswith("RUBIN_EXTRA_")}); f = pathlib.Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8"); f.write("summary=" + json.dumps(d, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"); f.close()'
 
   test:
     needs: policy
     runs-on: ubuntu-latest
+    outputs: {run_test: "${{ steps.test_gate.outputs.run_test }}", summary: "${{ steps.summary.outputs.summary }}"}
     env:
       PYTHONSAFEPATH: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          ref: "${{ needs.policy.outputs.go_only == 'true' && needs.policy.outputs.head_sha || '' }}"
 
       - name: Classify test relevance
         id: test_gate
@@ -259,6 +374,7 @@ jobs:
         run: python3 tools/ci_test_relevance.py
 
       - name: Strict JSON parse (tracked)
+        id: strict_json
         run: |
           python3 - <<'PY'
           import json, subprocess, sys
@@ -296,18 +412,21 @@ jobs:
           print(f"ok: {len(paths)} files")
           PY
 
-      - if: steps.test_gate.outputs.run_test == 'true' && github.repository == '2tbmz9y2xt-lang/rubin-protocol' && github.actor == '2tbmz9y2xt-lang' && github.triggering_actor == '2tbmz9y2xt-lang' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == '2tbmz9y2xt-lang'))
+      - id: relay_key
+        if: steps.test_gate.outputs.run_test == 'true' && github.repository == '2tbmz9y2xt-lang/rubin-protocol' && github.actor == '2tbmz9y2xt-lang' && github.triggering_actor == '2tbmz9y2xt-lang' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == '2tbmz9y2xt-lang'))
         env: {RUBIN_FORMAL_DEPLOY_KEY: "${{ secrets.RUBIN_FORMAL_DEPLOY_KEY }}"}
         run: |
           key="$(mktemp)"; trap 'rm -f "$key"' EXIT
           printf '%s\n' "$RUBIN_FORMAL_DEPLOY_KEY" > "$key"
           test "$(ssh-keygen -y -f "$key" | awk '{print $1, $2}')" = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINvdTwflUW8AaJ7VkIOwURD5MQcmn5JCZtD3geiYFSqZ'
 
-      - if: steps.test_gate.outputs.run_test == 'true' && github.repository == '2tbmz9y2xt-lang/rubin-protocol' && github.actor == '2tbmz9y2xt-lang' && github.triggering_actor == '2tbmz9y2xt-lang' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == '2tbmz9y2xt-lang'))
+      - id: relay_checkout
+        if: steps.test_gate.outputs.run_test == 'true' && github.repository == '2tbmz9y2xt-lang/rubin-protocol' && github.actor == '2tbmz9y2xt-lang' && github.triggering_actor == '2tbmz9y2xt-lang' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == '2tbmz9y2xt-lang'))
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: {repository: 2tbmz9y2xt-lang/rubin-spec, ref: 991df8ea2f44b79446506bbd51ad6c8c97467a4d, path: .ci/rubin-spec, sparse-checkout: conformance/CV-P2P-CANONICAL-BLOCK-RELAY.json, sparse-checkout-cone-mode: false, ssh-key: "${{ secrets.RUBIN_FORMAL_DEPLOY_KEY }}", persist-credentials: false}
 
-      - if: steps.test_gate.outputs.run_test == 'true' && github.repository == '2tbmz9y2xt-lang/rubin-protocol' && github.actor == '2tbmz9y2xt-lang' && github.triggering_actor == '2tbmz9y2xt-lang' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == '2tbmz9y2xt-lang'))
+      - id: relay_sha256
+        if: steps.test_gate.outputs.run_test == 'true' && github.repository == '2tbmz9y2xt-lang/rubin-protocol' && github.actor == '2tbmz9y2xt-lang' && github.triggering_actor == '2tbmz9y2xt-lang' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == '2tbmz9y2xt-lang'))
         run: |
           echo '1655fb765d696df6fd81a606bf8be86d09143aa7ed5379434a16d9c0c5e60576  .ci/rubin-spec/conformance/CV-P2P-CANONICAL-BLOCK-RELAY.json' | sha256sum -c -
           echo "RUBIN_SPEC_ROOT=${GITHUB_WORKSPACE}/.ci/rubin-spec" >> "$GITHUB_ENV"
@@ -317,22 +436,32 @@ jobs:
         uses: ./.github/actions/openssl-bundle
 
       - name: Verify OpenSSL PQ algorithms
+        id: openssl_pq
         if: steps.test_gate.outputs.run_test == 'true'
         run: |
           openssl version
           openssl list -signature-algorithms | grep -E 'ML-DSA-87'
 
       - name: FIPS provider preflight (module + PQ visibility)
+        id: fips_preflight
         if: steps.test_gate.outputs.run_test == 'true'
         env:
+          GO_ONLY: ${{ needs.policy.outputs.go_only }}
           RUBIN_OPENSSL_PREFIX: ${{ env.OPENSSL_DIR }}
           RUBIN_OPENSSL_MODULES: ${{ env.OPENSSL_MODULES }}
           RUBIN_OPENSSL_CONF: ${{ env.OPENSSL_CONF }}
           RUBIN_OPENSSL_FIPS_MODE: only
         run: |
-          scripts/dev-env.sh -- scripts/crypto/openssl/fips-preflight.sh
+          set -euo pipefail
+          unset RUBIN_GO_ONLY RUBIN_P2P_INTEROP
+          if [[ "${GO_ONLY}" == "true" ]]; then
+            scripts/dev-env.sh --go -- scripts/crypto/openssl/fips-preflight.sh
+          else
+            scripts/dev-env.sh -- scripts/crypto/openssl/fips-preflight.sh
+          fi
 
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      - id: setup_go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         if: steps.test_gate.outputs.run_test == 'true'
         with:
           go-version: '1.27.5'
@@ -340,8 +469,10 @@ jobs:
           cache-dependency-path: clients/go/go.mod
 
       - name: OpenSSL deterministic ML-DSA-87 signing smoke
+        id: mldsa_smoke
         if: steps.test_gate.outputs.run_test == 'true'
         env:
+          GO_ONLY: ${{ needs.policy.outputs.go_only }}
           RUBIN_OPENSSL_PREFIX: ${{ env.OPENSSL_DIR }}
           RUBIN_OPENSSL_MODULES: ${{ env.OPENSSL_MODULES }}
           RUBIN_OPENSSL_CONF: ${{ env.OPENSSL_CONF }}
@@ -352,9 +483,15 @@ jobs:
           RUBIN_OPENSSL_SKIP_FIPS_GUARD: '1'
         run: |
           set -euo pipefail
+          unset RUBIN_GO_ONLY RUBIN_P2P_INTEROP
           TEST_NAME=TestSignDigest32ForConformanceFixture_Deterministic
           OUT="$(mktemp)"
-          scripts/dev-env.sh -- bash -lc "cd clients/go && go test -json -run '^${TEST_NAME}$' ./consensus -count=1" | tee "$OUT"
+          trap 'rm -f "$OUT"' EXIT
+          if [[ "${GO_ONLY}" == "true" ]]; then
+            scripts/dev-env.sh --go -- go -C clients/go test -json -run "^${TEST_NAME}$" ./consensus -count=1 | tee "$OUT"
+          else
+            scripts/dev-env.sh -- bash -lc "cd clients/go && go test -json -run '^${TEST_NAME}$' ./consensus -count=1" | tee "$OUT"
+          fi
           # jq -R 'fromjson?' tolerates any non-JSON line that might appear on
           # stdout (defense in depth against future wrapper noise) and only
           # parses well-formed event lines.
@@ -367,15 +504,16 @@ jobs:
             exit 1
           fi
 
-      - uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
-        if: steps.test_gate.outputs.run_test == 'true'
+      - id: rust_toolchain
+        uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
+        if: steps.test_gate.outputs.run_test == 'true' && needs.policy.outputs.go_only != 'true'
         with:
           toolchain: 1.99.0
           components: rustfmt, clippy
 
       - name: Resolve Rust cache identity
         id: rust_cache_identity
-        if: steps.test_gate.outputs.run_test == 'true'
+        if: steps.test_gate.outputs.run_test == 'true' && needs.policy.outputs.go_only != 'true'
         run: |
           release="$(rustc --version --verbose | sed -n 's/^release: //p')"
           if [[ ! "$release" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
@@ -385,8 +523,9 @@ jobs:
           echo "release=$release" >> "$GITHUB_OUTPUT"
 
       - name: Cache Cargo registry
+        id: cache_cargo_registry
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
-        if: steps.test_gate.outputs.run_test == 'true'
+        if: steps.test_gate.outputs.run_test == 'true' && needs.policy.outputs.go_only != 'true'
         with:
           path: |
             ~/.cargo/registry/index
@@ -397,8 +536,9 @@ jobs:
             cargo-registry-v2-${{ runner.os }}-
 
       - name: Cache Rust test target
+        id: cache_rust_target
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
-        if: steps.test_gate.outputs.run_test == 'true'
+        if: steps.test_gate.outputs.run_test == 'true' && needs.policy.outputs.go_only != 'true'
         with:
           path: |
             clients/rust/target
@@ -406,127 +546,351 @@ jobs:
           restore-keys: |
             rust-test-v2-${{ runner.os }}-${{ steps.rust_cache_identity.outputs.release }}-${{ hashFiles('clients/rust/Cargo.lock', 'clients/rust/Cargo.toml', 'clients/rust/crates/**/Cargo.toml', 'scripts/crypto/openssl/source-checksums.sha256') }}-
 
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
+      - id: setup_node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
         if: steps.test_gate.outputs.run_test == 'true'
         with:
           node-version-file: '.node-version'
           package-manager-cache: false
 
       - name: Go fmt
+        id: go_fmt
         if: steps.test_gate.outputs.run_test == 'true'
         run: |
+          set -euo pipefail
           cd clients/go
-          test -z "$(gofmt -l .)"
+          out="$(gofmt -l .)" || exit $?
+          [[ -z "${out}" ]] || { printf '%s\n' "${out}" >&2; exit 1; }
 
       - name: Conformance Go fmt
+        id: conformance_go_fmt
         if: steps.test_gate.outputs.run_test == 'true'
         run: |
+          set -euo pipefail
           cd conformance
-          test -z "$(gofmt -l .)"
+          out="$(gofmt -l .)" || exit $?
+          [[ -z "${out}" ]] || { printf '%s\n' "${out}" >&2; exit 1; }
 
       - name: Go tests
+        id: go_tests
         if: steps.test_gate.outputs.run_test == 'true'
+        env: {GO_ONLY: "${{ needs.policy.outputs.go_only }}"}
         run: |
-          cd clients/go
-          set -o pipefail
-          go test -json ./node/p2p -run '^TestCanonicalBlockRelayFixtureRows$' -count=1 | awk -v require_pass="${RUBIN_SPEC_ROOT:+1}" '{print} /"Action":"pass"/ && /"Test":"TestCanonicalBlockRelayFixtureRows"/ {passed=1} /"Action":"skip"/ && /"Test":"TestCanonicalBlockRelayFixtureRows"/ {skipped=1} END {exit require_pass ? !passed : !skipped}'
-          go test ./...
+          set -euo pipefail
+          unset RUBIN_GO_ONLY RUBIN_P2P_INTEROP
+          require_pass="${RUBIN_SPEC_ROOT:+1}"
+          if [[ "${GO_ONLY}" == "true" ]]; then
+            scripts/dev-env.sh --go -- go -C clients/go test -json ./node/p2p -run '^TestCanonicalBlockRelayFixtureRows$' -count=1 | awk -v require_pass="${require_pass}" '{print} /"Action":"pass"/ && /"Test":"TestCanonicalBlockRelayFixtureRows"/ {passed=1} /"Action":"skip"/ && /"Test":"TestCanonicalBlockRelayFixtureRows"/ {skipped=1} END {exit require_pass ? !passed : !skipped}'
+            scripts/dev-env.sh --go -- go -C clients/go test -count=1 -skip '^(TestRubinConsensusCLI_RustParity_SeedRequests|FuzzRubinConsensusCLI_RustParity_(MerkleRoots|ParseTx|Sighash))$' ./...
+          else
+            cd clients/go
+            go test -json ./node/p2p -run '^TestCanonicalBlockRelayFixtureRows$' -count=1 | awk -v require_pass="${require_pass}" '{print} /"Action":"pass"/ && /"Test":"TestCanonicalBlockRelayFixtureRows"/ {passed=1} /"Action":"skip"/ && /"Test":"TestCanonicalBlockRelayFixtureRows"/ {skipped=1} END {exit require_pass ? !passed : !skipped}'
+            go test ./...
+          fi
 
       - name: Conformance Go tests
+        id: conformance_go_tests
         if: steps.test_gate.outputs.run_test == 'true'
+        env: {GO_ONLY: "${{ needs.policy.outputs.go_only }}"}
         run: |
-          cd conformance
-          go test ./...
+          set -euo pipefail
+          unset RUBIN_GO_ONLY RUBIN_P2P_INTEROP
+          if [[ "${GO_ONLY}" == "true" ]]; then
+            scripts/dev-env.sh --go -- go -C conformance test -count=1 ./...
+          else
+            cd conformance
+            go test ./...
+          fi
 
       - name: Go vet
+        id: go_vet
         if: steps.test_gate.outputs.run_test == 'true'
         run: |
           cd clients/go
           go vet ./...
 
       - name: Conformance Go vet
+        id: conformance_go_vet
         if: steps.test_gate.outputs.run_test == 'true'
         run: |
           cd conformance
           go vet ./...
 
       - name: Rust fmt
-        if: steps.test_gate.outputs.run_test == 'true'
+        id: rust_fmt
+        if: steps.test_gate.outputs.run_test == 'true' && needs.policy.outputs.go_only != 'true'
         run: |
           cd clients/rust
           cargo fmt -- --check
 
       - name: Rust tests
-        if: steps.test_gate.outputs.run_test == 'true'
+        id: rust_tests
+        if: steps.test_gate.outputs.run_test == 'true' && needs.policy.outputs.go_only != 'true'
         run: |
           cd clients/rust
           cargo test --workspace
 
       - name: Rust clippy
-        if: steps.test_gate.outputs.run_test == 'true'
+        id: rust_clippy
+        if: steps.test_gate.outputs.run_test == 'true' && needs.policy.outputs.go_only != 'true'
         run: |
           cd clients/rust
           cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Simplicity corpora drift check
+        id: simplicity_drift
         if: steps.test_gate.outputs.run_test == 'true'
         run: python3 tools/gen_simplicity_encoding_corpus.py --check
 
       - name: Rust consensus total parity gate
-        if: steps.test_gate.outputs.run_test == 'true'
+        id: rust_parity
+        if: steps.test_gate.outputs.run_test == 'true' && needs.policy.outputs.go_only != 'true'
         run: |
           ./scripts/rust-consensus-total-parity-gate.sh
           cat /tmp/rust-consensus-total-parity-report.json
 
-      - name: Node runtime total parity gate
-        if: steps.test_gate.outputs.run_test == 'true'
+      - name: Go conformance bundle (full)
+        id: go_cv_full
+        if: steps.test_gate.outputs.run_test == 'true' && needs.policy.outputs.go_only == 'true'
         run: |
-          ./scripts/node-runtime-total-parity-gate.sh
-          cat /tmp/node-runtime-total-parity-report.json
+          set -euo pipefail
+          unset RUBIN_GO_ONLY RUBIN_P2P_INTEROP
+          scripts/dev-env.sh --go -- python3 conformance/runner/run_cv_bundle.py --go-only
+
+      - name: Go conformance bundle (PV rerun)
+        id: go_cv_pv
+        if: steps.test_gate.outputs.run_test == 'true' && needs.policy.outputs.go_only == 'true'
+        run: |
+          set -euo pipefail
+          unset RUBIN_GO_ONLY RUBIN_P2P_INTEROP
+          scripts/dev-env.sh --go -- python3 conformance/runner/run_cv_bundle.py --go-only --only-gates CV-PV-CACHE CV-PV-CURSOR CV-PV-DA CV-PV-DAG CV-PV-ERR CV-PV-MIXED CV-PV-STRESS
+
+      - name: Go stage2 fuzz inventory check
+        id: go_fuzz_inventory
+        if: steps.test_gate.outputs.run_test == 'true' && needs.policy.outputs.go_only == 'true'
+        run: |
+          set -euo pipefail
+          unset RUBIN_GO_ONLY RUBIN_P2P_INTEROP
+          scripts/dev-env.sh --go -- scripts/ci/run_fuzz_stage2.sh --check-inventory
+
+      - name: Go MDBX tagged fixture tests
+        id: go_mdbx_fixture
+        if: steps.test_gate.outputs.run_test == 'true' && needs.policy.outputs.go_only == 'true'
+        run: |
+          set -euo pipefail
+          unset RUBIN_GO_ONLY RUBIN_P2P_INTEROP
+          json_out="$(mktemp)"; trap 'rm -f "${json_out}"' EXIT; rc=0
+          scripts/dev-env.sh --go -- go -C clients/go test -tags=rubin_mdbx_fixture -count=1 -json ./internal/mdbx -run '^TestTreeRootRead' > "${json_out}" || rc=$?
+          cat "${json_out}"; [[ "${rc}" -eq 0 ]] || exit "${rc}"
+
+          python3 - "${json_out}" "TestTreeRootReadCandidate,TestTreeRootReadConcurrentEvidenceRaceV1,TestTreeRootReadConcurrentExpiryV1,TestTreeRootReadExpiredReaderV1,TestTreeRootReadFailurePreservationV1,TestTreeRootReadFaultV1,TestTreeRootReadGenesisV1,TestTreeRootReadOutcomeV1,TestTreeRootReadRecordBoundaryV1,TestTreeRootReadV1" <<'PY'
+          import json, math, sys
+          from pathlib import Path
+          req = {x for x in sys.argv[2].split(",") if x}
+          def bad_const(t): raise ValueError(t)
+          def fin_float(t):
+              v = float(t)
+              if not math.isfinite(v): raise ValueError(t)
+              return v
+          lines = [ln.strip() for ln in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines() if ln.strip()]
+          if not lines: raise SystemExit("empty go test -json output")
+          passed = set()
+          for ln in lines:
+              ev = json.loads(ln, parse_constant=bad_const, parse_float=fin_float)
+              if not isinstance(ev, dict): raise SystemExit("non-object JSON event")
+              act, name = ev.get("Action"), ev.get("Test")
+              if act in ("fail", "skip"): raise SystemExit(f"MDBX fixture test event action={act} for {name!r}")
+              if act == "pass" and isinstance(name, str) and name and "/" not in name: passed.add(name)
+          missing = sorted(req - passed)
+          if missing: raise SystemExit("missing passing MDBX fixture tests: " + ",".join(missing))
+          PY
+
+      - name: Node runtime total parity gate
+        id: node_parity
+        if: steps.test_gate.outputs.run_test == 'true'
+        env: {GO_ONLY: "${{ needs.policy.outputs.go_only }}"}
+        run: |
+          set -euo pipefail
+          unset RUBIN_GO_ONLY RUBIN_P2P_INTEROP
+          if [[ "${GO_ONLY}" == "true" ]]; then
+            scripts/dev-env.sh --go -- bash scripts/node-runtime-total-parity-gate.sh
+          else
+            ./scripts/node-runtime-total-parity-gate.sh
+            cat /tmp/node-runtime-total-parity-report.json
+          fi
+
+      - name: Publish test job summary
+        id: summary
+        if: always()
+        env: {JOB_NAME: test, GO_ONLY: "${{ needs.policy.outputs.go_only }}", BASE_SHA: "${{ needs.policy.outputs.base_sha }}", HEAD_SHA: "${{ needs.policy.outputs.head_sha }}", EVENT_SHA: "${{ needs.policy.outputs.event_sha }}", RUN_ID: "${{ github.run_id }}", RUN_ATTEMPT: "${{ github.run_attempt }}", RUBIN_EXTRA_run_test: "${{ steps.test_gate.outputs.run_test }}", RUBIN_EXTRA_relay_trusted: "${{ github.repository == '2tbmz9y2xt-lang/rubin-protocol' && github.actor == '2tbmz9y2xt-lang' && github.triggering_actor == '2tbmz9y2xt-lang' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == '2tbmz9y2xt-lang')) }}", RUBIN_STEP_test_gate: "${{ steps.test_gate.outcome }}", RUBIN_STEP_strict_json: "${{ steps.strict_json.outcome }}", RUBIN_STEP_relay_key: "${{ steps.relay_key.outcome }}", RUBIN_STEP_relay_checkout: "${{ steps.relay_checkout.outcome }}", RUBIN_STEP_relay_sha256: "${{ steps.relay_sha256.outcome }}", RUBIN_STEP_openssl_pq: "${{ steps.openssl_pq.outcome }}", RUBIN_STEP_fips_preflight: "${{ steps.fips_preflight.outcome }}", RUBIN_STEP_setup_go: "${{ steps.setup_go.outcome }}", RUBIN_STEP_mldsa_smoke: "${{ steps.mldsa_smoke.outcome }}", RUBIN_STEP_rust_toolchain: "${{ steps.rust_toolchain.outcome }}", RUBIN_STEP_rust_cache_identity: "${{ steps.rust_cache_identity.outcome }}", RUBIN_STEP_cache_cargo_registry: "${{ steps.cache_cargo_registry.outcome }}", RUBIN_STEP_cache_rust_target: "${{ steps.cache_rust_target.outcome }}", RUBIN_STEP_setup_node: "${{ steps.setup_node.outcome }}", RUBIN_STEP_go_fmt: "${{ steps.go_fmt.outcome }}", RUBIN_STEP_conformance_go_fmt: "${{ steps.conformance_go_fmt.outcome }}", RUBIN_STEP_go_tests: "${{ steps.go_tests.outcome }}", RUBIN_STEP_conformance_go_tests: "${{ steps.conformance_go_tests.outcome }}", RUBIN_STEP_go_vet: "${{ steps.go_vet.outcome }}", RUBIN_STEP_conformance_go_vet: "${{ steps.conformance_go_vet.outcome }}", RUBIN_STEP_rust_fmt: "${{ steps.rust_fmt.outcome }}", RUBIN_STEP_rust_tests: "${{ steps.rust_tests.outcome }}", RUBIN_STEP_rust_clippy: "${{ steps.rust_clippy.outcome }}", RUBIN_STEP_simplicity_drift: "${{ steps.simplicity_drift.outcome }}", RUBIN_STEP_rust_parity: "${{ steps.rust_parity.outcome }}", RUBIN_STEP_go_cv_full: "${{ steps.go_cv_full.outcome }}", RUBIN_STEP_go_cv_pv: "${{ steps.go_cv_pv.outcome }}", RUBIN_STEP_go_fuzz_inventory: "${{ steps.go_fuzz_inventory.outcome }}", RUBIN_STEP_go_mdbx_fixture: "${{ steps.go_mdbx_fixture.outcome }}", RUBIN_STEP_node_parity: "${{ steps.node_parity.outcome }}"}
+        run: |
+          python3 -c 'import json, os, pathlib, subprocess; p = subprocess.run(["git", "rev-parse", "HEAD"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False); d = {"job": os.environ["JOB_NAME"], "go_only": os.environ.get("GO_ONLY", ""), "base_sha": os.environ.get("BASE_SHA", ""), "head_sha": os.environ.get("HEAD_SHA", ""), "event_sha": os.environ.get("EVENT_SHA", ""), "actual_checkout": p.stdout.strip().lower() if p.returncode == 0 else "", "run_id": os.environ.get("RUN_ID", ""), "run_attempt": os.environ.get("RUN_ATTEMPT", ""), "steps": {k[11:]: v for k, v in sorted(os.environ.items()) if k.startswith("RUBIN_STEP_")}}; d.update({k[12:]: v for k, v in sorted(os.environ.items()) if k.startswith("RUBIN_EXTRA_")}); f = pathlib.Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8"); f.write("summary=" + json.dumps(d, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"); f.close()'
 
   go_race_node:
     name: Go node race gate
     needs: policy
     runs-on: ubuntu-latest
+    outputs: {summary: "${{ steps.summary.outputs.summary }}"}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {ref: "${{ needs.policy.outputs.go_only == 'true' && needs.policy.outputs.head_sha || '' }}"}
 
       - name: Prepare OpenSSL bundle
         uses: ./.github/actions/openssl-bundle
 
       - name: Verify OpenSSL PQ algorithms
+        id: openssl_pq
         run: |
           openssl version
           openssl list -signature-algorithms | grep -E 'ML-DSA-87'
 
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      - id: setup_go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.27.5'
           cache: true
           cache-dependency-path: clients/go/go.mod
 
       - name: Targeted Go race tests for node concurrency
+        id: node_race
+        env: {GO_ONLY: "${{ needs.policy.outputs.go_only }}"}
         run: |
-          TEST_REGEX='Test(MempoolAddTxWaitsForChainStateWriter|MempoolAddTxRejectsWhenWriterInvalidatesSnapshotBeforeAdmission|MempoolAddTxWaitsForPolicyWriterBeforeSnapshot|ApplyBlockWithReorgRequeuesDisconnectedTransactionsIntoMempool|ApplyBlockWithReorgRollbackRestoresMempoolAfterPersistFailure)$'
-          scripts/dev-env.sh -- bash -lc "cd clients/go && go test -race ./node -run \"$TEST_REGEX\" -count=1"
+          set -euo pipefail
+          unset RUBIN_GO_ONLY RUBIN_P2P_INTEROP
+          if [[ "${GO_ONLY}" == "true" ]]; then
+            json_out="$(mktemp)"; trap 'rm -f "${json_out}"' EXIT; rc=0
+            scripts/dev-env.sh --go -- go -C clients/go test -json -race ./node -run '^Test(MempoolAddTxWaitsForChainStateWriter|MempoolAddTxRejectsWhenWriterInvalidatesSnapshotBeforeAdmission|MempoolAddTxWaitsForPolicyWriterBeforeSnapshot|ApplyBlockWithReorgRequeuesDisconnectedTransactionsIntoMempool|ApplyBlockWithReorgRollbackRestoresMempoolAfterPersistFailure)$' -count=1 > "${json_out}" || rc=$?
+            cat "${json_out}"; [[ "${rc}" -eq 0 ]] || exit "${rc}"
+
+            python3 - "${json_out}" "TestMempoolAddTxWaitsForChainStateWriter,TestMempoolAddTxRejectsWhenWriterInvalidatesSnapshotBeforeAdmission,TestMempoolAddTxWaitsForPolicyWriterBeforeSnapshot,TestApplyBlockWithReorgRequeuesDisconnectedTransactionsIntoMempool,TestApplyBlockWithReorgRollbackRestoresMempoolAfterPersistFailure" <<'PY'
+          import json, math, sys
+          from pathlib import Path
+          req = {x for x in sys.argv[2].split(",") if x}
+          def bad_const(t): raise ValueError(t)
+          def fin_float(t):
+              v = float(t)
+              if not math.isfinite(v): raise ValueError(t)
+              return v
+          lines = [ln.strip() for ln in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines() if ln.strip()]
+          if not lines: raise SystemExit("empty go test -json output")
+          passed = set()
+          for ln in lines:
+              ev = json.loads(ln, parse_constant=bad_const, parse_float=fin_float)
+              if not isinstance(ev, dict): raise SystemExit("non-object JSON event")
+              act, name = ev.get("Action"), ev.get("Test")
+              if act in ("fail", "skip"): raise SystemExit(f"node race test event action={act} for {name!r}")
+              if act == "pass" and isinstance(name, str) and name and "/" not in name: passed.add(name)
+          missing = sorted(req - passed)
+          if missing: raise SystemExit("missing passing node race tests: " + ",".join(missing))
+          PY
+          else
+            TEST_REGEX='Test(MempoolAddTxWaitsForChainStateWriter|MempoolAddTxRejectsWhenWriterInvalidatesSnapshotBeforeAdmission|MempoolAddTxWaitsForPolicyWriterBeforeSnapshot|ApplyBlockWithReorgRequeuesDisconnectedTransactionsIntoMempool|ApplyBlockWithReorgRollbackRestoresMempoolAfterPersistFailure)$'
+            scripts/dev-env.sh -- bash -lc "cd clients/go && go test -race ./node -run \"$TEST_REGEX\" -count=1"
+          fi
+
+      - name: Enumerate compiled MDBX race tests
+        id: mdbx_list
+        if: needs.policy.outputs.go_only == 'true'
+        run: |
+          set -euo pipefail
+          unset RUBIN_GO_ONLY RUBIN_P2P_INTEROP
+          list_out="$(mktemp)"; trap 'rm -f "${list_out}"' EXIT; rc=0
+          scripts/dev-env.sh --go -- go -C clients/go test -count=1 -race -run '^$' -list '^TestTreeRootRead' ./internal/mdbx > "${list_out}" || rc=$?
+          cat "${list_out}"; [[ "${rc}" -eq 0 ]] || exit "${rc}"
+
+          python3 - "${list_out}" <<'PY'
+          import os, sys, unicodedata
+          from pathlib import Path
+          required = ("TestTreeRootReadCandidate", "TestTreeRootReadConcurrentEvidenceRaceV1", "TestTreeRootReadConcurrentExpiryV1", "TestTreeRootReadExpiredReaderV1", "TestTreeRootReadFailurePreservationV1", "TestTreeRootReadGenesisV1", "TestTreeRootReadOutcomeV1", "TestTreeRootReadRecordBoundaryV1", "TestTreeRootReadV1")
+          pkg = "github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx"
+          lines = Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+          if len(lines) < 2: raise SystemExit("MDBX test discovery returned empty or incomplete output")
+          footer = lines[-1]
+          if not (footer == f"ok  \t{pkg}" or footer.startswith(f"ok  \t{pkg}\t")): raise SystemExit(f"MDBX test discovery missing package footer: {footer!r}")
+          discovered = []
+          for line in lines[:-1]:
+              if not line.startswith("TestTreeRootRead") or not all(c == "_" or unicodedata.category(c)[0] == "L" or unicodedata.category(c) == "Nd" for c in line) or line in discovered: raise SystemExit(f"MDBX test discovery invalid or duplicate entry: {line!r}")
+              discovered.append(line)
+          missing = [name for name in required if name not in discovered]
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as out:
+              out.write(f"has_all_required={'false' if missing else 'true'}\ndiscovered_tests={','.join(sorted(discovered))}\nmissing_tests={','.join(sorted(missing))}\n")
+          PY
 
       - name: Targeted Go race tests for mdbx Reader synchronization
+        id: mdbx_race
+        if: needs.policy.outputs.go_only != 'true' || steps.mdbx_list.outputs.has_all_required == 'true'
+        env: {GO_ONLY: "${{ needs.policy.outputs.go_only }}", DISCOVERED_TESTS: "${{ steps.mdbx_list.outputs.discovered_tests }}"}
         run: |
-          scripts/dev-env.sh -- bash -lc "cd clients/go && go test -race ./internal/mdbx -run '^TestTreeRootRead' -count=1"
+          set -euo pipefail
+          unset RUBIN_GO_ONLY RUBIN_P2P_INTEROP
+          if [[ "${GO_ONLY}" == "true" ]]; then
+            json_out="$(mktemp)"; trap 'rm -f "${json_out}"' EXIT; rc=0
+            scripts/dev-env.sh --go -- go -C clients/go test -json -race ./internal/mdbx -run '^TestTreeRootRead' -count=1 > "${json_out}" || rc=$?
+            cat "${json_out}"; [[ "${rc}" -eq 0 ]] || exit "${rc}"
+
+            python3 - "${json_out}" "${DISCOVERED_TESTS}" <<'PY'
+          import json, math, sys
+          from pathlib import Path
+          bound = {"TestTreeRootReadCandidate", "TestTreeRootReadConcurrentEvidenceRaceV1", "TestTreeRootReadConcurrentExpiryV1", "TestTreeRootReadExpiredReaderV1", "TestTreeRootReadFailurePreservationV1", "TestTreeRootReadGenesisV1", "TestTreeRootReadOutcomeV1", "TestTreeRootReadRecordBoundaryV1", "TestTreeRootReadV1"}
+          req = {x for x in sys.argv[2].split(",") if x}
+          if not bound <= req: raise SystemExit("incomplete MDBX discovered set: " + ",".join(sorted(bound - req)))
+          def bad_const(t): raise ValueError(t)
+          def fin_float(t):
+              v = float(t)
+              if not math.isfinite(v): raise ValueError(t)
+              return v
+          lines = [ln.strip() for ln in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines() if ln.strip()]
+          if not lines: raise SystemExit("empty go test -json output")
+          passed = set()
+          for ln in lines:
+              ev = json.loads(ln, parse_constant=bad_const, parse_float=fin_float)
+              if not isinstance(ev, dict): raise SystemExit("non-object JSON event")
+              act, name = ev.get("Action"), ev.get("Test")
+              if act in ("fail", "skip"): raise SystemExit(f"MDBX race test event action={act} for {name!r}")
+              if act == "pass" and isinstance(name, str) and name and "/" not in name: passed.add(name)
+          missing = sorted(req - passed)
+          if missing: raise SystemExit("missing passing MDBX race tests: " + ",".join(missing))
+          PY
+          else
+            scripts/dev-env.sh -- bash -lc "cd clients/go && go test -race ./internal/mdbx -run '^TestTreeRootRead' -count=1"
+          fi
+
+      - name: Publish go_race_node job summary
+        id: summary
+        if: always()
+        env: {JOB_NAME: go_race_node, GO_ONLY: "${{ needs.policy.outputs.go_only }}", BASE_SHA: "${{ needs.policy.outputs.base_sha }}", HEAD_SHA: "${{ needs.policy.outputs.head_sha }}", EVENT_SHA: "${{ needs.policy.outputs.event_sha }}", RUN_ID: "${{ github.run_id }}", RUN_ATTEMPT: "${{ github.run_attempt }}", RUBIN_EXTRA_mdbx_has_all_required: "${{ steps.mdbx_list.outputs.has_all_required }}", RUBIN_EXTRA_mdbx_missing_tests: "${{ steps.mdbx_list.outputs.missing_tests }}", RUBIN_EXTRA_mdbx_discovered_tests: "${{ steps.mdbx_list.outputs.discovered_tests }}", RUBIN_STEP_openssl_pq: "${{ steps.openssl_pq.outcome }}", RUBIN_STEP_setup_go: "${{ steps.setup_go.outcome }}", RUBIN_STEP_node_race: "${{ steps.node_race.outcome }}", RUBIN_STEP_mdbx_list: "${{ steps.mdbx_list.outcome }}", RUBIN_STEP_mdbx_race: "${{ steps.mdbx_race.outcome }}"}
+        run: |
+          python3 -c 'import json, os, pathlib, subprocess; p = subprocess.run(["git", "rev-parse", "HEAD"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False); d = {"job": os.environ["JOB_NAME"], "go_only": os.environ.get("GO_ONLY", ""), "base_sha": os.environ.get("BASE_SHA", ""), "head_sha": os.environ.get("HEAD_SHA", ""), "event_sha": os.environ.get("EVENT_SHA", ""), "actual_checkout": p.stdout.strip().lower() if p.returncode == 0 else "", "run_id": os.environ.get("RUN_ID", ""), "run_attempt": os.environ.get("RUN_ATTEMPT", ""), "steps": {k[11:]: v for k, v in sorted(os.environ.items()) if k.startswith("RUBIN_STEP_")}}; d.update({k[12:]: v for k, v in sorted(os.environ.items()) if k.startswith("RUBIN_EXTRA_")}); f = pathlib.Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8"); f.write("summary=" + json.dumps(d, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"); f.close()'
 
   formal_refinement:
     needs: policy
     runs-on: ubuntu-latest
-    outputs:
-      run_formal: ${{ steps.formal_gate.outputs.run_formal }}
+    outputs: {run_formal: "${{ steps.formal_gate.outputs.run_formal }}", summary: "${{ steps.summary.outputs.summary }}"}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          ref: "${{ needs.policy.outputs.go_only == 'true' && needs.policy.outputs.head_sha || '' }}"
 
       - name: Classify formal relevance
         id: formal_gate
-        run: python3 tools/ci_formal_relevance.py --job formal_refinement
+        env: {GO_ONLY: "${{ needs.policy.outputs.go_only }}", BASE_SHA: "${{ needs.policy.outputs.base_sha }}", HEAD_SHA: "${{ needs.policy.outputs.head_sha }}"}
+        run: |
+          set -euo pipefail
+          case "${GO_ONLY:-}" in
+            true)
+              [[ "${GITHUB_EVENT_NAME:-}" == "pull_request" && "${BASE_SHA:-}" =~ ^[0-9a-f]{40}$ && "${HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || { echo "ERROR: invalid Go-only formal gate metadata" >&2; exit 1; }
+              [[ "$(git rev-parse --verify "${BASE_SHA}^{commit}" 2>/dev/null || true)" == "${BASE_SHA}" && "$(git rev-parse --verify "HEAD^{commit}" 2>/dev/null || true)" == "${HEAD_SHA}" ]] || { echo "ERROR: formal checkout or base commit mismatch" >&2; exit 1; }
+              git merge-base --is-ancestor "${BASE_SHA}" "${HEAD_SHA}" || { echo "ERROR: base commit ${BASE_SHA} is not ancestor of ${HEAD_SHA}" >&2; exit 1; }
+              ref_name="rubin-go-base-$$-${RANDOM}"
+              git update-ref "refs/remotes/origin/${ref_name}" "${BASE_SHA}" 0000000000000000000000000000000000000000
+              trap 'git update-ref -d "refs/remotes/origin/${ref_name}" >/dev/null 2>&1 || true' EXIT
+              [[ "$(git rev-parse --verify "origin/${ref_name}^{commit}" 2>/dev/null || true)" == "${BASE_SHA}" ]] || { echo "ERROR: temporary base ref resolution mismatch" >&2; exit 1; }
+              GITHUB_BASE_REF="${ref_name}" python3 tools/ci_formal_relevance.py --job formal_refinement
+              ;;
+            false) python3 tools/ci_formal_relevance.py --job formal_refinement ;;
+            *) echo "ERROR: invalid GO_ONLY=${GO_ONLY:-}" >&2; exit 1 ;;
+          esac
 
       - name: Cache Lean toolchain
         if: steps.formal_gate.outputs.run_formal == 'true'
@@ -567,7 +931,7 @@ jobs:
               exit 0
             fi
             printf '%s\n' "$install_output" >&2
-            if printf '%s\n' "$install_output" | grep -Fq "is already installed"; then
+            if grep -Fq "is already installed" <<< "$install_output"; then
               elan default "$TOOLCHAIN"
               exit 0
             fi
@@ -584,6 +948,7 @@ jobs:
         uses: ./.github/actions/openssl-bundle
 
       - name: Verify OpenSSL PQ algorithms
+        id: openssl_pq
         if: steps.formal_gate.outputs.run_formal == 'true'
         env:
           OPENSSL_DIR: ${{ steps.openssl.outputs.openssl_dir }}
@@ -595,7 +960,8 @@ jobs:
           openssl version
           openssl list -signature-algorithms | grep -E 'ML-DSA-87'
 
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      - id: setup_go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         if: steps.formal_gate.outputs.run_formal == 'true'
         with:
           go-version: '1.27.5'
@@ -603,6 +969,7 @@ jobs:
           cache-dependency-path: clients/go/go.mod
 
       - name: Generate Go trace v1
+        id: go_trace
         if: steps.formal_gate.outputs.run_formal == 'true'
         env:
           OPENSSL_DIR: ${{ steps.openssl.outputs.openssl_dir }}
@@ -615,12 +982,14 @@ jobs:
           go run ./cmd/formal-trace --fixtures-dir ../../conformance/fixtures --out ../../rubin-formal/traces/go_trace_v1.jsonl
 
       - name: Generate Lean expected outputs (GoTraceV1.lean)
+        id: lean_expected
         if: steps.formal_gate.outputs.run_formal == 'true'
         run: |
           python3 tools/formal/gen_lean_refinement_from_traces.py --traces rubin-formal/traces/go_trace_v1.jsonl --out rubin-formal/RubinFormal/Refinement/GoTraceV1.lean
           git diff --exit-code -- rubin-formal/RubinFormal/Refinement/GoTraceV1.lean
 
       - name: Check Lean conformance vector staleness
+        id: lean_staleness
         if: steps.formal_gate.outputs.run_formal == 'true'
         run: |
           python3 tools/check_lean_conformance_staleness.py
@@ -635,6 +1004,7 @@ jobs:
             lake-refinement-v2-${{ runner.os }}-${{ hashFiles('rubin-formal/lean-toolchain', 'rubin-formal/lakefile.lean', 'rubin-formal/lake-manifest.json') }}-
 
       - name: Lean build (rubin-formal)
+        id: lean_build
         if: steps.formal_gate.outputs.run_formal == 'true'
         run: |
           cd rubin-formal
@@ -642,60 +1012,160 @@ jobs:
           lake build
 
       - name: Run Go→Lean refinement check
+        id: refinement_run
         if: steps.formal_gate.outputs.run_formal == 'true'
         run: |
           cd rubin-formal
           lake env lean --run RubinFormal/Refinement/Main.lean
 
+      - name: Publish formal_refinement job summary
+        id: summary
+        if: always()
+        env: {JOB_NAME: formal_refinement, GO_ONLY: "${{ needs.policy.outputs.go_only }}", BASE_SHA: "${{ needs.policy.outputs.base_sha }}", HEAD_SHA: "${{ needs.policy.outputs.head_sha }}", EVENT_SHA: "${{ needs.policy.outputs.event_sha }}", RUN_ID: "${{ github.run_id }}", RUN_ATTEMPT: "${{ github.run_attempt }}", RUBIN_EXTRA_run_formal: "${{ steps.formal_gate.outputs.run_formal }}", RUBIN_STEP_formal_gate: "${{ steps.formal_gate.outcome }}", RUBIN_STEP_openssl: "${{ steps.openssl.outcome }}", RUBIN_STEP_openssl_pq: "${{ steps.openssl_pq.outcome }}", RUBIN_STEP_setup_go: "${{ steps.setup_go.outcome }}", RUBIN_STEP_go_trace: "${{ steps.go_trace.outcome }}", RUBIN_STEP_lean_expected: "${{ steps.lean_expected.outcome }}", RUBIN_STEP_lean_staleness: "${{ steps.lean_staleness.outcome }}", RUBIN_STEP_lean_build: "${{ steps.lean_build.outcome }}", RUBIN_STEP_refinement_run: "${{ steps.refinement_run.outcome }}"}
+        run: |
+          python3 -c 'import json, os, pathlib, subprocess; p = subprocess.run(["git", "rev-parse", "HEAD"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False); d = {"job": os.environ["JOB_NAME"], "go_only": os.environ.get("GO_ONLY", ""), "base_sha": os.environ.get("BASE_SHA", ""), "head_sha": os.environ.get("HEAD_SHA", ""), "event_sha": os.environ.get("EVENT_SHA", ""), "actual_checkout": p.stdout.strip().lower() if p.returncode == 0 else "", "run_id": os.environ.get("RUN_ID", ""), "run_attempt": os.environ.get("RUN_ATTEMPT", ""), "steps": {k[11:]: v for k, v in sorted(os.environ.items()) if k.startswith("RUBIN_STEP_")}}; d.update({k[12:]: v for k, v in sorted(os.environ.items()) if k.startswith("RUBIN_EXTRA_")}); f = pathlib.Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8"); f.write("summary=" + json.dumps(d, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"); f.close()'
+
   conformance_fixtures_drift:
     name: Conformance fixtures drift check
     needs: policy
     runs-on: ubuntu-latest
+    outputs: {summary: "${{ steps.summary.outputs.summary }}"}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {ref: "${{ needs.policy.outputs.go_only == 'true' && needs.policy.outputs.head_sha || '' }}"}
       - name: Prepare OpenSSL bundle
         uses: ./.github/actions/openssl-bundle
 
       - name: Verify OpenSSL PQ algorithms
+        id: openssl_pq
         run: |
           openssl version
           openssl list -signature-algorithms | grep -E 'ML-DSA-87'
 
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      - id: setup_go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.27.5'
           cache: true
           cache-dependency-path: |
             clients/go/go.sum
+
       - name: Run conformance fixtures drift check
-        run: scripts/dev-env.sh -- python3 tools/check_conformance_fixtures_drift.py
+        id: drift
+        env: {GO_ONLY: "${{ needs.policy.outputs.go_only }}"}
+        run: |
+          set -euo pipefail
+          unset RUBIN_GO_ONLY RUBIN_P2P_INTEROP
+          if [[ "${GO_ONLY}" == "true" ]]; then
+            scripts/dev-env.sh --go -- python3 tools/check_conformance_fixtures_drift.py
+          else
+            scripts/dev-env.sh -- python3 tools/check_conformance_fixtures_drift.py
+          fi
+
+      - name: Publish conformance_fixtures_drift job summary
+        id: summary
+        if: always()
+        env: {JOB_NAME: conformance_fixtures_drift, GO_ONLY: "${{ needs.policy.outputs.go_only }}", BASE_SHA: "${{ needs.policy.outputs.base_sha }}", HEAD_SHA: "${{ needs.policy.outputs.head_sha }}", EVENT_SHA: "${{ needs.policy.outputs.event_sha }}", RUN_ID: "${{ github.run_id }}", RUN_ATTEMPT: "${{ github.run_attempt }}", RUBIN_STEP_openssl_pq: "${{ steps.openssl_pq.outcome }}", RUBIN_STEP_setup_go: "${{ steps.setup_go.outcome }}", RUBIN_STEP_drift: "${{ steps.drift.outcome }}"}
+        run: |
+          python3 -c 'import json, os, pathlib, subprocess; p = subprocess.run(["git", "rev-parse", "HEAD"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False); d = {"job": os.environ["JOB_NAME"], "go_only": os.environ.get("GO_ONLY", ""), "base_sha": os.environ.get("BASE_SHA", ""), "head_sha": os.environ.get("HEAD_SHA", ""), "event_sha": os.environ.get("EVENT_SHA", ""), "actual_checkout": p.stdout.strip().lower() if p.returncode == 0 else "", "run_id": os.environ.get("RUN_ID", ""), "run_attempt": os.environ.get("RUN_ATTEMPT", ""), "steps": {k[11:]: v for k, v in sorted(os.environ.items()) if k.startswith("RUBIN_STEP_")}}; f = pathlib.Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8"); f.write("summary=" + json.dumps(d, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"); f.close()'
 
   validator:
     name: validator
-    needs: [policy, security_ai, formal, test, formal_refinement, conformance_fixtures_drift]
+    needs: [policy, security_ai, formal, test, formal_refinement, conformance_fixtures_drift, go_race_node]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
       - name: Enforce validator-gate dependencies
+        env: {EXPECTED_RUN_ID: "${{ github.run_id }}", EXPECTED_RUN_ATTEMPT: "${{ github.run_attempt }}", POLICY_GO_ONLY: "${{ needs.policy.outputs.go_only }}", POLICY_BASE_SHA: "${{ needs.policy.outputs.base_sha }}", POLICY_HEAD_SHA: "${{ needs.policy.outputs.head_sha }}", POLICY_EVENT_SHA: "${{ needs.policy.outputs.event_sha }}", RESULT_policy: "${{ needs.policy.result }}", RESULT_security_ai: "${{ needs.security_ai.result }}", RESULT_formal: "${{ needs.formal.result }}", RESULT_test: "${{ needs.test.result }}", RESULT_formal_refinement: "${{ needs.formal_refinement.result }}", RESULT_conformance_fixtures_drift: "${{ needs.conformance_fixtures_drift.result }}", RESULT_go_race_node: "${{ needs.go_race_node.result }}", SUMMARY_policy: "${{ needs.policy.outputs.summary }}", SUMMARY_security_ai: "${{ needs.security_ai.outputs.summary }}", SUMMARY_formal: "${{ needs.formal.outputs.summary }}", SUMMARY_test: "${{ needs.test.outputs.summary }}", SUMMARY_formal_refinement: "${{ needs.formal_refinement.outputs.summary }}", SUMMARY_conformance_fixtures_drift: "${{ needs.conformance_fixtures_drift.outputs.summary }}", SUMMARY_go_race_node: "${{ needs.go_race_node.outputs.summary }}", OUTPUT_formal_run_formal: "${{ needs.formal.outputs.run_formal }}", OUTPUT_formal_refinement_run_formal: "${{ needs.formal_refinement.outputs.run_formal }}", OUTPUT_test_run_test: "${{ needs.test.outputs.run_test }}"}
         run: |
-          declare -A results=(
-            [policy]="${{ needs.policy.result }}"
-            [security_ai]="${{ needs.security_ai.result }}"
-            [formal]="${{ needs.formal.result }}"
-            [test]="${{ needs.test.result }}"
-            [formal_refinement]="${{ needs.formal_refinement.result }}"
-            [conformance_fixtures_drift]="${{ needs.conformance_fixtures_drift.result }}"
-          )
-          failed=0
-          for key in policy security_ai formal test formal_refinement conformance_fixtures_drift; do
-            value="${results[$key]}"
-            echo "$key=$value"
-            if [ "$value" != "success" ]; then
-              failed=1
-            fi
-          done
-          if [ "$failed" -ne 0 ]; then
-            echo "validator gate failed: one or more prerequisite jobs did not succeed" >&2
-            exit 1
-          fi
-          echo "validator gate passed"
+          python3 - <<'PY'
+          import json, math, os, re, sys
+          JOBS = ("policy", "security_ai", "formal", "test", "formal_refinement", "conformance_fixtures_drift", "go_race_node")
+          MDBX_REQUIRED = {"TestTreeRootReadCandidate", "TestTreeRootReadConcurrentEvidenceRaceV1", "TestTreeRootReadConcurrentExpiryV1", "TestTreeRootReadExpiredReaderV1", "TestTreeRootReadFailurePreservationV1", "TestTreeRootReadGenesisV1", "TestTreeRootReadOutcomeV1", "TestTreeRootReadRecordBoundaryV1", "TestTreeRootReadV1"}
+          HEX40, VALID_OUTCOMES, errors = re.compile(r"^[0-9a-f]{40}$"), {"success", "failure", "cancelled", "skipped"}, []
+          def reject_const(t): raise ValueError(f"non-JSON constant: {t}")
+          def finite_float(t):
+              v = float(t)
+              if not math.isfinite(v): raise ValueError(f"non-finite float: {t}")
+              return v
+          def unique_pairs(pairs):
+              out = {}
+              for k, v in pairs:
+                  if k in out: raise ValueError(f"duplicate key: {k}")
+                  out[k] = v
+              return out
+          def req_steps(job, st, names, want):
+              for s in names:
+                  if st.get(s) != want: errors.append(f"{job}: step {s} outcome={st.get(s)!r} (expected {want!r})")
+          run_id, run_attempt, go_only_str = os.environ.get("EXPECTED_RUN_ID", ""), os.environ.get("EXPECTED_RUN_ATTEMPT", ""), os.environ.get("POLICY_GO_ONLY", "")
+          base_sha, head_sha, event_sha = os.environ.get("POLICY_BASE_SHA", ""), os.environ.get("POLICY_HEAD_SHA", ""), os.environ.get("POLICY_EVENT_SHA", "")
+          if not run_id.isdigit() or not run_attempt.isdigit(): errors.append(f"invalid run metadata: run_id={run_id!r} run_attempt={run_attempt!r}")
+          if go_only_str not in ("true", "false"): errors.append(f"policy: invalid go_only={go_only_str!r}")
+          go_only = go_only_str == "true"
+          if not HEX40.fullmatch(head_sha) or not HEX40.fullmatch(event_sha): errors.append(f"policy: invalid head_sha={head_sha!r} or event_sha={event_sha!r}")
+          if go_only and not HEX40.fullmatch(base_sha): errors.append(f"policy: invalid base_sha={base_sha!r} on Go route")
+          expected_checkout, parsed = (head_sha if go_only else event_sha), {}
+          for job in JOBS:
+              res = os.environ.get(f"RESULT_{job}", "")
+              print(f"{job}={res}")
+              if res != "success": errors.append(f"{job}: job result={res!r} (expected 'success')")
+              raw = os.environ.get(f"SUMMARY_{job}", "")
+              if not raw: errors.append(f"{job}: missing job summary"); continue
+              try:
+                  obj = json.loads(raw, parse_constant=reject_const, parse_float=finite_float, object_pairs_hook=unique_pairs)
+              except (ValueError, TypeError, RecursionError) as exc:
+                  errors.append(f"{job}: invalid summary JSON: {exc}")
+                  continue
+              if not isinstance(obj, dict) or not isinstance(obj.get("steps"), dict): errors.append(f"{job}: malformed summary structure"); continue
+              for k, want in (("job", job), ("run_id", run_id), ("run_attempt", run_attempt), ("go_only", go_only_str), ("base_sha", base_sha), ("head_sha", head_sha), ("event_sha", event_sha), ("actual_checkout", expected_checkout)):
+                  if obj.get(k) != want: errors.append(f"{job}: {k}={obj.get(k)!r} (expected {want!r})")
+              for sn, oc in obj["steps"].items():
+                  if oc not in VALID_OUTCOMES: errors.append(f"{job}: step {sn} invalid outcome={oc!r}")
+              parsed[job] = obj
+          if "policy" in parsed:
+              req_steps("policy", parsed["policy"]["steps"], ("go_route", "sensitive_files", "pv_doc", "mainnet_genesis", "keygen_profile", "legacy_exposure", "openssl_cve", "tools_tests", "consensus_openssl"), "success")
+          if "security_ai" in parsed:
+              obj, st = parsed["security_ai"], parsed["security_ai"]["steps"]
+              req_steps("security_ai", st, ("setup_go", "install_semgrep", "install_go_tools", "precheck"), "success")
+              if go_only: req_steps("security_ai", st, ("rust_toolchain", "cache_cargo_audit", "install_cargo_audit"), "skipped")
+              else:
+                  req_steps("security_ai", st, ("rust_toolchain", "cache_cargo_audit"), "success")
+                  if st.get("install_cargo_audit") != "success" and not (obj.get("cache_cargo_audit_hit") == "true" and st.get("install_cargo_audit") == "skipped"):
+                      errors.append(f"security_ai: step install_cargo_audit outcome={st.get('install_cargo_audit')!r} with cache_hit={obj.get('cache_cargo_audit_hit')!r}")
+          for fjob, fsteps in (("formal", ("lean_checks", "formal_coverage", "formal_bridge", "formal_claims", "formal_risk", "map_determinism")), ("formal_refinement", ("openssl", "openssl_pq", "setup_go", "go_trace", "lean_expected", "lean_staleness", "lean_build", "refinement_run"))):
+              if fjob not in parsed: continue
+              obj, st = parsed[fjob], parsed[fjob]["steps"]
+              req_steps(fjob, st, ("formal_gate",), "success")
+              rf, out_rf = obj.get("run_formal"), os.environ.get(f"OUTPUT_{fjob}_run_formal", "")
+              if rf not in ("true", "false") or rf != out_rf: errors.append(f"{fjob}: invalid run_formal={rf!r} output={out_rf!r}")
+              else: req_steps(fjob, st, fsteps, "success" if rf == "true" else "skipped")
+          if "conformance_fixtures_drift" in parsed:
+              req_steps("conformance_fixtures_drift", parsed["conformance_fixtures_drift"]["steps"], ("openssl_pq", "setup_go", "drift"), "success")
+          if "go_race_node" in parsed:
+              obj, st = parsed["go_race_node"], parsed["go_race_node"]["steps"]
+              req_steps("go_race_node", st, ("openssl_pq", "setup_go", "node_race", "mdbx_race"), "success")
+              if go_only:
+                  req_steps("go_race_node", st, ("mdbx_list",), "success")
+                  if obj.get("mdbx_has_all_required") != "true" or obj.get("mdbx_missing_tests", "") != "":
+                      errors.append(f"go_race_node: missing required MDBX tests: {obj.get('mdbx_missing_tests')!r}")
+                  disc = {x for x in str(obj.get("mdbx_discovered_tests", "")).split(",") if x}
+                  if not MDBX_REQUIRED <= disc: errors.append("go_race_node: incomplete MDBX discovery: " + ",".join(sorted(MDBX_REQUIRED - disc)))
+              else: req_steps("go_race_node", st, ("mdbx_list",), "skipped")
+          if "test" in parsed:
+              obj, st = parsed["test"], parsed["test"]["steps"]
+              req_steps("test", st, ("test_gate", "strict_json"), "success")
+              rt, out_rt, relay_trusted = obj.get("run_test"), os.environ.get("OUTPUT_test_run_test", ""), obj.get("relay_trusted")
+              if rt not in ("true", "false") or rt != out_rt: errors.append(f"test: invalid run_test={rt!r} output={out_rt!r}")
+              elif go_only and rt != "true": errors.append("test: Go route requires run_test=true")
+              if relay_trusted not in ("true", "false"): errors.append(f"test: invalid relay_trusted={relay_trusted!r}")
+              if rt in ("true", "false") and relay_trusted in ("true", "false"):
+                  run_on = rt == "true"
+                  req_steps("test", st, ("relay_key", "relay_checkout", "relay_sha256"), "success" if (run_on and relay_trusted == "true") else "skipped")
+                  req_steps("test", st, ("openssl_pq", "fips_preflight", "setup_go", "mldsa_smoke", "setup_node", "go_fmt", "conformance_go_fmt", "go_tests", "conformance_go_tests", "go_vet", "conformance_go_vet", "simplicity_drift", "node_parity"), "success" if run_on else "skipped")
+                  req_steps("test", st, ("rust_toolchain", "rust_cache_identity", "cache_cargo_registry", "cache_rust_target", "rust_fmt", "rust_tests", "rust_clippy", "rust_parity"), "success" if (run_on and not go_only) else "skipped")
+                  req_steps("test", st, ("go_cv_full", "go_cv_pv", "go_fuzz_inventory", "go_mdbx_fixture"), "success" if (run_on and go_only) else "skipped")
+          if errors:
+              for err in errors: print(f"validator gate failed: {err}", file=sys.stderr)
+              sys.exit(1)
+          print("validator gate passed")
+          PY

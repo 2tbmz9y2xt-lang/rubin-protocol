@@ -4,6 +4,9 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
+import re
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -62,10 +65,24 @@ ROW_FIELDS = {
     "rust": ["ns_per_op"],
 }
 
+SUITE_TITLES = {"go": "Go", "rust": "Rust"}
+
 THRESHOLD_INDEX = {
     (item["suite"], item["benchmark"], item["metric"]): item
     for item in ADVISORY_THRESHOLDS
 }
+
+
+def selected_suites() -> tuple[str, ...]:
+    raw = os.environ.get("RUBIN_GO_ONLY", "")
+    if raw in ("", "1"):
+        return ("go",) if raw == "1" else ("go", "rust")
+    print(f"ERROR: invalid RUBIN_GO_ONLY value: {raw!a}", file=sys.stderr)
+    raise SystemExit(2)
+
+
+def dirs_alias(base_dir: Path, head_dir: Path) -> bool:
+    return base_dir.resolve() == head_dir.resolve() or (base_dir.exists() and head_dir.exists() and os.path.samefile(base_dir, head_dir))
 
 
 def validate_threshold_registry() -> None:
@@ -80,7 +97,7 @@ def coerce_metric(value: Any) -> tuple[float | None, str | None]:
         return None, f"non-numeric metric value: {value!r}"
     try:
         metric = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None, f"non-numeric metric value: {value!r}"
     if not math.isfinite(metric):
         return None, f"non-finite metric value: {value!r}"
@@ -99,6 +116,58 @@ def json_safe_value(value: Any) -> Any:
     return value
 
 
+_BRACKET_DELTA = {"{": 1, "[": 1, "}": -1, "]": -1}
+_ASCII_INT_RE = re.compile(r"[+-]?[0-9]+")
+
+def _reject_const(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number: {token}")
+    return value
+
+def _bounded_int(token: str) -> int:
+    if len(token.lstrip("+-")) > 4300:
+        raise ValueError("JSON integer exceeds 4300 digits")
+    return int(token)
+
+def _no_dup_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key!a}")
+        out[key] = value
+    return out
+
+def _check_json_depth(raw: str, limit: int = 64) -> None:
+    depth, in_str, esc = 0, False, False
+    for ch in raw:
+        if in_str:
+            in_str, esc = (True, False) if esc else (ch != '"', ch == "\\")
+        elif ch == '"':
+            in_str = True
+        elif ch in _BRACKET_DELTA:
+            depth = max(0, depth + _BRACKET_DELTA[ch])
+            if depth > limit:
+                raise ValueError(f"JSON nesting depth exceeds {limit}")
+
+def _check_no_surrogates(value: Any) -> None:
+    stack: list[Any] = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            try:
+                item.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise ValueError(f"lone UTF-16 surrogate in JSON: {item!a}") from exc
+        elif isinstance(item, dict):
+            stack.extend(item.items())
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
+
+
 def load_json(path: Path) -> tuple[dict[str, Any] | None, str | None]:
     if not path.exists():
         return None, f"missing artifact: {path}"
@@ -109,8 +178,10 @@ def load_json(path: Path) -> tuple[dict[str, Any] | None, str | None]:
     except OSError as exc:
         return None, f"cannot read artifact {path}: {exc}"
     try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError as exc:
+        _check_json_depth(raw)
+        payload = json.loads(raw, parse_constant=_reject_const, parse_float=_finite_float, parse_int=_bounded_int, object_pairs_hook=_no_dup_pairs)
+        _check_no_surrogates(payload)
+    except (json.JSONDecodeError, ValueError, TypeError, RecursionError) as exc:
         return None, f"malformed JSON in {path}: {exc}"
     if not isinstance(payload, dict):
         return None, f"JSON root in {path} is {type(payload).__name__}, expected object"
@@ -126,16 +197,22 @@ def load_exit_code(path: Path) -> tuple[int | None, str | None]:
         return None, f"invalid UTF-8 in {path}: {exc}"
     except OSError as exc:
         return None, f"cannot read exit code artifact {path}: {exc}"
+    if not _ASCII_INT_RE.fullmatch(raw):
+        return None, f"malformed exit code in {path}: {raw[:64]!r}"
     try:
-        return int(raw), None
+        return _bounded_int(raw), None
     except ValueError:
-        return None, f"malformed exit code in {path}: {raw!r}"
+        return None, f"malformed exit code in {path}: {raw[:64]!r}"
 
 
 def pct_delta(base: float, head: float) -> float | None:
     if base == 0:
         return None
-    return ((head - base) / base) * 100.0
+    try:
+        delta = ((head - base) / base) * 100.0
+    except OverflowError:
+        return None
+    return delta if math.isfinite(delta) else None
 
 
 def missing_from_payload(suite: str, payload: dict[str, Any] | None) -> tuple[list[str], str | None]:
@@ -180,6 +257,26 @@ def metrics_from_payload(
     return {}, issue, {}, [issue]
 
 
+def _parse_advisory_pair(base_value: Any, head_value: Any, base_issue: str | None, head_issue: str | None) -> tuple[float | None, float | None, str | None]:
+    issues = tuple(filter(None, (base_issue, head_issue)))
+    if issues:
+        return None, None, "; ".join(issues)
+    if base_value is None or head_value is None:
+        return None, None, "baseline or observed metric missing; no advisory decision"
+    base_float, base_err = coerce_metric(base_value)
+    head_float, head_err = coerce_metric(head_value)
+    errs = tuple(filter(None, (base_err, head_err)))
+    if errs:
+        return None, None, "baseline or observed metric is non-numeric: " + "; ".join(errs)
+    return base_float, head_float, None
+
+
+def _missing_delta_reason(base_float: float) -> str:
+    if base_float == 0.0:
+        return "baseline metric is zero; percent delta unavailable"
+    return "percent delta overflowed float range; no advisory decision"
+
+
 def classify_delta(
     *,
     suite: str,
@@ -207,23 +304,14 @@ def classify_delta(
         "status": "no_data",
         "reason": threshold["reason"],
     }
-    if base_issue or head_issue:
-        entry["reason"] = "; ".join(issue for issue in [base_issue, head_issue] if issue)
-        return entry
-    if base_value is None or head_value is None:
-        entry["reason"] = "baseline or observed metric missing; no advisory decision"
-        return entry
-    base_float, base_float_issue = coerce_metric(base_value)
-    head_float, head_float_issue = coerce_metric(head_value)
-    if base_float_issue or head_float_issue:
-        entry["reason"] = "baseline or observed metric is non-numeric: " + "; ".join(
-            issue for issue in [base_float_issue, head_float_issue] if issue
-        )
+    base_float, head_float, err = _parse_advisory_pair(base_value, head_value, base_issue, head_issue)
+    if err is not None:
+        entry["reason"] = err
         return entry
     delta = pct_delta(base_float, head_float)
     entry["delta_pct"] = delta
     if delta is None:
-        entry["reason"] = "baseline metric is zero; percent delta unavailable"
+        entry["reason"] = _missing_delta_reason(base_float)
         return entry
     if delta > float(threshold["max_regression_pct"]):
         entry["status"] = "warn"
@@ -298,10 +386,11 @@ def build_advisory_decisions(
             dict[str, str],
             dict[str, str],
         ],
-    ]
+    ],
+    thresholds: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     decisions: list[dict[str, Any]] = []
-    for threshold in ADVISORY_THRESHOLDS:
+    for threshold in ADVISORY_THRESHOLDS if thresholds is None else thresholds:
         suite = threshold["suite"]
         benchmark = threshold["benchmark"]
         metric = threshold["metric"]
@@ -397,43 +486,32 @@ def render_advisory_summary(decisions: list[dict[str, Any]]) -> list[str]:
     return lines
 
 
-def main() -> int:
+def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Compare base/head runtime perf artifacts.")
     parser.add_argument("--base-dir", required=True)
     parser.add_argument("--head-dir", required=True)
     parser.add_argument("--summary", required=True)
     parser.add_argument("--output", required=True)
-    args = parser.parse_args()
-    validate_threshold_registry()
+    return parser.parse_args()
 
-    base_dir = Path(args.base_dir)
-    head_dir = Path(args.head_dir)
-    summary_path = Path(args.summary)
-    output_path = Path(args.output)
 
+def load_suite_inputs(base_dir: Path, head_dir: Path, active_suites: tuple[str, ...]) -> tuple[dict[str, Any], int | None, int | None, list[str]]:
     loaded: dict[str, tuple[dict[str, Any] | None, str | None, dict[str, Any] | None, str | None]] = {}
     input_issues: list[str] = []
-    for suite, filename in METRIC_FILES.items():
-        base_payload, base_issue = load_json(base_dir / filename)
-        head_payload, head_issue = load_json(head_dir / filename)
+    for suite in active_suites:
+        base_payload, base_issue = load_json(base_dir / METRIC_FILES[suite])
+        head_payload, head_issue = load_json(head_dir / METRIC_FILES[suite])
         loaded[suite] = (base_payload, base_issue, head_payload, head_issue)
         input_issues.extend(issue for issue in [base_issue, head_issue] if issue)
 
     base_rc, base_rc_issue = load_exit_code(base_dir / "exit_code.txt")
     head_rc, head_rc_issue = load_exit_code(head_dir / "exit_code.txt")
     input_issues.extend(issue for issue in [base_rc_issue, head_rc_issue] if issue)
+    return loaded, base_rc, head_rc, input_issues
 
-    metric_sets: dict[
-        str,
-        tuple[
-            dict[str, dict[str, Any]],
-            dict[str, dict[str, Any]],
-            str | None,
-            str | None,
-            dict[str, str],
-            dict[str, str],
-        ],
-    ] = {}
+
+def build_suite_outputs(loaded: dict[str, Any], input_issues: list[str]) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]], dict[str, dict[str, list[str]]]]:
+    metric_sets: dict[str, Any] = {}
     suite_rows: dict[str, list[dict[str, Any]]] = {}
     missing_by_suite: dict[str, dict[str, list[str]]] = {}
     for suite, (base_payload, base_issue, head_payload, head_issue) in loaded.items():
@@ -466,13 +544,15 @@ def main() -> int:
             head_entry_issues,
             sorted(set(base_missing) | set(head_missing)),
         )
+    return metric_sets, suite_rows, missing_by_suite
 
-    advisory = build_advisory_decisions(metric_sets)
 
+def render_summary(active_suites: tuple[str, ...], base_rc: int | None, head_rc: int | None, advisory: list[dict[str, Any]], suite_rows: dict[str, list[dict[str, Any]]]) -> list[str]:
+    label = "/".join(SUITE_TITLES[suite] for suite in active_suites)
     summary_lines = [
         "# Runtime Perf Guardrails",
         "",
-        "Non-blocking benchmark visibility for the selected Go/Rust runtime hot paths.",
+        f"Non-blocking benchmark visibility for the selected {label} runtime hot paths.",
         "",
         f"- base suite exit code: `{base_rc}`",
         f"- head suite exit code: `{head_rc}`",
@@ -481,7 +561,8 @@ def main() -> int:
 
     summary_lines.extend(render_advisory_summary(advisory))
 
-    for suite, title in [("go", "Go"), ("rust", "Rust")]:
+    for suite in active_suites:
+        title = SUITE_TITLES[suite]
         rows = suite_rows[suite]
         if rows:
             summary_lines.extend(render_table(title, rows))
@@ -500,17 +581,33 @@ def main() -> int:
             "",
         ]
     )
+    return summary_lines
+
+
+def main() -> int:
+    args = parse_args()
+    validate_threshold_registry()
+    active_suites = selected_suites()
+    base_dir, head_dir = Path(args.base_dir), Path(args.head_dir)
+    if dirs_alias(base_dir, head_dir):
+        print("ERROR: --base-dir and --head-dir must be disjoint directories", file=sys.stderr)
+        return 2
+    summary_path, output_path = Path(args.summary), Path(args.output)
+    loaded, base_rc, head_rc, input_issues = load_suite_inputs(base_dir, head_dir, active_suites)
+    metric_sets, suite_rows, missing_by_suite = build_suite_outputs(loaded, input_issues)
+    active_thresholds = [dict(item) for item in ADVISORY_THRESHOLDS if item["suite"] in active_suites]
+    advisory = build_advisory_decisions(metric_sets, thresholds=active_thresholds)
+    summary_lines = render_summary(active_suites, base_rc, head_rc, advisory, suite_rows)
 
     result = {
         "base_exit_code": base_rc,
         "head_exit_code": head_rc,
         "input_issues": input_issues,
         "advisory_status": advisory_status(advisory),
-        "advisory_thresholds": [dict(item) for item in ADVISORY_THRESHOLDS],
+        "advisory_thresholds": active_thresholds,
         "advisory": advisory,
         "missing": missing_by_suite,
-        "go": suite_rows["go"],
-        "rust": suite_rows["rust"],
+        **{suite: suite_rows[suite] for suite in active_suites},
     }
 
     summary_path.parent.mkdir(parents=True, exist_ok=True)

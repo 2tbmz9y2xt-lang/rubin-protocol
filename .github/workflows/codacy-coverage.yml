@@ -4,6 +4,12 @@ on:
     branches: [ main ]
   pull_request:
   workflow_dispatch:
+    inputs:
+      go_only_isolated_probe:
+        description: "Run isolated Go coverage probe to RUNNER_TEMP without publishing to Codacy"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -16,6 +22,45 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
+
+      - name: Classify Go CI route
+        id: go_route
+        env: {EVENT_NAME: "${{ github.event_name }}", REPO_FULL_NAME: "${{ github.repository }}", EVENT_SHA: "${{ github.sha }}", PR_BASE_REF: "${{ github.event.pull_request.base.ref }}", PR_BASE_SHA: "${{ github.event.pull_request.base.sha }}", PR_HEAD_SHA: "${{ github.event.pull_request.head.sha }}", PR_HEAD_REPO: "${{ github.event.pull_request.head.repo.full_name }}"}
+        run: |
+          set -euo pipefail
+          unset RUBIN_GO_ONLY RUBIN_P2P_INTEROP
+          go_only="false"; base_sha=""; event_sha="$(printf '%s' "${EVENT_SHA}" | tr '[:upper:]' '[:lower:]')"; head_sha="${event_sha}"
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then base_sha="$(printf '%s' "${PR_BASE_SHA}" | tr '[:upper:]' '[:lower:]')"; head_sha="$(printf '%s' "${PR_HEAD_SHA}" | tr '[:upper:]' '[:lower:]')"; fi
+
+          if [[ "${EVENT_NAME}" == "pull_request" && "${REPO_FULL_NAME}" == "2tbmz9y2xt-lang/rubin-protocol" && "${PR_HEAD_REPO}" == "${REPO_FULL_NAME}" && "${PR_BASE_REF}" == "main" ]]; then
+            [[ "${base_sha}" =~ ^[0-9a-f]{40}$ && "${head_sha}" =~ ^[0-9a-f]{40}$ ]] || { echo "ERROR: invalid PR base or head SHA" >&2; exit 1; }
+            [[ "$(git rev-parse --verify "${base_sha}^{commit}")" == "${base_sha}" ]] || { echo "ERROR: base commit unavailable: ${base_sha}" >&2; exit 1; }
+            [[ "$(git rev-parse --verify "${head_sha}^{commit}")" == "${head_sha}" ]] || { echo "ERROR: head commit unavailable: ${head_sha}" >&2; exit 1; }
+            anc_rc=0; git merge-base --is-ancestor "${base_sha}" "${head_sha}" || anc_rc=$?
+            if [[ "${anc_rc}" -eq 1 ]]; then echo "DUAL: base commit ${base_sha} is not an ancestor of ${head_sha}"; elif [[ "${anc_rc}" -ne 0 ]]; then echo "ERROR: git merge-base failed (${anc_rc})" >&2; exit 1; else
+              blob_oid="$(git rev-parse --verify "${base_sha}:tools/ci_test_relevance.py")"
+
+              if [[ "${blob_oid}" == "c2de2ecc28f7a693dd382d7eb2fe92a8e279ab12" ]]; then echo "DUAL: legacy pre-interface selector blob at ${base_sha}"; else
+                tmp_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/go-route.XXXXXX")"; wt_dir="${tmp_dir}/head"; out_file="${tmp_dir}/route.out"
+                trap 'git worktree remove --force "${wt_dir}" >/dev/null 2>&1 || true; rm -rf -- "${tmp_dir}"' EXIT
+
+                git cat-file blob "${base_sha}:tools/ci_test_relevance.py" > "${tmp_dir}/selector.py"
+                git worktree add --detach "${wt_dir}" "${head_sha}" >/dev/null
+                [[ "$(git -C "${wt_dir}" rev-parse --verify "HEAD^{commit}")" == "${head_sha}" ]] || { echo "ERROR: worktree checkout mismatch" >&2; exit 1; }
+                : > "${out_file}"
+
+                (cd "${wt_dir}" && env -u RUBIN_GO_ONLY -u RUBIN_P2P_INTEROP GITHUB_EVENT_NAME="pull_request" RUBIN_TEST_RELEVANCE_BASE_SHA="${base_sha}" RUBIN_TEST_RELEVANCE_HEAD_SHA="${head_sha}" GITHUB_OUTPUT="${out_file}" python3 -I "${tmp_dir}/selector.py" --go-route)
+
+                route_lines="$(wc -l < "${out_file}" | tr -d '[:space:]')"; route_line="$(< "${out_file}")"
+                [[ "${route_lines}" == "1" ]] || { echo "ERROR: selector must emit one line (got ${route_lines})" >&2; exit 1; }
+                case "${route_line}" in go_only=true) go_only="true" ;; go_only=false) go_only="false" ;; *) echo "ERROR: invalid selector output: ${route_line}" >&2; exit 1 ;; esac
+                git worktree remove --force "${wt_dir}" >/dev/null 2>&1 || true
+                [[ "${go_only}" != "true" || "$(git rev-parse --verify "HEAD^{commit}")" == "${head_sha}" ]] || { echo "ERROR: coverage checkout mismatch" >&2; exit 1; }
+              fi
+            fi
+          fi
+
+          printf 'go_only=%s\nbase_sha=%s\nhead_sha=%s\nevent_sha=%s\n' "${go_only}" "${base_sha}" "${head_sha}" "${event_sha}" >> "${GITHUB_OUTPUT}"
 
       - name: Prepare OpenSSL bundle
         uses: ./.github/actions/openssl-bundle
@@ -32,11 +77,13 @@ jobs:
           cache-dependency-path: clients/go/go.mod
 
       - uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
+        if: steps.go_route.outputs.go_only != 'true' && !(github.event_name == 'workflow_dispatch' && inputs.go_only_isolated_probe == true)
         with:
           toolchain: 1.99.0
 
       - name: Resolve Rust cache identity
         id: rust_cache_identity
+        if: steps.go_route.outputs.go_only != 'true' && !(github.event_name == 'workflow_dispatch' && inputs.go_only_isolated_probe == true)
         run: |
           release="$(rustc --version --verbose | sed -n 's/^release: //p')"
           if [[ ! "$release" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
@@ -46,6 +93,7 @@ jobs:
           echo "release=$release" >> "$GITHUB_OUTPUT"
 
       - name: Cache Cargo registry
+        if: steps.go_route.outputs.go_only != 'true' && !(github.event_name == 'workflow_dispatch' && inputs.go_only_isolated_probe == true)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
         with:
           path: |
@@ -57,6 +105,7 @@ jobs:
             cargo-registry-v2-${{ runner.os }}-
 
       - name: Cache Rust coverage target
+        if: steps.go_route.outputs.go_only != 'true' && !(github.event_name == 'workflow_dispatch' && inputs.go_only_isolated_probe == true)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
         with:
           path: |
@@ -66,12 +115,14 @@ jobs:
             rust-coverage-v2-${{ runner.os }}-${{ steps.rust_cache_identity.outputs.release }}-${{ hashFiles('clients/rust/Cargo.lock', 'clients/rust/Cargo.toml', 'clients/rust/crates/**/Cargo.toml', 'scripts/crypto/openssl/source-checksums.sha256') }}-
 
       - name: Cache cargo-tarpaulin
+        if: steps.go_route.outputs.go_only != 'true' && !(github.event_name == 'workflow_dispatch' && inputs.go_only_isolated_probe == true)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
         with:
           path: ~/.cargo/bin/cargo-tarpaulin
           key: cargo-tarpaulin-${{ runner.os }}-0.37.6
 
       - name: Install cargo-tarpaulin
+        if: steps.go_route.outputs.go_only != 'true' && !(github.event_name == 'workflow_dispatch' && inputs.go_only_isolated_probe == true)
         env:
           TARPAULIN_VERSION: 0.37.6
         run: |
@@ -84,12 +135,88 @@ jobs:
           fi
           cargo tarpaulin --version
 
-      - name: Generate coverage artifacts
+      - name: Generate Go coverage profile
+        id: gen_go
+        if: steps.go_route.outputs.go_only == 'true'
+        env: {EXPECTED_HEAD_SHA: "${{ steps.go_route.outputs.head_sha }}"}
         run: |
+          set -euo pipefail
+          unset RUBIN_GO_ONLY RUBIN_P2P_INTEROP GO_COVER_OUT RUST_LCOV_OUT
+          actual_head="$(git rev-parse --verify "HEAD^{commit}")"
+          [[ "${EXPECTED_HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ && "${actual_head}" == "${EXPECTED_HEAD_SHA}" ]] || { echo "ERROR: checkout ${actual_head} differs from ${EXPECTED_HEAD_SHA:-<empty>}" >&2; exit 1; }
+          chmod +x scripts/run-codacy-coverage.sh
+          scripts/dev-env.sh --go -- scripts/run-codacy-coverage.sh
+          [[ -f clients/go/coverage.out && ! -L clients/go/coverage.out && -s clients/go/coverage.out ]] || { echo "ERROR: missing or empty clients/go/coverage.out" >&2; exit 1; }
+          first_line=""; IFS= read -r first_line < clients/go/coverage.out || true
+          [[ "${first_line}" =~ ^mode:[[:space:]]+[^[:space:]] ]] || { echo "ERROR: invalid Go coverage header" >&2; exit 1; }
+          awk 'NR > 1 && /[^[:space:]]/ { c++ } END { exit !(c >= 1) }' clients/go/coverage.out || { echo "ERROR: clients/go/coverage.out has no data rows" >&2; exit 1; }
+          python3 -c 'import pathlib, re, sys; fix = "github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx/mdbx_fixture_cgo.go:"; prod_re = re.compile(r"^github\.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx/([^/:]+)\.go:\d+\.\d+,\d+\.\d+ \d+ \d+$"); lines = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines(); data = lines[1:]; (not lines or not re.match(r"^mode:[ \t]+\S", lines[0])) and (sys.stderr.write("ERROR: clients/go/coverage.out missing mode header\n"), sys.exit(1)); any(ln.startswith(fix) for ln in data) and (sys.stderr.write("ERROR: clients/go/coverage.out contains tagged fixture rows\n"), sys.exit(1)); any((m := prod_re.match(ln)) and m.group(1) != "mdbx_fixture_cgo" and not m.group(1).endswith("_test") for ln in data) or (sys.stderr.write("ERROR: clients/go/coverage.out missing production internal/mdbx rows\n"), sys.exit(1))' clients/go/coverage.out
+          if command -v sha256sum >/dev/null 2>&1; then go_sha256="$(sha256sum clients/go/coverage.out | awk '{print $1}')"; else go_sha256="$(shasum -a 256 clients/go/coverage.out | awk '{print $1}')"; fi
+          [[ "${go_sha256}" =~ ^[0-9a-f]{64}$ ]] || { echo "ERROR: failed to hash clients/go/coverage.out" >&2; exit 1; }
+          printf 'go_sha256=%s\n' "${go_sha256}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload Go coverage artifact
+        id: upload_go
+        if: steps.go_route.outputs.go_only == 'true' && steps.gen_go.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: codacy-coverage-${{ steps.go_route.outputs.head_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: clients/go/coverage.out
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Report Go coverage to Codacy
+        id: report_go
+        if: steps.go_route.outputs.go_only == 'true' && steps.gen_go.outcome == 'success' && steps.upload_go.outcome == 'success'
+        env: {CODACY_API_TOKEN: "${{ secrets.CODACY_API_TOKEN }}", CODACY_ORGANIZATION_PROVIDER: gh, CODACY_USERNAME: "${{ github.repository_owner }}", CODACY_PROJECT_NAME: rubin-protocol, CODACY_COMMIT_UUID: "${{ steps.go_route.outputs.head_sha }}", EXPECTED_GO_SHA256: "${{ steps.gen_go.outputs.go_sha256 }}"}
+        run: |
+          set -euo pipefail
+          [[ -n "${CODACY_API_TOKEN:-}" && -n "${CODACY_USERNAME:-}" && -n "${CODACY_PROJECT_NAME:-}" ]] || { echo "ERROR: Codacy token and project identity are required" >&2; exit 1; }
+          [[ "${CODACY_COMMIT_UUID:-}" =~ ^[0-9a-f]{40}$ && "${EXPECTED_GO_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] || { echo "ERROR: invalid Codacy commit or digest binding" >&2; exit 1; }
+          [[ -f clients/go/coverage.out && ! -L clients/go/coverage.out && -s clients/go/coverage.out ]] || { echo "ERROR: missing clients/go/coverage.out" >&2; exit 1; }
+          if command -v sha256sum >/dev/null 2>&1; then actual_sha256="$(sha256sum clients/go/coverage.out | awk '{print $1}')"; else actual_sha256="$(shasum -a 256 clients/go/coverage.out | awk '{print $1}')"; fi
+          [[ "${actual_sha256}" == "${EXPECTED_GO_SHA256}" ]] || { echo "ERROR: clients/go/coverage.out digest mismatch" >&2; exit 1; }
+          awk 'NR > 1 && /[^[:space:]]/ { c++ } END { exit !(c >= 1) }' clients/go/coverage.out || { echo "ERROR: clients/go/coverage.out has no data rows" >&2; exit 1; }
+          python3 -c 'import pathlib, re, sys; fix = "github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx/mdbx_fixture_cgo.go:"; prod_re = re.compile(r"^github\.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx/([^/:]+)\.go:\d+\.\d+,\d+\.\d+ \d+ \d+$"); lines = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines(); data = lines[1:]; (not lines or not re.match(r"^mode:[ \t]+\S", lines[0])) and (sys.stderr.write("ERROR: clients/go/coverage.out missing mode header\n"), sys.exit(1)); any(ln.startswith(fix) for ln in data) and (sys.stderr.write("ERROR: clients/go/coverage.out contains tagged fixture rows\n"), sys.exit(1)); any((m := prod_re.match(ln)) and m.group(1) != "mdbx_fixture_cgo" and not m.group(1).endswith("_test") for ln in data) or (sys.stderr.write("ERROR: clients/go/coverage.out missing production internal/mdbx rows\n"), sys.exit(1))' clients/go/coverage.out
+          bash ./scripts/codacy-coverage-reporter.sh report -a "$CODACY_API_TOKEN" --organization-provider "$CODACY_ORGANIZATION_PROVIDER" -u "$CODACY_USERNAME" -p "$CODACY_PROJECT_NAME" --commit-uuid "$CODACY_COMMIT_UUID" -r clients/go/coverage.out --force-coverage-parser go --partial
+
+      - name: Finalize Go coverage on Codacy
+        id: final_go
+        if: steps.go_route.outputs.go_only == 'true' && steps.gen_go.outcome == 'success' && steps.upload_go.outcome == 'success' && steps.report_go.outcome == 'success'
+        env: {CODACY_API_TOKEN: "${{ secrets.CODACY_API_TOKEN }}", CODACY_ORGANIZATION_PROVIDER: gh, CODACY_USERNAME: "${{ github.repository_owner }}", CODACY_PROJECT_NAME: rubin-protocol, CODACY_COMMIT_UUID: "${{ steps.go_route.outputs.head_sha }}"}
+        run: |
+          set -euo pipefail
+          [[ -n "${CODACY_API_TOKEN:-}" && -n "${CODACY_USERNAME:-}" && -n "${CODACY_PROJECT_NAME:-}" && "${CODACY_COMMIT_UUID:-}" =~ ^[0-9a-f]{40}$ ]] || { echo "ERROR: Codacy token, project identity, and commit SHA are required" >&2; exit 1; }
+          bash ./scripts/codacy-coverage-reporter.sh final -a "$CODACY_API_TOKEN" --organization-provider "$CODACY_ORGANIZATION_PROVIDER" -u "$CODACY_USERNAME" -p "$CODACY_PROJECT_NAME" --commit-uuid "$CODACY_COMMIT_UUID"
+
+      - name: Isolated Go coverage probe
+        id: probe_go
+        if: github.event_name == 'workflow_dispatch' && inputs.go_only_isolated_probe == true
+        run: |
+          set -euo pipefail
+          unset RUBIN_GO_ONLY RUBIN_P2P_INTEROP GO_COVER_OUT RUST_LCOV_OUT
+          [[ -n "${RUNNER_TEMP:-}" && "${RUNNER_TEMP}" == /* && -d "${RUNNER_TEMP}" && ! -L "${RUNNER_TEMP}" ]] || { echo "ERROR: RUNNER_TEMP must be an existing absolute non-symlink directory" >&2; exit 1; }
+          probe_out="${RUNNER_TEMP}/go-only.out"
+          rm -f -- "${probe_out}" clients/go/coverage.out
+          chmod +x scripts/run-codacy-coverage.sh
+          GO_COVER_OUT="${probe_out}" scripts/dev-env.sh --go -- scripts/run-codacy-coverage.sh
+          [[ -f "${probe_out}" && ! -L "${probe_out}" && -s "${probe_out}" ]] || { echo "ERROR: missing or empty ${probe_out}" >&2; exit 1; }
+          [[ ! -e clients/go/coverage.out && ! -L clients/go/coverage.out ]] || { echo "ERROR: unexpected clients/go/coverage.out created during isolated probe" >&2; exit 1; }
+          first_line=""; IFS= read -r first_line < "${probe_out}" || true
+          [[ "${first_line}" =~ ^mode:[[:space:]]+[^[:space:]] ]] || { echo "ERROR: invalid Go coverage header" >&2; exit 1; }
+          awk 'NR > 1 && /[^[:space:]]/ { c++ } END { exit !(c >= 1) }' "${probe_out}" || { echo "ERROR: ${probe_out} has no data rows" >&2; exit 1; }
+          python3 -c 'import pathlib, re, sys; fix = "github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx/mdbx_fixture_cgo.go:"; prod_re = re.compile(r"^github\.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx/([^/:]+)\.go:\d+\.\d+,\d+\.\d+ \d+ \d+$"); lines = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines(); data = lines[1:]; (not lines or not re.match(r"^mode:[ \t]+\S", lines[0])) and (sys.stderr.write("ERROR: isolated Go coverage profile missing mode header\n"), sys.exit(1)); any(ln.startswith(fix) for ln in data) and (sys.stderr.write("ERROR: isolated Go coverage profile contains tagged fixture rows\n"), sys.exit(1)); any((m := prod_re.match(ln)) and m.group(1) != "mdbx_fixture_cgo" and not m.group(1).endswith("_test") for ln in data) or (sys.stderr.write("ERROR: isolated Go coverage profile missing production internal/mdbx rows\n"), sys.exit(1))' "${probe_out}"
+
+      - name: Generate coverage artifacts
+        if: steps.go_route.outputs.go_only != 'true' && !(github.event_name == 'workflow_dispatch' && inputs.go_only_isolated_probe == true)
+        run: |
+          set -euo pipefail
+          unset RUBIN_GO_ONLY RUBIN_P2P_INTEROP GO_COVER_OUT RUST_LCOV_OUT
           chmod +x scripts/run-codacy-coverage.sh
           ./scripts/run-codacy-coverage.sh
 
       - name: Upload coverage artifacts
+        if: steps.go_route.outputs.go_only != 'true' && !(github.event_name == 'workflow_dispatch' && inputs.go_only_isolated_probe == true)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: codacy-coverage-${{ github.sha }}
@@ -100,6 +227,7 @@ jobs:
           retention-days: 7
 
       - name: Upload to Codacy
+        if: steps.go_route.outputs.go_only != 'true' && !(github.event_name == 'workflow_dispatch' && inputs.go_only_isolated_probe == true)
         env:
           CODACY_API_TOKEN: ${{ secrets.CODACY_API_TOKEN }}
           CODACY_ORGANIZATION_PROVIDER: gh
