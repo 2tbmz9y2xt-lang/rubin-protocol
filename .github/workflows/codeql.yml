@@ -24,25 +24,31 @@ jobs:
           unset RUBIN_GO_ONLY RUBIN_P2P_INTEROP
           go_only="false"; base_sha=""; event_sha="$(printf '%s' "${EVENT_SHA}" | tr '[:upper:]' '[:lower:]')"; head_sha="${event_sha}"
           if [[ "${EVENT_NAME}" == "pull_request" ]]; then base_sha="$(printf '%s' "${PR_BASE_SHA}" | tr '[:upper:]' '[:lower:]')"; head_sha="$(printf '%s' "${PR_HEAD_SHA}" | tr '[:upper:]' '[:lower:]')"; fi
+
           if [[ "${EVENT_NAME}" == "pull_request" && "${REPO_FULL_NAME}" == "2tbmz9y2xt-lang/rubin-protocol" && "${PR_HEAD_REPO}" == "${REPO_FULL_NAME}" && "${PR_BASE_REF}" == "main" ]]; then
             [[ "${base_sha}" =~ ^[0-9a-f]{40}$ && "${head_sha}" =~ ^[0-9a-f]{40}$ ]] || { echo "ERROR: invalid PR base or head SHA" >&2; exit 1; }
             [[ "$(git rev-parse --verify "${base_sha}^{commit}")" == "${base_sha}" && "$(git rev-parse --verify "${head_sha}^{commit}")" == "${head_sha}" ]] || { echo "ERROR: PR commit unavailable" >&2; exit 1; }
             git merge-base --is-ancestor "${base_sha}" "${head_sha}" || { echo "ERROR: base commit is not an ancestor of head" >&2; exit 1; }
             blob_oid="$(git rev-parse --verify "${base_sha}:tools/ci_test_relevance.py")"
+
             if [[ "${blob_oid}" == "c2de2ecc28f7a693dd382d7eb2fe92a8e279ab12" ]]; then echo "DUAL: legacy pre-interface selector blob at ${base_sha}"; else
               tmp_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/go-route.XXXXXX")"; wt_dir="${tmp_dir}/head"; out_file="${tmp_dir}/route.out"
               trap 'git worktree remove --force "${wt_dir}" >/dev/null 2>&1 || true; rm -rf -- "${tmp_dir}"' EXIT
+
               git cat-file blob "${base_sha}:tools/ci_test_relevance.py" > "${tmp_dir}/selector.py"
               git worktree add --detach "${wt_dir}" "${head_sha}" >/dev/null
               [[ "$(git -C "${wt_dir}" rev-parse --verify "HEAD^{commit}")" == "${head_sha}" ]] || { echo "ERROR: worktree checkout mismatch" >&2; exit 1; }
               : > "${out_file}"
+
               (cd "${wt_dir}" && env -u RUBIN_GO_ONLY -u RUBIN_P2P_INTEROP GITHUB_EVENT_NAME="pull_request" RUBIN_TEST_RELEVANCE_BASE_SHA="${base_sha}" RUBIN_TEST_RELEVANCE_HEAD_SHA="${head_sha}" GITHUB_OUTPUT="${out_file}" python3 -I "${tmp_dir}/selector.py" --go-route)
+
               route_lines="$(wc -l < "${out_file}" | tr -d '[:space:]')"; route_line="$(< "${out_file}")"
               [[ "${route_lines}" == "1" ]] || { echo "ERROR: selector must emit one line (got ${route_lines})" >&2; exit 1; }
               case "${route_line}" in go_only=true) go_only="true" ;; go_only=false) go_only="false" ;; *) echo "ERROR: invalid selector output: ${route_line}" >&2; exit 1 ;; esac
               git worktree remove --force "${wt_dir}" >/dev/null 2>&1 || true
             fi
           fi
+
           if [[ "${go_only}" == "true" ]]; then matrix='{"include":[{"language":"go","build-mode":"autobuild"},{"language":"actions","build-mode":"none"}]}'; else matrix='{"include":[{"language":"go","build-mode":"autobuild"},{"language":"rust","build-mode":"none"},{"language":"actions","build-mode":"none"}]}'; fi
           printf 'go_only=%s\nbase_sha=%s\nhead_sha=%s\nevent_sha=%s\nmatrix=%s\n' "${go_only}" "${base_sha}" "${head_sha}" "${event_sha}" "${matrix}" >> "${GITHUB_OUTPUT}"
 
