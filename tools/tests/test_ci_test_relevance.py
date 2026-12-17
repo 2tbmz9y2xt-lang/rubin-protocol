@@ -308,28 +308,34 @@ class TestGoRouteSelectionTests(unittest.TestCase):
         for event in ("push", "schedule", "workflow_dispatch"):
             res = subject.decide_go_route(event, "", "", go_runner(), lambda _p: False)
             self.assertEqual((res.valid, res.go_only), (True, False))
-        ls_entry = b"100644 blob " + b"1" * 40 + b"\tclients/go/node/a.go\0"
+        ok_tree = tree_bytes({"clients/go/go.mod": "100644", "conformance/go.mod": "100644", "clients/go/node/a.go": "100644"})
+        ls_entry, extra_ls = b"100644 blob " + b"1" * 40 + b"\tclients/go/node/a.go\0", b"100644 blob " + b"1" * 40 + b"\tclients/go/node/b.go"
         invalid_runners = (
-            go_runner(base_code=1), go_runner(head_code=1), go_runner(checkout_code=1), go_runner(head_oid=BASE_OID),
-            go_runner(ancestor_code=1), go_runner(status_out=b" M clients/go/node/a.go\0"), go_runner(status_code=128, status_out=b""),
-            go_runner(diff_code=1), go_runner(b""), go_runner(b"M\0../escape.go\0"), go_runner(b"M\0clients/go/node/a.go"),
-            go_runner(b"X\0clients/go/node/a.go\0"), go_runner(b"\xff\0clients/go/node/a.go\0"), go_runner(b"R100\0clients/go/node/a.go\0"),
-            go_runner(b"M\0clients/go/\xff.go\0"), go_runner(b"M\0clients/go/node/a.go\0X\0clients/rust/src/a.rs\0"),
-            go_runner(b"M\0clients/go/node/a.go\0M\0\xff\0"), go_runner(ls_h_code=1),
-            go_runner(diff(("A", "conformance/helper.go")), tree_h={"clients/go/go.mod": "100644", "conformance/go.mod": "100644", "conformance/helper.go": "100644"}, ls_b_code=1),
-            go_runner(diff(("M", "clients/go/missing.go"))), go_runner(ls_b_out=ls_entry[:-1]),
-            go_runner(ls_h_out=ls_entry[:-1]), go_runner(ls_h_out=ls_entry.replace(b"\t", b" ")),
-            go_runner(ls_h_out=tree_bytes({"clients/go/go.mod": "100644"}) + ls_entry * 2),
+            (go_runner(base_code=1), f"base commit does not match {BASE_OID}"), (go_runner(head_code=1), f"head commit does not match {HEAD_OID}"),
+            (go_runner(checkout_code=1), f"checkout HEAD does not match {HEAD_OID}"), (go_runner(head_oid=BASE_OID), f"checkout HEAD does not match {HEAD_OID}"),
+            (go_runner(ancestor_code=1), f"base commit {BASE_OID} is not an ancestor of {HEAD_OID}"),
+            (go_runner(status_out=b" M clients/go/node/a.go\0"), "checkout is dirty or unreadable"), (go_runner(status_code=128, status_out=b""), "checkout is dirty or unreadable"),
+            (go_runner(diff_code=1), f"git diff failed for {BASE_OID}..{HEAD_OID}"), (go_runner(b""), "empty or malformed diff"),
+            (go_runner(b"M\0../escape.go\0"), "invalid diff path"), (go_runner(b"M\0clients/go/node/a.go"), "empty or malformed diff"),
+            (go_runner(b"M\0clients/go/node/a.go "), "empty or malformed diff"), (go_runner(b"M\0clients/go/node/a.go\0M\0clients/go/node/a.go"), "empty or malformed diff"),
+            (go_runner(b"X\0clients/go/node/a.go\0"), "malformed or unknown diff status: X"), (go_runner(b"\xff\0clients/go/node/a.go\0"), "malformed diff status"),
+            (go_runner(b"R100\0clients/go/node/a.go\0"), "malformed diff record"), (go_runner(b"M\0clients/go/\xff.go\0"), "malformed diff path"),
+            (go_runner(b"M\0clients/go/node/a.go\0X\0clients/rust/src/a.rs\0"), "malformed or unknown diff status: X"),
+            (go_runner(b"M\0clients/go/node/a.go\0M\0\xff\0"), "malformed diff path"), (go_runner(ls_h_code=1), f"git ls-tree failed for {HEAD_OID}"),
+            (go_runner(diff(("A", "conformance/helper.go")), tree_h={"clients/go/go.mod": "100644", "conformance/go.mod": "100644", "conformance/helper.go": "100644"}, ls_b_code=1), f"git ls-tree failed for {BASE_OID}"),
+            (go_runner(diff(("M", "clients/go/missing.go"))), "missing B tree entry: clients/go/missing.go"),
+            (go_runner(ls_b_out=ok_tree + extra_ls), "malformed tree listing"), (go_runner(ls_h_out=ok_tree + extra_ls), "malformed tree listing"),
+            (go_runner(ls_h_out=ok_tree + b"bad_entry\0"), "malformed tree entry"), (go_runner(ls_h_out=ok_tree + ls_entry), "malformed tree entry"),
         )
         invalid_cases = (
-            subject.decide_go_route("", BASE_OID, HEAD_OID, go_runner(), lambda _p: False),
-            subject.decide_go_route("BAD!", BASE_OID, HEAD_OID, go_runner(), lambda _p: False),
-            subject.decide_go_route("pull_request", "short", HEAD_OID, go_runner(), lambda _p: False),
-            *(subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, run, lambda _p: False) for run in invalid_runners),
+            (subject.decide_go_route("", BASE_OID, HEAD_OID, go_runner(), lambda _p: False), "missing or invalid event name"),
+            (subject.decide_go_route("BAD!", BASE_OID, HEAD_OID, go_runner(), lambda _p: False), "missing or invalid event name"),
+            (subject.decide_go_route("pull_request", "short", HEAD_OID, go_runner(), lambda _p: False), "missing or invalid base/head SHA"),
+            *((subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, run, lambda _p: False), reason) for run, reason in invalid_runners),
         )
-        for idx, res in enumerate(invalid_cases):
+        for idx, (res, reason) in enumerate(invalid_cases):
             with self.subTest(case=idx):
-                self.assertEqual((res.valid, res.go_only), (False, False))
+                self.assertEqual((res.valid, res.go_only, res.reason), (False, False, reason))
 
     def test_cli_unknown_option_and_missing_output_exit_codes(self):
         with redirect_stderr(io.StringIO()):
