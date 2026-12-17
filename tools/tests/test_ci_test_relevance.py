@@ -363,6 +363,13 @@ class TestGoRouteSelectionTests(unittest.TestCase):
             commit_file(repo, "clients/go/node/ümlaut.go", "package node\n", "uml")
             p_uml = run_cli([], out_uml, RUBIN_TEST_RELEVANCE_BASE_SHA=docs_head, PYTHONIOENCODING="ascii:strict")
             self.assertEqual((p_uml.returncode, out_uml.read_text(encoding="utf-8") if out_uml.exists() else "", "UnicodeEncodeError" in p_uml.stderr), (0, "run_test=true\n", False), p_uml.stderr)
+            nest_head, out_go_uml = commit_file(repo, "clients/go/ümlaut/go.mod", "module example.com/uml\n", "uml mod"), Path(td) / "go_uml.out"
+            p_go_uml = run_cli(["--go-route"], out_go_uml, RUBIN_TEST_RELEVANCE_BASE_SHA=docs_head, RUBIN_TEST_RELEVANCE_HEAD_SHA=nest_head, PYTHONIOENCODING="ascii:strict")
+            self.assertEqual((p_go_uml.returncode, out_go_uml.read_text(encoding="utf-8") if out_go_uml.exists() else "", "nested Go module file present:" in p_go_uml.stdout, "UnicodeEncodeError" in p_go_uml.stderr), (0, "go_only=false\n", True, False), p_go_uml.stderr)
+            p_err_out = run_cli(["--go-route"], Path(td) / "ümlaut_missing" / "out", RUBIN_TEST_RELEVANCE_BASE_SHA=docs_head, RUBIN_TEST_RELEVANCE_HEAD_SHA=nest_head, PYTHONIOENCODING="ascii:strict")
+            self.assertEqual((p_err_out.returncode, "cannot write output" in p_err_out.stderr, "UnicodeEncodeError" in p_err_out.stderr), (1, True, False), p_err_out.stderr)
+            p_bad_arg = run_cli(["--ümlaut"], Path(td) / "unused.out", PYTHONIOENCODING="ascii:strict")
+            self.assertEqual((p_bad_arg.returncode, "unrecognized arguments" in p_bad_arg.stderr, "UnicodeEncodeError" in p_bad_arg.stderr), (2, True, False), p_bad_arg.stderr)
 
     def test_real_git_rename_from_rust_emits_dual(self):
         script = Path(__file__).resolve().parents[1] / "ci_test_relevance.py"
