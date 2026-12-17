@@ -155,7 +155,11 @@ def _safe_median(ordered: list[float]) -> float | None:
     if not ordered:
         return None
     mid = len(ordered) // 2
-    val = ordered[mid] if len(ordered) % 2 else ordered[mid - 1] + (ordered[mid] - ordered[mid - 1]) / 2.0
+    if len(ordered) % 2:
+        return ordered[mid] if math.isfinite(ordered[mid]) else None
+    lo, hi = ordered[mid - 1], ordered[mid]
+    total = lo + hi
+    val = (total / 2.0) if math.isfinite(total) else (lo / 2.0 + hi / 2.0)
     return val if math.isfinite(val) else None
 
 def _safe_pvariance(values: list[float]) -> float | None:

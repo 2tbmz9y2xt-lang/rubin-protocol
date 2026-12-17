@@ -299,6 +299,8 @@ def _evaluate_verified_pair(base: str, head: str, run: GitRunner, path_present: 
     diff = _run_git(run, ["diff", "--name-status", "-z", "--find-renames", "--find-copies", "--find-copies-harder", f"{base}..{head}"])
     if diff.returncode != 0:
         return GoRouteDecision(False, f"git diff failed for {base}..{head}", False)
+    if diff.stdout == b"":
+        return GoRouteDecision(False, "empty diff uses dual route", True, 0)
     records, error = parse_name_status_records(diff.stdout)
     return GoRouteDecision(False, error, False) if error is not None else _classify_diff_against_trees(base, head, records, run, path_present)
 

@@ -241,43 +241,17 @@ class TestGoRouteSelectionTests(unittest.TestCase):
     def test_go_only_and_single_companion_group_select_go_route(self):
         group1 = ("scripts/devnet-smoke.sh", "scripts/test_node_dry_run_parity.sh", "scripts/test_node_storage_lock_parity.sh", "scripts/devnet-go-two-node-full-block.sh")
         group2 = ("conformance/fixtures/CV-MEMPOOL.json", "conformance/fixtures/CHANGELOG.md", "rubin-formal/RubinFormal/Conformance/CVMempoolVectors.lean", "proof_coverage.json", "scripts/ci/run_fuzz_stage2.sh")
-        base_tree = {
-            "clients/go/go.mod": "100644", "conformance/go.mod": "100644", "clients/go/node/mempool.go": "100644",
-            "clients/go/cmd/rubin-node/main.go": "100644", "clients/go/node/old_test.go": "100644",
-            **{p: ("100755" if p.endswith(".sh") else "100644") for p in group1 + group2},
-        }
-        head_tree = {k: v for k, v in base_tree.items() if k != "clients/go/node/old_test.go"}
-        head_tree["conformance/helper.go"] = "100644"
-        cases = (
-            ("pull_request", diff(("M", "clients/go/node/mempool.go"))), ("pull_request", diff(("M", "clients/go/cmd/rubin-node/main.go"))),
-            ("pull_request", diff(("A", "conformance/helper.go"))), ("pull_request", diff(("D", "clients/go/node/old_test.go"))),
-            ("local_candidate", diff(("M", "clients/go/node/mempool.go"))),
-            ("pull_request", diff(("M", "clients/go/node/mempool.go"), ("M", "scripts/devnet-smoke.sh"), ("M", "scripts/test_node_dry_run_parity.sh"))),
-            ("pull_request", diff(("M", "clients/go/node/mempool.go"), ("M", "conformance/fixtures/CV-MEMPOOL.json"), ("M", "conformance/fixtures/CHANGELOG.md"))),
-            *(("pull_request", diff(("M", "clients/go/node/mempool.go"), ("M", p))) for p in group1 + group2),
-        )
+        base_tree = {"clients/go/go.mod": "100644", "conformance/go.mod": "100644", "clients/go/node/mempool.go": "100644", "clients/go/cmd/rubin-node/main.go": "100644", "clients/go/node/old_test.go": "100644", **{p: ("100755" if p.endswith(".sh") else "100644") for p in group1 + group2}}
+        head_tree = {**{k: v for k, v in base_tree.items() if k != "clients/go/node/old_test.go"}, "conformance/helper.go": "100644"}
+        cases = (("pull_request", diff(("M", "clients/go/node/mempool.go"))), ("pull_request", diff(("M", "clients/go/cmd/rubin-node/main.go"))), ("pull_request", diff(("A", "conformance/helper.go"))), ("pull_request", diff(("D", "clients/go/node/old_test.go"))), ("local_candidate", diff(("M", "clients/go/node/mempool.go"))), ("pull_request", diff(("M", "clients/go/node/mempool.go"), ("M", "scripts/devnet-smoke.sh"), ("M", "scripts/test_node_dry_run_parity.sh"))), ("pull_request", diff(("M", "clients/go/node/mempool.go"), ("M", "conformance/fixtures/CV-MEMPOOL.json"), ("M", "conformance/fixtures/CHANGELOG.md"))), *(("pull_request", diff(("M", "clients/go/node/mempool.go"), ("M", p))) for p in group1 + group2))
         for event, payload in cases:
             with self.subTest(event=event, payload=payload):
                 res = subject.decide_go_route(event, BASE_OID, HEAD_OID, go_runner(payload, tree_b=base_tree, tree_h=head_tree), lambda _p: False)
                 self.assertEqual((res.valid, res.go_only), (True, True))
 
     def test_companion_only_mixed_groups_lookalikes_and_rust_rename_copy_stay_dual(self):
-        tree = {
-            "clients/go/go.mod": "100644", "conformance/go.mod": "100644", "clients/go/node/a.go": "100644",
-            "clients/rust/src/a.rs": "100644", "scripts/devnet-smoke.sh": "100755", "proof_coverage.json": "100644",
-            "clients/go2/x.go": "100644", "conformance2/x.go": "100644", "clients/go/x.go.bak": "100644",
-            "clients/go/.go": "100644", ".github/workflows/ci.yml": "100644",
-        }
-        cases = (
-            ("pull_request", diff(("M", "scripts/devnet-smoke.sh"))), ("pull_request", diff(("M", "proof_coverage.json"))),
-            ("pull_request", diff(("M", "clients/go/node/a.go"), ("M", "scripts/devnet-smoke.sh"), ("M", "proof_coverage.json"))),
-            ("pull_request", diff(("R100", "clients/rust/src/a.rs", "clients/go/node/a.go"))), ("pull_request", diff(("C100", "clients/rust/src/a.rs", "clients/go/node/a.go"))),
-            ("pull_request", diff(("R100", "clients/go/node/a.go", "clients/rust/src/a.rs"))), ("pull_request", diff(("C100", "clients/go/node/a.go", ".github/workflows/ci.yml"))),
-            ("pull_request", diff(("M", "clients/go/node/a.go"), ("M", ".github/workflows/ci.yml"))), ("pull_request", diff(("M", "clients/go/node/a.go"), ("M", "clients/go/go.mod"))),
-            ("pull_request", diff(("M", "clients/go2/x.go"))), ("pull_request", diff(("M", "conformance2/x.go"))),
-            ("pull_request", diff(("M", "clients/go/x.go.bak"))), ("pull_request", diff(("M", "clients/go/.go"))),
-            ("local_candidate", diff(("M", "clients/go/node/a.go"), ("M", "clients/rust/src/a.rs"))),
-        )
+        tree = {"clients/go/go.mod": "100644", "conformance/go.mod": "100644", "clients/go/node/a.go": "100644", "clients/rust/src/a.rs": "100644", "scripts/devnet-smoke.sh": "100755", "proof_coverage.json": "100644", "clients/go2/x.go": "100644", "conformance2/x.go": "100644", "clients/go/x.go.bak": "100644", "clients/go/.go": "100644", ".github/workflows/ci.yml": "100644"}
+        cases = (("pull_request", diff(("M", "scripts/devnet-smoke.sh"))), ("pull_request", diff(("M", "proof_coverage.json"))), ("pull_request", diff(("M", "clients/go/node/a.go"), ("M", "scripts/devnet-smoke.sh"), ("M", "proof_coverage.json"))), ("pull_request", diff(("R100", "clients/rust/src/a.rs", "clients/go/node/a.go"))), ("pull_request", diff(("C100", "clients/rust/src/a.rs", "clients/go/node/a.go"))), ("pull_request", diff(("R100", "clients/go/node/a.go", "clients/rust/src/a.rs"))), ("pull_request", diff(("C100", "clients/go/node/a.go", ".github/workflows/ci.yml"))), ("pull_request", diff(("M", "clients/go/node/a.go"), ("M", ".github/workflows/ci.yml"))), ("pull_request", diff(("M", "clients/go/node/a.go"), ("M", "clients/go/go.mod"))), ("pull_request", diff(("M", "clients/go2/x.go"))), ("pull_request", diff(("M", "conformance2/x.go"))), ("pull_request", diff(("M", "clients/go/x.go.bak"))), ("pull_request", diff(("M", "clients/go/.go"))), ("local_candidate", diff(("M", "clients/go/node/a.go"), ("M", "clients/rust/src/a.rs"))))
         for event, payload in cases:
             with self.subTest(event=event, payload=payload):
                 res = subject.decide_go_route(event, BASE_OID, HEAD_OID, go_runner(payload, tree_b=tree, tree_h=tree), lambda _p: False)
@@ -286,19 +260,15 @@ class TestGoRouteSelectionTests(unittest.TestCase):
     def test_type_change_symlink_gitlink_nested_module_and_delegating_config_stay_dual(self):
         base = {"clients/go/go.mod": "100644", "conformance/go.mod": "100644", "clients/go/node/a.go": "100644"}
         cases = (
-            (diff(("T", "clients/go/node/a.go")), base, base, lambda _p: False, "type change or non-regular path in diff"),
-            (diff(("M", "clients/go/node/a.go")), base, {**base, "clients/go/node/a.go": "120000"}, lambda _p: False, "type change or non-regular path in diff"),
-            (diff(("D", "clients/go/node/a.go")), {**base, "clients/go/node/a.go": "120000"}, {k: v for k, v in base.items() if k != "clients/go/node/a.go"}, lambda _p: False, "type change or non-regular path in diff"),
-            (diff(("A", "clients/go/sub.go")), base, {**base, "clients/go/sub.go": "160000"}, lambda _p: False, "type change or non-regular path in diff"),
-            (diff(("M", "clients/go/node/a.go")), base, {**base, "clients/go/sub/go.mod": "100644"}, lambda _p: False, "nested Go module file present: clients/go/sub/go.mod"),
-            (diff(("A", "conformance/helper.go")), base, {**base, "conformance/helper.go": "100644", "conformance/sub/go.mod": "100644"}, lambda _p: False, "nested Go module file present: conformance/sub/go.mod"),
-            (diff(("M", "clients/go/node/a.go")), base, {**base, "clients/go/sub/go.work": "100644"}, lambda _p: False, "nested Go module file present: clients/go/sub/go.work"),
-            (diff(("M", "clients/go/node/a.go")), {"clients/go/node/a.go": "100644"}, {"clients/go/node/a.go": "100644"}, lambda _p: False, "no eligible Go files changed"),
-            (diff(("M", "clients/go/node/a.go")), {**base, "clients/go/go.mod": "120000"}, {**base, "clients/go/go.mod": "120000"}, lambda _p: False, "no eligible Go files changed"),
+            (diff(("T", "clients/go/node/a.go")), base, base, "type change or non-regular path in diff"), (diff(("M", "clients/go/node/a.go")), base, {**base, "clients/go/node/a.go": "120000"}, "type change or non-regular path in diff"),
+            (diff(("D", "clients/go/node/a.go")), {**base, "clients/go/node/a.go": "120000"}, {k: v for k, v in base.items() if k != "clients/go/node/a.go"}, "type change or non-regular path in diff"), (diff(("A", "clients/go/sub.go")), base, {**base, "clients/go/sub.go": "160000"}, "type change or non-regular path in diff"),
+            (diff(("M", "clients/go/node/a.go")), base, {**base, "clients/go/sub/go.mod": "100644"}, "nested Go module file present: clients/go/sub/go.mod"), (diff(("A", "conformance/helper.go")), base, {**base, "conformance/helper.go": "100644", "conformance/sub/go.mod": "100644"}, "nested Go module file present: conformance/sub/go.mod"),
+            (diff(("M", "clients/go/node/a.go")), base, {**base, "clients/go/sub/go.work": "100644"}, "nested Go module file present: clients/go/sub/go.work"), (diff(("M", "clients/go/node/a.go")), {"clients/go/node/a.go": "100644"}, {"clients/go/node/a.go": "100644"}, "no eligible Go files changed"),
+            (diff(("M", "clients/go/node/a.go")), {**base, "clients/go/go.mod": "120000"}, {**base, "clients/go/go.mod": "120000"}, "no eligible Go files changed"),
         )
-        for idx, (payload, tb, th, present, reason) in enumerate(cases):
+        for idx, (payload, tb, th, reason) in enumerate(cases):
             with self.subTest(case=idx):
-                res = subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(payload, tree_b=tb, tree_h=th), present)
+                res = subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(payload, tree_b=tb, tree_h=th), lambda _p: False)
                 self.assertEqual((res.valid, res.go_only, res.reason), (True, False, reason))
         for cfg in subject.DELEGATING_CONFIGS:
             for src, tb, th, present in (("tree_b", {**base, cfg: "100644"}, base, lambda _p: False), ("tree_h", base, {**base, cfg: "100644"}, lambda _p: False), ("path_present", base, base, lambda p, c=cfg: p == c)):
@@ -310,30 +280,22 @@ class TestGoRouteSelectionTests(unittest.TestCase):
         for event in ("push", "schedule", "workflow_dispatch"):
             res = subject.decide_go_route(event, "", "", go_runner(), lambda _p: False)
             self.assertEqual((res.valid, res.go_only), (True, False))
+        empty_res = subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(b""), lambda _p: False)
+        self.assertEqual((empty_res.valid, empty_res.go_only, empty_res.reason, empty_res.path_count), (True, False, "empty diff uses dual route", 0))
         ok_tree = tree_bytes({"clients/go/go.mod": "100644", "conformance/go.mod": "100644", "clients/go/node/a.go": "100644"})
         ls_entry, extra_ls = b"100644 blob " + b"1" * 40 + b"\tclients/go/node/a.go\0", b"100644 blob " + b"1" * 40 + b"\tclients/go/node/b.go"
         invalid_runners = (
-            (go_runner(base_code=1), f"base commit does not match {BASE_OID}"), (go_runner(head_code=1), f"head commit does not match {HEAD_OID}"),
-            (go_runner(checkout_code=1), f"checkout HEAD does not match {HEAD_OID}"), (go_runner(head_oid=BASE_OID), f"checkout HEAD does not match {HEAD_OID}"),
-            (go_runner(ancestor_code=1), f"base commit {BASE_OID} is not an ancestor of {HEAD_OID}"),
-            (go_runner(status_out=b" M clients/go/node/a.go\0"), "checkout is dirty or unreadable"), (go_runner(status_code=128, status_out=b""), "checkout is dirty or unreadable"),
-            (go_runner(diff_code=1), f"git diff failed for {BASE_OID}..{HEAD_OID}"), (go_runner(b""), "empty or malformed diff"),
-            (go_runner(b"M\0../escape.go\0"), "invalid diff path"), (go_runner(b"M\0clients/go/node/a.go"), "empty or malformed diff"),
-            (go_runner(b"M\0clients/go/node/a.go "), "empty or malformed diff"), (go_runner(b"M\0clients/go/node/a.go\0M\0clients/go/node/a.go"), "empty or malformed diff"),
-            (go_runner(b"X\0clients/go/node/a.go\0"), "malformed or unknown diff status: X"), (go_runner(b"\xff\0clients/go/node/a.go\0"), "malformed diff status"),
-            (go_runner(b"R100\0clients/go/node/a.go\0"), "malformed diff record"), (go_runner(b"M\0clients/go/\xff.go\0"), "malformed diff path"),
-            (go_runner(b"M\0clients/go/node/a.go\0X\0clients/rust/src/a.rs\0"), "malformed or unknown diff status: X"),
-            (go_runner(b"M\0clients/go/node/a.go\0M\0\xff\0"), "malformed diff path"), (go_runner(ls_h_code=1), f"git ls-tree failed for {HEAD_OID}"),
-            (go_runner(diff(("A", "conformance/helper.go")), tree_h={"clients/go/go.mod": "100644", "conformance/go.mod": "100644", "conformance/helper.go": "100644"}, ls_b_code=1), f"git ls-tree failed for {BASE_OID}"),
-            (go_runner(diff(("M", "clients/go/missing.go"))), "missing B tree entry: clients/go/missing.go"),
-            (go_runner(ls_b_out=ok_tree + extra_ls), "malformed tree listing"), (go_runner(ls_h_out=ok_tree + extra_ls), "malformed tree listing"),
-            (go_runner(ls_h_out=ok_tree + b"bad_entry\0"), "malformed tree entry"), (go_runner(ls_h_out=ok_tree + ls_entry), "malformed tree entry"),
+            (go_runner(base_code=1), f"base commit does not match {BASE_OID}"), (go_runner(head_code=1), f"head commit does not match {HEAD_OID}"), (go_runner(checkout_code=1), f"checkout HEAD does not match {HEAD_OID}"), (go_runner(head_oid=BASE_OID), f"checkout HEAD does not match {HEAD_OID}"),
+            (go_runner(ancestor_code=1), f"base commit {BASE_OID} is not an ancestor of {HEAD_OID}"), (go_runner(status_out=b" M clients/go/node/a.go\0"), "checkout is dirty or unreadable"), (go_runner(status_code=128, status_out=b""), "checkout is dirty or unreadable"),
+            (go_runner(diff_code=1), f"git diff failed for {BASE_OID}..{HEAD_OID}"), (go_runner(b"\0"), "malformed or unknown diff status: <empty>"), (go_runner(b"M\0../escape.go\0"), "invalid diff path"), (go_runner(b"M\0clients/go/node/a.go"), "empty or malformed diff"),
+            (go_runner(b"M\0clients/go/node/a.go "), "empty or malformed diff"), (go_runner(b"M\0clients/go/node/a.go\0M\0clients/go/node/a.go"), "empty or malformed diff"), (go_runner(b"X\0clients/go/node/a.go\0"), "malformed or unknown diff status: X"),
+            (go_runner(b"\xff\0clients/go/node/a.go\0"), "malformed diff status"), (go_runner(b"R100\0clients/go/node/a.go\0"), "malformed diff record"), (go_runner(b"M\0clients/go/\xff.go\0"), "malformed diff path"), (go_runner(b"M\0clients/go/node/a.go\0X\0clients/rust/src/a.rs\0"), "malformed or unknown diff status: X"),
+            (go_runner(b"M\0clients/go/node/a.go\0M\0\xff\0"), "malformed diff path"), (go_runner(ls_h_code=1), f"git ls-tree failed for {HEAD_OID}"), (go_runner(diff(("A", "conformance/helper.go")), tree_h={"clients/go/go.mod": "100644", "conformance/go.mod": "100644", "conformance/helper.go": "100644"}, ls_b_code=1), f"git ls-tree failed for {BASE_OID}"),
+            (go_runner(diff(("M", "clients/go/missing.go"))), "missing B tree entry: clients/go/missing.go"), (go_runner(ls_b_out=ok_tree + extra_ls), "malformed tree listing"), (go_runner(ls_h_out=ok_tree + extra_ls), "malformed tree listing"), (go_runner(ls_h_out=ok_tree + b"bad_entry\0"), "malformed tree entry"), (go_runner(ls_h_out=ok_tree + ls_entry), "malformed tree entry"),
         )
         invalid_cases = (
-            (subject.decide_go_route("", BASE_OID, HEAD_OID, go_runner(), lambda _p: False), "missing or invalid event name"),
-            (subject.decide_go_route("BAD!", BASE_OID, HEAD_OID, go_runner(), lambda _p: False), "missing or invalid event name"),
-            (subject.decide_go_route("pull_request", "short", HEAD_OID, go_runner(), lambda _p: False), "missing or invalid base/head SHA"),
-            *((subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, run, lambda _p: False), reason) for run, reason in invalid_runners),
+            (subject.decide_go_route("", BASE_OID, HEAD_OID, go_runner(), lambda _p: False), "missing or invalid event name"), (subject.decide_go_route("BAD!", BASE_OID, HEAD_OID, go_runner(), lambda _p: False), "missing or invalid event name"),
+            (subject.decide_go_route("pull_request", "short", HEAD_OID, go_runner(), lambda _p: False), "missing or invalid base/head SHA"), *((subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, run, lambda _p: False), reason) for run, reason in invalid_runners),
         )
         for idx, (res, reason) in enumerate(invalid_cases):
             with self.subTest(case=idx):
@@ -360,8 +322,7 @@ class TestGoRouteSelectionTests(unittest.TestCase):
             head = commit_file(repo, "clients/go/node/a.go", "package node\n// change\n", "go change")
             def run_cli(args: list[str], out: Path, **extra: str) -> subprocess.CompletedProcess[str]:
                 base_env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")} if "PYTHONIOENCODING" in extra else os.environ
-                flag = "-s" if "PYTHONIOENCODING" in extra else "-I"
-                return subprocess.run([sys.executable, flag, str(script), *args], cwd=repo, env={**base_env, "GITHUB_EVENT_NAME": "pull_request", "GITHUB_OUTPUT": str(out), **extra}, capture_output=True, encoding="utf-8", check=False)
+                return subprocess.run([sys.executable, "-s" if "PYTHONIOENCODING" in extra else "-I", str(script), *args], cwd=repo, env={**base_env, "GITHUB_EVENT_NAME": "pull_request", "GITHUB_OUTPUT": str(out), **extra}, capture_output=True, encoding="utf-8", check=False)
             go_env = {"RUBIN_TEST_RELEVANCE_BASE_SHA": base, "RUBIN_TEST_RELEVANCE_HEAD_SHA": head}
             for tag, extra in (("ok", go_env), ("local", {**go_env, "GITHUB_EVENT_NAME": "local_candidate"})):
                 out_f = Path(td) / f"{tag}.out"
@@ -373,21 +334,22 @@ class TestGoRouteSelectionTests(unittest.TestCase):
             git_run(repo, "checkout", "--detach", base)
             self.assertEqual((run_cli(["--go-route"], out_mm, **go_env).returncode, out_mm.exists()), (1, False))
             git_run(repo, "checkout", "--detach", head)
-            out_go = Path(td) / "leg_go.out"
+            out_go, docs_head, out_docs, out_bad, out_uml = Path(td) / "leg_go.out", "", Path(td) / "leg_docs.out", Path(td) / "leg_bad.out", Path(td) / "leg_uml.out"
             self.assertEqual((run_cli([], out_go, RUBIN_TEST_RELEVANCE_BASE_SHA=base).returncode, out_go.read_text(encoding="utf-8")), (0, "run_test=true\n"))
-            docs_head, out_docs, out_bad, out_uml = commit_file(repo, "docs/notes.md", "hi\n", "docs"), Path(td) / "leg_docs.out", Path(td) / "leg_bad.out", Path(td) / "leg_uml.out"
-            self.assertEqual((run_cli([], out_docs, RUBIN_TEST_RELEVANCE_BASE_SHA=head).returncode, out_docs.read_text(encoding="utf-8")), (0, "run_test=false\n"))
-            self.assertEqual((run_cli([], out_bad, RUBIN_TEST_RELEVANCE_BASE_SHA="bad").returncode, out_bad.read_text(encoding="utf-8")), (0, "run_test=true\n"))
+            docs_head = commit_file(repo, "docs/notes.md", "hi\n", "docs")
+            self.assertEqual((run_cli([], out_docs, RUBIN_TEST_RELEVANCE_BASE_SHA=head).returncode, out_docs.read_text(encoding="utf-8"), run_cli([], out_bad, RUBIN_TEST_RELEVANCE_BASE_SHA="bad").returncode, out_bad.read_text(encoding="utf-8")), (0, "run_test=false\n", 0, "run_test=true\n"))
             commit_file(repo, "clients/go/node/ümlaut.go", "package node\n", "uml")
             p_uml = run_cli([], out_uml, RUBIN_TEST_RELEVANCE_BASE_SHA=docs_head, PYTHONIOENCODING="ascii:strict")
             self.assertEqual((p_uml.returncode, out_uml.read_text(encoding="utf-8") if out_uml.exists() else "", "UnicodeEncodeError" in p_uml.stderr), (0, "run_test=true\n", False), p_uml.stderr)
             nest_head, out_go_uml = commit_file(repo, "clients/go/ümlaut/go.mod", "module example.com/uml\n", "uml mod"), Path(td) / "go_uml.out"
             p_go_uml = run_cli(["--go-route"], out_go_uml, RUBIN_TEST_RELEVANCE_BASE_SHA=docs_head, RUBIN_TEST_RELEVANCE_HEAD_SHA=nest_head, PYTHONIOENCODING="ascii:strict")
-            self.assertEqual((p_go_uml.returncode, out_go_uml.read_text(encoding="utf-8") if out_go_uml.exists() else "", "nested Go module file present:" in p_go_uml.stdout, "UnicodeEncodeError" in p_go_uml.stderr), (0, "go_only=false\n", True, False), p_go_uml.stderr)
             p_err_out = run_cli(["--go-route"], Path(td) / "ümlaut_missing" / "out", RUBIN_TEST_RELEVANCE_BASE_SHA=docs_head, RUBIN_TEST_RELEVANCE_HEAD_SHA=nest_head, PYTHONIOENCODING="ascii:strict")
-            self.assertEqual((p_err_out.returncode, "cannot write output" in p_err_out.stderr, "UnicodeEncodeError" in p_err_out.stderr), (1, True, False), p_err_out.stderr)
             p_bad_arg = run_cli(["--ümlaut"], Path(td) / "unused.out", PYTHONIOENCODING="ascii:strict")
-            self.assertEqual((p_bad_arg.returncode, "unrecognized arguments" in p_bad_arg.stderr, "UnicodeEncodeError" in p_bad_arg.stderr), (2, True, False), p_bad_arg.stderr)
+            self.assertEqual((p_go_uml.returncode, out_go_uml.read_text(encoding="utf-8") if out_go_uml.exists() else "", "nested Go module file present:" in p_go_uml.stdout, "UnicodeEncodeError" in p_go_uml.stderr, p_err_out.returncode, "cannot write output" in p_err_out.stderr, "UnicodeEncodeError" in p_err_out.stderr, p_bad_arg.returncode, "unrecognized arguments" in p_bad_arg.stderr, "UnicodeEncodeError" in p_bad_arg.stderr), (0, "go_only=false\n", True, False, 1, True, False, 2, True, False), p_go_uml.stderr)
+            git_run(repo, "checkout", "--detach", head)
+            rev_head, out_rev = commit_file(repo, "clients/go/node/a.go", "package node\n", "revert"), Path(td) / "rev.out"
+            p_rev = run_cli(["--go-route"], out_rev, RUBIN_TEST_RELEVANCE_BASE_SHA=base, RUBIN_TEST_RELEVANCE_HEAD_SHA=rev_head)
+            self.assertEqual((rev_head != base, p_rev.returncode, out_rev.read_text(encoding="utf-8") if out_rev.exists() else "", "empty diff uses dual route" in p_rev.stdout), (True, 0, "go_only=false\n", True), p_rev.stderr)
 
     def test_real_git_rename_from_rust_emits_dual(self):
         script = Path(__file__).resolve().parents[1] / "ci_test_relevance.py"
@@ -401,14 +363,13 @@ class TestGoRouteSelectionTests(unittest.TestCase):
             copy_head, out_copy = commit_file(repo, "clients/go/node/copied.go", rust_src, "copy rust to go"), Path(td) / "copy.out"
             env_base = {**os.environ, "GITHUB_EVENT_NAME": "pull_request", "RUBIN_TEST_RELEVANCE_BASE_SHA": base}
             p_copy = subprocess.run([sys.executable, "-I", str(script), "--go-route"], cwd=repo, env={**env_base, "RUBIN_TEST_RELEVANCE_HEAD_SHA": copy_head, "GITHUB_OUTPUT": str(out_copy)}, capture_output=True, text=True, check=False)
-            self.assertEqual((p_copy.returncode, out_copy.read_text(encoding="utf-8") if out_copy.exists() else ""), (0, "go_only=false\n"), p_copy.stderr)
             git_run(repo, "checkout", "--detach", base)
             (repo / "clients/go/node").mkdir(parents=True, exist_ok=True)
             git_run(repo, "mv", "clients/rust/src/a.rs", "clients/go/node/a.go")
             git_run(repo, "commit", "-m", "rename rust to go")
             head, out_file = git_run(repo, "rev-parse", "HEAD"), Path(td) / "rename.out"
             p_ren = subprocess.run([sys.executable, "-I", str(script), "--go-route"], cwd=repo, env={**env_base, "RUBIN_TEST_RELEVANCE_HEAD_SHA": head, "GITHUB_OUTPUT": str(out_file)}, capture_output=True, text=True, check=False)
-            self.assertEqual((p_ren.returncode, out_file.read_text(encoding="utf-8") if out_file.exists() else ""), (0, "go_only=false\n"), p_ren.stderr)
+            self.assertEqual((p_copy.returncode, out_copy.read_text(encoding="utf-8") if out_copy.exists() else "", p_ren.returncode, out_file.read_text(encoding="utf-8") if out_file.exists() else ""), (0, "go_only=false\n", 0, "go_only=false\n"), p_copy.stderr + p_ren.stderr)
             with redirect_stdout(io.StringIO()):
                 self.assertTrue(subject.decide("pull_request", base, runner(b"invalid"), lambda _p: False).run_test)
 

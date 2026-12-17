@@ -12,23 +12,22 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import yaml
+try:
+    import yaml
+except ImportError:
+    yaml = None
+
+_NEED_YAML = unittest.skipUnless(yaml is not None, "PyYAML is required for workflow YAML cutover tests")
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 _WF = REPO_ROOT / ".github" / "workflows"
 CI_WORKFLOW, COVERAGE_WORKFLOW, PERF_WORKFLOW, CODEQL_WORKFLOW, DEPSUB_WORKFLOW = (_WF / n for n in ("ci.yml", "codacy-coverage.yml", "runtime-perf-guardrails.yml", "codeql.yml", "dependency-submission.yml"))
 COVERAGE_SCRIPT, PERF_SUITE, SELECTOR_PATH, LEGACY_SELECTOR_BLOB = REPO_ROOT / "scripts/run-codacy-coverage.sh", REPO_ROOT / "scripts/runtime_perf/run_runtime_perf_suite.sh", REPO_ROOT / "tools/ci_test_relevance.py", "c2de2ecc28f7a693dd382d7eb2fe92a8e279ab12"
 
-SEVEN_JOBS = ("policy", "security_ai", "formal", "test", "formal_refinement", "conformance_fixtures_drift", "go_race_node")
-MDBX_REQUIRED = ("TestTreeRootReadCandidate", "TestTreeRootReadConcurrentEvidenceRaceV1", "TestTreeRootReadConcurrentExpiryV1", "TestTreeRootReadExpiredReaderV1", "TestTreeRootReadFailurePreservationV1", "TestTreeRootReadGenesisV1", "TestTreeRootReadOutcomeV1", "TestTreeRootReadRecordBoundaryV1", "TestTreeRootReadV1")
-MDBX_TAGGED = MDBX_REQUIRED + ("TestTreeRootReadFaultV1",)
-NODE_RACE_REQUIRED = ("TestMempoolAddTxWaitsForChainStateWriter", "TestMempoolAddTxRejectsWhenWriterInvalidatesSnapshotBeforeAdmission", "TestMempoolAddTxWaitsForPolicyWriterBeforeSnapshot", "TestApplyBlockWithReorgRequeuesDisconnectedTransactionsIntoMempool", "TestApplyBlockWithReorgRollbackRestoresMempoolAfterPersistFailure")
-POLICY_STEPS = ("go_route", "sensitive_files", "pv_doc", "mainnet_genesis", "keygen_profile", "legacy_exposure", "openssl_cve", "tools_tests", "consensus_openssl")
-FORMAL_STEPS = ("lean_checks", "formal_coverage", "formal_bridge", "formal_claims", "formal_risk", "map_determinism")
-REFINEMENT_STEPS = ("openssl", "openssl_pq", "setup_go", "go_trace", "lean_expected", "lean_staleness", "lean_build", "refinement_run")
-TEST_COMMON_STEPS = ("openssl_pq", "fips_preflight", "setup_go", "mldsa_smoke", "setup_node", "go_fmt", "conformance_go_fmt", "go_tests", "conformance_go_tests", "go_vet", "conformance_go_vet", "simplicity_drift", "node_parity")
-TEST_DUAL_STEPS = ("rust_toolchain", "rust_cache_identity", "cache_cargo_registry", "cache_rust_target", "rust_fmt", "rust_tests", "rust_clippy", "rust_parity")
-TEST_GO_STEPS = ("go_cv_full", "go_cv_pv", "go_fuzz_inventory", "go_mdbx_fixture")
+SEVEN_JOBS, MDBX_REQUIRED, NODE_RACE_REQUIRED = ("policy", "security_ai", "formal", "test", "formal_refinement", "conformance_fixtures_drift", "go_race_node"), ("TestTreeRootReadCandidate", "TestTreeRootReadConcurrentEvidenceRaceV1", "TestTreeRootReadConcurrentExpiryV1", "TestTreeRootReadExpiredReaderV1", "TestTreeRootReadFailurePreservationV1", "TestTreeRootReadGenesisV1", "TestTreeRootReadOutcomeV1", "TestTreeRootReadRecordBoundaryV1", "TestTreeRootReadV1"), ("TestMempoolAddTxWaitsForChainStateWriter", "TestMempoolAddTxRejectsWhenWriterInvalidatesSnapshotBeforeAdmission", "TestMempoolAddTxWaitsForPolicyWriterBeforeSnapshot", "TestApplyBlockWithReorgRequeuesDisconnectedTransactionsIntoMempool", "TestApplyBlockWithReorgRollbackRestoresMempoolAfterPersistFailure")
+MDBX_TAGGED, POLICY_STEPS, FORMAL_STEPS = MDBX_REQUIRED + ("TestTreeRootReadFaultV1",), ("go_route", "sensitive_files", "pv_doc", "mainnet_genesis", "keygen_profile", "legacy_exposure", "openssl_cve", "tools_tests", "consensus_openssl"), ("lean_checks", "formal_coverage", "formal_bridge", "formal_claims", "formal_risk", "map_determinism")
+REFINEMENT_STEPS, TEST_COMMON_STEPS = ("openssl", "openssl_pq", "setup_go", "go_trace", "lean_expected", "lean_staleness", "lean_build", "refinement_run"), ("openssl_pq", "fips_preflight", "setup_go", "mldsa_smoke", "setup_node", "go_fmt", "conformance_go_fmt", "go_tests", "conformance_go_tests", "go_vet", "conformance_go_vet", "simplicity_drift", "node_parity")
+TEST_DUAL_STEPS, TEST_GO_STEPS = ("rust_toolchain", "rust_cache_identity", "cache_cargo_registry", "cache_rust_target", "rust_fmt", "rust_tests", "rust_clippy", "rust_parity"), ("go_cv_full", "go_cv_pv", "go_fuzz_inventory", "go_mdbx_fixture")
 ROUTE_ENV = {"EVENT_NAME": "${{ github.event_name }}", "REPO_FULL_NAME": "${{ github.repository }}", "EVENT_SHA": "${{ github.sha }}", "PR_BASE_REF": "${{ github.event.pull_request.base.ref }}", "PR_BASE_SHA": "${{ github.event.pull_request.base.sha }}", "PR_HEAD_SHA": "${{ github.event.pull_request.head.sha }}", "PR_HEAD_REPO": "${{ github.event.pull_request.head.repo.full_name }}"}
 ROUTE_WORKFLOWS = ((CI_WORKFLOW, "policy"), (COVERAGE_WORKFLOW, "coverage"), (PERF_WORKFLOW, "runtime-perf"), (CODEQL_WORKFLOW, "classify"), (DEPSUB_WORKFLOW, "dependency-submission"))
 
@@ -40,7 +39,14 @@ def _step_by_id(doc: dict, job: str, step_id: str) -> dict:
 def _step_by_name(doc: dict, job: str, name: str) -> dict:
     return next(step for step in doc["jobs"][job]["steps"] if step.get("name") == name)
 def _parse_kv_output(path: Path) -> dict[str, str]:
-    return dict(line.split("=", 1) for line in path.read_text(encoding="utf-8").splitlines())
+    out: dict[str, str] = {}
+    for key, val in (line.split("=", 1) for line in path.read_text(encoding="utf-8").splitlines()):
+        if key in out:
+            raise AssertionError(f"duplicate key: {key}")
+        out[key] = val
+    return out
+def _route_tuple(kv: dict[str, str]) -> tuple[str, str, str, str]:
+    return (kv["go_only"], kv["base_sha"], kv["head_sha"], kv["event_sha"])
 def _run_bash(script: str, *, cwd: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["bash", "-c", script], cwd=cwd, env=env, capture_output=True, text=True, check=False)
 def _git(repo: Path, *args: str) -> str:
@@ -71,15 +77,14 @@ def _commit_broken_pair(repo: Path, base_sha: str, selector_src: str = "raise Sy
 def _setup_origin_route_repo(td: str, selector_bytes: bytes | None = None) -> tuple[Path, str, str, str, str]:
     root = Path(td).resolve()
     origin, repo = root / "origin.git", root / "repo"
-    _git(root, "init", "--bare", "-q", str(origin))
-    _git(root, "init", "-q", str(repo))
-    _git(repo, "remote", "add", "origin", str(origin))
+    for cwd, args in ((root, ("init", "--bare", "-q", str(origin))), (root, ("init", "-q", str(repo))), (repo, ("remote", "add", "origin", str(origin)))):
+        _git(cwd, *args)
     (repo / "tools").mkdir(parents=True)
     (repo / "tools" / "ci_test_relevance.py").write_bytes(SELECTOR_PATH.read_bytes() if selector_bytes is None else selector_bytes)
     _git(repo, "add", "tools/ci_test_relevance.py")
     base_sha = _commit_files(repo, {"clients/go/go.mod": "module example.com/go\n", "clients/go/a.go": "package a\n", "clients/rust/lib.rs": "pub fn x() {}\n"}, "base")
-    _git(repo, "branch", "-M", "main")
-    _git(repo, "checkout", "-q", "-b", "feat-go", base_sha)
+    for args in (("branch", "-M", "main"), ("checkout", "-q", "-b", "feat-go", base_sha)):
+        _git(repo, *args)
     head_go = _commit_files(repo, {"clients/go/a.go": "package a\n// go\n"}, "go")
     _git(repo, "checkout", "-q", "-b", "feat-mix", base_sha)
     head_mix = _commit_files(repo, {"clients/go/a.go": "package a\n// mix\n", "clients/rust/lib.rs": "pub fn y() {}\n"}, "mix")
@@ -108,7 +113,10 @@ def _produce_summary(doc: dict, job: str, repo: Path, meta: dict[str, str], step
         proc = _run_bash(_step_by_id(doc, job, "summary")["run"], cwd=repo, env={**os.environ, "GITHUB_OUTPUT": str(out), "JOB_NAME": job, **meta, **{f"RUBIN_STEP_{k}": v for k, v in steps.items()}, **{f"RUBIN_EXTRA_{k}": v for k, v in extra.items()}})
         if proc.returncode != 0:
             raise AssertionError(f"summary step failed for {job}: {proc.stderr}")
-        return _parse_kv_output(out)
+        kv = _parse_kv_output(out)
+        if job == "policy" and kv.get("run_attempt") != meta["RUN_ATTEMPT"]:
+            raise AssertionError(f"policy run_attempt={kv.get('run_attempt')!r} != {meta['RUN_ATTEMPT']!r}")
+        return kv
 def _build_validator_env(doc: dict, repo: Path, meta: dict[str, str], *, go_only: bool, run_formal: bool = True, run_test: bool = True, relay_trusted: bool = True, cargo_hit: bool = False, step_overrides: dict[str, dict[str, str]] | None = None, extra_overrides: dict[str, dict[str, str]] | None = None) -> dict[str, str]:
     rf_str = "true" if run_formal else "false"
     val_env = {**os.environ, "EXPECTED_RUN_ID": meta["RUN_ID"], "EXPECTED_RUN_ATTEMPT": meta["RUN_ATTEMPT"], "POLICY_GO_ONLY": meta["GO_ONLY"], "POLICY_BASE_SHA": meta["BASE_SHA"], "POLICY_HEAD_SHA": meta["HEAD_SHA"], "POLICY_EVENT_SHA": meta["EVENT_SHA"], "OUTPUT_formal_run_formal": rf_str, "OUTPUT_formal_refinement_run_formal": rf_str, "OUTPUT_test_run_test": "true" if run_test else "false"}
@@ -121,6 +129,7 @@ def _build_validator_env(doc: dict, repo: Path, meta: dict[str, str], *, go_only
     return val_env
 
 
+@_NEED_YAML
 class GoCiCutoverWorkflowTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -142,15 +151,7 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
         checkout_ref = "${{ needs.policy.outputs.go_only == 'true' && needs.policy.outputs.head_sha || '' }}"
         self.assertEqual((self.doc["jobs"]["validator"]["needs"], [self.doc["jobs"][j]["steps"][0]["with"]["ref"] for j in SEVEN_JOBS[1:]]), (list(SEVEN_JOBS), [checkout_ref] * 6))
         relay_expr = "${{ github.repository == '2tbmz9y2xt-lang/rubin-protocol' && github.actor == '2tbmz9y2xt-lang' && github.triggering_actor == '2tbmz9y2xt-lang' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == '2tbmz9y2xt-lang')) }}"
-        job_specs = {
-            "policy": ({"go_only": "${{ steps.go_route.outputs.go_only }}", "base_sha": "${{ steps.go_route.outputs.base_sha }}", "head_sha": "${{ steps.go_route.outputs.head_sha }}", "event_sha": "${{ steps.go_route.outputs.event_sha }}", "run_attempt": "${{ steps.summary.outputs.run_attempt }}", "summary": "${{ steps.summary.outputs.summary }}"}, {s: s for s in POLICY_STEPS}, {}),
-            "security_ai": ({"summary": "${{ steps.summary.outputs.summary }}"}, {**{s: s for s in ("setup_go", "rust_toolchain", "install_semgrep", "install_go_tools", "install_cargo_audit", "precheck")}, "cache_cargo_audit": "cache-cargo-audit-sec"}, {"cache_cargo_audit_hit": "${{ steps.cache-cargo-audit-sec.outputs.cache-hit }}"}),
-            "formal": ({"run_formal": "${{ steps.formal_gate.outputs.run_formal }}", "summary": "${{ steps.summary.outputs.summary }}"}, {s: s for s in ("formal_gate",) + FORMAL_STEPS}, {"run_formal": "${{ steps.formal_gate.outputs.run_formal }}"}),
-            "test": ({"run_test": "${{ steps.test_gate.outputs.run_test }}", "summary": "${{ steps.summary.outputs.summary }}"}, {s: s for s in ("test_gate", "strict_json", "relay_key", "relay_checkout", "relay_sha256") + TEST_COMMON_STEPS + TEST_DUAL_STEPS + TEST_GO_STEPS}, {"run_test": "${{ steps.test_gate.outputs.run_test }}", "relay_trusted": relay_expr}),
-            "formal_refinement": ({"run_formal": "${{ steps.formal_gate.outputs.run_formal }}", "summary": "${{ steps.summary.outputs.summary }}"}, {s: s for s in ("formal_gate",) + REFINEMENT_STEPS}, {"run_formal": "${{ steps.formal_gate.outputs.run_formal }}"}),
-            "conformance_fixtures_drift": ({"summary": "${{ steps.summary.outputs.summary }}"}, {s: s for s in ("openssl_pq", "setup_go", "drift")}, {}),
-            "go_race_node": ({"summary": "${{ steps.summary.outputs.summary }}"}, {s: s for s in ("openssl_pq", "setup_go", "node_race", "mdbx_list", "mdbx_race")}, {"mdbx_has_all_required": "${{ steps.mdbx_list.outputs.has_all_required }}", "mdbx_missing_tests": "${{ steps.mdbx_list.outputs.missing_tests }}", "mdbx_discovered_tests": "${{ steps.mdbx_list.outputs.discovered_tests }}"}),
-        }
+        job_specs = {"policy": ({"go_only": "${{ steps.go_route.outputs.go_only }}", "base_sha": "${{ steps.go_route.outputs.base_sha }}", "head_sha": "${{ steps.go_route.outputs.head_sha }}", "event_sha": "${{ steps.go_route.outputs.event_sha }}", "run_attempt": "${{ steps.summary.outputs.run_attempt }}", "summary": "${{ steps.summary.outputs.summary }}"}, {s: s for s in POLICY_STEPS}, {}), "security_ai": ({"summary": "${{ steps.summary.outputs.summary }}"}, {**{s: s for s in ("setup_go", "rust_toolchain", "install_semgrep", "install_go_tools", "install_cargo_audit", "precheck")}, "cache_cargo_audit": "cache-cargo-audit-sec"}, {"cache_cargo_audit_hit": "${{ steps.cache-cargo-audit-sec.outputs.cache-hit }}"}), "formal": ({"run_formal": "${{ steps.formal_gate.outputs.run_formal }}", "summary": "${{ steps.summary.outputs.summary }}"}, {s: s for s in ("formal_gate",) + FORMAL_STEPS}, {"run_formal": "${{ steps.formal_gate.outputs.run_formal }}"}), "test": ({"run_test": "${{ steps.test_gate.outputs.run_test }}", "summary": "${{ steps.summary.outputs.summary }}"}, {s: s for s in ("test_gate", "strict_json", "relay_key", "relay_checkout", "relay_sha256") + TEST_COMMON_STEPS + TEST_DUAL_STEPS + TEST_GO_STEPS}, {"run_test": "${{ steps.test_gate.outputs.run_test }}", "relay_trusted": relay_expr}), "formal_refinement": ({"run_formal": "${{ steps.formal_gate.outputs.run_formal }}", "summary": "${{ steps.summary.outputs.summary }}"}, {s: s for s in ("formal_gate",) + REFINEMENT_STEPS}, {"run_formal": "${{ steps.formal_gate.outputs.run_formal }}"}), "conformance_fixtures_drift": ({"summary": "${{ steps.summary.outputs.summary }}"}, {s: s for s in ("openssl_pq", "setup_go", "drift")}, {}), "go_race_node": ({"summary": "${{ steps.summary.outputs.summary }}"}, {s: s for s in ("openssl_pq", "setup_go", "node_race", "mdbx_list", "mdbx_race")}, {"mdbx_has_all_required": "${{ steps.mdbx_list.outputs.has_all_required }}", "mdbx_missing_tests": "${{ steps.mdbx_list.outputs.missing_tests }}", "mdbx_discovered_tests": "${{ steps.mdbx_list.outputs.discovered_tests }}"})}
         for job, (want_out, step_map, extras) in job_specs.items():
             summary, src = _step_by_id(self.doc, job, "summary"), ("steps.go_route.outputs" if job == "policy" else "needs.policy.outputs")
             want_env = {"JOB_NAME": job, "GO_ONLY": f"${{{{ {src}.go_only }}}}", "BASE_SHA": f"${{{{ {src}.base_sha }}}}", "HEAD_SHA": f"${{{{ {src}.head_sha }}}}", "EVENT_SHA": f"${{{{ {src}.event_sha }}}}", "RUN_ID": "${{ github.run_id }}", "RUN_ATTEMPT": "${{ github.run_attempt }}", **{f"RUBIN_STEP_{k}": f"${{{{ steps.{sid}.outcome }}}}" for k, sid in step_map.items()}, **{f"RUBIN_EXTRA_{k}": v for k, v in extras.items()}}
@@ -199,6 +200,10 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
                 proc = _run_bash(self.validator_script, cwd=repo, env=bad_env)
                 self.assertEqual((proc.returncode, needle in proc.stderr, "actual_checkout" in proc.stderr), (1, True, False))
 
+    def _val_step_err(self, repo: Path, meta: dict[str, str], base_env: dict[str, str], job: str, step: str, outcome: str, *, go_only: bool, run_formal: bool = True, relay_trusted: bool = True, cargo_hit: bool = False) -> subprocess.CompletedProcess[str]:
+        steps, extra = _default_steps(job, go_only=go_only, run_formal=run_formal, run_test=True, relay_trusted=relay_trusted, cargo_hit=cargo_hit)
+        return _run_bash(self.validator_script, cwd=repo, env={**base_env, f"SUMMARY_{job}": _produce_summary(self.doc, job, repo, meta, {**steps, step: outcome}, extra)["summary"]})
+
     def test_validator_rejects_consistent_invalid_metadata_and_empty_flags(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo, meta, _, event_sha = self._make_meta_and_repo(td, go_only=True)
@@ -207,10 +212,8 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
                 self.assertEqual((proc.returncode, needle in proc.stderr, "actual_checkout" in proc.stderr), (1, True, False))
             _git(repo, "checkout", "--detach", event_sha)
             meta_dual = {**meta, "GO_ONLY": "false"}
-            for mkey, mval, needle in (("GO_ONLY", "maybe", "policy: invalid go_only="), ("GO_ONLY", "", "policy: invalid go_only="), ("HEAD_SHA", "bad", "policy: invalid head_sha=")):
-                proc = _run_bash(self.validator_script, cwd=repo, env=_build_validator_env(self.doc, repo, {**meta_dual, mkey: mval}, go_only=False))
-                self.assertEqual((proc.returncode, needle in proc.stderr, "actual_checkout" in proc.stderr), (1, True, False))
-            for bad_env, needle in (({**_build_validator_env(self.doc, repo, meta_dual, go_only=False, run_test=False, extra_overrides={"test": {"run_test": ""}}), "OUTPUT_test_run_test": ""}, "test: invalid run_test=''"), (_build_validator_env(self.doc, repo, meta_dual, go_only=False, extra_overrides={"test": {"relay_trusted": ""}}), "test: invalid relay_trusted=''")):
+            dual_bads = (*((_build_validator_env(self.doc, repo, {**meta_dual, k: v}, go_only=False), n) for k, v, n in (("GO_ONLY", "maybe", "policy: invalid go_only="), ("GO_ONLY", "", "policy: invalid go_only="), ("HEAD_SHA", "bad", "policy: invalid head_sha="))), ({**_build_validator_env(self.doc, repo, meta_dual, go_only=False, run_test=False, extra_overrides={"test": {"run_test": ""}}), "OUTPUT_test_run_test": ""}, "test: invalid run_test=''"), (_build_validator_env(self.doc, repo, meta_dual, go_only=False, extra_overrides={"test": {"relay_trusted": ""}}), "test: invalid relay_trusted=''"))
+            for bad_env, needle in dual_bads:
                 proc = _run_bash(self.validator_script, cwd=repo, env=bad_env)
                 self.assertEqual((proc.returncode, needle in proc.stderr, "actual_checkout" in proc.stderr), (1, True, False))
 
@@ -218,19 +221,16 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
         targets = (("policy", POLICY_STEPS), ("security_ai", ("setup_go", "install_semgrep", "install_go_tools", "precheck")), ("formal", ("formal_gate",) + FORMAL_STEPS), ("formal_refinement", ("formal_gate",) + REFINEMENT_STEPS), ("conformance_fixtures_drift", ("openssl_pq", "setup_go", "drift")), ("go_race_node", ("openssl_pq", "setup_go", "node_race", "mdbx_list", "mdbx_race")), ("test", ("test_gate", "strict_json", "relay_key", "relay_checkout", "relay_sha256") + TEST_COMMON_STEPS + TEST_GO_STEPS))
         with tempfile.TemporaryDirectory() as td:
             repo, meta, _, _ = self._make_meta_and_repo(td, go_only=True)
-            base_env = _build_validator_env(self.doc, repo, meta, go_only=True)
+            base_env, inapp_env = _build_validator_env(self.doc, repo, meta, go_only=True), _build_validator_env(self.doc, repo, meta, go_only=True, run_formal=False, run_test=True, relay_trusted=False)
             for job, step_names in targets:
-                steps, extra = _default_steps(job, go_only=True, run_formal=True, run_test=True, relay_trusted=True, cargo_hit=False)
                 for step_name in step_names:
                     for bad_outcome in ("failure", "skipped"):
                         with self.subTest(job=job, step=step_name, outcome=bad_outcome):
-                            proc = _run_bash(self.validator_script, cwd=repo, env={**base_env, f"SUMMARY_{job}": _produce_summary(self.doc, job, repo, meta, {**steps, step_name: bad_outcome}, extra)["summary"]})
+                            proc = self._val_step_err(repo, meta, base_env, job, step_name, bad_outcome, go_only=True)
                             self.assertEqual((proc.returncode, step_name in proc.stderr), (1, True), f"{job}:{step_name}={bad_outcome}")
-            inapp_env = _build_validator_env(self.doc, repo, meta, go_only=True, run_formal=False, run_test=True, relay_trusted=False)
             for job, step_name, bad_outcome in (("test", "rust_tests", "success"), ("test", "rust_tests", "failure"), ("test", "relay_key", "failure"), ("formal", "lean_checks", "failure"), ("formal_refinement", "go_trace", "failure")):
                 with self.subTest(inapplicable=job, step=step_name, outcome=bad_outcome):
-                    steps, extra = _default_steps(job, go_only=True, run_formal=False, run_test=True, relay_trusted=False, cargo_hit=False)
-                    proc = _run_bash(self.validator_script, cwd=repo, env={**inapp_env, f"SUMMARY_{job}": _produce_summary(self.doc, job, repo, meta, {**steps, step_name: bad_outcome}, extra)["summary"]})
+                    proc = self._val_step_err(repo, meta, inapp_env, job, step_name, bad_outcome, go_only=True, run_formal=False, relay_trusted=False)
                     self.assertEqual((proc.returncode, step_name in proc.stderr, "expected 'skipped'" in proc.stderr), (1, True, True), proc.stderr)
 
     def test_validator_rejects_dual_missing_rust_or_uncached_audit_skip(self) -> None:
@@ -238,16 +238,14 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
             repo, meta, _, _ = self._make_meta_and_repo(td, go_only=False)
             base_env = _build_validator_env(self.doc, repo, meta, go_only=False, cargo_hit=False)
             for job, step_names in (("test", TEST_DUAL_STEPS), ("security_ai", ("rust_toolchain", "cache_cargo_audit", "install_cargo_audit"))):
-                steps, extra = _default_steps(job, go_only=False, run_formal=True, run_test=True, relay_trusted=True, cargo_hit=False)
                 for step in step_names:
                     for bad_outcome in ("skipped", "failure"):
                         with self.subTest(job=job, step=step, outcome=bad_outcome):
-                            proc = _run_bash(self.validator_script, cwd=repo, env={**base_env, f"SUMMARY_{job}": _produce_summary(self.doc, job, repo, meta, {**steps, step: bad_outcome}, extra)["summary"]})
+                            proc = self._val_step_err(repo, meta, base_env, job, step, bad_outcome, go_only=False)
                             self.assertEqual((proc.returncode, step in proc.stderr), (1, True), f"{job}:{step}={bad_outcome}")
             for job, step in (("test", "go_cv_full"), ("go_race_node", "mdbx_list")):
                 with self.subTest(inapplicable=job, step=step):
-                    steps, extra = _default_steps(job, go_only=False, run_formal=True, run_test=True, relay_trusted=True, cargo_hit=False)
-                    proc = _run_bash(self.validator_script, cwd=repo, env={**base_env, f"SUMMARY_{job}": _produce_summary(self.doc, job, repo, meta, {**steps, step: "success"}, extra)["summary"]})
+                    proc = self._val_step_err(repo, meta, base_env, job, step, "success", go_only=False)
                     self.assertEqual((proc.returncode, step in proc.stderr, "expected 'skipped'" in proc.stderr), (1, True, True), proc.stderr)
 
     def test_mdbx_discovery_and_omission_blocking(self) -> None:
@@ -287,18 +285,11 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
                     argv_log.write_text("", encoding="utf-8")
                     rc_ok, got_argv = _run_bash(script, cwd=ws, env={**base_e, "STUB_OUT": _ndjson_passes(full_set)}).returncode, argv_log.read_text(encoding="utf-8").splitlines()
                     self.assertEqual((rc_ok, got_argv, _run_bash(script, cwd=ws, env={**base_e, "STUB_OUT": _ndjson_passes(full_set), "STUB_RC": "1"}).returncode), (0, [expected], 1))
-                    for omitted in full_set:
-                        with self.subTest(omitted=omitted):
-                            proc = _run_bash(script, cwd=ws, env={**base_e, "STUB_OUT": _ndjson_passes(tuple(n for n in full_set if n != omitted))})
-                            self.assertEqual((proc.returncode, omitted in proc.stderr), (1, True))
-                    for bad_act in ("skip", "fail"):
-                        with self.subTest(action=bad_act):
-                            proc = _run_bash(script, cwd=ws, env={**base_e, "STUB_OUT": _ndjson_passes(full_set) + json.dumps({"Action": bad_act, "Test": f"{full_set[0]}/sub"}, separators=(",", ":"), allow_nan=False) + "\n"})
-                            self.assertEqual((proc.returncode, f"action={bad_act}" in proc.stderr), (1, True))
-                    for idx, (bad_json, err_needle) in enumerate((("", "empty go test -json output"), (_ndjson_passes(full_set) + '{"Action":"fail","Test":"' + full_set[0] + '"\n', "JSONDecodeError"), (_ndjson_passes(full_set) + '{"Action":"output","Elapsed":NaN}\n', "ValueError: NaN"), (_ndjson_passes(full_set) + '{"Action":"output","Elapsed":1e309}\n', "ValueError: 1e309"), (_ndjson_passes(full_set) + "[]\n", "non-object JSON event"))):
-                        with self.subTest(bad_json=idx):
-                            proc = _run_bash(script, cwd=ws, env={**base_e, "STUB_OUT": bad_json})
-                            self.assertEqual((proc.returncode != 0, err_needle in proc.stderr), (True, True))
+                    bad_streams = (*((f"omit:{o}", _ndjson_passes(tuple(n for n in full_set if n != o)), True, o) for o in full_set), *((f"act:{a}", _ndjson_passes(full_set) + json.dumps({"Action": a, "Test": f"{full_set[0]}/sub"}, separators=(",", ":"), allow_nan=False) + "\n", True, f"action={a}") for a in ("skip", "fail")), *((f"json:{i}", raw, False, err) for i, (raw, err) in enumerate((("", "empty go test -json output"), (_ndjson_passes(full_set) + '{"Action":"fail","Test":"' + full_set[0] + '"\n', "JSONDecodeError"), (_ndjson_passes(full_set) + '{"Action":"output","Elapsed":NaN}\n', "ValueError: NaN"), (_ndjson_passes(full_set) + '{"Action":"output","Elapsed":1e309}\n', "ValueError: 1e309"), (_ndjson_passes(full_set) + "[]\n", "non-object JSON event")))))
+                    for label, bad_stream, exact_one, needle in bad_streams:
+                        with self.subTest(case=label):
+                            proc = _run_bash(script, cwd=ws, env={**base_e, "STUB_OUT": bad_stream})
+                            self.assertEqual((proc.returncode == 1 if exact_one else proc.returncode != 0, needle in proc.stderr), (True, True))
             proc_inc = _run_bash(race_script, cwd=ws, env={**os.environ, "GO_ONLY": "true", "DISCOVERED_TESTS": ",".join(MDBX_REQUIRED[:-1]), "STUB_OUT": _ndjson_passes(MDBX_REQUIRED[:-1])})
             self.assertEqual((proc_inc.returncode != 0, "incomplete MDBX discovered set" in proc_inc.stderr), (True, True))
 
@@ -315,11 +306,7 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
             _write_exec(stub_bin / "cat", '#!/usr/bin/env bash\nif [[ "${1:-}" == "/tmp/node-runtime-total-parity-report.json" ]]; then printf "{}\\n"; exit 0; fi\nPATH="${PATH#*:}" exec cat "$@"\n')
             base_env = {**{k: v for k, v in os.environ.items() if k != "RUBIN_SPEC_ROOT"}, "PATH": f"{stub_bin}:{os.environ['PATH']}", "RUBIN_GO_ONLY": "1", "RUBIN_P2P_INTEROP": "1"}
             node_rx = "Test(" + "|".join(n[4:] for n in NODE_RACE_REQUIRED) + ")$"
-            dispatch_matrix = (
-                ("security_ai", "precheck", "true", "DEV_ENV|UNSET|UNSET|--go -- scripts/security/precheck.sh --ci"), ("security_ai", "precheck", "false", "PRECHECK|UNSET|--ci"), ("test", "fips_preflight", "true", "DEV_ENV|UNSET|UNSET|--go -- scripts/crypto/openssl/fips-preflight.sh"), ("test", "fips_preflight", "false", "DEV_ENV|UNSET|UNSET|-- scripts/crypto/openssl/fips-preflight.sh"), ("test", "mldsa_smoke", "true", "DEV_ENV|UNSET|UNSET|--go -- go -C clients/go test -json -run ^TestSignDigest32ForConformanceFixture_Deterministic$ ./consensus -count=1"), ("test", "mldsa_smoke", "false", "DEV_ENV|UNSET|UNSET|-- bash -lc cd clients/go && go test -json -run '^TestSignDigest32ForConformanceFixture_Deterministic$' ./consensus -count=1"),
-                ("test", "conformance_go_tests", "true", "DEV_ENV|UNSET|UNSET|--go -- go -C conformance test -count=1 ./..."), ("test", "conformance_go_tests", "false", "GO|conformance|test ./..."), ("test", "go_cv_full", "true", "DEV_ENV|UNSET|UNSET|--go -- python3 conformance/runner/run_cv_bundle.py --go-only"), ("test", "go_cv_pv", "true", "DEV_ENV|UNSET|UNSET|--go -- python3 conformance/runner/run_cv_bundle.py --go-only --only-gates CV-PV-CACHE CV-PV-CURSOR CV-PV-DA CV-PV-DAG CV-PV-ERR CV-PV-MIXED CV-PV-STRESS"), ("test", "go_fuzz_inventory", "true", "DEV_ENV|UNSET|UNSET|--go -- scripts/ci/run_fuzz_stage2.sh --check-inventory"), ("conformance_fixtures_drift", "drift", "true", "DEV_ENV|UNSET|UNSET|--go -- python3 tools/check_conformance_fixtures_drift.py"),
-                ("conformance_fixtures_drift", "drift", "false", "DEV_ENV|UNSET|UNSET|-- python3 tools/check_conformance_fixtures_drift.py"), ("test", "node_parity", "true", "DEV_ENV|UNSET|UNSET|--go -- bash scripts/node-runtime-total-parity-gate.sh"), ("test", "node_parity", "false", "NODE_PARITY|UNSET"), ("go_race_node", "node_race", "false", f'DEV_ENV|UNSET|UNSET|-- bash -lc cd clients/go && go test -race ./node -run "{node_rx}" -count=1'), ("go_race_node", "mdbx_race", "false", "DEV_ENV|UNSET|UNSET|-- bash -lc cd clients/go && go test -race ./internal/mdbx -run '^TestTreeRootRead' -count=1"),
-            )
+            dispatch_matrix = (("security_ai", "precheck", "true", "DEV_ENV|UNSET|UNSET|--go -- scripts/security/precheck.sh --ci"), ("security_ai", "precheck", "false", "PRECHECK|UNSET|--ci"), ("test", "fips_preflight", "true", "DEV_ENV|UNSET|UNSET|--go -- scripts/crypto/openssl/fips-preflight.sh"), ("test", "fips_preflight", "false", "DEV_ENV|UNSET|UNSET|-- scripts/crypto/openssl/fips-preflight.sh"), ("test", "mldsa_smoke", "true", "DEV_ENV|UNSET|UNSET|--go -- go -C clients/go test -json -run ^TestSignDigest32ForConformanceFixture_Deterministic$ ./consensus -count=1"), ("test", "mldsa_smoke", "false", "DEV_ENV|UNSET|UNSET|-- bash -lc cd clients/go && go test -json -run '^TestSignDigest32ForConformanceFixture_Deterministic$' ./consensus -count=1"), ("test", "conformance_go_tests", "true", "DEV_ENV|UNSET|UNSET|--go -- go -C conformance test -count=1 ./..."), ("test", "conformance_go_tests", "false", "GO|conformance|test ./..."), ("test", "go_cv_full", "true", "DEV_ENV|UNSET|UNSET|--go -- python3 conformance/runner/run_cv_bundle.py --go-only"), ("test", "go_cv_pv", "true", "DEV_ENV|UNSET|UNSET|--go -- python3 conformance/runner/run_cv_bundle.py --go-only --only-gates CV-PV-CACHE CV-PV-CURSOR CV-PV-DA CV-PV-DAG CV-PV-ERR CV-PV-MIXED CV-PV-STRESS"), ("test", "go_fuzz_inventory", "true", "DEV_ENV|UNSET|UNSET|--go -- scripts/ci/run_fuzz_stage2.sh --check-inventory"), ("conformance_fixtures_drift", "drift", "true", "DEV_ENV|UNSET|UNSET|--go -- python3 tools/check_conformance_fixtures_drift.py"), ("conformance_fixtures_drift", "drift", "false", "DEV_ENV|UNSET|UNSET|-- python3 tools/check_conformance_fixtures_drift.py"), ("test", "node_parity", "true", "DEV_ENV|UNSET|UNSET|--go -- bash scripts/node-runtime-total-parity-gate.sh"), ("test", "node_parity", "false", "NODE_PARITY|UNSET"), ("go_race_node", "node_race", "false", f'DEV_ENV|UNSET|UNSET|-- bash -lc cd clients/go && go test -race ./node -run "{node_rx}" -count=1'), ("go_race_node", "mdbx_race", "false", "DEV_ENV|UNSET|UNSET|-- bash -lc cd clients/go && go test -race ./internal/mdbx -run '^TestTreeRootRead' -count=1"))
             for job, sid, go_flag, expected in dispatch_matrix:
                 with self.subTest(job=job, step=sid, go_only=go_flag):
                     script = _step_by_id(self.doc, job, sid)["run"]
@@ -336,14 +323,12 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
                     proc = _run_bash(go_tests_script, cwd=ws, env={**base_env, "GO_ONLY": go_flag, "RELAY_EVENT": rel_ev, **({"RUBIN_SPEC_ROOT": spec_root} if spec_root else {}), **extra_gt})
                     self.assertEqual((proc.returncode == 0, log.read_text(encoding="utf-8").splitlines()), (want_ok, want_lines), proc.stderr)
             iso_repo, iso_log = Path(td) / "iso_repo", Path(td) / "iso.log"
-            iso_repo.mkdir()
-            _git(iso_repo, "init", "-q")
+            _git(Path(td), "init", "-q", str(iso_repo))
             iso_base = _commit_files(iso_repo, {"clients/go/consensus/verify_sig_openssl.go": "package consensus\n", "clients/go/node/a.go": "package node\n", "tools/check_consensus_openssl_isolation.py": "import os, pathlib, sys; pathlib.Path(os.environ['ISO_LOG']).open('a').write(' '.join(sys.argv[1:]) + '\\n')\n"}, "base")
             iso_verify = _commit_files(iso_repo, {"clients/go/consensus/verify_sig_openssl.go": "package consensus\n// edit\n"}, "verify")
             _git(iso_repo, "update-ref", "refs/remotes/origin/main", iso_verify)
             _git(iso_repo, "checkout", "-q", iso_base)
-            iso_other = _commit_files(iso_repo, {"clients/go/node/a.go": "package node\n// edit\n"}, "other")
-            iso_script, iso_want = _step_by_id(self.doc, "policy", "consensus_openssl")["run"], ["clients/go/consensus/verify_sig_openssl.go clients/rust/crates/rubin-consensus/src/verify_sig_openssl.rs"]
+            iso_other, iso_script, iso_want = _commit_files(iso_repo, {"clients/go/node/a.go": "package node\n// edit\n"}, "other"), _step_by_id(self.doc, "policy", "consensus_openssl")["run"], ["clients/go/consensus/verify_sig_openssl.go clients/rust/crates/rubin-consensus/src/verify_sig_openssl.rs"]
             for idx, (commit, go_flag, expect_call) in enumerate(((iso_verify, "true", True), (iso_verify, "false", False), (iso_other, "true", False), (iso_other, "false", True))):
                 with self.subTest(iso_case=idx, go_only=go_flag):
                     _git(iso_repo, "checkout", "--detach", "-q", commit)
@@ -356,13 +341,10 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
         self.assertIn(LEGACY_SELECTOR_BLOB, go_route_script)
         with tempfile.TemporaryDirectory() as td:
             repo, base_sha, head_go, head_mix, merge_sha = _setup_origin_route_repo(td)
-            out_go, out_mix = Path(td) / "go.out", Path(td) / "mix.out"
-            self.assertEqual(_run_bash(go_route_script, cwd=repo, env=_pr_route_env(td, base_sha, merge_sha, PR_HEAD_SHA=head_go, GITHUB_OUTPUT=str(out_go))).returncode, 0)
-            kv_go = _parse_kv_output(out_go)
-            self.assertEqual((kv_go["go_only"], kv_go["head_sha"], kv_go["event_sha"], _git(repo, "rev-parse", "HEAD")), ("true", head_go, merge_sha, head_go))
-            _git(repo, "checkout", "--detach", "-q", merge_sha)
-            self.assertEqual(_run_bash(go_route_script, cwd=repo, env=_pr_route_env(td, base_sha, merge_sha, PR_HEAD_SHA=head_mix, GITHUB_OUTPUT=str(out_mix))).returncode, 0)
-            self.assertEqual((_parse_kv_output(out_mix)["go_only"], _git(repo, "rev-parse", "HEAD")), ("false", merge_sha))
+            for tag, ov, want_rt, want_co in (("go", {"PR_HEAD_SHA": head_go}, ("true", base_sha, head_go, merge_sha), head_go), ("mix", {"PR_HEAD_SHA": head_mix}, ("false", base_sha, head_mix, merge_sha), merge_sha), ("push", {"EVENT_NAME": "push", "PR_HEAD_SHA": ""}, ("false", "", merge_sha, merge_sha), merge_sha)):
+                _git(repo, "checkout", "--detach", "-q", merge_sha)
+                out_f = Path(td) / f"{tag}.out"
+                self.assertEqual((_run_bash(go_route_script, cwd=repo, env=_pr_route_env(td, base_sha, merge_sha, GITHUB_OUTPUT=str(out_f), **ov)).returncode, _route_tuple(_parse_kv_output(out_f)), _git(repo, "rev-parse", "HEAD")), (0, want_rt, want_co))
 
 
 def _setup_cov_ws(td: str) -> tuple[Path, Path, Path, Path]:
@@ -371,19 +353,17 @@ def _setup_cov_ws(td: str) -> tuple[Path, Path, Path, Path]:
     (ws / "clients" / "rust").mkdir(parents=True)
     sentinel = ws / "clients" / "rust" / "lcov.info"
     sentinel.write_text("SF:sentinel.rs\nend_of_record\n", encoding="utf-8")
-    _write_exec(stub_bin / "go", '#!/usr/bin/env bash\nset -euo pipefail\nprintf "GO|%s\\n" "$*" >> "$STUB_LOG"\nif [[ "${1:-}" == "list" ]]; then if [[ -n "${STUB_GO_LIST_OUT+x}" ]]; then printf "%s\\n" "$STUB_GO_LIST_OUT"; else printf "%s\\n" github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/cmd/extra; fi; [[ "${STUB_GO_LIST_RC:-0}" == "0" ]] || exit "${STUB_GO_LIST_RC}"; exit 0; fi\nprof=""\nfor arg in "$@"; do case "$arg" in -coverprofile=*) prof="${arg#-coverprofile=}" ;; esac; done\nif [[ -n "$prof" && -n "${STUB_GO_PROFILE+x}" ]]; then printf "%s" "$STUB_GO_PROFILE" > "$prof"; fi\n[[ "${STUB_GO_TEST_RC:-0}" == "0" ]] || exit "${STUB_GO_TEST_RC}"\nif [[ -n "$prof" && -z "${STUB_GO_PROFILE+x}" ]]; then printf "mode: set\\ngithub.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx/mdbx_fixture_cgo.go:10.1,12.2 1 1\\ngithub.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx/reader.go:20.1,25.2 2 1\\n" > "$prof"; fi\n')
+    _write_exec(stub_bin / "go", '#!/usr/bin/env bash\nset -euo pipefail\nprintf "GO|%s\\n" "$*" >> "$STUB_LOG"\nif [[ "${1:-}" == "list" ]]; then if [[ -n "${STUB_GO_LIST_OUT+x}" ]]; then printf "%s\\n" "$STUB_GO_LIST_OUT"; else printf "%s\\n" github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/cmd/extra; fi; [[ "${STUB_GO_LIST_RC:-0}" == "0" ]] || exit "${STUB_GO_LIST_RC}"; exit 0; fi\nprof=""\nfor arg in "$@"; do case "$arg" in -coverprofile=*) prof="${arg#-coverprofile=}" ;; esac; done\nif [[ -n "$prof" && -n "${STUB_GO_PROFILE+x}" ]]; then printf "%s" "$STUB_GO_PROFILE" > "$prof"; fi\n[[ "${STUB_GO_TEST_RC:-0}" == "0" ]] || exit "${STUB_GO_TEST_RC}"\nif [[ -n "$prof" && -z "${STUB_GO_PROFILE+x}" ]]; then printf "mode: set\\ngithub.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx/mdbx_fixture_cgo.go:10.1,12.2 1 1\\ngithub.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx/reader.go:20.1,25.2 2 1\\n" > "$prof"; fi\nif [[ -n "${STUB_MKDIR_TARGET:-}" ]]; then mkdir -p "$STUB_MKDIR_TARGET"; fi\n')
     _write_exec(stub_bin / "cargo", '#!/usr/bin/env bash\nset -euo pipefail\nprintf "CARGO|%s\\n" "$*" >> "$STUB_LOG"\nout_dir=""\nwhile [[ $# -gt 0 ]]; do if [[ "$1" == "--output-dir" ]]; then out_dir="$2"; shift 2; else shift; fi; done\nprintf "SF:clients/rust/lib.rs\\nDA:1,1\\nend_of_record\\n" > "${out_dir}/lcov.info"\n')
     return ws, stub_bin, log, sentinel
 
 
 def _run_cov_script(ws: Path, stub_bin: Path, log: Path, extra_env: dict[str, str], args: tuple[str, ...] | None = None, script: Path = COVERAGE_SCRIPT) -> subprocess.CompletedProcess[str]:
-    env = {**os.environ, "PATH": f"{stub_bin}:{os.environ['PATH']}", "STUB_LOG": str(log)}
-    for key in ("RUBIN_GO_ONLY", "GO_COVER_OUT", "RUST_LCOV_OUT"):
-        env.pop(key, None)
-    env.update(extra_env)
+    env = {**{k: v for k, v in os.environ.items() if k not in {"RUBIN_GO_ONLY", "GO_COVER_OUT", "RUST_LCOV_OUT"}}, "PATH": f"{stub_bin}:{os.environ['PATH']}", "STUB_LOG": str(log), **extra_env}
     return subprocess.run(["bash", str(script), *(args if args is not None else (str(ws),))], cwd=ws, env=env, capture_output=True, text=True, check=False)
 
 
+@_NEED_YAML
 class GoCiCoverageCutoverTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -407,33 +387,36 @@ class GoCiCoverageCutoverTests(unittest.TestCase):
     def test_coverage_script_failure_and_bad_args_preserve_state(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             ws, stub_bin, log, sentinel = _setup_cov_ws(td)
-            go_out = Path(td) / "go.out"
-            go_out.write_text("mode: set\nstale:1.1,1.2 1 1\n", encoding="utf-8")
-            proc_gl = _run_cov_script(ws, stub_bin, log, {"RUBIN_GO_ONLY": "1", "GO_COVER_OUT": str(go_out), "STUB_GO_LIST_RC": "1"})
-            self.assertEqual((proc_gl.returncode != 0, "ERROR: go list failed" in proc_gl.stderr, go_out.exists(), "GO|test" in log.read_text(encoding="utf-8")), (True, True, False, False))
-            log.write_text("", encoding="utf-8")
-            proc_el = _run_cov_script(ws, stub_bin, log, {"RUBIN_GO_ONLY": "1", "GO_COVER_OUT": str(go_out), "STUB_GO_LIST_OUT": "github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/cmd/only"})
-            self.assertEqual((proc_el.returncode != 0, "ERROR: go list returned no eligible library packages" in proc_el.stderr, "GO|test" in log.read_text(encoding="utf-8")), (True, True, False))
-            go_out.write_text("stale\n", encoding="utf-8")
-            proc_gt = _run_cov_script(ws, stub_bin, log, {"RUBIN_GO_ONLY": "1", "GO_COVER_OUT": str(go_out), "STUB_GO_TEST_RC": "1", "STUB_GO_PROFILE": "mode: set\npartial:1.1,1.2 1 1\n"})
-            self.assertEqual((proc_gt.returncode != 0, "ERROR: go test coverage run failed" in proc_gt.stderr, go_out.exists()), (True, True, False))
-            for bad_prof, want_err in (("mode: set\ngithub.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx/mdbx_fixture_cgo.go:10.1,12.2 1 1\n", "ERROR: filtered Go coverage profile has no data rows"), ("SF:clients/rust/lib.rs\nDA:1,1\nend_of_record\n", "ERROR: filtered Go coverage profile missing mode header")):
-                proc_bp = _run_cov_script(ws, stub_bin, log, {"RUBIN_GO_ONLY": "1", "GO_COVER_OUT": str(go_out), "STUB_GO_PROFILE": bad_prof})
-                self.assertEqual((proc_bp.returncode != 0, want_err in proc_bp.stderr, go_out.exists()), (True, True, False))
-            go_out.write_text("keep\n", encoding="utf-8")
+            go_out, dir_race = Path(td) / "go.out", Path(td) / "race" / "go.out"
+            fail_cases = (({"STUB_GO_LIST_RC": "1"}, "ERROR: go list failed", True), ({"STUB_GO_LIST_OUT": "github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/cmd/only"}, "ERROR: go list returned no eligible library packages", True), ({"STUB_GO_TEST_RC": "1", "STUB_GO_PROFILE": "mode: set\npartial:1.1,1.2 1 1\n"}, "ERROR: go test coverage run failed", False), ({"STUB_GO_PROFILE": "mode: set\ngithub.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx/mdbx_fixture_cgo.go:10.1,12.2 1 1\n"}, "ERROR: filtered Go coverage profile has no data rows", False), ({"STUB_GO_PROFILE": "SF:clients/rust/lib.rs\nDA:1,1\nend_of_record\n"}, "ERROR: filtered Go coverage profile missing mode header", False))
+            for idx, (extra, want_err, forbid_test) in enumerate(fail_cases):
+                with self.subTest(fail_cov=idx):
+                    go_out.write_text("mode: set\nstale:1.1,1.2 1 1\n", encoding="utf-8")
+                    log.write_text("", encoding="utf-8")
+                    proc = _run_cov_script(ws, stub_bin, log, {"RUBIN_GO_ONLY": "1", "GO_COVER_OUT": str(go_out), **extra})
+                    self.assertEqual((proc.returncode != 0, want_err in proc.stderr, go_out.exists(), forbid_test and ("GO|test" in log.read_text(encoding="utf-8"))), (True, True, False, False))
+            proc_dr = _run_cov_script(ws, stub_bin, log, {"RUBIN_GO_ONLY": "1", "GO_COVER_OUT": str(dir_race), "STUB_MKDIR_TARGET": str(dir_race)})
+            self.assertEqual((proc_dr.returncode != 0, dir_race.is_dir(), list(dir_race.iterdir()), [p.name for p in dir_race.parent.iterdir()]), (True, True, [], ["go.out"]))
             link_out, alias_rust, go_link, custom_dir = Path(td) / "link.out", Path(td) / "alias_rust", ws / "clients" / "go" / "link.out", Path(td) / "custom"
             custom_dir.mkdir()
-            custom_rust, custom_inter = custom_dir / "rust.info", custom_dir / "lcov.info"
-            custom_rust.write_text("keep_rust\n", encoding="utf-8")
-            custom_inter.write_text("keep_inter\n", encoding="utf-8")
-            link_out.symlink_to(go_out)
-            go_link.symlink_to(go_out)
-            alias_rust.symlink_to(ws / "clients" / "rust")
+            custom_rust, custom_inter, default_go = custom_dir / "rust.info", custom_dir / "lcov.info", ws / "clients" / "go" / "coverage.out"
+            for p, txt in ((go_out, "keep\n"), (custom_rust, "keep_rust\n"), (custom_inter, "keep_inter\n"), (default_go, "keep_default\n")):
+                p.write_text(txt, encoding="utf-8")
+            for lnk, tgt in ((link_out, go_out), (go_link, go_out), (alias_rust, ws / "clients" / "rust")):
+                lnk.symlink_to(tgt)
             bad_inv = (({"RUBIN_GO_ONLY": "2", "GO_COVER_OUT": str(go_out)}, None), ({"RUBIN_GO_ONLY": "1", "GO_COVER_OUT": str(go_out)}, (str(ws), "extra")), ({"RUBIN_GO_ONLY": "1", "GO_COVER_OUT": str(link_out)}, None), ({"RUBIN_GO_ONLY": "1", "GO_COVER_OUT": str(sentinel)}, None), ({"RUBIN_GO_ONLY": "1", "GO_COVER_OUT": str(alias_rust / "lcov.info")}, None), ({"RUBIN_GO_ONLY": "1", "GO_COVER_OUT": str(ws / "clients" / "rust" / "newdir" / ".." / "lcov.info")}, None), ({"RUBIN_GO_ONLY": "1", "GO_COVER_OUT": str(ws / "clients" / "go" / "newdir" / ".." / "link.out")}, None), ({"RUBIN_GO_ONLY": "1", "RUST_LCOV_OUT": str(custom_rust), "GO_COVER_OUT": str(custom_rust)}, None), ({"RUBIN_GO_ONLY": "1", "RUST_LCOV_OUT": str(custom_rust), "GO_COVER_OUT": str(custom_inter)}, None))
             for idx, (extra_env, args) in enumerate(bad_inv):
                 with self.subTest(bad_cov=idx):
                     log.write_text("", encoding="utf-8")
                     self.assertEqual((_run_cov_script(ws, stub_bin, log, extra_env, args).returncode, go_out.read_text(encoding="utf-8"), sentinel.read_text(encoding="utf-8"), custom_rust.read_text(encoding="utf-8"), custom_inter.read_text(encoding="utf-8"), go_link.is_symlink(), (ws / "clients" / "rust" / "newdir").exists(), (ws / "clients" / "go" / "newdir").exists(), log.read_text(encoding="utf-8")), (2, "keep\n", "SF:sentinel.rs\nend_of_record\n", "keep_rust\n", "keep_inter\n", True, False, False, ""))
+            for lnk, tgt, extra_env, kept_p, kept_t in ((sentinel, default_go, {"RUBIN_GO_ONLY": "1"}, default_go, "keep_default\n"), (custom_inter, go_out, {"RUBIN_GO_ONLY": "1", "RUST_LCOV_OUT": str(custom_rust), "GO_COVER_OUT": str(go_out)}, go_out, "keep\n"), (sentinel, ws / "clients" / "go" / "missing.out", {"RUBIN_GO_ONLY": "1"}, default_go, "keep_default\n"), (custom_rust, go_out, {"RUBIN_GO_ONLY": "1", "RUST_LCOV_OUT": str(custom_dir / "newdir" / ".." / "rust.info"), "GO_COVER_OUT": str(go_out)}, go_out, "keep\n")):
+                lnk.unlink()
+                lnk.symlink_to(tgt)
+                log.write_text("", encoding="utf-8")
+                proc_sl = _run_cov_script(ws, stub_bin, log, extra_env)
+                self.assertEqual((proc_sl.returncode, "ERROR:" in proc_sl.stderr, kept_p.read_text(encoding="utf-8"), lnk.is_symlink(), (custom_dir / "newdir").exists(), log.read_text(encoding="utf-8")), (2, True, kept_t, True, False, ""))
+                lnk.unlink()
+                lnk.write_text("restored\n", encoding="utf-8")
 
     def test_coverage_script_dual_runs_both_and_rejects_alias(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -464,12 +447,14 @@ class GoCiCoverageCutoverTests(unittest.TestCase):
         route_script, gen_script = _step_by_id(self.cov_doc, "coverage", "go_route")["run"], _step_by_id(self.cov_doc, "coverage", "gen_go")["run"]
         self.assertIn(LEGACY_SELECTOR_BLOB, route_script)
         with tempfile.TemporaryDirectory() as td:
-            repo, base_sha, head_go, head_mix, _ = _setup_origin_route_repo(td)
-            _git(repo, "checkout", "--detach", "-q", head_go)
-            out_go, out_mix, log, valid_cov, gen_out = Path(td) / "go.out", Path(td) / "mix.out", Path(td) / "gen.log", "mode: set\nexample.com/a.go:1.1,2.2 1 1\n", Path(td) / "gen.out"
-            self.assertEqual((_run_bash(route_script, cwd=repo, env=_pr_route_env(td, base_sha, head_go, PR_HEAD_SHA=head_go, GITHUB_OUTPUT=str(out_go))).returncode, _parse_kv_output(out_go)["go_only"], _parse_kv_output(out_go)["head_sha"], _run_bash(route_script, cwd=repo, env=_pr_route_env(td, base_sha, head_go, PR_HEAD_SHA=head_mix, GITHUB_OUTPUT=str(out_mix))).returncode, _parse_kv_output(out_mix)["go_only"]), (0, "true", head_go, 0, "false"))
+            repo, base_sha, head_go, head_mix, merge_sha = _setup_origin_route_repo(td)
+            log, valid_cov, gen_out, drift_out = Path(td) / "gen.log", "mode: set\nexample.com/a.go:1.1,2.2 1 1\n", Path(td) / "gen.out", Path(td) / "drift.out"
+            for tag, co, ov, want_rt in (("go", head_go, {"PR_HEAD_SHA": head_go}, ("true", base_sha, head_go, merge_sha)), ("mix", head_mix, {"PR_HEAD_SHA": head_mix}, ("false", base_sha, head_mix, merge_sha)), ("push", merge_sha, {"EVENT_NAME": "push", "PR_HEAD_SHA": ""}, ("false", "", merge_sha, merge_sha))):
+                _git(repo, "checkout", "--detach", "-q", co)
+                out_f = Path(td) / f"{tag}.out"
+                self.assertEqual((_run_bash(route_script, cwd=repo, env=_pr_route_env(td, base_sha, merge_sha, GITHUB_OUTPUT=str(out_f), **ov)).returncode, _route_tuple(_parse_kv_output(out_f)), merge_sha != head_go), (0, want_rt, True))
             _git(repo, "checkout", "--detach", "-q", head_mix)
-            self.assertNotEqual(_run_bash(route_script, cwd=repo, env=_pr_route_env(td, base_sha, head_go, PR_HEAD_SHA=head_go, GITHUB_OUTPUT=str(Path(td) / "drift.out"))).returncode, 0)
+            self.assertEqual((_run_bash(route_script, cwd=repo, env=_pr_route_env(td, base_sha, merge_sha, PR_HEAD_SHA=head_go, GITHUB_OUTPUT=str(drift_out))).returncode != 0, drift_out.exists()), (True, False))
             _git(repo, "checkout", "--detach", "-q", head_go)
             _write_exec(repo / "scripts" / "dev-env.sh", '#!/usr/bin/env bash\nset -euo pipefail\nprintf "DEV_ENV|%s|%s|%s\\n" "${RUBIN_GO_ONLY:-UNSET}" "${RUBIN_P2P_INTEROP:-UNSET}" "$*" >> "$STUB_LOG"\nif [[ "${STUB_RC:-0}" != "0" ]]; then exit "${STUB_RC}"; fi\nif [[ -n "${STUB_COV+x}" ]]; then printf "%s" "$STUB_COV" > clients/go/coverage.out; else rm -f clients/go/coverage.out; fi\n')
             (repo / "scripts" / "run-codacy-coverage.sh").write_text("#!/usr/bin/env bash\nexit 99\n", encoding="utf-8")
@@ -497,9 +482,10 @@ class GoCiCoverageCutoverTests(unittest.TestCase):
             def run_rep(script: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
                 log.write_text("", encoding="utf-8")
                 return _run_bash(script, cwd=ws, env=env)
-            self.assertEqual((run_rep(report_script, base_env).returncode, log.read_text(encoding="utf-8").splitlines()), (0, [f"report -a tok --organization-provider gh -u 2tbmz9y2xt-lang -p rubin-protocol --commit-uuid {head_sha} -r clients/go/coverage.out --force-coverage-parser go --partial"]))
-            for bad in ({"CODACY_API_TOKEN": ""}, {"CODACY_USERNAME": ""}, {"CODACY_PROJECT_NAME": ""}, {"CODACY_COMMIT_UUID": "bad"}, {"EXPECTED_GO_SHA256": "0" * 64}):
-                self.assertEqual((run_rep(report_script, {**base_env, **bad}).returncode != 0, log.read_text(encoding="utf-8")), (True, ""))
+            self.assertEqual((run_rep(report_script, base_env).returncode, log.read_text(encoding="utf-8").splitlines(), run_rep(final_script, base_env).returncode, log.read_text(encoding="utf-8").splitlines()), (0, [f"report -a tok --organization-provider gh -u 2tbmz9y2xt-lang -p rubin-protocol --commit-uuid {head_sha} -r clients/go/coverage.out --force-coverage-parser go --partial"], 0, [f"final -a tok --organization-provider gh -u 2tbmz9y2xt-lang -p rubin-protocol --commit-uuid {head_sha}"]))
+            for script, bads in ((report_script, ({"CODACY_API_TOKEN": ""}, {"CODACY_USERNAME": ""}, {"CODACY_PROJECT_NAME": ""}, {"CODACY_COMMIT_UUID": "bad"}, {"EXPECTED_GO_SHA256": "0" * 64})), (final_script, ({"CODACY_API_TOKEN": ""}, {"CODACY_USERNAME": ""}, {"CODACY_PROJECT_NAME": ""}, {"CODACY_COMMIT_UUID": "bad"}))):
+                for bad in bads:
+                    self.assertEqual((run_rep(script, {**base_env, **bad}).returncode != 0, log.read_text(encoding="utf-8")), (True, ""))
             cov_target.write_text(valid_cov, encoding="utf-8")
             cov_file.unlink()
             cov_file.symlink_to(cov_target)
@@ -509,15 +495,12 @@ class GoCiCoverageCutoverTests(unittest.TestCase):
             proc_hdr = run_rep(report_script, {**base_env, "EXPECTED_GO_SHA256": hashlib.sha256(b"mode: set\n").hexdigest()})
             self.assertEqual((proc_hdr.returncode != 0, log.read_text(encoding="utf-8"), "no data rows" in proc_hdr.stderr), (True, "", True))
             cov_file.write_text(valid_cov, encoding="utf-8")
-            self.assertEqual((run_rep(report_script, {**base_env, "STUB_RC": "1"}).returncode != 0, bool(log.read_text(encoding="utf-8"))), (True, True))
-            self.assertEqual((run_rep(final_script, base_env).returncode, log.read_text(encoding="utf-8").splitlines()), (0, [f"final -a tok --organization-provider gh -u 2tbmz9y2xt-lang -p rubin-protocol --commit-uuid {head_sha}"]))
-            for bad in ({"CODACY_API_TOKEN": ""}, {"CODACY_USERNAME": ""}, {"CODACY_PROJECT_NAME": ""}, {"CODACY_COMMIT_UUID": "bad"}):
-                self.assertEqual((run_rep(final_script, {**base_env, **bad}).returncode != 0, log.read_text(encoding="utf-8")), (True, ""))
-            self.assertEqual((run_rep(final_script, {**base_env, "STUB_RC": "1"}).returncode != 0, bool(log.read_text(encoding="utf-8"))), (True, True))
+            self.assertEqual((run_rep(report_script, {**base_env, "STUB_RC": "1"}).returncode != 0, bool(log.read_text(encoding="utf-8")), run_rep(final_script, {**base_env, "STUB_RC": "1"}).returncode != 0, bool(log.read_text(encoding="utf-8"))), (True, True, True, True))
             self.assertEqual((run_rep(dual_script, base_env).returncode, "--force-coverage-parser go" in log.read_text(encoding="utf-8"), "--force-coverage-parser lcov" in log.read_text(encoding="utf-8"), "final " in log.read_text(encoding="utf-8")), (0, True, True, True))
             self.assertEqual((run_rep(dual_gen_s, {**base_env, "RUBIN_GO_ONLY": "1", "RUBIN_P2P_INTEROP": "1"}).returncode, log.read_text(encoding="utf-8").strip()), (0, "COV_DUAL|UNSET|UNSET"))
 
 
+@_NEED_YAML
 class GoCiRuntimePerfCutoverTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -538,9 +521,12 @@ class GoCiRuntimePerfCutoverTests(unittest.TestCase):
                 return subprocess.run(["bash", str(PERF_SUITE), *(args if args is not None else ("--repo-root", str(repo), "--output-dir", str(out_dir)))], cwd=repo, env=env, capture_output=True, text=True, check=False)
             proc_ok = run_suite({"RUBIN_GO_ONLY": "1"})
             self.assertEqual((proc_ok.returncode, (out_dir / "go_metrics.json").is_file(), (out_dir / "rust_metrics.json").read_text(encoding="utf-8"), crit_sentinel.exists(), "CARGO|" in log.read_text(encoding="utf-8"), run_suite({"RUBIN_GO_ONLY": "1", "CARGO_TARGET_DIR": "relative/path"}).returncode), (0, True, '{"stale":true}\n', True, False, 0), proc_ok.stderr)
-            for fail_env in ({"RUBIN_GO_ONLY": "1", "STUB_GO_OUT": "no benchmark rows"}, {"RUBIN_GO_ONLY": "1", "STUB_GO_RC": "1"}):
+            tee_bin = Path(td) / "tee_bin"
+            _write_exec(tee_bin / "tee", '#!/usr/bin/env bash\ncat > "$1"\nexit 1\n')
+            for fail_env in ({"RUBIN_GO_ONLY": "1", "STUB_GO_OUT": "no benchmark rows"}, {"RUBIN_GO_ONLY": "1", "STUB_GO_RC": "1"}, {"RUBIN_GO_ONLY": "1", "PATH": f"{tee_bin}:{stub_bin}:{os.environ['PATH']}"}):
                 (out_dir / "go_metrics.json").write_text('{"stale":true}\n', encoding="utf-8")
                 self.assertEqual((run_suite(fail_env).returncode, (out_dir / "go_metrics.json").exists()), (1, False))
+            self.assertIn("BenchmarkMempoolAddTx-8", (out_dir / "go_runtime_raw.txt").read_text(encoding="utf-8"))
             proc_bad, proc_dual = run_suite({"RUBIN_GO_ONLY": "2"}, ("--repo-root", str(repo), "--output-dir", str(out_bad))), run_suite({})
             self.assertEqual((proc_bad.returncode, out_bad.exists(), "RUBIN_GO_ONLY" in proc_bad.stderr, run_suite({"RUBIN_GO_ONLY": "1"}, ("--repo-root",)).returncode, proc_dual.returncode, "CARGO_TARGET_DIR must be an absolute path" in proc_dual.stderr), (2, False, True, 2, 2, True))
             log.write_text("", encoding="utf-8")
@@ -555,15 +541,14 @@ class GoCiRuntimePerfCutoverTests(unittest.TestCase):
         self.assertEqual(([s.get("if") for s in steps if (s.get("name") in rust_names) or str(s.get("uses", "")).startswith("dtolnay/rust-toolchain@")], [_step_by_id(self.perf_doc, "runtime-perf", sid)["env"] for sid in ("go_route", "prepare_base", "run_base", "run_head", "compare_perf", "build_trend")], LEGACY_SELECTOR_BLOB in route_s), (["steps.go_route.outputs.go_only != 'true'"] * 4, perf_envs, True))
         with tempfile.TemporaryDirectory() as td:
             repo, base_sha, head_go, head_mix, merge_sha = _setup_origin_route_repo(td)
-            td_real = repo.parent
-            log, stub_bin, out_go, out_mix, dual_tmp = td_real / "perf.log", td_real / "bin", td_real / "go.out", td_real / "mix.out", td_real / "dual_tmp"
+            td_real, log, stub_bin, out_go, out_mix, dual_tmp = repo.parent, repo.parent / "perf.log", repo.parent / "bin", repo.parent / "go.out", repo.parent / "mix.out", repo.parent / "dual_tmp"
             dual_tmp.mkdir()
             prep_env = {**os.environ, "RUNNER_TEMP": str(td_real), "GO_ONLY": "true", "BASE_SHA": base_sha, "HEAD_SHA": head_go, "PR_BASE_SHA": base_sha}
             self.assertEqual(_run_bash(route_s, cwd=repo, env=_pr_route_env(str(td_real), base_sha, merge_sha, PR_HEAD_SHA=head_go, GITHUB_OUTPUT=str(out_go))).returncode, 0)
-            kv_go = _parse_kv_output(out_go)
-            self.assertEqual((kv_go["go_only"], kv_go["base_sha"], kv_go["head_sha"], _git(repo, "rev-parse", "HEAD"), _run_bash(prep_s, cwd=repo, env=prep_env).returncode, _git(td_real / "runtime-perf-base", "rev-parse", "HEAD"), [_run_bash(prep_s, cwd=repo, env={**prep_env, **bp}).returncode != 0 for bp in ({"BASE_SHA": head_go}, {"GO_ONLY": ""})]), ("true", base_sha, head_go, head_go, 0, base_sha, [True, True]))
+            self.assertEqual((_route_tuple(_parse_kv_output(out_go)), _git(repo, "rev-parse", "HEAD"), _run_bash(prep_s, cwd=repo, env=prep_env).returncode, _git(td_real / "runtime-perf-base", "rev-parse", "HEAD"), [_run_bash(prep_s, cwd=repo, env={**prep_env, **bp}).returncode != 0 for bp in ({"BASE_SHA": head_go}, {"GO_ONLY": ""})]), (("true", base_sha, head_go, merge_sha), head_go, 0, base_sha, [True, True]))
             _git(repo, "checkout", "--detach", "-q", merge_sha)
-            self.assertEqual((_run_bash(route_s, cwd=repo, env=_pr_route_env(str(td_real), base_sha, merge_sha, PR_HEAD_SHA=head_mix, GITHUB_OUTPUT=str(out_mix))).returncode, _parse_kv_output(out_mix)["go_only"], _git(repo, "rev-parse", "HEAD")), (0, "false", merge_sha))
+            out_push = td_real / "push.out"
+            self.assertEqual((_run_bash(route_s, cwd=repo, env=_pr_route_env(str(td_real), base_sha, merge_sha, PR_HEAD_SHA=head_mix, GITHUB_OUTPUT=str(out_mix))).returncode, _route_tuple(_parse_kv_output(out_mix)), _git(repo, "rev-parse", "HEAD"), _run_bash(route_s, cwd=repo, env=_pr_route_env(str(td_real), base_sha, merge_sha, EVENT_NAME="push", PR_HEAD_SHA="", GITHUB_OUTPUT=str(out_push))).returncode, _route_tuple(_parse_kv_output(out_push)), _git(repo, "rev-parse", "HEAD")), (0, ("false", base_sha, head_mix, merge_sha), merge_sha, 0, ("false", "", merge_sha, merge_sha), merge_sha))
             _git(repo, "checkout", "--detach", "-q", head_go)
             _write_exec(repo / "scripts" / "dev-env.sh", f'#!/usr/bin/env bash\nprintf "DEV_ENV|%s|%s|%s\\n" "${{RUBIN_GO_ONLY:-UNSET}}" "${{CARGO_TARGET_DIR:-UNSET}}" "$*" >> "{log}"\nif [[ "$*" == *"compare_runtime_perf.py"* ]]; then mkdir -p artifacts/runtime-perf; printf "ok\\n" > artifacts/runtime-perf/summary.md; fi\nexit "${{STUB_RC:-0}}"\n')
             _write_exec(repo / "scripts" / "runtime_perf" / "run_runtime_perf_suite.sh", f'#!/usr/bin/env bash\nprintf "DIRECT_SUITE|%s|%s|%s\\n" "${{RUBIN_GO_ONLY:-UNSET}}" "${{CARGO_TARGET_DIR:-UNSET}}" "$*" >> "{log}"\nexit "${{STUB_RC:-0}}"\n')
@@ -571,20 +556,23 @@ class GoCiRuntimePerfCutoverTests(unittest.TestCase):
             self.assertEqual((_run_bash(prep_s, cwd=repo, env={**prep_env, "RUNNER_TEMP": str(dual_tmp), "GO_ONLY": "false"}).returncode, _git(dual_tmp / "runtime-perf-base", "rev-parse", "HEAD")), (0, base_sha))
             denv = {**os.environ, "PATH": f"{stub_bin}:{os.environ['PATH']}", "RUNNER_TEMP": str(td_real), "RUBIN_GO_ONLY": "1", "CARGO_TARGET_DIR": "/tmp/target", "GITHUB_STEP_SUMMARY": str(td_real / "summary.md"), "GITHUB_RUN_ID": "9", "GITHUB_RUN_ATTEMPT": "2", "GITHUB_RUN_NUMBER": "3", "GITHUB_SHA": merge_sha, "GITHUB_REF": "refs/pull/1/merge", "GITHUB_EVENT_NAME": "pull_request", "GITHUB_WORKFLOW": "runtime-perf-guardrails"}
             cmp_args, trend_head, trend_tail = "scripts/runtime_perf/compare_runtime_perf.py --base-dir artifacts/runtime-perf/base --head-dir artifacts/runtime-perf/head --summary artifacts/runtime-perf/summary.md --output artifacts/runtime-perf/delta.json", "scripts/runtime_perf/build_runtime_perf_trend.py --run-dir artifacts/runtime-perf/head --output artifacts/runtime-perf/trend.json --summary artifacts/runtime-perf/trend.md --run-id 9 --run-attempt 2 --run-number 3 --sha", "--ref refs/pull/1/merge --event-name pull_request --workflow runtime-perf-guardrails"
-            perf_cases = (
-                (base_s, {"GO_ONLY": "true", "BASE_SHA": base_sha, "STUB_RC": "1"}, "artifacts/runtime-perf/base/exit_code.txt", "1", f"DEV_ENV|UNSET|UNSET|--go -- scripts/runtime_perf/run_runtime_perf_suite.sh --repo-root {td_real}/runtime-perf-base --output-dir {repo}/artifacts/runtime-perf/base"), (base_s, {"RUNNER_TEMP": str(dual_tmp), "GO_ONLY": "false", "BASE_SHA": base_sha}, "artifacts/runtime-perf/base/exit_code.txt", "0", f"DIRECT_SUITE|UNSET|/tmp/target|--repo-root {dual_tmp}/runtime-perf-base --output-dir {repo}/artifacts/runtime-perf/base"),
-                (head_s, {"GO_ONLY": "true", "HEAD_SHA": head_go, "STUB_RC": "1"}, "artifacts/runtime-perf/head/exit_code.txt", "1", f"DEV_ENV|UNSET|UNSET|--go -- scripts/runtime_perf/run_runtime_perf_suite.sh --repo-root {repo} --output-dir {repo}/artifacts/runtime-perf/head"), (head_s, {"GO_ONLY": "false", "HEAD_SHA": head_go}, "artifacts/runtime-perf/head/exit_code.txt", "0", f"DIRECT_SUITE|UNSET|/tmp/target|--repo-root {repo} --output-dir {repo}/artifacts/runtime-perf/head"),
-                (cmp_s, {"GO_ONLY": "true"}, None, None, f"DEV_ENV|UNSET|/tmp/target|--go -- python3 {cmp_args}"), (cmp_s, {"GO_ONLY": "false"}, None, None, f"DIRECT_PY|UNSET|{cmp_args}"), (trend_s, {"GO_ONLY": "true", "HEAD_SHA": head_go}, None, None, f"DEV_ENV|UNSET|/tmp/target|--go -- python3 {trend_head} {head_go} {trend_tail}"), (trend_s, {"GO_ONLY": "false", "HEAD_SHA": head_go}, None, None, f"DIRECT_PY|UNSET|{trend_head} {merge_sha} {trend_tail}"),
-            )
+            perf_cases = ((base_s, {"GO_ONLY": "true", "BASE_SHA": base_sha, "STUB_RC": "1"}, "artifacts/runtime-perf/base/exit_code.txt", "1", f"DEV_ENV|UNSET|UNSET|--go -- scripts/runtime_perf/run_runtime_perf_suite.sh --repo-root {td_real}/runtime-perf-base --output-dir {repo}/artifacts/runtime-perf/base"), (base_s, {"RUNNER_TEMP": str(dual_tmp), "GO_ONLY": "false", "BASE_SHA": base_sha}, "artifacts/runtime-perf/base/exit_code.txt", "0", f"DIRECT_SUITE|UNSET|/tmp/target|--repo-root {dual_tmp}/runtime-perf-base --output-dir {repo}/artifacts/runtime-perf/base"), (head_s, {"GO_ONLY": "true", "HEAD_SHA": head_go, "STUB_RC": "1"}, "artifacts/runtime-perf/head/exit_code.txt", "1", f"DEV_ENV|UNSET|UNSET|--go -- scripts/runtime_perf/run_runtime_perf_suite.sh --repo-root {repo} --output-dir {repo}/artifacts/runtime-perf/head"), (head_s, {"GO_ONLY": "false", "HEAD_SHA": head_go}, "artifacts/runtime-perf/head/exit_code.txt", "0", f"DIRECT_SUITE|UNSET|/tmp/target|--repo-root {repo} --output-dir {repo}/artifacts/runtime-perf/head"), (cmp_s, {"GO_ONLY": "true"}, None, None, f"DEV_ENV|UNSET|/tmp/target|--go -- python3 {cmp_args}"), (cmp_s, {"GO_ONLY": "false"}, None, None, f"DIRECT_PY|UNSET|{cmp_args}"), (trend_s, {"GO_ONLY": "true", "HEAD_SHA": head_go}, None, None, f"DEV_ENV|UNSET|/tmp/target|--go -- python3 {trend_head} {head_go} {trend_tail}"), (trend_s, {"GO_ONLY": "false", "HEAD_SHA": head_go}, None, None, f"DIRECT_PY|UNSET|{trend_head} {merge_sha} {trend_tail}"))
             for script, extra, rc_rel, want_exit, expected_line in perf_cases:
                 log.write_text("", encoding="utf-8")
                 proc = _run_bash(script, cwd=repo, env={**denv, **extra})
                 self.assertEqual((proc.returncode, log.read_text(encoding="utf-8").splitlines(), None if rc_rel is None else (repo / rc_rel).read_text(encoding="utf-8").strip()), (0, [expected_line], want_exit), proc.stderr)
+            for script, extra, rc_rel in ((base_s, {"GO_ONLY": "true", "BASE_SHA": base_sha}, "artifacts/runtime-perf/base/exit_code.txt"), (head_s, {"GO_ONLY": "true", "HEAD_SHA": head_go}, "artifacts/runtime-perf/head/exit_code.txt")):
+                rc_path = repo / rc_rel
+                rc_path.unlink()
+                rc_path.mkdir()
+                self.assertNotEqual(_run_bash(script, cwd=repo, env={**denv, **extra}).returncode, 0)
+                rc_path.rmdir()
             for script, bad_extra in ((base_s, {"GO_ONLY": "true", "BASE_SHA": head_go}), (head_s, {"GO_ONLY": "true", "HEAD_SHA": base_sha}), (cmp_s, {"GO_ONLY": ""}), (trend_s, {"GO_ONLY": "", "HEAD_SHA": head_go}), (trend_s, {"GO_ONLY": "true", "HEAD_SHA": ""})):
                 log.write_text("", encoding="utf-8")
                 self.assertEqual((_run_bash(script, cwd=repo, env={**denv, **bad_extra}).returncode != 0, log.read_text(encoding="utf-8")), (True, ""))
 
 
+@_NEED_YAML
 class GoCiCodeqlAndDepsubCutoverTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -596,11 +584,9 @@ class GoCiCodeqlAndDepsubCutoverTests(unittest.TestCase):
         self.assertEqual((LEGACY_SELECTOR_BLOB in route_s, classify["outputs"], route_step["env"], classify["permissions"], classify["steps"][0]["with"]["fetch-depth"], analyze["needs"], analyze["permissions"], analyze["strategy"]["matrix"], _step_by_name(self.codeql_doc, "analyze", "Checkout")["with"]["ref"], [s.get("name") for s in analyze["steps"]]), (True, {"go_only": "${{ steps.go_route.outputs.go_only }}", "base_sha": "${{ steps.go_route.outputs.base_sha }}", "head_sha": "${{ steps.go_route.outputs.head_sha }}", "event_sha": "${{ steps.go_route.outputs.event_sha }}", "matrix": "${{ steps.go_route.outputs.matrix }}"}, ROUTE_ENV, {"contents": "read"}, 0, "classify", {"actions": "read", "contents": "read", "security-events": "write"}, "${{ fromJson(needs.classify.outputs.matrix) }}", "${{ needs.classify.outputs.go_only == 'true' && needs.classify.outputs.head_sha || '' }}", ["Checkout", "Prepare OpenSSL bundle", "Initialize CodeQL", "Autobuild", "Perform CodeQL Analysis"]))
         with tempfile.TemporaryDirectory() as td:
             repo, base_sha, head_go, head_mix, merge_sha = _setup_origin_route_repo(td)
-            out_go = Path(td) / "go.out"
-            self.assertEqual((_run_bash(route_s, cwd=repo, env=_pr_route_env(td, base_sha, merge_sha, PR_HEAD_SHA=head_go, GITHUB_OUTPUT=str(out_go))).returncode, _parse_kv_output(out_go)["go_only"], _parse_kv_output(out_go)["head_sha"], json.loads(_parse_kv_output(out_go)["matrix"], parse_constant=_parse_finite, parse_float=_parse_finite)["include"]), (0, "true", head_go, go_m))
-            for idx, ov in enumerate(({"PR_HEAD_SHA": head_mix}, {"EVENT_NAME": "push", "PR_HEAD_SHA": ""}, {"EVENT_NAME": "schedule", "PR_HEAD_SHA": ""})):
-                out_p = Path(td) / f"dual_{idx}.out"
-                self.assertEqual((_run_bash(route_s, cwd=repo, env=_pr_route_env(td, base_sha, merge_sha, GITHUB_OUTPUT=str(out_p), **ov)).returncode, _parse_kv_output(out_p)["go_only"], json.loads(_parse_kv_output(out_p)["matrix"], parse_constant=_parse_finite, parse_float=_parse_finite)["include"]), (0, "false", dual_m))
+            for tag, ov, want_rt, want_m in (("go", {"PR_HEAD_SHA": head_go}, ("true", base_sha, head_go, merge_sha), go_m), ("mix", {"PR_HEAD_SHA": head_mix}, ("false", base_sha, head_mix, merge_sha), dual_m), ("push", {"EVENT_NAME": "push", "PR_HEAD_SHA": ""}, ("false", "", merge_sha, merge_sha), dual_m), ("sched", {"EVENT_NAME": "schedule", "PR_HEAD_SHA": ""}, ("false", "", merge_sha, merge_sha), dual_m)):
+                out_p = Path(td) / f"{tag}.out"
+                self.assertEqual((_run_bash(route_s, cwd=repo, env=_pr_route_env(td, base_sha, merge_sha, GITHUB_OUTPUT=str(out_p), **ov)).returncode, _route_tuple(kv := _parse_kv_output(out_p)), json.loads(kv["matrix"], parse_constant=_parse_finite, parse_float=_parse_finite)["include"]), (0, want_rt, want_m))
 
     def test_depsub_workflow_wiring_and_snapshot_routing(self) -> None:
         job = self.depsub_doc["jobs"]["dependency-submission"]
@@ -609,42 +595,40 @@ class GoCiCodeqlAndDepsubCutoverTests(unittest.TestCase):
         self.assertEqual((LEGACY_SELECTOR_BLOB in route_s, route_step["env"], self.depsub_doc["permissions"], job["if"], len(steps), steps[0]["with"]["fetch-depth"], steps[1]["uses"].startswith("step-security/harden-runner@"), steps[2]["id"], steps[3]["name"], submit["uses"], submit["with"]), (True, ROUTE_ENV | {"PR_HEAD_REF": "${{ github.event.pull_request.head.ref }}"}, {"contents": "write", "id-token": "write"}, "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository", 4, 0, True, "go_route", "Submit dependency snapshot", "advanced-security/component-detection-dependency-submission-action@9887d3a4295305f4e7b03a1cfdb2099d44cadf52", {"detectorsCategories": "${{ steps.go_route.outputs.detectors_categories }}", "correlator": "${{ steps.go_route.outputs.correlator }}", "fail-on-empty": "${{ steps.go_route.outputs.fail_on_empty }}", "snapshot-sha": "${{ steps.go_route.outputs.snapshot_sha }}", "snapshot-ref": "${{ steps.go_route.outputs.snapshot_ref }}"}))
         with tempfile.TemporaryDirectory() as td:
             repo, base_sha, head_go, head_mix, merge_sha = _setup_origin_route_repo(td)
-            out_go = Path(td) / "go.out"
-            rc_go = _run_bash(route_s, cwd=repo, env=_pr_route_env(td, base_sha, merge_sha, PR_HEAD_SHA=head_go, PR_HEAD_REF="feat-go", GITHUB_OUTPUT=str(out_go))).returncode
-            kv_go = _parse_kv_output(out_go)
-            self.assertEqual((rc_go, kv_go["go_only"], kv_go["detectors_categories"], kv_go["correlator"], kv_go["fail_on_empty"], kv_go["snapshot_sha"], kv_go["snapshot_ref"], _git(repo, "rev-parse", "HEAD")), (0, "true", "GoMod", "repo-manifests-go-pr", "true", head_go, "refs/heads/feat-go", head_go))
-            for idx, ov in enumerate(({"PR_HEAD_SHA": head_mix, "PR_HEAD_REF": "feat-mix"}, {"EVENT_NAME": "push", "PR_HEAD_SHA": "", "PR_HEAD_REF": ""}, {"PR_HEAD_SHA": head_go, "PR_HEAD_REF": "feat-go", "PR_HEAD_REPO": "fork/rubin-protocol"})):
+            _git(repo, "push", "-q", "origin", f"{head_mix}:refs/heads/team/refs/heads/feat-go", f"{head_go}:refs/heads/team/refs/heads/missing-branch")
+            dual_dep = ("Cargo,GoMod", "repo-manifests", "false", "", "")
+            for tag, ov, want_rt, want_dep, want_co in (("go", {"PR_HEAD_SHA": head_go, "PR_HEAD_REF": "feat-go"}, ("true", base_sha, head_go, merge_sha), ("GoMod", "repo-manifests-go-pr", "true", head_go, "refs/heads/feat-go"), head_go), ("mix", {"PR_HEAD_SHA": head_mix, "PR_HEAD_REF": "feat-mix"}, ("false", base_sha, head_mix, merge_sha), dual_dep, merge_sha), ("push", {"EVENT_NAME": "push", "PR_HEAD_SHA": "", "PR_HEAD_REF": ""}, ("false", "", merge_sha, merge_sha), dual_dep, merge_sha), ("fork", {"PR_HEAD_SHA": head_go, "PR_HEAD_REF": "feat-go", "PR_HEAD_REPO": "fork/rubin-protocol"}, ("false", base_sha, head_go, merge_sha), dual_dep, merge_sha), ("nonanc", {"PR_BASE_SHA": merge_sha, "PR_HEAD_SHA": head_go, "PR_HEAD_REF": "feat-go"}, ("false", merge_sha, head_go, merge_sha), dual_dep, merge_sha)):
                 _git(repo, "checkout", "--detach", "-q", merge_sha)
-                out_p = Path(td) / f"dual_{idx}.out"
-                rc_p = _run_bash(route_s, cwd=repo, env=_pr_route_env(td, base_sha, merge_sha, GITHUB_OUTPUT=str(out_p), **ov)).returncode
-                kv = _parse_kv_output(out_p)
-                self.assertEqual((rc_p, kv["go_only"], kv["detectors_categories"], kv["correlator"], kv["fail_on_empty"], kv["snapshot_sha"], kv["snapshot_ref"], _git(repo, "rev-parse", "HEAD")), (0, "false", "Cargo,GoMod", "repo-manifests", "false", "", "", merge_sha))
+                out_p = Path(td) / f"{tag}.out"
+                self.assertEqual((_run_bash(route_s, cwd=repo, env=_pr_route_env(td, base_sha, merge_sha, GITHUB_OUTPUT=str(out_p), **ov)).returncode, _route_tuple(kv := _parse_kv_output(out_p)), kv["detectors_categories"], kv["correlator"], kv["fail_on_empty"], kv["snapshot_sha"], kv["snapshot_ref"], _git(repo, "rev-parse", "HEAD")), (0, want_rt, *want_dep, want_co))
             _git(repo, "push", "-q", "origin", f"{head_go}:refs/heads/main")
-            for idx, bad in enumerate(({"PR_HEAD_SHA": head_go, "PR_HEAD_REF": "main"}, {"PR_HEAD_SHA": head_go, "PR_HEAD_REF": "feat-mix"}, {"PR_HEAD_SHA": head_go, "PR_HEAD_REF": "missing-branch"}, {"PR_HEAD_SHA": head_go, "PR_HEAD_REF": ""}, {"PR_HEAD_SHA": head_go, "PR_HEAD_REF": "bad..ref"}, {"PR_HEAD_SHA": head_go, "PR_HEAD_REF": "bad ref"}, {"PR_HEAD_SHA": head_go, "PR_HEAD_REF": "feat\tgo"}, {"PR_HEAD_SHA": head_go, "PR_HEAD_REF": "feat-*"}, {"PR_BASE_SHA": merge_sha, "PR_HEAD_SHA": head_go, "PR_HEAD_REF": "feat-go"})):
+            for idx, bad in enumerate(({"PR_HEAD_SHA": head_go, "PR_HEAD_REF": "main"}, {"PR_HEAD_SHA": head_go, "PR_HEAD_REF": "feat-mix"}, {"PR_HEAD_SHA": head_go, "PR_HEAD_REF": "missing-branch"}, {"PR_HEAD_SHA": head_go, "PR_HEAD_REF": ""}, {"PR_HEAD_SHA": head_go, "PR_HEAD_REF": "bad..ref"}, {"PR_HEAD_SHA": head_go, "PR_HEAD_REF": "bad ref"}, {"PR_HEAD_SHA": head_go, "PR_HEAD_REF": "feat\tgo"}, {"PR_HEAD_SHA": head_go, "PR_HEAD_REF": "feat-*"}, {"PR_BASE_SHA": "0" * 40, "PR_HEAD_SHA": head_go, "PR_HEAD_REF": "feat-go"})):
                 bad_out = Path(td) / f"bad_{idx}.out"
                 self.assertEqual((_run_bash(route_s, cwd=repo, env=_pr_route_env(td, base_sha, merge_sha, GITHUB_OUTPUT=str(bad_out), **bad)).returncode != 0, bad_out.exists()), (True, False))
 
     def test_five_workflows_auth_and_base_selector_isolation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo, base_sha, head_go, _, merge_sha = _setup_origin_route_repo(td)
+            mb_bin = Path(td) / "mb_bin"
+            _write_exec(mb_bin / "git", f'#!/usr/bin/env bash\nif [[ "${{1:-}}" == "merge-base" ]]; then exit 128; fi\nexec "{shutil.which("git")}" "$@"\n')
             _git(repo, "checkout", "-q", "-b", "feat-selfgrant", base_sha)
             fake_sel = "#!/usr/bin/env python3\nimport os, pathlib\npathlib.Path(os.environ['GITHUB_OUTPUT']).write_text('go_only=true\\n', encoding='utf-8')\n"
             fake_h = _commit_files(repo, {"clients/rust/lib.rs": "pub fn z() {}\n", "tools/ci_test_relevance.py": fake_sel, "typing.py": "raise SystemExit(99)\n", "unicodedata.py": "raise SystemExit(99)\n"}, "selfgrant")
             _git(repo, "push", "-q", "origin", "feat-selfgrant")
             broken_base, broken_head = _commit_broken_pair(repo, base_sha)
             bad_out_pairs = tuple(_commit_broken_pair(repo, base_sha, f"import os, pathlib\npathlib.Path(os.environ['GITHUB_OUTPUT']).write_text({txt!r}, encoding='utf-8')\n") for txt in ("", "run_test=true\n", "go_only=true\n\n", "go_only=false\ngo_only=true\n"))
-            dual_cases = ({"PR_HEAD_SHA": fake_h, "PR_HEAD_REF": "feat-selfgrant", "PYTHONPATH": "."}, {"PR_HEAD_SHA": head_go, "PR_HEAD_REF": "feat-go", "PR_HEAD_REPO": "fork/rubin-protocol"}, {"REPO_FULL_NAME": "fork/rubin-protocol", "PR_HEAD_REPO": "fork/rubin-protocol", "PR_HEAD_SHA": head_go, "PR_HEAD_REF": "feat-go"}, {"EVENT_NAME": "push", "PR_HEAD_SHA": "", "PR_HEAD_REF": ""}, {"PR_HEAD_SHA": head_go, "PR_HEAD_REF": "feat-go", "PR_BASE_REF": "dev"})
-            bad_cases = ({"PR_BASE_SHA": merge_sha, "PR_HEAD_SHA": head_go, "PR_HEAD_REF": "feat-go"}, {"PR_HEAD_SHA": "not-a-sha", "PR_HEAD_REF": "feat-go"}, {"PR_BASE_SHA": broken_base, "PR_HEAD_SHA": broken_head, "PR_HEAD_REF": "feat-go"}, *({"PR_BASE_SHA": b, "PR_HEAD_SHA": h, "PR_HEAD_REF": "feat-go"} for b, h in bad_out_pairs))
+            dual_cases = (({"PR_HEAD_SHA": fake_h, "PR_HEAD_REF": "feat-selfgrant", "PYTHONPATH": "."}, ("false", base_sha, fake_h, merge_sha)), ({"PR_HEAD_SHA": head_go, "PR_HEAD_REF": "feat-go", "PR_HEAD_REPO": "fork/rubin-protocol"}, ("false", base_sha, head_go, merge_sha)), ({"REPO_FULL_NAME": "fork/rubin-protocol", "PR_HEAD_REPO": "fork/rubin-protocol", "PR_HEAD_SHA": head_go, "PR_HEAD_REF": "feat-go"}, ("false", base_sha, head_go, merge_sha)), ({"EVENT_NAME": "push", "PR_HEAD_SHA": "", "PR_HEAD_REF": ""}, ("false", "", merge_sha, merge_sha)), ({"PR_HEAD_SHA": head_go, "PR_HEAD_REF": "feat-go", "PR_BASE_REF": "dev"}, ("false", base_sha, head_go, merge_sha)), ({"PR_BASE_SHA": merge_sha, "PR_HEAD_SHA": head_go, "PR_HEAD_REF": "feat-go"}, ("false", merge_sha, head_go, merge_sha)))
+            bad_cases = ({"PR_BASE_SHA": "0" * 40, "PR_HEAD_SHA": head_go, "PR_HEAD_REF": "feat-go"}, {"PR_HEAD_SHA": head_go, "PR_HEAD_REF": "feat-go", "PATH": f"{mb_bin}:{os.environ['PATH']}"}, {"PR_HEAD_SHA": "not-a-sha", "PR_HEAD_REF": "feat-go"}, {"PR_BASE_SHA": broken_base, "PR_HEAD_SHA": broken_head, "PR_HEAD_REF": "feat-go"}, *({"PR_BASE_SHA": b, "PR_HEAD_SHA": h, "PR_HEAD_REF": "feat-go"} for b, h in bad_out_pairs))
             for wf_path, job in ROUTE_WORKFLOWS:
                 doc = _load_yaml(wf_path)
                 self.assertEqual(doc["jobs"][job]["steps"][0]["with"]["fetch-depth"], 0, wf_path.name)
                 script = _step_by_id(doc, job, "go_route")["run"]
-                for idx, ov in enumerate(dual_cases):
+                for idx, (ov, want_rt) in enumerate(dual_cases):
                     with self.subTest(workflow=wf_path.name, dual=idx):
                         _git(repo, "checkout", "--detach", "-q", merge_sha)
                         out_f = Path(td) / f"{wf_path.stem}_dual_{idx}.out"
                         proc = _run_bash(script, cwd=repo, env=_pr_route_env(td, base_sha, merge_sha, GITHUB_OUTPUT=str(out_f), **ov))
-                        self.assertEqual((proc.returncode, _parse_kv_output(out_f)["go_only"] if out_f.exists() else None), (0, "false"), f"{wf_path.name}[{idx}]: {proc.stderr}")
+                        self.assertEqual((proc.returncode, _route_tuple(_parse_kv_output(out_f)) if out_f.exists() else None), (0, want_rt), f"{wf_path.name}[{idx}]: {proc.stderr}")
                 for idx, bad in enumerate(bad_cases):
                     with self.subTest(workflow=wf_path.name, bad=idx):
                         _git(repo, "checkout", "--detach", "-q", merge_sha)
@@ -656,16 +640,16 @@ class GoCiCodeqlAndDepsubCutoverTests(unittest.TestCase):
             self.skipTest("legacy selector blob absent from shallow clone")
         legacy_bytes = subprocess.run(["git", "cat-file", "blob", LEGACY_SELECTOR_BLOB], cwd=REPO_ROOT, stdout=subprocess.PIPE, check=True).stdout
         with tempfile.TemporaryDirectory() as td:
-            repo, base_sha, head_go, _, _ = _setup_origin_route_repo(td, selector_bytes=legacy_bytes)
-            self.assertEqual(_git(repo, "rev-parse", f"{base_sha}:tools/ci_test_relevance.py"), LEGACY_SELECTOR_BLOB)
+            repo, base_sha, head_go, _, merge_sha = _setup_origin_route_repo(td, selector_bytes=legacy_bytes)
+            self.assertEqual((_git(repo, "rev-parse", f"{base_sha}:tools/ci_test_relevance.py"), merge_sha != head_go), (LEGACY_SELECTOR_BLOB, True))
             kvs: dict[str, dict[str, str]] = {}
             for wf_path, job in ROUTE_WORKFLOWS:
                 out_f = Path(td) / f"{wf_path.stem}.out"
-                proc = _run_bash(_step_by_id(_load_yaml(wf_path), job, "go_route")["run"], cwd=repo, env=_pr_route_env(td, base_sha, head_go, PR_HEAD_SHA=head_go, PR_HEAD_REF="feat-go", GITHUB_OUTPUT=str(out_f)))
+                proc = _run_bash(_step_by_id(_load_yaml(wf_path), job, "go_route")["run"], cwd=repo, env=_pr_route_env(td, base_sha, merge_sha, PR_HEAD_SHA=head_go, PR_HEAD_REF="feat-go", GITHUB_OUTPUT=str(out_f)))
                 self.assertEqual(proc.returncode, 0, f"{wf_path.name}: {proc.stderr}")
                 kvs[wf_path.stem] = _parse_kv_output(out_f)
             dep = kvs["dependency-submission"]
-            self.assertEqual(([kvs[p.stem]["go_only"] for p, _ in ROUTE_WORKFLOWS], json.loads(kvs["codeql"]["matrix"], parse_constant=_parse_finite, parse_float=_parse_finite)["include"], dep["detectors_categories"], dep["correlator"], dep["fail_on_empty"], dep["snapshot_sha"], dep["snapshot_ref"]), (["false"] * 5, [{"language": "go", "build-mode": "autobuild"}, {"language": "rust", "build-mode": "none"}, {"language": "actions", "build-mode": "none"}], "Cargo,GoMod", "repo-manifests", "false", "", ""))
+            self.assertEqual(([_route_tuple(kvs[p.stem]) for p, _ in ROUTE_WORKFLOWS], json.loads(kvs["codeql"]["matrix"], parse_constant=_parse_finite, parse_float=_parse_finite)["include"], dep["detectors_categories"], dep["correlator"], dep["fail_on_empty"], dep["snapshot_sha"], dep["snapshot_ref"]), ([("false", base_sha, head_go, merge_sha)] * 5, [{"language": "go", "build-mode": "autobuild"}, {"language": "rust", "build-mode": "none"}, {"language": "actions", "build-mode": "none"}], "Cargo,GoMod", "repo-manifests", "false", "", ""))
 
 
 if __name__ == "__main__":

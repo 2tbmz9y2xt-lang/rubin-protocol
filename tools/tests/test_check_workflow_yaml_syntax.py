@@ -95,13 +95,17 @@ def _parse_finite(tok: str) -> float:
         raise ValueError(tok)
     return val
 
-def _classify_codeql(script: str, repo: Path, base_sha: str, head_sha: str, td: str, tag: str) -> dict[str, str]:
+def _classify_codeql(script: str, repo: Path, base_sha: str, head_sha: str, event_sha: str, td: str, tag: str, *, event_name: str = "pull_request") -> dict[str, str]:
     out = Path(td) / f"{tag}.out"
-    env = {**os.environ, "RUNNER_TEMP": td, "GITHUB_OUTPUT": str(out), "EVENT_NAME": "pull_request", "REPO_FULL_NAME": "2tbmz9y2xt-lang/rubin-protocol", "EVENT_SHA": head_sha, "PR_BASE_REF": "main", "PR_BASE_SHA": base_sha, "PR_HEAD_SHA": head_sha, "PR_HEAD_REPO": "2tbmz9y2xt-lang/rubin-protocol"}
-    proc = subprocess.run(["bash", "-c", script], cwd=repo, env=env, capture_output=True, text=True, check=False)
+    proc = subprocess.run(["bash", "-c", script], cwd=repo, env={**os.environ, "RUNNER_TEMP": td, "GITHUB_OUTPUT": str(out), "EVENT_NAME": event_name, "REPO_FULL_NAME": "2tbmz9y2xt-lang/rubin-protocol", "EVENT_SHA": event_sha, "PR_BASE_REF": "main", "PR_BASE_SHA": base_sha, "PR_HEAD_SHA": head_sha, "PR_HEAD_REPO": "2tbmz9y2xt-lang/rubin-protocol"}, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise AssertionError(f"codeql classify failed: {proc.stderr}")
-    return dict(line.split("=", 1) for line in out.read_text(encoding="utf-8").splitlines())
+    res: dict[str, str] = {}
+    for key, val in (line.split("=", 1) for line in out.read_text(encoding="utf-8").splitlines()):
+        if key in res:
+            raise AssertionError(f"duplicate key: {key}")
+        res[key] = val
+    return res
 
 def _matrix_profile(raw: str) -> tuple[list[tuple[str, str]], list[str], list[str], list[str]]:
     entries = json.loads(raw, parse_constant=_parse_finite, parse_float=_parse_finite)["include"]
@@ -275,9 +279,11 @@ class OpenSSLBundleCacheIdentityTests(unittest.TestCase):
             head_go = _commit_tree(repo, {"clients/go/a.go": "package a\n// go\n"}, "go")
             _git_cmd(repo, "checkout", "-q", base_sha)
             head_mix = _commit_tree(repo, {"clients/go/a.go": "package a\n// mix\n", "clients/rust/lib.rs": "pub fn y() {}\n"}, "mix")
-            for tag, head, want in (("go", head_go, ("true", [("go", "autobuild"), ("actions", "none")], ["go"], ["go"], ["/language:go", "/language:actions"])), ("mix", head_mix, ("false", [("go", "autobuild"), ("rust", "none"), ("actions", "none")], ["go", "rust"], ["go"], ["/language:go", "/language:rust", "/language:actions"]))):
-                kv = _classify_codeql(script, repo, base_sha, head, td, tag)
-                self.assertEqual((kv["go_only"], *_matrix_profile(kv["matrix"])), want)
+            event_sha = _commit_tree(repo, {"README.md": "merge\n"}, "merge")
+            for tag, ev, head, want in (("go", "pull_request", head_go, ("true", base_sha, head_go, event_sha, [("go", "autobuild"), ("actions", "none")], ["go"], ["go"], ["/language:go", "/language:actions"])), ("mix", "pull_request", head_mix, ("false", base_sha, head_mix, event_sha, [("go", "autobuild"), ("rust", "none"), ("actions", "none")], ["go", "rust"], ["go"], ["/language:go", "/language:rust", "/language:actions"])), ("push", "push", "", ("false", "", event_sha, event_sha, [("go", "autobuild"), ("rust", "none"), ("actions", "none")], ["go", "rust"], ["go"], ["/language:go", "/language:rust", "/language:actions"]))):
+                self.assertNotEqual(head, event_sha)
+                kv = _classify_codeql(script, repo, base_sha, head, event_sha, td, tag, event_name=ev)
+                self.assertEqual((kv["go_only"], kv["base_sha"], kv["head_sha"], kv["event_sha"], *_matrix_profile(kv["matrix"])), want)
 
 
 if __name__ == "__main__":

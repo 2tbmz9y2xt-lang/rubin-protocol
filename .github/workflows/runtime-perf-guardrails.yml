@@ -40,25 +40,27 @@ jobs:
           if [[ "${EVENT_NAME}" == "pull_request" && "${REPO_FULL_NAME}" == "2tbmz9y2xt-lang/rubin-protocol" && "${PR_HEAD_REPO}" == "${REPO_FULL_NAME}" && "${PR_BASE_REF}" == "main" ]]; then
             [[ "${base_sha}" =~ ^[0-9a-f]{40}$ && "${head_sha}" =~ ^[0-9a-f]{40}$ ]] || { echo "ERROR: invalid PR base or head SHA" >&2; exit 1; }
             [[ "$(git rev-parse --verify "${base_sha}^{commit}")" == "${base_sha}" && "$(git rev-parse --verify "${head_sha}^{commit}")" == "${head_sha}" ]] || { echo "ERROR: PR commit unavailable" >&2; exit 1; }
-            git merge-base --is-ancestor "${base_sha}" "${head_sha}" || { echo "ERROR: base commit is not an ancestor of head" >&2; exit 1; }
-            blob_oid="$(git rev-parse --verify "${base_sha}:tools/ci_test_relevance.py")"
+            anc_rc=0; git merge-base --is-ancestor "${base_sha}" "${head_sha}" || anc_rc=$?
+            if [[ "${anc_rc}" -eq 1 ]]; then echo "DUAL: base commit ${base_sha} is not an ancestor of ${head_sha}"; elif [[ "${anc_rc}" -ne 0 ]]; then echo "ERROR: git merge-base failed (${anc_rc})" >&2; exit 1; else
+              blob_oid="$(git rev-parse --verify "${base_sha}:tools/ci_test_relevance.py")"
 
-            if [[ "${blob_oid}" == "c2de2ecc28f7a693dd382d7eb2fe92a8e279ab12" ]]; then echo "DUAL: legacy pre-interface selector blob at ${base_sha}"; else
-              tmp_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/go-route.XXXXXX")"; wt_dir="${tmp_dir}/head"; out_file="${tmp_dir}/route.out"
-              trap 'git worktree remove --force "${wt_dir}" >/dev/null 2>&1 || true; rm -rf -- "${tmp_dir}"' EXIT
+              if [[ "${blob_oid}" == "c2de2ecc28f7a693dd382d7eb2fe92a8e279ab12" ]]; then echo "DUAL: legacy pre-interface selector blob at ${base_sha}"; else
+                tmp_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/go-route.XXXXXX")"; wt_dir="${tmp_dir}/head"; out_file="${tmp_dir}/route.out"
+                trap 'git worktree remove --force "${wt_dir}" >/dev/null 2>&1 || true; rm -rf -- "${tmp_dir}"' EXIT
 
-              git cat-file blob "${base_sha}:tools/ci_test_relevance.py" > "${tmp_dir}/selector.py"
-              git worktree add --detach "${wt_dir}" "${head_sha}" >/dev/null
-              [[ "$(git -C "${wt_dir}" rev-parse --verify "HEAD^{commit}")" == "${head_sha}" ]] || { echo "ERROR: worktree checkout mismatch" >&2; exit 1; }
-              : > "${out_file}"
+                git cat-file blob "${base_sha}:tools/ci_test_relevance.py" > "${tmp_dir}/selector.py"
+                git worktree add --detach "${wt_dir}" "${head_sha}" >/dev/null
+                [[ "$(git -C "${wt_dir}" rev-parse --verify "HEAD^{commit}")" == "${head_sha}" ]] || { echo "ERROR: worktree checkout mismatch" >&2; exit 1; }
+                : > "${out_file}"
 
-              (cd "${wt_dir}" && env -u RUBIN_GO_ONLY -u RUBIN_P2P_INTEROP GITHUB_EVENT_NAME="pull_request" RUBIN_TEST_RELEVANCE_BASE_SHA="${base_sha}" RUBIN_TEST_RELEVANCE_HEAD_SHA="${head_sha}" GITHUB_OUTPUT="${out_file}" python3 -I "${tmp_dir}/selector.py" --go-route)
+                (cd "${wt_dir}" && env -u RUBIN_GO_ONLY -u RUBIN_P2P_INTEROP GITHUB_EVENT_NAME="pull_request" RUBIN_TEST_RELEVANCE_BASE_SHA="${base_sha}" RUBIN_TEST_RELEVANCE_HEAD_SHA="${head_sha}" GITHUB_OUTPUT="${out_file}" python3 -I "${tmp_dir}/selector.py" --go-route)
 
-              route_lines="$(wc -l < "${out_file}" | tr -d '[:space:]')"; route_line="$(< "${out_file}")"
-              [[ "${route_lines}" == "1" ]] || { echo "ERROR: selector must emit one line (got ${route_lines})" >&2; exit 1; }
-              case "${route_line}" in go_only=true) go_only="true" ;; go_only=false) go_only="false" ;; *) echo "ERROR: invalid selector output: ${route_line}" >&2; exit 1 ;; esac
-              git worktree remove --force "${wt_dir}" >/dev/null 2>&1 || true
-              if [[ "${go_only}" == "true" ]]; then git checkout --detach "${head_sha}" >/dev/null; [[ "$(git rev-parse --verify "HEAD^{commit}")" == "${head_sha}" ]] || { echo "ERROR: head checkout mismatch" >&2; exit 1; }; fi
+                route_lines="$(wc -l < "${out_file}" | tr -d '[:space:]')"; route_line="$(< "${out_file}")"
+                [[ "${route_lines}" == "1" ]] || { echo "ERROR: selector must emit one line (got ${route_lines})" >&2; exit 1; }
+                case "${route_line}" in go_only=true) go_only="true" ;; go_only=false) go_only="false" ;; *) echo "ERROR: invalid selector output: ${route_line}" >&2; exit 1 ;; esac
+                git worktree remove --force "${wt_dir}" >/dev/null 2>&1 || true
+                if [[ "${go_only}" == "true" ]]; then git checkout --detach "${head_sha}" >/dev/null; [[ "$(git rev-parse --verify "HEAD^{commit}")" == "${head_sha}" ]] || { echo "ERROR: head checkout mismatch" >&2; exit 1; }; fi
+              fi
             fi
           fi
 
@@ -141,12 +143,11 @@ jobs:
           unset RUBIN_GO_ONLY RUBIN_P2P_INTEROP
           case "${GO_ONLY:-}" in true) [[ "${BASE_SHA:-}" =~ ^[0-9a-f]{40}$ && "$(git -C "$RUNNER_TEMP/runtime-perf-base" rev-parse --verify "HEAD^{commit}")" == "${BASE_SHA}" ]] || { echo "ERROR: base worktree checkout mismatch" >&2; exit 1; }; unset CARGO_TARGET_DIR; cmd=(scripts/dev-env.sh --go -- scripts/runtime_perf/run_runtime_perf_suite.sh) ;; false) cmd=(scripts/runtime_perf/run_runtime_perf_suite.sh) ;; *) echo "ERROR: missing or invalid go_only route output: ${GO_ONLY:-<empty>}" >&2; exit 1 ;; esac
           mkdir -p artifacts/runtime-perf/base
-          set +e
+          rc=0
           "${cmd[@]}" \
             --repo-root "$RUNNER_TEMP/runtime-perf-base" \
-            --output-dir "$PWD/artifacts/runtime-perf/base"
-          echo "$?" > artifacts/runtime-perf/base/exit_code.txt
-          exit 0
+            --output-dir "$PWD/artifacts/runtime-perf/base" || rc=$?
+          printf '%s\n' "${rc}" > artifacts/runtime-perf/base/exit_code.txt
 
       - name: Run head runtime perf suite
         id: run_head
@@ -159,12 +160,11 @@ jobs:
           unset RUBIN_GO_ONLY RUBIN_P2P_INTEROP
           case "${GO_ONLY:-}" in true) [[ "${HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ && "$(git rev-parse --verify "HEAD^{commit}")" == "${HEAD_SHA}" ]] || { echo "ERROR: head worktree checkout mismatch" >&2; exit 1; }; unset CARGO_TARGET_DIR; cmd=(scripts/dev-env.sh --go -- scripts/runtime_perf/run_runtime_perf_suite.sh) ;; false) cmd=(scripts/runtime_perf/run_runtime_perf_suite.sh) ;; *) echo "ERROR: missing or invalid go_only route output: ${GO_ONLY:-<empty>}" >&2; exit 1 ;; esac
           mkdir -p artifacts/runtime-perf/head
-          set +e
+          rc=0
           "${cmd[@]}" \
             --repo-root "$PWD" \
-            --output-dir "$PWD/artifacts/runtime-perf/head"
-          echo "$?" > artifacts/runtime-perf/head/exit_code.txt
-          exit 0
+            --output-dir "$PWD/artifacts/runtime-perf/head" || rc=$?
+          printf '%s\n' "${rc}" > artifacts/runtime-perf/head/exit_code.txt
 
       - name: Compare base vs head runtime perf
         id: compare_perf

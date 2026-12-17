@@ -56,8 +56,13 @@ go_bench_regex='^(BenchmarkMempoolAddTx|BenchmarkMempoolRelayMetadata|BenchmarkM
 
 set +e
 (cd clients/go && go test ./node -run '^$' -bench "$go_bench_regex" -benchmem -count=1) | tee "$GO_OUT"
-go_status=${PIPESTATUS[0]}
+pipe_rc=("${PIPESTATUS[@]}")
 set -e
+go_status=${pipe_rc[0]}
+tee_status=${pipe_rc[1]}
+if [[ $go_status -eq 0 && $tee_status -ne 0 ]]; then
+  go_status=$tee_status
+fi
 if [[ $go_status -eq 0 ]]; then
   set +e
   python3 "$SCRIPT_DIR/parse_go_runtime_metrics.py" --input "$GO_OUT" --output "$GO_JSON"

@@ -252,6 +252,26 @@ def metrics_from_payload(
     return {}, issue, {}, [issue]
 
 
+def _parse_advisory_pair(base_value: Any, head_value: Any, base_issue: str | None, head_issue: str | None) -> tuple[float | None, float | None, str | None]:
+    issues = tuple(filter(None, (base_issue, head_issue)))
+    if issues:
+        return None, None, "; ".join(issues)
+    if base_value is None or head_value is None:
+        return None, None, "baseline or observed metric missing; no advisory decision"
+    base_float, base_err = coerce_metric(base_value)
+    head_float, head_err = coerce_metric(head_value)
+    errs = tuple(filter(None, (base_err, head_err)))
+    if errs:
+        return None, None, "baseline or observed metric is non-numeric: " + "; ".join(errs)
+    return base_float, head_float, None
+
+
+def _missing_delta_reason(base_float: float) -> str:
+    if base_float == 0.0:
+        return "baseline metric is zero; percent delta unavailable"
+    return "percent delta overflowed float range; no advisory decision"
+
+
 def classify_delta(
     *,
     suite: str,
@@ -279,23 +299,14 @@ def classify_delta(
         "status": "no_data",
         "reason": threshold["reason"],
     }
-    if base_issue or head_issue:
-        entry["reason"] = "; ".join(issue for issue in [base_issue, head_issue] if issue)
-        return entry
-    if base_value is None or head_value is None:
-        entry["reason"] = "baseline or observed metric missing; no advisory decision"
-        return entry
-    base_float, base_float_issue = coerce_metric(base_value)
-    head_float, head_float_issue = coerce_metric(head_value)
-    if base_float_issue or head_float_issue:
-        entry["reason"] = "baseline or observed metric is non-numeric: " + "; ".join(
-            issue for issue in [base_float_issue, head_float_issue] if issue
-        )
+    base_float, head_float, err = _parse_advisory_pair(base_value, head_value, base_issue, head_issue)
+    if err is not None:
+        entry["reason"] = err
         return entry
     delta = pct_delta(base_float, head_float)
     entry["delta_pct"] = delta
     if delta is None:
-        entry["reason"] = "baseline metric is zero; percent delta unavailable"
+        entry["reason"] = _missing_delta_reason(base_float)
         return entry
     if delta > float(threshold["max_regression_pct"]):
         entry["status"] = "warn"

@@ -37,11 +37,17 @@ go_canon="$(canonical_path "$go_cover_out")" || { echo "ERROR: invalid Go covera
 check_target "Go coverage (resolved)" "$go_canon" || exit $?
 default_rust_canon="$(canonical_path "$repo_root/clients/rust/lcov.info" 2>/dev/null || true)"
 if [[ "$go_only" -eq 1 ]]; then
-  rust_canon=""
-  if [[ -n "$rust_lcov_out" ]]; then [[ "$rust_lcov_out" == /* ]] || rust_lcov_out="$PWD/$rust_lcov_out"; rust_canon="$(canonical_path "$rust_lcov_out" 2>/dev/null || true)"; fi
+  rust_canon=""; rust_checks=("$repo_root/clients/rust/lcov.info"); [[ -z "$default_rust_canon" ]] || rust_checks+=("$default_rust_canon")
+  if [[ -n "$rust_lcov_out" ]]; then
+    [[ "$rust_lcov_out" == /* ]] || rust_lcov_out="$PWD/$rust_lcov_out"
+    rust_canon="$(canonical_path "$rust_lcov_out" 2>/dev/null || true)"
+    rust_checks+=("$rust_lcov_out" "$(dirname -- "$rust_lcov_out")/lcov.info")
+    [[ -z "$rust_canon" ]] || rust_checks+=("$rust_canon" "$(dirname -- "$rust_canon")/lcov.info")
+  fi
   if [[ "$go_canon" == "$default_rust_canon" ]] || [[ -n "$rust_canon" && ( "$go_canon" == "$rust_canon" || "$go_canon" == "$(dirname -- "$rust_canon")/lcov.info" ) ]]; then
     echo "ERROR: Go coverage destination aliases Rust coverage destination: $go_cover_out" >&2; exit 2
   fi
+  python3 -c 'import os, sys; g = os.path.realpath(sys.argv[1]); bad = [c for c in sys.argv[2:] if os.path.islink(c) and (not os.path.exists(c) or os.path.realpath(c) == g)]; bad and (sys.stderr.write(f"ERROR: Rust coverage symlink aliases or cannot resolve cleanly: {bad[0]}\n"), sys.exit(2))' "$go_canon" "${rust_checks[@]}" || exit $?
   mkdir -p -- "$(dirname -- "$go_cover_out")"; rm -f -- "$go_cover_out"
 else
   check_target "Rust coverage" "$rust_lcov_out" || exit $?
@@ -84,7 +90,8 @@ run_go_coverage() {
   [[ "$first_line" =~ ^mode:[[:space:]]+[^[:space:]] ]] || { echo "ERROR: filtered Go coverage profile missing mode header" >&2; return 1; }
   awk 'NR > 1 && /[^[:space:]]/ { c++ } END { exit !(c >= 1) }' "$go_filtered" || { echo "ERROR: filtered Go coverage profile has no data rows" >&2; return 1; }
   if grep -Eq '^github[.]com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx/mdbx_fixture_cgo[.]go:' "$go_filtered"; then echo "ERROR: filtered Go coverage profile still contains tagged fixture rows" >&2; return 1; fi
-  mv -- "$go_filtered" "$go_cover_out"; go_filtered=""; rm -f -- "$go_raw"; go_raw=""
+  python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$go_filtered" "$go_cover_out" || { echo "ERROR: failed to publish Go coverage profile to $go_cover_out" >&2; return 1; }
+  go_filtered=""; rm -f -- "$go_raw"; go_raw=""
 }
 
 run_rust_coverage() {
