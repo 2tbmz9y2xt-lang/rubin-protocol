@@ -68,7 +68,7 @@ go_raw=""; go_filtered=""
 cleanup_temps() { [[ -z "${go_raw}" ]] || rm -f -- "${go_raw}"; [[ -z "${go_filtered}" ]] || rm -f -- "${go_filtered}"; }
 
 run_go_coverage() {
-  local go_dir raw_pkgs line filtered_lib_pkgs sorted_pkgs first_line
+  local go_dir raw_pkgs line filtered_lib_pkgs sorted_pkgs
   local pkgs=()
   go_dir="$(dirname -- "$go_cover_out")"; cd "$repo_root/clients/go"
   # Keep the Codacy gate scoped to runtime libraries plus the entrypoints
@@ -85,12 +85,43 @@ run_go_coverage() {
   [[ -s "$go_raw" ]] || { echo "ERROR: go test produced empty coverage profile" >&2; return 1; }
   # Exclude only tagged support source; keep production records and counts intact.
   sed '/^github[.]com\/2tbmz9y2xt-lang\/rubin-protocol\/clients\/go\/internal\/mdbx\/mdbx_fixture_cgo[.]go:/d' "$go_raw" > "$go_filtered"
-  [[ -s "$go_filtered" ]] || { echo "ERROR: filtered Go coverage profile is empty" >&2; return 1; }
-  first_line=""; IFS= read -r first_line < "$go_filtered" || true
-  [[ "$first_line" =~ ^mode:[[:space:]]+[^[:space:]] ]] || { echo "ERROR: filtered Go coverage profile missing mode header" >&2; return 1; }
-  awk 'NR > 1 && /[^[:space:]]/ { c++ } END { exit !(c >= 1) }' "$go_filtered" || { echo "ERROR: filtered Go coverage profile has no data rows" >&2; return 1; }
-  if grep -Eq '^github[.]com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx/mdbx_fixture_cgo[.]go:' "$go_filtered"; then echo "ERROR: filtered Go coverage profile still contains tagged fixture rows" >&2; return 1; fi
-  python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$go_filtered" "$go_cover_out" || { echo "ERROR: failed to publish Go coverage profile to $go_cover_out" >&2; return 1; }
+  python3 - "$go_raw" "$go_filtered" "$go_cover_out" <<'PY' || return 1
+import os, pathlib, re, sys
+raw_p, flt_p, out_p = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
+fix = "github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx/mdbx_fixture_cgo.go:"
+prod_re = re.compile(r"^github\.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx/([^/:]+)\.go:\d+\.\d+,\d+\.\d+ \d+ \d+$")
+try:
+    raw_lines = raw_p.read_text(encoding="utf-8").splitlines(True)
+    flt_lines = flt_p.read_text(encoding="utf-8").splitlines(True)
+except (OSError, UnicodeDecodeError) as exc:
+    sys.stderr.write(f"ERROR: failed to read Go coverage profile: {exc}\n")
+    sys.exit(1)
+if not flt_lines:
+    sys.stderr.write("ERROR: filtered Go coverage profile is empty\n")
+    sys.exit(1)
+if not re.match(r"^mode:[ \t]+\S", flt_lines[0]):
+    sys.stderr.write("ERROR: filtered Go coverage profile missing mode header\n")
+    sys.exit(1)
+data = flt_lines[1:]
+if not any(ln.strip() for ln in data):
+    sys.stderr.write("ERROR: filtered Go coverage profile has no data rows\n")
+    sys.exit(1)
+if any(ln.startswith(fix) for ln in data):
+    sys.stderr.write("ERROR: filtered Go coverage profile still contains tagged fixture rows\n")
+    sys.exit(1)
+if not raw_lines or flt_lines != [raw_lines[0]] + [ln for ln in raw_lines[1:] if not ln.startswith(fix)]:
+    sys.stderr.write("ERROR: filtered Go coverage profile altered non-fixture rows or counters\n")
+    sys.exit(1)
+has_prod_mdbx = any((m := prod_re.match(ln.rstrip("\r\n"))) and m.group(1) != "mdbx_fixture_cgo" and not m.group(1).endswith("_test") for ln in data)
+if not has_prod_mdbx:
+    sys.stderr.write("ERROR: filtered Go coverage profile missing production internal/mdbx rows\n")
+    sys.exit(1)
+try:
+    os.replace(flt_p, out_p)
+except OSError as exc:
+    sys.stderr.write(f"ERROR: failed to publish Go coverage profile to {out_p}: {exc}\n")
+    sys.exit(1)
+PY
   go_filtered=""; rm -f -- "$go_raw"; go_raw=""
 }
 

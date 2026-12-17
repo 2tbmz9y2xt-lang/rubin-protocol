@@ -236,7 +236,23 @@ jobs:
 
       - name: Classify formal relevance
         id: formal_gate
-        run: python3 tools/ci_formal_relevance.py --job formal
+        env: {GO_ONLY: "${{ needs.policy.outputs.go_only }}", BASE_SHA: "${{ needs.policy.outputs.base_sha }}", HEAD_SHA: "${{ needs.policy.outputs.head_sha }}"}
+        run: |
+          set -euo pipefail
+          case "${GO_ONLY:-}" in
+            true)
+              [[ "${GITHUB_EVENT_NAME:-}" == "pull_request" && "${BASE_SHA:-}" =~ ^[0-9a-f]{40}$ && "${HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || { echo "ERROR: invalid Go-only formal gate metadata" >&2; exit 1; }
+              [[ "$(git rev-parse --verify "${BASE_SHA}^{commit}" 2>/dev/null || true)" == "${BASE_SHA}" && "$(git rev-parse --verify "HEAD^{commit}" 2>/dev/null || true)" == "${HEAD_SHA}" ]] || { echo "ERROR: formal checkout or base commit mismatch" >&2; exit 1; }
+              git merge-base --is-ancestor "${BASE_SHA}" "${HEAD_SHA}" || { echo "ERROR: base commit ${BASE_SHA} is not ancestor of ${HEAD_SHA}" >&2; exit 1; }
+              ref_name="rubin-go-base-$$-${RANDOM}"
+              git update-ref "refs/remotes/origin/${ref_name}" "${BASE_SHA}" 0000000000000000000000000000000000000000
+              trap 'git update-ref -d "refs/remotes/origin/${ref_name}" >/dev/null 2>&1 || true' EXIT
+              [[ "$(git rev-parse --verify "origin/${ref_name}^{commit}" 2>/dev/null || true)" == "${BASE_SHA}" ]] || { echo "ERROR: temporary base ref resolution mismatch" >&2; exit 1; }
+              GITHUB_BASE_REF="${ref_name}" python3 tools/ci_formal_relevance.py --job formal
+              ;;
+            false) python3 tools/ci_formal_relevance.py --job formal ;;
+            *) echo "ERROR: invalid GO_ONLY=${GO_ONLY:-}" >&2; exit 1 ;;
+          esac
 
       - name: Cache Lean toolchain
         if: steps.formal_gate.outputs.run_formal == 'true'
@@ -541,15 +557,19 @@ jobs:
         id: go_fmt
         if: steps.test_gate.outputs.run_test == 'true'
         run: |
+          set -euo pipefail
           cd clients/go
-          test -z "$(gofmt -l .)"
+          out="$(gofmt -l .)" || exit $?
+          [[ -z "${out}" ]] || { printf '%s\n' "${out}" >&2; exit 1; }
 
       - name: Conformance Go fmt
         id: conformance_go_fmt
         if: steps.test_gate.outputs.run_test == 'true'
         run: |
+          set -euo pipefail
           cd conformance
-          test -z "$(gofmt -l .)"
+          out="$(gofmt -l .)" || exit $?
+          [[ -z "${out}" ]] || { printf '%s\n' "${out}" >&2; exit 1; }
 
       - name: Go tests
         id: go_tests
@@ -854,7 +874,23 @@ jobs:
 
       - name: Classify formal relevance
         id: formal_gate
-        run: python3 tools/ci_formal_relevance.py --job formal_refinement
+        env: {GO_ONLY: "${{ needs.policy.outputs.go_only }}", BASE_SHA: "${{ needs.policy.outputs.base_sha }}", HEAD_SHA: "${{ needs.policy.outputs.head_sha }}"}
+        run: |
+          set -euo pipefail
+          case "${GO_ONLY:-}" in
+            true)
+              [[ "${GITHUB_EVENT_NAME:-}" == "pull_request" && "${BASE_SHA:-}" =~ ^[0-9a-f]{40}$ && "${HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || { echo "ERROR: invalid Go-only formal gate metadata" >&2; exit 1; }
+              [[ "$(git rev-parse --verify "${BASE_SHA}^{commit}" 2>/dev/null || true)" == "${BASE_SHA}" && "$(git rev-parse --verify "HEAD^{commit}" 2>/dev/null || true)" == "${HEAD_SHA}" ]] || { echo "ERROR: formal checkout or base commit mismatch" >&2; exit 1; }
+              git merge-base --is-ancestor "${BASE_SHA}" "${HEAD_SHA}" || { echo "ERROR: base commit ${BASE_SHA} is not ancestor of ${HEAD_SHA}" >&2; exit 1; }
+              ref_name="rubin-go-base-$$-${RANDOM}"
+              git update-ref "refs/remotes/origin/${ref_name}" "${BASE_SHA}" 0000000000000000000000000000000000000000
+              trap 'git update-ref -d "refs/remotes/origin/${ref_name}" >/dev/null 2>&1 || true' EXIT
+              [[ "$(git rev-parse --verify "origin/${ref_name}^{commit}" 2>/dev/null || true)" == "${BASE_SHA}" ]] || { echo "ERROR: temporary base ref resolution mismatch" >&2; exit 1; }
+              GITHUB_BASE_REF="${ref_name}" python3 tools/ci_formal_relevance.py --job formal_refinement
+              ;;
+            false) python3 tools/ci_formal_relevance.py --job formal_refinement ;;
+            *) echo "ERROR: invalid GO_ONLY=${GO_ONLY:-}" >&2; exit 1 ;;
+          esac
 
       - name: Cache Lean toolchain
         if: steps.formal_gate.outputs.run_formal == 'true'
