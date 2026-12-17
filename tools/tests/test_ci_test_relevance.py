@@ -35,7 +35,7 @@ def _rev_parse_reply(target: str, head_oid: str, codes: tuple[int, int, int]) ->
 def go_runner(
     payload=b"M\0clients/go/node/a.go\0", *, tree_b: dict[str, str] | None = None, tree_h: dict[str, str] | None = None,
     head_oid: str = HEAD_OID, base_code: int = 0, head_code: int = 0, checkout_code: int = 0,
-    ancestor_code: int = 0, status_code: int = 0, status_out: bytes = b"", diff_code: int = 0,
+    ancestor_code: int = 0, status_code: int = 0, status_out: bytes = b"", diff_code: int = 0, diff_stderr: bytes = b"",
     ls_b_code: int = 0, ls_h_code: int = 0, ls_b_out: bytes | None = None, ls_h_out: bytes | None = None,
 ):
     default_tree = {"clients/go/go.mod": "100644", "conformance/go.mod": "100644", "clients/go/node/a.go": "100644"}
@@ -44,7 +44,7 @@ def go_runner(
     rev_codes = (base_code, head_code, checkout_code)
 
     def run(command, **_kwargs):
-        sub = command[1]
+        sub, err = command[1], b""
         if sub == "rev-parse":
             code, out = _rev_parse_reply(command[-1], head_oid, rev_codes)
         elif sub == "merge-base":
@@ -54,8 +54,8 @@ def go_runner(
         elif sub == "ls-tree":
             code, out = (ls_b_code, b_out) if command[-1] == BASE_OID else (ls_h_code, h_out)
         else:
-            code, out = diff_code, payload
-        return subprocess.CompletedProcess(command, code, out, b"")
+            code, out, err = diff_code, payload, diff_stderr
+        return subprocess.CompletedProcess(command, code, out, err)
 
     return run
 
@@ -117,10 +117,11 @@ class TestRelevanceTests(unittest.TestCase):
         self.assertTrue(self.decision(diff(("M", "docs/readme.md"), ("M", "tools/x.py"))).run_test)
 
     def test_rename_and_copy_check_both_paths(self):
-        for status in ("R100", "C100"):
+        for status in ("R100", "R085", "C100", "C075"):
             for old, new in (("docs/a.md", "tools/a.py"), ("tools/a.py", "docs/a.md")):
                 with self.subTest(status=status, old=old, new=new):
                     self.assertTrue(self.decision(diff((status, old, new))).run_test)
+        self.assertFalse(self.decision(diff(("R090", "docs/a.md", "docs/b.md"))).run_test)
 
     def test_malformed_empty_unknown_and_invalid_records_run(self):
         payloads = (
@@ -241,9 +242,9 @@ class TestGoRouteSelectionTests(unittest.TestCase):
     def test_go_only_and_single_companion_group_select_go_route(self):
         group1 = ("scripts/devnet-smoke.sh", "scripts/test_node_dry_run_parity.sh", "scripts/test_node_storage_lock_parity.sh", "scripts/devnet-go-two-node-full-block.sh")
         group2 = ("conformance/fixtures/CV-MEMPOOL.json", "conformance/fixtures/CHANGELOG.md", "rubin-formal/RubinFormal/Conformance/CVMempoolVectors.lean", "proof_coverage.json", "scripts/ci/run_fuzz_stage2.sh")
-        base_tree = {"clients/go/go.mod": "100644", "conformance/go.mod": "100644", "clients/go/node/mempool.go": "100644", "clients/go/cmd/rubin-node/main.go": "100644", "clients/go/node/old_test.go": "100644", **{p: ("100755" if p.endswith(".sh") else "100644") for p in group1 + group2}}
-        head_tree = {**{k: v for k, v in base_tree.items() if k != "clients/go/node/old_test.go"}, "conformance/helper.go": "100644"}
-        cases = (("pull_request", diff(("M", "clients/go/node/mempool.go"))), ("pull_request", diff(("M", "clients/go/cmd/rubin-node/main.go"))), ("pull_request", diff(("A", "conformance/helper.go"))), ("pull_request", diff(("D", "clients/go/node/old_test.go"))), ("local_candidate", diff(("M", "clients/go/node/mempool.go"))), ("pull_request", diff(("M", "clients/go/node/mempool.go"), ("M", "scripts/devnet-smoke.sh"), ("M", "scripts/test_node_dry_run_parity.sh"))), ("pull_request", diff(("M", "clients/go/node/mempool.go"), ("M", "conformance/fixtures/CV-MEMPOOL.json"), ("M", "conformance/fixtures/CHANGELOG.md"))), *(("pull_request", diff(("M", "clients/go/node/mempool.go"), ("M", p))) for p in group1 + group2))
+        base_tree = {"clients/go/go.mod": "100644", "conformance/go.mod": "100644", "clients/go/node/mempool.go": "100644", "clients/go/cmd/rubin-node/main.go": "100644", "clients/go/node/old_test.go": "100644", "clients/go/node/ren_old.go": "100644", **{p: ("100755" if p.endswith(".sh") else "100644") for p in group1 + group2}}
+        head_tree = {**{k: v for k, v in base_tree.items() if k not in {"clients/go/node/old_test.go", "clients/go/node/ren_old.go"}}, "conformance/helper.go": "100644", "clients/go/node/ren_new.go": "100644"}
+        cases = (("pull_request", diff(("M", "clients/go/node/mempool.go"))), ("pull_request", diff(("M", "clients/go/cmd/rubin-node/main.go"))), ("pull_request", diff(("A", "conformance/helper.go"))), ("pull_request", diff(("D", "clients/go/node/old_test.go"))), ("local_candidate", diff(("M", "clients/go/node/mempool.go"))), ("pull_request", diff(("M", "clients/go/node/mempool.go"), ("M", "scripts/devnet-smoke.sh"), ("M", "scripts/test_node_dry_run_parity.sh"))), ("pull_request", diff(("M", "clients/go/node/mempool.go"), ("M", "conformance/fixtures/CV-MEMPOOL.json"), ("M", "conformance/fixtures/CHANGELOG.md"))), *(("pull_request", diff(("M", "clients/go/node/mempool.go"), ("M", p))) for p in group1 + group2), ("pull_request", diff(("R100", "clients/go/node/ren_old.go", "clients/go/node/ren_new.go"))), ("pull_request", diff(("R085", "clients/go/node/ren_old.go", "clients/go/node/ren_new.go"))), ("pull_request", diff(("C075", "clients/go/node/mempool.go", "clients/go/node/ren_new.go"))))
         for event, payload in cases:
             with self.subTest(event=event, payload=payload):
                 res = subject.decide_go_route(event, BASE_OID, HEAD_OID, go_runner(payload, tree_b=base_tree, tree_h=head_tree), lambda _p: False)
@@ -374,6 +375,36 @@ class TestGoRouteSelectionTests(unittest.TestCase):
             self.assertEqual((p_copy.returncode, out_copy.read_text(encoding="utf-8") if out_copy.exists() else "", p_ren.returncode, out_file.read_text(encoding="utf-8") if out_file.exists() else ""), (0, "go_only=false\n", 0, "go_only=false\n"), p_copy.stderr + p_ren.stderr)
             with redirect_stdout(io.StringIO()):
                 self.assertTrue(subject.decide("pull_request", base, runner(b"invalid"), lambda _p: False).run_test)
+
+    def test_incomplete_rename_or_copy_detection_selects_dual(self):
+        warnings = (b"warning: inexact rename detection skipped.\n", b"warning: skipped due to too many files.\n", b"warning: set diff.renameLimit higher.\n", b"warning: copy detection skipped.\n")
+        for warn in warnings:
+            with self.subTest(warn=warn):
+                res = subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(diff_stderr=warn), lambda _p: False)
+                self.assertEqual((res.valid, res.go_only, res.reason), (True, False, "incomplete rename/copy detection uses dual route"))
+        err_res = subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(diff_code=1, diff_stderr=warnings[0]), lambda _p: False)
+        self.assertEqual((err_res.valid, err_res.go_only), (False, False))
+        ok_res = subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(diff_stderr=b"warning: CRLF will be replaced by LF in clients/go/node/a.go.\n"), lambda _p: False)
+        self.assertEqual((ok_res.valid, ok_res.go_only, ok_res.reason, ok_res.path_count), (True, True, "eligible Go-only diff", 2))
+        script = Path(__file__).resolve().parents[1] / "ci_test_relevance.py"
+        with tempfile.TemporaryDirectory() as td:
+            repo, out_lim, out_ok = Path(td) / "repo", Path(td) / "lim.out", Path(td) / "ok.out"
+            git_run(Path(td), "init", "-q", str(repo))
+            commit_file(repo, "clients/go/go.mod", "module example.com/go\n", "mod")
+            for idx in (1, 2, 3):
+                base = commit_file(repo, f"clients/go/node/d{idx}.go", f"package node\nfunc d{idx}() int {{ return {idx * 111111} }}\n", f"d{idx}")
+            git_run(repo, "rm", "clients/go/node/d1.go", "clients/go/node/d2.go", "clients/go/node/d3.go")
+            (repo / "clients/go/node").mkdir(parents=True, exist_ok=True)
+            for idx in (1, 2, 3):
+                (repo / "clients/go/node" / f"n{idx}.go").write_text(f"package node\nfunc n{idx}() int {{ return {idx * 111111 + 1} }}\n", encoding="utf-8")
+            git_run(repo, "add", "clients/go/node/n1.go", "clients/go/node/n2.go", "clients/go/node/n3.go")
+            git_run(repo, "commit", "-m", "replace three go files")
+            env = {**os.environ, "GITHUB_EVENT_NAME": "pull_request", "RUBIN_TEST_RELEVANCE_BASE_SHA": base, "RUBIN_TEST_RELEVANCE_HEAD_SHA": git_run(repo, "rev-parse", "HEAD")}
+            git_run(repo, "config", "diff.renameLimit", "1")
+            p_lim = subprocess.run([sys.executable, "-I", str(script), "--go-route"], cwd=repo, env={**env, "GITHUB_OUTPUT": str(out_lim)}, capture_output=True, text=True, check=False)
+            git_run(repo, "config", "diff.renameLimit", "100")
+            p_ok = subprocess.run([sys.executable, "-I", str(script), "--go-route"], cwd=repo, env={**env, "GITHUB_OUTPUT": str(out_ok)}, capture_output=True, text=True, check=False)
+            self.assertEqual((p_lim.returncode, out_lim.read_text(encoding="utf-8") if out_lim.exists() else "", "incomplete rename/copy detection uses dual route" in p_lim.stdout, p_ok.returncode, out_ok.read_text(encoding="utf-8") if out_ok.exists() else ""), (0, "go_only=false\n", True, 0, "go_only=true\n"), p_lim.stderr + p_ok.stderr)
 
 
 if __name__ == "__main__":

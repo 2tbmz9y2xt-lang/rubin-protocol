@@ -4,10 +4,10 @@ set -euo pipefail
 [[ $# -le 1 ]] || { echo "ERROR: usage: $0 [repo_root]" >&2; exit 2; }
 case "${RUBIN_GO_ONLY:-}" in "") go_only=0 ;; 1) go_only=1 ;; *) printf 'ERROR: invalid RUBIN_GO_ONLY value: %s\n' "${RUBIN_GO_ONLY}" >&2; exit 2 ;; esac
 [[ $# -eq 0 || ( -n "${1:-}" && "${1:-}" != -* && -d "${1:-}" ) ]] || { echo "ERROR: invalid repository root argument: ${1:-}" >&2; exit 2; }
-repo_root="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
-repo_root="$(cd "$repo_root" && pwd)"
-go_cover_out="${GO_COVER_OUT-$repo_root/clients/go/coverage.out}"
-rust_lcov_out="${RUST_LCOV_OUT-$repo_root/clients/rust/lcov.info}"
+repo_root="${1:-$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)}"
+repo_root="$(CDPATH='' cd -- "$repo_root" && pwd)"
+go_cover_out="${GO_COVER_OUT:-$repo_root/clients/go/coverage.out}"
+rust_lcov_out="${RUST_LCOV_OUT:-$repo_root/clients/rust/lcov.info}"
 check_target() {
   local label="$1" target="$2" base
   [[ -n "$target" && "$target" != */ && "$target" != *$'\n'* ]] || { echo "ERROR: invalid ${label} destination: ${target:-<empty>}" >&2; return 2; }
@@ -26,8 +26,8 @@ canonical_path() {
     if [[ "$seg" == ".." ]]; then [[ -d "$cur" || ( ! -e "$cur" && ! -L "$cur" ) ]] || return 1; cur="${cur%/*}"; [[ -n "$cur" ]] || cur="/"; continue; fi
     if [[ "$cur" == "/" ]]; then cur="/$seg"; else cur="$cur/$seg"; fi
     if [[ "$i" -lt "$last" ]]; then
-      if [[ -d "$cur" ]]; then cur="$(cd -P -- "$cur" && pwd -P)" || return 1; elif [[ -e "$cur" || -L "$cur" ]]; then return 1; fi
-    elif [[ -d "$cur" && ! -L "$cur" ]]; then cur="$(cd -P -- "$cur" && pwd -P)" || return 1; fi
+      if [[ -d "$cur" ]]; then cur="$(CDPATH='' cd -P -- "$cur" && pwd -P)" || return 1; elif [[ -e "$cur" || -L "$cur" ]]; then return 1; fi
+    elif [[ -d "$cur" && ! -L "$cur" ]]; then cur="$(CDPATH='' cd -P -- "$cur" && pwd -P)" || return 1; fi
   done
   printf '%s\n' "$cur"
 }

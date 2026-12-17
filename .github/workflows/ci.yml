@@ -106,19 +106,19 @@ jobs:
         env: {GO_ONLY: "${{ steps.go_route.outputs.go_only }}", GO_ROUTE_BASE_SHA: "${{ steps.go_route.outputs.base_sha }}", EVENT_NAME: "${{ github.event_name }}", BASE_REF: "${{ github.base_ref }}", EVENT_BEFORE: "${{ github.event.before }}"}
         run: |
           set -euo pipefail
-          if [[ "${GO_ONLY}" == "true" ]]; then
-            base_ref="${GO_ROUTE_BASE_SHA}"
-          elif [[ "${EVENT_NAME}" == "pull_request" ]]; then
-            base_ref="origin/${BASE_REF}"
-          else
-            base_ref="${EVENT_BEFORE}"
-          fi
-          verify_changed="$(git diff --name-only "${base_ref}"..HEAD -- \
-            clients/go/consensus/verify_sig_openssl.go \
-            clients/rust/crates/rubin-consensus/src/verify_sig_openssl.rs || true)"
-          tooling_changed="$(git diff --name-only "${base_ref}"..HEAD -- \
-            .github/workflows/ci.yml \
-            tools/check_consensus_openssl_isolation.py || true)"
+          case "${GO_ONLY:-}" in
+            true)
+              [[ "${GO_ROUTE_BASE_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || { echo "ERROR: invalid GO_ROUTE_BASE_SHA=${GO_ROUTE_BASE_SHA:-<empty>}" >&2; exit 1; }
+              if ! actual_base="$(git rev-parse --verify "${GO_ROUTE_BASE_SHA}^{commit}")" || [[ "${actual_base}" != "${GO_ROUTE_BASE_SHA}" ]]; then echo "ERROR: base commit unavailable: ${GO_ROUTE_BASE_SHA}" >&2; exit 1; fi
+              git merge-base --is-ancestor "${GO_ROUTE_BASE_SHA}" HEAD || { echo "ERROR: base commit ${GO_ROUTE_BASE_SHA} is not ancestor of HEAD" >&2; exit 1; }
+              verify_changed="$(git diff --name-only "${GO_ROUTE_BASE_SHA}"..HEAD -- clients/go/consensus/verify_sig_openssl.go clients/rust/crates/rubin-consensus/src/verify_sig_openssl.rs)"
+              tooling_changed="$(git diff --name-only "${GO_ROUTE_BASE_SHA}"..HEAD -- .github/workflows/ci.yml tools/check_consensus_openssl_isolation.py)" ;;
+            false)
+              if [[ "${EVENT_NAME:-}" == "pull_request" ]]; then base_ref="origin/${BASE_REF:-}"; else base_ref="${EVENT_BEFORE:-}"; fi
+              verify_changed="$(git diff --name-only "${base_ref}"..HEAD -- clients/go/consensus/verify_sig_openssl.go clients/rust/crates/rubin-consensus/src/verify_sig_openssl.rs || true)"
+              tooling_changed="$(git diff --name-only "${base_ref}"..HEAD -- .github/workflows/ci.yml tools/check_consensus_openssl_isolation.py || true)" ;;
+            *) echo "ERROR: invalid GO_ONLY=${GO_ONLY:-<empty>}" >&2; exit 1 ;;
+          esac
           if [[ -n "${verify_changed}" ]]; then
             python3 tools/check_consensus_openssl_isolation.py \
               clients/go/consensus/verify_sig_openssl.go \
@@ -799,7 +799,7 @@ jobs:
           cat "${list_out}"; [[ "${rc}" -eq 0 ]] || exit "${rc}"
 
           python3 - "${list_out}" <<'PY'
-          import os, re, sys
+          import os, sys, unicodedata
           from pathlib import Path
           required = ("TestTreeRootReadCandidate", "TestTreeRootReadConcurrentEvidenceRaceV1", "TestTreeRootReadConcurrentExpiryV1", "TestTreeRootReadExpiredReaderV1", "TestTreeRootReadFailurePreservationV1", "TestTreeRootReadGenesisV1", "TestTreeRootReadOutcomeV1", "TestTreeRootReadRecordBoundaryV1", "TestTreeRootReadV1")
           pkg = "github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx"
@@ -809,7 +809,7 @@ jobs:
           if not (footer == f"ok  \t{pkg}" or footer.startswith(f"ok  \t{pkg}\t")): raise SystemExit(f"MDBX test discovery missing package footer: {footer!r}")
           discovered = []
           for line in lines[:-1]:
-              if not re.fullmatch(r"TestTreeRootRead[A-Za-z0-9_]*", line) or line in discovered: raise SystemExit(f"MDBX test discovery invalid or duplicate entry: {line!r}")
+              if not line.startswith("TestTreeRootRead") or not all(c == "_" or unicodedata.category(c)[0] == "L" or unicodedata.category(c) == "Nd" for c in line) or line in discovered: raise SystemExit(f"MDBX test discovery invalid or duplicate entry: {line!r}")
               discovered.append(line)
           missing = [name for name in required if name not in discovered]
           with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as out:

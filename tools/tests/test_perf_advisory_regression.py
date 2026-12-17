@@ -8,6 +8,7 @@ import os
 import subprocess  # nosec B404
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -35,6 +36,10 @@ def load_module(path: Path, name: str):
 
 def _nested_go_doc(depth: int) -> str:
     return '{"suite":"go","metrics":{"BenchmarkMempoolAddTx":{"ns_per_op":100.0},"BenchmarkMempoolRelayMetadata":{"ns_per_op":100.0},"BenchmarkCloneChainState":{"ns_per_op":100.0}},"pad":' + '{"a":' * (depth - 1) + "1" + "}" * (depth - 1) + "}"
+
+
+def _reject_const(tok: str) -> None:
+    raise AssertionError(tok)
 
 
 class RuntimePerfAdvisoryTests(unittest.TestCase):
@@ -1084,6 +1089,11 @@ class RuntimePerfAdvisoryTests(unittest.TestCase):
                 out = root / f"out_{needle}_{h_dir.name}"
                 proc = self._run_cli(COMPARE, ["--base-dir", str(b_dir), "--head-dir", str(h_dir), "--summary", str(out / "s.md"), "--output", str(out / "d.json")], go_only=go_only)
                 self.assertEqual((proc.returncode, (out / "d.json").exists(), needle in proc.stderr), (2, False, True))
+            for tag, b_dir, h_dir in (("missing_base", root / "missing_base", head), ("missing_head", base, root / "missing_head")):
+                out = root / f"out_{tag}"
+                proc = self._run_cli(COMPARE, ["--base-dir", str(b_dir), "--head-dir", str(h_dir), "--summary", str(out / "s.md"), "--output", str(out / "d.json")], go_only="1")
+                doc = json.loads((out / "d.json").read_text(encoding="utf-8"), parse_constant=_reject_const)
+                self.assertEqual((proc.returncode, "Traceback" in proc.stderr, doc["advisory_status"], "missing artifact" in "\n".join(doc["input_issues"])), (0, False, "no_data", True), proc.stderr)
 
     def test_go_only_trend_excludes_rust_and_rejects_invalid_profile(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1107,8 +1117,6 @@ class RuntimePerfAdvisoryTests(unittest.TestCase):
             self.assertEqual((proc_miss.returncode, doc_miss["source_runs"][0]["missing_suites"], doc_miss["source_runs"][0]["invalid_suites"]), (0, ["go"], []))
             proc_bad, bad_j, _ = run_trend("bad", "bogus")
             self.assertEqual((proc_bad.returncode, bad_j.exists(), "RUBIN_GO_ONLY" in proc_bad.stderr), (2, False, True))
-            def _reject_const(tok: str):
-                raise AssertionError(tok)
             bad_docs = (*((f"inv_{i}", '{"suite":"go","metrics":{"BenchmarkMempoolAddTx":{"ns_per_op":' + v + '}}}', None, "") for i, v in enumerate(("NaN", '"NaN"', "1e309", "1" + "0" * 309, "true", "-1.0", "{}"))), ("inv_dup", '{"suite":"go","metrics":{"BenchmarkMempoolAddTx":{"ns_per_op":100.0,"ns_per_op":110.0}}}', None, ""), ("inv_neg", '{"suite":"go","metrics":{"BenchmarkMempoolAddTx":{"ns_per_op":100.0,"b_per_op":-1.0}}}', None, ""), ("inv_sk", '{"suite":"go","metrics":{"\\ud800":{"ns_per_op":100.0}}}', None, ""), ("inv_sd", '{"suite":"go","metrics":{"\\ud800":1,"\\ud800":2}}', None, ""), ("inv_mix", '{"suite":"go","metrics":{"BenchmarkCloneChainState":{"ns_per_op":100.0},"BenchmarkMempoolAddTx":{"ns_per_op":-1.0}}}', None, ""), ("inv_big_int", '{"suite":"go","metrics":{"BenchmarkMempoolAddTx":{"ns_per_op":' + ("1" + "0" * 5000) + '}}}', {"PYTHONINTMAXSTRDIGITS": "0"}, "4300 digits"))
             for tag, raw_doc, extra_env, needle in bad_docs:
                 with self.subTest(bad_trend=tag):
@@ -1148,6 +1156,71 @@ class RuntimePerfAdvisoryTests(unittest.TestCase):
                     p_cl, j_cl, _ = run_trend(f"dual_cl_{idx}", "")
                     d_cl = json.loads(j_cl.read_text(encoding="utf-8"), parse_constant=_reject_const)
                     self.assertEqual((p_cl.returncode, "Traceback" in p_cl.stderr, "combined_load" in d_cl["suites"], "combined_load" in d_cl["source_runs"][0]["suites_present"], "combined_load" in [x["suite"] for x in d_cl["source_runs"][0]["invalid_suites"]], sorted(d_cl["suites"])), (0, False, False, False, True, ["go", "rust"]), p_cl.stderr)
+
+    def test_unterminated_escaped_quote_json_rejected_linearly(self):
+        payload, depth65_after_bs = '"\\' * 10000, '{"suite":"go","note":"\\\\","pad":' + '{"a":' * 64 + "1" + "}" * 64 + "}"
+        in_str_braces = '{"suite":"go","note":"\\"' + "{" * 70 + '","metrics":{"BenchmarkMempoolAddTx":{"ns_per_op":100.0},"BenchmarkMempoolRelayMetadata":{"ns_per_op":100.0},"BenchmarkCloneChainState":{"ns_per_op":100.0}}}'
+        with tempfile.TemporaryDirectory() as td:
+            root, base, head = Path(td), Path(td) / "base", Path(td) / "head"
+            base.mkdir()
+            head.mkdir()
+            (base / "go_metrics.json").write_text(in_str_braces, encoding="utf-8")
+            (head / "go_metrics.json").write_text(payload, encoding="utf-8")
+            t0 = time.monotonic()
+            c_doc = self.run_compare(base, head, root / "cmp", go_only="1")
+            cmp_elapsed, out_j, t1 = time.monotonic() - t0, root / "trend.json", time.monotonic()
+            t_proc = self._run_cli(TREND, ["--run-dir", str(head), "--output", str(out_j), "--summary", str(root / "trend.md")], go_only="1")
+            trend_elapsed, t_doc = time.monotonic() - t1, json.loads(out_j.read_text(encoding="utf-8"), parse_constant=_reject_const)
+            (head / "go_metrics.json").write_text(depth65_after_bs, encoding="utf-8")
+            d_doc, d65_j = self.run_compare(base, head, root / "d65", go_only="1"), root / "d65_trend.json"
+            td65_proc = self._run_cli(TREND, ["--run-dir", str(head), "--output", str(d65_j), "--summary", str(root / "d65_trend.md")], go_only="1")
+            td65_doc = json.loads(d65_j.read_text(encoding="utf-8"), parse_constant=_reject_const)
+            (head / "go_metrics.json").write_text(in_str_braces, encoding="utf-8")
+            ok_doc, ok_j = self.run_compare(base, head, root / "ok", go_only="1"), root / "ok_trend.json"
+            tok_proc = self._run_cli(TREND, ["--run-dir", str(head), "--output", str(ok_j), "--summary", str(root / "ok_trend.md")], go_only="1")
+            tok_doc = json.loads(ok_j.read_text(encoding="utf-8"), parse_constant=_reject_const)
+        inv, inv65 = t_doc["source_runs"][0]["invalid_suites"], td65_doc["source_runs"][0]["invalid_suites"]
+        self.assertEqual((c_doc["advisory_status"], "malformed JSON" in "\n".join(c_doc["input_issues"]), cmp_elapsed < 1.0, t_proc.returncode, t_doc["suites"], len(inv), "malformed metric JSON" in inv[0]["reason"], trend_elapsed < 1.0), ("no_data", True, True, 0, {}, 1, True, True), f"cmp={cmp_elapsed:.3f}s trend={trend_elapsed:.3f}s")
+        self.assertEqual((d_doc["advisory_status"], "nesting depth" in "\n".join(d_doc["input_issues"]), ok_doc["advisory_status"], ok_doc["input_issues"]), ("no_data", True, "pass", []))
+        self.assertEqual((td65_proc.returncode, td65_doc["suites"], len(inv65), "nesting depth" in inv65[0]["reason"] if inv65 else False), (0, {}, 1, True), td65_proc.stderr)
+        self.assertEqual((tok_proc.returncode, tok_doc["source_runs"][0]["suites_present"], tok_doc["source_runs"][0]["invalid_suites"], "go" in tok_doc["suites"]), (0, ["go"], [], True), tok_proc.stderr)
+        big_payload = '"\\' * 20000
+        cmp_mod, tr_mod = load_module(COMPARE, "cmp_depth_lin"), load_module(TREND, "tr_depth_lin")
+        t_cmp = time.monotonic()
+        cmp_mod._check_json_depth(big_payload)
+        cmp_lin = time.monotonic() - t_cmp
+        t_tr = time.monotonic()
+        tr_mod._check_json_depth(big_payload)
+        tr_lin = time.monotonic() - t_tr
+        self.assertEqual((cmp_lin < 0.05, tr_lin < 0.05), (True, True), f"cmp_lin={cmp_lin:.4f}s tr_lin={tr_lin:.4f}s")
+
+    def test_array_depth_boundaries_enforced_in_compare_and_trend(self):
+        metrics_tail = ',"metrics":{"BenchmarkMempoolAddTx":{"ns_per_op":100.0},"BenchmarkMempoolRelayMetadata":{"ns_per_op":100.0},"BenchmarkCloneChainState":{"ns_per_op":100.0}}}'
+        arr64 = '{"suite":"go","pad":' + "[" * 63 + "0" + "]" * 63 + metrics_tail
+        arr65 = '{"suite":"go","pad":' + "[" * 64 + "0" + "]" * 64 + metrics_tail
+        flat70 = '{"suite":"go","pad":[' + "[]," * 69 + "[]]" + metrics_tail
+        with tempfile.TemporaryDirectory() as td:
+            root, base, head = Path(td), Path(td) / "base", Path(td) / "head"
+            base.mkdir()
+            head.mkdir()
+            (base / "go_metrics.json").write_text(arr64, encoding="utf-8")
+            cases = (("arr64", arr64, True), ("arr65", arr65, False), ("flat70", flat70, True))
+            for tag, raw, expect_ok in cases:
+                with self.subTest(case=tag):
+                    (head / "go_metrics.json").write_text(raw, encoding="utf-8")
+                    cmp_out, tr_j, tr_m = root / f"cmp_{tag}", root / f"tr_{tag}.json", root / f"tr_{tag}.md"
+                    c_proc = self._run_cli(COMPARE, ["--base-dir", str(base), "--head-dir", str(head), "--summary", str(cmp_out / "s.md"), "--output", str(cmp_out / "d.json")], go_only="1")
+                    c_doc = json.loads((cmp_out / "d.json").read_text(encoding="utf-8"), parse_constant=_reject_const)
+                    t_proc = self._run_cli(TREND, ["--run-dir", str(head), "--output", str(tr_j), "--summary", str(tr_m)], go_only="1")
+                    t_doc = json.loads(tr_j.read_text(encoding="utf-8"), parse_constant=_reject_const)
+                    run0 = t_doc["source_runs"][0]
+                    inv = run0["invalid_suites"]
+                    if expect_ok:
+                        self.assertEqual((c_proc.returncode, c_doc["advisory_status"], c_doc["input_issues"]), (0, "pass", []), c_proc.stderr)
+                        self.assertEqual((t_proc.returncode, run0["suites_present"], inv, "go" in t_doc["suites"]), (0, ["go"], [], True), t_proc.stderr)
+                    else:
+                        self.assertEqual((c_proc.returncode, c_doc["advisory_status"], "nesting depth" in "\n".join(c_doc["input_issues"])), (0, "no_data", True), c_proc.stderr)
+                        self.assertEqual((t_proc.returncode, t_doc["suites"], len(inv), "nesting depth" in inv[0]["reason"] if inv else False), (0, {}, 1, True), t_proc.stderr)
 
 
 if __name__ == "__main__":

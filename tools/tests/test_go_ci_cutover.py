@@ -8,6 +8,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -22,7 +23,8 @@ _NEED_YAML = unittest.skipUnless(yaml is not None, "PyYAML is required for workf
 REPO_ROOT = Path(__file__).resolve().parents[2]
 _WF = REPO_ROOT / ".github" / "workflows"
 CI_WORKFLOW, COVERAGE_WORKFLOW, PERF_WORKFLOW, CODEQL_WORKFLOW, DEPSUB_WORKFLOW = (_WF / n for n in ("ci.yml", "codacy-coverage.yml", "runtime-perf-guardrails.yml", "codeql.yml", "dependency-submission.yml"))
-COVERAGE_SCRIPT, PERF_SUITE, SELECTOR_PATH, LEGACY_SELECTOR_BLOB = REPO_ROOT / "scripts/run-codacy-coverage.sh", REPO_ROOT / "scripts/runtime_perf/run_runtime_perf_suite.sh", REPO_ROOT / "tools/ci_test_relevance.py", "c2de2ecc28f7a693dd382d7eb2fe92a8e279ab12"
+COVERAGE_SCRIPT, PERF_SUITE, COMPARE_PERF, SELECTOR_PATH, LEGACY_SELECTOR_BLOB = REPO_ROOT / "scripts/run-codacy-coverage.sh", REPO_ROOT / "scripts/runtime_perf/run_runtime_perf_suite.sh", REPO_ROOT / "scripts/runtime_perf/compare_runtime_perf.py", REPO_ROOT / "tools/ci_test_relevance.py", "c2de2ecc28f7a693dd382d7eb2fe92a8e279ab12"
+GO_PERF_BENCHMARKS = ("BenchmarkMempoolAddTx", "BenchmarkMempoolRelayMetadata", "BenchmarkMinerBuildContext", "BenchmarkCloneChainState", "BenchmarkCopyUtxoSet", "BenchmarkConnectBlockWithSuiteContext", "BenchmarkConnectBlockParallelSigsWithSuiteContext")
 
 SEVEN_JOBS, MDBX_REQUIRED, NODE_RACE_REQUIRED = ("policy", "security_ai", "formal", "test", "formal_refinement", "conformance_fixtures_drift", "go_race_node"), ("TestTreeRootReadCandidate", "TestTreeRootReadConcurrentEvidenceRaceV1", "TestTreeRootReadConcurrentExpiryV1", "TestTreeRootReadExpiredReaderV1", "TestTreeRootReadFailurePreservationV1", "TestTreeRootReadGenesisV1", "TestTreeRootReadOutcomeV1", "TestTreeRootReadRecordBoundaryV1", "TestTreeRootReadV1"), ("TestMempoolAddTxWaitsForChainStateWriter", "TestMempoolAddTxRejectsWhenWriterInvalidatesSnapshotBeforeAdmission", "TestMempoolAddTxWaitsForPolicyWriterBeforeSnapshot", "TestApplyBlockWithReorgRequeuesDisconnectedTransactionsIntoMempool", "TestApplyBlockWithReorgRollbackRestoresMempoolAfterPersistFailure")
 MDBX_TAGGED, POLICY_STEPS, FORMAL_STEPS = MDBX_REQUIRED + ("TestTreeRootReadFaultV1",), ("go_route", "sensitive_files", "pv_doc", "mainnet_genesis", "keygen_profile", "legacy_exposure", "openssl_cve", "tools_tests", "consensus_openssl"), ("lean_checks", "formal_coverage", "formal_bridge", "formal_claims", "formal_risk", "map_determinism")
@@ -97,6 +99,8 @@ def _setup_origin_route_repo(td: str, selector_bytes: bytes | None = None) -> tu
     return repo, base_sha, head_go, head_mix, merge_sha
 def _ndjson_passes(names: tuple[str, ...]) -> str:
     return "\n".join(json.dumps({"Action": "pass", "Test": name}, separators=(",", ":"), allow_nan=False) for name in names) + "\n"
+def _go_bench_lines(names: tuple[str, ...], ns: float = 100.0) -> str:
+    return "\n".join(f"{name}-8 1 {ns:.1f} ns/op 10 B/op 1 allocs/op" for name in names)
 def _outcome(active: bool) -> str:
     return "success" if active else "skipped"
 def _default_steps(job: str, *, go_only: bool, run_formal: bool, run_test: bool, relay_trusted: bool, cargo_hit: bool) -> tuple[dict[str, str], dict[str, str]]:
@@ -255,10 +259,10 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
         list_script, pkg_footer = _step_by_id(self.doc, "go_race_node", "mdbx_list")["run"], "ok  \tgithub.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx\t0.01s\n"
         with tempfile.TemporaryDirectory() as td:
             repo, meta, _, _ = self._make_meta_and_repo(td, go_only=True)
-            argv_log, out_ok, kv_v1, ten_tests = Path(td) / "argv.log", Path(td) / "list_ok.out", {}, MDBX_REQUIRED + ("TestTreeRootReadExtra",)
+            argv_log, out_ok, kv_v1, ten_tests = Path(td) / "argv.log", Path(td) / "list_ok.out", {}, MDBX_REQUIRED + ("TestTreeRootReadExtra", "TestTreeRootReadΩ", "TestTreeRootRead_Extra_2")
             _write_exec(repo / "scripts" / "dev-env.sh", f'#!/usr/bin/env bash\nprintf "DEV_ENV|%s|%s|%s\\n" "${{RUBIN_GO_ONLY:-UNSET}}" "${{RUBIN_P2P_INTEROP:-UNSET}}" "$*" >> "{argv_log}"\nprintf "%s" "${{STUB_OUT:-}}"\nexit "${{STUB_RC:-0}}"\n')
             argv_log.write_text("", encoding="utf-8")
-            self.assertEqual((_run_bash(list_script, cwd=repo, env={**os.environ, "RUBIN_GO_ONLY": "1", "RUBIN_P2P_INTEROP": "1", "GITHUB_OUTPUT": str(out_ok), "STUB_OUT": "\n".join(ten_tests) + "\n" + pkg_footer}).returncode, _parse_kv_output(out_ok)["has_all_required"], argv_log.read_text(encoding="utf-8").splitlines()), (0, "true", ["DEV_ENV|UNSET|UNSET|--go -- go -C clients/go test -count=1 -race -run ^$ -list ^TestTreeRootRead ./internal/mdbx"]))
+            self.assertEqual((_run_bash(list_script, cwd=repo, env={**os.environ, "RUBIN_GO_ONLY": "1", "RUBIN_P2P_INTEROP": "1", "GITHUB_OUTPUT": str(out_ok), "STUB_OUT": "\n".join(ten_tests) + "\n" + pkg_footer}).returncode, (kv_ok := _parse_kv_output(out_ok))["has_all_required"], kv_ok["discovered_tests"], argv_log.read_text(encoding="utf-8").splitlines()), (0, "true", ",".join(sorted(ten_tests)), ["DEV_ENV|UNSET|UNSET|--go -- go -C clients/go test -count=1 -race -run ^$ -list ^TestTreeRootRead ./internal/mdbx"]))
             for idx, omitted in enumerate(MDBX_REQUIRED):
                 with self.subTest(omitted=omitted):
                     out_m, subset = Path(td) / f"miss_{idx}.out", tuple(n for n in MDBX_REQUIRED if n != omitted) + ("TestTreeRootReadExtra",)
@@ -269,15 +273,38 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
                         kv_v1 = kv_m
             val_proc = _run_bash(self.validator_script, cwd=repo, env=_build_validator_env(self.doc, repo, meta, go_only=True, step_overrides={"go_race_node": {"mdbx_race": "skipped"}}, extra_overrides={"go_race_node": {"mdbx_has_all_required": kv_v1["has_all_required"], "mdbx_missing_tests": kv_v1["missing_tests"], "mdbx_discovered_tests": kv_v1["discovered_tests"]}}))
             self.assertEqual((val_proc.returncode, "mdbx_race" in val_proc.stderr, "TestTreeRootReadV1" in val_proc.stderr), (1, True, True))
-            for idx, (bad_stub, bad_rc, needle) in enumerate((("", "0", "empty or incomplete"), (pkg_footer, "0", "empty or incomplete"), ("\n".join(ten_tests) + "\n", "0", "missing package footer"), ("TestTreeRootReadV1\nok  \tother/pkg\t0.01s\n", "0", "missing package footer"), ("TestTreeRootReadV1\nTestTreeRootReadV1\n" + pkg_footer, "0", "invalid or duplicate entry"), ("garbage\n" + pkg_footer, "0", "invalid or duplicate entry"), ("", "1", ""))):
+            for has_req, miss_val in (("false", ""), ("", ""), ("true", "TestTreeRootReadV1")):
+                with self.subTest(mdbx_has_all_required=has_req, mdbx_missing_tests=miss_val):
+                    proc_iso = _run_bash(self.validator_script, cwd=repo, env=_build_validator_env(self.doc, repo, meta, go_only=True, step_overrides={"go_race_node": {"mdbx_race": "success"}}, extra_overrides={"go_race_node": {"mdbx_has_all_required": has_req, "mdbx_missing_tests": miss_val, "mdbx_discovered_tests": ",".join(MDBX_REQUIRED)}}))
+                    self.assertEqual((proc_iso.returncode, "missing required MDBX tests" in proc_iso.stderr), (1, True), proc_iso.stderr)
+            for idx, (bad_stub, bad_rc, needle) in enumerate((("", "0", "empty or incomplete"), (pkg_footer, "0", "empty or incomplete"), ("\n".join(ten_tests) + "\n", "0", "missing package footer"), ("TestTreeRootReadV1\nok  \tother/pkg\t0.01s\n", "0", "missing package footer"), ("TestTreeRootReadV1\nTestTreeRootReadV1\n" + pkg_footer, "0", "invalid or duplicate entry"), ("garbage\n" + pkg_footer, "0", "invalid or duplicate entry"), ("TestTreeRootRead-bad\n" + pkg_footer, "0", "invalid or duplicate entry"), ("TestTreeRootRead/sub\n" + pkg_footer, "0", "invalid or duplicate entry"), ("", "1", ""))):
                 with self.subTest(bad_list=idx):
                     bad_out = Path(td) / f"bad_{idx}.out"
                     proc = _run_bash(list_script, cwd=repo, env={**os.environ, "GITHUB_OUTPUT": str(bad_out), "STUB_OUT": bad_stub, "STUB_RC": bad_rc})
                     self.assertEqual((proc.returncode != 0, needle in proc.stderr, bad_out.exists()), (True, True, False))
 
+    def _check_one_ndjson_verifier(self, ws: Path, argv_log: Path, script: str, base_e: dict[str, str], full_set: tuple[str, ...], expected: str) -> None:
+        argv_log.write_text("", encoding="utf-8")
+        prefix = _ndjson_passes(full_set)
+        rc_ok, got_argv = _run_bash(script, cwd=ws, env={**base_e, "STUB_OUT": prefix}).returncode, argv_log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual((rc_ok, got_argv, _run_bash(script, cwd=ws, env={**base_e, "STUB_OUT": prefix, "STUB_RC": "1"}).returncode), (0, [expected], 1))
+        bad_streams = (
+            *((f"omit:{o}", _ndjson_passes(tuple(n for n in full_set if n != o)), True, o) for o in full_set),
+            *((f"act:{a}", prefix + json.dumps({"Action": a, "Test": f"{full_set[0]}/sub"}, separators=(",", ":"), allow_nan=False) + "\n", True, f"action={a}") for a in ("skip", "fail")),
+            ("json:0", "", False, "empty go test -json output"),
+            ("json:1", prefix + '{"Action":"fail","Test":"' + full_set[0] + '"\n', False, "JSONDecodeError"),
+            ("json:2", prefix + '{"Action":"output","Elapsed":NaN}\n', False, "ValueError: NaN"),
+            ("json:3", prefix + '{"Action":"output","Elapsed":1e309}\n', False, "ValueError: 1e309"),
+            ("json:4", prefix + "[]\n", False, "non-object JSON event"),
+        )
+        for label, bad_stream, exact_one, needle in bad_streams:
+            with self.subTest(case=label):
+                proc = _run_bash(script, cwd=ws, env={**base_e, "STUB_OUT": bad_stream})
+                self.assertEqual((proc.returncode == 1 if exact_one else proc.returncode != 0, needle in proc.stderr), (True, True))
+
     def test_ndjson_verifiers_enforce_named_passes(self) -> None:
         race_script, node_script, fixture_script = (_step_by_id(self.doc, "go_race_node", "mdbx_race")["run"], _step_by_id(self.doc, "go_race_node", "node_race")["run"], _step_by_id(self.doc, "test", "go_mdbx_fixture")["run"])
-        ten_tests = MDBX_REQUIRED + ("TestTreeRootReadExtra",)
+        ten_tests = MDBX_REQUIRED + ("TestTreeRootReadExtra", "TestTreeRootRead_Extra_2")
         with tempfile.TemporaryDirectory() as td:
             ws, argv_log = Path(td) / "ws", Path(td) / "argv.log"
             _write_exec(ws / "scripts" / "dev-env.sh", f'#!/usr/bin/env bash\nprintf "DEV_ENV|%s|%s|%s\\n" "${{RUBIN_GO_ONLY:-UNSET}}" "${{RUBIN_P2P_INTEROP:-UNSET}}" "$*" >> "{argv_log}"\nprintf "%s" "${{STUB_OUT:-}}"\nexit "${{STUB_RC:-0}}"\n')
@@ -285,63 +312,113 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
             verifiers = (("mdbx_race", race_script, {**step_env, "GO_ONLY": "true", "DISCOVERED_TESTS": ",".join(ten_tests)}, ten_tests, "DEV_ENV|UNSET|UNSET|--go -- go -C clients/go test -json -race ./internal/mdbx -run ^TestTreeRootRead -count=1"), ("go_mdbx_fixture", fixture_script, step_env, MDBX_TAGGED, "DEV_ENV|UNSET|UNSET|--go -- go -C clients/go test -tags=rubin_mdbx_fixture -count=1 -json ./internal/mdbx -run ^TestTreeRootRead"), ("node_race", node_script, {**step_env, "GO_ONLY": "true"}, NODE_RACE_REQUIRED, f"DEV_ENV|UNSET|UNSET|--go -- go -C clients/go test -json -race ./node -run ^Test({'|'.join(n[4:] for n in NODE_RACE_REQUIRED)})$ -count=1"))
             for vname, script, base_e, full_set, expected in verifiers:
                 with self.subTest(verifier=vname):
-                    argv_log.write_text("", encoding="utf-8")
-                    rc_ok, got_argv = _run_bash(script, cwd=ws, env={**base_e, "STUB_OUT": _ndjson_passes(full_set)}).returncode, argv_log.read_text(encoding="utf-8").splitlines()
-                    self.assertEqual((rc_ok, got_argv, _run_bash(script, cwd=ws, env={**base_e, "STUB_OUT": _ndjson_passes(full_set), "STUB_RC": "1"}).returncode), (0, [expected], 1))
-                    bad_streams = (*((f"omit:{o}", _ndjson_passes(tuple(n for n in full_set if n != o)), True, o) for o in full_set), *((f"act:{a}", _ndjson_passes(full_set) + json.dumps({"Action": a, "Test": f"{full_set[0]}/sub"}, separators=(",", ":"), allow_nan=False) + "\n", True, f"action={a}") for a in ("skip", "fail")), *((f"json:{i}", raw, False, err) for i, (raw, err) in enumerate((("", "empty go test -json output"), (_ndjson_passes(full_set) + '{"Action":"fail","Test":"' + full_set[0] + '"\n', "JSONDecodeError"), (_ndjson_passes(full_set) + '{"Action":"output","Elapsed":NaN}\n', "ValueError: NaN"), (_ndjson_passes(full_set) + '{"Action":"output","Elapsed":1e309}\n', "ValueError: 1e309"), (_ndjson_passes(full_set) + "[]\n", "non-object JSON event")))))
-                    for label, bad_stream, exact_one, needle in bad_streams:
-                        with self.subTest(case=label):
-                            proc = _run_bash(script, cwd=ws, env={**base_e, "STUB_OUT": bad_stream})
-                            self.assertEqual((proc.returncode == 1 if exact_one else proc.returncode != 0, needle in proc.stderr), (True, True))
+                    self._check_one_ndjson_verifier(ws, argv_log, script, base_e, full_set, expected)
             proc_inc = _run_bash(race_script, cwd=ws, env={**os.environ, "GO_ONLY": "true", "DISCOVERED_TESTS": ",".join(MDBX_REQUIRED[:-1]), "STUB_OUT": _ndjson_passes(MDBX_REQUIRED[:-1])})
             self.assertEqual((proc_inc.returncode != 0, "incomplete MDBX discovered set" in proc_inc.stderr), (True, True))
 
-    def test_dispatch_steps_honor_go_only_and_dual_profiles(self) -> None:
+    def _make_dispatch_ws(self, td: str) -> tuple[Path, Path, Path, dict[str, str]]:
+        ws, log, stub_bin = Path(td) / "ws", Path(td) / "calls.log", Path(td) / "bin"
+        for sub in ("clients/go", "conformance"):
+            (ws / sub).mkdir(parents=True)
+        _write_exec(ws / "scripts" / "dev-env.sh", f'#!/usr/bin/env bash\nprintf "DEV_ENV|%s|%s|%s\\n" "${{RUBIN_GO_ONLY:-UNSET}}" "${{RUBIN_P2P_INTEROP:-UNSET}}" "$*" >> "{log}"\nif [[ "$*" == *"TestCanonicalBlockRelayFixtureRows"* ]]; then printf "%s\\n" "${{RELAY_EVENT}}"; fi\nif [[ "$*" == *"TestSignDigest32ForConformanceFixture_Deterministic"* ]]; then if [[ -n "${{MLDSA_EVENT+x}}" ]]; then printf "%s\\n" "${{MLDSA_EVENT}}"; else printf \'{{"Action":"pass","Test":"TestSignDigest32ForConformanceFixture_Deterministic"}}\\n\'; fi; fi\nif [[ "$*" == *"./..."* && "$*" != *"TestCanonicalBlockRelayFixtureRows"* ]]; then exit "${{STUB_MAIN_RC:-${{STUB_RC:-0}}}}"; fi\nexit "${{STUB_RC:-0}}"\n')
+        _write_exec(ws / "scripts" / "security" / "precheck.sh", f'#!/usr/bin/env bash\nprintf "PRECHECK|%s|%s\\n" "${{RUBIN_GO_ONLY:-UNSET}}" "$*" >> "{log}"\nexit "${{STUB_RC:-0}}"\n')
+        _write_exec(ws / "scripts" / "node-runtime-total-parity-gate.sh", f'#!/usr/bin/env bash\nprintf "NODE_PARITY|%s\\n" "${{RUBIN_GO_ONLY:-UNSET}}" >> "{log}"\nexit "${{STUB_RC:-0}}"\n')
+        _write_exec(stub_bin / "go", f'#!/usr/bin/env bash\nprintf "GO|%s|%s\\n" "$(basename "$PWD")" "$*" >> "{log}"\nif [[ "$*" == *"TestCanonicalBlockRelayFixtureRows"* ]]; then printf "%s\\n" "${{RELAY_EVENT}}"; fi\nif [[ "$*" == *"./..."* && "$*" != *"TestCanonicalBlockRelayFixtureRows"* ]]; then exit "${{STUB_MAIN_RC:-${{STUB_RC:-0}}}}"; fi\nexit "${{STUB_RC:-0}}"\n')
+        _write_exec(stub_bin / "cat", '#!/usr/bin/env bash\nif [[ "${1:-}" == "/tmp/node-runtime-total-parity-report.json" ]]; then printf "{}\\n"; exit 0; fi\nPATH="${PATH#*:}" exec cat "$@"\n')
+        base_env = {**{k: v for k, v in os.environ.items() if k not in {"RUBIN_SPEC_ROOT", "MLDSA_EVENT"}}, "PATH": f"{stub_bin}:{os.environ['PATH']}", "RUBIN_GO_ONLY": "1", "RUBIN_P2P_INTEROP": "1"}
+        return ws, log, stub_bin, base_env
+
+    def _check_go_tests_dispatch(self, ws: Path, log: Path, base_env: dict[str, str]) -> None:
         go_tests_script = _step_by_id(self.doc, "test", "go_tests")["run"]
+        pass_ev, skip_ev, out_ev = (json.dumps({"Action": a, "Test": "TestCanonicalBlockRelayFixtureRows"}, separators=(",", ":"), allow_nan=False) for a in ("pass", "skip", "output"))
+        go_relay, go_full = "DEV_ENV|UNSET|UNSET|--go -- go -C clients/go test -json ./node/p2p -run ^TestCanonicalBlockRelayFixtureRows$ -count=1", "DEV_ENV|UNSET|UNSET|--go -- go -C clients/go test -count=1 -skip ^(TestRubinConsensusCLI_RustParity_SeedRequests|FuzzRubinConsensusCLI_RustParity_(MerkleRoots|ParseTx|Sighash))$ ./..."
+        dual_relay, dual_full = "GO|go|test -json ./node/p2p -run ^TestCanonicalBlockRelayFixtureRows$ -count=1", "GO|go|test ./..."
+        go_cases = (("true", str(ws), pass_ev, True, [go_relay, go_full], {}), ("true", None, skip_ev, True, [go_relay, go_full], {}), ("true", None, out_ev, False, [go_relay], {}), ("true", None, pass_ev, False, [go_relay], {}), ("true", str(ws), skip_ev, False, [go_relay], {}), ("true", str(ws), pass_ev, False, [go_relay, go_full], {"STUB_MAIN_RC": "1"}), ("true", str(ws), pass_ev, False, [go_relay], {"STUB_RC": "1"}), ("false", str(ws), pass_ev, True, [dual_relay, dual_full], {}), ("false", None, skip_ev, True, [dual_relay, dual_full], {}), ("false", None, out_ev, False, [dual_relay], {}), ("false", None, pass_ev, False, [dual_relay], {}), ("false", str(ws), skip_ev, False, [dual_relay], {}), ("false", str(ws), pass_ev, False, [dual_relay, dual_full], {"STUB_MAIN_RC": "1"}), ("false", str(ws), pass_ev, False, [dual_relay], {"STUB_RC": "1"}))
+        for idx, (go_flag, spec_root, rel_ev, want_ok, want_lines, extra_gt) in enumerate(go_cases):
+            with self.subTest(go_tests_case=idx, go_only=go_flag):
+                log.write_text("", encoding="utf-8")
+                proc = _run_bash(go_tests_script, cwd=ws, env={**base_env, "GO_ONLY": go_flag, "RELAY_EVENT": rel_ev, **({"RUBIN_SPEC_ROOT": spec_root} if spec_root else {}), **extra_gt})
+                self.assertEqual((proc.returncode == 0, log.read_text(encoding="utf-8").splitlines()), (want_ok, want_lines), proc.stderr)
+
+    def _check_consensus_iso_dispatch(self, td: str) -> None:
+        iso_repo, iso_log = Path(td) / "iso_repo", Path(td) / "iso.log"
+        iso_tool_src = "import os, pathlib, sys; pathlib.Path(os.environ['ISO_LOG']).open('a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+        rust_verify = "clients/rust/crates/rubin-consensus/src/verify_sig_openssl.rs"
+        _git(Path(td), "init", "-q", str(iso_repo))
+        iso_base = _commit_files(iso_repo, {"clients/go/consensus/verify_sig_openssl.go": "package consensus\n", rust_verify: "pub fn v() {}\n", "clients/go/node/a.go": "package node\n", "tools/check_consensus_openssl_isolation.py": iso_tool_src, ".github/workflows/ci.yml": "name: ci\n"}, "base")
+        iso_verify = _commit_files(iso_repo, {"clients/go/consensus/verify_sig_openssl.go": "package consensus\n// edit\n"}, "verify")
+        _git(iso_repo, "update-ref", "refs/remotes/origin/main", iso_verify)
+        iso_rust_dual = _commit_files(iso_repo, {rust_verify: "pub fn v() { /* edit */ }\n"}, "rust_dual")
+        _git(iso_repo, "checkout", "-q", iso_base)
+        iso_rust_go = _commit_files(iso_repo, {rust_verify: "pub fn v() { /* edit */ }\n"}, "rust_go")
+        _git(iso_repo, "checkout", "-q", iso_base)
+        iso_other = _commit_files(iso_repo, {"clients/go/node/a.go": "package node\n// edit\n"}, "other")
+        _git(iso_repo, "checkout", "-q", iso_base)
+        iso_tool = _commit_files(iso_repo, {"tools/check_consensus_openssl_isolation.py": iso_tool_src + "# edit\n"}, "tool")
+        _git(iso_repo, "checkout", "-q", iso_base)
+        iso_wf, iso_script, iso_want = _commit_files(iso_repo, {".github/workflows/ci.yml": "name: ci\n# edit\n"}, "wf"), _step_by_id(self.doc, "policy", "consensus_openssl")["run"], ["clients/go/consensus/verify_sig_openssl.go clients/rust/crates/rubin-consensus/src/verify_sig_openssl.rs"]
+        iso_cases = ((iso_verify, "true", "pull_request", "main", "", iso_want), (iso_verify, "false", "pull_request", "main", "", []), (iso_other, "true", "pull_request", "main", "", []), (iso_other, "false", "pull_request", "main", "", iso_want), (iso_verify, "false", "push", "", iso_base, iso_want), (iso_tool, "true", "pull_request", "main", "", ["--self-test"]), (iso_tool, "false", "pull_request", "main", "", [iso_want[0], "--self-test"]), (iso_wf, "true", "pull_request", "main", "", ["--self-test"]), (iso_wf, "false", "push", "", iso_base, ["--self-test"]), (iso_rust_go, "true", "pull_request", "main", "", iso_want), (iso_rust_dual, "false", "pull_request", "main", "", iso_want), (iso_rust_dual, "false", "push", "", iso_verify, iso_want))
+        for idx, (commit, go_flag, ev_name, b_ref, ev_before, want_lines) in enumerate(iso_cases):
+            with self.subTest(iso_case=idx, go_only=go_flag):
+                _git(iso_repo, "checkout", "--detach", "-q", commit)
+                iso_log.write_text("", encoding="utf-8")
+                proc = _run_bash(iso_script, cwd=iso_repo, env={**os.environ, "ISO_LOG": str(iso_log), "GO_ONLY": go_flag, "GO_ROUTE_BASE_SHA": iso_base, "EVENT_NAME": ev_name, "BASE_REF": b_ref, "EVENT_BEFORE": ev_before})
+                self.assertEqual((proc.returncode, "SKIP:" in proc.stdout, iso_log.read_text(encoding="utf-8").splitlines()), (0, not want_lines, want_lines), proc.stderr)
+
+    def test_mldsa_smoke_dispatch_and_negative_events(self) -> None:
+        if not (shutil.which("jq") or os.environ.get("CI")):
+            self.skipTest("jq required for mldsa_smoke")
+        script = _step_by_id(self.doc, "test", "mldsa_smoke")["run"]
+        mldsa_skip = '{"Action":"skip","Test":"TestSignDigest32ForConformanceFixture_Deterministic"}'
+        mldsa_out = '{"Action":"output","Output":"testing: warning: no tests to run"}'
+        pos_cases = (("true", "DEV_ENV|UNSET|UNSET|--go -- go -C clients/go test -json -run ^TestSignDigest32ForConformanceFixture_Deterministic$ ./consensus -count=1"), ("false", "DEV_ENV|UNSET|UNSET|-- bash -lc cd clients/go && go test -json -run '^TestSignDigest32ForConformanceFixture_Deterministic$' ./consensus -count=1"))
+        neg_cases = (("true", mldsa_skip, "was SKIPPED"), ("false", mldsa_skip, "was SKIPPED"), ("true", mldsa_out, "did not emit a PASS event"), ("false", mldsa_out, "did not emit a PASS event"))
         with tempfile.TemporaryDirectory() as td:
-            ws, log, stub_bin = Path(td) / "ws", Path(td) / "calls.log", Path(td) / "bin"
-            for sub in ("clients/go", "conformance"):
-                (ws / sub).mkdir(parents=True)
-            _write_exec(ws / "scripts" / "dev-env.sh", f'#!/usr/bin/env bash\nprintf "DEV_ENV|%s|%s|%s\\n" "${{RUBIN_GO_ONLY:-UNSET}}" "${{RUBIN_P2P_INTEROP:-UNSET}}" "$*" >> "{log}"\nif [[ "$*" == *"TestCanonicalBlockRelayFixtureRows"* ]]; then printf "%s\\n" "${{RELAY_EVENT}}"; fi\nif [[ "$*" == *"TestSignDigest32ForConformanceFixture_Deterministic"* ]]; then if [[ -n "${{MLDSA_EVENT+x}}" ]]; then printf "%s\\n" "${{MLDSA_EVENT}}"; else printf \'{{"Action":"pass","Test":"TestSignDigest32ForConformanceFixture_Deterministic"}}\\n\'; fi; fi\nif [[ "$*" == *"./..."* && "$*" != *"TestCanonicalBlockRelayFixtureRows"* ]]; then exit "${{STUB_MAIN_RC:-${{STUB_RC:-0}}}}"; fi\nexit "${{STUB_RC:-0}}"\n')
-            _write_exec(ws / "scripts" / "security" / "precheck.sh", f'#!/usr/bin/env bash\nprintf "PRECHECK|%s|%s\\n" "${{RUBIN_GO_ONLY:-UNSET}}" "$*" >> "{log}"\nexit "${{STUB_RC:-0}}"\n')
-            _write_exec(ws / "scripts" / "node-runtime-total-parity-gate.sh", f'#!/usr/bin/env bash\nprintf "NODE_PARITY|%s\\n" "${{RUBIN_GO_ONLY:-UNSET}}" >> "{log}"\nexit "${{STUB_RC:-0}}"\n')
-            _write_exec(stub_bin / "go", f'#!/usr/bin/env bash\nprintf "GO|%s|%s\\n" "$(basename "$PWD")" "$*" >> "{log}"\nif [[ "$*" == *"TestCanonicalBlockRelayFixtureRows"* ]]; then printf "%s\\n" "${{RELAY_EVENT}}"; fi\nif [[ "$*" == *"./..."* && "$*" != *"TestCanonicalBlockRelayFixtureRows"* ]]; then exit "${{STUB_MAIN_RC:-${{STUB_RC:-0}}}}"; fi\nexit "${{STUB_RC:-0}}"\n')
-            _write_exec(stub_bin / "cat", '#!/usr/bin/env bash\nif [[ "${1:-}" == "/tmp/node-runtime-total-parity-report.json" ]]; then printf "{}\\n"; exit 0; fi\nPATH="${PATH#*:}" exec cat "$@"\n')
-            base_env = {**{k: v for k, v in os.environ.items() if k not in {"RUBIN_SPEC_ROOT", "MLDSA_EVENT"}}, "PATH": f"{stub_bin}:{os.environ['PATH']}", "RUBIN_GO_ONLY": "1", "RUBIN_P2P_INTEROP": "1"}
+            ws, log, _, base_env = self._make_dispatch_ws(td)
+            for go_flag, expected in pos_cases:
+                with self.subTest(kind="positive", go_only=go_flag):
+                    log.write_text("", encoding="utf-8")
+                    proc = _run_bash(script, cwd=ws, env={**base_env, "GO_ONLY": go_flag})
+                    self.assertEqual((proc.returncode, log.read_text(encoding="utf-8").splitlines(), _run_bash(script, cwd=ws, env={**base_env, "GO_ONLY": go_flag, "STUB_RC": "1"}).returncode != 0), (0, [expected], True), f"test:mldsa_smoke go={go_flag} {proc.stderr}")
+            for go_flag, ev, needle in neg_cases:
+                with self.subTest(kind="negative", go_only=go_flag, needle=needle):
+                    proc_m = _run_bash(script, cwd=ws, env={**base_env, "GO_ONLY": go_flag, "MLDSA_EVENT": ev})
+                    self.assertEqual((proc_m.returncode != 0, needle in proc_m.stderr), (True, True), proc_m.stderr)
+
+    def test_dispatch_steps_honor_go_only_and_dual_profiles(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws, log, _, base_env = self._make_dispatch_ws(td)
             node_rx = "Test(" + "|".join(n[4:] for n in NODE_RACE_REQUIRED) + ")$"
-            dispatch_matrix = (("security_ai", "precheck", "true", "DEV_ENV|UNSET|UNSET|--go -- scripts/security/precheck.sh --ci"), ("security_ai", "precheck", "false", "PRECHECK|UNSET|--ci"), ("test", "fips_preflight", "true", "DEV_ENV|UNSET|UNSET|--go -- scripts/crypto/openssl/fips-preflight.sh"), ("test", "fips_preflight", "false", "DEV_ENV|UNSET|UNSET|-- scripts/crypto/openssl/fips-preflight.sh"), ("test", "mldsa_smoke", "true", "DEV_ENV|UNSET|UNSET|--go -- go -C clients/go test -json -run ^TestSignDigest32ForConformanceFixture_Deterministic$ ./consensus -count=1"), ("test", "mldsa_smoke", "false", "DEV_ENV|UNSET|UNSET|-- bash -lc cd clients/go && go test -json -run '^TestSignDigest32ForConformanceFixture_Deterministic$' ./consensus -count=1"), ("test", "conformance_go_tests", "true", "DEV_ENV|UNSET|UNSET|--go -- go -C conformance test -count=1 ./..."), ("test", "conformance_go_tests", "false", "GO|conformance|test ./..."), ("test", "go_cv_full", "true", "DEV_ENV|UNSET|UNSET|--go -- python3 conformance/runner/run_cv_bundle.py --go-only"), ("test", "go_cv_pv", "true", "DEV_ENV|UNSET|UNSET|--go -- python3 conformance/runner/run_cv_bundle.py --go-only --only-gates CV-PV-CACHE CV-PV-CURSOR CV-PV-DA CV-PV-DAG CV-PV-ERR CV-PV-MIXED CV-PV-STRESS"), ("test", "go_fuzz_inventory", "true", "DEV_ENV|UNSET|UNSET|--go -- scripts/ci/run_fuzz_stage2.sh --check-inventory"), ("conformance_fixtures_drift", "drift", "true", "DEV_ENV|UNSET|UNSET|--go -- python3 tools/check_conformance_fixtures_drift.py"), ("conformance_fixtures_drift", "drift", "false", "DEV_ENV|UNSET|UNSET|-- python3 tools/check_conformance_fixtures_drift.py"), ("test", "node_parity", "true", "DEV_ENV|UNSET|UNSET|--go -- bash scripts/node-runtime-total-parity-gate.sh"), ("test", "node_parity", "false", "NODE_PARITY|UNSET"), ("go_race_node", "node_race", "false", f'DEV_ENV|UNSET|UNSET|-- bash -lc cd clients/go && go test -race ./node -run "{node_rx}" -count=1'), ("go_race_node", "mdbx_race", "false", "DEV_ENV|UNSET|UNSET|-- bash -lc cd clients/go && go test -race ./internal/mdbx -run '^TestTreeRootRead' -count=1"))
+            dispatch_matrix = (("security_ai", "precheck", "true", "DEV_ENV|UNSET|UNSET|--go -- scripts/security/precheck.sh --ci"), ("security_ai", "precheck", "false", "PRECHECK|UNSET|--ci"), ("test", "fips_preflight", "true", "DEV_ENV|UNSET|UNSET|--go -- scripts/crypto/openssl/fips-preflight.sh"), ("test", "fips_preflight", "false", "DEV_ENV|UNSET|UNSET|-- scripts/crypto/openssl/fips-preflight.sh"), ("test", "conformance_go_tests", "true", "DEV_ENV|UNSET|UNSET|--go -- go -C conformance test -count=1 ./..."), ("test", "conformance_go_tests", "false", "GO|conformance|test ./..."), ("test", "go_cv_full", "true", "DEV_ENV|UNSET|UNSET|--go -- python3 conformance/runner/run_cv_bundle.py --go-only"), ("test", "go_cv_pv", "true", "DEV_ENV|UNSET|UNSET|--go -- python3 conformance/runner/run_cv_bundle.py --go-only --only-gates CV-PV-CACHE CV-PV-CURSOR CV-PV-DA CV-PV-DAG CV-PV-ERR CV-PV-MIXED CV-PV-STRESS"), ("test", "go_fuzz_inventory", "true", "DEV_ENV|UNSET|UNSET|--go -- scripts/ci/run_fuzz_stage2.sh --check-inventory"), ("conformance_fixtures_drift", "drift", "true", "DEV_ENV|UNSET|UNSET|--go -- python3 tools/check_conformance_fixtures_drift.py"), ("conformance_fixtures_drift", "drift", "false", "DEV_ENV|UNSET|UNSET|-- python3 tools/check_conformance_fixtures_drift.py"), ("test", "node_parity", "true", "DEV_ENV|UNSET|UNSET|--go -- bash scripts/node-runtime-total-parity-gate.sh"), ("test", "node_parity", "false", "NODE_PARITY|UNSET"), ("go_race_node", "node_race", "false", f'DEV_ENV|UNSET|UNSET|-- bash -lc cd clients/go && go test -race ./node -run "{node_rx}" -count=1'), ("go_race_node", "mdbx_race", "false", "DEV_ENV|UNSET|UNSET|-- bash -lc cd clients/go && go test -race ./internal/mdbx -run '^TestTreeRootRead' -count=1"))
             for job, sid, go_flag, expected in dispatch_matrix:
                 with self.subTest(job=job, step=sid, go_only=go_flag):
                     script = _step_by_id(self.doc, job, sid)["run"]
                     log.write_text("", encoding="utf-8")
                     proc = _run_bash(script, cwd=ws, env={**base_env, "GO_ONLY": go_flag})
                     self.assertEqual((proc.returncode, log.read_text(encoding="utf-8").splitlines(), _run_bash(script, cwd=ws, env={**base_env, "GO_ONLY": go_flag, "STUB_RC": "1"}).returncode != 0), (0, [expected], True), f"{job}:{sid} go={go_flag} {proc.stderr}")
-            mldsa_s, mldsa_skip, mldsa_out = _step_by_id(self.doc, "test", "mldsa_smoke")["run"], '{"Action":"skip","Test":"TestSignDigest32ForConformanceFixture_Deterministic"}', '{"Action":"output","Output":"testing: warning: no tests to run"}'
-            for go_flag, ev, needle in (("true", mldsa_skip, "was SKIPPED"), ("false", mldsa_skip, "was SKIPPED"), ("true", mldsa_out, "did not emit a PASS event"), ("false", mldsa_out, "did not emit a PASS event")):
-                proc_m = _run_bash(mldsa_s, cwd=ws, env={**base_env, "GO_ONLY": go_flag, "MLDSA_EVENT": ev})
-                self.assertEqual((proc_m.returncode != 0, needle in proc_m.stderr), (True, True), proc_m.stderr)
-            pass_ev, skip_ev, out_ev = (json.dumps({"Action": a, "Test": "TestCanonicalBlockRelayFixtureRows"}, separators=(",", ":"), allow_nan=False) for a in ("pass", "skip", "output"))
-            go_relay, go_full = "DEV_ENV|UNSET|UNSET|--go -- go -C clients/go test -json ./node/p2p -run ^TestCanonicalBlockRelayFixtureRows$ -count=1", "DEV_ENV|UNSET|UNSET|--go -- go -C clients/go test -count=1 -skip ^(TestRubinConsensusCLI_RustParity_SeedRequests|FuzzRubinConsensusCLI_RustParity_(MerkleRoots|ParseTx|Sighash))$ ./..."
-            dual_relay, dual_full = "GO|go|test -json ./node/p2p -run ^TestCanonicalBlockRelayFixtureRows$ -count=1", "GO|go|test ./..."
-            go_cases = (("true", str(ws), pass_ev, True, [go_relay, go_full], {}), ("true", None, skip_ev, True, [go_relay, go_full], {}), ("true", None, out_ev, False, [go_relay], {}), ("true", str(ws), skip_ev, False, [go_relay], {}), ("true", str(ws), pass_ev, False, [go_relay, go_full], {"STUB_MAIN_RC": "1"}), ("true", str(ws), pass_ev, False, [go_relay], {"STUB_RC": "1"}), ("false", str(ws), pass_ev, True, [dual_relay, dual_full], {}), ("false", None, skip_ev, True, [dual_relay, dual_full], {}), ("false", None, out_ev, False, [dual_relay], {}), ("false", str(ws), skip_ev, False, [dual_relay], {}), ("false", str(ws), pass_ev, False, [dual_relay, dual_full], {"STUB_MAIN_RC": "1"}), ("false", str(ws), pass_ev, False, [dual_relay], {"STUB_RC": "1"}))
-            for idx, (go_flag, spec_root, rel_ev, want_ok, want_lines, extra_gt) in enumerate(go_cases):
-                with self.subTest(go_tests_case=idx, go_only=go_flag):
-                    log.write_text("", encoding="utf-8")
-                    proc = _run_bash(go_tests_script, cwd=ws, env={**base_env, "GO_ONLY": go_flag, "RELAY_EVENT": rel_ev, **({"RUBIN_SPEC_ROOT": spec_root} if spec_root else {}), **extra_gt})
-                    self.assertEqual((proc.returncode == 0, log.read_text(encoding="utf-8").splitlines()), (want_ok, want_lines), proc.stderr)
-            iso_repo, iso_log = Path(td) / "iso_repo", Path(td) / "iso.log"
-            _git(Path(td), "init", "-q", str(iso_repo))
-            iso_base = _commit_files(iso_repo, {"clients/go/consensus/verify_sig_openssl.go": "package consensus\n", "clients/go/node/a.go": "package node\n", "tools/check_consensus_openssl_isolation.py": "import os, pathlib, sys; pathlib.Path(os.environ['ISO_LOG']).open('a').write(' '.join(sys.argv[1:]) + '\\n')\n"}, "base")
-            iso_verify = _commit_files(iso_repo, {"clients/go/consensus/verify_sig_openssl.go": "package consensus\n// edit\n"}, "verify")
-            _git(iso_repo, "update-ref", "refs/remotes/origin/main", iso_verify)
-            _git(iso_repo, "checkout", "-q", iso_base)
-            iso_other, iso_script, iso_want = _commit_files(iso_repo, {"clients/go/node/a.go": "package node\n// edit\n"}, "other"), _step_by_id(self.doc, "policy", "consensus_openssl")["run"], ["clients/go/consensus/verify_sig_openssl.go clients/rust/crates/rubin-consensus/src/verify_sig_openssl.rs"]
-            for idx, (commit, go_flag, expect_call) in enumerate(((iso_verify, "true", True), (iso_verify, "false", False), (iso_other, "true", False), (iso_other, "false", True))):
-                with self.subTest(iso_case=idx, go_only=go_flag):
-                    _git(iso_repo, "checkout", "--detach", "-q", commit)
-                    iso_log.write_text("", encoding="utf-8")
-                    proc = _run_bash(iso_script, cwd=iso_repo, env={**os.environ, "ISO_LOG": str(iso_log), "GO_ONLY": go_flag, "GO_ROUTE_BASE_SHA": iso_base, "EVENT_NAME": "pull_request", "BASE_REF": "main", "EVENT_BEFORE": ""})
-                    self.assertEqual((proc.returncode, "SKIP:" in proc.stdout, iso_log.read_text(encoding="utf-8").splitlines()), (0, not expect_call, iso_want if expect_call else []), proc.stderr)
+            self._check_go_tests_dispatch(ws, log, base_env)
+            self._check_consensus_iso_dispatch(td)
+
+    def test_consensus_openssl_step_fail_closed_and_dual_compat(self) -> None:
+        script = _step_by_id(self.doc, "policy", "consensus_openssl")["run"]
+        with tempfile.TemporaryDirectory() as td:
+            repo, git_bin, real_git = Path(td) / "repo", Path(td) / "git_bin", shutil.which("git")
+            _git(Path(td), "init", "-q", str(repo))
+            base = _commit_files(repo, {"clients/go/node/a.go": "package node\n"}, "base")
+            head = _commit_files(repo, {"clients/go/node/a.go": "package node\n// h\n"}, "head")
+            _git(repo, "checkout", "--detach", "-q", base)
+            unrelated = _commit_files(repo, {"clients/go/node/b.go": "package node\n"}, "other")
+            _git(repo, "checkout", "--detach", "-q", head)
+            _write_exec(git_bin / "git", f'#!/usr/bin/env bash\nif [[ "${{1:-}}" == "diff" && -n "${{FAIL_DIFF_MATCH:-}}" && "$*" == *"${{FAIL_DIFF_MATCH}}"* ]]; then echo "fatal: diff failed" >&2; exit 128; fi\nexec "{real_git}" "$@"\n')
+            go_env = {**os.environ, "GO_ONLY": "true", "GO_ROUTE_BASE_SHA": base, "EVENT_NAME": "pull_request", "BASE_REF": "main", "EVENT_BEFORE": ""}
+            bad_cases = (({"GO_ROUTE_BASE_SHA": ""}, "invalid GO_ROUTE_BASE_SHA"), ({"GO_ROUTE_BASE_SHA": "not-a-sha"}, "invalid GO_ROUTE_BASE_SHA"), ({"GO_ROUTE_BASE_SHA": "0" * 40}, "base commit unavailable"), ({"GO_ROUTE_BASE_SHA": unrelated}, "not ancestor"), ({"PATH": f"{git_bin}:{os.environ['PATH']}", "FAIL_DIFF_MATCH": "verify_sig_openssl.go"}, "diff failed"), ({"PATH": f"{git_bin}:{os.environ['PATH']}", "FAIL_DIFF_MATCH": "check_consensus_openssl_isolation.py"}, "diff failed"), ({"GO_ONLY": ""}, "invalid GO_ONLY"), ({"GO_ONLY": "maybe"}, "invalid GO_ONLY"))
+            for idx, (ov, needle) in enumerate(bad_cases):
+                with self.subTest(bad_case=idx):
+                    proc = _run_bash(script, cwd=repo, env={**go_env, **ov})
+                    self.assertEqual((proc.returncode != 0, needle in proc.stderr, "SKIP:" in proc.stdout), (True, True, False), proc.stderr)
+            dual_env = {**go_env, "GO_ONLY": "false", "PATH": f"{git_bin}:{os.environ['PATH']}"}
+            proc_ok, proc_dual, proc_dual_fail, proc_push = _run_bash(script, cwd=repo, env=go_env), _run_bash(script, cwd=repo, env=dual_env), _run_bash(script, cwd=repo, env={**dual_env, "FAIL_DIFF_MATCH": "verify_sig_openssl.go"}), _run_bash(script, cwd=repo, env={**dual_env, "EVENT_NAME": "push", "EVENT_BEFORE": base})
+            self.assertEqual((proc_ok.returncode, "SKIP:" in proc_ok.stdout, proc_dual.returncode, "SKIP:" in proc_dual.stdout, proc_dual_fail.returncode, "SKIP:" in proc_dual_fail.stdout, proc_push.returncode, "SKIP:" in proc_push.stdout), (0, True, 0, True, 0, True, 0, True), proc_ok.stderr + proc_dual.stderr)
 
     def test_policy_go_route_script_classification_and_fail_closed(self) -> None:
         go_route_script = _step_by_id(self.doc, "policy", "go_route")["run"]
@@ -420,9 +497,9 @@ def _setup_cov_ws(td: str) -> tuple[Path, Path, Path, Path]:
     return ws, stub_bin, log, sentinel
 
 
-def _run_cov_script(ws: Path, stub_bin: Path, log: Path, extra_env: dict[str, str], args: tuple[str, ...] | None = None, script: Path = COVERAGE_SCRIPT) -> subprocess.CompletedProcess[str]:
+def _run_cov_script(ws: Path, stub_bin: Path, log: Path, extra_env: dict[str, str], args: tuple[str, ...] | None = None, script: Path = COVERAGE_SCRIPT, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
     env = {**{k: v for k, v in os.environ.items() if k not in {"RUBIN_GO_ONLY", "GO_COVER_OUT", "RUST_LCOV_OUT"}}, "PATH": f"{stub_bin}:{os.environ['PATH']}", "STUB_LOG": str(log), **extra_env}
-    return subprocess.run(["bash", str(script), *(args if args is not None else (str(ws),))], cwd=ws, env=env, capture_output=True, text=True, check=False)
+    return subprocess.run(["bash", str(script), *(args if args is not None else (str(ws),))], cwd=cwd or ws, env=env, capture_output=True, text=True, check=False)
 
 
 class GoCiCoverageCutoverTests(unittest.TestCase):
@@ -441,6 +518,14 @@ class GoCiCoverageCutoverTests(unittest.TestCase):
             p0 = _run_cov_script(ws, stub_bin, log, {"RUBIN_GO_ONLY": "1"}, args=(), script=ws_script)
             t0 = default_go.read_text(encoding="utf-8") if default_go.is_file() else ""
             self.assertEqual((p0.returncode, t0, sentinel.read_text(encoding="utf-8")), (0, VALID_GO_COV, "SF:sentinel.rs\nend_of_record\n"), p0.stderr)
+            default_go.unlink()
+            p_emp = _run_cov_script(ws, stub_bin, log, {"RUBIN_GO_ONLY": "1", "GO_COVER_OUT": "", "RUST_LCOV_OUT": "", "CDPATH": "."}, args=(), script=Path("scripts/run-codacy-coverage.sh"))
+            self.assertEqual((p_emp.returncode, default_go.read_text(encoding="utf-8") if default_go.is_file() else "", sentinel.read_text(encoding="utf-8")), (0, VALID_GO_COV, "SF:sentinel.rs\nend_of_record\n"), p_emp.stderr)
+            default_go.unlink()
+            trap_dir = Path(td) / "trap_cdpath"
+            (trap_dir / ws.name / "clients" / "go").mkdir(parents=True)
+            p_cdp = _run_cov_script(ws, stub_bin, log, {"RUBIN_GO_ONLY": "1", "CDPATH": f"{trap_dir}:."}, args=(ws.name,), script=ws_script, cwd=Path(td))
+            self.assertEqual((p_cdp.returncode, default_go.read_text(encoding="utf-8") if default_go.is_file() else "", (trap_dir / ws.name / "clients" / "go" / "coverage.out").exists()), (0, VALID_GO_COV, False), p_cdp.stderr)
             default_go.unlink()
             shutil.rmtree(ws / "clients" / "rust")
             self.assertEqual((_run_cov_script(ws, stub_bin, log, {"RUBIN_GO_ONLY": "1"}).returncode, default_go.is_file(), (ws / "clients" / "rust").exists()), (0, True, False))
@@ -468,7 +553,7 @@ class GoCiCoverageCutoverTests(unittest.TestCase):
                 p.write_text(txt, encoding="utf-8")
             for lnk, tgt in ((link_out, go_out), (go_link, go_out), (alias_rust, ws / "clients" / "rust")):
                 lnk.symlink_to(tgt)
-            bad_inv = (({"RUBIN_GO_ONLY": "2", "GO_COVER_OUT": str(go_out)}, None), ({"RUBIN_GO_ONLY": "1", "GO_COVER_OUT": str(go_out)}, (str(ws), "extra")), ({"RUBIN_GO_ONLY": "1", "GO_COVER_OUT": str(link_out)}, None), ({"RUBIN_GO_ONLY": "1", "GO_COVER_OUT": str(sentinel)}, None), ({"RUBIN_GO_ONLY": "1", "GO_COVER_OUT": str(alias_rust / "lcov.info")}, None), ({"RUBIN_GO_ONLY": "1", "GO_COVER_OUT": str(ws / "clients" / "rust" / "newdir" / ".." / "lcov.info")}, None), ({"RUBIN_GO_ONLY": "1", "GO_COVER_OUT": str(ws / "clients" / "go" / "newdir" / ".." / "link.out")}, None), ({"RUBIN_GO_ONLY": "1", "RUST_LCOV_OUT": str(custom_rust), "GO_COVER_OUT": str(custom_rust)}, None), ({"RUBIN_GO_ONLY": "1", "RUST_LCOV_OUT": str(custom_rust), "GO_COVER_OUT": str(custom_inter)}, None))
+            bad_inv = (({"RUBIN_GO_ONLY": "2", "GO_COVER_OUT": str(go_out)}, None), ({"RUBIN_GO_ONLY": "1", "GO_COVER_OUT": str(go_out)}, (str(ws), "extra")), ({"RUBIN_GO_ONLY": "1", "GO_COVER_OUT": str(go_out)}, ("",)), ({"RUBIN_GO_ONLY": "1", "GO_COVER_OUT": str(go_out)}, ("--bad",)), ({"RUBIN_GO_ONLY": "1", "GO_COVER_OUT": str(go_out)}, (str(Path(td) / "missing_repo"),)), ({"RUBIN_GO_ONLY": "1", "GO_COVER_OUT": str(link_out)}, None), ({"RUBIN_GO_ONLY": "1", "GO_COVER_OUT": str(sentinel)}, None), ({"RUBIN_GO_ONLY": "1", "GO_COVER_OUT": str(alias_rust / "lcov.info")}, None), ({"RUBIN_GO_ONLY": "1", "GO_COVER_OUT": str(ws / "clients" / "rust" / "newdir" / ".." / "lcov.info")}, None), ({"RUBIN_GO_ONLY": "1", "GO_COVER_OUT": str(ws / "clients" / "go" / "newdir" / ".." / "link.out")}, None), ({"RUBIN_GO_ONLY": "1", "RUST_LCOV_OUT": str(custom_rust), "GO_COVER_OUT": str(custom_rust)}, None), ({"RUBIN_GO_ONLY": "1", "RUST_LCOV_OUT": str(custom_rust), "GO_COVER_OUT": str(custom_inter)}, None))
             for idx, (extra_env, args) in enumerate(bad_inv):
                 with self.subTest(bad_cov=idx):
                     log.write_text("", encoding="utf-8")
@@ -509,15 +594,21 @@ class GoCiCoverageCutoverTests(unittest.TestCase):
                 log.write_text("", encoding="utf-8")
                 p_lnk = _run_cov_script(ws, stub_bin, log, {"GO_COVER_OUT": str(go_out), "RUST_LCOV_OUT": str(r_arg)})
                 self.assertEqual((p_lnk.returncode, want_err in p_lnk.stderr, keep_tgt.read_text(encoding="utf-8"), rust_link.is_symlink(), (out_d / "newdir").exists(), go_out.read_text(encoding="utf-8"), log.read_text(encoding="utf-8")), (2, True, "keep_tgt\n", True, False, go_before, ""), p_lnk.stderr)
+            default_go, default_rust = ws / "clients" / "go" / "coverage.out", ws / "clients" / "rust" / "lcov.info"
+            default_go.unlink(missing_ok=True)
+            p_emp = _run_cov_script(ws, stub_bin, log, {"GO_COVER_OUT": "", "RUST_LCOV_OUT": "", "CDPATH": "."})
+            self.assertEqual((p_emp.returncode, default_go.read_text(encoding="utf-8") if default_go.is_file() else "", default_rust.read_text(encoding="utf-8") if default_rust.is_file() else ""), (0, VALID_GO_COV, rust_want), p_emp.stderr)
 
     @_NEED_YAML
     def test_coverage_workflow_step_wiring_and_dual_guards(self) -> None:
         steps = self.cov_doc["jobs"]["coverage"]["steps"]
         rust_names = {"Resolve Rust cache identity", "Cache Cargo registry", "Cache Rust coverage target", "Cache cargo-tarpaulin", "Install cargo-tarpaulin"}
-        gen_go, upload_go, report_go, final_go = (_step_by_id(self.cov_doc, "coverage", sid) for sid in ("gen_go", "upload_go", "report_go", "final_go"))
+        gen_go, upload_go, report_go, final_go, probe_step = (_step_by_id(self.cov_doc, "coverage", sid) for sid in ("gen_go", "upload_go", "report_go", "final_go", "probe_go"))
         codacy_base = {"CODACY_API_TOKEN": "${{ secrets.CODACY_API_TOKEN }}", "CODACY_ORGANIZATION_PROVIDER": "gh", "CODACY_USERNAME": "${{ github.repository_owner }}", "CODACY_PROJECT_NAME": "rubin-protocol", "CODACY_COMMIT_UUID": "${{ steps.go_route.outputs.head_sha }}"}
-        dual_path = _step_by_name(self.cov_doc, "coverage", "Upload coverage artifacts")["with"]["path"]
-        self.assertEqual(([s.get("if") for s in steps if (s.get("name") in rust_names) or str(s.get("uses", "")).startswith("dtolnay/rust-toolchain@")], [s.get("name") for s in (gen_go, upload_go, report_go, final_go)], gen_go.get("if"), gen_go["env"], upload_go.get("if"), upload_go.get("uses"), upload_go["with"], report_go.get("if"), report_go["env"], final_go.get("if"), final_go["env"], [_step_by_name(self.cov_doc, "coverage", n).get("if") for n in ("Generate coverage artifacts", "Upload coverage artifacts", "Upload to Codacy")], _step_by_id(self.cov_doc, "coverage", "go_route")["env"], "clients/go/coverage.out" in dual_path, "clients/rust/lcov.info" in dual_path), (["steps.go_route.outputs.go_only != 'true'"] * 6, ["Generate Go coverage profile", "Upload Go coverage artifact", "Report Go coverage to Codacy", "Finalize Go coverage on Codacy"], "steps.go_route.outputs.go_only == 'true'", {"EXPECTED_HEAD_SHA": "${{ steps.go_route.outputs.head_sha }}"}, "steps.go_route.outputs.go_only == 'true' && steps.gen_go.outcome == 'success'", "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9", {"name": "codacy-coverage-${{ steps.go_route.outputs.head_sha }}-${{ github.run_id }}-${{ github.run_attempt }}", "path": "clients/go/coverage.out", "if-no-files-found": "error", "retention-days": 7}, "steps.go_route.outputs.go_only == 'true' && steps.gen_go.outcome == 'success' && steps.upload_go.outcome == 'success'", {**codacy_base, "EXPECTED_GO_SHA256": "${{ steps.gen_go.outputs.go_sha256 }}"}, "steps.go_route.outputs.go_only == 'true' && steps.gen_go.outcome == 'success' && steps.upload_go.outcome == 'success' && steps.report_go.outcome == 'success'", codacy_base, ["steps.go_route.outputs.go_only != 'true'"] * 3, ROUTE_ENV, True, True))
+        dual_if = "steps.go_route.outputs.go_only != 'true' && !(github.event_name == 'workflow_dispatch' && inputs.go_only_isolated_probe == true)"
+        probe_in = self.cov_doc.get(True, self.cov_doc.get("on"))["workflow_dispatch"]["inputs"]["go_only_isolated_probe"]
+        dual_path, probe_blob = _step_by_name(self.cov_doc, "coverage", "Upload coverage artifacts")["with"]["path"], json.dumps(probe_step, sort_keys=True)
+        self.assertEqual(([s.get("if") for s in steps if (s.get("name") in rust_names) or str(s.get("uses", "")).startswith("dtolnay/rust-toolchain@")], [s.get("name") for s in (gen_go, upload_go, report_go, final_go)], gen_go.get("if"), gen_go["env"], upload_go.get("if"), upload_go.get("uses"), upload_go["with"], report_go.get("if"), report_go["env"], final_go.get("if"), final_go["env"], [_step_by_name(self.cov_doc, "coverage", n).get("if") for n in ("Generate coverage artifacts", "Upload coverage artifacts", "Upload to Codacy")], _step_by_id(self.cov_doc, "coverage", "go_route")["env"], "clients/go/coverage.out" in dual_path, "clients/rust/lcov.info" in dual_path, probe_in["type"], probe_in["required"], probe_in["default"], bool(probe_in.get("description")), probe_step.get("name"), probe_step.get("if"), probe_step.get("env"), "secrets." in probe_blob, "CODACY_API_TOKEN" in probe_blob), ([dual_if] * 6, ["Generate Go coverage profile", "Upload Go coverage artifact", "Report Go coverage to Codacy", "Finalize Go coverage on Codacy"], "steps.go_route.outputs.go_only == 'true'", {"EXPECTED_HEAD_SHA": "${{ steps.go_route.outputs.head_sha }}"}, "steps.go_route.outputs.go_only == 'true' && steps.gen_go.outcome == 'success'", "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9", {"name": "codacy-coverage-${{ steps.go_route.outputs.head_sha }}-${{ github.run_id }}-${{ github.run_attempt }}", "path": "clients/go/coverage.out", "if-no-files-found": "error", "retention-days": 7}, "steps.go_route.outputs.go_only == 'true' && steps.gen_go.outcome == 'success' && steps.upload_go.outcome == 'success'", {**codacy_base, "EXPECTED_GO_SHA256": "${{ steps.gen_go.outputs.go_sha256 }}"}, "steps.go_route.outputs.go_only == 'true' && steps.gen_go.outcome == 'success' && steps.upload_go.outcome == 'success' && steps.report_go.outcome == 'success'", codacy_base, [dual_if] * 3, ROUTE_ENV, True, True, "boolean", False, False, True, "Isolated Go coverage probe", "github.event_name == 'workflow_dispatch' && inputs.go_only_isolated_probe == true", None, False, False))
 
     @_NEED_YAML
     def test_coverage_workflow_route_and_gen_go_step(self) -> None:
@@ -533,11 +624,12 @@ class GoCiCoverageCutoverTests(unittest.TestCase):
             _git(repo, "checkout", "--detach", "-q", head_mix)
             self.assertEqual((_run_bash(route_script, cwd=repo, env=_pr_route_env(td, base_sha, merge_sha, PR_HEAD_SHA=head_go, GITHUB_OUTPUT=str(drift_out))).returncode != 0, drift_out.exists()), (True, False))
             _git(repo, "checkout", "--detach", "-q", head_go)
-            _write_exec(repo / "scripts" / "dev-env.sh", '#!/usr/bin/env bash\nset -euo pipefail\nprintf "DEV_ENV|%s|%s|%s\\n" "${RUBIN_GO_ONLY:-UNSET}" "${RUBIN_P2P_INTEROP:-UNSET}" "$*" >> "$STUB_LOG"\nif [[ "${STUB_RC:-0}" != "0" ]]; then exit "${STUB_RC}"; fi\nif [[ "${STUB_SYMLINK:-0}" == "1" ]]; then rm -f clients/go/cov_real.out && mv -f clients/go/coverage.out clients/go/cov_real.out && ln -s cov_real.out clients/go/coverage.out; elif [[ -n "${STUB_COV+x}" ]]; then printf "%s" "$STUB_COV" > clients/go/coverage.out; else rm -f clients/go/coverage.out; fi\n')
+            _write_exec(repo / "scripts" / "dev-env.sh", '#!/usr/bin/env bash\nset -euo pipefail\nprintf "DEV_ENV|%s|%s|%s|%s|%s\\n" "${RUBIN_GO_ONLY:-UNSET}" "${RUBIN_P2P_INTEROP:-UNSET}" "${GO_COVER_OUT:-UNSET}" "${RUST_LCOV_OUT:-UNSET}" "$*" >> "$STUB_LOG"\nif [[ "${STUB_RC:-0}" != "0" ]]; then exit "${STUB_RC}"; fi\nif [[ "${STUB_SYMLINK:-0}" == "1" ]]; then rm -f clients/go/cov_real.out && mv -f clients/go/coverage.out clients/go/cov_real.out && ln -s cov_real.out clients/go/coverage.out; elif [[ -n "${STUB_COV+x}" ]]; then printf "%s" "$STUB_COV" > clients/go/coverage.out; else rm -f clients/go/coverage.out; fi\n')
             (repo / "scripts" / "run-codacy-coverage.sh").write_text("#!/usr/bin/env bash\nexit 99\n", encoding="utf-8")
-            gen_base = {**os.environ, "STUB_LOG": str(log), "STUB_SYMLINK": "0", "RUBIN_GO_ONLY": "1", "RUBIN_P2P_INTEROP": "1"}
+            ambient_go = Path(td) / "ambient-go.out"
+            gen_base = {**os.environ, "STUB_LOG": str(log), "STUB_SYMLINK": "0", "RUBIN_GO_ONLY": "1", "RUBIN_P2P_INTEROP": "1", "GO_COVER_OUT": str(ambient_go), "RUST_LCOV_OUT": str(Path(td) / "ambient-rust.info")}
             proc_gen = _run_bash(gen_script, cwd=repo, env={**gen_base, "EXPECTED_HEAD_SHA": head_go, "GITHUB_OUTPUT": str(gen_out), "STUB_COV": valid_cov})
-            self.assertEqual((proc_gen.returncode, log.read_text(encoding="utf-8").splitlines(), _parse_kv_output(gen_out)["go_sha256"] if gen_out.exists() else ""), (0, ["DEV_ENV|UNSET|UNSET|--go -- scripts/run-codacy-coverage.sh"], hashlib.sha256(valid_cov.encode("utf-8")).hexdigest()), proc_gen.stderr)
+            self.assertEqual((proc_gen.returncode, log.read_text(encoding="utf-8").splitlines(), _parse_kv_output(gen_out)["go_sha256"] if gen_out.exists() else "", ambient_go.exists(), (repo / "clients" / "go" / "coverage.out").read_text(encoding="utf-8")), (0, ["DEV_ENV|UNSET|UNSET|UNSET|UNSET|--go -- scripts/run-codacy-coverage.sh"], hashlib.sha256(valid_cov.encode("utf-8")).hexdigest(), False, valid_cov), proc_gen.stderr)
             bad_gen = (({"EXPECTED_HEAD_SHA": head_go}, "missing or empty", True), ({"EXPECTED_HEAD_SHA": head_go, "STUB_COV": ""}, "missing or empty", True), ({"EXPECTED_HEAD_SHA": head_go, "STUB_SYMLINK": "1"}, "missing or empty", True), ({"EXPECTED_HEAD_SHA": head_go, "STUB_COV": "mode: set\n"}, "has no data rows", True), ({"EXPECTED_HEAD_SHA": head_go, "STUB_COV": "SF:clients/rust/lib.rs\nDA:1,1\nend_of_record\n"}, "invalid Go coverage header", True), ({"EXPECTED_HEAD_SHA": head_go, "STUB_COV": f"mode: set\n{COV_CONSENSUS_ROW}\n"}, "missing production internal/mdbx rows", True), ({"EXPECTED_HEAD_SHA": head_go, "STUB_COV": f"mode: set\n{COV_CONSENSUS_ROW}\n{COV_MDBX_TEST_ROW}\n"}, "missing production internal/mdbx rows", True), ({"EXPECTED_HEAD_SHA": head_go, "STUB_COV": f"{valid_cov}{COV_FIXTURE_ROW}\n"}, "contains tagged fixture rows", True), ({"EXPECTED_HEAD_SHA": head_mix, "STUB_COV": valid_cov}, "differs from", False), ({"EXPECTED_HEAD_SHA": "", "STUB_COV": valid_cov}, "differs from", False), ({"EXPECTED_HEAD_SHA": head_go, "STUB_RC": "1"}, "", True))
             cov_p = repo / "clients" / "go" / "coverage.out"
             for idx, (bad_env, needle, expect_call) in enumerate(bad_gen):
@@ -560,7 +652,7 @@ class GoCiCoverageCutoverTests(unittest.TestCase):
             cov_file.write_text(valid_cov, encoding="utf-8")
             (ws / "clients" / "rust" / "lcov.info").write_text("SF:lib.rs\nDA:1,1\nend_of_record\n", encoding="utf-8")
             _write_exec(ws / "scripts" / "codacy-coverage-reporter.sh", '#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "$STUB_LOG"\nexit "${STUB_RC:-0}"\n')
-            _write_exec(ws / "scripts" / "run-codacy-coverage.sh", '#!/usr/bin/env bash\nprintf "COV_DUAL|%s|%s\\n" "${RUBIN_GO_ONLY:-UNSET}" "${RUBIN_P2P_INTEROP:-UNSET}" >> "$STUB_LOG"\n')
+            _write_exec(ws / "scripts" / "run-codacy-coverage.sh", '#!/usr/bin/env bash\nprintf "COV_DUAL|%s|%s|%s|%s\\n" "${RUBIN_GO_ONLY:-UNSET}" "${RUBIN_P2P_INTEROP:-UNSET}" "${GO_COVER_OUT:-UNSET}" "${RUST_LCOV_OUT:-UNSET}" >> "$STUB_LOG"\n')
             _write_exec(tee_bin / "tee", '#!/usr/bin/env bash\nmkdir -p "$STUB_TEE_DIR"\ncat > "$STUB_TEE_DIR/$(basename "$1")"\n')
             base_env = {**os.environ, "PATH": f"{tee_bin}:{os.environ['PATH']}", "STUB_TEE_DIR": str(tee_dir), "STUB_LOG": str(log), "CODACY_API_TOKEN": "tok", "CODACY_ORGANIZATION_PROVIDER": "gh", "CODACY_USERNAME": "2tbmz9y2xt-lang", "CODACY_PROJECT_NAME": "rubin-protocol", "CODACY_COMMIT_UUID": head_sha, "EXPECTED_GO_SHA256": hashlib.sha256(valid_cov.encode("utf-8")).hexdigest()}
             def run_rep(script: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
@@ -583,7 +675,34 @@ class GoCiCoverageCutoverTests(unittest.TestCase):
             cov_file.write_text(valid_cov, encoding="utf-8")
             self.assertEqual((run_rep(report_script, {**base_env, "STUB_RC": "1"}).returncode != 0, bool(log.read_text(encoding="utf-8")), run_rep(final_script, {**base_env, "STUB_RC": "1"}).returncode != 0, bool(log.read_text(encoding="utf-8"))), (True, True, True, True))
             self.assertEqual((run_rep(dual_script, base_env).returncode, "--force-coverage-parser go" in log.read_text(encoding="utf-8"), "--force-coverage-parser lcov" in log.read_text(encoding="utf-8"), "final " in log.read_text(encoding="utf-8"), all((tee_dir / n).is_file() for n in ("codacy_report_go.log", "codacy_report_rust.log", "codacy_final.log"))), (0, True, True, True, True))
-            self.assertEqual((run_rep(dual_gen_s, {**base_env, "RUBIN_GO_ONLY": "1", "RUBIN_P2P_INTEROP": "1"}).returncode, log.read_text(encoding="utf-8").strip()), (0, "COV_DUAL|UNSET|UNSET"))
+            self.assertEqual((run_rep(dual_gen_s, {**base_env, "RUBIN_GO_ONLY": "1", "RUBIN_P2P_INTEROP": "1", "GO_COVER_OUT": str(Path(td) / "amb.out"), "RUST_LCOV_OUT": str(Path(td) / "amb.info")}).returncode, log.read_text(encoding="utf-8").strip()), (0, "COV_DUAL|UNSET|UNSET|UNSET|UNSET"))
+
+    @_NEED_YAML
+    def test_coverage_workflow_isolated_go_probe(self) -> None:
+        probe_script = _step_by_id(self.cov_doc, "coverage", "probe_go")["run"]
+        with tempfile.TemporaryDirectory() as td:
+            ws, stub_bin, log, sentinel = _setup_cov_ws(td)
+            rtemp, rlink = Path(td).resolve() / "rtemp", Path(td).resolve() / "rlink"
+            rtemp.mkdir()
+            rlink.symlink_to(rtemp)
+            _write_exec(ws / "scripts" / "run-codacy-coverage.sh", COVERAGE_SCRIPT.read_text(encoding="utf-8"))
+            _write_exec(ws / "scripts" / "dev-env.sh", '#!/usr/bin/env bash\nset -euo pipefail\nprintf "PROBE|%s|%s|%s|%s|%s\\n" "${RUBIN_GO_ONLY:-UNSET}" "${RUBIN_P2P_INTEROP:-UNSET}" "${GO_COVER_OUT:-UNSET}" "${RUST_LCOV_OUT:-UNSET}" "$*" >> "$STUB_LOG"\nif [[ "${STUB_RUN_REAL:-0}" == "1" ]]; then shift 2; RUBIN_GO_ONLY=1 exec "$@"; fi\n[[ "${STUB_RC:-0}" == "0" ]] || exit "${STUB_RC}"\nif [[ -n "${STUB_COV+x}" ]]; then printf "%s" "$STUB_COV" > "$GO_COVER_OUT"; fi\nif [[ "${STUB_TOUCH_CANON:-0}" == "1" ]]; then printf "%s" "${STUB_COV:-}" > clients/go/coverage.out; fi\n')
+            base_env = {**{k: v for k, v in os.environ.items() if k not in {"RUBIN_GO_ONLY", "RUBIN_P2P_INTEROP", "GO_COVER_OUT", "RUST_LCOV_OUT"}}, "PATH": f"{stub_bin}:{os.environ['PATH']}", "STUB_LOG": str(log), "RUNNER_TEMP": str(rtemp)}
+            probe_out, canon_out = rtemp / "go-only.out", ws / "clients" / "go" / "coverage.out"
+            probe_out.write_text("stale\n", encoding="utf-8")
+            canon_out.write_text("stale\n", encoding="utf-8")
+            proc_ok = _run_bash(probe_script, cwd=ws, env={**base_env, "STUB_RUN_REAL": "1", "RUBIN_GO_ONLY": "2", "RUBIN_P2P_INTEROP": "1", "GO_COVER_OUT": str(ws / "ambient.out"), "RUST_LCOV_OUT": str(probe_out)})
+            calls = log.read_text(encoding="utf-8")
+            self.assertEqual((proc_ok.returncode, probe_out.read_text(encoding="utf-8"), canon_out.exists(), sentinel.read_text(encoding="utf-8"), "CARGO|" in calls, f"PROBE|UNSET|UNSET|{probe_out}|UNSET|--go -- scripts/run-codacy-coverage.sh" in calls), (0, VALID_GO_COV, False, "SF:sentinel.rs\nend_of_record\n", False, True), proc_ok.stderr)
+            rfile = Path(td).resolve() / "rfile"
+            rfile.write_text("x\n", encoding="utf-8")
+            bad_cases = (({"RUNNER_TEMP": ""}, "RUNNER_TEMP must be", False), ({"RUNNER_TEMP": "clients/go"}, "RUNNER_TEMP must be", False), ({"RUNNER_TEMP": str(rlink)}, "RUNNER_TEMP must be", False), ({"RUNNER_TEMP": str(Path(td).resolve() / "missing_rtemp"), "STUB_RUN_REAL": "1"}, "RUNNER_TEMP must be", False), ({"RUNNER_TEMP": str(rfile), "STUB_RUN_REAL": "1"}, "RUNNER_TEMP must be", False), ({}, "missing or empty", True), ({"STUB_COV": VALID_GO_COV, "STUB_TOUCH_CANON": "1"}, "unexpected clients/go/coverage.out", True), ({"STUB_COV": ""}, "missing or empty", True), ({"STUB_COV": "SF:lib.rs\nDA:1,1\n"}, "invalid Go coverage header", True), ({"STUB_COV": "mode: set\n"}, "has no data rows", True), ({"STUB_COV": f"{VALID_GO_COV}{COV_FIXTURE_ROW}\n"}, "contains tagged fixture rows", True), ({"STUB_COV": f"mode: set\n{COV_CONSENSUS_ROW}\n"}, "missing production internal/mdbx rows", True), ({"STUB_COV": f"mode: set\n{COV_CONSENSUS_ROW}\n{COV_MDBX_TEST_ROW}\n"}, "missing production internal/mdbx rows", True), ({"STUB_RC": "1"}, "", True))
+            for idx, (ov, needle, ran) in enumerate(bad_cases):
+                with self.subTest(bad_probe=idx):
+                    probe_out.write_text(VALID_GO_COV, encoding="utf-8")
+                    log.write_text("", encoding="utf-8")
+                    proc = _run_bash(probe_script, cwd=ws, env={**base_env, **ov})
+                    self.assertEqual((proc.returncode != 0, needle in proc.stderr, bool(log.read_text(encoding="utf-8")), sentinel.read_text(encoding="utf-8")), (True, True, ran, "SF:sentinel.rs\nend_of_record\n"), proc.stderr)
 
 
 class GoCiRuntimePerfCutoverTests(unittest.TestCase):
@@ -593,19 +712,26 @@ class GoCiRuntimePerfCutoverTests(unittest.TestCase):
 
     def test_perf_suite_go_only_and_failure_isolation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            repo, out_dir, stub_bin, log, cargo_tgt, out_bad = Path(td) / "repo", Path(td) / "out", Path(td) / "bin", Path(td) / "calls.log", Path(td) / "target", Path(td) / "uncreated"
+            repo, out_dir, stub_bin, log, cargo_tgt, out_bad, trap_dir, work_dir, no_rust = (Path(td) / n for n in ("repo", "out", "bin", "calls.log", "target", "uncreated", "trap", "work", "no_rust"))
             crit_sentinel = cargo_tgt / "criterion" / "rubin_node_txpool" / "sentinel.txt"
-            for d in (repo / "clients/go", repo / "clients/rust", out_dir, crit_sentinel.parent):
+            for d in (repo / "clients/go", repo / "clients/rust", out_dir, crit_sentinel.parent, trap_dir / "repo/clients/go", trap_dir / "clients/go", trap_dir / "clients/rust", work_dir / "repo/clients/go", work_dir / "repo/clients/rust", no_rust / "clients/go"):
                 d.mkdir(parents=True)
             (out_dir / "rust_metrics.json").write_text('{"stale":true}\n', encoding="utf-8")
             crit_sentinel.write_text("keep\n", encoding="utf-8")
-            _write_exec(stub_bin / "go", '#!/usr/bin/env bash\nprintf "GO|%s\\n" "$*" >> "$STUB_LOG"\nprintf "%s\\n" "${STUB_GO_OUT:-BenchmarkMempoolAddTx-8 1 100.0 ns/op 10 B/op 1 allocs/op}"\nexit "${STUB_GO_RC:-0}"\n')
-            _write_exec(stub_bin / "cargo", '#!/usr/bin/env bash\nset -euo pipefail\nprintf "CARGO|%s\\n" "$*" >> "$STUB_LOG"\nif [[ "${STUB_CARGO_RC:-0}" != "0" ]]; then exit "${STUB_CARGO_RC}"; fi\nif [[ "${1:-}" == "bench" ]]; then mkdir -p "$CARGO_TARGET_DIR/criterion/rubin_node_txpool/admit/new"; printf \'{"mean":{"point_estimate":123.0,"confidence_interval":{"lower_bound":120.0,"upper_bound":126.0}}}\\n\' > "$CARGO_TARGET_DIR/criterion/rubin_node_txpool/admit/new/estimates.json"; fi\n')
-            def run_suite(extra_env: dict[str, str], args: tuple[str, ...] | None = None) -> subprocess.CompletedProcess[str]:
-                env = {**{k: v for k, v in os.environ.items() if k not in {"RUBIN_GO_ONLY", "RUBIN_P2P_INTEROP", "CARGO_TARGET_DIR"}}, "PATH": f"{stub_bin}:{os.environ['PATH']}", "STUB_LOG": str(log), **extra_env}
-                return subprocess.run(["bash", str(PERF_SUITE), *(args if args is not None else ("--repo-root", str(repo), "--output-dir", str(out_dir)))], cwd=repo, env=env, capture_output=True, text=True, check=False)
+            default_go = Path(td) / "go_default.txt"
+            default_go.write_text(_go_bench_lines(GO_PERF_BENCHMARKS) + "\n", encoding="utf-8")
+            _write_exec(stub_bin / "go", '#!/usr/bin/env bash\nprintf "GO|%s|%s\\n" "$(pwd -P)" "$*" >> "$STUB_LOG"\nif [[ -n "${STUB_GO_OUT+x}" ]]; then printf "%s\\n" "$STUB_GO_OUT"; else cat "$STUB_GO_DEFAULT"; fi\nexit "${STUB_GO_RC:-0}"\n')
+            _write_exec(stub_bin / "cargo", '#!/usr/bin/env bash\nset -euo pipefail\nprintf "CARGO|%s|%s\\n" "$(pwd -P)" "$*" >> "$STUB_LOG"\nif [[ "${STUB_CARGO_RC:-0}" != "0" ]]; then exit "${STUB_CARGO_RC}"; fi\nif [[ "${1:-}" == "bench" ]]; then mkdir -p "$CARGO_TARGET_DIR/criterion/rubin_node_txpool/admit/new"; printf \'{"mean":{"point_estimate":123.0,"confidence_interval":{"lower_bound":120.0,"upper_bound":126.0}}}\\n\' > "$CARGO_TARGET_DIR/criterion/rubin_node_txpool/admit/new/estimates.json"; fi\n')
+            def run_suite(extra_env: dict[str, str], args: tuple[str, ...] | None = None, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+                env = {**{k: v for k, v in os.environ.items() if k not in {"RUBIN_GO_ONLY", "RUBIN_P2P_INTEROP", "CARGO_TARGET_DIR"}}, "PATH": f"{stub_bin}:{os.environ['PATH']}", "STUB_LOG": str(log), "STUB_GO_DEFAULT": str(default_go), **extra_env}
+                return subprocess.run(["bash", str(PERF_SUITE), *(args if args is not None else ("--repo-root", str(repo), "--output-dir", str(out_dir)))], cwd=cwd or repo, env=env, capture_output=True, text=True, check=False)
             proc_ok = run_suite({"RUBIN_GO_ONLY": "1"})
             self.assertEqual((proc_ok.returncode, (out_dir / "go_metrics.json").is_file(), (out_dir / "rust_metrics.json").read_text(encoding="utf-8"), crit_sentinel.exists(), "CARGO|" in log.read_text(encoding="utf-8"), run_suite({"RUBIN_GO_ONLY": "1", "CARGO_TARGET_DIR": "relative/path"}).returncode), (0, True, '{"stale":true}\n', True, False, 0), proc_ok.stderr)
+            log.write_text("", encoding="utf-8")
+            proc_rel = run_suite({"RUBIN_GO_ONLY": "1", "CDPATH": f"{trap_dir}:."}, ("--repo-root", "repo", "--output-dir", "rel_out"), cwd=work_dir)
+            proc_rel_d = run_suite({"CARGO_TARGET_DIR": str(cargo_tgt), "CDPATH": f"{trap_dir}:."}, ("--repo-root", "repo", "--output-dir", "rel_out"), cwd=work_dir)
+            rel_calls = log.read_text(encoding="utf-8")
+            self.assertEqual((proc_rel.returncode, proc_rel_d.returncode, (work_dir / "rel_out" / "go_metrics.json").is_file(), (work_dir / "rel_out" / "rust_metrics.json").is_file(), f"GO|{(work_dir / 'repo/clients/go').resolve()}|" in rel_calls, f"CARGO|{(work_dir / 'repo/clients/rust').resolve()}|" in rel_calls, str(trap_dir.resolve()) not in rel_calls), (0, 0, True, True, True, True, True), proc_rel.stderr + proc_rel_d.stderr)
             tee_bin = Path(td) / "tee_bin"
             _write_exec(tee_bin / "tee", '#!/usr/bin/env bash\ncat > "$1"\nexit 1\n')
             for fail_env in ({"RUBIN_GO_ONLY": "1", "STUB_GO_OUT": "no benchmark rows"}, {"RUBIN_GO_ONLY": "1", "STUB_GO_RC": "1"}, {"RUBIN_GO_ONLY": "1", "PATH": f"{tee_bin}:{stub_bin}:{os.environ['PATH']}"}):
@@ -613,11 +739,47 @@ class GoCiRuntimePerfCutoverTests(unittest.TestCase):
                 self.assertEqual((run_suite(fail_env).returncode, (out_dir / "go_metrics.json").exists()), (1, False))
             self.assertIn("BenchmarkMempoolAddTx-8", (out_dir / "go_runtime_raw.txt").read_text(encoding="utf-8"))
             proc_bad, proc_dual = run_suite({"RUBIN_GO_ONLY": "2"}, ("--repo-root", str(repo), "--output-dir", str(out_bad))), run_suite({})
-            self.assertEqual((proc_bad.returncode, out_bad.exists(), "RUBIN_GO_ONLY" in proc_bad.stderr, run_suite({"RUBIN_GO_ONLY": "1"}, ("--repo-root",)).returncode, proc_dual.returncode, "CARGO_TARGET_DIR must be an absolute path" in proc_dual.stderr), (2, False, True, 2, 2, True))
+            bad_cli_args = (("--repo-root",), ("--repo-root", str(repo), "--output-dir"), ("--repo-root", str(repo)), ("--output-dir", str(out_bad)), ("--unknown",))
+            self.assertEqual((proc_bad.returncode, out_bad.exists(), "RUBIN_GO_ONLY" in proc_bad.stderr, [(run_suite({"RUBIN_GO_ONLY": "1"}, a).returncode, out_bad.exists()) for a in bad_cli_args], proc_dual.returncode, "CARGO_TARGET_DIR must be an absolute path" in proc_dual.stderr), (2, False, True, [(2, False)] * len(bad_cli_args), 2, True))
+            crit_sentinel.parent.mkdir(parents=True, exist_ok=True)
+            crit_sentinel.write_text("keep\n", encoding="utf-8")
             log.write_text("", encoding="utf-8")
             proc_d = run_suite({"CARGO_TARGET_DIR": str(cargo_tgt)})
             rust_doc, calls = json.loads((out_dir / "rust_metrics.json").read_text(encoding="utf-8"), parse_constant=_parse_finite, parse_float=_parse_finite), log.read_text(encoding="utf-8")
-            self.assertEqual((proc_d.returncode, crit_sentinel.exists(), "stale" in rust_doc, rust_doc["metrics"]["rubin_node_txpool/admit"]["ns_per_op"], "CARGO|clean --workspace" in calls, "CARGO|bench " in calls, [run_suite({"CARGO_TARGET_DIR": str(cargo_tgt), **ov}).returncode for ov in ({"STUB_GO_RC": "1"}, {"STUB_CARGO_RC": "1"}, {"STUB_GO_RC": "1", "STUB_CARGO_RC": "1"})]), (0, False, False, 123.0, True, True, [1, 2, 3]), proc_d.stderr)
+            rust_cwd = (repo / "clients/rust").resolve()
+            self.assertEqual((proc_d.returncode, crit_sentinel.exists(), "stale" in rust_doc, rust_doc["metrics"]["rubin_node_txpool/admit"]["ns_per_op"], f"CARGO|{rust_cwd}|clean --workspace" in calls, f"CARGO|{rust_cwd}|bench " in calls, [run_suite({"CARGO_TARGET_DIR": str(cargo_tgt), **ov}).returncode for ov in ({"STUB_GO_RC": "1"}, {"STUB_CARGO_RC": "1"}, {"STUB_GO_RC": "1", "STUB_CARGO_RC": "1"})]), (0, False, False, 123.0, True, True, [1, 2, 3]), proc_d.stderr)
+            log.write_text("", encoding="utf-8")
+            proc_no_rust = run_suite({"CARGO_TARGET_DIR": str(cargo_tgt)}, ("--repo-root", str(no_rust), "--output-dir", str(out_dir)), cwd=Path(td))
+            self.assertEqual((proc_no_rust.returncode, "CARGO|" not in log.read_text(encoding="utf-8")), (2, True), proc_no_rust.stderr)
+
+    def test_perf_suite_completeness_and_compare_no_data(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo, base_out, head_out, cmp_out, stub_bin, cargo_tgt = (Path(td) / n for n in ("repo", "base", "head", "cmp", "bin", "target"))
+            for d in (repo / "clients/go", repo / "clients/rust", base_out, head_out, cargo_tgt):
+                d.mkdir(parents=True)
+            _write_exec(stub_bin / "go", '#!/usr/bin/env bash\nprintf "%s\\n" "${STUB_GO_OUT:-}"\nexit "${STUB_GO_RC:-0}"\n')
+            _write_exec(stub_bin / "cargo", '#!/usr/bin/env bash\nset -euo pipefail\nif [[ "${STUB_CARGO_RC:-0}" != "0" ]]; then exit "${STUB_CARGO_RC}"; fi\nif [[ "${1:-}" == "bench" ]]; then mkdir -p "$CARGO_TARGET_DIR/criterion/rubin_node_txpool/admit/new"; printf \'{"mean":{"point_estimate":123.0,"confidence_interval":{"lower_bound":120.0,"upper_bound":126.0}}}\\n\' > "$CARGO_TARGET_DIR/criterion/rubin_node_txpool/admit/new/estimates.json"; fi\n')
+            clean_env = {**{k: v for k, v in os.environ.items() if k not in {"RUBIN_GO_ONLY", "RUBIN_P2P_INTEROP", "CARGO_TARGET_DIR"}}, "PATH": f"{stub_bin}:{os.environ['PATH']}"}
+            all_seven, one_of_seven, six_of_seven, no_first = _go_bench_lines(GO_PERF_BENCHMARKS), _go_bench_lines((GO_PERF_BENCHMARKS[0],)), _go_bench_lines(GO_PERF_BENCHMARKS[:4] + GO_PERF_BENCHMARKS[5:]), _go_bench_lines(GO_PERF_BENCHMARKS[1:])
+            inf_bop = f"{GO_PERF_BENCHMARKS[0]}-8\t1\t100.0 ns/op\t1{'0' * 310} B/op\t1 allocs/op\n{no_first}"
+            inf_ns = f"{GO_PERF_BENCHMARKS[0]}-8\t1\t1{'0' * 310} ns/op\t10 B/op\t1 allocs/op\n{no_first}"
+            missing_six = "missing: " + ", ".join(GO_PERF_BENCHMARKS[1:])
+            proc_base = subprocess.run(["bash", str(PERF_SUITE), "--repo-root", str(repo), "--output-dir", str(base_out)], cwd=repo, env={**clean_env, "RUBIN_GO_ONLY": "1", "STUB_GO_OUT": all_seven}, capture_output=True, text=True, check=False)
+            self.assertEqual((proc_base.returncode, (base_out / "go_metrics.json").is_file()), (0, True), proc_base.stderr)
+            (base_out / "exit_code.txt").write_text("0\n", encoding="utf-8")
+            inc_cases = (({"RUBIN_GO_ONLY": "1", "STUB_GO_OUT": one_of_seven}, 1, missing_six), ({"RUBIN_GO_ONLY": "1", "STUB_GO_OUT": six_of_seven}, 1, "missing: BenchmarkCopyUtxoSet"), ({"RUBIN_GO_ONLY": "1", "STUB_GO_OUT": no_first}, 1, "missing: BenchmarkMempoolAddTx"), ({"CARGO_TARGET_DIR": str(cargo_tgt), "STUB_GO_OUT": one_of_seven}, 1, missing_six), ({"CARGO_TARGET_DIR": str(cargo_tgt), "STUB_GO_OUT": six_of_seven}, 1, "missing: BenchmarkCopyUtxoSet"), ({"CARGO_TARGET_DIR": str(cargo_tgt), "STUB_GO_OUT": no_first}, 1, "missing: BenchmarkMempoolAddTx"), ({"CARGO_TARGET_DIR": str(cargo_tgt), "STUB_GO_OUT": six_of_seven, "STUB_CARGO_RC": "1"}, 3, "missing: BenchmarkCopyUtxoSet"), ({"RUBIN_GO_ONLY": "1", "STUB_GO_OUT": inf_bop}, 1, "invalid JSON:"), ({"RUBIN_GO_ONLY": "1", "STUB_GO_OUT": inf_ns}, 1, "invalid JSON:"), ({"CARGO_TARGET_DIR": str(cargo_tgt), "STUB_GO_OUT": inf_bop}, 1, "invalid JSON:"))
+            for idx, (ov, want_rc, missing_text) in enumerate(inc_cases):
+                with self.subTest(incomplete=idx):
+                    (head_out / "go_metrics.json").write_text('{"stale":true}\n', encoding="utf-8")
+                    proc = subprocess.run(["bash", str(PERF_SUITE), "--repo-root", str(repo), "--output-dir", str(head_out)], cwd=repo, env={**clean_env, **ov}, capture_output=True, text=True, check=False)
+                    self.assertEqual((proc.returncode, (head_out / "go_metrics.json").exists(), "ERROR: incomplete Go runtime benchmarks" in proc.stderr, missing_text in proc.stderr), (want_rc, False, True, True), proc.stderr)
+            proc_cargo = subprocess.run(["bash", str(PERF_SUITE), "--repo-root", str(repo), "--output-dir", str(head_out)], cwd=repo, env={**clean_env, "CARGO_TARGET_DIR": str(cargo_tgt), "STUB_GO_OUT": all_seven, "STUB_CARGO_RC": "1"}, capture_output=True, text=True, check=False)
+            self.assertEqual((proc_cargo.returncode, (head_out / "go_metrics.json").is_file()), (2, True), proc_cargo.stderr)
+            proc_inc = subprocess.run(["bash", str(PERF_SUITE), "--repo-root", str(repo), "--output-dir", str(head_out)], cwd=repo, env={**clean_env, "RUBIN_GO_ONLY": "1", "STUB_GO_OUT": six_of_seven}, capture_output=True, text=True, check=False)
+            (head_out / "exit_code.txt").write_text(f"{proc_inc.returncode}\n", encoding="utf-8")
+            cmp_proc = subprocess.run([sys.executable, str(COMPARE_PERF), "--base-dir", str(base_out), "--head-dir", str(head_out), "--summary", str(cmp_out / "summary.md"), "--output", str(cmp_out / "delta.json")], cwd=repo, env={**clean_env, "RUBIN_GO_ONLY": "1"}, capture_output=True, text=True, check=False)
+            delta = json.loads((cmp_out / "delta.json").read_text(encoding="utf-8"), parse_constant=_parse_finite, parse_float=_parse_finite)
+            self.assertEqual((proc_inc.returncode, (head_out / "go_metrics.json").exists(), cmp_proc.returncode, delta["advisory_status"], delta["base_exit_code"], delta["head_exit_code"], bool(delta["input_issues"]), "go_metrics.json" in " ".join(delta["input_issues"])), (1, False, 0, "no_data", 0, 1, True, True), cmp_proc.stderr)
 
     @_NEED_YAML
     def test_perf_workflow_route_wiring_and_dispatch(self) -> None:

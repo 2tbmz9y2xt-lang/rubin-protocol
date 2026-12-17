@@ -59,6 +59,7 @@ GO_ROUTE_COMPANION_GROUP_2 = frozenset({
 REGULAR_BLOB_MODES = frozenset({"100644", "100755"})
 EVENT_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_INCOMPLETE_DIFF_STDERR_TOKENS = (b"renamelimit", b"too many files", b"rename detection", b"copy detection")
 GitRunner = Callable[..., subprocess.CompletedProcess[bytes]]
 
 
@@ -295,10 +296,16 @@ def _classify_diff_against_trees(base: str, head: str, records: list[tuple[str, 
         return GoRouteDecision(False, cfg, True, len(endpoints))
     return GoRouteDecision(False, "type change or non-regular path in diff", True, len(endpoints)) if non_regular else _classify_go_endpoints(endpoints, tree_b, tree_h)
 
+def _diff_had_incomplete_detection(stderr: bytes | None) -> bool:
+    lowered = (stderr or b"").lower()
+    return any(tok in lowered for tok in _INCOMPLETE_DIFF_STDERR_TOKENS)
+
 def _evaluate_verified_pair(base: str, head: str, run: GitRunner, path_present: Callable[[str], bool]) -> GoRouteDecision:
     diff = _run_git(run, ["diff", "--name-status", "-z", "--find-renames", "--find-copies", "--find-copies-harder", f"{base}..{head}"])
     if diff.returncode != 0:
         return GoRouteDecision(False, f"git diff failed for {base}..{head}", False)
+    if _diff_had_incomplete_detection(diff.stderr):
+        return GoRouteDecision(False, "incomplete rename/copy detection uses dual route", True)
     if diff.stdout == b"":
         return GoRouteDecision(False, "empty diff uses dual route", True, 0)
     records, error = parse_name_status_records(diff.stdout)

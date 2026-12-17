@@ -5,7 +5,6 @@ import argparse
 import json
 import math
 import os
-import re
 import statistics
 import sys
 from datetime import datetime, timezone
@@ -82,7 +81,7 @@ def selected_suites() -> tuple[str, ...]:
     raise SystemExit(2)
 
 
-_JSON_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"')
+_BRACKET_DELTA = {"{": 1, "[": 1, "}": -1, "]": -1}
 
 def _reject_const(token: str) -> Any:
     raise ValueError(f"non-finite JSON constant: {token}")
@@ -107,11 +106,16 @@ def _no_dup_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 def _check_json_depth(raw: str, limit: int = 64) -> None:
-    depth = 0
-    for ch in _JSON_STR_RE.sub("", raw):
-        depth += 1 if ch in "{[" else (-1 if ch in "}]" and depth > 0 else 0)
-        if depth > limit:
-            raise ValueError(f"JSON nesting depth exceeds {limit}")
+    depth, in_str, esc = 0, False, False
+    for ch in raw:
+        if in_str:
+            in_str, esc = (True, False) if esc else (ch != '"', ch == "\\")
+        elif ch == '"':
+            in_str = True
+        elif ch in _BRACKET_DELTA:
+            depth = max(0, depth + _BRACKET_DELTA[ch])
+            if depth > limit:
+                raise ValueError(f"JSON nesting depth exceeds {limit}")
 
 def _check_no_surrogates(value: Any) -> None:
     stack: list[Any] = [value]
