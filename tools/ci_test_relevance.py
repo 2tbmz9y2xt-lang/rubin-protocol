@@ -338,7 +338,7 @@ def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else list(argv)
     if not args:
         decision = decide(os.environ.get("GITHUB_EVENT_NAME", ""), os.environ.get("RUBIN_TEST_RELEVANCE_BASE_SHA", ""))
-        print(("RUN" if decision.run_test else "SKIP") + f": {decision.reason}")
+        print(("RUN" if decision.run_test else "SKIP") + f": {_safe_diag(decision.reason)}")
         with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
             output.write(f"run_test={'true' if decision.run_test else 'false'}\n")
         return 0

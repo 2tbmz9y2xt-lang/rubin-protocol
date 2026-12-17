@@ -1105,6 +1105,7 @@ class RuntimePerfAdvisoryTests(unittest.TestCase):
             bad_docs = tuple('{"suite":"go","metrics":{"BenchmarkMempoolAddTx":{"ns_per_op":' + v + '}}}' for v in ("NaN", '"NaN"', "1e309", "1" + "0" * 309, "true", "-1.0", "{}")) + (
                 '{"suite":"go","metrics":{"BenchmarkMempoolAddTx":{"ns_per_op":100.0,"ns_per_op":110.0}}}', '{"suite":"go","metrics":{"BenchmarkMempoolAddTx":{"ns_per_op":100.0,"b_per_op":-1.0}}}',
                 '{"suite":"go","metrics":{"\\ud800":{"ns_per_op":100.0}}}', '{"suite":"go","metrics":{"\\ud800":1,"\\ud800":2}}',
+                '{"suite":"go","metrics":{"BenchmarkCloneChainState":{"ns_per_op":100.0},"BenchmarkMempoolAddTx":{"ns_per_op":-1.0}}}',
             )
             for idx, raw_doc in enumerate(bad_docs):
                 with self.subTest(bad_trend=idx):

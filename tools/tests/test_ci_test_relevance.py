@@ -59,7 +59,7 @@ def go_runner(
 
 def git_run(repo: Path, *args: str) -> str:
     cmd = ["git", "-c", "commit.gpgsign=false", "-c", "user.name=Test", "-c", "user.email=t@example.com", *args]
-    return subprocess.run(cmd, cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True).stdout.strip()
+    return subprocess.run(cmd, cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", check=True).stdout.strip()
 
 def commit_file(repo: Path, rel: str, content: str, msg: str) -> str:
     path = repo / rel
@@ -168,8 +168,16 @@ class TestRelevanceTests(unittest.TestCase):
         self.assertEqual(commands[2][:4], ["git", "diff", "--name-status", "-z"])
         self.assertEqual(commands[2][-1], f"{base_sha}..HEAD")
         self.assertNotIn("origin/", " ".join(" ".join(command) for command in commands))
+        commands_go, go_run = [], go_runner()
+        def record_go(command, **kwargs):
+            commands_go.append(command)
+            return go_run(command, **kwargs)
+        subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, record_go, lambda _p: False)
+        diff_cmd = next(c for c in commands_go if c[:2] == ["git", "diff"])
+        self.assertEqual((diff_cmd[:4], diff_cmd[-1]), (["git", "diff", "--name-status", "-z"], f"{BASE_OID}..{HEAD_OID}"))
         for flag in ("--find-renames", "--find-copies", "--find-copies-harder"):
             self.assertIn(flag, commands[2])
+            self.assertIn(flag, diff_cmd)
 
     def test_workflow_keeps_json_unconditional_and_gates_other_steps(self):
         workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml").read_text()
@@ -332,19 +340,29 @@ class TestGoRouteSelectionTests(unittest.TestCase):
             commit_file(repo, "clients/go/go.mod", "module example.com/go\n", "init mod")
             base = commit_file(repo, "clients/go/node/a.go", "package node\n", "base")
             head = commit_file(repo, "clients/go/node/a.go", "package node\n// change\n", "go change")
-            out_ok, out_local, out_dirty, out_mm = Path(td) / "ok.out", Path(td) / "local.out", Path(td) / "dirty.out", Path(td) / "mm.out"
-            env = {**os.environ, "GITHUB_EVENT_NAME": "pull_request", "RUBIN_TEST_RELEVANCE_BASE_SHA": base, "RUBIN_TEST_RELEVANCE_HEAD_SHA": head, "GITHUB_OUTPUT": str(out_ok)}
-            self.assertEqual(subprocess.run([sys.executable, "-I", str(script), "--go-route"], cwd=repo, env=env, capture_output=True, text=True, check=False).returncode, 0)
-            self.assertEqual(out_ok.read_text(encoding="utf-8"), "go_only=true\n")
-            self.assertEqual(subprocess.run([sys.executable, "-I", str(script), "--go-route"], cwd=repo, env={**env, "GITHUB_EVENT_NAME": "local_candidate", "GITHUB_OUTPUT": str(out_local)}, capture_output=True, text=True, check=False).returncode, 0)
-            self.assertEqual(out_local.read_text(encoding="utf-8"), "go_only=true\n")
+            def run_cli(args: list[str], out: Path, **extra: str) -> subprocess.CompletedProcess[str]:
+                base_env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")} if "PYTHONIOENCODING" in extra else os.environ
+                flag = "-s" if "PYTHONIOENCODING" in extra else "-I"
+                return subprocess.run([sys.executable, flag, str(script), *args], cwd=repo, env={**base_env, "GITHUB_EVENT_NAME": "pull_request", "GITHUB_OUTPUT": str(out), **extra}, capture_output=True, encoding="utf-8", check=False)
+            go_env = {"RUBIN_TEST_RELEVANCE_BASE_SHA": base, "RUBIN_TEST_RELEVANCE_HEAD_SHA": head}
+            for tag, extra in (("ok", go_env), ("local", {**go_env, "GITHUB_EVENT_NAME": "local_candidate"})):
+                out_f = Path(td) / f"{tag}.out"
+                self.assertEqual((run_cli(["--go-route"], out_f, **extra).returncode, out_f.read_text(encoding="utf-8")), (0, "go_only=true\n"))
             (repo / "untracked.txt").write_text("dirty\n", encoding="utf-8")
-            self.assertEqual(subprocess.run([sys.executable, "-I", str(script), "--go-route"], cwd=repo, env={**env, "GITHUB_OUTPUT": str(out_dirty)}, capture_output=True, text=True, check=False).returncode, 1)
-            self.assertFalse(out_dirty.exists())
+            out_dirty, out_mm = Path(td) / "dirty.out", Path(td) / "mm.out"
+            self.assertEqual((run_cli(["--go-route"], out_dirty, **go_env).returncode, out_dirty.exists()), (1, False))
             (repo / "untracked.txt").unlink()
             git_run(repo, "checkout", "--detach", base)
-            self.assertEqual(subprocess.run([sys.executable, "-I", str(script), "--go-route"], cwd=repo, env={**env, "GITHUB_OUTPUT": str(out_mm)}, capture_output=True, text=True, check=False).returncode, 1)
-            self.assertFalse(out_mm.exists())
+            self.assertEqual((run_cli(["--go-route"], out_mm, **go_env).returncode, out_mm.exists()), (1, False))
+            git_run(repo, "checkout", "--detach", head)
+            out_go = Path(td) / "leg_go.out"
+            self.assertEqual((run_cli([], out_go, RUBIN_TEST_RELEVANCE_BASE_SHA=base).returncode, out_go.read_text(encoding="utf-8")), (0, "run_test=true\n"))
+            docs_head, out_docs, out_bad, out_uml = commit_file(repo, "docs/notes.md", "hi\n", "docs"), Path(td) / "leg_docs.out", Path(td) / "leg_bad.out", Path(td) / "leg_uml.out"
+            self.assertEqual((run_cli([], out_docs, RUBIN_TEST_RELEVANCE_BASE_SHA=head).returncode, out_docs.read_text(encoding="utf-8")), (0, "run_test=false\n"))
+            self.assertEqual((run_cli([], out_bad, RUBIN_TEST_RELEVANCE_BASE_SHA="bad").returncode, out_bad.read_text(encoding="utf-8")), (0, "run_test=true\n"))
+            commit_file(repo, "clients/go/node/ümlaut.go", "package node\n", "uml")
+            p_uml = run_cli([], out_uml, RUBIN_TEST_RELEVANCE_BASE_SHA=docs_head, PYTHONIOENCODING="ascii:strict")
+            self.assertEqual((p_uml.returncode, out_uml.read_text(encoding="utf-8") if out_uml.exists() else "", "UnicodeEncodeError" in p_uml.stderr), (0, "run_test=true\n", False), p_uml.stderr)
 
     def test_real_git_rename_from_rust_emits_dual(self):
         script = Path(__file__).resolve().parents[1] / "ci_test_relevance.py"
@@ -353,14 +371,19 @@ class TestGoRouteSelectionTests(unittest.TestCase):
             repo.mkdir()
             git_run(repo, "init", "-q")
             commit_file(repo, "clients/go/go.mod", "module example.com/go\n", "mod")
-            base = commit_file(repo, "clients/rust/src/a.rs", "fn main() {}\n", "rust")
+            rust_src = "pub fn stable_rust_helper() -> u64 { 0x1234_5678 }\n"
+            base = commit_file(repo, "clients/rust/src/a.rs", rust_src, "rust")
+            copy_head, out_copy = commit_file(repo, "clients/go/node/copied.go", rust_src, "copy rust to go"), Path(td) / "copy.out"
+            env_base = {**os.environ, "GITHUB_EVENT_NAME": "pull_request", "RUBIN_TEST_RELEVANCE_BASE_SHA": base}
+            p_copy = subprocess.run([sys.executable, "-I", str(script), "--go-route"], cwd=repo, env={**env_base, "RUBIN_TEST_RELEVANCE_HEAD_SHA": copy_head, "GITHUB_OUTPUT": str(out_copy)}, capture_output=True, text=True, check=False)
+            self.assertEqual((p_copy.returncode, out_copy.read_text(encoding="utf-8") if out_copy.exists() else ""), (0, "go_only=false\n"), p_copy.stderr)
+            git_run(repo, "checkout", "--detach", base)
             (repo / "clients/go/node").mkdir(parents=True, exist_ok=True)
             git_run(repo, "mv", "clients/rust/src/a.rs", "clients/go/node/a.go")
             git_run(repo, "commit", "-m", "rename rust to go")
             head, out_file = git_run(repo, "rev-parse", "HEAD"), Path(td) / "rename.out"
-            env = {**os.environ, "GITHUB_EVENT_NAME": "pull_request", "RUBIN_TEST_RELEVANCE_BASE_SHA": base, "RUBIN_TEST_RELEVANCE_HEAD_SHA": head, "GITHUB_OUTPUT": str(out_file)}
-            self.assertEqual(subprocess.run([sys.executable, "-I", str(script), "--go-route"], cwd=repo, env=env, capture_output=True, text=True, check=False).returncode, 0)
-            self.assertEqual(out_file.read_text(encoding="utf-8"), "go_only=false\n")
+            p_ren = subprocess.run([sys.executable, "-I", str(script), "--go-route"], cwd=repo, env={**env_base, "RUBIN_TEST_RELEVANCE_HEAD_SHA": head, "GITHUB_OUTPUT": str(out_file)}, capture_output=True, text=True, check=False)
+            self.assertEqual((p_ren.returncode, out_file.read_text(encoding="utf-8") if out_file.exists() else ""), (0, "go_only=false\n"), p_ren.stderr)
             with redirect_stdout(io.StringIO()):
                 self.assertTrue(subject.decide("pull_request", base, runner(b"invalid"), lambda _p: False).run_test)
 
