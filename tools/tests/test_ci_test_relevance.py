@@ -35,10 +35,12 @@ def _rev_parse_reply(target: str, head_oid: str, codes: tuple[int, int, int]) ->
 def go_runner(
     payload=b"M\0clients/go/node/a.go\0", *, tree_b: dict[str, str] | None = None, tree_h: dict[str, str] | None = None,
     head_oid: str = HEAD_OID, base_code: int = 0, head_code: int = 0, checkout_code: int = 0,
-    ancestor_code: int = 0, status_code: int = 0, status_out: bytes = b"", diff_code: int = 0, ls_b_code: int = 0, ls_h_code: int = 0,
+    ancestor_code: int = 0, status_code: int = 0, status_out: bytes = b"", diff_code: int = 0,
+    ls_b_code: int = 0, ls_h_code: int = 0, ls_b_out: bytes | None = None, ls_h_out: bytes | None = None,
 ):
     default_tree = {"clients/go/go.mod": "100644", "conformance/go.mod": "100644", "clients/go/node/a.go": "100644"}
-    tb, th = (default_tree if tree_b is None else tree_b), (default_tree if tree_h is None else tree_h)
+    b_out = tree_bytes(default_tree if tree_b is None else tree_b) if ls_b_out is None else ls_b_out
+    h_out = tree_bytes(default_tree if tree_h is None else tree_h) if ls_h_out is None else ls_h_out
     rev_codes = (base_code, head_code, checkout_code)
 
     def run(command, **_kwargs):
@@ -50,7 +52,7 @@ def go_runner(
         elif sub == "status":
             code, out = status_code, status_out
         elif sub == "ls-tree":
-            code, out = (ls_b_code, tree_bytes(tb)) if command[-1] == BASE_OID else (ls_h_code, tree_bytes(th))
+            code, out = (ls_b_code, b_out) if command[-1] == BASE_OID else (ls_h_code, h_out)
         else:
             code, out = diff_code, payload
         return subprocess.CompletedProcess(command, code, out, b"")
@@ -122,7 +124,7 @@ class TestRelevanceTests(unittest.TestCase):
 
     def test_malformed_empty_unknown_and_invalid_records_run(self):
         payloads = (
-            b"", b"\0", b"M\0tools/a.py", b"R\0a\0b\0", b"R101\0a\0b\0",
+            b"", b"\0", b"M\0docs/a.md", b"R\0a\0b\0", b"R101\0a\0b\0",
             b"Cabc\0a\0b\0", b"X\0a\0", b"M\0\0", b"M\0../a\0",
             b"M\0/a\0", b"M\0\xff\0", b"M\0a\\b\0", b"M\0a\nb\0",
             b"M\0a\rb\0", b"M\0a\tb\0", b"M\0a\x7fb\0",
@@ -133,7 +135,8 @@ class TestRelevanceTests(unittest.TestCase):
         )
         for payload in payloads:
             with self.subTest(payload=payload):
-                self.assertTrue(self.decision(payload).run_test)
+                dec = self.decision(payload)
+                self.assertEqual((dec.run_test, dec.reason.startswith("test input:")), (True, False))
 
     def test_events_and_git_errors_run(self):
         self.assertTrue(subject.decide("push", "", runner()).run_test)
@@ -305,21 +308,24 @@ class TestGoRouteSelectionTests(unittest.TestCase):
         for event in ("push", "schedule", "workflow_dispatch"):
             res = subject.decide_go_route(event, "", "", go_runner(), lambda _p: False)
             self.assertEqual((res.valid, res.go_only), (True, False))
+        ls_entry = b"100644 blob " + b"1" * 40 + b"\tclients/go/node/a.go\0"
+        invalid_runners = (
+            go_runner(base_code=1), go_runner(head_code=1), go_runner(checkout_code=1), go_runner(head_oid=BASE_OID),
+            go_runner(ancestor_code=1), go_runner(status_out=b" M clients/go/node/a.go\0"), go_runner(status_code=128, status_out=b""),
+            go_runner(diff_code=1), go_runner(b""), go_runner(b"M\0../escape.go\0"), go_runner(b"M\0clients/go/node/a.go"),
+            go_runner(b"X\0clients/go/node/a.go\0"), go_runner(b"\xff\0clients/go/node/a.go\0"), go_runner(b"R100\0clients/go/node/a.go\0"),
+            go_runner(b"M\0clients/go/\xff.go\0"), go_runner(b"M\0clients/go/node/a.go\0X\0clients/rust/src/a.rs\0"),
+            go_runner(b"M\0clients/go/node/a.go\0M\0\xff\0"), go_runner(ls_h_code=1),
+            go_runner(diff(("A", "conformance/helper.go")), tree_h={"clients/go/go.mod": "100644", "conformance/go.mod": "100644", "conformance/helper.go": "100644"}, ls_b_code=1),
+            go_runner(diff(("M", "clients/go/missing.go"))), go_runner(ls_b_out=ls_entry[:-1]),
+            go_runner(ls_h_out=ls_entry[:-1]), go_runner(ls_h_out=ls_entry.replace(b"\t", b" ")),
+            go_runner(ls_h_out=tree_bytes({"clients/go/go.mod": "100644"}) + ls_entry * 2),
+        )
         invalid_cases = (
             subject.decide_go_route("", BASE_OID, HEAD_OID, go_runner(), lambda _p: False),
             subject.decide_go_route("BAD!", BASE_OID, HEAD_OID, go_runner(), lambda _p: False),
             subject.decide_go_route("pull_request", "short", HEAD_OID, go_runner(), lambda _p: False),
-            subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(base_code=1), lambda _p: False),
-            subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(head_code=1), lambda _p: False),
-            subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(head_oid=BASE_OID), lambda _p: False),
-            subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(ancestor_code=1), lambda _p: False),
-            subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(status_out=b" M clients/go/node/a.go\0"), lambda _p: False),
-            subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(diff_code=1), lambda _p: False),
-            subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(b""), lambda _p: False),
-            subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(b"M\0../escape.go\0"), lambda _p: False),
-            subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(ls_h_code=1), lambda _p: False),
-            subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(diff(("A", "conformance/helper.go")), tree_h={"clients/go/go.mod": "100644", "conformance/go.mod": "100644", "conformance/helper.go": "100644"}, ls_b_code=1), lambda _p: False),
-            subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(diff(("M", "clients/go/missing.go"))), lambda _p: False),
+            *(subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, run, lambda _p: False) for run in invalid_runners),
         )
         for idx, res in enumerate(invalid_cases):
             with self.subTest(case=idx):

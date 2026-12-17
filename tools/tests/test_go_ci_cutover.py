@@ -222,7 +222,7 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
                 env_rf = {**_build_validator_env(self.doc, repo, meta, go_only=True, extra_overrides={fjob: {"run_formal": ""}}), f"OUTPUT_{fjob}_run_formal": ""}
                 proc = _run_bash(self.validator_script, cwd=repo, env=env_rf)
                 self.assertEqual((proc.returncode, "run_formal" in proc.stderr, "actual_checkout" in proc.stderr), (1, True, False))
-            for bad_env, needle in ((_build_validator_env(self.doc, repo, meta, go_only=True, run_test=False), "run_test"), (_build_validator_env(self.doc, repo, meta, go_only=True, step_overrides={"security_ai": {"cache_cargo_audit": "success"}}), "cache_cargo_audit")):
+            for bad_env, needle in ((_build_validator_env(self.doc, repo, meta, go_only=True, run_test=False), "run_test"), (_build_validator_env(self.doc, repo, meta, go_only=True, step_overrides={"security_ai": {"cache_cargo_audit": "success"}}), "cache_cargo_audit"), (_build_validator_env(self.doc, repo, meta, go_only=True, extra_overrides={"go_race_node": {"mdbx_discovered_tests": ",".join(MDBX_REQUIRED[:-1])}}), "incomplete MDBX discovery"), (_build_validator_env(self.doc, repo, meta, go_only=True, step_overrides={"policy": {"go_route": "unknown"}}), "invalid outcome")):
                 proc = _run_bash(self.validator_script, cwd=repo, env=bad_env)
                 self.assertEqual((proc.returncode, needle in proc.stderr, "actual_checkout" in proc.stderr), (1, True, False))
 
@@ -286,8 +286,10 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
             env_omitted = _build_validator_env(self.doc, repo, meta, go_only=True, step_overrides={"go_race_node": {"mdbx_race": "skipped"}}, extra_overrides={"go_race_node": {"mdbx_has_all_required": kv_v1["has_all_required"], "mdbx_missing_tests": kv_v1["missing_tests"], "mdbx_discovered_tests": kv_v1["discovered_tests"]}})
             val_proc = _run_bash(self.validator_script, cwd=repo, env=env_omitted)
             self.assertEqual((val_proc.returncode, "mdbx_race" in val_proc.stderr, "TestTreeRootReadV1" in val_proc.stderr), (1, True, True))
-            for bad_out, bad_rc in (("", "0"), (pkg_footer, "0"), ("TestTreeRootReadV1\n", "0"), ("garbage\n" + pkg_footer, "0"), ("", "1")):
-                self.assertNotEqual(_run_bash(list_script, cwd=repo, env={**os.environ, "GITHUB_OUTPUT": str(Path(td) / "bad.out"), "STUB_OUT": bad_out, "STUB_RC": bad_rc}).returncode, 0)
+            for idx, (bad_stub, bad_rc, needle) in enumerate((("", "0", "empty or incomplete"), (pkg_footer, "0", "empty or incomplete"), ("\n".join(ten_tests) + "\n", "0", "missing package footer"), ("TestTreeRootReadV1\nok  \tother/pkg\t0.01s\n", "0", "missing package footer"), ("TestTreeRootReadV1\nTestTreeRootReadV1\n" + pkg_footer, "0", "invalid or duplicate entry"), ("garbage\n" + pkg_footer, "0", "invalid or duplicate entry"), ("", "1", ""))):
+                bad_out = Path(td) / f"bad_{idx}.out"
+                proc = _run_bash(list_script, cwd=repo, env={**os.environ, "GITHUB_OUTPUT": str(bad_out), "STUB_OUT": bad_stub, "STUB_RC": bad_rc})
+                self.assertEqual((proc.returncode != 0, needle in proc.stderr, bad_out.exists()), (True, True, False))
 
     def test_ndjson_verifiers_enforce_named_passes(self) -> None:
         race_script, node_script, fixture_script = (_step_by_id(self.doc, "go_race_node", "mdbx_race")["run"], _step_by_id(self.doc, "go_race_node", "node_race")["run"], _step_by_id(self.doc, "test", "go_mdbx_fixture")["run"])
@@ -307,6 +309,11 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
                 for bad_act in ("skip", "fail"):
                     proc = _run_bash(script, cwd=ws, env={**base_e, "STUB_OUT": _ndjson_passes(full_set) + json.dumps({"Action": bad_act, "Test": f"{full_set[0]}/sub"}, separators=(",", ":"), allow_nan=False) + "\n"})
                     self.assertEqual((proc.returncode, f"action={bad_act}" in proc.stderr), (1, True))
+                for bad_json, err_needle in (("", "empty go test -json output"), (_ndjson_passes(full_set) + '{"Action":"fail","Test":"' + full_set[0] + '"\n', "JSONDecodeError"), (_ndjson_passes(full_set) + '{"Action":"output","Elapsed":NaN}\n', "ValueError: NaN"), (_ndjson_passes(full_set) + '{"Action":"output","Elapsed":1e309}\n', "ValueError: 1e309"), (_ndjson_passes(full_set) + "[]\n", "non-object JSON event")):
+                    proc = _run_bash(script, cwd=ws, env={**base_e, "STUB_OUT": bad_json})
+                    self.assertEqual((proc.returncode != 0, err_needle in proc.stderr), (True, True))
+            proc_inc = _run_bash(race_script, cwd=ws, env={**os.environ, "GO_ONLY": "true", "DISCOVERED_TESTS": ",".join(MDBX_REQUIRED[:-1]), "STUB_OUT": _ndjson_passes(MDBX_REQUIRED[:-1])})
+            self.assertEqual((proc_inc.returncode != 0, "incomplete MDBX discovered set" in proc_inc.stderr), (True, True))
 
     def test_dispatch_steps_honor_go_only_and_dual_profiles(self) -> None:
         go_tests_script = _step_by_id(self.doc, "test", "go_tests")["run"]
