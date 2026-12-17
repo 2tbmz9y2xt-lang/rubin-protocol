@@ -38,15 +38,23 @@ def _nested_go_doc(depth: int) -> str:
 
 
 class RuntimePerfAdvisoryTests(unittest.TestCase):
-    def _run_cli(self, script: Path, args: list[str], *, go_only: str | None = None) -> subprocess.CompletedProcess[str]:
+    def _run_cli(self, script: Path, args: list[str], *, go_only: str | None = None, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         env = {**os.environ, "RUBIN_GO_ONLY": go_only} if go_only is not None else {k: v for k, v in os.environ.items() if k != "RUBIN_GO_ONLY"}
+        if extra_env:
+            env.update(extra_env)
         # The command is a repo-local script through sys.executable with temp file arguments only.
         return subprocess.run([sys.executable, str(script), *args], check=False, capture_output=True, text=True, env=env)  # nosec B603
 
-    def run_compare(self, base: Path, head: Path, out: Path, *, go_only: str | None = None) -> dict:
+    def _assert_default_json_loads(self, path: Path) -> None:
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONINTMAXSTRDIGITS"}
+        # The command invokes sys.executable to parse a temp output artifact without PYTHONINTMAXSTRDIGITS.
+        proc = subprocess.run([sys.executable, "-c", "import json, pathlib, sys; json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))", str(path)], check=False, capture_output=True, text=True, env=env)  # nosec B603
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def run_compare(self, base: Path, head: Path, out: Path, *, go_only: str | None = None, extra_env: dict[str, str] | None = None) -> dict:
         summary = out / "summary.md"
         delta = out / "delta.json"
-        proc = self._run_cli(COMPARE, ["--base-dir", str(base), "--head-dir", str(head), "--summary", str(summary), "--output", str(delta)], go_only=go_only)
+        proc = self._run_cli(COMPARE, ["--base-dir", str(base), "--head-dir", str(head), "--summary", str(summary), "--output", str(delta)], go_only=go_only, extra_env=extra_env)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertTrue(summary.exists())
         self.assertTrue(delta.exists())
@@ -1060,6 +1068,14 @@ class RuntimePerfAdvisoryTests(unittest.TestCase):
                         issue.encode("utf-8")
                     item = next(d for d in c_doc["advisory"] if d["benchmark"] == "BenchmarkMempoolAddTx")
                     self.assertEqual((item["status"], item["delta_pct"], bool(c_doc["input_issues"])), ("no_data", None, has_issue))
+            with self.subTest(edge="big_int"):
+                (base / "go_metrics.json").write_text(ok_100, encoding="utf-8")
+                (head / "go_metrics.json").write_text('{"suite":"go","metrics":{"BenchmarkMempoolAddTx":{"ns_per_op":' + ("1" + "0" * 5000) + '}}}', encoding="utf-8")
+                big_out = root / "edge_big_int"
+                c_doc = self.run_compare(base, head, big_out, go_only="1", extra_env={"PYTHONINTMAXSTRDIGITS": "0"})
+                item = next(d for d in c_doc["advisory"] if d["benchmark"] == "BenchmarkMempoolAddTx")
+                self.assertEqual((item["status"], item["delta_pct"], bool(c_doc["input_issues"]), "4300 digits" in "\n".join(c_doc["input_issues"])), ("no_data", None, True, True))
+                self._assert_default_json_loads(big_out / "delta.json")
             (base / "go_metrics.json").write_text(_nested_go_doc(64), encoding="utf-8")
             for d_val, exp_st, has_depth in ((64, "pass", False), (65, "no_data", True)):
                 (head / "go_metrics.json").write_text(_nested_go_doc(d_val), encoding="utf-8")
@@ -1083,9 +1099,9 @@ class RuntimePerfAdvisoryTests(unittest.TestCase):
             write_json(run_dir / "go_metrics.json", {"suite": "go", "metrics": {"BenchmarkMempoolAddTx": {"ns_per_op": 100.0, "b_per_op": 10.0, "allocs_per_op": 1.0}}})
             write_json(run_dir / "rust_metrics.json", {"suite": "rust", "metrics": {"rubin_node_txpool/admit": {"ns_per_op": 100.0}}})
             write_json(run_dir / "combined_load_metrics.json", {"benchmark": "BenchmarkValidateBlockBasicCombinedLoad", "ns_per_op": 200.0, "b_per_op": 10.0, "allocs_per_op": 1.0})
-            def run_trend(tag: str, go_only: str) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
+            def run_trend(tag: str, go_only: str, extra_env: dict[str, str] | None = None) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
                 out_j, out_m = root / f"{tag}.json", root / f"{tag}.md"
-                return self._run_cli(TREND, ["--run-dir", str(run_dir), "--output", str(out_j), "--summary", str(out_m), "--sha", "a" * 40, "--run-id", "1", "--run-attempt", "2"], go_only=go_only), out_j, out_m
+                return self._run_cli(TREND, ["--run-dir", str(run_dir), "--output", str(out_j), "--summary", str(out_m), "--sha", "a" * 40, "--run-id", "1", "--run-attempt", "2"], go_only=go_only, extra_env=extra_env), out_j, out_m
             proc_go, go_j, go_m = run_trend("go", "1")
             doc_go, md_go = json.loads(go_j.read_text(encoding="utf-8")), go_m.read_text(encoding="utf-8")
             self.assertEqual((proc_go.returncode, list(doc_go["suites"]), doc_go["source_runs"][0]["suites_present"], doc_go["source_runs"][0]["missing_suites"], doc_go["source_runs"][0]["invalid_suites"]), (0, ["go"], ["go"], [], []))
@@ -1116,6 +1132,14 @@ class RuntimePerfAdvisoryTests(unittest.TestCase):
                     inv_list = doc_inv["source_runs"][0]["invalid_suites"]
                     self.assertEqual((doc_inv["suites"], doc_inv["source_runs"][0]["suites_present"], len(inv_list)), ({}, [], 1))
                     inv_list[0]["reason"].encode("utf-8")
+            with self.subTest(bad_trend="big_int"):
+                (run_dir / "go_metrics.json").write_text('{"suite":"go","metrics":{"BenchmarkMempoolAddTx":{"ns_per_op":' + ("1" + "0" * 5000) + '}}}', encoding="utf-8")
+                proc_inv, inv_j, inv_m = run_trend("inv_big_int", "1", extra_env={"PYTHONINTMAXSTRDIGITS": "0"})
+                self.assertEqual((proc_inv.returncode, inv_j.is_file(), inv_m.is_file(), "Traceback" in proc_inv.stderr), (0, True, True, False), proc_inv.stderr)
+                doc_inv = json.loads(inv_j.read_text(encoding="utf-8"), parse_constant=_reject_const)
+                inv_list = doc_inv["source_runs"][0]["invalid_suites"]
+                self.assertEqual((doc_inv["suites"], doc_inv["source_runs"][0]["suites_present"], len(inv_list), "4300 digits" in inv_list[0]["reason"]), ({}, [], 1, True))
+                self._assert_default_json_loads(inv_j)
             for d_val, exp_p, exp_i in ((64, ["go"], False), (65, [], True)):
                 (run_dir / "go_metrics.json").write_text(_nested_go_doc(d_val), encoding="utf-8")
                 p_d, j_d, _ = run_trend(f"d{d_val}", "1")
@@ -1130,6 +1154,28 @@ class RuntimePerfAdvisoryTests(unittest.TestCase):
                     self.assertEqual((proc.returncode, out_j.is_file(), out_m.is_file(), "Traceback" in proc.stderr), (0, True, True, False), proc.stderr)
                     summary = json.loads(out_j.read_text(encoding="utf-8"), parse_constant=_reject_const)["suites"]["go"]["BenchmarkMempoolAddTx"]["ns_per_op"]
                     self.assertEqual((summary["median"], summary["variance"]), (exp_med, exp_var))
+            write_json(run_dir / "rust_metrics.json", {"suite": "rust", "metrics": {"rubin_node_txpool/admit": {"ns_per_op": 100.0}}})
+            write_json(run_dir / "combined_load_metrics.json", {"benchmark": "BenchmarkValidateBlockBasicCombinedLoad", "ns_per_op": 200.0, "b_per_op": 10.0, "allocs_per_op": 1.0})
+            (run_dir / "go_metrics.json").write_text("[]", encoding="utf-8")
+            p_arr, j_arr, _ = run_trend("dual_go_arr", "")
+            self.assertEqual((p_arr.returncode, "Traceback" in p_arr.stderr), (0, False), p_arr.stderr)
+            d_arr = json.loads(j_arr.read_text(encoding="utf-8"), parse_constant=_reject_const)
+            self.assertEqual((sorted(d_arr["suites"]), d_arr["source_runs"][0]["suites_present"], [x["suite"] for x in d_arr["source_runs"][0]["invalid_suites"]]), (["combined_load", "rust"], ["rust", "combined_load"], ["go"]))
+            write_json(run_dir / "go_metrics.json", {"suite": "go", "metrics": {"BenchmarkMempoolAddTx": {"ns_per_op": 100.0}}})
+            bad_combined = (
+                "{}", '{"benchmark":"","ns_per_op":100.0}', '{"benchmark":123,"ns_per_op":100.0}',
+                '{"benchmark":"BenchmarkValidateBlockBasicCombinedLoad","ns_per_op":null}',
+                '{"benchmark":"BenchmarkValidateBlockBasicCombinedLoad","ns_per_op":100.0,"b_per_op":-1.0}',
+                '{"benchmark":"BenchmarkValidateBlockBasicCombinedLoad","ns_per_op":100.0,"b_per_op":"bad"}', "[]",
+            )
+            for idx, raw_cl in enumerate(bad_combined):
+                with self.subTest(bad_combined=idx):
+                    (run_dir / "combined_load_metrics.json").write_text(raw_cl, encoding="utf-8")
+                    p_cl, j_cl, _ = run_trend(f"dual_cl_{idx}", "")
+                    self.assertEqual((p_cl.returncode, "Traceback" in p_cl.stderr), (0, False), p_cl.stderr)
+                    d_cl = json.loads(j_cl.read_text(encoding="utf-8"), parse_constant=_reject_const)
+                    inv_suites = [x["suite"] for x in d_cl["source_runs"][0]["invalid_suites"]]
+                    self.assertEqual(("combined_load" in d_cl["suites"], "combined_load" in d_cl["source_runs"][0]["suites_present"], "combined_load" in inv_suites, sorted(d_cl["suites"])), (False, False, True, ["go", "rust"]))
 
 
 if __name__ == "__main__":

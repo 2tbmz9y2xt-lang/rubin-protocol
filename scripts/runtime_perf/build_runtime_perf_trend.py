@@ -93,6 +93,11 @@ def _finite_float(token: str) -> float:
         raise ValueError(f"non-finite JSON number: {token}")
     return value
 
+def _bounded_int(token: str) -> int:
+    if len(token.lstrip("+-")) > 4300:
+        raise ValueError("JSON integer exceeds 4300 digits")
+    return int(token)
+
 def _no_dup_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, value in pairs:
@@ -129,7 +134,7 @@ def load_metric_json(path: Path) -> tuple[dict[str, Any] | None, str | None]:
     try:
         raw = path.read_text(encoding="utf-8", errors="strict")
         _check_json_depth(raw)
-        payload = json.loads(raw, parse_constant=_reject_const, parse_float=_finite_float, object_pairs_hook=_no_dup_pairs)
+        payload = json.loads(raw, parse_constant=_reject_const, parse_float=_finite_float, parse_int=_bounded_int, object_pairs_hook=_no_dup_pairs)
         _check_no_surrogates(payload)
     except (json.JSONDecodeError, OSError, UnicodeDecodeError, ValueError, TypeError, RecursionError) as exc:
         return None, f"malformed metric JSON: {exc}"
