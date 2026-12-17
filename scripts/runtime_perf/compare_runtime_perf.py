@@ -117,6 +117,7 @@ def json_safe_value(value: Any) -> Any:
 
 
 _JSON_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"')
+_ASCII_INT_RE = re.compile(r"[+-]?[0-9]+")
 
 def _reject_const(token: str) -> Any:
     raise ValueError(f"non-finite JSON constant: {token}")
@@ -191,10 +192,12 @@ def load_exit_code(path: Path) -> tuple[int | None, str | None]:
         return None, f"invalid UTF-8 in {path}: {exc}"
     except OSError as exc:
         return None, f"cannot read exit code artifact {path}: {exc}"
+    if not _ASCII_INT_RE.fullmatch(raw):
+        return None, f"malformed exit code in {path}: {raw[:64]!r}"
     try:
-        return int(raw), None
+        return _bounded_int(raw), None
     except ValueError:
-        return None, f"malformed exit code in {path}: {raw!r}"
+        return None, f"malformed exit code in {path}: {raw[:64]!r}"
 
 
 def pct_delta(base: float, head: float) -> float | None:

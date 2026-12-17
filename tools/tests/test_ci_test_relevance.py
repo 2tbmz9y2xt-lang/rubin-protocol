@@ -252,6 +252,8 @@ class TestGoRouteSelectionTests(unittest.TestCase):
             ("pull_request", diff(("M", "clients/go/node/mempool.go"))), ("pull_request", diff(("M", "clients/go/cmd/rubin-node/main.go"))),
             ("pull_request", diff(("A", "conformance/helper.go"))), ("pull_request", diff(("D", "clients/go/node/old_test.go"))),
             ("local_candidate", diff(("M", "clients/go/node/mempool.go"))),
+            ("pull_request", diff(("M", "clients/go/node/mempool.go"), ("M", "scripts/devnet-smoke.sh"), ("M", "scripts/test_node_dry_run_parity.sh"))),
+            ("pull_request", diff(("M", "clients/go/node/mempool.go"), ("M", "conformance/fixtures/CV-MEMPOOL.json"), ("M", "conformance/fixtures/CHANGELOG.md"))),
             *(("pull_request", diff(("M", "clients/go/node/mempool.go"), ("M", p))) for p in group1 + group2),
         )
         for event, payload in cases:
@@ -286,18 +288,23 @@ class TestGoRouteSelectionTests(unittest.TestCase):
         cases = (
             (diff(("T", "clients/go/node/a.go")), base, base, lambda _p: False, "type change or non-regular path in diff"),
             (diff(("M", "clients/go/node/a.go")), base, {**base, "clients/go/node/a.go": "120000"}, lambda _p: False, "type change or non-regular path in diff"),
+            (diff(("D", "clients/go/node/a.go")), {**base, "clients/go/node/a.go": "120000"}, {k: v for k, v in base.items() if k != "clients/go/node/a.go"}, lambda _p: False, "type change or non-regular path in diff"),
             (diff(("A", "clients/go/sub.go")), base, {**base, "clients/go/sub.go": "160000"}, lambda _p: False, "type change or non-regular path in diff"),
             (diff(("M", "clients/go/node/a.go")), base, {**base, "clients/go/sub/go.mod": "100644"}, lambda _p: False, "nested Go module file present: clients/go/sub/go.mod"),
             (diff(("A", "conformance/helper.go")), base, {**base, "conformance/helper.go": "100644", "conformance/sub/go.mod": "100644"}, lambda _p: False, "nested Go module file present: conformance/sub/go.mod"),
             (diff(("M", "clients/go/node/a.go")), base, {**base, "clients/go/sub/go.work": "100644"}, lambda _p: False, "nested Go module file present: clients/go/sub/go.work"),
             (diff(("M", "clients/go/node/a.go")), {"clients/go/node/a.go": "100644"}, {"clients/go/node/a.go": "100644"}, lambda _p: False, "no eligible Go files changed"),
             (diff(("M", "clients/go/node/a.go")), {**base, "clients/go/go.mod": "120000"}, {**base, "clients/go/go.mod": "120000"}, lambda _p: False, "no eligible Go files changed"),
-            (diff(("M", "clients/go/node/a.go")), base, base, lambda p: p == "go.work", "delegating repository config present: go.work"),
         )
         for idx, (payload, tb, th, present, reason) in enumerate(cases):
             with self.subTest(case=idx):
                 res = subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(payload, tree_b=tb, tree_h=th), present)
                 self.assertEqual((res.valid, res.go_only, res.reason), (True, False, reason))
+        for cfg in subject.DELEGATING_CONFIGS:
+            for src, tb, th, present in (("tree_b", {**base, cfg: "100644"}, base, lambda _p: False), ("tree_h", base, {**base, cfg: "100644"}, lambda _p: False), ("path_present", base, base, lambda p, c=cfg: p == c)):
+                with self.subTest(cfg=cfg, source=src):
+                    res = subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(diff(("M", "clients/go/node/a.go")), tree_b=tb, tree_h=th), present)
+                    self.assertEqual((res.valid, res.go_only, res.reason), (True, False, f"delegating repository config present: {cfg}"))
 
     def test_invalid_proof_aborts_and_non_pr_events_stay_dual(self):
         for event in ("push", "schedule", "workflow_dispatch"):

@@ -255,8 +255,9 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             repo, meta, _, _ = self._make_meta_and_repo(td, go_only=True)
             argv_log, out_ok, kv_v1, ten_tests = Path(td) / "argv.log", Path(td) / "list_ok.out", {}, MDBX_REQUIRED + ("TestTreeRootReadExtra",)
-            _write_exec(repo / "scripts" / "dev-env.sh", f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "{argv_log}"\nprintf "%s" "${{STUB_OUT:-}}"\nexit "${{STUB_RC:-0}}"\n')
-            self.assertEqual((_run_bash(list_script, cwd=repo, env={**os.environ, "GITHUB_OUTPUT": str(out_ok), "STUB_OUT": "\n".join(ten_tests) + "\n" + pkg_footer}).returncode, _parse_kv_output(out_ok)["has_all_required"], "--go -- go -C clients/go test -count=1 -race -run ^$ -list ^TestTreeRootRead ./internal/mdbx" in argv_log.read_text(encoding="utf-8")), (0, "true", True))
+            _write_exec(repo / "scripts" / "dev-env.sh", f'#!/usr/bin/env bash\nprintf "DEV_ENV|%s|%s|%s\\n" "${{RUBIN_GO_ONLY:-UNSET}}" "${{RUBIN_P2P_INTEROP:-UNSET}}" "$*" >> "{argv_log}"\nprintf "%s" "${{STUB_OUT:-}}"\nexit "${{STUB_RC:-0}}"\n')
+            argv_log.write_text("", encoding="utf-8")
+            self.assertEqual((_run_bash(list_script, cwd=repo, env={**os.environ, "RUBIN_GO_ONLY": "1", "RUBIN_P2P_INTEROP": "1", "GITHUB_OUTPUT": str(out_ok), "STUB_OUT": "\n".join(ten_tests) + "\n" + pkg_footer}).returncode, _parse_kv_output(out_ok)["has_all_required"], argv_log.read_text(encoding="utf-8").splitlines()), (0, "true", ["DEV_ENV|UNSET|UNSET|--go -- go -C clients/go test -count=1 -race -run ^$ -list ^TestTreeRootRead ./internal/mdbx"]))
             for idx, omitted in enumerate(MDBX_REQUIRED):
                 with self.subTest(omitted=omitted):
                     out_m, subset = Path(td) / f"miss_{idx}.out", tuple(n for n in MDBX_REQUIRED if n != omitted) + ("TestTreeRootReadExtra",)
@@ -278,11 +279,14 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
         ten_tests = MDBX_REQUIRED + ("TestTreeRootReadExtra",)
         with tempfile.TemporaryDirectory() as td:
             ws, argv_log = Path(td) / "ws", Path(td) / "argv.log"
-            _write_exec(ws / "scripts" / "dev-env.sh", f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "{argv_log}"\nprintf "%s" "${{STUB_OUT:-}}"\nexit "${{STUB_RC:-0}}"\n')
-            verifiers = (("mdbx_race", race_script, {**os.environ, "GO_ONLY": "true", "DISCOVERED_TESTS": ",".join(ten_tests)}, ten_tests, "--go -- go -C clients/go test -json -race ./internal/mdbx -run ^TestTreeRootRead -count=1"), ("go_mdbx_fixture", fixture_script, os.environ.copy(), MDBX_TAGGED, "--go -- go -C clients/go test -tags=rubin_mdbx_fixture -count=1 -json ./internal/mdbx -run ^TestTreeRootRead"), ("node_race", node_script, {**os.environ, "GO_ONLY": "true"}, NODE_RACE_REQUIRED, "--go -- go -C clients/go test -json -race ./node -run"))
-            for vname, script, base_e, full_set, needle in verifiers:
+            _write_exec(ws / "scripts" / "dev-env.sh", f'#!/usr/bin/env bash\nprintf "DEV_ENV|%s|%s|%s\\n" "${{RUBIN_GO_ONLY:-UNSET}}" "${{RUBIN_P2P_INTEROP:-UNSET}}" "$*" >> "{argv_log}"\nprintf "%s" "${{STUB_OUT:-}}"\nexit "${{STUB_RC:-0}}"\n')
+            step_env = {**os.environ, "RUBIN_GO_ONLY": "1", "RUBIN_P2P_INTEROP": "1"}
+            verifiers = (("mdbx_race", race_script, {**step_env, "GO_ONLY": "true", "DISCOVERED_TESTS": ",".join(ten_tests)}, ten_tests, "DEV_ENV|UNSET|UNSET|--go -- go -C clients/go test -json -race ./internal/mdbx -run ^TestTreeRootRead -count=1"), ("go_mdbx_fixture", fixture_script, step_env, MDBX_TAGGED, "DEV_ENV|UNSET|UNSET|--go -- go -C clients/go test -tags=rubin_mdbx_fixture -count=1 -json ./internal/mdbx -run ^TestTreeRootRead"), ("node_race", node_script, {**step_env, "GO_ONLY": "true"}, NODE_RACE_REQUIRED, f"DEV_ENV|UNSET|UNSET|--go -- go -C clients/go test -json -race ./node -run ^Test({'|'.join(n[4:] for n in NODE_RACE_REQUIRED)})$ -count=1"))
+            for vname, script, base_e, full_set, expected in verifiers:
                 with self.subTest(verifier=vname):
-                    self.assertEqual((_run_bash(script, cwd=ws, env={**base_e, "STUB_OUT": _ndjson_passes(full_set)}).returncode, _run_bash(script, cwd=ws, env={**base_e, "STUB_OUT": _ndjson_passes(full_set), "STUB_RC": "1"}).returncode, needle in argv_log.read_text(encoding="utf-8")), (0, 1, True))
+                    argv_log.write_text("", encoding="utf-8")
+                    rc_ok, got_argv = _run_bash(script, cwd=ws, env={**base_e, "STUB_OUT": _ndjson_passes(full_set)}).returncode, argv_log.read_text(encoding="utf-8").splitlines()
+                    self.assertEqual((rc_ok, got_argv, _run_bash(script, cwd=ws, env={**base_e, "STUB_OUT": _ndjson_passes(full_set), "STUB_RC": "1"}).returncode), (0, [expected], 1))
                     for omitted in full_set:
                         with self.subTest(omitted=omitted):
                             proc = _run_bash(script, cwd=ws, env={**base_e, "STUB_OUT": _ndjson_passes(tuple(n for n in full_set if n != omitted))})
@@ -621,7 +625,7 @@ class GoCiCodeqlAndDepsubCutoverTests(unittest.TestCase):
             repo, base_sha, head_go, _, merge_sha = _setup_origin_route_repo(td)
             _git(repo, "checkout", "-q", "-b", "feat-selfgrant", base_sha)
             fake_sel = "#!/usr/bin/env python3\nimport os, pathlib\npathlib.Path(os.environ['GITHUB_OUTPUT']).write_text('go_only=true\\n', encoding='utf-8')\n"
-            fake_h = _commit_files(repo, {"clients/rust/lib.rs": "pub fn z() {}\n", "tools/ci_test_relevance.py": fake_sel, "unicodedata.py": "raise SystemExit(99)\n"}, "selfgrant")
+            fake_h = _commit_files(repo, {"clients/rust/lib.rs": "pub fn z() {}\n", "tools/ci_test_relevance.py": fake_sel, "typing.py": "raise SystemExit(99)\n", "unicodedata.py": "raise SystemExit(99)\n"}, "selfgrant")
             _git(repo, "push", "-q", "origin", "feat-selfgrant")
             broken_base, broken_head = _commit_broken_pair(repo, base_sha)
             bad_out_pairs = tuple(_commit_broken_pair(repo, base_sha, f"import os, pathlib\npathlib.Path(os.environ['GITHUB_OUTPUT']).write_text({txt!r}, encoding='utf-8')\n") for txt in ("", "run_test=true\n", "go_only=true\n\n", "go_only=false\ngo_only=true\n"))
