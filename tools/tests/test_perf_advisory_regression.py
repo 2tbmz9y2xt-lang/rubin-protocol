@@ -33,6 +33,10 @@ def load_module(path: Path, name: str):
     return module
 
 
+def _nested_go_doc(depth: int) -> str:
+    return '{"suite":"go","metrics":{"BenchmarkMempoolAddTx":{"ns_per_op":100.0},"BenchmarkMempoolRelayMetadata":{"ns_per_op":100.0},"BenchmarkCloneChainState":{"ns_per_op":100.0}},"pad":' + '{"a":' * (depth - 1) + "1" + "}" * (depth - 1) + "}"
+
+
 class RuntimePerfAdvisoryTests(unittest.TestCase):
     def _run_cli(self, script: Path, args: list[str], *, go_only: str | None = None) -> subprocess.CompletedProcess[str]:
         env = {**os.environ, "RUBIN_GO_ONLY": go_only} if go_only is not None else {k: v for k, v in os.environ.items() if k != "RUBIN_GO_ONLY"}
@@ -1043,7 +1047,6 @@ class RuntimePerfAdvisoryTests(unittest.TestCase):
                 ("int", ok_100, '{"suite":"go","metrics":{"BenchmarkMempoolAddTx":{"ns_per_op":' + ("1" + "0" * 309) + '}}}', False),
                 ("flt", ok_100, '{"suite":"go","metrics":{"BenchmarkMempoolAddTx":{"ns_per_op":1e309}}}', True),
                 ("dup", ok_100, '{"suite":"go","metrics":{"BenchmarkMempoolAddTx":{"ns_per_op":100.0,"ns_per_op":120.0}}}', True),
-                ("nest", ok_100, "[" * 2000 + "]" * 2000, True),
                 ("surr_val", ok_100, '{"suite":"go","metrics":{"BenchmarkMempoolAddTx":{"ns_per_op":"\\ud800"}}}', True),
                 ("surr_key", ok_100, '{"suite":"go","metrics":{"\\ud800":{"ns_per_op":100.0}}}', True),
                 ("surr_dup", ok_100, '{"suite":"go","metrics":{"\\ud800":1,"\\ud800":2}}', True),
@@ -1057,6 +1060,11 @@ class RuntimePerfAdvisoryTests(unittest.TestCase):
                         issue.encode("utf-8")
                     item = next(d for d in c_doc["advisory"] if d["benchmark"] == "BenchmarkMempoolAddTx")
                     self.assertEqual((item["status"], item["delta_pct"], bool(c_doc["input_issues"])), ("no_data", None, has_issue))
+            (base / "go_metrics.json").write_text(_nested_go_doc(64), encoding="utf-8")
+            for d_val, exp_st, has_depth in ((64, "pass", False), (65, "no_data", True)):
+                (head / "go_metrics.json").write_text(_nested_go_doc(d_val), encoding="utf-8")
+                d_doc = self.run_compare(base, head, root / f"depth_{d_val}", go_only="1")
+                self.assertEqual((d_doc["advisory_status"], "nesting depth" in "\n".join(d_doc["input_issues"]), bool(d_doc["input_issues"])), (exp_st, has_depth, has_depth))
 
     def test_compare_rejects_invalid_go_only_and_aliased_directories(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1095,11 +1103,8 @@ class RuntimePerfAdvisoryTests(unittest.TestCase):
             def _reject_const(tok: str):
                 raise AssertionError(tok)
             bad_docs = tuple('{"suite":"go","metrics":{"BenchmarkMempoolAddTx":{"ns_per_op":' + v + '}}}' for v in ("NaN", '"NaN"', "1e309", "1" + "0" * 309, "true", "-1.0", "{}")) + (
-                '{"suite":"go","metrics":{"BenchmarkMempoolAddTx":{"ns_per_op":100.0,"ns_per_op":110.0}}}',
-                '{"suite":"go","metrics":{"BenchmarkMempoolAddTx":{"ns_per_op":100.0,"b_per_op":-1.0}}}',
-                "[" * 2000 + "]" * 2000,
-                '{"suite":"go","metrics":{"\\ud800":{"ns_per_op":100.0}}}',
-                '{"suite":"go","metrics":{"\\ud800":1,"\\ud800":2}}',
+                '{"suite":"go","metrics":{"BenchmarkMempoolAddTx":{"ns_per_op":100.0,"ns_per_op":110.0}}}', '{"suite":"go","metrics":{"BenchmarkMempoolAddTx":{"ns_per_op":100.0,"b_per_op":-1.0}}}',
+                '{"suite":"go","metrics":{"\\ud800":{"ns_per_op":100.0}}}', '{"suite":"go","metrics":{"\\ud800":1,"\\ud800":2}}',
             )
             for idx, raw_doc in enumerate(bad_docs):
                 with self.subTest(bad_trend=idx):
@@ -1110,6 +1115,11 @@ class RuntimePerfAdvisoryTests(unittest.TestCase):
                     inv_list = doc_inv["source_runs"][0]["invalid_suites"]
                     self.assertEqual((doc_inv["suites"], doc_inv["source_runs"][0]["suites_present"], len(inv_list)), ({}, [], 1))
                     inv_list[0]["reason"].encode("utf-8")
+            for d_val, exp_p, exp_i in ((64, ["go"], False), (65, [], True)):
+                (run_dir / "go_metrics.json").write_text(_nested_go_doc(d_val), encoding="utf-8")
+                p_d, j_d, _ = run_trend(f"d{d_val}", "1")
+                d_doc = json.loads(j_d.read_text(encoding="utf-8"), parse_constant=_reject_const)
+                self.assertEqual((p_d.returncode, d_doc["source_runs"][0]["suites_present"], bool(d_doc["source_runs"][0]["invalid_suites"]), "nesting depth" in "".join(x["reason"] for x in d_doc["source_runs"][0]["invalid_suites"]), "go" in d_doc["suites"]), (0, exp_p, exp_i, exp_i, not exp_i))
             for tag, (v0, v1), exp_med, exp_var in (("var_ovf", (0.0, 1e200), 5e199, None), ("med_ovf", (1e308, 1e308), 1e308, 0.0)):
                 with self.subTest(overflow=tag):
                     d0, d1, out_j, out_m = root / f"{tag}_0", root / f"{tag}_1", root / f"{tag}.json", root / f"{tag}.md"
