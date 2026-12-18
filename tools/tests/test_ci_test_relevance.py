@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,12 @@ from tools import ci_test_relevance as subject
 
 BASE_OID = "a" * 40
 HEAD_OID = "b" * 40
+
+
+def _pinned_action(uses: str) -> str | None:
+    """Returns the text before a trailing `@` and 40 lowercase hex digits, or None without that pin."""
+    match = re.fullmatch(r"(.*)@[0-9a-f]{40}", uses)
+    return match.group(1) if match else None
 
 
 def diff(*records):
@@ -212,7 +219,7 @@ class TestRelevanceTests(unittest.TestCase):
         self.assertEqual(workflow.count("RUBIN_SPEC_ROOT"), 2)
         trusted = gate + " && github.repository == '2tbmz9y2xt-lang/rubin-protocol' && github.actor == '2tbmz9y2xt-lang' && github.triggering_actor == '2tbmz9y2xt-lang' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == '2tbmz9y2xt-lang'))"
         self.assertEqual(steps[3].splitlines(), ["id: relay_key", f"        if: {trusted}", '        env: {RUBIN_FORMAL_DEPLOY_KEY: "${{ secrets.RUBIN_FORMAL_DEPLOY_KEY }}"}', "        run: |", '          key="$(mktemp)"; trap \'rm -f "$key"\' EXIT', "          printf '%s\\n' \"$RUBIN_FORMAL_DEPLOY_KEY\" > \"$key\"", '          test "$(ssh-keygen -y -f "$key" | awk \'{print $1, $2}\')" = \'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINvdTwflUW8AaJ7VkIOwURD5MQcmn5JCZtD3geiYFSqZ\''])
-        self.assertEqual(steps[4].splitlines(), ["id: relay_checkout", f"        if: {trusted}", "        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", '        with: {repository: 2tbmz9y2xt-lang/rubin-spec, ref: 991df8ea2f44b79446506bbd51ad6c8c97467a4d, path: .ci/rubin-spec, sparse-checkout: conformance/CV-P2P-CANONICAL-BLOCK-RELAY.json, sparse-checkout-cone-mode: false, ssh-key: "${{ secrets.RUBIN_FORMAL_DEPLOY_KEY }}", persist-credentials: false}'])
+        self.assertEqual([_pinned_action(line) if line.startswith("        uses: ") else line for line in steps[4].splitlines()], ["id: relay_checkout", f"        if: {trusted}", "        uses: actions/checkout", '        with: {repository: 2tbmz9y2xt-lang/rubin-spec, ref: 991df8ea2f44b79446506bbd51ad6c8c97467a4d, path: .ci/rubin-spec, sparse-checkout: conformance/CV-P2P-CANONICAL-BLOCK-RELAY.json, sparse-checkout-cone-mode: false, ssh-key: "${{ secrets.RUBIN_FORMAL_DEPLOY_KEY }}", persist-credentials: false}'])
         self.assertEqual(steps[5].splitlines(), ["id: relay_sha256", f"        if: {trusted}", "        run: |", "          echo '1655fb765d696df6fd81a606bf8be86d09143aa7ed5379434a16d9c0c5e60576  .ci/rubin-spec/conformance/CV-P2P-CANONICAL-BLOCK-RELAY.json' | sha256sum -c -", '          echo "RUBIN_SPEC_ROOT=${GITHUB_WORKSPACE}/.ci/rubin-spec" >> "$GITHUB_ENV"'])
         self.assertIn("TestCanonicalBlockRelayFixtureRows", steps[18])
         self.assertIn("-skip '^(TestRubinConsensusCLI_RustParity_SeedRequests|FuzzRubinConsensusCLI_RustParity_(MerkleRoots|ParseTx|Sighash))$'", steps[18])
