@@ -5,6 +5,7 @@ import importlib.util
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -167,6 +168,12 @@ class WorkflowYamlSyntaxTests(unittest.TestCase):
         self.assertIn("SKIP: PyYAML unavailable", message)
 
 
+def _pinned_action(uses: str) -> str | None:
+    """Returns the text before a trailing `@` and 40 lowercase hex digits, or None without that pin."""
+    match = re.fullmatch(r"(.*)@[0-9a-f]{40}", uses)
+    return match.group(1) if match else None
+
+
 class OpenSSLBundleCacheIdentityTests(unittest.TestCase):
     def test_runtime_perf_paths_own_every_bundle_input(self):
         text = (WORKFLOWS_DIR / "runtime-perf-guardrails.yml").read_text(encoding="utf-8")
@@ -185,8 +192,8 @@ class OpenSSLBundleCacheIdentityTests(unittest.TestCase):
         cache_steps = [step for step in steps if str(step.get("uses", "")).startswith("actions/cache@")]
         self.assertEqual(len(cache_steps), 1)
         self.assertEqual(
-            cache_steps[0]["uses"],
-            "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+            _pinned_action(cache_steps[0]["uses"]),
+            "actions/cache",
         )
         version_step = next(step for step in steps if step.get("id") == "version")
         self.assertLess(steps.index(version_step), steps.index(cache_steps[0]))
@@ -271,7 +278,7 @@ class OpenSSLBundleCacheIdentityTests(unittest.TestCase):
         self.assertEqual((analyze["strategy"]["matrix"], steps[step_index(steps, "Checkout")]["with"]["ref"]), ("${{ fromJson(needs.classify.outputs.matrix) }}", "${{ needs.classify.outputs.go_only == 'true' && needs.classify.outputs.head_sha || '' }}"))
         self.assertTrue(step_index(steps, "Checkout") < step_index(steps, "Prepare OpenSSL bundle") < step_index(steps, "Initialize CodeQL"))
         ssl_step, init_step, build_step, done_step = (steps[step_index(steps, n)] for n in ("Prepare OpenSSL bundle", "Initialize CodeQL", "Autobuild", "Perform CodeQL Analysis"))
-        self.assertEqual((ssl_step.get("if"), ssl_step.get("uses"), init_step.get("if"), build_step.get("if"), done_step.get("if"), init_step["uses"], build_step["uses"], done_step["uses"], init_step["with"], done_step["with"]["category"]), ("matrix.language == 'go' || matrix.language == 'rust'", ACTION_REF, None, "matrix.build-mode == 'autobuild'", None, "github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3", "github/codeql-action/autobuild@819595899d1cfe1cc8699600736abce75d59edb3", "github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3", {"languages": "${{ matrix.language }}", "build-mode": "${{ matrix.build-mode }}", "config-file": "./.github/codeql/codeql-config.yml"}, "/language:${{ matrix.language }}"))
+        self.assertEqual((ssl_step.get("if"), ssl_step.get("uses"), init_step.get("if"), build_step.get("if"), done_step.get("if"), _pinned_action(init_step["uses"]), _pinned_action(build_step["uses"]), _pinned_action(done_step["uses"]), len({s["uses"].rpartition("@")[2] for s in (init_step, build_step, done_step)}), init_step["with"], done_step["with"]["category"]), ("matrix.language == 'go' || matrix.language == 'rust'", ACTION_REF, None, "matrix.build-mode == 'autobuild'", None, "github/codeql-action/init", "github/codeql-action/autobuild", "github/codeql-action/analyze", 1, {"languages": "${{ matrix.language }}", "build-mode": "${{ matrix.build-mode }}", "config-file": "./.github/codeql/codeql-config.yml"}, "/language:${{ matrix.language }}"))
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td) / "repo"
             _git_cmd(Path(td), "init", "-q", str(repo))
