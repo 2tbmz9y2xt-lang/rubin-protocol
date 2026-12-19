@@ -250,18 +250,29 @@ class TestGoRouteSelectionTests(unittest.TestCase):
         group1 = ("scripts/devnet-smoke.sh", "scripts/test_node_dry_run_parity.sh", "scripts/test_node_storage_lock_parity.sh", "scripts/devnet-go-two-node-full-block.sh")
         group2 = ("conformance/fixtures/CV-MEMPOOL.json", "conformance/fixtures/CHANGELOG.md", "rubin-formal/RubinFormal/Conformance/CVMempoolVectors.lean", "proof_coverage.json", "scripts/ci/run_fuzz_stage2.sh")
         base_tree = {"clients/go/go.mod": "100644", "conformance/go.mod": "100644", "clients/go/node/mempool.go": "100644", "clients/go/cmd/rubin-node/main.go": "100644", "clients/go/node/old_test.go": "100644", "clients/go/node/ren_old.go": "100644", **{p: ("100755" if p.endswith(".sh") else "100644") for p in group1 + group2}}
+        inventory = "tools/tests/test_ci_formal_relevance.py"
+        base_tree[inventory] = "100644"
         head_tree = {**{k: v for k, v in base_tree.items() if k not in {"clients/go/node/old_test.go", "clients/go/node/ren_old.go"}}, "conformance/helper.go": "100644", "clients/go/node/ren_new.go": "100644"}
         cases = (("pull_request", diff(("M", "clients/go/node/mempool.go"))), ("pull_request", diff(("M", "clients/go/cmd/rubin-node/main.go"))), ("pull_request", diff(("A", "conformance/helper.go"))), ("pull_request", diff(("D", "clients/go/node/old_test.go"))), ("local_candidate", diff(("M", "clients/go/node/mempool.go"))), ("pull_request", diff(("M", "clients/go/node/mempool.go"), ("M", "scripts/devnet-smoke.sh"), ("M", "scripts/test_node_dry_run_parity.sh"))), ("pull_request", diff(("M", "clients/go/node/mempool.go"), ("M", "conformance/fixtures/CV-MEMPOOL.json"), ("M", "conformance/fixtures/CHANGELOG.md"))), *(("pull_request", diff(("M", "clients/go/node/mempool.go"), ("M", p))) for p in group1 + group2), ("pull_request", diff(("R100", "clients/go/node/ren_old.go", "clients/go/node/ren_new.go"))), ("pull_request", diff(("R085", "clients/go/node/ren_old.go", "clients/go/node/ren_new.go"))), ("pull_request", diff(("C075", "clients/go/node/mempool.go", "clients/go/node/ren_new.go"))))
+        cases += (("pull_request", diff(("M", "clients/go/node/mempool.go"), ("M", inventory))),)
         for event, payload in cases:
             with self.subTest(event=event, payload=payload):
                 res = subject.decide_go_route(event, BASE_OID, HEAD_OID, go_runner(payload, tree_b=base_tree, tree_h=head_tree), lambda _p: False)
-                self.assertEqual((res.valid, res.go_only), (True, True))
+                self.assertEqual((res.valid, res.go_only, res.reason), (True, True, "eligible Go-only diff"))
         u = subject.decide_go_route("local_candidate", BASE_OID.upper(), HEAD_OID.upper(), go_runner(diff(("M", "clients/go/node/mempool.go")), tree_b=base_tree, tree_h=head_tree), lambda _p: False)
         self.assertEqual((u.valid, u.go_only), (True, True))
 
     def test_companion_only_mixed_groups_lookalikes_and_rust_rename_copy_stay_dual(self):
         tree = {"clients/go/go.mod": "100644", "conformance/go.mod": "100644", "clients/go/node/a.go": "100644", "clients/rust/src/a.rs": "100644", "scripts/devnet-smoke.sh": "100755", "proof_coverage.json": "100644", "clients/go2/x.go": "100644", "conformance2/x.go": "100644", "clients/go/x.go.bak": "100644", "clients/go/.go": "100644", "clients/go/node/.hidden.go": "100644", ".github/workflows/ci.yml": "100644"}
         cases = (("pull_request", diff(("M", "scripts/devnet-smoke.sh"))), ("pull_request", diff(("M", "proof_coverage.json"))), ("pull_request", diff(("M", "clients/go/node/a.go"), ("M", "scripts/devnet-smoke.sh"), ("M", "proof_coverage.json"))), ("pull_request", diff(("R100", "clients/rust/src/a.rs", "clients/go/node/a.go"))), ("pull_request", diff(("C100", "clients/rust/src/a.rs", "clients/go/node/a.go"))), ("pull_request", diff(("R100", "clients/go/node/a.go", "clients/rust/src/a.rs"))), ("pull_request", diff(("C100", "clients/go/node/a.go", ".github/workflows/ci.yml"))), ("pull_request", diff(("M", "clients/go/node/a.go"), ("M", ".github/workflows/ci.yml"))), ("pull_request", diff(("M", "clients/go/node/a.go"), ("M", "clients/go/go.mod"))), ("pull_request", diff(("M", "clients/go2/x.go"))), ("pull_request", diff(("M", "conformance2/x.go"))), ("pull_request", diff(("M", "clients/go/x.go.bak"))), ("pull_request", diff(("M", "clients/go/.go"))), ("pull_request", diff(("M", "clients/go/node/.hidden.go"))), ("local_candidate", diff(("M", "clients/go/node/a.go"), ("M", "clients/rust/src/a.rs"))))
+        go_file, inventory = "clients/go/node/a.go", "tools/tests/test_ci_formal_relevance.py"
+        tree.update(dict.fromkeys((inventory, "tools/ci_formal_relevance.py", "tools/tests/test_ci_test_relevance.py"), "100644"))
+        path_sets = (
+            (inventory,), (go_file, inventory, "scripts/devnet-smoke.sh"), (go_file, inventory, "proof_coverage.json"),
+            (go_file, inventory, "clients/rust/src/a.rs"), (go_file, inventory, "tools/ci_formal_relevance.py"),
+            (go_file, "tools/tests/test_ci_test_relevance.py"),
+        )
+        cases += tuple(("pull_request", diff(*(("M", path) for path in paths))) for paths in path_sets)
         for event, payload in cases:
             with self.subTest(event=event, payload=payload):
                 res = subject.decide_go_route(event, BASE_OID, HEAD_OID, go_runner(payload, tree_b=tree, tree_h=tree), lambda _p: False)
