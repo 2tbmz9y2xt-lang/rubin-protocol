@@ -56,6 +56,7 @@ GO_ROUTE_COMPANION_GROUP_2 = frozenset({
     "rubin-formal/RubinFormal/Conformance/CVMempoolVectors.lean",
     "proof_coverage.json", "scripts/ci/run_fuzz_stage2.sh",
 })
+GO_ROUTE_COMPANION_GROUP_3 = frozenset({"tools/tests/test_ci_formal_relevance.py"})
 REGULAR_BLOB_MODES = frozenset({"100644", "100755"})
 EVENT_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
@@ -277,7 +278,7 @@ def _classify_go_endpoints(endpoints: list[tuple[str, str]], tree_b: dict[str, s
             other.add(path)
     if go_count == 0:
         return GoRouteDecision(False, "no eligible Go files changed", True, len(endpoints))
-    if not other or other <= GO_ROUTE_COMPANION_GROUP_1 or other <= GO_ROUTE_COMPANION_GROUP_2:
+    if not other or other <= GO_ROUTE_COMPANION_GROUP_1 or other <= GO_ROUTE_COMPANION_GROUP_2 or other <= GO_ROUTE_COMPANION_GROUP_3:
         return GoRouteDecision(True, "eligible Go-only diff", True, len(endpoints))
     return GoRouteDecision(False, "paths outside eligible Go route domain", True, len(endpoints))
 
