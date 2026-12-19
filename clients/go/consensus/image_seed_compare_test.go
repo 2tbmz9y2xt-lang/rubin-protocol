@@ -390,6 +390,12 @@ func (h *seedSharedHarness) verifyAfterReturn(mismatch *ImageSeedMismatchV1) {
 	if !bytes.Equal(mismatch.Key, savedKey) {
 		h.t.Fatalf("returned mismatch key aliased shared pull buffer")
 	}
+	if len(mismatch.Key) == 0 {
+		probe := append(mismatch.Key, 0x11)
+		if bytes.IndexByte(h.buf, probe[0]) >= 0 {
+			h.t.Fatalf("returned empty mismatch key aliased shared pull buffer")
+		}
+	}
 }
 
 type seedRoleCase struct {
@@ -506,13 +512,39 @@ type seedPairCase struct {
 	wantLagN     int
 }
 
+func guardSeedPairPulls(
+	t *testing.T,
+	mode string,
+	curE, curN, lagE, lagN ImageSeedRowPullV1,
+) (ImageSeedRowPullV1, ImageSeedRowPullV1, ImageSeedRowPullV1, ImageSeedRowPullV1) {
+	t.Helper()
+	lagPulled := false
+	wrapCur := func(stream string, next ImageSeedRowPullV1) ImageSeedRowPullV1 {
+		return func() ([]byte, []byte, bool, error) {
+			t.Helper()
+			if lagPulled {
+				t.Fatalf("%s: CURRENT %s pull after LAG pull", mode, stream)
+			}
+			return next()
+		}
+	}
+	wrapLag := func(next ImageSeedRowPullV1) ImageSeedRowPullV1 {
+		return func() ([]byte, []byte, bool, error) {
+			lagPulled = true
+			return next()
+		}
+	}
+	return wrapCur("entry", curE), wrapCur("node", curN), wrapLag(lagE), wrapLag(lagN)
+}
+
 func checkSeedPairCase(t *testing.T, tc seedPairCase) {
 	t.Helper()
 	curE, curN := &seedFreshStream{steps: tc.currentE}, &seedFreshStream{steps: tc.currentN}
 	lagE, lagN := &seedFreshStream{steps: tc.lagE}, &seedFreshStream{steps: tc.lagN}
+	fCurE, fCurN, fLagE, fLagN := guardSeedPairPulls(t, "pair-fresh", curE.pull, curN.pull, lagE.pull, lagN.pull)
 	gotFresh, errFresh := CompareImageSeedPairV1(
-		ImageSeedRoleInputV1{Generation: tc.currentGen, BindingRoot: tc.currentBind, PullEntry: curE.pull, PullNode: curN.pull},
-		ImageSeedRoleInputV1{Generation: tc.lagGen, BindingRoot: tc.lagBind, PullEntry: lagE.pull, PullNode: lagN.pull},
+		ImageSeedRoleInputV1{Generation: tc.currentGen, BindingRoot: tc.currentBind, PullEntry: fCurE, PullNode: fCurN},
+		ImageSeedRoleInputV1{Generation: tc.lagGen, BindingRoot: tc.lagBind, PullEntry: fLagE, PullNode: fLagN},
 		tc.expected,
 	)
 	assertSeedOutcome(t, "pair-fresh", gotFresh, errFresh, tc.wantMismatch, tc.wantRole, tc.wantKind, tc.wantKey, tc.wantErr)
@@ -523,9 +555,17 @@ func checkSeedPairCase(t *testing.T, tc seedPairCase) {
 
 	shared := newSeedSharedHarness(t, tc.currentE, tc.currentN, tc.lagE, tc.lagN)
 	sCurE, sCurN, sLagE, sLagN := 0, 0, 0, 0
+	gCurE, gCurN, gLagE, gLagN := guardSeedPairPulls(
+		t,
+		"pair-shared",
+		shared.stream(tc.currentE, &sCurE),
+		shared.stream(tc.currentN, &sCurN),
+		shared.stream(tc.lagE, &sLagE),
+		shared.stream(tc.lagN, &sLagN),
+	)
 	gotShared, errShared := CompareImageSeedPairV1(
-		ImageSeedRoleInputV1{Generation: tc.currentGen, BindingRoot: tc.currentBind, PullEntry: shared.stream(tc.currentE, &sCurE), PullNode: shared.stream(tc.currentN, &sCurN)},
-		ImageSeedRoleInputV1{Generation: tc.lagGen, BindingRoot: tc.lagBind, PullEntry: shared.stream(tc.lagE, &sLagE), PullNode: shared.stream(tc.lagN, &sLagN)},
+		ImageSeedRoleInputV1{Generation: tc.currentGen, BindingRoot: tc.currentBind, PullEntry: gCurE, PullNode: gCurN},
+		ImageSeedRoleInputV1{Generation: tc.lagGen, BindingRoot: tc.lagBind, PullEntry: gLagE, PullNode: gLagN},
 		tc.expected,
 	)
 	shared.verifyAfterReturn(gotShared)
@@ -858,7 +898,14 @@ func TestSeedCompareTreeDamageClasses(t *testing.T) {
 	fix := buildSeedOracle(t, 7, seedSixMap())
 	emptyFix := buildSeedOracle(t, 7, seedEmptyMap())
 	singleFix := buildSeedOracle(t, 7, seedSingleMap())
-	twoFix := buildSeedOracle(t, 7, seedTwoMap())
+	highTwoFix := buildSeedOracle(t, 7, map[Outpoint]UtxoEntry{
+		{Txid: [32]byte{0: 0x06, 31: 0x01}, Vout: 0}: seedP2PKUtxo(10, 1, false),
+		{Txid: [32]byte{0: 0x06, 31: 0x01}, Vout: 1}: seedP2PKUtxo(20, 2, false),
+	})
+	highBranch := highTwoFix.nodes[2]
+	if bytes.Compare(singleFix.nodes[0].key, highBranch.key) >= 0 {
+		t.Fatalf("extra branch key does not sort after single leaf")
+	}
 
 	disconnectedKey, err := mdbx.TreeNodeKey(7, mdbx.TreeNodeIDV1{Kind: mdbx.TreeNodeLeafV1, Depth: 288})
 	if err != nil || bytes.Compare(disconnectedKey, fix.nodes[0].key) >= 0 {
@@ -943,8 +990,8 @@ func TestSeedCompareTreeDamageClasses(t *testing.T) {
 		}},
 		{"single_extra_branch", func() seedRoleCase {
 			tc := seedRoleCaseFromFixture(ImageSeedRoleCurrentV1, singleFix)
-			tc.nodes = append(tc.nodes, seedPullStep{key: seedCloneBytes(twoFix.nodes[2].key), value: seedCloneBytes(twoFix.nodes[2].value), ok: true})
-			tc.wantMismatch, tc.wantRole, tc.wantKind, tc.wantKey = true, ImageSeedRoleCurrentV1, ImageSeedMismatchNodeExtraV1, twoFix.nodes[2].key
+			tc.nodes = append(tc.nodes, seedPullStep{key: seedCloneBytes(highBranch.key), value: seedCloneBytes(highBranch.value), ok: true})
+			tc.wantMismatch, tc.wantRole, tc.wantKind, tc.wantKey = true, ImageSeedRoleCurrentV1, ImageSeedMismatchNodeExtraV1, highBranch.key
 			tc.wantEntryPulls, tc.wantNodePulls = 2, 2
 			return tc
 		}},

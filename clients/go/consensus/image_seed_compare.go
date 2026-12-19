@@ -36,7 +36,7 @@ const (
 type ImageSeedMismatchKindV1 uint8
 
 const (
-	// ImageSeedMismatchEntryMalformedV1 marks a persisted UTXO row whose key width, generation prefix, or value encoding is invalid.
+	// ImageSeedMismatchEntryMalformedV1 marks a persisted UTXO row whose key width, generation prefix, or value encoding is invalid, or whose frontier push fails other than on routing-key order.
 	ImageSeedMismatchEntryMalformedV1 ImageSeedMismatchKindV1 = iota + 1
 	// ImageSeedMismatchEntryOrderV1 marks a persisted UTXO row whose routing key does not strictly exceed the previous entry's routing key.
 	ImageSeedMismatchEntryOrderV1
@@ -88,12 +88,14 @@ type ImageSeedRoleInputV1 struct {
 // generation, or equal CURRENT and LAG generations before any pull occurs.
 var ErrImageSeedCompareDomainV1 = errors.New("invalid IMAGE seed comparison domain")
 
-// CompareImageSeedRoleV1 streams one persisted seed role's UTXO rows and rank-8
-// tree-node rows in fixed pull order against the canonical tree derived from the
-// entries (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8; RUBIN_CONSENSUS_STATE_MACHINE.md
-// Section 2.6). It rejects invalid role or zero generation before any pull, stops
-// on the first mismatch or unwrapped pull error, never mutates or retains pulled
-// slices, returns fresh-copied mismatch keys, and returns (nil, nil) on accept.
+// CompareImageSeedRoleV1 streams one persisted seed role's UTXO rows and rank-8 tree-node rows in fixed pull order against the canonical tree independently derived from the entries (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8; RUBIN_CONSENSUS_STATE_MACHINE.md Sections 2.5 and 2.6).
+// Domain validation: before any pull call, rejects role outside {ImageSeedRoleCurrentV1, ImageSeedRoleLagV1} or input.Generation == 0 with (nil, ErrImageSeedCompareDomainV1); callers supply non-nil input.PullEntry and input.PullNode.
+// Entry pull loop: repeatedly calls input.PullEntry; any non-nil pull error returns (nil, err) immediately, unwrapped, ignoring any returned key, value, and ok, and ok == false with err == nil ends the entry stream.
+// Per-entry validation and push order (ok == true): checks raw key length 44, then big-endian key[:8] == input.Generation, then len(value) <= 65560 (65,596-byte maximum StateEntryBytes width minus the 36-byte outpoint prefix), returning ImageSeedMismatchEntryMalformedV1 with a fresh copy of key on failure; otherwise encodes key[8:40] || u32le(big-endian key[40:44]) || value and calls ImageFrontierV1.PushStateEntryBytes (checking DecodeImageStateEntryBytes and the cumulative logical-byte bound before routing-key order), mapping non-ascending routing keys to ImageSeedMismatchEntryOrderV1 and any other push refusal to ImageSeedMismatchEntryMalformedV1, each with a fresh copy of key.
+// Per-delta node pull and comparison: for each canonical rank-8 delta (ImageTreeNodeDeltaV1) emitted by ImageFrontierV1.PushStateEntryBytes in ascending mdbx.TreeNodeKey order, calls input.PullNode once; a non-nil pull error returns (nil, err) unwrapped, ignoring any returned row, ok == false returns ImageSeedMismatchNodeMissingV1 at expected mdbx.TreeNodeKey(input.Generation, delta.ID), and otherwise unsigned lexicographic bytes.Compare over full raw keys returns ImageSeedMismatchNodeExtraV1 (fresh-copied pulled key) when pulled < expected, ImageSeedMismatchNodeMissingV1 (expected key) when pulled > expected, or ImageSeedMismatchNodeUnequalV1 (expected key) when keys match and raw value bytes differ in content or length from delta.Node.Encode(delta.ID), and continues when both key and value match; persisted nodes are never decoded, stored digests are never treated as expected values, and no pulled node row is retained across deltas.
+// Finalization and trailing node check: once input.PullEntry returns ok == false with err == nil, calls ImageFrontierV1.Finalize (never ImageFrontierV1.FinalizeExpected) and compares every remaining right-spine delta against input.PullNode by the same per-delta rules, then performs one trailing input.PullNode call where a non-nil error returns (nil, err) unwrapped, ignoring any returned row, and ok == true returns ImageSeedMismatchNodeExtraV1 with a fresh copy of the pulled key.
+// Scalar checks (in exact order): compares reconstructed entry count against expected.EntryCount (ImageSeedMismatchCountV1), reconstructed logical bytes against expected.LogicalBytes (ImageSeedMismatchBytesV1), reconstructed root against expected.UTXORoot (ImageSeedMismatchRootV1), and persisted input.BindingRoot against expected.UTXORoot (ImageSeedMismatchBindingV1), each with Key == nil.
+// Result, stop, and aliasing: stops pulling at the first mismatch or pull error, returns at most one non-nil result and (nil, nil) on accept, returns pull errors unwrapped, defines no diagnostic token, never mutates pulled slices or their backing arrays, retains no pulled slice past the next call of either pull function or past return, and returns mismatch keys as fresh copies (non-nil, empty slice when zero-length, for entry and node mismatches; nil for scalar mismatches).
 func CompareImageSeedRoleV1(role ImageSeedRoleV1, input ImageSeedRoleInputV1, expected ImageSeedExpectedV1) (*ImageSeedMismatchV1, error) {
 	if (role != ImageSeedRoleCurrentV1 && role != ImageSeedRoleLagV1) || input.Generation == 0 {
 		return nil, ErrImageSeedCompareDomainV1
@@ -101,11 +103,10 @@ func CompareImageSeedRoleV1(role ImageSeedRoleV1, input ImageSeedRoleInputV1, ex
 	return compareImageSeedRole(role, input, expected)
 }
 
-// CompareImageSeedPairV1 validates distinct nonzero CURRENT and LAG generations
-// before any pull, then compares ImageSeedRoleCurrentV1 to completion followed
-// by ImageSeedRoleLagV1 against expected (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
-// It stops on the first mismatch or unwrapped pull error, makes zero LAG pulls
-// after a CURRENT mismatch or error, and returns (nil, nil) when both accept.
+// CompareImageSeedPairV1 compares the persisted CURRENT and LAG seed roles against one shared expected base state (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8; RUBIN_CONSENSUS_STATE_MACHINE.md Section 2.6).
+// Domain validation: before any pull of either role, rejects current.Generation == 0, lag.Generation == 0, or current.Generation == lag.Generation with (nil, ErrImageSeedCompareDomainV1); callers supply non-nil pull functions in both inputs.
+// Role order and stop rule: compares ImageSeedRoleCurrentV1 with current against expected using the full pull, validation, node-comparison, finalization, trailing-pull, and scalar-check order of CompareImageSeedRoleV1, then compares ImageSeedRoleLagV1 with lag against the same expected.
+// Stops on the first mismatch or unwrapped pull error, makes zero lag pulls after any current mismatch or pull error, returns at most one non-nil result, and returns (nil, nil) only when both roles accept.
 func CompareImageSeedPairV1(current, lag ImageSeedRoleInputV1, expected ImageSeedExpectedV1) (*ImageSeedMismatchV1, error) {
 	if current.Generation == 0 || lag.Generation == 0 || current.Generation == lag.Generation {
 		return nil, ErrImageSeedCompareDomainV1
