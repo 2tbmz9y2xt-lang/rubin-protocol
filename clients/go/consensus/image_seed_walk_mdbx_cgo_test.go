@@ -217,7 +217,7 @@ func seedWalkAssertRefused(t *testing.T, out ImageSeedWalkOutcomeV1, origin Imag
 	logicalMDBXAssert(t, out.Mismatch == nil && out.Err != nil, "error refusal invariants violated: %+v", out)
 }
 
-func seedWalkAssertEngineErr(t *testing.T, err error, class mdbx.EngineClass, op string, code int, diag string) *mdbx.EngineError {
+func seedWalkAssertEngineErr(t *testing.T, err error, class mdbx.EngineClass, op string, code int, diag string) {
 	t.Helper()
 	ee, ok := any(err).(*mdbx.EngineError)
 	logicalMDBXAssert(t, ok && ee != nil, "expected direct EngineError, got %T (%v)", err, err)
@@ -228,7 +228,6 @@ func seedWalkAssertEngineErr(t *testing.T, err error, class mdbx.EngineClass, op
 	if diag != "" {
 		logicalMDBXAssert(t, ee.Diagnostic == diag, "engine diagnostic %q want %q", ee.Diagnostic, diag)
 	}
-	return ee
 }
 
 func seedWalkOpenFormat2WithUTXO(t *testing.T, curGen, lagGen uint64) *mdbx.Store {

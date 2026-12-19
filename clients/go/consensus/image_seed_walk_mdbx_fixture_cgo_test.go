@@ -765,10 +765,10 @@ func seedWalkFixtureCheckIntegrityCases(t *testing.T) {
 			})
 			logicalMDBXAssert(t, res.hErr == nil, "integrity probe hErr=%v", res.hErr)
 			seedWalkAssertRefused(t, res.out, ImageSeedWalkOriginNativeV1, ImageSeedRoleCurrentV1, tc.stream)
-			ee := seedWalkAssertEngineErr(t, res.out.Err, mdbx.EngineIntegrity, "prefix-page", -30793, "")
+			seedWalkAssertEngineErr(t, res.out.Err, mdbx.EngineIntegrity, "prefix-page", -30793, "")
 			seedWalkAssertEngineErr(t, readerAfterErr, mdbx.EngineInvalidInput, "get", 0, "Reader is not active")
-			logicalMDBXAssert(t, any(res.uErr) == any(ee) && mdbx.FixtureReservationLive(w.owner) == 0, "update did not deduplicate exact EngineError: %v", res.uErr)
-			seedWalkAssertTerminalStoreClosed(t, w, ee)
+			logicalMDBXAssert(t, any(res.uErr) == any(res.out.Err) && mdbx.FixtureReservationLive(w.owner) == 0, "update did not deduplicate exact EngineError: %v", res.uErr)
+			seedWalkAssertTerminalStoreClosed(t, w, res.out.Err)
 			w.reopenClosed(t)
 			eq, eqErr := mdbx.FixtureRawRowEqual(w.store, tc.rank, badKey, badVal)
 			logicalMDBXAssert(t, eqErr == nil && eq, "reopened corrupt row changed: eq=%v err=%v", eq, eqErr)
@@ -951,9 +951,9 @@ func seedWalkAssertEIOOutcome(t *testing.T, w *seedWalkWorld, res seedWalkFixtur
 	seedWalkAssertNoWrites(t, res.evidence)
 	logicalMDBXAssert(t, res.evidence.OldPulls[1] == wantEntry && res.evidence.NodePulls == wantNode, "EIO pulls=%d/%d want=%d/%d", res.evidence.OldPulls[1], res.evidence.NodePulls, wantEntry, wantNode)
 	seedWalkAssertRefused(t, res.out, ImageSeedWalkOriginNativeV1, role, stream)
-	ee := seedWalkAssertEngineErr(t, res.out.Err, mdbx.EngineIO, "prefix-page", 5, "")
-	logicalMDBXAssert(t, any(res.uErr) == any(ee) && mdbx.FixtureReservationLive(w.owner) == 0, "UpdateImageV1 wrapped EngineError or leaked reservation: %v", res.uErr)
-	seedWalkAssertTerminalStoreClosed(t, w, ee)
+	seedWalkAssertEngineErr(t, res.out.Err, mdbx.EngineIO, "prefix-page", 5, "")
+	logicalMDBXAssert(t, any(res.uErr) == any(res.out.Err) && mdbx.FixtureReservationLive(w.owner) == 0, "UpdateImageV1 wrapped EngineError or leaked reservation: %v", res.uErr)
+	seedWalkAssertTerminalStoreClosed(t, w, res.out.Err)
 }
 
 func TestImageSeedWalkFixtureLookaheadAndNativePrecedence(t *testing.T) {
@@ -996,9 +996,9 @@ func seedWalkFixtureCheckRank1LookaheadBeatsMismatch(t *testing.T) {
 	res2 := w2.runFixturePlanner(t, t.Context(), &cfg2, ImageSeedWalkResultBytesV1, mdbx.SelectedDamageProbeOnly, 0, nil, nil)
 	logicalMDBXAssert(t, res2.hErr == nil && res2.evidence.OldPulls[1] == 2 && res2.evidence.NodePulls == 0, "lookahead width pulls=%+v", res2.evidence)
 	seedWalkAssertRefused(t, res2.out, ImageSeedWalkOriginNativeV1, ImageSeedRoleCurrentV1, ImageSeedWalkStreamEntryV1)
-	ee := seedWalkAssertEngineErr(t, res2.out.Err, mdbx.EngineIntegrity, "prefix-page", -30793, "")
-	logicalMDBXAssert(t, any(res2.uErr) == any(ee), "lookahead integrity wrapped: %v", res2.uErr)
-	seedWalkAssertTerminalStoreClosed(t, w2, ee)
+	seedWalkAssertEngineErr(t, res2.out.Err, mdbx.EngineIntegrity, "prefix-page", -30793, "")
+	logicalMDBXAssert(t, any(res2.uErr) == any(res2.out.Err), "lookahead integrity wrapped: %v", res2.uErr)
+	seedWalkAssertTerminalStoreClosed(t, w2, res2.out.Err)
 	w2.reopenClosed(t)
 }
 
@@ -1027,9 +1027,9 @@ func seedWalkFixtureCheckRank8LookaheadBeatsMismatch(t *testing.T) {
 	res2 := w2.runFixturePlanner(t, t.Context(), &cfg2, ImageSeedWalkResultBytesV1, mdbx.SelectedDamageProbeOnly, 0, nil, nil)
 	logicalMDBXAssert(t, res2.hErr == nil && res2.evidence.NodePulls == 2, "node lookahead width pulls=%+v", res2.evidence)
 	seedWalkAssertRefused(t, res2.out, ImageSeedWalkOriginNativeV1, ImageSeedRoleCurrentV1, ImageSeedWalkStreamNodeV1)
-	ee := seedWalkAssertEngineErr(t, res2.out.Err, mdbx.EngineIntegrity, "prefix-page", -30793, "")
-	logicalMDBXAssert(t, any(res2.uErr) == any(ee), "node lookahead integrity wrapped: %v", res2.uErr)
-	seedWalkAssertTerminalStoreClosed(t, w2, ee)
+	seedWalkAssertEngineErr(t, res2.out.Err, mdbx.EngineIntegrity, "prefix-page", -30793, "")
+	logicalMDBXAssert(t, any(res2.uErr) == any(res2.out.Err), "node lookahead integrity wrapped: %v", res2.uErr)
+	seedWalkAssertTerminalStoreClosed(t, w2, res2.out.Err)
 	w2.reopenClosed(t)
 }
 
