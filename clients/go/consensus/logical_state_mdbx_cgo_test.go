@@ -851,7 +851,8 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	requiredExpression, requiredParseErr := constraint.Parse(strings.SplitN(string(requiredFixture), "\n", 2)[0])
 	logicalMDBXAssert(t, requiredParseErr == nil && requiredExpression.String() == "rubin_mdbx_fixture && "+logicalMDBXConstraint, "required state fixture constraint: %v/%v", requiredExpression, requiredParseErr)
 	chunkFixture := "image_chunk_mdbx_fixture_cgo_test.go"
-	for _, name := range []string{chunkFixture, "retained_image_mdbx_cgo.go", "retained_artifact_mdbx_cgo.go", "retained_capacity_mdbx_cgo.go", "retained_capacity_mdbx_cgo_test.go", "retained_capacity_mdbx_fixture_cgo_test.go", "retained_image_mdbx_cgo_test.go", "retained_image_mdbx_fixture_cgo_test.go"} {
+	walkFixture := "image_seed_walk_mdbx_fixture_cgo_test.go"
+	for _, name := range []string{chunkFixture, walkFixture, "retained_image_mdbx_cgo.go", "retained_artifact_mdbx_cgo.go", "retained_capacity_mdbx_cgo.go", "retained_capacity_mdbx_cgo_test.go", "retained_capacity_mdbx_fixture_cgo_test.go", "retained_image_mdbx_cgo_test.go", "retained_image_mdbx_fixture_cgo_test.go"} {
 		source, readErr := os.ReadFile(name)
 		logicalMDBXAssert(t, readErr == nil, "retained source read: %v", readErr)
 		expression, parseErr := constraint.Parse(strings.SplitN(string(source), "\n", 2)[0])
@@ -872,7 +873,8 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	logicalMDBXAssert(t, imageEntryParseErr == nil && imageEntryExpression.String() == "rubin_mdbx_fixture && "+logicalMDBXConstraint, "image entry fixture constraint: %v/%v", imageEntryExpression, imageEntryParseErr)
 	logicalMDBXAssert(t, slices.Contains(listed.GoFiles, "image_entry_mdbx_cgo.go") && slices.Contains(listed.TestGoFiles, "image_entry_mdbx_cgo_test.go"), "image entry ordinary build membership")
 	logicalMDBXAssert(t, slices.Contains(listed.GoFiles, "image_chunk_mdbx_cgo.go") && slices.Contains(listed.TestGoFiles, "image_chunk_mdbx_cgo_test.go"), "image chunk ordinary membership")
-	for _, name := range []string{"image_chunk_mdbx_cgo.go", "image_chunk_mdbx_cgo_test.go", "image_entry_mdbx_cgo.go", "image_entry_mdbx_cgo_test.go", "replay_pair_mdbx_cgo.go", "replay_pair_mdbx_cgo_test.go", "initial148_complete_block_mdbx_cgo.go", "initial148_complete_block_mdbx_cgo_test.go", "initial148_required_state_mdbx_cgo.go", "initial148_required_state_mdbx_cgo_test.go", "block_tree_source_mdbx_cgo.go", "block_tree_source_mdbx_cgo_test.go", "logical_state_mdbx_cgo.go", "logical_state_mdbx_cgo_test.go", "genesis_mdbx_cgo_external_test.go", "selected_side_damage_mdbx_cgo.go", "selected_side_damage_mdbx_cgo_test.go", "archive_profile_mdbx_cgo.go", "archive_profile_mdbx_cgo_test.go", "stored_block_commitments_stream_test.go", "cleanup_generation_mdbx_cgo.go", "cleanup_generation_mdbx_cgo_test.go", "detached_drain_mdbx_cgo.go", "detached_drain_mdbx_cgo_test.go", "replay_entry_mdbx_cgo.go", "replay_entry_mdbx_cgo_test.go", "replay_recovery_mdbx_cgo.go", "replay_recovery_mdbx_cgo_test.go", "replay_path_mdbx_cgo.go", "replay_path_mdbx_cgo_test.go", "canonical_undo_mdbx_cgo.go", "canonical_undo_mdbx_cgo_test.go", "startup_mdbx_cgo.go", "startup_mdbx_cgo_test.go", "replay_step_mdbx_cgo.go", "replay_step_mdbx_cgo_test.go", "replay_header148_mdbx_cgo.go", "replay_header148_mdbx_cgo_test.go", "replay_qualifier148_mdbx_cgo.go", "replay_qualifier148_mdbx_cgo_test.go", "replay_tree_route_mdbx_cgo.go", "replay_tree_route_mdbx_cgo_test.go"} {
+	logicalMDBXAssert(t, slices.Contains(listed.GoFiles, "image_seed_walk_mdbx_cgo.go") && slices.Contains(listed.TestGoFiles, "image_seed_walk_mdbx_cgo_test.go"), "image seed walk ordinary membership")
+	for _, name := range []string{"image_seed_walk_mdbx_cgo.go", "image_seed_walk_mdbx_cgo_test.go", "image_chunk_mdbx_cgo.go", "image_chunk_mdbx_cgo_test.go", "image_entry_mdbx_cgo.go", "image_entry_mdbx_cgo_test.go", "replay_pair_mdbx_cgo.go", "replay_pair_mdbx_cgo_test.go", "initial148_complete_block_mdbx_cgo.go", "initial148_complete_block_mdbx_cgo_test.go", "initial148_required_state_mdbx_cgo.go", "initial148_required_state_mdbx_cgo_test.go", "block_tree_source_mdbx_cgo.go", "block_tree_source_mdbx_cgo_test.go", "logical_state_mdbx_cgo.go", "logical_state_mdbx_cgo_test.go", "genesis_mdbx_cgo_external_test.go", "selected_side_damage_mdbx_cgo.go", "selected_side_damage_mdbx_cgo_test.go", "archive_profile_mdbx_cgo.go", "archive_profile_mdbx_cgo_test.go", "stored_block_commitments_stream_test.go", "cleanup_generation_mdbx_cgo.go", "cleanup_generation_mdbx_cgo_test.go", "detached_drain_mdbx_cgo.go", "detached_drain_mdbx_cgo_test.go", "replay_entry_mdbx_cgo.go", "replay_entry_mdbx_cgo_test.go", "replay_recovery_mdbx_cgo.go", "replay_recovery_mdbx_cgo_test.go", "replay_path_mdbx_cgo.go", "replay_path_mdbx_cgo_test.go", "canonical_undo_mdbx_cgo.go", "canonical_undo_mdbx_cgo_test.go", "startup_mdbx_cgo.go", "startup_mdbx_cgo_test.go", "replay_step_mdbx_cgo.go", "replay_step_mdbx_cgo_test.go", "replay_header148_mdbx_cgo.go", "replay_header148_mdbx_cgo_test.go", "replay_qualifier148_mdbx_cgo.go", "replay_qualifier148_mdbx_cgo_test.go", "replay_tree_route_mdbx_cgo.go", "replay_tree_route_mdbx_cgo_test.go"} {
 		source, readErr := os.ReadFile(name)
 		logicalMDBXAssert(t, readErr == nil, "read %s: %v", name, readErr)
 		expression, parseErr := constraint.Parse(strings.SplitN(string(source), "\n", 2)[0])
@@ -890,7 +892,7 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	sources := slices.Concat(listed.GoFiles, listed.CgoFiles, listed.IgnoredGoFiles)
 	// IgnoredGoFiles also lists these exact rubin_mdbx_fixture-tagged test files; they are test code, not non-test sources.
 	sources = slices.DeleteFunc(sources, func(name string) bool {
-		if name == chunkFixture || name == "candidate_root_mdbx_fixture_cgo_test.go" {
+		if name == chunkFixture || name == walkFixture || name == "candidate_root_mdbx_fixture_cgo_test.go" {
 			return true
 		}
 		if name == "retained_image_mdbx_fixture_cgo_test.go" || name == "retained_capacity_mdbx_fixture_cgo_test.go" {
@@ -913,7 +915,7 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 			}
 			if strings.HasSuffix(spec.Path.Value, `/internal/mdbx"`) {
 				imports++
-				if name == "image_seed_compare.go" || name == "image_chunk_mdbx_cgo.go" || name == "retained_image_mdbx_cgo.go" || name == "retained_artifact_mdbx_cgo.go" || name == "retained_charge.go" || name == "image_checkpoint.go" || name == "image_frontier.go" || name == "candidate_root_mdbx_cgo.go" || entrySources[name] {
+				if name == "image_seed_walk_mdbx_cgo.go" || name == "image_seed_compare.go" || name == "image_chunk_mdbx_cgo.go" || name == "retained_image_mdbx_cgo.go" || name == "retained_artifact_mdbx_cgo.go" || name == "retained_charge.go" || name == "image_checkpoint.go" || name == "image_frontier.go" || name == "candidate_root_mdbx_cgo.go" || entrySources[name] {
 					continue
 				}
 				logicalMDBXAssert(t, name == "image_entry_mdbx_cgo.go" || name == "replay_pair_mdbx_cgo.go" || name == "initial148_first_genesis_mdbx_cgo.go" || name == "initial148_complete_block_mdbx_cgo.go" || name == "retained_capacity_mdbx_cgo.go" || name == "initial148_required_state_mdbx_cgo.go" || name == "block_tree_source_mdbx_cgo.go" || name == "logical_state_mdbx_cgo.go" || name == "selected_side_damage_mdbx_cgo.go" || name == "archive_profile_mdbx_cgo.go" || name == "cleanup_generation_mdbx_cgo.go" || name == "detached_drain_mdbx_cgo.go" || name == "replay_entry_mdbx_cgo.go" || name == "replay_recovery_mdbx_cgo.go" || name == "replay_path_mdbx_cgo.go" || name == "canonical_undo_mdbx_cgo.go" || name == "startup_mdbx_cgo.go" || name == "replay_step_mdbx_cgo.go" || name == "replay_header148_mdbx_cgo.go" || name == "replay_qualifier148_mdbx_cgo.go" || name == "replay_tree_route_mdbx_cgo.go", "bridge lost dormancy: %s imports internal/mdbx", name)
@@ -921,7 +923,7 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 		}
 		files = append(files, parsed)
 	}
-	logicalMDBXAssert(t, imports == 32, "bridge lost dormancy: %d non-test internal/mdbx imports, want 32", imports)
+	logicalMDBXAssert(t, imports == 33, "bridge lost dormancy: %d non-test internal/mdbx imports, want 33", imports)
 	native := startupCensusNative(t)
 	scanner := blockTreeCensusPackageV1(t, fset)
 	info, consensusPackage := imageEntryTypes(fset, "consensus", logicalMDBXStubImporter{native: native, scanner: scanner}, true, files...)
@@ -1142,6 +1144,7 @@ var imageDormantFiles = map[string]string{
 	"EnterImageMDBX":               "image_entry_mdbx_cgo.go",
 	"AppendImageChunkMDBX":         "image_chunk_mdbx_cgo.go",
 	"AppendVerifiedImageChunkMDBX": "image_chunk_mdbx_cgo.go",
+	"WalkImageSeedsMDBX":           "image_seed_walk_mdbx_cgo.go",
 }
 
 func imageEntryDormantCensus(t *testing.T, fset *token.FileSet, files []*ast.File, info *types.Info, pkg *types.Package, name string) types.Object {
