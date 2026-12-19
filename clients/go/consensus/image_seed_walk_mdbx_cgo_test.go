@@ -701,33 +701,40 @@ func seedWalkCheckCumulativeBudgets(t *testing.T, w *seedWalkWorld) {
 
 func seedWalkCheckCancelBeatsBudget(t *testing.T, w *seedWalkWorld) {
 	t.Helper()
-	// Exhaust budget at current rank-1 page 1 while canceling on poll 2 (before page 1).
-	cfgPage := w.config(seedWalkMinimalLimits(64, 65_603))
-	hookPage := &seedWalkHookCtx{Context: t.Context(), onErr: func(call int64) error {
-		if call == 2 {
-			return context.Canceled
-		}
-		return nil
-	}}
-	outPage, _, _, _ := w.runInPlanner(t, hookPage, &cfgPage, ImageSeedWalkResultBytesV1, func(r *mdbx.Reader, _ ImageSeedWalkOutcomeV1) {
-		seedWalkAssertActiveReader(t, r, w.dbID)
-	})
-	seedWalkAssertRefused(t, outPage, ImageSeedWalkOriginCanceledV1, ImageSeedRoleCurrentV1, ImageSeedWalkStreamEntryV1)
-	logicalMDBXAssert(t, any(outPage.Err) == any(context.Canceled) && w.store.IsOpenV1(), "page cancel err=%v open=%v", outPage.Err, w.store.IsOpenV1())
-
-	// Exhaust budget at inter-role check (17 pages for current) while canceling on inter-role poll 36.
-	cfgInter := w.config(seedWalkMinimalLimits(17, 64<<20))
-	hookInter := &seedWalkHookCtx{Context: t.Context(), onErr: func(call int64) error {
-		if call == 36 {
-			return context.DeadlineExceeded
-		}
-		return nil
-	}}
-	outInter, _, _, _ := w.runInPlanner(t, hookInter, &cfgInter, ImageSeedWalkResultBytesV1, func(r *mdbx.Reader, _ ImageSeedWalkOutcomeV1) {
-		seedWalkAssertActiveReader(t, r, w.dbID)
-	})
-	seedWalkAssertRefused(t, outInter, ImageSeedWalkOriginCanceledV1, ImageSeedRoleLagV1, ImageSeedWalkStreamNoneV1)
-	logicalMDBXAssert(t, any(outInter.Err) == any(context.DeadlineExceeded) && w.store.IsOpenV1(), "inter-role cancel err=%v open=%v", outInter.Err, w.store.IsOpenV1())
+	const eBytes, nBytes = uint64(65_604), uint64(186)
+	cases := []struct {
+		name       string
+		pages      uint64
+		readBytes  uint64
+		atCall     int64
+		cancelErr  error
+		wantRole   ImageSeedRoleV1
+		wantStream ImageSeedWalkStreamV1
+	}{
+		{"page_read_bytes", 64, eBytes - 1, 2, context.Canceled, ImageSeedRoleCurrentV1, ImageSeedWalkStreamEntryV1},
+		{"page_total_pages", 1, 64 << 20, 4, context.Canceled, ImageSeedRoleCurrentV1, ImageSeedWalkStreamNodeV1},
+		{"inter_role_total_pages", 17, 64 << 20, 36, context.DeadlineExceeded, ImageSeedRoleLagV1, ImageSeedWalkStreamNoneV1},
+		{"inter_role_read_bytes", 64, 6*eBytes + 11*nBytes + eBytes - 1, 36, context.DeadlineExceeded, ImageSeedRoleLagV1, ImageSeedWalkStreamNoneV1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := w.config(seedWalkMinimalLimits(tc.pages, tc.readBytes))
+			hook := &seedWalkHookCtx{Context: t.Context(), onErr: func(call int64) error {
+				if call == tc.atCall {
+					return tc.cancelErr
+				}
+				return nil
+			}}
+			afterRan := false
+			out, _, _, _ := w.runInPlanner(t, hook, &cfg, ImageSeedWalkResultBytesV1, func(r *mdbx.Reader, _ ImageSeedWalkOutcomeV1) {
+				afterRan = true
+				seedWalkAssertActiveReader(t, r, w.dbID)
+			})
+			logicalMDBXAssert(t, afterRan && hook.calls.Load() == tc.atCall, "cancel beats budget %s afterRan=%v calls=%d want=%d", tc.name, afterRan, hook.calls.Load(), tc.atCall)
+			seedWalkAssertRefused(t, out, ImageSeedWalkOriginCanceledV1, tc.wantRole, tc.wantStream)
+			logicalMDBXAssert(t, any(out.Err) == any(tc.cancelErr) && w.store.IsOpenV1(), "cancel beats budget %s err=%v want=%v open=%v", tc.name, out.Err, tc.cancelErr, w.store.IsOpenV1())
+		})
+	}
 }
 
 func TestImageSeedWalkCancellationUnwindAndConfigIsolation(t *testing.T) {
