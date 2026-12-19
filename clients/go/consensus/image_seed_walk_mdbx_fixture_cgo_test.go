@@ -449,7 +449,7 @@ func seedWalkFixtureCheckFormat2ZeroPulls(t *testing.T, w *seedWalkWorld, cfg *I
 		})
 	})
 	logicalMDBXAssert(t, hErrF2 == nil && opErr == nil && ran, "format-2 wrapper hErr=%v opErr=%v ran=%v", hErrF2, opErr, ran)
-	logicalMDBXAssert(t, evF2.OldPulls[1] == 0 && evF2.NodePulls == 0, "format-2 pulls=%+v", evF2)
+	logicalMDBXAssert(t, evF2.OldPulls[1] == 0 && evF2.NodePulls == 0 && mdbx.FixtureReservationLive(w.owner) == 0, "format-2 pulls=%+v live=%d", evF2, mdbx.FixtureReservationLive(w.owner))
 	seedWalkAssertRefused(t, outF2, ImageSeedWalkOriginNativeV1, 0, ImageSeedWalkStreamNoneV1)
 	seedWalkAssertEngineErr(t, outF2.Err, mdbx.EngineInvalidInput, "get", 0, "tree Reader required")
 }
@@ -479,6 +479,7 @@ func seedWalkFixtureCheckFailedReaderZeroPulls(t *testing.T, w *seedWalkWorld, c
 	seedWalkAssertRefused(t, outFailed, ImageSeedWalkOriginNativeV1, 0, ImageSeedWalkStreamNoneV1)
 	seedWalkAssertEngineErr(t, outFailed.Err, mdbx.EngineInvalidInput, "get", 0, "Reader is not active")
 	w.reopenClosed(t)
+	seedWalkAssertFollowUpAccepts(t, w, seedWalkMinimalLimits(16, 16<<20))
 }
 
 func seedWalkFixtureCheckBudgetPulls(t *testing.T) {
@@ -678,6 +679,8 @@ func seedWalkFixtureCheckPostPageCancelBeforeDelivery(t *testing.T) {
 	resPost := wBad.runFixturePlanner(t, hookPost, &cfgBad, ImageSeedWalkResultBytesV1, mdbx.SelectedDamageProbeOnly, 0, nil, nil)
 	logicalMDBXAssert(t, resPost.hErr == nil && resPost.evidence.OldPulls[1] == 2 && resPost.evidence.NodePulls == 0, "post-page cancel pulls=%+v", resPost.evidence)
 	seedWalkAssertRefused(t, resPost.out, ImageSeedWalkOriginCanceledV1, ImageSeedRoleCurrentV1, ImageSeedWalkStreamEntryV1)
+	logicalMDBXAssert(t, any(resPost.out.Err) == any(context.Canceled) && mdbx.FixtureReservationLive(wBad.owner) == 0 && wBad.store.IsOpenV1(), "post-page cancel err=%v live=%d open=%v", resPost.out.Err, mdbx.FixtureReservationLive(wBad.owner), wBad.store.IsOpenV1())
+	seedWalkAssertMismatchKeepsOpen(t, wBad, ImageSeedRoleCurrentV1, ImageSeedMismatchEntryMalformedV1, rows[0].Key)
 }
 
 func TestImageSeedWalkFixtureIntegrityVsMismatch(t *testing.T) {
@@ -928,6 +931,7 @@ func TestImageSeedWalkFixtureTransientReadEIO(t *testing.T) {
 			seedWalkAssertEIOOutcome(t, w, res, tc.role, tc.stream, tc.wantEntry, tc.wantNode)
 			w.reopenClosed(t)
 			logicalMDBXAssert(t, reflect.DeepEqual(before, w.image(t)), "reopened DB changed after EIO")
+			seedWalkAssertFollowUpAccepts(t, w, tc.limits)
 		})
 	}
 	t.Run("cur_trailing_node_page2_eio_before_extra", func(t *testing.T) {
@@ -937,6 +941,7 @@ func TestImageSeedWalkFixtureTransientReadEIO(t *testing.T) {
 		res := w.runFixturePlanner(t, t.Context(), &cfg, ImageSeedWalkResultBytesV1, mdbx.SelectedDamageStartupPullEIO, 8, seek, nil)
 		seedWalkAssertEIOOutcome(t, w, res, ImageSeedRoleCurrentV1, ImageSeedWalkStreamNodeV1, 4, 8)
 		w.reopenClosed(t)
+		seedWalkAssertMismatchKeepsOpen(t, w, ImageSeedRoleCurrentV1, ImageSeedMismatchNodeExtraV1, extraKey)
 	})
 }
 
@@ -978,6 +983,7 @@ func seedWalkFixtureCheckRank1LookaheadBeatsMismatch(t *testing.T) {
 	res1 := w1.runFixturePlanner(t, t.Context(), &cfg1, ImageSeedWalkResultBytesV1, mdbx.SelectedDamageStartupPullEIO, 1, append(bytes.Clone(rows1[0].Key), 0), nil)
 	seedWalkAssertEIOOutcome(t, w1, res1, ImageSeedRoleCurrentV1, ImageSeedWalkStreamEntryV1, 2, 0)
 	w1.reopenClosed(t)
+	seedWalkAssertMismatchKeepsOpen(t, w1, ImageSeedRoleCurrentV1, ImageSeedMismatchEntryMalformedV1, rows1[0].Key)
 
 	// Subcase 2: row1 coinbase=2 + row2 width 19B on Page-1 lookahead.
 	w2 := newSeedWalkTerminalWorld(t, seedWalkDepthOneEntries(), "pruned")
@@ -1008,6 +1014,7 @@ func seedWalkFixtureCheckRank8LookaheadBeatsMismatch(t *testing.T) {
 	res1 := w1.runFixturePlanner(t, t.Context(), &cfg1, ImageSeedWalkResultBytesV1, mdbx.SelectedDamageStartupPullEIO, 8, append(bytes.Clone(nodes1[0].Key), 0), nil)
 	seedWalkAssertEIOOutcome(t, w1, res1, ImageSeedRoleCurrentV1, ImageSeedWalkStreamNodeV1, 2, 2)
 	w1.reopenClosed(t)
+	seedWalkAssertMismatchKeepsOpen(t, w1, ImageSeedRoleCurrentV1, ImageSeedMismatchNodeUnequalV1, nodes1[0].Key)
 
 	// Subcase 2: node1 byte-flipped + node2 leaf width 31B on Page-1 lookahead.
 	w2 := newSeedWalkTerminalWorld(t, seedWalkDepthOneEntries(), "pruned")
@@ -1074,4 +1081,5 @@ func seedWalkFixtureCheckNativeBeatsLateCancel(t *testing.T) {
 	seedWalkAssertEIOOutcome(t, w, res, ImageSeedRoleCurrentV1, ImageSeedWalkStreamEntryV1, 1, 0)
 	logicalMDBXAssert(t, hook.calls.Load() == 2, "ctx polled after failing PrefixPage: calls=%d", hook.calls.Load())
 	w.reopenClosed(t)
+	seedWalkAssertFollowUpAccepts(t, w, seedWalkMinimalLimits(64, 64<<20))
 }
