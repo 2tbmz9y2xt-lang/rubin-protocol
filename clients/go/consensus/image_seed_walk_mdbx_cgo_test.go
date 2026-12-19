@@ -152,9 +152,11 @@ func (w *seedWalkWorld) runInPlanner(
 	var truth mdbx.CommitTruth
 	var stage mdbx.UpdateStage
 	var updateErr error
+	plannerRan := false
 	opErr := w.owner.WithOperation(mdbx.LaneOperation, func(account *mdbx.OperationAccount) error {
 		return account.WithReservation(callerHold, func() error {
 			truth, stage, _, updateErr = w.store.UpdateImageV1(account, func(r *mdbx.Reader) (mdbx.TreeImagePublicationV1, error) {
+				plannerRan = true
 				out = WalkImageSeedsMDBX(ctx, r, account, cfg)
 				if afterWalk != nil {
 					afterWalk(r, out)
@@ -167,7 +169,7 @@ func (w *seedWalkWorld) runInPlanner(
 			return nil
 		})
 	})
-	logicalMDBXAssert(t, opErr == nil, "operation wrapper error: %v", opErr)
+	logicalMDBXAssert(t, opErr == nil && plannerRan, "operation wrapper error=%v plannerRan=%v", opErr, plannerRan)
 	return out, truth, stage, updateErr
 }
 
@@ -319,17 +321,22 @@ func TestImageSeedWalkTerminalPartialShapes(t *testing.T) {
 				w := newSeedWalkTerminalWorld(t, shape.entries, profile)
 				before := w.image(t)
 				cfg := w.config(ImageSeedWalkLimitsV1{16, 1 << 20, 16, 1 << 20, 64, 64 << 20})
+				afterWalkRan := false
 				out, truth, stage, uErr := w.runInPlanner(t, t.Context(), &cfg, ImageSeedWalkResultBytesV1, func(r *mdbx.Reader, o ImageSeedWalkOutcomeV1) {
+					afterWalkRan = true
 					seedWalkAssertActiveReader(t, r, w.dbID)
 					if len(shape.entries) > 0 && o.Accepted {
+						seedWalkAssertAccepted(t, w, o)
+						origCur := *o.Current.Top.Node
 						origLag := *o.Lag.Top.Node
 						o.Current.Top.Node.RoutingKey[0] ^= 0xff
 						o.Current.Top.Node.Prefix[0] ^= 0xff
 						o.Current.Top.Node.Depth ^= 1
 						logicalMDBXAssert(t, *o.Lag.Top.Node == origLag, "mutating current top changed lag top")
-						*o.Current.Top.Node = origLag
+						*o.Current.Top.Node = origCur
 					}
 				})
+				logicalMDBXAssert(t, afterWalkRan, "afterWalk callback did not run")
 				seedWalkAssertAccepted(t, w, out)
 				logicalMDBXAssert(t, truth == mdbx.CommitTruthOld && stage == mdbx.UpdateStagePrewrite && any(uErr) == any(errSeedWalkTestStop), "planner abort mismatch: %v %v %v", truth, stage, uErr)
 				logicalMDBXAssert(t, w.store.IsOpenV1() && reflect.DeepEqual(before, w.image(t)), "store closed or mutated after read-only walk")
@@ -371,14 +378,30 @@ func TestImageSeedWalkArgsAndDomainRefusals(t *testing.T) {
 	w := newSeedWalkTerminalWorld(t, seedWalkSixEntries()[:1], "pruned")
 	validCfg := w.config(seedWalkMinimalLimits(32, 32<<20))
 	var closedLane *mdbx.OperationAccount
-	_ = w.owner.WithOperation(mdbx.LaneOperation, func(a *mdbx.OperationAccount) error { closedLane = a; return nil })
-	var treeAcc *mdbx.OperationAccount
+	closedRan := false
+	closedErr := w.owner.WithOperation(mdbx.LaneOperation, func(a *mdbx.OperationAccount) error {
+		closedRan = true
+		closedLane = a
+		return nil
+	})
+	logicalMDBXAssert(t, closedErr == nil && closedRan, "closed lane setup err=%v ran=%v", closedErr, closedRan)
+
 	var expiredReader *mdbx.Reader
-	_ = w.store.View(func(r *mdbx.Reader) error { expiredReader = r; return nil })
-	_ = w.owner.WithOperation(mdbx.TreeOperation, func(ta *mdbx.OperationAccount) error {
-		treeAcc = ta
+	expiredRan := false
+	expiredErr := w.store.View(func(r *mdbx.Reader) error {
+		expiredRan = true
+		expiredReader = r
+		return nil
+	})
+	logicalMDBXAssert(t, expiredErr == nil && expiredRan, "expired reader setup err=%v ran=%v", expiredErr, expiredRan)
+
+	treeRan, laneRan, viewRan := false, false, false
+	opErr := w.owner.WithOperation(mdbx.TreeOperation, func(treeAcc *mdbx.OperationAccount) error {
+		treeRan = true
 		return w.owner.WithOperation(mdbx.LaneOperation, func(lane *mdbx.OperationAccount) error {
+			laneRan = true
 			return w.store.View(func(r *mdbx.Reader) error {
+				viewRan = true
 				seedWalkCheckStep1Args(t, r, lane, treeAcc, &validCfg)
 				seedWalkCheckGenDomain(t, r, lane, validCfg)
 				seedWalkCheckClosedAndExpired(t, r, expiredReader, lane, closedLane, &validCfg)
@@ -386,6 +409,7 @@ func TestImageSeedWalkArgsAndDomainRefusals(t *testing.T) {
 			})
 		})
 	})
+	logicalMDBXAssert(t, opErr == nil && treeRan && laneRan && viewRan, "domain refusal wrapper err=%v ran=%v/%v/%v", opErr, treeRan, laneRan, viewRan)
 }
 
 func seedWalkCheckStep1Args(t *testing.T, r *mdbx.Reader, lane, treeAcc *mdbx.OperationAccount, cfg *ImageSeedWalkConfigV1) {
@@ -484,8 +508,10 @@ func seedWalkCheckLimitsBeforeCancel(t *testing.T, w *seedWalkWorld, lowOwner *m
 	for _, tc := range seedWalkInvalidLimitCases() {
 		hook := &seedWalkHookCtx{Context: canceled}
 		cfg := w.config(tc.limits)
-		_ = lowOwner.WithOperation(mdbx.LaneOperation, func(acc *mdbx.OperationAccount) error {
+		ran := false
+		opErr := lowOwner.WithOperation(mdbx.LaneOperation, func(acc *mdbx.OperationAccount) error {
 			return w.store.View(func(r *mdbx.Reader) error {
+				ran = true
 				out := WalkImageSeedsMDBX(hook, r, acc, &cfg)
 				seedWalkAssertRefused(t, out, ImageSeedWalkOriginLimitsV1, 0, ImageSeedWalkStreamNoneV1)
 				logicalMDBXAssert(t, errors.Is(out.Err, ErrImageSeedWalkLimitsV1) && hook.calls.Load() == 0, "limit case %s err=%v ctxCalls=%d", tc.name, out.Err, hook.calls.Load())
@@ -493,6 +519,7 @@ func seedWalkCheckLimitsBeforeCancel(t *testing.T, w *seedWalkWorld, lowOwner *m
 				return nil
 			})
 		})
+		logicalMDBXAssert(t, opErr == nil && ran, "limit case %s wrapper err=%v ran=%v", tc.name, opErr, ran)
 	}
 	logicalMDBXAssert(t, w.store.IsOpenV1(), "store closed after limit refusal")
 }
@@ -500,29 +527,40 @@ func seedWalkCheckLimitsBeforeCancel(t *testing.T, w *seedWalkWorld, lowOwner *m
 func seedWalkCheckCancelBeforeFormat2(t *testing.T, w *seedWalkWorld, lowOwner *mdbx.OperationReservationOwner, f2 *mdbx.Store) {
 	t.Helper()
 	var closedLane *mdbx.OperationAccount
-	_ = lowOwner.WithOperation(mdbx.LaneOperation, func(a *mdbx.OperationAccount) error { closedLane = a; return nil })
+	closedRan := false
+	closedErr := lowOwner.WithOperation(mdbx.LaneOperation, func(a *mdbx.OperationAccount) error {
+		closedRan = true
+		closedLane = a
+		return nil
+	})
 	canceled, cancel := context.WithCancel(t.Context())
 	cancel()
 	cfg := w.config(seedWalkMinimalLimits(32, 32<<20))
-	_ = f2.View(func(r *mdbx.Reader) error {
+	viewRan := false
+	viewErr := f2.View(func(r *mdbx.Reader) error {
+		viewRan = true
 		out := WalkImageSeedsMDBX(canceled, r, closedLane, &cfg)
 		seedWalkAssertRefused(t, out, ImageSeedWalkOriginCanceledV1, 0, ImageSeedWalkStreamNoneV1)
 		logicalMDBXAssert(t, any(out.Err) == any(context.Canceled), "cancel identity %v", out.Err)
 		return nil
 	})
+	logicalMDBXAssert(t, closedErr == nil && closedRan && viewErr == nil && viewRan, "cancel preflight wrapper closed=%v/%v view=%v/%v", closedErr, closedRan, viewErr, viewRan)
 }
 
 func seedWalkCheckFormat2BeforeCapacity(t *testing.T, w *seedWalkWorld, lowOwner *mdbx.OperationReservationOwner, f2 *mdbx.Store) {
 	t.Helper()
 	cfg := w.config(seedWalkMinimalLimits(32, 32<<20))
-	_ = lowOwner.WithOperation(mdbx.LaneOperation, func(acc *mdbx.OperationAccount) error {
+	ran := false
+	opErr := lowOwner.WithOperation(mdbx.LaneOperation, func(acc *mdbx.OperationAccount) error {
 		return f2.View(func(r *mdbx.Reader) error {
+			ran = true
 			out := WalkImageSeedsMDBX(t.Context(), r, acc, &cfg)
 			seedWalkAssertRefused(t, out, ImageSeedWalkOriginNativeV1, 0, ImageSeedWalkStreamNoneV1)
 			seedWalkAssertEngineErr(t, out.Err, mdbx.EngineInvalidInput, "get", 0, "tree Reader required")
 			return nil
 		})
 	})
+	logicalMDBXAssert(t, opErr == nil && ran, "format-2 preflight wrapper err=%v ran=%v", opErr, ran)
 }
 
 func TestImageSeedWalkCapacityAndBudgetRefusals(t *testing.T) {
@@ -532,13 +570,16 @@ func TestImageSeedWalkCapacityAndBudgetRefusals(t *testing.T) {
 		logicalMDBXAssert(t, err == nil, "low owner: %v", err)
 		cfg := w.config(seedWalkMinimalLimits(64, 64<<20))
 		var out ImageSeedWalkOutcomeV1
-		_ = lowOwner.WithOperation(mdbx.LaneOperation, func(acc *mdbx.OperationAccount) error {
+		ran := false
+		opErr := lowOwner.WithOperation(mdbx.LaneOperation, func(acc *mdbx.OperationAccount) error {
 			return w.store.View(func(r *mdbx.Reader) error {
+				ran = true
 				out = WalkImageSeedsMDBX(t.Context(), r, acc, &cfg)
 				seedWalkAssertActiveReader(t, r, w.dbID)
 				return nil
 			})
 		})
+		logicalMDBXAssert(t, opErr == nil && ran, "low owner wrapper err=%v ran=%v", opErr, ran)
 		seedWalkAssertRefused(t, out, ImageSeedWalkOriginCapacityV1, ImageSeedRoleCurrentV1, ImageSeedWalkStreamNoneV1)
 		logicalMDBXAssert(t, mdbx.IsOperationReservationCapacity(out.Err), "expected direct capacity refusal, got %v", out.Err)
 	})
@@ -561,6 +602,9 @@ func TestImageSeedWalkCapacityAndBudgetRefusals(t *testing.T) {
 	t.Run("cancel_wins_over_budget_at_page_and_inter_role", func(t *testing.T) {
 		seedWalkCheckCancelBeatsBudget(t, w)
 	})
+	cfgOK := w.config(seedWalkMinimalLimits(64, 64<<20))
+	outOK, _, _, _ := w.runInPlanner(t, t.Context(), &cfgOK, ImageSeedWalkResultBytesV1, nil)
+	seedWalkAssertAccepted(t, w, outOK)
 }
 
 func seedWalkCheckHeadroomPair(t *testing.T, w *seedWalkWorld, limits ImageSeedWalkLimitsV1, frame uint64) {
@@ -592,17 +636,21 @@ func seedWalkCheckMidWalkContention(t *testing.T, w *seedWalkWorld) {
 	const interRoleCall int64 = 1 + 2*(6+11) + 1
 	for _, growByte := range []bool{true, false} {
 		rtCharges(t, w.owner, aggHold, func() {
+			compRan := false
 			err := w.owner.WithOperation(mdbx.LaneOperation, func(other *mdbx.OperationAccount) error {
 				return other.WithGrowingReservationV1(func(grow func(uint64) error) error {
+					compRan = true
 					var grewErr error
+					grew := false
 					hook := &seedWalkHookCtx{Context: t.Context(), onErr: func(call int64) error {
 						if growByte && call == interRoleCall {
+							grew = true
 							grewErr = grow(1)
 						}
 						return nil
 					}}
 					out, _, _, _ := w.runInPlanner(t, hook, &cfg, ImageSeedWalkResultBytesV1, nil)
-					logicalMDBXAssert(t, grewErr == nil, "competing grow failed: %v", grewErr)
+					logicalMDBXAssert(t, grew == growByte && grewErr == nil, "competing grow ran=%v want=%v err=%v", grew, growByte, grewErr)
 					if growByte {
 						seedWalkAssertRefused(t, out, ImageSeedWalkOriginCapacityV1, ImageSeedRoleLagV1, ImageSeedWalkStreamNoneV1)
 						logicalMDBXAssert(t, mdbx.IsOperationReservationCapacity(out.Err) && w.store.IsOpenV1(), "lag contention err=%v", out.Err)
@@ -612,7 +660,7 @@ func seedWalkCheckMidWalkContention(t *testing.T, w *seedWalkWorld) {
 					return nil
 				})
 			})
-			logicalMDBXAssert(t, err == nil, "competing op err %v", err)
+			logicalMDBXAssert(t, err == nil && compRan, "competing op err=%v ran=%v", err, compRan)
 		})
 	}
 }
@@ -661,9 +709,11 @@ func seedWalkCheckCancelBeatsBudget(t *testing.T, w *seedWalkWorld) {
 		}
 		return nil
 	}}
-	outPage, _, _, _ := w.runInPlanner(t, hookPage, &cfgPage, ImageSeedWalkResultBytesV1, nil)
+	outPage, _, _, _ := w.runInPlanner(t, hookPage, &cfgPage, ImageSeedWalkResultBytesV1, func(r *mdbx.Reader, _ ImageSeedWalkOutcomeV1) {
+		seedWalkAssertActiveReader(t, r, w.dbID)
+	})
 	seedWalkAssertRefused(t, outPage, ImageSeedWalkOriginCanceledV1, ImageSeedRoleCurrentV1, ImageSeedWalkStreamEntryV1)
-	logicalMDBXAssert(t, any(outPage.Err) == any(context.Canceled), "page cancel err %v", outPage.Err)
+	logicalMDBXAssert(t, any(outPage.Err) == any(context.Canceled) && w.store.IsOpenV1(), "page cancel err=%v open=%v", outPage.Err, w.store.IsOpenV1())
 
 	// Exhaust budget at inter-role check (17 pages for current) while canceling on inter-role poll 36.
 	cfgInter := w.config(seedWalkMinimalLimits(17, 64<<20))
@@ -673,9 +723,11 @@ func seedWalkCheckCancelBeatsBudget(t *testing.T, w *seedWalkWorld) {
 		}
 		return nil
 	}}
-	outInter, _, _, _ := w.runInPlanner(t, hookInter, &cfgInter, ImageSeedWalkResultBytesV1, nil)
+	outInter, _, _, _ := w.runInPlanner(t, hookInter, &cfgInter, ImageSeedWalkResultBytesV1, func(r *mdbx.Reader, _ ImageSeedWalkOutcomeV1) {
+		seedWalkAssertActiveReader(t, r, w.dbID)
+	})
 	seedWalkAssertRefused(t, outInter, ImageSeedWalkOriginCanceledV1, ImageSeedRoleLagV1, ImageSeedWalkStreamNoneV1)
-	logicalMDBXAssert(t, any(outInter.Err) == any(context.DeadlineExceeded), "inter-role cancel err %v", outInter.Err)
+	logicalMDBXAssert(t, any(outInter.Err) == any(context.DeadlineExceeded) && w.store.IsOpenV1(), "inter-role cancel err=%v open=%v", outInter.Err, w.store.IsOpenV1())
 }
 
 func TestImageSeedWalkCancellationUnwindAndConfigIsolation(t *testing.T) {
@@ -762,11 +814,23 @@ func seedWalkCheckPanicUnwind(t *testing.T, w *seedWalkWorld) {
 			})
 		})
 	}()
-	logicalMDBXAssert(t, recovered == "seed walk panic probe" && w.store.IsOpenV1() && plannerReader != nil, "panic unwind mismatch: %v", recovered)
-	_, expErr := plannerReader.MatchesTreeDatabaseIDV1(w.dbID)
+	logicalMDBXAssert(t, recovered == "seed walk panic probe", "panic unwind mismatch: %v", recovered)
+	seedWalkAssertPostUnwindHealthy(t, w, plannerReader, &cfg)
+}
+
+func seedWalkAssertPostUnwindHealthy(t *testing.T, w *seedWalkWorld, unwoundReader *mdbx.Reader, cfg *ImageSeedWalkConfigV1) {
+	t.Helper()
+	logicalMDBXAssert(t, w.store.IsOpenV1() && unwoundReader != nil, "store closed or missing reader after unwind")
+	_, expErr := unwoundReader.MatchesTreeDatabaseIDV1(w.dbID)
 	seedWalkAssertEngineErr(t, expErr, mdbx.EngineInvalidInput, "get", 0, "Reader is not active")
-	logicalMDBXAssert(t, w.store.View(func(r *mdbx.Reader) error { seedWalkAssertActiveReader(t, r, w.dbID); return nil }) == nil, "post-panic view failed")
-	outAfter, _, _, _ := w.runInPlanner(t, t.Context(), &cfg, mdbx.LaneMaxBytes-seedWalkMinFrameBytes, nil)
+	viewRan := false
+	viewErr := w.store.View(func(r *mdbx.Reader) error {
+		viewRan = true
+		seedWalkAssertActiveReader(t, r, w.dbID)
+		return nil
+	})
+	logicalMDBXAssert(t, viewErr == nil && viewRan, "post-unwind view err=%v ran=%v", viewErr, viewRan)
+	outAfter, _, _, _ := w.runInPlanner(t, t.Context(), cfg, mdbx.LaneMaxBytes-seedWalkMinFrameBytes, nil)
 	seedWalkAssertAccepted(t, w, outAfter)
 }
 
@@ -775,9 +839,9 @@ func seedWalkCheckGoexitUnwind(t *testing.T) {
 	w := newSeedWalkTerminalWorld(t, seedWalkSixEntries()[:1], "pruned")
 	cleanup := w.claimCleanup()
 	cfg := w.config(seedWalkMinimalLimits(64, 64<<20))
-	done := make(chan struct{})
-	abandoned := make(chan struct{})
+	done, abandoned := make(chan struct{}), make(chan struct{})
 	var goexitReader *mdbx.Reader
+	var goexited, returnedNormal bool
 	go func() {
 		defer func() {
 			select {
@@ -788,6 +852,7 @@ func seedWalkCheckGoexitUnwind(t *testing.T) {
 		}()
 		hook := &seedWalkHookCtx{Context: t.Context(), onErr: func(call int64) error {
 			if call == 2 {
+				goexited = true
 				runtime.Goexit()
 			}
 			return nil
@@ -797,6 +862,7 @@ func seedWalkCheckGoexitUnwind(t *testing.T) {
 				_, _, _, _ = w.store.UpdateImageV1(acc, func(r *mdbx.Reader) (mdbx.TreeImagePublicationV1, error) {
 					goexitReader = r
 					_ = WalkImageSeedsMDBX(hook, r, acc, &cfg)
+					returnedNormal = true
 					return mdbx.TreeImagePublicationV1{}, errSeedWalkTestStop
 				})
 				return nil
@@ -812,19 +878,17 @@ func seedWalkCheckGoexitUnwind(t *testing.T) {
 		close(abandoned)
 		t.Fatal("goexit worker did not complete within 5s")
 	}
-	logicalMDBXAssert(t, w.store.IsOpenV1() && goexitReader != nil, "store closed after goexit")
-	_, goExpErr := goexitReader.MatchesTreeDatabaseIDV1(w.dbID)
-	seedWalkAssertEngineErr(t, goExpErr, mdbx.EngineInvalidInput, "get", 0, "Reader is not active")
-	logicalMDBXAssert(t, w.store.View(func(r *mdbx.Reader) error { seedWalkAssertActiveReader(t, r, w.dbID); return nil }) == nil, "post-goexit view failed")
-	outAfter, _, _, _ := w.runInPlanner(t, t.Context(), &cfg, mdbx.LaneMaxBytes-seedWalkMinFrameBytes, nil)
-	seedWalkAssertAccepted(t, w, outAfter)
+	logicalMDBXAssert(t, goexited && !returnedNormal, "goexit probe did not unwind: goexited=%v returned=%v", goexited, returnedNormal)
+	seedWalkAssertPostUnwindHealthy(t, w, goexitReader, &cfg)
 }
 
 func seedWalkCheckConfigMutationIsolation(t *testing.T, w *seedWalkWorld) {
 	t.Helper()
 	cfg := w.config(seedWalkMinimalLimits(64, 64<<20))
+	mutated := false
 	hook := &seedWalkHookCtx{Context: t.Context(), onErr: func(call int64) error {
 		if call == 1 {
+			mutated = true
 			cfg.CurrentGeneration = 999
 			cfg.LagGeneration = 998
 			cfg.Expected.EntryCount = 999
@@ -835,7 +899,52 @@ func seedWalkCheckConfigMutationIsolation(t *testing.T, w *seedWalkWorld) {
 		return nil
 	}}
 	out, _, _, _ := w.runInPlanner(t, hook, &cfg, ImageSeedWalkResultBytesV1, nil)
+	logicalMDBXAssert(t, mutated, "config mutation hook did not run")
 	seedWalkAssertAccepted(t, w, out)
+}
+
+func TestImageSeedWalkAcceptPageDefenses(t *testing.T) {
+	rejectCases := []struct {
+		name   string
+		stream ImageSeedWalkStreamV1
+		page   mdbx.PrefixPage
+	}{
+		{
+			name:   "empty_row_limit",
+			stream: ImageSeedWalkStreamEntryV1,
+			page:   mdbx.PrefixPage{Stop: mdbx.PrefixPageRowLimit},
+		},
+		{
+			name:   "empty_byte_limit",
+			stream: ImageSeedWalkStreamEntryV1,
+			page:   mdbx.PrefixPage{Stop: mdbx.PrefixPageByteLimit},
+		},
+		{
+			name:   "unknown_stop_code",
+			stream: ImageSeedWalkStreamNodeV1,
+			page: mdbx.PrefixPage{
+				Stop: mdbx.PrefixPageStop(255),
+				Rows: []mdbx.PrefixRow{{Key: []byte{1}, Value: []byte{2}}},
+			},
+		},
+	}
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var fault imageSeedWalkFault
+			p := imageSeedPager{stream: tc.stream, fault: &fault}
+			err := p.acceptPage(tc.page)
+			logicalMDBXAssert(t, errors.Is(err, ErrImageSeedWalkInputV1), "acceptPage err=%v want ErrImageSeedWalkInputV1", err)
+			logicalMDBXAssert(t, fault.origin == ImageSeedWalkOriginDomainV1 && fault.stream == tc.stream, "fault=%+v want domain/%d", fault, tc.stream)
+			logicalMDBXAssert(t, !p.exhausted && p.rows == nil && p.after == nil, "rejected page mutated pager state")
+		})
+	}
+	t.Run("exhausted_control", func(t *testing.T) {
+		var fault imageSeedWalkFault
+		p := imageSeedPager{stream: ImageSeedWalkStreamEntryV1, fault: &fault}
+		err := p.acceptPage(mdbx.PrefixPage{Stop: mdbx.PrefixPageExhausted})
+		logicalMDBXAssert(t, err == nil && p.exhausted, "exhausted acceptPage err=%v exhausted=%v", err, p.exhausted)
+		logicalMDBXAssert(t, fault.origin == ImageSeedWalkOriginNoneV1 && fault.stream == ImageSeedWalkStreamNoneV1, "exhausted fault=%+v", fault)
+	})
 }
 
 func TestImageSeedWalkScalarMismatches(t *testing.T) {
