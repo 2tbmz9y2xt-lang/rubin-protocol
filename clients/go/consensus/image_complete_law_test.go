@@ -7,6 +7,7 @@ import (
 	"crypto/sha3"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math/big"
 	"reflect"
 	"slices"
@@ -727,7 +728,24 @@ func assertImageCompleteIntentOffsetsAndLengths(t *testing.T, fx imageCompleteFi
 	}
 }
 
-func assertImageCompleteRefused(t *testing.T, in ImageCompleteInputV1, wantKind ImageCompleteFailureKindV1, wantSrc ImageCompleteSourceV1, wantField ImageCompleteFieldV1, wantRole ImageSeedRoleV1, wantCause bool) {
+func assertImageCompleteCause(t *testing.T, ce *ImageCompleteErrorV1, wantCause error, wantText string) {
+	t.Helper()
+	if any(ce.Cause) != any(wantCause) || any(ce.Unwrap()) != any(ce.Cause) {
+		t.Fatalf("cause/unwrap mismatch: cause=%#v unwrap=%#v want=%#v", ce.Cause, ce.Unwrap(), wantCause)
+	}
+	wantMsg := fmt.Sprintf("image complete failed: kind=%d source=%d field=%d role=%d", ce.Kind, ce.Source, ce.Field, ce.Role)
+	if wantCause != nil {
+		if wantText == "" {
+			wantText = wantCause.Error()
+		}
+		wantMsg += ": " + wantText
+	}
+	if ce.Error() != wantMsg {
+		t.Fatalf("error text = %q, want %q", ce.Error(), wantMsg)
+	}
+}
+
+func assertImageCompleteRefused(t *testing.T, in ImageCompleteInputV1, wantKind ImageCompleteFailureKindV1, wantSrc ImageCompleteSourceV1, wantField ImageCompleteFieldV1, wantRole ImageSeedRoleV1, wantCause error, wantText string) {
 	t.Helper()
 	before := snapshotImageCompleteInput(in)
 	got, err := DeriveImageCompleteV1(in)
@@ -741,9 +759,7 @@ func assertImageCompleteRefused(t *testing.T, in ImageCompleteInputV1, wantKind 
 	if !allImageChecks(ce.Kind == wantKind, ce.Source == wantSrc, ce.Field == wantField, ce.Role == wantRole) {
 		t.Fatalf("refusal = (%d/%d/%d/%d), want (%d/%d/%d/%d)", ce.Kind, ce.Source, ce.Field, ce.Role, wantKind, wantSrc, wantField, wantRole)
 	}
-	if !allImageChecks((ce.Cause != nil) == wantCause, (ce.Unwrap() != nil) == wantCause, ce.Error() != "") {
-		t.Fatalf("cause mismatch: cause=%v wantCause=%t text=%q", ce.Cause, wantCause, ce.Error())
-	}
+	assertImageCompleteCause(t, ce, wantCause, wantText)
 	if !reflect.DeepEqual(got, ImageCompleteDerivedV1{}) {
 		t.Fatalf("non-zero derived output on refusal: %+v", got)
 	}
@@ -855,7 +871,16 @@ type imageCompleteStoredCase struct {
 	mutate    func(*imageCompleteFixture)
 	src       ImageCompleteSourceV1
 	field     ImageCompleteFieldV1
-	wantCause bool
+	wantCause error
+}
+
+func imageCompleteMustFailEncode(t *testing.T, tree mdbx.TreeAuthorityV1) error {
+	t.Helper()
+	if _, err := tree.Encode(); err != nil {
+		return err
+	}
+	t.Fatal("expected TreeAuthorityV1.Encode to fail")
+	return nil
 }
 
 func runImageCompleteStoredCases(t *testing.T, cases []imageCompleteStoredCase) {
@@ -864,7 +889,7 @@ func runImageCompleteStoredCases(t *testing.T, cases []imageCompleteStoredCase) 
 		t.Run(tc.name, func(t *testing.T) {
 			fx := buildImageCompleteFixture(t, imageCompleteDefaultSpec(6, mdbx.StorageProfilePrunedV1))
 			tc.mutate(&fx)
-			assertImageCompleteRefused(t, fx.input, ImageCompleteFailureInvalidStoredV1, tc.src, tc.field, 0, tc.wantCause)
+			assertImageCompleteRefused(t, fx.input, ImageCompleteFailureInvalidStoredV1, tc.src, tc.field, 0, tc.wantCause, "")
 		})
 	}
 }
@@ -874,45 +899,57 @@ func runImageCompleteStoredRefusals(t *testing.T) {
 	runImageCompleteStoredCases(t, []imageCompleteStoredCase{
 		{"oversized_progress", func(fx *imageCompleteFixture) {
 			fx.input.StoredAuthority.Progress.Payload = make([]byte, mdbx.MaxMetadataBytes+1)
-		}, ImageCompleteSourceStoredEnvelopeV1, ImageCompleteFieldEnvelopeBytesV1, false},
+		}, ImageCompleteSourceStoredEnvelopeV1, ImageCompleteFieldEnvelopeBytesV1, nil},
 		{"oversized_carrier", func(fx *imageCompleteFixture) {
 			fx.input.StoredAuthority.SourceIntent.Payload = make([]byte, mdbx.MaxMetadataBytes+1)
-		}, ImageCompleteSourceStoredEnvelopeV1, ImageCompleteFieldEnvelopeBytesV1, false},
-		{"phase_non_replay", func(fx *imageCompleteFixture) { fx.input.StoredAuthority.Authority.Phase = mdbx.StoragePhaseNoneV1 }, ImageCompleteSourceStoredEnvelopeV1, ImageCompleteFieldPhaseLifecycleV1, false},
+		}, ImageCompleteSourceStoredEnvelopeV1, ImageCompleteFieldEnvelopeBytesV1, nil},
+		{"phase_non_replay", func(fx *imageCompleteFixture) { fx.input.StoredAuthority.Authority.Phase = mdbx.StoragePhaseNoneV1 }, ImageCompleteSourceStoredEnvelopeV1, ImageCompleteFieldPhaseLifecycleV1, nil},
 		{"lifecycle_stable", func(fx *imageCompleteFixture) {
 			fx.input.StoredAuthority.Authority.Lifecycle = mdbx.StorageLifecycleStableV1
-		}, ImageCompleteSourceStoredEnvelopeV1, ImageCompleteFieldPhaseLifecycleV1, false},
-		{"source_genesis_replay", func(fx *imageCompleteFixture) { fx.input.StoredAuthority.SourceKind = mdbx.TreeSourceGenesisReplayV1 }, ImageCompleteSourceStoredEnvelopeV1, ImageCompleteFieldPhaseLifecycleV1, false},
-		{"replay_nil", func(fx *imageCompleteFixture) { fx.input.StoredAuthority.Authority.Replay = nil }, ImageCompleteSourceStoredEnvelopeV1, ImageCompleteFieldPhaseLifecycleV1, false},
+		}, ImageCompleteSourceStoredEnvelopeV1, ImageCompleteFieldPhaseLifecycleV1, nil},
+		{"source_genesis_replay", func(fx *imageCompleteFixture) { fx.input.StoredAuthority.SourceKind = mdbx.TreeSourceGenesisReplayV1 }, ImageCompleteSourceStoredEnvelopeV1, ImageCompleteFieldPhaseLifecycleV1, nil},
+		{"replay_nil", func(fx *imageCompleteFixture) { fx.input.StoredAuthority.Authority.Replay = nil }, ImageCompleteSourceStoredEnvelopeV1, ImageCompleteFieldPhaseLifecycleV1, nil},
 		{"replay_cursor_nonzero", func(fx *imageCompleteFixture) {
 			fx.input.StoredAuthority.Authority.Replay.Cursor.Kind = mdbx.ReplayCursorPreGenesisV1
-		}, ImageCompleteSourceStoredEnvelopeV1, ImageCompleteFieldReplayCursorV1, false},
+		}, ImageCompleteSourceStoredEnvelopeV1, ImageCompleteFieldReplayCursorV1, nil},
 		{"replay_cursor_height_nonzero", func(fx *imageCompleteFixture) {
 			fx.input.StoredAuthority.Authority.Replay.Cursor.Height = 1
-		}, ImageCompleteSourceStoredEnvelopeV1, ImageCompleteFieldReplayCursorV1, false},
+		}, ImageCompleteSourceStoredEnvelopeV1, ImageCompleteFieldReplayCursorV1, nil},
 		{"replay_cursor_hash_nonzero", func(fx *imageCompleteFixture) {
 			fx.input.StoredAuthority.Authority.Replay.Cursor.BlockHash[0] = 1
-		}, ImageCompleteSourceStoredEnvelopeV1, ImageCompleteFieldReplayCursorV1, false},
+		}, ImageCompleteSourceStoredEnvelopeV1, ImageCompleteFieldReplayCursorV1, nil},
 		{"carrier_wrong_kind", func(fx *imageCompleteFixture) {
 			fx.input.StoredAuthority.SourceIntent.Kind = mdbx.TreeSourceIntentNoneV1
-		}, ImageCompleteSourceStoredEnvelopeV1, ImageCompleteFieldCarrierV1, true},
-		{"carrier_empty_payload", func(fx *imageCompleteFixture) { fx.input.StoredAuthority.SourceIntent.Payload = nil }, ImageCompleteSourceStoredEnvelopeV1, ImageCompleteFieldCarrierV1, true},
+		}, ImageCompleteSourceStoredEnvelopeV1, ImageCompleteFieldCarrierV1, errImageEnvelopeInvalid},
+		{"carrier_empty_payload", func(fx *imageCompleteFixture) { fx.input.StoredAuthority.SourceIntent.Payload = nil }, ImageCompleteSourceStoredEnvelopeV1, ImageCompleteFieldCarrierV1, errImageEnvelopeInvalid},
 	})
 	runImageCompleteStoredPayloadRefusals(t)
 }
 
 func runImageCompleteStoredPayloadRefusals(t *testing.T) {
 	t.Helper()
+	for _, tc := range []struct {
+		name   string
+		mutate func(*imageCompleteFixture)
+	}{
+		{"envelope_encode_empty_progress", func(fx *imageCompleteFixture) { fx.input.StoredAuthority.Progress.Payload = nil }},
+		{"envelope_encode_bad_next_gen", func(fx *imageCompleteFixture) { fx.input.StoredAuthority.Authority.NextGenerationID = 4 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := buildImageCompleteFixture(t, imageCompleteDefaultSpec(6, mdbx.StorageProfilePrunedV1))
+			tc.mutate(&fx)
+			wantEncErr := imageCompleteMustFailEncode(t, fx.input.StoredAuthority)
+			assertImageCompleteRefused(t, fx.input, ImageCompleteFailureInvalidStoredV1, ImageCompleteSourceStoredEnvelopeV1, ImageCompleteFieldEnvelopeBytesV1, 0, wantEncErr, "")
+		})
+	}
 	runImageCompleteStoredCases(t, []imageCompleteStoredCase{
-		{"envelope_encode_empty_progress", func(fx *imageCompleteFixture) { fx.input.StoredAuthority.Progress.Payload = nil }, ImageCompleteSourceStoredEnvelopeV1, ImageCompleteFieldEnvelopeBytesV1, true},
-		{"envelope_encode_bad_next_gen", func(fx *imageCompleteFixture) { fx.input.StoredAuthority.Authority.NextGenerationID = 4 }, ImageCompleteSourceStoredEnvelopeV1, ImageCompleteFieldEnvelopeBytesV1, true},
-		{"checkpoint_corrupt_bytes", func(fx *imageCompleteFixture) { fx.input.StoredAuthority.Progress.Payload = []byte{1, 2, 3} }, ImageCompleteSourceStoredCheckpointV1, ImageCompleteFieldCheckpointV1, true},
+		{"checkpoint_corrupt_bytes", func(fx *imageCompleteFixture) { fx.input.StoredAuthority.Progress.Payload = []byte{1, 2, 3} }, ImageCompleteSourceStoredCheckpointV1, ImageCompleteFieldCheckpointV1, errImageCheckpointInvalid},
 		{"checkpoint_trailing_tail_bytes", func(fx *imageCompleteFixture) {
 			fx.input.StoredAuthority.Progress.Payload = append(slices.Clone(fx.input.StoredAuthority.Progress.Payload), make([]byte, 40)...)
-		}, ImageCompleteSourceStoredCheckpointV1, ImageCompleteFieldCheckpointV1, true},
-		{"checkpoint_tree_mismatch", func(fx *imageCompleteFixture) { fx.input.StoredAuthority.Progress.Kind = mdbx.TreeProgressCompleteV1 }, ImageCompleteSourceStoredCheckpointV1, ImageCompleteFieldCheckpointV1, false},
-		{"ordinary_carrier_absent", func(fx *imageCompleteFixture) { fx.input.StoredAuthority.SourceIntent = nil }, ImageCompleteSourceStoredEnvelopeV1, ImageCompleteFieldCarrierV1, true},
-		{"ordinary_carrier_corrupt", func(fx *imageCompleteFixture) { fx.input.StoredAuthority.SourceIntent.Payload = []byte{9, 9, 9} }, ImageCompleteSourceStoredEnvelopeV1, ImageCompleteFieldCarrierV1, true},
+		}, ImageCompleteSourceStoredCheckpointV1, ImageCompleteFieldCheckpointV1, errImageCheckpointInvalid},
+		{"checkpoint_tree_mismatch", func(fx *imageCompleteFixture) { fx.input.StoredAuthority.Progress.Kind = mdbx.TreeProgressCompleteV1 }, ImageCompleteSourceStoredCheckpointV1, ImageCompleteFieldCheckpointV1, nil},
+		{"ordinary_carrier_absent", func(fx *imageCompleteFixture) { fx.input.StoredAuthority.SourceIntent = nil }, ImageCompleteSourceStoredEnvelopeV1, ImageCompleteFieldCarrierV1, errImageEnvelopeInvalid},
+		{"ordinary_carrier_corrupt", func(fx *imageCompleteFixture) { fx.input.StoredAuthority.SourceIntent.Payload = []byte{9, 9, 9} }, ImageCompleteSourceStoredEnvelopeV1, ImageCompleteFieldCarrierV1, errImageEnvelopeInvalid},
 		{"ordinary_carrier_different_intent", func(fx *imageCompleteFixture) {
 			alt := fx.input.ExpectedOriginal.Intent
 			alt.Context.ReleasePinDigest = testHashByte(0x99)
@@ -921,7 +958,7 @@ func runImageCompleteStoredPayloadRefusals(t *testing.T) {
 				t.Fatalf("encode alt carrier: %v", err)
 			}
 			fx.input.StoredAuthority.SourceIntent.Payload = raw
-		}, ImageCompleteSourceStoredEnvelopeV1, ImageCompleteFieldCarrierV1, true},
+		}, ImageCompleteSourceStoredEnvelopeV1, ImageCompleteFieldCarrierV1, errImageEnvelopeInvalid},
 	})
 }
 
@@ -943,34 +980,34 @@ func runImageCompleteReplacementOuterRefusals(t *testing.T) {
 		kind      ImageCompleteFailureKindV1
 		src       ImageCompleteSourceV1
 		field     ImageCompleteFieldV1
-		wantCause bool
+		wantCause error
 	}{
-		{"replacement_missing_outer", ImageReplacementEconomyV1, func(_ *testing.T, fx *imageCompleteFixture) { fx.input.OuterIntent = nil }, ImageCompleteFailureMissingQualificationV1, ImageCompleteSourceOuterIntentV1, ImageCompleteFieldOuterIntentV1, false},
+		{"replacement_missing_outer", ImageReplacementEconomyV1, func(_ *testing.T, fx *imageCompleteFixture) { fx.input.OuterIntent = nil }, ImageCompleteFailureMissingQualificationV1, ImageCompleteSourceOuterIntentV1, ImageCompleteFieldOuterIntentV1, nil},
 		{"replacement_conflicting_outer_release", ImageReplacementEconomyV1, func(_ *testing.T, fx *imageCompleteFixture) {
 			c := *fx.input.OuterIntent
 			c.Context.ReleasePinDigest = testHashByte(0xaa)
 			fx.input.OuterIntent = &c
-		}, ImageCompleteFailureContradictionV1, ImageCompleteSourceOuterIntentV1, ImageCompleteFieldOuterIntentV1, false},
+		}, ImageCompleteFailureContradictionV1, ImageCompleteSourceOuterIntentV1, ImageCompleteFieldOuterIntentV1, nil},
 		{"replacement_invalid_outer", ImageReplacementRetainedOldV1, func(_ *testing.T, fx *imageCompleteFixture) {
 			b := *fx.input.OuterIntent
 			b.Context.MinChainWork = [40]byte{}
 			fx.input.OuterIntent = &b
-		}, ImageCompleteFailureInvalidExpectedV1, ImageCompleteSourceOuterIntentV1, ImageCompleteFieldOuterIntentV1, true},
+		}, ImageCompleteFailureInvalidExpectedV1, ImageCompleteSourceOuterIntentV1, ImageCompleteFieldOuterIntentV1, errImageIntentInvalid},
 		{"replacement_unexpected_carrier", ImageReplacementEconomyV1, func(t *testing.T, fx *imageCompleteFixture) {
 			raw := imageCompleteMustEncodeIntent(t, fx.input.ExpectedOriginal.Intent)
 			fx.input.StoredAuthority.SourceIntent = &mdbx.TreeSourceIntentV1{Kind: mdbx.TreeSourceIntentImageV1, Payload: raw}
-		}, ImageCompleteFailureInvalidStoredV1, ImageCompleteSourceStoredEnvelopeV1, ImageCompleteFieldCarrierV1, true},
+		}, ImageCompleteFailureInvalidStoredV1, ImageCompleteSourceStoredEnvelopeV1, ImageCompleteFieldCarrierV1, errImageEnvelopeInvalid},
 		{"replacement_corrupt_checkpoint_beats_missing_outer", ImageReplacementEconomyV1, func(_ *testing.T, fx *imageCompleteFixture) {
 			fx.input.StoredAuthority.Progress.Payload, fx.input.OuterIntent = []byte{0x01, 0x02}, nil
-		}, ImageCompleteFailureInvalidStoredV1, ImageCompleteSourceStoredCheckpointV1, ImageCompleteFieldCheckpointV1, true},
+		}, ImageCompleteFailureInvalidStoredV1, ImageCompleteSourceStoredCheckpointV1, ImageCompleteFieldCheckpointV1, errImageCodecTruncated},
 		{"ordinary_invalid_outer", ImageReplacementNoneV1, func(_ *testing.T, fx *imageCompleteFixture) {
 			b := fx.input.ExpectedOriginal.Intent
 			b.Context.MinChainWork, fx.input.OuterIntent = [40]byte{}, &b
-		}, ImageCompleteFailureInvalidExpectedV1, ImageCompleteSourceOuterIntentV1, ImageCompleteFieldOuterIntentV1, true},
+		}, ImageCompleteFailureInvalidExpectedV1, ImageCompleteSourceOuterIntentV1, ImageCompleteFieldOuterIntentV1, errImageIntentInvalid},
 		{"ordinary_conflicting_outer", ImageReplacementNoneV1, func(_ *testing.T, fx *imageCompleteFixture) {
 			c := fx.input.ExpectedOriginal.Intent
 			c.Context.ReleasePinDigest, fx.input.OuterIntent = testHashByte(0xbb), &c
-		}, ImageCompleteFailureContradictionV1, ImageCompleteSourceOuterIntentV1, ImageCompleteFieldOuterIntentV1, false},
+		}, ImageCompleteFailureContradictionV1, ImageCompleteSourceOuterIntentV1, ImageCompleteFieldOuterIntentV1, nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -978,7 +1015,7 @@ func runImageCompleteReplacementOuterRefusals(t *testing.T) {
 			spec.replacement, spec.mode = tc.mode != ImageReplacementNoneV1, tc.mode
 			fx := buildImageCompleteFixture(t, spec)
 			tc.mutate(t, &fx)
-			assertImageCompleteRefused(t, fx.input, tc.kind, tc.src, tc.field, 0, tc.wantCause)
+			assertImageCompleteRefused(t, fx.input, tc.kind, tc.src, tc.field, 0, tc.wantCause, "")
 		})
 	}
 }
@@ -994,7 +1031,7 @@ func runImageCompleteProgressAndHistoryRefusals(t *testing.T) {
 			t.Fatalf("build nonterminal fixture: %v / %v", err, dErr)
 		}
 		fx.input.StoredAuthority = stored
-		assertImageCompleteRefused(t, fx.input, ImageCompleteFailureUnfinishedEntryV1, ImageCompleteSourceStoredCheckpointV1, ImageCompleteFieldTerminalV1, 0, false)
+		assertImageCompleteRefused(t, fx.input, ImageCompleteFailureUnfinishedEntryV1, ImageCompleteSourceStoredCheckpointV1, ImageCompleteFieldTerminalV1, 0, nil, "")
 	})
 	for _, repl := range []bool{false, true} {
 		name := "already_complete_ordinary"
@@ -1011,7 +1048,7 @@ func runImageCompleteProgressAndHistoryRefusals(t *testing.T) {
 				t.Fatalf("decode complete fixture: %v", err)
 			}
 			fx.input.StoredAuthority = stored
-			assertImageCompleteRefused(t, fx.input, ImageCompleteFailureAlreadyCompleteV1, ImageCompleteSourceStoredCheckpointV1, ImageCompleteFieldProgressStatusV1, 0, false)
+			assertImageCompleteRefused(t, fx.input, ImageCompleteFailureAlreadyCompleteV1, ImageCompleteSourceStoredCheckpointV1, ImageCompleteFieldProgressStatusV1, 0, nil, "")
 		})
 	}
 	runImageCompleteArchiveQRefusals(t)
@@ -1037,7 +1074,7 @@ func runImageCompleteArchiveQRefusals(t *testing.T) {
 				t.Fatalf("re-encode archive partial q=%d: %v / %v", q, eErr, dErr)
 			}
 			fx.input.StoredAuthority = stored
-			assertImageCompleteRefused(t, fx.input, ImageCompleteFailureUnfinishedHistoryV1, ImageCompleteSourceStoredCheckpointV1, ImageCompleteFieldArchiveBodyCountV1, 0, false)
+			assertImageCompleteRefused(t, fx.input, ImageCompleteFailureUnfinishedHistoryV1, ImageCompleteSourceStoredCheckpointV1, ImageCompleteFieldArchiveBodyCountV1, 0, nil, "")
 		})
 	}
 }
@@ -1048,30 +1085,30 @@ func runImageCompleteExpectedDomainRefusals(t *testing.T) {
 		name      string
 		mutate    func(*ImageCompleteInputV1)
 		field     ImageCompleteFieldV1
-		wantCause bool
+		wantCause error
 	}{
-		{"zero_min_chain_work", func(in *ImageCompleteInputV1) { in.ExpectedOriginal.Intent.Context.MinChainWork = [40]byte{} }, ImageCompleteFieldExpectedIntentV1, true},
+		{"zero_min_chain_work", func(in *ImageCompleteInputV1) { in.ExpectedOriginal.Intent.Context.MinChainWork = [40]byte{} }, ImageCompleteFieldExpectedIntentV1, errImageIntentInvalid},
 		{"work_below_min_chain_work", func(in *ImageCompleteInputV1) {
 			in.ExpectedOriginal.Intent.Context.MinChainWork = imageCompleteWork40FromUint64(15842)
-		}, ImageCompleteFieldExpectedIntentV1, true},
-		{"pre_genesis_tip_height", func(in *ImageCompleteInputV1) { in.ExpectedOriginal.Intent.Target.TipHeight = 15119 }, ImageCompleteFieldExpectedIntentV1, true},
-		{"destination_zero_target", func(in *ImageCompleteInputV1) { in.ExpectedOriginal.Destination.TargetLagID = 0 }, ImageCompleteFieldDestinationPairV1, false},
+		}, ImageCompleteFieldExpectedIntentV1, errImageIntentInvalid},
+		{"pre_genesis_tip_height", func(in *ImageCompleteInputV1) { in.ExpectedOriginal.Intent.Target.TipHeight = 15119 }, ImageCompleteFieldExpectedIntentV1, errImageIntentInvalid},
+		{"destination_zero_target", func(in *ImageCompleteInputV1) { in.ExpectedOriginal.Destination.TargetLagID = 0 }, ImageCompleteFieldDestinationPairV1, nil},
 		{"destination_duplicate_id", func(in *ImageCompleteInputV1) {
 			in.ExpectedOriginal.Destination.TargetLagID = in.ExpectedOriginal.Destination.TargetCurrentID
-		}, ImageCompleteFieldDestinationPairV1, false},
-		{"destination_db_mismatch", func(in *ImageCompleteInputV1) { in.ExpectedOriginal.Destination.DatabaseID = testHashByte(0xee) }, ImageCompleteFieldDestinationPairV1, false},
-		{"base_work_zero", func(in *ImageCompleteInputV1) { in.ExpectedOriginal.BaseWork = [40]byte{} }, ImageCompleteFieldBaseWorkV1, false},
-		{"base_work_over_range", func(in *ImageCompleteInputV1) { in.ExpectedOriginal.BaseWork = [40]byte{3: 2} }, ImageCompleteFieldBaseWorkV1, false},
+		}, ImageCompleteFieldDestinationPairV1, nil},
+		{"destination_db_mismatch", func(in *ImageCompleteInputV1) { in.ExpectedOriginal.Destination.DatabaseID = testHashByte(0xee) }, ImageCompleteFieldDestinationPairV1, nil},
+		{"base_work_zero", func(in *ImageCompleteInputV1) { in.ExpectedOriginal.BaseWork = [40]byte{} }, ImageCompleteFieldBaseWorkV1, nil},
+		{"base_work_over_range", func(in *ImageCompleteInputV1) { in.ExpectedOriginal.BaseWork = [40]byte{3: 2} }, ImageCompleteFieldBaseWorkV1, nil},
 		{"base_work_equal_target", func(in *ImageCompleteInputV1) {
 			in.ExpectedOriginal.BaseWork = in.ExpectedOriginal.Intent.Target.CumulativeChainwork
-		}, ImageCompleteFieldBaseWorkV1, false},
-		{"base_work_above_target", func(in *ImageCompleteInputV1) { in.ExpectedOriginal.BaseWork = imageCompleteWork40FromUint64(15842) }, ImageCompleteFieldBaseWorkV1, false},
+		}, ImageCompleteFieldBaseWorkV1, nil},
+		{"base_work_above_target", func(in *ImageCompleteInputV1) { in.ExpectedOriginal.BaseWork = imageCompleteWork40FromUint64(15842) }, ImageCompleteFieldBaseWorkV1, nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			fx := buildImageCompleteFixture(t, imageCompleteDefaultSpec(6, mdbx.StorageProfilePrunedV1))
 			tc.mutate(&fx.input)
-			assertImageCompleteRefused(t, fx.input, ImageCompleteFailureInvalidExpectedV1, ImageCompleteSourceExpectedFactsV1, tc.field, 0, tc.wantCause)
+			assertImageCompleteRefused(t, fx.input, ImageCompleteFailureInvalidExpectedV1, ImageCompleteSourceExpectedFactsV1, tc.field, 0, tc.wantCause, "")
 		})
 	}
 }
@@ -1087,37 +1124,40 @@ func TestImageCompleteLawProof(t *testing.T) {
 
 func runImageCompleteWalkRequestAndOutcomeProofs(t *testing.T) {
 	t.Helper()
+	walkBoom := errors.New("walk boom")
 	var typedNilEngine *mdbx.EngineError
 	var typedNilPanic *imageCompletePanicErr
+	valErr := imageCompleteValueErr("value err")
 	cases := []struct {
 		name      string
 		mutate    func(*ImageCompleteInputV1)
 		src       ImageCompleteSourceV1
 		field     ImageCompleteFieldV1
-		wantCause bool
+		wantCause error
+		wantText  string
 	}{
-		{"req_current_gen", func(in *ImageCompleteInputV1) { in.WalkRequest.CurrentGeneration = 9 }, ImageCompleteSourceWalkRequestV1, ImageCompleteFieldWalkCurrentGenerationV1, false},
-		{"req_lag_gen", func(in *ImageCompleteInputV1) { in.WalkRequest.LagGeneration = 9 }, ImageCompleteSourceWalkRequestV1, ImageCompleteFieldWalkLagGenerationV1, false},
-		{"req_root", func(in *ImageCompleteInputV1) { in.WalkRequest.Expected.UTXORoot[0] ^= 1 }, ImageCompleteSourceWalkRequestV1, ImageCompleteFieldWalkExpectedRootV1, false},
-		{"req_count", func(in *ImageCompleteInputV1) { in.WalkRequest.Expected.EntryCount = 5 }, ImageCompleteSourceWalkRequestV1, ImageCompleteFieldWalkExpectedCountV1, false},
-		{"req_bytes", func(in *ImageCompleteInputV1) { in.WalkRequest.Expected.LogicalBytes = 533 }, ImageCompleteSourceWalkRequestV1, ImageCompleteFieldWalkExpectedBytesV1, false},
-		{"out_not_accepted", func(in *ImageCompleteInputV1) { in.WalkOutcome.Accepted = false }, ImageCompleteSourceWalkOutcomeV1, ImageCompleteFieldWalkAcceptedV1, false},
-		{"out_origin_nonzero", func(in *ImageCompleteInputV1) { in.WalkOutcome.Origin = ImageSeedWalkOriginDomainV1 }, ImageCompleteSourceWalkOutcomeV1, ImageCompleteFieldWalkOriginV1, false},
-		{"out_role_nonzero", func(in *ImageCompleteInputV1) { in.WalkOutcome.Role = ImageSeedRoleCurrentV1 }, ImageCompleteSourceWalkOutcomeV1, ImageCompleteFieldWalkRoleV1, false},
-		{"out_stream_nonzero", func(in *ImageCompleteInputV1) { in.WalkOutcome.Stream = ImageSeedWalkStreamEntryV1 }, ImageCompleteSourceWalkOutcomeV1, ImageCompleteFieldWalkStreamV1, false},
-		{"out_err_real", func(in *ImageCompleteInputV1) { in.WalkOutcome.Err = errors.New("walk boom") }, ImageCompleteSourceWalkOutcomeV1, ImageCompleteFieldWalkErrV1, true},
-		{"out_err_typed_nil_engine", func(in *ImageCompleteInputV1) { in.WalkOutcome.Err = typedNilEngine }, ImageCompleteSourceWalkOutcomeV1, ImageCompleteFieldWalkErrV1, true},
-		{"out_err_typed_nil_panic", func(in *ImageCompleteInputV1) { in.WalkOutcome.Err = typedNilPanic }, ImageCompleteSourceWalkOutcomeV1, ImageCompleteFieldWalkErrV1, true},
-		{"out_err_value_type", func(in *ImageCompleteInputV1) { in.WalkOutcome.Err = imageCompleteValueErr("value err") }, ImageCompleteSourceWalkOutcomeV1, ImageCompleteFieldWalkErrV1, true},
+		{"req_current_gen", func(in *ImageCompleteInputV1) { in.WalkRequest.CurrentGeneration = 9 }, ImageCompleteSourceWalkRequestV1, ImageCompleteFieldWalkCurrentGenerationV1, nil, ""},
+		{"req_lag_gen", func(in *ImageCompleteInputV1) { in.WalkRequest.LagGeneration = 9 }, ImageCompleteSourceWalkRequestV1, ImageCompleteFieldWalkLagGenerationV1, nil, ""},
+		{"req_root", func(in *ImageCompleteInputV1) { in.WalkRequest.Expected.UTXORoot[0] ^= 1 }, ImageCompleteSourceWalkRequestV1, ImageCompleteFieldWalkExpectedRootV1, nil, ""},
+		{"req_count", func(in *ImageCompleteInputV1) { in.WalkRequest.Expected.EntryCount = 5 }, ImageCompleteSourceWalkRequestV1, ImageCompleteFieldWalkExpectedCountV1, nil, ""},
+		{"req_bytes", func(in *ImageCompleteInputV1) { in.WalkRequest.Expected.LogicalBytes = 533 }, ImageCompleteSourceWalkRequestV1, ImageCompleteFieldWalkExpectedBytesV1, nil, ""},
+		{"out_not_accepted", func(in *ImageCompleteInputV1) { in.WalkOutcome.Accepted = false }, ImageCompleteSourceWalkOutcomeV1, ImageCompleteFieldWalkAcceptedV1, nil, ""},
+		{"out_origin_nonzero", func(in *ImageCompleteInputV1) { in.WalkOutcome.Origin = ImageSeedWalkOriginDomainV1 }, ImageCompleteSourceWalkOutcomeV1, ImageCompleteFieldWalkOriginV1, nil, ""},
+		{"out_role_nonzero", func(in *ImageCompleteInputV1) { in.WalkOutcome.Role = ImageSeedRoleCurrentV1 }, ImageCompleteSourceWalkOutcomeV1, ImageCompleteFieldWalkRoleV1, nil, ""},
+		{"out_stream_nonzero", func(in *ImageCompleteInputV1) { in.WalkOutcome.Stream = ImageSeedWalkStreamEntryV1 }, ImageCompleteSourceWalkOutcomeV1, ImageCompleteFieldWalkStreamV1, nil, ""},
+		{"out_err_real", func(in *ImageCompleteInputV1) { in.WalkOutcome.Err = walkBoom }, ImageCompleteSourceWalkOutcomeV1, ImageCompleteFieldWalkErrV1, walkBoom, "walk boom"},
+		{"out_err_typed_nil_engine", func(in *ImageCompleteInputV1) { in.WalkOutcome.Err = typedNilEngine }, ImageCompleteSourceWalkOutcomeV1, ImageCompleteFieldWalkErrV1, typedNilEngine, "typed-nil *mdbx.EngineError"},
+		{"out_err_typed_nil_panic", func(in *ImageCompleteInputV1) { in.WalkOutcome.Err = typedNilPanic }, ImageCompleteSourceWalkOutcomeV1, ImageCompleteFieldWalkErrV1, typedNilPanic, "typed-nil *consensus.imageCompletePanicErr"},
+		{"out_err_value_type", func(in *ImageCompleteInputV1) { in.WalkOutcome.Err = valErr }, ImageCompleteSourceWalkOutcomeV1, ImageCompleteFieldWalkErrV1, valErr, "value err"},
 		{"out_mismatch_non_nil", func(in *ImageCompleteInputV1) {
 			in.WalkOutcome.Mismatch = &ImageSeedMismatchV1{Role: ImageSeedRoleCurrentV1, Kind: ImageSeedMismatchRootV1}
-		}, ImageCompleteSourceWalkOutcomeV1, ImageCompleteFieldWalkMismatchV1, false},
+		}, ImageCompleteSourceWalkOutcomeV1, ImageCompleteFieldWalkMismatchV1, nil, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			fx := buildImageCompleteFixture(t, imageCompleteDefaultSpec(6, mdbx.StorageProfilePrunedV1))
 			tc.mutate(&fx.input)
-			assertImageCompleteRefused(t, fx.input, ImageCompleteFailureContradictionV1, tc.src, tc.field, 0, tc.wantCause)
+			assertImageCompleteRefused(t, fx.input, ImageCompleteFailureContradictionV1, tc.src, tc.field, 0, tc.wantCause, tc.wantText)
 		})
 	}
 }
@@ -1140,7 +1180,7 @@ func runImageCompleteRoleVerdictProofs(t *testing.T) {
 		alt1, alt2 := fx.entries.altBranch, fx.entries.altBranch
 		fx.input.WalkOutcome.Current.Top.Node = &alt1
 		fx.input.WalkOutcome.Lag.Top.Node = &alt2
-		assertImageCompleteRefused(t, fx.input, ImageCompleteFailureContradictionV1, ImageCompleteSourceRoleVerdictV1, ImageCompleteFieldVerdictTopNodeV1, ImageSeedRoleCurrentV1, false)
+		assertImageCompleteRefused(t, fx.input, ImageCompleteFailureContradictionV1, ImageCompleteSourceRoleVerdictV1, ImageCompleteFieldVerdictTopNodeV1, ImageSeedRoleCurrentV1, nil, "")
 	})
 }
 
@@ -1173,7 +1213,7 @@ func runImageCompleteSingleRoleVerdictProofs(t *testing.T, prefix string, role I
 		t.Run(prefix+"_"+tc.name, func(t *testing.T) {
 			fx := buildImageCompleteFixture(t, imageCompleteDefaultSpec(tc.count, mdbx.StorageProfilePrunedV1))
 			tc.mutate(&fx, pick(&fx.input))
-			assertImageCompleteRefused(t, fx.input, ImageCompleteFailureContradictionV1, ImageCompleteSourceRoleVerdictV1, tc.field, role, false)
+			assertImageCompleteRefused(t, fx.input, ImageCompleteFailureContradictionV1, ImageCompleteSourceRoleVerdictV1, tc.field, role, nil, "")
 		})
 	}
 }
@@ -1198,7 +1238,7 @@ func runImageCompleteExpectedCases(t *testing.T, cases []imageCompleteExpectedCa
 		t.Run(tc.name, func(t *testing.T) {
 			fx := buildImageCompleteFixture(t, imageCompleteDefaultSpec(6, mdbx.StorageProfilePrunedV1))
 			tc.mutate(&fx)
-			assertImageCompleteRefused(t, fx.input, ImageCompleteFailureContradictionV1, ImageCompleteSourceExpectedFactsV1, tc.field, 0, false)
+			assertImageCompleteRefused(t, fx.input, ImageCompleteFailureContradictionV1, ImageCompleteSourceExpectedFactsV1, tc.field, 0, nil, "")
 		})
 	}
 }
@@ -1258,7 +1298,7 @@ func runImageCompleteExpectedDestinationAndModeContradictions(t *testing.T) {
 		spec.replacement, spec.mode = true, ImageReplacementEconomyV1
 		fx := buildImageCompleteFixture(t, spec)
 		fx.input.ExpectedOriginal.Intent.ReplacementMode = ImageReplacementRetainedOldV1
-		assertImageCompleteRefused(t, fx.input, ImageCompleteFailureContradictionV1, ImageCompleteSourceExpectedFactsV1, ImageCompleteFieldReplacementModeV1, 0, false)
+		assertImageCompleteRefused(t, fx.input, ImageCompleteFailureContradictionV1, ImageCompleteSourceExpectedFactsV1, ImageCompleteFieldReplacementModeV1, 0, nil, "")
 	})
 }
 
@@ -1319,7 +1359,7 @@ func runImageCompleteTerminalContradictions(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fx := buildImageCompleteFixture(t, imageCompleteDefaultSpec(tc.count, mdbx.StorageProfilePrunedV1))
 			tc.mutate(&fx)
-			assertImageCompleteRefused(t, fx.input, tc.kind, ImageCompleteSourceTerminalSummaryV1, tc.field, 0, false)
+			assertImageCompleteRefused(t, fx.input, tc.kind, ImageCompleteSourceTerminalSummaryV1, tc.field, 0, nil, "")
 		})
 	}
 }
