@@ -287,7 +287,8 @@ class OpenSSLBundleCacheIdentityTests(unittest.TestCase):
             _git_cmd(repo, "checkout", "-q", base_sha)
             head_mix = _commit_tree(repo, {"clients/go/a.go": "package a\n// mix\n", "clients/rust/lib.rs": "pub fn y() {}\n"}, "mix")
             event_sha = _commit_tree(repo, {"README.md": "merge\n"}, "merge")
-            for tag, ev, head, want in (("go", "pull_request", head_go, ("true", base_sha, head_go, event_sha, [("go", "autobuild"), ("actions", "none")], ["go"], ["go"], ["/language:go", "/language:actions"])), ("mix", "pull_request", head_mix, ("false", base_sha, head_mix, event_sha, [("go", "autobuild"), ("rust", "none"), ("actions", "none")], ["go", "rust"], ["go"], ["/language:go", "/language:rust", "/language:actions"])), ("push", "push", "", ("false", "", event_sha, event_sha, [("go", "autobuild"), ("rust", "none"), ("actions", "none")], ["go", "rust"], ["go"], ["/language:go", "/language:rust", "/language:actions"]))):
+            full_profile = ([("go", "autobuild"), ("rust", "none"), ("actions", "none")], ["go", "rust"], ["go"], ["/language:go", "/language:rust", "/language:actions"])
+            for tag, ev, head, want in (("go", "pull_request", head_go, ("true", base_sha, head_go, event_sha, *full_profile)), ("mix", "pull_request", head_mix, ("false", base_sha, head_mix, event_sha, *full_profile)), ("push", "push", "", ("false", "", event_sha, event_sha, *full_profile))):
                 self.assertNotEqual(head, event_sha)
                 kv = _classify_codeql(script, repo, base_sha, head, event_sha, td, tag, event_name=ev)
                 self.assertEqual((kv["go_only"], kv["base_sha"], kv["head_sha"], kv["event_sha"], *_matrix_profile(kv["matrix"])), want)
