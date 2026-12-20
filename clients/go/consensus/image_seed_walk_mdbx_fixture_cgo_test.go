@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"errors"
 	"reflect"
 	"runtime"
 	"testing"
@@ -36,13 +35,8 @@ type seedWalkFixtureSummary struct {
 }
 
 func (w *seedWalkWorld) runFixturePlanner(
-	t *testing.T,
-	ctx context.Context,
-	cfg *ImageSeedWalkConfigV1,
-	callerHold uint64,
-	scenario mdbx.SelectedDamageScenario,
-	rank uint8,
-	key []byte,
+	t *testing.T, ctx context.Context, cfg *ImageSeedWalkConfigV1, callerHold uint64,
+	scenario mdbx.SelectedDamageScenario, rank uint8, key []byte,
 	afterWalk func(r *mdbx.Reader, out ImageSeedWalkOutcomeV1),
 	afterHold func(res seedWalkFixtureResult),
 ) seedWalkFixtureSummary {
@@ -78,7 +72,7 @@ func (w *seedWalkWorld) runFixturePlanner(
 				hErr:     res.hErr,
 			}
 			if res.out.Origin == ImageSeedWalkOriginNativeV1 {
-				sum.nativeErr = res.uErr
+				sum.nativeErr = res.out.Err
 			}
 			return nil
 		})
@@ -113,6 +107,12 @@ func seedWalkAssertUnreached(t *testing.T, ev mdbx.SelectedDamageEvidence, err e
 func seedWalkAssertNoWrites(t *testing.T, ev mdbx.SelectedDamageEvidence) {
 	t.Helper()
 	logicalMDBXAssert(t, ev.BeginWrite == 0 && ev.Commits == 0 && ev.Deletes == 0, "unexpected write evidence: %+v", ev)
+}
+
+func seedWalkAssertZeroPullsActiveReader(t *testing.T, ev mdbx.SelectedDamageEvidence, label string) {
+	t.Helper()
+	logicalMDBXAssert(t, ev.OldPulls[1] == 0 && ev.NodePulls == 0 && ev.OldGets == [8]uint64{1} && ev.NodeGets == 0, "%s ev=%+v", label, ev)
+	seedWalkAssertNoWrites(t, ev)
 }
 
 func seedWalkAssertTerminalStoreClosed(t *testing.T, w *seedWalkWorld, wantErr error) {
@@ -579,69 +579,112 @@ func seedWalkFixtureCheckPreflightZeroPulls(t *testing.T) {
 	t.Helper()
 	w := newSeedWalkTerminalWorld(t, seedWalkSixEntries()[:1], "pruned")
 	baseCfg := w.config(seedWalkMinimalLimits(16, 16<<20))
-
 	t.Run("closed_lane_account", func(t *testing.T) {
-		var closedLane *mdbx.OperationAccount
-		closedRan := false
-		closedErr := w.owner.WithOperation(mdbx.LaneOperation, func(a *mdbx.OperationAccount) error {
-			closedRan = true
-			closedLane = a
+		seedWalkFixtureCheckClosedLaneZeroPulls(t, w, &baseCfg)
+	})
+	t.Run("generation_domain", func(t *testing.T) {
+		seedWalkFixtureCheckGenDomainZeroPulls(t, w, baseCfg)
+	})
+	seedWalkFixtureCheckInvalidLimitsZeroPulls(t, w)
+	seedWalkAssertFollowUpAccepts(t, w, seedWalkMinimalLimits(16, 16<<20))
+}
+
+func seedWalkFixtureCheckClosedLaneZeroPulls(t *testing.T, w *seedWalkWorld, baseCfg *ImageSeedWalkConfigV1) {
+	t.Helper()
+	var closedLane *mdbx.OperationAccount
+	closedRan := false
+	closedErr := w.owner.WithOperation(mdbx.LaneOperation, func(a *mdbx.OperationAccount) error {
+		closedRan = true
+		closedLane = a
+		return nil
+	})
+	logicalMDBXAssert(t, closedErr == nil && closedRan, "closed lane setup err=%v ran=%v", closedErr, closedRan)
+	wantClosedErr := closedLane.WithReservation(1, func() error { return nil })
+	logicalMDBXAssert(t, wantClosedErr != nil && !mdbx.IsOperationReservationCapacity(wantClosedErr), "closed probe err=%v", wantClosedErr)
+	var out ImageSeedWalkOutcomeV1
+	var raw []byte
+	var found, ran bool
+	var viewErr, getErr error
+	ev, hErr := mdbx.FixtureSelectedDamage(w.store, w.owner, mdbx.SelectedDamageProbeOnly, 0, nil, func() {
+		viewErr = w.store.View(func(r *mdbx.Reader) error {
+			ran = true
+			out = WalkImageSeedsMDBX(t.Context(), r, closedLane, baseCfg)
+			raw, found, getErr = seedWalkCaptureActiveReader(r)
 			return nil
 		})
-		logicalMDBXAssert(t, closedErr == nil && closedRan, "closed lane setup err=%v ran=%v", closedErr, closedRan)
-		wantClosedErr := closedLane.WithReservation(1, func() error { return nil })
-		logicalMDBXAssert(t, wantClosedErr != nil && !mdbx.IsOperationReservationCapacity(wantClosedErr), "closed probe err=%v", wantClosedErr)
-		var out ImageSeedWalkOutcomeV1
-		var viewErr error
-		ran := false
-		ev, hErr := mdbx.FixtureSelectedDamage(w.store, w.owner, mdbx.SelectedDamageProbeOnly, 0, nil, func() {
-			viewErr = w.store.View(func(r *mdbx.Reader) error {
-				ran = true
-				out = WalkImageSeedsMDBX(t.Context(), r, closedLane, &baseCfg)
-				return nil
-			})
-		})
-		logicalMDBXAssert(t, hErr == nil && viewErr == nil && ran, "closed probe wrapper hErr=%v viewErr=%v ran=%v", hErr, viewErr, ran)
-		logicalMDBXAssert(t, ev.OldPulls[1] == 0 && ev.NodePulls == 0 && ev.OldGets == [8]uint64{} && ev.NodeGets == 0, "closed probe ev=%+v", ev)
-		seedWalkAssertNoWrites(t, ev)
-		seedWalkAssertRefused(t, out, ImageSeedWalkOriginDomainV1, ImageSeedRoleCurrentV1, ImageSeedWalkStreamNoneV1)
-		logicalMDBXAssert(t, any(out.Err) == any(wantClosedErr) && mdbx.FixtureReservationLive(w.owner) == 0, "closed probe err=%v want=%v live=%d", out.Err, wantClosedErr, mdbx.FixtureReservationLive(w.owner))
 	})
+	logicalMDBXAssert(t, hErr == nil && viewErr == nil && ran, "closed probe wrapper hErr=%v viewErr=%v ran=%v", hErr, viewErr, ran)
+	seedWalkAssertZeroPullsActiveReader(t, ev, "closed probe")
+	seedWalkAssertRefused(t, out, ImageSeedWalkOriginDomainV1, ImageSeedRoleCurrentV1, ImageSeedWalkStreamNoneV1)
+	logicalMDBXAssert(t, any(out.Err) == any(wantClosedErr) && mdbx.FixtureReservationLive(w.owner) == 0 && w.store.IsOpenV1(), "closed probe err=%v want=%v live=%d open=%v", out.Err, wantClosedErr, mdbx.FixtureReservationLive(w.owner), w.store.IsOpenV1())
+	seedWalkAssertCapturedActiveReader(t, raw, found, getErr, w.dbID)
+}
 
-	t.Run("generation_domain", func(t *testing.T) {
-		for _, tc := range []struct {
-			name     string
-			cur, lag uint64
-		}{
-			{"zero_cur", 0, baseCfg.LagGeneration},
-			{"zero_lag", baseCfg.CurrentGeneration, 0},
-			{"equal_gens", baseCfg.CurrentGeneration, baseCfg.CurrentGeneration},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				cfg := baseCfg
-				cfg.CurrentGeneration, cfg.LagGeneration = tc.cur, tc.lag
-				_ = w.runFixturePlanner(t, t.Context(), &cfg, ImageSeedWalkResultBytesV1, mdbx.SelectedDamageProbeOnly, 0, nil, nil, func(res seedWalkFixtureResult) {
-					logicalMDBXAssert(t, res.hErr == nil && res.evidence.OldPulls[1] == 0 && res.evidence.NodePulls == 0 && res.evidence.OldGets == [8]uint64{} && res.evidence.NodeGets == 0, "gen probe ev=%+v hErr=%v", res.evidence, res.hErr)
-					seedWalkAssertNoWrites(t, res.evidence)
-					seedWalkAssertRefused(t, res.out, ImageSeedWalkOriginDomainV1, 0, ImageSeedWalkStreamNoneV1)
-					logicalMDBXAssert(t, any(res.out.Err) == any(ErrImageSeedCompareDomainV1) && mdbx.FixtureReservationLive(w.owner) == ImageSeedWalkResultBytesV1, "gen probe err=%v live=%d", res.out.Err, mdbx.FixtureReservationLive(w.owner))
-				})
-				logicalMDBXAssert(t, mdbx.FixtureReservationLive(w.owner) == 0, "gen probe post-hold live=%d", mdbx.FixtureReservationLive(w.owner))
+func seedWalkFixtureCheckGenDomainZeroPulls(t *testing.T, w *seedWalkWorld, baseCfg ImageSeedWalkConfigV1) {
+	t.Helper()
+	for _, tc := range []struct {
+		name     string
+		cur, lag uint64
+	}{
+		{"zero_cur", 0, baseCfg.LagGeneration},
+		{"zero_lag", baseCfg.CurrentGeneration, 0},
+		{"equal_gens", baseCfg.CurrentGeneration, baseCfg.CurrentGeneration},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hook := &seedWalkHookCtx{Context: t.Context()}
+			cfg := baseCfg
+			cfg.CurrentGeneration, cfg.LagGeneration = tc.cur, tc.lag
+			var (
+				raw    []byte
+				found  bool
+				getErr error
+			)
+			_ = w.runFixturePlanner(t, hook, &cfg, ImageSeedWalkResultBytesV1, mdbx.SelectedDamageProbeOnly, 0, nil, func(r *mdbx.Reader, _ ImageSeedWalkOutcomeV1) {
+				raw, found, getErr = seedWalkCaptureActiveReader(r)
+			}, func(res seedWalkFixtureResult) {
+				logicalMDBXAssert(t, res.hErr == nil && hook.calls.Load() == 0, "gen probe hErr=%v ctxCalls=%d", res.hErr, hook.calls.Load())
+				seedWalkAssertZeroPullsActiveReader(t, res.evidence, "gen probe")
+				seedWalkAssertRefused(t, res.out, ImageSeedWalkOriginDomainV1, 0, ImageSeedWalkStreamNoneV1)
+				logicalMDBXAssert(t, any(res.out.Err) == any(ErrImageSeedCompareDomainV1) && mdbx.FixtureReservationLive(w.owner) == ImageSeedWalkResultBytesV1 && w.store.IsOpenV1(), "gen probe err=%v live=%d open=%v", res.out.Err, mdbx.FixtureReservationLive(w.owner), w.store.IsOpenV1())
+				seedWalkAssertCapturedActiveReader(t, raw, found, getErr, w.dbID)
 			})
-		}
-	})
-
-	t.Run("combined_ceiling_active_ctx", func(t *testing.T) {
-		cfgOver := w.config(ImageSeedWalkLimitsV1{1, 154_077_814, 1, 186, 4, 308_156_000})
-		_ = w.runFixturePlanner(t, t.Context(), &cfgOver, ImageSeedWalkResultBytesV1, mdbx.SelectedDamageProbeOnly, 0, nil, nil, func(res seedWalkFixtureResult) {
-			logicalMDBXAssert(t, res.hErr == nil && res.evidence.OldPulls[1] == 0 && res.evidence.NodePulls == 0 && res.evidence.OldGets == [8]uint64{} && res.evidence.NodeGets == 0, "ceiling probe ev=%+v hErr=%v", res.evidence, res.hErr)
-			seedWalkAssertNoWrites(t, res.evidence)
-			seedWalkAssertRefused(t, res.out, ImageSeedWalkOriginLimitsV1, 0, ImageSeedWalkStreamNoneV1)
-			logicalMDBXAssert(t, any(res.out.Err) == any(ErrImageSeedWalkLimitsV1) && mdbx.FixtureReservationLive(w.owner) == ImageSeedWalkResultBytesV1, "ceiling probe err=%v live=%d", res.out.Err, mdbx.FixtureReservationLive(w.owner))
+			logicalMDBXAssert(t, mdbx.FixtureReservationLive(w.owner) == 0 && w.store.IsOpenV1(), "gen probe post-hold live=%d open=%v", mdbx.FixtureReservationLive(w.owner), w.store.IsOpenV1())
 		})
-		logicalMDBXAssert(t, mdbx.FixtureReservationLive(w.owner) == 0 && w.store.IsOpenV1(), "ceiling probe post-hold live=%d open=%v", mdbx.FixtureReservationLive(w.owner), w.store.IsOpenV1())
+	}
+}
+
+func seedWalkFixtureCheckInvalidLimitsZeroPulls(t *testing.T, w *seedWalkWorld) {
+	t.Helper()
+	cases := append(seedWalkInvalidLimitCases(), seedWalkLimitCase{
+		name:   "combined_ceiling_active_ctx",
+		limits: ImageSeedWalkLimitsV1{1, 154_077_814, 1, 186, 4, 308_156_000},
 	})
-	seedWalkAssertFollowUpAccepts(t, w, seedWalkMinimalLimits(16, 16<<20))
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			seedWalkFixtureAssertInvalidLimitZeroPulls(t, w, tc.name, tc.limits)
+		})
+	}
+}
+
+func seedWalkFixtureAssertInvalidLimitZeroPulls(t *testing.T, w *seedWalkWorld, name string, limits ImageSeedWalkLimitsV1) {
+	t.Helper()
+	hook := &seedWalkHookCtx{Context: t.Context()}
+	cfg := w.config(limits)
+	var (
+		raw    []byte
+		found  bool
+		getErr error
+	)
+	_ = w.runFixturePlanner(t, hook, &cfg, ImageSeedWalkResultBytesV1, mdbx.SelectedDamageProbeOnly, 0, nil, func(r *mdbx.Reader, _ ImageSeedWalkOutcomeV1) {
+		raw, found, getErr = seedWalkCaptureActiveReader(r)
+	}, func(res seedWalkFixtureResult) {
+		logicalMDBXAssert(t, res.hErr == nil && res.evidence.OldPulls[1] == 0 && res.evidence.NodePulls == 0 && res.evidence.OldGets == [8]uint64{1} && res.evidence.NodeGets == 0, "limit case %s ev=%+v hErr=%v", name, res.evidence, res.hErr)
+		seedWalkAssertNoWrites(t, res.evidence)
+		seedWalkAssertRefused(t, res.out, ImageSeedWalkOriginLimitsV1, 0, ImageSeedWalkStreamNoneV1)
+		logicalMDBXAssert(t, any(res.out.Err) == any(ErrImageSeedWalkLimitsV1) && hook.calls.Load() == 0 && mdbx.FixtureReservationLive(w.owner) == ImageSeedWalkResultBytesV1, "limit case %s err=%v ctxCalls=%d live=%d", name, res.out.Err, hook.calls.Load(), mdbx.FixtureReservationLive(w.owner))
+		seedWalkAssertCapturedActiveReader(t, raw, found, getErr, w.dbID)
+	})
+	logicalMDBXAssert(t, mdbx.FixtureReservationLive(w.owner) == 0 && w.store.IsOpenV1(), "limit case %s post-hold live=%d open=%v", name, mdbx.FixtureReservationLive(w.owner), w.store.IsOpenV1())
 }
 
 func seedWalkFixtureCheckBudgetPulls(t *testing.T) {
@@ -675,8 +718,10 @@ func seedWalkFixtureCheckEntry2UnreachedEIO(t *testing.T, w *seedWalkWorld) {
 				afterRaw, afterFound, afterErr = seedWalkCaptureActiveReader(r)
 			}, func(res seedWalkFixtureResult) {
 				seedWalkAssertUnreached(t, res.evidence, res.hErr)
+				seedWalkAssertNoWrites(t, res.evidence)
 				seedWalkAssertRefused(t, res.out, ImageSeedWalkOriginCapacityV1, ImageSeedRoleCurrentV1, ImageSeedWalkStreamEntryV1)
-				logicalMDBXAssert(t, any(res.out.Err) == any(ErrImageSeedWalkBudgetV1) && res.evidence.OldPulls[1] == 2 && res.evidence.NodePulls == 2 && w.store.IsOpenV1(), "entry2 budget pulls=%+v", res.evidence)
+				logicalMDBXAssert(t, any(res.out.Err) == any(ErrImageSeedWalkBudgetV1) && res.evidence.OldPulls[1] == 2 && res.evidence.NodePulls == 2 && res.evidence.OldGets == [8]uint64{1} && res.evidence.NodeGets == 0, "entry2 budget pulls=%+v", res.evidence)
+				logicalMDBXAssert(t, mdbx.FixtureReservationLive(w.owner) == ImageSeedWalkResultBytesV1 && w.store.IsOpenV1(), "entry2 budget hold live=%d open=%v", mdbx.FixtureReservationLive(w.owner), w.store.IsOpenV1())
 				seedWalkAssertCapturedActiveReader(t, afterRaw, afterFound, afterErr, w.dbID)
 			})
 			logicalMDBXAssert(t, mdbx.FixtureReservationLive(w.owner) == 0 && w.store.IsOpenV1(), "entry2 post-hold live=%d open=%v", mdbx.FixtureReservationLive(w.owner), w.store.IsOpenV1())
@@ -714,7 +759,8 @@ func seedWalkFixtureCheckBudgetProbes(t *testing.T, w *seedWalkWorld) {
 			_ = w.runFixturePlanner(t, t.Context(), &cfg, ImageSeedWalkResultBytesV1, mdbx.SelectedDamageProbeOnly, 0, nil, func(r *mdbx.Reader, _ ImageSeedWalkOutcomeV1) {
 				afterRaw, afterFound, afterErr = seedWalkCaptureActiveReader(r)
 			}, func(res seedWalkFixtureResult) {
-				logicalMDBXAssert(t, res.hErr == nil && res.evidence.OldPulls[1] == tc.wantEntry && res.evidence.NodePulls == tc.wantNode, "budget probe pulls=%+v want %d/%d", res.evidence, tc.wantEntry, tc.wantNode)
+				logicalMDBXAssert(t, res.hErr == nil && res.evidence.OldPulls[1] == tc.wantEntry && res.evidence.NodePulls == tc.wantNode && res.evidence.OldGets == [8]uint64{1} && res.evidence.NodeGets == 0, "budget probe pulls=%+v want %d/%d", res.evidence, tc.wantEntry, tc.wantNode)
+				seedWalkAssertNoWrites(t, res.evidence)
 				seedWalkAssertRefused(t, res.out, ImageSeedWalkOriginCapacityV1, tc.role, tc.stream)
 				logicalMDBXAssert(t, any(res.out.Err) == any(ErrImageSeedWalkBudgetV1) && mdbx.FixtureReservationLive(w.owner) == ImageSeedWalkResultBytesV1 && w.store.IsOpenV1(), "budget probe err=%v", res.out.Err)
 				seedWalkAssertCapturedActiveReader(t, afterRaw, afterFound, afterErr, w.dbID)
@@ -740,33 +786,45 @@ func seedWalkFixtureCheckInterRoleBudgetBeforeLagReserve(t *testing.T, w *seedWa
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := w.config(seedWalkMinimalLimits(tc.pages, tc.readBytes))
-			rtCharges(t, w.owner, aggHold, func() {
-				compRan := false
-				err := w.owner.WithOperation(mdbx.LaneOperation, func(other *mdbx.OperationAccount) error {
-					return other.WithGrowingReservationV1(func(grow func(uint64) error) error {
-						compRan = true
-						var growErr error
-						grew := false
-						hook := &seedWalkHookCtx{Context: t.Context(), onErr: func(call int64) error {
-							if call == 18 {
-								grew = true
-								growErr = grow(1)
-							}
-							return nil
-						}}
-						_ = w.runFixturePlanner(t, hook, &cfg, ImageSeedWalkResultBytesV1, mdbx.SelectedDamageProbeOnly, 0, nil, nil, func(res seedWalkFixtureResult) {
-							logicalMDBXAssert(t, res.hErr == nil && grew && growErr == nil, "inter-role grow hErr=%v grew=%v err=%v", res.hErr, grew, growErr)
-							logicalMDBXAssert(t, res.evidence.OldPulls[1] == 6 && res.evidence.NodePulls == 10, "inter-role budget order ev=%+v", res.evidence)
-							seedWalkAssertRefused(t, res.out, ImageSeedWalkOriginCapacityV1, ImageSeedRoleLagV1, ImageSeedWalkStreamNoneV1)
-							logicalMDBXAssert(t, errors.Is(res.out.Err, ErrImageSeedWalkBudgetV1) && any(res.out.Err) == any(ErrImageSeedWalkBudgetV1), "expected budget sentinel before lag reservation, got %v", res.out.Err)
-						})
-						return nil
-					})
-				})
-				logicalMDBXAssert(t, err == nil && compRan, "inter-role competing op err=%v ran=%v", err, compRan)
-			})
+			seedWalkFixtureRunInterRoleBudgetCase(t, w, &cfg, aggHold)
 		})
 	}
+}
+
+func seedWalkFixtureRunInterRoleBudgetCase(t *testing.T, w *seedWalkWorld, cfg *ImageSeedWalkConfigV1, aggHold uint64) {
+	t.Helper()
+	rtCharges(t, w.owner, aggHold, func() {
+		compRan := false
+		err := w.owner.WithOperation(mdbx.LaneOperation, func(other *mdbx.OperationAccount) error {
+			return other.WithGrowingReservationV1(func(grow func(uint64) error) error {
+				compRan = true
+				var growErr, getErr error
+				var raw []byte
+				var grew, found bool
+				hook := &seedWalkHookCtx{Context: t.Context(), onErr: func(call int64) error {
+					if call == 18 {
+						grew = true
+						growErr = grow(1)
+					}
+					return nil
+				}}
+				_ = w.runFixturePlanner(t, hook, cfg, ImageSeedWalkResultBytesV1, mdbx.SelectedDamageProbeOnly, 0, nil, func(r *mdbx.Reader, _ ImageSeedWalkOutcomeV1) {
+					raw, found, getErr = seedWalkCaptureActiveReader(r)
+				}, func(res seedWalkFixtureResult) {
+					logicalMDBXAssert(t, res.hErr == nil && grew && growErr == nil, "inter-role grow hErr=%v grew=%v err=%v", res.hErr, grew, growErr)
+					logicalMDBXAssert(t, res.evidence.OldPulls[1] == 6 && res.evidence.NodePulls == 10 && res.evidence.OldGets == [8]uint64{1} && res.evidence.NodeGets == 0, "inter-role budget order ev=%+v", res.evidence)
+					seedWalkAssertNoWrites(t, res.evidence)
+					seedWalkAssertRefused(t, res.out, ImageSeedWalkOriginCapacityV1, ImageSeedRoleLagV1, ImageSeedWalkStreamNoneV1)
+					logicalMDBXAssert(t, any(res.out.Err) == any(ErrImageSeedWalkBudgetV1) && mdbx.FixtureReservationLive(w.owner) == aggHold+ImageSeedWalkResultBytesV1+1 && w.store.IsOpenV1(), "inter-role budget err=%v live=%d", res.out.Err, mdbx.FixtureReservationLive(w.owner))
+					seedWalkAssertCapturedActiveReader(t, raw, found, getErr, w.dbID)
+				})
+				logicalMDBXAssert(t, mdbx.FixtureReservationLive(w.owner) == aggHold+1 && w.store.IsOpenV1(), "inter-role post-hold live=%d", mdbx.FixtureReservationLive(w.owner))
+				return nil
+			})
+		})
+		logicalMDBXAssert(t, err == nil && compRan, "inter-role competing op err=%v ran=%v", err, compRan)
+	})
+	logicalMDBXAssert(t, mdbx.FixtureReservationLive(w.owner) == 0 && w.store.IsOpenV1(), "inter-role final live=%d", mdbx.FixtureReservationLive(w.owner))
 }
 
 func seedWalkFixtureCheckTrailingNodePage2(t *testing.T) {
@@ -784,35 +842,65 @@ func seedWalkFixtureCheckTrailingNodePage2(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := w.config(ImageSeedWalkLimitsV1{10, eBytes, 5, nBytes, tc.pages, tc.readBytes})
-			_ = w.runFixturePlanner(t, t.Context(), &cfg, ImageSeedWalkResultBytesV1, mdbx.SelectedDamageProbeOnly, 0, nil, nil, func(res seedWalkFixtureResult) {
-				logicalMDBXAssert(t, res.hErr == nil && res.evidence.NodePulls == 6, "trailing budget pulls=%+v", res.evidence)
-				seedWalkAssertRefused(t, res.out, ImageSeedWalkOriginCapacityV1, ImageSeedRoleCurrentV1, ImageSeedWalkStreamNodeV1)
-				logicalMDBXAssert(t, any(res.out.Err) == any(ErrImageSeedWalkBudgetV1) && w.store.IsOpenV1(), "trailing budget err=%v", res.out.Err)
-			})
-			logicalMDBXAssert(t, mdbx.FixtureReservationLive(w.owner) == 0, "trailing budget post-hold live=%d", mdbx.FixtureReservationLive(w.owner))
+			seedWalkFixtureRunTrailingRefusal(t, w, t.Context(), &cfg, tc.name, ImageSeedWalkOriginCapacityV1, ErrImageSeedWalkBudgetV1)
 		})
 	}
 	// Cancel before trailing node page 2 (poll 1 preflight, 2/3 entry page 1, 4/5 node page 1, 6 node page 2 before).
 	cfgCancel := w.config(ImageSeedWalkLimitsV1{10, eBytes, 5, nBytes, 16, 16 << 20})
-	hook := &seedWalkHookCtx{Context: t.Context(), onErr: func(call int64) error {
-		if call == 6 {
-			return context.Canceled
-		}
-		return nil
-	}}
-	_ = w.runFixturePlanner(t, hook, &cfgCancel, ImageSeedWalkResultBytesV1, mdbx.SelectedDamageProbeOnly, 0, nil, nil, func(resCancel seedWalkFixtureResult) {
-		logicalMDBXAssert(t, resCancel.hErr == nil && resCancel.evidence.NodePulls == 6, "trailing cancel pulls=%+v", resCancel.evidence)
-		seedWalkAssertRefused(t, resCancel.out, ImageSeedWalkOriginCanceledV1, ImageSeedRoleCurrentV1, ImageSeedWalkStreamNodeV1)
-		logicalMDBXAssert(t, any(resCancel.out.Err) == any(context.Canceled), "trailing cancel err=%v", resCancel.out.Err)
+	t.Run("trailing_cancel", func(t *testing.T) {
+		hook := &seedWalkHookCtx{Context: t.Context(), onErr: func(call int64) error {
+			if call == 6 {
+				return context.Canceled
+			}
+			return nil
+		}}
+		seedWalkFixtureRunTrailingRefusal(t, w, hook, &cfgCancel, "trailing_cancel", ImageSeedWalkOriginCanceledV1, context.Canceled)
+		logicalMDBXAssert(t, hook.calls.Load() == 6, "trailing cancel calls=%d want 6", hook.calls.Load())
 	})
+	seedWalkFixtureCheckTrailingControl(t, w, &cfgCancel, extraKey)
+}
 
+func seedWalkFixtureRunTrailingRefusal(
+	t *testing.T, w *seedWalkWorld, ctx context.Context, cfg *ImageSeedWalkConfigV1,
+	label string, wantOrigin ImageSeedWalkOriginV1, wantErr error,
+) {
+	t.Helper()
+	var (
+		raw    []byte
+		found  bool
+		getErr error
+	)
+	_ = w.runFixturePlanner(t, ctx, cfg, ImageSeedWalkResultBytesV1, mdbx.SelectedDamageProbeOnly, 0, nil, func(r *mdbx.Reader, _ ImageSeedWalkOutcomeV1) {
+		raw, found, getErr = seedWalkCaptureActiveReader(r)
+	}, func(res seedWalkFixtureResult) {
+		logicalMDBXAssert(t, res.hErr == nil && res.evidence.OldPulls[1] == 4 && res.evidence.NodePulls == 6 && res.evidence.OldGets == [8]uint64{1} && res.evidence.NodeGets == 0, "%s ev=%+v hErr=%v", label, res.evidence, res.hErr)
+		seedWalkAssertNoWrites(t, res.evidence)
+		seedWalkAssertRefused(t, res.out, wantOrigin, ImageSeedRoleCurrentV1, ImageSeedWalkStreamNodeV1)
+		logicalMDBXAssert(t, any(res.out.Err) == any(wantErr) && mdbx.FixtureReservationLive(w.owner) == ImageSeedWalkResultBytesV1 && w.store.IsOpenV1(), "%s err=%v live=%d open=%v", label, res.out.Err, mdbx.FixtureReservationLive(w.owner), w.store.IsOpenV1())
+		seedWalkAssertCapturedActiveReader(t, raw, found, getErr, w.dbID)
+	})
+	logicalMDBXAssert(t, mdbx.FixtureReservationLive(w.owner) == 0 && w.store.IsOpenV1(), "%s post-hold live=%d open=%v", label, mdbx.FixtureReservationLive(w.owner), w.store.IsOpenV1())
+}
+
+func seedWalkFixtureCheckTrailingControl(t *testing.T, w *seedWalkWorld, cfg *ImageSeedWalkConfigV1, extraKey []byte) {
+	t.Helper()
 	// Control without budget limit or cancel reaches page 2 and returns NodeExtra at extraKey.
-	_ = w.runFixturePlanner(t, t.Context(), &cfgCancel, ImageSeedWalkResultBytesV1, mdbx.SelectedDamageProbeOnly, 0, nil, nil, func(resCtrl seedWalkFixtureResult) {
-		logicalMDBXAssert(t, resCtrl.hErr == nil, "trailing control hErr=%v", resCtrl.hErr)
+	var (
+		raw    []byte
+		found  bool
+		getErr error
+	)
+	_ = w.runFixturePlanner(t, t.Context(), cfg, ImageSeedWalkResultBytesV1, mdbx.SelectedDamageProbeOnly, 0, nil, func(r *mdbx.Reader, _ ImageSeedWalkOutcomeV1) {
+		raw, found, getErr = seedWalkCaptureActiveReader(r)
+	}, func(resCtrl seedWalkFixtureResult) {
+		logicalMDBXAssert(t, resCtrl.hErr == nil && resCtrl.evidence.OldPulls[1] == 4 && resCtrl.evidence.NodePulls == 8 && resCtrl.evidence.OldGets == [8]uint64{1} && resCtrl.evidence.NodeGets == 0, "trailing control ev=%+v hErr=%v", resCtrl.evidence, resCtrl.hErr)
+		seedWalkAssertNoWrites(t, resCtrl.evidence)
 		seedWalkAssertRefused(t, resCtrl.out, ImageSeedWalkOriginMismatchV1, ImageSeedRoleCurrentV1, ImageSeedWalkStreamNoneV1)
 		logicalMDBXAssert(t, resCtrl.out.Mismatch.Kind == ImageSeedMismatchNodeExtraV1 && bytes.Equal(resCtrl.out.Mismatch.Key, extraKey), "trailing control mismatch=%+v", resCtrl.out.Mismatch)
+		logicalMDBXAssert(t, mdbx.FixtureReservationLive(w.owner) == ImageSeedWalkResultBytesV1 && w.store.IsOpenV1(), "trailing control hold live=%d open=%v", mdbx.FixtureReservationLive(w.owner), w.store.IsOpenV1())
+		seedWalkAssertCapturedActiveReader(t, raw, found, getErr, w.dbID)
 	})
-	logicalMDBXAssert(t, mdbx.FixtureReservationLive(w.owner) == 0, "trailing control post-hold live=%d", mdbx.FixtureReservationLive(w.owner))
+	logicalMDBXAssert(t, mdbx.FixtureReservationLive(w.owner) == 0 && w.store.IsOpenV1(), "trailing control post-hold live=%d open=%v", mdbx.FixtureReservationLive(w.owner), w.store.IsOpenV1())
 }
 
 func seedWalkFixtureCheckCancelPulls(t *testing.T) {
@@ -849,7 +937,8 @@ func seedWalkFixtureCheckCancelPulls(t *testing.T) {
 			_ = w.runFixturePlanner(t, hook, &cfg, ImageSeedWalkResultBytesV1, mdbx.SelectedDamageProbeOnly, 0, nil, func(r *mdbx.Reader, _ ImageSeedWalkOutcomeV1) {
 				afterRaw, afterFound, afterErr = seedWalkCaptureActiveReader(r)
 			}, func(res seedWalkFixtureResult) {
-				logicalMDBXAssert(t, res.hErr == nil && res.evidence.OldPulls[1] == tc.wantEntry && res.evidence.NodePulls == tc.wantNode, "cancel pulls=%+v want %d/%d", res.evidence, tc.wantEntry, tc.wantNode)
+				logicalMDBXAssert(t, res.hErr == nil && res.evidence.OldPulls[1] == tc.wantEntry && res.evidence.NodePulls == tc.wantNode && res.evidence.OldGets == [8]uint64{1} && res.evidence.NodeGets == 0, "cancel pulls=%+v want %d/%d", res.evidence, tc.wantEntry, tc.wantNode)
+				seedWalkAssertNoWrites(t, res.evidence)
 				seedWalkAssertRefused(t, res.out, ImageSeedWalkOriginCanceledV1, tc.role, tc.stream)
 				logicalMDBXAssert(t, any(res.out.Err) == any(context.Canceled) && mdbx.FixtureReservationLive(w.owner) == ImageSeedWalkResultBytesV1 && w.store.IsOpenV1(), "cancel state err=%v", res.out.Err)
 				seedWalkAssertCapturedActiveReader(t, afterRaw, afterFound, afterErr, w.dbID)
@@ -875,10 +964,19 @@ func seedWalkFixtureCheckPostPageCancelBeforeDelivery(t *testing.T) {
 		}
 		return nil
 	}}
-	_ = wBad.runFixturePlanner(t, hookPost, &cfgBad, ImageSeedWalkResultBytesV1, mdbx.SelectedDamageProbeOnly, 0, nil, nil, func(resPost seedWalkFixtureResult) {
-		logicalMDBXAssert(t, resPost.hErr == nil && resPost.evidence.OldPulls[1] == 2 && resPost.evidence.NodePulls == 0, "post-page cancel pulls=%+v", resPost.evidence)
+	var (
+		raw    []byte
+		found  bool
+		getErr error
+	)
+	_ = wBad.runFixturePlanner(t, hookPost, &cfgBad, ImageSeedWalkResultBytesV1, mdbx.SelectedDamageProbeOnly, 0, nil, func(r *mdbx.Reader, _ ImageSeedWalkOutcomeV1) {
+		raw, found, getErr = seedWalkCaptureActiveReader(r)
+	}, func(resPost seedWalkFixtureResult) {
+		logicalMDBXAssert(t, resPost.hErr == nil && resPost.evidence.OldPulls[1] == 2 && resPost.evidence.NodePulls == 0 && resPost.evidence.OldGets == [8]uint64{1} && resPost.evidence.NodeGets == 0, "post-page cancel pulls=%+v", resPost.evidence)
+		seedWalkAssertNoWrites(t, resPost.evidence)
 		seedWalkAssertRefused(t, resPost.out, ImageSeedWalkOriginCanceledV1, ImageSeedRoleCurrentV1, ImageSeedWalkStreamEntryV1)
 		logicalMDBXAssert(t, any(resPost.out.Err) == any(context.Canceled) && mdbx.FixtureReservationLive(wBad.owner) == ImageSeedWalkResultBytesV1 && wBad.store.IsOpenV1(), "post-page cancel err=%v live=%d open=%v", resPost.out.Err, mdbx.FixtureReservationLive(wBad.owner), wBad.store.IsOpenV1())
+		seedWalkAssertCapturedActiveReader(t, raw, found, getErr, wBad.dbID)
 	})
 	logicalMDBXAssert(t, mdbx.FixtureReservationLive(wBad.owner) == 0 && wBad.store.IsOpenV1(), "post-page cancel post-hold live=%d", mdbx.FixtureReservationLive(wBad.owner))
 	seedWalkAssertMismatchKeepsOpen(t, wBad, ImageSeedRoleCurrentV1, ImageSeedMismatchEntryMalformedV1, rows[0].Key)
@@ -1123,8 +1221,9 @@ func seedWalkFixtureCheckLagAndBothDamaged(t *testing.T) {
 		afterRaw, afterFound, afterErr = seedWalkCaptureActiveReader(r)
 	}, func(res seedWalkFixtureResult) {
 		seedWalkAssertUnreached(t, res.evidence, res.hErr)
+		seedWalkAssertNoWrites(t, res.evidence)
 		seedWalkAssertRefused(t, res.out, ImageSeedWalkOriginMismatchV1, ImageSeedRoleCurrentV1, ImageSeedWalkStreamNoneV1)
-		logicalMDBXAssert(t, res.out.Mismatch.Kind == ImageSeedMismatchNodeUnequalV1 && bytes.Equal(res.out.Mismatch.Key, curNodes[0].Key) && wBoth.store.IsOpenV1(), "both damaged mismatch=%+v", res.out.Mismatch)
+		logicalMDBXAssert(t, res.out.Mismatch.Kind == ImageSeedMismatchNodeUnequalV1 && bytes.Equal(res.out.Mismatch.Key, curNodes[0].Key) && mdbx.FixtureReservationLive(wBoth.owner) == ImageSeedWalkResultBytesV1 && wBoth.store.IsOpenV1(), "both damaged mismatch=%+v live=%d open=%v", res.out.Mismatch, mdbx.FixtureReservationLive(wBoth.owner), wBoth.store.IsOpenV1())
 		seedWalkAssertCapturedActiveReader(t, afterRaw, afterFound, afterErr, wBoth.dbID)
 	})
 	logicalMDBXAssert(t, mdbx.FixtureReservationLive(wBoth.owner) == 0 && wBoth.store.IsOpenV1(), "both damaged post-hold live=%d open=%v", mdbx.FixtureReservationLive(wBoth.owner), wBoth.store.IsOpenV1())
@@ -1308,7 +1407,8 @@ func seedWalkFixtureCheckUnreadPage2Damage(t *testing.T) {
 		afterRaw1, afterFound1, afterErr1 = seedWalkCaptureActiveReader(r)
 	}, func(res1 seedWalkFixtureResult) {
 		seedWalkAssertUnreached(t, res1.evidence, res1.hErr)
-		logicalMDBXAssert(t, res1.evidence.OldPulls[1] == 2 && w1.store.IsOpenV1(), "page2 EIO pulls=%+v", res1.evidence)
+		seedWalkAssertNoWrites(t, res1.evidence)
+		logicalMDBXAssert(t, res1.evidence.OldPulls[1] == 2 && mdbx.FixtureReservationLive(w1.owner) == ImageSeedWalkResultBytesV1 && w1.store.IsOpenV1(), "page2 EIO pulls=%+v live=%d open=%v", res1.evidence, mdbx.FixtureReservationLive(w1.owner), w1.store.IsOpenV1())
 		seedWalkAssertRefused(t, res1.out, ImageSeedWalkOriginMismatchV1, ImageSeedRoleCurrentV1, ImageSeedWalkStreamNoneV1)
 		logicalMDBXAssert(t, res1.out.Mismatch.Kind == ImageSeedMismatchEntryMalformedV1 && bytes.Equal(res1.out.Mismatch.Key, rows1[0].Key), "page2 EIO mismatch=%+v", res1.out.Mismatch)
 		seedWalkAssertCapturedActiveReader(t, afterRaw1, afterFound1, afterErr1, w1.dbID)
@@ -1329,7 +1429,8 @@ func seedWalkFixtureCheckUnreadPage2Damage(t *testing.T) {
 	_ = w2.runFixturePlanner(t, t.Context(), &cfg2, ImageSeedWalkResultBytesV1, mdbx.SelectedDamageProbeOnly, 0, nil, func(r *mdbx.Reader, _ ImageSeedWalkOutcomeV1) {
 		afterRaw2, afterFound2, afterErr2 = seedWalkCaptureActiveReader(r)
 	}, func(res2 seedWalkFixtureResult) {
-		logicalMDBXAssert(t, res2.hErr == nil && res2.evidence.OldPulls[1] == 2 && w2.store.IsOpenV1(), "page2 width pulls=%+v", res2.evidence)
+		logicalMDBXAssert(t, res2.hErr == nil && res2.evidence.OldPulls[1] == 2 && mdbx.FixtureReservationLive(w2.owner) == ImageSeedWalkResultBytesV1 && w2.store.IsOpenV1(), "page2 width pulls=%+v live=%d open=%v", res2.evidence, mdbx.FixtureReservationLive(w2.owner), w2.store.IsOpenV1())
+		seedWalkAssertNoWrites(t, res2.evidence)
 		seedWalkAssertRefused(t, res2.out, ImageSeedWalkOriginMismatchV1, ImageSeedRoleCurrentV1, ImageSeedWalkStreamNoneV1)
 		logicalMDBXAssert(t, res2.out.Mismatch.Kind == ImageSeedMismatchEntryMalformedV1 && bytes.Equal(res2.out.Mismatch.Key, rows2[0].Key), "page2 width mismatch=%+v", res2.out.Mismatch)
 		seedWalkAssertCapturedActiveReader(t, afterRaw2, afterFound2, afterErr2, w2.dbID)
