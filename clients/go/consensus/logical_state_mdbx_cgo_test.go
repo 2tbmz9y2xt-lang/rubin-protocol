@@ -874,7 +874,8 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	logicalMDBXAssert(t, slices.Contains(listed.GoFiles, "image_entry_mdbx_cgo.go") && slices.Contains(listed.TestGoFiles, "image_entry_mdbx_cgo_test.go"), "image entry ordinary build membership")
 	logicalMDBXAssert(t, slices.Contains(listed.GoFiles, "image_chunk_mdbx_cgo.go") && slices.Contains(listed.TestGoFiles, "image_chunk_mdbx_cgo_test.go"), "image chunk ordinary membership")
 	logicalMDBXAssert(t, slices.Contains(listed.GoFiles, "image_seed_walk_mdbx_cgo.go") && slices.Contains(listed.TestGoFiles, "image_seed_walk_mdbx_cgo_test.go"), "image seed walk ordinary membership")
-	for _, name := range []string{"image_seed_walk_mdbx_cgo.go", "image_seed_walk_mdbx_cgo_test.go", "image_chunk_mdbx_cgo.go", "image_chunk_mdbx_cgo_test.go", "image_entry_mdbx_cgo.go", "image_entry_mdbx_cgo_test.go", "replay_pair_mdbx_cgo.go", "replay_pair_mdbx_cgo_test.go", "initial148_complete_block_mdbx_cgo.go", "initial148_complete_block_mdbx_cgo_test.go", "initial148_required_state_mdbx_cgo.go", "initial148_required_state_mdbx_cgo_test.go", "block_tree_source_mdbx_cgo.go", "block_tree_source_mdbx_cgo_test.go", "logical_state_mdbx_cgo.go", "logical_state_mdbx_cgo_test.go", "genesis_mdbx_cgo_external_test.go", "selected_side_damage_mdbx_cgo.go", "selected_side_damage_mdbx_cgo_test.go", "archive_profile_mdbx_cgo.go", "archive_profile_mdbx_cgo_test.go", "stored_block_commitments_stream_test.go", "cleanup_generation_mdbx_cgo.go", "cleanup_generation_mdbx_cgo_test.go", "detached_drain_mdbx_cgo.go", "detached_drain_mdbx_cgo_test.go", "replay_entry_mdbx_cgo.go", "replay_entry_mdbx_cgo_test.go", "replay_recovery_mdbx_cgo.go", "replay_recovery_mdbx_cgo_test.go", "replay_path_mdbx_cgo.go", "replay_path_mdbx_cgo_test.go", "canonical_undo_mdbx_cgo.go", "canonical_undo_mdbx_cgo_test.go", "startup_mdbx_cgo.go", "startup_mdbx_cgo_test.go", "replay_step_mdbx_cgo.go", "replay_step_mdbx_cgo_test.go", "replay_header148_mdbx_cgo.go", "replay_header148_mdbx_cgo_test.go", "replay_qualifier148_mdbx_cgo.go", "replay_qualifier148_mdbx_cgo_test.go", "replay_tree_route_mdbx_cgo.go", "replay_tree_route_mdbx_cgo_test.go"} {
+	logicalMDBXAssert(t, slices.Contains(listed.GoFiles, "image_complete_law.go") && slices.Contains(listed.TestGoFiles, "image_complete_law_test.go"), "image complete law ordinary membership")
+	for _, name := range []string{"image_complete_law.go", "image_complete_law_test.go", "image_seed_walk_mdbx_cgo.go", "image_seed_walk_mdbx_cgo_test.go", "image_chunk_mdbx_cgo.go", "image_chunk_mdbx_cgo_test.go", "image_entry_mdbx_cgo.go", "image_entry_mdbx_cgo_test.go", "replay_pair_mdbx_cgo.go", "replay_pair_mdbx_cgo_test.go", "initial148_complete_block_mdbx_cgo.go", "initial148_complete_block_mdbx_cgo_test.go", "initial148_required_state_mdbx_cgo.go", "initial148_required_state_mdbx_cgo_test.go", "block_tree_source_mdbx_cgo.go", "block_tree_source_mdbx_cgo_test.go", "logical_state_mdbx_cgo.go", "logical_state_mdbx_cgo_test.go", "genesis_mdbx_cgo_external_test.go", "selected_side_damage_mdbx_cgo.go", "selected_side_damage_mdbx_cgo_test.go", "archive_profile_mdbx_cgo.go", "archive_profile_mdbx_cgo_test.go", "stored_block_commitments_stream_test.go", "cleanup_generation_mdbx_cgo.go", "cleanup_generation_mdbx_cgo_test.go", "detached_drain_mdbx_cgo.go", "detached_drain_mdbx_cgo_test.go", "replay_entry_mdbx_cgo.go", "replay_entry_mdbx_cgo_test.go", "replay_recovery_mdbx_cgo.go", "replay_recovery_mdbx_cgo_test.go", "replay_path_mdbx_cgo.go", "replay_path_mdbx_cgo_test.go", "canonical_undo_mdbx_cgo.go", "canonical_undo_mdbx_cgo_test.go", "startup_mdbx_cgo.go", "startup_mdbx_cgo_test.go", "replay_step_mdbx_cgo.go", "replay_step_mdbx_cgo_test.go", "replay_header148_mdbx_cgo.go", "replay_header148_mdbx_cgo_test.go", "replay_qualifier148_mdbx_cgo.go", "replay_qualifier148_mdbx_cgo_test.go", "replay_tree_route_mdbx_cgo.go", "replay_tree_route_mdbx_cgo_test.go"} {
 		source, readErr := os.ReadFile(name)
 		logicalMDBXAssert(t, readErr == nil, "read %s: %v", name, readErr)
 		expression, parseErr := constraint.Parse(strings.SplitN(string(source), "\n", 2)[0])
@@ -915,7 +916,7 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 			}
 			if strings.HasSuffix(spec.Path.Value, `/internal/mdbx"`) {
 				imports++
-				if name == "image_seed_walk_mdbx_cgo.go" || name == "image_seed_compare.go" || name == "image_chunk_mdbx_cgo.go" || name == "retained_image_mdbx_cgo.go" || name == "retained_artifact_mdbx_cgo.go" || name == "retained_charge.go" || name == "image_checkpoint.go" || name == "image_frontier.go" || name == "candidate_root_mdbx_cgo.go" || entrySources[name] {
+				if name == "image_complete_law.go" || name == "image_seed_walk_mdbx_cgo.go" || name == "image_seed_compare.go" || name == "image_chunk_mdbx_cgo.go" || name == "retained_image_mdbx_cgo.go" || name == "retained_artifact_mdbx_cgo.go" || name == "retained_charge.go" || name == "image_checkpoint.go" || name == "image_frontier.go" || name == "candidate_root_mdbx_cgo.go" || entrySources[name] {
 					continue
 				}
 				logicalMDBXAssert(t, name == "image_entry_mdbx_cgo.go" || name == "replay_pair_mdbx_cgo.go" || name == "initial148_first_genesis_mdbx_cgo.go" || name == "initial148_complete_block_mdbx_cgo.go" || name == "retained_capacity_mdbx_cgo.go" || name == "initial148_required_state_mdbx_cgo.go" || name == "block_tree_source_mdbx_cgo.go" || name == "logical_state_mdbx_cgo.go" || name == "selected_side_damage_mdbx_cgo.go" || name == "archive_profile_mdbx_cgo.go" || name == "cleanup_generation_mdbx_cgo.go" || name == "detached_drain_mdbx_cgo.go" || name == "replay_entry_mdbx_cgo.go" || name == "replay_recovery_mdbx_cgo.go" || name == "replay_path_mdbx_cgo.go" || name == "canonical_undo_mdbx_cgo.go" || name == "startup_mdbx_cgo.go" || name == "replay_step_mdbx_cgo.go" || name == "replay_header148_mdbx_cgo.go" || name == "replay_qualifier148_mdbx_cgo.go" || name == "replay_tree_route_mdbx_cgo.go", "bridge lost dormancy: %s imports internal/mdbx", name)
@@ -923,7 +924,7 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 		}
 		files = append(files, parsed)
 	}
-	logicalMDBXAssert(t, imports == 33, "bridge lost dormancy: %d non-test internal/mdbx imports, want 33", imports)
+	logicalMDBXAssert(t, imports == 34, "bridge lost dormancy: %d non-test internal/mdbx imports, want 34", imports)
 	native := startupCensusNative(t)
 	scanner := blockTreeCensusPackageV1(t, fset)
 	info, consensusPackage := imageEntryTypes(fset, "consensus", logicalMDBXStubImporter{native: native, scanner: scanner}, true, files...)
@@ -1145,6 +1146,7 @@ var imageDormantFiles = map[string]string{
 	"AppendImageChunkMDBX":         "image_chunk_mdbx_cgo.go",
 	"AppendVerifiedImageChunkMDBX": "image_chunk_mdbx_cgo.go",
 	"WalkImageSeedsMDBX":           "image_seed_walk_mdbx_cgo.go",
+	"DeriveImageCompleteV1":        "image_complete_law.go",
 }
 
 func imageEntryDormantCensus(t *testing.T, fset *token.FileSet, files []*ast.File, info *types.Info, pkg *types.Package, name string) types.Object {
@@ -1897,14 +1899,30 @@ type DetachedSuffixV1 struct{Entries []DetachedSuffixEntryV1; Cursor AuthorityPo
 type StorageProfileV1 uint8
 type StoragePhaseV1 uint8
 type StorageLifecycleV1 uint8
-const(StorageProfileArchiveV1 StorageProfileV1=2; StorageLifecycleStableV1 StorageLifecycleV1=1; StoragePhaseNoneV1 StoragePhaseV1=1; StoragePhasePruneGCV1 StoragePhaseV1=2)
-type StorageAuthorityV1 struct{Version uint8; ActiveProfile StorageProfileV1; B,U,ActiveGenerationID,NextGenerationID uint64; Phase StoragePhaseV1; Lifecycle StorageLifecycleV1; Cleanup *CleanupV1; SelectedSide *SelectedSideV1; DetachedSuffix *DetachedSuffixV1}
-type TreeAuthorityV1 struct{Authority StorageAuthorityV1; LagGenerationID uint64}
+const(MaxMetadataBytes=1_048_576; StorageProfileArchiveV1 StorageProfileV1=2; StorageLifecycleStableV1 StorageLifecycleV1=1; StorageLifecycleRecoveryRequiredV1 StorageLifecycleV1=2; StoragePhaseNoneV1 StoragePhaseV1=1; StoragePhasePruneGCV1 StoragePhaseV1=2; StoragePhaseReplayV1 StoragePhaseV1=3)
+type ReplayCursorKindV1 uint8
+type ReplayCursorV1 struct{Kind ReplayCursorKindV1; Height uint64; BlockHash [32]byte}
+type RecoveryTargetV1 struct{ChainID,GenesisHash,TipHash [32]byte; TipHeight uint64; CumulativeChainwork [40]byte}
+type ReplayV1 struct{TargetProfile StorageProfileV1; TargetGenerationID uint64; Target RecoveryTargetV1; Cursor ReplayCursorV1}
+type TreeSourceKindV1 uint8
+const TreeSourceImageV1 TreeSourceKindV1=2
+type TreeProgressKindV1 uint8
+const(TreeProgressPartialV1 TreeProgressKindV1=1; TreeProgressCompleteV1 TreeProgressKindV1=2)
+type TreeProgressV1 struct{Kind TreeProgressKindV1; Payload []byte}
+type TreeSourceIntentKindV1 uint8
+const TreeSourceIntentImageV1 TreeSourceIntentKindV1=1
+type TreeSourceIntentV1 struct{Kind TreeSourceIntentKindV1; Payload []byte}
+type StorageAuthorityV1 struct{Version uint8; ActiveProfile StorageProfileV1; B,U,ActiveGenerationID,NextGenerationID uint64; Phase StoragePhaseV1; Lifecycle StorageLifecycleV1; Cleanup *CleanupV1; Replay *ReplayV1; SelectedSide *SelectedSideV1; DetachedSuffix *DetachedSuffixV1}
+type TreeAuthorityV1 struct{Authority StorageAuthorityV1; LagGenerationID,TargetLagGenerationID uint64; SourceKind TreeSourceKindV1; Progress TreeProgressV1; SourceIntent *TreeSourceIntentV1}
+func (TreeAuthorityV1) Encode()([]byte,error){return nil,nil}
 func (*Reader) ReadTreeAuthorityV1()(TreeAuthorityV1,bool,error){return TreeAuthorityV1{},false,nil}
 type TreeTopKindV1 uint8
 const(TreeTopEmptyV1 TreeTopKindV1=iota; TreeTopLeafV1; TreeTopBranchV1)
 type TreeTopV1 struct{Kind TreeTopKindV1; Node *TreeNodeIDV1}
-type RootBindingV1 struct{DatabaseID,ChainID,GenesisHash,RootDigest [32]byte; Endpoint TreeEndpointV1; Assurance TreeAssuranceV1; Top TreeTopV1}
+type RootBindingV1 struct{DatabaseID [32]byte; CommitmentVersion uint8; ChainID,GenesisHash,RootDigest [32]byte; Endpoint TreeEndpointV1; Assurance TreeAssuranceV1; Top TreeTopV1}
+func (RootBindingV1) Encode()([]byte,error){return nil,nil}
+type TreeEvidenceV1 struct{OriginalDatabaseID [32]byte; OriginalCurrentID,OriginalLagID uint64; Payload []byte}
+func (TreeEvidenceV1) Encode()([]byte,error){return nil,nil}
 type TreeAssuranceKindV1 uint8
 const(TreeAssuranceFullHistoryV1 TreeAssuranceKindV1=1; TreeAssuranceImportedBaseV1 TreeAssuranceKindV1=2)
 type TreeOriginalRoleV1 uint8
@@ -1933,7 +1951,7 @@ const PrefixPageExhausted uint8=1
 func (*Reader) ObsoleteGenerationPageV1(uint64,ObsoleteClassV1,[]byte,uint32)(ObsoletePageV1,error){return ObsoletePageV1{},nil}
 type TreeNodeKindV1 uint8
 const(TreeNodeLeafV1 TreeNodeKindV1=1; TreeNodeBranchV1 TreeNodeKindV1=2)
-type TreeNodeIDV1 struct{Kind TreeNodeKindV1; Depth uint16}
+type TreeNodeIDV1 struct{Kind TreeNodeKindV1; RoutingKey [36]byte; Depth uint16; Prefix [36]byte}
 type EntryInventoryRowV1 struct{Source,Artifact,Role,Projection uint8; Generation,Height,Count,IndexCount,Length uint64; Hash [32]byte; Node TreeNodeIDV1; Key []byte; Present bool}
 type EntryInventoryFailureV1 struct{Source,Artifact,Role,Access,Observation uint8; ProjectedHeaderCanonical bool; Generation,Height uint64; Hash [32]byte; Key,Prefix []byte; SourceError error}
 func DecodeTreeNodeKey([]byte)(uint64,TreeNodeIDV1,error){return 0,TreeNodeIDV1{},nil}
