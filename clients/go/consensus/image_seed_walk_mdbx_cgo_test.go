@@ -1015,6 +1015,18 @@ func seedWalkCheckAccountSubstitution(t *testing.T, w *seedWalkWorld) {
 	t.Helper()
 	seedWalkCheckPreflightAccountSwap(t, w)
 	seedWalkCheckInterRoleAccountSwap(t, w)
+	cfgAfter := w.config(seedWalkMinimalLimits(64, 64<<20))
+	aggHold := mdbx.MinReservationLimit - ImageSeedWalkResultBytesV1 - seedWalkMinFrameBytes
+	rtCharges(t, w.owner, aggHold, func() {
+		afterWalkRan := false
+		truth, stage, uErr := w.runInPlanner(t, t.Context(), &cfgAfter, ImageSeedWalkResultBytesV1, func(r *mdbx.Reader, _ ImageSeedWalkOutcomeV1) {
+			afterWalkRan = true
+			seedWalkAssertActiveReader(t, r, w.dbID)
+		}, func(out ImageSeedWalkOutcomeV1, _ mdbx.CommitTruth, _ mdbx.UpdateStage, _ error) {
+			seedWalkAssertAccepted(t, w, out)
+		})
+		logicalMDBXAssert(t, afterWalkRan && truth == mdbx.CommitTruthOld && stage == mdbx.UpdateStagePrewrite && any(uErr) == any(errSeedWalkTestStop), "post-swap accept ran=%v truth=%v stage=%v err=%v", afterWalkRan, truth, stage, uErr)
+	})
 }
 
 func seedWalkCheckPreflightAccountSwap(t *testing.T, w *seedWalkWorld) {
