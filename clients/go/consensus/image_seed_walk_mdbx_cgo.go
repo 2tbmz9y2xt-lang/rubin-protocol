@@ -128,7 +128,7 @@ type imageSeedWalkFault struct {
 
 type imageSeedWalkSession struct {
 	reader         *mdbx.Reader
-	account        *mdbx.OperationAccount
+	account        mdbx.OperationAccount
 	cfg            ImageSeedWalkConfigV1
 	roleFrameBytes uint64
 	budget         imageSeedWalkBudget
@@ -154,20 +154,20 @@ type imageSeedPager struct {
 
 // WalkImageSeedsMDBX walks rank-1 UTXO and rank-8 tree-node pages for CURRENT then LAG over a format-3 Reader using CompareImageSeedRoleV1 with zero database writes (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8; RUBIN_COMPACT_BLOCKS.md Section 10).
 // Caller preconditions: hold at least ImageSeedWalkResultBytesV1 (512 bytes) on account from before WalkImageSeedsMDBX through last use of ImageSeedWalkOutcomeV1, releasing before Tag 4 Replay; hold no outer guard whose lock ctx.Err() could re-enter.
-// Check order: validate non-nil ctx, reader, cfg, LaneOperation account, snapshot cfg, and distinct nonzero generations (ImageSeedWalkOriginDomainV1); validate limits and ImageSeedWalkResultBytesV1 plus role working frame within mdbx.LaneMaxBytes (ImageSeedWalkOriginLimitsV1); poll ctx.Err() (ImageSeedWalkOriginCanceledV1); verify an active format-3 Reader via Reader.MatchesTreeDatabaseIDV1 (ImageSeedWalkOriginNativeV1).
+// Check order: validate non-nil ctx, reader, cfg, and LaneOperation account, snapshot account and cfg by value, and verify distinct nonzero generations (ImageSeedWalkOriginDomainV1); validate limits and ImageSeedWalkResultBytesV1 plus role working frame within mdbx.LaneMaxBytes (ImageSeedWalkOriginLimitsV1); poll ctx.Err() (ImageSeedWalkOriginCanceledV1); verify an active format-3 Reader via Reader.MatchesTreeDatabaseIDV1 (ImageSeedWalkOriginNativeV1).
 // Each role reserves its working frame on account before its first Reader.PrefixPage copy, clears page buffers before refill and on exit, and releases the working frame before the inter-role check and before return (including on error, panic, or runtime.Goexit).
 // Between CURRENT and LAG, polls ctx.Err() (ImageSeedWalkOriginCanceledV1 with ImageSeedRoleLagV1 and ImageSeedWalkStreamNoneV1) then checks remaining cumulative page and entry-page byte budgets before reserving LAG (ImageSeedWalkOriginCapacityV1 with ErrImageSeedWalkBudgetV1).
 // Per-page order: yield buffered rows; return exhausted stream without extra reads; poll ctx.Err(); check cumulative budget; drop prior page, debit budget, and call Reader.PrefixPage; return any native error immediately unwrapped without a post-error ctx.Err() check; poll ctx.Err() before delivering rows; validate stop reason and copy continuation key.
 // Error identity: generation-domain errors return ErrImageSeedCompareDomainV1; account capacity refusals return the unwrapped capacity error; cancellations return unwrapped ctx.Err(); native errors return the exact unwrapped *mdbx.EngineError pointer; mismatches return Mismatch != nil with Err nil.
 // Postconditions: Accepted is true only when both roles match cfg.Expected with distinct fresh *mdbx.TreeNodeIDV1 pointers when EntryCount > 0 (nil when EntryCount == 0); any refusal returns Go-zero Current and Lag and zero retained walk working-frame bytes.
 func WalkImageSeedsMDBX(ctx context.Context, reader *mdbx.Reader, account *mdbx.OperationAccount, cfg *ImageSeedWalkConfigV1) ImageSeedWalkOutcomeV1 {
-	cfgCopy, roleFrameBytes, refused, ok := imageSeedWalkPreflight(ctx, reader, account, cfg)
+	accountCopy, cfgCopy, roleFrameBytes, refused, ok := imageSeedWalkPreflight(ctx, reader, account, cfg)
 	if !ok {
 		return refused
 	}
 	session := imageSeedWalkSession{
 		reader:         reader,
-		account:        account,
+		account:        accountCopy,
 		cfg:            cfgCopy,
 		roleFrameBytes: roleFrameBytes,
 		budget: imageSeedWalkBudget{
@@ -244,21 +244,22 @@ func imageSeedWalkFrameBytes(limits ImageSeedWalkLimitsV1) (uint64, error) {
 	return frame, nil
 }
 
-// imageSeedWalkValidateArgs checks arguments, snapshots cfg, and validates role generations before context or Reader access.
+// imageSeedWalkValidateArgs checks arguments, snapshots account and cfg, and validates role generations before context or Reader access.
 func imageSeedWalkValidateArgs(
 	ctx context.Context,
 	reader *mdbx.Reader,
 	account *mdbx.OperationAccount,
 	cfg *ImageSeedWalkConfigV1,
-) (ImageSeedWalkConfigV1, ImageSeedWalkOutcomeV1, bool) {
+) (mdbx.OperationAccount, ImageSeedWalkConfigV1, ImageSeedWalkOutcomeV1, bool) {
 	if ctx == nil || reader == nil || cfg == nil || !account.IsLaneOperationV1() {
-		return ImageSeedWalkConfigV1{}, imageSeedWalkFailure(ImageSeedWalkOriginDomainV1, 0, ErrImageSeedWalkInputV1), false
+		return mdbx.OperationAccount{}, ImageSeedWalkConfigV1{}, imageSeedWalkFailure(ImageSeedWalkOriginDomainV1, 0, ErrImageSeedWalkInputV1), false
 	}
+	accountCopy := *account
 	cfgCopy := *cfg
 	if !imageSeedWalkValidGenerations(cfgCopy.CurrentGeneration, cfgCopy.LagGeneration) {
-		return ImageSeedWalkConfigV1{}, imageSeedWalkFailure(ImageSeedWalkOriginDomainV1, 0, ErrImageSeedCompareDomainV1), false
+		return mdbx.OperationAccount{}, ImageSeedWalkConfigV1{}, imageSeedWalkFailure(ImageSeedWalkOriginDomainV1, 0, ErrImageSeedCompareDomainV1), false
 	}
-	return cfgCopy, ImageSeedWalkOutcomeV1{}, true
+	return accountCopy, cfgCopy, ImageSeedWalkOutcomeV1{}, true
 }
 
 // imageSeedWalkPreflight runs argument, limit, cancellation, and zero-I/O format-3 Reader checks before any reservation.
@@ -267,22 +268,22 @@ func imageSeedWalkPreflight(
 	reader *mdbx.Reader,
 	account *mdbx.OperationAccount,
 	cfg *ImageSeedWalkConfigV1,
-) (ImageSeedWalkConfigV1, uint64, ImageSeedWalkOutcomeV1, bool) {
-	cfgCopy, refused, ok := imageSeedWalkValidateArgs(ctx, reader, account, cfg)
+) (mdbx.OperationAccount, ImageSeedWalkConfigV1, uint64, ImageSeedWalkOutcomeV1, bool) {
+	accountCopy, cfgCopy, refused, ok := imageSeedWalkValidateArgs(ctx, reader, account, cfg)
 	if !ok {
-		return ImageSeedWalkConfigV1{}, 0, refused, false
+		return mdbx.OperationAccount{}, ImageSeedWalkConfigV1{}, 0, refused, false
 	}
 	roleFrameBytes, err := imageSeedWalkFrameBytes(cfgCopy.Limits)
 	if err != nil {
-		return ImageSeedWalkConfigV1{}, 0, imageSeedWalkFailure(ImageSeedWalkOriginLimitsV1, 0, err), false
+		return mdbx.OperationAccount{}, ImageSeedWalkConfigV1{}, 0, imageSeedWalkFailure(ImageSeedWalkOriginLimitsV1, 0, err), false
 	}
 	if err := ctx.Err(); err != nil {
-		return ImageSeedWalkConfigV1{}, 0, imageSeedWalkFailure(ImageSeedWalkOriginCanceledV1, 0, err), false
+		return mdbx.OperationAccount{}, ImageSeedWalkConfigV1{}, 0, imageSeedWalkFailure(ImageSeedWalkOriginCanceledV1, 0, err), false
 	}
 	if _, err := reader.MatchesTreeDatabaseIDV1([32]byte{}); err != nil {
-		return ImageSeedWalkConfigV1{}, 0, imageSeedWalkFailure(ImageSeedWalkOriginNativeV1, 0, err), false
+		return mdbx.OperationAccount{}, ImageSeedWalkConfigV1{}, 0, imageSeedWalkFailure(ImageSeedWalkOriginNativeV1, 0, err), false
 	}
-	return cfgCopy, roleFrameBytes, ImageSeedWalkOutcomeV1{}, true
+	return accountCopy, cfgCopy, roleFrameBytes, ImageSeedWalkOutcomeV1{}, true
 }
 
 // walkRole reserves one role working frame, runs the role comparison, and releases the frame on exit or unwind.
