@@ -33,6 +33,7 @@ REFINEMENT_STEPS, TEST_COMMON_STEPS = ("openssl", "openssl_pq", "setup_go", "go_
 TEST_DUAL_STEPS, TEST_GO_STEPS = ("rust_toolchain", "rust_cache_identity", "cache_cargo_registry", "cache_rust_target", "rust_fmt", "rust_tests", "rust_clippy", "rust_parity"), ("go_cv_full", "go_cv_pv", "go_fuzz_inventory", "go_mdbx_fixture")
 ROUTE_ENV = {"EVENT_NAME": "${{ github.event_name }}", "REPO_FULL_NAME": "${{ github.repository }}", "EVENT_SHA": "${{ github.sha }}", "PR_BASE_REF": "${{ github.event.pull_request.base.ref }}", "PR_BASE_SHA": "${{ github.event.pull_request.base.sha }}", "PR_HEAD_SHA": "${{ github.event.pull_request.head.sha }}", "PR_HEAD_REPO": "${{ github.event.pull_request.head.repo.full_name }}"}
 ROUTE_WORKFLOWS = ((CI_WORKFLOW, "policy"), (COVERAGE_WORKFLOW, "coverage"), (PERF_WORKFLOW, "runtime-perf"), (CODEQL_WORKFLOW, "classify"), (DEPSUB_WORKFLOW, "dependency-submission"))
+CODEQL_MATRIX = (("go", "autobuild"), ("rust", "none"), ("actions", "none"))
 COV_CONSENSUS_ROW, COV_FIXTURE_ROW = "github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus/tx.go:30.1,35.2 4 3", "github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx/mdbx_fixture_cgo.go:10.1,12.2 1 1"
 COV_MDBX_ROW, COV_MDBX_TEST_ROW = "github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx/reader.go:20.1,25.2 2 1", "github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx/reader_test.go:20.1,25.2 2 1"
 VALID_GO_COV = f"mode: set\n{COV_CONSENSUS_ROW}\n{COV_MDBX_ROW}\n"
@@ -81,6 +82,18 @@ def _parse_finite(tok: str) -> float:
     if not math.isfinite(val):
         raise ValueError(tok)
     return val
+def _unique_json_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise AssertionError("duplicate JSON key")
+    return obj
+def _expected_codeql_matrix() -> list[dict[str, str]]:
+    return [{"language": lang, "build-mode": mode} for lang, mode in CODEQL_MATRIX]
+def _parse_codeql_matrix(raw: str) -> list[dict[str, str]]:
+    doc = json.loads(raw, object_pairs_hook=_unique_json_pairs, parse_constant=_parse_finite, parse_float=_parse_finite)
+    if not isinstance(doc, dict) or set(doc) != {"include"} or not isinstance(doc["include"], list):
+        raise AssertionError(f"unexpected CodeQL matrix payload: {doc!r}")
+    return doc["include"]
 def _pr_route_env(td: str, base_sha: str, event_sha: str, **extra: str) -> dict[str, str]:
     return {**os.environ, "RUNNER_TEMP": td, "EVENT_NAME": "pull_request", "REPO_FULL_NAME": "2tbmz9y2xt-lang/rubin-protocol", "EVENT_SHA": event_sha, "PR_BASE_REF": "main", "PR_BASE_SHA": base_sha, "PR_HEAD_REPO": "2tbmz9y2xt-lang/rubin-protocol", **extra}
 def _commit_broken_pair(repo: Path, base_sha: str, selector_src: str = "raise SystemExit(1)\n") -> tuple[str, str]:
@@ -835,13 +848,13 @@ class GoCiCodeqlAndDepsubCutoverTests(unittest.TestCase):
 
     def test_codeql_workflow_wiring_and_matrix_routing(self) -> None:
         classify, analyze, route_step = self.codeql_doc["jobs"]["classify"], self.codeql_doc["jobs"]["analyze"], _step_by_id(self.codeql_doc, "classify", "go_route")
-        route_s, go_m, dual_m = route_step["run"], [{"language": "go", "build-mode": "autobuild"}, {"language": "actions", "build-mode": "none"}], [{"language": "go", "build-mode": "autobuild"}, {"language": "rust", "build-mode": "none"}, {"language": "actions", "build-mode": "none"}]
+        route_s, full_m = route_step["run"], _expected_codeql_matrix()
         self.assertEqual((LEGACY_SELECTOR_BLOB in route_s, classify["outputs"], route_step["env"], classify["permissions"], classify["steps"][0]["with"]["fetch-depth"], analyze["needs"], analyze["permissions"], analyze["strategy"]["matrix"], _step_by_name(self.codeql_doc, "analyze", "Checkout")["with"]["ref"], [s.get("name") for s in analyze["steps"]]), (True, {"go_only": "${{ steps.go_route.outputs.go_only }}", "base_sha": "${{ steps.go_route.outputs.base_sha }}", "head_sha": "${{ steps.go_route.outputs.head_sha }}", "event_sha": "${{ steps.go_route.outputs.event_sha }}", "matrix": "${{ steps.go_route.outputs.matrix }}"}, ROUTE_ENV, {"contents": "read"}, 0, "classify", {"actions": "read", "contents": "read", "security-events": "write"}, "${{ fromJson(needs.classify.outputs.matrix) }}", "${{ needs.classify.outputs.go_only == 'true' && needs.classify.outputs.head_sha || '' }}", ["Checkout", "Prepare OpenSSL bundle", "Initialize CodeQL", "Autobuild", "Perform CodeQL Analysis"]))
         with tempfile.TemporaryDirectory() as td:
             repo, base_sha, head_go, head_mix, merge_sha = _setup_origin_route_repo(td)
-            for tag, ov, want_rt, want_m in (("go", {"PR_HEAD_SHA": head_go}, ("true", base_sha, head_go, merge_sha), go_m), ("mix", {"PR_HEAD_SHA": head_mix}, ("false", base_sha, head_mix, merge_sha), dual_m), ("push", {"EVENT_NAME": "push", "PR_HEAD_SHA": ""}, ("false", "", merge_sha, merge_sha), dual_m), ("sched", {"EVENT_NAME": "schedule", "PR_HEAD_SHA": ""}, ("false", "", merge_sha, merge_sha), dual_m)):
+            for tag, ov, want_rt in (("go", {"PR_HEAD_SHA": head_go}, ("true", base_sha, head_go, merge_sha)), ("mix", {"PR_HEAD_SHA": head_mix}, ("false", base_sha, head_mix, merge_sha)), ("push", {"EVENT_NAME": "push", "PR_HEAD_SHA": ""}, ("false", "", merge_sha, merge_sha)), ("sched", {"EVENT_NAME": "schedule", "PR_HEAD_SHA": ""}, ("false", "", merge_sha, merge_sha))):
                 out_p = Path(td) / f"{tag}.out"
-                self.assertEqual((_run_bash(route_s, cwd=repo, env=_pr_route_env(td, base_sha, merge_sha, GITHUB_OUTPUT=str(out_p), **ov)).returncode, _route_tuple(kv := _parse_kv_output(out_p)), json.loads(kv["matrix"], parse_constant=_parse_finite, parse_float=_parse_finite)["include"]), (0, want_rt, want_m))
+                self.assertEqual((_run_bash(route_s, cwd=repo, env=_pr_route_env(td, base_sha, merge_sha, GITHUB_OUTPUT=str(out_p), **ov)).returncode, _route_tuple(kv := _parse_kv_output(out_p)), _parse_codeql_matrix(kv["matrix"])), (0, want_rt, full_m))
 
     def test_depsub_workflow_wiring_and_snapshot_routing(self) -> None:
         job = self.depsub_doc["jobs"]["dependency-submission"]
@@ -883,7 +896,11 @@ class GoCiCodeqlAndDepsubCutoverTests(unittest.TestCase):
                         _git(repo, "checkout", "--detach", "-q", merge_sha)
                         out_f = Path(td) / f"{wf_path.stem}_dual_{idx}.out"
                         proc = _run_bash(script, cwd=repo, env=_pr_route_env(td, base_sha, merge_sha, GITHUB_OUTPUT=str(out_f), **ov))
-                        self.assertEqual((proc.returncode, _route_tuple(_parse_kv_output(out_f)) if out_f.exists() else None), (0, want_rt), f"{wf_path.name}[{idx}]: {proc.stderr}")
+                        self.assertEqual((proc.returncode, out_f.exists()), (0, True), f"{wf_path.name}[{idx}]: {proc.stderr}")
+                        kv = _parse_kv_output(out_f)
+                        self.assertEqual(_route_tuple(kv), want_rt, f"{wf_path.name}[{idx}]: {proc.stderr}")
+                        if wf_path == CODEQL_WORKFLOW:
+                            self.assertEqual(_parse_codeql_matrix(kv["matrix"]), _expected_codeql_matrix(), f"{wf_path.name}[{idx}]")
                 for idx, bad in enumerate(bad_cases):
                     with self.subTest(workflow=wf_path.name, bad=idx):
                         _git(repo, "checkout", "--detach", "-q", merge_sha)
@@ -904,7 +921,7 @@ class GoCiCodeqlAndDepsubCutoverTests(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, f"{wf_path.name}: {proc.stderr}")
                 kvs[wf_path.stem] = _parse_kv_output(out_f)
             dep = kvs["dependency-submission"]
-            self.assertEqual(([_route_tuple(kvs[p.stem]) for p, _ in ROUTE_WORKFLOWS], json.loads(kvs["codeql"]["matrix"], parse_constant=_parse_finite, parse_float=_parse_finite)["include"], dep["detectors_categories"], dep["correlator"], dep["fail_on_empty"], dep["snapshot_sha"], dep["snapshot_ref"]), ([("false", base_sha, head_go, merge_sha)] * 5, [{"language": "go", "build-mode": "autobuild"}, {"language": "rust", "build-mode": "none"}, {"language": "actions", "build-mode": "none"}], "Cargo,GoMod", "repo-manifests", "false", "", ""))
+            self.assertEqual(([_route_tuple(kvs[p.stem]) for p, _ in ROUTE_WORKFLOWS], _parse_codeql_matrix(kvs["codeql"]["matrix"]), dep["detectors_categories"], dep["correlator"], dep["fail_on_empty"], dep["snapshot_sha"], dep["snapshot_ref"]), ([("false", base_sha, head_go, merge_sha)] * 5, _expected_codeql_matrix(), "Cargo,GoMod", "repo-manifests", "false", "", ""))
 
 
 if __name__ == "__main__":

@@ -51,7 +51,7 @@ jobs:
             fi
           fi
 
-          if [[ "${go_only}" == "true" ]]; then matrix='{"include":[{"language":"go","build-mode":"autobuild"},{"language":"actions","build-mode":"none"}]}'; else matrix='{"include":[{"language":"go","build-mode":"autobuild"},{"language":"rust","build-mode":"none"},{"language":"actions","build-mode":"none"}]}'; fi
+          matrix='{"include":[{"language":"go","build-mode":"autobuild"},{"language":"rust","build-mode":"none"},{"language":"actions","build-mode":"none"}]}'
           printf 'go_only=%s\nbase_sha=%s\nhead_sha=%s\nevent_sha=%s\nmatrix=%s\n' "${go_only}" "${base_sha}" "${head_sha}" "${event_sha}" "${matrix}" >> "${GITHUB_OUTPUT}"
 
   analyze:
