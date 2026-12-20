@@ -28,6 +28,9 @@ type imageCompleteEntryFixture struct {
 }
 
 type imageCompletePathFixture struct {
+	tipHeight   uint64
+	baseHeight  uint64
+	chainID     [32]byte
 	genesisHash [32]byte
 	pinHash100  [32]byte
 	baseHash    [32]byte
@@ -46,16 +49,20 @@ type imageCompleteLengthSpec struct {
 }
 
 type imageCompleteFixtureSpec struct {
-	count       int
-	profile     mdbx.StorageProfileV1
-	replacement bool
-	mode        ImageReplacementModeV1
-	qPtr        *uint64
-	pinHeight   uint64
-	dest        ImageDestinationV1
-	nextGen     uint64
-	releaseByte byte
-	excluded    *mdbx.InvalidBranchV1
+	count         int
+	entries       []UTXOImageEntry
+	genesisBase   bool
+	tipHeight     uint64
+	activeProfile mdbx.StorageProfileV1
+	profile       mdbx.StorageProfileV1
+	replacement   bool
+	mode          ImageReplacementModeV1
+	qPtr          *uint64
+	pinHeight     uint64
+	dest          ImageDestinationV1
+	nextGen       uint64
+	releaseByte   byte
+	excluded      *mdbx.InvalidBranchV1
 }
 
 type imageCompleteFixture struct {
@@ -196,24 +203,20 @@ func imageCompleteCloneFrontier(f ImageFrontierStateV1) ImageFrontierStateV1 {
 	return ImageFrontierStateV1{LeafDigest: f.LeafDigest, Levels: slices.Clone(f.Levels)}
 }
 
-func imageCompleteIndependentSubsidy720() *big.Int {
+func imageCompleteIndependentSubsidy(baseHeight uint64) *big.Int {
 	ag, step := new(big.Int), new(big.Int)
-	for h := uint64(1); h <= 720; h++ {
+	for h := uint64(1); h <= baseHeight; h++ {
 		ag.Add(ag, step.SetUint64(BlockSubsidyBig(h, ag)))
 	}
 	return ag
 }
 
-func buildImageCompleteEntries(t *testing.T, count int) imageCompleteEntryFixture {
+func buildImageCompleteEntryFixture(t *testing.T, entries []UTXOImageEntry) imageCompleteEntryFixture {
 	t.Helper()
-	entries := make([]UTXOImageEntry, count)
-	utxoMap := make(map[Outpoint]UtxoEntry, count)
+	utxoMap := make(map[Outpoint]UtxoEntry, len(entries))
 	f := NewImageFrontierV1()
 	leaves, branches := 0, 0
-	for i := range count {
-		tx0 := byte(1 + 80*(i/2))
-		e := testP2PKEntry(Outpoint{Txid: [32]byte{0: tx0}, Vout: uint32(i % 2)}, SUITE_ID_ML_DSA_87, 10, 1, false)
-		entries[i] = e
+	for i, e := range entries {
 		utxoMap[e.Outpoint] = e.Entry
 		deltas, err := f.PushStateEntryBytes(logicalStateEntryBytes(e.Outpoint, e.Entry))
 		if err != nil {
@@ -227,6 +230,52 @@ func buildImageCompleteEntries(t *testing.T, count int) imageCompleteEntryFixtur
 	}
 	leaves, branches = countImageCompleteDeltas(finalDeltas, leaves, branches)
 	return verifyImageCompleteEntries(t, entries, utxoMap, f, root, leaves, branches)
+}
+
+func buildImageCompleteEntries(t *testing.T, count int) imageCompleteEntryFixture {
+	t.Helper()
+	entries := make([]UTXOImageEntry, count)
+	for i := range count {
+		tx0 := byte(1 + 80*(i/2))
+		entries[i] = testP2PKEntry(Outpoint{Txid: [32]byte{0: tx0}, Vout: uint32(i % 2)}, SUITE_ID_ML_DSA_87, 10, 1, false)
+	}
+	return buildImageCompleteEntryFixture(t, entries)
+}
+
+func buildImageCompleteGenesisEntries(t *testing.T) imageCompleteEntryFixture {
+	t.Helper()
+	genesis := initial148Hex(t, initial148GenesisBlockHex)
+	if len(genesis) != 298 {
+		t.Fatalf("genesis block length = %d, want 298", len(genesis))
+	}
+	tx, _, _, consumed, err := ParseTx(genesis[149:])
+	if err != nil || consumed != 149 || len(tx.Outputs) == 0 || len(tx.Outputs[0].CovenantData) != 33 {
+		t.Fatalf("genesis coinbase shape invalid: err=%v consumed=%d", err, consumed)
+	}
+	entry := UTXOImageEntry{
+		Outpoint: Outpoint{Txid: initial148Array(t, initial148GenesisTxidHex), Vout: 0},
+		Entry: UtxoEntry{
+			Value: tx.Outputs[0].Value, CovenantType: tx.Outputs[0].CovenantType,
+			CovenantData: tx.Outputs[0].CovenantData, CreatedByCoinbase: true,
+		},
+	}
+	fx := buildImageCompleteEntryFixture(t, []UTXOImageEntry{entry})
+	wantRoot := initial148Array(t, initial148GenesisRootHex)
+	if !allImageChecks(fx.root == wantRoot, fx.entryCount == 1, fx.logicalBytes == 89, fx.top.Kind == mdbx.TreeTopLeafV1) {
+		t.Fatalf("genesis entry oracle mismatch: count=%d bytes=%d top=%d root=%x", fx.entryCount, fx.logicalBytes, fx.top.Kind, fx.root)
+	}
+	return fx
+}
+
+func selectImageCompleteEntries(t *testing.T, spec imageCompleteFixtureSpec) imageCompleteEntryFixture {
+	t.Helper()
+	if spec.genesisBase {
+		return buildImageCompleteGenesisEntries(t)
+	}
+	if spec.entries != nil {
+		return buildImageCompleteEntryFixture(t, spec.entries)
+	}
+	return buildImageCompleteEntries(t, spec.count)
 }
 
 func countImageCompleteDeltas(deltas []ImageTreeNodeDeltaV1, leaves, branches int) (int, int) {
@@ -271,32 +320,68 @@ func verifyImageCompleteEntryStats(t *testing.T, count int, logicalBytes uint64,
 	wantByCount := map[int][4]uint64{
 		0: {0, 0, 0, uint64(mdbx.TreeTopEmptyV1)},
 		1: {89, 1, 0, uint64(mdbx.TreeTopLeafV1)},
+		3: {267, 3, 2, uint64(mdbx.TreeTopBranchV1)},
 		6: {534, 6, 5, uint64(mdbx.TreeTopBranchV1)},
 	}
-	want := wantByCount[count]
-	if !allImageChecks(logicalBytes == want[0], uint64(leaves) == want[1], uint64(branches) == want[2], uint64(topKind) == want[3]) {
+	want, ok := wantByCount[count]
+	if !allImageChecks(ok, logicalBytes == want[0], uint64(leaves) == want[1], uint64(branches) == want[2], uint64(topKind) == want[3]) {
 		t.Fatalf("entry stats for count %d: bytes=%d leaves=%d branches=%d top=%d", count, logicalBytes, leaves, branches, topKind)
 	}
 }
 
-func buildImageCompletePath(t *testing.T, utxoRoot [32]byte) imageCompletePathFixture {
+func buildImageCompletePath(t *testing.T, tipHeight uint64, utxoRoot [32]byte) imageCompletePathFixture {
 	t.Helper()
-	genRaw := initial148Hex(t, initial148GenesisBlockHex)[:Initial148HeaderBytes]
+	genBlock := initial148Hex(t, initial148GenesisBlockHex)
+	if len(genBlock) != 298 {
+		t.Fatalf("genesis block length = %d, want 298", len(genBlock))
+	}
+	genRaw := genBlock[:Initial148HeaderBytes]
 	genHdr, err := ParseInitial148HeaderBytes(genRaw)
 	genHash, hErr := Initial148BlockHash(genRaw)
 	work0, wErr := WorkFromTarget(genHdr.Target)
-	baseH, bErr := ImageBaseHeightV1(15840)
-	if !allImageChecks(err == nil, hErr == nil, wErr == nil, bErr == nil, Initial148PowCheck(genRaw, genHdr.Target) == nil, baseH == 720) {
-		t.Fatalf("genesis path setup failed: %v / %v / %v / %v / %d", err, hErr, wErr, bErr, baseH)
+	baseH, bErr := ImageBaseHeightV1(tipHeight)
+	var preimage [16 + 298]byte
+	copy(preimage[:16], "RUBIN-GENESIS-v1")
+	copy(preimage[16:], genBlock)
+	chainID := sha3.Sum256(preimage[:])
+	wantChainID := initial148Array(t, "a0843219272b9068c0318fd1ba86c17ce1a119c69dbeb5d9f7d1a88dfeb4c039")
+	ctxErr := replayEntryContext148(PublishedGenesisContextV1{ChainID: chainID, GenesisHash: genHash, Published: genBlock})
+	wantBase := uint64(720)
+	if tipHeight == 15120 {
+		wantBase = 0
 	}
-	return chainImageCompletePath(t, genHdr, genHash, utxoRoot, work0)
+	if !allImageChecks(err == nil, hErr == nil, wErr == nil, bErr == nil, ctxErr == nil, chainID == wantChainID, genHash == initial148Array(t, initial148GenesisHashHex), Initial148PowCheck(genRaw, genHdr.Target) == nil, baseH == wantBase) {
+		t.Fatalf("genesis path setup failed: %v / %v / %v / %v / %v / %d", err, hErr, wErr, bErr, ctxErr, baseH)
+	}
+	return chainImageCompletePath(t, tipHeight, baseH, chainID, genHdr, genHash, utxoRoot, work0)
 }
 
-func stepImageCompletePathHeader(t *testing.T, genHdr Initial148Header, prev, utxoRoot [32]byte, h uint64) ([32]byte, *big.Int) {
+func checkImageCompleteHeaderSchedule(t *testing.T, ring, window []uint64, target [32]byte, h, ts uint64) {
+	t.Helper()
+	var prev11 [11]uint64
+	k := int(min(h, 11))
+	for i := range k {
+		prev11[i] = ring[(h-1-uint64(i))%WINDOW_SIZE]
+	}
+	if err := validateTimestampRules(ts, h, prev11[:k]); err != nil {
+		t.Fatalf("timestamp rules at height %d failed: %v", h, err)
+	}
+	if h%WINDOW_SIZE == 0 {
+		for i := uint64(0); i < WINDOW_SIZE; i++ {
+			window[i] = ring[(h-WINDOW_SIZE+i)%WINDOW_SIZE]
+		}
+		gotTarget, err := ReplayExpectedTargetV1(h, target, window)
+		if err != nil || gotTarget != target {
+			t.Fatalf("retarget at height %d failed: err=%v target=%x", h, err, gotTarget)
+		}
+	}
+}
+
+func stepImageCompletePathHeader(t *testing.T, genHdr Initial148Header, prev, utxoRoot [32]byte, h, ts uint64) ([32]byte, *big.Int) {
 	t.Helper()
 	raw := initial148BlockHeaderBytes(initial148BlockHead{
 		version: genHdr.Version, parent: prev, merkle: genHdr.MerkleRoot,
-		target: genHdr.Target, root: utxoRoot, timestamp: genHdr.Timestamp + h, nonce: h,
+		target: genHdr.Target, root: utxoRoot, timestamp: ts, nonce: h,
 	})
 	parsed, pErr := ParseInitial148HeaderBytes(raw)
 	hash, hErr := Initial148BlockHash(raw)
@@ -307,36 +392,48 @@ func stepImageCompletePathHeader(t *testing.T, genHdr Initial148Header, prev, ut
 	return hash, w
 }
 
-func chainImageCompletePath(t *testing.T, genHdr Initial148Header, genHash, utxoRoot [32]byte, work0 *big.Int) imageCompletePathFixture {
+func chainImageCompletePath(t *testing.T, tipHeight, baseHeight uint64, chainID [32]byte, genHdr Initial148Header, genHash, utxoRoot [32]byte, work0 *big.Int) imageCompletePathFixture {
 	t.Helper()
 	prev, cum := genHash, new(big.Int).Set(work0)
+	ring, window := make([]uint64, WINDOW_SIZE), make([]uint64, WINDOW_SIZE)
+	ring[0] = genHdr.Timestamp
 	var pin100, baseHash, tipHash [32]byte
 	var baseWork, tipWork [40]byte
-	for h := uint64(1); h <= 15840; h++ {
-		hash, w := stepImageCompletePathHeader(t, genHdr, prev, utxoRoot, h)
+	if baseHeight == 0 {
+		baseHash, baseWork = genHash, imageCompleteWork40FromBig(cum)
+	}
+	for h := uint64(1); h <= tipHeight; h++ {
+		ts := genHdr.Timestamp + 121*h
+		checkImageCompleteHeaderSchedule(t, ring, window, genHdr.Target, h, ts)
+		hash, w := stepImageCompletePathHeader(t, genHdr, prev, utxoRoot, h, ts)
 		cum.Add(cum, w)
-		prev = hash
-		switch h {
-		case 100:
+		prev, ring[h%WINDOW_SIZE] = hash, ts
+		if h == 100 {
 			pin100 = hash
-		case 720:
+		}
+		if h == baseHeight {
 			baseHash, baseWork = hash, imageCompleteWork40FromBig(cum)
-		case 15840:
+		}
+		if h == tipHeight {
 			tipHash, tipWork = hash, imageCompleteWork40FromBig(cum)
 		}
 	}
-	return finishImageCompletePath(t, genHash, pin100, baseHash, tipHash, baseWork, tipWork, cum)
+	return finishImageCompletePath(t, tipHeight, baseHeight, chainID, genHash, pin100, baseHash, tipHash, baseWork, tipWork, cum)
 }
 
-func finishImageCompletePath(t *testing.T, genHash, pin100, baseHash, tipHash [32]byte, baseWork, tipWork [40]byte, cum *big.Int) imageCompletePathFixture {
+func finishImageCompletePath(t *testing.T, tipHeight, baseHeight uint64, chainID, genHash, pin100, baseHash, tipHash [32]byte, baseWork, tipWork [40]byte, cum *big.Int) imageCompletePathFixture {
 	t.Helper()
-	indSupply := imageCompleteIndependentSubsidy720()
-	gotSupply, err := ImageAfterBaseSupplyV1(720)
+	indSupply := imageCompleteIndependentSubsidy(baseHeight)
+	gotSupply, err := ImageAfterBaseSupplyV1(baseHeight)
 	wantSupply := big.NewInt(3363409724476)
-	if !allImageChecks(err == nil, indSupply.Cmp(wantSupply) == 0, gotSupply.Cmp(wantSupply) == 0, cum.Uint64() == 15841, baseWork == imageCompleteWork40FromUint64(721)) {
-		t.Fatalf("path invariants failed: supply=%v/%v work=%v", indSupply, gotSupply, cum)
+	if baseHeight == 0 {
+		wantSupply = big.NewInt(0)
+	}
+	if !allImageChecks(err == nil, indSupply.Cmp(wantSupply) == 0, gotSupply.Cmp(wantSupply) == 0, cum.Uint64() == tipHeight+1, baseWork == imageCompleteWork40FromUint64(baseHeight+1), tipWork == imageCompleteWork40FromUint64(tipHeight+1)) {
+		t.Fatalf("path invariants failed: base=%d tip=%d supply=%v/%v work=%v", baseHeight, tipHeight, indSupply, gotSupply, cum)
 	}
 	return imageCompletePathFixture{
+		tipHeight: tipHeight, baseHeight: baseHeight, chainID: chainID,
 		genesisHash: genHash, pinHash100: pin100, baseHash: baseHash, tipHash: tipHash,
 		baseWork: baseWork, tipWork: tipWork, afterSupply: gotSupply,
 	}
@@ -349,18 +446,43 @@ func imageCompleteDefaultSpec(count int, profile mdbx.StorageProfileV1) imageCom
 		qPtr = &q
 	}
 	return imageCompleteFixtureSpec{
-		count: count, profile: profile, replacement: false, mode: ImageReplacementNoneV1,
+		count: count, tipHeight: 15840, activeProfile: mdbx.StorageProfilePrunedV1,
+		profile: profile, replacement: false, mode: ImageReplacementNoneV1,
 		qPtr: qPtr, pinHeight: 100,
 		dest:    ImageDestinationV1{DatabaseID: testHashByte(0x33), ActiveCurrentID: 1, ActiveLagID: 2, TargetCurrentID: 3, TargetLagID: 4},
 		nextGen: 5, releaseByte: 0x55,
 	}
 }
 
+func imageCompleteGenesisSpec(profile mdbx.StorageProfileV1) imageCompleteFixtureSpec {
+	spec := imageCompleteDefaultSpec(1, profile)
+	spec.genesisBase, spec.tipHeight, spec.activeProfile = true, 15120, profile
+	if profile == mdbx.StorageProfileArchiveV1 {
+		q := uint64(1)
+		spec.qPtr = &q
+	}
+	return spec
+}
+
+func normalizeImageCompleteSpec(spec imageCompleteFixtureSpec) imageCompleteFixtureSpec {
+	if spec.activeProfile == 0 {
+		spec.activeProfile = mdbx.StorageProfilePrunedV1
+	}
+	if spec.tipHeight == 0 {
+		if spec.genesisBase {
+			spec.tipHeight = 15120
+		} else {
+			spec.tipHeight = 15840
+		}
+	}
+	return spec
+}
+
 func imageCompletePinHash(p imageCompletePathFixture, pinHeight uint64) [32]byte {
 	switch pinHeight {
-	case 720:
+	case p.baseHeight:
 		return p.baseHash
-	case 15840:
+	case p.tipHeight:
 		return p.tipHash
 	default:
 		return p.pinHash100
@@ -369,16 +491,18 @@ func imageCompletePinHash(p imageCompletePathFixture, pinHeight uint64) [32]byte
 
 func buildImageCompleteFixture(t *testing.T, spec imageCompleteFixtureSpec) imageCompleteFixture {
 	t.Helper()
-	entries := buildImageCompleteEntries(t, spec.count)
-	path := buildImageCompletePath(t, entries.root)
+	spec = normalizeImageCompleteSpec(spec)
+	entries := selectImageCompleteEntries(t, spec)
+	path := buildImageCompletePath(t, spec.tipHeight, entries.root)
 	intent := testValidImageSourceIntent(spec.profile, spec.replacement, spec.mode)
 	intent.DatabaseID = spec.dest.DatabaseID
+	intent.Context.ChainID, intent.Target.ChainID = path.chainID, path.chainID
 	intent.Context.GenesisHash, intent.Target.GenesisHash = path.genesisHash, path.genesisHash
 	intent.Context.ReleasePinDigest = testHashByte(spec.releaseByte)
 	intent.Context.PinHeight, intent.Context.PinBlockHash = spec.pinHeight, imageCompletePinHash(path, spec.pinHeight)
 	intent.Context.MinChainWork = path.tipWork
-	intent.Target.TipHeight, intent.Target.TipHash, intent.Target.CumulativeChainwork = 15840, path.tipHash, path.tipWork
-	intent.Base = ImageBaseV1{Height: 720, BlockHash: path.baseHash, UTXORoot: entries.root}
+	intent.Target.TipHeight, intent.Target.TipHash, intent.Target.CumulativeChainwork = path.tipHeight, path.tipHash, path.tipWork
+	intent.Base = ImageBaseV1{Height: path.baseHeight, BlockHash: path.baseHash, UTXORoot: entries.root}
 	return assembleImageCompleteFixture(t, spec, entries, path, intent)
 }
 
@@ -390,6 +514,7 @@ func assembleImageCompleteFixture(t *testing.T, spec imageCompleteFixtureSpec, e
 	cp.LastKey, cp.Frontier, cp.RightEdge = imageCompleteCloneKeyPtr(entries.lastKey), imageCompleteCloneFrontier(entries.frontier), nil
 	partCPBytes, err := cp.Encode()
 	tree := testReplayTreeForCheckpoint(cp)
+	tree.Authority.ActiveProfile = spec.activeProfile
 	tree.Authority.NextGenerationID = spec.nextGen
 	tree.Authority.ExcludedInvalidBranch = spec.excluded
 	oldRaw, oErr := EncodeImageAuthorityEnvelopeV1(tree, cp, !spec.replacement)
@@ -416,7 +541,7 @@ func buildImageCompleteOracle(t *testing.T, spec imageCompleteFixtureSpec, entri
 	wantCur := buildImageCompleteOracleBinding(t, cp.OriginalSourceIntent, spec.dest, path.baseWork, entries.top, evID, mdbx.TreeOriginalCurrentV1)
 	wantLag := buildImageCompleteOracleBinding(t, cp.OriginalSourceIntent, spec.dest, path.baseWork, entries.top, evID, mdbx.TreeOriginalLagV1)
 	return imageCompleteFixture{
-		entries: entries, path: path, spec: spec, input: buildImageCompleteInput(spec, entries, path, cp.OriginalSourceIntent, stored),
+		entries: entries, path: path, spec: spec, input: buildImageCompleteInput(t, spec, entries, path, cp.OriginalSourceIntent, stored),
 		oldRaw: oldRaw, partCPBytes: partCPBytes, compCPBytes: compCPBytes,
 		wantAuth: wantAuth, wantEv: wantEv, wantEvID: evID, wantCurBind: wantCur, wantLagBind: wantLag, wantComplete: compCP,
 	}
@@ -440,7 +565,23 @@ func buildImageCompleteOracleBinding(t *testing.T, intent ImageSourceIntentV1, d
 	return raw
 }
 
-func buildImageCompleteInput(spec imageCompleteFixtureSpec, entries imageCompleteEntryFixture, path imageCompletePathFixture, intent ImageSourceIntentV1, stored mdbx.TreeAuthorityV1) ImageCompleteInputV1 {
+func assertImageCompleteWalkBudget(t *testing.T, entryCount uint64, limits ImageSeedWalkLimitsV1) {
+	t.Helper()
+	entryPages, nodePages := uint64(1), uint64(1)
+	if entryCount > 1 {
+		entryPages, nodePages = entryCount, 2*entryCount-1
+	}
+	minPages := 2 * (entryPages + nodePages)
+	minBytes := 2 * (entryPages*65_604 + nodePages*186)
+	if _, err := imageSeedWalkFrameBytes(limits); err != nil || limits.MaxTotalPages < minPages || limits.MaxReadBytes < minBytes {
+		t.Fatalf("walk limits insufficient for %d entries: err=%v pages=%d<%d bytes=%d<%d", entryCount, err, limits.MaxTotalPages, minPages, limits.MaxReadBytes, minBytes)
+	}
+}
+
+func buildImageCompleteInput(t *testing.T, spec imageCompleteFixtureSpec, entries imageCompleteEntryFixture, path imageCompletePathFixture, intent ImageSourceIntentV1, stored mdbx.TreeAuthorityV1) ImageCompleteInputV1 {
+	t.Helper()
+	limits := seedWalkMinimalLimits(64, 64<<20)
+	assertImageCompleteWalkBudget(t, entries.entryCount, limits)
 	var outer *ImageSourceIntentV1
 	if spec.replacement {
 		copyIntent := intent
@@ -458,7 +599,7 @@ func buildImageCompleteInput(spec imageCompleteFixtureSpec, entries imageComplet
 		WalkRequest: ImageSeedWalkConfigV1{
 			CurrentGeneration: spec.dest.TargetCurrentID, LagGeneration: spec.dest.TargetLagID,
 			Expected: ImageSeedExpectedV1{UTXORoot: entries.root, EntryCount: entries.entryCount, LogicalBytes: entries.logicalBytes},
-			Limits:   seedWalkMinimalLimits(16, 1<<20),
+			Limits:   limits,
 		},
 		WalkOutcome: ImageSeedWalkOutcomeV1{
 			Accepted: true, Origin: ImageSeedWalkOriginNoneV1,
@@ -657,7 +798,7 @@ func assertImageCompleteRoleBindings(t *testing.T, fx imageCompleteFixture, got 
 
 func assertImageCompleteEndpointsAndHeaders(t *testing.T, fx imageCompleteFixture, got ImageCompleteDerivedV1, cur, lag mdbx.RootBindingV1) {
 	t.Helper()
-	wantEp := mdbx.TreeEndpointV1{Kind: mdbx.TreeEndpointAppliedV1, Height: 720, BlockHash: fx.path.baseHash, CumulativeChainwork: fx.path.baseWork}
+	wantEp := mdbx.TreeEndpointV1{Kind: mdbx.TreeEndpointAppliedV1, Height: fx.path.baseHeight, BlockHash: fx.path.baseHash, CumulativeChainwork: fx.path.baseWork}
 	if cur.Endpoint != wantEp {
 		t.Fatalf("CURRENT endpoint mismatch: got %+v want %+v", cur.Endpoint, wantEp)
 	}
@@ -694,6 +835,7 @@ func assertImageCompleteDecodedAuthority(t *testing.T, fx imageCompleteFixture, 
 		t.Fatalf("decoded COMPLETE authority/checkpoint mismatch: %v / %v", tErr, cErr)
 	}
 	if !allImageChecks(
+		gotTree.Authority.ActiveProfile == fx.spec.activeProfile,
 		gotTree.Progress.Kind == mdbx.TreeProgressCompleteV1,
 		gotTree.Authority.Replay.Cursor == (mdbx.ReplayCursorV1{}),
 		(gotTree.SourceIntent != nil) == (!fx.spec.replacement),
@@ -704,7 +846,7 @@ func assertImageCompleteDecodedAuthority(t *testing.T, fx imageCompleteFixture, 
 		gotTree.Authority.NextGenerationID == fx.spec.nextGen,
 		reflect.DeepEqual(gotTree.Authority.ExcludedInvalidBranch, fx.spec.excluded),
 	) {
-		t.Fatalf("decoded COMPLETE envelope fields invalid: kind=%d carrier=%t", gotTree.Progress.Kind, gotTree.SourceIntent != nil)
+		t.Fatalf("decoded COMPLETE envelope fields invalid: active=%d kind=%d carrier=%t", gotTree.Authority.ActiveProfile, gotTree.Progress.Kind, gotTree.SourceIntent != nil)
 	}
 	assertImageCompleteIntentOffsetsAndLengths(t, fx, got, gotTree.Progress.Payload, lens)
 }
@@ -714,10 +856,10 @@ func assertImageCompleteIntentOffsetsAndLengths(t *testing.T, fx imageCompleteFi
 	intentRaw := cpRaw[3:467]
 	var wantTip [80]byte
 	copy(wantTip[0:32], fx.path.tipHash[:])
-	binary.BigEndian.PutUint64(wantTip[32:40], 15840)
+	binary.BigEndian.PutUint64(wantTip[32:40], fx.path.tipHeight)
 	copy(wantTip[40:80], fx.path.tipWork[:])
 	var wantBase [72]byte
-	binary.BigEndian.PutUint64(wantBase[0:8], 720)
+	binary.BigEndian.PutUint64(wantBase[0:8], fx.path.baseHeight)
 	copy(wantBase[8:40], fx.path.baseHash[:])
 	copy(wantBase[40:72], fx.entries.root[:])
 	if !bytes.Equal(intentRaw[312:392], wantTip[:]) || !bytes.Equal(intentRaw[392:464], wantBase[:]) {
@@ -766,6 +908,17 @@ func assertImageCompleteRefused(t *testing.T, in ImageCompleteInputV1, wantKind 
 	assertImageCompleteInputPreserved(t, before, in)
 }
 
+func runImageCompletePositiveFixture(t *testing.T, fx imageCompleteFixture, lens imageCompleteLengthSpec) {
+	t.Helper()
+	if fx.input.StoredAuthority.Authority.ActiveProfile != fx.spec.activeProfile {
+		t.Fatalf("stored active profile = %d, want %d", fx.input.StoredAuthority.Authority.ActiveProfile, fx.spec.activeProfile)
+	}
+	before := snapshotImageCompleteInput(fx.input)
+	got, err := DeriveImageCompleteV1(fx.input)
+	assertImageCompleteSuccess(t, fx, got, err, lens)
+	assertImageCompleteInputPreserved(t, before, fx.input)
+}
+
 func TestImageCompleteLawPruned(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -783,33 +936,43 @@ func TestImageCompleteLawPruned(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			spec := imageCompleteDefaultSpec(tc.count, mdbx.StorageProfilePrunedV1)
 			spec.pinHeight = tc.pinHeight
-			fx := buildImageCompleteFixture(t, spec)
-			before := snapshotImageCompleteInput(fx.input)
-			got, err := DeriveImageCompleteV1(fx.input)
-			assertImageCompleteSuccess(t, fx, got, err, tc.lens)
-			assertImageCompleteInputPreserved(t, before, fx.input)
+			runImageCompletePositiveFixture(t, buildImageCompleteFixture(t, spec), tc.lens)
 		})
 	}
+	t.Run("high_prefix_branch", func(t *testing.T) {
+		spec := imageCompleteDefaultSpec(3, mdbx.StorageProfilePrunedV1)
+		spec.entries = seedWalkHighPrefixEntries()
+		fx := buildImageCompleteFixture(t, spec)
+		if fx.entries.top.Kind != mdbx.TreeTopBranchV1 || fx.entries.top.Node == nil || fx.entries.top.Node.Depth != 1 || fx.entries.top.Node.Prefix != ([36]byte{0x80}) {
+			t.Fatalf("high-prefix top mismatch: %+v", fx.entries.top)
+		}
+		runImageCompletePositiveFixture(t, fx, imageCompleteLengthSpec{691, 731, 1381, 1421, 1474})
+	})
+	t.Run("genesis_base_h15120", func(t *testing.T) {
+		fx := buildImageCompleteFixture(t, imageCompleteGenesisSpec(mdbx.StorageProfilePrunedV1))
+		runImageCompletePositiveFixture(t, fx, imageCompleteLengthSpec{619, 659, 1309, 1349, 1402})
+	})
 }
 
 func TestImageCompleteLawArchive(t *testing.T) {
 	cases := []struct {
-		name  string
-		count int
-		lens  imageCompleteLengthSpec
+		name string
+		spec imageCompleteFixtureSpec
+		lens imageCompleteLengthSpec
 	}{
-		{"count_0", 0, imageCompleteLengthSpec{557, 597, 1247, 1287, 1340}},
-		{"count_1", 1, imageCompleteLengthSpec{627, 667, 1317, 1357, 1410}},
-		{"count_6", 6, imageCompleteLengthSpec{771, 811, 1461, 1501, 1554}},
+		{"count_0", imageCompleteDefaultSpec(0, mdbx.StorageProfileArchiveV1), imageCompleteLengthSpec{557, 597, 1247, 1287, 1340}},
+		{"count_1", imageCompleteDefaultSpec(1, mdbx.StorageProfileArchiveV1), imageCompleteLengthSpec{627, 667, 1317, 1357, 1410}},
+		{"count_6", imageCompleteDefaultSpec(6, mdbx.StorageProfileArchiveV1), imageCompleteLengthSpec{771, 811, 1461, 1501, 1554}},
+		{"active_archive_first_install", func() imageCompleteFixtureSpec {
+			s := imageCompleteDefaultSpec(6, mdbx.StorageProfileArchiveV1)
+			s.activeProfile = mdbx.StorageProfileArchiveV1
+			return s
+		}(), imageCompleteLengthSpec{771, 811, 1461, 1501, 1554}},
+		{"genesis_base_h15120_q1", imageCompleteGenesisSpec(mdbx.StorageProfileArchiveV1), imageCompleteLengthSpec{627, 667, 1317, 1357, 1410}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			spec := imageCompleteDefaultSpec(tc.count, mdbx.StorageProfileArchiveV1)
-			fx := buildImageCompleteFixture(t, spec)
-			before := snapshotImageCompleteInput(fx.input)
-			got, err := DeriveImageCompleteV1(fx.input)
-			assertImageCompleteSuccess(t, fx, got, err, tc.lens)
-			assertImageCompleteInputPreserved(t, before, fx.input)
+			runImageCompletePositiveFixture(t, buildImageCompleteFixture(t, tc.spec), tc.lens)
 		})
 	}
 }
@@ -858,10 +1021,7 @@ func runImageCompleteIntentPositive(t *testing.T) {
 			if tc.lens != nil {
 				lens = *tc.lens
 			}
-			before := snapshotImageCompleteInput(fx.input)
-			got, err := DeriveImageCompleteV1(fx.input)
-			assertImageCompleteSuccess(t, fx, got, err, lens)
-			assertImageCompleteInputPreserved(t, before, fx.input)
+			runImageCompletePositiveFixture(t, fx, lens)
 		})
 	}
 }
@@ -987,7 +1147,7 @@ func runImageCompleteReplacementOuterRefusals(t *testing.T) {
 			c := *fx.input.OuterIntent
 			c.Context.ReleasePinDigest = testHashByte(0xaa)
 			fx.input.OuterIntent = &c
-		}, ImageCompleteFailureContradictionV1, ImageCompleteSourceOuterIntentV1, ImageCompleteFieldOuterIntentV1, nil},
+		}, ImageCompleteFailureContradictionV1, ImageCompleteSourceOuterIntentV1, ImageCompleteFieldOuterIntentV1, errImageEnvelopeInvalid},
 		{"replacement_invalid_outer", ImageReplacementRetainedOldV1, func(_ *testing.T, fx *imageCompleteFixture) {
 			b := *fx.input.OuterIntent
 			b.Context.MinChainWork = [40]byte{}
@@ -1007,7 +1167,7 @@ func runImageCompleteReplacementOuterRefusals(t *testing.T) {
 		{"ordinary_conflicting_outer", ImageReplacementNoneV1, func(_ *testing.T, fx *imageCompleteFixture) {
 			c := fx.input.ExpectedOriginal.Intent
 			c.Context.ReleasePinDigest, fx.input.OuterIntent = testHashByte(0xbb), &c
-		}, ImageCompleteFailureContradictionV1, ImageCompleteSourceOuterIntentV1, ImageCompleteFieldOuterIntentV1, nil},
+		}, ImageCompleteFailureContradictionV1, ImageCompleteSourceOuterIntentV1, ImageCompleteFieldOuterIntentV1, errImageEnvelopeInvalid},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1058,10 +1218,15 @@ func runImageCompleteArchiveQRefusals(t *testing.T) {
 	t.Helper()
 	for _, tc := range []struct {
 		name string
+		spec imageCompleteFixtureSpec
 		q    uint64
-	}{{"archive_q_0", 0}, {"archive_q_720", 720}} {
+	}{
+		{"archive_q_0", imageCompleteDefaultSpec(6, mdbx.StorageProfileArchiveV1), 0},
+		{"archive_q_720", imageCompleteDefaultSpec(6, mdbx.StorageProfileArchiveV1), 720},
+		{"archive_genesis_base_q_0", imageCompleteGenesisSpec(mdbx.StorageProfileArchiveV1), 0},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fx := buildImageCompleteFixture(t, imageCompleteDefaultSpec(6, mdbx.StorageProfileArchiveV1))
+			fx := buildImageCompleteFixture(t, tc.spec)
 			cp, err := DecodeImageCheckpointV1(fx.input.StoredAuthority.Progress.Payload)
 			if err != nil {
 				t.Fatalf("decode archive partial: %v", err)
@@ -1074,6 +1239,9 @@ func runImageCompleteArchiveQRefusals(t *testing.T) {
 				t.Fatalf("re-encode archive partial q=%d: %v / %v", q, eErr, dErr)
 			}
 			fx.input.StoredAuthority = stored
+			if fx.input.StoredAuthority.Authority.ActiveProfile != fx.spec.activeProfile {
+				t.Fatalf("stored active profile = %d, want %d", fx.input.StoredAuthority.Authority.ActiveProfile, fx.spec.activeProfile)
+			}
 			assertImageCompleteRefused(t, fx.input, ImageCompleteFailureUnfinishedHistoryV1, ImageCompleteSourceStoredCheckpointV1, ImageCompleteFieldArchiveBodyCountV1, 0, nil, "")
 		})
 	}
@@ -1122,20 +1290,33 @@ func TestImageCompleteLawProof(t *testing.T) {
 	runImageCompleteRoleVerdictProofs(t)
 }
 
+type imageCompleteWalkProofCase struct {
+	name      string
+	mutate    func(*ImageCompleteInputV1)
+	src       ImageCompleteSourceV1
+	field     ImageCompleteFieldV1
+	wantCause error
+	wantText  string
+}
+
+func runImageCompleteWalkProofCases(t *testing.T, cases []imageCompleteWalkProofCase) {
+	t.Helper()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := buildImageCompleteFixture(t, imageCompleteDefaultSpec(6, mdbx.StorageProfilePrunedV1))
+			tc.mutate(&fx.input)
+			assertImageCompleteRefused(t, fx.input, ImageCompleteFailureContradictionV1, tc.src, tc.field, 0, tc.wantCause, tc.wantText)
+		})
+	}
+}
+
 func runImageCompleteWalkRequestAndOutcomeProofs(t *testing.T) {
 	t.Helper()
 	walkBoom := errors.New("walk boom")
 	var typedNilEngine *mdbx.EngineError
 	var typedNilPanic *imageCompletePanicErr
 	valErr := imageCompleteValueErr("value err")
-	cases := []struct {
-		name      string
-		mutate    func(*ImageCompleteInputV1)
-		src       ImageCompleteSourceV1
-		field     ImageCompleteFieldV1
-		wantCause error
-		wantText  string
-	}{
+	runImageCompleteWalkProofCases(t, []imageCompleteWalkProofCase{
 		{"req_current_gen", func(in *ImageCompleteInputV1) { in.WalkRequest.CurrentGeneration = 9 }, ImageCompleteSourceWalkRequestV1, ImageCompleteFieldWalkCurrentGenerationV1, nil, ""},
 		{"req_lag_gen", func(in *ImageCompleteInputV1) { in.WalkRequest.LagGeneration = 9 }, ImageCompleteSourceWalkRequestV1, ImageCompleteFieldWalkLagGenerationV1, nil, ""},
 		{"req_root", func(in *ImageCompleteInputV1) { in.WalkRequest.Expected.UTXORoot[0] ^= 1 }, ImageCompleteSourceWalkRequestV1, ImageCompleteFieldWalkExpectedRootV1, nil, ""},
@@ -1152,14 +1333,13 @@ func runImageCompleteWalkRequestAndOutcomeProofs(t *testing.T) {
 		{"out_mismatch_non_nil", func(in *ImageCompleteInputV1) {
 			in.WalkOutcome.Mismatch = &ImageSeedMismatchV1{Role: ImageSeedRoleCurrentV1, Kind: ImageSeedMismatchRootV1}
 		}, ImageCompleteSourceWalkOutcomeV1, ImageCompleteFieldWalkMismatchV1, nil, ""},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			fx := buildImageCompleteFixture(t, imageCompleteDefaultSpec(6, mdbx.StorageProfilePrunedV1))
-			tc.mutate(&fx.input)
-			assertImageCompleteRefused(t, fx.input, ImageCompleteFailureContradictionV1, tc.src, tc.field, 0, tc.wantCause, tc.wantText)
-		})
-	}
+		{"out_real_walk_budget_refusal", func(in *ImageCompleteInputV1) {
+			in.WalkOutcome = ImageSeedWalkOutcomeV1{Accepted: false, Origin: ImageSeedWalkOriginCapacityV1, Role: ImageSeedRoleLagV1, Stream: ImageSeedWalkStreamNoneV1, Err: ErrImageSeedWalkBudgetV1}
+		}, ImageCompleteSourceWalkOutcomeV1, ImageCompleteFieldWalkAcceptedV1, ErrImageSeedWalkBudgetV1, ErrImageSeedWalkBudgetV1.Error()},
+		{"out_real_walk_typed_nil_native", func(in *ImageCompleteInputV1) {
+			in.WalkOutcome = ImageSeedWalkOutcomeV1{Accepted: false, Origin: ImageSeedWalkOriginNativeV1, Role: ImageSeedRoleCurrentV1, Stream: ImageSeedWalkStreamEntryV1, Err: typedNilEngine}
+		}, ImageCompleteSourceWalkOutcomeV1, ImageCompleteFieldWalkAcceptedV1, typedNilEngine, "typed-nil *mdbx.EngineError"},
+	})
 }
 
 func runImageCompleteRoleVerdictProofs(t *testing.T) {
@@ -1261,7 +1441,8 @@ func runImageCompleteExpectedIdentityContradictions(t *testing.T) {
 			fx.input.ExpectedOriginal.Intent.Context.GenesisHash, fx.input.ExpectedOriginal.Intent.Target.GenesisHash = g, g
 		}, ImageCompleteFieldGenesisHashV1},
 		{"chain_id", func(fx *imageCompleteFixture) {
-			c := testHashByte(0x12)
+			c := fx.input.ExpectedOriginal.Intent.Context.ChainID
+			c[0] ^= 1
 			fx.input.ExpectedOriginal.Intent.Context.ChainID, fx.input.ExpectedOriginal.Intent.Target.ChainID = c, c
 		}, ImageCompleteFieldChainIDV1},
 		{"law_pin_digest", func(fx *imageCompleteFixture) {

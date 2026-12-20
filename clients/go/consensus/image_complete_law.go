@@ -267,7 +267,7 @@ func classifyImageCompleteOuter(tree mdbx.TreeAuthorityV1, outer *ImageSourceInt
 	}
 	cls, err := ClassifyImageSourceAuthorityV1(tree, outer)
 	if err != nil {
-		return ImageCheckpointV1{}, completeErr(ImageCompleteFailureContradictionV1, ImageCompleteSourceOuterIntentV1, ImageCompleteFieldOuterIntentV1, 0, nil)
+		return ImageCheckpointV1{}, completeErr(ImageCompleteFailureContradictionV1, ImageCompleteSourceOuterIntentV1, ImageCompleteFieldOuterIntentV1, 0, err)
 	}
 	return *cls.Checkpoint, nil
 }
@@ -411,13 +411,15 @@ func validateImageCompleteWalk(cp ImageCheckpointV1, exp ImageCompleteExpectedOr
 
 // validateImageCompleteWalkOutcome requires an accepted walk outcome with zero failure fields and nil Err and Mismatch.
 func validateImageCompleteWalkOutcome(out ImageSeedWalkOutcomeV1) error {
-	if err := firstFieldMismatch(ImageCompleteSourceWalkOutcomeV1, 0, []imageCompleteCheck{
+	for _, c := range []imageCompleteCheck{
 		{out.Accepted, ImageCompleteFieldWalkAcceptedV1},
 		{out.Origin == ImageSeedWalkOriginNoneV1, ImageCompleteFieldWalkOriginV1},
 		{out.Role == 0, ImageCompleteFieldWalkRoleV1},
 		{out.Stream == ImageSeedWalkStreamNoneV1, ImageCompleteFieldWalkStreamV1},
-	}); err != nil {
-		return err
+	} {
+		if !c.ok {
+			return completeErr(ImageCompleteFailureContradictionV1, ImageCompleteSourceWalkOutcomeV1, c.field, 0, out.Err)
+		}
 	}
 	if out.Err != nil {
 		return completeErr(ImageCompleteFailureContradictionV1, ImageCompleteSourceWalkOutcomeV1, ImageCompleteFieldWalkErrV1, 0, out.Err)
