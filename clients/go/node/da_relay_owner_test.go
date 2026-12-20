@@ -391,7 +391,7 @@ func requireDAAdmissionStructure(t *testing.T) {
 		for _, spec := range []struct {
 			name, dir         string
 			goFiles, cgoFiles int
-		}{{"node", ".", 76, 0}, {"consensus", "../consensus", 101, 3}} {
+		}{{"node", ".", 76, 0}, {"consensus", "../consensus", 102, 3}} {
 			pkg, err := context.ImportDir(spec.dir, 0)
 			if err != nil {
 				t.Fatal(err)
