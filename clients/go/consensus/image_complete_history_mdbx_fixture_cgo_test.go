@@ -201,8 +201,9 @@ func TestImageCompleteHistoryMDBXFixtureDamage(t *testing.T) {
 		// Malformed 0x02 bytes.
 		wBad2 := cloneHistoryArchiveWorld(t, 720)
 		logicalMDBXAssert(t, mdbx.FixtureSeedRawRow(wBad2.store, 0, []byte{0x02}, []byte{0xff, 0x01}) == nil, "seed bad 0x02")
-		resBad2, evBad2 := wBad2.runWithProbe(t, mdbx.SelectedDamageProbeOnly, 0, nil, newHistoryTestGrant(historyGenerousBudget()), nil)
-		logicalMDBXAssert(t, !resBad2.cov.IsValid() && resBad2.fail != nil && resBad2.fail.Kind == ImageCompleteHistoryFailureControlDamageV1 && resBad2.fail.Field == ImageCompleteHistoryFieldAuthorityV1 && bytes.Equal(resBad2.fail.Key, []byte{0x02}) && evBad2.OldGets[0] == 4 && evBad2.OldGets[2] == 0, "bad 0x02: fail=%+v ev=%+v", resBad2.fail, evBad2)
+		gBad2 := newHistoryTestGrant(historyGenerousBudget())
+		resBad2, evBad2 := wBad2.runWithProbe(t, mdbx.SelectedDamageProbeOnly, 0, nil, gBad2, nil)
+		logicalMDBXAssert(t, !resBad2.cov.IsValid() && resBad2.fail != nil && resBad2.fail.Kind == ImageCompleteHistoryFailureControlDamageV1 && resBad2.fail.Field == ImageCompleteHistoryFieldAuthorityV1 && bytes.Equal(resBad2.fail.Key, []byte{0x02}) && evBad2.OldGets[0] == 4 && evBad2.OldGets[2] == 0 && gBad2.Spent().HashBytes == 38, "bad 0x02: fail=%+v ev=%+v spent=%+v", resBad2.fail, evBad2, gBad2.Spent())
 
 		// Dual fault: wrong 0x01 config plus missing CURRENT rank-2 genesis still stops at 0x01.
 		wDual2 := cloneHistoryArchiveWorld(t, 720)
@@ -385,8 +386,8 @@ func TestImageCompleteHistoryMDBXFixtureDamage(t *testing.T) {
 			w := cloneHistoryArchiveWorld(t, 720)
 			wantKey := tc.seed(w)
 			g := newHistoryTestGrant(historyGenerousBudget())
-			res, _ := w.runWithProbe(t, mdbx.SelectedDamageProbeOnly, 0, nil, g, nil)
-			logicalMDBXAssert(t, !res.cov.IsValid() && res.fail != nil && res.fail.Kind == ImageCompleteHistoryFailureIndexDamageV1 && res.fail.Disposition == ImageCompleteHistoryDispositionTargetIndexV1 && res.fail.Localization == ImageCompleteHistoryLocalizationTargetIndexCandidateV1 && res.fail.Field == ImageCompleteHistoryFieldSurplusRowV1 && res.fail.Rank == tc.rank && res.fail.Role == tc.role && res.fail.Generation == tc.gen && res.fail.Height == tc.wantHeight && bytes.Equal(res.fail.Key, wantKey) && g.Observed().CompletedRows == tc.wantObsRows, "%s: fail=%+v obs=%+v", tc.name, res.fail, g.Observed())
+			res, ev := w.runWithProbe(t, mdbx.SelectedDamageProbeOnly, 0, nil, g, nil)
+			logicalMDBXAssert(t, !res.cov.IsValid() && res.fail != nil && res.fail.Kind == ImageCompleteHistoryFailureIndexDamageV1 && res.fail.Disposition == ImageCompleteHistoryDispositionTargetIndexV1 && res.fail.Localization == ImageCompleteHistoryLocalizationTargetIndexCandidateV1 && res.fail.Field == ImageCompleteHistoryFieldSurplusRowV1 && res.fail.Rank == tc.rank && res.fail.Role == tc.role && res.fail.Generation == tc.gen && res.fail.Height == tc.wantHeight && bytes.Equal(res.fail.Key, wantKey) && g.Observed().CompletedRows == tc.wantObsRows && (tc.name != "rank7_lag_surplus_seen_h0" || (g.Spent().PointReads == 4+720*7+1440 && ev.OldGets[2] == 720*2+1440)), "%s: fail=%+v obs=%+v spent=%+v ev=%+v", tc.name, res.fail, g.Observed(), g.Spent(), ev)
 		}
 	})
 
@@ -525,16 +526,16 @@ func TestImageCompleteHistoryMDBXFixtureDamage(t *testing.T) {
 
 		// Multi-window body (>65536 bytes) executes open plus two ReadAt calls before commitment refusal.
 		wMulti := cloneHistoryArchiveWorld(t, 721)
-		multiBody := make([]byte, imageCompleteHistoryBodyWindowBytes+1)
+		multiBody := make([]byte, historyBodyWindowBytes+1)
 		copy(multiBody, wMulti.hpath.bodies[0])
 		logicalMDBXAssert(t, mdbx.FixtureSeedRawRow(wMulti.store, 4, wMulti.hpath.facts[0].Hash[:], multiBody) == nil, "seed multi-window body")
 		gMulti := newHistoryTestGrant(historyGenerousBudget())
 		resMulti, evMulti := wMulti.runWithProbe(t, mdbx.SelectedDamageProbeOnly, 0, nil, gMulti, nil)
-		logicalMDBXAssert(t, !resMulti.cov.IsValid() && resMulti.fail != nil && resMulti.fail.Kind == ImageCompleteHistoryFailureSharedDamageV1 && resMulti.fail.Field == ImageCompleteHistoryFieldBodyCommitmentsV1 && evMulti.OldGets[4] == 3 && gMulti.Spent().BodyVisits == 1 && gMulti.Spent().BodyBytes == imageCompleteHistoryBodyWindowBytes+1 && gMulti.Spent().PointReads == 4+5+1+2, "multi-window body: fail=%+v ev=%+v spent=%+v", resMulti.fail, evMulti, gMulti.Spent())
+		logicalMDBXAssert(t, !resMulti.cov.IsValid() && resMulti.fail != nil && resMulti.fail.Kind == ImageCompleteHistoryFailureSharedDamageV1 && resMulti.fail.Field == ImageCompleteHistoryFieldBodyCommitmentsV1 && evMulti.OldGets[4] == 3 && gMulti.Spent().BodyVisits == 1 && gMulti.Spent().BodyBytes == historyBodyWindowBytes+1 && gMulti.Spent().PointReads == 4+5+1+2, "multi-window body: fail=%+v ev=%+v spent=%+v", resMulti.fail, evMulti, gMulti.Spent())
 
 		// Valid 65537-byte ARCHIVE body at h=1 (q=2, b=720) exercises window-1 ReadAt on byte [65536] == 0x42.
 		wValid := newHistoryTerminalWorld(t, 0x5d, 6, mdbx.StorageProfileArchiveV1, false, false, ImageReplacementNoneV1)
-		const multiPayloadLen = int(imageCompleteHistoryBodyWindowBytes) + 1 - Initial148HeaderBytes - 1 - 105 - 89
+		const multiPayloadLen = int(historyBodyWindowBytes) + 1 - Initial148HeaderBytes - 1 - 105 - 89
 		payload := bytes.Repeat([]byte{0x42}, multiPayloadLen)
 		tx1 := blockStepsChunk(testHashByte(0x71), 0, payload, sha3_256(payload))
 		tx0 := initial148BlockCoinbase(t, tx1)
@@ -550,7 +551,7 @@ func TestImageCompleteHistoryMDBXFixtureDamage(t *testing.T) {
 		hdr1Hash, hErr := Initial148BlockHash(hdr1Raw)
 		logicalMDBXAssert(t, hErr == nil && Initial148PowCheck(hdr1Raw, genHdr.Target) == nil, "h1 hash/pow: %v", hErr)
 		body1 := append(append(append(bytes.Clone(hdr1Raw), 0x02), tx0...), tx1...)
-		logicalMDBXAssert(t, len(body1) == int(imageCompleteHistoryBodyWindowBytes)+1 && body1[imageCompleteHistoryBodyWindowBytes] == 0x42 && body1[0] != 0x42 && ValidateInitial148BlockBodyCommitments(body1) == nil, "valid 65537 body setup len=%d last=%#x first=%#x", len(body1), body1[len(body1)-1], body1[0])
+		logicalMDBXAssert(t, len(body1) == int(historyBodyWindowBytes)+1 && body1[historyBodyWindowBytes] == 0x42 && body1[0] != 0x42 && ValidateInitial148BlockBodyCommitments(body1) == nil, "valid 65537 body setup len=%d last=%#x first=%#x", len(body1), body1[len(body1)-1], body1[0])
 		var raw1Arr [mdbx.Initial148HeaderBytes]byte
 		copy(raw1Arr[:], hdr1Raw)
 		fact1 := ImageCompleteHeaderFactV1{Height: 1, Hash: hdr1Hash, Parent: wValid.hpath.facts[0].Hash, CumulativeChainwork: imageCompleteWork40FromUint64(2), RawHeader: raw1Arr}
@@ -562,17 +563,17 @@ func TestImageCompleteHistoryMDBXFixtureDamage(t *testing.T) {
 		resIntact, evIntact := wValid.runWithProbe(t, mdbx.SelectedDamageProbeOnly, 0, nil, gIntact, nil)
 		spIntact := gIntact.Spent()
 		var lawIntact *ImageCompleteErrorV1
-		logicalMDBXAssert(t, !resIntact.cov.IsValid() && resIntact.fail != nil && resIntact.fail.Kind == ImageCompleteHistoryFailureUnfinishedHistoryV1 && resIntact.fail.Disposition == ImageCompleteHistoryDispositionRecoveryArtifactV1 && errors.As(resIntact.err, &lawIntact) && isDeferrableUnfinishedHistory(lawIntact) && evIntact.OldGets[4] == 5 && spIntact.BodyVisits == 2 && spIntact.BodyBytes == 298+imageCompleteHistoryBodyWindowBytes+1 && spIntact.PointReads == 4+7+8+4 && spIntact.RangePages == 8, "valid 65537 body intact: fail=%+v ev=%+v spent=%+v", resIntact.fail, evIntact, spIntact)
+		logicalMDBXAssert(t, !resIntact.cov.IsValid() && resIntact.fail != nil && resIntact.fail.Kind == ImageCompleteHistoryFailureUnfinishedHistoryV1 && resIntact.fail.Disposition == ImageCompleteHistoryDispositionRecoveryArtifactV1 && errors.As(resIntact.err, &lawIntact) && isDeferrableUnfinishedHistory(lawIntact) && evIntact.OldGets[4] == 5 && spIntact.BodyVisits == 2 && spIntact.BodyBytes == 298+historyBodyWindowBytes+1 && spIntact.PointReads == 4+7+8+4 && spIntact.RangePages == 8, "valid 65537 body intact: fail=%+v ev=%+v spent=%+v", resIntact.fail, evIntact, spIntact)
 		wValid.assertUnchangedOld(t, beforeValid)
 
 		badBody1 := bytes.Clone(body1)
-		badBody1[imageCompleteHistoryBodyWindowBytes] ^= 0x01
+		badBody1[historyBodyWindowBytes] ^= 0x01
 		logicalMDBXAssert(t, mdbx.FixtureSeedRawRow(wValid.store, 4, fact1.Hash[:], badBody1) == nil, "seed flipped 65537 body")
 		gFlip := newHistoryTestGrant(historyGenerousBudget())
 		resFlip, evFlip := wValid.runWithProbe(t, mdbx.SelectedDamageProbeOnly, 0, nil, gFlip, nil)
 		spFlip := gFlip.Spent()
 		var txErrFlip *TxError
-		logicalMDBXAssert(t, !resFlip.cov.IsValid() && resFlip.fail != nil && resFlip.fail.Kind == ImageCompleteHistoryFailureSharedDamageV1 && resFlip.fail.Disposition == ImageCompleteHistoryDispositionIntegrityV1 && resFlip.fail.Localization == ImageCompleteHistoryLocalizationNonLocalizableV1 && resFlip.fail.Field == ImageCompleteHistoryFieldBodyCommitmentsV1 && resFlip.fail.Rank == 4 && resFlip.fail.Height == 1 && bytes.Equal(resFlip.fail.Key, fact1.Hash[:]) && errors.As(resFlip.fail.Cause, &txErrFlip) && txErrFlip.Code == BLOCK_ERR_WITNESS_COMMITMENT && evFlip.OldGets[4] == 5 && spFlip.BodyVisits == 2 && spFlip.BodyBytes == 298+imageCompleteHistoryBodyWindowBytes+1 && spFlip.PointReads == 4+7+8 && spFlip.RangePages == 0, "flipped 65537 body: fail=%+v ev=%+v spent=%+v", resFlip.fail, evFlip, spFlip)
+		logicalMDBXAssert(t, !resFlip.cov.IsValid() && resFlip.fail != nil && resFlip.fail.Kind == ImageCompleteHistoryFailureSharedDamageV1 && resFlip.fail.Disposition == ImageCompleteHistoryDispositionIntegrityV1 && resFlip.fail.Localization == ImageCompleteHistoryLocalizationNonLocalizableV1 && resFlip.fail.Field == ImageCompleteHistoryFieldBodyCommitmentsV1 && resFlip.fail.Rank == 4 && resFlip.fail.Height == 1 && bytes.Equal(resFlip.fail.Key, fact1.Hash[:]) && errors.As(resFlip.fail.Cause, &txErrFlip) && txErrFlip.Code == BLOCK_ERR_WITNESS_COMMITMENT && evFlip.OldGets[4] == 5 && spFlip.BodyVisits == 2 && spFlip.BodyBytes == 298+historyBodyWindowBytes+1 && spFlip.PointReads == 4+7+8 && spFlip.RangePages == 0, "flipped 65537 body: fail=%+v ev=%+v spent=%+v", resFlip.fail, evFlip, spFlip)
 
 		// Invalid body widths (147 bytes and 68000158 bytes) rejected before allocation or ReadAt.
 		assertInspectArchiveBodyRowOrder(t)
@@ -674,6 +675,13 @@ func TestImageCompleteHistoryMDBXFixtureFaults(t *testing.T) {
 		})
 		logicalMDBXAssert(t, fErr == nil && gets == 1 && !res.cov.IsValid() && res.fail != nil && res.fail.Kind == ImageCompleteHistoryFailureCapacityV1 && g.Spent().BodyVisits == 1 && g.Spent().BodyBytes == 0, "297 body bytes: gets=%d fErr=%v fail=%+v spent=%+v", gets, fErr, res.fail, g.Spent())
 		w.assertUnchangedOld(t, before)
+
+		wBV := cloneHistoryArchiveWorld(t, 721)
+		bBV := historyGenerousBudget()
+		bBV.BodyVisits = 1
+		gBV := newHistoryTestGrant(bBV)
+		resBV, evBV := wBV.runWithProbe(t, mdbx.SelectedDamageProbeOnly, 0, nil, gBV, nil)
+		logicalMDBXAssert(t, !resBV.cov.IsValid() && resBV.fail != nil && resBV.fail.Kind == ImageCompleteHistoryFailureCapacityV1 && gBV.Spent().BodyVisits == 1 && evBV.OldGets[4] == 2, "body visits 1: fail=%+v spent=%+v ev=%+v", resBV.fail, gBV.Spent(), evBV)
 	})
 
 	t.Run("body_second_get_eio_preserves_pointer_and_consumes_store", func(t *testing.T) {
@@ -710,20 +718,22 @@ func TestImageCompleteHistoryMDBXFixtureFaults(t *testing.T) {
 
 	t.Run("native_get_eio_and_prefix_pull_eio", func(t *testing.T) {
 		for _, tc := range []struct {
-			name string
-			rank uint8
-			key  func(*historyTestWorld) []byte
+			name   string
+			rank   uint8
+			wantPR uint64
+			key    func(*historyTestWorld) []byte
 		}{
-			{"get_eio_rank0", 0, func(*historyTestWorld) []byte { return []byte{0x00} }},
-			{"get_eio_rank2", 2, func(w *historyTestWorld) []byte { return fixtureHeightKey(t, w.dest.TargetCurrentID, 0) }},
-			{"get_eio_rank3", 3, func(w *historyTestWorld) []byte { return bytes.Clone(w.hpath.facts[0].Hash[:]) }},
-			{"get_eio_rank4_visit_open", 4, func(w *historyTestWorld) []byte { return bytes.Clone(w.hpath.facts[0].Hash[:]) }},
+			{"get_eio_rank0", 0, 1, func(*historyTestWorld) []byte { return []byte{0x00} }},
+			{"get_eio_rank2", 2, 5, func(w *historyTestWorld) []byte { return fixtureHeightKey(t, w.dest.TargetCurrentID, 0) }},
+			{"get_eio_rank3", 3, 9, func(w *historyTestWorld) []byte { return bytes.Clone(w.hpath.facts[0].Hash[:]) }},
+			{"get_eio_rank4_visit_open", 4, 10, func(w *historyTestWorld) []byte { return bytes.Clone(w.hpath.facts[0].Hash[:]) }},
 		} {
 			w := cloneHistoryArchiveWorld(t, 720)
 			k := tc.key(w)
-			res, ev := w.runWithProbe(t, mdbx.SelectedDamageGetEIO, tc.rank, k, newHistoryTestGrant(historyGenerousBudget()), nil)
+			gEIO := newHistoryTestGrant(historyGenerousBudget())
+			res, ev := w.runWithProbe(t, mdbx.SelectedDamageGetEIO, tc.rank, k, gEIO, nil)
 			ee := fixtureAssertEngineErrPtr(t, res.uErr, res.err)
-			logicalMDBXAssert(t, !res.cov.IsValid() && res.fail != nil && res.fail.Kind == ImageCompleteHistoryFailureNativeReadV1 && res.fail.Disposition == ImageCompleteHistoryDispositionIncompleteReadV1 && res.fail.Rank == tc.rank && ev.Faults == 1, "%s: fail=%+v ee=%+v ev=%+v", tc.name, res.fail, ee, ev)
+			logicalMDBXAssert(t, !res.cov.IsValid() && res.fail != nil && res.fail.Kind == ImageCompleteHistoryFailureNativeReadV1 && res.fail.Disposition == ImageCompleteHistoryDispositionIncompleteReadV1 && res.fail.Rank == tc.rank && ev.Faults == 1 && gEIO.Spent().PointReads == tc.wantPR && (tc.rank != 4 || (gEIO.Spent().BodyVisits == 1 && gEIO.Spent().BodyBytes == 0)), "%s: fail=%+v ee=%+v ev=%+v spent=%+v", tc.name, res.fail, ee, ev, gEIO.Spent())
 			fixtureAssertConsumedStore(t, w, ee)
 		}
 
@@ -762,13 +772,13 @@ func TestImageCompleteHistoryMDBXFixtureFaults(t *testing.T) {
 
 		// Tick 16 cancels between window 0 and window 1 of a 65537-byte body before commitment refusal runs.
 		wMulti := cloneHistoryArchiveWorld(t, 721)
-		multiBody := make([]byte, imageCompleteHistoryBodyWindowBytes+1)
+		multiBody := make([]byte, historyBodyWindowBytes+1)
 		copy(multiBody, wMulti.hpath.bodies[0])
 		logicalMDBXAssert(t, mdbx.FixtureSeedRawRow(wMulti.store, 4, wMulti.hpath.facts[0].Hash[:], multiBody) == nil, "seed multi-window cancel body")
 		gMulti := NewImageCompleteHistoryGrantWithClockV1(historyFixedDeadline, historyGenerousBudget(), clockAt(16))
 		rMulti, evM := wMulti.runWithProbe(t, mdbx.SelectedDamageProbeOnly, 0, nil, gMulti, nil)
 		spM := gMulti.Spent()
-		logicalMDBXAssert(t, !rMulti.cov.IsValid() && rMulti.fail != nil && rMulti.fail.Kind == ImageCompleteHistoryFailureCanceledV1 && errors.Is(rMulti.err, context.DeadlineExceeded) && any(rMulti.uErr) == any(rMulti.err) && evM.OldGets[4] == 2 && spM.BodyVisits == 1 && spM.PointReads == 12 && spM.BodyBytes == imageCompleteHistoryBodyWindowBytes+1 && spM.Work == 16, "window-1 cancel: fail=%+v ev=%+v spent=%+v", rMulti.fail, evM, spM)
+		logicalMDBXAssert(t, !rMulti.cov.IsValid() && rMulti.fail != nil && rMulti.fail.Kind == ImageCompleteHistoryFailureCanceledV1 && errors.Is(rMulti.err, context.DeadlineExceeded) && any(rMulti.uErr) == any(rMulti.err) && evM.OldGets[4] == 2 && spM.BodyVisits == 1 && spM.PointReads == 12 && spM.BodyBytes == historyBodyWindowBytes+1 && spM.Work == 16, "window-1 cancel: fail=%+v ev=%+v spent=%+v", rMulti.fail, evM, spM)
 
 		// Tick 7 on q=0 with a surplus rank-2 row stops right after PrefixPage before debit or surplus IndexDamageV1.
 		wSurp := newHistoryTerminalWorld(t, 0x5c, 6, mdbx.StorageProfileArchiveV1, false, false, ImageReplacementNoneV1)

@@ -129,8 +129,17 @@ func historyCheckpointLen(t *testing.T, cp ImageCheckpointV1) uint64 {
 	return uint64(len(raw))
 }
 
+const (
+	historyBody298MaxHash  uint64 = 1586
+	historyBodyWindowBytes uint64 = 65_536
+)
+
+func historyFrontierBound(cpLen uint64) uint64 {
+	return 2 * max(uint64(19), min(uint64(288), cpLen/34)*121)
+}
+
 func historyStep2Hash(cpLen uint64) uint64 {
-	return 38 + authorityFrontierHashBound(int(cpLen)) + cpLen
+	return 38 + historyFrontierBound(cpLen) + cpLen
 }
 
 func newHistoryTestGrant(budget ImageCompleteHistoryBudgetV1) *ImageCompleteHistoryGrantV1 {
@@ -646,7 +655,7 @@ func TestImageCompleteHistoryMDBXCoverage(t *testing.T) {
 			logicalMDBXAssert(t, r.cov.Expire(), "archive q=721 expire")
 		})
 		spent, obs := grant.Spent(), grant.Observed()
-		wantHash := historyStep2Hash(historyCheckpointLen(t, w.cp)) + 721*(mdbx.Initial148HeaderBytes+archiveBodyMaxHashBytes(298))
+		wantHash := historyStep2Hash(historyCheckpointLen(t, w.cp)) + 721*(mdbx.Initial148HeaderBytes+historyBody298MaxHash)
 		logicalMDBXAssert(t, src.calls.Load() == 721 && spent.PointReads == 4+721*9 && spent.HeaderLookups == 721 && spent.BodyVisits == 721 && spent.BodyBytes == 214_858 && spent.HashBytes == wantHash && spent.RangePages == 2884 && spent.CursorPulls == 5768 && spent.PageBytes == 1442*120+1442*48 && spent.Comparisons == 5+721*9+2884 && spent.Work == 6+721*11+5768+2884 && obs.CompletedRows == 2884 && obs.ObservedPulls == 5768, "archive q=721 accounting spent=%+v obs=%+v", spent, obs)
 		w.assertUnchangedOld(t, before)
 	})
@@ -821,9 +830,9 @@ func TestImageCompleteHistoryMDBXControls(t *testing.T) {
 			{1, 0, 120, 48},
 			{1, mdbx.MaxPrefixPageRows + 1, 120, 48},
 			{1, 1, 119, 48},
-			{1, 1, imageCompleteHistoryMaxPageBytes + 1, 48},
+			{1, 1, 4*mdbx.MaxMetadataBytes + 1, 48},
 			{1, 1, 120, 47},
-			{1, 1, 120, imageCompleteHistoryMaxPageBytes + 1},
+			{1, 1, 120, 4*mdbx.MaxMetadataBytes + 1},
 		}
 		for _, bl := range badLimits {
 			check("bad_limits", context.Background(), ImageCompleteHistoryFailureLimitsV1, ImageCompleteHistoryDispositionStorageCapacityV1, func(in *ImageCompletePlanInputV1) { in.Limits = bl })
@@ -833,7 +842,7 @@ func TestImageCompleteHistoryMDBXControls(t *testing.T) {
 		})
 		for idx := range 10 {
 			b := historyGenerousBudget()
-			*budgetFields(&b)[idx] = 0
+			*[10]*uint64{&b.PointReads, &b.RangePages, &b.CursorPulls, &b.HeaderLookups, &b.BodyVisits, &b.PageBytes, &b.BodyBytes, &b.HashBytes, &b.Comparisons, &b.Work}[idx] = 0
 			check("zero_budget_field", context.Background(), ImageCompleteHistoryFailureLimitsV1, ImageCompleteHistoryDispositionStorageCapacityV1, func(in *ImageCompletePlanInputV1) { in.Grant = newHistoryTestGrant(b) })
 		}
 		defaultGrant := NewImageCompleteHistoryGrantV1(time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC), historyGenerousBudget())
@@ -855,7 +864,7 @@ func TestImageCompleteHistoryMDBXControls(t *testing.T) {
 		}
 		grant := newHistoryTestGrant(historyGenerousBudget())
 		res := w.runInPlanner(t, context.Background(), uint64(81), src, grant, historyOneRowLimits(), nil, nil)
-		logicalMDBXAssert(t, !res.cov.IsValid() && res.fail != nil && res.fail.Kind == ImageCompleteHistoryFailureSourceRefusalV1 && res.fail.Disposition == ImageCompleteHistoryDispositionRecoveryArtifactV1 && res.fail.HasHeight && res.fail.Height == 2 && any(res.err) == any(srcErr), "source refusal: fail=%+v err=%v", res.fail, res.err)
+		logicalMDBXAssert(t, !res.cov.IsValid() && res.fail != nil && res.fail.Kind == ImageCompleteHistoryFailureSourceRefusalV1 && res.fail.Disposition == ImageCompleteHistoryDispositionRecoveryArtifactV1 && res.fail.HasHeight && res.fail.Height == 2 && any(res.err) == any(srcErr) && grant.Spent().HeaderLookups == 3, "source refusal: fail=%+v err=%v spent=%+v", res.fail, res.err, grant.Spent())
 
 		// Source refusal carrying an EngineIntegrity error stays RecoveryArtifactV1 rather than native integrity.
 		srcIntErr := &mdbx.EngineError{Class: mdbx.EngineIntegrity, Operation: "get", Code: 1, Diagnostic: "source integrity"}
@@ -984,7 +993,7 @@ func TestImageCompleteHistoryMDBXUnfinished(t *testing.T) {
 		var lawErr *ImageCompleteErrorV1
 		logicalMDBXAssert(t, !res.cov.IsValid() && res.fail != nil && res.fail.Kind == ImageCompleteHistoryFailureUnfinishedHistoryV1 && res.fail.Disposition == ImageCompleteHistoryDispositionRecoveryArtifactV1 && errors.As(res.err, &lawErr) && lawErr == res.fail.LawErr && isDeferrableUnfinishedHistory(lawErr), "q=720 unfinished mismatch: fail=%+v err=%v", res.fail, res.err)
 		spent, obs, rem := grant.Spent(), grant.Observed(), grant.Remaining()
-		wantHash := historyStep2Hash(historyCheckpointLen(t, w.cp)) + 720*(mdbx.Initial148HeaderBytes+archiveBodyMaxHashBytes(298))
+		wantHash := historyStep2Hash(historyCheckpointLen(t, w.cp)) + 720*(mdbx.Initial148HeaderBytes+historyBody298MaxHash)
 		logicalMDBXAssert(t, grant.Initial() == initBudget && grant.Deadline().Equal(historyFixedDeadline), "grant immutability")
 		logicalMDBXAssert(t, src.calls.Load() == 720 && spent.PointReads == 4+720*9 && spent.HeaderLookups == 720 && spent.BodyVisits == 720 && spent.BodyBytes == 214_560 && spent.HashBytes == wantHash && spent.RangePages == 2880 && spent.CursorPulls == 5760 && spent.PageBytes == 1440*120+1440*48 && spent.Comparisons == 5+720*9+2880 && spent.Work == 6+720*11+5760+2880 && obs.CompletedRows == 2880 && obs.ObservedPulls == 5760, "q=720 debits spent=%+v obs=%+v", spent, obs)
 		logicalMDBXAssert(t, rem.RangePages == initBudget.RangePages-2880 && rem.BodyBytes == initBudget.BodyBytes-214_560, "q=720 remaining=%+v", rem)
@@ -1037,41 +1046,43 @@ func TestImageCompleteHistoryMDBXUnfinished(t *testing.T) {
 	t.Run("budget_shortages_temp_hold_and_overflow", func(t *testing.T) {
 		w := cloneHistoryArchiveWorld(t, 720)
 		cpLen := historyCheckpointLen(t, w.cp)
-		frontierHash := authorityFrontierHashBound(int(cpLen))
+		frontierHash := historyFrontierBound(cpLen)
 		step2Hash := historyStep2Hash(cpLen)
 		// Verify pre-admission denial at the listed accounting boundaries before the guarded effect executes.
 		for _, tc := range []struct {
-			name  string
-			edit  func(*ImageCompleteHistoryBudgetV1)
-			check func(ImageCompleteHistoryBudgetV1) bool
+			name      string
+			wantCalls uint64
+			edit      func(*ImageCompleteHistoryBudgetV1)
+			check     func(ImageCompleteHistoryBudgetV1) bool
 		}{
-			{"authority_decode_hash_bytes", func(b *ImageCompleteHistoryBudgetV1) { b.HashBytes = 37 }, func(s ImageCompleteHistoryBudgetV1) bool {
+			{"authority_decode_hash_bytes", 0, func(b *ImageCompleteHistoryBudgetV1) { b.HashBytes = 37 }, func(s ImageCompleteHistoryBudgetV1) bool {
 				return s.PointReads == 4 && s.HashBytes == 0 && s.HeaderLookups == 0
 			}},
-			{"authority_comparisons", func(b *ImageCompleteHistoryBudgetV1) { b.Comparisons = 4 }, func(s ImageCompleteHistoryBudgetV1) bool { return s.HashBytes == 38 && s.HeaderLookups == 0 }},
-			{"authority_frontier_hash_bytes", func(b *ImageCompleteHistoryBudgetV1) { b.HashBytes = 38 + frontierHash - 1 }, func(s ImageCompleteHistoryBudgetV1) bool { return s.HashBytes == 38 && s.HeaderLookups == 0 }},
-			{"checkpoint_hash_bytes", func(b *ImageCompleteHistoryBudgetV1) { b.HashBytes = step2Hash - 1 }, func(s ImageCompleteHistoryBudgetV1) bool {
+			{"authority_comparisons", 0, func(b *ImageCompleteHistoryBudgetV1) { b.Comparisons = 4 }, func(s ImageCompleteHistoryBudgetV1) bool { return s.HashBytes == 38 && s.HeaderLookups == 0 }},
+			{"authority_frontier_hash_bytes", 0, func(b *ImageCompleteHistoryBudgetV1) { b.HashBytes = 38 + frontierHash - 1 }, func(s ImageCompleteHistoryBudgetV1) bool { return s.HashBytes == 38 && s.HeaderLookups == 0 }},
+			{"checkpoint_hash_bytes", 0, func(b *ImageCompleteHistoryBudgetV1) { b.HashBytes = step2Hash - 1 }, func(s ImageCompleteHistoryBudgetV1) bool {
 				return s.HashBytes == 38+frontierHash && s.HeaderLookups == 0
 			}},
-			{"header_lookups", func(b *ImageCompleteHistoryBudgetV1) { b.HeaderLookups = 1 }, func(s ImageCompleteHistoryBudgetV1) bool { return s.HeaderLookups == 1 }},
-			{"hash_bytes_after_lookup", func(b *ImageCompleteHistoryBudgetV1) { b.HashBytes = step2Hash + 147 }, func(s ImageCompleteHistoryBudgetV1) bool { return s.HashBytes == step2Hash && s.HeaderLookups == 1 }},
-			{"body_visits", func(b *ImageCompleteHistoryBudgetV1) { b.BodyVisits = 1 }, func(s ImageCompleteHistoryBudgetV1) bool { return s.BodyVisits == 1 }},
-			{"body_commitments_hash_bytes", func(b *ImageCompleteHistoryBudgetV1) {
-				b.HashBytes = step2Hash + mdbx.Initial148HeaderBytes + archiveBodyMaxHashBytes(298) - 1
+			{"header_lookups", 1, func(b *ImageCompleteHistoryBudgetV1) { b.HeaderLookups = 1 }, func(s ImageCompleteHistoryBudgetV1) bool { return s.HeaderLookups == 1 }},
+			{"hash_bytes_after_lookup", 1, func(b *ImageCompleteHistoryBudgetV1) { b.HashBytes = step2Hash + 147 }, func(s ImageCompleteHistoryBudgetV1) bool { return s.HashBytes == step2Hash && s.HeaderLookups == 1 }},
+			{"body_visits", 2, func(b *ImageCompleteHistoryBudgetV1) { b.BodyVisits = 1 }, func(s ImageCompleteHistoryBudgetV1) bool { return s.BodyVisits == 1 && s.HeaderLookups == 2 }},
+			{"body_commitments_hash_bytes", 1, func(b *ImageCompleteHistoryBudgetV1) {
+				b.HashBytes = step2Hash + mdbx.Initial148HeaderBytes + historyBody298MaxHash - 1
 			}, func(s ImageCompleteHistoryBudgetV1) bool {
 				return s.BodyVisits == 1 && s.BodyBytes == 0 && s.HashBytes == step2Hash+mdbx.Initial148HeaderBytes
 			}},
-			{"prefix_row_comparisons", func(b *ImageCompleteHistoryBudgetV1) { b.Comparisons = 5 + 720*7 }, func(s ImageCompleteHistoryBudgetV1) bool { return s.RangePages == 1 }},
+			{"prefix_row_comparisons", 720, func(b *ImageCompleteHistoryBudgetV1) { b.Comparisons = 5 + 720*7 }, func(s ImageCompleteHistoryBudgetV1) bool { return s.RangePages == 1 }},
 		} {
 			b := historyGenerousBudget()
 			tc.edit(&b)
 			g := newHistoryTestGrant(b)
-			r := w.runInPlanner(t, context.Background(), uint64(98), newHistoryTestSource(98, w.hpath.facts), g, historyOneRowLimits(), nil, nil)
-			logicalMDBXAssert(t, !r.cov.IsValid() && r.fail != nil && r.fail.Kind == ImageCompleteHistoryFailureCapacityV1 && tc.check(g.Spent()), "%s: fail=%+v spent=%+v", tc.name, r.fail, g.Spent())
+			src := newHistoryTestSource(98, w.hpath.facts)
+			r := w.runInPlanner(t, context.Background(), uint64(98), src, g, historyOneRowLimits(), nil, nil)
+			logicalMDBXAssert(t, !r.cov.IsValid() && r.fail != nil && r.fail.Kind == ImageCompleteHistoryFailureCapacityV1 && tc.check(g.Spent()) && src.calls.Load() == tc.wantCalls, "%s: fail=%+v spent=%+v calls=%d", tc.name, r.fail, g.Spent(), src.calls.Load())
 		}
 		// Temp hold T shortage on lane before controls.
 		opErr := w.owner.WithOperation(mdbx.LaneOperation, func(acc *mdbx.OperationAccount) error {
-			return acc.WithReservation(mdbx.LaneMaxBytes-imageCompleteHistoryTempHoldV1+1, func() error {
+			return acc.WithReservation(mdbx.LaneMaxBytes-8*mdbx.MaxMetadataBytes+1, func() error {
 				tr, st, idx, uErr := w.store.UpdateImageV1(acc, func(r *mdbx.Reader) (mdbx.TreeImagePublicationV1, error) {
 					g := newHistoryTestGrant(historyGenerousBudget())
 					in := w.planInput(r, acc, uint64(99), newHistoryTestSource(99, w.hpath.facts), g, historyOneRowLimits())
@@ -1182,10 +1193,10 @@ func TestImageCompleteHistoryMDBXScope(t *testing.T) {
 		w := cloneHistoryArchiveWorld(t, 720)
 		before := w.captureOld(t)
 
-		// Pre-canceled context before first read.
+		// Pre-canceled context before first read beats an already-expired deadline.
 		cCtx, cancel := context.WithCancel(context.Background())
 		cancel()
-		gPre := newHistoryTestGrant(historyGenerousBudget())
+		gPre := NewImageCompleteHistoryGrantWithClockV1(historyFixedNow, historyGenerousBudget(), historyFixedClock)
 		rPre := w.runInPlanner(t, cCtx, uint64(110), newHistoryTestSource(110, w.hpath.facts), gPre, historyOneRowLimits(), nil, nil)
 		logicalMDBXAssert(t, !rPre.cov.IsValid() && rPre.fail != nil && rPre.fail.Kind == ImageCompleteHistoryFailureCanceledV1 && rPre.fail.Disposition == ImageCompleteHistoryDispositionLocalCanceledV1 && errors.Is(rPre.err, context.Canceled) && gPre.Spent() == (ImageCompleteHistoryBudgetV1{}), "pre-cancel: %+v %v", rPre.fail, rPre.err)
 
@@ -1228,7 +1239,7 @@ func TestImageCompleteHistoryMDBXScope(t *testing.T) {
 			if mode == "cancel" {
 				wantKind = ImageCompleteHistoryFailureCanceledV1
 			}
-			logicalMDBXAssert(t, !r.cov.IsValid() && r.fail != nil && r.fail.Kind == wantKind && spent.HeaderLookups == 3 && spent.BodyVisits == 2 && spent.PointReads == 4+2*7 && spent.BodyBytes == 2*298 && spent.HashBytes == step2Hash+2*(mdbx.Initial148HeaderBytes+archiveBodyMaxHashBytes(298)) && spent.Comparisons == 5+2*7 && spent.Work == 6+2*9+1, "%s: fail=%+v spent=%+v", mode, r.fail, spent)
+			logicalMDBXAssert(t, !r.cov.IsValid() && r.fail != nil && r.fail.Kind == wantKind && spent.HeaderLookups == 3 && spent.BodyVisits == 2 && spent.PointReads == 4+2*7 && spent.BodyBytes == 2*298 && spent.HashBytes == step2Hash+2*(mdbx.Initial148HeaderBytes+historyBody298MaxHash) && spent.Comparisons == 5+2*7 && spent.Work == 6+2*9+1, "%s: fail=%+v spent=%+v", mode, r.fail, spent)
 		}
 
 		// Clock ticks expire deterministically at final checkLive, pre-body hold, pre-body-debit, and post-PrefixPage.
@@ -1253,17 +1264,25 @@ func TestImageCompleteHistoryMDBXScope(t *testing.T) {
 		// Post-callback ctx cancel inside clock() on final tick 6 and inside GuardCurrentV1() at preflight (call 1) and final checkLive (call 6).
 		ctxClk, cancelClk := context.WithCancel(context.Background())
 		var clkTicks atomic.Int64
+		srcClk := newHistoryTestSource(119, w0.hpath.facts)
 		gClk := NewImageCompleteHistoryGrantWithClockV1(historyFixedDeadline, historyGenerousBudget(), func() time.Time {
 			if clkTicks.Add(1) == 6 {
 				cancelClk()
+				srcClk.current.Store(false)
 			}
 			return historyFixedNow
 		})
-		rClk := w0.runInPlanner(t, ctxClk, uint64(119), newHistoryTestSource(119, w0.hpath.facts), gClk, historyOneRowLimits(), nil, nil)
+		rClk := w0.runInPlanner(t, ctxClk, uint64(119), srcClk, gClk, historyOneRowLimits(), nil, nil)
 		cancelClk()
 		logicalMDBXAssert(t, !rClk.cov.IsValid() && rClk.fail != nil && rClk.fail.Kind == ImageCompleteHistoryFailureCanceledV1 && errors.Is(rClk.err, context.Canceled) && gClk.Spent().PointReads == 4, "clock post-callback cancel: %+v %v spent=%+v", rClk.fail, rClk.err, gClk.Spent())
 
-		for _, tc := range []struct{ callAt, wantPR int64 }{{1, 0}, {6, 4}} {
+		for _, tc := range []struct {
+			callAt, wantPR int64
+			mut            func(*ImageCompletePlanInputV1)
+		}{
+			{1, 0, func(in *ImageCompletePlanInputV1) { in.DatabaseID = testHashByte(0xee) }},
+			{6, 4, nil},
+		} {
 			ctxG, cancelG := context.WithCancel(context.Background())
 			srcG := newHistoryTestSource(120, w0.hpath.facts)
 			var guardCalls atomic.Int64
@@ -1273,7 +1292,7 @@ func TestImageCompleteHistoryMDBXScope(t *testing.T) {
 				}
 			}
 			gG := newHistoryTestGrant(historyGenerousBudget())
-			rG := w0.runInPlanner(t, ctxG, uint64(120), srcG, gG, historyOneRowLimits(), nil, nil)
+			rG := w0.runInPlanner(t, ctxG, uint64(120), srcG, gG, historyOneRowLimits(), tc.mut, nil)
 			cancelG()
 			logicalMDBXAssert(t, !rG.cov.IsValid() && rG.fail != nil && rG.fail.Kind == ImageCompleteHistoryFailureCanceledV1 && errors.Is(rG.err, context.Canceled) && gG.Spent().PointReads == uint64(tc.wantPR), "guard post-callback cancel call=%d: %+v %v spent=%+v", tc.callAt, rG.fail, rG.err, gG.Spent())
 		}
