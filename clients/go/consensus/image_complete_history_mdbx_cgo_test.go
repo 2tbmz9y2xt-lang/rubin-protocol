@@ -786,7 +786,7 @@ func TestImageCompleteHistoryMDBXControls(t *testing.T) {
 		logicalMDBXAssert(t, w.store.View(func(r *mdbx.Reader) error { closedReader = r; return nil }) == nil, "capture closed reader")
 		var typedNilSrc *historyTestSource
 
-		check := func(name string, ctx context.Context, wantKind ImageCompleteHistoryFailureKindV1, wantDisp ImageCompleteHistoryDispositionV1, mut func(*ImageCompletePlanInputV1)) {
+		check := func(name string, ctx context.Context, wantKind ImageCompleteHistoryFailureKindV1, wantDisp ImageCompleteHistoryDispositionV1, mut func(*ImageCompletePlanInputV1)) historyRunResult {
 			t.Helper()
 			grant := newHistoryTestGrant(historyGenerousBudget())
 			usedGrant := grant
@@ -798,7 +798,8 @@ func TestImageCompleteHistoryMDBXControls(t *testing.T) {
 				}
 			}
 			res := w.runInPlanner(t, ctx, uint64(1), src, grant, historyOneRowLimits(), wrapMut, nil)
-			logicalMDBXAssert(t, !res.cov.IsValid() && res.fail != nil && res.fail.Kind == wantKind && res.fail.Disposition == wantDisp && usedGrant.Spent() == (ImageCompleteHistoryBudgetV1{}), "%s: fail=%+v err=%v spent=%+v", name, res.fail, res.err, usedGrant.Spent())
+			logicalMDBXAssert(t, !res.cov.IsValid() && res.fail != nil && res.fail.Kind == wantKind && res.fail.Disposition == wantDisp && res.fail.Localization == ImageCompleteHistoryLocalizationNoneV1 && usedGrant.Spent() == (ImageCompleteHistoryBudgetV1{}), "%s: fail=%+v err=%v spent=%+v", name, res.fail, res.err, usedGrant.Spent())
+			return res
 		}
 		var nilCtx context.Context
 		check("nil_ctx", nilCtx, ImageCompleteHistoryFailureInvalidInputV1, ImageCompleteHistoryDispositionLocalInvariantV1, nil)
@@ -822,7 +823,18 @@ func TestImageCompleteHistoryMDBXControls(t *testing.T) {
 		check("invalid_config", context.Background(), ImageCompleteHistoryFailureInvalidInputV1, ImageCompleteHistoryDispositionLocalInvariantV1, func(in *ImageCompletePlanInputV1) { in.OpeningConfig.PageSize = 123 })
 		check("zero_incarnation", context.Background(), ImageCompleteHistoryFailureInvalidInputV1, ImageCompleteHistoryDispositionLocalInvariantV1, func(in *ImageCompletePlanInputV1) { in.Source = newHistoryTestSource(0, w.hpath.facts) })
 		check("wrong_db_id_reader", context.Background(), ImageCompleteHistoryFailureInputContradictionV1, ImageCompleteHistoryDispositionLocalInvariantV1, func(in *ImageCompletePlanInputV1) { in.DatabaseID = testHashByte(0xee) })
-		check("closed_reader", context.Background(), ImageCompleteHistoryFailureNativeReadV1, ImageCompleteHistoryDispositionIncompleteReadV1, func(in *ImageCompletePlanInputV1) { in.Reader = closedReader })
+		rClosed := check("closed_reader", context.Background(), ImageCompleteHistoryFailureInvalidInputV1, ImageCompleteHistoryDispositionLocalInvariantV1, func(in *ImageCompletePlanInputV1) { in.Reader = closedReader })
+		var eeClosed *mdbx.EngineError
+		logicalMDBXAssert(t, errors.As(rClosed.err, &eeClosed) && eeClosed.Class == mdbx.EngineInvalidInput && eeClosed.Diagnostic == "Reader is not active" && any(rClosed.err) == any(error(eeClosed)) && any(rClosed.err) == any(rClosed.fail.Cause), "closed_reader err: %+v %v", rClosed.fail, rClosed.err)
+		store2, err2 := mdbx.Create(filepath.Join(t.TempDir(), "fmt2"), w.cfg)
+		logicalMDBXAssert(t, err2 == nil, "create fmt2 store: %v", err2)
+		t.Cleanup(func() { _ = store2.Close() })
+		logicalMDBXAssert(t, store2.View(func(r2 *mdbx.Reader) error {
+			r := check("format2_reader", context.Background(), ImageCompleteHistoryFailureInvalidInputV1, ImageCompleteHistoryDispositionLocalInvariantV1, func(in *ImageCompletePlanInputV1) { in.Reader = r2 })
+			var ee *mdbx.EngineError
+			logicalMDBXAssert(t, errors.As(r.err, &ee) && ee.Class == mdbx.EngineInvalidInput && ee.Diagnostic == "tree Reader required" && any(r.err) == any(error(ee)) && any(r.err) == any(r.fail.Cause), "format2 err: %+v %v", r.fail, r.err)
+			return nil
+		}) == nil, "fmt2 view")
 
 		badLimits := []ImageCompleteHistoryLimitsV1{
 			{0, 1, 120, 48},
@@ -1364,6 +1376,18 @@ func TestImageCompleteHistoryMDBXScope(t *testing.T) {
 		rBadSup := w.runInPlanner(t, context.Background(), uint64(126), src, gBadSup, historyOneRowLimits(), func(in *ImageCompletePlanInputV1) { in.TerminalSummary.AfterBaseSupply = big.NewInt(1) }, nil)
 		var eBadSup *ImageCompleteErrorV1
 		logicalMDBXAssert(t, !rBadSup.cov.IsValid() && rBadSup.fail != nil && rBadSup.fail.Kind == ImageCompleteHistoryFailureLawV1 && rBadSup.fail.Disposition == ImageCompleteHistoryDispositionLocalInvariantV1 && rBadSup.fail.Localization == ImageCompleteHistoryLocalizationNoneV1 && errors.As(rBadSup.err, &eBadSup) && eBadSup == rBadSup.fail.LawErr && eBadSup.Kind == ImageCompleteFailureContradictionV1 && eBadSup.Source == ImageCompleteSourceTerminalSummaryV1 && eBadSup.Field == ImageCompleteFieldAfterBaseSupplyV1 && eBadSup.Role == 0 && eBadSup.Cause == nil && src.calls.Load() == 0 && gBadSup.Spent().PointReads == 4, "wrong supply: fail=%+v law=%+v", rBadSup.fail, eBadSup)
+		for i, tc := range []struct {
+			field ImageCompleteFieldV1
+			mut   func(*ImageCompletePlanInputV1)
+		}{
+			{ImageCompleteFieldExpectedRootV1, func(in *ImageCompletePlanInputV1) { in.TerminalSummary.UTXORoot[0] ^= 1 }},
+			{ImageCompleteFieldExpectedTopV1, func(in *ImageCompletePlanInputV1) { in.TerminalSummary.Top.Kind = mdbx.TreeTopLeafV1 }},
+		} {
+			gTerm := newHistoryTestGrant(historyGenerousBudget())
+			rTerm := w.runInPlanner(t, context.Background(), uint64(128+i), src, gTerm, historyOneRowLimits(), tc.mut, nil)
+			var eTerm *ImageCompleteErrorV1
+			logicalMDBXAssert(t, !rTerm.cov.IsValid() && rTerm.fail != nil && rTerm.fail.Kind == ImageCompleteHistoryFailureLawV1 && rTerm.fail.Disposition == ImageCompleteHistoryDispositionLocalInvariantV1 && rTerm.fail.Localization == ImageCompleteHistoryLocalizationNoneV1 && errors.As(rTerm.err, &eTerm) && eTerm == rTerm.fail.LawErr && eTerm.Kind == ImageCompleteFailureContradictionV1 && eTerm.Source == ImageCompleteSourceTerminalSummaryV1 && eTerm.Field == tc.field && eTerm.Role == 0 && eTerm.Cause == nil && src.calls.Load() == 0 && gTerm.Spent().PointReads == 4, "terminal local contradiction field=%d: fail=%+v law=%+v", tc.field, rTerm.fail, eTerm)
+		}
 
 		// TerminalSummary LogicalBytes contradiction remains IntegrityV1 / NonLocalizableV1.
 		gBadLB := newHistoryTestGrant(historyGenerousBudget())

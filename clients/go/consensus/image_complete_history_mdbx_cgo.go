@@ -471,7 +471,7 @@ func (s *imageCompleteHistorySession) preflightLiveAndReader() error {
 	}
 	matches, err := s.in.Reader.MatchesTreeDatabaseIDV1(s.in.DatabaseID)
 	if err != nil {
-		return s.failAt(ImageCompleteHistoryFailureNativeReadV1, 0, historyLoc{}, err, err)
+		return s.failAt(ImageCompleteHistoryFailureInvalidInputV1, 0, historyLoc{}, err, err)
 	}
 	if !matches {
 		return s.failAt(ImageCompleteHistoryFailureInputContradictionV1, ImageCompleteHistoryFieldDatabaseIDV1, historyLoc{}, errImageCompleteHistoryControl, nil)
@@ -859,7 +859,7 @@ func (s *imageCompleteHistorySession) failLaw(err error) error {
 	var lawErr *ImageCompleteErrorV1
 	errors.As(err, &lawErr)
 	disp := ImageCompleteHistoryDispositionIntegrityV1
-	if lawErr.Kind == ImageCompleteFailureInvalidExpectedV1 || (lawErr.Kind == ImageCompleteFailureContradictionV1 && lawErr.Source == ImageCompleteSourceTerminalSummaryV1 && lawErr.Field == ImageCompleteFieldAfterBaseSupplyV1) {
+	if lawErr.Kind == ImageCompleteFailureInvalidExpectedV1 || (lawErr.Kind == ImageCompleteFailureContradictionV1 && lawErr.Source == ImageCompleteSourceTerminalSummaryV1 && slices.Contains([]ImageCompleteFieldV1{ImageCompleteFieldExpectedRootV1, ImageCompleteFieldExpectedTopV1, ImageCompleteFieldAfterBaseSupplyV1}, lawErr.Field)) {
 		disp = ImageCompleteHistoryDispositionLocalInvariantV1
 	} else if slices.Contains([]ImageCompleteFailureKindV1{ImageCompleteFailureMissingQualificationV1, ImageCompleteFailureAlreadyCompleteV1, ImageCompleteFailureUnfinishedEntryV1}, lawErr.Kind) {
 		disp = ImageCompleteHistoryDispositionRecoveryArtifactV1
