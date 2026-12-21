@@ -1113,7 +1113,7 @@ func TestImageCompleteHistoryMDBXUnfinished(t *testing.T) {
 		ovGrant := newHistoryTestGrant(ovBudget)
 		ovGrant.state.spent.PointReads = math.MaxUint64
 		ovRes := w.runInPlanner(t, context.Background(), uint64(100), newHistoryTestSource(100, w.hpath.facts), ovGrant, historyOneRowLimits(), nil, nil)
-		logicalMDBXAssert(t, !ovRes.cov.IsValid() && ovRes.fail != nil && ovRes.fail.Kind == ImageCompleteHistoryFailureOverflowV1 && ovGrant.Spent().PointReads == math.MaxUint64, "overflow refusal: %+v", ovRes.fail)
+		logicalMDBXAssert(t, !ovRes.cov.IsValid() && ovRes.fail != nil && ovRes.fail.Kind == ImageCompleteHistoryFailureOverflowV1 && ovRes.fail.Disposition == ImageCompleteHistoryDispositionStorageCapacityV1 && ovRes.fail.Localization == ImageCompleteHistoryLocalizationNoneV1 && ovGrant.Spent().PointReads == math.MaxUint64, "overflow refusal: %+v", ovRes.fail)
 	})
 }
 
@@ -1339,30 +1339,30 @@ func TestImageCompleteHistoryMDBXScope(t *testing.T) {
 			in.ExpectedOriginal.Intent.Context.ReleasePinDigest = testHashByte(0x99)
 		}, nil)
 		var lawErr *ImageCompleteErrorV1
-		logicalMDBXAssert(t, !res.cov.IsValid() && res.fail != nil && res.fail.Kind == ImageCompleteHistoryFailureLawV1 && res.fail.Disposition == ImageCompleteHistoryDispositionIntegrityV1 && errors.As(res.err, &lawErr) && lawErr.Kind == ImageCompleteFailureContradictionV1 && lawErr.Source == ImageCompleteSourceExpectedFactsV1 && lawErr.Field == ImageCompleteFieldReleasePinDigestV1 && lawErr.Role == 0 && lawErr.Cause == nil && src.calls.Load() == 0 && g.Spent().PointReads == 4, "release pin conflict: fail=%+v law=%+v", res.fail, lawErr)
+		logicalMDBXAssert(t, !res.cov.IsValid() && res.fail != nil && res.fail.Kind == ImageCompleteHistoryFailureLawV1 && res.fail.Disposition == ImageCompleteHistoryDispositionIntegrityV1 && errors.As(res.err, &lawErr) && lawErr.Kind == ImageCompleteFailureContradictionV1 && lawErr.Source == ImageCompleteSourceExpectedFactsV1 && lawErr.Field == ImageCompleteFieldReleasePinDigestV1 && lawErr.Role == 0 && lawErr.Cause == nil && src.calls.Load() == 0 && g.Spent().PointReads == 4 && g.Spent().RangePages == 0 && g.Spent().CursorPulls == 0 && g.Spent().HeaderLookups == 0 && g.Spent().BodyVisits == 0, "release pin conflict: fail=%+v law=%+v", res.fail, lawErr)
 
 		// ECONOMY and RETAINED_OLD: omitted, invalid, and differing valid OuterIntent.
 		for i, mode := range []ImageReplacementModeV1{ImageReplacementEconomyV1, ImageReplacementRetainedOldV1} {
 			wr := newHistoryTerminalWorld(t, byte(0x50+i), 6, mdbx.StorageProfilePrunedV1, false, true, mode)
 			beforeR := wr.captureOld(t)
-			gOmit := newHistoryTestGrant(historyGenerousBudget())
-			rOmit := wr.runInPlanner(t, context.Background(), uint64(121), newHistoryTestSource(121, wr.hpath.facts), gOmit, historyOneRowLimits(), func(in *ImageCompletePlanInputV1) { in.OuterIntent = nil }, nil)
+			gOmit, srcOmit := newHistoryTestGrant(historyGenerousBudget()), newHistoryTestSource(121, wr.hpath.facts)
+			rOmit := wr.runInPlanner(t, context.Background(), uint64(121), srcOmit, gOmit, historyOneRowLimits(), func(in *ImageCompletePlanInputV1) { in.OuterIntent = nil }, nil)
 			var eOmit *ImageCompleteErrorV1
-			logicalMDBXAssert(t, !rOmit.cov.IsValid() && rOmit.fail != nil && rOmit.fail.Disposition == ImageCompleteHistoryDispositionRecoveryArtifactV1 && errors.As(rOmit.err, &eOmit) && eOmit.Kind == ImageCompleteFailureMissingQualificationV1 && eOmit.Source == ImageCompleteSourceOuterIntentV1 && eOmit.Field == ImageCompleteFieldOuterIntentV1 && eOmit.Role == 0 && eOmit.Cause == nil, "omit outer mode=%d: %+v %+v", mode, rOmit.fail, eOmit)
+			logicalMDBXAssert(t, !rOmit.cov.IsValid() && rOmit.fail != nil && rOmit.fail.Disposition == ImageCompleteHistoryDispositionRecoveryArtifactV1 && rOmit.fail.Localization == ImageCompleteHistoryLocalizationNoneV1 && errors.As(rOmit.err, &eOmit) && eOmit.Kind == ImageCompleteFailureMissingQualificationV1 && eOmit.Source == ImageCompleteSourceOuterIntentV1 && eOmit.Field == ImageCompleteFieldOuterIntentV1 && eOmit.Role == 0 && eOmit.Cause == nil && srcOmit.calls.Load() == 0 && gOmit.Spent().PointReads == 4 && gOmit.Spent().RangePages == 0 && gOmit.Spent().CursorPulls == 0 && gOmit.Spent().HeaderLookups == 0 && gOmit.Spent().BodyVisits == 0, "omit outer mode=%d: %+v %+v", mode, rOmit.fail, eOmit)
 
-			gInv := newHistoryTestGrant(historyGenerousBudget())
-			rInv := wr.runInPlanner(t, context.Background(), uint64(122), newHistoryTestSource(122, wr.hpath.facts), gInv, historyOneRowLimits(), func(in *ImageCompletePlanInputV1) { bad := ImageSourceIntentV1{}; in.OuterIntent = &bad }, nil)
+			gInv, srcInv := newHistoryTestGrant(historyGenerousBudget()), newHistoryTestSource(122, wr.hpath.facts)
+			rInv := wr.runInPlanner(t, context.Background(), uint64(122), srcInv, gInv, historyOneRowLimits(), func(in *ImageCompletePlanInputV1) { bad := ImageSourceIntentV1{}; in.OuterIntent = &bad }, nil)
 			var eInv *ImageCompleteErrorV1
-			logicalMDBXAssert(t, !rInv.cov.IsValid() && rInv.fail != nil && rInv.fail.Disposition == ImageCompleteHistoryDispositionLocalInvariantV1 && rInv.fail.Localization == ImageCompleteHistoryLocalizationNoneV1 && errors.As(rInv.err, &eInv) && eInv.Kind == ImageCompleteFailureInvalidExpectedV1 && eInv.Source == ImageCompleteSourceOuterIntentV1 && eInv.Field == ImageCompleteFieldOuterIntentV1 && any(eInv.Cause) == any(errImageIntentInvalid), "invalid outer mode=%d: %+v %+v", mode, rInv.fail, eInv)
+			logicalMDBXAssert(t, !rInv.cov.IsValid() && rInv.fail != nil && rInv.fail.Disposition == ImageCompleteHistoryDispositionLocalInvariantV1 && rInv.fail.Localization == ImageCompleteHistoryLocalizationNoneV1 && errors.As(rInv.err, &eInv) && eInv.Kind == ImageCompleteFailureInvalidExpectedV1 && eInv.Source == ImageCompleteSourceOuterIntentV1 && eInv.Field == ImageCompleteFieldOuterIntentV1 && any(eInv.Cause) == any(errImageIntentInvalid) && srcInv.calls.Load() == 0 && gInv.Spent().PointReads == 4 && gInv.Spent().RangePages == 0 && gInv.Spent().CursorPulls == 0 && gInv.Spent().HeaderLookups == 0 && gInv.Spent().BodyVisits == 0, "invalid outer mode=%d: %+v %+v", mode, rInv.fail, eInv)
 
-			gDiff := newHistoryTestGrant(historyGenerousBudget())
-			rDiff := wr.runInPlanner(t, context.Background(), uint64(123), newHistoryTestSource(123, wr.hpath.facts), gDiff, historyOneRowLimits(), func(in *ImageCompletePlanInputV1) {
+			gDiff, srcDiff := newHistoryTestGrant(historyGenerousBudget()), newHistoryTestSource(123, wr.hpath.facts)
+			rDiff := wr.runInPlanner(t, context.Background(), uint64(123), srcDiff, gDiff, historyOneRowLimits(), func(in *ImageCompletePlanInputV1) {
 				diff := *in.OuterIntent
 				diff.Context.ReleasePinDigest = testHashByte(0xaa)
 				in.OuterIntent = &diff
 			}, nil)
 			var eDiff *ImageCompleteErrorV1
-			logicalMDBXAssert(t, !rDiff.cov.IsValid() && rDiff.fail != nil && rDiff.fail.Disposition == ImageCompleteHistoryDispositionIntegrityV1 && rDiff.fail.Localization == ImageCompleteHistoryLocalizationNonLocalizableV1 && errors.As(rDiff.err, &eDiff) && eDiff.Kind == ImageCompleteFailureContradictionV1 && eDiff.Source == ImageCompleteSourceOuterIntentV1 && eDiff.Field == ImageCompleteFieldOuterIntentV1 && eDiff.Role == 0 && any(eDiff.Cause) == any(errImageEnvelopeInvalid) && gDiff.Spent().PointReads == 4, "diff outer mode=%d: %+v %+v", mode, rDiff.fail, eDiff)
+			logicalMDBXAssert(t, !rDiff.cov.IsValid() && rDiff.fail != nil && rDiff.fail.Disposition == ImageCompleteHistoryDispositionIntegrityV1 && rDiff.fail.Localization == ImageCompleteHistoryLocalizationNonLocalizableV1 && errors.As(rDiff.err, &eDiff) && eDiff.Kind == ImageCompleteFailureContradictionV1 && eDiff.Source == ImageCompleteSourceOuterIntentV1 && eDiff.Field == ImageCompleteFieldOuterIntentV1 && eDiff.Role == 0 && any(eDiff.Cause) == any(errImageEnvelopeInvalid) && srcDiff.calls.Load() == 0 && gDiff.Spent().PointReads == 4 && gDiff.Spent().RangePages == 0 && gDiff.Spent().CursorPulls == 0 && gDiff.Spent().HeaderLookups == 0 && gDiff.Spent().BodyVisits == 0, "diff outer mode=%d: %+v %+v", mode, rDiff.fail, eDiff)
 			wr.assertUnchangedOld(t, beforeR)
 		}
 

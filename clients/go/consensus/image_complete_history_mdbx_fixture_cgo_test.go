@@ -705,14 +705,14 @@ func TestImageCompleteHistoryMDBXFixtureFaults(t *testing.T) {
 		bZero.PointReads = 0
 		gZero := newHistoryTestGrant(bZero)
 		rZero, evZero := w.runWithProbe(t, mdbx.SelectedDamageProbeOnly, 0, nil, gZero, nil)
-		logicalMDBXAssert(t, !rZero.cov.IsValid() && rZero.fail != nil && rZero.fail.Kind == ImageCompleteHistoryFailureLimitsV1 && gZero.Spent() == (ImageCompleteHistoryBudgetV1{}) && evZero.OldGets == zeroReads && evZero.OldPulls == zeroReads && evZero.NodeGets == 0 && evZero.NodePulls == 0, "zero limit probe: fail=%+v ev=%+v", rZero.fail, evZero)
+		logicalMDBXAssert(t, !rZero.cov.IsValid() && rZero.fail != nil && rZero.fail.Kind == ImageCompleteHistoryFailureLimitsV1 && rZero.fail.Disposition == ImageCompleteHistoryDispositionStorageCapacityV1 && rZero.fail.Localization == ImageCompleteHistoryLocalizationNoneV1 && gZero.Spent() == (ImageCompleteHistoryBudgetV1{}) && evZero.OldGets == zeroReads && evZero.OldPulls == zeroReads && evZero.NodeGets == 0 && evZero.NodePulls == 0, "zero limit probe: fail=%+v ev=%+v", rZero.fail, evZero)
 
 		bOv := historyGenerousBudget()
 		bOv.PointReads = math.MaxUint64
 		gOv := newHistoryTestGrant(bOv)
 		gOv.state.spent.PointReads = math.MaxUint64
 		rOv, evOv := w.runWithProbe(t, mdbx.SelectedDamageProbeOnly, 0, nil, gOv, nil)
-		logicalMDBXAssert(t, !rOv.cov.IsValid() && rOv.fail != nil && rOv.fail.Kind == ImageCompleteHistoryFailureOverflowV1 && gOv.Spent().PointReads == math.MaxUint64 && evOv.OldGets == zeroReads && evOv.OldPulls == zeroReads && evOv.NodeGets == 0 && evOv.NodePulls == 0, "overflow probe: fail=%+v ev=%+v", rOv.fail, evOv)
+		logicalMDBXAssert(t, !rOv.cov.IsValid() && rOv.fail != nil && rOv.fail.Kind == ImageCompleteHistoryFailureOverflowV1 && rOv.fail.Disposition == ImageCompleteHistoryDispositionStorageCapacityV1 && rOv.fail.Localization == ImageCompleteHistoryLocalizationNoneV1 && gOv.Spent().PointReads == math.MaxUint64 && evOv.OldGets == zeroReads && evOv.OldPulls == zeroReads && evOv.NodeGets == 0 && evOv.NodePulls == 0, "overflow probe: fail=%+v ev=%+v", rOv.fail, evOv)
 		w.assertUnchangedOld(t, before)
 	})
 
@@ -749,10 +749,19 @@ func TestImageCompleteHistoryMDBXFixtureFaults(t *testing.T) {
 
 	t.Run("readat_window_and_post_page_cancellation", func(t *testing.T) {
 		var ticks atomic.Int64
-		clockAt := func(expireTick int64) func() time.Time {
+		clockAt := func(owner *mdbx.OperationReservationOwner, expireTick, bodyFrom int64) func() time.Time {
 			ticks.Store(0)
 			return func() time.Time {
-				if ticks.Add(1) >= expireTick {
+				n, want := ticks.Add(1), uint64(0)
+				if n >= 2 {
+					want = imageCompleteHistoryTempHoldV1
+				}
+				if bodyFrom > 0 && n >= bodyFrom {
+					want += retainedBodyFrameV1
+				}
+				live := mdbx.FixtureReservationLive(owner)
+				logicalMDBXAssert(t, live == want, "tick %d live=%d want=%d", n, live, want)
+				if n >= expireTick {
 					return historyFixedDeadline
 				}
 				return historyFixedNow
@@ -762,33 +771,33 @@ func TestImageCompleteHistoryMDBXFixtureFaults(t *testing.T) {
 		// Tick 15 stops before window-0 ReadAt inside readArchiveBodyWindows, avoiding the second Get EIO probe.
 		wWin0 := cloneHistoryArchiveWorld(t, 720)
 		genKey := bytes.Clone(wWin0.hpath.facts[0].Hash[:])
-		gWin0 := NewImageCompleteHistoryGrantWithClockV1(historyFixedDeadline, historyGenerousBudget(), clockAt(15))
+		gWin0 := NewImageCompleteHistoryGrantWithClockV1(historyFixedDeadline, historyGenerousBudget(), clockAt(wWin0.owner, 15, 14))
 		var rWin0 historyRunResult
 		gets0, fErr0 := mdbx.FixtureBodySecondGetEIO(wWin0.store, 4, genKey, func() {
 			rWin0 = wWin0.runInPlanner(t, context.Background(), uint64(320), newHistoryTestSource(320, wWin0.hpath.facts), gWin0, historyOneRowLimits(), nil, nil)
 		})
 		sp0 := gWin0.Spent()
-		logicalMDBXAssert(t, fErr0 == nil && gets0 == 1 && !rWin0.cov.IsValid() && rWin0.fail != nil && rWin0.fail.Kind == ImageCompleteHistoryFailureCanceledV1 && errors.Is(rWin0.err, context.DeadlineExceeded) && sp0.BodyVisits == 1 && sp0.PointReads == 11 && sp0.BodyBytes == 298 && sp0.Work == 15, "window-0 cancel: gets=%d fErr=%v fail=%+v spent=%+v", gets0, fErr0, rWin0.fail, sp0)
+		logicalMDBXAssert(t, fErr0 == nil && gets0 == 1 && !rWin0.cov.IsValid() && rWin0.fail != nil && rWin0.fail.Kind == ImageCompleteHistoryFailureCanceledV1 && errors.Is(rWin0.err, context.DeadlineExceeded) && sp0.BodyVisits == 1 && sp0.PointReads == 11 && sp0.BodyBytes == 298 && sp0.Work == 15 && ticks.Load() == 15 && mdbx.FixtureReservationLive(wWin0.owner) == 0, "window-0 cancel: gets=%d fErr=%v fail=%+v spent=%+v", gets0, fErr0, rWin0.fail, sp0)
 
 		// Tick 16 cancels between window 0 and window 1 of a 65537-byte body before commitment refusal runs.
 		wMulti := cloneHistoryArchiveWorld(t, 721)
 		multiBody := make([]byte, historyBodyWindowBytes+1)
 		copy(multiBody, wMulti.hpath.bodies[0])
 		logicalMDBXAssert(t, mdbx.FixtureSeedRawRow(wMulti.store, 4, wMulti.hpath.facts[0].Hash[:], multiBody) == nil, "seed multi-window cancel body")
-		gMulti := NewImageCompleteHistoryGrantWithClockV1(historyFixedDeadline, historyGenerousBudget(), clockAt(16))
+		gMulti := NewImageCompleteHistoryGrantWithClockV1(historyFixedDeadline, historyGenerousBudget(), clockAt(wMulti.owner, 16, 14))
 		rMulti, evM := wMulti.runWithProbe(t, mdbx.SelectedDamageProbeOnly, 0, nil, gMulti, nil)
 		spM := gMulti.Spent()
-		logicalMDBXAssert(t, !rMulti.cov.IsValid() && rMulti.fail != nil && rMulti.fail.Kind == ImageCompleteHistoryFailureCanceledV1 && errors.Is(rMulti.err, context.DeadlineExceeded) && any(rMulti.uErr) == any(rMulti.err) && evM.OldGets[4] == 2 && spM.BodyVisits == 1 && spM.PointReads == 12 && spM.BodyBytes == historyBodyWindowBytes+1 && spM.Work == 16, "window-1 cancel: fail=%+v ev=%+v spent=%+v", rMulti.fail, evM, spM)
+		logicalMDBXAssert(t, !rMulti.cov.IsValid() && rMulti.fail != nil && rMulti.fail.Kind == ImageCompleteHistoryFailureCanceledV1 && errors.Is(rMulti.err, context.DeadlineExceeded) && any(rMulti.uErr) == any(rMulti.err) && evM.OldGets[4] == 2 && spM.BodyVisits == 1 && spM.PointReads == 12 && spM.BodyBytes == historyBodyWindowBytes+1 && spM.Work == 16 && ticks.Load() == 16 && mdbx.FixtureReservationLive(wMulti.owner) == 0, "window-1 cancel: fail=%+v ev=%+v spent=%+v", rMulti.fail, evM, spM)
 
 		// Tick 7 on q=0 with a surplus rank-2 row stops right after PrefixPage before debit or surplus IndexDamageV1.
 		wSurp := newHistoryTerminalWorld(t, 0x5c, 6, mdbx.StorageProfileArchiveV1, false, false, ImageReplacementNoneV1)
 		f0 := wSurp.hpath.facts[0]
 		surpKey := fixtureHeightKey(t, wSurp.dest.TargetCurrentID, 0)
 		logicalMDBXAssert(t, mdbx.FixtureSeedRawRow(wSurp.store, 2, surpKey, mdbx.ChainValue(f0.Hash, f0.Parent, f0.CumulativeChainwork)) == nil, "seed q=0 surplus row")
-		gSurp := NewImageCompleteHistoryGrantWithClockV1(historyFixedDeadline, historyGenerousBudget(), clockAt(7))
+		gSurp := NewImageCompleteHistoryGrantWithClockV1(historyFixedDeadline, historyGenerousBudget(), clockAt(wSurp.owner, 7, 0))
 		rSurp := wSurp.runInPlanner(t, context.Background(), uint64(322), newHistoryTestSource(322, wSurp.hpath.facts), gSurp, historyOneRowLimits(), nil, nil)
 		spS, obsS := gSurp.Spent(), gSurp.Observed()
-		logicalMDBXAssert(t, !rSurp.cov.IsValid() && rSurp.fail != nil && rSurp.fail.Kind == ImageCompleteHistoryFailureCanceledV1 && errors.Is(rSurp.err, context.DeadlineExceeded) && spS.RangePages == 1 && spS.Comparisons == 5 && spS.Work == 8 && obsS.CompletedRows == 1 && obsS.ObservedPulls == 2, "post-page surplus cancel: fail=%+v spent=%+v obs=%+v", rSurp.fail, spS, obsS)
+		logicalMDBXAssert(t, !rSurp.cov.IsValid() && rSurp.fail != nil && rSurp.fail.Kind == ImageCompleteHistoryFailureCanceledV1 && errors.Is(rSurp.err, context.DeadlineExceeded) && spS.RangePages == 1 && spS.Comparisons == 5 && spS.Work == 8 && obsS.CompletedRows == 1 && obsS.ObservedPulls == 2 && ticks.Load() == 7 && mdbx.FixtureReservationLive(wSurp.owner) == 0, "post-page surplus cancel: fail=%+v spent=%+v obs=%+v", rSurp.fail, spS, obsS)
 	})
 
 	t.Run("prefix_page_budget_denies_before_native_pull", func(t *testing.T) {

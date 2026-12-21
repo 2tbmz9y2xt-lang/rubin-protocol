@@ -1146,7 +1146,7 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 		for _, obj := range entries {
 			imageEntryExternalCensus(t, fset, sc.files, uses, obj)
 		}
-		if pos, hit := imageHistoryMethodExternalPkgRef(sc.files, uses, historyMethod); hit {
+		if pos, hit := imageHistoryMethodExternalPkgRef(sc.files, uses, historyMethod, imageImports.sources); hit {
 			t.Fatalf("CheckHistoryMDBX external reference at %s", fset.Position(pos))
 		}
 	}
@@ -1362,15 +1362,31 @@ func imageHistoryMethodIntraScan(fset *token.FileSet, files []*ast.File, info *t
 	return token.NoPos, defs, false
 }
 
-func imageHistoryMethodExternalPkgRef(parsed []*ast.File, uses *types.Info, methodObj types.Object) (token.Pos, bool) {
-	pkgImportsConsensus := false
+func imageHistoryMethodImportsConsensus(parsed []*ast.File, sources map[string][]*ast.File, seen map[string]bool) bool {
 	for _, file := range parsed {
-		aliases, dot := imageEntryConsensusImports(file)
-		if len(aliases) > 0 || dot {
-			pkgImportsConsensus = true
-			break
+		if imageHistoryMethodImportsConsensusFile(file, sources, seen) {
+			return true
 		}
 	}
+	return false
+}
+
+func imageHistoryMethodImportsConsensusFile(file *ast.File, sources map[string][]*ast.File, seen map[string]bool) bool {
+	for _, imp := range file.Imports {
+		p := strings.Trim(imp.Path.Value, "\"`")
+		if (imp.Name != nil && imp.Name.Name == "_") || seen[p] {
+			continue
+		}
+		seen[p] = true
+		if p == "github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus" || imageHistoryMethodImportsConsensus(sources[p], sources, seen) {
+			return true
+		}
+	}
+	return false
+}
+
+func imageHistoryMethodExternalPkgRef(parsed []*ast.File, uses *types.Info, methodObj types.Object, sources map[string][]*ast.File) (token.Pos, bool) {
+	pkgImportsConsensus := imageHistoryMethodImportsConsensus(parsed, sources, map[string]bool{})
 	for _, file := range parsed {
 		if pos, hit := imageHistoryMethodExternalFileRef(file, uses, methodObj, pkgImportsConsensus); hit {
 			return pos, true
@@ -1426,7 +1442,7 @@ func checkImageHistoryMethodExternalCensus(t *testing.T) {
 	reexpFile, rErr := parser.ParseFile(fsetReexp, "reexport.go", "package reexport\nimport "+consLit+"\ntype AliasIn = consensus.ImageCompletePlanInputV1\nfunc MakeIn() *consensus.ImageCompletePlanInputV1 { return nil }\n", 0)
 	logicalMDBXAssert(t, rErr == nil, "history reexport parse: %v", rErr)
 	_, reexpPkg := imageEntryTypes(fsetReexp, "example.com/reexport", logicalMDBXStubImporter{consensus: consPkg}, true, reexpFile)
-	imports := logicalMDBXStubImporter{consensus: consPkg, local: map[string]*types.Package{"example.com/reexport": reexpPkg}}
+	imports := logicalMDBXStubImporter{consensus: consPkg, local: map[string]*types.Package{"example.com/reexport": reexpPkg}, sources: map[string][]*ast.File{"example.com/reexport": {reexpFile}}}
 	cases := []struct {
 		name      string
 		src       string
@@ -1455,7 +1471,7 @@ func checkImageHistoryMethodExternalCensus(t *testing.T) {
 		file, pErr := parser.ParseFile(fset, tc.name+".go", tc.src, 0)
 		logicalMDBXAssert(t, pErr == nil, "%s parse: %v", tc.name, pErr)
 		uses, _ := imageEntryTypes(fset, "p", imports, tc.typeCheck, file)
-		_, hit := imageHistoryMethodExternalPkgRef([]*ast.File{file}, uses, methodObj)
+		_, hit := imageHistoryMethodExternalPkgRef([]*ast.File{file}, uses, methodObj, imports.sources)
 		logicalMDBXAssert(t, hit == tc.wantHit, "%s hit=%v want=%v", tc.name, hit, tc.wantHit)
 	}
 	// Multi-file package where a.go imports consensus with an unstubbed wrapper and b.go invokes .CheckHistoryMDBX without importing consensus.
@@ -1482,14 +1498,15 @@ func checkImageHistoryMethodExternalCensus(t *testing.T) {
 		logicalMDBXAssert(t, errA == nil && errB == nil, "%s parse: %v %v", tc.name, errA, errB)
 		parsed := []*ast.File{fA, fB}
 		uses, _ := imageEntryTypes(fset, "p", imports, true, parsed...)
-		_, hit := imageHistoryMethodExternalPkgRef(parsed, uses, methodObj)
+		_, hit := imageHistoryMethodExternalPkgRef(parsed, uses, methodObj, imports.sources)
 		logicalMDBXAssert(t, hit == tc.wantHit, "%s hit=%v want=%v", tc.name, hit, tc.wantHit)
 	}
 	// Transitive 3-package alias chain resolved on demand via sources without pre-populating local.
 	fsetTrans := token.NewFileSet()
 	fA, errA := parser.ParseFile(fsetTrans, "a.go", "package a\nimport "+consLit+"\ntype AliasA = consensus.ImageCompletePlanInputV1\n", 0)
 	fB, errB := parser.ParseFile(fsetTrans, "b.go", "package b\nimport \"example.com/a\"\ntype AliasB = a.AliasA\n", 0)
-	logicalMDBXAssert(t, errA == nil && errB == nil, "transitive parse: %v %v", errA, errB)
+	fC, errC := parser.ParseFile(fsetTrans, "c.go", "package c\ntype C struct{}\n", 0)
+	logicalMDBXAssert(t, errA == nil && errB == nil && errC == nil, "transitive parse: %v %v %v", errA, errB, errC)
 	for _, tc := range []struct {
 		name, src string
 		wantHit   bool
@@ -1497,15 +1514,17 @@ func checkImageHistoryMethodExternalCensus(t *testing.T) {
 		{"transitive_alias_method_expr", "package p\nimport \"example.com/b\"\nvar _ = (*b.AliasB).CheckHistoryMDBX\n", true},
 		{"transitive_alias_method_value", "package p\nimport \"example.com/b\"\nfunc f(in *b.AliasB) { _ = in.CheckHistoryMDBX }\n", true},
 		{"transitive_unrelated_method", "package p\nimport \"example.com/b\"\ntype localT struct{}\nfunc (*localT) CheckHistoryMDBX() {}\nfunc f(x *localT) { x.CheckHistoryMDBX(); var _ *b.AliasB }\n", false},
+		{"transitive_alias_unstubbed_wrap", "package p\nimport \"example.com/b\"\nimport \"example.com/unstubbed\"\nfunc f(in *b.AliasB) { unstubbed.Wrap(in).CheckHistoryMDBX() }\n", true},
+		{"transitive_no_consensus_unstubbed", "package p\nimport \"example.com/c\"\nimport \"example.com/unstubbed\"\nfunc f(x *c.C) { unstubbed.Wrap(x).CheckHistoryMDBX() }\n", false},
 	} {
 		transImports := logicalMDBXStubImporter{
 			consensus: consPkg, local: map[string]*types.Package{}, fset: fsetTrans,
-			sources: map[string][]*ast.File{"example.com/a": {fA}, "example.com/b": {fB}}, resolving: map[string]bool{},
+			sources: map[string][]*ast.File{"example.com/a": {fA}, "example.com/b": {fB}, "example.com/c": {fC}}, resolving: map[string]bool{},
 		}
 		fP, errP := parser.ParseFile(fsetTrans, tc.name+".go", tc.src, 0)
 		logicalMDBXAssert(t, errP == nil, "%s parse: %v", tc.name, errP)
 		uses, _ := imageEntryTypes(fsetTrans, "p", transImports, true, fP)
-		_, hit := imageHistoryMethodExternalPkgRef([]*ast.File{fP}, uses, methodObj)
+		_, hit := imageHistoryMethodExternalPkgRef([]*ast.File{fP}, uses, methodObj, transImports.sources)
 		logicalMDBXAssert(t, hit == tc.wantHit, "%s hit=%v want=%v", tc.name, hit, tc.wantHit)
 	}
 }
