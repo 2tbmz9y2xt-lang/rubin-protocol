@@ -169,6 +169,7 @@ const (
 	ImageCompleteHistoryFailureIndexDamageV1
 	ImageCompleteHistoryFailureSharedDamageV1
 )
+
 const (
 	ImageCompleteHistoryDispositionLocalInvariantV1 ImageCompleteHistoryDispositionV1 = iota + 1
 	ImageCompleteHistoryDispositionStorageCapacityV1
@@ -182,6 +183,7 @@ const (
 	ImageCompleteHistoryLocalizationNonLocalizableV1       ImageCompleteHistoryLocalizationV1 = 1
 	ImageCompleteHistoryLocalizationTargetIndexCandidateV1 ImageCompleteHistoryLocalizationV1 = 2
 )
+
 const (
 	ImageCompleteHistoryFieldNoneV1 ImageCompleteHistoryFieldV1 = iota
 	ImageCompleteHistoryFieldSchemaVersionV1
@@ -353,18 +355,16 @@ func (c ImageCompleteHistoryCoverageV1) SourceIncarnation() (out uint64, ok bool
 }
 
 // MatchesCheckpoint reports whether c is live and matches the canonical encoding of cp (including ARCHIVE q).
-func (c ImageCompleteHistoryCoverageV1) MatchesCheckpoint(cp ImageCheckpointV1) bool {
+func (c ImageCompleteHistoryCoverageV1) MatchesCheckpoint(cp ImageCheckpointV1) (match bool) {
 	raw, err := cp.Encode()
-	match := false
 	return err == nil && c.withLive(func(s *imageCompleteHistoryCoverageState) { match = s.cpDigest == sha3.Sum256(raw) }) && match
 }
 
 // MatchesScope verifies that c is live and matches the exact attempt, Reader, account, grant identity, and source incarnation.
-func (c ImageCompleteHistoryCoverageV1) MatchesScope(attempt any, reader *mdbx.Reader, account *mdbx.OperationAccount, grant *ImageCompleteHistoryGrantV1, sourceIncarnation uint64) bool {
+func (c ImageCompleteHistoryCoverageV1) MatchesScope(attempt any, reader *mdbx.Reader, account *mdbx.OperationAccount, grant *ImageCompleteHistoryGrantV1, sourceIncarnation uint64) (match bool) {
 	if !allImageChecks(validImageCompleteAttemptToken(attempt), reader != nil, account != nil, grant != nil && grant.state != nil, sourceIncarnation != 0) {
 		return false
 	}
-	match := false
 	return c.withLive(func(s *imageCompleteHistoryCoverageState) {
 		match = allImageChecks(s.attempt == attempt, s.reader == reader, s.account == *account, s.grant == grant.state, s.sourceIncarnation == sourceIncarnation)
 	}) && match
@@ -442,9 +442,8 @@ func imageCompleteHistoryPreflight(ctx context.Context, in *ImageCompletePlanInp
 	if !imageCompleteLimitsValid(in.Limits) || in.Grant.state.deadline.IsZero() || !imageCompleteBudgetPositive(in.Grant.state.initial) {
 		return preflightErr(ImageCompleteHistoryFailureLimitsV1, errors.New("invalid IMAGE history check limits"))
 	}
-	snap := *in
-	snap.OuterIntent, snap.TerminalSummary = clonePtr(in.OuterIntent), cloneImageCompleteSummary(in.TerminalSummary)
-	s := &imageCompleteHistorySession{ctx: ctx, in: snap, account: *in.Account, openingCfgBytes: cfgBytes}
+	s := &imageCompleteHistorySession{ctx: ctx, in: *in, account: *in.Account, openingCfgBytes: cfgBytes}
+	s.in.OuterIntent, s.in.TerminalSummary = clonePtr(in.OuterIntent), cloneImageCompleteSummary(in.TerminalSummary)
 	if err := s.preflightLiveAndReader(); err != nil {
 		return nil, s.failure, err
 	}
@@ -572,19 +571,18 @@ func (s *imageCompleteHistorySession) checkArchiveHeightRows(dest ImageDestinati
 }
 
 func (s *imageCompleteHistorySession) lookupProtectedHeader(cp ImageCheckpointV1, h uint64, prevHash [32]byte, prevWork [40]byte) (ImageCompleteHeaderFactV1, error) {
-	var zero ImageCompleteHeaderFactV1
 	if err := s.liveDebit(ImageCompleteHistoryBudgetV1{HeaderLookups: 1, Work: 1}); err != nil {
-		return zero, err
+		return ImageCompleteHeaderFactV1{}, err
 	}
 	fact, srcErr := s.in.Source.QualifiedHeaderAtV1(h)
 	if srcErr != nil {
-		return zero, s.failAt(ImageCompleteHistoryFailureSourceRefusalV1, 0, historyLoc{height: h, hasHeight: true}, srcErr, srcErr)
+		return ImageCompleteHeaderFactV1{}, s.failAt(ImageCompleteHistoryFailureSourceRefusalV1, 0, historyLoc{height: h, hasHeight: true}, srcErr, srcErr)
 	}
 	if err := s.liveDebit(ImageCompleteHistoryBudgetV1{HashBytes: mdbx.Initial148HeaderBytes, Comparisons: 1, Work: 1}); err != nil {
-		return zero, err
+		return ImageCompleteHeaderFactV1{}, err
 	}
 	if !validateImageCompleteProtectedHeader(cp, s.in.ExpectedOriginal, h, prevHash, prevWork, fact) {
-		return zero, s.failAt(ImageCompleteHistoryFailureInputContradictionV1, ImageCompleteHistoryFieldProtectedHeaderV1, historyLoc{height: h, hasHeight: true, hash: fact.Hash}, errors.New("contradictory protected IMAGE history header"), nil)
+		return ImageCompleteHeaderFactV1{}, s.failAt(ImageCompleteHistoryFailureInputContradictionV1, ImageCompleteHistoryFieldProtectedHeaderV1, historyLoc{height: h, hasHeight: true, hash: fact.Hash}, errors.New("contradictory protected IMAGE history header"), nil)
 	}
 	return fact, nil
 }
@@ -678,7 +676,7 @@ func (s *imageCompleteHistorySession) inspectArchiveBodyRow(loc historyLoc, fact
 }
 
 func (s *imageCompleteHistorySession) readArchiveBodyWindows(loc historyLoc, row mdbx.LargeImageRowV1, dst []byte) error {
-	for off, bodyLen := uint64(0), uint64(len(dst)); off < bodyLen; {
+	for off, bodyLen := uint64(0), uint64(len(dst)); off < bodyLen; off += imageCompleteHistoryBodyWindowBytes {
 		if err := s.checkLive(); err != nil {
 			return err
 		}
@@ -686,7 +684,6 @@ func (s *imageCompleteHistorySession) readArchiveBodyWindows(loc historyLoc, row
 		if _, err := row.ReadAt(dst[off:end], off); err != nil {
 			return s.failAt(ImageCompleteHistoryFailureNativeReadV1, 0, loc, err, err)
 		}
-		off = end
 	}
 	return nil
 }
@@ -742,8 +739,7 @@ func exhaustImageCompletePrefixMDBX(s *imageCompleteHistorySession, sp prefixSpe
 		if page.Stop == mdbx.PrefixPageExhausted {
 			return nil
 		}
-		n := copy(afterBuf[:], page.Rows[len(page.Rows)-1].Key)
-		after, page.Rows = afterBuf[:n], nil
+		after = afterBuf[:copy(afterBuf[:], page.Rows[len(page.Rows)-1].Key)]
 	}
 }
 
@@ -868,18 +864,23 @@ func isNilInterfaceValue(x any) bool {
 	v := reflect.ValueOf(x)
 	return slices.Contains([]reflect.Kind{reflect.Chan, reflect.Func, reflect.Map, reflect.Pointer, reflect.Slice}, v.Kind()) && v.IsNil()
 }
+
 func validImageCompleteAttemptToken(tok any) bool {
 	return tok != nil && reflect.ValueOf(tok).Comparable() && !reflect.ValueOf(tok).IsZero()
 }
+
 func imageCompleteLimitsValid(l ImageCompleteHistoryLimitsV1) bool {
 	return allImageChecks(l.IndexPageRows >= 1, l.IndexPageRows <= mdbx.MaxPrefixPageRows, l.OwnerPageRows >= 1, l.OwnerPageRows <= mdbx.MaxPrefixPageRows, l.IndexPageBytes >= imageCompleteHistoryMinIndexPageBytes, l.IndexPageBytes <= imageCompleteHistoryMaxPageBytes, l.OwnerPageBytes >= imageCompleteHistoryMinOwnerPageBytes, l.OwnerPageBytes <= imageCompleteHistoryMaxPageBytes)
 }
+
 func budgetFields(b *ImageCompleteHistoryBudgetV1) [10]*uint64 {
 	return [10]*uint64{&b.PointReads, &b.RangePages, &b.CursorPulls, &b.HeaderLookups, &b.BodyVisits, &b.PageBytes, &b.BodyBytes, &b.HashBytes, &b.Comparisons, &b.Work}
 }
+
 func imageCompleteBudgetPositive(b ImageCompleteHistoryBudgetV1) bool {
 	return !slices.Contains([]uint64{b.PointReads, b.RangePages, b.CursorPulls, b.HeaderLookups, b.BodyVisits, b.PageBytes, b.BodyBytes, b.HashBytes, b.Comparisons, b.Work}, 0)
 }
+
 func clonePtr[T any](p *T) *T {
 	if p != nil {
 		v := *p
@@ -889,11 +890,10 @@ func clonePtr[T any](p *T) *T {
 }
 
 func cloneImageCompleteSummary(s ImageCompleteTerminalSummaryV1) ImageCompleteTerminalSummaryV1 {
-	out := s
-	out.LastKey, out.Top.Node = clonePtr(s.LastKey), clonePtr(s.Top.Node)
-	out.Frontier.Levels = slices.Clone(s.Frontier.Levels)
+	s.LastKey, s.Top.Node = clonePtr(s.LastKey), clonePtr(s.Top.Node)
+	s.Frontier.Levels = slices.Clone(s.Frontier.Levels)
 	if s.AfterBaseSupply != nil {
-		out.AfterBaseSupply = new(big.Int).Set(s.AfterBaseSupply)
+		s.AfterBaseSupply = new(big.Int).Set(s.AfterBaseSupply)
 	}
-	return out
+	return s
 }

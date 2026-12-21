@@ -457,7 +457,6 @@ type historyOldSnapshot struct {
 	active11   [2][]byte
 	target10   [2][]byte
 	target11OK [2]bool
-	ev12OK     bool
 }
 
 func (w *historyTestWorld) captureOld(t *testing.T) historyOldSnapshot {
@@ -490,7 +489,6 @@ func (w *historyTestWorld) captureOld(t *testing.T) historyOldSnapshot {
 				}
 				_, snap.target11OK[i] = readMeta(btMeta(0x11, g))
 			}
-			_, snap.ev12OK = readMeta(append([]byte{0x12}, w.dbID[:]...))
 			return mdbx.TreeImagePublicationV1{}, errHistoryTestStop
 		})
 		logicalMDBXAssert(t, truth == mdbx.CommitTruthOld && stage == mdbx.UpdateStagePrewrite && idx == -1 && any(uErr) == any(errHistoryTestStop), "capture old: %v %v %d %v", truth, stage, idx, uErr)
@@ -768,10 +766,14 @@ func TestImageCompleteHistoryMDBXControls(t *testing.T) {
 		check("closed_reader", context.Background(), ImageCompleteHistoryFailureNativeReadV1, ImageCompleteHistoryDispositionIncompleteReadV1, func(in *ImageCompletePlanInputV1) { in.Reader = closedReader })
 
 		badLimits := []ImageCompleteHistoryLimitsV1{
-			{0, 1, 120, 48}, {mdbx.MaxPrefixPageRows + 1, 1, 120, 48},
-			{1, 0, 120, 48}, {1, mdbx.MaxPrefixPageRows + 1, 120, 48},
-			{1, 1, 119, 48}, {1, 1, imageCompleteHistoryMaxPageBytes + 1, 48},
-			{1, 1, 120, 47}, {1, 1, 120, imageCompleteHistoryMaxPageBytes + 1},
+			{0, 1, 120, 48},
+			{mdbx.MaxPrefixPageRows + 1, 1, 120, 48},
+			{1, 0, 120, 48},
+			{1, mdbx.MaxPrefixPageRows + 1, 120, 48},
+			{1, 1, 119, 48},
+			{1, 1, imageCompleteHistoryMaxPageBytes + 1, 48},
+			{1, 1, 120, 47},
+			{1, 1, 120, imageCompleteHistoryMaxPageBytes + 1},
 		}
 		for _, bl := range badLimits {
 			check("bad_limits", context.Background(), ImageCompleteHistoryFailureLimitsV1, ImageCompleteHistoryDispositionStorageCapacityV1, func(in *ImageCompletePlanInputV1) { in.Limits = bl })
