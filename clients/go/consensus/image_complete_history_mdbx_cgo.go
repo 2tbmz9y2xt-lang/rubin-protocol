@@ -505,8 +505,8 @@ func validateImageCompleteControlsMDBX(s *imageCompleteHistorySession) (ImageChe
 	return validateImageCompleteAuthorityLaw(s, tree)
 }
 
-func authorityFrontierHashBound(payloadLen int) uint64 {
-	return 2 * max(uint64(19), min(uint64(288), uint64(payloadLen)/34)*121)
+func authorityFrontierHashBound(payloadLen uint64) uint64 {
+	return 2 * max(uint64(19), min(uint64(288), payloadLen/34)*121)
 }
 
 func archiveBodyMaxHashBytes(bodyLen uint64) uint64 {
@@ -522,7 +522,7 @@ func historyHeightKey(gen, h uint64) []byte {
 }
 
 func validateImageCompleteAuthorityLaw(s *imageCompleteHistorySession, tree mdbx.TreeAuthorityV1) (ImageCheckpointV1, *ImageCompleteErrorV1, error) {
-	if err := s.debit(ImageCompleteHistoryBudgetV1{HashBytes: authorityFrontierHashBound(len(tree.Progress.Payload)), Comparisons: 1, Work: 1}); err != nil {
+	if err := s.debit(ImageCompleteHistoryBudgetV1{HashBytes: authorityFrontierHashBound(uint64(len(tree.Progress.Payload))), Comparisons: 1, Work: 1}); err != nil {
 		return ImageCheckpointV1{}, nil, err
 	}
 	cp, err := validateImageCompleteStored(tree, s.in.OuterIntent)
@@ -875,7 +875,7 @@ func isNilInterfaceValue(x any) bool {
 
 func validImageCompleteAttemptToken(tok any) bool {
 	v := reflect.ValueOf(tok)
-	return tok != nil && v.Comparable() && !v.IsZero() && v.Equal(v)
+	return tok != nil && v.Comparable() && !v.IsZero() && v.Equal(reflect.ValueOf(tok))
 }
 
 func budgetFields(b *ImageCompleteHistoryBudgetV1) [10]*uint64 {
