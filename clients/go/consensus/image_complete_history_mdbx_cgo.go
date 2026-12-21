@@ -4,6 +4,7 @@ package consensus
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha3"
 	"encoding/binary"
@@ -510,16 +511,20 @@ func validateImageCompleteAuthorityLaw(s *imageCompleteHistorySession, tree mdbx
 	if err := validateImageCompleteOriginal(cp, s.in.ExpectedOriginal); err != nil {
 		return ImageCheckpointV1{}, nil, s.failLaw(err)
 	}
-	s.cpDigest = sha3.Sum256(tree.Progress.Payload)
+	return finalizeImageCompleteTerminal(s, cp, tree.Progress.Payload)
+}
+
+func finalizeImageCompleteTerminal(s *imageCompleteHistorySession, cp ImageCheckpointV1, payload []byte) (ImageCheckpointV1, *ImageCompleteErrorV1, error) {
 	_, termErr := validateImageCompleteTerminal(cp, s.in.ExpectedOriginal, s.in.TerminalSummary)
-	if termErr == nil {
-		return cp, nil, nil
+	var deferred *ImageCompleteErrorV1
+	if termErr != nil && (!errors.As(termErr, &deferred) || !isDeferrableUnfinishedHistory(deferred)) {
+		return ImageCheckpointV1{}, nil, s.failLaw(termErr)
 	}
-	var lawErr *ImageCompleteErrorV1
-	if errors.As(termErr, &lawErr) && isDeferrableUnfinishedHistory(lawErr) {
-		return cp, lawErr, nil
+	if err := s.debit(ImageCompleteHistoryBudgetV1{HashBytes: uint64(len(payload)), Work: 1}); err != nil {
+		return ImageCheckpointV1{}, nil, err
 	}
-	return ImageCheckpointV1{}, nil, s.failLaw(termErr)
+	s.cpDigest = sha3.Sum256(payload)
+	return cp, deferred, nil
 }
 
 func isDeferrableUnfinishedHistory(lawErr *ImageCompleteErrorV1) bool {
@@ -592,7 +597,10 @@ func validateImageCompleteProtectedHeader(cp ImageCheckpointV1, exp ImageComplet
 		linkOK = fact.Parent == prevHash && bytes.Compare(fact.CumulativeChainwork[:], prevWork[:]) > 0
 	}
 	pinOK := h != intent.Context.PinHeight || fact.Hash == intent.Context.PinBlockHash
-	baseOK := h != intent.Base.Height || allImageChecks(fact.Hash == intent.Base.BlockHash, fact.CumulativeChainwork == exp.BaseWork, parsed.UtxoRoot == intent.Base.UTXORoot)
+	baseOK := bytes.Compare(fact.CumulativeChainwork[:], exp.BaseWork[:]) < 0
+	if h == intent.Base.Height {
+		baseOK = allImageChecks(fact.Hash == intent.Base.BlockHash, fact.CumulativeChainwork == exp.BaseWork, parsed.UtxoRoot == intent.Base.UTXORoot)
+	}
 	return allImageChecks(fact.Height == h, bound, parsed.PrevBlockHash == fact.Parent, validImageWork40(fact.CumulativeChainwork), linkOK, pinOK, baseOK)
 }
 
@@ -653,7 +661,7 @@ func (s *imageCompleteHistorySession) inspectArchiveBodyRow(loc historyLoc, fact
 		return s.failAt(ImageCompleteHistoryFailureSharedDamageV1, ImageCompleteHistoryFieldRowWidthV1, loc, errImageCompleteHistoryShared, nil)
 	}
 	chunks := (bodyLen-1)/imageCompleteHistoryBodyWindowBytes + 1
-	if err := s.debit(ImageCompleteHistoryBudgetV1{PointReads: chunks, BodyBytes: bodyLen, HashBytes: bodyLen, Comparisons: 1, Work: chunks}); err != nil {
+	if err := s.liveDebit(ImageCompleteHistoryBudgetV1{PointReads: chunks, BodyBytes: bodyLen, HashBytes: bodyLen, Comparisons: 1, Work: chunks}); err != nil {
 		return err
 	}
 	raw := make([]byte, bodyLen)
@@ -816,32 +824,29 @@ func (s *imageCompleteHistorySession) liveDebit(delta ImageCompleteHistoryBudget
 	return s.debit(delta)
 }
 
-var historyFailureDisp = [...]ImageCompleteHistoryDispositionV1{
-	ImageCompleteHistoryFailureInvalidInputV1: ImageCompleteHistoryDispositionLocalInvariantV1, ImageCompleteHistoryFailureLimitsV1: ImageCompleteHistoryDispositionStorageCapacityV1, ImageCompleteHistoryFailureOverflowV1: ImageCompleteHistoryDispositionStorageCapacityV1,
-	ImageCompleteHistoryFailureCapacityV1: ImageCompleteHistoryDispositionStorageCapacityV1, ImageCompleteHistoryFailureCanceledV1: ImageCompleteHistoryDispositionLocalCanceledV1, ImageCompleteHistoryFailureStaleGuardV1: ImageCompleteHistoryDispositionStaleLocalPlanV1,
-	ImageCompleteHistoryFailureNativeReadV1: ImageCompleteHistoryDispositionIncompleteReadV1, ImageCompleteHistoryFailureControlDamageV1: ImageCompleteHistoryDispositionIntegrityV1, ImageCompleteHistoryFailureUnfinishedHistoryV1: ImageCompleteHistoryDispositionRecoveryArtifactV1,
-	ImageCompleteHistoryFailureSourceRefusalV1: ImageCompleteHistoryDispositionRecoveryArtifactV1, ImageCompleteHistoryFailureInputContradictionV1: ImageCompleteHistoryDispositionLocalInvariantV1, ImageCompleteHistoryFailureIndexDamageV1: ImageCompleteHistoryDispositionTargetIndexV1,
-	ImageCompleteHistoryFailureSharedDamageV1: ImageCompleteHistoryDispositionIntegrityV1,
-}
+var (
+	historyFailureDisp = [...]ImageCompleteHistoryDispositionV1{
+		ImageCompleteHistoryFailureInvalidInputV1: ImageCompleteHistoryDispositionLocalInvariantV1, ImageCompleteHistoryFailureLimitsV1: ImageCompleteHistoryDispositionStorageCapacityV1, ImageCompleteHistoryFailureOverflowV1: ImageCompleteHistoryDispositionStorageCapacityV1,
+		ImageCompleteHistoryFailureCapacityV1: ImageCompleteHistoryDispositionStorageCapacityV1, ImageCompleteHistoryFailureCanceledV1: ImageCompleteHistoryDispositionLocalCanceledV1, ImageCompleteHistoryFailureStaleGuardV1: ImageCompleteHistoryDispositionStaleLocalPlanV1,
+		ImageCompleteHistoryFailureNativeReadV1: ImageCompleteHistoryDispositionIncompleteReadV1, ImageCompleteHistoryFailureControlDamageV1: ImageCompleteHistoryDispositionIntegrityV1, ImageCompleteHistoryFailureUnfinishedHistoryV1: ImageCompleteHistoryDispositionRecoveryArtifactV1,
+		ImageCompleteHistoryFailureSourceRefusalV1: ImageCompleteHistoryDispositionRecoveryArtifactV1, ImageCompleteHistoryFailureInputContradictionV1: ImageCompleteHistoryDispositionLocalInvariantV1, ImageCompleteHistoryFailureIndexDamageV1: ImageCompleteHistoryDispositionTargetIndexV1,
+		ImageCompleteHistoryFailureSharedDamageV1: ImageCompleteHistoryDispositionIntegrityV1,
+	}
+	historyFailureLoc = [...]ImageCompleteHistoryLocalizationV1{ImageCompleteHistoryDispositionIntegrityV1: ImageCompleteHistoryLocalizationNonLocalizableV1, ImageCompleteHistoryDispositionTargetIndexV1: ImageCompleteHistoryLocalizationTargetIndexCandidateV1}
+)
 
 func (s *imageCompleteHistorySession) failAt(kind ImageCompleteHistoryFailureKindV1, field ImageCompleteHistoryFieldV1, loc historyLoc, cause, ret error) error {
-	disp, locKind := historyFailureDisp[kind], ImageCompleteHistoryLocalizationNoneV1
-	switch disp {
-	case ImageCompleteHistoryDispositionIntegrityV1:
-		locKind = ImageCompleteHistoryLocalizationNonLocalizableV1
-	case ImageCompleteHistoryDispositionTargetIndexV1:
-		locKind = ImageCompleteHistoryLocalizationTargetIndexCandidateV1
-	default:
+	disp := historyFailureDisp[kind]
+	var ee *mdbx.EngineError
+	if kind == ImageCompleteHistoryFailureNativeReadV1 && errors.As(cause, &ee) && ee != nil && ee.Class == mdbx.EngineIntegrity {
+		disp = ImageCompleteHistoryDispositionIntegrityV1
 	}
 	s.failure = &ImageCompleteHistoryFailureV1{
-		Kind: kind, Disposition: disp, Localization: locKind, Field: field,
+		Kind: kind, Disposition: disp, Localization: historyFailureLoc[disp], Field: field,
 		Rank: loc.rank, Key: bytes.Clone(loc.key), Role: loc.role, Generation: loc.gen,
 		Height: loc.height, HasHeight: loc.hasHeight, Hash: loc.hash, Cause: cause,
 	}
-	if ret != nil {
-		return ret
-	}
-	return s.failure
+	return cmp.Or(ret, error(s.failure))
 }
 
 func (s *imageCompleteHistorySession) failLaw(err error) error {
