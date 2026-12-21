@@ -740,8 +740,16 @@ func TestImageCompleteHistoryMDBXControls(t *testing.T) {
 		check := func(name string, ctx context.Context, wantKind ImageCompleteHistoryFailureKindV1, wantDisp ImageCompleteHistoryDispositionV1, mut func(*ImageCompletePlanInputV1)) {
 			t.Helper()
 			grant := newHistoryTestGrant(historyGenerousBudget())
-			res := w.runInPlanner(t, ctx, uint64(1), src, grant, historyOneRowLimits(), mut, nil)
-			logicalMDBXAssert(t, !res.cov.IsValid() && res.fail != nil && res.fail.Kind == wantKind && res.fail.Disposition == wantDisp && grant.Spent() == (ImageCompleteHistoryBudgetV1{}), "%s: fail=%+v err=%v spent=%+v", name, res.fail, res.err, grant.Spent())
+			usedGrant := grant
+			var wrapMut func(*ImageCompletePlanInputV1)
+			if mut != nil {
+				wrapMut = func(in *ImageCompletePlanInputV1) {
+					mut(in)
+					usedGrant = in.Grant
+				}
+			}
+			res := w.runInPlanner(t, ctx, uint64(1), src, grant, historyOneRowLimits(), wrapMut, nil)
+			logicalMDBXAssert(t, !res.cov.IsValid() && res.fail != nil && res.fail.Kind == wantKind && res.fail.Disposition == wantDisp && usedGrant.Spent() == (ImageCompleteHistoryBudgetV1{}), "%s: fail=%+v err=%v spent=%+v", name, res.fail, res.err, usedGrant.Spent())
 		}
 		var nilCtx context.Context
 		check("nil_ctx", nilCtx, ImageCompleteHistoryFailureInvalidInputV1, ImageCompleteHistoryDispositionLocalInvariantV1, nil)
@@ -758,6 +766,8 @@ func TestImageCompleteHistoryMDBXControls(t *testing.T) {
 		check("typed_nil_source", context.Background(), ImageCompleteHistoryFailureInvalidInputV1, ImageCompleteHistoryDispositionLocalInvariantV1, func(in *ImageCompletePlanInputV1) { in.Source = typedNilSrc })
 		check("nil_attempt", context.Background(), ImageCompleteHistoryFailureInvalidInputV1, ImageCompleteHistoryDispositionLocalInvariantV1, func(in *ImageCompletePlanInputV1) { in.Attempt = nil })
 		check("uncomparable_attempt", context.Background(), ImageCompleteHistoryFailureInvalidInputV1, ImageCompleteHistoryDispositionLocalInvariantV1, func(in *ImageCompletePlanInputV1) { in.Attempt = []byte{1} })
+		check("nan_attempt", context.Background(), ImageCompleteHistoryFailureInvalidInputV1, ImageCompleteHistoryDispositionLocalInvariantV1, func(in *ImageCompletePlanInputV1) { in.Attempt = math.NaN() })
+		check("nan_struct_attempt", context.Background(), ImageCompleteHistoryFailureInvalidInputV1, ImageCompleteHistoryDispositionLocalInvariantV1, func(in *ImageCompletePlanInputV1) { in.Attempt = struct{ F float64 }{F: math.NaN()} })
 		check("zero_attempt", context.Background(), ImageCompleteHistoryFailureInvalidInputV1, ImageCompleteHistoryDispositionLocalInvariantV1, func(in *ImageCompletePlanInputV1) { in.Attempt = uint64(0) })
 		check("zero_db_id", context.Background(), ImageCompleteHistoryFailureInvalidInputV1, ImageCompleteHistoryDispositionLocalInvariantV1, func(in *ImageCompletePlanInputV1) { in.DatabaseID = [32]byte{} })
 		check("invalid_config", context.Background(), ImageCompleteHistoryFailureInvalidInputV1, ImageCompleteHistoryDispositionLocalInvariantV1, func(in *ImageCompletePlanInputV1) { in.OpeningConfig.PageSize = 123 })

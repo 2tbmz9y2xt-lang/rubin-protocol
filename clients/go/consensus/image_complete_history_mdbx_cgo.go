@@ -866,7 +866,8 @@ func isNilInterfaceValue(x any) bool {
 }
 
 func validImageCompleteAttemptToken(tok any) bool {
-	return tok != nil && reflect.ValueOf(tok).Comparable() && !reflect.ValueOf(tok).IsZero()
+	v := reflect.ValueOf(tok)
+	return tok != nil && v.Comparable() && !v.IsZero() && v.Equal(v)
 }
 
 func imageCompleteLimitsValid(l ImageCompleteHistoryLimitsV1) bool {
