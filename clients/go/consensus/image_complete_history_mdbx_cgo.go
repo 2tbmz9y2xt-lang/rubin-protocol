@@ -852,15 +852,15 @@ func (s *imageCompleteHistorySession) failAt(kind ImageCompleteHistoryFailureKin
 func (s *imageCompleteHistorySession) failLaw(err error) error {
 	var lawErr *ImageCompleteErrorV1
 	errors.As(err, &lawErr)
-	disp, loc := ImageCompleteHistoryDispositionIntegrityV1, ImageCompleteHistoryLocalizationNonLocalizableV1
-	switch lawErr.Kind {
-	case ImageCompleteFailureMissingQualificationV1, ImageCompleteFailureAlreadyCompleteV1, ImageCompleteFailureUnfinishedEntryV1:
-		disp, loc = ImageCompleteHistoryDispositionRecoveryArtifactV1, ImageCompleteHistoryLocalizationNoneV1
-	case ImageCompleteFailureInvalidExpectedV1:
-		disp, loc = ImageCompleteHistoryDispositionLocalInvariantV1, ImageCompleteHistoryLocalizationNoneV1
-	default:
+	disp := ImageCompleteHistoryDispositionIntegrityV1
+	supplyMismatch := lawErr.Kind == ImageCompleteFailureContradictionV1 && lawErr.Source == ImageCompleteSourceTerminalSummaryV1 && lawErr.Field == ImageCompleteFieldAfterBaseSupplyV1
+	switch {
+	case lawErr.Kind == ImageCompleteFailureInvalidExpectedV1 || supplyMismatch:
+		disp = ImageCompleteHistoryDispositionLocalInvariantV1
+	case lawErr.Kind == ImageCompleteFailureMissingQualificationV1 || lawErr.Kind == ImageCompleteFailureAlreadyCompleteV1 || lawErr.Kind == ImageCompleteFailureUnfinishedEntryV1:
+		disp = ImageCompleteHistoryDispositionRecoveryArtifactV1
 	}
-	s.failure = &ImageCompleteHistoryFailureV1{Kind: ImageCompleteHistoryFailureLawV1, Disposition: disp, Localization: loc, Field: ImageCompleteHistoryFieldAuthorityV1, Key: []byte{0x02}, LawErr: lawErr, Cause: lawErr}
+	s.failure = &ImageCompleteHistoryFailureV1{Kind: ImageCompleteHistoryFailureLawV1, Disposition: disp, Localization: historyFailureLoc[disp], Field: ImageCompleteHistoryFieldAuthorityV1, Key: []byte{0x02}, LawErr: lawErr, Cause: lawErr}
 	return lawErr
 }
 
