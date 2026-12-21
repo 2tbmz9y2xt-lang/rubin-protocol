@@ -1495,6 +1495,7 @@ func checkImageHistoryMethodExternalCensus(t *testing.T) {
 		wantHit   bool
 	}{
 		{"transitive_alias_method_expr", "package p\nimport \"example.com/b\"\nvar _ = (*b.AliasB).CheckHistoryMDBX\n", true},
+		{"transitive_alias_method_value", "package p\nimport \"example.com/b\"\nfunc f(in *b.AliasB) { _ = in.CheckHistoryMDBX }\n", true},
 		{"transitive_unrelated_method", "package p\nimport \"example.com/b\"\ntype localT struct{}\nfunc (*localT) CheckHistoryMDBX() {}\nfunc f(x *localT) { x.CheckHistoryMDBX(); var _ *b.AliasB }\n", false},
 	} {
 		transImports := logicalMDBXStubImporter{
