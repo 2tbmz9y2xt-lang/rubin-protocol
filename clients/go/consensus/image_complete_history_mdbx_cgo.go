@@ -402,7 +402,7 @@ func (s *imageCompleteHistorySession) runHeldCheck() (err error) {
 		return s.failAt(ImageCompleteHistoryFailureInvalidInputV1, 0, ImageCompleteHistoryFailureV1{}, err, nil)
 	}
 	s.in.OuterIntent, s.in.TerminalSummary = clonePtr(s.in.OuterIntent), cloneImageCompleteSummary(s.in.TerminalSummary)
-	if err = s.preflightLiveAndReader(); err != nil {
+	if err := s.preflightLiveAndReader(); err != nil {
 		return err
 	}
 	if s.cp, s.deferred, err = validateImageCompleteControlsMDBX(s); err != nil || s.cp.OriginalSourceIntent.Profile == mdbx.StorageProfilePrunedV1 {

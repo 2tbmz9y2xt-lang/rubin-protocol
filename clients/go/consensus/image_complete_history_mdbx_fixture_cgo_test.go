@@ -11,7 +11,6 @@ import (
 	"go/parser"
 	"go/token"
 	"math"
-	"reflect"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -411,7 +410,7 @@ func TestImageCompleteHistoryMDBXFixtureDamage(t *testing.T) {
 			logicalMDBXAssert(t, res.fail.Kind == ImageCompleteHistoryFailureIndexDamageV1 && res.fail.Disposition == ImageCompleteHistoryDispositionTargetIndexV1 && res.fail.Localization == ImageCompleteHistoryLocalizationTargetIndexCandidateV1 && res.fail.Field == ImageCompleteHistoryFieldIndexWorkV1 && res.fail.Rank == 2 && res.fail.Role == ImageSeedRoleCurrentV1 && res.fail.Generation == 3 && res.fail.HasHeight && res.fail.Height == 0 && bytes.Equal(res.fail.Key, hkCur0) && any(res.fail.Cause) == any(errImageCompleteHistoryIndex) && ev.OldGets[3] == 0, "bad work delRank3=%v: %+v ev=%+v", delRank3, res.fail, ev)
 			workFails[i] = *res.fail
 		}
-		logicalMDBXAssert(t, reflect.DeepEqual(workFails[0], workFails[1]) && any(workFails[0].Cause) == any(workFails[1].Cause), "bad work cause diverged with rank 3 deletion")
+		logicalMDBXAssert(t, workFails[0].Kind == workFails[1].Kind && workFails[0].Disposition == workFails[1].Disposition && workFails[0].Localization == workFails[1].Localization && workFails[0].Field == workFails[1].Field && workFails[0].Rank == workFails[1].Rank && workFails[0].Role == workFails[1].Role && workFails[0].Generation == workFails[1].Generation && workFails[0].HasHeight == workFails[1].HasHeight && workFails[0].Height == workFails[1].Height && workFails[0].Hash == workFails[1].Hash && bytes.Equal(workFails[0].Key, workFails[1].Key) && workFails[0].LawErr == workFails[1].LawErr && any(workFails[0].Cause) == any(workFails[1].Cause), "bad work cause diverged with rank 3 deletion")
 	})
 
 	t.Run("wrong_parent_cur_rank2_h0", func(t *testing.T) {

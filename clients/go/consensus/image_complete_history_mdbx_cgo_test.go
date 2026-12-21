@@ -268,6 +268,7 @@ func readHistoryStoreFiles(path string) ([]byte, []byte, error) {
 	}
 	return dat, lck, nil
 }
+
 func commitHistoryTag3Height(t *testing.T, store *mdbx.Store, owner *mdbx.OperationReservationOwner, cp *ImageCheckpointV1, fact ImageCompleteHeaderFactV1, body []byte) {
 	t.Helper()
 	dbis, dest, h := mdbx.TreeSchemaV1DBIs(), cp.Destination, fact.Height
@@ -791,10 +792,14 @@ func TestImageCompleteHistoryMDBXControls(t *testing.T) {
 		}) == nil, "fmt2 view")
 
 		for _, bl := range []ImageCompleteHistoryLimitsV1{
-			{0, 1, 120, 48}, {mdbx.MaxPrefixPageRows + 1, 1, 120, 48},
-			{1, 0, 120, 48}, {1, mdbx.MaxPrefixPageRows + 1, 120, 48},
-			{1, 1, 119, 48}, {1, 1, 4*mdbx.MaxMetadataBytes + 1, 48},
-			{1, 1, 120, 47}, {1, 1, 120, 4*mdbx.MaxMetadataBytes + 1},
+			{0, 1, 120, 48},
+			{mdbx.MaxPrefixPageRows + 1, 1, 120, 48},
+			{1, 0, 120, 48},
+			{1, mdbx.MaxPrefixPageRows + 1, 120, 48},
+			{1, 1, 119, 48},
+			{1, 1, 4*mdbx.MaxMetadataBytes + 1, 48},
+			{1, 1, 120, 47},
+			{1, 1, 120, 4*mdbx.MaxMetadataBytes + 1},
 		} {
 			check("bad_limits", context.Background(), ImageCompleteHistoryFailureLimitsV1, ImageCompleteHistoryDispositionStorageCapacityV1, func(in *ImageCompletePlanInputV1) { in.Limits = bl })
 		}
