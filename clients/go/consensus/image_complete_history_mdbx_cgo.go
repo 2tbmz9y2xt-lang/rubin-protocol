@@ -430,23 +430,27 @@ func preflightErr(kind ImageCompleteHistoryFailureKindV1, cause, ret error) (*im
 }
 
 func validHistoryPlanInput(ctx context.Context, in *ImageCompletePlanInputV1) bool {
-	return in != nil && allImageChecks(ctx != nil, in.Reader != nil, in.Account.IsLaneOperationV1(), in.Grant != nil && in.Grant.state != nil, in.Source != nil && !isNilInterfaceValue(in.Source), validImageCompleteAttemptToken(in.Attempt), in.DatabaseID != ([32]byte{}))
+	return allImageChecks(ctx != nil, in.Reader != nil, in.Account.IsLaneOperationV1(), in.Grant != nil && in.Grant.state != nil, in.Source != nil && !isNilInterfaceValue(in.Source), validImageCompleteAttemptToken(in.Attempt), in.DatabaseID != ([32]byte{}))
 }
 
 func imageCompleteHistoryPreflight(ctx context.Context, in *ImageCompletePlanInputV1) (*imageCompleteHistorySession, *ImageCompleteHistoryFailureV1, error) {
-	if !validHistoryPlanInput(ctx, in) {
+	if in == nil {
 		return preflightErr(ImageCompleteHistoryFailureInvalidInputV1, errImageCompleteHistoryInput, nil)
 	}
-	l, init := in.Limits, in.Grant.state.initial
+	snap := *in
+	if !validHistoryPlanInput(ctx, &snap) {
+		return preflightErr(ImageCompleteHistoryFailureInvalidInputV1, errImageCompleteHistoryInput, nil)
+	}
+	l, init := snap.Limits, snap.Grant.state.initial
 	limitsOK := allImageChecks(l.IndexPageRows >= 1, l.IndexPageRows <= mdbx.MaxPrefixPageRows, l.OwnerPageRows >= 1, l.OwnerPageRows <= mdbx.MaxPrefixPageRows, l.IndexPageBytes >= imageCompleteHistoryMinIndexPageBytes, l.IndexPageBytes <= imageCompleteHistoryMaxPageBytes, l.OwnerPageBytes >= imageCompleteHistoryMinOwnerPageBytes, l.OwnerPageBytes <= imageCompleteHistoryMaxPageBytes)
 	budgetOK := !slices.Contains([]uint64{init.PointReads, init.RangePages, init.CursorPulls, init.HeaderLookups, init.BodyVisits, init.PageBytes, init.BodyBytes, init.HashBytes, init.Comparisons, init.Work}, 0)
-	if !limitsOK || in.Grant.state.deadline.IsZero() || !budgetOK {
+	if !limitsOK || snap.Grant.state.deadline.IsZero() || !budgetOK {
 		return preflightErr(ImageCompleteHistoryFailureLimitsV1, errors.New("invalid IMAGE history check limits"), nil)
 	}
 	if err := ctx.Err(); err != nil {
 		return preflightErr(ImageCompleteHistoryFailureCanceledV1, err, err)
 	}
-	return &imageCompleteHistorySession{ctx: ctx, in: *in}, nil, nil
+	return &imageCompleteHistorySession{ctx: ctx, in: snap}, nil, nil
 }
 
 func (s *imageCompleteHistorySession) preflightLiveAndReader() error {
