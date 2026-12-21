@@ -1036,8 +1036,15 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	// The existing incomplete-import checker remains deliberately tolerant of
 	// unrelated types, while every protected spelling must resolve nonvacuously.
 	logicalMDBXAssert(t, consensusPackage != nil, "startup consumer census source")
-	imageImports := logicalMDBXStubImporter{native: native, consensus: consensusPackage, scanner: scanner, local: map[string]*types.Package{}}
-	var scans [][]*ast.File
+	imageImports := logicalMDBXStubImporter{
+		native: native, consensus: consensusPackage, scanner: scanner,
+		local: map[string]*types.Package{}, fset: fset, sources: map[string][]*ast.File{}, resolving: map[string]bool{},
+	}
+	type scanPkg struct {
+		path  string
+		files []*ast.File
+	}
+	var scans []scanPkg
 	var dirs []string
 	for _, root := range []string{"..", "../../../conformance"} {
 		err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
@@ -1067,12 +1074,14 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 			packages[file.Name.Name] = append(packages[file.Name.Name], file)
 		}
 		for name, parsed := range packages {
-			uses, pkg := imageEntryTypes(fset, name, logicalMDBXStubImporter{native: native, consensus: consensusPackage}, true, parsed...)
+			uses, _ := imageEntryTypes(fset, name, logicalMDBXStubImporter{native: native, consensus: consensusPackage}, true, parsed...)
 			entryRetainedCensusUses(t, fset, uses, entryAll, entryTypes, entrySources, nil, nil)
+			pkgPath := ""
 			if len(packages) == 1 {
-				imageImports.local[filepath.ToSlash(filepath.Join("github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus", dir))] = pkg
+				pkgPath = filepath.ToSlash(filepath.Join("github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus", dir))
+				imageImports.sources[pkgPath] = parsed
 			}
-			scans = append(scans, parsed)
+			scans = append(scans, scanPkg{path: pkgPath, files: parsed})
 			for _, file := range parsed {
 				ast.Inspect(file, func(node ast.Node) bool {
 					if id, ok := node.(*ast.Ident); ok && entryExported[id.Name] {
@@ -1121,12 +1130,23 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 		entries = append(entries, imageEntryDormantCensus(t, fset, files, info, consensusPackage, name))
 	}
 	historyMethod := imageHistoryMethodDormantCensus(t, fset, files, info, consensusPackage)
-	for _, parsed := range scans {
-		uses, _ := imageEntryTypes(fset, parsed[0].Name.Name, imageImports, true, parsed...)
-		for _, obj := range entries {
-			imageEntryExternalCensus(t, fset, parsed, uses, obj)
+	for _, sc := range scans {
+		checkPath := sc.files[0].Name.Name
+		if sc.path != "" {
+			checkPath = sc.path
+			imageImports.resolving[sc.path] = true
 		}
-		if pos, hit := imageHistoryMethodExternalPkgRef(parsed, uses, historyMethod); hit {
+		uses, pkg := imageEntryTypes(fset, checkPath, imageImports, true, sc.files...)
+		if sc.path != "" {
+			delete(imageImports.resolving, sc.path)
+			if imageImports.local[sc.path] == nil {
+				imageImports.local[sc.path] = pkg
+			}
+		}
+		for _, obj := range entries {
+			imageEntryExternalCensus(t, fset, sc.files, uses, obj)
+		}
+		if pos, hit := imageHistoryMethodExternalPkgRef(sc.files, uses, historyMethod); hit {
 			t.Fatalf("CheckHistoryMDBX external reference at %s", fset.Position(pos))
 		}
 	}
@@ -1463,6 +1483,28 @@ func checkImageHistoryMethodExternalCensus(t *testing.T) {
 		parsed := []*ast.File{fA, fB}
 		uses, _ := imageEntryTypes(fset, "p", imports, true, parsed...)
 		_, hit := imageHistoryMethodExternalPkgRef(parsed, uses, methodObj)
+		logicalMDBXAssert(t, hit == tc.wantHit, "%s hit=%v want=%v", tc.name, hit, tc.wantHit)
+	}
+	// Transitive 3-package alias chain resolved on demand via sources without pre-populating local.
+	fsetTrans := token.NewFileSet()
+	fA, errA := parser.ParseFile(fsetTrans, "a.go", "package a\nimport "+consLit+"\ntype AliasA = consensus.ImageCompletePlanInputV1\n", 0)
+	fB, errB := parser.ParseFile(fsetTrans, "b.go", "package b\nimport \"example.com/a\"\ntype AliasB = a.AliasA\n", 0)
+	logicalMDBXAssert(t, errA == nil && errB == nil, "transitive parse: %v %v", errA, errB)
+	for _, tc := range []struct {
+		name, src string
+		wantHit   bool
+	}{
+		{"transitive_alias_method_expr", "package p\nimport \"example.com/b\"\nvar _ = (*b.AliasB).CheckHistoryMDBX\n", true},
+		{"transitive_unrelated_method", "package p\nimport \"example.com/b\"\ntype localT struct{}\nfunc (*localT) CheckHistoryMDBX() {}\nfunc f(x *localT) { x.CheckHistoryMDBX(); var _ *b.AliasB }\n", false},
+	} {
+		transImports := logicalMDBXStubImporter{
+			consensus: consPkg, local: map[string]*types.Package{}, fset: fsetTrans,
+			sources: map[string][]*ast.File{"example.com/a": {fA}, "example.com/b": {fB}}, resolving: map[string]bool{},
+		}
+		fP, errP := parser.ParseFile(fsetTrans, tc.name+".go", tc.src, 0)
+		logicalMDBXAssert(t, errP == nil, "%s parse: %v", tc.name, errP)
+		uses, _ := imageEntryTypes(fsetTrans, "p", transImports, true, fP)
+		_, hit := imageHistoryMethodExternalPkgRef([]*ast.File{fP}, uses, methodObj)
 		logicalMDBXAssert(t, hit == tc.wantHit, "%s hit=%v want=%v", tc.name, hit, tc.wantHit)
 	}
 }
@@ -2269,6 +2311,9 @@ func startupCensusUses(t *testing.T, fset *token.FileSet, files []*ast.File, inf
 type logicalMDBXStubImporter struct {
 	native, consensus, scanner *types.Package
 	local                      map[string]*types.Package
+	fset                       *token.FileSet
+	sources                    map[string][]*ast.File
+	resolving                  map[string]bool
 }
 
 func (i logicalMDBXStubImporter) Import(path string) (*types.Package, error) {
@@ -2282,6 +2327,13 @@ func (i logicalMDBXStubImporter) Import(path string) (*types.Package, error) {
 		return i.scanner, nil
 	}
 	if pkg := i.local[path]; pkg != nil {
+		return pkg, nil
+	}
+	if files := i.sources[path]; len(files) > 0 && i.fset != nil && i.local != nil && i.resolving != nil && !i.resolving[path] {
+		i.resolving[path] = true
+		_, pkg := imageEntryTypes(i.fset, path, i, true, files...)
+		i.local[path] = pkg
+		delete(i.resolving, path)
 		return pkg, nil
 	}
 	pkg := types.NewPackage(path, path[strings.LastIndex(path, "/")+1:])
