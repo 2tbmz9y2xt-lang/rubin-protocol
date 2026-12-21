@@ -852,7 +852,8 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	logicalMDBXAssert(t, requiredParseErr == nil && requiredExpression.String() == "rubin_mdbx_fixture && "+logicalMDBXConstraint, "required state fixture constraint: %v/%v", requiredExpression, requiredParseErr)
 	chunkFixture := "image_chunk_mdbx_fixture_cgo_test.go"
 	walkFixture := "image_seed_walk_mdbx_fixture_cgo_test.go"
-	for _, name := range []string{chunkFixture, walkFixture, "retained_image_mdbx_cgo.go", "retained_artifact_mdbx_cgo.go", "retained_capacity_mdbx_cgo.go", "retained_capacity_mdbx_cgo_test.go", "retained_capacity_mdbx_fixture_cgo_test.go", "retained_image_mdbx_cgo_test.go", "retained_image_mdbx_fixture_cgo_test.go"} {
+	historyFixture := "image_complete_history_mdbx_fixture_cgo_test.go"
+	for _, name := range []string{chunkFixture, walkFixture, historyFixture, "retained_image_mdbx_cgo.go", "retained_artifact_mdbx_cgo.go", "retained_capacity_mdbx_cgo.go", "retained_capacity_mdbx_cgo_test.go", "retained_capacity_mdbx_fixture_cgo_test.go", "retained_image_mdbx_cgo_test.go", "retained_image_mdbx_fixture_cgo_test.go"} {
 		source, readErr := os.ReadFile(name)
 		logicalMDBXAssert(t, readErr == nil, "retained source read: %v", readErr)
 		expression, parseErr := constraint.Parse(strings.SplitN(string(source), "\n", 2)[0])
@@ -875,7 +876,16 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	logicalMDBXAssert(t, slices.Contains(listed.GoFiles, "image_chunk_mdbx_cgo.go") && slices.Contains(listed.TestGoFiles, "image_chunk_mdbx_cgo_test.go"), "image chunk ordinary membership")
 	logicalMDBXAssert(t, slices.Contains(listed.GoFiles, "image_seed_walk_mdbx_cgo.go") && slices.Contains(listed.TestGoFiles, "image_seed_walk_mdbx_cgo_test.go"), "image seed walk ordinary membership")
 	logicalMDBXAssert(t, slices.Contains(listed.GoFiles, "image_complete_law.go") && slices.Contains(listed.TestGoFiles, "image_complete_law_test.go"), "image complete law ordinary membership")
-	for _, name := range []string{"image_complete_law.go", "image_complete_law_test.go", "image_seed_walk_mdbx_cgo.go", "image_seed_walk_mdbx_cgo_test.go", "image_chunk_mdbx_cgo.go", "image_chunk_mdbx_cgo_test.go", "image_entry_mdbx_cgo.go", "image_entry_mdbx_cgo_test.go", "replay_pair_mdbx_cgo.go", "replay_pair_mdbx_cgo_test.go", "initial148_complete_block_mdbx_cgo.go", "initial148_complete_block_mdbx_cgo_test.go", "initial148_required_state_mdbx_cgo.go", "initial148_required_state_mdbx_cgo_test.go", "block_tree_source_mdbx_cgo.go", "block_tree_source_mdbx_cgo_test.go", "logical_state_mdbx_cgo.go", "logical_state_mdbx_cgo_test.go", "genesis_mdbx_cgo_external_test.go", "selected_side_damage_mdbx_cgo.go", "selected_side_damage_mdbx_cgo_test.go", "archive_profile_mdbx_cgo.go", "archive_profile_mdbx_cgo_test.go", "stored_block_commitments_stream_test.go", "cleanup_generation_mdbx_cgo.go", "cleanup_generation_mdbx_cgo_test.go", "detached_drain_mdbx_cgo.go", "detached_drain_mdbx_cgo_test.go", "replay_entry_mdbx_cgo.go", "replay_entry_mdbx_cgo_test.go", "replay_recovery_mdbx_cgo.go", "replay_recovery_mdbx_cgo_test.go", "replay_path_mdbx_cgo.go", "replay_path_mdbx_cgo_test.go", "canonical_undo_mdbx_cgo.go", "canonical_undo_mdbx_cgo_test.go", "startup_mdbx_cgo.go", "startup_mdbx_cgo_test.go", "replay_step_mdbx_cgo.go", "replay_step_mdbx_cgo_test.go", "replay_header148_mdbx_cgo.go", "replay_header148_mdbx_cgo_test.go", "replay_qualifier148_mdbx_cgo.go", "replay_qualifier148_mdbx_cgo_test.go", "replay_tree_route_mdbx_cgo.go", "replay_tree_route_mdbx_cgo_test.go"} {
+	logicalMDBXAssert(t, slices.Contains(listed.GoFiles, "image_complete_history_mdbx_cgo.go") && slices.Contains(listed.TestGoFiles, "image_complete_history_mdbx_cgo_test.go") && (slices.Contains(listed.IgnoredGoFiles, historyFixture) != slices.Contains(listed.TestGoFiles, historyFixture)), "image complete history ordinary and fixture membership")
+	for _, name := range []string{"image_complete_history_mdbx_cgo.go", "image_complete_history_mdbx_cgo_test.go", historyFixture} {
+		parsed, pErr := parser.ParseFile(token.NewFileSet(), name, nil, parser.ImportsOnly)
+		logicalMDBXAssert(t, pErr == nil, "parse imports %s: %v", name, pErr)
+		for _, spec := range parsed.Imports {
+			p := strings.Trim(spec.Path.Value, `"`)
+			logicalMDBXAssert(t, p != "C" && p != "unsafe", "forbidden import %s in %s", p, name)
+		}
+	}
+	for _, name := range []string{"image_complete_history_mdbx_cgo.go", "image_complete_history_mdbx_cgo_test.go", "image_complete_law.go", "image_complete_law_test.go", "image_seed_walk_mdbx_cgo.go", "image_seed_walk_mdbx_cgo_test.go", "image_chunk_mdbx_cgo.go", "image_chunk_mdbx_cgo_test.go", "image_entry_mdbx_cgo.go", "image_entry_mdbx_cgo_test.go", "replay_pair_mdbx_cgo.go", "replay_pair_mdbx_cgo_test.go", "initial148_complete_block_mdbx_cgo.go", "initial148_complete_block_mdbx_cgo_test.go", "initial148_required_state_mdbx_cgo.go", "initial148_required_state_mdbx_cgo_test.go", "block_tree_source_mdbx_cgo.go", "block_tree_source_mdbx_cgo_test.go", "logical_state_mdbx_cgo.go", "logical_state_mdbx_cgo_test.go", "genesis_mdbx_cgo_external_test.go", "selected_side_damage_mdbx_cgo.go", "selected_side_damage_mdbx_cgo_test.go", "archive_profile_mdbx_cgo.go", "archive_profile_mdbx_cgo_test.go", "stored_block_commitments_stream_test.go", "cleanup_generation_mdbx_cgo.go", "cleanup_generation_mdbx_cgo_test.go", "detached_drain_mdbx_cgo.go", "detached_drain_mdbx_cgo_test.go", "replay_entry_mdbx_cgo.go", "replay_entry_mdbx_cgo_test.go", "replay_recovery_mdbx_cgo.go", "replay_recovery_mdbx_cgo_test.go", "replay_path_mdbx_cgo.go", "replay_path_mdbx_cgo_test.go", "canonical_undo_mdbx_cgo.go", "canonical_undo_mdbx_cgo_test.go", "startup_mdbx_cgo.go", "startup_mdbx_cgo_test.go", "replay_step_mdbx_cgo.go", "replay_step_mdbx_cgo_test.go", "replay_header148_mdbx_cgo.go", "replay_header148_mdbx_cgo_test.go", "replay_qualifier148_mdbx_cgo.go", "replay_qualifier148_mdbx_cgo_test.go", "replay_tree_route_mdbx_cgo.go", "replay_tree_route_mdbx_cgo_test.go"} {
 		source, readErr := os.ReadFile(name)
 		logicalMDBXAssert(t, readErr == nil, "read %s: %v", name, readErr)
 		expression, parseErr := constraint.Parse(strings.SplitN(string(source), "\n", 2)[0])
@@ -893,7 +903,7 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	sources := slices.Concat(listed.GoFiles, listed.CgoFiles, listed.IgnoredGoFiles)
 	// IgnoredGoFiles also lists these exact rubin_mdbx_fixture-tagged test files; they are test code, not non-test sources.
 	sources = slices.DeleteFunc(sources, func(name string) bool {
-		if name == chunkFixture || name == walkFixture || name == "candidate_root_mdbx_fixture_cgo_test.go" {
+		if name == chunkFixture || name == walkFixture || name == historyFixture || name == "candidate_root_mdbx_fixture_cgo_test.go" {
 			return true
 		}
 		if name == "retained_image_mdbx_fixture_cgo_test.go" || name == "retained_capacity_mdbx_fixture_cgo_test.go" {
@@ -916,7 +926,7 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 			}
 			if strings.HasSuffix(spec.Path.Value, `/internal/mdbx"`) {
 				imports++
-				if name == "image_complete_law.go" || name == "image_seed_walk_mdbx_cgo.go" || name == "image_seed_compare.go" || name == "image_chunk_mdbx_cgo.go" || name == "retained_image_mdbx_cgo.go" || name == "retained_artifact_mdbx_cgo.go" || name == "retained_charge.go" || name == "image_checkpoint.go" || name == "image_frontier.go" || name == "candidate_root_mdbx_cgo.go" || entrySources[name] {
+				if name == "image_complete_history_mdbx_cgo.go" || name == "image_complete_law.go" || name == "image_seed_walk_mdbx_cgo.go" || name == "image_seed_compare.go" || name == "image_chunk_mdbx_cgo.go" || name == "retained_image_mdbx_cgo.go" || name == "retained_artifact_mdbx_cgo.go" || name == "retained_charge.go" || name == "image_checkpoint.go" || name == "image_frontier.go" || name == "candidate_root_mdbx_cgo.go" || entrySources[name] {
 					continue
 				}
 				logicalMDBXAssert(t, name == "image_entry_mdbx_cgo.go" || name == "replay_pair_mdbx_cgo.go" || name == "initial148_first_genesis_mdbx_cgo.go" || name == "initial148_complete_block_mdbx_cgo.go" || name == "retained_capacity_mdbx_cgo.go" || name == "initial148_required_state_mdbx_cgo.go" || name == "block_tree_source_mdbx_cgo.go" || name == "logical_state_mdbx_cgo.go" || name == "selected_side_damage_mdbx_cgo.go" || name == "archive_profile_mdbx_cgo.go" || name == "cleanup_generation_mdbx_cgo.go" || name == "detached_drain_mdbx_cgo.go" || name == "replay_entry_mdbx_cgo.go" || name == "replay_recovery_mdbx_cgo.go" || name == "replay_path_mdbx_cgo.go" || name == "canonical_undo_mdbx_cgo.go" || name == "startup_mdbx_cgo.go" || name == "replay_step_mdbx_cgo.go" || name == "replay_header148_mdbx_cgo.go" || name == "replay_qualifier148_mdbx_cgo.go" || name == "replay_tree_route_mdbx_cgo.go", "bridge lost dormancy: %s imports internal/mdbx", name)
@@ -924,7 +934,7 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 		}
 		files = append(files, parsed)
 	}
-	logicalMDBXAssert(t, imports == 34, "bridge lost dormancy: %d non-test internal/mdbx imports, want 34", imports)
+	logicalMDBXAssert(t, imports == 35, "bridge lost dormancy: %d non-test internal/mdbx imports, want 35", imports)
 	native := startupCensusNative(t)
 	scanner := blockTreeCensusPackageV1(t, fset)
 	info, consensusPackage := imageEntryTypes(fset, "consensus", logicalMDBXStubImporter{native: native, scanner: scanner}, true, files...)
@@ -1110,10 +1120,16 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	for _, name := range slices.Sorted(maps.Keys(imageDormantFiles)) {
 		entries = append(entries, imageEntryDormantCensus(t, fset, files, info, imageImports.consensus, name))
 	}
+	historyMethod := imageHistoryMethodDormantCensus(t, fset, files, info, imageImports.consensus)
 	for _, parsed := range scans {
 		uses, _ := imageEntryTypes(fset, parsed[0].Name.Name, imageImports, true, parsed...)
 		for _, obj := range entries {
 			imageEntryExternalCensus(t, fset, parsed, uses, obj)
+		}
+		for _, file := range parsed {
+			if pos, hit := imageHistoryMethodExternalFileRef(file, uses, historyMethod); hit {
+				t.Fatalf("CheckHistoryMDBX external reference at %s", fset.Position(pos))
+			}
 		}
 	}
 }
@@ -1267,11 +1283,86 @@ func imageEntryExternalCensus(t *testing.T, fset *token.FileSet, parsed []*ast.F
 func imageEntryTypes(fset *token.FileSet, name string, importer logicalMDBXStubImporter, resolve bool, files ...*ast.File) (*types.Info, *types.Package) {
 	info := &types.Info{Scopes: map[ast.Node]*types.Scope{}, Types: map[ast.Expr]types.TypeAndValue{}}
 	if resolve {
-		info.Uses, info.Defs = map[*ast.Ident]types.Object{}, map[*ast.Ident]types.Object{}
+		info.Uses, info.Defs, info.Selections = map[*ast.Ident]types.Object{}, map[*ast.Ident]types.Object{}, map[*ast.SelectorExpr]*types.Selection{}
 	}
 	checker := &types.Config{FakeImportC: true, DisableUnusedImportCheck: true, Error: func(error) {}, Importer: importer}
 	pkg, _ := checker.Check(name, fset, files, info)
 	return info, pkg
+}
+
+func imageHistoryMethodDormantCensus(t *testing.T, fset *token.FileSet, files []*ast.File, info *types.Info, pkg *types.Package) types.Object {
+	t.Helper()
+	ownerObj := pkg.Scope().Lookup("ImageCompletePlanInputV1")
+	logicalMDBXAssert(t, ownerObj != nil, "missing ImageCompletePlanInputV1 type declaration")
+	sel := types.NewMethodSet(types.NewPointer(ownerObj.Type())).Lookup(pkg, "CheckHistoryMDBX")
+	logicalMDBXAssert(t, sel != nil && sel.Obj() != nil, "missing (*ImageCompletePlanInputV1).CheckHistoryMDBX method")
+	methodObj := sel.Obj()
+	logicalMDBXAssert(t, filepath.Base(fset.Position(methodObj.Pos()).Filename) == "image_complete_history_mdbx_cgo.go", "CheckHistoryMDBX declared in unexpected file %s", fset.Position(methodObj.Pos()))
+	pos, defs, hit := imageHistoryMethodIntraScan(fset, files, info, methodObj)
+	logicalMDBXAssert(t, !hit, "CheckHistoryMDBX non-test reference at %s", fset.Position(pos))
+	logicalMDBXAssert(t, defs == 1, "CheckHistoryMDBX declaration count %d, want 1", defs)
+	return methodObj
+}
+
+func imageHistoryMethodSelectorUnresolved(file *ast.File, sel *ast.SelectorExpr, info *types.Info) bool {
+	if sel.Sel.Name != "CheckHistoryMDBX" || info.Uses[sel.Sel] != nil || info.Defs[sel.Sel] != nil {
+		return false
+	}
+	if tv, ok := info.Types[sel.X]; ok && tv.Type != nil && tv.Type != types.Typ[types.Invalid] {
+		return false
+	}
+	if id, ok := sel.X.(*ast.Ident); ok && imageEntryLocal(file, id, info) {
+		return false
+	}
+	return true
+}
+
+func imageHistoryMethodIntraScan(fset *token.FileSet, files []*ast.File, info *types.Info, methodObj types.Object) (token.Pos, int, bool) {
+	defs := 0
+	for _, file := range files {
+		for node := range ast.Preorder(file) {
+			switch n := node.(type) {
+			case *ast.Ident:
+				if methodObj != nil && info.Defs[n] == methodObj {
+					defs++
+					if filepath.Base(fset.Position(file.Pos()).Filename) != "image_complete_history_mdbx_cgo.go" {
+						return n.Pos(), defs, true
+					}
+				} else if methodObj != nil && info.Uses[n] == methodObj {
+					return n.Pos(), defs, true
+				}
+			case *ast.SelectorExpr:
+				if sel := info.Selections[n]; sel != nil && methodObj != nil && sel.Obj() == methodObj {
+					return n.Sel.Pos(), defs, true
+				}
+				if imageHistoryMethodSelectorUnresolved(file, n, info) {
+					return n.Sel.Pos(), defs, true
+				}
+			}
+		}
+	}
+	return token.NoPos, defs, false
+}
+
+func imageHistoryMethodExternalFileRef(file *ast.File, uses *types.Info, methodObj types.Object) (token.Pos, bool) {
+	aliases, dot := imageEntryConsensusImports(file)
+	importsConsensus := len(aliases) > 0 || dot
+	for node := range ast.Preorder(file) {
+		switch n := node.(type) {
+		case *ast.Ident:
+			if methodObj != nil && uses.Uses[n] == methodObj {
+				return n.Pos(), true
+			}
+		case *ast.SelectorExpr:
+			if sel := uses.Selections[n]; sel != nil && methodObj != nil && sel.Obj() == methodObj {
+				return n.Sel.Pos(), true
+			}
+			if importsConsensus && imageHistoryMethodSelectorUnresolved(file, n, uses) {
+				return n.Sel.Pos(), true
+			}
+		}
+	}
+	return token.NoPos, false
 }
 
 func imageEntryTestImports(t *testing.T, name string) logicalMDBXStubImporter {
@@ -1285,6 +1376,47 @@ func imageEntryTestImports(t *testing.T, name string) logicalMDBXStubImporter {
 func TestImageEntryExternalCensusFiltersUnrelatedNames(t *testing.T) {
 	for _, name := range slices.Sorted(maps.Keys(imageDormantFiles)) {
 		t.Run(name, func(t *testing.T) { checkImageExternalCensus(t, name) })
+	}
+	t.Run("CheckHistoryMDBX", checkImageHistoryMethodExternalCensus)
+}
+
+func checkImageHistoryMethodExternalCensus(t *testing.T) {
+	const consPath = "github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus"
+	const consLit = `"` + consPath + `"`
+	fsetDecl := token.NewFileSet()
+	declFile, err := parser.ParseFile(fsetDecl, "image_complete_history_mdbx_cgo.go", "package consensus\ntype ImageCompletePlanInputV1 struct{}\nfunc (*ImageCompletePlanInputV1) CheckHistoryMDBX() {}\n", 0)
+	logicalMDBXAssert(t, err == nil, "history method decl parse: %v", err)
+	_, consPkg := imageEntryTypes(fsetDecl, consPath, logicalMDBXStubImporter{}, true, declFile)
+	methodObj := types.NewMethodSet(types.NewPointer(consPkg.Scope().Lookup("ImageCompletePlanInputV1").Type())).Lookup(consPkg, "CheckHistoryMDBX").Obj()
+	logicalMDBXAssert(t, methodObj != nil, "history method stub lookup")
+	imports := logicalMDBXStubImporter{consensus: consPkg}
+	cases := []struct {
+		name      string
+		src       string
+		typeCheck bool
+		wantHit   bool
+	}{
+		{"unrelated_struct_no_import", "package p\ntype localS struct{ CheckHistoryMDBX string }\nvar _ = localS{CheckHistoryMDBX: \"ok\"}.CheckHistoryMDBX\n", true, false},
+		{"unrelated_method_with_import", "package p\nimport " + consLit + "\ntype localT struct{}\nfunc (*localT) CheckHistoryMDBX() {}\nfunc f(x *localT) { x.CheckHistoryMDBX(); _ = (*consensus.ImageCompletePlanInputV1)(nil) }\n", true, false},
+		{"shadowed_local_var", "package p\nimport " + consLit + "\nfunc f() { CheckHistoryMDBX := 1; _ = CheckHistoryMDBX; _ = (*consensus.ImageCompletePlanInputV1)(nil) }\n", true, false},
+		{"shadowed_alias_struct", "package p\nimport c " + consLit + "\nfunc f() { c := struct{ CheckHistoryMDBX int }{}; _ = c.CheckHistoryMDBX }\n", true, false},
+		{"normal_method_call", "package p\nimport " + consLit + "\nfunc f(in *consensus.ImageCompletePlanInputV1) { in.CheckHistoryMDBX() }\n", true, true},
+		{"normal_method_value", "package p\nimport " + consLit + "\nfunc f(in *consensus.ImageCompletePlanInputV1) { _ = in.CheckHistoryMDBX }\n", true, true},
+		{"normal_method_expr", "package p\nimport " + consLit + "\nvar _ = (*consensus.ImageCompletePlanInputV1).CheckHistoryMDBX\n", true, true},
+		{"alias_import_method_expr", "package p\nimport c " + consLit + "\nvar _ = (*c.ImageCompletePlanInputV1).CheckHistoryMDBX\n", true, true},
+		{"alias_type_method_expr", "package p\nimport c " + consLit + "\ntype aliasIn = c.ImageCompletePlanInputV1\nvar _ = (*aliasIn).CheckHistoryMDBX\n", true, true},
+		{"embedded_method_value", "package p\nimport " + consLit + "\ntype wrap struct{ *consensus.ImageCompletePlanInputV1 }\nfunc f(w wrap) { _ = w.CheckHistoryMDBX }\n", true, true},
+		{"dot_import_method_call", "package p\nimport . " + consLit + "\nfunc f(in *ImageCompletePlanInputV1) { in.CheckHistoryMDBX() }\n", true, true},
+		{"dot_import_method_expr", "package p\nimport . " + consLit + "\nvar _ = (*ImageCompletePlanInputV1).CheckHistoryMDBX\n", true, true},
+		{"unresolved_selector_with_import", "package p\nimport " + consLit + "\nfunc f() { _ = unknownVar.CheckHistoryMDBX }\n", false, true},
+	}
+	for _, tc := range cases {
+		fset := token.NewFileSet()
+		file, pErr := parser.ParseFile(fset, tc.name+".go", tc.src, 0)
+		logicalMDBXAssert(t, pErr == nil, "%s parse: %v", tc.name, pErr)
+		uses, _ := imageEntryTypes(fset, "p", imports, tc.typeCheck, file)
+		_, hit := imageHistoryMethodExternalFileRef(file, uses, methodObj)
+		logicalMDBXAssert(t, hit == tc.wantHit, "%s hit=%v want=%v", tc.name, hit, tc.wantHit)
 	}
 }
 
@@ -1352,6 +1484,41 @@ func checkImageExternalCensus(t *testing.T, name string) {
 func TestImageEntryIntraCensusFiltersUnrelatedNames(t *testing.T) {
 	for _, name := range slices.Sorted(maps.Keys(imageDormantFiles)) {
 		t.Run(name, func(t *testing.T) { checkImageIntraCensus(t, name) })
+	}
+	t.Run("CheckHistoryMDBX", checkImageHistoryMethodIntraCensus)
+}
+
+func checkImageHistoryMethodIntraCensus(t *testing.T) {
+	const decl = "package consensus\ntype ImageCompletePlanInputV1 struct{}\nfunc (*ImageCompletePlanInputV1) CheckHistoryMDBX() {}\n"
+	cases := []struct {
+		name, src      string
+		check, wantHit bool
+	}{
+		{"unrelated_struct_field", "package consensus\ntype otherS struct{ CheckHistoryMDBX string }\nvar _ = otherS{CheckHistoryMDBX: \"ok\"}.CheckHistoryMDBX\n", true, false},
+		{"unrelated_method", "package consensus\ntype otherT struct{}\nfunc (*otherT) CheckHistoryMDBX() {}\nfunc f(x *otherT) { x.CheckHistoryMDBX() }\n", true, false},
+		{"local_shadow", "package consensus\nfunc f() { CheckHistoryMDBX := 1; _ = CheckHistoryMDBX }\n", true, false},
+		{"direct_call", "package consensus\nfunc f(in *ImageCompletePlanInputV1) { in.CheckHistoryMDBX() }\n", true, true},
+		{"method_value", "package consensus\nfunc f(in *ImageCompletePlanInputV1) { _ = in.CheckHistoryMDBX }\n", true, true},
+		{"method_expr", "package consensus\nvar _ = (*ImageCompletePlanInputV1).CheckHistoryMDBX\n", true, true},
+		{"type_alias_expr", "package consensus\ntype aliasIn = ImageCompletePlanInputV1\nvar _ = (*aliasIn).CheckHistoryMDBX\n", true, true},
+		{"embedded_value", "package consensus\ntype wrap struct{ *ImageCompletePlanInputV1 }\nfunc f(w wrap) { _ = w.CheckHistoryMDBX }\n", true, true},
+		{"embedded_expr", "package consensus\ntype wrap struct{ *ImageCompletePlanInputV1 }\nvar _ = wrap.CheckHistoryMDBX\n", true, true},
+		{"unresolved_selector", "package consensus\nfunc f() { _ = unknownVar.CheckHistoryMDBX }\n", false, true},
+	}
+	for _, tc := range cases {
+		fset := token.NewFileSet()
+		fDecl, err1 := parser.ParseFile(fset, "image_complete_history_mdbx_cgo.go", decl, 0)
+		fUse, err2 := parser.ParseFile(fset, tc.name+".go", tc.src, 0)
+		logicalMDBXAssert(t, err1 == nil && err2 == nil, "%s parse: %v %v", tc.name, err1, err2)
+		info, pkg := imageEntryTypes(fset, "consensus", logicalMDBXStubImporter{}, tc.check, fDecl, fUse)
+		var methodObj types.Object
+		if owner := pkg.Scope().Lookup("ImageCompletePlanInputV1"); owner != nil {
+			if sel := types.NewMethodSet(types.NewPointer(owner.Type())).Lookup(pkg, "CheckHistoryMDBX"); sel != nil {
+				methodObj = sel.Obj()
+			}
+		}
+		_, defs, hit := imageHistoryMethodIntraScan(fset, []*ast.File{fDecl, fUse}, info, methodObj)
+		logicalMDBXAssert(t, hit == tc.wantHit && (!tc.check || defs == 1), "%s hit=%v want=%v defs=%d", tc.name, hit, tc.wantHit, defs)
 	}
 }
 
@@ -1576,7 +1743,7 @@ func candidateBuildCensus(t *testing.T, goFiles, tests, ignored []string) {
 	logicalMDBXAssert(t, slices.Contains(ignored, fixture) != slices.Contains(tests, fixture), "candidate fixture build membership")
 	tagged, err := exec.CommandContext(t.Context(), "go", "list", "-e", "-json", "-tags=rubin_mdbx_fixture", ".").Output()
 	var selected struct{ TestGoFiles []string }
-	logicalMDBXAssert(t, err == nil && json.Unmarshal(tagged, &selected) == nil && slices.Contains(selected.TestGoFiles, fixture), "candidate tagged fixture build: %v", err)
+	logicalMDBXAssert(t, err == nil && json.Unmarshal(tagged, &selected) == nil && slices.Contains(selected.TestGoFiles, fixture) && slices.Contains(selected.TestGoFiles, "image_complete_history_mdbx_fixture_cgo_test.go"), "candidate tagged fixture build: %v", err)
 	for _, flags := range [][]string{nil, {"-tags=rubin_mdbx_fixture"}} {
 		args := append([]string{"list", "-e", "-json"}, flags...)
 		cmd := exec.CommandContext(t.Context(), "go", append(args, ".")...)
@@ -1584,7 +1751,7 @@ func candidateBuildCensus(t *testing.T, goFiles, tests, ignored []string) {
 		output, err := cmd.Output()
 		var listed struct{ GoFiles, IgnoredGoFiles, TestGoFiles []string }
 		logicalMDBXAssert(t, err == nil && json.Unmarshal(output, &listed) == nil && slices.Contains(listed.GoFiles, "initial148_block.go"), "no-cgo frame selection %v: %v", flags, err)
-		for _, name := range []string{source, test, fixture, "entry_retained_reducer_mdbx_cgo.go", "entry_retained_order_mdbx_cgo.go", "entry_retained_failure_mdbx_cgo.go", "entry_retained_reducer_mdbx_cgo_test.go"} {
+		for _, name := range []string{source, test, fixture, "image_complete_history_mdbx_cgo.go", "image_complete_history_mdbx_cgo_test.go", "image_complete_history_mdbx_fixture_cgo_test.go", "entry_retained_reducer_mdbx_cgo.go", "entry_retained_order_mdbx_cgo.go", "entry_retained_failure_mdbx_cgo.go", "entry_retained_reducer_mdbx_cgo_test.go"} {
 			logicalMDBXAssert(t, slices.Contains(listed.IgnoredGoFiles, name) && !slices.Contains(listed.TestGoFiles, name), "candidate no-cgo membership %s/%v", name, flags)
 		}
 		candidateNoFallback(t, listed.GoFiles)
@@ -1960,6 +2127,16 @@ type StartupCanonicalCompletionV1 uint8
 const StartupCanonicalNotCompleteV1 StartupCanonicalCompletionV1 = 0
 const StartupCanonicalActiveAndReplayCompleteV1 StartupCanonicalCompletionV1 = 1
 func (*Store) StartupVerifyCanonicalV1(func(*Reader) (StartupCanonicalCompletionV1,error)) (error,bool) { return nil,false }
+const(LaneMaxBytes uint64=154_611_183; MaxPrefixPageRows uint32=1024; Initial148HeaderBytes uint64=148; Initial148MaxBlockBytes uint64=68_000_157; StorageProfilePrunedV1 StorageProfileV1=1)
+type ConfigV1 struct{}
+func (ConfigV1) Encode()([]byte,error){return nil,nil}
+func TreeSchemaVersionValue()[]byte{return nil}
+func DecodeTreeAuthorityV1([]byte)(TreeAuthorityV1,error){return TreeAuthorityV1{},nil}
+func (*Reader) MatchesTreeDatabaseIDV1([32]byte)(bool,error){return false,nil}
+func (*OperationAccount) IsLaneOperationV1()bool{return false}
+type PrefixRow struct{Key,Value []byte}
+type PrefixPage struct{Rows []PrefixRow; Stop uint8}
+func (*Reader) PrefixPage(DBI,[]byte,[]byte,uint32,uint64)(PrefixPage,error){return PrefixPage{},nil}
 `, 0)
 	logicalMDBXAssert(t, err == nil, "startup type evidence: %v", err)
 	pkg, err := (&types.Config{}).Check("github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx", fset, []*ast.File{file}, nil)
