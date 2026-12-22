@@ -287,20 +287,63 @@ func wrapBootstrapCallCounter(t *testing.T) *int {
 	t.Cleanup(func() { opensslBootstrapFn = orig })
 	opensslBootstrapFn = func(requireFIPS bool, rubinConf string, rubinModules string) error {
 		calls++
-		return opensslBootstrap(requireFIPS, rubinConf, rubinModules)
+		return orig(requireFIPS, rubinConf, rubinModules)
 	}
 	return &calls
 }
 
+func assertOperatorSignTwiceWithBootstrapCalls(t *testing.T, wantCalls int, between func()) {
+	t.Helper()
+	calls := wrapBootstrapCallCounter(t)
+	verifyOp := assertOperatorSignTwice(t)
+	if between != nil {
+		between()
+	}
+	verifyOp()
+	mustNoErr(t, "ensureOpenSSLBootstrap", ensureOpenSSLBootstrap())
+	if *calls != wantCalls {
+		t.Fatalf("operator bootstrap calls=%d, want %d", *calls, wantCalls)
+	}
+}
+
+func assertOperatorInvalidThenReady(t *testing.T, wantMsg string, onConsensus func()) {
+	t.Helper()
+	calls := wrapBootstrapCallCounter(t)
+	assertOperatorBootstrapFail(t, wantMsg, false)
+	if *calls != 0 {
+		t.Fatalf("invalid mode bootstrap calls=%d, want 0", *calls)
+	}
+	if onConsensus != nil {
+		onConsensus()
+		if *calls != 0 {
+			t.Fatalf("consensus verify bootstrap calls=%d, want 0", *calls)
+		}
+	}
+	t.Setenv("RUBIN_OPENSSL_FIPS_MODE", "ready")
+	assertOperatorSignTwice(t)()
+	if *calls != 1 {
+		t.Fatalf("ready retry bootstrap calls=%d, want 1", *calls)
+	}
+	if onConsensus != nil {
+		onConsensus()
+	}
+}
+
 func assertOperatorBootstrapFail(t *testing.T, wantMsg string, cached bool) error {
 	t.Helper()
+	calls := wrapBootstrapCallCounter(t)
 	err1, bErr, err2 := mustKeypairFail(t), ensureOpenSSLBootstrap(), mustKeypairFail(t)
 	for _, err := range []error{err1, bErr, err2} {
 		mustTxErrorCause(t, err, TX_ERR_PARSE, wantMsg, TxErrorCauseUnspecified)
 	}
+	wantCalls := 0
 	if cached {
+		wantCalls = 1
 		assertSameTxError(t, "cached bootstrap ensureOpenSSLBootstrap", bErr, err1)
 		assertSameTxError(t, "cached bootstrap repeat keypair", err2, err1)
+	}
+	if *calls != wantCalls {
+		t.Fatalf("operator bootstrap fail calls=%d, want %d", *calls, wantCalls)
 	}
 	return err1
 }
@@ -379,6 +422,7 @@ func assertUninitOneShotThenVerify(t *testing.T, fix cvU06Fixture) {
 
 func assertOperatorKeygenFail(t *testing.T, wantErr string) {
 	t.Helper()
+	calls := wrapBootstrapCallCounter(t)
 	mustNoErr(t, "ensureOpenSSLBootstrap", ensureOpenSSLBootstrap())
 	for range 2 {
 		if err := mustKeypairFail(t); errors.As(err, new(*TxError)) || err.Error() != wantErr {
@@ -386,6 +430,9 @@ func assertOperatorKeygenFail(t *testing.T, wantErr string) {
 		}
 	}
 	mustNoErr(t, "ensureOpenSSLBootstrap repeat", ensureOpenSSLBootstrap())
+	if *calls != 1 {
+		t.Fatalf("operator keygen-fail bootstrap calls=%d, want 1", *calls)
+	}
 }
 
 func assertConsensusInitCryptoFailureLatched(t *testing.T, fix cvU06Fixture) {

@@ -187,6 +187,7 @@ func TestConsensusValidation_HealthyBackendCandidateFailuresCarryNoCause(t *test
 func TestEnsureOpenSSLBootstrap_ModeOffNoop(t *testing.T) {
 	resetOpenSSLBootstrapStateForTests()
 	t.Cleanup(resetOpenSSLBootstrapStateForTests)
+	calls := wrapBootstrapCallCounter(t)
 
 	t.Setenv("RUBIN_OPENSSL_FIPS_MODE", "off")
 	if err := ensureOpenSSLBootstrap(); err != nil {
@@ -194,6 +195,9 @@ func TestEnsureOpenSSLBootstrap_ModeOffNoop(t *testing.T) {
 	}
 	if err := ensureOpenSSLBootstrap(); err != nil {
 		t.Fatalf("ensureOpenSSLBootstrap(off second call): %v", err)
+	}
+	if *calls != 0 {
+		t.Fatalf("ensureOpenSSLBootstrap(off) calls=%d, want 0", *calls)
 	}
 }
 
@@ -332,6 +336,7 @@ func TestVerifySig_IgnoresInheritedOpenSSLConfig(t *testing.T) {
 func TestEnsureOpenSSLBootstrap_InvalidFIPSModeRejected(t *testing.T) {
 	resetOpenSSLBootstrapStateForTests()
 	t.Cleanup(resetOpenSSLBootstrapStateForTests)
+	calls := wrapBootstrapCallCounter(t)
 
 	t.Setenv("RUBIN_OPENSSL_FIPS_MODE", "definitely-invalid")
 
@@ -341,6 +346,9 @@ func TestEnsureOpenSSLBootstrap_InvalidFIPSModeRejected(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "invalid RUBIN_OPENSSL_FIPS_MODE") {
 		t.Fatalf("expected invalid mode context, got: %v", err)
+	}
+	if *calls != 0 {
+		t.Fatalf("invalid FIPS mode invoked bootstrap %d times, want 0", *calls)
 	}
 }
 
@@ -401,21 +409,23 @@ var opBootFailMsg = map[string]string{
 	"bad_conf_missing_dso":     "openssl bootstrap: OPENSSL_init_crypto failed: error:12800067:DSO support routines::could not load the shared library",
 }
 
+var consensusFirstBootFailMsg = map[string]string{
+	"mode_only":               opBootFailMsg["missing_openssl_conf"],
+	"missing_openssl_conf":    opBootFailMsg["missing_openssl_conf"],
+	"missing_openssl_modules": opBootFailMsg["missing_openssl_modules"],
+}
+
 func execOwnedCtxOperatorFirst(t *testing.T, scName string, fix cvU06Fixture) {
 	t.Helper()
 	switch scName {
-	case "mode_unset", "mode_off", "mode_ready", "mode_only":
-		verifyOp := assertOperatorSignTwice(t)
-		assertConsensusCVU06(t, fix)
-		verifyOp()
+	case "mode_unset", "mode_off":
+		assertOperatorSignTwiceWithBootstrapCalls(t, 0, func() { assertConsensusCVU06(t, fix) })
+	case "mode_ready", "mode_only":
+		assertOperatorSignTwiceWithBootstrapCalls(t, 1, func() { assertConsensusCVU06(t, fix) })
 	case "mode_ready_then_only":
 		assertOperatorFirstReadyThenOnly(t, fix)
 	case "mode_invalid_then_ready":
-		assertOperatorBootstrapFail(t, opBootFailMsg[scName], false)
-		assertConsensusCVU06(t, fix)
-		t.Setenv("RUBIN_OPENSSL_FIPS_MODE", "ready")
-		assertOperatorSignTwice(t)()
-		assertConsensusCVU06(t, fix)
+		assertOperatorInvalidThenReady(t, opBootFailMsg[scName], func() { assertConsensusCVU06(t, fix) })
 	case "bad_conf_missing_section":
 		assertOperatorBootstrapFail(t, opBootFailMsg[scName], true)
 		assertConsensusInitCryptoFailureLatched(t, fix)
@@ -453,20 +463,18 @@ func execOwnedCtxConsensusFirst(t *testing.T, scName string, fix cvU06Fixture) {
 func execOwnedCtxConsensusFirstOperatorStep(t *testing.T, scName string) {
 	t.Helper()
 	switch scName {
-	case "mode_unset", "mode_off", "mode_ready", "bad_conf_missing_section", "bad_conf_missing_dso", "default_props_fips_yes":
-		assertOperatorSignTwice(t)()
+	case "mode_unset", "mode_off":
+		assertOperatorSignTwiceWithBootstrapCalls(t, 0, nil)
+	case "mode_ready", "bad_conf_missing_section", "bad_conf_missing_dso", "default_props_fips_yes":
+		assertOperatorSignTwiceWithBootstrapCalls(t, 1, nil)
 	case "mode_ready_then_only":
 		assertConsensusFirstReadyThenOnly(t)
-	case "mode_only", "missing_openssl_conf":
-		assertOperatorBootstrapFail(t, opBootFailMsg["missing_openssl_conf"], true)
-	case "missing_openssl_modules":
-		assertOperatorBootstrapFail(t, opBootFailMsg[scName], true)
+	case "mode_only", "missing_openssl_conf", "missing_openssl_modules":
+		assertOperatorBootstrapFail(t, consensusFirstBootFailMsg[scName], true)
 	case "mode_only_then_ready":
 		assertOnlyThenReadyCachedFail(t, opBootFailMsg["missing_openssl_conf"])
 	case "mode_invalid_then_ready":
-		assertOperatorBootstrapFail(t, opBootFailMsg[scName], false)
-		t.Setenv("RUBIN_OPENSSL_FIPS_MODE", "ready")
-		assertOperatorSignTwice(t)()
+		assertOperatorInvalidThenReady(t, opBootFailMsg[scName], nil)
 	default:
 		t.Fatalf("unknown child case: %s", scName)
 	}
