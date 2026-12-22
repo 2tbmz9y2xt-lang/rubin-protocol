@@ -2144,6 +2144,7 @@ func TestImageCompleteHistoryMDBXReads(t *testing.T) {
 		{"refused_location", testHistoryRefusedLocation},
 		{"captured_generations", testHistoryCapturedGenerations},
 		{"genesis_base", testHistoryGenesisBase},
+		{"repeated_reads", testHistoryRepeatedReads},
 		{"native_evidence", testHistoryNativeEvidence},
 		{"short_window", testHistoryShortWindow},
 	} {
@@ -2210,8 +2211,10 @@ func testHistoryPoints(t *testing.T, small, _ map[uint64]*historyStored) {
 		expect := func(row imageHistoryRow, want []byte) {
 			for range 2 {
 				var got []byte
-				calls := 0
-				failure, err := s.get(row, func(value []byte) error {
+				calls, request := 0, row
+				request.key = bytes.Clone(row.key)
+				r.hook = func(string) { clear(request.key) }
+				failure, err := s.get(request, func(value []byte) error {
 					calls, points = calls+1, points+1
 					got = slices.Clone(value)
 					clear(value)
@@ -2442,33 +2445,37 @@ func testHistoryReadShortage(t *testing.T, _, large map[uint64]*historyStored) {
 	}
 }
 
-// testHistoryReadCallbacks applies one fault at each callback of each read in turn. The scope refuses the read, and at most the effect whose last check
-// came before the fault still runs.
-func testHistoryReadCallbacks(t *testing.T, _, large map[uint64]*historyStored) {
-	w := large[2].open(t)
+// testHistoryReadCallbacks applies one fault at each callback and at each delivery of each read in turn. The scope refuses the read, and at most the
+// effect whose last check came before the fault still runs. A read succeeds only after a fault that its own last check could not see any more.
+func testHistoryReadCallbacks(t *testing.T, small, large map[uint64]*historyStored) {
+	w, empty := large[2].open(t), small[0].open(t)
 	before, header := w.image(t), w.historyPoint(t, 3, 0, 1)
+	unseen := map[string]int{"canceled": 2, "context_error": 2, "deadline_equality": 3, "revoked": 1, "incarnation": 0}
 	stream := func(s *imageHistoryScope, deliver func() error) (*imageHistoryFailure, error) {
 		return s.stream(true, ImageSeedRoleLagV1, func(uint64, mdbx.PrefixRow) error { return deliver() })
 	}
 	for _, tc := range []struct {
 		name string
+		w    *historyTestWorld
 		rows uint32 // rows of one page
 		row  imageHistoryRow
 		read func(*imageHistoryScope, func() error) (*imageHistoryFailure, error)
 	}{
-		{"get", 1, header, func(s *imageHistoryScope, deliver func() error) (*imageHistoryFailure, error) {
+		{"get", w, 1, header, func(s *imageHistoryScope, deliver func() error) (*imageHistoryFailure, error) {
 			return s.get(header, func([]byte) error { return deliver() })
 		}},
-		{"stream", 1, w.historyPrefix(7, ImageSeedRoleLagV1), stream},
-		{"stream_one_page", 2, w.historyPrefix(7, ImageSeedRoleLagV1), stream},
-		{"body", 1, w.historyPoint(t, 4, 0, 1), func(s *imageHistoryScope, _ func() error) (*imageHistoryFailure, error) {
+		{"stream", w, 1, w.historyPrefix(7, ImageSeedRoleLagV1), stream},
+		{"stream_one_page", w, 2, w.historyPrefix(7, ImageSeedRoleLagV1), stream},
+		{"stream_empty", empty, 1, empty.historyPrefix(7, ImageSeedRoleLagV1), stream},
+		{"body", w, 1, w.historyPoint(t, 4, 0, 1), func(s *imageHistoryScope, _ func() error) (*imageHistoryFailure, error) {
 			return s.verifyBody(w.facts[1])
 		}},
 	} {
 		for _, fault := range historySingleStops() {
 			t.Run(tc.name+"/"+fault.name, func(t *testing.T) {
+				accepted := 0
 				for at, reached := 1, true; reached; at++ {
-					r, calls, late := newHistoryRead(w, historyGenerousBudget()), 0, 0
+					r, calls, late := newHistoryRead(tc.w, historyGenerousBudget()), 0, 0
 					r.limits.OwnerPageRows, r.limits.OwnerPageBytes = tc.rows, 48*uint64(tc.rows)
 					reached = false
 					var failure *imageHistoryFailure
@@ -2484,6 +2491,7 @@ func testHistoryReadCallbacks(t *testing.T, _, large map[uint64]*historyStored) 
 							if reached {
 								late++
 							}
+							r.observe("delivery")
 							return nil
 						})
 						r.hook = nil
@@ -2495,11 +2503,14 @@ func testHistoryReadCallbacks(t *testing.T, _, large map[uint64]*historyStored) 
 					}
 					assertHistoryRefusal(t, err, fault.kind, fault.cause)
 					logicalMDBXAssert(t, late <= 1 && (at > 1 || direct != nil && r.alias.Spent() == historyBudget{}), "callback %d: late=%d spent=%+v", at, late, r.alias.Spent())
-					if direct != nil {
-						verdict, cause := historyApplication(err)
-						assertHistoryEvidence(t, failure, direct, tc.row, verdict, cause)
+					if direct == nil {
+						accepted++
+						continue
 					}
+					verdict, cause := historyApplication(err)
+					assertHistoryEvidence(t, failure, direct, tc.row, verdict, cause)
 				}
+				logicalMDBXAssert(t, accepted == unseen[fault.name], "the read succeeded after %d faults, want %d", accepted, unseen[fault.name])
 			})
 		}
 	}
@@ -2654,6 +2665,70 @@ func testHistoryGenesisBase(t *testing.T, _, _ map[uint64]*historyStored) {
 	logicalMDBXAssert(t, err == nil && failure == nil && bytes.Equal(header, w.genesis[:mdbx.Initial148HeaderBytes]), "genesis base: %v header=%x", err, header)
 }
 
+// testHistoryRepeatedReads repeats complete, stopped, missing, damaged and refused reads in one scope, with a point read inside each delivery of a
+// stream. Every read starts anew and leaves the delivered bytes and the evidence of the earlier ones as they were.
+func testHistoryRepeatedReads(t *testing.T, small, _ map[uint64]*historyStored) {
+	w, role := small[720].open(t), ImageSeedRoleLagV1
+	r := newHistoryRun(w, historyGenerousBudget())
+	r.limits = historyRowLimits(64, 64, 16_384, 16_384)
+	point, opened := historyBudget{PointReads: 1, Comparisons: 1, Work: 1}, historyBudget{PointReads: 1, BodyVisits: 1, Work: 1}
+	stopped := historyBudget{RangePages: 1, CursorPulls: 65, PageBytes: 16_384, Comparisons: 1, Work: 66}
+	complete := historyBudget{PointReads: 720, RangePages: 12, CursorPulls: 780, PageBytes: 196_608, Comparisons: 1_440, Work: 2_220}
+	r.leave(historySum(complete, stopped, point, point, opened, complete, stopped, point, point, opened, complete, point))
+	prefix, owners := w.historyPrefix(7, role), w.indexRows(t, 7, role, 720)
+	present, missing := w.historyPoint(t, 2, role, 1), w.historyPoint(t, 2, role, 720)
+	failure, err := r.read(t, false, func(s *imageHistoryScope) (*imageHistoryFailure, error) {
+		var checks []func()
+		ended := func(row imageHistoryRow, verdict imageHistoryVerdict, cause error) func(*imageHistoryFailure, error) {
+			return func(failure *imageHistoryFailure, err error) {
+				check := func() { assertHistoryEvidence(t, failure, err, row, verdict, cause) }
+				check()
+				checks = append(checks, check)
+			}
+		}
+		all := func() {
+			var rows, want []mdbx.PrefixRow
+			failure, err := s.stream(true, role, func(ordinal uint64, row mdbx.PrefixRow) error {
+				logicalMDBXAssert(t, ordinal == uint64(len(rows)/2), "row %d has ordinal %d", len(rows)/2, ordinal)
+				index := w.indexRow(t, 2, role, binary.BigEndian.Uint64(row.Value))
+				want = append(want, owners[ordinal], index)
+				_, err := s.get(imageHistoryRow{rank: 2, key: index.Key}, func(value []byte) error {
+					rows = append(rows, row, mdbx.PrefixRow{Key: index.Key, Value: value})
+					return nil
+				})
+				return err
+			})
+			logicalMDBXAssert(t, err == nil && failure == nil && len(rows) == 2*720 && reflect.DeepEqual(rows, want), "repeated stream: %v rows=%d", err, len(rows)/2)
+		}
+		stop := func([]byte) error { return errHistoryEffect }
+		verdict, cause := historyApplication(errHistoryEffect)
+		for range 2 {
+			all()
+			ended(prefix, verdict, cause)(s.stream(true, role, func(uint64, mdbx.PrefixRow) error { return errHistoryEffect }))
+			ended(missing, imageHistoryVerdict{origin: "stored row", field: "missing row"}, nil)(s.get(missing, stop))
+			ended(present, verdict, cause)(s.get(present, stop))
+			ended(w.historyPoint(t, 4, 0, 720), imageHistoryVerdict{"shared damage", "missing row", "integrity", "nonlocalizable"}, nil)(s.verifyBody(w.facts[720]))
+		}
+		all()
+		refused := func(row imageHistoryRow) func(*imageHistoryFailure, error) {
+			return func(failure *imageHistoryFailure, err error) {
+				assertHistoryRefusal(t, err, imageHistoryCapacity, nil)
+				verdict, cause := historyApplication(err)
+				ended(row, verdict, cause)(failure, err)
+			}
+		}
+		refused(prefix)(s.stream(true, role, func(uint64, mdbx.PrefixRow) error { return errHistoryEffect }))
+		refused(w.historyPoint(t, 4, 0, 719))(s.verifyBody(w.facts[719]))
+		failure, err := s.get(present, func([]byte) error { return nil })
+		for _, check := range checks {
+			check()
+		}
+		return failure, err
+	})
+	observed := ImageCompleteHistoryObservedV1{CompletedRows: 3*720 + 2*64, ObservedPulls: 3*732 + 2*65}
+	logicalMDBXAssert(t, err == nil && failure == nil && r.alias.Remaining() == historyBudget{} && r.alias.Observed() == observed, "repeated reads: %v left=%+v observed=%+v", err, r.alias.Remaining(), r.alias.Observed())
+}
+
 func testHistoryNativeEvidence(t *testing.T, small, _ map[uint64]*historyStored) {
 	w := &small[721].world
 	pointWidth := mdbx.EngineError{Class: mdbx.EngineIntegrity, Operation: "get", Code: -30796, Diagnostic: "invalid tree native representation", Cause: errHistoryEffect}
@@ -2687,6 +2762,12 @@ func testHistoryNativeEvidence(t *testing.T, small, _ map[uint64]*historyStored)
 		{"body_width", w.historyPoint(t, 4, 0, 5), &pointWidth, damage},
 		{"prefix_without_generation", imageHistoryRow{rank: 2, key: make([]byte, 8)}, &pageWidth, damage},
 		{"backend_get", index, changed(pointWidth, func(e *mdbx.EngineError) { e.Diagnostic, e.ReopenRequired, e.Cause = "MDBX_CORRUPTED", true, nil }), damage},
+		{"point_operation", index, changed(pointWidth, func(e *mdbx.EngineError) { e.Operation = "prefix-page" }), damage},
+		{"point_code", index, changed(pointWidth, func(e *mdbx.EngineError) { e.Code = -30793 }), damage},
+		{"point_diagnostic", index, changed(pointWidth, func(e *mdbx.EngineError) { e.Diagnostic = "MDBX_CORRUPTED" }), damage},
+		{"point_reopen", index, changed(pointWidth, func(e *mdbx.EngineError) { e.ReopenRequired = true }), damage},
+		{"point_cause", index, changed(pointWidth, func(e *mdbx.EngineError) { e.Cause = nil }), damage},
+		{"point_observation", index, changed(pointWidth, func(e *mdbx.EngineError) { e.TreeObservation = &mdbx.TreeObservationV1{} }), damage},
 		{"page_operation", prefix, changed(pageWidth, func(e *mdbx.EngineError) { e.Operation = "get" }), damage},
 		{"page_code", prefix, changed(pageWidth, func(e *mdbx.EngineError) { e.Code = -30796 }), damage},
 		{"page_diagnostic", prefix, changed(pageWidth, func(e *mdbx.EngineError) { e.Diagnostic = "stored key outside SchemaV2 prefix-page domain" }), damage},
