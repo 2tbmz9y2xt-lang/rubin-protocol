@@ -19,7 +19,7 @@ else:
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 RUNNER_SCRIPT = pathlib.Path(__file__).resolve().parent / "run_cv_bundle.py"
 
-FULL_INVENTORY_SHA256 = "e8924500adaa5ba943443e7cc231f80048f778a911e998b5a5c17ab1a59ffbed"
+FULL_INVENTORY_SHA256 = "892aa8734dbce7c68cfaadc0cb6778fae8ac28540618ce530cb1b0d8d5680aeb"
 FILTERED_MEMPOOL_SHA256 = "47c24434a00edf6d7ad907f3158633f1b03e03d6213f537d1e76d681da4f18fa"
 PV_INVENTORY_SHA256 = "aaa277b43a4ec9d47e9957fd3a911ec5fd0e96d724c23c6c0cc5434c5d0ea24e"
 PV_GATES = ("CV-PV-CACHE", "CV-PV-CURSOR", "CV-PV-DA", "CV-PV-DAG", "CV-PV-ERR", "CV-PV-MIXED", "CV-PV-STRESS")
@@ -198,13 +198,13 @@ class GoProfileInventoryAndCliTests(_GoProfileTestCase):
         self.assertEqual(runner.check_review_inventory_manifest(loaded), [])
         _sel_full, full_pairs, full_err = runner._select_go_fixtures(loaded, None)
         self.assertEqual(full_err, [])
-        self.assertEqual(len(full_pairs), 556)
-        self.assertEqual(len(set(full_pairs)), 556)
+        self.assertEqual(len(full_pairs), 558)
+        self.assertEqual(len(set(full_pairs)), 558)
         self.assertEqual(runner.inventory_pairs_sha256(full_pairs), FULL_INVENTORY_SHA256)
         expectations, auth_problems = runner._preflight_go_expectations(loaded)
         self.assertEqual(auth_problems, [])
-        self.assertEqual(len(expectations), 556)
-        self.assertEqual(sum(1 for exp in expectations.values() if not exp.ok), 234)
+        self.assertEqual(len(expectations), 558)
+        self.assertEqual(sum(1 for exp in expectations.values() if not exp.ok), 235)
         op_count, pos_cbb = _count_corpus_ops_and_positive_cbb(loaded, expectations)
         self.assertEqual((op_count, pos_cbb), (52, 122))
         _sel_f, filt_pairs, filt_err = runner._select_go_fixtures(loaded, ["CV-MEMPOOL", "CV-DA-FEE-FLOOR"])

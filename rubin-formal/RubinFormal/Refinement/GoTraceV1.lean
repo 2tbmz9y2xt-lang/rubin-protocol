@@ -67,7 +67,7 @@ structure SimplicityExecOut where
   accepted : Option Bool
   finalCounter : Option Nat
 
-def goTraceFixturesDigestSHA3_256 : String := "666e8375a51350e381507aa35f7137cc202af33c11c4c4f08e5c3b8037667b0d"
+def goTraceFixturesDigestSHA3_256 : String := "0e176f11b29d34118144aeccf62a32ca2a6bf36ef7dbc48bcfc3dc04173c48a4"
 
 def parseOuts : List ParseOut := [
   { id := "PARSE-01", ok := true, err := "", consumed := 21, txidHex := "0xd205b2f6296a4cc1e4ec65d1b80309ed98d3a1c03d241c675ff761c6a4502bc0", wtxidHex := "0xf760a70e1e838404d8e41679962064dc1bf4fa181699009644a14d0aa389ab4e" },
