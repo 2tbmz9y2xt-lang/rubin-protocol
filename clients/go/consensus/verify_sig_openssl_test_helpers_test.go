@@ -329,7 +329,7 @@ func assertOperatorInvalidThenReady(t *testing.T, wantMsg string, onConsensus fu
 	}
 }
 
-func assertOperatorBootstrapFail(t *testing.T, wantMsg string, cached bool) error {
+func operatorBootstrapFailErr(t *testing.T, wantMsg string, cached bool) error {
 	t.Helper()
 	calls := wrapBootstrapCallCounter(t)
 	err1, bErr, err2 := mustKeypairFail(t), ensureOpenSSLBootstrap(), mustKeypairFail(t)
@@ -346,6 +346,13 @@ func assertOperatorBootstrapFail(t *testing.T, wantMsg string, cached bool) erro
 		t.Fatalf("operator bootstrap fail calls=%d, want %d", *calls, wantCalls)
 	}
 	return err1
+}
+
+func assertOperatorBootstrapFail(t *testing.T, wantMsg string, cached bool) {
+	t.Helper()
+	if err := operatorBootstrapFailErr(t, wantMsg, cached); err == nil {
+		t.Fatalf("expected operator bootstrap failure %q, got nil", wantMsg)
+	}
 }
 
 func assertReadyThenOnlyCached(t *testing.T, calls *int) {
@@ -395,7 +402,7 @@ func assertConsensusFirstReadyThenOnly(t *testing.T) {
 func assertOnlyThenReadyCachedFail(t *testing.T, wantMsg string) {
 	t.Helper()
 	calls := wrapBootstrapCallCounter(t)
-	err1 := assertOperatorBootstrapFail(t, wantMsg, true)
+	err1 := operatorBootstrapFailErr(t, wantMsg, true)
 	if *calls != 1 {
 		t.Fatalf("only bootstrap calls=%d, want 1", *calls)
 	}
