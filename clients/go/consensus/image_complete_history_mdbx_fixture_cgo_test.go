@@ -10,8 +10,10 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"maps"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx"
@@ -375,14 +377,17 @@ func testHistoryFixtureNativeReads(t *testing.T, small, _ map[uint64]*historySto
 // testHistoryFixtureRefusedReads requires no native read from a read that its scope refuses, and none for a page before its admission.
 func testHistoryFixtureRefusedReads(t *testing.T, small, _ map[uint64]*historyStored) {
 	w, role := small[721].open(t), ImageSeedRoleLagV1
+	old := w.captureOld(t)
 	count := func(r *historyRun, run func(*imageHistoryScope) error, held bool) (*mdbx.SelectedDamageEvidence, error) {
 		counts := r.selected(t, mdbx.SelectedDamageProbeOnly, 0, nil)
-		return counts, r.attempt(t, nil, func(_ *historyInput, s *imageHistoryScope) error {
+		err := r.attempt(t, nil, func(_ *historyInput, s *imageHistoryScope) error {
 			if held {
 				return s.hold(func() error { return run(s) })
 			}
 			return run(s)
 		})
+		r.next(t, old, nil)
+		return counts, err
 	}
 	idle, err := count(newHistoryRead(w, historyGenerousBudget()), func(*imageHistoryScope) error { return errHistoryEffect }, true)
 	logicalMDBXAssert(t, any(err) == any(errHistoryEffect), "idle read: %v", err)
@@ -656,6 +661,8 @@ func testHistoryFixtureFrameShortage(t *testing.T, small, _ map[uint64]*historyS
 	}
 }
 
+// testHistoryFixtureBodyShortage requires a body whose whole cost does not fit to stop after its one open Get, without a window or a body-sized
+// allocation in any code that the refused read runs.
 func testHistoryFixtureBodyShortage(t *testing.T, small, large map[uint64]*historyStored) {
 	for _, tc := range []struct {
 		name   string
@@ -684,7 +691,14 @@ func testHistoryFixtureBodyShortage(t *testing.T, small, large map[uint64]*histo
 			r.leave(left)
 			prior := r.alias.Spent()
 			gets := r.bodyFault(t, false, fact.Hash)
-			failure, err := r.read(t, false, verifyHistoryBody(fact))
+			var start, end runtime.MemStats
+			failure, err := r.read(t, false, func(s *imageHistoryScope) (*imageHistoryFailure, error) {
+				runtime.ReadMemStats(&start)
+				defer runtime.ReadMemStats(&end)
+				return s.verifyBody(fact)
+			})
+			allocated := end.TotalAlloc - start.TotalAlloc
+			logicalMDBXAssert(t, allocated < 65_537, "a refused body allocated %d bytes", allocated)
 			assertHistoryRefusal(t, err, imageHistoryCapacity, nil)
 			verdict, cause := historyApplication(err)
 			assertHistoryEvidence(t, failure, err, w.historyPoint(t, 4, 0, tc.height), verdict, cause)
@@ -837,9 +851,11 @@ func testHistoryFixtureIO(t *testing.T, small, large map[uint64]*historyStored) 
 }
 
 // testHistoryFixtureBodyAllocation requires the only body-sized allocation of a body reader inside the step that follows its admission. The exact lists
-// of calls, literals, declared types and stores also exclude an allocation through a helper, an alias or an array variable, and a retained page or body.
+// of calls, literals, declared types and stores fix the read functions themselves. The exact set of the names that they reach excludes a new allocating
+// call and a retained page or body behind a helper, an alias or another method of the same name. The body_shortage cases measure the refused reads.
 func testHistoryFixtureBodyAllocation(t *testing.T) {
-	file, err := parser.ParseFile(token.NewFileSet(), "image_complete_history_mdbx_cgo.go", nil, parser.SkipObjectResolution)
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "image_complete_history_mdbx_cgo.go", nil, parser.SkipObjectResolution)
 	logicalMDBXAssert(t, err == nil, "parse: %v", err)
 	calls := func(node ast.Node, literals bool) (names []string, nested []*ast.FuncLit) {
 		ast.Inspect(node, func(n ast.Node) bool {
@@ -864,7 +880,7 @@ func testHistoryFixtureBodyAllocation(t *testing.T) {
 		})
 		return names, nested
 	}
-	found := 0
+	found, admitted := 0, []*ast.FuncLit(nil)
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
 		if !ok {
@@ -878,6 +894,7 @@ func testHistoryFixtureBodyAllocation(t *testing.T) {
 			found++
 		case "(*imageHistoryFailure).inspect":
 			names, steps := calls(fn.Body, false)
+			admitted = steps
 			want := [][]string{{"raw =", "make"}, {"f.window"}, {"[mdbx.Initial148HeaderBytes]byte", "f.damaged"}, {"ValidateInitial148BlockBodyCommitments", "f.damaged"}}
 			logicalMDBXAssert(t, slices.Equal(names, []string{"row.Present", "f.damaged", "row.Length", "f.damaged", "[]byte", "body.admit"}) && len(steps) == len(want), "calls before the admission = %q", names)
 			for i, step := range steps {
@@ -911,4 +928,88 @@ func testHistoryFixtureBodyAllocation(t *testing.T) {
 		}
 	}
 	logicalMDBXAssert(t, found == 7, "found %d of the read functions", found)
+	want := strings.Fields(`
+		*b.open= *body.open= *counter= *s.invalid= AppendUint64 Before BigEndian Cause Class Code DeadlineExceeded Diagnostic EngineCapacity
+		EngineConcurrency EngineError EngineIO EngineIntegrity EngineInvalidInput EngineLocalInvariant EngineStateMismatch EngineTransaction Err
+		GuardCurrentV1 Hash ImageCompleteHistoryBudgetV1 IncarnationV1 Initial148HeaderBytes Initial148MaxBlockBytes IsOperationReservationCapacity
+		Key Kind LargeImageBlockBodyV1 LargeImageRowV1 LargeImageSelectorV1 Length Lock Operation PrefixPage PrefixPageExhausted Present Reader
+		ReopenRequired Rows Stop TreeObservation TreeSchemaV1DBIs Unlock VisitLargeImageV1 WithReservation [10]*uint64 [10]*uint64{} []byte
+		allImageChecks any append byte clock error f.cause= f.disposition= f.field= f.imageHistoryVerdict= f.localization= f.origin=
+		imageHistoryBody imageHistoryFailure imageHistoryRefusal imageHistoryRow imageHistoryVerdict len min new replayStepLagWidth148V1
+		replayTreeRefusal row.generation= row.key= row.rank= s.balance.observed.CompletedRows= s.balance.observed.ObservedPulls= s.balance.spent=
+		uint32 uint64
+	`)
+	got := historyReach(t, fset, file, admitted, "verifyBody", "stream")
+	logicalMDBXAssert(t, slices.Equal(got, want), "reached names = %q", got)
+}
+
+// historyReach returns the sorted names that the scope methods in roots use, directly or through other functions of file: builtins, types, package
+// variables, function fields, stores to anything but a variable and whatever another file declares. It resolves each name in the whole package and
+// follows the function that is really called. The literals in skip are left out.
+func historyReach(t *testing.T, fset *token.FileSet, file *ast.File, skip []*ast.FuncLit, roots ...string) []string {
+	t.Helper()
+	files, _, _ := storageErrorCodeFiles(t, fset)
+	for i, other := range files {
+		if fset.Position(other.Package).Filename == fset.Position(file.Package).Filename {
+			files[i] = file
+		}
+	}
+	info, pkg := imageEntryTypes(fset, "consensus", logicalMDBXStubImporter{}, true, files...)
+	bodies := map[types.Object]*ast.BlockStmt{}
+	for _, decl := range file.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok {
+			bodies[info.Defs[fn.Name]] = fn.Body
+		}
+	}
+	names := map[string]bool{}
+	var visit func(ast.Node) bool
+	reach := func(fn types.Object) bool {
+		body := bodies[fn]
+		if body != nil {
+			bodies[fn] = &ast.BlockStmt{} // read each function once
+			ast.Inspect(body, visit)
+		}
+		return body != nil
+	}
+	visit = func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.FuncLit:
+			return !slices.Contains(skip, n)
+		case *ast.ArrayType:
+			names[types.ExprString(n)] = true
+		case *ast.CompositeLit:
+			if _, array := n.Type.(*ast.ArrayType); array {
+				names[types.ExprString(n.Type)+"{}"] = true
+			}
+		case *ast.AssignStmt:
+			for _, target := range n.Lhs {
+				if imageEntryASTIdent(target) == "" {
+					names[strings.ReplaceAll(types.ExprString(target), " ", "")+"="] = true
+				}
+			}
+		case *ast.Ident:
+			used := info.Uses[n]
+			if _, defined := info.Defs[n]; !defined && !reach(used) && historyOutside(pkg, used) {
+				names[n.Name] = true
+			}
+		}
+		return true
+	}
+	for _, root := range roots {
+		method, _, _ := types.LookupFieldOrMethod(types.NewPointer(pkg.Scope().Lookup("imageHistoryScope").Type()), true, pkg, root)
+		logicalMDBXAssert(t, reach(method), "method %s is not in the file", root)
+	}
+	return slices.Sorted(maps.Keys(names))
+}
+
+// historyOutside reports whether a name with no function body in the file under test can still bring in code or storage.
+func historyOutside(pkg *types.Package, used types.Object) bool {
+	switch used := used.(type) {
+	case *types.Const, *types.Nil, *types.PkgName:
+		return false
+	case *types.Var:
+		_, function := used.Type().Underlying().(*types.Signature)
+		return used.Parent() == pkg.Scope() || used.IsField() && function
+	}
+	return true
 }

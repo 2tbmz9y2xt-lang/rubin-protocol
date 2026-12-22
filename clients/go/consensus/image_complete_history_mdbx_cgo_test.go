@@ -300,12 +300,13 @@ func (w *historyTestWorld) importEntries(t *testing.T) {
 	logicalMDBXAssert(t, w.checkpoint.Terminal && len(w.checkpoint.RightEdge) == 0 && reflect.DeepEqual(w.checkpoint.Frontier, w.entries.frontier), "terminal checkpoint: %+v", w.checkpoint)
 }
 
-// captureOld hashes the control, metadata, generation and header rows inside an UpdateImageV1 planner that stops before write.
+// captureOld hashes the control, metadata, generation, header and body rows that the fresh reader of an UpdateImageV1 planner finds before it stops.
+// Of the archived blocks it reads heights 0, 1 and 720, present or absent, and of a body its width and both ends.
 func (w *historyTestWorld) captureOld(t *testing.T) (digest [32]byte) {
 	t.Helper()
 	hash := sha3.New256()
 	put := func(present bool, raw []byte) {
-		_, err := fmt.Fprintf(hash, "%t/%d/%x;", present, len(raw), raw)
+		_, err := fmt.Fprintf(hash, "%t/%d/%s;", present, len(raw), raw)
 		logicalMDBXAssert(t, err == nil, "hash stored row: %v", err)
 	}
 	dbis := mdbx.TreeSchemaV1DBIs()
@@ -333,6 +334,21 @@ func (w *historyTestWorld) captureOld(t *testing.T) (digest [32]byte) {
 		}
 		get(3, w.path.genesisHash[:])
 		get(3, w.path.baseHash[:])
+		for _, height := range []uint64{0, 1, 720} {
+			block := w.facts[height].Hash
+			get(3, block[:])
+			err := reader.VisitLargeImageV1(mdbx.LargeImageSelectorV1{Kind: mdbx.LargeImageBlockBodyV1, Hash: block}, func(row mdbx.LargeImageRowV1) error {
+				end := make([]byte, min(row.Length(), 65_536))
+				for _, offset := range []uint64{0, row.Length() - uint64(len(end))} {
+					n, err := row.ReadAt(end, offset)
+					logicalMDBXAssert(t, err == nil && n == len(end), "capture body %d at %d: %v", height, offset, err)
+					put(row.Present(), end)
+				}
+				put(true, binary.BigEndian.AppendUint64(nil, row.Length()))
+				return nil
+			})
+			logicalMDBXAssert(t, err == nil, "capture body %d: %v", height, err)
+		}
 		return mdbx.TreeImagePublicationV1{}, errHistoryStop
 	}
 	err := w.owner.WithOperation(mdbx.LaneOperation, func(account *mdbx.OperationAccount) error {
@@ -2030,29 +2046,33 @@ func (w *historyTestWorld) image(t *testing.T) (digest [32]byte) {
 	return digest
 }
 
-// next requires the next UpdateImageV1 to run its planner on a fresh reader or, on a consumed store, to return the retained error without one.
-func (r *historyRun) next(t *testing.T, retained error) {
+// next requires the next UpdateImageV1 to find old through its fresh reader or, on a consumed store, to return the retained error without a planner.
+func (r *historyRun) next(t *testing.T, old [32]byte, retained error) {
 	t.Helper()
-	entered, want := false, retained
-	if want == nil {
-		want = errHistoryStop
-	}
-	err := r.w.owner.WithOperation(mdbx.LaneOperation, func(account *mdbx.OperationAccount) error {
-		truth, stage, index, err := r.w.store.UpdateImageV1(account, func(*mdbx.Reader) (mdbx.TreeImagePublicationV1, error) {
-			entered = true
-			return mdbx.TreeImagePublicationV1{}, errHistoryStop
+	if retained == nil {
+		logicalMDBXAssert(t, r.w.captureOld(t) == old, "the next update found another stored state")
+	} else {
+		err := r.w.owner.WithOperation(mdbx.LaneOperation, func(account *mdbx.OperationAccount) error {
+			truth, stage, index, err := r.w.store.UpdateImageV1(account, func(*mdbx.Reader) (mdbx.TreeImagePublicationV1, error) {
+				t.Error("a consumed store entered its planner")
+				return mdbx.TreeImagePublicationV1{}, errHistoryStop
+			})
+			logicalMDBXAssert(t, truth == mdbx.CommitTruthOld && stage == mdbx.UpdateStagePrewrite && index == -1 && any(err) == any(retained), "next update: %v %v %d %v, want %v", truth, stage, index, err, retained)
+			return nil
 		})
-		logicalMDBXAssert(t, truth == mdbx.CommitTruthOld && stage == mdbx.UpdateStagePrewrite && index == -1 && any(err) == any(want), "next update: %v %v %d %v, want %v", truth, stage, index, err, want)
-		return nil
-	})
-	logicalMDBXAssert(t, err == nil && entered == (retained == nil), "next update: %v entered=%t", err, entered)
+		logicalMDBXAssert(t, err == nil, "next operation: %v", err)
+	}
 	rtCharges(t, r.w.owner, mdbx.MinReservationLimit, func() {})
 }
 
 // read runs one read in a held scope of a real planner and returns its evidence and error, which must come together.
-// The next call must find the store usable, or consumed when consumes is set, with its bytes unchanged.
+// The next call must find the stored state of before the read, or a consumed store when consumes is set, and the data file must keep its bytes.
 func (r *historyRun) read(t *testing.T, consumes bool, call historyRead) (failure *imageHistoryFailure, err error) {
 	t.Helper()
+	var old [32]byte
+	if !consumes { // a row that consumes the store would also stop the capture
+		old = r.w.captureOld(t)
+	}
 	before := r.w.image(t)
 	var direct error
 	err = r.attempt(t, nil, historyHeld(func(s *imageHistoryScope) error {
@@ -2064,7 +2084,7 @@ func (r *historyRun) read(t *testing.T, consumes bool, call historyRead) (failur
 	if consumes {
 		retained = err
 	}
-	r.next(t, retained)
+	r.next(t, old, retained)
 	logicalMDBXAssert(t, r.w.image(t) == before, "stored bytes changed")
 	logicalMDBXAssert(t, any(err) == any(direct) && (failure == nil) == (err == nil), "read returned %v with %+v, the planner %v", direct, failure, err)
 	return failure, err
@@ -2450,6 +2470,7 @@ func testHistoryReadShortage(t *testing.T, _, large map[uint64]*historyStored) {
 func testHistoryReadCallbacks(t *testing.T, small, large map[uint64]*historyStored) {
 	w, empty := large[2].open(t), small[0].open(t)
 	before, header := w.image(t), w.historyPoint(t, 3, 0, 1)
+	old := map[*historyTestWorld][32]byte{w: w.captureOld(t), empty: empty.captureOld(t)}
 	unseen := map[string]int{"canceled": 2, "context_error": 2, "deadline_equality": 3, "revoked": 1, "incarnation": 0}
 	stream := func(s *imageHistoryScope, deliver func() error) (*imageHistoryFailure, error) {
 		return s.stream(true, ImageSeedRoleLagV1, func(uint64, mdbx.PrefixRow) error { return deliver() })
@@ -2502,6 +2523,7 @@ func testHistoryReadCallbacks(t *testing.T, small, large map[uint64]*historyStor
 						continue
 					}
 					assertHistoryRefusal(t, err, fault.kind, fault.cause)
+					r.next(t, old[tc.w], nil)
 					logicalMDBXAssert(t, late <= 1 && (at > 1 || direct != nil && r.alias.Spent() == historyBudget{}), "callback %d: late=%d spent=%+v", at, late, r.alias.Spent())
 					if direct == nil {
 						accepted++
@@ -2544,7 +2566,7 @@ func testHistoryReadUnwind(t *testing.T, small, _ map[uint64]*historyStored) {
 			want any
 		}{{"panic", func() { panic(errHistoryEffect) }, errHistoryEffect}, {"goexit", runtime.Goexit, nil}} {
 			t.Run(tc.name+"/"+exit.name, func(t *testing.T) {
-				before := w.image(t)
+				old, before := w.captureOld(t), w.image(t)
 				r, done, calls, returned := newHistoryRun(w, historyGenerousBudget()), make(chan struct{}), 0, false
 				r.limits = historyRowLimits(64, 64, 16_384, 16_384)
 				var got any
@@ -2564,7 +2586,7 @@ func testHistoryReadUnwind(t *testing.T, small, _ map[uint64]*historyStored) {
 				}()
 				logicalMDBXAssert(t, waitImageEntryDone(t, done, "unwound reader"), "reader did not exit")
 				logicalMDBXAssert(t, got == exit.want && !returned && calls == tc.at && r.alias.Spent() == tc.spent, "exit = %v returned=%t calls=%d spent=%+v", got, returned, calls, r.alias.Spent())
-				r.next(t, nil)
+				r.next(t, old, nil)
 				logicalMDBXAssert(t, w.image(t) == before, "stored bytes changed")
 				failure, err := r.read(t, false, tc.read(func() error { calls++; return nil }))
 				logicalMDBXAssert(t, err == nil && failure == nil, "read after an unwind: %v", err)
@@ -2576,7 +2598,7 @@ func testHistoryReadUnwind(t *testing.T, small, _ map[uint64]*historyStored) {
 // testHistoryRefusedLocation requires the reader's own refusal of a location without a target generation.
 func testHistoryRefusedLocation(t *testing.T, small, _ map[uint64]*historyStored) {
 	w := small[721].open(t)
-	hash := w.facts[1].Hash
+	hash, old := w.facts[1].Hash, w.captureOld(t)
 	for _, role := range []ImageSeedRoleV1{ImageSeedRoleCurrentV1, ImageSeedRoleLagV1, 3} {
 		for _, owner := range []bool{false, true} {
 			t.Run(fmt.Sprintf("role_%d/owner_%t", role, owner), func(t *testing.T) {
@@ -2601,7 +2623,7 @@ func testHistoryRefusedLocation(t *testing.T, small, _ map[uint64]*historyStored
 					engine, ok := any(err).(*mdbx.EngineError)
 					logicalMDBXAssert(t, ok && engine.Class == mdbx.EngineInvalidInput, "refused location: %v", err)
 					assertHistoryEvidence(t, failure, err, row, verdict, err)
-					r.next(t, nil)
+					r.next(t, old, nil)
 				}
 				consumed := func() error { t.Error("refused location delivered a row"); return nil }
 				refused(imageHistoryRow{rank: rank, role: role, known: true, height: 1, hash: hash}, func(s *imageHistoryScope) (*imageHistoryFailure, error) {
@@ -2620,7 +2642,7 @@ func testHistoryRefusedLocation(t *testing.T, small, _ map[uint64]*historyStored
 // testHistoryCapturedGenerations clears the caller's destination after entry and requires the index reads to use the captured generations.
 func testHistoryCapturedGenerations(t *testing.T, small, _ map[uint64]*historyStored) {
 	w := small[721].open(t)
-	r, reads := newHistoryRun(w, historyGenerousBudget()), 0
+	r, reads, old := newHistoryRun(w, historyGenerousBudget()), 0, w.captureOld(t)
 	r.limits = historyRowLimits(64, 64, 16_384, 16_384)
 	err := r.attempt(t, nil, func(in *historyInput, s *imageHistoryScope) error {
 		in.ExpectedOriginal.Destination, r.edited = ImageDestinationV1{}, true
@@ -2642,7 +2664,7 @@ func testHistoryCapturedGenerations(t *testing.T, small, _ map[uint64]*historySt
 		})
 	})
 	logicalMDBXAssert(t, err == nil && reads == 4, "captured generations: %v reads=%d", err, reads)
-	r.next(t, nil)
+	r.next(t, old, nil)
 }
 
 // testHistoryGenesisBase reads the only archived height of an image whose base is the genesis block.
