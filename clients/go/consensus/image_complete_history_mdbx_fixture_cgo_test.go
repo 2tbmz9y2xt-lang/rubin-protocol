@@ -637,18 +637,27 @@ func testHistoryFixtureSharedDamage(t *testing.T, small, large map[uint64]*histo
 			} else {
 				counts = r.selected(t, mdbx.SelectedDamageProbeOnly, 0, nil)
 			}
-			failure, err := r.read(t, false, verifyHistoryBody(fact))
-			var cause error
-			if tc.field == commitments {
-				var got, want *TxError
-				logicalMDBXAssert(t, failure != nil && errors.As(failure.cause, &got) && errors.As(ValidateInitial148BlockBodyCommitments(value), &want) && *got == *want, "commitment cause = %+v, want %+v", got, want)
-				logicalMDBXAssert(t, (tc.height == 1) == (got.Code == BLOCK_ERR_WITNESS_COMMITMENT), "commitment code = %s", got.Code)
-				cause = failure.cause
+			damaged := func(failure *imageHistoryFailure, err error) {
+				var cause error
+				if tc.field == commitments {
+					var got, want *TxError
+					logicalMDBXAssert(t, failure != nil && errors.As(failure.cause, &got) && errors.As(ValidateInitial148BlockBodyCommitments(value), &want) && *got == *want, "commitment cause = %+v, want %+v", got, want)
+					logicalMDBXAssert(t, (tc.height == 1) == (got.Code == BLOCK_ERR_WITNESS_COMMITMENT), "commitment code = %s", got.Code)
+					cause = failure.cause
+				}
+				assertHistoryEvidence(t, failure, err, w.historyPoint(t, 4, 0, tc.height), imageHistoryVerdict{"shared damage", tc.field, "integrity", "nonlocalizable"}, cause)
 			}
-			assertHistoryEvidence(t, failure, err, w.historyPoint(t, 4, 0, tc.height), imageHistoryVerdict{"shared damage", tc.field, "integrity", "nonlocalizable"}, cause)
+			damaged(r.read(t, false, verifyHistoryBody(fact)))
 			logicalMDBXAssert(t, r.alias.Spent() == historySum(prior, tc.spent), "damaged body: spent %+v, want %+v after %+v", r.alias.Spent(), tc.spent, prior)
 			gets := uint64(*faulted) + counts.OldGets[4]
 			logicalMDBXAssert(t, gets == tc.spent.PointReads, "body gets = %d", gets)
+
+			r = newHistoryRead(w, historyTwoPassBudget())
+			damaged(r.read(t, false, func(s *imageHistoryScope) (*imageHistoryFailure, error) {
+				damaged(s.verifyBody(fact))
+				return s.verifyBody(fact)
+			}))
+			logicalMDBXAssert(t, r.alias.Spent() == historySum(tc.spent, tc.spent), "damaged body twice in one scope: spent %+v", r.alias.Spent())
 		})
 	}
 }
@@ -751,10 +760,12 @@ func testHistoryFixtureBodyAllocation(t *testing.T) {
 			found++
 		case "(*imageHistoryFailure).inspect":
 			names, steps := calls(fn.Body, false)
-			logicalMDBXAssert(t, slices.Equal(names, []string{"Present", "damaged", "Length", "damaged", "[]byte", "admit"}) && len(steps) == 4, "calls before the admission = %q", names)
-			for i, want := range []string{"make", "window"} {
-				names, _ = calls(steps[i].Body, true)
-				logicalMDBXAssert(t, slices.Equal(names, []string{want}), "calls of step %d = %q", i, names)
+			// The empty name is the conversion of the header bytes to an array.
+			want := [][]string{{"make"}, {"window"}, {"", "damaged"}, {"ValidateInitial148BlockBodyCommitments", "damaged"}}
+			logicalMDBXAssert(t, slices.Equal(names, []string{"Present", "damaged", "Length", "damaged", "[]byte", "admit"}) && len(steps) == len(want), "calls before the admission = %q", names)
+			for i, step := range steps {
+				names, _ = calls(step.Body, true)
+				logicalMDBXAssert(t, slices.Equal(names, want[i]), "calls of step %d = %q", i, names)
 			}
 			found++
 		case "(*imageHistoryBody).admit":

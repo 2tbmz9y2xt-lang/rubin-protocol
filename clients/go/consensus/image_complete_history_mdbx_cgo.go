@@ -575,10 +575,14 @@ func sharedImageHistoryRow(rank uint8, height uint64, hash [32]byte) imageHistor
 	return imageHistoryRow{rank: rank, known: true, height: height, hash: hash, key: hash[:]}
 }
 
-// get reads one required row and passes its owned bytes to consume. The evidence is nil exactly when the error is.
+// get reads one required row and passes its owned bytes to consume. It refuses a body, the only row that can outgrow the temporary reservation.
+// The evidence is nil exactly when the error is.
 func (s *imageHistoryScope) get(row imageHistoryRow, consume func(value []byte) error) (*imageHistoryFailure, error) {
 	row.key = bytes.Clone(row.key)
 	f := &imageHistoryFailure{imageHistoryRow: row}
+	if row.rank == 4 {
+		return f.finish(refuseImageHistory(imageHistoryInvalidInput, nil))
+	}
 	return f.finish(s.point(func(reader *mdbx.Reader) error {
 		value, present, err := reader.Get(mdbx.TreeSchemaV1DBIs()[row.rank], row.key)
 		if err != nil {
@@ -621,7 +625,8 @@ func (s *imageHistoryScope) stream(owner bool, role ImageSeedRoleV1, consume fun
 }
 
 // verifyBody reads the stored body of fact under one body frame. The body must start with the header of fact and meet its own commitments
-// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8). fact must be a qualified header whose body is required: its hash is not recomputed, and an absent
+// body is damage.
 func (s *imageHistoryScope) verifyBody(fact ImageCompleteHeaderFactV1) (*imageHistoryFailure, error) {
 	f := &imageHistoryFailure{imageHistoryRow: sharedImageHistoryRow(4, fact.Height, fact.Hash)}
 	return f.finish(s.body(func(reader *mdbx.Reader, body *imageHistoryBody) error {

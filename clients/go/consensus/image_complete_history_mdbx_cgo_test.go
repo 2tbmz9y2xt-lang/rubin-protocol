@@ -2142,6 +2142,8 @@ func TestImageCompleteHistoryMDBXReads(t *testing.T) {
 		{"every_callback", testHistoryReadCallbacks},
 		{"unwind", testHistoryReadUnwind},
 		{"refused_location", testHistoryRefusedLocation},
+		{"captured_generations", testHistoryCapturedGenerations},
+		{"genesis_base", testHistoryGenesisBase},
 		{"native_evidence", testHistoryNativeEvidence},
 		{"short_window", testHistoryShortWindow},
 	} {
@@ -2222,6 +2224,11 @@ func testHistoryPoints(t *testing.T, small, _ map[uint64]*historyStored) {
 		for key, want := range [][]byte{mdbx.TreeSchemaVersionValue(), config, w.authority, w.dbID[:]} {
 			expect(imageHistoryRow{key: []byte{byte(key)}}, want)
 		}
+		body := w.historyPoint(t, 4, 0, 1)
+		failure, err := s.get(body, func([]byte) error { t.Error("body reached the consumer of a point read"); return nil })
+		assertHistoryRefusal(t, err, imageHistoryInvalidInput, nil)
+		verdict, cause := historyApplication(err)
+		assertHistoryEvidence(t, failure, err, body, verdict, cause)
 		for _, height := range []uint64{0, 1, 719, 720} {
 			fact := w.facts[height]
 			for _, role := range historyRoles {
@@ -2273,6 +2280,20 @@ func testHistoryBodies(t *testing.T, small, large map[uint64]*historyStored) {
 			logicalMDBXAssert(t, err == nil && failure == nil && r.alias.Remaining() == historyBudget{}, "exact fit: %v left=%+v", err, r.alias.Remaining())
 		})
 	}
+	t.Run("one_scope", func(t *testing.T) {
+		w := large[2].open(t)
+		r := newHistoryRead(w, historyGenerousBudget())
+		r.leave(historySum(historyBodyCost(65_537), historyBodyCost(298), historyBodyCost(65_537)))
+		failure, err := r.read(t, false, func(s *imageHistoryScope) (*imageHistoryFailure, error) {
+			for _, height := range []uint64{1, 0, 1} {
+				if failure, err := s.verifyBody(w.facts[height]); err != nil {
+					return failure, err
+				}
+			}
+			return historyReadDone()
+		})
+		logicalMDBXAssert(t, err == nil && failure == nil && r.alias.Remaining() == historyBudget{}, "bodies in turn: %v left=%+v", err, r.alias.Remaining())
+	})
 }
 
 // historySingleStops lists the stops of historyStops that set one condition, so that their refusal does not depend on the callback that applies them.
@@ -2292,31 +2313,44 @@ func testHistoryConsumerStop(t *testing.T, small, _ map[uint64]*historyStored) {
 	w := small[721].open(t)
 	native := &mdbx.EngineError{Class: mdbx.EngineIntegrity, Operation: "get", Code: -30796, Diagnostic: "invalid tree native representation", Cause: errHistoryEffect}
 	quiet := historyFault{name: "quiet", apply: func(*historyRun) {}}
+	refused := []struct {
+		ordinal  uint64
+		spent    historyBudget
+		observed ImageCompleteHistoryObservedV1
+	}{
+		{1, historyBudget{RangePages: 1, CursorPulls: 65, PageBytes: 16_384, Comparisons: 2, Work: 67}, ImageCompleteHistoryObservedV1{64, 65}},
+		{720, historyBudget{RangePages: 12, CursorPulls: 780, PageBytes: 196_608, Comparisons: 721, Work: 1_501}, ImageCompleteHistoryObservedV1{721, 733}},
+	}
 	for _, stop := range []error{errHistoryEffect, native, context.Canceled} {
 		for _, fault := range append(historyStops(), quiet) {
 			t.Run(fmt.Sprintf("%T/%s", stop, fault.name), func(t *testing.T) {
 				r := newHistoryRun(w, historyGenerousBudget())
 				r.limits = historyRowLimits(64, 64, 16_384, 16_384)
 				want, delivered := w.indexRows(t, 2, ImageSeedRoleLagV1, 721), 0
-				rows := expectRows(t, want, &delivered)
-				failure, err := r.read(t, false, func(s *imageHistoryScope) (*imageHistoryFailure, error) {
-					return s.stream(false, ImageSeedRoleLagV1, func(ordinal uint64, row mdbx.PrefixRow) error {
-						if err := rows(ordinal, row); err != nil || ordinal < 1 {
-							return err
-						}
-						fault.apply(r)
-						return stop
-					})
-				})
 				verdict, cause := historyApplication(stop)
-				assertHistoryEvidence(t, failure, err, w.historyPrefix(2, ImageSeedRoleLagV1), verdict, cause)
-				spent := historyBudget{RangePages: 1, CursorPulls: 65, PageBytes: 16_384, Comparisons: 2, Work: 67}
-				logicalMDBXAssert(t, delivered == 2 && r.alias.Spent() == spent && r.alias.Observed() == ImageCompleteHistoryObservedV1{64, 65}, "stop after %d rows: spent %+v", delivered, r.alias.Spent())
+				var spent historyBudget
+				var observed ImageCompleteHistoryObservedV1
+				for _, at := range refused {
+					rows := expectRows(t, want, &delivered)
+					failure, err := r.read(t, false, func(s *imageHistoryScope) (*imageHistoryFailure, error) {
+						return s.stream(false, ImageSeedRoleLagV1, func(ordinal uint64, row mdbx.PrefixRow) error {
+							if err := rows(ordinal, row); err != nil || ordinal < at.ordinal {
+								return err
+							}
+							fault.apply(r)
+							return stop
+						})
+					})
+					assertHistoryEvidence(t, failure, err, w.historyPrefix(2, ImageSeedRoleLagV1), verdict, cause)
+					spent = historySum(spent, at.spent)
+					observed.CompletedRows, observed.ObservedPulls = observed.CompletedRows+at.observed.CompletedRows, observed.ObservedPulls+at.observed.ObservedPulls
+					logicalMDBXAssert(t, uint64(delivered) == at.ordinal+1 && r.alias.Spent() == spent && r.alias.Observed() == observed, "stop after %d rows: spent %+v", delivered, r.alias.Spent())
+					r.err, r.revoked, r.now, r.incarnation = nil, false, historyNow, 7
+				}
 
-				r.err, r.revoked, r.now, r.incarnation = nil, false, historyNow, 7
 				calls := 0
 				row := w.historyPoint(t, 7, ImageSeedRoleCurrentV1, 3)
-				failure, err = r.read(t, false, func(s *imageHistoryScope) (*imageHistoryFailure, error) {
+				failure, err := r.read(t, false, func(s *imageHistoryScope) (*imageHistoryFailure, error) {
 					return s.get(row, func([]byte) error { calls++; fault.apply(r); return stop })
 				})
 				assertHistoryEvidence(t, failure, err, row, verdict, cause)
@@ -2413,18 +2447,21 @@ func testHistoryReadShortage(t *testing.T, _, large map[uint64]*historyStored) {
 func testHistoryReadCallbacks(t *testing.T, _, large map[uint64]*historyStored) {
 	w := large[2].open(t)
 	before, header := w.image(t), w.historyPoint(t, 3, 0, 1)
+	stream := func(s *imageHistoryScope, deliver func() error) (*imageHistoryFailure, error) {
+		return s.stream(true, ImageSeedRoleLagV1, func(uint64, mdbx.PrefixRow) error { return deliver() })
+	}
 	for _, tc := range []struct {
 		name string
+		rows uint32 // rows of one page
 		row  imageHistoryRow
 		read func(*imageHistoryScope, func() error) (*imageHistoryFailure, error)
 	}{
-		{"get", header, func(s *imageHistoryScope, deliver func() error) (*imageHistoryFailure, error) {
+		{"get", 1, header, func(s *imageHistoryScope, deliver func() error) (*imageHistoryFailure, error) {
 			return s.get(header, func([]byte) error { return deliver() })
 		}},
-		{"stream", w.historyPrefix(7, ImageSeedRoleLagV1), func(s *imageHistoryScope, deliver func() error) (*imageHistoryFailure, error) {
-			return s.stream(true, ImageSeedRoleLagV1, func(uint64, mdbx.PrefixRow) error { return deliver() })
-		}},
-		{"body", w.historyPoint(t, 4, 0, 1), func(s *imageHistoryScope, _ func() error) (*imageHistoryFailure, error) {
+		{"stream", 1, w.historyPrefix(7, ImageSeedRoleLagV1), stream},
+		{"stream_one_page", 2, w.historyPrefix(7, ImageSeedRoleLagV1), stream},
+		{"body", 1, w.historyPoint(t, 4, 0, 1), func(s *imageHistoryScope, _ func() error) (*imageHistoryFailure, error) {
 			return s.verifyBody(w.facts[1])
 		}},
 	} {
@@ -2432,6 +2469,7 @@ func testHistoryReadCallbacks(t *testing.T, _, large map[uint64]*historyStored) 
 			t.Run(tc.name+"/"+fault.name, func(t *testing.T) {
 				for at, reached := 1, true; reached; at++ {
 					r, calls, late := newHistoryRead(w, historyGenerousBudget()), 0, 0
+					r.limits.OwnerPageRows, r.limits.OwnerPageBytes = tc.rows, 48*uint64(tc.rows)
 					reached = false
 					var failure *imageHistoryFailure
 					var direct error
@@ -2566,6 +2604,54 @@ func testHistoryRefusedLocation(t *testing.T, small, _ map[uint64]*historyStored
 			})
 		}
 	}
+}
+
+// testHistoryCapturedGenerations clears the caller's destination after entry and requires the index reads to use the captured generations.
+func testHistoryCapturedGenerations(t *testing.T, small, _ map[uint64]*historyStored) {
+	w := small[721].open(t)
+	r, reads := newHistoryRun(w, historyGenerousBudget()), 0
+	r.limits = historyRowLimits(64, 64, 16_384, 16_384)
+	err := r.attempt(t, nil, func(in *historyInput, s *imageHistoryScope) error {
+		in.ExpectedOriginal.Destination, r.edited = ImageDestinationV1{}, true
+		return s.hold(func() error {
+			for _, role := range historyRoles {
+				for _, rank := range []uint8{2, 7} {
+					delivered, row := 0, w.indexRow(t, rank, role, 1)
+					_, err := s.stream(rank == 7, role, expectRows(t, w.indexRows(t, rank, role, 721), &delivered))
+					logicalMDBXAssert(t, err == nil && delivered == 721, "rank %d role %d: %v rows=%d", rank, role, err, delivered)
+					_, err = s.get(s.indexRow(rank == 7, role, 1, w.facts[1].Hash), func(value []byte) error {
+						reads++
+						logicalMDBXAssert(t, bytes.Equal(value, row.Value), "rank %d role %d value = %x", rank, role, value)
+						return nil
+					})
+					logicalMDBXAssert(t, err == nil, "rank %d role %d point: %v", rank, role, err)
+				}
+			}
+			return nil
+		})
+	})
+	logicalMDBXAssert(t, err == nil && reads == 4, "captured generations: %v reads=%d", err, reads)
+	r.next(t, nil)
+}
+
+// testHistoryGenesisBase reads the only archived height of an image whose base is the genesis block.
+func testHistoryGenesisBase(t *testing.T, _, _ map[uint64]*historyStored) {
+	w := newHistoryPathWorld(t, 0x63, 1, mdbx.StorageProfileArchiveV1, true, false)
+	w.archive(t, 1)
+	r, delivered, header := newHistoryRead(w, historyGenerousBudget()), 0, []byte(nil)
+	failure, err := r.read(t, false, func(s *imageHistoryScope) (*imageHistoryFailure, error) {
+		for _, role := range historyRoles {
+			for _, rank := range []uint8{2, 7} {
+				_, err := s.stream(rank == 7, role, expectRows(t, w.indexRows(t, rank, role, 1), &delivered))
+				logicalMDBXAssert(t, err == nil && delivered == 1, "rank %d role %d: %v rows=%d", rank, role, err, delivered)
+			}
+		}
+		if failure, err := s.get(w.historyPoint(t, 3, 0, 0), func(value []byte) error { header = value; return nil }); err != nil {
+			return failure, err
+		}
+		return s.verifyBody(w.facts[0])
+	})
+	logicalMDBXAssert(t, err == nil && failure == nil && bytes.Equal(header, w.genesis[:mdbx.Initial148HeaderBytes]), "genesis base: %v header=%x", err, header)
 }
 
 func testHistoryNativeEvidence(t *testing.T, small, _ map[uint64]*historyStored) {
