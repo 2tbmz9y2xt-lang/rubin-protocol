@@ -3,9 +3,15 @@
 package consensus
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"go/types"
 	"runtime"
+	"slices"
 	"testing"
 
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx"
@@ -245,4 +251,522 @@ func testHistoryFixtureUnwind(t *testing.T, w *historyTestWorld) {
 			})
 		}
 	}
+}
+
+func TestImageCompleteHistoryMDBXFixtureReads(t *testing.T) {
+	small, large := newHistoryArchives(t, 0x71, false, 720, 721), newHistoryArchives(t, 0x72, true, 2)
+	for _, group := range []struct {
+		name string
+		run  func(t *testing.T, small, large map[uint64]*historyStored)
+	}{
+		{"native_reads", testHistoryFixtureNativeReads},
+		{"body_reads", testHistoryFixtureBodyReads},
+		{"missing_row", testHistoryFixtureMissingRow},
+		{"point_width", testHistoryFixturePointWidth},
+		{"page_refusal", testHistoryFixturePageRefusal},
+		{"frame_shortage", testHistoryFixtureFrameShortage},
+		{"body_shortage", testHistoryFixtureBodyShortage},
+		{"shared_damage", testHistoryFixtureSharedDamage},
+		{"io", testHistoryFixtureIO},
+	} {
+		t.Run(group.name, func(t *testing.T) { group.run(t, small, large) })
+	}
+	t.Run("body_allocation", testHistoryFixtureBodyAllocation)
+}
+
+// selected runs the next UpdateImageV1 call of r under scenario and returns the native counts of that call.
+func (r *historyRun) selected(t *testing.T, scenario mdbx.SelectedDamageScenario, rank uint8, key []byte) *mdbx.SelectedDamageEvidence {
+	counts := new(mdbx.SelectedDamageEvidence)
+	r.arm = func(run func()) {
+		evidence, err := mdbx.FixtureSelectedDamage(r.w.store, r.w.owner, scenario, rank, key, run)
+		logicalMDBXAssert(t, err == nil, "armed scenario %d: %v", scenario, err)
+		*counts = evidence
+	}
+	return counts
+}
+
+// bodyFault fails the second or the third native Get of the body of hash in the next UpdateImageV1 call of r and returns the number of such Gets.
+func (r *historyRun) bodyFault(t *testing.T, third bool, hash [32]byte) *uint32 {
+	gets := new(uint32)
+	r.arm = func(run func()) {
+		var err error
+		if third {
+			*gets, err = mdbx.FixtureBodyThirdGetEIO(r.w.store, hash[:], run)
+		} else {
+			*gets, err = mdbx.FixtureBodySecondGetEIO(r.w.store, 4, hash[:], run)
+		}
+		logicalMDBXAssert(t, err == nil, "armed body fault: %v", err)
+	}
+	return gets
+}
+
+func seedHistoryRow(t *testing.T, w *historyTestWorld, rank uint8, key, value []byte) {
+	t.Helper()
+	logicalMDBXAssert(t, mdbx.FixtureSeedRawRow(w.store, rank, key, value) == nil, "seed rank %d", rank)
+	same, err := mdbx.FixtureRawRowEqual(w.store, rank, key, value)
+	logicalMDBXAssert(t, err == nil && same, "seeded rank %d: %v", rank, err)
+}
+
+func dropHistoryRow(t *testing.T, w *historyTestWorld, rank uint8, key []byte) {
+	t.Helper()
+	logicalMDBXAssert(t, mdbx.FixtureStartupDeleteRow(w.store, rank, key) == nil, "drop rank %d", rank)
+	absent, err := mdbx.FixtureRawRowEqual(w.store, rank, key, nil)
+	logicalMDBXAssert(t, err == nil && absent, "dropped rank %d: %v", rank, err)
+}
+
+func assertHistoryEngine(t *testing.T, err error, want replayTreeRefusal) *mdbx.EngineError {
+	t.Helper()
+	engine, ok := any(err).(*mdbx.EngineError)
+	logicalMDBXAssert(t, ok && replayTreeRefusal{engine.Class, engine.Operation, engine.Code, engine.Diagnostic, engine.ReopenRequired} == want, "engine error = %#v, want %+v", err, want)
+	return engine
+}
+
+func historyNative(field, disposition, localization string) imageHistoryVerdict {
+	return imageHistoryVerdict{"native read", field, disposition, localization}
+}
+
+func refuseHistoryDelivery(t *testing.T) func([]byte) error {
+	return func([]byte) error { t.Error("refused row reached its consumer"); return nil }
+}
+
+func testHistoryFixtureNativeReads(t *testing.T, small, _ map[uint64]*historyStored) {
+	w := small[721].open(t)
+	r := newHistoryRead(w, historyGenerousBudget())
+	idle := r.selected(t, mdbx.SelectedDamageProbeOnly, 0, nil)
+	_, err := r.read(t, false, func(*imageHistoryScope) (*imageHistoryFailure, error) { return historyReadDone() })
+	logicalMDBXAssert(t, err == nil, "idle read: %v", err)
+	counts, delivered := r.selected(t, mdbx.SelectedDamageProbeOnly, 0, nil), 0
+	failure, err := r.read(t, false, func(s *imageHistoryScope) (*imageHistoryFailure, error) {
+		for _, role := range historyRoles {
+			for _, rank := range []uint8{2, 7} {
+				if failure, err := s.stream(rank == 7, role, expectRows(t, w.indexRows(t, rank, role, 721), &delivered)); err != nil {
+					return failure, err
+				}
+			}
+		}
+		return historyReadDone()
+	})
+	pulls := idle.OldPulls
+	pulls[2], pulls[7] = pulls[2]+2_884, pulls[7]+2_884
+	logicalMDBXAssert(t, err == nil && failure == nil && delivered == 721 && counts.OldPulls == pulls && counts.OldGets == idle.OldGets, "streams: %v counts=%+v idle=%+v", err, *counts, *idle)
+
+	rows := []imageHistoryRow{{key: []byte{0}}, {key: []byte{1}}, {key: []byte{2}}, {key: []byte{3}}, w.historyPoint(t, 3, 0, 9)}
+	for _, role := range historyRoles {
+		rows = append(rows, w.historyPoint(t, 2, role, 9), w.historyPoint(t, 7, role, 9))
+	}
+	gets := idle.OldGets
+	for _, row := range rows {
+		gets[row.rank]++
+	}
+	counts = r.selected(t, mdbx.SelectedDamageProbeOnly, 0, nil)
+	failure, err = r.read(t, false, func(s *imageHistoryScope) (*imageHistoryFailure, error) {
+		for _, row := range rows {
+			if failure, err := s.get(row, func([]byte) error { return nil }); err != nil {
+				return failure, err
+			}
+		}
+		return historyReadDone()
+	})
+	logicalMDBXAssert(t, err == nil && failure == nil && counts.OldGets == gets && counts.OldPulls == idle.OldPulls, "points: %v counts=%+v idle=%+v", err, *counts, *idle)
+}
+
+// testHistoryFixtureBodyReads observes the holds and the debit at every native Get of a body: the open, then one per window.
+func testHistoryFixtureBodyReads(t *testing.T, small, large map[uint64]*historyStored) {
+	open := historyBudget{PointReads: 1, BodyVisits: 1, Work: 1}
+	for _, tc := range []struct {
+		name   string
+		stored *historyStored
+		height uint64
+		length uint64
+		spent  []historyBudget
+	}{
+		{"one_window", small[721], 0, 298, []historyBudget{open, {PointReads: 2, BodyVisits: 1, BodyBytes: 298, Work: 2}}},
+		{"two_windows", large[2], 1, 65_537, []historyBudget{open, {PointReads: 2, BodyVisits: 1, BodyBytes: 65_536, Work: 2}, {PointReads: 3, BodyVisits: 1, BodyBytes: 65_537, Work: 3}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := tc.stored.open(t)
+			r, reading := newHistoryRead(w, historyTwoPassBudget()), false
+			r.lane = historyLaneFreeForBody
+			r.leave(historyBodyCost(tc.length))
+			prior := r.alias.Spent()
+			var live []uint64
+			var spent []historyBudget
+			r.arm = func(run func()) {
+				_, err := mdbx.FixturePairReadObservation(w.store, func(site uint32) {
+					if reading && site == 1 {
+						live, spent = append(live, mdbx.FixtureReservationLive(w.owner)), append(spent, r.alias.Spent())
+					}
+				}, run)
+				logicalMDBXAssert(t, err == nil, "observe reads: %v", err)
+			}
+			failure, err := r.read(t, false, func(s *imageHistoryScope) (*imageHistoryFailure, error) {
+				reading = true
+				defer func() { reading = false }()
+				failure, err := s.verifyBody(w.facts[tc.height])
+				assertHistoryLive(t, w.owner, r.lane+historyHoldBytes)
+				return failure, err
+			})
+			assertHistoryLive(t, w.owner, 0)
+			logicalMDBXAssert(t, err == nil && failure == nil && r.alias.Remaining() == historyBudget{}, "body: %v left=%+v", err, r.alias.Remaining())
+			want := make([]historyBudget, 0, len(tc.spent))
+			for _, step := range tc.spent {
+				want = append(want, historySum(prior, step))
+			}
+			logicalMDBXAssert(t, slices.Equal(spent, want), "debits at the reads = %+v, want %+v", spent, want)
+			logicalMDBXAssert(t, slices.Equal(live, slices.Repeat([]uint64{r.lane + historyHoldBytes + historyFrameBytes}, len(want))), "holds at the reads = %v", live)
+		})
+	}
+}
+
+func testHistoryFixtureMissingRow(t *testing.T, small, _ map[uint64]*historyStored) {
+	for _, tc := range []struct {
+		rank uint8
+		role ImageSeedRoleV1
+	}{{2, ImageSeedRoleCurrentV1}, {2, ImageSeedRoleLagV1}, {7, ImageSeedRoleCurrentV1}, {7, ImageSeedRoleLagV1}, {3, 0}} {
+		t.Run(fmt.Sprintf("rank_%d/role_%d", tc.rank, tc.role), func(t *testing.T) {
+			w := small[720].open(t)
+			row, r := w.historyPoint(t, tc.rank, tc.role, 0), newHistoryRead(w, historyTwoPassBudget())
+			dropHistoryRow(t, w, tc.rank, row.key)
+			for attempt := range uint64(2) {
+				request := row
+				request.key = bytes.Clone(row.key)
+				failure, err := r.read(t, false, func(s *imageHistoryScope) (*imageHistoryFailure, error) {
+					return s.get(request, refuseHistoryDelivery(t))
+				})
+				clear(request.key)
+				assertHistoryEvidence(t, failure, err, row, imageHistoryVerdict{origin: "stored row", field: "missing row"}, nil)
+				cost := historyBudget{PointReads: 1 + attempt, Comparisons: 1 + attempt, Work: 1 + attempt}
+				logicalMDBXAssert(t, r.alias.Spent() == cost, "missing row: spent %+v", r.alias.Spent())
+			}
+		})
+	}
+}
+
+func testHistoryFixturePointWidth(t *testing.T, small, _ map[uint64]*historyStored) {
+	target, damage := historyNative("row width", "integrity", "target index candidate"), historyNative("", "integrity", "nonlocalizable")
+	w := &small[720].world
+	for _, tc := range []struct {
+		name  string
+		row   imageHistoryRow
+		width int
+		want  imageHistoryVerdict
+	}{
+		{"index/current", w.historyPoint(t, 2, ImageSeedRoleCurrentV1, 0), 103, target},
+		{"index/lag", w.historyPoint(t, 2, ImageSeedRoleLagV1, 0), 103, target},
+		{"owner/current", w.historyPoint(t, 7, ImageSeedRoleCurrentV1, 0), 7, target},
+		{"owner/lag", w.historyPoint(t, 7, ImageSeedRoleLagV1, 0), 7, target},
+		{"schema", imageHistoryRow{key: []byte{0}}, 3, damage},
+		{"header", w.historyPoint(t, 3, 0, 0), 147, damage},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := small[720].open(t)
+			seedHistoryRow(t, w, tc.row.rank, tc.row.key, make([]byte, tc.width))
+			r := newHistoryRead(w, historyGenerousBudget())
+			failure, err := r.read(t, true, func(s *imageHistoryScope) (*imageHistoryFailure, error) {
+				return s.get(tc.row, refuseHistoryDelivery(t))
+			})
+			engine := assertHistoryEngine(t, err, replayTreeRefusal{mdbx.EngineIntegrity, "get", -30796, "invalid tree native representation", false})
+			logicalMDBXAssert(t, engine.Cause != nil && r.alias.Spent() == historyBudget{PointReads: 1, Comparisons: 1, Work: 1}, "width refusal: %v spent=%+v", engine.Cause, r.alias.Spent())
+			assertHistoryEvidence(t, failure, err, tc.row, tc.want, err)
+		})
+	}
+}
+
+// testHistoryFixturePageRefusal damages one row of a prefix. The evidence names the prefix, because the reader does not return the damaged key.
+func testHistoryFixturePageRefusal(t *testing.T, small, _ map[uint64]*historyStored) {
+	target, damage := historyNative("row width", "integrity", "target index candidate"), historyNative("", "integrity", "nonlocalizable")
+	w := &small[720].world
+	index, owner := w.historyPrefix(2, ImageSeedRoleLagV1), w.historyPrefix(7, ImageSeedRoleCurrentV1)
+	extra, err := mdbx.HeightKey(index.generation, 720)
+	logicalMDBXAssert(t, err == nil, "extra key: %v", err)
+	const width, domain = "stored value width outside SchemaV2 bound", "stored key outside SchemaV2 prefix-page domain"
+	for _, tc := range []struct {
+		name         string
+		prefix       imageHistoryRow
+		key          []byte
+		width        int
+		diagnostic   string
+		want         imageHistoryVerdict
+		rows, pulls  uint64 // delivered rows and native pulls
+		pages, bytes uint64
+	}{
+		{"index_width_past_the_end", index, extra, 103, width, target, 719, 1_440, 720, 120},
+		{"owner_width", owner, w.indexRows(t, 7, owner.role, 720)[0].Key, 7, width, target, 0, 1, 1, 48},
+		{"index_key", index, append(bytes.Clone(index.key), 0), 104, domain, damage, 0, 1, 1, 120},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := small[720].open(t)
+			seedHistoryRow(t, w, tc.prefix.rank, tc.key, make([]byte, tc.width))
+			r, delivered := newHistoryRead(w, historyGenerousBudget()), 0
+			counts := r.selected(t, mdbx.SelectedDamageProbeOnly, 0, nil)
+			failure, err := r.read(t, true, func(s *imageHistoryScope) (*imageHistoryFailure, error) {
+				return s.stream(tc.prefix.rank == 7, tc.prefix.role, expectRows(t, w.indexRows(t, tc.prefix.rank, tc.prefix.role, 720), &delivered))
+			})
+			engine := assertHistoryEngine(t, err, replayTreeRefusal{mdbx.EngineIntegrity, "prefix-page", -30793, tc.diagnostic, true})
+			logicalMDBXAssert(t, engine.Cause == nil && engine.TreeObservation == nil, "page refusal: %#v", engine)
+			assertHistoryEvidence(t, failure, err, tc.prefix, tc.want, err)
+			spent := historyBudget{RangePages: tc.pages, CursorPulls: 2 * tc.pages, PageBytes: tc.pages * tc.bytes, Comparisons: tc.rows, Work: 2*tc.pages + tc.rows}
+			observed := ImageCompleteHistoryObservedV1{CompletedRows: tc.rows, ObservedPulls: 2 * tc.rows}
+			logicalMDBXAssert(t, uint64(delivered) == tc.rows && counts.OldPulls[tc.prefix.rank] == tc.pulls, "refused page after %d rows and %d pulls", delivered, counts.OldPulls[tc.prefix.rank])
+			logicalMDBXAssert(t, r.alias.Spent() == spent && r.alias.Observed() == observed, "refused page: spent %+v observed %+v, want %+v %+v", r.alias.Spent(), r.alias.Observed(), spent, observed)
+		})
+	}
+}
+
+// testHistoryFixtureFrameShortage arms a fault at the second body Get, so a read without the frame reservation cannot pass for a capacity refusal.
+func testHistoryFixtureFrameShortage(t *testing.T, small, _ map[uint64]*historyStored) {
+	for _, tc := range []struct {
+		name             string
+		lane, competitor uint64
+	}{{"lane", historyLaneFreeForBody, 0}, {"aggregate", 0, historyAggregateFreeForBody}} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := small[721].open(t)
+			fact, r := w.facts[0], newHistoryRead(w, historyTwoPassBudget())
+			r.lane, r.competitor = tc.lane, tc.competitor
+			if tc.competitor > 0 {
+				r.competitor++
+			} else {
+				r.lane++
+			}
+			gets := r.bodyFault(t, false, fact.Hash)
+			failure, err := r.read(t, false, verifyHistoryBody(fact))
+			assertHistoryRefusal(t, err, imageHistoryCapacity, errors.Unwrap(err))
+			logicalMDBXAssert(t, mdbx.IsOperationReservationCapacity(errors.Unwrap(err)), "reservation cause: %v", err)
+			verdict, cause := historyApplication(err)
+			assertHistoryEvidence(t, failure, err, w.historyPoint(t, 4, 0, 0), verdict, cause)
+			logicalMDBXAssert(t, *gets == 0 && r.alias.Spent() == historyBudget{}, "refused frame: gets=%d spent=%+v", *gets, r.alias.Spent())
+			assertHistoryLive(t, w.owner, 0)
+			r.lane, r.competitor = tc.lane, tc.competitor
+			failure, err = r.read(t, false, verifyHistoryBody(fact))
+			logicalMDBXAssert(t, err == nil && failure == nil && r.alias.Spent() == historyBodyCost(298), "exact frame: %v spent=%+v", err, r.alias.Spent())
+			assertHistoryLive(t, w.owner, 0)
+		})
+	}
+}
+
+func testHistoryFixtureBodyShortage(t *testing.T, small, large map[uint64]*historyStored) {
+	for _, tc := range []struct {
+		name   string
+		stored *historyStored
+		height uint64
+		pad    int // stored width of a zero-padded genesis body
+		left   func(*historyBudget)
+	}{
+		{"one_window_bytes", small[721], 0, 0, func(b *historyBudget) { b.BodyBytes = 297 }},
+		{"one_window_hash", small[721], 0, 0, func(b *historyBudget) { b.HashBytes = 1_585 }},
+		{"two_windows_bytes", large[2], 1, 0, func(b *historyBudget) { b.BodyBytes = 65_536 }},
+		{"two_windows_hash", large[2], 1, 0, func(b *historyBudget) { b.HashBytes = 740_839 }},
+		{"two_windows_reads", large[2], 1, 0, func(b *historyBudget) { b.PointReads = 2 }},
+		{"widest", small[721], 0, 68_000_157, func(b *historyBudget) { b.BodyBytes, b.HashBytes = 67_108_864, 770_666_552 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := tc.stored.open(t)
+			fact := w.facts[tc.height]
+			if tc.pad > 0 {
+				seedHistoryRow(t, w, 4, fact.Hash[:], append(w.body(0), make([]byte, tc.pad-298)...))
+			}
+			ceilings, left := historyTwoPassBudget(), historyGenerousBudget()
+			ceilings.HashBytes = 1 << 40
+			tc.left(&left)
+			r := newHistoryRead(w, ceilings)
+			r.leave(left)
+			prior := r.alias.Spent()
+			gets := r.bodyFault(t, false, fact.Hash)
+			failure, err := r.read(t, false, verifyHistoryBody(fact))
+			assertHistoryRefusal(t, err, imageHistoryCapacity, nil)
+			verdict, cause := historyApplication(err)
+			assertHistoryEvidence(t, failure, err, w.historyPoint(t, 4, 0, tc.height), verdict, cause)
+			spent := historySum(prior, historyBudget{PointReads: 1, BodyVisits: 1, Work: 1})
+			logicalMDBXAssert(t, *gets == 1 && r.alias.Spent() == spent, "refused body: gets=%d spent=%+v, want %+v", *gets, r.alias.Spent(), spent)
+		})
+	}
+}
+
+func testHistoryFixtureSharedDamage(t *testing.T, small, large map[uint64]*historyStored) {
+	open := historyBudget{PointReads: 1, BodyVisits: 1, Work: 1}
+	read := func(length, windows, hash uint64) historyBudget {
+		return historySum(open, historyBudget{PointReads: windows, BodyBytes: length, HashBytes: hash, Comparisons: 1, Work: windows})
+	}
+	flip := func(body []byte, at int) []byte { body[at] ^= 1; return body }
+	genesis := func(w *historyTestWorld) []byte { return w.body(0) }
+	padded := func(width int) func(*historyTestWorld) []byte {
+		return func(w *historyTestWorld) []byte { return append(w.body(0), make([]byte, width-298)...) }
+	}
+	const missing, width, header, commitments = "missing row", "row width", "body header binding", "body commitments"
+	for _, tc := range []struct {
+		name   string
+		stored *historyStored
+		height uint64
+		value  func(*historyTestWorld) []byte
+		field  string
+		spent  historyBudget
+	}{
+		{"absent", small[721], 0, nil, missing, open},
+		{"empty", small[721], 0, func(*historyTestWorld) []byte { return []byte{} }, width, open},
+		{"below_header", small[721], 0, func(w *historyTestWorld) []byte { return genesis(w)[:147] }, width, open},
+		{"above_block", small[721], 0, padded(68_000_158), width, open},
+		{"header_only", small[721], 0, func(w *historyTestWorld) []byte { return genesis(w)[:148] }, commitments, read(148, 1, 0)},
+		{"trailing_byte", small[721], 0, func(w *historyTestWorld) []byte { return append(genesis(w), 0) }, commitments, read(299, 1, 1_588)},
+		{"last_byte", small[721], 0, func(w *historyTestWorld) []byte { return flip(genesis(w), 297) }, commitments, read(298, 1, 1_586)},
+		{"other_block", small[721], 0, func(w *historyTestWorld) []byte { return w.body(1) }, header, read(298, 1, 0)},
+		{"first_header_byte", small[721], 0, func(w *historyTestWorld) []byte { return flip(genesis(w), 0) }, header, read(298, 1, 0)},
+		{"last_header_byte", small[721], 0, func(w *historyTestWorld) []byte { return flip(genesis(w), 147) }, header, read(298, 1, 0)},
+		{"other_damaged_block", large[2], 0, func(w *historyTestWorld) []byte { return flip(w.body(1), 65_536) }, header, read(65_537, 2, 0)},
+		{"second_window", large[2], 1, func(w *historyTestWorld) []byte { return flip(w.body(1), 65_536) }, commitments, read(65_537, 2, 740_840)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := tc.stored.open(t)
+			fact, r := w.facts[tc.height], newHistoryRead(w, historyTwoPassBudget())
+			var value []byte
+			if tc.value == nil {
+				dropHistoryRow(t, w, 4, fact.Hash[:])
+			} else {
+				value = tc.value(w)
+				seedHistoryRow(t, w, 4, fact.Hash[:], value)
+			}
+			left, opened := tc.spent, tc.spent == open
+			if opened {
+				left = historyGenerousBudget()
+			} else if left.HashBytes == 0 {
+				left.HashBytes = 740_840 // the whole cost is admitted, although the header is compared before the bytes are hashed
+			}
+			r.leave(left)
+			prior, counts, faulted := r.alias.Spent(), new(mdbx.SelectedDamageEvidence), new(uint32)
+			if opened {
+				faulted = r.bodyFault(t, false, fact.Hash)
+			} else {
+				counts = r.selected(t, mdbx.SelectedDamageProbeOnly, 0, nil)
+			}
+			failure, err := r.read(t, false, verifyHistoryBody(fact))
+			var cause error
+			if tc.field == commitments {
+				var got, want *TxError
+				logicalMDBXAssert(t, failure != nil && errors.As(failure.cause, &got) && errors.As(ValidateInitial148BlockBodyCommitments(value), &want) && *got == *want, "commitment cause = %+v, want %+v", got, want)
+				logicalMDBXAssert(t, (tc.height == 1) == (got.Code == BLOCK_ERR_WITNESS_COMMITMENT), "commitment code = %s", got.Code)
+				cause = failure.cause
+			}
+			assertHistoryEvidence(t, failure, err, w.historyPoint(t, 4, 0, tc.height), imageHistoryVerdict{"shared damage", tc.field, "integrity", "nonlocalizable"}, cause)
+			logicalMDBXAssert(t, r.alias.Spent() == historySum(prior, tc.spent), "damaged body: spent %+v, want %+v after %+v", r.alias.Spent(), tc.spent, prior)
+			gets := uint64(*faulted) + counts.OldGets[4]
+			logicalMDBXAssert(t, gets == tc.spent.PointReads, "body gets = %d", gets)
+		})
+	}
+}
+
+func testHistoryFixtureIO(t *testing.T, small, large map[uint64]*historyStored) {
+	w := &small[721].world
+	point := func(row imageHistoryRow) historyRead {
+		return func(s *imageHistoryScope) (*imageHistoryFailure, error) { return s.get(row, refuseHistoryDelivery(t)) }
+	}
+	read, open := historyBudget{PointReads: 1, Comparisons: 1, Work: 1}, historyBudget{PointReads: 1, BodyVisits: 1, Work: 1}
+	index, owner := w.historyPrefix(2, ImageSeedRoleCurrentV1), w.historyPrefix(7, ImageSeedRoleLagV1)
+	second := w.indexRows(t, 7, owner.role, 721)[1].Key
+	for _, tc := range []struct {
+		name     string
+		stored   *historyStored
+		scenario mdbx.SelectedDamageScenario
+		window   int // the body window whose Get fails, in place of scenario
+		row      imageHistoryRow
+		seek     []byte      // a page seeks its prefix or the key after its last row, also for the lookahead
+		read     historyRead // nil streams the prefix of row
+		rows     uint64
+		spent    historyBudget
+	}{
+		{"control", small[721], mdbx.SelectedDamageGetEIO, 0, imageHistoryRow{key: []byte{0}}, []byte{0}, point(imageHistoryRow{key: []byte{0}}), 0, read},
+		{"index", small[721], mdbx.SelectedDamageGetEIO, 0, w.historyPoint(t, 2, ImageSeedRoleCurrentV1, 0), w.historyPoint(t, 2, ImageSeedRoleCurrentV1, 0).key, point(w.historyPoint(t, 2, ImageSeedRoleCurrentV1, 0)), 0, read},
+		{"owner", small[721], mdbx.SelectedDamageGetEIO, 0, w.historyPoint(t, 7, ImageSeedRoleLagV1, 0), w.historyPoint(t, 7, ImageSeedRoleLagV1, 0).key, point(w.historyPoint(t, 7, ImageSeedRoleLagV1, 0)), 0, read},
+		{"header", small[721], mdbx.SelectedDamageGetEIO, 0, w.historyPoint(t, 3, 0, 0), w.historyPoint(t, 3, 0, 0).key, point(w.historyPoint(t, 3, 0, 0)), 0, read},
+		{"body_open", small[721], mdbx.SelectedDamageGetEIO, 0, w.historyPoint(t, 4, 0, 0), w.historyPoint(t, 4, 0, 0).key, verifyHistoryBody(w.facts[0]), 0, open},
+		{"body_window", small[721], 0, 1, w.historyPoint(t, 4, 0, 0), nil, verifyHistoryBody(w.facts[0]), 0, historySum(open, historyBudget{PointReads: 1, BodyBytes: 298, Work: 1})},
+		{"body_second_window", large[2], 0, 2, large[2].world.historyPoint(t, 4, 0, 1), nil, verifyHistoryBody(large[2].world.facts[1]), 0, historySum(open, historyBudget{PointReads: 2, BodyBytes: 65_537, Work: 2})},
+		{"first_page", small[721], mdbx.SelectedDamageStartupPullEIO, 0, index, index.key, nil, 0, historyBudget{RangePages: 1, CursorPulls: 2, PageBytes: 120, Work: 2}},
+		{"second_page", small[721], mdbx.SelectedDamageStartupPullEIO, 0, owner, append(bytes.Clone(second), 0), nil, 1, historyBudget{RangePages: 2, CursorPulls: 4, PageBytes: 96, Comparisons: 1, Work: 5}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := tc.stored.open(t)
+			r, delivered, operation, call := newHistoryRead(w, historyGenerousBudget()), 0, "get", tc.read
+			if call == nil {
+				operation = "prefix-page"
+				rows := expectRows(t, w.indexRows(t, tc.row.rank, tc.row.role, 721), &delivered)
+				call = func(s *imageHistoryScope) (*imageHistoryFailure, error) {
+					return s.stream(tc.row.rank == 7, tc.row.role, rows)
+				}
+			}
+			var counts *mdbx.SelectedDamageEvidence
+			var gets *uint32
+			if tc.window > 0 {
+				gets = r.bodyFault(t, tc.window == 2, tc.row.hash)
+			} else {
+				counts = r.selected(t, tc.scenario, tc.row.rank, tc.seek)
+			}
+			failure, err := r.read(t, true, call)
+			engine, ok := any(err).(*mdbx.EngineError)
+			logicalMDBXAssert(t, ok && engine.Class == mdbx.EngineIO && engine.Operation == operation && engine.Code == 5, "input/output error = %#v", err)
+			assertHistoryEvidence(t, failure, err, tc.row, historyNative("", "incomplete read", ""), err)
+			observed := ImageCompleteHistoryObservedV1{CompletedRows: tc.rows, ObservedPulls: 2 * tc.rows}
+			logicalMDBXAssert(t, uint64(delivered) == tc.rows && r.alias.Spent() == tc.spent && r.alias.Observed() == observed, "failed read: rows=%d spent=%+v observed=%+v", delivered, r.alias.Spent(), r.alias.Observed())
+			switch {
+			case gets != nil:
+				logicalMDBXAssert(t, int(*gets) == tc.window+1, "body gets = %d", *gets)
+			case tc.read != nil:
+				logicalMDBXAssert(t, counts.OldGets[tc.row.rank] == 1, "gets = %+v", counts.OldGets)
+			}
+		})
+	}
+}
+
+// testHistoryFixtureBodyAllocation requires the only body-sized allocation of a body reader inside the step that follows its admission. The exact lists
+// of calls, literals and declared types also exclude an allocation through a helper, an alias or an array variable.
+func testHistoryFixtureBodyAllocation(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "image_complete_history_mdbx_cgo.go", nil, parser.SkipObjectResolution)
+	logicalMDBXAssert(t, err == nil, "parse: %v", err)
+	calls := func(node ast.Node, literals bool) (names []string, nested []*ast.FuncLit) {
+		ast.Inspect(node, func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.FuncLit:
+				nested = append(nested, n)
+				return literals
+			case *ast.CallExpr:
+				names = append(names, imageEntryASTCallName(n))
+			case *ast.CompositeLit:
+				names = append(names, "literal")
+			case *ast.ValueSpec:
+				names = append(names, types.ExprString(n.Type))
+			}
+			return true
+		})
+		return names, nested
+	}
+	found := 0
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok {
+			continue
+		}
+		switch imageEntryASTFuncName(fn) {
+		case "(*imageHistoryScope).verifyBody":
+			names, _ := calls(fn.Body, true)
+			want := []string{"literal", "sharedImageHistoryRow", "finish", "body", "VisitLargeImageV1", "literal", "inspect", "native"}
+			logicalMDBXAssert(t, slices.Equal(names, want), "calls of the body reader = %q", names)
+			found++
+		case "(*imageHistoryFailure).inspect":
+			names, steps := calls(fn.Body, false)
+			logicalMDBXAssert(t, slices.Equal(names, []string{"Present", "damaged", "Length", "damaged", "[]byte", "admit"}) && len(steps) == 4, "calls before the admission = %q", names)
+			for i, want := range []string{"make", "window"} {
+				names, _ = calls(steps[i].Body, true)
+				logicalMDBXAssert(t, slices.Equal(names, []string{want}), "calls of step %d = %q", i, names)
+			}
+			found++
+		case "(*imageHistoryBody).admit":
+			names, _ := calls(fn.Body, true)
+			want := []string{"refuseImageHistory", "refuseImageHistory", "imageHistoryBodyHash", "literal", "dispatch"}
+			logicalMDBXAssert(t, len(names) > len(want) && slices.Equal(names[:len(want)], want), "calls of the admission = %q", names)
+			found++
+		case "(*imageHistoryFailure).damaged":
+			names, _ := calls(fn.Body, true)
+			logicalMDBXAssert(t, slices.Equal(names, []string{"literal"}), "calls of the damage evidence = %q", names)
+			found++
+		}
+	}
+	logicalMDBXAssert(t, found == 4, "found %d of the body functions", found)
 }
