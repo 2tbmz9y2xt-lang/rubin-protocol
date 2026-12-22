@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -177,14 +178,58 @@ func runOwnedContextChildProc(t *testing.T, parentName, scName, tokenPfx string,
 	}
 }
 
-func assertTxErrPrefix(t *testing.T, err error, code ErrorCode, prefix string, cause TxErrorCause) *TxError {
+func mustAsTxError(t *testing.T, label string, err error) *TxError {
 	t.Helper()
 	var txErr *TxError
-	if !errors.As(err, &txErr) || txErr == nil || !strings.HasPrefix(txErr.Msg, prefix) {
-		t.Fatalf("err=%v (%T), want %s prefix %q", err, err, code, prefix)
+	if !errors.As(err, &txErr) || txErr == nil {
+		t.Fatalf("%s: errors.As(*TxError) failed for %T: %v", label, err, err)
 	}
-	mustTxErrorCause(t, err, code, txErr.Msg, cause)
 	return txErr
+}
+
+func assertSameTxError(t *testing.T, label string, got, want error) {
+	t.Helper()
+	wantTx := mustAsTxError(t, label+" want", want)
+	gotTx := mustAsTxError(t, label+" got", got)
+	if any(got) != any(want) || gotTx != wantTx {
+		t.Fatalf("%s: got %p (%v), want latched %p (%v)", label, gotTx, got, wantTx, want)
+	}
+}
+
+func runFixedSpendChildProc(t *testing.T) {
+	t.Helper()
+	env := slices.DeleteFunc(os.Environ(), func(kv string) bool {
+		return strings.SplitN(kv, "=", 2)[0] == "RUBIN_FIXED_SPEND_CHILD_TOKEN"
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(
+		ctx,
+		mustVal[string](t, "os.Executable")(os.Executable()),
+		"-test.run=^TestConsensusValidation_OpenSSLInitFaultCarriesLocalCryptoBackendFaultCause$/^FixedSpend$",
+		"-test.count=1",
+		"-test.v",
+	)
+	cmd.Env = append(env, fmt.Sprintf("RUBIN_FIXED_SPEND_CHILD_TOKEN=%d:%s", os.Getpid(), t.Name()))
+	out, err := cmd.CombinedOutput()
+	if err != nil || strings.Contains(string(out), "--- SKIP:") || !strings.Contains(string(out), "FIXED_SPEND_CHILD_DONE\n") {
+		t.Fatalf("fixed spend child failed err=%v:\n%s", err, out)
+	}
+}
+
+func bundleOwnedCtxEnv(t *testing.T, dir, name, conf, mods string) []string {
+	t.Helper()
+	switch name {
+	case "mode_only":
+		return []string{"RUBIN_OPENSSL_FIPS_MODE=only", "RUBIN_OPENSSL_CONF=" + conf, "RUBIN_OPENSSL_MODULES=" + mods}
+	case "missing_openssl_conf", "mode_only_then_ready":
+		return []string{"RUBIN_OPENSSL_FIPS_MODE=only", "OPENSSL_CONF=" + ownedCtxPath(t, dir, "missing_openssl.cnf", ""), "OPENSSL_MODULES=" + mods}
+	case "missing_openssl_modules":
+		return []string{"RUBIN_OPENSSL_FIPS_MODE=only", "OPENSSL_CONF=" + conf, "OPENSSL_MODULES=" + ownedCtxPath(t, dir, "missing_ossl_modules", "")}
+	default:
+		t.Fatalf("unknown bundle child case: %s", name)
+		return nil
+	}
 }
 
 func assertConsensusCVU06(t *testing.T, fix cvU06Fixture) {
@@ -212,6 +257,9 @@ func assertConsensusCVU06(t *testing.T, fix cvU06Fixture) {
 func assertOperatorSignTwice(t *testing.T) func() {
 	t.Helper()
 	kp := mustVal[*MLDSA87Keypair](t, "NewMLDSA87Keypair")(NewMLDSA87Keypair())
+	if kp == nil {
+		t.Fatalf("NewMLDSA87Keypair returned nil keypair without error")
+	}
 	t.Cleanup(kp.Close)
 	d1, d2 := [32]byte{0x11}, [32]byte{0x22}
 	s1, s2 := mustVal[[]byte](t, "SignDigest32(1)")(kp.SignDigest32(d1)), mustVal[[]byte](t, "SignDigest32(2)")(kp.SignDigest32(d2))
@@ -232,15 +280,101 @@ func mustKeypairFail(t *testing.T) error {
 	return err
 }
 
-func assertOperatorBootstrapFail(t *testing.T, wantMsg string, cached bool) {
+func wrapBootstrapCallCounter(t *testing.T) *int {
+	t.Helper()
+	calls := 0
+	orig := opensslBootstrapFn
+	t.Cleanup(func() { opensslBootstrapFn = orig })
+	opensslBootstrapFn = func(requireFIPS bool, rubinConf string, rubinModules string) error {
+		calls++
+		return opensslBootstrap(requireFIPS, rubinConf, rubinModules)
+	}
+	return &calls
+}
+
+func assertOperatorBootstrapFail(t *testing.T, wantMsg string, cached bool) error {
 	t.Helper()
 	err1, bErr, err2 := mustKeypairFail(t), ensureOpenSSLBootstrap(), mustKeypairFail(t)
 	for _, err := range []error{err1, bErr, err2} {
 		mustTxErrorCause(t, err, TX_ERR_PARSE, wantMsg, TxErrorCauseUnspecified)
 	}
-	if cached && (any(bErr) != any(err1) || any(err2) != any(err1)) {
-		t.Fatalf("cached bootstrap mismatch: bErr=%v err2=%v want=%v", bErr, err2, err1)
+	if cached {
+		assertSameTxError(t, "cached bootstrap ensureOpenSSLBootstrap", bErr, err1)
+		assertSameTxError(t, "cached bootstrap repeat keypair", err2, err1)
 	}
+	return err1
+}
+
+func assertReadyThenOnlyCached(t *testing.T, calls *int) {
+	t.Helper()
+	if *calls != 1 {
+		t.Fatalf("ready bootstrap calls=%d, want 1", *calls)
+	}
+	dir := t.TempDir()
+	missingConf := ownedCtxPath(t, dir, "missing_openssl.cnf", "")
+	missingMods := ownedCtxPath(t, dir, "missing_ossl_modules", "")
+	t.Setenv("RUBIN_OPENSSL_FIPS_MODE", "only")
+	t.Setenv("RUBIN_OPENSSL_CONF", missingConf)
+	t.Setenv("RUBIN_OPENSSL_MODULES", missingMods)
+	t.Setenv("OPENSSL_CONF", missingConf)
+	t.Setenv("OPENSSL_MODULES", missingMods)
+	mustNoErr(t, "ensureOpenSSLBootstrap(ready->only)", ensureOpenSSLBootstrap())
+	assertOperatorSignTwice(t)()
+	if *calls != 1 {
+		t.Fatalf("ready->only bootstrap calls=%d, want 1", *calls)
+	}
+}
+
+func assertOperatorFirstReadyThenOnly(t *testing.T, fix cvU06Fixture) {
+	t.Helper()
+	calls := wrapBootstrapCallCounter(t)
+	verifyOp := assertOperatorSignTwice(t)
+	if *calls != 1 {
+		t.Fatalf("ready bootstrap calls=%d, want 1", *calls)
+	}
+	assertConsensusCVU06(t, fix)
+	verifyOp()
+	assertReadyThenOnlyCached(t, calls)
+	assertConsensusCVU06(t, fix)
+}
+
+func assertConsensusFirstReadyThenOnly(t *testing.T) {
+	t.Helper()
+	calls := wrapBootstrapCallCounter(t)
+	verifyOp := assertOperatorSignTwice(t)
+	if *calls != 1 {
+		t.Fatalf("ready bootstrap calls=%d, want 1", *calls)
+	}
+	verifyOp()
+	assertReadyThenOnlyCached(t, calls)
+}
+
+func assertOnlyThenReadyCachedFail(t *testing.T, wantMsg string) {
+	t.Helper()
+	calls := wrapBootstrapCallCounter(t)
+	err1 := assertOperatorBootstrapFail(t, wantMsg, true)
+	if *calls != 1 {
+		t.Fatalf("only bootstrap calls=%d, want 1", *calls)
+	}
+	t.Setenv("RUBIN_OPENSSL_FIPS_MODE", "ready")
+	bErr, kErr := ensureOpenSSLBootstrap(), mustKeypairFail(t)
+	for _, err := range []error{bErr, kErr} {
+		mustTxErrorCause(t, err, TX_ERR_PARSE, wantMsg, TxErrorCauseUnspecified)
+		assertSameTxError(t, "only->ready cached bootstrap", err, err1)
+	}
+	if *calls != 1 {
+		t.Fatalf("only->ready bootstrap calls=%d, want 1", *calls)
+	}
+}
+
+func assertUninitOneShotThenVerify(t *testing.T, fix cvU06Fixture) {
+	t.Helper()
+	t.Cleanup(resetOpenSSLBootstrapStateForTests)
+	opensslConsensusInitFn = func() error { return nil }
+	expectZeroTxErr[bool](t, TX_ERR_SIG_INVALID, "verify_sig: EVP_DigestVerify internal error", TxErrorCauseLocalCryptoBackendFault)(VerifyMLDSA87Digest32(fix.pub, fix.sig, fix.validDigest))
+	expectVerify(t, "uninit oneshot", false, "openssl verify failed: consensus OSSL_LIB_CTX not initialized")(opensslVerifySigOneShot("ML-DSA-87", fix.pub, fix.sig, fix.validDigest[:]))
+	resetOpenSSLBootstrapStateForTests()
+	assertConsensusCVU06(t, fix)
 }
 
 func assertOperatorKeygenFail(t *testing.T, wantErr string) {
@@ -256,17 +390,26 @@ func assertOperatorKeygenFail(t *testing.T, wantErr string) {
 
 func assertConsensusInitCryptoFailureLatched(t *testing.T, fix cvU06Fixture) {
 	t.Helper()
-	const pfx = "openssl consensus init: OPENSSL_init_crypto failed"
-	ok1, err1 := VerifyMLDSA87Digest32(fix.pub, fix.sig, fix.validDigest)
-	txErr1 := assertTxErrPrefix(t, err1, TX_ERR_PARSE, pfx, TxErrorCauseLocalCryptoBackendFault)
-	if ok1 || (txErr1.Msg != pfx && !strings.HasPrefix(txErr1.Msg, pfx+": ")) {
-		t.Fatalf("consensus init=(%v, %q)", ok1, txErr1.Msg)
+	const wantMsg = "openssl consensus init: OPENSSL_init_crypto failed"
+	calls := 0
+	origInit := opensslConsensusInitFn
+	t.Cleanup(func() { opensslConsensusInitFn = origInit })
+	opensslConsensusInitFn = func() error {
+		calls++
+		return opensslConsensusInit()
 	}
+	ok1, err1 := VerifyMLDSA87Digest32(fix.pub, fix.sig, fix.validDigest)
+	if ok1 {
+		t.Fatalf("VerifyMLDSA87Digest32 succeeded despite failed OPENSSL_init_crypto: err=%v", err1)
+	}
+	mustTxErrorCause(t, err1, TX_ERR_PARSE, wantMsg, TxErrorCauseLocalCryptoBackendFault)
 	ok2, err2 := VerifyMLDSA87Digest32(fix.pub, fix.sig, fix.validDigest)
 	checked3, err3 := CheckTransaction(fix.txBytes, cloneUtxoSet(fix.utxos), fix.height, fix.mtp, [32]byte{})
-	if ok2 || checked3 != nil || any(err2) != any(err1) || any(err3) != any(err1) {
-		t.Fatalf("latched mismatch: verify=(%v, %v) check=(%v, %v) want=%v", ok2, err2, checked3, err3, err1)
+	if ok2 || checked3 != nil || calls != 1 {
+		t.Fatalf("latched repeat: verify=%v check=%v calls=%d, want false, nil, 1", ok2, checked3, calls)
 	}
+	assertSameTxError(t, "latched VerifyMLDSA87Digest32", err2, err1)
+	assertSameTxError(t, "latched CheckTransaction", err3, err1)
 	resetOpenSSLBootstrapStateForTests()
-	expectZeroTxErr[bool](t, TX_ERR_PARSE, txErr1.Msg, TxErrorCauseLocalCryptoBackendFault)(VerifyMLDSA87Digest32(fix.pub, fix.sig, fix.validDigest))
+	expectZeroTxErr[bool](t, TX_ERR_PARSE, wantMsg, TxErrorCauseLocalCryptoBackendFault)(VerifyMLDSA87Digest32(fix.pub, fix.sig, fix.validDigest))
 }

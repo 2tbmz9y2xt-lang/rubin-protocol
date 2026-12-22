@@ -21,7 +21,14 @@ type localFaultFixture struct {
 
 func newLocalFaultFixture(t *testing.T) localFaultFixture {
 	t.Helper()
-	kp := mustMLDSA87Keypair(t)
+	kp, err := NewMLDSA87Keypair()
+	if err != nil {
+		t.Fatalf("NewMLDSA87Keypair: %v", err)
+	}
+	if kp == nil {
+		t.Fatalf("NewMLDSA87Keypair returned nil keypair without error")
+	}
+	t.Cleanup(kp.Close)
 	covData := P2PKCovenantDataForPubkey(kp.PubkeyBytes())
 	var prevTxid [32]byte
 	prevTxid[0] = 0xAA
@@ -64,10 +71,7 @@ func (f localFaultFixture) check(chainID [32]byte) error {
 // still resolves.
 func mustTxErrorCause(t *testing.T, err error, wantCode ErrorCode, wantMsg string, wantCause TxErrorCause) {
 	t.Helper()
-	var txErr *TxError
-	if !errors.As(err, &txErr) {
-		t.Fatalf("errors.As(*TxError) failed for %T: %v", err, err)
-	}
+	txErr := mustAsTxError(t, "TxError", err)
 	if txErr.Code != wantCode {
 		t.Fatalf("Code=%s, want %s", txErr.Code, wantCode)
 	}
@@ -87,10 +91,15 @@ func mustTxErrorCause(t *testing.T, err error, wantCode ErrorCode, wantMsg strin
 // latched it.
 func TestConsensusValidation_OpenSSLInitFaultCarriesLocalCryptoBackendFaultCause(t *testing.T) {
 	t.Run("FixedSpend", func(t *testing.T) {
+		if os.Getenv("RUBIN_FIXED_SPEND_CHILD_TOKEN") != fmt.Sprintf("%d:%s", os.Getppid(), t.Name()) {
+			runFixedSpendChildProc(t)
+			return
+		}
 		fix := loadCVU06Fixture(t)
 		fixture := localFaultFixture{txBytes: fix.txBytes, utxos: cloneUtxoSet(fix.utxos)}
 		mustNoErr(t, "initial fixed spend check", fixture.check(fixture.chainID))
 		assertLatchedInitFault(t, fixture)
+		t.Logf("FIXED_SPEND_CHILD_DONE")
 	})
 	t.Run("RandomFixture", func(t *testing.T) { assertLatchedInitFault(t, newLocalFaultFixture(t)) })
 }
@@ -112,8 +121,10 @@ func assertLatchedInitFault(t *testing.T, fixture localFaultFixture) {
 		"openssl consensus init: synthetic consensus init failure",
 		TxErrorCauseLocalCryptoBackendFault,
 	)
-	if err2 := fixture.check(fixture.chainID); any(err2) != any(err1) || calls != 1 {
-		t.Fatalf("repeat CheckTransaction=%v (calls=%d), want latched %v (calls=1)", err2, calls, err1)
+	err2 := fixture.check(fixture.chainID)
+	assertSameTxError(t, "repeat CheckTransaction", err2, err1)
+	if calls != 1 {
+		t.Fatalf("repeat CheckTransaction calls=%d, want 1", calls)
 	}
 }
 
@@ -360,9 +371,11 @@ func TestEnsureOpenSSLConsensusInit_BootstrapError(t *testing.T) {
 	if err2 == nil || err2.Error() != err.Error() {
 		t.Fatalf("expected cached error on second call, got: %v", err2)
 	}
-	if ok, err3 := opensslVerifySigOneShot("ML-DSA-87", []byte{1}, []byte{2}, []byte{3}); ok || any(err3) != any(err) || calls != 1 {
+	ok, err3 := opensslVerifySigOneShot("ML-DSA-87", []byte{1}, []byte{2}, []byte{3})
+	if ok || calls != 1 {
 		t.Fatalf("opensslVerifySigOneShot=(%v, %v) calls=%d, want (false, %v) calls=1", ok, err3, calls, err)
 	}
+	assertSameTxError(t, "opensslVerifySigOneShot latched init", err3, err)
 }
 
 func TestParseOpenSSLErrorBuffer_Fallback(t *testing.T) {
@@ -395,18 +408,29 @@ func execOwnedCtxOperatorFirst(t *testing.T, scName string, fix cvU06Fixture) {
 		verifyOp := assertOperatorSignTwice(t)
 		assertConsensusCVU06(t, fix)
 		verifyOp()
-		return
+	case "mode_ready_then_only":
+		assertOperatorFirstReadyThenOnly(t, fix)
 	case "mode_invalid_then_ready":
 		assertOperatorBootstrapFail(t, opBootFailMsg[scName], false)
 		assertConsensusCVU06(t, fix)
 		t.Setenv("RUBIN_OPENSSL_FIPS_MODE", "ready")
 		assertOperatorSignTwice(t)()
-	case "missing_openssl_conf", "missing_openssl_modules", "bad_conf_missing_dso":
-		assertOperatorBootstrapFail(t, opBootFailMsg[scName], true)
+		assertConsensusCVU06(t, fix)
 	case "bad_conf_missing_section":
 		assertOperatorBootstrapFail(t, opBootFailMsg[scName], true)
 		assertConsensusInitCryptoFailureLatched(t, fix)
-		return
+	default:
+		execOwnedCtxOperatorFirstFailThenVerify(t, scName, fix)
+	}
+}
+
+func execOwnedCtxOperatorFirstFailThenVerify(t *testing.T, scName string, fix cvU06Fixture) {
+	t.Helper()
+	switch scName {
+	case "missing_openssl_conf", "missing_openssl_modules", "bad_conf_missing_dso":
+		assertOperatorBootstrapFail(t, opBootFailMsg[scName], true)
+	case "mode_only_then_ready":
+		assertOnlyThenReadyCachedFail(t, opBootFailMsg["missing_openssl_conf"])
 	case "default_props_fips_yes":
 		assertOperatorKeygenFail(t, "openssl keygen failed: EVP_PKEY_CTX_new_from_name failed: error:0308010C:digital envelope routines::unsupported")
 	default:
@@ -418,22 +442,27 @@ func execOwnedCtxOperatorFirst(t *testing.T, scName string, fix cvU06Fixture) {
 func execOwnedCtxConsensusFirst(t *testing.T, scName string, fix cvU06Fixture) {
 	t.Helper()
 	if scName == "uninit_oneshot" {
-		t.Cleanup(resetOpenSSLBootstrapStateForTests)
-		opensslConsensusInitFn = func() error { return nil }
-		expectZeroTxErr[bool](t, TX_ERR_SIG_INVALID, "verify_sig: EVP_DigestVerify internal error", TxErrorCauseLocalCryptoBackendFault)(VerifyMLDSA87Digest32(fix.pub, fix.sig, fix.validDigest))
-		expectVerify(t, "uninit oneshot", false, "openssl verify failed: consensus OSSL_LIB_CTX not initialized")(opensslVerifySigOneShot("ML-DSA-87", fix.pub, fix.sig, fix.validDigest[:]))
-		resetOpenSSLBootstrapStateForTests()
-		assertConsensusCVU06(t, fix)
+		assertUninitOneShotThenVerify(t, fix)
 		return
 	}
 	assertConsensusCVU06(t, fix)
+	execOwnedCtxConsensusFirstOperatorStep(t, scName)
+	assertConsensusCVU06(t, fix)
+}
+
+func execOwnedCtxConsensusFirstOperatorStep(t *testing.T, scName string) {
+	t.Helper()
 	switch scName {
 	case "mode_unset", "mode_off", "mode_ready", "bad_conf_missing_section", "bad_conf_missing_dso", "default_props_fips_yes":
 		assertOperatorSignTwice(t)()
+	case "mode_ready_then_only":
+		assertConsensusFirstReadyThenOnly(t)
 	case "mode_only", "missing_openssl_conf":
 		assertOperatorBootstrapFail(t, opBootFailMsg["missing_openssl_conf"], true)
 	case "missing_openssl_modules":
 		assertOperatorBootstrapFail(t, opBootFailMsg[scName], true)
+	case "mode_only_then_ready":
+		assertOnlyThenReadyCachedFail(t, opBootFailMsg["missing_openssl_conf"])
 	case "mode_invalid_then_ready":
 		assertOperatorBootstrapFail(t, opBootFailMsg[scName], false)
 		t.Setenv("RUBIN_OPENSSL_FIPS_MODE", "ready")
@@ -441,7 +470,6 @@ func execOwnedCtxConsensusFirst(t *testing.T, scName string, fix cvU06Fixture) {
 	default:
 		t.Fatalf("unknown child case: %s", scName)
 	}
-	assertConsensusCVU06(t, fix)
 }
 
 func runOwnedContextSuite(t *testing.T, runChild func(*testing.T, string, cvU06Fixture), includeUninit bool) {
@@ -462,18 +490,15 @@ func runOwnedContextSuite(t *testing.T, runChild func(*testing.T, string, cvU06F
 	run("mode_unset")
 	run("mode_off", "RUBIN_OPENSSL_FIPS_MODE=off")
 	run("mode_ready", "RUBIN_OPENSSL_FIPS_MODE=ready")
+	run("mode_ready_then_only", "RUBIN_OPENSSL_FIPS_MODE=ready")
 	run("mode_invalid_then_ready", "RUBIN_OPENSSL_FIPS_MODE=invalid-mode")
 	run("bad_conf_missing_section", "RUBIN_OPENSSL_FIPS_MODE=ready", "OPENSSL_CONF="+ownedCtxPath(t, dir, "missing_section.cnf", "config_diagnostics = 1\nopenssl_conf = missing_section\n"))
 	run("bad_conf_missing_dso", "RUBIN_OPENSSL_FIPS_MODE=ready", "OPENSSL_CONF="+ownedCtxPath(t, dir, "missing_dso.cnf", "config_diagnostics = 1\nopenssl_conf = init\n\n[init]\nunused_module = missing_dso\n\n[missing_dso]\npath = "+ownedCtxPath(t, dir, "missing_module.so", "")+"\n"))
 	run("default_props_fips_yes", "RUBIN_OPENSSL_FIPS_MODE=ready", "OPENSSL_CONF="+ownedCtxPath(t, dir, "default_props_fips.cnf", "config_diagnostics = 1\nopenssl_conf = openssl_init\n\n[openssl_init]\nproviders = provider_sect\nalg_section = evp_properties\n\n[provider_sect]\ndefault = default_sect\n\n[default_sect]\nactivate = 1\n\n[evp_properties]\ndefault_properties = fips=yes\n"))
-	for _, name := range []string{"mode_only", "missing_openssl_conf", "missing_openssl_modules"} {
+	for _, name := range []string{"mode_only", "missing_openssl_conf", "missing_openssl_modules", "mode_only_then_ready"} {
 		t.Run(name, func(st *testing.T) {
 			conf, mods := resolveOpenSSLBundlePaths(st)
-			runOwnedContextChildProc(st, parentName, name, tokenPfx, map[string][]string{
-				"mode_only":               {"RUBIN_OPENSSL_FIPS_MODE=only", "RUBIN_OPENSSL_CONF=" + conf, "RUBIN_OPENSSL_MODULES=" + mods},
-				"missing_openssl_conf":    {"RUBIN_OPENSSL_FIPS_MODE=only", "OPENSSL_CONF=" + ownedCtxPath(st, dir, "missing_openssl.cnf", ""), "OPENSSL_MODULES=" + mods},
-				"missing_openssl_modules": {"RUBIN_OPENSSL_FIPS_MODE=only", "OPENSSL_CONF=" + conf, "OPENSSL_MODULES=" + ownedCtxPath(st, dir, "missing_ossl_modules", "")},
-			}[name])
+			runOwnedContextChildProc(st, parentName, name, tokenPfx, bundleOwnedCtxEnv(st, dir, name, conf, mods))
 		})
 	}
 	if includeUninit {
