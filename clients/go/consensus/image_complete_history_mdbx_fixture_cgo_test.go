@@ -4,6 +4,7 @@ package consensus
 
 import (
 	"errors"
+	"fmt"
 	"runtime"
 	"testing"
 
@@ -118,67 +119,94 @@ func testHistoryFixtureBodyBytes(t *testing.T, w *historyTestWorld) {
 func testHistoryFixtureLiveHolds(t *testing.T, w *historyTestWorld) {
 	for _, op := range historyOps() {
 		t.Run(op.name, func(t *testing.T) {
-			r, effects := newHistoryRun(w, historyGenerousBudget()), 0
+			r, effects := newHistoryRun(w, historyTwoPassBudget()), 0
 			r.lane = 4_096
 			want := r.lane + historyHoldBytes
 			if op.steps[0].label == "visit" {
 				want += historyFrameBytes
 			}
-			err := r.plan(t, nil, historyHeld(func(s *imageHistoryScope) error {
-				return op.run(s, func(string) error {
+			run := func(s *imageHistoryScope) error {
+				err := op.run(s, func(string) error {
 					effects++
 					assertHistoryLive(t, w.owner, want)
 					return nil
 				})
+				assertHistoryLive(t, w.owner, r.lane+historyHoldBytes)
+				return err
+			}
+			err := r.plan(t, nil, historyHeld(func(s *imageHistoryScope) error {
+				return imageHistorySteps(func() error { return run(s) }, func() error { return run(s) })
 			}))
-			logicalMDBXAssert(t, err == nil && effects == len(op.steps), "holds: %v effects=%d", err, effects)
+			logicalMDBXAssert(t, err == nil && effects == 2*len(op.steps), "holds: %v effects=%d", err, effects)
 			assertHistoryLive(t, w.owner, 0)
+		})
+	}
+	for failed := range 5 {
+		t.Run(fmt.Sprintf("visitor_outlives_admission/%d", failed), func(t *testing.T) {
+			steps := 0
+			step := func() error {
+				if steps++; steps > failed {
+					return errHistoryEffect
+				}
+				return nil
+			}
+			err := newHistoryRun(w, historyTwoPassBudget()).plan(t, nil, historyHeld(func(s *imageHistoryScope) error {
+				return s.body(func(_ *mdbx.Reader, body *imageHistoryBody) error {
+					for _, op := range historyOps()[:8] {
+						err := op.run(s, func(string) error { return nil })
+						logicalMDBXAssert(t, err == nil, "%s inside the visitor: %v", op.name, err)
+						assertHistoryLive(t, w.owner, historyHoldBytes+historyFrameBytes)
+					}
+					err := body.admit(1, step, func(uint64, uint64) error { return step() }, step, step)
+					assertHistoryLive(t, w.owner, historyHoldBytes+historyFrameBytes)
+					return err
+				})
+			}))
+			logicalMDBXAssert(t, (err == nil) == (failed == 4) && (err == nil || any(err) == any(errHistoryEffect)), "admission after %d steps: %v", failed, err)
 		})
 	}
 }
 
-// testHistoryFixtureRedirect points the account value at another owner and requires that neither owner gains a hold.
+// testHistoryFixtureRedirect points the account value at another owner at each callback in turn and requires that neither owner gains a hold.
 func testHistoryFixtureRedirect(t *testing.T, w *historyTestWorld) {
-	for _, stage := range []string{"hold", "body"} {
-		for _, site := range []string{"context", "guard", "incarnation", "clock"} {
-			t.Run(stage+"/"+site, func(t *testing.T) {
-				other, err := mdbx.NewOperationReservationOwner(mdbx.MinReservationLimit)
-				logicalMDBXAssert(t, err == nil, "second owner: %v", err)
-				err = other.WithOperation(mdbx.LaneOperation, func(replacement *mdbx.OperationAccount) error {
+	for _, op := range historyOps() {
+		t.Run(op.name, func(t *testing.T) {
+			other, err := mdbx.NewOperationReservationOwner(mdbx.MinReservationLimit)
+			logicalMDBXAssert(t, err == nil, "second owner: %v", err)
+			err = other.WithOperation(mdbx.LaneOperation, func(replacement *mdbx.OperationAccount) error {
+				for at, redirected := 1, true; redirected; at++ {
 					r := newHistoryRun(w, historyGenerousBudget())
-					redirect := func(in *historyInput, live uint64, run func() error) error {
-						r.hook = func(at string) {
-							assertHistoryLive(t, other, 0)
-							assertHistoryLive(t, w.owner, live)
-							if at == site {
-								*in.Account = *replacement
-							}
+					r.edited, redirected = true, false
+					var in *historyInput
+					var held uint64
+					var spent historyBudget
+					calls := 0
+					r.hook = func(site string) {
+						live := mdbx.FixtureReservationLive(w.owner)
+						if calls++; calls == at {
+							redirected, held, spent, *in.Account = true, live, r.alias.Spent(), *replacement
 						}
-						err := run()
+						logicalMDBXAssert(t, !redirected || live == held, "%s sees a hold of %d after the redirect, want %d", site, live, held)
 						assertHistoryLive(t, other, 0)
-						assertHistoryLive(t, w.owner, live)
-						return err
 					}
-					err := r.plan(t, nil, func(in *historyInput, s *imageHistoryScope) error {
-						if stage == "hold" {
-							return redirect(in, 0, func() error {
-								return s.hold(func() error { t.Error("redirected hold ran"); return nil })
-							})
-						}
-						return s.hold(func() error {
-							return redirect(in, historyHoldBytes, func() error {
-								return s.body(func(*mdbx.Reader, *imageHistoryBody) error { t.Error("redirected body ran"); return nil })
-							})
+					err := r.plan(t, func(edited *historyInput) { in = edited }, historyHeld(func(s *imageHistoryScope) error {
+						return op.run(s, func(label string) error {
+							logicalMDBXAssert(t, !redirected, "%s ran after a redirect at callback %d", label, at)
+							return nil
 						})
-					})
-					assertHistoryRefusal(t, err, imageHistoryInvalidInput, nil)
-					logicalMDBXAssert(t, r.alias.Spent() == historyBudget{}, "redirected scope spent %+v", r.alias.Spent())
-					return nil
-				})
-				logicalMDBXAssert(t, err == nil, "second operation: %v", err)
-				assertHistoryLive(t, w.owner, 0)
+					}))
+					if redirected {
+						assertHistoryRefusal(t, err, imageHistoryInvalidInput, nil)
+						logicalMDBXAssert(t, r.alias.Spent() == spent, "redirect at callback %d: spent %+v, want %+v", at, r.alias.Spent(), spent)
+						continue
+					}
+					logicalMDBXAssert(t, err == nil, "without a redirect: %v", err)
+				}
+				return nil
 			})
-		}
+			logicalMDBXAssert(t, err == nil, "second operation: %v", err)
+			assertHistoryLive(t, w.owner, 0)
+		})
 	}
 }
 
