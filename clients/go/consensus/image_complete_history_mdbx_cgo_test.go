@@ -500,6 +500,10 @@ func (r *historyRun) drive(t *testing.T, op historyOp, at int, fault func() erro
 	t.Helper()
 	r.alias.state.observe(4)
 	spent, observed := r.alias.Spent(), r.alias.Observed()
+	r.hook = func(site string) {
+		logicalMDBXAssert(t, r.alias.Spent() == spent, "%s sees the debit %+v, want %+v", site, r.alias.Spent(), spent)
+	}
+	defer func() { r.hook = nil }()
 	var opErr error
 	err = r.plan(t, nil, historyHeld(func(s *imageHistoryScope) error {
 		opErr = op.run(s, func(label string) error {
@@ -921,6 +925,8 @@ func testHistoryBodyHandle(t *testing.T, w *historyTestWorld) {
 			logicalMDBXAssert(t, effects == 0, "refused calls ran %d effects", effects)
 			err := s.body(func(reader *mdbx.Reader, body *imageHistoryBody) error {
 				copied := *body
+				err := in.Account.WithReservation(historyLaneFreeForBody+1, effect)
+				logicalMDBXAssert(t, mdbx.IsOperationReservationCapacity(err) && effects == 0, "reservation beside the hold and the frame: %v", err)
 				logicalMDBXAssert(t, reader == in.Reader && admit(body, 1) == nil && effects == 4, "first admission ran %d effects", effects)
 				assertHistoryRefusal(t, admit(body, 1), imageHistoryInvalidInput, nil)
 				assertHistoryRefusal(t, admit(&copied, 1), imageHistoryInvalidInput, nil)
@@ -1316,6 +1322,18 @@ func testHistoryEffectFaults(t *testing.T, w *historyTestWorld) {
 		}))
 		assertHistoryRefusal(t, err, imageHistoryStaleGuard, nil)
 	})
+	t.Run("between_body_frame_checks", func(t *testing.T) {
+		r, late := newHistoryRun(w, historyGenerousBudget()), false
+		err := r.plan(t, nil, historyHeld(func(s *imageHistoryScope) error {
+			r.hook = func(site string) {
+				late = late || site == "clock"
+				r.revoked = r.revoked || late && site == "incarnation"
+			}
+			return s.body(func(*mdbx.Reader, *imageHistoryBody) error { t.Error("revoked body ran"); return nil })
+		}))
+		assertHistoryRefusal(t, err, imageHistoryStaleGuard, nil)
+		logicalMDBXAssert(t, r.revoked && r.alias.Spent() == historyBudget{}, "revoked=%t spent=%+v", r.revoked, r.alias.Spent())
+	})
 }
 
 // testHistoryObservations injects one fault, starting at one callback of the check, at the listed stages and requires that check to refuse.
@@ -1457,7 +1475,7 @@ func testHistoryEveryCallback(t *testing.T, w *historyTestWorld) {
 func testHistoryReplacedHandles(t *testing.T, w *historyTestWorld) {
 	for _, replacement := range []string{"lane_value", "tree_value", "zero_account_value", "fresh_grant_value", "zero_grant_value", "reader_field", "account_field", "grant_field", "zero_input"} {
 		for _, site := range []string{"context", "guard", "incarnation", "clock"} {
-			for _, stage := range []string{"entry", "before_hold", "before_effect", "after_release"} {
+			for _, stage := range []string{"entry", "before_hold", "before_frame", "before_effect", "after_release"} {
 				t.Run(replacement+"/"+site+"/"+stage, func(t *testing.T) { testHistoryReplacedHandle(t, w, replacement, site, stage) })
 			}
 		}
@@ -1509,6 +1527,7 @@ func testHistoryReplacedHandle(t *testing.T, w *historyTestWorld, replacement, s
 				logicalMDBXAssert(t, effects == 0 && !armed, "replacement was followed by %d effects", effects)
 				assertHistoryRefusal(t, err, imageHistoryInvalidInput, nil)
 				*in, *original.Account, *original.Grant = original, account, r.alias
+				assertHistoryRefusal(t, s.hold(effect), imageHistoryInvalidInput, nil)
 				assertHistoryRefusal(t, run(effect), imageHistoryInvalidInput, nil)
 				assertHistoryRefusal(t, detached.live(), imageHistoryInvalidInput, nil)
 				return err
@@ -1518,6 +1537,12 @@ func testHistoryReplacedHandle(t *testing.T, w *historyTestWorld, replacement, s
 			}
 			if stage == "after_release" {
 				return refuse(func(func() error) error { return s.hold(func() error { armed = true; return nil }) })
+			}
+			if stage == "before_frame" {
+				visited := func(run func() error) error {
+					return s.body(func(*mdbx.Reader, *imageHistoryBody) error { return run() })
+				}
+				return s.hold(func() error { return refuse(visited) })
 			}
 			return s.hold(func() error { return refuse(s.row) })
 		})
