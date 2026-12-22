@@ -11,6 +11,21 @@ Policy:
 
 ---
 
+## 2026-12-22 — Check the signed nonce in an ML-DSA-87 P2PK spend
+
+Added two `utxo_apply_basic` cases to `CV-SIG.json` by hand. The existing
+`CV-SIG-02b` and `CV-SIG-02c` stop at output suite admission before signature
+verification. `CV-SIG-DIGEST-01` copies the signed `CV-U-06` spend and its
+initial state from `CV-UTXO-BASIC.json`. It expects a fee of 10 and one UTXO.
+`CV-SIG-DIGEST-02` starts from the same state and changes only the nonce
+(zero-based byte 5 from `0x01` to `0x02`). With the original witness, the
+expected result is `TX_ERR_SIG_INVALID`.
+
+Regenerated the matrix and Lean vectors with `tools/gen_conformance_matrix.py`
+and `tools/formal/gen_lean_conformance_vectors.py`. The updated fixture digest
+comes from `clients/go/cmd/formal-trace` and
+`tools/formal/gen_lean_refinement_from_traces.py`.
+
 ## 2026-12-01 — remove unowned storm-admission and rollback expectations (RUB-2000)
 
 Controller rulings RUB-1997 D8 (a) and its widening (a) (card
