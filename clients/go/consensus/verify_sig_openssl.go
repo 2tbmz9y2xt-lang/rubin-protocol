@@ -29,6 +29,27 @@ static void rubin_err(char* out, size_t out_len, const char* prefix) {
 }
 
 static OSSL_PROVIDER* rubin_fips_provider = NULL;
+static OSSL_LIB_CTX* rubin_consensus_ctx = NULL;
+static OSSL_PROVIDER* rubin_consensus_provider = NULL;
+static int rubin_consensus_init_state = 0;
+static char rubin_consensus_init_err[512];
+
+static int rubin_fail_consensus_init(OSSL_LIB_CTX* ctx, OSSL_PROVIDER* prov, char* err_buf, size_t err_buf_len) {
+	int unload_ok = (prov == NULL || OSSL_PROVIDER_unload(prov) == 1);
+	if (ctx != NULL) {
+		OSSL_LIB_CTX_free(ctx);
+	}
+	if (!unload_ok && err_buf != NULL && err_buf_len > 0) {
+		size_t n = strlen(err_buf);
+		if (n + 1 < err_buf_len) {
+			snprintf(err_buf + n, err_buf_len - n, "%sOSSL_PROVIDER_unload(default) failed", n > 0 ? "; " : "");
+		}
+	}
+	ERR_clear_error();
+	rubin_consensus_init_state = -1;
+	snprintf(rubin_consensus_init_err, sizeof(rubin_consensus_init_err), "%s", (err_buf != NULL && err_buf_len > 0) ? err_buf : "");
+	return -1;
+}
 
 static int rubin_set_env_if_empty(const char* key, const char* value, char* err_buf, size_t err_buf_len) {
 	if (value == NULL || value[0] == '\0') {
@@ -45,8 +66,8 @@ static int rubin_set_env_if_empty(const char* key, const char* value, char* err_
 	return 1;
 }
 
-static int rubin_check_sigalg(const char* alg, const char* props, char* err_buf, size_t err_buf_len) {
-	EVP_SIGNATURE* sig = EVP_SIGNATURE_fetch(NULL, alg, props);
+static int rubin_check_sigalg(OSSL_LIB_CTX* libctx, const char* alg, const char* props, char* err_buf, size_t err_buf_len) {
+	EVP_SIGNATURE* sig = EVP_SIGNATURE_fetch(libctx, alg, props);
 	if (sig == NULL) {
 		rubin_err(err_buf, err_buf_len, "EVP_SIGNATURE_fetch failed");
 		return 0;
@@ -96,24 +117,47 @@ static int rubin_openssl_bootstrap(
 		return -1;
 	}
 
-	if (!rubin_check_sigalg("ML-DSA-87", "provider=fips", err_buf, err_buf_len)) {
+	if (!rubin_check_sigalg(NULL, "ML-DSA-87", "provider=fips", err_buf, err_buf_len)) {
 		return -1;
 	}
 	return 1;
 }
 
 static int rubin_openssl_consensus_init(char* err_buf, size_t err_buf_len) {
+	if (rubin_consensus_init_state == 1) {
+		return 1;
+	}
+	if (rubin_consensus_init_state < 0) {
+		if (err_buf != NULL && err_buf_len > 0) {
+			snprintf(err_buf, err_buf_len, "%s", rubin_consensus_init_err);
+		}
+		return -1;
+	}
+
 	ERR_clear_error();
 
 	if (OPENSSL_init_crypto(OPENSSL_INIT_NO_LOAD_CONFIG, NULL) != 1) {
 		rubin_err(err_buf, err_buf_len, "OPENSSL_init_crypto failed");
-		return -1;
+		return rubin_fail_consensus_init(NULL, NULL, err_buf, err_buf_len);
 	}
 
-	if (!rubin_check_sigalg("ML-DSA-87", NULL, err_buf, err_buf_len)) {
-		return -1;
+	OSSL_LIB_CTX* ctx = OSSL_LIB_CTX_new();
+	if (ctx == NULL) {
+		rubin_err(err_buf, err_buf_len, "OSSL_LIB_CTX_new failed");
+		return rubin_fail_consensus_init(NULL, NULL, err_buf, err_buf_len);
+	}
+	OSSL_PROVIDER* prov = OSSL_PROVIDER_load(ctx, "default");
+	if (prov == NULL) {
+		rubin_err(err_buf, err_buf_len, "OSSL_PROVIDER_load(default) failed");
+		return rubin_fail_consensus_init(ctx, NULL, err_buf, err_buf_len);
+	}
+	if (!rubin_check_sigalg(ctx, "ML-DSA-87", "provider=default", err_buf, err_buf_len)) {
+		return rubin_fail_consensus_init(ctx, prov, err_buf, err_buf_len);
 	}
 
+	rubin_consensus_ctx = ctx;
+	rubin_consensus_provider = prov;
+	rubin_consensus_init_state = 1;
 	return 1;
 }
 
@@ -138,39 +182,50 @@ static int rubin_verify_sig_oneshot(
 ) {
 	ERR_clear_error();
 
-	EVP_PKEY* pkey = EVP_PKEY_new_raw_public_key_ex(NULL, alg, NULL, pub, pub_len);
+	OSSL_LIB_CTX* ctx = rubin_consensus_ctx;
+	if (ctx == NULL) {
+		rubin_err(err_buf, err_buf_len, "consensus OSSL_LIB_CTX not initialized");
+		return -1;
+	}
+	EVP_PKEY* pkey = EVP_PKEY_new_raw_public_key_ex(ctx, alg, "provider=default", pub, pub_len);
 	if (pkey == NULL) {
 		rubin_err(err_buf, err_buf_len, "EVP_PKEY_new_raw_public_key_ex failed");
 		return -1;
 	}
 
+	EVP_PKEY_CTX* pctx = EVP_PKEY_CTX_new_from_pkey(ctx, pkey, "provider=default");
+	if (pctx == NULL) {
+		rubin_err(err_buf, err_buf_len, "EVP_PKEY_CTX_new_from_pkey failed");
+		EVP_PKEY_free(pkey);
+		return -1;
+	}
 	EVP_MD_CTX* mctx = EVP_MD_CTX_new();
 	if (mctx == NULL) {
-		EVP_PKEY_free(pkey);
 		rubin_err(err_buf, err_buf_len, "EVP_MD_CTX_new failed");
+		EVP_PKEY_CTX_free(pctx);
+		EVP_PKEY_free(pkey);
 		return -1;
 	}
 
+	EVP_MD_CTX_set_pkey_ctx(mctx, pctx);
 	if (EVP_DigestVerifyInit_ex(mctx, NULL, NULL, NULL, NULL, pkey, NULL) <= 0) {
-		EVP_MD_CTX_free(mctx);
-		EVP_PKEY_free(pkey);
 		rubin_err(err_buf, err_buf_len, "EVP_DigestVerifyInit_ex failed");
+		EVP_MD_CTX_free(mctx);
+		EVP_PKEY_CTX_free(pctx);
+		EVP_PKEY_free(pkey);
 		return -1;
 	}
 
 	int rc = EVP_DigestVerify(mctx, sig, sig_len, msg, msg_len);
+	if (rc != 1 && rc != 0) {
+		rubin_err(err_buf, err_buf_len, "EVP_DigestVerify returned error");
+		rc = -1;
+	}
 
 	EVP_MD_CTX_free(mctx);
+	EVP_PKEY_CTX_free(pctx);
 	EVP_PKEY_free(pkey);
-
-	if (rc == 1) {
-		return 1;
-	}
-	if (rc == 0) {
-		return 0;
-	}
-	rubin_err(err_buf, err_buf_len, "EVP_DigestVerify returned error");
-	return -1;
+	return rc;
 }
 */
 import "C"
@@ -346,6 +401,10 @@ func parseOpenSSLErrorBuffer(errBuf []byte, fallback string) error {
 
 func opensslVerifySigOneShot(alg string, pubkey []byte, signature []byte, msg []byte) (bool, error) {
 	if err := validateOpenSSLVerifySigOneShotInputs(alg, pubkey, signature, msg); err != nil {
+		return false, err
+	}
+	err := ensureOpenSSLConsensusInit()
+	if err != nil {
 		return false, err
 	}
 
