@@ -148,6 +148,8 @@ func testHistoryFixtureRedirect(t *testing.T, w *historyTestWorld) {
 					r := newHistoryRun(w, historyGenerousBudget())
 					redirect := func(in *historyInput, live uint64, run func() error) error {
 						r.hook = func(at string) {
+							assertHistoryLive(t, other, 0)
+							assertHistoryLive(t, w.owner, live)
 							if at == site {
 								*in.Account = *replacement
 							}
@@ -192,20 +194,20 @@ func testHistoryFixtureUnwind(t *testing.T, w *historyTestWorld) {
 			{"goexit", func() error { runtime.Goexit(); return nil }},
 		} {
 			t.Run(step.label+"/"+exit.name, func(t *testing.T) {
-				r, done, returned := newHistoryRun(w, historyTwoPassBudget()), make(chan any), false
+				r, done, returned := newHistoryRun(w, historyTwoPassBudget()), make(chan struct{}), false
+				var got any
 				go func() {
-					var err error
+					defer close(done)
 					defer func() {
 						if cause := recover(); cause != nil {
-							done <- cause
-							return
+							got = cause
 						}
-						done <- err
 					}()
-					_, err = r.drive(t, op, at, exit.run)
-					returned = true
+					_, err := r.drive(t, op, at, exit.run)
+					got, returned = err, true
 				}()
-				got, want := <-done, any(errHistoryEffect)
+				logicalMDBXAssert(t, waitImageEntryDone(t, done, "unwound worker"), "worker did not exit")
+				want := any(errHistoryEffect)
 				if exit.name == "goexit" {
 					want = nil
 				}

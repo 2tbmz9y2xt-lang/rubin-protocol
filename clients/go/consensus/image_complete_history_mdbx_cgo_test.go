@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -383,7 +384,11 @@ func assertHistoryRefusal(t *testing.T, err error, kind imageHistoryRefusalKind,
 }
 
 func historyPage(rows int, stop mdbx.PrefixPageStop) mdbx.PrefixPage {
-	return mdbx.PrefixPage{Rows: make([]mdbx.PrefixRow, rows), Stop: stop}
+	page := mdbx.PrefixPage{Rows: make([]mdbx.PrefixRow, rows), Stop: stop}
+	for i := range page.Rows {
+		page.Rows[i] = mdbx.PrefixRow{Key: binary.BigEndian.AppendUint32(nil, uint32(i)), Value: []byte{byte(i)}}
+	}
+	return page
 }
 
 func historyBodyOp(length uint64, reads []historyStep, hash uint64) historyOp {
@@ -461,6 +466,9 @@ func historyOps() []historyOp {
 			{label: "read 0+65536", debit: historyBudget{PointReads: 1, BodyBytes: 65_536, Work: 1}},
 			{label: "read 65536+1", debit: historyBudget{PointReads: 1, BodyBytes: 1, Work: 1}},
 		}, 740_840),
+		{"unread_body", []historyStep{{label: "visit", debit: historyBudget{PointReads: 1, BodyVisits: 1, Work: 1}}}, func(s *imageHistoryScope, effect func(string) error) error {
+			return s.body(func(*mdbx.Reader, *imageHistoryBody) error { return effect("visit") })
+		}},
 	}
 }
 
@@ -510,6 +518,7 @@ func TestImageCompleteHistoryMDBXGrant(t *testing.T) {
 		{"final_observation", testHistoryFinalObservation},
 		{"replaced_handles", testHistoryReplacedHandles},
 		{"frozen_facts", testHistoryFrozenFacts},
+		{"frozen_effects", testHistoryFrozenEffects},
 		{"frozen_bounds", testHistoryFrozenBounds},
 		{"unwind", testHistoryUnwind},
 	} {
@@ -543,7 +552,6 @@ func testHistoryStoredWorlds(t *testing.T, _ *historyTestWorld) {
 			logicalMDBXAssert(t, uint64(len(raw)) == tc.checkpoint && w.checkpoint.LogicalBytes == tc.logical, "checkpoint: %d/%d", len(raw), w.checkpoint.LogicalBytes)
 			r := newHistoryRun(w, historyGenerousBudget())
 			var authority []byte
-			var rows uint64
 			walk := func(s *imageHistoryScope) error {
 				dbis, generation := mdbx.TreeSchemaV1DBIs(), binary.BigEndian.AppendUint64(nil, w.checkpoint.Destination.ActiveCurrentID)
 				page := func(rank int) func() error {
@@ -551,7 +559,7 @@ func testHistoryStoredWorlds(t *testing.T, _ *historyTestWorld) {
 						got, err := s.page(rank == 7, func(reader *mdbx.Reader, maxRows uint32, maxBytes uint64) (mdbx.PrefixPage, error) {
 							return reader.PrefixPage(dbis[rank], generation, nil, maxRows, maxBytes)
 						})
-						rows += uint64(len(got.Rows))
+						logicalMDBXAssert(t, err != nil || len(got.Rows) == 0 && got.Stop == mdbx.PrefixPageExhausted, "stored rank %d page: %+v", rank, got)
 						return err
 					}
 				}
@@ -596,7 +604,7 @@ func testHistoryStoredWorlds(t *testing.T, _ *historyTestWorld) {
 				BodyBytes: 298, HashBytes: hash, Comparisons: 4, Work: 262_144 + 13,
 			}
 			logicalMDBXAssert(t, r.alias.Spent() == want, "walk debit = %+v, want %+v", r.alias.Spent(), want)
-			logicalMDBXAssert(t, r.alias.Observed() == ImageCompleteHistoryObservedV1{rows, rows + 2}, "walk pages: %+v rows=%d", r.alias.Observed(), rows)
+			logicalMDBXAssert(t, r.alias.Observed() == ImageCompleteHistoryObservedV1{0, 2}, "walk pages: %+v", r.alias.Observed())
 		})
 	}
 }
@@ -619,6 +627,17 @@ func testHistoryExactFit(t *testing.T, w *historyTestWorld) {
 					total = historySum(total, step.debit)
 				}
 				r.leave(total)
+				if funding.lane > 0 {
+					r.lane++
+				} else {
+					r.competitor++
+				}
+				err := r.plan(t, nil, historyHeld(func(s *imageHistoryScope) error {
+					return op.run(s, func(string) error { t.Error("unfunded effect ran"); return nil })
+				}))
+				assertHistoryRefusal(t, err, imageHistoryCapacity, errors.Unwrap(err))
+				logicalMDBXAssert(t, mdbx.IsOperationReservationCapacity(errors.Unwrap(err)), "one byte over: %v", err)
+				r.lane, r.competitor = funding.lane, funding.competitor
 				reached, err := r.drive(t, op, -1, nil)
 				logicalMDBXAssert(t, err == nil && reached == len(op.steps) && r.alias.Remaining() == historyBudget{}, "exact fit: %v reached=%d left=%+v", err, reached, r.alias.Remaining())
 			})
@@ -671,6 +690,31 @@ func testHistoryShortage(t *testing.T, w *historyTestWorld) {
 		assertHistoryRefusal(t, err, imageHistoryOverflow, nil)
 		logicalMDBXAssert(t, reached == 0, "overflow reached %d effects", reached)
 	})
+	for reached, tc := range []struct {
+		label string
+		left  historyBudget
+	}{
+		{"read", historyBudget{Work: 2}}, {"bind", historyBudget{Comparisons: 1}}, {"validate", historyBudget{HashBytes: 154}},
+	} {
+		t.Run("spent_inside_begin/"+tc.label, func(t *testing.T) {
+			r, left, steps := newHistoryRun(w, historyUniformBudget(1<<26)), historyUniformBudget(1_000), 0
+			for c, counter := range tc.left.counters() {
+				if *counter > 0 {
+					*left.counters()[c] = *counter
+				}
+			}
+			r.leave(left)
+			step := func() error { steps++; return nil }
+			err := r.plan(t, nil, historyHeld(func(s *imageHistoryScope) error {
+				return s.body(func(_ *mdbx.Reader, body *imageHistoryBody) error {
+					begin := func() error { return s.authority(0, func() error { return nil }) }
+					return body.admit(170, begin, func(uint64, uint64) error { return step() }, step, step)
+				})
+			}))
+			assertHistoryRefusal(t, err, imageHistoryCapacity, nil)
+			logicalMDBXAssert(t, steps == reached, "body ran %d steps, want %d", steps, reached)
+		})
+	}
 	t.Run("first_counter_decides", func(t *testing.T) {
 		g := newImageHistoryGrant(historyDeadline, historyUniformBudget(math.MaxUint64), time.Now)
 		g.state.balance.initial.PointReads, g.state.balance.spent.Work = 1, math.MaxUint64
@@ -695,7 +739,7 @@ func testHistoryPages(t *testing.T, w *historyTestWorld) {
 			})
 			observed.CompletedRows += uint64(len(want.Rows))
 			observed.ObservedPulls += uint64(len(want.Rows)) + 1
-			logicalMDBXAssert(t, err == nil && got.Stop == want.Stop && len(got.Rows) == len(want.Rows) && r.alias.Observed() == observed, "page %d: %v %+v", i, err, r.alias.Observed())
+			logicalMDBXAssert(t, err == nil && reflect.DeepEqual(got, want) && r.alias.Observed() == observed, "page %d: %v %+v", i, err, r.alias.Observed())
 		}
 		page, err := s.page(false, func(*mdbx.Reader, uint32, uint64) (mdbx.PrefixPage, error) {
 			return historyPage(1, 1), errHistoryEffect
@@ -713,6 +757,13 @@ func testHistoryPages(t *testing.T, w *historyTestWorld) {
 	}))
 	assertHistoryRefusal(t, err, imageHistoryStaleGuard, nil)
 	logicalMDBXAssert(t, observed == ImageCompleteHistoryObservedV1{1_442, 1_445} && r.alias.Spent().RangePages == 6, "pages: %+v", observed)
+	r = newHistoryRun(w, historyGenerousBudget())
+	err = r.plan(t, nil, historyHeld(func(s *imageHistoryScope) error {
+		_, err := s.page(false, func(*mdbx.Reader, uint32, uint64) (mdbx.PrefixPage, error) { return historyPage(4, 1), nil })
+		return err
+	}))
+	assertHistoryRefusal(t, err, imageHistoryInvalidInput, nil)
+	logicalMDBXAssert(t, r.alias.Observed() == ImageCompleteHistoryObservedV1{}, "page above its row limit: %+v", r.alias.Observed())
 }
 
 func testHistoryTariffs(t *testing.T, w *historyTestWorld) {
@@ -781,13 +832,20 @@ func testHistoryBodyHandle(t *testing.T, w *historyTestWorld) {
 	var detached imageHistoryScope
 	err := r.plan(t, nil, func(in *historyInput, s *imageHistoryScope) error {
 		assertHistoryRefusal(t, s.row(effect), imageHistoryInvalidInput, nil)
-		assertHistoryRefusal(t, s.body(func(*mdbx.Reader, *imageHistoryBody) error { return effect() }), imageHistoryInvalidInput, nil)
-		err := s.hold(func() error {
+		err := in.Account.WithReservation(mdbx.LaneMaxBytes, func() error {
+			return s.body(func(*mdbx.Reader, *imageHistoryBody) error { return effect() })
+		})
+		assertHistoryRefusal(t, err, imageHistoryInvalidInput, nil)
+		err = s.hold(func() error {
 			assertHistoryRefusal(t, s.hold(effect), imageHistoryInvalidInput, nil)
 			var escaped *imageHistoryBody
 			detached = *s
 			for _, length := range []uint64{0, 68_000_158} {
-				err := s.body(func(_ *mdbx.Reader, body *imageHistoryBody) error { return admit(body, length) })
+				err := s.body(func(_ *mdbx.Reader, body *imageHistoryBody) error {
+					err := admit(body, length)
+					assertHistoryRefusal(t, admit(body, 1), imageHistoryInvalidInput, nil)
+					return err
+				})
 				assertHistoryRefusal(t, err, imageHistoryLimits, nil)
 			}
 			logicalMDBXAssert(t, effects == 0, "refused calls ran %d effects", effects)
@@ -799,6 +857,15 @@ func testHistoryBodyHandle(t *testing.T, w *historyTestWorld) {
 				return nil
 			})
 			logicalMDBXAssert(t, err == nil, "single admission: %v", err)
+			err = s.body(func(_ *mdbx.Reader, body *imageHistoryBody) error {
+				again := func() error {
+					assertHistoryRefusal(t, admit(body, 1), imageHistoryInvalidInput, nil)
+					return errHistoryEffect
+				}
+				logicalMDBXAssert(t, any(body.admit(1, again, nil, nil, nil)) == any(errHistoryEffect), "nested admission changed the effect error")
+				return again()
+			})
+			logicalMDBXAssert(t, any(err) == any(errHistoryEffect) && effects == 4, "repeated admission: %v effects=%d", err, effects)
 			err = s.body(func(_ *mdbx.Reader, body *imageHistoryBody) error { escaped = new(*body); return nil })
 			logicalMDBXAssert(t, err == nil, "unused body: %v", err)
 			assertHistoryRefusal(t, admit(escaped, 1), imageHistoryInvalidInput, nil)
@@ -837,7 +904,8 @@ func testHistorySnapshots(t *testing.T, w *historyTestWorld) {
 	for _, g := range []*ImageCompleteHistoryGrantV1{nil, {}} {
 		logicalMDBXAssert(t, g.Initial() == historyBudget{} && g.Spent() == historyBudget{} && g.Remaining() == historyBudget{} && g.Deadline().IsZero() && g.Observed() == ImageCompleteHistoryObservedV1{}, "empty grant snapshots")
 	}
-	done, stop := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	reading, done, stop := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(done)
 		for {
@@ -845,14 +913,19 @@ func testHistorySnapshots(t *testing.T, w *historyTestWorld) {
 			case <-stop:
 				return
 			default:
-				_, _ = r.alias.Remaining(), r.alias.Observed()
+				_, seen := r.alias.Remaining(), r.alias.Observed()
+				if seen.ObservedPulls != 2*seen.CompletedRows {
+					t.Errorf("torn observation: %+v", seen)
+				}
+				once.Do(func() { close(reading) })
 			}
 		}
 	}()
 	defer func() {
 		close(stop)
-		<-done
+		waitImageEntryDone(t, done, "snapshot reader")
 	}()
+	waitImageEntryDone(t, reading, "first concurrent snapshot")
 	_, err = r.drive(t, op, -1, nil)
 	logicalMDBXAssert(t, err == nil, "observed run: %v", err)
 }
@@ -1038,15 +1111,20 @@ func historyFaults() []historyFault {
 		{"deadline_equality", func(r *historyRun) { r.now = historyDeadline }, imageHistoryCanceled, context.DeadlineExceeded},
 		{"revoked", func(r *historyRun) { r.revoked = true }, imageHistoryStaleGuard, nil},
 		{"incarnation", func(r *historyRun) { r.incarnation = 8 }, imageHistoryStaleGuard, nil},
+		{"replaced_grant", func(r *historyRun) { *r.grant = ImageCompleteHistoryGrantV1{} }, imageHistoryInvalidInput, nil},
 	}
 }
 
 func testHistoryEntryFaults(t *testing.T, w *historyTestWorld) {
-	t.Run("zero_incarnation", func(t *testing.T) {
-		r := newHistoryRun(w, historyGenerousBudget())
-		r.incarnation = 0
-		assertHistoryRefusal(t, r.plan(t, nil, historyNoRun(t)), imageHistoryInvalidInput, nil)
-	})
+	// The first five faults are refused before a zero incarnation is.
+	for _, fault := range append(historyFaults()[:5], historyFault{"live", func(*historyRun) {}, imageHistoryInvalidInput, nil}) {
+		t.Run("zero_incarnation/"+fault.name, func(t *testing.T) {
+			r := newHistoryRun(w, historyGenerousBudget())
+			fault.apply(r)
+			r.incarnation = 0
+			assertHistoryRefusal(t, r.plan(t, nil, historyNoRun(t)), fault.kind, fault.cause)
+		})
+	}
 	t.Run("past_deadline", func(t *testing.T) {
 		r := newHistoryRun(w, historyGenerousBudget())
 		*r.grant = *NewImageCompleteHistoryGrantV1(time.Now().Add(-time.Hour), historyGenerousBudget())
@@ -1089,10 +1167,11 @@ func testHistoryEffectFaults(t *testing.T, w *historyTestWorld) {
 		for at, step := range op.steps {
 			for _, fault := range historyFaults() {
 				t.Run(op.name+"/"+step.label+"/"+fault.name, func(t *testing.T) {
-					r := newHistoryRun(w, historyGenerousBudget())
+					r := newHistoryRun(w, historyTwoPassBudget())
 					reached, err := r.drive(t, op, at, func() error { fault.apply(r); return nil })
 					assertHistoryRefusal(t, err, fault.kind, fault.cause)
 					logicalMDBXAssert(t, reached == at+1, "effects after the fault: %d", reached-at-1)
+					r.assertUnwound(t, op, at)
 				})
 			}
 		}
@@ -1157,7 +1236,7 @@ func testHistoryFinalObservation(t *testing.T, w *historyTestWorld) {
 func testHistoryReplacedHandles(t *testing.T, w *historyTestWorld) {
 	for _, replacement := range []string{"lane_value", "tree_value", "zero_account_value", "fresh_grant_value", "zero_grant_value", "reader_field", "account_field", "grant_field", "zero_input"} {
 		for _, site := range []string{"context", "guard", "incarnation", "clock"} {
-			for _, stage := range []string{"entry", "before_hold", "before_effect"} {
+			for _, stage := range []string{"entry", "before_hold", "before_effect", "after_release"} {
 				t.Run(replacement+"/"+site+"/"+stage, func(t *testing.T) { testHistoryReplacedHandle(t, w, replacement, site, stage) })
 			}
 		}
@@ -1203,7 +1282,7 @@ func testHistoryReplacedHandle(t *testing.T, w *historyTestWorld, replacement, s
 			entered = true
 			original, account, detached := *in, *in.Account, *s
 			refuse := func(run func(func() error) error) error {
-				armed = true
+				armed = stage != "after_release"
 				err := run(effect)
 				logicalMDBXAssert(t, effects == 0 && !armed, "replacement was followed by %d effects", effects)
 				assertHistoryRefusal(t, err, imageHistoryInvalidInput, nil)
@@ -1214,6 +1293,9 @@ func testHistoryReplacedHandle(t *testing.T, w *historyTestWorld, replacement, s
 			}
 			if stage == "before_hold" {
 				return refuse(s.hold)
+			}
+			if stage == "after_release" {
+				return refuse(func(func() error) error { return s.hold(func() error { armed = true; return nil }) })
 			}
 			return s.hold(func() error { return refuse(s.row) })
 		})
@@ -1286,6 +1368,26 @@ func testHistoryFrozenFacts(t *testing.T, w *historyTestWorld) {
 			})
 		}
 	}
+}
+
+// testHistoryFrozenEffects clears the caller's limits and source after entry and requires the effects to use the captured ones.
+func testHistoryFrozenEffects(t *testing.T, w *historyTestWorld) {
+	r, ops, effects, spent := newHistoryRun(w, historyGenerousBudget()), historyOps(), 0, historyBudget{}
+	err := r.plan(t, nil, func(in *historyInput, s *imageHistoryScope) error {
+		in.Limits, in.Source = ImageCompleteHistoryLimitsV1{}, nil
+		return s.hold(func() error {
+			for _, op := range []historyOp{ops[1], ops[5], ops[6]} {
+				for _, step := range op.steps {
+					spent = historySum(spent, step.debit)
+				}
+				if err := op.run(s, func(string) error { effects++; return nil }); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	})
+	logicalMDBXAssert(t, err == nil && effects == 4 && r.alias.Spent() == spent, "frozen effects: %v effects=%d spent=%+v", err, effects, r.alias.Spent())
 }
 
 func historyValues(in historyInput) []any {
@@ -1379,6 +1481,7 @@ func testHistoryUnwind(t *testing.T, w *historyTestWorld) {
 					return errHistoryEffect
 				})
 				logicalMDBXAssert(t, any(err) == any(errHistoryEffect) && reached == at+1 && r.alias.Observed() == ImageCompleteHistoryObservedV1{}, "effect error: %v reached=%d", err, reached)
+				r.assertUnwound(t, op, at)
 			})
 			t.Run(prefix+"/panic", func(t *testing.T) {
 				r := newHistoryRun(w, historyTwoPassBudget())
@@ -1397,8 +1500,7 @@ func testHistoryUnwind(t *testing.T, w *historyTestWorld) {
 					_, _ = r.drive(t, op, at, func() error { runtime.Goexit(); return nil })
 					returned = true
 				}()
-				<-done
-				logicalMDBXAssert(t, !returned, "Goexit was absorbed")
+				logicalMDBXAssert(t, waitImageEntryDone(t, done, "unwound worker") && !returned, "Goexit was absorbed")
 				r.assertUnwound(t, op, at)
 			})
 		}
@@ -1414,6 +1516,7 @@ func (r *historyRun) assertUnwound(t *testing.T, op historyOp, at int) {
 	}
 	logicalMDBXAssert(t, r.alias.Spent() == want, "debit after unwind = %+v, want %+v", r.alias.Spent(), want)
 	r.assertClean(t)
+	r.err, r.revoked, r.now, r.incarnation = nil, false, historyNow, 7
 	_, err := r.drive(t, op, -1, nil)
 	logicalMDBXAssert(t, err == nil, "attempt after unwind: %v", err)
 }

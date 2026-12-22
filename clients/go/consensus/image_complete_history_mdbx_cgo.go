@@ -147,7 +147,7 @@ func (g *ImageCompleteHistoryGrantV1) Deadline() time.Time { return g.snapshot()
 // Spent returns the debits committed through this grant and its copies.
 func (g *ImageCompleteHistoryGrantV1) Spent() ImageCompleteHistoryBudgetV1 { return g.snapshot().spent }
 
-// Observed returns the row and pull counts of the pages returned so far.
+// Observed returns the row and pull counts of the pages the reader returned so far.
 func (g *ImageCompleteHistoryGrantV1) Observed() ImageCompleteHistoryObservedV1 {
 	return g.snapshot().observed
 }
@@ -211,11 +211,12 @@ func enterImageHistory(ctx context.Context, in *ImageCompletePlanInputV1) (*imag
 	facts.OuterIntent = cloneImageHistoryPtr(facts.OuterIntent)
 	facts.TerminalSummary = freezeImageHistorySummary(facts.TerminalSummary)
 	s := &imageHistoryScope{ctx: ctx, caller: in, facts: facts, account: *facts.Account, grant: facts.Grant.state, held: new(bool), invalid: new(bool)}
-	if s.incarnation = facts.Source.IncarnationV1(); s.incarnation == 0 {
-		return nil, refuseImageHistory(imageHistoryInvalidInput, nil)
-	}
+	s.incarnation = facts.Source.IncarnationV1()
 	if err := s.live(); err != nil {
 		return nil, err
+	}
+	if s.incarnation == 0 {
+		return nil, refuseImageHistory(imageHistoryInvalidInput, nil)
 	}
 	return s, nil
 }
