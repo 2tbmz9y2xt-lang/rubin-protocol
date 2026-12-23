@@ -79,10 +79,12 @@ Runtime behavior of `RUBIN_OPENSSL_FIPS_MODE`:
   `scripts/devnet-go-two-node-full-block.sh` and, with `RUBIN_GO_ONLY=1`,
   `scripts/devnet-rpc-parity-smoke.sh` and `scripts/node-runtime-total-parity-gate.sh` apply the same
   value rule before OpenSSL setup and their first workload command, and pass the resulting `off`,
-  `ready` or `only` to their children. In `only`, all of them except the two-node launcher run the
-  preflight, with its output on stderr, before they capture JSON from a Go test or from key
-  generation. If it fails, that command does not start. `RUBIN_OPENSSL_SKIP_FIPS_GUARD=1` skips this
-  preflight as well.
+  `ready` or `only` to their children. In `only`, all of them except the two-node launcher also run a
+  separate preflight, with its output on stderr, before their own capture of JSON from a Go test or
+  from key generation. If it fails, the captured command does not start. The two-node launcher and
+  `scripts/devnet-go-da-relay.sh`, which the compact+DA launcher starts, rely on the wrapper check
+  of the builds that they run before the capture. `RUBIN_OPENSSL_SKIP_FIPS_GUARD=1` skips the
+  separate preflight and the wrapper check.
 - Configuration paths: a Go process started directly keeps nonempty `OPENSSL_CONF` and
   `OPENSSL_MODULES` when it initializes operator keys in `ready` or `only`. For an unset or empty one
   it uses the trimmed `RUBIN_OPENSSL_CONF` or `RUBIN_OPENSSL_MODULES`. The preflight and
