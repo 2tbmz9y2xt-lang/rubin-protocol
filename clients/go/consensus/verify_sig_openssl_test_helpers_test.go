@@ -316,8 +316,8 @@ func assertMissingModulesObserved(t *testing.T) {
 
 const missingSectionConf = "config_diagnostics = 1\nopenssl_conf = missing_section\n"
 
-// bundleConfWithMissingDSO returns the bundle config with diagnostics off and
-// one more module, loaded after the providers, whose shared library is absent.
+// bundleConfWithMissingDSO returns the text of conf with diagnostics off and one
+// more module, listed right after alg_section, whose library path is missingDSO.
 func bundleConfWithMissingDSO(t *testing.T, conf, missingDSO string) string {
 	t.Helper()
 	body := string(mustVal[[]byte](t, "read "+conf)(os.ReadFile(conf)))
@@ -334,9 +334,9 @@ func bundleConfWithMissingDSO(t *testing.T, conf, missingDSO string) string {
 	return body + "\n[missing_dso]\npath = " + quoteOpenSSLConfValue(t, missingDSO) + "\n"
 }
 
-// bundleOwnedCtxEnv returns the only-mode environment of a child case. The
-// RUBIN_* paths name the working bundle; a failing case also sets both native
-// paths and breaks one of them.
+// bundleOwnedCtxEnv returns the only-mode variables added for a child case. The
+// RUBIN_* paths are conf and mods; a case other than mode_only also sets both
+// native paths, one of them replaced by a missing or faulty one.
 func bundleOwnedCtxEnv(t *testing.T, dir, name, conf, mods string) []string {
 	t.Helper()
 	env := []string{"RUBIN_OPENSSL_FIPS_MODE=only", "RUBIN_OPENSSL_CONF=" + conf, "RUBIN_OPENSSL_MODULES=" + mods}

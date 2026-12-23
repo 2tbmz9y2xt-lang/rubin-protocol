@@ -79,8 +79,8 @@ static int rubin_check_sigalg(OSSL_LIB_CTX* libctx, const char* alg, const char*
 
 // With require_fips the operator configuration is loaded explicitly on the
 // default context: OpenSSL runs its implicit load at most once per process, and
-// rubin_openssl_consensus_init may already have disabled it. A missing file is
-// left to the provider check; other load errors are returned.
+// rubin_openssl_consensus_init may already have disabled it. A positive result
+// does not show that the file or its providers loaded; the checks below decide.
 //
 // Returns:
 //  1  -> bootstrap success
