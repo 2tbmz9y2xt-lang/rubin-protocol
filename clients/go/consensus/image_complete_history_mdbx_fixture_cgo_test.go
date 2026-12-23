@@ -1788,10 +1788,7 @@ func testHistorySurplusRows(t *testing.T, small map[uint64]*historyStored) {
 			}
 			seedHistoryRow(t, w, tc.rank, extra.Key, extra.Value)
 			index, _ := slices.BinarySearchFunc(w.indexRows(t, tc.rank, tc.role, tc.committed), extra, func(a, b mdbx.PrefixRow) int { return bytes.Compare(a.Key, b.Key) })
-			owner, ordinal, before := tc.rank == 7, uint64(index), slices.Index(historyRoles, tc.role)
-			if owner {
-				before += 2
-			}
+			owner, ordinal, before := tc.rank == 7, uint64(index), slices.Index(historyRoles, tc.role)+2*int(tc.rank/7) // the prefixes of rank 2 come first
 			prior, rows := historyPagesCost(tc.committed, before, tc.limits)
 			part, partial := historyPrefixCost(owner, tc.committed+1, ordinal/historyPageRows(owner, tc.limits)+1, ordinal+1, tc.limits)
 			spent := historySum(w.openingCost(), w.heightsCost(tc.committed), prior, part)
@@ -1951,20 +1948,18 @@ func testHistoryCheckedFrame(t *testing.T, stored *historyStored) {
 		t.Run(tc.name, func(t *testing.T) {
 			w := stored.open(t)
 			refused := historySum(w.openingCost(), historyHeaderCost(), historyPoints(5))
-			r := newHistoryRead(w, historyTwoPassBudget()).closingAfter(t, refused, 2)
-			r.lane, r.competitor = tc.lane+1-min(1, tc.competitor), tc.competitor+min(1, tc.competitor) // one byte short
+			r := newHistoryRead(w, historyTwoPassBudget()).closingAfter(t, refused, 3-int(min(1, tc.competitor))) // a call without the frame gets to the body on the lane
+			r.lane, r.competitor = tc.lane+1-min(1, tc.competitor), tc.competitor+min(1, tc.competitor)           // one byte short
 			released := func(*historyInput, historyReceipt) { assertHistoryLive(t, w.owner, r.lane+r.competitor) }
-			gets := r.bodyFault(t, false, w.facts[0].Hash)
-			old := w.captureOld(t)
+			old, gets := w.captureOld(t), r.bodyFault(t, false, w.facts[0].Hash)
 			failure, err := r.verify(t, nil, released)
 			logicalMDBXAssert(t, *gets == 0, "body gets = %d", *gets)
-			r.arm = nil
 			r.next(t, old, nil)
 			logicalMDBXAssert(t, mdbx.IsOperationReservationCapacity(errors.Unwrap(err)), "reservation cause: %v", err)
 			assertHistoryStopped(t, failure, err, w.historyPoint(t, 4, 0, 0), "insufficient capacity", errors.Unwrap(err))
 			r.assertSpent(t, refused, ImageCompleteHistoryObservedV1{})
 
-			r.lane, r.competitor = tc.lane, tc.competitor
+			r.arm, r.lane, r.competitor = nil, tc.lane, tc.competitor
 			failure, err = r.check(t, false, nil, released)
 			logicalMDBXAssert(t, err == nil && failure == nil, "exact fit: %v", err)
 			spent, observed := r.coverageCost()
