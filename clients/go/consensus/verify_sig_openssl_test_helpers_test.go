@@ -314,19 +314,47 @@ func assertMissingModulesObserved(t *testing.T) {
 	}
 }
 
+const missingSectionConf = "config_diagnostics = 1\nopenssl_conf = missing_section\n"
+
+// bundleConfWithMissingDSO returns the bundle config with diagnostics off and
+// one more module, loaded after the providers, whose shared library is absent.
+func bundleConfWithMissingDSO(t *testing.T, conf, missingDSO string) string {
+	t.Helper()
+	body := string(mustVal[[]byte](t, "read "+conf)(os.ReadFile(conf)))
+	const algSection = "alg_section = algorithm_sect\n"
+	for _, edit := range [][2]string{
+		{"config_diagnostics = 1\n", "config_diagnostics = 0\n"},
+		{algSection, algSection + "unused_module = missing_dso\n"},
+	} {
+		if n := strings.Count(body, edit[0]); n != 1 {
+			t.Fatalf("%s contains %q %d times, want 1", conf, edit[0], n)
+		}
+		body = strings.Replace(body, edit[0], edit[1], 1)
+	}
+	return body + "\n[missing_dso]\npath = " + quoteOpenSSLConfValue(t, missingDSO) + "\n"
+}
+
+// bundleOwnedCtxEnv returns the only-mode environment of a child case. The
+// RUBIN_* paths name the working bundle; a failing case also sets both native
+// paths and breaks one of them.
 func bundleOwnedCtxEnv(t *testing.T, dir, name, conf, mods string) []string {
 	t.Helper()
+	env := []string{"RUBIN_OPENSSL_FIPS_MODE=only", "RUBIN_OPENSSL_CONF=" + conf, "RUBIN_OPENSSL_MODULES=" + mods}
 	switch name {
 	case "mode_only":
-		return []string{"RUBIN_OPENSSL_FIPS_MODE=only", "RUBIN_OPENSSL_CONF=" + conf, "RUBIN_OPENSSL_MODULES=" + mods}
+		return env
 	case "missing_openssl_conf", "mode_only_then_ready":
-		return []string{"RUBIN_OPENSSL_FIPS_MODE=only", "OPENSSL_CONF=" + ownedCtxPath(t, dir, "missing_openssl.cnf", ""), "OPENSSL_MODULES=" + mods}
+		conf = ownedCtxPath(t, dir, "missing_openssl.cnf", "")
 	case "missing_openssl_modules":
-		return []string{"RUBIN_OPENSSL_FIPS_MODE=only", "OPENSSL_CONF=" + conf, "OPENSSL_MODULES=" + ownedCtxPath(t, dir, "missing_ossl_modules", "")}
+		mods = ownedCtxPath(t, dir, "missing_ossl_modules", "")
+	case "only_missing_section":
+		conf = ownedCtxPath(t, dir, "only_missing_section.cnf", missingSectionConf)
+	case "only_missing_dso":
+		conf = ownedCtxPath(t, dir, "only_missing_dso.cnf", bundleConfWithMissingDSO(t, conf, ownedCtxPath(t, dir, "missing_only_module.so", "")))
 	default:
 		t.Fatalf("unknown bundle child case: %s", name)
-		return nil
 	}
+	return append(env, "OPENSSL_CONF="+conf, "OPENSSL_MODULES="+mods)
 }
 
 func assertConsensusCVU06(t *testing.T, fix cvU06Fixture) {
@@ -425,15 +453,15 @@ func assertOperatorInvalidThenReady(t *testing.T, wantMsg string, onConsensus fu
 func operatorBootstrapFailErr(t *testing.T, wantMsg string, cached bool) error {
 	t.Helper()
 	calls := wrapBootstrapCallCounter(t)
-	err1, bErr, err2 := mustKeypairFail(t), ensureOpenSSLBootstrap(), mustKeypairFail(t)
-	for _, err := range []error{err1, bErr, err2} {
+	err1, err2, bErr := mustKeypairFail(t), mustKeypairFail(t), ensureOpenSSLBootstrap()
+	for _, err := range []error{err1, err2, bErr} {
 		mustTxErrorCause(t, err, TX_ERR_PARSE, wantMsg, TxErrorCauseUnspecified)
 	}
 	wantCalls := 0
 	if cached {
 		wantCalls = 1
-		assertSameTxError(t, "cached bootstrap ensureOpenSSLBootstrap", bErr, err1)
 		assertSameTxError(t, "cached bootstrap repeat keypair", err2, err1)
+		assertSameTxError(t, "cached bootstrap ensureOpenSSLBootstrap", bErr, err1)
 	}
 	if *calls != wantCalls {
 		t.Fatalf("operator bootstrap fail calls=%d, want %d", *calls, wantCalls)
