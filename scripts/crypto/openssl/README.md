@@ -49,13 +49,23 @@ RUBIN_OPENSSL_FIPS_MODE=only \
 scripts/dev-env.sh -- scripts/crypto/openssl/fips-preflight.sh
 ```
 
-Runtime enforcement in `RUBIN_OPENSSL_FIPS_MODE=only`:
+Runtime behavior of `RUBIN_OPENSSL_FIPS_MODE`:
 
-- `scripts/dev-env.sh -- <cmd>` now runs the same preflight automatically and hard-fails when
-  `provider=fips`/required native PQ signatures (ML-DSA) are unavailable.
-- In-process bootstrap is enforced once per process in both Go and Rust consensus verify paths
-  (`OPENSSL_CONF`/`OPENSSL_MODULES` from `RUBIN_OPENSSL_*` are applied before provider checks).
-- Temporary bypass (for bootstrap/debug only): set `RUBIN_OPENSSL_SKIP_FIPS_GUARD=1`.
+- Operator keys: Go checks the mode before key generation and signing, Rust before key generation.
+  - Unset, empty or `off` skips the optional OpenSSL bootstrap.
+  - `ready` asks OpenSSL to load its configuration but does not require FIPS.
+  - `only` must load the `fips` provider, set `fips=yes` as the default property and fetch
+    ML-DSA-87 from that provider. Otherwise the operation fails.
+- Wrapper: when the value is exactly `only`, `scripts/dev-env.sh -- <cmd>` first runs
+  `scripts/crypto/openssl/fips-preflight.sh` and does not start `<cmd>` if it fails. If `<cmd>` is
+  that script, it runs only once. For bootstrap or debugging, `RUBIN_OPENSSL_SKIP_FIPS_GUARD=1`
+  skips this wrapper check only, not the client checks above.
+- Consensus verification: neither the Go nor the Rust path reads `RUBIN_OPENSSL_FIPS_MODE`, so the
+  mode does not tell you which provider verifies incoming signatures.
+
+A passing preflight in `only` mode shows that the `fips` provider loads and ML-DSA is visible.
+Neither that, successful signing nor a green `fips-only-nightly` run proves that consensus uses the
+FIPS provider or that the deployment is FIPS certified.
 
 ## Thread-safety assumptions (verify/sign paths)
 
