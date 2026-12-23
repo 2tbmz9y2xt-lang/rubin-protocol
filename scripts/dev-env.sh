@@ -20,7 +20,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # Go-only profile usage: scripts/dev-env.sh --go -- <command> [args...]
-# Clear an inherited profile before adapting the leading --go prefix.
+# Clear inherited profile variables and RUBIN_DEV_ENV_FIPS_MODE before adapting the leading --go prefix.
 unset RUBIN_GO_ONLY RUBIN_DEV_ENV_PROFILE RUBIN_DEV_ENV_FIPS_MODE
 RUBIN_DEV_ENV_PROFILE="dual"
 if [[ "${1:-}" == "--go" ]]; then

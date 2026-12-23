@@ -3,7 +3,7 @@ set -euo pipefail
 [[ "$(id -u)" != "0" ]] || { echo "FAIL: go_ci_env_test.sh requires a non-root user (rerun with uid != 0)" >&2; exit 1; }
 
 # Behavioral tests for scripts/dev-env.sh Go-only profile selection and dispatch.
-# With --fips-mode run only the RUBIN_OPENSSL_FIPS_MODE tests of dev-env.sh and fips-preflight.sh.
+# With --fips-mode run only test_fips_mode_spellings and test_fips_only_guard_blocks_then_dispatches_and_bypasses_self.
 if [[ $# -gt 1 || ( $# -eq 1 && "$1" != "--fips-mode" ) ]]; then echo "usage: go_ci_env_test.sh [--fips-mode]" >&2; exit 2; fi
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -385,22 +385,30 @@ test_fips_mode_spellings() {
   check_mode_off "whitespace mode" "RUBIN_OPENSSL_FIPS_MODE=${unicode_space}"
   check_mode_off "off" "RUBIN_OPENSSL_FIPS_MODE=off"
   check_mode_off "U+0020 padded OFF" "RUBIN_OPENSSL_FIPS_MODE= OFF "
+  # Both sides hold the 25 code points twice, so one trim pass over the list leaves part of them.
+  check_mode_off "doubly padded OFF" "RUBIN_OPENSSL_FIPS_MODE=${unicode_space}${unicode_space}OFF${unicode_space}${unicode_space}"
 
   check_mode_ready "ready" "ready"
   check_mode_ready "U+0020 padded ReAdY" " ReAdY "
+  run_fips_wrapper "${HOST_OPENSSL_PREFIX}" "RUBIN_OPENSSL_FIPS_MODE=ready" "LC_ALL=POSIX" "${DEV_ENV}" --go -- bash -c 'printf "conf=%s lc_all=%s\n" "${OPENSSL_CONF-unset}" "${LC_ALL-unset}"'
+  check assert_eq "${LAST_RC}" "0" "ready without overrides exit status"
+  check assert_eq "${LAST_OUT}" "conf=unset lc_all=POSIX" "ready without overrides child environment"
 
   check_unguarded_child "skipped guard for padded OnLy" "RUBIN_OPENSSL_FIPS_MODE= OnLy " "RUBIN_OPENSSL_SKIP_FIPS_GUARD=1"
   run_fips_wrapper "${HOST_OPENSSL_PREFIX}" "${FIPS_UNUSABLE[@]}" "RUBIN_OPENSSL_FIPS_MODE= OnLy " "RUBIN_OPENSSL_SKIP_FIPS_GUARD=1" "${DEV_ENV}" --go -- "${FIPS_PREFLIGHT}"
   check assert_eq "${LAST_RC}" "1" "requested preflight with skipped guard exit status"
   check assert_contains "${LAST_ERR}" "ERROR: OpenSSL cannot load provider=fips" "requested preflight with skipped guard stderr"
 
-  # The recorder sees the probes of a valid mode in both entrypoints before an empty record counts.
+  # The recorder sees the version probe of mode off in the preflight and the wrapper summary before an empty record counts.
   run_fips_preflight "${FIPS_PROBE_PREFIX}" "${FIPS_UNUSABLE[@]}" "RUBIN_OPENSSL_FIPS_MODE=off"
   check assert_eq "$(count_probes "version -a")" "1" "recorded standalone version probe"
   run_fips_wrapper "${FIPS_PROBE_PREFIX}" "${FIPS_UNUSABLE[@]}" "RUBIN_OPENSSL_FIPS_MODE=off" "${DEV_ENV}"
   check assert_eq "$(count_probes "version")" "1" "recorded summary version probe"
   check_invalid_mode "strict" "strict"
   check_invalid_mode "on ly" "on ly"
+  run_fips_wrapper "${TMP_ROOT}/missing-openssl-prefix" "RUBIN_OPENSSL_FIPS_MODE=strict" "${DEV_ENV}" --go -- "${RECORDER}" "${FIPS_CHILD_LOG}"
+  check assert_file_absent "${FIPS_CHILD_LOG}" "strict with unusable prefix child dispatch"
+  check_mode_refused "strict with unusable prefix"
 
   (( FIPS_MISMATCHES == 0 )) || fail "FIPS mode mismatches: ${FIPS_MISMATCHES}"
 }
