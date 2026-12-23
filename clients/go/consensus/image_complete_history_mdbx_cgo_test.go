@@ -2206,22 +2206,29 @@ func newHistoryRead(w *historyTestWorld, ceilings historyBudget) *historyRun {
 	return r
 }
 
-// closing closes the source at the first callback that sees spent, the balance of a failed call. That is too late to replace the failure.
-func (r *historyRun) closing(spent historyBudget) *historyRun {
-	r.hook = func(string) { r.revoked = r.revoked || r.alias.Spent() == spent }
+// stopping cancels the context, ends the time and closes the source at the first callback that finds the call late.
+func (r *historyRun) stopping(late func() bool) *historyRun {
+	r.hook = func(string) {
+		if late() {
+			r.err, r.now, r.revoked = context.Canceled, historyDeadline, true
+		}
+	}
 	return r
 }
 
-// closingAfter closes the source once a call has made checks live checks at the balance spent, or all that a whole call makes before its next debit.
-// That is too late to replace a refusal at this place.
+// closing stops the call at the first callback that sees spent, the balance of a failed call. That is too late to replace the failure.
+func (r *historyRun) closing(spent historyBudget) *historyRun {
+	return r.stopping(func() bool { return r.alias.Spent() == spent })
+}
+
+// closingAfter stops the call after checks live checks at the balance spent, or after all that a whole call makes before its next debit.
 func (r *historyRun) closingAfter(t *testing.T, spent historyBudget, checks int) *historyRun {
 	whole, seen := newHistoryRead(r.w, historyGenerousBudget()), map[historyBudget][]int{}
 	whole.hook = func(string) { at := whole.alias.Spent(); seen[at] = append(seen[at], len(whole.calls)) }
 	_, _ = whole.verify(t, nil, nil)
-	check := len(seen[historyPoints(1)]) / 2 // callbacks of one live check: two lie between two point reads
-	last := seen[spent][min(checks*check, len(seen[spent])-1)]
-	r.hook = func(string) { r.revoked = r.revoked || len(r.calls) > last }
-	return r
+	checks *= len(seen[historyPoints(1)]) / 2 // two checks lie between two point reads, and the first incarnation precedes all checks
+	last := seen[spent][min(checks-min(1, int(spent.Work)), len(seen[spent])-1)]
+	return r.stopping(func() bool { return len(r.calls) > last })
 }
 
 // historyPoint is the expected location of one stored row. A rank 0 row has only its key.
