@@ -85,7 +85,7 @@ type (
 	ImageCompleteHistoryGrantV1 struct{ state *imageHistoryGrantState }
 	// ImageCompletePlanInputV1 is the protected input of one attempt on ORIGINAL OLD. Reader and the Account pointer from WithOperation belong to one planner call.
 	// The caller keeps the input and its referents live, and holds their bytes and those of the detached entry facts on Account, through last use.
-	// OpeningConfig is the one that opened the store. A wrong one, like a wrong OuterIntent, TerminalSummary or Source, can be reported as damage of the store.
+	// OpeningConfig opened the store, and the store had an authority. A wrong fact here, as in OuterIntent, TerminalSummary or Source, can be reported as damage.
 	ImageCompletePlanInputV1 struct {
 		Reader           *mdbx.Reader
 		Account          *mdbx.OperationAccount
@@ -795,6 +795,7 @@ type (
 		fact    ImageCompleteHeaderFactV1 // last bound header
 		below   [40]byte                  // work of the header bound before fact
 		failure *imageHistoryFailure
+		damaged bool // the refused authority keeps a bad carrier, or the summary proves its checkpoint wrong
 	}
 )
 
@@ -819,14 +820,14 @@ func (in *ImageCompletePlanInputV1) CheckHistoryMDBX(ctx context.Context) (Image
 	return receipt, nil, nil
 }
 
-// MatchesScope reports whether the live receipt was issued for the Reader, opening configuration, database, account, grant, attempt, generations and
-// source incarnation of in. It does not compare the intents, the base work, the summary and the limits.
+// MatchesScope reports whether the live receipt was issued for the Reader, opening configuration, database, account, grant, attempt, expected original and
+// source incarnation of in. It compares no outer intent, summary or limits and observes no deadline. For PRUNED no header has proved the base work.
 func (c ImageCompleteHistoryCoverageV1) MatchesScope(in *ImageCompletePlanInputV1) bool {
 	return in != nil && c.matches(func(s *imageHistoryScope) bool {
 		source := in.Source
 		return imageHistoryPresent(source) && source.GuardCurrentV1() && source.IncarnationV1() == s.incarnation && allImageChecks(
 			in.Reader == s.facts.Reader, in.Account == s.facts.Account, in.Grant == s.facts.Grant, in.DatabaseID == s.facts.DatabaseID,
-			in.OpeningConfig == s.facts.OpeningConfig, in.ExpectedOriginal.Destination == s.facts.ExpectedOriginal.Destination,
+			in.OpeningConfig == s.facts.OpeningConfig, in.ExpectedOriginal == s.facts.ExpectedOriginal,
 			validImageHistoryAttempt(in.Attempt)) && in.Attempt == s.facts.Attempt
 	})
 }
@@ -844,17 +845,19 @@ func (c ImageCompleteHistoryCoverageV1) expire() bool {
 	return c.use != nil && c.use.scope.Swap(nil) != nil
 }
 
-// matches reports whether the receipt is live and accept takes its entry scope. The account, the grant and the use are read after the last callback.
+// matches reports whether the receipt is live and accept takes its entry scope. An ended Reader ends the match before the first callback. The Reader, the
+// account, the grant and the use are read after the last one.
 func (c ImageCompleteHistoryCoverageV1) matches(accept func(*imageHistoryScope) bool) bool {
 	if c.use == nil {
 		return false
 	}
 	s := c.use.scope.Load()
-	if s == nil || s.guarded() != nil {
-		return false
+	reads := func() bool {
+		same, err := s.facts.Reader.MatchesTreeDatabaseIDV1(s.facts.DatabaseID)
+		return err == nil && same
 	}
-	_, err := s.facts.Reader.MatchesTreeDatabaseIDV1(s.facts.DatabaseID)
-	return err == nil && accept(s) && *s.facts.Account == s.account && s.facts.Grant.state == s.grant && c.use.scope.Load() == s
+	return s != nil && reads() && s.guarded() == nil && accept(s) && reads() &&
+		allImageChecks(*s.facts.Account == s.account, s.facts.Grant.state == s.grant, c.use.scope.Load() == s)
 }
 
 func (c *imageHistoryCheck) at(row imageHistoryRow, err error) error {
@@ -949,6 +952,10 @@ func (c *imageHistoryCheck) original() error {
 	row := imageHistoryControlRow(2)
 	return c.at(row, c.authority(uint64(len(c.tree.Progress.Payload)), func() (err error) {
 		c.stored, err = validateImageCompleteStored(c.tree, c.facts.OuterIntent)
+		if c.tree.SourceIntent != nil && !storedEnvelopePhaseOK(c.tree) { // a pending phase keeps the carrier of its installation
+			_, carrier := persistedImageCarrier(c.tree, c.facts.DatabaseID)
+			c.damaged = carrier != nil
+		}
 		if imageHistoryIdentityDue(err) && c.storedDatabase() != c.facts.DatabaseID {
 			f := row.damage(imageHistoryDatabaseID, nil)
 			f.status = err
@@ -972,15 +979,19 @@ func (c *imageHistoryCheck) storedDatabase() [32]byte {
 	return *(*imageorigin.Prefix)(c.tree.Progress.Payload).Destination()
 }
 
-// summary validates the terminal facts and defers only the refusal of a lawful short ARCHIVE prefix.
+// summary validates the terminal facts and defers only the refusal of a lawful short ARCHIVE prefix. It first admits the fold that judges a contradiction.
 func (c *imageHistoryCheck) summary() error {
-	short := ImageCompleteErrorV1{Kind: ImageCompleteFailureUnfinishedHistoryV1, Source: ImageCompleteSourceStoredCheckpointV1, Field: ImageCompleteFieldArchiveBodyCountV1}
-	return c.at(imageHistoryControlRow(2), c.terminal(func() error {
-		_, err := validateImageCompleteTerminal(c.stored, c.facts.ExpectedOriginal, c.facts.TerminalSummary)
-		if law, _ := any(err).(*ImageCompleteErrorV1); law != nil && *law == short {
-			c.short, err = err, nil
-		}
-		return err
+	fold := max(19, 121*min(imageHistoryMaxLevels, uint64(len(c.facts.TerminalSummary.Frontier.Levels))))
+	return c.at(imageHistoryControlRow(2), c.dispatch(ImageCompleteHistoryBudgetV1{HashBytes: fold}, true, func() error {
+		return c.terminal(func() error {
+			_, err := validateImageCompleteTerminal(c.stored, c.facts.ExpectedOriginal, c.facts.TerminalSummary)
+			law, _ := any(err).(*ImageCompleteErrorV1)
+			if law != nil && law.Kind == ImageCompleteFailureUnfinishedHistoryV1 {
+				c.short, err = err, nil
+			}
+			c.damaged = law != nil && imageHistoryDisproved(law.Field, c.stored, c.facts.ExpectedOriginal, c.facts.TerminalSummary)
+			return err
+		})
 	}))
 }
 
@@ -1049,19 +1060,21 @@ func (c *imageHistoryCheck) original148(height uint64) error {
 	return c.note(f.finish(err))
 }
 
-// binds checks one header against its own bytes, the header below it, the genesis, the pin and the base. Work grows from zero, so it is positive.
+// binds checks one header against its own bytes, the header below it, the genesis, the pin and the base. Its work is that of its target above the work below.
 func (c *imageHistoryCheck) binds(height uint64, fact ImageCompleteHeaderFactV1) bool {
 	original := c.facts.ExpectedOriginal
 	pins, base, work := original.Intent.Context, original.Intent.Base, fact.CumulativeChainwork
 	hash, hashErr := Initial148BlockHash(fact.RawHeader[:])
 	header, headerErr := ParseInitial148HeaderBytes(fact.RawHeader[:])
+	sum, workErr := WorkFromTarget(header.Target)
 	reached := bytes.Compare(work[:], original.BaseWork[:]) < 0
 	if height == base.Height {
 		reached = work == original.BaseWork && base == ImageBaseV1{Height: height, BlockHash: hash, UTXORoot: header.UtxoRoot}
 	}
 	return allImageChecks(hashErr == nil, headerErr == nil, fact.Height == height, hash == fact.Hash,
 		header.PrevBlockHash == fact.Parent, fact.Parent == c.fact.Hash, sameHashAtHeight(height, 0, hash, pins.GenesisHash),
-		sameHashAtHeight(height, pins.PinHeight, hash, pins.PinBlockHash), bytes.Compare(work[:], c.fact.CumulativeChainwork[:]) > 0, reached)
+		sameHashAtHeight(height, pins.PinHeight, hash, pins.PinBlockHash), workErr == nil, reached) &&
+		sum.Add(sum, new(big.Int).SetBytes(c.fact.CumulativeChainwork[:])).Cmp(new(big.Int).SetBytes(work[:])) == 0
 }
 
 // exhaust reads one target generation to its end. A row that belongs to no committed height is surplus.
@@ -1132,17 +1145,19 @@ func imageHistoryRefusedAs(kind imageHistoryRefusalKind) string {
 	}
 }
 
-// disqualified returns the disposition of a law refusal. A decoded authority of another phase or source is legal, so its refusal proves no damage.
+// disqualified returns the disposition of a law refusal. A decoded authority of another phase or source is legal, so its refusal alone proves no damage. A
+// refusal of the outer intent follows a decoded checkpoint, whose foreign database is damage whatever that intent is.
 func (c *imageHistoryCheck) disqualified(law *ImageCompleteErrorV1) string {
 	switch {
-	case law.Kind == ImageCompleteFailureInvalidStoredV1 && law.Field != ImageCompleteFieldPhaseLifecycleV1:
+	case c.damaged, law.Kind == ImageCompleteFailureInvalidStoredV1 && law.Field != ImageCompleteFieldPhaseLifecycleV1,
+		law.Source == ImageCompleteSourceOuterIntentV1 && c.storedDatabase() != c.facts.DatabaseID:
 		return imageHistoryIntegrity
 	case law.Kind == ImageCompleteFailureInvalidExpectedV1:
 		return imageHistoryLocalInvariant
 	case law.Source == ImageCompleteSourceOuterIntentV1:
 		return c.outerDisposition()
 	case law.Kind == ImageCompleteFailureContradictionV1:
-		return imageHistoryFactDisposition(law.Field, c.stored, c.facts.TerminalSummary)
+		return imageHistoryLocalInvariant
 	default:
 		return imageHistoryRecoveryArtifact
 	}
@@ -1152,8 +1167,6 @@ func (c *imageHistoryCheck) disqualified(law *ImageCompleteErrorV1) string {
 func (c *imageHistoryCheck) outerDisposition() string {
 	outer := c.facts.OuterIntent
 	switch {
-	case c.storedDatabase() != c.facts.DatabaseID:
-		return imageHistoryIntegrity
 	case outer != nil && outer.DatabaseID != c.facts.DatabaseID:
 		return imageHistoryLocalInvariant
 	case outer == nil || c.tree.SourceIntent != nil:
@@ -1163,16 +1176,18 @@ func (c *imageHistoryCheck) outerDisposition() string {
 	}
 }
 
-// imageHistoryFactDisposition blames the store only for a count, size, last key and frontier with which its checkpoint would still be valid: they keep the
-// size bound of the base and fold to its root. A summary of this root that does not fold to it contradicts itself. The unused supply Work pays for the fold.
-func imageHistoryFactDisposition(field ImageCompleteFieldV1, checkpoint ImageCheckpointV1, summary ImageCompleteTerminalSummaryV1) string {
+// imageHistoryDisproved blames the store only if the law would accept its checkpoint with the count, size, last key and frontier of the summary: they keep the
+// size bound of the base, fold to its root and fit the top and the supply. A summary that contradicts itself proves nothing. The caller has admitted both costs.
+func imageHistoryDisproved(field ImageCompleteFieldV1, checkpoint ImageCheckpointV1, original ImageCompleteExpectedOriginalV1, summary ImageCompleteTerminalSummaryV1) bool {
 	stored := []ImageCompleteFieldV1{ImageCompleteFieldEntryCountV1, ImageCompleteFieldLogicalBytesV1, ImageCompleteFieldLastKeyV1, ImageCompleteFieldFrontierV1}
 	// The stored frontier folds to this root too. If it goes deeper, or the store is empty, the leaf digest of the summary cannot be that of an entry.
 	deeper := checkpoint.EntryCount == 0 || len(checkpoint.Frontier.Levels) > len(summary.Frontier.Levels)
 	checkpoint.EntryCount, checkpoint.LogicalBytes = summary.EntryCount, summary.LogicalBytes
 	checkpoint.LastKey, checkpoint.Frontier = summary.LastKey, summary.Frontier
-	if summary.UTXORoot == checkpoint.OriginalSourceIntent.Base.UTXORoot && !deeper && slices.Contains(stored, field) && validImageCheckpointFrontier(checkpoint) {
-		return imageHistoryIntegrity
+	if deeper || !slices.Contains(stored, field) || !validImageCheckpointFrontier(checkpoint) {
+		return false
 	}
-	return imageHistoryLocalInvariant
+	_, err := validateImageCompleteTerminal(checkpoint, original, summary)
+	law, _ := any(err).(*ImageCompleteErrorV1)
+	return law == nil || law.Kind == ImageCompleteFailureUnfinishedHistoryV1
 }

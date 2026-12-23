@@ -1172,11 +1172,8 @@ func imageMethod(pkg *types.Package, receiver, name string) *types.Func {
 	if owner == nil {
 		return nil
 	}
-	selection := types.NewMethodSet(types.NewPointer(owner.Type())).Lookup(pkg, name)
-	if selection == nil {
-		return nil
-	}
-	target, _ := selection.Obj().(*types.Func)
+	obj, _, _ := types.LookupFieldOrMethod(owner.Type(), true, pkg, name)
+	target, _ := obj.(*types.Func)
 	return target
 }
 
@@ -1192,10 +1189,9 @@ func (c *imageMethodCensus) add(files []*ast.File, info *types.Info) {
 			if !ok || selector.Sel.Name != c.target.Name() {
 				continue
 			}
-			if id, named := selector.X.(*ast.Ident); named {
-				if _, qualified := info.Uses[id].(*types.PkgName); qualified { // a package has no methods
-					continue
-				}
+			id, _ := selector.X.(*ast.Ident)
+			if _, qualified := info.Uses[id].(*types.PkgName); qualified { // a package has no methods
+				continue
 			}
 			c.sites[selector] = info.Selections[selector]
 			c.order = append(c.order, selector)

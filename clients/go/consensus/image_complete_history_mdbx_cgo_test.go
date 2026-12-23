@@ -223,17 +223,14 @@ func newHistorySpecWorld(t *testing.T, tag byte, spec historyWorldSpec) *history
 		cfg:  mdbx.ConfigV1{Lower: 1 << 20, Now: 2 << 20, Upper: 256 << 20, Growth: 1 << 20, Shrink: 2 << 20, PageSize: 4096, MaxReaders: 492},
 	}
 	tipHeight := uint64(15_840)
-	if spec.genesisBase || spec.foreignRoot {
-		tipHeight = 15_120
-	}
-	switch {
-	case spec.genesisBase:
-		w.entries = buildImageCompleteGenesisEntries(t)
-	case spec.foreignRoot:
-		created := testP2PKEntry(Outpoint{Txid: testHashByte(1)}, SUITE_ID_ML_DSA_87, 10, 0, false)
-		w.entries = buildImageCompleteEntryFixture(t, []UTXOImageEntry{created})
-	default:
+	if spec.genesisBase {
+		w.entries, tipHeight = buildImageCompleteGenesisEntries(t), 15_120
+	} else {
 		w.entries = buildImageCompleteEntries(t, spec.count)
+	}
+	if spec.foreignRoot {
+		created := testP2PKEntry(Outpoint{Txid: testHashByte(1)}, SUITE_ID_ML_DSA_87, 10, 0, false)
+		w.entries, tipHeight = buildImageCompleteEntryFixture(t, []UTXOImageEntry{created}), 15_120
 	}
 	w.buildPath(t, tipHeight, spec.large)
 	var err error
@@ -254,7 +251,7 @@ func newHistorySpecWorld(t *testing.T, tag byte, spec historyWorldSpec) *history
 	return w
 }
 
-// buildPath builds the header path to tipHeight. A large path has a body of two windows at height 1 and work past 64 bits whose low part falls.
+// buildPath builds the header path to tipHeight. A large path has a two-transaction block of 65537 bytes and another UTXO root at height 1.
 func (w *historyTestWorld) buildPath(t *testing.T, tipHeight uint64, large bool) {
 	t.Helper()
 	w.path = buildImageCompletePath(t, tipHeight, w.entries.root)
@@ -280,11 +277,10 @@ func (w *historyTestWorld) buildPath(t *testing.T, tipHeight uint64, large bool)
 		}
 		hash, hashErr := Initial148BlockHash(raw)
 		logicalMDBXAssert(t, hashErr == nil && Initial148PowCheck(raw, first.Target) == nil, "header %d: %v", height, hashErr)
-		work := imageCompleteWork40FromUint64(height + 1)
-		if large {
-			work = [40]byte(slices.Concat(work[8:], binary.BigEndian.AppendUint64(nil, ^height)))
-		}
-		w.facts = append(w.facts, ImageCompleteHeaderFactV1{Height: height, Hash: hash, Parent: parent, CumulativeChainwork: work, RawHeader: [mdbx.Initial148HeaderBytes]byte(raw)})
+		w.facts = append(w.facts, ImageCompleteHeaderFactV1{
+			Height: height, Hash: hash, Parent: parent,
+			CumulativeChainwork: imageCompleteWork40FromUint64(height + 1), RawHeader: [mdbx.Initial148HeaderBytes]byte(raw),
+		})
 		parent = hash
 	}
 	base, tip := w.facts[w.path.baseHeight], w.facts[tipHeight]
@@ -292,47 +288,25 @@ func (w *historyTestWorld) buildPath(t *testing.T, tipHeight uint64, large bool)
 		w.path.pinHash100 = initial148Array(t, "a47892f2740a4daed9302a981c56977afc95d5a69e885d665ce7a7a7dba71035")
 		w.path.baseHash = initial148Array(t, "f5f14d98e297d71e8f7b3bb629522db292a4f7ea93891c9ade9f7574bb96bbb5")
 		w.path.tipHash = initial148Array(t, "16df6d64a222953a073b3163c5e2643dc18ac65e6021b8de4f9b9cdef1009fd3")
-		w.path.baseWork, w.path.tipWork = base.CumulativeChainwork, tip.CumulativeChainwork
 	}
 	logicalMDBXAssert(t, w.facts[0].Hash == w.path.genesisHash && w.facts[100].Hash == w.path.pinHash100, "path genesis and pin")
 	logicalMDBXAssert(t, base.Hash == w.path.baseHash && base.CumulativeChainwork == w.path.baseWork, "path base")
 	logicalMDBXAssert(t, tip.Hash == w.path.tipHash && tip.CumulativeChainwork == w.path.tipWork, "path tip")
 }
 
-func (w *historyTestWorld) enter(t *testing.T, version uint64, decision ImageEntryDecisionV1) (entry ImageEntryOutcomeV1) {
-	t.Helper()
-	err := w.owner.WithOperation(mdbx.LaneOperation, func(account *mdbx.OperationAccount) error {
-		entry = EnterImageMDBX(context.Background(), w.store, account, &imageEntryView{version: version}, imageEntryOwnerConfig(&w.intent, version, w.intent.Replacement))
-		return nil
-	})
-	logicalMDBXAssert(t, err == nil && entry.Err == nil && entry.Truth == mdbx.CommitTruthNew && entry.Session.IsValid() && entry.Decision == decision, "entry: %v %+v", err, entry)
-	return entry
-}
-
-// drain converts the empty target pair, removes its counters and leaves the store at the state after a finished drain.
+// drain makes a first entry, converts its empty target pair, removes the counters and leaves the store at the state after a finished drain.
 func (w *historyTestWorld) drain(t *testing.T) {
 	t.Helper()
-	seeder := &imageEntryWorld{path: w.dir, cfg: w.cfg, dbID: w.dbID, store: w.store, owner: w.owner}
-	entered, _ := seeder.readAuthority(t)
-	err := w.owner.WithOperation(mdbx.LaneOperation, func(account *mdbx.OperationAccount) error {
-		truth, _, _, err := w.store.UpdateTreeV1(account, func(reader *mdbx.Reader) (mdbx.TreeOperationV1, error) {
-			plan, err := PlanReplayWholeTargetConversionMDBX(reader, ReplayTargetConversionInputV1{Reader: reader, Envelope: entered, Cause: ReplayTargetConversionTargetLocalV1})
-			if err != nil {
-				return mdbx.TreeOperationV1{}, err
-			}
-			return replayTreeOperation(plan)
-		})
-		logicalMDBXAssert(t, err == nil && truth == mdbx.CommitTruthNew, "conversion: %v %v", truth, err)
-		return nil
-	})
-	logicalMDBXAssert(t, err == nil, "conversion operation: %v", err)
-	drained, _ := seeder.readAuthority(t)
+	tree := &btWorld{s: w.store, owner: w.owner}
+	first := (&imageEntryWorld{store: w.store, owner: w.owner}).run(t, context.Background(), &imageEntryView{version: 5}, imageEntryOwnerConfig(&w.intent, 5, false), 0)
+	logicalMDBXAssert(t, first.Err == nil && first.Truth == mdbx.CommitTruthNew && first.Session.IsValid() && first.Decision == ImageEntryDecisionFirstInstallV1, "first entry: %+v", first)
+	converted := rtWholePlan(t, tree, rtWholeInput(rtEnvelope(t, tree), ReplayTargetConversionTargetLocalV1, nil), nil)
+	logicalMDBXAssert(t, converted.err == nil && converted.truth == mdbx.CommitTruthNew, "conversion: %v %v", converted.truth, converted.err)
+	drained, meta := rtEnvelope(t, tree), mdbx.TreeSchemaV1DBIs()[0]
 	logicalMDBXAssert(t, drained.Authority.Phase == mdbx.StoragePhasePruneGCV1, "converted authority: %+v", drained)
 	drained.Authority.Phase, drained.Authority.Lifecycle = mdbx.StoragePhaseNoneV1, mdbx.StorageLifecycleRecoveryRequiredV1
 	drained.Authority.PendingTargetProfile, drained.Authority.Cleanup = new(w.intent.Profile), nil
-	meta := mdbx.TreeSchemaV1DBIs()[0]
-	seeder.seedPair(t,
-		mdbx.Mutation{DBI: meta, Key: []byte{2}, BeforePresent: true, AfterKind: mdbx.AfterLiteral, Literal: logicalMDBXMust(drained.Encode())},
+	rtSet(t, tree, drained,
 		mdbx.Mutation{DBI: meta, Key: btMeta(0x10, 3), BeforePresent: true, AfterKind: mdbx.AfterAbsent},
 		mdbx.Mutation{DBI: meta, Key: btMeta(0x10, 4), BeforePresent: true, AfterKind: mdbx.AfterAbsent})
 }
@@ -343,14 +317,17 @@ func (w *historyTestWorld) importEntries(t *testing.T, spec historyWorldSpec) {
 	query := UTXOImageQuery{RequestID: 9, Height: base.Height, BlockHash: base.BlockHash, Root: base.UTXORoot, ByteLimit: 2_097_152}
 	raw, ok, reason := EncodeUTXOImageChunk(query, w.entries.entries, nil, nil, nil)
 	logicalMDBXAssert(t, ok, "encode chunk: %s", reason)
-	entry, pair := ImageEntryOutcomeV1{}, [2]uint64{3, 4}
+	decision, pair := ImageEntryDecisionFirstInstallV1, [2]uint64{3, 4}
 	if spec.drained {
-		w.enter(t, 5, ImageEntryDecisionFirstInstallV1)
 		w.drain(t)
-		entry, pair = w.enter(t, 7, ImageEntryDecisionRetryV1), [2]uint64{5, 6}
-	} else {
-		entry = w.enter(t, 7, ImageEntryDecisionFirstInstallV1)
+		decision, pair = ImageEntryDecisionRetryV1, [2]uint64{5, 6}
 	}
+	var entry ImageEntryOutcomeV1
+	err := w.owner.WithOperation(mdbx.LaneOperation, func(account *mdbx.OperationAccount) error {
+		entry = EnterImageMDBX(context.Background(), w.store, account, &imageEntryView{version: 7}, imageEntryOwnerConfig(&w.intent, 7, w.intent.Replacement))
+		return nil
+	})
+	logicalMDBXAssert(t, err == nil && entry.Err == nil && entry.Truth == mdbx.CommitTruthNew && entry.Session.IsValid() && entry.Decision == decision, "entry: %v %+v", err, entry)
 	if spec.entryOnly {
 		w.checkpoint = *entry.Checkpoint
 		return
@@ -362,7 +339,7 @@ func (w *historyTestWorld) importEntries(t *testing.T, spec historyWorldSpec) {
 		Expected: query, ReplyContext: w.intent.Context, ExpectedViewVersion: 7, Rotation: DefaultRotationProvider{},
 	}
 	var out ImageChunkOutcomeV1
-	err := w.owner.WithOperation(mdbx.LaneOperation, func(account *mdbx.OperationAccount) error {
+	err = w.owner.WithOperation(mdbx.LaneOperation, func(account *mdbx.OperationAccount) error {
 		out = AppendImageChunkMDBX(context.Background(), w.store, account, &imageEntryView{version: 7}, &cfg, chunkCommand, raw)
 		return nil
 	})
@@ -481,8 +458,8 @@ func (r *historyRun) attempt(t *testing.T, edit func(*historyInput), run func(*h
 	})
 }
 
-// update runs call with the edited input of r in a real UpdateImageV1 planner and returns the planner cause. intact reports an unchanged input.
-func (r *historyRun) update(t *testing.T, edit func(*historyInput), call func(in *historyInput, intact func(historyInput) bool) error) error {
+// update calls run with the edited input of r in a real UpdateImageV1 planner and returns the planner cause. intact reports an unchanged input.
+func (r *historyRun) update(t *testing.T, edit func(*historyInput), run func(in *historyInput, intact func(historyInput) bool) error) error {
 	t.Helper()
 	var result error
 	planner := func(account *mdbx.OperationAccount, reader *mdbx.Reader) error {
@@ -501,7 +478,7 @@ func (r *historyRun) update(t *testing.T, edit func(*historyInput), call func(in
 		if edit != nil {
 			edit(&in)
 		}
-		return call(&in, intact)
+		return run(&in, intact)
 	}
 	update := func(account *mdbx.OperationAccount) error {
 		var truth mdbx.CommitTruth
@@ -520,11 +497,11 @@ func (r *historyRun) update(t *testing.T, edit func(*historyInput), call func(in
 			}
 			return mdbx.TreeImagePublicationV1{}, errHistoryStop
 		}
-		publication := func() { truth, stage, index, err = r.w.store.UpdateImageV1(account, publish) }
+		call := func() { truth, stage, index, err = r.w.store.UpdateImageV1(account, publish) }
 		if r.arm != nil {
-			r.arm(publication)
+			r.arm(call)
 		} else {
-			publication()
+			call()
 		}
 		want := result
 		if want == nil {
@@ -1974,6 +1951,7 @@ func (r *historyRun) assertUsable(t *testing.T, op historyOp) {
 }
 
 type (
+	// historyStored is a closed store. Each open call returns an independent copy.
 	historyStored struct {
 		world    historyTestWorld
 		dat, lck []byte
@@ -2092,7 +2070,7 @@ func (w *historyTestWorld) publish(t *testing.T, height uint64) (before ImageChe
 			before, err = DecodeImageCheckpointV1(tree.Progress.Payload)
 			logicalMDBXAssert(t, err == nil, "decode checkpoint at %d: %v", height, err)
 			w.checkpoint.ArchiveBodyCount = new(height + 1)
-			w.authority, err = EncodeImageAuthorityEnvelopeV1(tree, w.checkpoint, true)
+			w.authority, err = EncodeImageAuthorityEnvelopeV1(tree, w.checkpoint, !w.intent.Replacement)
 			return mdbx.TreeImagePublicationV1{Tag: 3, Authority: w.authority, RecordLimit: 3, Replay: func(_ *mdbx.Reader, yield func(mdbx.TreeImageRecordV1) error) error {
 				for _, record := range records {
 					if err := yield(record); err != nil {
@@ -3080,10 +3058,10 @@ func historyPoints(count uint64) historyBudget {
 	return historyBudget{PointReads: count, Comparisons: count, Work: count}
 }
 
-// openingCosts lists the debits of the four controls, the authority, the supply and the checkpoint digest.
+// openingCosts lists the cost of the four controls, the authority, the terminal facts and the checkpoint digest.
 func (w *historyTestWorld) openingCosts() []historyBudget {
 	payload := uint64(len(logicalMDBXMust(w.checkpoint.Encode())))
-	return []historyBudget{historyPoints(4), {HashBytes: 242 * (payload / 34), Comparisons: 1, Work: 1}, {Work: 262_144}, {HashBytes: payload, Work: 1}}
+	return []historyBudget{historyPoints(4), {HashBytes: 242 * (payload / 34), Comparisons: 1, Work: 1}, {HashBytes: max(19, 121*uint64(len(w.entries.frontier.Levels))), Work: 262_144}, {HashBytes: payload, Work: 1}}
 }
 
 func (w *historyTestWorld) openingCost() historyBudget {
@@ -3145,18 +3123,15 @@ func (r *historyRun) coverageCost() (historyBudget, ImageCompleteHistoryObserved
 func assertHistoryCovered(t *testing.T, w *historyTestWorld, limits ImageCompleteHistoryLimitsV1, edit func(*historyInput)) (spent historyBudget, observed ImageCompleteHistoryObservedV1) {
 	t.Helper()
 	for range 2 {
-		r := newHistoryRead(w, historyGenerousBudget())
+		r, lookups := newHistoryRead(w, historyGenerousBudget()), uint64(0)
 		r.limits = limits
-		var heights, want []uint64
-		r.header = func(fact *ImageCompleteHeaderFactV1) { heights = append(heights, fact.Height) }
-		if committed := w.checkpoint.ArchiveBodyCount; committed != nil {
-			for height := range *committed {
-				want = append(want, height)
-			}
+		r.header = func(fact *ImageCompleteHeaderFactV1) {
+			logicalMDBXAssert(t, fact.Height == lookups, "lookup %d of height %d", lookups, fact.Height)
+			lookups++
 		}
-		failure, err := r.check(t, false, edit, nil)
-		logicalMDBXAssert(t, err == nil && failure == nil && slices.Equal(heights, want), "coverage: %v lookups=%d", err, len(heights))
+		r.accept(t, edit, nil)
 		spent, observed = r.coverageCost()
+		logicalMDBXAssert(t, lookups == spent.HeaderLookups, "coverage: lookups=%d", lookups)
 		r.assertSpent(t, spent, observed)
 	}
 	return spent, observed
@@ -3170,12 +3145,12 @@ func TestImageCompleteHistoryMDBXCoverage(t *testing.T) {
 		want     historyBudget
 		observed ImageCompleteHistoryObservedV1
 	}{
-		{"pruned_empty", historyWorldSpec{profile: mdbx.StorageProfilePrunedV1}, historyBudget{PointReads: 4, HashBytes: 4_421, Comparisons: 5, Work: 262_150}, ImageCompleteHistoryObservedV1{}},
-		{"pruned_one", historyWorldSpec{count: 1, profile: mdbx.StorageProfilePrunedV1}, historyBudget{PointReads: 4, HashBytes: 4_975, Comparisons: 5, Work: 262_150}, ImageCompleteHistoryObservedV1{}},
-		{"pruned_six", historyWorldSpec{count: 6, profile: mdbx.StorageProfilePrunedV1}, historyBudget{PointReads: 4, HashBytes: 6_087, Comparisons: 5, Work: 262_150}, ImageCompleteHistoryObservedV1{}},
-		{"pruned_genesis_base", historyWorldSpec{profile: mdbx.StorageProfilePrunedV1, genesisBase: true}, historyBudget{PointReads: 4, HashBytes: 4_975, Comparisons: 5, Work: 262_150}, ImageCompleteHistoryObservedV1{}},
+		{"pruned_empty", historyWorldSpec{profile: mdbx.StorageProfilePrunedV1}, historyBudget{PointReads: 4, HashBytes: 4_440, Comparisons: 5, Work: 262_150}, ImageCompleteHistoryObservedV1{}},
+		{"pruned_one", historyWorldSpec{count: 1, profile: mdbx.StorageProfilePrunedV1}, historyBudget{PointReads: 4, HashBytes: 4_994, Comparisons: 5, Work: 262_150}, ImageCompleteHistoryObservedV1{}},
+		{"pruned_six", historyWorldSpec{count: 6, profile: mdbx.StorageProfilePrunedV1}, historyBudget{PointReads: 4, HashBytes: 6_329, Comparisons: 5, Work: 262_150}, ImageCompleteHistoryObservedV1{}},
+		{"pruned_genesis_base", historyWorldSpec{profile: mdbx.StorageProfilePrunedV1, genesisBase: true}, historyBudget{PointReads: 4, HashBytes: 4_994, Comparisons: 5, Work: 262_150}, ImageCompleteHistoryObservedV1{}},
 		{"archive_genesis_base", historyWorldSpec{profile: mdbx.StorageProfileArchiveV1, genesisBase: true}, historyBudget{
-			PointReads: 13, RangePages: 4, CursorPulls: 8, HeaderLookups: 1, BodyVisits: 1, PageBytes: 336, BodyBytes: 298, HashBytes: 6_717, Comparisons: 18, Work: 262_173,
+			PointReads: 13, RangePages: 4, CursorPulls: 8, HeaderLookups: 1, BodyVisits: 1, PageBytes: 336, BodyBytes: 298, HashBytes: 6_736, Comparisons: 18, Work: 262_173,
 		}, ImageCompleteHistoryObservedV1{CompletedRows: 4, ObservedPulls: 8}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3192,7 +3167,7 @@ func TestImageCompleteHistoryMDBXCoverage(t *testing.T) {
 	small, large := newHistoryArchives(t, 0x65, false, 721)[721], newHistoryArchives(t, 0x66, true, 721)[721]
 	complete := historyBudget{
 		PointReads: 6_493, RangePages: 2_884, CursorPulls: 5_768, HeaderLookups: 721, BodyVisits: 721,
-		PageBytes: 242_256, BodyBytes: 214_858, HashBytes: 1_256_309, Comparisons: 9_378, Work: 278_733,
+		PageBytes: 242_256, BodyBytes: 214_858, HashBytes: 1_256_551, Comparisons: 9_378, Work: 278_733,
 	}
 	paged := func(pages, pulls, bytes, work uint64) historyBudget {
 		budget := complete
@@ -3200,7 +3175,7 @@ func TestImageCompleteHistoryMDBXCoverage(t *testing.T) {
 		return budget
 	}
 	wide := complete
-	wide.PointReads, wide.BodyBytes, wide.HashBytes, wide.Work = 6_494, 280_097, 1_995_563, 278_734
+	wide.PointReads, wide.BodyBytes, wide.HashBytes, wide.Work = 6_494, 280_097, 1_995_805, 278_734
 	for _, tc := range []struct {
 		name   string
 		stored *historyStored
@@ -3234,8 +3209,11 @@ func testHistoryLawCases(t *testing.T, w *historyTestWorld, cases []historyLawCa
 	t.Helper()
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			in, costs := newHistoryRead(w, historyGenerousBudget()).input(nil, nil), w.openingCosts()
+			tc.edit(&in) // the supplied levels set the price of the fold
+			costs[2].HashBytes = max(19, 121*uint64(min(288, len(in.TerminalSummary.Frontier.Levels))))
 			for range 2 {
-				spent := historySum(w.openingCosts()[:tc.paid]...)
+				spent := historySum(costs[:tc.paid]...)
 				r := newHistoryRead(w, historyGenerousBudget()).ending(t, spent, 0)
 				failure, err := r.check(t, false, tc.edit, nil)
 				assertHistoryLaw(t, failure, err, tc.want, tc.disposition)
@@ -3275,14 +3253,16 @@ func TestImageCompleteHistoryMDBXControls(t *testing.T) {
 			{"entry_of_empty_root", func(in *historyInput) {
 				in.TerminalSummary.EntryCount, in.TerminalSummary.LogicalBytes, in.TerminalSummary.LastKey = 1, 56, new([36]byte)
 				in.TerminalSummary.Frontier.LeafDigest = in.TerminalSummary.UTXORoot
+				in.TerminalSummary.Top = mdbx.TreeTopV1{Kind: mdbx.TreeTopLeafV1, Node: &mdbx.TreeNodeIDV1{Kind: mdbx.TreeNodeLeafV1, Depth: 288}}
 			}, conflict(ImageCompleteFieldEntryCountV1), "local invariant", 3},
 		})
 		testHistoryLawCases(t, newHistoryWorld(t, 0x70, 1, mdbx.StorageProfilePrunedV1, false), []historyLawCase{
 			{"other_image", func(in *historyInput) {
 				in.TerminalSummary.LogicalBytes, in.TerminalSummary.Frontier.LeafDigest, in.TerminalSummary.UTXORoot = 90, testHashByte(0x71), testHashByte(0x71)
 			}, conflict(ImageCompleteFieldLogicalBytesV1), "local invariant", 3},
-			{"key_of_one_entry", func(in *historyInput) { in.TerminalSummary.LastKey[35]++ }, conflict(ImageCompleteFieldLastKeyV1), "integrity", 3},
-			{"lower_key_of_one_entry", func(in *historyInput) { in.TerminalSummary.LastKey[0]-- }, conflict(ImageCompleteFieldLastKeyV1), "integrity", 3},
+			{"key_off_its_top", func(in *historyInput) { in.TerminalSummary.LastKey[35]++ }, conflict(ImageCompleteFieldLastKeyV1), "local invariant", 3},
+			{"key_of_one_entry", func(in *historyInput) { in.TerminalSummary.LastKey[35]++; in.TerminalSummary.Top.Node.RoutingKey[35]++ }, conflict(ImageCompleteFieldLastKeyV1), "integrity", 3},
+			{"lower_key_of_one_entry", func(in *historyInput) { in.TerminalSummary.LastKey[0]--; in.TerminalSummary.Top.Node.RoutingKey[0]-- }, conflict(ImageCompleteFieldLastKeyV1), "integrity", 3},
 			{"added_entry", func(in *historyInput) {
 				in.TerminalSummary.EntryCount, in.TerminalSummary.LogicalBytes = 2, 178
 				in.TerminalSummary.Frontier.Levels = []ImageFrontierLevelV1{{Depth: 7, Zero: mdbx.TreeChildV1{ID: mdbx.TreeNodeIDV1{Kind: mdbx.TreeNodeLeafV1, Depth: 288}}}}
@@ -3292,6 +3272,7 @@ func TestImageCompleteHistoryMDBXControls(t *testing.T) {
 	small := newHistoryArchives(t, 0x6a, false, 720, 721)
 	t.Run("protected_headers", func(t *testing.T) { testHistoryProtectedHeaders(t, small) })
 	t.Run("source_error", func(t *testing.T) { testHistorySourceError(t, small[720].open(t)) })
+	t.Run("wide_work", func(t *testing.T) { testHistoryWideWork(t, &small[720].world) })
 }
 
 func testHistoryDrainedPair(t *testing.T) {
@@ -3406,6 +3387,7 @@ func testHistoryValidators(t *testing.T, w *historyTestWorld) {
 		{"no_entries", func(in *historyInput) { in.TerminalSummary = ImageCompleteTerminalSummaryV1{UTXORoot: root} }, law(contradiction, summary, ImageCompleteFieldEntryCountV1, nil), local, 3},
 		{"one_entry", func(in *historyInput) {
 			in.TerminalSummary.EntryCount, in.TerminalSummary.LogicalBytes, in.TerminalSummary.Frontier = 1, 56, ImageFrontierStateV1{LeafDigest: root}
+			in.TerminalSummary.Top = mdbx.TreeTopV1{Kind: mdbx.TreeTopLeafV1, Node: &mdbx.TreeNodeIDV1{Kind: mdbx.TreeNodeLeafV1, Depth: 288, RoutingKey: *in.TerminalSummary.LastKey}}
 		}, law(contradiction, summary, ImageCompleteFieldEntryCountV1, nil), local, 3},
 		{"size_of_base", func(in *historyInput) { historySize(in, 62_399_255_030) }, law(contradiction, summary, ImageCompleteFieldEntryCountV1, nil), integrity, 3},
 		{"size_over_base", func(in *historyInput) { historySize(in, 62_399_255_031) }, law(contradiction, summary, ImageCompleteFieldEntryCountV1, nil), local, 3},
@@ -3451,41 +3433,30 @@ func testHistoryValidators(t *testing.T, w *historyTestWorld) {
 		edit := func(in *historyInput) { change(&in.ExpectedOriginal.Intent) }
 		cases = append(cases, historyLawCase{fmt.Sprintf("expected_field_%d", field), edit, law(contradiction, expected, field, nil), local, 2})
 	}
-	for _, tc := range cases {
-		if edit := tc.edit; tc.disposition == integrity { // the same conflict in the summary of another root is a fault of the caller
-			tc.name, tc.disposition = tc.name+"_and_root", local
-			tc.edit = func(in *historyInput) { edit(in); in.TerminalSummary.UTXORoot[0]++ }
-			cases = append(cases, tc)
+	for _, tc := range cases { // the same conflict in a summary that contradicts itself is a fault of the caller
+		for _, also := range cases {
+			if tc.disposition == integrity && slices.Contains([]string{"root", "top", "supply", "no_supply"}, also.name) {
+				cases = append(cases, historyLawCase{tc.name + "_and_" + also.name, func(in *historyInput) { tc.edit(in); also.edit(in) }, tc.want, local, tc.paid})
+			}
 		}
 	}
 	testHistoryLawCases(t, w, cases)
-}
-
-func historyChangedHeader(t *testing.T, fact *ImageCompleteHeaderFactV1, change func(*initial148BlockHead)) {
-	t.Helper()
-	header, err := ParseInitial148HeaderBytes(fact.RawHeader[:])
-	logicalMDBXAssert(t, err == nil, "parse header: %v", err)
-	head := initial148BlockHead{
-		version: header.Version, parent: header.PrevBlockHash, merkle: header.MerkleRoot, target: header.Target,
-		root: header.UtxoRoot, timestamp: header.Timestamp, nonce: header.Nonce,
-	}
-	change(&head)
-	fact.RawHeader = [mdbx.Initial148HeaderBytes]byte(initial148BlockHeaderBytes(head))
-	fact.Hash, err = Initial148BlockHash(fact.RawHeader[:])
-	logicalMDBXAssert(t, err == nil, "hash header: %v", err)
 }
 
 func testHistoryProtectedHeaders(t *testing.T, small map[uint64]*historyStored) {
 	foreign := newHistorySpecWorld(t, 0x6d, historyWorldSpec{profile: mdbx.StorageProfileArchiveV1, foreignRoot: true})
 	foreign.archive(t, 1)
 	work := imageCompleteWork40FromUint64
-	renonced := func(fact *ImageCompleteHeaderFactV1) {
-		historyChangedHeader(t, fact, func(head *initial148BlockHead) { head.nonce++ })
+	rehashed := func(fact *ImageCompleteHeaderFactV1, at int) {
+		var err error
+		fact.RawHeader[at]++
+		fact.Hash, err = Initial148BlockHash(fact.RawHeader[:])
+		logicalMDBXAssert(t, err == nil, "hash header: %v", err)
 	}
-	reparented := func(fact *ImageCompleteHeaderFactV1) {
-		historyChangedHeader(t, fact, func(head *initial148BlockHead) { head.parent[0]++ })
-	}
-	complete := small[721].open(t)
+	renonced := func(fact *ImageCompleteHeaderFactV1) { rehashed(fact, 140) }
+	reparented := func(fact *ImageCompleteHeaderFactV1) { rehashed(fact, 4) }
+	complete, early := small[721].open(t), small[721].open(t)
+	early.path.baseWork = work(720) // reached one height below the base
 	for _, tc := range []struct {
 		name    string
 		w       *historyTestWorld
@@ -3503,8 +3474,9 @@ func testHistoryProtectedHeaders(t *testing.T, small map[uint64]*historyStored) 
 		{"zero_work", complete, []uint64{0}, func(fact *ImageCompleteHeaderFactV1) { fact.CumulativeChainwork = work(0) }},
 		{"equal_work", complete, []uint64{2, 719}, func(fact *ImageCompleteHeaderFactV1) { fact.CumulativeChainwork = work(fact.Height) }},
 		{"declining_work", complete, []uint64{2, 719}, func(fact *ImageCompleteHeaderFactV1) { fact.CumulativeChainwork = work(fact.Height - 1) }},
-		{"base_work_below_base", complete, []uint64{5, 719}, func(fact *ImageCompleteHeaderFactV1) { fact.CumulativeChainwork = work(721) }},
-		{"work_above_base", complete, []uint64{5, 719, 720}, func(fact *ImageCompleteHeaderFactV1) { fact.CumulativeChainwork = work(722) }},
+		{"work_over_target", complete, []uint64{0, 5, 719, 720}, func(fact *ImageCompleteHeaderFactV1) { fact.CumulativeChainwork = work(fact.Height + 2) }},
+		{"work_under_target", complete, []uint64{5, 719}, func(fact *ImageCompleteHeaderFactV1) { rehashed(fact, 76) }},
+		{"base_work_below_base", early, []uint64{719}, func(*ImageCompleteHeaderFactV1) {}},
 		{"wide_work", complete, []uint64{5, 720}, func(fact *ImageCompleteHeaderFactV1) { fact.CumulativeChainwork[0] = 1 }},
 		{"base_hash", complete, []uint64{720}, renonced},
 		{"base_root", foreign, []uint64{0}, func(*ImageCompleteHeaderFactV1) {}},
@@ -3524,7 +3496,7 @@ func testHistoryProtectedHeaders(t *testing.T, small map[uint64]*historyStored) 
 			})
 		}
 	}
-	for hash, spent := range map[uint64]uint64{6_242: 6_095, 6_243: 6_243} {
+	for hash, spent := range map[uint64]uint64{6_484: 6_337, 6_485: 6_485} {
 		t.Run(fmt.Sprintf("funding/%d", hash), func(t *testing.T) {
 			w, lookup := small[720].open(t), historyBudget{HeaderLookups: 1, Work: 1}
 			ceilings := historyGenerousBudget()
@@ -3542,6 +3514,16 @@ func testHistoryProtectedHeaders(t *testing.T, small map[uint64]*historyStored) 
 			r.assertSpent(t, historySum(w.openingCost(), lookup), ImageCompleteHistoryObservedV1{})
 		})
 	}
+}
+
+// testHistoryWideWork binds a header with the work of one block on 2^319-1: every byte but the first falls to zero. No legal path of 721 blocks reaches it.
+func testHistoryWideWork(t *testing.T, w *historyTestWorld) {
+	c, next := &imageHistoryCheck{imageHistoryScope: new(imageHistoryScope), fact: w.facts[4]}, w.facts[5]
+	c.facts.ExpectedOriginal = ImageCompleteExpectedOriginalV1{Intent: w.intent, BaseWork: [40]byte{129}}
+	c.fact.CumulativeChainwork, next.CumulativeChainwork = [40]byte(append([]byte{127}, bytes.Repeat([]byte{255}, 39)...)), [40]byte{128}
+	logicalMDBXAssert(t, c.binds(5, next), "growing wide work is refused")
+	c.fact.CumulativeChainwork, next.CumulativeChainwork = next.CumulativeChainwork, c.fact.CumulativeChainwork
+	logicalMDBXAssert(t, !c.binds(5, next), "falling wide work is bound")
 }
 
 func testHistorySourceError(t *testing.T, w *historyTestWorld) {
@@ -3590,7 +3572,7 @@ func (w *historyTestWorld) callSteps(t *testing.T) (steps []historyCallStep) {
 		add(imageHistoryRow{key: []byte{key}}, historyPoints(1))
 	}
 	opening := w.openingCosts()
-	add(imageHistoryRow{key: []byte{2}}, opening[1:]...)
+	add(imageHistoryRow{key: []byte{2}}, opening[1], historyBudget{HashBytes: opening[2].HashBytes}, historyBudget{Work: opening[2].Work}, opening[3])
 	for height := range *w.checkpoint.ArchiveBodyCount {
 		add(imageHistoryRow{known: true, height: height}, historyBudget{HeaderLookups: 1, Work: 1}, historyBudget{HashBytes: 148, Comparisons: 1, Work: 1})
 		for i, rank := range []uint8{2, 2, 7, 7, 3} {
@@ -3633,7 +3615,7 @@ func testHistoryEveryDebit(t *testing.T, w *historyTestWorld) {
 			}
 			ceilings := historyGenerousBudget()
 			*ceilings.counters()[c] = short
-			for due, wrong := range map[int]func(*historyInput){len(steps): nil, 4: wrongOriginal, 5: wrongTerminal} { // the check that a debit funds comes after it
+			for due, wrong := range map[int]func(*historyInput){len(steps): nil, 4: wrongOriginal, 6: wrongTerminal} { // the check that a debit funds comes after it
 				if at > due {
 					continue
 				}
@@ -3649,7 +3631,10 @@ func testHistoryEveryDebit(t *testing.T, w *historyTestWorld) {
 		spent = historySum(spent, step.debit)
 	}
 	r := newHistoryRead(w, spent) // the exact sum is enough
-	if failure, err := r.verify(t, nil, nil); err != nil {
+	failure, err := r.verify(t, nil, nil)
+	if *w.checkpoint.ArchiveBodyCount > w.path.baseHeight {
+		logicalMDBXAssert(t, err == nil, "complete history at its exact sum: %v", err)
+	} else {
 		assertHistoryLaw(t, failure, err, historyShortPrefix(), "recovery artifact")
 	}
 	cost, observed := r.coverageCost()
@@ -3660,11 +3645,11 @@ func testHistoryEveryDebit(t *testing.T, w *historyTestWorld) {
 func TestImageCompleteHistoryMDBXUnfinished(t *testing.T) {
 	small, large := newHistoryArchives(t, 0x6e, false, 0, 720), newHistoryArchives(t, 0x6f, true, 2)
 	totals := map[uint64]historyBudget{
-		0: {PointReads: 4, RangePages: 4, CursorPulls: 8, PageBytes: 336, HashBytes: 6_095, Comparisons: 5, Work: 262_158},
-		2: {PointReads: 23, RangePages: 8, CursorPulls: 16, HeaderLookups: 2, BodyVisits: 2, PageBytes: 672, BodyBytes: 65_835, HashBytes: 748_817, Comparisons: 31, Work: 262_197},
+		0: {PointReads: 4, RangePages: 4, CursorPulls: 8, PageBytes: 336, HashBytes: 6_337, Comparisons: 5, Work: 262_158},
+		2: {PointReads: 23, RangePages: 8, CursorPulls: 16, HeaderLookups: 2, BodyVisits: 2, PageBytes: 672, BodyBytes: 65_835, HashBytes: 749_059, Comparisons: 31, Work: 262_197},
 		720: {
 			PointReads: 6_484, RangePages: 2_880, CursorPulls: 5_760, HeaderLookups: 720, BodyVisits: 720,
-			PageBytes: 241_920, BodyBytes: 214_560, HashBytes: 1_254_575, Comparisons: 9_365, Work: 278_710,
+			PageBytes: 241_920, BodyBytes: 214_560, HashBytes: 1_254_817, Comparisons: 9_365, Work: 278_710,
 		},
 	}
 	for count, stored := range map[uint64]*historyStored{0: small[0], 2: large[2], 720: small[720]} {
@@ -3749,7 +3734,7 @@ func testHistoryUnfinishedShortage(t *testing.T, small map[uint64]*historyStored
 
 func TestImageCompleteHistoryMDBXScope(t *testing.T) {
 	w := newHistoryWorld(t, 0x74, 6, mdbx.StorageProfilePrunedV1, false)
-	base := newHistoryPathWorld(t, 0x75, 1, mdbx.StorageProfileArchiveV1, true, false)
+	base := newHistoryWorld(t, 0x75, 1, mdbx.StorageProfileArchiveV1, true)
 	base.archive(t, 1)
 	small := newHistoryArchives(t, 0x76, false, 0, 720, 721)
 	t.Run("validator_order", func(t *testing.T) { testHistoryValidatorOrder(t, w, small[720].open(t)) })
@@ -3798,17 +3783,15 @@ func testHistoryOuterOwner(t *testing.T) {
 	const outer = ImageCompleteSourceOuterIntentV1
 	for _, mode := range []ImageReplacementModeV1{ImageReplacementEconomyV1, ImageReplacementRetainedOldV1} {
 		w := newHistorySpecWorld(t, 0x77, historyWorldSpec{count: 6, profile: mdbx.StorageProfilePrunedV1, mode: mode})
-		release := func(intent *ImageSourceIntentV1) { intent.Context.ReleasePinDigest = testHashByte(0x99) }
-		foreign := func(intent *ImageSourceIntentV1) { intent.DatabaseID[0]++ }
-		ordinary := func(in *ImageSourceIntentV1) { in.Replacement, in.ReplacementMode = false, ImageReplacementNoneV1 }
-		differs := func(change func(*ImageSourceIntentV1)) historyLaw {
-			return historyLawError(ImageCompleteFailureContradictionV1, outer, ImageCompleteFieldOuterIntentV1, historyOuterCause(t, w, change))
+		differs := func(name, disposition string, change func(*ImageSourceIntentV1)) historyLawCase {
+			law := historyLawError(ImageCompleteFailureContradictionV1, outer, ImageCompleteFieldOuterIntentV1, historyOuterCause(t, w, change))
+			return historyLawCase{fmt.Sprintf("%s_%d", name, mode), func(in *historyInput) { change(in.OuterIntent) }, law, disposition, 2}
 		}
 		testHistoryLawCases(t, w, []historyLawCase{
 			{fmt.Sprintf("absent_%d", mode), func(in *historyInput) { in.OuterIntent = nil }, historyLawError(ImageCompleteFailureMissingQualificationV1, outer, ImageCompleteFieldOuterIntentV1, nil), "recovery artifact", 2},
-			{fmt.Sprintf("other_release_%d", mode), func(in *historyInput) { release(in.OuterIntent) }, differs(release), "integrity", 2},
-			{fmt.Sprintf("other_database_%d", mode), func(in *historyInput) { foreign(in.OuterIntent) }, differs(foreign), "local invariant", 2},
-			{fmt.Sprintf("ordinary_%d", mode), func(in *historyInput) { ordinary(in.OuterIntent) }, differs(ordinary), "integrity", 2},
+			differs("other_release", "integrity", func(in *ImageSourceIntentV1) { in.Context.ReleasePinDigest = testHashByte(0x99) }),
+			differs("other_database", "local invariant", func(in *ImageSourceIntentV1) { in.DatabaseID[0]++ }),
+			differs("ordinary", "integrity", func(in *ImageSourceIntentV1) { in.Replacement, in.ReplacementMode = false, ImageReplacementNoneV1 }),
 		})
 	}
 }
@@ -4207,6 +4190,8 @@ func testHistoryReceiptScope(t *testing.T, w *historyTestWorld) {
 			"database":          func(other *historyInput) { other.DatabaseID[0]++ },
 			"opening_config":    func(other *historyInput) { other.OpeningConfig.MaxReaders++ },
 			"destination_store": func(other *historyInput) { other.ExpectedOriginal.Destination.DatabaseID[0]++ },
+			"base_work":         func(other *historyInput) { other.ExpectedOriginal.BaseWork[39]++ },
+			"release":           func(other *historyInput) { other.ExpectedOriginal.Intent.Context.ReleasePinDigest[0]++ },
 			"nil_source":        func(other *historyInput) { other.Source = nil },
 			"typed_nil_source":  func(other *historyInput) { other.Source = typedNil },
 			"incarnation":       func(other *historyInput) { other.Source = historyOtherSource{r} },
@@ -4227,7 +4212,8 @@ func testHistoryReceiptScope(t *testing.T, w *historyTestWorld) {
 		r.incarnation = 7
 		logicalMDBXAssert(t, !closed && receipt.MatchesScope(in) && receipt.MatchesCheckpoint(w.checkpoint), "closed source: match=%t", closed)
 	})
-	logicalMDBXAssert(t, !kept.MatchesScope(&original) && !kept.MatchesCheckpoint(w.checkpoint), "the receipt matches after its planner")
+	r.calls = nil
+	logicalMDBXAssert(t, !kept.MatchesScope(&original) && !kept.MatchesCheckpoint(w.checkpoint) && r.calls == nil, "the receipt matches or calls %v after its planner", r.calls)
 }
 
 func testHistoryReceiptCheckpoint(t *testing.T, pruned, archive *historyTestWorld) {
@@ -4319,12 +4305,16 @@ func testHistoryReplacedBinding(t *testing.T, w *historyTestWorld) {
 	prior.accept(t, func(in *historyInput) { in.Attempt = uint64(8) }, func(_ *historyInput, receipt historyReceipt) {
 		logicalMDBXAssert(t, receipt.expire(), "the prior receipt has no use")
 	})
+	ended := w.planner
 	for handle, replace := range map[string]func(*historyInput, *mdbx.OperationAccount, historyReceipt){
 		"grant":   func(in *historyInput, _ *mdbx.OperationAccount, _ historyReceipt) { *in.Grant = prior.alias },
 		"account": func(in *historyInput, other *mdbx.OperationAccount, _ historyReceipt) { *in.Account = *other },
 		"input":   func(in *historyInput, _ *mdbx.OperationAccount, _ historyReceipt) { in.DatabaseID[0]++ },
 		"source":  func(in *historyInput, _ *mdbx.OperationAccount, _ historyReceipt) { in.Source = nil },
 		"use":     func(_ *historyInput, _ *mdbx.OperationAccount, used historyReceipt) { used.expire() },
+		"reader": func(in *historyInput, _ *mdbx.OperationAccount, used historyReceipt) {
+			in.Reader, used.use.scope.Load().facts.Reader = ended, ended
+		},
 	} {
 		r := newHistoryRead(w, historyGenerousBudget())
 		r.accept(t, nil, func(in *historyInput, receipt historyReceipt) {
@@ -4347,6 +4337,7 @@ func testHistoryReplacedBinding(t *testing.T, w *historyTestWorld) {
 						}
 						matched := matches()
 						*in.Account, *in.Grant, in.DatabaseID, in.Source = account, saved, w.dbID, r
+						in.Reader, scope.facts.Reader = w.planner, w.planner
 						receipt.use.scope.Store(scope)
 						last = max(last, calls)
 						logicalMDBXAssert(t, matched == (at < 0 || handle == "input" && i == 1 || handle == "source" && (i == 1 || at > 2)) && last > 0, "check %d matches %t with the %s replaced at callback %d of %d", i, matched, handle, at, last)
