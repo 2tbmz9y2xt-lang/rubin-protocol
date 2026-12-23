@@ -5,6 +5,7 @@ package consensus
 import (
 	"bytes"
 	"context"
+	"crypto/sha3"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -12,8 +13,10 @@ import (
 	"reflect"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/imageorigin"
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx"
 )
 
@@ -146,6 +149,9 @@ type (
 		imageHistoryRow
 		imageHistoryVerdict
 		cause error
+
+		ordinal uint64 // position of a surplus row in its generation
+		status  error  // progress status of a checkpoint that names another database
 	}
 )
 
@@ -727,4 +733,433 @@ func (f *imageHistoryFailure) finish(err error) (failure *imageHistoryFailure, _
 		}
 	}
 	return failure, err
+}
+
+const (
+	imageHistoryInputContradiction = "input contradiction"
+	imageHistoryControlDamage      = "control damage"
+	imageHistoryQualification      = "qualification"
+	imageHistorySourceLookup       = "source lookup"
+
+	imageHistorySchemaVersion   = "schema version"
+	imageHistoryOpeningConfig   = "opening config"
+	imageHistoryDatabaseID      = "database id"
+	imageHistoryAuthority       = "tree authority"
+	imageHistoryProtectedHeader = "protected header"
+	imageHistoryIndexHash       = "index hash"
+	imageHistoryIndexParent     = "index parent"
+	imageHistoryIndexWork       = "index work"
+	imageHistoryOwnerHeight     = "owner height"
+	imageHistorySharedHeader    = "shared header"
+	imageHistorySurplusRow      = "surplus row"
+	imageHistoryRowCount        = "row count"
+
+	imageHistoryRecoveryArtifact = "recovery artifact"
+	imageHistoryLocalCanceled    = "local canceled"
+	imageHistoryStaleLocalPlan   = "stale local plan"
+)
+
+type (
+	// ImageCompleteHistoryFailureV1 is the evidence for the first refusal of CheckHistoryMDBX: its origin, location, disposition and exact cause.
+	ImageCompleteHistoryFailureV1 = imageHistoryFailure
+	// ImageCompleteHistoryCoverageV1 qualifies the opening controls and the committed history for one attempt inside its planner call.
+	// Copies share one use state. A zero, expired or detached value matches nothing (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+	ImageCompleteHistoryCoverageV1 struct{ use *imageHistoryCoverage }
+	imageHistoryCoverage           struct {
+		*imageHistoryScope
+		digest  [32]byte // of the encoded checkpoint
+		expired atomic.Bool
+	}
+	// imageHistoryCheck holds the results of the ordered checks of one attempt.
+	imageHistoryCheck struct {
+		*imageHistoryScope
+		config  []byte
+		tree    mdbx.TreeAuthorityV1
+		stored  ImageCheckpointV1
+		digest  [32]byte
+		short   error                     // refusal of a committed prefix below the base, returned after the prefix is verified
+		fact    ImageCompleteHeaderFactV1 // last bound header
+		failure *imageHistoryFailure
+	}
+)
+
+// CheckHistoryMDBX qualifies the stored controls 0x00, 0x01, 0x03 and 0x02 and, for ARCHIVE, the committed heights and index rows for one attempt
+// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8). It returns a live receipt only for complete coverage. A short committed prefix is refused as
+// unfinished history after its rows are verified. A refusal returns the zero receipt, the evidence and the exact first error, and keeps its debits.
+// The caller must not run another operation on the grant or the Reader until the call returns, and holds the bytes of the encoded configuration, the
+// decoded checkpoint, the evidence and the receipt on Account.
+func (in *ImageCompletePlanInputV1) CheckHistoryMDBX(ctx context.Context) (ImageCompleteHistoryCoverageV1, *ImageCompleteHistoryFailureV1, error) {
+	c := new(imageHistoryCheck)
+	err := imageHistorySteps(func() (err error) {
+		c.imageHistoryScope, err = enterImageHistory(ctx, in)
+		return err
+	}, c.opening, func() error { return c.hold(c.qualify) }, c.finished)
+	if err != nil {
+		if c.failure == nil {
+			_ = c.at(imageHistoryRow{}, err)
+		}
+		c.classify()
+		return ImageCompleteHistoryCoverageV1{}, c.failure, err
+	}
+	return ImageCompleteHistoryCoverageV1{use: &imageHistoryCoverage{imageHistoryScope: c.imageHistoryScope, digest: c.digest}}, nil, nil
+}
+
+// MatchesScope reports whether the live receipt was issued for the same Reader, account, grant, attempt, generations and guarded source as in.
+func (c ImageCompleteHistoryCoverageV1) MatchesScope(in *ImageCompletePlanInputV1) bool {
+	return in != nil && c.live() && c.use.protected(in.Source) && c.use.issuedFor(in)
+}
+
+// MatchesCheckpoint reports whether the live receipt was issued for exactly this checkpoint.
+func (c ImageCompleteHistoryCoverageV1) MatchesCheckpoint(checkpoint ImageCheckpointV1) bool {
+	raw, err := checkpoint.Encode()
+	return err == nil && c.live() && sha3.Sum256(raw) == c.use.digest
+}
+
+// expire ends the receipt and its copies. It returns true only for the first call.
+func (c ImageCompleteHistoryCoverageV1) expire() bool {
+	return c.use != nil && c.use.expired.CompareAndSwap(false, true)
+}
+
+func (c ImageCompleteHistoryCoverageV1) live() bool {
+	if c.use == nil || c.use.expired.Load() || c.use.guarded() != nil {
+		return false
+	}
+	_, err := c.use.facts.Reader.MatchesTreeDatabaseIDV1(c.use.facts.DatabaseID)
+	return err == nil
+}
+
+func (s *imageHistoryScope) protected(source ImageCompleteHistorySourceV1) bool {
+	return imageHistoryPresent(source) && source.GuardCurrentV1() && source.IncarnationV1() == s.incarnation
+}
+
+func (s *imageHistoryScope) issuedFor(in *ImageCompletePlanInputV1) bool {
+	if !allImageChecks(in.Reader == s.facts.Reader, in.Account == s.facts.Account, in.Grant == s.facts.Grant, validImageHistoryAttempt(in.Attempt)) {
+		return false
+	}
+	return allImageChecks(*in.Account == s.account, in.Grant.state == s.grant, in.Attempt == s.facts.Attempt,
+		in.ExpectedOriginal.Destination == s.facts.ExpectedOriginal.Destination)
+}
+
+// at keeps the evidence for an error of the scope, the law or a check at row.
+func (c *imageHistoryCheck) at(row imageHistoryRow, err error) error {
+	return c.note((&imageHistoryFailure{imageHistoryRow: row}).finish(err))
+}
+
+// note keeps the innermost evidence for the first error and returns the error as is.
+func (c *imageHistoryCheck) note(failure *imageHistoryFailure, err error) error {
+	if own, direct := any(err).(*imageHistoryFailure); direct && failure.origin == imageHistoryApplication {
+		failure = own
+	}
+	if c.failure == nil {
+		c.failure = failure
+	}
+	return err
+}
+
+// damage returns the failure of a stored row that contradicts the qualified facts.
+func (row imageHistoryRow) damage(field string, cause error) *imageHistoryFailure {
+	verdict := imageHistoryVerdict{imageHistorySharedDamage, field, imageHistoryIntegrity, imageHistoryNonLocalizable}
+	switch row.rank {
+	case 0:
+		verdict.origin = imageHistoryControlDamage
+	case 2, 7:
+		verdict.origin, verdict.localization = imageHistoryStoredRow, imageHistoryTargetIndex
+	}
+	return &imageHistoryFailure{imageHistoryRow: row, imageHistoryVerdict: verdict, cause: cause}
+}
+
+func imageHistoryContradiction(row imageHistoryRow, field string) *imageHistoryFailure {
+	verdict := imageHistoryVerdict{origin: imageHistoryInputContradiction, field: field, disposition: imageHistoryLocalInvariant}
+	return &imageHistoryFailure{imageHistoryRow: row, imageHistoryVerdict: verdict}
+}
+
+func imageHistoryControlRow(key byte) imageHistoryRow { return imageHistoryRow{key: []byte{key}} }
+
+// opening encodes the opening configuration and binds the Reader to the opening database before the temporary reservation.
+func (c *imageHistoryCheck) opening() (err error) {
+	if c.config, err = c.facts.OpeningConfig.Encode(); err != nil {
+		return refuseImageHistory(imageHistoryInvalidInput, err)
+	}
+	same, err := c.facts.Reader.MatchesTreeDatabaseIDV1(c.facts.DatabaseID)
+	if err != nil {
+		return refuseImageHistory(imageHistoryInvalidInput, err)
+	}
+	if !same {
+		return imageHistoryContradiction(imageHistoryRow{}, imageHistoryDatabaseID)
+	}
+	return nil
+}
+
+func (c *imageHistoryCheck) qualify() error {
+	return imageHistorySteps(c.controls, c.original, c.summary, c.digested, c.history)
+}
+
+// finished returns the deferred refusal of a verified short prefix.
+func (c *imageHistoryCheck) finished() error { return c.at(imageHistoryControlRow(2), c.short) }
+
+func (c *imageHistoryCheck) controls() error {
+	return imageHistorySteps(func() error {
+		return c.expect(imageHistoryControlRow(0), mdbx.TreeSchemaVersionValue(), imageHistorySchemaVersion)
+	}, func() error {
+		return c.expect(imageHistoryControlRow(1), c.config, imageHistoryOpeningConfig)
+	}, func() error {
+		return c.expect(imageHistoryControlRow(3), c.facts.DatabaseID[:], imageHistoryDatabaseID)
+	}, func() error {
+		row := imageHistoryControlRow(2)
+		return c.note(c.get(row, func(value []byte) (err error) {
+			if c.tree, err = mdbx.DecodeTreeAuthorityV1(value); err != nil {
+				return row.damage(imageHistoryAuthority, err)
+			}
+			return nil
+		}))
+	})
+}
+
+// expect reads one required row that must equal want. fields name its consecutive 32-byte parts, the last one also the rest.
+func (c *imageHistoryCheck) expect(row imageHistoryRow, want []byte, fields ...string) error {
+	return c.note(c.get(row, func(value []byte) error {
+		if bytes.Equal(value, want) {
+			return nil
+		}
+		part := 0
+		for part < len(fields)-1 && bytes.HasPrefix(value, want[:32*(part+1)]) {
+			part++
+		}
+		return row.damage(fields[part], nil)
+	}))
+}
+
+// original validates the stored checkpoint and compares it with the original facts under one debit.
+func (c *imageHistoryCheck) original() error {
+	row := imageHistoryControlRow(2)
+	return c.at(row, c.authority(uint64(len(c.tree.Progress.Payload)), func() (err error) {
+		c.stored, err = validateImageCompleteStored(c.tree, c.facts.OuterIntent)
+		if imageHistoryIdentityDue(err) && c.storedDatabase() != c.facts.DatabaseID {
+			f := row.damage(imageHistoryDatabaseID, nil)
+			f.status = err
+			return f
+		}
+		if err != nil {
+			return err
+		}
+		return validateImageCompleteOriginal(c.stored, c.facts.ExpectedOriginal)
+	}))
+}
+
+// imageHistoryIdentityDue reports whether the stored validator accepted the envelope and found at most a progress status.
+func imageHistoryIdentityDue(err error) bool {
+	law, _ := any(err).(*ImageCompleteErrorV1)
+	return err == nil || law.Kind == ImageCompleteFailureAlreadyCompleteV1 || law.Kind == ImageCompleteFailureUnfinishedEntryV1
+}
+
+// storedDatabase returns the database of a checkpoint payload that the stored validator has decoded.
+func (c *imageHistoryCheck) storedDatabase() [32]byte {
+	return *(*imageorigin.Prefix)(c.tree.Progress.Payload).Destination()
+}
+
+// summary validates the terminal facts and defers only the refusal of a lawful short ARCHIVE prefix.
+func (c *imageHistoryCheck) summary() error {
+	short := ImageCompleteErrorV1{Kind: ImageCompleteFailureUnfinishedHistoryV1, Source: ImageCompleteSourceStoredCheckpointV1, Field: ImageCompleteFieldArchiveBodyCountV1}
+	return c.at(imageHistoryControlRow(2), c.terminal(func() error {
+		_, err := validateImageCompleteTerminal(c.stored, c.facts.ExpectedOriginal, c.facts.TerminalSummary)
+		if law, _ := any(err).(*ImageCompleteErrorV1); law != nil && *law == short {
+			c.short, err = err, nil
+		}
+		return err
+	}))
+}
+
+func (c *imageHistoryCheck) digested() error {
+	payload := c.tree.Progress.Payload
+	return c.at(imageHistoryControlRow(2), c.checkpoint(uint64(len(payload)), func() error {
+		c.digest = sha3.Sum256(payload)
+		return nil
+	}))
+}
+
+// history verifies the committed heights in ascending order and then exhausts the four target generations. PRUNED has no committed history.
+func (c *imageHistoryCheck) history() error {
+	if c.stored.ArchiveBodyCount == nil {
+		return nil
+	}
+	committed := *c.stored.ArchiveBodyCount
+	for height := range committed {
+		if err := c.height(height); err != nil {
+			return err
+		}
+	}
+	return imageHistoryPairs(func(owner bool, role ImageSeedRoleV1) error { return c.exhaust(owner, role, committed) })
+}
+
+// imageHistoryPairs visits rank 2 and then rank 7, CURRENT before LAG, up to the first error.
+func imageHistoryPairs(visit func(owner bool, role ImageSeedRoleV1) error) error {
+	for _, owner := range []bool{false, true} {
+		for _, role := range []ImageSeedRoleV1{ImageSeedRoleCurrentV1, ImageSeedRoleLagV1} {
+			if err := visit(owner, role); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (c *imageHistoryCheck) height(height uint64) error {
+	return imageHistorySteps(func() error { return c.original148(height) }, func() error {
+		return imageHistoryPairs(func(owner bool, role ImageSeedRoleV1) error {
+			row := c.indexRow(owner, role, height, c.fact.Hash)
+			if owner {
+				return c.expect(row, mdbx.CanonicalOwnerValue(height), imageHistoryOwnerHeight)
+			}
+			want := mdbx.ChainValue(c.fact.Hash, c.fact.Parent, c.fact.CumulativeChainwork)
+			return c.expect(row, want, imageHistoryIndexHash, imageHistoryIndexParent, imageHistoryIndexWork)
+		})
+	}, func() error {
+		return c.expect(sharedImageHistoryRow(3, height, c.fact.Hash), c.fact.RawHeader[:], imageHistorySharedHeader)
+	}, func() error { return c.note(c.verifyBody(c.fact)) })
+}
+
+// original148 binds the qualified header at height. An error of the lookup itself is an incomplete read.
+func (c *imageHistoryCheck) original148(height uint64) error {
+	f, returned := &imageHistoryFailure{imageHistoryRow: imageHistoryRow{known: true, height: height}}, false
+	err := c.header(height, func(fact ImageCompleteHeaderFactV1) error {
+		returned = true
+		if !c.binds(height, fact) {
+			return imageHistoryContradiction(f.imageHistoryRow, imageHistoryProtectedHeader)
+		}
+		c.fact = fact
+		return nil
+	})
+	if _, refused := any(err).(*imageHistoryRefusal); err != nil && !returned && !refused {
+		f.imageHistoryVerdict, f.cause = imageHistoryVerdict{origin: imageHistorySourceLookup, disposition: imageHistoryIncompleteRead}, err
+	}
+	return c.note(f.finish(err))
+}
+
+// binds checks one header against its own bytes, the header below it, the genesis, the pin and the base. Work grows from zero, so it is positive.
+func (c *imageHistoryCheck) binds(height uint64, fact ImageCompleteHeaderFactV1) bool {
+	original := c.facts.ExpectedOriginal
+	pins, base, work := original.Intent.Context, original.Intent.Base, fact.CumulativeChainwork
+	hash, hashErr := Initial148BlockHash(fact.RawHeader[:])
+	header, headerErr := ParseInitial148HeaderBytes(fact.RawHeader[:])
+	reached := bytes.Compare(work[:], original.BaseWork[:]) < 0
+	if height == base.Height {
+		reached = work == original.BaseWork && base == ImageBaseV1{Height: height, BlockHash: hash, UTXORoot: header.UtxoRoot}
+	}
+	return allImageChecks(hashErr == nil, headerErr == nil, fact.Height == height, hash == fact.Hash,
+		header.PrevBlockHash == fact.Parent, fact.Parent == c.fact.Hash, sameHashAtHeight(height, 0, hash, pins.GenesisHash),
+		sameHashAtHeight(height, pins.PinHeight, hash, pins.PinBlockHash), bytes.Compare(work[:], c.fact.CumulativeChainwork[:]) > 0, reached)
+}
+
+// exhaust reads one target generation to its end. A row that belongs to no committed height is surplus.
+func (c *imageHistoryCheck) exhaust(owner bool, role ImageSeedRoleV1, committed uint64) error {
+	rows := uint64(0)
+	err := c.note(c.stream(owner, role, func(ordinal uint64, stored mdbx.PrefixRow) error {
+		rows++
+		height, hash := stored.Key[8:], stored.Value
+		if owner {
+			height, hash = stored.Value, stored.Key[8:]
+		}
+		return c.accounted(c.indexRow(owner, role, binary.BigEndian.Uint64(height), [32]byte(hash)), ordinal, committed)
+	}))
+	if err == nil && rows != committed {
+		return c.at(imageHistoryRow{}, c.generationRow(owner, role).damage(imageHistoryRowCount, nil))
+	}
+	return err
+}
+
+// accounted requires a rank 2 row at its ordinal, and a rank 7 row whose hash the rank 2 row of its height names.
+func (c *imageHistoryCheck) accounted(row imageHistoryRow, ordinal, committed uint64) error {
+	surplus := row.damage(imageHistorySurplusRow, nil)
+	surplus.ordinal = ordinal
+	if row.height >= committed || row.rank == 2 && row.height != ordinal {
+		return surplus
+	}
+	if row.rank == 2 {
+		return nil
+	}
+	return c.note(c.get(c.indexRow(false, row.role, row.height, row.hash), func(value []byte) error {
+		if !bytes.HasPrefix(value, row.hash[:]) {
+			return surplus
+		}
+		return nil
+	}))
+}
+
+// classify adds the disposition that a read, the scope or the law left open. The error and its cause stay as they are.
+func (c *imageHistoryCheck) classify() {
+	f := c.failure
+	if f.origin == imageHistoryStoredRow && f.disposition == "" {
+		f.imageHistoryVerdict = f.damage(f.field, nil).imageHistoryVerdict
+	}
+	if f.origin != imageHistoryApplication {
+		return
+	}
+	switch cause := any(f.cause).(type) {
+	case *imageHistoryRefusal:
+		f.origin, f.disposition = string(cause.kind), imageHistoryRefusedAs(cause.kind)
+	case *ImageCompleteErrorV1:
+		f.origin, f.disposition = imageHistoryQualification, c.disqualified(cause)
+		if f.disposition == imageHistoryIntegrity {
+			f.localization = imageHistoryNonLocalizable
+		}
+	}
+}
+
+func imageHistoryRefusedAs(kind imageHistoryRefusalKind) string {
+	switch kind {
+	case imageHistoryLimits, imageHistoryOverflow, imageHistoryCapacity:
+		return imageHistoryStorageCapacity
+	case imageHistoryCanceled:
+		return imageHistoryLocalCanceled
+	case imageHistoryStaleGuard:
+		return imageHistoryStaleLocalPlan
+	default:
+		return imageHistoryLocalInvariant
+	}
+}
+
+// disqualified returns the disposition of a law refusal: integrity for a proven stored conflict, local invariant for a caller fact that is wrong on
+// its own or against intact stored facts, and otherwise recovery artifact.
+func (c *imageHistoryCheck) disqualified(law *ImageCompleteErrorV1) string {
+	switch {
+	case law.Kind == ImageCompleteFailureInvalidStoredV1:
+		return imageHistoryIntegrity
+	case law.Kind == ImageCompleteFailureInvalidExpectedV1:
+		return imageHistoryLocalInvariant
+	case law.Source == ImageCompleteSourceOuterIntentV1:
+		return c.outerDisposition()
+	case law.Kind == ImageCompleteFailureContradictionV1:
+		return imageHistoryFactDisposition(law.Field, c.facts.TerminalSummary)
+	default:
+		return imageHistoryRecoveryArtifact
+	}
+}
+
+// outerDisposition judges a missing or different outer intent. A stored carrier outranks an optional outer intent, and a replacement has no carrier.
+func (c *imageHistoryCheck) outerDisposition() string {
+	outer := c.facts.OuterIntent
+	switch {
+	case c.storedDatabase() != c.facts.DatabaseID:
+		return imageHistoryIntegrity
+	case outer != nil && outer.DatabaseID != c.facts.DatabaseID:
+		return imageHistoryLocalInvariant
+	case outer == nil || c.tree.SourceIntent != nil:
+		return imageHistoryRecoveryArtifact
+	default:
+		return imageHistoryIntegrity
+	}
+}
+
+// imageHistoryFactDisposition separates a possible terminal summary that disagrees with the stored one from facts that no stored row can explain.
+func imageHistoryFactDisposition(field ImageCompleteFieldV1, summary ImageCompleteTerminalSummaryV1) string {
+	possible := map[ImageCompleteFieldV1]bool{
+		ImageCompleteFieldEntryCountV1:   true,
+		ImageCompleteFieldLogicalBytesV1: true,
+		ImageCompleteFieldLastKeyV1:      summary.EntryCount != 0 && summary.LastKey != nil,
+		ImageCompleteFieldFrontierV1:     len(summary.Frontier.Levels) <= imageHistoryMaxLevels,
+	}
+	if possible[field] {
+		return imageHistoryIntegrity
+	}
+	return imageHistoryLocalInvariant
 }
