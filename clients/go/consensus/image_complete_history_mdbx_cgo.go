@@ -1152,13 +1152,8 @@ func (c *imageHistoryCheck) outerDisposition() string {
 
 // imageHistoryFactDisposition separates a possible terminal summary that disagrees with the stored one from facts that no stored row can explain.
 func imageHistoryFactDisposition(field ImageCompleteFieldV1, summary ImageCompleteTerminalSummaryV1) string {
-	possible := map[ImageCompleteFieldV1]bool{
-		ImageCompleteFieldEntryCountV1:   true,
-		ImageCompleteFieldLogicalBytesV1: true,
-		ImageCompleteFieldLastKeyV1:      summary.EntryCount != 0 && summary.LastKey != nil,
-		ImageCompleteFieldFrontierV1:     len(summary.Frontier.Levels) <= imageHistoryMaxLevels,
-	}
-	if possible[field] {
+	stored := []ImageCompleteFieldV1{ImageCompleteFieldEntryCountV1, ImageCompleteFieldLogicalBytesV1, ImageCompleteFieldLastKeyV1, ImageCompleteFieldFrontierV1}
+	if slices.Contains(stored, field) && validImageFrontierState(summary.EntryCount, summary.LogicalBytes, summary.LastKey, summary.Frontier) {
 		return imageHistoryIntegrity
 	}
 	return imageHistoryLocalInvariant

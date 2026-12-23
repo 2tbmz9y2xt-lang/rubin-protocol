@@ -1035,7 +1035,7 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	// unrelated types, while every protected spelling must resolve nonvacuously.
 	logicalMDBXAssert(t, consensusPackage != nil, "startup consumer census source")
 	imageImports := logicalMDBXStubImporter{native: native, scanner: scanner, local: map[string]*types.Package{}}
-	var scans [][]*ast.File
+	scans := map[string][]*ast.File{} // by import path
 	var dirs []string
 	for _, root := range []string{"..", "../../../conformance"} {
 		err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
@@ -1067,10 +1067,11 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 		for name, parsed := range packages {
 			uses, pkg := imageEntryTypes(fset, name, logicalMDBXStubImporter{native: native, consensus: consensusPackage}, true, parsed...)
 			entryRetainedCensusUses(t, fset, uses, entryAll, entryTypes, entrySources, nil, nil)
-			if len(packages) == 1 {
-				imageImports.local[filepath.ToSlash(filepath.Join("github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus", dir))] = pkg
+			path := filepath.ToSlash(filepath.Join("github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus", dir))
+			if len(packages) > 1 {
+				path += "#" + name // no import names it
 			}
-			scans = append(scans, parsed)
+			imageImports.local[path], scans[path] = pkg, parsed
 			for _, file := range parsed {
 				ast.Inspect(file, func(node ast.Node) bool {
 					if id, ok := node.(*ast.Ident); ok && entryExported[id.Name] {
@@ -1123,12 +1124,13 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	history := newImageMethodCensus(t, imageImports.consensus, "ImageCompletePlanInputV1", "CheckHistoryMDBX")
 	logicalMDBXAssert(t, filepath.Base(fset.Position(history.target.Pos()).Filename) == "image_complete_history_mdbx_cgo.go", "image history method declared at %s", fset.Position(history.target.Pos()))
 	history.add(files, info)
-	for _, parsed := range scans {
-		uses, _ := imageEntryTypes(fset, parsed[0].Name.Name, imageImports, true, parsed...)
-		history.add(parsed, uses)
-		for _, obj := range entries {
-			imageEntryExternalCensus(t, fset, parsed, uses, obj)
-		}
+	for _, path := range slices.Sorted(maps.Keys(scans)) {
+		imageImports.scan(fset, scans, path, func(parsed []*ast.File, uses *types.Info) {
+			history.add(parsed, uses)
+			for _, obj := range entries {
+				imageEntryExternalCensus(t, fset, parsed, uses, obj)
+			}
+		})
 	}
 	pos, hit := history.reference()
 	logicalMDBXAssert(t, !hit, "image history method reference at %s", fset.Position(pos))
@@ -1252,6 +1254,22 @@ func (c *imageMethodCensus) declare(obj types.Object, seen map[types.Type]bool) 
 		if named, ok := obj.Type().(*types.Named); ok {
 			own(obj, named.TypeParams())
 		}
+	}
+}
+
+// scan checks the package path after the packages that it imports, so that all of them share the consensus types of i.
+func (i logicalMDBXStubImporter) scan(fset *token.FileSet, sources map[string][]*ast.File, path string, visit func([]*ast.File, *types.Info)) {
+	files := sources[path]
+	delete(sources, path)
+	for _, file := range files {
+		for _, spec := range file.Imports {
+			i.scan(fset, sources, strings.Trim(spec.Path.Value, `"`), visit)
+		}
+	}
+	if files != nil {
+		info, pkg := imageEntryTypes(fset, path, i, true, files...)
+		i.local[path] = pkg
+		visit(files, info)
 	}
 }
 
@@ -1489,6 +1507,29 @@ func (*ImageCompletePlanInputV1) CheckHistoryMDBX(context.Context) (ImageComplet
 			_, imports.consensus = imageEntryTypes(fset, path, imports, true, declared)
 			scan("node", "package node\nimport (\"context\"; c \""+path+"\")\n", "c.")
 			scan("node", "package node\nimport (\"context\"; . \""+path+"\")\n", "")
+		})
+	}
+	for handle, use := range map[string]string{ // a command gets the method from node, whose first check had other consensus types
+		"struct{ Input *c.ImageCompletePlanInputV1 }": "h.Input",
+		"interface{ CheckHistoryMDBX(context.Context) (c.ImageCompleteHistoryCoverageV1, *c.ImageCompleteHistoryFailureV1, error) }": "h",
+	} {
+		t.Run("from_node/"+use, func(t *testing.T) {
+			fset := token.NewFileSet()
+			parse := func(src string) []*ast.File {
+				file, err := parser.ParseFile(fset, "source.go", src, 0)
+				logicalMDBXAssert(t, err == nil, "parse source: %v", err)
+				return []*ast.File{file}
+			}
+			imports, declared := logicalMDBXStubImporter{local: map[string]*types.Package{"context": imageContextStub(t)}}, parse(decl)
+			node := parse("package node; import (\"context\"; c \"" + path + "\"); type Handle " + handle)
+			_, imports.consensus = imageEntryTypes(fset, "consensus", imports, true, declared...)
+			_, imports.local["x/node"] = imageEntryTypes(fset, "x/node", imports, true, node...)
+			_, imports.consensus = imageEntryTypes(fset, path, imports, true, declared...)
+			census := newImageMethodCensus(t, imports.consensus, "ImageCompletePlanInputV1", "CheckHistoryMDBX")
+			command := parse("package main; import (\"context\"; \"x/node\"); func f(h node.Handle, ctx context.Context) { " + use + ".CheckHistoryMDBX(ctx) }")
+			imports.scan(fset, map[string][]*ast.File{"x/cmd": command, "x/node": node}, "x/cmd", census.add)
+			_, hit := census.reference()
+			logicalMDBXAssert(t, hit, "the call through another package is no reference")
 		})
 	}
 	t.Run("misspelled", func(t *testing.T) {
