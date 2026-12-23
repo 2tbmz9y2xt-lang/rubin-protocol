@@ -1185,7 +1185,6 @@ func (c *imageMethodCensus) is(obj types.Object) bool {
 	return ok && fn.FullName() == c.target.FullName()
 }
 
-// add records the selectors, the carriers and the instantiations of one checked package.
 func (c *imageMethodCensus) add(files []*ast.File, info *types.Info) {
 	for _, file := range files {
 		for node := range ast.Preorder(file) {
@@ -1220,7 +1219,6 @@ func (c *imageMethodCensus) add(files []*ast.File, info *types.Info) {
 	}
 }
 
-// imageGenericKey names a generic declaration by its package, name and number of type parameters.
 func imageGenericKey(obj types.Object, params int) string {
 	if obj == nil || obj.Pkg() == nil {
 		return ""
@@ -1283,7 +1281,6 @@ func imageDeref(typ types.Type) types.Type {
 	return types.Unalias(typ)
 }
 
-// reference returns the first selector that can reach the method.
 func (c *imageMethodCensus) reference() (token.Pos, bool) {
 	for _, selector := range c.order {
 		if selection := c.sites[selector]; selection == nil || c.reaches(selection.Recv(), map[types.Type]bool{}) {
@@ -1293,8 +1290,7 @@ func (c *imageMethodCensus) reference() (token.Pos, bool) {
 	return token.NoPos, false
 }
 
-// reaches reports whether typ has the method, gets it from an interface that can hold a type with the method, or is a type parameter that can stand for
-// one of them. path holds the types under way.
+// reaches reports whether typ has the method or gets it from an interface or a type parameter that can stand for one with it. path guards cycles.
 func (c *imageMethodCensus) reaches(typ types.Type, path map[types.Type]bool) bool {
 	if param, ok := types.Unalias(typ).(*types.TypeParam); ok {
 		return c.substitutes(param, path)
@@ -1431,7 +1427,6 @@ func imageUnify(pattern, got types.Type, bound map[*types.TypeParam]types.Type) 
 	return true
 }
 
-// imageCensusSource parses one source of the census.
 func imageCensusSource(t *testing.T, fset *token.FileSet, source string) []*ast.File {
 	t.Helper()
 	file, err := parser.ParseFile(fset, "source.go", source, 0)
