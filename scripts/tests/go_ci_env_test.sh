@@ -390,11 +390,13 @@ test_fips_mode_spellings() {
 
   check_mode_ready "ready" "ready"
   check_mode_ready "U+0020 padded ReAdY" " ReAdY "
-  run_fips_wrapper "${HOST_OPENSSL_PREFIX}" "RUBIN_OPENSSL_FIPS_MODE=ready" "LC_ALL=POSIX" "${DEV_ENV}" --go -- bash -c 'printf "conf=%s lc_all=%s\n" "${OPENSSL_CONF-unset}" "${LC_ALL-unset}"'
+  run_fips_wrapper "${HOST_OPENSSL_PREFIX}" "RUBIN_OPENSSL_FIPS_MODE=ready" "RUBIN_DEV_ENV_FIPS_MODE=only" "LC_ALL=POSIX" "${DEV_ENV}" --go -- bash -c 'printf "conf=%s lc_all=%s cached=%s\n" "${OPENSSL_CONF-unset}" "${LC_ALL-unset}" "${RUBIN_DEV_ENV_FIPS_MODE-unset}"'
   check assert_eq "${LAST_RC}" "0" "ready without overrides exit status"
-  check assert_eq "${LAST_OUT}" "conf=unset lc_all=POSIX" "ready without overrides child environment"
+  check assert_eq "${LAST_OUT}" "conf=unset lc_all=POSIX cached=unset" "ready without overrides child environment"
 
   check_unguarded_child "skipped guard for padded OnLy" "RUBIN_OPENSSL_FIPS_MODE= OnLy " "RUBIN_OPENSSL_SKIP_FIPS_GUARD=1"
+  run_fips_wrapper "${HOST_OPENSSL_PREFIX}" "${FIPS_UNUSABLE[@]}" "RUBIN_OPENSSL_FIPS_MODE= OnLy " "RUBIN_OPENSSL_SKIP_FIPS_GUARD=1" "${DEV_ENV}" --go -- bash -c 'printf "conf=%s modules=%s\n" "${OPENSSL_CONF-unset}" "${OPENSSL_MODULES-unset}"'
+  check assert_eq "${LAST_OUT}" "conf=/dev/null modules=/dev/null" "padded OnLy explicit overrides at the child"
   run_fips_wrapper "${HOST_OPENSSL_PREFIX}" "${FIPS_UNUSABLE[@]}" "RUBIN_OPENSSL_FIPS_MODE= OnLy " "RUBIN_OPENSSL_SKIP_FIPS_GUARD=1" "${DEV_ENV}" --go -- "${FIPS_PREFLIGHT}"
   check assert_eq "${LAST_RC}" "1" "requested preflight with skipped guard exit status"
   check assert_contains "${LAST_ERR}" "ERROR: OpenSSL cannot load provider=fips" "requested preflight with skipped guard stderr"
@@ -406,6 +408,7 @@ test_fips_mode_spellings() {
   check assert_eq "$(count_probes "version")" "1" "recorded summary version probe"
   check_invalid_mode "strict" "strict"
   check_invalid_mode "on ly" "on ly"
+  check_invalid_mode "U+200B padded off" $'\xE2\x80\x8Boff\xE2\x80\x8B'
   run_fips_wrapper "${TMP_ROOT}/missing-openssl-prefix" "RUBIN_OPENSSL_FIPS_MODE=strict" "${DEV_ENV}" --go -- "${RECORDER}" "${FIPS_CHILD_LOG}"
   check assert_file_absent "${FIPS_CHILD_LOG}" "strict with unusable prefix child dispatch"
   check_mode_refused "strict with unusable prefix"
