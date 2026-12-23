@@ -22,14 +22,7 @@ type localFaultFixture struct {
 
 func newLocalFaultFixture(t *testing.T) localFaultFixture {
 	t.Helper()
-	kp, err := NewMLDSA87Keypair()
-	if err != nil {
-		t.Fatalf("NewMLDSA87Keypair: %v", err)
-	}
-	if kp == nil {
-		t.Fatalf("NewMLDSA87Keypair returned nil keypair without error")
-	}
-	t.Cleanup(kp.Close)
+	kp := mustNewMLDSA87Keypair(t)
 	covData := P2PKCovenantDataForPubkey(kp.PubkeyBytes())
 	var prevTxid [32]byte
 	prevTxid[0] = 0xAA
@@ -92,7 +85,7 @@ func mustTxErrorCause(t *testing.T, err error, wantCode ErrorCode, wantMsg strin
 // latched it.
 func TestConsensusValidation_OpenSSLInitFaultCarriesLocalCryptoBackendFaultCause(t *testing.T) {
 	t.Run("FixedSpend", func(t *testing.T) {
-		runInLocalFaultChild(t, func(t *testing.T) {
+		runInIsolatedChild(t, func(t *testing.T) {
 			fix := loadCVU06Fixture(t)
 			fixture := localFaultFixture{txBytes: fix.txBytes, utxos: cloneUtxoSet(fix.utxos)}
 			mustNoErr(t, "initial fixed spend check", fixture.check(fixture.chainID))
@@ -100,7 +93,7 @@ func TestConsensusValidation_OpenSSLInitFaultCarriesLocalCryptoBackendFaultCause
 		})
 	})
 	t.Run("RandomFixture", func(t *testing.T) {
-		runInLocalFaultChild(t, func(t *testing.T) {
+		runInIsolatedChild(t, func(t *testing.T) {
 			assertLatchedInitFault(t, newLocalFaultFixture(t))
 		})
 	})
@@ -133,7 +126,7 @@ func assertLatchedInitFault(t *testing.T, fixture localFaultFixture) {
 // Matrix row 2: the one-shot verifier returning an INTERNAL error keeps
 // TX_ERR_SIG_INVALID and its exact message, typed LOCAL_CRYPTO_BACKEND_FAULT.
 func TestConsensusValidation_OpenSSLOneShotFaultCarriesLocalCryptoBackendFaultCause(t *testing.T) {
-	runInLocalFaultChild(t, func(t *testing.T) {
+	runInIsolatedChild(t, func(t *testing.T) {
 		fixture := newLocalFaultFixture(t)
 
 		resetOpenSSLBootstrapStateForTests()
@@ -160,7 +153,7 @@ func TestConsensusValidation_OpenSSLOneShotFaultCarriesLocalCryptoBackendFaultCa
 // keep their public errors and select NO cause, so no consumer can mistake
 // them for a local fault.
 func TestConsensusValidation_HealthyBackendCandidateFailuresCarryNoCause(t *testing.T) {
-	runInLocalFaultChild(t, func(t *testing.T) {
+	runInIsolatedChild(t, func(t *testing.T) {
 		fixture := newLocalFaultFixture(t)
 
 		// Signed against fixture.chainID, validated against a different chain id:
@@ -208,54 +201,58 @@ func TestEnsureOpenSSLBootstrap_ModeOffNoop(t *testing.T) {
 }
 
 func TestVerifySig_FIPSReadyModeValid(t *testing.T) {
-	resetOpenSSLBootstrapStateForTests()
-	t.Cleanup(resetOpenSSLBootstrapStateForTests)
+	runInIsolatedChild(t, func(t *testing.T) {
+		resetOpenSSLBootstrapStateForTests()
+		t.Cleanup(resetOpenSSLBootstrapStateForTests)
 
-	kp := mustMLDSA87Keypair(t)
-	var digest [32]byte
-	digest[0] = 0x51
-	signature, err := kp.SignDigest32(digest)
-	if err != nil {
-		t.Fatalf("SignDigest32: %v", err)
-	}
+		kp := mustNewMLDSA87Keypair(t)
+		var digest [32]byte
+		digest[0] = 0x51
+		signature, err := kp.SignDigest32(digest)
+		if err != nil {
+			t.Fatalf("SignDigest32: %v", err)
+		}
 
-	// Consensus verify path ignores FIPS env — verification must still succeed
-	// even when FIPS mode is set (the env only affects non-consensus bootstrap).
-	t.Setenv("RUBIN_OPENSSL_FIPS_MODE", "ready")
-	t.Setenv("RUBIN_OPENSSL_CONF", "")
-	t.Setenv("RUBIN_OPENSSL_MODULES", "")
+		// Consensus verify path ignores FIPS env; verification succeeds
+		// when FIPS mode is set (the env only affects non-consensus bootstrap).
+		t.Setenv("RUBIN_OPENSSL_FIPS_MODE", "ready")
+		t.Setenv("RUBIN_OPENSSL_CONF", "")
+		t.Setenv("RUBIN_OPENSSL_MODULES", "")
 
-	ok, verifyErr := verifySig(SUITE_ID_ML_DSA_87, kp.PubkeyBytes(), signature, digest)
-	if verifyErr != nil {
-		t.Fatalf("verifySig(ready env): %v", verifyErr)
-	}
-	if !ok {
-		t.Fatalf("expected verifySig=true regardless of FIPS env")
-	}
+		ok, verifyErr := verifySig(SUITE_ID_ML_DSA_87, kp.PubkeyBytes(), signature, digest)
+		if verifyErr != nil {
+			t.Fatalf("verifySig(ready env): %v", verifyErr)
+		}
+		if !ok {
+			t.Fatalf("expected verifySig=true regardless of FIPS env")
+		}
+	})
 }
 
 func TestVerifySig_FIPSOnlyModeValidOrSkip(t *testing.T) {
-	resetOpenSSLBootstrapStateForTests()
-	t.Cleanup(resetOpenSSLBootstrapStateForTests)
+	runInIsolatedChild(t, func(t *testing.T) {
+		resetOpenSSLBootstrapStateForTests()
+		t.Cleanup(resetOpenSSLBootstrapStateForTests)
 
-	kp := mustMLDSA87Keypair(t)
-	var digest [32]byte
-	digest[0] = 0x77
-	signature, err := kp.SignDigest32(digest)
-	if err != nil {
-		t.Fatalf("SignDigest32: %v", err)
-	}
+		kp := mustNewMLDSA87Keypair(t)
+		var digest [32]byte
+		digest[0] = 0x77
+		signature, err := kp.SignDigest32(digest)
+		if err != nil {
+			t.Fatalf("SignDigest32: %v", err)
+		}
 
-	// Consensus verify path uses ensureOpenSSLConsensusInit (no FIPS),
-	// so even with FIPS_MODE=only the verification must succeed.
-	t.Setenv("RUBIN_OPENSSL_FIPS_MODE", "only")
-	ok, verifyErr := verifySig(SUITE_ID_ML_DSA_87, kp.PubkeyBytes(), signature, digest)
-	if verifyErr != nil {
-		t.Fatalf("verifySig(only env): %v", verifyErr)
-	}
-	if !ok {
-		t.Fatalf("expected verifySig=true regardless of FIPS env")
-	}
+		// Consensus verify path uses ensureOpenSSLConsensusInit (no FIPS),
+		// so verification succeeds with FIPS_MODE=only.
+		t.Setenv("RUBIN_OPENSSL_FIPS_MODE", "only")
+		ok, verifyErr := verifySig(SUITE_ID_ML_DSA_87, kp.PubkeyBytes(), signature, digest)
+		if verifyErr != nil {
+			t.Fatalf("verifySig(only env): %v", verifyErr)
+		}
+		if !ok {
+			t.Fatalf("expected verifySig=true regardless of FIPS env")
+		}
+	})
 }
 
 // TestEnsureOpenSSLBootstrap_FIPSOnlyOrSkip validates that the non-consensus
@@ -310,51 +307,56 @@ func TestOpenSSLBootstrap_NonEmptyConfigArgs(t *testing.T) {
 // not affect consensus signature verification — only non-consensus callers
 // (ensureOpenSSLBootstrap) should reject invalid modes.
 func TestVerifySig_IgnoresInvalidFIPSMode(t *testing.T) {
-	resetOpenSSLBootstrapStateForTests()
-	t.Cleanup(resetOpenSSLBootstrapStateForTests)
+	runInIsolatedChild(t, func(t *testing.T) {
+		resetOpenSSLBootstrapStateForTests()
+		t.Cleanup(resetOpenSSLBootstrapStateForTests)
 
-	kp := mustMLDSA87Keypair(t)
-	var digest [32]byte
-	digest[0] = 0x42
-	signature, err := kp.SignDigest32(digest)
-	if err != nil {
-		t.Fatalf("SignDigest32: %v", err)
-	}
+		kp := mustNewMLDSA87Keypair(t)
+		var digest [32]byte
+		digest[0] = 0x42
+		signature, err := kp.SignDigest32(digest)
+		if err != nil {
+			t.Fatalf("SignDigest32: %v", err)
+		}
 
-	t.Setenv("RUBIN_OPENSSL_FIPS_MODE", "definitely-invalid")
+		t.Setenv("RUBIN_OPENSSL_FIPS_MODE", "definitely-invalid")
 
-	// Consensus verify path must succeed — it ignores FIPS env entirely.
-	ok, verifyErr := verifySig(SUITE_ID_ML_DSA_87, kp.PubkeyBytes(), signature, digest)
-	if verifyErr != nil {
-		t.Fatalf("consensus verifySig must ignore FIPS env, got error: %v", verifyErr)
-	}
-	if !ok {
-		t.Fatalf("expected verifySig=true (consensus path ignores FIPS env)")
-	}
+		// Consensus verify path ignores FIPS env.
+		ok, verifyErr := verifySig(SUITE_ID_ML_DSA_87, kp.PubkeyBytes(), signature, digest)
+		if verifyErr != nil {
+			t.Fatalf("consensus verifySig must ignore FIPS env, got error: %v", verifyErr)
+		}
+		if !ok {
+			t.Fatalf("expected verifySig=true (consensus path ignores FIPS env)")
+		}
+	})
 }
 
 func TestVerifySig_IgnoresInheritedOpenSSLConfig(t *testing.T) {
-	resetOpenSSLBootstrapStateForTests()
-	t.Cleanup(resetOpenSSLBootstrapStateForTests)
+	runInIsolatedChild(t, func(t *testing.T) {
+		resetOpenSSLBootstrapStateForTests()
+		t.Cleanup(resetOpenSSLBootstrapStateForTests)
 
-	kp := mustMLDSA87Keypair(t)
-	var digest [32]byte
-	digest[0] = 0x6a
-	signature, err := kp.SignDigest32(digest)
-	if err != nil {
-		t.Fatalf("SignDigest32: %v", err)
-	}
+		kp := mustNewMLDSA87Keypair(t)
+		var digest [32]byte
+		digest[0] = 0x6a
+		signature, err := kp.SignDigest32(digest)
+		if err != nil {
+			t.Fatalf("SignDigest32: %v", err)
+		}
 
-	t.Setenv("OPENSSL_CONF", "/tmp/rubin-consensus-invalid-openssl.cnf")
-	t.Setenv("OPENSSL_MODULES", "/tmp/rubin-consensus-invalid-ossl-modules")
+		dir := t.TempDir()
+		t.Setenv("OPENSSL_CONF", ownedCtxPath(t, dir, "invalid-openssl.cnf", ""))
+		t.Setenv("OPENSSL_MODULES", ownedCtxPath(t, dir, "invalid-ossl-modules", ""))
 
-	ok, verifyErr := verifySig(SUITE_ID_ML_DSA_87, kp.PubkeyBytes(), signature, digest)
-	if verifyErr != nil {
-		t.Fatalf("consensus verifySig must ignore inherited OPENSSL_* env, got: %v", verifyErr)
-	}
-	if !ok {
-		t.Fatalf("expected verifySig=true under poisoned inherited OPENSSL_* env")
-	}
+		ok, verifyErr := verifySig(SUITE_ID_ML_DSA_87, kp.PubkeyBytes(), signature, digest)
+		if verifyErr != nil {
+			t.Fatalf("consensus verifySig must ignore inherited OPENSSL_* env, got: %v", verifyErr)
+		}
+		if !ok {
+			t.Fatalf("expected verifySig=true under poisoned inherited OPENSSL_* env")
+		}
+	})
 }
 
 // TestEnsureOpenSSLBootstrap_InvalidFIPSModeRejected confirms that the

@@ -228,12 +228,12 @@ func anchoredSubtestRunPattern(name string) string {
 	return strings.Join(parts, "/")
 }
 
-func runInLocalFaultChild(t *testing.T, fn func(*testing.T)) {
+func runInIsolatedChild(t *testing.T, fn func(*testing.T)) {
 	t.Helper()
-	const tokenEnv = "RUBIN_LOCAL_FAULT_CHILD_TOKEN"
+	const tokenEnv = "RUBIN_ISOLATED_TEST_CHILD_TOKEN"
 	if os.Getenv(tokenEnv) == fmt.Sprintf("%d:%s", os.Getppid(), t.Name()) {
 		fn(t)
-		t.Logf("LOCAL_FAULT_CHILD_DONE=%s", t.Name())
+		t.Logf("ISOLATED_TEST_CHILD_DONE=%s", t.Name())
 		return
 	}
 	env := slices.DeleteFunc(os.Environ(), func(kv string) bool {
@@ -245,9 +245,23 @@ func runInLocalFaultChild(t *testing.T, fn func(*testing.T)) {
 	cmd := exec.CommandContext(ctx, exe, "-test.run="+anchoredSubtestRunPattern(t.Name()), "-test.count=1", "-test.v")
 	cmd.Env = append(env, fmt.Sprintf("%s=%d:%s", tokenEnv, os.Getpid(), t.Name()))
 	out, err := cmd.CombinedOutput()
-	if err != nil || strings.Contains(string(out), "--- SKIP:") || !strings.Contains(string(out), "LOCAL_FAULT_CHILD_DONE="+t.Name()+"\n") {
-		t.Fatalf("local fault child %s failed err=%v:\n%s", t.Name(), err, out)
+	if err != nil || strings.Contains(string(out), "--- SKIP:") || !strings.Contains(string(out), "ISOLATED_TEST_CHILD_DONE="+t.Name()+"\n") {
+		t.Fatalf("isolated child %s failed err=%v:\n%s", t.Name(), err, out)
 	}
+}
+
+func mustNewMLDSA87Keypair(t *testing.T) *MLDSA87Keypair {
+	t.Helper()
+	kp, err := NewMLDSA87Keypair()
+	if err != nil {
+		kp.Close()
+		t.Fatalf("NewMLDSA87Keypair: %v", err)
+	}
+	if kp == nil {
+		t.Fatalf("NewMLDSA87Keypair returned nil keypair without error")
+	}
+	t.Cleanup(kp.Close)
+	return kp
 }
 
 func singleLineError(err error) string {
@@ -339,11 +353,7 @@ func assertConsensusCVU06(t *testing.T, fix cvU06Fixture) {
 
 func assertOperatorSignTwice(t *testing.T) func() {
 	t.Helper()
-	kp := mustVal[*MLDSA87Keypair](t, "NewMLDSA87Keypair")(NewMLDSA87Keypair())
-	if kp == nil {
-		t.Fatalf("NewMLDSA87Keypair returned nil keypair without error")
-	}
-	t.Cleanup(kp.Close)
+	kp := mustNewMLDSA87Keypair(t)
 	d1, d2 := [32]byte{0x11}, [32]byte{0x22}
 	s1, s2 := mustVal[[]byte](t, "SignDigest32(1)")(kp.SignDigest32(d1)), mustVal[[]byte](t, "SignDigest32(2)")(kp.SignDigest32(d2))
 	return func() {
