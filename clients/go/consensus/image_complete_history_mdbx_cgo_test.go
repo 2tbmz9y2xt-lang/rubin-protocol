@@ -3282,6 +3282,7 @@ func TestImageCompleteHistoryMDBXControls(t *testing.T) {
 				in.TerminalSummary.LogicalBytes, in.TerminalSummary.Frontier.LeafDigest, in.TerminalSummary.UTXORoot = 90, testHashByte(0x71), testHashByte(0x71)
 			}, conflict(ImageCompleteFieldLogicalBytesV1), "local invariant", 3},
 			{"key_of_one_entry", func(in *historyInput) { in.TerminalSummary.LastKey[35]++ }, conflict(ImageCompleteFieldLastKeyV1), "integrity", 3},
+			{"lower_key_of_one_entry", func(in *historyInput) { in.TerminalSummary.LastKey[0]-- }, conflict(ImageCompleteFieldLastKeyV1), "integrity", 3},
 			{"added_entry", func(in *historyInput) {
 				in.TerminalSummary.EntryCount, in.TerminalSummary.LogicalBytes = 2, 178
 				in.TerminalSummary.Frontier.Levels = []ImageFrontierLevelV1{{Depth: 7, Zero: mdbx.TreeChildV1{ID: mdbx.TreeNodeIDV1{Kind: mdbx.TreeNodeLeafV1, Depth: 288}}}}
@@ -3853,7 +3854,6 @@ func testHistoryRefusedInput(t *testing.T, w *historyTestWorld) {
 	}
 }
 
-// testHistoryCheckedToken pairs a token that cannot be compared with a similar one that can. The former is refused at entry and by a live receipt.
 func testHistoryCheckedToken(t *testing.T, w *historyTestWorld) {
 	bad := struct {
 		n int
@@ -3962,7 +3962,6 @@ func testHistoryRetainedMemory(t *testing.T, w *historyTestWorld) {
 	logicalMDBXAssert(t, err == nil && len(heap) == 3 && max(heap[1], heap[2]) < heap[0]+32<<10, "live heap = %v: %v", heap, err)
 }
 
-// testHistoryOuterObservations applies each fault in each kind of callback at entry and after the reads, while the temporary hold is free.
 func testHistoryOuterObservations(t *testing.T, pruned, empty, short *historyTestWorld) {
 	for name, w := range map[string]*historyTestWorld{"entry": pruned, "pruned": pruned, "no_height": empty, "short_prefix": short} {
 		for _, fault := range historySingleStops() {
@@ -4068,7 +4067,6 @@ func historySpoil(in *historyInput) {
 	original.BaseWork[39]++
 }
 
-// testHistoryEntryFacts changes the caller facts at the first context call. The result and the receipt belong to the facts of the entry, valid or not.
 func testHistoryEntryFacts(t *testing.T, pruned, archive *historyTestWorld) {
 	const law, local, artifact = "qualification", "local invariant", "recovery artifact"
 	replacement := newHistorySpecWorld(t, 0x73, historyWorldSpec{count: 6, profile: mdbx.StorageProfilePrunedV1, mode: ImageReplacementEconomyV1})
@@ -4306,7 +4304,9 @@ func testHistoryReceiptUse(t *testing.T, w *historyTestWorld) {
 				}
 			})
 		}
-		users.Wait()
+		done := make(chan struct{})
+		go func() { users.Wait(); close(done) }()
+		logicalMDBXAssert(t, waitImageEntryDone(t, done, "concurrent uses"), "concurrent uses did not finish")
 		logicalMDBXAssert(t, won.Load() == uint64(len(uses)), "%d uses of %d receipts", won.Load(), len(uses))
 		logicalMDBXAssert(t, !zero.MatchesScope(&historyInput{}) && !zero.MatchesScope(in) && !zero.MatchesCheckpoint(ImageCheckpointV1{}) && !zero.expire(), "the zero receipt has a use")
 	})
