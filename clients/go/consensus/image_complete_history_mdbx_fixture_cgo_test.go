@@ -985,9 +985,9 @@ func testHistoryFixtureDamagedPage(t *testing.T, small, _ map[uint64]*historySto
 }
 
 // testHistoryFixtureBodyAllocation requires the only body-sized allocation of a body reader inside the step that follows its admission. The exact lists
-// of calls, literals, declared types, stores, sends and goroutines fix the read functions themselves. The exact set of the names that they reach excludes
-// a new allocating call and a page or body that a helper, an alias or another method of the same name retains. The body_shortage cases measure the
-// refused reads.
+// of calls, literals, declared types, stores, sends and goroutines fix the read functions themselves, and a stream keeps only the last key. The exact set
+// of the names that they reach excludes a new allocating call and a page or body that a helper, an alias or another method of the same name retains. The
+// body_shortage cases measure the refused reads.
 func testHistoryFixtureBodyAllocation(t *testing.T) {
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, "image_complete_history_mdbx_cgo.go", nil, parser.SkipObjectResolution)
@@ -1002,11 +1002,15 @@ func testHistoryFixtureBodyAllocation(t *testing.T) {
 				nested = append(nested, n)
 				return literals
 			case *ast.CallExpr:
-				names = append(names, types.ExprString(n.Fun))
+				name := types.ExprString(n.Fun)
+				if name == "append" {
+					name = types.ExprString(n)
+				}
+				names = append(names, name)
 			case *ast.AssignStmt:
 				for _, target := range n.Lhs {
-					if n.Tok == token.ASSIGN {
-						names = append(names, types.ExprString(target)+" =")
+					if n.Tok != token.DEFINE {
+						names = append(names, types.ExprString(target)+" "+n.Tok.String())
 					}
 				}
 			case *ast.CompositeLit:
@@ -1066,7 +1070,7 @@ func testHistoryFixtureBodyAllocation(t *testing.T) {
 		case "(*imageHistoryScope).stream":
 			names, _ := calls(fn.Body, true)
 			want := []string{"literal", "s.generationRow", "[]byte", "uint64", "s.page", "reader.PrefixPage", "mdbx.TreeSchemaV1DBIs", "f.native", "f.finish"}
-			want = append(want, "after =", "append", "s.row", "consume", "f.finish", "f.finish")
+			want = append(want, "after =", "append(after[:0], row.Key...)", "s.row", "consume", "f.finish", "f.finish")
 			logicalMDBXAssert(t, slices.Equal(names, want), "calls of the stream = %q", names)
 			found++
 		}
@@ -1085,6 +1089,8 @@ func testHistoryFixtureBodyAllocation(t *testing.T) {
 	`)
 	got := historyReach(t, fset, file, admitted, "verifyBody", "stream")
 	logicalMDBXAssert(t, slices.Equal(got, want), "reached names = %q", got)
+	point := slices.DeleteFunc(historyReach(t, fset, file, nil, "get"), func(name string) bool { return slices.Contains(want, name) })
+	logicalMDBXAssert(t, slices.Equal(point, []string{"Clone", "Get"}), "names that only the point read reaches = %q", point)
 }
 
 // historyEscape names a statement other than an assignment that can keep a value after its function returns.

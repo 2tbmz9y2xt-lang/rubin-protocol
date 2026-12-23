@@ -2839,6 +2839,8 @@ func testHistoryNativeEvidence(t *testing.T, small, _ map[uint64]*historyStored)
 		{"page_reopen", prefix, changed(pageWidth, func(e *mdbx.EngineError) { e.ReopenRequired = false }), damage},
 		{"page_cause", prefix, changed(pageWidth, func(e *mdbx.EngineError) { e.Cause = errHistoryEffect }), damage},
 		{"page_observation", prefix, changed(pageWidth, func(e *mdbx.EngineError) { e.TreeObservation = &mdbx.TreeObservationV1{} }), damage},
+		{"point_class", index, changed(pointWidth, func(e *mdbx.EngineError) { e.Class = mdbx.EngineIO }), incomplete},
+		{"page_class", prefix, changed(pageWidth, func(e *mdbx.EngineError) { e.Class = mdbx.EngineIO }), incomplete},
 		{"wrapped_width", index, fmt.Errorf("wrapped: %w", &pointWidth), incomplete},
 		{"joined_page_width", prefix, errors.Join(&pageWidth), incomplete},
 	} {
