@@ -1090,7 +1090,7 @@ func testHistoryFixtureBodyAllocation(t *testing.T) {
 	logicalMDBXAssert(t, slices.Equal(sized, []string{
 		"slices.Clone(levels[:min(len(levels), imageHistoryMaxLevels + 1)])", "bytes.Clone(row.key)", "append(after[:0], row.Key...)", "make([]byte, length)",
 		"receipt.use.scope.Store(c.imageHistoryScope)", "checkpoint.Encode()", "c.use.scope.Swap(nil)", "c.facts.OpeningConfig.Encode()",
-		"mdbx.DecodeTreeAuthorityV1(value)", "validateImageCompleteStored(c.tree, c.facts.OuterIntent)",
+		"mdbx.DecodeTreeAuthorityV1(value)", "bytes.Clone(want)", "validateImageCompleteStored(c.tree, c.facts.OuterIntent)",
 		"validateImageCompleteOriginal(c.stored, c.facts.ExpectedOriginal)", "validateImageCompleteTerminal(c.stored, c.facts.ExpectedOriginal, c.facts.TerminalSummary)",
 	}), "sized calls = %q", sized)
 	want := strings.Fields(`
@@ -1111,9 +1111,9 @@ func testHistoryFixtureBodyAllocation(t *testing.T) {
 		CanonicalOwnerKey CanonicalOwnerValue ChainValue Clone Compare DecodeTreeAuthorityV1 Destination Equal ErrUnexpectedEOF Get HasPrefix HeightKey
 		ImageBaseV1 ImageCompleteErrorV1 ImageCompleteHeaderFactV1 ImageSeedRoleV1 Initial148BlockHash ParseInitial148HeaderBytes Payload Prefix
 		PrefixRow Progress QualifiedHeaderAtV1 ReadAt Sum256 TreeSchemaVersionValue Uint64 ValidateInitial148BlockBodyCommitments Value [32]byte
-		[]ImageSeedRoleV1 []ImageSeedRoleV1{} []bool []bool{} []byte{} [mdbx.Initial148HeaderBytes]byte _ bool c.digest= c.fact= c.failure= c.short=
-		c.stored= c.tree= f.status= make max row.hash= row.height= row.known= sameHashAtHeight surplus.ordinal= validateImageCompleteOriginal
-		validateImageCompleteStored validateImageCompleteTerminal verdict.localization= verdict.origin=
+		[]ImageSeedRoleV1 []ImageSeedRoleV1{} []bool []bool{} []byte{} [mdbx.Initial148HeaderBytes]byte _ bool c.below= c.digest= c.fact= c.failure=
+		c.short= c.stored= c.tree= f.below= f.status= f.value= f.want= make max row.hash= row.height= row.known= s.missed= sameHashAtHeight
+		surplus.ordinal= validateImageCompleteOriginal validateImageCompleteStored validateImageCompleteTerminal verdict.localization= verdict.origin=
 	`)), "names that only the rest of the held part reaches = %q", held)
 }
 
@@ -1205,7 +1205,6 @@ func historyOutside(pkg *types.Package, used types.Object) bool {
 	return true
 }
 
-// historyReads counts native Gets and cursor pulls by rank.
 type historyReads struct{ gets, pulls [8]uint64 }
 
 // counted is check with the native counts of its update, which must not write. The call leaves the outer holds as they were.
@@ -1256,7 +1255,6 @@ func (w *historyTestWorld) historyControl(t *testing.T, key byte) (raw []byte) {
 	return raw
 }
 
-// reseal stores the checkpoint after change with the envelope and the carrier that belong to it.
 func (w *historyTestWorld) reseal(t *testing.T, change func(*ImageCheckpointV1)) {
 	t.Helper()
 	tree, err := mdbx.DecodeTreeAuthorityV1(w.historyControl(t, 2))
@@ -1294,7 +1292,6 @@ func historyControlVerdict(field string) imageHistoryVerdict {
 	return imageHistoryVerdict{"control damage", field, "integrity", "nonlocalizable"}
 }
 
-// testHistoryDamagedControls damages one control after a complete call on the same store. The call ends at that control, whatever comes later.
 func testHistoryDamagedControls(t *testing.T, pruned, archive *historyStored) {
 	other := pruned.world.cfg
 	other.MaxReaders = 493
@@ -1370,7 +1367,6 @@ func historyRenamed(cp *ImageCheckpointV1) {
 	cp.Destination.DatabaseID = cp.OriginalSourceIntent.DatabaseID
 }
 
-// testHistoryStoredIdentity stores a coherent authority of another database, with caller facts of either database.
 func testHistoryStoredIdentity(t *testing.T, stores ...*historyStored) {
 	economy := newHistorySpecWorld(t, 0x7b, historyWorldSpec{count: 6, profile: mdbx.StorageProfilePrunedV1, mode: ImageReplacementEconomyV1}).keep(t)
 	for i, stored := range append(stores, economy) {
@@ -1420,7 +1416,6 @@ func testHistoryStoredIdentity(t *testing.T, stores ...*historyStored) {
 	}
 }
 
-// testHistoryStoredStatus stores the two progress states that end the call before its terminal facts, with the opened and with another database.
 func testHistoryStoredStatus(t *testing.T) {
 	const checkpoint = ImageCompleteSourceStoredCheckpointV1
 	complete := func(cp *ImageCheckpointV1) {
@@ -1566,6 +1561,11 @@ func testHistoryDamagePriority(t *testing.T, stored *historyStored) {
 		w.reseal(t, func(cp *ImageCheckpointV1) { cp.LogicalBytes = 533 })
 		refused(t, w, nil, historyLawError(ImageCompleteFailureContradictionV1, ImageCompleteSourceTerminalSummaryV1, ImageCompleteFieldLogicalBytesV1, nil), "integrity", 3)
 	})
+	t.Run("stored_count", func(t *testing.T) {
+		w, cut := missing(t), ImageFrontierStateV1{LeafDigest: stored.world.entries.root} // without its levels it still folds to the root
+		w.reseal(t, func(cp *ImageCheckpointV1) { cp.EntryCount, cp.LogicalBytes, cp.Frontier = 1, 89, cut })
+		refused(t, w, nil, historyLawError(ImageCompleteFailureContradictionV1, ImageCompleteSourceTerminalSummaryV1, ImageCompleteFieldEntryCountV1, nil), "integrity", 3)
+	})
 	t.Run("config", func(t *testing.T) {
 		w, other := missing(t), stored.world.cfg
 		other.MaxReaders = 493
@@ -1596,7 +1596,6 @@ func testHistoryDamagePriority(t *testing.T, stored *historyStored) {
 	}
 }
 
-// testHistoryDamagedRows damages rows of one height. The call reports the first one in reading order and reads nothing after it.
 func testHistoryDamagedRows(t *testing.T, small map[uint64]*historyStored) {
 	const current, lag = ImageSeedRoleCurrentV1, ImageSeedRoleLagV1
 	drop := func(rank uint8, role ImageSeedRoleV1, height uint64) func(*testing.T, *historyTestWorld) {
@@ -1604,7 +1603,6 @@ func testHistoryDamagedRows(t *testing.T, small map[uint64]*historyStored) {
 			dropHistoryRow(t, w, rank, w.historyPoint(t, rank, role, height).key)
 		}
 	}
-	// mix stores the row of height with the bytes from start to end taken from the row of the next height.
 	mix := func(rank uint8, role ImageSeedRoleV1, height uint64, start, end int) func(*testing.T, *historyTestWorld) {
 		return func(t *testing.T, w *historyTestWorld) {
 			row, next := w.indexRow(t, rank, role, height), w.indexRow(t, rank, role, height+1)
@@ -1673,11 +1671,18 @@ func testHistoryDamagedRows(t *testing.T, small map[uint64]*historyStored) {
 			}
 			assertHistoryEvidence(t, failure, err, w.historyPoint(t, rank, role, tc.height), imageHistoryVerdict{"stored row", tc.field, "integrity", "target index candidate"}, nil)
 			r.assertReads(t, reads, w.heightReads(tc.height, tc.at), spent, ImageCompleteHistoryObservedV1{})
+			if tc.field != missing {
+				same, err := mdbx.FixtureRawRowEqual(w.store, rank, failure.key, failure.value)
+				want, below := w.indexRow(t, rank, role, tc.height).Value, [40]byte{}
+				if tc.height > 0 {
+					below = w.facts[tc.height-1].CumulativeChainwork
+				}
+				logicalMDBXAssert(t, err == nil && same && bytes.Equal(failure.want, want) && failure.below == below, "values of the row = %x %x %x, %v", failure.value, failure.want, failure.below, err)
+			}
 		})
 	}
 }
 
-// testHistoryDamagedArtifacts damages the shared header or the shared body of a height with intact index rows.
 func testHistoryDamagedArtifacts(t *testing.T, small, large *historyStored) {
 	open := historyBudget{PointReads: 1, BodyVisits: 1, Work: 1}
 	read := func(length, windows, hash uint64) historyBudget {
@@ -1835,7 +1840,6 @@ func testHistoryRowCount(t *testing.T, stored *historyStored) {
 	}
 }
 
-// testHistoryRefusedWidths stores rows whose width the reader refuses. The engine error reaches the caller as it is.
 func testHistoryRefusedWidths(t *testing.T, stored *historyStored) {
 	target, damage := historyNative("row width", "integrity", "target index candidate"), historyNative("", "integrity", "nonlocalizable")
 	w := &stored.world
@@ -1940,7 +1944,6 @@ func testHistoryCheckedHolds(t *testing.T, stored *historyStored) {
 	})
 }
 
-// testHistoryCheckedFrame leaves the first body one byte short of its frame and then retries at the exact fit on the same store.
 func testHistoryCheckedFrame(t *testing.T, stored *historyStored) {
 	for _, tc := range []struct {
 		name             string
@@ -2066,7 +2069,6 @@ func testHistoryUnread(t *testing.T, stored *historyStored) {
 	}
 }
 
-// testHistoryCheckedIO fails one native read. Its exact error ends the call and stays with the store.
 func testHistoryCheckedIO(t *testing.T, stored *historyStored) {
 	w := &stored.world
 	first := historySum(w.openingCost(), historyHeaderCost())
@@ -2225,7 +2227,6 @@ func testHistoryCheckedStops(t *testing.T, stored *historyStored) {
 	}
 }
 
-// testHistoryAccountInLookup replaces the account during the first lookup, while the holds leave no room for a body frame.
 func testHistoryAccountInLookup(t *testing.T, stored *historyStored) {
 	w := stored.open(t)
 	withOtherHistoryAccount(t, mdbx.LaneOperation, func(owner *mdbx.OperationReservationOwner, replacement *mdbx.OperationAccount) {

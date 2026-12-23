@@ -1974,7 +1974,6 @@ func (r *historyRun) assertUsable(t *testing.T, op historyOp) {
 }
 
 type (
-	// historyStored is a closed store. An open call returns an independent copy.
 	historyStored struct {
 		world    historyTestWorld
 		dat, lck []byte
@@ -3267,7 +3266,7 @@ func TestImageCompleteHistoryMDBXControls(t *testing.T) {
 	w := newHistoryWorld(t, 0x68, 6, mdbx.StorageProfilePrunedV1, false)
 	t.Run("opening", func(t *testing.T) { testHistoryOpening(t, w) })
 	t.Run("validators", func(t *testing.T) { testHistoryValidators(t, w) })
-	t.Run("empty_image", func(t *testing.T) {
+	t.Run("small_image", func(t *testing.T) {
 		conflict := func(field ImageCompleteFieldV1) historyLaw {
 			return historyLawError(ImageCompleteFailureContradictionV1, ImageCompleteSourceTerminalSummaryV1, field, nil)
 		}
@@ -3275,6 +3274,14 @@ func TestImageCompleteHistoryMDBXControls(t *testing.T) {
 			{"key_without_entries", func(in *historyInput) { in.TerminalSummary.LastKey = new([36]byte) }, conflict(ImageCompleteFieldLastKeyV1), "local invariant", 3},
 			{"entry_of_empty_root", func(in *historyInput) {
 				in.TerminalSummary.EntryCount, in.TerminalSummary.LogicalBytes, in.TerminalSummary.LastKey = 1, 56, new([36]byte)
+				in.TerminalSummary.Frontier.LeafDigest = in.TerminalSummary.UTXORoot
+			}, conflict(ImageCompleteFieldEntryCountV1), "local invariant", 3},
+		})
+		testHistoryLawCases(t, newHistoryWorld(t, 0x70, 1, mdbx.StorageProfilePrunedV1, false), []historyLawCase{
+			{"key_of_one_entry", func(in *historyInput) { in.TerminalSummary.LastKey[35]++ }, conflict(ImageCompleteFieldLastKeyV1), "integrity", 3},
+			{"added_entry", func(in *historyInput) {
+				in.TerminalSummary.EntryCount, in.TerminalSummary.LogicalBytes = 2, 178
+				in.TerminalSummary.Frontier.Levels = []ImageFrontierLevelV1{{Depth: 7, Zero: mdbx.TreeChildV1{ID: mdbx.TreeNodeIDV1{Kind: mdbx.TreeNodeLeafV1, Depth: 288}}}}
 			}, conflict(ImageCompleteFieldEntryCountV1), "local invariant", 3},
 		})
 	})
@@ -3393,8 +3400,8 @@ func testHistoryValidators(t *testing.T, w *historyTestWorld) {
 		{"entry_count", func(in *historyInput) { in.TerminalSummary.EntryCount++ }, law(contradiction, summary, ImageCompleteFieldEntryCountV1, nil), integrity, 3},
 		{"no_entries", func(in *historyInput) { in.TerminalSummary = ImageCompleteTerminalSummaryV1{UTXORoot: root} }, law(contradiction, summary, ImageCompleteFieldEntryCountV1, nil), local, 3},
 		{"one_entry", func(in *historyInput) {
-			in.TerminalSummary.EntryCount, in.TerminalSummary.LogicalBytes, in.TerminalSummary.Frontier.Levels = 1, 56, nil
-		}, law(contradiction, summary, ImageCompleteFieldEntryCountV1, nil), integrity, 3},
+			in.TerminalSummary.EntryCount, in.TerminalSummary.LogicalBytes, in.TerminalSummary.Frontier = 1, 56, ImageFrontierStateV1{LeafDigest: root}
+		}, law(contradiction, summary, ImageCompleteFieldEntryCountV1, nil), local, 3},
 		{"size_of_base", func(in *historyInput) { historySize(in, 62_399_255_030) }, law(contradiction, summary, ImageCompleteFieldEntryCountV1, nil), integrity, 3},
 		{"size_over_base", func(in *historyInput) { historySize(in, 62_399_255_031) }, law(contradiction, summary, ImageCompleteFieldEntryCountV1, nil), local, 3},
 		{"logical_bytes", func(in *historyInput) { in.TerminalSummary.LogicalBytes-- }, law(contradiction, summary, ImageCompleteFieldLogicalBytesV1, nil), integrity, 3},
@@ -3402,10 +3409,11 @@ func testHistoryValidators(t *testing.T, w *historyTestWorld) {
 		{"last_key", func(in *historyInput) {
 			in.TerminalSummary.LastKey[1]++
 			in.TerminalSummary.Frontier.Levels[1].Zero.ID.RoutingKey[1]++
-		}, law(contradiction, summary, ImageCompleteFieldLastKeyV1, nil), integrity, 3},
+		}, law(contradiction, summary, ImageCompleteFieldLastKeyV1, nil), local, 3},
 		{"last_key_off_frontier", func(in *historyInput) { in.TerminalSummary.LastKey[35]++ }, law(contradiction, summary, ImageCompleteFieldLastKeyV1, nil), local, 3},
 		{"no_last_key", func(in *historyInput) { in.TerminalSummary.LastKey = nil }, law(contradiction, summary, ImageCompleteFieldLastKeyV1, nil), local, 3},
-		{"level", func(in *historyInput) { in.TerminalSummary.Frontier.Levels[0].Zero.Digest[0]++ }, law(contradiction, summary, ImageCompleteFieldFrontierV1, nil), integrity, 3},
+		{"level", func(in *historyInput) { in.TerminalSummary.Frontier.Levels[0].Zero.Digest[0]++ }, law(contradiction, summary, ImageCompleteFieldFrontierV1, nil), local, 3},
+		{"level_node", func(in *historyInput) { in.TerminalSummary.Frontier.Levels[0].Zero.ID.Depth++ }, law(contradiction, summary, ImageCompleteFieldFrontierV1, nil), integrity, 3},
 		{"level_depth", func(in *historyInput) { in.TerminalSummary.Frontier.Levels[0].Depth++ }, law(contradiction, summary, ImageCompleteFieldFrontierV1, nil), local, 3},
 		{"levels_288", func(in *historyInput) { historyLevels(in, 288) }, law(contradiction, summary, ImageCompleteFieldFrontierV1, nil), local, 3},
 		{"levels_289", func(in *historyInput) { historyLevels(in, 289) }, law(contradiction, summary, ImageCompleteFieldFrontierV1, nil), local, 3},
@@ -3462,7 +3470,6 @@ func historyChangedHeader(t *testing.T, fact *ImageCompleteHeaderFactV1, change 
 	logicalMDBXAssert(t, err == nil, "hash header: %v", err)
 }
 
-// testHistoryProtectedHeaders returns one contradictory header. The refusal follows the complete heights below it and precedes the rows of its height.
 func testHistoryProtectedHeaders(t *testing.T, small map[uint64]*historyStored) {
 	foreign := newHistorySpecWorld(t, 0x6d, historyWorldSpec{profile: mdbx.StorageProfileArchiveV1, foreignRoot: true})
 	foreign.archive(t, 1)
@@ -3532,7 +3539,6 @@ func testHistoryProtectedHeaders(t *testing.T, small map[uint64]*historyStored) 
 	}
 }
 
-// testHistorySourceError returns an error from the lookup itself, also one of the engine or of the account. None of these changes the evidence.
 func testHistorySourceError(t *testing.T, w *historyTestWorld) {
 	engine, shortage := &mdbx.EngineError{Class: mdbx.EngineIntegrity, Operation: "get", Code: -30796, Diagnostic: "MDBX_CORRUPTED"}, error(nil)
 	err := w.owner.WithOperation(mdbx.LaneOperation, func(account *mdbx.OperationAccount) error {
@@ -3544,6 +3550,7 @@ func testHistorySourceError(t *testing.T, w *historyTestWorld) {
 		errHistoryEffect, context.Canceled, &historyLaw{Kind: ImageCompleteFailureInvalidStoredV1},
 		engine, fmt.Errorf("source: %w", engine), shortage, fmt.Errorf("source: %w", shortage), fmt.Errorf("source: %w", refuseImageHistory(imageHistoryCanceled, nil)),
 		&ImageCompleteHistoryFailureV1{imageHistoryVerdict: imageHistoryVerdict{"control damage", "database id", "integrity", "nonlocalizable"}},
+		refuseImageHistory(imageHistoryCanceled, context.Canceled), refuseImageHistory(imageHistoryCapacity, shortage), refuseImageHistory(imageHistoryStaleGuard, nil),
 	} {
 		for _, height := range []uint64{0, 2} {
 			spent := historySum(w.openingCost(), w.heightsCost(height), historyBudget{HeaderLookups: 1, Work: 1})
@@ -3567,7 +3574,6 @@ type historyCallStep struct {
 	debit, dry historyBudget
 }
 
-// callSteps lists the debits of one whole call with one-row pages in order.
 func (w *historyTestWorld) callSteps(t *testing.T) (steps []historyCallStep) {
 	t.Helper()
 	add := func(row imageHistoryRow, debits ...historyBudget) {
@@ -3783,7 +3789,6 @@ func testHistoryValidatorOrder(t *testing.T, pruned, archive *historyTestWorld) 
 	})
 }
 
-// testHistoryOuterOwner covers replacement installations, whose store keeps no intent of its own.
 func testHistoryOuterOwner(t *testing.T) {
 	const outer = ImageCompleteSourceOuterIntentV1
 	for _, mode := range []ImageReplacementModeV1{ImageReplacementEconomyV1, ImageReplacementRetainedOldV1} {
@@ -3882,7 +3887,6 @@ func testHistoryCheckedToken(t *testing.T, w *historyTestWorld) {
 	}
 }
 
-// testHistoryStoppedLookup stops the call inside the lookup of a height. The lookup is paid and the header after it is not.
 func testHistoryStoppedLookup(t *testing.T, w *historyTestWorld) {
 	for _, fault := range historySingleStops() {
 		for _, height := range []uint64{0, 1, 720} {
@@ -3900,7 +3904,6 @@ func testHistoryStoppedLookup(t *testing.T, w *historyTestWorld) {
 	}
 }
 
-// testHistoryUnwoundCall leaves a callback by a panic or an exit of its goroutine. The call passes both on, frees its holds and keeps its debits.
 func testHistoryUnwoundCall(t *testing.T, w *historyTestWorld) {
 	for _, site := range []string{"context", "clock", "guard", "incarnation", "lookup"} {
 		for name, exit := range map[string]func(){"panic": func() { panic(errHistoryEffect) }, "goexit": runtime.Goexit} {
@@ -3986,7 +3989,6 @@ func testHistoryOuterObservations(t *testing.T, pruned, empty, short *historyTes
 	}
 }
 
-// testHistoryCheckedCallbacks lets one callback of a complete archive call report its fault, each in turn. The call ends before the next debit.
 func testHistoryCheckedCallbacks(t *testing.T, w *historyTestWorld) {
 	testHistoryEveryDebit(t, w)
 	steps := w.callSteps(t)
@@ -4040,7 +4042,6 @@ func testHistoryCheckedCallbacks(t *testing.T, w *historyTestWorld) {
 	logicalMDBXAssert(t, w.captureOld(t) == old, "stored state changed")
 }
 
-// historySpoil changes every fact of in that a call may read, writing through the nested pointers too.
 func historySpoil(in *historyInput) {
 	summary, original := &in.TerminalSummary, &in.ExpectedOriginal
 	in.OpeningConfig.PageSize++
@@ -4135,7 +4136,6 @@ func withOtherHistoryAccount(t *testing.T, kind mdbx.OperationKind, use func(*md
 	logicalMDBXAssert(t, err == nil, "second operation: %v", err)
 }
 
-// testHistoryCheckedHandles replaces a handle in place while the call runs. The call stops before its next effect and the replacement stays unused.
 func testHistoryCheckedHandles(t *testing.T, w, archive *historyTestWorld) {
 	lookup := historySum(archive.openingCost(), historyBudget{HeaderLookups: 1, Work: 1})
 	for _, kind := range []mdbx.OperationKind{mdbx.LaneOperation, mdbx.TreeOperation} {
@@ -4182,7 +4182,6 @@ type historyOtherSource struct{ *historyRun }
 
 func (historyOtherSource) IncarnationV1() uint64 { return 8 }
 
-// testHistoryReceiptScope changes one binding at a time, in a copy of the input and in the input itself. The receipt matches only the original input.
 func testHistoryReceiptScope(t *testing.T, w *historyTestWorld) {
 	var typedNil *historyRun
 	r, closedSource := newHistoryRead(w, historyGenerousBudget()), newHistoryRead(w, historyGenerousBudget())
@@ -4230,7 +4229,6 @@ func testHistoryReceiptScope(t *testing.T, w *historyTestWorld) {
 	logicalMDBXAssert(t, !kept.MatchesScope(&original) && !kept.MatchesCheckpoint(w.checkpoint), "the receipt matches after its planner")
 }
 
-// testHistoryReceiptCheckpoint presents encodable checkpoints that differ in one field, and overwrites the memory that the call was given.
 func testHistoryReceiptCheckpoint(t *testing.T, pruned, archive *historyTestWorld) {
 	for _, w := range []*historyTestWorld{pruned, archive} {
 		newHistoryRead(w, historyGenerousBudget()).accept(t, func(*historyInput) {}, func(in *historyInput, receipt historyReceipt) {
@@ -4270,7 +4268,6 @@ func testHistoryReceiptCheckpoint(t *testing.T, pruned, archive *historyTestWorl
 	}
 }
 
-// testHistoryReceiptUse expires one receipt through a copy. The copies made before it have the same state.
 func testHistoryReceiptUse(t *testing.T, w *historyTestWorld) {
 	newHistoryRead(w, historyGenerousBudget()).accept(t, nil, func(in *historyInput, receipt historyReceipt) {
 		value, boxed, pointer := receipt, struct{ historyReceipt }{receipt}, &receipt
@@ -4312,20 +4309,23 @@ func testHistoryReceiptUse(t *testing.T, w *historyTestWorld) {
 	})
 }
 
-// testHistoryReplacedBinding writes another account, grant or database into the input of a receipt before a check and in each callback of that check.
+// testHistoryReplacedBinding changes one fact of the input, or uses the receipt, before a check and in each callback of that check.
+// The third callback is the first one on the source of the input, which the check has read by then.
 func testHistoryReplacedBinding(t *testing.T, w *historyTestWorld) {
 	prior := newHistoryRead(w, historyGenerousBudget())
 	prior.accept(t, func(in *historyInput) { in.Attempt = uint64(8) }, func(_ *historyInput, receipt historyReceipt) {
 		logicalMDBXAssert(t, receipt.expire(), "the prior receipt has no use")
 	})
-	for handle, replace := range map[string]func(*historyInput, *mdbx.OperationAccount){
-		"grant":   func(in *historyInput, _ *mdbx.OperationAccount) { *in.Grant = prior.alias },
-		"account": func(in *historyInput, other *mdbx.OperationAccount) { *in.Account = *other },
-		"input":   func(in *historyInput, _ *mdbx.OperationAccount) { in.DatabaseID[0]++ },
+	for handle, replace := range map[string]func(*historyInput, *mdbx.OperationAccount, historyReceipt){
+		"grant":   func(in *historyInput, _ *mdbx.OperationAccount, _ historyReceipt) { *in.Grant = prior.alias },
+		"account": func(in *historyInput, other *mdbx.OperationAccount, _ historyReceipt) { *in.Account = *other },
+		"input":   func(in *historyInput, _ *mdbx.OperationAccount, _ historyReceipt) { in.DatabaseID[0]++ },
+		"source":  func(in *historyInput, _ *mdbx.OperationAccount, _ historyReceipt) { in.Source = nil },
+		"use":     func(_ *historyInput, _ *mdbx.OperationAccount, used historyReceipt) { used.expire() },
 	} {
 		r := newHistoryRead(w, historyGenerousBudget())
 		r.accept(t, nil, func(in *historyInput, receipt historyReceipt) {
-			alias, account, saved, other := receipt, *in.Account, *in.Grant, prior.alias
+			alias, account, saved, other, scope := receipt, *in.Account, *in.Grant, prior.alias, receipt.use.scope.Load()
 			logicalMDBXAssert(t, other.Initial() == saved.Initial() && other.Deadline().Equal(saved.Deadline()) && other.Spent() == saved.Spent(), "grants differ: %+v %+v", other.Spent(), saved.Spent())
 			logicalMDBXAssert(t, other.Remaining() == saved.Remaining() && other.Observed() == saved.Observed() && other.Spent() == w.openingCost(), "grants differ: %+v %+v", other.Remaining(), saved.Remaining())
 			withOtherHistoryAccount(t, mdbx.LaneOperation, func(_ *mdbx.OperationReservationOwner, replacement *mdbx.OperationAccount) {
@@ -4336,16 +4336,17 @@ func testHistoryReplacedBinding(t *testing.T, w *historyTestWorld) {
 						calls := 0
 						r.hook = func(string) {
 							if calls++; calls == at {
-								replace(in, replacement)
+								replace(in, replacement, alias)
 							}
 						}
 						if at == 0 {
-							replace(in, replacement)
+							replace(in, replacement, alias)
 						}
 						matched := matches()
-						*in.Account, *in.Grant, in.DatabaseID = account, saved, w.dbID
+						*in.Account, *in.Grant, in.DatabaseID, in.Source = account, saved, w.dbID, r
+						receipt.use.scope.Store(scope)
 						last = max(last, calls)
-						logicalMDBXAssert(t, matched == (at < 0 || handle == "input" && i == 1) && last > 0, "check %d matches %t with the %s replaced at callback %d of %d", i, matched, handle, at, last)
+						logicalMDBXAssert(t, matched == (at < 0 || handle == "input" && i == 1 || handle == "source" && (i == 1 || at > 2)) && last > 0, "check %d matches %t with the %s replaced at callback %d of %d", i, matched, handle, at, last)
 					}
 				}
 			})
