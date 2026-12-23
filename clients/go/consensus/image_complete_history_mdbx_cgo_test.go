@@ -3278,6 +3278,9 @@ func TestImageCompleteHistoryMDBXControls(t *testing.T) {
 			}, conflict(ImageCompleteFieldEntryCountV1), "local invariant", 3},
 		})
 		testHistoryLawCases(t, newHistoryWorld(t, 0x70, 1, mdbx.StorageProfilePrunedV1, false), []historyLawCase{
+			{"other_image", func(in *historyInput) {
+				in.TerminalSummary.LogicalBytes, in.TerminalSummary.Frontier.LeafDigest, in.TerminalSummary.UTXORoot = 90, testHashByte(0x71), testHashByte(0x71)
+			}, conflict(ImageCompleteFieldLogicalBytesV1), "local invariant", 3},
 			{"key_of_one_entry", func(in *historyInput) { in.TerminalSummary.LastKey[35]++ }, conflict(ImageCompleteFieldLastKeyV1), "integrity", 3},
 			{"added_entry", func(in *historyInput) {
 				in.TerminalSummary.EntryCount, in.TerminalSummary.LogicalBytes = 2, 178
@@ -3397,7 +3400,8 @@ func testHistoryValidators(t *testing.T, w *historyTestWorld) {
 		{"expected_pair", func(in *historyInput) { in.ExpectedOriginal.Destination.TargetLagID-- }, law(invalid, expected, ImageCompleteFieldDestinationPairV1, nil), local, 2},
 		{"zero_base_work", func(in *historyInput) { in.ExpectedOriginal.BaseWork = [40]byte{} }, law(invalid, expected, ImageCompleteFieldBaseWorkV1, nil), local, 2},
 		{"target_base_work", func(in *historyInput) { in.ExpectedOriginal.BaseWork = target }, law(invalid, expected, ImageCompleteFieldBaseWorkV1, nil), local, 2},
-		{"entry_count", func(in *historyInput) { in.TerminalSummary.EntryCount++ }, law(contradiction, summary, ImageCompleteFieldEntryCountV1, nil), integrity, 3},
+		{"entry_count", func(in *historyInput) { in.TerminalSummary.EntryCount-- }, law(contradiction, summary, ImageCompleteFieldEntryCountV1, nil), integrity, 3},
+		{"count_below_levels", func(in *historyInput) { in.TerminalSummary.EntryCount = 3 }, law(contradiction, summary, ImageCompleteFieldEntryCountV1, nil), local, 3},
 		{"no_entries", func(in *historyInput) { in.TerminalSummary = ImageCompleteTerminalSummaryV1{UTXORoot: root} }, law(contradiction, summary, ImageCompleteFieldEntryCountV1, nil), local, 3},
 		{"one_entry", func(in *historyInput) {
 			in.TerminalSummary.EntryCount, in.TerminalSummary.LogicalBytes, in.TerminalSummary.Frontier = 1, 56, ImageFrontierStateV1{LeafDigest: root}
@@ -3941,7 +3945,6 @@ func testHistoryUnwoundCall(t *testing.T, w *historyTestWorld) {
 	}
 }
 
-// testHistoryRetainedMemory compares the live heap at an early height with the heap at a late height and after the last row. The call keeps no row.
 func testHistoryRetainedMemory(t *testing.T, w *historyTestWorld) {
 	r, heap := newHistoryRead(w, historyGenerousBudget()), []uint64(nil)
 	whole, _ := r.coverageCost()

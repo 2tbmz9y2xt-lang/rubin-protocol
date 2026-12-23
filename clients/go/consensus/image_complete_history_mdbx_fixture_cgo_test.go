@@ -1356,6 +1356,7 @@ func testHistoryDamagedControls(t *testing.T, pruned, archive *historyStored) {
 				seedHistoryRow(t, w, 0, []byte{key}, changed)
 				failure, err := newHistoryRead(w, historyGenerousBudget()).verify(t, nil, nil)
 				assertHistoryEvidence(t, failure, err, imageHistoryRow{key: []byte{key}}, historyControlVerdict(field), nil)
+				logicalMDBXAssert(t, bytes.Equal(failure.value, changed) && bytes.Equal(failure.want, raw) && failure.below == [40]byte{}, "values of control %d = %x %x %x", key, failure.value, failure.want, failure.below)
 			}
 			seedHistoryRow(t, w, 0, []byte{key}, raw)
 		}
@@ -1538,7 +1539,6 @@ func testHistoryStoredLaw(t *testing.T, stores ...*historyStored) {
 	})
 }
 
-// testHistoryDamagePriority removes the first index row and adds an earlier fault, which must win without a rank 2 read.
 func testHistoryDamagePriority(t *testing.T, stored *historyStored) {
 	missing := func(t *testing.T) *historyTestWorld {
 		w := stored.open(t)
@@ -1673,10 +1673,7 @@ func testHistoryDamagedRows(t *testing.T, small map[uint64]*historyStored) {
 			r.assertReads(t, reads, w.heightReads(tc.height, tc.at), spent, ImageCompleteHistoryObservedV1{})
 			if tc.field != missing {
 				same, err := mdbx.FixtureRawRowEqual(w.store, rank, failure.key, failure.value)
-				want, below := w.indexRow(t, rank, role, tc.height).Value, [40]byte{}
-				if tc.height > 0 {
-					below = w.facts[tc.height-1].CumulativeChainwork
-				}
+				want, below := w.indexRow(t, rank, role, tc.height).Value, imageCompleteWork40FromUint64(tc.height)
 				logicalMDBXAssert(t, err == nil && same && bytes.Equal(failure.want, want) && failure.below == below, "values of the row = %x %x %x, %v", failure.value, failure.want, failure.below, err)
 			}
 		})
@@ -1742,6 +1739,8 @@ func testHistoryDamagedArtifacts(t *testing.T, small, large *historyStored) {
 				cause = failure.cause
 			}
 			assertHistoryEvidence(t, failure, err, w.historyPoint(t, tc.rank, 0, tc.height), imageHistoryVerdict{"shared damage", tc.field, "integrity", "nonlocalizable"}, cause)
+			kept := bytes.Equal(failure.value, value) && bytes.Equal(failure.want, w.facts[tc.height].RawHeader[:]) && failure.below == imageCompleteWork40FromUint64(tc.height)
+			logicalMDBXAssert(t, kept || tc.field != "shared header", "values of the header = %x %x %x", failure.value, failure.want, failure.below)
 			want := w.heightReads(tc.height, 5)
 			want.gets[4] += tc.spent.PointReads
 			r.assertReads(t, reads, want, historySum(before, tc.spent), ImageCompleteHistoryObservedV1{})
@@ -1815,7 +1814,6 @@ func testHistorySurplusRows(t *testing.T, small map[uint64]*historyStored) {
 	}
 }
 
-// testHistoryRowCount asks the exhaustion of a prefix for more rows than the store has, and for the rows of a store that has no index row at height 5.
 func testHistoryRowCount(t *testing.T, stored *historyStored) {
 	w, holed := stored.open(t), stored.open(t)
 	exhaust := func(w *historyTestWorld, rank uint8, role ImageSeedRoleV1, committed uint64, row imageHistoryRow, verdict imageHistoryVerdict) (*historyRun, *imageHistoryCheck) {
@@ -2036,7 +2034,6 @@ func testHistoryCheckedBodyShortage(t *testing.T, small, large *historyStored) {
 	}
 }
 
-// testHistoryUnread refuses the call at its opening checks, for a zero ceiling and for a counter at its end. No call reads the store or changes the balance.
 func testHistoryUnread(t *testing.T, stored *historyStored) {
 	w := stored.open(t)
 	for _, tc := range []struct {
