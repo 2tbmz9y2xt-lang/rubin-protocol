@@ -1138,7 +1138,7 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 
 type (
 	// imageMethodCensus finds the selectors that can reach one method: directly, through promotion, or through an interface or a type parameter that a
-	// type with the method can stand for. Whatever has no resolved type counts as a reference.
+	// type with the method can stand for. A selector, a type argument or a field embedded in a carrier counts as a reference if its type is not resolved.
 	imageMethodCensus struct {
 		target    *types.Func
 		sites     map[*ast.SelectorExpr]*types.Selection
