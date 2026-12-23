@@ -21,7 +21,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # Go-only profile usage: scripts/dev-env.sh --go -- <command> [args...]
 # Clear an inherited profile before adapting the leading --go prefix.
-unset RUBIN_GO_ONLY RUBIN_DEV_ENV_PROFILE
+unset RUBIN_GO_ONLY RUBIN_DEV_ENV_PROFILE RUBIN_DEV_ENV_FIPS_MODE
 RUBIN_DEV_ENV_PROFILE="dual"
 if [[ "${1:-}" == "--go" ]]; then
   if [[ $# -ge 3 && "${2:-}" == "--" && -n "${3:-}" ]]; then
@@ -34,6 +34,37 @@ if [[ "${1:-}" == "--go" ]]; then
     set -- "--"
   fi
 fi
+
+# Print the mode as off, ready or only, or fail on any other value. Trims leading and trailing
+# Unicode White_Space, matched as UTF-8 bytes in the C locale, and folds ASCII case.
+# Call it in a command substitution so that LC_ALL stays unchanged for the caller.
+# scripts/crypto/openssl/fips-preflight.sh has the same function, because each script also runs without the other.
+normalize_fips_mode() {
+  local value="$1" before="" space
+  LC_ALL=C
+  while [[ "${value}" != "${before}" ]]; do
+    before="${value}"
+    for space in $'\t' $'\n' $'\v' $'\f' $'\r' ' ' $'\xC2\x85' $'\xC2\xA0' $'\xE1\x9A\x80' \
+      $'\xE2\x80\x80' $'\xE2\x80\x81' $'\xE2\x80\x82' $'\xE2\x80\x83' $'\xE2\x80\x84' $'\xE2\x80\x85' \
+      $'\xE2\x80\x86' $'\xE2\x80\x87' $'\xE2\x80\x88' $'\xE2\x80\x89' $'\xE2\x80\x8A' \
+      $'\xE2\x80\xA8' $'\xE2\x80\xA9' $'\xE2\x80\xAF' $'\xE2\x81\x9F' $'\xE3\x80\x80'; do
+      value="${value#"${space}"}"
+      value="${value%"${space}"}"
+    done
+  done
+  case "${value}" in
+    "" | [oO][fF][fF]) echo "off" ;;
+    [rR][eE][aA][dD][yY]) echo "ready" ;;
+    [oO][nN][lL][yY]) echo "only" ;;
+    *)
+      echo "ERROR: invalid RUBIN_OPENSSL_FIPS_MODE" >&2
+      return 1
+      ;;
+  esac
+}
+
+# Refuse an invalid mode before any OpenSSL selection, tool check or dispatch.
+RUBIN_DEV_ENV_FIPS_MODE="$(normalize_fips_mode "${RUBIN_OPENSSL_FIPS_MODE:-}")" || exit 1
 
 # Normalize HOME in non-interactive shells (some runners start with HOME=/var/root
 # or another unwritable path even when uid != 0).
@@ -212,7 +243,7 @@ select_openssl() {
 
   # FIPS-mode convenience for bundle users:
   # if mode=only and explicit overrides are not set, auto-wire bundle FIPS config.
-  if [[ "${RUBIN_OPENSSL_FIPS_MODE:-off}" == "only" ]]; then
+  if [[ "${RUBIN_DEV_ENV_FIPS_MODE}" == "only" ]]; then
     if [[ -z "${OPENSSL_CONF:-}" && -n "${OPENSSL_DIR:-}" && -f "${OPENSSL_DIR}/ssl/openssl-fips.cnf" ]]; then
       export OPENSSL_CONF="${OPENSSL_DIR}/ssl/openssl-fips.cnf"
     fi
@@ -300,8 +331,7 @@ check_required() {
 }
 
 run_fips_only_guard() {
-  local mode="${RUBIN_OPENSSL_FIPS_MODE:-off}"
-  if [[ "${mode}" != "only" ]]; then
+  if [[ "${RUBIN_DEV_ENV_FIPS_MODE}" != "only" ]]; then
     return 0
   fi
   if [[ "${RUBIN_OPENSSL_SKIP_FIPS_GUARD:-0}" == "1" ]]; then

@@ -3,6 +3,8 @@ set -euo pipefail
 [[ "$(id -u)" != "0" ]] || { echo "FAIL: go_ci_env_test.sh requires a non-root user (rerun with uid != 0)" >&2; exit 1; }
 
 # Behavioral tests for scripts/dev-env.sh Go-only profile selection and dispatch.
+# With --fips-mode run only the RUBIN_OPENSSL_FIPS_MODE tests of dev-env.sh and fips-preflight.sh.
+if [[ $# -gt 1 || ( $# -eq 1 && "$1" != "--fips-mode" ) ]]; then echo "usage: go_ci_env_test.sh [--fips-mode]" >&2; exit 2; fi
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 DEV_ENV="${REPO_ROOT}/scripts/dev-env.sh"
@@ -267,6 +269,140 @@ test_fips_only_guard_blocks_then_dispatches_and_bypasses_self() {
   assert_eq "${LAST_RC}" "0" "direct FIPS preflight exit status"; assert_contains "${LAST_OUT}" "OK: fips-preflight passed for mode=only" "direct FIPS preflight output"; assert_not_contains "${LAST_OUT}" "enforcing FIPS-only runtime guard" "direct FIPS preflight recursion bypass"
   run_cold_env "RUBIN_OPENSSL_FIPS_MODE=only" "${DEV_ENV}" --go -- "${REPO_ROOT}/scripts/crypto/openssl/fips-preflight.sh"
   assert_eq "${LAST_RC}" "0" "absolute FIPS preflight exit status"; assert_contains "${LAST_OUT}" "OK: fips-preflight passed for mode=only" "absolute FIPS preflight output"; assert_not_contains "${LAST_OUT}" "enforcing FIPS-only runtime guard" "absolute FIPS preflight recursion bypass"
+}
+
+# Run one assertion and count a failure instead of stopping, so that later inputs still report.
+check() { ( "$@" ) || FIPS_MISMATCHES=$((FIPS_MISMATCHES + 1)); }
+count_text() { printf '%s\n' "$1" | grep -cF -- "$2" || true; }
+count_probes() { grep -cxF -- "$1" "${FIPS_PROBE_LOG}" || true; }
+run_fips_preflight() {
+  local prefix="$1"; shift
+  : >"${FIPS_PROBE_LOG}"
+  run_with_env "${COLD_HOME}" "${prefix}/bin:${COLD_PATH}" "${prefix}" "LD_LIBRARY_PATH=${prefix}/lib64:${prefix}/lib" "$@" "${FIPS_PREFLIGHT}"
+}
+run_fips_wrapper() {
+  local prefix="$1"; shift
+  : >"${FIPS_PROBE_LOG}"; rm -f -- "${FIPS_CHILD_LOG}"
+  run_with_env "${COLD_HOME}" "${COLD_PATH}" "${prefix}" "$@"
+}
+make_openssl_recorder_prefix() {
+  local entry
+  mkdir -p "${FIPS_PROBE_PREFIX}/bin"
+  for entry in ssl lib lib64; do
+    [[ ! -e "${HOST_OPENSSL_PREFIX}/${entry}" ]] || ln -s "${HOST_OPENSSL_PREFIX}/${entry}" "${FIPS_PROBE_PREFIX}/${entry}"
+  done
+  printf '#!/usr/bin/env bash\nprintf '\''%%s\\n'\'' "$*" >>%q\nexec %q "$@"\n' "${FIPS_PROBE_LOG}" "${HOST_OPENSSL_PREFIX}/bin/openssl" >"${FIPS_PROBE_PREFIX}/bin/openssl"
+  chmod +x "${FIPS_PROBE_PREFIX}/bin/openssl"
+}
+check_fips_load_refused() {
+  local label="$1" mode="RUBIN_OPENSSL_FIPS_MODE=$2" load_error="ERROR: OpenSSL cannot load provider=fips"
+  run_fips_preflight "${HOST_OPENSSL_PREFIX}" "${FIPS_UNUSABLE[@]}" "${mode}"
+  check assert_eq "${LAST_RC}" "1" "${label} standalone exit status"
+  check assert_contains "${LAST_ERR}" "${load_error}" "${label} standalone stderr"
+  run_fips_wrapper "${HOST_OPENSSL_PREFIX}" "${FIPS_UNUSABLE[@]}" "${mode}" "${DEV_ENV}" --go -- "${RECORDER}" "${FIPS_CHILD_LOG}"
+  check assert_file_absent "${FIPS_CHILD_LOG}" "${label} guarded child dispatch"
+  check assert_eq "${LAST_RC}" "1" "${label} guarded exit status"
+  check assert_contains "${LAST_ERR}" "${load_error}" "${label} guarded stderr"
+}
+check_unguarded_child() {
+  local label="$1"; shift
+  run_fips_wrapper "${HOST_OPENSSL_PREFIX}" "${FIPS_UNUSABLE[@]}" "$@" "${DEV_ENV}" --go -- "${RECORDER}" "${FIPS_CHILD_LOG}"
+  check assert_eq "${LAST_RC}" "0" "${label} wrapper exit status"
+  check assert_line_count "${FIPS_CHILD_LOG}" "1" "${label} child dispatch count"
+  check assert_not_contains "${LAST_OUT}" "enforcing FIPS-only runtime guard" "${label} wrapper stdout"
+}
+check_mode_off() {
+  local label="$1"; shift
+  run_fips_preflight "${HOST_OPENSSL_PREFIX}" "${FIPS_UNUSABLE[@]}" "$@"
+  check assert_eq "${LAST_RC}" "0" "${label} standalone exit status"
+  check assert_contains "${LAST_OUT}" $'[fips-preflight] mode=off\n' "${label} standalone mode"
+  check assert_not_contains "${LAST_OUT}" "trying to load provider=fips" "${label} standalone stdout"
+  check assert_not_contains "${LAST_ERR}" "provider=fips not available" "${label} standalone stderr"
+  check_unguarded_child "${label}" "$@"
+}
+check_mode_ready() {
+  local label="$1" mode="RUBIN_OPENSSL_FIPS_MODE=$2"
+  run_fips_preflight "${HOST_OPENSSL_PREFIX}" "${FIPS_UNUSABLE[@]}" "${mode}"
+  check assert_eq "${LAST_RC}" "0" "${label} standalone exit status"
+  check assert_contains "${LAST_OUT}" $'[fips-preflight] mode=ready\n' "${label} standalone mode"
+  check assert_contains "${LAST_ERR}" "WARN: provider=fips not available" "${label} standalone stderr"
+  check_unguarded_child "${label}" "${mode}"
+}
+check_mode_only_with_bundle() {
+  local label="$1" mode="RUBIN_OPENSSL_FIPS_MODE=$2" child="${TMP_ROOT}/fips-child.sh" modules="${HOST_OPENSSL_PREFIX}/lib64/ossl-modules" ok="OK: fips-preflight passed for mode=only"
+  [[ ! -d "${HOST_OPENSSL_PREFIX}/lib/ossl-modules" ]] || modules="${HOST_OPENSSL_PREFIX}/lib/ossl-modules"
+  printf '#!/usr/bin/env bash\nprintf '\''child conf=%%s modules=%%s\\n'\'' "${OPENSSL_CONF-unset}" "${OPENSSL_MODULES-unset}" | tee -a "$1"\n' >"${child}"; chmod +x "${child}"
+  run_fips_wrapper "${HOST_OPENSSL_PREFIX}" "${mode}" "${DEV_ENV}" --go -- "${child}" "${FIPS_CHILD_LOG}"
+  check assert_contains "${LAST_OUT}" "[fips-preflight] OPENSSL_CONF=${HOST_OPENSSL_PREFIX}/ssl/openssl-fips.cnf"$'\n' "${label} config at preflight"
+  check assert_eq "${LAST_RC}" "0" "${label} guarded exit status"
+  check assert_line_count "${FIPS_CHILD_LOG}" "1" "${label} guarded child dispatch count"
+  check assert_eq "$(count_text "${LAST_OUT}" "enforcing FIPS-only runtime guard")" "1" "${label} guard count"
+  check assert_eq "$(count_text "${LAST_OUT}" "${ok}")" "1" "${label} successful preflight count"
+  check assert_contains "${LAST_OUT}" "${ok}"$'\n'"child conf=${HOST_OPENSSL_PREFIX}/ssl/openssl-fips.cnf modules=${modules}" "${label} child paths after the guard"
+  run_fips_wrapper "${FIPS_PROBE_PREFIX}" "${mode}" "${DEV_ENV}" --go -- "${RECORDER}" "${FIPS_CHILD_LOG}"
+  check assert_eq "${LAST_RC}" "0" "${label} recorded guard exit status"
+  check assert_eq "$(count_probes "list -signature-algorithms -provider fips")" "2" "${label} provider ML-DSA listing and requirement"
+  check assert_eq "$(count_probes "list -signature-algorithms -propquery fips=yes")" "1" "${label} fips=yes ML-DSA requirement"
+}
+check_mode_refused() {
+  local label="$1"
+  check assert_eq "${LAST_RC}" "1" "${label} exit status"
+  check assert_eq "${LAST_ERR}" "ERROR: invalid RUBIN_OPENSSL_FIPS_MODE" "${label} stderr"
+  check assert_eq "${LAST_OUT}" "" "${label} stdout"
+  check assert_eq "$(cat "${FIPS_PROBE_LOG}")" "" "${label} OpenSSL calls"
+}
+check_invalid_mode() {
+  local label="$1" mode="RUBIN_OPENSSL_FIPS_MODE=$2" skip
+  for skip in 1 0; do
+    run_fips_wrapper "${FIPS_PROBE_PREFIX}" "${FIPS_UNUSABLE[@]}" "${mode}" "RUBIN_OPENSSL_SKIP_FIPS_GUARD=${skip}" "${DEV_ENV}" --go -- "${RECORDER}" "${FIPS_CHILD_LOG}"
+    check assert_file_absent "${FIPS_CHILD_LOG}" "${label} skip=${skip} child dispatch"
+    check_mode_refused "${label} skip=${skip} wrapper"
+    run_fips_wrapper "${FIPS_PROBE_PREFIX}" "${FIPS_UNUSABLE[@]}" "${mode}" "RUBIN_OPENSSL_SKIP_FIPS_GUARD=${skip}" "${DEV_ENV}"
+    check_mode_refused "${label} skip=${skip} summary"
+  done
+  run_fips_preflight "${FIPS_PROBE_PREFIX}" "${FIPS_UNUSABLE[@]}" "${mode}"
+  check_mode_refused "${label} standalone"
+}
+
+test_fips_mode_spellings() {
+  local FIPS_MISMATCHES=0 FIPS_PREFLIGHT="${REPO_ROOT}/scripts/crypto/openssl/fips-preflight.sh"
+  local FIPS_PROBE_PREFIX="${TMP_ROOT}/openssl-recorder" FIPS_PROBE_LOG="${TMP_ROOT}/openssl-calls.log" FIPS_CHILD_LOG="${TMP_ROOT}/fips-mode-child.log"
+  local -a FIPS_UNUSABLE=("RUBIN_OPENSSL_CONF=/dev/null" "RUBIN_OPENSSL_MODULES=/dev/null")
+  # The 25 code points of Unicode White_Space in UTF-8.
+  local unicode_space=$'\t\n\v\f\r \xC2\x85\xC2\xA0\xE1\x9A\x80\xE2\x80\x80\xE2\x80\x81\xE2\x80\x82\xE2\x80\x83\xE2\x80\x84\xE2\x80\x85\xE2\x80\x86\xE2\x80\x87\xE2\x80\x88\xE2\x80\x89\xE2\x80\x8A\xE2\x80\xA8\xE2\x80\xA9\xE2\x80\xAF\xE2\x81\x9F\xE3\x80\x80'
+  make_openssl_recorder_prefix
+
+  check_fips_load_refused "ONLY" "ONLY"
+  check_fips_load_refused "only" "only"
+  check_fips_load_refused "U+0020 padded OnLy" " OnLy "
+  check_fips_load_refused "U+00A0 padded OnLy" $'\xC2\xA0OnLy\xC2\xA0'
+
+  check_mode_only_with_bundle "only with bundle" "only"
+  check_mode_only_with_bundle "U+0020 padded OnLy with bundle" " OnLy "
+
+  check_mode_off "unset mode"
+  check_mode_off "empty mode" "RUBIN_OPENSSL_FIPS_MODE="
+  check_mode_off "whitespace mode" "RUBIN_OPENSSL_FIPS_MODE=${unicode_space}"
+  check_mode_off "off" "RUBIN_OPENSSL_FIPS_MODE=off"
+  check_mode_off "U+0020 padded OFF" "RUBIN_OPENSSL_FIPS_MODE= OFF "
+
+  check_mode_ready "ready" "ready"
+  check_mode_ready "U+0020 padded ReAdY" " ReAdY "
+
+  check_unguarded_child "skipped guard for padded OnLy" "RUBIN_OPENSSL_FIPS_MODE= OnLy " "RUBIN_OPENSSL_SKIP_FIPS_GUARD=1"
+  run_fips_wrapper "${HOST_OPENSSL_PREFIX}" "${FIPS_UNUSABLE[@]}" "RUBIN_OPENSSL_FIPS_MODE= OnLy " "RUBIN_OPENSSL_SKIP_FIPS_GUARD=1" "${DEV_ENV}" --go -- "${FIPS_PREFLIGHT}"
+  check assert_eq "${LAST_RC}" "1" "requested preflight with skipped guard exit status"
+  check assert_contains "${LAST_ERR}" "ERROR: OpenSSL cannot load provider=fips" "requested preflight with skipped guard stderr"
+
+  # The recorder sees the probes of a valid mode in both entrypoints before an empty record counts.
+  run_fips_preflight "${FIPS_PROBE_PREFIX}" "${FIPS_UNUSABLE[@]}" "RUBIN_OPENSSL_FIPS_MODE=off"
+  check assert_eq "$(count_probes "version -a")" "1" "recorded standalone version probe"
+  run_fips_wrapper "${FIPS_PROBE_PREFIX}" "${FIPS_UNUSABLE[@]}" "RUBIN_OPENSSL_FIPS_MODE=off" "${DEV_ENV}"
+  check assert_eq "$(count_probes "version")" "1" "recorded summary version probe"
+  check_invalid_mode "strict" "strict"
+  check_invalid_mode "on ly" "on ly"
+
+  (( FIPS_MISMATCHES == 0 )) || fail "FIPS mode mismatches: ${FIPS_MISMATCHES}"
 }
 
 test_cold_host_legacy_refusal() {
@@ -1196,6 +1332,13 @@ if (PATH="${COLD_PATH}"; hash -r; command -v cargo >/dev/null 2>&1 || command -v
 fi
 HOST_OPENSSL_PREFIX="$(resolve_openssl_prefix)"
 
+if [[ "${1:-}" == "--fips-mode" ]]; then
+  test_fips_mode_spellings
+  test_fips_only_guard_blocks_then_dispatches_and_bypasses_self
+  echo "OK: go_ci_env_test --fips-mode passed"
+  exit 0
+fi
+
 test_go_profile_cold_home_and_exit_code
 test_go_profile_omits_cargo_bin_from_path
 test_go_profile_unsets_p2p_interop
@@ -1207,6 +1350,7 @@ test_go_profile_required_tools_refusal
 test_dual_missing_rustc_refusal
 test_check_required_ordering
 test_check_required_precedes_fips_only_guard
+test_fips_mode_spellings
 test_fips_only_guard_blocks_then_dispatches_and_bypasses_self
 if host_has_rust; then
   test_dual_host_legacy_controls
