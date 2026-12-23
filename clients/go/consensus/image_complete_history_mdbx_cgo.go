@@ -787,7 +787,7 @@ type (
 // (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8). It returns a live receipt only for complete coverage. A short committed prefix is refused as
 // unfinished history after its rows are verified. A refusal returns the zero receipt, the evidence and the exact first error, and keeps its debits.
 // The caller must not run another operation on the grant or the Reader until the call returns, and holds the bytes of the encoded configuration, the
-// decoded checkpoint, the evidence and the receipt on Account.
+// decoded authority row with its checkpoint, the evidence and the receipt on Account.
 func (in *ImageCompletePlanInputV1) CheckHistoryMDBX(ctx context.Context) (ImageCompleteHistoryCoverageV1, *ImageCompleteHistoryFailureV1, error) {
 	c := new(imageHistoryCheck)
 	err := imageHistorySteps(func() (err error) {
@@ -804,7 +804,7 @@ func (in *ImageCompletePlanInputV1) CheckHistoryMDBX(ctx context.Context) (Image
 	return ImageCompleteHistoryCoverageV1{use: &imageHistoryCoverage{imageHistoryScope: c.imageHistoryScope, digest: c.digest}}, nil, nil
 }
 
-// MatchesScope reports whether the live receipt was issued for the same Reader, account, grant, attempt, generations and guarded source as in.
+// MatchesScope reports whether the live receipt was issued for the same Reader, account, grant, attempt, generations and source incarnation as in.
 func (c ImageCompleteHistoryCoverageV1) MatchesScope(in *ImageCompletePlanInputV1) bool {
 	return in != nil && c.live() && c.use.protected(in.Source) && c.use.issuedFor(in)
 }
@@ -1150,7 +1150,7 @@ func (c *imageHistoryCheck) outerDisposition() string {
 	}
 }
 
-// imageHistoryFactDisposition separates a possible terminal summary that disagrees with the stored one from facts that no stored row can explain.
+// imageHistoryFactDisposition separates a possible count, size, last key and frontier that disagree with the stored ones from facts that no stored row can explain.
 func imageHistoryFactDisposition(field ImageCompleteFieldV1, summary ImageCompleteTerminalSummaryV1) string {
 	stored := []ImageCompleteFieldV1{ImageCompleteFieldEntryCountV1, ImageCompleteFieldLogicalBytesV1, ImageCompleteFieldLastKeyV1, ImageCompleteFieldFrontierV1}
 	if slices.Contains(stored, field) && validImageFrontierState(summary.EntryCount, summary.LogicalBytes, summary.LastKey, summary.Frontier) {
