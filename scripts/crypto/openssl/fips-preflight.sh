@@ -13,12 +13,42 @@ set -euo pipefail
 #     - off   (default): print summary only, exit 0
 #     - ready: attempt to load fips provider, but do not fail if unavailable
 #     - only : require fips provider + ML-DSA baseline capability, otherwise exit non-zero
+#   Surrounding Unicode whitespace and ASCII case are ignored. Unset or empty means off.
+#   Any other value exits 1 before the first OpenSSL call.
 #
 # Expected usage:
 #   scripts/dev-env.sh -- scripts/crypto/openssl/fips-preflight.sh
 #
 
-MODE="${RUBIN_OPENSSL_FIPS_MODE:-off}"
+# Print the mode as off, ready or only, or fail on any other value. Trims leading and trailing
+# Unicode White_Space, matched as UTF-8 bytes in the C locale, and folds ASCII case.
+# Call it in a command substitution so that LC_ALL stays unchanged for the caller.
+# scripts/dev-env.sh has the same function, because each script also runs without the other.
+normalize_fips_mode() {
+  local value="$1" before="" space
+  LC_ALL=C
+  while [[ "${value}" != "${before}" ]]; do
+    before="${value}"
+    for space in $'\t' $'\n' $'\v' $'\f' $'\r' ' ' $'\xC2\x85' $'\xC2\xA0' $'\xE1\x9A\x80' \
+      $'\xE2\x80\x80' $'\xE2\x80\x81' $'\xE2\x80\x82' $'\xE2\x80\x83' $'\xE2\x80\x84' $'\xE2\x80\x85' \
+      $'\xE2\x80\x86' $'\xE2\x80\x87' $'\xE2\x80\x88' $'\xE2\x80\x89' $'\xE2\x80\x8A' \
+      $'\xE2\x80\xA8' $'\xE2\x80\xA9' $'\xE2\x80\xAF' $'\xE2\x81\x9F' $'\xE3\x80\x80'; do
+      value="${value#"${space}"}"
+      value="${value%"${space}"}"
+    done
+  done
+  case "${value}" in
+    "" | [oO][fF][fF]) echo "off" ;;
+    [rR][eE][aA][dD][yY]) echo "ready" ;;
+    [oO][nN][lL][yY]) echo "only" ;;
+    *)
+      echo "ERROR: invalid RUBIN_OPENSSL_FIPS_MODE" >&2
+      return 1
+      ;;
+  esac
+}
+
+MODE="$(normalize_fips_mode "${RUBIN_OPENSSL_FIPS_MODE:-}")" || exit 1
 FIPS_CONF="${RUBIN_OPENSSL_CONF:-${OPENSSL_CONF:-}}"
 FIPS_MODULES="${RUBIN_OPENSSL_MODULES:-${OPENSSL_MODULES:-}}"
 
