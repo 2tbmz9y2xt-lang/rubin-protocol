@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -148,9 +149,32 @@ func resolveOpenSSLBundlePaths(t *testing.T) (string, string) {
 	return "", ""
 }
 
+func ensurePathInsideDir(t *testing.T, dir, path string) {
+	t.Helper()
+	absDir := mustVal[string](t, "abs dir")(filepath.Abs(dir))
+	absPath := mustVal[string](t, "abs path")(filepath.Abs(path))
+	if strings.ContainsAny(absPath, "\r\n\x00") {
+		t.Fatalf("path %q contains control characters", absPath)
+	}
+	rel := mustVal[string](t, "rel path")(filepath.Rel(absDir, absPath))
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		t.Fatalf("path %q escapes directory %q (rel=%q)", absPath, absDir, rel)
+	}
+}
+
+func quoteOpenSSLConfValue(t *testing.T, val string) string {
+	t.Helper()
+	if strings.ContainsAny(val, "\r\n\x00") {
+		t.Fatalf("OpenSSL config value %q contains control characters", val)
+	}
+	escaped := strings.NewReplacer(`\`, `\\`, `"`, `\"`, `$`, `\$`).Replace(val)
+	return `"` + escaped + `"`
+}
+
 func ownedCtxPath(t *testing.T, dir, name, body string) string {
 	t.Helper()
 	path := mustVal[string](t, "abs "+name)(filepath.Abs(filepath.Join(dir, name)))
+	ensurePathInsideDir(t, dir, path)
 	if body == "" {
 		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected %s absent, stat err=%v", path, err)
@@ -196,24 +220,33 @@ func assertSameTxError(t *testing.T, label string, got, want error) {
 	}
 }
 
-func runFixedSpendChildProc(t *testing.T) {
+func anchoredSubtestRunPattern(name string) string {
+	parts := strings.Split(name, "/")
+	for i, part := range parts {
+		parts[i] = "^" + regexp.QuoteMeta(part) + "$"
+	}
+	return strings.Join(parts, "/")
+}
+
+func runInLocalFaultChild(t *testing.T, fn func(*testing.T)) {
 	t.Helper()
+	const tokenEnv = "RUBIN_LOCAL_FAULT_CHILD_TOKEN"
+	if os.Getenv(tokenEnv) == fmt.Sprintf("%d:%s", os.Getppid(), t.Name()) {
+		fn(t)
+		t.Logf("LOCAL_FAULT_CHILD_DONE=%s", t.Name())
+		return
+	}
 	env := slices.DeleteFunc(os.Environ(), func(kv string) bool {
-		return strings.SplitN(kv, "=", 2)[0] == "RUBIN_FIXED_SPEND_CHILD_TOKEN"
+		return strings.SplitN(kv, "=", 2)[0] == tokenEnv
 	})
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(
-		ctx,
-		mustVal[string](t, "os.Executable")(os.Executable()),
-		"-test.run=^TestConsensusValidation_OpenSSLInitFaultCarriesLocalCryptoBackendFaultCause$/^FixedSpend$",
-		"-test.count=1",
-		"-test.v",
-	)
-	cmd.Env = append(env, fmt.Sprintf("RUBIN_FIXED_SPEND_CHILD_TOKEN=%d:%s", os.Getpid(), t.Name()))
+	exe := mustVal[string](t, "os.Executable")(os.Executable())
+	cmd := exec.CommandContext(ctx, exe, "-test.run="+anchoredSubtestRunPattern(t.Name()), "-test.count=1", "-test.v")
+	cmd.Env = append(env, fmt.Sprintf("%s=%d:%s", tokenEnv, os.Getpid(), t.Name()))
 	out, err := cmd.CombinedOutput()
-	if err != nil || strings.Contains(string(out), "--- SKIP:") || !strings.Contains(string(out), "FIXED_SPEND_CHILD_DONE\n") {
-		t.Fatalf("fixed spend child failed err=%v:\n%s", err, out)
+	if err != nil || strings.Contains(string(out), "--- SKIP:") || !strings.Contains(string(out), "LOCAL_FAULT_CHILD_DONE="+t.Name()+"\n") {
+		t.Fatalf("local fault child %s failed err=%v:\n%s", t.Name(), err, out)
 	}
 }
 
@@ -221,15 +254,23 @@ func singleLineError(err error) string {
 	return strings.NewReplacer("\r", " ", "\n", " ").Replace(err.Error())
 }
 
-func runBootstrapChildProc(t *testing.T, tokenEnv, markerPrefix string) {
-	t.Helper()
-	env := slices.DeleteFunc(os.Environ(), func(kv string) bool {
-		return strings.SplitN(kv, "=", 2)[0] == tokenEnv
+func bootstrapChildEnv(tokenEnv string, stripOpenSSLEnv bool) []string {
+	drop := []string{tokenEnv}
+	if stripOpenSSLEnv {
+		drop = append(drop, "RUBIN_OPENSSL_FIPS_MODE", "RUBIN_OPENSSL_CONF", "RUBIN_OPENSSL_MODULES", "OPENSSL_CONF", "OPENSSL_MODULES")
+	}
+	return slices.DeleteFunc(os.Environ(), func(kv string) bool {
+		return slices.Contains(drop, strings.SplitN(kv, "=", 2)[0])
 	})
+}
+
+func runBootstrapChildProc(t *testing.T, tokenEnv, markerPrefix string, stripOpenSSLEnv bool) {
+	t.Helper()
+	env := bootstrapChildEnv(tokenEnv, stripOpenSSLEnv)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	exe := mustVal[string](t, "os.Executable")(os.Executable())
-	cmd := exec.CommandContext(ctx, exe, "-test.run=^"+t.Name()+"$", "-test.count=1", "-test.v")
+	cmd := exec.CommandContext(ctx, exe, "-test.run="+anchoredSubtestRunPattern(t.Name()), "-test.count=1", "-test.v")
 	cmd.Env = append(env, tokenEnv+"="+fmt.Sprintf("%d:%s", os.Getpid(), t.Name()))
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -249,6 +290,14 @@ func runBootstrapChildProc(t *testing.T, tokenEnv, markerPrefix string) {
 		}
 	}
 	t.Fatalf("bootstrap child %s missing completion marker %s:\n%s", t.Name(), markerPrefix, out)
+}
+
+func assertMissingModulesObserved(t *testing.T) {
+	t.Helper()
+	err := opensslBootstrap(true, "", "")
+	if err == nil || !strings.Contains(err.Error(), "OSSL_PROVIDER_load(fips) failed") || !strings.Contains(err.Error(), "could not load the shared library") {
+		t.Fatalf("expected missing-modules FIPS load error after non-empty config args, got: %v", err)
+	}
 }
 
 func bundleOwnedCtxEnv(t *testing.T, dir, name, conf, mods string) []string {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -91,17 +92,18 @@ func mustTxErrorCause(t *testing.T, err error, wantCode ErrorCode, wantMsg strin
 // latched it.
 func TestConsensusValidation_OpenSSLInitFaultCarriesLocalCryptoBackendFaultCause(t *testing.T) {
 	t.Run("FixedSpend", func(t *testing.T) {
-		if os.Getenv("RUBIN_FIXED_SPEND_CHILD_TOKEN") != fmt.Sprintf("%d:%s", os.Getppid(), t.Name()) {
-			runFixedSpendChildProc(t)
-			return
-		}
-		fix := loadCVU06Fixture(t)
-		fixture := localFaultFixture{txBytes: fix.txBytes, utxos: cloneUtxoSet(fix.utxos)}
-		mustNoErr(t, "initial fixed spend check", fixture.check(fixture.chainID))
-		assertLatchedInitFault(t, fixture)
-		t.Logf("FIXED_SPEND_CHILD_DONE")
+		runInLocalFaultChild(t, func(t *testing.T) {
+			fix := loadCVU06Fixture(t)
+			fixture := localFaultFixture{txBytes: fix.txBytes, utxos: cloneUtxoSet(fix.utxos)}
+			mustNoErr(t, "initial fixed spend check", fixture.check(fixture.chainID))
+			assertLatchedInitFault(t, fixture)
+		})
 	})
-	t.Run("RandomFixture", func(t *testing.T) { assertLatchedInitFault(t, newLocalFaultFixture(t)) })
+	t.Run("RandomFixture", func(t *testing.T) {
+		runInLocalFaultChild(t, func(t *testing.T) {
+			assertLatchedInitFault(t, newLocalFaultFixture(t))
+		})
+	})
 }
 
 func assertLatchedInitFault(t *testing.T, fixture localFaultFixture) {
@@ -131,24 +133,26 @@ func assertLatchedInitFault(t *testing.T, fixture localFaultFixture) {
 // Matrix row 2: the one-shot verifier returning an INTERNAL error keeps
 // TX_ERR_SIG_INVALID and its exact message, typed LOCAL_CRYPTO_BACKEND_FAULT.
 func TestConsensusValidation_OpenSSLOneShotFaultCarriesLocalCryptoBackendFaultCause(t *testing.T) {
-	fixture := newLocalFaultFixture(t)
+	runInLocalFaultChild(t, func(t *testing.T) {
+		fixture := newLocalFaultFixture(t)
 
-	resetOpenSSLBootstrapStateForTests()
-	t.Cleanup(resetOpenSSLBootstrapStateForTests)
-	t.Cleanup(func() { opensslVerifySigOneShotFn = opensslVerifySigOneShot })
-	opensslVerifySigOneShotFn = func(string, []byte, []byte, []byte) (bool, error) {
-		return false, errors.New("synthetic EVP_DigestVerify failure")
-	}
+		resetOpenSSLBootstrapStateForTests()
+		t.Cleanup(resetOpenSSLBootstrapStateForTests)
+		t.Cleanup(func() { opensslVerifySigOneShotFn = opensslVerifySigOneShot })
+		opensslVerifySigOneShotFn = func(string, []byte, []byte, []byte) (bool, error) {
+			return false, errors.New("synthetic EVP_DigestVerify failure")
+		}
 
-	mustTxErrorCause(
-		t,
-		fixture.check(fixture.chainID),
-		TX_ERR_SIG_INVALID,
-		"verify_sig: EVP_DigestVerify internal error",
-		TxErrorCauseLocalCryptoBackendFault,
-	)
-	opensslVerifySigOneShotFn = opensslVerifySigOneShot
-	mustNoErr(t, "CheckTransaction after clearing transient one-shot fault", fixture.check(fixture.chainID))
+		mustTxErrorCause(
+			t,
+			fixture.check(fixture.chainID),
+			TX_ERR_SIG_INVALID,
+			"verify_sig: EVP_DigestVerify internal error",
+			TxErrorCauseLocalCryptoBackendFault,
+		)
+		opensslVerifySigOneShotFn = opensslVerifySigOneShot
+		mustNoErr(t, "CheckTransaction after clearing transient one-shot fault", fixture.check(fixture.chainID))
+	})
 }
 
 // Matrix rows 4 and 5 at the SOURCE: with a healthy backend a
@@ -156,32 +160,34 @@ func TestConsensusValidation_OpenSSLOneShotFaultCarriesLocalCryptoBackendFaultCa
 // keep their public errors and select NO cause, so no consumer can mistake
 // them for a local fault.
 func TestConsensusValidation_HealthyBackendCandidateFailuresCarryNoCause(t *testing.T) {
-	fixture := newLocalFaultFixture(t)
+	runInLocalFaultChild(t, func(t *testing.T) {
+		fixture := newLocalFaultFixture(t)
 
-	// Signed against fixture.chainID, validated against a different chain id:
-	// the sighash digest differs, so the backend decides "invalid" with no
-	// error of its own.
-	var otherChainID [32]byte
-	otherChainID[0] = 0x99
-	mustTxErrorCause(
-		t,
-		fixture.check(otherChainID),
-		TX_ERR_SIG_INVALID,
-		"CORE_P2PK signature invalid",
-		TxErrorCauseUnspecified,
-	)
+		// Signed against fixture.chainID, validated against a different chain id:
+		// the sighash digest differs, so the backend decides "invalid" with no
+		// error of its own.
+		var otherChainID [32]byte
+		otherChainID[0] = 0x99
+		mustTxErrorCause(
+			t,
+			fixture.check(otherChainID),
+			TX_ERR_SIG_INVALID,
+			"CORE_P2PK signature invalid",
+			TxErrorCauseUnspecified,
+		)
 
-	_, err := CheckTransaction([]byte{0xFF, 0x00, 0x13, 0x37}, fixture.utxos, 200, 0, fixture.chainID)
-	var txErr *TxError
-	if !errors.As(err, &txErr) {
-		t.Fatalf("malformed candidate: errors.As(*TxError) failed for %T: %v", err, err)
-	}
-	if txErr.Code != TX_ERR_PARSE {
-		t.Fatalf("malformed candidate Code=%s, want %s", txErr.Code, TX_ERR_PARSE)
-	}
-	if txErr.Cause() != TxErrorCauseUnspecified {
-		t.Fatalf("malformed candidate Cause()=%d, want TxErrorCauseUnspecified", txErr.Cause())
-	}
+		_, err := CheckTransaction([]byte{0xFF, 0x00, 0x13, 0x37}, fixture.utxos, 200, 0, fixture.chainID)
+		var txErr *TxError
+		if !errors.As(err, &txErr) {
+			t.Fatalf("malformed candidate: errors.As(*TxError) failed for %T: %v", err, err)
+		}
+		if txErr.Code != TX_ERR_PARSE {
+			t.Fatalf("malformed candidate Code=%s, want %s", txErr.Code, TX_ERR_PARSE)
+		}
+		if txErr.Cause() != TxErrorCauseUnspecified {
+			t.Fatalf("malformed candidate Cause()=%d, want TxErrorCauseUnspecified", txErr.Cause())
+		}
+	})
 }
 
 func TestEnsureOpenSSLBootstrap_ModeOffNoop(t *testing.T) {
@@ -256,7 +262,7 @@ func TestVerifySig_FIPSOnlyModeValidOrSkip(t *testing.T) {
 // bootstrap path still honors FIPS mode when explicitly requested.
 func TestEnsureOpenSSLBootstrap_FIPSOnlyOrSkip(t *testing.T) {
 	if os.Getenv("RUBIN_FIPS_ONLY_CHILD_TOKEN") != fmt.Sprintf("%d:%s", os.Getppid(), t.Name()) {
-		runBootstrapChildProc(t, "RUBIN_FIPS_ONLY_CHILD_TOKEN", "FIPS_ONLY_CHILD_DONE")
+		runBootstrapChildProc(t, "RUBIN_FIPS_ONLY_CHILD_TOKEN", "FIPS_ONLY_CHILD_DONE", false)
 		return
 	}
 	resetOpenSSLBootstrapStateForTests()
@@ -276,18 +282,26 @@ func TestEnsureOpenSSLBootstrap_FIPSOnlyOrSkip(t *testing.T) {
 
 func TestOpenSSLBootstrap_NonEmptyConfigArgs(t *testing.T) {
 	if os.Getenv("RUBIN_NONEMPTY_CONFIG_CHILD_TOKEN") != fmt.Sprintf("%d:%s", os.Getppid(), t.Name()) {
-		runBootstrapChildProc(t, "RUBIN_NONEMPTY_CONFIG_CHILD_TOKEN", "NONEMPTY_CONFIG_CHILD_DONE")
+		runBootstrapChildProc(t, "RUBIN_NONEMPTY_CONFIG_CHILD_TOKEN", "NONEMPTY_CONFIG_CHILD_DONE", true)
 		return
 	}
 	resetOpenSSLBootstrapStateForTests()
 	t.Cleanup(resetOpenSSLBootstrapStateForTests)
+	if os.Getenv("OPENSSL_CONF") != "" || os.Getenv("OPENSSL_MODULES") != "" {
+		t.Fatalf("expected stripped OpenSSL env, got OPENSSL_CONF=%q OPENSSL_MODULES=%q", os.Getenv("OPENSSL_CONF"), os.Getenv("OPENSSL_MODULES"))
+	}
 
-	if err := opensslBootstrap(false, "/tmp/rubin-nonexistent-openssl.cnf", "/tmp/rubin-nonexistent-ossl-modules"); err != nil {
+	dir := t.TempDir()
+	missingConf := ownedCtxPath(t, dir, "missing_openssl.cnf", "")
+	missingMods := ownedCtxPath(t, dir, "missing_ossl_modules", "")
+	if err := opensslBootstrap(false, missingConf, missingMods); err != nil {
 		if strings.Contains(err.Error(), "OPENSSL_init_crypto") || strings.Contains(err.Error(), "setenv failed") {
 			t.Logf("NONEMPTY_CONFIG_CHILD_DONE=SKIP:local OpenSSL env rejected injected config/modules: %s", singleLineError(err))
 			return
 		}
+		t.Fatalf("opensslBootstrap: %v", err)
 	}
+	assertMissingModulesObserved(t)
 	t.Logf("NONEMPTY_CONFIG_CHILD_DONE=PASS")
 }
 
@@ -513,7 +527,12 @@ func runOwnedContextSuite(t *testing.T, runChild func(*testing.T, string, cvU06F
 	run("mode_ready_then_only", "RUBIN_OPENSSL_FIPS_MODE=ready")
 	run("mode_invalid_then_ready", "RUBIN_OPENSSL_FIPS_MODE=invalid-mode")
 	run("bad_conf_missing_section", "RUBIN_OPENSSL_FIPS_MODE=ready", "OPENSSL_CONF="+ownedCtxPath(t, dir, "missing_section.cnf", "config_diagnostics = 1\nopenssl_conf = missing_section\n"))
-	run("bad_conf_missing_dso", "RUBIN_OPENSSL_FIPS_MODE=ready", "OPENSSL_CONF="+ownedCtxPath(t, dir, "missing_dso.cnf", "config_diagnostics = 1\nopenssl_conf = init\n\n[init]\nunused_module = missing_dso\n\n[missing_dso]\npath = "+ownedCtxPath(t, dir, "missing_module.so", "")+"\n"))
+	dsoDir := filepath.Join(dir, "dso#dir")
+	ensurePathInsideDir(t, dir, dsoDir)
+	mustNoErr(t, "mkdir "+dsoDir, os.Mkdir(dsoDir, 0o700))
+	missingDSO := ownedCtxPath(t, dsoDir, "missing#module.so", "")
+	ensurePathInsideDir(t, dir, missingDSO)
+	run("bad_conf_missing_dso", "RUBIN_OPENSSL_FIPS_MODE=ready", "OPENSSL_CONF="+ownedCtxPath(t, dir, "missing_dso.cnf", "config_diagnostics = 1\nopenssl_conf = init\n\n[init]\nunused_module = missing_dso\n\n[missing_dso]\npath = "+quoteOpenSSLConfValue(t, missingDSO)+"\n"))
 	run("default_props_fips_yes", "RUBIN_OPENSSL_FIPS_MODE=ready", "OPENSSL_CONF="+ownedCtxPath(t, dir, "default_props_fips.cnf", "config_diagnostics = 1\nopenssl_conf = openssl_init\n\n[openssl_init]\nproviders = provider_sect\nalg_section = evp_properties\n\n[provider_sect]\ndefault = default_sect\n\n[default_sect]\nactivate = 1\n\n[evp_properties]\ndefault_properties = fips=yes\n"))
 	for _, name := range []string{"mode_only", "missing_openssl_conf", "missing_openssl_modules", "mode_only_then_ready"} {
 		t.Run(name, func(st *testing.T) {
