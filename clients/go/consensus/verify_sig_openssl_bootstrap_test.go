@@ -435,12 +435,8 @@ var opBootFailMsg = map[string]string{
 	"missing_openssl_modules":  "openssl bootstrap: OSSL_PROVIDER_load(fips) failed: error:12800067:DSO support routines::could not load the shared library",
 	"bad_conf_missing_section": "openssl bootstrap: OPENSSL_init_crypto failed: error:0700007C:configuration file routines::openssl conf references missing section",
 	"bad_conf_missing_dso":     "openssl bootstrap: OPENSSL_init_crypto failed: error:12800067:DSO support routines::could not load the shared library",
-}
-
-var consensusFirstBootFailMsg = map[string]string{
-	"mode_only":               opBootFailMsg["missing_openssl_conf"],
-	"missing_openssl_conf":    opBootFailMsg["missing_openssl_conf"],
-	"missing_openssl_modules": opBootFailMsg["missing_openssl_modules"],
+	"only_missing_section":     "openssl bootstrap: CONF_modules_load_file_ex failed: error:0700007C:configuration file routines::openssl conf references missing section",
+	"only_missing_dso":         "openssl bootstrap: CONF_modules_load_file_ex failed: error:12800067:DSO support routines::could not load the shared library",
 }
 
 func execOwnedCtxOperatorFirst(t *testing.T, scName string, fix cvU06Fixture) {
@@ -465,7 +461,7 @@ func execOwnedCtxOperatorFirst(t *testing.T, scName string, fix cvU06Fixture) {
 func execOwnedCtxOperatorFirstFailThenVerify(t *testing.T, scName string, fix cvU06Fixture) {
 	t.Helper()
 	switch scName {
-	case "missing_openssl_conf", "missing_openssl_modules", "bad_conf_missing_dso":
+	case "missing_openssl_conf", "missing_openssl_modules", "bad_conf_missing_dso", "only_missing_section", "only_missing_dso":
 		assertOperatorBootstrapFail(t, opBootFailMsg[scName], true)
 	case "mode_only_then_ready":
 		assertOnlyThenReadyCachedFail(t, opBootFailMsg["missing_openssl_conf"])
@@ -493,12 +489,12 @@ func execOwnedCtxConsensusFirstOperatorStep(t *testing.T, scName string) {
 	switch scName {
 	case "mode_unset", "mode_off":
 		assertOperatorSignTwiceWithBootstrapCalls(t, 0, nil)
-	case "mode_ready", "bad_conf_missing_section", "bad_conf_missing_dso", "default_props_fips_yes":
+	case "mode_ready", "mode_only", "bad_conf_missing_section", "bad_conf_missing_dso", "default_props_fips_yes":
 		assertOperatorSignTwiceWithBootstrapCalls(t, 1, nil)
 	case "mode_ready_then_only":
 		assertConsensusFirstReadyThenOnly(t)
-	case "mode_only", "missing_openssl_conf", "missing_openssl_modules":
-		assertOperatorBootstrapFail(t, consensusFirstBootFailMsg[scName], true)
+	case "missing_openssl_conf", "missing_openssl_modules", "only_missing_section", "only_missing_dso":
+		assertOperatorBootstrapFail(t, opBootFailMsg[scName], true)
 	case "mode_only_then_ready":
 		assertOnlyThenReadyCachedFail(t, opBootFailMsg["missing_openssl_conf"])
 	case "mode_invalid_then_ready":
@@ -528,7 +524,7 @@ func runOwnedContextSuite(t *testing.T, runChild func(*testing.T, string, cvU06F
 	run("mode_ready", "RUBIN_OPENSSL_FIPS_MODE=ready")
 	run("mode_ready_then_only", "RUBIN_OPENSSL_FIPS_MODE=ready")
 	run("mode_invalid_then_ready", "RUBIN_OPENSSL_FIPS_MODE=invalid-mode")
-	run("bad_conf_missing_section", "RUBIN_OPENSSL_FIPS_MODE=ready", "OPENSSL_CONF="+ownedCtxPath(t, dir, "missing_section.cnf", "config_diagnostics = 1\nopenssl_conf = missing_section\n"))
+	run("bad_conf_missing_section", "RUBIN_OPENSSL_FIPS_MODE=ready", "OPENSSL_CONF="+ownedCtxPath(t, dir, "missing_section.cnf", missingSectionConf))
 	dsoDir := filepath.Join(dir, "dso#dir")
 	ensurePathInsideDir(t, dir, dsoDir)
 	mustNoErr(t, "mkdir "+dsoDir, os.Mkdir(dsoDir, 0o700))
@@ -536,7 +532,7 @@ func runOwnedContextSuite(t *testing.T, runChild func(*testing.T, string, cvU06F
 	ensurePathInsideDir(t, dir, missingDSO)
 	run("bad_conf_missing_dso", "RUBIN_OPENSSL_FIPS_MODE=ready", "OPENSSL_CONF="+ownedCtxPath(t, dir, "missing_dso.cnf", "config_diagnostics = 1\nopenssl_conf = init\n\n[init]\nunused_module = missing_dso\n\n[missing_dso]\npath = "+quoteOpenSSLConfValue(t, missingDSO)+"\n"))
 	run("default_props_fips_yes", "RUBIN_OPENSSL_FIPS_MODE=ready", "OPENSSL_CONF="+ownedCtxPath(t, dir, "default_props_fips.cnf", "config_diagnostics = 1\nopenssl_conf = openssl_init\n\n[openssl_init]\nproviders = provider_sect\nalg_section = evp_properties\n\n[provider_sect]\ndefault = default_sect\n\n[default_sect]\nactivate = 1\n\n[evp_properties]\ndefault_properties = fips=yes\n"))
-	for _, name := range []string{"mode_only", "missing_openssl_conf", "missing_openssl_modules", "mode_only_then_ready"} {
+	for _, name := range []string{"mode_only", "missing_openssl_conf", "missing_openssl_modules", "mode_only_then_ready", "only_missing_section", "only_missing_dso"} {
 		t.Run(name, func(st *testing.T) {
 			conf, mods := resolveOpenSSLBundlePaths(st)
 			runOwnedContextChildProc(st, parentName, name, tokenPfx, bundleOwnedCtxEnv(st, dir, name, conf, mods))

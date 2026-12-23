@@ -5,6 +5,7 @@ package consensus
 /*
 #cgo pkg-config: openssl
 
+#include <openssl/conf.h>
 #include <openssl/evp.h>
 #include <openssl/err.h>
 #include <openssl/provider.h>
@@ -76,6 +77,11 @@ static int rubin_check_sigalg(OSSL_LIB_CTX* libctx, const char* alg, const char*
 	return 1;
 }
 
+// With require_fips the operator configuration is loaded explicitly on the
+// default context: OpenSSL runs its implicit load at most once per process, and
+// rubin_openssl_consensus_init may already have disabled it. A positive result
+// does not show that the file or its providers loaded; the checks below decide.
+//
 // Returns:
 //  1  -> bootstrap success
 // -1  -> bootstrap failure (err_buf populated)
@@ -95,13 +101,18 @@ static int rubin_openssl_bootstrap(
 		return -1;
 	}
 
-	if (OPENSSL_init_crypto(OPENSSL_INIT_LOAD_CONFIG, NULL) != 1) {
+	if (OPENSSL_init_crypto(require_fips ? OPENSSL_INIT_NO_LOAD_CONFIG : OPENSSL_INIT_LOAD_CONFIG, NULL) != 1) {
 		rubin_err(err_buf, err_buf_len, "OPENSSL_init_crypto failed");
 		return -1;
 	}
 
 	if (!require_fips) {
 		return 1;
+	}
+
+	if (CONF_modules_load_file_ex(NULL, NULL, NULL, CONF_MFLAGS_IGNORE_MISSING_FILE) <= 0) {
+		rubin_err(err_buf, err_buf_len, "CONF_modules_load_file_ex failed");
+		return -1;
 	}
 
 	if (rubin_fips_provider == NULL) {
