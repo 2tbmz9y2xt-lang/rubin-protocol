@@ -2206,29 +2206,19 @@ func newHistoryRead(w *historyTestWorld, ceilings historyBudget) *historyRun {
 	return r
 }
 
-// stopping cancels the context, ends the time and closes the source at the first callback that finds the call late.
-func (r *historyRun) stopping(late func() bool) *historyRun {
-	r.hook = func(string) {
-		if late() {
-			r.err, r.now, r.revoked = context.Canceled, historyDeadline, true
+// ending requires that the call makes exactly calls callbacks at spent, the balance of its failure. Each later live check or admitted effect would make more,
+// so nothing follows the first refusal and nothing can replace it. A live check makes eight callbacks and the entry reads the incarnation before the first.
+func (r *historyRun) ending(t *testing.T, spent historyBudget, calls int) *historyRun {
+	var sites []string
+	r.hook = func(site string) {
+		if r.alias.Spent() == spent {
+			sites = append(sites, site)
 		}
 	}
+	t.Cleanup(func() {
+		logicalMDBXAssert(t, len(sites) == calls, "callbacks at the balance of the failure = %v, want %d", sites, calls)
+	})
 	return r
-}
-
-// closing stops the call at the first callback that sees spent, the balance of a failed call. That is too late to replace the failure.
-func (r *historyRun) closing(spent historyBudget) *historyRun {
-	return r.stopping(func() bool { return r.alias.Spent() == spent })
-}
-
-// closingAfter stops the call after checks live checks at the balance spent, or after all that a whole call makes before its next debit.
-func (r *historyRun) closingAfter(t *testing.T, spent historyBudget, checks int) *historyRun {
-	whole, seen := newHistoryRead(r.w, historyGenerousBudget()), map[historyBudget][]int{}
-	whole.hook = func(string) { at := whole.alias.Spent(); seen[at] = append(seen[at], len(whole.calls)) }
-	_, _ = whole.verify(t, nil, nil)
-	checks *= len(seen[historyPoints(1)]) / 2 // two checks lie between two point reads, and the first incarnation precedes all checks
-	last := seen[spent][min(checks-min(1, int(spent.Work)), len(seen[spent])-1)]
-	return r.stopping(func() bool { return len(r.calls) > last })
 }
 
 // historyPoint is the expected location of one stored row. A rank 0 row has only its key.
@@ -3252,7 +3242,7 @@ func testHistoryLawCases(t *testing.T, w *historyTestWorld, cases []historyLawCa
 		t.Run(tc.name, func(t *testing.T) {
 			for range 2 {
 				spent := historySum(w.openingCosts()[:tc.paid]...)
-				r := newHistoryRead(w, historyGenerousBudget()).closing(spent)
+				r := newHistoryRead(w, historyGenerousBudget()).ending(t, spent, 0)
 				failure, err := r.check(t, false, tc.edit, nil)
 				assertHistoryLaw(t, failure, err, tc.want, tc.disposition)
 				r.assertSpent(t, spent, ImageCompleteHistoryObservedV1{})
@@ -3321,11 +3311,12 @@ func testHistoryDrainedPair(t *testing.T) {
 
 type historyOpeningFault struct {
 	name  string
+	calls int
 	apply func(*historyRun, *historyInput)
 	check func(t *testing.T, failure *imageHistoryFailure, err error)
 }
 
-// historyOpeningFaults lists faults that the call finds before it takes its temporary hold. stale is a reader of an ended planner.
+// historyOpeningFaults lists faults that the call finds before it takes its temporary hold, after calls callbacks. stale is a reader of an ended planner.
 func historyOpeningFaults(stale *mdbx.Reader) []historyOpeningFault {
 	stopped := func(kind imageHistoryRefusalKind, cause error) func(*testing.T, *imageHistoryFailure, error) {
 		return func(t *testing.T, failure *imageHistoryFailure, err error) {
@@ -3335,36 +3326,34 @@ func historyOpeningFaults(stale *mdbx.Reader) []historyOpeningFault {
 	config := mdbx.ConfigV1{}
 	_, unencodable := config.Encode()
 	return []historyOpeningFault{
-		{"canceled", func(r *historyRun, _ *historyInput) { r.err = context.Canceled }, stopped("canceled", context.Canceled)},
-		{"canceled_at_deadline", func(r *historyRun, _ *historyInput) { r.err, r.now = errHistoryCtx, historyDeadline }, stopped("canceled", errHistoryCtx)},
-		{"deadline_equality", func(r *historyRun, _ *historyInput) { r.now = historyDeadline }, stopped("canceled", context.DeadlineExceeded)},
-		{"past_deadline_on_system_clock", func(r *historyRun, in *historyInput) {
+		{"canceled", 2, func(r *historyRun, _ *historyInput) { r.err = context.Canceled }, stopped("canceled", context.Canceled)},
+		{"canceled_at_deadline", 2, func(r *historyRun, _ *historyInput) { r.err, r.now = errHistoryCtx, historyDeadline }, stopped("canceled", errHistoryCtx)},
+		{"deadline_equality", 6, func(r *historyRun, _ *historyInput) { r.now = historyDeadline }, stopped("canceled", context.DeadlineExceeded)},
+		{"past_deadline_on_system_clock", 5, func(r *historyRun, in *historyInput) {
 			*r.grant = *NewImageCompleteHistoryGrantV1(time.Unix(1, 0), historyGenerousBudget())
 			r.edited, in.Grant = true, r.grant
 		}, stopped("canceled", context.DeadlineExceeded)},
-		{"closed_source", func(r *historyRun, _ *historyInput) { r.revoked = true }, stopped("stale source guard", nil)},
-		{"config", func(_ *historyRun, in *historyInput) { in.OpeningConfig = config }, stopped("invalid input", unencodable)},
-		{"config_and_database", func(_ *historyRun, in *historyInput) { in.OpeningConfig = config; in.DatabaseID[0]++ }, stopped("invalid input", unencodable)},
-		{"ended_reader", func(_ *historyRun, in *historyInput) { in.Reader = stale }, func(t *testing.T, failure *imageHistoryFailure, err error) {
+		{"closed_source", 3, func(r *historyRun, _ *historyInput) { r.revoked = true }, stopped("stale source guard", nil)},
+		{"config", 9, func(_ *historyRun, in *historyInput) { in.OpeningConfig = config }, stopped("invalid input", unencodable)},
+		{"config_and_database", 9, func(_ *historyRun, in *historyInput) { in.OpeningConfig = config; in.DatabaseID[0]++ }, stopped("invalid input", unencodable)},
+		{"ended_reader", 9, func(_ *historyRun, in *historyInput) { in.Reader = stale }, func(t *testing.T, failure *imageHistoryFailure, err error) {
 			assertHistoryStopped(t, failure, err, imageHistoryRow{}, "invalid input", errors.Unwrap(err))
 			engine, direct := any(errors.Unwrap(err)).(*mdbx.EngineError)
 			logicalMDBXAssert(t, direct && engine.Class == mdbx.EngineInvalidInput && engine.Diagnostic == "Reader is not active", "reader cause = %#v", errors.Unwrap(err))
 		}},
-		{"other_database", func(_ *historyRun, in *historyInput) { in.DatabaseID[0]++ }, func(t *testing.T, failure *imageHistoryFailure, err error) {
+		{"other_database", 9, func(_ *historyRun, in *historyInput) { in.DatabaseID[0]++ }, func(t *testing.T, failure *imageHistoryFailure, err error) {
 			assertHistoryEvidence(t, failure, err, imageHistoryRow{}, imageHistoryVerdict{"input contradiction", "database id", "local invariant", ""}, nil)
 		}},
 	}
 }
 
 func testHistoryOpening(t *testing.T, w *historyTestWorld) {
-	w.captureOld(t)
 	_, err := newHistoryRead(w, historyGenerousBudget()).check(t, false, nil, nil)
 	logicalMDBXAssert(t, err == nil, "opening: %v", err)
-	stale := w.planner
-	for _, tc := range historyOpeningFaults(stale) {
+	for _, tc := range historyOpeningFaults(w.planner) {
 		for _, short := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/short_hold_%t", tc.name, short), func(t *testing.T) {
-				r := newHistoryRead(w, historyGenerousBudget()).closingAfter(t, historyBudget{}, 1)
+				r := newHistoryRead(w, historyGenerousBudget()).ending(t, historyBudget{}, tc.calls)
 				if short {
 					r.lane = historyLaneFreeForHold + 1
 				}
@@ -3374,7 +3363,7 @@ func testHistoryOpening(t *testing.T, w *historyTestWorld) {
 			})
 		}
 	}
-	r := newHistoryRead(w, historyGenerousBudget()).closingAfter(t, historyBudget{}, 2)
+	r := newHistoryRead(w, historyGenerousBudget()).ending(t, historyBudget{}, 1+2*8)
 	r.lane = historyLaneFreeForHold + 1
 	failure, err := r.check(t, false, nil, nil)
 	assertHistoryStopped(t, failure, err, imageHistoryRow{}, "insufficient capacity", errors.Unwrap(err))
@@ -3512,7 +3501,7 @@ func testHistoryProtectedHeaders(t *testing.T, small map[uint64]*historyStored) 
 		for _, height := range tc.heights {
 			t.Run(fmt.Sprintf("%s/%d", tc.name, height), func(t *testing.T) {
 				spent := historySum(tc.w.openingCost(), tc.w.heightsCost(height), historyHeaderCost())
-				r := newHistoryRead(tc.w, historyGenerousBudget()).closing(spent)
+				r := newHistoryRead(tc.w, historyGenerousBudget()).ending(t, spent, 0)
 				r.header = func(fact *ImageCompleteHeaderFactV1) {
 					if fact.Height == height {
 						tc.change(fact)
@@ -3557,7 +3546,7 @@ func testHistorySourceError(t *testing.T, w *historyTestWorld) {
 	} {
 		for _, height := range []uint64{0, 2} {
 			spent := historySum(w.openingCost(), w.heightsCost(height), historyBudget{HeaderLookups: 1, Work: 1})
-			r := newHistoryRead(w, historyGenerousBudget()).closing(spent)
+			r := newHistoryRead(w, historyGenerousBudget()).ending(t, spent, 1) // the failing lookup
 			r.lookup = func() error {
 				if r.alias.Spent() == spent {
 					return cause
@@ -3620,7 +3609,9 @@ func (w *historyTestWorld) callSteps(t *testing.T) (steps []historyCallStep) {
 func testHistoryEveryDebit(t *testing.T, w *historyTestWorld) {
 	var spent, admitted historyBudget
 	wrongOriginal, wrongTerminal := func(in *historyInput) { in.ExpectedOriginal.Intent.Version = 0 }, func(in *historyInput) { in.TerminalSummary.LastKey = new([36]byte) }
-	steps := w.callSteps(t)
+	steps, whole, seen := w.callSteps(t), newHistoryRead(w, historyGenerousBudget()), map[historyBudget]int{}
+	whole.hook = func(string) { seen[whole.alias.Spent()]++ }
+	_, _ = whole.verify(t, nil, nil)
 	for at, step := range steps {
 		for c := range spent.counters() {
 			short := *spent.counters()[c] + max(*step.debit.counters()[c], *step.dry.counters()[c]) - 1
@@ -3633,7 +3624,7 @@ func testHistoryEveryDebit(t *testing.T, w *historyTestWorld) {
 				if at > due {
 					continue
 				}
-				r := newHistoryRead(w, ceilings).closingAfter(t, spent, 3-2*int(step.dry.Comparisons)) // one check precedes a dry admission
+				r := newHistoryRead(w, ceilings).ending(t, spent, seen[spent]-2*8*int(step.dry.Comparisons)) // two live checks follow a dry admission
 				failure, err := r.verify(t, wrong, nil)
 				logicalMDBXAssert(t, err != nil && r.alias.Spent() == spent, "debit %d, counter %d: %v spent %+v, want %+v", at, c, err, r.alias.Spent(), spent)
 				assertHistoryStopped(t, failure, err, step.row, "insufficient capacity", nil)
@@ -3648,9 +3639,9 @@ func testHistoryEveryDebit(t *testing.T, w *historyTestWorld) {
 	if failure, err := r.verify(t, nil, nil); err != nil {
 		assertHistoryLaw(t, failure, err, historyShortPrefix(), "recovery artifact")
 	}
-	whole, observed := r.coverageCost()
-	logicalMDBXAssert(t, spent == whole, "debits of the call = %+v, want %+v", spent, whole)
-	r.assertSpent(t, whole, observed)
+	cost, observed := r.coverageCost()
+	logicalMDBXAssert(t, spent == cost, "debits of the call = %+v, want %+v", spent, cost)
+	r.assertSpent(t, cost, observed)
 }
 
 func TestImageCompleteHistoryMDBXUnfinished(t *testing.T) {
@@ -4340,32 +4331,34 @@ func testHistoryReceiptUse(t *testing.T, w *historyTestWorld) {
 	logicalMDBXAssert(t, err == nil, "receipt: %v", err)
 }
 
-// testHistoryReplacedBinding writes another open lane account and an independent grant with equal counters to the addresses that the receipt was issued for.
+// testHistoryReplacedBinding writes, each in its own attempt, another open lane account or an independent grant with equal counters to the address that the
+// receipt was issued for.
 func testHistoryReplacedBinding(t *testing.T, w *historyTestWorld) {
 	owner, err := mdbx.NewOperationReservationOwner(mdbx.MinReservationLimit)
 	logicalMDBXAssert(t, err == nil, "second owner: %v", err)
-	prior, r := newHistoryRead(w, historyGenerousBudget()), newHistoryRead(w, historyGenerousBudget())
+	prior := newHistoryRead(w, historyGenerousBudget())
 	_, err = prior.check(t, false, func(in *historyInput) { in.Attempt = uint64(8) }, func(_ *historyInput, receipt historyReceipt) {
 		logicalMDBXAssert(t, receipt.expire(), "the prior receipt has no use")
 	})
 	logicalMDBXAssert(t, err == nil, "prior call: %v", err)
-	_, err = r.check(t, false, nil, func(in *historyInput, receipt historyReceipt) {
-		alias, account, saved, other := receipt, *in.Account, *in.Grant, prior.alias
-		assertRefused := func(handle string) {
-			first, second := receipt.MatchesScope(in), alias.MatchesScope(in)
-			*in.Account, *in.Grant = account, saved
-			logicalMDBXAssert(t, !first && !second && receipt.MatchesScope(in), "matches with a replaced %s: %t %t", handle, first, second)
-		}
-		logicalMDBXAssert(t, other.Initial() == saved.Initial() && other.Deadline().Equal(saved.Deadline()) && other.Spent() == saved.Spent(), "grants differ: %+v %+v", other.Spent(), saved.Spent())
-		logicalMDBXAssert(t, other.Remaining() == saved.Remaining() && other.Observed() == saved.Observed() && other.Spent() == w.openingCost(), "grants differ: %+v %+v", other.Remaining(), saved.Remaining())
-		*in.Grant = other
-		assertRefused("grant")
-		err := owner.WithOperation(mdbx.LaneOperation, func(replacement *mdbx.OperationAccount) error {
-			*in.Account = *replacement
-			assertRefused("account")
-			return nil
+	for _, handle := range []string{"grant", "account"} {
+		_, err = newHistoryRead(w, historyGenerousBudget()).check(t, false, nil, func(in *historyInput, receipt historyReceipt) {
+			alias, account, saved, other := receipt, *in.Account, *in.Grant, prior.alias
+			logicalMDBXAssert(t, other.Initial() == saved.Initial() && other.Deadline().Equal(saved.Deadline()) && other.Spent() == saved.Spent(), "grants differ: %+v %+v", other.Spent(), saved.Spent())
+			logicalMDBXAssert(t, other.Remaining() == saved.Remaining() && other.Observed() == saved.Observed() && other.Spent() == w.openingCost(), "grants differ: %+v %+v", other.Remaining(), saved.Remaining())
+			err := owner.WithOperation(mdbx.LaneOperation, func(replacement *mdbx.OperationAccount) error {
+				if handle == "grant" {
+					*in.Grant = other
+				} else {
+					*in.Account = *replacement
+				}
+				first, second := receipt.MatchesScope(in), alias.MatchesScope(in)
+				*in.Account, *in.Grant = account, saved
+				logicalMDBXAssert(t, !first && !second && receipt.MatchesScope(in), "matches with a replaced %s: %t %t", handle, first, second)
+				return nil
+			})
+			logicalMDBXAssert(t, err == nil, "second operation: %v", err)
 		})
-		logicalMDBXAssert(t, err == nil, "second operation: %v", err)
-	})
-	logicalMDBXAssert(t, err == nil, "receipt: %v", err)
+		logicalMDBXAssert(t, err == nil, "receipt: %v", err)
+	}
 }

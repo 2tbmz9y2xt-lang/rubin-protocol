@@ -1345,7 +1345,7 @@ func testHistoryDamagedControls(t *testing.T, pruned, archive *historyStored) {
 					_, cause = mdbx.DecodeTreeAuthorityV1(w.historyControl(t, 2))
 					logicalMDBXAssert(t, cause != nil, "the damaged authority decodes")
 				}
-				r := newHistoryRead(w, historyGenerousBudget()).closing(historyPoints(tc.gets))
+				r := newHistoryRead(w, historyGenerousBudget()).ending(t, historyPoints(tc.gets), 0)
 				reads, failure, err := r.probed(t, nil)
 				assertHistoryEvidence(t, failure, err, imageHistoryRow{key: []byte{tc.key}}, historyControlVerdict(tc.field), cause)
 				logicalMDBXAssert(t, reads == historyReads{gets: [8]uint64{tc.gets}}, "reads = %+v", reads)
@@ -1379,15 +1379,15 @@ func historyRenamed(cp *ImageCheckpointV1) {
 func testHistoryStoredIdentity(t *testing.T, stores ...*historyStored) {
 	economy := newHistorySpecWorld(t, 0x7b, historyWorldSpec{count: 6, profile: mdbx.StorageProfilePrunedV1, mode: ImageReplacementEconomyV1}).keep(t)
 	for i, stored := range append(stores, economy) {
-		for _, facts := range []struct{ outer, agree bool }{{false, false}, {false, true}, {true, false}, {true, true}} {
+		for _, facts := range []struct{ outer, agree, valid bool }{{false, false, false}, {false, false, true}, {false, true, true}, {true, false, false}, {true, false, true}, {true, true, true}} {
 			if stored == economy && !facts.outer {
 				continue // the stored validator needs the intent
 			}
-			t.Run(fmt.Sprintf("store_%d/outer_agrees_%t/expected_agrees_%t", i, facts.outer, facts.agree), func(t *testing.T) {
+			t.Run(fmt.Sprintf("store_%d/outer_agrees_%t/expected_agrees_%t/expected_valid_%t", i, facts.outer, facts.agree, facts.valid), func(t *testing.T) {
 				w := stored.open(t)
 				w.reseal(t, historyRenamed)
 				spent := historySum(w.openingCosts()[:2]...)
-				r := newHistoryRead(w, historyGenerousBudget()).closing(spent)
+				r := newHistoryRead(w, historyGenerousBudget()).ending(t, spent, 0)
 				reads, failure, err := r.probed(t, func(in *historyInput) {
 					in.OuterIntent, in.ExpectedOriginal.Destination.DatabaseID = nil, w.dbID
 					if facts.outer {
@@ -1395,7 +1395,7 @@ func testHistoryStoredIdentity(t *testing.T, stores ...*historyStored) {
 					}
 					if facts.agree {
 						in.ExpectedOriginal.Intent.DatabaseID, in.ExpectedOriginal.Destination.DatabaseID = w.checkpoint.Destination.DatabaseID, w.checkpoint.Destination.DatabaseID
-					} else {
+					} else if !facts.valid {
 						in.ExpectedOriginal.Intent.Version = 0
 					}
 				})
@@ -1442,8 +1442,8 @@ func testHistoryStoredStatus(t *testing.T) {
 		{"already_complete", historyWorldSpec{profile: mdbx.StorageProfilePrunedV1}, complete, historyLawError(ImageCompleteFailureAlreadyCompleteV1, checkpoint, ImageCompleteFieldProgressStatusV1, nil), 4_114},
 	} {
 		stored := newHistorySpecWorld(t, 0x7c, tc.spec).keep(t)
-		for _, renamed := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/other_database_%t", tc.name, renamed), func(t *testing.T) {
+		for i, renamed := range []bool{false, false, true, true} {
+			t.Run(fmt.Sprintf("%s/other_database_%t/expected_version_%d", tc.name, renamed, i%2), func(t *testing.T) {
 				w := stored.open(t)
 				w.reseal(t, tc.seal)
 				if renamed {
@@ -1452,7 +1452,7 @@ func testHistoryStoredStatus(t *testing.T) {
 				r := newHistoryRead(w, historyGenerousBudget())
 				reads, failure, err := r.probed(t, func(in *historyInput) {
 					in.OuterIntent, in.ExpectedOriginal.Destination.DatabaseID = nil, w.dbID
-					in.ExpectedOriginal.Intent.Version, in.TerminalSummary.LastKey = 0, nil
+					in.ExpectedOriginal.Intent.Version = uint8(i % 2)
 				})
 				if renamed {
 					assertHistoryEvidence(t, failure, err, imageHistoryRow{key: []byte{2}}, historyControlVerdict("database id"), nil)
@@ -1508,8 +1508,8 @@ func testHistoryStoredLaw(t *testing.T, stores ...*historyStored) {
 		{"replacement_carrier", carrier(func(in *ImageSourceIntentV1) { in.Replacement, in.ReplacementMode = true, ImageReplacementEconomyV1 }), envelope, ImageCompleteFieldCarrierV1, errImageEnvelopeInvalid},
 	} {
 		for i, stored := range stores {
-			for _, renamed := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%s/store_%d/other_database_%t", tc.name, i, renamed), func(t *testing.T) {
+			for at, renamed := range []bool{false, true, false, true} {
+				t.Run(fmt.Sprintf("%s/store_%d/other_database_%t/expected_version_%d", tc.name, i, renamed, at/2), func(t *testing.T) {
 					w := stored.open(t)
 					if renamed {
 						w.reseal(t, historyRenamed)
@@ -1517,7 +1517,7 @@ func testHistoryStoredLaw(t *testing.T, stores ...*historyStored) {
 					w.repack(t, tc.change)
 					r := newHistoryRead(w, historyGenerousBudget())
 					reads, failure, err := r.probed(t, func(in *historyInput) {
-						if i > 0 {
+						if at/2 == 0 {
 							in.ExpectedOriginal.Intent.Version, in.TerminalSummary.LastKey = 0, nil
 						}
 					})
@@ -1552,7 +1552,7 @@ func testHistoryDamagePriority(t *testing.T, stored *historyStored) {
 	}
 	refused := func(t *testing.T, w *historyTestWorld, edit func(*historyInput), want historyLaw, disposition string, paid int) {
 		spent := historySum(w.openingCosts()[:paid]...)
-		r := newHistoryRead(w, historyGenerousBudget()).closing(spent)
+		r := newHistoryRead(w, historyGenerousBudget()).ending(t, spent, 0)
 		reads, failure, err := r.probed(t, edit)
 		assertHistoryLaw(t, failure, err, want, disposition)
 		logicalMDBXAssert(t, reads == historyReads{gets: [8]uint64{4}}, "reads = %+v", reads)
@@ -1581,13 +1581,14 @@ func testHistoryDamagePriority(t *testing.T, stored *historyStored) {
 		verdict imageHistoryVerdict
 		cause   error
 		spent   historyBudget
+		calls   int
 	}{
-		{"source_error", func(r *historyRun) { r.lookup = func() error { return errHistoryEffect } }, imageHistoryVerdict{"source lookup", "", "incomplete read", ""}, errHistoryEffect, historyBudget{HeaderLookups: 1, Work: 1}},
-		{"protected_header", func(r *historyRun) { r.header = func(fact *ImageCompleteHeaderFactV1) { fact.Height++ } }, imageHistoryVerdict{"input contradiction", "protected header", "local invariant", ""}, nil, historyHeaderCost()},
+		{"source_error", func(r *historyRun) { r.lookup = func() error { return errHistoryEffect } }, imageHistoryVerdict{"source lookup", "", "incomplete read", ""}, errHistoryEffect, historyBudget{HeaderLookups: 1, Work: 1}, 1},
+		{"protected_header", func(r *historyRun) { r.header = func(fact *ImageCompleteHeaderFactV1) { fact.Height++ } }, imageHistoryVerdict{"input contradiction", "protected header", "local invariant", ""}, nil, historyHeaderCost(), 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := missing(t)
-			r := newHistoryRead(w, historyGenerousBudget()).closing(historySum(w.openingCost(), tc.spent))
+			r := newHistoryRead(w, historyGenerousBudget()).ending(t, historySum(w.openingCost(), tc.spent), tc.calls)
 			tc.apply(r)
 			reads, failure, err := r.probed(t, nil)
 			assertHistoryEvidence(t, failure, err, imageHistoryRow{known: true}, tc.verdict, tc.cause)
@@ -1666,7 +1667,7 @@ func testHistoryDamagedRows(t *testing.T, small map[uint64]*historyStored) {
 			w := small[tc.committed].open(t)
 			tc.damage(t, w)
 			spent := historySum(w.openingCost(), w.heightsCost(tc.height), historyHeaderCost(), historyPoints(tc.at))
-			r := newHistoryRead(w, historyGenerousBudget()).closing(spent)
+			r := newHistoryRead(w, historyGenerousBudget()).ending(t, spent, 0)
 			reads, failure, err := r.probed(t, nil)
 			role, rank := historyRoles[(tc.at-1)%2], uint8(2)
 			if tc.at > 2 {
@@ -1724,10 +1725,8 @@ func testHistoryDamagedArtifacts(t *testing.T, small, large *historyStored) {
 				seedHistoryRow(t, w, tc.rank, key[:], value)
 			}
 			before := historySum(w.openingCost(), w.heightsCost(tc.height), historyHeaderCost(), historyPoints(5))
-			r := newHistoryRead(w, historyGenerousBudget())
-			if tc.name != "header_only_body" { // its commitments cost nothing, so the balance does not tell the last check
-				r.closing(historySum(before, tc.spent))
-			}
+			calls := map[string]int{"header_only_body": 2 * 8}[tc.name] // its commitments cost nothing, so two live checks see the last balance
+			r := newHistoryRead(w, historyGenerousBudget()).ending(t, historySum(before, tc.spent), calls)
 			reads, failure, err := r.probed(t, nil)
 			logicalMDBXAssert(t, failure != nil && failure.field == tc.field, "damaged row: %v %+v", err, failure)
 			var cause error
@@ -1796,7 +1795,7 @@ func testHistorySurplusRows(t *testing.T, small map[uint64]*historyStored) {
 				spent.PointReads, spent.Comparisons, spent.Work = spent.PointReads-1, spent.Comparisons-1, spent.Work-1
 			}
 			rows.CompletedRows, rows.ObservedPulls = rows.CompletedRows+partial.CompletedRows, rows.ObservedPulls+partial.ObservedPulls
-			r := newHistoryRead(w, historyGenerousBudget()).closing(spent)
+			r := newHistoryRead(w, historyGenerousBudget()).ending(t, spent, 0)
 			r.limits = tc.limits
 			reads, failure, err := r.probed(t, nil)
 			assertHistoryEvidence(t, failure, err, row, imageHistoryVerdict{"stored row", "surplus row", "integrity", "target index candidate"}, nil)
@@ -1855,7 +1854,7 @@ func testHistoryRefusedWidths(t *testing.T, stored *historyStored) {
 				key = tc.row.key
 			}
 			seedHistoryRow(t, w, tc.row.rank, key, make([]byte, tc.width))
-			r := newHistoryRead(w, historyGenerousBudget()).closing(tc.spent)
+			r := newHistoryRead(w, historyGenerousBudget()).ending(t, tc.spent, 0)
 			failure, err := r.check(t, true, nil, nil)
 			engine, direct := any(err).(*mdbx.EngineError)
 			logicalMDBXAssert(t, direct && engine.Class == mdbx.EngineIntegrity, "width refusal = %#v", err)
@@ -1906,7 +1905,10 @@ func testHistoryNativeCounts(t *testing.T, pruned *historyStored, small map[uint
 				seedHistoryRow(t, w, 3, w.facts[720].Hash[:], w.facts[720].RawHeader[:])
 				seedHistoryRow(t, w, 4, w.facts[720].Hash[:], w.body(720))
 			}
-			r := newHistoryRead(w, historyGenerousBudget())
+			ceilings := historyGenerousBudget()
+			spent, observed := newHistoryRead(w, ceilings).coverageCost()
+			ceilings.HashBytes = spent.HashBytes // exactly enough
+			r := newHistoryRead(w, ceilings)
 			reads, failure, err := r.probed(t, nil)
 			if tc.short {
 				assertHistoryLaw(t, failure, err, historyShortPrefix(), "recovery artifact")
@@ -1914,7 +1916,6 @@ func testHistoryNativeCounts(t *testing.T, pruned *historyStored, small map[uint
 				logicalMDBXAssert(t, err == nil && failure == nil, "complete call: %v", err)
 			}
 			logicalMDBXAssert(t, reads == tc.want, "reads = %+v, want %+v", reads, tc.want)
-			spent, observed := r.coverageCost()
 			r.assertSpent(t, spent, observed)
 		})
 	}
@@ -1948,8 +1949,8 @@ func testHistoryCheckedFrame(t *testing.T, stored *historyStored) {
 		t.Run(tc.name, func(t *testing.T) {
 			w := stored.open(t)
 			refused := historySum(w.openingCost(), historyHeaderCost(), historyPoints(5))
-			r := newHistoryRead(w, historyTwoPassBudget()).closingAfter(t, refused, 3-int(min(1, tc.competitor))) // a call without the frame gets to the body on the lane
-			r.lane, r.competitor = tc.lane+1-min(1, tc.competitor), tc.competitor+min(1, tc.competitor)           // one byte short
+			r := newHistoryRead(w, historyTwoPassBudget()).ending(t, refused, 2*8)
+			r.lane, r.competitor = tc.lane+1-min(1, tc.competitor), tc.competitor+min(1, tc.competitor) // one byte short
 			released := func(*historyInput, historyReceipt) { assertHistoryLive(t, w.owner, r.lane+r.competitor) }
 			old, gets := w.captureOld(t), r.bodyFault(t, false, w.facts[0].Hash)
 			failure, err := r.verify(t, nil, released)
@@ -2053,7 +2054,8 @@ func testHistoryUnread(t *testing.T, stored *historyStored) {
 			r.assertSpent(t, historyBudget{PointReads: tc.paid}, ImageCompleteHistoryObservedV1{})
 		})
 	}
-	for _, tc := range historyOpeningFaults(w.planner) {
+	_, _, _ = newHistoryRead(w, historyGenerousBudget()).probed(t, nil)
+	for _, tc := range historyOpeningFaults(w.planner) { // with the reader of the ended call
 		t.Run(tc.name, func(t *testing.T) {
 			r := newHistoryRead(w, historyGenerousBudget())
 			reads, failure, err := r.probed(t, func(in *historyInput) { tc.apply(r, in) })
@@ -2092,7 +2094,7 @@ func testHistoryCheckedIO(t *testing.T, stored *historyStored) {
 			if tc.name == "page" {
 				scenario, operation = mdbx.SelectedDamageStartupPullEIO, "prefix-page"
 			}
-			r := newHistoryRead(stored.open(t), historyGenerousBudget()).closing(tc.spent)
+			r := newHistoryRead(stored.open(t), historyGenerousBudget()).ending(t, tc.spent, 0)
 			reads, failure, err := r.counted(t, scenario, tc.row.rank, tc.row.key, nil)
 			assertHistoryIO(t, failure, err, tc.row, operation)
 			logicalMDBXAssert(t, reads == tc.reads, "reads = %+v, want %+v", reads, tc.reads)
@@ -2103,7 +2105,7 @@ func testHistoryCheckedIO(t *testing.T, stored *historyStored) {
 		t.Run(fmt.Sprintf("body_window/%d", height), func(t *testing.T) {
 			window := historyBudget{PointReads: 1, BodyBytes: min(uint64(len(w.body(height))), 65_536), Work: 1}
 			spent := historySum(first, w.heightsCost(height), historyPoints(5), open, window)
-			r := newHistoryRead(stored.open(t), historyGenerousBudget()).closing(spent)
+			r := newHistoryRead(stored.open(t), historyGenerousBudget()).ending(t, spent, 0)
 			gets := r.bodyFault(t, false, w.facts[height].Hash)
 			failure, err := r.check(t, true, nil, nil)
 			assertHistoryIO(t, failure, err, w.historyPoint(t, 4, 0, height), "get")

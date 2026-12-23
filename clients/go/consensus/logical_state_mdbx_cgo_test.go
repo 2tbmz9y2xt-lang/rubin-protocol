@@ -1134,6 +1134,9 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	}
 	pos, hit := history.reference()
 	logicalMDBXAssert(t, !hit, "image history method reference at %s", fset.Position(pos))
+	for _, selector := range history.order { // no selector may carry the name, whatever its type
+		t.Errorf("selector named %s at %s", selector.Sel.Name, fset.Position(selector.Sel.Pos()))
+	}
 }
 
 type (
@@ -1299,7 +1302,7 @@ func (c *imageMethodCensus) reaches(typ types.Type, path map[types.Type]bool) bo
 	obj, _, _ := types.LookupFieldOrMethod(typ, true, c.target.Pkg(), c.target.Name())
 	fn, ok := obj.(*types.Func)
 	if !ok || c.is(fn) || types.IsInterface(typ) {
-		return ok && (c.is(fn) || c.dispatches(typ, path))
+		return !ok && imageUnresolved(typ, 8) || ok && (c.is(fn) || c.dispatches(typ, path))
 	}
 	return c.dispatches(fn.Signature().Recv().Type(), path)
 }
@@ -1491,6 +1494,7 @@ func (*ImageCompletePlanInputV1) CheckHistoryMDBX(context.Context) (ImageComplet
 		{"parameter_in_map", held + "type rows[T any] interface{ check; Extra() map[string]T }\nfunc read[T any](v rows[T], ctx context.Context) { v.CheckHistoryMDBX(ctx) }\nfunc f(h held, ctx context.Context) { read[int](h, ctx) }\n", true},
 		{"parameter_of_wrapper", "type with[T any] struct{ *Plan; v T }\nfunc (w with[T]) Value() T { return w.v }\nfunc read[T any](v interface{ CheckHistoryMDBX(context.Context) (Coverage, *Failure, error); Value() T }, ctx context.Context) { v.CheckHistoryMDBX(ctx) }\nfunc start[T any](p *Plan, v T, ctx context.Context) { read[T](with[T]{p, v}, ctx) }\nfunc f(p *Plan, ctx context.Context) { start(p, 1, ctx) }\n", true},
 		{"unresolved_argument", held + "type stage[T check, M any] struct{ in T; at M }\nfunc (s stage[T, M]) run(ctx context.Context) { s.in.CheckHistoryMDBX(ctx) }\nvar keep stage[*Plan, missing]\n", true},
+		{"unresolved_in_argument", held + "type remote interface{ missing }\nfunc read[T check](v T, ctx context.Context) { v.CheckHistoryMDBX(ctx) }\nfunc f(v remote, ctx context.Context) { read[remote](v, ctx) }\n", true},
 		{"unresolved_embedded", held + "type inner struct{ missing }\ntype closing struct{ *Plan; inner }\nfunc f(v interface{ check; Close() error }, ctx context.Context) { v.CheckHistoryMDBX(ctx) }\n", true},
 		{"unresolved_receiver", "func f(p missing, ctx context.Context) { p.CheckHistoryMDBX(ctx) }\n", true},
 		{"unresolved_inference", view + "func f(p missing, ctx context.Context) { read(p, ctx) }\n", true},
