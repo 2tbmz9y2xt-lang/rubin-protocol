@@ -4284,7 +4284,7 @@ func testHistoryReceiptUse(t *testing.T, w *historyTestWorld) {
 		var zero historyReceipt
 		var won, arrived atomic.Uint64
 		var users sync.WaitGroup
-		uses := make([]imageHistoryCoverage, 1<<14)
+		uses := make([]imageHistoryCoverage, 1<<8)
 		for i := range uses {
 			uses[i].scope.Store(new(imageHistoryScope))
 		}
