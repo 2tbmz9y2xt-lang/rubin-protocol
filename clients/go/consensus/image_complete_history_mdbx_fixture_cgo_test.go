@@ -1957,14 +1957,15 @@ func testHistoryCheckedFrame(t *testing.T, stored *historyStored) {
 				r.lane++
 			}
 			released := func(*historyInput, historyReceipt) { assertHistoryLive(t, w.owner, r.lane+r.competitor) }
-			gets := r.bodyFault(t, false, w.facts[0].Hash)
-			failure, err := r.check(t, false, nil, released)
+			old, gets := w.captureOld(t), r.bodyFault(t, false, w.facts[0].Hash)
+			failure, err := r.verify(t, nil, released)
 			logicalMDBXAssert(t, *gets == 0, "body gets = %d", *gets)
+			r.next(t, old, nil)
 			logicalMDBXAssert(t, mdbx.IsOperationReservationCapacity(errors.Unwrap(err)), "reservation cause: %v", err)
 			assertHistoryStopped(t, failure, err, w.historyPoint(t, 4, 0, 0), "insufficient capacity", errors.Unwrap(err))
 			r.assertSpent(t, refused, ImageCompleteHistoryObservedV1{})
 
-			r.lane, r.competitor = tc.lane, tc.competitor
+			r.arm, r.lane, r.competitor = nil, tc.lane, tc.competitor
 			r.accept(t, nil, released)
 			spent, observed := r.coverageCost()
 			r.assertSpent(t, historySum(refused, spent), observed)
