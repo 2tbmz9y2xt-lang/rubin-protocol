@@ -217,6 +217,40 @@ func runFixedSpendChildProc(t *testing.T) {
 	}
 }
 
+func singleLineError(err error) string {
+	return strings.NewReplacer("\r", " ", "\n", " ").Replace(err.Error())
+}
+
+func runBootstrapChildProc(t *testing.T, tokenEnv, markerPrefix string) {
+	t.Helper()
+	env := slices.DeleteFunc(os.Environ(), func(kv string) bool {
+		return strings.SplitN(kv, "=", 2)[0] == tokenEnv
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	exe := mustVal[string](t, "os.Executable")(os.Executable())
+	cmd := exec.CommandContext(ctx, exe, "-test.run=^"+t.Name()+"$", "-test.count=1", "-test.v")
+	cmd.Env = append(env, tokenEnv+"="+fmt.Sprintf("%d:%s", os.Getpid(), t.Name()))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("bootstrap child %s failed err=%v:\n%s", t.Name(), err, out)
+	}
+	s := string(out)
+	if strings.Contains(s, "--- SKIP:") {
+		t.Fatalf("bootstrap child %s skipped unexpectedly:\n%s", t.Name(), out)
+	}
+	if strings.Contains(s, markerPrefix+"=PASS\n") {
+		return
+	}
+	if _, after, ok := strings.Cut(s, markerPrefix+"=SKIP:"); ok {
+		if reason, _, hasNL := strings.Cut(after, "\n"); hasNL {
+			t.Skipf("%s", reason)
+			return
+		}
+	}
+	t.Fatalf("bootstrap child %s missing completion marker %s:\n%s", t.Name(), markerPrefix, out)
+}
+
 func bundleOwnedCtxEnv(t *testing.T, dir, name, conf, mods string) []string {
 	t.Helper()
 	switch name {

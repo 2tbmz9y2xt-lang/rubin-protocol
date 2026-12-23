@@ -255,6 +255,10 @@ func TestVerifySig_FIPSOnlyModeValidOrSkip(t *testing.T) {
 // TestEnsureOpenSSLBootstrap_FIPSOnlyOrSkip validates that the non-consensus
 // bootstrap path still honors FIPS mode when explicitly requested.
 func TestEnsureOpenSSLBootstrap_FIPSOnlyOrSkip(t *testing.T) {
+	if os.Getenv("RUBIN_FIPS_ONLY_CHILD_TOKEN") != fmt.Sprintf("%d:%s", os.Getppid(), t.Name()) {
+		runBootstrapChildProc(t, "RUBIN_FIPS_ONLY_CHILD_TOKEN", "FIPS_ONLY_CHILD_DONE")
+		return
+	}
 	resetOpenSSLBootstrapStateForTests()
 	t.Cleanup(resetOpenSSLBootstrapStateForTests)
 
@@ -262,21 +266,29 @@ func TestEnsureOpenSSLBootstrap_FIPSOnlyOrSkip(t *testing.T) {
 	err := ensureOpenSSLBootstrap()
 	if err != nil {
 		if strings.Contains(err.Error(), "openssl bootstrap") {
-			t.Skipf("FIPS provider unavailable in local env: %v", err)
+			t.Logf("FIPS_ONLY_CHILD_DONE=SKIP:FIPS provider unavailable in local env: %s", singleLineError(err))
+			return
 		}
 		t.Fatalf("ensureOpenSSLBootstrap(only): %v", err)
 	}
+	t.Logf("FIPS_ONLY_CHILD_DONE=PASS")
 }
 
 func TestOpenSSLBootstrap_NonEmptyConfigArgs(t *testing.T) {
+	if os.Getenv("RUBIN_NONEMPTY_CONFIG_CHILD_TOKEN") != fmt.Sprintf("%d:%s", os.Getppid(), t.Name()) {
+		runBootstrapChildProc(t, "RUBIN_NONEMPTY_CONFIG_CHILD_TOKEN", "NONEMPTY_CONFIG_CHILD_DONE")
+		return
+	}
 	resetOpenSSLBootstrapStateForTests()
 	t.Cleanup(resetOpenSSLBootstrapStateForTests)
 
 	if err := opensslBootstrap(false, "/tmp/rubin-nonexistent-openssl.cnf", "/tmp/rubin-nonexistent-ossl-modules"); err != nil {
 		if strings.Contains(err.Error(), "OPENSSL_init_crypto") || strings.Contains(err.Error(), "setenv failed") {
-			t.Skipf("local OpenSSL env rejected injected config/modules: %v", err)
+			t.Logf("NONEMPTY_CONFIG_CHILD_DONE=SKIP:local OpenSSL env rejected injected config/modules: %s", singleLineError(err))
+			return
 		}
 	}
+	t.Logf("NONEMPTY_CONFIG_CHILD_DONE=PASS")
 }
 
 // TestVerifySig_IgnoresInvalidFIPSMode verifies that the consensus verification
