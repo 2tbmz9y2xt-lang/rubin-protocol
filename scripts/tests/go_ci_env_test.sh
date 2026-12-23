@@ -1455,6 +1455,14 @@ check_failed_preflight() {
   check assert_not_contains "${requests}" "${protected}|" "${name} ${protected} after failed preflight"
   check assert_eq "${LAST_RC}" "19" "${name} failed preflight exit status"
   check assert_not_contains "${LAST_OUT}" "${verdict}" "${name} failed preflight stdout"
+  check assert_contains "${LAST_ERR}" "OK: fips-preflight" "${name} failed preflight stderr"
+}
+check_skipped_preflight() {
+  local name="$1" requests
+  run_launcher "${name}" "LAUNCHER_STOP=go test" "RUBIN_OPENSSL_FIPS_MODE=${PADDED_ONLY}" "RUBIN_OPENSSL_SKIP_FIPS_GUARD=1"
+  requests="$(cat "${LAUNCHER_LOG}")"
+  check assert_not_contains "${requests}" "fips-preflight.sh|" "${name} skip=1 preflight request"
+  check assert_contains "${requests}" $'\ngo test|only|1' "${name} skip=1 captured request"
 }
 # The mining step runs only after the launcher parsed the captured key material as JSON.
 check_rpc_capture() {
@@ -1469,11 +1477,12 @@ check_rpc_capture() {
   check assert_not_contains "${LAST_OUT}" "OK: fips-preflight" "${label} preflight stdout"
 }
 check_launcher_preflight_order() {
-  local mode
+  local mode name
   check_failed_preflight rpc "go run" "PASS: Go devnet RPC smoke"
   check_failed_preflight relay "go test" "PASS: Go compact relay"
   check_failed_preflight soak "go test" "PASS: Go compact+DA"
   check_failed_preflight runtime "go test" "[node-runtime-go-profile] PASS"
+  for name in relay soak runtime; do check_skipped_preflight "${name}"; done
   for mode in "${PADDED_ONLY}" only; do
     check_rpc_capture "rpc mode '${mode}'" only unset 1 "RUBIN_OPENSSL_FIPS_MODE=${mode}"
     check_rpc_capture "rpc mode '${mode}' skip=1" only 1 0 "RUBIN_OPENSSL_FIPS_MODE=${mode}"

@@ -95,8 +95,8 @@ Runtime behavior of `RUBIN_OPENSSL_FIPS_MODE`:
 
 When the mode is `only`, a passing preflight shows that the `fips` provider loads and ML-DSA is
 visible with the paths that this preflight used. A Go process started separately may use other paths.
-Neither that, successful signing nor a green `fips-only-nightly` run proves that consensus uses the
-FIPS provider or that the deployment is FIPS certified.
+Neither a passing preflight, successful signing nor a green `fips-only-nightly` run proves that
+consensus uses the FIPS provider or that the deployment is FIPS certified.
 
 ## Thread-safety assumptions (verify/sign paths)
 
