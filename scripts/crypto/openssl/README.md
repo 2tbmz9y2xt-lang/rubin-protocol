@@ -57,9 +57,8 @@ Runtime behavior of `RUBIN_OPENSSL_FIPS_MODE`:
   - `ready` asks OpenSSL to load its configuration but does not require FIPS.
   - `only` must load the `fips` provider, set `fips=yes` as the default property and fetch
     ML-DSA-87 from that provider. Otherwise the operation fails.
-  - For `ready` and `only`, the client first copies `RUBIN_OPENSSL_CONF` and `RUBIN_OPENSSL_MODULES`
-    to `OPENSSL_CONF` and `OPENSSL_MODULES`. A value already present there takes precedence. This
-    setup runs once per process, so restart the process after changing the mode or paths.
+  - For `ready` and `only`, this setup runs once per process, so restart the process after changing
+    the mode.
 - Wrapper: when the value is exactly `only`, `scripts/dev-env.sh -- <cmd>` first runs
   `scripts/crypto/openssl/fips-preflight.sh` and does not start `<cmd>` if it fails. If `<cmd>` is
   exactly that path, or its absolute path in this checkout, the wrapper does not run it an extra
