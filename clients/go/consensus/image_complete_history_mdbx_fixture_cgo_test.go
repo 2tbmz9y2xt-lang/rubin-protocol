@@ -1798,8 +1798,7 @@ func testHistorySurplusRows(t *testing.T, small map[uint64]*historyStored) {
 			if owner && tc.height >= tc.committed { // the row itself costs no point read
 				spent.PointReads, spent.Comparisons, spent.Work = spent.PointReads-1, spent.Comparisons-1, spent.Work-1
 			}
-			rows.CompletedRows += partial.CompletedRows
-			rows.ObservedPulls += partial.ObservedPulls
+			rows.CompletedRows, rows.ObservedPulls = rows.CompletedRows+partial.CompletedRows, rows.ObservedPulls+partial.ObservedPulls
 			r := newHistoryRead(w, historyGenerousBudget()).closing(spent)
 			r.limits = tc.limits
 			reads, failure, err := r.probed(t, nil)
@@ -1951,13 +1950,9 @@ func testHistoryCheckedFrame(t *testing.T, stored *historyStored) {
 	}{{"lane", historyLaneFreeForBody, 0}, {"aggregate", 0, historyAggregateFreeForBody}, {"aggregate_beside_lane", 1_000, historyAggregateFreeForBody - 1_000}} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := stored.open(t)
-			r := newHistoryRead(w, historyTwoPassBudget())
-			r.lane, r.competitor = tc.lane, tc.competitor
-			if tc.competitor > 0 {
-				r.competitor++
-			} else {
-				r.lane++
-			}
+			refused := historySum(w.openingCost(), historyHeaderCost(), historyPoints(5))
+			r := newHistoryRead(w, historyTwoPassBudget()).closingAfter(t, refused, 2)
+			r.lane, r.competitor = tc.lane+1-min(1, tc.competitor), tc.competitor+min(1, tc.competitor) // one byte short
 			released := func(*historyInput, historyReceipt) { assertHistoryLive(t, w.owner, r.lane+r.competitor) }
 			gets := r.bodyFault(t, false, w.facts[0].Hash)
 			old := w.captureOld(t)
@@ -1967,7 +1962,6 @@ func testHistoryCheckedFrame(t *testing.T, stored *historyStored) {
 			r.next(t, old, nil)
 			logicalMDBXAssert(t, mdbx.IsOperationReservationCapacity(errors.Unwrap(err)), "reservation cause: %v", err)
 			assertHistoryStopped(t, failure, err, w.historyPoint(t, 4, 0, 0), "insufficient capacity", errors.Unwrap(err))
-			refused := historySum(w.openingCost(), historyHeaderCost(), historyPoints(5))
 			r.assertSpent(t, refused, ImageCompleteHistoryObservedV1{})
 
 			r.lane, r.competitor = tc.lane, tc.competitor

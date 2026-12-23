@@ -2212,6 +2212,18 @@ func (r *historyRun) closing(spent historyBudget) *historyRun {
 	return r
 }
 
+// closingAfter closes the source once a call has made checks live checks at the balance spent, or all that a whole call makes before its next debit.
+// That is too late to replace a refusal at this place.
+func (r *historyRun) closingAfter(t *testing.T, spent historyBudget, checks int) *historyRun {
+	whole, seen := newHistoryRead(r.w, historyGenerousBudget()), map[historyBudget][]int{}
+	whole.hook = func(string) { at := whole.alias.Spent(); seen[at] = append(seen[at], len(whole.calls)) }
+	_, _ = whole.verify(t, nil, nil)
+	check := len(seen[historyPoints(1)]) / 2 // callbacks of one live check: two lie between two point reads
+	last := seen[spent][min(checks*check, len(seen[spent])-1)]
+	r.hook = func(string) { r.revoked = r.revoked || len(r.calls) > last }
+	return r
+}
+
 // historyPoint is the expected location of one stored row. A rank 0 row has only its key.
 func (w *historyTestWorld) historyPoint(t *testing.T, rank uint8, role ImageSeedRoleV1, height uint64) imageHistoryRow {
 	t.Helper()
@@ -3345,7 +3357,7 @@ func testHistoryOpening(t *testing.T, w *historyTestWorld) {
 	for _, tc := range historyOpeningFaults(stale) {
 		for _, short := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/short_hold_%t", tc.name, short), func(t *testing.T) {
-				r := newHistoryRead(w, historyGenerousBudget())
+				r := newHistoryRead(w, historyGenerousBudget()).closingAfter(t, historyBudget{}, 1)
 				if short {
 					r.lane = historyLaneFreeForHold + 1
 				}
@@ -3355,7 +3367,7 @@ func testHistoryOpening(t *testing.T, w *historyTestWorld) {
 			})
 		}
 	}
-	r := newHistoryRead(w, historyGenerousBudget())
+	r := newHistoryRead(w, historyGenerousBudget()).closingAfter(t, historyBudget{}, 2)
 	r.lane = historyLaneFreeForHold + 1
 	failure, err := r.check(t, false, nil, nil)
 	assertHistoryStopped(t, failure, err, imageHistoryRow{}, "insufficient capacity", errors.Unwrap(err))
@@ -3601,9 +3613,6 @@ func (w *historyTestWorld) callSteps(t *testing.T) (steps []historyCallStep) {
 func testHistoryEveryDebit(t *testing.T, w *historyTestWorld) {
 	var spent, admitted historyBudget
 	wrongOriginal, wrongTerminal := func(in *historyInput) { in.ExpectedOriginal.Intent.Version = 0 }, func(in *historyInput) { in.TerminalSummary.LastKey = new([36]byte) }
-	clean, polls := newHistoryRead(w, historyGenerousBudget()), map[historyBudget]int{} // callbacks of a whole call before the next debit
-	clean.hook = func(string) { polls[clean.alias.Spent()] = len(clean.calls) }
-	_, _ = clean.verify(t, nil, nil)
 	steps := w.callSteps(t)
 	for at, step := range steps {
 		for c := range spent.counters() {
@@ -3617,8 +3626,7 @@ func testHistoryEveryDebit(t *testing.T, w *historyTestWorld) {
 				if at > due {
 					continue
 				}
-				r := newHistoryRead(w, ceilings)
-				r.hook = func(string) { r.revoked = r.revoked || len(r.calls) > polls[spent] } // too late to replace the shortage
+				r := newHistoryRead(w, ceilings).closingAfter(t, spent, 3-2*int(step.dry.Comparisons)) // one check precedes a dry admission
 				failure, err := r.verify(t, wrong, nil)
 				logicalMDBXAssert(t, err != nil && r.alias.Spent() == spent, "debit %d, counter %d: %v spent %+v, want %+v", at, c, err, r.alias.Spent(), spent)
 				assertHistoryStopped(t, failure, err, step.row, "insufficient capacity", nil)
