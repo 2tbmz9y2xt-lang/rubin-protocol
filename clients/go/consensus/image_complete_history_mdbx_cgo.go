@@ -3,8 +3,11 @@
 package consensus
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
+	"io"
 	"math/big"
 	"reflect"
 	"slices"
@@ -28,6 +31,24 @@ const (
 	imageHistoryCapacity     imageHistoryRefusalKind = "insufficient capacity"
 	imageHistoryCanceled     imageHistoryRefusalKind = "canceled"
 	imageHistoryStaleGuard   imageHistoryRefusalKind = "stale source guard"
+
+	imageHistoryApplication  = "application"
+	imageHistoryNativeRead   = "native read"
+	imageHistoryStoredRow    = "stored row"
+	imageHistorySharedDamage = "shared damage"
+
+	imageHistoryMissingRow      = "missing row"
+	imageHistoryRowWidth        = "row width"
+	imageHistoryBodyHeader      = "body header binding"
+	imageHistoryBodyCommitments = "body commitments"
+
+	imageHistoryIntegrity       = "integrity"
+	imageHistoryStorageCapacity = "storage capacity"
+	imageHistoryLocalInvariant  = "local invariant"
+	imageHistoryIncompleteRead  = "incomplete read"
+
+	imageHistoryNonLocalizable = "nonlocalizable"
+	imageHistoryTargetIndex    = "target index candidate"
 )
 
 type (
@@ -105,6 +126,26 @@ type (
 	imageHistoryBody struct {
 		*imageHistoryScope
 		open *bool // shared with copies of the body
+	}
+	// imageHistoryRow locates one stored row by its key, or one target generation by its key prefix.
+	// role and generation are zero outside the target pair. height and hash count only when known is set.
+	imageHistoryRow struct {
+		rank       uint8
+		role       ImageSeedRoleV1
+		known      bool
+		generation uint64
+		height     uint64
+		hash       [32]byte
+		key        []byte
+	}
+	// imageHistoryVerdict classifies the first error of one read. The disposition and the localization of a missing row outside the bodies stay empty.
+	imageHistoryVerdict struct{ origin, field, disposition, localization string }
+	// imageHistoryFailure is the evidence for the first error of one read. cause is the exact error of the reader, the
+	// consumer or the scope, or the validation error behind a damaged body.
+	imageHistoryFailure struct {
+		imageHistoryRow
+		imageHistoryVerdict
+		cause error
 	}
 )
 
@@ -494,4 +535,196 @@ func imageHistoryBodyHash(length uint64) uint64 {
 	}
 	transactions := length - mdbx.Initial148HeaderBytes - 1
 	return 2*transactions + 196*(transactions/21) - 84
+}
+
+func (f *imageHistoryFailure) Error() string {
+	return fmt.Sprintf("IMAGE history read failed at rank %d: %s: %s: %v", f.rank, f.origin, f.field, f.cause)
+}
+func (f *imageHistoryFailure) Unwrap() error { return f.cause }
+
+// generationRow locates the rank 7 owner prefix or the rank 2 index prefix of the target generation of role.
+func (s *imageHistoryScope) generationRow(owner bool, role ImageSeedRoleV1) imageHistoryRow {
+	row, target := imageHistoryRow{rank: 2, role: role}, s.facts.ExpectedOriginal.Destination
+	if owner {
+		row.rank = 7
+	}
+	switch role {
+	case ImageSeedRoleCurrentV1:
+		row.generation = target.TargetCurrentID
+	case ImageSeedRoleLagV1:
+		row.generation = target.TargetLagID
+	}
+	row.key = binary.BigEndian.AppendUint64(nil, row.generation)
+	return row
+}
+
+// indexRow locates the rank 7 owner row of hash or the rank 2 index row of height. The reader refuses the empty key of generation zero.
+func (s *imageHistoryScope) indexRow(owner bool, role ImageSeedRoleV1, height uint64, hash [32]byte) imageHistoryRow {
+	row := s.generationRow(owner, role)
+	row.known, row.height, row.hash = true, height, hash
+	if owner {
+		row.key, _ = mdbx.CanonicalOwnerKey(row.generation, hash)
+	} else {
+		row.key, _ = mdbx.HeightKey(row.generation, height)
+	}
+	return row
+}
+
+// sharedImageHistoryRow locates the rank 3 header or the rank 4 body of the block with hash at height.
+func sharedImageHistoryRow(rank uint8, height uint64, hash [32]byte) imageHistoryRow {
+	return imageHistoryRow{rank: rank, known: true, height: height, hash: hash, key: hash[:]}
+}
+
+// get reads one required row and passes its owned bytes to consume. It refuses a body, the only row that can outgrow the temporary reservation.
+// The evidence is nil exactly when the error is.
+func (s *imageHistoryScope) get(row imageHistoryRow, consume func(value []byte) error) (*imageHistoryFailure, error) {
+	row.key = bytes.Clone(row.key)
+	f := &imageHistoryFailure{imageHistoryRow: row}
+	if row.rank == 4 {
+		return f.finish(refuseImageHistory(imageHistoryInvalidInput, nil))
+	}
+	return f.finish(s.point(func(reader *mdbx.Reader) error {
+		value, present, err := reader.Get(mdbx.TreeSchemaV1DBIs()[row.rank], row.key)
+		if err != nil {
+			return f.native(err)
+		}
+		if !present {
+			f.origin, f.field = imageHistoryStoredRow, imageHistoryMissingRow
+			return f
+		}
+		return consume(value)
+	}))
+}
+
+// stream passes every row of one target generation to consume in key order with its zero-based ordinal and stops at the first error.
+func (s *imageHistoryScope) stream(owner bool, role ImageSeedRoleV1, consume func(ordinal uint64, row mdbx.PrefixRow) error) (*imageHistoryFailure, error) {
+	f := &imageHistoryFailure{imageHistoryRow: s.generationRow(owner, role)}
+	var after []byte
+	for ordinal := uint64(0); ; {
+		page, err := s.page(owner, func(reader *mdbx.Reader, maxRows uint32, maxBytes uint64) (mdbx.PrefixPage, error) {
+			page, err := reader.PrefixPage(mdbx.TreeSchemaV1DBIs()[f.rank], f.key, after, maxRows, maxBytes)
+			if err != nil {
+				return page, f.native(err)
+			}
+			return page, nil
+		})
+		if err != nil {
+			return f.finish(err)
+		}
+		for _, row := range page.Rows {
+			after = append(after[:0], row.Key...)
+			if err := s.row(func() error { return consume(ordinal, row) }); err != nil {
+				return f.finish(err)
+			}
+			ordinal++
+		}
+		if page.Stop == mdbx.PrefixPageExhausted {
+			return f.finish(nil)
+		}
+	}
+}
+
+// verifyBody reads the stored body of fact under one body frame. The body must start with the header of fact and meet its own commitments
+// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8). fact must be a qualified header whose body is required: its hash is not recomputed, and an absent
+// body is damage.
+func (s *imageHistoryScope) verifyBody(fact ImageCompleteHeaderFactV1) (*imageHistoryFailure, error) {
+	f := &imageHistoryFailure{imageHistoryRow: sharedImageHistoryRow(4, fact.Height, fact.Hash)}
+	return f.finish(s.body(func(reader *mdbx.Reader, body *imageHistoryBody) error {
+		visited := false
+		err := reader.VisitLargeImageV1(mdbx.LargeImageSelectorV1{Kind: mdbx.LargeImageBlockBodyV1, Hash: fact.Hash}, func(row mdbx.LargeImageRowV1) error {
+			visited = true
+			return f.inspect(row, body, fact.RawHeader)
+		})
+		if err != nil && !visited {
+			return f.native(err)
+		}
+		return err
+	}))
+}
+
+// inspect allocates the body only after its width and its whole cost are admitted.
+func (f *imageHistoryFailure) inspect(row mdbx.LargeImageRowV1, body *imageHistoryBody, header [mdbx.Initial148HeaderBytes]byte) error {
+	if !row.Present() {
+		return f.damaged(imageHistoryMissingRow, nil)
+	}
+	length := row.Length()
+	if length < mdbx.Initial148HeaderBytes || length > mdbx.Initial148MaxBlockBytes {
+		return f.damaged(imageHistoryRowWidth, nil)
+	}
+	var raw []byte
+	return body.admit(length, func() error {
+		raw = make([]byte, length)
+		return nil
+	}, func(offset, size uint64) error {
+		return f.window(row.ReadAt, raw[offset:offset+size], offset)
+	}, func() error {
+		if [mdbx.Initial148HeaderBytes]byte(raw) != header {
+			return f.damaged(imageHistoryBodyHeader, nil)
+		}
+		return nil
+	}, func() error {
+		if err := ValidateInitial148BlockBodyCommitments(raw); err != nil {
+			return f.damaged(imageHistoryBodyCommitments, err)
+		}
+		return nil
+	})
+}
+
+// window fills dst from offset. A read that leaves a part of dst unfilled is incomplete.
+func (f *imageHistoryFailure) window(read func(dst []byte, offset uint64) (int, error), dst []byte, offset uint64) error {
+	n, err := read(dst, offset)
+	if err == nil && n != len(dst) {
+		err = io.ErrUnexpectedEOF
+	}
+	if err != nil {
+		return f.native(err)
+	}
+	return nil
+}
+
+func (f *imageHistoryFailure) damaged(field string, cause error) error {
+	f.imageHistoryVerdict = imageHistoryVerdict{imageHistorySharedDamage, field, imageHistoryIntegrity, imageHistoryNonLocalizable}
+	f.cause = cause
+	return f
+}
+
+// native classifies an error of the reader itself and returns it as is. Only a direct engine error proves more than an incomplete read.
+func (f *imageHistoryFailure) native(err error) error {
+	f.origin, f.disposition, f.cause = imageHistoryNativeRead, imageHistoryIncompleteRead, err
+	engine, direct := any(err).(*mdbx.EngineError)
+	if !direct {
+		return err
+	}
+	switch engine.Class {
+	case mdbx.EngineIntegrity:
+		f.disposition, f.localization = imageHistoryIntegrity, imageHistoryNonLocalizable
+		if f.generation != 0 && imageHistoryRefusedWidth(engine) {
+			f.field, f.localization = imageHistoryRowWidth, imageHistoryTargetIndex
+		}
+	case mdbx.EngineCapacity:
+		f.disposition = imageHistoryStorageCapacity
+	case mdbx.EngineLocalInvariant, mdbx.EngineInvalidInput:
+		f.disposition = imageHistoryLocalInvariant
+	case mdbx.EngineIO, mdbx.EngineConcurrency, mdbx.EngineTransaction, mdbx.EngineStateMismatch:
+		// The read did not complete.
+	}
+	return err
+}
+
+// imageHistoryRefusedWidth matches the refusal of a stored value width by Get, or by PrefixPage after it accepted the prefix and the key of the row.
+func imageHistoryRefusedWidth(engine *mdbx.EngineError) bool {
+	got := replayTreeRefusal{engine.Class, engine.Operation, engine.Code, engine.Diagnostic, engine.ReopenRequired}
+	want := replayTreeRefusal{mdbx.EngineIntegrity, "prefix-page", -30793, "stored value width outside SchemaV2 bound", true}
+	return replayStepLagWidth148V1(engine) || got == want && engine.Cause == nil && engine.TreeObservation == nil
+}
+
+// finish attributes an error that no read or check has classified to the scope or the consumer.
+func (f *imageHistoryFailure) finish(err error) (failure *imageHistoryFailure, _ error) {
+	if err != nil {
+		failure = f
+		if f.origin == "" {
+			f.origin, f.cause = imageHistoryApplication, err
+		}
+	}
+	return failure, err
 }
