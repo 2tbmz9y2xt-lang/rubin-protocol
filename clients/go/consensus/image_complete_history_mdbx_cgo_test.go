@@ -2759,29 +2759,72 @@ func testHistoryNativeEvidence(t *testing.T, small, _ map[uint64]*historyStored)
 		change(&engine)
 		return &engine
 	}
-	class := func(name mdbx.EngineClass) error {
-		return changed(pointWidth, func(engine *mdbx.EngineError) { engine.Class = name })
+	classify := func(t *testing.T, row imageHistoryRow, native error, want imageHistoryVerdict) {
+		f := &imageHistoryFailure{imageHistoryRow: row}
+		failure, err := f.finish(f.native(native))
+		assertHistoryEvidence(t, failure, err, row, want, native)
 	}
 	verdict := func(field, disposition, localization string) imageHistoryVerdict {
 		return imageHistoryVerdict{"native read", field, disposition, localization}
 	}
 	target, damage := verdict("row width", "integrity", "target index candidate"), verdict("", "integrity", "nonlocalizable")
-	incomplete, local := verdict("", "incomplete read", ""), verdict("", "local invariant", "")
-	index, owner := w.historyPoint(t, 2, ImageSeedRoleCurrentV1, 5), w.historyPoint(t, 7, ImageSeedRoleLagV1, 5)
-	prefix := w.historyPrefix(2, ImageSeedRoleLagV1)
+	incomplete, local, capacity := verdict("", "incomplete read", ""), verdict("", "local invariant", ""), verdict("", "storage capacity", "")
+	index, prefix := w.historyPoint(t, 2, ImageSeedRoleCurrentV1, 5), w.historyPrefix(2, ImageSeedRoleLagV1)
+	control, header, body := imageHistoryRow{key: []byte{0}}, w.historyPoint(t, 3, 0, 5), w.historyPoint(t, 4, 0, 5)
+	rows := []imageHistoryRow{control, header, body}
+	for _, role := range historyRoles {
+		for _, rank := range []uint8{2, 7} {
+			point, page := w.historyPoint(t, rank, role, 5), w.historyPrefix(rank, role)
+			rows = append(rows, point, page)
+			t.Run(fmt.Sprintf("target_width/rank_%d/role_%d", rank, role), func(t *testing.T) {
+				classify(t, point, &pointWidth, target)
+				classify(t, page, &pageWidth, target)
+			})
+		}
+	}
+	// Codes that the engine gives to each class. Neither the code, the operation, a cause nor the row changes the disposition of a class.
+	for _, shape := range []struct {
+		mdbx.EngineError
+		want imageHistoryVerdict
+	}{
+		{mdbx.EngineError{Class: mdbx.EngineCapacity, Code: 12}, capacity},
+		{mdbx.EngineError{Class: mdbx.EngineCapacity, Code: -30792}, capacity},
+		{mdbx.EngineError{Class: mdbx.EngineCapacity, Code: -30785, ReopenRequired: true}, capacity},
+		{mdbx.EngineError{Class: mdbx.EngineInvalidInput, Code: 22}, local},
+		{mdbx.EngineError{Class: mdbx.EngineInvalidInput, Code: -30781}, local},
+		{mdbx.EngineError{Class: mdbx.EngineLocalInvariant, Code: -30779}, local},
+		{mdbx.EngineError{Class: mdbx.EngineLocalInvariant, Code: -30416, ReopenRequired: true}, local},
+		{mdbx.EngineError{Class: mdbx.EngineIO, Code: 5}, incomplete},
+		{mdbx.EngineError{Class: mdbx.EngineConcurrency, Code: 35}, incomplete},
+		{mdbx.EngineError{Class: mdbx.EngineConcurrency, Code: -30778}, incomplete},
+		{mdbx.EngineError{Class: mdbx.EngineTransaction, Code: -30788}, incomplete},
+		{mdbx.EngineError{Class: mdbx.EngineStateMismatch, Code: -30779}, incomplete},
+		{mdbx.EngineError{Class: "Unknown", Code: -30796}, incomplete},
+		{mdbx.EngineError{Class: mdbx.EngineIntegrity, Code: -30797, ReopenRequired: true}, damage},
+		{mdbx.EngineError{Class: mdbx.EngineIntegrity, Code: -30796, ReopenRequired: true}, damage},
+		{mdbx.EngineError{Class: mdbx.EngineIntegrity, Code: -30793}, damage},
+	} {
+		t.Run(fmt.Sprintf("%s/%d", shape.Class, shape.Code), func(t *testing.T) {
+			for _, row := range rows {
+				for _, operation := range []string{"get", "prefix-page"} {
+					for _, cause := range []error{nil, errHistoryEffect} {
+						engine := shape.EngineError
+						engine.Operation, engine.Diagnostic, engine.Cause = operation, "native refusal", cause
+						classify(t, row, &engine, shape.want)
+					}
+				}
+			}
+		})
+	}
 	for _, tc := range []struct {
 		name string
 		row  imageHistoryRow
 		err  error
 		want imageHistoryVerdict
 	}{
-		{"index_width", index, &pointWidth, target},
-		{"owner_width", owner, &pointWidth, target},
-		{"index_page_width", prefix, &pageWidth, target},
-		{"owner_page_width", w.historyPrefix(7, ImageSeedRoleCurrentV1), &pageWidth, target},
-		{"control_width", imageHistoryRow{key: []byte{0}}, &pointWidth, damage},
-		{"header_width", w.historyPoint(t, 3, 0, 5), &pointWidth, damage},
-		{"body_width", w.historyPoint(t, 4, 0, 5), &pointWidth, damage},
+		{"control_width", control, &pointWidth, damage},
+		{"header_width", header, &pointWidth, damage},
+		{"body_width", body, &pointWidth, damage},
 		{"prefix_without_generation", imageHistoryRow{rank: 2, key: make([]byte, 8)}, &pageWidth, damage},
 		{"backend_get", index, changed(pointWidth, func(e *mdbx.EngineError) { e.Diagnostic, e.ReopenRequired, e.Cause = "MDBX_CORRUPTED", true, nil }), damage},
 		{"point_operation", index, changed(pointWidth, func(e *mdbx.EngineError) { e.Operation = "prefix-page" }), damage},
@@ -2796,22 +2839,10 @@ func testHistoryNativeEvidence(t *testing.T, small, _ map[uint64]*historyStored)
 		{"page_reopen", prefix, changed(pageWidth, func(e *mdbx.EngineError) { e.ReopenRequired = false }), damage},
 		{"page_cause", prefix, changed(pageWidth, func(e *mdbx.EngineError) { e.Cause = errHistoryEffect }), damage},
 		{"page_observation", prefix, changed(pageWidth, func(e *mdbx.EngineError) { e.TreeObservation = &mdbx.TreeObservationV1{} }), damage},
-		{"capacity", index, class(mdbx.EngineCapacity), verdict("", "storage capacity", "")},
-		{"local_invariant", index, class(mdbx.EngineLocalInvariant), local},
-		{"invalid_input", index, class(mdbx.EngineInvalidInput), local},
-		{"io", index, class(mdbx.EngineIO), incomplete},
-		{"concurrency", index, class(mdbx.EngineConcurrency), incomplete},
-		{"transaction", index, class(mdbx.EngineTransaction), incomplete},
-		{"state_mismatch", index, class(mdbx.EngineStateMismatch), incomplete},
-		{"unknown_class", index, class("Unknown"), incomplete},
 		{"wrapped_width", index, fmt.Errorf("wrapped: %w", &pointWidth), incomplete},
 		{"joined_page_width", prefix, errors.Join(&pageWidth), incomplete},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			f := &imageHistoryFailure{imageHistoryRow: tc.row}
-			failure, err := f.finish(f.native(tc.err))
-			assertHistoryEvidence(t, failure, err, tc.row, tc.want, tc.err)
-		})
+		t.Run(tc.name, func(t *testing.T) { classify(t, tc.row, tc.err, tc.want) })
 	}
 }
 
