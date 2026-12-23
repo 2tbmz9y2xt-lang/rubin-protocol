@@ -11,6 +11,12 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEV_ENV="${REPO_ROOT}/scripts/dev-env.sh"
 GO_MODULE_ROOT="${REPO_ROOT}/clients/go"
 RUST_MODULE_ROOT="${REPO_ROOT}/clients/rust"
+if (( RUBIN_GO_ONLY_MODE == 1 )); then
+  # Source the helper in a subshell, so that its setup does not reach this script.
+  # shellcheck source=scripts/devnet-process-common.sh disable=SC1091
+  RUBIN_OPENSSL_FIPS_MODE="$(source "${REPO_ROOT}/scripts/devnet-process-common.sh" && rubin_normalize_fips_mode "${RUBIN_OPENSSL_FIPS_MODE:-}")" || exit 1
+  export RUBIN_OPENSSL_FIPS_MODE
+fi
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/${TMP_PREFIX}.XXXXXX")"
 GO_NODE_BIN="${TMP_ROOT}/rubin-node-go"
 GO_TXGEN_BIN="${TMP_ROOT}/rubin-txgen"
