@@ -347,8 +347,11 @@ func buildImageCompletePath(t *testing.T, tipHeight uint64, utxoRoot [32]byte) i
 	wantChainID := initial148Array(t, "a0843219272b9068c0318fd1ba86c17ce1a119c69dbeb5d9f7d1a88dfeb4c039")
 	ctxErr := replayEntryContext148(PublishedGenesisContextV1{ChainID: chainID, GenesisHash: genHash, Published: genBlock})
 	wantBase := uint64(720)
-	if tipHeight == 15120 {
+	switch tipHeight {
+	case 15120:
 		wantBase = 0
+	case 16560:
+		wantBase = 1440
 	}
 	if !allImageChecks(err == nil, hErr == nil, wErr == nil, bErr == nil, ctxErr == nil, chainID == wantChainID, genHash == initial148Array(t, initial148GenesisHashHex), Initial148PowCheck(genRaw, genHdr.Target) == nil, baseH == wantBase) {
 		t.Fatalf("genesis path setup failed: %v / %v / %v / %v / %v / %d", err, hErr, wErr, bErr, ctxErr, baseH)
@@ -426,8 +429,11 @@ func finishImageCompletePath(t *testing.T, tipHeight, baseHeight uint64, chainID
 	indSupply := imageCompleteIndependentSubsidy(baseHeight)
 	gotSupply, err := ImageAfterBaseSupplyV1(baseHeight)
 	wantSupply := big.NewInt(3363409724476)
-	if baseHeight == 0 {
+	switch baseHeight {
+	case 0:
 		wantSupply = big.NewInt(0)
+	case 1440:
+		wantSupply = big.NewInt(6724510770385)
 	}
 	if !allImageChecks(err == nil, indSupply.Cmp(wantSupply) == 0, gotSupply.Cmp(wantSupply) == 0, cum.Uint64() == tipHeight+1, baseWork == imageCompleteWork40FromUint64(baseHeight+1), tipWork == imageCompleteWork40FromUint64(tipHeight+1)) {
 		t.Fatalf("path invariants failed: base=%d tip=%d supply=%v/%v work=%v", baseHeight, tipHeight, indSupply, gotSupply, cum)
@@ -1518,7 +1524,7 @@ func runImageCompleteExpectedPinAndTargetContradictions(t *testing.T) {
 		}, ImageCompleteFieldTargetHeightV1},
 		{"target_hash", func(fx *imageCompleteFixture) { fx.input.ExpectedOriginal.Intent.Target.TipHash[0] ^= 1 }, ImageCompleteFieldTargetHashV1},
 		{"target_work", func(fx *imageCompleteFixture) {
-			fx.input.ExpectedOriginal.Intent.Target.CumulativeChainwork = imageCompleteWork40FromUint64(15842)
+			fx.input.ExpectedOriginal.Intent.Target.CumulativeChainwork = imageCompleteWork40FromUint64(15842) // on no chain at this height, only the comparison is tested
 		}, ImageCompleteFieldTargetWorkV1},
 		{"release_mismatch_beats_lag_top", func(fx *imageCompleteFixture) {
 			fx.input.ExpectedOriginal.Intent.Context.ReleasePinDigest = testHashByte(0x56)
@@ -1526,6 +1532,20 @@ func runImageCompleteExpectedPinAndTargetContradictions(t *testing.T) {
 			fx.input.WalkOutcome.Lag.Top.Node = &alt
 		}, ImageCompleteFieldReleasePinDigestV1},
 	})
+	// The stored records are on a chain. The expected ones have the work of the stored one at height 15840, which no chain has: only the comparison is tested.
+	for _, tc := range []struct {
+		name   string
+		stored uint64
+		field  ImageCompleteFieldV1
+	}{{"base_height_with_equal_work", 16560, ImageCompleteFieldBaseHeightV1}, {"target_height_with_equal_work", 15841, ImageCompleteFieldTargetHeightV1}} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := imageCompleteDefaultSpec(6, mdbx.StorageProfilePrunedV1)
+			spec.tipHeight = tc.stored
+			fx := buildImageCompleteFixture(t, spec)
+			fx.input.ExpectedOriginal.Intent.Target.TipHeight, fx.input.ExpectedOriginal.Intent.Base.Height = 15840, 720
+			assertImageCompleteRefused(t, fx.input, ImageCompleteFailureContradictionV1, ImageCompleteSourceExpectedFactsV1, tc.field, 0, nil, "")
+		})
+	}
 }
 
 func runImageCompleteTerminalContradictions(t *testing.T) {
