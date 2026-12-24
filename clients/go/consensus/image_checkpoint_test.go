@@ -227,16 +227,19 @@ func TestImageSourceIntentCodecAndValidation(t *testing.T) {
 	if !possibleImageWork(15120, [40]byte{6: 0x3b, 7: 0x11}) || !possibleImageWork(math.MaxUint32, [40]byte{3: 1}) || !validImageWork40([40]byte{3: 1}) {
 		t.Fatal("the exact upper bound is refused")
 	}
-	// Values of the fields only, no examples of a chain: with the top value 2^288 every block would need the hash 0, and wide has a different number in each of the lower 36 bytes.
-	top, wide := most, [40]byte{}
-	for i := 4; i < len(wide); i++ {
-		wide[i] = byte(i)
+	// Values of the fields only, no examples of a chain: with the top value 2^288 every block would need the hash 0, and the pair of wide works has a different number in each of the lower 36 bytes of both fields.
+	top, wideMin, wideWork := most, [40]byte{}, [40]byte{}
+	for i := 4; i < len(wideMin); i++ {
+		wideMin[i], wideWork[i] = byte(i), byte(0x40+i)
 	}
-	for _, work := range [][40]byte{{3: 1}, wide} {
-		top.Context.MinChainWork, top.Target.CumulativeChainwork = work, work
+	for _, works := range [][2][40]byte{{{3: 1}, {3: 1}}, {wideMin, wideWork}, {wideMin, {3: 1}}} {
+		top.Context.MinChainWork, top.Target.CumulativeChainwork = works[0], works[1]
 		enc, err := top.Encode()
-		if dec, dErr := DecodeImageSourceIntentV1(enc); err != nil || dErr != nil || dec != top {
-			t.Fatalf("round trip of the work %x = (%d, %v, %v)", work, len(enc), err, dErr)
+		if err != nil || !bytes.Equal(enc[208:248], works[0][:]) || !bytes.Equal(enc[352:392], works[1][:]) {
+			t.Fatalf("encoding of the works %x = (%x, %v)", works, enc, err)
+		}
+		if dec, dErr := DecodeImageSourceIntentV1(enc); dErr != nil || dec != top {
+			t.Fatalf("round trip of the works %x = %v", works, dErr)
 		}
 	}
 	if !possibleImageWork(math.MaxUint64, [40]byte{31: 1}) {
