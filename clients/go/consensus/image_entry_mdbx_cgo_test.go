@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/imageorigin"
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx"
 )
 
@@ -412,6 +413,7 @@ func imageEntryLaterIntent(t *testing.T, base ImageSourceIntentV1, tipDelta uint
 	later := base
 	later.Target.TipHeight = base.Target.TipHeight + tipDelta
 	later.Target.TipHash = testHashByte(tipTag)
+	later.Target.CumulativeChainwork = imageCompleteWork40FromUint64(later.Target.TipHeight + 1)
 	bH, err := ImageBaseHeightV1(later.Target.TipHeight)
 	logicalMDBXAssert(t, err == nil, "later base height: %v", err)
 	later.Base.Height = bH
@@ -790,6 +792,33 @@ func TestImageEntryReplacementWithoutCarrier(t *testing.T) {
 	}
 }
 
+// TestImageEntryRecordOfNoChain checks that three choices which no chain can have are refused as invalid choices, from the caller, from the retained carrier and from the stored checkpoint.
+func TestImageEntryRecordOfNoChain(t *testing.T) {
+	for name, spoil := range map[string]func(*ImageSourceIntentV1){
+		"work_below_height":       func(in *ImageSourceIntentV1) { in.Target.CumulativeChainwork = [40]byte{38: 0x4e, 39: 0xc0} },
+		"work_above_height":       func(in *ImageSourceIntentV1) { in.Target.CumulativeChainwork = [40]byte{6: 0x4e, 7: 0xc1, 39: 1} },
+		"one_hash_at_two_heights": func(in *ImageSourceIntentV1) { in.Target.TipHash = in.Base.BlockHash },
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newImageEntryWorld(t, 0x35)
+			intent := imageEntryIntentFor(w.dbID, mdbx.StorageProfilePrunedV1, false, ImageReplacementNoneV1)
+			payload := logicalMDBXMust(testValidCheckpoint(intent, mdbx.TreeProgressPartialV1, false, nil).Encode())
+			spoil(&intent)
+			carrier := appendImageSourceIntent(nil, intent)
+			w.refuse(t, w.snapshot(t), 1, imageEntryConfigFor(&intent, 1), 0, replayEntryRecovery, errImageIntentInvalid, "caller")
+			imageEntrySeedPending(t, w, intent.Profile, intent.Profile, 5, carrier, nil)
+			w.refuse(t, w.snapshot(t), 1, imageEntryConfigFor(nil, 1), 0, selectedSideIntegrity, errImageEnvelopeInvalid, "retained carrier")
+
+			env := testReplayTreeForCheckpoint(testValidCheckpoint(intent, mdbx.TreeProgressPartialV1, false, nil))
+			copy((*imageorigin.Prefix)(payload).Intent(), carrier)
+			env.Progress = mdbx.TreeProgressV1{Kind: mdbx.TreeProgressPartialV1, Payload: payload}
+			env.SourceIntent = &mdbx.TreeSourceIntentV1{Kind: mdbx.TreeSourceIntentImageV1, Payload: carrier}
+			r := imageEntryWithEnvelope(t, 0x35, env)
+			r.refuse(t, r.snapshot(t), 1, imageEntryConfigFor(nil, 1), 0, selectedSideIntegrity, errImageCheckpointInvalid, "stored checkpoint")
+		})
+	}
+}
+
 func TestImageEntryTipBelowMinimumBase(t *testing.T) {
 	t.Run("first_install_below_15120", func(t *testing.T) {
 		w := newImageEntryWorld(t, 0x35)
@@ -807,7 +836,7 @@ func TestImageEntryTipBelowMinimumBase(t *testing.T) {
 		overIntent.Target.TipHeight = uint64(math.MaxUint32) + 1
 		wOver.refuse(t, preOver, 1, imageEntryConfigFor(&overIntent, 1), 0, replayEntryRecovery, errImageBaseHeightDomain, "tip above u32max")
 		maxIntent := imageEntryIntentFor(wOver.dbID, mdbx.StorageProfilePrunedV1, false, ImageReplacementNoneV1)
-		maxIntent.Target.TipHeight, maxIntent.Base.Height = math.MaxUint32, 4294951920
+		maxIntent.Target.TipHeight, maxIntent.Base.Height, maxIntent.Target.CumulativeChainwork = math.MaxUint32, 4294951920, [40]byte{35: 1}
 		maxOut := wOver.run(t, context.Background(), &imageEntryView{version: 1}, imageEntryConfigFor(&maxIntent, 1), 0)
 		assertImageEntryCleanCommit(t, wOver, maxOut, ImageEntryDecisionFirstInstallV1, ImageDestinationV1{DatabaseID: wOver.dbID, ActiveCurrentID: 1, ActiveLagID: 2, TargetCurrentID: 3, TargetLagID: 4}, true)
 	})
@@ -1283,7 +1312,7 @@ func TestImageEntryIllegalPhasesRetryRefusalsAndIntegrity(t *testing.T) {
 		env.SourceIntent = nil
 		wNoCarReplay := imageEntryWithEnvelope(t, 0x3e, env)
 		other := badCPIntent
-		other.Target.TipHash = testHashByte(0xc9)
+		other.Target.TipHash = testHashByte(0x79)
 		env.SourceIntent = &mdbx.TreeSourceIntentV1{Kind: mdbx.TreeSourceIntentImageV1, Payload: logicalMDBXMust(other.Encode())}
 		wMismatchCarReplay := imageEntryWithEnvelope(t, 0x3e, env)
 		foreign := func(db byte, rep bool) *imageEntryWorld {

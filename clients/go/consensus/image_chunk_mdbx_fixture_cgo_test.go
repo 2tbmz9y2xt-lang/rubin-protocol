@@ -154,8 +154,8 @@ func (w *chunkWorld) readFailure(t *testing.T, lo int, tc chunkRead) {
 }
 
 func TestImageChunkFixtureControl(t *testing.T) {
-	retained := []string{"intact", "foreign", "both foreign", "checkpoint", "missing", "zero"}
-	ordinary := []string{"foreign", "both foreign", "checkpoint", "missing", "zero", "width", "role", "carrier", "no carrier", "replacement carrier", "pending mismatch", "authority first", "completed", "history", "early history", "empty", "complete route", "other route", "digest", "choice base", "choice law", "choice height", "choice root", "choice version", "choice width", "choice chain", "choice genesis", "choice release", "choice pin", "choice block", "choice work"}
+	retained := []string{"intact", "foreign", "both foreign", "checkpoint", "missing", "zero", "work of no chain"}
+	ordinary := []string{"foreign", "both foreign", "checkpoint", "missing", "zero", "width", "role", "carrier", "no carrier", "replacement carrier", "pending mismatch", "authority first", "work of no chain", "completed", "history", "early history", "empty", "complete route", "other route", "digest", "choice base", "choice law", "choice height", "choice root", "choice version", "choice width", "choice chain", "choice genesis", "choice release", "choice pin", "choice block", "choice work"}
 	for route, cases := range [][]string{ordinary, retained, retained} {
 		for _, name := range cases {
 			t.Run([]string{"", "prune ", "none "}[route]+name, func(t *testing.T) {
@@ -177,13 +177,17 @@ func TestImageChunkFixtureControl(t *testing.T) {
 					tc.cause = errImageEntryMissingDBID
 				case "width":
 					tc.site, tc.width, tc.cause = keys[1], make([]byte, 31), nil
-				case "role", "carrier", "no carrier", "replacement carrier", "pending mismatch", "authority first", "early history":
+				case "role", "carrier", "no carrier", "replacement carrier", "pending mismatch", "authority first", "work of no chain", "early history":
 					tc.cause, tc.armed = errImageEnvelopeInvalid, keys[1]
 					carrier := func() {
 						tree.SourceIntent = &mdbx.TreeSourceIntentV1{Kind: mdbx.TreeSourceIntentImageV1, Payload: logicalMDBXMust(cp.OriginalSourceIntent.Encode())}
 					}
 					authority := func() { tree.Progress.Payload[0]++; w.raw(t, keys[1], id[:]); tc.cause = errImageCheckpointInvalid }
-					map[string]func(){"role": func() { tree.LagGenerationID, tree.TargetLagGenerationID = 4, 2 }, "carrier": func() { tree.SourceIntent.Payload[104]++ }, "no carrier": func() { tree.SourceIntent = nil }, "replacement carrier": carrier, "pending mismatch": func() { tree = imageEntryPruneRecoveryEnv(w.base.SourceIntent.Payload) }, "authority first": authority, "early history": func() { tree.Progress.Payload[len(tree.Progress.Payload)-1]++; tc.cause = errImageCheckpointInvalid }}[name]()
+					impossible := func() { // all three copies agree
+						tree.Progress.Payload[393], tree.SourceIntent.Payload[390], tree.Authority.Replay.Target.CumulativeChainwork[38] = 0, 0, 0
+						tc.cause = errImageCheckpointInvalid
+					}
+					map[string]func(){"role": func() { tree.LagGenerationID, tree.TargetLagGenerationID = 4, 2 }, "carrier": func() { tree.SourceIntent.Payload[104]++ }, "no carrier": func() { tree.SourceIntent = nil }, "replacement carrier": carrier, "pending mismatch": func() { tree = imageEntryPruneRecoveryEnv(w.base.SourceIntent.Payload) }, "authority first": authority, "early history": func() { tree.Progress.Payload[len(tree.Progress.Payload)-1]++; tc.cause = errImageCheckpointInvalid }, "work of no chain": impossible}[name]()
 					w.raw(t, keys[0], logicalMDBXMust(tree.Encode()))
 				case "digest", "completed", "history", "complete route":
 					cp, _, _ = w.expected(map[bool]int{true: 1, false: 3}[name == "digest"])
@@ -214,6 +218,9 @@ func TestImageChunkFixtureControl(t *testing.T) {
 					tree = imageEntryPruneRecoveryEnv(logicalMDBXMust(cp.OriginalSourceIntent.Encode()))
 					if route == 2 {
 						tree.Authority.Phase, tree.Authority.Cleanup = mdbx.StoragePhaseNoneV1, nil
+					}
+					if name == "work of no chain" {
+						tree.SourceIntent.Payload[390], tc.cause = 0, errImageEnvelopeInvalid
 					}
 					w.raw(t, keys[0], logicalMDBXMust(tree.Encode()))
 				}

@@ -134,7 +134,7 @@ func newSeedWalkRetryWorld(t *testing.T, entries []UTXOImageEntry, nextGen uint6
 	w.imageEntryWorld, w.claimCleanup = newImageEntryDetachedWorld(t, 0x71)
 	profile := mdbx.StorageProfileArchiveV1
 	in := imageEntryIntentFor(w.dbID, profile, false, imageEntryMode(false))
-	in.Target.TipHeight, in.Base.Height, in.Base.UTXORoot = 15840, 720, chunkOracle(entries).child.Digest
+	in.Target.TipHeight, in.Target.CumulativeChainwork, in.Base.Height, in.Base.UTXORoot = 15840, imageCompleteWork40FromUint64(15841), 720, chunkOracle(entries).child.Digest
 	cfg := imageEntryOwnerConfig(&in, 7, false)
 	excl := &mdbx.InvalidBranchV1{FirstInvalidHeight: 9, FirstInvalidBlockHash: testHashByte(0xab), ExactConsensusError: []byte("BLOCK_ERR_POW_INVALID")}
 	imageEntrySeedPendingState(t, w.imageEntryWorld, mdbx.StorageProfilePrunedV1, profile, 3, 4, 1, 13681, nextGen, logicalMDBXMust(in.Encode()), excl)
