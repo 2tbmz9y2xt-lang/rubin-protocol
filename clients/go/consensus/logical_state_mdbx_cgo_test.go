@@ -1386,7 +1386,11 @@ func imageGenericKey(obj types.Object, params int) string {
 	}
 	name := obj.Pkg().Path() + "." + obj.Name()
 	if fn, ok := obj.(*types.Func); ok {
-		name = fn.Origin().FullName()
+		if recv := fn.Signature().Recv(); recv != nil {
+			if named, ok := imageDeref(recv.Type()).(*types.Named); ok {
+				name = imageGenericKey(named.Obj(), 0) + "." + obj.Name()
+			}
+		}
 	} else if obj.Parent() != obj.Pkg().Scope() {
 		name = fmt.Sprintf("%s@%d", name, obj.Pos())
 	}
@@ -1726,6 +1730,8 @@ func (*ImageCompletePlanInputV1) CheckHistoryMDBX(context.Context) (ImageComplet
 		{"generic_method", view + "type box[R any] struct{}\nfunc (box[R]) run[F any](v View[R, F], ctx context.Context) { v.CheckHistoryMDBX(ctx) }\nfunc f(p *Plan, ctx context.Context) { box[Coverage]{}.run(p, ctx) }\n", true},
 		{"method_named_as_type", "type Result[T any] struct{ from any }\nfunc (r Result[T]) Result[U any](ctx context.Context) { r.from.(interface{ CheckHistoryMDBX(context.Context) (T, U, error) }).CheckHistoryMDBX(ctx) }\nfunc f(p *Plan, ctx context.Context) { Result[Coverage]{p}.Result[*Failure](ctx) }\n", true},
 		{"second_method_declaration", view + "type box[R any] struct{}\nfunc (box[R]) run[F any](v View[R, F], ctx context.Context) {}\nfunc (box[R]) run[F any](v View[R, F], ctx context.Context) { v.CheckHistoryMDBX(ctx) }\nfunc f(p *Plan, ctx context.Context) { box[Coverage]{}.run(p, ctx) }\n", true},
+		{"second_method_other_receiver_parameter", view + "type box[R any] struct{}\nfunc (box[X]) run[F any](v View[X, F], ctx context.Context) {}\nfunc (box[R]) run[F any](v View[R, F], ctx context.Context) { v.CheckHistoryMDBX(ctx) }\nfunc f(p *Plan, ctx context.Context) { box[Coverage]{}.run(p, ctx) }\n", true},
+		{"second_method_pointer_receiver", view + "type box[R any] struct{}\nfunc (box[R]) run[F any](v View[R, F], ctx context.Context) {}\nfunc (*box[R]) run[F any](v View[R, F], ctx context.Context) { v.CheckHistoryMDBX(ctx) }\nfunc f(p *Plan, ctx context.Context) { new(box[Coverage]).run(p, ctx) }\n", true},
 		{"local_type_named_as_function", view + "type box[R, F any] struct{ from any }\nfunc (b box[R, F]) run(ctx context.Context) { b.from.(View[R, F]).CheckHistoryMDBX(ctx) }\nfunc hold[R any](p *Plan, ctx context.Context) { type hold[F any] struct{ b box[R, F] }; var h hold[*Failure]; h.b.from = p; h.b.run(ctx) }\nfunc f(p *Plan, ctx context.Context) { hold[Coverage](p, ctx) }\n", true},
 		{"generic_alias", view + "type box[A, B any] struct{ v View[A, B] }\nfunc (b box[A, B]) run(ctx context.Context) { b.v.CheckHistoryMDBX(ctx) }\ntype half[A any] = box[A, *Failure]\nvar keep half[Coverage]\n", true},
 		{"embedded_interface_by_pointer", "type reader interface{ CheckHistoryMDBX(context.Context) (Coverage, *Failure, error) }\ntype holder struct{ reader }\ntype outer struct{ *holder }\nfunc f(h *outer, ctx context.Context) { h.CheckHistoryMDBX(ctx) }\n", true},
