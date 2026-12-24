@@ -4,7 +4,8 @@ set -euo pipefail
 
 # Behavioral tests for scripts/dev-env.sh Go-only profile selection and dispatch.
 # With --fips-mode run only test_fips_mode_spellings and test_fips_only_guard_blocks_then_dispatches_and_bypasses_self.
-if [[ $# -gt 1 || ( $# -eq 1 && "$1" != "--fips-mode" ) ]]; then echo "usage: go_ci_env_test.sh [--fips-mode]" >&2; exit 2; fi
+# With --launcher-fips run only test_launcher_fips_modes.
+if [[ $# -gt 1 || ( $# -eq 1 && "$1" != "--fips-mode" && "$1" != "--launcher-fips" ) ]]; then echo "usage: go_ci_env_test.sh [--fips-mode | --launcher-fips]" >&2; exit 2; fi
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 DEV_ENV="${REPO_ROOT}/scripts/dev-env.sh"
@@ -37,6 +38,8 @@ mkdir -p "${COLD_HOME}" "${GOCACHE_DIR}"
 printf '#!/usr/bin/env bash\nprintf '\''ran\\n'\'' >> "$1"\n' >"${RECORDER}"
 chmod +x "${RECORDER}"
 LAST_RC=0; LAST_OUT=""; LAST_ERR=""
+# The 25 code points of Unicode White_Space in UTF-8.
+UNICODE_SPACE=$'\t\n\v\f\r \xC2\x85\xC2\xA0\xE1\x9A\x80\xE2\x80\x80\xE2\x80\x81\xE2\x80\x82\xE2\x80\x83\xE2\x80\x84\xE2\x80\x85\xE2\x80\x86\xE2\x80\x87\xE2\x80\x88\xE2\x80\x89\xE2\x80\x8A\xE2\x80\xA8\xE2\x80\xA9\xE2\x80\xAF\xE2\x81\x9F\xE3\x80\x80'
 fail() { echo "FAIL: $*" >&2; exit 1; }
 assert_eq() { [[ "$1" == "$2" ]] || fail "$3: expected '$2', got '$1'"; }
 assert_ne() { [[ "$1" != "$2" ]] || fail "$3: unexpected '$2'"; }
@@ -368,8 +371,6 @@ test_fips_mode_spellings() {
   local FIPS_MISMATCHES=0 FIPS_PREFLIGHT="${REPO_ROOT}/scripts/crypto/openssl/fips-preflight.sh"
   local FIPS_PROBE_PREFIX="${TMP_ROOT}/openssl-recorder" FIPS_PROBE_LOG="${TMP_ROOT}/openssl-calls.log" FIPS_CHILD_LOG="${TMP_ROOT}/fips-mode-child.log"
   local -a FIPS_UNUSABLE=("RUBIN_OPENSSL_CONF=/dev/null" "RUBIN_OPENSSL_MODULES=/dev/null")
-  # The 25 code points of Unicode White_Space in UTF-8.
-  local unicode_space=$'\t\n\v\f\r \xC2\x85\xC2\xA0\xE1\x9A\x80\xE2\x80\x80\xE2\x80\x81\xE2\x80\x82\xE2\x80\x83\xE2\x80\x84\xE2\x80\x85\xE2\x80\x86\xE2\x80\x87\xE2\x80\x88\xE2\x80\x89\xE2\x80\x8A\xE2\x80\xA8\xE2\x80\xA9\xE2\x80\xAF\xE2\x81\x9F\xE3\x80\x80'
   make_openssl_recorder_prefix
 
   check_fips_load_refused "ONLY" "ONLY"
@@ -382,11 +383,11 @@ test_fips_mode_spellings() {
 
   check_mode_off "unset mode"
   check_mode_off "empty mode" "RUBIN_OPENSSL_FIPS_MODE="
-  check_mode_off "whitespace mode" "RUBIN_OPENSSL_FIPS_MODE=${unicode_space}"
+  check_mode_off "whitespace mode" "RUBIN_OPENSSL_FIPS_MODE=${UNICODE_SPACE}"
   check_mode_off "off" "RUBIN_OPENSSL_FIPS_MODE=off"
   check_mode_off "U+0020 padded OFF" "RUBIN_OPENSSL_FIPS_MODE= OFF "
   # Both sides hold the 25 code points twice, so one trim pass over the list leaves part of them.
-  check_mode_off "doubly padded OFF" "RUBIN_OPENSSL_FIPS_MODE=${unicode_space}${unicode_space}OFF${unicode_space}${unicode_space}"
+  check_mode_off "doubly padded OFF" "RUBIN_OPENSSL_FIPS_MODE=${UNICODE_SPACE}${UNICODE_SPACE}OFF${UNICODE_SPACE}${UNICODE_SPACE}"
 
   check_mode_ready "ready" "ready"
   check_mode_ready "U+0020 padded ReAdY" " ReAdY "
@@ -982,16 +983,16 @@ run_rpc_box() {
   local fault="$1"; shift; rm -rf -- "${RPC_BUILD_LOG}" "${RPC_CALL_LOG}" "${RPC_STATE_DIR}"; mkdir -p "${RPC_STATE_DIR}"
   run_with_env "${COLD_HOME}" "${RPC_BOX_PATH}" "${HOST_OPENSSL_PREFIX}" "RPC_BUILD_LOG=${RPC_BUILD_LOG}" "RPC_CALL_LOG=${RPC_CALL_LOG}" "RPC_STATE_DIR=${RPC_STATE_DIR}" "RPC_FAKE_BIN=${RPC_FAKE_BIN}" "RPC_FAKE_FAULT=${fault}" "$@"
 }
-test_rpc_smoke_modes_and_faults() {
-  local box="${TMP_ROOT}/rpc-box" rpc_script rpc_tmp="${TMP_ROOT}/rpc-invalid-tmp" bash_bin bad spec fault need t0 log_text tag role p no_lsof_bin no_lsof_path entry bad_rm_bin bad_rm_tmp
-  local -a path_entries=()
+make_rpc_box() {
+  local box="${TMP_ROOT}/rpc-box"
   RPC_BIN_DIR="${box}/bin"; RPC_BOX_PATH="${RPC_BIN_DIR}:${COLD_PATH}"; RPC_BUILD_LOG="${TMP_ROOT}/rpc-build.log"; RPC_CALL_LOG="${TMP_ROOT}/rpc-call.log"; RPC_STATE_DIR="${TMP_ROOT}/rpc-state"; RPC_FAKE_BIN="${TMP_ROOT}/rpc-fake-bin.py"
-  rpc_script="${box}/scripts/devnet-rpc-parity-smoke.sh"; bash_bin="$(type -P bash)"
+  RPC_SCRIPT="${box}/scripts/devnet-rpc-parity-smoke.sh"
   mkdir -p "${box}/scripts" "${RPC_BIN_DIR}" "${box}/clients/rust/target/debug"
-  cp "${REPO_ROOT}/scripts/devnet-rpc-parity-smoke.sh" "${rpc_script}"; chmod +x "${rpc_script}"
+  cp "${REPO_ROOT}/scripts/devnet-rpc-parity-smoke.sh" "${REPO_ROOT}/scripts/devnet-process-common.sh" "${box}/scripts/"; chmod +x "${RPC_SCRIPT}"
   cat >"${box}/scripts/dev-env.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+[[ -z "${LAUNCHER_LOG:-}" ]] || "${LAUNCHER_RECORDER}" "$@"
 mode="dual"; [[ "${1:-}" != "--go" ]] || { mode="go"; shift; }
 [[ "${1:-}" == "--" ]] || exit 2; shift; tool="${1:-}"
 if [[ "${tool}" == *fips-preflight.sh ]]; then printf 'FIPS_PREFLIGHT|%s\n' "${mode}" >>"${RPC_BUILD_LOG}"; echo "OK: fips-preflight"; exit "${STUB_FIPS_RC:-0}"; fi
@@ -1038,6 +1039,8 @@ try:
         sys.exit(0)
     dd, peer = args[args.index("--datadir") + 1], (args[args.index("--peer") + 1] if "--peer" in args else "")
     if "--mine-exit" in args:
+        if os.environ.get("LAUNCHER_LOG"):
+            os.execv(os.environ["LAUNCHER_RECORDER"], ["recorder", "mine"])
         P(dd, "mined.flag").write_text("101", encoding="utf-8")
         sys.exit(0)
     role = "receiver" if "--create-store" in args else ("donor" if peer else "reopen")
@@ -1099,6 +1102,11 @@ finally:
     for psock in extra_socks:
         psock.close()
 PY
+}
+test_rpc_smoke_modes_and_faults() {
+  local rpc_script rpc_tmp="${TMP_ROOT}/rpc-invalid-tmp" bash_bin bad spec fault need t0 log_text tag role p no_lsof_bin no_lsof_path entry bad_rm_bin bad_rm_tmp
+  local -a path_entries=()
+  make_rpc_box; rpc_script="${RPC_SCRIPT}"; bash_bin="$(type -P bash)"
   for bad in invalid 0; do
     rm -rf -- "${rpc_tmp}" "${RPC_BUILD_LOG}"; mkdir -p "${rpc_tmp}"
     run_in_env "PATH=" "TMPDIR=${rpc_tmp}" "RUBIN_GO_ONLY=${bad}" "RPC_BUILD_LOG=${RPC_BUILD_LOG}" "${bash_bin}" "${rpc_script}"
@@ -1210,13 +1218,13 @@ run_gate_box() {
   run_with_env "${GATE_HOME}" "${path_val}" "${HOST_OPENSSL_PREFIX}" "GATE_BIN=${GATE_BIN}" "GATE_CALL_LOG=${GATE_CALL_LOG}" "GATE_FAULT=${fault}" "REPORT_PATH=${GATE_REPORT}" "PV_REPORT_PATH=${GATE_PV_REPORT}" "$@"
 }
 
-test_runtime_gate_modes_and_faults() {
-  local box="${TMP_ROOT}/runtime-box" stub="${TMP_ROOT}/runtime-stub.sh" gate_script bash_bin bad log exp_go link spec fault need
+make_gate_box() {
+  local box="${TMP_ROOT}/runtime-box" stub="${TMP_ROOT}/runtime-stub.sh" link
   GATE_BIN="${box}/bin"; GATE_HOME="${box}/home"; GATE_CALL_LOG="${TMP_ROOT}/runtime-calls.log"
   GATE_REPORT="${TMP_ROOT}/runtime-report.json"; GATE_PV_REPORT="${TMP_ROOT}/runtime-pv-report.json"
-  gate_script="${box}/scripts/node-runtime-total-parity-gate.sh"; bash_bin="$(type -P bash)"
+  GATE_SCRIPT="${box}/scripts/node-runtime-total-parity-gate.sh"
   mkdir -p "${box}/scripts" "${box}/clients/go" "${box}/clients/rust" "${GATE_HOME}" "${GATE_BIN}"
-  cp "${REPO_ROOT}/scripts/node-runtime-total-parity-gate.sh" "${gate_script}"; chmod +x "${gate_script}"
+  cp "${REPO_ROOT}/scripts/node-runtime-total-parity-gate.sh" "${REPO_ROOT}/scripts/devnet-process-common.sh" "${box}/scripts/"; chmod +x "${GATE_SCRIPT}"
   cat >"${GATE_HOME}/.bash_profile" <<'EOF'
 export PATH="${GATE_BIN}:${PATH}"
 EOF
@@ -1225,6 +1233,7 @@ EOF
 set -euo pipefail
 case "${0##*/}" in
   dev-env.sh)
+    [[ -z "${LAUNCHER_LOG:-}" ]] || "${LAUNCHER_RECORDER}" "$@"
     mode="dual"
     if [[ "${1:-}" == "--go" ]]; then mode="go"; export RUBIN_GO_ONLY=1; unset RUBIN_P2P_INTEROP; shift; else unset RUBIN_GO_ONLY; fi
     [[ "${1:-}" == "--" ]] || exit 2; shift
@@ -1281,6 +1290,10 @@ EOF
     "${box}/scripts/devnet-rpc-parity-smoke.sh" "${box}/scripts/pv-soak-ci-gate.sh" "${GATE_BIN}/go" "${GATE_BIN}/cargo" "${GATE_BIN}/git"; do
     ln -sf "${stub}" "${link}"
   done
+}
+test_runtime_gate_modes_and_faults() {
+  local box="${TMP_ROOT}/runtime-box" gate_script bash_bin bad log exp_go spec fault need
+  make_gate_box; gate_script="${GATE_SCRIPT}"; bash_bin="$(type -P bash)"
   for bad in invalid 0; do
     rm -f -- "${GATE_CALL_LOG}" "${GATE_REPORT}" "${GATE_PV_REPORT}"
     run_in_env "PATH=" "RUBIN_GO_ONLY=${bad}" "REPORT_PATH=${GATE_REPORT}" "PV_REPORT_PATH=${GATE_PV_REPORT}" "GATE_CALL_LOG=${GATE_CALL_LOG}" "${bash_bin}" "${gate_script}"
@@ -1336,6 +1349,174 @@ PY
   assert_eq "${LAST_RC}" "0" "dual-mode empty runtime exit status"; assert_contains "${LAST_OUT}" "[node-runtime-total-parity] PASS" "dual-mode empty runtime pass banner"; assert_contains "$(cat "${GATE_CALL_LOG}")" "CARGO|" "dual-mode empty runtime runs cargo"
 }
 
+# Build boxes for the compact relay, compact+DA and two-node launchers. The wrapper, git, lsof and
+# child soaks are stubs. The relay copy omits the node and proxy steps between its build and its Go test.
+make_launcher_boxes() {
+  local name source
+  LAUNCHER_BOX="${TMP_ROOT}/launcher-box"; LAUNCHER_TMP="${TMP_ROOT}/launcher-tmp"
+  LAUNCHER_LOG="${TMP_ROOT}/launcher-requests.log"; LAUNCHER_PATHS="${TMP_ROOT}/launcher-openssl-paths.log"
+  LAUNCHER_RECORDER="${LAUNCHER_BOX}/record-request.sh"
+  mkdir -p "${LAUNCHER_BOX}/bin" "${LAUNCHER_BOX}/spec" "${LAUNCHER_BOX}/lib64-prefix/ssl" "${LAUNCHER_BOX}/lib64-prefix/lib64/ossl-modules"
+  : >"${LAUNCHER_BOX}/lib64-prefix/ssl/openssl-fips.cnf"
+  : >"${LAUNCHER_BOX}/spec/RUBIN_COMPACT_BLOCKS.md"; : >"${LAUNCHER_BOX}/spec/RUBIN_L1_P2P_AUX.md"
+  # Log "<request>|<mode>|<skip>" and the OpenSSL paths as received. Exit 7 at the LAUNCHER_STOP request.
+  cat >"${LAUNCHER_RECORDER}" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "${1:-}" != "--go" ]] || shift
+[[ "${1:-}" != "--" ]] || shift
+request="${1##*/}"; [[ "${request}" != "go" ]] || request="go ${4:-}"
+printf '%s|%s|%s\n' "${request}" "${RUBIN_OPENSSL_FIPS_MODE-unset}" "${RUBIN_OPENSSL_SKIP_FIPS_GUARD-unset}" >>"${LAUNCHER_LOG}"
+printf 'OPENSSL_CONF=%s\nOPENSSL_MODULES=%s\n' "${OPENSSL_CONF-unset}" "${OPENSSL_MODULES-unset}" >"${LAUNCHER_PATHS}"
+[[ "${request}" != "${LAUNCHER_STOP:-}" ]] || exit 7
+EOF
+  cat >"${LAUNCHER_BOX}/dev-env.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+"${LAUNCHER_RECORDER}" "$@"
+[[ "${2:-}" != *fips-preflight.sh ]] || { echo "OK: fips-preflight"; exit "${STUB_FIPS_RC:-0}"; }
+EOF
+  cat >"${LAUNCHER_BOX}/child-soak.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+"${LAUNCHER_RECORDER}" "$0"
+report="${RUBIN_PROCESS_ARTIFACT_PARENT}/${0##*/}.json"
+printf '{"participants":[{"pid":%s,"binary":"child-soak"}]}\n' "$$" >"${report}"
+printf 'PASS: report=%s\n' "${report}"
+EOF
+  cat >"${LAUNCHER_BOX}/bin/git" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  *"rev-parse HEAD") echo "0000000000000000000000000000000000000000" ;;
+  *"remote get-url origin") echo "https://github.com/2tbmz9y2xt-lang/rubin-spec" ;;
+esac
+EOF
+  printf '#!/usr/bin/env bash\nexit 1\n' >"${LAUNCHER_BOX}/bin/lsof"
+  chmod +x "${LAUNCHER_RECORDER}" "${LAUNCHER_BOX}/dev-env.sh" "${LAUNCHER_BOX}/child-soak.sh" "${LAUNCHER_BOX}/bin/git" "${LAUNCHER_BOX}/bin/lsof"
+  for name in relay soak two-node; do
+    case "${name}" in relay) source="devnet-go-compact-relay.sh" ;; soak) source="devnet-go-compact-da-soak.sh" ;; *) source="devnet-go-two-node-full-block.sh" ;; esac
+    mkdir -p "${LAUNCHER_BOX}/${name}/scripts"
+    cp "${REPO_ROOT}/scripts/devnet-process-common.sh" "${LAUNCHER_BOX}/dev-env.sh" "${LAUNCHER_BOX}/${name}/scripts/"
+    cp "${REPO_ROOT}/scripts/${source}" "${LAUNCHER_BOX}/${name}/scripts/launcher.sh"
+  done
+  sed '/^write_proxy$/,/^wait_sendcmpct_exchange$/d' "${REPO_ROOT}/scripts/devnet-go-compact-relay.sh" >"${LAUNCHER_BOX}/relay/scripts/launcher.sh"
+  cp "${LAUNCHER_BOX}/child-soak.sh" "${LAUNCHER_BOX}/soak/scripts/devnet-go-compact-relay.sh"
+  cp "${LAUNCHER_BOX}/child-soak.sh" "${LAUNCHER_BOX}/soak/scripts/devnet-go-da-relay.sh"
+}
+
+# Run one launcher with the given environment and an empty TMPDIR. The RPC smoke stops at its mining step.
+run_launcher() {
+  local name="$1"; shift
+  rm -rf -- "${LAUNCHER_TMP}"; mkdir -p "${LAUNCHER_TMP}"; : >"${LAUNCHER_LOG}"; : >"${LAUNCHER_PATHS}"
+  set -- "TMPDIR=${LAUNCHER_TMP}" "LAUNCHER_LOG=${LAUNCHER_LOG}" "LAUNCHER_PATHS=${LAUNCHER_PATHS}" "LAUNCHER_RECORDER=${LAUNCHER_RECORDER}" "LAUNCHER_STOP=mine" "$@"
+  case "${name}" in
+    rpc) run_rpc_box "" "$@" "RUBIN_GO_ONLY=1" "${RPC_SCRIPT}" ;;
+    runtime) run_gate_box "${COLD_PATH}" "" "$@" "RUBIN_GO_ONLY=1" "$(type -P bash)" "${GATE_SCRIPT}" ;;
+    *) run_with_env "${COLD_HOME}" "${LAUNCHER_BOX}/bin:${COLD_PATH}" "" "RUBIN_SPEC_ROOT=${LAUNCHER_BOX}/spec" "$@" "${LAUNCHER_BOX}/${name}/scripts/launcher.sh" ;;
+  esac
+}
+check_first_request() {
+  local label="$1" name="$2" request="$3" mode="$4"; shift 4
+  run_launcher "${name}" "LAUNCHER_STOP=${request}" "$@"
+  check assert_eq "$(cat "${LAUNCHER_LOG}")" "${request}|${mode}|unset" "${label} first request"
+}
+check_launcher_refusal() {
+  local label="$1" name="$2"; shift 2
+  run_launcher "${name}" "$@"
+  check assert_eq "$(cat "${LAUNCHER_LOG}")" "" "${label} requests"
+  check assert_eq "${LAST_RC}" "1" "${label} exit status"
+  check assert_eq "${LAST_ERR}" "ERROR: invalid RUBIN_OPENSSL_FIPS_MODE" "${label} stderr"
+  check assert_eq "$(find "${LAUNCHER_TMP}" -mindepth 1)" "" "${label} temporary files"
+}
+check_launcher_mode_normalization() {
+  local spec name
+  check_first_request "rpc padded OnLy" rpc "go build" only "RUBIN_OPENSSL_FIPS_MODE=${PADDED_ONLY}"
+  check_first_request "rpc unset mode" rpc "go build" off
+  check_first_request "rpc empty mode" rpc "go build" off "RUBIN_OPENSSL_FIPS_MODE="
+  check_first_request "rpc whitespace mode" rpc "go build" off "RUBIN_OPENSSL_FIPS_MODE=${UNICODE_SPACE}"
+  for spec in "off|off" "OfF|off" "ready|ready" "rEaDy|ready" "only|only" "ONLY|only"; do
+    check_first_request "rpc ${spec%|*}" rpc "go build" "${spec#*|}" "RUBIN_OPENSSL_FIPS_MODE=${spec%|*}"
+  done
+  check_launcher_refusal "rpc strict with skipped guard" rpc "RUBIN_OPENSSL_FIPS_MODE=strict" "RUBIN_OPENSSL_SKIP_FIPS_GUARD=1"
+  check_launcher_refusal "rpc on ly" rpc "RUBIN_OPENSSL_FIPS_MODE=on ly"
+  for spec in "relay|go build" "soak|devnet-go-compact-relay.sh" "runtime|bash" "two-node|go build"; do
+    name="${spec%%|*}"
+    check_first_request "${name} padded OnLy" "${name}" "${spec#*|}" only "RUBIN_OPENSSL_FIPS_MODE=${PADDED_ONLY}"
+    check_first_request "${name} unset mode" "${name}" "${spec#*|}" off
+    check_launcher_refusal "${name} strict with skipped guard" "${name}" "RUBIN_OPENSSL_FIPS_MODE=strict" "RUBIN_OPENSSL_SKIP_FIPS_GUARD=1"
+  done
+}
+
+check_failed_preflight() {
+  local name="$1" protected="$2" verdict="$3" requests
+  run_launcher "${name}" "RUBIN_OPENSSL_FIPS_MODE=${PADDED_ONLY}" "STUB_FIPS_RC=19"
+  requests="$(cat "${LAUNCHER_LOG}")"
+  check assert_contains "${requests}" $'\nfips-preflight.sh|only|unset' "${name} failed preflight request"
+  check assert_not_contains "${requests}" "${protected}|" "${name} ${protected} after failed preflight"
+  check assert_eq "${LAST_RC}" "19" "${name} failed preflight exit status"
+  check assert_not_contains "${LAST_OUT}" "${verdict}" "${name} failed preflight stdout"
+  check assert_contains "${LAST_ERR}" "OK: fips-preflight" "${name} failed preflight stderr"
+}
+check_skipped_preflight() {
+  local name="$1" requests
+  run_launcher "${name}" "LAUNCHER_STOP=go test" "RUBIN_OPENSSL_FIPS_MODE=${PADDED_ONLY}" "RUBIN_OPENSSL_SKIP_FIPS_GUARD=1"
+  requests="$(cat "${LAUNCHER_LOG}")"
+  check assert_not_contains "${requests}" "fips-preflight.sh|" "${name} skip=1 preflight request"
+  check assert_contains "${requests}" $'\ngo test|only|1' "${name} skip=1 captured request"
+}
+# The mining step runs only after the launcher parsed the captured key material as JSON.
+check_rpc_capture() {
+  local label="$1" mode="$2" skip="$3" preflights="$4" expected; shift 4
+  expected="go build|${mode}|${skip}"$'\n'"go build|${mode}|${skip}"
+  [[ "${preflights}" == "0" ]] || expected+=$'\n'"fips-preflight.sh|${mode}|${skip}"
+  expected+=$'\n'"go run|${mode}|1"$'\n'"mine|${mode}|${skip}"
+  [[ "${skip}" == "unset" ]] || set -- "RUBIN_OPENSSL_SKIP_FIPS_GUARD=${skip}" "$@"
+  run_launcher rpc "$@"
+  check assert_eq "$(cat "${LAUNCHER_LOG}")" "${expected}" "${label} requests"
+  check assert_eq "$(count_text "${LAST_ERR}" "OK: fips-preflight")" "${preflights}" "${label} preflight stderr"
+  check assert_not_contains "${LAST_OUT}" "OK: fips-preflight" "${label} preflight stdout"
+}
+check_launcher_preflight_order() {
+  local mode name
+  check_failed_preflight rpc "go run" "PASS: Go devnet RPC smoke"
+  check_failed_preflight relay "go test" "PASS: Go compact relay"
+  check_failed_preflight soak "go test" "PASS: Go compact+DA"
+  check_failed_preflight runtime "go test" "[node-runtime-go-profile] PASS"
+  for name in relay soak runtime; do check_skipped_preflight "${name}"; done
+  for mode in "${PADDED_ONLY}" only; do
+    check_rpc_capture "rpc mode '${mode}'" only unset 1 "RUBIN_OPENSSL_FIPS_MODE=${mode}"
+    check_rpc_capture "rpc mode '${mode}' skip=1" only 1 0 "RUBIN_OPENSSL_FIPS_MODE=${mode}"
+  done
+  check_rpc_capture "rpc only skip=true" only true 1 "RUBIN_OPENSSL_FIPS_MODE=only"
+  check_rpc_capture "rpc off" off unset 0 "RUBIN_OPENSSL_FIPS_MODE=off"
+  check_rpc_capture "rpc ready" ready unset 0 "RUBIN_OPENSSL_FIPS_MODE=ready"
+}
+
+check_two_node_paths() {
+  local label="$1" conf="$2" modules="$3"; shift 3
+  run_launcher two-node "LAUNCHER_STOP=go build" "$@"
+  check assert_eq "$(sed -n 1p "${LAUNCHER_PATHS}")" "OPENSSL_CONF=${conf}" "${label} first build config"
+  check assert_eq "$(sed -n 2p "${LAUNCHER_PATHS}")" "OPENSSL_MODULES=${modules}" "${label} first build modules"
+}
+check_two_node_openssl_defaults() {
+  local conf="${HOST_OPENSSL_PREFIX}/ssl/openssl-fips.cnf" modules="${HOST_OPENSSL_PREFIX}/lib64/ossl-modules" lib64="${LAUNCHER_BOX}/lib64-prefix"
+  [[ ! -d "${HOST_OPENSSL_PREFIX}/lib/ossl-modules" ]] || modules="${HOST_OPENSSL_PREFIX}/lib/ossl-modules"
+  check_two_node_paths "two-node padded OnLy skip=1" "${conf}" "${modules}" "OPENSSL_DIR=${HOST_OPENSSL_PREFIX}" "RUBIN_OPENSSL_FIPS_MODE=${PADDED_ONLY}" "RUBIN_OPENSSL_SKIP_FIPS_GUARD=1"
+  check_two_node_paths "two-node padded OnLy" "${conf}" "${modules}" "OPENSSL_DIR=${HOST_OPENSSL_PREFIX}" "RUBIN_OPENSSL_FIPS_MODE=${PADDED_ONLY}"
+  check_two_node_paths "two-node only" "${conf}" "${modules}" "OPENSSL_DIR=${HOST_OPENSSL_PREFIX}" "RUBIN_OPENSSL_FIPS_MODE=only"
+  check_two_node_paths "two-node lib64" "${lib64}/ssl/openssl-fips.cnf" "${lib64}/lib64/ossl-modules" "OPENSSL_DIR=${lib64}" "RUBIN_OPENSSL_FIPS_MODE=${PADDED_ONLY}"
+  check_two_node_paths "two-node explicit paths" "/explicit/cnf" "/explicit/modules" "OPENSSL_DIR=${HOST_OPENSSL_PREFIX}" "RUBIN_OPENSSL_FIPS_MODE=${PADDED_ONLY}" "RUBIN_OPENSSL_CONF=/explicit/cnf" "RUBIN_OPENSSL_MODULES=/explicit/modules"
+}
+
+test_launcher_fips_modes() {
+  local FIPS_MISMATCHES=0 PADDED_ONLY=$'\xC2\xA0\xC2\xA0  OnLy\t  \xC2\xA0\xC2\xA0'
+  make_rpc_box; make_gate_box; make_launcher_boxes
+  check_launcher_mode_normalization
+  check_launcher_preflight_order
+  check_two_node_openssl_defaults
+  (( FIPS_MISMATCHES == 0 )) || fail "launcher FIPS mode mismatches: ${FIPS_MISMATCHES}"
+}
+
 COLD_PATH="$(build_cold_path)"
 [[ -n "${COLD_PATH}" ]] || fail "filtered cold PATH is empty"
 if (PATH="${COLD_PATH}"; hash -r; command -v cargo >/dev/null 2>&1 || command -v rustc >/dev/null 2>&1); then
@@ -1347,6 +1528,11 @@ if [[ "${1:-}" == "--fips-mode" ]]; then
   test_fips_mode_spellings
   test_fips_only_guard_blocks_then_dispatches_and_bypasses_self
   echo "OK: go_ci_env_test --fips-mode passed"
+  exit 0
+fi
+if [[ "${1:-}" == "--launcher-fips" ]]; then
+  test_launcher_fips_modes
+  echo "OK: go_ci_env_test --launcher-fips passed"
   exit 0
 fi
 
@@ -1373,5 +1559,6 @@ test_dry_run_parity_modes_and_faults
 test_storage_lock_parity_modes_and_faults
 test_rpc_smoke_modes_and_faults
 test_runtime_gate_modes_and_faults
+test_launcher_fips_modes
 
 echo "OK: go_ci_env_test passed"

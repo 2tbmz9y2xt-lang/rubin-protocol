@@ -38,6 +38,34 @@ _RUBIN_PROCESS_STOP_GRACE_SECONDS_DECIMAL=""
 
 _rubin_process_error() { printf '%s\n' "$*" >&2; }
 
+# Print the mode as off, ready or only, or fail on any other value. Trims leading and trailing
+# Unicode White_Space, matched as UTF-8 bytes in the C locale, and folds ASCII case.
+# Call it in a command substitution so that LC_ALL stays unchanged for the caller. It needs no
+# rubin_process_init. scripts/dev-env.sh and scripts/crypto/openssl/fips-preflight.sh have the same rule.
+rubin_normalize_fips_mode() {
+  local value="$1" before="" space
+  LC_ALL=C
+  while [[ "${value}" != "${before}" ]]; do
+    before="${value}"
+    for space in $'\t' $'\n' $'\v' $'\f' $'\r' ' ' $'\xC2\x85' $'\xC2\xA0' $'\xE1\x9A\x80' \
+      $'\xE2\x80\x80' $'\xE2\x80\x81' $'\xE2\x80\x82' $'\xE2\x80\x83' $'\xE2\x80\x84' $'\xE2\x80\x85' \
+      $'\xE2\x80\x86' $'\xE2\x80\x87' $'\xE2\x80\x88' $'\xE2\x80\x89' $'\xE2\x80\x8A' \
+      $'\xE2\x80\xA8' $'\xE2\x80\xA9' $'\xE2\x80\xAF' $'\xE2\x81\x9F' $'\xE3\x80\x80'; do
+      value="${value#"${space}"}"
+      value="${value%"${space}"}"
+    done
+  done
+  case "${value}" in
+    "" | [oO][fF][fF]) echo "off" ;;
+    [rR][eE][aA][dD][yY]) echo "ready" ;;
+    [oO][nN][lL][yY]) echo "only" ;;
+    *)
+      echo "ERROR: invalid RUBIN_OPENSSL_FIPS_MODE" >&2
+      return 1
+      ;;
+  esac
+}
+
 _rubin_process_uint() {
   [[ "${2:-}" =~ ^[0-9]+$ ]] || { _rubin_process_error "$1 must be a non-negative integer: ${2:-<empty>}"; return 1; }
 }

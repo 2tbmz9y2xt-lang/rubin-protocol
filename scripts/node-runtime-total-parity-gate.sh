@@ -31,6 +31,10 @@ cleanup_go_gate() {
   exit "${cleanup_status}"
 }
 if (( RUBIN_GO_ONLY_MODE == 1 )); then
+  # Source the helper in a subshell, so that its setup does not reach this script.
+  # shellcheck source=scripts/devnet-process-common.sh disable=SC1091
+  RUBIN_OPENSSL_FIPS_MODE="$(source "${REPO_ROOT}/scripts/devnet-process-common.sh" && rubin_normalize_fips_mode "${RUBIN_OPENSSL_FIPS_MODE:-}")" || exit 1
+  export RUBIN_OPENSSL_FIPS_MODE
   GATE_TMP_BASE="${TMPDIR:-/tmp}"
   GATE_TMP="$(mktemp -d "${GATE_TMP_BASE%/}/rubin-node-go-gate.XXXXXX")"
   trap cleanup_go_gate EXIT
