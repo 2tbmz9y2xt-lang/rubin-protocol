@@ -175,8 +175,17 @@ func validImageWork40(w [40]byte) bool {
 	return allImageChecks(w[0]|w[1]|w[2] == 0, w[3] <= 1, bytes.Equal(w[4:], imageZero36[:]) == (w[3] == 1))
 }
 
+// sameHashAtHeight reports whether two blocks of one chain have the same hash exactly when they have the same height.
 func sameHashAtHeight(h, refH uint64, hHash, refHash [32]byte) bool {
-	return h != refH || hHash == refHash
+	return (h == refH) == (hHash == refHash)
+}
+
+// possibleImageWork reports whether work is within the bounds of a chain up to height: each of its height+1 blocks, genesis included, adds 1 to 2^256 (RUBIN_L1_CANONICAL.md Section 23).
+// This is necessary, not sufficient: the target schedule of Section 15 is not checked.
+func possibleImageWork(height uint64, work [40]byte) bool {
+	blocks, sum := new(big.Int).SetUint64(height), new(big.Int).SetBytes(work[:])
+	blocks.Add(blocks, big.NewInt(1))
+	return allImageChecks(sum.Cmp(blocks) >= 0, sum.Cmp(new(big.Int).Lsh(blocks, 256)) <= 0)
 }
 
 // Validate verifies all domain, context, pin, work, profile, base-height, and replacement-mode invariants of intent.
@@ -194,8 +203,9 @@ func (intent ImageSourceIntentV1) Validate() error {
 		!slices.Contains([][32]byte{intent.DatabaseID, ctx.ChainID, ctx.GenesisHash, ctx.LawPinDigest, ctx.ReleasePinDigest, ctx.PinBlockHash, t.TipHash, b.BlockHash, b.UTXORoot}, [32]byte{}),
 		sameHashAtHeight(ctx.PinHeight, 0, ctx.PinBlockHash, ctx.GenesisHash), sameHashAtHeight(ctx.PinHeight, b.Height, ctx.PinBlockHash, b.BlockHash),
 		sameHashAtHeight(ctx.PinHeight, t.TipHeight, ctx.PinBlockHash, t.TipHash), sameHashAtHeight(b.Height, 0, b.BlockHash, ctx.GenesisHash),
+		sameHashAtHeight(t.TipHeight, 0, t.TipHash, ctx.GenesisHash), sameHashAtHeight(t.TipHeight, b.Height, t.TipHash, b.BlockHash),
 		t.ChainID == ctx.ChainID, t.GenesisHash == ctx.GenesisHash, validImageWork40(ctx.MinChainWork), validImageWork40(t.CumulativeChainwork),
-		bytes.Compare(t.CumulativeChainwork[:], ctx.MinChainWork[:]) >= 0,
+		bytes.Compare(t.CumulativeChainwork[:], ctx.MinChainWork[:]) >= 0, possibleImageWork(t.TipHeight, t.CumulativeChainwork),
 	) {
 		return errImageIntentInvalid
 	}
@@ -286,6 +296,7 @@ func validImageTailCursor(cp ImageCheckpointV1) bool {
 		sameHashAtHeight(tc.Height, base.Height, tc.BlockHash, base.BlockHash),
 		sameHashAtHeight(tc.Height, tip.TipHeight, tc.BlockHash, tip.TipHash),
 		sameHashAtHeight(tc.Height, ctx.PinHeight, tc.BlockHash, ctx.PinBlockHash),
+		sameHashAtHeight(tc.Height, 0, tc.BlockHash, ctx.GenesisHash),
 	)
 }
 

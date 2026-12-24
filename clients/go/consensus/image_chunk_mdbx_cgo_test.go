@@ -164,9 +164,9 @@ func newChunk(t *testing.T, entries []UTXOImageEntry, mode string) *chunkWorld {
 	w.imageEntryWorld, w.claimCleanup = newImageEntryDetachedWorld(t, 0x71)
 	rep, profile := mode == "replacement", map[bool]mdbx.StorageProfileV1{true: mdbx.StorageProfileArchiveV1, false: mdbx.StorageProfilePrunedV1}[mode == "archive" || strings.HasPrefix(mode, "retry")]
 	in := imageEntryIntentFor(w.dbID, profile, rep, imageEntryMode(rep))
-	in.Target.TipHeight, in.Base.Height, in.Base.UTXORoot = 15840, 720, chunkOracle(entries).child.Digest
+	in.Target.TipHeight, in.Target.CumulativeChainwork, in.Base.Height, in.Base.UTXORoot = 15840, imageCompleteWork40FromUint64(15841), 720, chunkOracle(entries).child.Digest
 	if mode == "genesis" {
-		in.Target.TipHeight, in.Base.Height, in.Base.BlockHash = 15120, 0, in.Context.GenesisHash
+		in.Target.TipHeight, in.Target.CumulativeChainwork, in.Base.Height, in.Base.BlockHash = 15120, imageCompleteWork40FromUint64(15121), 0, in.Context.GenesisHash
 	}
 	cfg, g, shift := imageEntryOwnerConfig(&in, 7, rep), uint64(3), uint64(boolByte(mode == "retry shifted"))
 	excl := map[uint64]*mdbx.InvalidBranchV1{1: {FirstInvalidHeight: 9, FirstInvalidBlockHash: testHashByte(0xab), ExactConsensusError: []byte("BLOCK_ERR_POW_INVALID")}}[shift]
@@ -1090,6 +1090,7 @@ func TestImageChunkBounds(t *testing.T) {
 	high := newChunk(t, []UTXOImageEntry{chunkEntry(0), chunkEntry(1 << 30), chunkEntry(1 << 31), chunkEntry(1<<31 + 1)}, "pruned")
 	prev, _, _ := high.expected(3)
 	prev.OriginalSourceIntent.Base.Height, prev.OriginalSourceIntent.Target.TipHeight, prev.EntryCount, prev.LogicalBytes = 19440, 34560, 1<<25, 1_649_267_441_665-89
+	prev.OriginalSourceIntent.Target.CumulativeChainwork = imageCompleteWork40FromUint64(34561)
 	c := imageChunkCall{ImageChunkConfigV1: high.cfg, prev: prev}
 	c.Limits.Entries, c.Limits.Nodes, c.Limits.LogicalBytes = 1<<26, 1<<27, 1<<41
 	logicalMDBXAssert(t, prev.Validate() == nil && c.fits(1, 89), "qualified high prefix refused")

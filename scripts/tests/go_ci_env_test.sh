@@ -1508,12 +1508,95 @@ check_two_node_openssl_defaults() {
   check_two_node_paths "two-node explicit paths" "/explicit/cnf" "/explicit/modules" "OPENSSL_DIR=${HOST_OPENSSL_PREFIX}" "RUBIN_OPENSSL_FIPS_MODE=${PADDED_ONLY}" "RUBIN_OPENSSL_CONF=/explicit/cnf" "RUBIN_OPENSSL_MODULES=/explicit/modules"
 }
 
+# Build the box for the binary soak launcher. The wrapper prints a guard line at key generation, then runs or
+# refuses the child. The built node records its mining request and exits 7. python3 records reads of the key file.
+make_binary_soak_box() {
+  local box="${LAUNCHER_BOX}/binary-soak"
+  SOAK_BIN_DIR="${box}/bin"; SOAK_PAYLOAD="${box}/payload.json"; SOAK_GUARD_LINE="guard diagnostics, not JSON"; SOAK_KEYGEN_LINE="generator diagnostics, not JSON"
+  SOAK_FROM="f0f1f2f3f0f1f2f3f0f1f2f3f0f1f2f3"; SOAK_MINE="a0a1a2a3a0a1a2a3a0a1a2a3a0a1a2a3"; SOAK_TO="c0c1c2c3c0c1c2c3c0c1c2c3c0c1c2c3"
+  mkdir -p "${box}/scripts" "${SOAK_BIN_DIR}"
+  cp "${REPO_ROOT}/scripts/devnet-process-common.sh" "${box}/scripts/"; cp "${REPO_ROOT}/scripts/devnet-go-binary-soak.sh" "${box}/scripts/launcher.sh"
+  printf '{"from_der_hex":"%s","mine_address_hex":"%s","to_address_hex":"%s"}\n' "${SOAK_FROM}" "${SOAK_MINE}" "${SOAK_TO}" >"${SOAK_PAYLOAD}"
+  cat >"${box}/scripts/dev-env.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "${1:-}" == "--" ]] || exit 2; shift
+if [[ "$*" == *"/keygen.go"* && "${RUBIN_OPENSSL_FIPS_MODE:-off}" == "only" && "${RUBIN_OPENSSL_SKIP_FIPS_GUARD:-0}" != "1" ]]; then
+  "${LAUNCHER_RECORDER}" guard; printf '%s\n' "${SOAK_GUARD_LINE}"
+  [[ "${SOAK_GUARD_RC}" == "0" ]] || exit "${SOAK_GUARD_RC}"
+fi
+exec "$@"
+EOF
+  cat >"${SOAK_BIN_DIR}/go" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+"${LAUNCHER_RECORDER}" go "$@"
+case "$*" in
+  "-C "*"/clients/go build -o "*" ./cmd/rubin-"*) cp "${0%/*}/built-node" "$5" ;;
+  "-C "*"/clients/go run "*"/keygen.go") [[ -s "$4" ]] || exit 2; printf '%s\n' "${SOAK_KEYGEN_LINE}" >&2; cat "${SOAK_PAYLOAD}"; exit "${SOAK_KEYGEN_RC}" ;;
+  *) exit 2 ;;
+esac
+EOF
+  cat >"${SOAK_BIN_DIR}/built-node" <<'EOF'
+#!/usr/bin/env bash
+"${LAUNCHER_RECORDER}" "mine ${4:-} ${5:-}"
+exit 7
+EOF
+  cat >"${SOAK_BIN_DIR}/python3" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$*" != *"/keygen.json"* ]] || "${LAUNCHER_RECORDER}" read
+exec "${SOAK_REAL_PY3}" "$@"
+EOF
+  chmod +x "${box}/scripts/dev-env.sh" "${box}/scripts/launcher.sh" "${SOAK_BIN_DIR}/go" "${SOAK_BIN_DIR}/built-node" "${SOAK_BIN_DIR}/python3"
+}
+run_binary_soak() {
+  local guard_rc="$1" keygen_rc="$2"; shift 2
+  run_launcher binary-soak "PATH=${SOAK_BIN_DIR}:${LAUNCHER_BOX}/bin:${COLD_PATH}" "RUBIN_OPENSSL_FIPS_MODE=only" "SOAK_GUARD_RC=${guard_rc}" "SOAK_KEYGEN_RC=${keygen_rc}" \
+    "SOAK_GUARD_LINE=${SOAK_GUARD_LINE}" "SOAK_KEYGEN_LINE=${SOAK_KEYGEN_LINE}" "SOAK_PAYLOAD=${SOAK_PAYLOAD}" "SOAK_REAL_PY3=$(type -P python3)" "$@"
+}
+assert_same_bytes() { cmp -s "$1" "$2" || fail "$3: '$1' differs from '$2'"; }
+# After a run of the generator its diagnostics are on stderr and the payload values are on neither console stream.
+check_binary_soak_streams() {
+  local label="$1" value
+  check assert_contains "${LAST_ERR}" "${SOAK_KEYGEN_LINE}" "${label} generator stderr"
+  for value in "${SOAK_FROM}" "${SOAK_MINE}" "${SOAK_TO}"; do
+    check assert_not_contains "${LAST_OUT}" "${value}" "${label} key material on stdout"
+    check assert_not_contains "${LAST_ERR}" "${value}" "${label} key material on stderr"
+  done
+}
+check_binary_soak_keygen() {
+  local builds=$'go build|only|unset\ngo build|only|unset\nguard|only|unset' reads=$'read|only|unset\nread|only|unset\nread|only|unset'
+  local -a captured
+  make_binary_soak_box
+  run_binary_soak 0 0
+  captured=("${LAUNCHER_TMP}"/go-binary-soak.*/keygen.json)
+  check assert_same_bytes "${captured[0]}" "${SOAK_PAYLOAD}" "binary soak captured key file"
+  check assert_eq "$(cat "${LAUNCHER_LOG}")" "${builds}"$'\ngo run|only|unset\n'"${reads}"$'\n'"mine --mine-address ${SOAK_MINE}|only|unset" "binary soak requests"
+  check assert_eq "${LAST_RC}" "7" "binary soak exit status at mining"
+  check assert_contains "${LAST_ERR}" "${SOAK_GUARD_LINE}" "binary soak guard stderr"
+  check assert_not_contains "${LAST_OUT}" "${SOAK_GUARD_LINE}" "binary soak guard stdout"
+  check_binary_soak_streams "binary soak"
+  run_binary_soak 0 0 "RUBIN_OPENSSL_SKIP_FIPS_GUARD=1"
+  check assert_eq "$(cat "${LAUNCHER_LOG}")" $'go build|only|1\ngo build|only|1\ngo run|only|1\nread|only|1\nread|only|1\nread|only|1\n'"mine --mine-address ${SOAK_MINE}|only|1" "binary soak skip=1 requests"
+  check_binary_soak_streams "binary soak skip=1"
+  run_binary_soak 1 0
+  check assert_eq "$(cat "${LAUNCHER_LOG}")" "${builds}" "binary soak refused guard requests"
+  check assert_eq "${LAST_RC}" "1" "binary soak refused guard exit status"
+  check assert_contains "${LAST_ERR}" "${SOAK_GUARD_LINE}" "binary soak refused guard stderr"
+  run_binary_soak 0 9
+  check assert_eq "$(cat "${LAUNCHER_LOG}")" "${builds}"$'\ngo run|only|unset' "binary soak failed generator requests"
+  check assert_eq "${LAST_RC}" "9" "binary soak failed generator exit status"
+  check_binary_soak_streams "binary soak failed generator"
+}
+
 test_launcher_fips_modes() {
   local FIPS_MISMATCHES=0 PADDED_ONLY=$'\xC2\xA0\xC2\xA0  OnLy\t  \xC2\xA0\xC2\xA0'
   make_rpc_box; make_gate_box; make_launcher_boxes
   check_launcher_mode_normalization
   check_launcher_preflight_order
   check_two_node_openssl_defaults
+  check_binary_soak_keygen
   (( FIPS_MISMATCHES == 0 )) || fail "launcher FIPS mode mismatches: ${FIPS_MISMATCHES}"
 }
 

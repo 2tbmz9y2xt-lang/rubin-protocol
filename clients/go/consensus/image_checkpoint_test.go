@@ -26,7 +26,7 @@ func testImageEntryAt(tx0 byte, vout uint32, covLen int) UTXOImageEntry {
 
 func testValidImageSourceIntent(profile mdbx.StorageProfileV1, replacement bool, mode ImageReplacementModeV1) ImageSourceIntentV1 {
 	c, g := testHashByte(0x11), testHashByte(0x22)
-	return ImageSourceIntentV1{Version: 1, Replacement: replacement, ReplacementMode: mode, Profile: profile, LagDisposition: ImageLagAuthenticatedSeedAndPrefixV1, DatabaseID: testHashByte(0x33), Context: ImageContextV1{CommitmentVersion: 1, HeaderBytes: mdbx.Initial148HeaderBytes, ChainID: c, GenesisHash: g, LawPinDigest: testHashByte(0x44), ReleasePinDigest: testHashByte(0x55), PinHeight: 100, PinBlockHash: testHashByte(0x66), MinChainWork: testWork40(1)}, Target: mdbx.RecoveryTargetV1{ChainID: c, GenesisHash: g, TipHash: testHashByte(0x77), TipHeight: 20160, CumulativeChainwork: testWork40(5)}, Base: ImageBaseV1{Height: 5040, BlockHash: testHashByte(0x88), UTXORoot: canonicalUTXORoot(nil)}}
+	return ImageSourceIntentV1{Version: 1, Replacement: replacement, ReplacementMode: mode, Profile: profile, LagDisposition: ImageLagAuthenticatedSeedAndPrefixV1, DatabaseID: testHashByte(0x33), Context: ImageContextV1{CommitmentVersion: 1, HeaderBytes: mdbx.Initial148HeaderBytes, ChainID: c, GenesisHash: g, LawPinDigest: testHashByte(0x44), ReleasePinDigest: testHashByte(0x55), PinHeight: 100, PinBlockHash: testHashByte(0x66), MinChainWork: testWork40(1)}, Target: mdbx.RecoveryTargetV1{ChainID: c, GenesisHash: g, TipHash: testHashByte(0x77), TipHeight: 20160, CumulativeChainwork: [40]byte{38: 0x4e, 39: 0xc2}}, Base: ImageBaseV1{Height: 5040, BlockHash: testHashByte(0x88), UTXORoot: canonicalUTXORoot(nil)}}
 }
 
 func testBuildStreamCP(t *testing.T, intent ImageSourceIntentV1, prefix []UTXOImageEntry, rightEdge []UTXOImageEdge, root [32]byte, status mdbx.TreeProgressKindV1, terminal bool, qPtr *uint64) ImageCheckpointV1 {
@@ -158,9 +158,17 @@ func TestImageSourceIntentCodecAndValidation(t *testing.T) {
 	first, econ, retOld := testValidImageSourceIntent(mdbx.StorageProfilePrunedV1, false, ImageReplacementNoneV1), testValidImageSourceIntent(mdbx.StorageProfileArchiveV1, true, ImageReplacementEconomyV1), testValidImageSourceIntent(mdbx.StorageProfilePrunedV1, true, ImageReplacementRetainedOldV1)
 	zeroBase := first
 	zeroBase.Target.TipHeight, zeroBase.Base.Height, zeroBase.Base.BlockHash, zeroBase.Context.PinHeight, zeroBase.Context.PinBlockHash = 15120, 0, zeroBase.Context.GenesisHash, 0, zeroBase.Context.GenesisHash
-	zeroBase.Context.MinChainWork, zeroBase.Target.CumulativeChainwork = [40]byte{0, 0, 0, 1}, [40]byte{0, 0, 0, 1}
-	intentTagOffsets := []int{0, 1, 2, 3, 4, 37, 38, 39}
-	for idx, intent := range []ImageSourceIntentV1{first, econ, retOld, zeroBase} {
+	zeroBase.Context.MinChainWork = zeroBase.Target.CumulativeChainwork
+	least, most, minAtWork, minBelowWork := first, zeroBase, first, first
+	least.Target.CumulativeChainwork = [40]byte{38: 0x4e, 39: 0xc1} // 20161
+	most.Target.TipHeight, most.Base = math.MaxUint32, first.Base
+	most.Base.Height = 4294951920
+	most.Target.CumulativeChainwork = [40]byte{7: 1, 8: 0xd8, 9: 0x80, 35: 1} // 2^32 + 3 * 10080 * 2^242
+	most.Context.MinChainWork = most.Target.CumulativeChainwork               // above the 2^256 of a pin at genesis
+	minAtWork.Context.MinChainWork, minBelowWork.Context.MinChainWork = first.Target.CumulativeChainwork, least.Target.CumulativeChainwork
+	intentTagOffsets := []int{0, 1, 2, 3, 4, 37, 38, 39, 208, 209, 210, 211, 352, 353, 354, 355} // the last eight are the top bytes of both works
+	// A chain can have the heights and works of all these records.
+	for idx, intent := range []ImageSourceIntentV1{first, econ, retOld, zeroBase, least, most, minAtWork, minBelowWork} {
 		enc, err := intent.Encode()
 		dec, dErr := DecodeImageSourceIntentV1(enc)
 		if err != nil || len(enc) != imageSourceIntentEncodedLen || dErr != nil || dec != intent {
@@ -193,17 +201,50 @@ func TestImageSourceIntentCodecAndValidation(t *testing.T) {
 	for _, h := range []uint64{first.Target.TipHeight + 1, 0, first.Base.Height, first.Target.TipHeight} {
 		badIn("pinH", func(in *ImageSourceIntentV1) { in.Context.PinHeight = h })
 	}
-	for _, w := range [][40]byte{{}, {0, 0, 0, 1, 1}, {0: 1, 39: 1}, {1: 1, 39: 1}, {2: 1, 39: 1}, {3: 2, 39: 1}, testWork40(6)} {
+	for _, w := range [][40]byte{{}, {0, 0, 0, 1, 1}, {0: 1, 39: 1}, {1: 1, 39: 1}, {2: 1, 39: 1}, {3: 2, 39: 1}, {38: 0x4e, 39: 0xc3}, {31: 1}} {
 		badIn("minWork", func(in *ImageSourceIntentV1) { in.Context.MinChainWork = w })
 	}
-	for _, w := range [][40]byte{{0: 1, 39: 5}, {3: 2, 39: 5}, {0, 0, 0, 1, 1}} {
+	for i, w := range [][40]byte{{0: 1, 39: 5}, {3: 2, 39: 5}, {0, 0, 0, 1, 1}, {38: 0x4e, 39: 0xc0}, {6: 0x4e, 7: 0xc1, 39: 1}, {3: 1}} {
 		badIn("cumWork", func(in *ImageSourceIntentV1) { in.Target.CumulativeChainwork = w })
+		if validImageWork40(w) != (i > 2) { // the first three are above 2^288, the others only impossible for the height
+			t.Fatalf("work %x is in the range of the field: %v", w, i <= 2)
+		}
+	}
+	for _, pair := range [][2]int{{0, 1}, {0, 2}, {0, 3}, {1, 2}, {1, 3}, {2, 3}} {
+		badIn("one hash at two heights", func(in *ImageSourceIntentV1) {
+			p := [...]*[32]byte{&in.Context.PinBlockHash, &in.Base.BlockHash, &in.Target.TipHash, &in.Context.GenesisHash}
+			*p[pair[0]] = *p[pair[1]]
+		})
 	}
 	badIn("chain", func(in *ImageSourceIntentV1) { in.Target.ChainID = testHashByte(0xee) })
 	badIn("genesis", func(in *ImageSourceIntentV1) { in.Target.GenesisHash = testHashByte(0xee) })
 	badIn("base!=b(H)", func(in *ImageSourceIntentV1) { in.Base.Height = 720 })
 	badIn("base0 hash", func(in *ImageSourceIntentV1) { in.Target.TipHeight, in.Base.Height = 15120, 0 })
-	badIn("tip<15120", func(in *ImageSourceIntentV1) { *in = zeroBase; in.Target.TipHeight = 15119 })
+	badIn("tip<15120", func(in *ImageSourceIntentV1) {
+		*in = zeroBase
+		in.Target.TipHeight, in.Context.MinChainWork, in.Target.CumulativeChainwork = 15119, first.Context.MinChainWork, [40]byte{38: 0x3b, 39: 0x10}
+	})
+	if !possibleImageWork(15120, [40]byte{6: 0x3b, 7: 0x11}) || !possibleImageWork(math.MaxUint32, [40]byte{3: 1}) || !validImageWork40([40]byte{3: 1}) {
+		t.Fatal("the exact upper bound is refused")
+	}
+	// Values of the fields only, no examples of a chain: with the top value 2^288 every block would need the hash 0, and the pair of wide works has a different number in each of the lower 36 bytes of both fields.
+	top, wideMin, wideWork := most, [40]byte{}, [40]byte{}
+	for i := 4; i < len(wideMin); i++ {
+		wideMin[i], wideWork[i] = byte(i), byte(0x40+i)
+	}
+	for _, works := range [][2][40]byte{{{3: 1}, {3: 1}}, {wideMin, wideWork}, {wideMin, {3: 1}}} {
+		top.Context.MinChainWork, top.Target.CumulativeChainwork = works[0], works[1]
+		enc, err := top.Encode()
+		if err != nil || !bytes.Equal(enc[208:248], works[0][:]) || !bytes.Equal(enc[352:392], works[1][:]) {
+			t.Fatalf("encoding of the works %x = (%x, %v)", works, enc, err)
+		}
+		if dec, dErr := DecodeImageSourceIntentV1(enc); dErr != nil || dec != top {
+			t.Fatalf("round trip of the works %x = %v", works, dErr)
+		}
+	}
+	if !possibleImageWork(math.MaxUint64, [40]byte{31: 1}) {
+		t.Fatal("2^64 blocks with work 1 each are refused")
+	}
 }
 
 func TestImageCheckpointCodecAndValidation(t *testing.T) {
@@ -219,8 +260,12 @@ func TestImageCheckpointCodecAndValidation(t *testing.T) {
 	partialTermFF := testBuildStreamCP(t, archIntent, []UTXOImageEntry{eFF}, nil, canonicalUTXOLeafHash(eFF.Outpoint, eFF.Entry), mdbx.TreeProgressPartialV1, true, &qMid)
 	completeArch, completeMid := testValidCheckpoint(archIntent, mdbx.TreeProgressCompleteV1, true, &qFull), testValidCheckpoint(archIntent, mdbx.TreeProgressCompleteV1, true, &qFull)
 	completeArch.TailCursor, completeMid.TailCursor = &ImageTailCursorV1{Height: archIntent.Target.TipHeight, BlockHash: archIntent.Target.TipHash}, &ImageTailCursorV1{Height: archIntent.Base.Height + 1, BlockHash: testHashByte(0xab)}
-	completePruned := testValidCheckpoint(prunedIntent, mdbx.TreeProgressCompleteV1, true, nil)
-	for _, cp := range []ImageCheckpointV1{emptyPruned, partialRich, partialTermFF, completeArch, completeMid, completePruned} {
+	completePin := completeArch
+	completePin.TailCursor = &ImageTailCursorV1{Height: archIntent.Context.PinHeight, BlockHash: archIntent.Context.PinBlockHash}
+	completePruned, zeroIntent := testValidCheckpoint(prunedIntent, mdbx.TreeProgressCompleteV1, true, nil), prunedIntent
+	zeroIntent.Target.TipHeight, zeroIntent.Base.Height, zeroIntent.Base.BlockHash = 15120, 0, zeroIntent.Context.GenesisHash
+	completeZero := testValidCheckpoint(zeroIntent, mdbx.TreeProgressCompleteV1, true, nil) // the cursor is at genesis
+	for _, cp := range []ImageCheckpointV1{emptyPruned, partialRich, partialTermFF, completeArch, completeMid, completePin, completePruned, completeZero} {
 		enc, err := cp.Encode()
 		dec, dErr := DecodeImageCheckpointV1(enc)
 		reEnc, rErr := dec.Encode()
@@ -298,6 +343,9 @@ func TestImageCheckpointCodecAndValidation(t *testing.T) {
 	badCP("ptail", emptyPruned, func(c *ImageCheckpointV1) { c.TailCursor = tail(prunedIntent.Base.Height, prunedIntent.Base.BlockHash) })
 	for _, tc := range []*ImageTailCursorV1{nil, tail(archIntent.Base.Height-1, testHashByte(1)), tail(archIntent.Target.TipHeight+1, testHashByte(1)), tail(archIntent.Base.Height+1, [32]byte{}), tail(archIntent.Base.Height, testHashByte(1)), tail(archIntent.Context.PinHeight, testHashByte(1)), tail(archIntent.Target.TipHeight, testHashByte(1))} {
 		badCP("tail", completeArch, func(c *ImageCheckpointV1) { c.TailCursor = tc })
+	}
+	for _, hash := range [][32]byte{archIntent.Context.GenesisHash, archIntent.Context.PinBlockHash, archIntent.Base.BlockHash, archIntent.Target.TipHash} {
+		badCP("tail hash of another height", completeArch, func(c *ImageCheckpointV1) { c.TailCursor = tail(archIntent.Base.Height+1, hash) })
 	}
 	badCP("!tFFEdge", partialTermFF, func(c *ImageCheckpointV1) { c.Terminal, c.RightEdge = false, partialRich.RightEdge })
 }
@@ -558,9 +606,15 @@ func TestImageFirstInstallWireV1(t *testing.T) {
 		if got := imageorigin.InitialDestination(tree.SourceIntent.Payload, tree.Progress.Payload, byte(profile), q != nil, imageorigin.Target(intent.Target)); got != intent.DatabaseID {
 			t.Fatalf("projection %x want %x", got, intent.DatabaseID)
 		}
-		want := map[mdbx.StorageProfileV1]string{mdbx.StorageProfilePrunedV1: "6317868e091283a8d2fb2007246835bcd3d9e4f1dc098d463af05a27ee40e251", mdbx.StorageProfileArchiveV1: "6a1747f720c9b163c061955be41ec41cf2717ee775cc45e23bf79854be0f7611"}
+		want := map[mdbx.StorageProfileV1]string{mdbx.StorageProfilePrunedV1: "e114a73f6c0ae8cf6aa9e8c36a4ef5fb4ec60376fe44da453e00f882966e9879", mdbx.StorageProfileArchiveV1: "5127b1028c97cb9bf5a944c5756cc1a70d31cd4972db0656dfe3c60e77b8b93f"}
 		if got := fmt.Sprintf("%x", sha3.Sum256(raw)); got != want[profile] {
 			t.Fatalf("profile %v wire digest %s", profile, got)
+		}
+		// Layout only: with the work 5 in all three copies the record has these digests. No chain has work 5 at this height.
+		layout := map[mdbx.StorageProfileV1]string{mdbx.StorageProfilePrunedV1: "6317868e091283a8d2fb2007246835bcd3d9e4f1dc098d463af05a27ee40e251", mdbx.StorageProfileArchiveV1: "6a1747f720c9b163c061955be41ec41cf2717ee775cc45e23bf79854be0f7611"}
+		work, earlier := intent.Target.CumulativeChainwork, testWork40(5)
+		if got := fmt.Sprintf("%x", sha3.Sum256(bytes.ReplaceAll(raw, work[:], earlier[:]))); bytes.Count(raw, work[:]) != 3 || got != layout[profile] {
+			t.Fatalf("profile %v layout digest %s", profile, got)
 		}
 	}
 }

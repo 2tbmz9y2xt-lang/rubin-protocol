@@ -493,6 +493,81 @@ func TestBlockStoreCanonicalSnapshot_ReturnBoundaryDrain(t *testing.T) {
 	}
 }
 
+// restoreStallLimit bounds the waits on a concurrentRestore. It is far above the cost of
+// one index save, so it ends a stalled run and not a slow one.
+const restoreStallLimit = time.Minute
+
+// concurrentRestore is one RestoreCanonicalIndex call on its own goroutine. err is
+// readable once done is closed.
+type concurrentRestore struct {
+	done chan struct{}
+	err  error
+}
+
+// startConcurrentRestore checks that stateMu admits another reader, then starts the restore
+// and joins it at the latest in test cleanup.
+func startConcurrentRestore(t *testing.T, store *BlockStore, canonical []string) *concurrentRestore {
+	t.Helper()
+	if !store.stateMu.TryRLock() {
+		t.Fatal("stateMu refused a reader before the restore started")
+	}
+	store.stateMu.RUnlock()
+	r := &concurrentRestore{done: make(chan struct{})}
+	t.Cleanup(func() { r.join(t) })
+	go func() {
+		defer close(r.done)
+		r.err = store.RestoreCanonicalIndex(canonical)
+	}()
+	return r
+}
+
+func (r *concurrentRestore) join(t *testing.T) {
+	t.Helper()
+	select {
+	case <-r.done:
+	case <-time.After(restoreStallLimit):
+		t.Fatal("restore did not finish after the snapshot ended")
+	}
+}
+
+func (r *concurrentRestore) requirePending(t *testing.T) {
+	t.Helper()
+	select {
+	case <-r.done:
+		t.Fatalf("restore finished during the active snapshot: err=%v", r.err)
+	default:
+	}
+}
+
+// waitQueued returns once stateMu refuses new readers. It admitted one before the restore
+// started and the caller still holds the snapshot read lock, so the restore is waiting.
+func (r *concurrentRestore) waitQueued(t *testing.T, store *BlockStore) {
+	t.Helper()
+	for deadline := time.Now().Add(restoreStallLimit); store.stateMu.TryRLock(); runtime.Gosched() {
+		store.stateMu.RUnlock()
+		r.requirePending(t)
+		if time.Now().After(deadline) {
+			t.Fatal("restore did not wait on stateMu.Lock during the active snapshot")
+		}
+	}
+}
+
+// requireSnapshotLocators checks the tip height and the locator heights of branch, the
+// hashes above genesis.
+func requireSnapshotLocators(t *testing.T, snap *CanonicalSnapshot, branch [][32]byte) {
+	t.Helper()
+	if got, want := snap.TipHeight(), uint64(len(branch)); !snap.HasTip() || got != want {
+		t.Fatalf("HasTip=%v TipHeight=%d, want true and %d", snap.HasTip(), got, want)
+	}
+	height := uint64(0)
+	for _, hash := range branch {
+		height++
+		if got, found, err := snap.LookupLocator(hash); err != nil || !found || got != height {
+			t.Fatalf("LookupLocator(%x)=(%d,%v,%v), want height %d", hash, got, found, err, height)
+		}
+	}
+}
+
 func TestBlockStoreCanonicalSnapshotCoherence(t *testing.T) {
 	t.Run("barrier blocks writer until single read lock finishes", func(t *testing.T) {
 		store := mustCreateBlockStore(t, filepath.Join(t.TempDir(), "blockstore"))
@@ -505,55 +580,34 @@ func TestBlockStoreCanonicalSnapshotCoherence(t *testing.T) {
 			t.Fatalf("RestoreCanonicalIndex(alpha): %v", err)
 		}
 
-		writerAcquired := make(chan struct{})
-		writerDone := make(chan struct{})
+		var restore *concurrentRestore
 		err := store.WithCanonicalSnapshot(func(snap *CanonicalSnapshot) error {
 			if store.stateMu.TryLock() {
 				store.stateMu.Unlock()
 				t.Fatal("stateMu not read-locked during snapshot")
 			}
+			restore = startConcurrentRestore(t, store, canonicalHexList(genesisHash, betaOne, betaTwo))
+			restore.waitQueued(t, store)
+			restore.requirePending(t)
 			if h1, ok, err := snap.HashAt(1); err != nil || !ok || h1 != alphaOne {
 				t.Fatalf("HashAt(1)=(%x,%v,%v), want %x", h1, ok, err, alphaOne)
-			}
-			go func() {
-				defer close(writerDone)
-				store.stateMu.Lock()
-				close(writerAcquired)
-				store.stateMu.Unlock()
-			}()
-			for deadline := time.Now().Add(500 * time.Millisecond); time.Now().Before(deadline); runtime.Gosched() {
-				if !store.stateMu.TryRLock() {
-					break
-				}
-				store.stateMu.RUnlock()
-			}
-			if store.stateMu.TryRLock() {
-				store.stateMu.RUnlock()
-				t.Fatal("writer did not block on stateMu.Lock during active snapshot")
-			}
-			select {
-			case <-writerAcquired:
-				t.Fatal("writer acquired Lock before snapshot released")
-			default:
 			}
 			if h2, ok, err := snap.HashAt(2); err != nil || !ok || h2 != alphaTwo {
 				t.Fatalf("HashAt(2)=(%x,%v,%v), want %x", h2, ok, err, alphaTwo)
 			}
+			requireSnapshotLocators(t, snap, [][32]byte{alphaOne, alphaTwo})
+			restore.requirePending(t)
 			return nil
 		})
-		if err != nil {
-			t.Fatalf("WithCanonicalSnapshot: %v", err)
+		if err != nil || restore == nil {
+			t.Fatalf("WithCanonicalSnapshot: err=%v, callback ran=%v", err, restore != nil)
 		}
-		select {
-		case <-writerDone:
-		case <-time.After(500 * time.Millisecond):
-			t.Fatal("writer did not acquire Lock after snapshot exit")
-		}
-		if err := store.RestoreCanonicalIndex(canonicalHexList(genesisHash, betaOne, betaTwo)); err != nil {
-			t.Fatalf("RestoreCanonicalIndex(beta): %v", err)
+		restore.join(t)
+		if restore.err != nil {
+			t.Fatalf("RestoreCanonicalIndex(beta): %v", restore.err)
 		}
 		if after, err := snapshotCanonicalHashes(store, [][32]byte{genesisHash}, [32]byte{}, 10); err != nil || !slices.Equal(after, [][32]byte{betaOne, betaTwo}) {
-			t.Fatalf("post-reorg hashes=(%x,%v), want beta branch", after, err)
+			t.Fatalf("post-reorg hashes=(%x,%v), want %x", after, err, [][32]byte{betaOne, betaTwo})
 		}
 	})
 

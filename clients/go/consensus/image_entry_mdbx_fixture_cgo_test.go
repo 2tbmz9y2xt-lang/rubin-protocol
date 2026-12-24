@@ -450,7 +450,7 @@ func TestImageEntryFixtureRetryReadOrder(t *testing.T) {
 		})
 	}
 	caller := imageEntryOwnerConfig(&intent, 1, true)
-	other := imageEntryLaterIntent(t, intent, 720, 0x66, 0x77)
+	other := imageEntryLaterIntent(t, intent, 720, 0x67, 0x77)
 	const suffix = 56 + 15835*773120
 	damage := errImageEnvelopeInvalid
 	for _, tc := range []struct {
