@@ -1967,7 +1967,7 @@ func tiSinkExpiryClearsRetention(t *testing.T) {
 	}
 }
 
-// These exact vectors are emitted by the consensus codec (TestImageFirstInstallWireV1).
+// These are the bytes of the consensus codec with target work 5, which the codec refuses at this height (TestImageFirstInstallWireV1).
 // MDBX cannot import its consumer. Do not construct checkpoints in this package.
 func tiQualified(t *testing.T, profile StorageProfileV1) []byte {
 	t.Helper()

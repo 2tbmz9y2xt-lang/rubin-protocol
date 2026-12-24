@@ -1107,6 +1107,14 @@ func runImageCompleteStoredPayloadRefusals(t *testing.T) {
 		{"checkpoint_trailing_tail_bytes", func(fx *imageCompleteFixture) {
 			fx.input.StoredAuthority.Progress.Payload = append(slices.Clone(fx.input.StoredAuthority.Progress.Payload), make([]byte, 40)...)
 		}, ImageCompleteSourceStoredCheckpointV1, ImageCompleteFieldCheckpointV1, errImageCheckpointInvalid},
+		{"work_below_height_in_all_copies", func(fx *imageCompleteFixture) {
+			tree := &fx.input.StoredAuthority
+			tree.Authority.Replay.Target.CumulativeChainwork[39]--
+			for _, at := range []int{247, 391} { // the least work and the work of the target
+				tree.SourceIntent.Payload[at]--
+				tree.Progress.Payload[3+at]--
+			}
+		}, ImageCompleteSourceStoredCheckpointV1, ImageCompleteFieldCheckpointV1, errImageCheckpointInvalid},
 		{"checkpoint_tree_mismatch", func(fx *imageCompleteFixture) { fx.input.StoredAuthority.Progress.Kind = mdbx.TreeProgressCompleteV1 }, ImageCompleteSourceStoredCheckpointV1, ImageCompleteFieldCheckpointV1, nil},
 		{"ordinary_carrier_absent", func(fx *imageCompleteFixture) { fx.input.StoredAuthority.SourceIntent = nil }, ImageCompleteSourceStoredEnvelopeV1, ImageCompleteFieldCarrierV1, errImageEnvelopeInvalid},
 		{"ordinary_carrier_corrupt", func(fx *imageCompleteFixture) { fx.input.StoredAuthority.SourceIntent.Payload = []byte{9, 9, 9} }, ImageCompleteSourceStoredEnvelopeV1, ImageCompleteFieldCarrierV1, errImageEnvelopeInvalid},
@@ -1163,6 +1171,10 @@ func runImageCompleteReplacementOuterRefusals(t *testing.T) {
 		{"ordinary_invalid_outer", ImageReplacementNoneV1, func(_ *testing.T, fx *imageCompleteFixture) {
 			b := fx.input.ExpectedOriginal.Intent
 			b.Context.MinChainWork, fx.input.OuterIntent = [40]byte{}, &b
+		}, ImageCompleteFailureInvalidExpectedV1, ImageCompleteSourceOuterIntentV1, ImageCompleteFieldOuterIntentV1, errImageIntentInvalid},
+		{"ordinary_outer_with_one_hash_at_two_heights", ImageReplacementNoneV1, func(_ *testing.T, fx *imageCompleteFixture) {
+			b := fx.input.ExpectedOriginal.Intent
+			b.Target.TipHash, fx.input.OuterIntent = b.Base.BlockHash, &b
 		}, ImageCompleteFailureInvalidExpectedV1, ImageCompleteSourceOuterIntentV1, ImageCompleteFieldOuterIntentV1, errImageIntentInvalid},
 		{"ordinary_conflicting_outer", ImageReplacementNoneV1, func(_ *testing.T, fx *imageCompleteFixture) {
 			c := fx.input.ExpectedOriginal.Intent
@@ -1260,6 +1272,9 @@ func runImageCompleteExpectedDomainRefusals(t *testing.T) {
 			in.ExpectedOriginal.Intent.Context.MinChainWork = imageCompleteWork40FromUint64(15842)
 		}, ImageCompleteFieldExpectedIntentV1, errImageIntentInvalid},
 		{"pre_genesis_tip_height", func(in *ImageCompleteInputV1) { in.ExpectedOriginal.Intent.Target.TipHeight = 15119 }, ImageCompleteFieldExpectedIntentV1, errImageIntentInvalid},
+		{"one_hash_at_two_heights", func(in *ImageCompleteInputV1) {
+			in.ExpectedOriginal.Intent.Target.TipHash = in.ExpectedOriginal.Intent.Base.BlockHash
+		}, ImageCompleteFieldExpectedIntentV1, errImageIntentInvalid},
 		{"destination_zero_target", func(in *ImageCompleteInputV1) { in.ExpectedOriginal.Destination.TargetLagID = 0 }, ImageCompleteFieldDestinationPairV1, nil},
 		{"destination_duplicate_id", func(in *ImageCompleteInputV1) {
 			in.ExpectedOriginal.Destination.TargetLagID = in.ExpectedOriginal.Destination.TargetCurrentID
@@ -1493,10 +1508,14 @@ func runImageCompleteExpectedPinAndTargetContradictions(t *testing.T) {
 		}, ImageCompleteFieldMinChainWorkV1},
 		{"base_height", func(fx *imageCompleteFixture) {
 			fx.input.ExpectedOriginal.Intent.Target.TipHeight, fx.input.ExpectedOriginal.Intent.Base.Height = 16560, 1440
+			fx.input.ExpectedOriginal.Intent.Target.CumulativeChainwork = imageCompleteWork40FromUint64(16561)
 		}, ImageCompleteFieldBaseHeightV1},
 		{"base_block_hash", func(fx *imageCompleteFixture) { fx.input.ExpectedOriginal.Intent.Base.BlockHash[0] ^= 1 }, ImageCompleteFieldBaseBlockHashV1},
 		{"base_utxo_root", func(fx *imageCompleteFixture) { fx.input.ExpectedOriginal.Intent.Base.UTXORoot[0] ^= 1 }, ImageCompleteFieldBaseUTXORootV1},
-		{"target_height", func(fx *imageCompleteFixture) { fx.input.ExpectedOriginal.Intent.Target.TipHeight = 15841 }, ImageCompleteFieldTargetHeightV1},
+		{"target_height", func(fx *imageCompleteFixture) {
+			fx.input.ExpectedOriginal.Intent.Target.TipHeight = 15841
+			fx.input.ExpectedOriginal.Intent.Target.CumulativeChainwork = imageCompleteWork40FromUint64(15842)
+		}, ImageCompleteFieldTargetHeightV1},
 		{"target_hash", func(fx *imageCompleteFixture) { fx.input.ExpectedOriginal.Intent.Target.TipHash[0] ^= 1 }, ImageCompleteFieldTargetHashV1},
 		{"target_work", func(fx *imageCompleteFixture) {
 			fx.input.ExpectedOriginal.Intent.Target.CumulativeChainwork = imageCompleteWork40FromUint64(15842)
