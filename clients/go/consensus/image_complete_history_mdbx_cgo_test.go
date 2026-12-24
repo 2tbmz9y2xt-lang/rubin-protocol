@@ -294,7 +294,6 @@ func (w *historyTestWorld) buildPath(t *testing.T, tipHeight uint64, large bool)
 	logicalMDBXAssert(t, tip.Hash == w.path.tipHash && tip.CumulativeChainwork == w.path.tipWork, "path tip")
 }
 
-// drain makes a first entry, converts its empty target pair, removes the counters and leaves the store at the state after a finished drain.
 func (w *historyTestWorld) drain(t *testing.T) {
 	t.Helper()
 	tree := &btWorld{s: w.store, owner: w.owner}
@@ -3269,7 +3268,7 @@ func TestImageCompleteHistoryMDBXControls(t *testing.T) {
 			}, conflict(ImageCompleteFieldEntryCountV1), "local invariant", 3},
 		})
 	})
-	small := newHistoryArchives(t, 0x6a, false, 720, 721)
+	small := newHistoryArchives(t, 0x6a, false, 719, 720, 721)
 	t.Run("protected_headers", func(t *testing.T) { testHistoryProtectedHeaders(t, small) })
 	t.Run("source_error", func(t *testing.T) { testHistorySourceError(t, small[720].open(t)) })
 	t.Run("wide_work", func(t *testing.T) { testHistoryWideWork(t, &small[720].world) })
@@ -3433,10 +3432,10 @@ func testHistoryValidators(t *testing.T, w *historyTestWorld) {
 		edit := func(in *historyInput) { change(&in.ExpectedOriginal.Intent) }
 		cases = append(cases, historyLawCase{fmt.Sprintf("expected_field_%d", field), edit, law(contradiction, expected, field, nil), local, 2})
 	}
-	for _, tc := range cases { // the same conflict in a summary that contradicts itself is a fault of the caller
+	for _, tc := range cases { // the same conflict in a summary that contradicts itself is a fault of the caller, a missing supply contradicts nothing
 		for _, also := range cases {
-			if tc.disposition == integrity && slices.Contains([]string{"root", "top", "supply", "no_supply"}, also.name) {
-				cases = append(cases, historyLawCase{tc.name + "_and_" + also.name, func(in *historyInput) { tc.edit(in); also.edit(in) }, tc.want, local, tc.paid})
+			if want := map[string]string{"root": local, "top": local, "supply": local, "no_supply": integrity}[also.name]; want != "" && tc.disposition == integrity {
+				cases = append(cases, historyLawCase{tc.name + "_and_" + also.name, func(in *historyInput) { tc.edit(in); also.edit(in) }, tc.want, want, tc.paid})
 			}
 		}
 	}
@@ -3455,8 +3454,11 @@ func testHistoryProtectedHeaders(t *testing.T, small map[uint64]*historyStored) 
 	}
 	renonced := func(fact *ImageCompleteHeaderFactV1) { rehashed(fact, 140) }
 	reparented := func(fact *ImageCompleteHeaderFactV1) { rehashed(fact, 4) }
-	complete, early := small[721].open(t), small[721].open(t)
-	early.path.baseWork = work(720) // reached one height below the base
+	complete, early, late, fork := small[721].open(t), small[721].open(t), small[721].open(t), small[719].open(t)
+	early.path.baseWork, late.path.baseWork = work(720), work(722) // reached one height below the base, and one above it
+	fork.facts = slices.Clone(fork.facts)
+	renonced(&fork.facts[719]) // a header below the base that is not its parent, with all its rows
+	fork.archive(t, 721)
 	for _, tc := range []struct {
 		name    string
 		w       *historyTestWorld
@@ -3465,20 +3467,21 @@ func testHistoryProtectedHeaders(t *testing.T, small map[uint64]*historyStored) 
 	}{
 		{"height", complete, []uint64{0, 5, 720}, func(fact *ImageCompleteHeaderFactV1) { fact.Height++ }},
 		{"raw_nonce", complete, []uint64{0, 5, 719}, func(fact *ImageCompleteHeaderFactV1) { hash := fact.Hash; renonced(fact); fact.Hash = hash }},
-		{"hash_field", complete, []uint64{5, 720}, func(fact *ImageCompleteHeaderFactV1) { fact.Hash[31]++ }},
+		{"hash_field", complete, []uint64{0, 5, 720}, func(fact *ImageCompleteHeaderFactV1) { fact.Hash[31]++ }},
 		{"raw_parent", complete, []uint64{1, 5, 719}, reparented},
-		{"parent_field", complete, []uint64{1, 5, 720}, func(fact *ImageCompleteHeaderFactV1) { fact.Parent[0]++ }},
+		{"parent_field", fork, []uint64{0, 1, 5, 720}, func(fact *ImageCompleteHeaderFactV1) { fact.Parent = fork.facts[719].Hash }},
 		{"other_parent", complete, []uint64{1, 5, 719}, func(fact *ImageCompleteHeaderFactV1) { reparented(fact); fact.Parent[0]++ }},
 		{"genesis", complete, []uint64{0}, renonced},
 		{"pin", complete, []uint64{100}, renonced},
-		{"zero_work", complete, []uint64{0}, func(fact *ImageCompleteHeaderFactV1) { fact.CumulativeChainwork = work(0) }},
-		{"equal_work", complete, []uint64{2, 719}, func(fact *ImageCompleteHeaderFactV1) { fact.CumulativeChainwork = work(fact.Height) }},
+		{"equal_work", complete, []uint64{0, 2, 719}, func(fact *ImageCompleteHeaderFactV1) { fact.CumulativeChainwork = work(fact.Height) }},
 		{"declining_work", complete, []uint64{2, 719}, func(fact *ImageCompleteHeaderFactV1) { fact.CumulativeChainwork = work(fact.Height - 1) }},
-		{"work_over_target", complete, []uint64{0, 5, 719, 720}, func(fact *ImageCompleteHeaderFactV1) { fact.CumulativeChainwork = work(fact.Height + 2) }},
+		{"work_over_target", late, []uint64{0, 5, 719, 720}, func(fact *ImageCompleteHeaderFactV1) { fact.CumulativeChainwork = work(fact.Height + 2) }},
 		{"work_under_target", complete, []uint64{5, 719}, func(fact *ImageCompleteHeaderFactV1) { rehashed(fact, 76) }},
+		{"zero_target", complete, []uint64{5, 719}, func(fact *ImageCompleteHeaderFactV1) { clear(fact.RawHeader[76:108]); renonced(fact) }},
 		{"base_work_below_base", early, []uint64{719}, func(*ImageCompleteHeaderFactV1) {}},
 		{"wide_work", complete, []uint64{5, 720}, func(fact *ImageCompleteHeaderFactV1) { fact.CumulativeChainwork[0] = 1 }},
 		{"base_hash", complete, []uint64{720}, renonced},
+		{"base_parent", fork, []uint64{720}, func(*ImageCompleteHeaderFactV1) {}},
 		{"base_root", foreign, []uint64{0}, func(*ImageCompleteHeaderFactV1) {}},
 	} {
 		for _, height := range tc.heights {
@@ -3516,14 +3519,16 @@ func testHistoryProtectedHeaders(t *testing.T, small map[uint64]*historyStored) 
 	}
 }
 
-// testHistoryWideWork binds a header with the work of one block on 2^319-1: every byte but the first falls to zero. No legal path of 721 blocks reaches it.
+// testHistoryWideWork binds a header whose target is worth 2 on the work 2^319-1, so that every byte changes. No legal path of 721 blocks reaches it.
 func testHistoryWideWork(t *testing.T, w *historyTestWorld) {
 	c, next := &imageHistoryCheck{imageHistoryScope: new(imageHistoryScope), fact: w.facts[4]}, w.facts[5]
 	c.facts.ExpectedOriginal = ImageCompleteExpectedOriginalV1{Intent: w.intent, BaseWork: [40]byte{129}}
-	c.fact.CumulativeChainwork, next.CumulativeChainwork = [40]byte(append([]byte{127}, bytes.Repeat([]byte{255}, 39)...)), [40]byte{128}
+	next.RawHeader[76] = 127 // the target 2^255-1
+	next.Hash = sha3.Sum256(next.RawHeader[:])
+	c.fact.CumulativeChainwork, next.CumulativeChainwork = [40]byte(append([]byte{127}, bytes.Repeat([]byte{255}, 39)...)), [40]byte{0: 128, 39: 1}
 	logicalMDBXAssert(t, c.binds(5, next), "growing wide work is refused")
-	c.fact.CumulativeChainwork, next.CumulativeChainwork = next.CumulativeChainwork, c.fact.CumulativeChainwork
-	logicalMDBXAssert(t, !c.binds(5, next), "falling wide work is bound")
+	c.fact.CumulativeChainwork, next.CumulativeChainwork = next.CumulativeChainwork, [40]byte(append(c.fact.CumulativeChainwork[:32:32], 0, 0, 0, 0, 0, 0, 0, 3))
+	logicalMDBXAssert(t, !c.binds(5, next), "falling wide work is bound for its last 64 bits")
 }
 
 func testHistorySourceError(t *testing.T, w *historyTestWorld) {
@@ -3754,7 +3759,6 @@ func TestImageCompleteHistoryMDBXScope(t *testing.T) {
 	t.Run("replaced_binding", func(t *testing.T) { testHistoryReplacedBinding(t, w) })
 }
 
-// testHistoryValidatorOrder gives one call two faults and requires the earlier one, then removes it and requires the later one.
 func testHistoryValidatorOrder(t *testing.T, pruned, archive *historyTestWorld) {
 	release := historyLawError(ImageCompleteFailureContradictionV1, ImageCompleteSourceExpectedFactsV1, ImageCompleteFieldReleasePinDigestV1, nil)
 	key := historyLawError(ImageCompleteFailureContradictionV1, ImageCompleteSourceTerminalSummaryV1, ImageCompleteFieldLastKeyV1, nil)
@@ -3763,7 +3767,6 @@ func testHistoryValidatorOrder(t *testing.T, pruned, archive *historyTestWorld) 
 	changed := func(in *historyInput) { in.ExpectedOriginal.Intent.Context.ReleasePinDigest = testHashByte(0x99) }
 	cases := []historyLawCase{
 		{"release_before_last_key", func(in *historyInput) { changed(in); in.TerminalSummary.LastKey = nil }, release, "local invariant", 2},
-		{"last_key", func(in *historyInput) { in.TerminalSummary.LastKey = nil }, key, "local invariant", 3},
 		{"supply_past_64_bits", func(in *historyInput) {
 			wide, ok := new(big.Int).SetString("18446747437119276092", 10)
 			logicalMDBXAssert(t, ok && wide.Uint64() == in.TerminalSummary.AfterBaseSupply.Uint64() && !wide.IsUint64(), "wide supply = %v", wide)
@@ -3773,8 +3776,8 @@ func testHistoryValidatorOrder(t *testing.T, pruned, archive *historyTestWorld) 
 	testHistoryLawCases(t, pruned, cases)
 	testHistoryLawCases(t, archive, []historyLawCase{
 		{"release_before_short_prefix", changed, release, "local invariant", 2},
-		{"last_key_before_short_prefix", cases[1].edit, key, "local invariant", 3},
-		{"supply_before_short_prefix", cases[2].edit, supply, "local invariant", 3},
+		{"last_key_before_short_prefix", func(in *historyInput) { in.TerminalSummary.LastKey = nil }, key, "local invariant", 3},
+		{"supply_before_short_prefix", cases[1].edit, supply, "local invariant", 3},
 		{"no_supply_before_short_prefix", func(in *historyInput) { in.TerminalSummary.AfterBaseSupply = nil }, missing, "recovery artifact", 3},
 	})
 }
@@ -4298,8 +4301,7 @@ func testHistoryReceiptUse(t *testing.T, w *historyTestWorld) {
 	})
 }
 
-// testHistoryReplacedBinding changes one fact of the input, or uses the receipt, before a check and in each callback of that check.
-// The third callback is the first one on the source of the input, which the check has read by then.
+// testHistoryReplacedBinding changes a fact or uses the receipt before a check and in each of its callbacks. The third one shows that the source was read.
 func testHistoryReplacedBinding(t *testing.T, w *historyTestWorld) {
 	prior := newHistoryRead(w, historyGenerousBudget())
 	prior.accept(t, func(in *historyInput) { in.Attempt = uint64(8) }, func(_ *historyInput, receipt historyReceipt) {

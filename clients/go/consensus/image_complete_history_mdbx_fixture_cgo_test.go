@@ -1113,7 +1113,7 @@ func testHistoryFixtureBodyAllocation(t *testing.T) {
 		HeightKey ImageBaseV1 ImageCompleteErrorV1 ImageCompleteFieldV1 ImageCompleteHeaderFactV1 ImageSeedRoleV1 Initial148BlockHash Int
 		ParseInitial148HeaderBytes Payload Prefix PrefixRow Progress QualifiedHeaderAtV1 ReadAt SetBytes SourceIntent Sum256 TreeSchemaVersionValue Uint64
 		ValidateInitial148BlockBodyCommitments Value WorkFromTarget [32]byte []ImageCompleteFieldV1 []ImageCompleteFieldV1{} []ImageSeedRoleV1
-		[]ImageSeedRoleV1{} []bool []bool{} []byte{} [mdbx.Initial148HeaderBytes]byte _ bool c.below= c.damaged= c.digest= c.fact= c.failure= c.short=
+		[]ImageSeedRoleV1{} []bool []bool{} []byte{} [mdbx.Initial148HeaderBytes]byte _ bool c.below= c.carrier= c.damaged= c.digest= c.fact= c.failure= c.short=
 		c.stored= c.tree= checkpoint.EntryCount= checkpoint.Frontier= checkpoint.LastKey= checkpoint.LogicalBytes= f.below= f.status= f.value= f.want= make
 		max persistedImageCarrier row.hash= row.height= row.known= s.missed= sameHashAtHeight storedEnvelopePhaseOK surplus.ordinal=
 		validImageCheckpointFrontier validateImageCompleteOriginal validateImageCompleteStored validateImageCompleteTerminal verdict.localization=
@@ -1458,7 +1458,6 @@ func testHistoryStoredStatus(t *testing.T) {
 	}
 }
 
-// testHistoryStoredLaw stores authorities that decode and that the stored validator refuses, whatever database they name and the caller expects.
 func testHistoryStoredLaw(t *testing.T, stores ...*historyStored) {
 	const envelope, checkpoint = ImageCompleteSourceStoredEnvelopeV1, ImageCompleteSourceStoredCheckpointV1
 	payload := func(change func([]byte) []byte) func(*mdbx.TreeAuthorityV1) {
@@ -1473,6 +1472,8 @@ func testHistoryStoredLaw(t *testing.T, stores ...*historyStored) {
 			tree.SourceIntent.Payload = logicalMDBXMust(intent.Encode())
 		}
 	}
+	due, bad := [2]error{nil, errImageEntryDatabaseMismatch}, [2]error{errImageEnvelopeInvalid, errImageEnvelopeInvalid}       // of a carrier, for this and for another database
+	carriers := map[string][2][2]error{"prune_gc": {due, bad}, "other_phase": {bad, due}, "short_carrier_pending": {bad, bad}} // from a PRUNED and from an ARCHIVE store
 	for _, tc := range []struct {
 		name, disposition string
 		change            func(*mdbx.TreeAuthorityV1)
@@ -1483,8 +1484,11 @@ func testHistoryStoredLaw(t *testing.T, stores ...*historyStored) {
 		{"prune_gc", "recovery artifact", func(tree *mdbx.TreeAuthorityV1) { *tree = imageEntryPruneRecoveryEnv(tree.SourceIntent.Payload) }, envelope, ImageCompleteFieldPhaseLifecycleV1, nil},
 		{"other_phase", "recovery artifact", func(tree *mdbx.TreeAuthorityV1) {
 			*tree = imageEntryPruneRecoveryEnv(tree.SourceIntent.Payload)
-			tree.Authority.Phase, tree.Authority.Cleanup = mdbx.StoragePhaseNoneV1, nil
+			tree.Authority.Phase, tree.Authority.Cleanup, *tree.Authority.PendingTargetProfile = mdbx.StoragePhaseNoneV1, nil, mdbx.StorageProfileArchiveV1
 		}, envelope, ImageCompleteFieldPhaseLifecycleV1, nil},
+		{"short_carrier_pending", "integrity", func(tree *mdbx.TreeAuthorityV1) { *tree = imageEntryPruneRecoveryEnv(tree.SourceIntent.Payload[:463]) }, envelope, ImageCompleteFieldPhaseLifecycleV1, nil},
+		{"without_carrier_pending", "recovery artifact", func(tree *mdbx.TreeAuthorityV1) { *tree = imageEntryPruneRecoveryEnv(nil) }, envelope, ImageCompleteFieldPhaseLifecycleV1, nil},
+		{"without_carrier_stable", "recovery artifact", func(tree *mdbx.TreeAuthorityV1) { *tree = rtStable() }, envelope, ImageCompleteFieldPhaseLifecycleV1, nil},
 		{"no_count", "integrity", payload(func(raw []byte) []byte { return raw[:len(raw)-8] }), checkpoint, ImageCompleteFieldCheckpointV1, errImageCheckpointInvalid},
 		{"count_722", "integrity", count, checkpoint, ImageCompleteFieldCheckpointV1, errImageCheckpointInvalid},
 		{"hundred_bytes", "integrity", payload(func(raw []byte) []byte { return raw[:100] }), checkpoint, ImageCompleteFieldCheckpointV1, errImageCheckpointInvalid},
@@ -1503,11 +1507,11 @@ func testHistoryStoredLaw(t *testing.T, stores ...*historyStored) {
 		for i, stored := range stores {
 			for at, renamed := range []bool{false, true, false, true} {
 				t.Run(fmt.Sprintf("%s/store_%d/other_database_%t/expected_version_%d", tc.name, i, renamed, at/2), func(t *testing.T) {
-					w, disposition := stored.open(t), tc.disposition
+					w, disposition, carrier := stored.open(t), tc.disposition, carriers[tc.name][min(i, 1)][at%2]
 					if renamed {
 						w.reseal(t, historyRenamed)
 					}
-					if renamed || i > 0 { // the carrier of another database, or of ARCHIVE under pending PRUNED
+					if carrier != nil {
 						disposition = "integrity"
 					}
 					w.repack(t, tc.change)
@@ -1518,7 +1522,7 @@ func testHistoryStoredLaw(t *testing.T, stores ...*historyStored) {
 						}
 					})
 					assertHistoryLaw(t, failure, err, historyLawError(ImageCompleteFailureInvalidStoredV1, tc.source, tc.field, tc.cause), disposition)
-					logicalMDBXAssert(t, reads == historyReads{gets: [8]uint64{4}}, "reads = %+v", reads)
+					logicalMDBXAssert(t, reads == historyReads{gets: [8]uint64{4}} && any(failure.status) == any(carrier), "reads = %+v status = %v, want %v", reads, failure.status, carrier)
 					if i > 0 && tc.name != "hundred_bytes" && tc.field != ImageCompleteFieldPhaseLifecycleV1 {
 						r.assertSpent(t, historyBudget{PointReads: 4, HashBytes: 5_324, Comparisons: 5, Work: 5}, ImageCompleteHistoryObservedV1{})
 					}
@@ -1595,7 +1599,6 @@ func testHistoryDamagePriority(t *testing.T, stored *historyStored) {
 	}
 }
 
-// testHistoryOtherArchives requires the whole history of an empty image and of both replacements, which have no carrier.
 func testHistoryOtherArchives(t *testing.T) {
 	for name, spec := range map[string]historyWorldSpec{
 		"empty": {}, "economy": {count: 6, mode: ImageReplacementEconomyV1}, "retained_old": {count: 6, mode: ImageReplacementRetainedOldV1},
@@ -1766,7 +1769,6 @@ func testHistoryDamagedArtifacts(t *testing.T, small, large *historyStored) {
 	}
 }
 
-// testHistorySurplusRows adds one valid row to a target generation. The call reports it at its ordinal, before a short prefix or a receipt.
 func testHistorySurplusRows(t *testing.T, small map[uint64]*historyStored) {
 	const current, lag = ImageSeedRoleCurrentV1, ImageSeedRoleLagV1
 	single, wide := historyRowLimits(1, 1, 120, 48), historyRowLimits(64, 64, 16_384, 16_384)
@@ -2008,7 +2010,6 @@ func (w *historyTestWorld) refusedAllocation(t *testing.T, height, opened uint64
 	return least
 }
 
-// testHistoryCheckedBodyShortage stops the call at a body whose whole cost does not fit, before its first window and before its allocation.
 func testHistoryCheckedBodyShortage(t *testing.T, small, large *historyStored) {
 	for _, tc := range []struct {
 		name    string
