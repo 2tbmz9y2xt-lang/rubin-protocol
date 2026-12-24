@@ -715,7 +715,9 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
             for tag, ov, want_rt, want_co in (("go", {"PR_HEAD_SHA": head_go}, ("true", base_sha, head_go, merge_sha), head_go), ("mix", {"PR_HEAD_SHA": head_mix}, ("false", base_sha, head_mix, merge_sha), merge_sha), ("push", push_ov, ("false", "", merge_sha, merge_sha), merge_sha)):
                 _git(repo, "checkout", "--detach", "-q", merge_sha)
                 out_f = Path(td) / f"{tag}.out"
-                self.assertEqual((_run_bash(go_route_script, cwd=repo, env=_pr_route_env(td, base_sha, merge_sha, GITHUB_OUTPUT=str(out_f), **ov)).returncode, _route_tuple(_parse_kv_output(out_f)), _git(repo, "rev-parse", "HEAD")), (0, want_rt, want_co))
+                proc = _run_bash(go_route_script, cwd=repo, env=_pr_route_env(td, base_sha, merge_sha, GITHUB_OUTPUT=str(out_f), **ov))
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual((_route_tuple(_parse_kv_output(out_f)), _git(repo, "rev-parse", "HEAD")), (want_rt, want_co), proc.stderr)
 
     def test_formal_gates_classify_verified_base_and_preserve_dual(self) -> None:
         want_env = {"GO_ONLY": "${{ needs.policy.outputs.go_only }}", "BASE_SHA": "${{ needs.policy.outputs.base_sha }}", "HEAD_SHA": "${{ needs.policy.outputs.head_sha }}", "INSTALLED": "${{ needs.policy.outputs.installed }}", "REPO_FULL_NAME": "${{ github.repository }}", "EVENT_REF": "${{ github.ref }}"}
@@ -844,25 +846,35 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
         dec_f_pr = rel_subject.decide_go_route("pull_request", base_j0, j1_extra, self._repo_runner(repo), lambda p: (repo / p).exists())
         dec_f_lc = rel_subject.decide_go_route("local_candidate", base_j0, j1_extra, self._repo_runner(repo), lambda p: (repo / p).exists())
         p_ex_ci, kv_ex_ci, p_ex_cov, kv_ex_cov = self._run_push_pair(td, repo, base_j0, j1_extra, "ex_push")
-        self.assertEqual(((dec_f_pr.valid, dec_f_pr.go_only, dec_f_pr.path_count), (dec_f_lc.valid, dec_f_lc.go_only, dec_f_lc.path_count), p_ex_ci.returncode, _route_tuple(kv_ex_ci), p_ex_cov.returncode, _route_tuple(kv_ex_cov)), ((True, True, 13), (True, True, 13), 0, ("true", base_j0, j1_extra, j1_extra), 0, ("true", base_j0, j1_extra, j1_extra)))
+        self.assertEqual(p_ex_ci.returncode, 0, p_ex_ci.stderr)
+        self.assertEqual(p_ex_cov.returncode, 0, p_ex_cov.stderr)
+        self.assertEqual(((dec_f_pr.valid, dec_f_pr.go_only, dec_f_pr.path_count), (dec_f_lc.valid, dec_f_lc.go_only, dec_f_lc.path_count), _route_tuple(kv_ex_ci), _route_tuple(kv_ex_cov)), ((True, True, 13), (True, True, 13), ("true", base_j0, j1_extra, j1_extra), ("true", base_j0, j1_extra, j1_extra)))
 
     def test_push_transition(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             h = _setup_genesis_history(td)
             repo, base_j0, installed_j1, readme_j1, restored_j0 = h["repo"], str(h["base_j0"]), str(h["installed_j1"]), str(h["readme_j1"]), str(h["restored_j0"])
             p_ci, kv_ci, p_cov, kv_cov = self._run_push_pair(td, repo, base_j0, installed_j1, "two_commit")
-            self.assertEqual((p_ci.returncode, _route_tuple(kv_ci), kv_ci["genesis_changed"], kv_ci["installed"]), (0, ("true", base_j0, installed_j1, installed_j1), "false", "false"), p_ci.stderr)
-            self.assertEqual((p_cov.returncode, _route_tuple(kv_cov)), (0, ("true", base_j0, installed_j1, installed_j1)), p_cov.stderr)
+            self.assertEqual(p_ci.returncode, 0, p_ci.stderr)
+            self.assertEqual((_route_tuple(kv_ci), kv_ci["genesis_changed"], kv_ci["installed"]), (("true", base_j0, installed_j1, installed_j1), "false", "false"), p_ci.stderr)
+            self.assertEqual(p_cov.returncode, 0, p_cov.stderr)
+            self.assertEqual(_route_tuple(kv_cov), ("true", base_j0, installed_j1, installed_j1), p_cov.stderr)
             _git(repo, "checkout", "--detach", "-q", base_j0)
             one_j1 = _commit_bytes(repo, {GENESIS_G: b"package node\n// single\n", GENESIS_J: h["j1"], GENESIS_V: b"def genesis := 1\n", GENESIS_D[0]: b'{"id":"vault1"}\n', GENESIS_D[1]: b'{"id":"htlc1"}\n', GENESIS_D[2]: b'{"id":"multi1"}\n'}, "one commit j1")
             p_1ci, kv_1ci, p_1cov, kv_1cov = self._run_push_pair(td, repo, base_j0, one_j1, "one_commit")
             p_rest_ci, kv_rci, p_rest_cov, kv_rcov = self._run_push_pair(td, repo, readme_j1, restored_j0, "restore")
-            self.assertEqual((p_1ci.returncode, _route_tuple(kv_1ci), p_1cov.returncode, _route_tuple(kv_1cov), p_rest_ci.returncode, _route_tuple(kv_rci), p_rest_cov.returncode, _route_tuple(kv_rcov)), (0, ("true", base_j0, one_j1, one_j1), 0, ("true", base_j0, one_j1, one_j1), 0, ("false", "", restored_j0, restored_j0), 0, ("false", "", restored_j0, restored_j0)))
+            self.assertEqual(p_1ci.returncode, 0, p_1ci.stderr)
+            self.assertEqual(p_1cov.returncode, 0, p_1cov.stderr)
+            self.assertEqual(p_rest_ci.returncode, 0, p_rest_ci.stderr)
+            self.assertEqual(p_rest_cov.returncode, 0, p_rest_cov.stderr)
+            self.assertEqual((_route_tuple(kv_1ci), _route_tuple(kv_1cov), _route_tuple(kv_rci), _route_tuple(kv_rcov)), (("true", base_j0, one_j1, one_j1), ("true", base_j0, one_j1, one_j1), ("false", "", restored_j0, restored_j0), ("false", "", restored_j0, restored_j0)))
             _git(repo, "checkout", "--detach", "-q", base_j0)
             old_sel = _commit_bytes(repo, {"tools/ci_test_relevance.py": b"import sys; raise SystemExit(99)\n"}, "pre rollout")
             rollout_j0 = _commit_bytes(repo, {"tools/ci_test_relevance.py": SELECTOR_PATH.read_bytes()}, "rollout")
             p_r0, kv_r0, p_c0, kv_c0 = self._run_push_pair(td, repo, old_sel, rollout_j0, "rollout")
-            self.assertEqual((p_r0.returncode, _route_tuple(kv_r0), p_c0.returncode, _route_tuple(kv_c0)), (0, ("false", "", rollout_j0, rollout_j0), 0, ("false", "", rollout_j0, rollout_j0)))
+            self.assertEqual(p_r0.returncode, 0, p_r0.stderr)
+            self.assertEqual(p_c0.returncode, 0, p_c0.stderr)
+            self.assertEqual((_route_tuple(kv_r0), _route_tuple(kv_c0)), (("false", "", rollout_j0, rollout_j0), ("false", "", rollout_j0, rollout_j0)))
             self._check_extra_go_transitions(td, repo, base_j0, str(h["commit_g"]), h["j1"])
 
     def _check_committed_push_selector_bytes(self, td: str, repo: Path, installed_j1: str, obs_bin: Path, obs_log: Path) -> None:
@@ -880,7 +892,9 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
             want_raw = f"go_only={tag}\n".encode()
             self.assertEqual((len(recs), [r["argv"][-1] for r in recs], [bytes.fromhex(str(r["raw_hex"])) for r in recs]), (2, ["--main-push-route", "--main-push-route"], [want_raw, want_raw]))
             if want_ok:
-                self.assertEqual((p_ci.returncode, _route_tuple(kv_ci), p_cov.returncode, _route_tuple(kv_cov)), (0, ("true", p_sel, h_rm, h_rm), 0, ("true", p_sel, h_rm, h_rm)))
+                self.assertEqual(p_ci.returncode, 0, p_ci.stderr)
+                self.assertEqual(p_cov.returncode, 0, p_cov.stderr)
+                self.assertEqual((_route_tuple(kv_ci), _route_tuple(kv_cov)), (("true", p_sel, h_rm, h_rm), ("true", p_sel, h_rm, h_rm)))
             else:
                 self.assertEqual((p_ci.returncode != 0, kv_ci, p_cov.returncode != 0, kv_cov), (True, {}, True, {}))
 
@@ -889,8 +903,10 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
             h = _setup_genesis_history(td)
             repo, installed_j1, readme_j1 = h["repo"], str(h["installed_j1"]), str(h["readme_j1"])
             p_ci, kv_ci, p_cov, kv_cov = self._run_push_pair(td, repo, installed_j1, readme_j1, "retained")
-            self.assertEqual((p_ci.returncode, _route_tuple(kv_ci)), (0, ("true", installed_j1, readme_j1, readme_j1)), p_ci.stderr)
-            self.assertEqual((p_cov.returncode, _route_tuple(kv_cov)), (0, ("true", installed_j1, readme_j1, readme_j1)), p_cov.stderr)
+            self.assertEqual(p_ci.returncode, 0, p_ci.stderr)
+            self.assertEqual(_route_tuple(kv_ci), ("true", installed_j1, readme_j1, readme_j1), p_ci.stderr)
+            self.assertEqual(p_cov.returncode, 0, p_cov.stderr)
+            self.assertEqual(_route_tuple(kv_cov), ("true", installed_j1, readme_j1, readme_j1), p_cov.stderr)
             obs_bin, obs_log = _make_obs_python_bin(td)
             self._check_committed_push_selector_bytes(td, repo, installed_j1, obs_bin, obs_log)
             for idx, bad_bytes in enumerate((b"go_only=false\n", b"go_only=true", b"go_only=true\x00\n", b"go_only=true\n\n")):
@@ -932,7 +948,11 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
             self.assertEqual((p_uci.returncode != 0, kv_uci, p_ucov.returncode != 0, kv_ucov), (True, {}, True, {}))
             p_fci, kv_fci, p_fcov, kv_fcov = self._run_push_pair(td, repo, base_j0, installed_j1, "fork", REPO_FULL_NAME="fork/rubin-protocol")
             p_nci, kv_nci, p_ncov, kv_ncov = self._run_push_pair(td, repo, base_j0, installed_j1, "nonmain", EVENT_REF="refs/heads/topic")
-            self.assertEqual((p_fci.returncode, _route_tuple(kv_fci), p_fcov.returncode, _route_tuple(kv_fcov), p_nci.returncode, _route_tuple(kv_nci), p_ncov.returncode, _route_tuple(kv_ncov)), (0, ("false", "", installed_j1, installed_j1), 0, ("false", "", installed_j1, installed_j1), 0, ("false", "", installed_j1, installed_j1), 0, ("false", "", installed_j1, installed_j1)))
+            self.assertEqual(p_fci.returncode, 0, p_fci.stderr)
+            self.assertEqual(p_fcov.returncode, 0, p_fcov.stderr)
+            self.assertEqual(p_nci.returncode, 0, p_nci.stderr)
+            self.assertEqual(p_ncov.returncode, 0, p_ncov.stderr)
+            self.assertEqual((_route_tuple(kv_fci), _route_tuple(kv_fcov), _route_tuple(kv_nci), _route_tuple(kv_ncov)), (("false", "", installed_j1, installed_j1),) * 4)
 
     def test_push_rust_drift(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -994,7 +1014,9 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
         m_reg, m_sym = Path(td) / "push_reg.marker", Path(td) / "push_sym.marker"
         p_rci, kv_rci, p_rcov, kv_rcov = self._run_push_pair(td, repo, sym_p_reg, sym_h, "sym_p_reg", FAKE_SEL_MARKER=str(m_reg), **obs_base)
         n_after_reg = len(_read_jsonl(obs_log))
-        self.assertEqual((p_rci.returncode, _route_tuple(kv_rci), p_rcov.returncode, _route_tuple(kv_rcov), m_reg.is_file(), n_after_reg), (0, ("true", sym_p_reg, sym_h, sym_h), 0, ("true", sym_p_reg, sym_h, sym_h), True, 2), p_rci.stderr + p_rcov.stderr)
+        self.assertEqual(p_rci.returncode, 0, p_rci.stderr)
+        self.assertEqual(p_rcov.returncode, 0, p_rcov.stderr)
+        self.assertEqual((_route_tuple(kv_rci), _route_tuple(kv_rcov), m_reg.is_file(), n_after_reg), (("true", sym_p_reg, sym_h, sym_h), ("true", sym_p_reg, sym_h, sym_h), True, 2), p_rci.stderr + p_rcov.stderr)
         p_sci, kv_sci, p_scov, kv_scov = self._run_push_pair(td, repo, sym_p, sym_h, "sym_p", FAKE_SEL_MARKER=str(m_sym), **obs_base)
         self.assertEqual((p_sci.returncode != 0, kv_sci, p_scov.returncode != 0, kv_scov, m_sym.exists(), len(_read_jsonl(obs_log))), (True, {}, True, {}, False, n_after_reg))
         m_pr_reg, m_pr_sym = Path(td) / "pr_reg.marker", Path(td) / "pr_sym.marker"
@@ -1011,7 +1033,10 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
             _git(repo, "checkout", "--detach", "-q", installed_j1)
             refusing_h = _commit_bytes(repo, {"tools/ci_test_relevance.py": b"raise SystemExit(1)\n", "README.md": b"readme\nrefuse h\n"}, "refusing h")
             p_ci, kv_ci, p_cov, kv_cov = self._run_push_pair(td, repo, installed_j1, refusing_h, "h_refuses")
-            self.assertEqual((p_ci.returncode, _route_tuple(kv_ci), p_cov.returncode, _route_tuple(kv_cov)), (0, ("true", installed_j1, refusing_h, refusing_h), 0, ("true", installed_j1, refusing_h, refusing_h)), p_ci.stderr)
+            self.assertEqual(p_ci.returncode, 0, p_ci.stderr)
+            self.assertEqual(_route_tuple(kv_ci), ("true", installed_j1, refusing_h, refusing_h), p_ci.stderr)
+            self.assertEqual(p_cov.returncode, 0, p_cov.stderr)
+            self.assertEqual(_route_tuple(kv_cov), ("true", installed_j1, refusing_h, refusing_h), p_cov.stderr)
             fake_sel = (
                 b"#!/usr/bin/env python3\nimport os, pathlib\n"
                 b"m = os.environ.get('FAKE_SEL_MARKER')\n"
@@ -1153,7 +1178,9 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
             p_mp_pr, out_mp_pr = self._run_local_cli(td, repo, base_j0, with_mp, "mp_pr", event_name="pull_request")
             p_mp_lc, out_mp_lc = self._run_local_cli(td, repo, base_j0, with_mp, "mp_lc", event_name="local_candidate")
             ev_mp, ci_head_mp, p_pr_mci, kv_pr_mci, p_pr_mcov, kv_pr_mcov = self._run_pr_policy_and_cov(td, repo, base_j0, with_mp, "mp_pr_wf")
-            self.assertEqual((p_mp_ci.returncode != 0, kv_mp_ci, p_mp_cov.returncode != 0, kv_mp_cov, p_mp_pr.returncode, out_mp_pr, p_mp_lc.returncode, out_mp_lc, p_pr_mci.returncode, ci_head_mp, _route_tuple(kv_pr_mci), kv_pr_mci["installed"], p_pr_mcov.returncode, _route_tuple(kv_pr_mcov)), (True, {}, True, {}, 0, b"go_only=false\n", 0, b"go_only=false\n", 0, ev_mp, ("false", base_j0, with_mp, ev_mp), "false", 0, ("false", base_j0, with_mp, ev_mp)))
+            self.assertEqual(p_pr_mci.returncode, 0, p_pr_mci.stderr)
+            self.assertEqual(p_pr_mcov.returncode, 0, p_pr_mcov.stderr)
+            self.assertEqual((p_mp_ci.returncode != 0, kv_mp_ci, p_mp_cov.returncode != 0, kv_mp_cov, p_mp_pr.returncode, out_mp_pr, p_mp_lc.returncode, out_mp_lc, ci_head_mp, _route_tuple(kv_pr_mci), kv_pr_mci["installed"], _route_tuple(kv_pr_mcov)), (True, {}, True, {}, 0, b"go_only=false\n", 0, b"go_only=false\n", ev_mp, ("false", base_j0, with_mp, ev_mp), "false", ("false", base_j0, with_mp, ev_mp)))
 
     def test_pr_genesis_policy(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1162,22 +1189,27 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
             _git(repo, "checkout", "--detach", "-q", base_j0)
             gj_h = _commit_bytes(repo, {GENESIS_G: b"package node\n// gj\n", GENESIS_J: j1}, "gj only")
             ev_gj, ci_h_gj, p_ci, kv_ci, p_cov, kv_cov = self._run_pr_policy_and_cov(td, repo, base_j0, gj_h, "gj")
-            self.assertEqual((p_ci.returncode, ci_h_gj, kv_ci["genesis_changed"], kv_ci["installed"], _route_tuple(kv_ci), p_cov.returncode, _route_tuple(kv_cov)), (0, gj_h, "true", "false", ("true", base_j0, gj_h, ev_gj), 0, ("true", base_j0, gj_h, ev_gj)), p_ci.stderr)
+            self.assertEqual(p_ci.returncode, 0, p_ci.stderr)
+            self.assertEqual(p_cov.returncode, 0, p_cov.stderr)
+            self.assertEqual((ci_h_gj, kv_ci["genesis_changed"], kv_ci["installed"], _route_tuple(kv_ci), _route_tuple(kv_cov)), (gj_h, "true", "false", ("true", base_j0, gj_h, ev_gj), ("true", base_j0, gj_h, ev_gj)), p_ci.stderr)
             _git(repo, "checkout", "--detach", "-q", gj_h)
             gates, obs = self._run_observed_gates(td, repo, kv_ci, event_name="pull_request", base_sha=base_j0, head_sha=gj_h)
+            self.assertEqual(len(obs), 3)
             self.assertEqual((gates["test"], gates["formal"], gates["formal_refinement"], [r["event"] for r in obs], [r["argv"][1:] for r in obs], [r["head_oid"] for r in obs], obs[0]["test_base"], obs[1]["base_ref_oid"], obs[2]["base_ref_oid"]), ((0, b"run_test=true\n"), (0, b"run_formal=true\n"), (0, b"run_formal=true\n"), ["pull_request"] * 3, [[], ["--job", "formal"], ["--job", "formal_refinement"]], [gj_h] * 3, base_j0, base_j0, base_j0))
             p_lc, out_lc = self._run_local_cli(td, repo, base_j0, gj_h, "gj_lc")
             meta_gj = {"GO_ONLY": "true", "BASE_SHA": base_j0, "HEAD_SHA": gj_h, "EVENT_SHA": ev_gj, "RUN_ID": "82001", "RUN_ATTEMPT": "1"}
             p_val = _run_bash(self.validator_script, cwd=repo, env=_build_validator_env(self.doc, repo, meta_gj, go_only=True, run_formal=True, run_test=True, genesis_changed=True))
             ev_full, ci_h_full, p_fci, kv_fci, _, _ = self._run_pr_policy_and_cov(td, repo, base_j0, installed_j1, "gjvd")
+            self.assertEqual(p_fci.returncode, 0, p_fci.stderr)
             _git(repo, "checkout", "--detach", "-q", installed_j1)
             f_gates, _ = self._run_observed_gates(td, repo, kv_fci, event_name="pull_request", base_sha=base_j0, head_sha=installed_j1)
             ev_g, ci_h_g, p_gci, kv_gci, _, _ = self._run_pr_policy_and_cov(td, repo, base_j0, str(h["commit_g"]), "g_only")
+            self.assertEqual(p_gci.returncode, 0, p_gci.stderr)
             _git(repo, "checkout", "--detach", "-q", str(h["commit_g"]))
             g_gates, _ = self._run_observed_gates(td, repo, kv_gci, event_name="pull_request", base_sha=base_j0, head_sha=str(h["commit_g"]))
             meta_g = {"GO_ONLY": "true", "BASE_SHA": base_j0, "HEAD_SHA": str(h["commit_g"]), "EVENT_SHA": ev_g, "RUN_ID": "82009", "RUN_ATTEMPT": "1"}
             p_g_val = _run_bash(self.validator_script, cwd=repo, env=_build_validator_env(self.doc, repo, meta_g, go_only=True, run_formal=False, run_test=True, genesis_changed=False))
-            self.assertEqual((p_lc.returncode, out_lc, p_val.returncode, p_fci.returncode, ci_h_full, kv_fci["genesis_changed"], kv_fci["installed"], f_gates["formal"], f_gates["formal_refinement"], p_gci.returncode, ci_h_g, kv_gci["genesis_changed"], g_gates["formal"], g_gates["formal_refinement"], p_g_val.returncode, ev_full != installed_j1), (0, b"go_only=true\n", 0, 0, installed_j1, "true", "false", (0, b"run_formal=true\n"), (0, b"run_formal=true\n"), 0, str(h["commit_g"]), "false", (0, b"run_formal=false\n"), (0, b"run_formal=false\n"), 0, True))
+            self.assertEqual((p_lc.returncode, out_lc, p_val.returncode, ci_h_full, kv_fci["genesis_changed"], kv_fci["installed"], f_gates["formal"], f_gates["formal_refinement"], ci_h_g, kv_gci["genesis_changed"], g_gates["formal"], g_gates["formal_refinement"], p_g_val.returncode, ev_full != installed_j1), (0, b"go_only=true\n", 0, installed_j1, "true", "false", (0, b"run_formal=true\n"), (0, b"run_formal=true\n"), str(h["commit_g"]), "false", (0, b"run_formal=false\n"), (0, b"run_formal=false\n"), 0, True))
             git_bin, diff_log, real_git = Path(td) / "gbin", Path(td) / "jdiff.log", shutil.which("git")
             _write_exec(git_bin / "git", f'#!/usr/bin/env bash\nif [[ "${{1:-}}" == "diff" && "${{2:-}}" == "--quiet" && "$*" == *"{GENESIS_J}"* ]]; then printf "%s\\n" "$*" >> "{diff_log}"; exit 128; fi\nexec "{real_git}" "$@"\n')
             _git(repo, "checkout", "--detach", "-q", ev_gj)
@@ -1245,11 +1277,26 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
                 _git(repo, "checkout", "--detach", "-q", c_base)
                 h_c = _commit_bytes(repo, files, f"j0 {c_tag} {s_tag}")
                 ev_c, ci_h_c, p_cci, kv_cci, p_ccov, kv_ccov = self._run_pr_policy_and_cov(td, repo, c_base, h_c, f"j0_{c_tag}_{s_tag}")
+                self.assertEqual(p_cci.returncode, 0, p_cci.stderr)
+                self.assertEqual(p_ccov.returncode, 0, p_ccov.stderr)
                 _git(repo, "checkout", "--detach", "-q", ev_c)
                 g_c, _ = self._run_observed_gates(td, repo, kv_cci, event_name="pull_request", base_sha=c_base, head_sha=h_c)
                 meta_c = {"GO_ONLY": "false", "BASE_SHA": c_base, "HEAD_SHA": h_c, "EVENT_SHA": ev_c, "RUN_ID": "82100", "RUN_ATTEMPT": "1"}
                 p_vc = _run_bash(self.validator_script, cwd=repo, env=_build_validator_env(self.doc, repo, meta_c, go_only=False, run_formal_job=True, run_refinement_job=False, run_test=want_test, installed=False))
-                self.assertEqual((p_cci.returncode, ci_h_c, _route_tuple(kv_cci), kv_cci["installed"], p_ccov.returncode, _route_tuple(kv_ccov), (g_c["test"][1], g_c["formal"][1], g_c["formal_refinement"][1]), p_vc.returncode), (0, ev_c, ("false", c_base, h_c, ev_c), "false", 0, ("false", c_base, h_c, ev_c), want_raw, 0), p_vc.stderr)
+                self.assertEqual((ci_h_c, _route_tuple(kv_cci), kv_cci["installed"], _route_tuple(kv_ccov), (g_c["test"], g_c["formal"], g_c["formal_refinement"]), p_vc.returncode), (ev_c, ("false", c_base, h_c, ev_c), "false", ("false", c_base, h_c, ev_c), tuple((0, r) for r in want_raw), 0), p_vc.stderr)
+
+    def _check_installed_pr_gates_and_validator(self, td: str, repo: Path, base_sha: str, head_sha: str, ev_sha: str, kv_ci: dict[str, str], want_raw: tuple[bytes, bytes, bytes], run_id: str, tag: str) -> None:
+        _git(repo, "checkout", "--detach", "-q", head_sha)
+        gates, obs = self._run_observed_gates(td, repo, kv_ci, event_name="pull_request", base_sha=base_sha, head_sha=head_sha)
+        self.assertEqual(gates, {"test": (0, b"run_test=true\n"), "formal": (0, b"run_formal=true\n"), "formal_refinement": (0, b"run_formal=true\n")}, tag)
+        self.assertEqual(len(obs), 3, tag)
+        got_calls = [(r["event"], r["argv"], r["head_oid"], r["rc"]) for r in obs]
+        want_calls = [("pull_request", ["tools/ci_test_relevance.py"], head_sha, 0), ("pull_request", ["tools/ci_formal_relevance.py", "--job", "formal"], head_sha, 0), ("pull_request", ["tools/ci_formal_relevance.py", "--job", "formal_refinement"], head_sha, 0)]
+        got_raw = (bytes.fromhex(str(obs[0]["raw_hex"])), bytes.fromhex(str(obs[1]["raw_hex"])), bytes.fromhex(str(obs[2]["raw_hex"])))
+        self.assertEqual((got_calls, obs[0]["test_base"], obs[1]["base_ref_oid"], obs[2]["base_ref_oid"], got_raw), (want_calls, base_sha, base_sha, base_sha, want_raw), tag)
+        meta = {"GO_ONLY": "true", "BASE_SHA": base_sha, "HEAD_SHA": head_sha, "EVENT_SHA": ev_sha, "RUN_ID": run_id, "RUN_ATTEMPT": "1"}
+        p_v = _run_bash(self.validator_script, cwd=repo, env=_build_validator_env(self.doc, repo, meta, go_only=True, run_formal=True, run_test=True, installed=True))
+        self.assertEqual((p_v.returncode, "validator gate passed" in p_v.stdout), (0, True), f"{tag}: {p_v.stderr}")
 
     def test_installed_pr(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1263,26 +1310,38 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
             self.assertTrue(dec_pr.go_only)
             self.assertEqual(dec_pr.path_count, 2)
             ev_r, ci_h_r, p_ci, kv_ci, p_cov, kv_cov = self._run_pr_policy_and_cov(td, repo, installed_j1, h_readme, "inst_readme")
-            self.assertEqual((p_ci.returncode, ci_h_r, _route_tuple(kv_ci), kv_ci["installed"], kv_ci["genesis_changed"], p_cov.returncode, _route_tuple(kv_cov)), (0, h_readme, ("true", installed_j1, h_readme, ev_r), "true", "false", 0, ("true", installed_j1, h_readme, ev_r)), p_ci.stderr)
-            _git(repo, "checkout", "--detach", "-q", h_readme)
-            meta_r = {"GO_ONLY": "true", "BASE_SHA": installed_j1, "HEAD_SHA": h_readme, "EVENT_SHA": ev_r, "RUN_ID": "82101", "RUN_ATTEMPT": "1"}
-            p_vr = _run_bash(self.validator_script, cwd=repo, env=_build_validator_env(self.doc, repo, meta_r, go_only=True, run_formal=True, run_test=True, installed=True))
+            self.assertEqual(p_ci.returncode, 0, p_ci.stderr)
+            self.assertEqual(p_cov.returncode, 0, p_cov.stderr)
+            self.assertEqual((ci_h_r, _route_tuple(kv_ci), kv_ci["installed"], kv_ci["genesis_changed"], _route_tuple(kv_cov)), (h_readme, ("true", installed_j1, h_readme, ev_r), "true", "false", ("true", installed_j1, h_readme, ev_r)), p_ci.stderr)
+            self._check_installed_pr_gates_and_validator(td, repo, installed_j1, h_readme, ev_r, kv_ci, (b"run_test=false\n", b"run_formal=true\n", b"run_formal=false\n"), "82101", "readme")
             cql_out, dep_out = Path(td) / "cql.out", Path(td) / "dep.out"
             _git(repo, "checkout", "--detach", "-q", ev_r)
             p_cql = _run_bash(_step_by_id(self.codeql_doc, "classify", "go_route")["run"], cwd=repo, env=_pr_route_env(td, installed_j1, ev_r, PR_HEAD_SHA=h_readme, GITHUB_OUTPUT=str(cql_out)))
             p_dep = _run_bash(_step_by_id(self.depsub_doc, "dependency-submission", "go_route")["run"], cwd=repo, env=_pr_route_env(td, installed_j1, ev_r, PR_HEAD_SHA=h_readme, PR_HEAD_REF="feat-readme", GITHUB_OUTPUT=str(dep_out)))
-            kv_dep = _parse_kv_output(dep_out)
-            self.assertEqual((p_vr.returncode, p_cql.returncode, _route_tuple(_parse_kv_output(cql_out)), _parse_codeql_matrix(_parse_kv_output(cql_out)["matrix"]), p_dep.returncode, kv_dep["detectors_categories"], kv_dep["snapshot_sha"], kv_dep["snapshot_ref"]), (0, 0, ("true", installed_j1, h_readme, ev_r), _expected_codeql_matrix(), 0, "GoMod", h_readme, "refs/heads/feat-readme"))
-            for tag, files in (("tool", {"tools/check_formal_coverage.py": b"print('v2')\n"}), ("g", {GENESIS_G: b"package node\n// g2\n"}), ("v", {GENESIS_V: b"def genesis := 2\n"}), ("gr", {GENESIS_G: b"package node\n// gr\n", "README.md": b"readme\ngr\n"})):
+            self.assertEqual(p_cql.returncode, 0, p_cql.stderr)
+            self.assertEqual(p_dep.returncode, 0, p_dep.stderr)
+            kv_cql, kv_dep = _parse_kv_output(cql_out), _parse_kv_output(dep_out)
+            self.assertEqual((_route_tuple(kv_cql), _parse_codeql_matrix(kv_cql["matrix"]), kv_dep["detectors_categories"], kv_dep["snapshot_sha"], kv_dep["snapshot_ref"]), (("true", installed_j1, h_readme, ev_r), _expected_codeql_matrix(), "GoMod", h_readme, "refs/heads/feat-readme"))
+            cases = (
+                ("tool", {"tools/check_formal_coverage.py": b"print('v2')\n"}, (b"run_test=true\n", b"run_formal=true\n", b"run_formal=false\n"), "82102"),
+                ("g", {GENESIS_G: b"package node\n// g2\n"}, (b"run_test=true\n", b"run_formal=false\n", b"run_formal=false\n"), "82103"),
+                ("v", {GENESIS_V: b"def genesis := 2\n"}, (b"run_test=false\n", b"run_formal=true\n", b"run_formal=true\n"), "82104"),
+                ("gr", {GENESIS_G: b"package node\n// gr\n", "README.md": b"readme\ngr\n"}, (b"run_test=true\n", b"run_formal=true\n", b"run_formal=false\n"), "82105"),
+            )
+            for tag, files, want_raw, run_id in cases:
                 _git(repo, "checkout", "--detach", "-q", installed_j1)
                 h_b = _commit_bytes(repo, files, f"inst {tag}")
                 ev_b, ci_h_b, p_bci, kv_bci, p_bcov, kv_bcov = self._run_pr_policy_and_cov(td, repo, installed_j1, h_b, f"inst_{tag}")
-                self.assertEqual((p_bci.returncode, ci_h_b, _route_tuple(kv_bci), kv_bci["installed"], p_bcov.returncode, _route_tuple(kv_bcov)), (0, h_b, ("true", installed_j1, h_b, ev_b), "true", 0, ("true", installed_j1, h_b, ev_b)))
+                self.assertEqual(p_bci.returncode, 0, f"{tag}: {p_bci.stderr}")
+                self.assertEqual(p_bcov.returncode, 0, f"{tag}: {p_bcov.stderr}")
+                self.assertEqual((ci_h_b, _route_tuple(kv_bci), kv_bci["installed"], kv_bci["genesis_changed"], _route_tuple(kv_bcov)), (h_b, ("true", installed_j1, h_b, ev_b), "true", "false", ("true", installed_j1, h_b, ev_b)), tag)
+                self._check_installed_pr_gates_and_validator(td, repo, installed_j1, h_b, ev_b, kv_bci, want_raw, run_id, tag)
                 if tag == "gr":
                     perf_out = Path(td) / "perf_gr.out"
                     _git(repo, "checkout", "--detach", "-q", ev_b)
                     p_perf = _run_bash(_step_by_id(self.perf_doc, "runtime-perf", "go_route")["run"], cwd=repo, env=_pr_route_env(td, installed_j1, ev_b, PR_HEAD_SHA=h_b, GITHUB_OUTPUT=str(perf_out)))
-                    self.assertEqual((p_perf.returncode, _route_tuple(_parse_kv_output(perf_out)), _git(repo, "rev-parse", "HEAD")), (0, ("true", installed_j1, h_b, ev_b), h_b))
+                    self.assertEqual(p_perf.returncode, 0, p_perf.stderr)
+                    self.assertEqual((_route_tuple(_parse_kv_output(perf_out)), _git(repo, "rev-parse", "HEAD")), (("true", installed_j1, h_b, ev_b), h_b))
             self._check_j0_pr_controls(td, repo, base_j0, restored_j0)
 
     def test_installed_local(self) -> None:
@@ -1320,6 +1379,7 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
             self.assertEqual(p_ci.returncode, 0, p_ci.stderr)
             _git(repo, "checkout", "--detach", "-q", readme_j1)
             gates, obs = self._run_observed_gates(td, repo, kv_ci, event_name="pull_request", base_sha=installed_j1, head_sha=readme_j1)
+            self.assertEqual(len(obs), 3)
             self.assertEqual((gates["test"], bytes.fromhex(str(obs[0]["raw_hex"])), obs[0]["argv"][1:], obs[0]["head_oid"], obs[0]["test_base"]), ((0, b"run_test=true\n"), b"run_test=false\n", [], readme_j1, installed_j1))
 
     def test_installed_formal(self) -> None:
@@ -1332,6 +1392,7 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
             self.assertEqual(p_ci.returncode, 0, p_ci.stderr)
             _git(repo, "checkout", "--detach", "-q", h_g)
             gates, obs = self._run_observed_gates(td, repo, kv_ci, event_name="pull_request", base_sha=installed_j1, head_sha=h_g)
+            self.assertEqual(len(obs), 3)
             self.assertEqual((gates["formal"], bytes.fromhex(str(obs[1]["raw_hex"])), obs[1]["argv"][1:], obs[1]["head_oid"], obs[1]["base_ref_oid"]), ((0, b"run_formal=true\n"), b"run_formal=false\n", ["--job", "formal"], h_g, installed_j1))
 
     def test_installed_refinement(self) -> None:
@@ -1342,6 +1403,7 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
             self.assertEqual(p_ci.returncode, 0, p_ci.stderr)
             _git(repo, "checkout", "--detach", "-q", readme_j1)
             gates, obs = self._run_observed_gates(td, repo, kv_ci, event_name="pull_request", base_sha=installed_j1, head_sha=readme_j1)
+            self.assertEqual(len(obs), 3)
             self.assertEqual((gates["formal_refinement"], bytes.fromhex(str(obs[2]["raw_hex"])), obs[2]["argv"][1:], obs[2]["head_oid"], obs[2]["base_ref_oid"]), ((0, b"run_formal=true\n"), b"run_formal=false\n", ["--job", "formal_refinement"], readme_j1, installed_j1))
 
     def test_installed_validator_formal(self) -> None:
@@ -1392,14 +1454,17 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
             _git(repo, "checkout", "--detach", "-q", installed_j1)
             h_refuse = _commit_bytes(repo, {"tools/ci_test_relevance.py": b"raise SystemExit(1)\n", "README.md": b"readme\nrefuse\n"}, "h refuse")
             ev_hr, _, p_hr, kv_hr, p_hr_cov, kv_hr_cov = self._run_pr_policy_and_cov(td, repo, installed_j1, h_refuse, "inst_ref")
-            self.assertEqual((p_hr.returncode, _route_tuple(kv_hr), p_hr_cov.returncode, _route_tuple(kv_hr_cov)), (0, ("true", installed_j1, h_refuse, ev_hr), 0, ("true", installed_j1, h_refuse, ev_hr)))
+            self.assertEqual(p_hr.returncode, 0, p_hr.stderr)
+            self.assertEqual(p_hr_cov.returncode, 0, p_hr_cov.stderr)
+            self.assertEqual((_route_tuple(kv_hr), _route_tuple(kv_hr_cov)), (("true", installed_j1, h_refuse, ev_hr), ("true", installed_j1, h_refuse, ev_hr)))
             _git(repo, "checkout", "--detach", "-q", installed_j1)
             fake_sel = b"#!/usr/bin/env python3\nimport os, pathlib\npathlib.Path(os.environ['GITHUB_OUTPUT']).write_text('go_only=true\\n', encoding='utf-8')\n"
             h_rust_acc = _commit_bytes(repo, {"tools/ci_test_relevance.py": fake_sel, RUST_TARGET_SCHED: (repo / RUST_TARGET_SCHED).read_bytes() + b"\n"}, "h accept bad r")
             _, _, p_ra, kv_ra, p_ra_cov, kv_ra_cov = self._run_pr_policy_and_cov(td, repo, installed_j1, h_rust_acc, "inst_ra")
             ev_fk, _, p_fk, kv_fk, p_fk_cov, kv_fk_cov = self._run_pr_policy_and_cov(td, repo, installed_j1, readme_j1, "inst_fk", PR_HEAD_REPO="fork/rubin-protocol")
             ev_nm, _, p_nm, kv_nm, p_nm_cov, kv_nm_cov = self._run_pr_policy_and_cov(td, repo, installed_j1, readme_j1, "inst_nm", PR_BASE_REF="dev")
-            self.assertEqual((p_ra.returncode != 0, kv_ra, p_ra_cov.returncode != 0, kv_ra_cov, p_fk.returncode, kv_fk["go_only"], kv_fk["installed"], p_fk_cov.returncode, kv_fk_cov["go_only"], p_nm.returncode, kv_nm["go_only"], kv_nm["installed"], p_nm_cov.returncode, kv_nm_cov["go_only"], ev_fk != readme_j1, ev_nm != readme_j1), (True, {}, True, {}, 0, "false", "false", 0, "false", 0, "false", "false", 0, "false", True, True))
+            self.assertEqual((p_fk.returncode, p_fk_cov.returncode, p_nm.returncode, p_nm_cov.returncode), (0, 0, 0, 0), p_fk.stderr + p_fk_cov.stderr + p_nm.stderr + p_nm_cov.stderr)
+            self.assertEqual((p_ra.returncode != 0, kv_ra, p_ra_cov.returncode != 0, kv_ra_cov, kv_fk["go_only"], kv_fk["installed"], kv_fk_cov["go_only"], kv_nm["go_only"], kv_nm["installed"], kv_nm_cov["go_only"], ev_fk != readme_j1, ev_nm != readme_j1), (True, {}, True, {}, "false", "false", "false", "false", "false", "false", True, True))
 
     def _check_installed_rust_and_lookup_faults(self, td: str, repo: Path, base_j0: str, installed_j1: str, h_g: str) -> None:
         _git(repo, "checkout", "--detach", "-q", installed_j1)
@@ -1476,7 +1541,11 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
             p_glc, out_glc = self._run_local_cli(td, repo, installed_j1, go_copy, "gc_lc", event_name="local_candidate")
             ev_g, ci_h_g, p_gci, kv_gci, p_gcov, kv_gcov = self._run_pr_policy_and_cov(td, repo, installed_j1, go_copy, "gc_wf")
             p_gpci, kv_gpci, p_gpcov, kv_gpcov = self._run_push_pair(td, repo, installed_j1, go_copy, "gc_push")
-            self.assertEqual((p_gpr.returncode, out_gpr, p_glc.returncode, out_glc, p_gci.returncode, ci_h_g, _route_tuple(kv_gci), p_gcov.returncode, _route_tuple(kv_gcov), p_gpci.returncode, _route_tuple(kv_gpci), p_gpcov.returncode, _route_tuple(kv_gpcov)), (0, b"go_only=true\n", 0, b"go_only=true\n", 0, go_copy, ("true", installed_j1, go_copy, ev_g), 0, ("true", installed_j1, go_copy, ev_g), 0, ("true", installed_j1, go_copy, go_copy), 0, ("true", installed_j1, go_copy, go_copy)))
+            self.assertEqual(p_gci.returncode, 0, p_gci.stderr)
+            self.assertEqual(p_gcov.returncode, 0, p_gcov.stderr)
+            self.assertEqual(p_gpci.returncode, 0, p_gpci.stderr)
+            self.assertEqual(p_gpcov.returncode, 0, p_gpcov.stderr)
+            self.assertEqual((p_gpr.returncode, out_gpr, p_glc.returncode, out_glc, ci_h_g, _route_tuple(kv_gci), _route_tuple(kv_gcov), _route_tuple(kv_gpci), _route_tuple(kv_gpcov)), (0, b"go_only=true\n", 0, b"go_only=true\n", go_copy, ("true", installed_j1, go_copy, ev_g), ("true", installed_j1, go_copy, ev_g), ("true", installed_j1, go_copy, go_copy), ("true", installed_j1, go_copy, go_copy)))
 
     def test_nightly_route(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1499,15 +1568,18 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
             self.assertEqual(_step_by_name(self.fips_doc, "fips-only-smoke", "Upload FIPS-only nightly artifacts").get("if"), "always()")
             _git(repo, "checkout", "--detach", "-q", readme_j1)
             p_rm, c_rm = self._run_fips_case(td, repo, readme_j1, event_name="workflow_dispatch")
-            self.assertEqual((p_rm.returncode, c_rm[3]["argv"][:5]), (0, ["--go", "--", "python3", "conformance/runner/run_cv_bundle.py", "--go-only"]))
+            self.assertEqual((p_rm.returncode, len(c_rm)), (0, 4), p_rm.stderr + p_rm.stdout)
+            self.assertEqual(c_rm[3]["argv"][:5], ["--go", "--", "python3", "conformance/runner/run_cv_bundle.py", "--go-only"])
             _git(repo, "branch", "-f", "j1-head", installed_j1)
             shallow = Path(td) / "shallow"
             _git(Path(td), "clone", "--depth", "1", "--branch", "j1-head", f"file://{repo}", str(shallow))
             p_sh, c_sh = self._run_fips_case(td, shallow, installed_j1, event_name="schedule")
-            self.assertEqual((_git(shallow, "rev-list", "--count", "HEAD"), p_sh.returncode, c_sh[3]["argv"][4]), ("1", 0, "--go-only"))
+            self.assertEqual((p_sh.returncode, len(c_sh)), (0, 4), p_sh.stderr + p_sh.stdout)
+            self.assertEqual((_git(shallow, "rev-list", "--count", "HEAD"), c_sh[3]["argv"][4]), ("1", "--go-only"))
             p_fk, c_fk = self._run_fips_case(td, repo, readme_j1, event_name="workflow_dispatch", repo_name="fork/rubin-protocol", extra_env={"RUBIN_GO_ONLY": "1"})
             p_nm, c_nm = self._run_fips_case(td, repo, readme_j1, event_name="workflow_dispatch", ref="refs/heads/topic", extra_env={"RUBIN_GO_ONLY": "1"})
-            self.assertEqual((p_fk.returncode, "--go-only" in c_fk[3]["argv"], p_nm.returncode, "--go-only" in c_nm[3]["argv"]), (0, False, 0, False))
+            self.assertEqual((p_fk.returncode, len(c_fk), p_nm.returncode, len(c_nm)), (0, 4, 0, 4), p_fk.stderr + p_nm.stderr)
+            self.assertEqual(("--go-only" in c_fk[3]["argv"], "--go-only" in c_nm[3]["argv"]), (False, False))
 
     def test_nightly_selection(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1515,7 +1587,7 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
             repo, installed_j1 = h["repo"], str(h["installed_j1"])
             _git(repo, "checkout", "--detach", "-q", installed_j1)
             proc, calls = self._run_fips_case(td, repo, installed_j1, event_name="schedule")
-            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            self.assertEqual((proc.returncode, len(calls)), (0, 4), proc.stderr + proc.stdout)
             self.assertEqual(calls[3]["argv"][-4:], ["--only-gates", "CV-SIG", "CV-HTLC", "CV-HTLC-ORDERING"])
 
     def _assert_fips_go_calls_and_logs(self, repo: Path, calls: list[dict[str, object]], label: str) -> None:
@@ -1573,6 +1645,30 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
                 self._assert_fips_go_calls_and_logs(repo, calls, tamper)
                 stab = json.loads((repo / "artifacts/fips-nightly/stability.json").read_text(encoding="utf-8"), parse_constant=_parse_finite, parse_float=_parse_finite)
                 self.assertEqual((proc.returncode, stab["lane_success"]), (1, 0), tamper)
+            real_date = shutil.which("date")
+            if real_date is None:
+                self.fail("date executable not found on PATH")
+            no_lf_bin = Path(td) / "no_lf_bin"
+            want_status = "".join(f"{n}\t0\n" for n in FIPS_CHECK_NAMES).encode("ascii")
+            date_lines = (
+                f"#!{sys.executable}",
+                "import os, pathlib, sys",
+                'st = pathlib.Path("artifacts/fips-nightly/status.tsv")',
+                "raw = st.read_bytes()",
+                f"want = {want_status!r}",
+                'if raw != want or not raw.endswith(b"conformance_sig_lane\\t0\\n"):',
+                '    sys.stderr.write(f"unexpected status.tsv: {raw!r}\\n")',
+                "    raise SystemExit(2)",
+                'st.write_bytes(raw[:-2] + b"07")',
+                f"os.execv({real_date!r}, [{real_date!r}, *sys.argv[1:]])",
+            )
+            _write_exec(no_lf_bin / "date", "\n".join(date_lines) + "\n")
+            proc, calls = self._run_fips_case(td, repo, installed_j1, extra_env={"PATH": f"{no_lf_bin}:{os.environ['PATH']}"})
+            self._assert_fips_go_calls_and_logs(repo, calls, "no_lf")
+            self.assertEqual((repo / "artifacts/fips-nightly/status.tsv").read_bytes(), want_status[:-2] + b"07", "no_lf")
+            stab = json.loads((repo / "artifacts/fips-nightly/stability.json").read_text(encoding="utf-8"), object_pairs_hook=_unique_json_pairs, parse_constant=_parse_finite, parse_float=_parse_finite)
+            triage = (repo / "artifacts/fips-nightly/triage.md").read_text(encoding="utf-8")
+            self.assertEqual((proc.returncode, stab["checks_total"], stab["checks_passed"], stab["checks_failed"], stab["lane_success"], "status.tsv framing error" in triage), (1, 4, 0, 4, 0, True), "no_lf")
 
     def test_nightly_rollback(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1581,7 +1677,8 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
             for sha, ev in ((restored_j0, "schedule"), (restored_j0, "workflow_dispatch"), (base_j0, "schedule")):
                 _git(repo, "checkout", "--detach", "-q", sha)
                 proc, calls = self._run_fips_case(td, repo, sha, event_name=ev, extra_env={"RUBIN_GO_ONLY": "1"})
-                self.assertEqual((proc.returncode, calls[3]["argv"]), (0, ["--", "python3", "conformance/runner/run_cv_bundle.py", "--only-gates", "CV-SIG", "CV-HTLC", "CV-HTLC-ORDERING"]), proc.stderr + proc.stdout)
+                self.assertEqual((proc.returncode, len(calls)), (0, 4), proc.stderr + proc.stdout)
+                self.assertEqual(calls[3]["argv"], ["--", "python3", "conformance/runner/run_cv_bundle.py", "--only-gates", "CV-SIG", "CV-HTLC", "CV-HTLC-ORDERING"], proc.stderr + proc.stdout)
 
     def test_nightly_tree(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1590,13 +1687,13 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
             _git(repo, "checkout", "--detach", "-q", installed_j1)
             bad_r = _commit_bytes(repo, {RUST_TARGET_SCHED: (repo / RUST_TARGET_SCHED).read_bytes() + b"\n"}, "bad r")
             p_r, c_r = self._run_fips_case(td, repo, bad_r)
-            self.assertEqual((p_r.returncode != 0, c_r), (True, []))
+            self.assertEqual((p_r.returncode != 0, c_r, (repo / "artifacts").exists()), (True, [], False))
             for label, fn in (("rm_j", lambda: (_git(repo, "rm", "-q", GENESIS_J), _git(repo, "commit", "-m", "rm j"))), ("unk_j", lambda: _commit_bytes(repo, {GENESIS_J: j1[:-1] + b" \n"}, "unk j")), ("sym_j", lambda: _commit_symlink(repo, GENESIS_J, "other.json", "sym j")), ("mode_j1", lambda: _commit_mode_change(repo, GENESIS_J, "100755", "j1 755"))):
                 _git(repo, "checkout", "--detach", "-q", installed_j1)
                 fn()
                 bh = _git(repo, "rev-parse", "HEAD")
                 pb, cb = self._run_fips_case(td, repo, bh)
-                self.assertEqual((pb.returncode != 0, cb), (True, []), label)
+                self.assertEqual((pb.returncode != 0, cb, (repo / "artifacts").exists()), (True, [], False), label)
             obs_bin, obs_log = _make_obs_python_bin(td)
             obs_log.write_text("", encoding="utf-8")
             _git(repo, "checkout", "--detach", "-q", installed_j1)
@@ -1613,16 +1710,17 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
             n_after_reg = len(_read_jsonl(obs_log))
             sym_sel = _commit_mode_change(repo, "tools/ci_test_relevance.py", "120000", "sym fake")
             p_sym, c_sym = self._run_fips_case(td, repo, sym_sel, extra_env={**obs_env, "FAKE_SEL_MARKER": str(m_sym)})
-            self.assertEqual((p_reg.returncode, "--go-only" in c_reg[3]["argv"], m_reg.is_file(), n_after_reg, p_sym.returncode != 0, c_sym, m_sym.exists(), len(_read_jsonl(obs_log))), (0, True, True, 1, True, [], False, n_after_reg))
+            self.assertEqual((p_reg.returncode, len(c_reg)), (0, 4), p_reg.stderr + p_reg.stdout)
+            self.assertEqual(("--go-only" in c_reg[3]["argv"], m_reg.is_file(), n_after_reg, p_sym.returncode != 0, c_sym, m_sym.exists(), len(_read_jsonl(obs_log)), (repo / "artifacts").exists()), (True, True, 1, True, [], False, n_after_reg, False))
             _git(repo, "checkout", "--detach", "-q", installed_j1)
             for raw, rc in ((b"go_only=true\x00\n", "0"), (b"go_only=true", "0"), (b"go_only=true\n", "1")):
                 before_o = len(_read_jsonl(obs_log))
                 p_o, c_o = self._run_fips_case(td, repo, installed_j1, extra_env={**obs_env, "OBS_INJECT_BYTES_HEX": raw.hex(), "OBS_INJECT_RC": rc})
-                self.assertEqual((p_o.returncode != 0, c_o, len(_read_jsonl(obs_log)) - before_o), (True, [], 1))
+                self.assertEqual((p_o.returncode != 0, c_o, len(_read_jsonl(obs_log)) - before_o, (repo / "artifacts").exists()), (True, [], 1, False))
             fail_git = Path(td) / "fail_fips_git"
             _write_exec(fail_git / "git", f'#!/usr/bin/env bash\nif [[ "${{1:-}}" == "ls-tree" && "${{5:-}}" == "{GENESIS_J}" ]]; then exit 128; fi\nexec "{shutil.which("git")}" "$@"\n')
             p_fg, c_fg = self._run_fips_case(td, repo, installed_j1, extra_env={"PATH": f"{fail_git}:{os.environ['PATH']}"})
-            self.assertEqual((p_fg.returncode != 0, c_fg), (True, []))
+            self.assertEqual((p_fg.returncode != 0, c_fg, (repo / "artifacts").exists()), (True, [], False))
 
     def test_installed_audit(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1658,7 +1756,9 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
             p_hi_pr, out_hi_pr = self._run_local_cli(td, repo, base_ren, head_ren, "hi_pr", event_name="pull_request")
             p_hi_lc, out_hi_lc = self._run_local_cli(td, repo, base_ren, head_ren, "hi_lc", event_name="local_candidate")
             p_hci, kv_hci, p_hcov, kv_hcov = self._run_push_pair(td, repo, base_ren, head_ren, "hi_push")
-            self.assertEqual((p_hi_pr.returncode, out_hi_pr, p_hi_lc.returncode, out_hi_lc, p_hci.returncode, _route_tuple(kv_hci), p_hcov.returncode, _route_tuple(kv_hcov)), (0, b"go_only=true\n", 0, b"go_only=true\n", 0, ("true", base_ren, head_ren, head_ren), 0, ("true", base_ren, head_ren, head_ren)))
+            self.assertEqual(p_hci.returncode, 0, p_hci.stderr)
+            self.assertEqual(p_hcov.returncode, 0, p_hcov.stderr)
+            self.assertEqual((p_hi_pr.returncode, out_hi_pr, p_hi_lc.returncode, out_hi_lc, _route_tuple(kv_hci), _route_tuple(kv_hcov)), (0, b"go_only=true\n", 0, b"go_only=true\n", ("true", base_ren, head_ren, head_ren), ("true", base_ren, head_ren, head_ren)))
             _git(repo, "checkout", "--detach", "-q", installed_j1)
             empty_h = _git(repo, "commit-tree", _git(repo, "rev-parse", f"{installed_j1}^{{tree}}"), "-p", installed_j1, "-m", "empty child")
             p_epr, out_epr = self._run_local_cli(td, repo, installed_j1, empty_h, "emp_pr", event_name="pull_request")
@@ -1672,7 +1772,7 @@ class GoCiCutoverWorkflowTests(unittest.TestCase):
             repo, installed_j1, readme_j1 = h["repo"], str(h["installed_j1"]), str(h["readme_j1"])
             _git(repo, "checkout", "--detach", "-q", readme_j1)
             proc, calls = self._run_fips_case(td, repo, installed_j1, event_name="schedule")
-            self.assertEqual((proc.returncode != 0, calls), (True, []))
+            self.assertEqual((proc.returncode != 0, calls, (repo / "artifacts").exists()), (True, [], False))
 
 
 def _setup_cov_ws(td: str) -> tuple[Path, Path, Path, Path]:
@@ -1810,7 +1910,9 @@ class GoCiCoverageCutoverTests(unittest.TestCase):
             for tag, co, ov, want_rt in (("go", head_go, {"PR_HEAD_SHA": head_go}, ("true", base_sha, head_go, merge_sha)), ("mix", head_mix, {"PR_HEAD_SHA": head_mix}, ("false", base_sha, head_mix, merge_sha)), ("push", merge_sha, push_ov, ("false", "", merge_sha, merge_sha))):
                 _git(repo, "checkout", "--detach", "-q", co)
                 out_f = Path(td) / f"{tag}.out"
-                self.assertEqual((_run_bash(route_script, cwd=repo, env=_pr_route_env(td, base_sha, merge_sha, GITHUB_OUTPUT=str(out_f), **ov)).returncode, _route_tuple(_parse_kv_output(out_f)), merge_sha != head_go), (0, want_rt, True))
+                proc = _run_bash(route_script, cwd=repo, env=_pr_route_env(td, base_sha, merge_sha, GITHUB_OUTPUT=str(out_f), **ov))
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual((_route_tuple(_parse_kv_output(out_f)), merge_sha != head_go), (want_rt, True), proc.stderr)
             _git(repo, "checkout", "--detach", "-q", head_mix)
             self.assertEqual((_run_bash(route_script, cwd=repo, env=_pr_route_env(td, base_sha, merge_sha, PR_HEAD_SHA=head_go, GITHUB_OUTPUT=str(drift_out))).returncode != 0, drift_out.exists()), (True, False))
             _git(repo, "checkout", "--detach", "-q", head_go)
@@ -1903,20 +2005,24 @@ class GoCiCoverageCutoverTests(unittest.TestCase):
             _git(repo, "checkout", "--detach", "-q", installed_j1)
             out_tr = Path(td) / "tr.out"
             p_tr = _run_bash(route_s, cwd=repo, env=_push_route_env(td, base_j0, installed_j1, GITHUB_OUTPUT=str(out_tr)))
-            self.assertEqual((p_tr.returncode, _route_tuple(_parse_kv_output(out_tr))), (0, ("true", base_j0, installed_j1, installed_j1)), p_tr.stderr)
+            self.assertEqual(p_tr.returncode, 0, p_tr.stderr)
+            self.assertEqual(_route_tuple(_parse_kv_output(out_tr)), ("true", base_j0, installed_j1, installed_j1), p_tr.stderr)
             _git(repo, "checkout", "--detach", "-q", readme_j1)
             out_ret = Path(td) / "ret.out"
             p_ret = _run_bash(route_s, cwd=repo, env=_push_route_env(td, installed_j1, readme_j1, GITHUB_OUTPUT=str(out_ret)))
             _git(repo, "checkout", "--detach", "-q", restored_j0)
             out_res = Path(td) / "res.out"
             p_res = _run_bash(route_s, cwd=repo, env=_push_route_env(td, readme_j1, restored_j0, GITHUB_OUTPUT=str(out_res)))
-            self.assertEqual((p_ret.returncode, _route_tuple(_parse_kv_output(out_ret)), p_res.returncode, _route_tuple(_parse_kv_output(out_res))), (0, ("true", installed_j1, readme_j1, readme_j1), 0, ("false", "", restored_j0, restored_j0)))
+            self.assertEqual(p_ret.returncode, 0, p_ret.stderr)
+            self.assertEqual(p_res.returncode, 0, p_res.stderr)
+            self.assertEqual((_route_tuple(_parse_kv_output(out_ret)), _route_tuple(_parse_kv_output(out_res))), (("true", installed_j1, readme_j1, readme_j1), ("false", "", restored_j0, restored_j0)))
             _git(repo, "checkout", "--detach", "-q", installed_j1)
             log, gen_out, valid_cov = Path(td) / "cov_push.log", Path(td) / "gen_push.out", VALID_GO_COV
             _write_exec(repo / "scripts/dev-env.sh", '#!/usr/bin/env bash\nset -euo pipefail\nprintf "DEV_ENV|%s\\n" "$*" >> "$STUB_LOG"\nprintf "%s" "$STUB_COV" > clients/go/coverage.out\n')
             _write_exec(repo / "scripts/run-codacy-coverage.sh", "#!/usr/bin/env bash\nexit 99\n")
             _write_exec(repo / "scripts/codacy-coverage-reporter.sh", '#!/usr/bin/env bash\nprintf "REP|%s\\n" "$*" >> "$STUB_LOG"\n')
             p_gen = _run_bash(gen_s, cwd=repo, env={**os.environ, "STUB_LOG": str(log), "STUB_COV": valid_cov, "EXPECTED_HEAD_SHA": installed_j1, "GITHUB_OUTPUT": str(gen_out)})
+            self.assertEqual(p_gen.returncode, 0, p_gen.stderr)
             sha256_cov = _parse_kv_output(gen_out)["go_sha256"]
             rep_env = {**os.environ, "STUB_LOG": str(log), "CODACY_API_TOKEN": "tok", "CODACY_ORGANIZATION_PROVIDER": "gh", "CODACY_USERNAME": "2tbmz9y2xt-lang", "CODACY_PROJECT_NAME": "rubin-protocol", "CODACY_COMMIT_UUID": installed_j1, "EXPECTED_GO_SHA256": sha256_cov}
             p_rep, p_fin = _run_bash(rep_s, cwd=repo, env=rep_env), _run_bash(fin_s, cwd=repo, env=rep_env)
