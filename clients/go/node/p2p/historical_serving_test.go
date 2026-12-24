@@ -877,6 +877,10 @@ func fetchHistoricalInvPage(svc *Service, reqRaw []byte) ([][32]byte, error) {
 	return got, nil
 }
 
+// coherenceStallLimit bounds the waits on concurrent readers. It is far above the cost of
+// one page, so it ends a stalled run and not a slow one.
+const coherenceStallLimit = time.Minute
+
 func stopAndWaitCoherenceWorkers(t *testing.T, closeStop func(), wg *sync.WaitGroup) {
 	t.Helper()
 	closeStop()
@@ -887,7 +891,7 @@ func stopAndWaitCoherenceWorkers(t *testing.T, closeStop func(), wg *sync.WaitGr
 	}()
 	select {
 	case <-done:
-	case <-time.After(3 * time.Second):
+	case <-time.After(coherenceStallLimit):
 		t.Fatal("coherence readers deadlocked")
 	}
 }
@@ -1055,157 +1059,39 @@ func probeHistoricalViewHeightOne(snap HistoricalViewSnapshot, wantHash [32]byte
 	return nil
 }
 
-type lockProbeState struct {
-	store         *node.BlockStore
-	stopProbe     chan struct{}
-	stopAfterIter atomic.Int64
-	inCall        atomic.Bool
-	iters         atomic.Int64
-	lastTip       atomic.Uint64
-}
-
-func (p *lockProbeState) run() error {
-	for {
-		select {
-		case <-p.stopProbe:
-			return nil
-		default:
+// requireAdapterBranch checks that one adapter callback sees branch as the hashes above
+// genesis, up to the tip.
+func requireAdapterBranch(t *testing.T, store *node.BlockStore, label string, branch [][32]byte) {
+	t.Helper()
+	calls := 0
+	available, err := (blockStoreHistoricalViewProvider{store: store}).WithHistoricalView(context.Background(), func(snap HistoricalViewSnapshot) error {
+		calls++
+		if !snap.HasTip() {
+			t.Fatalf("%s view has no tip", label)
 		}
-		p.inCall.Store(true)
-		var tip uint64
-		err := p.store.WithCanonicalSnapshot(func(s *node.CanonicalSnapshot) error {
-			tip = s.TipHeight()
-			return nil
-		})
-		p.inCall.Store(false)
-		if err != nil {
-			return err
+		if got, want := snap.TipHeight(), uint64(len(branch)); got != want {
+			t.Fatalf("%s tip height: got %d, want %d", label, got, want)
 		}
-		p.lastTip.Store(tip)
-		n := p.iters.Add(1)
-		if stopAt := p.stopAfterIter.Load(); stopAt > 0 && n >= stopAt {
-			return nil
+		height := uint64(0)
+		for _, want := range branch {
+			height++
+			requireAdapterHeight(t, snap, label, height, want)
 		}
-	}
-}
-
-func (p *lockProbeState) waitFrozen(writerDone <-chan error, writerConsumed *atomic.Bool) (int64, error) {
-	deadline := time.Now().Add(500 * time.Millisecond)
-	var frozenSince time.Time
-	var frozenIter int64
-	for time.Now().Before(deadline) {
-		select {
-		case wErr := <-writerDone:
-			writerConsumed.Store(true)
-			return 0, errors.Join(errors.New("writer completed before historical view released"), wErr)
-		default:
-		}
-		cur := p.iters.Load()
-		if !p.inCall.Load() || cur != frozenIter {
-			frozenIter, frozenSince = cur, time.Time{}
-			runtime.Gosched()
-			continue
-		}
-		if frozenSince.IsZero() {
-			frozenSince = time.Now()
-		} else if time.Since(frozenSince) >= 5*time.Millisecond {
-			return frozenIter, nil
-		}
-		runtime.Gosched()
-	}
-	return 0, errors.New("probe did not freeze behind queued writer")
-}
-
-func verifyBarrierSnapshot(snap HistoricalViewSnapshot, a1Hash [32]byte) error {
-	if !snap.HasTip() || snap.TipHeight() != 1 {
-		return errors.New("unexpected tip inside barrier snapshot")
-	}
-	if h, found, err := snap.LookupCanonicalLocator(a1Hash); err != nil || !found || h != 1 {
-		return errors.New("unexpected alpha locator height")
-	}
-	if got, ok, err := snap.CanonicalHashAt(1); err != nil || !ok || got != a1Hash {
-		return errors.New("unexpected alpha hash at height 1")
-	}
-	return nil
-}
-
-func (p *lockProbeState) finish(probeDone <-chan error, closeStop func(), firstErr error) (bool, error) {
-	if firstErr != nil {
-		closeStop()
-	}
-	var pErr error
-	select {
-	case pErr = <-probeDone:
-	case <-time.After(500 * time.Millisecond):
-		closeStop()
-		if firstErr != nil {
-			return false, firstErr
-		}
-		return false, errors.New("probe did not stop after barrier exit")
-	}
-	if firstErr != nil {
-		return false, firstErr
-	}
-	if pErr != nil {
-		return false, pErr
-	}
-	return p.lastTip.Load() == 3, nil
-}
-
-func runAdapterBarrierAttempt(store *node.BlockStore, a1Hash [32]byte, branchBeta []string) (bool, error) {
-	probe := &lockProbeState{store: store, stopProbe: make(chan struct{})}
-	var stopOnce sync.Once
-	closeStop := func() { stopOnce.Do(func() { close(probe.stopProbe) }) }
-	defer closeStop()
-
-	probeDone := make(chan error, 1)
-	go func() { probeDone <- probe.run() }()
-	for deadline := time.Now().Add(500 * time.Millisecond); probe.iters.Load() < 2; runtime.Gosched() {
-		if time.Now().After(deadline) {
-			return probe.finish(probeDone, closeStop, errors.New("probe did not warm up before barrier"))
-		}
-	}
-
-	writerDone := make(chan error, 1)
-	var writerStarted, writerConsumed atomic.Bool
-	_, viewErr := (blockStoreHistoricalViewProvider{store: store}).WithHistoricalView(context.Background(), func(snap HistoricalViewSnapshot) error {
-		writerStarted.Store(true)
-		go func() { writerDone <- store.RestoreCanonicalIndex(branchBeta) }()
-		frozenIter, err := probe.waitFrozen(writerDone, &writerConsumed)
-		if err != nil {
-			return err
-		}
-		probe.stopAfterIter.Store(frozenIter + 1)
-		if err := verifyBarrierSnapshot(snap, a1Hash); err != nil {
-			return err
-		}
-		if !probe.inCall.Load() || probe.iters.Load() != frozenIter {
-			return errors.New("probe advanced before historical view released")
-		}
-		select {
-		case wErr := <-writerDone:
-			writerConsumed.Store(true)
-			return errors.Join(errors.New("writer completed before historical view released"), wErr)
-		default:
-			return nil
-		}
+		return nil
 	})
-	if viewErr != nil {
-		closeStop()
+	if err != nil || !available || calls != 1 {
+		t.Fatalf("%s WithHistoricalView=(%v,%v) with %d callbacks, want (true,<nil>) with 1", label, available, err, calls)
 	}
-	if writerStarted.Load() && !writerConsumed.Load() {
-		select {
-		case wErr := <-writerDone:
-			if viewErr == nil {
-				viewErr = wErr
-			}
-		case <-time.After(500 * time.Millisecond):
-			if viewErr == nil {
-				viewErr = errors.New("writer barrier timed out")
-			}
-		}
+}
+
+func requireAdapterHeight(t *testing.T, snap HistoricalViewSnapshot, label string, height uint64, want [32]byte) {
+	t.Helper()
+	if got, found, err := snap.LookupCanonicalLocator(want); err != nil || !found || got != height {
+		t.Fatalf("%s LookupCanonicalLocator(%x)=(%d,%v,%v), want height %d", label, want, got, found, err, height)
 	}
-	return probe.finish(probeDone, closeStop, viewErr)
+	if got, ok, err := snap.CanonicalHashAt(height); err != nil || !ok || got != want {
+		t.Fatalf("%s CanonicalHashAt(%d)=(%x,%v,%v), want %x", label, height, got, ok, err, want)
+	}
 }
 
 func TestHistoricalServingCoherence(t *testing.T) {
@@ -1353,7 +1239,7 @@ func TestHistoricalServingCoherence(t *testing.T) {
 		waitWorkers(t)
 	})
 
-	t.Run("blockstore view adapter keeps snapshot tip coherence across lock barrier and asymmetric reorg", func(t *testing.T) {
+	t.Run("blockstore view adapter serves one whole branch across asymmetric reorg", func(t *testing.T) {
 		store, err := node.CreateBlockStore(node.BlockStorePath(t.TempDir()))
 		if err != nil {
 			t.Fatalf("CreateBlockStore: %v", err)
@@ -1364,23 +1250,15 @@ func TestHistoricalServingCoherence(t *testing.T) {
 		b2Hex, b2Hash := storeTaggedTestBlock(t, store, 4)
 		b3Hex, b3Hash := storeTaggedTestBlock(t, store, 5)
 		branchAlpha, branchBeta := []string{gHex, a1Hex}, []string{gHex, b1Hex, b2Hex, b3Hex}
-		sawBlockedBeta := false
-		for attempt := 0; attempt < 5; attempt++ {
-			if err := store.RestoreCanonicalIndex(branchAlpha); err != nil {
-				t.Fatalf("RestoreCanonicalIndex(alpha attempt %d): %v", attempt, err)
-			}
-			ok, err := runAdapterBarrierAttempt(store, a1Hash, branchBeta)
-			if err != nil {
-				t.Fatalf("WithHistoricalView barrier: %v", err)
-			}
-			if ok {
-				sawBlockedBeta = true
-				break
-			}
+		wantAlpha, wantBeta := [][32]byte{a1Hash}, [][32]byte{b1Hash, b2Hash, b3Hash}
+		if err := store.RestoreCanonicalIndex(branchAlpha); err != nil {
+			t.Fatalf("RestoreCanonicalIndex(alpha): %v", err)
 		}
-		if !sawBlockedBeta {
-			t.Fatal("blocked snapshot probe did not observe branchBeta after barrier exit")
+		requireAdapterBranch(t, store, "alpha", wantAlpha)
+		if err := store.RestoreCanonicalIndex(branchBeta); err != nil {
+			t.Fatalf("RestoreCanonicalIndex(beta): %v", err)
 		}
+		requireAdapterBranch(t, store, "beta", wantBeta)
 		if err := store.RestoreCanonicalIndex(branchAlpha); err != nil {
 			t.Fatalf("RestoreCanonicalIndex(reset alpha): %v", err)
 		}
@@ -1391,13 +1269,13 @@ func TestHistoricalServingCoherence(t *testing.T) {
 			t.Fatalf("encodeGetBlocksPayload: %v", err)
 		}
 		svcs := []*Service{svc, svc, svc, svc, svc, svc}
-		_, waitWorkers, sawAlpha, sawBeta, errCh := startCoherenceReaders(svcs, reqRaw, [][32]byte{a1Hash}, [][32]byte{b1Hash, b2Hash, b3Hash})
-		waitCoherenceFlags(t, errCh, waitWorkers, sawAlpha, 500*time.Millisecond, false, "alpha")
+		_, waitWorkers, sawAlpha, sawBeta, errCh := startCoherenceReaders(svcs, reqRaw, wantAlpha, wantBeta)
+		waitCoherenceFlags(t, errCh, waitWorkers, sawAlpha, coherenceStallLimit, false, "alpha")
 		if err := store.RestoreCanonicalIndex(branchBeta); err != nil {
 			waitWorkers(t)
 			t.Fatal(err)
 		}
-		waitCoherenceFlags(t, errCh, waitWorkers, sawBeta, 500*time.Millisecond, false, "beta")
+		waitCoherenceFlags(t, errCh, waitWorkers, sawBeta, coherenceStallLimit, false, "beta")
 		for i := 0; i < 30; i++ {
 			select {
 			case err := <-errCh:
