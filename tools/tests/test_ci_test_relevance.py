@@ -16,6 +16,40 @@ from tools import ci_test_relevance as subject
 
 BASE_OID = "a" * 40
 HEAD_OID = "b" * 40
+GENESIS_G = "clients/go/node/chainstate.go"
+GENESIS_K = "clients/go/consensus/block_parse.go"
+GENESIS_J = "conformance/fixtures/CV-DEVNET-GENESIS.json"
+GENESIS_V = "rubin-formal/RubinFormal/Conformance/CVDevnetGenesisVectors.lean"
+GENESIS_D = (
+    "conformance/fixtures/devnet/devnet-vault-create-01.json",
+    "conformance/fixtures/devnet/devnet-htlc-claim-01.json",
+    "conformance/fixtures/devnet/devnet-multisig-spend-01.json",
+)
+EXPECTED_GENESIS_C = (
+    "tools/gen_cv_da_integrity.py", "tools/gen_conformance_matrix.py", "conformance/runner/run_cv_bundle.py", "conformance/runner/test_run_cv_bundle_go_profile.py",
+    "conformance/fixtures/CV-BLOCK-BASIC.json", "conformance/fixtures/CV-DA-INTEGRITY.json", "conformance/fixtures/CV-DEVNET-CHAIN.json", "conformance/fixtures/CV-DEVNET-GENESIS.json",
+    "conformance/fixtures/devnet/devnet-vault-create-01.json", "conformance/fixtures/devnet/devnet-htlc-claim-01.json", "conformance/fixtures/devnet/devnet-multisig-spend-01.json",
+    "conformance/fixtures/CV-DEVNET-MATURITY.json", "conformance/fixtures/CV-DEVNET-SIGHASH-CHAINID.json", "conformance/fixtures/CV-DEVNET-SUBSIDY.json", "conformance/fixtures/CV-POW.json",
+    "conformance/fixtures/CV-PV-CACHE.json", "conformance/fixtures/CV-PV-CURSOR.json", "conformance/fixtures/CV-PV-DA.json", "conformance/fixtures/CV-PV-DAG.json",
+    "conformance/fixtures/CV-PV-ERR.json", "conformance/fixtures/CV-PV-MIXED.json", "conformance/fixtures/CV-PV-STRESS.json", "conformance/fixtures/CV-REPLAY.json",
+    "conformance/fixtures/CV-SIG.json", "conformance/fixtures/CV-SUBSIDY.json", "conformance/fixtures/CV-TIMESTAMP.json", "conformance/fixtures/protocol/da_admission_expected_v1.json",
+    "conformance/fixtures/CHANGELOG.md", "conformance/MATRIX.md",
+    "rubin-formal/RubinFormal/BlockBasicV1.lean", "rubin-formal/RubinFormal/BlockHeaderRoundtrip.lean", "rubin-formal/RubinFormal/WitnessCommitmentSelectorCases.lean",
+    "rubin-formal/RubinFormal/Conformance/CVBlockBasicVectors.lean", "rubin-formal/RubinFormal/Conformance/CVDaIntegrityVectors.lean", "rubin-formal/RubinFormal/Conformance/CVDevnetChainVectors.lean",
+    "rubin-formal/RubinFormal/Conformance/CVDevnetMaturityVectors.lean", "rubin-formal/RubinFormal/Conformance/CVDevnetSighashChainidVectors.lean", "rubin-formal/RubinFormal/Conformance/CVDevnetGenesisVectors.lean",
+    "rubin-formal/RubinFormal/Conformance/CVDevnetSubsidyVectors.lean", "rubin-formal/RubinFormal/Conformance/CVPowVectors.lean", "rubin-formal/RubinFormal/Conformance/CVReplayVectors.lean",
+    "rubin-formal/RubinFormal/Conformance/CVSigVectors.lean", "rubin-formal/RubinFormal/Conformance/CVSubsidyVectors.lean", "rubin-formal/RubinFormal/Conformance/CVTimestampVectors.lean",
+    "rubin-formal/RubinFormal/Conformance/CVBlockBasicReplay.lean", "rubin-formal/RubinFormal/Conformance/CVDaIntegrityReplay.lean", "rubin-formal/RubinFormal/Conformance/CVDevnetChainReplay.lean",
+    "rubin-formal/RubinFormal/Conformance/CVDevnetGenesisReplay.lean", "rubin-formal/RubinFormal/Conformance/CVDevnetSubsidyReplay.lean", "rubin-formal/RubinFormal/Conformance/CVPowReplay.lean",
+    "rubin-formal/RubinFormal/Conformance/CVReplayReplay.lean", "rubin-formal/RubinFormal/Conformance/CVSigReplay.lean", "rubin-formal/RubinFormal/Conformance/CVSubsidyReplay.lean",
+    "rubin-formal/RubinFormal/Conformance/CVTimestampReplay.lean", "rubin-formal/traces/go_trace_v1.jsonl",
+    "rubin-formal/RubinFormal/Refinement/GoTraceV1.lean", "rubin-formal/RubinFormal/Refinement/GoTraceV1Check.lean",
+    "rubin-formal/RubinFormal/BlockTimestampBehavioral.lean", "rubin-formal/RubinFormal/DaIntegrityBehavioral.lean", "rubin-formal/RubinFormal/ErrorPriority.lean",
+    "rubin-formal/proof_coverage.json", "rubin-formal/refinement_bridge.json", "tools/check_formal_coverage.py", "tools/tests/test_check_formal_coverage.py",
+)
+PIN_J0 = "1f9afea05a1f2afbcea1665be57dbc516f736e02"
+PIN_J1 = "30c9fcb21cfba94ce3b0beeb5b834553a5588803"
+PIN_R = "fb6964b99cbeeb8a718f10058f423931f8a697c7"
 
 
 def _pinned_action(uses: str) -> str | None:
@@ -37,18 +71,34 @@ def _rev_parse_reply(target: str, head_oid: str, codes: tuple[int, int, int]) ->
         return codes[0], f"{BASE_OID}\n".encode()
     if target.startswith(HEAD_OID):
         return codes[1], f"{HEAD_OID}\n".encode()
+    if target.startswith(subject.ZERO_OID):
+        return codes[0], f"{subject.ZERO_OID}\n".encode()
     return codes[2], f"{head_oid}\n".encode()
+
+def ls_entry_bytes(mode: str, obj_type: str, oid: str, path: str) -> bytes:
+    return f"{mode} {obj_type} {oid}\t{path}\0".encode("utf-8")
+
+def _ls_tree_reply(
+    command: list[str], b_out: bytes, h_out: bytes, ls_b_code: int, ls_h_code: int,
+    entry_b: dict[str, tuple[int, bytes]], entry_h: dict[str, tuple[int, bytes]],
+) -> tuple[int, bytes]:
+    if "-r" not in command and "--" in command:
+        rev = command[command.index("--") - 1]
+        table = entry_b if rev == BASE_OID else entry_h
+        return table.get(command[-1], (0, b""))
+    return (ls_b_code, b_out) if command[-1] == BASE_OID else (ls_h_code, h_out)
 
 def go_runner(
     payload=b"M\0clients/go/node/a.go\0", *, tree_b: dict[str, str] | None = None, tree_h: dict[str, str] | None = None,
     head_oid: str = HEAD_OID, base_code: int = 0, head_code: int = 0, checkout_code: int = 0,
     ancestor_code: int = 0, status_code: int = 0, status_out: bytes = b"", diff_code: int = 0, diff_stderr: bytes = b"",
     ls_b_code: int = 0, ls_h_code: int = 0, ls_b_out: bytes | None = None, ls_h_out: bytes | None = None,
+    entry_b: dict[str, tuple[int, bytes]] | None = None, entry_h: dict[str, tuple[int, bytes]] | None = None,
 ):
     default_tree = {"clients/go/go.mod": "100644", "conformance/go.mod": "100644", "clients/go/node/a.go": "100644"}
     b_out = tree_bytes(default_tree if tree_b is None else tree_b) if ls_b_out is None else ls_b_out
     h_out = tree_bytes(default_tree if tree_h is None else tree_h) if ls_h_out is None else ls_h_out
-    rev_codes = (base_code, head_code, checkout_code)
+    rev_codes, eb, eh = (base_code, head_code, checkout_code), (entry_b or {}), (entry_h or {})
 
     def run(command, **_kwargs):
         sub, err = command[1], b""
@@ -59,12 +109,23 @@ def go_runner(
         elif sub == "status":
             code, out = status_code, status_out
         elif sub == "ls-tree":
-            code, out = (ls_b_code, b_out) if command[-1] == BASE_OID else (ls_h_code, h_out)
+            code, out = _ls_tree_reply(command, b_out, h_out, ls_b_code, ls_h_code, eb, eh)
         else:
             code, out, err = diff_code, payload, diff_stderr
         return subprocess.CompletedProcess(command, code, out, err)
 
     return run
+
+def _genesis_tree(*extra_paths: str) -> dict[str, str]:
+    tree = {"clients/go/go.mod": "100644", "conformance/go.mod": "100644", GENESIS_G: "100644", GENESIS_K: "100644", "conformance/devnetcv/devnetcv.go": "100644"}
+    tree.update(dict.fromkeys(EXPECTED_GENESIS_C, "100644"))
+    tree.update(dict.fromkeys(extra_paths, "100644"))
+    return tree
+
+def _without_path(tree: dict[str, str], path: str) -> dict[str, str]:
+    out = dict(tree)
+    out.pop(path, None)
+    return out
 
 def git_run(repo: Path, *args: str) -> str:
     cmd = ["git", "-c", "commit.gpgsign=false", "-c", "user.name=Test", "-c", "user.email=t@example.com", *args]
@@ -201,15 +262,19 @@ class TestRelevanceTests(unittest.TestCase):
         self.assertIn("\n        with:\n          fetch-depth: 0\n", steps[0])
         self.assertIn("needs.policy.outputs.go_only == 'true' && needs.policy.outputs.head_sha", steps[0])
         self.assertEqual(
-            steps[1].splitlines()[:5],
+            steps[1].splitlines()[:7],
             [
                 "name: Classify test relevance",
                 "        id: test_gate",
                 "        env:",
                 "          RUBIN_TEST_RELEVANCE_BASE_SHA: ${{ github.event.pull_request.base.sha }}",
-                "        run: python3 tools/ci_test_relevance.py",
+                "          GO_ONLY: ${{ needs.policy.outputs.go_only }}",
+                "          INSTALLED: ${{ needs.policy.outputs.installed }}",
+                "        run: |",
             ],
         )
+        self.assertIn("python3 tools/ci_test_relevance.py", steps[1])
+        self._verify_test_gate_step_execution(steps[1])
         self.assertTrue(steps[2].startswith("name: Strict JSON parse (tracked)\n"))
         self.assertNotIn("\n        if:", steps[1])
         self.assertNotIn("\n        if:", steps[2])
@@ -243,6 +308,23 @@ class TestRelevanceTests(unittest.TestCase):
         self.assertIn("if: always()", steps[-1])
         setup_node = next(step for step in steps if "uses: actions/setup-node@" in step)
         self.assertIn("\n          package-manager-cache: false\n", setup_node)
+
+    def _verify_test_gate_step_execution(self, step_text: str) -> None:
+        script = "\n".join(ln[10:] for ln in step_text.split("        run: |\n", 1)[1].splitlines())
+        src = (Path(__file__).resolve().parents[1] / "ci_test_relevance.py").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            git_run(Path(td), "init", "-q", str(repo))
+            base = commit_file(repo, "tools/ci_test_relevance.py", src, "base")
+            commit_file(repo, "README.md", "docs\n", "readme")
+            env_base = {**os.environ, "RUNNER_TEMP": td, "GITHUB_EVENT_NAME": "pull_request", "RUBIN_TEST_RELEVANCE_BASE_SHA": base}
+            out_raw, out_inst, out_bad, out_push, out_empty = (Path(td) / n for n in ("raw.out", "inst.out", "bad.out", "push.out", "empty.out"))
+            p_raw = subprocess.run(["bash", "-c", script], cwd=repo, env={**env_base, "GO_ONLY": "false", "INSTALLED": "false", "GITHUB_OUTPUT": str(out_raw)}, capture_output=True, text=True, check=False)
+            p_inst = subprocess.run(["bash", "-c", script], cwd=repo, env={**env_base, "GO_ONLY": "true", "INSTALLED": "true", "GITHUB_OUTPUT": str(out_inst)}, capture_output=True, text=True, check=False)
+            p_bad = subprocess.run(["bash", "-c", script], cwd=repo, env={**env_base, "GO_ONLY": "false", "INSTALLED": "true", "GITHUB_OUTPUT": str(out_bad)}, capture_output=True, text=True, check=False)
+            p_push = subprocess.run(["bash", "-c", script], cwd=repo, env={**env_base, "GITHUB_EVENT_NAME": "push", "GO_ONLY": "true", "INSTALLED": "true", "GITHUB_OUTPUT": str(out_push)}, capture_output=True, text=True, check=False)
+            p_empty = subprocess.run(["bash", "-c", script], cwd=repo, env={**env_base, "GO_ONLY": "true", "INSTALLED": "", "GITHUB_OUTPUT": str(out_empty)}, capture_output=True, text=True, check=False)
+            self.assertEqual((p_raw.returncode, out_raw.read_bytes(), p_inst.returncode, out_inst.read_bytes(), p_bad.returncode != 0, out_bad.exists(), p_push.returncode != 0, out_push.exists(), p_empty.returncode != 0, out_empty.exists()), (0, b"run_test=false\n", 0, b"run_test=true\n", True, False, True, False, True, False), p_raw.stderr + p_inst.stderr)
 
 
 class TestGoRouteSelectionTests(unittest.TestCase):
@@ -423,6 +505,233 @@ class TestGoRouteSelectionTests(unittest.TestCase):
             git_run(repo, "config", "diff.renameLimit", "100")
             p_ok = subprocess.run([sys.executable, "-I", str(script), "--go-route"], cwd=repo, env={**env, "GITHUB_OUTPUT": str(out_ok)}, capture_output=True, text=True, check=False)
             self.assertEqual((p_lim.returncode, out_lim.read_text(encoding="utf-8") if out_lim.exists() else "", "incomplete rename/copy detection uses dual route" in p_lim.stdout, p_ok.returncode, out_ok.read_text(encoding="utf-8") if out_ok.exists() else ""), (0, "go_only=false\n", True, 0, "go_only=true\n"), p_lim.stderr + p_ok.stderr)
+
+    def _assert_genesis_route(self, payload: bytes, *, go_only: bool, endpoints: int, tree_b: dict[str, str], tree_h: dict[str, str] | None = None, reason: str | None = None) -> None:
+        th = tree_b if tree_h is None else tree_h
+        for event in ("pull_request", "local_candidate"):
+            res = subject.decide_go_route(event, BASE_OID, HEAD_OID, go_runner(payload, tree_b=tree_b, tree_h=th), lambda _p: False)
+            self.assertTrue(res.valid, f"expected valid decision on {event}: {res}")
+            self.assertEqual(res.go_only, go_only, f"unexpected route on {event}: {res}")
+            self.assertEqual(res.path_count, endpoints, f"unexpected endpoint count on {event}: {res}")
+            if reason is not None:
+                self.assertEqual(res.reason, reason, f"unexpected reason on {event}: {res}")
+
+    def test_genesis_pair(self):
+        tree = _genesis_tree()
+        pair = diff(("M", GENESIS_G), ("M", GENESIS_J))
+        first = subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(pair, tree_b=tree, tree_h=tree), lambda _p: False)
+        self.assertTrue(first.valid)
+        self.assertTrue(first.go_only)
+        self.assertEqual(first.path_count, 4)
+        self._assert_genesis_route(pair, go_only=True, endpoints=4, tree_b=tree)
+        self._assert_genesis_route(diff(("M", GENESIS_G), ("M", GENESIS_J), ("M", GENESIS_V)), go_only=True, endpoints=6, tree_b=tree)
+        self._assert_genesis_route(diff(("M", GENESIS_G)), go_only=True, endpoints=2, tree_b=tree)
+
+    def _check_genesis_extra_go_addition(self) -> None:
+        script = Path(__file__).resolve().parents[1] / "ci_test_relevance.py"
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            git_run(Path(td), "init", "-q", str(repo))
+            commit_file(repo, "clients/go/go.mod", "module example.com/go\n", "mod")
+            commit_file(repo, "conformance/go.mod", "module example.com/conf\n", "cmod")
+            commit_file(repo, GENESIS_G, "package node\n", "g0")
+            base = commit_file(repo, GENESIS_J, '{"version":0}\n', "j0")
+            commit_file(repo, GENESIS_G, "package node\n// g1\n", "g1")
+            commit_file(repo, GENESIS_J, '{"version":1}\n', "j1")
+            head = commit_file(repo, "clients/go/node/extra.go", "package node\n\nconst additionalRouteInput = 1\n", "extra")
+            for event in ("pull_request", "local_candidate"):
+                res = subject.decide_go_route(event, base, head, lambda cmd, **kw: subprocess.run(cmd, cwd=repo, **kw), lambda p: (repo / p).exists())
+                self.assertEqual((res.valid, res.go_only, res.path_count), (True, True, 5), f"{event}: {res}")
+                out_f = Path(td) / f"{event}.out"
+                proc = subprocess.run([sys.executable, "-I", str(script), "--go-route"], cwd=repo, env={**os.environ, "GITHUB_EVENT_NAME": event, "RUBIN_TEST_RELEVANCE_BASE_SHA": base, "RUBIN_TEST_RELEVANCE_HEAD_SHA": head, "GITHUB_OUTPUT": str(out_f)}, capture_output=True, text=True, check=False)
+                self.assertEqual((proc.returncode, out_f.read_bytes()), (0, b"go_only=true\n"), proc.stderr)
+
+    def test_genesis_generator(self):
+        tree = _genesis_tree()
+        gen_payload = diff(("M", GENESIS_G), ("M", GENESIS_J), ("M", GENESIS_V), ("M", "tools/gen_cv_da_integrity.py"))
+        first = subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(gen_payload, tree_b=tree, tree_h=tree), lambda _p: False)
+        self.assertTrue(first.valid)
+        self.assertTrue(first.go_only)
+        self.assertEqual(first.path_count, 8)
+        self.assertEqual((len(EXPECTED_GENESIS_C), len(set(EXPECTED_GENESIS_C))), (64, 64))
+        for member in EXPECTED_GENESIS_C:
+            if member in {GENESIS_J, GENESIS_V}:
+                continue
+            with self.subTest(member=member):
+                self._assert_genesis_route(diff(("M", GENESIS_G), ("M", GENESIS_J), ("M", GENESIS_V), ("M", member)), go_only=True, endpoints=8, tree_b=tree)
+        for pair in ((GENESIS_D[0], GENESIS_D[1]), (GENESIS_D[0], GENESIS_D[2]), (GENESIS_D[1], GENESIS_D[2])):
+            self._assert_genesis_route(diff(("M", GENESIS_G), ("M", GENESIS_J), ("M", GENESIS_V), ("M", pair[0]), ("M", pair[1])), go_only=True, endpoints=10, tree_b=tree)
+        self._assert_genesis_route(diff(("M", GENESIS_G), ("M", GENESIS_J), ("M", GENESIS_V), *(("M", p) for p in GENESIS_D)), go_only=True, endpoints=12, tree_b=tree)
+        full_records = (("M", GENESIS_G), ("M", GENESIS_K), *(("M", p) for p in EXPECTED_GENESIS_C))
+        self._assert_genesis_route(diff(*full_records), go_only=True, endpoints=132, tree_b=tree)
+        devnetcv_payload = diff(*full_records, ("M", "conformance/devnetcv/devnetcv.go"))
+        self._assert_genesis_route(devnetcv_payload, go_only=True, endpoints=134, tree_b=tree)
+        self._assert_genesis_route(devnetcv_payload, go_only=False, endpoints=134, tree_b=tree, tree_h=_without_path(tree, "conformance/go.mod"), reason="paths outside eligible Go route domain")
+        self._check_genesis_extra_go_addition()
+
+    def test_genesis_other_go(self):
+        tree = _genesis_tree()
+        res = subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(diff(("M", GENESIS_K), ("M", GENESIS_J), ("M", GENESIS_V)), tree_b=tree, tree_h=tree), lambda _p: False)
+        self.assertTrue(res.valid)
+        self.assertFalse(res.go_only)
+        self.assertEqual(res.path_count, 6)
+        self.assertEqual(res.reason, "paths outside eligible Go route domain")
+        self._assert_genesis_route(diff(("M", GENESIS_K), ("M", GENESIS_J), ("M", GENESIS_V)), go_only=False, endpoints=6, tree_b=tree, reason="paths outside eligible Go route domain")
+        self._assert_genesis_route(diff(("M", GENESIS_J), ("M", GENESIS_V)), go_only=False, endpoints=4, tree_b=tree, reason="no eligible Go files changed")
+
+    def test_genesis_missing_fixture(self):
+        tree = _genesis_tree()
+        res = subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(diff(("M", GENESIS_G), ("M", GENESIS_V)), tree_b=tree, tree_h=tree), lambda _p: False)
+        self.assertTrue(res.valid)
+        self.assertFalse(res.go_only)
+        self.assertEqual(res.path_count, 4)
+        self.assertEqual(res.reason, "paths outside eligible Go route domain")
+        self._assert_genesis_route(diff(("M", GENESIS_G), ("M", GENESIS_V)), go_only=False, endpoints=4, tree_b=tree, reason="paths outside eligible Go route domain")
+
+    def test_genesis_missing_vector(self):
+        tree = _genesis_tree()
+        payload = diff(("M", GENESIS_G), ("M", GENESIS_K), ("M", GENESIS_J), ("M", "tools/gen_cv_da_integrity.py"))
+        res = subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(payload, tree_b=tree, tree_h=tree), lambda _p: False)
+        self.assertTrue(res.valid)
+        self.assertFalse(res.go_only)
+        self.assertEqual(res.path_count, 8)
+        self.assertEqual(res.reason, "paths outside eligible Go route domain")
+        self._assert_genesis_route(payload, go_only=False, endpoints=8, tree_b=tree, reason="paths outside eligible Go route domain")
+        self._assert_genesis_route(diff(("M", GENESIS_G), ("M", GENESIS_J), *(("M", p) for p in GENESIS_D)), go_only=False, endpoints=10, tree_b=tree, reason="paths outside eligible Go route domain")
+        self._assert_genesis_route(diff(("M", GENESIS_G), ("M", GENESIS_J), ("M", "conformance/fixtures/CHANGELOG.md")), go_only=False, endpoints=6, tree_b=tree, reason="paths outside eligible Go route domain")
+
+    def test_genesis_mixed_fixtures(self):
+        extras = (
+            "conformance/fixtures/CV-MEMPOOL.json", "scripts/devnet-smoke.sh", "scripts/devnet-rpc-parity-smoke.sh",
+            "scripts/test_node_dry_run_parity.sh", "scripts/test_node_storage_lock_parity.sh", "scripts/tests/go_ci_env_test.sh",
+            "tools/tests/test_ci_formal_relevance.py", "tools/ci_formal_relevance.py", "tools/ci_test_relevance.py",
+            ".github/workflows/ci.yml", "conformance/fixtures/CV-DEVNET-GENESIS-extra.json", "conformance/fixtures/devnet/devnet-vault-create-02.json",
+        )
+        tree = _genesis_tree(*extras)
+        first = subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(diff(("M", GENESIS_G), ("M", GENESIS_J), ("M", GENESIS_V), ("M", extras[0])), tree_b=tree, tree_h=tree), lambda _p: False)
+        self.assertTrue(first.valid)
+        self.assertFalse(first.go_only)
+        self.assertEqual(first.path_count, 8)
+        self.assertEqual(first.reason, "paths outside eligible Go route domain")
+        for path in extras:
+            with self.subTest(extra=path):
+                self._assert_genesis_route(diff(("M", GENESIS_G), ("M", GENESIS_J), ("M", GENESIS_V), ("M", path)), go_only=False, endpoints=8, tree_b=tree, reason="paths outside eligible Go route domain")
+        self._assert_genesis_route(diff(("M", GENESIS_G), ("M", "conformance/fixtures/CV-MEMPOOL.json")), go_only=True, endpoints=4, tree_b=tree)
+
+    def test_genesis_deleted_fixture(self):
+        tree = _genesis_tree()
+        tree_no_j = _without_path(tree, GENESIS_J)
+        first = subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(diff(("M", GENESIS_G), ("D", GENESIS_J)), tree_b=tree, tree_h=tree_no_j), lambda _p: False)
+        self.assertTrue(first.valid)
+        self.assertFalse(first.go_only)
+        self.assertEqual(first.path_count, 3)
+        self.assertEqual(first.reason, "paths outside eligible Go route domain")
+        self._assert_genesis_route(diff(("M", GENESIS_G), ("D", GENESIS_J)), go_only=False, endpoints=3, tree_b=tree, tree_h=tree_no_j, reason="paths outside eligible Go route domain")
+        self._assert_genesis_route(diff(("M", GENESIS_G), ("M", GENESIS_J), ("D", GENESIS_V)), go_only=False, endpoints=5, tree_b=tree, tree_h=_without_path(tree, GENESIS_V), reason="paths outside eligible Go route domain")
+        self._assert_genesis_route(diff(("M", GENESIS_G), ("M", GENESIS_J), ("M", GENESIS_V), ("A", "conformance/MATRIX.md")), go_only=False, endpoints=7, tree_b=_without_path(tree, "conformance/MATRIX.md"), tree_h=tree, reason="paths outside eligible Go route domain")
+        self._assert_genesis_route(diff(("M", GENESIS_G), ("R100", GENESIS_J, GENESIS_V)), go_only=False, endpoints=4, tree_b=_without_path(tree, GENESIS_V), tree_h=tree_no_j, reason="paths outside eligible Go route domain")
+        self._assert_genesis_route(diff(("A", GENESIS_G), ("M", GENESIS_K), ("M", GENESIS_J), ("M", GENESIS_V)), go_only=False, endpoints=7, tree_b=_without_path(tree, GENESIS_G), tree_h=tree, reason="paths outside eligible Go route domain")
+        self._assert_genesis_route(diff(("D", GENESIS_G), ("M", GENESIS_K), ("M", GENESIS_J), ("M", GENESIS_V)), go_only=False, endpoints=7, tree_b=tree, tree_h=_without_path(tree, GENESIS_G), reason="paths outside eligible Go route domain")
+        self._assert_genesis_route(diff(("M", GENESIS_G), ("T", GENESIS_J)), go_only=False, endpoints=4, tree_b=tree, tree_h={**tree, GENESIS_J: "120000"}, reason="type change or non-regular path in diff")
+        self._assert_genesis_route(diff(("M", GENESIS_G), ("M", GENESIS_J), ("A", "go.work")), go_only=False, endpoints=5, tree_b=tree, tree_h={**tree, "go.work": "100644"}, reason="delegating repository config present: go.work")
+        inc = subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(diff(("M", GENESIS_G), ("M", GENESIS_J)), tree_b=tree, tree_h=tree, diff_stderr=b"warning: copy detection skipped.\n"), lambda _p: False)
+        self.assertEqual((inc.valid, inc.go_only, inc.reason), (True, False, "incomplete rename/copy detection uses dual route"))
+        trunc = subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(diff(("M", GENESIS_G), ("M", GENESIS_J))[:-1], tree_b=tree, tree_h=tree), lambda _p: False)
+        self.assertEqual((trunc.valid, trunc.go_only, trunc.path_count, trunc.reason), (False, False, 0, "empty or malformed diff"))
+
+    def test_genesis_rust_endpoint(self):
+        tree = _genesis_tree("clients/rust/Cargo.toml")
+        payload = diff(("M", GENESIS_G), ("M", GENESIS_J), ("M", GENESIS_V), ("M", "clients/rust/Cargo.toml"))
+        first = subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(payload, tree_b=tree, tree_h=tree), lambda _p: False)
+        self.assertTrue(first.valid)
+        self.assertFalse(first.go_only)
+        self.assertEqual(first.path_count, 8)
+        self.assertEqual(first.reason, "paths outside eligible Go route domain")
+        self._assert_genesis_route(payload, go_only=False, endpoints=8, tree_b=tree, reason="paths outside eligible Go route domain")
+        copy_payload = diff(("M", GENESIS_G), ("M", GENESIS_J), ("M", GENESIS_V), ("C100", "clients/rust/Cargo.toml", "clients/go/copy.go"))
+        self._assert_genesis_route(copy_payload, go_only=False, endpoints=8, tree_b=tree, tree_h={**tree, "clients/go/copy.go": "100644"}, reason="paths outside eligible Go route domain")
+
+    def _check_main_push_unit_boundaries(self, tree: dict[str, str], j0_ent: dict[str, tuple[int, bytes]], j1_ent: dict[str, tuple[int, bytes]]) -> None:
+        rm_payload = diff(("M", "README.md"))
+        ok_run = go_runner(rm_payload, tree_b=tree, tree_h=tree, entry_b=j1_ent, entry_h=j1_ent)
+        for ev, repo, ref in (("pull_request", subject.CANONICAL_REPO, subject.MAIN_REF), ("push", "fork/rubin-protocol", subject.MAIN_REF), ("push", subject.CANONICAL_REPO, "refs/heads/topic")):
+            res_ev = subject.decide_main_push_route(ev, repo, ref, BASE_OID, HEAD_OID, HEAD_OID, "false", "false", "false", ok_run, lambda _p: False)
+            self.assertEqual((res_ev.valid, res_ev.go_only, res_ev.reason), (False, False, "main push route requires canonical refs/heads/main push event"), f"{ev}:{repo}:{ref}")
+        bad_flags = ("", "null", '"false"', "0", "true", "NaN", "1e309", '{"a":1,"a":2}')
+        for pos, label in enumerate(("created", "deleted", "forced")):
+            for bad_flag in bad_flags:
+                flags = ["false", "false", "false"]
+                flags[pos] = bad_flag
+                res_f = subject.decide_main_push_route("push", subject.CANONICAL_REPO, subject.MAIN_REF, BASE_OID, HEAD_OID, HEAD_OID, flags[0], flags[1], flags[2], ok_run, lambda _p: False)
+                self.assertEqual((res_f.valid, res_f.go_only, res_f.reason), (False, False, f"push flag {label} must be JSON false"), f"{label}:{bad_flag}")
+        id_cases = (
+            (subject.ZERO_OID, HEAD_OID, HEAD_OID, HEAD_OID),
+            (BASE_OID, subject.ZERO_OID, subject.ZERO_OID, subject.ZERO_OID),
+            (HEAD_OID, HEAD_OID, HEAD_OID, HEAD_OID),
+            (BASE_OID, HEAD_OID, BASE_OID, HEAD_OID),
+        )
+        for before_s, after_s, ev_s, co_oid in id_cases:
+            run_id = go_runner(rm_payload, tree_b=tree, tree_h=tree, head_oid=co_oid, entry_b=j1_ent, entry_h=j1_ent)
+            res_id = subject.decide_main_push_route("push", subject.CANONICAL_REPO, subject.MAIN_REF, before_s, after_s, ev_s, "false", "false", "false", run_id, lambda _p: False)
+            self.assertEqual((res_id.valid, res_id.go_only, res_id.reason), (False, False, "invalid push commit identity"))
+        bad_push_cases = (
+            ("short", ok_run, "missing or invalid push event SHA"),
+            (HEAD_OID, go_runner(rm_payload, tree_b=tree, tree_h=tree, status_out=b" M README.md\0", entry_b=j1_ent, entry_h=j1_ent), "checkout is dirty or unreadable"),
+            (HEAD_OID, go_runner(rm_payload, tree_b=tree, tree_h=tree, ancestor_code=1, entry_b=j1_ent, entry_h=j1_ent), f"base commit {BASE_OID} is not an ancestor of {HEAD_OID}"),
+            (HEAD_OID, go_runner(rm_payload, tree_b=tree, tree_h=tree, diff_code=1, entry_b=j1_ent, entry_h=j1_ent), f"git diff failed for {BASE_OID}..{HEAD_OID}"),
+            (HEAD_OID, go_runner(rm_payload, tree_b=tree, tree_h=tree, entry_b=j1_ent, entry_h=j0_ent), "main push head genesis fixture mismatch"),
+            (HEAD_OID, go_runner(rm_payload, tree_b=tree, tree_h=tree, entry_b={**j1_ent, GENESIS_J: (0, b"")}, entry_h=j1_ent), "unrecognized base genesis fixture for main push"),
+        )
+        for ev_s, run_c, want_reason in bad_push_cases:
+            res_c = subject.decide_main_push_route("push", subject.CANONICAL_REPO, subject.MAIN_REF, BASE_OID, HEAD_OID, ev_s, "false", "false", "false", run_c, lambda _p: False)
+            self.assertEqual((res_c.valid, res_c.go_only, res_c.reason), (False, False, want_reason))
+        ok_push = subject.decide_main_push_route("push", subject.CANONICAL_REPO, subject.MAIN_REF, BASE_OID, HEAD_OID, HEAD_OID, "false", "false", "false", ok_run, lambda _p: False)
+        self.assertEqual((ok_push.valid, ok_push.go_only, ok_push.path_count), (True, True, 2))
+
+    def _check_fips_unit_boundaries(self, j0_ent: dict[str, tuple[int, bytes]], j1_ent: dict[str, tuple[int, bytes]]) -> None:
+        fips_j0 = subject.decide_fips_route("schedule", subject.CANONICAL_REPO, subject.MAIN_REF, HEAD_OID, go_runner(entry_h=j0_ent))
+        fips_j1 = subject.decide_fips_route("workflow_dispatch", subject.CANONICAL_REPO, subject.MAIN_REF, HEAD_OID, go_runner(entry_h=j1_ent))
+        self.assertEqual(((fips_j0.valid, fips_j0.go_only), (fips_j1.valid, fips_j1.go_only)), ((True, False), (True, True)))
+        bad_ev_cases = (
+            ("pull_request", subject.CANONICAL_REPO, subject.MAIN_REF),
+            ("schedule", "fork/rubin-protocol", subject.MAIN_REF),
+            ("workflow_dispatch", subject.CANONICAL_REPO, "refs/heads/topic"),
+        )
+        for ev, repo, ref in bad_ev_cases:
+            res_ev = subject.decide_fips_route(ev, repo, ref, HEAD_OID, go_runner(entry_h=j1_ent))
+            self.assertEqual((res_ev.valid, res_ev.go_only, res_ev.reason), (False, False, "nightly route requires canonical refs/heads/main schedule or workflow_dispatch"), f"{ev}:{repo}:{ref}")
+        for bad_sha, co_oid in ((subject.ZERO_OID, subject.ZERO_OID), ("short", HEAD_OID)):
+            res_s = subject.decide_fips_route("schedule", subject.CANONICAL_REPO, subject.MAIN_REF, bad_sha, go_runner(head_oid=co_oid, entry_h=j1_ent))
+            self.assertEqual((res_s.valid, res_s.go_only, res_s.reason), (False, False, "missing or invalid nightly event SHA"), bad_sha)
+        bad_run_cases = (
+            (go_runner(status_out=b" M README.md\0", entry_h=j1_ent), "checkout is dirty or unreadable"),
+            (go_runner(status_code=128, entry_h=j1_ent), "checkout is dirty or unreadable"),
+            (go_runner(head_oid=BASE_OID, entry_h=j1_ent), f"nightly checkout HEAD does not match {HEAD_OID}"),
+            (go_runner(head_code=1, entry_h=j1_ent), f"nightly checkout HEAD does not match {HEAD_OID}"),
+            (go_runner(checkout_code=1, entry_h=j1_ent), f"nightly checkout HEAD does not match {HEAD_OID}"),
+            (go_runner(entry_h={GENESIS_J: (128, b"")}), f"git ls-tree failed for {HEAD_OID}:{GENESIS_J}"),
+            (go_runner(entry_h={GENESIS_J: (0, b"")}), "unrecognized nightly genesis fixture"),
+            (go_runner(entry_h={**j1_ent, "clients/rust": (128, b"")}), f"git ls-tree failed for {HEAD_OID}:clients/rust"),
+            (go_runner(entry_h={**j1_ent, "clients/rust": (0, ls_entry_bytes("040000", "blob", PIN_R, "clients/rust"))}), "installed nightly Rust tree mismatch"),
+        )
+        for run_f, want_reason in bad_run_cases:
+            res_f = subject.decide_fips_route("schedule", subject.CANONICAL_REPO, subject.MAIN_REF, HEAD_OID, run_f)
+            self.assertEqual((res_f.valid, res_f.go_only, res_f.reason), (False, False, want_reason))
+
+    def test_installed_lookup_push_and_fips_unit_boundaries(self):
+        tree = _genesis_tree("README.md")
+        j1_ent = {GENESIS_J: (0, ls_entry_bytes("100644", "blob", PIN_J1, GENESIS_J)), "clients/rust": (0, ls_entry_bytes("040000", "tree", PIN_R, "clients/rust"))}
+        j0_ent = {GENESIS_J: (0, ls_entry_bytes("100644", "blob", PIN_J0, GENESIS_J)), "clients/rust": (0, ls_entry_bytes("040000", "tree", PIN_R, "clients/rust"))}
+        fail_j = subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(diff(("M", GENESIS_G)), tree_b=tree, tree_h=tree, entry_b={GENESIS_J: (128, b"")}, entry_h=j1_ent), lambda _p: False)
+        self.assertEqual((fail_j.valid, fail_j.go_only), (False, False))
+        good_entry = ls_entry_bytes("100644", "blob", PIN_J1, GENESIS_J)
+        for bad_raw in (good_entry[:-1], good_entry + good_entry, b"bad_entry\0", ls_entry_bytes("100644", "blob", PIN_J1, "README.md")):
+            bad_j = subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(diff(("M", GENESIS_G)), tree_b=tree, tree_h=tree, entry_b={GENESIS_J: (0, bad_raw)}, entry_h=j1_ent), lambda _p: False)
+            self.assertEqual((bad_j.valid, bad_j.go_only, bad_j.reason), (False, False, f"malformed tree entry for {BASE_OID}:{GENESIS_J}"))
+        ok_pre = subject.decide_go_route("pull_request", BASE_OID, HEAD_OID, go_runner(diff(("M", GENESIS_G)), tree_b=tree, tree_h=tree, entry_b={}, entry_h={}), lambda _p: False)
+        self.assertEqual((ok_pre.valid, ok_pre.go_only, ok_pre.path_count), (True, True, 2))
+        self._check_main_push_unit_boundaries(tree, j0_ent, j1_ent)
+        self._check_fips_unit_boundaries(j0_ent, j1_ent)
 
 
 if __name__ == "__main__":
