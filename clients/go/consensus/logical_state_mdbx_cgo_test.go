@@ -18,6 +18,7 @@ import (
 	"go/token"
 	"go/types"
 	"maps"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1284,8 +1285,11 @@ func imageEntryTypes(fset *token.FileSet, name string, importer logicalMDBXStubI
 }
 
 type (
-	// imageMethodCensus finds the selectors that can reach one method: directly, through promotion, or through an interface or a type parameter that a
-	// type with the method can stand for. A selector, a type argument or a field embedded in a carrier counts as a reference if its type is not resolved.
+	// imageMethodCensus finds the selectors that can reach one method of a type without type parameters: directly, through promotion, or through an
+	// interface or a type parameter that a type with the method can stand for. The type check has only stubs for packages outside the scan and leaves
+	// names open there: without an object, or generic without type arguments. A selector, a type argument or an embedded field without a type counts as
+	// a reference, a generic declaration with an open name can have any type arguments, and once a name is open, an interface with a method of the
+	// same signature counts whatever else it asks for.
 	imageMethodCensus struct {
 		target    *types.Func
 		sites     map[*ast.SelectorExpr]*types.Selection
@@ -1293,12 +1297,13 @@ type (
 		carriers  []types.Type                      // types that have a method of this name or get one from an embedded field
 		params    map[*types.TypeParam]imageTypeArg // the generic declaration and the index of a type parameter
 		instances map[string][][]types.Type
-		opaque    map[string]bool // generic functions and types with a use whose type arguments are unknown
+		open      map[string]bool // names that the type check left open in some place
 	}
 	imageTypeArg struct {
-		owner string
-		index int
+		owner, name string
+		index       int
 	}
+	imageBound map[string]map[int]types.Type // the types that the type parameters of a generic declaration stand for
 )
 
 func newImageMethodCensus(t *testing.T, pkg *types.Package, receiver, name string) *imageMethodCensus {
@@ -1307,7 +1312,7 @@ func newImageMethodCensus(t *testing.T, pkg *types.Package, receiver, name strin
 	logicalMDBXAssert(t, target != nil, "missing method declaration %s.%s", receiver, name)
 	return &imageMethodCensus{
 		target: target, carriers: []types.Type{target.Signature().Recv().Type()}, sites: map[*ast.SelectorExpr]*types.Selection{}, params: map[*types.TypeParam]imageTypeArg{},
-		instances: map[string][][]types.Type{}, opaque: map[string]bool{},
+		instances: map[string][][]types.Type{}, open: map[string]bool{},
 	}
 }
 
@@ -1329,16 +1334,16 @@ func (c *imageMethodCensus) is(obj types.Object) bool {
 func (c *imageMethodCensus) add(files []*ast.File, info *types.Info) {
 	for _, file := range files {
 		for node := range ast.Preorder(file) {
-			selector, ok := node.(*ast.SelectorExpr)
-			if !ok || selector.Sel.Name != c.target.Name() {
-				continue
+			switch node := node.(type) {
+			case *ast.Ident:
+				obj, declares := info.Defs[node]
+				field, _ := obj.(*types.Var)
+				if _, uses := info.Uses[node]; !uses && (!declares || field != nil && field.Embedded()) { // an embedded type is also a field
+					c.open[node.Name] = true
+				}
+			case *ast.SelectorExpr:
+				c.site(node, info)
 			}
-			id, _ := selector.X.(*ast.Ident)
-			if _, qualified := info.Uses[id].(*types.PkgName); qualified { // a package has no methods
-				continue
-			}
-			c.sites[selector] = info.Selections[selector]
-			c.order = append(c.order, selector)
 		}
 	}
 	seen := map[types.Type]bool{}
@@ -1349,14 +1354,28 @@ func (c *imageMethodCensus) add(files []*ast.File, info *types.Info) {
 		c.declare(obj, seen)
 	}
 	for id, obj := range info.Uses {
-		instance, known := info.Instances[id]
-		if known {
+		if instance, known := info.Instances[id]; known {
 			key := imageGenericKey(obj, instance.TypeArgs.Len())
 			c.instances[key] = append(c.instances[key], slices.Collect(instance.TypeArgs.Types()))
-		} else if generic, ok := obj.Type().(interface{ TypeParams() *types.TypeParamList }); ok && generic.TypeParams().Len() > 0 {
-			c.opaque[imageGenericKey(obj, generic.TypeParams().Len())] = true
+		} else if imageGeneric(obj) {
+			c.open[obj.Name()] = true
 		}
 	}
+}
+
+func (c *imageMethodCensus) site(selector *ast.SelectorExpr, info *types.Info) {
+	id, _ := selector.X.(*ast.Ident)
+	_, qualified := info.Uses[id].(*types.PkgName) // a package has no methods
+	if !qualified && selector.Sel.Name == c.target.Name() {
+		c.sites[selector] = info.Selections[selector]
+		c.order = append(c.order, selector)
+	}
+}
+
+func imageGeneric(obj types.Object) bool {
+	_, variable := obj.(*types.Var) // its type can be an instance
+	generic, ok := obj.Type().(interface{ TypeParams() *types.TypeParamList })
+	return ok && !variable && generic.TypeParams().Len() > 0
 }
 
 func imageGenericKey(obj types.Object, params int) string {
@@ -1379,7 +1398,7 @@ func (c *imageMethodCensus) carry(typ types.Type, seen map[types.Type]bool) {
 func (c *imageMethodCensus) declare(obj types.Object, seen map[types.Type]bool) {
 	own := func(owner types.Object, params *types.TypeParamList) {
 		for i := range params.Len() {
-			c.params[params.At(i)] = imageTypeArg{imageGenericKey(owner, params.Len()), i}
+			c.params[params.At(i)] = imageTypeArg{imageGenericKey(owner, params.Len()), owner.Name(), i}
 		}
 	}
 	switch obj := obj.(type) {
@@ -1399,12 +1418,13 @@ func (c *imageMethodCensus) declare(obj types.Object, seen map[types.Type]bool) 
 }
 
 // scan checks the package path after the packages that it imports, so that all of them share the consensus types of i.
+// It takes the packages that it checks out of sources and puts their types into i.
 func (i logicalMDBXStubImporter) scan(fset *token.FileSet, sources map[string][]*ast.File, path string, visit func([]*ast.File, *types.Info)) {
 	files := sources[path]
 	delete(sources, path)
 	for _, file := range files {
 		for _, spec := range file.Imports {
-			i.scan(fset, sources, strings.Trim(spec.Path.Value, `"`), visit)
+			i.scan(fset, sources, strings.Trim(spec.Path.Value, "\"`"), visit)
 		}
 	}
 	if files != nil {
@@ -1435,17 +1455,29 @@ func (c *imageMethodCensus) reaches(typ types.Type, path map[types.Type]bool) bo
 	if param, ok := types.Unalias(typ).(*types.TypeParam); ok {
 		return c.substitutes(param, path)
 	}
-	obj, _, _ := types.LookupFieldOrMethod(typ, true, c.target.Pkg(), c.target.Name())
-	fn, ok := obj.(*types.Func)
-	if !ok || c.is(fn) || types.IsInterface(typ) {
-		return !ok && imageUnresolved(typ, 8) || ok && (c.is(fn) || c.dispatches(typ, path))
+	obj, index, _ := types.LookupFieldOrMethod(typ, true, c.target.Pkg(), c.target.Name())
+	above := len(index) - 2 // an unresolved type embedded above the owner of obj comes first if it has the method
+	if obj == nil {
+		above = math.MaxInt
 	}
-	return c.dispatches(fn.Signature().Recv().Type(), path)
+	if imageUnresolved(typ, above) {
+		return true
+	}
+	fn, ok := obj.(*types.Func)
+	if !ok || c.is(fn) {
+		return ok
+	}
+	for _, field := range index[:len(index)-1] {
+		if outer, embeds := imageDeref(typ).Underlying().(*types.Struct); embeds {
+			typ = outer.Field(field).Type()
+		}
+	}
+	return c.dispatches(typ, path)
 }
 
 func (c *imageMethodCensus) substitutes(param *types.TypeParam, path map[types.Type]bool) bool {
 	arg, known := c.params[param]
-	if !known || c.opaque[arg.owner] || path[param] {
+	if !known || c.open[arg.name] || path[param] {
 		return !path[param]
 	}
 	path[param] = true
@@ -1457,12 +1489,14 @@ func (c *imageMethodCensus) substitutes(param *types.TypeParam, path map[types.T
 func (c *imageMethodCensus) dispatches(typ types.Type, path map[types.Type]bool) bool {
 	iface, ok := typ.Underlying().(*types.Interface)
 	return ok && slices.ContainsFunc(c.carriers, func(carrier types.Type) bool {
-		bound := map[*types.TypeParam]types.Type{}
-		for i := range iface.NumMethods() {
-			want := iface.Method(i)
+		bound, inner := imageBound{}, imageBound{}
+		for want := range iface.Methods() {
+			if len(c.open) > 0 && want.Name() != c.target.Name() { // a type with an open name can have it
+				continue
+			}
 			obj, _, _ := types.LookupFieldOrMethod(carrier, true, want.Pkg(), want.Name())
 			got, ok := obj.(*types.Func)
-			if !ok && !imageUnresolved(carrier, 8) || ok && !imageUnify(want.Signature(), got.Signature(), bound) {
+			if !ok || !c.unify(want.Signature(), got.Signature(), bound, inner) {
 				return false
 			}
 		}
@@ -1477,12 +1511,28 @@ func (c *imageMethodCensus) dispatches(typ types.Type, path map[types.Type]bool)
 
 // imageUnresolved reports whether typ, or a type that it embeds up to depth levels down, has no resolved type.
 func imageUnresolved(typ types.Type, depth int) bool {
-	var embedded []types.Type
+	all := []types.Type{typ}
+	for done := 0; depth >= 0 && done < len(all); depth-- {
+		level := all[done:]
+		done = len(all)
+		for _, typ := range level {
+			if imageDeref(typ).Underlying() == types.Typ[types.Invalid] {
+				return true
+			}
+			for _, inner := range imageEmbedded(typ) {
+				if !slices.Contains(all, inner) {
+					all = append(all, inner)
+				}
+			}
+		}
+	}
+	return false
+}
+
+func imageEmbedded(typ types.Type) (embedded []types.Type) {
 	switch typ := imageDeref(typ).Underlying().(type) {
-	case *types.Basic:
-		return typ.Kind() == types.Invalid
 	case *types.Interface:
-		embedded = slices.Collect(typ.EmbeddedTypes())
+		return slices.Collect(typ.EmbeddedTypes())
 	case *types.Struct:
 		for field := range typ.Fields() {
 			if field.Embedded() {
@@ -1490,33 +1540,22 @@ func imageUnresolved(typ types.Type, depth int) bool {
 			}
 		}
 	}
-	return depth > 0 && slices.ContainsFunc(embedded, func(inner types.Type) bool { return imageUnresolved(inner, depth-1) })
+	return embedded
 }
 
 // instantiated reports whether known instantiations give the type parameters of bound their types. path holds the questions under way.
-func (c *imageMethodCensus) instantiated(bound map[*types.TypeParam]types.Type, path map[string]bool) bool {
-	wanted := map[string]map[int]types.Type{}
-	for param, want := range bound {
-		arg, known := c.params[param]
-		if !known || c.opaque[arg.owner] {
-			return true
-		}
-		if wanted[arg.owner] == nil {
-			wanted[arg.owner] = map[int]types.Type{}
-		}
-		wanted[arg.owner][arg.index] = want
-	}
-	key := fmt.Sprint(wanted)
-	if len(wanted) == 0 || path[key] {
-		return len(wanted) == 0
+func (c *imageMethodCensus) instantiated(bound imageBound, path map[string]bool) bool {
+	key := fmt.Sprint(bound)
+	if len(bound) == 0 || path[key] {
+		return len(bound) == 0
 	}
 	path[key] = true
 	defer delete(path, key)
-	for owner, wants := range wanted {
+	for owner, wants := range bound {
 		if !slices.ContainsFunc(c.instances[owner], func(args []types.Type) bool {
-			next := map[*types.TypeParam]types.Type{}
-			for index, want := range wants {
-				if !imageUnify(args[index], want, next) {
+			next, inner := imageBound{}, imageBound{}
+			for index, arg := range args {
+				if want := wants[index]; want != nil && !c.unify(arg, want, next, inner) {
 					return false
 				}
 			}
@@ -1528,19 +1567,16 @@ func (c *imageMethodCensus) instantiated(bound map[*types.TypeParam]types.Type, 
 	return true
 }
 
-// imageUnify matches got with a pattern whose type parameters stand for types and records them in bound. Two checks of one package give one named type
-// two identities, so equal names match. Where a type parameter could hide, a difference in a length, key, field, method or type argument is ignored.
-func imageUnify(pattern, got types.Type, bound map[*types.TypeParam]types.Type) bool {
+// unify matches got with a pattern whose type parameters stand for types. bound records them, inner does it for the type parameters in got. Two checks
+// of one package give one named type two identities, so equal names match. A pattern that is not resolved matches every type. Where a type parameter could
+// hide, a difference in a length, key, field, method or type argument is ignored.
+func (c *imageMethodCensus) unify(pattern, got types.Type, bound, inner imageBound) bool {
 	pattern, got = types.Unalias(pattern), types.Unalias(got)
-	if _, open := got.(*types.TypeParam); open {
+	if _, free := got.(*types.TypeParam); free || pattern == types.Typ[types.Invalid] {
 		return true
 	}
 	if param, ok := pattern.(*types.TypeParam); ok {
-		if prior := bound[param]; prior != nil {
-			return imageUnify(prior, got, bound)
-		}
-		bound[param] = got
-		return true
+		return c.bind(c.params[param], got, bound, inner)
 	}
 	if reflect.TypeOf(pattern) != reflect.TypeOf(got) {
 		return false
@@ -1550,20 +1586,35 @@ func imageUnify(pattern, got types.Type, bound map[*types.TypeParam]types.Type) 
 		return types.Identical(want, got)
 	case interface{ Elem() types.Type }:
 		other, ok := got.(interface{ Elem() types.Type })
-		return ok && imageUnify(want.Elem(), other.Elem(), bound)
+		return ok && c.unify(want.Elem(), other.Elem(), bound, inner)
 	case *types.Signature:
 		other, ok := got.(*types.Signature)
-		return ok && want.Variadic() == other.Variadic() && imageUnify(want.Params(), other.Params(), bound) && imageUnify(want.Results(), other.Results(), bound)
+		return ok && want.Variadic() == other.Variadic() && c.unify(want.Params(), other.Params(), bound, inner) && c.unify(want.Results(), other.Results(), bound, inner)
 	case *types.Tuple:
 		other, ok := got.(*types.Tuple)
 		for i := range min(want.Len(), other.Len()) {
-			ok = ok && imageUnify(want.At(i).Type(), other.At(i).Type(), bound)
+			ok = ok && c.unify(want.At(i).Type(), other.At(i).Type(), bound, inner)
 		}
 		return ok && want.Len() == other.Len()
 	case *types.Named:
 		other, ok := got.(*types.Named)
 		return ok && imageGenericKey(want.Obj(), 0) == imageGenericKey(other.Obj(), 0)
 	}
+	return true
+}
+
+// bind lets the type parameter arg stand for got, or matches got with the type that arg stands for. One that is open or not known can stand for all.
+func (c *imageMethodCensus) bind(arg imageTypeArg, got types.Type, bound, inner imageBound) bool {
+	if arg.owner == "" || c.open[arg.name] {
+		return true
+	}
+	if prior := bound[arg.owner][arg.index]; prior != nil {
+		return c.unify(prior, got, inner, inner)
+	}
+	if bound[arg.owner] == nil {
+		bound[arg.owner] = map[int]types.Type{}
+	}
+	bound[arg.owner][arg.index] = got
 	return true
 }
 
@@ -1579,6 +1630,11 @@ func imageContextStub(t *testing.T) *types.Package {
 	fset := token.NewFileSet()
 	_, pkg := imageEntryTypes(fset, "context", logicalMDBXStubImporter{}, true, imageCensusSource(t, fset, "package context; type Context interface{ Err() error }")...)
 	return pkg
+}
+
+// imageCensusPlace reports whether source has the method name of a selector at offset. The sources call the value of another type o.
+func imageCensusPlace(source string, offset int) bool {
+	return strings.HasPrefix(source[offset:], "CheckHistoryMDBX") && !strings.HasSuffix(source[:offset], "o.")
 }
 
 // checkImageMethodCensus scans one source that uses the method, in the package that declares it or in another package.
@@ -1600,6 +1656,10 @@ func (*ImageCompletePlanInputV1) CheckHistoryMDBX(context.Context) (ImageComplet
 	const wrapped = "type wrapper struct{ *Plan }\nfunc (wrapper) Extra(func(at int) error) {}\n"
 	const other = "type other struct{}\nfunc (*other) CheckHistoryMDBX(context.Context) (Coverage, *Failure, error) { return Coverage{}, nil, nil }\n"
 	const held = "type check interface{ CheckHistoryMDBX(context.Context) (Coverage, *Failure, error) }\ntype held struct{ check }\nfunc (held) Extra() (rows map[string]int) { return }\n"
+	const size = "func size[T interface{ CheckHistoryMDBX(context.Context) (Coverage, *Failure, error) }](v T, ctx context.Context) int { v.CheckHistoryMDBX(ctx); return 0 }\n"
+	const job = "type job[T interface{ CheckHistoryMDBX(context.Context) (Coverage, *Failure, error) }] struct{ in T }\nfunc (j job[T]) run(ctx context.Context) { j.in.CheckHistoryMDBX(ctx) }\n"
+	const two = "type View[A, B any] interface{ CheckHistoryMDBX(context.Context) (Coverage, *Failure, error); First() A; Last() B }\ntype in[T any] struct{}\nfunc (in[T]) First() (at []T) { return }\nfunc (in[T]) Last() (at []int) { return }\n"
+	const more = "type more interface{ CheckHistoryMDBX(context.Context) (Coverage, *Failure, error); Extra() }\nfunc run(v more, ctx context.Context) { v.CheckHistoryMDBX(ctx) }\n"
 	const short = "type short struct{}\nfunc (*short) CheckHistoryMDBX(context.Context) (int, string, error) { return 0, \"\", nil }\n"
 	for _, tc := range []struct {
 		name, src string
@@ -1636,6 +1696,27 @@ func (*ImageCompletePlanInputV1) CheckHistoryMDBX(context.Context) (ImageComplet
 		{"reference_before_other", other + "func f(p *Plan, o *other, ctx context.Context) { p.CheckHistoryMDBX(ctx); o.CheckHistoryMDBX(ctx) }\n", true},
 		{"pointer_constraint_both", pointer + other + "func f(p *Plan, o *other, ctx context.Context) { read(o, ctx); read(p, ctx) }\n", true},
 		{"unnamed_wrapper", "type extra struct{}\nfunc (extra) Extra() {}\nfunc f(p *Plan, ctx context.Context) { var v interface{ CheckHistoryMDBX(context.Context) (Coverage, *Failure, error); Extra() } = struct{ *Plan; extra }{p, extra{}}; v.CheckHistoryMDBX(ctx) }\n", true},
+		{"reference_between_others", other + "func f(p *Plan, o *other, ctx context.Context) { o.CheckHistoryMDBX(ctx); p.CheckHistoryMDBX(ctx); o.CheckHistoryMDBX(ctx) }\n", true},
+		{"alias_in_interface", "type cover = Coverage\ntype wrapper struct{ *Plan }\nfunc (wrapper) Extra(any) {}\nfunc f(v interface{ CheckHistoryMDBX(context.Context) (cover, *Failure, error); Extra(any) }, ctx context.Context) { v.CheckHistoryMDBX(ctx) }\n", true},
+		{"result_view_repeated", "type View[R, F any] interface{ CheckHistoryMDBX(context.Context) (R, F, error); Last() R }\nfunc read[R, F any](v View[R, F], ctx context.Context) { v.CheckHistoryMDBX(ctx) }\ntype wrapper struct{ *Plan }\nfunc (wrapper) Last() (last Coverage) { return }\nfunc f(w wrapper, ctx context.Context) { read[Coverage, *Failure](w, ctx) }\n", true},
+		{"unresolved_pointer_embedded", held + "type inner struct{ missing }\ntype closing struct{ *Plan; *inner }\nfunc f(v interface{ check; Close() error }, ctx context.Context) { v.CheckHistoryMDBX(ctx) }\n", true},
+		{"open_name_in_map_key", size + "func f(p *Plan, ctx context.Context) { _ = map[string]int{missing: size(p, ctx)} }\n", true},
+		{"open_name_in_literal", size + "func f(p *Plan, ctx context.Context) { _ = missing{size(p, ctx): 0} }\n", true},
+		{"open_name_in_make", size + "func f(p *Plan, ctx context.Context) { _ = make(missing, size(p, ctx)) }\n", true},
+		{"open_name_in_call", size + "func f(done struct{ at missing }, p *Plan, ctx context.Context) { done.at(size(p, ctx)) }\n", true},
+		{"open_name_in_range", size + "func f(p *Plan, ctx context.Context) { for []int{0}[size(p, ctx)] = range missing { } }\n", true},
+		{"open_name_in_assertion", job + "func f(v missing) any { return v.(job[*Plan]) }\n", true},
+		{"open_name_in_type", job + "var keep missing[job[*Plan]]\n", true},
+		{"open_name_of_package", "import \"x/out\"\n" + more + "func f(ctx context.Context) { run(out.New(), ctx) }\n", true},
+		{"open_name_embedded", "import \"x/out\"\n" + more + "type wrapper struct{ out.Wrapper }\nfunc f(w wrapper, ctx context.Context) { run(w, ctx) }\n", true},
+		{"second_declaration", more + "type wrapper struct{}\ntype wrapper struct{ *Plan }\nfunc (wrapper) Extra() {}\nfunc f(w wrapper, ctx context.Context) { run(w, ctx) }\n", true},
+		{"unresolved_in_interface", "func f(v interface{ CheckHistoryMDBX(context.Context) (missing, *Failure, error) }, ctx context.Context) { v.CheckHistoryMDBX(ctx) }\n", true},
+		{"unresolved_above_other", other + "type deep struct{ *other }\ntype outer struct{ missing; deep }\nfunc f(v outer, ctx context.Context) { v.CheckHistoryMDBX(ctx) }\n", true},
+		{"unresolved_ten_levels_down", held + "type l0 struct{ l1 }\ntype l1 struct{ *l2 }\ntype l2 struct{ l3 }\ntype l3 struct{ *l4 }\ntype l4 struct{ l5 }\ntype l5 struct{ *l6 }\ntype l6 struct{ l7 }\ntype l7 struct{ *l8 }\ntype l8 struct{ l9 }\ntype l9 struct{ *l10 }\ntype l10 missing\nfunc read[T check](v T, ctx context.Context) { v.CheckHistoryMDBX(ctx) }\nfunc f(v l0, ctx context.Context) { read[l0](v, ctx) }\n", true},
+		{"parameters_of_two_calls", two + "func one[T any](p *Plan, v any, ctx context.Context) { if v, ok := v.(View[T, T]); ok { v.CheckHistoryMDBX(ctx) } else { one[[]T](p, struct{ *Plan; in[T] }{p, in[T]{}}, ctx) } }\nfunc f(p *Plan, ctx context.Context) { one[int](p, nil, ctx) }\n", true},
+		{"arguments_of_two_calls", two + "func read[A, B any](v View[A, B], ctx context.Context) { v.CheckHistoryMDBX(ctx) }\nfunc one[T any](p *Plan, v any, ctx context.Context) { if v, ok := v.(View[T, T]); ok { read[T, T](v, ctx) } else { one[[]T](p, struct{ *Plan; in[T] }{p, in[T]{}}, ctx) } }\nfunc f(p *Plan, ctx context.Context) { one[int](p, nil, ctx) }\n", true},
+		{"generic_method", view + "type box[R any] struct{}\nfunc (box[R]) run[F any](v View[R, F], ctx context.Context) { v.CheckHistoryMDBX(ctx) }\nfunc f(p *Plan, ctx context.Context) { box[Coverage]{}.run(p, ctx) }\n", true},
+		{"generic_alias", view + "type box[A, B any] struct{ v View[A, B] }\nfunc (b box[A, B]) run(ctx context.Context) { b.v.CheckHistoryMDBX(ctx) }\ntype half[A any] = box[A, *Failure]\nvar keep half[Coverage]\n", true},
 
 		{"other_receiver", other + "func f(p *other, ctx context.Context) { p.CheckHistoryMDBX(ctx) }\nvar keep = (*other).CheckHistoryMDBX\n", false},
 		{"field_and_local", "type names struct{ CheckHistoryMDBX int }\nfunc f(n names) int { CheckHistoryMDBX := n.CheckHistoryMDBX; return CheckHistoryMDBX }\n", false},
@@ -1648,13 +1729,26 @@ func (*ImageCompletePlanInputV1) CheckHistoryMDBX(context.Context) (ImageComplet
 		{"result_view_unused", view, false},
 		{"generic_receiver_other", view + "type box[A, B any] struct{ v View[A, B] }\nfunc (b box[R, F]) run(ctx context.Context) { b.v.CheckHistoryMDBX(ctx); b.run(ctx) }\nvar keep box[int, string]\n", false},
 		{"recursive_generic_other", short + "type View[R, F any] interface{ CheckHistoryMDBX(context.Context) (R, F, error) }\nfunc read[R, F any](v View[R, F], ctx context.Context) { v.CheckHistoryMDBX(ctx); read[R, F](v, ctx) }\nfunc f(ctx context.Context) { read(new(short), ctx) }\n", false},
+		{"other_member", "func f(p *Plan) any { return p.Attempt }\nvar keep = context.CheckHistoryMDBX\n", false},
+		{"interface_one_difference", "type wrapper struct{ *Plan }\nfunc (wrapper) Extra(int, ...string) (at *int) { return }\ntype check interface{ CheckHistoryMDBX(context.Context) (Coverage, *Failure, error) }\nfunc f(a interface{ check; Extra(string, ...string) *int }, b interface{ check; Extra(int, []string) *int }, d interface{ check; Extra(int, ...string) *string }, e interface{ check; Extra(int, ...string) (*int, error) }, g interface{ CheckHistoryMDBX(context.Context) (wrapper, *Failure, error) }, ctx context.Context) { a.CheckHistoryMDBX(ctx); b.CheckHistoryMDBX(ctx); d.CheckHistoryMDBX(ctx); e.CheckHistoryMDBX(ctx); g.CheckHistoryMDBX(ctx) }\n", false},
+		{"constraint_receiver_other", other + "type check interface{ CheckHistoryMDBX(context.Context) (Coverage, *Failure, error) }\ntype stage[T check] struct{ in T }\nfunc (s *stage[T]) run(ctx context.Context) { s.in.CheckHistoryMDBX(ctx) }\nvar keep stage[*other]\n", false},
+		{"unresolved_field_other", other + "type ring[T any] struct{ *ring[T] }\ntype deep struct{ *other }\ntype side struct{ missing }\ntype closing struct{ deep; side; *ring[int]; at missing }\ntype plain interface{ CheckHistoryMDBX(context.Context) }\nfunc read[T plain](v T, ctx context.Context) { v.CheckHistoryMDBX(ctx) }\nfunc f(v closing, w *ring[int], p plain, ctx context.Context) { v.CheckHistoryMDBX(ctx); read[*ring[int]](w, ctx); p.CheckHistoryMDBX(ctx) }\n", false},
+		{"result_view_repeated_other", "type View[R, F any] interface{ CheckHistoryMDBX(context.Context) (R, F, error); Last() R }\nfunc read[R, F any](v View[R, F], ctx context.Context) { v.CheckHistoryMDBX(ctx) }\ntype wrapper struct{ *Plan }\nfunc (wrapper) Last() (last int) { return }\nvar keep = read[Coverage, *Failure]\n", false},
+		{"generic_field_other", view + "type box[A, B any] struct{ v View[A, B] }\nfunc (b box[R, F]) run(ctx context.Context) { b.v.CheckHistoryMDBX(ctx) }\ntype outer[A, B any] struct{ in box[A, B] }\nvar keep outer[int, string]\n", false},
+		{"view_instance_other", short + "type View[R, F any] interface{ CheckHistoryMDBX(context.Context) (R, F, error) }\nvar keep View[Coverage, *Failure]\nfunc f(v interface{ CheckHistoryMDBX(context.Context) (int, string, error) }, ctx context.Context) { v.CheckHistoryMDBX(ctx) }\n", false},
+		{"wrapped_reader_without_carrier", "type check interface{ CheckHistoryMDBX(context.Context) (Coverage, *Failure, error) }\ntype reader interface{ check; Extra() }\ntype held struct{ reader }\nfunc f(h held, ctx context.Context) { h.CheckHistoryMDBX(ctx) }\n", false},
+		{"generic_method_other", view + "type box[R any] struct{}\nfunc (box[R]) run[F any](v View[R, F], ctx context.Context) { v.CheckHistoryMDBX(ctx) }\nvar keep = box[int]{}.run[*Failure]\n", false},
+		{"name_of_generic_other", view + "type box[A, B any] struct{ a A; b B }\nfunc f(read box[int, string]) int { return read.a }\n", false},
+		{"result_view_two_halves_other", view + "var a, b = read[Coverage, string], read[int, *Failure]\n", false},
+		{"parameter_with_two_types_other", "type with[T any] struct{ *Plan }\nfunc (with[T]) A() (at []T) { return }\nfunc (with[T]) B() (at []int) { return }\nfunc (with[T]) C() (at []T) { return }\nfunc (with[T]) D() (at []string) { return }\nfunc read[R, S any](v any, ctx context.Context) { v.(interface{ CheckHistoryMDBX(context.Context) (Coverage, *Failure, error); A() R; B() R; C() S; D() S }).CheckHistoryMDBX(ctx) }\nfunc f(v with[int], ctx context.Context) { read[[]int, []string](v, ctx) }\n", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fset := token.NewFileSet()
 			imports, declared := logicalMDBXStubImporter{local: map[string]*types.Package{"context": imageContextStub(t)}}, imageCensusSource(t, fset, decl)
 			scan := func(pkg, header, qualifier string) {
 				names := strings.NewReplacer("Plan", qualifier+"ImageCompletePlanInputV1", "Coverage", qualifier+"ImageCompleteHistoryCoverageV1", "Failure", qualifier+"ImageCompleteHistoryFailureV1")
-				files := imageCensusSource(t, fset, header+names.Replace(tc.src))
+				source := header + names.Replace(tc.src)
+				files := imageCensusSource(t, fset, source)
 				if !external {
 					files = append(files, declared...)
 				}
@@ -1664,8 +1758,10 @@ func (*ImageCompletePlanInputV1) CheckHistoryMDBX(context.Context) (ImageComplet
 				}
 				census := newImageMethodCensus(t, imports.consensus, "ImageCompletePlanInputV1", "CheckHistoryMDBX")
 				census.add(files, info)
+				census.add(nil, &types.Info{}) // a later package takes nothing back
 				pos, hit := census.reference()
 				logicalMDBXAssert(t, hit == tc.wantHit && hit == pos.IsValid(), "%s hit=%v at %s, want %v", tc.name, hit, fset.Position(pos), tc.wantHit)
+				logicalMDBXAssert(t, !hit || imageCensusPlace(source, fset.Position(pos).Offset), "%s: %s is no use of the method", tc.name, fset.Position(pos))
 			}
 			if !external {
 				scan(path, "package consensus\nimport \"context\"\n", "")
@@ -1683,21 +1779,22 @@ func (*ImageCompletePlanInputV1) CheckHistoryMDBX(context.Context) (ImageComplet
 		t.Run("from_node/"+use, func(t *testing.T) {
 			fset := token.NewFileSet()
 			imports, declared := logicalMDBXStubImporter{local: map[string]*types.Package{"context": imageContextStub(t)}}, imageCensusSource(t, fset, decl)
-			node := imageCensusSource(t, fset, "package node; import (\"context\"; c \""+path+"\"); type Handle "+handle)
+			node := imageCensusSource(t, fset, "package node; import (\"context\"; c \""+path+"\"; _ \"x/cmd\"); type Handle "+handle)
 			_, imports.consensus = imageEntryTypes(fset, "consensus", imports, true, declared...)
 			_, imports.local["x/node"] = imageEntryTypes(fset, "x/node", imports, true, node...)
 			_, imports.consensus = imageEntryTypes(fset, path, imports, true, declared...)
 			census := newImageMethodCensus(t, imports.consensus, "ImageCompletePlanInputV1", "CheckHistoryMDBX")
-			command := imageCensusSource(t, fset, "package main; import (\"context\"; \"x/node\"); func f(h node.Handle, ctx context.Context) { "+use+".CheckHistoryMDBX(ctx) }")
+			source := "package main; import (\"context\"; `x/node`); func f(h node.Handle, ctx context.Context) { " + use + ".CheckHistoryMDBX(ctx) }"
+			command := imageCensusSource(t, fset, source)
 			imports.scan(fset, map[string][]*ast.File{"x/cmd": command, "x/node": node}, "x/cmd", census.add)
-			_, hit := census.reference()
-			logicalMDBXAssert(t, hit, "the call through another package is no reference")
+			pos, hit := census.reference()
+			logicalMDBXAssert(t, hit && imageCensusPlace(source, fset.Position(pos).Offset), "the call through another package is no reference")
 			_, imports.consensus = imageEntryTypes(fset, path, imports, true, declared...) // node keeps the types of the check before
 			census = newImageMethodCensus(t, imports.consensus, "ImageCompletePlanInputV1", "CheckHistoryMDBX")
 			info, _ := imageEntryTypes(fset, "x/cmd", imports, true, command...)
 			census.add(command, info)
-			_, hit = census.reference()
-			logicalMDBXAssert(t, hit, "the call with the types of an earlier check is no reference")
+			pos, hit = census.reference()
+			logicalMDBXAssert(t, hit && imageCensusPlace(source, fset.Position(pos).Offset), "the call with the types of an earlier check is no reference")
 		})
 	}
 	t.Run("misspelled", func(t *testing.T) {
