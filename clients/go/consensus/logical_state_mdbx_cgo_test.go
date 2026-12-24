@@ -1289,7 +1289,8 @@ type (
 	// interface or a type parameter that a type with the method can stand for. The type check has only stubs for packages outside the scan and leaves
 	// names open there: without an object, or generic without type arguments. A selector, a type argument or an embedded field without a type counts as
 	// a reference, a generic declaration with an open name can have any type arguments, and once a name is open, an interface with a method of the
-	// same signature counts whatever else it asks for.
+	// same signature counts whatever else it asks for. Limits: of two declarations of one name only the first counts, and in v.part.M() the type check
+	// takes a part that an unresolved embedded type hides.
 	imageMethodCensus struct {
 		target    *types.Func
 		sites     map[*ast.SelectorExpr]*types.Selection
@@ -1378,8 +1379,8 @@ func imageGeneric(obj types.Object) bool {
 	return ok && !variable && generic.TypeParams().Len() > 0
 }
 
-// imageGenericKey names a declaration in the same way in all checks of one package. A method or a local type can have the name of another declaration,
-// so the key of a method has its receiver and that of a local type its position.
+// imageGenericKey names a declaration in the same way in all checks of one package under one path. A method or a local type can have the name of
+// another declaration, so the key of a method has its receiver and that of a local type its position.
 func imageGenericKey(obj types.Object, params int) string {
 	if obj == nil || obj.Pkg() == nil {
 		return ""
@@ -1532,7 +1533,11 @@ func imageUnresolved(typ types.Type, depth int) bool {
 				return true
 			}
 			for _, inner := range imageEmbedded(typ) {
-				if !slices.Contains(all, inner) {
+				if types.IsInterface(typ) { // the methods of an embedded interface are those of typ
+					if imageUnresolved(inner, depth) {
+						return true
+					}
+				} else if !slices.Contains(all, inner) {
 					all = append(all, inner)
 				}
 			}
@@ -1581,7 +1586,7 @@ func (c *imageMethodCensus) instantiated(bound imageBound, path map[string]bool)
 
 // unify matches got with a pattern whose type parameters stand for types. bound records them, inner does it for the type parameters in got. Two checks
 // of one package give one named type two identities, so equal names match. A type that is not resolved matches every type. Where a type parameter could
-// hide, a difference in a length, key, field, method or type argument is ignored.
+// hide, a difference in a length, direction, key, field, method or type argument is ignored.
 func (c *imageMethodCensus) unify(pattern, got types.Type, bound, inner imageBound) bool {
 	pattern, got = types.Unalias(pattern), types.Unalias(got)
 	if _, free := got.(*types.TypeParam); free || pattern == types.Typ[types.Invalid] || got == types.Typ[types.Invalid] {
@@ -1724,6 +1729,7 @@ func (*ImageCompletePlanInputV1) CheckHistoryMDBX(context.Context) (ImageComplet
 		{"second_declaration", more + "type wrapper struct{}\ntype wrapper struct{ *Plan }\nfunc (wrapper) Extra() {}\nfunc f(w wrapper, ctx context.Context) { run(w, ctx) }\n", true},
 		{"unresolved_in_interface", "func f(v interface{ CheckHistoryMDBX(context.Context) (missing, *Failure, error) }, ctx context.Context) { v.CheckHistoryMDBX(ctx) }\n", true},
 		{"unresolved_above_other", other + "type deep struct{ *other }\ntype outer struct{ missing; deep }\nfunc f(v outer, ctx context.Context) { v.CheckHistoryMDBX(ctx) }\n", true},
+		{"unresolved_in_interface_above_other", other + "type deep struct{ *other }\ntype open interface{ missing }\ntype outer struct{ open; deep }\nfunc f(v outer, ctx context.Context) { v.CheckHistoryMDBX(ctx) }\n", true},
 		{"unresolved_ten_levels_down", held + "type l0 struct{ l1 }\ntype l1 struct{ *l2 }\ntype l2 struct{ l3 }\ntype l3 struct{ *l4 }\ntype l4 struct{ l5 }\ntype l5 struct{ *l6 }\ntype l6 struct{ l7 }\ntype l7 struct{ *l8 }\ntype l8 struct{ l9 }\ntype l9 struct{ *l10 }\ntype l10 missing\nfunc read[T check](v T, ctx context.Context) { v.CheckHistoryMDBX(ctx) }\nfunc f(v l0, ctx context.Context) { read[l0](v, ctx) }\n", true},
 		{"parameters_of_two_calls", two + "func one[T any](p *Plan, v any, ctx context.Context) { if v, ok := v.(View[T, T]); ok { v.CheckHistoryMDBX(ctx) } else { one[[]int](p, struct{ *Plan; in[T] }{p, in[T]{}}, ctx) } }\nfunc f(p *Plan, ctx context.Context) { one[int](p, nil, ctx) }\n", true},
 		{"arguments_of_two_calls", two + "func read[A, B any](v View[A, B], ctx context.Context) { v.CheckHistoryMDBX(ctx) }\nfunc one[T any](p *Plan, v any, ctx context.Context) { if v, ok := v.(View[T, T]); ok { read[T, T](v, ctx) } else { one[[]int](p, struct{ *Plan; in[T] }{p, in[T]{}}, ctx) } }\nfunc f(p *Plan, ctx context.Context) { one[int](p, nil, ctx) }\n", true},
@@ -1752,7 +1758,7 @@ func (*ImageCompletePlanInputV1) CheckHistoryMDBX(context.Context) (ImageComplet
 		{"other_member", "func f(p *Plan) any { return p.Attempt }\nvar keep = context.CheckHistoryMDBX\n", false},
 		{"interface_one_difference", "type wrapper struct{ *Plan }\nfunc (wrapper) Extra(int, ...string) (at *int) { return }\ntype check interface{ CheckHistoryMDBX(context.Context) (Coverage, *Failure, error) }\nfunc f(a interface{ check; Extra(string, ...string) *int }, b interface{ check; Extra(int, []string) *int }, d interface{ check; Extra(int, ...string) *string }, e interface{ check; Extra(int, ...string) (*int, error) }, g interface{ CheckHistoryMDBX(context.Context) (wrapper, *Failure, error) }, ctx context.Context) { a.CheckHistoryMDBX(ctx); b.CheckHistoryMDBX(ctx); d.CheckHistoryMDBX(ctx); e.CheckHistoryMDBX(ctx); g.CheckHistoryMDBX(ctx) }\n", false},
 		{"constraint_receiver_other", other + "type check interface{ CheckHistoryMDBX(context.Context) (Coverage, *Failure, error) }\ntype stage[T check] struct{ in T }\nfunc (s *stage[T]) run(ctx context.Context) { s.in.CheckHistoryMDBX(ctx) }\nvar keep stage[*other]\n", false},
-		{"unresolved_field_other", other + "type ring[T any] struct{ *ring[T] }\ntype deep struct{ *other }\ntype side struct{ missing }\ntype closing struct{ deep; side; *ring[int]; at missing }\ntype plain interface{ CheckHistoryMDBX(context.Context) }\nfunc read[T plain](v T, ctx context.Context) { v.CheckHistoryMDBX(ctx) }\nfunc f(v closing, w *ring[int], p plain, ctx context.Context) { v.CheckHistoryMDBX(ctx); read[*ring[int]](w, ctx); p.CheckHistoryMDBX(ctx) }\n", false},
+		{"unresolved_field_other", other + "type ring[T any] struct{ *ring[T] }\ntype deep struct{ *other }\ntype side struct{ missing }\ntype fine interface{ Fine() }\ntype known interface{ fine }\ntype closing struct{ deep; known; side; *ring[int]; at missing }\ntype plain interface{ CheckHistoryMDBX(context.Context) }\nfunc read[T plain](v T, ctx context.Context) { v.CheckHistoryMDBX(ctx) }\nfunc f(v closing, w *ring[int], p plain, ctx context.Context) { v.CheckHistoryMDBX(ctx); read[*ring[int]](w, ctx); p.CheckHistoryMDBX(ctx) }\n", false},
 		{"result_view_repeated_other", "type View[R, F any] interface{ CheckHistoryMDBX(context.Context) (R, F, error); Last() R }\nfunc read[R, F any](v View[R, F], ctx context.Context) { v.CheckHistoryMDBX(ctx) }\ntype wrapper struct{ *Plan }\nfunc (wrapper) Last() (last int) { return }\nvar keep = read[Coverage, *Failure]\n", false},
 		{"generic_field_other", view + "type box[A, B any] struct{ v View[A, B] }\nfunc (b box[R, F]) run(ctx context.Context) { b.v.CheckHistoryMDBX(ctx) }\ntype outer[A, B any] struct{ in box[A, B] }\nvar keep outer[int, string]\n", false},
 		{"view_instance_other", short + "type View[R, F any] interface{ CheckHistoryMDBX(context.Context) (R, F, error) }\nvar keep View[Coverage, *Failure]\nfunc f(v interface{ CheckHistoryMDBX(context.Context) (int, string, error) }, ctx context.Context) { v.CheckHistoryMDBX(ctx) }\n", false},
