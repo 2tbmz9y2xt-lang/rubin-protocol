@@ -145,7 +145,7 @@ type (
 		hash       [32]byte
 		key        []byte
 	}
-	// imageHistoryVerdict classifies the first error of one read. The disposition and the localization of a missing row outside the bodies stay empty.
+	// imageHistoryVerdict classifies the first error of one read. What a missing row outside the bodies leaves empty, classify adds before the evidence returns.
 	imageHistoryVerdict struct{ origin, field, disposition, localization string }
 	// imageHistoryFailure is the evidence for the first error of one read. cause is the exact error of the reader, the
 	// consumer or the scope, or the validation error behind a damaged body.
@@ -567,7 +567,7 @@ func (f *imageHistoryFailure) Error() string {
 	if f == nil {
 		return "<nil>"
 	}
-	return fmt.Sprintf("IMAGE history read failed at rank %d: %s: %s: %v", f.rank, f.origin, f.field, f.cause)
+	return fmt.Sprintf("IMAGE history check failed at rank %d: %s: %s: %v", f.rank, f.origin, f.field, f.cause)
 }
 
 func (f *imageHistoryFailure) Unwrap() error {
@@ -795,8 +795,7 @@ type (
 	// ImageCompleteHistoryFailureV1 is the evidence for the first refusal of CheckHistoryMDBX: its origin, location, disposition and exact cause.
 	// It does not exclude unread damage: each height starts with the source header, and a target index candidate can come before the shared header and body.
 	ImageCompleteHistoryFailureV1 = imageHistoryFailure
-	// ImageCompleteHistoryCoverageV1 qualifies the opening controls and the committed history for one attempt inside its planner call.
-	// Copies share one use state. A zero, expired or detached value matches nothing (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+	// ImageCompleteHistoryCoverageV1 is the receipt of one complete CheckHistoryMDBX call. Copies share one use state. A zero, expired or detached value matches nothing.
 	ImageCompleteHistoryCoverageV1 struct{ use *imageHistoryCoverage }
 	imageHistoryCoverage           struct {
 		scope  atomic.Pointer[imageHistoryScope] // nil after the use
@@ -817,11 +816,10 @@ type (
 	}
 )
 
-// CheckHistoryMDBX qualifies the stored controls 0x00, 0x01, 0x03 and 0x02 and, for ARCHIVE, the committed heights and index rows for one attempt
-// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8). It returns a live receipt only for complete coverage. A short committed prefix is refused as
-// unfinished history after its rows are verified. A refusal returns the zero receipt, the evidence and the exact first error, and keeps its debits.
-// The caller must not run another operation on the grant or the Reader until the call returns, and holds the bytes of the encoded configuration, the
-// decoded authority row with its checkpoint, the evidence and the receipt on Account.
+// CheckHistoryMDBX qualifies the controls 0x00, 0x01, 0x03 and 0x02 and, for ARCHIVE, the committed heights and index rows (RUBIN_MEMPOOL_POLICY.md Section
+// 6.4.1.8). In 0x02 it compares no active profile, B, U or next_generation_id. It refuses a short prefix as unfinished history after its rows are verified.
+// A refusal returns the evidence and the exact first error and keeps its debits. The caller must not run another operation on the grant or the Reader until
+// the call returns, and holds the encoded configuration, the decoded authority row with its checkpoint, the evidence and the receipt on Account.
 func (in *ImageCompletePlanInputV1) CheckHistoryMDBX(ctx context.Context) (ImageCompleteHistoryCoverageV1, *ImageCompleteHistoryFailureV1, error) {
 	c := new(imageHistoryCheck)
 	err := imageHistorySteps(func() (err error) {
@@ -838,8 +836,8 @@ func (in *ImageCompletePlanInputV1) CheckHistoryMDBX(ctx context.Context) (Image
 	return receipt, nil, nil
 }
 
-// MatchesScope reports whether the live receipt was issued for the Reader, opening configuration, database, account, grant, attempt, expected original and
-// source incarnation of in. It compares no outer intent, summary or limits and observes no deadline. For PRUNED no header has proved the base work.
+// MatchesScope reports whether the live receipt was issued for the Reader, configuration, database, account, grant, attempt, original and incarnation of in.
+// It ignores outer intent, summary, limits, deadline, cancellation and a Source that its own call replaces. For PRUNED no header has proved the base work.
 func (c ImageCompleteHistoryCoverageV1) MatchesScope(in *ImageCompletePlanInputV1) bool {
 	return in != nil && c.matches(func(s *imageHistoryScope) bool {
 		source, same := in.Source, func() bool { // before and after the source calls, so that one state of in decides
@@ -851,7 +849,7 @@ func (c ImageCompleteHistoryCoverageV1) MatchesScope(in *ImageCompletePlanInputV
 	})
 }
 
-// MatchesCheckpoint reports whether the live receipt was issued for exactly this checkpoint. The caller admits the cost of encoding and hashing it.
+// MatchesCheckpoint reports whether the live receipt was issued for exactly this checkpoint. The caller admits the cost of folding, encoding and hashing it.
 func (c ImageCompleteHistoryCoverageV1) MatchesCheckpoint(checkpoint ImageCheckpointV1) bool {
 	raw, err := checkpoint.Encode() // before the source calls, which can change what its pointers share
 	digest := sha3.Sum256(raw)
@@ -1058,7 +1056,7 @@ func (c *imageHistoryCheck) height(height uint64) error {
 	}, func() error { return c.note(c.verifyBody(c.fact)) })
 }
 
-// original148 binds the qualified header at height. An error of the lookup itself is an incomplete read.
+// original148 binds the qualified header at height. An error of the lookup itself is an incomplete read. The evidence of an unbound header has no hash.
 func (c *imageHistoryCheck) original148(height uint64) error {
 	f := &imageHistoryFailure{imageHistoryRow: imageHistoryRow{known: true, height: height}}
 	err := c.header(height, func(fact ImageCompleteHeaderFactV1) error {
@@ -1174,8 +1172,7 @@ func imageHistoryRefusedAs(kind imageHistoryRefusalKind) string {
 	}
 }
 
-// disqualified returns the disposition of a law refusal. A decoded authority of another phase or source is legal, so its refusal alone proves no damage. A
-// refusal of the outer intent follows a decoded checkpoint, whose foreign database is damage whatever that intent is.
+// disqualified judges a law refusal. Another phase or source is legal, so it proves no damage. A foreign stored database is damage beside any outer intent.
 func (c *imageHistoryCheck) disqualified(law *ImageCompleteErrorV1) string {
 	switch {
 	case c.damaged, c.carrier != nil, law.Kind == ImageCompleteFailureInvalidStoredV1 && law.Field != ImageCompleteFieldPhaseLifecycleV1,

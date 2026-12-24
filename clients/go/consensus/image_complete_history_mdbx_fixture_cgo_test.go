@@ -1078,7 +1078,7 @@ func testHistoryFixtureBodyAllocation(t *testing.T) {
 		}
 	}
 	logicalMDBXAssert(t, found == 8, "found %d of the read functions", found)
-	var sized []string // the calls of the whole file that hold bytes, allocate by a length, encode, decode, validate, hash or change a shared state
+	var sized []string // the calls of these names in the whole file. They hold bytes, allocate by a length, encode, decode, validate, hash or change a shared state
 	for node := range ast.Preorder(file) {
 		if call, ok := node.(*ast.CallExpr); ok {
 			name := types.ExprString(call.Fun)
@@ -1426,7 +1426,14 @@ func testHistoryStoredIdentity(t *testing.T, stores ...*historyStored) {
 			testHistoryLawCases(t, w, cases)
 		}
 		w.reseal(t, func(cp *ImageCheckpointV1) { historyRenamed(cp); cp.LogicalBytes = 393_575 }) // this database again, and a size that six entries cannot have
-		testHistoryLawCases(t, w, []historyLawCase{{fmt.Sprintf("impossible_size_%d", mode), func(in *historyInput) { in.OuterIntent.Version = 0 }, historyLawError(ImageCompleteFailureInvalidStoredV1, ImageCompleteSourceStoredCheckpointV1, ImageCompleteFieldCheckpointV1, errImageCheckpointInvalid), "integrity", 2}})
+		impossible := historyLawError(ImageCompleteFailureInvalidStoredV1, ImageCompleteSourceStoredCheckpointV1, ImageCompleteFieldCheckpointV1, errImageCheckpointInvalid)
+		testHistoryLawCases(t, w, []historyLawCase{{fmt.Sprintf("impossible_size_%d", mode), func(in *historyInput) { in.OuterIntent.Version = 0 }, impossible, "integrity", 2}})
+		w.reseal(t, func(cp *ImageCheckpointV1) { // the first entry of an unfinished map, with a size that no entry has
+			cp.Terminal, cp.EntryCount, cp.LogicalBytes, cp.LastKey = false, 1, 309, new([36]byte)
+			cp.Frontier, cp.RightEdge = ImageFrontierStateV1{LeafDigest: w.dbID}, []UTXOImageEdge{{Hash: w.dbID}}
+			cp.OriginalSourceIntent.Base.UTXORoot = canonicalUTXOBranchHash(0, *cp.LastKey, w.dbID, w.dbID)
+		})
+		testHistoryLawCases(t, w, []historyLawCase{{fmt.Sprintf("impossible_entry_%d", mode), func(in *historyInput) { in.OuterIntent = nil }, impossible, "integrity", 2}})
 	}
 }
 
@@ -1639,18 +1646,17 @@ func testHistoryDamagePriority(t *testing.T, stored *historyStored) {
 	t.Run("stored_cut", func(t *testing.T) { // the fold of the summary decides, whatever else of it is wrong
 		w, count := missing(t), historySummaryConflict(ImageCompleteFieldEntryCountV1)
 		w.reseal(t, func(cp *ImageCheckpointV1) { cp.EntryCount, cp.LogicalBytes, cp.Frontier = 1, 89, cut })
+		agrees := func(in *historyInput) { in.TerminalSummary.EntryCount, in.TerminalSummary.LogicalBytes = 1, 89 }
 		testHistoryLawCases(t, w, []historyLawCase{
 			{"root", func(in *historyInput) { in.TerminalSummary.UTXORoot[0]++ }, count, "integrity", 3},
 			{"top", func(in *historyInput) { in.TerminalSummary.Top.Node.Depth++ }, count, "integrity", 3},
 			{"supply", func(in *historyInput) { in.TerminalSummary.AfterBaseSupply.SetInt64(0) }, count, "integrity", 3},
 			{"no_supply", func(in *historyInput) { in.TerminalSummary.AfterBaseSupply = nil }, count, "integrity", 3},
 			{"impossible_count", func(in *historyInput) { in.TerminalSummary.EntryCount = 2 }, count, "integrity", 3},
-			{"impossible_size", func(in *historyInput) { in.TerminalSummary.LogicalBytes = 0 }, count, "integrity", 3},
-			{"count_and_size_of_the_store", func(in *historyInput) {
-				in.TerminalSummary.EntryCount, in.TerminalSummary.LogicalBytes = 1, 89
-			}, historySummaryConflict(ImageCompleteFieldFrontierV1), "integrity", 3},
+			{"impossible_size", func(in *historyInput) { agrees(in); in.TerminalSummary.LogicalBytes = 0 }, historySummaryConflict(ImageCompleteFieldLogicalBytesV1), "integrity", 3},
+			{"count_and_size_of_the_store", agrees, historySummaryConflict(ImageCompleteFieldFrontierV1), "integrity", 3},
 			{"impossible_node", func(in *historyInput) { in.TerminalSummary.Frontier.Levels[0].Zero.ID = mdbx.TreeNodeIDV1{} }, count, "integrity", 3},
-			{"key_bit_of_the_last_level", func(in *historyInput) { in.TerminalSummary.LastKey[35]-- }, count, "integrity", 3},
+			{"key_bit_of_the_last_level", func(in *historyInput) { agrees(in); in.TerminalSummary.LastKey[35]-- }, historySummaryConflict(ImageCompleteFieldLastKeyV1), "integrity", 3},
 			{"key_bit_above_the_last_level", func(in *historyInput) { in.TerminalSummary.LastKey[35] += 2 }, count, "local invariant", 3},
 			{"no_last_key", func(in *historyInput) { in.TerminalSummary.LastKey = nil }, count, "local invariant", 3},
 			{"leaf", func(in *historyInput) { in.TerminalSummary.Frontier.LeafDigest[0]++ }, count, "local invariant", 3},
@@ -1659,7 +1665,7 @@ func testHistoryDamagePriority(t *testing.T, stored *historyStored) {
 			{"levels_289", func(in *historyInput) { historyLevels(in, 289) }, count, "local invariant", 3},
 		})
 	})
-	for _, levels := range []int{288, 289} { // both frontiers fold to the root of another base, but no key has 289 levels
+	for levels, disposition := range map[int]string{288: "integrity", 289: "local invariant"} { // both frontiers fold to the root of another base, but no key has 289 levels
 		w, deep, root := missing(t), slices.Repeat(frontier.Levels[:1], levels), frontier.LeafDigest
 		for _, level := range deep {
 			root = canonicalUTXOBranchHash(level.Depth, key, level.Zero.Digest, root)
@@ -1669,10 +1675,6 @@ func testHistoryDamagePriority(t *testing.T, stored *historyStored) {
 			cp.OriginalSourceIntent = w.intent
 			cp.EntryCount, cp.LogicalBytes, cp.Frontier = 1, 89, ImageFrontierStateV1{LeafDigest: root}
 		})
-		disposition := "integrity"
-		if levels > 288 {
-			disposition = "local invariant"
-		}
 		edit := func(in *historyInput) { in.TerminalSummary.Frontier.Levels = deep }
 		testHistoryLawCases(t, w, []historyLawCase{{fmt.Sprintf("fold_of_%d_levels", levels), edit, historySummaryConflict(ImageCompleteFieldEntryCountV1), disposition, 3}})
 	}
@@ -1731,10 +1733,12 @@ func testHistoryGenesisParent(t *testing.T) {
 	fact.Parent = testHashByte(9)
 	copy(fact.RawHeader[4:36], fact.Parent[:])
 	fact.Hash = sha3_256(fact.RawHeader[:])
-	w.repack(t, func(tree *mdbx.TreeAuthorityV1) { tree.Authority.Replay.Target.GenesisHash = fact.Hash })
+	target := w.intent.Target
+	target.GenesisHash, target.ChainID = fact.Hash, sha3_256(append([]byte("RUBIN-GENESIS-v1"), w.body(0)...))
+	w.repack(t, func(tree *mdbx.TreeAuthorityV1) { tree.Authority.Replay.Target = target })
 	w.reseal(t, func(cp *ImageCheckpointV1) {
 		in := &cp.OriginalSourceIntent
-		in.Context.GenesisHash, in.Target.GenesisHash, in.Base.BlockHash = fact.Hash, fact.Hash, fact.Hash
+		in.Target, in.Base.BlockHash, in.Context.GenesisHash, in.Context.ChainID = target, fact.Hash, fact.Hash, target.ChainID
 		w.intent, cp.ArchiveBodyCount = *in, new(uint64(1))
 	})
 	for _, role := range historyRoles {
@@ -1756,10 +1760,10 @@ func testHistoryDamagedRows(t *testing.T, small map[uint64]*historyStored) {
 			dropHistoryRow(t, w, rank, w.historyPoint(t, rank, role, height).key)
 		}
 	}
-	mix := func(rank uint8, role ImageSeedRoleV1, height uint64, start, end int) change {
+	mix := func(rank uint8, role ImageSeedRoleV1, height uint64, from, start, end int) change { // from the next row
 		return func(t *testing.T, w *historyTestWorld) {
 			row, next := w.indexRow(t, rank, role, height), w.indexRow(t, rank, role, height+1)
-			copy(row.Value[start:end], next.Value[start:end])
+			copy(row.Value[start:end], next.Value[from:])
 			seedHistoryRow(t, w, rank, row.Key, row.Value)
 		}
 	}
@@ -1773,10 +1777,10 @@ func testHistoryDamagedRows(t *testing.T, small map[uint64]*historyStored) {
 		field     string
 	}
 	cases := []damaged{
-		{"current_whole_row", 720, []change{mix(2, current, 0, 0, 104)}, 0, 1, hash},
-		{"current_parent_and_work", 720, []change{mix(2, current, 0, 32, 104)}, 0, 1, parent},
-		{"work_without_header", 720, []change{mix(2, current, 0, 64, 104), drop(3, 0, 0)}, 0, 1, work},
-		{"lag_index_and_current_owner", 720, []change{mix(2, lag, 0, 64, 104), drop(7, current, 0)}, 0, 2, work},
+		{"current_whole_row", 720, []change{mix(2, current, 0, 0, 0, 104)}, 0, 1, hash},
+		{"current_parent_and_work", 720, []change{mix(2, current, 0, 32, 32, 104)}, 0, 1, parent},
+		{"work_without_header", 720, []change{mix(2, current, 0, 64, 64, 104), drop(3, 0, 0)}, 0, 1, work},
+		{"lag_index_and_current_owner", 720, []change{mix(2, lag, 0, 64, 64, 104), drop(7, current, 0)}, 0, 2, work},
 		{"owner_without_header", 720, []change{drop(7, current, 0), drop(3, 0, 0)}, 0, 3, missing},
 		{"last_quartet", 721, []change{drop(2, current, 720), drop(2, lag, 720), drop(7, current, 720), drop(7, lag, 720)}, 720, 1, missing},
 	}
@@ -1789,12 +1793,12 @@ func testHistoryDamagedRows(t *testing.T, small map[uint64]*historyStored) {
 			add(at, missing, "rank_2", drop(2, role, height))
 			add(at+2, missing, "rank_7", drop(7, role, height))
 			for _, part := range []struct {
-				field      string
-				rank       uint8
-				start, end int
-			}{{hash, 2, 0, 32}, {parent, 2, 32, 64}, {work, 2, 64, 104}, {owner, 7, 0, 8}} {
+				field            string
+				rank             uint8
+				from, start, end int
+			}{{hash, 2, 0, 0, 32}, {parent, 2, 0, 32, 64}, {work, 2, 64, 64, 104}, {owner, 7, 0, 0, 8}} { // the parent becomes the hash of the next height
 				at := at + 2*int(part.rank/7)
-				add(at, part.field, "next", mix(part.rank, role, height, part.start, part.end))
+				add(at, part.field, "next", mix(part.rank, role, height, part.from, part.start, part.end))
 				for _, bit := range []int{part.start, part.end - 1} {
 					add(at, part.field, fmt.Sprintf("byte_%d", bit), func(t *testing.T, w *historyTestWorld) {
 						row := w.indexRow(t, part.rank, role, height)
@@ -2190,16 +2194,18 @@ func testHistoryUnread(t *testing.T, stored *historyStored) {
 		{"overflow", math.MaxUint64, math.MaxUint64, imageHistoryRow{key: []byte{0}}, "charge overflow"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ceilings := historyGenerousBudget()
-			ceilings.PointReads = tc.ceiling
-			r := newHistoryRead(w, ceilings)
+			r := newHistoryRead(w, historyGenerousBudget())
+			r.alias.state.balance.initial.PointReads = tc.ceiling
 			r.alias.state.balance.spent.PointReads = tc.paid
 			reads, failure, err := r.probed(t, nil)
 			assertHistoryStopped(t, failure, err, tc.row, tc.kind, nil)
 			r.assertReads(t, reads, historyReads{}, historyBudget{PointReads: tc.paid}, ImageCompleteHistoryObservedV1{})
 		})
 	}
-	_, _, _ = newHistoryRead(w, historyGenerousBudget()).probed(t, nil)
+	r := newHistoryRead(w, historyGenerousBudget())
+	r.alias.state.balance.initial.CursorPulls = 1 // half of the first page. The committed_0 case requires the location and the kind of its refusal
+	reads, _, _ := r.probed(t, nil)
+	r.assertReads(t, reads, historyReads{gets: [8]uint64{4}}, w.openingCost(), ImageCompleteHistoryObservedV1{})
 	for _, tc := range historyOpeningFaults(w.planner) { // with the reader of the ended call
 		t.Run(tc.name, func(t *testing.T) {
 			r := newHistoryRead(w, historyGenerousBudget())

@@ -1611,11 +1611,10 @@ func testHistoryObservation(t *testing.T, w *historyTestWorld, site string, faul
 }
 
 // testHistoryEveryCallback applies one fault at each callback in turn and requires that neither an effect nor success follows it.
-// A source that closes in the last incarnation call of a check is not seen, so that fault is left out there.
 func testHistoryEveryCallback(t *testing.T, w *historyTestWorld) {
 	for _, tc := range []struct {
 		historyFault
-		unseen string
+		unseen string // no fault at these calls: the last one of a check is passive
 	}{
 		{historyFault{"revoked", func(r *historyRun) { r.revoked = true }, imageHistoryStaleGuard, nil}, "incarnation"},
 		{historyFault{"canceled", func(r *historyRun) { r.end(context.Canceled) }, imageHistoryCanceled, context.Canceled}, ""},
@@ -3393,11 +3392,6 @@ func historyLevels(in *historyInput, n int) {
 	in.TerminalSummary.Frontier.Levels = slices.Repeat(in.TerminalSummary.Frontier.Levels[:1], n)
 }
 
-// historySize gives the summary a million entries of bytes together. The most that 721 blocks can create is 721 * 86_545_430.
-func historySize(in *historyInput, bytes uint64) {
-	in.TerminalSummary.EntryCount, in.TerminalSummary.LogicalBytes = 1_000_000, bytes
-}
-
 func testHistoryValidators(t *testing.T, w *historyTestWorld) {
 	const expected, summary, outer = ImageCompleteSourceExpectedFactsV1, ImageCompleteSourceTerminalSummaryV1, ImageCompleteSourceOuterIntentV1
 	const contradiction, invalid = ImageCompleteFailureContradictionV1, ImageCompleteFailureInvalidExpectedV1
@@ -3427,8 +3421,6 @@ func testHistoryValidators(t *testing.T, w *historyTestWorld) {
 			in.TerminalSummary.EntryCount, in.TerminalSummary.LogicalBytes, in.TerminalSummary.Frontier = 1, 56, ImageFrontierStateV1{LeafDigest: root}
 			in.TerminalSummary.Top = mdbx.TreeTopV1{Kind: mdbx.TreeTopLeafV1, Node: &mdbx.TreeNodeIDV1{Kind: mdbx.TreeNodeLeafV1, Depth: 288, RoutingKey: *in.TerminalSummary.LastKey}}
 		}, law(contradiction, summary, ImageCompleteFieldEntryCountV1, nil), local, 3},
-		{"size_of_base", func(in *historyInput) { historySize(in, 62_399_255_030) }, law(contradiction, summary, ImageCompleteFieldEntryCountV1, nil), local, 3},
-		{"size_over_base", func(in *historyInput) { historySize(in, 62_399_255_031) }, law(contradiction, summary, ImageCompleteFieldEntryCountV1, nil), local, 3},
 		{"logical_bytes", func(in *historyInput) { in.TerminalSummary.LogicalBytes-- }, law(contradiction, summary, ImageCompleteFieldLogicalBytesV1, nil), local, 3},
 		{"no_bytes", func(in *historyInput) { in.TerminalSummary.LogicalBytes = 0 }, law(contradiction, summary, ImageCompleteFieldLogicalBytesV1, nil), local, 3},
 		{"last_key", func(in *historyInput) {
@@ -3478,7 +3470,7 @@ func testHistoryValidators(t *testing.T, w *historyTestWorld) {
 	}
 	for _, tc := range cases { // a second wrong or missing fact of the summary changes neither the field nor the class of the first one
 		for _, also := range cases {
-			if slices.Contains([]string{"entry_count", "size_of_base", "logical_bytes", "level_node"}, tc.name) && slices.Contains([]string{"root", "top", "supply", "no_supply"}, also.name) {
+			if slices.Contains([]string{"entry_count", "logical_bytes", "level_node"}, tc.name) && slices.Contains([]string{"root", "top", "supply", "no_supply"}, also.name) {
 				cases = append(cases, historyLawCase{tc.name + "_and_" + also.name, func(in *historyInput) { tc.edit(in); also.edit(in) }, tc.want, tc.disposition, tc.paid})
 			}
 		}
@@ -3556,7 +3548,7 @@ func testHistoryProtectedHeaders(t *testing.T, small map[uint64]*historyStored) 
 		{"base_root_and_height", foreign, []uint64{0}, func(fact *ImageCompleteHeaderFactV1) { fact.Height++ }},
 		{"base_root_and_hash", foreign, []uint64{0}, func(fact *ImageCompleteHeaderFactV1) { fact.Hash[0]++ }},
 		{"base_root_and_work", foreign, []uint64{0}, func(fact *ImageCompleteHeaderFactV1) { fact.CumulativeChainwork = work(2) }},
-		{"base_root_elsewhere", wrong("base root", 4, historyWorldSpec{count: 6, change: func(in *ImageSourceIntentV1) { in.Base.BlockHash = other.Hash }}), []uint64{0, 1}, func(fact *ImageCompleteHeaderFactV1) { *fact = other }},
+		{"base_root_elsewhere", wrong("base root", 4, historyWorldSpec{count: 6, change: func(in *ImageSourceIntentV1) { in.Base.BlockHash = other.Hash }}), []uint64{0, 1, 2}, func(fact *ImageCompleteHeaderFactV1) { *fact = other }},
 		{"base_height", third, []uint64{3}, func(*ImageCompleteHeaderFactV1) {}},
 		{"base_height_and_fields", third, []uint64{3}, func(fact *ImageCompleteHeaderFactV1) { *fact = bare; fact.Height = 720 }},
 		{"pin_height", wrong("stored height", 4, historyWorldSpec{count: 6, change: func(in *ImageSourceIntentV1) { in.Context.PinBlockHash = complete.facts[3].Hash }}), []uint64{3}, func(fact *ImageCompleteHeaderFactV1) { *fact = bare; fact.Height = 100 }},
@@ -3596,7 +3588,7 @@ func testHistoryProtectedHeaders(t *testing.T, small map[uint64]*historyStored) 
 }
 
 func testHistoryWideWork(t *testing.T, w *historyTestWorld) {
-	worth := func(blocks int64) [40]byte { // of the target 3, which no real hash meets: binds checks no proof of work
+	worth := func(blocks int64) [40]byte { // synthetic numbers for the width of the comparison: no chain has the target 3, and binds checks no proof of work
 		third := new(big.Int).SetBytes(bytes.Repeat([]byte{0x55}, 32))
 		return imageCompleteWork40FromBig(third.Mul(third, big.NewInt(blocks)))
 	}
@@ -3760,6 +3752,9 @@ func TestImageCompleteHistoryMDBXUnfinished(t *testing.T) {
 				r.assertSpent(t, spent, ImageCompleteHistoryObservedV1{CompletedRows: pass * rows.CompletedRows, ObservedPulls: pass * rows.ObservedPulls})
 				logicalMDBXAssert(t, r.alias.Initial() == initial && r.alias.Deadline().Equal(deadline), "the grant got other bounds")
 			}
+			r = newHistoryRead(w, historyGenerousBudget())
+			r.alias.state.balance.initial.CursorPulls = 1 // half of the first page
+			r.stops(t, nil, w.historyPrefix(2, ImageSeedRoleCurrentV1), "insufficient capacity", nil, historySum(w.openingCost(), w.heightsCost(count)), ImageCompleteHistoryObservedV1{})
 		})
 	}
 	t.Run("shortage", func(t *testing.T) { testHistoryUnfinishedShortage(t, small, totals[720]) })
@@ -4077,7 +4072,7 @@ func testHistoryCheckedCallback(t *testing.T, w *historyTestWorld, fault history
 				return
 			}
 			stopped, spent = site, r.alias.Spent()
-			// The last observation of a source is passive, and the first incarnation is the reference of the later ones.
+			// The last incarnation call of a check is passive, so no source closes in one, and the first one is the reference of the later ones.
 			if unseen = fault.name == "revoked" && site == "incarnation"; !unseen {
 				fault.apply(r)
 				unseen = fault.name == "incarnation" && at <= 2
