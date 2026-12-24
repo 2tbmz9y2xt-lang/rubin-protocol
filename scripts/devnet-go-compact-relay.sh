@@ -13,6 +13,8 @@ for tool in python3 perl lsof; do
 done
 # shellcheck source=scripts/devnet-process-common.sh disable=SC1091
 source "${HELPER}"
+RUBIN_OPENSSL_FIPS_MODE="$(rubin_normalize_fips_mode "${RUBIN_OPENSSL_FIPS_MODE:-}")" || exit 1
+export RUBIN_OPENSSL_FIPS_MODE
 COMPACT_RELAY_IO_TIMEOUT_SECONDS="$(_rubin_process_uint_decimal COMPACT_RELAY_IO_TIMEOUT_SECONDS "${COMPACT_RELAY_IO_TIMEOUT_SECONDS}")"
 rubin_process_init go-compact-relay
 NODE_BIN="${RUBIN_PROCESS_ARTIFACT_ROOT}/rubin-node-go"

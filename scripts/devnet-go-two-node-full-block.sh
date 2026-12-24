@@ -49,6 +49,10 @@ configure_openssl_runtime_env() {
   fi
   export PATH
 }
+# shellcheck source=scripts/devnet-process-common.sh disable=SC1091
+source "${HELPER}"
+RUBIN_OPENSSL_FIPS_MODE="$(rubin_normalize_fips_mode "${RUBIN_OPENSSL_FIPS_MODE:-}")" || exit 1
+export RUBIN_OPENSSL_FIPS_MODE
 configure_openssl_runtime_env
 
 for tool in python3 perl lsof; do
@@ -74,8 +78,6 @@ PY
 }
 validate_rpc_timeout_config
 
-# shellcheck source=scripts/devnet-process-common.sh disable=SC1091
-source "${HELPER}"
 rubin_process_init go-two-node-full-block
 
 NODE_BIN="${RUBIN_PROCESS_ARTIFACT_ROOT}/rubin-node-go"

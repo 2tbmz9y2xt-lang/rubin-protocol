@@ -11,6 +11,11 @@ ENV_BIN="/usr/bin/env"
 : "${KEEP_TMP:=1}"
 export KEEP_TMP
 
+# Source the helper in a subshell, so that its setup does not reach this script.
+# shellcheck source=scripts/devnet-process-common.sh disable=SC1091
+RUBIN_OPENSSL_FIPS_MODE="$(source "${REPO_ROOT}/scripts/devnet-process-common.sh" && rubin_normalize_fips_mode "${RUBIN_OPENSSL_FIPS_MODE:-}")" || exit 1
+export RUBIN_OPENSSL_FIPS_MODE
+
 for tool in python3 git perl lsof ps; do
   command -v "${tool}" >/dev/null 2>&1 || { echo "${tool} is required for Go compact+DA soak evidence" >&2; exit 1; }
 done
