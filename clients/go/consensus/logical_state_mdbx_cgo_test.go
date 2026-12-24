@@ -1289,8 +1289,8 @@ type (
 	// interface or a type parameter that a type with the method can stand for. The type check has only stubs for packages outside the scan and leaves
 	// names open there: without an object, or generic without type arguments. A selector, a type argument or an embedded field without a type counts as
 	// a reference, a generic declaration with an open name can have any type arguments, and once a name is open, an interface with a method of the
-	// same signature counts whatever else it asks for. Limits: of two declarations of one name only the first counts, and in v.part.M() the type check
-	// takes a part that an unresolved embedded type hides.
+	// same signature counts whatever else it asks for. Limits: of two declarations of one name a selector sees only the first, and in v.part.M() the type
+	// check takes a part that an unresolved embedded type hides.
 	imageMethodCensus struct {
 		target    *types.Func
 		sites     map[*ast.SelectorExpr]*types.Selection
@@ -1339,7 +1339,7 @@ func (c *imageMethodCensus) add(files []*ast.File, info *types.Info) {
 			case *ast.Ident:
 				obj, declares := info.Defs[node]
 				field, _ := obj.(*types.Var)
-				if _, uses := info.Uses[node]; !uses && (!declares || field != nil && field.Embedded()) { // an embedded type is also a field
+				if used, uses := info.Uses[node]; imageGuessed(used) || !uses && (!declares || field != nil && field.Embedded()) { // an embedded type is also a field
 					c.open[node.Name] = true
 				}
 			case *ast.SelectorExpr:
@@ -1367,10 +1367,17 @@ func (c *imageMethodCensus) add(files []*ast.File, info *types.Info) {
 func (c *imageMethodCensus) site(selector *ast.SelectorExpr, info *types.Info) {
 	id, _ := selector.X.(*ast.Ident)
 	_, qualified := info.Uses[id].(*types.PkgName) // a package has no methods
-	if !qualified && selector.Sel.Name == c.target.Name() {
+	if (!qualified || imageGuessed(info.Uses[id])) && selector.Sel.Name == c.target.Name() {
 		c.sites[selector] = info.Selections[selector]
 		c.order = append(c.order, selector)
 	}
+}
+
+// imageGuessed reports whether obj is the name of a package that the importing package also declares. The importer guesses the names of packages
+// outside the scan, and valid Go never has both.
+func imageGuessed(obj types.Object) bool {
+	name, ok := obj.(*types.PkgName)
+	return ok && name.Pkg().Scope().Lookup(name.Name()) != nil
 }
 
 func imageGeneric(obj types.Object) bool {
@@ -1710,6 +1717,8 @@ func (*ImageCompletePlanInputV1) CheckHistoryMDBX(context.Context) (ImageComplet
 		{"unresolved_embedded", held + "type inner struct{ missing }\ntype closing struct{ *Plan; inner }\nfunc f(v interface{ check; Close() error }, ctx context.Context) { v.CheckHistoryMDBX(ctx) }\n", true},
 		{"unresolved_receiver", "func f(p missing, ctx context.Context) { p.CheckHistoryMDBX(ctx) }\n", true},
 		{"unresolved_inference", view + "func f(p missing, ctx context.Context) { read(p, ctx) }\n", true},
+		{"import_named_as_variable", "import \"x/out/v2\"\nvar v2 = new(Plan)\nfunc f(ctx context.Context) { v2.CheckHistoryMDBX(ctx) }\n", true},
+		{"import_named_as_function", "import \"x/out/v2\"\nfunc v2[T interface{ CheckHistoryMDBX(context.Context) (Coverage, *Failure, error) }](v T, ctx context.Context) { v.CheckHistoryMDBX(ctx) }\nfunc f(p *Plan, ctx context.Context) { v2(p, ctx) }\n", true},
 		{"reference_before_other", other + "func f(p *Plan, o *other, ctx context.Context) { p.CheckHistoryMDBX(ctx); o.CheckHistoryMDBX(ctx) }\n", true},
 		{"pointer_constraint_both", pointer + other + "func f(p *Plan, o *other, ctx context.Context) { read(o, ctx); read(p, ctx) }\n", true},
 		{"unnamed_wrapper", "type extra struct{}\nfunc (extra) Extra() {}\nfunc f(p *Plan, ctx context.Context) { var v interface{ CheckHistoryMDBX(context.Context) (Coverage, *Failure, error); Extra() } = struct{ *Plan; extra }{p, extra{}}; v.CheckHistoryMDBX(ctx) }\n", true},
