@@ -1260,7 +1260,9 @@ echo "Building Go rubin-node and rubin-txgen"
 "${DEV_ENV}" -- go -C "${GO_MODULE_ROOT}" build -o "${TXGEN_BIN}" ./cmd/rubin-txgen
 write_keygen
 write_tcp_proxy
-"${DEV_ENV}" -- go -C "${GO_MODULE_ROOT}" run "${KEYGEN_GO}" >"${KEYGEN_JSON}"
+# Only the generator writes the key file. Wrapper output for this call goes to stderr.
+# shellcheck disable=SC2016 # The child shell expands these parameters.
+"${DEV_ENV}" -- bash -c 'out="$1"; shift; exec "$@" >"${out}"' keygen "${KEYGEN_JSON}" go -C "${GO_MODULE_ROOT}" run "${KEYGEN_GO}" >&2
 FROM_DER_HEX="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["from_der_hex"])' "${KEYGEN_JSON}")"
 MINE_ADDRESS_HEX="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["mine_address_hex"])' "${KEYGEN_JSON}")"
 TO_ADDRESS_HEX="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["to_address_hex"])' "${KEYGEN_JSON}")"
