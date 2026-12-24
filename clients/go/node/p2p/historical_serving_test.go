@@ -877,8 +877,9 @@ func fetchHistoricalInvPage(svc *Service, reqRaw []byte) ([][32]byte, error) {
 	return got, nil
 }
 
-// coherenceStallLimit bounds the waits on concurrent readers. It is far above the cost of
-// one page, so it ends a stalled run and not a slow one.
+// coherenceStallLimit bounds the join of stopped readers and the branch observations of the
+// blockstore view adapter case. It is far above the cost of one page, so it ends a stalled
+// run and not a slow one.
 const coherenceStallLimit = time.Minute
 
 func stopAndWaitCoherenceWorkers(t *testing.T, closeStop func(), wg *sync.WaitGroup) {
