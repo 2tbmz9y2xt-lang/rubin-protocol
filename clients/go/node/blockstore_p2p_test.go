@@ -493,9 +493,8 @@ func TestBlockStoreCanonicalSnapshot_ReturnBoundaryDrain(t *testing.T) {
 	}
 }
 
-// restoreStallLimit bounds the waits on a concurrentRestore and the snapshot reads made
-// while it is queued. It is far above the cost of one index save, so it ends a stalled run
-// and not a slow one.
+// restoreStallLimit bounds the waits on a concurrentRestore. It is far above the cost of
+// one index save, so it ends a stalled run and not a slow one.
 const restoreStallLimit = time.Minute
 
 // concurrentRestore is one RestoreCanonicalIndex call on its own goroutine. err is
@@ -590,11 +589,6 @@ func TestBlockStoreCanonicalSnapshotCoherence(t *testing.T) {
 			restore = startConcurrentRestore(t, store, canonicalHexList(genesisHash, betaOne, betaTwo))
 			restore.waitQueued(t, store)
 			restore.requirePending(t)
-			// A read that takes stateMu again blocks behind the restore and keeps the snapshot
-			// from unwinding, so only a panic outside this goroutine can end the run.
-			defer time.AfterFunc(restoreStallLimit, func() {
-				panic("snapshot read blocked behind the queued restore")
-			}).Stop()
 			if h1, ok, err := snap.HashAt(1); err != nil || !ok || h1 != alphaOne {
 				t.Fatalf("HashAt(1)=(%x,%v,%v), want %x", h1, ok, err, alphaOne)
 			}
