@@ -17,6 +17,7 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"io/fs"
 	"maps"
 	"os"
 	"os/exec"
@@ -26,6 +27,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/fstest"
 
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx"
 )
@@ -1125,6 +1127,44 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 			imageEntryExternalCensus(t, fset, parsed, uses, obj)
 		}
 	}
+	const history = "consensus/image_complete_history_mdbx_cgo.go: func (in *ImageCompletePlanInputV1) CheckHistoryMDBX(ctx context.Context) (ImageCompleteHistoryCoverageV1, *ImageCompleteHistoryFailureV1, error) {"
+	for root, want := range map[string][]string{"..": {history}, "../../../conformance": nil} {
+		found, files, err := imageHistoryNames(os.DirFS(root))
+		logicalMDBXAssert(t, err == nil && files > 0 && slices.Equal(found, want), "history check in %d files of %s: %q, %v", files, root, found, err)
+	}
+	found, _, err := imageHistoryNames(fstest.MapFS{
+		"node/consume.go":                {Data: []byte("package node; const text = \"p.CheckHistoryMDBX()\"; type view interface{ CheckHistoryMDBX() }; func consume(p view) { p.CheckHistoryMDBX(); _ = slot.Load().CheckHistoryMDBX }")},
+		"node/testdata/input_windows.go": {Data: []byte("//go:build windows\n\npackage node; var keep = (*other). // not CheckHistoryMDBX here\nCheckHistoryMDBX; func (*other) CheckHistoryMDBX() {}")},
+	})
+	logicalMDBXAssert(t, err == nil && slices.Equal(found, []string{"node/consume.go: p.CheckHistoryMDBX", "node/consume.go: slot.Load().CheckHistoryMDBX", "node/testdata/input_windows.go: (*other).CheckHistoryMDBX", "node/testdata/input_windows.go: func (*other) CheckHistoryMDBX() {}"}), "planted history checks: %q, %v", found, err)
+	for _, root := range []fs.FS{os.DirFS("missing"), fstest.MapFS{"bad.go": {Data: []byte("package")}}, fstest.MapFS{"link": {Data: []byte("."), Mode: fs.ModeSymlink}}} {
+		_, _, err = imageHistoryNames(root)
+		logicalMDBXAssert(t, err != nil, "%v is read without an error", root)
+	}
+}
+
+// imageHistoryNames lists every selector CheckHistoryMDBX, whatever its type, and the first line of every function of that name in the Go files of root
+// that are no tests, for all platforms. It cannot see reflection, go:linkname, or an outside package that calls through an interface of its own.
+func imageHistoryNames(root fs.FS) (names []string, files int, err error) {
+	err = fs.WalkDir(root, ".", func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() || entry.Type().IsRegular() && (!strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go")) {
+			return err
+		}
+		text, readErr := fs.ReadFile(root, path) // fails for a link to a directory, which the walk does not follow
+		file, parseErr := parser.ParseFile(token.NewFileSet(), path, text, parser.SkipObjectResolution)
+		for node := range ast.Preorder(file) {
+			if use, ok := node.(*ast.SelectorExpr); ok && use.Sel.Name == "CheckHistoryMDBX" {
+				names = append(names, path+": "+types.ExprString(use))
+			}
+			if decl, ok := node.(*ast.FuncDecl); ok && decl.Name.Name == "CheckHistoryMDBX" {
+				line, _, _ := strings.Cut(string(text[decl.Pos()-file.FileStart:]), "\n")
+				names = append(names, path+": "+line)
+			}
+		}
+		files++
+		return errors.Join(readErr, parseErr)
+	})
+	return names, files, err
 }
 
 func imageEntryIntraCensusScan(fset *token.FileSet, files []*ast.File, info *types.Info, obj types.Object) (token.Pos, int, bool) {
