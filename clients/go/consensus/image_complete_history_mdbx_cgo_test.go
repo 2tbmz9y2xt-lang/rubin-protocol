@@ -3432,9 +3432,8 @@ func testHistoryValidators(t *testing.T, w *historyTestWorld) {
 		{"level", func(in *historyInput) { in.TerminalSummary.Frontier.Levels[0].Zero.Digest[0]++ }, law(contradiction, summary, ImageCompleteFieldFrontierV1, nil), local, 3},
 		{"level_node", func(in *historyInput) { in.TerminalSummary.Frontier.Levels[0].Zero.ID.Depth++ }, law(contradiction, summary, ImageCompleteFieldFrontierV1, nil), local, 3},
 		{"level_depth", func(in *historyInput) { in.TerminalSummary.Frontier.Levels[0].Depth++ }, law(contradiction, summary, ImageCompleteFieldFrontierV1, nil), local, 3},
-		{"level_past_key", func(in *historyInput) {
-			in.TerminalSummary.Frontier.Levels = append(in.TerminalSummary.Frontier.Levels, ImageFrontierLevelV1{Depth: 289})
-		}, law(contradiction, summary, ImageCompleteFieldFrontierV1, nil), local, 3},
+		{"first_level_past_key", func(in *historyInput) { historyLevels(in, 288); in.TerminalSummary.Frontier.Levels[0].Depth = 289 }, law(contradiction, summary, ImageCompleteFieldFrontierV1, nil), local, 3},
+		{"last_level_past_key", func(in *historyInput) { historyLevels(in, 288); in.TerminalSummary.Frontier.Levels[287].Depth = 289 }, law(contradiction, summary, ImageCompleteFieldFrontierV1, nil), local, 3},
 		{"levels_288", func(in *historyInput) { historyLevels(in, 288) }, law(contradiction, summary, ImageCompleteFieldFrontierV1, nil), local, 3},
 		{"levels_289", func(in *historyInput) { historyLevels(in, 289) }, law(contradiction, summary, ImageCompleteFieldFrontierV1, nil), local, 3},
 		{"levels_300", func(in *historyInput) { historyLevels(in, 300) }, law(contradiction, summary, ImageCompleteFieldFrontierV1, nil), local, 3},
@@ -3978,10 +3977,10 @@ func testHistoryUnwoundCall(t *testing.T, w *historyTestWorld) {
 		for name, exit := range map[string]func(){"panic": func() { panic(errHistoryEffect) }, "goexit": runtime.Goexit} {
 			t.Run(site+"/"+name, func(t *testing.T) {
 				old, paid := w.captureOld(t), historySum(w.openingCost(), historyBudget{HeaderLookups: 1, Work: 1})
-				r, done, got := newHistoryRead(w, historyGenerousBudget()), make(chan struct{}), any(nil)
+				r, done, got := newHistoryRead(w, historyTwoPassBudget()), make(chan struct{}), any(nil)
 				var returned, kept bool
 				r.hook = func(at string) {
-					if at == site && r.alias.Spent() == paid {
+					if at == site && r.alias.Spent() == paid && !kept {
 						exit()
 					}
 				}
@@ -4004,7 +4003,7 @@ func testHistoryUnwoundCall(t *testing.T, w *historyTestWorld) {
 				logicalMDBXAssert(t, waitImageEntryDone(t, done, "unwound call") && !returned, "the call absorbed the exit")
 				logicalMDBXAssert(t, (got == any(errHistoryEffect)) == (name == "panic") && r.alias.Spent() == paid && kept, "recovered %v, spent %+v, input kept %t", got, r.alias.Spent(), kept)
 				r.next(t, old, nil)
-				newHistoryRead(w, historyGenerousBudget()).accept(t, nil, nil)
+				r.accept(t, nil, nil) // on the same grant
 			})
 		}
 	}

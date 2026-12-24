@@ -817,9 +817,9 @@ type (
 )
 
 // CheckHistoryMDBX qualifies the controls 0x00, 0x01, 0x03 and 0x02 and, for ARCHIVE, the committed heights and index rows (RUBIN_MEMPOOL_POLICY.md Section
-// 6.4.1.8). In 0x02 it compares no active profile, B, U or next_generation_id. It refuses a short prefix as unfinished history after its rows are verified.
-// A refusal returns the evidence and the exact first error and keeps its debits. The caller must not run another operation on the grant or the Reader until
-// the call returns, and holds the encoded configuration, the decoded authority row with its checkpoint, the evidence and the receipt on Account.
+// 6.4.1.8). In 0x02 it compares no active profile, B, U, next_generation_id or excluded_invalid_branch. It refuses a short prefix as unfinished history after its
+// rows are verified. A refusal returns the evidence and the exact first error and keeps its debits. The caller must not run another operation on the grant or the
+// Reader until the call returns, and holds the encoded configuration, the decoded authority row with its checkpoint, the evidence and the receipt on Account.
 func (in *ImageCompletePlanInputV1) CheckHistoryMDBX(ctx context.Context) (ImageCompleteHistoryCoverageV1, *ImageCompleteHistoryFailureV1, error) {
 	c := new(imageHistoryCheck)
 	err := imageHistorySteps(func() (err error) {
