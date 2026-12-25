@@ -1331,6 +1331,14 @@ func checkReplyIndexLastUse(t *testing.T, closeService bool) {
 		requireReturned(t, joined, "Close joins second registration")
 		f.requireEmpty(r, 1, errServiceClosed)
 	} else {
+		// Close remote only after worker 0 passes SetReadDeadline and enters its next frame Read;
+		// closing earlier makes net.Pipe.SetReadDeadline return io.ErrClosedPipe instead of Read returning io.EOF.
+		worker := f.workers[0]
+		nextRead, releaseNextRead := newReplyHold(t, worker.wire.readBytes.Load()+wireHeaderSize)
+		worker.wire.readEntry.Store(nextRead)
+		f.sendFrame(0, "ping", nil, false)
+		requireChannelClosed(t, nextRead.entered, "worker inside its next frame Read before disconnect")
+		releaseNextRead()
 		must(t, f.workers[0].remote.Close(), "end image peer")
 		requireChannelClosed(t, f.workers[0].done, "original worker join after disconnect")
 		requireReplyNoRange(t, f.requireReceive(r, q, "", errImageDisconnected))
