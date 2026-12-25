@@ -51,7 +51,7 @@ func rpfKeys(t *testing.T, c *rpCase, a *mdbx.OperationAccount, expected []mdbx.
 			spent := result.transition.spentInputs
 			for item, have := spent.next(); have; item, have = spent.next() {
 				op := item.outpoint
-				_, present, err := r.Get(mdbx.TreeSchemaV1DBIs()[1], btUTXOKey(2, op))
+				_, present, err := r.Get(mdbx.TreeSchemaV1DBIs()[1], btUTXOKey(4, op))
 				if err != nil {
 					return err
 				}
@@ -135,15 +135,15 @@ func TestReplayPairNativeBodies(t *testing.T) {
 			logicalMDBXAssert(t, c.result.transition == nil && c.result.effect.Primitive.Source == nil, "validated M/result retires after last native consumer")
 			logicalMDBXAssert(t, bytes.Equal(c.in.Raw, raw) && c.current == 1 && c.lag == count-1, "immutable Raw/single stage invocation")
 			w.reopen(t)
-			icbReplayStateV1(t, w, 1, f.block, f.inputs)
+			icbReplayStateV1(t, w, 3, f.block, f.inputs)
 			if row.paired {
-				icbReplayStateV1(t, w, 2, f.block, f.inputs)
+				icbReplayStateV1(t, w, 4, f.block, f.inputs)
 			} else {
 				icbReplayWantLagImageV1(t, w, before)
 			}
 			icbReplayCursorV1(t, w, f.block.in.Endpoint)
-			for _, g := range []uint64{1, 2} {
-				if g == 2 && !row.paired {
+			for _, g := range []uint64{3, 4} {
+				if g == 4 && !row.paired {
 					continue
 				}
 				r := btRequest(c.in.Raw, c.in.Height)
@@ -192,7 +192,7 @@ func TestReplayPairHeightFive(t *testing.T) {
 			got := rpfRun(t, c, nil, nil, lag, 0)
 			rpTuple(t, got, 2, 3, -1, nil, "")
 			w.reopen(t)
-			for _, g := range []uint64{1, 2} {
+			for _, g := range []uint64{3, 4} {
 				icbReplayStateV1(t, w, g, f.block, nil)
 			}
 			icbReplayCursorV1(t, w, f.block.in.Endpoint)
@@ -217,9 +217,9 @@ func TestReplayPairNativeBoundaries(t *testing.T) {
 			got := rpfRun(t, c, f.inputs, nil, nil, 0)
 			logicalMDBXAssert(t, got.Truth == 2 && got.Err == nil && c.lag == count-1, "real h%d pair boundary: %+v", h, got)
 			w.reopen(t)
-			icbReplayStateV1(t, w, 1, f.block, f.inputs)
+			icbReplayStateV1(t, w, 3, f.block, f.inputs)
 			if count == 2 {
-				icbReplayStateV1(t, w, 2, f.block, f.inputs)
+				icbReplayStateV1(t, w, 4, f.block, f.inputs)
 			} else {
 				icbReplayWantLagImageV1(t, w, before)
 			}
@@ -248,7 +248,7 @@ func TestReplayPairCrossing(t *testing.T) {
 			var got replayPairOutcomeV1
 			var drift uint32
 			var driftErr error
-			evidence, err := mdbx.FixtureSelectedDamage(w.s, w.owner, row.scenario, 0, btMeta(0x11, 2), func() {
+			evidence, err := mdbx.FixtureSelectedDamage(w.s, w.owner, row.scenario, 0, btMeta(0x11, 4), func() {
 				run := func() { got = rpfRun(t, c, f.inputs, nil, nil, 0) }
 				if row.mixed {
 					drift, driftErr = mdbx.FixtureCleanupReadbackDrift(w.s, 4, c.in.Endpoint.BlockHash[:], run)
@@ -266,7 +266,7 @@ func TestReplayPairCrossing(t *testing.T) {
 			if row.truth == 1 {
 				block, spent = f.prefix[len(f.prefix)-1], nil
 			}
-			for _, g := range []uint64{1, 2} {
+			for _, g := range []uint64{3, 4} {
 				icbReplayStateV1(t, w, g, block, spent)
 			}
 			icbReplayCursorV1(t, w, block.in.Endpoint)
@@ -283,31 +283,31 @@ func TestReplayPairLagFailure(t *testing.T) {
 	for _, name := range []string{"counter-absent", "counter-malformed", "root-absent", "root-malformed", "node-malformed", "plainGet"} {
 		t.Run(name, func(t *testing.T) {
 			c, w := rpfCase(t, f, 1, true)
-			oldCurrent, oldAuthority := rtImageRow(t, w.btWorld, btMeta(0x11, 1)), rtImageRow(t, w.btWorld, []byte{2})
+			oldCurrent, oldAuthority := rtImageRow(t, w.btWorld, btMeta(0x11, 3)), rtImageRow(t, w.btWorld, []byte{2})
 			oldLag := icbReplayLagImageV1(t, w)
-			rank, key := uint8(0), btMeta(0x10, 2)
+			rank, key := uint8(0), btMeta(0x10, 4)
 			value := []byte{0xff}
 			switch name {
 			case "counter-absent":
 				value = nil
 			case "root-absent":
-				key, value = btMeta(0x11, 2), nil
+				key, value = btMeta(0x11, 4), nil
 			case "root-malformed":
-				key = btMeta(0x11, 2)
+				key = btMeta(0x11, 4)
 			case "node-malformed":
 				err := w.s.View(func(r *mdbx.Reader) error {
-					root, _, err := r.ReadTreeRootBindingV1(2)
+					root, _, err := r.ReadTreeRootBindingV1(4)
 					if err != nil {
 						return err
 					}
 					logicalMDBXAssert(t, root.Top.Node != nil, "existing LAG root node")
-					key, err = mdbx.TreeNodeKey(2, *root.Top.Node)
+					key, err = mdbx.TreeNodeKey(4, *root.Top.Node)
 					return err
 				})
 				logicalMDBXAssert(t, err == nil, "LAG node key: %v", err)
 				rank = 8
 			case "plainGet":
-				rank, key = 1, btUTXOKey(2, Outpoint{Txid: f.inputs[0].Txid, Vout: f.inputs[0].Vout})
+				rank, key = 1, btUTXOKey(4, Outpoint{Txid: f.inputs[0].Txid, Vout: f.inputs[0].Vout})
 			}
 			if name != "plainGet" {
 				w.seed(t, rank, key, value)
@@ -331,7 +331,7 @@ func TestReplayPairLagFailure(t *testing.T) {
 				} else {
 					// Arming the first CURRENT put proves no put or delete is
 					// attempted even for a late native LAG refusal (H2).
-					evidence, fixtureErr = mdbx.FixtureSelectedDamage(w.s, w.owner, mdbx.SelectedDamagePutEIO, 0, btMeta(0x10, 1), run)
+					evidence, fixtureErr = mdbx.FixtureSelectedDamage(w.s, w.owner, mdbx.SelectedDamagePutEIO, 0, btMeta(0x10, 3), run)
 				}
 			})
 			logicalMDBXAssert(t, err == nil && counts.Writes == 0 && evidence.Deletes == 0 && evidence.Commits == 0 && got.Truth == 1 && got.Stage == 1, "LAG raw tuple/zero effects: %+v/%+v/%+v/%v", got, counts, evidence, err)
@@ -352,7 +352,7 @@ func TestReplayPairLagFailure(t *testing.T) {
 			if name == "plainGet" {
 				logicalMDBXAssert(t, fixtureErr == nil && evidence.Faults == 1 && engine.TreeObservation == nil && engine.Operation == "get" && engine.Class == "IO" && engine.Code == 5 && engine.Diagnostic == "error 5" && got.Role == "LAG", "plainGet roleLAG without observation: %+v", engine)
 			} else {
-				logicalMDBXAssert(t, fixtureErr != nil && fixtureErr.Error() == "selected damage fixture site was not reached exactly as armed" && evidence.Faults == 0 && engine.TreeObservation != nil && engine.TreeObservation.Generation == 2 && got.Role == "LAG", "no put attempt/LAG observation: %+v/%v", engine, fixtureErr)
+				logicalMDBXAssert(t, fixtureErr != nil && fixtureErr.Error() == "selected damage fixture site was not reached exactly as armed" && evidence.Faults == 0 && engine.TreeObservation != nil && engine.TreeObservation.Generation == 4 && got.Role == "LAG", "no put attempt/LAG observation: %+v/%v", engine, fixtureErr)
 				logicalMDBXAssert(t, engine.Operation == "update" && engine.Class == "Integrity" && engine.Code == -30796 && engine.Diagnostic == "invalid tree native representation", "exact LAG native integrity tuple: %+v", engine)
 				kind, primitive := mdbx.TreeObservationKindV1(1), wantIndex
 				if malformed {
@@ -361,15 +361,15 @@ func TestReplayPairLagFailure(t *testing.T) {
 				if primitive == -1 {
 					primitive = 0
 				}
-				want := mdbx.TreeObservationV1{DatabaseID: [32]byte{7}, Generation: 2, Block: c.in.Endpoint.BlockHash, Height: c.in.Height, Primitive: primitive, Position: 1, Rank: rank, KeyLength: uint8(len(key)), Kind: kind, OriginalImage: true, OriginalReference: true}
+				want := mdbx.TreeObservationV1{DatabaseID: [32]byte{7}, Generation: 4, Block: c.in.Endpoint.BlockHash, Height: c.in.Height, Primitive: primitive, Position: 1, Rank: rank, KeyLength: uint8(len(key)), Kind: kind, OriginalImage: true, OriginalReference: true}
 				copy(want.Key[:], key)
 				logicalMDBXAssert(t, *engine.TreeObservation == want, "exact LAG owning observation: got%+v want%+v", engine.TreeObservation, want)
 			}
 			btfCached(t, w.btWorld, btResult{truth: got.Truth, stage: got.Stage, index: got.Index, err: got.Err})
 			w.reopen(t)
-			w.read(t, 0, btMeta(0x11, 1), oldCurrent)
+			w.read(t, 0, btMeta(0x11, 3), oldCurrent)
 			w.read(t, 0, []byte{2}, oldAuthority)
-			icbReplayStateV1(t, w, 1, f.prefix[len(f.prefix)-1], nil)
+			icbReplayStateV1(t, w, 3, f.prefix[len(f.prefix)-1], nil)
 			icbReplayCursorV1(t, w, c.in.Parent)
 			for _, row := range oldLag {
 				equal, err := mdbx.FixtureRawRowEqual(w.s, row.rank, row.key, row.value)
@@ -385,13 +385,13 @@ func TestReplayPairDrift(t *testing.T) {
 	f := icbReplayVaultBlockV1(t, 200, 1)
 	c, w := rpfCase(t, f, 1, true)
 	old := icbReplayLagImageV1(t, w)
-	oldCounter := rtImageRow(t, w.btWorld, btMeta(0x10, 2))
+	oldCounter := rtImageRow(t, w.btWorld, btMeta(0x10, 4))
 	oldAuthority := rtImageRow(t, w.btWorld, []byte{2})
 	var got replayPairOutcomeV1
 	var drift uint32
 	var driftErr error
 	counts, err := mdbx.FixturePairReadObservation(w.s, nil, func() {
-		drift, driftErr = mdbx.FixtureWriteSnapshotDrift(w.s, 0, btMeta(0x10, 2), func() { got = rpfRun(t, c, f.inputs, nil, nil, 0) })
+		drift, driftErr = mdbx.FixtureWriteSnapshotDrift(w.s, 0, btMeta(0x10, 4), func() { got = rpfRun(t, c, f.inputs, nil, nil, 0) })
 	})
 	logicalMDBXAssert(t, err == nil && driftErr == nil && drift == 1 && counts.Writes == 0 && got.Truth == 1 && got.Stage == 1 && got.Index == 1 && got.Role == "LAG", "stale LAG OLD zero effect: %+v/%+v/%d/%v/%v", got, counts, drift, err, driftErr)
 	var engine *mdbx.EngineError
@@ -399,16 +399,16 @@ func TestReplayPairDrift(t *testing.T) {
 	w.reopen(t)
 	for _, row := range old {
 		want := row.value
-		if row.rank == 0 && bytes.Equal(row.key, btMeta(0x10, 2)) {
+		if row.rank == 0 && bytes.Equal(row.key, btMeta(0x10, 4)) {
 			want = []byte{0x7f} // The independent fixture commits exactly this drift.
 		}
 		equal, err := mdbx.FixtureRawRowEqual(w.s, row.rank, row.key, want)
 		logicalMDBXAssert(t, err == nil && equal, "drift preserves every other LAG row rank%d key%x: %v", row.rank, row.key, err)
 	}
-	w.seed(t, 0, btMeta(0x10, 2), oldCounter)
+	w.seed(t, 0, btMeta(0x10, 4), oldCounter)
 	icbReplayWantLagImageV1(t, w, old)
 	w.read(t, 0, []byte{2}, oldAuthority)
-	icbReplayStateV1(t, w, 1, f.prefix[len(f.prefix)-1], nil)
+	icbReplayStateV1(t, w, 3, f.prefix[len(f.prefix)-1], nil)
 	icbReplayCursorV1(t, w, c.in.Parent)
 	icbReplayFollowingV1(t, w)
 }
@@ -497,7 +497,7 @@ func TestReplayPairStoredSourceReadV1(t *testing.T) {
 	btfCached(t, c.w, btResult{truth: got.Truth, stage: got.Stage, index: got.Index, err: got.Err})
 	c.w.reopen(t)
 	c.w.read(t, 0, []byte{2}, authority)
-	for _, generation := range []uint64{1, 2} {
+	for _, generation := range []uint64{3, 4} {
 		key, _ := mdbx.HeightKey(generation, c.in.Height)
 		c.w.read(t, 2, key, nil)
 	}
@@ -590,13 +590,13 @@ func TestReplayPairExactFit(t *testing.T) {
 		if extra == 0 {
 			rpTuple(t, got, 2, 3, -1, nil, "")
 			logicalMDBXAssert(t, maxHeld == 402653184, "exact fit must attain legal ceiling, got%d", maxHeld)
-			for _, g := range []uint64{1, 2} {
+			for _, g := range []uint64{3, 4} {
 				icbReplayStateV1(t, w, g, f.block, nil)
 			}
 		} else {
 			logicalMDBXAssert(t, got.Truth == 1 && got.Stage == 1 && mdbx.IsOperationReservationCapacity(got.Err), "one-byte filler increment must refuse owning acquisition: %+v", got)
 			icbReplayWantLagImageV1(t, w, old)
-			icbReplayStateV1(t, w, 1, f.prefix[4], nil)
+			icbReplayStateV1(t, w, 3, f.prefix[4], nil)
 			icbReplayFollowingV1(t, w)
 		}
 	}
@@ -640,7 +640,7 @@ func TestReplayPairEndpointUnequal(t *testing.T) {
 	f.prefix, f.block, f.old, f.inputs = full.prefix[:5], full.prefix[5], full.prefix[4].rows, nil
 	c, w := rpfCase(t, &f, 1, true)
 	parent := btRequest(f.prefix[len(f.prefix)-1].in.Raw, c.in.Parent.Height)
-	parent.Generation, parent.Endpoint = 2, c.in.Parent
+	parent.Generation, parent.Endpoint = 4, c.in.Parent
 	btIndexes(t, w.btWorld, parent, true)
 	w.read(t, 3, parent.Block[:], parent.Raw[:148])
 	alternate := make(map[Outpoint]UtxoEntry, len(f.old)+1)
@@ -653,10 +653,10 @@ func TestReplayPairEndpointUnequal(t *testing.T) {
 	root := canonicalUTXORoot(alternate)
 	copy(raw[108:140], root[:])
 	req := btRequest(raw, c.in.Parent.Height)
-	req.Generation, req.Kind, req.Undo, req.BodyKind = 2, mdbx.TreeKindDirectApplyV1, mdbx.UndoTransientV1, 3
+	req.Generation, req.Kind, req.Undo, req.BodyKind = 4, mdbx.TreeKindDirectApplyV1, mdbx.UndoTransientV1, 3
 	req.Endpoint.CumulativeChainwork = c.in.Parent.CumulativeChainwork
 	req.CanonicalBeforePresent = true
-	parentOwner, _ := mdbx.CanonicalOwnerKey(2, parent.Block)
+	parentOwner, _ := mdbx.CanonicalOwnerKey(4, parent.Block)
 	// Replace both OLD partners together; otherwise O1 refuses before the tree.
 	seed, _, _ := w.btWorld.run(t, []blockTreeRequestV1{req}, func(_ []blockTreeEffectV1, _ []*btObserved, op *mdbx.TreeOperationV1) {
 		op.Pair.Mutations = append(op.Pair.Mutations, mdbx.Mutation{DBI: mdbx.TreeSchemaV1DBIs()[7], Key: parentOwner, BeforePresent: true, AfterKind: mdbx.AfterAbsent})
@@ -665,14 +665,14 @@ func TestReplayPairEndpointUnequal(t *testing.T) {
 	seed.want(t, 2, 3, -1)
 	logicalMDBXAssert(t, seed.err == nil, "native coherent alternative LAG: %v", seed.err)
 	alternateState := icbHistoryBlockV1{in: initial148CompleteBlockInputV1{Height: req.Height, Endpoint: req.Endpoint}, rows: alternate, root: root}
-	icbReplayStateV1(t, w, 2, alternateState, nil)
+	icbReplayStateV1(t, w, 4, alternateState, nil)
 	btIndexes(t, w.btWorld, req, true)
 	w.read(t, 7, parentOwner, nil)
 	var binding mdbx.RootBindingV1
 	err := w.s.View(func(r *mdbx.Reader) error {
 		var present bool
 		var err error
-		binding, present, err = r.ReadTreeRootBindingV1(2)
+		binding, present, err = r.ReadTreeRootBindingV1(4)
 		logicalMDBXAssert(t, err == nil && present && binding.RootDigest == root && binding.DatabaseID == ([32]byte{7}) && binding.CommitmentVersion == 1 && binding.Assurance.Kind == 1, "native alternative root: %+v/%v", binding, err)
 		return err
 	})
@@ -682,13 +682,13 @@ func TestReplayPairEndpointUnequal(t *testing.T) {
 	binding.Endpoint = c.in.Parent
 	encoded, err := binding.Encode()
 	logicalMDBXAssert(t, err == nil, "alternative parent binding: %v", err)
-	canonical, _ := mdbx.HeightKey(2, parent.Height)
-	alternativeOwner, _ := mdbx.CanonicalOwnerKey(2, req.Block)
+	canonical, _ := mdbx.HeightKey(4, parent.Height)
+	alternativeOwner, _ := mdbx.CanonicalOwnerKey(4, req.Block)
 	var parentHash [32]byte
 	copy(parentHash[:], parent.Raw[4:36])
 	index := btMutation(2, canonical, mdbx.ChainValue(parent.Block, parentHash, parent.Endpoint.CumulativeChainwork))
 	index.BeforePresent = true
-	rootRow := btMutation(0, btMeta(0x11, 2), encoded)
+	rootRow := btMutation(0, btMeta(0x11, 4), encoded)
 	rootRow.BeforePresent = true
 	w.pair(t, rootRow, index,
 		btMutation(7, parentOwner, mdbx.CanonicalOwnerValue(parent.Height)),
@@ -697,7 +697,7 @@ func TestReplayPairEndpointUnequal(t *testing.T) {
 	w.read(t, 7, alternativeOwner, nil)
 	w.read(t, 3, parent.Block[:], parent.Raw[:148])
 	alternateState.in.Endpoint = c.in.Parent
-	icbReplayStateV1(t, w, 2, alternateState, nil)
+	icbReplayStateV1(t, w, 4, alternateState, nil)
 	final := make(map[Outpoint]UtxoEntry, len(f.block.rows)+1)
 	for key, row := range f.block.rows {
 		final[key] = row
@@ -705,15 +705,15 @@ func TestReplayPairEndpointUnequal(t *testing.T) {
 	final[Outpoint{Txid: extra.id}] = alternate[Outpoint{Txid: extra.id}]
 	derived := canonicalUTXORoot(final)
 	old := icbReplayLagImageV1(t, w)
-	oldCurrent := rtImageRow(t, w.btWorld, btMeta(0x11, 1))
+	oldCurrent := rtImageRow(t, w.btWorld, btMeta(0x11, 3))
 	oldAuthority := rtImageRow(t, w.btWorld, []byte{2})
 	var got replayPairOutcomeV1
 	counts, err := mdbx.FixturePairReadObservation(w.s, nil, func() { got = rpfRun(t, c, f.inputs, nil, nil, 0) })
 	var unequal *replayPairUnequalV1
 	logicalMDBXAssert(t, err == nil && counts.Writes == 0 && errors.As(got.Err, &unequal) && got.Truth == 1 && got.Stage == 1 && got.Index == -1 && got.Role == "LAG", "coherent unequal typed local callback evidence: %+v/%+v/%v", got, counts, err)
-	logicalMDBXAssert(t, unequal.Generation == 2 && unequal.Height == c.in.Height && unequal.Block == c.in.Endpoint.BlockHash && unequal.Derived == derived && unequal.Accepted == f.block.root && unequal.Derived != unequal.Accepted && bytes.Equal(unequal.Accepted[:], c.in.Raw[108:140]), "exact protected-LAG unequal evidence: %+v", unequal)
+	logicalMDBXAssert(t, unequal.Generation == 4 && unequal.Height == c.in.Height && unequal.Block == c.in.Endpoint.BlockHash && unequal.Derived == derived && unequal.Accepted == f.block.root && unequal.Derived != unequal.Accepted && bytes.Equal(unequal.Accepted[:], c.in.Raw[108:140]), "exact protected-LAG unequal evidence: %+v", unequal)
 	icbReplayWantLagImageV1(t, w, old)
-	w.read(t, 0, btMeta(0x11, 1), oldCurrent)
+	w.read(t, 0, btMeta(0x11, 3), oldCurrent)
 	w.read(t, 0, []byte{2}, oldAuthority)
 	icbReplayFollowingV1(t, w)
 }
@@ -756,10 +756,10 @@ func TestReplayPairBorrowIsolation(t *testing.T) {
 		}
 	}
 	var got replayPairOutcomeV1
-	_, err := mdbx.FixtureSelectedDamage(w.s, w.owner, mdbx.SelectedDamageCommitNew, 0, btMeta(0x11, 1), func() { got = rpfRun(t, c, f.inputs, alter, nil, 0) })
+	_, err := mdbx.FixtureSelectedDamage(w.s, w.owner, mdbx.SelectedDamageCommitNew, 0, btMeta(0x11, 3), func() { got = rpfRun(t, c, f.inputs, alter, nil, 0) })
 	logicalMDBXAssert(t, err == nil && got.Truth == 2 && mutated && bytes.Equal(c.in.Raw, before), "borrowed immutable source survives independent Pair/current-image changes: %+v/%v", got, err)
 	w.reopen(t)
-	for _, g := range []uint64{1, 2} {
+	for _, g := range []uint64{3, 4} {
 		icbReplayStateV1(t, w, g, f.block, f.inputs)
 	}
 }
@@ -822,11 +822,11 @@ func TestReplayPairCallbackUnwind(t *testing.T) {
 // height-zero validation (whose empty logical parent needs no persisted counter).
 func TestReplayPairNativeCurrentRole(t *testing.T) {
 	c := rpNew(t, 15840, 1, mdbx.UndoTransientV1)
-	err := mdbx.FixtureStartupDeleteRow(c.w.s, 0, btMeta(0x10, 1))
+	err := mdbx.FixtureStartupDeleteRow(c.w.s, 0, btMeta(0x10, 3))
 	logicalMDBXAssert(t, err == nil, "remove CURRENT counter fixture: %v", err)
 	got := c.run(t, nil, c.inputs)
 	var engine *mdbx.EngineError
-	logicalMDBXAssert(t, got.Truth == 1 && got.Stage == 1 && got.Index == 0 && got.Role == "CURRENT" && errors.As(got.Err, &engine) && engine.TreeObservation != nil && engine.TreeObservation.Generation == 1, "native primitive0 exact CURRENT projection: %+v", got)
+	logicalMDBXAssert(t, got.Truth == 1 && got.Stage == 1 && got.Index == 0 && got.Role == "CURRENT" && errors.As(got.Err, &engine) && engine.TreeObservation != nil && engine.TreeObservation.Generation == 3, "native primitive0 exact CURRENT projection: %+v", got)
 	btfCached(t, c.w, btResult{truth: got.Truth, stage: got.Stage, index: got.Index, err: got.Err})
 }
 
@@ -887,8 +887,8 @@ func TestReplayPairNativeCapacity(t *testing.T) {
 			btReservationsReleased(t, c.w.owner)
 			btfCached(t, c.w, btResult{truth: got.Truth, stage: got.Stage, index: got.Index, err: got.Err})
 			c.w.reopen(t)
-			btState(t, c.w, 1, mdbx.TreeEndpointV1{}, map[Outpoint]UtxoEntry{})
-			btState(t, c.w, 2, mdbx.TreeEndpointV1{}, map[Outpoint]UtxoEntry{})
+			btState(t, c.w, 3, mdbx.TreeEndpointV1{}, map[Outpoint]UtxoEntry{})
+			btState(t, c.w, 4, mdbx.TreeEndpointV1{}, map[Outpoint]UtxoEntry{})
 			logicalMDBXAssert(t, slices.EqualFunc(before, rtImage(t, c.w), bytes.Equal), "native capacity preserves every family count, role metadata and cursor")
 			rpFollowing(t, c.w)
 		})
@@ -906,8 +906,8 @@ func TestReplayPairLagGrantCapacity(t *testing.T) {
 		return c.store.account.WithReservation(402653184-live+1, func() error { t.Fatal("refused LAG grant invoked use frame"); return nil })
 	})
 	logicalMDBXAssert(t, reached == 1 && got.Truth == 1 && got.Stage == 1 && got.Index == -1 && got.Role == "LAG" && mdbx.IsOperationReservationCapacity(got.Err), "LAG grant capacity/no-observation role: %+v reached%d", got, reached)
-	btState(t, c.w, 1, mdbx.TreeEndpointV1{}, map[Outpoint]UtxoEntry{})
-	btState(t, c.w, 2, mdbx.TreeEndpointV1{}, map[Outpoint]UtxoEntry{})
+	btState(t, c.w, 3, mdbx.TreeEndpointV1{}, map[Outpoint]UtxoEntry{})
+	btState(t, c.w, 4, mdbx.TreeEndpointV1{}, map[Outpoint]UtxoEntry{})
 	rpFollowing(t, c.w)
 }
 
@@ -990,7 +990,7 @@ func TestReplayPairKeyShape(t *testing.T) {
 func TestReplayPairIndexPhysicalMismatch(t *testing.T) {
 	f := icbReplayVaultBlockV1(t, 200, 1)
 	c, w := rpfCase(t, f, 1, true)
-	key := binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64(nil, 2), c.in.Height)
+	key := binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64(nil, 4), c.in.Height)
 	old := icbReplayLagImageV1(t, w)
 	oldAuthority := rtImageRow(t, w.btWorld, []byte{2})
 	w.seed(t, 2, key, []byte{0xff})
@@ -1006,7 +1006,7 @@ func TestReplayPairIndexPhysicalMismatch(t *testing.T) {
 	}
 	w.seed(t, 2, key, nil) // Retire only the independent malformed fixture row.
 	icbReplayWantLagImageV1(t, w, old)
-	icbReplayStateV1(t, w, 1, f.prefix[len(f.prefix)-1], nil)
+	icbReplayStateV1(t, w, 3, f.prefix[len(f.prefix)-1], nil)
 	icbReplayCursorV1(t, w, c.in.Parent)
 	w.read(t, 3, c.in.Endpoint.BlockHash[:], nil)
 	w.read(t, 4, c.in.Endpoint.BlockHash[:], nil)

@@ -276,19 +276,31 @@ func TestReplayTreeIntentNonEmptyAbsence(t *testing.T) {
 	logicalMDBXAssert(t, c.stage == mdbx.UpdateStagePrewrite && c.index == -1, "D2: the refusal reached stage %d", c.stage)
 }
 
-// rtReplayEnvelope is REPLAY/RECOVERY_REQUIRED GENESIS_REPLAY with active 1, lag 3, target 2 (target profile ARCHIVE,
+// rtReplayEnvelope is REPLAY/RECOVERY_REQUIRED GENESIS_REPLAY with active 1, lag 2, target 3 (target profile ARCHIVE,
 // the active profile PRUNED), target lag 4 and next 5 over authority a (q148Replay).
 func rtReplayEnvelope(a mdbx.StorageAuthorityV1) mdbx.TreeAuthorityV1 {
 	a.Version, a.ActiveProfile, a.NextGenerationID, a.Lifecycle = 1, mdbx.StorageProfilePrunedV1, 5, mdbx.StorageLifecycleRecoveryRequiredV1
-	a.Replay.TargetProfile = mdbx.StorageProfileArchiveV1
-	return mdbx.TreeAuthorityV1{Authority: a, LagGenerationID: 3, TargetLagGenerationID: 4, SourceKind: mdbx.TreeSourceGenesisReplayV1}
+	a.Replay.TargetProfile, a.Replay.TargetGenerationID = mdbx.StorageProfileArchiveV1, 3
+	return mdbx.TreeAuthorityV1{Authority: a, LagGenerationID: 2, TargetLagGenerationID: 4, SourceKind: mdbx.TreeSourceGenesisReplayV1}
 }
 
-// rtReplayWorld is q148Recomputation's world (active tip 2, target index of generation 2 with tip 4) whose envelope is
-// rewritten to rtReplayEnvelope, with counter and binding rows for generations 3 and 4.
+// rtReplayWorld is q148Recomputation's world (active tip 2, target index forked at 2 with tip 4) with the target index
+// in generation 3, whose envelope is rewritten to rtReplayEnvelope, with counter and binding rows for generations 3 and 4.
 func rtReplayWorld(t *testing.T) (*q148World, mdbx.TreeAuthorityV1, *q148View) {
 	t.Helper()
-	w, s, tg := q148Recomputation(t, 2)
+	s := q148Slow(t, 2)
+	w := newQ148World(t, s, 2, nil)
+	tg := s.clone(2)
+	tg.extend(t, 2, 3*TARGET_BLOCK_INTERVAL, false)
+	w.pair(t, q148TargetRows(t, tg, 4, func(h int, rows []mdbx.Mutation) []mdbx.Mutation {
+		for _, index := range rows[1:] {
+			binary.BigEndian.PutUint64(index.Key, 3) // the index and owner rows leave generation 2
+		}
+		if h <= 2 {
+			return rows[1:] // the header row is already stored by the active index
+		}
+		return rows
+	})...)
 	heavy := s.clone(2)
 	heavy.extend(t, 3, 4*TARGET_BLOCK_INTERVAL, false)
 	envelope := rtReplayEnvelope(q148Replay(w, tg, 4, t))
@@ -392,7 +404,7 @@ func TestReplayTreeConversion(t *testing.T) {
 	logicalMDBXAssert(t, len(c.batch.Mutations) == 1 && reflect.DeepEqual(c.batch.Consulted, rtConsulted(t)), "C1 plan: %+v", c.batch)
 	m := c.batch.Mutations[0]
 	logicalMDBXAssert(t, m.DBI == mdbx.TreeSchemaV1DBIs()[0] && bytes.Equal(m.Key, []byte{2}) && m.AfterKind == mdbx.AfterLiteral && m.BeforePresent, "C1 mutation: %+v", m)
-	want := rtConverted(before, 2, 4)
+	want := rtConverted(before, 3, 4)
 	decoded := rtLegal(t, m.Literal, "C1")
 	got := rtEnvelope(t, w.btWorld)
 	logicalMDBXAssert(t, reflect.DeepEqual(got, want) && reflect.DeepEqual(decoded, want), "C1 readback: %+v want %+v", got, want)
@@ -404,7 +416,7 @@ func TestReplayTreeConversion(t *testing.T) {
 	logicalMDBXAssert(t, view.releases == 2, "C1: releases %d", view.releases)
 }
 
-// C2, H2: the C plan reads no cursor and orders the spans ascending whichever target role is lower.
+// The conversion plan reads no cursor and orders the spans of target CURRENT and target LAG ascending.
 func TestReplayTreeConversionNoCursor(t *testing.T) {
 	w, before, view := rtReplayWorld(t)
 	owner := NewReplayEntryOwnerV1(view, w.g)
@@ -414,29 +426,19 @@ func TestReplayTreeConversionNoCursor(t *testing.T) {
 		defer base.Release()
 		reference, rerr := PlanReplayTargetConversionMDBX(r, base)
 		logicalMDBXAssert(t, rerr == nil, "C2 reference: %v", rerr)
-		for label, edit := range map[string]func(e *mdbx.TreeAuthorityV1) (uint64, uint64){
-			"PRE_GENESIS": func(e *mdbx.TreeAuthorityV1) (uint64, uint64) {
-				e.Authority.Replay.Cursor = mdbx.ReplayCursorV1{Kind: mdbx.ReplayCursorPreGenesisV1}
-				return 2, 4
-			},
-			"partial": func(e *mdbx.TreeAuthorityV1) (uint64, uint64) {
-				e.Authority.Replay.Cursor = mdbx.ReplayCursorV1{Kind: mdbx.ReplayCursorAppliedV1, Height: 1, BlockHash: [32]byte{1}}
-				return 2, 4
-			},
-			"target above lag": func(e *mdbx.TreeAuthorityV1) (uint64, uint64) {
-				e.Authority.Replay.TargetGenerationID, e.TargetLagGenerationID = 4, 2
-				return 2, 4
-			},
+		for label, cursor := range map[string]mdbx.ReplayCursorV1{
+			"PRE_GENESIS": {Kind: mdbx.ReplayCursorPreGenesisV1},
+			"partial":     {Kind: mdbx.ReplayCursorAppliedV1, Height: 1, BlockHash: [32]byte{1}},
 		} {
 			report := base
 			replay := *before.Authority.Replay
+			replay.Cursor = cursor
 			report.envelope = before
 			report.envelope.Authority.Replay = &replay
-			lo, hi := edit(&report.envelope)
 			batch, cerr := PlanReplayTargetConversionMDBX(r, report)
 			logicalMDBXAssert(t, cerr == nil && len(batch.Mutations) == 1, "C2 %s: %v", label, cerr)
 			decoded := rtLegal(t, batch.Mutations[0].Literal, "C2 "+label)
-			logicalMDBXAssert(t, reflect.DeepEqual(decoded, rtConverted(before, lo, hi)) && bytes.Equal(batch.Mutations[0].Literal, reference.Mutations[0].Literal) && reflect.DeepEqual(batch.Consulted, reference.Consulted), "C2 %s: %+v", label, decoded)
+			logicalMDBXAssert(t, reflect.DeepEqual(decoded, rtConverted(before, 3, 4)) && bytes.Equal(batch.Mutations[0].Literal, reference.Mutations[0].Literal) && reflect.DeepEqual(batch.Consulted, reference.Consulted), "%s: %+v", label, decoded)
 		}
 		return nil
 	})
@@ -1008,15 +1010,14 @@ func rtSameBatch(a, b mdbx.Batch) bool {
 		len(a.ObsoleteDeletes)+len(b.ObsoleteDeletes)+len(a.ObsoleteConsulted)+len(b.ObsoleteConsulted) == 0
 }
 
-// C7 (RUB-1755) support: the PLAN_CHANGE adapter replayTreeConversion's plan, in exactly three rows (ascending target
-// IDs without a slot, reversed target IDs without a slot, ascending target IDs with an existing InvalidBranchV1 slot;
-// no row runs reversed target IDs with a slot), is one meta key 2 mutation whose literal decodes to the
-// independent rtConverted envelope (slot and retained intent unchanged) with the independent rtConsulted rows, and the
-// caller's envelope is not mutated. Those oracle comparisons are what this test can fail on; its adapter-versus-
+// The PLAN_CHANGE adapter replayTreeConversion's plan, in exactly two rows (without a slot, and with an existing
+// InvalidBranchV1 slot), is one meta key 2 mutation whose literal decodes to the independent rtConverted envelope
+// (slot and retained intent unchanged) with the independent rtConsulted rows, and the caller's envelope is not
+// mutated. Those oracle comparisons are what this test can fail on; its adapter-versus-
 // replayTreeWholeTarget equality is not evidence, because the adapter is a one-line delegation to that transform.
 // Every expected slot is a separately allocated pointee, so an in-place write to the caller's slot cannot reach the
-// oracle. The C7 format-3 byte-identity evidence is the pre-branch PLAN_CHANGE tests in this file, which pass unedited:
-// TestReplayTreeConversion, TestReplayTreeConversionNoCursor and TestReplayTreeIntentConversion. The unedited
+// oracle. The format-3 byte-identity evidence is the PLAN_CHANGE tests of this file:
+// TestReplayTreeConversion, TestReplayTreeConversionNoCursor and TestReplayTreeIntentConversion.
 // TestReplayRecomputePlanChangeConversion and TestReplayRecomputeConversionRefusals in replay_recovery_mdbx_cgo_test.go
 // run through Store.Update, which refuses a format-3 store, so they pin only the format-2 branch and are no C7 evidence.
 func TestReplayTreeWholeTargetAdapter(t *testing.T) {
@@ -1025,25 +1026,17 @@ func TestReplayTreeWholeTargetAdapter(t *testing.T) {
 	}
 	none := func() *mdbx.InvalidBranchV1 { return nil }
 	cases := []struct {
-		label       string
-		target, lag uint64
-		slot        func() *mdbx.InvalidBranchV1
-		lo, hi      uint64
-	}{
-		{"ascending", 3, 4, none, 3, 4},
-		{"reversed", 4, 3, none, 3, 4},
-		{"slot kept", 3, 4, slot, 3, 4},
-	}
+		label string
+		slot  func() *mdbx.InvalidBranchV1
+	}{{"ascending", none}, {"slot kept", slot}}
 	for _, c := range cases {
 		t.Run(c.label, func(t *testing.T) {
 			p := rtIntentPayload()
 			before := rtImageReplay(p)
-			before.Authority.Replay.TargetGenerationID, before.TargetLagGenerationID = c.target, c.lag
 			before.Authority.ExcludedInvalidBranch = c.slot()
 			_, err := before.Encode()
 			logicalMDBXAssert(t, err == nil, "%s: fixture envelope illegal: %v", c.label, err)
 			snapshot := rtImageReplay(p)
-			snapshot.Authority.Replay.TargetGenerationID, snapshot.TargetLagGenerationID = c.target, c.lag
 			snapshot.Authority.ExcludedInvalidBranch = c.slot()
 			adapter, aerr := replayTreeConversion(ReplayRecomputationV1{Report: ReplayRecomputationPlanChangeV1, envelope: before, activeTip: 2})
 			common, cerr := replayTreeWholeTarget(before, 2)
@@ -1054,7 +1047,7 @@ func TestReplayTreeWholeTargetAdapter(t *testing.T) {
 			logicalMDBXAssert(t, reflect.DeepEqual(adapter.Consulted, rtConsulted(t)), "%s: consulted %+v", c.label, adapter.Consulted)
 			decoded, err := mdbx.DecodeTreeAuthorityV1(adapter.Mutations[0].Literal)
 			logicalMDBXAssert(t, err == nil, "%s: decode %v", c.label, err)
-			want := rtConverted(snapshot, c.lo, c.hi)
+			want := rtConverted(snapshot, 3, 4)
 			logicalMDBXAssert(t, reflect.DeepEqual(decoded, want), "%s: planned %+v want %+v", c.label, decoded, want)
 			logicalMDBXAssert(t, reflect.DeepEqual(decoded.Authority.ExcludedInvalidBranch, c.slot()), "%s: slot %+v", c.label, decoded.Authority.ExcludedInvalidBranch)
 			rtIntentKept(t, decoded, p, c.label)
@@ -1242,14 +1235,14 @@ func rtWholeRefused(t *testing.T, w *btWorld, image [][]byte, c rtWholeRun, clas
 }
 
 // C1, C2, C9, C11, R3 (GENESIS_REPLAY creates no intent): TARGET_LOCAL and RECOVERY_CORE convert the fixed target pair
-// into ascending GENERATION spans with pending = the target profile and nothing else changed; reversed target IDs give
-// the same ascending order (run under TARGET_LOCAL only). Only meta key 2 changes; next_generation_id and every counter
-// and binding stay.
+// into ascending GENERATION spans with pending = the target profile and nothing else changed, also for a target pair
+// allocated after unused IDs (run under TARGET_LOCAL only). Only meta key 2 changes; next_generation_id, the counters
+// and the bindings stay.
 func TestReplayWholeTargetConversion(t *testing.T) {
-	reversed := rtWhole()
-	reversed.Authority.NextGenerationID, reversed.Authority.Replay.TargetGenerationID, reversed.TargetLagGenerationID = 10, 9, 8
-	reversedDone := rtWholeDone(8, 9, nil)
-	reversedDone.Authority.NextGenerationID = 10
+	later := rtWhole()
+	later.Authority.NextGenerationID, later.Authority.Replay.TargetGenerationID, later.TargetLagGenerationID = 10, 8, 9
+	laterDone := rtWholeDone(8, 9, nil)
+	laterDone.Authority.NextGenerationID = 10
 	for _, c := range []struct {
 		label  string
 		before mdbx.TreeAuthorityV1
@@ -1258,7 +1251,7 @@ func TestReplayWholeTargetConversion(t *testing.T) {
 	}{
 		{"C1 target-local", rtWhole(), ReplayTargetConversionTargetLocalV1, rtWholeDone(5, 6, nil)},
 		{"C11 recovery-core", rtWhole(), ReplayTargetConversionRecoveryCoreV1, rtWholeDone(5, 6, nil)},
-		{"C2 reversed", reversed, ReplayTargetConversionTargetLocalV1, reversedDone},
+		{"later pair", later, ReplayTargetConversionTargetLocalV1, laterDone},
 	} {
 		w := rtNew(t, c.before)
 		image := rtImage(t, w)
@@ -1480,10 +1473,12 @@ func TestReplayWholeTargetContext(t *testing.T) {
 		stored mdbx.TreeAuthorityV1
 		edit   func(e *mdbx.TreeAuthorityV1)
 	}{
-		"target current ID": {rtWhole(), func(e *mdbx.TreeAuthorityV1) { e.Authority.Replay.TargetGenerationID = 2 }},
-		"target lag ID":     {rtWhole(), func(e *mdbx.TreeAuthorityV1) { e.TargetLagGenerationID = 1 }},
-		"active ID":         {rtWhole(), func(e *mdbx.TreeAuthorityV1) { e.Authority.ActiveGenerationID = 1 }},
-		"active lag ID":     {rtWhole(), func(e *mdbx.TreeAuthorityV1) { e.LagGenerationID = 2 }},
+		// The target pair and next_generation_id of a legal row change together.
+		"target pair and sequence": {rtWhole(), func(e *mdbx.TreeAuthorityV1) {
+			e.Authority.Replay.TargetGenerationID, e.TargetLagGenerationID, e.Authority.NextGenerationID = 6, 7, 8
+		}},
+		"active ID":     {rtWhole(), func(e *mdbx.TreeAuthorityV1) { e.Authority.ActiveGenerationID = 1 }},
+		"active lag ID": {rtWhole(), func(e *mdbx.TreeAuthorityV1) { e.LagGenerationID = 2 }},
 		"source kind": {rtWhole(), func(e *mdbx.TreeAuthorityV1) {
 			e.SourceKind, e.Authority.Replay.Cursor, e.Progress = mdbx.TreeSourceImageV1, mdbx.ReplayCursorV1{}, image.Progress
 		}},
@@ -1493,7 +1488,6 @@ func TestReplayWholeTargetContext(t *testing.T) {
 			e.Authority.ExcludedInvalidBranch = rtTuple(12, 0x12, "BLOCK_ERR_WEIGHT_EXCEEDED")
 		}},
 		"target profile": {rtWhole(), func(e *mdbx.TreeAuthorityV1) { e.Authority.Replay.TargetProfile = mdbx.StorageProfilePrunedV1 }},
-		"sequence":       {rtWhole(), func(e *mdbx.TreeAuthorityV1) { e.Authority.NextGenerationID = 8 }},
 		"active profile": {rtWhole(), func(e *mdbx.TreeAuthorityV1) {
 			e.Authority.ActiveProfile, e.Authority.B, e.Authority.U = mdbx.StorageProfileArchiveV1, 0, 0
 		}},

@@ -1765,7 +1765,6 @@ func TestTreeImageReservationV1(t *testing.T) {
 	})
 
 	t.Run("pre-funding ordering", func(t *testing.T) {
-		badEnv := tiFirstInstallAuthority(t, func(a *TreeAuthorityV1) { a.Authority.NextGenerationID = 6 })
 		for _, row := range []struct {
 			name    string
 			present bool
@@ -1776,7 +1775,7 @@ func TestTreeImageReservationV1(t *testing.T) {
 			{"tag 2 on 5791", false, 2, authPruned},
 			{"tag 3 on 5791", false, 3, authPruned},
 			{"tag 4 on 5791", false, 4, authPruned},
-			{"envelope refusal on 5791", false, 1, badEnv},
+			{"envelope refusal on 5791", false, 1, tiQualifiedNextPair(t)},
 		} {
 			t.Run(row.name, func(t *testing.T) {
 				s, path, _ := treeNativeStore(t)
@@ -1984,6 +1983,18 @@ func tiQualified(t *testing.T, profile StorageProfileV1) []byte {
 	return b
 }
 
+// tiQualifiedNextPair returns the qualified pruned Authority with target IDs 4 and 5 and
+// next ID 6, so the first-install IDs alone refuse it. The length stays the same.
+func tiQualifiedNextPair(t *testing.T) []byte {
+	t.Helper()
+	a, err := DecodeTreeAuthorityV1(tiQualified(t, StorageProfilePrunedV1))
+	mustEnvironment(t, err)
+	treeNextTargetPair(&a)
+	raw, err := a.Encode()
+	mustEnvironment(t, err)
+	return raw
+}
+
 const tiQualifiedPruned = "AgIAAAAAAAAAAgAAAAAAAAAEAAAAwgEBAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAUDAgEAAAAAAAAAAwEAAAAA" +
 	"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB3d3d3d3d3d3d3d3d3" +
 	"d3d3d3d3d3d3d3d3d3d3d3d3dwAAAAAAAE7AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABOwgAAAAAA" +
@@ -2120,7 +2131,7 @@ func tiCloneFundingV1(t *testing.T) {
 func tiRefusedCloneMatrixV1(t *testing.T) {
 	authPruned := tiQualified(t, StorageProfilePrunedV1)
 	authMax := tiMaxSizedFirstInstallAuthority(t)
-	badEnvMax := tiAuthoritySized(t, MaxMetadataBytes, func(a *TreeAuthorityV1) { a.Authority.NextGenerationID = 6 })
+	nextPairMax := tiAuthoritySized(t, MaxMetadataBytes, treeNextTargetPair)
 	for _, row := range []struct {
 		name      string
 		closeHold bool
@@ -2130,7 +2141,8 @@ func tiRefusedCloneMatrixV1(t *testing.T) {
 		{"unqualified maximum", false, 1, authMax},
 		{"closed inside planner", true, 1, authPruned},
 		{"tag 2 dispatch refusal", false, 2, authMax},
-		{"envelope refusal", false, 1, badEnvMax},
+		{"unqualified maximum with the next target pair", false, 1, nextPairMax},
+		{"envelope refusal", false, 1, tiQualifiedNextPair(t)},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			s, path, _ := treeNativeStore(t)

@@ -156,7 +156,7 @@ func testStepTreeObservationsV1(t *testing.T) {
 			}
 			if domain == "tip" {
 				value := mdbx.ChainValue(w.hashes[4], w.hashes[3], w.endpoint(4).CumulativeChainwork)
-				evidence, err := mdbx.FixtureCanonicalTipStep(w.s, 4, stepKey(3, 4), value, true, observe)
+				evidence, err := mdbx.FixtureCanonicalTipStep(w.s, 4, stepKey(1, 4), value, true, observe)
 				logicalMDBXAssert(t, err == nil && evidence.Drift == 1 && evidence.Queries == 2 && evidence.Commits == 0, "retained callback tip equality: %+v/%v", evidence, err)
 			} else {
 				drift, err := mdbx.FixtureWriteSnapshotDrift(w.s, 5, mdbx.UndoManifestKey(w.hashes[5]), observe)
@@ -187,8 +187,8 @@ func stepTreeUnchangedV1(t *testing.T, w *stepTreeWorldV1, h uint64) {
 	err := w.s.View(func(r *mdbx.Reader) error {
 		a, _, err := r.ReadTreeAuthorityV1()
 		logicalMDBXAssert(t, err == nil && a.Authority.Replay.Cursor == (mdbx.ReplayCursorV1{Kind: 2, Height: h - 1, BlockHash: w.hashes[h-1]}), "aborted cursor changed")
-		for _, g := range []uint64{1, 2} {
-			if g == 2 && !replayPairAppliesV1(w.a.Authority.Replay.Target.TipHeight, h) {
+		for _, g := range []uint64{3, 4} {
+			if g == 4 && !replayPairAppliesV1(w.a.Authority.Replay.Target.TipHeight, h) {
 				continue
 			}
 			root, _, err := r.ReadTreeRootBindingV1(g)
@@ -235,8 +235,8 @@ func testStepTreeRetentionV1(t *testing.T) {
 				stepTreeSeedV1(t, w, 5, mdbx.UndoManifestKey(w.hashes[5]), manifest)
 			}
 			if mode == "exact" || mode == "different" || mode == "above-tip" {
-				stepTreeSeedV1(t, w, 2, stepKey(3, 4), mdbx.ChainValue(w.hashes[4], w.hashes[3], w.endpoint(4).CumulativeChainwork))
-				owner, _ := mdbx.CanonicalOwnerKey(3, w.hashes[4])
+				stepTreeSeedV1(t, w, 2, stepKey(1, 4), mdbx.ChainValue(w.hashes[4], w.hashes[3], w.endpoint(4).CumulativeChainwork))
+				owner, _ := mdbx.CanonicalOwnerKey(1, w.hashes[4])
 				stepTreeSeedV1(t, w, 7, owner, mdbx.CanonicalOwnerValue(4))
 				if mode != "above-tip" {
 					x, raw := w.hashes[5], w.raw[5][:148]
@@ -247,8 +247,8 @@ func testStepTreeRetentionV1(t *testing.T) {
 						x = sha3.Sum256(raw)
 					}
 					stepTreeSeedV1(t, w, 3, x[:], raw)
-					stepTreeSeedV1(t, w, 2, stepKey(3, 5), mdbx.ChainValue(x, w.hashes[4], w.endpoint(5).CumulativeChainwork))
-					owner, _ := mdbx.CanonicalOwnerKey(3, x)
+					stepTreeSeedV1(t, w, 2, stepKey(1, 5), mdbx.ChainValue(x, w.hashes[4], w.endpoint(5).CumulativeChainwork))
+					owner, _ := mdbx.CanonicalOwnerKey(1, x)
 					stepTreeSeedV1(t, w, 7, owner, mdbx.CanonicalOwnerValue(5))
 				}
 			}
@@ -275,8 +275,8 @@ func testStepTreeOldActiveOnceV1(t *testing.T) {
 		w.setAuthority(t)
 		for _, h := range []uint64{4, 5} {
 			stepTreeSeedV1(t, w, 3, w.hashes[h][:], w.raw[h][:148])
-			stepTreeSeedV1(t, w, 2, stepKey(3, h), mdbx.ChainValue(w.hashes[h], w.hashes[h-1], w.endpoint(h).CumulativeChainwork))
-			owner, _ := mdbx.CanonicalOwnerKey(3, w.hashes[h])
+			stepTreeSeedV1(t, w, 2, stepKey(1, h), mdbx.ChainValue(w.hashes[h], w.hashes[h-1], w.endpoint(h).CumulativeChainwork))
+			owner, _ := mdbx.CanonicalOwnerKey(1, w.hashes[h])
 			stepTreeSeedV1(t, w, 7, owner, mdbx.CanonicalOwnerValue(h))
 		}
 		manifest := stepTreeManifestV1(5, 1, 0)
@@ -308,7 +308,7 @@ func testStepTreeSourcesV1(t *testing.T) {
 	for _, mode := range []string{"context-index-absent", "context-parent", "context-work", "shared-header-absent", "counter-absent", "counter-absent-abort-IO", "counter-IO", "root-IO", "root-malformed", "own-header-IO", "cursor"} {
 		t.Run(mode, func(t *testing.T) {
 			w := stepTreeNewV1(t, 12, 12, nil)
-			key, rank := stepKey(1, 11), uint8(2)
+			key, rank := stepKey(3, 11), uint8(2)
 			scenario := mdbx.SelectedDamageProbeOnly
 			switch mode {
 			case "context-index-absent":
@@ -325,17 +325,17 @@ func testStepTreeSourcesV1(t *testing.T) {
 				rank, key = 3, w.hashes[11][:]
 				stepTreeSeedV1(t, w, rank, key, nil)
 			case "counter-absent", "counter-absent-abort-IO":
-				rank, key = 0, btMeta(0x10, 1)
+				rank, key = 0, btMeta(0x10, 3)
 				stepTreeSeedV1(t, w, rank, key, nil)
 				if mode == "counter-absent-abort-IO" {
 					scenario = mdbx.SelectedDamageAbortEIO
 				}
 			case "counter-IO":
-				rank, key, scenario = 0, btMeta(0x10, 1), mdbx.SelectedDamageGetEIO
+				rank, key, scenario = 0, btMeta(0x10, 3), mdbx.SelectedDamageGetEIO
 			case "root-IO":
-				rank, key, scenario = 0, btMeta(0x11, 1), mdbx.SelectedDamageGetEIO
+				rank, key, scenario = 0, btMeta(0x11, 3), mdbx.SelectedDamageGetEIO
 			case "root-malformed":
-				rank, key = 0, btMeta(0x11, 1)
+				rank, key = 0, btMeta(0x11, 3)
 				stepTreeSeedV1(t, w, rank, key, []byte{0xff})
 			case "own-header-IO":
 				rank, key, scenario = 3, w.hashes[12][:], mdbx.SelectedDamageGetEIO
@@ -346,8 +346,8 @@ func testStepTreeSourcesV1(t *testing.T) {
 			var authority, currentRoot, lagRoot []byte
 			if mode == "counter-absent" || mode == "counter-absent-abort-IO" {
 				authority = rtImageRow(t, w.btWorld, []byte{2})
-				currentRoot = rtImageRow(t, w.btWorld, btMeta(0x11, 1))
-				lagRoot = rtImageRow(t, w.btWorld, btMeta(0x11, 2))
+				currentRoot = rtImageRow(t, w.btWorld, btMeta(0x11, 3))
+				lagRoot = rtImageRow(t, w.btWorld, btMeta(0x11, 4))
 			}
 			var out ReplayStepOutcomeV1
 			evidence, err := mdbx.FixtureSelectedDamage(w.s, w.owner, scenario, rank, key, func() { out = w.call(12) })
@@ -376,7 +376,7 @@ func testStepTreeSourcesV1(t *testing.T) {
 				logicalMDBXAssert(t, wrapped && ok && outer != failure && outer.kind == logicalStateFailureStoreIntegrity && any(outer.cause) == any(failure) && failure.kind == logicalStateFailureStoreIntegrity && failure.cause != nil && failure.cause.Error() == "required logical counters are absent or malformed" && out.Height == 12 && out.Block == w.hashes[12] && !out.HasObservation && out.Observation == (mdbx.TreeObservationV1{}) && evidence.NodeGets == 0 && evidence.NodePulls == 0, "required counter's original outer/inner no-observation result: %+v", out)
 			}
 			if mode == "root-malformed" {
-				logicalMDBXAssert(t, out.HasObservation && out.Observation.Primitive == 0 && out.Observation.Generation == 1 && out.Observation.Rank == 0, "CURRENT actual root observation")
+				logicalMDBXAssert(t, out.HasObservation && out.Observation.Primitive == 0 && out.Observation.Generation == 3 && out.Observation.Rank == 0, "CURRENT actual root observation")
 			}
 			calls := 0
 			next := w.s.View(func(*mdbx.Reader) error { calls++; return nil })
@@ -392,10 +392,10 @@ func testStepTreeSourcesV1(t *testing.T) {
 				}
 				stepTreeUnchangedV1(t, w, 12)
 				w.read(t, 0, []byte{2}, authority)
-				w.read(t, 0, btMeta(0x11, 1), currentRoot)
-				w.read(t, 0, btMeta(0x11, 2), lagRoot)
-				w.read(t, 0, btMeta(0x10, 1), nil)
-				for _, g := range []uint64{1, 2} {
+				w.read(t, 0, btMeta(0x11, 3), currentRoot)
+				w.read(t, 0, btMeta(0x11, 4), lagRoot)
+				w.read(t, 0, btMeta(0x10, 3), nil)
+				for _, g := range []uint64{3, 4} {
 					w.read(t, 2, stepKey(g, 12), nil)
 					owner, _ := mdbx.CanonicalOwnerKey(g, w.hashes[12])
 					w.read(t, 7, owner, nil)
@@ -414,7 +414,7 @@ func testStepTreeLagV1(t *testing.T) {
 	for _, mode := range []string{"index-absent", "index-width", "index-hash", "index-work", "owner-absent", "owner-width", "owner-height", "index-IO", "root-IO", "root-malformed"} {
 		t.Run(mode, func(t *testing.T) {
 			w := stepTreeNewV1(t, 15840, 5, nil)
-			key, rank := stepKey(2, 4), uint8(2)
+			key, rank := stepKey(4, 4), uint8(2)
 			scenario := mdbx.SelectedDamageProbeOnly
 			switch mode {
 			case "index-absent":
@@ -431,7 +431,7 @@ func testStepTreeLagV1(t *testing.T) {
 				stepTreeSeedV1(t, w, rank, key, entry)
 			case "owner-absent", "owner-width", "owner-height":
 				rank = 7
-				key, _ = mdbx.CanonicalOwnerKey(2, w.hashes[4])
+				key, _ = mdbx.CanonicalOwnerKey(4, w.hashes[4])
 				value := []byte(nil)
 				if mode == "owner-width" {
 					value = []byte{1}
@@ -443,9 +443,9 @@ func testStepTreeLagV1(t *testing.T) {
 			case "index-IO":
 				scenario = mdbx.SelectedDamageGetEIO
 			case "root-IO":
-				rank, key, scenario = 0, btMeta(0x11, 2), mdbx.SelectedDamageGetEIO
+				rank, key, scenario = 0, btMeta(0x11, 4), mdbx.SelectedDamageGetEIO
 			case "root-malformed":
-				rank, key = 0, btMeta(0x11, 2)
+				rank, key = 0, btMeta(0x11, 4)
 				stepTreeSeedV1(t, w, rank, key, []byte{1})
 			}
 			var invocation *replayStepInvocation
@@ -515,7 +515,7 @@ func testStepTreeLagV1(t *testing.T) {
 				}
 			}
 			if mode == "root-malformed" {
-				logicalMDBXAssert(t, out.HasObservation && out.Observation.Primitive == 0 && out.Observation.Generation == 2 && out.Observation.Block == w.hashes[5] && out.Observation.Height == 5, "LAG root observation0 is not native index1")
+				logicalMDBXAssert(t, out.HasObservation && out.Observation.Primitive == 0 && out.Observation.Generation == 4 && out.Observation.Block == w.hashes[5] && out.Observation.Height == 5, "LAG root observation0 is not native index1")
 			}
 			consumed := scenario == mdbx.SelectedDamageGetEIO || mode == "index-width" || mode == "owner-width" || mode == "root-malformed"
 			calls := 0
@@ -569,8 +569,8 @@ func testStepTreeUndoV1(t *testing.T) {
 				// observable; the undo read failure must precede that lookup.
 				for _, h := range []uint64{199, 200} {
 					stepTreeSeedV1(t, w, 3, w.hashes[h][:], w.raw[h][:148])
-					stepTreeSeedV1(t, w, 2, stepKey(3, h), mdbx.ChainValue(w.hashes[h], w.hashes[h-1], w.endpoint(h).CumulativeChainwork))
-					owner, _ := mdbx.CanonicalOwnerKey(3, w.hashes[h])
+					stepTreeSeedV1(t, w, 2, stepKey(1, h), mdbx.ChainValue(w.hashes[h], w.hashes[h-1], w.endpoint(h).CumulativeChainwork))
+					owner, _ := mdbx.CanonicalOwnerKey(1, w.hashes[h])
 					stepTreeSeedV1(t, w, 7, owner, mdbx.CanonicalOwnerValue(h))
 				}
 			}
@@ -588,7 +588,7 @@ func testStepTreeUndoV1(t *testing.T) {
 			if mode == "equal" {
 				w.btWorld.reopen(t)
 				stepTreeProgressV1(t, w, 200, out)
-				for _, g := range []uint64{1, 2} {
+				for _, g := range []uint64{3, 4} {
 					stepTreeStateV1(t, w.btWorld, g, w.endpoint(200), final)
 				}
 				w.read(t, 5, mdbx.UndoManifestKey(w.hashes[200]), nil)
@@ -600,7 +600,7 @@ func testStepTreeUndoV1(t *testing.T) {
 			logicalMDBXAssert(t, out.Truth == 1 && out.Stage == 1 && out.Index == -1 && out.Cause != nil && out.Err != nil, "family error raw tuple")
 			w.btWorld.reopen(t)
 			stepTreeUnchangedV1(t, w, 200)
-			for _, g := range []uint64{1, 2} {
+			for _, g := range []uint64{3, 4} {
 				stepTreeStateV1(t, w.btWorld, g, w.endpoint(199), w.rows)
 			}
 			btReservationsReleased(t, w.owner)
@@ -656,7 +656,7 @@ func testStepTreeFloorV1(t *testing.T) {
 				} else {
 					logicalMDBXAssert(t, calls == 1 && next == nil, "capacity/application abort consumed healthy Store")
 					w.read(t, 0, []byte{2}, before)
-					for _, g := range []uint64{1, 2} {
+					for _, g := range []uint64{3, 4} {
 						btState(t, w.btWorld, g, mdbx.TreeEndpointV1{}, map[Outpoint]UtxoEntry{})
 						w.read(t, 2, stepKey(g, 0), nil)
 						key, _ := mdbx.CanonicalOwnerKey(g, w.hashes[0])
@@ -708,8 +708,8 @@ func testStepTreeNativeV1(t *testing.T) {
 		generation uint64
 		result     string
 	}{
-		{"CURRENT-precommit", mdbx.SelectedDamagePutEIO, 1, 2, 1, "LOCAL_PERSISTENCE_ERROR(precommit)"},
-		{"LAG-precommit", mdbx.SelectedDamagePutEIO, 1, 2, 2, "LOCAL_PERSISTENCE_ERROR(precommit)"},
+		{"CURRENT-precommit", mdbx.SelectedDamagePutEIO, 1, 2, 3, "LOCAL_PERSISTENCE_ERROR(precommit)"},
+		{"LAG-precommit", mdbx.SelectedDamagePutEIO, 1, 2, 4, "LOCAL_PERSISTENCE_ERROR(precommit)"},
 		{"crossed-OLD", mdbx.SelectedDamageCommitOld, 1, 3, 0, "TERMINAL_PERSISTENCE(old)"},
 		{"crossed-NEW", mdbx.SelectedDamageCommitNew, 2, 3, 0, "TERMINAL_PERSISTENCE(new)"},
 		{"crossed-unreadable", mdbx.SelectedDamageCommitUnreadable, 3, 3, 0, "TERMINAL_PERSISTENCE(neither_or_unreadable)"},
@@ -757,7 +757,7 @@ func testStepTreeNativeV1(t *testing.T) {
 			} else {
 				stepTreeUnchangedV1(t, w, 5)
 			}
-			for _, g := range []uint64{1, 2} {
+			for _, g := range []uint64{3, 4} {
 				btState(t, w.btWorld, g, w.endpoint(h), w.rows)
 			}
 			var header, body []byte
@@ -776,32 +776,32 @@ func testStepTreeNativeV1(t *testing.T) {
 // At h0 the complete owner needs no persisted logical parent counters. Their
 // absence is therefore first detected by the actual native primitive 0 or 1.
 func testStepTreeNativeIndexV1(t *testing.T) {
-	for _, g := range []uint64{1, 2} {
+	for _, g := range []uint64{3, 4} {
 		t.Run(fmt.Sprint(g), func(t *testing.T) {
 			w := stepTreeNewV1(t, 15840, 0, nil)
 			authority := rtImageRow(t, w.btWorld, []byte{2})
-			roots := [][]byte{rtImageRow(t, w.btWorld, btMeta(0x11, 1)), rtImageRow(t, w.btWorld, btMeta(0x11, 2))}
+			roots := [][]byte{rtImageRow(t, w.btWorld, btMeta(0x11, 3)), rtImageRow(t, w.btWorld, btMeta(0x11, 4))}
 			key := btMeta(0x10, g)
 			stepTreeSeedV1(t, w, 0, key, nil)
 			var out ReplayStepOutcomeV1
 			counts, err := mdbx.FixturePairReadObservation(w.s, nil, func() { out = w.call(0) })
 			e, ok := any(out.Err).(*mdbx.EngineError)
 			role := "CURRENT"
-			if g == 2 {
+			if g == 4 {
 				role = "LAG"
 			}
-			want := mdbx.TreeObservationV1{DatabaseID: [32]byte{7}, Generation: g, Block: w.hashes[0], Height: 0, Primitive: int(g - 1), Position: 1, Rank: 0, KeyLength: uint8(len(key)), Kind: 1, OriginalImage: true, OriginalReference: true}
+			want := mdbx.TreeObservationV1{DatabaseID: [32]byte{7}, Generation: g, Block: w.hashes[0], Height: 0, Primitive: int(g - 3), Position: 1, Rank: 0, KeyLength: uint8(len(key)), Kind: 1, OriginalImage: true, OriginalReference: true}
 			copy(want.Key[:], key)
-			logicalMDBXAssert(t, err == nil && counts.Writes == 0 && ok && out.NativeCalled && out.Truth == 1 && out.Stage == 1 && out.Index == int(g-1) && out.Role == role && out.Height == 0 && out.Block == w.hashes[0] && out.CanonicalTruth == "OLD" && any(out.Cause) == any(out.Err) && out.Result == replayEntryRecovery && out.Decision == "target local" && e.Operation == "update" && e.Class == "Integrity" && e.Code == -30796 && e.Diagnostic == "invalid tree native representation" && e.Cause == nil && !e.ReopenRequired && e.TreeObservation != nil && *e.TreeObservation == want && out.HasObservation && out.Observation == want, "actual native primitive and copied observation: %+v", out)
+			logicalMDBXAssert(t, err == nil && counts.Writes == 0 && ok && out.NativeCalled && out.Truth == 1 && out.Stage == 1 && out.Index == int(g-3) && out.Role == role && out.Height == 0 && out.Block == w.hashes[0] && out.CanonicalTruth == "OLD" && any(out.Cause) == any(out.Err) && out.Result == replayEntryRecovery && out.Decision == "target local" && e.Operation == "update" && e.Class == "Integrity" && e.Code == -30796 && e.Diagnostic == "invalid tree native representation" && e.Cause == nil && !e.ReopenRequired && e.TreeObservation != nil && *e.TreeObservation == want && out.HasObservation && out.Observation == want, "actual native primitive and copied observation: %+v", out)
 			btfCached(t, w.btWorld, btResult{truth: out.Truth, stage: out.Stage, index: out.Index, err: out.Err})
 			w.btWorld.reopen(t)
 			w.read(t, 0, []byte{2}, authority)
 			for i, root := range roots {
-				w.read(t, 0, btMeta(0x11, uint64(i+1)), root)
+				w.read(t, 0, btMeta(0x11, uint64(i+3)), root)
 			}
 			w.read(t, 0, key, nil)
-			w.read(t, 2, stepKey(1, 0), nil)
-			w.read(t, 2, stepKey(2, 0), nil)
+			w.read(t, 2, stepKey(3, 0), nil)
+			w.read(t, 2, stepKey(4, 0), nil)
 			w.read(t, 4, w.hashes[0][:], nil)
 			w.read(t, 3, w.hashes[0][:], nil)
 			w.read(t, 5, mdbx.UndoManifestKey(w.hashes[0]), nil)
@@ -844,7 +844,7 @@ func testStepTreeContextFaultV1(t *testing.T) {
 					k = h - 1
 				}
 				var out ReplayStepOutcomeV1
-				drift, err := mdbx.FixtureWriteSnapshotDrift(w.s, 2, stepKey(1, k), func() { out = w.call(h) })
+				drift, err := mdbx.FixtureWriteSnapshotDrift(w.s, 2, stepKey(3, k), func() { out = w.call(h) })
 				e, ok := any(out.Cause).(*mdbx.EngineError)
 				logicalMDBXAssert(t, err == nil && drift == 1 && ok && out.Result == replayEntryStale && out.Truth == 1 && out.Stage == 1 && out.Index == -1 && any(out.Cause) == any(out.Err) && e.Operation == "update" && e.Class == "StateMismatch" && e.Code == -30779 && e.Diagnostic == "OLD/write snapshot mismatch" && !out.HasObservation, "actual first/last full-window drift: %+v/%d/%v", out, drift, err)
 				btReservationsReleased(t, w.owner)
@@ -869,7 +869,7 @@ func testStepTreeContextJoinV1(t *testing.T) {
 				return c.prepare148V1(r, w.raw[12])
 			}, c.lagInputs148V1)
 			i.out.Truth, i.out.Stage, i.out.Index, i.out.Err, i.out.Role = raw.Truth, raw.Stage, raw.Index, raw.Err, raw.Role
-			logicalMDBXAssert(t, store.original == (mdbx.CanonicalContextWindowV1{Generation: 1, FirstHeight: 1, Count: 11}) && *c.context == store.original, "qualified original STEP window was changed")
+			logicalMDBXAssert(t, store.original == (mdbx.CanonicalContextWindowV1{Generation: 3, FirstHeight: 1, Count: 11}) && *c.context == store.original, "qualified original STEP window was changed")
 			return raw.Err
 		})
 		c.complete148 = out
@@ -999,7 +999,7 @@ func testStepTreeGlobalRowsV1(t *testing.T) {
 func testStepTreeGrowthBeforeRootV1(t *testing.T) {
 	w, _ := stepTreeGrowthWorldV1(t, "over", 200)
 	var out ReplayStepOutcomeV1
-	evidence, err := mdbx.FixtureSelectedDamage(w.s, w.owner, mdbx.SelectedDamageProbeOnly, 0, btMeta(0x11, 1), func() { out = w.call(200) })
+	evidence, err := mdbx.FixtureSelectedDamage(w.s, w.owner, mdbx.SelectedDamageProbeOnly, 0, btMeta(0x11, 3), func() { out = w.call(200) })
 	selected, ok := any(out.Cause).(*TxError)
 	logicalMDBXAssert(t, err == nil && ok && selected.Code == BLOCK_ERR_STATE_GROWTH_EXCEEDED && out.Decision == "consensus invalid" && evidence.NodeGets == 0 && evidence.NodePulls == 0 && evidence.BeginWrite == 0 && evidence.Commits == 0, "growth rejection suppresses D: %+v/%+v", out, evidence)
 	stepTreeUnchangedV1(t, w, 200)
@@ -1008,7 +1008,7 @@ func testStepTreeGrowthBeforeRootV1(t *testing.T) {
 
 func testStepTreeUnequalV1(t *testing.T) {
 	w := stepTreeNewV1(t, 15840, 5, nil)
-	parent, _ := mdbx.CanonicalOwnerKey(2, w.hashes[4])
+	parent, _ := mdbx.CanonicalOwnerKey(4, w.hashes[4])
 	extra := btTransaction(999, 0, nil, [][]byte{btFrame(1, 0, []byte{99})}, nil, []byte{0}, nil)
 	rows := maps.Clone(w.rows)
 	rows[Outpoint{Txid: extra.id}] = btEntry(1, 0, []byte{99}, 4, true)
@@ -1016,7 +1016,7 @@ func testStepTreeUnequalV1(t *testing.T) {
 	raw := btBody(148, 99, w.hashes[3], extra)
 	copy(raw[108:140], root[:])
 	req := btRequest(raw, 4)
-	req.Generation, req.Kind, req.Undo, req.BodyKind, req.CanonicalBeforePresent = 2, mdbx.TreeKindDirectApplyV1, mdbx.UndoTransientV1, 3, true
+	req.Generation, req.Kind, req.Undo, req.BodyKind, req.CanonicalBeforePresent = 4, mdbx.TreeKindDirectApplyV1, mdbx.UndoTransientV1, 3, true
 	req.Endpoint.CumulativeChainwork = w.endpoint(4).CumulativeChainwork
 	seed, _, _ := w.btWorld.run(t, []blockTreeRequestV1{req}, func(_ []blockTreeEffectV1, _ []*btObserved, op *mdbx.TreeOperationV1) {
 		op.Pair.Mutations = append(op.Pair.Mutations, mdbx.Mutation{DBI: mdbx.TreeSchemaV1DBIs()[7], Key: parent, BeforePresent: true, AfterKind: mdbx.AfterAbsent})
@@ -1025,25 +1025,25 @@ func testStepTreeUnequalV1(t *testing.T) {
 	seed.want(t, 2, 3, -1)
 	logicalMDBXAssert(t, seed.err == nil, "native coherent LAG extra leaf")
 	var binding mdbx.RootBindingV1
-	err := w.s.View(func(r *mdbx.Reader) error { var err error; binding, _, err = r.ReadTreeRootBindingV1(2); return err })
+	err := w.s.View(func(r *mdbx.Reader) error { var err error; binding, _, err = r.ReadTreeRootBindingV1(4); return err })
 	logicalMDBXAssert(t, err == nil && binding.RootDigest == root, "real alternative LAG root")
 	binding.Endpoint = w.endpoint(4)
 	encoded, err := binding.Encode()
 	logicalMDBXAssert(t, err == nil, "restore qualified endpoint")
-	alternateOwner, _ := mdbx.CanonicalOwnerKey(2, req.Block)
-	meta, index := btMutation(0, btMeta(0x11, 2), encoded), btMutation(2, stepKey(2, 4), mdbx.ChainValue(w.hashes[4], w.hashes[3], w.endpoint(4).CumulativeChainwork))
+	alternateOwner, _ := mdbx.CanonicalOwnerKey(4, req.Block)
+	meta, index := btMutation(0, btMeta(0x11, 4), encoded), btMutation(2, stepKey(4, 4), mdbx.ChainValue(w.hashes[4], w.hashes[3], w.endpoint(4).CumulativeChainwork))
 	meta.BeforePresent, index.BeforePresent = true, true
 	w.pair(t, meta, index, btMutation(7, parent, mdbx.CanonicalOwnerValue(4)), mdbx.Mutation{DBI: mdbx.TreeSchemaV1DBIs()[7], Key: alternateOwner, BeforePresent: true, AfterKind: mdbx.AfterAbsent})
 	authority := rtImageRow(t, w.btWorld, []byte{2})
 	var out ReplayStepOutcomeV1
 	counts, err := mdbx.FixturePairReadObservation(w.s, nil, func() { out = w.call(5) })
 	unequal, ok := any(out.Cause).(*replayPairUnequalV1)
-	logicalMDBXAssert(t, err == nil && ok && unequal.Generation == 2 && unequal.Height == 5 && unequal.Block == w.hashes[5] && unequal.Derived == root && unequal.Accepted == [32]byte(w.raw[5][108:140]) && out.Result == selectedSideInvariant && out.Decision == "" && out.Role == "LAG" && out.Index == -1 && out.Truth == 1 && out.Stage == 1 && !out.HasObservation && counts.Writes == 0, "coherent unequal accepted-prefix root is local invariant: %+v", out)
-	w.read(t, 2, stepKey(1, 5), nil)
-	w.read(t, 2, stepKey(2, 5), nil)
+	logicalMDBXAssert(t, err == nil && ok && unequal.Generation == 4 && unequal.Height == 5 && unequal.Block == w.hashes[5] && unequal.Derived == root && unequal.Accepted == [32]byte(w.raw[5][108:140]) && out.Result == selectedSideInvariant && out.Decision == "" && out.Role == "LAG" && out.Index == -1 && out.Truth == 1 && out.Stage == 1 && !out.HasObservation && counts.Writes == 0, "coherent unequal accepted-prefix root is local invariant: %+v", out)
+	w.read(t, 2, stepKey(3, 5), nil)
+	w.read(t, 2, stepKey(4, 5), nil)
 	w.read(t, 0, []byte{2}, authority)
-	btState(t, w.btWorld, 1, w.endpoint(4), w.rows)
-	btState(t, w.btWorld, 2, w.endpoint(4), rows)
+	btState(t, w.btWorld, 3, w.endpoint(4), w.rows)
+	btState(t, w.btWorld, 4, w.endpoint(4), rows)
 	btReservationsReleased(t, w.owner)
 }
 

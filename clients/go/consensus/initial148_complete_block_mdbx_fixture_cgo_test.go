@@ -693,7 +693,7 @@ func icbReplayHistoryBlockV1(t *testing.T, g PublishedGenesisContextV1, previous
 	for i := range times {
 		times[i] = initial148GenesisTimestamp + 121*(h-uint64(len(times))+uint64(i))
 	}
-	in := initial148CompleteBlockInputV1{Raw: raw, Height: h, ParentHash: previous.in.Endpoint.BlockHash, ExpectedTarget: POW_LIMIT, ChainID: g.ChainID, DatabaseID: [32]byte{7}, Generation: 1, ParentTimestamps: times, AlreadyGenerated: generated, Parent: previous.in.Endpoint, Endpoint: endpoint, CapRegistry: &validatedLogicalStateCapRegistry{}, Registry: DefaultSuiteRegistry(), Rotation: icbFrozenV1(h)}
+	in := initial148CompleteBlockInputV1{Raw: raw, Height: h, ParentHash: previous.in.Endpoint.BlockHash, ExpectedTarget: POW_LIMIT, ChainID: g.ChainID, DatabaseID: [32]byte{7}, Generation: 3, ParentTimestamps: times, AlreadyGenerated: generated, Parent: previous.in.Endpoint, Endpoint: endpoint, CapRegistry: &validatedLogicalStateCapRegistry{}, Registry: DefaultSuiteRegistry(), Rotation: icbFrozenV1(h)}
 	return icbHistoryBlockV1{in: in, rows: rows, root: root}
 }
 
@@ -707,6 +707,7 @@ func icbReplayVaultBlockV1(t *testing.T, height uint64, pairs int) *icbReplayFam
 	owner, payout := p2pkCovenantDataForPubkey(kp.PubkeyBytes()), validP2PKCovenantData()
 	vault := icbReplayVaultCovenantV1(t, kp, owner, payout)
 	in, _ := icbGenesisInputV1(t, -1)
+	in.Generation = 3
 	in.Raw, in.PublishedGenesis, in.ChainID, in.Registry = g.Published, g.Published, g.ChainID, DefaultSuiteRegistry()
 	rows := icbHistoryRowsV1(t, map[Outpoint]UtxoEntry{}, 0, [][]byte{g.Published[149:]})
 	previous := icbHistoryBlockV1{in: in, rows: rows, root: icbHistoryRootV1(rows)}
@@ -809,7 +810,7 @@ type icbReplayJoinV1 struct {
 // Its transient source/Inputs/root workspace ends before native writing.
 func icbReplayF3V1(t *testing.T, r *mdbx.Reader, a *mdbx.OperationAccount, req blockTreeRequestV1, raw []byte, parent mdbx.TreeEndpointV1, spent *blockSpentInputSource, expected []mdbx.TreeOutpointV1, want [32]byte) error {
 	t.Helper()
-	req.Generation, req.Kind, req.Undo = 2, mdbx.TreeKindDirectApplyV1, mdbx.UndoTransientV1
+	req.Generation, req.Kind, req.Undo = 4, mdbx.TreeKindDirectApplyV1, mdbx.UndoTransientV1
 	req.BodyKind, req.Raw = 1, raw
 	var source blockTreeSourceV1
 	effect, err := prepareBlockTreeEffectV1(&source, r, a, req)
@@ -823,7 +824,7 @@ func icbReplayF3V1(t *testing.T, r *mdbx.Reader, a *mdbx.OperationAccount, req b
 		inputs := make([]mdbx.TreeOutpointV1, 0, len(spent.spent))
 		for item, have := spent.next(); have; item, have = spent.next() {
 			key := item.outpoint
-			_, present, readErr := r.Get(mdbx.TreeSchemaV1DBIs()[1], btUTXOKey(2, key))
+			_, present, readErr := r.Get(mdbx.TreeSchemaV1DBIs()[1], btUTXOKey(4, key))
 			if readErr != nil {
 				return readErr
 			}
@@ -855,7 +856,7 @@ func icbReplayF3V1(t *testing.T, r *mdbx.Reader, a *mdbx.OperationAccount, req b
 func icbReplayOperationV1(t *testing.T, r *mdbx.Reader, a *mdbx.OperationAccount, result *initial148CompleteBlockResultV1, block icbHistoryBlockV1, join *icbReplayJoinV1) (mdbx.TreeOperationV1, error) {
 	t.Helper()
 	generated := initial148PendingGeneratedV1(block.in)
-	req := blockTreeRequestV1{DatabaseID: [32]byte{7}, Generation: 1, Block: block.in.Endpoint.BlockHash, Height: block.in.Height, HeaderBytes: 148, BodyKind: join.body, Raw: block.in.Raw, Generated: &generated, Direction: mdbx.TreeForwardV1, Undo: mdbx.UndoTransientV1, Endpoint: block.in.Endpoint}
+	req := blockTreeRequestV1{DatabaseID: [32]byte{7}, Generation: 3, Block: block.in.Endpoint.BlockHash, Height: block.in.Height, HeaderBytes: 148, BodyKind: join.body, Raw: block.in.Raw, Generated: &generated, Direction: mdbx.TreeForwardV1, Undo: mdbx.UndoTransientV1, Endpoint: block.in.Endpoint}
 	req.Kind = mdbx.TreeKindReplayNextV1
 	if req.BodyKind == 2 {
 		req.Raw = nil
@@ -898,7 +899,7 @@ func icbReplayOperationV1(t *testing.T, r *mdbx.Reader, a *mdbx.OperationAccount
 	join.observed[0].source = &source
 	op.Primitives[0].Source = join.observed[0]
 	if join.paired {
-		req.Generation, req.Kind = 2, mdbx.TreeKindLagForwardV1
+		req.Generation, req.Kind = 4, mdbx.TreeKindLagForwardV1
 		lagSource := new(blockTreeSourceV1)
 		lag, lagErr := prepareBlockTreeEffectV1(lagSource, r, a, req)
 		if lagErr != nil {
@@ -949,7 +950,7 @@ func icbReplayFinishPlanV1(t *testing.T, r *mdbx.Reader, op mdbx.TreeOperationV1
 		}
 		logicalMDBXAssert(t, present && len(header) == 148, "consulted genesis header: present=%v bytes=%d", present, len(header))
 		op.Pair.Consulted = []mdbx.ConsultedRow{{DBI: mdbx.TreeSchemaV1DBIs()[3], Key: genesisHash[:]}}
-		op.Pair.ContextConsulted = &mdbx.CanonicalContextWindowV1{Generation: 1, FirstHeight: block.in.Height - 11, Count: 11}
+		op.Pair.ContextConsulted = &mdbx.CanonicalContextWindowV1{Generation: 3, FirstHeight: block.in.Height - 11, Count: 11}
 	}
 	btSort(op.Pair.Mutations)
 	return op, nil
@@ -1024,7 +1025,8 @@ func icbReplayApplyV1(t *testing.T, w *fgWorld, block icbHistoryBlockV1, workers
 	return got, outcome
 }
 
-// icbReplayWorldV1 installs the real signed prefix in both generations. Setup
+// icbReplayWorldV1 installs the real signed prefix in generations 3 and 4, the
+// target roles of icbReplayAuthorityV1; roles 1 and 2 stay empty. Setup
 // is not a surrogate validator: each complete block passes the real entry and
 // LAG's separate protected derivation before its native operation.
 func icbReplayWorldV1(t *testing.T, f *icbReplayFamilyV1) *fgWorld {
@@ -1040,7 +1042,7 @@ func icbReplayWorldV1(t *testing.T, f *icbReplayFamilyV1) *fgWorld {
 	t.Cleanup(func() { _ = base.s.Close() })
 	w := &fgWorld{btWorld: base, database: [32]byte{7}, current: 1, lag: 2, raw: f.genesis.Published, genesis: f.genesis}
 	w.seedAuthority(t, mdbx.TreeAuthorityV1{Authority: mdbx.StorageAuthorityV1{Version: 1, ActiveProfile: 1, ActiveGenerationID: 1, NextGenerationID: 5, Phase: 1, Lifecycle: 1}, LagGenerationID: 2})
-	for _, generation := range []uint64{1, 2} {
+	for _, generation := range []uint64{1, 2, 3, 4} {
 		w.seed(t, 0, btMeta(0x10, generation), mdbx.LogicalCounterValue(0, 0))
 		w.seedBinding(t, generation, w.emptyBinding())
 	}
@@ -1052,15 +1054,15 @@ func icbReplayWorldV1(t *testing.T, f *icbReplayFamilyV1) *fgWorld {
 		logicalMDBXAssert(t, got.err == nil && outcome.required.derived && outcome.required.root == block.root, "signed setup h%d: %v", block.in.Height, got.err)
 		old = block.rows
 	}
-	icbReplayStateV1(t, w, 1, f.prefix[len(f.prefix)-1], nil)
-	icbReplayStateV1(t, w, 2, f.prefix[len(f.prefix)-1], nil)
+	icbReplayStateV1(t, w, 3, f.prefix[len(f.prefix)-1], nil)
+	icbReplayStateV1(t, w, 4, f.prefix[len(f.prefix)-1], nil)
 	return w
 }
 
 func icbReplayAuthorityV1(t *testing.T, w *fgWorld, f *icbReplayFamilyV1, profile mdbx.StorageProfileV1) mdbx.TreeAuthorityV1 {
 	t.Helper()
 	parent := f.block.in.Parent
-	a := mdbx.TreeAuthorityV1{Authority: mdbx.StorageAuthorityV1{Version: 1, ActiveProfile: mdbx.StorageProfilePrunedV1, ActiveGenerationID: 3, NextGenerationID: 5, Phase: mdbx.StoragePhaseReplayV1, Lifecycle: mdbx.StorageLifecycleRecoveryRequiredV1, Replay: &mdbx.ReplayV1{TargetProfile: profile, TargetGenerationID: 1, Target: f.target, Cursor: mdbx.ReplayCursorV1{Kind: mdbx.ReplayCursorAppliedV1, Height: parent.Height, BlockHash: parent.BlockHash}}}, LagGenerationID: 4, TargetLagGenerationID: 2, SourceKind: mdbx.TreeSourceGenesisReplayV1}
+	a := mdbx.TreeAuthorityV1{Authority: mdbx.StorageAuthorityV1{Version: 1, ActiveProfile: mdbx.StorageProfilePrunedV1, ActiveGenerationID: 1, NextGenerationID: 5, Phase: mdbx.StoragePhaseReplayV1, Lifecycle: mdbx.StorageLifecycleRecoveryRequiredV1, Replay: &mdbx.ReplayV1{TargetProfile: profile, TargetGenerationID: 3, Target: f.target, Cursor: mdbx.ReplayCursorV1{Kind: mdbx.ReplayCursorAppliedV1, Height: parent.Height, BlockHash: parent.BlockHash}}}, LagGenerationID: 2, TargetLagGenerationID: 4, SourceKind: mdbx.TreeSourceGenesisReplayV1}
 	w.seedAuthority(t, a)
 	return a
 }
@@ -1097,7 +1099,7 @@ func icbReplayLagImageV1(t *testing.T, w *fgWorld) []btfRow {
 	var rows []btfRow
 	err := w.s.View(func(r *mdbx.Reader) error {
 		for _, tag := range []byte{0x10, 0x11} {
-			key := btMeta(tag, 2)
+			key := btMeta(tag, 4)
 			value, present, err := r.Get(mdbx.TreeSchemaV1DBIs()[0], key)
 			logicalMDBXAssert(t, err == nil && present, "LAG metadata snapshot: %v", err)
 			rows = append(rows, btfRow{0, key, value})
@@ -1105,7 +1107,7 @@ func icbReplayLagImageV1(t *testing.T, w *fgWorld) []btfRow {
 		for _, rank := range []uint8{1, 2, 7, 8} {
 			var after []byte
 			for {
-				page, err := r.PrefixPage(mdbx.TreeSchemaV1DBIs()[rank], binary.BigEndian.AppendUint64(nil, 2), after, 1440, 1<<20)
+				page, err := r.PrefixPage(mdbx.TreeSchemaV1DBIs()[rank], binary.BigEndian.AppendUint64(nil, 4), after, 1440, 1<<20)
 				if err != nil {
 					return err
 				}
@@ -1234,16 +1236,16 @@ func TestInitial148ReplayLargeV1(t *testing.T) {
 					join.lateGrow = true
 				}
 			}, func() {
-				evidence, fixtureErr = mdbx.FixtureSelectedDamage(w.s, w.owner, mdbx.SelectedDamageCommitNew, 0, btMeta(0x11, 1), func() { got, outcome = icbReplayApplyV1(t, w, f.block, tc.workers, join) })
+				evidence, fixtureErr = mdbx.FixtureSelectedDamage(w.s, w.owner, mdbx.SelectedDamageCommitNew, 0, btMeta(0x11, 3), func() { got, outcome = icbReplayApplyV1(t, w, f.block, tc.workers, join) })
 			})
 			logicalMDBXAssert(t, observeErr == nil && fixtureErr == nil && evidence.Commits == 1 && evidence.BeginRead == 1 && counts.Comparisons != 0, "large complete crossing: %+v/%+v/%v/%v", counts, evidence, observeErr, fixtureErr)
 			icbReplayCrossedV1(t, w, got, 2, false)
 			logicalMDBXAssert(t, outcome.required.derived && outcome.required.root == f.block.root && outcome.validationErr == nil, "large validation root: %+v", outcome)
 			icbReplaySourceCallsV1(t, join, [3]int{0, 1, 1})
 			w.reopen(t)
-			icbReplayStateV1(t, w, 1, f.block, f.inputs)
+			icbReplayStateV1(t, w, 3, f.block, f.inputs)
 			if tc.paired {
-				icbReplayStateV1(t, w, 2, f.block, f.inputs)
+				icbReplayStateV1(t, w, 4, f.block, f.inputs)
 			} else {
 				icbReplayWantLagImageV1(t, w, lagBefore)
 			}
@@ -1344,9 +1346,9 @@ func icbReplaySmallSuccessV1(t *testing.T, f *icbReplayFamilyV1, workers int, bo
 	logicalMDBXAssert(t, got.err == nil && outcome.required.derived && outcome.required.root == f.block.root, "real replay body%d: %v", body, got.err)
 	icbReplaySourceCallsV1(t, join, [3]int{0, 1, 0})
 	w.reopen(t)
-	icbReplayStateV1(t, w, 1, f.block, f.inputs)
+	icbReplayStateV1(t, w, 3, f.block, f.inputs)
 	if paired {
-		icbReplayStateV1(t, w, 2, f.block, f.inputs)
+		icbReplayStateV1(t, w, 4, f.block, f.inputs)
 	} else {
 		icbReplayWantLagImageV1(t, w, before)
 	}
@@ -1388,15 +1390,15 @@ func TestInitial148ReplayCapacityV1(t *testing.T) {
 				if capacity == 1 {
 					got.want(t, 2, 3, -1)
 					logicalMDBXAssert(t, got.err == nil && evidence.Commits == 1, "exact acquisition must continue to complete NEW: %v", got.err)
-					icbReplayStateV1(t, w, 1, f.block, f.inputs)
-					icbReplayStateV1(t, w, 2, f.block, f.inputs)
+					icbReplayStateV1(t, w, 3, f.block, f.inputs)
+					icbReplayStateV1(t, w, 4, f.block, f.inputs)
 				} else {
 					got.want(t, 1, 1, -1)
 					logicalMDBXAssert(t, mdbx.IsOperationReservationCapacity(got.err) && evidence.Commits == 0 && evidence.BeginWrite == 0, "one byte short CURRENT acquisition: %v/%+v", got.err, evidence)
 					logicalMDBXAssert(t, join.observed[0].source == nil && join.observed[0].calls == [3]int{}, "source published/used after refused acquisition")
 					w.read(t, 0, []byte{2}, oldAuthority)
 					icbReplayWantLagImageV1(t, w, before)
-					icbReplayStateV1(t, w, 1, f.prefix[len(f.prefix)-1], nil)
+					icbReplayStateV1(t, w, 3, f.prefix[len(f.prefix)-1], nil)
 					icbReplayFollowingV1(t, w)
 					fresh := &icbReplayJoinV1{body: 1, paired: true, envelope: &a, inputs: f.inputs}
 					next, _ := icbReplayApplyV1(t, w, f.block, workers, fresh)
@@ -1441,7 +1443,7 @@ func TestInitial148ReplayReadbackV1(t *testing.T) {
 						join.lateGrow = true
 					}
 				}, func() {
-					evidence, fixtureErr = mdbx.FixtureSelectedDamage(w.s, w.owner, tc.scenario, 0, btMeta(0x11, 2), func() {
+					evidence, fixtureErr = mdbx.FixtureSelectedDamage(w.s, w.owner, tc.scenario, 0, btMeta(0x11, 4), func() {
 						apply := func() { got, _ = icbReplayApplyV1(t, w, f.block, workers, join) }
 						if tc.drift == 1 {
 							drift, driftErr = mdbx.FixtureCleanupReadbackDrift(w.s, 4, hash[:], apply)
@@ -1464,8 +1466,8 @@ func TestInitial148ReplayReadbackV1(t *testing.T) {
 				if tc.truth == 1 {
 					block, spent = f.prefix[len(f.prefix)-1], nil
 				}
-				icbReplayStateV1(t, w, 1, block, spent)
-				icbReplayStateV1(t, w, 2, block, spent)
+				icbReplayStateV1(t, w, 3, block, spent)
+				icbReplayStateV1(t, w, 4, block, spent)
 				icbReplayCursorV1(t, w, block.in.Endpoint)
 				icbReplayFollowingV1(t, w)
 			})
