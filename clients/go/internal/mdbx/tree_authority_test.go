@@ -1033,15 +1033,17 @@ func TestTreeReplayTargetSequence(t *testing.T) {
 		kind     TreeSourceKindV1
 		cursor   ReplayCursorV1
 		progress TreeProgressKindV1
+		intent   *TreeSourceIntentV1
 	}{
-		{"GENESIS_REPLAY/PRE_GENESIS", TreeSourceGenesisReplayV1, ReplayCursorV1{Kind: ReplayCursorPreGenesisV1}, TreeProgressNoneV1},
-		{"GENESIS_REPLAY/APPLIED", TreeSourceGenesisReplayV1, ReplayCursorV1{ReplayCursorAppliedV1, 1, modelHash(14)}, TreeProgressNoneV1},
-		{"IMAGE/PARTIAL", TreeSourceImageV1, ReplayCursorV1{}, TreeProgressPartialV1},
-		{"IMAGE/COMPLETE", TreeSourceImageV1, ReplayCursorV1{}, TreeProgressCompleteV1},
+		{"GENESIS_REPLAY/PRE_GENESIS", TreeSourceGenesisReplayV1, ReplayCursorV1{Kind: ReplayCursorPreGenesisV1}, TreeProgressNoneV1, nil},
+		{"GENESIS_REPLAY/APPLIED", TreeSourceGenesisReplayV1, ReplayCursorV1{ReplayCursorAppliedV1, 1, modelHash(14)}, TreeProgressNoneV1, nil},
+		{"IMAGE/PARTIAL", TreeSourceImageV1, ReplayCursorV1{}, TreeProgressPartialV1, nil},
+		{"IMAGE/COMPLETE", TreeSourceImageV1, ReplayCursorV1{}, TreeProgressCompleteV1, nil},
+		{"IMAGE/PARTIAL/source intent", TreeSourceImageV1, ReplayCursorV1{}, TreeProgressPartialV1, &TreeSourceIntentV1{TreeSourceIntentImageV1, []byte{0x61}}},
 	} {
 		row := func(ids [5]uint64) TreeAuthorityV1 {
 			tree := treeReplayRow(state.kind, ids)
-			tree.Authority.Replay.Cursor, tree.Progress.Kind = state.cursor, state.progress
+			tree.Authority.Replay.Cursor, tree.Progress.Kind, tree.SourceIntent = state.cursor, state.progress, state.intent
 			return tree
 		}
 		legal := row([5]uint64{1, 2, 3, 4, 5})

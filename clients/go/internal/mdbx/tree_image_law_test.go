@@ -281,7 +281,19 @@ func TestTreeImageLawV1(t *testing.T) {
 		if !treeImageAdmitEnvelopeV1(treeReplayRow(TreeSourceImageV1, [5]uint64{1, 2, 3, 4, 5})) {
 			t.Fatal("first-install IDs refused")
 		}
-		for _, ids := range [][5]uint64{{1, 2, 3, 4, 6}, {3, 4, 1, 2, 5}, {3, 2, 1, 4, 5}, {4, 2, 3, 1, 5}, {1, 4, 3, 2, 5}, {1, 2, 4, 3, 5}, {1, 3, 2, 4, 5}} {
+		for _, ids := range [][5]uint64{
+			{6, 2, 3, 4, 5},
+			{1, 6, 3, 4, 5},
+			{1, 2, 6, 4, 5},
+			{1, 2, 3, 6, 5},
+			{1, 2, 3, 4, 6},
+			{3, 4, 1, 2, 5},
+			{3, 2, 1, 4, 5},
+			{4, 2, 3, 1, 5},
+			{1, 4, 3, 2, 5},
+			{1, 2, 4, 3, 5},
+			{1, 3, 2, 4, 5},
+		} {
 			if treeImageAdmitEnvelopeV1(treeReplayRow(TreeSourceImageV1, ids)) { // the encoder refuses these IDs
 				t.Fatalf("IDs %d admitted", ids)
 			}
