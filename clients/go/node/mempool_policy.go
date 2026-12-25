@@ -346,16 +346,17 @@ func (m *Mempool) validateAdmissionSeqLocked(entry *mempoolEntry) error {
 	return nil
 }
 
-func newMempoolEntry(checked *consensus.CheckedTransaction, inputs []consensus.Outpoint, source mempoolTxSource) *mempoolEntry {
+func newMempoolEntry(checked *consensus.CheckedTransaction, inputs []consensus.Outpoint, stateDelta int64, source mempoolTxSource) *mempoolEntry {
 	return &mempoolEntry{
-		raw:    append([]byte(nil), checked.Bytes...),
-		txid:   checked.TxID,
-		wtxid:  checked.WTxID,
-		inputs: append([]consensus.Outpoint(nil), inputs...),
-		fee:    checked.Fee,
-		weight: checked.Weight,
-		size:   checked.SerializedSize,
-		source: source,
+		raw:        append([]byte(nil), checked.Bytes...),
+		txid:       checked.TxID,
+		wtxid:      checked.WTxID,
+		inputs:     append([]consensus.Outpoint(nil), inputs...),
+		fee:        checked.Fee,
+		weight:     checked.Weight,
+		stateDelta: stateDelta,
+		size:       checked.SerializedSize,
+		source:     source,
 	}
 }
 
