@@ -1082,7 +1082,7 @@ func testHistoryFixtureBodyAllocation(t *testing.T) {
 	for node := range ast.Preorder(file) {
 		if call, ok := node.(*ast.CallExpr); ok {
 			name := types.ExprString(call.Fun)
-			if verb := name[strings.LastIndex(name, ".")+1:]; strings.HasPrefix(verb, "validate") || slices.Contains(strings.Fields("make append Clone Collect Concat Encode Grow Repeat Sorted DecodeTreeAuthorityV1 DecodeImageCheckpointV1 CompareAndSwap Store Swap persistedImageCarrier reserve WithReservation WithGrowingReservationV1 Sum256 Initial148BlockHash ValidateInitial148BlockBodyCommitments canonicalUTXOBranchHash RootWithRightEdge imageHistoryDisproved imageHistoryImpossible WorkFromTarget"), verb) {
+			if verb := name[strings.LastIndex(name, ".")+1:]; strings.HasPrefix(verb, "validate") || slices.Contains(strings.Fields("make append Clone Collect Concat Encode Grow Repeat Sorted DecodeTreeAuthorityV1 DecodeImageCheckpointV1 CompareAndSwap Store Swap persistedImageCarrier reserve WithReservation WithGrowingReservationV1 Sum256 Initial148BlockHash ValidateInitial148BlockBodyCommitments canonicalUTXOBranchHash RootWithRightEdge imageHistoryDisproved WorkFromTarget"), verb) {
 				sized = append(sized, types.ExprString(call))
 			}
 		}
@@ -1093,10 +1093,9 @@ func testHistoryFixtureBodyAllocation(t *testing.T) {
 		"bytes.Clone(row.key)", "append(after[:0], row.Key...)", "make([]byte, length)", "ValidateInitial148BlockBodyCommitments(raw)",
 		"receipt.use.scope.Store(c.imageHistoryScope)", "checkpoint.Encode()", "sha3.Sum256(raw)", "c.use.scope.Swap(nil)", "c.facts.OpeningConfig.Encode()",
 		"mdbx.DecodeTreeAuthorityV1(value)", "bytes.Clone(want)", "validateImageCompleteStored(c.tree, c.facts.OuterIntent)",
-		"imageHistoryImpossible(c.tree.Progress.Payload)", "persistedImageCarrier(c.tree, c.facts.DatabaseID)", "validateImageCompleteOriginal(c.stored, c.facts.ExpectedOriginal)",
+		"persistedImageCarrier(c.tree, c.facts.DatabaseID)", "validateImageCompleteOriginal(c.stored, c.facts.ExpectedOriginal)",
 		"validateImageCompleteTerminal(c.stored, c.facts.ExpectedOriginal, c.facts.TerminalSummary)", "imageHistoryDisproved(c.stored, c.facts.TerminalSummary)", "sha3.Sum256(payload)",
 		"Initial148BlockHash(fact.RawHeader[:])", "WorkFromTarget(header.Target)", "(&ImageFrontierV1{…}).RootWithRightEdge(nil)",
-		"sha3.Sum256([]byte(canonicalUTXOEmptyDomain))",
 	}), "sized calls = %q", sized)
 	want := strings.Fields(`
 		*b.open= *body.open= *counter= *s.invalid= AppendUint64 Before BigEndian Cause Class Code DeadlineExceeded Diagnostic EngineCapacity
@@ -1117,10 +1116,10 @@ func testHistoryFixtureBodyAllocation(t *testing.T) {
 	logicalMDBXAssert(t, slices.Equal(held, strings.Fields(`
 		Add CanonicalOwnerKey CanonicalOwnerValue ChainValue Clone Cmp Compare Contains ContainsFunc DecodeTreeAuthorityV1 Destination Equal
 		ErrUnexpectedEOF Get HasPrefix HeightKey ImageCompleteErrorV1 ImageCompleteHeaderFactV1 ImageFrontierLevelV1 ImageFrontierV1 ImageSeedRoleV1
-		Initial148BlockHash Int Intent ParseInitial148HeaderBytes Payload Prefix PrefixRow Progress QualifiedHeaderAtV1 ReadAt RootWithRightEdge SetBytes
-		SourceIntent Sum256 TipHash TipHeight TreeSchemaVersionValue Uint64 ValidateInitial148BlockBodyCommitments Value Word WorkFromTarget [32]byte
+		Initial148BlockHash Int ParseInitial148HeaderBytes Payload Prefix PrefixRow Progress QualifiedHeaderAtV1 ReadAt RootWithRightEdge SetBytes
+		SourceIntent Sum256 TipHash TipHeight TreeSchemaVersionValue Uint64 ValidateInitial148BlockBodyCommitments Value WorkFromTarget [32]byte
 		[]ImageSeedRoleV1 []ImageSeedRoleV1{} []bool []bool{} []byte{} [mdbx.Initial148HeaderBytes]byte _ bool c.below= c.carrier= c.damaged= c.digest=
-		c.fact= c.failure= c.short= c.stored= c.tree= completeErr errImageCheckpointInvalid f.below= f.status= f.value= f.want= make max
+		c.fact= c.failure= c.short= c.stored= c.tree= f.below= f.status= f.value= f.want= make max
 		persistedImageCarrier replayStartupCheck row.hash= row.height= row.known= s.missed= sameHashAtHeight startupIndexTipV1 storedEnvelopePhaseOK
 		surplus.ordinal= targetTip validateImageCompleteOriginal validateImageCompleteStored validateImageCompleteTerminal verdict.localization= verdict.origin=
 	`)), "names that only the rest of the held part reaches = %q", held)
@@ -1269,6 +1268,26 @@ func (w *historyTestWorld) reseal(t *testing.T, change func(*ImageCheckpointV1))
 	seedHistoryRow(t, w, 0, []byte{2}, logicalMDBXMust(EncodeImageAuthorityEnvelopeV1(tree, w.checkpoint, !w.intent.Replacement)))
 }
 
+// historySized changes the size in the raw bytes of the checkpoint, so no encoder has to accept it.
+func historySized(size uint64) func(*mdbx.TreeAuthorityV1) {
+	return func(tree *mdbx.TreeAuthorityV1) {
+		tree.Progress.Payload = bytes.Clone(tree.Progress.Payload)
+		binary.BigEndian.PutUint64(tree.Progress.Payload[539:], size)
+	}
+}
+
+// historyEmptyRoot puts the root of the empty map into the raw bytes in place of the base root, also into the leaf digest of a single entry and into a carrier.
+func historyEmptyRoot(t *testing.T) func(*mdbx.TreeAuthorityV1) {
+	empty := initial148Array(t, "0a978e2cf0e03934b2ec7c369b301f8f3a687aed501227a7af76730a8e64f8bb")
+	return func(tree *mdbx.TreeAuthorityV1) {
+		root := bytes.Clone(tree.Progress.Payload[435:467])
+		tree.Progress.Payload = bytes.ReplaceAll(tree.Progress.Payload, root, empty[:])
+		if tree.SourceIntent != nil {
+			tree.SourceIntent.Payload = bytes.ReplaceAll(tree.SourceIntent.Payload, root, empty[:])
+		}
+	}
+}
+
 func (w *historyTestWorld) repack(t *testing.T, change func(*mdbx.TreeAuthorityV1)) {
 	t.Helper()
 	tree := rtEnvelope(t, &btWorld{s: w.store})
@@ -1278,14 +1297,14 @@ func (w *historyTestWorld) repack(t *testing.T, change func(*mdbx.TreeAuthorityV
 
 func TestImageCompleteHistoryMDBXFixtureDamage(t *testing.T) {
 	pruned := newHistoryWorld(t, 0x78, 6, mdbx.StorageProfilePrunedV1, false).keep(t)
-	small, large := newHistoryArchives(t, 0x79, false, 0, 720, 721), newHistoryArchives(t, 0x7a, true, 2)
+	small, large := newHistoryArchives(t, 0x79, false, 0, 2, 720, 721), newHistoryArchives(t, 0x7a, true, 2)
 	t.Run("controls", func(t *testing.T) { testHistoryDamagedControls(t, pruned, small[720]) })
 	t.Run("database_identity", func(t *testing.T) { testHistoryStoredIdentity(t, pruned, small[720]) })
 	t.Run("progress_status", testHistoryStoredStatus)
 	single := newHistorySpecWorld(t, 0x7d, historyWorldSpec{count: 1, profile: mdbx.StorageProfileArchiveV1}).archives(t, 721)[721]
 	t.Run("stored_law", func(t *testing.T) { testHistoryStoredLaw(t, pruned, small[0], small[720], single) })
 	t.Run("priority", func(t *testing.T) { testHistoryDamagePriority(t, small[720]) })
-	t.Run("other_archives", testHistoryOtherArchives)
+	t.Run("other_archives", func(t *testing.T) { testHistoryOtherArchives(t, small[2]) })
 	t.Run("genesis_parent", testHistoryGenesisParent)
 	t.Run("index_rows", func(t *testing.T) { testHistoryDamagedRows(t, small) })
 	t.Run("shared_rows", func(t *testing.T) { testHistoryDamagedArtifacts(t, small[721], large[2]) })
@@ -1425,16 +1444,30 @@ func testHistoryStoredIdentity(t *testing.T, stores ...*historyStored) {
 			}
 			testHistoryLawCases(t, w, cases)
 		}
-		w.reseal(t, func(cp *ImageCheckpointV1) { historyRenamed(cp); cp.LogicalBytes = 393_575 }) // this database again, and a size that six entries cannot have
-		impossible := historyLawError(ImageCompleteFailureInvalidStoredV1, ImageCompleteSourceStoredCheckpointV1, ImageCompleteFieldCheckpointV1, errImageCheckpointInvalid)
-		testHistoryLawCases(t, w, []historyLawCase{{fmt.Sprintf("impossible_size_%d", mode), func(in *historyInput) { in.OuterIntent.Version = 0 }, impossible, "integrity", 2}})
-		w.reseal(t, func(cp *ImageCheckpointV1) { // the first entry of an unfinished map, with a size that no entry has
-			cp.Terminal, cp.EntryCount, cp.LogicalBytes, cp.LastKey = false, 1, 309, new([36]byte)
-			cp.Frontier, cp.RightEdge = ImageFrontierStateV1{LeafDigest: w.dbID}, []UTXOImageEdge{{Hash: w.dbID}}
-			cp.OriginalSourceIntent.Base.UTXORoot = canonicalUTXOBranchHash(0, *cp.LastKey, w.dbID, w.dbID)
-		})
-		testHistoryLawCases(t, w, []historyLawCase{{fmt.Sprintf("impossible_entry_%d", mode), func(in *historyInput) { in.OuterIntent = nil }, impossible, "integrity", 2}})
+		w.reseal(t, historyRenamed) // this database again
+		testHistoryImpossibleRecords(t, w, mode)
 	}
+}
+
+// testHistoryImpossibleRecords stores checkpoints that no map has. Their damage outranks the intent of the caller.
+func testHistoryImpossibleRecords(t *testing.T, w *historyTestWorld, mode ImageReplacementModeV1) {
+	impossible := historyLawError(ImageCompleteFailureInvalidStoredV1, ImageCompleteSourceStoredCheckpointV1, ImageCompleteFieldCheckpointV1, errImageCheckpointInvalid)
+	w.repack(t, historySized(393_575)) // a size that six entries cannot have
+	testHistoryLawCases(t, w, []historyLawCase{{fmt.Sprintf("impossible_size_%d", mode), func(in *historyInput) { in.OuterIntent.Version = 0 }, impossible, "integrity", 2}})
+	entry, next := testP2PKEntry(Outpoint{}, SUITE_ID_ML_DSA_87, 10, 1, false), testP2PKEntry(Outpoint{Txid: [32]byte{0x80}}, SUITE_ID_ML_DSA_87, 10, 1, false)
+	leaf, edge := canonicalUTXOLeafHash(entry.Outpoint, entry.Entry), canonicalUTXOLeafHash(next.Outpoint, next.Entry)
+	w.reseal(t, func(cp *ImageCheckpointV1) { // the first entry of an unfinished map
+		cp.Terminal, cp.EntryCount, cp.LogicalBytes, cp.LastKey = false, 1, 89, new(ImageRoutingKey(entry.Outpoint))
+		cp.Frontier, cp.RightEdge = ImageFrontierStateV1{LeafDigest: leaf}, []UTXOImageEdge{{Hash: edge}}
+		cp.OriginalSourceIntent.Base.UTXORoot = canonicalUTXOBranchHash(0, *cp.LastKey, leaf, edge)
+	})
+	w.repack(t, historySized(309)) // a size that no entry has
+	testHistoryLawCases(t, w, []historyLawCase{{fmt.Sprintf("impossible_entry_%d", mode), func(in *historyInput) { in.OuterIntent = nil }, impossible, "integrity", 2}})
+	w.reseal(t, func(cp *ImageCheckpointV1) { // the only entry of a map
+		cp.Terminal, cp.RightEdge, cp.OriginalSourceIntent.Base.UTXORoot = true, nil, leaf
+	})
+	w.repack(t, historyEmptyRoot(t))
+	testHistoryLawCases(t, w, []historyLawCase{{fmt.Sprintf("impossible_root_%d", mode), func(in *historyInput) { in.OuterIntent = nil }, impossible, "integrity", 2}})
 }
 
 func testHistoryStoredStatus(t *testing.T) {
@@ -1485,12 +1518,6 @@ func testHistoryStoredLaw(t *testing.T, stores ...*historyStored) {
 	const envelope, checkpoint = ImageCompleteSourceStoredEnvelopeV1, ImageCompleteSourceStoredCheckpointV1
 	payload := func(change func([]byte) []byte) func(*mdbx.TreeAuthorityV1) {
 		return func(tree *mdbx.TreeAuthorityV1) { tree.Progress.Payload = change(bytes.Clone(tree.Progress.Payload)) }
-	}
-	sized := func(size uint64) func(*mdbx.TreeAuthorityV1) { // in the raw bytes, so no encoder has to accept it
-		return payload(func(raw []byte) []byte {
-			binary.BigEndian.PutUint64(raw[539:], size)
-			return raw
-		})
 	}
 	carrier := func(change func(*ImageSourceIntentV1)) func(*mdbx.TreeAuthorityV1) {
 		return func(tree *mdbx.TreeAuthorityV1) {
@@ -1551,19 +1578,15 @@ func testHistoryStoredLaw(t *testing.T, stores ...*historyStored) {
 		{"other_destination", "integrity", payload(func(raw []byte) []byte { raw[467] ^= 0x9a; return raw }), checkpoint, ImageCompleteFieldCheckpointV1, errImageCheckpointInvalid},
 		{"target_work_above_height", "integrity", payload(func(raw []byte) []byte { raw[361] = 255; return raw }), checkpoint, ImageCompleteFieldCheckpointV1, errImageCheckpointInvalid},
 		{"target_hash_of_genesis", "integrity", payload(func(raw []byte) []byte { copy(raw[315:], raw[283:315]); return raw }), checkpoint, ImageCompleteFieldCheckpointV1, errImageCheckpointInvalid},
-		{"size_393575", "integrity", sized(393_575), checkpoint, ImageCompleteFieldCheckpointV1, errImageCheckpointInvalid},
-		{"size_309", "integrity", sized(309), checkpoint, ImageCompleteFieldCheckpointV1, errImageCheckpointInvalid},
+		{"size_393575", "integrity", historySized(393_575), checkpoint, ImageCompleteFieldCheckpointV1, errImageCheckpointInvalid},
+		{"size_309", "integrity", historySized(309), checkpoint, ImageCompleteFieldCheckpointV1, errImageCheckpointInvalid},
 		{"size_310_complete", "integrity", func(tree *mdbx.TreeAuthorityV1) {
-			sized(310)(tree)
+			historySized(310)(tree)
 			raw := tree.Progress.Payload
 			raw[1] = byte(mdbx.TreeProgressCompleteV1)
 			tree.Progress = mdbx.TreeProgressV1{Kind: mdbx.TreeProgressCompleteV1, Payload: append(raw, raw[395:435]...)} // the cursor at the base
 		}, checkpoint, ImageCompleteFieldCheckpointV1, errImageCheckpointInvalid},
-		{"root_of_empty_map", "integrity", func(tree *mdbx.TreeAuthorityV1) {
-			root, empty := bytes.Clone(tree.Progress.Payload[435:467]), initial148Array(t, "0a978e2cf0e03934b2ec7c369b301f8f3a687aed501227a7af76730a8e64f8bb")
-			tree.Progress.Payload = bytes.ReplaceAll(tree.Progress.Payload, root, empty[:]) // also the leaf of one entry
-			tree.SourceIntent.Payload = bytes.ReplaceAll(tree.SourceIntent.Payload, root, empty[:])
-		}, checkpoint, ImageCompleteFieldCheckpointV1, errImageCheckpointInvalid},
+		{"root_of_empty_map", "integrity", historyEmptyRoot(t), checkpoint, ImageCompleteFieldCheckpointV1, errImageCheckpointInvalid},
 		{"other_pair", "integrity", payload(func(raw []byte) []byte {
 			cp, err := DecodeImageCheckpointV1(raw)
 			logicalMDBXAssert(t, err == nil, "decode checkpoint: %v", err)
@@ -1708,19 +1731,30 @@ func testHistoryDamagePriority(t *testing.T, stored *historyStored) {
 	}
 }
 
-func testHistoryOtherArchives(t *testing.T) {
+// testHistoryOtherArchives requires of the other stores with two committed heights the reads and the debits above the opening of a first installation.
+func testHistoryOtherArchives(t *testing.T, first *historyStored) {
+	short := func(t *testing.T, w *historyTestWorld) {
+		r := newHistoryRead(w, historyGenerousBudget())
+		reads, failure, err := r.probed(t, nil)
+		assertHistoryLaw(t, failure, err, historyShortPrefix(), "recovery artifact")
+		r.assertSpent(t, historySum(w.openingCost(), historyBudget{
+			PointReads: 18, RangePages: 8, CursorPulls: 16, HeaderLookups: 2, BodyVisits: 2, PageBytes: 672, BodyBytes: 596, HashBytes: 3_468, Comparisons: 26, Work: 46,
+		}), ImageCompleteHistoryObservedV1{CompletedRows: 8, ObservedPulls: 16})
+		logicalMDBXAssert(t, reads == historyReads{[8]uint64{0: 4, 2: 8, 3: 2, 4: 4, 7: 4}, [8]uint64{2: 8, 7: 8}}, "reads = %+v", reads)
+	}
+	t.Run("first_installation", func(t *testing.T) { short(t, first.open(t)) })
 	for name, spec := range map[string]historyWorldSpec{
 		"empty": {}, "economy": {count: 6, mode: ImageReplacementEconomyV1}, "retained_old": {count: 6, mode: ImageReplacementRetainedOldV1},
+		"empty_economy": {mode: ImageReplacementEconomyV1}, "empty_retained_old": {mode: ImageReplacementRetainedOldV1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			spec.profile = mdbx.StorageProfileArchiveV1
 			stored := newHistorySpecWorld(t, 0x7d, spec).archives(t, 2, 721)
 			assertHistoryCovered(t, stored[721].open(t), historyRowLimits(1, 1, 120, 48), nil)
 			w := stored[2].open(t)
-			failure, err := newHistoryRead(w, historyGenerousBudget()).check(t, false, nil, nil)
-			assertHistoryLaw(t, failure, err, historyShortPrefix(), "recovery artifact")
+			short(t, w)
 			seedHistoryRow(t, w, 4, w.facts[1].Hash[:], w.body(0))
-			failure, err = newHistoryRead(w, historyGenerousBudget()).check(t, false, nil, nil)
+			failure, err := newHistoryRead(w, historyGenerousBudget()).check(t, false, nil, nil)
 			assertHistoryEvidence(t, failure, err, w.historyPoint(t, 4, 0, 1), imageHistoryVerdict{"shared damage", "body header binding", "integrity", "nonlocalizable"}, nil)
 		})
 	}

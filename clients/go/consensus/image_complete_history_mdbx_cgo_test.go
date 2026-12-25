@@ -3289,28 +3289,10 @@ func TestImageCompleteHistoryMDBXControls(t *testing.T) {
 		}
 		testHistoryLawCases(t, newHistoryWorld(t, 0x70, 1, mdbx.StorageProfilePrunedV1, false), one)
 	})
-	t.Run("entry_sizes", testHistoryEntrySizes)
 	small := newHistoryArchives(t, 0x6a, false, 719, 720, 721)
 	t.Run("protected_headers", func(t *testing.T) { testHistoryProtectedHeaders(t, small) })
 	t.Run("source_error", func(t *testing.T) { testHistorySourceError(t, small[720].open(t)) })
 	t.Run("wide_work", func(t *testing.T) { testHistoryWideWork(t, &small[720].world) })
-}
-
-func testHistoryEntrySizes(t *testing.T) {
-	payload, possible, shifted := make([]byte, 547), big.NewInt(1), new(big.Int) // bit n stands for n bytes
-	for count := uint64(1); count <= 2; count++ {
-		sums := new(big.Int)
-		for data := range uint64(MAX_COVENANT_DATA_PER_OUTPUT + 1) {
-			sums.Or(sums, shifted.Lsh(possible, uint(55+data+uint64(len(AppendCompactSize(nil, data))))))
-		}
-		possible = sums
-		for size := 56 * count; size <= 65_596*count; size++ {
-			binary.BigEndian.PutUint64(payload[531:], count)
-			binary.BigEndian.PutUint64(payload[539:], size)
-			refused := imageHistoryImpossible(payload)
-			logicalMDBXAssert(t, refused == (possible.Bit(int(size)) == 0), "%d entries of %d bytes: refused=%t", count, size, refused)
-		}
-	}
 }
 
 func testHistoryDrainedPair(t *testing.T) {
@@ -3826,6 +3808,7 @@ func TestImageCompleteHistoryMDBXScope(t *testing.T) {
 		t.Run("callbacks/"+fault.name, func(t *testing.T) { testHistoryCheckedCallback(t, base, fault) })
 	}
 	t.Run("system_clock", func(t *testing.T) { testHistorySystemClock(t, w) })
+	t.Run("receipt_lifetime", func(t *testing.T) { testHistoryReceiptLifetime(t, w) })
 	t.Run("entry_facts", func(t *testing.T) { testHistoryEntryFacts(t, w, small[721].open(t)) })
 	t.Run("replaced_handles", func(t *testing.T) { testHistoryCheckedHandles(t, w, small[721].open(t)) })
 	t.Run("receipt_scope", func(t *testing.T) { testHistoryReceiptScope(t, w) })
@@ -4129,6 +4112,41 @@ func testHistorySystemClock(t *testing.T, w *historyTestWorld) {
 			logicalMDBXAssert(t, failure.disposition == "local canceled" && r.alias.Spent() == spent, "callback %d: %+v spent %+v, want %+v", at, failure, r.alias.Spent(), spent)
 		}
 	})
+}
+
+// testHistoryReceiptLifetime ends a complete call inside its planner: by the deadline, on the clock of the grant and on the system clock, or by its context,
+// in its error and in its channel. The receipt lives until the planner returns.
+func testHistoryReceiptLifetime(t *testing.T, w *historyTestWorld) {
+	for _, tc := range []struct {
+		name  string
+		end   func(*historyRun)
+		poll  func(*imageHistoryScope) error
+		cause error
+	}{
+		{"deadline", func(*historyRun) { synctest.Sleep(time.Hour) }, (*imageHistoryScope).timely, context.DeadlineExceeded},
+		{"context", func(r *historyRun) { r.end(errHistoryCtx); synctest.Wait() }, (*imageHistoryScope).canceled, errHistoryCtx},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := newHistoryRead(w, historyGenerousBudget())
+				*r.grant = *NewImageCompleteHistoryGrantV1(time.Now().Add(time.Hour), historyGenerousBudget())
+				r.alias = *r.grant
+				var kept historyReceipt
+				var original historyInput
+				r.accept(t, nil, func(in *historyInput, receipt historyReceipt) {
+					kept, original = receipt, *in
+					scope, before := receipt.use.scope.Load(), r.alias.snapshot()
+					tc.end(r)
+					assertHistoryRefusal(t, tc.poll(scope), "canceled", tc.cause)
+					assertHistoryRefusal(t, scope.ended(), "canceled", tc.cause)
+					logicalMDBXAssert(t, receipt.MatchesScope(in), "the receipt lost its input at the end of the %s", tc.name)
+					logicalMDBXAssert(t, receipt.MatchesCheckpoint(w.checkpoint), "the receipt lost its checkpoint at the end of the %s", tc.name)
+					logicalMDBXAssert(t, r.alias.snapshot() == before, "the balance changed: %+v, want %+v", r.alias.snapshot(), before)
+				})
+				logicalMDBXAssert(t, !kept.MatchesScope(&original) && !kept.MatchesCheckpoint(w.checkpoint), "the receipt matches after its planner")
+			})
+		})
+	}
 }
 
 func historySpoil(in *historyInput) {

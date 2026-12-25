@@ -964,9 +964,6 @@ func (c *imageHistoryCheck) original() error {
 	row := imageHistoryControlRow(2)
 	return c.at(row, c.authority(uint64(len(c.tree.Progress.Payload)), func() (err error) {
 		c.stored, err = validateImageCompleteStored(c.tree, c.facts.OuterIntent)
-		if law, _ := any(err).(*ImageCompleteErrorV1); (law == nil || law.Kind != ImageCompleteFailureInvalidStoredV1) && imageHistoryImpossible(c.tree.Progress.Payload) {
-			err = completeErr(ImageCompleteFailureInvalidStoredV1, ImageCompleteSourceStoredCheckpointV1, ImageCompleteFieldCheckpointV1, 0, errImageCheckpointInvalid)
-		}
 		if allImageChecks(c.tree.SourceIntent != nil, !storedEnvelopePhaseOK(c.tree)) { // a pending phase keeps the carrier of its installation
 			_, c.carrier = persistedImageCarrier(c.tree, c.facts.DatabaseID)
 		}
@@ -1211,13 +1208,4 @@ func imageHistoryDisproved(stored ImageCheckpointV1, summary ImageCompleteTermin
 	}
 	root, err := (&ImageFrontierV1{hasEntry: true, lastKey: *summary.LastKey, leafDigest: summary.Frontier.LeafDigest, levels: levels}).RootWithRightEdge(nil)
 	return err == nil && root == stored.OriginalSourceIntent.Base.UTXORoot
-}
-
-// imageHistoryImpossible reports whether no map has the size or the root of a decoded checkpoint payload. No entry is one or two bytes below the greatest
-// length or has 309 or 310 bytes, and only the empty map has the root of the empty node (RUBIN_CONSENSUS_STATE_MACHINE.md Sections 2.5 and 2.6).
-func imageHistoryImpossible(payload []byte) bool {
-	prefix := (*imageorigin.Prefix)(payload)
-	entries, size := prefix.Word(4), prefix.Word(5)
-	return size/maxLogicalStateEntryBytes+1 == entries && size%maxLogicalStateEntryBytes >= maxLogicalStateEntryBytes-2 ||
-		entries == 1 && (size == 309 || size == 310 || [32]byte(prefix.Intent()[432:]) == sha3.Sum256([]byte(canonicalUTXOEmptyDomain)))
 }
