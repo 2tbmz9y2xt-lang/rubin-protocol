@@ -237,6 +237,32 @@ func TestMemberPriceCarryOverspendAndMissingInput(t *testing.T) {
 		}
 	})
 
+	t.Run("zero_fee_is_underpayment_not_overspend", func(t *testing.T) {
+		tx, resolved := makeSyntheticTwoInputTx([2]uint64{1, 0}, [2]uint64{1, 0})
+		res, err := evaluateStandardMemberPrecheckPrice(tx, resolved)
+		if err != nil {
+			t.Fatalf("zero-fee precheck returned error: %v", err)
+		}
+		if res.overspend {
+			t.Fatalf("zero-fee precheck overspend = true, want false (res=%+v)", res)
+		}
+		if !res.fee.IsZero() || res.sufficient || res.required != consensus.Uint128FromU64(7_829) {
+			t.Fatalf("zero-fee precheck = %+v, want fee=0 req=7829 sufficient=false", res)
+		}
+	})
+
+	t.Run("high_limb_precheck_fee_sufficient", func(t *testing.T) {
+		tx, resolved := makeSyntheticTwoInputTx([2]uint64{math.MaxUint64, 2}, [2]uint64{1, 0})
+		res, err := evaluateStandardMemberPrecheckPrice(tx, resolved)
+		if err != nil {
+			t.Fatalf("high-limb precheck returned error: %v", err)
+		}
+		wantFee := consensus.Uint128{Hi: 1, Lo: 0}
+		if res.overspend || res.fee != wantFee || res.required != consensus.Uint128FromU64(7_829) || !res.sufficient {
+			t.Fatalf("high-limb precheck = %+v, want overspend=false fee=%s req=7829 sufficient=true", res, wantFee.String())
+		}
+	})
+
 	t.Run("missing_second_input_retains_cause", func(t *testing.T) {
 		tx, resolved := makeSyntheticTwoInputTx([2]uint64{100_000, 100_000}, [2]uint64{50_000, 50_000})
 		delete(resolved, consensus.Outpoint{Txid: tx.Inputs[1].PrevTxid, Vout: tx.Inputs[1].PrevVout})
@@ -249,6 +275,9 @@ func TestMemberPriceCarryOverspendAndMissingInput(t *testing.T) {
 		}
 		if errors.Is(err, memberprice.ErrMissingInputs) {
 			t.Fatalf("missing second input err matched unrelated sentinel: %v", err)
+		}
+		if wantMsg := errMemberPriceMissingInput.Error() + ": missing utxo"; err.Error() != wantMsg {
+			t.Fatalf("missing second input message = %q, want %q", err.Error(), wantMsg)
 		}
 		cause := errors.Unwrap(err)
 		if cause == nil || cause.Error() != "missing utxo" {

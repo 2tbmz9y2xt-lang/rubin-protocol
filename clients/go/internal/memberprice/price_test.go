@@ -56,6 +56,7 @@ func TestMemberPriceZeroAndNegativeDelta(t *testing.T) {
 		assertMemberPriceThresholds(t, 2_000, 0, DefaultRateP, 2_000, consensus.Uint128FromU64(2_000))
 	})
 	t.Run("negative_delta", func(t *testing.T) {
+		assertMemberPriceThresholds(t, 2_000, -89, DefaultRateP, 2_000, consensus.Uint128FromU64(2_000))
 		for _, delta := range []int64{-89, -1, math.MinInt64} {
 			assertMemberPriceThresholds(t, 15_052, delta, DefaultRateP, 15_052, consensus.Uint128FromU64(15_052))
 		}
@@ -252,6 +253,16 @@ func TestMemberPriceValidationAndCheckedArithmetic(t *testing.T) {
 	corruptOutTx, okResolved := makeDeltaTestTx(consensus.COV_TYPE_P2PK, oversized)
 	if _, err := StateDelta(corruptOutTx, okResolved); !errors.Is(err, ErrCorruptInputEvidence) {
 		t.Fatalf("StateDelta(corrupt output) = %v, want ErrCorruptInputEvidence", err)
+	}
+	maxCov := make([]byte, consensus.MAX_COVENANT_DATA_PER_OUTPUT)
+	maxOutTx, maxOutResolved := makeDeltaTestTx(consensus.COV_TYPE_P2PK, maxCov)
+	if got, err := StateDelta(maxOutTx, maxOutResolved); err != nil || got != 65_685 {
+		t.Fatalf("StateDelta(max output covenant_data) = (%d, %v), want (65685, nil)", got, err)
+	}
+	maxSpentResolved := maps.Clone(resolved)
+	maxSpentResolved[op] = consensus.UtxoEntry{Value: 1_000_000, CovenantType: consensus.COV_TYPE_P2PK, CovenantData: maxCov}
+	if got, err := StateDelta(tx, maxSpentResolved); err != nil || got != -65_329 {
+		t.Fatalf("StateDelta(max spent covenant_data) = (%d, %v), want (-65329, nil)", got, err)
 	}
 	if _, err := EffectiveWeight(0, 100); !errors.Is(err, ErrZeroWeight) {
 		t.Fatalf("EffectiveWeight(0, 100) = %v, want ErrZeroWeight", err)
