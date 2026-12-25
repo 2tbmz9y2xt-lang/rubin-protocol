@@ -96,10 +96,10 @@ func (m *Mempool) checkTxParseAndContext(txBytes []byte, snapshot *chainStateAdm
 // `max(snappedFloor, m.currentMinFeeRateLocked())` (wave-8) so newer
 // HIGHER floors raised by `raiseMinFeeRateAfterEvictionLocked` win. The admission
 // guard excludes canonical-transition publication until this call returns.
-func (m *Mempool) checkTransactionWithSnapshot(txBytes []byte, snapshot *chainStateAdmissionSnapshot, policy MempoolConfig, snappedFloor uint64, probe *relayAdmissionProbe) (*consensus.CheckedTransaction, []consensus.Outpoint, error) {
+func (m *Mempool) checkTransactionWithSnapshot(txBytes []byte, snapshot *chainStateAdmissionSnapshot, policy MempoolConfig, snappedFloor uint64, probe *relayAdmissionProbe) (*consensus.CheckedTransaction, []consensus.Outpoint, int64, error) {
 	parsedTx, nextHeight, blockMTP, err := m.checkTxParseAndContext(txBytes, snapshot, probe)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
 	// Only plain P2PK candidates use the cheap floor reject. Transactions
 	// that may hit DA, CORE_ANCHOR, CORE_SIMPLICITY, or missing-UTXO policy lanes
@@ -114,38 +114,14 @@ func (m *Mempool) checkTransactionWithSnapshot(txBytes []byte, snapshot *chainSt
 	if err := cheapFeeFloorPrecheck(parsedTx, snapshot, snappedFloor, nextHeight, policy.RotationProvider, policy.SuiteRegistry); err != nil {
 		// The cheap precheck produces exactly one failure: below the rolling
 		// floor. Every shape it cannot decide defers to the slow path above.
-		return nil, nil, selectRelayDisposition(err, RelayAdmissionRollingFloor)
+		return nil, nil, 0, selectRelayDisposition(err, RelayAdmissionRollingFloor)
 	}
 	policyUtxos, err := buildPolicyInputSnapshotIfNeeded(parsedTx, snapshot, policy)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
-	if policy.PolicyRejectSimplicityPreActivation {
-		// This lane has TWO error exits and they are discriminated by the SHAPE of
-		// the tuple the helper already returns, never by its message text.
-		//
-		// reject == true (with or without err) is the deployment-set-dependent
-		// half: the lookup failure and the pre-ACTIVE verdict alike are decided
-		// from what a provider published, and a {StableTip, Generation} context
-		// does not pin that set — so with a provider present they are UNAVAILABLE,
-		// never cache-authorizing, and with no provider they rest on the
-		// constructor-frozen configuration and stay stable terminal.
-		//
-		// reject == false with a non-nil err is the covenant well-formedness
-		// rejection, evaluated against a rotation shim that forces Simplicity
-		// active: it consults no deployment set at all, only the candidate, the
-		// chain id, the pinned height and the frozen live artifact hashes. Its
-		// context is complete, so it stays stable terminal even with a provider
-		// configured.
-		//
-		// The returned error, its message and its kind are unchanged in every case.
-		reject, reason, err := rejectCoreSimplicityPreActivation(parsedTx, policyUtxos, m.chainID, nextHeight, policy.RotationProvider)
-		if err != nil {
-			return nil, nil, selectRelayDisposition(txAdmitRejected(err.Error()), relayDispositionForSimplicityPreActivationOutcome(reject, policy.RotationProvider))
-		}
-		if reject {
-			return nil, nil, selectRelayDisposition(txAdmitRejected(reason), relayDispositionForSimplicityPreActivationOutcome(true, policy.RotationProvider))
-		}
+	if err := m.rejectSimplicityPreActivationLane(parsedTx, policyUtxos, nextHeight, policy); err != nil {
+		return nil, nil, 0, err
 	}
 	checked, err := consensus.CheckTransactionWithOwnedUtxoSetAndValidationContext(
 		txBytes,
@@ -167,7 +143,7 @@ func (m *Mempool) checkTransactionWithSnapshot(txBytes []byte, snapshot *chainSt
 		// spendable at a later height and stays retryable; every other
 		// consensus failure is stable terminal invalidity of these exact bytes
 		// unless its typed cause or untrusted native-suite policy selects otherwise.
-		return nil, nil, selectRelayDisposition(txAdmitRejected(err.Error()), relayDispositionForConsensusError(err, policy))
+		return nil, nil, 0, selectRelayDisposition(txAdmitRejected(err.Error()), relayDispositionForConsensusError(err, policy))
 	}
 	if err := m.applyPolicyAgainstState(checked, nextHeight, policyUtxos, policy); err != nil {
 		// Constructor-frozen, context-bound static policy: anchor outputs, the
@@ -175,8 +151,24 @@ func (m *Mempool) checkTransactionWithSnapshot(txBytes []byte, snapshot *chainSt
 		// pre-activation. The one state-availability outcome this fan-out can
 		// produce — an undetermined CORE_SIMPLICITY deployment state — is typed,
 		// and is UNAVAILABLE rather than stable terminal.
-		return nil, nil, selectRelayDisposition(txAdmitRejected(err.Error()), relayDispositionForPolicyError(err))
+		return nil, nil, 0, selectRelayDisposition(txAdmitRejected(err.Error()), relayDispositionForPolicyError(err))
+	}
+	stateDelta, err := standardAdmissionStateDelta(checked, policyUtxos)
+	if err != nil {
+		return nil, nil, 0, err
 	}
 	inputs := extractTxInputs(checked)
-	return checked, inputs, nil
+	return checked, inputs, stateDelta, nil
+}
+
+// standardAdmissionStateDelta computes signed logical state growth for STANDARD entries from pre-spend inputs (RUBIN_MEMPOOL_POLICY.md Sections 5 and 10).
+func standardAdmissionStateDelta(checked *consensus.CheckedTransaction, policyUtxos map[consensus.Outpoint]consensus.UtxoEntry) (int64, error) {
+	if checked.Tx.TxKind != 0x00 {
+		return 0, nil
+	}
+	stateDelta, err := standardMemberStateDelta(checked.Tx, policyUtxos)
+	if err != nil {
+		return 0, selectRelayDisposition(txAdmitRejected(err.Error()), RelayAdmissionInternal)
+	}
+	return stateDelta, nil
 }

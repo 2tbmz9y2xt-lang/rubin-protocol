@@ -49,6 +49,7 @@ type mempoolEntry struct {
 	// consensus derived. weight stays u64 per the policy contract.
 	fee          consensus.Uint128
 	weight       uint64
+	stateDelta   int64
 	size         int
 	admissionSeq uint64
 	source       mempoolTxSource
@@ -714,7 +715,7 @@ func (m *Mempool) addTxWithSource(txBytes []byte, source mempoolTxSource, probe 
 	//     tx correctly rejected against the current rolling floor;
 	//     never admits below the live congestion-control level.
 	snappedFloor := m.CurrentMinFeeRateSnapshot()
-	checked, inputs, err := m.checkTransactionWithSnapshot(txBytes, snapshot, policy, snappedFloor, probe)
+	checked, inputs, stateDelta, err := m.checkTransactionWithSnapshot(txBytes, snapshot, policy, snappedFloor, probe)
 	if err != nil {
 		return err
 	}
@@ -722,7 +723,7 @@ func (m *Mempool) addTxWithSource(txBytes []byte, source mempoolTxSource, probe 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	entry := newMempoolEntry(checked, inputs, source)
+	entry := newMempoolEntry(checked, inputs, stateDelta, source)
 	if err := m.rejectNonStandardKindLocked(entry, checked.Tx.TxKind); err != nil {
 		return err
 	}

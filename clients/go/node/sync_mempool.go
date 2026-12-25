@@ -137,6 +137,7 @@ func cloneMempoolEntry(entry *mempoolEntry) mempoolEntry {
 		token:        entry.token,
 		fee:          entry.fee,
 		weight:       entry.weight,
+		stateDelta:   entry.stateDelta,
 		size:         entry.size,
 		admissionSeq: entry.admissionSeq,
 		source:       entry.source,
@@ -805,13 +806,14 @@ type canonicalMempoolEntryFields struct {
 	token        PendingOutpointToken
 	fee          consensus.Uint128
 	weight       uint64
+	stateDelta   int64
 	size         int
 	admissionSeq uint64
 	source       mempoolTxSource
 }
 
 func canonicalMempoolEntryFieldsOf(entry mempoolEntry) canonicalMempoolEntryFields {
-	return canonicalMempoolEntryFields{entry.txid, entry.wtxid, entry.token, entry.fee, entry.weight, entry.size, entry.admissionSeq, entry.source}
+	return canonicalMempoolEntryFields{entry.txid, entry.wtxid, entry.token, entry.fee, entry.weight, entry.stateDelta, entry.size, entry.admissionSeq, entry.source}
 }
 
 func sameMempoolEntry(live *mempoolEntry, snapshot mempoolEntry) bool {
