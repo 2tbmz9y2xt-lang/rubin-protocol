@@ -2947,9 +2947,6 @@ func TestRunRPCBindReadyEndpointReportsLifecycle(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	t.Cleanup(func() {
-		_ = cmd.Process.Kill()
-	})
 
 	rpcAddrCh := make(chan string, 1)
 	runningCh := make(chan struct{})
@@ -2957,6 +2954,7 @@ func TestRunRPCBindReadyEndpointReportsLifecycle(t *testing.T) {
 	var stdoutMu sync.Mutex
 	var stdoutBuf bytes.Buffer
 	scanDone := make(chan struct{})
+	var scanErr error
 	go func() {
 		defer close(scanDone)
 		scanner := bufio.NewScanner(stdoutPipe)
@@ -2983,7 +2981,17 @@ func TestRunRPCBindReadyEndpointReportsLifecycle(t *testing.T) {
 				stoppedClosed = true
 			}
 		}
+		scanErr = scanner.Err()
 	}()
+	reaped := false
+	t.Cleanup(func() {
+		if !reaped {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			reaped = true
+		}
+		<-scanDone
+	})
 
 	var rpcAddr string
 	select {
@@ -3028,14 +3036,34 @@ func TestRunRPCBindReadyEndpointReportsLifecycle(t *testing.T) {
 	if err := cmd.Process.Signal(syscall.SIGINT); err != nil {
 		t.Fatalf("Signal(SIGINT): %v", err)
 	}
-	if err := cmd.Wait(); err != nil {
+	// Drain StdoutPipe to EOF before Wait: os/exec.(*Cmd).Wait closes the
+	// pipe read end upon child exit.
+	scanTimer := time.NewTimer(20 * time.Second)
+	defer scanTimer.Stop()
+	select {
+	case <-scanDone:
+	case <-scanTimer.C:
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		reaped = true
+		<-scanDone
+		stdoutMu.Lock()
+		dump := stdoutBuf.String()
+		stdoutMu.Unlock()
+		t.Fatalf("timeout waiting for child stdout EOF after SIGINT; stdout=%q", dump)
+	}
+	if scanErr != nil {
+		t.Fatalf("scan child stdout: %v", scanErr)
+	}
+	err = cmd.Wait()
+	reaped = true
+	if err != nil {
 		ee := new(exec.ExitError)
 		if errors.As(err, &ee) {
 			t.Fatalf("child exit=%d, want 0", ee.ExitCode())
 		}
 		t.Fatalf("Wait: %v", err)
 	}
-	<-scanDone
 	select {
 	case <-stoppedCh:
 	default:
