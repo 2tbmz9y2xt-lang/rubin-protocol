@@ -6980,6 +6980,21 @@ func TestMempoolMissingInputRejectsWithoutStateDeltaPublication(t *testing.T) {
 	if mp.Len() != 0 || lastSeq != 0 || outpointCount != 0 || claimCount != 0 || highWater != 0 {
 		t.Fatalf("post-rejection pool state len=%d seq=%d owner=(%d/%d/%d), want zero", mp.Len(), lastSeq, outpointCount, claimCount, highWater)
 	}
+	_, txidI, rawI := buildSignedConsolidationTransfer(t, st, outpoints, fromKey, fromAddr, toAddr, 15_052)
+	_, parsedTxidI, wtxidI, consumedI, err := consensus.ParseTx(rawI)
+	if err != nil || consumedI != len(rawI) || parsedTxidI != txidI {
+		t.Fatalf("ParseTx consolidation transfer: consumed=%d len=%d err=%v", consumedI, len(rawI), err)
+	}
+	nextRes := mp.AddRemoteTxForRelay(rawI, nil)
+	if nextRes.Err != nil || nextRes.Disposition != RelayAdmissionRetained || nextRes.TxID != txidI || nextRes.WTxID != wtxidI {
+		t.Fatalf("AddRemoteTxForRelay consolidation after missing input=%+v, want RETAINED for %x/%x", nextRes, txidI, wtxidI)
+	}
+	requireCompactStandardPresent(t, mp, txidI, wtxidI, rawI, 14_601)
+	nextEntry, _ := residentClaim(t, mp, txidI)
+	if nextEntry.stateDelta != -89 || nextEntry.admissionSeq != 1 || nextEntry.source != mempoolTxSourceRemote {
+		t.Fatalf("post-rejection resident delta=%d seq=%d source=%v, want -89/1/remote", nextEntry.stateDelta, nextEntry.admissionSeq, nextEntry.source)
+	}
+	assertFinalizedOwnerTokenOnInputs(t, mp, txidI, nextEntry.token, []consensus.Outpoint{outpoints[1], outpoints[2]})
 }
 
 func TestMempoolStandardAdmissionStateDeltaHelper(t *testing.T) {

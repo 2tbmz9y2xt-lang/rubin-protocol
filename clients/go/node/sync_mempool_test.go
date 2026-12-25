@@ -1772,4 +1772,13 @@ func TestCanonicalMOPlanLiveEntryStateDeltaMismatch(t *testing.T) {
 		t.Fatalf("live image changed after validateCanonicalMempoolLiveEntryLocked mismatch")
 	}
 	assertCanonicalPlanRejectsStateDeltaMismatch(t, f, txid, wtxid, raw, wantMsg)
+	if _, ok := f.mp.AdmissionContextForRelay(); !ok {
+		t.Fatal("AdmissionContextForRelay unavailable after rejected canonical plan")
+	}
+	mustCanonicalMO(t, "applyCoinbase after rejected plan", f.applyCoinbase(t))
+	requireCompactStandardPresent(t, f.mp, txid, wtxid, raw, 7_421)
+	afterEntry, afterClaim := residentClaim(t, f.mp, txid)
+	if afterEntry.stateDelta != 178 || afterEntry.admissionSeq != 1 || afterEntry.token != origToken || afterClaim == nil || !afterClaim.finalized || afterClaim.token != origToken {
+		t.Fatalf("post-connect survivor after rejected plan delta=%d seq=%d token=%d claim=%+v, want 178/1 and unchanged finalized token %d", afterEntry.stateDelta, afterEntry.admissionSeq, afterEntry.token.seq, afterClaim, origToken.seq)
+	}
 }
