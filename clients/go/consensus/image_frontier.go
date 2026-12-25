@@ -13,6 +13,7 @@ import (
 
 var (
 	imageAllFFKey                   = [36]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
+	imageEmptyRoot                  = sha3.Sum256([]byte(canonicalUTXOEmptyDomain))
 	errImageEntryEncoding           = errors.New("invalid IMAGE state entry encoding")
 	errImageEntrySemantics          = errors.New("invalid IMAGE entry semantics")
 	errImageEntryUnavailableContext = errors.New("unavailable historical context for IMAGE entry")
@@ -122,8 +123,17 @@ func validImageRightEdgeSlice(lastKey [36]byte, edges []UTXOImageEdge) bool {
 	return true
 }
 
+// possibleImageSize refuses the totals between the least and the greatest one that so many entries cannot have: one entry has neither 309 nor 310 bytes, and
+// no entry is one or two bytes below the greatest length (RUBIN_CONSENSUS_STATE_MACHINE.md Section 2.5).
+func possibleImageSize(entries, size uint64) bool {
+	if entries == 1 && (size == 309 || size == 310) {
+		return false
+	}
+	return size/maxLogicalStateEntryBytes+1 != entries || size%maxLogicalStateEntryBytes < maxLogicalStateEntryBytes-2
+}
+
 func validImageFrontierState(entryCount, logicalBytes uint64, lastKey *[36]byte, state ImageFrontierStateV1) bool {
-	if logicalBytes >= logicalStateValidTotalLimit || !validLogicalStateResidualEnvelope(logicalBytes, entryCount) {
+	if logicalBytes >= logicalStateValidTotalLimit || !validLogicalStateResidualEnvelope(logicalBytes, entryCount) || !possibleImageSize(entryCount, logicalBytes) {
 		return false
 	}
 	if entryCount == 0 {
@@ -148,11 +158,11 @@ func validImageCheckpointFrontier(cp ImageCheckpointV1) bool {
 		return false
 	}
 	if cp.EntryCount == 0 {
-		return !cp.Terminal || cp.OriginalSourceIntent.Base.UTXORoot == sha3.Sum256([]byte(canonicalUTXOEmptyDomain))
+		return !cp.Terminal || cp.OriginalSourceIntent.Base.UTXORoot == imageEmptyRoot
 	}
 	f := ImageFrontierV1{hasEntry: true, lastKey: *cp.LastKey, leafDigest: cp.Frontier.LeafDigest, levels: cp.Frontier.Levels}
 	root, _ := f.RootWithRightEdge(cp.RightEdge)
-	return root == cp.OriginalSourceIntent.Base.UTXORoot
+	return root == cp.OriginalSourceIntent.Base.UTXORoot && root != imageEmptyRoot
 }
 
 func validImageRightEdge(cp ImageCheckpointV1) bool {
@@ -299,7 +309,7 @@ func cloneFrontierLevels(levels []ImageFrontierLevelV1) []ImageFrontierLevelV1 {
 
 func cloneTreeChild(c mdbx.TreeChildV1) *mdbx.TreeChildV1 { return &c }
 
-// RestoreImageFrontierV1 reconstructs a streaming frontier from checkpoint state after verifying ordering, prefix, and depth invariants.
+// RestoreImageFrontierV1 reconstructs a streaming frontier from checkpoint state after verifying count, size, ordering, prefix, and depth invariants.
 func RestoreImageFrontierV1(entryCount, logicalBytes uint64, lastKey *[36]byte, state ImageFrontierStateV1) (*ImageFrontierV1, error) {
 	if !validImageFrontierState(entryCount, logicalBytes, lastKey, state) {
 		return nil, errImageFrontierInvalid

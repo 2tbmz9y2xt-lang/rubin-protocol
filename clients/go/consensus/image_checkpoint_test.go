@@ -350,6 +350,96 @@ func TestImageCheckpointCodecAndValidation(t *testing.T) {
 	badCP("!tFFEdge", partialTermFF, func(c *ImageCheckpointV1) { c.Terminal, c.RightEdge = false, partialRich.RightEdge })
 }
 
+// assertStoredCheckpoint requires want from the encoder for cp and from the decoder for raw. An accepted cp has exactly the bytes raw, a refused one no result.
+func assertStoredCheckpoint(t *testing.T, cp ImageCheckpointV1, raw []byte, want error) {
+	t.Helper()
+	enc, err := cp.Encode()
+	dec, decErr := DecodeImageCheckpointV1(raw)
+	if any(err) != any(want) || any(decErr) != any(want) {
+		t.Fatalf("encoded with %v and decoded with %v, want %v", err, decErr, want)
+	}
+	if want != nil {
+		raw, cp = nil, ImageCheckpointV1{}
+	}
+	again, err := dec.Encode()
+	if !allImageChecks(bytes.Equal(enc, raw), bytes.Equal(again, raw), reflect.DeepEqual(dec, cp)) {
+		t.Fatalf("round trip = (%x, %x, %+v, %v), want %x", enc, again, dec, err, raw)
+	}
+}
+
+func TestImageCheckpointEntryTotals(t *testing.T) {
+	intent := testValidImageSourceIntent(mdbx.StorageProfilePrunedV1, false, ImageReplacementNoneV1)
+	for _, tc := range []struct {
+		data []int // the length of the covenant data of each entry
+		size uint64
+		want error
+	}{
+		{[]int{252}, 308, nil},
+		{[]int{252}, 309, errImageCheckpointInvalid},
+		{[]int{253}, 310, errImageCheckpointInvalid},
+		{[]int{253}, 311, nil},
+		{[]int{65_535}, 65_593, nil},
+		{[]int{65_535}, 65_594, errImageCheckpointInvalid},
+		{[]int{65_536}, 65_595, errImageCheckpointInvalid},
+		{[]int{65_536}, 65_596, nil},
+		{[]int{65_536, 65_536, 65_536, 65_535}, 262_381, nil},
+		{[]int{65_536, 65_536, 65_536, 65_535}, 262_382, errImageCheckpointInvalid},
+		{[]int{65_536, 65_536, 65_536, 65_536}, 262_383, errImageCheckpointInvalid},
+		{[]int{65_536, 65_536, 65_536, 65_536}, 262_384, nil},
+	} {
+		t.Run(fmt.Sprintf("%d_entries_of_%d_bytes", len(tc.data), tc.size), func(t *testing.T) {
+			rows, entries := map[Outpoint]UtxoEntry{}, make([]UTXOImageEntry, len(tc.data))
+			for i, n := range tc.data {
+				entries[i] = testImageEntryAt([]byte{0x00, 0x40, 0x80, 0xa0}[i], 0, n)
+				rows[entries[i].Outpoint] = entries[i].Entry
+			}
+			cp := testBuildStreamCP(t, intent, entries, nil, canonicalUTXORoot(rows), mdbx.TreeProgressPartialV1, true, nil)
+			raw, err := cp.Encode()
+			if err != nil || (cp.LogicalBytes == tc.size) != (tc.want == nil) {
+				t.Fatalf("checkpoint at its own total of %d bytes: %v", cp.LogicalBytes, err)
+			}
+			cp.LogicalBytes = tc.size
+			binary.BigEndian.PutUint64(raw[539:547], tc.size)
+			assertStoredCheckpoint(t, cp, raw, tc.want)
+		})
+	}
+}
+
+func TestImageCheckpointEmptyRootBesideEntry(t *testing.T) {
+	intent := testValidImageSourceIntent(mdbx.StorageProfilePrunedV1, false, ImageReplacementNoneV1)
+	empty := initial148Array(t, "0a978e2cf0e03934b2ec7c369b301f8f3a687aed501227a7af76730a8e64f8bb")
+	entry, next := []UTXOImageEntry{testP2PKEntry(Outpoint{}, SUITE_ID_ML_DSA_87, 10, 1, false)}, testP2PKEntry(Outpoint{Txid: [32]byte{0x80}}, SUITE_ID_ML_DSA_87, 10, 1, false)
+	t.Run("root", func(t *testing.T) {
+		leaf := canonicalUTXOLeafHash(entry[0].Outpoint, entry[0].Entry)
+		cp := testBuildStreamCP(t, intent, entry, nil, leaf, mdbx.TreeProgressPartialV1, true, nil)
+		raw, err := cp.Encode()
+		if err != nil || bytes.Count(raw, leaf[:]) != 2 {
+			t.Fatalf("checkpoint of the entry = (%x, %v)", raw, err)
+		}
+		assertStoredCheckpoint(t, cp, raw, nil)
+		cp.Frontier.LeafDigest, cp.OriginalSourceIntent.Base.UTXORoot = empty, empty
+		assertStoredCheckpoint(t, cp, bytes.ReplaceAll(raw, leaf[:], empty[:]), errImageCheckpointInvalid)
+	})
+	t.Run("leaf_below_another_root", func(t *testing.T) {
+		edge := []UTXOImageEdge{{Depth: 0, Hash: canonicalUTXOLeafHash(next.Outpoint, next.Entry)}}
+		root := canonicalUTXOBranchHash(0, ImageRoutingKey(entry[0].Outpoint), empty, edge[0].Hash)
+		cp := testBuildStreamCP(t, intent, entry, edge, root, mdbx.TreeProgressPartialV1, false, nil)
+		cp.Frontier.LeafDigest = empty
+		raw, err := cp.Encode()
+		if err != nil || bytes.Count(raw, empty[:]) != 1 {
+			t.Fatalf("checkpoint with the leaf = (%x, %v)", raw, err)
+		}
+		assertStoredCheckpoint(t, cp, raw, nil)
+		f, err := RestoreImageFrontierV1(cp.EntryCount, cp.LogicalBytes, cp.LastKey, cp.Frontier)
+		if err != nil || !reflect.DeepEqual(f.State(), cp.Frontier) {
+			t.Fatalf("restored frontier = (%+v, %v)", f, err)
+		}
+		if got, err := f.RootWithRightEdge(edge); err != nil || got != root {
+			t.Fatalf("root of the restored frontier = (%x, %v), want %x", got, err, root)
+		}
+	})
+}
+
 func TestImageAuthorityEnvelopeAndClassification(t *testing.T) {
 	first, repIntent := testValidImageSourceIntent(mdbx.StorageProfilePrunedV1, false, ImageReplacementNoneV1), testValidImageSourceIntent(mdbx.StorageProfilePrunedV1, true, ImageReplacementEconomyV1)
 	cp, repCP := testValidCheckpoint(first, mdbx.TreeProgressPartialV1, false, nil), testValidCheckpoint(repIntent, mdbx.TreeProgressPartialV1, false, nil)
