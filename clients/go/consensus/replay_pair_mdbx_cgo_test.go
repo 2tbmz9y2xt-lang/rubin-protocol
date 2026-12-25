@@ -58,17 +58,18 @@ func rpNew(t *testing.T, target uint64, body uint8, undo mdbx.TreeUndoEffectV1) 
 	t.Helper()
 	w := btNew(t)
 	in, _ := icbGenesisInputV1(t, -1)
+	in.Generation = 3
 	a := mdbx.TreeAuthorityV1{Authority: mdbx.StorageAuthorityV1{
-		Version: 1, ActiveProfile: 1, ActiveGenerationID: 3, NextGenerationID: 5,
+		Version: 1, ActiveProfile: 1, ActiveGenerationID: 1, NextGenerationID: 5,
 		Phase: 3, Lifecycle: 2, Replay: &mdbx.ReplayV1{
-			TargetProfile: 2, TargetGenerationID: 1,
+			TargetProfile: 2, TargetGenerationID: 3,
 			Target: mdbx.RecoveryTargetV1{
 				ChainID: in.ChainID, GenesisHash: in.Endpoint.BlockHash,
 				TipHeight: target, TipHash: [32]byte{9}, CumulativeChainwork: [40]byte{39: 99},
 			},
 			Cursor: mdbx.ReplayCursorV1{Kind: 1},
 		},
-	}, LagGenerationID: 4, TargetLagGenerationID: 2, SourceKind: 1}
+	}, LagGenerationID: 2, TargetLagGenerationID: 4, SourceKind: 1}
 	if body == 3 || undo == mdbx.UndoCompareV1 || undo == mdbx.UndoCompareDeleteV1 {
 		a.Authority.Replay.TargetProfile = mdbx.StorageProfilePrunedV1
 	}
@@ -76,7 +77,9 @@ func rpNew(t *testing.T, target uint64, body uint8, undo mdbx.TreeUndoEffectV1) 
 	logicalMDBXAssert(t, err == nil, "replay authority encoding: %v", err)
 	m := btMutation(0, []byte{2}, encoded)
 	m.BeforePresent = true
-	w.pair(t, m)
+	// The target roles start from the same empty PRE_GENESIS binding as generation 1.
+	empty := rtImageRow(t, w, btMeta(0x11, 1))
+	w.pair(t, m, btMutation(0, btMeta(0x10, 3), make([]byte, 16)), btMutation(0, btMeta(0x10, 4), make([]byte, 16)), btMutation(0, btMeta(0x11, 3), empty), btMutation(0, btMeta(0x11, 4), empty))
 	c := &rpCase{w: w, in: in, request: replayPairRequestV1{Authority: a, Database: [32]byte{7}, Endpoint: in.Endpoint, Raw: in.Raw}, rows: replayPairRowsV1{BodyKind: body, Undo: undo}, store: rpStore{store: w.s}}
 	if body == 2 {
 		w.pair(t, btMutation(3, in.Endpoint.BlockHash[:], in.Raw[:148]), btMutation(4, in.Endpoint.BlockHash[:], in.Raw))
@@ -221,7 +224,7 @@ func TestReplayPairRequestFreezeV1(t *testing.T) {
 	}, c.inputs)
 	logicalMDBXAssert(t, got.Truth == 2 && got.Stage == 3 && got.Err == nil && c.current == 1 && c.lag == 1 && c.store.calls == 1, "returned request not frozen after one preparation: %+v", got)
 	c.w.reopen(t)
-	for _, generation := range []uint64{1, 2} {
+	for _, generation := range []uint64{3, 4} {
 		key, _ := mdbx.HeightKey(generation, 0)
 		c.w.read(t, 2, key, mdbx.ChainValue(c.in.Endpoint.BlockHash, [32]byte{}, c.in.Endpoint.CumulativeChainwork))
 	}
@@ -241,7 +244,7 @@ func rpAssertPlan(t *testing.T, c *rpCase, op mdbx.TreeOperationV1, count int) {
 		if i == 1 {
 			kind, undo = mdbx.TreeKindLagForwardV1, mdbx.UndoTransientV1
 		}
-		logicalMDBXAssert(t, p.Kind == kind && p.Undo == undo && p.Generation == uint64(i+1) && p.Height == c.in.Height && p.Block == c.in.Endpoint.BlockHash && p.Endpoint == c.in.Endpoint, "role%d exact primitive kind/undo/generation/endpoint", i)
+		logicalMDBXAssert(t, p.Kind == kind && p.Undo == undo && p.Generation == uint64(i+3) && p.Height == c.in.Height && p.Block == c.in.Endpoint.BlockHash && p.Endpoint == c.in.Endpoint, "role%d exact primitive kind/undo/generation/endpoint", i)
 		source := p.Source.(*blockTreeSourceV1)
 		v := c.result.effect.Primitive
 		logicalMDBXAssert(t, v.Kind == mdbx.TreeKindDirectApplyV1 && p.Source != v.Source && source.coverage.BlockMeta == v.Coverage.BlockMeta && p.Coverage.BodyKind == c.rows.BodyKind, "F2 independent producer metadata/body equality")
@@ -279,16 +282,16 @@ func rpGenesisState(t *testing.T, c *rpCase, paired bool) {
 			rows[Outpoint{Txid: id, Vout: uint32(i)}] = btEntry(output.Value, output.CovenantType, output.CovenantData, 0, true)
 		}
 	}
-	btState(t, c.w, 1, c.in.Endpoint, rows)
+	btState(t, c.w, 3, c.in.Endpoint, rows)
 	r := btRequest(c.in.Raw, 0)
-	r.Endpoint = c.in.Endpoint
+	r.Generation, r.Endpoint = 3, c.in.Endpoint
 	btIndexes(t, c.w, r, true)
 	if paired {
-		btState(t, c.w, 2, c.in.Endpoint, rows)
-		r.Generation = 2
+		btState(t, c.w, 4, c.in.Endpoint, rows)
+		r.Generation = 4
 		btIndexes(t, c.w, r, true)
 	} else {
-		btState(t, c.w, 2, mdbx.TreeEndpointV1{}, map[Outpoint]UtxoEntry{})
+		btState(t, c.w, 4, mdbx.TreeEndpointV1{}, map[Outpoint]UtxoEntry{})
 	}
 	err = c.w.s.View(func(r *mdbx.Reader) error {
 		a, present, readErr := r.ReadTreeAuthorityV1()
@@ -332,6 +335,7 @@ func TestReplayPairCurrentRefusal(t *testing.T) {
 			c := rpNew(t, 15840, 1, mdbx.UndoTransientV1)
 			if name == "validation" {
 				c.in, _ = icbGenesisInputV1(t, 0)
+				c.in.Generation = 3
 				c.request.Raw, c.request.Endpoint = c.in.Raw, c.in.Endpoint
 			}
 			before := bytes.Clone(c.in.Raw)
@@ -376,8 +380,8 @@ func TestReplayPairCurrentRefusal(t *testing.T) {
 				logicalMDBXAssert(t, c.current == 1 && c.result == nil && c.validation.attempted && any(c.validation.validationErr) == any(got.Err) && c.validation.required.derived, "actual CURRENT validator refusal reaches composer")
 			}
 			logicalMDBXAssert(t, bytes.Equal(c.request.Raw, before) && bytes.Equal(c.in.Raw, before), "refusal changed caller Raw")
-			btState(t, c.w, 1, mdbx.TreeEndpointV1{}, map[Outpoint]UtxoEntry{})
-			btState(t, c.w, 2, mdbx.TreeEndpointV1{}, map[Outpoint]UtxoEntry{})
+			btState(t, c.w, 3, mdbx.TreeEndpointV1{}, map[Outpoint]UtxoEntry{})
+			btState(t, c.w, 4, mdbx.TreeEndpointV1{}, map[Outpoint]UtxoEntry{})
 			rpFollowing(t, c.w)
 		})
 	}
@@ -466,8 +470,8 @@ func TestReplayPairLagInputs(t *testing.T) {
 				var local *logicalStateFailure
 				logicalMDBXAssert(t, errors.As(got.Err, &local), "sticky typed LAG use-count refusal: %T", got.Err)
 			}
-			btState(t, c.w, 1, mdbx.TreeEndpointV1{}, map[Outpoint]UtxoEntry{})
-			btState(t, c.w, 2, mdbx.TreeEndpointV1{}, map[Outpoint]UtxoEntry{})
+			btState(t, c.w, 3, mdbx.TreeEndpointV1{}, map[Outpoint]UtxoEntry{})
+			btState(t, c.w, 4, mdbx.TreeEndpointV1{}, map[Outpoint]UtxoEntry{})
 			rpFollowing(t, c.w)
 		})
 	}
@@ -509,6 +513,6 @@ func TestReplayPairNativeShape(t *testing.T) {
 	got := c.run(t, nil, c.inputs)
 	var engine *mdbx.EngineError
 	logicalMDBXAssert(t, got.Truth == 1 && got.Stage == 1 && got.Index == -1 && errors.As(got.Err, &engine) && engine.Diagnostic == "invalid Update Batch", "native refuses LAG at index0: %+v", got)
-	btState(t, c.w, 1, mdbx.TreeEndpointV1{}, map[Outpoint]UtxoEntry{})
-	btState(t, c.w, 2, mdbx.TreeEndpointV1{}, map[Outpoint]UtxoEntry{})
+	btState(t, c.w, 3, mdbx.TreeEndpointV1{}, map[Outpoint]UtxoEntry{})
+	btState(t, c.w, 4, mdbx.TreeEndpointV1{}, map[Outpoint]UtxoEntry{})
 }

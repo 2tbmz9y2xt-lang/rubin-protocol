@@ -22,7 +22,7 @@ import (
 
 func TestTreeImageRetryChunkFixturePostCloneRevalidateV1(t *testing.T) {
 	oldRetry, oldChunk := tircRetryOld(5), tircChunkOld()
-	badEnv := tircEncode(t, tircMut(oldChunk, func(a *TreeAuthorityV1) { a.Authority.NextGenerationID = 8 }))
+	badEnv := tircEncode(t, tircMut(oldChunk, treeNextTargetPair))
 	retrySwap := tircEncode(t, tircMut(oldChunk, func(a *TreeAuthorityV1) { a.Progress.Payload = []byte("p1") }))
 	chunkSwap := tircEncode(t, tircMut(oldChunk, func(a *TreeAuthorityV1) { a.Progress.Payload = []byte("c3") }))
 	for _, tc := range []struct {

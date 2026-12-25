@@ -1330,6 +1330,14 @@ func testHistoryDamagedControls(t *testing.T, pruned, archive *historyStored) {
 		return func(t *testing.T, w *historyTestWorld) { dropHistoryRow(t, w, 0, []byte{key}) }
 	}
 	flip := func(raw []byte) []byte { raw[len(raw)-1] ^= 1; return raw }
+	gap := func(raw []byte) []byte { // next ID 6 above the target pair 3 and 4, and a size that six entries cannot have
+		tree, err := mdbx.DecodeTreeAuthorityV1(raw)
+		logicalMDBXAssert(t, err == nil && binary.BigEndian.Uint64(raw[48:]) == 5, "authority before the damage: %v %x", err, raw)
+		historySized(393_575)(&tree)
+		raw = logicalMDBXMust(tree.Encode())
+		raw[55] = 6
+		return raw
+	}
 	for _, tc := range []struct {
 		name   string
 		damage func(*testing.T, *historyTestWorld)
@@ -1350,6 +1358,7 @@ func testHistoryDamagedControls(t *testing.T, pruned, archive *historyStored) {
 		{"no_authority", drop(2), 2, 4, "missing row"},
 		{"short_authority", seed(2, func(raw []byte) []byte { return raw[:len(raw)-1] }), 2, 4, "tree authority"},
 		{"empty_authority", seed(2, func([]byte) []byte { return []byte{} }), 2, 4, "tree authority"},
+		{"next_above_pair", seed(2, gap), 2, 4, "tree authority"},
 	} {
 		for name, stored := range map[string]*historyStored{"pruned": pruned, "archive": archive} {
 			t.Run(tc.name+"/"+name, func(t *testing.T) {

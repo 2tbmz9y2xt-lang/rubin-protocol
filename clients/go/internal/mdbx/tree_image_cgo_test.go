@@ -1765,7 +1765,7 @@ func TestTreeImageReservationV1(t *testing.T) {
 	})
 
 	t.Run("pre-funding ordering", func(t *testing.T) {
-		badEnv := tiFirstInstallAuthority(t, func(a *TreeAuthorityV1) { a.Authority.NextGenerationID = 6 })
+		badEnv := tiFirstInstallAuthority(t, treeNextTargetPair)
 		for _, row := range []struct {
 			name    string
 			present bool
@@ -2120,7 +2120,7 @@ func tiCloneFundingV1(t *testing.T) {
 func tiRefusedCloneMatrixV1(t *testing.T) {
 	authPruned := tiQualified(t, StorageProfilePrunedV1)
 	authMax := tiMaxSizedFirstInstallAuthority(t)
-	badEnvMax := tiAuthoritySized(t, MaxMetadataBytes, func(a *TreeAuthorityV1) { a.Authority.NextGenerationID = 6 })
+	badEnvMax := tiAuthoritySized(t, MaxMetadataBytes, treeNextTargetPair)
 	for _, row := range []struct {
 		name      string
 		closeHold bool

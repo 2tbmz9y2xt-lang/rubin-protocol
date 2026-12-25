@@ -1559,7 +1559,7 @@ func TestTreeImageTruthV1(t *testing.T) {
 			t.Fatal("expected unique PRUNED progress payload")
 		}
 		progressEnd := bytes.Index(authPruned, progress) + len(progress)
-		badEnv := tiAuthoritySized(t, len(authPruned), func(a *TreeAuthorityV1) { a.Authority.NextGenerationID = 6 })
+		badEnv := tiAuthoritySized(t, len(authPruned), treeNextTargetPair)
 		for _, row := range []struct {
 			name   string
 			mutate func([]byte)
@@ -3244,7 +3244,7 @@ func TestTreeImageEntryRetainedTargetV1(t *testing.T) {
 			case "zero-genesis":
 				target.GenesisHash = [32]byte{}
 			case "outer-sequence":
-				a.Authority.NextGenerationID++
+				treeNextTargetPair(&a)
 			case "unchanged":
 			default:
 				tiChangeRetainedIntentV1(t, &a, field)

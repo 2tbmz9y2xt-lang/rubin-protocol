@@ -88,6 +88,15 @@ func tiLawStream(t *testing.T, dbID, chainID, genesisHash [32]byte) [6]treeImage
 	}
 }
 
+// treeNextTargetPair moves the target pair and the next ID of a REPLAY row one ID up.
+func treeNextTargetPair(a *TreeAuthorityV1) {
+	replay := *a.Authority.Replay
+	replay.TargetGenerationID++
+	a.Authority.Replay = &replay
+	a.TargetLagGenerationID++
+	a.Authority.NextGenerationID++
+}
+
 type tiEnvelopeRejectionRow struct {
 	name string
 	raw  []byte
@@ -97,27 +106,9 @@ func tiEnvelopeRejectionRows(t *testing.T) []tiEnvelopeRejectionRow {
 	t.Helper()
 	branch := &InvalidBranchV1{FirstInvalidHeight: 1, ExactConsensusError: []byte("BLOCK_ERR_PARSE")}
 	return []tiEnvelopeRejectionRow{
-		{"next generation 6", tiFirstInstallAuthority(t, func(a *TreeAuthorityV1) { a.Authority.NextGenerationID = 6 })},
-		{"swapped roles 3 4 1 2", tiFirstInstallAuthority(t, func(a *TreeAuthorityV1) {
-			a.Authority.ActiveGenerationID, a.LagGenerationID, a.Authority.Replay.TargetGenerationID, a.TargetLagGenerationID = 3, 4, 1, 2
-		})},
+		{"target pair 4 5 and next 6", tiFirstInstallAuthority(t, treeNextTargetPair)},
 		{"swapped active and lag roles 2 1 3 4", tiFirstInstallAuthority(t, func(a *TreeAuthorityV1) {
 			a.Authority.ActiveGenerationID, a.LagGenerationID = 2, 1
-		})},
-		{"swapped active and target roles 3 2 1 4", tiFirstInstallAuthority(t, func(a *TreeAuthorityV1) {
-			a.Authority.ActiveGenerationID, a.Authority.Replay.TargetGenerationID = 3, 1
-		})},
-		{"swapped active and target lag roles 4 2 3 1", tiFirstInstallAuthority(t, func(a *TreeAuthorityV1) {
-			a.Authority.ActiveGenerationID, a.TargetLagGenerationID = 4, 1
-		})},
-		{"swapped target lag roles 1 4 3 2", tiFirstInstallAuthority(t, func(a *TreeAuthorityV1) {
-			a.LagGenerationID, a.TargetLagGenerationID = 4, 2
-		})},
-		{"swapped target roles 1 2 4 3", tiFirstInstallAuthority(t, func(a *TreeAuthorityV1) {
-			a.Authority.Replay.TargetGenerationID, a.TargetLagGenerationID = 4, 3
-		})},
-		{"swapped lag and target 1 3 2 4", tiFirstInstallAuthority(t, func(a *TreeAuthorityV1) {
-			a.LagGenerationID, a.Authority.Replay.TargetGenerationID = 3, 2
 		})},
 		{"pruned B 0 U 100", tiFirstInstallAuthority(t, func(a *TreeAuthorityV1) { a.Authority.U = 100 })},
 		{"pruned B 720 U 14400", tiFirstInstallAuthority(t, func(a *TreeAuthorityV1) { a.Authority.B, a.Authority.U = 720, 14400 })},
@@ -286,6 +277,14 @@ func TestTreeImageLawV1(t *testing.T) {
 	t.Run("envelope refusal", func(t *testing.T) {
 		if treeImageAdmitEnvelopeV1(TreeAuthorityV1{}) {
 			t.Fatal("zero Authority admitted")
+		}
+		if !treeImageAdmitEnvelopeV1(treeReplayRow(TreeSourceImageV1, [5]uint64{1, 2, 3, 4, 5})) {
+			t.Fatal("first-install IDs refused")
+		}
+		for _, ids := range [][5]uint64{{1, 2, 3, 4, 6}, {3, 4, 1, 2, 5}, {3, 2, 1, 4, 5}, {4, 2, 3, 1, 5}, {1, 4, 3, 2, 5}, {1, 2, 4, 3, 5}, {1, 3, 2, 4, 5}} {
+			if treeImageAdmitEnvelopeV1(treeReplayRow(TreeSourceImageV1, ids)) { // the encoder refuses these IDs
+				t.Fatalf("IDs %d admitted", ids)
+			}
 		}
 		for _, row := range tiEnvelopeRejectionRows(t) {
 			t.Run(row.name, func(t *testing.T) {

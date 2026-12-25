@@ -346,6 +346,10 @@ func validTreeRoles(tree TreeAuthorityV1, projection authorityValidation) bool {
 	n := 2
 	if a.Replay != nil {
 		roles[2], roles[3], n = a.Replay.TargetGenerationID, tree.TargetLagGenerationID, 4
+		// One allocation takes the target CURRENT and LAG IDs from the sequence (RUBIN_MEMPOOL_POLICY.md 6.4.1.3).
+		if !all(roles[3] == roles[2]+1, a.NextGenerationID == roles[3]+1) {
+			return false
+		}
 	}
 	for i, role := range roles[:n] {
 		if role == 0 || role >= a.NextGenerationID {
