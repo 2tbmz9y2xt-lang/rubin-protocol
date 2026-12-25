@@ -117,15 +117,16 @@ func (p *imageCompleteStage) cost() ImageCompleteHistoryBudgetV1 {
 }
 
 // publication returns the COMPLETE descriptor of derived (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8). The caller must have bound the facts of the scope and
-// derived to the stored checkpoint, which is not checked here. It refuses a bound below its record count, copies derived before the first foreign call,
-// prepays its whole cost and calls grow once before it allocates by height. The descriptor owns its bytes, needs the grown reservation until its last pass,
-// and keeps the source, the context and the grant balance. It serves one UpdateImageV1 call. Any failure returns the zero descriptor and keeps the debits.
+// derived to the stored checkpoint, which is not checked here. It refuses a bound below its record count, prepays its whole cost, calls grow once and only
+// then copies derived and the stage and allocates by height. No callback may reach derived or the stage before the return. The descriptor owns its bytes,
+// needs the grown reservation until its last pass, and keeps the source, the context and the grant balance. It serves one UpdateImageV1 call. Any failure
+// returns the zero descriptor and keeps the debits.
 func (p *imageCompleteStage) publication(bound uint64, derived ImageCompleteDerivedV1, grow func(uint64) error) (mdbx.TreeImagePublicationV1, error) {
 	if p.records() > bound {
 		return mdbx.TreeImagePublicationV1{}, refuseImageHistory(imageHistoryCapacity, nil)
 	}
 	stream := &imageCompleteStream{current: derived.OriginalCurrentID, lag: derived.OriginalLagID}
-	descriptor := stream.compose(p, derived)
+	var descriptor mdbx.TreeImagePublicationV1
 	err := imageHistorySteps(func() error {
 		return p.dispatch(p.cost(), true, func() error {
 			err := grow(p.reservation())
@@ -137,7 +138,10 @@ func (p *imageCompleteStage) publication(bound uint64, derived ImageCompleteDeri
 			}
 			return refuseImageHistory(imageHistoryInvalidInput, err)
 		})
-	}, func() error { return stream.fill(p) }, func() error { return stream.sort(stream.less) })
+	}, func() error {
+		descriptor = stream.compose(p, derived)
+		return stream.fill(p)
+	}, func() error { return stream.sort(stream.less) })
 	if err != nil {
 		return mdbx.TreeImagePublicationV1{}, err
 	}
@@ -227,7 +231,7 @@ func changedImageHeader(height uint64) error {
 }
 
 // compose copies derived into the rank 0 records (three consultations, the retained counters, the new root bindings and the evidence) and into the
-// descriptor of d. The temporary reservation covers the copies until the growth.
+// descriptor of d.
 func (d *imageCompleteStream) compose(p *imageCompleteStage, derived ImageCompleteDerivedV1) mdbx.TreeImagePublicationV1 {
 	meta, summary := mdbx.TreeSchemaV1DBIs()[0], p.facts.TerminalSummary
 	for i, key := range []byte{0x00, 0x01, 0x03} {
