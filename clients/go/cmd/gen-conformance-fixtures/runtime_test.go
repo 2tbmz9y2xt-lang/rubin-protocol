@@ -3126,6 +3126,9 @@ func TestDevnetMemberPriceMetadataGuardRejections(t *testing.T) {
 	if err := checkDevnetEvidenceOutputSum("ID", tx.Outputs, 1); err == nil {
 		t.Fatal("disagreeing output sum accepted")
 	}
+	if err := checkDevnetEvidenceOutputSum("ID", tx.Outputs, devnetEvidenceInputValue-31_314+1); err == nil {
+		t.Fatal("outValue above emitted output sum accepted")
+	}
 	if _, err := resolveDevnetEvidenceInput("ID", utxo, &consensus.Tx{}, devnetEvidenceInputValue); err == nil {
 		t.Fatal("zero-input tx accepted")
 	}
