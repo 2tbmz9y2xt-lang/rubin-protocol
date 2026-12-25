@@ -25,11 +25,12 @@ jobs:
 
       - name: Classify Go CI route
         id: go_route
-        env: {EVENT_NAME: "${{ github.event_name }}", REPO_FULL_NAME: "${{ github.repository }}", EVENT_SHA: "${{ github.sha }}", PR_BASE_REF: "${{ github.event.pull_request.base.ref }}", PR_BASE_SHA: "${{ github.event.pull_request.base.sha }}", PR_HEAD_SHA: "${{ github.event.pull_request.head.sha }}", PR_HEAD_REPO: "${{ github.event.pull_request.head.repo.full_name }}"}
+        env: {EVENT_NAME: "${{ github.event_name }}", REPO_FULL_NAME: "${{ github.repository }}", EVENT_SHA: "${{ github.sha }}", EVENT_REF: "${{ github.ref }}", PUSH_BEFORE_SHA: "${{ github.event.before }}", PUSH_AFTER_SHA: "${{ github.event.after }}", PUSH_CREATED_JSON: "${{ toJSON(github.event.created) }}", PUSH_DELETED_JSON: "${{ toJSON(github.event.deleted) }}", PUSH_FORCED_JSON: "${{ toJSON(github.event.forced) }}", PR_BASE_REF: "${{ github.event.pull_request.base.ref }}", PR_BASE_SHA: "${{ github.event.pull_request.base.sha }}", PR_HEAD_SHA: "${{ github.event.pull_request.head.sha }}", PR_HEAD_REPO: "${{ github.event.pull_request.head.repo.full_name }}"}
         run: |
           set -euo pipefail
           unset RUBIN_GO_ONLY RUBIN_P2P_INTEROP
-          go_only="false"; base_sha=""; event_sha="$(printf '%s' "${EVENT_SHA}" | tr '[:upper:]' '[:lower:]')"; head_sha="${event_sha}"
+          read_j_state() { git ls-tree -z "$1" -- conformance/fixtures/CV-DEVNET-GENESIS.json | python3 -I -c 'import sys; raw = sys.stdin.buffer.read(); p = b"100644 blob "; s = b"\tconformance/fixtures/CV-DEVNET-GENESIS.json\0"; print("j0" if raw == p + b"1f9afea05a1f2afbcea1665be57dbc516f736e02" + s else ("j1" if raw == p + b"30c9fcb21cfba94ce3b0beeb5b834553a5588803" + s else ("missing" if raw == b"" else "other")))'; }
+          go_only="false"; installed="false"; base_sha=""; event_sha="$(printf '%s' "${EVENT_SHA}" | tr '[:upper:]' '[:lower:]')"; head_sha="${event_sha}"
           if [[ "${EVENT_NAME}" == "pull_request" ]]; then base_sha="$(printf '%s' "${PR_BASE_SHA}" | tr '[:upper:]' '[:lower:]')"; head_sha="$(printf '%s' "${PR_HEAD_SHA}" | tr '[:upper:]' '[:lower:]')"; fi
 
           if [[ "${EVENT_NAME}" == "pull_request" && "${REPO_FULL_NAME}" == "2tbmz9y2xt-lang/rubin-protocol" && "${PR_HEAD_REPO}" == "${REPO_FULL_NAME}" && "${PR_BASE_REF}" == "main" ]]; then
@@ -38,25 +39,40 @@ jobs:
             [[ "$(git rev-parse --verify "${head_sha}^{commit}")" == "${head_sha}" ]] || { echo "ERROR: head commit unavailable: ${head_sha}" >&2; exit 1; }
             anc_rc=0; git merge-base --is-ancestor "${base_sha}" "${head_sha}" || anc_rc=$?
             if [[ "${anc_rc}" -eq 1 ]]; then echo "DUAL: base commit ${base_sha} is not an ancestor of ${head_sha}"; elif [[ "${anc_rc}" -ne 0 ]]; then echo "ERROR: git merge-base failed (${anc_rc})" >&2; exit 1; else
-              blob_oid="$(git rev-parse --verify "${base_sha}:tools/ci_test_relevance.py")"
-
+              base_j="$(read_j_state "${base_sha}")"; head_j="$(read_j_state "${head_sha}")"
+              if [[ "${base_j}" == "j1" && "${head_j}" == "j1" ]]; then installed="true"; fi
+              blob_oid="$(git ls-tree -z "${base_sha}" -- tools/ci_test_relevance.py | python3 -I -c 'import re, sys; m = re.fullmatch(rb"100(644|755) blob ([0-9a-f]{40})\ttools/ci_test_relevance\.py\0", sys.stdin.buffer.read()); print(m.group(2).decode("ascii")) if m else sys.exit(1)')" || { echo "ERROR: missing or non-regular selector at ${base_sha}" >&2; exit 1; }
               if [[ "${blob_oid}" == "c2de2ecc28f7a693dd382d7eb2fe92a8e279ab12" ]]; then echo "DUAL: legacy pre-interface selector blob at ${base_sha}"; else
                 tmp_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/go-route.XXXXXX")"; wt_dir="${tmp_dir}/head"; out_file="${tmp_dir}/route.out"
                 trap 'git worktree remove --force "${wt_dir}" >/dev/null 2>&1 || true; rm -rf -- "${tmp_dir}"' EXIT
-
                 git cat-file blob "${base_sha}:tools/ci_test_relevance.py" > "${tmp_dir}/selector.py"
                 git worktree add --detach "${wt_dir}" "${head_sha}" >/dev/null
                 [[ "$(git -C "${wt_dir}" rev-parse --verify "HEAD^{commit}")" == "${head_sha}" ]] || { echo "ERROR: worktree checkout mismatch" >&2; exit 1; }
                 : > "${out_file}"
-
                 (cd "${wt_dir}" && env -u RUBIN_GO_ONLY -u RUBIN_P2P_INTEROP GITHUB_EVENT_NAME="pull_request" RUBIN_TEST_RELEVANCE_BASE_SHA="${base_sha}" RUBIN_TEST_RELEVANCE_HEAD_SHA="${head_sha}" GITHUB_OUTPUT="${out_file}" python3 -I "${tmp_dir}/selector.py" --go-route)
-
-                route_lines="$(wc -l < "${out_file}" | tr -d '[:space:]')"; route_line="$(< "${out_file}")"
-                [[ "${route_lines}" == "1" ]] || { echo "ERROR: selector must emit one line (got ${route_lines})" >&2; exit 1; }
-                case "${route_line}" in go_only=true) go_only="true" ;; go_only=false) go_only="false" ;; *) echo "ERROR: invalid selector output: ${route_line}" >&2; exit 1 ;; esac
+                go_only="$(python3 -I -c 'import pathlib, sys; raw = pathlib.Path(sys.argv[1]).read_bytes(); print("true" if raw == b"go_only=true\n" else ("false" if raw == b"go_only=false\n" else sys.exit(1)))' "${out_file}")" || { echo "ERROR: invalid selector output" >&2; exit 1; }
                 git worktree remove --force "${wt_dir}" >/dev/null 2>&1 || true
-                [[ "${go_only}" != "true" || "$(git rev-parse --verify "HEAD^{commit}")" == "${head_sha}" ]] || { echo "ERROR: coverage checkout mismatch" >&2; exit 1; }
               fi
+              [[ "${installed}" != "true" || "${go_only}" == "true" ]] || { echo "ERROR: installed genesis pair cannot select DUAL" >&2; exit 1; }
+              [[ "${go_only}" != "true" || "$(git rev-parse --verify "HEAD^{commit}")" == "${head_sha}" ]] || { echo "ERROR: coverage checkout mismatch" >&2; exit 1; }
+            fi
+          elif [[ "${EVENT_NAME}" == "push" && "${REPO_FULL_NAME}" == "2tbmz9y2xt-lang/rubin-protocol" && "${EVENT_REF:-}" == "refs/heads/main" ]]; then
+            [[ "${PUSH_CREATED_JSON:-}" == "false" && "${PUSH_DELETED_JSON:-}" == "false" && "${PUSH_FORCED_JSON:-}" == "false" ]] || { echo "ERROR: push flags must be JSON false" >&2; exit 1; }
+            push_before="$(printf '%s' "${PUSH_BEFORE_SHA:-}" | tr '[:upper:]' '[:lower:]')"; push_after="$(printf '%s' "${PUSH_AFTER_SHA:-}" | tr '[:upper:]' '[:lower:]')"; zero_oid="0000000000000000000000000000000000000000"
+            [[ "${push_before}" =~ ^[0-9a-f]{40}$ && "${push_after}" =~ ^[0-9a-f]{40}$ && "${event_sha}" =~ ^[0-9a-f]{40}$ && "${push_before}" != "${zero_oid}" && "${push_after}" != "${zero_oid}" && "${push_before}" != "${push_after}" && "${push_after}" == "${event_sha}" ]] || { echo "ERROR: invalid push commit identity" >&2; exit 1; }
+            [[ "$(git rev-parse --verify "${push_before}^{commit}")" == "${push_before}" && "$(git rev-parse --verify "${push_after}^{commit}")" == "${push_after}" && "$(git rev-parse --verify "HEAD^{commit}")" == "${push_after}" ]] || { echo "ERROR: push commit or checkout mismatch" >&2; exit 1; }
+            git merge-base --is-ancestor "${push_before}" "${push_after}" || { echo "ERROR: push before is not ancestor of after" >&2; exit 1; }
+            git status --porcelain=v1 -z --untracked-files=all | python3 -I -c 'import sys; sys.exit(1 if sys.stdin.buffer.read() else 0)' || { echo "ERROR: push checkout is dirty" >&2; exit 1; }
+            head_j="$(read_j_state "${push_after}")"
+            if [[ "${head_j}" == "j0" ]]; then echo "DUAL: pre-installation genesis fixture at ${push_after}"; else
+              git ls-tree -z "${push_before}" -- tools/ci_test_relevance.py | python3 -I -c 'import re, sys; sys.exit(0 if re.fullmatch(rb"100(644|755) blob [0-9a-f]{40}\ttools/ci_test_relevance\.py\0", sys.stdin.buffer.read()) else 1)' || { echo "ERROR: missing or non-regular selector at ${push_before}" >&2; exit 1; }
+              tmp_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/go-route.XXXXXX")"; out_file="${tmp_dir}/route.out"
+              trap 'rm -rf -- "${tmp_dir}"' EXIT
+              git cat-file blob "${push_before}:tools/ci_test_relevance.py" > "${tmp_dir}/selector.py"
+              : > "${out_file}"
+              env -u RUBIN_GO_ONLY -u RUBIN_P2P_INTEROP GITHUB_EVENT_NAME="push" GITHUB_REPOSITORY="${REPO_FULL_NAME}" GITHUB_REF="${EVENT_REF}" GITHUB_SHA="${push_after}" RUBIN_PUSH_BEFORE_SHA="${push_before}" RUBIN_PUSH_AFTER_SHA="${push_after}" RUBIN_PUSH_CREATED_JSON="${PUSH_CREATED_JSON}" RUBIN_PUSH_DELETED_JSON="${PUSH_DELETED_JSON}" RUBIN_PUSH_FORCED_JSON="${PUSH_FORCED_JSON}" GITHUB_OUTPUT="${out_file}" python3 -I "${tmp_dir}/selector.py" --main-push-route
+              python3 -I -c 'import pathlib, sys; sys.exit(0 if pathlib.Path(sys.argv[1]).read_bytes() == b"go_only=true\n" else 1)' "${out_file}" || { echo "ERROR: invalid main push selector output" >&2; exit 1; }
+              go_only="true"; base_sha="${push_before}"; head_sha="${push_after}"
             fi
           fi
 

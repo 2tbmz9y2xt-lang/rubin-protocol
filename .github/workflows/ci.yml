@@ -13,7 +13,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    outputs: {go_only: "${{ steps.go_route.outputs.go_only }}", base_sha: "${{ steps.go_route.outputs.base_sha }}", head_sha: "${{ steps.go_route.outputs.head_sha }}", event_sha: "${{ steps.go_route.outputs.event_sha }}", run_attempt: "${{ steps.summary.outputs.run_attempt }}", summary: "${{ steps.summary.outputs.summary }}"}
+    outputs: {go_only: "${{ steps.go_route.outputs.go_only }}", base_sha: "${{ steps.go_route.outputs.base_sha }}", head_sha: "${{ steps.go_route.outputs.head_sha }}", event_sha: "${{ steps.go_route.outputs.event_sha }}", genesis_changed: "${{ steps.go_route.outputs.genesis_changed }}", installed: "${{ steps.go_route.outputs.installed }}", run_attempt: "${{ steps.summary.outputs.run_attempt }}", summary: "${{ steps.summary.outputs.summary }}"}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -21,11 +21,12 @@ jobs:
 
       - name: Classify Go CI route
         id: go_route
-        env: {EVENT_NAME: "${{ github.event_name }}", REPO_FULL_NAME: "${{ github.repository }}", EVENT_SHA: "${{ github.sha }}", PR_BASE_REF: "${{ github.event.pull_request.base.ref }}", PR_BASE_SHA: "${{ github.event.pull_request.base.sha }}", PR_HEAD_SHA: "${{ github.event.pull_request.head.sha }}", PR_HEAD_REPO: "${{ github.event.pull_request.head.repo.full_name }}"}
+        env: {EVENT_NAME: "${{ github.event_name }}", REPO_FULL_NAME: "${{ github.repository }}", EVENT_SHA: "${{ github.sha }}", EVENT_REF: "${{ github.ref }}", PUSH_BEFORE_SHA: "${{ github.event.before }}", PUSH_AFTER_SHA: "${{ github.event.after }}", PUSH_CREATED_JSON: "${{ toJSON(github.event.created) }}", PUSH_DELETED_JSON: "${{ toJSON(github.event.deleted) }}", PUSH_FORCED_JSON: "${{ toJSON(github.event.forced) }}", PR_BASE_REF: "${{ github.event.pull_request.base.ref }}", PR_BASE_SHA: "${{ github.event.pull_request.base.sha }}", PR_HEAD_SHA: "${{ github.event.pull_request.head.sha }}", PR_HEAD_REPO: "${{ github.event.pull_request.head.repo.full_name }}"}
         run: |
           set -euo pipefail
           unset RUBIN_GO_ONLY RUBIN_P2P_INTEROP
-          go_only="false"; base_sha=""; event_sha="$(printf '%s' "${EVENT_SHA}" | tr '[:upper:]' '[:lower:]')"; head_sha="${event_sha}"
+          read_j_state() { git ls-tree -z "$1" -- conformance/fixtures/CV-DEVNET-GENESIS.json | python3 -I -c 'import sys; raw = sys.stdin.buffer.read(); p = b"100644 blob "; s = b"\tconformance/fixtures/CV-DEVNET-GENESIS.json\0"; print("j0" if raw == p + b"1f9afea05a1f2afbcea1665be57dbc516f736e02" + s else ("j1" if raw == p + b"30c9fcb21cfba94ce3b0beeb5b834553a5588803" + s else ("missing" if raw == b"" else "other")))'; }
+          go_only="false"; genesis_changed="false"; installed="false"; base_sha=""; event_sha="$(printf '%s' "${EVENT_SHA}" | tr '[:upper:]' '[:lower:]')"; head_sha="${event_sha}"
           if [[ "${EVENT_NAME}" == "pull_request" ]]; then base_sha="$(printf '%s' "${PR_BASE_SHA}" | tr '[:upper:]' '[:lower:]')"; head_sha="$(printf '%s' "${PR_HEAD_SHA}" | tr '[:upper:]' '[:lower:]')"; fi
 
           if [[ "${EVENT_NAME}" == "pull_request" && "${REPO_FULL_NAME}" == "2tbmz9y2xt-lang/rubin-protocol" && "${PR_HEAD_REPO}" == "${REPO_FULL_NAME}" && "${PR_BASE_REF}" == "main" ]]; then
@@ -34,29 +35,49 @@ jobs:
             [[ "$(git rev-parse --verify "${head_sha}^{commit}")" == "${head_sha}" ]] || { echo "ERROR: head commit unavailable: ${head_sha}" >&2; exit 1; }
             anc_rc=0; git merge-base --is-ancestor "${base_sha}" "${head_sha}" || anc_rc=$?
             if [[ "${anc_rc}" -eq 1 ]]; then echo "DUAL: base commit ${base_sha} is not an ancestor of ${head_sha}"; elif [[ "${anc_rc}" -ne 0 ]]; then echo "ERROR: git merge-base failed (${anc_rc})" >&2; exit 1; else
-              blob_oid="$(git rev-parse --verify "${base_sha}:tools/ci_test_relevance.py")"
-
+              base_j="$(read_j_state "${base_sha}")"; head_j="$(read_j_state "${head_sha}")"
+              if [[ "${base_j}" == "j1" && "${head_j}" == "j1" ]]; then installed="true"; fi
+              blob_oid="$(git ls-tree -z "${base_sha}" -- tools/ci_test_relevance.py | python3 -I -c 'import re, sys; m = re.fullmatch(rb"100(644|755) blob ([0-9a-f]{40})\ttools/ci_test_relevance\.py\0", sys.stdin.buffer.read()); print(m.group(2).decode("ascii")) if m else sys.exit(1)')" || { echo "ERROR: missing or non-regular selector at ${base_sha}" >&2; exit 1; }
               if [[ "${blob_oid}" == "c2de2ecc28f7a693dd382d7eb2fe92a8e279ab12" ]]; then go_only="false"; echo "DUAL: legacy pre-interface selector blob at ${base_sha}"; else
                 tmp_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/go-route.XXXXXX")"; wt_dir="${tmp_dir}/head"; out_file="${tmp_dir}/route.out"
                 trap 'git worktree remove --force "${wt_dir}" >/dev/null 2>&1 || true; rm -rf -- "${tmp_dir}"' EXIT
-
                 git cat-file blob "${base_sha}:tools/ci_test_relevance.py" > "${tmp_dir}/selector.py"
                 git worktree add --detach "${wt_dir}" "${head_sha}" >/dev/null
                 [[ "$(git -C "${wt_dir}" rev-parse --verify "HEAD^{commit}")" == "${head_sha}" ]] || { echo "ERROR: worktree checkout mismatch" >&2; exit 1; }
                 : > "${out_file}"
-
                 (cd "${wt_dir}" && env -u RUBIN_GO_ONLY -u RUBIN_P2P_INTEROP GITHUB_EVENT_NAME="pull_request" RUBIN_TEST_RELEVANCE_BASE_SHA="${base_sha}" RUBIN_TEST_RELEVANCE_HEAD_SHA="${head_sha}" GITHUB_OUTPUT="${out_file}" python3 -I "${tmp_dir}/selector.py" --go-route)
-
-                route_lines="$(wc -l < "${out_file}" | tr -d '[:space:]')"; route_line="$(< "${out_file}")"
-                [[ "${route_lines}" == "1" ]] || { echo "ERROR: selector must emit one line (got ${route_lines})" >&2; exit 1; }
-                case "${route_line}" in go_only=true) go_only="true" ;; go_only=false) go_only="false" ;; *) echo "ERROR: invalid selector output: ${route_line}" >&2; exit 1 ;; esac
+                go_only="$(python3 -I -c 'import pathlib, sys; raw = pathlib.Path(sys.argv[1]).read_bytes(); print("true" if raw == b"go_only=true\n" else ("false" if raw == b"go_only=false\n" else sys.exit(1)))' "${out_file}")" || { echo "ERROR: invalid selector output" >&2; exit 1; }
                 git worktree remove --force "${wt_dir}" >/dev/null 2>&1 || true
-                if [[ "${go_only}" == "true" ]]; then git checkout --detach "${head_sha}" >/dev/null; [[ "$(git rev-parse --verify "HEAD^{commit}")" == "${head_sha}" ]] || { echo "ERROR: policy checkout mismatch" >&2; exit 1; }; fi
               fi
+              [[ "${installed}" != "true" || "${go_only}" == "true" ]] || { echo "ERROR: installed genesis pair cannot select DUAL" >&2; exit 1; }
+              if [[ "${go_only}" == "true" ]]; then
+                git checkout --detach "${head_sha}" >/dev/null; [[ "$(git rev-parse --verify "HEAD^{commit}")" == "${head_sha}" ]] || { echo "ERROR: policy checkout mismatch" >&2; exit 1; }
+                gen_rc=0; git diff --quiet "${base_sha}" "${head_sha}" -- conformance/fixtures/CV-DEVNET-GENESIS.json || gen_rc=$?
+                if [[ "${gen_rc}" -eq 0 ]]; then genesis_changed="false"; elif [[ "${gen_rc}" -eq 1 ]]; then genesis_changed="true"; else echo "ERROR: git diff failed for genesis fixture (${gen_rc})" >&2; exit 1; fi
+                [[ "${installed}" != "true" || "${genesis_changed}" == "false" ]] || { echo "ERROR: installed pair cannot report changed genesis fixture" >&2; exit 1; }
+              fi
+            fi
+          elif [[ "${EVENT_NAME}" == "push" && "${REPO_FULL_NAME}" == "2tbmz9y2xt-lang/rubin-protocol" && "${EVENT_REF:-}" == "refs/heads/main" ]]; then
+            [[ "${PUSH_CREATED_JSON:-}" == "false" && "${PUSH_DELETED_JSON:-}" == "false" && "${PUSH_FORCED_JSON:-}" == "false" ]] || { echo "ERROR: push flags must be JSON false" >&2; exit 1; }
+            push_before="$(printf '%s' "${PUSH_BEFORE_SHA:-}" | tr '[:upper:]' '[:lower:]')"; push_after="$(printf '%s' "${PUSH_AFTER_SHA:-}" | tr '[:upper:]' '[:lower:]')"; zero_oid="0000000000000000000000000000000000000000"
+            [[ "${push_before}" =~ ^[0-9a-f]{40}$ && "${push_after}" =~ ^[0-9a-f]{40}$ && "${event_sha}" =~ ^[0-9a-f]{40}$ && "${push_before}" != "${zero_oid}" && "${push_after}" != "${zero_oid}" && "${push_before}" != "${push_after}" && "${push_after}" == "${event_sha}" ]] || { echo "ERROR: invalid push commit identity" >&2; exit 1; }
+            [[ "$(git rev-parse --verify "${push_before}^{commit}")" == "${push_before}" && "$(git rev-parse --verify "${push_after}^{commit}")" == "${push_after}" && "$(git rev-parse --verify "HEAD^{commit}")" == "${push_after}" ]] || { echo "ERROR: push commit or checkout mismatch" >&2; exit 1; }
+            git merge-base --is-ancestor "${push_before}" "${push_after}" || { echo "ERROR: push before is not ancestor of after" >&2; exit 1; }
+            git status --porcelain=v1 -z --untracked-files=all | python3 -I -c 'import sys; sys.exit(1 if sys.stdin.buffer.read() else 0)' || { echo "ERROR: push checkout is dirty" >&2; exit 1; }
+            head_j="$(read_j_state "${push_after}")"
+            if [[ "${head_j}" == "j0" ]]; then echo "DUAL: pre-installation genesis fixture at ${push_after}"; else
+              git ls-tree -z "${push_before}" -- tools/ci_test_relevance.py | python3 -I -c 'import re, sys; sys.exit(0 if re.fullmatch(rb"100(644|755) blob [0-9a-f]{40}\ttools/ci_test_relevance\.py\0", sys.stdin.buffer.read()) else 1)' || { echo "ERROR: missing or non-regular selector at ${push_before}" >&2; exit 1; }
+              tmp_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/go-route.XXXXXX")"; out_file="${tmp_dir}/route.out"
+              trap 'rm -rf -- "${tmp_dir}"' EXIT
+              git cat-file blob "${push_before}:tools/ci_test_relevance.py" > "${tmp_dir}/selector.py"
+              : > "${out_file}"
+              env -u RUBIN_GO_ONLY -u RUBIN_P2P_INTEROP GITHUB_EVENT_NAME="push" GITHUB_REPOSITORY="${REPO_FULL_NAME}" GITHUB_REF="${EVENT_REF}" GITHUB_SHA="${push_after}" RUBIN_PUSH_BEFORE_SHA="${push_before}" RUBIN_PUSH_AFTER_SHA="${push_after}" RUBIN_PUSH_CREATED_JSON="${PUSH_CREATED_JSON}" RUBIN_PUSH_DELETED_JSON="${PUSH_DELETED_JSON}" RUBIN_PUSH_FORCED_JSON="${PUSH_FORCED_JSON}" GITHUB_OUTPUT="${out_file}" python3 -I "${tmp_dir}/selector.py" --main-push-route
+              python3 -I -c 'import pathlib, sys; sys.exit(0 if pathlib.Path(sys.argv[1]).read_bytes() == b"go_only=true\n" else 1)' "${out_file}" || { echo "ERROR: invalid main push selector output" >&2; exit 1; }
+              go_only="true"; base_sha="${push_before}"; head_sha="${push_after}"
             fi
           fi
 
-          printf 'go_only=%s\nbase_sha=%s\nhead_sha=%s\nevent_sha=%s\n' "${go_only}" "${base_sha}" "${head_sha}" "${event_sha}" >> "${GITHUB_OUTPUT}"
+          printf 'go_only=%s\nbase_sha=%s\nhead_sha=%s\nevent_sha=%s\ngenesis_changed=%s\ninstalled=%s\n' "${go_only}" "${base_sha}" "${head_sha}" "${event_sha}" "${genesis_changed}" "${installed}" >> "${GITHUB_OUTPUT}"
 
       - name: Sensitive files/content gate
         id: sensitive_files
@@ -157,7 +178,7 @@ jobs:
             conformance/go.mod
 
       - id: rust_toolchain
-        if: needs.policy.outputs.go_only != 'true'
+        if: needs.policy.outputs.go_only != 'true' || github.event_name == 'push' || needs.policy.outputs.installed == 'true'
         uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
         with:
           toolchain: 1.99.0
@@ -177,7 +198,7 @@ jobs:
 
       - name: Cache cargo-audit binary
         id: cache-cargo-audit-sec
-        if: needs.policy.outputs.go_only != 'true'
+        if: needs.policy.outputs.go_only != 'true' || github.event_name == 'push' || needs.policy.outputs.installed == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5
         with:
           path: ~/.cargo/bin/cargo-audit
@@ -185,7 +206,7 @@ jobs:
 
       - name: Install cargo-audit
         id: install_cargo_audit
-        if: needs.policy.outputs.go_only != 'true' && steps.cache-cargo-audit-sec.outputs.cache-hit != 'true'
+        if: (needs.policy.outputs.go_only != 'true' || github.event_name == 'push' || needs.policy.outputs.installed == 'true') && steps.cache-cargo-audit-sec.outputs.cache-hit != 'true'
         run: cargo install cargo-audit@0.23.0 --locked
 
       - name: Prepare OpenSSL bundle
@@ -193,11 +214,12 @@ jobs:
 
       - name: Security precheck gate
         id: precheck
-        env: {GO_ONLY: "${{ needs.policy.outputs.go_only }}"}
+        env: {GO_ONLY: "${{ needs.policy.outputs.go_only }}", INSTALLED: "${{ needs.policy.outputs.installed }}", EVENT_NAME: "${{ github.event_name }}"}
         run: |
           set -euo pipefail
           unset RUBIN_GO_ONLY RUBIN_P2P_INTEROP
-          if [[ "${GO_ONLY}" == "true" ]]; then
+          [[ "${GO_ONLY:-}" =~ ^(true|false)$ && "${INSTALLED:-}" =~ ^(true|false)$ ]] || { echo "ERROR: invalid security precheck route flags" >&2; exit 1; }
+          if [[ "${GO_ONLY}" == "true" && "${EVENT_NAME:-}" != "push" && "${INSTALLED}" != "true" ]]; then
             scripts/dev-env.sh --go -- scripts/security/precheck.sh --ci
           else
             scripts/security/precheck.sh --ci
@@ -236,19 +258,33 @@ jobs:
 
       - name: Classify formal relevance
         id: formal_gate
-        env: {GO_ONLY: "${{ needs.policy.outputs.go_only }}", BASE_SHA: "${{ needs.policy.outputs.base_sha }}", HEAD_SHA: "${{ needs.policy.outputs.head_sha }}"}
+        env: {GO_ONLY: "${{ needs.policy.outputs.go_only }}", BASE_SHA: "${{ needs.policy.outputs.base_sha }}", HEAD_SHA: "${{ needs.policy.outputs.head_sha }}", INSTALLED: "${{ needs.policy.outputs.installed }}", REPO_FULL_NAME: "${{ github.repository }}", EVENT_REF: "${{ github.ref }}"}
         run: |
           set -euo pipefail
+          [[ "${INSTALLED:-}" =~ ^(true|false)$ ]] || { echo "ERROR: invalid INSTALLED=${INSTALLED:-}" >&2; exit 1; }
+          [[ "${INSTALLED}" != "true" || ("${GO_ONLY:-}" == "true" && "${GITHUB_EVENT_NAME:-}" == "pull_request") ]] || { echo "ERROR: invalid installed formal gate state" >&2; exit 1; }
           case "${GO_ONLY:-}" in
             true)
-              [[ "${GITHUB_EVENT_NAME:-}" == "pull_request" && "${BASE_SHA:-}" =~ ^[0-9a-f]{40}$ && "${HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || { echo "ERROR: invalid Go-only formal gate metadata" >&2; exit 1; }
+              [[ ("${GITHUB_EVENT_NAME:-}" == "pull_request" || "${GITHUB_EVENT_NAME:-}" == "push") && "${BASE_SHA:-}" =~ ^[0-9a-f]{40}$ && "${HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || { echo "ERROR: invalid Go-only formal gate metadata" >&2; exit 1; }
               [[ "$(git rev-parse --verify "${BASE_SHA}^{commit}" 2>/dev/null || true)" == "${BASE_SHA}" && "$(git rev-parse --verify "HEAD^{commit}" 2>/dev/null || true)" == "${HEAD_SHA}" ]] || { echo "ERROR: formal checkout or base commit mismatch" >&2; exit 1; }
               git merge-base --is-ancestor "${BASE_SHA}" "${HEAD_SHA}" || { echo "ERROR: base commit ${BASE_SHA} is not ancestor of ${HEAD_SHA}" >&2; exit 1; }
-              ref_name="rubin-go-base-$$-${RANDOM}"
-              git update-ref "refs/remotes/origin/${ref_name}" "${BASE_SHA}" 0000000000000000000000000000000000000000
-              trap 'git update-ref -d "refs/remotes/origin/${ref_name}" >/dev/null 2>&1 || true' EXIT
-              [[ "$(git rev-parse --verify "origin/${ref_name}^{commit}" 2>/dev/null || true)" == "${BASE_SHA}" ]] || { echo "ERROR: temporary base ref resolution mismatch" >&2; exit 1; }
-              GITHUB_BASE_REF="${ref_name}" python3 tools/ci_formal_relevance.py --job formal
+              if [[ "${GITHUB_EVENT_NAME:-}" == "push" ]]; then
+                [[ "${REPO_FULL_NAME:-}" == "2tbmz9y2xt-lang/rubin-protocol" && "${EVENT_REF:-}" == "refs/heads/main" && "${BASE_SHA}" != "${HEAD_SHA}" ]] || { echo "ERROR: invalid Go-only push formal gate metadata" >&2; exit 1; }
+                python3 tools/ci_formal_relevance.py --job formal
+              else
+                ref_name="rubin-go-base-$$-${RANDOM}"; tmp_out=""
+                git update-ref "refs/remotes/origin/${ref_name}" "${BASE_SHA}" 0000000000000000000000000000000000000000
+                trap 'git update-ref -d "refs/remotes/origin/${ref_name}" >/dev/null 2>&1 || true; [[ -z "${tmp_out}" ]] || rm -f -- "${tmp_out}"' EXIT
+                [[ "$(git rev-parse --verify "origin/${ref_name}^{commit}" 2>/dev/null || true)" == "${BASE_SHA}" ]] || { echo "ERROR: temporary base ref resolution mismatch" >&2; exit 1; }
+                if [[ "${INSTALLED}" == "true" ]]; then
+                  tmp_out="$(mktemp "${RUNNER_TEMP:-/tmp}/formal-gate.XXXXXX")"
+                  GITHUB_BASE_REF="${ref_name}" GITHUB_OUTPUT="${tmp_out}" python3 tools/ci_formal_relevance.py --job formal
+                  python3 -I -c 'import pathlib, sys; sys.exit(0 if pathlib.Path(sys.argv[1]).read_bytes() in (b"run_formal=true\n", b"run_formal=false\n") else 1)' "${tmp_out}" || { echo "ERROR: invalid formal relevance output" >&2; exit 1; }
+                  printf 'run_formal=true\n' >> "${GITHUB_OUTPUT}"
+                else
+                  GITHUB_BASE_REF="${ref_name}" python3 tools/ci_formal_relevance.py --job formal
+                fi
+              fi
               ;;
             false) python3 tools/ci_formal_relevance.py --job formal ;;
             *) echo "ERROR: invalid GO_ONLY=${GO_ONLY:-}" >&2; exit 1 ;;
@@ -371,7 +407,21 @@ jobs:
         id: test_gate
         env:
           RUBIN_TEST_RELEVANCE_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: python3 tools/ci_test_relevance.py
+          GO_ONLY: ${{ needs.policy.outputs.go_only }}
+          INSTALLED: ${{ needs.policy.outputs.installed }}
+        run: |
+          set -euo pipefail
+          [[ "${GO_ONLY:-}" =~ ^(true|false)$ && "${INSTALLED:-}" =~ ^(true|false)$ ]] || { echo "ERROR: invalid test gate route flags" >&2; exit 1; }
+          [[ "${INSTALLED}" != "true" || ("${GO_ONLY}" == "true" && "${GITHUB_EVENT_NAME:-}" == "pull_request") ]] || { echo "ERROR: invalid installed test gate state" >&2; exit 1; }
+          if [[ "${INSTALLED}" == "true" ]]; then
+            tmp_out="$(mktemp "${RUNNER_TEMP:-/tmp}/test-gate.XXXXXX")"
+            trap 'rm -f -- "${tmp_out}"' EXIT
+            GITHUB_OUTPUT="${tmp_out}" python3 tools/ci_test_relevance.py
+            python3 -I -c 'import pathlib, sys; sys.exit(0 if pathlib.Path(sys.argv[1]).read_bytes() in (b"run_test=true\n", b"run_test=false\n") else 1)' "${tmp_out}" || { echo "ERROR: invalid test relevance output" >&2; exit 1; }
+            printf 'run_test=true\n' >> "${GITHUB_OUTPUT}"
+          else
+            python3 tools/ci_test_relevance.py
+          fi
 
       - name: Strict JSON parse (tracked)
         id: strict_json
@@ -874,19 +924,33 @@ jobs:
 
       - name: Classify formal relevance
         id: formal_gate
-        env: {GO_ONLY: "${{ needs.policy.outputs.go_only }}", BASE_SHA: "${{ needs.policy.outputs.base_sha }}", HEAD_SHA: "${{ needs.policy.outputs.head_sha }}"}
+        env: {GO_ONLY: "${{ needs.policy.outputs.go_only }}", BASE_SHA: "${{ needs.policy.outputs.base_sha }}", HEAD_SHA: "${{ needs.policy.outputs.head_sha }}", INSTALLED: "${{ needs.policy.outputs.installed }}", REPO_FULL_NAME: "${{ github.repository }}", EVENT_REF: "${{ github.ref }}"}
         run: |
           set -euo pipefail
+          [[ "${INSTALLED:-}" =~ ^(true|false)$ ]] || { echo "ERROR: invalid INSTALLED=${INSTALLED:-}" >&2; exit 1; }
+          [[ "${INSTALLED}" != "true" || ("${GO_ONLY:-}" == "true" && "${GITHUB_EVENT_NAME:-}" == "pull_request") ]] || { echo "ERROR: invalid installed formal gate state" >&2; exit 1; }
           case "${GO_ONLY:-}" in
             true)
-              [[ "${GITHUB_EVENT_NAME:-}" == "pull_request" && "${BASE_SHA:-}" =~ ^[0-9a-f]{40}$ && "${HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || { echo "ERROR: invalid Go-only formal gate metadata" >&2; exit 1; }
+              [[ ("${GITHUB_EVENT_NAME:-}" == "pull_request" || "${GITHUB_EVENT_NAME:-}" == "push") && "${BASE_SHA:-}" =~ ^[0-9a-f]{40}$ && "${HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || { echo "ERROR: invalid Go-only formal gate metadata" >&2; exit 1; }
               [[ "$(git rev-parse --verify "${BASE_SHA}^{commit}" 2>/dev/null || true)" == "${BASE_SHA}" && "$(git rev-parse --verify "HEAD^{commit}" 2>/dev/null || true)" == "${HEAD_SHA}" ]] || { echo "ERROR: formal checkout or base commit mismatch" >&2; exit 1; }
               git merge-base --is-ancestor "${BASE_SHA}" "${HEAD_SHA}" || { echo "ERROR: base commit ${BASE_SHA} is not ancestor of ${HEAD_SHA}" >&2; exit 1; }
-              ref_name="rubin-go-base-$$-${RANDOM}"
-              git update-ref "refs/remotes/origin/${ref_name}" "${BASE_SHA}" 0000000000000000000000000000000000000000
-              trap 'git update-ref -d "refs/remotes/origin/${ref_name}" >/dev/null 2>&1 || true' EXIT
-              [[ "$(git rev-parse --verify "origin/${ref_name}^{commit}" 2>/dev/null || true)" == "${BASE_SHA}" ]] || { echo "ERROR: temporary base ref resolution mismatch" >&2; exit 1; }
-              GITHUB_BASE_REF="${ref_name}" python3 tools/ci_formal_relevance.py --job formal_refinement
+              if [[ "${GITHUB_EVENT_NAME:-}" == "push" ]]; then
+                [[ "${REPO_FULL_NAME:-}" == "2tbmz9y2xt-lang/rubin-protocol" && "${EVENT_REF:-}" == "refs/heads/main" && "${BASE_SHA}" != "${HEAD_SHA}" ]] || { echo "ERROR: invalid Go-only push formal gate metadata" >&2; exit 1; }
+                python3 tools/ci_formal_relevance.py --job formal_refinement
+              else
+                ref_name="rubin-go-base-$$-${RANDOM}"; tmp_out=""
+                git update-ref "refs/remotes/origin/${ref_name}" "${BASE_SHA}" 0000000000000000000000000000000000000000
+                trap 'git update-ref -d "refs/remotes/origin/${ref_name}" >/dev/null 2>&1 || true; [[ -z "${tmp_out}" ]] || rm -f -- "${tmp_out}"' EXIT
+                [[ "$(git rev-parse --verify "origin/${ref_name}^{commit}" 2>/dev/null || true)" == "${BASE_SHA}" ]] || { echo "ERROR: temporary base ref resolution mismatch" >&2; exit 1; }
+                if [[ "${INSTALLED}" == "true" ]]; then
+                  tmp_out="$(mktemp "${RUNNER_TEMP:-/tmp}/formal-gate.XXXXXX")"
+                  GITHUB_BASE_REF="${ref_name}" GITHUB_OUTPUT="${tmp_out}" python3 tools/ci_formal_relevance.py --job formal_refinement
+                  python3 -I -c 'import pathlib, sys; sys.exit(0 if pathlib.Path(sys.argv[1]).read_bytes() in (b"run_formal=true\n", b"run_formal=false\n") else 1)' "${tmp_out}" || { echo "ERROR: invalid formal relevance output" >&2; exit 1; }
+                  printf 'run_formal=true\n' >> "${GITHUB_OUTPUT}"
+                else
+                  GITHUB_BASE_REF="${ref_name}" python3 tools/ci_formal_relevance.py --job formal_refinement
+                fi
+              fi
               ;;
             false) python3 tools/ci_formal_relevance.py --job formal_refinement ;;
             *) echo "ERROR: invalid GO_ONLY=${GO_ONLY:-}" >&2; exit 1 ;;
@@ -1076,13 +1140,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Enforce validator-gate dependencies
-        env: {EXPECTED_RUN_ID: "${{ github.run_id }}", EXPECTED_RUN_ATTEMPT: "${{ github.run_attempt }}", POLICY_GO_ONLY: "${{ needs.policy.outputs.go_only }}", POLICY_BASE_SHA: "${{ needs.policy.outputs.base_sha }}", POLICY_HEAD_SHA: "${{ needs.policy.outputs.head_sha }}", POLICY_EVENT_SHA: "${{ needs.policy.outputs.event_sha }}", RESULT_policy: "${{ needs.policy.result }}", RESULT_security_ai: "${{ needs.security_ai.result }}", RESULT_formal: "${{ needs.formal.result }}", RESULT_test: "${{ needs.test.result }}", RESULT_formal_refinement: "${{ needs.formal_refinement.result }}", RESULT_conformance_fixtures_drift: "${{ needs.conformance_fixtures_drift.result }}", RESULT_go_race_node: "${{ needs.go_race_node.result }}", SUMMARY_policy: "${{ needs.policy.outputs.summary }}", SUMMARY_security_ai: "${{ needs.security_ai.outputs.summary }}", SUMMARY_formal: "${{ needs.formal.outputs.summary }}", SUMMARY_test: "${{ needs.test.outputs.summary }}", SUMMARY_formal_refinement: "${{ needs.formal_refinement.outputs.summary }}", SUMMARY_conformance_fixtures_drift: "${{ needs.conformance_fixtures_drift.outputs.summary }}", SUMMARY_go_race_node: "${{ needs.go_race_node.outputs.summary }}", OUTPUT_formal_run_formal: "${{ needs.formal.outputs.run_formal }}", OUTPUT_formal_refinement_run_formal: "${{ needs.formal_refinement.outputs.run_formal }}", OUTPUT_test_run_test: "${{ needs.test.outputs.run_test }}"}
+        env: {EXPECTED_RUN_ID: "${{ github.run_id }}", EXPECTED_RUN_ATTEMPT: "${{ github.run_attempt }}", EXPECTED_EVENT_NAME: "${{ github.event_name }}", EXPECTED_EVENT_SHA: "${{ github.sha }}", EXPECTED_EVENT_BEFORE: "${{ github.event.before }}", EXPECTED_PR_BASE_SHA: "${{ github.event.pull_request.base.sha }}", EXPECTED_PR_HEAD_SHA: "${{ github.event.pull_request.head.sha }}", POLICY_GO_ONLY: "${{ needs.policy.outputs.go_only }}", POLICY_BASE_SHA: "${{ needs.policy.outputs.base_sha }}", POLICY_HEAD_SHA: "${{ needs.policy.outputs.head_sha }}", POLICY_EVENT_SHA: "${{ needs.policy.outputs.event_sha }}", POLICY_GENESIS_CHANGED: "${{ needs.policy.outputs.genesis_changed }}", POLICY_INSTALLED: "${{ needs.policy.outputs.installed }}", RESULT_policy: "${{ needs.policy.result }}", RESULT_security_ai: "${{ needs.security_ai.result }}", RESULT_formal: "${{ needs.formal.result }}", RESULT_test: "${{ needs.test.result }}", RESULT_formal_refinement: "${{ needs.formal_refinement.result }}", RESULT_conformance_fixtures_drift: "${{ needs.conformance_fixtures_drift.result }}", RESULT_go_race_node: "${{ needs.go_race_node.result }}", SUMMARY_policy: "${{ needs.policy.outputs.summary }}", SUMMARY_security_ai: "${{ needs.security_ai.outputs.summary }}", SUMMARY_formal: "${{ needs.formal.outputs.summary }}", SUMMARY_test: "${{ needs.test.outputs.summary }}", SUMMARY_formal_refinement: "${{ needs.formal_refinement.outputs.summary }}", SUMMARY_conformance_fixtures_drift: "${{ needs.conformance_fixtures_drift.outputs.summary }}", SUMMARY_go_race_node: "${{ needs.go_race_node.outputs.summary }}", OUTPUT_formal_run_formal: "${{ needs.formal.outputs.run_formal }}", OUTPUT_formal_refinement_run_formal: "${{ needs.formal_refinement.outputs.run_formal }}", OUTPUT_test_run_test: "${{ needs.test.outputs.run_test }}"}
         run: |
           python3 - <<'PY'
           import json, math, os, re, sys
           JOBS = ("policy", "security_ai", "formal", "test", "formal_refinement", "conformance_fixtures_drift", "go_race_node")
           MDBX_REQUIRED = {"TestTreeRootReadCandidate", "TestTreeRootReadConcurrentEvidenceRaceV1", "TestTreeRootReadConcurrentExpiryV1", "TestTreeRootReadExpiredReaderV1", "TestTreeRootReadFailurePreservationV1", "TestTreeRootReadGenesisV1", "TestTreeRootReadOutcomeV1", "TestTreeRootReadRecordBoundaryV1", "TestTreeRootReadV1"}
-          HEX40, VALID_OUTCOMES, errors = re.compile(r"^[0-9a-f]{40}$"), {"success", "failure", "cancelled", "skipped"}, []
+          HEX40, ZERO_OID, VALID_OUTCOMES, errors = re.compile(r"^[0-9a-f]{40}$"), "0" * 40, {"success", "failure", "cancelled", "skipped"}, []
           def reject_const(t): raise ValueError(f"non-JSON constant: {t}")
           def finite_float(t):
               v = float(t)
@@ -1099,11 +1163,31 @@ jobs:
                   if st.get(s) != want: errors.append(f"{job}: step {s} outcome={st.get(s)!r} (expected {want!r})")
           run_id, run_attempt, go_only_str = os.environ.get("EXPECTED_RUN_ID", ""), os.environ.get("EXPECTED_RUN_ATTEMPT", ""), os.environ.get("POLICY_GO_ONLY", "")
           base_sha, head_sha, event_sha = os.environ.get("POLICY_BASE_SHA", ""), os.environ.get("POLICY_HEAD_SHA", ""), os.environ.get("POLICY_EVENT_SHA", "")
+          event_name, expected_ev_sha = os.environ.get("EXPECTED_EVENT_NAME", ""), os.environ.get("EXPECTED_EVENT_SHA", "").lower()
+          genesis_str, installed_str = os.environ.get("POLICY_GENESIS_CHANGED", ""), os.environ.get("POLICY_INSTALLED", "")
           if not run_id.isdigit() or not run_attempt.isdigit(): errors.append(f"invalid run metadata: run_id={run_id!r} run_attempt={run_attempt!r}")
+          if event_name not in ("pull_request", "push"): errors.append(f"event: invalid event_name={event_name!r}")
           if go_only_str not in ("true", "false"): errors.append(f"policy: invalid go_only={go_only_str!r}")
-          go_only = go_only_str == "true"
+          if genesis_str not in ("true", "false"): errors.append(f"policy: invalid genesis_changed={genesis_str!r}")
+          if installed_str not in ("true", "false"): errors.append(f"policy: invalid installed={installed_str!r}")
+          go_only, genesis_changed, installed = go_only_str == "true", genesis_str == "true", installed_str == "true"
+          if genesis_changed and installed: errors.append("policy: genesis_changed and installed cannot both be true")
+          if genesis_changed and (not go_only or event_name != "pull_request"): errors.append("policy: genesis_changed requires Go-only pull_request")
+          if installed and (not go_only or event_name != "pull_request"): errors.append("policy: installed requires Go-only pull_request")
           if not HEX40.fullmatch(head_sha) or not HEX40.fullmatch(event_sha): errors.append(f"policy: invalid head_sha={head_sha!r} or event_sha={event_sha!r}")
+          if not HEX40.fullmatch(expected_ev_sha) or expected_ev_sha != event_sha: errors.append(f"event: expected_event_sha={expected_ev_sha!r} does not match policy event_sha={event_sha!r}")
           if go_only and not HEX40.fullmatch(base_sha): errors.append(f"policy: invalid base_sha={base_sha!r} on Go route")
+          if event_name == "pull_request":
+              pr_base, pr_head = os.environ.get("EXPECTED_PR_BASE_SHA", "").lower(), os.environ.get("EXPECTED_PR_HEAD_SHA", "").lower()
+              if not HEX40.fullmatch(pr_base) or not HEX40.fullmatch(pr_head) or base_sha != pr_base or head_sha != pr_head:
+                  errors.append(f"event: PR base/head ({pr_base!r}, {pr_head!r}) mismatch policy ({base_sha!r}, {head_sha!r})")
+          elif event_name == "push":
+              push_before = os.environ.get("EXPECTED_EVENT_BEFORE", "").lower()
+              if head_sha != expected_ev_sha: errors.append(f"event: push head_sha={head_sha!r} differs from event_sha={expected_ev_sha!r}")
+              if go_only:
+                  if not HEX40.fullmatch(push_before) or push_before == ZERO_OID or push_before == expected_ev_sha or base_sha != push_before:
+                      errors.append(f"event: push before={push_before!r} mismatch policy base_sha={base_sha!r}")
+              elif base_sha != "": errors.append(f"event: DUAL push expects empty base_sha (got {base_sha!r})")
           expected_checkout, parsed = (head_sha if go_only else event_sha), {}
           for job in JOBS:
               res = os.environ.get(f"RESULT_{job}", "")
@@ -1122,12 +1206,15 @@ jobs:
               for sn, oc in obj["steps"].items():
                   if oc not in VALID_OUTCOMES: errors.append(f"{job}: step {sn} invalid outcome={oc!r}")
               parsed[job] = obj
+          full_security = (not go_only) or (event_name == "push") or installed
+          require_test = go_only or (event_name == "push")
+          req_formal_by_job = {"formal": (event_name == "push") or genesis_changed or installed, "formal_refinement": (event_name == "push") or genesis_changed or installed}
           if "policy" in parsed:
               req_steps("policy", parsed["policy"]["steps"], ("go_route", "sensitive_files", "pv_doc", "mainnet_genesis", "keygen_profile", "legacy_exposure", "openssl_cve", "tools_tests", "consensus_openssl"), "success")
           if "security_ai" in parsed:
               obj, st = parsed["security_ai"], parsed["security_ai"]["steps"]
               req_steps("security_ai", st, ("setup_go", "install_semgrep", "install_go_tools", "precheck"), "success")
-              if go_only: req_steps("security_ai", st, ("rust_toolchain", "cache_cargo_audit", "install_cargo_audit"), "skipped")
+              if not full_security: req_steps("security_ai", st, ("rust_toolchain", "cache_cargo_audit", "install_cargo_audit"), "skipped")
               else:
                   req_steps("security_ai", st, ("rust_toolchain", "cache_cargo_audit"), "success")
                   if st.get("install_cargo_audit") != "success" and not (obj.get("cache_cargo_audit_hit") == "true" and st.get("install_cargo_audit") == "skipped"):
@@ -1138,7 +1225,9 @@ jobs:
               req_steps(fjob, st, ("formal_gate",), "success")
               rf, out_rf = obj.get("run_formal"), os.environ.get(f"OUTPUT_{fjob}_run_formal", "")
               if rf not in ("true", "false") or rf != out_rf: errors.append(f"{fjob}: invalid run_formal={rf!r} output={out_rf!r}")
-              else: req_steps(fjob, st, fsteps, "success" if rf == "true" else "skipped")
+              else:
+                  if req_formal_by_job[fjob] and rf != "true": errors.append(f"{fjob}: mandatory run_formal=true not selected")
+                  req_steps(fjob, st, fsteps, "success" if rf == "true" else "skipped")
           if "conformance_fixtures_drift" in parsed:
               req_steps("conformance_fixtures_drift", parsed["conformance_fixtures_drift"]["steps"], ("openssl_pq", "setup_go", "drift"), "success")
           if "go_race_node" in parsed:
@@ -1156,7 +1245,7 @@ jobs:
               req_steps("test", st, ("test_gate", "strict_json"), "success")
               rt, out_rt, relay_trusted = obj.get("run_test"), os.environ.get("OUTPUT_test_run_test", ""), obj.get("relay_trusted")
               if rt not in ("true", "false") or rt != out_rt: errors.append(f"test: invalid run_test={rt!r} output={out_rt!r}")
-              elif go_only and rt != "true": errors.append("test: Go route requires run_test=true")
+              elif require_test and rt != "true": errors.append("test: mandatory run_test=true not selected")
               if relay_trusted not in ("true", "false"): errors.append(f"test: invalid relay_trusted={relay_trusted!r}")
               if rt in ("true", "false") and relay_trusted in ("true", "false"):
                   run_on = rt == "true"

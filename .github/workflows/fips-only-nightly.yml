@@ -41,7 +41,22 @@ jobs:
 
       - name: Run FIPS-only smoke and conformance lane
         run: |
-          set -uo pipefail
+          set -euo pipefail
+          unset RUBIN_GO_ONLY RUBIN_P2P_INTEROP
+          go_only="false"
+          if [[ "${GITHUB_REPOSITORY:-}" == "2tbmz9y2xt-lang/rubin-protocol" && "${GITHUB_REF:-}" == "refs/heads/main" && ("${GITHUB_EVENT_NAME:-}" == "schedule" || "${GITHUB_EVENT_NAME:-}" == "workflow_dispatch") ]]; then
+            event_sha="$(printf '%s' "${GITHUB_SHA:-}" | tr '[:upper:]' '[:lower:]')"
+            [[ "${event_sha}" =~ ^[0-9a-f]{40}$ && "${event_sha}" != "0000000000000000000000000000000000000000" ]] || { echo "ERROR: invalid nightly event SHA" >&2; exit 1; }
+            [[ "$(git rev-parse --verify "${event_sha}^{commit}")" == "${event_sha}" && "$(git rev-parse --verify "HEAD^{commit}")" == "${event_sha}" ]] || { echo "ERROR: nightly checkout mismatch" >&2; exit 1; }
+            git ls-tree -z "${event_sha}" -- tools/ci_test_relevance.py | python3 -I -c 'import re, sys; sys.exit(0 if re.fullmatch(rb"100(644|755) blob [0-9a-f]{40}\ttools/ci_test_relevance\.py\0", sys.stdin.buffer.read()) else 1)' || { echo "ERROR: missing or non-regular selector at ${event_sha}" >&2; exit 1; }
+            tmp_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/fips-route.XXXXXX")"; out_file="${tmp_dir}/route.out"
+            trap 'rm -rf -- "${tmp_dir}"' EXIT
+            git cat-file blob "${event_sha}:tools/ci_test_relevance.py" > "${tmp_dir}/selector.py"
+            : > "${out_file}"
+            env -u RUBIN_GO_ONLY -u RUBIN_P2P_INTEROP GITHUB_EVENT_NAME="${GITHUB_EVENT_NAME}" GITHUB_REPOSITORY="${GITHUB_REPOSITORY}" GITHUB_REF="${GITHUB_REF}" GITHUB_SHA="${event_sha}" GITHUB_OUTPUT="${out_file}" python3 -I "${tmp_dir}/selector.py" --fips-route
+            go_only="$(python3 -I -c 'import pathlib, sys; raw = pathlib.Path(sys.argv[1]).read_bytes(); print("true" if raw == b"go_only=true\n" else ("false" if raw == b"go_only=false\n" else sys.exit(1)))' "${out_file}")" || { echo "ERROR: invalid nightly selector output" >&2; exit 1; }
+          fi
+
           mkdir -p artifacts/fips-nightly
           : > artifacts/fips-nightly/status.tsv
 
@@ -49,10 +64,8 @@ jobs:
             local name="$1"
             shift
             local logfile="artifacts/fips-nightly/${name}.log"
-            set +e
-            "$@" >"$logfile" 2>&1
-            local rc=$?
-            set -e
+            local rc=0
+            "$@" >"$logfile" 2>&1 || rc=$?
             printf "%s\t%d\n" "$name" "$rc" >> artifacts/fips-nightly/status.tsv
             return 0
           }
@@ -62,62 +75,46 @@ jobs:
             'cd clients/go && go test ./consensus -run "TestVerifySig_(FIPSReadyModeValid|FIPSOnlyModeValidOrSkip|OpenSSLBackendErrorMapsToSigInvalid)$" -count=1'
           run_check "rust_verify_sig_smoke" scripts/dev-env.sh -- bash -lc \
             'cd clients/rust && cargo test -p rubin-consensus verify_sig_openssl::tests::'
-          run_check "conformance_sig_lane" scripts/dev-env.sh -- python3 \
-            conformance/runner/run_cv_bundle.py \
-            --only-gates CV-SIG CV-HTLC CV-HTLC-ORDERING
-
-          total_checks=$(wc -l < artifacts/fips-nightly/status.tsv | tr -d ' ')
-          failed_checks=$(awk -F'\t' '$2 != 0 {c++} END {print c+0}' artifacts/fips-nightly/status.tsv)
-          passed_checks=$((total_checks - failed_checks))
-          success=0
-          if [ "$failed_checks" -eq 0 ]; then
-            success=1
+          if [[ "${go_only}" == "true" ]]; then
+            conformance_log="artifacts/fips-nightly/conformance_sig_lane.log"; conformance_rc=0
+            scripts/dev-env.sh --go -- python3 conformance/runner/run_cv_bundle.py --go-only --only-gates CV-SIG CV-HTLC CV-HTLC-ORDERING >"${conformance_log}" 2>&1 || conformance_rc=$?
+            if [[ "${conformance_rc}" -eq 0 ]]; then
+              python3 -I -c 'import pathlib, sys; want = "PASS: 35 vectors (go-only, sha256=3425dd8a49b50a94b8ee9f01c9e1e1d2b6b46bf340e0d0fd3d8d45224313f094)"; lines = [ln for ln in pathlib.Path(sys.argv[1]).read_bytes().decode("utf-8").split("\n") if ln.strip()]; sys.exit(0 if sum(ln.strip().startswith("PASS: ") for ln in lines) == 1 and bool(lines) and lines[-1] == want else 1)' "${conformance_log}" 2>/dev/null || conformance_rc=1
+            fi
+            printf "conformance_sig_lane\t%d\n" "${conformance_rc}" >> artifacts/fips-nightly/status.tsv
+          else
+            run_check "conformance_sig_lane" scripts/dev-env.sh -- python3 \
+              conformance/runner/run_cv_bundle.py \
+              --only-gates CV-SIG CV-HTLC CV-HTLC-ORDERING
           fi
 
           ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          run_id="${GITHUB_RUN_ID}"
-          run_attempt="${GITHUB_RUN_ATTEMPT}"
-
-          cat > artifacts/fips-nightly/stability.json <<EOF
-          {
-            "timestamp_utc": "${ts}",
-            "run_id": "${run_id}",
-            "run_attempt": "${run_attempt}",
-            "fips_mode": "only",
-            "checks_total": ${total_checks},
-            "checks_passed": ${passed_checks},
-            "checks_failed": ${failed_checks},
-            "lane_success": ${success}
-          }
-          EOF
-
-          {
-            echo "# FIPS-only nightly triage"
-            echo ""
-            echo "- run_id: ${run_id}"
-            echo "- run_attempt: ${run_attempt}"
-            echo "- checks_total: ${total_checks}"
-            echo "- checks_failed: ${failed_checks}"
-            echo ""
-            echo "## Check results"
-            while IFS=$'\t' read -r name rc; do
-              if [ "$rc" -eq 0 ]; then
-                echo "- ${name}: PASS"
-              else
-                echo "- ${name}: FAIL (rc=${rc})"
-              fi
-            done < artifacts/fips-nightly/status.tsv
-            echo ""
-            echo "## Logs"
-            while IFS=$'\t' read -r name rc; do
-              echo "- artifacts/fips-nightly/${name}.log"
-            done < artifacts/fips-nightly/status.tsv
-          } > artifacts/fips-nightly/triage.md
-
-          if [ "$failed_checks" -ne 0 ]; then
-            echo "FIPS-only nightly lane failed (${failed_checks}/${total_checks}). See artifacts/fips-nightly/triage.md"
-            exit 1
-          fi
+          TS="${ts}" RUN_ID="${GITHUB_RUN_ID:-}" RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT:-}" python3 -I - <<'PY'
+          import json, os, pathlib, re, sys
+          EXPECTED = ("fips_preflight", "go_verify_sig_smoke", "rust_verify_sig_smoke", "conformance_sig_lane")
+          DEC_RE, base, rows, status_err = re.compile(r"^(0|[1-9][0-9]*)$"), pathlib.Path("artifacts/fips-nightly"), [], None
+          try: text = (base / "status.tsv").read_bytes().decode("utf-8")
+          except (OSError, UnicodeDecodeError): status_err, text = "status.tsv unreadable or invalid UTF-8", ""
+          if status_err is None and ("\r" in text or "\x00" in text or not text.endswith("\n")): status_err = "status.tsv framing error"
+          if status_err is None:
+              lines = text[:-1].split("\n")
+              if len(lines) != len(EXPECTED): status_err = f"expected {len(EXPECTED)} status rows, got {len(lines)}"
+              else:
+                  for want, line in zip(EXPECTED, lines):
+                      cols = line.split("\t")
+                      if len(cols) != 2 or cols[0] != want or not DEC_RE.fullmatch(cols[1]): status_err = f"invalid status row for {want}: {line!r}"; break
+                      rows.append((want, int(cols[1])))
+          total, failed = len(EXPECTED), (sum(1 for _, rc in rows if rc != 0) if status_err is None else len(EXPECTED))
+          passed, success = total - failed, (1 if status_err is None and failed == 0 else 0)
+          doc = {"timestamp_utc": os.environ["TS"], "run_id": os.environ["RUN_ID"], "run_attempt": os.environ["RUN_ATTEMPT"], "fips_mode": "only", "checks_total": total, "checks_passed": passed, "checks_failed": failed, "lane_success": success}
+          (base / "stability.json").write_text(json.dumps(doc, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+          results = [f"- status.tsv: FAIL ({status_err})"] if status_err else [f"- {name}: {'PASS' if rc == 0 else f'FAIL (rc={rc})'}" for name, rc in rows]
+          triage = ["# FIPS-only nightly triage", "", f"- run_id: {doc['run_id']}", f"- run_attempt: {doc['run_attempt']}", f"- checks_total: {total}", f"- checks_failed: {failed}", "", "## Check results", *results, "", "## Logs", *(f"- artifacts/fips-nightly/{name}.log" for name in EXPECTED)]
+          (base / "triage.md").write_text("\n".join(triage) + "\n", encoding="utf-8")
+          if success != 1:
+              print(f"FIPS-only nightly lane failed ({status_err or f'{failed}/{total}'}). See artifacts/fips-nightly/triage.md")
+              sys.exit(1)
+          PY
 
       - name: Upload FIPS-only nightly artifacts
         if: always()
