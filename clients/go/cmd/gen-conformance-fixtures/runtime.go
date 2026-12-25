@@ -14,7 +14,6 @@ import (
 	"io"
 	"maps"
 	"math"
-	"math/bits"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -25,6 +24,7 @@ import (
 	"unicode"
 
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus"
+	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/memberprice"
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/node"
 )
 
@@ -1091,78 +1091,155 @@ func updateDevnetVaultCreateVector(
 	v["chain_id_hex"] = hex.EncodeToString(devnetChainID[:])
 }
 
-// pinDevnetEvidenceFeeMetadata writes the input value and the derived
-// expect_fee onto a devnet operator-evidence vector, then fails
-// generation unless the resulting fee clears live mempool admission by
-// devnetEvidenceMinFeeMarginFactor.
-//
-// The value must be pinned by the generator, not left in the JSON: the
-// shared updateSingleInputSignedVector helper writes only tx_hex and
-// covenant_data, the evidence scripts seed the node's UTXO set from
-// utxos[0].value, and a value disagreeing with the one signed over
-// yields a different sighash and an invalid signature.
-//
-// outValue is cross-checked against the transaction the caller's
-// update* helper actually signed, so a call site whose arguments drift
-// from the emitted bytes fails here rather than only at /submit_tx.
-//
-// The floor is re-derived from the emitted transaction rather than
-// assumed. The comparison mirrors feeRateBelowFloor in
-// clients/go/node/mempool_fee_floor.go, including its weight==0
-// fail-closed arm.
+// pinDevnetEvidenceFeeMetadata writes the input value and derived expect_fee
+// onto a devnet vector after verifying the emitted transaction clears twice
+// its member-price fee floor (RUBIN_MEMPOOL_POLICY.md Section 10).
 func pinDevnetEvidenceFeeMetadata(f *fixtureFile, id string, inValue uint64, outValue uint64) {
 	if outValue > inValue {
 		fatalf("%s: output value %d exceeds input value %d", id, outValue, inValue)
 	}
 	fee := inValue - outValue
-
 	v := findVector(f, id)
 	utxos := anyToSliceMap(v["utxos"])
 	if len(utxos) != 1 {
 		fatalf("%s: want 1 utxo, got %d", id, len(utxos))
 	}
+	tx, err := parseDevnetEvidenceTx(id, v)
+	if err != nil {
+		fatalf("%v", err)
+	}
+	if err := checkDevnetEvidenceOutputSum(id, tx.Outputs, outValue); err != nil {
+		fatalf("%v", err)
+	}
+	resolved, err := resolveDevnetEvidenceInput(id, utxos[0], tx, inValue)
+	if err != nil {
+		fatalf("%v", err)
+	}
+	if err := checkDevnetEvidenceFeeMargin(id, fee, tx, resolved); err != nil {
+		fatalf("%v", err)
+	}
 	utxos[0]["value"] = float64(inValue)
 	v["utxos"] = utxos
 	v["expect_fee"] = float64(fee)
+}
 
+// parseDevnetEvidenceTx decodes and parses the exact emitted transaction bytes from vector v.
+func parseDevnetEvidenceTx(id string, v map[string]any) (*consensus.Tx, error) {
 	txHex, ok := v["tx_hex"].(string)
 	if !ok {
-		fatalf("%s: tx_hex is not a string", id)
+		return nil, fmt.Errorf("%s: tx_hex is not a string", id)
 	}
 	txBytes, err := hex.DecodeString(txHex)
 	if err != nil {
-		fatalf("%s: decode tx_hex: %v", id, err)
+		return nil, fmt.Errorf("%s: decode tx_hex: %w", id, err)
 	}
-	tx, _, _, _, err := consensus.ParseTx(txBytes)
+	tx, _, _, consumed, err := consensus.ParseTx(txBytes)
 	if err != nil {
-		fatalf("%s: parse emitted tx: %v", id, err)
+		return nil, fmt.Errorf("%s: parse emitted tx: %w", id, err)
 	}
+	if consumed != len(txBytes) {
+		return nil, fmt.Errorf("%s: parse emitted tx consumed %d of %d bytes", id, consumed, len(txBytes))
+	}
+	return tx, nil
+}
 
+// checkDevnetEvidenceOutputSum verifies emitted outputs sum without overflow to outValue.
+func checkDevnetEvidenceOutputSum(id string, outputs []consensus.TxOutput, outValue uint64) error {
 	var sumOut uint64
-	for i, out := range tx.Outputs {
+	for i, out := range outputs {
 		if sumOut > math.MaxUint64-out.Value {
-			fatalf("%s: emitted tx output value sum overflows at index %d", id, i)
+			return fmt.Errorf("%s: emitted tx output value sum overflows at index %d", id, i)
 		}
 		sumOut += out.Value
 	}
 	if sumOut != outValue {
-		fatalf("%s: emitted tx output sum %d does not match outValue %d", id, sumOut, outValue)
+		return fmt.Errorf("%s: emitted tx output sum %d does not match outValue %d", id, sumOut, outValue)
 	}
+	return nil
+}
 
+// parseDevnetEvidenceOutpoint parses txid and vout from the single vector UTXO map.
+func parseDevnetEvidenceOutpoint(id string, raw map[string]any) (consensus.Outpoint, error) {
+	prevTxidHex, ok := raw["txid"].(string)
+	if !ok {
+		return consensus.Outpoint{}, fmt.Errorf("%s: utxos[0].txid is not a string", id)
+	}
+	prevTxidBytes, err := hex.DecodeString(prevTxidHex)
+	if err != nil || len(prevTxidBytes) != 32 {
+		return consensus.Outpoint{}, fmt.Errorf("%s: utxos[0].txid invalid hex32", id)
+	}
+	prevVout, err := parseJSONUint32(id+".utxos[0].vout", raw["vout"])
+	if err != nil {
+		return consensus.Outpoint{}, err
+	}
+	return consensus.Outpoint{Txid: [32]byte(prevTxidBytes), Vout: prevVout}, nil
+}
+
+// parseDevnetEvidenceEntry decodes covenant_data and optional covenant_type for the resolved UTXO.
+func parseDevnetEvidenceEntry(id string, raw map[string]any, inValue uint64) (consensus.UtxoEntry, error) {
+	covDataHex, ok := raw["covenant_data"].(string)
+	if !ok {
+		return consensus.UtxoEntry{}, fmt.Errorf("%s: utxos[0].covenant_data is not a string", id)
+	}
+	covData, err := hex.DecodeString(covDataHex)
+	if err != nil {
+		return consensus.UtxoEntry{}, fmt.Errorf("%s: utxos[0].covenant_data hex: %w", id, err)
+	}
+	var covType uint16
+	if raw["covenant_type"] != nil {
+		covTypeU32, err := parseJSONUint32(id+".utxos[0].covenant_type", raw["covenant_type"])
+		if err != nil || covTypeU32 > math.MaxUint16 {
+			return consensus.UtxoEntry{}, fmt.Errorf("%s: utxos[0].covenant_type invalid uint16", id)
+		}
+		covType = uint16(min(covTypeU32, math.MaxUint16))
+	}
+	return consensus.UtxoEntry{Value: inValue, CovenantType: covType, CovenantData: covData}, nil
+}
+
+// resolveDevnetEvidenceInput binds the single vector UTXO to tx.Inputs[0].
+func resolveDevnetEvidenceInput(id string, raw map[string]any, tx *consensus.Tx, inValue uint64) (map[consensus.Outpoint]consensus.UtxoEntry, error) {
+	if len(tx.Inputs) != 1 {
+		return nil, fmt.Errorf("%s: want 1 emitted tx input, got %d", id, len(tx.Inputs))
+	}
+	op, err := parseDevnetEvidenceOutpoint(id, raw)
+	if err != nil {
+		return nil, err
+	}
+	if op != (consensus.Outpoint{Txid: tx.Inputs[0].PrevTxid, Vout: tx.Inputs[0].PrevVout}) {
+		return nil, fmt.Errorf("%s: utxos[0] outpoint does not match emitted tx input 0", id)
+	}
+	entry, err := parseDevnetEvidenceEntry(id, raw, inValue)
+	if err != nil {
+		return nil, err
+	}
+	return map[consensus.Outpoint]consensus.UtxoEntry{op: entry}, nil
+}
+
+// checkDevnetEvidenceFeeMargin computes transaction weight and state delta before checking the fee margin.
+func checkDevnetEvidenceFeeMargin(id string, fee uint64, tx *consensus.Tx, resolved map[consensus.Outpoint]consensus.UtxoEntry) error {
 	weight, _, _, err := consensus.TxWeightAndStats(tx)
 	if err != nil {
-		fatalf("%s: tx weight: %v", id, err)
+		return fmt.Errorf("%s: tx weight: %w", id, err)
 	}
-	if weight == 0 {
-		fatalf("%s: emitted tx has zero weight", id)
+	stateDelta, err := memberprice.StateDelta(tx, resolved)
+	if err != nil {
+		return fmt.Errorf("%s: state delta: %w", id, err)
 	}
-	hi, required := bits.Mul64(weight, node.DefaultMempoolMinFeeRate*devnetEvidenceMinFeeMarginFactor)
-	if hi != 0 || fee < required {
-		fatalf(
-			"%s: fee=%d below required=%d (weight=%d min_fee_rate=%d margin=%dx); raise devnetEvidenceInputValue",
-			id, fee, required, weight, node.DefaultMempoolMinFeeRate, devnetEvidenceMinFeeMarginFactor,
-		)
+	return checkDevnetEvidenceQuotedMargin(id, fee, weight, stateDelta)
+}
+
+// checkDevnetEvidenceQuotedMargin checks fee against devnetEvidenceMinFeeMarginFactor times the unit member price.
+func checkDevnetEvidenceQuotedMargin(id string, fee uint64, weight uint64, stateDelta int64) error {
+	effWeight, unitPrice, err := memberprice.Quote(weight, stateDelta, memberprice.DefaultRateP)
+	if err != nil {
+		return fmt.Errorf("%s: member price: %w", id, err)
 	}
+	required, ok := memberprice.CheckedMulU64(unitPrice, devnetEvidenceMinFeeMarginFactor)
+	if !ok || !memberprice.FeeSufficient(consensus.Uint128FromU64(fee), required) {
+		return fmt.Errorf("%s: fee=%d below required=%s (weight=%d state_delta=%d effective_weight=%d unit_price=%s margin=%dx); raise devnetEvidenceInputValue",
+			id, fee, required.String(), weight, stateDelta, effWeight, unitPrice.String(), devnetEvidenceMinFeeMarginFactor)
+	}
+	return nil
 }
 
 func updateVaultSpendVectorsVaultFixture(
