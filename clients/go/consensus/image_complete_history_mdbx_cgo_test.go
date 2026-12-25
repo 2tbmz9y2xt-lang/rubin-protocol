@@ -3289,28 +3289,10 @@ func TestImageCompleteHistoryMDBXControls(t *testing.T) {
 		}
 		testHistoryLawCases(t, newHistoryWorld(t, 0x70, 1, mdbx.StorageProfilePrunedV1, false), one)
 	})
-	t.Run("entry_sizes", testHistoryEntrySizes)
 	small := newHistoryArchives(t, 0x6a, false, 719, 720, 721)
 	t.Run("protected_headers", func(t *testing.T) { testHistoryProtectedHeaders(t, small) })
 	t.Run("source_error", func(t *testing.T) { testHistorySourceError(t, small[720].open(t)) })
 	t.Run("wide_work", func(t *testing.T) { testHistoryWideWork(t, &small[720].world) })
-}
-
-func testHistoryEntrySizes(t *testing.T) {
-	payload, possible, shifted := make([]byte, 547), big.NewInt(1), new(big.Int) // bit n stands for n bytes
-	for count := uint64(1); count <= 2; count++ {
-		sums := new(big.Int)
-		for data := range uint64(MAX_COVENANT_DATA_PER_OUTPUT + 1) {
-			sums.Or(sums, shifted.Lsh(possible, uint(55+data+uint64(len(AppendCompactSize(nil, data))))))
-		}
-		possible = sums
-		for size := 56 * count; size <= 65_596*count; size++ {
-			binary.BigEndian.PutUint64(payload[531:], count)
-			binary.BigEndian.PutUint64(payload[539:], size)
-			refused := imageHistoryImpossible(payload)
-			logicalMDBXAssert(t, refused == (possible.Bit(int(size)) == 0), "%d entries of %d bytes: refused=%t", count, size, refused)
-		}
-	}
 }
 
 func testHistoryDrainedPair(t *testing.T) {

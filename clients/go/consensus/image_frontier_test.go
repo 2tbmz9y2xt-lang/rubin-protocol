@@ -6,6 +6,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+	"math/big"
+	"math/bits"
 	"slices"
 	"testing"
 
@@ -303,5 +305,62 @@ func TestImageFrontierV1StreamingResumeAndErrors(t *testing.T) {
 	nearLimit, errNear := RestoreImageFrontierV1(9_000_000_000_000, logicalStateValidTotalLimit-10, &kBit1, ImageFrontierStateV1{Levels: []ImageFrontierLevelV1{lvlBranch0}})
 	if _, err := nearLimit.PushStateEntryBytes(rawEntries[1]); eCap3 != nil || eCap100 != nil || errNear != nil || !errors.Is(err, errImageFrontierInvalid) {
 		t.Fatalf("cap/total limit = (%v,%v,%v,%v)", eCap3, eCap100, errNear, err)
+	}
+}
+
+// TestImageFrontierEntryTotals compares the totals of one and of two entries with the sums of the lengths of an entry (RUBIN_CONSENSUS_STATE_MACHINE.md Section 2.5).
+func TestImageFrontierEntryTotals(t *testing.T) {
+	before := imageAllFFKey
+	before[35] = 0xfe
+	level := ImageFrontierLevelV1{Depth: 287, Zero: mdbx.TreeChildV1{ID: mdbx.TreeNodeIDV1{Kind: mdbx.TreeNodeLeafV1, Depth: 288, RoutingKey: before}}}
+	missing := map[uint64][]uint64{1: {309, 310, 65_594, 65_595}, 2: {131_190, 131_191}}
+	possible, shifted := big.NewInt(1), new(big.Int) // bit n stands for n bytes
+	for count := uint64(1); count <= 2; count++ {
+		sums := new(big.Int)
+		for data := range uint64(MAX_COVENANT_DATA_PER_OUTPUT + 1) {
+			sums.Or(sums, shifted.Lsh(possible, uint(55+data+uint64(len(AppendCompactSize(nil, data))))))
+		}
+		possible = sums
+		state := ImageFrontierStateV1{LeafDigest: testHashByte(1), Levels: slices.Repeat([]ImageFrontierLevelV1{level}, int(count-1))}
+		var refused []uint64
+		for size := 56 * count; size <= 65_596*count; size++ {
+			want, held := error(nil), [2]uint64{count, size}
+			if possible.Bit(int(size)) == 0 {
+				refused = append(refused, size)
+				want, held = errImageFrontierInvalid, [2]uint64{}
+			}
+			f, err := RestoreImageFrontierV1(count, size, &imageAllFFKey, state)
+			if any(err) != any(want) || [2]uint64{f.Count(), f.Bytes()} != held {
+				t.Fatalf("%d entries of %d bytes = (%+v, %v), want %v", count, size, f, err, want)
+			}
+		}
+		if !slices.Equal(refused, missing[count]) {
+			t.Fatalf("no %d entries have %v bytes, want %v", count, refused, missing[count])
+		}
+	}
+}
+
+func TestImageFrontierLargeTotals(t *testing.T) {
+	const wrapped, many uint64 = 281_457_797_889_985, 1_000_000_000_000
+	if high, low := bits.Mul64(wrapped, 65_596); high != 1 || low != 15_761_636_681_904_444 {
+		t.Fatalf("greatest total = %d * 2^64 + %d", high, low)
+	}
+	zero := mdbx.TreeNodeIDV1{Kind: mdbx.TreeNodeBranchV1, Depth: 1} // room for more entries than a uint64 counts
+	state := ImageFrontierStateV1{LeafDigest: testHashByte(1), Levels: []ImageFrontierLevelV1{{Zero: mdbx.TreeChildV1{ID: zero}}}}
+	for _, tc := range []struct {
+		entries, size uint64
+		want          error
+	}{
+		{wrapped, 15_761_636_681_904_443, nil},
+		{many, 65_595_999_999_999_997, nil},
+		{many, 65_595_999_999_999_998, errImageFrontierInvalid},
+		{many, 65_595_999_999_999_999, errImageFrontierInvalid},
+		{many, 65_596_000_000_000_000, nil},
+		{9_000_000_000_000, 576_460_752_303_423_488, errImageFrontierInvalid}, // no total reaches 2^59
+	} {
+		f, err := RestoreImageFrontierV1(tc.entries, tc.size, &[36]byte{0x80}, state)
+		if any(err) != any(tc.want) || (f == nil) != (tc.want != nil) {
+			t.Fatalf("%d entries of %d bytes = (%+v, %v), want %v", tc.entries, tc.size, f, err, tc.want)
+		}
 	}
 }
