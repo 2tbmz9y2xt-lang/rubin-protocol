@@ -50,7 +50,6 @@ type (
 		want    []mdbx.TreeImageRecordV1
 		derived ImageCompleteDerivedV1                                       // of the law
 		stage   *imageCompleteStage                                          // with the presence of present
-		missed  error                                                        // of the scope after the constructor
 		grown   []uint64                                                     // the requests of the constructor
 		growth  func(grow func(uint64) error, bytes uint64) error            // replaces a request
 		reach   func(step string)                                            // runs before the law and before the constructor
@@ -274,7 +273,6 @@ func (r *completeRun) construct(t *testing.T, reader *mdbx.Reader, account *mdbx
 		} else {
 			err = run()
 		}
-		r.missed = scope.missed
 		if r.drop != nil {
 			r.drop(&in, &law)
 		}
@@ -1345,7 +1343,6 @@ func testCompleteConstructorFault(t *testing.T, w *historyTestWorld) {
 				assertHistoryRefusal(t, err, fault.kind, fault.cause)
 			}
 			logicalMDBXAssert(t, lookups == 6 && slices.Equal(r.grown, []uint64{completeHoldPruned}), "%d lookups after requests for %v bytes", lookups, r.grown)
-			logicalMDBXAssert(t, any(r.missed) == any(result), "the scope keeps the lookup error %v, want %v", r.missed, result)
 			completeBase720.assertPaid(t, r, 1)
 		})
 	}

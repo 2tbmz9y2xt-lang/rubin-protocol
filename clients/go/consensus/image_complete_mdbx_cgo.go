@@ -119,7 +119,7 @@ func (p *imageCompleteStage) cost() ImageCompleteHistoryBudgetV1 {
 // publication returns the COMPLETE descriptor of derived (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8). The caller must have bound the facts of the scope and
 // derived to the stored checkpoint, which is not checked here. It refuses a bound below its record count, copies derived before the first foreign call,
 // prepays its whole cost and calls grow once before it allocates by height. The descriptor owns its bytes, needs the grown reservation until its last pass,
-// and keeps the source, the context and the grant balance. Any failure returns the zero descriptor and keeps the debits.
+// and keeps the source, the context and the grant balance. It serves one UpdateImageV1 call. Any failure returns the zero descriptor and keeps the debits.
 func (p *imageCompleteStage) publication(bound uint64, derived ImageCompleteDerivedV1, grow func(uint64) error) (mdbx.TreeImagePublicationV1, error) {
 	if p.records() > bound {
 		return mdbx.TreeImagePublicationV1{}, refuseImageHistory(imageHistoryCapacity, nil)
@@ -144,7 +144,7 @@ func (p *imageCompleteStage) publication(bound uint64, derived ImageCompleteDeri
 	return descriptor, nil
 }
 
-// fill detaches the scope and binds the hash of every height to the qualified path. The scope of p keeps the error of a lookup that fails.
+// fill detaches the scope and binds the hash of every height to the qualified path.
 func (d *imageCompleteStream) fill(p *imageCompleteStage) error {
 	facts := ImageCompletePlanInputV1{ExpectedOriginal: p.facts.ExpectedOriginal, Source: p.facts.Source}
 	d.imageHistoryScope = &imageHistoryScope{ctx: p.ctx, facts: facts, grant: p.grant, done: p.done, incarnation: p.incarnation}
@@ -152,11 +152,7 @@ func (d *imageCompleteStream) fill(p *imageCompleteStage) error {
 	check := imageHistoryCheck{imageHistoryScope: d.imageHistoryScope}
 	for i := range d.order {
 		height := uint64(i)
-		found := false
-		if err := d.bind(&check, height, func() error { found = true; return p.live() }); err != nil {
-			if !found {
-				p.missed = err
-			}
+		if err := d.bind(&check, height, p.live); err != nil {
 			return err
 		}
 		d.hashes[i], d.order[i] = check.fact.Hash, uint32(height) // #nosec G115 -- stageComplete bounds the heights.
