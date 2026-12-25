@@ -870,12 +870,13 @@ func testCompleteStaging(t *testing.T, w *historyTestWorld) {
 }
 
 // testCompleteLawPayload prepays the law for the shortest stored checkpoint, of no entry, and for terminal ones with 127 and 128 frontier levels. The charge
-// counts 34 bytes of the payload as one level, 287 and 289 here, and at most 288.
+// counts 34 bytes of the payload as one level, 287 and 289 here, and at most 288. A payload of less than one level, which no stored checkpoint has, is charged
+// the least fold.
 func testCompleteLawPayload(t *testing.T, w *historyTestWorld) {
 	for _, tc := range []struct {
 		payload int
 		hash    uint64
-	}{{549, 6_901}, {9_763, 105_274}, {9_835, 105_637}} {
+	}{{33, 1_150}, {549, 6_901}, {9_763, 105_274}, {9_835, 105_637}} {
 		t.Run(fmt.Sprint(tc.payload), func(t *testing.T) {
 			r := newHistoryRead(w, historyUniformBudget(1<<30))
 			err := r.plan(t, nil, historyHeld(func(s *imageHistoryScope) error {
@@ -887,9 +888,10 @@ func testCompleteLawPayload(t *testing.T, w *historyTestWorld) {
 	}
 }
 
-// testCompleteHeights stages base heights that no fixture path reaches and stops at the request for the reservation. Up to it the constructor allocates
-// nothing by height.
+// testCompleteHeights stages base heights that no fixture path reaches and stops at the request for the reservation. Up to it the constructor neither copies
+// derived nor allocates by height.
 func testCompleteHeights(t *testing.T, w *historyTestWorld) {
+	derived := ImageCompleteDerivedV1{Authority: make([]byte, mdbx.MaxMetadataBytes), Evidence: make([]byte, mdbx.MaxMetadataBytes)}
 	for _, tc := range []struct {
 		base  uint64
 		flags int
@@ -914,7 +916,7 @@ func testCompleteHeights(t *testing.T, w *historyTestWorld) {
 						stage.mark(tc.base, true, true)
 						var before, after runtime.MemStats
 						runtime.ReadMemStats(&before)
-						_, err = stage.publication(math.MaxUint64, ImageCompleteDerivedV1{}, func(bytes uint64) error {
+						_, err = stage.publication(math.MaxUint64, derived, func(bytes uint64) error {
 							runtime.ReadMemStats(&after)
 							allocated := after.TotalAlloc - before.TotalAlloc
 							logicalMDBXAssert(t, allocated < 256<<10, "%d bytes were allocated before the request for the reservation", allocated)
