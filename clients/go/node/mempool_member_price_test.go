@@ -263,6 +263,29 @@ func TestMemberPriceCarryOverspendAndMissingInput(t *testing.T) {
 		}
 	})
 
+	t.Run("output_carry_overspend_continues", func(t *testing.T) {
+		tx, resolved := makeSyntheticTwoInputTx([2]uint64{math.MaxUint64, 0}, [2]uint64{math.MaxUint64, 1})
+		res, err := evaluateStandardMemberPrecheckPrice(tx, resolved)
+		if err != nil {
+			t.Fatalf("output-carry overspend precheck returned error: %v", err)
+		}
+		if !res.overspend || res.sufficient || !res.fee.IsZero() {
+			t.Fatalf("output-carry overspend precheck = %+v, want overspend=true sufficient=false fee=0", res)
+		}
+	})
+
+	t.Run("output_carry_subtraction_preserves_high_limb", func(t *testing.T) {
+		tx, resolved := makeSyntheticTwoInputTx([2]uint64{math.MaxUint64, 7_830}, [2]uint64{math.MaxUint64, 1})
+		res, err := evaluateStandardMemberPrecheckPrice(tx, resolved)
+		if err != nil {
+			t.Fatalf("output-carry subtraction precheck returned error: %v", err)
+		}
+		want := consensus.Uint128FromU64(7_829)
+		if res.overspend || res.fee != want || res.required != want || !res.sufficient {
+			t.Fatalf("output-carry subtraction precheck = %+v, want overspend=false fee=7829 req=7829 sufficient=true", res)
+		}
+	})
+
 	t.Run("missing_second_input_retains_cause", func(t *testing.T) {
 		tx, resolved := makeSyntheticTwoInputTx([2]uint64{100_000, 100_000}, [2]uint64{50_000, 50_000})
 		delete(resolved, consensus.Outpoint{Txid: tx.Inputs[1].PrevTxid, Vout: tx.Inputs[1].PrevVout})
