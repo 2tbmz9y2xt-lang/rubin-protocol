@@ -48,11 +48,14 @@ type (
 		bound   uint64
 		fx      imageCompleteFixture
 		want    []mdbx.TreeImageRecordV1
-		grown   []uint64                                                                                        // the requests of the constructor
-		growth  func(grow func(uint64) error, bytes uint64) error                                               // replaces a request
-		reach   func(step string)                                                                               // runs before the law and before the constructor
-		beside  func(account *mdbx.OperationAccount, run func() error) error                                    // wraps both of them
-		drop    func(in *historyInput, law *ImageCompleteInputV1, derived ImageCompleteDerivedV1, flags []byte) // runs after them, before the hold of the walk ends
+		derived ImageCompleteDerivedV1                                       // of the law
+		stage   *imageCompleteStage                                          // with the presence of present
+		missed  error                                                        // of the scope after the constructor
+		grown   []uint64                                                     // the requests of the constructor
+		growth  func(grow func(uint64) error, bytes uint64) error            // replaces a request
+		reach   func(step string)                                            // runs before the law and before the constructor
+		beside  func(account *mdbx.OperationAccount, run func() error) error // wraps both of them
+		drop    func(in *historyInput, law *ImageCompleteInputV1)            // runs after them, before the hold of the walk ends
 	}
 	completeReplay = func(*mdbx.Reader, func(mdbx.TreeImageRecordV1) error) error
 	// completeUse gets a descriptor inside the planner and returns what the planner returns.
@@ -245,25 +248,23 @@ func (r *completeRun) construct(t *testing.T, reader *mdbx.Reader, account *mdbx
 		law.OuterIntent, law.ExpectedOriginal, law.TerminalSummary = in.OuterIntent, in.ExpectedOriginal, in.TerminalSummary
 		scope, err := enterImageHistory(r, &in)
 		logicalMDBXAssert(t, err == nil && checkImageCompleteBound(r.bound) == nil, "scope of the constructor: %v", err)
-		var derived ImageCompleteDerivedV1
-		var stage *imageCompleteStage
 		run := func() error {
 			return scope.hold(func() (err error) {
 				reach("law")
 				if err := scope.prepayCompleteLaw(law.StoredAuthority.Progress.Payload, r.fx.oldRaw); err != nil {
 					return err
 				}
-				derived, err = DeriveImageCompleteV1(law)
+				r.derived, err = DeriveImageCompleteV1(law)
 				logicalMDBXAssert(t, err == nil, "law: %v", err)
-				if stage, err = scope.stageComplete(); err != nil {
+				if r.stage, err = scope.stageComplete(); err != nil {
 					return err
 				}
-				stage.evidence = r.present.evidence
-				for height := range stage.heights {
-					stage.mark(height, r.present.quartets[height], r.present.headers[height])
+				r.stage.evidence = r.present.evidence
+				for height := range r.stage.heights {
+					r.stage.mark(height, r.present.quartets[height], r.present.headers[height])
 				}
 				reach("constructor")
-				publication, err = stage.publication(r.bound, derived, request)
+				publication, err = r.stage.publication(r.bound, r.derived, request)
 				logicalMDBXAssert(t, reflect.DeepEqual(historyValues(in), historyValues(r.input(reader, account))), "the attempt changed its input: %+v", in)
 				return err
 			})
@@ -273,8 +274,9 @@ func (r *completeRun) construct(t *testing.T, reader *mdbx.Reader, account *mdbx
 		} else {
 			err = run()
 		}
+		r.missed = scope.missed
 		if r.drop != nil {
-			r.drop(&in, &law, derived, stage.flags)
+			r.drop(&in, &law)
 		}
 		return err
 	})
@@ -566,38 +568,21 @@ func (p completePresence) seed(t *testing.T, w *historyTestWorld, store func([]m
 	return p
 }
 
-// completeForeignRows are the index rows of height for the active generation.
-func completeForeignRows(t *testing.T, w *historyTestWorld, height uint64) []mdbx.Mutation {
-	t.Helper()
-	fact := w.facts[height]
-	index, indexErr := mdbx.HeightKey(1, height)
-	owner, ownerErr := mdbx.CanonicalOwnerKey(1, fact.Hash)
-	logicalMDBXAssert(t, errors.Join(indexErr, ownerErr) == nil, "row codecs: %v %v", indexErr, ownerErr)
-	return []mdbx.Mutation{
-		btMutation(2, index, mdbx.ChainValue(fact.Hash, fact.Parent, fact.CumulativeChainwork)),
-		btMutation(7, owner, mdbx.CanonicalOwnerValue(height)),
-	}
-}
-
 // testCompleteSeeds runs an attempt on a clean copy and on copies where store put rows that the descriptor names.
 func testCompleteSeeds(t *testing.T, stored *historyStored, store func(*testing.T, *historyTestWorld, []mdbx.Mutation), after func(*testing.T, *historyTestWorld, []mdbx.Mutation)) {
 	genesis := map[uint64]bool{0: true}
 	for _, tc := range []struct {
 		name    string
 		present completePresence
-		foreign bool // the active generation owns the header
 	}{
-		{"clean", completePresence{}, false},
-		{"quartet_header_and_evidence", completePresence{genesis, genesis, true}, false},
-		{"header_of_another_owner", completePresence{headers: genesis}, true},
-		{"evidence", completePresence{evidence: true}, false},
+		{"clean", completePresence{}},
+		{"quartet_header_and_evidence", completePresence{genesis, genesis, true}},
+		{"header_of_another_owner", completePresence{headers: genesis}}, // like the header slot of a tree update: the active PRE_GENESIS pair has no index rows
+		{"evidence", completePresence{evidence: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w, seeded := stored.open(t), []mdbx.Mutation(nil)
 			present := tc.present.seed(t, w, func(rows []mdbx.Mutation) { seeded = rows })
-			if tc.foreign {
-				seeded = append(seeded, completeForeignRows(t, w, 0)...)
-			}
 			if len(seeded) > 0 {
 				store(t, w, seeded)
 			}
@@ -620,12 +605,13 @@ func TestImageCompleteMDBXPrior(t *testing.T) {
 	testCompleteSeeds(t, world.keep(t), completeStore, func(*testing.T, *historyTestWorld, []mdbx.Mutation) {})
 }
 
-// testCompleteScattered marks heights at both ends of the flag vector and inside one of its bytes. The rows are not stored, so only a direct pass sees them.
+// testCompleteScattered marks heights at both ends of the flag vector and inside one of its bytes. Each quartet comes with its header, some headers come alone.
+// The rows are not stored, so only a direct pass sees them.
 func testCompleteScattered(t *testing.T, w *historyTestWorld) {
 	r := newCompleteRun(w, 1_448)
 	r.present = completePresence{
-		quartets: map[uint64]bool{1: true, 3: true, 4: true, 361: true, 719: true},
-		headers:  map[uint64]bool{0: true, 2: true, 3: true, 5: true, 361: true, 720: true},
+		quartets: map[uint64]bool{0: true, 3: true, 4: true, 361: true, 720: true},
+		headers:  map[uint64]bool{0: true, 1: true, 3: true, 4: true, 5: true, 361: true, 362: true, 719: true, 720: true},
 	}
 	r.direct(t, func(publication mdbx.TreeImagePublicationV1, reader *mdbx.Reader) {
 		r.whole(t, publication.Replay, reader)
@@ -657,29 +643,45 @@ func TestImageCompleteMDBXBindings(t *testing.T) {
 	t.Run("owned", testCompleteOwned)
 }
 
-// testCompleteOwned overwrites every byte that the caller lent to the constructor or got from the law before the walk hold ends.
+// testCompleteOwned overwrites every byte that the caller lent to the constructor or got from the law, before the walk hold ends or already in the request for
+// the reservation.
 func testCompleteOwned(t *testing.T) {
 	w := completeBase720.world(t, 0xa4)
-	r, dropped := newCompleteRun(w, 1_448), false
-	r.present = completePresence{quartets: map[uint64]bool{0: true, 2: true}, headers: map[uint64]bool{1: true, 2: true}, evidence: true}
-	r.drop = func(in *historyInput, law *ImageCompleteInputV1, derived ImageCompleteDerivedV1, flags []byte) {
-		lent := [][]byte{derived.Authority, derived.Evidence, derived.CurrentRootBinding, derived.LagRootBinding, law.StoredAuthority.Progress.Payload, flags}
-		for _, raw := range lent {
-			logicalMDBXAssert(t, len(raw) > 0, "an empty encoding")
-			for i := range raw {
-				raw[i] ^= 0xff
+	for _, site := range []string{"after_the_constructor", "in_the_request"} {
+		t.Run(site, func(t *testing.T) {
+			r, spoiled := newCompleteRun(w, 1_448), 0
+			r.present = completePresence{quartets: map[uint64]bool{0: true, 2: true}, headers: map[uint64]bool{0: true, 1: true, 2: true}, evidence: true}
+			spoil := func(lent ...[]byte) {
+				for _, raw := range append(lent, r.derived.Authority, r.derived.Evidence, r.derived.CurrentRootBinding, r.derived.LagRootBinding) {
+					logicalMDBXAssert(t, len(raw) > 0, "an empty encoding")
+					for i := range raw {
+						raw[i] ^= 0xff
+					}
+				}
+				r.stage.evidence = false
+				spoiled++
 			}
-		}
-		*law.WalkOutcome.Current.Top.Node, *law.WalkOutcome.Lag.Top.Node = mdbx.TreeNodeIDV1{}, mdbx.TreeNodeIDV1{}
-		historySpoil(in)
-		*in, *law, dropped = historyInput{}, ImageCompleteInputV1{}, true
+			if site == "in_the_request" {
+				r.growth = func(grow func(uint64) error, bytes uint64) error {
+					spoil()
+					return grow(bytes)
+				}
+			} else {
+				r.drop = func(in *historyInput, law *ImageCompleteInputV1) {
+					spoil(law.StoredAuthority.Progress.Payload, r.stage.flags)
+					*law.WalkOutcome.Current.Top.Node, *law.WalkOutcome.Lag.Top.Node = mdbx.TreeNodeIDV1{}, mdbx.TreeNodeIDV1{}
+					historySpoil(in)
+					*in, *law = historyInput{}, ImageCompleteInputV1{}
+				}
+			}
+			r.direct(t, func(publication mdbx.TreeImagePublicationV1, reader *mdbx.Reader) {
+				logicalMDBXAssert(t, spoiled == 1, "the inputs were overwritten %d times", spoiled)
+				for range 2 {
+					r.whole(t, publication.Replay, reader)
+				}
+			})
+		})
 	}
-	r.direct(t, func(publication mdbx.TreeImagePublicationV1, reader *mdbx.Reader) {
-		logicalMDBXAssert(t, dropped, "the inputs are still intact")
-		for range 2 {
-			r.whole(t, publication.Replay, reader)
-		}
-	})
 }
 
 func TestImageCompleteMDBXLimits(t *testing.T) {
@@ -709,6 +711,8 @@ func TestImageCompleteMDBXLimits(t *testing.T) {
 		logicalMDBXAssert(t, checkImageCompleteBound(1) == nil && checkImageCompleteBound(math.MaxUint64) == nil, "a positive bound was refused")
 	})
 	t.Run("same_grant", func(t *testing.T) { testCompleteSameGrant(t, pruned) })
+	t.Run("staging", func(t *testing.T) { testCompleteStaging(t, pruned) })
+	t.Run("law_payload", func(t *testing.T) { testCompleteLawPayload(t, pruned) })
 	t.Run("heights", func(t *testing.T) { testCompleteHeights(t, pruned) })
 	t.Run("order", testCompleteOrder)
 }
@@ -834,6 +838,39 @@ func testCompleteSameGrant(t *testing.T, w *historyTestWorld) {
 	}
 }
 
+// testCompleteStaging stages the presence without the temporary hold and after the guard was lost.
+func testCompleteStaging(t *testing.T, w *historyTestWorld) {
+	stage := func(s *imageHistoryScope) error {
+		stage, err := s.stageComplete()
+		logicalMDBXAssert(t, stage == nil, "staged %+v", stage)
+		return err
+	}
+	free := newHistoryRead(w, historyUniformBudget(1<<30))
+	assertHistoryRefusal(t, free.plan(t, nil, func(_ *historyInput, s *imageHistoryScope) error { return stage(s) }), imageHistoryInvalidInput, nil)
+	lost := newHistoryRead(w, historyUniformBudget(1<<30))
+	assertHistoryRefusal(t, lost.plan(t, nil, historyHeld(func(s *imageHistoryScope) error {
+		lost.revoked = true
+		return stage(s)
+	})), imageHistoryStaleGuard, nil)
+}
+
+// testCompleteLawPayload prepays the law for payloads outside the range of a stored checkpoint: below one level and above the greatest depth.
+func testCompleteLawPayload(t *testing.T, w *historyTestWorld) {
+	for _, tc := range []struct {
+		payload int
+		hash    uint64
+	}{{33, 1_150}, {34, 1_456}, {9_792, 105_637}, {9_826, 105_637}} {
+		t.Run(fmt.Sprint(tc.payload), func(t *testing.T) {
+			r := newHistoryRead(w, historyUniformBudget(1<<30))
+			err := r.plan(t, nil, historyHeld(func(s *imageHistoryScope) error {
+				return s.prepayCompleteLaw(make([]byte, tc.payload), make([]byte, 1_000))
+			}))
+			logicalMDBXAssert(t, err == nil, "prepayment: %v", err)
+			r.assertSpent(t, completeLawCost(tc.hash), ImageCompleteHistoryObservedV1{})
+		})
+	}
+}
+
 // testCompleteHeights stages base heights that no fixture path reaches and stops at the request for the reservation.
 func testCompleteHeights(t *testing.T, w *historyTestWorld) {
 	for _, tc := range []struct {
@@ -869,11 +906,27 @@ func testCompleteHeights(t *testing.T, w *historyTestWorld) {
 					})
 				})
 			}))
-			cause := errors.Unwrap(err)
-			assertHistoryRefusal(t, err, imageHistoryCapacity, cause)
+			kind, cause := imageHistoryCapacity, errors.Unwrap(err)
+			if tc.fits {
+				kind = imageHistoryInvalidInput
+			}
+			assertHistoryRefusal(t, err, kind, cause)
 			logicalMDBXAssert(t, slices.Equal(requests, []uint64{tc.bytes}) && (any(cause) == any(errHistoryEffect)) == tc.fits && mdbx.IsOperationReservationCapacity(cause) == !tc.fits, "requests for %v bytes: %v", requests, cause)
 		})
 	}
+	t.Run("closed_hold", func(t *testing.T) {
+		var closed func(uint64) error
+		err := newHistoryRun(w, historyUniformBudget(1<<60)).plan(t, nil, historyHeld(func(s *imageHistoryScope) error {
+			_ = s.facts.Account.WithGrowingReservationV1(func(grow func(uint64) error) error { closed = grow; return nil })
+			stage, err := s.stageComplete()
+			logicalMDBXAssert(t, err == nil, "stage: %v", err)
+			_, err = stage.publication(math.MaxUint64, ImageCompleteDerivedV1{}, closed)
+			return err
+		}))
+		cause := closed(1)
+		logicalMDBXAssert(t, cause != nil && !mdbx.IsOperationReservationCapacity(cause), "closed hold: %v", cause)
+		assertHistoryRefusal(t, err, imageHistoryInvalidInput, cause)
+	})
 	t.Run("overflow", func(t *testing.T) {
 		change := func(in *historyInput) { in.ExpectedOriginal.Intent.Base.Height = math.MaxUint32 + 1 }
 		err := newHistoryRun(w, historyUniformBudget(1<<60)).plan(t, change, historyHeld(func(s *imageHistoryScope) error {
@@ -885,8 +938,7 @@ func testCompleteHeights(t *testing.T, w *historyTestWorld) {
 	})
 }
 
-// testCompleteOrder counts the comparisons of the sort from the moves of its entries. An entry that sinks is compared once with each child that it meets,
-// or its two children with each other first.
+// testCompleteOrder counts the comparisons of the sort and stops it at the first one above its charge.
 func testCompleteOrder(t *testing.T) {
 	stream := func(hashes [][32]byte) *imageCompleteStream {
 		d := &imageCompleteStream{hashes: hashes, order: make([]uint32, len(hashes))}
@@ -906,37 +958,23 @@ func testCompleteOrder(t *testing.T) {
 				for i := range hashes {
 					binary.BigEndian.PutUint64(hashes[i][:], key(i))
 				}
-				d, comparisons := stream(hashes), tc.count-1 // of the neighbors
-				sink := func(heap []uint32, root int) {
-					if root >= len(heap) {
-						return
-					}
-					entry := heap[root]
-					d.sift(heap, root)
-					for at := slices.Index(heap, entry); ; at = (at - 1) / 2 {
-						comparisons += min(2, max(0, len(heap)-2*at-1))
-						if at == root {
-							return
-						}
-					}
+				d, comparisons := stream(hashes), 0
+				err := d.sort(func(a, b uint32) bool {
+					comparisons++
+					logicalMDBXAssert(t, comparisons <= tc.bound, "comparison %d, at most %d are charged", comparisons, tc.bound)
+					return d.less(a, b)
+				})
+				logicalMDBXAssert(t, err == nil && len(d.order) == tc.count, "sort of %d heights: %v", len(d.order), err)
+				for i := 1; i < tc.count; i++ {
+					logicalMDBXAssert(t, bytes.Compare(hashes[d.order[i-1]][:], hashes[d.order[i]][:]) < 0, "the hashes do not increase at %d", i)
 				}
-				for root := tc.count / 2; root > 0; root-- {
-					sink(d.order, root-1)
-				}
-				for last := tc.count - 1; last > 0; last-- {
-					d.order[0], d.order[last] = d.order[last], d.order[0]
-					sink(d.order[:last], 0)
-				}
-				sorted := stream(hashes)
-				logicalMDBXAssert(t, sorted.sort() == nil && slices.Equal(sorted.order, d.order), "the sort returned another order")
-				logicalMDBXAssert(t, slices.IsSortedFunc(sorted.order, func(a, b uint32) int { return bytes.Compare(hashes[a][:], hashes[b][:]) }), "the hashes do not increase")
-				logicalMDBXAssert(t, comparisons <= tc.bound, "%d comparisons, at most %d are charged", comparisons, tc.bound)
 			})
 		}
 	}
 	t.Run("equal_hashes", func(t *testing.T) {
 		hashes := [][32]byte{testHashByte(4), testHashByte(9), testHashByte(1), testHashByte(9), testHashByte(7)}
-		err := stream(hashes).sort()
+		d := stream(hashes)
+		err := d.sort(d.less)
 		failure, ok := any(err).(*imageHistoryFailure)
 		logicalMDBXAssert(t, ok && (failure.height == 1 || failure.height == 3), "equal hashes: %v", err)
 		assertCompleteChanged(t, err, failure.height)
@@ -968,6 +1006,7 @@ func TestImageCompleteMDBXReplay(t *testing.T) {
 		{"lost_source", testCompleteLostSource},
 		{"fault_in_yield", testCompleteFaultInYield},
 		{"fault_in_lookup", testCompleteFaultInLookup},
+		{"every_callback", func(t *testing.T, _ *historyTestWorld) { testCompleteEveryCallback(t) }},
 		{"fifth_pass", testCompleteFifthPass},
 		{"changed_header", testCompleteChangedHeader},
 		{"constructor", testCompleteConstructorFault},
@@ -1109,6 +1148,64 @@ func testCompleteFaultInLookup(t *testing.T, w *historyTestWorld) {
 	}
 }
 
+// testCompleteEveryCallback applies one fault at each callback and in each offer of the four ordinary passes in turn. Neither a lookup nor an offer may follow.
+func testCompleteEveryCallback(t *testing.T) {
+	w := completeBase0.world(t, 0xc3)
+	for _, tc := range []struct {
+		historyFault
+		unseen  string // no fault at these calls: the last one of a poll is passive
+		changed bool   // the fault comes only inside a lookup, together with a changed header
+		events  int
+	}{
+		{historyFault{"revoked", func(r *historyRun) { r.revoked = true }, imageHistoryStaleGuard, nil}, "incarnation", false, 392},
+		{historyFault{"canceled", func(r *historyRun) { r.end(context.Canceled) }, imageHistoryCanceled, context.Canceled}, "", false, 392},
+		{historyFault{"deadline", (*historyRun).expire, imageHistoryCanceled, context.DeadlineExceeded}, "", false, 392},
+		{historyFault{"revoked_with_changed_header", func(r *historyRun) { r.revoked = true }, imageHistoryStaleGuard, nil}, "", true, 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for at := range tc.events + 1 { // the last run has no fault
+				r, events, applied := newCompleteRun(w, 8), 0, false
+				event := func(site string) {
+					if events++; events == at+1 && site != tc.unseen {
+						applied = true
+						tc.apply(r.historyRun)
+					}
+				}
+				r.direct(t, func(publication mdbx.TreeImagePublicationV1, reader *mdbx.Reader) {
+					r.header = func(fact *ImageCompleteHeaderFactV1) {
+						logicalMDBXAssert(t, !applied, "a lookup follows event %d", at)
+						if !tc.changed {
+							return
+						}
+						if event("header"); applied {
+							completeRenonce(t, fact, false)
+						}
+					}
+					if !tc.changed {
+						r.hook = event
+					}
+					var err error
+					for pass := 0; pass < 4 && err == nil; pass++ {
+						_, err = r.pass(t, publication.Replay, reader, func(int, mdbx.TreeImageRecordV1) error {
+							logicalMDBXAssert(t, !applied, "an offer follows event %d", at)
+							if !tc.changed {
+								event("offer")
+							}
+							return nil
+						})
+					}
+					r.hook = nil
+					if applied && at < tc.events {
+						assertHistoryRefusal(t, err, tc.kind, tc.cause)
+						return
+					}
+					logicalMDBXAssert(t, err == nil && (at < tc.events || events == tc.events), "without a fault: %v after %d events, want %d", err, events, tc.events)
+				})
+			}
+		})
+	}
+}
+
 // testCompleteFifthPass faults the source or the context after four passes. Only the source can still stop the stream.
 func testCompleteFifthPass(t *testing.T, w *historyTestWorld) {
 	canceled, revoked := func(r *historyRun) { r.end(context.Canceled) }, func(r *historyRun) { r.revoked = true }
@@ -1225,7 +1322,9 @@ func testCompleteConstructorFault(t *testing.T, w *historyTestWorld) {
 				}
 				r.lookup = func() error { return result }
 				r.header = func(fact *ImageCompleteHeaderFactV1) {
-					if lookups++; fact.Height != 5 {
+					lookups++
+					logicalMDBXAssert(t, lookups <= 6, "lookup %d follows the fault", lookups)
+					if fact.Height != 5 {
 						return
 					}
 					fault.apply(r.historyRun)
@@ -1246,6 +1345,7 @@ func testCompleteConstructorFault(t *testing.T, w *historyTestWorld) {
 				assertHistoryRefusal(t, err, fault.kind, fault.cause)
 			}
 			logicalMDBXAssert(t, lookups == 6 && slices.Equal(r.grown, []uint64{completeHoldPruned}), "%d lookups after requests for %v bytes", lookups, r.grown)
+			logicalMDBXAssert(t, any(r.missed) == any(result), "the scope keeps the lookup error %v, want %v", r.missed, result)
 			completeBase720.assertPaid(t, r, 1)
 		})
 	}

@@ -106,7 +106,7 @@ func (p *imageCompleteStage) reservation() uint64 {
 }
 
 // cost bounds the fill, the sort with its validation and five passes. Building the heap and taking n entries from it compare at most
-// 2*n*bits.Len64(n) times.
+// 2*n*bits.Len64(n) times. The work of the native update on the offers is not in it.
 func (p *imageCompleteStage) cost() ImageCompleteHistoryBudgetV1 {
 	n := p.heights
 	checks, order := imageCompleteHeaderChecks*n, 2*n*uint64(bits.Len64(n))+n // #nosec G115 -- a bit length is at most 64.
@@ -116,30 +116,35 @@ func (p *imageCompleteStage) cost() ImageCompleteHistoryBudgetV1 {
 	}
 }
 
-// publication returns the COMPLETE descriptor of derived (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8). It refuses a bound below its record count, prepays its
-// whole cost and calls grow once before it allocates by height. The descriptor owns its bytes, needs the grown reservation until its last pass, and keeps the source,
-// the context and the grant balance. Any failure returns the zero descriptor and keeps the debits.
+// publication returns the COMPLETE descriptor of derived (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8). The caller must have bound the facts of the scope and
+// derived to the stored checkpoint, which is not checked here. It refuses a bound below its record count, copies derived before the first foreign call,
+// prepays its whole cost and calls grow once before it allocates by height. The descriptor owns its bytes, needs the grown reservation until its last pass,
+// and keeps the source, the context and the grant balance. Any failure returns the zero descriptor and keeps the debits.
 func (p *imageCompleteStage) publication(bound uint64, derived ImageCompleteDerivedV1, grow func(uint64) error) (mdbx.TreeImagePublicationV1, error) {
 	if p.records() > bound {
 		return mdbx.TreeImagePublicationV1{}, refuseImageHistory(imageHistoryCapacity, nil)
 	}
 	stream := &imageCompleteStream{current: derived.OriginalCurrentID, lag: derived.OriginalLagID}
+	descriptor := stream.compose(p, derived)
 	err := imageHistorySteps(func() error {
 		return p.dispatch(p.cost(), true, func() error {
-			if err := grow(p.reservation()); err != nil {
+			err := grow(p.reservation())
+			if err == nil {
+				return nil
+			}
+			if mdbx.IsOperationReservationCapacity(err) {
 				return refuseImageHistory(imageHistoryCapacity, err)
 			}
-			return nil
+			return refuseImageHistory(imageHistoryInvalidInput, err)
 		})
-	}, func() error { return stream.fill(p) }, stream.sort)
+	}, func() error { return stream.fill(p) }, func() error { return stream.sort(stream.less) })
 	if err != nil {
 		return mdbx.TreeImagePublicationV1{}, err
 	}
-	stream.compose(p, derived)
-	return mdbx.TreeImagePublicationV1{Tag: 4, Authority: bytes.Clone(derived.Authority), RecordLimit: p.records(), Replay: stream.replay}, nil
+	return descriptor, nil
 }
 
-// fill detaches the scope and binds the hash of every height to the qualified path.
+// fill detaches the scope and binds the hash of every height to the qualified path. The scope of p keeps the error of a lookup that fails.
 func (d *imageCompleteStream) fill(p *imageCompleteStage) error {
 	facts := ImageCompletePlanInputV1{ExpectedOriginal: p.facts.ExpectedOriginal, Source: p.facts.Source}
 	d.imageHistoryScope = &imageHistoryScope{ctx: p.ctx, facts: facts, grant: p.grant, done: p.done, incarnation: p.incarnation}
@@ -147,7 +152,11 @@ func (d *imageCompleteStream) fill(p *imageCompleteStage) error {
 	check := imageHistoryCheck{imageHistoryScope: d.imageHistoryScope}
 	for i := range d.order {
 		height := uint64(i)
-		if err := d.bind(&check, height, p.live); err != nil {
+		found := false
+		if err := d.bind(&check, height, func() error { found = true; return p.live() }); err != nil {
+			if !found {
+				p.missed = err
+			}
 			return err
 		}
 		d.hashes[i], d.order[i] = check.fact.Hash, uint32(height) // #nosec G115 -- stageComplete bounds the heights.
@@ -177,34 +186,34 @@ func (d *imageCompleteStream) lookup(height uint64, poll func() error) (ImageCom
 	return fact, poll()
 }
 
-// sort orders the heights by unsigned hash with an in-place heapsort and refuses two heights with one hash.
-func (d *imageCompleteStream) sort() error {
+// sort orders the heights by less with an in-place heapsort and refuses two heights with one hash.
+func (d *imageCompleteStream) sort(less func(a, b uint32) bool) error {
 	for root := len(d.order) / 2; root > 0; root-- {
-		d.sift(d.order, root-1)
+		siftImageHeights(d.order, root-1, less)
 	}
 	for last := len(d.order) - 1; last > 0; last-- {
 		d.order[0], d.order[last] = d.order[last], d.order[0]
-		d.sift(d.order[:last], 0)
+		siftImageHeights(d.order[:last], 0, less)
 	}
 	for i := 1; i < len(d.order); i++ {
-		if !d.less(d.order[i-1], d.order[i]) {
+		if !less(d.order[i-1], d.order[i]) {
 			return changedImageHeader(uint64(d.order[i]))
 		}
 	}
 	return nil
 }
 
-// sift moves the entry at root down until no child in heap has a larger hash.
-func (d *imageCompleteStream) sift(heap []uint32, root int) {
+// siftImageHeights moves the entry at root down until no child in heap is above it.
+func siftImageHeights(heap []uint32, root int, less func(a, b uint32) bool) {
 	for {
 		child := 2*root + 1
 		if child >= len(heap) {
 			return
 		}
-		if child+1 < len(heap) && d.less(heap[child], heap[child+1]) {
+		if child+1 < len(heap) && less(heap[child], heap[child+1]) {
 			child++
 		}
-		if !d.less(heap[root], heap[child]) {
+		if !less(heap[root], heap[child]) {
 			return
 		}
 		heap[root], heap[child] = heap[child], heap[root]
@@ -212,6 +221,7 @@ func (d *imageCompleteStream) sift(heap []uint32, root int) {
 	}
 }
 
+// less compares the unsigned hashes of two heights.
 func (d *imageCompleteStream) less(a, b uint32) bool {
 	return bytes.Compare(d.hashes[a][:], d.hashes[b][:]) < 0
 }
@@ -220,8 +230,9 @@ func changedImageHeader(height uint64) error {
 	return imageHistoryContradiction(imageHistoryRow{known: true, height: height}, imageHistoryProtectedHeader)
 }
 
-// compose copies derived into the rank 0 records: three consultations, the retained counters, the new root bindings and the evidence.
-func (d *imageCompleteStream) compose(p *imageCompleteStage, derived ImageCompleteDerivedV1) {
+// compose copies derived into the rank 0 records (three consultations, the retained counters, the new root bindings and the evidence) and into the
+// descriptor of d. The temporary reservation covers the copies until the growth.
+func (d *imageCompleteStream) compose(p *imageCompleteStage, derived ImageCompleteDerivedV1) mdbx.TreeImagePublicationV1 {
 	meta, summary := mdbx.TreeSchemaV1DBIs()[0], p.facts.TerminalSummary
 	for i, key := range []byte{0x00, 0x01, 0x03} {
 		d.meta[i] = mdbx.TreeImageRecordV1{Kind: 4, Consulted: mdbx.ConsultedRow{DBI: meta, Key: []byte{key}}}
@@ -232,6 +243,7 @@ func (d *imageCompleteStream) compose(p *imageCompleteStage, derived ImageComple
 	bindings.Rows[1].Literal = bytes.Clone(derived.LagRootBinding)
 	evidence := append([]byte{0x12}, derived.EvidenceID[:]...)
 	d.meta[3], d.meta[4], d.meta[5] = counters, bindings, imageCompleteShared(0, evidence, p.evidence, bytes.Clone(derived.Evidence))
+	return mdbx.TreeImagePublicationV1{Tag: 4, Authority: bytes.Clone(derived.Authority), RecordLimit: p.records(), Replay: d.replay}
 }
 
 func imageCompleteRow(rank uint8, key []byte, present bool, literal []byte) mdbx.Mutation {

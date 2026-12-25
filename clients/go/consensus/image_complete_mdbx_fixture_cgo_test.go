@@ -38,9 +38,11 @@ func TestImageCompleteMDBXFixtureFaults(t *testing.T) {
 	t.Run("rejected_offer", func(t *testing.T) { testCompleteRejection(t, pruned, live(pruned)) })
 	t.Run("unwound_offer", func(t *testing.T) { testCompleteUnwoundOffer(t, pruned, live(pruned)) })
 	t.Run("commit", testCompleteFixtureCommit)
+	t.Run("canceled_commit", func(t *testing.T) { testCompleteFixtureCanceledCommit(t, pruned) })
 }
 
-// testCompleteFixturePassReads requires five passes to add nothing to the native calls of an attempt. It returns the attempt with the passes and its calls.
+// testCompleteFixturePassReads requires the constructor and its five passes to add nothing to the native calls of an attempt that a small bound ends before
+// both. It returns the attempt with the passes and its calls.
 func testCompleteFixturePassReads(t *testing.T, w *historyTestWorld, bound uint64) (*completeRun, mdbx.SelectedDamageEvidence) {
 	t.Helper()
 	attempt := func(passes int) (*completeRun, mdbx.SelectedDamageEvidence) {
@@ -53,9 +55,13 @@ func testCompleteFixturePassReads(t *testing.T, w *historyTestWorld, bound uint6
 		})
 		return r, *counts
 	}
+	short := newCompleteRun(w, bound-1)
+	refused := short.selected(t, mdbx.SelectedDamageProbeOnly, 0, nil)
+	assertHistoryRefusal(t, short.refused(t), imageHistoryCapacity, nil)
 	_, none := attempt(0)
+	logicalMDBXAssert(t, none == *refused && none.BeginOld == 1, "native calls with the constructor %+v, without it %+v", none, *refused)
 	r, five := attempt(5)
-	logicalMDBXAssert(t, five == none && none.BeginOld == 1, "native calls with five passes %+v, without a pass %+v", five, none)
+	logicalMDBXAssert(t, five == none, "native calls with five passes %+v, without a pass %+v", five, none)
 	return r, five
 }
 
@@ -165,5 +171,27 @@ func testCompleteFixtureCommit(t *testing.T) {
 	lost, ok := any(err).(*mdbx.CommitError)
 	logicalMDBXAssert(t, ok && lost.Truth == mdbx.CommitTruthNew && lost.ReadbackCause == nil, "commit error: %v", err)
 	logicalMDBXAssert(t, passes == 5 && accepted == 7_240 && counts.Commits == 1 && counts.BeginRead == 1, "%d passes with %d offers, native counts %+v", passes, accepted, *counts)
+	assertHistoryLive(t, w.owner, 0)
+}
+
+// testCompleteFixtureCanceledCommit ends the context inside the last offer of the fourth pass, the last one before the commit. The writer has started then, so
+// the store keeps the refusal, and the old state is read after a new open.
+func testCompleteFixtureCanceledCommit(t *testing.T, w *historyTestWorld) {
+	r, old, last := newCompleteRun(w, 1_448), w.captureOld(t), 0
+	counts := r.selected(t, mdbx.SelectedDamageProbeOnly, 0, nil)
+	truth, stage, err := r.launch(t, r.native(t, nil, func(pass, at int, forward func() error) error {
+		last = pass
+		err := forward()
+		if pass == 4 && at == 1_447 {
+			r.end(context.Canceled)
+		}
+		return err
+	}))
+	assertHistoryRefusal(t, err, imageHistoryCanceled, context.Canceled)
+	logicalMDBXAssert(t, truth == mdbx.CommitTruthOld && stage == mdbx.UpdateStageWriteStartedDefinitelyPrecommit && last == 4 && counts.BeginWrite == 1 && counts.Commits == 0, "update tuple: %v %v in pass %d, native counts %+v", truth, stage, last, *counts)
+	r.next(t, old, err)
+	w.store, err = mdbx.OpenTreeV1(w.dir, w.cfg, w.dbID)
+	logicalMDBXAssert(t, err == nil, "open after the refusal: %v", err)
+	r.next(t, old, nil)
 	assertHistoryLive(t, w.owner, 0)
 }
