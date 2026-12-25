@@ -148,7 +148,7 @@ func TestDAAdmissionSnapshot(t *testing.T) {
 		op.Vout += uint32(i)
 		mp.chainState.Utxos[op] = entry
 	}
-	if got, full := testing.AllocsPerRun(5, func() { mustDAAdmission(t, mp, raw[0]).Close() }), testing.AllocsPerRun(5, func() { _ = mp.chainState.admissionSnapshot() }); got != small || full <= got {
+	if got, full := testing.AllocsPerRun(5, func() { mustDAAdmission(t, mp, raw[0]).Close() }), testing.AllocsPerRun(5, func() { _ = copyUtxoSet(mp.chainState.Utxos) }); got != small || full <= got {
 		t.Fatalf("public/input/full snapshot allocations small=%v input=%v full=%v", small, got, full)
 	}
 }

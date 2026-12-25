@@ -257,20 +257,6 @@ func (s *ChainState) view() chainStateView {
 	}
 }
 
-func (s *ChainState) admissionSnapshot() *chainStateAdmissionSnapshot {
-	if s == nil {
-		return nil
-	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return &chainStateAdmissionSnapshot{
-		utxos:   copyUtxoSet(s.Utxos),
-		hasTip:  s.HasTip,
-		height:  s.Height,
-		tipHash: s.TipHash,
-	}
-}
-
 func (s *ChainState) admissionSnapshotForInputs(inputs []consensus.Outpoint) *chainStateAdmissionSnapshot {
 	if s == nil {
 		return nil

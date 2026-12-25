@@ -53,64 +53,46 @@ func buildPolicyInputSnapshotIfNeeded(parsedTx *consensus.Tx, snapshot *chainSta
 	return policyUtxos, nil
 }
 
-// checkTxParseAndContext resolves the chain-context inputs every
-// admission needs (next block height + MTP) and parses the candidate
-// transaction in canonical-bytes mode. Extracted from
-// checkTransactionWithSnapshot to keep cyclomatic complexity within
-// the repository's lint budget. Returns the parsed Tx, next-block
-// height, next-block MTP, or a typed admission error if any step
-// fails (Unavailable for chain-context failure, Rejected for parse
-// failure / trailing bytes).
-func (m *Mempool) checkTxParseAndContext(txBytes []byte, snapshot *chainStateAdmissionSnapshot, probe *relayAdmissionProbe) (*consensus.Tx, uint64, uint64, error) {
-	if snapshot == nil {
-		return nil, 0, 0, selectRelayDisposition(txAdmitUnavailable("nil chainstate"), RelayAdmissionUnavailable)
-	}
-	nextHeight, _, err := nextBlockContextFromFields(snapshot.hasTip, snapshot.height, snapshot.tipHash)
+// checkTxParseAndContext resolves next-block height and MTP from view, then
+// parses txBytes in canonical-bytes mode and records candidate identity on
+// probe. Returns unavailable on chain-context failure and rejected on parse or
+// trailing-bytes failure.
+func (m *Mempool) checkTxParseAndContext(txBytes []byte, view chainStateView, probe *relayAdmissionProbe) (*consensus.Tx, consensus.ParsedTxIDs, uint64, uint64, error) {
+	nextHeight, _, err := nextBlockContextFromFields(view.hasTip, view.height, view.tipHash)
 	if err != nil {
-		return nil, 0, 0, selectRelayDisposition(txAdmitUnavailable(err.Error()), RelayAdmissionUnavailable)
+		return nil, consensus.ParsedTxIDs{}, 0, 0, selectRelayDisposition(txAdmitUnavailable(err.Error()), RelayAdmissionUnavailable)
 	}
 	blockMTP, err := m.nextBlockMTP(nextHeight)
 	if err != nil {
-		return nil, 0, 0, selectRelayDisposition(txAdmitUnavailable(err.Error()), RelayAdmissionUnavailable)
+		return nil, consensus.ParsedTxIDs{}, 0, 0, selectRelayDisposition(txAdmitUnavailable(err.Error()), RelayAdmissionUnavailable)
 	}
 	parsedTx, txid, wtxid, consumed, err := consensus.ParseTx(txBytes)
 	if err != nil {
-		return nil, 0, 0, selectRelayDisposition(txAdmitRejected(err.Error()), RelayAdmissionStableTerminalReject)
+		return nil, consensus.ParsedTxIDs{}, 0, 0, selectRelayDisposition(txAdmitRejected(err.Error()), RelayAdmissionStableTerminalReject)
 	}
 	if consumed != len(txBytes) {
-		return nil, 0, 0, selectRelayDisposition(txAdmitRejected("trailing bytes after canonical tx"), RelayAdmissionStableTerminalReject)
+		return nil, consensus.ParsedTxIDs{}, 0, 0, selectRelayDisposition(txAdmitRejected("trailing bytes after canonical tx"), RelayAdmissionStableTerminalReject)
 	}
 	// The canonical identity exists from here on, so every later outcome
 	// reports the real candidate and an unparseable candidate reports none.
 	probe.noteIdentity(txid, wtxid)
-	return parsedTx, nextHeight, blockMTP, nil
+	return parsedTx, consensus.ParsedTxIDs{TxID: txid, WTxID: wtxid}, nextHeight, blockMTP, nil
 }
 
-// checkTransactionWithSnapshot validates a transaction against a consistent
-// owned admission snapshot plus an immutable mempool policy snapshot.
-//
-// `snappedFloor` is the rolling-relay-floor value snapped ONCE in the
-// caller (`addTxWithSource`) before either the precheck or the locked
-// admission path runs. The precheck uses this snapped value directly
-// (wave-6); the locked admission path enforces
-// `max(snappedFloor, m.currentMinFeeRateLocked())` (wave-8) so newer
-// HIGHER floors raised by `raiseMinFeeRateAfterEvictionLocked` win. The admission
-// guard excludes canonical-transition publication until this call returns.
-func (m *Mempool) checkTransactionWithSnapshot(txBytes []byte, snapshot *chainStateAdmissionSnapshot, policy MempoolConfig, snappedFloor uint64, probe *relayAdmissionProbe) (*consensus.CheckedTransaction, []consensus.Outpoint, int64, error) {
-	parsedTx, nextHeight, blockMTP, err := m.checkTxParseAndContext(txBytes, snapshot, probe)
+// checkTransactionWithSnapshot validates txBytes under the caller's held
+// ChainState admission read guard. It resolves tip/MTP context and canonical
+// parsing from view before copying only referenced input UTXOs via
+// admissionSnapshotForInputs, then runs floor precheck, consensus validation
+// without reparsing, static policy, and state-delta calculation.
+func (m *Mempool) checkTransactionWithSnapshot(txBytes []byte, view chainStateView, policy MempoolConfig, snappedFloor uint64, probe *relayAdmissionProbe) (*consensus.CheckedTransaction, []consensus.Outpoint, int64, error) {
+	parsedTx, ids, nextHeight, blockMTP, err := m.checkTxParseAndContext(txBytes, view, probe)
 	if err != nil {
 		return nil, nil, 0, err
 	}
+	snapshot := m.chainState.admissionSnapshotForInputs(relayMetadataInputs(parsedTx))
 	// Only plain P2PK candidates use the cheap floor reject. Transactions
 	// that may hit DA, CORE_ANCHOR, CORE_SIMPLICITY, or missing-UTXO policy lanes
 	// keep the existing validation and policy-error precedence below.
-	// Wave-4 (PR #1422): pass nextHeight + policy.RotationProvider so the
-	// precheck can defer on consensus-invalid P2PK output shapes
-	// (value==0, wrong covenant_data length, suite outside native create
-	// set) that ValidateTxCovenantsGenesis would return Rejected
-	// (terminal). Without these passes a below-floor + malformed tx
-	// would be misclassified as transient Unavailable instead of
-	// Rejected (terminal).
 	if err := cheapFeeFloorPrecheck(parsedTx, snapshot, snappedFloor, nextHeight, policy.RotationProvider, policy.SuiteRegistry); err != nil {
 		// The cheap precheck produces exactly one failure: below the rolling
 		// floor. Every shape it cannot decide defers to the slow path above.
@@ -123,15 +105,16 @@ func (m *Mempool) checkTransactionWithSnapshot(txBytes []byte, snapshot *chainSt
 	if err := m.rejectSimplicityPreActivationLane(parsedTx, policyUtxos, nextHeight, policy); err != nil {
 		return nil, nil, 0, err
 	}
-	checked, err := consensus.CheckTransactionWithOwnedUtxoSetAndValidationContext(
+	checked, err := consensus.CheckParsedTransactionWithOwnedUtxoSetAndSuiteContext(
 		txBytes,
+		parsedTx,
+		ids,
 		snapshot.utxos,
 		nextHeight,
 		blockMTP,
 		m.chainID,
-		// Same validation, same order, same errors: the only difference from
-		// the positional wrapper is that the live AddTx path carries this
-		// Mempool's positive signature cache into the suite-aware seam.
+		// Same validation, same order, same errors: the live AddTx path carries
+		// this Mempool's positive signature cache into the suite-aware seam.
 		consensus.SuiteValidationContext{
 			Rotation: policy.RotationProvider,
 			Registry: policy.SuiteRegistry,
