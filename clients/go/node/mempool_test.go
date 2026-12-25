@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -4423,10 +4424,16 @@ func TestMempoolSnapshotPendingOutpointRoundTripRestoresExactTokens(t *testing.T
 	}
 	keptEntry, _ := residentClaim(t, mp, txID(t, kept))
 	keptToken := keptEntry.token
+	if keptEntry.stateDelta != 89 {
+		t.Fatalf("kept stateDelta=%d, want 89", keptEntry.stateDelta)
+	}
 
 	snapshot, err := snapshotMempool(mp)
 	if err != nil {
 		t.Fatalf("snapshotMempool: %v", err)
+	}
+	if len(snapshot.entries) != 1 || snapshot.entries[0].stateDelta != 89 {
+		t.Fatalf("snapshot entries=%+v, want one entry with stateDelta=89", snapshot.entries)
 	}
 	discarded := mustBuildSignedTransferTx(t, st.Utxos, []consensus.Outpoint{outpoints[1]}, 100_000, 100_000, 2, fromKey, fromAddress, toAddress)
 	if err := mp.AddTx(discarded); err != nil {
@@ -4440,6 +4447,9 @@ func TestMempoolSnapshotPendingOutpointRoundTripRestoresExactTokens(t *testing.T
 		t.Fatal("restore kept a record admitted after the snapshot")
 	}
 	restored, claim := residentClaim(t, mp, txID(t, kept))
+	if restored.stateDelta != 89 {
+		t.Fatalf("restored stateDelta=%d, want 89", restored.stateDelta)
+	}
 	if restored.token != keptToken {
 		t.Fatalf("restored token seq=%d, want the exact pre-snapshot seq %d", restored.token.seq, keptToken.seq)
 	}
@@ -6737,5 +6747,256 @@ func TestMempoolDAKindGuardPreservesEarlierErrors(t *testing.T) {
 				t.Fatalf("mempool len=%d after an earlier refusal, want 0", mp.Len())
 			}
 		})
+	}
+}
+
+type stateDeltaCaseSpec struct {
+	name      string
+	wireBytes int
+	fee       uint64
+	weight    uint64
+	delta     int64
+	build     func(*testing.T, *ChainState, []consensus.Outpoint, *consensus.MLDSA87Keypair, []byte, []byte) ([]byte, []consensus.Outpoint)
+}
+
+func stateDeltaTestCases() []stateDeltaCaseSpec {
+	return []stateDeltaCaseSpec{
+		{
+			name:      "two_output",
+			wireBytes: 7_377,
+			fee:       7_829,
+			weight:    7_829,
+			delta:     89,
+			build: func(t *testing.T, st *ChainState, outpoints []consensus.Outpoint, signer *consensus.MLDSA87Keypair, fromAddr, toAddr []byte) ([]byte, []consensus.Outpoint) {
+				inputs := []consensus.Outpoint{outpoints[0]}
+				raw := mustBuildSignedTransferTx(t, st.Utxos, inputs, 100_000, 7_829, 1, signer, fromAddr, toAddr)
+				return raw, inputs
+			},
+		},
+		{
+			name:      "growth",
+			wireBytes: 7_421,
+			fee:       15_657,
+			weight:    8_005,
+			delta:     178,
+			build: func(t *testing.T, st *ChainState, outpoints []consensus.Outpoint, signer *consensus.MLDSA87Keypair, fromAddr, toAddr []byte) ([]byte, []consensus.Outpoint) {
+				_, _, raw := buildSignedGrowthTransfer(t, st, outpoints, signer, fromAddr, toAddr, 15_657)
+				return raw, []consensus.Outpoint{outpoints[0]}
+			},
+		},
+		{
+			name:      "consolidation",
+			wireBytes: 14_601,
+			fee:       15_052,
+			weight:    15_052,
+			delta:     -89,
+			build: func(t *testing.T, st *ChainState, outpoints []consensus.Outpoint, signer *consensus.MLDSA87Keypair, fromAddr, toAddr []byte) ([]byte, []consensus.Outpoint) {
+				_, _, raw := buildSignedConsolidationTransfer(t, st, outpoints, signer, fromAddr, toAddr, 15_052)
+				return raw, []consensus.Outpoint{outpoints[1], outpoints[2]}
+			},
+		},
+	}
+}
+
+func requireCompactStandardPresent(t *testing.T, mp *Mempool, txid, wtxid [32]byte, raw []byte, wantLen int) {
+	t.Helper()
+	if len(raw) != wantLen {
+		t.Fatalf("wire bytes=%d, want %d", len(raw), wantLen)
+	}
+	read := mp.ReadCompactStandard(CompactCandidateIdentity{TxID: txid, WTxID: wtxid}, uint64(wantLen))
+	if read.Disposition != CompactCandidatePresent || !bytes.Equal(read.Raw, raw) {
+		t.Fatalf("ReadCompactStandard disposition=%v raw_len=%d, want PRESENT with exact %d bytes", read.Disposition, len(read.Raw), wantLen)
+	}
+}
+
+func admitSignedStateDeltaCase(t *testing.T, tc stateDeltaCaseSpec) (*Mempool, []byte, [32]byte, [32]byte, []consensus.Outpoint) {
+	t.Helper()
+	st, outpoints, fromKey, fromAddr, toAddr := buildSignedMemberPriceFixture(t)
+	mp, err := NewMempool(st, nil, DevnetGenesisChainID())
+	if err != nil {
+		t.Fatalf("NewMempool: %v", err)
+	}
+	raw, wantInputs := tc.build(t, st, outpoints, fromKey, fromAddr, toAddr)
+	_, txid, wtxid, consumed, err := consensus.ParseTx(raw)
+	if err != nil || consumed != len(raw) {
+		t.Fatalf("ParseTx(%s): consumed=%d len=%d err=%v", tc.name, consumed, len(raw), err)
+	}
+	res := mp.AddRemoteTxForRelay(raw, nil)
+	if res.Err != nil || res.Disposition != RelayAdmissionRetained || res.TxID != txid || res.WTxID != wtxid {
+		t.Fatalf("AddRemoteTxForRelay(%s)=%+v, want RETAINED for %x/%x", tc.name, res, txid, wtxid)
+	}
+	requireCompactStandardPresent(t, mp, txid, wtxid, raw, tc.wireBytes)
+	return mp, raw, txid, wtxid, wantInputs
+}
+
+func assertFinalizedOwnerTokenOnInputs(t *testing.T, mp *Mempool, txid [32]byte, token PendingOutpointToken, inputs []consensus.Outpoint) {
+	t.Helper()
+	owner := mp.PendingOutpointOwner()
+	owner.mu.Lock()
+	defer owner.mu.Unlock()
+	claim := owner.byToken[token]
+	if claim == nil || !claim.finalized || claim.token != token || claim.txid != txid || !slices.Equal(claim.inputs, inputs) {
+		t.Fatalf("finalized claim=%+v, want finalized token %d for %x", claim, token.seq, txid)
+	}
+	for _, op := range inputs {
+		row, ok := owner.byOutpoint[op]
+		if !ok || row.token != token || row.txid != txid {
+			t.Fatalf("outpoint %x:%d row=(%+v, ok=%v), want token %d for %x", op.Txid, op.Vout, row, ok, token.seq, txid)
+		}
+	}
+}
+
+func assertMempoolEntryFieldsMatch(t *testing.T, label string, got mempoolEntry, want mempoolEntry) {
+	t.Helper()
+	if got.stateDelta != want.stateDelta {
+		t.Fatalf("%s stateDelta=%d, want %d", label, got.stateDelta, want.stateDelta)
+	}
+	if canonicalMempoolEntryFieldsOf(got) != canonicalMempoolEntryFieldsOf(want) {
+		t.Fatalf("%s scalar fields=%+v, want %+v", label, canonicalMempoolEntryFieldsOf(got), canonicalMempoolEntryFieldsOf(want))
+	}
+	if !bytes.Equal(got.raw, want.raw) || !slices.Equal(got.inputs, want.inputs) {
+		t.Fatalf("%s raw or inputs diverged from expected copy", label)
+	}
+}
+
+func TestMempoolStandardRemoteRetainsStateDelta(t *testing.T) {
+	for _, tc := range stateDeltaTestCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			mp, raw, txid, wtxid, wantInputs := admitSignedStateDeltaCase(t, tc)
+			entry, _ := residentClaim(t, mp, txid)
+			if entry.stateDelta != tc.delta {
+				t.Fatalf("%s resident stateDelta=%d, want %d", tc.name, entry.stateDelta, tc.delta)
+			}
+			want := mempoolEntry{
+				raw:          raw,
+				txid:         txid,
+				wtxid:        wtxid,
+				inputs:       wantInputs,
+				token:        entry.token,
+				fee:          consensus.Uint128FromU64(tc.fee),
+				weight:       tc.weight,
+				stateDelta:   tc.delta,
+				size:         tc.wireBytes,
+				admissionSeq: 1,
+				source:       mempoolTxSourceRemote,
+			}
+			assertMempoolEntryFieldsMatch(t, tc.name+" resident", *entry, want)
+			assertFinalizedOwnerTokenOnInputs(t, mp, txid, entry.token, wantInputs)
+		})
+	}
+}
+
+func assertSnapshotRestoreIsolation(t *testing.T, mp *Mempool, tc stateDeltaCaseSpec, want mempoolEntry) {
+	t.Helper()
+	snap, err := snapshotMempool(mp)
+	if err != nil || len(snap.entries) != 1 {
+		t.Fatalf("%s snapshotMempool=(%d entries, %v), want 1 entry", tc.name, len(snap.entries), err)
+	}
+	if snap.entries[0].stateDelta != tc.delta {
+		t.Fatalf("%s snapshot stateDelta=%d, want %d", tc.name, snap.entries[0].stateDelta, tc.delta)
+	}
+	assertMempoolEntryFieldsMatch(t, tc.name+" snapshot", snap.entries[0], want)
+	txs, wtxids, maxSeq, usedBytes, err := buildMempoolRestoreMaps(snap.entries, mp.maxTxs, mp.maxBytes)
+	if err != nil || maxSeq != 1 || usedBytes != tc.wireBytes || wtxids[want.wtxid] != want.txid || txs[want.txid] == nil {
+		t.Fatalf("%s buildMempoolRestoreMaps=(seq=%d used=%d err=%v)", tc.name, maxSeq, usedBytes, err)
+	}
+	assertMempoolEntryFieldsMatch(t, tc.name+" restore map", *txs[want.txid], want)
+	snap.entries[0].raw[0] ^= 0xff
+	snap.entries[0].inputs[0].Vout++
+	snap.entries[0].stateDelta = 0
+	liveAfter, _ := residentClaim(t, mp, want.txid)
+	assertMempoolEntryFieldsMatch(t, tc.name+" live after detached mutation", *liveAfter, want)
+	assertMempoolEntryFieldsMatch(t, tc.name+" restore map after detached mutation", *txs[want.txid], want)
+}
+
+func TestMempoolSnapshotRestorePreservesStateDelta(t *testing.T) {
+	for _, tc := range stateDeltaTestCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			mp, raw, txid, wtxid, wantInputs := admitSignedStateDeltaCase(t, tc)
+			liveBefore, _ := residentClaim(t, mp, txid)
+			want := mempoolEntry{
+				raw:          append([]byte(nil), raw...),
+				txid:         txid,
+				wtxid:        wtxid,
+				inputs:       append([]consensus.Outpoint(nil), wantInputs...),
+				token:        liveBefore.token,
+				fee:          consensus.Uint128FromU64(tc.fee),
+				weight:       tc.weight,
+				stateDelta:   tc.delta,
+				size:         tc.wireBytes,
+				admissionSeq: 1,
+				source:       mempoolTxSourceRemote,
+			}
+			assertSnapshotRestoreIsolation(t, mp, tc, want)
+			if tc.name != "consolidation" {
+				return
+			}
+			installSnap, err := snapshotMempool(mp)
+			if err != nil {
+				t.Fatalf("consolidation snapshotMempool before install: %v", err)
+			}
+			if err := installMempoolImageForTest(mp, installSnap); err != nil {
+				t.Fatalf("installMempoolImageForTest(consolidation): %v", err)
+			}
+			requireCompactStandardPresent(t, mp, txid, wtxid, raw, tc.wireBytes)
+			restored, _ := residentClaim(t, mp, txid)
+			assertMempoolEntryFieldsMatch(t, "consolidation installed", *restored, want)
+			assertFinalizedOwnerTokenOnInputs(t, mp, txid, want.token, want.inputs)
+		})
+	}
+}
+
+func TestMempoolMissingInputRejectsWithoutStateDeltaPublication(t *testing.T) {
+	st, outpoints, fromKey, fromAddr, toAddr := buildSignedMemberPriceFixture(t)
+	_, txid, raw := buildSignedGrowthTransfer(t, st, outpoints, fromKey, fromAddr, toAddr, 15_656)
+	_, parsedTxid, wtxid, consumed, err := consensus.ParseTx(raw)
+	if err != nil || consumed != len(raw) || parsedTxid != txid || len(raw) != 7_421 {
+		t.Fatalf("ParseTx growth transfer: consumed=%d len=%d err=%v", consumed, len(raw), err)
+	}
+	delete(st.Utxos, outpoints[0])
+	mp, err := NewMempool(st, nil, DevnetGenesisChainID())
+	if err != nil {
+		t.Fatalf("NewMempool: %v", err)
+	}
+	res := mp.AddRemoteTxForRelay(raw, nil)
+	var admitErr *TxAdmitError
+	if !errors.As(res.Err, &admitErr) || admitErr.Kind != TxAdmitRejected || admitErr.Message != "TX_ERR_MISSING_UTXO: utxo not found" {
+		t.Fatalf("missing input err=%v, want TxAdmitRejected TX_ERR_MISSING_UTXO: utxo not found", res.Err)
+	}
+	if errors.Unwrap(res.Err) != nil {
+		t.Fatalf("missing input unwrap=%v, want nil", errors.Unwrap(res.Err))
+	}
+	if res.Disposition != RelayAdmissionMissingDependency || res.HasAdmissionContext || res.AdmissionContext != (PendingOutpointAdmissionContext{}) {
+		t.Fatalf("missing input result=%+v, want MISSING_DEPENDENCY without admission context", res)
+	}
+	read := mp.ReadCompactStandard(CompactCandidateIdentity{TxID: txid, WTxID: wtxid}, 7_421)
+	if read.Disposition != CompactCandidateAbsent || len(read.Raw) != 0 {
+		t.Fatalf("ReadCompactStandard after missing input=%+v, want ABSENT", read)
+	}
+	mp.mu.RLock()
+	lastSeq := mp.lastAdmissionSeq
+	mp.mu.RUnlock()
+	outpointCount, claimCount, highWater := ownerCounts(mp)
+	if mp.Len() != 0 || lastSeq != 0 || outpointCount != 0 || claimCount != 0 || highWater != 0 {
+		t.Fatalf("post-rejection pool state len=%d seq=%d owner=(%d/%d/%d), want zero", mp.Len(), lastSeq, outpointCount, claimCount, highWater)
+	}
+}
+
+func TestMempoolStandardAdmissionStateDeltaHelper(t *testing.T) {
+	nonStandard := &consensus.CheckedTransaction{Tx: &consensus.Tx{TxKind: 0x01}}
+	delta, err := standardAdmissionStateDelta(nonStandard, nil)
+	if err != nil || delta != 0 {
+		t.Fatalf("non-standard helper=(%d, %v), want (0, nil)", delta, err)
+	}
+	missingInput := &consensus.CheckedTransaction{
+		Tx: &consensus.Tx{
+			TxKind: 0x00,
+			Inputs: []consensus.TxInput{{PrevTxid: [32]byte{0x42}, PrevVout: 0}},
+		},
+	}
+	delta, err = standardAdmissionStateDelta(missingInput, map[consensus.Outpoint]consensus.UtxoEntry{})
+	var admitErr *TxAdmitError
+	if delta != 0 || !errors.As(err, &admitErr) || admitErr.Kind != TxAdmitRejected || relayDispositionOf(err) != RelayAdmissionInternal {
+		t.Fatalf("missing pre-spend entry helper=(%d, %v, disp=%v), want TxAdmitRejected INTERNAL", delta, err, relayDispositionOf(err))
 	}
 }

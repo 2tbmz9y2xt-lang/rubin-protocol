@@ -7,6 +7,7 @@ import (
 	"os"
 	"reflect"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -1579,7 +1580,7 @@ func canonicalMOImageFingerprint(t *testing.T, mp *Mempool, generationAdvance ui
 			out.WriteString(" nil")
 			continue
 		}
-		fmt.Fprintf(&out, " raw=%x id=%x wid=%x tok=%p/%d fee=%d/%d weight=%d size=%d seq=%d src=%q", entry.raw, entry.txid, entry.wtxid, entry.token.owner, entry.token.seq, entry.fee.Hi, entry.fee.Lo, entry.weight, entry.size, entry.admissionSeq, entry.source)
+		fmt.Fprintf(&out, " raw=%x id=%x wid=%x tok=%p/%d fee=%d/%d weight=%d delta=%d size=%d seq=%d src=%q", entry.raw, entry.txid, entry.wtxid, entry.token.owner, entry.token.seq, entry.fee.Hi, entry.fee.Lo, entry.weight, entry.stateDelta, entry.size, entry.admissionSeq, entry.source)
 		for _, input := range entry.inputs {
 			fmt.Fprintf(&out, " in=%x/%d", input.Txid, input.Vout)
 		}
@@ -1667,4 +1668,108 @@ func TestCanonicalMempoolNonSpendableCovenantCauseExcludes(t *testing.T) {
 			t.Fatalf("covenant %d: checked=%v keep=%v err=%v, want exclusion without plan abort", covType, checked, keep, err)
 		}
 	}
+}
+
+func buildCanonicalMOGrowthTransfer(t *testing.T, f *canonicalMOFixture, fee uint64) ([]byte, [32]byte, [32]byte) {
+	t.Helper()
+	payee := mustNodeMLDSA87Keypair(t)
+	payeeAddr := consensus.P2PKCovenantDataForPubkey(payee.PubkeyBytes())
+	_, txid, raw := buildSignedGrowthTransfer(t, f.engine.chainState, f.ops, f.signer, f.address, payeeAddr, fee)
+	_, parsedTxid, wtxid, consumed, err := consensus.ParseTx(raw)
+	if err != nil || consumed != len(raw) || parsedTxid != txid {
+		t.Fatalf("ParseTx canonical growth transfer: consumed=%d len=%d err=%v", consumed, len(raw), err)
+	}
+	return raw, txid, wtxid
+}
+
+func TestCanonicalMOPlanCoinbaseConnectPreservesStateDelta(t *testing.T) {
+	f := newCanonicalMOFixture(t, 4, MempoolConfig{MaxTransactions: 1, MaxBytes: 22_022})
+	raw, txid, wtxid := buildCanonicalMOGrowthTransfer(t, f, 15_657)
+	res := f.mp.AddRemoteTxForRelay(raw, nil)
+	if res.Err != nil || res.Disposition != RelayAdmissionRetained {
+		t.Fatalf("AddRemoteTxForRelay growth transfer=%+v, want RETAINED", res)
+	}
+	requireCompactStandardPresent(t, f.mp, txid, wtxid, raw, 7_421)
+	beforeEntry, _ := residentClaim(t, f.mp, txid)
+	origToken := beforeEntry.token
+	if beforeEntry.stateDelta != 178 || beforeEntry.admissionSeq != 1 {
+		t.Fatalf("pre-connect entry delta=%d seq=%d, want 178/1", beforeEntry.stateDelta, beforeEntry.admissionSeq)
+	}
+	mustCanonicalMO(t, "applyCoinbase", f.applyCoinbase(t))
+	requireCompactStandardPresent(t, f.mp, txid, wtxid, raw, 7_421)
+	afterEntry, afterClaim := residentClaim(t, f.mp, txid)
+	if afterEntry.stateDelta != 178 {
+		t.Fatalf("post-connect survivor stateDelta=%d, want 178", afterEntry.stateDelta)
+	}
+	if afterEntry.admissionSeq != 1 || afterEntry.token != origToken || afterEntry.fee != consensus.Uint128FromU64(15_657) || afterEntry.weight != 8_005 || afterEntry.source != mempoolTxSourceRemote {
+		t.Fatalf("post-connect survivor fields=%+v, want seq=1 token=%d fee=15657 weight=8005 remote", afterEntry, origToken.seq)
+	}
+	wantInputs := []consensus.Outpoint{f.ops[0]}
+	if afterClaim == nil || !afterClaim.finalized || afterClaim.token != origToken || afterClaim.txid != txid || !slices.Equal(afterClaim.inputs, wantInputs) {
+		t.Fatalf("post-connect survivor claim=%+v, want unchanged finalized claim", afterClaim)
+	}
+	outpointCount, claimCount, highWater := ownerCounts(f.mp)
+	if outpointCount != 1 || claimCount != 1 || highWater != origToken.seq {
+		t.Fatalf("post-connect owner counts=(%d/%d/%d), want 1/1/%d", outpointCount, claimCount, highWater, origToken.seq)
+	}
+}
+
+func assertCanonicalPlanRejectsStateDeltaMismatch(t *testing.T, f *canonicalMOFixture, txid, wtxid [32]byte, raw []byte, wantMsg string) {
+	t.Helper()
+	owner := f.mp.PendingOutpointOwner()
+	_, beginErr := owner.beginTransition()
+	mustCanonicalMO(t, "beginTransition", beginErr)
+	defer owner.endTransitionAborted()
+	planSnapshot := mustCanonicalMOSnapshot(t, f.mp)
+	planSnapshot.entries[0].stateDelta = 0
+	beforePlan := canonicalMOImageFingerprint(t, f.mp, 0)
+	_, planErr := prepareCanonicalMempoolPlan(f.mp, planSnapshot, f.engine.chainState, 0, 1, f.engine.cfg.ChainID)
+	if !isCanonicalTransitionTerminalError(planErr) || planErr.Error() != "canonical mempool invariant: "+wantMsg {
+		t.Fatalf("prepareCanonicalMempoolPlan err=%v, want terminal %q", planErr, wantMsg)
+	}
+	if canonicalMOImageFingerprint(t, f.mp, 0) != beforePlan {
+		t.Fatalf("prepareCanonicalMempoolPlan mutated live image on stateDelta mismatch")
+	}
+	requireCompactStandardPresent(t, f.mp, txid, wtxid, raw, 7_421)
+	liveAfterPlan, _ := residentClaim(t, f.mp, txid)
+	if liveAfterPlan.stateDelta != 178 {
+		t.Fatalf("live stateDelta after rejected plan=%d, want 178", liveAfterPlan.stateDelta)
+	}
+}
+
+func TestCanonicalMOPlanLiveEntryStateDeltaMismatch(t *testing.T) {
+	f := newCanonicalMOFixture(t, 4, MempoolConfig{MaxTransactions: 1, MaxBytes: 22_022})
+	raw, txid, wtxid := buildCanonicalMOGrowthTransfer(t, f, 15_657)
+	res := f.mp.AddRemoteTxForRelay(raw, nil)
+	if res.Err != nil || res.Disposition != RelayAdmissionRetained {
+		t.Fatalf("AddRemoteTxForRelay growth transfer=%+v, want RETAINED", res)
+	}
+	requireCompactStandardPresent(t, f.mp, txid, wtxid, raw, 7_421)
+	origEntry, _ := residentClaim(t, f.mp, txid)
+	origToken := origEntry.token
+	if origEntry.stateDelta != 178 {
+		t.Fatalf("retained growth transfer stateDelta=%d, want 178", origEntry.stateDelta)
+	}
+	beforeFingerprint := canonicalMOImageFingerprint(t, f.mp, 0)
+	snapshot := mustCanonicalMOSnapshot(t, f.mp)
+	if len(snapshot.entries) != 1 || snapshot.entries[0].stateDelta != 178 {
+		t.Fatalf("snapshot entries=%+v, want one entry with stateDelta=178", snapshot.entries)
+	}
+	snapshot.entries[0].stateDelta = 0
+	f.mp.mu.RLock()
+	mismatchErr := validateCanonicalMempoolLiveEntryLocked(f.mp, snapshot.entries[0])
+	f.mp.mu.RUnlock()
+	wantMsg := fmt.Sprintf("mempool txid index mismatch for %x", txid)
+	if mismatchErr == nil || mismatchErr.Error() != wantMsg {
+		t.Fatalf("validateCanonicalMempoolLiveEntryLocked err=%v, want %q", mismatchErr, wantMsg)
+	}
+	requireCompactStandardPresent(t, f.mp, txid, wtxid, raw, 7_421)
+	liveEntry, liveClaim := residentClaim(t, f.mp, txid)
+	if liveEntry.stateDelta != 178 || liveEntry.token != origToken || liveClaim == nil || !liveClaim.finalized || liveClaim.token != origToken {
+		t.Fatalf("live resident after mismatch delta=%d token=%d claim=%+v, want 178 and unchanged token %d", liveEntry.stateDelta, liveEntry.token.seq, liveClaim, origToken.seq)
+	}
+	if canonicalMOImageFingerprint(t, f.mp, 0) != beforeFingerprint {
+		t.Fatalf("live image changed after validateCanonicalMempoolLiveEntryLocked mismatch")
+	}
+	assertCanonicalPlanRejectsStateDeltaMismatch(t, f, txid, wtxid, raw, wantMsg)
 }
