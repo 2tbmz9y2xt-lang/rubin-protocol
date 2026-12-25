@@ -435,6 +435,9 @@ func logicalStateEntryLength(entry UtxoEntry) uint64 {
 	return 55 + compactSizeLen(uint64(len(entry.CovenantData))) + uint64(len(entry.CovenantData))
 }
 
+// LogicalStateEntryLength returns the StateEntryBytes byte length of entry (RUBIN_CONSENSUS_STATE_MACHINE.md Section 2.5).
+func LogicalStateEntryLength(entry UtxoEntry) uint64 { return logicalStateEntryLength(entry) }
+
 func logicalStateEntryZero(entry UtxoEntry) bool {
 	return entry.Value == 0 && entry.CovenantType == 0 && len(entry.CovenantData) == 0 && entry.CreationHeight == 0 && !entry.CreatedByCoinbase
 }

@@ -494,13 +494,32 @@ const (
 )
 
 func TestLogicalStateEntryLengthLiterals(t *testing.T) {
+	op := Outpoint{Txid: filled32(0x22), Vout: 7}
 	for _, tc := range []struct {
 		data int
 		want uint64
-	}{{0, 56}, {252, 308}, {253, 311}, {65535, 65593}, {65536, 65596}} {
-		if got := logicalStateEntryLength(logicalStateTestEntry(tc.data, 1)); got != tc.want {
-			t.Fatalf("data %d length %d, want %d", tc.data, got, tc.want)
+	}{{0, 56}, {33, 89}, {252, 308}, {253, 311}, {65535, 65593}, {65536, 65596}} {
+		entry := logicalStateTestEntry(tc.data, 1)
+		if got := logicalStateEntryLength(entry); got != tc.want {
+			t.Fatalf("data %d internal length %d, want %d", tc.data, got, tc.want)
 		}
+		if got := LogicalStateEntryLength(entry); got != tc.want {
+			t.Fatalf("data %d exported length %d, want %d", tc.data, got, tc.want)
+		}
+		if got := uint64(len(logicalStateEntryBytes(op, entry))); got != tc.want {
+			t.Fatalf("data %d StateEntryBytes length %d, want %d", tc.data, got, tc.want)
+		}
+		var txOut []byte
+		txOut = AppendU64le(txOut, entry.Value)
+		txOut = AppendU16le(txOut, entry.CovenantType)
+		txOut = AppendCompactSize(txOut, uint64(len(entry.CovenantData)))
+		txOut = append(txOut, entry.CovenantData...)
+		if got := uint64(len(txOut)) + 45; got != tc.want {
+			t.Fatalf("data %d TxOutputBytes+45 length %d, want %d", tc.data, got, tc.want)
+		}
+	}
+	if MAX_BLOCK_NET_STATE_GROWTH_BYTES != 773120 {
+		t.Fatalf("MAX_BLOCK_NET_STATE_GROWTH_BYTES = %d, want 773120", MAX_BLOCK_NET_STATE_GROWTH_BYTES)
 	}
 }
 
