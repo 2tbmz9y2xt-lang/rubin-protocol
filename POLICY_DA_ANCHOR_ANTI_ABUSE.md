@@ -225,22 +225,13 @@ DA_ORPHAN_POOL_PER_DA_ID_MAX = 8 MiB
 DA_ORPHAN_TTL_BLOCKS = 3
 ```
 
-Storm mode enters immediately when:
+`DA_ORPHAN_TTL_BLOCKS` is not a storm-mode clock.
 
-```text
-orphan_pool_fill_pct > 90%
-```
-
-Storm mode exits after:
-
-```text
-orphan_pool_fill_pct < 70% for 3 consecutive accepted blocks
-```
-
-The exit hysteresis is expressed in block units (matching
-`DA_ORPHAN_TTL_BLOCKS`) rather than wall-clock seconds so that storm
-exit semantics remain deterministic across implementations and do not
-depend on a specific monotonic time source.
+Storm-mode state, timing and admission are defined only in
+`spec/RUBIN_COMPACT_BLOCKS.md` §5.0.1 ("Storm-mode admission"). That rule
+is non-consensus. Production relay by mainnet and public-testnet nodes
+MUST apply it. A devnet node MAY opt in; a node that opts in MUST apply
+the whole rule.
 
 ## 9. Telemetry
 
@@ -276,10 +267,9 @@ not duplicate them.
 ## 10. Escalation
 
 The `144-block window` and `24 hours` thresholds in this section
-describe operator-facing observation / escalation cadence, not
-consensus-affecting hysteresis. Consensus-affecting timing in this
-overlay — e.g., the §8 storm-mode exit hysteresis — is expressed in
-block units instead.
+describe operator-facing observation / escalation cadence only. They are
+neither consensus timing nor storm-mode timing. For storm-mode behavior,
+see `spec/RUBIN_COMPACT_BLOCKS.md` §5.0.1.
 
 For purposes of §10, **DA fill** is defined as the rolling average of
 `rubin_node_da_template_bytes / PolicyMaxDaBytesPerBlock` (the

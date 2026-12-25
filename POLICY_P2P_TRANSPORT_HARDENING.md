@@ -91,8 +91,10 @@ Disconnect the peer if:
    size-derived absolute deadline.
 3. Payload exceeds maximum read bytes.
 4. Frame checksum validation fails for a received frame.
-5. Compact payload is malformed and peer score reaches or exceeds disconnect
-   threshold.
+
+For the handling of malformed compact payloads, see `RUBIN_L1_P2P_AUX.md` §4.7;
+for local peer penalties and the peer quality score, see
+`RUBIN_COMPACT_BLOCKS.md` §3.2 and §14 respectively.
 
 An idle timeout before any frame bytes are received is not by itself a
 disconnect condition. A timeout after partial header progress, or after the
