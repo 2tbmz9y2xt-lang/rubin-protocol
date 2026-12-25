@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus"
@@ -7336,7 +7337,7 @@ func TestAddTxSnapshotBoundsContextBeforeParse(t *testing.T) {
 		runContextBeforeParseCase(t, small, large, nil, f.malformedBytes, "height overflow")
 	})
 	t.Run("empty_blockstore_height0_malformed", func(t *testing.T) {
-		bs, err := CreateBlockStore(t.TempDir())
+		bs, err := CreateBlockStore(BlockStorePath(t.TempDir()))
 		if err != nil {
 			t.Fatalf("CreateBlockStore: %v", err)
 		}
@@ -7643,12 +7644,14 @@ func checkConcurrentRejectOutcome(mp *Mempool, f concurrentConnectFixture, step 
 	return checkConcurrentMalformedOutcome(mp.AddRemoteTxForRelay(f.malformedBytes, nil))
 }
 
-func waitConcurrentSignal(t *testing.T, ch <-chan struct{}, label string) {
+func waitConcurrentSignal(t *testing.T, ch <-chan struct{}, errCh <-chan string, label string) {
 	t.Helper()
 	timer := time.NewTimer(10 * time.Second)
 	defer timer.Stop()
 	select {
 	case <-ch:
+	case msg := <-errCh:
+		t.Fatalf("concurrent admission worker failed while waiting for %s: %s", label, msg)
 	case <-timer.C:
 		t.Fatalf("timed out waiting for %s", label)
 	}
@@ -7779,16 +7782,103 @@ func assertFreshPostConnectHTLC(t *testing.T, f concurrentConnectFixture) {
 	}
 }
 
-func TestAddTxSnapshotBoundsConcurrentConnectBlock(t *testing.T) {
+func applySingleBlockLocked(t *testing.T, st *ChainState, blockBytes []byte) {
+	t.Helper()
+	target := consensus.POW_LIMIT
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	blockHeight, expectedPrevHash, workState, err := st.connectBlockWorkStateLocked(false)
+	if err != nil {
+		t.Fatalf("connectBlockWorkStateLocked: %v", err)
+	}
+	summary, err := consensus.ConnectBlockBasicInMemoryAtHeightAndSuiteContext(
+		blockBytes, expectedPrevHash, &target, blockHeight, nil, &workState, devnetGenesisChainID, nil, nil,
+	)
+	if err != nil {
+		t.Fatalf("ConnectBlockBasicInMemoryAtHeightAndSuiteContext: %v", err)
+	}
+	blockHash, err := connectedBlockHash(blockBytes)
+	if err != nil {
+		t.Fatalf("connectedBlockHash: %v", err)
+	}
+	if _, err := st.applyConnectedBlockLocked(blockHeight, blockHash, &workState, summary); err != nil {
+		t.Fatalf("applyConnectedBlockLocked: %v", err)
+	}
+}
+
+func connectBlockUnderHeldAdmissionLock(t *testing.T, st *ChainState, mp *Mempool, blockBytes []byte) {
+	t.Helper()
+	owner := mp.PendingOutpointOwner()
+	if _, err := owner.beginTransition(); err != nil {
+		t.Fatalf("beginTransition: %v", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			owner.endTransitionAborted()
+		}
+	}()
+	applySingleBlockLocked(t, st, blockBytes)
+	if err := owner.commitStableTip(pendingOutpointTipOf(st)); err != nil {
+		t.Fatalf("commitStableTip: %v", err)
+	}
+	committed = true
+}
+
+func assertParkedHTLCRetained(t *testing.T, mp *Mempool, f concurrentConnectFixture, res RelayAdmissionResult) {
+	t.Helper()
+	if res.Err != nil || res.Disposition != RelayAdmissionRetained || res.HasAdmissionContext {
+		t.Fatalf("parked admission result=%+v, want RETAINED", res)
+	}
+	if res.TxID != f.htlcRefundTxID || res.WTxID != f.htlcRefundWTxID {
+		t.Fatalf("parked admission identity=(%x,%x), want (%x,%x)", res.TxID, res.WTxID, f.htlcRefundTxID, f.htlcRefundWTxID)
+	}
+	requireCompactStandardPresent(t, mp, f.htlcRefundTxID, f.htlcRefundWTxID, f.htlcRefundBytes, len(f.htlcRefundBytes))
+}
+
+func testAddTxSnapshotBoundsParkedOnAdmissionFence(t *testing.T) {
+	f := buildConcurrentConnectFixture(t)
+	mp := mustNewTestMempool(t, f.state, nil)
+	synctest.Test(t, func(t *testing.T) {
+		f.state.admissionMu.Lock()
+		locked := true
+		defer func() {
+			if locked {
+				f.state.admissionMu.Unlock()
+			}
+		}()
+
+		done := make(chan RelayAdmissionResult, 1)
+		go func() {
+			done <- mp.AddRemoteTxForRelay(f.htlcRefundBytes, nil)
+		}()
+		synctest.Wait()
+		select {
+		case res := <-done:
+			t.Fatalf("admission bypassed held admission fence: %+v", res)
+		default:
+		}
+
+		connectBlockUnderHeldAdmissionLock(t, f.state, mp, f.blocks[0])
+		locked = false
+		f.state.admissionMu.Unlock()
+
+		synctest.Wait()
+		res := <-done
+		assertParkedHTLCRetained(t, mp, f, res)
+	})
+}
+
+func testAddTxSnapshotBoundsParallelWorkers(t *testing.T) {
 	f := buildConcurrentConnectFixture(t)
 	mp := mustNewTestMempool(t, f.state, nil)
 
 	w := startConcurrentAdmissionWorkers(mp, f)
 	defer w.stopAndWait()
 
-	waitConcurrentSignal(t, w.validReady, "pre-connect valid admission")
-	waitConcurrentSignal(t, w.preReady, "pre-connect htlc admission")
-	waitConcurrentSignal(t, w.otherReady, "pre-connect reject admission")
+	waitConcurrentSignal(t, w.validReady, w.errCh, "pre-connect valid admission")
+	waitConcurrentSignal(t, w.preReady, w.errCh, "pre-connect htlc admission")
+	waitConcurrentSignal(t, w.otherReady, w.errCh, "pre-connect reject admission")
 
 	target := consensus.POW_LIMIT
 	for i, blk := range f.blocks {
@@ -7797,7 +7887,7 @@ func TestAddTxSnapshotBoundsConcurrentConnectBlock(t *testing.T) {
 			t.Fatalf("ConnectBlockWithSuiteContext(height=%d): summary=%+v err=%v", 101+i, summary, err)
 		}
 	}
-	waitConcurrentSignal(t, w.postReady, "post-connect htlc admission")
+	waitConcurrentSignal(t, w.postReady, w.errCh, "post-connect htlc admission")
 	w.stopAndWait()
 
 	close(w.errCh)
@@ -7806,4 +7896,9 @@ func TestAddTxSnapshotBoundsConcurrentConnectBlock(t *testing.T) {
 	}
 	assertConcurrentWorkerCounts(t, w)
 	assertFreshPostConnectHTLC(t, f)
+}
+
+func TestAddTxSnapshotBoundsConcurrentConnectBlock(t *testing.T) {
+	t.Run("parked_on_admission_fence", testAddTxSnapshotBoundsParkedOnAdmissionFence)
+	t.Run("parallel_workers", testAddTxSnapshotBoundsParallelWorkers)
 }
