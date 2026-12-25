@@ -1278,14 +1278,14 @@ func (w *historyTestWorld) repack(t *testing.T, change func(*mdbx.TreeAuthorityV
 
 func TestImageCompleteHistoryMDBXFixtureDamage(t *testing.T) {
 	pruned := newHistoryWorld(t, 0x78, 6, mdbx.StorageProfilePrunedV1, false).keep(t)
-	small, large := newHistoryArchives(t, 0x79, false, 0, 720, 721), newHistoryArchives(t, 0x7a, true, 2)
+	small, large := newHistoryArchives(t, 0x79, false, 0, 2, 720, 721), newHistoryArchives(t, 0x7a, true, 2)
 	t.Run("controls", func(t *testing.T) { testHistoryDamagedControls(t, pruned, small[720]) })
 	t.Run("database_identity", func(t *testing.T) { testHistoryStoredIdentity(t, pruned, small[720]) })
 	t.Run("progress_status", testHistoryStoredStatus)
 	single := newHistorySpecWorld(t, 0x7d, historyWorldSpec{count: 1, profile: mdbx.StorageProfileArchiveV1}).archives(t, 721)[721]
 	t.Run("stored_law", func(t *testing.T) { testHistoryStoredLaw(t, pruned, small[0], small[720], single) })
 	t.Run("priority", func(t *testing.T) { testHistoryDamagePriority(t, small[720]) })
-	t.Run("other_archives", testHistoryOtherArchives)
+	t.Run("other_archives", func(t *testing.T) { testHistoryOtherArchives(t, small[2]) })
 	t.Run("genesis_parent", testHistoryGenesisParent)
 	t.Run("index_rows", func(t *testing.T) { testHistoryDamagedRows(t, small) })
 	t.Run("shared_rows", func(t *testing.T) { testHistoryDamagedArtifacts(t, small[721], large[2]) })
@@ -1708,19 +1708,30 @@ func testHistoryDamagePriority(t *testing.T, stored *historyStored) {
 	}
 }
 
-func testHistoryOtherArchives(t *testing.T) {
+// testHistoryOtherArchives requires of the other stores with two committed heights the reads and the debits above the opening of a first installation.
+func testHistoryOtherArchives(t *testing.T, first *historyStored) {
+	short := func(t *testing.T, w *historyTestWorld) {
+		r := newHistoryRead(w, historyGenerousBudget())
+		reads, failure, err := r.probed(t, nil)
+		assertHistoryLaw(t, failure, err, historyShortPrefix(), "recovery artifact")
+		r.assertSpent(t, historySum(w.openingCost(), historyBudget{
+			PointReads: 18, RangePages: 8, CursorPulls: 16, HeaderLookups: 2, BodyVisits: 2, PageBytes: 672, BodyBytes: 596, HashBytes: 3_468, Comparisons: 26, Work: 46,
+		}), ImageCompleteHistoryObservedV1{CompletedRows: 8, ObservedPulls: 16})
+		logicalMDBXAssert(t, reads == historyReads{[8]uint64{0: 4, 2: 8, 3: 2, 4: 4, 7: 4}, [8]uint64{2: 8, 7: 8}}, "reads = %+v", reads)
+	}
+	t.Run("first_installation", func(t *testing.T) { short(t, first.open(t)) })
 	for name, spec := range map[string]historyWorldSpec{
 		"empty": {}, "economy": {count: 6, mode: ImageReplacementEconomyV1}, "retained_old": {count: 6, mode: ImageReplacementRetainedOldV1},
+		"empty_economy": {mode: ImageReplacementEconomyV1}, "empty_retained_old": {mode: ImageReplacementRetainedOldV1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			spec.profile = mdbx.StorageProfileArchiveV1
 			stored := newHistorySpecWorld(t, 0x7d, spec).archives(t, 2, 721)
 			assertHistoryCovered(t, stored[721].open(t), historyRowLimits(1, 1, 120, 48), nil)
 			w := stored[2].open(t)
-			failure, err := newHistoryRead(w, historyGenerousBudget()).check(t, false, nil, nil)
-			assertHistoryLaw(t, failure, err, historyShortPrefix(), "recovery artifact")
+			short(t, w)
 			seedHistoryRow(t, w, 4, w.facts[1].Hash[:], w.body(0))
-			failure, err = newHistoryRead(w, historyGenerousBudget()).check(t, false, nil, nil)
+			failure, err := newHistoryRead(w, historyGenerousBudget()).check(t, false, nil, nil)
 			assertHistoryEvidence(t, failure, err, w.historyPoint(t, 4, 0, 1), imageHistoryVerdict{"shared damage", "body header binding", "integrity", "nonlocalizable"}, nil)
 		})
 	}
