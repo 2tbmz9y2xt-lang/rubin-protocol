@@ -25,35 +25,91 @@ func thcApplySectionOutcome(s *Store, st *treeImageStateV1) (CommitTruth, Update
 	return s.applyUpdateOutcome(st.outcome, nil, nil, false)
 }
 
+func thcTag4SealLimit(profile StorageProfileV1) uint64 {
+	if profile == StorageProfileArchiveV1 {
+		return 2*Initial148MaxBlockBytes + imageRangeWindowBytesV1
+	}
+	return imageRangeWindowBytesV1
+}
+
 func thcCommitCrossingSection(t *testing.T, s *Store, tag uint8, profile StorageProfileV1, recs []treeImageRecordLaw, newRaw []byte, wrapOps func(treeImageReadOpsV1) treeImageReadOpsV1) tsResult {
 	t.Helper()
-	pub := thcPub(tag, newRaw, 16, thcYieldRecs(recs, nil))
+	return thcCommitCrossingSectionMode(t, s, tag, profile, recs, newRaw, 12, 131208, nil, wrapOps)
+}
+
+func thcCommitCrossingSectionMode(t *testing.T, s *Store, tag uint8, profile StorageProfileV1, recs []treeImageRecordLaw, newRaw []byte, mode uint32, limit uint64, beforeCommit func(*treeSectionV1) error, wrapOps func(treeImageReadOpsV1) treeImageReadOpsV1) tsResult {
+	t.Helper()
+	recLimit := uint64(len(recs))
+	if recLimit == 0 {
+		recLimit = 16
+	}
+	pub := thcPub(tag, newRaw, recLimit, thcYieldRecs(recs, nil))
 	st := treeImageStateV1{
 		store: s, hc: true, hcTarget: thcTarget(profile),
 		maxKey:      uint64(limitsForPage(environmentConfig().PageSize).maxKey),
-		publication: &pub, authorityBytes: newRaw, limit: 131208,
+		publication: &pub, authorityBytes: newRaw, limit: limit,
 	}
 	result := tsResult{index: -1}
 	var secErr error
-	_, err := fixtureLargeFault(s, 12, 0, []byte{2}, func() {
+	_, err := fixtureLargeFault(s, mode, 0, []byte{2}, func() {
 		secErr = thcRunFixtureSection(s, func(section *treeSectionV1) error {
-			section.pairReadLimit, st.section = 131208, section
+			section.pairReadLimit, st.section = limit, section
 			entry := &treePublicEntryV1{store: s, old: section.old}
-			if st.runHCPassV1(entry, 1) {
-				section.commitImageV1(&st.commitBox, func(ops treeImageReadOpsV1) (CommitTruth, treeUnwindV1, error) {
-					if wrapOps != nil {
-						ops = wrapOps(ops)
-					}
-					return st.runHCTruthPassV1(entry, ops)
-				})
-				st.outcome = st.commitBox.outcome
+			if !st.runHCPassV1(entry, 1) {
+				return nil
 			}
+			if beforeCommit != nil {
+				if err := beforeCommit(section); err != nil {
+					return err
+				}
+			}
+			section.commitImageV1(&st.commitBox, func(ops treeImageReadOpsV1) (CommitTruth, treeUnwindV1, error) {
+				if wrapOps != nil {
+					ops = wrapOps(ops)
+				}
+				return st.runHCTruthPassV1(entry, ops)
+			})
+			st.outcome = st.commitBox.outcome
 			return nil
 		})
 		result.truth, result.stage, result.err = thcApplySectionOutcome(s, &st)
 	})
 	mustEnvironment(t, errors.Join(err, secErr))
 	return result
+}
+
+func thcAssertCommitErr(t *testing.T, res tsResult, wantTruth CommitTruth, wantReadbackIO bool) *CommitError {
+	t.Helper()
+	res.tuple(t, wantTruth, UpdateStageCommitMayHaveCrossed, -1)
+	ce, ok := any(res.err).(*CommitError)
+	if !ok || ce.Truth != wantTruth {
+		t.Fatalf("got err %T (%v), want *CommitError(Truth=%d)", res.err, res.err, wantTruth)
+	}
+	treeNativeError(t, ce.Cause, operationUpdate, EngineCapacity, codeENOSPC, expectedNativeDiagnostic(codeENOSPC), nil)
+	if wantReadbackIO {
+		treeNativeError(t, ce.ReadbackCause, operationUpdate, EngineIO, codeEIO, expectedNativeDiagnostic(codeEIO), nil)
+	} else if ce.ReadbackCause != nil {
+		t.Fatalf("ReadbackCause = %v, want nil", ce.ReadbackCause)
+	}
+	return ce
+}
+
+func thcSeedUnrelatedTargetsAndShared(t *testing.T, s *Store) {
+	t.Helper()
+	utxoKey, err := UTXOKey(99, [32]byte{0xee}, 0)
+	mustEnvironment(t, err)
+	utxoVal, err := (UTXOValue{Value: 10, CreationHeight: 1, CovenantData: make([]byte, 69)}).Encode()
+	mustEnvironment(t, err)
+	leafKey, err := TreeNodeKey(99, TreeNodeIDV1{Kind: TreeNodeLeafV1, Depth: 288, RoutingKey: [36]byte{0xee}})
+	mustEnvironment(t, err)
+	hdr, hash := thcHeaderAndHash(0xee)
+	body := thcBodyForHeader(hdr, 64)
+	mustEnvironment(t, FixtureSeedRawRow(s, 1, utxoKey, utxoVal))
+	mustEnvironment(t, FixtureSeedRawRow(s, 8, leafKey, bytes.Repeat([]byte{0x52}, 32)))
+	mustEnvironment(t, FixtureSeedRawRow(s, 2, thcRank2Key(99, 1), thcRank2Val(hash, [32]byte{5})))
+	mustEnvironment(t, FixtureSeedRawRow(s, 7, thcRank7Key(99, hash), thcHeightVal(1)))
+	mustEnvironment(t, FixtureSeedRawRow(s, 3, hash[:], hdr))
+	mustEnvironment(t, FixtureSeedRawRow(s, 4, hash[:], body))
 }
 
 func thcTipDriftRun(t *testing.T, s *Store, o *OperationReservationOwner, driftKey, driftVal []byte, mode uint32, rank uint8, key []byte, tag uint8, newRaw []byte, recs []treeImageRecordLaw, withDrift, absent bool) (tiOutcome, fixtureLargeEvidence) {
@@ -184,6 +240,92 @@ func TestTreeImageHistoryCompleteFixtureWriteStages(t *testing.T) {
 			tsConsumed(t, s, o, CommitTruthOld, out.r.err)
 		})
 	}
+
+	t.Run("Tag 4 final verification rejects mutated writer LAG leaf, ARCHIVE header, or ARCHIVE body last byte while positive twins pass", func(t *testing.T) {
+		dbis := TreeSchemaV1DBIs()
+		maxKey := uint64(limitsForPage(environmentConfig().PageSize).maxKey)
+		runFinalVerify := func(t *testing.T, profile StorageProfileV1, mutate func(*treeSectionV1, *thcTag4Base) error) (thcTag4Base, treeImageStateV1, bool, SelectedDamageEvidence, error) {
+			t.Helper()
+			b := thcNewTag4Base(t, profile, true)
+			limit := thcTag4SealLimit(profile)
+			pub := thcPub(4, b.newRaw, b.limit, thcYieldRecs(b.recs, nil))
+			st := treeImageStateV1{
+				store: b.s, hc: true, hcTarget: thcTarget(profile),
+				maxKey: maxKey, publication: &pub, authorityBytes: b.newRaw, limit: limit,
+			}
+			passed := false
+			var secErr error
+			sdEv, sdErr := FixtureSelectedDamage(b.s, b.o, SelectedDamageProbeOnly, 0, []byte{2}, func() {
+				secErr = thcRunFixtureSection(b.s, func(section *treeSectionV1) error {
+					section.pairReadLimit, st.section = limit, section
+					entry := &treePublicEntryV1{store: b.s, old: section.old}
+					if !st.runHCPassV1(entry, 1) {
+						return errors.New("write pass failed unexpectedly")
+					}
+					if mutate != nil {
+						if err := mutate(section, &b); err != nil {
+							return err
+						}
+					}
+					passed = st.runHCPassV1(entry, 2)
+					return nil
+				})
+			})
+			return b, st, passed, sdEv, errors.Join(sdErr, secErr)
+		}
+		for _, tc := range []struct {
+			name    string
+			profile StorageProfileV1
+			mutate  func(*treeSectionV1, *thcTag4Base) error
+		}{
+			{"pruned mutated writer LAG leaf", StorageProfilePrunedV1, func(sec *treeSectionV1, b *thcTag4Base) error {
+				mod := bytes.Clone(b.leafVal)
+				mod[len(mod)-1] ^= 0xff
+				return sec.writeImageTargetV1(dbis[8], b.leafKeys[1], mod, true, true)
+			}},
+			{"archive mutated writer LAG leaf", StorageProfileArchiveV1, func(sec *treeSectionV1, b *thcTag4Base) error {
+				mod := bytes.Clone(b.leafVal)
+				mod[len(mod)-1] ^= 0xff
+				return sec.writeImageTargetV1(dbis[8], b.leafKeys[1], mod, true, true)
+			}},
+			{"archive mutated writer header last byte", StorageProfileArchiveV1, func(sec *treeSectionV1, b *thcTag4Base) error {
+				mod := bytes.Clone(b.archiveHdr)
+				mod[len(mod)-1] ^= 0xff
+				return sec.writeImageTargetV1(dbis[3], bytes.Clone(b.archiveHsh[:]), mod, true, true)
+			}},
+			{"archive mutated writer body last byte", StorageProfileArchiveV1, func(sec *treeSectionV1, b *thcTag4Base) error {
+				mod := bytes.Clone(b.archiveBdy)
+				mod[len(mod)-1] ^= 0xff
+				return sec.writeImageTargetV1(dbis[4], bytes.Clone(b.archiveHsh[:]), mod, true, true)
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				b, st, passed, sdEv, runErr := runFinalVerify(t, tc.profile, tc.mutate)
+				if passed {
+					t.Fatal("mutated writer image passed final verification")
+				}
+				truth, stage, applyErr := thcApplySectionOutcome(b.s, &st)
+				res := tsResult{truth: truth, stage: stage, index: -1, err: applyErr}
+				res.tuple(t, CommitTruthOld, UpdateStageWriteStartedDefinitelyPrecommit, -1)
+				treeNativeError(t, applyErr, operationUpdate, EngineStateMismatch, codeProblem, "final update image mismatch", nil)
+				thcAssertConsumedSentinel(t, b.s, b.o, CommitTruthOld, applyErr)
+				mustEnvironment(t, runErr)
+				if sdEv.Commits != 0 || sdEv.BeginRead != 0 || sdEv.Faults != 0 {
+					t.Fatalf("unexpected commit or readback on final verify abort: %+v", sdEv)
+				}
+
+				bPos, stPos, passedPos, sdEvPos, posErr := runFinalVerify(t, tc.profile, nil)
+				mustEnvironment(t, posErr)
+				if !passedPos || stPos.outcome.primary != nil {
+					t.Fatalf("unchanged positive twin = (passed=%v, primary=%v), want (true, nil)", passedPos, stPos.outcome.primary)
+				}
+				thcAssertOpenSentinel(t, bPos.s, bPos.o)
+				if sdEvPos.Commits != 0 || sdEvPos.BeginRead != 0 || sdEvPos.Faults != 0 {
+					t.Fatalf("unexpected commit or readback on positive twin: %+v", sdEvPos)
+				}
+			})
+		}
+	})
 }
 
 func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
@@ -331,7 +473,7 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 		treeNativeError(t, ce.ReadbackCause, operationUpdate, EngineIO, 5, expectedNativeDiagnostic(5), nil)
 	})
 
-	t.Run("Tag 3 and Tag 4 ARCHIVE perform zero rank 2 or rank 7 range reads across prewrite, final verify, and crossing readback", func(t *testing.T) {
+	t.Run("Tag 3 performs zero rank 2 or rank 7 range reads across prewrite, final verify, and crossing readback", func(t *testing.T) {
 		type readSignature struct {
 			obs   PairReadObservation
 			calls uint32
@@ -344,19 +486,13 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 			}
 			return thcSortMuts(extra)
 		}
-		tagSetup := func(tag uint8, salt byte) (TreeProgressKindV1, []treeImageRecordLaw) {
-			if tag == 4 {
-				return TreeProgressCompleteV1, thcTag4ArchiveRecords(t, dbID, salt)
-			}
-			return TreeProgressPartialV1, thcTag3Records(salt, 4, false)
-		}
-		measure := func(tag uint8, commitFault bool, seedExtra bool) readSignature {
+		measure := func(commitFault bool, seedExtra bool) readSignature {
 			var extra []Mutation
 			if seedExtra {
 				extra = extraMuts()
 			}
-			kind, recs := tagSetup(tag, 0x90)
-			s, o, newRaw := thcSeedNewProfile(t, StorageProfileArchiveV1, extra, kind)
+			recs := thcTag3Records(0x90, 4, false)
+			s, o, newRaw := thcSeedNewProfile(t, StorageProfileArchiveV1, extra, TreeProgressPartialV1)
 			mode := uint32(1)
 			if commitFault {
 				mode = 12
@@ -367,7 +503,7 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 			var calls uint32
 			_, largeErr := fixtureLargeFault(s, mode, 8, []byte{99}, func() {
 				obs, obsErr = FixturePairReadObservation(s, nil, func() {
-					out = thcRunImage(s, o, tag, newRaw, 8, recs, nil)
+					out = thcRunImage(s, o, 3, newRaw, 8, recs, nil)
 				})
 				calls = fixtureLargeNativeCalls()
 			})
@@ -380,31 +516,944 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 			}
 			return readSignature{obs: obs, calls: calls}
 		}
-		for _, tag := range []uint8{3, 4} {
-			for _, crossing := range []bool{false, true} {
-				sig0 := measure(tag, crossing, false)
-				sigK := measure(tag, crossing, true)
-				if sig0 != sigK || sig0.calls == 0 {
-					t.Fatalf("tag %d crossing=%v read set varied: K=0=%+v K>0=%+v", tag, crossing, sig0, sigK)
-				}
-			}
-			for _, probe := range []struct {
-				mode uint32
-				rank uint8
-			}{{29, 0}, {20, 2}, {20, 7}} {
-				kind, recs := tagSetup(tag, 0x92+byte(probe.rank))
-				s, o, newRaw := thcSeedNewProfile(t, StorageProfileArchiveV1, extraMuts(), kind)
-				var out tiOutcome
-				ev, err := fixtureLargeFault(s, probe.mode, probe.rank, thcMetaKey(0x10, 99), func() {
-					out = thcRunImage(s, o, tag, newRaw, 8, recs, nil)
-				})
-				mustEnvironment(t, err)
-				if ev.gets != 0 {
-					t.Fatalf("tag %d mode %d rank %d prefix gets = %d, want 0", tag, probe.mode, probe.rank, ev.gets)
-				}
-				thcAssertCommitNew(t, out.r)
+		for _, crossing := range []bool{false, true} {
+			sig0 := measure(crossing, false)
+			sigK := measure(crossing, true)
+			if sig0 != sigK || sig0.calls == 0 {
+				t.Fatalf("tag 3 crossing=%v read set varied: K=0=%+v K>0=%+v", crossing, sig0, sigK)
 			}
 		}
+		for _, probe := range []struct {
+			mode uint32
+			rank uint8
+		}{{29, 0}, {20, 2}, {20, 7}} {
+			recs := thcTag3Records(0x92+byte(probe.rank), 4, false)
+			s, o, newRaw := thcSeedNewProfile(t, StorageProfileArchiveV1, extraMuts(), TreeProgressPartialV1)
+			var out tiOutcome
+			ev, err := fixtureLargeFault(s, probe.mode, probe.rank, thcMetaKey(0x10, 99), func() {
+				out = thcRunImage(s, o, 3, newRaw, 8, recs, nil)
+			})
+			mustEnvironment(t, err)
+			if ev.gets != 0 {
+				t.Fatalf("tag 3 mode %d rank %d prefix gets = %d, want 0", probe.mode, probe.rank, ev.gets)
+			}
+			thcAssertCommitNew(t, out.r)
+		}
+	})
+
+	t.Run("Tag 4 ARCHIVE performs zero unchanged range or shared reads before final verification", func(t *testing.T) {
+		boom := errors.New("stop at write pass before final verification")
+		seedExtraQuartets := func(s *Store) {
+			for h := uint64(10); h < 16; h++ {
+				_, hash := thcHeaderAndHash(0xc0 + byte(h))
+				for _, m := range thcQuartetMuts(thcQuartetRecord(h, hash, false).rows) {
+					mustEnvironment(t, FixtureSeedRawRow(s, m.DBI.Rank, m.Key, m.Literal))
+				}
+			}
+		}
+		runBeforeFinal := func(seedExtra bool) (PairReadObservation, SelectedDamageEvidence, uint32) {
+			b := thcNewTag4Base(t, StorageProfileArchiveV1, true)
+			if seedExtra {
+				seedExtraQuartets(b.s)
+			}
+			pass := 0
+			var out tiOutcome
+			var obs PairReadObservation
+			var obsErr error
+			var sdEv SelectedDamageEvidence
+			var sdErr error
+			var calls uint32
+			_, largeErr := fixtureLargeFault(b.s, 1, 8, []byte{99}, func() {
+				sdEv, sdErr = FixtureSelectedDamage(b.s, b.o, SelectedDamageProbeOnly, 0, []byte{2}, func() {
+					obs, obsErr = FixturePairReadObservation(b.s, nil, func() {
+						out = tiCall(b.s, b.o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) {
+							return thcPub(4, b.newRaw, b.limit, func(r *Reader, yield func(TreeImageRecordV1) error) error {
+								pass++
+								if err := thcYieldRecs(b.recs, nil)(r, yield); err != nil {
+									return err
+								}
+								if pass == 3 {
+									return boom
+								}
+								return nil
+							}), nil
+						})
+					})
+				})
+				calls = fixtureLargeNativeCalls()
+			})
+			out.r.tuple(t, CommitTruthOld, UpdateStageWriteStartedDefinitelyPrecommit, -1)
+			if !errors.Is(out.r.err, boom) || out.live != 0 {
+				t.Fatalf("pre-final stop = (err=%v, live=%d), want (%v, 0)", out.r.err, out.live, boom)
+			}
+			thcAssertConsumedSentinel(t, b.s, b.o, CommitTruthOld, out.r.err)
+			mustEnvironment(t, errors.Join(largeErr, sdErr, obsErr))
+			if sdEv.OldPulls[1] != 0 || sdEv.NodePulls != 0 || sdEv.OldPulls[2] != 0 || sdEv.OldPulls[7] != 0 ||
+				sdEv.OldGets[1] != 0 || sdEv.NodeGets != 0 || sdEv.OldGets[2] != 0 || sdEv.OldGets[3] != 0 || sdEv.OldGets[4] != 0 || sdEv.OldGets[7] != 0 ||
+				sdEv.Commits != 0 || sdEv.BeginRead != 0 {
+				t.Fatalf("target or shared read happened before final verification: %+v", sdEv)
+			}
+			return obs, sdEv, calls
+		}
+		obs0, sd0, calls0 := runBeforeFinal(false)
+		obsK, sdK, callsK := runBeforeFinal(true)
+		if obs0 != obsK || sd0 != sdK || calls0 != callsK || calls0 == 0 {
+			t.Fatalf("pre-final signature varied with extra quartets: K=0=(%+v,%+v,%d) K>0=(%+v,%+v,%d)", obs0, sd0, calls0, obsK, sdK, callsK)
+		}
+		for _, rank := range []uint8{2, 7} {
+			b := thcNewTag4Base(t, StorageProfileArchiveV1, true)
+			seedExtraQuartets(b.s)
+			pass := 0
+			var out tiOutcome
+			ev, err := fixtureLargeFault(b.s, 20, rank, thcMetaKey(0x10, 99), func() {
+				out = tiCall(b.s, b.o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) {
+					return thcPub(4, b.newRaw, b.limit, func(r *Reader, yield func(TreeImageRecordV1) error) error {
+						pass++
+						if err := thcYieldRecs(b.recs, nil)(r, yield); err != nil {
+							return err
+						}
+						if pass == 3 {
+							return boom
+						}
+						return nil
+					}), nil
+				})
+			})
+			out.r.tuple(t, CommitTruthOld, UpdateStageWriteStartedDefinitelyPrecommit, -1)
+			if !errors.Is(out.r.err, boom) {
+				t.Fatalf("pre-final rank %d err = %v, want %v", rank, out.r.err, boom)
+			}
+			thcAssertConsumedSentinel(t, b.s, b.o, CommitTruthOld, out.r.err)
+			mustEnvironment(t, err)
+			if ev.gets != 0 {
+				t.Fatalf("pre-final rank %d prefix gets = %d, want 0", rank, ev.gets)
+			}
+		}
+	})
+
+	t.Run("Tag 4 empty and populated clean, CommitOld, and CommitNew crossing readback", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			profile   StorageProfileV1
+			populated bool
+		}{
+			{"archive empty", StorageProfileArchiveV1, false},
+			{"archive populated", StorageProfileArchiveV1, true},
+			{"pruned empty", StorageProfilePrunedV1, false},
+			{"pruned populated", StorageProfilePrunedV1, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				bClean := thcNewTag4Base(t, tc.profile, tc.populated)
+				replays := 0
+				var outClean tiOutcome
+				sdEv, sdErr := FixtureSelectedDamage(bClean.s, bClean.o, SelectedDamageProbeOnly, 0, []byte{2}, func() {
+					outClean = thcRunImage(bClean.s, bClean.o, 4, bClean.newRaw, bClean.limit, bClean.recs, &replays)
+				})
+				outClean.r.tuple(t, CommitTruthNew, UpdateStageCommitMayHaveCrossed, -1)
+				mustEnvironment(t, outClean.r.err)
+				if replays != 4 || outClean.live != 0 {
+					t.Fatalf("clean Tag 4 = (replays=%d, live=%d), want (4, 0)", replays, outClean.live)
+				}
+				thcAssertOpenSentinel(t, bClean.s, bClean.o)
+				mustEnvironment(t, sdErr)
+				if sdEv.BeginOld != 1 || sdEv.BeginWrite != 1 || sdEv.Commits != 1 || sdEv.BeginRead != 0 {
+					t.Fatalf("clean Tag 4 native counts = %+v, want (old=1,write=1,commits=1,read=0)", sdEv)
+				}
+
+				for _, cross := range []struct {
+					name     string
+					scenario SelectedDamageScenario
+					truth    CommitTruth
+				}{
+					{"CommitOld", SelectedDamageCommitOld, CommitTruthOld},
+					{"CommitNew", SelectedDamageCommitNew, CommitTruthNew},
+				} {
+					t.Run(cross.name, func(t *testing.T) {
+						bCross := thcNewTag4Base(t, tc.profile, tc.populated)
+						crossReplays := 0
+						var outCross tiOutcome
+						cEv, cErr := FixtureSelectedDamage(bCross.s, bCross.o, cross.scenario, 0, []byte{2}, func() {
+							outCross = thcRunImage(bCross.s, bCross.o, 4, bCross.newRaw, bCross.limit, bCross.recs, &crossReplays)
+						})
+						_ = thcAssertCommitErr(t, outCross.r, cross.truth, false)
+						if crossReplays != 5 || outCross.live != 0 {
+							t.Fatalf("crossing Tag 4 = (replays=%d, live=%d), want (5, 0)", crossReplays, outCross.live)
+						}
+						thcAssertConsumedSentinel(t, bCross.s, bCross.o, cross.truth, outCross.r.err)
+						mustEnvironment(t, cErr)
+						if cEv.Commits != 1 || cEv.BeginRead != 1 || cEv.Faults != 1 {
+							t.Fatalf("crossing Tag 4 native counts = %+v, want (commits=1,read=1,faults=1)", cEv)
+						}
+					})
+				}
+			})
+		}
+	})
+
+	t.Run("Tag 4 scopes final verification and crossing reads and excludes unrelated generations and shared rows", func(t *testing.T) {
+		measure := func(t *testing.T, profile StorageProfileV1, scenario SelectedDamageScenario, wantTruth CommitTruth, withUnrelated bool) (PairReadObservation, SelectedDamageEvidence) {
+			t.Helper()
+			b := thcNewTag4Base(t, profile, true)
+			if withUnrelated {
+				thcSeedUnrelatedTargetsAndShared(t, b.s)
+			}
+			var out tiOutcome
+			var obs PairReadObservation
+			var obsErr error
+			replays := 0
+			sdEv, sdErr := FixtureSelectedDamage(b.s, b.o, scenario, 0, []byte{2}, func() {
+				obs, obsErr = FixturePairReadObservation(b.s, nil, func() {
+					out = thcRunImage(b.s, b.o, 4, b.newRaw, b.limit, b.recs, &replays)
+				})
+			})
+			if scenario == SelectedDamageProbeOnly {
+				out.r.tuple(t, CommitTruthNew, UpdateStageCommitMayHaveCrossed, -1)
+				mustEnvironment(t, out.r.err)
+				if replays != 4 || out.live != 0 {
+					t.Fatalf("clean scoped run = (replays=%d, live=%d), want (4, 0)", replays, out.live)
+				}
+				thcAssertOpenSentinel(t, b.s, b.o)
+			} else {
+				_ = thcAssertCommitErr(t, out.r, wantTruth, false)
+				if replays != 5 || out.live != 0 {
+					t.Fatalf("crossing scoped run = (replays=%d, live=%d), want (5, 0)", replays, out.live)
+				}
+				thcAssertConsumedSentinel(t, b.s, b.o, wantTruth, out.r.err)
+			}
+			mustEnvironment(t, errors.Join(sdErr, obsErr))
+			return obs, sdEv
+		}
+		for _, tc := range []struct {
+			name     string
+			profile  StorageProfileV1
+			scenario SelectedDamageScenario
+			truth    CommitTruth
+			passes   uint64
+		}{
+			{"archive clean", StorageProfileArchiveV1, SelectedDamageProbeOnly, CommitTruthNew, 1},
+			{"archive CommitOld", StorageProfileArchiveV1, SelectedDamageCommitOld, CommitTruthOld, 2},
+			{"archive CommitNew", StorageProfileArchiveV1, SelectedDamageCommitNew, CommitTruthNew, 2},
+			{"pruned clean", StorageProfilePrunedV1, SelectedDamageProbeOnly, CommitTruthNew, 1},
+			{"pruned CommitOld", StorageProfilePrunedV1, SelectedDamageCommitOld, CommitTruthOld, 2},
+			{"pruned CommitNew", StorageProfilePrunedV1, SelectedDamageCommitNew, CommitTruthNew, 2},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				obs0, sd0 := measure(t, tc.profile, tc.scenario, tc.truth, false)
+				obsU, sdU := measure(t, tc.profile, tc.scenario, tc.truth, true)
+				if obs0 != obsU || sd0 != sdU {
+					t.Fatalf("unrelated rows entered Tag 4 comparison: base=(%+v,%+v) unrelated=(%+v,%+v)", obs0, sd0, obsU, sdU)
+				}
+				if sd0.OldPulls[1] != 4*tc.passes || sd0.NodePulls != 4*tc.passes || sd0.OldGets[1] != 2*tc.passes || sd0.NodeGets != 2*tc.passes {
+					t.Fatalf("rank 1/8 scoped counts = %+v, want pulls=%d gets=%d", sd0, 4*tc.passes, 2*tc.passes)
+				}
+				if tc.profile == StorageProfileArchiveV1 {
+					if sd0.OldGets[3] != tc.passes || sd0.OldGets[4] != tc.passes ||
+						sd0.OldPulls[2] != 4*tc.passes || sd0.OldPulls[7] != 4*tc.passes ||
+						sd0.OldGets[2] != 2*tc.passes || sd0.OldGets[7] != 2*tc.passes {
+						t.Fatalf("ARCHIVE shared/index counts = %+v, want shared=%d pulls=%d gets=%d", sd0, tc.passes, 4*tc.passes, 2*tc.passes)
+					}
+				} else if sd0.OldGets[4] != 0 {
+					t.Fatalf("PRUNED fetched rank 4 body: OldGets[4]=%d, want 0", sd0.OldGets[4])
+				}
+			})
+		}
+	})
+
+	t.Run("Tag 4 one-short preflight performs zero writes and holds exact sealed high water across later passes", func(t *testing.T) {
+		fixed, err := imageFixedBytesV1(222)
+		mustEnvironment(t, err)
+		for _, tc := range []struct {
+			name    string
+			profile StorageProfileV1
+		}{
+			{"archive populated", StorageProfileArchiveV1},
+			{"pruned populated", StorageProfilePrunedV1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				wantHeld := fixed + thcTag4SealLimit(tc.profile)
+				competitor := LaneMaxBytes - wantHeld
+
+				bShort := thcNewTag4Base(t, tc.profile, true)
+				replaysShort := 0
+				var outShort tiOutcome
+				obsShort, obsErr := FixturePairReadObservation(bShort.s, nil, func() {
+					outShort = thcRunImageWithHold(bShort.s, bShort.o, competitor+1, 4, bShort.newRaw, bShort.limit, bShort.recs, &replaysShort)
+				})
+				outShort.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
+				treeNativeError(t, outShort.r.err, operationUpdate, EngineCapacity, codeTooLarge, "Update Batch exceeds bound", nil)
+				if replaysShort != 1 || outShort.live != competitor+1 || FixtureReservationLive(bShort.o) != 0 {
+					t.Fatalf("one-short refusal = (replays=%d, live=%d, final=%d), want (1, %d, 0)", replaysShort, outShort.live, FixtureReservationLive(bShort.o), competitor+1)
+				}
+				mustEnvironment(t, obsErr)
+				if obsShort.Writes != 0 {
+					t.Fatalf("one-short preflight refusal performed %d writes, want 0", obsShort.Writes)
+				}
+				retryOut := thcRunImage(bShort.s, bShort.o, 4, bShort.newRaw, bShort.limit, bShort.recs, nil)
+				retryOut.r.tuple(t, CommitTruthNew, UpdateStageCommitMayHaveCrossed, -1)
+				mustEnvironment(t, retryOut.r.err)
+				thcAssertOpenSentinel(t, bShort.s, bShort.o)
+
+				for _, scenario := range []SelectedDamageScenario{SelectedDamageProbeOnly, SelectedDamageCommitNew} {
+					bHeld := thcNewTag4Base(t, tc.profile, true)
+					var sawWrite, sawPostWriteCompare, sawAbort bool
+					var writeHeld, compareHeld, abortHeld uint64
+					var outHeld tiOutcome
+					var pErr error
+					sdEv, sdErr := FixtureSelectedDamage(bHeld.s, bHeld.o, scenario, 0, []byte{2}, func() {
+						_, pErr = FixturePairReadObservation(bHeld.s, func(site uint32) {
+							live := FixtureReservationLive(bHeld.o)
+							switch site {
+							case 3:
+								sawWrite, writeHeld = true, live
+							case 2:
+								if sawWrite {
+									sawPostWriteCompare, compareHeld = true, live
+								}
+							case 4:
+								sawAbort, abortHeld = true, live
+							}
+						}, func() {
+							outHeld = thcRunImage(bHeld.s, bHeld.o, 4, bHeld.newRaw, bHeld.limit, bHeld.recs, nil)
+						})
+					})
+					if scenario == SelectedDamageProbeOnly {
+						outHeld.r.tuple(t, CommitTruthNew, UpdateStageCommitMayHaveCrossed, -1)
+						mustEnvironment(t, outHeld.r.err)
+						thcAssertOpenSentinel(t, bHeld.s, bHeld.o)
+					} else {
+						_ = thcAssertCommitErr(t, outHeld.r, CommitTruthNew, false)
+						thcAssertConsumedSentinel(t, bHeld.s, bHeld.o, CommitTruthNew, outHeld.r.err)
+					}
+					mustEnvironment(t, errors.Join(sdErr, pErr))
+					if !sawWrite || !sawPostWriteCompare || !sawAbort || writeHeld != wantHeld || compareHeld != wantHeld || abortHeld != wantHeld || FixtureReservationLive(bHeld.o) != 0 {
+						t.Fatalf("retained high water scenario=%d = (write=%v/%d, compare=%v/%d, abort=%v/%d, final=%d), want %d then 0",
+							scenario, sawWrite, writeHeld, sawPostWriteCompare, compareHeld, sawAbort, abortHeld, FixtureReservationLive(bHeld.o), wantHeld)
+					}
+					if scenario == SelectedDamageCommitNew && sdEv.BeginRead != 1 {
+						t.Fatalf("crossing high water BeginRead = %d, want 1", sdEv.BeginRead)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("Tag 4 crossing readback SelectedDamageCommitUnreadable across target and shared sites", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			profile StorageProfileV1
+			rank    uint8
+			key     func(*thcTag4Base) []byte
+		}{
+			{"pruned control 0x02", StorageProfilePrunedV1, 0, func(*thcTag4Base) []byte { return []byte{2} }},
+			{"pruned LAG rank 1", StorageProfilePrunedV1, 1, func(b *thcTag4Base) []byte { return b.utxoKeys[1] }},
+			{"pruned CURRENT rank 8", StorageProfilePrunedV1, 8, func(b *thcTag4Base) []byte { return b.leafKeys[0] }},
+			{"pruned LAG rank 8", StorageProfilePrunedV1, 8, func(b *thcTag4Base) []byte { return b.leafKeys[1] }},
+			{"archive control 0x02", StorageProfileArchiveV1, 0, func(*thcTag4Base) []byte { return []byte{2} }},
+			{"archive LAG rank 1", StorageProfileArchiveV1, 1, func(b *thcTag4Base) []byte { return b.utxoKeys[1] }},
+			{"archive CURRENT rank 8", StorageProfileArchiveV1, 8, func(b *thcTag4Base) []byte { return b.leafKeys[0] }},
+			{"archive LAG rank 8", StorageProfileArchiveV1, 8, func(b *thcTag4Base) []byte { return b.leafKeys[1] }},
+			{"archive CURRENT rank 2", StorageProfileArchiveV1, 2, func(b *thcTag4Base) []byte { return b.tag3Recs[1].rows[0].key }},
+			{"archive LAG rank 2", StorageProfileArchiveV1, 2, func(b *thcTag4Base) []byte { return b.tag3Recs[1].rows[1].key }},
+			{"archive LAG rank 7", StorageProfileArchiveV1, 7, func(b *thcTag4Base) []byte { return b.tag3Recs[1].rows[3].key }},
+			{"archive referenced rank 3", StorageProfileArchiveV1, 3, func(b *thcTag4Base) []byte { return bytes.Clone(b.archiveHsh[:]) }},
+			{"archive referenced rank 4", StorageProfileArchiveV1, 4, func(b *thcTag4Base) []byte { return bytes.Clone(b.archiveHsh[:]) }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				b := thcNewTag4Base(t, tc.profile, true)
+				var out tiOutcome
+				sdEv, sdErr := FixtureSelectedDamage(b.s, b.o, SelectedDamageCommitUnreadable, tc.rank, tc.key(&b), func() {
+					out = thcRunImage(b.s, b.o, 4, b.newRaw, b.limit, b.recs, nil)
+				})
+				_ = thcAssertCommitErr(t, out.r, CommitTruthUnknown, true)
+				if out.live != 0 {
+					t.Fatalf("unreadable crossing live = %d, want 0", out.live)
+				}
+				thcAssertConsumedSentinel(t, b.s, b.o, CommitTruthUnknown, out.r.err)
+				mustEnvironment(t, sdErr)
+				if sdEv.Faults != 2 || sdEv.Commits != 1 || sdEv.BeginRead != 1 {
+					t.Fatalf("unreadable crossing evidence = %+v, want (faults=2,commits=1,read=1)", sdEv)
+				}
+			})
+		}
+	})
+
+	t.Run("Tag 4 crossing section strict ops mismatches, continuation, shared lookup on missing candidate rank 7, and invalid native rank 7 keys", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			profile StorageProfileV1
+			mode    uint32
+			want    CommitTruth
+		}{
+			{"archive clean CommitOld twin", StorageProfileArchiveV1, 7, CommitTruthOld},
+			{"archive clean CommitNew twin", StorageProfileArchiveV1, 12, CommitTruthNew},
+			{"pruned clean CommitOld twin", StorageProfilePrunedV1, 7, CommitTruthOld},
+			{"pruned clean CommitNew twin", StorageProfilePrunedV1, 12, CommitTruthNew},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				b := thcNewTag4Base(t, tc.profile, true)
+				res := thcCommitCrossingSectionMode(t, b.s, 4, tc.profile, b.recs, b.newRaw, tc.mode, thcTag4SealLimit(tc.profile), nil, nil)
+				_ = thcAssertCommitErr(t, res, tc.want, false)
+				thcAssertConsumedSentinel(t, b.s, b.o, tc.want, res.err)
+			})
+		}
+
+		for _, tc := range []struct {
+			name    string
+			profile StorageProfileV1
+			mode    uint32
+		}{
+			{"archive exact OLD with false CURRENT rank 1 equality", StorageProfileArchiveV1, 7},
+			{"archive exact NEW with false CURRENT rank 1 equality", StorageProfileArchiveV1, 12},
+			{"pruned exact OLD with false CURRENT rank 1 equality", StorageProfilePrunedV1, 7},
+			{"pruned exact NEW with false CURRENT rank 1 equality", StorageProfilePrunedV1, 12},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				b := thcNewTag4Base(t, tc.profile, true)
+				hits := 0
+				res := thcCommitCrossingSectionMode(t, b.s, 4, tc.profile, b.recs, b.newRaw, tc.mode, thcTag4SealLimit(tc.profile), nil, func(ops treeImageReadOpsV1) treeImageReadOpsV1 {
+					baseEq := ops.merge.oldEqual
+					ops.merge.oldEqual = func(dbi DBI, key []byte, limit uint64) (bool, error) {
+						if dbi.Rank == 1 && bytes.Equal(key, b.utxoKeys[0]) {
+							hits++
+							return false, nil
+						}
+						return baseEq(dbi, key, limit)
+					}
+					return ops
+				})
+				_ = thcAssertCommitErr(t, res, CommitTruthUnknown, false)
+				thcAssertConsumedSentinel(t, b.s, b.o, CommitTruthUnknown, res.err)
+				if hits != 1 {
+					t.Fatalf("false CURRENT rank 1 hits = %d, want 1", hits)
+				}
+			})
+		}
+
+		t.Run("additional final candidate key returns CommitTruthUnknown", func(t *testing.T) {
+			b := thcNewTag4Base(t, StorageProfileArchiveV1, true)
+			extraKey, err := UTXOKey(3, [32]byte{2}, 0)
+			mustEnvironment(t, err)
+			injected := 0
+			res := thcCommitCrossingSectionMode(t, b.s, 4, StorageProfileArchiveV1, b.recs, b.newRaw, 12, thcTag4SealLimit(StorageProfileArchiveV1), nil, func(ops treeImageReadOpsV1) treeImageReadOpsV1 {
+				baseNext := ops.merge.nextKey
+				ops.merge.nextKey = func(rank uint8, prefix, seek []byte, limit uint64) ([]byte, bool, error) {
+					k, ok, err := baseNext(rank, prefix, seek, limit)
+					if err == nil && !ok && rank == 1 && bytes.Equal(prefix, b.utxoKeys[0][:8]) && bytes.Compare(seek, extraKey) <= 0 {
+						injected++
+						return extraKey, true, nil
+					}
+					return k, ok, err
+				}
+				return ops
+			})
+			_ = thcAssertCommitErr(t, res, CommitTruthUnknown, false)
+			thcAssertConsumedSentinel(t, b.s, b.o, CommitTruthUnknown, res.err)
+			if injected != 1 {
+				t.Fatalf("extra trailing candidate key injections = %d, want 1", injected)
+			}
+		})
+
+		t.Run("missing final candidate key returns CommitTruthUnknown", func(t *testing.T) {
+			b := thcNewTag4Base(t, StorageProfileArchiveV1, true)
+			omitted := 0
+			res := thcCommitCrossingSectionMode(t, b.s, 4, StorageProfileArchiveV1, b.recs, b.newRaw, 12, thcTag4SealLimit(StorageProfileArchiveV1), nil, func(ops treeImageReadOpsV1) treeImageReadOpsV1 {
+				baseNext := ops.merge.nextKey
+				ops.merge.nextKey = func(rank uint8, prefix, seek []byte, limit uint64) ([]byte, bool, error) {
+					if rank == 1 && bytes.Equal(prefix, b.utxoKeys[0][:8]) {
+						omitted++
+						return nil, false, nil
+					}
+					return baseNext(rank, prefix, seek, limit)
+				}
+				return ops
+			})
+			_ = thcAssertCommitErr(t, res, CommitTruthUnknown, false)
+			thcAssertConsumedSentinel(t, b.s, b.o, CommitTruthUnknown, res.err)
+			if omitted != 1 {
+				t.Fatalf("missing candidate key hits = %d, want 1", omitted)
+			}
+		})
+
+		t.Run("changed last byte of ARCHIVE body at unchanged length returns CommitTruthUnknown", func(t *testing.T) {
+			b := thcNewTag4Base(t, StorageProfileArchiveV1, true)
+			res := thcCommitCrossingSectionMode(t, b.s, 4, StorageProfileArchiveV1, b.recs, b.newRaw, 12, thcTag4SealLimit(StorageProfileArchiveV1), func(sec *treeSectionV1) error {
+				mod := bytes.Clone(b.archiveBdy)
+				mod[len(mod)-1] ^= 0xff
+				return sec.writeImageTargetV1(TreeSchemaV1DBIs()[4], bytes.Clone(b.archiveHsh[:]), mod, true, true)
+			}, nil)
+			_ = thcAssertCommitErr(t, res, CommitTruthUnknown, false)
+			thcAssertConsumedSentinel(t, b.s, b.o, CommitTruthUnknown, res.err)
+		})
+
+		t.Run("changed last byte of ARCHIVE header at unchanged length returns CommitTruthUnknown", func(t *testing.T) {
+			b := thcNewTag4Base(t, StorageProfileArchiveV1, true)
+			res := thcCommitCrossingSectionMode(t, b.s, 4, StorageProfileArchiveV1, b.recs, b.newRaw, 12, thcTag4SealLimit(StorageProfileArchiveV1), func(sec *treeSectionV1) error {
+				mod := bytes.Clone(b.archiveHdr)
+				mod[len(mod)-1] ^= 0xff
+				return sec.writeImageTargetV1(TreeSchemaV1DBIs()[3], bytes.Clone(b.archiveHsh[:]), mod, true, true)
+			}, nil)
+			_ = thcAssertCommitErr(t, res, CommitTruthUnknown, false)
+			thcAssertConsumedSentinel(t, b.s, b.o, CommitTruthUnknown, res.err)
+		})
+
+		t.Run("false shared rank 3 header continues to rank 4 body IO error", func(t *testing.T) {
+			b := thcNewTag4Base(t, StorageProfileArchiveV1, true)
+			sawRank3, sawRank4 := 0, 0
+			res := thcCommitCrossingSectionMode(t, b.s, 4, StorageProfileArchiveV1, b.recs, b.newRaw, 12, thcTag4SealLimit(StorageProfileArchiveV1), nil, func(ops treeImageReadOpsV1) treeImageReadOpsV1 {
+				baseEq := ops.merge.oldEqual
+				ops.merge.oldEqual = func(dbi DBI, key []byte, limit uint64) (bool, error) {
+					if dbi.Rank == 3 && bytes.Equal(key, b.archiveHsh[:]) {
+						sawRank3++
+						return false, nil
+					}
+					if dbi.Rank == 4 && bytes.Equal(key, b.archiveHsh[:]) {
+						sawRank4++
+						return false, nativeError(operationUpdate, codeEIO)
+					}
+					return baseEq(dbi, key, limit)
+				}
+				return ops
+			})
+			_ = thcAssertCommitErr(t, res, CommitTruthUnknown, true)
+			thcAssertConsumedSentinel(t, b.s, b.o, CommitTruthUnknown, res.err)
+			if sawRank3 != 1 || sawRank4 != 1 {
+				t.Fatalf("shared continuation hits = (rank3=%d, rank4=%d), want (1, 1)", sawRank3, sawRank4)
+			}
+		})
+
+		t.Run("false ARCHIVE rank 2 and rank 7 index equalities fold into CommitTruthUnknown", func(t *testing.T) {
+			for _, tc := range []struct {
+				name string
+				rank uint8
+				key  func(*thcTag4Base) []byte
+			}{
+				{"CURRENT rank 2", 2, func(b *thcTag4Base) []byte { return b.tag3Recs[1].rows[0].key }},
+				{"LAG rank 2", 2, func(b *thcTag4Base) []byte { return b.tag3Recs[1].rows[1].key }},
+				{"CURRENT rank 7", 7, func(b *thcTag4Base) []byte { return b.tag3Recs[1].rows[2].key }},
+				{"LAG rank 7", 7, func(b *thcTag4Base) []byte { return b.tag3Recs[1].rows[3].key }},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					b := thcNewTag4Base(t, StorageProfileArchiveV1, true)
+					targetKey := tc.key(&b)
+					hits := 0
+					res := thcCommitCrossingSectionMode(t, b.s, 4, StorageProfileArchiveV1, b.recs, b.newRaw, 12, thcTag4SealLimit(StorageProfileArchiveV1), nil, func(ops treeImageReadOpsV1) treeImageReadOpsV1 {
+						baseEq := ops.merge.oldEqual
+						ops.merge.oldEqual = func(dbi DBI, key []byte, limit uint64) (bool, error) {
+							if dbi.Rank == tc.rank && bytes.Equal(key, targetKey) {
+								hits++
+								return false, nil
+							}
+							return baseEq(dbi, key, limit)
+						}
+						return ops
+					})
+					_ = thcAssertCommitErr(t, res, CommitTruthUnknown, false)
+					thcAssertConsumedSentinel(t, b.s, b.o, CommitTruthUnknown, res.err)
+					if hits != 1 {
+						t.Fatalf("ARCHIVE %s false hits = %d, want 1", tc.name, hits)
+					}
+				})
+			}
+		})
+
+		t.Run("false ARCHIVE index equality continues to later ARCHIVE IO error", func(t *testing.T) {
+			for _, tc := range []struct {
+				name      string
+				falseRank uint8
+				falseKey  func(*thcTag4Base) []byte
+				ioRank    uint8
+				ioKey     func(*thcTag4Base) []byte
+			}{
+				{
+					"CURRENT rank 2 false continues to rank 4 IO error",
+					2, func(b *thcTag4Base) []byte { return b.tag3Recs[1].rows[0].key },
+					4, func(b *thcTag4Base) []byte { return bytes.Clone(b.archiveHsh[:]) },
+				},
+				{
+					"CURRENT rank 7 false continues to LAG rank 7 IO error",
+					7, func(b *thcTag4Base) []byte { return b.tag3Recs[1].rows[2].key },
+					7, func(b *thcTag4Base) []byte { return b.tag3Recs[1].rows[3].key },
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					b := thcNewTag4Base(t, StorageProfileArchiveV1, true)
+					falseKey, ioKey := tc.falseKey(&b), tc.ioKey(&b)
+					sawFalse, sawIO := 0, 0
+					res := thcCommitCrossingSectionMode(t, b.s, 4, StorageProfileArchiveV1, b.recs, b.newRaw, 12, thcTag4SealLimit(StorageProfileArchiveV1), nil, func(ops treeImageReadOpsV1) treeImageReadOpsV1 {
+						baseEq := ops.merge.oldEqual
+						ops.merge.oldEqual = func(dbi DBI, key []byte, limit uint64) (bool, error) {
+							if dbi.Rank == tc.falseRank && bytes.Equal(key, falseKey) {
+								sawFalse++
+								return false, nil
+							}
+							if dbi.Rank == tc.ioRank && bytes.Equal(key, ioKey) {
+								sawIO++
+								return false, nativeError(operationUpdate, codeEIO)
+							}
+							return baseEq(dbi, key, limit)
+						}
+						return ops
+					})
+					_ = thcAssertCommitErr(t, res, CommitTruthUnknown, true)
+					thcAssertConsumedSentinel(t, b.s, b.o, CommitTruthUnknown, res.err)
+					if sawFalse != 1 || sawIO != 1 {
+						t.Fatalf("ARCHIVE continuation hits = (false=%d, io=%d), want (1, 1)", sawFalse, sawIO)
+					}
+				})
+			}
+		})
+
+		t.Run("stream BeforePresent row 0x10 matching neither OLD nor NEW continues to ARCHIVE rank 4 IO error", func(t *testing.T) {
+			b := thcNewTag4Base(t, StorageProfileArchiveV1, true)
+			counterKey := thcMetaKey(0x10, 3)
+			hash := bytes.Clone(b.archiveHsh[:])
+			saw0x10Calls, saw0x10False := 0, 0
+			sawMetaOld, sawMetaNew, sawRank4 := 0, 0, 0
+			res := thcCommitCrossingSectionMode(t, b.s, 4, StorageProfileArchiveV1, b.recs, b.newRaw, 12, thcTag4SealLimit(StorageProfileArchiveV1), func(sec *treeSectionV1) error {
+				return sec.writeImageTargetV1(TreeSchemaV1DBIs()[0], counterKey, bytes.Repeat([]byte{0x7f}, 16), true, true)
+			}, func(ops treeImageReadOpsV1) treeImageReadOpsV1 {
+				baseOldEq, baseNewEq, baseMergeEq := ops.oldEqual, ops.newEqual, ops.merge.oldEqual
+				ops.oldEqual = func(dbi DBI, key []byte) (bool, error) {
+					if dbi.Rank == 0 && bytes.Equal(key, []byte{2}) {
+						sawMetaOld++
+					}
+					return baseOldEq(dbi, key)
+				}
+				ops.newEqual = func(dbi DBI, key, literal []byte) (bool, error) {
+					eq, err := baseNewEq(dbi, key, literal)
+					if dbi.Rank == 0 && bytes.Equal(key, counterKey) {
+						saw0x10Calls++
+						if !eq && err == nil {
+							saw0x10False++
+						}
+					}
+					if dbi.Rank == 0 && bytes.Equal(key, []byte{2}) {
+						sawMetaNew++
+					}
+					return eq, err
+				}
+				ops.merge.oldEqual = func(dbi DBI, key []byte, limit uint64) (bool, error) {
+					if dbi.Rank == 4 && bytes.Equal(key, hash) {
+						sawRank4++
+						return false, nativeError(operationUpdate, codeEIO)
+					}
+					return baseMergeEq(dbi, key, limit)
+				}
+				return ops
+			})
+			_ = thcAssertCommitErr(t, res, CommitTruthUnknown, true)
+			thcAssertConsumedSentinel(t, b.s, b.o, CommitTruthUnknown, res.err)
+			if saw0x10Calls != 1 || saw0x10False != 1 || sawMetaOld != 1 || sawMetaNew != 1 || sawRank4 != 1 {
+				t.Fatalf("stream 0x10 continuation = (calls=%d, false=%d, metaOld=%d, metaNew=%d, rank4=%d), want (1, 1, 1, 1, 1)",
+					saw0x10Calls, saw0x10False, sawMetaOld, sawMetaNew, sawRank4)
+			}
+		})
+
+		t.Run("meta 0x02 matching neither OLD nor NEW continues to ARCHIVE rank 4 IO error", func(t *testing.T) {
+			b := thcNewTag4Base(t, StorageProfileArchiveV1, true)
+			thirdAuth := thcEncodeAuthority(t, thcReplayAuthority(StorageProfileArchiveV1, TreeProgressCompleteV1, []byte{3}, nil))
+			oldMetaCalls, oldMetaFalse := 0, 0
+			newMetaCalls, newMetaFalse := 0, 0
+			sawRank4 := 0
+			res := thcCommitCrossingSectionMode(t, b.s, 4, StorageProfileArchiveV1, b.recs, b.newRaw, 12, thcTag4SealLimit(StorageProfileArchiveV1), func(sec *treeSectionV1) error {
+				return sec.writeImageTargetV1(TreeSchemaV1DBIs()[0], []byte{2}, thirdAuth, true, true)
+			}, func(ops treeImageReadOpsV1) treeImageReadOpsV1 {
+				baseOldEq, baseNewEq, baseMergeEq := ops.oldEqual, ops.newEqual, ops.merge.oldEqual
+				ops.oldEqual = func(dbi DBI, key []byte) (bool, error) {
+					eq, err := baseOldEq(dbi, key)
+					if dbi.Rank == 0 && bytes.Equal(key, []byte{2}) {
+						oldMetaCalls++
+						if !eq && err == nil {
+							oldMetaFalse++
+						}
+					}
+					return eq, err
+				}
+				ops.newEqual = func(dbi DBI, key, literal []byte) (bool, error) {
+					eq, err := baseNewEq(dbi, key, literal)
+					if dbi.Rank == 0 && bytes.Equal(key, []byte{2}) {
+						newMetaCalls++
+						if !eq && err == nil {
+							newMetaFalse++
+						}
+					}
+					return eq, err
+				}
+				ops.merge.oldEqual = func(dbi DBI, key []byte, limit uint64) (bool, error) {
+					if dbi.Rank == 4 && bytes.Equal(key, b.archiveHsh[:]) {
+						sawRank4++
+						return false, nativeError(operationUpdate, codeEIO)
+					}
+					return baseMergeEq(dbi, key, limit)
+				}
+				return ops
+			})
+			_ = thcAssertCommitErr(t, res, CommitTruthUnknown, true)
+			thcAssertConsumedSentinel(t, b.s, b.o, CommitTruthUnknown, res.err)
+			if oldMetaCalls != 1 || oldMetaFalse != 1 || newMetaCalls != 1 || newMetaFalse != 1 || sawRank4 != 1 {
+				t.Fatalf("meta 0x02 continuation = (old=%d/%d, new=%d/%d, rank4=%d), want (1/1, 1/1, 1)",
+					oldMetaCalls, oldMetaFalse, newMetaCalls, newMetaFalse, sawRank4)
+			}
+		})
+
+		t.Run("PRUNED reverse counts matching neither OLD nor NEW continues to rank 8 IO error", func(t *testing.T) {
+			b := thcNewTag4Base(t, StorageProfilePrunedV1, true)
+			revCalls, sawRank8 := 0, 0
+			res := thcCommitCrossingSectionMode(t, b.s, 4, StorageProfilePrunedV1, b.recs, b.newRaw, 12, thcTag4SealLimit(StorageProfilePrunedV1), nil, func(ops treeImageReadOpsV1) treeImageReadOpsV1 {
+				baseMergeEq := ops.merge.oldEqual
+				ops.reversePrefixCounts = func(uint64, uint64, uint64) ([4]uint64, error) {
+					revCalls++
+					return [4]uint64{9, 9, 9, 9}, nil
+				}
+				ops.merge.oldEqual = func(dbi DBI, key []byte, limit uint64) (bool, error) {
+					if dbi.Rank == 8 && bytes.Equal(key, b.leafKeys[1]) {
+						sawRank8++
+						return false, nativeError(operationUpdate, codeEIO)
+					}
+					return baseMergeEq(dbi, key, limit)
+				}
+				return ops
+			})
+			_ = thcAssertCommitErr(t, res, CommitTruthUnknown, true)
+			thcAssertConsumedSentinel(t, b.s, b.o, CommitTruthUnknown, res.err)
+			if revCalls != 1 || sawRank8 != 1 {
+				t.Fatalf("PRUNED count continuation = (rev=%d, rank8=%d), want (1, 1)", revCalls, sawRank8)
+			}
+		})
+
+		t.Run("early false CURRENT rank 1 continues to later ARCHIVE rank 4 IO error", func(t *testing.T) {
+			b := thcNewTag4Base(t, StorageProfileArchiveV1, true)
+			sawRank1, sawRank4 := 0, 0
+			res := thcCommitCrossingSectionMode(t, b.s, 4, StorageProfileArchiveV1, b.recs, b.newRaw, 12, thcTag4SealLimit(StorageProfileArchiveV1), nil, func(ops treeImageReadOpsV1) treeImageReadOpsV1 {
+				baseEq := ops.merge.oldEqual
+				ops.merge.oldEqual = func(dbi DBI, key []byte, limit uint64) (bool, error) {
+					if dbi.Rank == 1 && bytes.Equal(key, b.utxoKeys[0]) {
+						sawRank1++
+						return false, nil
+					}
+					if dbi.Rank == 4 && bytes.Equal(key, b.archiveHsh[:]) {
+						sawRank4++
+						return false, nativeError(operationUpdate, codeEIO)
+					}
+					return baseEq(dbi, key, limit)
+				}
+				return ops
+			})
+			_ = thcAssertCommitErr(t, res, CommitTruthUnknown, true)
+			thcAssertConsumedSentinel(t, b.s, b.o, CommitTruthUnknown, res.err)
+			if sawRank1 != 1 || sawRank4 != 1 {
+				t.Fatalf("continuation hits = (rank1=%d, rank4=%d), want (1, 1)", sawRank1, sawRank4)
+			}
+		})
+
+		for _, withRank4IO := range []bool{false, true} {
+			name := "missing candidate rank 7 key keeps OLD shared lookup"
+			if withRank4IO {
+				name = "missing candidate rank 7 key keeps OLD shared lookup and surfaces rank 4 IO error"
+			}
+			t.Run(name, func(t *testing.T) {
+				b := thcNewTag4Base(t, StorageProfileArchiveV1, true)
+				curPrefix := b.tag3Recs[1].rows[2].key[:8]
+				rank3Calls, rank4Calls := 0, 0
+				res := thcCommitCrossingSectionMode(t, b.s, 4, StorageProfileArchiveV1, b.recs, b.newRaw, 12, thcTag4SealLimit(StorageProfileArchiveV1), nil, func(ops treeImageReadOpsV1) treeImageReadOpsV1 {
+					baseNext, baseEq := ops.merge.nextKey, ops.merge.oldEqual
+					ops.merge.nextKey = func(rank uint8, prefix, seek []byte, limit uint64) ([]byte, bool, error) {
+						if rank == 7 && bytes.Equal(prefix, curPrefix) {
+							return nil, false, nil
+						}
+						return baseNext(rank, prefix, seek, limit)
+					}
+					ops.merge.oldEqual = func(dbi DBI, key []byte, limit uint64) (bool, error) {
+						if dbi.Rank == 3 && bytes.Equal(key, b.archiveHsh[:]) {
+							rank3Calls++
+						}
+						if dbi.Rank == 4 && bytes.Equal(key, b.archiveHsh[:]) {
+							rank4Calls++
+							if withRank4IO {
+								return false, nativeError(operationUpdate, codeEIO)
+							}
+						}
+						return baseEq(dbi, key, limit)
+					}
+					return ops
+				})
+				_ = thcAssertCommitErr(t, res, CommitTruthUnknown, withRank4IO)
+				thcAssertConsumedSentinel(t, b.s, b.o, CommitTruthUnknown, res.err)
+				if rank3Calls != 1 || rank4Calls != 1 {
+					t.Fatalf("shared lookup counts on missing candidate rank 7 = (rank3=%d, rank4=%d), want (1, 1)", rank3Calls, rank4Calls)
+				}
+			})
+		}
+
+		t.Run("malformed OLD CURRENT rank 7 key widths return invalid-native-key integrity error", func(t *testing.T) {
+			for _, tc := range []struct {
+				name string
+				key  func(*thcTag4Base) []byte
+			}{
+				{"39-byte key", func(*thcTag4Base) []byte { return thcRank7Key(3, [32]byte{})[:39] }},
+				{"41-byte key", func(b *thcTag4Base) []byte { return append(bytes.Clone(thcRank7Key(3, b.archiveHsh)), 0x00) }},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					bPub := thcNewTag4Base(t, StorageProfileArchiveV1, true)
+					mustEnvironment(t, FixtureSeedRawRow(bPub.s, 7, tc.key(&bPub), thcHeightVal(2)))
+					outPub := thcRunImage(bPub.s, bPub.o, 4, bPub.newRaw, bPub.limit, bPub.recs, nil)
+					outPub.r.tuple(t, CommitTruthOld, UpdateStageWriteStartedDefinitelyPrecommit, -1)
+					treeNativeError(t, outPub.r.err, operationUpdate, EngineIntegrity, codeProblem, errTreeImageNativeKey.Error(), nil)
+					thcAssertConsumedSentinel(t, bPub.s, bPub.o, CommitTruthOld, outPub.r.err)
+
+					bCross := thcNewTag4Base(t, StorageProfileArchiveV1, true)
+					mustEnvironment(t, FixtureSeedRawRow(bCross.s, 7, tc.key(&bCross), thcHeightVal(2)))
+					resCross := thcCommitCrossingSectionMode(t, bCross.s, 4, StorageProfileArchiveV1, bCross.recs, bCross.newRaw, 12, thcTag4SealLimit(StorageProfileArchiveV1), nil, nil)
+					ce := thcAssertCommitUnknown(t, resCross, true)
+					treeNativeError(t, ce.ReadbackCause, operationUpdate, EngineIntegrity, codeProblem, errTreeImageNativeKey.Error(), nil)
+					thcAssertConsumedSentinel(t, bCross.s, bCross.o, CommitTruthUnknown, resCross.err)
+				})
+			}
+		})
+
+		t.Run("multi-key OLD CURRENT rank 7 accumulates shared inequality and continues to second hash", func(t *testing.T) {
+			hdr2, h2 := thcHeaderAndHash(0x23)
+			body2 := thcBodyForHeader(hdr2, 64)
+			for _, tc := range []struct {
+				name      string
+				secondEIO bool
+			}{
+				{"first hash false and second hash true yields CommitTruthUnknown", false},
+				{"first hash false and second hash IO error surfaces ReadbackCause", true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					b := thcNewTag4Base(t, StorageProfileArchiveV1, true)
+					if h2 == b.archiveHsh {
+						t.Fatal("second ARCHIVE block hash collided with base hash")
+					}
+					r2Val := thcRank2ValWith(h2, b.archiveHsh, thcWork(2))
+					mustEnvironment(t, FixtureSeedRawRow(b.s, 2, thcRank2Key(3, 2), r2Val))
+					mustEnvironment(t, FixtureSeedRawRow(b.s, 2, thcRank2Key(4, 2), r2Val))
+					mustEnvironment(t, FixtureSeedRawRow(b.s, 7, thcRank7Key(3, h2), thcHeightVal(2)))
+					mustEnvironment(t, FixtureSeedRawRow(b.s, 7, thcRank7Key(4, h2), thcHeightVal(2)))
+					mustEnvironment(t, FixtureSeedRawRow(b.s, 3, h2[:], hdr2))
+					mustEnvironment(t, FixtureSeedRawRow(b.s, 4, h2[:], body2))
+
+					firstHash, secondHash := b.archiveHsh, h2
+					if bytes.Compare(secondHash[:], firstHash[:]) < 0 {
+						firstHash, secondHash = secondHash, firstHash
+					}
+					sawFirst, sawSecond, secondTrue := 0, 0, 0
+					firstBeforeSecond := false
+					res := thcCommitCrossingSectionMode(t, b.s, 4, StorageProfileArchiveV1, b.recs, b.newRaw, 12, thcTag4SealLimit(StorageProfileArchiveV1), nil, func(ops treeImageReadOpsV1) treeImageReadOpsV1 {
+						baseEq := ops.merge.oldEqual
+						ops.merge.oldEqual = func(dbi DBI, key []byte, limit uint64) (bool, error) {
+							if dbi.Rank == 4 && bytes.Equal(key, firstHash[:]) {
+								sawFirst++
+								return false, nil
+							}
+							if dbi.Rank == 4 && bytes.Equal(key, secondHash[:]) {
+								if sawFirst == 1 && sawSecond == 0 {
+									firstBeforeSecond = true
+								}
+								sawSecond++
+								if tc.secondEIO {
+									return false, nativeError(operationUpdate, codeEIO)
+								}
+								eq, err := baseEq(dbi, key, limit)
+								if err == nil && eq {
+									secondTrue++
+								}
+								return eq, err
+							}
+							return baseEq(dbi, key, limit)
+						}
+						return ops
+					})
+					_ = thcAssertCommitErr(t, res, CommitTruthUnknown, tc.secondEIO)
+					thcAssertConsumedSentinel(t, b.s, b.o, CommitTruthUnknown, res.err)
+					if sawFirst != 1 || sawSecond != 1 || !firstBeforeSecond || (!tc.secondEIO && secondTrue != 1) {
+						t.Fatalf("multi-key rank 7 shared hits = (first=%d, second=%d, firstBeforeSecond=%v, secondTrue=%d), want (1, 1, true, %v)",
+							sawFirst, sawSecond, firstBeforeSecond, secondTrue, !tc.secondEIO)
+					}
+				})
+			}
+		})
+
+		t.Run("wrong-generation, below-seek, and IO-failing OLD CURRENT rank 7 pulls surface exact ReadbackCause", func(t *testing.T) {
+			for _, tc := range []struct {
+				name            string
+				wantIO          bool
+				wantSharedCalls int
+				wrapOldKey      func(b *thcTag4Base, base treeImageMergeNextV1) treeImageMergeNextV1
+			}{
+				{"wrong generation 40-byte key", false, 0, func(b *thcTag4Base, base treeImageMergeNextV1) treeImageMergeNextV1 {
+					return func(rank uint8, prefix, seek []byte, limit uint64) ([]byte, bool, error) {
+						if rank == 7 && bytes.Equal(prefix, b.tag3Recs[1].rows[2].key[:8]) {
+							return thcRank7Key(99, b.archiveHsh), true, nil
+						}
+						return base(rank, prefix, seek, limit)
+					}
+				}},
+				{"below-seek 40-byte key on second pull", false, 2, func(b *thcTag4Base, base treeImageMergeNextV1) treeImageMergeNextV1 {
+					pulls := 0
+					return func(rank uint8, prefix, seek []byte, limit uint64) ([]byte, bool, error) {
+						if rank == 7 && bytes.Equal(prefix, b.tag3Recs[1].rows[2].key[:8]) {
+							pulls++
+							if pulls == 2 {
+								return bytes.Clone(b.tag3Recs[1].rows[2].key), true, nil
+							}
+						}
+						return base(rank, prefix, seek, limit)
+					}
+				}},
+				{"cursor IO error on OLD CURRENT rank 7 pull", true, 0, func(b *thcTag4Base, base treeImageMergeNextV1) treeImageMergeNextV1 {
+					return func(rank uint8, prefix, seek []byte, limit uint64) ([]byte, bool, error) {
+						if rank == 7 && bytes.Equal(prefix, b.tag3Recs[1].rows[2].key[:8]) {
+							return nil, false, nativeError(operationUpdate, codeEIO)
+						}
+						return base(rank, prefix, seek, limit)
+					}
+				}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					b := thcNewTag4Base(t, StorageProfileArchiveV1, true)
+					sharedCalls := 0
+					res := thcCommitCrossingSectionMode(t, b.s, 4, StorageProfileArchiveV1, b.recs, b.newRaw, 12, thcTag4SealLimit(StorageProfileArchiveV1), nil, func(ops treeImageReadOpsV1) treeImageReadOpsV1 {
+						ops.merge.oldNextKey = tc.wrapOldKey(&b, ops.merge.oldNextKey)
+						baseEq := ops.merge.oldEqual
+						ops.merge.oldEqual = func(dbi DBI, key []byte, limit uint64) (bool, error) {
+							if dbi.Rank == 3 || dbi.Rank == 4 {
+								sharedCalls++
+							}
+							return baseEq(dbi, key, limit)
+						}
+						return ops
+					})
+					if tc.wantIO {
+						_ = thcAssertCommitErr(t, res, CommitTruthUnknown, true)
+					} else {
+						ce := thcAssertCommitUnknown(t, res, true)
+						treeNativeError(t, ce.ReadbackCause, operationUpdate, EngineIntegrity, codeProblem, errTreeImageNativeKey.Error(), nil)
+					}
+					thcAssertConsumedSentinel(t, b.s, b.o, CommitTruthUnknown, res.err)
+					if sharedCalls != tc.wantSharedCalls {
+						t.Fatalf("shared calls = %d, want %d", sharedCalls, tc.wantSharedCalls)
+					}
+				})
+			}
+		})
+
+		t.Run("ARCHIVE shared comparison charges live rank 7 key and seek down to one byte", func(t *testing.T) {
+			bShort := thcNewTag4Base(t, StorageProfileArchiveV1, true)
+			exactLimit := 2*uint64(len(bShort.archiveBdy)) + 40 + 8
+			resShort := thcCommitCrossingSectionMode(t, bShort.s, 4, StorageProfileArchiveV1, bShort.recs, bShort.newRaw, 12, exactLimit-1, nil, nil)
+			ce := thcAssertCommitUnknown(t, resShort, true)
+			if !errors.Is(ce.ReadbackCause, errOperationReservationCapacity) {
+				t.Fatalf("tight shared limit ReadbackCause = %v, want %v", ce.ReadbackCause, errOperationReservationCapacity)
+			}
+			thcAssertConsumedSentinel(t, bShort.s, bShort.o, CommitTruthUnknown, resShort.err)
+
+			bExact := thcNewTag4Base(t, StorageProfileArchiveV1, true)
+			resExact := thcCommitCrossingSectionMode(t, bExact.s, 4, StorageProfileArchiveV1, bExact.recs, bExact.newRaw, 12, exactLimit, nil, nil)
+			_ = thcAssertCommitErr(t, resExact, CommitTruthNew, false)
+			thcAssertConsumedSentinel(t, bExact.s, bExact.o, CommitTruthNew, resExact.err)
+		})
 	})
 
 	t.Run("concurrent Authority mutation between initial inspection and owned clone rejected cleanly", func(t *testing.T) {

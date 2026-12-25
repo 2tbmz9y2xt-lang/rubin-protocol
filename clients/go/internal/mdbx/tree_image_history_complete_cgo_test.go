@@ -5,6 +5,7 @@ package mdbx
 import (
 	"bytes"
 	"crypto/sha3"
+	"errors"
 	"runtime"
 	"slices"
 	"testing"
@@ -135,6 +136,202 @@ func thcCommitValidTag4(t *testing.T, s *Store, o *OperationReservationOwner, au
 	thcCommitValid(t, s, o, 4, auth, recs)
 }
 
+type thcTag4Base struct {
+	s          *Store
+	path       string
+	o          *OperationReservationOwner
+	oldRaw     []byte
+	newRaw     []byte
+	recs       []treeImageRecordLaw
+	limit      uint64
+	utxoKeys   [2][]byte
+	utxoVal    []byte
+	leafKeys   [2][]byte
+	leafVal    []byte
+	tag3Recs   []treeImageRecordLaw
+	archiveHdr []byte
+	archiveBdy []byte
+	archiveHsh [32]byte
+	populated  bool
+	profile    StorageProfileV1
+}
+
+type thcRowSnapshot struct {
+	dbi     DBI
+	key     []byte
+	present bool
+	value   []byte
+}
+
+func thcNewTag4Base(t *testing.T, profile StorageProfileV1, populated bool) thcTag4Base {
+	t.Helper()
+	dbID := [32]byte{7}
+	s, path, o, oldRaw := thcSeedStore(t, profile, []byte{1}, nil, nil)
+	newRaw := thcAuthRaw(t, profile, TreeProgressCompleteV1, []byte{2}, nil)
+	var recs []treeImageRecordLaw
+	if profile == StorageProfileArchiveV1 {
+		recs = thcTag4ArchiveRecords(t, dbID, 0x22)
+	} else {
+		recs = thcTag4PrunedRecords(t, dbID, 0x22, []bool{false}, false)
+	}
+	txid := [32]byte{1}
+	utxoKey3, err := UTXOKey(3, txid, 0)
+	mustEnvironment(t, err)
+	utxoKey4, err := UTXOKey(4, txid, 0)
+	mustEnvironment(t, err)
+	utxoVal, err := (UTXOValue{Value: 10, CreationHeight: 1, CovenantData: make([]byte, 69)}).Encode()
+	mustEnvironment(t, err)
+	leafID := TreeNodeIDV1{Kind: TreeNodeLeafV1, Depth: 288, RoutingKey: [36]byte{1}}
+	leafKey3, err := TreeNodeKey(3, leafID)
+	mustEnvironment(t, err)
+	leafKey4, err := TreeNodeKey(4, leafID)
+	mustEnvironment(t, err)
+	leafVal := bytes.Repeat([]byte{0x41}, 32)
+	tag3Recs := thcTag3Records(0x22, 65456, false)
+	var archiveHsh [32]byte
+	copy(archiveHsh[:], tag3Recs[2].rows[0].key)
+	b := thcTag4Base{
+		s:          s,
+		path:       path,
+		o:          o,
+		oldRaw:     bytes.Clone(oldRaw),
+		newRaw:     bytes.Clone(newRaw),
+		recs:       recs,
+		limit:      uint64(len(recs)),
+		utxoKeys:   [2][]byte{utxoKey3, utxoKey4},
+		utxoVal:    utxoVal,
+		leafKeys:   [2][]byte{leafKey3, leafKey4},
+		leafVal:    leafVal,
+		tag3Recs:   tag3Recs,
+		archiveHdr: bytes.Clone(tag3Recs[2].rows[0].literal),
+		archiveBdy: bytes.Clone(tag3Recs[3].rows[0].literal),
+		archiveHsh: archiveHsh,
+		populated:  populated,
+		profile:    profile,
+	}
+	if populated {
+		thcPopulateTag4Base(t, &b)
+	}
+	return b
+}
+
+func thcPopulateTag4Base(t *testing.T, b *thcTag4Base) {
+	t.Helper()
+	dbis := TreeSchemaV1DBIs()
+	zero16 := make([]byte, 16)
+	chunkRecs := []treeImageRecordLaw{
+		{kind: 1, rows: [4]treeImageRowLaw{
+			{dbi: dbis[0], key: thcMetaKey(0x10, 3), beforePresent: true, afterKind: treeImageAfterLiteral, literal: zero16},
+			{dbi: dbis[0], key: thcMetaKey(0x10, 4), beforePresent: true, afterKind: treeImageAfterLiteral, literal: zero16},
+		}},
+		{kind: 1, rows: [4]treeImageRowLaw{
+			{dbi: dbis[1], key: bytes.Clone(b.utxoKeys[0]), beforePresent: false, afterKind: treeImageAfterLiteral, literal: bytes.Clone(b.utxoVal)},
+			{dbi: dbis[1], key: bytes.Clone(b.utxoKeys[1]), beforePresent: false, afterKind: treeImageAfterLiteral, literal: bytes.Clone(b.utxoVal)},
+		}},
+		{kind: 1, rows: [4]treeImageRowLaw{
+			{dbi: dbis[8], key: bytes.Clone(b.leafKeys[0]), beforePresent: false, afterKind: treeImageAfterLiteral, literal: bytes.Clone(b.leafVal)},
+			{dbi: dbis[8], key: bytes.Clone(b.leafKeys[1]), beforePresent: false, afterKind: treeImageAfterLiteral, literal: bytes.Clone(b.leafVal)},
+		}},
+	}
+	seedOut := thcRunImage(b.s, b.o, 2, b.oldRaw, 3, chunkRecs, nil)
+	seedOut.r.tuple(t, CommitTruthNew, UpdateStageCommitMayHaveCrossed, -1)
+	mustEnvironment(t, seedOut.r.err)
+	if b.profile == StorageProfileArchiveV1 {
+		histOut := thcRunImage(b.s, b.o, 3, b.oldRaw, 4, b.tag3Recs, nil)
+		histOut.r.tuple(t, CommitTruthNew, UpdateStageCommitMayHaveCrossed, -1)
+		mustEnvironment(t, histOut.r.err)
+	}
+}
+
+func thcAssertOpenSentinel(t *testing.T, s *Store, o *OperationReservationOwner) {
+	t.Helper()
+	sentinel := errors.New("sentinel open planner")
+	calls := 0
+	next := tiCall(s, o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) {
+		calls++
+		return TreeImagePublicationV1{}, sentinel
+	})
+	next.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
+	if calls != 1 || any(next.r.err) != any(sentinel) || next.live != 0 {
+		t.Fatalf("open sentinel call = (calls=%d, err=%v, live=%d), want (1, %v, 0)", calls, next.r.err, next.live, sentinel)
+	}
+}
+
+func thcAssertConsumedSentinel(t *testing.T, s *Store, o *OperationReservationOwner, truth CommitTruth, terminal error) {
+	t.Helper()
+	sentinel := errors.New("sentinel consumed planner")
+	calls := 0
+	next := tiCall(s, o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) {
+		calls++
+		return TreeImagePublicationV1{}, sentinel
+	})
+	next.r.tuple(t, truth, UpdateStagePrewrite, -1)
+	if calls != 0 || any(next.r.err) != any(terminal) || next.live != 0 {
+		t.Fatalf("consumed sentinel call = (calls=%d, err=%v, live=%d), want (0, %v, 0)", calls, next.r.err, next.live, terminal)
+	}
+	tsConsumed(t, s, o, truth, terminal)
+}
+
+func thcCaptureUntouchedSnapshot(t *testing.T, b *thcTag4Base) []thcRowSnapshot {
+	t.Helper()
+	dbis := TreeSchemaV1DBIs()
+	var rows []thcRowSnapshot
+	for i, gen := range [2]uint64{3, 4} {
+		absentUTXO, err := UTXOKey(gen, [32]byte{2}, 0)
+		mustEnvironment(t, err)
+		absentLeaf, err := TreeNodeKey(gen, TreeNodeIDV1{Kind: TreeNodeLeafV1, Depth: 288, RoutingKey: [36]byte{2}})
+		mustEnvironment(t, err)
+		rows = append(rows,
+			thcRowSnapshot{dbi: dbis[1], key: bytes.Clone(b.utxoKeys[i])},
+			thcRowSnapshot{dbi: dbis[1], key: absentUTXO},
+			thcRowSnapshot{dbi: dbis[8], key: bytes.Clone(b.leafKeys[i])},
+			thcRowSnapshot{dbi: dbis[8], key: absentLeaf},
+		)
+		if b.profile == StorageProfileArchiveV1 {
+			rows = append(rows,
+				thcRowSnapshot{dbi: dbis[2], key: bytes.Clone(b.tag3Recs[1].rows[i].key)},
+				thcRowSnapshot{dbi: dbis[2], key: thcRank2Key(gen, 9)},
+				thcRowSnapshot{dbi: dbis[7], key: bytes.Clone(b.tag3Recs[1].rows[2+i].key)},
+				thcRowSnapshot{dbi: dbis[7], key: thcRank7Key(gen, [32]byte{0x99})},
+			)
+		}
+	}
+	if b.profile == StorageProfileArchiveV1 {
+		rows = append(rows,
+			thcRowSnapshot{dbi: dbis[3], key: bytes.Clone(b.archiveHsh[:])},
+			thcRowSnapshot{dbi: dbis[4], key: bytes.Clone(b.archiveHsh[:])},
+			thcRowSnapshot{dbi: dbis[4], key: bytes.Repeat([]byte{0x99}, 32)},
+		)
+	} else {
+		rows = append(rows, thcRowSnapshot{dbi: dbis[4], key: bytes.Clone(b.archiveHsh[:])})
+	}
+	mustEnvironment(t, b.s.View(func(r *Reader) error {
+		for i := range rows {
+			got, present, err := r.Get(rows[i].dbi, rows[i].key)
+			if err != nil {
+				return err
+			}
+			rows[i].present = present
+			if present {
+				rows[i].value = bytes.Clone(got)
+			}
+		}
+		return nil
+	}))
+	return rows
+}
+
+func thcVerifyUntouchedSnapshot(t *testing.T, s *Store, snap []thcRowSnapshot) {
+	t.Helper()
+	for _, row := range snap {
+		want := row.value
+		if !row.present {
+			want = nil
+		}
+		tsRead(t, s, row.dbi, row.key, want)
+	}
+}
+
 func TestTreeImageHistoryCompleteTag3HappyAndReopen(t *testing.T) {
 	intent := &TreeSourceIntentV1{Kind: TreeSourceIntentImageV1, Payload: []byte{0x55}}
 	unrelatedHdr, unrelatedHash := thcHeaderAndHash(0xee)
@@ -202,6 +399,44 @@ func TestTreeImageHistoryCompleteTag4ArchiveAndPruned(t *testing.T) {
 			for _, rec := range recs[4:] {
 				n := hcRecordRowCount(rec.kind)
 				for i := range n {
+					tsRead(t, reopened, rec.rows[i].dbi, rec.rows[i].key, rec.rows[i].literal)
+				}
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name      string
+		profile   StorageProfileV1
+		populated bool
+	}{
+		{"archive empty target clean four passes", StorageProfileArchiveV1, false},
+		{"archive populated target clean four passes", StorageProfileArchiveV1, true},
+		{"pruned empty target clean four passes", StorageProfilePrunedV1, false},
+		{"pruned populated target clean four passes", StorageProfilePrunedV1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := thcNewTag4Base(t, tc.profile, tc.populated)
+			preSnap := thcCaptureUntouchedSnapshot(t, &b)
+			replays := 0
+			out := thcRunImage(b.s, b.o, 4, b.newRaw, b.limit, b.recs, &replays)
+			out.r.tuple(t, CommitTruthNew, UpdateStageCommitMayHaveCrossed, -1)
+			mustEnvironment(t, out.r.err)
+			if replays != 4 || out.live != 0 {
+				t.Fatalf("clean Tag 4 commit = (replays=%d, live=%d), want (4, 0)", replays, out.live)
+			}
+			thcAssertOpenSentinel(t, b.s, b.o)
+			thcVerifyUntouchedSnapshot(t, b.s, preSnap)
+			reopened := tsReopen(t, b.s, b.path)
+			thcVerifyUntouchedSnapshot(t, reopened, preSnap)
+			tsRead(t, reopened, TreeSchemaV1DBIs()[0], []byte{2}, b.newRaw)
+			for i := range 2 {
+				tsRead(t, reopened, b.recs[1].rows[i].dbi, b.recs[1].rows[i].key, b.recs[1].rows[i].literal)
+				tsRead(t, reopened, b.recs[2].rows[i].dbi, b.recs[2].rows[i].key, b.recs[2].rows[i].literal)
+			}
+			tsRead(t, reopened, b.recs[3].rows[0].dbi, b.recs[3].rows[0].key, b.recs[3].rows[0].literal)
+			for _, rec := range b.recs[4:] {
+				for i := range hcRecordRowCount(rec.kind) {
 					tsRead(t, reopened, rec.rows[i].dbi, rec.rows[i].key, rec.rows[i].literal)
 				}
 			}
@@ -620,6 +855,64 @@ func TestTreeImageHistoryCompleteSinkExpiryAndBudget(t *testing.T) {
 				} else {
 					thcCommitValidTag4(t, s, o, tc.auth, thcTag4PrunedRecords(t, dbID, 0x6d, []bool{false}, false))
 				}
+			})
+		}
+	})
+
+	t.Run("Tag 4 ARCHIVE and PRUNED exact preflight seals, one-byte short capacity refusal, and unobstructed retry", func(t *testing.T) {
+		archiveWindow, err := treePairReadSizeV1(Initial148MaxBlockBytes, imageRangeWindowBytesV1, true)
+		mustEnvironment(t, err)
+		fixed, err := imageFixedBytesV1(222)
+		mustEnvironment(t, err)
+		if archiveWindow != 136_131_522 || fixed != 5502 {
+			t.Fatalf("tag 4 bounds = (archiveWindow=%d, fixed=%d), want (136131522, 5502)", archiveWindow, fixed)
+		}
+		if _, capErr := treePairReadSizeV1(1<<63, imageRangeWindowBytesV1, true); !errors.Is(capErr, errOperationReservationCapacity) {
+			t.Fatalf("doubling 2^63 err = %v, want %v", capErr, errOperationReservationCapacity)
+		}
+		if _, capErr := hcSharedReadLimitV1(47, make([]byte, 8), make([]byte, 40)); !errors.Is(capErr, errOperationReservationCapacity) {
+			t.Fatalf("tight shared read limit err = %v, want %v", capErr, errOperationReservationCapacity)
+		}
+		archiveCompetitor := LaneMaxBytes - (fixed + archiveWindow)
+		prunedCompetitor := LaneMaxBytes - (fixed + imageRangeWindowBytesV1)
+		for _, tc := range []struct {
+			name       string
+			profile    StorageProfileV1
+			populated  bool
+			competitor uint64
+		}{
+			{"archive empty exact and one short", StorageProfileArchiveV1, false, archiveCompetitor},
+			{"archive populated exact and one short", StorageProfileArchiveV1, true, archiveCompetitor},
+			{"pruned empty exact and one short", StorageProfilePrunedV1, false, prunedCompetitor},
+			{"pruned populated exact and one short", StorageProfilePrunedV1, true, prunedCompetitor},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				bExact := thcNewTag4Base(t, tc.profile, tc.populated)
+				replaysExact := 0
+				outExact := thcRunImageWithHold(bExact.s, bExact.o, tc.competitor, 4, bExact.newRaw, bExact.limit, bExact.recs, &replaysExact)
+				outExact.r.tuple(t, CommitTruthNew, UpdateStageCommitMayHaveCrossed, -1)
+				mustEnvironment(t, outExact.r.err)
+				if replaysExact != 4 || outExact.live != tc.competitor || reservationLive(bExact.o) != 0 {
+					t.Fatalf("exact competitor commit = (replays=%d, live=%d, final=%d), want (4, %d, 0)", replaysExact, outExact.live, reservationLive(bExact.o), tc.competitor)
+				}
+				thcAssertOpenSentinel(t, bExact.s, bExact.o)
+
+				bShort := thcNewTag4Base(t, tc.profile, tc.populated)
+				replaysShort := 0
+				outShort := thcRunImageWithHold(bShort.s, bShort.o, tc.competitor+1, 4, bShort.newRaw, bShort.limit, bShort.recs, &replaysShort)
+				outShort.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
+				treeNativeError(t, outShort.r.err, operationUpdate, EngineCapacity, codeTooLarge, "Update Batch exceeds bound", nil)
+				if replaysShort != 1 || outShort.live != tc.competitor+1 || reservationLive(bShort.o) != 0 {
+					t.Fatalf("one-short refusal = (replays=%d, live=%d, final=%d), want (1, %d, 0)", replaysShort, outShort.live, reservationLive(bShort.o), tc.competitor+1)
+				}
+				retryReplays := 0
+				outRetry := thcRunImage(bShort.s, bShort.o, 4, bShort.newRaw, bShort.limit, bShort.recs, &retryReplays)
+				outRetry.r.tuple(t, CommitTruthNew, UpdateStageCommitMayHaveCrossed, -1)
+				mustEnvironment(t, outRetry.r.err)
+				if retryReplays != 4 || outRetry.live != 0 {
+					t.Fatalf("unobstructed retry = (replays=%d, live=%d), want (4, 0)", retryReplays, outRetry.live)
+				}
+				thcAssertOpenSentinel(t, bShort.s, bShort.o)
 			})
 		}
 	})

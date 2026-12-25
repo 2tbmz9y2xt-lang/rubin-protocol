@@ -5,6 +5,7 @@ package mdbx
 import (
 	"bytes"
 	"crypto/sha3"
+	"encoding/binary"
 )
 
 var (
@@ -97,11 +98,25 @@ func (e *treePublicEntryV1) runHCPreflightV1(target treeImageHCTargetV1, oldLen 
 	if anyTrue(unwind.kind != 0, primary != nil) {
 		return 0, 0, unwind, s.abortReadLocked(e.old, primary, infra)
 	}
-	err := requireScaledReadV1(budget, oldLen, max(uint64(len(authorityBytes)), imageRangeWindowBytesV1))
-	if err != nil {
+	if err := hcPreflightSealV1(budget, publication.Tag, target.profile, oldLen, uint64(len(authorityBytes))); err != nil {
 		return 0, 0, treeUnwindV1{}, s.abortReadLocked(e.old, err, false)
 	}
 	return budget.extra, reader.maxKey, treeUnwindV1{}, nil
+}
+
+// hcPreflightSealV1 funds the greatest simultaneous read demand for authority and unchanged-range comparisons.
+func hcPreflightSealV1(budget *treePairReadBudgetV1, tag uint8, profile StorageProfileV1, oldLen, authLen uint64) error {
+	floor := max(authLen, imageRangeWindowBytesV1)
+	var err error
+	if tag == 4 && profile == StorageProfileArchiveV1 {
+		var archiveWindow uint64
+		archiveWindow, err = treePairReadSizeV1(Initial148MaxBlockBytes, imageRangeWindowBytesV1, true)
+		floor = max(floor, archiveWindow)
+	}
+	if err == nil {
+		err = requireScaledReadV1(budget, oldLen, floor)
+	}
+	return mapImageCapacityErrV1(err)
 }
 
 // isPrunedTag4V1 reports whether the active state is a Tag 4 PRUNED publication.
@@ -149,30 +164,49 @@ func (st *treeImageStateV1) runHCPassV1(e *treePublicEntryV1, phase uint8) bool 
 	return true
 }
 
-// runHCPassTailV1 verifies or writes meta key 0x02 and checks Tag 4 PRUNED 4-prefix completeness.
+// runHCPassTailV1 verifies or writes meta key 0x02, checks Tag 4 PRUNED 4-prefix completeness,
+// and runs Tag 4 final unchanged-range comparison before commit.
 func (st *treeImageStateV1) runHCPassTailV1(phase uint8, stream *treeImageHCStreamLaw, diag string) error {
 	t, meta := st.section, TreeSchemaV1DBIs()[0]
 	if phase == 1 {
 		return t.writeImageTargetV1(meta, []byte{2}, st.authorityBytes, true, true)
 	}
-	var err error
-	if phase == 2 {
-		err = t.matchLiteralV1(meta, []byte{2}, st.authorityBytes, diag)
-	} else {
-		err = t.oldMatchV1(meta, []byte{2}, diag)
-	}
-	if err != nil || !st.isPrunedTag4V1() {
+	if err := st.verifyHCMetaV1(phase, diag); err != nil {
 		return err
+	}
+	if err := st.verifyHCPrunedCountsV1(phase, stream, diag); err != nil {
+		return err
+	}
+	if phase == 2 && st.publication.Tag == 4 {
+		ok, err := st.compareTag4UnchangedV1(t.imageMergeOpsV1(t.write))
+		return imageMergeErrV1(ok, err, diag)
+	}
+	return nil
+}
+
+// verifyHCMetaV1 compares meta key 0x02 against ORIGINAL OLD (phase 0) or the captured Authority clone (phase 2).
+func (st *treeImageStateV1) verifyHCMetaV1(phase uint8, diag string) error {
+	t, meta := st.section, TreeSchemaV1DBIs()[0]
+	if phase == 2 {
+		return t.matchLiteralV1(meta, []byte{2}, st.authorityBytes, diag)
+	}
+	return t.oldMatchV1(meta, []byte{2}, diag)
+}
+
+// verifyHCPrunedCountsV1 checks Tag 4 PRUNED 4-prefix completeness against the stream quartet count.
+func (st *treeImageStateV1) verifyHCPrunedCountsV1(phase uint8, stream *treeImageHCStreamLaw, diag string) error {
+	if !st.isPrunedTag4V1() {
+		return nil
 	}
 	want, checkOld := stream.quartetCount, phase == 0
 	if checkOld {
 		want = stream.oldQuartetCount
 	}
-	return t.checkPrunedReverseCountsV1(st.hcTarget.cur, st.hcTarget.lag, st.maxKey, want, checkOld, diag)
+	return st.section.checkPrunedReverseCountsV1(st.hcTarget.cur, st.hcTarget.lag, st.maxKey, want, checkOld, diag)
 }
 
 // runHCTruthPassV1 evaluates BOTH OLD and NEW predicates completely over one crossing read snapshot,
-// folding no-rewrite equality and Tag 4 PRUNED 4-prefix completeness checks into both predicates.
+// folding no-rewrite equality, Tag 4 PRUNED 4-prefix completeness, and Tag 4 unchanged-domain equality.
 func (st *treeImageStateV1) runHCTruthPassV1(e *treePublicEntryV1, ops treeImageReadOpsV1) (CommitTruth, treeUnwindV1, error) {
 	oldOK, newOK := true, true
 	onAdmit := func(rec TreeImageRecordV1) (bool, error) {
@@ -196,20 +230,140 @@ func (st *treeImageStateV1) runHCTruthPassV1(e *treePublicEntryV1, ops treeImage
 	if anyTrue(unwind.kind != 0, primary != nil) {
 		return CommitTruthUnknown, unwind, primary
 	}
+	truth, err := st.evalHCTruthTailV1(&stream, ops, oldOK, newOK)
+	return truth, treeUnwindV1{}, err
+}
+
+// evalHCTruthTailV1 completes meta 0x02, Tag 4 PRUNED reverse counts, and Tag 4 unchanged-domain equality
+// on the single crossing snapshot, selecting OLD first, else NEW, else UNKNOWN.
+func (st *treeImageStateV1) evalHCTruthTailV1(stream *treeImageHCStreamLaw, ops treeImageReadOpsV1, oldOK, newOK bool) (CommitTruth, error) {
 	meta := TreeSchemaV1DBIs()[0]
 	eqOld, err := ops.oldEqual(meta, []byte{2})
 	if err != nil {
-		return CommitTruthUnknown, treeUnwindV1{}, err
+		return CommitTruthUnknown, err
 	}
 	eqNew, err := ops.newEqual(meta, []byte{2}, st.authorityBytes)
 	if err != nil {
-		return CommitTruthUnknown, treeUnwindV1{}, err
+		return CommitTruthUnknown, err
 	}
-	revOldOK, revNewOK, err := st.checkPrunedTruthCountsV1(&stream, ops)
+	revOldOK, revNewOK, err := st.checkPrunedTruthCountsV1(stream, ops)
 	if err != nil {
-		return CommitTruthUnknown, treeUnwindV1{}, err
+		return CommitTruthUnknown, err
 	}
-	return selectImageTruthV1(all(oldOK, eqOld, revOldOK), all(newOK, eqNew, revNewOK)), treeUnwindV1{}, nil
+	unchangedOK := true
+	if st.publication.Tag == 4 {
+		unchangedOK, err = st.compareTag4UnchangedV1(ops.merge)
+		if err != nil {
+			return CommitTruthUnknown, imageMergeErrV1(false, err, "")
+		}
+	}
+	return selectImageTruthV1(all(oldOK, eqOld, revOldOK, unchangedOK), all(newOK, eqNew, revNewOK, unchangedOK)), nil
+}
+
+// hcRangeCursorV1 initializes a bounded range cursor at the 8-byte big-endian generation prefix.
+func hcRangeCursorV1(rank uint8, gen uint64) treeImageRangeCursorV1 {
+	c := treeImageRangeCursorV1{rank: rank, slen: 8}
+	binary.BigEndian.PutUint64(c.prefix[:], gen)
+	copy(c.seek[:], c.prefix[:])
+	return c
+}
+
+// compareTag4UnchangedV1 compares target generations in ranks 1 and 8 (plus ARCHIVE ranks 2, 7, 3, and 4)
+// against ORIGINAL OLD without stopping after a boolean mismatch (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+func (st *treeImageStateV1) compareTag4UnchangedV1(ops treeImageMergeOpsV1) (bool, error) {
+	merge := newImageRangeMergeV1(st.hcTarget.cur, st.hcTarget.lag, st.maxKey)
+	allOK, err := merge.finishV1(ops)
+	if err != nil || st.hcTarget.profile != StorageProfileArchiveV1 {
+		return allOK, err
+	}
+	archiveOK, err := st.compareTag4ArchiveIndexesV1(&merge, ops)
+	return allOK && archiveOK, err
+}
+
+// compareTag4ArchiveIndexesV1 drains ARCHIVE target ranks 2 and 7 for both generations and compares
+// each ORIGINAL OLD CURRENT rank 7 hash's shared rank 3 header and rank 4 body once.
+func (st *treeImageStateV1) compareTag4ArchiveIndexesV1(merge *treeImageRangeMergeV1, ops treeImageMergeOpsV1) (bool, error) {
+	allOK := true
+	for _, spec := range [4]struct {
+		rank   uint8
+		gen    uint64
+		shared bool
+	}{
+		{2, st.hcTarget.cur, false},
+		{2, st.hcTarget.lag, false},
+		{7, st.hcTarget.cur, true},
+		{7, st.hcTarget.lag, false},
+	} {
+		cursor := hcRangeCursorV1(spec.rank, spec.gen)
+		ok, err := drainTag4ArchiveCursorV1(merge, &cursor, ops, spec.shared)
+		if err != nil {
+			return false, err
+		}
+		allOK = allOK && ok
+	}
+	return allOK, nil
+}
+
+// drainTag4ArchiveCursorV1 drains one ARCHIVE index prefix; when shared is true it validates each
+// ORIGINAL OLD CURRENT rank 7 40-byte key and compares its shared rank 3 header and rank 4 body once.
+func drainTag4ArchiveCursorV1(merge *treeImageRangeMergeV1, cursor *treeImageRangeCursorV1, ops treeImageMergeOpsV1, shared bool) (bool, error) {
+	if !shared {
+		return merge.drainCursorV1(cursor, nil, ops)
+	}
+	sharedOK := true
+	baseOldNext := ops.oldNextKey
+	ops.oldNextKey = func(rank uint8, prefix, seek []byte, limit uint64) ([]byte, bool, error) {
+		k, ok, err := baseOldNext(rank, prefix, seek, limit)
+		if err != nil || !ok {
+			return nil, false, err
+		}
+		eq, err := compareTag4SharedHashV1(prefix, seek, k, limit, ops.oldEqual)
+		if err != nil {
+			return nil, false, err
+		}
+		sharedOK = sharedOK && eq
+		return k, true, nil
+	}
+	rangeOK, err := merge.drainCursorV1(cursor, nil, ops)
+	return rangeOK && sharedOK, err
+}
+
+// hcValidArchiveOwnerKeyV1 requires the 8-byte generation prefix, 40-byte key width, and monotone seek order.
+func hcValidArchiveOwnerKeyV1(prefix, seek, key []byte) bool {
+	return len(key) == 40 && bytes.HasPrefix(key, prefix) && bytes.Compare(key, seek) >= 0
+}
+
+// hcSharedReadLimitV1 charges the live seek and borrowed rank 7 key against the remaining pair read limit.
+func hcSharedReadLimitV1(limit uint64, seek, key []byte) (uint64, error) {
+	used := uint64(len(key)) + uint64(len(seek))
+	if used > limit {
+		return 0, errOperationReservationCapacity
+	}
+	return limit - used, nil
+}
+
+// compareTag4SharedHashV1 validates one ORIGINAL OLD CURRENT rank 7 key and compares its shared rank 3 header
+// and rank 4 body against ORIGINAL OLD without stopping after header inequality.
+func compareTag4SharedHashV1(prefix, seek, key []byte, limit uint64, oldEqual func(DBI, []byte, uint64) (bool, error)) (bool, error) {
+	if !hcValidArchiveOwnerKeyV1(prefix, seek, key) {
+		return false, errTreeImageNativeKey
+	}
+	avail, err := hcSharedReadLimitV1(limit, seek, key)
+	if err != nil {
+		return false, err
+	}
+	var hash [32]byte
+	copy(hash[:], key[8:])
+	dbis := TreeSchemaV1DBIs()
+	hdrOK, err := oldEqual(dbis[3], hash[:], avail)
+	if err != nil {
+		return false, err
+	}
+	bodyOK, err := oldEqual(dbis[4], hash[:], avail)
+	if err != nil {
+		return false, err
+	}
+	return hdrOK && bodyOK, nil
 }
 
 // checkPrunedTruthCountsV1 checks Tag 4 PRUNED 4-prefix counts against OLD and NEW quartet counts.
