@@ -2,9 +2,11 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -17,8 +19,10 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus"
+	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/memberprice"
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/node"
 )
 
@@ -281,6 +285,9 @@ func TestGenConformanceFixturesGenerator_WritesToTempRepo(t *testing.T) {
 	mustContainField(filepath.Join("devnet", "devnet-htlc-claim-01.json"), "chain_id_hex")
 	mustContainField(filepath.Join("devnet", "devnet-multisig-spend-01.json"), "tx_hex")
 	mustContainField(filepath.Join("devnet", "devnet-multisig-spend-01.json"), "chain_id_hex")
+	assertTempDevnetEvidenceFeeMetadata(t, fixturesDir, filepath.Join("devnet", "devnet-vault-create-01.json"))
+	assertTempDevnetEvidenceFeeMetadata(t, fixturesDir, filepath.Join("devnet", "devnet-htlc-claim-01.json"))
+	assertTempDevnetEvidenceFeeMetadata(t, fixturesDir, filepath.Join("devnet", "devnet-multisig-spend-01.json"))
 
 	subsidyRaw, err := os.ReadFile(filepath.Join(fixturesDir, "CV-SUBSIDY.json"))
 	if err != nil {
@@ -350,6 +357,33 @@ func TestGenConformanceFixturesGenerator_WritesToTempRepo(t *testing.T) {
 	})
 	if !bytes.Contains(subsidyRaw, []byte(`"already_generated": 18446744073709551615`)) {
 		t.Fatal("legacy u64-max already_generated token was quoted or rounded")
+	}
+}
+
+func assertTempDevnetEvidenceFeeMetadata(t *testing.T, fixturesDir string, relPath string) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(fixturesDir, relPath))
+	if err != nil {
+		t.Fatalf("read %s: %v", relPath, err)
+	}
+	f, err := decodeFixture(raw)
+	if err != nil {
+		t.Fatalf("decode %s: %v", relPath, err)
+	}
+	if len(f.Vectors) != 1 {
+		t.Fatalf("%s: vectors=%d, want 1", relPath, len(f.Vectors))
+	}
+	v := f.Vectors[0]
+	if got := v["expect_fee"]; got != json.Number("100000") {
+		t.Fatalf("%s: expect_fee=%#v, want 100000", relPath, got)
+	}
+	utxos, _ := v["utxos"].([]any)
+	if len(utxos) != 1 {
+		t.Fatalf("%s: utxos=%#v, want 1 entry", relPath, v["utxos"])
+	}
+	u, _ := utxos[0].(map[string]any)
+	if got := u["value"]; got != json.Number("1000000") {
+		t.Fatalf("%s: utxos[0].value=%#v, want 1000000", relPath, got)
 	}
 }
 
@@ -2854,5 +2888,340 @@ func TestCanonicalPipelineV2AliasNamespacesCannotCollide(t *testing.T) {
 		if _, clash := payload.Fixtures[name]; clash {
 			t.Fatalf("alias %q is in both namespaces", name)
 		}
+	}
+}
+
+func buildDevnetGrowthTransferFixture(t *testing.T, fee uint64) (*fixtureFile, string) {
+	t.Helper()
+	ownerKP := mustKeypair("owner")
+	defer ownerKP.Close()
+	destKP := mustKeypair("dest")
+	defer destKP.Close()
+
+	ownerCov := p2pkCovenantData(ownerKP.PubkeyBytes())
+	destCov := p2pkCovenantData(destKP.PubkeyBytes())
+	var prevTxid [32]byte
+	for i := range prevTxid {
+		prevTxid[i] = 0x5a
+	}
+	const inValue = devnetEvidenceInputValue
+	const payValue = uint64(100_000)
+	const splitValue = uint64(200_000)
+	changeValue := inValue - payValue - splitValue - fee
+
+	tx := &consensus.Tx{
+		Version: 1,
+		TxKind:  0x00,
+		TxNonce: 1,
+		Inputs:  []consensus.TxInput{{PrevTxid: prevTxid, PrevVout: 0, Sequence: 0}},
+		Outputs: []consensus.TxOutput{
+			{Value: payValue, CovenantType: consensus.COV_TYPE_P2PK, CovenantData: destCov},
+			{Value: changeValue, CovenantType: consensus.COV_TYPE_P2PK, CovenantData: ownerCov},
+			{Value: splitValue, CovenantType: consensus.COV_TYPE_P2PK, CovenantData: ownerCov},
+		},
+		Locktime: 0,
+	}
+	devnetChainID := node.DevnetGenesisChainID()
+	sig := mustSignInputDigest("DEVNET-GROWTH-V", "input0", ownerKP, tx, 0, inValue, devnetChainID)
+	tx.Witness = []consensus.WitnessItem{{SuiteID: consensus.SUITE_ID_ML_DSA_87, Pubkey: ownerKP.PubkeyBytes(), Signature: sig}}
+	raw := mustTxBytes(tx)
+	parsed, txid, _, consumed, err := consensus.ParseTx(raw)
+	if err != nil || consumed != len(raw) {
+		t.Fatalf("ParseTx growth transfer: consumed=%d len=%d err=%v", consumed, len(raw), err)
+	}
+	utxoSet := map[consensus.Outpoint]consensus.UtxoEntry{
+		{Txid: prevTxid, Vout: 0}: {
+			Value:             inValue,
+			CovenantType:      consensus.COV_TYPE_P2PK,
+			CovenantData:      ownerCov,
+			CreationHeight:    1,
+			CreatedByCoinbase: true,
+		},
+	}
+	summary, err := consensus.ApplyNonCoinbaseTxBasic(parsed, txid, maps.Clone(utxoSet), 101, 1000, devnetChainID)
+	if err != nil {
+		t.Fatalf("ApplyNonCoinbaseTxBasic growth transfer: %v", err)
+	}
+	if summary.Fee != consensus.Uint128FromU64(fee) {
+		t.Fatalf("consensus fee = %s, want %d", summary.Fee.String(), fee)
+	}
+	txHex := hex.EncodeToString(raw)
+	f := &fixtureFile{
+		Gate: "devnet-growth-v",
+		Vectors: []map[string]any{{
+			"id":     "DEVNET-GROWTH-V",
+			"tx_hex": txHex,
+			"utxos": []any{map[string]any{
+				"txid":          hex.EncodeToString(prevTxid[:]),
+				"vout":          json.Number("0"),
+				"value":         json.Number("0"),
+				"covenant_type": json.Number("0"),
+				"covenant_data": hex.EncodeToString(ownerCov),
+			}},
+		}},
+	}
+	return f, txHex
+}
+
+func TestDevnetMemberPriceCommittedArtifactsClearMargin(t *testing.T) {
+	repoRoot, err := repoRootFromGoModule()
+	if err != nil {
+		t.Fatalf("repoRoot: %v", err)
+	}
+	cases := []struct {
+		file      string
+		id        string
+		wantW     uint64
+		wantDelta int64
+		wantReq   uint64
+	}{
+		{"devnet-htlc-claim-01.json", "DEVNET-HTLC-CLAIM-01", 7_716, -72, 15_432},
+		{"devnet-multisig-spend-01.json", "DEVNET-MULTISIG-SPEND-01", 7_653, -1, 15_306},
+		{"devnet-vault-create-01.json", "DEVNET-VAULT-CREATE-01", 7_921, 67, 15_842},
+	}
+	for _, tc := range cases {
+		t.Run(tc.id, func(t *testing.T) {
+			path := filepath.Join(repoRoot, "conformance", "fixtures", "devnet", tc.file)
+			rawBefore, readErr := os.ReadFile(path)
+			if readErr != nil {
+				t.Fatalf("read %s: %v", tc.file, readErr)
+			}
+			f, decErr := decodeFixture(rawBefore)
+			if decErr != nil {
+				t.Fatalf("decode %s: %v", tc.file, decErr)
+			}
+			v := findVector(f, tc.id)
+			tx, parseErr := parseDevnetEvidenceTx(tc.id, v)
+			if parseErr != nil {
+				t.Fatalf("parseDevnetEvidenceTx: %v", parseErr)
+			}
+			utxos := anyToSliceMap(v["utxos"])
+			resolved, resErr := resolveDevnetEvidenceInput(tc.id, utxos[0], tx, devnetEvidenceInputValue)
+			if resErr != nil {
+				t.Fatalf("resolveDevnetEvidenceInput: %v", resErr)
+			}
+			w, _, _, wErr := consensus.TxWeightAndStats(tx)
+			if wErr != nil || w != tc.wantW {
+				t.Fatalf("weight = (%d, %v), want (%d, nil)", w, wErr, tc.wantW)
+			}
+			delta, dErr := memberprice.StateDelta(tx, resolved)
+			if dErr != nil || delta != tc.wantDelta {
+				t.Fatalf("stateDelta = (%d, %v), want (%d, nil)", delta, dErr, tc.wantDelta)
+			}
+			eff, unitPrice, qErr := memberprice.Quote(w, delta, memberprice.DefaultRateP)
+			if qErr != nil || eff != tc.wantW {
+				t.Fatalf("Quote = (%d, %s, %v), want eff=%d", eff, unitPrice.String(), qErr, tc.wantW)
+			}
+			req, ok := memberprice.CheckedMulU64(unitPrice, devnetEvidenceMinFeeMarginFactor)
+			if !ok || req != consensus.Uint128FromU64(tc.wantReq) {
+				t.Fatalf("required margin = (%s, %v), want (%d, true)", req.String(), ok, tc.wantReq)
+			}
+			pinDevnetEvidenceFeeMetadata(f, tc.id, devnetEvidenceInputValue, devnetEvidenceOutputValue)
+			rawAfter, marErr := json.MarshalIndent(f, "", "  ")
+			if marErr != nil {
+				t.Fatalf("marshal %s: %v", tc.file, marErr)
+			}
+			rawAfter = append(rawAfter, '\n')
+			if !bytes.Equal(rawAfter, rawBefore) {
+				t.Fatalf("%s fixture bytes drifted after pinDevnetEvidenceFeeMetadata", tc.file)
+			}
+		})
+	}
+}
+
+func TestDevnetMemberPriceSignedGrowthTransferMargin(t *testing.T) {
+	skipIfMLDSA87DERUnavailable(t)
+	if sub := os.Getenv("DEVNET_MEMBER_PRICE_SUBPROC"); sub != "" {
+		switch sub {
+		case "below_margin_31313":
+			const fee = uint64(31_313)
+			f, _ := buildDevnetGrowthTransferFixture(t, fee)
+			pinDevnetEvidenceFeeMetadata(f, "DEVNET-GROWTH-V", devnetEvidenceInputValue, devnetEvidenceInputValue-fee)
+		case "sum_mismatch":
+			const fee = uint64(31_314)
+			f, _ := buildDevnetGrowthTransferFixture(t, fee)
+			pinDevnetEvidenceFeeMetadata(f, "DEVNET-GROWTH-V", devnetEvidenceInputValue, devnetEvidenceInputValue-fee-1)
+		default:
+			t.Fatalf("unexpected subprocess case %q", sub)
+		}
+		return
+	}
+
+	runSubproc := func(t *testing.T, subcase string, wantSubstr string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestDevnetMemberPriceSignedGrowthTransferMargin$")
+		cmd.Env = append(os.Environ(), "DEVNET_MEMBER_PRICE_SUBPROC="+subcase)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() == 0 {
+			t.Fatalf("subcase %s: expected non-zero exit, err=%v stdout=%q stderr=%q", subcase, err, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stderr.String(), wantSubstr) {
+			t.Fatalf("subcase %s: stderr=%q, want substring %q (stdout=%q)", subcase, stderr.String(), wantSubstr, stdout.String())
+		}
+	}
+
+	t.Run("below_margin_31313_fails", func(t *testing.T) {
+		runSubproc(t, "below_margin_31313", "fatal: DEVNET-GROWTH-V: fee=31313 below required=31314")
+	})
+
+	t.Run("at_margin_31314_succeeds", func(t *testing.T) {
+		const fee = uint64(31_314)
+		f, origTxHex := buildDevnetGrowthTransferFixture(t, fee)
+		pinDevnetEvidenceFeeMetadata(f, "DEVNET-GROWTH-V", devnetEvidenceInputValue, devnetEvidenceInputValue-fee)
+		v := findVector(f, "DEVNET-GROWTH-V")
+		if gotHex, ok := v["tx_hex"].(string); !ok || gotHex != origTxHex {
+			t.Fatal("tx_hex changed during pinDevnetEvidenceFeeMetadata")
+		}
+		if gotFee, ok := v["expect_fee"].(float64); !ok || gotFee != float64(fee) {
+			t.Fatalf("expect_fee = %#v, want %v", v["expect_fee"], float64(fee))
+		}
+		utxos := anyToSliceMap(v["utxos"])
+		if gotIn, ok := utxos[0]["value"].(float64); !ok || gotIn != float64(devnetEvidenceInputValue) {
+			t.Fatalf("utxos[0].value = %#v, want %v", utxos[0]["value"], float64(devnetEvidenceInputValue))
+		}
+	})
+
+	t.Run("sum_mismatch_fails", func(t *testing.T) {
+		runSubproc(t, "sum_mismatch", "does not match outValue")
+	})
+}
+
+func TestDevnetMemberPriceMetadataGuardRejections(t *testing.T) {
+	skipIfMLDSA87DERUnavailable(t)
+	f, txHex := buildDevnetGrowthTransferFixture(t, 31_314)
+	v := findVector(f, "DEVNET-GROWTH-V")
+	tx, err := parseDevnetEvidenceTx("DEVNET-GROWTH-V", v)
+	if err != nil {
+		t.Fatalf("parseDevnetEvidenceTx control: %v", err)
+	}
+	utxo := maps.Clone(anyToSliceMap(v["utxos"])[0])
+
+	if _, err := parseDevnetEvidenceTx("ID", map[string]any{"tx_hex": 123}); err == nil {
+		t.Fatal("non-string tx_hex accepted")
+	}
+	if _, err := parseDevnetEvidenceTx("ID", map[string]any{"tx_hex": "zz"}); err == nil {
+		t.Fatal("invalid hex tx_hex accepted")
+	}
+	if _, err := parseDevnetEvidenceTx("ID", map[string]any{"tx_hex": txHex + "zz"}); err == nil || !strings.Contains(err.Error(), "decode tx_hex") {
+		t.Fatalf("tx_hex with trailing invalid hex = %v, want decode tx_hex error", err)
+	}
+	if _, err := parseDevnetEvidenceTx("ID", map[string]any{"tx_hex": "01"}); err == nil {
+		t.Fatal("truncated tx_hex accepted")
+	}
+	if _, err := parseDevnetEvidenceTx("ID", map[string]any{"tx_hex": ""}); err == nil || !strings.Contains(err.Error(), "parse emitted tx") {
+		t.Fatalf("empty tx_hex = %v, want parse emitted tx error", err)
+	}
+	if _, err := parseDevnetEvidenceTx("ID", map[string]any{"tx_hex": txHex + "00"}); err == nil {
+		t.Fatal("tx_hex with trailing byte accepted")
+	}
+	if err := checkDevnetEvidenceOutputSum("ID", []consensus.TxOutput{{Value: math.MaxUint64}, {Value: 1}}, 0); err == nil {
+		t.Fatal("overflowing output sum accepted")
+	}
+	if err := checkDevnetEvidenceOutputSum("ID", tx.Outputs, 1); err == nil {
+		t.Fatal("disagreeing output sum accepted")
+	}
+	if err := checkDevnetEvidenceOutputSum("ID", tx.Outputs, devnetEvidenceInputValue-31_314+1); err == nil {
+		t.Fatal("outValue above emitted output sum accepted")
+	}
+	if _, err := resolveDevnetEvidenceInput("ID", utxo, &consensus.Tx{}, devnetEvidenceInputValue); err == nil {
+		t.Fatal("zero-input tx accepted")
+	}
+	if _, err := resolveDevnetEvidenceInput("ID", utxo, &consensus.Tx{Inputs: []consensus.TxInput{tx.Inputs[0], tx.Inputs[0]}}, devnetEvidenceInputValue); err == nil {
+		t.Fatal("two-input tx accepted")
+	}
+	badTxid := maps.Clone(utxo)
+	badTxid["txid"] = strings.Repeat("aa", 32)
+	if _, err := resolveDevnetEvidenceInput("ID", badTxid, tx, devnetEvidenceInputValue); err == nil {
+		t.Fatal("mismatched input txid accepted")
+	}
+	badVout := maps.Clone(utxo)
+	badVout["vout"] = json.Number("1")
+	if _, err := resolveDevnetEvidenceInput("ID", badVout, tx, devnetEvidenceInputValue); err == nil {
+		t.Fatal("mismatched input vout accepted")
+	}
+	badHex32 := maps.Clone(utxo)
+	badHex32["txid"] = "abcd"
+	if _, err := resolveDevnetEvidenceInput("ID", badHex32, tx, devnetEvidenceInputValue); err == nil {
+		t.Fatal("short txid hex accepted")
+	}
+	badLongHex32 := maps.Clone(utxo)
+	badLongHex32["txid"] = strings.Repeat("5a", 33)
+	if _, err := resolveDevnetEvidenceInput("ID", badLongHex32, tx, devnetEvidenceInputValue); err == nil {
+		t.Fatal("33-byte txid hex accepted")
+	}
+	badHexChars := maps.Clone(utxo)
+	badHexChars["txid"] = strings.Repeat("5a", 32) + "zz"
+	if _, err := resolveDevnetEvidenceInput("ID", badHexChars, tx, devnetEvidenceInputValue); err == nil {
+		t.Fatal("non-hex txid accepted")
+	}
+	badTxidType := maps.Clone(utxo)
+	badTxidType["txid"] = 7
+	if _, err := resolveDevnetEvidenceInput("ID", badTxidType, tx, devnetEvidenceInputValue); err == nil {
+		t.Fatal("non-string txid accepted")
+	}
+	badVoutType := maps.Clone(utxo)
+	badVoutType["vout"] = "bad"
+	if _, err := resolveDevnetEvidenceInput("ID", badVoutType, tx, devnetEvidenceInputValue); err == nil {
+		t.Fatal("non-numeric vout accepted")
+	}
+	badCovTypeStr := maps.Clone(utxo)
+	badCovTypeStr["covenant_data"] = 7
+	if _, err := resolveDevnetEvidenceInput("ID", badCovTypeStr, tx, devnetEvidenceInputValue); err == nil {
+		t.Fatal("non-string covenant_data accepted")
+	}
+	badCovHex := maps.Clone(utxo)
+	badCovHex["covenant_data"] = "zz"
+	if _, err := resolveDevnetEvidenceInput("ID", badCovHex, tx, devnetEvidenceInputValue); err == nil {
+		t.Fatal("invalid covenant_data hex accepted")
+	}
+	badCovType := maps.Clone(utxo)
+	badCovType["covenant_type"] = json.Number("65536")
+	if _, err := resolveDevnetEvidenceInput("ID", badCovType, tx, devnetEvidenceInputValue); err == nil {
+		t.Fatal("covenant_type above uint16 accepted")
+	}
+	badCovTypeParse := maps.Clone(utxo)
+	badCovTypeParse["covenant_type"] = "bad"
+	if _, err := resolveDevnetEvidenceInput("ID", badCovTypeParse, tx, devnetEvidenceInputValue); err == nil {
+		t.Fatal("non-numeric covenant_type accepted")
+	}
+	noCovType := maps.Clone(utxo)
+	delete(noCovType, "covenant_type")
+	altResolved, err := resolveDevnetEvidenceInput("ID", noCovType, tx, 2_000_000)
+	if err != nil {
+		t.Fatalf("omitted covenant_type rejected: %v", err)
+	}
+	op0 := consensus.Outpoint{Txid: tx.Inputs[0].PrevTxid, Vout: tx.Inputs[0].PrevVout}
+	if altResolved[op0].Value != 2_000_000 {
+		t.Fatalf("resolved input value = %d, want 2000000", altResolved[op0].Value)
+	}
+	maxCovType := maps.Clone(utxo)
+	maxCovType["covenant_type"] = json.Number("65535")
+	if resolvedMax, err := resolveDevnetEvidenceInput("ID", maxCovType, tx, devnetEvidenceInputValue); err != nil || resolvedMax[op0].CovenantType != math.MaxUint16 {
+		t.Fatalf("uint16 max covenant_type = (%+v, %v), want CovenantType=65535", resolvedMax, err)
+	}
+	if err := checkDevnetEvidenceFeeMargin("ID", 100_000, nil, nil); err == nil {
+		t.Fatal("nil tx accepted in fee margin guard")
+	}
+	if err := checkDevnetEvidenceQuotedMargin("ID", 100_000, 0, 0); err == nil {
+		t.Fatal("zero weight accepted in margin guard")
+	}
+	if err := checkDevnetEvidenceQuotedMargin("ID", 100_000, 100, math.MaxInt64); err == nil {
+		t.Fatal("overflowing state delta accepted in margin guard")
+	}
+	corruptResolved := map[consensus.Outpoint]consensus.UtxoEntry{
+		{Txid: tx.Inputs[0].PrevTxid, Vout: tx.Inputs[0].PrevVout}: {
+			Value:        devnetEvidenceInputValue,
+			CovenantType: consensus.COV_TYPE_P2PK,
+			CovenantData: make([]byte, consensus.MAX_COVENANT_DATA_PER_OUTPUT+1),
+		},
+	}
+	if err := checkDevnetEvidenceFeeMargin("ID", 100_000, tx, corruptResolved); err == nil {
+		t.Fatal("corrupt input covenant_data accepted in fee margin guard")
 	}
 }
