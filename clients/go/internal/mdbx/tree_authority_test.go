@@ -5,6 +5,7 @@ import (
 	"crypto/sha3"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"reflect"
 	"testing"
 )
@@ -403,13 +404,53 @@ func TestTreeEvidenceLiteralIsolation(t *testing.T) {
 	wantTreeEvidenceError(t, append(b, 0))
 }
 
+// treeAuthorityFixture has LAG 10 and next 20. A REPLAY row has target CURRENT 18 and target LAG 19.
 func treeAuthorityFixture(a StorageAuthorityV1) TreeAuthorityV1 {
 	a.NextGenerationID = 20
 	tree := TreeAuthorityV1{Authority: a, LagGenerationID: 10}
 	if a.Phase == 3 {
-		tree.SourceKind, tree.TargetLagGenerationID = 1, 11
+		replay := *a.Replay
+		replay.TargetGenerationID = 18
+		tree.Authority.Replay, tree.SourceKind, tree.TargetLagGenerationID = &replay, 1, 19
 	}
 	return tree
+}
+
+// treeInnerLiteral copies a historical literal and gives it the next and target CURRENT IDs of treeAuthorityFixture.
+func treeInnerLiteral(literal []byte) []byte {
+	inner := bytes.Clone(literal)
+	binary.BigEndian.PutUint64(inner[26:], 20)
+	if inner[34] == 3 {
+		binary.BigEndian.PutUint64(inner[37:], 18)
+	}
+	return inner
+}
+
+// treeReplayRow returns a REPLAY row of the source kind with these IDs: active CURRENT, active LAG, target CURRENT,
+// target LAG and next.
+func treeReplayRow(kind TreeSourceKindV1, ids [5]uint64) TreeAuthorityV1 {
+	tree := treeIntentImage()
+	if kind == TreeSourceGenesisReplayV1 {
+		tree.SourceKind, tree.Progress = kind, TreeProgressV1{}
+		tree.Authority.Replay.Cursor = ReplayCursorV1{Kind: ReplayCursorPreGenesisV1}
+	}
+	tree.Authority.ActiveGenerationID, tree.LagGenerationID = ids[0], ids[1]
+	tree.Authority.Replay.TargetGenerationID, tree.TargetLagGenerationID = ids[2], ids[3]
+	tree.Authority.NextGenerationID = ids[4]
+	return tree
+}
+
+// treeReplayBytes writes the IDs over those of the encoded legal row 1, 2, 3, 4, 5, so no encoder has to accept them.
+func treeReplayBytes(t *testing.T, legal TreeAuthorityV1, ids [5]uint64) []byte {
+	t.Helper()
+	b := wantTreeAuthority(t, legal)
+	for i, offset := range []int{40, 2, 59, 10, 48} {
+		if binary.BigEndian.Uint64(b[offset:]) != uint64(i+1) {
+			t.Fatalf("ID %d is not at offset %d of %x", i+1, offset, b)
+		}
+		binary.BigEndian.PutUint64(b[offset:], ids[i])
+	}
+	return b
 }
 
 func consensusTokenTree(tag byte, branch *InvalidBranchV1) TreeAuthorityV1 {
@@ -482,7 +523,7 @@ func treeEnvelopeLiteral(inner []byte, source, status byte, payload []byte) []by
 	// absent target LAG outside REPLAY. Inner fixtures have separate literal owners.
 	b := []byte{1, source, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0}
 	if source != 0 {
-		b[17] = 11
+		b[17] = 19
 	}
 	b = binary.BigEndian.AppendUint32(b, uint32(len(inner)))
 	b = append(b, inner...)
@@ -544,8 +585,7 @@ func TestTreeAuthorityLiterals(t *testing.T) {
 	for _, row := range codecLiteralCases(t) {
 		t.Run(row.name, func(t *testing.T) {
 			tree := treeAuthorityFixture(row.a)
-			inner := bytes.Clone(row.b)
-			binary.BigEndian.PutUint64(inner[26:], 20)
+			inner := treeInnerLiteral(row.b)
 			literal := treeEnvelopeLiteral(inner, byte(tree.SourceKind), 0, nil)
 			if got := wantTreeAuthority(t, tree); !bytes.Equal(got, literal) {
 				t.Fatalf("tree authority literal = %x; want %x", got, literal)
@@ -576,8 +616,7 @@ func TestTreeAuthorityLiterals(t *testing.T) {
 		wantTreeAuthority(t, treeAuthorityFixture(modelReplay(cursor)))
 	}
 	for offset := 36; offset < 40; offset++ {
-		inner := bytes.Clone(codecLiteralCases(t)[0].b)
-		binary.BigEndian.PutUint64(inner[26:], 20)
+		inner := treeInnerLiteral(codecLiteralCases(t)[0].b)
 		inner[offset] = 2
 		wantTreeAuthorityDecodeError(t, treeEnvelopeLiteral(inner, 0, 0, nil))
 	}
@@ -587,7 +626,7 @@ func TestTreeAuthorityLiterals(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	binary.BigEndian.PutUint64(inner[26:], 20)
+	inner = treeInnerLiteral(inner)
 	inner[189] = 0
 	for _, status := range []byte{1, 2} {
 		t.Run(fmt.Sprintf("IMAGE%d", status), func(t *testing.T) {
@@ -944,13 +983,13 @@ func TestTreeAuthorityRoles(t *testing.T) {
 		{"LAG equals next", func(a *TreeAuthorityV1) { a.LagGenerationID = 20 }},
 		{"LAG exceeds next", func(a *TreeAuthorityV1) { a.LagGenerationID = 21 }},
 		{"target CURRENT zero", func(a *TreeAuthorityV1) { a.Authority.Replay.TargetGenerationID = 0 }},
-		{"target CURRENT equals CURRENT", func(a *TreeAuthorityV1) { a.Authority.Replay.TargetGenerationID = 1 }},
-		{"target CURRENT equals LAG", func(a *TreeAuthorityV1) { a.Authority.Replay.TargetGenerationID = 10 }},
+		{"target CURRENT equals CURRENT", func(a *TreeAuthorityV1) { a.Authority.ActiveGenerationID = 18 }},
+		{"target CURRENT equals LAG", func(a *TreeAuthorityV1) { a.LagGenerationID = 18 }},
 		{"target CURRENT at next", func(a *TreeAuthorityV1) { a.Authority.Replay.TargetGenerationID = 20 }},
 		{"target LAG missing", func(a *TreeAuthorityV1) { a.TargetLagGenerationID = 0 }},
-		{"target LAG equals CURRENT", func(a *TreeAuthorityV1) { a.TargetLagGenerationID = 1 }},
-		{"target LAG equals LAG", func(a *TreeAuthorityV1) { a.TargetLagGenerationID = 10 }},
-		{"target LAG equals target CURRENT", func(a *TreeAuthorityV1) { a.TargetLagGenerationID = 2 }},
+		{"target LAG equals CURRENT", func(a *TreeAuthorityV1) { a.Authority.ActiveGenerationID = 19 }},
+		{"target LAG equals LAG", func(a *TreeAuthorityV1) { a.LagGenerationID = 19 }},
+		{"target LAG equals target CURRENT", func(a *TreeAuthorityV1) { a.TargetLagGenerationID = 18 }},
 		{"target LAG at next", func(a *TreeAuthorityV1) { a.TargetLagGenerationID = 20 }},
 		{"target LAG exceeds next", func(a *TreeAuthorityV1) { a.TargetLagGenerationID = 21 }},
 	} {
@@ -972,10 +1011,10 @@ func TestTreeAuthorityRoles(t *testing.T) {
 		offset int
 		values []uint64
 	}{
-		{"LAG", 2, []uint64{0, 1, 2, 11, 20, 21}},
-		{"target LAG", 10, []uint64{0, 1, 2, 10, 20, 21}},
-		{"CURRENT", 40, []uint64{0, 2, 10, 11, 20, 21}},
-		{"target CURRENT", 59, []uint64{0, 1, 10, 11, 20, 21}},
+		{"LAG", 2, []uint64{0, 1, 18, 19, 20, 21}},
+		{"target LAG", 10, []uint64{0, 1, 10, 18, 20, 21}},
+		{"CURRENT", 40, []uint64{0, 10, 18, 19, 20, 21}},
+		{"target CURRENT", 59, []uint64{0, 1, 10, 19, 20, 21}},
 	} {
 		for _, value := range row.values {
 			t.Run(fmt.Sprintf("decode %s%d", row.name, value), func(t *testing.T) {
@@ -984,6 +1023,87 @@ func TestTreeAuthorityRoles(t *testing.T) {
 				wantTreeAuthorityDecodeError(t, b)
 			})
 		}
+	}
+}
+
+func TestTreeReplayTargetSequence(t *testing.T) {
+	const top = math.MaxUint64
+	for _, state := range []struct {
+		name     string
+		kind     TreeSourceKindV1
+		cursor   ReplayCursorV1
+		progress TreeProgressKindV1
+		intent   *TreeSourceIntentV1
+	}{
+		{"GENESIS_REPLAY/PRE_GENESIS", TreeSourceGenesisReplayV1, ReplayCursorV1{Kind: ReplayCursorPreGenesisV1}, TreeProgressNoneV1, nil},
+		{"GENESIS_REPLAY/APPLIED", TreeSourceGenesisReplayV1, ReplayCursorV1{ReplayCursorAppliedV1, 1, modelHash(14)}, TreeProgressNoneV1, nil},
+		{"IMAGE/PARTIAL", TreeSourceImageV1, ReplayCursorV1{}, TreeProgressPartialV1, nil},
+		{"IMAGE/COMPLETE", TreeSourceImageV1, ReplayCursorV1{}, TreeProgressCompleteV1, nil},
+		{"IMAGE/PARTIAL/source intent", TreeSourceImageV1, ReplayCursorV1{}, TreeProgressPartialV1, &TreeSourceIntentV1{TreeSourceIntentImageV1, []byte{0x61}}},
+	} {
+		row := func(ids [5]uint64) TreeAuthorityV1 {
+			tree := treeReplayRow(state.kind, ids)
+			tree.Authority.Replay.Cursor, tree.Progress.Kind, tree.SourceIntent = state.cursor, state.progress, state.intent
+			return tree
+		}
+		legal := row([5]uint64{1, 2, 3, 4, 5})
+		accepted := [][5]uint64{{1, 2, 3, 4, 5}, {1, 2, 5, 6, 7}, {1, 2, top - 2, top - 1, top}}
+		if state.kind == TreeSourceGenesisReplayV1 { // the entry after three activations
+			accepted = append(accepted, [5]uint64{7, 8, 9, 10, 11})
+		}
+		for _, ids := range accepted {
+			t.Run(fmt.Sprintf("accepted/%s/%d", state.name, ids), func(t *testing.T) {
+				tree, literal := row(ids), treeReplayBytes(t, legal, ids)
+				if got := wantTreeAuthority(t, tree); !bytes.Equal(got, literal) {
+					t.Fatalf("REPLAY row = %x; want %x", got, literal)
+				}
+				decoded, err := DecodeTreeAuthorityV1(literal)
+				if err != nil || !reflect.DeepEqual(decoded, tree) {
+					t.Fatalf("REPLAY row decode = %#v, %v; want %#v", decoded, err, tree)
+				}
+				if again, err := decoded.Encode(); err != nil || !bytes.Equal(again, literal) {
+					t.Fatalf("REPLAY row encoded again = %x, %v; want %x", again, err, literal)
+				}
+			})
+		}
+		for _, ids := range [][5]uint64{
+			{1, 2, 3, 5, 6},
+			{1, 2, 4, 3, 5},
+			{1, 2, 3, 4, 6},
+			{1, 2, 3, 4, 20},
+			{1, 2, 3, 4, top},
+			{3, 4, 1, 2, 5},
+			{3, 2, 1, 4, 5},
+			{4, 2, 3, 1, 5},
+			{1, 4, 3, 2, 5},
+			{1, 3, 2, 4, 5},
+		} {
+			t.Run(fmt.Sprintf("refused/%s/%d", state.name, ids), func(t *testing.T) {
+				wantTreeAuthorityEncodeError(t, row(ids))
+				wantTreeAuthorityDecodeError(t, treeReplayBytes(t, legal, ids))
+			})
+		}
+	}
+}
+
+func TestTreeNextAboveUnusedIDs(t *testing.T) {
+	pending, profile := modelBase(1, 0, 0), StorageProfileV1(2)
+	pending.Lifecycle, pending.PendingTargetProfile = 2, &profile
+	ordinary := modelOrdinary(1, 1, 1, 1, 1, 0, 0)
+	ordinary.Ordinary.CapturedSelectedSide.GenerationID = 19 // the last allocated ID
+	for name, a := range map[string]StorageAuthorityV1{
+		"NONE/STABLE":            modelBase(1, 0, 0),
+		"NONE/RECOVERY_REQUIRED": pending,
+		"PRUNE_GC":               modelPrune(false),
+		"ORDINARY_APPLY":         ordinary,
+	} {
+		t.Run(name, func(t *testing.T) {
+			a.NextGenerationID = 20
+			if a.ActiveGenerationID != 1 || a.Replay != nil {
+				t.Fatalf("row with another active CURRENT or a replay payload: %#v", a)
+			}
+			wantTreeAuthority(t, TreeAuthorityV1{Authority: a, LagGenerationID: 2})
+		})
 	}
 }
 
@@ -1047,13 +1167,12 @@ func TestTreeProgressShape(t *testing.T) {
 						tree.Progress.Payload = []byte{0x80}
 					}
 					valid := source == 1 && status == 0 && !hasPayload || source == 2 && (status == 1 || status == 2) && hasPayload
-					inner := bytes.Clone(codecLiteralCases(t)[7].b)
-					binary.BigEndian.PutUint64(inner[26:], 20)
+					inner := treeInnerLiteral(codecLiteralCases(t)[7].b)
 					if source == 2 {
 						inner[189] = 0
 					}
 					literal := treeEnvelopeLiteral(inner, source, status, tree.Progress.Payload)
-					binary.BigEndian.PutUint64(literal[10:], 11)
+					binary.BigEndian.PutUint64(literal[10:], 19)
 					if valid {
 						wantTreeAuthority(t, tree)
 						wantTreeLiteral(t, DBI{"meta-v1", 0, 0}, []byte{2}, literal, nil)
@@ -1096,13 +1215,11 @@ func TestTreeProgressShape(t *testing.T) {
 	genesis := treeAuthorityFixture(modelReplay(1))
 	genesis.Authority.Replay.Cursor = ReplayCursorV1{}
 	wantTreeAuthorityEncodeError(t, genesis)
-	innerZero := bytes.Clone(codecLiteralCases(t)[7].b)
-	binary.BigEndian.PutUint64(innerZero[26:], 20)
+	innerZero := treeInnerLiteral(codecLiteralCases(t)[7].b)
 	innerZero[189] = 0
 	wantTreeAuthorityDecodeError(t, treeEnvelopeLiteral(innerZero, 1, 0, nil))
 	for _, index := range []int{7, 3} {
-		inner := bytes.Clone(codecLiteralCases(t)[index].b)
-		binary.BigEndian.PutUint64(inner[26:], 20)
+		inner := treeInnerLiteral(codecLiteralCases(t)[index].b)
 		wantTreeAuthorityDecodeError(t, treeEnvelopeLiteral(inner, 2, 1, []byte{0x80}))
 	}
 	for _, status := range []byte{1, 2} {

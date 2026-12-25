@@ -187,7 +187,10 @@ func TestImageChunkFixtureControl(t *testing.T) {
 						tree.Progress.Payload[393], tree.SourceIntent.Payload[390], tree.Authority.Replay.Target.CumulativeChainwork[38] = 0, 0, 0
 						tc.cause = errImageCheckpointInvalid
 					}
-					map[string]func(){"role": func() { tree.LagGenerationID, tree.TargetLagGenerationID = 4, 2 }, "carrier": func() { tree.SourceIntent.Payload[104]++ }, "no carrier": func() { tree.SourceIntent = nil }, "replacement carrier": carrier, "pending mismatch": func() { tree = imageEntryPruneRecoveryEnv(w.base.SourceIntent.Payload) }, "authority first": authority, "early history": func() { tree.Progress.Payload[len(tree.Progress.Payload)-1]++; tc.cause = errImageCheckpointInvalid }, "work of no chain": impossible}[name]()
+					map[string]func(){"role": func() {
+						cp.Destination.ActiveLagID, cp.Destination.TargetLagID = 4, 2
+						tree.Progress.Payload = logicalMDBXMust(cp.Encode())
+					}, "carrier": func() { tree.SourceIntent.Payload[104]++ }, "no carrier": func() { tree.SourceIntent = nil }, "replacement carrier": carrier, "pending mismatch": func() { tree = imageEntryPruneRecoveryEnv(w.base.SourceIntent.Payload) }, "authority first": authority, "early history": func() { tree.Progress.Payload[len(tree.Progress.Payload)-1]++; tc.cause = errImageCheckpointInvalid }, "work of no chain": impossible}[name]()
 					w.raw(t, keys[0], logicalMDBXMust(tree.Encode()))
 				case "digest", "completed", "history", "complete route":
 					cp, _, _ = w.expected(map[bool]int{true: 1, false: 3}[name == "digest"])

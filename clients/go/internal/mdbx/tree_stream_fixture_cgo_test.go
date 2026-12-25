@@ -3922,15 +3922,25 @@ func tpContextV1(t *testing.T) {
 				f.op.Pair.PreserveReplayObservations = true
 				raw := trBodyV1(&f.op, 2, deletion)
 				treeNativeSeed(t, f.s, 4, bytes.Clone(f.op.Primitives[0].Block[:]), raw)
-				ctxTreeSeed(t, f.s, 7, 3, 1, nil, nil)
+				tsRoots(t, f.s, f.o, 10, 11)
+				for i := range f.op.Primitives { // the target pair 10 and 11
+					p := &f.op.Primitives[i]
+					p.Generation, p.Coverage.Generation = p.Generation+9, p.Coverage.Generation+9
+					tsSeedCounter(t, f.s, f.o, p.Generation, false, make([]byte, 16))
+				}
+				for _, m := range f.op.Pair.Mutations {
+					if m.DBI.Rank == 2 || m.DBI.Rank == 7 {
+						binary.BigEndian.PutUint64(m.Key, binary.BigEndian.Uint64(m.Key)+9)
+					}
+				}
+				ctxTreeSeed(t, f.s, 1, 3, 1, nil, nil)
 				if context {
 					ctxTreeSeed(t, f.s, 9, 1, 2, nil, nil)
 					f.op.Pair.ContextConsulted = &CanonicalContextWindowV1{Generation: 9, FirstHeight: 1, Count: 2}
 				}
 				a := treeRoleReplayV1(TreeSourceGenesisReplayV1, TreeProgressNoneV1, ReplayCursorV1{Kind: 2, Height: 4, BlockHash: tdTxid(0xa0)})
 				a.Authority.Lifecycle = StorageLifecycleRecoveryRequiredV1
-				a.Authority.ActiveGenerationID, a.LagGenerationID, a.Authority.NextGenerationID = 7, 8, 10
-				a.Authority.Replay.TargetGenerationID, a.TargetLagGenerationID = 1, 2
+				a.Authority.Replay.TargetGenerationID, a.TargetLagGenerationID, a.Authority.NextGenerationID = 10, 11, 12
 				a.Authority.Replay.Target = RecoveryTargetV1{ChainID: [32]byte{11}, GenesisHash: [32]byte{12}, TipHash: [32]byte{13}, TipHeight: 6, CumulativeChainwork: [40]byte{39: 3}}
 				old, err := a.Encode()
 				mustEnvironment(t, err)
@@ -3941,11 +3951,11 @@ func tpContextV1(t *testing.T) {
 				f.op.Pair.Mutations = append([]Mutation{{DBI: schemaDBIs[0], Key: []byte{2}, BeforePresent: true, AfterKind: 2, Literal: next}}, f.op.Pair.Mutations...)
 				var result tsResult
 				if context {
-					_, err = FixtureSelectedDamage(f.s, f.o, SelectedDamageCommitNew, 0, tsRootKey(1), func() { result = tpRunV1(t, f.s, f.o, f.op, 7) })
+					_, err = FixtureSelectedDamage(f.s, f.o, SelectedDamageCommitNew, 0, tsRootKey(10), func() { result = tpRunV1(t, f.s, f.o, f.op, 1) })
 					mustEnvironment(t, err)
 					tipCommit(t, result.err, 2, nil)
 				} else {
-					result = tpRunV1(t, f.s, f.o, f.op, 7)
+					result = tpRunV1(t, f.s, f.o, f.op, 1)
 					mustEnvironment(t, result.err)
 				}
 				result.tuple(t, 2, 3, -1)

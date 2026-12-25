@@ -89,7 +89,7 @@ func TestTreeImageRetryChunkEnvelopeLaw(t *testing.T) {
 	oldPruned := tircMut(oldRetry, func(a *TreeAuthorityV1) {
 		a.Authority.ActiveProfile, a.Authority.B, a.Authority.U = StorageProfilePrunedV1, 1, 13681
 	})
-	oldChunkG9, oldRetryEx := tircMut(oldChunk, func(a *TreeAuthorityV1) { a.Authority.NextGenerationID = 9 }), tircMut(oldRetry, func(a *TreeAuthorityV1) { a.Authority.ExcludedInvalidBranch = branchA })
+	oldRetryEx := tircMut(oldRetry, func(a *TreeAuthorityV1) { a.Authority.ExcludedInvalidBranch = branchA })
 	oldPrunedEx := tircMut(oldPruned, func(a *TreeAuthorityV1) { a.Authority.ExcludedInvalidBranch = branchA })
 	nextPrunedEx := tircRetryNext(oldPrunedEx)
 	cases := []struct {
@@ -135,9 +135,8 @@ func TestTreeImageRetryChunkEnvelopeLaw(t *testing.T) {
 			r.TargetProfile = StorageProfilePrunedV1
 			a.Authority.Replay = &r
 		}), false},
-		{"retry wrong target gen only", 1, oldRetry, tircMut(nextRetry, func(a *TreeAuthorityV1) { r := *a.Authority.Replay; r.TargetGenerationID = 3; a.Authority.Replay = &r }), false},
-		{"retry wrong target lag gen only", 1, oldRetry, tircMut(nextRetry, func(a *TreeAuthorityV1) { a.TargetLagGenerationID = 4 }), false},
-		{"retry wrong next gen only", 1, oldRetry, tircMut(nextRetry, func(a *TreeAuthorityV1) { a.Authority.NextGenerationID = 8 }), false},
+		{"retry target pair above old next", 1, oldRetry, tircMut(nextRetry, treeNextTargetPair), false},
+		{"retry target pair below old next", 1, oldRetry, tircRetryNext(tircRetryOld(3)), false},
 		{"retry next progress complete", 1, oldRetry, tircMut(nextRetry, func(a *TreeAuthorityV1) { a.Progress.Kind = TreeProgressCompleteV1 }), false},
 		{"chunk valid updated payload", 2, oldChunk, nextChunk, true},
 		{"chunk valid identical payload", 2, oldChunk, oldChunk, true},
@@ -150,9 +149,9 @@ func TestTreeImageRetryChunkEnvelopeLaw(t *testing.T) {
 		{"chunk changed active profile", 2, oldChunk, tircMut(nextChunk, func(a *TreeAuthorityV1) { a.Authority.ActiveProfile = StorageProfilePrunedV1 }), false},
 		{"chunk changed U", 2, oldChunk, tircMut(nextChunk, func(a *TreeAuthorityV1) { a.Authority.U = 1 }), false},
 		{"chunk changed replay target", 2, oldChunk, tircMut(nextChunk, func(a *TreeAuthorityV1) { r := *a.Authority.Replay; r.Target.TipHeight = 11; a.Authority.Replay = &r }), false},
-		{"chunk changed target lag gen only", 2, oldChunkG9, tircMut(oldChunkG9, func(a *TreeAuthorityV1) { a.TargetLagGenerationID = 7 }), false},
+		{"chunk target pair above old pair", 2, oldChunk, tircMut(nextChunk, treeNextTargetPair), false},
+		{"chunk target pair below old pair", 2, tircMut(oldChunk, treeNextTargetPair), nextChunk, false},
 		{"chunk changed exclusion", 2, tircMut(oldChunk, func(a *TreeAuthorityV1) { a.Authority.ExcludedInvalidBranch = branchA }), tircMut(nextChunk, func(a *TreeAuthorityV1) { a.Authority.ExcludedInvalidBranch = branchB }), false},
-		{"chunk changed next gen", 2, oldChunk, tircMut(nextChunk, func(a *TreeAuthorityV1) { a.Authority.NextGenerationID = 9 }), false},
 		{"chunk next progress complete", 2, oldChunk, tircMut(nextChunk, func(a *TreeAuthorityV1) { a.Progress.Kind = TreeProgressCompleteV1 }), false},
 		{"chunk old progress complete", 2, tircMut(oldChunk, func(a *TreeAuthorityV1) { a.Progress.Kind = TreeProgressCompleteV1 }), nextChunk, false},
 		{"retry next wrong phase", 1, oldRetry, oldRetry, false},
@@ -175,6 +174,23 @@ func TestTreeImageRetryChunkEnvelopeLaw(t *testing.T) {
 	}
 	if _, _, _, got, oldErr := treeImageAdmitPresentRawPairV1(1, tircEncode(t, oldRetry), []byte{0}); got || oldErr != nil {
 		t.Fatalf("corrupt newRaw = (%v, %v), want (false, nil)", got, oldErr)
+	}
+	carrier := oldRetry.SourceIntent.Payload
+	for name, edit := range map[string]func(*TreeAuthorityV1){ // the encoder refuses a change of one ID
+		"target CURRENT": func(a *TreeAuthorityV1) {
+			r := *a.Authority.Replay
+			r.TargetGenerationID = 3
+			a.Authority.Replay = &r
+		},
+		"target LAG": func(a *TreeAuthorityV1) { a.TargetLagGenerationID = 4 },
+		"next":       func(a *TreeAuthorityV1) { a.Authority.NextGenerationID = 8 },
+	} {
+		if treeImageAdmitRetryEnvelopeV1(oldRetry, carrier, tircMut(nextRetry, edit), carrier) {
+			t.Fatalf("retry with another %s ID admitted", name)
+		}
+		if treeImageAdmitChunkEnvelopeV1(oldChunk, carrier, tircMut(nextChunk, edit), carrier) {
+			t.Fatalf("chunk with another %s ID admitted", name)
+		}
 	}
 	// Consistent wrapped-generation overflow controls where only NextGenerationID <= MaxUint64-2 rejects.
 	for _, g := range []uint64{math.MaxUint64 - 1, math.MaxUint64} {

@@ -69,15 +69,13 @@ func stepTreeNewV1(t *testing.T, tip, height uint64, genesis []byte, funding ...
 	logicalMDBXAssert(t, err == nil, "genesis work")
 	w.work0 = work.Uint64()
 	work.Add(work, new(big.Int).SetUint64(tip))
-	w.a = mdbx.TreeAuthorityV1{Authority: mdbx.StorageAuthorityV1{Version: 1, ActiveProfile: 1, ActiveGenerationID: 3, NextGenerationID: 5, Phase: 3, Lifecycle: 2, Replay: &mdbx.ReplayV1{TargetProfile: 2, TargetGenerationID: 1, Target: mdbx.RecoveryTargetV1{ChainID: w.genesis.ChainID, GenesisHash: w.genesis.GenesisHash, TipHeight: tip, TipHash: w.hashes[tip], CumulativeChainwork: replayEntryWork(work)}, Cursor: mdbx.ReplayCursorV1{Kind: 1}}}, LagGenerationID: 4, TargetLagGenerationID: 2, SourceKind: 1}
-	// Correct empty role identities exist before this dormant replay is admitted.
-	for _, g := range []uint64{1, 2} {
+	w.a = mdbx.TreeAuthorityV1{Authority: mdbx.StorageAuthorityV1{Version: 1, ActiveProfile: 1, ActiveGenerationID: 1, NextGenerationID: 5, Phase: 3, Lifecycle: 2, Replay: &mdbx.ReplayV1{TargetProfile: 2, TargetGenerationID: 3, Target: mdbx.RecoveryTargetV1{ChainID: w.genesis.ChainID, GenesisHash: w.genesis.GenesisHash, TipHeight: tip, TipHash: w.hashes[tip], CumulativeChainwork: replayEntryWork(work)}, Cursor: mdbx.ReplayCursorV1{Kind: 1}}}, LagGenerationID: 2, TargetLagGenerationID: 4, SourceKind: 1}
+	// Correct empty target role identities exist before this dormant replay is admitted.
+	for _, g := range []uint64{3, 4} {
 		binding := mdbx.RootBindingV1{DatabaseID: [32]byte{7}, CommitmentVersion: 1, ChainID: w.genesis.ChainID, GenesisHash: w.genesis.GenesisHash, RootDigest: sha3.Sum256([]byte("RUBIN_UTXO_TREE_V1\x00")), Assurance: mdbx.TreeAssuranceV1{Kind: 1}}
 		value, err := binding.Encode()
 		logicalMDBXAssert(t, err == nil, "empty configured role")
-		m := btMutation(0, btMeta(0x11, g), value)
-		m.BeforePresent = true
-		w.pair(t, m)
+		w.pair(t, btMutation(0, btMeta(0x10, g), make([]byte, 16)), btMutation(0, btMeta(0x11, g), value))
 	}
 	w.setAuthority(t)
 	w.step = NewReplayStepOwner148V1(ReplayStepContextV1{Genesis: w.genesis}, w.view, 32*(tip+1), [32]byte{7})
@@ -172,8 +170,8 @@ func (w *stepTreeWorldV1) seedPrefix(t *testing.T, height uint64) {
 	var rows []mdbx.Mutation
 	for h := w.seeded + 1; h < height; h++ {
 		rows = append(rows, btMutation(3, w.hashes[h][:], w.raw[h][:148]))
-		for _, g := range []uint64{1, 2} {
-			if g == 2 && !replayPairAppliesV1(w.a.Authority.Replay.Target.TipHeight, h) {
+		for _, g := range []uint64{3, 4} {
+			if g == 4 && !replayPairAppliesV1(w.a.Authority.Replay.Target.TipHeight, h) {
 				continue
 			}
 			key, _ := mdbx.HeightKey(g, h)
@@ -190,9 +188,9 @@ func (w *stepTreeWorldV1) seedPrefix(t *testing.T, height uint64) {
 	if len(rows) != 0 {
 		w.pair(t, rows...)
 	}
-	for _, g := range []uint64{1, 2} {
+	for _, g := range []uint64{3, 4} {
 		h := height - 1
-		if g == 2 {
+		if g == 4 {
 			if w.a.Authority.Replay.Target.TipHeight < 15120 {
 				continue
 			}
@@ -228,9 +226,9 @@ func stepTreeImageV1(t *testing.T, w *stepTreeWorldV1, h uint64) {
 	t.Helper()
 	err := w.s.View(func(r *mdbx.Reader) error {
 		a, present, err := r.ReadTreeAuthorityV1()
-		logicalMDBXAssert(t, err == nil && present && a.Authority.Replay.Cursor == (mdbx.ReplayCursorV1{Kind: 2, Height: h, BlockHash: w.hashes[h]}) && a.SourceKind == 1 && a.LagGenerationID == 4 && a.TargetLagGenerationID == 2, "full envelope/cursor")
-		for _, g := range []uint64{1, 2} {
-			if g == 2 && !replayPairAppliesV1(w.a.Authority.Replay.Target.TipHeight, h) {
+		logicalMDBXAssert(t, err == nil && present && a.Authority.Replay.Cursor == (mdbx.ReplayCursorV1{Kind: 2, Height: h, BlockHash: w.hashes[h]}) && a.SourceKind == 1 && a.LagGenerationID == 2 && a.TargetLagGenerationID == 4, "full envelope/cursor")
+		for _, g := range []uint64{3, 4} {
+			if g == 4 && !replayPairAppliesV1(w.a.Authority.Replay.Target.TipHeight, h) {
 				continue
 			}
 			key, _ := mdbx.HeightKey(g, h)
@@ -270,8 +268,8 @@ func testStepTreeProgressV1(t *testing.T) {
 				w := stepTreeNewV1(t, max(tip, 1), 0, nil)
 				if present {
 					w.pair(t, btMutation(3, w.hashes[0][:], w.raw[0][:148]), btMutation(4, w.hashes[0][:], w.raw[0]), btMutation(5, mdbx.UndoManifestKey(w.hashes[0]), stepManifest(0, 0, 1, 0)))
-					for _, g := range []uint64{1, 2} {
-						if g == 2 && tip < 15120 {
+					for _, g := range []uint64{3, 4} {
+						if g == 4 && tip < 15120 {
 							continue
 						}
 						key, _ := mdbx.HeightKey(g, 0)
@@ -299,7 +297,7 @@ func testStepTreeProgressV1(t *testing.T) {
 			w.reopen(t)
 			stepTreeProgressV1(t, w, h, out)
 			err := w.s.View(func(r *mdbx.Reader) error {
-				root, present, err := r.ReadTreeRootBindingV1(2)
+				root, present, err := r.ReadTreeRootBindingV1(4)
 				logicalMDBXAssert(t, err == nil && present && root.Endpoint == w.endpoint(720), "fixed b720 companion endpoint at h%d", h)
 				return err
 			})
@@ -490,7 +488,7 @@ func testStepTreeBindingV1(t *testing.T) {
 				_, invalidity := any(out.Cause).(*TxError)
 				logicalMDBXAssert(t, !invalidity && out.Result == replayEntryRecovery && out.Decision == "" && out.Needed != nil && *out.Needed == (ReplayStepNeedV1{Kind: 2, Height: 1, Hash: w.hashes[1]}), "fresh unbound must precede invalidity: %+v", out)
 			}
-			w.read(t, 2, stepKey(1, 1), nil)
+			w.read(t, 2, stepKey(3, 1), nil)
 			w.read(t, 4, w.hashes[1][:], nil)
 			w.read(t, 5, mdbx.UndoManifestKey(w.hashes[1]), nil)
 			btReservationsReleased(t, w.owner)
@@ -536,7 +534,7 @@ func testStepTreeCapacityV1(t *testing.T) {
 				return
 			}
 			logicalMDBXAssert(t, out.NativeCalled && out.Truth == 1 && out.Stage == 1 && out.Index == -1 && mdbx.IsOperationReservationCapacity(out.Cause) && any(out.Err) == any(out.Cause) && out.Result == selectedSideCapacity && w.view.headerCalls == 0 && w.step.path.slot == nil, "single precheck T-1 before data: %+v", out)
-			w.read(t, 2, stepKey(1, 0), nil)
+			w.read(t, 2, stepKey(3, 0), nil)
 		})
 	}
 }
@@ -601,7 +599,7 @@ func testStepTreeGrowthV1(t *testing.T) {
 			if mode == "equal" {
 				w.reopen(t)
 				stepTreeProgressV1(t, w, 200, i.out)
-				stepTreeStateV1(t, w.btWorld, 1, w.endpoint(200), final)
+				stepTreeStateV1(t, w.btWorld, 3, w.endpoint(200), final)
 				return
 			}
 			code := BLOCK_ERR_STATE_GROWTH_EXCEEDED
@@ -610,8 +608,8 @@ func testStepTreeGrowthV1(t *testing.T) {
 			}
 			e, ok := any(i.out.Cause).(*TxError)
 			logicalMDBXAssert(t, ok && e.Code == code && any(i.out.Cause) == any(i.observation.incoming) && i.out.Decision == "consensus invalid" && i.out.Err != nil && i.out.Truth == 1 && i.out.Stage == 1 && i.out.Role == "CURRENT" && i.out.Height == 200 && i.out.Block == w.hashes[200], "growth/subsidy before unequal root: %+v", i.out)
-			w.read(t, 2, stepKey(1, 200), nil)
-			stepTreeStateV1(t, w.btWorld, 1, w.endpoint(199), w.rows)
+			w.read(t, 2, stepKey(3, 200), nil)
+			stepTreeStateV1(t, w.btWorld, 3, w.endpoint(199), w.rows)
 			btReservationsReleased(t, w.owner)
 		})
 	}

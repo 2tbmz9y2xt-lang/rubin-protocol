@@ -317,8 +317,9 @@ func TestReplayTreeFixtureIntentUndecodable(t *testing.T) {
 	replay.TargetLagGenerationID, replay.SourceKind = 4, mdbx.TreeSourceGenesisReplayV1
 	replayLegal, err := replay.Encode()
 	logicalMDBXAssert(t, err == nil && bytes.Equal(replayLegal[10:18], []byte{0, 0, 0, 0, 0, 0, 0, 4}), "REPLAY target lag premise: %v %x", err, replayLegal[10:18])
+	logicalMDBXAssert(t, bytes.Equal(replayLegal[40:48], []byte{0, 0, 0, 0, 0, 0, 0, 1}), "REPLAY active premise: %x", replayLegal[40:48])
 	lagZero, lagActive := bytes.Clone(replayLegal), bytes.Clone(replayLegal)
-	lagZero[17], lagActive[17] = 0, 1
+	lagZero[17], lagActive[47] = 0, 4 // the second row moves the active ID onto the target lag
 	damaged["REPLAY target lag zero"], damaged["REPLAY target lag = active"] = lagZero, lagActive
 	for label, value := range damaged {
 		w := rtNew(t, rtPrune())
@@ -421,20 +422,21 @@ func rtIllegalStablePending(t *testing.T) []byte {
 // Q6 (no inventory call), never a three-role conversion; nothing is written.
 func TestReplayTreeFixtureRecomputeUndecodable(t *testing.T) {
 	replay := rtReplayEnvelope(mdbx.StorageAuthorityV1{ActiveGenerationID: 1, Phase: mdbx.StoragePhaseReplayV1, Replay: &mdbx.ReplayV1{
-		TargetGenerationID: 2,
-		Target:             mdbx.RecoveryTargetV1{ChainID: [32]byte{0xc1}, GenesisHash: [32]byte{0xc2}, TipHash: [32]byte{1}, TipHeight: 1, CumulativeChainwork: [40]byte{39: 1}}, Cursor: mdbx.ReplayCursorV1{Kind: mdbx.ReplayCursorAppliedV1, Height: 1, BlockHash: [32]byte{1}},
+		Target: mdbx.RecoveryTargetV1{ChainID: [32]byte{0xc1}, GenesisHash: [32]byte{0xc2}, TipHash: [32]byte{1}, TipHeight: 1, CumulativeChainwork: [40]byte{39: 1}}, Cursor: mdbx.ReplayCursorV1{Kind: mdbx.ReplayCursorAppliedV1, Height: 1, BlockHash: [32]byte{1}},
 	}})
 	legal, err := replay.Encode()
 	logicalMDBXAssert(t, err == nil, "REPLAY encode: %v", err)
 	logicalMDBXAssert(t, bytes.Equal(legal[10:18], []byte{0, 0, 0, 0, 0, 0, 0, 4}), "REPLAY target lag premise: %x", legal[10:18])
-	for label, lag := range map[string]byte{"control": 4, "zero": 0, "= active": 1, "= target": 2, "= lag": 3} {
+	logicalMDBXAssert(t, bytes.Equal(legal[2:10], []byte{0, 0, 0, 0, 0, 0, 0, 2}) && bytes.Equal(legal[40:48], []byte{0, 0, 0, 0, 0, 0, 0, 1}), "REPLAY active roles premise: %x %x", legal[2:10], legal[40:48])
+	// A row is the changed byte and its value: the lag, the target lag or the active ID.
+	for label, damage := range map[string][2]byte{"control": {17, 4}, "zero": {17, 0}, "= active": {47, 4}, "= target": {17, 3}, "= lag": {9, 4}} {
 		damaged := bytes.Clone(legal)
-		damaged[17] = lag
+		damaged[damage[0]] = damage[1]
 		w := rtNew(t, rtStable())
 		logicalMDBXAssert(t, mdbx.FixtureSeedRawRow(w.s, 0, []byte{2}, damaged) == nil, "%s seed", label)
 		view := &q148View{}
 		c := rtRecompute(t, w, NewReplayEntryOwnerV1(view, PublishedGenesisContextV1{ChainID: [32]byte{0xc1}, GenesisHash: [32]byte{0xc2}}), false)
-		if lag == 4 {
+		if label == "control" {
 			logicalMDBXAssert(t, recoveryClass(c.recErr, c.report.ReadResource) != selectedSideIntegrity && c.report.envelope.TargetLagGenerationID == 4 && len(view.limits) == 1,
 				"H1 control: the legal envelope did not reach Q6: %+v %v", c.report, c.recErr)
 			continue
@@ -491,10 +493,12 @@ func TestReplayWholeTargetFixtureMalformed(t *testing.T) {
 		}
 	}
 	logicalMDBXAssert(t, !bytes.Equal(cursorAbove, legal), "cursor height byte not found")
+	logicalMDBXAssert(t, bytes.Equal(legal[2:10], []byte{0, 0, 0, 0, 0, 0, 0, 4}) && bytes.Equal(legal[40:48], []byte{0, 0, 0, 0, 0, 0, 0, 3}), "active roles premise: %x %x", legal[2:10], legal[40:48])
 	damaged := map[string][]byte{"control": legal, "cursor above tip": cursorAbove}
-	for label, lag := range map[string]byte{"target lag zero": 0, "target lag = target": 5, "target lag = active": 3, "target lag = active lag": 4, "target lag = next": 7, "target lag above next": 8} {
+	// A row is the changed byte and its value: the target lag, the active or the active lag ID.
+	for label, damage := range map[string][2]byte{"target lag zero": {17, 0}, "target lag = target": {17, 5}, "target lag = active": {47, 6}, "target lag = active lag": {9, 6}, "target lag = next": {17, 7}, "target lag above next": {17, 8}} {
 		value := bytes.Clone(legal)
-		value[17] = lag
+		value[damage[0]] = damage[1]
 		damaged[label] = value
 	}
 	for label, value := range damaged {

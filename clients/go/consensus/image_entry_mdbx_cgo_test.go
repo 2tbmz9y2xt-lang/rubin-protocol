@@ -905,7 +905,7 @@ func TestImageEntryTipBelowMinimumBase(t *testing.T) {
 			mut  func(*mdbx.TreeAuthorityV1)
 		}{
 			{"missing_first_install_carrier", false, func(env *mdbx.TreeAuthorityV1) { env.SourceIntent = nil }},
-			{"replacement_role_mismatch", true, func(env *mdbx.TreeAuthorityV1) { env.TargetLagGenerationID, env.Authority.NextGenerationID = 9, 10 }},
+			{"replacement_role_mismatch", true, func(env *mdbx.TreeAuthorityV1) { (*imageorigin.Prefix)(env.Progress.Payload).SetWord(3, 9) }}, // the target LAG of the checkpoint
 		} {
 			w := newImageEntryWorld(t, 0x36)
 			intent := imageEntryIntentFor(w.dbID, mdbx.StorageProfilePrunedV1, tc.rep, imageEntryMode(tc.rep))
