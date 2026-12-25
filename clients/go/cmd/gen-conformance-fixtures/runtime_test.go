@@ -3108,8 +3108,14 @@ func TestDevnetMemberPriceMetadataGuardRejections(t *testing.T) {
 	if _, err := parseDevnetEvidenceTx("ID", map[string]any{"tx_hex": "zz"}); err == nil {
 		t.Fatal("invalid hex tx_hex accepted")
 	}
+	if _, err := parseDevnetEvidenceTx("ID", map[string]any{"tx_hex": txHex + "zz"}); err == nil || !strings.Contains(err.Error(), "decode tx_hex") {
+		t.Fatalf("tx_hex with trailing invalid hex = %v, want decode tx_hex error", err)
+	}
 	if _, err := parseDevnetEvidenceTx("ID", map[string]any{"tx_hex": "01"}); err == nil {
 		t.Fatal("truncated tx_hex accepted")
+	}
+	if _, err := parseDevnetEvidenceTx("ID", map[string]any{"tx_hex": ""}); err == nil || !strings.Contains(err.Error(), "parse emitted tx") {
+		t.Fatalf("empty tx_hex = %v, want parse emitted tx error", err)
 	}
 	if _, err := parseDevnetEvidenceTx("ID", map[string]any{"tx_hex": txHex + "00"}); err == nil {
 		t.Fatal("tx_hex with trailing byte accepted")

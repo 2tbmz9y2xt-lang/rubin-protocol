@@ -267,6 +267,12 @@ func TestMemberPriceValidationAndCheckedArithmetic(t *testing.T) {
 	if _, err := EffectiveWeight(0, 100); !errors.Is(err, ErrZeroWeight) {
 		t.Fatalf("EffectiveWeight(0, 100) = %v, want ErrZeroWeight", err)
 	}
+	if _, err := EffectiveWeight(0, 0); !errors.Is(err, ErrZeroWeight) {
+		t.Fatalf("EffectiveWeight(0, 0) = %v, want ErrZeroWeight", err)
+	}
+	if _, err := EffectiveWeight(0, -89); !errors.Is(err, ErrZeroWeight) {
+		t.Fatalf("EffectiveWeight(0, -89) = %v, want ErrZeroWeight", err)
+	}
 	if _, err := EffectiveWeight(1, math.MaxInt64); !errors.Is(err, ErrOverflow) {
 		t.Fatalf("EffectiveWeight(1, MaxInt64) = %v, want ErrOverflow", err)
 	}
