@@ -352,14 +352,13 @@ func compareTag4SharedHashV1(prefix, seek, key []byte, limit uint64, oldEqual fu
 	if err != nil {
 		return false, err
 	}
-	var hash [32]byte
-	copy(hash[:], key[8:])
+	hash := key[8:40:40]
 	dbis := TreeSchemaV1DBIs()
-	hdrOK, err := oldEqual(dbis[3], hash[:], avail)
+	hdrOK, err := oldEqual(dbis[3], hash, avail)
 	if err != nil {
 		return false, err
 	}
-	bodyOK, err := oldEqual(dbis[4], hash[:], avail)
+	bodyOK, err := oldEqual(dbis[4], hash, avail)
 	if err != nil {
 		return false, err
 	}

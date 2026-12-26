@@ -1004,6 +1004,33 @@ func TestTreeImageHistoryCompleteAllocBounds(t *testing.T) {
 		t.Fatalf("1 MiB raw inspect allocs = %v, want 0", allocs)
 	}
 
+	_, sharedHash := thcHeaderAndHash(0x22)
+	sharedKey := thcRank7Key(3, sharedHash)
+	sharedPrefix := sharedKey[:8]
+	sharedErr := errors.New("unexpected shared hash arguments")
+	wantSharedDBIs := [2]DBI{TreeSchemaV1DBIs()[3], TreeSchemaV1DBIs()[4]}
+	sharedCalls := 0
+	var gotSharedDBIs [2]DBI
+	sharedEq := func(dbi DBI, h []byte, avail uint64) (bool, error) {
+		if len(h) != 32 || cap(h) != 32 || !bytes.Equal(h, sharedHash[:]) || avail != 1024-48 {
+			return false, sharedErr
+		}
+		if sharedCalls < 2 {
+			gotSharedDBIs[sharedCalls] = dbi
+		}
+		sharedCalls++
+		return true, nil
+	}
+	if allocs := testing.AllocsPerRun(20, func() {
+		sharedCalls = 0
+		ok, err := compareTag4SharedHashV1(sharedPrefix, sharedPrefix, sharedKey, 1024, sharedEq)
+		if !ok || err != nil || sharedCalls != 2 || gotSharedDBIs != wantSharedDBIs {
+			t.Fatalf("compareTag4SharedHashV1 = (%v, %v, calls=%d, dbis=%v)", ok, err, sharedCalls, gotSharedDBIs)
+		}
+	}); allocs != 0 {
+		t.Fatalf("compareTag4SharedHashV1 allocs = %v, want 0", allocs)
+	}
+
 	for _, bc := range []struct {
 		name     string
 		tag      uint8

@@ -542,7 +542,7 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 	})
 
 	t.Run("Tag 4 ARCHIVE performs zero unchanged range or shared reads before final verification", func(t *testing.T) {
-		boom := errors.New("stop at write pass before final verification")
+		boom := errors.New("stop on entry to final verification")
 		seedExtraQuartets := func(s *Store) {
 			for h := uint64(10); h < 16; h++ {
 				_, hash := thcHeaderAndHash(0xc0 + byte(h))
@@ -569,13 +569,10 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 						out = tiCall(b.s, b.o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) {
 							return thcPub(4, b.newRaw, b.limit, func(r *Reader, yield func(TreeImageRecordV1) error) error {
 								pass++
-								if err := thcYieldRecs(b.recs, nil)(r, yield); err != nil {
-									return err
-								}
-								if pass == 3 {
+								if pass == 4 {
 									return boom
 								}
-								return nil
+								return thcYieldRecs(b.recs, nil)(r, yield)
 							}), nil
 						})
 					})
@@ -583,11 +580,14 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 				calls = fixtureLargeNativeCalls()
 			})
 			out.r.tuple(t, CommitTruthOld, UpdateStageWriteStartedDefinitelyPrecommit, -1)
-			if !errors.Is(out.r.err, boom) || out.live != 0 {
-				t.Fatalf("pre-final stop = (err=%v, live=%d), want (%v, 0)", out.r.err, out.live, boom)
+			if pass != 4 || !errors.Is(out.r.err, boom) || out.live != 0 {
+				t.Fatalf("pre-final stop = (pass=%d, err=%v, live=%d), want (4, %v, 0)", pass, out.r.err, out.live, boom)
 			}
 			thcAssertConsumedSentinel(t, b.s, b.o, CommitTruthOld, out.r.err)
 			mustEnvironment(t, errors.Join(largeErr, sdErr, obsErr))
+			if obs.Writes != 5 || sdEv.Deletes != 1 {
+				t.Fatalf("write pass did not complete Authority 0x02 tail before final verification: obs=%+v sd=%+v", obs, sdEv)
+			}
 			if sdEv.OldPulls[1] != 0 || sdEv.NodePulls != 0 || sdEv.OldPulls[2] != 0 || sdEv.OldPulls[7] != 0 ||
 				sdEv.OldGets[1] != 0 || sdEv.NodeGets != 0 || sdEv.OldGets[2] != 0 || sdEv.OldGets[3] != 0 || sdEv.OldGets[4] != 0 || sdEv.OldGets[7] != 0 ||
 				sdEv.Commits != 0 || sdEv.BeginRead != 0 {
@@ -609,19 +609,16 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 				out = tiCall(b.s, b.o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) {
 					return thcPub(4, b.newRaw, b.limit, func(r *Reader, yield func(TreeImageRecordV1) error) error {
 						pass++
-						if err := thcYieldRecs(b.recs, nil)(r, yield); err != nil {
-							return err
-						}
-						if pass == 3 {
+						if pass == 4 {
 							return boom
 						}
-						return nil
+						return thcYieldRecs(b.recs, nil)(r, yield)
 					}), nil
 				})
 			})
 			out.r.tuple(t, CommitTruthOld, UpdateStageWriteStartedDefinitelyPrecommit, -1)
-			if !errors.Is(out.r.err, boom) {
-				t.Fatalf("pre-final rank %d err = %v, want %v", rank, out.r.err, boom)
+			if pass != 4 || !errors.Is(out.r.err, boom) {
+				t.Fatalf("pre-final rank %d = (pass=%d, err=%v), want (4, %v)", rank, pass, out.r.err, boom)
 			}
 			thcAssertConsumedSentinel(t, b.s, b.o, CommitTruthOld, out.r.err)
 			mustEnvironment(t, err)
@@ -1453,6 +1450,65 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 			resExact := thcCommitCrossingSectionMode(t, bExact.s, 4, StorageProfileArchiveV1, bExact.recs, bExact.newRaw, 12, exactLimit, nil, nil)
 			_ = thcAssertCommitErr(t, resExact, CommitTruthNew, false)
 			thcAssertConsumedSentinel(t, bExact.s, bExact.o, CommitTruthNew, resExact.err)
+
+			t.Run("second rank 7 key charges held candidate key, borrowed key, and 41-byte seek", func(t *testing.T) {
+				hdr2, h2 := thcHeaderAndHash(0x23)
+				seedSecond := func(b *thcTag4Base) {
+					if h2 == b.archiveHsh {
+						t.Fatal("second ARCHIVE block hash collided with base hash")
+					}
+					body2 := thcBodyForHeader(hdr2, len(b.archiveBdy)-len(hdr2)-1)
+					if len(body2) != len(b.archiveBdy) {
+						t.Fatalf("second ARCHIVE body length = %d, want %d", len(body2), len(b.archiveBdy))
+					}
+					r2Val := thcRank2ValWith(h2, b.archiveHsh, thcWork(2))
+					mustEnvironment(t, FixtureSeedRawRow(b.s, 2, thcRank2Key(3, 2), r2Val))
+					mustEnvironment(t, FixtureSeedRawRow(b.s, 2, thcRank2Key(4, 2), r2Val))
+					mustEnvironment(t, FixtureSeedRawRow(b.s, 7, thcRank7Key(3, h2), thcHeightVal(2)))
+					mustEnvironment(t, FixtureSeedRawRow(b.s, 7, thcRank7Key(4, h2), thcHeightVal(2)))
+					mustEnvironment(t, FixtureSeedRawRow(b.s, 3, bytes.Clone(h2[:]), bytes.Clone(hdr2)))
+					mustEnvironment(t, FixtureSeedRawRow(b.s, 4, bytes.Clone(h2[:]), body2))
+				}
+				countRank4 := func(calls *int) func(treeImageReadOpsV1) treeImageReadOpsV1 {
+					return func(ops treeImageReadOpsV1) treeImageReadOpsV1 {
+						baseEq := ops.merge.oldEqual
+						ops.merge.oldEqual = func(dbi DBI, key []byte, limit uint64) (bool, error) {
+							if dbi.Rank == 4 {
+								*calls++
+							}
+							return baseEq(dbi, key, limit)
+						}
+						return ops
+					}
+				}
+
+				bShort2 := thcNewTag4Base(t, StorageProfileArchiveV1, true)
+				seedSecond(&bShort2)
+				exactLimit2 := 2*uint64(len(bShort2.archiveBdy)) + 40 + 40 + 41
+				if exactLimit2 != 131_331 {
+					t.Fatalf("second rank 7 key exact limit = %d, want 131331", exactLimit2)
+				}
+				shortRank4 := 0
+				resShort2 := thcCommitCrossingSectionMode(t, bShort2.s, 4, StorageProfileArchiveV1, bShort2.recs, bShort2.newRaw, 12, exactLimit2-1, nil, countRank4(&shortRank4))
+				ce2 := thcAssertCommitUnknown(t, resShort2, true)
+				if !errors.Is(ce2.ReadbackCause, errOperationReservationCapacity) {
+					t.Fatalf("second-key tight shared limit ReadbackCause = %v, want %v", ce2.ReadbackCause, errOperationReservationCapacity)
+				}
+				if shortRank4 != 2 {
+					t.Fatalf("second-key tight shared limit rank 4 calls = %d, want 2", shortRank4)
+				}
+				thcAssertConsumedSentinel(t, bShort2.s, bShort2.o, CommitTruthUnknown, resShort2.err)
+
+				bExact2 := thcNewTag4Base(t, StorageProfileArchiveV1, true)
+				seedSecond(&bExact2)
+				exactRank4 := 0
+				resExact2 := thcCommitCrossingSectionMode(t, bExact2.s, 4, StorageProfileArchiveV1, bExact2.recs, bExact2.newRaw, 12, exactLimit2, nil, countRank4(&exactRank4))
+				_ = thcAssertCommitErr(t, resExact2, CommitTruthNew, false)
+				if exactRank4 != 2 {
+					t.Fatalf("second-key exact shared limit rank 4 calls = %d, want 2", exactRank4)
+				}
+				thcAssertConsumedSentinel(t, bExact2.s, bExact2.o, CommitTruthNew, resExact2.err)
+			})
 		})
 	})
 
