@@ -7356,7 +7356,7 @@ type mutatingSpendRotationProvider struct {
 func (p *mutatingSpendRotationProvider) NativeSpendSuites(height uint64) *consensus.NativeSuiteSet {
 	p.calls++
 	if p.calls == 1 && len(p.buf) > 0 {
-		p.buf[0] = 0
+		clear(p.buf)
 	}
 	return p.DefaultRotationProvider.NativeSpendSuites(height)
 }
@@ -7373,8 +7373,8 @@ func TestAddTxSnapshotBoundsOwnedBytesImmuneToCallbackMutation(t *testing.T) {
 		t.Fatalf("NewMempoolWithConfig: %v", err)
 	}
 	res := mp.AddRemoteTxForRelay(callerBuf, nil)
-	if rot.calls < 2 || callerBuf[0] != 0 {
-		t.Fatalf("callback rotation calls=%d callerBuf[0]=%d, want calls>=2 and mutated byte 0", rot.calls, callerBuf[0])
+	if rot.calls < 2 || !bytes.Equal(callerBuf, make([]byte, len(f.validBytes))) {
+		t.Fatalf("callback rotation calls=%d cleared=%v, want calls>=2 and zeroed caller buffer", rot.calls, bytes.Equal(callerBuf, make([]byte, len(f.validBytes))))
 	}
 	assertRetainedRelayResult(t, "owned-bytes", res, f.validTxID, f.validWTxID)
 	assertMempoolCountsEqual(t, "owned-bytes", mp.AdmissionCounts(), MempoolAdmissionCounts{Accepted: 1})
@@ -8155,6 +8155,22 @@ func waitChannelOrTimeout[T any](t *testing.T, ch <-chan T, label string) T {
 	}
 }
 
+func waitWaitGroupBounded(t *testing.T, wg *sync.WaitGroup, label string) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		t.Errorf("timed out waiting for %s", label)
+	}
+}
+
 func testAddTxSnapshotBoundsWriterBlockedBetweenViewAndSnapshot(t *testing.T) {
 	f := buildConcurrentConnectFixture(t)
 	mp := mustNewTestMempool(t, f.state, buildHeadersStoreUpTo(t, 100))
@@ -8163,7 +8179,7 @@ func testAddTxSnapshotBoundsWriterBlockedBetweenViewAndSnapshot(t *testing.T) {
 	var wg sync.WaitGroup
 	defer func() {
 		release()
-		wg.Wait()
+		waitWaitGroupBounded(t, &wg, "mid-window goroutines")
 	}()
 
 	admitDone := make(chan RelayAdmissionResult, 1)
