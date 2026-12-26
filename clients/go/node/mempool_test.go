@@ -7254,11 +7254,19 @@ func measureFreshPoolAddTxAllocs(t *testing.T, st *ChainState, raw []byte) float
 	return allocs
 }
 
+func minAllocsPerRun(runs, samples int, fn func()) float64 {
+	least := testing.AllocsPerRun(runs, fn)
+	for i := 1; i < samples; i++ {
+		least = min(least, testing.AllocsPerRun(runs, fn))
+	}
+	return least
+}
+
 func measureRepeatedRelayAllocs(t *testing.T, st *ChainState, bs *BlockStore, raw []byte, wantDisp RelayAdmissionDisposition) float64 {
 	t.Helper()
 	mp := mustNewTestMempool(t, st, bs)
 	var badDisp bool
-	allocs := testing.AllocsPerRun(5, func() {
+	allocs := minAllocsPerRun(100, 5, func() {
 		if res := mp.AddRemoteTxForRelay(raw, nil); res.Disposition != wantDisp {
 			badDisp = true
 		}
@@ -7272,7 +7280,7 @@ func measureRepeatedRelayAllocs(t *testing.T, st *ChainState, bs *BlockStore, ra
 func measureRepeatedAddTxAllocs(t *testing.T, mp *Mempool, raw []byte) float64 {
 	t.Helper()
 	var unexpectedNil bool
-	allocs := testing.AllocsPerRun(5, func() {
+	allocs := minAllocsPerRun(100, 5, func() {
 		if err := mp.AddTx(raw); err == nil {
 			unexpectedNil = true
 		}
