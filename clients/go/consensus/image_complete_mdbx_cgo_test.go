@@ -5,6 +5,7 @@ package consensus
 import (
 	"bytes"
 	"context"
+	"crypto/sha3"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"runtime"
 	"slices"
 	"testing"
+	"weak"
 
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx"
 )
@@ -55,6 +57,13 @@ type (
 		reach   func(step string)                                            // runs before the law and before the constructor
 		beside  func(account *mdbx.OperationAccount, run func() error) error // wraps both of them
 		drop    func(in *historyInput, law *ImageCompleteInputV1)            // runs after them, before the hold of the walk ends
+	}
+	// completeOld is the stored state that captureOld reads, with the rows that a descriptor names and the number of rows in each family.
+	completeOld struct {
+		captured, headers [32]byte // headers has those of every height up to the base
+		evidence          string   // of the next attempt
+		present           string   // the presence of the rows that a PRUNED descriptor names, by height, then that of the evidence
+		rows              [9]uint64
 	}
 	completeReplay = func(*mdbx.Reader, func(mdbx.TreeImageRecordV1) error) error
 	// completeUse gets a descriptor inside the planner and returns what the planner returns.
@@ -112,6 +121,10 @@ var (
 		law: completeLawCost(9_540), constructor: historyBudget{Work: 30},
 	}
 )
+
+var completeWalkCost = historyBudget{
+	RangePages: 64, CursorPulls: 64 * 2, PageBytes: 64 << 20, HashBytes: 64<<20 + 64*(19+121), Comparisons: 64*2 + 2*4, Work: 64*2 + 64*2 + 2*4,
+}
 
 func completeLawCost(hash uint64) historyBudget {
 	return historyBudget{HashBytes: hash, Comparisons: 1, Work: 262_145}
@@ -241,6 +254,7 @@ func (r *completeRun) construct(t *testing.T, reader *mdbx.Reader, account *mdbx
 	}
 	_, failure, err := in.CheckHistoryMDBX(r)
 	logicalMDBXAssert(t, err == nil && failure == nil, "history check: %v", err)
+	logicalMDBXAssert(t, law.WalkRequest.Limits == ImageSeedWalkLimitsV1{1, 65_604, 1, 186, 64, 64 << 20} && r.alias.state.admit(completeWalkCost, true) == nil, "allowance of the walk %+v", law.WalkRequest.Limits)
 	err = account.WithReservation(ImageSeedWalkResultBytesV1, func() error {
 		law.WalkOutcome = WalkImageSeedsMDBX(r, reader, account, &law.WalkRequest)
 		logicalMDBXAssert(t, law.WalkOutcome.Accepted, "seed walk: %+v", law.WalkOutcome)
@@ -281,7 +295,13 @@ func (r *completeRun) construct(t *testing.T, reader *mdbx.Reader, account *mdbx
 	return publication, err
 }
 
-// launch runs the attempt in one update. use runs after the temporary holds ended. Without use the constructor must fail.
+// completeHoldSource is the backing of the headers that the source of an attempt on w reads.
+func completeHoldSource(w *historyTestWorld) uint64 {
+	return uint64(cap(w.facts)) * uint64(reflect.TypeFor[ImageCompleteHeaderFactV1]().Size())
+}
+
+// launch runs the attempt in one update, with the backing of its source charged on the same account. use runs after the temporary holds ended. Without use
+// the constructor must fail.
 func (r *completeRun) launch(t *testing.T, use completeUse) (truth mdbx.CommitTruth, stage mdbx.UpdateStage, err error) {
 	t.Helper()
 	planner := func(reader *mdbx.Reader, account *mdbx.OperationAccount, grow func(uint64) error) (mdbx.TreeImagePublicationV1, error) {
@@ -301,11 +321,13 @@ func (r *completeRun) launch(t *testing.T, use completeUse) (truth mdbx.CommitTr
 	}
 	var index int
 	call := func(account *mdbx.OperationAccount) error {
-		return account.WithGrowingReservationV1(func(grow func(uint64) error) error {
-			truth, stage, index, err = r.w.store.UpdateImageV1(account, func(reader *mdbx.Reader) (mdbx.TreeImagePublicationV1, error) {
-				return planner(reader, account, grow)
+		return account.WithReservation(completeHoldSource(r.w), func() error {
+			return account.WithGrowingReservationV1(func(grow func(uint64) error) error {
+				truth, stage, index, err = r.w.store.UpdateImageV1(account, func(reader *mdbx.Reader) (mdbx.TreeImagePublicationV1, error) {
+					return planner(reader, account, grow)
+				})
+				return nil
 			})
-			return nil
 		})
 	}
 	update := func() {
@@ -321,10 +343,72 @@ func (r *completeRun) launch(t *testing.T, use completeUse) (truth mdbx.CommitTr
 	return truth, stage, err
 }
 
-// stopped requires the attempt to end before the write and the next update to find the state of before.
+// readCompleteOld reads the state of w through updates that stop in their planner, and only then counts the rows.
+func readCompleteOld(t *testing.T, w *historyTestWorld) (old completeOld) {
+	t.Helper()
+	old.captured = w.captureOld(t)
+	var headers []byte
+	err := w.owner.WithOperation(mdbx.LaneOperation, func(account *mdbx.OperationAccount) error {
+		_, _, _, err := w.store.UpdateImageV1(account, func(reader *mdbx.Reader) (mdbx.TreeImagePublicationV1, error) {
+			get := func(rank int, key []byte) ([]byte, bool) {
+				value, present, err := reader.Get(mdbx.TreeSchemaV1DBIs()[rank], key)
+				logicalMDBXAssert(t, err == nil, "old row of rank %d: %v", rank, err)
+				return value, present
+			}
+			r := newCompleteRun(w, 1)
+			raw, _ := get(0, []byte{2})
+			r.oracle(t, raw)
+			for height := range w.path.baseHeight + 1 {
+				header, shared := get(3, w.facts[height].Hash[:])
+				headers = append(append(headers, boolByte(shared)), header...)
+				if w.intent.Profile == mdbx.StorageProfilePrunedV1 {
+					_, quartet := get(2, w.indexRow(t, 2, ImageSeedRoleCurrentV1, height).Key)
+					old.present += string([]byte{boolByte(quartet), boolByte(shared)})
+				}
+			}
+			evidence, present := get(0, slices.Concat([]byte{0x12}, r.fx.wantEvID[:]))
+			old.evidence, old.present = string(evidence), old.present+string(boolByte(present))
+			return mdbx.TreeImagePublicationV1{}, errHistoryStop
+		})
+		return err
+	})
+	logicalMDBXAssert(t, any(err) == any(errHistoryStop), "old rows: %v", err)
+	old.headers = sha3.Sum256(headers)
+	inspection, err := w.store.Inspect()
+	logicalMDBXAssert(t, err == nil, "count rows: %v", err)
+	for i, family := range inspection.DBIs {
+		old.rows[i] = family.Entries
+	}
+	return old
+}
+
+// next requires the next updates to find old or, on a consumed store, the next one to return the retained error without a planner.
+func (r *completeRun) next(t *testing.T, old completeOld, retained error) {
+	t.Helper()
+	if retained != nil {
+		r.historyRun.next(t, old.captured, retained)
+		return
+	}
+	got := readCompleteOld(t, r.w)
+	logicalMDBXAssert(t, got == old, "the next update found another stored state: rows %v, want %v", got.rows, old.rows)
+	rtCharges(t, r.w.owner, mdbx.MinReservationLimit, func() {})
+}
+
+// flags lists p like the presence of a stored state.
+func (p completePresence) flags(w *historyTestWorld) (flags string) {
+	if w.intent.Profile == mdbx.StorageProfilePrunedV1 {
+		for height := range w.path.baseHeight + 1 {
+			flags += string([]byte{boolByte(p.quartets[height]), boolByte(p.headers[height])})
+		}
+	}
+	return flags + string(boolByte(p.evidence))
+}
+
+// stopped requires the attempt to expect the presence that OLD has, to end before the write and to leave the state of before to the next update.
 func (r *completeRun) stopped(t *testing.T, use completeUse) error {
 	t.Helper()
-	old := r.w.captureOld(t)
+	old := readCompleteOld(t, r.w)
+	logicalMDBXAssert(t, r.present.flags(r.w) == old.present, "the attempt expects another presence than that of the stored rows: %+v", r.present)
 	truth, stage, err := r.launch(t, use)
 	logicalMDBXAssert(t, truth == mdbx.CommitTruthOld && stage == mdbx.UpdateStagePrewrite && err != nil, "update tuple: %v %v %v", truth, stage, err)
 	r.next(t, old, nil)
@@ -427,14 +511,14 @@ func (r *completeRun) refused(t *testing.T) error {
 	return r.stopped(t, nil)
 }
 
-// assertPaid requires the debits of whole attempts and nothing else.
+// assertPaid requires the debits of whole attempts, each with its own history check and walk allowance, and nothing else.
 func (s completeShape) assertPaid(t *testing.T, r *completeRun, attempts int) {
 	t.Helper()
 	history, observed := r.coverageCost()
 	var want historyBudget
 	var rows ImageCompleteHistoryObservedV1
 	for range attempts {
-		want = historySum(want, history, s.law, s.constructor)
+		want = historySum(want, history, completeWalkCost, s.law, s.constructor)
 		rows.CompletedRows += observed.CompletedRows
 		rows.ObservedPulls += observed.ObservedPulls
 	}
@@ -501,41 +585,53 @@ func TestImageCompleteMDBXPruned(t *testing.T) {
 
 func TestImageCompleteMDBXArchive(t *testing.T) {
 	s := completeArchive
-	w := s.world(t, 0x97)
-	r := s.check(t, w, completePresence{})
-	tree, err := mdbx.DecodeTreeAuthorityV1(r.fx.wantAuth)
-	logicalMDBXAssert(t, err == nil, "decode authority: %v", err)
-	checkpoint, err := DecodeImageCheckpointV1(tree.Progress.Payload)
-	logicalMDBXAssert(t, err == nil && *checkpoint.ArchiveBodyCount == 721, "checkpoint: %v %+v", err, checkpoint)
-	s.check(t, w, completePresence{evidence: true}.seed(t, w, func(rows []mdbx.Mutation) { completeStore(t, w, rows) }))
-	testCompletePasses(t, s, w, completeCount{24, 9_256}, completeCount{30, 11_570})
+	stored := s.world(t, 0x97).keep(t)
+	for name, present := range map[string]completePresence{"clean": {}, "stored_evidence": {evidence: true}} {
+		t.Run(name, func(t *testing.T) {
+			w := stored.open(t)
+			present.seed(t, w, func(rows []mdbx.Mutation) { completeStore(t, w, rows) })
+			t.Run("descriptor", func(t *testing.T) {
+				r := s.check(t, w, present)
+				tree, err := mdbx.DecodeTreeAuthorityV1(r.fx.wantAuth)
+				logicalMDBXAssert(t, err == nil, "decode authority: %v", err)
+				checkpoint, err := DecodeImageCheckpointV1(tree.Progress.Payload)
+				logicalMDBXAssert(t, err == nil && *checkpoint.ArchiveBodyCount == 721, "checkpoint: %v %+v", err, checkpoint)
+			})
+			t.Run("passes", func(t *testing.T) {
+				testCompletePasses(t, s, w, present, completeCount{24, 9_256}, completeCount{30, 11_570})
+			})
+		})
+	}
 }
 
-// completeStore stores rows by ordinary updates. A pair update cannot write the evidence row. For rows with evidence one attempt commits its whole
-// descriptor, then a pair update puts the old authority back and deletes every row that the commit added and rows does not name.
+// completeStore stores rows by ordinary updates. A pair update cannot write an evidence row. So one attempt commits its whole descriptor first, then a pair
+// update puts the old authority back and deletes every other row that the commit added. The remaining rows follow in a pair update of their own.
 func completeStore(t *testing.T, w *historyTestWorld, rows []mdbx.Mutation) {
 	t.Helper()
 	tree := &btWorld{s: w.store, owner: w.owner}
-	if !slices.ContainsFunc(rows, func(row mdbx.Mutation) bool { return row.DBI.Rank == 0 && row.Key[0] == 0x12 }) {
-		tree.pair(t, rows...)
-		return
-	}
-	old, authority := w.captureOld(t), btMutation(0, []byte{2}, rtImageRow(t, tree, []byte{2}))
-	r := newCompleteRun(w, math.MaxUint64)
-	truth, stage, err := r.launch(t, r.native(t, nil, func(_, _ int, forward func() error) error { return forward() }))
-	logicalMDBXAssert(t, truth == mdbx.CommitTruthNew && stage == mdbx.UpdateStageCommitMayHaveCrossed && err == nil, "commit of the descriptor: %v %v %v", truth, stage, err)
-	authority.BeforePresent = true
-	back := []mdbx.Mutation{authority}
-	for _, record := range slices.Concat(r.want[4:5], r.want[6:]) { // the bindings, the quartets and the headers
-		for _, row := range record.Rows {
-			named := slices.ContainsFunc(rows, func(kept mdbx.Mutation) bool { return kept.DBI == row.DBI && bytes.Equal(kept.Key, row.Key) })
-			if row.Key != nil && !named {
-				back = append(back, mdbx.Mutation{DBI: row.DBI, Key: row.Key, BeforePresent: true, AfterKind: mdbx.AfterAbsent})
+	if rows[0].DBI.Rank == 0 {
+		old, authority := readCompleteOld(t, w), btMutation(0, []byte{2}, rtImageRow(t, tree, []byte{2}))
+		r := newCompleteRun(w, math.MaxUint64)
+		truth, stage, err := r.launch(t, r.native(t, nil, func(_, _ int, forward func() error) error { return forward() }))
+		logicalMDBXAssert(t, truth == mdbx.CommitTruthNew && stage == mdbx.UpdateStageCommitMayHaveCrossed && err == nil, "commit of the descriptor: %v %v %v", truth, stage, err)
+		authority.BeforePresent = true
+		back := []mdbx.Mutation{authority}
+		for _, record := range slices.Concat(r.want[4:5], r.want[6:]) { // the bindings, the quartets and the headers
+			for _, row := range record.Rows {
+				if row.Key != nil {
+					back = append(back, mdbx.Mutation{DBI: row.DBI, Key: row.Key, BeforePresent: true, AfterKind: mdbx.AfterAbsent})
+				}
 			}
 		}
+		tree.pair(t, back...)
+		old.evidence, old.present = string(rows[0].Literal), completePresence{evidence: true}.flags(w)
+		old.rows[0]++
+		logicalMDBXAssert(t, readCompleteOld(t, w) == old, "the commit left another change than the evidence row")
+		rows = rows[1:]
 	}
-	tree.pair(t, back...)
-	logicalMDBXAssert(t, len(rows) > 1 || w.captureOld(t) == old, "more than the evidence row is left of the commit")
+	if len(rows) > 0 {
+		tree.pair(t, rows...)
+	}
 }
 
 // completeEvidenceRow is the evidence row that an attempt on w adds.
@@ -546,8 +642,8 @@ func completeEvidenceRow(t *testing.T, w *historyTestWorld) mdbx.Mutation {
 	return btMutation(0, slices.Concat([]byte{0x12}, r.fx.wantEvID[:]), r.fx.wantEv)
 }
 
-// seed stores the rows that p names through store and returns p.
-func (p completePresence) seed(t *testing.T, w *historyTestWorld, store func([]mdbx.Mutation)) completePresence {
+// seed stores the rows that p names through store, the evidence row first.
+func (p completePresence) seed(t *testing.T, w *historyTestWorld, store func([]mdbx.Mutation)) {
 	t.Helper()
 	var rows []mdbx.Mutation
 	if p.evidence {
@@ -562,8 +658,9 @@ func (p completePresence) seed(t *testing.T, w *historyTestWorld, store func([]m
 	for height := range p.headers {
 		rows = append(rows, btMutation(3, w.facts[height].Hash[:], w.facts[height].RawHeader[:]))
 	}
-	store(rows)
-	return p
+	if len(rows) > 0 {
+		store(rows)
+	}
 }
 
 // testCompleteSeeds runs an attempt on a clean copy and on copies where store put rows that the descriptor names.
@@ -575,45 +672,51 @@ func testCompleteSeeds(t *testing.T, stored *historyStored, store func(*testing.
 	}{
 		{"clean", completePresence{}},
 		{"quartet_header_and_evidence", completePresence{genesis, genesis, true}},
-		{"header_of_another_owner", completePresence{headers: genesis}}, // like the header slot of a tree update: the active PRE_GENESIS pair has no index rows
+		{"existing_header_without_quartet", completePresence{headers: genesis}},
 		{"evidence", completePresence{evidence: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w, seeded := stored.open(t), []mdbx.Mutation(nil)
-			present := tc.present.seed(t, w, func(rows []mdbx.Mutation) { seeded = rows })
-			if len(seeded) > 0 {
-				store(t, w, seeded)
-			}
+			tc.present.seed(t, w, func(rows []mdbx.Mutation) {
+				seeded = rows
+				store(t, w, slices.Clone(rows))
+			})
 			before := w.image(t)
-			r := completeBase720.check(t, w, present)
+			r := completeBase720.check(t, w, tc.present)
 			logicalMDBXAssert(t, w.image(t) == before, "the attempt changed the stored bytes")
-			evidence, quartet, header := r.want[5].Rows[0], r.want[6], r.want[r.headerOffer(0)].Rows[0]
-			logicalMDBXAssert(t, evidence.BeforePresent == tc.present.evidence && header.BeforePresent == tc.present.headers[0], "expected presence: %+v %+v", evidence, header)
-			for _, row := range quartet.Rows {
+			evidence, headers := r.want[5].Rows[0], []byte(nil)
+			logicalMDBXAssert(t, evidence.BeforePresent == tc.present.evidence, "expected presence: %+v", evidence)
+			for _, row := range r.want[6].Rows {
 				logicalMDBXAssert(t, row.BeforePresent == tc.present.quartets[0], "expected presence: %+v", row)
 			}
+			for height := range uint64(721) {
+				header, stored := r.want[r.headerOffer(height)].Rows[0], tc.present.headers[height]
+				logicalMDBXAssert(t, header.BeforePresent == stored, "expected presence at height %d: %+v", height, header)
+				if headers = append(headers, boolByte(stored)); stored {
+					headers = append(headers, w.facts[height].RawHeader[:]...)
+				}
+			}
+			old, quartets := readCompleteOld(t, w), uint64(len(tc.present.quartets))
+			logicalMDBXAssert(t, old.headers == sha3.Sum256(headers) && old.rows[2] == 2*quartets && old.rows[7] == 2*quartets && old.rows[3] == uint64(len(tc.present.headers)), "stored headers differ from the seeded ones, or rows %v", old.rows)
 			after(t, w, seeded)
 		})
 	}
 }
 
 func TestImageCompleteMDBXPrior(t *testing.T) {
-	world := completeBase720.world(t, 0x98)
-	t.Run("scattered", func(t *testing.T) { testCompleteScattered(t, world) })
-	testCompleteSeeds(t, world.keep(t), completeStore, func(*testing.T, *historyTestWorld, []mdbx.Mutation) {})
+	stored := completeBase720.world(t, 0x98).keep(t)
+	t.Run("scattered", func(t *testing.T) { testCompleteScattered(t, stored.open(t)) })
+	testCompleteSeeds(t, stored, completeStore, func(*testing.T, *historyTestWorld, []mdbx.Mutation) {})
 }
 
-// testCompleteScattered marks heights at both ends of the flag vector and inside one of its bytes. Each quartet comes with its header, some headers come alone.
-// The rows are not stored, so only a direct pass sees them.
+// testCompleteScattered stores rows at both ends of the flag vector and inside one of its bytes. Each quartet comes with its header, some headers come alone.
 func testCompleteScattered(t *testing.T, w *historyTestWorld) {
-	r := newCompleteRun(w, 1_448)
-	r.present = completePresence{
+	present := completePresence{
 		quartets: map[uint64]bool{0: true, 3: true, 4: true, 361: true, 720: true},
 		headers:  map[uint64]bool{0: true, 1: true, 3: true, 4: true, 5: true, 361: true, 362: true, 719: true, 720: true},
 	}
-	r.direct(t, func(publication mdbx.TreeImagePublicationV1, reader *mdbx.Reader) {
-		r.whole(t, publication.Replay, reader)
-	})
+	present.seed(t, w, func(rows []mdbx.Mutation) { completeStore(t, w, rows) })
+	completeBase720.check(t, w, present)
 }
 
 func TestImageCompleteMDBXBindings(t *testing.T) {
@@ -641,34 +744,59 @@ func TestImageCompleteMDBXBindings(t *testing.T) {
 	t.Run("owned", testCompleteOwned)
 }
 
-// testCompleteOwned overwrites every byte that the caller lent to the constructor or got from the law, before the walk hold ends.
+// testCompleteOwned overwrites every byte that the caller lent to the constructor or got from the law, before the walk hold ends. After the update the
+// descriptor alone may keep nothing of the caller but the source.
 func testCompleteOwned(t *testing.T) {
 	w := completeBase720.world(t, 0xa4)
-	r, dropped := newCompleteRun(w, 1_448), false
+	r, gone, descriptor := newCompleteRun(w, 1_448), map[string]func() bool{}, mdbx.TreeImagePublicationV1{}
 	r.present = completePresence{quartets: map[uint64]bool{0: true, 2: true}, headers: map[uint64]bool{0: true, 1: true, 2: true}, evidence: true}
+	r.present.seed(t, w, func(rows []mdbx.Mutation) { completeStore(t, w, rows) })
 	r.drop = func(in *historyInput, law *ImageCompleteInputV1) {
+		current, lag := law.WalkOutcome.Current.Top.Node, law.WalkOutcome.Lag.Top.Node
+		gone["scope"], gone["stage"] = completeGone(r.stage.imageHistoryScope), completeGone(r.stage)
+		gone["reader"], gone["account"] = completeGone(in.Reader), completeGone(in.Account)
+		gone["current top"], gone["lag top"] = completeGone(current), completeGone(lag)
 		lent := [][]byte{r.derived.Authority, r.derived.Evidence, r.derived.CurrentRootBinding, r.derived.LagRootBinding, law.StoredAuthority.Progress.Payload, r.stage.flags}
-		for _, raw := range lent {
+		for at, raw := range lent {
 			logicalMDBXAssert(t, len(raw) > 0, "an empty encoding")
+			gone[fmt.Sprintf("encoding %d", at)] = completeGone(&raw[0])
 			for i := range raw {
 				raw[i] ^= 0xff
 			}
 		}
 		r.stage.evidence = false
-		*law.WalkOutcome.Current.Top.Node, *law.WalkOutcome.Lag.Top.Node = mdbx.TreeNodeIDV1{}, mdbx.TreeNodeIDV1{}
+		*current, *lag = mdbx.TreeNodeIDV1{}, mdbx.TreeNodeIDV1{}
 		historySpoil(in)
-		*in, *law, dropped = historyInput{}, ImageCompleteInputV1{}, true
+		*in, *law = historyInput{}, ImageCompleteInputV1{}
 	}
 	r.direct(t, func(publication mdbx.TreeImagePublicationV1, reader *mdbx.Reader) {
-		logicalMDBXAssert(t, dropped, "the inputs are still intact")
+		logicalMDBXAssert(t, len(gone) == 12, "the inputs are still intact")
+		descriptor = publication
 		for range 2 {
 			r.whole(t, publication.Replay, reader)
 		}
 	})
+	w.planner, *r = nil, completeRun{historyRun: r.historyRun}
+	runtime.GC()
+	var kept []string
+	for name, collected := range gone {
+		if !collected() {
+			kept = append(kept, name)
+		}
+	}
+	logicalMDBXAssert(t, len(kept) == 0, "the descriptor keeps %q of the caller", kept)
+	runtime.KeepAlive(descriptor)
+}
+
+// completeGone reports whether the object at p was collected.
+func completeGone[T any](p *T) func() bool {
+	pointer := weak.Make(p)
+	return func() bool { return pointer.Value() == nil }
 }
 
 func TestImageCompleteMDBXLimits(t *testing.T) {
 	pruned, archive := completeBase720.world(t, 0xb1), completeArchive.world(t, 0xb2)
+	old := readCompleteOld(t, pruned)
 	for _, tc := range []struct {
 		shape completeShape
 		world *historyTestWorld
@@ -698,6 +826,7 @@ func TestImageCompleteMDBXLimits(t *testing.T) {
 	t.Run("law_payload", func(t *testing.T) { testCompleteLawPayload(t, pruned) })
 	t.Run("heights", func(t *testing.T) { testCompleteHeights(t, pruned) })
 	t.Run("order", testCompleteOrder)
+	logicalMDBXAssert(t, readCompleteOld(t, pruned) == old, "the attempts changed the stored state")
 }
 
 // testCompleteExactCost leaves the grant exactly the law and the constructor and counts the lookups that they cover.
@@ -801,7 +930,7 @@ func testCompleteSameGrant(t *testing.T, w *historyTestWorld) {
 	completeBase720.assertPaid(t, r, 2)
 	for _, exit := range []string{"panic", "goexit"} {
 		t.Run(exit, func(t *testing.T) {
-			r, history := newCompleteRun(w, 1_448), w.openingCost()
+			r, history, old := newCompleteRun(w, 1_448), w.openingCost(), readCompleteOld(t, w)
 			unwound(t, exit, func(leave func()) {
 				r.hook = func(site string) {
 					if site == "guard" && r.alias.Spent() == history {
@@ -814,9 +943,10 @@ func testCompleteSameGrant(t *testing.T, w *historyTestWorld) {
 					return err
 				})
 			})
+			r.next(t, old, nil)
 			r.assertSpent(t, history, ImageCompleteHistoryObservedV1{})
 			use(r)
-			r.assertSpent(t, historySum(history, history, completeBase720.law, completeBase720.constructor), ImageCompleteHistoryObservedV1{})
+			r.assertSpent(t, historySum(history, history, completeWalkCost, completeBase720.law, completeBase720.constructor), ImageCompleteHistoryObservedV1{})
 		})
 	}
 }
@@ -906,36 +1036,39 @@ func testCompleteHeights(t *testing.T, w *historyTestWorld) {
 		{4_294_951_920, 0, 154_622_558_208, false}, // the last step below 2^32, where the flags alone exceed their share
 	} {
 		t.Run(fmt.Sprint(tc.base), func(t *testing.T) {
-			r, requests := newHistoryRun(w, historyUniformBudget(1<<60)), []uint64(nil)
-			change := func(in *historyInput) { in.ExpectedOriginal.Intent.Base.Height = tc.base }
-			err := r.plan(t, change, historyHeld(func(s *imageHistoryScope) error {
-				return s.facts.Account.WithReservation(ImageSeedWalkResultBytesV1, func() error {
-					return s.facts.Account.WithGrowingReservationV1(func(grow func(uint64) error) error {
-						stage, err := s.stageComplete()
-						logicalMDBXAssert(t, err == nil && len(stage.flags) == tc.flags, "flags: %v %d", err, len(stage.flags))
-						stage.mark(tc.base, true, true)
-						var before, after runtime.MemStats
-						runtime.ReadMemStats(&before)
-						_, err = stage.publication(math.MaxUint64, derived, func(bytes uint64) error {
-							runtime.ReadMemStats(&after)
-							allocated := after.TotalAlloc - before.TotalAlloc
-							logicalMDBXAssert(t, allocated < 256<<10, "%d bytes were allocated before the request for the reservation", allocated)
-							requests = append(requests, bytes)
-							if err := grow(bytes); err != nil {
-								return err
-							}
-							return errHistoryEffect
+			least := uint64(math.MaxUint64)
+			for range 3 {
+				r, requests := newHistoryRun(w, historyUniformBudget(1<<60)), []uint64(nil)
+				change := func(in *historyInput) { in.ExpectedOriginal.Intent.Base.Height = tc.base }
+				err := r.plan(t, change, historyHeld(func(s *imageHistoryScope) error {
+					return s.facts.Account.WithReservation(ImageSeedWalkResultBytesV1, func() error {
+						return s.facts.Account.WithGrowingReservationV1(func(grow func(uint64) error) error {
+							stage, err := s.stageComplete()
+							logicalMDBXAssert(t, err == nil && len(stage.flags) == tc.flags, "flags: %v %d", err, len(stage.flags))
+							stage.mark(tc.base, true, true)
+							var before, after runtime.MemStats
+							runtime.ReadMemStats(&before)
+							_, err = stage.publication(math.MaxUint64, derived, func(bytes uint64) error {
+								runtime.ReadMemStats(&after)
+								least = min(least, after.TotalAlloc-before.TotalAlloc)
+								requests = append(requests, bytes)
+								if err := grow(bytes); err != nil {
+									return err
+								}
+								return errHistoryEffect
+							})
+							return err
 						})
-						return err
 					})
-				})
-			}))
-			kind, cause := imageHistoryCapacity, errors.Unwrap(err)
-			if tc.fits {
-				kind = imageHistoryInvalidInput
+				}))
+				kind, cause := imageHistoryCapacity, errors.Unwrap(err)
+				if tc.fits {
+					kind = imageHistoryInvalidInput
+				}
+				assertHistoryRefusal(t, err, kind, cause)
+				logicalMDBXAssert(t, slices.Equal(requests, []uint64{tc.bytes}) && (any(cause) == any(errHistoryEffect)) == tc.fits && mdbx.IsOperationReservationCapacity(cause) == !tc.fits, "requests for %v bytes: %v", requests, cause)
 			}
-			assertHistoryRefusal(t, err, kind, cause)
-			logicalMDBXAssert(t, slices.Equal(requests, []uint64{tc.bytes}) && (any(cause) == any(errHistoryEffect)) == tc.fits && mdbx.IsOperationReservationCapacity(cause) == !tc.fits, "requests for %v bytes: %v", requests, cause)
+			logicalMDBXAssert(t, least < 12<<10, "%d bytes were allocated before the request for the reservation", least)
 		})
 	}
 	t.Run("closed_hold", func(t *testing.T) {
@@ -1017,10 +1150,10 @@ func TestImageCompleteMDBXReplay(t *testing.T) {
 	w := completeBase720.world(t, 0xc1)
 	quiet := func(*testing.T, uint64) {}
 	t.Run("passes/base_720", func(t *testing.T) {
-		testCompletePasses(t, completeBase720, w, completeCount{5_792, 1_497_368}, completeCount{7_240, 1_871_710})
+		testCompletePasses(t, completeBase720, w, completePresence{}, completeCount{5_792, 1_497_368}, completeCount{7_240, 1_871_710})
 	})
 	t.Run("passes/base_1440", func(t *testing.T) {
-		testCompletePasses(t, completeBase1440, completeBase1440.world(t, 0xc2), completeCount{11_552, 2_983_448}, completeCount{14_440, 3_729_310})
+		testCompletePasses(t, completeBase1440, completeBase1440.world(t, 0xc2), completePresence{}, completeCount{11_552, 2_983_448}, completeCount{14_440, 3_729_310})
 	})
 	for _, group := range []struct {
 		name string
@@ -1043,8 +1176,9 @@ func TestImageCompleteMDBXReplay(t *testing.T) {
 }
 
 // testCompletePasses runs five passes of one descriptor through its copies and requires the totals of four and of five.
-func testCompletePasses(t *testing.T, s completeShape, w *historyTestWorld, four, five completeCount) {
+func testCompletePasses(t *testing.T, s completeShape, w *historyTestWorld, present completePresence, four, five completeCount) {
 	r := newCompleteRun(w, uint64(s.records))
+	r.present = present
 	r.direct(t, func(publication mdbx.TreeImagePublicationV1, reader *mdbx.Reader) {
 		other, balance, total := publication, r.alias.snapshot(), completeCount{}
 		for pass, replay := range []completeReplay{publication.Replay, other.Replay, publication.Replay, other.Replay, publication.Replay} {
@@ -1421,7 +1555,7 @@ func testCompleteRejection(t *testing.T, w *historyTestWorld, live func(t *testi
 			r := newCompleteRun(w, 1_448)
 			r.direct(t, func(publication mdbx.TreeImagePublicationV1, reader *mdbx.Reader) {
 				rejected, calls, balance := false, 0, r.alias.snapshot()
-				live(t, completeHoldPruned)
+				live(t, completeHoldSource(w)+completeHoldPruned)
 				count, err := r.pass(t, publication.Replay, reader, func(at int, _ mdbx.TreeImageRecordV1) error {
 					logicalMDBXAssert(t, !rejected, "offer %d follows the rejected offer %d", at, tc.at)
 					if at < tc.at {
@@ -1432,7 +1566,7 @@ func testCompleteRejection(t *testing.T, w *historyTestWorld, live func(t *testi
 				})
 				logicalMDBXAssert(t, any(err) == any(tc.cause) && count.offers == tc.at+1, "rejected offer: %#v after %d offers", err, count.offers)
 				logicalMDBXAssert(t, len(r.calls) == calls && r.alias.snapshot() == balance, "callbacks after the rejection: %v", r.calls[calls:])
-				live(t, completeHoldPruned)
+				live(t, completeHoldSource(w)+completeHoldPruned)
 			})
 			live(t, 0)
 		})
@@ -1443,12 +1577,12 @@ func testCompleteRejection(t *testing.T, w *historyTestWorld, live func(t *testi
 func testCompleteUnwoundOffer(t *testing.T, w *historyTestWorld, live func(t *testing.T, want uint64)) {
 	for _, exit := range []string{"panic", "goexit"} {
 		t.Run(exit, func(t *testing.T) {
-			r, old, left := newCompleteRun(w, 1_448), w.captureOld(t), false
+			r, old, left := newCompleteRun(w, 1_448), readCompleteOld(t, w), false
 			unwound(t, exit, func(leave func()) {
 				_, _, _ = r.launch(t, r.native(t, nil, func(pass, at int, forward func() error) error {
 					logicalMDBXAssert(t, !left && pass == 1, "pass %d offers %d after the exit", pass, at)
 					if at == 6 {
-						live(t, completeHoldNative)
+						live(t, completeHoldSource(w)+completeHoldNative)
 						left = true
 						leave()
 					}
@@ -1456,8 +1590,8 @@ func testCompleteUnwoundOffer(t *testing.T, w *historyTestWorld, live func(t *te
 				}))
 			})
 			logicalMDBXAssert(t, left, "the attempt ended before the first quartet")
-			live(t, 0)
 			r.next(t, old, nil)
+			live(t, 0)
 			completeBase720.assertPaid(t, r, 1)
 			newCompleteRun(w, 1_448).preflight(t)
 		})
