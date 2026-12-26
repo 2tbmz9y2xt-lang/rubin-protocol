@@ -226,20 +226,22 @@ func (tr *thcMissingRank7Trace) wrapNext(curPrefix []byte, firstHash [32]byte, b
 }
 
 func (tr *thcMissingRank7Trace) noteFirst(rank uint8) {
-	if rank == 3 {
+	switch rank {
+	case 3:
 		tr.firstRank3++
-	} else if rank == 4 {
+	case 4:
 		tr.firstRank4++
 	}
 }
 
 func (tr *thcMissingRank7Trace) noteSecond(rank uint8, withRank4IO bool) error {
-	if rank == 3 {
+	switch rank {
+	case 3:
 		if tr.skippedFirst == 1 && tr.secondRank3 == 0 {
 			tr.skipBeforeSecond = true
 		}
 		tr.secondRank3++
-	} else if rank == 4 {
+	case 4:
 		tr.secondRank4++
 		if withRank4IO {
 			return nativeError(operationUpdate, codeEIO)
