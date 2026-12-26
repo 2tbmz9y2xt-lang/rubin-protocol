@@ -53,30 +53,31 @@ func buildPolicyInputSnapshotIfNeeded(parsedTx *consensus.Tx, snapshot *chainSta
 	return policyUtxos, nil
 }
 
-// checkTxParseAndContext resolves next-block height and MTP from view, then
-// parses txBytes in canonical-bytes mode and records candidate identity on
-// probe. Returns unavailable on chain-context failure and rejected on parse or
-// trailing-bytes failure.
-func (m *Mempool) checkTxParseAndContext(txBytes []byte, view chainStateView, probe *relayAdmissionProbe) (*consensus.Tx, consensus.ParsedTxIDs, uint64, uint64, error) {
+// checkTxParseAndContext resolves next-block height and MTP from view, clones
+// txBytes before parsing in canonical-bytes mode, and records candidate
+// identity on probe. Returns unavailable on chain-context failure and rejected
+// on parse or trailing-bytes failure.
+func (m *Mempool) checkTxParseAndContext(txBytes []byte, view chainStateView, probe *relayAdmissionProbe) ([]byte, *consensus.Tx, consensus.ParsedTxIDs, uint64, uint64, error) {
 	nextHeight, _, err := nextBlockContextFromFields(view.hasTip, view.height, view.tipHash)
 	if err != nil {
-		return nil, consensus.ParsedTxIDs{}, 0, 0, selectRelayDisposition(txAdmitUnavailable(err.Error()), RelayAdmissionUnavailable)
+		return nil, nil, consensus.ParsedTxIDs{}, 0, 0, selectRelayDisposition(txAdmitUnavailable(err.Error()), RelayAdmissionUnavailable)
 	}
 	blockMTP, err := m.nextBlockMTP(nextHeight)
 	if err != nil {
-		return nil, consensus.ParsedTxIDs{}, 0, 0, selectRelayDisposition(txAdmitUnavailable(err.Error()), RelayAdmissionUnavailable)
+		return nil, nil, consensus.ParsedTxIDs{}, 0, 0, selectRelayDisposition(txAdmitUnavailable(err.Error()), RelayAdmissionUnavailable)
 	}
-	parsedTx, txid, wtxid, consumed, err := consensus.ParseTx(txBytes)
+	owned := append([]byte(nil), txBytes...)
+	parsedTx, txid, wtxid, consumed, err := consensus.ParseTx(owned)
 	if err != nil {
-		return nil, consensus.ParsedTxIDs{}, 0, 0, selectRelayDisposition(txAdmitRejected(err.Error()), RelayAdmissionStableTerminalReject)
+		return nil, nil, consensus.ParsedTxIDs{}, 0, 0, selectRelayDisposition(txAdmitRejected(err.Error()), RelayAdmissionStableTerminalReject)
 	}
-	if consumed != len(txBytes) {
-		return nil, consensus.ParsedTxIDs{}, 0, 0, selectRelayDisposition(txAdmitRejected("trailing bytes after canonical tx"), RelayAdmissionStableTerminalReject)
+	if consumed != len(owned) {
+		return nil, nil, consensus.ParsedTxIDs{}, 0, 0, selectRelayDisposition(txAdmitRejected("trailing bytes after canonical tx"), RelayAdmissionStableTerminalReject)
 	}
 	// The canonical identity exists from here on, so every later outcome
 	// reports the real candidate and an unparseable candidate reports none.
 	probe.noteIdentity(txid, wtxid)
-	return parsedTx, consensus.ParsedTxIDs{TxID: txid, WTxID: wtxid}, nextHeight, blockMTP, nil
+	return owned, parsedTx, consensus.ParsedTxIDs{TxID: txid, WTxID: wtxid}, nextHeight, blockMTP, nil
 }
 
 // checkTransactionWithSnapshot validates txBytes under the caller's held
@@ -85,7 +86,7 @@ func (m *Mempool) checkTxParseAndContext(txBytes []byte, view chainStateView, pr
 // admissionSnapshotForInputs, then runs floor precheck, consensus validation
 // without reparsing, static policy, and state-delta calculation.
 func (m *Mempool) checkTransactionWithSnapshot(txBytes []byte, view chainStateView, policy MempoolConfig, snappedFloor uint64, probe *relayAdmissionProbe) (*consensus.CheckedTransaction, []consensus.Outpoint, int64, error) {
-	parsedTx, ids, nextHeight, blockMTP, err := m.checkTxParseAndContext(txBytes, view, probe)
+	owned, parsedTx, ids, nextHeight, blockMTP, err := m.checkTxParseAndContext(txBytes, view, probe)
 	if err != nil {
 		return nil, nil, 0, err
 	}
@@ -106,7 +107,7 @@ func (m *Mempool) checkTransactionWithSnapshot(txBytes []byte, view chainStateVi
 		return nil, nil, 0, err
 	}
 	checked, err := consensus.CheckParsedTransactionWithOwnedUtxoSetAndSuiteContext(
-		txBytes,
+		owned,
 		parsedTx,
 		ids,
 		snapshot.utxos,

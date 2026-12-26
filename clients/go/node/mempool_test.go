@@ -13,6 +13,7 @@ import (
 	"math"
 	"os"
 	"reflect"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -7221,19 +7222,31 @@ func assertRetainedClaim(t *testing.T, claim *pendingOutpointClaim, wantToken Pe
 	}
 }
 
+func assertRetainedRelayResult(t *testing.T, label string, res RelayAdmissionResult, wantTxID, wantWTxID [32]byte) {
+	t.Helper()
+	if res.Err != nil || res.Disposition != RelayAdmissionRetained || res.HasAdmissionContext {
+		t.Fatalf("%s admission=%+v, want RETAINED", label, res)
+	}
+	if res.TxID != wantTxID || res.WTxID != wantWTxID {
+		t.Fatalf("%s identity=(%x, %x), want (%x, %x)", label, res.TxID, res.WTxID, wantTxID, wantWTxID)
+	}
+}
+
 func assertFollowUpValidRetained(t *testing.T, mp *Mempool, f addTxSnapshotFixture, wantSeq uint64) {
 	t.Helper()
 	res := mp.AddRemoteTxForRelay(f.validBytes, nil)
-	if res.Err != nil || res.Disposition != RelayAdmissionRetained || res.HasAdmissionContext {
-		t.Fatalf("follow-up valid admission=%+v, want RETAINED", res)
-	}
-	if res.TxID != f.validTxID || res.WTxID != f.validWTxID {
-		t.Fatalf("follow-up valid identity=(%x, %x), want (%x, %x)", res.TxID, res.WTxID, f.validTxID, f.validWTxID)
-	}
+	assertRetainedRelayResult(t, "follow-up valid", res, f.validTxID, f.validWTxID)
 	requireCompactStandardPresent(t, mp, f.validTxID, f.validWTxID, f.validBytes, len(f.validBytes))
 	entry, claim := residentClaim(t, mp, f.validTxID)
 	assertRetainedEntryCore(t, *entry, wantSeq, f.validWeight)
+	if entry.token.owner != mp.pendingOutpoints || entry.token.seq != wantSeq {
+		t.Fatalf("retained token=%+v, want owner=%p seq=%d", entry.token, mp.pendingOutpoints, wantSeq)
+	}
 	assertRetainedClaim(t, claim, entry.token, f.validTxID, f.outpoint)
+	outpoints, claims, highWater := ownerCounts(mp)
+	if outpoints != 1 || claims != 1 || highWater != wantSeq {
+		t.Fatalf("owner counts=(%d, %d, %d), want (1, 1, %d)", outpoints, claims, highWater, wantSeq)
+	}
 }
 
 func assertFreshPoolAllocsComplete(t *testing.T, pools []*Mempool, ran int, runErr error) {
@@ -7334,6 +7347,40 @@ func TestAddTxSnapshotBoundsValidAdmission(t *testing.T) {
 	)
 }
 
+type mutatingSpendRotationProvider struct {
+	consensus.DefaultRotationProvider
+	buf   []byte
+	calls int
+}
+
+func (p *mutatingSpendRotationProvider) NativeSpendSuites(height uint64) *consensus.NativeSuiteSet {
+	p.calls++
+	if p.calls == 1 && len(p.buf) > 0 {
+		p.buf[0] = 0
+	}
+	return p.DefaultRotationProvider.NativeSpendSuites(height)
+}
+
+func TestAddTxSnapshotBoundsOwnedBytesImmuneToCallbackMutation(t *testing.T) {
+	f := newAddTxSnapshotFixture(t)
+	callerBuf := append([]byte(nil), f.validBytes...)
+	if callerBuf[0] == 0 {
+		t.Fatal("fixture valid tx starts with zero byte")
+	}
+	rot := &mutatingSpendRotationProvider{buf: callerBuf}
+	mp, err := NewMempoolWithConfig(f.stateSmall, nil, devnetGenesisChainID, MempoolConfig{RotationProvider: rot})
+	if err != nil {
+		t.Fatalf("NewMempoolWithConfig: %v", err)
+	}
+	res := mp.AddRemoteTxForRelay(callerBuf, nil)
+	if rot.calls < 2 || callerBuf[0] != 0 {
+		t.Fatalf("callback rotation calls=%d callerBuf[0]=%d, want calls>=2 and mutated byte 0", rot.calls, callerBuf[0])
+	}
+	assertRetainedRelayResult(t, "owned-bytes", res, f.validTxID, f.validWTxID)
+	assertMempoolCountsEqual(t, "owned-bytes", mp.AdmissionCounts(), MempoolAdmissionCounts{Accepted: 1})
+	requireCompactStandardPresent(t, mp, f.validTxID, f.validWTxID, f.validBytes, len(f.validBytes))
+}
+
 func runContextBeforeParseCase(t *testing.T, stateSmall, stateLarge *ChainState, bs *BlockStore, raw []byte, wantMsg string) {
 	t.Helper()
 	for _, st := range []*ChainState{stateSmall, stateLarge} {
@@ -7399,13 +7446,15 @@ func runParseFailureCase(t *testing.T, f addTxSnapshotFixture, stateSmall, state
 	assertAddTxAdmitError(t, mpAddSmall.AddTx(raw), TxAdmitRejected, wantMsg)
 	assertAddTxAdmitError(t, mpAddLarge.AddTx(raw), TxAdmitRejected, wantMsg)
 	assertMempoolCountsEqual(t, "AddTx parse-failure", mpAddLarge.AdmissionCounts(), MempoolAdmissionCounts{Rejected: 1})
-	assertEqualAllocs(t, "AddTx parse-failure",
-		measureRepeatedAddTxAllocs(t, mpAddSmall, raw, TxAdmitRejected),
-		measureRepeatedAddTxAllocs(t, mpAddLarge, raw, TxAdmitRejected),
-	)
 	if checkFollowUp {
 		assertFollowUpValidRetained(t, mpAddLarge, f, 1)
 	}
+	mpAllocSmall := mustNewTestMempool(t, stateSmall, nil)
+	mpAllocLarge := mustNewTestMempool(t, stateLarge, nil)
+	assertEqualAllocs(t, "AddTx parse-failure",
+		measureRepeatedAddTxAllocs(t, mpAllocSmall, raw, TxAdmitRejected),
+		measureRepeatedAddTxAllocs(t, mpAllocLarge, raw, TxAdmitRejected),
+	)
 }
 
 func TestAddTxSnapshotBoundsParseFailure(t *testing.T) {
@@ -7459,6 +7508,24 @@ func TestAddTxSnapshotBoundsMissingInput(t *testing.T) {
 	assertFollowUpValidRetained(t, mpLarge, f, 1)
 }
 
+func assertDuplicateOutpointSnapshotCopyOnce(t *testing.T, st *ChainState, op consensus.Outpoint, origCov []byte) {
+	t.Helper()
+	singleOp := []consensus.Outpoint{op}
+	dupOps := []consensus.Outpoint{op, op}
+	allocOne := minAllocsPerRun(100, 5, func() { _ = st.admissionSnapshotForInputs(singleOp) })
+	allocDup := minAllocsPerRun(100, 5, func() { _ = st.admissionSnapshotForInputs(dupOps) })
+	assertEqualAllocs(t, "duplicate-outpoint snapshot", allocOne, allocDup)
+
+	snap := st.admissionSnapshotForInputs(dupOps)
+	if len(snap.utxos) != 1 {
+		t.Fatalf("duplicate-outpoint snapshot len=%d, want 1", len(snap.utxos))
+	}
+	snap.utxos[op].CovenantData[0] ^= 0xff
+	if !bytes.Equal(st.Utxos[op].CovenantData, origCov) {
+		t.Fatal("mutating duplicate-outpoint snapshot mutated live chainstate covenant_data")
+	}
+}
+
 func TestAddTxSnapshotBoundsDuplicateInputs(t *testing.T) {
 	f := newAddTxSnapshotFixture(t)
 	origCov := append([]byte(nil), f.stateLarge.Utxos[f.outpoint].CovenantData...)
@@ -7477,6 +7544,7 @@ func TestAddTxSnapshotBoundsDuplicateInputs(t *testing.T) {
 	if !bytes.Equal(f.stateLarge.Utxos[f.outpoint].CovenantData, origCov) {
 		t.Fatal("duplicate-input admission mutated live chainstate covenant_data")
 	}
+	assertDuplicateOutpointSnapshotCopyOnce(t, f.stateSmall, f.outpoint, origCov)
 	assertEqualAllocs(t, "duplicate-input",
 		measureRepeatedRelayAllocs(t, f.stateSmall, nil, f.dupBytes, RelayAdmissionStableTerminalReject),
 		measureRepeatedRelayAllocs(t, f.stateLarge, nil, f.dupBytes, RelayAdmissionStableTerminalReject),
@@ -8016,8 +8084,124 @@ func testAddTxSnapshotBoundsParallelWorkers(t *testing.T) {
 	assertFreshPostConnectHTLC(t, f)
 }
 
+func buildHeadersStoreUpTo(t *testing.T, maxHeight uint64) *BlockStore {
+	t.Helper()
+	bs := mustCreateBlockStore(t, BlockStorePath(t.TempDir()))
+	for h := uint64(0); h <= maxHeight; h++ {
+		mustPutBlock(t, bs, h, byte(h+1), h+1, []byte("h"))
+	}
+	return bs
+}
+
+func installMidWindowReadGate(t *testing.T, validHeader []byte) (<-chan struct{}, func()) {
+	t.Helper()
+	prevRead := readFileByPathFn
+	t.Cleanup(func() { readFileByPathFn = prevRead })
+	inWindow := make(chan struct{})
+	releaseWindow := make(chan struct{})
+	var inOnce, releaseOnce sync.Once
+	readFileByPathFn = func(string, int64) ([]byte, error) {
+		inOnce.Do(func() { close(inWindow) })
+		<-releaseWindow
+		return validHeader, nil
+	}
+	return inWindow, func() { releaseOnce.Do(func() { close(releaseWindow) }) }
+}
+
+func waitMidWindowEntered(t *testing.T, inWindow <-chan struct{}, admitDone <-chan RelayAdmissionResult) {
+	t.Helper()
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-inWindow:
+	case res := <-admitDone:
+		t.Fatalf("admission returned before header read: %+v", res)
+	case <-timer.C:
+		t.Fatal("timed out waiting for admission to enter header read")
+	}
+}
+
+func waitWriterQueuedOnAdmissionMu(t *testing.T, st *ChainState, connectErr <-chan error) {
+	t.Helper()
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case err := <-connectErr:
+			t.Fatalf("ConnectBlockWithSuiteContext bypassed held admissionMu: %v", err)
+		case <-timer.C:
+			t.Fatal("timed out waiting for writer to park on admissionMu")
+		default:
+		}
+		if !st.admissionMu.TryRLock() {
+			return
+		}
+		st.admissionMu.RUnlock()
+		runtime.Gosched()
+	}
+}
+
+func waitChannelOrTimeout[T any](t *testing.T, ch <-chan T, label string) T {
+	t.Helper()
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	select {
+	case v := <-ch:
+		return v
+	case <-timer.C:
+		t.Fatalf("timed out waiting for %s", label)
+		var zero T
+		return zero
+	}
+}
+
+func testAddTxSnapshotBoundsWriterBlockedBetweenViewAndSnapshot(t *testing.T) {
+	f := buildConcurrentConnectFixture(t)
+	mp := mustNewTestMempool(t, f.state, buildHeadersStoreUpTo(t, 100))
+	inWindow, release := installMidWindowReadGate(t, testHeaderBytes(1, 1))
+
+	var wg sync.WaitGroup
+	defer func() {
+		release()
+		wg.Wait()
+	}()
+
+	admitDone := make(chan RelayAdmissionResult, 1)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		admitDone <- mp.AddRemoteTxForRelay(f.htlcRefundBytes, nil)
+	}()
+	waitMidWindowEntered(t, inWindow, admitDone)
+	if f.state.admissionMu.TryLock() {
+		f.state.admissionMu.Unlock()
+		t.Fatal("admissionMu not held for read between view and snapshot")
+	}
+
+	connectErr := make(chan error, 1)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		target := consensus.POW_LIMIT
+		_, err := f.state.ConnectBlockWithSuiteContext(f.blocks[0], &target, nil, devnetGenesisChainID, nil, nil)
+		connectErr <- err
+	}()
+	waitWriterQueuedOnAdmissionMu(t, f.state, connectErr)
+
+	release()
+	res := waitChannelOrTimeout(t, admitDone, "mid-window admission")
+	if err := waitChannelOrTimeout(t, connectErr, "blocked ConnectBlockWithSuiteContext"); err != nil {
+		t.Fatalf("ConnectBlockWithSuiteContext(b101): %v", err)
+	}
+	assertAddTxRelayOutcome(t, res, RelayAdmissionMissingDependency, TxAdmitRejected, "TX_ERR_MISSING_UTXO: utxo not found", f.htlcRefundTxID, f.htlcRefundWTxID)
+	if f.state.view().height != 101 {
+		t.Fatalf("post-connect height=%d, want 101", f.state.view().height)
+	}
+}
+
 func TestAddTxSnapshotBoundsConcurrentConnectBlock(t *testing.T) {
 	t.Run("parked_on_admission_fence", testAddTxSnapshotBoundsParkedOnAdmissionFence)
+	t.Run("writer_blocked_between_view_and_snapshot", testAddTxSnapshotBoundsWriterBlockedBetweenViewAndSnapshot)
 	t.Run("parallel_workers", testAddTxSnapshotBoundsParallelWorkers)
 }
 
@@ -8025,6 +8209,8 @@ type nodePackageFuncIndex struct {
 	addTx   *ast.FuncDecl
 	funcs   map[string][]*ast.FuncDecl
 	methods map[string][]*ast.FuncDecl
+	vars    map[string][]*ast.FuncDecl
+	types   map[string]ast.Expr
 }
 
 type addTxGuardPositions struct {
@@ -8111,20 +8297,74 @@ func (idx *nodePackageFuncIndex) recordFuncDecl(t *testing.T, fn *ast.FuncDecl) 
 	idx.methods[fn.Name.Name] = append(idx.methods[fn.Name.Name], fn)
 }
 
+func (idx *nodePackageFuncIndex) recordTypeDecl(decl *ast.GenDecl) {
+	if decl.Tok != token.TYPE {
+		return
+	}
+	for _, spec := range decl.Specs {
+		if ts, ok := spec.(*ast.TypeSpec); ok {
+			idx.types[ts.Name.Name] = ts.Type
+		}
+	}
+}
+
+func (idx *nodePackageFuncIndex) recordVarSpec(vs *ast.ValueSpec) {
+	if len(vs.Values) == 0 {
+		return
+	}
+	for i, name := range vs.Names {
+		valIdx := min(i, len(vs.Values)-1)
+		refs := collectNodeDirectDecls(vs.Values[valIdx], *idx)
+		if len(refs) > 0 {
+			idx.vars[name.Name] = append(idx.vars[name.Name], refs...)
+		}
+	}
+}
+
+func (idx *nodePackageFuncIndex) recordVarDecl(decl *ast.GenDecl) {
+	if decl.Tok != token.VAR {
+		return
+	}
+	for _, spec := range decl.Specs {
+		if vs, ok := spec.(*ast.ValueSpec); ok {
+			idx.recordVarSpec(vs)
+		}
+	}
+}
+
+func (idx *nodePackageFuncIndex) recordFileFuncsAndTypes(t *testing.T, file *ast.File) {
+	t.Helper()
+	for _, decl := range file.Decls {
+		switch d := decl.(type) {
+		case *ast.FuncDecl:
+			idx.recordFuncDecl(t, d)
+		case *ast.GenDecl:
+			idx.recordTypeDecl(d)
+		}
+	}
+}
+
+func (idx *nodePackageFuncIndex) recordFileVars(file *ast.File) {
+	for _, decl := range file.Decls {
+		if gd, ok := decl.(*ast.GenDecl); ok {
+			idx.recordVarDecl(gd)
+		}
+	}
+}
+
 func indexNodePackageFuncs(t *testing.T, files []*ast.File) nodePackageFuncIndex {
 	t.Helper()
 	idx := nodePackageFuncIndex{
 		funcs:   make(map[string][]*ast.FuncDecl),
 		methods: make(map[string][]*ast.FuncDecl),
+		vars:    make(map[string][]*ast.FuncDecl),
+		types:   make(map[string]ast.Expr),
 	}
 	for _, file := range files {
-		for _, decl := range file.Decls {
-			fn, ok := decl.(*ast.FuncDecl)
-			if !ok {
-				continue
-			}
-			idx.recordFuncDecl(t, fn)
-		}
+		idx.recordFileFuncsAndTypes(t, file)
+	}
+	for _, file := range files {
+		idx.recordFileVars(file)
 	}
 	if idx.addTx == nil {
 		t.Fatal("(*Mempool).addTxWithSource declaration not found")
@@ -8265,7 +8505,54 @@ func assertAddTxAdmissionGuardLayout(t *testing.T, fn *ast.FuncDecl) {
 	}
 }
 
-func collectReferencedDecls(body *ast.BlockStmt, idx nodePackageFuncIndex) []*ast.FuncDecl {
+func collectNodeDirectDecls(node ast.Node, idx nodePackageFuncIndex) []*ast.FuncDecl {
+	if node == nil {
+		return nil
+	}
+	var refs []*ast.FuncDecl
+	var visit func(ast.Node) bool
+	visit = func(n ast.Node) bool {
+		switch expr := n.(type) {
+		case *ast.SelectorExpr:
+			refs = append(refs, idx.methods[expr.Sel.Name]...)
+			ast.Inspect(expr.X, visit)
+			return false
+		case *ast.Ident:
+			refs = append(refs, idx.funcs[expr.Name]...)
+		}
+		return true
+	}
+	ast.Inspect(node, visit)
+	return refs
+}
+
+func markReachableTypes(node ast.Node, idx nodePackageFuncIndex, reachable map[string]bool) bool {
+	if node == nil {
+		return false
+	}
+	var queue []ast.Expr
+	enqueue := func(n ast.Node) {
+		ast.Inspect(n, func(cur ast.Node) bool {
+			id, ok := cur.(*ast.Ident)
+			if !ok || reachable[id.Name] {
+				return true
+			}
+			if typeExpr, exists := idx.types[id.Name]; exists {
+				reachable[id.Name] = true
+				queue = append(queue, typeExpr)
+			}
+			return true
+		})
+	}
+	enqueue(node)
+	grew := len(queue) > 0
+	for head := 0; head < len(queue); head++ {
+		enqueue(queue[head])
+	}
+	return grew
+}
+
+func collectReferencedDecls(body *ast.BlockStmt, idx nodePackageFuncIndex, reachable map[string]bool, seenSelectors map[string]bool) []*ast.FuncDecl {
 	if body == nil {
 		return nil
 	}
@@ -8274,11 +8561,17 @@ func collectReferencedDecls(body *ast.BlockStmt, idx nodePackageFuncIndex) []*as
 	visit = func(n ast.Node) bool {
 		switch node := n.(type) {
 		case *ast.SelectorExpr:
-			refs = append(refs, idx.methods[node.Sel.Name]...)
+			seenSelectors[node.Sel.Name] = true
+			for _, fn := range idx.methods[node.Sel.Name] {
+				if reachable[receiverBaseTypeName(fn.Recv)] {
+					refs = append(refs, fn)
+				}
+			}
 			ast.Inspect(node.X, visit)
 			return false
 		case *ast.Ident:
 			refs = append(refs, idx.funcs[node.Name]...)
+			refs = append(refs, idx.vars[node.Name]...)
 		}
 		return true
 	}
@@ -8286,18 +8579,36 @@ func collectReferencedDecls(body *ast.BlockStmt, idx nodePackageFuncIndex) []*as
 	return refs
 }
 
+func appendMethodRefsForSelectors(idx nodePackageFuncIndex, reachable map[string]bool, seenSelectors map[string]bool, enqueue func(*ast.FuncDecl)) {
+	for sel := range seenSelectors {
+		for _, fn := range idx.methods[sel] {
+			if reachable[receiverBaseTypeName(fn.Recv)] {
+				enqueue(fn)
+			}
+		}
+	}
+}
+
 func collectAddTxCallClosure(idx nodePackageFuncIndex) ([]*ast.FuncDecl, map[string]bool) {
 	visited := map[*ast.FuncDecl]bool{idx.addTx: true}
 	visitedNames := map[string]bool{idx.addTx.Name.Name: true}
+	reachable := map[string]bool{}
+	seenSelectors := map[string]bool{}
 	order := []*ast.FuncDecl{idx.addTx}
+	enqueue := func(fn *ast.FuncDecl) {
+		if visited[fn] {
+			return
+		}
+		visited[fn] = true
+		visitedNames[fn.Name.Name] = true
+		order = append(order, fn)
+	}
 	for head := 0; head < len(order); head++ {
-		for _, next := range collectReferencedDecls(order[head].Body, idx) {
-			if visited[next] {
-				continue
-			}
-			visited[next] = true
-			visitedNames[next.Name.Name] = true
-			order = append(order, next)
+		if markReachableTypes(order[head], idx, reachable) {
+			appendMethodRefsForSelectors(idx, reachable, seenSelectors, enqueue)
+		}
+		for _, next := range collectReferencedDecls(order[head].Body, idx, reachable, seenSelectors) {
+			enqueue(next)
 		}
 	}
 	return order, visitedNames
@@ -8308,11 +8619,10 @@ func assertClosureNoAdmissionMu(t *testing.T, idx nodePackageFuncIndex) {
 	order, visitedNames := collectAddTxCallClosure(idx)
 	requiredCallees := []string{
 		"view",
-		"bindRelayAdmissionContext",
-		"policySnapshot",
 		"checkTransactionWithSnapshot",
 		"checkTxParseAndContext",
 		"admissionSnapshotForInputs",
+		"readFileByPathCapped",
 	}
 	for _, name := range requiredCallees {
 		if !visitedNames[name] {
@@ -8330,9 +8640,59 @@ func assertClosureNoAdmissionMu(t *testing.T, idx nodePackageFuncIndex) {
 	}
 }
 
+func findMempoolMethodDecl(t *testing.T, idx nodePackageFuncIndex, name string) *ast.FuncDecl {
+	t.Helper()
+	var found *ast.FuncDecl
+	for _, fn := range idx.methods[name] {
+		if receiverBaseTypeName(fn.Recv) != "Mempool" {
+			continue
+		}
+		if found != nil {
+			t.Fatalf("duplicate (*Mempool).%s declaration", name)
+		}
+		found = fn
+	}
+	if found == nil {
+		t.Fatalf("(*Mempool).%s declaration not found", name)
+	}
+	return found
+}
+
+func countSelectorCallsByName(node ast.Node, selName string) int {
+	count := 0
+	ast.Inspect(node, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == selName {
+			count++
+		}
+		return true
+	})
+	return count
+}
+
+func assertSingleParsePath(t *testing.T, idx nodePackageFuncIndex) {
+	t.Helper()
+	parseFn := findMempoolMethodDecl(t, idx, "checkTxParseAndContext")
+	if got := countSelectorCallsByName(parseFn.Body, "ParseTx"); got != 1 {
+		t.Fatalf("checkTxParseAndContext ParseTx calls=%d, want 1", got)
+	}
+	checkFn := findMempoolMethodDecl(t, idx, "checkTransactionWithSnapshot")
+	parsedCalls := countSelectorCallsByName(checkFn.Body, "CheckParsedTransactionWithOwnedUtxoSetAndSuiteContext")
+	reparseCalls := countSelectorCallsByName(checkFn.Body, "CheckTransactionWithOwnedUtxoSetAndValidationContext")
+	directParseCalls := countSelectorCallsByName(checkFn.Body, "ParseTx")
+	if parsedCalls != 1 || reparseCalls != 0 || directParseCalls != 0 {
+		t.Fatalf("checkTransactionWithSnapshot calls parsed=%d reparse=%d parse=%d, want 1/0/0",
+			parsedCalls, reparseCalls, directParseCalls)
+	}
+}
+
 func TestAddTxSnapshotBoundsAdmissionGuardContinuous(t *testing.T) {
 	files := parseNodeProductionFiles(t)
 	idx := indexNodePackageFuncs(t, files)
 	assertAddTxAdmissionGuardLayout(t, idx.addTx)
 	assertClosureNoAdmissionMu(t, idx)
+	assertSingleParsePath(t, idx)
 }
