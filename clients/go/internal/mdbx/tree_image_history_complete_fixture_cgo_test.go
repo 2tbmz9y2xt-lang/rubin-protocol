@@ -117,6 +117,41 @@ func thcSeedUnrelatedSharedPair(t *testing.T, s *Store) {
 	mustEnvironment(t, FixtureSeedRawRow(s, 4, bytes.Clone(hUnref[:]), body))
 }
 
+func thcNewSeededPrunedTag4Base(t *testing.T, dbID [32]byte) thcTag4Base {
+	t.Helper()
+	_, genHash := thcGenesisHeader()
+	recs := thcTag4PrunedRecords(t, dbID, 0x22, []bool{true}, true)
+	if !bytes.Equal(recs[5].rows[0].key, genHash[:]) {
+		t.Fatalf("PRUNED genesis header key = %x, want %x", recs[5].rows[0].key, genHash[:])
+	}
+	hdrRow := recs[5].rows[0]
+	extra := append(thcQuartetMuts(recs[4].rows), Mutation{
+		DBI: hdrRow.dbi, Key: hdrRow.key, AfterKind: AfterLiteral, Literal: hdrRow.literal,
+	})
+	s, path, o, oldRaw := thcSeedStore(t, StorageProfilePrunedV1, []byte{1}, nil, extra)
+	newRaw := thcAuthRaw(t, StorageProfilePrunedV1, TreeProgressCompleteV1, []byte{2}, nil)
+	utxoKey3, err := UTXOKey(3, [32]byte{1}, 0)
+	mustEnvironment(t, err)
+	utxoKey4, err := UTXOKey(4, [32]byte{1}, 0)
+	mustEnvironment(t, err)
+	utxoVal, err := (UTXOValue{Value: 10, CreationHeight: 1, CovenantData: make([]byte, 69)}).Encode()
+	mustEnvironment(t, err)
+	leafID := TreeNodeIDV1{Kind: TreeNodeLeafV1, Depth: 288, RoutingKey: [36]byte{1}}
+	leafKey3, err := TreeNodeKey(3, leafID)
+	mustEnvironment(t, err)
+	leafKey4, err := TreeNodeKey(4, leafID)
+	mustEnvironment(t, err)
+	b := thcTag4Base{
+		s: s, path: path, o: o, oldRaw: bytes.Clone(oldRaw), newRaw: bytes.Clone(newRaw),
+		recs: recs, limit: uint64(len(recs)),
+		utxoKeys: [2][]byte{utxoKey3, utxoKey4}, utxoVal: utxoVal,
+		leafKeys: [2][]byte{leafKey3, leafKey4}, leafVal: bytes.Repeat([]byte{0x41}, 32),
+		populated: true, profile: StorageProfilePrunedV1,
+	}
+	thcPopulateTag4Base(t, &b)
+	return b
+}
+
 func thcTipDriftRun(t *testing.T, s *Store, o *OperationReservationOwner, driftKey, driftVal []byte, mode uint32, rank uint8, key []byte, tag uint8, newRaw []byte, recs []treeImageRecordLaw, withDrift, absent bool) (tiOutcome, fixtureLargeEvidence) {
 	t.Helper()
 	var out tiOutcome
@@ -443,6 +478,15 @@ func TestTreeImageHistoryCompleteFixtureWriteStages(t *testing.T) {
 				},
 				4,
 				func(b *thcTag4Base) []byte { return bytes.Clone(b.archiveHsh[:]) },
+			},
+			{
+				"extra maxKey 0xff-filled writer CURRENT rank 1 key precedes LAG rank 1 key EIO",
+				nil,
+				func(sec *treeSectionV1, b *thcTag4Base) error {
+					return sec.writeImageTargetV1(dbis[1], bytes.Clone(ffMax), bytes.Clone(b.utxoVal), false, true)
+				},
+				1,
+				func(b *thcTag4Base) []byte { return bytes.Clone(b.utxoKeys[1]) },
 			},
 			{
 				"extra maxKey 0xff-filled writer ARCHIVE CURRENT rank 2 key precedes ARCHIVE rank 4 body EIO",
@@ -959,8 +1003,12 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 						sd0.OldGets[2] != 2*tc.passes || sd0.OldGets[7] != 2*tc.passes {
 						t.Fatalf("ARCHIVE shared/index counts = %+v, want shared=%d pulls=%d gets=%d", sd0, tc.passes, 4*tc.passes, 2*tc.passes)
 					}
-				} else if sd0.OldGets[4] != 0 || sd0.OldPulls[4] != 0 {
-					t.Fatalf("PRUNED accessed rank 4 body: OldGets[4]=%d OldPulls[4]=%d, want (0, 0)", sd0.OldGets[4], sd0.OldPulls[4])
+				} else {
+					got := [7]uint64{sd0.OldPulls[2], sd0.OldPulls[7], sd0.OldGets[2], sd0.OldGets[7], sd0.OldGets[3], sd0.OldGets[4], sd0.OldPulls[4]}
+					want := [7]uint64{2, 2, 2 + 2*tc.passes, 2 + 2*tc.passes, 1 + tc.passes, 0, 0}
+					if got != want {
+						t.Fatalf("PRUNED scoped counts (pulls2,pulls7,gets2,gets7,gets3,gets4,pulls4) = %v, want %v", got, want)
+					}
 				}
 			})
 		}
@@ -969,25 +1017,25 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 	t.Run("Tag 4 PRUNED performs zero rank 4 body gets on crossing and writer paths at genesis hash", func(t *testing.T) {
 		genHdr, genHash := thcGenesisHeader()
 
-		bCross := thcNewTag4Base(t, StorageProfilePrunedV1, true)
-		if !bytes.Equal(bCross.recs[5].rows[0].key, genHash[:]) {
-			t.Fatalf("PRUNED genesis header key = %x, want %x", bCross.recs[5].rows[0].key, genHash[:])
-		}
+		bCross := thcNewSeededPrunedTag4Base(t, dbID)
 		var outCross tiOutcome
+		var sdCross SelectedDamageEvidence
+		var sdCrossErr error
 		evCross, errCross := fixtureLargeFault(bCross.s, 8, 4, bytes.Clone(genHash[:]), func() {
-			outCross = thcRunImage(bCross.s, bCross.o, 4, bCross.newRaw, bCross.limit, bCross.recs, nil)
+			sdCross, sdCrossErr = FixtureSelectedDamage(bCross.s, bCross.o, SelectedDamageProbeOnly, 0, []byte{2}, func() {
+				outCross = thcRunImage(bCross.s, bCross.o, 4, bCross.newRaw, bCross.limit, bCross.recs, nil)
+			})
 		})
 		_ = thcAssertCommitErr(t, outCross.r, CommitTruthNew, false)
 		thcAssertConsumedSentinel(t, bCross.s, bCross.o, CommitTruthNew, outCross.r.err)
-		mustEnvironment(t, errCross)
-		if evCross.gets != 0 || evCross.commits != 1 {
-			t.Fatalf("PRUNED crossing rank 4 genesis evidence = %+v, want (gets=0, commits=1)", evCross)
+		mustEnvironment(t, errors.Join(errCross, sdCrossErr))
+		gotCross := [9]uint64{uint64(evCross.gets), uint64(evCross.commits), sdCross.OldGets[4], sdCross.OldPulls[4], sdCross.OldPulls[2], sdCross.OldPulls[7], sdCross.OldGets[2], sdCross.OldGets[7], sdCross.OldGets[3]}
+		wantCross := [9]uint64{0, 1, 0, 0, 4, 4, 2, 2, 1}
+		if gotCross != wantCross {
+			t.Fatalf("PRUNED crossing rank 4 genesis evidence (gets,commits,oldGets4,oldPulls4,oldPulls2,oldPulls7,oldGets2,oldGets7,oldGets3) = %v, want %v", gotCross, wantCross)
 		}
 
-		bWrite := thcNewTag4Base(t, StorageProfilePrunedV1, true)
-		if !bytes.Equal(bWrite.recs[5].rows[0].key, genHash[:]) {
-			t.Fatalf("PRUNED genesis header key = %x, want %x", bWrite.recs[5].rows[0].key, genHash[:])
-		}
+		bWrite := thcNewSeededPrunedTag4Base(t, dbID)
 		mustEnvironment(t, FixtureSeedRawRow(bWrite.s, 4, bytes.Clone(genHash[:]), thcBodyForHeader(genHdr, 64)))
 		var outWrite tiOutcome
 		var sdEv SelectedDamageEvidence
@@ -1001,8 +1049,10 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 		mustEnvironment(t, outWrite.r.err)
 		thcAssertOpenSentinel(t, bWrite.s, bWrite.o)
 		mustEnvironment(t, errors.Join(largeErr, sdErr))
-		if evWrite.gets != 0 || sdEv.OldGets[4] != 0 || sdEv.OldPulls[4] != 0 {
-			t.Fatalf("PRUNED writer rank 4 genesis evidence = (writeGets=%d, oldGets=%d, oldPulls=%d), want (0, 0, 0)", evWrite.gets, sdEv.OldGets[4], sdEv.OldPulls[4])
+		gotWrite := [8]uint64{uint64(evWrite.gets), sdEv.OldGets[4], sdEv.OldPulls[4], sdEv.OldPulls[2], sdEv.OldPulls[7], sdEv.OldGets[2], sdEv.OldGets[7], sdEv.OldGets[3]}
+		wantWrite := [8]uint64{0, 0, 0, 4, 4, 2, 2, 1}
+		if gotWrite != wantWrite {
+			t.Fatalf("PRUNED writer rank 4 genesis evidence (writeGets,oldGets4,oldPulls4,oldPulls2,oldPulls7,oldGets2,oldGets7,oldGets3) = %v, want %v", gotWrite, wantWrite)
 		}
 	})
 
