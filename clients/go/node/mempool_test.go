@@ -7,7 +7,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"math"
+	"os"
 	"reflect"
 	"slices"
 	"sort"
@@ -7901,4 +7905,320 @@ func testAddTxSnapshotBoundsParallelWorkers(t *testing.T) {
 func TestAddTxSnapshotBoundsConcurrentConnectBlock(t *testing.T) {
 	t.Run("parked_on_admission_fence", testAddTxSnapshotBoundsParkedOnAdmissionFence)
 	t.Run("parallel_workers", testAddTxSnapshotBoundsParallelWorkers)
+}
+
+type nodePackageFuncIndex struct {
+	addTx   *ast.FuncDecl
+	funcs   map[string][]*ast.FuncDecl
+	methods map[string][]*ast.FuncDecl
+}
+
+type addTxGuardPositions struct {
+	guardIdx   int
+	guardCount int
+	deferIdx   int
+	deferCount int
+	viewIdx    int
+	viewCount  int
+	checkIdx   int
+	checkCount int
+}
+
+func isNodeProductionFile(entry os.DirEntry) bool {
+	if entry.IsDir() {
+		return false
+	}
+	name := entry.Name()
+	return strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go")
+}
+
+func parseNodeProductionFiles(t *testing.T) []*ast.File {
+	t.Helper()
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("read node package directory: %v", err)
+	}
+	fset := token.NewFileSet()
+	var files []*ast.File
+	for _, entry := range entries {
+		if !isNodeProductionFile(entry) {
+			continue
+		}
+		name := entry.Name()
+		file, err := parser.ParseFile(fset, name, nil, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		if file.Name.Name != "node" {
+			t.Fatalf("file %s declares package %q, want node", name, file.Name.Name)
+		}
+		files = append(files, file)
+	}
+	return files
+}
+
+func receiverBaseTypeName(recv *ast.FieldList) string {
+	if recv == nil || len(recv.List) == 0 {
+		return ""
+	}
+	expr := recv.List[0].Type
+	if star, ok := expr.(*ast.StarExpr); ok {
+		expr = star.X
+	}
+	if id, ok := expr.(*ast.Ident); ok {
+		return id.Name
+	}
+	return ""
+}
+
+func receiverVarName(recv *ast.FieldList) string {
+	if recv == nil || len(recv.List) == 0 || len(recv.List[0].Names) == 0 {
+		return ""
+	}
+	return recv.List[0].Names[0].Name
+}
+
+func (idx *nodePackageFuncIndex) recordFuncDecl(t *testing.T, fn *ast.FuncDecl) {
+	t.Helper()
+	recvType := receiverBaseTypeName(fn.Recv)
+	if recvType == "admissionMutex" {
+		return
+	}
+	if recvType == "Mempool" && fn.Name.Name == "addTxWithSource" {
+		if idx.addTx != nil {
+			t.Fatal("duplicate (*Mempool).addTxWithSource declaration")
+		}
+		idx.addTx = fn
+	}
+	if recvType == "" {
+		idx.funcs[fn.Name.Name] = append(idx.funcs[fn.Name.Name], fn)
+		return
+	}
+	idx.methods[fn.Name.Name] = append(idx.methods[fn.Name.Name], fn)
+}
+
+func indexNodePackageFuncs(t *testing.T, files []*ast.File) nodePackageFuncIndex {
+	t.Helper()
+	idx := nodePackageFuncIndex{
+		funcs:   make(map[string][]*ast.FuncDecl),
+		methods: make(map[string][]*ast.FuncDecl),
+	}
+	for _, file := range files {
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok {
+				continue
+			}
+			idx.recordFuncDecl(t, fn)
+		}
+	}
+	if idx.addTx == nil {
+		t.Fatal("(*Mempool).addTxWithSource declaration not found")
+	}
+	return idx
+}
+
+func selectorChain(expr ast.Expr) []string {
+	var parts []string
+	for {
+		sel, ok := expr.(*ast.SelectorExpr)
+		if !ok {
+			break
+		}
+		parts = append(parts, sel.Sel.Name)
+		expr = sel.X
+	}
+	id, ok := expr.(*ast.Ident)
+	if !ok {
+		return nil
+	}
+	parts = append(parts, id.Name)
+	slices.Reverse(parts)
+	return parts
+}
+
+func isCallWithSelector(call *ast.CallExpr, want []string, zeroArgs bool) bool {
+	if call == nil || (zeroArgs && len(call.Args) != 0) {
+		return false
+	}
+	return slices.Equal(selectorChain(call.Fun), want)
+}
+
+func isNegatedZeroArgCall(expr ast.Expr, want []string) bool {
+	unary, ok := expr.(*ast.UnaryExpr)
+	if !ok || unary.Op != token.NOT {
+		return false
+	}
+	call, ok := unary.X.(*ast.CallExpr)
+	return ok && isCallWithSelector(call, want, true)
+}
+
+func isAdmissionGuardIf(stmt ast.Stmt, recvName string) bool {
+	ifStmt, ok := stmt.(*ast.IfStmt)
+	if !ok || ifStmt.Init != nil || ifStmt.Else != nil || len(ifStmt.Body.List) == 0 {
+		return false
+	}
+	if !isNegatedZeroArgCall(ifStmt.Cond, []string{recvName, "chainState", "admissionMu", "RLockUnlessTerminal"}) {
+		return false
+	}
+	_, endsReturn := ifStmt.Body.List[len(ifStmt.Body.List)-1].(*ast.ReturnStmt)
+	return endsReturn
+}
+
+func isAdmissionGuardDefer(stmt ast.Stmt, recvName string) bool {
+	deferStmt, ok := stmt.(*ast.DeferStmt)
+	if !ok {
+		return false
+	}
+	return isCallWithSelector(deferStmt.Call, []string{recvName, "chainState", "admissionMu", "RUnlock"}, true)
+}
+
+func stmtContainsSelectorCall(stmt ast.Stmt, want []string, zeroArgs bool) bool {
+	found := false
+	ast.Inspect(stmt, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		if call, ok := n.(*ast.CallExpr); ok && isCallWithSelector(call, want, zeroArgs) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func countAdmissionMuIdents(node ast.Node) int {
+	count := 0
+	ast.Inspect(node, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok && (id.Name == "admissionMu" || id.Name == "admissionMutex") {
+			count++
+		}
+		return true
+	})
+	return count
+}
+
+func scanAddTxGuardPositions(stmts []ast.Stmt, recvName string) addTxGuardPositions {
+	pos := addTxGuardPositions{guardIdx: -1, deferIdx: -1, viewIdx: -1, checkIdx: -1}
+	viewSel := []string{recvName, "chainState", "view"}
+	checkSel := []string{recvName, "checkTransactionWithSnapshot"}
+	for i, stmt := range stmts {
+		if isAdmissionGuardIf(stmt, recvName) {
+			pos.guardIdx = i
+			pos.guardCount++
+		}
+		if isAdmissionGuardDefer(stmt, recvName) {
+			pos.deferIdx = i
+			pos.deferCount++
+		}
+		if stmtContainsSelectorCall(stmt, viewSel, true) {
+			pos.viewIdx = i
+			pos.viewCount++
+		}
+		if stmtContainsSelectorCall(stmt, checkSel, false) {
+			pos.checkIdx = i
+			pos.checkCount++
+		}
+	}
+	return pos
+}
+
+func assertAddTxGuardCounts(t *testing.T, pos addTxGuardPositions) {
+	t.Helper()
+	if pos.guardCount != 1 || pos.deferCount != 1 {
+		t.Fatalf("addTxWithSource guardCount=%d deferCount=%d, want 1/1", pos.guardCount, pos.deferCount)
+	}
+	if pos.viewCount != 1 || pos.checkCount != 1 {
+		t.Fatalf("addTxWithSource viewCount=%d checkCount=%d, want 1/1", pos.viewCount, pos.checkCount)
+	}
+}
+
+func assertAddTxAdmissionGuardLayout(t *testing.T, fn *ast.FuncDecl) {
+	t.Helper()
+	recvName := receiverVarName(fn.Recv)
+	if fn.Body == nil || recvName == "" {
+		t.Fatal("(*Mempool).addTxWithSource missing receiver name or body")
+	}
+	pos := scanAddTxGuardPositions(fn.Body.List, recvName)
+	assertAddTxGuardCounts(t, pos)
+	if pos.deferIdx != pos.guardIdx+1 || pos.deferIdx >= pos.viewIdx || pos.viewIdx >= pos.checkIdx {
+		t.Fatalf("addTxWithSource statement order guard=%d defer=%d view=%d check=%d violates continuous guard layout",
+			pos.guardIdx, pos.deferIdx, pos.viewIdx, pos.checkIdx)
+	}
+	if got := countAdmissionMuIdents(fn); got != 2 {
+		t.Fatalf("addTxWithSource references admissionMu/admissionMutex %d times, want 2", got)
+	}
+}
+
+func collectReferencedDecls(body *ast.BlockStmt, idx nodePackageFuncIndex) []*ast.FuncDecl {
+	if body == nil {
+		return nil
+	}
+	var refs []*ast.FuncDecl
+	var visit func(ast.Node) bool
+	visit = func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.SelectorExpr:
+			refs = append(refs, idx.methods[node.Sel.Name]...)
+			ast.Inspect(node.X, visit)
+			return false
+		case *ast.Ident:
+			refs = append(refs, idx.funcs[node.Name]...)
+		}
+		return true
+	}
+	ast.Inspect(body, visit)
+	return refs
+}
+
+func collectAddTxCallClosure(idx nodePackageFuncIndex) ([]*ast.FuncDecl, map[string]bool) {
+	visited := map[*ast.FuncDecl]bool{idx.addTx: true}
+	visitedNames := map[string]bool{idx.addTx.Name.Name: true}
+	order := []*ast.FuncDecl{idx.addTx}
+	for head := 0; head < len(order); head++ {
+		for _, next := range collectReferencedDecls(order[head].Body, idx) {
+			if visited[next] {
+				continue
+			}
+			visited[next] = true
+			visitedNames[next.Name.Name] = true
+			order = append(order, next)
+		}
+	}
+	return order, visitedNames
+}
+
+func assertClosureNoAdmissionMu(t *testing.T, idx nodePackageFuncIndex) {
+	t.Helper()
+	order, visitedNames := collectAddTxCallClosure(idx)
+	requiredCallees := []string{
+		"view",
+		"bindRelayAdmissionContext",
+		"policySnapshot",
+		"checkTransactionWithSnapshot",
+		"checkTxParseAndContext",
+		"admissionSnapshotForInputs",
+	}
+	for _, name := range requiredCallees {
+		if !visitedNames[name] {
+			t.Fatalf("addTxWithSource call closure did not visit expected callee %q", name)
+		}
+	}
+	for _, decl := range order {
+		if decl == idx.addTx {
+			continue
+		}
+		if count := countAdmissionMuIdents(decl); count > 0 {
+			t.Fatalf("callee %s in addTxWithSource closure references admissionMu/admissionMutex (%d occurrences)",
+				decl.Name.Name, count)
+		}
+	}
+}
+
+func TestAddTxSnapshotBoundsAdmissionGuardContinuous(t *testing.T) {
+	files := parseNodeProductionFiles(t)
+	idx := indexNodePackageFuncs(t, files)
+	assertAddTxAdmissionGuardLayout(t, idx.addTx)
+	assertClosureNoAdmissionMu(t, idx)
 }
