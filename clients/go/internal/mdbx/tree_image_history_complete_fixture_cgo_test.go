@@ -94,6 +94,173 @@ func thcAssertCommitErr(t *testing.T, res tsResult, wantTruth CommitTruth, wantR
 	return ce
 }
 
+// thcAssertTag3ZeroPrefixCounts checks exact native transaction, GET, pull, and total call counts for Tag 3.
+func thcAssertTag3ZeroPrefixCounts(t *testing.T, commitFault bool, state storeState, obs PairReadObservation, sdEv SelectedDamageEvidence, largeEv fixtureLargeEvidence, calls uint32) {
+	t.Helper()
+	type counts struct {
+		txns     [6]uint64
+		state    storeState
+		io       [4]uint64
+		node     [2]uint64
+		oldGets  [8]uint64
+		oldPulls [8]uint64
+	}
+	got := counts{
+		txns:     [6]uint64{sdEv.BeginOld, sdEv.BeginWrite, sdEv.BeginRead, sdEv.Commits, uint64(largeEv.commits), uint64(largeEv.aborts)},
+		state:    state,
+		io:       [4]uint64{obs.Gets, obs.Writes, sdEv.Deletes, sdEv.ReadGets},
+		node:     [2]uint64{sdEv.NodeGets, sdEv.NodePulls},
+		oldGets:  sdEv.OldGets,
+		oldPulls: sdEv.OldPulls,
+	}
+	want := counts{
+		txns:    [6]uint64{1, 1, 0, 1, 0, 1},
+		state:   storeOPEN,
+		io:      [4]uint64{40, 8, 1, 0},
+		oldGets: [8]uint64{5, 0, 4, 2, 2, 0, 0, 4},
+	}
+	nonPrefixCalls := sdEv.BeginOld + sdEv.BeginWrite + sdEv.Commits + uint64(largeEv.aborts) + obs.Gets + obs.Writes
+	if commitFault {
+		want = counts{
+			txns:    [6]uint64{1, 1, 1, 0, 1, 1},
+			state:   storeCLOSED,
+			io:      [4]uint64{63, 8, 1, 15},
+			oldGets: [8]uint64{7, 0, 6, 3, 3, 0, 0, 6},
+		}
+		// Consumed CommitError closes the MDBX environment once via mdbx_env_close_ex.
+		nonPrefixCalls = sdEv.BeginOld + sdEv.BeginWrite + 2*sdEv.BeginRead + uint64(largeEv.commits) + uint64(largeEv.aborts) + 1 + obs.Gets + obs.Writes
+	}
+	if got != want {
+		t.Fatalf("tag 3 crossing=%v counts = %+v, want %+v", commitFault, got, want)
+	}
+	if uint64(calls) != nonPrefixCalls {
+		t.Fatalf("tag 3 crossing=%v native calls = %d, non-prefix = %d (prefix calls = %d)", commitFault, calls, nonPrefixCalls, int64(calls)-int64(nonPrefixCalls))
+	}
+}
+
+// thcAssertPreFinalNativeCounts checks exact pre-final write, transaction, GET, pull, and non-prefix call counts.
+func thcAssertPreFinalNativeCounts(t *testing.T, state storeState, obs PairReadObservation, sdEv SelectedDamageEvidence, largeEv fixtureLargeEvidence, calls uint32) {
+	t.Helper()
+	if obs.Writes != 5 || sdEv.Deletes != 1 {
+		t.Fatalf("write pass did not complete Authority 0x02 tail before final verification: obs=%+v sd=%+v", obs, sdEv)
+	}
+	type counts struct {
+		txns     [5]uint64
+		state    storeState
+		gets     [4]uint64
+		oldGets  [8]uint64
+		oldPulls [8]uint64
+	}
+	got := counts{
+		txns:     [5]uint64{sdEv.BeginOld, sdEv.BeginWrite, uint64(largeEv.aborts), sdEv.Commits, sdEv.BeginRead},
+		state:    state,
+		gets:     [4]uint64{obs.Gets, sdEv.NodeGets, sdEv.ReadGets, sdEv.NodePulls},
+		oldGets:  sdEv.OldGets,
+		oldPulls: sdEv.OldPulls,
+	}
+	want := counts{
+		txns:    [5]uint64{1, 1, 1, 0, 0},
+		state:   storeCLOSED,
+		gets:    [4]uint64{23, 0, 0, 0},
+		oldGets: [8]uint64{12},
+	}
+	if got != want {
+		t.Fatalf("pre-final native counts = %+v, want %+v", got, want)
+	}
+	// Consumed abort also closes the MDBX environment once via mdbx_env_close_ex.
+	nonPrefixCalls := sdEv.BeginOld + 2*sdEv.BeginWrite + uint64(largeEv.aborts) + 1 + obs.Gets + obs.Writes
+	if uint64(calls) != nonPrefixCalls {
+		t.Fatalf("pre-final native calls = %d, non-prefix = %d (prefix calls = %d)", calls, nonPrefixCalls, int64(calls)-int64(nonPrefixCalls))
+	}
+}
+
+// thcSeedSecondOrderedArchiveQuartet seeds a second ARCHIVE quartet and shared header/body and returns the two hashes in ascending byte order.
+func thcSeedSecondOrderedArchiveQuartet(t *testing.T, b *thcTag4Base) ([32]byte, [32]byte) {
+	t.Helper()
+	hdr2, h2 := thcHeaderAndHash(0x23)
+	body2 := thcBodyForHeader(hdr2, 64)
+	if h2 == b.archiveHsh {
+		t.Fatal("second ARCHIVE block hash collided with base hash")
+	}
+	r2Val := thcRank2ValWith(h2, b.archiveHsh, thcWork(2))
+	mustEnvironment(t, FixtureSeedRawRow(b.s, 2, thcRank2Key(3, 2), r2Val))
+	mustEnvironment(t, FixtureSeedRawRow(b.s, 2, thcRank2Key(4, 2), r2Val))
+	mustEnvironment(t, FixtureSeedRawRow(b.s, 7, thcRank7Key(3, h2), thcHeightVal(2)))
+	mustEnvironment(t, FixtureSeedRawRow(b.s, 7, thcRank7Key(4, h2), thcHeightVal(2)))
+	mustEnvironment(t, FixtureSeedRawRow(b.s, 3, h2[:], hdr2))
+	mustEnvironment(t, FixtureSeedRawRow(b.s, 4, h2[:], body2))
+	firstHash, secondHash := b.archiveHsh, h2
+	if bytes.Compare(secondHash[:], firstHash[:]) < 0 {
+		firstHash, secondHash = secondHash, firstHash
+	}
+	return firstHash, secondHash
+}
+
+type thcMissingRank7Trace struct {
+	firstRank3, firstRank4   int
+	skippedFirst             int
+	secondRank3, secondRank4 int
+	firstBeforeSkip          bool
+	skipBeforeSecond         bool
+}
+
+func (tr *thcMissingRank7Trace) recordSkip() {
+	if tr.firstRank3 == 1 && tr.firstRank4 == 1 && tr.skippedFirst == 0 {
+		tr.firstBeforeSkip = true
+	}
+	tr.skippedFirst++
+}
+
+func (tr *thcMissingRank7Trace) wrapNext(curPrefix []byte, firstHash [32]byte, base treeImageMergeNextV1) treeImageMergeNextV1 {
+	return func(rank uint8, prefix, seek []byte, limit uint64) ([]byte, bool, error) {
+		k, ok, err := base(rank, prefix, seek, limit)
+		if err != nil || !ok || rank != 7 || !bytes.Equal(prefix, curPrefix) {
+			return k, ok, err
+		}
+		if len(k) == 40 && bytes.Equal(k[8:], firstHash[:]) {
+			tr.recordSkip()
+			return base(rank, prefix, append(bytes.Clone(k), 0), limit)
+		}
+		return k, ok, err
+	}
+}
+
+func (tr *thcMissingRank7Trace) noteFirst(rank uint8) {
+	if rank == 3 {
+		tr.firstRank3++
+	} else if rank == 4 {
+		tr.firstRank4++
+	}
+}
+
+func (tr *thcMissingRank7Trace) noteSecond(rank uint8, withRank4IO bool) error {
+	if rank == 3 {
+		if tr.skippedFirst == 1 && tr.secondRank3 == 0 {
+			tr.skipBeforeSecond = true
+		}
+		tr.secondRank3++
+	} else if rank == 4 {
+		tr.secondRank4++
+		if withRank4IO {
+			return nativeError(operationUpdate, codeEIO)
+		}
+	}
+	return nil
+}
+
+func (tr *thcMissingRank7Trace) wrapOldEqual(firstHash, secondHash [32]byte, withRank4IO bool, base func(DBI, []byte, uint64) (bool, error)) func(DBI, []byte, uint64) (bool, error) {
+	return func(dbi DBI, key []byte, limit uint64) (bool, error) {
+		if bytes.Equal(key, firstHash[:]) {
+			tr.noteFirst(dbi.Rank)
+		} else if bytes.Equal(key, secondHash[:]) {
+			if err := tr.noteSecond(dbi.Rank, withRank4IO); err != nil {
+				return false, err
+			}
+		}
+		return base(dbi, key, limit)
+	}
+}
+
 func thcSeedUnrelatedGeneration(t *testing.T, s *Store) {
 	t.Helper()
 	utxoKey, err := UTXOKey(99, [32]byte{0xee}, 0)
@@ -682,6 +849,7 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 	t.Run("Tag 3 performs zero rank 2 or rank 7 range reads across prewrite, final verify, and crossing readback", func(t *testing.T) {
 		type readSignature struct {
 			obs   PairReadObservation
+			sd    SelectedDamageEvidence
 			calls uint32
 		}
 		extraMuts := func() []Mutation {
@@ -706,21 +874,31 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 			var out tiOutcome
 			var obs PairReadObservation
 			var obsErr error
+			var sdEv SelectedDamageEvidence
+			var sdErr error
 			var calls uint32
-			_, largeErr := fixtureLargeFault(s, mode, 8, []byte{99}, func() {
-				obs, obsErr = FixturePairReadObservation(s, nil, func() {
-					out = thcRunImage(s, o, 3, newRaw, 8, recs, nil)
+			largeEv, largeErr := fixtureLargeFault(s, mode, 8, []byte{99}, func() {
+				sdEv, sdErr = FixtureSelectedDamage(s, o, SelectedDamageProbeOnly, 0, []byte{2}, func() {
+					obs, obsErr = FixturePairReadObservation(s, nil, func() {
+						out = thcRunImage(s, o, 3, newRaw, 8, recs, nil)
+					})
 				})
 				calls = fixtureLargeNativeCalls()
 			})
-			mustEnvironment(t, errors.Join(largeErr, obsErr))
 			if commitFault {
-				thcAssertCommitNew(t, out.r)
+				_ = thcAssertCommitErr(t, out.r, CommitTruthNew, false)
+				thcAssertConsumedSentinel(t, s, o, CommitTruthNew, out.r.err)
 			} else {
 				out.r.tuple(t, CommitTruthNew, UpdateStageCommitMayHaveCrossed, -1)
 				mustEnvironment(t, out.r.err)
+				thcAssertOpenSentinel(t, s, o)
 			}
-			return readSignature{obs: obs, calls: calls}
+			if out.live != 0 {
+				t.Fatalf("tag 3 crossing=%v live = %d, want 0", commitFault, out.live)
+			}
+			mustEnvironment(t, errors.Join(largeErr, sdErr, obsErr))
+			thcAssertTag3ZeroPrefixCounts(t, commitFault, s.state, obs, sdEv, largeEv, calls)
+			return readSignature{obs: obs, sd: sdEv, calls: calls}
 		}
 		for _, crossing := range []bool{false, true} {
 			sig0 := measure(crossing, false)
@@ -739,11 +917,15 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 			ev, err := fixtureLargeFault(s, probe.mode, probe.rank, thcMetaKey(0x10, 99), func() {
 				out = thcRunImage(s, o, 3, newRaw, 8, recs, nil)
 			})
+			_ = thcAssertCommitErr(t, out.r, CommitTruthNew, false)
+			thcAssertConsumedSentinel(t, s, o, CommitTruthNew, out.r.err)
+			if out.live != 0 {
+				t.Fatalf("tag 3 mode %d rank %d live = %d, want 0", probe.mode, probe.rank, out.live)
+			}
 			mustEnvironment(t, err)
 			if ev.gets != 0 {
 				t.Fatalf("tag 3 mode %d rank %d prefix gets = %d, want 0", probe.mode, probe.rank, ev.gets)
 			}
-			thcAssertCommitNew(t, out.r)
 		}
 	})
 
@@ -794,21 +976,7 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 				t.Fatalf("pre-final stop diagnostics = (pass=%d, live=%d), want (4, 0)", pass, out.live)
 			}
 			mustEnvironment(t, errors.Join(largeErr, sdErr, obsErr))
-			if obs.Writes != 5 || sdEv.Deletes != 1 {
-				t.Fatalf("write pass did not complete Authority 0x02 tail before final verification: obs=%+v sd=%+v", obs, sdEv)
-			}
-			if sdEv.BeginOld != 1 || sdEv.BeginWrite != 1 || largeEv.aborts != 1 || sdEv.Commits != 0 || sdEv.BeginRead != 0 || b.s.state != storeCLOSED {
-				t.Fatalf("pre-final native txn counts = (sd=%+v, large=%+v, state=%s), want (old=1,write=1,oldAbort=1,commits=0,read=0,closed)", sdEv, largeEv, b.s.state)
-			}
-			// Consumed abort also closes the MDBX environment once via mdbx_env_close_ex.
-			nonPrefixCalls := sdEv.BeginOld + 2*sdEv.BeginWrite + uint64(largeEv.aborts) + 1 + obs.Gets + obs.Writes
-			if uint64(calls) != nonPrefixCalls {
-				t.Fatalf("pre-final native calls = %d, non-prefix = %d (prefix calls = %d)", calls, nonPrefixCalls, int64(calls)-int64(nonPrefixCalls))
-			}
-			if sdEv.OldPulls[1] != 0 || sdEv.NodePulls != 0 || sdEv.OldPulls[2] != 0 || sdEv.OldPulls[7] != 0 ||
-				sdEv.OldGets[1] != 0 || sdEv.NodeGets != 0 || sdEv.OldGets[2] != 0 || sdEv.OldGets[3] != 0 || sdEv.OldGets[4] != 0 || sdEv.OldGets[7] != 0 {
-				t.Fatalf("target or shared read happened before final verification: %+v", sdEv)
-			}
+			thcAssertPreFinalNativeCounts(t, b.s.state, obs, sdEv, largeEv, calls)
 			return obs, sdEv, calls
 		}
 		obs0, sd0, calls0 := runBeforeFinal(false)
@@ -1594,34 +1762,27 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 			}
 			t.Run(name, func(t *testing.T) {
 				b := thcNewTag4Base(t, StorageProfileArchiveV1, true)
+				firstHash, secondHash := thcSeedSecondOrderedArchiveQuartet(t, &b)
 				curPrefix := b.tag3Recs[1].rows[2].key[:8]
-				rank3Calls, rank4Calls := 0, 0
+				var trace thcMissingRank7Trace
 				res := thcCommitCrossingSectionMode(t, b.s, 4, StorageProfileArchiveV1, b.recs, b.newRaw, 12, thcTag4SealLimit(StorageProfileArchiveV1), nil, func(ops treeImageReadOpsV1) treeImageReadOpsV1 {
-					baseNext, baseEq := ops.merge.nextKey, ops.merge.oldEqual
-					ops.merge.nextKey = func(rank uint8, prefix, seek []byte, limit uint64) ([]byte, bool, error) {
-						if rank == 7 && bytes.Equal(prefix, curPrefix) {
-							return nil, false, nil
-						}
-						return baseNext(rank, prefix, seek, limit)
-					}
-					ops.merge.oldEqual = func(dbi DBI, key []byte, limit uint64) (bool, error) {
-						if dbi.Rank == 3 && bytes.Equal(key, b.archiveHsh[:]) {
-							rank3Calls++
-						}
-						if dbi.Rank == 4 && bytes.Equal(key, b.archiveHsh[:]) {
-							rank4Calls++
-							if withRank4IO {
-								return false, nativeError(operationUpdate, codeEIO)
-							}
-						}
-						return baseEq(dbi, key, limit)
-					}
+					ops.merge.nextKey = trace.wrapNext(curPrefix, firstHash, ops.merge.nextKey)
+					ops.merge.oldEqual = trace.wrapOldEqual(firstHash, secondHash, withRank4IO, ops.merge.oldEqual)
 					return ops
 				})
 				_ = thcAssertCommitErr(t, res, CommitTruthUnknown, withRank4IO)
 				thcAssertConsumedSentinel(t, b.s, b.o, CommitTruthUnknown, res.err)
-				if rank3Calls != 1 || rank4Calls != 1 {
-					t.Fatalf("shared lookup counts on missing candidate rank 7 = (rank3=%d, rank4=%d), want (1, 1)", rank3Calls, rank4Calls)
+				want := thcMissingRank7Trace{
+					firstRank3:       1,
+					firstRank4:       1,
+					skippedFirst:     1,
+					secondRank3:      1,
+					secondRank4:      1,
+					firstBeforeSkip:  true,
+					skipBeforeSecond: true,
+				}
+				if trace != want {
+					t.Fatalf("missing candidate rank 7 trace = %+v, want %+v", trace, want)
 				}
 			})
 		}
