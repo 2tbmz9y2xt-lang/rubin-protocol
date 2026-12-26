@@ -7933,14 +7933,14 @@ type connectBlockResult struct {
 	err     error
 }
 
-func connectBlockBounded(t *testing.T, st *ChainState, blk []byte, wantHeight uint64, errCh <-chan string) {
+func connectBlockBounded(t *testing.T, st *ChainState, blk []byte, wantHeight uint64, w *concurrentWorkersState) {
 	t.Helper()
 	done := make(chan connectBlockResult, 1)
-	go func() {
+	w.wg.Go(func() {
 		target := consensus.POW_LIMIT
 		summary, err := st.ConnectBlockWithSuiteContext(blk, &target, nil, devnetGenesisChainID, nil, nil)
 		done <- connectBlockResult{summary: summary, err: err}
-	}()
+	})
 	timer := time.NewTimer(10 * time.Second)
 	defer timer.Stop()
 	select {
@@ -7948,7 +7948,7 @@ func connectBlockBounded(t *testing.T, st *ChainState, blk []byte, wantHeight ui
 		if res.err != nil || res.summary == nil || res.summary.BlockHeight != wantHeight {
 			t.Fatalf("ConnectBlockWithSuiteContext(height=%d): summary=%+v err=%v", wantHeight, res.summary, res.err)
 		}
-	case msg := <-errCh:
+	case msg := <-w.errCh:
 		t.Fatalf("concurrent admission worker failed during ConnectBlockWithSuiteContext(height=%d): %s", wantHeight, msg)
 	case <-timer.C:
 		t.Fatalf("timed out waiting for ConnectBlockWithSuiteContext(height=%d)", wantHeight)
@@ -8269,7 +8269,7 @@ func testAddTxSnapshotBoundsParallelWorkers(t *testing.T) {
 	waitConcurrentSignal(t, w.otherReady, w.errCh, "pre-connect reject admission")
 
 	for i, blk := range f.blocks {
-		connectBlockBounded(t, f.state, blk, uint64(101+i), w.errCh)
+		connectBlockBounded(t, f.state, blk, uint64(101+i), w)
 	}
 	w.postConnect.Store(true)
 	waitConcurrentSignal(t, w.postReady, w.errCh, "post-connect htlc admission")
@@ -8808,7 +8808,10 @@ func appendMethodRefsForSelectors(idx nodePackageFuncIndex, reachable map[string
 	}
 }
 
-func collectAddTxCallClosure(idx nodePackageFuncIndex) ([]*ast.FuncDecl, map[string]bool) {
+var addTxPublicEntrypoints = []string{"AddTx", "AddRemoteTx", "AddRemoteTxForRelay", "AddReorgTx"}
+
+func collectAddTxCallClosure(t *testing.T, idx nodePackageFuncIndex) ([]*ast.FuncDecl, map[string]bool) {
+	t.Helper()
 	visited := map[*ast.FuncDecl]bool{idx.addTx: true}
 	visitedNames := map[string]bool{idx.addTx.Name.Name: true}
 	reachable := map[string]bool{}
@@ -8821,6 +8824,9 @@ func collectAddTxCallClosure(idx nodePackageFuncIndex) ([]*ast.FuncDecl, map[str
 		visited[fn] = true
 		visitedNames[fn.Name.Name] = true
 		order = append(order, fn)
+	}
+	for _, name := range addTxPublicEntrypoints {
+		enqueue(findMempoolMethodDecl(t, idx, name))
 	}
 	for head := 0; head < len(order); head++ {
 		if markReachableTypes(order[head], idx, reachable) {
@@ -8848,7 +8854,7 @@ func assertReadTargetsInClosure(t *testing.T, idx nodePackageFuncIndex, order []
 
 func assertClosureNoAdmissionMu(t *testing.T, idx nodePackageFuncIndex) []*ast.FuncDecl {
 	t.Helper()
-	order, visitedNames := collectAddTxCallClosure(idx)
+	order, visitedNames := collectAddTxCallClosure(t, idx)
 	requiredCallees := []string{
 		"view",
 		"checkTransactionWithSnapshot",
@@ -8962,7 +8968,7 @@ func assertClosureNoExtraParse(t *testing.T, order []*ast.FuncDecl, parseFn *ast
 
 func assertSingleParsePath(t *testing.T, idx nodePackageFuncIndex, order []*ast.FuncDecl) {
 	t.Helper()
-	for _, name := range []string{"AddTx", "AddRemoteTx", "AddRemoteTxForRelay", "AddReorgTx"} {
+	for _, name := range addTxPublicEntrypoints {
 		fn := findMempoolMethodDecl(t, idx, name)
 		assertNoGotoStmt(t, name, fn.Body)
 		assertSelectorCallCount(t, name, fn.Body, "addTxWithSource", 1)
