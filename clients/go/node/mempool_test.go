@@ -7,11 +7,20 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"math"
+	"os"
 	"reflect"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus"
@@ -7014,4 +7023,1979 @@ func TestMempoolStandardAdmissionStateDeltaHelper(t *testing.T) {
 	if delta != 0 || !errors.As(err, &admitErr) || admitErr.Kind != TxAdmitRejected || relayDispositionOf(err) != RelayAdmissionInternal {
 		t.Fatalf("missing pre-spend entry helper=(%d, %v, disp=%v), want TxAdmitRejected INTERNAL", delta, err, relayDispositionOf(err))
 	}
+}
+
+type addTxSnapshotFixture struct {
+	stateSmall     *ChainState
+	stateLarge     *ChainState
+	outpoint       consensus.Outpoint
+	validBytes     []byte
+	validTxID      [32]byte
+	validWTxID     [32]byte
+	validWeight    uint64
+	missingBytes   []byte
+	missingTxID    [32]byte
+	missingWTxID   [32]byte
+	dupBytes       []byte
+	dupTxID        [32]byte
+	dupWTxID       [32]byte
+	trailingBytes  []byte
+	malformedBytes []byte
+	fromKey        *consensus.MLDSA87Keypair
+	fromAddr       []byte
+	toAddr         []byte
+}
+
+func mustMarshalUnsignedFixtureTx(t *testing.T, nonce uint64, inputs []consensus.TxInput, toAddr []byte) ([]byte, [32]byte, [32]byte) {
+	t.Helper()
+	tx := &consensus.Tx{
+		Version: 1,
+		TxKind:  0x00,
+		TxNonce: nonce,
+		Inputs:  inputs,
+		Outputs: []consensus.TxOutput{{
+			Value:        900_000,
+			CovenantType: consensus.COV_TYPE_P2PK,
+			CovenantData: append([]byte(nil), toAddr...),
+		}},
+	}
+	raw, err := consensus.MarshalTx(tx)
+	if err != nil {
+		t.Fatalf("MarshalTx(nonce=%d): %v", nonce, err)
+	}
+	_, txid, wtxid, consumed, err := consensus.ParseTx(raw)
+	if err != nil || consumed != len(raw) {
+		t.Fatalf("ParseTx(nonce=%d): consumed=%d len=%d err=%v", nonce, consumed, len(raw), err)
+	}
+	return raw, txid, wtxid
+}
+
+func newAddTxSnapshotFixture(t *testing.T) addTxSnapshotFixture {
+	t.Helper()
+	fromKey := mustNodeMLDSA87Keypair(t)
+	fromAddr := consensus.P2PKCovenantDataForPubkey(fromKey.PubkeyBytes())
+	toAddr := testP2PKCovenantData(0x42)
+
+	stateSmall, opsSmall := testSpendableChainState(fromAddr, []uint64{1_000_000})
+	largeValues := make([]uint64, 65)
+	for i := range largeValues {
+		largeValues[i] = 1_000_000
+	}
+	stateLarge, opsLarge := testSpendableChainState(fromAddr, largeValues)
+	if opsSmall[0] != opsLarge[0] {
+		t.Fatalf("base spendable outpoint mismatch: small=%+v large=%+v", opsSmall[0], opsLarge[0])
+	}
+
+	validBytes, validTxID, validWTxID, validWeight := buildValidSnapshotFixtureTx(t, stateSmall.Utxos, opsSmall[0], fromKey, fromAddr, toAddr)
+	var missingPrev [32]byte
+	missingPrev[0] = 0xee
+	missingBytes, missingTxID, missingWTxID := mustMarshalUnsignedFixtureTx(t, 2, []consensus.TxInput{{PrevTxid: missingPrev, PrevVout: 0}}, toAddr)
+	dupInput := consensus.TxInput{PrevTxid: opsSmall[0].Txid, PrevVout: opsSmall[0].Vout}
+	dupBytes, dupTxID, dupWTxID := mustMarshalUnsignedFixtureTx(t, 3, []consensus.TxInput{dupInput, dupInput}, toAddr)
+	if len(missingBytes) != 106 || len(dupBytes) != 147 {
+		t.Fatalf("unsigned fixture lengths missing=%d dup=%d, want 106/147", len(missingBytes), len(dupBytes))
+	}
+
+	return addTxSnapshotFixture{
+		stateSmall:     stateSmall,
+		stateLarge:     stateLarge,
+		outpoint:       opsSmall[0],
+		validBytes:     validBytes,
+		validTxID:      validTxID,
+		validWTxID:     validWTxID,
+		validWeight:    validWeight,
+		missingBytes:   missingBytes,
+		missingTxID:    missingTxID,
+		missingWTxID:   missingWTxID,
+		dupBytes:       dupBytes,
+		dupTxID:        dupTxID,
+		dupWTxID:       dupWTxID,
+		trailingBytes:  append(append([]byte(nil), validBytes...), 0x00),
+		malformedBytes: []byte{0x01, 0x00},
+		fromKey:        fromKey,
+		fromAddr:       fromAddr,
+		toAddr:         toAddr,
+	}
+}
+
+func buildValidSnapshotFixtureTx(
+	t *testing.T,
+	utxos map[consensus.Outpoint]consensus.UtxoEntry,
+	op consensus.Outpoint,
+	fromKey *consensus.MLDSA87Keypair,
+	fromAddr []byte,
+	toAddr []byte,
+) ([]byte, [32]byte, [32]byte, uint64) {
+	t.Helper()
+	validBytes := mustBuildSignedTransferTx(t, utxos, []consensus.Outpoint{op}, 100_000, 100_000, 1, fromKey, fromAddr, toAddr)
+	parsedValid, validTxID, validWTxID, consumed, err := consensus.ParseTx(validBytes)
+	if err != nil || consumed != len(validBytes) || len(validBytes) != 7377 {
+		t.Fatalf("valid transfer parse: len=%d consumed=%d err=%v", len(validBytes), consumed, err)
+	}
+	validWeight, _, _, err := consensus.TxWeightAndStats(parsedValid)
+	if err != nil {
+		t.Fatalf("TxWeightAndStats(valid): %v", err)
+	}
+	return validBytes, validTxID, validWTxID, validWeight
+}
+
+func assertAddTxAdmitError(t *testing.T, err error, wantKind TxAdmitErrorKind, wantMsg string) {
+	t.Helper()
+	var admitErr *TxAdmitError
+	if !errors.As(err, &admitErr) || admitErr.Kind != wantKind || admitErr.Message != wantMsg {
+		t.Fatalf("admission err=%v, want kind=%s message=%q", err, wantKind, wantMsg)
+	}
+	if errors.Unwrap(err) != nil {
+		t.Fatalf("errors.Unwrap(err)=%v, want nil", errors.Unwrap(err))
+	}
+}
+
+func assertAddTxRelayOutcome(
+	t *testing.T,
+	res RelayAdmissionResult,
+	wantDisp RelayAdmissionDisposition,
+	wantKind TxAdmitErrorKind,
+	wantMsg string,
+	wantTxID [32]byte,
+	wantWTxID [32]byte,
+) {
+	t.Helper()
+	assertAddTxAdmitError(t, res.Err, wantKind, wantMsg)
+	if res.Disposition != wantDisp || res.HasAdmissionContext || res.AdmissionContext != (PendingOutpointAdmissionContext{}) {
+		t.Fatalf("relay result=%+v, want disposition=%v without admission context", res, wantDisp)
+	}
+	if res.TxID != wantTxID || res.WTxID != wantWTxID {
+		t.Fatalf("relay identity=(%x, %x), want (%x, %x)", res.TxID, res.WTxID, wantTxID, wantWTxID)
+	}
+}
+
+func mustNewTestMempool(t *testing.T, st *ChainState, bs *BlockStore) *Mempool {
+	t.Helper()
+	mp, err := NewMempool(st, bs, devnetGenesisChainID)
+	if err != nil {
+		t.Fatalf("NewMempool: %v", err)
+	}
+	return mp
+}
+
+func assertMempoolCountsEqual(t *testing.T, label string, got, want MempoolAdmissionCounts) {
+	t.Helper()
+	if got != want {
+		t.Fatalf("%s counts=%+v, want %+v", label, got, want)
+	}
+}
+
+func assertEqualAllocs(t *testing.T, label string, small, large float64) {
+	t.Helper()
+	if large != small {
+		t.Fatalf("%s allocs small=%v large=%v, want equal", label, small, large)
+	}
+}
+
+func assertNonZeroRelayIdentity(t *testing.T, label string, res RelayAdmissionResult) {
+	t.Helper()
+	if res.TxID == ([32]byte{}) || res.WTxID == ([32]byte{}) {
+		t.Fatalf("%s published zero identity: %+v", label, res)
+	}
+}
+
+func assertRetainedEntryCore(t *testing.T, entry mempoolEntry, wantSeq, wantWeight uint64) {
+	t.Helper()
+	if entry.stateDelta != 89 || entry.admissionSeq != wantSeq || entry.fee != consensus.Uint128FromU64(100_000) {
+		t.Fatalf("retained entry economics=%+v, want delta=89 seq=%d fee=100000", entry, wantSeq)
+	}
+	if entry.weight != wantWeight || entry.token == (PendingOutpointToken{}) || entry.source != mempoolTxSourceRemote {
+		t.Fatalf("retained entry metadata=%+v, want weight=%d non-zero token remote", entry, wantWeight)
+	}
+}
+
+func assertRetainedClaim(t *testing.T, claim *pendingOutpointClaim, wantToken PendingOutpointToken, wantTxID [32]byte, wantOutpoint consensus.Outpoint) {
+	t.Helper()
+	if claim == nil || !claim.finalized || claim.token != wantToken {
+		t.Fatalf("retained claim=%+v, want finalized token=%+v", claim, wantToken)
+	}
+	if claim.domain != PendingOutpointStandardMempool || claim.txid != wantTxID {
+		t.Fatalf("retained claim domain=%v txid=%x, want standard %x", claim.domain, claim.txid, wantTxID)
+	}
+	if !slices.Equal(claim.inputs, []consensus.Outpoint{wantOutpoint}) {
+		t.Fatalf("retained claim inputs=%+v, want [%+v]", claim.inputs, wantOutpoint)
+	}
+}
+
+func assertRetainedRelayResult(t *testing.T, label string, res RelayAdmissionResult, wantTxID, wantWTxID [32]byte) {
+	t.Helper()
+	if res.Err != nil || res.Disposition != RelayAdmissionRetained || res.HasAdmissionContext {
+		t.Fatalf("%s admission=%+v, want RETAINED", label, res)
+	}
+	if res.TxID != wantTxID || res.WTxID != wantWTxID {
+		t.Fatalf("%s identity=(%x, %x), want (%x, %x)", label, res.TxID, res.WTxID, wantTxID, wantWTxID)
+	}
+}
+
+func assertFollowUpValidRetained(t *testing.T, mp *Mempool, f addTxSnapshotFixture, wantSeq uint64) {
+	t.Helper()
+	res := mp.AddRemoteTxForRelay(f.validBytes, nil)
+	assertRetainedRelayResult(t, "follow-up valid", res, f.validTxID, f.validWTxID)
+	requireCompactStandardPresent(t, mp, f.validTxID, f.validWTxID, f.validBytes, len(f.validBytes))
+	entry, claim := residentClaim(t, mp, f.validTxID)
+	assertRetainedEntryCore(t, *entry, wantSeq, f.validWeight)
+	if entry.token.owner != mp.pendingOutpoints || entry.token.seq != wantSeq {
+		t.Fatalf("retained token=%+v, want owner=%p seq=%d", entry.token, mp.pendingOutpoints, wantSeq)
+	}
+	assertRetainedClaim(t, claim, entry.token, f.validTxID, f.outpoint)
+	outpoints, claims, highWater := ownerCounts(mp)
+	if outpoints != 1 || claims != 1 || highWater != wantSeq {
+		t.Fatalf("owner counts=(%d, %d, %d), want (1, 1, %d)", outpoints, claims, highWater, wantSeq)
+	}
+}
+
+func assertFreshPoolAllocsComplete(t *testing.T, pools []*Mempool, ran int, runErr error) {
+	t.Helper()
+	if runErr != nil || ran != len(pools) {
+		t.Fatalf("fresh-pool AddTx runs=%d/%d err=%v", ran, len(pools), runErr)
+	}
+	for i, mp := range pools {
+		if mp.Len() != 1 {
+			t.Fatalf("fresh pool %d len=%d, want 1", i, mp.Len())
+		}
+	}
+}
+
+func measureFreshPoolAddTxAllocs(t *testing.T, st *ChainState, raw []byte) float64 {
+	t.Helper()
+	const runs = 5
+	pools := make([]*Mempool, runs+1)
+	for i := range pools {
+		pools[i] = mustNewTestMempool(t, st, nil)
+	}
+	idx := 0
+	var runErr error
+	allocs := testing.AllocsPerRun(runs, func() {
+		err := pools[idx].AddTx(raw)
+		idx++
+		if err != nil && runErr == nil {
+			runErr = err
+		}
+	})
+	assertFreshPoolAllocsComplete(t, pools, idx, runErr)
+	return allocs
+}
+
+func minAllocsPerRun(runs, samples int, fn func()) float64 {
+	least := testing.AllocsPerRun(runs, fn)
+	for i := 1; i < samples; i++ {
+		least = min(least, testing.AllocsPerRun(runs, fn))
+	}
+	return least
+}
+
+func measureRepeatedRelayAllocs(t *testing.T, st *ChainState, bs *BlockStore, raw []byte, wantDisp RelayAdmissionDisposition) float64 {
+	t.Helper()
+	mp := mustNewTestMempool(t, st, bs)
+	var badDisp bool
+	allocs := minAllocsPerRun(100, 5, func() {
+		if res := mp.AddRemoteTxForRelay(raw, nil); res.Disposition != wantDisp {
+			badDisp = true
+		}
+	})
+	if badDisp {
+		t.Fatalf("measured relay call returned unexpected disposition, want %v", wantDisp)
+	}
+	return allocs
+}
+
+func measureRepeatedAddTxAllocs(t *testing.T, mp *Mempool, raw []byte, wantKind TxAdmitErrorKind) float64 {
+	t.Helper()
+	var badErr bool
+	allocs := minAllocsPerRun(100, 5, func() {
+		admitErr, ok := errors.AsType[*TxAdmitError](mp.AddTx(raw))
+		if !ok || admitErr == nil || admitErr.Kind != wantKind {
+			badErr = true
+		}
+	})
+	if badErr {
+		t.Fatalf("measured AddTx call returned unexpected error, want kind %s", wantKind)
+	}
+	return allocs
+}
+
+func measureFirstRefusalRelayAllocs(t *testing.T, st *ChainState, bs *BlockStore, raw []byte, wantDisp RelayAdmissionDisposition) float64 {
+	t.Helper()
+	const samples = 20
+	pools := make([]*Mempool, 2*samples)
+	for i := range pools {
+		pools[i] = mustNewTestMempool(t, st, bs)
+	}
+	idx := 0
+	badDisp := false
+	allocs := minAllocsPerRun(1, samples, func() {
+		mp := pools[idx]
+		idx++
+		if res := mp.AddRemoteTxForRelay(raw, nil); res.Disposition != wantDisp {
+			badDisp = true
+		}
+	})
+	if badDisp || idx != len(pools) {
+		t.Fatalf("first-refusal relay runs=%d/%d badDisp=%v, want %v", idx, len(pools), badDisp, wantDisp)
+	}
+	return allocs
+}
+
+func measureFirstRefusalAddTxAllocs(t *testing.T, st *ChainState, raw []byte, wantKind TxAdmitErrorKind) float64 {
+	t.Helper()
+	const samples = 20
+	pools := make([]*Mempool, 2*samples)
+	for i := range pools {
+		pools[i] = mustNewTestMempool(t, st, nil)
+	}
+	idx := 0
+	badErr := false
+	allocs := minAllocsPerRun(1, samples, func() {
+		mp := pools[idx]
+		idx++
+		admitErr, ok := errors.AsType[*TxAdmitError](mp.AddTx(raw))
+		if !ok || admitErr == nil || admitErr.Kind != wantKind {
+			badErr = true
+		}
+	})
+	if badErr || idx != len(pools) {
+		t.Fatalf("first-refusal AddTx runs=%d/%d badErr=%v, want kind %s", idx, len(pools), badErr, wantKind)
+	}
+	return allocs
+}
+
+func TestAddTxSnapshotBoundsValidAdmission(t *testing.T) {
+	f := newAddTxSnapshotFixture(t)
+	for _, st := range []*ChainState{f.stateSmall, f.stateLarge} {
+		mp := mustNewTestMempool(t, st, nil)
+		assertFollowUpValidRetained(t, mp, f, 1)
+		assertMempoolCountsEqual(t, "valid admission", mp.AdmissionCounts(), MempoolAdmissionCounts{Accepted: 1})
+	}
+
+	assertEqualAllocs(t, "fresh-pool AddTx",
+		measureFreshPoolAddTxAllocs(t, f.stateSmall, f.validBytes),
+		measureFreshPoolAddTxAllocs(t, f.stateLarge, f.validBytes),
+	)
+
+	mpDupSmall := mustNewTestMempool(t, f.stateSmall, nil)
+	mpDupLarge := mustNewTestMempool(t, f.stateLarge, nil)
+	if err := mpDupSmall.AddTx(f.validBytes); err != nil {
+		t.Fatalf("seed dup small: %v", err)
+	}
+	if err := mpDupLarge.AddTx(f.validBytes); err != nil {
+		t.Fatalf("seed dup large: %v", err)
+	}
+	assertAddTxAdmitError(t, mpDupLarge.AddTx(f.validBytes), TxAdmitConflict, "tx already in mempool")
+	assertEqualAllocs(t, "duplicate-hit AddTx",
+		measureRepeatedAddTxAllocs(t, mpDupSmall, f.validBytes, TxAdmitConflict),
+		measureRepeatedAddTxAllocs(t, mpDupLarge, f.validBytes, TxAdmitConflict),
+	)
+}
+
+type mutatingSpendRotationProvider struct {
+	consensus.DefaultRotationProvider
+	buf   []byte
+	calls int
+}
+
+func (p *mutatingSpendRotationProvider) NativeSpendSuites(height uint64) *consensus.NativeSuiteSet {
+	p.calls++
+	if p.calls == 1 && len(p.buf) > 0 {
+		clear(p.buf)
+	}
+	return p.DefaultRotationProvider.NativeSpendSuites(height)
+}
+
+func TestAddTxSnapshotBoundsOwnedBytesImmuneToCallbackMutation(t *testing.T) {
+	f := newAddTxSnapshotFixture(t)
+	callerBuf := append([]byte(nil), f.validBytes...)
+	if callerBuf[0] == 0 {
+		t.Fatal("fixture valid tx starts with zero byte")
+	}
+	rot := &mutatingSpendRotationProvider{buf: callerBuf}
+	mp, err := NewMempoolWithConfig(f.stateSmall, nil, devnetGenesisChainID, MempoolConfig{RotationProvider: rot})
+	if err != nil {
+		t.Fatalf("NewMempoolWithConfig: %v", err)
+	}
+	res := mp.AddRemoteTxForRelay(callerBuf, nil)
+	if rot.calls < 2 || !bytes.Equal(callerBuf, make([]byte, len(f.validBytes))) {
+		t.Fatalf("callback rotation calls=%d cleared=%v, want calls>=2 and zeroed caller buffer", rot.calls, bytes.Equal(callerBuf, make([]byte, len(f.validBytes))))
+	}
+	assertRetainedRelayResult(t, "owned-bytes", res, f.validTxID, f.validWTxID)
+	assertMempoolCountsEqual(t, "owned-bytes", mp.AdmissionCounts(), MempoolAdmissionCounts{Accepted: 1})
+	requireCompactStandardPresent(t, mp, f.validTxID, f.validWTxID, f.validBytes, len(f.validBytes))
+}
+
+func TestAddTxSnapshotBoundsNewMempoolEntryOwnsCheckedBytes(t *testing.T) {
+	f := newAddTxSnapshotFixture(t)
+	buf := append([]byte(nil), f.validBytes...)
+	checked := &consensus.CheckedTransaction{
+		Bytes:          buf,
+		TxID:           f.validTxID,
+		WTxID:          f.validWTxID,
+		Fee:            consensus.Uint128FromU64(100_000),
+		Weight:         f.validWeight,
+		SerializedSize: len(buf),
+	}
+	entry := newMempoolEntry(checked, []consensus.Outpoint{f.outpoint}, 89, mempoolTxSourceRemote)
+	if len(entry.raw) != len(buf) {
+		t.Fatalf("newMempoolEntry raw len=%d, want %d", len(entry.raw), len(buf))
+	}
+	if &entry.raw[0] != &buf[0] {
+		t.Fatal("newMempoolEntry copied checked.Bytes instead of taking ownership")
+	}
+	nilChecked := &consensus.CheckedTransaction{TxID: f.validTxID, WTxID: f.validWTxID}
+	if nilEntry := newMempoolEntry(nilChecked, nil, 0, mempoolTxSourceRemote); len(nilEntry.raw) != 0 {
+		t.Fatalf("newMempoolEntry(nil bytes) len=%d, want 0", len(nilEntry.raw))
+	}
+
+	mp := mustNewTestMempool(t, f.stateSmall, nil)
+	callerBuf := append([]byte(nil), f.validBytes...)
+	res := mp.AddRemoteTxForRelay(callerBuf, nil)
+	assertRetainedRelayResult(t, "caller-isolation", res, f.validTxID, f.validWTxID)
+	clear(callerBuf)
+
+	id := CompactCandidateIdentity{TxID: f.validTxID, WTxID: f.validWTxID}
+	got := mp.ReadCompactStandard(id, uint64(len(f.validBytes)))
+	if got.Disposition != CompactCandidatePresent || !bytes.Equal(got.Raw, f.validBytes) {
+		t.Fatalf("post-clear ReadCompactStandard disposition=%v raw_len=%d, want PRESENT with exact %d bytes", got.Disposition, len(got.Raw), len(f.validBytes))
+	}
+	clear(got.Raw)
+
+	requireCompactStandardPresent(t, mp, f.validTxID, f.validWTxID, f.validBytes, len(f.validBytes))
+}
+
+func runContextBeforeParseCase(t *testing.T, stateSmall, stateLarge *ChainState, bs *BlockStore, raw []byte, wantMsg string) {
+	t.Helper()
+	for _, st := range []*ChainState{stateSmall, stateLarge} {
+		mp := mustNewTestMempool(t, st, bs)
+		res := mp.AddRemoteTxForRelay(raw, nil)
+		assertAddTxRelayOutcome(t, res, RelayAdmissionUnavailable, TxAdmitUnavailable, wantMsg, [32]byte{}, [32]byte{})
+		assertMempoolCountsEqual(t, "context-error", mp.AdmissionCounts(), MempoolAdmissionCounts{Unavailable: 1})
+		followUp := mp.AddRemoteTxForRelay(raw, nil)
+		assertAddTxRelayOutcome(t, followUp, RelayAdmissionUnavailable, TxAdmitUnavailable, wantMsg, [32]byte{}, [32]byte{})
+		assertMempoolCountsEqual(t, "post-refusal", mp.AdmissionCounts(), MempoolAdmissionCounts{Unavailable: 2})
+		if mp.Len() != 0 {
+			t.Fatalf("post-refusal len=%d, want 0", mp.Len())
+		}
+	}
+	assertEqualAllocs(t, "context-failure",
+		measureRepeatedRelayAllocs(t, stateSmall, bs, raw, RelayAdmissionUnavailable),
+		measureRepeatedRelayAllocs(t, stateLarge, bs, raw, RelayAdmissionUnavailable),
+	)
+	assertEqualAllocs(t, "first-refusal context-failure",
+		measureFirstRefusalRelayAllocs(t, stateSmall, bs, raw, RelayAdmissionUnavailable),
+		measureFirstRefusalRelayAllocs(t, stateLarge, bs, raw, RelayAdmissionUnavailable),
+	)
+}
+
+func TestAddTxSnapshotBoundsContextBeforeParse(t *testing.T) {
+	f := newAddTxSnapshotFixture(t)
+	t.Run("max_height_malformed", func(t *testing.T) {
+		small := cloneChainState(f.stateSmall)
+		large := cloneChainState(f.stateLarge)
+		small.HasTip, small.Height = true, math.MaxUint64
+		large.HasTip, large.Height = true, math.MaxUint64
+		runContextBeforeParseCase(t, small, large, nil, f.malformedBytes, "height overflow")
+	})
+	t.Run("empty_blockstore_height0_malformed", func(t *testing.T) {
+		bs, err := CreateBlockStore(BlockStorePath(t.TempDir()))
+		if err != nil {
+			t.Fatalf("CreateBlockStore: %v", err)
+		}
+		small := cloneChainState(f.stateSmall)
+		large := cloneChainState(f.stateLarge)
+		small.HasTip, small.Height = true, 0
+		large.HasTip, large.Height = true, 0
+		runContextBeforeParseCase(t, small, large, bs, f.malformedBytes, "missing canonical hash at height 0 for timestamp context (next_height=1)")
+	})
+}
+
+func assertRelayParseFailurePool(t *testing.T, f addTxSnapshotFixture, st *ChainState, raw []byte, wantMsg string, checkFollowUp bool) {
+	t.Helper()
+	mp := mustNewTestMempool(t, st, nil)
+	res := mp.AddRemoteTxForRelay(raw, nil)
+	assertAddTxRelayOutcome(t, res, RelayAdmissionStableTerminalReject, TxAdmitRejected, wantMsg, [32]byte{}, [32]byte{})
+	if checkFollowUp {
+		assertFollowUpValidRetained(t, mp, f, 1)
+		assertMempoolCountsEqual(t, "relay parse-failure", mp.AdmissionCounts(), MempoolAdmissionCounts{Accepted: 1, Rejected: 1})
+		return
+	}
+	assertMempoolCountsEqual(t, "relay parse-failure", mp.AdmissionCounts(), MempoolAdmissionCounts{Rejected: 1})
+}
+
+func assertAddTxParseFailurePool(t *testing.T, f addTxSnapshotFixture, st *ChainState, raw []byte, wantMsg string, checkFollowUp bool) {
+	t.Helper()
+	mp := mustNewTestMempool(t, st, nil)
+	assertAddTxAdmitError(t, mp.AddTx(raw), TxAdmitRejected, wantMsg)
+	if checkFollowUp {
+		assertFollowUpValidRetained(t, mp, f, 1)
+		assertMempoolCountsEqual(t, "AddTx parse-failure", mp.AdmissionCounts(), MempoolAdmissionCounts{Accepted: 1, Rejected: 1})
+		return
+	}
+	assertMempoolCountsEqual(t, "AddTx parse-failure", mp.AdmissionCounts(), MempoolAdmissionCounts{Rejected: 1})
+}
+
+func runParseFailureCase(t *testing.T, f addTxSnapshotFixture, stateSmall, stateLarge *ChainState, raw []byte, wantMsg string, checkSmallFollowUp, checkLargeFollowUp bool) {
+	t.Helper()
+	assertRelayParseFailurePool(t, f, stateSmall, raw, wantMsg, checkSmallFollowUp)
+	assertRelayParseFailurePool(t, f, stateLarge, raw, wantMsg, checkLargeFollowUp)
+	assertEqualAllocs(t, "relay parse-failure",
+		measureRepeatedRelayAllocs(t, stateSmall, nil, raw, RelayAdmissionStableTerminalReject),
+		measureRepeatedRelayAllocs(t, stateLarge, nil, raw, RelayAdmissionStableTerminalReject),
+	)
+	assertEqualAllocs(t, "first-refusal relay parse-failure",
+		measureFirstRefusalRelayAllocs(t, stateSmall, nil, raw, RelayAdmissionStableTerminalReject),
+		measureFirstRefusalRelayAllocs(t, stateLarge, nil, raw, RelayAdmissionStableTerminalReject),
+	)
+
+	assertAddTxParseFailurePool(t, f, stateSmall, raw, wantMsg, checkSmallFollowUp)
+	assertAddTxParseFailurePool(t, f, stateLarge, raw, wantMsg, checkLargeFollowUp)
+	mpAllocSmall := mustNewTestMempool(t, stateSmall, nil)
+	mpAllocLarge := mustNewTestMempool(t, stateLarge, nil)
+	assertEqualAllocs(t, "AddTx parse-failure",
+		measureRepeatedAddTxAllocs(t, mpAllocSmall, raw, TxAdmitRejected),
+		measureRepeatedAddTxAllocs(t, mpAllocLarge, raw, TxAdmitRejected),
+	)
+	assertEqualAllocs(t, "first-refusal AddTx parse-failure",
+		measureFirstRefusalAddTxAllocs(t, stateSmall, raw, TxAdmitRejected),
+		measureFirstRefusalAddTxAllocs(t, stateLarge, raw, TxAdmitRejected),
+	)
+}
+
+func TestAddTxSnapshotBoundsParseFailure(t *testing.T) {
+	f := newAddTxSnapshotFixture(t)
+	noTipSmall := cloneChainState(f.stateSmall)
+	noTipLarge := cloneChainState(f.stateLarge)
+	noTipSmall.HasTip, noTipSmall.Height = false, 0
+	noTipLarge.HasTip, noTipLarge.Height = false, 0
+	emptyTip := cloneChainState(f.stateSmall)
+	emptyTip.Utxos = map[consensus.Outpoint]consensus.UtxoEntry{}
+
+	cases := []struct {
+		name               string
+		small              *ChainState
+		large              *ChainState
+		raw                []byte
+		wantMsg            string
+		checkSmallFollowUp bool
+		checkLargeFollowUp bool
+	}{
+		{name: "malformed", small: f.stateSmall, large: f.stateLarge, raw: f.malformedBytes, wantMsg: "TX_ERR_PARSE: unexpected EOF (u32le)", checkSmallFollowUp: true, checkLargeFollowUp: true},
+		{name: "trailing_bytes", small: f.stateSmall, large: f.stateLarge, raw: f.trailingBytes, wantMsg: "trailing bytes after canonical tx", checkSmallFollowUp: true, checkLargeFollowUp: true},
+		{name: "no_tip_malformed", small: noTipSmall, large: noTipLarge, raw: f.malformedBytes, wantMsg: "TX_ERR_PARSE: unexpected EOF (u32le)", checkSmallFollowUp: false, checkLargeFollowUp: false},
+		{name: "trailing_bytes_empty_vs_present", small: emptyTip, large: f.stateLarge, raw: f.trailingBytes, wantMsg: "trailing bytes after canonical tx", checkSmallFollowUp: false, checkLargeFollowUp: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runParseFailureCase(t, f, tc.small, tc.large, tc.raw, tc.wantMsg, tc.checkSmallFollowUp, tc.checkLargeFollowUp)
+		})
+	}
+}
+
+func TestAddTxSnapshotBoundsMissingInput(t *testing.T) {
+	f := newAddTxSnapshotFixture(t)
+	for _, st := range []*ChainState{f.stateSmall, f.stateLarge} {
+		mp := mustNewTestMempool(t, st, nil)
+		res := mp.AddRemoteTxForRelay(f.missingBytes, nil)
+		assertAddTxRelayOutcome(t, res, RelayAdmissionMissingDependency, TxAdmitRejected, "TX_ERR_MISSING_UTXO: utxo not found", f.missingTxID, f.missingWTxID)
+		assertNonZeroRelayIdentity(t, "missing-input", res)
+		assertFollowUpValidRetained(t, mp, f, 1)
+		read := mp.ReadCompactStandard(CompactCandidateIdentity{TxID: f.missingTxID, WTxID: f.missingWTxID}, uint64(len(f.missingBytes)))
+		if read.Disposition != CompactCandidateAbsent || len(read.Raw) != 0 {
+			t.Fatalf("ReadCompactStandard(missing)=%+v, want ABSENT", read)
+		}
+		assertMempoolCountsEqual(t, "missing-input", mp.AdmissionCounts(), MempoolAdmissionCounts{Accepted: 1, Rejected: 1})
+	}
+	assertEqualAllocs(t, "missing-input",
+		measureRepeatedRelayAllocs(t, f.stateSmall, nil, f.missingBytes, RelayAdmissionMissingDependency),
+		measureRepeatedRelayAllocs(t, f.stateLarge, nil, f.missingBytes, RelayAdmissionMissingDependency),
+	)
+	assertEqualAllocs(t, "first-refusal missing-input",
+		measureFirstRefusalRelayAllocs(t, f.stateSmall, nil, f.missingBytes, RelayAdmissionMissingDependency),
+		measureFirstRefusalRelayAllocs(t, f.stateLarge, nil, f.missingBytes, RelayAdmissionMissingDependency),
+	)
+}
+
+func assertDuplicateOutpointSnapshotCopyOnce(t *testing.T, st *ChainState, op consensus.Outpoint, origCov []byte) {
+	t.Helper()
+	singleOp := []consensus.Outpoint{op}
+	dupOps := []consensus.Outpoint{op, op}
+	allocOne := minAllocsPerRun(100, 5, func() { _ = st.admissionSnapshotForInputs(singleOp) })
+	allocDup := minAllocsPerRun(100, 5, func() { _ = st.admissionSnapshotForInputs(dupOps) })
+	assertEqualAllocs(t, "duplicate-outpoint snapshot", allocOne, allocDup)
+
+	snap := st.admissionSnapshotForInputs(dupOps)
+	if len(snap.utxos) != 1 {
+		t.Fatalf("duplicate-outpoint snapshot len=%d, want 1", len(snap.utxos))
+	}
+	snap.utxos[op].CovenantData[0] ^= 0xff
+	if !bytes.Equal(st.Utxos[op].CovenantData, origCov) {
+		t.Fatal("mutating duplicate-outpoint snapshot mutated live chainstate covenant_data")
+	}
+}
+
+func TestAddTxSnapshotBoundsDuplicateInputs(t *testing.T) {
+	f := newAddTxSnapshotFixture(t)
+	origCov := append([]byte(nil), f.stateLarge.Utxos[f.outpoint].CovenantData...)
+	if len(origCov) != 33 {
+		t.Fatalf("spendable covenant_data len=%d, want 33", len(origCov))
+	}
+	for _, st := range []*ChainState{f.stateSmall, f.stateLarge} {
+		mp := mustNewTestMempool(t, st, nil)
+		res := mp.AddRemoteTxForRelay(f.dupBytes, nil)
+		assertAddTxRelayOutcome(t, res, RelayAdmissionStableTerminalReject, TxAdmitRejected, "TX_ERR_PARSE: duplicate input outpoint", f.dupTxID, f.dupWTxID)
+		assertNonZeroRelayIdentity(t, "duplicate-input", res)
+		assertFollowUpValidRetained(t, mp, f, 1)
+		assertMempoolCountsEqual(t, "duplicate-input", mp.AdmissionCounts(), MempoolAdmissionCounts{Accepted: 1, Rejected: 1})
+	}
+	if !bytes.Equal(f.stateLarge.Utxos[f.outpoint].CovenantData, origCov) {
+		t.Fatal("duplicate-input admission mutated live chainstate covenant_data")
+	}
+	assertDuplicateOutpointSnapshotCopyOnce(t, f.stateSmall, f.outpoint, origCov)
+	assertEqualAllocs(t, "duplicate-input",
+		measureRepeatedRelayAllocs(t, f.stateSmall, nil, f.dupBytes, RelayAdmissionStableTerminalReject),
+		measureRepeatedRelayAllocs(t, f.stateLarge, nil, f.dupBytes, RelayAdmissionStableTerminalReject),
+	)
+	assertEqualAllocs(t, "first-refusal duplicate-input",
+		measureFirstRefusalRelayAllocs(t, f.stateSmall, nil, f.dupBytes, RelayAdmissionStableTerminalReject),
+		measureFirstRefusalRelayAllocs(t, f.stateLarge, nil, f.dupBytes, RelayAdmissionStableTerminalReject),
+	)
+}
+
+func buildZeroInputSnapshotTx(t *testing.T, toAddr []byte) ([]byte, [32]byte, [32]byte) {
+	t.Helper()
+	tx := &consensus.Tx{
+		Version: 1,
+		TxKind:  0x00,
+		TxNonce: 1,
+		Outputs: []consensus.TxOutput{{
+			Value:        100_000,
+			CovenantType: consensus.COV_TYPE_P2PK,
+			CovenantData: append([]byte(nil), toAddr...),
+		}},
+	}
+	raw, err := consensus.MarshalTx(tx)
+	if err != nil {
+		t.Fatalf("MarshalTx(zero-input): %v", err)
+	}
+	_, txid, wtxid, consumed, err := consensus.ParseTx(raw)
+	if err != nil || consumed != len(raw) {
+		t.Fatalf("ParseTx(zero-input): consumed=%d len=%d err=%v", consumed, len(raw), err)
+	}
+	if txid == ([32]byte{}) || wtxid == ([32]byte{}) {
+		t.Fatalf("ParseTx(zero-input) produced zero identity: txid=%x wtxid=%x", txid, wtxid)
+	}
+	return raw, txid, wtxid
+}
+
+func TestAddTxSnapshotBoundsZeroInput(t *testing.T) {
+	f := newAddTxSnapshotFixture(t)
+	zeroBytes, zeroTxID, zeroWTxID := buildZeroInputSnapshotTx(t, f.toAddr)
+	emptyTip := cloneChainState(f.stateSmall)
+	emptyTip.Utxos = map[consensus.Outpoint]consensus.UtxoEntry{}
+
+	mpEmpty := mustNewTestMempool(t, emptyTip, nil)
+	resEmpty := mpEmpty.AddRemoteTxForRelay(zeroBytes, nil)
+	assertAddTxRelayOutcome(t, resEmpty, RelayAdmissionStableTerminalReject, TxAdmitRejected, "TX_ERR_PARSE: non-coinbase must have at least one input", zeroTxID, zeroWTxID)
+	assertNonZeroRelayIdentity(t, "zero-input", resEmpty)
+	assertMempoolCountsEqual(t, "zero-input", mpEmpty.AdmissionCounts(), MempoolAdmissionCounts{Rejected: 1})
+
+	mpLarge := mustNewTestMempool(t, f.stateLarge, nil)
+	resLarge := mpLarge.AddRemoteTxForRelay(zeroBytes, nil)
+	assertAddTxRelayOutcome(t, resLarge, RelayAdmissionStableTerminalReject, TxAdmitRejected, "TX_ERR_PARSE: non-coinbase must have at least one input", zeroTxID, zeroWTxID)
+	assertNonZeroRelayIdentity(t, "zero-input", resLarge)
+	assertFollowUpValidRetained(t, mpLarge, f, 1)
+	assertMempoolCountsEqual(t, "zero-input", mpLarge.AdmissionCounts(), MempoolAdmissionCounts{Accepted: 1, Rejected: 1})
+
+	assertEqualAllocs(t, "zero-input",
+		measureRepeatedRelayAllocs(t, emptyTip, nil, zeroBytes, RelayAdmissionStableTerminalReject),
+		measureRepeatedRelayAllocs(t, f.stateLarge, nil, zeroBytes, RelayAdmissionStableTerminalReject),
+	)
+	assertEqualAllocs(t, "first-refusal zero-input",
+		measureFirstRefusalRelayAllocs(t, emptyTip, nil, zeroBytes, RelayAdmissionStableTerminalReject),
+		measureFirstRefusalRelayAllocs(t, f.stateLarge, nil, zeroBytes, RelayAdmissionStableTerminalReject),
+	)
+}
+
+type concurrentConnectFixture struct {
+	state           *ChainState
+	validBytes      []byte
+	validTxID       [32]byte
+	validWTxID      [32]byte
+	htlcRefundBytes []byte
+	htlcRefundTxID  [32]byte
+	htlcRefundWTxID [32]byte
+	missingBytes    []byte
+	missingTxID     [32]byte
+	missingWTxID    [32]byte
+	malformedBytes  []byte
+	blocks          [][]byte
+}
+
+func buildConcurrentHTLCTransactions(t *testing.T, utxos map[consensus.Outpoint]consensus.UtxoEntry, parentOp consensus.Outpoint, fromKey *consensus.MLDSA87Keypair, toAddr []byte) ([]byte, [32]byte, []byte, [32]byte, [32]byte) {
+	t.Helper()
+	htlcHash := sha3.Sum256([]byte("concurrent-htlc-preimage"))
+	claimKeyID := sha3.Sum256([]byte("concurrent-htlc-claim"))
+	refundKeyID := sha3.Sum256(fromKey.PubkeyBytes())
+	htlcData := make([]byte, 0, consensus.MAX_HTLC_COVENANT_DATA)
+	htlcData = append(htlcData, htlcHash[:]...)
+	htlcData = append(htlcData, consensus.LOCK_MODE_HEIGHT)
+	htlcData = consensus.AppendU64le(htlcData, 102)
+	htlcData = append(htlcData, claimKeyID[:]...)
+	htlcData = append(htlcData, refundKeyID[:]...)
+
+	fundTx := &consensus.Tx{
+		Version: 1,
+		TxKind:  0x00,
+		TxNonce: 11,
+		Inputs:  []consensus.TxInput{{PrevTxid: parentOp.Txid, PrevVout: parentOp.Vout}},
+		Outputs: []consensus.TxOutput{{Value: 900_000, CovenantType: consensus.COV_TYPE_HTLC, CovenantData: htlcData}},
+	}
+	if err := consensus.SignTransaction(fundTx, utxos, devnetGenesisChainID, fromKey); err != nil {
+		t.Fatalf("SignTransaction(htlcFund): %v", err)
+	}
+	fundBytes := mustMarshalTxForNodeTest(t, fundTx)
+	_, fundTxID, fundWTxID, _, err := consensus.ParseTx(fundBytes)
+	if err != nil {
+		t.Fatalf("ParseTx(htlcFund): %v", err)
+	}
+	refundBytes, refundTxID, refundWTxID := buildSignedHTLCRefundTx(t, fundTxID, refundKeyID, fromKey, toAddr)
+	return fundBytes, fundWTxID, refundBytes, refundTxID, refundWTxID
+}
+
+func buildSignedHTLCRefundTx(t *testing.T, fundTxID, refundKeyID [32]byte, fromKey *consensus.MLDSA87Keypair, toAddr []byte) ([]byte, [32]byte, [32]byte) {
+	t.Helper()
+	refundTx := &consensus.Tx{
+		Version: 1,
+		TxKind:  0x00,
+		TxNonce: 12,
+		Inputs:  []consensus.TxInput{{PrevTxid: fundTxID, PrevVout: 0}},
+		Outputs: []consensus.TxOutput{{Value: 800_000, CovenantType: consensus.COV_TYPE_P2PK, CovenantData: append([]byte(nil), toAddr...)}},
+	}
+	digest, err := consensus.SighashV1DigestWithType(refundTx, 0, 900_000, devnetGenesisChainID, consensus.SIGHASH_ALL)
+	if err != nil {
+		t.Fatalf("SighashV1DigestWithType(htlcRefund): %v", err)
+	}
+	sig, err := fromKey.SignDigest32(digest)
+	if err != nil {
+		t.Fatalf("SignDigest32(htlcRefund): %v", err)
+	}
+	refundTx.Witness = []consensus.WitnessItem{
+		{SuiteID: consensus.SUITE_ID_SENTINEL, Pubkey: refundKeyID[:], Signature: []byte{0x01}},
+		{SuiteID: consensus.SUITE_ID_ML_DSA_87, Pubkey: fromKey.PubkeyBytes(), Signature: append(sig, consensus.SIGHASH_ALL)},
+	}
+	refundBytes := mustMarshalTxForNodeTest(t, refundTx)
+	_, refundTxID, refundWTxID, _, err := consensus.ParseTx(refundBytes)
+	if err != nil {
+		t.Fatalf("ParseTx(htlcRefund): %v", err)
+	}
+	return refundBytes, refundTxID, refundWTxID
+}
+
+func buildConcurrentConnectBlocks(t *testing.T, prevHash [32]byte, fundBytes []byte, fundWTxID [32]byte) [][]byte {
+	t.Helper()
+	target := consensus.POW_LIMIT
+	subsidy101 := consensus.BlockSubsidy(101, 0)
+	cb101 := coinbaseWithWitnessCommitmentAndP2PKValueForWtxids(t, 101, subsidy101+100_000, [][32]byte{{}, fundWTxID})
+	b101 := buildMultiTxBlock(t, prevHash, target, 1001, cb101, fundBytes)
+	h101, err := connectedBlockHash(b101)
+	if err != nil {
+		t.Fatalf("connectedBlockHash(101): %v", err)
+	}
+	subsidy102 := consensus.BlockSubsidy(102, subsidy101)
+	b102 := buildMultiTxBlock(t, h101, target, 1002, coinbaseWithWitnessCommitmentAndP2PKValueAtHeight(t, 102, subsidy102))
+	h102, err := connectedBlockHash(b102)
+	if err != nil {
+		t.Fatalf("connectedBlockHash(102): %v", err)
+	}
+	subsidy103 := consensus.BlockSubsidy(103, subsidy101+subsidy102)
+	b103 := buildMultiTxBlock(t, h102, target, 1003, coinbaseWithWitnessCommitmentAndP2PKValueAtHeight(t, 103, subsidy103))
+	return [][]byte{b101, b102, b103}
+}
+
+func buildConcurrentConnectFixture(t *testing.T) concurrentConnectFixture {
+	t.Helper()
+	fromKey := mustNodeMLDSA87Keypair(t)
+	fromAddr := consensus.P2PKCovenantDataForPubkey(fromKey.PubkeyBytes())
+	toAddr := testP2PKCovenantData(0x55)
+	values := make([]uint64, 18)
+	for i := range values {
+		values[i] = 1_000_000
+	}
+	st, ops := testSpendableChainState(fromAddr, values)
+	validBytes := mustBuildSignedTransferTx(t, st.Utxos, []consensus.Outpoint{ops[0]}, 100_000, 100_000, 1, fromKey, fromAddr, toAddr)
+	_, validTxID, validWTxID, _, err := consensus.ParseTx(validBytes)
+	if err != nil {
+		t.Fatalf("ParseTx(valid): %v", err)
+	}
+	var missingPrev [32]byte
+	missingPrev[0] = 0xee
+	missingBytes, missingTxID, missingWTxID := mustMarshalUnsignedFixtureTx(t, 2, []consensus.TxInput{{PrevTxid: missingPrev, PrevVout: 0}}, toAddr)
+	fundBytes, fundWTxID, refundBytes, refundTxID, refundWTxID := buildConcurrentHTLCTransactions(t, st.Utxos, ops[1], fromKey, toAddr)
+	blocks := buildConcurrentConnectBlocks(t, st.TipHash, fundBytes, fundWTxID)
+	return concurrentConnectFixture{
+		state:           st,
+		validBytes:      validBytes,
+		validTxID:       validTxID,
+		validWTxID:      validWTxID,
+		htlcRefundBytes: refundBytes,
+		htlcRefundTxID:  refundTxID,
+		htlcRefundWTxID: refundWTxID,
+		missingBytes:    missingBytes,
+		missingTxID:     missingTxID,
+		missingWTxID:    missingWTxID,
+		malformedBytes:  []byte{0x01, 0x00},
+		blocks:          blocks,
+	}
+}
+
+func checkConcurrentHTLCError(disp RelayAdmissionDisposition, admitErr *TxAdmitError) (isPostTip bool, errMsg string) {
+	switch disp {
+	case RelayAdmissionMissingDependency:
+		if admitErr.Kind != TxAdmitRejected || admitErr.Message != "TX_ERR_MISSING_UTXO: utxo not found" {
+			return false, fmt.Sprintf("htlc missing-dep err=%+v", admitErr)
+		}
+		return false, ""
+	case RelayAdmissionUnavailable:
+		if admitErr.Kind != TxAdmitUnavailable || admitErr.Message != "pending-outpoint owner tip does not match the guarded chainstate tip" {
+			return false, fmt.Sprintf("htlc unavailable err=%+v", admitErr)
+		}
+		return true, ""
+	default:
+		return false, fmt.Sprintf("htlc incoherent snapshot outcome: disp=%v err=%+v", disp, admitErr)
+	}
+}
+
+func checkConcurrentHTLCOutcome(res RelayAdmissionResult, wantTxID, wantWTxID [32]byte) (isPostTip bool, errMsg string) {
+	if res.TxID != wantTxID || res.WTxID != wantWTxID {
+		return false, fmt.Sprintf("htlc identity mismatch: got=(%x,%x)", res.TxID, res.WTxID)
+	}
+	var admitErr *TxAdmitError
+	if !errors.As(res.Err, &admitErr) {
+		return false, fmt.Sprintf("htlc missing TxAdmitError: %+v", res)
+	}
+	return checkConcurrentHTLCError(res.Disposition, admitErr)
+}
+
+func checkConcurrentValidOutcome(res RelayAdmissionResult, wantTxID, wantWTxID [32]byte, first bool) string {
+	if res.TxID != wantTxID || res.WTxID != wantWTxID {
+		return fmt.Sprintf("valid identity mismatch: got=(%x,%x)", res.TxID, res.WTxID)
+	}
+	if first {
+		if res.Err != nil || res.Disposition != RelayAdmissionRetained {
+			return fmt.Sprintf("first valid admission unexpected outcome: disp=%v err=%v", res.Disposition, res.Err)
+		}
+		return ""
+	}
+	if res.Disposition != RelayAdmissionDuplicate {
+		return fmt.Sprintf("repeat valid admission unexpected outcome: disp=%v err=%v", res.Disposition, res.Err)
+	}
+	return ""
+}
+
+func checkConcurrentMissingOutcome(res RelayAdmissionResult, wantTxID, wantWTxID [32]byte) string {
+	if res.Disposition != RelayAdmissionMissingDependency || res.TxID != wantTxID || res.WTxID != wantWTxID {
+		return fmt.Sprintf("missing-input unexpected result: %+v", res)
+	}
+	return ""
+}
+
+func checkConcurrentMalformedOutcome(res RelayAdmissionResult) string {
+	if res.Disposition != RelayAdmissionStableTerminalReject || res.TxID != ([32]byte{}) || res.WTxID != ([32]byte{}) {
+		return fmt.Sprintf("malformed unexpected result: %+v", res)
+	}
+	return ""
+}
+
+func checkConcurrentRejectOutcome(mp *Mempool, f concurrentConnectFixture, step int) string {
+	if step%2 == 0 {
+		return checkConcurrentMissingOutcome(mp.AddRemoteTxForRelay(f.missingBytes, nil), f.missingTxID, f.missingWTxID)
+	}
+	return checkConcurrentMalformedOutcome(mp.AddRemoteTxForRelay(f.malformedBytes, nil))
+}
+
+func waitConcurrentSignal(t *testing.T, ch <-chan struct{}, errCh <-chan string, label string) {
+	t.Helper()
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-ch:
+	case msg := <-errCh:
+		t.Fatalf("concurrent admission worker failed while waiting for %s: %s", label, msg)
+	case <-timer.C:
+		t.Fatalf("timed out waiting for %s", label)
+	}
+}
+
+type connectBlockResult struct {
+	summary *ChainStateConnectSummary
+	err     error
+}
+
+func connectBlockBounded(t *testing.T, st *ChainState, blk []byte, wantHeight uint64, w *concurrentWorkersState) {
+	t.Helper()
+	done := make(chan connectBlockResult, 1)
+	w.wg.Go(func() {
+		target := consensus.POW_LIMIT
+		summary, err := st.ConnectBlockWithSuiteContext(blk, &target, nil, devnetGenesisChainID, nil, nil)
+		done <- connectBlockResult{summary: summary, err: err}
+	})
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	select {
+	case res := <-done:
+		if res.err != nil || res.summary == nil || res.summary.BlockHeight != wantHeight {
+			t.Fatalf("ConnectBlockWithSuiteContext(height=%d): summary=%+v err=%v", wantHeight, res.summary, res.err)
+		}
+	case msg := <-w.errCh:
+		t.Fatalf("concurrent admission worker failed during ConnectBlockWithSuiteContext(height=%d): %s", wantHeight, msg)
+	case <-timer.C:
+		t.Fatalf("timed out waiting for ConnectBlockWithSuiteContext(height=%d)", wantHeight)
+	}
+}
+
+type concurrentWorkersState struct {
+	stop                 chan struct{}
+	validReady           chan struct{}
+	preReady             chan struct{}
+	postReady            chan struct{}
+	otherReady           chan struct{}
+	postValidReady       chan struct{}
+	postOtherReady       chan struct{}
+	errCh                chan string
+	stopOnce             sync.Once
+	waitOnce             sync.Once
+	exited               atomic.Bool
+	postConnect          atomic.Bool
+	wg                   sync.WaitGroup
+	validCount           atomic.Int64
+	postValidCount       atomic.Int64
+	htlcMissingCount     atomic.Int64
+	htlcPostTipCount     atomic.Int64
+	htlcPostConnectCount atomic.Int64
+	missingCount         atomic.Int64
+	malformedCount       atomic.Int64
+	postMissingCount     atomic.Int64
+	postMalformedCount   atomic.Int64
+}
+
+func (w *concurrentWorkersState) stopAndWait(t *testing.T) bool {
+	t.Helper()
+	w.waitOnce.Do(func() {
+		w.stopOnce.Do(func() { close(w.stop) })
+		done := make(chan struct{})
+		go func() {
+			w.wg.Wait()
+			close(done)
+		}()
+		timer := time.NewTimer(10 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-done:
+			w.exited.Store(true)
+		case <-timer.C:
+			t.Errorf("timed out waiting for concurrent admission workers to stop")
+		}
+	})
+	return w.exited.Load()
+}
+
+func (w *concurrentWorkersState) reportErr(msg string) {
+	select {
+	case w.errCh <- msg:
+	default:
+	}
+}
+
+func startConcurrentAdmissionWorkers(mp *Mempool, f concurrentConnectFixture) *concurrentWorkersState {
+	w := &concurrentWorkersState{
+		stop:           make(chan struct{}),
+		validReady:     make(chan struct{}),
+		preReady:       make(chan struct{}),
+		postReady:      make(chan struct{}),
+		otherReady:     make(chan struct{}),
+		postValidReady: make(chan struct{}),
+		postOtherReady: make(chan struct{}),
+		errCh:          make(chan string, 8),
+	}
+	w.wg.Add(3)
+	go runConcurrentValidWorker(mp, f, w)
+	go runConcurrentHTLCWorker(mp, f, w)
+	go runConcurrentRejectWorker(mp, f, w)
+	return w
+}
+
+func (w *concurrentWorkersState) recordValidStep(step int, afterConnect bool, readyOnce, postOnce *sync.Once) {
+	w.validCount.Add(1)
+	if step > 0 {
+		readyOnce.Do(func() { close(w.validReady) })
+	}
+	if afterConnect && step > 0 {
+		w.postValidCount.Add(1)
+		postOnce.Do(func() { close(w.postValidReady) })
+	}
+}
+
+func runConcurrentValidWorker(mp *Mempool, f concurrentConnectFixture, w *concurrentWorkersState) {
+	defer w.wg.Done()
+	var readyOnce, postOnce sync.Once
+	for i := 0; ; i++ {
+		select {
+		case <-w.stop:
+			return
+		default:
+		}
+		afterConnect := w.postConnect.Load()
+		if msg := checkConcurrentValidOutcome(mp.AddRemoteTxForRelay(f.validBytes, nil), f.validTxID, f.validWTxID, i == 0); msg != "" {
+			w.reportErr(msg)
+			return
+		}
+		w.recordValidStep(i, afterConnect, &readyOnce, &postOnce)
+	}
+}
+
+func (w *concurrentWorkersState) recordHTLCStep(isPost, afterConnect bool, preOnce, postOnce *sync.Once) {
+	if isPost {
+		w.htlcPostTipCount.Add(1)
+		if afterConnect {
+			w.htlcPostConnectCount.Add(1)
+			postOnce.Do(func() { close(w.postReady) })
+		}
+		return
+	}
+	w.htlcMissingCount.Add(1)
+	preOnce.Do(func() { close(w.preReady) })
+}
+
+func runConcurrentHTLCWorker(mp *Mempool, f concurrentConnectFixture, w *concurrentWorkersState) {
+	defer w.wg.Done()
+	var preOnce, postOnce sync.Once
+	for {
+		select {
+		case <-w.stop:
+			return
+		default:
+		}
+		afterConnect := w.postConnect.Load()
+		isPost, msg := checkConcurrentHTLCOutcome(mp.AddRemoteTxForRelay(f.htlcRefundBytes, nil), f.htlcRefundTxID, f.htlcRefundWTxID)
+		if msg != "" {
+			w.reportErr(msg)
+			return
+		}
+		if afterConnect && !isPost {
+			w.reportErr("htlc observed pre-connect state after connected blocks")
+			return
+		}
+		w.recordHTLCStep(isPost, afterConnect, &preOnce, &postOnce)
+	}
+}
+
+func (w *concurrentWorkersState) recordPostRejectStep(step int, postOnce *sync.Once) {
+	if step%2 == 0 {
+		w.postMissingCount.Add(1)
+	} else {
+		w.postMalformedCount.Add(1)
+	}
+	if w.postMissingCount.Load() > 0 && w.postMalformedCount.Load() > 0 {
+		postOnce.Do(func() { close(w.postOtherReady) })
+	}
+}
+
+func (w *concurrentWorkersState) recordRejectStep(step int, afterConnect bool, readyOnce, postOnce *sync.Once) {
+	if step%2 == 0 {
+		w.missingCount.Add(1)
+	} else {
+		w.malformedCount.Add(1)
+	}
+	if w.missingCount.Load() > 0 && w.malformedCount.Load() > 0 {
+		readyOnce.Do(func() { close(w.otherReady) })
+	}
+	if afterConnect {
+		w.recordPostRejectStep(step, postOnce)
+	}
+}
+
+func runConcurrentRejectWorker(mp *Mempool, f concurrentConnectFixture, w *concurrentWorkersState) {
+	defer w.wg.Done()
+	var readyOnce, postOnce sync.Once
+	for i := 0; ; i++ {
+		select {
+		case <-w.stop:
+			return
+		default:
+		}
+		afterConnect := w.postConnect.Load()
+		if msg := checkConcurrentRejectOutcome(mp, f, i); msg != "" {
+			w.reportErr(msg)
+			return
+		}
+		w.recordRejectStep(i, afterConnect, &readyOnce, &postOnce)
+	}
+}
+
+func assertConcurrentWorkerCounts(t *testing.T, w *concurrentWorkersState) {
+	t.Helper()
+	checks := []struct {
+		label string
+		got   int64
+		min   int64
+	}{
+		{label: "valid", got: w.validCount.Load(), min: 3},
+		{label: "post-valid", got: w.postValidCount.Load(), min: 1},
+		{label: "missing", got: w.missingCount.Load(), min: 1},
+		{label: "malformed", got: w.malformedCount.Load(), min: 1},
+		{label: "post-missing", got: w.postMissingCount.Load(), min: 1},
+		{label: "post-malformed", got: w.postMalformedCount.Load(), min: 1},
+		{label: "htlc-pre", got: w.htlcMissingCount.Load(), min: 1},
+		{label: "htlc-post", got: w.htlcPostTipCount.Load(), min: 1},
+		{label: "htlc-post-connect", got: w.htlcPostConnectCount.Load(), min: 1},
+	}
+	for _, c := range checks {
+		if c.got < c.min {
+			t.Fatalf("concurrent %s count=%d, want >=%d", c.label, c.got, c.min)
+		}
+	}
+}
+
+func assertFreshPostConnectHTLC(t *testing.T, f concurrentConnectFixture) {
+	t.Helper()
+	freshMP := mustNewTestMempool(t, f.state, nil)
+	res := freshMP.AddRemoteTxForRelay(f.htlcRefundBytes, nil)
+	if res.Err != nil || res.Disposition != RelayAdmissionRetained {
+		t.Fatalf("fresh post-connect htlc refund=%+v, want RETAINED", res)
+	}
+	if res.TxID != f.htlcRefundTxID || res.WTxID != f.htlcRefundWTxID {
+		t.Fatalf("fresh post-connect htlc identity=(%x,%x), want (%x,%x)", res.TxID, res.WTxID, f.htlcRefundTxID, f.htlcRefundWTxID)
+	}
+}
+
+func applySingleBlockLocked(t *testing.T, st *ChainState, blockBytes []byte) {
+	t.Helper()
+	target := consensus.POW_LIMIT
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	blockHeight, expectedPrevHash, workState, err := st.connectBlockWorkStateLocked(false)
+	if err != nil {
+		t.Fatalf("connectBlockWorkStateLocked: %v", err)
+	}
+	summary, err := consensus.ConnectBlockBasicInMemoryAtHeightAndSuiteContext(
+		blockBytes, expectedPrevHash, &target, blockHeight, nil, &workState, devnetGenesisChainID, nil, nil,
+	)
+	if err != nil {
+		t.Fatalf("ConnectBlockBasicInMemoryAtHeightAndSuiteContext: %v", err)
+	}
+	blockHash, err := connectedBlockHash(blockBytes)
+	if err != nil {
+		t.Fatalf("connectedBlockHash: %v", err)
+	}
+	if _, err := st.applyConnectedBlockLocked(blockHeight, blockHash, &workState, summary); err != nil {
+		t.Fatalf("applyConnectedBlockLocked: %v", err)
+	}
+}
+
+func connectBlockUnderHeldAdmissionLock(t *testing.T, st *ChainState, mp *Mempool, blockBytes []byte) {
+	t.Helper()
+	owner := mp.PendingOutpointOwner()
+	if _, err := owner.beginTransition(); err != nil {
+		t.Fatalf("beginTransition: %v", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			owner.endTransitionAborted()
+		}
+	}()
+	applySingleBlockLocked(t, st, blockBytes)
+	if err := owner.commitStableTip(pendingOutpointTipOf(st)); err != nil {
+		t.Fatalf("commitStableTip: %v", err)
+	}
+	committed = true
+}
+
+func assertParkedHTLCRetained(t *testing.T, mp *Mempool, f concurrentConnectFixture, res RelayAdmissionResult) {
+	t.Helper()
+	if res.Err != nil || res.Disposition != RelayAdmissionRetained || res.HasAdmissionContext {
+		t.Fatalf("parked admission result=%+v, want RETAINED", res)
+	}
+	if res.TxID != f.htlcRefundTxID || res.WTxID != f.htlcRefundWTxID {
+		t.Fatalf("parked admission identity=(%x,%x), want (%x,%x)", res.TxID, res.WTxID, f.htlcRefundTxID, f.htlcRefundWTxID)
+	}
+	requireCompactStandardPresent(t, mp, f.htlcRefundTxID, f.htlcRefundWTxID, f.htlcRefundBytes, len(f.htlcRefundBytes))
+}
+
+func testAddTxSnapshotBoundsParkedOnAdmissionFence(t *testing.T) {
+	f := buildConcurrentConnectFixture(t)
+	mp := mustNewTestMempool(t, f.state, nil)
+	synctest.Test(t, func(t *testing.T) {
+		f.state.admissionMu.Lock()
+		locked := true
+		defer func() {
+			if locked {
+				f.state.admissionMu.Unlock()
+			}
+		}()
+
+		done := make(chan RelayAdmissionResult, 1)
+		go func() {
+			done <- mp.AddRemoteTxForRelay(f.htlcRefundBytes, nil)
+		}()
+		synctest.Wait()
+		select {
+		case res := <-done:
+			t.Fatalf("admission bypassed held admission fence: %+v", res)
+		default:
+		}
+
+		connectBlockUnderHeldAdmissionLock(t, f.state, mp, f.blocks[0])
+		locked = false
+		f.state.admissionMu.Unlock()
+
+		synctest.Wait()
+		res := <-done
+		assertParkedHTLCRetained(t, mp, f, res)
+	})
+}
+
+func testAddTxSnapshotBoundsParallelWorkers(t *testing.T) {
+	f := buildConcurrentConnectFixture(t)
+	mp := mustNewTestMempool(t, f.state, nil)
+
+	w := startConcurrentAdmissionWorkers(mp, f)
+	defer w.stopAndWait(t)
+
+	waitConcurrentSignal(t, w.validReady, w.errCh, "pre-connect valid admission")
+	waitConcurrentSignal(t, w.preReady, w.errCh, "pre-connect htlc admission")
+	waitConcurrentSignal(t, w.otherReady, w.errCh, "pre-connect reject admission")
+
+	for i, blk := range f.blocks {
+		connectBlockBounded(t, f.state, blk, uint64(101+i), w)
+	}
+	w.postConnect.Store(true)
+	waitConcurrentSignal(t, w.postReady, w.errCh, "post-connect htlc admission")
+	waitConcurrentSignal(t, w.postValidReady, w.errCh, "post-connect valid duplicate admission")
+	waitConcurrentSignal(t, w.postOtherReady, w.errCh, "post-connect reject admission")
+	if !w.stopAndWait(t) {
+		return
+	}
+
+	close(w.errCh)
+	for msg := range w.errCh {
+		t.Fatalf("concurrent admission worker failed: %s", msg)
+	}
+	assertConcurrentWorkerCounts(t, w)
+	assertFreshPostConnectHTLC(t, f)
+}
+
+func buildHeadersStoreUpTo(t *testing.T, maxHeight uint64) *BlockStore {
+	t.Helper()
+	bs := mustCreateBlockStore(t, BlockStorePath(t.TempDir()))
+	for h := uint64(0); h <= maxHeight; h++ {
+		mustPutBlock(t, bs, h, byte(h+1), h+1, []byte("h"))
+	}
+	return bs
+}
+
+func installMidWindowReadGate(t *testing.T, validHeader []byte) (<-chan struct{}, func()) {
+	t.Helper()
+	prevRead := readFileByPathFn
+	t.Cleanup(func() { readFileByPathFn = prevRead })
+	inWindow := make(chan struct{})
+	releaseWindow := make(chan struct{})
+	var inOnce, releaseOnce sync.Once
+	readFileByPathFn = func(string, int64) ([]byte, error) {
+		inOnce.Do(func() { close(inWindow) })
+		<-releaseWindow
+		return validHeader, nil
+	}
+	return inWindow, func() { releaseOnce.Do(func() { close(releaseWindow) }) }
+}
+
+func waitMidWindowEntered(t *testing.T, inWindow <-chan struct{}, admitDone <-chan RelayAdmissionResult) {
+	t.Helper()
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-inWindow:
+	case res := <-admitDone:
+		t.Fatalf("admission returned before header read: %+v", res)
+	case <-timer.C:
+		t.Fatal("timed out waiting for admission to enter header read")
+	}
+}
+
+func waitWriterQueuedOnAdmissionMu(t *testing.T, st *ChainState, connectErr <-chan error) {
+	t.Helper()
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case err := <-connectErr:
+			t.Fatalf("ConnectBlockWithSuiteContext bypassed held admissionMu: %v", err)
+		case <-timer.C:
+			t.Fatal("timed out waiting for writer to park on admissionMu")
+		default:
+		}
+		if !st.admissionMu.TryRLock() {
+			return
+		}
+		st.admissionMu.RUnlock()
+		runtime.Gosched()
+	}
+}
+
+func waitChannelOrTimeout[T any](t *testing.T, ch <-chan T, label string) T {
+	t.Helper()
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	select {
+	case v := <-ch:
+		return v
+	case <-timer.C:
+		t.Fatalf("timed out waiting for %s", label)
+		var zero T
+		return zero
+	}
+}
+
+func waitWaitGroupBounded(t *testing.T, wg *sync.WaitGroup, label string) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		t.Errorf("timed out waiting for %s", label)
+	}
+}
+
+func testAddTxSnapshotBoundsWriterBlockedBetweenViewAndSnapshot(t *testing.T) {
+	f := buildConcurrentConnectFixture(t)
+	mp := mustNewTestMempool(t, f.state, buildHeadersStoreUpTo(t, 100))
+	inWindow, release := installMidWindowReadGate(t, testHeaderBytes(1, 1))
+
+	var wg sync.WaitGroup
+	defer func() {
+		release()
+		waitWaitGroupBounded(t, &wg, "mid-window goroutines")
+	}()
+
+	admitDone := make(chan RelayAdmissionResult, 1)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		admitDone <- mp.AddRemoteTxForRelay(f.htlcRefundBytes, nil)
+	}()
+	waitMidWindowEntered(t, inWindow, admitDone)
+	if f.state.admissionMu.TryLock() {
+		f.state.admissionMu.Unlock()
+		t.Fatal("admissionMu not held for read between view and snapshot")
+	}
+
+	connectErr := make(chan error, 1)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		target := consensus.POW_LIMIT
+		_, err := f.state.ConnectBlockWithSuiteContext(f.blocks[0], &target, nil, devnetGenesisChainID, nil, nil)
+		connectErr <- err
+	}()
+	waitWriterQueuedOnAdmissionMu(t, f.state, connectErr)
+
+	release()
+	res := waitChannelOrTimeout(t, admitDone, "mid-window admission")
+	if err := waitChannelOrTimeout(t, connectErr, "blocked ConnectBlockWithSuiteContext"); err != nil {
+		t.Fatalf("ConnectBlockWithSuiteContext(b101): %v", err)
+	}
+	assertAddTxRelayOutcome(t, res, RelayAdmissionMissingDependency, TxAdmitRejected, "TX_ERR_MISSING_UTXO: utxo not found", f.htlcRefundTxID, f.htlcRefundWTxID)
+	if f.state.view().height != 101 {
+		t.Fatalf("post-connect height=%d, want 101", f.state.view().height)
+	}
+}
+
+func TestAddTxSnapshotBoundsConcurrentConnectBlock(t *testing.T) {
+	t.Run("parked_on_admission_fence", testAddTxSnapshotBoundsParkedOnAdmissionFence)
+	t.Run("writer_blocked_between_view_and_snapshot", testAddTxSnapshotBoundsWriterBlockedBetweenViewAndSnapshot)
+	t.Run("parallel_workers", testAddTxSnapshotBoundsParallelWorkers)
+}
+
+type nodePackageFuncIndex struct {
+	addTx   *ast.FuncDecl
+	funcs   map[string][]*ast.FuncDecl
+	methods map[string][]*ast.FuncDecl
+	vars    map[string][]*ast.FuncDecl
+	types   map[string]ast.Expr
+}
+
+type addTxGuardPositions struct {
+	guardIdx   int
+	guardCount int
+	deferIdx   int
+	deferCount int
+	viewIdx    int
+	viewCount  int
+	checkIdx   int
+	checkCount int
+}
+
+func isNodeProductionFile(entry os.DirEntry) bool {
+	if entry.IsDir() {
+		return false
+	}
+	name := entry.Name()
+	return strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go")
+}
+
+func parseNodeProductionFiles(t *testing.T) []*ast.File {
+	t.Helper()
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("read node package directory: %v", err)
+	}
+	fset := token.NewFileSet()
+	var files []*ast.File
+	for _, entry := range entries {
+		if !isNodeProductionFile(entry) {
+			continue
+		}
+		name := entry.Name()
+		file, err := parser.ParseFile(fset, name, nil, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		if file.Name.Name != "node" {
+			t.Fatalf("file %s declares package %q, want node", name, file.Name.Name)
+		}
+		files = append(files, file)
+	}
+	return files
+}
+
+func receiverBaseTypeName(recv *ast.FieldList) string {
+	if recv == nil || len(recv.List) == 0 {
+		return ""
+	}
+	expr := recv.List[0].Type
+	if star, ok := expr.(*ast.StarExpr); ok {
+		expr = star.X
+	}
+	if id, ok := expr.(*ast.Ident); ok {
+		return id.Name
+	}
+	return ""
+}
+
+func receiverVarName(recv *ast.FieldList) string {
+	if recv == nil || len(recv.List) == 0 || len(recv.List[0].Names) == 0 {
+		return ""
+	}
+	return recv.List[0].Names[0].Name
+}
+
+func (idx *nodePackageFuncIndex) recordFuncDecl(t *testing.T, fn *ast.FuncDecl) {
+	t.Helper()
+	recvType := receiverBaseTypeName(fn.Recv)
+	if recvType == "admissionMutex" {
+		return
+	}
+	if recvType == "Mempool" && fn.Name.Name == "addTxWithSource" {
+		if idx.addTx != nil {
+			t.Fatal("duplicate (*Mempool).addTxWithSource declaration")
+		}
+		idx.addTx = fn
+	}
+	if recvType == "" {
+		idx.funcs[fn.Name.Name] = append(idx.funcs[fn.Name.Name], fn)
+		return
+	}
+	idx.methods[fn.Name.Name] = append(idx.methods[fn.Name.Name], fn)
+}
+
+func (idx *nodePackageFuncIndex) recordTypeDecl(decl *ast.GenDecl) {
+	if decl.Tok != token.TYPE {
+		return
+	}
+	for _, spec := range decl.Specs {
+		if ts, ok := spec.(*ast.TypeSpec); ok {
+			idx.types[ts.Name.Name] = ts.Type
+		}
+	}
+}
+
+func (idx *nodePackageFuncIndex) recordVarSpec(vs *ast.ValueSpec) {
+	if len(vs.Values) == 0 {
+		return
+	}
+	for i, name := range vs.Names {
+		valIdx := min(i, len(vs.Values)-1)
+		refs := collectNodeDirectDecls(vs.Values[valIdx], *idx)
+		if len(refs) > 0 {
+			idx.vars[name.Name] = append(idx.vars[name.Name], refs...)
+		}
+	}
+}
+
+func (idx *nodePackageFuncIndex) recordVarDecl(decl *ast.GenDecl) {
+	if decl.Tok != token.VAR {
+		return
+	}
+	for _, spec := range decl.Specs {
+		if vs, ok := spec.(*ast.ValueSpec); ok {
+			idx.recordVarSpec(vs)
+		}
+	}
+}
+
+func (idx *nodePackageFuncIndex) recordFileFuncsAndTypes(t *testing.T, file *ast.File) {
+	t.Helper()
+	for _, decl := range file.Decls {
+		switch d := decl.(type) {
+		case *ast.FuncDecl:
+			idx.recordFuncDecl(t, d)
+		case *ast.GenDecl:
+			idx.recordTypeDecl(d)
+		}
+	}
+}
+
+func (idx *nodePackageFuncIndex) recordFileVars(file *ast.File) {
+	for _, decl := range file.Decls {
+		if gd, ok := decl.(*ast.GenDecl); ok {
+			idx.recordVarDecl(gd)
+		}
+	}
+}
+
+func indexNodePackageFuncs(t *testing.T, files []*ast.File) nodePackageFuncIndex {
+	t.Helper()
+	idx := nodePackageFuncIndex{
+		funcs:   make(map[string][]*ast.FuncDecl),
+		methods: make(map[string][]*ast.FuncDecl),
+		vars:    make(map[string][]*ast.FuncDecl),
+		types:   make(map[string]ast.Expr),
+	}
+	for _, file := range files {
+		idx.recordFileFuncsAndTypes(t, file)
+	}
+	for _, file := range files {
+		idx.recordFileVars(file)
+	}
+	if idx.addTx == nil {
+		t.Fatal("(*Mempool).addTxWithSource declaration not found")
+	}
+	return idx
+}
+
+func selectorChain(expr ast.Expr) []string {
+	var parts []string
+	for {
+		sel, ok := expr.(*ast.SelectorExpr)
+		if !ok {
+			break
+		}
+		parts = append(parts, sel.Sel.Name)
+		expr = sel.X
+	}
+	id, ok := expr.(*ast.Ident)
+	if !ok {
+		return nil
+	}
+	parts = append(parts, id.Name)
+	slices.Reverse(parts)
+	return parts
+}
+
+func isCallWithSelector(call *ast.CallExpr, want []string, zeroArgs bool) bool {
+	if call == nil || (zeroArgs && len(call.Args) != 0) {
+		return false
+	}
+	return slices.Equal(selectorChain(call.Fun), want)
+}
+
+func isNegatedZeroArgCall(expr ast.Expr, want []string) bool {
+	unary, ok := expr.(*ast.UnaryExpr)
+	if !ok || unary.Op != token.NOT {
+		return false
+	}
+	call, ok := unary.X.(*ast.CallExpr)
+	return ok && isCallWithSelector(call, want, true)
+}
+
+func isAdmissionGuardIf(stmt ast.Stmt, recvName string) bool {
+	ifStmt, ok := stmt.(*ast.IfStmt)
+	if !ok || ifStmt.Init != nil || ifStmt.Else != nil || len(ifStmt.Body.List) == 0 {
+		return false
+	}
+	if !isNegatedZeroArgCall(ifStmt.Cond, []string{recvName, "chainState", "admissionMu", "RLockUnlessTerminal"}) {
+		return false
+	}
+	_, endsReturn := ifStmt.Body.List[len(ifStmt.Body.List)-1].(*ast.ReturnStmt)
+	return endsReturn
+}
+
+func isAdmissionGuardDefer(stmt ast.Stmt, recvName string) bool {
+	deferStmt, ok := stmt.(*ast.DeferStmt)
+	if !ok {
+		return false
+	}
+	return isCallWithSelector(deferStmt.Call, []string{recvName, "chainState", "admissionMu", "RUnlock"}, true)
+}
+
+func stmtContainsSelectorCall(stmt ast.Stmt, want []string, zeroArgs bool) bool {
+	found := false
+	ast.Inspect(stmt, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		if call, ok := n.(*ast.CallExpr); ok && isCallWithSelector(call, want, zeroArgs) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func countAdmissionMuIdents(node ast.Node) int {
+	count := 0
+	ast.Inspect(node, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok && (id.Name == "admissionMu" || id.Name == "admissionMutex") {
+			count++
+		}
+		return true
+	})
+	return count
+}
+
+func scanAddTxGuardPositions(stmts []ast.Stmt, recvName string) addTxGuardPositions {
+	pos := addTxGuardPositions{guardIdx: -1, deferIdx: -1, viewIdx: -1, checkIdx: -1}
+	viewSel := []string{recvName, "chainState", "view"}
+	checkSel := []string{recvName, "checkTransactionWithSnapshot"}
+	for i, stmt := range stmts {
+		if isAdmissionGuardIf(stmt, recvName) {
+			pos.guardIdx = i
+			pos.guardCount++
+		}
+		if isAdmissionGuardDefer(stmt, recvName) {
+			pos.deferIdx = i
+			pos.deferCount++
+		}
+		if stmtContainsSelectorCall(stmt, viewSel, true) {
+			pos.viewIdx = i
+			pos.viewCount++
+		}
+		if stmtContainsSelectorCall(stmt, checkSel, false) {
+			pos.checkIdx = i
+			pos.checkCount++
+		}
+	}
+	return pos
+}
+
+func assertAddTxGuardCounts(t *testing.T, pos addTxGuardPositions) {
+	t.Helper()
+	if pos.guardCount != 1 || pos.deferCount != 1 {
+		t.Fatalf("addTxWithSource guardCount=%d deferCount=%d, want 1/1", pos.guardCount, pos.deferCount)
+	}
+	if pos.viewCount != 1 || pos.checkCount != 1 {
+		t.Fatalf("addTxWithSource viewCount=%d checkCount=%d, want 1/1", pos.viewCount, pos.checkCount)
+	}
+}
+
+func assertAddTxAdmissionGuardLayout(t *testing.T, fn *ast.FuncDecl) {
+	t.Helper()
+	recvName := receiverVarName(fn.Recv)
+	if fn.Body == nil || recvName == "" {
+		t.Fatal("(*Mempool).addTxWithSource missing receiver name or body")
+	}
+	pos := scanAddTxGuardPositions(fn.Body.List, recvName)
+	assertAddTxGuardCounts(t, pos)
+	if pos.deferIdx != pos.guardIdx+1 || pos.deferIdx >= pos.viewIdx || pos.viewIdx >= pos.checkIdx {
+		t.Fatalf("addTxWithSource statement order guard=%d defer=%d view=%d check=%d violates continuous guard layout",
+			pos.guardIdx, pos.deferIdx, pos.viewIdx, pos.checkIdx)
+	}
+	if got := countAdmissionMuIdents(fn); got != 2 {
+		t.Fatalf("addTxWithSource references admissionMu/admissionMutex %d times, want 2", got)
+	}
+}
+
+func collectNodeDirectDecls(node ast.Node, idx nodePackageFuncIndex) []*ast.FuncDecl {
+	if node == nil {
+		return nil
+	}
+	var refs []*ast.FuncDecl
+	var visit func(ast.Node) bool
+	visit = func(n ast.Node) bool {
+		switch expr := n.(type) {
+		case *ast.SelectorExpr:
+			refs = append(refs, idx.methods[expr.Sel.Name]...)
+			ast.Inspect(expr.X, visit)
+			return false
+		case *ast.Ident:
+			refs = append(refs, idx.funcs[expr.Name]...)
+		}
+		return true
+	}
+	ast.Inspect(node, visit)
+	return refs
+}
+
+func markReachableTypes(node ast.Node, idx nodePackageFuncIndex, reachable map[string]bool) bool {
+	if node == nil {
+		return false
+	}
+	var queue []ast.Expr
+	enqueue := func(n ast.Node) {
+		ast.Inspect(n, func(cur ast.Node) bool {
+			id, ok := cur.(*ast.Ident)
+			if !ok || reachable[id.Name] {
+				return true
+			}
+			if typeExpr, exists := idx.types[id.Name]; exists {
+				reachable[id.Name] = true
+				queue = append(queue, typeExpr)
+			}
+			return true
+		})
+	}
+	enqueue(node)
+	grew := len(queue) > 0
+	for head := 0; head < len(queue); head++ {
+		enqueue(queue[head])
+	}
+	return grew
+}
+
+func collectReferencedDecls(body *ast.BlockStmt, idx nodePackageFuncIndex, reachable map[string]bool, seenSelectors map[string]bool) []*ast.FuncDecl {
+	if body == nil {
+		return nil
+	}
+	var refs []*ast.FuncDecl
+	var visit func(ast.Node) bool
+	visit = func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.SelectorExpr:
+			seenSelectors[node.Sel.Name] = true
+			for _, fn := range idx.methods[node.Sel.Name] {
+				if reachable[receiverBaseTypeName(fn.Recv)] {
+					refs = append(refs, fn)
+				}
+			}
+			ast.Inspect(node.X, visit)
+			return false
+		case *ast.Ident:
+			refs = append(refs, idx.funcs[node.Name]...)
+			refs = append(refs, idx.vars[node.Name]...)
+		}
+		return true
+	}
+	ast.Inspect(body, visit)
+	return refs
+}
+
+func appendMethodRefsForSelectors(idx nodePackageFuncIndex, reachable map[string]bool, seenSelectors map[string]bool, enqueue func(*ast.FuncDecl)) {
+	for sel := range seenSelectors {
+		for _, fn := range idx.methods[sel] {
+			if reachable[receiverBaseTypeName(fn.Recv)] {
+				enqueue(fn)
+			}
+		}
+	}
+}
+
+var addTxPublicEntrypoints = []string{"AddTx", "AddRemoteTx", "AddRemoteTxForRelay", "AddReorgTx"}
+
+func collectAddTxCallClosure(t *testing.T, idx nodePackageFuncIndex) ([]*ast.FuncDecl, map[string]bool) {
+	t.Helper()
+	visited := map[*ast.FuncDecl]bool{idx.addTx: true}
+	visitedNames := map[string]bool{idx.addTx.Name.Name: true}
+	reachable := map[string]bool{}
+	seenSelectors := map[string]bool{}
+	order := []*ast.FuncDecl{idx.addTx}
+	enqueue := func(fn *ast.FuncDecl) {
+		if visited[fn] {
+			return
+		}
+		visited[fn] = true
+		visitedNames[fn.Name.Name] = true
+		order = append(order, fn)
+	}
+	for _, name := range addTxPublicEntrypoints {
+		enqueue(findMempoolMethodDecl(t, idx, name))
+	}
+	for head := 0; head < len(order); head++ {
+		if markReachableTypes(order[head], idx, reachable) {
+			appendMethodRefsForSelectors(idx, reachable, seenSelectors, enqueue)
+		}
+		for _, next := range collectReferencedDecls(order[head].Body, idx, reachable, seenSelectors) {
+			enqueue(next)
+		}
+	}
+	return order, visitedNames
+}
+
+func assertReadTargetsInClosure(t *testing.T, idx nodePackageFuncIndex, order []*ast.FuncDecl) {
+	t.Helper()
+	readTargets := idx.vars["readFileByPathFn"]
+	if len(readTargets) == 0 {
+		t.Fatal("readFileByPathFn package variable target not indexed")
+	}
+	for _, fn := range readTargets {
+		if !slices.Contains(order, fn) {
+			t.Fatalf("addTxWithSource call closure did not visit readFileByPathFn target %q", fn.Name.Name)
+		}
+	}
+}
+
+func assertClosureNoAdmissionMu(t *testing.T, idx nodePackageFuncIndex) []*ast.FuncDecl {
+	t.Helper()
+	order, visitedNames := collectAddTxCallClosure(t, idx)
+	requiredCallees := []string{
+		"view",
+		"checkTransactionWithSnapshot",
+		"checkTxParseAndContext",
+		"admissionSnapshotForInputs",
+	}
+	for _, name := range requiredCallees {
+		if !visitedNames[name] {
+			t.Fatalf("addTxWithSource call closure did not visit expected callee %q", name)
+		}
+	}
+	assertReadTargetsInClosure(t, idx, order)
+	for _, decl := range order {
+		if decl == idx.addTx {
+			continue
+		}
+		if count := countAdmissionMuIdents(decl); count > 0 {
+			t.Fatalf("callee %s in addTxWithSource closure references admissionMu/admissionMutex (%d occurrences)",
+				decl.Name.Name, count)
+		}
+	}
+	return order
+}
+
+func findMempoolMethodDecl(t *testing.T, idx nodePackageFuncIndex, name string) *ast.FuncDecl {
+	t.Helper()
+	var found *ast.FuncDecl
+	for _, fn := range idx.methods[name] {
+		if receiverBaseTypeName(fn.Recv) != "Mempool" {
+			continue
+		}
+		if found != nil {
+			t.Fatalf("duplicate (*Mempool).%s declaration", name)
+		}
+		found = fn
+	}
+	if found == nil {
+		t.Fatalf("(*Mempool).%s declaration not found", name)
+	}
+	return found
+}
+
+func assertNoGotoStmt(t *testing.T, ownerName string, body *ast.BlockStmt) {
+	t.Helper()
+	if body == nil {
+		t.Fatalf("%s missing body", ownerName)
+	}
+	ast.Inspect(body, func(n ast.Node) bool {
+		if br, ok := n.(*ast.BranchStmt); ok && br.Tok == token.GOTO {
+			t.Fatalf("%s contains goto statement", ownerName)
+		}
+		return true
+	})
+}
+
+func stackHasLoopOrClosure(stack []ast.Node) bool {
+	for _, ancestor := range stack {
+		switch ancestor.(type) {
+		case *ast.ForStmt, *ast.RangeStmt, *ast.FuncLit:
+			return true
+		}
+	}
+	return false
+}
+
+func isDirectCallFun(stack []ast.Node, node ast.Node) bool {
+	if len(stack) == 0 {
+		return false
+	}
+	call, ok := stack[len(stack)-1].(*ast.CallExpr)
+	return ok && call.Fun == node
+}
+
+func countUnloopedSelectorCalls(t *testing.T, ownerName string, body *ast.BlockStmt, selName string) int {
+	t.Helper()
+	count := 0
+	ast.PreorderStack(body, nil, func(n ast.Node, stack []ast.Node) bool {
+		sel, ok := n.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != selName {
+			return true
+		}
+		if !isDirectCallFun(stack, sel) {
+			t.Fatalf("%s references %s outside direct call", ownerName, selName)
+		}
+		if stackHasLoopOrClosure(stack) {
+			t.Fatalf("%s calls %s inside loop or closure", ownerName, selName)
+		}
+		count++
+		return true
+	})
+	return count
+}
+
+func assertSelectorCallCount(t *testing.T, ownerName string, body *ast.BlockStmt, selName string, want int) {
+	t.Helper()
+	if got := countUnloopedSelectorCalls(t, ownerName, body, selName); got != want {
+		t.Fatalf("%s %s calls=%d, want %d", ownerName, selName, got, want)
+	}
+}
+
+func assertClosureNoExtraParse(t *testing.T, order []*ast.FuncDecl, parseFn *ast.FuncDecl) {
+	t.Helper()
+	for _, decl := range order {
+		if decl == parseFn {
+			continue
+		}
+		assertSelectorCallCount(t, decl.Name.Name, decl.Body, "ParseTx", 0)
+		assertSelectorCallCount(t, decl.Name.Name, decl.Body, "CheckTransactionWithOwnedUtxoSetAndValidationContext", 0)
+	}
+}
+
+func assertSingleParsePath(t *testing.T, idx nodePackageFuncIndex, order []*ast.FuncDecl) {
+	t.Helper()
+	for _, name := range addTxPublicEntrypoints {
+		fn := findMempoolMethodDecl(t, idx, name)
+		assertNoGotoStmt(t, name, fn.Body)
+		assertSelectorCallCount(t, name, fn.Body, "addTxWithSource", 1)
+		assertSelectorCallCount(t, name, fn.Body, "ParseTx", 0)
+	}
+	assertNoGotoStmt(t, "addTxWithSource", idx.addTx.Body)
+	assertSelectorCallCount(t, "addTxWithSource", idx.addTx.Body, "checkTransactionWithSnapshot", 1)
+	assertSelectorCallCount(t, "addTxWithSource", idx.addTx.Body, "checkTxParseAndContext", 0)
+	assertSelectorCallCount(t, "addTxWithSource", idx.addTx.Body, "ParseTx", 0)
+
+	checkFn := findMempoolMethodDecl(t, idx, "checkTransactionWithSnapshot")
+	assertNoGotoStmt(t, "checkTransactionWithSnapshot", checkFn.Body)
+	assertSelectorCallCount(t, "checkTransactionWithSnapshot", checkFn.Body, "checkTxParseAndContext", 1)
+	assertSelectorCallCount(t, "checkTransactionWithSnapshot", checkFn.Body, "CheckParsedTransactionWithOwnedUtxoSetAndSuiteContext", 1)
+	assertSelectorCallCount(t, "checkTransactionWithSnapshot", checkFn.Body, "CheckTransactionWithOwnedUtxoSetAndValidationContext", 0)
+	assertSelectorCallCount(t, "checkTransactionWithSnapshot", checkFn.Body, "ParseTx", 0)
+
+	parseFn := findMempoolMethodDecl(t, idx, "checkTxParseAndContext")
+	assertNoGotoStmt(t, "checkTxParseAndContext", parseFn.Body)
+	assertSelectorCallCount(t, "checkTxParseAndContext", parseFn.Body, "ParseTx", 1)
+	assertClosureNoExtraParse(t, order, parseFn)
+}
+
+func TestAddTxSnapshotBoundsAdmissionGuardContinuous(t *testing.T) {
+	files := parseNodeProductionFiles(t)
+	idx := indexNodePackageFuncs(t, files)
+	assertAddTxAdmissionGuardLayout(t, idx.addTx)
+	order := assertClosureNoAdmissionMu(t, idx)
+	assertSingleParsePath(t, idx, order)
 }

@@ -705,7 +705,7 @@ func (m *Mempool) addTxWithSource(txBytes []byte, source mempoolTxSource, probe 
 		return selectRelayDisposition(txAdmitRejected(fmt.Sprintf("invalid mempool tx source %q", source)), RelayAdmissionInternal)
 	}
 
-	snapshot := m.chainState.admissionSnapshot()
+	view := m.chainState.view()
 	policy := m.policySnapshot()
 	// Wave-6/8 (PR #1422): snap currentMinFeeRate ONCE so the cheap
 	// precheck has a stable floor input for its accept/reject decision.
@@ -715,7 +715,7 @@ func (m *Mempool) addTxWithSource(txBytes []byte, source mempoolTxSource, probe 
 	//     tx correctly rejected against the current rolling floor;
 	//     never admits below the live congestion-control level.
 	snappedFloor := m.CurrentMinFeeRateSnapshot()
-	checked, inputs, stateDelta, err := m.checkTransactionWithSnapshot(txBytes, snapshot, policy, snappedFloor, probe)
+	checked, inputs, stateDelta, err := m.checkTransactionWithSnapshot(txBytes, view, policy, snappedFloor, probe)
 	if err != nil {
 		return err
 	}
