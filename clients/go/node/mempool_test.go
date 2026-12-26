@@ -7388,6 +7388,8 @@ func TestAddTxSnapshotBoundsParseFailure(t *testing.T) {
 	noTipLarge := cloneChainState(f.stateLarge)
 	noTipSmall.HasTip, noTipSmall.Height = false, 0
 	noTipLarge.HasTip, noTipLarge.Height = false, 0
+	emptyTip := cloneChainState(f.stateSmall)
+	emptyTip.Utxos = map[consensus.Outpoint]consensus.UtxoEntry{}
 
 	cases := []struct {
 		name          string
@@ -7400,6 +7402,7 @@ func TestAddTxSnapshotBoundsParseFailure(t *testing.T) {
 		{name: "malformed", small: f.stateSmall, large: f.stateLarge, raw: f.malformedBytes, wantMsg: "TX_ERR_PARSE: unexpected EOF (u32le)", checkFollowUp: true},
 		{name: "trailing_bytes", small: f.stateSmall, large: f.stateLarge, raw: f.trailingBytes, wantMsg: "trailing bytes after canonical tx", checkFollowUp: true},
 		{name: "no_tip_malformed", small: noTipSmall, large: noTipLarge, raw: f.malformedBytes, wantMsg: "TX_ERR_PARSE: unexpected EOF (u32le)", checkFollowUp: false},
+		{name: "trailing_bytes_empty_vs_present", small: emptyTip, large: f.stateLarge, raw: f.trailingBytes, wantMsg: "trailing bytes after canonical tx", checkFollowUp: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
