@@ -15,7 +15,6 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 	"weak"
@@ -24,7 +23,7 @@ import (
 )
 
 const (
-	completeHoldPruned  uint64 = 4_325_376 // of the descriptor at each used base height
+	completeHoldPruned  uint64 = 4_325_376 // PRUNED descriptor at base heights 0, 720 and 1440
 	completeHoldArchive uint64 = 4_194_304
 	completeHoldNative  uint64 = 4_333_695 // of a PRUNED one with the fixed hold of the update after the evidence record
 	// Half covers the measured inputs and detached scopes. The other half covers transient copies, including the 48-byte
@@ -425,7 +424,7 @@ func (f completeFacts) add(held ...any) (added uint64) {
 	return added
 }
 
-// check requires f to have each part of what construct holds, by its name and with at least its length, and total to be the sum of f.
+// check verifies the listed input and scope backings by address and minimum length, then compares their charge table with total.
 func (f completeFacts) check(t testing.TB, total uint64, raw []byte, in *historyInput, law *ImageCompleteInputV1, scope *imageHistoryScope) {
 	t.Helper()
 	parts := map[string]any{"stored authority": raw, "stored checkpoint": law.StoredAuthority.Progress.Payload, "history input": in, "law input": law, "scope": scope}
@@ -516,8 +515,8 @@ func readCompleteRows(t *testing.T, w *historyTestWorld, read func(get func(rank
 	logicalMDBXAssert(t, any(err) == any(errHistoryStop), "read stored rows: %v", err)
 }
 
-// readCompleteOld reads the state of w in one update, the next one on its store, and only then counts the rows: the first keys of rank 0, the rows of every
-// generation, some bodies, and the headers, the quartets and the evidence that a descriptor names.
+// readCompleteOld reads rank 0 keys 0 through 3, generation rows for IDs 1 through 6, selected bodies, headers and evidence
+// in the next update on the store. It counts the stored rows afterwards.
 func readCompleteOld(t *testing.T, w *historyTestWorld) (old completeOld) {
 	t.Helper()
 	hash, headers := sha3.New256(), []byte(nil)
@@ -722,7 +721,7 @@ func (r *completeRun) whole(t *testing.T, replay completeReplay, reader *mdbx.Re
 	return count
 }
 
-// exhausted requires Replay to refuse a further pass without any effect.
+// exhausted checks the capacity refusal, unchanged grant and absence of offers and history callbacks on the sixth pass.
 func (r *completeRun) exhausted(t *testing.T, replay completeReplay, reader *mdbx.Reader) {
 	t.Helper()
 	calls := len(r.calls)
@@ -1016,9 +1015,8 @@ func TestImageCompleteMDBXBindings(t *testing.T) {
 	})
 }
 
-// testCompleteOwned overwrites every byte that the caller lent to the constructor or got from the law, before the hold of the walk ends. After the update the
-// descriptor, unused, used or stopped, must not keep alive any of these objects: the scope, the stage, the Reader, the Account, the walk tops, the encodings
-// and the request function.
+// testCompleteOwned spoils the mutable authority, evidence, bindings, checkpoint, presence flags and walk tops before the walk hold ends.
+// After the update it checks that the descriptor retains none of the observed backings, caller input, scope, stage, Reader, Account or request capture.
 func testCompleteOwned(t *testing.T, w *historyTestWorld, present completePresence, objects int) {
 	present.seed(t, w, func(rows []mdbx.Mutation) { completeStore(t, w, rows) })
 	for name, passes := range map[string]int{"unused": 0, "two_passes": 2, "refused_pass": -1} {
@@ -1246,7 +1244,8 @@ func testCompleteSameGrant(t *testing.T, w, archive *historyTestWorld) {
 	}
 }
 
-// testCompleteStaging runs each step after the temporary hold ended, and stages the presence after the guard was lost. A refused step spends nothing.
+// testCompleteStaging checks that presence staging, law prepayment and construction refuse a released hold without spending.
+// It also checks staging after guard loss.
 func testCompleteStaging(t *testing.T, w *historyTestWorld) {
 	presence := func(t *testing.T, s *imageHistoryScope, _ *imageCompleteStage) error {
 		stage, err := s.stageComplete()
@@ -1314,8 +1313,7 @@ func testCompleteLawPayload(t *testing.T, w *historyTestWorld) {
 	}
 }
 
-// testCompleteHeights stages base heights that no fixture path reaches and stops at the request for the reservation. Up to it the calls under test neither
-// copy derived nor allocate by height, except the flags.
+// testCompleteHeights stages small and extreme base heights and measures allocations at the reservation request.
 func testCompleteHeights(t *testing.T, w *historyTestWorld) {
 	derived := ImageCompleteDerivedV1{
 		Authority: make([]byte, mdbx.MaxMetadataBytes), Evidence: make([]byte, mdbx.MaxMetadataBytes),
@@ -1348,7 +1346,8 @@ func testCompleteHeights(t *testing.T, w *historyTestWorld) {
 			err := r.plan(t, change, historyHeld(func(s *imageHistoryScope) error {
 				return s.facts.Account.WithReservation(ImageSeedWalkResultBytesV1, func() error {
 					return s.facts.Account.WithGrowingReservationV1(func(grow func(uint64) error) error {
-						before, rate := completeAllocated(t), runtime.MemProfileRate
+						before, priorLarge := completeAllocated(t)
+						rate := runtime.MemProfileRate
 						defer func() { runtime.MemProfileRate = rate }()
 						runtime.MemProfileRate = 1
 						logicalMDBXAssert(t, s.prepayCompleteLaw(make([]byte, 549), nil) == nil, "prepayment")
@@ -1356,8 +1355,15 @@ func testCompleteHeights(t *testing.T, w *historyTestWorld) {
 						logicalMDBXAssert(t, err == nil && len(stage.flags) == tc.flags, "flags: %v %d", err, len(stage.flags))
 						stage.mark(tc.base, true, true)
 						_, err = stage.publication(math.MaxUint64, derived, func(bytes uint64) error {
-							allocated := completeAllocated(t) - before
+							total, large := completeAllocated(t)
+							allocated := total - before
 							logicalMDBXAssert(t, allocated > int64(tc.flags) && allocated < int64(tc.flags)+12<<10, "%d bytes were allocated before the request for the reservation", allocated)
+							// The fixed stream with six metadata records can exceed the threshold. Only the funded flags may also do so.
+							limit := int64(1)
+							if tc.flags >= completeOrderBytes {
+								limit++
+							}
+							logicalMDBXAssert(t, large-priorLarge <= limit, "%d allocations of at least %d bytes before the reservation, limit %d", large-priorLarge, completeOrderBytes, limit)
 							requests = append(requests, bytes)
 							if err := grow(bytes); err != nil {
 								return err
@@ -1400,11 +1406,20 @@ func testCompleteHeights(t *testing.T, w *historyTestWorld) {
 	})
 }
 
-// completeAllocated sums the profiled bytes of all allocations so far that the calls under test made themselves or through a call. It collects twice because
-// the profile may be up to two collections old.
-func completeAllocated(t *testing.T) (bytes int64) {
+// A uint32 permutation at base 720 spans 721 heights. Its backing alone can fit inside the fixed preparation allowance.
+const completeOrderBytes = 4 * 721
+
+// completeAllocated sums profiled bytes under the preparation calls and counts objects large enough for the permutation.
+// Two collections bring the profile up to date. Exclude the observation itself when measuring inside the grow callback.
+func completeAllocated(t *testing.T) (bytes, large int64) {
 	t.Helper()
-	tested := []string{").prepayCompleteLaw", ").stageComplete", "(*imageCompleteStage).publication"}
+	name := func(method any) string {
+		fn := runtime.FuncForPC(reflect.ValueOf(method).Pointer())
+		logicalMDBXAssert(t, fn != nil && fn.Name() != "", "missing allocation frame for %T", method)
+		return fn.Name()
+	}
+	tested := []string{name((*imageHistoryScope).prepayCompleteLaw), name((*imageHistoryScope).stageComplete), name((*imageCompleteStage).publication)}
+	observer := name(completeAllocated)
 	runtime.GC()
 	runtime.GC()
 	count, _ := runtime.MemProfile(nil, true)
@@ -1416,13 +1431,20 @@ func completeAllocated(t *testing.T) (bytes int64) {
 		for more := true; more; {
 			var frame runtime.Frame
 			frame, more = frames.Next()
-			if slices.ContainsFunc(tested, func(name string) bool { return strings.HasSuffix(frame.Function, name) }) {
+			if frame.Function == observer {
+				break
+			}
+			if slices.Contains(tested, frame.Function) {
 				bytes += record.AllocBytes
+				// The heap profile groups objects by allocation size and stack.
+				if record.AllocBytes >= completeOrderBytes*record.AllocObjects {
+					large += record.AllocObjects
+				}
 				break
 			}
 		}
 	}
-	return bytes
+	return bytes, large
 }
 
 // testCompleteOrder counts the comparisons of the sort and stops it at the first one above its charge.
@@ -1655,7 +1677,8 @@ func testCompleteFaultInLookup(t *testing.T, w *historyTestWorld) {
 	}
 }
 
-// testCompleteEveryCallback applies one fault at each callback and in each offer of the four ordinary passes in turn. Neither a lookup nor an offer may follow.
+// testCompleteEveryCallback varies the fault position across observed callbacks and offers in four ordinary passes.
+// Revocation skips incarnation reads, including the last read of a poll. A changed header is paired with revocation only at lookups.
 func testCompleteEveryCallback(t *testing.T, w *historyTestWorld, events int) {
 	type callbackFault struct {
 		historyFault
