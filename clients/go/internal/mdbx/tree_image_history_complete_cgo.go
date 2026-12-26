@@ -178,7 +178,7 @@ func (st *treeImageStateV1) runHCPassTailV1(phase uint8, stream *treeImageHCStre
 		return err
 	}
 	if phase == 2 && st.publication.Tag == 4 {
-		ok, err := st.compareTag4UnchangedV1(t.imageMergeOpsV1(t.write))
+		ok, err := st.compareTag4UnchangedV1(t.imageMergeOpsV1(t.write), diag)
 		return imageMergeErrV1(ok, err, diag)
 	}
 	return nil
@@ -252,7 +252,7 @@ func (st *treeImageStateV1) evalHCTruthTailV1(stream *treeImageHCStreamLaw, ops 
 	}
 	unchangedOK := true
 	if st.publication.Tag == 4 {
-		unchangedOK, err = st.compareTag4UnchangedV1(ops.merge)
+		unchangedOK, err = st.compareTag4UnchangedV1(ops.merge, "")
 		if err != nil {
 			return CommitTruthUnknown, imageMergeErrV1(false, err, "")
 		}
@@ -269,20 +269,39 @@ func hcRangeCursorV1(rank uint8, gen uint64) treeImageRangeCursorV1 {
 }
 
 // compareTag4UnchangedV1 compares target generations in ranks 1 and 8 (plus ARCHIVE ranks 2, 7, 3, and 4)
-// against ORIGINAL OLD without stopping after a boolean mismatch (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
-func (st *treeImageStateV1) compareTag4UnchangedV1(ops treeImageMergeOpsV1) (bool, error) {
+// against ORIGINAL OLD; writer final verification (non-empty diag) stops on the first measured mismatch,
+// while crossing readback (empty diag) completes remaining ranges and shared checks after boolean mismatches
+// (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8 and Section 6.4.1.9).
+func (st *treeImageStateV1) compareTag4UnchangedV1(ops treeImageMergeOpsV1, diag string) (bool, error) {
 	merge := newImageRangeMergeV1(st.hcTarget.cur, st.hcTarget.lag, st.maxKey)
-	allOK, err := merge.finishV1(ops)
-	if err != nil || st.hcTarget.profile != StorageProfileArchiveV1 {
+	allOK, err := compareTag4BaseRangesV1(&merge, ops, diag)
+	if err != nil || (diag != "" && !allOK) || st.hcTarget.profile != StorageProfileArchiveV1 {
 		return allOK, err
 	}
-	archiveOK, err := st.compareTag4ArchiveIndexesV1(&merge, ops)
+	archiveOK, err := st.compareTag4ArchiveIndexesV1(&merge, ops, diag)
 	return allOK && archiveOK, err
+}
+
+// compareTag4BaseRangesV1 drains target ranks 1 and 8 for both generations, stopping at the first
+// mismatch during writer final verification and exhausting both ranks during crossing readback.
+func compareTag4BaseRangesV1(merge *treeImageRangeMergeV1, ops treeImageMergeOpsV1, diag string) (bool, error) {
+	if diag == "" {
+		return merge.finishV1(ops)
+	}
+	for r := range 2 {
+		for side := range 2 {
+			ok, err := drainTag4CursorV1(merge, &merge.cursors[r][side], ops, false, diag)
+			if err != nil || !ok {
+				return false, err
+			}
+		}
+	}
+	return true, nil
 }
 
 // compareTag4ArchiveIndexesV1 drains ARCHIVE target ranks 2 and 7 for both generations and compares
 // each ORIGINAL OLD CURRENT rank 7 hash's shared rank 3 header and rank 4 body once.
-func (st *treeImageStateV1) compareTag4ArchiveIndexesV1(merge *treeImageRangeMergeV1, ops treeImageMergeOpsV1) (bool, error) {
+func (st *treeImageStateV1) compareTag4ArchiveIndexesV1(merge *treeImageRangeMergeV1, ops treeImageMergeOpsV1, diag string) (bool, error) {
 	allOK := true
 	for _, spec := range [4]struct {
 		rank   uint8
@@ -295,37 +314,93 @@ func (st *treeImageStateV1) compareTag4ArchiveIndexesV1(merge *treeImageRangeMer
 		{7, st.hcTarget.lag, false},
 	} {
 		cursor := hcRangeCursorV1(spec.rank, spec.gen)
-		ok, err := drainTag4ArchiveCursorV1(merge, &cursor, ops, spec.shared)
+		ok, err := drainTag4CursorV1(merge, &cursor, ops, spec.shared, diag)
 		if err != nil {
 			return false, err
+		}
+		if diag != "" && !ok {
+			return false, nil
 		}
 		allOK = allOK && ok
 	}
 	return allOK, nil
 }
 
-// drainTag4ArchiveCursorV1 drains one ARCHIVE index prefix; when shared is true it validates each
-// ORIGINAL OLD CURRENT rank 7 40-byte key and compares its shared rank 3 header and rank 4 body once.
-func drainTag4ArchiveCursorV1(merge *treeImageRangeMergeV1, cursor *treeImageRangeCursorV1, ops treeImageMergeOpsV1, shared bool) (bool, error) {
-	if !shared {
-		return merge.drainCursorV1(cursor, nil, ops)
-	}
+// drainTag4CursorV1 drains one target range prefix; when shared is true it validates each ORIGINAL OLD
+// CURRENT rank 7 40-byte key and compares its shared rank 3 header and rank 4 body once, and when diag
+// is non-empty it halts writer final verification at the first measured mismatch.
+func drainTag4CursorV1(merge *treeImageRangeMergeV1, cursor *treeImageRangeCursorV1, ops treeImageMergeOpsV1, shared bool, diag string) (bool, error) {
 	sharedOK := true
-	baseOldNext := ops.oldNextKey
-	ops.oldNextKey = func(rank uint8, prefix, seek []byte, limit uint64) ([]byte, bool, error) {
+	var state int
+	var mismatchErr error
+	if diag != "" {
+		mismatchErr = adapterError(operationUpdate, EngineStateMismatch, codeProblem, diag, nil)
+		ops.oldEqual = wrapTag4WriterEqualV1(ops.oldEqual, cursor.rank, &state, mismatchErr)
+	}
+	if shared {
+		ops.oldNextKey = wrapTag4SharedNextV1(ops.oldNextKey, ops.oldEqual, &sharedOK)
+	}
+	if diag != "" {
+		ops = wrapTag4WriterNextV1(ops, &state, mismatchErr)
+	}
+	rangeOK, err := merge.drainCursorV1(cursor, nil, ops)
+	return rangeOK && sharedOK, err
+}
+
+// wrapTag4WriterEqualV1 resets key-step state on cursor rank matches and converts boolean mismatches into mismatchErr.
+func wrapTag4WriterEqualV1(base func(DBI, []byte, uint64) (bool, error), rank uint8, state *int, mismatchErr error) func(DBI, []byte, uint64) (bool, error) {
+	return func(dbi DBI, key []byte, limit uint64) (bool, error) {
+		if dbi.Rank == rank {
+			*state = 0
+		}
+		ok, err := base(dbi, key, limit)
+		if err == nil && !ok {
+			return false, mismatchErr
+		}
+		return ok, err
+	}
+}
+
+// wrapTag4SharedNextV1 compares each pulled ORIGINAL OLD CURRENT rank 7 key's shared rank 3 header and rank 4 body once.
+func wrapTag4SharedNextV1(baseOldNext treeImageMergeNextV1, oldEqual func(DBI, []byte, uint64) (bool, error), sharedOK *bool) treeImageMergeNextV1 {
+	return func(rank uint8, prefix, seek []byte, limit uint64) ([]byte, bool, error) {
 		k, ok, err := baseOldNext(rank, prefix, seek, limit)
 		if err != nil || !ok {
 			return nil, false, err
 		}
-		eq, err := compareTag4SharedHashV1(prefix, seek, k, limit, ops.oldEqual)
+		eq, err := compareTag4SharedHashV1(prefix, seek, k, limit, oldEqual)
 		if err != nil {
 			return nil, false, err
 		}
-		sharedOK = sharedOK && eq
+		*sharedOK = *sharedOK && eq
 		return k, true, nil
 	}
-	rangeOK, err := merge.drainCursorV1(cursor, nil, ops)
-	return rangeOK && sharedOK, err
+}
+
+// wrapTag4WriterNextV1 halts writer final verification with mismatchErr before pulling another key after a disjoint key pair.
+func wrapTag4WriterNextV1(ops treeImageMergeOpsV1, state *int, mismatchErr error) treeImageMergeOpsV1 {
+	baseOld, baseCur := ops.oldNextKey, ops.nextKey
+	ops.oldNextKey = func(rank uint8, prefix, seek []byte, limit uint64) ([]byte, bool, error) {
+		if *state != 0 {
+			return nil, false, mismatchErr
+		}
+		k, ok, err := baseOld(rank, prefix, seek, limit)
+		if err == nil {
+			*state = 1
+		}
+		return k, ok, err
+	}
+	ops.nextKey = func(rank uint8, prefix, seek []byte, limit uint64) ([]byte, bool, error) {
+		if *state != 1 {
+			return nil, false, mismatchErr
+		}
+		k, ok, err := baseCur(rank, prefix, seek, limit)
+		if err == nil {
+			*state = 2
+		}
+		return k, ok, err
+	}
+	return ops
 }
 
 // hcValidArchiveOwnerKeyV1 requires the 8-byte generation prefix, 40-byte key width, and monotone seek order.
@@ -343,7 +418,7 @@ func hcSharedReadLimitV1(limit uint64, seek, key []byte) (uint64, error) {
 }
 
 // compareTag4SharedHashV1 validates one ORIGINAL OLD CURRENT rank 7 key and compares its shared rank 3 header
-// and rank 4 body against ORIGINAL OLD without stopping after header inequality.
+// and rank 4 body against ORIGINAL OLD, stopping before rank 4 only on a non-nil oldEqual error.
 func compareTag4SharedHashV1(prefix, seek, key []byte, limit uint64, oldEqual func(DBI, []byte, uint64) (bool, error)) (bool, error) {
 	if !hcValidArchiveOwnerKeyV1(prefix, seek, key) {
 		return false, errTreeImageNativeKey

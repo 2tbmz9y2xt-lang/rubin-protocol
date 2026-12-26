@@ -94,7 +94,7 @@ func thcAssertCommitErr(t *testing.T, res tsResult, wantTruth CommitTruth, wantR
 	return ce
 }
 
-func thcSeedUnrelatedTargetsAndShared(t *testing.T, s *Store) {
+func thcSeedUnrelatedGeneration(t *testing.T, s *Store) {
 	t.Helper()
 	utxoKey, err := UTXOKey(99, [32]byte{0xee}, 0)
 	mustEnvironment(t, err)
@@ -102,14 +102,19 @@ func thcSeedUnrelatedTargetsAndShared(t *testing.T, s *Store) {
 	mustEnvironment(t, err)
 	leafKey, err := TreeNodeKey(99, TreeNodeIDV1{Kind: TreeNodeLeafV1, Depth: 288, RoutingKey: [36]byte{0xee}})
 	mustEnvironment(t, err)
-	hdr, hash := thcHeaderAndHash(0xee)
-	body := thcBodyForHeader(hdr, 64)
+	_, h99 := thcHeaderAndHash(0xee)
 	mustEnvironment(t, FixtureSeedRawRow(s, 1, utxoKey, utxoVal))
 	mustEnvironment(t, FixtureSeedRawRow(s, 8, leafKey, bytes.Repeat([]byte{0x52}, 32)))
-	mustEnvironment(t, FixtureSeedRawRow(s, 2, thcRank2Key(99, 1), thcRank2Val(hash, [32]byte{5})))
-	mustEnvironment(t, FixtureSeedRawRow(s, 7, thcRank7Key(99, hash), thcHeightVal(1)))
-	mustEnvironment(t, FixtureSeedRawRow(s, 3, hash[:], hdr))
-	mustEnvironment(t, FixtureSeedRawRow(s, 4, hash[:], body))
+	mustEnvironment(t, FixtureSeedRawRow(s, 2, thcRank2Key(99, 1), thcRank2Val(h99, [32]byte{5})))
+	mustEnvironment(t, FixtureSeedRawRow(s, 7, thcRank7Key(99, h99), thcHeightVal(1)))
+}
+
+func thcSeedUnrelatedSharedPair(t *testing.T, s *Store) {
+	t.Helper()
+	hdr, hUnref := thcHeaderAndHash(0xef)
+	body := thcBodyForHeader(hdr, 64)
+	mustEnvironment(t, FixtureSeedRawRow(s, 3, bytes.Clone(hUnref[:]), hdr))
+	mustEnvironment(t, FixtureSeedRawRow(s, 4, bytes.Clone(hUnref[:]), body))
 }
 
 func thcTipDriftRun(t *testing.T, s *Store, o *OperationReservationOwner, driftKey, driftVal []byte, mode uint32, rank uint8, key []byte, tag uint8, newRaw []byte, recs []treeImageRecordLaw, withDrift, absent bool) (tiOutcome, fixtureLargeEvidence) {
@@ -315,13 +320,167 @@ func TestTreeImageHistoryCompleteFixtureWriteStages(t *testing.T) {
 				}
 
 				bPos, stPos, passedPos, sdEvPos, posErr := runFinalVerify(t, tc.profile, nil)
-				mustEnvironment(t, posErr)
 				if !passedPos || stPos.outcome.primary != nil {
 					t.Fatalf("unchanged positive twin = (passed=%v, primary=%v), want (true, nil)", passedPos, stPos.outcome.primary)
 				}
 				thcAssertOpenSentinel(t, bPos.s, bPos.o)
+				mustEnvironment(t, posErr)
 				if sdEvPos.Commits != 0 || sdEvPos.BeginRead != 0 || sdEvPos.Faults != 0 {
 					t.Fatalf("unexpected commit or readback on positive twin: %+v", sdEvPos)
+				}
+			})
+		}
+	})
+
+	t.Run("Tag 4 writer final verification reports first mismatch before later native IO error", func(t *testing.T) {
+		dbis := TreeSchemaV1DBIs()
+		maxKey := uint64(limitsForPage(environmentConfig().PageSize).maxKey)
+		utxo0Key, err := UTXOKey(3, [32]byte{0}, 0)
+		mustEnvironment(t, err)
+		utxo2Key, err := UTXOKey(3, [32]byte{2}, 0)
+		mustEnvironment(t, err)
+		ffMax := bytes.Repeat([]byte{0xff}, int(maxKey))
+		binary.BigEndian.PutUint64(ffMax[:8], 3)
+
+		runWithLateEIO := func(t *testing.T, preSeed func(*testing.T, *thcTag4Base), mutate func(*treeSectionV1, *thcTag4Base) error, eioRank uint8, eioKey func(*thcTag4Base) []byte) (thcTag4Base, treeImageStateV1, bool, fixtureLargeEvidence, error) {
+			t.Helper()
+			b := thcNewTag4Base(t, StorageProfileArchiveV1, true)
+			if preSeed != nil {
+				preSeed(t, &b)
+			}
+			limit := thcTag4SealLimit(StorageProfileArchiveV1)
+			pub := thcPub(4, b.newRaw, b.limit, thcYieldRecs(b.recs, nil))
+			st := treeImageStateV1{
+				store: b.s, hc: true, hcTarget: thcTarget(StorageProfileArchiveV1),
+				maxKey: maxKey, publication: &pub, authorityBytes: b.newRaw, limit: limit,
+			}
+			passed := false
+			var secErr error
+			ev, largeErr := fixtureLargeFault(b.s, 28, eioRank, eioKey(&b), func() {
+				secErr = thcRunFixtureSection(b.s, func(section *treeSectionV1) error {
+					section.pairReadLimit, st.section = limit, section
+					entry := &treePublicEntryV1{store: b.s, old: section.old}
+					if !st.runHCPassV1(entry, 1) {
+						return errors.New("write pass failed unexpectedly")
+					}
+					if mutate != nil {
+						if err := mutate(section, &b); err != nil {
+							return err
+						}
+					}
+					passed = st.runHCPassV1(entry, 2)
+					return nil
+				})
+			})
+			return b, st, passed, ev, errors.Join(largeErr, secErr)
+		}
+
+		for _, tc := range []struct {
+			name    string
+			preSeed func(*testing.T, *thcTag4Base)
+			mutate  func(*treeSectionV1, *thcTag4Base) error
+			eioRank uint8
+			eioKey  func(*thcTag4Base) []byte
+		}{
+			{
+				"mutated LAG leaf precedes ARCHIVE rank 4 body EIO",
+				nil,
+				func(sec *treeSectionV1, b *thcTag4Base) error {
+					mod := bytes.Clone(b.leafVal)
+					mod[len(mod)-1] ^= 0xff
+					return sec.writeImageTargetV1(dbis[8], b.leafKeys[1], mod, true, true)
+				},
+				4,
+				func(b *thcTag4Base) []byte { return bytes.Clone(b.archiveHsh[:]) },
+			},
+			{
+				"mutated ARCHIVE rank 3 header precedes rank 4 body EIO",
+				nil,
+				func(sec *treeSectionV1, b *thcTag4Base) error {
+					mod := bytes.Clone(b.archiveHdr)
+					mod[len(mod)-1] ^= 0xff
+					return sec.writeImageTargetV1(dbis[3], bytes.Clone(b.archiveHsh[:]), mod, true, true)
+				},
+				4,
+				func(b *thcTag4Base) []byte { return bytes.Clone(b.archiveHsh[:]) },
+			},
+			{
+				"mutated ARCHIVE CURRENT rank 2 precedes rank 4 body EIO",
+				nil,
+				func(sec *treeSectionV1, b *thcTag4Base) error {
+					mod := bytes.Clone(b.tag3Recs[1].rows[0].literal)
+					mod[len(mod)-1] ^= 0xff
+					return sec.writeImageTargetV1(dbis[2], b.tag3Recs[1].rows[0].key, mod, true, true)
+				},
+				4,
+				func(b *thcTag4Base) []byte { return bytes.Clone(b.archiveHsh[:]) },
+			},
+			{
+				"missing writer CURRENT rank 1 key precedes later rank 1 key EIO",
+				func(t *testing.T, b *thcTag4Base) {
+					mustEnvironment(t, FixtureSeedRawRow(b.s, 1, bytes.Clone(utxo2Key), bytes.Clone(b.utxoVal)))
+				},
+				func(sec *treeSectionV1, b *thcTag4Base) error {
+					return sec.writeImageTargetV1(dbis[1], b.utxoKeys[0], nil, true, false)
+				},
+				1,
+				func(*thcTag4Base) []byte { return bytes.Clone(utxo2Key) },
+			},
+			{
+				"extra leading writer CURRENT rank 1 key precedes base rank 1 key EIO",
+				nil,
+				func(sec *treeSectionV1, b *thcTag4Base) error {
+					return sec.writeImageTargetV1(dbis[1], bytes.Clone(utxo0Key), bytes.Clone(b.utxoVal), false, true)
+				},
+				1,
+				func(b *thcTag4Base) []byte { return bytes.Clone(b.utxoKeys[0]) },
+			},
+			{
+				"extra maxKey 0xff-filled writer CURRENT rank 1 key precedes ARCHIVE rank 4 body EIO",
+				nil,
+				func(sec *treeSectionV1, b *thcTag4Base) error {
+					return sec.writeImageTargetV1(dbis[1], bytes.Clone(ffMax), bytes.Clone(b.utxoVal), false, true)
+				},
+				4,
+				func(b *thcTag4Base) []byte { return bytes.Clone(b.archiveHsh[:]) },
+			},
+			{
+				"extra maxKey 0xff-filled writer ARCHIVE CURRENT rank 2 key precedes ARCHIVE rank 4 body EIO",
+				nil,
+				func(sec *treeSectionV1, b *thcTag4Base) error {
+					return sec.writeImageTargetV1(dbis[2], bytes.Clone(ffMax), make([]byte, 104), false, true)
+				},
+				4,
+				func(b *thcTag4Base) []byte { return bytes.Clone(b.archiveHsh[:]) },
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				b, st, passed, ev, runErr := runWithLateEIO(t, tc.preSeed, tc.mutate, tc.eioRank, tc.eioKey)
+				if passed {
+					t.Fatal("mutated writer image passed final verification")
+				}
+				truth, stage, applyErr := thcApplySectionOutcome(b.s, &st)
+				res := tsResult{truth: truth, stage: stage, index: -1, err: applyErr}
+				res.tuple(t, CommitTruthOld, UpdateStageWriteStartedDefinitelyPrecommit, -1)
+				treeNativeError(t, applyErr, operationUpdate, EngineStateMismatch, codeProblem, "final update image mismatch", nil)
+				thcAssertConsumedSentinel(t, b.s, b.o, CommitTruthOld, applyErr)
+				mustEnvironment(t, runErr)
+				if ev.gets != 0 {
+					t.Fatalf("late EIO get count after earlier mismatch = %d, want 0", ev.gets)
+				}
+
+				bCtrl, stCtrl, passedCtrl, ctrlEv, ctrlRunErr := runWithLateEIO(t, tc.preSeed, nil, tc.eioRank, tc.eioKey)
+				if passedCtrl {
+					t.Fatal("unchanged control with armed EIO passed final verification")
+				}
+				ctrlTruth, ctrlStage, ctrlErr := thcApplySectionOutcome(bCtrl.s, &stCtrl)
+				ctrlRes := tsResult{truth: ctrlTruth, stage: ctrlStage, index: -1, err: ctrlErr}
+				ctrlRes.tuple(t, CommitTruthOld, UpdateStageWriteStartedDefinitelyPrecommit, -1)
+				treeNativeError(t, ctrlErr, operationUpdate, EngineIO, codeEIO, expectedNativeDiagnostic(codeEIO), nil)
+				thcAssertConsumedSentinel(t, bCtrl.s, bCtrl.o, CommitTruthOld, ctrlErr)
+				mustEnvironment(t, ctrlRunErr)
+				if ctrlEv.gets != 1 {
+					t.Fatalf("unchanged control late EIO get count = %d, want 1", ctrlEv.gets)
 				}
 			})
 		}
@@ -563,7 +722,7 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 			var sdEv SelectedDamageEvidence
 			var sdErr error
 			var calls uint32
-			_, largeErr := fixtureLargeFault(b.s, 1, 8, []byte{99}, func() {
+			largeEv, largeErr := fixtureLargeFault(b.s, 1, 8, []byte{99}, func() {
 				sdEv, sdErr = FixtureSelectedDamage(b.s, b.o, SelectedDamageProbeOnly, 0, []byte{2}, func() {
 					obs, obsErr = FixturePairReadObservation(b.s, nil, func() {
 						out = tiCall(b.s, b.o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) {
@@ -580,17 +739,27 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 				calls = fixtureLargeNativeCalls()
 			})
 			out.r.tuple(t, CommitTruthOld, UpdateStageWriteStartedDefinitelyPrecommit, -1)
-			if pass != 4 || !errors.Is(out.r.err, boom) || out.live != 0 {
-				t.Fatalf("pre-final stop = (pass=%d, err=%v, live=%d), want (4, %v, 0)", pass, out.r.err, out.live, boom)
+			if !errors.Is(out.r.err, boom) {
+				t.Fatalf("pre-final stop err = %v, want %v", out.r.err, boom)
 			}
 			thcAssertConsumedSentinel(t, b.s, b.o, CommitTruthOld, out.r.err)
+			if pass != 4 || out.live != 0 {
+				t.Fatalf("pre-final stop diagnostics = (pass=%d, live=%d), want (4, 0)", pass, out.live)
+			}
 			mustEnvironment(t, errors.Join(largeErr, sdErr, obsErr))
 			if obs.Writes != 5 || sdEv.Deletes != 1 {
 				t.Fatalf("write pass did not complete Authority 0x02 tail before final verification: obs=%+v sd=%+v", obs, sdEv)
 			}
+			if sdEv.BeginOld != 1 || sdEv.BeginWrite != 1 || largeEv.aborts != 1 || sdEv.Commits != 0 || sdEv.BeginRead != 0 || b.s.state != storeCLOSED {
+				t.Fatalf("pre-final native txn counts = (sd=%+v, large=%+v, state=%s), want (old=1,write=1,oldAbort=1,commits=0,read=0,closed)", sdEv, largeEv, b.s.state)
+			}
+			// Consumed abort also closes the MDBX environment once via mdbx_env_close_ex.
+			nonPrefixCalls := sdEv.BeginOld + 2*sdEv.BeginWrite + uint64(largeEv.aborts) + 1 + obs.Gets + obs.Writes
+			if uint64(calls) != nonPrefixCalls {
+				t.Fatalf("pre-final native calls = %d, non-prefix = %d (prefix calls = %d)", calls, nonPrefixCalls, int64(calls)-int64(nonPrefixCalls))
+			}
 			if sdEv.OldPulls[1] != 0 || sdEv.NodePulls != 0 || sdEv.OldPulls[2] != 0 || sdEv.OldPulls[7] != 0 ||
-				sdEv.OldGets[1] != 0 || sdEv.NodeGets != 0 || sdEv.OldGets[2] != 0 || sdEv.OldGets[3] != 0 || sdEv.OldGets[4] != 0 || sdEv.OldGets[7] != 0 ||
-				sdEv.Commits != 0 || sdEv.BeginRead != 0 {
+				sdEv.OldGets[1] != 0 || sdEv.NodeGets != 0 || sdEv.OldGets[2] != 0 || sdEv.OldGets[3] != 0 || sdEv.OldGets[4] != 0 || sdEv.OldGets[7] != 0 {
 				t.Fatalf("target or shared read happened before final verification: %+v", sdEv)
 			}
 			return obs, sdEv, calls
@@ -617,13 +786,44 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 				})
 			})
 			out.r.tuple(t, CommitTruthOld, UpdateStageWriteStartedDefinitelyPrecommit, -1)
-			if pass != 4 || !errors.Is(out.r.err, boom) {
-				t.Fatalf("pre-final rank %d = (pass=%d, err=%v), want (4, %v)", rank, pass, out.r.err, boom)
+			if !errors.Is(out.r.err, boom) {
+				t.Fatalf("pre-final rank %d err = %v, want %v", rank, out.r.err, boom)
 			}
 			thcAssertConsumedSentinel(t, b.s, b.o, CommitTruthOld, out.r.err)
+			if pass != 4 || out.live != 0 {
+				t.Fatalf("pre-final rank %d diagnostics = (pass=%d, live=%d), want (4, 0)", rank, pass, out.live)
+			}
 			mustEnvironment(t, err)
 			if ev.gets != 0 {
 				t.Fatalf("pre-final rank %d prefix gets = %d, want 0", rank, ev.gets)
+			}
+		}
+		for _, rank := range []uint8{3, 4} {
+			b := thcNewTag4Base(t, StorageProfileArchiveV1, true)
+			pass := 0
+			var out tiOutcome
+			ev, err := fixtureLargeFault(b.s, 34, rank, bytes.Clone(b.archiveHsh[:]), func() {
+				out = tiCall(b.s, b.o, LaneOperation, 0, func(*Reader) (TreeImagePublicationV1, error) {
+					return thcPub(4, b.newRaw, b.limit, func(r *Reader, yield func(TreeImageRecordV1) error) error {
+						pass++
+						if pass == 4 {
+							return boom
+						}
+						return thcYieldRecs(b.recs, nil)(r, yield)
+					}), nil
+				})
+			})
+			out.r.tuple(t, CommitTruthOld, UpdateStageWriteStartedDefinitelyPrecommit, -1)
+			if !errors.Is(out.r.err, boom) {
+				t.Fatalf("pre-final writer shared rank %d err = %v, want %v", rank, out.r.err, boom)
+			}
+			thcAssertConsumedSentinel(t, b.s, b.o, CommitTruthOld, out.r.err)
+			if pass != 4 || out.live != 0 {
+				t.Fatalf("pre-final writer shared rank %d diagnostics = (pass=%d, live=%d), want (4, 0)", rank, pass, out.live)
+			}
+			mustEnvironment(t, err)
+			if ev.gets != 0 {
+				t.Fatalf("pre-final writer shared rank %d gets = %d, want 0", rank, ev.gets)
 			}
 		}
 	})
@@ -648,10 +848,10 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 				})
 				outClean.r.tuple(t, CommitTruthNew, UpdateStageCommitMayHaveCrossed, -1)
 				mustEnvironment(t, outClean.r.err)
+				thcAssertOpenSentinel(t, bClean.s, bClean.o)
 				if replays != 4 || outClean.live != 0 {
 					t.Fatalf("clean Tag 4 = (replays=%d, live=%d), want (4, 0)", replays, outClean.live)
 				}
-				thcAssertOpenSentinel(t, bClean.s, bClean.o)
 				mustEnvironment(t, sdErr)
 				if sdEv.BeginOld != 1 || sdEv.BeginWrite != 1 || sdEv.Commits != 1 || sdEv.BeginRead != 0 {
 					t.Fatalf("clean Tag 4 native counts = %+v, want (old=1,write=1,commits=1,read=0)", sdEv)
@@ -673,10 +873,10 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 							outCross = thcRunImage(bCross.s, bCross.o, 4, bCross.newRaw, bCross.limit, bCross.recs, &crossReplays)
 						})
 						_ = thcAssertCommitErr(t, outCross.r, cross.truth, false)
+						thcAssertConsumedSentinel(t, bCross.s, bCross.o, cross.truth, outCross.r.err)
 						if crossReplays != 5 || outCross.live != 0 {
 							t.Fatalf("crossing Tag 4 = (replays=%d, live=%d), want (5, 0)", crossReplays, outCross.live)
 						}
-						thcAssertConsumedSentinel(t, bCross.s, bCross.o, cross.truth, outCross.r.err)
 						mustEnvironment(t, cErr)
 						if cEv.Commits != 1 || cEv.BeginRead != 1 || cEv.Faults != 1 {
 							t.Fatalf("crossing Tag 4 native counts = %+v, want (commits=1,read=1,faults=1)", cEv)
@@ -688,37 +888,43 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 	})
 
 	t.Run("Tag 4 scopes final verification and crossing reads and excludes unrelated generations and shared rows", func(t *testing.T) {
-		measure := func(t *testing.T, profile StorageProfileV1, scenario SelectedDamageScenario, wantTruth CommitTruth, withUnrelated bool) (PairReadObservation, SelectedDamageEvidence) {
+		measure := func(t *testing.T, profile StorageProfileV1, scenario SelectedDamageScenario, wantTruth CommitTruth, seed func(*testing.T, *Store)) (PairReadObservation, SelectedDamageEvidence, uint32) {
 			t.Helper()
 			b := thcNewTag4Base(t, profile, true)
-			if withUnrelated {
-				thcSeedUnrelatedTargetsAndShared(t, b.s)
+			if seed != nil {
+				seed(t, b.s)
 			}
 			var out tiOutcome
 			var obs PairReadObservation
 			var obsErr error
+			var sdEv SelectedDamageEvidence
+			var sdErr error
+			var calls uint32
 			replays := 0
-			sdEv, sdErr := FixtureSelectedDamage(b.s, b.o, scenario, 0, []byte{2}, func() {
-				obs, obsErr = FixturePairReadObservation(b.s, nil, func() {
-					out = thcRunImage(b.s, b.o, 4, b.newRaw, b.limit, b.recs, &replays)
+			_, largeErr := fixtureLargeFault(b.s, 1, 8, []byte{99}, func() {
+				sdEv, sdErr = FixtureSelectedDamage(b.s, b.o, scenario, 0, []byte{2}, func() {
+					obs, obsErr = FixturePairReadObservation(b.s, nil, func() {
+						out = thcRunImage(b.s, b.o, 4, b.newRaw, b.limit, b.recs, &replays)
+					})
 				})
+				calls = fixtureLargeNativeCalls()
 			})
 			if scenario == SelectedDamageProbeOnly {
 				out.r.tuple(t, CommitTruthNew, UpdateStageCommitMayHaveCrossed, -1)
 				mustEnvironment(t, out.r.err)
+				thcAssertOpenSentinel(t, b.s, b.o)
 				if replays != 4 || out.live != 0 {
 					t.Fatalf("clean scoped run = (replays=%d, live=%d), want (4, 0)", replays, out.live)
 				}
-				thcAssertOpenSentinel(t, b.s, b.o)
 			} else {
 				_ = thcAssertCommitErr(t, out.r, wantTruth, false)
+				thcAssertConsumedSentinel(t, b.s, b.o, wantTruth, out.r.err)
 				if replays != 5 || out.live != 0 {
 					t.Fatalf("crossing scoped run = (replays=%d, live=%d), want (5, 0)", replays, out.live)
 				}
-				thcAssertConsumedSentinel(t, b.s, b.o, wantTruth, out.r.err)
 			}
-			mustEnvironment(t, errors.Join(sdErr, obsErr))
-			return obs, sdEv
+			mustEnvironment(t, errors.Join(largeErr, sdErr, obsErr))
+			return obs, sdEv, calls
 		}
 		for _, tc := range []struct {
 			name     string
@@ -735,10 +941,14 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 			{"pruned CommitNew", StorageProfilePrunedV1, SelectedDamageCommitNew, CommitTruthNew, 2},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				obs0, sd0 := measure(t, tc.profile, tc.scenario, tc.truth, false)
-				obsU, sdU := measure(t, tc.profile, tc.scenario, tc.truth, true)
-				if obs0 != obsU || sd0 != sdU {
-					t.Fatalf("unrelated rows entered Tag 4 comparison: base=(%+v,%+v) unrelated=(%+v,%+v)", obs0, sd0, obsU, sdU)
+				obs0, sd0, calls0 := measure(t, tc.profile, tc.scenario, tc.truth, nil)
+				obsGen, sdGen, callsGen := measure(t, tc.profile, tc.scenario, tc.truth, thcSeedUnrelatedGeneration)
+				obsShared, sdShared, callsShared := measure(t, tc.profile, tc.scenario, tc.truth, thcSeedUnrelatedSharedPair)
+				if calls0 == 0 || obs0 != obsGen || sd0 != sdGen || calls0 != callsGen {
+					t.Fatalf("unrelated generation entered Tag 4 comparison: base=(%+v,%+v,%d) gen99=(%+v,%+v,%d)", obs0, sd0, calls0, obsGen, sdGen, callsGen)
+				}
+				if obs0 != obsShared || sd0 != sdShared || calls0 != callsShared {
+					t.Fatalf("unrelated shared pair entered Tag 4 comparison: base=(%+v,%+v,%d) shared=(%+v,%+v,%d)", obs0, sd0, calls0, obsShared, sdShared, callsShared)
 				}
 				if sd0.OldPulls[1] != 4*tc.passes || sd0.NodePulls != 4*tc.passes || sd0.OldGets[1] != 2*tc.passes || sd0.NodeGets != 2*tc.passes {
 					t.Fatalf("rank 1/8 scoped counts = %+v, want pulls=%d gets=%d", sd0, 4*tc.passes, 2*tc.passes)
@@ -749,10 +959,50 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 						sd0.OldGets[2] != 2*tc.passes || sd0.OldGets[7] != 2*tc.passes {
 						t.Fatalf("ARCHIVE shared/index counts = %+v, want shared=%d pulls=%d gets=%d", sd0, tc.passes, 4*tc.passes, 2*tc.passes)
 					}
-				} else if sd0.OldGets[4] != 0 {
-					t.Fatalf("PRUNED fetched rank 4 body: OldGets[4]=%d, want 0", sd0.OldGets[4])
+				} else if sd0.OldGets[4] != 0 || sd0.OldPulls[4] != 0 {
+					t.Fatalf("PRUNED accessed rank 4 body: OldGets[4]=%d OldPulls[4]=%d, want (0, 0)", sd0.OldGets[4], sd0.OldPulls[4])
 				}
 			})
+		}
+	})
+
+	t.Run("Tag 4 PRUNED performs zero rank 4 body gets on crossing and writer paths at genesis hash", func(t *testing.T) {
+		genHdr, genHash := thcGenesisHeader()
+
+		bCross := thcNewTag4Base(t, StorageProfilePrunedV1, true)
+		if !bytes.Equal(bCross.recs[5].rows[0].key, genHash[:]) {
+			t.Fatalf("PRUNED genesis header key = %x, want %x", bCross.recs[5].rows[0].key, genHash[:])
+		}
+		var outCross tiOutcome
+		evCross, errCross := fixtureLargeFault(bCross.s, 8, 4, bytes.Clone(genHash[:]), func() {
+			outCross = thcRunImage(bCross.s, bCross.o, 4, bCross.newRaw, bCross.limit, bCross.recs, nil)
+		})
+		_ = thcAssertCommitErr(t, outCross.r, CommitTruthNew, false)
+		thcAssertConsumedSentinel(t, bCross.s, bCross.o, CommitTruthNew, outCross.r.err)
+		mustEnvironment(t, errCross)
+		if evCross.gets != 0 || evCross.commits != 1 {
+			t.Fatalf("PRUNED crossing rank 4 genesis evidence = %+v, want (gets=0, commits=1)", evCross)
+		}
+
+		bWrite := thcNewTag4Base(t, StorageProfilePrunedV1, true)
+		if !bytes.Equal(bWrite.recs[5].rows[0].key, genHash[:]) {
+			t.Fatalf("PRUNED genesis header key = %x, want %x", bWrite.recs[5].rows[0].key, genHash[:])
+		}
+		mustEnvironment(t, FixtureSeedRawRow(bWrite.s, 4, bytes.Clone(genHash[:]), thcBodyForHeader(genHdr, 64)))
+		var outWrite tiOutcome
+		var sdEv SelectedDamageEvidence
+		var sdErr error
+		evWrite, largeErr := fixtureLargeFault(bWrite.s, 34, 4, bytes.Clone(genHash[:]), func() {
+			sdEv, sdErr = FixtureSelectedDamage(bWrite.s, bWrite.o, SelectedDamageProbeOnly, 0, []byte{2}, func() {
+				outWrite = thcRunImage(bWrite.s, bWrite.o, 4, bWrite.newRaw, bWrite.limit, bWrite.recs, nil)
+			})
+		})
+		outWrite.r.tuple(t, CommitTruthNew, UpdateStageCommitMayHaveCrossed, -1)
+		mustEnvironment(t, outWrite.r.err)
+		thcAssertOpenSentinel(t, bWrite.s, bWrite.o)
+		mustEnvironment(t, errors.Join(largeErr, sdErr))
+		if evWrite.gets != 0 || sdEv.OldGets[4] != 0 || sdEv.OldPulls[4] != 0 {
+			t.Fatalf("PRUNED writer rank 4 genesis evidence = (writeGets=%d, oldGets=%d, oldPulls=%d), want (0, 0, 0)", evWrite.gets, sdEv.OldGets[4], sdEv.OldPulls[4])
 		}
 	})
 
@@ -773,22 +1023,28 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 				bShort := thcNewTag4Base(t, tc.profile, true)
 				replaysShort := 0
 				var outShort tiOutcome
-				obsShort, obsErr := FixturePairReadObservation(bShort.s, nil, func() {
-					outShort = thcRunImageWithHold(bShort.s, bShort.o, competitor+1, 4, bShort.newRaw, bShort.limit, bShort.recs, &replaysShort)
+				var obsShort PairReadObservation
+				var obsErr error
+				sdShort, sdShortErr := FixtureSelectedDamage(bShort.s, bShort.o, SelectedDamageProbeOnly, 0, []byte{2}, func() {
+					obsShort, obsErr = FixturePairReadObservation(bShort.s, nil, func() {
+						outShort = thcRunImageWithHold(bShort.s, bShort.o, competitor+1, 4, bShort.newRaw, bShort.limit, bShort.recs, &replaysShort)
+					})
 				})
 				outShort.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
 				treeNativeError(t, outShort.r.err, operationUpdate, EngineCapacity, codeTooLarge, "Update Batch exceeds bound", nil)
-				if replaysShort != 1 || outShort.live != competitor+1 || FixtureReservationLive(bShort.o) != 0 {
-					t.Fatalf("one-short refusal = (replays=%d, live=%d, final=%d), want (1, %d, 0)", replaysShort, outShort.live, FixtureReservationLive(bShort.o), competitor+1)
-				}
-				mustEnvironment(t, obsErr)
-				if obsShort.Writes != 0 {
-					t.Fatalf("one-short preflight refusal performed %d writes, want 0", obsShort.Writes)
-				}
-				retryOut := thcRunImage(bShort.s, bShort.o, 4, bShort.newRaw, bShort.limit, bShort.recs, nil)
+				retryReplays := 0
+				retryOut := thcRunImage(bShort.s, bShort.o, 4, bShort.newRaw, bShort.limit, bShort.recs, &retryReplays)
 				retryOut.r.tuple(t, CommitTruthNew, UpdateStageCommitMayHaveCrossed, -1)
 				mustEnvironment(t, retryOut.r.err)
 				thcAssertOpenSentinel(t, bShort.s, bShort.o)
+				if replaysShort != 1 || outShort.live != competitor+1 || retryReplays != 4 || retryOut.live != 0 || FixtureReservationLive(bShort.o) != 0 {
+					t.Fatalf("one-short refusal and retry = (shortReplays=%d, shortLive=%d, retryReplays=%d, retryLive=%d, final=%d), want (1, %d, 4, 0, 0)",
+						replaysShort, outShort.live, retryReplays, retryOut.live, FixtureReservationLive(bShort.o), competitor+1)
+				}
+				mustEnvironment(t, errors.Join(sdShortErr, obsErr))
+				if obsShort.Writes != 0 || sdShort.BeginOld != 1 || sdShort.BeginWrite != 0 || sdShort.BeginRead != 0 || sdShort.Commits != 0 || sdShort.OldAborts != 1 {
+					t.Fatalf("one-short preflight native evidence = (writes=%d, sd=%+v), want (writes=0, old=1, write=0, read=0, commits=0, oldAborts=1)", obsShort.Writes, sdShort)
+				}
 
 				for _, scenario := range []SelectedDamageScenario{SelectedDamageProbeOnly, SelectedDamageCommitNew} {
 					bHeld := thcNewTag4Base(t, tc.profile, true)
@@ -862,10 +1118,10 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 					out = thcRunImage(b.s, b.o, 4, b.newRaw, b.limit, b.recs, nil)
 				})
 				_ = thcAssertCommitErr(t, out.r, CommitTruthUnknown, true)
+				thcAssertConsumedSentinel(t, b.s, b.o, CommitTruthUnknown, out.r.err)
 				if out.live != 0 {
 					t.Fatalf("unreadable crossing live = %d, want 0", out.live)
 				}
-				thcAssertConsumedSentinel(t, b.s, b.o, CommitTruthUnknown, out.r.err)
 				mustEnvironment(t, sdErr)
 				if sdEv.Faults != 2 || sdEv.Commits != 1 || sdEv.BeginRead != 1 {
 					t.Fatalf("unreadable crossing evidence = %+v, want (faults=2,commits=1,read=1)", sdEv)
@@ -1494,20 +1750,20 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 				if !errors.Is(ce2.ReadbackCause, errOperationReservationCapacity) {
 					t.Fatalf("second-key tight shared limit ReadbackCause = %v, want %v", ce2.ReadbackCause, errOperationReservationCapacity)
 				}
+				thcAssertConsumedSentinel(t, bShort2.s, bShort2.o, CommitTruthUnknown, resShort2.err)
 				if shortRank4 != 2 {
 					t.Fatalf("second-key tight shared limit rank 4 calls = %d, want 2", shortRank4)
 				}
-				thcAssertConsumedSentinel(t, bShort2.s, bShort2.o, CommitTruthUnknown, resShort2.err)
 
 				bExact2 := thcNewTag4Base(t, StorageProfileArchiveV1, true)
 				seedSecond(&bExact2)
 				exactRank4 := 0
 				resExact2 := thcCommitCrossingSectionMode(t, bExact2.s, 4, StorageProfileArchiveV1, bExact2.recs, bExact2.newRaw, 12, exactLimit2, nil, countRank4(&exactRank4))
 				_ = thcAssertCommitErr(t, resExact2, CommitTruthNew, false)
+				thcAssertConsumedSentinel(t, bExact2.s, bExact2.o, CommitTruthNew, resExact2.err)
 				if exactRank4 != 2 {
 					t.Fatalf("second-key exact shared limit rank 4 calls = %d, want 2", exactRank4)
 				}
-				thcAssertConsumedSentinel(t, bExact2.s, bExact2.o, CommitTruthNew, resExact2.err)
 			})
 		})
 	})

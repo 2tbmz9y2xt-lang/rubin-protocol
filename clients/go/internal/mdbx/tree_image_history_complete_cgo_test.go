@@ -303,7 +303,14 @@ func thcCaptureUntouchedSnapshot(t *testing.T, b *thcTag4Base) []thcRowSnapshot 
 			thcRowSnapshot{dbi: dbis[4], key: bytes.Repeat([]byte{0x99}, 32)},
 		)
 	} else {
-		rows = append(rows, thcRowSnapshot{dbi: dbis[4], key: bytes.Clone(b.archiveHsh[:])})
+		_, genHash := thcGenesisHeader()
+		if !bytes.Equal(b.recs[5].rows[0].key, genHash[:]) {
+			t.Fatalf("PRUNED genesis header key = %x, want %x", b.recs[5].rows[0].key, genHash[:])
+		}
+		rows = append(rows,
+			thcRowSnapshot{dbi: dbis[4], key: bytes.Clone(b.recs[5].rows[0].key)},
+			thcRowSnapshot{dbi: dbis[4], key: bytes.Clone(b.archiveHsh[:])},
+		)
 	}
 	mustEnvironment(t, b.s.View(func(r *Reader) error {
 		for i := range rows {
@@ -422,10 +429,10 @@ func TestTreeImageHistoryCompleteTag4ArchiveAndPruned(t *testing.T) {
 			out := thcRunImage(b.s, b.o, 4, b.newRaw, b.limit, b.recs, &replays)
 			out.r.tuple(t, CommitTruthNew, UpdateStageCommitMayHaveCrossed, -1)
 			mustEnvironment(t, out.r.err)
+			thcAssertOpenSentinel(t, b.s, b.o)
 			if replays != 4 || out.live != 0 {
 				t.Fatalf("clean Tag 4 commit = (replays=%d, live=%d), want (4, 0)", replays, out.live)
 			}
-			thcAssertOpenSentinel(t, b.s, b.o)
 			thcVerifyUntouchedSnapshot(t, b.s, preSnap)
 			reopened := tsReopen(t, b.s, b.path)
 			thcVerifyUntouchedSnapshot(t, reopened, preSnap)
@@ -892,27 +899,25 @@ func TestTreeImageHistoryCompleteSinkExpiryAndBudget(t *testing.T) {
 				outExact := thcRunImageWithHold(bExact.s, bExact.o, tc.competitor, 4, bExact.newRaw, bExact.limit, bExact.recs, &replaysExact)
 				outExact.r.tuple(t, CommitTruthNew, UpdateStageCommitMayHaveCrossed, -1)
 				mustEnvironment(t, outExact.r.err)
+				thcAssertOpenSentinel(t, bExact.s, bExact.o)
 				if replaysExact != 4 || outExact.live != tc.competitor || reservationLive(bExact.o) != 0 {
 					t.Fatalf("exact competitor commit = (replays=%d, live=%d, final=%d), want (4, %d, 0)", replaysExact, outExact.live, reservationLive(bExact.o), tc.competitor)
 				}
-				thcAssertOpenSentinel(t, bExact.s, bExact.o)
 
 				bShort := thcNewTag4Base(t, tc.profile, tc.populated)
 				replaysShort := 0
 				outShort := thcRunImageWithHold(bShort.s, bShort.o, tc.competitor+1, 4, bShort.newRaw, bShort.limit, bShort.recs, &replaysShort)
 				outShort.r.tuple(t, CommitTruthOld, UpdateStagePrewrite, -1)
 				treeNativeError(t, outShort.r.err, operationUpdate, EngineCapacity, codeTooLarge, "Update Batch exceeds bound", nil)
-				if replaysShort != 1 || outShort.live != tc.competitor+1 || reservationLive(bShort.o) != 0 {
-					t.Fatalf("one-short refusal = (replays=%d, live=%d, final=%d), want (1, %d, 0)", replaysShort, outShort.live, reservationLive(bShort.o), tc.competitor+1)
-				}
 				retryReplays := 0
 				outRetry := thcRunImage(bShort.s, bShort.o, 4, bShort.newRaw, bShort.limit, bShort.recs, &retryReplays)
 				outRetry.r.tuple(t, CommitTruthNew, UpdateStageCommitMayHaveCrossed, -1)
 				mustEnvironment(t, outRetry.r.err)
-				if retryReplays != 4 || outRetry.live != 0 {
-					t.Fatalf("unobstructed retry = (replays=%d, live=%d), want (4, 0)", retryReplays, outRetry.live)
-				}
 				thcAssertOpenSentinel(t, bShort.s, bShort.o)
+				if replaysShort != 1 || outShort.live != tc.competitor+1 || retryReplays != 4 || outRetry.live != 0 || reservationLive(bShort.o) != 0 {
+					t.Fatalf("one-short refusal and retry = (shortReplays=%d, shortLive=%d, retryReplays=%d, retryLive=%d, final=%d), want (1, %d, 4, 0, 0)",
+						replaysShort, outShort.live, retryReplays, outRetry.live, reservationLive(bShort.o), tc.competitor+1)
+				}
 			})
 		}
 	})
