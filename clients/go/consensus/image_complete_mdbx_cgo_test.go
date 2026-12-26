@@ -1767,7 +1767,7 @@ func testCompleteFifthPass(t *testing.T, w *historyTestWorld) {
 		{"past_deadline", -1, func(t *testing.T, r *historyRun) {
 			before := r.alias.snapshot()
 			r.now = historyDeadline.Add(time.Nanosecond)
-			logicalMDBXAssert(t, before.deadline == historyDeadline && r.clock().After(before.deadline) && r.alias.snapshot() == before, "clock %v, original grant %+v", r.now, before)
+			logicalMDBXAssert(t, before.deadline.Equal(historyDeadline) && r.clock().After(before.deadline) && r.alias.snapshot() == before, "clock %v, original grant %+v", r.now, before)
 		}, whole, nil},
 		{"canceled_in_offer", 0, canceled, whole, nil},
 		{"revoked", -1, revoked, 0, stale},
