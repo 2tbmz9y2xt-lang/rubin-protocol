@@ -128,7 +128,7 @@ func thcNewSeededPrunedTag4Base(t *testing.T, dbID [32]byte) thcTag4Base {
 	extra := append(thcQuartetMuts(recs[4].rows), Mutation{
 		DBI: hdrRow.dbi, Key: hdrRow.key, AfterKind: AfterLiteral, Literal: hdrRow.literal,
 	})
-	s, path, o, oldRaw := thcSeedStore(t, StorageProfilePrunedV1, []byte{1}, nil, extra)
+	s, path, o, oldRaw := thcSeedStore(t, StorageProfilePrunedV1, []byte{1}, nil, nil)
 	newRaw := thcAuthRaw(t, StorageProfilePrunedV1, TreeProgressCompleteV1, []byte{2}, nil)
 	utxoKey3, err := UTXOKey(3, [32]byte{1}, 0)
 	mustEnvironment(t, err)
@@ -149,6 +149,9 @@ func thcNewSeededPrunedTag4Base(t *testing.T, dbID [32]byte) thcTag4Base {
 		populated: true, profile: StorageProfilePrunedV1,
 	}
 	thcPopulateTag4Base(t, &b)
+	for _, m := range extra {
+		mustEnvironment(t, FixtureSeedRawRow(b.s, m.DBI.Rank, bytes.Clone(m.Key), bytes.Clone(m.Literal)))
+	}
 	return b
 }
 
@@ -1546,6 +1549,41 @@ func TestTreeImageHistoryCompleteFixtureCrossingReadback(t *testing.T) {
 			thcAssertConsumedSentinel(t, b.s, b.o, CommitTruthUnknown, res.err)
 			if sawRank1 != 1 || sawRank4 != 1 {
 				t.Fatalf("continuation hits = (rank1=%d, rank4=%d), want (1, 1)", sawRank1, sawRank4)
+			}
+		})
+
+		t.Run("early false CURRENT rank 1 continues to later LAG rank 8 IO error", func(t *testing.T) {
+			for _, tc := range []struct {
+				name    string
+				profile StorageProfileV1
+			}{
+				{"pruned", StorageProfilePrunedV1},
+				{"archive", StorageProfileArchiveV1},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					b := thcNewTag4Base(t, tc.profile, true)
+					sawRank1, sawRank8 := 0, 0
+					res := thcCommitCrossingSectionMode(t, b.s, 4, tc.profile, b.recs, b.newRaw, 12, thcTag4SealLimit(tc.profile), nil, func(ops treeImageReadOpsV1) treeImageReadOpsV1 {
+						baseEq := ops.merge.oldEqual
+						ops.merge.oldEqual = func(dbi DBI, key []byte, limit uint64) (bool, error) {
+							if dbi.Rank == 1 && bytes.Equal(key, b.utxoKeys[0]) {
+								sawRank1++
+								return false, nil
+							}
+							if dbi.Rank == 8 && bytes.Equal(key, b.leafKeys[1]) {
+								sawRank8++
+								return false, nativeError(operationUpdate, codeEIO)
+							}
+							return baseEq(dbi, key, limit)
+						}
+						return ops
+					})
+					_ = thcAssertCommitErr(t, res, CommitTruthUnknown, true)
+					thcAssertConsumedSentinel(t, b.s, b.o, CommitTruthUnknown, res.err)
+					if sawRank1 != 1 || sawRank8 != 1 {
+						t.Fatalf("base-range continuation hits = (rank1=%d, rank8=%d), want (1, 1)", sawRank1, sawRank8)
+					}
+				})
 			}
 		})
 
