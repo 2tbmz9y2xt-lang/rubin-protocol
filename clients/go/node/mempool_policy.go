@@ -346,9 +346,12 @@ func (m *Mempool) validateAdmissionSeqLocked(entry *mempoolEntry) error {
 	return nil
 }
 
+// newMempoolEntry constructs a resident mempoolEntry, taking ownership of
+// checked.Bytes (already freshly copied by consensus validation) without an
+// extra full-transaction copy.
 func newMempoolEntry(checked *consensus.CheckedTransaction, inputs []consensus.Outpoint, stateDelta int64, source mempoolTxSource) *mempoolEntry {
 	return &mempoolEntry{
-		raw:        append([]byte(nil), checked.Bytes...),
+		raw:        checked.Bytes,
 		txid:       checked.TxID,
 		wtxid:      checked.WTxID,
 		inputs:     append([]consensus.Outpoint(nil), inputs...),
