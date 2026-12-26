@@ -7208,6 +7208,19 @@ func assertRetainedEntryCore(t *testing.T, entry mempoolEntry, wantSeq, wantWeig
 	}
 }
 
+func assertRetainedClaim(t *testing.T, claim *pendingOutpointClaim, wantToken PendingOutpointToken, wantTxID [32]byte, wantOutpoint consensus.Outpoint) {
+	t.Helper()
+	if claim == nil || !claim.finalized || claim.token != wantToken {
+		t.Fatalf("retained claim=%+v, want finalized token=%+v", claim, wantToken)
+	}
+	if claim.domain != PendingOutpointStandardMempool || claim.txid != wantTxID {
+		t.Fatalf("retained claim domain=%v txid=%x, want standard %x", claim.domain, claim.txid, wantTxID)
+	}
+	if !slices.Equal(claim.inputs, []consensus.Outpoint{wantOutpoint}) {
+		t.Fatalf("retained claim inputs=%+v, want [%+v]", claim.inputs, wantOutpoint)
+	}
+}
+
 func assertFollowUpValidRetained(t *testing.T, mp *Mempool, f addTxSnapshotFixture, wantSeq uint64) {
 	t.Helper()
 	res := mp.AddRemoteTxForRelay(f.validBytes, nil)
@@ -7218,8 +7231,9 @@ func assertFollowUpValidRetained(t *testing.T, mp *Mempool, f addTxSnapshotFixtu
 		t.Fatalf("follow-up valid identity=(%x, %x), want (%x, %x)", res.TxID, res.WTxID, f.validTxID, f.validWTxID)
 	}
 	requireCompactStandardPresent(t, mp, f.validTxID, f.validWTxID, f.validBytes, len(f.validBytes))
-	entry, _ := residentClaim(t, mp, f.validTxID)
+	entry, claim := residentClaim(t, mp, f.validTxID)
 	assertRetainedEntryCore(t, *entry, wantSeq, f.validWeight)
+	assertRetainedClaim(t, claim, entry.token, f.validTxID, f.outpoint)
 }
 
 func assertFreshPoolAllocsComplete(t *testing.T, pools []*Mempool, ran int, runErr error) {
@@ -7277,16 +7291,17 @@ func measureRepeatedRelayAllocs(t *testing.T, st *ChainState, bs *BlockStore, ra
 	return allocs
 }
 
-func measureRepeatedAddTxAllocs(t *testing.T, mp *Mempool, raw []byte) float64 {
+func measureRepeatedAddTxAllocs(t *testing.T, mp *Mempool, raw []byte, wantKind TxAdmitErrorKind) float64 {
 	t.Helper()
-	var unexpectedNil bool
+	var badErr bool
 	allocs := minAllocsPerRun(100, 5, func() {
-		if err := mp.AddTx(raw); err == nil {
-			unexpectedNil = true
+		admitErr, ok := errors.AsType[*TxAdmitError](mp.AddTx(raw))
+		if !ok || admitErr == nil || admitErr.Kind != wantKind {
+			badErr = true
 		}
 	})
-	if unexpectedNil {
-		t.Fatal("measured AddTx call unexpectedly succeeded")
+	if badErr {
+		t.Fatalf("measured AddTx call returned unexpected error, want kind %s", wantKind)
 	}
 	return allocs
 }
@@ -7314,8 +7329,8 @@ func TestAddTxSnapshotBoundsValidAdmission(t *testing.T) {
 	}
 	assertAddTxAdmitError(t, mpDupLarge.AddTx(f.validBytes), TxAdmitConflict, "tx already in mempool")
 	assertEqualAllocs(t, "duplicate-hit AddTx",
-		measureRepeatedAddTxAllocs(t, mpDupSmall, f.validBytes),
-		measureRepeatedAddTxAllocs(t, mpDupLarge, f.validBytes),
+		measureRepeatedAddTxAllocs(t, mpDupSmall, f.validBytes, TxAdmitConflict),
+		measureRepeatedAddTxAllocs(t, mpDupLarge, f.validBytes, TxAdmitConflict),
 	)
 }
 
@@ -7385,9 +7400,12 @@ func runParseFailureCase(t *testing.T, f addTxSnapshotFixture, stateSmall, state
 	assertAddTxAdmitError(t, mpAddLarge.AddTx(raw), TxAdmitRejected, wantMsg)
 	assertMempoolCountsEqual(t, "AddTx parse-failure", mpAddLarge.AdmissionCounts(), MempoolAdmissionCounts{Rejected: 1})
 	assertEqualAllocs(t, "AddTx parse-failure",
-		measureRepeatedAddTxAllocs(t, mpAddSmall, raw),
-		measureRepeatedAddTxAllocs(t, mpAddLarge, raw),
+		measureRepeatedAddTxAllocs(t, mpAddSmall, raw, TxAdmitRejected),
+		measureRepeatedAddTxAllocs(t, mpAddLarge, raw, TxAdmitRejected),
 	)
+	if checkFollowUp {
+		assertFollowUpValidRetained(t, mpAddLarge, f, 1)
+	}
 }
 
 func TestAddTxSnapshotBoundsParseFailure(t *testing.T) {
@@ -7462,6 +7480,54 @@ func TestAddTxSnapshotBoundsDuplicateInputs(t *testing.T) {
 	assertEqualAllocs(t, "duplicate-input",
 		measureRepeatedRelayAllocs(t, f.stateSmall, nil, f.dupBytes, RelayAdmissionStableTerminalReject),
 		measureRepeatedRelayAllocs(t, f.stateLarge, nil, f.dupBytes, RelayAdmissionStableTerminalReject),
+	)
+	assertFollowUpValidRetained(t, mpLarge, f, 1)
+}
+
+func buildZeroInputSnapshotTx(t *testing.T, toAddr []byte) ([]byte, [32]byte, [32]byte) {
+	t.Helper()
+	tx := &consensus.Tx{
+		Version: 1,
+		TxKind:  0x00,
+		TxNonce: 1,
+		Outputs: []consensus.TxOutput{{
+			Value:        100_000,
+			CovenantType: consensus.COV_TYPE_P2PK,
+			CovenantData: append([]byte(nil), toAddr...),
+		}},
+	}
+	raw, err := consensus.MarshalTx(tx)
+	if err != nil {
+		t.Fatalf("MarshalTx(zero-input): %v", err)
+	}
+	_, txid, wtxid, consumed, err := consensus.ParseTx(raw)
+	if err != nil || consumed != len(raw) {
+		t.Fatalf("ParseTx(zero-input): consumed=%d len=%d err=%v", consumed, len(raw), err)
+	}
+	if txid == ([32]byte{}) || wtxid == ([32]byte{}) {
+		t.Fatalf("ParseTx(zero-input) produced zero identity: txid=%x wtxid=%x", txid, wtxid)
+	}
+	return raw, txid, wtxid
+}
+
+func TestAddTxSnapshotBoundsZeroInput(t *testing.T) {
+	f := newAddTxSnapshotFixture(t)
+	zeroBytes, zeroTxID, zeroWTxID := buildZeroInputSnapshotTx(t, f.toAddr)
+	emptyTip := cloneChainState(f.stateSmall)
+	emptyTip.Utxos = map[consensus.Outpoint]consensus.UtxoEntry{}
+
+	var mpLarge *Mempool
+	for _, st := range []*ChainState{emptyTip, f.stateLarge} {
+		mp := mustNewTestMempool(t, st, nil)
+		res := mp.AddRemoteTxForRelay(zeroBytes, nil)
+		assertAddTxRelayOutcome(t, res, RelayAdmissionStableTerminalReject, TxAdmitRejected, "TX_ERR_PARSE: non-coinbase must have at least one input", zeroTxID, zeroWTxID)
+		assertNonZeroRelayIdentity(t, "zero-input", res)
+		assertMempoolCountsEqual(t, "zero-input", mp.AdmissionCounts(), MempoolAdmissionCounts{Rejected: 1})
+		mpLarge = mp
+	}
+	assertEqualAllocs(t, "zero-input",
+		measureRepeatedRelayAllocs(t, emptyTip, nil, zeroBytes, RelayAdmissionStableTerminalReject),
+		measureRepeatedRelayAllocs(t, f.stateLarge, nil, zeroBytes, RelayAdmissionStableTerminalReject),
 	)
 	assertFollowUpValidRetained(t, mpLarge, f, 1)
 }
@@ -7626,16 +7692,20 @@ func checkConcurrentHTLCOutcome(res RelayAdmissionResult, wantTxID, wantWTxID [3
 	return checkConcurrentHTLCError(res.Disposition, admitErr)
 }
 
-func checkConcurrentValidOutcome(res RelayAdmissionResult, wantTxID, wantWTxID [32]byte) string {
+func checkConcurrentValidOutcome(res RelayAdmissionResult, wantTxID, wantWTxID [32]byte, first bool) string {
 	if res.TxID != wantTxID || res.WTxID != wantWTxID {
 		return fmt.Sprintf("valid identity mismatch: got=(%x,%x)", res.TxID, res.WTxID)
 	}
-	switch res.Disposition {
-	case RelayAdmissionRetained, RelayAdmissionDuplicate, RelayAdmissionUnavailable:
+	if first {
+		if res.Err != nil || res.Disposition != RelayAdmissionRetained {
+			return fmt.Sprintf("first valid admission unexpected outcome: disp=%v err=%v", res.Disposition, res.Err)
+		}
 		return ""
-	default:
-		return fmt.Sprintf("valid unexpected outcome: disp=%v err=%v", res.Disposition, res.Err)
 	}
+	if res.Disposition != RelayAdmissionDuplicate {
+		return fmt.Sprintf("repeat valid admission unexpected outcome: disp=%v err=%v", res.Disposition, res.Err)
+	}
+	return ""
 }
 
 func checkConcurrentMissingOutcome(res RelayAdmissionResult, wantTxID, wantWTxID [32]byte) string {
@@ -7680,16 +7750,35 @@ type concurrentWorkersState struct {
 	otherReady       chan struct{}
 	errCh            chan string
 	stopOnce         sync.Once
+	waitOnce         sync.Once
+	exited           atomic.Bool
 	wg               sync.WaitGroup
 	validCount       atomic.Int64
 	htlcMissingCount atomic.Int64
 	htlcPostTipCount atomic.Int64
-	otherCount       atomic.Int64
+	missingCount     atomic.Int64
+	malformedCount   atomic.Int64
 }
 
-func (w *concurrentWorkersState) stopAndWait() {
-	w.stopOnce.Do(func() { close(w.stop) })
-	w.wg.Wait()
+func (w *concurrentWorkersState) stopAndWait(t *testing.T) bool {
+	t.Helper()
+	w.waitOnce.Do(func() {
+		w.stopOnce.Do(func() { close(w.stop) })
+		done := make(chan struct{})
+		go func() {
+			w.wg.Wait()
+			close(done)
+		}()
+		timer := time.NewTimer(10 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-done:
+			w.exited.Store(true)
+		case <-timer.C:
+			t.Errorf("timed out waiting for concurrent admission workers to stop")
+		}
+	})
+	return w.exited.Load()
 }
 
 func (w *concurrentWorkersState) reportErr(msg string) {
@@ -7718,13 +7807,13 @@ func startConcurrentAdmissionWorkers(mp *Mempool, f concurrentConnectFixture) *c
 func runConcurrentValidWorker(mp *Mempool, f concurrentConnectFixture, w *concurrentWorkersState) {
 	defer w.wg.Done()
 	var readyOnce sync.Once
-	for {
+	for i := 0; ; i++ {
 		select {
 		case <-w.stop:
 			return
 		default:
 		}
-		if msg := checkConcurrentValidOutcome(mp.AddRemoteTxForRelay(f.validBytes, nil), f.validTxID, f.validWTxID); msg != "" {
+		if msg := checkConcurrentValidOutcome(mp.AddRemoteTxForRelay(f.validBytes, nil), f.validTxID, f.validWTxID, i == 0); msg != "" {
 			w.reportErr(msg)
 			return
 		}
@@ -7757,6 +7846,17 @@ func runConcurrentHTLCWorker(mp *Mempool, f concurrentConnectFixture, w *concurr
 	}
 }
 
+func (w *concurrentWorkersState) recordRejectStep(step int, readyOnce *sync.Once) {
+	if step%2 == 0 {
+		w.missingCount.Add(1)
+	} else {
+		w.malformedCount.Add(1)
+	}
+	if w.missingCount.Load() > 0 && w.malformedCount.Load() > 0 {
+		readyOnce.Do(func() { close(w.otherReady) })
+	}
+}
+
 func runConcurrentRejectWorker(mp *Mempool, f concurrentConnectFixture, w *concurrentWorkersState) {
 	defer w.wg.Done()
 	var readyOnce sync.Once
@@ -7770,18 +7870,19 @@ func runConcurrentRejectWorker(mp *Mempool, f concurrentConnectFixture, w *concu
 			w.reportErr(msg)
 			return
 		}
-		w.otherCount.Add(1)
-		readyOnce.Do(func() { close(w.otherReady) })
+		w.recordRejectStep(i, &readyOnce)
 	}
 }
 
 func assertConcurrentWorkerCounts(t *testing.T, w *concurrentWorkersState) {
 	t.Helper()
-	if w.validCount.Load() == 0 || w.otherCount.Load() == 0 {
-		t.Fatalf("concurrent counts valid=%d other=%d, want non-zero", w.validCount.Load(), w.otherCount.Load())
+	if w.validCount.Load() <= 0 || w.missingCount.Load() <= 0 || w.malformedCount.Load() <= 0 {
+		t.Fatalf("concurrent counts valid=%d missing=%d malformed=%d, want positive",
+			w.validCount.Load(), w.missingCount.Load(), w.malformedCount.Load())
 	}
-	if w.htlcMissingCount.Load() == 0 || w.htlcPostTipCount.Load() == 0 {
-		t.Fatalf("concurrent htlc counts pre=%d post=%d, want non-zero", w.htlcMissingCount.Load(), w.htlcPostTipCount.Load())
+	if w.htlcMissingCount.Load() <= 0 || w.htlcPostTipCount.Load() <= 0 {
+		t.Fatalf("concurrent htlc counts pre=%d post=%d, want positive",
+			w.htlcMissingCount.Load(), w.htlcPostTipCount.Load())
 	}
 }
 
@@ -7889,7 +7990,7 @@ func testAddTxSnapshotBoundsParallelWorkers(t *testing.T) {
 	mp := mustNewTestMempool(t, f.state, nil)
 
 	w := startConcurrentAdmissionWorkers(mp, f)
-	defer w.stopAndWait()
+	defer w.stopAndWait(t)
 
 	waitConcurrentSignal(t, w.validReady, w.errCh, "pre-connect valid admission")
 	waitConcurrentSignal(t, w.preReady, w.errCh, "pre-connect htlc admission")
@@ -7903,7 +8004,9 @@ func testAddTxSnapshotBoundsParallelWorkers(t *testing.T) {
 		}
 	}
 	waitConcurrentSignal(t, w.postReady, w.errCh, "post-connect htlc admission")
-	w.stopAndWait()
+	if !w.stopAndWait(t) {
+		return
+	}
 
 	close(w.errCh)
 	for msg := range w.errCh {
