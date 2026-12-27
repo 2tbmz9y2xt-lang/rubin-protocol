@@ -45,6 +45,7 @@ import RubinFormal.HtlcSpendStructuralLiveBridge
 import RubinFormal.LegacySunset
 import RubinFormal.MerkleStructure
 import RubinFormal.NativeRegistryResolution
+import RubinFormal.NativeRotationHistoryChecks
 import RubinFormal.NativeSpendCreateGate
 import RubinFormal.NativeSuiteRotation
 import RubinFormal.OutpointInsertionV1

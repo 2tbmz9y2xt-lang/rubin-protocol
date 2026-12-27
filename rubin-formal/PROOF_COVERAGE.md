@@ -27,12 +27,26 @@ to that registered row, not automatically to a manifest member. An unregistered
 manifest H2 is not thereby formally proved, and a registered formal row need
 not remain an independent manifest member.
 
-The single manifest digest is a disposition of the exact approved locally
-prepared covenant-registry snapshot, not proof of applicability, canonical
-validity or client parity. Local spec preparation precedes spec draft
+The single `spec_section_hashes_sha3_256` identifies the pre-proposal manifest
+at rubin-spec `19dfd884b704e42adf7e26a6df919bf0bb0b37e7`. The pin establishes
+manifest identity only. The covenant-registry snapshot was an earlier
+disposition. Local spec preparation precedes spec draft
 publication, then metadata human merge, then spec merge. The prepared spec is
 noncanonical until its human merge; old canonical spec/new pin comparison
 necessarily rejects between the metadata and matching spec merges.
+
+`consensus_constants` includes `PinnedSections.lean` through its theorem
+mappings. `fork_choice` names the same file directly and retains the
+`ForkChoiceV1.lean` mappings. In that shared file,
+`RubinFormal.NativeRotationHistory.attempt` models the proposed approval,
+history binding, own-height selection and monotone validation boundary.
+`NativeRotationHistoryChecks.lean` exercises fixed synthetic traces through
+that transition. Installation identity, retained facts and their availability,
+authorized immutable registry entries and digests, independent approval
+evidence and completed validation are supplied. The examples add no registered
+theorem or universal claim. Release authenticity, verifier and cryptographic
+correctness, persistence, crash safety, client integration, parity, activation
+and specification adoption remain outside the model.
 
 The new `canonical_utxo_state_model` row is `stated/machine_checked_model`,
 with the single kernel-checked `StateConsensusV1.state_consensus_contract`.
@@ -123,7 +137,7 @@ publication X/independent D→X correspondence remain external. Local registrati
 adds one theorem reference and one unique theorem without changing row/global
 status, trust or evidence. Neither local model registration nor refinement
 changes the bridge, source-manifest disposition or manifest pin. The separate
-publication update in this PR advances `spec_section_hashes_sha3_256` in
+recovery publication update advanced `spec_section_hashes_sha3_256` in
 `proof_coverage.json` to the reviewed specification-manifest digest.
 
 The existing `utxo_state_model` row also registers the single

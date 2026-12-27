@@ -8,6 +8,7 @@ import RubinFormal.CovenantGenesisV1
 import RubinFormal.CovenantRegistryExhaustive
 import RubinFormal.WitnessCommitmentV1
 import RubinFormal.TxIdBehavioral
+import RubinFormal.NativeSuiteRotation
 
 namespace RubinFormal
 
@@ -320,5 +321,164 @@ theorem devnet_chainid_deterministic_proved : devnetChainIdDeterministicStatemen
 
 theorem devnet_coinbase_maturity_proved : devnetCoinbaseMaturityStatement := by
   simpa [devnetCoinbaseMaturityStatement] using thm_devnet_coinbase_maturity
+
+namespace NativeRotationHistory
+
+abbrev Suite := Fin 256
+abbrev Height := Fin 18446744073709551616
+abbrev Digest := Fin (2 ^ 256)
+
+structure Fields (Sunset : Type) where
+  oldId : Suite
+  newId : Suite
+  activation : Height
+  cutoff : Height
+  sunset : Sunset
+  digest : Option Digest
+  deriving DecidableEq
+
+abbrev Descriptor := Fields (Option Height)
+abbrev History := List Descriptor
+abbrev Offered := Fields (Option (Option Height))
+
+/-- Omission, null and zero have one retained representation. -/
+def normalize (d : Offered) : Descriptor :=
+  let sunset := match d.sunset with
+    | some (some h) => if h.val == 0 then none else some h
+    | _ => none
+  ⟨d.oldId, d.newId, d.activation, d.cutoff, sunset, d.digest⟩
+
+inductive Network where
+  | mainnet | publicTestnet | nonProduction (id : Nat)
+  deriving DecidableEq
+
+structure Installation where
+  network : Network
+  chain : Nat
+  deriving DecidableEq
+
+structure Release where
+  network : Network
+  history : History
+  revision : Nat
+  deriving DecidableEq
+
+structure Retained where
+  installation : Installation
+  history : History
+  validated : Option Height
+  deriving DecidableEq
+
+/-- Working observations carry no authority over the installation's retained facts. -/
+inductive Observation where
+  | tip (h : Height) | disconnect (toHeight : Height) | reorg (toHeight : Height)
+  | restart | prune | reindex | blank | ibd
+  | advertise (h : Height) | download (h : Height)
+
+structure Request where
+  installation : Installation
+  historyReadable : Bool
+  boundaryReadable : Bool
+  release : Release
+  approval : Option Release
+  offer : List Offered
+  validate : Option Height
+  work : List Observation
+
+structure Registry where
+  entries : Rotation.SuiteRegistry
+  digest : Rotation.SuiteEntry → Digest
+
+def eligible (id : Suite) : Bool := decide (0 < id.val ∧ id.val < 240)
+
+def validDescriptor (registry : Registry) (network : Network) (d : Descriptor) : Bool :=
+  let sunsetOK := match d.sunset, network with
+    | some h, _ => decide (d.cutoff.val < h.val)
+    | none, .nonProduction _ => true
+    | none, _ => false
+  eligible d.oldId && eligible d.newId && d.oldId != d.newId &&
+    decide (d.activation.val < d.cutoff.val) && sunsetOK &&
+    (Rotation.registryLookup registry.entries d.oldId.val).isSome &&
+    match Rotation.registryLookup registry.entries d.newId.val with
+    | none => false
+    | some entry => d.digest == none || d.digest == some (registry.digest entry)
+
+def follows (previous : Option Descriptor) (d : Descriptor) : Bool :=
+  match previous with
+  | none => d.oldId.val == 1
+  | some p => p.newId == d.oldId && match p.sunset with
+    | none => false
+    | some h => decide (h.val ≤ d.activation.val)
+
+def validHistory (registry : Registry) (network : Network)
+    (previous : Option Descriptor) (retired : List Suite) : History → Bool
+  | [] => true
+  | d :: ds => validDescriptor registry network d && follows previous d &&
+      !(retired.contains d.newId) && validHistory registry network (some d) (d.oldId :: retired) ds
+
+def preserves (prior : Option Retained) (history : History) : Bool :=
+  match prior with
+  | none => true
+  | some saved =>
+    let n := saved.history.length
+    decide (history.take n = saved.history) &&
+      match saved.validated with
+      | none => true
+      | some h => (history.drop n).all (fun d => decide (h.val < d.activation.val))
+
+structure Selection where
+  descriptor : Option Descriptor
+  create : List Nat
+  spend : List Nat
+  deriving DecidableEq
+
+def selectAt (history : History) (h : Height) : Selection :=
+  match history.reverse.find? (fun d => decide (d.activation.val ≤ h.val)) with
+  | none => ⟨none, Rotation.preRotationActiveSuites h.val, Rotation.preRotationActiveSuites h.val⟩
+  | some d =>
+    let phase : NativeSuiteRotation.RotationDeploymentDescriptor :=
+      ⟨d.oldId.val, d.newId.val, d.activation.val, d.cutoff.val, d.sunset.map Fin.val⟩
+    ⟨some d, NativeSuiteRotation.NativeCreateSuites h.val phase,
+      NativeSuiteRotation.NativeSpendSuites h.val phase⟩
+
+inductive Effect where
+  | bind (history : History) | validate (h : Height)
+  deriving DecidableEq
+
+inductive Decision where
+  | startupRefusal | admitted
+  deriving DecidableEq
+
+structure Result where
+  decision : Decision
+  effects : List Effect
+  selection : Option Selection
+  owner : Option Retained
+  deriving DecidableEq
+
+/-- Only a fresh installation lacks an owner. A requested height represents completed
+    full validation if admitted. Binding precedes its own-height decision. -/
+def attempt (registry : Registry) (prior : Option Retained) (r : Request) : Result :=
+  let readable := match prior with
+    | none => true
+    | some saved => r.historyReadable && r.boundaryReadable && saved.installation == r.installation
+  let history := r.offer.map normalize
+  let approved := r.release.network == r.installation.network &&
+    decide (r.release.history = history) && decide (r.approval = some r.release)
+  if readable && approved && validHistory registry r.installation.network none [] history &&
+      preserves prior history then
+    let effects := if prior.map Retained.history = some history then [] else [Effect.bind history]
+    let bound : Retained := ⟨r.installation, history, prior.bind Retained.validated⟩
+    match r.validate with
+    | none => ⟨.admitted, effects, none, some bound⟩
+    | some h =>
+      let highest := match bound.validated with
+        | none => h
+        | some m => if m.val < h.val then h else m
+      ⟨.admitted, effects ++ [.validate h], some (selectAt bound.history h),
+        some { bound with validated := some highest }⟩
+  else ⟨.startupRefusal, [], none, prior⟩
+
+end NativeRotationHistory
 
 end RubinFormal

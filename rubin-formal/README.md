@@ -42,15 +42,29 @@ evidence, and claims apply to that registered row, not automatically to a
 manifest member. An unregistered manifest H2 is not thereby formally proved,
 and a registered formal row need not remain an independent manifest member.
 
-The single `spec_section_hashes_sha3_256` pins the exact approved locally prepared
-covenant-registry manifest as a disposition; it proves no model applicability, canonical
-validity or client parity. The static Lean registry model classifies
+The single `spec_section_hashes_sha3_256` identifies the pre-proposal manifest
+at rubin-spec `19dfd884b704e42adf7e26a6df919bf0bb0b37e7`. It establishes
+manifest identity only. An earlier disposition covered the covenant-registry
+snapshot. The static Lean registry model classifies
 every non-assigned tag, including `0x00FF`, `0x0102` and `0x0105`, as invalid,
 and the UTXO model refuses every non-retained tag. These bounded model changes do not establish live-client
 correctness or Go/Rust parity.
 Local spec preparation precedes spec draft publication, then metadata human
 merge, then spec merge. Old canonical spec/new pin comparison
 necessarily rejects between the metadata and matching spec merges.
+
+The `consensus_constants` and `fork_choice` entries share the proposed
+`RubinFormal.NativeRotationHistory.attempt` definition in `PinnedSections.lean`.
+It checks an approved release and a complete history before binding a timely
+extension. Each validated block selects its own descriptor and suite sets.
+The model retains the greatest validated height across historical replay and
+leaves the owner unchanged on refusal. `NativeRotationHistoryChecks.lean`
+contains finite synthetic examples. Identity, retained facts, evidence
+availability, authorized immutable registry entries and digests, approval
+evidence and completed validation are premises. This adds no registered theorem
+or universal claim and establishes no release authenticity, verifier or
+cryptographic correctness, persistence, crash safety, client integration,
+parity, activation or specification adoption.
 
 `canonical_utxo_state_model` registers the separate `StateConsensusV1` bounded
 model of proposed spec PR 441 at `500dbe9dc58351832847fa1da4492110c4535996`
@@ -79,8 +93,8 @@ Actual ordered public C04, client/native C19 and future C20 publication X/D→X
 remain external. Old `JournalChoice` assertions in the same file remain
 unregistered. The row stays `stated/compiler_trusted/machine_checked_model`.
 Neither local model registration nor refinement changes the bridge,
-source-manifest disposition or manifest pin. The separate publication update
-in this PR advances `spec_section_hashes_sha3_256` in `proof_coverage.json`
+source-manifest disposition or manifest pin. The separate recovery publication
+update advanced `spec_section_hashes_sha3_256` in `proof_coverage.json`
 to the reviewed specification-manifest digest.
 
 The existing `utxo_state_model` row also registers the single
