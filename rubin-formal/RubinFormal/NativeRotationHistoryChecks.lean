@@ -8,8 +8,8 @@ set_option maxHeartbeats 800000
 private def main : Installation := ⟨.mainnet, 1⟩
 private def testnet : Installation := ⟨.publicTestnet, 1⟩
 private def localNet : Installation := ⟨.nonProduction 1, 1⟩
-private def t2 : Digest := ⟨2, by decide⟩
-private def t3 : Digest := ⟨3, by decide⟩
+private def t2 : Digest := ⟨2 ^ 254 + 17, by decide⟩
+private def t3 : Digest := ⟨2 ^ 255 + 2 ^ 254 + 17, by decide⟩
 private def entry (id : Nat) : Rotation.SuiteEntry :=
   ⟨id, "suite-" ++ toString id, 32, 64, 1, "native-v1-raw-digest32"⟩
 private def registry : Registry :=
