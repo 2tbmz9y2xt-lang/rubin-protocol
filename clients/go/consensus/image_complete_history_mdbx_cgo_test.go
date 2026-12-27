@@ -4568,6 +4568,7 @@ type (
 	historyFundedCase struct {
 		name                       string
 		w                          *historyTestWorld
+		entries                    int
 		wantLevels, wantPayload    int
 		logicalBytes               uint64
 		leftHash, leftWork         uint64
@@ -4632,15 +4633,37 @@ func testHistoryFundedCheckpoint(t *testing.T, pruned, archive *historyTestWorld
 		{name: "canceled_before", w: pruned, wantLevels: 2, wantPayload: 763, leftHash: 1004, leftWork: 1, cancelBefore: true, wantKind: imageHistoryCanceled, wantCause: context.Canceled, wantCounts: cancelBefore},
 		{name: "canceled_during", w: pruned, wantLevels: 2, wantPayload: 763, leftHash: 1005, leftWork: 1, wantKind: imageHistoryCanceled, wantCause: context.Canceled, wantHashCost: 1005, wantWorkCost: 1, wantCounts: cancelDuring},
 		{name: "different_cancel", w: pruned, wantLevels: 2, wantPayload: 763, logicalBytes: 533, leftHash: 1005, leftWork: 1, wantKind: imageHistoryCanceled, wantCause: context.Canceled, wantHashCost: 1005, wantWorkCost: 1, wantCounts: cancelDuring},
+		{name: "different_frontier", w: pruned, entries: 8, wantLevels: 3, wantPayload: 835, leftHash: 1198, leftWork: 1, wantHashCost: 1198, wantWorkCost: 1, wantCounts: normal},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) { runHistoryFundedCheckpoint(t, tc) })
 	}
 }
 
+func historyFundedFrontier(t *testing.T, count int) (uint64, uint64, *[36]byte, ImageFrontierStateV1, [32]byte) {
+	t.Helper()
+	f := NewImageFrontierV1()
+	utxoMap := make(map[Outpoint]UtxoEntry, count)
+	for i := range count {
+		tx0 := byte(1 + 80*(i/2))
+		e := testP2PKEntry(Outpoint{Txid: [32]byte{0: tx0}, Vout: uint32(i % 2)}, SUITE_ID_ML_DSA_87, 10, 1, false)
+		utxoMap[e.Outpoint] = e.Entry
+		_, err := f.PushStateEntryBytes(logicalStateEntryBytes(e.Outpoint, e.Entry))
+		logicalMDBXAssert(t, err == nil, "push frontier entry %d: %v", i, err)
+	}
+	root, _, err := f.Finalize()
+	lk, ok := f.LastKey()
+	logicalMDBXAssert(t, allImageChecks(err == nil, ok, root == canonicalUTXORoot(utxoMap)), "finalize frontier: err=%v lastKey=%t", err, ok)
+	return f.Count(), f.Bytes(), &lk, f.State(), root
+}
+
 func prepareHistoryFundedCheckpoint(t *testing.T, tc historyFundedCase) (ImageCheckpointV1, []byte) {
 	t.Helper()
 	cp := tc.w.checkpoint
+	if tc.entries > 0 {
+		cp.EntryCount, cp.LogicalBytes, cp.LastKey, cp.Frontier, cp.OriginalSourceIntent.Base.UTXORoot = historyFundedFrontier(t, tc.entries)
+		logicalMDBXAssert(t, len(cp.Frontier.Levels) != len(tc.w.checkpoint.Frontier.Levels), "different frontier levels equal fixture %d", len(cp.Frontier.Levels))
+	}
 	if tc.logicalBytes > 0 {
 		logicalMDBXAssert(t, cp.LogicalBytes != tc.logicalBytes, "different logical bytes equal fixture %d", cp.LogicalBytes)
 		cp.LogicalBytes = tc.logicalBytes
