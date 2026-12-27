@@ -27,9 +27,12 @@ to that registered row, not automatically to a manifest member. An unregistered
 manifest H2 is not thereby formally proved, and a registered formal row need
 not remain an independent manifest member.
 
-The single `spec_section_hashes_sha3_256` identifies the pre-proposal manifest
-at rubin-spec `19dfd884b704e42adf7e26a6df919bf0bb0b37e7`. The pin establishes
-manifest identity only. The covenant-registry snapshot was an earlier
+The single `spec_section_hashes_sha3_256` identifies the candidate manifest
+for the native rotation history proposal (Git blob
+`29f287c5240b6d8bddc227c3eeeaab9557bcc438`). Only the `consensus_constants`
+and `fork_choice` digests differ from the pre-proposal manifest at rubin-spec
+`19dfd884b704e42adf7e26a6df919bf0bb0b37e7`. The pin establishes manifest
+identity only. The covenant-registry snapshot was an earlier
 disposition. Local spec preparation precedes spec draft
 publication, then metadata human merge, then spec merge. The prepared spec is
 noncanonical until its human merge; old canonical spec/new pin comparison
