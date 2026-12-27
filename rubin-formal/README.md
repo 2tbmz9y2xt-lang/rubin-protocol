@@ -44,7 +44,7 @@ and a registered formal row need not remain an independent manifest member.
 
 The single `spec_section_hashes_sha3_256` identifies the candidate manifest
 for the native rotation history proposal (Git blob
-`29f287c5240b6d8bddc227c3eeeaab9557bcc438`). Only the `consensus_constants`
+`4d7947f51558de8426ef97577d2df9ba0be67fb9`). Only the `consensus_constants`
 and `fork_choice` digests differ from the pre-proposal manifest at rubin-spec
 `19dfd884b704e42adf7e26a6df919bf0bb0b37e7`. The pin establishes manifest
 identity only. An earlier disposition covered the covenant-registry
@@ -58,7 +58,7 @@ necessarily rejects between the metadata and matching spec merges.
 
 The `consensus_constants` and `fork_choice` entries share the proposed
 `RubinFormal.NativeRotationHistory.attempt` definition in `PinnedSections.lean`.
-It checks an approved release and a complete history before binding a timely
+It checks supplied approval evidence and the full history before binding a timely
 extension. Each validated block selects its own descriptor and suite sets.
 The model retains the greatest validated height across historical replay and
 leaves the owner unchanged on refusal. `NativeRotationHistoryChecks.lean`
