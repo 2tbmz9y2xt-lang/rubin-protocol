@@ -151,7 +151,7 @@ private def gapEnd := next gapStart (ask gap (some 124))
 example : gapEnd = checked gap 124 124 (some p) [2] [2] := by decide
 example : twice gapEnd.owner (ask gap (some 125))
     (checked gap 125 125 (some later) [2,3] [2,3]) = true := by decide
-private def indefinite := { p with sunset := none }
+private def indefinite : Descriptor := { p with sunset := (none : Option Height) }
 private def onLocal := ask [indefinite] (some 140) [] localNet
 private def localSpend := checked [indefinite] 140 140 (some indefinite) [2] [1,2]
   [.bind [indefinite]] localNet
