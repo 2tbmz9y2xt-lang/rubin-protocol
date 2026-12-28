@@ -2,10 +2,7 @@
 
 package mdbx
 
-import (
-	"encoding/binary"
-	"errors"
-)
+import "errors"
 
 // ErrTreePairAlreadyPresentV1 is the initialization refusal of a tree store whose authority row is already valid.
 var ErrTreePairAlreadyPresentV1 = errors.New("tree pair already present")
@@ -149,10 +146,10 @@ func (c *treeInitialCallV1) operationV1(databaseID [32]byte) (TreeOperationV1, e
 	return TreeOperationV1{Pair: TreePairV1{
 		Mutations: []Mutation{
 			{DBI: meta, Key: []byte{0x02}, AfterKind: AfterLiteral, Literal: authority},
-			{DBI: meta, Key: treeInitialKeyV1(0x10, 1), AfterKind: AfterLiteral, Literal: LogicalCounterValue(0, 0)},
-			{DBI: meta, Key: treeInitialKeyV1(0x10, 2), AfterKind: AfterLiteral, Literal: LogicalCounterValue(0, 0)},
-			{DBI: meta, Key: treeInitialKeyV1(0x11, 1), AfterKind: AfterLiteral, Literal: current},
-			{DBI: meta, Key: treeInitialKeyV1(0x11, 2), AfterKind: AfterLiteral, Literal: lag},
+			{DBI: meta, Key: retryRoleKeyV1(0x10, 1), AfterKind: AfterLiteral, Literal: LogicalCounterValue(0, 0)},
+			{DBI: meta, Key: retryRoleKeyV1(0x10, 2), AfterKind: AfterLiteral, Literal: LogicalCounterValue(0, 0)},
+			{DBI: meta, Key: retryRoleKeyV1(0x11, 1), AfterKind: AfterLiteral, Literal: current},
+			{DBI: meta, Key: retryRoleKeyV1(0x11, 2), AfterKind: AfterLiteral, Literal: lag},
 		},
 		Consulted:        []ConsultedRow{{DBI: meta, Key: []byte{0x00}}, {DBI: meta, Key: []byte{0x01}}, {DBI: meta, Key: []byte{0x03}}},
 		PrepaidReadBytes: treeInitialEvidenceBytesV1 - treeInitialPairBytesV1,
@@ -166,8 +163,4 @@ func (c *treeInitialCallV1) rootV1(databaseID [32]byte) ([]byte, error) {
 		Endpoint: TreeEndpointV1{Kind: TreeEndpointPreGenesisV1}, RootDigest: treeEmptyDigestV1(),
 		Top: TreeTopV1{Kind: TreeTopEmptyV1}, Assurance: TreeAssuranceV1{Kind: TreeAssuranceFullHistoryV1},
 	}.Encode()
-}
-
-func treeInitialKeyV1(kind byte, generation uint64) []byte {
-	return binary.BigEndian.AppendUint64([]byte{kind}, generation)
 }
