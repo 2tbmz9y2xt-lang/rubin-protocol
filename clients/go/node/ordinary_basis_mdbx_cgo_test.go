@@ -124,7 +124,7 @@ func (w *obWorld) admitted(what string, run func() error) {
 
 func (w *obWorld) policyDir() string { return filepath.Join(w.config.root, "policy") }
 
-// dataDir is the directory whose lock holds the writer of the data Store.
+// dataDir is the directory that the open data Store holds under an exclusive lock as its writer lock.
 func (w *obWorld) dataDir() string { return filepath.Join(w.config.root, "data") }
 
 // openPolicy creates the policy Store, or lets prepare return the Store of an already created journal.
