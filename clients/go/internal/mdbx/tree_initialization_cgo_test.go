@@ -64,6 +64,15 @@ func initLive(t *testing.T, o *OperationReservationOwner, want uint64) {
 
 func initReleased(t *testing.T, o *OperationReservationOwner) { t.Helper(); initLive(t, o, 0) }
 
+// initUnchanged compares account states taken directly before and directly after one refused call. A charge that was
+// taken and returned stays visible there on an account without an earlier positive charge.
+func initUnchanged[T comparable](t *testing.T, before, after T) {
+	t.Helper()
+	if before != after {
+		t.Fatalf("refused call changed the account state from %+v to %+v", before, after)
+	}
+}
+
 // initQualifier records its one synchronous call; act supplies the returned error.
 type initQualifier struct {
 	owner       *OperationReservationOwner
@@ -320,6 +329,11 @@ type (
 	}
 )
 
+// states reads the two open and the two closed accounts.
+func (a initAccounts) states() [4]precheckStateV1 {
+	return [4]precheckStateV1{precheckSnapshotV1(a.lane), precheckSnapshotV1(a.tree), precheckSnapshotV1(a.closedLane), precheckSnapshotV1(a.closedTree)}
+}
+
 // initInputCases names the refusal that wins first; cases with two or more faulty inputs fix the order between them.
 func initInputCases() []initInputCase {
 	return []initInputCase{
@@ -347,10 +361,13 @@ func initInputRefusals(t *testing.T) {
 			o := reservationOwner(t, specRMin)
 			q := &initQualifier{owner: o}
 			initWithAccounts(t, o, func(a initAccounts) {
+				before := a.states()
 				r := row.run(s, a, q.run)
+				after := a.states()
 				r.require(t, CommitTruthOld, 1, false)
 				treeNativeError(t, r.err, operationUpdate, EngineInvalidInput, 22, row.diagnostic, nil)
 				initFirstView(t, s, false)
+				initUnchanged(t, before, after)
 				if q.calls != 0 || reservationLive(o) != 0 {
 					t.Fatalf("refused input qualified %d times and holds %d bytes", q.calls, reservationLive(o))
 				}
@@ -382,6 +399,7 @@ func initBusyView(t *testing.T) {
 	q := &initQualifier{owner: o}
 	const busy = "store operation in progress"
 	initWithAccounts(t, o, func(a initAccounts) {
+		var before, after [][4]precheckStateV1
 		mustEnvironment(t, s.View(func(*Reader) error {
 			for _, row := range []struct {
 				account    *OperationAccount
@@ -398,19 +416,39 @@ func initBusyView(t *testing.T) {
 				{nil, 1, q.run, EngineInvalidInput, 22, "nil operation account"},
 				{a.closedLane, 1, q.run, EngineInvalidInput, 22, "closed operation account"},
 			} {
+				before = append(before, a.states())
 				r := initInvoke(s, row.account, row.profile, row.qualify)
+				after = append(after, a.states())
 				r.require(t, CommitTruthOld, 1, false)
 				treeNativeError(t, r.err, operationUpdate, row.class, row.code, row.diagnostic, nil)
 			}
 			return nil
 		}))
 		initFirstView(t, s, false)
+		for i := range before {
+			initUnchanged(t, before[i], after[i])
+		}
 		if q.calls != 0 {
 			t.Fatalf("busy Store qualified %d times", q.calls)
 		}
 		initReleased(t, o)
 		initSucceeds(t, s, a.lane)
 	})
+}
+
+// initProfileRefusal is one call with an undefined profile on a fresh lane account that already holds prehold bytes,
+// with the account state directly before and directly after it.
+func initProfileRefusal(t *testing.T, s *Store, o *OperationReservationOwner, prehold uint64, qualify initQualify) (r initResult, before, after precheckStateV1) {
+	t.Helper()
+	mustEnvironment(t, o.WithOperation(LaneOperation, func(a *OperationAccount) error {
+		return a.WithReservation(prehold, func() error {
+			before = precheckSnapshotV1(a)
+			r = initInvoke(s, a, 0, qualify)
+			after = precheckSnapshotV1(a)
+			return nil
+		})
+	}))
+	return r, before, after
 }
 
 func initLegacyFormat(t *testing.T) {
@@ -435,10 +473,11 @@ func initLegacyFormat(t *testing.T) {
 				return getErr
 			}))
 			initReleased(t, o)
-			refused := initRun(t, s, o, prehold, 0, q.run)
+			refused, before, after := initProfileRefusal(t, s, o, prehold, q.run)
 			refused.require(t, CommitTruthOld, 1, false)
 			treeNativeError(t, refused.err, operationUpdate, EngineInvalidInput, 22, "invalid initialization profile", nil)
 			initFirstView(t, s, false)
+			initUnchanged(t, before, after)
 			if q.calls != 0 {
 				t.Fatalf("legacy Store qualified %d times", q.calls)
 			}

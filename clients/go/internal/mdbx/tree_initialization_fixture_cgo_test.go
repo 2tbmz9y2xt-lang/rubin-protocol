@@ -209,28 +209,36 @@ func initFunding(t *testing.T) {
 	for _, row := range []struct {
 		name            string
 		lane, remaining uint64
-	}{{"lane", 1051483, 0}, {"competing-trees", 0, initTotal}} {
+		profile         StorageProfileV1
+	}{
+		{"lane", 1051483, 0, 1},
+		{"competing-trees", 0, initTotal, 1},
+		{"lane-archive", 1051483, 0, 2},
+		{"competing-trees-archive", 0, initTotal, 2},
+	} {
 		for _, scenario := range []SelectedDamageScenario{SelectedDamageProbeOnly, SelectedDamageCommitNew} {
 			t.Run(fmt.Sprintf("%s/scenario-%d", row.name, scenario), func(t *testing.T) {
-				s, path, id := initStore(t, 7)
+				s, path, id := initStore(t, 6+byte(row.profile))
 				o := reservationOwner(t, specRMin)
 				initHeld(t, o, row.lane, row.remaining, func(a *OperationAccount, base uint64) {
-					initFunded(t, s, o, a, base, id, scenario)
+					initFunded(t, s, o, a, base, initRows(t, id, row.profile), scenario)
 				}, func(a *OperationAccount) {
 					mustEnvironment(t, a.WithReservation(specLaneMax, func() error { return nil }))
 				})
 				if !s.canonicalOwnerVerified {
 					t.Fatal("NEW left the handle unverified")
 				}
-				initReopened(t, s, path, id, initRows(t, id, 1))
+				initReopened(t, s, path, id, initRows(t, id, row.profile))
 			})
 		}
 	}
 }
 
-// initFunded runs one initialization at its exact funding boundary beside base held bytes.
-func initFunded(t *testing.T, s *Store, o *OperationReservationOwner, a *OperationAccount, base uint64, id [32]byte, scenario SelectedDamageScenario) {
+// initFunded runs one initialization at its exact funding boundary beside base held bytes. The controls
+// and the authority of rows give the identity and the profile.
+func initFunded(t *testing.T, s *Store, o *OperationReservationOwner, a *OperationAccount, base uint64, rows []initRow, scenario SelectedDamageScenario) {
 	t.Helper()
+	id, profile := [32]byte(rows[3].value), StorageProfileV1(rows[2].value[23])
 	var sites []initSite
 	qualified := 0
 	q := &initQualifier{owner: o, act: func(*Reader) error { qualified = len(sites); return nil }}
@@ -240,7 +248,7 @@ func initFunded(t *testing.T, s *Store, o *OperationReservationOwner, a *Operati
 	evidence, fixtureErr := initDamage(s, o, scenario, []byte{2}, func() {
 		pairs, pairErr = FixturePairReadObservation(s, func(site uint32) {
 			sites = append(sites, initSite{site, FixtureReservationLive(o)})
-		}, func() { r = initInvoke(s, a, 1, q.run) })
+		}, func() { r = initInvoke(s, a, profile, q.run) })
 	})
 	r.require(t, CommitTruthNew, 3, true)
 	if scenario == SelectedDamageCommitNew {
@@ -252,7 +260,7 @@ func initFunded(t *testing.T, s *Store, o *OperationReservationOwner, a *Operati
 		}
 	} else {
 		mustEnvironment(t, r.err)
-		initVerifiedImage(t, s, id, 1, initRows(t, id, 1))
+		initVerifiedImage(t, s, id, profile, rows)
 		initNative(t, evidence, fixtureErr, 1, 1, 0)
 	}
 	mustEnvironment(t, pairErr)
@@ -314,17 +322,20 @@ func initClosedBeforeCharge(t *testing.T) {
 	q := &initQualifier{owner: o}
 	call := &treeInitialCallV1{account: closed, profile: 1, chainID: initChain, genesisHash: initGenesis, qualify: q.run}
 	var r initResult
+	before := precheckSnapshotV1(closed)
 	evidence, fixtureErr := initDamage(s, o, SelectedDamageProbeOnly, []byte{2}, func() {
 		s.operations.Lock()
 		defer s.operations.Unlock()
 		r.truth, r.stage, r.index, _, r.err = s.initializeTreePairLockedV1(call)
 		r.handed = call.handed
 	})
+	after := precheckSnapshotV1(closed)
 	r.require(t, CommitTruthOld, 1, false)
 	if !sameError(r.err, errOperationReservationInput) {
 		t.Fatalf("closed account charge = %v, want the owner's input object", r.err)
 	}
 	initFirstView(t, s, false)
+	initUnchanged(t, before, after)
 	initNoBegin(t, evidence, fixtureErr, q.calls)
 	initLive(t, o, 0)
 	initImage(t, s, initControls(initRows(t, id, 1)))
@@ -338,7 +349,8 @@ func initNoBegin(t *testing.T, evidence SelectedDamageEvidence, fixtureErr error
 	}
 }
 
-// initAdmissionBeforeCharge refuses a wrong kind and a wrong profile with a fitting and with a refused grant.
+// initAdmissionBeforeCharge refuses a wrong kind and a wrong profile with a fitting and with a refused grant. Only the
+// account without a prior hold shows a charge that was taken and returned.
 func initAdmissionBeforeCharge(t *testing.T) {
 	for _, row := range []struct {
 		name       string
@@ -350,7 +362,7 @@ func initAdmissionBeforeCharge(t *testing.T) {
 		{"kind", TreeOperation, specTreeLaneMax, 1, "initialization requires lane"},
 		{"profile", LaneOperation, specLaneMax, 3, "invalid initialization profile"},
 	} {
-		for _, held := range []uint64{initSmall, row.ceiling - initGrant + 1} {
+		for _, held := range []uint64{0, initSmall, row.ceiling - initGrant + 1} {
 			t.Run(fmt.Sprintf("%s/held-%d", row.name, held), func(t *testing.T) {
 				s, _, id := initStore(t, 7)
 				o := reservationOwner(t, specRMin)
@@ -358,10 +370,13 @@ func initAdmissionBeforeCharge(t *testing.T) {
 				mustEnvironment(t, o.WithOperation(row.kind, func(a *OperationAccount) error {
 					return a.WithReservation(held, func() error {
 						var r initResult
+						before := precheckSnapshotV1(a)
 						evidence, fixtureErr := initDamage(s, o, SelectedDamageProbeOnly, []byte{2}, func() { r = initInvoke(s, a, row.profile, q.run) })
+						after := precheckSnapshotV1(a)
 						r.require(t, CommitTruthOld, 1, false)
 						treeNativeError(t, r.err, operationUpdate, EngineInvalidInput, 22, row.diagnostic, nil)
 						initFirstView(t, s, false)
+						initUnchanged(t, before, after)
 						initNoBegin(t, evidence, fixtureErr, q.calls)
 						initLive(t, o, held)
 						return nil
@@ -852,9 +867,11 @@ func initCachedTerminal(t *testing.T) {
 					t.Fatalf("cached terminal verification = %v, want %v", s.canonicalOwnerVerified, own)
 				}
 				initReleased(t, o)
-				refused := initRun(t, s, o, prehold, 0, q.run)
+				refused, before, after := initProfileRefusal(t, s, o, prehold, q.run)
 				refused.require(t, CommitTruthOld, 1, false)
 				treeNativeError(t, refused.err, operationUpdate, EngineInvalidInput, 22, "invalid initialization profile", nil)
+				initTerminalNext(t, s, o, initNextView, CommitTruthNew, first.err)
+				initUnchanged(t, before, after)
 				mustEnvironment(t, fixtureErr)
 				initReopened(t, s, path, id, rows)
 			})
