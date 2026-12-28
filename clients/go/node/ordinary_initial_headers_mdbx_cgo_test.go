@@ -999,9 +999,10 @@ func initCeilingRows() []initRow {
 	}
 }
 
-// initWorkBounds supplies memory that faults on a read, so a refusal passes only without a read of the first record or a
-// copy of the Work. Readable inputs give the same refusals. Two comparisons of allocation counts show a map made for 64
-// records before either refusal, and any allocation between the publication refusal and the count refusal.
+// initWorkBounds supplies memory that faults on a read. The count refusal passes only without a read of the first record.
+// The width and the capacity refusal read the record and pass only without a copy of its whole Work. Readable inputs
+// give the same refusals. Two comparisons of allocation counts show a map made for 64 records before the publication
+// refusal or the count refusal, and any allocation between these two.
 func initWorkBounds(t *testing.T) {
 	wide := func(bits uint) HeaderCandidateRecord148V1 {
 		r := initSet().child
@@ -1296,15 +1297,16 @@ func initClosing(t *testing.T) {
 }
 
 // initClosingOnce admits the complete result or the closed owner, and then the inventory of that outcome. After a
-// finished close it admits only the closed owner.
+// finished close it admits only the closed owner. In both outcomes the version stays as it was when the close returned.
 func initClosingOnce(t *testing.T, point string, yields int, finished bool, received initRecords) {
 	t.Helper()
 	u := initNew(t, initLimits(), received...)
 	before := hcInnerOf(u.owner)
 	before.closed = true
 	closed := make(chan struct{})
+	var atClose uint64
 	start := func() {
-		go func() { defer close(closed); u.owner.CloseV1() }()
+		go func() { defer close(closed); u.owner.CloseV1(); atClose = u.owner.VersionV1() }()
 		for range yields {
 			runtime.Gosched()
 		}
@@ -1323,6 +1325,7 @@ func initClosingOnce(t *testing.T, point string, yields int, finished bool, rece
 	}
 	got := u.call()
 	hcWithin(t, "close", func() { <-closed })
+	cxEqual(t, "version after the close", u.owner.VersionV1(), atClose)
 	if finished || got.decision.Outcome != HeaderContextOK148V1 {
 		initWant{outcome: 2, candidate: 1}.check(t, got)
 		hcRefused(t, "inventory of the refused owner", u.inventory(t), consensus.HeaderCandidateIncompleteV1, 1)
