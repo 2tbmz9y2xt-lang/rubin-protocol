@@ -737,14 +737,14 @@ func (p *imageCompletePlanner) planBind(height uint64, fact ImageCompleteHeaderF
 	if allImageChecks(hashErr == nil, hdrErr == nil, hash == base.BlockHash, hdr.UtxoRoot != base.UTXORoot) {
 		return ctrl.damage(imageHistoryBaseRoot, nil)
 	}
-	linked := allImageChecks(hashErr == nil, hdrErr == nil, height == 0 || hdr.PrevBlockHash == p.fact.Hash, sameHashAtHeight(height, 0, hash, pins.GenesisHash))
+	chainLinked := allImageChecks(hashErr == nil, hdrErr == nil, height == 0 || hdr.PrevBlockHash == p.fact.Hash)
+	linked := allImageChecks(chainLinked, sameHashAtHeight(height, 0, hash, pins.GenesisHash))
 	if field := p.planStoredHeightField(height, hash); allImageChecks(linked, field != "") {
 		return ctrl.damage(field, nil)
 	}
 	sum, workErr := WorkFromTarget(hdr.Target)
-	selfOK := allImageChecks(linked, fact.Height == height, hash == fact.Hash, hdr.PrevBlockHash == fact.Parent,
-		sameHashAtHeight(height, pins.PinHeight, hash, pins.PinBlockHash), workErr == nil,
-		height == base.Height || bytes.Compare(work[:], orig.BaseWork[:]) < 0)
+	selfOK := allImageChecks(chainLinked, fact.Height == height, hash == fact.Hash, hdr.PrevBlockHash == fact.Parent, workErr == nil,
+		height == base.Height || allImageChecks(linked, sameHashAtHeight(height, pins.PinHeight, hash, pins.PinBlockHash), bytes.Compare(work[:], orig.BaseWork[:]) < 0))
 	if !selfOK || sum.Add(sum, new(big.Int).SetBytes(p.fact.CumulativeChainwork[:])).Cmp(new(big.Int).SetBytes(work[:])) != 0 {
 		return imageHistoryContradiction(imageHistoryRow{known: true, height: height}, imageHistoryProtectedHeader)
 	}

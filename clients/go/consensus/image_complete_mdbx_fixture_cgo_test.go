@@ -8,6 +8,7 @@ import (
 	"crypto/sha3"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"testing"
 
@@ -94,15 +95,17 @@ func probeCompleteWalkBaseline(t *testing.T, w *historyTestWorld, bound uint64) 
 
 func assertCompletePlanNativeDelta(t *testing.T, w *historyTestWorld, walkOnly, planned mdbx.SelectedDamageEvidence) {
 	t.Helper()
-	logicalMDBXAssert(t, allImageChecks(planned.OldGets[0] == walkOnly.OldGets[0]+9, planned.BeginWrite == 0, planned.Commits == 0), "rank 0 delta: walk=%+v plan=%+v", walkOnly, planned)
-	if w.intent.Profile == mdbx.StorageProfileArchiveV1 {
-		for _, rank := range []int{2, 3, 4, 7} {
-			logicalMDBXAssert(t, allImageChecks(planned.OldGets[rank] == walkOnly.OldGets[rank], planned.OldPulls[rank] == walkOnly.OldPulls[rank]), "archive rank %d changed: %+v vs %+v", rank, planned, walkOnly)
-		}
-		return
+	want := walkOnly
+	want.OldGets[0] += 9
+	if w.intent.Profile != mdbx.StorageProfileArchiveV1 {
+		heights := w.path.baseHeight + 1
+		want.OldGets[2] += 2 * heights
+		want.OldGets[3] += heights
+		want.OldGets[7] += 2 * heights
+		want.OldPulls[2] += 2
+		want.OldPulls[7] += 2
 	}
-	heights := w.path.baseHeight + 1
-	logicalMDBXAssert(t, allImageChecks(planned.OldGets[2] == 2*heights, planned.OldGets[3] == heights, planned.OldGets[7] == 2*heights, planned.OldPulls[2] == 2, planned.OldPulls[7] == 2), "pruned plan counts: %+v", planned)
+	logicalMDBXAssert(t, planned == want && planned.BeginWrite == 0 && planned.Commits == 0, "native plan delta: got=%+v want=%+v walk=%+v", planned, want, walkOnly)
 }
 
 // testCompleteFixturePassReads verifies that Replay adds zero native reads beyond PlanImageCompleteMDBX across rejected, refused and repeated passes.
@@ -839,17 +842,20 @@ func testCompleteFixtureAccessLimits(t *testing.T, w *historyTestWorld) {
 	t.Run("four_control_points", func(t *testing.T) {
 		r := newCompleteRun(w, 1_448)
 		counts := probeCompleteReads(t, r)
+		var alias ImageCompleteHistoryCoverageV1
 		var firstSpent historyBudget
 		var retried bool
-		r.editPlan = func(*ImageCompletePlanRequestV1) {
+		r.editPlan = func(req *ImageCompletePlanRequestV1) {
+			alias = req.Receipt
 			left := historySum(baseMatchLaw, historyUniformBudget(10_000))
 			left.PointReads = baseMatchLaw.PointReads
 			r.leave(left)
 		}
 		r.afterPlan = func(_ testing.TB, req *ImageCompletePlanRequestV1, _ mdbx.TreeImagePublicationV1, _ *ImageCompleteHistoryFailureV1, _ error) {
+			logicalMDBXAssert(t, !req.Receipt.MatchesScope(req.Input) && !alias.MatchesScope(req.Input), "control shortage left receipt unspent")
 			firstSpent = r.alias.Spent()
-			_, fail2, retryErr := PlanImageCompleteMDBX(r, req)
-			logicalMDBXAssert(t, r.alias.Spent() == firstSpent && r.alias.Remaining().PointReads == 0, "control retry changed balance: %v", retryErr)
+			pub2, fail2, retryErr := PlanImageCompleteMDBX(r, req)
+			logicalMDBXAssert(t, allImageChecks(reflect.DeepEqual(pub2, mdbx.TreeImagePublicationV1{}), r.alias.Spent() == firstSpent, r.alias.Remaining().PointReads == 0), "control retry changed balance: pub=%+v err=%v", pub2, retryErr)
 			assertHistoryStopped(t, fail2, retryErr, imageHistoryControlRow(0), imageHistoryCapacity, nil)
 			retried = true
 		}
@@ -870,8 +876,8 @@ func testCompleteFixtureAccessLimits(t *testing.T, w *historyTestWorld) {
 		}
 		r.afterPlan = func(_ testing.TB, req *ImageCompletePlanRequestV1, _ mdbx.TreeImagePublicationV1, _ *ImageCompleteHistoryFailureV1, _ error) {
 			firstSpent = r.alias.Spent()
-			_, fail2, retryErr := PlanImageCompleteMDBX(r, req)
-			logicalMDBXAssert(t, r.alias.Spent() == historySum(firstSpent, historyPoints(4)) && r.alias.Remaining().CursorPulls == 1 && r.alias.Observed() == (ImageCompleteHistoryObservedV1{}), "one pull retry: %v rem=%+v", retryErr, r.alias.Remaining())
+			pub2, fail2, retryErr := PlanImageCompleteMDBX(r, req)
+			logicalMDBXAssert(t, allImageChecks(reflect.DeepEqual(pub2, mdbx.TreeImagePublicationV1{}), r.alias.Spent() == historySum(firstSpent, historyPoints(4)), r.alias.Remaining().CursorPulls == 1, r.alias.Observed() == (ImageCompleteHistoryObservedV1{})), "one pull retry: pub=%+v err=%v rem=%+v", pub2, retryErr, r.alias.Remaining())
 			assertCompleteReceiptRefusal(t, fail2, retryErr)
 			retried = true
 		}
@@ -891,8 +897,8 @@ func testCompleteFixtureAccessLimits(t *testing.T, w *historyTestWorld) {
 		}
 		r.afterPlan = func(_ testing.TB, req *ImageCompletePlanRequestV1, _ mdbx.TreeImagePublicationV1, _ *ImageCompleteHistoryFailureV1, _ error) {
 			firstSpent = r.alias.Spent()
-			_, fail2, retryErr := PlanImageCompleteMDBX(r, req)
-			logicalMDBXAssert(t, r.alias.Spent() == historySum(firstSpent, historyPoints(4)) && r.alias.Remaining().HeaderLookups == 0, "zero lookup retry: %v rem=%+v", retryErr, r.alias.Remaining())
+			pub2, fail2, retryErr := PlanImageCompleteMDBX(r, req)
+			logicalMDBXAssert(t, allImageChecks(reflect.DeepEqual(pub2, mdbx.TreeImagePublicationV1{}), r.alias.Spent() == historySum(firstSpent, historyPoints(4)), r.alias.Remaining().HeaderLookups == 0), "zero lookup retry: pub=%+v err=%v rem=%+v", pub2, retryErr, r.alias.Remaining())
 			assertCompleteReceiptRefusal(t, fail2, retryErr)
 			retried = true
 		}
