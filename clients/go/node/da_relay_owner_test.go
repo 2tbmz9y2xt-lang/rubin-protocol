@@ -388,17 +388,12 @@ func requireDAAdmissionStructure(t *testing.T) {
 		}
 		fset, files, sources := token.NewFileSet(), map[string]*ast.File{}, map[string][]byte{}
 		var selection []string
-		for _, spec := range []struct {
-			name, dir         string
-			goFiles, cgoFiles int
-		}{{"node", ".", 77, 0}, {"consensus", "../consensus", 104, 3}} {
+		for _, spec := range []struct{ name, dir string }{{"node", "."}, {"consensus", "../consensus"}} {
 			pkg, err := context.ImportDir(spec.dir, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(pkg.GoFiles) != spec.goFiles || len(pkg.CgoFiles) != spec.cgoFiles {
-				t.Fatalf("%s/%s %s files=Go:%d Cgo:%d", context.GOOS, context.GOARCH, spec.name, len(pkg.GoFiles), len(pkg.CgoFiles))
-			}
+			requireDAProductionSelection(t, context, spec.dir, spec.name, pkg)
 			names := append(slices.Clone(pkg.GoFiles), pkg.CgoFiles...)
 			sort.Strings(names)
 			selection = append(selection, spec.name+"="+strings.Join(names, ","))
