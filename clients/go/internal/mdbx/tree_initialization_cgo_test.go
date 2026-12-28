@@ -161,11 +161,17 @@ func initPlanRun(t *testing.T, s *Store, o *OperationReservationOwner, profile S
 	return r, plan
 }
 
-// initPlan compares a recorded plan with the independent Pair.
+// initPlan compares the Pair members of a recorded plan with the independent Pair and requires the zero value of the
+// remaining members of the operation and its Pair.
 func initPlan(t *testing.T, plan TreeOperationV1, rows []initRow) {
 	t.Helper()
-	if !reflect.DeepEqual(plan, TreeOperationV1{Pair: initPair(rows, 152505839)}) {
-		t.Fatalf("admitted plan %+v", plan)
+	want, rest := initPair(rows, 152505839), plan
+	if !reflect.DeepEqual(plan.Pair.Mutations, want.Mutations) || !reflect.DeepEqual(plan.Pair.Consulted, want.Consulted) || plan.Pair.PrepaidReadBytes != want.PrepaidReadBytes {
+		t.Fatalf("admitted Pair %+v, want %+v", plan.Pair, want)
+	}
+	rest.Pair.Mutations, rest.Pair.Consulted, rest.Pair.PrepaidReadBytes = nil, nil, 0
+	if !reflect.ValueOf(rest).IsZero() {
+		t.Fatalf("admitted plan sets members beside the Pair rows and prepaid bytes: %+v", rest)
 	}
 }
 
