@@ -1121,6 +1121,10 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	info, imageImports.consensus = imageEntryTypes(fset, "github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus", imageImports, true, files...)
 	var entries []types.Object
 	for _, name := range slices.Sorted(maps.Keys(imageDormantFiles)) {
+		if name == "DeriveImageCompleteV1" {
+			entries = append(entries, imageCompleteLawCallerCensus(t, fset, files, info, imageImports.consensus))
+			continue
+		}
 		entries = append(entries, imageEntryDormantCensus(t, fset, files, info, imageImports.consensus, name))
 	}
 	for _, parsed := range scans {
@@ -1198,6 +1202,116 @@ var imageDormantFiles = map[string]string{
 	"AppendVerifiedImageChunkMDBX": "image_chunk_mdbx_cgo.go",
 	"WalkImageSeedsMDBX":           "image_seed_walk_mdbx_cgo.go",
 	"DeriveImageCompleteV1":        "image_complete_law.go",
+	"PlanImageCompleteMDBX":        "image_complete_mdbx_cgo.go",
+}
+
+func imageCompleteLawParents(file *ast.File) map[ast.Node]ast.Node {
+	parents := map[ast.Node]ast.Node{}
+	var stack []ast.Node
+	ast.Inspect(file, func(n ast.Node) bool {
+		if n == nil {
+			stack = stack[:len(stack)-1]
+			return true
+		}
+		if len(stack) != 0 {
+			parents[n] = stack[len(stack)-1]
+		}
+		stack = append(stack, n)
+		return true
+	})
+	return parents
+}
+
+func imageCompleteLawSyncLit(fnLit *ast.FuncLit, parents map[ast.Node]ast.Node) bool {
+	outer, ok := parents[fnLit].(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	_, isGo := parents[outer].(*ast.GoStmt)
+	_, isDefer := parents[outer].(*ast.DeferStmt)
+	return !isGo && !isDefer
+}
+
+func imageCompleteLawSyncNode(n ast.Node, parents map[ast.Node]ast.Node) bool {
+	if fnLit, ok := n.(*ast.FuncLit); ok {
+		return imageCompleteLawSyncLit(fnLit, parents)
+	}
+	_, isGo := n.(*ast.GoStmt)
+	_, isDefer := n.(*ast.DeferStmt)
+	return !isGo && !isDefer
+}
+
+func imageCompleteLawInsidePlan(fset *token.FileSet, file *ast.File, node ast.Node, parents map[ast.Node]ast.Node) (bool, bool) {
+	if filepath.Base(fset.Position(file.Pos()).Filename) != imageDormantFiles["PlanImageCompleteMDBX"] {
+		return false, false
+	}
+	syncOnly := true
+	for n := parents[node]; n != nil; n = parents[n] {
+		if fn, ok := n.(*ast.FuncDecl); ok {
+			return fn.Recv == nil && fn.Name.Name == "PlanImageCompleteMDBX", syncOnly
+		}
+		syncOnly = syncOnly && imageCompleteLawSyncNode(n, parents)
+	}
+	return false, false
+}
+
+func imageCompleteLawPermittedCall(fset *token.FileSet, file *ast.File, id *ast.Ident, parents map[ast.Node]ast.Node) bool {
+	call, ok := parents[id].(*ast.CallExpr)
+	if !ok || call.Fun != id {
+		return false
+	}
+	inPlan, syncOnly := imageCompleteLawInsidePlan(fset, file, call, parents)
+	return inPlan && syncOnly
+}
+
+func imageCompleteLawShadowOrUnresolved(fset *token.FileSet, file *ast.File, id *ast.Ident, skip map[*ast.Ident]bool, parents map[ast.Node]ast.Node, info *types.Info) bool {
+	if info.Defs[id] != nil {
+		inPlan, _ := imageCompleteLawInsidePlan(fset, file, id, parents)
+		return inPlan
+	}
+	if v, ok := info.Uses[id].(*types.Var); ok && !v.IsField() {
+		inPlan, _ := imageCompleteLawInsidePlan(fset, file, id, parents)
+		return inPlan
+	}
+	return !skip[id] && info.Uses[id] == nil && !imageEntryLocal(file, id, info)
+}
+
+func imageCompleteLawCheckIdent(fset *token.FileSet, file *ast.File, id *ast.Ident, skip map[*ast.Ident]bool, parents map[ast.Node]ast.Node, info *types.Info, obj types.Object, defs, calls *int) bool {
+	if obj != nil {
+		if info.Defs[id] == obj {
+			*defs++
+			return filepath.Base(fset.Position(file.Pos()).Filename) != imageDormantFiles[obj.Name()]
+		}
+		if info.Uses[id] == obj {
+			*calls++
+			return !imageCompleteLawPermittedCall(fset, file, id, parents)
+		}
+	}
+	return id.Name == "DeriveImageCompleteV1" && imageCompleteLawShadowOrUnresolved(fset, file, id, skip, parents, info)
+}
+
+func imageCompleteLawIntraScan(fset *token.FileSet, files []*ast.File, info *types.Info, obj types.Object) (token.Pos, int, int, bool) {
+	defs, calls := 0, 0
+	for _, file := range files {
+		skip, parents := map[*ast.Ident]bool{}, imageCompleteLawParents(file)
+		for node := range ast.Preorder(file) {
+			imageEntryMarkNonDotRef(node, skip, info)
+			if id, ok := node.(*ast.Ident); ok && imageCompleteLawCheckIdent(fset, file, id, skip, parents, info, obj, &defs, &calls) {
+				return id.Pos(), defs, calls, true
+			}
+		}
+	}
+	return token.NoPos, defs, calls, false
+}
+
+func imageCompleteLawCallerCensus(t *testing.T, fset *token.FileSet, files []*ast.File, info *types.Info, pkg *types.Package) types.Object {
+	t.Helper()
+	obj, fn := pkg.Scope().Lookup("DeriveImageCompleteV1").(*types.Func)
+	logicalMDBXAssert(t, fn && filepath.Base(fset.Position(obj.Pos()).Filename) == imageDormantFiles["DeriveImageCompleteV1"], "missing image declaration DeriveImageCompleteV1")
+	pos, defs, calls, hit := imageCompleteLawIntraScan(fset, files, info, obj)
+	logicalMDBXAssert(t, !hit, "DeriveImageCompleteV1 disallowed non-test reference at %s", fset.Position(pos))
+	logicalMDBXAssert(t, defs == 1 && calls == 1, "DeriveImageCompleteV1 census defs=%d calls=%d, want 1 and 1", defs, calls)
+	return obj
 }
 
 func imageEntryDormantCensus(t *testing.T, fset *token.FileSet, files []*ast.File, info *types.Info, pkg *types.Package, name string) types.Object {
@@ -1403,6 +1517,52 @@ func checkImageExternalCensus(t *testing.T, name string) {
 func TestImageEntryIntraCensusFiltersUnrelatedNames(t *testing.T) {
 	for _, name := range slices.Sorted(maps.Keys(imageDormantFiles)) {
 		t.Run(name, func(t *testing.T) { checkImageIntraCensus(t, name) })
+	}
+	t.Run("DeriveImageCompleteV1_planner_caller", checkImageCompleteLawCallerCensusCases)
+}
+
+func checkImageCompleteLawCallerCensusCases(t *testing.T) {
+	const decl = "package consensus\nfunc DeriveImageCompleteV1() {}\n"
+	const planFile = "image_complete_mdbx_cgo.go"
+	for _, tc := range []struct {
+		name, file, src string
+		check           bool
+		wantOK          bool
+	}{
+		{"direct_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() { DeriveImageCompleteV1() }\n", true, true},
+		{"sync_closure_in_plan", planFile, "package consensus\nfunc hold(fn func()) { fn() }\nfunc PlanImageCompleteMDBX() { hold(func() { DeriveImageCompleteV1() }) }\n", true, true},
+		{"nested_sync_closure_in_plan", planFile, "package consensus\nfunc hold(fn func()) { fn() }\nfunc PlanImageCompleteMDBX() { hold(func() { hold(func() { DeriveImageCompleteV1() }) }) }\n", true, true},
+		{"unrelated_field_with_plan_call", planFile, "package consensus\ntype local struct{ DeriveImageCompleteV1 int }\nfunc PlanImageCompleteMDBX() { _ = local{DeriveImageCompleteV1: 1}.DeriveImageCompleteV1; DeriveImageCompleteV1() }\n", true, true},
+		{"wrong_file", "other.go", "package consensus\nfunc PlanImageCompleteMDBX() { DeriveImageCompleteV1() }\n", true, false},
+		{"helper_in_plan_file", planFile, "package consensus\nfunc helper() { DeriveImageCompleteV1() }\n", true, false},
+		{"method_named_plan", planFile, "package consensus\ntype box struct{}\nfunc (box) PlanImageCompleteMDBX() { DeriveImageCompleteV1() }\n", true, false},
+		{"two_calls_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() { DeriveImageCompleteV1(); DeriveImageCompleteV1() }\n", true, false},
+		{"zero_calls_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() {}\n", true, false},
+		{"alias_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() { fn := DeriveImageCompleteV1; fn() }\n", true, false},
+		{"func_value_in_plan", planFile, "package consensus\nfunc use(func()) {}\nfunc PlanImageCompleteMDBX() { use(DeriveImageCompleteV1) }\n", true, false},
+		{"paren_call_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() { (DeriveImageCompleteV1)() }\n", true, false},
+		{"go_direct_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() { go DeriveImageCompleteV1() }\n", true, false},
+		{"defer_direct_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() { defer DeriveImageCompleteV1() }\n", true, false},
+		{"go_closure_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() { go func() { DeriveImageCompleteV1() }() }\n", true, false},
+		{"go_nested_closure_in_plan", planFile, "package consensus\nfunc hold(fn func()) { fn() }\nfunc PlanImageCompleteMDBX() { go hold(func() { DeriveImageCompleteV1() }) }\n", true, false},
+		{"defer_closure_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() { defer func() { DeriveImageCompleteV1() }() }\n", true, false},
+		{"stored_closure_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() { cb := func() { DeriveImageCompleteV1() }; cb() }\n", true, false},
+		{"unresolved_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() { DeriveImageCompleteV1() }\n", false, false},
+		{"unresolved_map_key_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() { _ = map[int]int{DeriveImageCompleteV1: 1} }\n", false, false},
+		{"shadow_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() { DeriveImageCompleteV1 := func() {}; DeriveImageCompleteV1() }\n", true, false},
+		{"partial_shadow_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() { DeriveImageCompleteV1(); { DeriveImageCompleteV1 := func() {}; DeriveImageCompleteV1() } }\n", true, false},
+		{"type_switch_shadow_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX(x any) { DeriveImageCompleteV1(); switch DeriveImageCompleteV1 := x.(type) { case int: _ = DeriveImageCompleteV1 } }\n", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fset := token.NewFileSet()
+			fDecl, err1 := parser.ParseFile(fset, imageDormantFiles["DeriveImageCompleteV1"], decl, 0)
+			fUse, err2 := parser.ParseFile(fset, tc.file, tc.src, 0)
+			logicalMDBXAssert(t, err1 == nil && err2 == nil, "%s parse: %v %v", tc.name, err1, err2)
+			info, pkg := imageEntryTypes(fset, "consensus", logicalMDBXStubImporter{}, tc.check, fDecl, fUse)
+			_, defs, calls, hit := imageCompleteLawIntraScan(fset, []*ast.File{fDecl, fUse}, info, pkg.Scope().Lookup("DeriveImageCompleteV1"))
+			gotOK := !hit && defs == 1 && calls == 1
+			logicalMDBXAssert(t, gotOK == tc.wantOK, "%s gotOK=%v want=%v hit=%v defs=%d calls=%d", tc.name, gotOK, tc.wantOK, hit, defs, calls)
+		})
 	}
 }
 
