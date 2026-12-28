@@ -852,7 +852,7 @@ func (in *ImageCompletePlanInputV1) CheckHistoryMDBX(ctx context.Context) (Image
 		c.classify()
 		return ImageCompleteHistoryCoverageV1{}, c.failure, err
 	}
-	c.imageHistoryScope.issued = &imageHistoryIssued{tree: c.tree, stored: c.stored}
+	c.issued = &imageHistoryIssued{tree: c.tree, stored: c.stored}
 	receipt := ImageCompleteHistoryCoverageV1{use: &imageHistoryCoverage{digest: c.digest}}
 	receipt.use.scope.Store(c.imageHistoryScope)
 	return receipt, nil, nil
