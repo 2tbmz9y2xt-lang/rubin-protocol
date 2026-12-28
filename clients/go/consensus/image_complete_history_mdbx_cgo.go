@@ -485,6 +485,21 @@ func (s *imageHistoryScope) checkpoint(length uint64, digest func() error) error
 	return s.dispatch(ImageCompleteHistoryBudgetV1{HashBytes: length, Work: 1}, true, digest)
 }
 
+// matchCompleteCheckpoint admits the fold and digest cost of one validated terminal checkpoint and compares it against receipt (RUBIN_COMPACT_BLOCKS.md Section 10).
+func (s *imageHistoryScope) matchCompleteCheckpoint(receipt ImageCompleteHistoryCoverageV1, checkpoint ImageCheckpointV1, payload []byte) (bool, error) {
+	fold := max(uint64(19), 121*uint64(len(checkpoint.Frontier.Levels)))
+	cost := ImageCompleteHistoryBudgetV1{HashBytes: fold + uint64(len(payload)), Work: 1}
+	matched := false
+	err := s.dispatch(cost, true, func() error {
+		matched = receipt.MatchesCheckpoint(checkpoint)
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return matched, nil
+}
+
 // page admits one full rank 7 owner page or rank 2 index page with its lookahead pull, then records the rows of a returned page.
 func (s *imageHistoryScope) page(owner bool, read func(reader *mdbx.Reader, maxRows uint32, maxBytes uint64) (mdbx.PrefixPage, error)) (page mdbx.PrefixPage, err error) {
 	rows, bytes := s.facts.Limits.IndexPageRows, s.facts.Limits.IndexPageBytes

@@ -3817,6 +3817,7 @@ func TestImageCompleteHistoryMDBXScope(t *testing.T) {
 	t.Run("receipt_use", func(t *testing.T) { testHistoryReceiptUse(t, w) })
 	t.Run("replaced_binding", func(t *testing.T) { testHistoryReplacedBinding(t, w) })
 	t.Run("exchanged_facts", func(t *testing.T) { testHistoryExchangedFacts(t, w) })
+	t.Run("funded_checkpoint", func(t *testing.T) { testHistoryFundedCheckpoint(t, w, small[721].open(t)) })
 }
 
 func testHistoryValidatorOrder(t *testing.T, pruned, archive *historyTestWorld) {
@@ -4553,4 +4554,206 @@ func testHistoryExchangedFacts(t *testing.T, w *historyTestWorld) {
 			logicalMDBXAssert(t, receipt.MatchesScope(in), "the restored input does not match after fact %d", first)
 		}
 	})
+}
+
+type (
+	historyFundedCounts struct {
+		cancelInGuard                              bool
+		receiptGuards, guards, contexts, postPolls int
+	}
+	historyFundedBalance struct {
+		left, spent historyBudget
+		observed    ImageCompleteHistoryObservedV1
+	}
+	historyFundedCase struct {
+		name                       string
+		w                          *historyTestWorld
+		entries                    int
+		wantLevels, wantPayload    int
+		logicalBytes               uint64
+		leftHash, leftWork         uint64
+		cancelBefore               bool
+		wantMatch                  bool
+		wantKind                   imageHistoryRefusalKind
+		wantCause                  error
+		wantHashCost, wantWorkCost uint64
+		wantCounts                 historyFundedCounts
+	}
+	historyFundedObs struct {
+		counts  historyFundedCounts
+		atGuard historyFundedBalance
+	}
+)
+
+func (o *historyFundedObs) onGuard(r *historyRun, cancelInGuard bool) {
+	o.counts.guards++
+	if o.counts.contexts != 3 || o.counts.guards <= 2 {
+		return
+	}
+	o.counts.receiptGuards++
+	if o.counts.receiptGuards != 1 {
+		return
+	}
+	o.atGuard = historyFundedBalance{r.alias.Remaining(), r.alias.Spent(), r.alias.Observed()}
+	if cancelInGuard {
+		o.counts.cancelInGuard = true
+		r.end(context.Canceled)
+	}
+}
+
+func (o *historyFundedObs) hook(r *historyRun, cancelInGuard bool) func(string) {
+	return func(site string) {
+		switch site {
+		case "guard":
+			o.onGuard(r, cancelInGuard)
+		case "context":
+			o.counts.contexts++
+			if o.counts.receiptGuards > 0 {
+				o.counts.postPolls++
+			}
+		}
+	}
+}
+
+func testHistoryFundedCheckpoint(t *testing.T, pruned, archive *historyTestWorld) {
+	empty := completeBase720None.world(t, 0x78)
+	one := completeBase720One.world(t, 0x79)
+	normal := historyFundedCounts{receiptGuards: 1, guards: 5, contexts: 6, postPolls: 3}
+	short := historyFundedCounts{guards: 2, contexts: 3}
+	cancelBefore := historyFundedCounts{contexts: 1}
+	cancelDuring := historyFundedCounts{cancelInGuard: true, receiptGuards: 1, guards: 3, contexts: 4, postPolls: 1}
+	cases := []historyFundedCase{
+		{name: "exact_six", w: pruned, wantLevels: 2, wantPayload: 763, leftHash: 1005, leftWork: 1, wantMatch: true, wantHashCost: 1005, wantWorkCost: 1, wantCounts: normal},
+		{name: "exact_empty", w: empty, wantLevels: 0, wantPayload: 549, leftHash: 568, leftWork: 1, wantMatch: true, wantHashCost: 568, wantWorkCost: 1, wantCounts: normal},
+		{name: "exact_archive", w: archive, wantLevels: 2, wantPayload: 771, leftHash: 1013, leftWork: 1, wantMatch: true, wantHashCost: 1013, wantWorkCost: 1, wantCounts: normal},
+		{name: "one_surplus", w: one, wantLevels: 0, wantPayload: 619, leftHash: 675, leftWork: 3, wantMatch: true, wantHashCost: 638, wantWorkCost: 1, wantCounts: normal},
+		{name: "hash_short", w: pruned, wantLevels: 2, wantPayload: 763, leftHash: 1004, leftWork: 1, wantKind: imageHistoryCapacity, wantCounts: short},
+		{name: "work_short", w: pruned, wantLevels: 2, wantPayload: 763, leftHash: 1005, leftWork: 0, wantKind: imageHistoryCapacity, wantCounts: short},
+		{name: "different", w: pruned, wantLevels: 2, wantPayload: 763, logicalBytes: 533, leftHash: 1005, leftWork: 1, wantHashCost: 1005, wantWorkCost: 1, wantCounts: normal},
+		{name: "canceled_before", w: pruned, wantLevels: 2, wantPayload: 763, leftHash: 1004, leftWork: 1, cancelBefore: true, wantKind: imageHistoryCanceled, wantCause: context.Canceled, wantCounts: cancelBefore},
+		{name: "canceled_during", w: pruned, wantLevels: 2, wantPayload: 763, leftHash: 1005, leftWork: 1, wantKind: imageHistoryCanceled, wantCause: context.Canceled, wantHashCost: 1005, wantWorkCost: 1, wantCounts: cancelDuring},
+		{name: "different_cancel", w: pruned, wantLevels: 2, wantPayload: 763, logicalBytes: 533, leftHash: 1005, leftWork: 1, wantKind: imageHistoryCanceled, wantCause: context.Canceled, wantHashCost: 1005, wantWorkCost: 1, wantCounts: cancelDuring},
+		{name: "different_frontier", w: pruned, entries: 8, wantLevels: 3, wantPayload: 835, leftHash: 1198, leftWork: 1, wantHashCost: 1198, wantWorkCost: 1, wantCounts: normal},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) { runHistoryFundedCheckpoint(t, tc) })
+	}
+}
+
+func historyFundedFrontier(t *testing.T, count int) (uint64, uint64, *[36]byte, ImageFrontierStateV1, [32]byte) {
+	t.Helper()
+	f := NewImageFrontierV1()
+	utxoMap := make(map[Outpoint]UtxoEntry, count)
+	for i := range count {
+		tx0 := byte(1 + 80*(i/2))
+		e := testP2PKEntry(Outpoint{Txid: [32]byte{0: tx0}, Vout: uint32(i % 2)}, SUITE_ID_ML_DSA_87, 10, 1, false)
+		utxoMap[e.Outpoint] = e.Entry
+		_, err := f.PushStateEntryBytes(logicalStateEntryBytes(e.Outpoint, e.Entry))
+		logicalMDBXAssert(t, err == nil, "push frontier entry %d: %v", i, err)
+	}
+	root, _, err := f.Finalize()
+	lk, ok := f.LastKey()
+	logicalMDBXAssert(t, allImageChecks(err == nil, ok, root == canonicalUTXORoot(utxoMap)), "finalize frontier: err=%v lastKey=%t", err, ok)
+	return f.Count(), f.Bytes(), &lk, f.State(), root
+}
+
+func prepareHistoryFundedCheckpoint(t *testing.T, tc historyFundedCase) (ImageCheckpointV1, []byte) {
+	t.Helper()
+	cp := tc.w.checkpoint
+	if tc.entries > 0 {
+		cp.EntryCount, cp.LogicalBytes, cp.LastKey, cp.Frontier, cp.OriginalSourceIntent.Base.UTXORoot = historyFundedFrontier(t, tc.entries)
+		logicalMDBXAssert(t, len(cp.Frontier.Levels) != len(tc.w.checkpoint.Frontier.Levels), "different frontier levels equal fixture %d", len(cp.Frontier.Levels))
+	}
+	if tc.logicalBytes > 0 {
+		logicalMDBXAssert(t, cp.LogicalBytes != tc.logicalBytes, "different logical bytes equal fixture %d", cp.LogicalBytes)
+		cp.LogicalBytes = tc.logicalBytes
+	}
+	raw, err := cp.Encode()
+	logicalMDBXAssert(t, allImageChecks(err == nil, len(cp.Frontier.Levels) == tc.wantLevels, len(raw) == tc.wantPayload), "checkpoint fixture: err=%v levels=%d len=%d", err, len(cp.Frontier.Levels), len(raw))
+	return cp, raw
+}
+
+func setupHistoryFundedScope(t *testing.T, tc historyFundedCase, r *historyRun, in *historyInput) (historyReceipt, historyFundedBalance, *imageHistoryScope) {
+	t.Helper()
+	receipt, failure, err := in.CheckHistoryMDBX(r)
+	logicalMDBXAssert(t, allImageChecks(err == nil, failure == nil, receipt != (historyReceipt{})), "history check: err=%v failure=%+v", err, failure)
+	issuedSpent, issuedObserved := r.coverageCost()
+	r.assertSpent(t, issuedSpent, issuedObserved)
+	left := r.alias.Remaining()
+	logicalMDBXAssert(t, allImageChecks(left.HashBytes > tc.leftHash, left.Work > tc.leftWork), "issued remainder %+v does not exceed (%d,%d)", left, tc.leftHash, tc.leftWork)
+	left.HashBytes, left.Work = tc.leftHash, tc.leftWork
+	r.leave(left)
+	before := historyFundedBalance{r.alias.Remaining(), r.alias.Spent(), r.alias.Observed()}
+	logicalMDBXAssert(t, allImageChecks(before.left == left, before.observed == issuedObserved), "prepared balance = %+v, want left=%+v observed=%+v", before, left, issuedObserved)
+	scope, err := enterImageHistory(r, in)
+	logicalMDBXAssert(t, allImageChecks(err == nil, scope != nil), "enter comparison scope: %v", err)
+	want := historyFundedBalance{
+		left:     before.left,
+		spent:    historySum(before.spent, historyBudget{HashBytes: tc.wantHashCost, Work: tc.wantWorkCost}),
+		observed: before.observed,
+	}
+	want.left.HashBytes -= tc.wantHashCost
+	want.left.Work -= tc.wantWorkCost
+	return receipt, want, scope
+}
+
+func assertHistoryFundedResult(t *testing.T, tc historyFundedCase, r *historyRun, matched bool, callErr error, obs historyFundedObs, want historyFundedBalance) {
+	t.Helper()
+	logicalMDBXAssert(t, matched == tc.wantMatch, "match = %t, want %t (err=%v)", matched, tc.wantMatch, callErr)
+	if tc.wantKind == "" {
+		logicalMDBXAssert(t, callErr == nil, "match error = %v, want nil", callErr)
+	} else {
+		assertHistoryRefusal(t, callErr, tc.wantKind, tc.wantCause)
+	}
+	if tc.wantCounts.receiptGuards > 0 {
+		logicalMDBXAssert(t, obs.counts.receiptGuards == tc.wantCounts.receiptGuards, "receipt guards = %d, want %d", obs.counts.receiptGuards, tc.wantCounts.receiptGuards)
+		logicalMDBXAssert(t, obs.atGuard.left.HashBytes == want.left.HashBytes, "receipt guard hash bytes = %d, want %d", obs.atGuard.left.HashBytes, want.left.HashBytes)
+		logicalMDBXAssert(t, obs.atGuard == want, "receipt guard balance = %+v, want %+v", obs.atGuard, want)
+	}
+	after := historyFundedBalance{r.alias.Remaining(), r.alias.Spent(), r.alias.Observed()}
+	logicalMDBXAssert(t, after.left.HashBytes == want.left.HashBytes, "remaining hash bytes = %d, want %d", after.left.HashBytes, want.left.HashBytes)
+	logicalMDBXAssert(t, after == want, "final balance = %+v, want %+v", after, want)
+	logicalMDBXAssert(t, obs.counts == tc.wantCounts, "callbacks = %+v, want %+v", obs.counts, tc.wantCounts)
+}
+
+func assertHistoryFundedPostHold(t *testing.T, tc historyFundedCase, r *historyRun, in *historyInput, scope *imageHistoryScope, receipt, alias historyReceipt, holdErr, callErr error, want historyFundedBalance) {
+	t.Helper()
+	after := historyFundedBalance{r.alias.Remaining(), r.alias.Spent(), r.alias.Observed()}
+	logicalMDBXAssert(t, allImageChecks(any(holdErr) == any(callErr), !*scope.held, r.grant.state == r.alias.state), "hold returned %v, want %v (held=%t)", holdErr, callErr, *scope.held)
+	logicalMDBXAssert(t, after == want, "balance after hold = %+v, want %+v", after, want)
+	logicalMDBXAssert(t, allImageChecks(receipt.MatchesScope(in), alias.MatchesScope(in)), "receipt lost scope eligibility")
+	logicalMDBXAssert(t, allImageChecks(receipt.MatchesCheckpoint(tc.w.checkpoint), alias.MatchesCheckpoint(tc.w.checkpoint)), "receipt lost checkpoint eligibility")
+	if tc.cancelBefore || tc.wantCounts.cancelInGuard {
+		logicalMDBXAssert(t, any(r.Context.Err()) == any(context.Canceled), "context error = %v, want canceled", r.Context.Err())
+	}
+}
+
+func runHistoryFundedCheckpoint(t *testing.T, tc historyFundedCase) {
+	cp, raw := prepareHistoryFundedCheckpoint(t, tc)
+	old := tc.w.captureOld(t)
+	r := newHistoryRead(tc.w, historyUniformBudget(1_073_741_824))
+	r.lane = completeHoldSource(tc.w) + completeHoldFacts
+	var callErr error
+	ran := false
+	planErr := r.update(t, nil, func(in *historyInput, _ func(historyInput) bool) error {
+		receipt, want, scope := setupHistoryFundedScope(t, tc, r, in)
+		alias := receipt
+		holdErr := scope.hold(func() error {
+			var obs historyFundedObs
+			r.hook = obs.hook(r, tc.wantCounts.cancelInGuard)
+			defer func() { r.hook = nil }()
+			if tc.cancelBefore {
+				r.end(context.Canceled)
+			}
+			matched, err := scope.matchCompleteCheckpoint(receipt, cp, raw)
+			r.hook = nil
+			ran, callErr = true, err
+			assertHistoryFundedResult(t, tc, r, matched, callErr, obs, want)
+			return callErr
+		})
+		assertHistoryFundedPostHold(t, tc, r, in, scope, receipt, alias, holdErr, callErr, want)
+		return holdErr
+	})
+	logicalMDBXAssert(t, allImageChecks(ran, any(planErr) == any(callErr)), "planner ran=%t err=%v, want %v", ran, planErr, callErr)
+	r.next(t, old, nil)
 }
