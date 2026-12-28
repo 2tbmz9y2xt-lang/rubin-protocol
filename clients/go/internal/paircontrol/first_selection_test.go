@@ -1,0 +1,904 @@
+package paircontrol
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func TestPairFirstSelectionV1(t *testing.T) {
+	t.Run("publication", testFirstPublication)
+	t.Run("repeat", testFirstRepeat)
+	t.Run("shape", testFirstShape)
+	t.Run("shape_before_cancellation", testFirstShapePriority)
+	t.Run("codec_generations", testFirstCodecGenerations)
+	t.Run("recoverable_admission", testFirstRecoverableAdmission)
+	t.Run("closed_admission", testFirstClosedAdmission)
+	t.Run("stale_before_identity", testFirstStaleBeforeIdentity)
+	t.Run("identity", testFirstIdentity)
+	t.Run("other_selector", testFirstOtherSelector)
+	t.Run("unselected_at_one", testFirstUnselectedAtOne)
+	t.Run("damaged_image", testFirstDamagedImage)
+	t.Run("clean_write_failure", testFirstCleanWriteFailure)
+	t.Run("latched", testFirstLatched)
+	t.Run("lost_acknowledgement", testFirstLostAcknowledgement)
+	t.Run("contention_and_late_cancellation", testFirstContention)
+	t.Run("single_context_decision", testFirstContextDecision)
+}
+
+// controlledIdentity differs from the shared fixture in installation, chain, genesis and root.
+func controlledIdentity() IdentityV1 {
+	id := identity()
+	id.InstallationID = [32]byte{0: 0xa1, 31: 0x01}
+	id.ChainID = [32]byte{0: 0xb2, 31: 0x02}
+	id.GenesisHash = [32]byte{0: 0xc3, 31: 0x03}
+	id.DatabaseRoot = "/private/controlled"
+	return id
+}
+
+func initialPair() PairBindingV1 {
+	return PairBindingV1{
+		Database:          DatabaseLocationV1{Form: 2, Location: "data", DatabaseID: [32]byte{0: 0xd4, 31: 0x04}},
+		CurrentGeneration: 1, LagGeneration: 2, AuthoritySequence: 5,
+	}
+}
+
+func unselected(id IdentityV1) RecordV1 { return RecordV1{Identity: id, Selector: 1} }
+
+func firstSelected(id IdentityV1, p PairBindingV1) RecordV1 {
+	return RecordV1{Identity: id, Sequence: 1, Selector: 2, Selected: &p}
+}
+
+// created observes the actual unselected installation before attaching the file recorder.
+func created(t *testing.T, id IdentityV1) (*Store, *observedFS, string) {
+	t.Helper()
+	dir := directory(t)
+	s, err := CreateV1(dir, id, NewInstallationProofV1{Identity: id})
+	require(t, err)
+	t.Cleanup(func() { require(t, s.CloseV1()) })
+	wantRecord(t, s, unselected(id))
+	return s, installFaults(t, s), dir
+}
+
+func selectInitial(s *Store) (ResultV1, error) {
+	return s.SelectFirstV1(context.Background(), controlledIdentity(), initialPair())
+}
+
+// wantDirect requires the returned error itself to be the local error.
+func wantDirect(t *testing.T, r ResultV1, err error, code string, want ResultV1) *ErrorV1 {
+	t.Helper()
+	e := wantLocal(t, r, err, "select_first", code, want)
+	if direct, ok := err.(*ErrorV1); !ok || direct != e {
+		t.Fatalf("local error is wrapped by %T", err)
+	}
+	if errors.Unwrap(err) != e.Cause {
+		t.Fatal("Unwrap differs from the recorded cause")
+	}
+	return e
+}
+
+func wantRefusal(t *testing.T, r ResultV1, err error, code string, want ResultV1, cause error) {
+	t.Helper()
+	e := wantDirect(t, r, err, code, want)
+	if e.Cause != cause {
+		t.Fatalf("cause %T %v; want %T %v", e.Cause, e.Cause, cause, cause)
+	}
+}
+
+func wantEvents(t *testing.T, o *observedFS, want int) {
+	t.Helper()
+	if len(o.events) != want {
+		t.Fatalf("file operations: got %v want count %d", o.events, want)
+	}
+}
+
+func wantLeaf(t *testing.T, dir, leaf string, present bool) {
+	t.Helper()
+	_, err := os.Lstat(filepath.Join(dir, leaf))
+	if present {
+		require(t, err)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("unexpected leaf %s: %v", leaf, err)
+	}
+}
+
+func wantOnePublication(t *testing.T, o *observedFS, dir string) {
+	t.Helper()
+	for event, want := range map[string]int{
+		"open:outer-control.pending": 1, "open:outer-control.scratch": 1,
+		"rename": 1, "ack": 1, "link": 0, "open:outer-control": 0,
+	} {
+		if o.count(event) != want {
+			t.Fatalf("%s: got %d want %d", event, o.count(event), want)
+		}
+	}
+	wantConsumed(t, o)
+	wantLeaf(t, dir, "outer-control.pending", false)
+	wantLeaf(t, dir, "outer-control.scratch", false)
+}
+
+func wantReopened(t *testing.T, s *Store, dir string, want RecordV1) {
+	t.Helper()
+	require(t, s.CloseV1())
+	fresh, err := OpenV1(dir, want.Identity)
+	require(t, err)
+	t.Cleanup(func() { require(t, fresh.CloseV1()) })
+	wantRecord(t, fresh, want)
+}
+
+func testFirstPublication(t *testing.T) {
+	longRoot := "/" + strings.Repeat("r", 767)
+	for _, row := range []struct {
+		name, root string
+		location   DatabaseLocationV1
+		stamp      uint64
+	}{
+		{"relative_basename", "/private/controlled", DatabaseLocationV1{2, "data", [32]byte{7}}, 5},
+		{"absolute_path", "/private/controlled", DatabaseLocationV1{1, "/native/first", [32]byte{0: 8, 31: 9}}, 0},
+		{"maximum_root_and_path", longRoot, DatabaseLocationV1{1, "/" + strings.Repeat("p", 767), [32]byte{0: 10, 31: 11}}, ^uint64(0)},
+		{"maximum_root_and_basename", longRoot, DatabaseLocationV1{2, strings.Repeat("b", 255), [32]byte{0: 12, 31: 13}}, 5},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			id := controlledIdentity()
+			id.DatabaseRoot = row.root
+			binding := PairBindingV1{row.location, 1, 2, row.stamp}
+			want := firstSelected(id, binding)
+			s, o, dir := created(t, id)
+			r, err := s.SelectFirstV1(context.Background(), id, binding)
+			wantResult(t, r, err, ResultV1{2, 1, false}, "first selection")
+			got, err := s.ObserveV1()
+			require(t, err)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("first observation: got %+v %+v want %+v", got, got.Selected, want.Selected)
+			}
+			binding.Database.Location, binding.AuthoritySequence = "other", 99
+			*got.Selected = binding
+			got, err = s.ObserveV1()
+			require(t, err)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatal("selection aliases the supplied or returned pair")
+			}
+			if !bytes.Equal(diskBytes(t, dir), fixtureBytes(want)) {
+				t.Fatal("durable selection bytes differ")
+			}
+			wantOnePublication(t, o, dir)
+			wantReopened(t, s, dir, want)
+		})
+	}
+}
+
+func testFirstRepeat(t *testing.T) {
+	for _, stamp := range []uint64{5, 6} {
+		t.Run(fmt.Sprintf("stamp_%d", stamp), func(t *testing.T) {
+			s, o, dir := created(t, controlledIdentity())
+			r, err := selectInitial(s)
+			wantResult(t, r, err, ResultV1{2, 1, false}, "first selection")
+			n, again := len(o.events), initialPair()
+			again.AuthoritySequence = stamp
+			r, err = s.SelectFirstV1(context.Background(), controlledIdentity(), again)
+			wantRefusal(t, r, err, "stale", ResultV1{1, 1, false}, nil)
+			wantEvents(t, o, n)
+			wantRecord(t, s, firstSelected(controlledIdentity(), initialPair()))
+			wantOnePublication(t, o, dir)
+		})
+	}
+}
+
+// shapeRow changes one part of an otherwise valid first selection.
+type shapeRow struct {
+	name string
+	edit func(*IdentityV1, *PairBindingV1)
+}
+
+func identityShapeRows() []shapeRow {
+	root := func(value string) func(*IdentityV1, *PairBindingV1) {
+		return func(id *IdentityV1, _ *PairBindingV1) { id.DatabaseRoot = value }
+	}
+	return []shapeRow{
+		{"zero_installation", func(id *IdentityV1, _ *PairBindingV1) { id.InstallationID = [32]byte{} }},
+		{"zero_chain", func(id *IdentityV1, _ *PairBindingV1) { id.ChainID = [32]byte{} }},
+		{"zero_genesis", func(id *IdentityV1, _ *PairBindingV1) { id.GenesisHash = [32]byte{} }},
+		{"policy_profile_zero", func(id *IdentityV1, _ *PairBindingV1) { id.Profile = 0 }},
+		{"policy_profile_two", func(id *IdentityV1, _ *PairBindingV1) { id.Profile = 2 }},
+		{"relative_root", root("controlled")},
+		{"root_length_769", root("/" + strings.Repeat("r", 768))},
+	}
+}
+
+func locationShapeRows() []shapeRow {
+	location := func(form uint8, value string) func(*IdentityV1, *PairBindingV1) {
+		return func(_ *IdentityV1, p *PairBindingV1) { p.Database.Form, p.Database.Location = form, value }
+	}
+	return []shapeRow{
+		{"location_form_zero", location(0, "data")},
+		{"location_form_three", location(3, "data")},
+		{"absolute_form_relative_path", location(1, "data")},
+		{"absolute_form_length_769", location(1, "/"+strings.Repeat("p", 768))},
+		{"basename_form_parent", location(2, "../data")},
+		{"basename_form_length_256", location(2, strings.Repeat("b", 256))},
+		{"zero_database", func(_ *IdentityV1, p *PairBindingV1) { p.Database.DatabaseID = [32]byte{} }},
+	}
+}
+
+// generationShapeRows includes stored pairs that keep the initial order, distance or low bits.
+func generationShapeRows() []shapeRow {
+	var rows []shapeRow
+	for _, pair := range [][2]uint64{
+		{0, 2}, {1, 0}, {1, 1}, {2, 1}, {3, 2}, {1, 3}, {2, 3}, {3, 4}, {1<<32 + 1, 1<<32 + 2},
+	} {
+		rows = append(rows, shapeRow{fmt.Sprintf("generations_%d_%d", pair[0], pair[1]), func(_ *IdentityV1, p *PairBindingV1) {
+			p.CurrentGeneration, p.LagGeneration = pair[0], pair[1]
+		}})
+	}
+	return rows
+}
+
+func testFirstShape(t *testing.T) {
+	for _, row := range slices.Concat(identityShapeRows(), locationShapeRows(), generationShapeRows()) {
+		t.Run(row.name, func(t *testing.T) {
+			s, o, _ := created(t, controlledIdentity())
+			id, binding := controlledIdentity(), initialPair()
+			row.edit(&id, &binding)
+			r, err := s.SelectFirstV1(context.Background(), id, binding)
+			wantRefusal(t, r, err, "refused", ResultV1{}, errShapeV1)
+			wantEvents(t, o, 0)
+			wantRecord(t, s, unselected(controlledIdentity()))
+			r, err = selectInitial(s)
+			wantResult(t, r, err, ResultV1{2, 1, false}, "valid request after shape refusal")
+			wantRecord(t, s, firstSelected(controlledIdentity(), initialPair()))
+		})
+	}
+}
+
+// endedContext separates the error of an ended context from its cancellation cause.
+type endedContext struct {
+	name string
+	ctx  context.Context
+	err  error
+}
+
+func endedContexts(t *testing.T) []endedContext {
+	t.Helper()
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	caused, cancelCause := context.WithCancelCause(context.Background())
+	cancelCause(errors.New("cancellation cause"))
+	expired, release := context.WithDeadlineCause(context.Background(), time.Unix(0, 0), errors.New("deadline cause"))
+	t.Cleanup(release)
+	return []endedContext{
+		{"canceled", canceled, context.Canceled},
+		{"canceled_with_cause", caused, context.Canceled},
+		{"deadline_with_cause", expired, context.DeadlineExceeded},
+	}
+}
+
+func testFirstShapePriority(t *testing.T) {
+	for _, row := range []shapeRow{
+		{"relative_root", func(id *IdentityV1, _ *PairBindingV1) { id.DatabaseRoot = "controlled" }},
+		{"zero_database", func(_ *IdentityV1, p *PairBindingV1) { p.Database.DatabaseID = [32]byte{} }},
+		{"reversed_generations", func(_ *IdentityV1, p *PairBindingV1) { p.CurrentGeneration, p.LagGeneration = 2, 1 }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			s, o, _ := created(t, controlledIdentity())
+			id, binding := controlledIdentity(), initialPair()
+			row.edit(&id, &binding)
+			for _, ended := range endedContexts(t) {
+				r, err := s.SelectFirstV1(ended.ctx, id, binding)
+				wantRefusal(t, r, err, "refused", ResultV1{}, errShapeV1)
+				r, err = s.SelectFirstV1(ended.ctx, controlledIdentity(), initialPair())
+				wantRefusal(t, r, err, "precommit", ResultV1{}, ended.err)
+			}
+			wantEvents(t, o, 0)
+			wantRecord(t, s, unselected(controlledIdentity()))
+			r, err := selectInitial(s)
+			wantResult(t, r, err, ResultV1{2, 1, false}, "valid request after cancellation")
+			wantRecord(t, s, firstSelected(controlledIdentity(), initialPair()))
+		})
+	}
+}
+
+// testFirstCodecGenerations keeps stored shape wider than the initial generation order.
+func testFirstCodecGenerations(t *testing.T) {
+	for _, pair := range [][2]uint64{{2, 1}, {3, 2}, {1, 3}, {3, 4}} {
+		t.Run(fmt.Sprintf("%d_%d", pair[0], pair[1]), func(t *testing.T) {
+			binding := initialPair()
+			binding.CurrentGeneration, binding.LagGeneration = pair[0], pair[1]
+			assertRecord(t, firstSelected(controlledIdentity(), binding), true)
+		})
+	}
+}
+
+func testFirstRecoverableAdmission(t *testing.T) {
+	type admissionRow struct {
+		name  string
+		ctx   context.Context
+		code  string
+		cause error
+	}
+	rows := []admissionRow{
+		{"nil_context", nil, "refused", errShapeV1},
+		{"busy", context.Background(), "busy", nil},
+	}
+	for _, ended := range endedContexts(t) {
+		rows = append(rows, admissionRow{ended.name, ended.ctx, "precommit", ended.err})
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			s, o, _ := created(t, controlledIdentity())
+			s.mu.Lock()
+			release := sync.OnceFunc(s.mu.Unlock)
+			defer release()
+			r, err := s.SelectFirstV1(row.ctx, controlledIdentity(), initialPair())
+			release()
+			wantRefusal(t, r, err, row.code, ResultV1{}, row.cause)
+			wantEvents(t, o, 0)
+			r, err = selectInitial(s)
+			wantResult(t, r, err, ResultV1{2, 1, false}, "valid request after released holder")
+			wantRecord(t, s, firstSelected(controlledIdentity(), initialPair()))
+		})
+	}
+}
+
+func testFirstClosedAdmission(t *testing.T) {
+	s, o, dir := created(t, controlledIdentity())
+	require(t, s.CloseV1())
+	n := len(o.events)
+	for _, ended := range endedContexts(t) {
+		r, err := s.SelectFirstV1(ended.ctx, controlledIdentity(), initialPair())
+		wantRefusal(t, r, err, "precommit", ResultV1{}, ended.err)
+	}
+	for range 2 {
+		r, err := selectInitial(s)
+		wantRefusal(t, r, err, "closed", ResultV1{}, nil)
+	}
+	wantClosed(t, s)
+	wantEvents(t, o, n)
+	if !bytes.Equal(diskBytes(t, dir), fixtureBytes(unselected(controlledIdentity()))) {
+		t.Fatal("closed refusal changed durable bytes")
+	}
+}
+
+func testFirstStaleBeforeIdentity(t *testing.T) {
+	s, o, _ := created(t, controlledIdentity())
+	r, err := selectInitial(s)
+	wantResult(t, r, err, ResultV1{2, 1, false}, "first selection")
+	n, other := len(o.events), controlledIdentity()
+	other.ChainID[1] = 1
+	r, err = s.SelectFirstV1(context.Background(), other, initialPair())
+	wantRefusal(t, r, err, "stale", ResultV1{1, 1, false}, nil)
+	r, err = selectInitial(s)
+	wantRefusal(t, r, err, "stale", ResultV1{1, 1, false}, nil)
+	wantEvents(t, o, n)
+	wantRecord(t, s, firstSelected(controlledIdentity(), initialPair()))
+}
+
+func testFirstIdentity(t *testing.T) {
+	for _, row := range []struct {
+		name string
+		edit func(*IdentityV1)
+	}{
+		{"installation", func(id *IdentityV1) { id.InstallationID[1] = 1 }},
+		{"chain", func(id *IdentityV1) { id.ChainID[1] = 1 }},
+		{"genesis", func(id *IdentityV1) { id.GenesisHash[1] = 1 }},
+		{"root", func(id *IdentityV1) { id.DatabaseRoot = "/private/other" }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			s, o, _ := created(t, controlledIdentity())
+			other := controlledIdentity()
+			row.edit(&other)
+			r, err := s.SelectFirstV1(context.Background(), other, initialPair())
+			wantRefusal(t, r, err, "identity", ResultV1{1, 0, false}, errShapeV1)
+			wantEvents(t, o, 0)
+			wantRecord(t, s, unselected(controlledIdentity()))
+			r, err = selectInitial(s)
+			wantResult(t, r, err, ResultV1{2, 1, false}, "matching request after identity refusal")
+			wantRecord(t, s, firstSelected(controlledIdentity(), initialPair()))
+		})
+	}
+}
+
+func selectedAtZero() RecordV1 {
+	v := firstSelected(controlledIdentity(), initialPair())
+	v.Sequence = 0
+	return v
+}
+
+func retiredAtZero() RecordV1 {
+	v := unselected(controlledIdentity())
+	v.Selector, v.Retired = 3, &RetirementV1{initialPair(), 3, reference()}
+	return v
+}
+
+// testFirstOtherSelector requests the stored pair itself and a pair with another stamp.
+func testFirstOtherSelector(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		record RecordV1
+	}{{"selected", selectedAtZero()}, {"retired", retiredAtZero()}} {
+		for _, stamp := range []uint64{5, 6} {
+			t.Run(fmt.Sprintf("%s/stamp_%d", row.name, stamp), func(t *testing.T) {
+				s, _ := existing(t, row.record)
+				o := installFaults(t, s)
+				binding, other := initialPair(), controlledIdentity()
+				binding.AuthoritySequence = stamp
+				r, err := s.SelectFirstV1(context.Background(), controlledIdentity(), binding)
+				wantRefusal(t, r, err, "refused", ResultV1{1, 0, false}, errShapeV1)
+				wantEvents(t, o, 0)
+				wantRecord(t, s, row.record)
+				other.InstallationID[1] = 1
+				r, err = s.SelectFirstV1(context.Background(), other, binding)
+				wantRefusal(t, r, err, "identity", ResultV1{1, 0, false}, errShapeV1)
+				wantEvents(t, o, 0)
+				wantRecord(t, s, row.record)
+			})
+		}
+	}
+}
+
+func testFirstUnselectedAtOne(t *testing.T) {
+	v := unselected(controlledIdentity())
+	v.Sequence = 1
+	s, _ := existing(t, v)
+	o := installFaults(t, s)
+	r, err := selectInitial(s)
+	wantRefusal(t, r, err, "stale", ResultV1{1, 1, false}, nil)
+	wantEvents(t, o, 0)
+	wantRecord(t, s, v)
+}
+
+func testFirstDamagedImage(t *testing.T) {
+	image := fixtureBytes(unselected(controlledIdentity()))
+	t.Run("durable", func(t *testing.T) {
+		dir := directory(t)
+		writeFixture(t, dir, image[:len(image)-1])
+		s, err := OpenV1(dir, controlledIdentity())
+		e := wantNilStore(t, s, err, "open", "integrity")
+		wantCauses(t, e, errShapeV1)
+	})
+	t.Run("owned", func(t *testing.T) {
+		s, o, dir := created(t, controlledIdentity())
+		s.image = bytes.Clone(image[:len(image)-1])
+		r, err := selectInitial(s)
+		wantRefusal(t, r, err, "integrity", ResultV1{1, 0, false}, errShapeV1)
+		wantEvents(t, o, 0)
+		_, err = s.ObserveV1()
+		wantLocal(t, ResultV1{}, err, "observe", "integrity", ResultV1{})
+		wantReopened(t, s, dir, unselected(controlledIdentity()))
+	})
+	t.Run("owned_repeat", func(t *testing.T) {
+		s, o, _ := created(t, controlledIdentity())
+		s.image = bytes.Clone(image[:len(image)-1])
+		for range 2 {
+			r, err := selectInitial(s)
+			wantRefusal(t, r, err, "integrity", ResultV1{1, 0, false}, errShapeV1)
+		}
+		r, err := s.RecoverV1()
+		wantResult(t, r, err, ResultV1{}, "integrity refusal retained an attempt")
+		wantEvents(t, o, 0)
+	})
+}
+
+func testFirstCleanWriteFailure(t *testing.T) {
+	for _, next := range []string{"retry", "reopen"} {
+		t.Run(next, func(t *testing.T) {
+			s, o, dir := created(t, controlledIdentity())
+			cause := errors.New("scratch write")
+			o.add(faultAt{"write:outer-control.scratch", 1, cause, false})
+			r, err := selectInitial(s)
+			wantCauses(t, wantDirect(t, r, err, "precommit", ResultV1{1, 0, false}), cause)
+			if next == "retry" {
+				wantRecord(t, s, unselected(controlledIdentity()))
+				r, err = selectInitial(s)
+				wantResult(t, r, err, ResultV1{2, 1, false}, "retry after clean write failure")
+				wantRecord(t, s, firstSelected(controlledIdentity(), initialPair()))
+			} else {
+				wantReopened(t, s, dir, unselected(controlledIdentity()))
+			}
+			wantConsumed(t, o)
+			wantLeaf(t, dir, "outer-control.pending", false)
+		})
+	}
+}
+
+// latchedRow arms one failure and returns its expected ordered leaves after the call.
+type latchedRow struct {
+	name, code string
+	result     ResultV1
+	published  bool
+	arm        func(*Store, *observedFS) func() []error
+}
+
+func armFaults(faults ...faultAt) func(*Store, *observedFS) func() []error {
+	return func(_ *Store, o *observedFS) func() []error {
+		var causes []error
+		for _, f := range faults {
+			o.add(f)
+			causes = append(causes, f.err)
+		}
+		return func() []error { return causes }
+	}
+}
+
+// armReportedRename publishes through the recorded rename before reporting the error.
+func armReportedRename(cause error) func(*Store, *observedFS) func() []error {
+	return func(s *Store, _ *observedFS) func() []error {
+		causes := []error{cause}
+		rename, remove := s.ops.rename, s.ops.remove
+		s.ops.rename = func(from, to string) error {
+			if err := rename(from, to); err != nil {
+				return err
+			}
+			return cause
+		}
+		s.ops.remove = func(path string) error {
+			err := remove(path)
+			if err != nil {
+				causes = append(causes, err)
+			}
+			return err
+		}
+		return func() []error { return causes }
+	}
+}
+
+func latchedRows() []latchedRow {
+	before, after := fmt.Errorf("before rename: %w", syscall.EIO), fmt.Errorf("after rename: %w", syscall.EIO)
+	return []latchedRow{
+		{"write_and_scratch_close", "precommit", ResultV1{1, 0, true}, false, armFaults(
+			faultAt{"write:outer-control.scratch", 1, errors.New("scratch write"), false},
+			faultAt{"close:outer-control.scratch", 1, errors.New("scratch close"), false})},
+		{"publication_directory_close", "postcommit_new", ResultV1{2, 1, true}, true, armFaults(
+			faultAt{"close:dir", 2, errors.New("directory close"), false})},
+		{"rename_eio_before_effect", "unresolved", ResultV1{3, 0, true}, false, armFaults(
+			faultAt{"rename", 1, before, false})},
+		{"rename_eio_after_effect", "unresolved", ResultV1{3, 0, true}, true, armReportedRename(after)},
+	}
+}
+
+func testFirstLatched(t *testing.T) {
+	for _, row := range latchedRows() {
+		for _, next := range []string{"observe", "select"} {
+			t.Run(row.name+"/"+next, func(t *testing.T) { checkFirstLatched(t, row, next) })
+		}
+	}
+}
+
+func checkFirstLatched(t *testing.T, row latchedRow, next string) {
+	t.Helper()
+	none, chosen := unselected(controlledIdentity()), firstSelected(controlledIdentity(), initialPair())
+	s, o, dir := created(t, controlledIdentity())
+	causes := row.arm(s, o)
+	r, err := selectInitial(s)
+	e := wantDirect(t, r, err, row.code, row.result)
+	want := causes()
+	wantCauses(t, e, want...)
+	if row.name == "rename_eio_after_effect" {
+		wantScratchAbsent(t, want, dir)
+	}
+	n := len(o.events)
+	if next == "select" {
+		r, err = selectInitial(s)
+		wantRefusal(t, r, err, "unresolved", row.result, e)
+		wantEvents(t, o, n)
+	}
+	checkBlockedNext(t, s, o, e, row.result, none, chosen)
+	if o.count("ack") != 0 || o.count("open:outer-control") != 0 {
+		t.Fatal("latched selection acknowledged or read back control")
+	}
+	wantConsumed(t, o)
+	wantLeaf(t, dir, "outer-control.pending", true)
+	durable := none
+	if row.published {
+		durable = chosen
+	}
+	if !bytes.Equal(diskBytes(t, dir), fixtureBytes(durable)) {
+		t.Fatal("durable image differs from the actual rename effect")
+	}
+	require(t, s.CloseV1())
+	fresh, err := OpenV1(dir, controlledIdentity())
+	wantNilStore(t, fresh, err, "open", "unresolved")
+}
+
+// wantScratchAbsent requires the cleanup path error left by an already renamed scratch.
+func wantScratchAbsent(t *testing.T, causes []error, dir string) {
+	t.Helper()
+	if len(causes) != 2 {
+		t.Fatalf("rename and cleanup causes: %v", causes)
+	}
+	var e *fs.PathError
+	if !errors.As(causes[1], &e) || e.Op != "remove" || e.Path != filepath.Join(dir, "outer-control.scratch") || !errors.Is(e, syscall.ENOENT) {
+		t.Fatalf("scratch cleanup cause: %T %v", causes[1], causes[1])
+	}
+}
+
+// loseAcknowledgement completes publication and cleanup before losing only the acknowledgement.
+func loseAcknowledgement(t *testing.T) (*Store, *observedFS, string, *ErrorV1) {
+	t.Helper()
+	s, o, dir := created(t, controlledIdentity())
+	cause := errors.New("acknowledgement lost")
+	o.add(faultAt{"ack", 1, cause, false})
+	r, err := selectInitial(s)
+	e := wantDirect(t, r, err, "unresolved", ResultV1{3, 0, true})
+	if e.Cause != cause {
+		t.Fatalf("acknowledgement cause was replaced: %T %v", e.Cause, e.Cause)
+	}
+	return s, o, dir, e
+}
+
+// wantObserved checks one unresolved observation, its exact record and its direct cause.
+func wantObserved(t *testing.T, s *Store, want RecordV1, cause *ErrorV1) {
+	t.Helper()
+	got, err := s.ObserveV1()
+	e := wantLocal(t, ResultV1{}, err, "observe", "unresolved", ResultV1{})
+	if !reflect.DeepEqual(got, want) || e.Cause != error(cause) {
+		t.Fatalf("unresolved observation: %+v cause %v", got, e.Cause)
+	}
+}
+
+func testFirstLostAcknowledgement(t *testing.T) {
+	t.Run("select_again", func(t *testing.T) {
+		s, o, dir, original := loseAcknowledgement(t)
+		n := len(o.events)
+		r, err := selectInitial(s)
+		wantRefusal(t, r, err, "unresolved", ResultV1{3, 0, true}, original)
+		wantEvents(t, o, n)
+		wantOnePublication(t, o, dir)
+	})
+	for _, readable := range []bool{true, false} {
+		t.Run(fmt.Sprintf("recover_readable_%t", readable), func(t *testing.T) { checkFirstRecovery(t, readable) })
+	}
+	t.Run("recover_after_refusal", testFirstRecoveryAfterRefusal)
+}
+
+func checkFirstRecovery(t *testing.T, readable bool) {
+	t.Helper()
+	chosen := firstSelected(controlledIdentity(), initialPair())
+	s, o, dir, original := loseAcknowledgement(t)
+	wantObserved(t, s, RecordV1{}, original)
+	wantOnePublication(t, o, dir)
+	code, result, record := "postcommit_new", ResultV1{2, 1, true}, chosen
+	refused := errors.New("control open refused")
+	if !readable {
+		o.add(faultAt{"open:outer-control", 1, refused, false})
+		code, result, record = "unreadable", ResultV1{3, 0, true}, RecordV1{}
+	}
+	r, err := s.RecoverV1()
+	e := wantLocal(t, r, err, "recover", code, result)
+	retained := original
+	if readable {
+		if e.Cause != error(original) {
+			t.Fatal("recovery replaced the original selection failure")
+		}
+	} else {
+		wantCauses(t, e, original, refused)
+		retained = e
+	}
+	if o.count("open:outer-control") != 1 {
+		t.Fatalf("recovery control reads: %d", o.count("open:outer-control"))
+	}
+	n := len(o.events)
+	wantObserved(t, s, record, retained)
+	r, err = s.RecoverV1()
+	e = wantLocal(t, r, err, "recover", "unresolved", result)
+	if e.Cause != error(retained) {
+		t.Fatal("repeated recovery replaced the retained failure")
+	}
+	r, err = selectInitial(s)
+	wantRefusal(t, r, err, "unresolved", result, retained)
+	r, err = s.RecoverV1()
+	e = wantLocal(t, r, err, "recover", "unresolved", result)
+	if e.Cause != error(retained) {
+		t.Fatal("refused selection changed the retained recovery failure")
+	}
+	wantEvents(t, o, n)
+	wantConsumed(t, o)
+	wantReopened(t, s, dir, chosen)
+}
+
+// testFirstRecoveryAfterRefusal requires each listed refusal to leave the one recovery read available.
+func testFirstRecoveryAfterRefusal(t *testing.T) {
+	chosen, canceled := firstSelected(controlledIdentity(), initialPair()), endedContexts(t)[0]
+	for _, row := range []struct {
+		name, root, code string
+		ctx              context.Context
+		result           ResultV1
+	}{
+		{"shape", "relative", "refused", context.Background(), ResultV1{}},
+		{"nil_context", chosen.Identity.DatabaseRoot, "refused", nil, ResultV1{}},
+		{"canceled", chosen.Identity.DatabaseRoot, "precommit", canceled.ctx, ResultV1{}},
+		{"busy", chosen.Identity.DatabaseRoot, "busy", context.Background(), ResultV1{}},
+		{"unresolved", chosen.Identity.DatabaseRoot, "unresolved", context.Background(), ResultV1{3, 0, true}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			s, o, dir, original := loseAcknowledgement(t)
+			n, id := len(o.events), controlledIdentity()
+			id.DatabaseRoot = row.root
+			release := func() {}
+			if row.name == "busy" {
+				s.mu.Lock()
+				release = sync.OnceFunc(s.mu.Unlock)
+			}
+			defer func() { release() }()
+			r, err := s.SelectFirstV1(row.ctx, id, initialPair())
+			release()
+			wantDirect(t, r, err, row.code, row.result)
+			wantEvents(t, o, n)
+			r, err = s.RecoverV1()
+			e := wantLocal(t, r, err, "recover", "postcommit_new", ResultV1{2, 1, true})
+			if e.Cause != error(original) || o.count("open:outer-control") != 1 {
+				t.Fatalf("recovery after refusal: cause %v, control reads %d", e.Cause, o.count("open:outer-control"))
+			}
+			wantObserved(t, s, chosen, original)
+			wantReopened(t, s, dir, chosen)
+		})
+	}
+}
+
+func testFirstContention(t *testing.T) {
+	s, o, dir := created(t, controlledIdentity())
+	o.block = "write:outer-control.scratch"
+	o.entered, o.resume = make(chan struct{}), make(chan struct{})
+	resume := sync.OnceFunc(func() { close(o.resume) })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	finished := make(chan struct{})
+	var first ResultV1
+	var failure error
+	go func() {
+		defer close(finished)
+		first, failure = s.SelectFirstV1(ctx, controlledIdentity(), initialPair())
+	}()
+	defer func() {
+		resume()
+		await(t, finished)
+	}()
+	await(t, o.entered)
+	cancel()
+	if !errors.Is(ctx.Err(), context.Canceled) {
+		t.Fatal("admitted context is not canceled")
+	}
+	n := len(o.events)
+	r, err := selectInitial(s)
+	wantRefusal(t, r, err, "busy", ResultV1{}, nil)
+	wantEvents(t, o, n)
+	resume()
+	await(t, finished)
+	wantResult(t, first, failure, ResultV1{2, 1, false}, "admitted selection after late cancellation")
+	r, err = selectInitial(s)
+	wantRefusal(t, r, err, "stale", ResultV1{1, 1, false}, nil)
+	wantRecord(t, s, firstSelected(controlledIdentity(), initialPair()))
+	wantOnePublication(t, o, dir)
+}
+
+// expiringContext is live for its first Err call and ended for later inspections.
+type expiringContext struct {
+	context.Context
+	done  chan struct{}
+	ended bool
+}
+
+func newExpiringContext() *expiringContext {
+	return &expiringContext{Context: context.Background(), done: make(chan struct{})}
+}
+
+func (c *expiringContext) Err() error {
+	if c.ended {
+		return context.Canceled
+	}
+	c.ended = true
+	close(c.done)
+	return nil
+}
+
+func (c *expiringContext) Done() <-chan struct{} { return c.done }
+
+func (c *expiringContext) Deadline() (time.Time, bool) { return time.Unix(0, 0), c.ended }
+
+// decisionRow gives the result under an expiring context and then under a live one.
+type decisionRow struct {
+	name, root string
+	prepare    func(*testing.T, *Store, *observedFS)
+	code       string
+	result     ResultV1
+	nextCode   string
+	nextResult ResultV1
+}
+
+func armOne(event string, nth int, cause error) func(*testing.T, *Store, *observedFS) {
+	return func(_ *testing.T, _ *Store, o *observedFS) { o.add(faultAt{event, nth, cause, false}) }
+}
+
+func admittedDecisionRows() []decisionRow {
+	const root = "/private/controlled"
+	cause := errors.New("file fault")
+	return []decisionRow{
+		{"published", root, nil, "", ResultV1{2, 1, false}, "stale", ResultV1{1, 1, false}},
+		{"identity", "/private/other", nil, "identity", ResultV1{1, 0, false}, "", ResultV1{2, 1, false}},
+		{"integrity", root, func(_ *testing.T, s *Store, _ *observedFS) {
+			s.image = bytes.Clone(s.image[:len(s.image)-1])
+		}, "integrity", ResultV1{1, 0, false}, "integrity", ResultV1{1, 0, false}},
+		{"write_failure", root, armOne("write:outer-control.scratch", 1, cause), "precommit", ResultV1{1, 0, false}, "", ResultV1{2, 1, false}},
+		{"publication_directory_close", root, armOne("close:dir", 2, cause), "postcommit_new", ResultV1{2, 1, true}, "unresolved", ResultV1{2, 1, true}},
+		{"rename_eio", root, armOne("rename", 1, syscall.EIO), "unresolved", ResultV1{3, 0, true}, "unresolved", ResultV1{3, 0, true}},
+		{"lost_acknowledgement", root, armOne("ack", 1, cause), "unresolved", ResultV1{3, 0, true}, "unresolved", ResultV1{3, 0, true}},
+	}
+}
+
+// refusedDecisionRows end after the context check but before the lock is transferred.
+func refusedDecisionRows() []decisionRow {
+	const root = "/private/controlled"
+	return []decisionRow{
+		{"busy", root, func(t *testing.T, s *Store, _ *observedFS) {
+			s.mu.Lock()
+			t.Cleanup(s.mu.Unlock)
+		}, "busy", ResultV1{}, "busy", ResultV1{}},
+		{"closed", root, func(t *testing.T, s *Store, _ *observedFS) {
+			require(t, s.CloseV1())
+		}, "closed", ResultV1{}, "closed", ResultV1{}},
+		{"blocked", root, func(t *testing.T, s *Store, o *observedFS) {
+			o.add(faultAt{"rename", 1, syscall.EIO, false})
+			r, err := selectInitial(s)
+			wantDirect(t, r, err, "unresolved", ResultV1{3, 0, true})
+		}, "unresolved", ResultV1{3, 0, true}, "unresolved", ResultV1{3, 0, true}},
+		{"stale", root, func(t *testing.T, s *Store, _ *observedFS) {
+			r, err := selectInitial(s)
+			wantResult(t, r, err, ResultV1{2, 1, false}, "first selection")
+		}, "stale", ResultV1{1, 1, false}, "stale", ResultV1{1, 1, false}},
+	}
+}
+
+// wantOutcome accepts an empty code as success and rejects a cancellation leaf.
+func wantOutcome(t *testing.T, r ResultV1, err error, code string, want ResultV1) {
+	t.Helper()
+	if code == "" {
+		wantResult(t, r, err, want, "selection")
+		return
+	}
+	wantDirect(t, r, err, code, want)
+	if errors.Is(err, context.Canceled) {
+		t.Fatal("result carries a cancellation observed after the context check")
+	}
+}
+
+func testFirstContextDecision(t *testing.T) {
+	for _, row := range slices.Concat(admittedDecisionRows(), refusedDecisionRows()) {
+		t.Run(row.name, func(t *testing.T) {
+			s, o, _ := created(t, controlledIdentity())
+			if row.prepare != nil {
+				row.prepare(t, s, o)
+			}
+			checkContextDecision(t, s, row)
+		})
+	}
+	for _, record := range []RecordV1{selectedAtZero(), retiredAtZero()} {
+		t.Run(fmt.Sprintf("selector_%d", record.Selector), func(t *testing.T) {
+			s, _ := existing(t, record)
+			old := ResultV1{1, 0, false}
+			checkContextDecision(t, s, decisionRow{root: record.Identity.DatabaseRoot, code: "refused", result: old, nextCode: "refused", nextResult: old})
+		})
+	}
+}
+
+func checkContextDecision(t *testing.T, s *Store, row decisionRow) {
+	t.Helper()
+	ctx, id := newExpiringContext(), controlledIdentity()
+	id.DatabaseRoot = row.root
+	r, err := s.SelectFirstV1(ctx, id, initialPair())
+	wantOutcome(t, r, err, row.code, row.result)
+	if !ctx.ended {
+		t.Fatal("selection did not check its context")
+	}
+	r, err = selectInitial(s)
+	wantOutcome(t, r, err, row.nextCode, row.nextResult)
+}
