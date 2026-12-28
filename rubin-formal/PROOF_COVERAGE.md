@@ -29,7 +29,7 @@ not remain an independent manifest member.
 
 The single `spec_section_hashes_sha3_256` identifies the candidate manifest
 for the native rotation history proposal (Git blob
-`006997dece0b94ad38ebef0ed9ffd8bc6b7a74fb`). Only the `consensus_constants`
+`55ec0d5029a6b82bb768bf9da9c128426198e7eb`). Only the `consensus_constants`
 and `fork_choice` digests differ from the pre-proposal manifest at rubin-spec
 `19dfd884b704e42adf7e26a6df919bf0bb0b37e7`. The pin establishes manifest
 identity only. The covenant-registry snapshot was an earlier
