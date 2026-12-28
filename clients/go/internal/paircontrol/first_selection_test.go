@@ -147,6 +147,14 @@ func wantLeaf(t *testing.T, dir, leaf string, present bool) {
 	}
 }
 
+// wantControlEffects compares acknowledgements and opens of the control file so far.
+func wantControlEffects(t *testing.T, o *observedFS, acks, opens int) {
+	t.Helper()
+	if o.count("ack") != acks || o.count("open:outer-control") != opens {
+		t.Fatalf("control effects: %d acknowledgements, %d opens; want %d, %d", o.count("ack"), o.count("open:outer-control"), acks, opens)
+	}
+}
+
 func wantOnePublication(t *testing.T, o *observedFS, dir string) {
 	t.Helper()
 	for event, want := range map[string]int{
@@ -549,6 +557,7 @@ func testFirstCleanWriteFailure(t *testing.T) {
 			o.add(faultAt{"write:outer-control.scratch", 1, cause, false})
 			r, err := selectInitial(s)
 			wantCauses(t, wantDirect(t, r, err, "precommit", ResultV1{1, 0, false}), cause)
+			wantControlEffects(t, o, 0, 0)
 			if next == "retry" {
 				wantRecord(t, s, unselected(controlledIdentity()))
 				r, err = selectInitial(s)
@@ -873,10 +882,12 @@ type outcome struct {
 
 // decisionRow gives the outcome under an expiring context and then under a live one.
 // An unresolved next outcome carries the retained original error as its direct cause.
+// The first call adds acks acknowledgements and no open of the control file.
 type decisionRow struct {
 	name, root  string
 	prepare     func(*testing.T, *Store, *observedFS) *ErrorV1
 	first, next outcome
+	acks        int
 }
 
 func armOne(event string, cause error, nth int) func(*testing.T, *Store, *observedFS) *ErrorV1 {
@@ -899,28 +910,29 @@ func admittedDecisionRows() []decisionRow {
 		return nil
 	}
 	return []decisionRow{
-		{"published", root, nil, selection, stale},
-		{"identity", "/private/other", nil, identityRefusal, selection},
-		{"integrity", root, truncate, integrity, integrity},
+		{"published", root, nil, selection, stale, 1},
+		{"identity", "/private/other", nil, identityRefusal, selection, 0},
+		{"integrity", root, truncate, integrity, integrity, 0},
 		{
 			"write_failure", root, armOne("write:outer-control.scratch", cause, 1),
 			outcome{"precommit", ResultV1{1, 0, false}, cause, true},
-			selection,
+			selection, 0,
 		},
 		{
 			"publication_directory_close", root, armOne("close:dir", cause, 2),
 			outcome{"postcommit_new", ResultV1{2, 1, true}, cause, true},
 			outcome{code: "unresolved", result: ResultV1{2, 1, true}},
+			0,
 		},
 		{
 			"rename_eio", root, armOne("rename", syscall.EIO, 1),
 			outcome{"unresolved", ResultV1{3, 0, true}, syscall.EIO, true},
-			unknown,
+			unknown, 0,
 		},
 		{
 			"lost_acknowledgement", root, armOne("ack", cause, 1),
 			outcome{"unresolved", ResultV1{3, 0, true}, cause, false},
-			unknown,
+			unknown, 1,
 		},
 	}
 }
@@ -932,23 +944,23 @@ func refusedDecisionRows() []decisionRow {
 	unknown := outcome{code: "unresolved", result: ResultV1{3, 0, true}}
 	stale := outcome{code: "stale", result: ResultV1{1, 1, false}}
 	return []decisionRow{
-		{"busy", root, nil, busy, busy},
+		{"busy", root, nil, busy, busy, 0},
 		{"closed", root, func(t *testing.T, s *Store, _ *observedFS) *ErrorV1 {
 			require(t, s.CloseV1())
 			return nil
-		}, closed, closed},
+		}, closed, closed, 0},
 		{"blocked", root, func(t *testing.T, s *Store, o *observedFS) *ErrorV1 {
 			o.add(faultAt{"rename", 1, syscall.EIO, false})
 			r, err := selectInitial(s)
 			e := wantDirect(t, r, err, "unresolved", ResultV1{3, 0, true})
 			wantCauses(t, e, syscall.EIO)
 			return e
-		}, unknown, unknown},
+		}, unknown, unknown, 0},
 		{"stale", root, func(t *testing.T, s *Store, _ *observedFS) *ErrorV1 {
 			r, err := selectInitial(s)
 			wantResult(t, r, err, ResultV1{2, 1, false}, "first selection")
 			return nil
-		}, stale, stale},
+		}, stale, stale, 0},
 	}
 }
 
@@ -979,21 +991,22 @@ func testFirstContextDecision(t *testing.T) {
 			if row.prepare != nil {
 				retained = row.prepare(t, s, o)
 			}
-			checkContextDecision(t, s, row, retained)
+			checkContextDecision(t, s, o, row, retained)
 		})
 	}
 	for _, record := range []RecordV1{selectedAtZero(), retiredAtZero()} {
 		t.Run(fmt.Sprintf("selector_%d", record.Selector), func(t *testing.T) {
 			s, _ := existing(t, record)
+			o := installFaults(t, s)
 			refused := outcome{code: "refused", result: ResultV1{1, 0, false}, cause: errShapeV1}
-			checkContextDecision(t, s, decisionRow{root: record.Identity.DatabaseRoot, first: refused, next: refused}, nil)
+			checkContextDecision(t, s, o, decisionRow{root: record.Identity.DatabaseRoot, first: refused, next: refused}, nil)
 		})
 	}
 }
 
 // checkContextDecision takes the original error of an owner that is already blocked and holds
 // the owner mutex through both calls of a busy row.
-func checkContextDecision(t *testing.T, s *Store, row decisionRow, retained *ErrorV1) {
+func checkContextDecision(t *testing.T, s *Store, o *observedFS, row decisionRow, retained *ErrorV1) {
 	t.Helper()
 	ctx, id := newExpiringContext(), controlledIdentity()
 	id.DatabaseRoot = row.root
@@ -1004,8 +1017,10 @@ func checkContextDecision(t *testing.T, s *Store, row decisionRow, retained *Err
 	if row.first.code == "busy" {
 		release = holdMutex(t, s)
 	}
+	acks, opens := o.count("ack"), o.count("open:outer-control")
 	r, err := joinSelection(t, release, func() (ResultV1, error) { return s.SelectFirstV1(ctx, id, initialPair()) })
 	e := wantOutcome(t, r, err, row.first)
+	wantControlEffects(t, o, acks+row.acks, opens)
 	if !ctx.ended {
 		t.Fatal("selection did not check its context")
 	}
