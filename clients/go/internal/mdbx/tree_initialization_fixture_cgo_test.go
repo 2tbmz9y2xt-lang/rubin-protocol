@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"reflect"
 	"runtime"
 	"testing"
 )
@@ -20,9 +21,12 @@ func TestTreeInitialPairV1Fixture(t *testing.T) {
 	t.Run("funding", initFunding)
 	t.Run("funding-refusal", initFundingRefusal)
 	t.Run("closed-before-charge", initClosedBeforeCharge)
+	t.Run("admission-before-charge", initAdmissionBeforeCharge)
 	t.Run("inner-capacity", initInnerCapacity)
+	t.Run("returned-stop", initReturnedStop)
 	t.Run("present", initPresent)
 	t.Run("damaged", initDamaged)
+	t.Run("census-abort", initCensusAbort)
 	t.Run("native-fault", initNativeFault)
 	t.Run("reader-fault", initReaderFault)
 	t.Run("write-drift", initWriteDrift)
@@ -47,8 +51,14 @@ func initNative(t *testing.T, got SelectedDamageEvidence, fixtureErr error, writ
 // initOneCensus checks the four meta point reads of one absence census: 02, then 00, 01 and 03.
 func initOneCensus(t *testing.T, got SelectedDamageEvidence) {
 	t.Helper()
-	if got.OldGets[0] != 4 {
-		t.Fatalf("OLD meta reads = %d, want 4", got.OldGets[0])
+	initOldReads(t, got, 4)
+}
+
+// initOldReads checks the OLD read counters of the nine families: meta point reads only, and no ordered read.
+func initOldReads(t *testing.T, got SelectedDamageEvidence, meta uint64) {
+	t.Helper()
+	if got.OldGets != [8]uint64{meta} || got.OldPulls != [8]uint64{} || got.NodeGets != 0 || got.NodePulls != 0 {
+		t.Fatalf("OLD gets=%v/%d pulls=%v/%d, want %d meta gets only", got.OldGets, got.NodeGets, got.OldPulls, got.NodePulls, meta)
 	}
 }
 
@@ -115,6 +125,7 @@ func initNativePath(t *testing.T) {
 			initNative(t, again, againErr, 0, 0, 0)
 			initNative(t, evidence, fixtureErr, 1, 1, 0)
 			q.requireOnce(t, 0)
+			initReleased(t, o)
 			if pageErr != nil || len(page.Rows) != 0 || page.Stop != PrefixPageExhausted {
 				t.Fatalf("empty generation page %+v/%v", page, pageErr)
 			}
@@ -164,6 +175,19 @@ type initSite struct {
 	live uint64
 }
 
+// initCensusSites requires the evidence grant at the census reads that precede qualification.
+func initCensusSites(t *testing.T, sites []initSite, want uint64) {
+	t.Helper()
+	if len(sites) == 0 {
+		t.Fatal("no census read precedes qualification")
+	}
+	for i, got := range sites {
+		if got.site != 1 || got.live != want {
+			t.Fatalf("census site %d (kind %d) live = %d, want read with %d", i, got.site, got.live, want)
+		}
+	}
+}
+
 // initLiveSites requires the complete debit at the native sites reached after qualification, a comparison and an OLD abort included.
 func initLiveSites(t *testing.T, sites []initSite, want uint64) {
 	t.Helper()
@@ -189,54 +213,57 @@ func initFunding(t *testing.T) {
 		for _, scenario := range []SelectedDamageScenario{SelectedDamageProbeOnly, SelectedDamageCommitNew} {
 			t.Run(fmt.Sprintf("%s/scenario-%d", row.name, scenario), func(t *testing.T) {
 				s, path, id := initStore(t, 7)
-				rows := initRows(t, id, 1)
 				o := reservationOwner(t, specRMin)
-				crossed := scenario == SelectedDamageCommitNew
 				initHeld(t, o, row.lane, row.remaining, func(a *OperationAccount, base uint64) {
-					var sites []initSite
-					qualified := 0
-					q := &initQualifier{owner: o, act: func(*Reader) error { qualified = len(sites); return nil }}
-					var r initResult
-					var pairs PairReadObservation
-					var pairErr error
-					evidence, fixtureErr := initDamage(s, o, scenario, []byte{2}, func() {
-						pairs, pairErr = FixturePairReadObservation(s, func(site uint32) {
-							sites = append(sites, initSite{site, FixtureReservationLive(o)})
-						}, func() { r = initInvoke(s, a, 1, q.run) })
-					})
-					r.require(t, CommitTruthNew, 3, true)
-					if crossed {
-						initCommitError(t, r.err, CommitTruthNew, false)
-						initTerminalNext(t, s, o, initNextView, CommitTruthNew, r.err)
-						initNative(t, evidence, fixtureErr, 1, 1, 1)
-						if evidence.ReadGets != 13 {
-							t.Fatalf("strict reads = %d, want 13", evidence.ReadGets)
-						}
-					} else {
-						mustEnvironment(t, r.err)
-						initVerifiedImage(t, s, id, 1, rows)
-						initNative(t, evidence, fixtureErr, 1, 1, 0)
-					}
-					mustEnvironment(t, pairErr)
-					if pairs.Writes != 5 {
-						t.Fatalf("native writes = %d, want 5", pairs.Writes)
-					}
-					q.requireOnce(t, base)
-					initLiveSites(t, sites[qualified:], base+initTotal)
-					if live := reservationLive(o); live != base {
-						t.Fatalf("live after exit = %d, want prior holds %d", live, base)
-					}
-					mustEnvironment(t, a.WithReservation(initTotal, func() error { return nil }))
+					initFunded(t, s, o, a, base, id, scenario)
 				}, func(a *OperationAccount) {
 					mustEnvironment(t, a.WithReservation(specLaneMax, func() error { return nil }))
 				})
 				if !s.canonicalOwnerVerified {
 					t.Fatal("NEW left the handle unverified")
 				}
-				initReopened(t, s, path, id, rows)
+				initReopened(t, s, path, id, initRows(t, id, 1))
 			})
 		}
 	}
+}
+
+// initFunded runs one initialization at its exact funding boundary beside base held bytes.
+func initFunded(t *testing.T, s *Store, o *OperationReservationOwner, a *OperationAccount, base uint64, id [32]byte, scenario SelectedDamageScenario) {
+	t.Helper()
+	var sites []initSite
+	qualified := 0
+	q := &initQualifier{owner: o, act: func(*Reader) error { qualified = len(sites); return nil }}
+	var r initResult
+	var pairs PairReadObservation
+	var pairErr error
+	evidence, fixtureErr := initDamage(s, o, scenario, []byte{2}, func() {
+		pairs, pairErr = FixturePairReadObservation(s, func(site uint32) {
+			sites = append(sites, initSite{site, FixtureReservationLive(o)})
+		}, func() { r = initInvoke(s, a, 1, q.run) })
+	})
+	r.require(t, CommitTruthNew, 3, true)
+	if scenario == SelectedDamageCommitNew {
+		initCommitError(t, r.err, CommitTruthNew, false)
+		initTerminalNext(t, s, o, initNextView, CommitTruthNew, r.err)
+		initNative(t, evidence, fixtureErr, 1, 1, 1)
+		if evidence.ReadGets != 13 {
+			t.Fatalf("strict reads = %d, want 13", evidence.ReadGets)
+		}
+	} else {
+		mustEnvironment(t, r.err)
+		initVerifiedImage(t, s, id, 1, initRows(t, id, 1))
+		initNative(t, evidence, fixtureErr, 1, 1, 0)
+	}
+	mustEnvironment(t, pairErr)
+	if pairs.Writes != 5 {
+		t.Fatalf("native writes = %d, want 5", pairs.Writes)
+	}
+	q.requireOnce(t, base)
+	initCensusSites(t, sites[:qualified], base+initGrant)
+	initLiveSites(t, sites[qualified:], base+initTotal)
+	initLive(t, o, base)
+	mustEnvironment(t, a.WithReservation(initTotal, func() error { return nil }))
 }
 
 func initFundingRefusal(t *testing.T) {
@@ -271,9 +298,7 @@ func initFundingRefusal(t *testing.T) {
 				if row.calls == 1 {
 					q.requireOnce(t, base)
 				}
-				if live := reservationLive(o); live != base {
-					t.Fatalf("live after refusal = %d, want prior holds %d", live, base)
-				}
+				initLive(t, o, base)
 				initImage(t, s, initControls(initRows(t, id, 1)))
 			}, func(a *OperationAccount) { initSucceeds(t, s, a) })
 		})
@@ -300,40 +325,112 @@ func initClosedBeforeCharge(t *testing.T) {
 		t.Fatalf("closed account charge = %v, want the owner's input object", r.err)
 	}
 	initFirstView(t, s, false)
-	if fixtureErr != nil || evidence.BeginOld != 0 || evidence.BeginWrite != 0 || q.calls != 0 {
-		t.Fatalf("closed account begins=%d/%d calls=%d err=%v, want zero", evidence.BeginOld, evidence.BeginWrite, q.calls, fixtureErr)
-	}
+	initNoBegin(t, evidence, fixtureErr, q.calls)
+	initLive(t, o, 0)
 	initImage(t, s, initControls(initRows(t, id, 1)))
+}
+
+// initNoBegin requires a refusal before ORIGINAL OLD and before qualification.
+func initNoBegin(t *testing.T, evidence SelectedDamageEvidence, fixtureErr error, calls int) {
+	t.Helper()
+	if fixtureErr != nil || evidence.BeginOld != 0 || evidence.BeginWrite != 0 || calls != 0 {
+		t.Fatalf("early refusal begins=%d/%d calls=%d err=%v, want zero", evidence.BeginOld, evidence.BeginWrite, calls, fixtureErr)
+	}
+}
+
+// initAdmissionBeforeCharge refuses a wrong kind and a wrong profile with a fitting and with a refused grant.
+func initAdmissionBeforeCharge(t *testing.T) {
+	for _, row := range []struct {
+		name       string
+		kind       OperationKind
+		ceiling    uint64
+		profile    StorageProfileV1
+		diagnostic string
+	}{
+		{"kind", TreeOperation, specTreeLaneMax, 1, "initialization requires lane"},
+		{"profile", LaneOperation, specLaneMax, 3, "invalid initialization profile"},
+	} {
+		for _, held := range []uint64{initSmall, row.ceiling - initGrant + 1} {
+			t.Run(fmt.Sprintf("%s/held-%d", row.name, held), func(t *testing.T) {
+				s, _, id := initStore(t, 7)
+				o := reservationOwner(t, specRMin)
+				q := &initQualifier{owner: o}
+				mustEnvironment(t, o.WithOperation(row.kind, func(a *OperationAccount) error {
+					return a.WithReservation(held, func() error {
+						var r initResult
+						evidence, fixtureErr := initDamage(s, o, SelectedDamageProbeOnly, []byte{2}, func() { r = initInvoke(s, a, row.profile, q.run) })
+						r.require(t, CommitTruthOld, 1, false)
+						treeNativeError(t, r.err, operationUpdate, EngineInvalidInput, 22, row.diagnostic, nil)
+						initFirstView(t, s, false)
+						initNoBegin(t, evidence, fixtureErr, q.calls)
+						initLive(t, o, held)
+						return nil
+					})
+				}))
+				initImage(t, s, initControls(initRows(t, id, 1)))
+			})
+		}
+	}
 }
 
 func initInnerCapacity(t *testing.T) {
 	for _, wrapped := range []bool{false, true} {
-		t.Run(fmt.Sprintf("wrapped-%v", wrapped), func(t *testing.T) {
-			s, _, id := initStore(t, 7)
+		for _, prehold := range []uint64{0, initSmall} {
+			t.Run(fmt.Sprintf("wrapped-%v/held-%d", wrapped, prehold), func(t *testing.T) { initInnerRefusal(t, wrapped, prehold) })
+		}
+	}
+}
+
+func initInnerRefusal(t *testing.T, wrapped bool, prehold uint64) {
+	s, _, id := initStore(t, 7)
+	o := reservationOwner(t, specRMin)
+	mustEnvironment(t, o.WithOperation(LaneOperation, func(a *OperationAccount) error {
+		var inner error
+		q := &initQualifier{owner: o, act: func(*Reader) error {
+			inner = a.WithReservation(initDeny, func() error { return nil })
+			if wrapped {
+				inner = fmt.Errorf("outer: %w", inner)
+			}
+			return inner
+		}}
+		return a.WithReservation(prehold, func() error {
+			var r initResult
+			evidence, fixtureErr := initDamage(s, o, SelectedDamageProbeOnly, []byte{2}, func() { r = initInvoke(s, a, 1, q.run) })
+			initNative(t, evidence, fixtureErr, 0, 0, 0)
+			r.require(t, CommitTruthOld, 1, false)
+			if !errors.Is(inner, errOperationReservationCapacity) || !sameError(r.err, inner) {
+				t.Fatalf("inner refusal = %v, want the qualifier's object %v", r.err, inner)
+			}
+			initFirstView(t, s, false)
+			initOneCensus(t, evidence)
+			q.requireOnce(t, prehold)
+			initLive(t, o, prehold)
+			initImage(t, s, initControls(initRows(t, id, 1)))
+			initSucceeds(t, s, a)
+			initLive(t, o, prehold)
+			return nil
+		})
+	}))
+}
+
+func initReturnedStop(t *testing.T) {
+	for _, row := range initStops() {
+		t.Run(row.name, func(t *testing.T) {
+			s, path, id := initStore(t, 7)
 			o := reservationOwner(t, specRMin)
-			mustEnvironment(t, o.WithOperation(LaneOperation, func(a *OperationAccount) error {
-				var inner error
-				q := &initQualifier{owner: o, act: func(*Reader) error {
-					inner = a.WithReservation(initDeny, func() error { return nil })
-					if wrapped {
-						inner = fmt.Errorf("outer: %w", inner)
-					}
-					return inner
-				}}
-				var r initResult
-				evidence, fixtureErr := initDamage(s, o, SelectedDamageProbeOnly, []byte{2}, func() { r = initInvoke(s, a, 1, q.run) })
-				initNative(t, evidence, fixtureErr, 0, 0, 0)
-				r.require(t, CommitTruthOld, 1, false)
-				if !errors.Is(inner, errOperationReservationCapacity) || !sameError(r.err, inner) {
-					t.Fatalf("inner refusal = %v, want the qualifier's object %v", r.err, inner)
-				}
-				initFirstView(t, s, false)
-				initOneCensus(t, evidence)
-				q.requireOnce(t, 0)
-				initImage(t, s, initControls(initRows(t, id, 1)))
-				initSucceeds(t, s, a)
-				return nil
-			}))
+			q := &initQualifier{owner: o, act: func(*Reader) error { return row.err }}
+			var r initResult
+			evidence, fixtureErr := initDamage(s, o, SelectedDamageProbeOnly, []byte{2}, func() { r = initRun(t, s, o, 0, 1, q.run) })
+			r.require(t, CommitTruthOld, 1, false)
+			if !sameError(r.err, row.err) {
+				t.Fatalf("qualifier error = %v, want the returned object %v", r.err, row.err)
+			}
+			initFirstView(t, s, false)
+			initNative(t, evidence, fixtureErr, 0, 0, 0)
+			initOneCensus(t, evidence)
+			q.requireOnce(t, 0)
+			initReleased(t, o)
+			initReopened(t, s, path, id, initControls(initRows(t, id, 1)))
 		})
 	}
 }
@@ -350,12 +447,14 @@ func initMaximumAuthority(t *testing.T) []byte {
 	return encoded
 }
 
-func initPresent(t *testing.T) {
-	for _, row := range []struct {
-		name     string
-		verified bool
-		seed     func(t *testing.T, s *Store, o *OperationReservationOwner, rows []initRow) []initRow
-	}{
+type initPresentCase struct {
+	name     string
+	verified bool
+	seed     func(t *testing.T, s *Store, o *OperationReservationOwner, rows []initRow) []initRow
+}
+
+func initPresentCases() []initPresentCase {
+	return []initPresentCase{
 		{"authority-only", false, func(t *testing.T, s *Store, _ *OperationReservationOwner, rows []initRow) []initRow {
 			treeNativeSeed(t, s, 0, rows[2].key, rows[2].value)
 			return rows[:4]
@@ -376,7 +475,11 @@ func initPresent(t *testing.T) {
 			mustEnvironment(t, r.err)
 			return rows
 		}},
-	} {
+	}
+}
+
+func initPresent(t *testing.T) {
+	for _, row := range initPresentCases() {
 		for _, prehold := range []uint64{0, initDeny} {
 			t.Run(fmt.Sprintf("%s/held-%d", row.name, prehold), func(t *testing.T) {
 				s, path, id := initStore(t, 7)
@@ -394,6 +497,8 @@ func initPresent(t *testing.T) {
 				}
 				initFirstView(t, s, row.verified)
 				initNative(t, evidence, fixtureErr, 0, 0, 0)
+				initOldReads(t, evidence, 1)
+				initReleased(t, o)
 				initImage(t, s, rows)
 				initReopened(t, s, path, id, rows)
 			})
@@ -437,6 +542,8 @@ func initDamaged(t *testing.T) {
 						t.Fatalf("damaged Store qualified %d times, verified=%v", q.calls, s.canonicalOwnerVerified)
 					}
 					initNative(t, evidence, fixtureErr, 0, 0, 0)
+					initOldReads(t, evidence, 1)
+					initReleased(t, o)
 					reopened, err := OpenTreeV1(path, environmentConfig(), id)
 					if reopened != nil {
 						t.Fatal("damaged image opened")
@@ -448,6 +555,54 @@ func initDamaged(t *testing.T) {
 	}
 }
 
+// initCensusAbort fails the ORIGINAL OLD abort after a refusal that the census decided.
+func initCensusAbort(t *testing.T) {
+	for _, row := range []struct {
+		name    string
+		present bool
+		prehold uint64
+		primary error
+	}{
+		{"absent-without-grant", false, initDeny, errOperationReservationCapacity},
+		{"present-with-grant", true, 0, ErrTreePairAlreadyPresentV1},
+		{"present-without-grant", true, initDeny, ErrTreePairAlreadyPresentV1},
+	} {
+		for _, mode := range []uint32{9, 10} {
+			t.Run(fmt.Sprintf("%s/mode-%d", row.name, mode), func(t *testing.T) {
+				initCensusAbortCase(t, row.present, row.prehold, row.primary, mode)
+			})
+		}
+	}
+}
+
+func initCensusAbortCase(t *testing.T, present bool, prehold uint64, primary error, mode uint32) {
+	s, path, id := initStore(t, 7)
+	tiReleaseRetained(t, s)
+	rows := initRows(t, id, 1)
+	image := initControls(rows)
+	if present {
+		treeNativeSeed(t, s, 0, rows[2].key, rows[2].value)
+		image = rows[:4]
+	}
+	o := reservationOwner(t, specRMin)
+	q := &initQualifier{owner: o}
+	var r initResult
+	state, _, fixtureErr := FixtureStartupCleanup(s, mode, false, func() { r = initRun(t, s, o, prehold, 1, q.run) })
+	r.require(t, CommitTruthOld, 1, false)
+	initStopCauses(t, r.err, mode, primary)
+	initTerminalNext(t, s, o, initNextView, CommitTruthOld, r.err)
+	mustEnvironment(t, fixtureErr)
+	if q.calls != 0 || s.canonicalOwnerVerified {
+		t.Fatalf("census refusal qualified %d times, verified=%v", q.calls, s.canonicalOwnerVerified)
+	}
+	initReleased(t, o)
+	initCleanupResources(t, s, state, mode)
+	if mode == 10 {
+		mustEnvironment(t, FixtureStartupRelease(s))
+	}
+	initReopened(t, s, path, id, image)
+}
+
 func initNativeFault(t *testing.T) {
 	for _, row := range []struct {
 		name     string
@@ -455,10 +610,11 @@ func initNativeFault(t *testing.T) {
 		op       engineOperation
 		class    EngineClass
 		code     int
+		gets     uint64
 	}{
-		{"authority-get", SelectedDamageGetEIO, "get", "IO", 5},
-		{"begin-full", SelectedDamageBeginTxnFull, "update", "Transaction", -30788},
-		{"begin-io", SelectedDamageBeginEIO, "update", "IO", 5},
+		{"authority-get", SelectedDamageGetEIO, "get", "IO", 5, 1},
+		{"begin-full", SelectedDamageBeginTxnFull, "update", "Transaction", -30788, 0},
+		{"begin-io", SelectedDamageBeginEIO, "update", "IO", 5, 0},
 	} {
 		for _, prehold := range []uint64{0, initDeny} {
 			for _, next := range []string{initNextView, initNextUpdate} {
@@ -475,6 +631,8 @@ func initNativeFault(t *testing.T) {
 						t.Fatalf("failed read qualified %d times, verified=%v", q.calls, s.canonicalOwnerVerified)
 					}
 					initNative(t, evidence, fixtureErr, 0, 0, 0)
+					initOldReads(t, evidence, row.gets)
+					initReleased(t, o)
 					initReopened(t, s, path, id, initControls(initRows(t, id, 1)))
 				})
 			}
@@ -519,7 +677,10 @@ func initReaderFault(t *testing.T) {
 			if evidence.OldPulls[2] != 1 || evidence.Faults != 1 || page.Rows != nil || page.Stop != 0 {
 				t.Fatalf("generation page pulls=%d faults=%d page=%+v, want 1/1/zero", evidence.OldPulls[2], evidence.Faults, page)
 			}
+			evidence.OldPulls[2] = 0
+			initOneCensus(t, evidence)
 			q.requireOnce(t, 0)
+			initReleased(t, o)
 			if s.canonicalOwnerVerified {
 				t.Fatal("recorded read failure verified the handle")
 			}
@@ -564,19 +725,35 @@ func initWriteDrift(t *testing.T) {
 				t.Fatalf("drift=%d writes=%d errors=%v/%v, want 1/0", drift, pairs.Writes, driftErr, pairErr)
 			}
 			q.requireOnce(t, 0)
-			initPlan(t, id, 1, initRows(t, id, 1))
+			initReleased(t, o)
 			if s.canonicalOwnerVerified {
 				t.Fatal("drifted plan verified the handle")
 			}
+			planned, _, _ := initStore(t, 7)
+			var recorded initResult
+			var plan TreeOperationV1
+			drift, driftErr = FixtureWriteSnapshotDrift(planned, 0, key, func() { recorded, plan = initPlanRun(t, planned, o, 1) })
+			recorded.require(t, CommitTruthOld, 1, true)
+			if driftErr != nil || drift != 1 {
+				t.Fatalf("recorded run drift=%d error=%v, want 1", drift, driftErr)
+			}
+			initPlan(t, plan, initRows(t, id, 1))
 		})
 	}
+}
+
+// initDirectCommit returns err only when it is itself a non-nil CommitError.
+func initDirectCommit(err error) (*CommitError, bool) {
+	var commit *CommitError
+	ok := reflect.TypeOf(err) == reflect.TypeFor[*CommitError]() && errors.As(err, &commit)
+	return commit, ok && commit != nil
 }
 
 // initCommitError requires the injected commit refusal and, with readFault, one strict-read IO cause beside it.
 func initCommitError(t *testing.T, err error, truth CommitTruth, readFault bool) {
 	t.Helper()
-	commit, ok := err.(*CommitError)
-	if !ok || commit == nil || commit.Truth != truth {
+	commit, ok := initDirectCommit(err)
+	if !ok || commit.Truth != truth {
 		t.Fatalf("crossed error = %v, want CommitError %s", err, truth)
 	}
 	treeNativeError(t, commit.Cause, operationUpdate, EngineCapacity, 28, "error 28", nil)
@@ -637,11 +814,13 @@ func initCross(t *testing.T, row initCrossingRow, next string) {
 		t.Fatalf("strict reads=%d state=%s, want %d/CLOSED", evidence.ReadGets, s.state, row.reads)
 	}
 	q.requireOnce(t, 0)
+	initReleased(t, o)
 	switch row.truth {
 	case CommitTruthOld:
 		initReopened(t, s, path, id, initControls(rows))
 	case CommitTruthNew:
 		initReopened(t, s, path, id, rows)
+	case CommitTruthUnknown: // The durable image is not established.
 	}
 }
 
@@ -668,34 +847,19 @@ func initCachedTerminal(t *testing.T) {
 				if q.calls != 0 || !sameError(r.err, first.err) {
 					t.Fatalf("cached terminal qualified %d times with %v, want %v", q.calls, r.err, first.err)
 				}
+				initTerminalNext(t, s, o, initNextView, CommitTruthNew, first.err)
 				if s.canonicalOwnerVerified != own {
 					t.Fatalf("cached terminal verification = %v, want %v", s.canonicalOwnerVerified, own)
 				}
+				initReleased(t, o)
+				refused := initRun(t, s, o, prehold, 0, q.run)
+				refused.require(t, CommitTruthOld, 1, false)
+				treeNativeError(t, refused.err, operationUpdate, EngineInvalidInput, 22, "invalid initialization profile", nil)
 				mustEnvironment(t, fixtureErr)
 				initReopened(t, s, path, id, rows)
 			})
 		}
 	}
-}
-
-// initExit is one joined initialization: a normal result, or the panic value of an unwinding goroutine.
-type initExit struct {
-	result   initResult
-	panicked any
-	returned bool
-}
-
-func initJoin(run func() initResult) initExit {
-	var exit initExit
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		defer func() { exit.panicked = recover() }()
-		exit.result = run()
-		exit.returned = true
-	}()
-	<-done
-	return exit
 }
 
 func initCleanup(t *testing.T) {
@@ -706,13 +870,9 @@ func initCleanup(t *testing.T) {
 	}
 }
 
-func initCleanupCase(t *testing.T, outcome string, mode uint32) {
-	const prehold = uint64(77)
-	s, path, id := initStore(t, 7)
-	rows := initRows(t, id, 1)
-	o := reservationOwner(t, specRMin)
-	stop, marker := errors.New("cleanup stop"), &struct{ value int }{1}
-	q := &initQualifier{owner: o, act: func(*Reader) error {
+// initCleanupAct ends qualification by the named outcome.
+func initCleanupAct(outcome string, stop error, marker any) func(*Reader) error {
+	return func(*Reader) error {
 		switch outcome {
 		case "stop":
 			return stop
@@ -722,30 +882,37 @@ func initCleanupCase(t *testing.T, outcome string, mode uint32) {
 			runtime.Goexit()
 		}
 		return nil
-	}}
-	var exit initExit
+	}
+}
+
+func initCleanupCase(t *testing.T, outcome string, mode uint32) {
+	s, path, id := initStore(t, 7)
+	tiReleaseRetained(t, s)
+	rows := initRows(t, id, 1)
+	o := reservationOwner(t, specRMin)
+	verified := outcome == "success"
+	stop, marker := errors.New("cleanup stop"), &struct{ value int }{1}
+	q := &initQualifier{owner: o, act: initCleanupAct(outcome, stop, marker)}
 	var state string
-	var fixtureErr error
 	mustEnvironment(t, o.WithOperation(LaneOperation, func(a *OperationAccount) error {
-		return a.WithReservation(prehold, func() error {
-			state, _, fixtureErr = FixtureStartupCleanup(s, mode, false, func() {
-				exit = initJoin(func() initResult { return initInvoke(s, a, 1, q.run) })
+		return a.WithReservation(initSmall, func() error {
+			var exit initExit
+			actual, _, fixtureErr := FixtureStartupCleanup(s, mode, false, func() {
+				exit = initJoin(t, func() initResult { return initInvoke(s, a, 1, q.run) })
 			})
-			if live := reservationLive(o); live != prehold {
-				t.Fatalf("live after %s = %d, want %d", outcome, live, prehold)
+			state = actual
+			initCleanupResult(t, exit, outcome, mode, stop, marker)
+			if mode == 0 {
+				initFirstView(t, s, verified)
+			} else {
+				initCleanupTerminal(t, s, exit, mode)
 			}
-			return a.WithReservation(specLaneMax-prehold, func() error { return nil })
+			mustEnvironment(t, fixtureErr)
+			initLive(t, o, initSmall)
+			return a.WithReservation(specLaneMax-initSmall, func() error { return nil })
 		})
 	}))
-	verified := outcome == "success"
-	initCleanupResult(t, exit, outcome, mode, stop, marker)
-	if mode == 0 {
-		initFirstView(t, s, verified)
-	} else {
-		initCleanupTerminal(t, s, exit, mode)
-	}
-	mustEnvironment(t, fixtureErr)
-	q.requireOnce(t, prehold)
+	q.requireOnce(t, initSmall)
 	if s.canonicalOwnerVerified != verified {
 		t.Fatalf("verification after %s = %v, want %v", outcome, s.canonicalOwnerVerified, verified)
 	}
@@ -782,7 +949,7 @@ func initCleanupResult(t *testing.T, exit initExit, outcome string, mode uint32,
 		mustEnvironment(t, r.err)
 		return
 	}
-	commit, ok := r.err.(*CommitError)
+	commit, ok := initDirectCommit(r.err)
 	if !ok || commit.Truth != CommitTruthNew {
 		t.Fatalf("cleanup error = %v, want CommitError NEW", r.err)
 	}

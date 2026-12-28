@@ -4,20 +4,20 @@ package mdbx
 
 import (
 	"bytes"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"path/filepath"
 	"reflect"
-	"strings"
 	"testing"
+	"time"
 )
 
-// Section 10 literals of the lane partition; the grant and the read share are pinned apart from the production constants.
+// The lane ceiling LANE_MAX is 154611183 bytes (RUBIN_COMPACT_BLOCKS.md Section 10).
 const (
-	initGrant uint64 = 153558511
+	initGrant uint64 = 153558511 // LANE_MAX less the 1052672-byte caller share.
 	initTotal uint64 = 153559700 // initGrant plus the 1189-byte owned plan copy.
 	initDeny  uint64 = 1052673   // One byte above the lane remainder beside initGrant.
+	initSmall uint64 = 77        // An unrelated prior hold that leaves room for initTotal.
 )
 
 var (
@@ -43,22 +43,26 @@ func initInvoke(s *Store, a *OperationAccount, profile StorageProfileV1, qualify
 	return r
 }
 
-// initRun is one initialization on a fresh lane account that already holds prehold bytes.
+// initRun is one initialization on a fresh lane account that already holds prehold bytes. Callers make their next public
+// Store call before initReleased reads the grants.
 func initRun(t *testing.T, s *Store, o *OperationReservationOwner, prehold uint64, profile StorageProfileV1, qualify func(*Reader, uint64) error) initResult {
 	t.Helper()
 	var r initResult
-	before := reservationLive(o)
 	mustEnvironment(t, o.WithOperation(LaneOperation, func(a *OperationAccount) error {
-		return a.WithReservation(prehold, func() error {
-			r = initInvoke(s, a, profile, qualify)
-			if got := reservationLive(o); got != before+prehold {
-				t.Fatalf("live after initialization = %d, want %d", got, before+prehold)
-			}
-			return nil
-		})
+		return a.WithReservation(prehold, func() error { r = initInvoke(s, a, profile, qualify); return nil })
 	}))
 	return r
 }
+
+// initLive compares the live aggregate with the holds that are still open.
+func initLive(t *testing.T, o *OperationReservationOwner, want uint64) {
+	t.Helper()
+	if got := reservationLive(o); got != want {
+		t.Fatalf("live after initialization = %d, want %d", got, want)
+	}
+}
+
+func initReleased(t *testing.T, o *OperationReservationOwner) { t.Helper(); initLive(t, o, 0) }
 
 // initQualifier records its one synchronous call; act supplies the returned error.
 type initQualifier struct {
@@ -98,21 +102,14 @@ func initStore(t *testing.T, first byte) (*Store, string, [32]byte) {
 
 type initRow struct{ key, value []byte }
 
-func initHex(t *testing.T, parts ...string) []byte {
-	t.Helper()
-	out, err := hex.DecodeString(strings.Join(parts, ""))
-	mustEnvironment(t, err)
-	return out
-}
-
 // initRows is the complete eight-row meta image in key order: controls 00, 01, 03, authority 02, the generation
 // counters and the generation root bindings, written out from the storage layout.
 func initRows(t *testing.T, id [32]byte, profile StorageProfileV1) []initRow {
 	t.Helper()
 	const zero8, one8, two8, three8 = "0000000000000000", "0000000000000001", "0000000000000002", "0000000000000003"
 	const emptyDigest = "0a978e2cf0e03934b2ec7c369b301f8f3a687aed501227a7af76730a8e64f8bb"
-	authority := initHex(t, "0100", two8, zero8, "00000028", "01", fmt.Sprintf("%02x", uint8(profile)), zero8, zero8, one8, three8, "0101", "00000000", "0000000000")
-	root := initHex(t, "01", hex.EncodeToString(id[:]), "01", hex.EncodeToString(initChain[:]), hex.EncodeToString(initGenesis[:]), "00", emptyDigest, "0001")
+	authority := mustCodecHex(t, fmt.Sprintf("0100%s%s0000002801%02x%s%s%s%s0101000000000000000000", two8, zero8, uint8(profile), zero8, zero8, one8, three8))
+	root := mustCodecHex(t, fmt.Sprintf("01%x01%x%x00%s0001", id, initChain, initGenesis, emptyDigest))
 	if len(authority) != 67 || len(root) != 133 {
 		t.Fatalf("literal widths %d/%d, want 67/133", len(authority), len(root))
 	}
@@ -121,10 +118,10 @@ func initRows(t *testing.T, id [32]byte, profile StorageProfileV1) []initRow {
 		{[]byte{1}, mustConfigBytes(t, environmentConfig())},
 		{[]byte{2}, authority},
 		{[]byte{3}, id[:]},
-		{initHex(t, "10", one8), make([]byte, 16)},
-		{initHex(t, "10", two8), make([]byte, 16)},
-		{initHex(t, "11", one8), root},
-		{initHex(t, "11", two8), bytes.Clone(root)},
+		{mustCodecHex(t, "10"+one8), make([]byte, 16)},
+		{mustCodecHex(t, "10"+two8), make([]byte, 16)},
+		{mustCodecHex(t, "11"+one8), root},
+		{mustCodecHex(t, "11"+two8), bytes.Clone(root)},
 	}
 }
 
@@ -143,12 +140,32 @@ func initPair(rows []initRow, prepaid uint64) TreePairV1 {
 	return pair
 }
 
-// initPlan compares the plan of the entry's own builder with the independent Pair.
-func initPlan(t *testing.T, id [32]byte, profile StorageProfileV1, rows []initRow) {
+// initPlanRun runs the planner of the entry on the ORIGINAL OLD Reader of a real operation under the same grant and
+// records the plan that the engine receives. The generic entry leaves the handle unverified.
+func initPlanRun(t *testing.T, s *Store, o *OperationReservationOwner, profile StorageProfileV1) (initResult, TreeOperationV1) {
 	t.Helper()
-	op, err := (&treeInitialCallV1{profile: profile, chainID: initChain, genesisHash: initGenesis}).operationV1(id)
-	if err != nil || !reflect.DeepEqual(op, TreeOperationV1{Pair: initPair(rows, 152505839)}) {
-		t.Fatalf("admitted plan %+v/%v", op, err)
+	call := &treeInitialCallV1{profile: profile, chainID: initChain, genesisHash: initGenesis, qualify: func(*Reader, uint64) error { return nil }}
+	var r initResult
+	var plan TreeOperationV1
+	mustEnvironment(t, o.WithOperation(LaneOperation, func(a *OperationAccount) error {
+		return a.WithReservation(initGrant, func() error {
+			r.tsResult = tsInvoke(s, a, func(reader *Reader) (TreeOperationV1, error) {
+				op, err := call.planV1(reader)
+				plan = op
+				return op, err
+			})
+			return nil
+		})
+	}))
+	r.handed = call.handed
+	return r, plan
+}
+
+// initPlan compares a recorded plan with the independent Pair.
+func initPlan(t *testing.T, plan TreeOperationV1, rows []initRow) {
+	t.Helper()
+	if !reflect.DeepEqual(plan, TreeOperationV1{Pair: initPair(rows, 152505839)}) {
+		t.Fatalf("admitted plan %+v", plan)
 	}
 }
 
@@ -253,6 +270,8 @@ func TestTreeInitialPairV1(t *testing.T) {
 	t.Run("busy-view", initBusyView)
 	t.Run("legacy-format", initLegacyFormat)
 	t.Run("qualifier-error", initQualifierErrors)
+	t.Run("account-overwritten", initAccountOverwritten)
+	t.Run("reentrant-entries", initReentrantEntries)
 }
 
 func initFirstUse(t *testing.T, first byte, profile StorageProfileV1) {
@@ -267,7 +286,12 @@ func initFirstUse(t *testing.T, first byte, profile StorageProfileV1) {
 	mustEnvironment(t, r.err)
 	initVerifiedImage(t, s, id, profile, rows)
 	q.requireOnce(t, 0)
-	initPlan(t, id, profile, rows)
+	initReleased(t, o)
+	planned, _, _ := initStore(t, first)
+	recorded, plan := initPlanRun(t, planned, o, profile)
+	recorded.require(t, CommitTruthNew, 3, true)
+	mustEnvironment(t, recorded.err)
+	initPlan(t, plan, rows)
 	initReopened(t, s, path, id, rows)
 }
 
@@ -281,67 +305,106 @@ func initGenericPair(t *testing.T) {
 	initReopened(t, s, path, id, rows)
 }
 
-func initInputRefusals(t *testing.T) {
-	type accounts struct{ lane, tree, closedLane, closedTree *OperationAccount }
-	type qualifier = func(*Reader, uint64) error
-	for _, row := range []struct {
+type (
+	initAccounts  struct{ lane, tree, closedLane, closedTree *OperationAccount }
+	initQualify   = func(*Reader, uint64) error
+	initInputCase struct {
 		name, diagnostic string
-		run              func(*Store, accounts, qualifier) initResult
-	}{
-		{"store-before-qualifier", "nil Store", func(*Store, accounts, qualifier) initResult { return initInvoke(nil, nil, 0, nil) }},
-		{"qualifier-before-account", "nil initialization qualifier", func(s *Store, _ accounts, _ qualifier) initResult { return initInvoke(s, nil, 0, nil) }},
-		{"account-before-profile", "nil operation account", func(s *Store, _ accounts, q qualifier) initResult { return initInvoke(s, nil, 0, q) }},
-		{"zero-account-before-kind", "closed operation account", func(s *Store, _ accounts, q qualifier) initResult { return initInvoke(s, &OperationAccount{}, 0, q) }},
-		{"closed-account-before-kind", "closed operation account", func(s *Store, a accounts, q qualifier) initResult { return initInvoke(s, a.closedTree, 0, q) }},
-		{"closed-lane", "closed operation account", func(s *Store, a accounts, q qualifier) initResult { return initInvoke(s, a.closedLane, 1, q) }},
-		{"kind-before-profile", "initialization requires lane", func(s *Store, a accounts, q qualifier) initResult { return initInvoke(s, a.tree, 0, q) }},
-		{"tree-account", "initialization requires lane", func(s *Store, a accounts, q qualifier) initResult { return initInvoke(s, a.tree, 1, q) }},
-		{"profile-zero", "invalid initialization profile", func(s *Store, a accounts, q qualifier) initResult { return initInvoke(s, a.lane, 0, q) }},
-		{"profile-three", "invalid initialization profile", func(s *Store, a accounts, q qualifier) initResult { return initInvoke(s, a.lane, 3, q) }},
-	} {
+		run              func(*Store, initAccounts, initQualify) initResult
+	}
+)
+
+// initInputCases names the refusal that wins first; cases with two or more faulty inputs fix the order of neighbors.
+func initInputCases() []initInputCase {
+	return []initInputCase{
+		{"store-before-qualifier", "nil Store", func(*Store, initAccounts, initQualify) initResult { return initInvoke(nil, nil, 0, nil) }},
+		{"store-before-kind", "nil Store", func(_ *Store, a initAccounts, q initQualify) initResult { return initInvoke(nil, a.tree, 1, q) }},
+		{"qualifier-before-account", "nil initialization qualifier", func(s *Store, _ initAccounts, _ initQualify) initResult { return initInvoke(s, nil, 0, nil) }},
+		{"qualifier-before-kind", "nil initialization qualifier", func(s *Store, a initAccounts, _ initQualify) initResult { return initInvoke(s, a.tree, 1, nil) }},
+		{"account-before-profile", "nil operation account", func(s *Store, _ initAccounts, q initQualify) initResult { return initInvoke(s, nil, 0, q) }},
+		{"zero-account-before-kind", "closed operation account", func(s *Store, _ initAccounts, q initQualify) initResult {
+			return initInvoke(s, &OperationAccount{}, 0, q)
+		}},
+		{"closed-account-before-kind", "closed operation account", func(s *Store, a initAccounts, q initQualify) initResult { return initInvoke(s, a.closedTree, 0, q) }},
+		{"closed-lane", "closed operation account", func(s *Store, a initAccounts, q initQualify) initResult { return initInvoke(s, a.closedLane, 1, q) }},
+		{"kind-before-profile", "initialization requires lane", func(s *Store, a initAccounts, q initQualify) initResult { return initInvoke(s, a.tree, 0, q) }},
+		{"tree-account", "initialization requires lane", func(s *Store, a initAccounts, q initQualify) initResult { return initInvoke(s, a.tree, 1, q) }},
+		{"profile-zero", "invalid initialization profile", func(s *Store, a initAccounts, q initQualify) initResult { return initInvoke(s, a.lane, 0, q) }},
+		{"profile-three", "invalid initialization profile", func(s *Store, a initAccounts, q initQualify) initResult { return initInvoke(s, a.lane, 3, q) }},
+	}
+}
+
+func initInputRefusals(t *testing.T) {
+	for _, row := range initInputCases() {
 		t.Run(row.name, func(t *testing.T) {
 			s, _, _ := initStore(t, 7)
 			o := reservationOwner(t, specRMin)
 			q := &initQualifier{owner: o}
-			var a accounts
-			mustEnvironment(t, o.WithOperation(LaneOperation, func(closed *OperationAccount) error { a.closedLane = closed; return nil }))
-			mustEnvironment(t, o.WithOperation(TreeOperation, func(closed *OperationAccount) error { a.closedTree = closed; return nil }))
-			mustEnvironment(t, o.WithOperation(TreeOperation, func(tree *OperationAccount) error {
-				return o.WithOperation(LaneOperation, func(lane *OperationAccount) error {
-					a.lane, a.tree = lane, tree
-					r := row.run(s, a, q.run)
-					r.require(t, CommitTruthOld, 1, false)
-					treeNativeError(t, r.err, operationUpdate, EngineInvalidInput, 22, row.diagnostic, nil)
-					if q.calls != 0 || reservationLive(o) != 0 {
-						t.Fatalf("refused input qualified %d times and holds %d bytes", q.calls, reservationLive(o))
-					}
-					initSucceeds(t, s, lane)
-					return tree.WithReservation(specTreeLaneMax, func() error { return nil })
-				})
-			}))
+			initWithAccounts(t, o, func(a initAccounts) {
+				r := row.run(s, a, q.run)
+				r.require(t, CommitTruthOld, 1, false)
+				treeNativeError(t, r.err, operationUpdate, EngineInvalidInput, 22, row.diagnostic, nil)
+				initFirstView(t, s, false)
+				if q.calls != 0 || reservationLive(o) != 0 {
+					t.Fatalf("refused input qualified %d times and holds %d bytes", q.calls, reservationLive(o))
+				}
+				initSucceeds(t, s, a.lane)
+				mustEnvironment(t, a.tree.WithReservation(specTreeLaneMax, func() error { return nil }))
+			})
 		})
 	}
+}
+
+// initWithAccounts runs use with an open lane, an open tree and two closed accounts of one owner.
+func initWithAccounts(t *testing.T, o *OperationReservationOwner, use func(initAccounts)) {
+	t.Helper()
+	var a initAccounts
+	mustEnvironment(t, o.WithOperation(LaneOperation, func(closed *OperationAccount) error { a.closedLane = closed; return nil }))
+	mustEnvironment(t, o.WithOperation(TreeOperation, func(closed *OperationAccount) error { a.closedTree = closed; return nil }))
+	mustEnvironment(t, o.WithOperation(TreeOperation, func(tree *OperationAccount) error {
+		return o.WithOperation(LaneOperation, func(lane *OperationAccount) error {
+			a.lane, a.tree = lane, tree
+			use(a)
+			return nil
+		})
+	}))
 }
 
 func initBusyView(t *testing.T) {
 	s, _, _ := initStore(t, 7)
 	o := reservationOwner(t, specRMin)
 	q := &initQualifier{owner: o}
-	mustEnvironment(t, o.WithOperation(LaneOperation, func(a *OperationAccount) error {
+	const busy = "store operation in progress"
+	initWithAccounts(t, o, func(a initAccounts) {
 		mustEnvironment(t, s.View(func(*Reader) error {
-			for _, profile := range []StorageProfileV1{1, 0} {
-				r := initInvoke(s, a, profile, q.run)
+			for _, row := range []struct {
+				account    *OperationAccount
+				profile    StorageProfileV1
+				qualify    initQualify
+				class      EngineClass
+				code       int
+				diagnostic string
+			}{
+				{a.lane, 1, q.run, EngineConcurrency, -30778, busy},
+				{a.lane, 0, q.run, EngineConcurrency, -30778, busy},
+				{a.tree, 1, q.run, EngineConcurrency, -30778, busy},
+				{a.lane, 1, nil, EngineInvalidInput, 22, "nil initialization qualifier"},
+				{nil, 1, q.run, EngineInvalidInput, 22, "nil operation account"},
+				{a.closedLane, 1, q.run, EngineInvalidInput, 22, "closed operation account"},
+			} {
+				r := initInvoke(s, row.account, row.profile, row.qualify)
 				r.require(t, CommitTruthOld, 1, false)
-				treeNativeError(t, r.err, operationUpdate, EngineConcurrency, -30778, "store operation in progress", nil)
+				treeNativeError(t, r.err, operationUpdate, row.class, row.code, row.diagnostic, nil)
 			}
 			return nil
 		}))
+		initFirstView(t, s, false)
 		if q.calls != 0 {
 			t.Fatalf("busy Store qualified %d times", q.calls)
 		}
-		initSucceeds(t, s, a)
-		return nil
-	}))
+		initReleased(t, o)
+		initSucceeds(t, s, a.lane)
+	})
 }
 
 func initLegacyFormat(t *testing.T) {
@@ -365,6 +428,11 @@ func initLegacyFormat(t *testing.T) {
 				}
 				return getErr
 			}))
+			initReleased(t, o)
+			refused := initRun(t, s, o, prehold, 0, q.run)
+			refused.require(t, CommitTruthOld, 1, false)
+			treeNativeError(t, refused.err, operationUpdate, EngineInvalidInput, 22, "invalid initialization profile", nil)
+			initFirstView(t, s, false)
 			if q.calls != 0 {
 				t.Fatalf("legacy Store qualified %d times", q.calls)
 			}
@@ -372,16 +440,18 @@ func initLegacyFormat(t *testing.T) {
 	}
 }
 
-func initQualifierErrors(t *testing.T) {
+type initStop struct {
+	name string
+	err  error
+}
+
+func initStops() []initStop {
 	var typedNil *EngineError
-	for _, row := range []struct {
-		name string
-		err  error
-	}{
-		{"distinct", errors.New("stop")},
-		{"typed-nil", typedNil},
-		{"wrapped", fmt.Errorf("outer: %w", errors.New("stop"))},
-	} {
+	return []initStop{{"distinct", errors.New("stop")}, {"typed-nil", typedNil}, {"wrapped", fmt.Errorf("outer: %w", errors.New("stop"))}}
+}
+
+func initQualifierErrors(t *testing.T) {
+	for _, row := range initStops() {
 		t.Run(row.name, func(t *testing.T) {
 			s, _, id := initStore(t, 7)
 			o := reservationOwner(t, specRMin)
@@ -394,10 +464,134 @@ func initQualifierErrors(t *testing.T) {
 				}
 				initFirstView(t, s, false)
 				q.requireOnce(t, 0)
+				initReleased(t, o)
 				initImage(t, s, initControls(initRows(t, id, 1)))
 				initSucceeds(t, s, a)
 				return nil
 			}))
 		})
+	}
+}
+
+// initAccountOverwritten clears the caller's account variable inside qualify; the admitted account keeps funding the call.
+func initAccountOverwritten(t *testing.T) {
+	s, _, id := initStore(t, 7)
+	o := reservationOwner(t, specRMin)
+	mustEnvironment(t, o.WithOperation(LaneOperation, func(a *OperationAccount) error {
+		q := &initQualifier{owner: o, act: func(*Reader) error { *a = OperationAccount{}; return nil }}
+		return a.WithReservation(initSmall, func() error {
+			exit := initJoin(t, func() initResult { return initInvoke(s, a, 1, q.run) })
+			if !exit.returned || exit.panicked != nil {
+				t.Fatalf("overwritten account exit returned=%v panic=%v", exit.returned, exit.panicked)
+			}
+			exit.result.require(t, CommitTruthNew, 3, true)
+			mustEnvironment(t, exit.result.err)
+			initVerifiedImage(t, s, id, 1, initRows(t, id, 1))
+			q.requireOnce(t, initSmall)
+			initLive(t, o, initSmall)
+			return nil
+		})
+	}))
+	initReleased(t, o)
+}
+
+type initNested struct {
+	op  engineOperation
+	err error
+}
+
+// initReentrantEntries calls the listed Store entries from inside qualify; the operation lock stays held around it.
+func initReentrantEntries(t *testing.T) {
+	s, _, id := initStore(t, 7)
+	o := reservationOwner(t, specRMin)
+	calls := 0
+	var nested []initNested
+	mustEnvironment(t, o.WithOperation(LaneOperation, func(a *OperationAccount) error {
+		q := &initQualifier{owner: o, act: func(*Reader) error { nested = initNestedCalls(s, a, &calls); return nil }}
+		exit := initJoin(t, func() initResult { return initInvoke(s, a, 1, q.run) })
+		if !exit.returned || exit.panicked != nil {
+			t.Fatalf("reentrant exit returned=%v panic=%v", exit.returned, exit.panicked)
+		}
+		exit.result.require(t, CommitTruthNew, 3, true)
+		mustEnvironment(t, exit.result.err)
+		initVerifiedImage(t, s, id, 1, initRows(t, id, 1))
+		for _, got := range nested {
+			treeNativeError(t, got.err, got.op, EngineConcurrency, -30778, "store operation in progress", nil)
+		}
+		if len(nested) != 8 || calls != 0 {
+			t.Fatalf("nested entries=%d callbacks=%d, want 8/0", len(nested), calls)
+		}
+		q.requireOnce(t, 0)
+		initReleased(t, o)
+		return nil
+	}))
+}
+
+// initNestedCalls stops at the first entry that is not refused as busy, so Close runs only behind refused entries.
+func initNestedCalls(s *Store, a *OperationAccount, calls *int) []initNested {
+	var nested []initNested
+	for _, entry := range []struct {
+		op  engineOperation
+		run func() error
+	}{
+		{operationView, func() error { return s.View(func(*Reader) error { *calls++; return nil }) }},
+		{operationView, func() error {
+			err, _ := s.StartupVerifyCanonicalV1(func(*Reader) (StartupCanonicalCompletionV1, error) {
+				*calls++
+				return StartupCanonicalActiveAndReplayCompleteV1, nil
+			})
+			return err
+		}},
+		{operationInspect, func() error { _, err := s.Inspect(); return err }},
+		{operationUpdate, func() error {
+			_, _, err := s.Update(func(*Reader) (Batch, error) { *calls++; return Batch{}, nil })
+			return err
+		}},
+		{operationUpdate, func() error {
+			return tsInvoke(s, a, func(*Reader) (TreeOperationV1, error) { *calls++; return TreeOperationV1{}, nil }).err
+		}},
+		{operationUpdate, func() error {
+			_, _, _, err := s.UpdateImageV1(a, func(*Reader) (TreeImagePublicationV1, error) { *calls++; return TreeImagePublicationV1{}, nil })
+			return err
+		}},
+		{operationUpdate, func() error { return initInvoke(s, a, 1, func(*Reader, uint64) error { *calls++; return nil }).err }},
+		{operationClose, s.Close},
+	} {
+		err := entry.run()
+		nested = append(nested, initNested{entry.op, err})
+		engine, direct := directTestEngineError(err)
+		if !direct || engine.Code != -30778 {
+			break
+		}
+	}
+	return nested
+}
+
+// initExit is one joined initialization: a normal result, or the panic value of an unwinding goroutine.
+type initExit struct {
+	result   initResult
+	panicked any
+	returned bool
+}
+
+// initJoin runs one initialization on its own goroutine and fails the test when it does not end within the bound.
+func initJoin(t *testing.T, run func() initResult) initExit {
+	t.Helper()
+	done := make(chan initExit, 1)
+	go func() {
+		var exit initExit
+		defer func() {
+			exit.panicked = recover()
+			done <- exit
+		}()
+		exit.result = run()
+		exit.returned = true
+	}()
+	select {
+	case exit := <-done:
+		return exit
+	case <-time.After(time.Minute):
+		t.Fatal("initialization did not end within one minute")
+		return initExit{}
 	}
 }

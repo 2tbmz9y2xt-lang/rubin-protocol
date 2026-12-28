@@ -27,14 +27,14 @@ type treeInitialCallV1 struct {
 	handed      bool
 }
 
-// InitializeTreePairV1 commits the empty CURRENT 1 and LAG 2 of an exact-empty tree store (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.3).
-// Refusals in order: nil Store, nil qualify, nil or closed account, busy Store, an account that is no LaneOperation, invalid profile.
-// One 153558511-byte charge on account then covers the call before Store state, format and ORIGINAL OLD are checked. When only its capacity
-// is refused, those checks and the census still decide first: a read or integrity error, ErrTreePairAlreadyPresentV1, then that refusal.
-// On proved absence qualify runs once with the Reader and the charged bound; it keeps no Reader data, and at its nil return the live caller data fits 1052672 bytes.
-// Its error, or a failure the Reader recorded, returns OLD/Prewrite/-1 with no plan. Truth, stage, index, error and unwind follow UpdateTreeV1.
-// The bool reports that the complete plan reached the native engine. Crossed NEW, also with an error, verifies the canonical-owner index of
-// this handle before the Store unlocks; no other result changes that verification.
+// InitializeTreePairV1 commits the empty CURRENT 1 and LAG 2 of an exact-empty tree store, bound to chainID and genesisHash as given.
+// Refusals in order: nil Store, nil qualify, nil or closed account, busy Store, an account that is no LaneOperation, invalid profile. One 153558511-byte
+// charge then precedes Store state, format and ORIGINAL OLD. When only its capacity is refused, those checks and the census still decide first: a read or
+// integrity error, ErrTreePairAlreadyPresentV1, then that refusal. On proved absence qualify runs once with the Reader and the charged bound. Its nil asserts
+// a complete source with no qualified positive-height target (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.3), source protection held until this call returns, no kept
+// Reader data and at most 1052672 live caller bytes. Its error or a failure the Reader recorded returns OLD/Prewrite/-1 without a plan; other results and unwinds
+// follow UpdateTreeV1. The bool reports that the complete plan reached the native engine; a plan-copy or later engine refusal can still accompany true.
+// Crossed NEW, also with an error, verifies the canonical-owner index of this handle before the Store unlocks; no other result changes it.
 func (s *Store) InitializeTreePairV1(account *OperationAccount, profile StorageProfileV1, chainID, genesisHash [32]byte, qualify func(*Reader, uint64) error) (CommitTruth, UpdateStage, int, bool, error) {
 	call := &treeInitialCallV1{account: account, profile: profile, chainID: chainID, genesisHash: genesisHash, qualify: qualify}
 	truth, stage, index, err := s.treeEntryGateV1(account, qualify == nil, "nil initialization qualifier", func() (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
@@ -44,7 +44,10 @@ func (s *Store) InitializeTreePairV1(account *OperationAccount, profile StorageP
 }
 
 // initializeTreePairLockedV1 runs one call while operations is held and verifies this handle only for its own plan's crossed NEW.
+// It binds the admitted account by value, so a qualify that overwrites the caller's variable changes nothing.
 func (s *Store) initializeTreePairLockedV1(call *treeInitialCallV1) (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
+	admitted := *call.account
+	call.account = &admitted
 	err := call.admitV1()
 	if err != nil {
 		return CommitTruthOld, UpdateStagePrewrite, -1, treeUnwindV1{}, err

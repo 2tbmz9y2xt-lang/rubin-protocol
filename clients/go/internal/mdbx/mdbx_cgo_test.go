@@ -3588,23 +3588,31 @@ func protectedStoreWrite(proof assignmentTypeProof, fn *ast.FuncDecl, node ast.N
 	})
 }
 
+// visitDeclarations walks the top-level declarations of file in source order. A declaration that is no function is visited
+// under a parameterless function named package, so its function literals are walked too.
+func visitDeclarations(file *ast.File, visit func(fn *ast.FuncDecl, node ast.Node)) {
+	for _, declaration := range file.Decls {
+		fn, ok := declaration.(*ast.FuncDecl)
+		if !ok {
+			fn = &ast.FuncDecl{Name: ast.NewIdent("package"), Type: &ast.FuncType{}}
+		}
+		ast.Inspect(declaration, func(node ast.Node) bool {
+			visit(fn, node)
+			return true
+		})
+	}
+}
+
 // treeEntryUses lists file:declaration:name for the identifiers of the shared tree entry, its locked owner and the
 // initialization publisher outside their own declaring names, so calls, method values and captured references count alike.
 func treeEntryUses(filename string, file *ast.File) []string {
 	var uses []string
-	for _, declaration := range file.Decls {
-		owner, declared := "package", token.NoPos
-		if fn, ok := declaration.(*ast.FuncDecl); ok {
-			owner, declared = fn.Name.Name, fn.Name.Pos()
+	visitDeclarations(file, func(fn *ast.FuncDecl, node ast.Node) {
+		name, ok := node.(*ast.Ident)
+		if ok && name.Pos() != fn.Name.Pos() && slices.Contains([]string{"treeEntryGateV1", "treeEntryLockedV1", "InitializeTreePairV1", "initializeTreePairLockedV1"}, name.Name) {
+			uses = append(uses, filename+":"+fn.Name.Name+":"+name.Name)
 		}
-		ast.Inspect(declaration, func(node ast.Node) bool {
-			name, ok := node.(*ast.Ident)
-			if ok && name.Pos() != declared && slices.Contains([]string{"treeEntryGateV1", "treeEntryLockedV1", "InitializeTreePairV1", "initializeTreePairLockedV1"}, name.Name) {
-				uses = append(uses, filename+":"+owner+":"+name.Name)
-			}
-			return true
-		})
-	}
+	})
 	return uses
 }
 
@@ -4184,36 +4192,29 @@ func TestNoPackageLocalEnvironmentEntrypointCaller(t *testing.T) {
 			}
 			return true
 		})
-		for _, declaration := range files[filename].Decls {
-			fn, ok := declaration.(*ast.FuncDecl)
-			if !ok {
-				continue
-			}
-			ast.Inspect(fn.Body, func(node ast.Node) bool {
-				// A whole Store pointer must not escape to an unsafe/C wrapper
-				// where an otherwise invisible permission write could occur.
-				if call, called := node.(*ast.CallExpr); called && callName(call) == "unsafe.Pointer" && len(call.Args) == 1 {
-					if id, named := ast.Unparen(call.Args[0]).(*ast.Ident); named {
-						declared, found := directFunctionBinding(fn, id)
-						if pointer, indirect := ast.Unparen(declared).(*ast.StarExpr); !found || indirect && !provenScalarOrSequence(typeProofs, pointer.X, map[*ast.TypeSpec]bool{}) {
-							packageStoreWriteOwners = append(packageStoreWriteOwners, filename+":Store-unsafe-escape")
-						}
+		visitDeclarations(files[filename], func(fn *ast.FuncDecl, node ast.Node) {
+			// A whole Store pointer must not escape to an unsafe/C wrapper
+			// where an otherwise invisible permission write could occur.
+			if call, called := node.(*ast.CallExpr); called && callName(call) == "unsafe.Pointer" && len(call.Args) == 1 {
+				if id, named := ast.Unparen(call.Args[0]).(*ast.Ident); named {
+					declared, found := directFunctionBinding(fn, id)
+					if pointer, indirect := ast.Unparen(declared).(*ast.StarExpr); !found || indirect && !provenScalarOrSequence(typeProofs, pointer.X, map[*ast.TypeSpec]bool{}) {
+						packageStoreWriteOwners = append(packageStoreWriteOwners, filename+":Store-unsafe-escape")
 					}
 				}
-				if !protectedStoreWrite(assignmentProofs, fn, node) {
-					return true
-				}
-				owner := filename + ":" + fn.Name.Name
-				if filename == "mdbx_cgo.go" {
-					storeWrites = append(storeWrites, fn.Name.Name+":"+compact(node))
-				} else {
-					text := sources[filename][fset.Position(node.Pos()).Offset:fset.Position(node.End()).Offset]
-					owner += ":" + strings.Join(strings.Fields(string(text)), " ")
-				}
-				packageStoreWriteOwners = append(packageStoreWriteOwners, owner)
-				return true
-			})
-		}
+			}
+			if !protectedStoreWrite(assignmentProofs, fn, node) {
+				return
+			}
+			owner := filename + ":" + fn.Name.Name
+			if filename == "mdbx_cgo.go" {
+				storeWrites = append(storeWrites, fn.Name.Name+":"+compact(node))
+			} else {
+				text := sources[filename][fset.Position(node.Pos()).Offset:fset.Position(node.End()).Offset]
+				owner += ":" + strings.Join(strings.Fields(string(text)), " ")
+			}
+			packageStoreWriteOwners = append(packageStoreWriteOwners, owner)
+		})
 	}
 	wantStoreWrites := "updateNativeLargeEqual:before.format, before.databaseID, before.treeConfig = 3, scopes[0].databaseID, scopes[0].config|updateNativeLargeEqual:after.format, after.databaseID, after.treeConfig = 3, scopes[0].databaseID, scopes[0].config|applyUpdateOutcome:s.terminalTruth = truth|applyUpdateOutcome:s.terminalTruth = truth|latchUpdateTerminalTruth:s.terminalTruth = CommitTruthOld|newUpdateReaderV1:reader.format, reader.databaseID, reader.treeConfig = uint8(s.format.Load()), s.databaseID, s.config|viewWithStartupCompletion:reader.format, reader.databaseID, reader.treeConfig = uint8(s.format.Load()), s.databaseID, s.config|viewWithStartupCompletion:s.canonicalOwnerVerified = true|initializeLocked:s.state, s.config, s.dbis, s.canonicalOwnerVerified = storeOPEN, cfg, dbis, s.format.Load() != 3|inspectOpenLocked:s.state, s.config, s.dbis = storeOPEN, cfg, dbis|poison:s.state, s.txn, s.config, s.dbis, s.terminal = storePOISONEDTHREAD, txn, ConfigV1{}, [9]C.MDBX_dbi{}, err|poison:s.databaseID = [32]byte{}|consumeFailure:s.databaseID = [32]byte{}|consume:s.state, s.terminal = decision.next, nativeOutcome|consume:s.config, s.dbis = ConfigV1{}, [9]C.MDBX_dbi{}|consume:s.databaseID = [32]byte{}|consume:s.state = storeCLOSED"
 	wantStoreOwners := "bootstrap_cgo.go:bootstrapBatch:s.canonicalOwnerVerified = true|entry_inventory_equal_cgo.go:equalV1:r.format, r.databaseID, r.maxKey = original.format, original.databaseID, s.maxKey|entry_inventory_equal_cgo.go:equalV1:*right = entryStreamV1{}|entry_inventory_visit_cgo.go:ownerV1:*row = EntryInventoryRowV1{Source: 28, Artifact: 5, Role: sourceRole, Generation: g, Hash: primary.Hash}|entry_inventory_visit_cgo.go:priorOwnerV1:*row = EntryInventoryRowV1{Source: 17, Artifact: 5, Generation: g, Hash: primary.Hash}|entry_inventory_visit_cgo.go:reverseV1:*row = EntryInventoryRowV1{Source: 17, Artifact: 5, Generation: primary.Generation, Height: primary.Height, Hash: primary.Hash}|mdbx_cgo.go:Reader-composite|mdbx_cgo.go:Store-composite|mdbx_cgo.go:Store-composite|mdbx_cgo.go:Store-composite|mdbx_cgo.go:updateNativeLargeEqual|mdbx_cgo.go:updateNativeLargeEqual|mdbx_cgo.go:applyUpdateOutcome|mdbx_cgo.go:applyUpdateOutcome|mdbx_cgo.go:latchUpdateTerminalTruth|mdbx_cgo.go:newUpdateReaderV1|mdbx_cgo.go:viewWithStartupCompletion|mdbx_cgo.go:viewWithStartupCompletion|mdbx_cgo.go:initializeLocked|mdbx_cgo.go:inspectOpenLocked|mdbx_cgo.go:poison|mdbx_cgo.go:poison|mdbx_cgo.go:consumeFailure|mdbx_cgo.go:consume|mdbx_cgo.go:consume|mdbx_cgo.go:consume|mdbx_cgo.go:consume|obsolete_raw_cgo.go:Store-unsafe-escape|tree_initialization_cgo.go:initializeTreePairLockedV1:s.canonicalOwnerVerified = true|tree_stream_cgo.go:scopeCompileV1:scope.databaseID, scope.config = e.reader.databaseID, e.reader.treeConfig"
@@ -4231,45 +4232,57 @@ func TestNoPackageLocalEnvironmentEntrypointCaller(t *testing.T) {
 		"tree_stream_cgo.go:UpdateTreeV1:treeEntryGateV1", "tree_stream_cgo.go:UpdateTreeV1:treeEntryLockedV1",
 	}
 	require(slices.Equal(entryUses, wantEntryUses), "tree entry and publisher uses drifted: %v", entryUses)
+	funded := []byte("entryErr = s.treeEntryLockedV1(call.account, call.planV1)\n")
+	require(bytes.Count(sources["tree_initialization_cgo.go"], funded) == 1, "the funded entry no longer hands over the plan of planV1 unchanged")
 	if !strings.HasPrefix(production, "//go:build cgo && (darwin || linux) && (amd64 || arm64)\n") || strings.Count(production, "os.OpenFile(") != 1 || strings.Contains(production, "os.WriteFile(") || strings.Contains(production, "os.Create(") {
 		t.Fatal("production build expression or native-file ownership drifted")
 	}
 }
 
 func TestTreeInitialPairV1WriterCensus(t *testing.T) {
-	const store = "package p; type Store struct { canonicalOwnerVerified, other bool }; "
+	in := func(body string) string { return "func f(x *Store) { " + body + " }" }
 	for _, row := range []struct {
-		name, body string
-		protected  bool
+		name, source string
+		protected    bool
 	}{
-		{"plain field", `x.canonicalOwnerVerified = true`, true},
-		{"parenthesized field", `(x.canonicalOwnerVerified) = true`, true},
-		{"parenthesized field through local pointer alias", `y := x; (y.canonicalOwnerVerified) = true`, true},
-		{"nested parentheses and receiver", `(((x)).canonicalOwnerVerified) = true`, true},
-		{"second tuple target", `_, (x.canonicalOwnerVerified) = 0, true`, true},
-		{"captured closure", `func() { (x.canonicalOwnerVerified) = true }()`, true},
-		{"range clause", `for _, (x.canonicalOwnerVerified) = range []bool{true} {}`, true},
-		{"field pointer alias", `p := &x.canonicalOwnerVerified; *p = true`, true},
-		{"parenthesized whole object", `(*x) = Store{}`, true},
-		{"inert read through local pointer alias", `y := x; value := (y.canonicalOwnerVerified); _ = value`, false},
-		{"dead local value", `value := x.canonicalOwnerVerified; value = true; _ = value`, false},
-		{"read into another field", `x.other = (x.canonicalOwnerVerified)`, false},
+		{"plain field", in(`x.canonicalOwnerVerified = true`), true},
+		{"parenthesized field", in(`(x.canonicalOwnerVerified) = true`), true},
+		{"parenthesized field through local pointer alias", in(`y := x; (y.canonicalOwnerVerified) = true`), true},
+		{"nested parentheses and receiver", in(`(((x)).canonicalOwnerVerified) = true`), true},
+		{"second tuple target", in(`_, (x.canonicalOwnerVerified) = 0, true`), true},
+		{"captured closure", in(`func() { (x.canonicalOwnerVerified) = true }()`), true},
+		{"range clause", in(`for _, (x.canonicalOwnerVerified) = range []bool{true} {}`), true},
+		{"field pointer alias", in(`p := &x.canonicalOwnerVerified; *p = true`), true},
+		{"parenthesized whole object", in(`(*x) = Store{}`), true},
+		{"inert read through local pointer alias", in(`y := x; value := (y.canonicalOwnerVerified); _ = value`), false},
+		{"dead local value", in(`value := x.canonicalOwnerVerified; value = true; _ = value`), false},
+		{"package function value", `var publish = func(x *Store) { x.canonicalOwnerVerified = true }`, true},
+		{"grouped package function value", `var ( other = 1; publish = func(x *Store) { y := x; (y.canonicalOwnerVerified) = true } )`, true},
+		{"package function read", `var read = func(x *Store) bool { return x.canonicalOwnerVerified }`, false},
+		{"read into another field", in(`x.other = (x.canonicalOwnerVerified)`), false},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			file, err := parser.ParseFile(token.NewFileSet(), "guard.go", store+"func f(x *Store) { "+row.body+" }", 0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			fn, proof, got := file.Scope.Lookup("f").Decl.(*ast.FuncDecl), assignmentTypes(map[string]*ast.File{"guard.go": file}), false
-			ast.Inspect(fn.Body, func(node ast.Node) bool {
-				got = got || protectedStoreWrite(proof, fn, node)
-				return true
-			})
+			file, got := initCensusSource(t, row.source), false
+			proof := assignmentTypes(map[string]*ast.File{"guard.go": file})
+			visitDeclarations(file, func(fn *ast.FuncDecl, node ast.Node) { got = got || protectedStoreWrite(proof, fn, node) })
 			if got != row.protected {
 				t.Fatalf("protected=%v, want %v", got, row.protected)
 			}
 		})
 	}
+}
+
+func initCensusSource(t *testing.T, declaration string) *ast.File {
+	t.Helper()
+	const store = "package p; type Store struct { canonicalOwnerVerified, other bool }; "
+	file, err := parser.ParseFile(token.NewFileSet(), "guard.go", store+declaration, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return file
+}
+
+func TestTreeInitialPairV1EntryUses(t *testing.T) {
 	for _, row := range []struct {
 		name, source string
 		want         []string
@@ -4280,11 +4293,7 @@ func TestTreeInitialPairV1WriterCensus(t *testing.T) {
 		{"declaration and string", `func (s *Store) InitializeTreePairV1() { _ = "InitializeTreePairV1" }`, nil},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			file, err := parser.ParseFile(token.NewFileSet(), "guard.go", store+row.source, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := treeEntryUses("guard.go", file); !slices.Equal(got, row.want) {
+			if got := treeEntryUses("guard.go", initCensusSource(t, row.source)); !slices.Equal(got, row.want) {
 				t.Fatalf("entry uses=%v, want %v", got, row.want)
 			}
 		})
