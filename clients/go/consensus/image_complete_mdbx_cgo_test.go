@@ -3135,12 +3135,16 @@ func testCompleteOpeningRefusals(t *testing.T, w *historyTestWorld) {
 	})
 }
 
-func newCompleteBaseRootWorld(t *testing.T, tag byte) *historyTestWorld {
+func newCompleteBaseRootWorld(t *testing.T, tag byte, elsewhere bool) *historyTestWorld {
 	t.Helper()
 	p1 := &historyTestWorld{entries: buildImageCompleteEntries(t, 1)}
 	p1.buildPath(t, 15_840, false)
+	baseHash := p1.path.baseHash
+	if elsewhere {
+		baseHash = p1.facts[1].Hash
+	}
 	w := newHistorySpecWorld(t, tag, historyWorldSpec{count: 6, profile: mdbx.StorageProfilePrunedV1, change: func(in *ImageSourceIntentV1) {
-		in.Context.PinBlockHash, in.Base.BlockHash, in.Target.TipHash = p1.path.pinHash100, p1.path.baseHash, p1.path.tipHash
+		in.Context.PinBlockHash, in.Base.BlockHash, in.Target.TipHash = p1.path.pinHash100, baseHash, p1.path.tipHash
 	}})
 	w.facts, w.path = p1.facts, p1.path
 	return w
@@ -3148,10 +3152,12 @@ func newCompleteBaseRootWorld(t *testing.T, tag byte) *historyTestWorld {
 
 func newCompleteSyntheticWorld(t *testing.T, tag byte, kind string) *historyTestWorld {
 	t.Helper()
-	if kind == "base_root" {
-		return newCompleteBaseRootWorld(t, tag)
-	}
-	if kind == "base_work" {
+	switch kind {
+	case "base_root":
+		return newCompleteBaseRootWorld(t, tag, false)
+	case "base_root_elsewhere":
+		return newCompleteBaseRootWorld(t, tag, true)
+	case "clean", "base_work":
 		return completeBase720.world(t, tag)
 	}
 	base := completeBase720.world(t, tag+0x20)
@@ -3173,58 +3179,76 @@ func newCompleteSyntheticWorld(t *testing.T, tag byte, kind string) *historyTest
 	return newHistorySpecWorld(t, tag, historyWorldSpec{count: 6, profile: mdbx.StorageProfilePrunedV1, change: edits[kind]})
 }
 
-func testCompleteSyntheticQualification(t *testing.T) {
-	for i, tc := range []struct {
-		name      string
-		row       imageHistoryRow
-		verdict   imageHistoryVerdict
-		planReads uint64
-	}{
-		{"base_hash", imageHistoryRow{known: true, height: 720}, imageHistoryVerdict{imageHistoryInputContradiction, imageHistoryBaseHash, imageHistoryLocalInvariant, ""}, 3_608},
-		{"base_work", imageHistoryRow{known: true, height: 720}, imageHistoryVerdict{imageHistoryInputContradiction, imageHistoryBaseWork, imageHistoryLocalInvariant, ""}, 3_608},
-		{"base_root", imageHistoryRow{known: true, height: 720, key: []byte{2}}, imageHistoryVerdict{imageHistoryControlDamage, imageHistoryBaseRoot, imageHistoryIntegrity, imageHistoryNonLocalizable}, 3_608},
-		{"target_work", imageHistoryRow{known: true, height: 720, key: []byte{2}}, imageHistoryVerdict{imageHistoryControlDamage, imageHistoryTargetWork, imageHistoryIntegrity, imageHistoryNonLocalizable}, 3_608},
-		{"base_height", imageHistoryRow{known: true, height: 1, key: []byte{2}}, imageHistoryVerdict{imageHistoryControlDamage, imageHistoryBaseHeight, imageHistoryIntegrity, imageHistoryNonLocalizable}, 13},
-		{"pin_height", imageHistoryRow{known: true, height: 1, key: []byte{2}}, imageHistoryVerdict{imageHistoryControlDamage, imageHistoryPinHeight, imageHistoryIntegrity, imageHistoryNonLocalizable}, 13},
-		{"target_height", imageHistoryRow{known: true, height: 1, key: []byte{2}}, imageHistoryVerdict{imageHistoryControlDamage, imageHistoryTargetHeight, imageHistoryIntegrity, imageHistoryNonLocalizable}, 13},
-	} {
-		t.Run("synthetic/"+tc.name, func(t *testing.T) {
-			w := newCompleteSyntheticWorld(t, 0xb5+byte(i), tc.name)
-			r := newCompleteRun(w, 1_448)
-			if tc.name == "base_work" {
-				r.editInput = func(in *historyInput) { in.ExpectedOriginal.BaseWork = imageCompleteWork40FromUint64(722) }
-			}
-			var beforePoints uint64
-			var spentAfter bool
-			r.editPlan = func(*ImageCompletePlanRequestV1) { beforePoints = r.alias.Spent().PointReads }
-			r.afterPlan = func(_ testing.TB, req *ImageCompletePlanRequestV1, _ mdbx.TreeImagePublicationV1, _ *ImageCompleteHistoryFailureV1, _ error) {
-				spentAfter = !req.Receipt.MatchesScope(req.Input)
-			}
-			failure, err := r.planRefused(t, false)
-			assertHistoryEvidence(t, failure, err, tc.row, tc.verdict, nil)
-			logicalMDBXAssert(t, spentAfter && r.alias.Spent().PointReads-beforePoints == tc.planReads && len(r.grown) == 0, "synthetic %s: spent=%t reads=%d want=%d grown=%v", tc.name, spentAfter, r.alias.Spent().PointReads-beforePoints, tc.planReads, r.grown)
-		})
+type completeSyntheticCase struct {
+	name       string
+	world      string
+	tag        byte
+	baseWork   uint64
+	editHeight uint64
+	editHeader func(*testing.T, *ImageCompleteHeaderFactV1)
+	row        imageHistoryRow
+	verdict    imageHistoryVerdict
+	planReads  uint64
+}
+
+func runCompleteSyntheticCase(t *testing.T, tc completeSyntheticCase) {
+	t.Helper()
+	w := newCompleteSyntheticWorld(t, tc.tag, tc.world)
+	r := newCompleteRun(w, 1_448)
+	if tc.baseWork != 0 {
+		r.editInput = func(in *historyInput) { in.ExpectedOriginal.BaseWork = imageCompleteWork40FromUint64(tc.baseWork) }
 	}
-	t.Run("synthetic/protected_header_h1", func(t *testing.T) {
-		w := completeBase720.world(t, 0xbc)
-		r := newCompleteRun(w, 1_448)
-		var beforePoints uint64
-		var spentAfter bool
-		r.editPlan = func(*ImageCompletePlanRequestV1) {
-			beforePoints = r.alias.Spent().PointReads
+	var beforePoints uint64
+	var edited, spentAfter bool
+	r.editPlan = func(*ImageCompletePlanRequestV1) {
+		beforePoints = r.alias.Spent().PointReads
+		if tc.editHeader != nil {
 			r.header = func(fact *ImageCompleteHeaderFactV1) {
-				if fact.Height == 1 {
-					completeRenonce(t, fact, false)
+				if fact.Height == tc.editHeight {
+					edited = true
+					tc.editHeader(t, fact)
 				}
 			}
 		}
-		r.afterPlan = func(_ testing.TB, req *ImageCompletePlanRequestV1, _ mdbx.TreeImagePublicationV1, _ *ImageCompleteHistoryFailureV1, _ error) {
-			spentAfter = !req.Receipt.MatchesScope(req.Input)
-		}
-		failure, err := r.planRefused(t, false)
-		assertHistoryEvidence(t, failure, err, imageHistoryRow{known: true, height: 1}, imageHistoryVerdict{imageHistoryInputContradiction, imageHistoryProtectedHeader, imageHistoryLocalInvariant, ""}, nil)
-		logicalMDBXAssert(t, spentAfter && r.alias.Spent().PointReads-beforePoints == 13 && len(r.grown) == 0, "protected header h1: spent=%t reads=%d grown=%v", spentAfter, r.alias.Spent().PointReads-beforePoints, r.grown)
-	})
+	}
+	r.afterPlan = func(_ testing.TB, req *ImageCompletePlanRequestV1, _ mdbx.TreeImagePublicationV1, _ *ImageCompleteHistoryFailureV1, _ error) {
+		spentAfter = !req.Receipt.MatchesScope(req.Input)
+	}
+	failure, err := r.planRefused(t, false)
+	assertHistoryEvidence(t, failure, err, tc.row, tc.verdict, nil)
+	gotReads := r.alias.Spent().PointReads - beforePoints
+	editedOK := tc.editHeader == nil || edited
+	logicalMDBXAssert(t, allImageChecks(editedOK, spentAfter, gotReads == tc.planReads, len(r.grown) == 0), "synthetic %s: edited=%t spent=%t reads=%d want=%d grown=%v", tc.name, edited, spentAfter, gotReads, tc.planReads, r.grown)
+}
+
+func testCompleteSyntheticQualification(t *testing.T) {
+	baseRootVerdict := imageHistoryVerdict{imageHistoryControlDamage, imageHistoryBaseRoot, imageHistoryIntegrity, imageHistoryNonLocalizable}
+	baseHashVerdict := imageHistoryVerdict{imageHistoryInputContradiction, imageHistoryBaseHash, imageHistoryLocalInvariant, ""}
+	baseWorkVerdict := imageHistoryVerdict{imageHistoryInputContradiction, imageHistoryBaseWork, imageHistoryLocalInvariant, ""}
+	row720 := imageHistoryRow{known: true, height: 720}
+	ctrl720 := imageHistoryRow{known: true, height: 720, key: []byte{2}}
+	ctrl1 := imageHistoryRow{known: true, height: 1, key: []byte{2}}
+	for _, tc := range []completeSyntheticCase{
+		{"base_hash", "base_hash", 0xb5, 0, 0, nil, row720, baseHashVerdict, 3_608},
+		{"base_work", "base_work", 0xb6, 722, 0, nil, row720, baseWorkVerdict, 3_608},
+		{"base_root", "base_root", 0xb7, 0, 0, nil, ctrl720, baseRootVerdict, 3_608},
+		{"target_work", "target_work", 0xb8, 0, 0, nil, ctrl720, imageHistoryVerdict{imageHistoryControlDamage, imageHistoryTargetWork, imageHistoryIntegrity, imageHistoryNonLocalizable}, 3_608},
+		{"base_height", "base_height", 0xb9, 0, 0, nil, ctrl1, imageHistoryVerdict{imageHistoryControlDamage, imageHistoryBaseHeight, imageHistoryIntegrity, imageHistoryNonLocalizable}, 13},
+		{"pin_height", "pin_height", 0xba, 0, 0, nil, ctrl1, imageHistoryVerdict{imageHistoryControlDamage, imageHistoryPinHeight, imageHistoryIntegrity, imageHistoryNonLocalizable}, 13},
+		{"target_height", "target_height", 0xbb, 0, 0, nil, ctrl1, imageHistoryVerdict{imageHistoryControlDamage, imageHistoryTargetHeight, imageHistoryIntegrity, imageHistoryNonLocalizable}, 13},
+		{"protected_header_h1", "clean", 0xbc, 0, 1, func(t *testing.T, fact *ImageCompleteHeaderFactV1) { completeRenonce(t, fact, false) }, imageHistoryRow{known: true, height: 1}, imageHistoryVerdict{imageHistoryInputContradiction, imageHistoryProtectedHeader, imageHistoryLocalInvariant, ""}, 13},
+		{"base_root_elsewhere", "base_root_elsewhere", 0xc5, 0, 0, nil, ctrl1, baseRootVerdict, 13},
+		{"base_root_before_base_work", "base_root", 0xc6, 722, 0, nil, ctrl720, baseRootVerdict, 3_608},
+		{"base_root_before_protected_header", "base_root", 0xc9, 0, 720, func(_ *testing.T, fact *ImageCompleteHeaderFactV1) {
+			fact.Height++
+			fact.Hash[0] ^= 1
+			fact.CumulativeChainwork = imageCompleteWork40FromUint64(2)
+		}, ctrl720, baseRootVerdict, 3_608},
+		{"base_work_before_target_work", "target_work", 0xc7, 722, 0, nil, row720, baseWorkVerdict, 3_608},
+		{"base_hash_before_base_work", "base_hash", 0xc8, 722, 0, nil, row720, baseHashVerdict, 3_608},
+	} {
+		t.Run("synthetic/"+tc.name, func(t *testing.T) { runCompleteSyntheticCase(t, tc) })
+	}
 }
 
 func testCompleteQualificationBindings(t *testing.T) {
