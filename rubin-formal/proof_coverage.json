@@ -5,7 +5,7 @@
   "package_maturity": "experimental_pending_reverification",
   "spec_source_file": "spec/RUBIN_L1_CANONICAL.md",
   "spec_section_hashes_file": "spec/SECTION_HASHES.json",
-  "spec_section_hashes_sha3_256": "f05a13e1f044ac205bd0cc3de0a8ac745061d36305f1c86aa540eb944c5904d2",
+  "spec_section_hashes_sha3_256": "2e23bee03225fe868f534176a865ac722c3e3a1224cf68e1d83e18420772ddfe",
   "lean_toolchain_file": "rubin-formal/lean-toolchain",
   "refinement_bridge_file": "rubin-formal/refinement_bridge.json",
   "source_rebind": {
@@ -1954,7 +1954,7 @@
       "Lean evidence is op-scoped and mixed; any correspondence to Go/Rust is human-reviewed rather than machine-checked implementation equivalence",
       "The registry currently covers 36 machine-checked coverage entries: 23 proved, 5 proved_with_axiom, and 8 stated. Evidence levels comprise 22 universal, 5 assumption-backed, 8 model, and 1 contract entries.",
       "canonical_utxo_state_model is a kernel-checked bounded model of proposed spec PR 441 at 500dbe9dc58351832847fa1da4492110c4535996, not spec adoption or live-client/root/physical correctness. Successful forward evaluation permits subsequent canonical comparison only; read integrity, real map validity and root equality are explicit supplied premises.",
-      "Formal claims are row-scoped and bounded by the explicit forbidden claims below. The single spec_section_hashes_sha3_256 identifies the candidate manifest for the native rotation history proposal (Git blob 9bcf80550ccfaecb05ecd6d7fdddd9f6fc090c99). Only the consensus_constants and fork_choice digests differ from the pre-proposal manifest at rubin-spec 19dfd884b704e42adf7e26a6df919bf0bb0b37e7. The covenant-registry snapshot was an earlier disposition. The pin establishes manifest identity only. Local spec preparation precedes spec draft publication, human merge of matching metadata and then spec merge. The old canonical spec and new pin differ between those merges. NativeRotationHistory.attempt supplies an executable definition with finite synthetic observations for consensus_constants and fork_choice. It takes applicable approval evidence as input. The release controller's publication process is outside the model. No theorem or trust classification changes.",
+      "Formal claims are row-scoped and bounded by the explicit forbidden claims below. The single spec_section_hashes_sha3_256 identifies the candidate manifest for the native rotation history proposal (Git blob 4e93dabf412c3e1f2d29bd27d7cf62d0f351244e). Only the consensus_constants and fork_choice digests differ from the pre-proposal manifest at rubin-spec 19dfd884b704e42adf7e26a6df919bf0bb0b37e7. The covenant-registry snapshot was an earlier disposition. The pin establishes manifest identity only. Local spec preparation precedes spec draft publication, human merge of matching metadata and then spec merge. The old canonical spec and new pin differ between those merges. NativeRotationHistory.attempt supplies an executable definition with finite synthetic observations for consensus_constants and fork_choice. It takes applicable approval evidence as input. The release controller's publication process is outside the model. No theorem or trust classification changes.",
       "Bridge theorems (LIVE/BRIDGE class) prove properties of Lean transcriptions of Go/Rust functions. Lean-to-Go/Rust parity is verified by human code review, not machine-checked. The behavioral claim applies to the Lean transcription; transfer to Go/Rust binary relies on the reviewed parity."
     ],
     "forbidden": [
