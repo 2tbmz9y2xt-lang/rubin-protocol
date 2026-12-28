@@ -999,9 +999,9 @@ func initCeilingRows() []initRow {
 	}
 }
 
-// initWorkBounds supplies memory that faults on a read, so a refusal passes only without a read of the records or a copy
-// of the Work that it precedes. The same refusals of readable inputs give the same results. For the count it also
-// compares allocations, which show a map or another allocation made for the records without a read of them.
+// initWorkBounds supplies memory that faults on a read, so a refusal passes only without a read of the first record or a
+// copy of the Work. Readable inputs give the same refusals. Two comparisons of allocation counts show a map made for 64
+// records before either refusal, and any allocation between the publication refusal and the count refusal.
 func initWorkBounds(t *testing.T) {
 	wide := func(bits uint) HeaderCandidateRecord148V1 {
 		r := initSet().child
