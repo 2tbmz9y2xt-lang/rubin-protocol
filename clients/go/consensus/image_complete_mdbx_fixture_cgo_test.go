@@ -33,6 +33,7 @@ func TestImageCompleteMDBXFixtureDamage(t *testing.T) {
 	t.Run("indexes", func(t *testing.T) { testCompleteFixtureIndexes(t, stored) })
 	t.Run("shared_header", func(t *testing.T) { testCompleteFixtureSharedHeader(t, stored) })
 	t.Run("evidence_conflict", func(t *testing.T) { testCompleteFixtureEvidenceConflict(t, stored) })
+	t.Run("damage_beats_late_cancel", func(t *testing.T) { testCompleteFixtureDamageBeatsLateCancel(t, stored) })
 	t.Run("row_widths", func(t *testing.T) { testCompleteFixtureRowWidths(t, stored) })
 }
 
@@ -715,16 +716,79 @@ func testCompleteFixtureSharedHeader(t *testing.T, stored *historyStored) {
 }
 
 func testCompleteFixtureEvidenceConflict(t *testing.T, stored *historyStored) {
-	w := stored.open(t)
-	meta := mdbx.TreeSchemaV1DBIs()[0]
-	wantKey, wantEv, altEv, altEvID := buildCompleteAlternateEvidence(t, w)
-	logicalMDBXAssert(t, allImageChecks(len(altEv) == 1_546, mdbx.ValidateTreeRow(meta, slices.Concat([]byte{0x12}, altEvID[:]), altEv) == nil, mdbx.ValidateTreeRow(meta, wantKey, altEv) != nil), "alternate evidence oracle check")
-	seedHistoryRow(t, w, 0, wantKey, altEv)
-	r := newCompleteRun(w, 1_448)
-	r.beside = completeFixtureShortLane(r)
-	failure, err := r.planRefused(t, false)
-	assertHistoryEvidence(t, failure, err, imageHistoryRow{key: wantKey}, imageHistoryVerdict{imageHistoryControlDamage, imageHistoryEvidence, imageHistoryIntegrity, imageHistoryNonLocalizable}, nil)
-	logicalMDBXAssert(t, allImageChecks(bytes.Equal(failure.value, altEv), bytes.Equal(failure.want, wantEv), len(r.grown) == 0), "evidence conflict grew")
+	for _, shortLane := range []bool{false, true} {
+		name := "isolated"
+		if shortLane {
+			name = "before_p_shortage"
+		}
+		t.Run(name, func(t *testing.T) {
+			w := stored.open(t)
+			meta := mdbx.TreeSchemaV1DBIs()[0]
+			wantKey, wantEv, altEv, altEvID := buildCompleteAlternateEvidence(t, w)
+			logicalMDBXAssert(t, allImageChecks(len(altEv) == 1_546, mdbx.ValidateTreeRow(meta, slices.Concat([]byte{0x12}, altEvID[:]), altEv) == nil, mdbx.ValidateTreeRow(meta, wantKey, altEv) != nil), "alternate evidence oracle check")
+			seedHistoryRow(t, w, 0, wantKey, altEv)
+			r := newCompleteRun(w, 1_448)
+			if shortLane {
+				r.beside = completeFixtureShortLane(r)
+			}
+			failure, err := r.planRefused(t, false)
+			assertHistoryEvidence(t, failure, err, imageHistoryRow{key: wantKey}, imageHistoryVerdict{imageHistoryControlDamage, imageHistoryEvidence, imageHistoryIntegrity, imageHistoryNonLocalizable}, nil)
+			logicalMDBXAssert(t, allImageChecks(bytes.Equal(failure.value, altEv), bytes.Equal(failure.want, wantEv), len(r.grown) == 0), "evidence conflict %s grew", name)
+		})
+	}
+}
+
+func testCompleteFixtureDamageBeatsLateCancel(t *testing.T, stored *historyStored) {
+	armCancelAt := func(r *completeRun, delta uint64) (*uint64, *bool) {
+		var target uint64
+		var fired bool
+		r.editPlan = func(*ImageCompletePlanRequestV1) {
+			target = r.alias.Spent().PointReads + delta
+			r.hook = func(site string) {
+				if site == "context" && r.alias.Spent().PointReads == target {
+					fired = true
+					r.end(context.Canceled)
+				}
+			}
+		}
+		return &target, &fired
+	}
+	t.Run("missing_counter_0x10", func(t *testing.T) {
+		w := stored.open(t)
+		dropHistoryRow(t, w, 0, btMeta(0x10, 3))
+		r := newCompleteRun(w, 1_448)
+		target, fired := armCancelAt(r, 5)
+		failure, err := r.planRefused(t, false)
+		wantRow := imageHistoryRow{rank: 0, role: ImageSeedRoleCurrentV1, generation: 3, key: btMeta(0x10, 3)}
+		assertHistoryEvidence(t, failure, err, wantRow, imageHistoryVerdict{imageHistoryStoredRow, imageHistoryMissingRow, imageHistoryIntegrity, imageHistoryTargetIndex}, nil)
+		logicalMDBXAssert(t, !*fired && r.alias.Spent().PointReads == *target && len(r.grown) == 0, "missing counter cancel: fired=%t points=%d/%d", *fired, r.alias.Spent().PointReads, *target)
+	})
+	t.Run("forbidden_binding_0x11", func(t *testing.T) {
+		w := stored.open(t)
+		probe := newCompleteRun(w, 1)
+		probe.oracle(t, rtImageRow(t, &btWorld{s: w.store}, []byte{2}))
+		seedHistoryRow(t, w, 0, btMeta(0x11, 3), probe.fx.wantCurBind)
+		r := newCompleteRun(w, 1_448)
+		target, fired := armCancelAt(r, 7)
+		failure, err := r.planRefused(t, false)
+		wantRow := imageHistoryRow{rank: 0, role: ImageSeedRoleCurrentV1, generation: 3, key: btMeta(0x11, 3)}
+		assertHistoryEvidence(t, failure, err, wantRow, imageHistoryVerdict{imageHistoryControlDamage, imageHistoryRootBinding, imageHistoryIntegrity, imageHistoryNonLocalizable}, nil)
+		logicalMDBXAssert(t, allImageChecks(bytes.Equal(failure.value, probe.fx.wantCurBind), !*fired, r.alias.Spent().PointReads == *target, len(r.grown) == 0), "forbidden binding cancel: fired=%t points=%d/%d", *fired, r.alias.Spent().PointReads, *target)
+	})
+	t.Run("surplus_inverse_rank7", func(t *testing.T) {
+		w := stored.open(t)
+		seedCompleteGenesisQuartet(t, w, true)
+		gen, tipHash := w.generation(ImageSeedRoleCurrentV1), w.facts[w.path.tipHeight].Hash
+		tipKey := logicalMDBXMust(mdbx.CanonicalOwnerKey(gen, tipHash))
+		logicalMDBXAssert(t, bytes.Compare(tipKey, w.indexRow(t, 7, ImageSeedRoleCurrentV1, 0).Key) < 0, "tip inverse must sort first")
+		seedHistoryRow(t, w, 7, tipKey, mdbx.CanonicalOwnerValue(0))
+		r := newCompleteRun(w, 1_448)
+		target, fired := armCancelAt(r, 3_614)
+		failure, err := r.planRefused(t, false)
+		wantRow := imageHistoryRow{rank: 7, role: ImageSeedRoleCurrentV1, known: true, generation: gen, height: 0, hash: tipHash, key: tipKey}
+		assertHistoryEvidence(t, failure, err, wantRow, imageHistoryVerdict{imageHistoryStoredRow, imageHistorySurplusRow, imageHistoryIntegrity, imageHistoryTargetIndex}, nil)
+		logicalMDBXAssert(t, allImageChecks(failure.ordinal == 0, !*fired, r.alias.Spent().PointReads == *target, len(r.grown) == 0), "surplus inverse cancel: fired=%t points=%d/%d", *fired, r.alias.Spent().PointReads, *target)
+	})
 }
 
 func testCompleteFixtureRowWidths(t *testing.T, stored *historyStored) {
@@ -775,33 +839,66 @@ func testCompleteFixtureAccessLimits(t *testing.T, w *historyTestWorld) {
 	t.Run("four_control_points", func(t *testing.T) {
 		r := newCompleteRun(w, 1_448)
 		counts := probeCompleteReads(t, r)
-		r.editPlan = func(*ImageCompletePlanRequestV1) { r.leave(baseMatchLaw) }
+		var firstSpent historyBudget
+		var retried bool
+		r.editPlan = func(*ImageCompletePlanRequestV1) {
+			left := historySum(baseMatchLaw, historyUniformBudget(10_000))
+			left.PointReads = baseMatchLaw.PointReads
+			r.leave(left)
+		}
+		r.afterPlan = func(_ testing.TB, req *ImageCompletePlanRequestV1, _ mdbx.TreeImagePublicationV1, _ *ImageCompleteHistoryFailureV1, _ error) {
+			firstSpent = r.alias.Spent()
+			_, fail2, retryErr := PlanImageCompleteMDBX(r, req)
+			logicalMDBXAssert(t, r.alias.Spent() == firstSpent && r.alias.Remaining().PointReads == 0, "control retry changed balance: %v", retryErr)
+			assertHistoryStopped(t, fail2, retryErr, imageHistoryControlRow(0), imageHistoryCapacity, nil)
+			retried = true
+		}
 		failure, err := r.planRefused(t, false)
 		wantRow := imageHistoryRow{rank: 0, role: ImageSeedRoleCurrentV1, generation: 3, key: btMeta(0x10, 3)}
 		assertHistoryStopped(t, failure, err, wantRow, imageHistoryCapacity, nil)
-		logicalMDBXAssert(t, allImageChecks(counts.OldGets[0] == ctrlCounts.OldGets[0]+4, len(r.grown) == 0), "control gets = %d, want %d", counts.OldGets[0], ctrlCounts.OldGets[0]+4)
+		logicalMDBXAssert(t, allImageChecks(retried, counts.OldGets[0] == ctrlCounts.OldGets[0]+4, len(r.grown) == 0), "control gets = %d, want %d", counts.OldGets[0], ctrlCounts.OldGets[0]+4)
 	})
 	t.Run("one_pull_boundary", func(t *testing.T) {
 		r := newCompleteRun(w, 1_448)
 		counts := probeCompleteReads(t, r)
+		var firstSpent historyBudget
+		var retried bool
 		r.editPlan = func(*ImageCompletePlanRequestV1) {
-			r.leave(historySum(beforePages, historyBudget{RangePages: 1, CursorPulls: 1, PageBytes: 120, Work: 100}))
+			left := historySum(beforePages, historyUniformBudget(10_000))
+			left.CursorPulls = beforePages.CursorPulls + 1
+			r.leave(left)
+		}
+		r.afterPlan = func(_ testing.TB, req *ImageCompletePlanRequestV1, _ mdbx.TreeImagePublicationV1, _ *ImageCompleteHistoryFailureV1, _ error) {
+			firstSpent = r.alias.Spent()
+			_, fail2, retryErr := PlanImageCompleteMDBX(r, req)
+			logicalMDBXAssert(t, r.alias.Spent() == historySum(firstSpent, historyPoints(4)) && r.alias.Remaining().CursorPulls == 1 && r.alias.Observed() == (ImageCompleteHistoryObservedV1{}), "one pull retry: %v rem=%+v", retryErr, r.alias.Remaining())
+			assertCompleteReceiptRefusal(t, fail2, retryErr)
+			retried = true
 		}
 		failure, err := r.planRefused(t, false)
 		assertHistoryStopped(t, failure, err, w.historyPrefix(2, ImageSeedRoleCurrentV1), imageHistoryCapacity, nil)
-		logicalMDBXAssert(t, allImageChecks(counts.OldPulls[2] == 0, len(r.grown) == 0), "rank 2 pulls = %d", counts.OldPulls[2])
+		logicalMDBXAssert(t, allImageChecks(retried, counts.OldPulls[2] == 0, len(r.grown) == 0), "rank 2 pulls = %d", counts.OldPulls[2])
 	})
 	t.Run("zero_header_lookup", func(t *testing.T) {
 		r := newCompleteRun(w, 1_448)
 		counts := probeCompleteReads(t, r)
+		var firstSpent historyBudget
+		var retried bool
 		r.editPlan = func(*ImageCompletePlanRequestV1) {
 			left := historySum(beforeHeaders, historyUniformBudget(10_000))
-			left.HeaderLookups = 0
+			left.HeaderLookups = beforeHeaders.HeaderLookups
 			r.leave(left)
+		}
+		r.afterPlan = func(_ testing.TB, req *ImageCompletePlanRequestV1, _ mdbx.TreeImagePublicationV1, _ *ImageCompleteHistoryFailureV1, _ error) {
+			firstSpent = r.alias.Spent()
+			_, fail2, retryErr := PlanImageCompleteMDBX(r, req)
+			logicalMDBXAssert(t, r.alias.Spent() == historySum(firstSpent, historyPoints(4)) && r.alias.Remaining().HeaderLookups == 0, "zero lookup retry: %v rem=%+v", retryErr, r.alias.Remaining())
+			assertCompleteReceiptRefusal(t, fail2, retryErr)
+			retried = true
 		}
 		failure, err := r.planRefused(t, false)
 		assertHistoryStopped(t, failure, err, imageHistoryRow{known: true, height: 0}, imageHistoryCapacity, nil)
-		logicalMDBXAssert(t, allImageChecks(completeCountLookups(r.calls) == ctrlLookups, counts.OldGets[2] == 0, len(r.grown) == 0), "header lookups = %d", completeCountLookups(r.calls)-ctrlLookups)
+		logicalMDBXAssert(t, allImageChecks(retried, completeCountLookups(r.calls) == ctrlLookups, counts.OldGets[2] == 0, len(r.grown) == 0), "header lookups = %d", completeCountLookups(r.calls)-ctrlLookups)
 	})
 }
 

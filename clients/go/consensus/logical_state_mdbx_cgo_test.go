@@ -1287,16 +1287,22 @@ func (s imageCompleteLawScan) permittedCall(file *ast.File, id *ast.Ident, paren
 	return inPlan && syncOnly
 }
 
+func imageCompleteLawField(obj types.Object) bool {
+	v, ok := obj.(*types.Var)
+	return ok && v.IsField()
+}
+
 func (s imageCompleteLawScan) shadowOrUnresolved(file *ast.File, id *ast.Ident, skip map[*ast.Ident]bool, parents map[ast.Node]ast.Node) bool {
-	if s.info.Defs[id] != nil {
+	if def := s.info.Defs[id]; def != nil {
 		inPlan, _ := s.insidePlan(file, id, parents)
-		return inPlan
+		return inPlan && !imageCompleteLawField(def)
 	}
-	if v, ok := s.info.Uses[id].(*types.Var); ok && !v.IsField() {
+	if use := s.info.Uses[id]; use != nil {
 		inPlan, _ := s.insidePlan(file, id, parents)
-		return inPlan
+		_, isVar := use.(*types.Var)
+		return inPlan && isVar && !imageCompleteLawField(use)
 	}
-	return !skip[id] && s.info.Uses[id] == nil && !imageEntryLocal(file, id, s.info)
+	return !skip[id] && !imageEntryLocal(file, id, s.info)
 }
 
 func (s imageCompleteLawScan) checkIdent(file *ast.File, id *ast.Ident, skip map[*ast.Ident]bool, parents map[ast.Node]ast.Node, defs, calls *int) bool {
@@ -1566,6 +1572,7 @@ var imageCompleteLawCensusCases = []imageCompleteLawCensusCase{
 	{"nested_sync_closure_in_plan", "image_complete_mdbx_cgo.go", "package consensus\nfunc hold(fn func()) { fn() }\nfunc PlanImageCompleteMDBX() { hold(func() { hold(func() { DeriveImageCompleteV1() }) }) }\n", true, false, 1},
 	{"method_sync_closure_in_plan", "image_complete_mdbx_cgo.go", "package consensus\ntype scope struct{}\nfunc (*scope) hold(fn func() error) error { return fn() }\ntype planner struct{ *scope }\nfunc PlanImageCompleteMDBX() { p := &planner{}; _ = p.hold(func() error { DeriveImageCompleteV1(); return nil }) }\n", true, false, 1},
 	{"unrelated_field_with_plan_call", "image_complete_mdbx_cgo.go", "package consensus\ntype local struct{ DeriveImageCompleteV1 int }\nfunc PlanImageCompleteMDBX() { _ = local{DeriveImageCompleteV1: 1}.DeriveImageCompleteV1; DeriveImageCompleteV1() }\n", true, false, 1},
+	{"local_struct_field_in_plan", "image_complete_mdbx_cgo.go", "package consensus\nfunc PlanImageCompleteMDBX() { type local struct{ DeriveImageCompleteV1 int }; _ = local{DeriveImageCompleteV1: 1}.DeriveImageCompleteV1; DeriveImageCompleteV1() }\n", true, false, 1},
 	{"wrong_file", "other.go", "package consensus\nfunc PlanImageCompleteMDBX() { DeriveImageCompleteV1() }\n", true, true, 0},
 	{"helper_in_plan_file", "image_complete_mdbx_cgo.go", "package consensus\nfunc helper() { DeriveImageCompleteV1() }\n", true, true, 0},
 	{"method_named_plan", "image_complete_mdbx_cgo.go", "package consensus\ntype box struct{}\nfunc (box) PlanImageCompleteMDBX() { DeriveImageCompleteV1() }\n", true, true, 0},
