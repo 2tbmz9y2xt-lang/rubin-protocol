@@ -225,6 +225,7 @@ func TestOrdinaryBasisMDBXFixture(t *testing.T) {
 	t.Run("fields outside the comparison", obUncomparedFields)
 	t.Run("endpoint domain", obEndpointDomain)
 	t.Run("parent endpoint", obParentEndpoint)
+	t.Run("promoted parent", obPromotedParent)
 	t.Run("endpoint before the genesis", obPreGenesisEndpoint)
 	t.Run("root mode", obRootMode)
 	t.Run("root before use", obRootBeforeUse)
@@ -899,6 +900,22 @@ func obParentEndpoint(t *testing.T) {
 	w.enters("actual parent endpoint")
 }
 
+// obPromotedParent retires the first record of the linked pair, as its promotion does. The second one stays without a
+// claim of a durable parent and extends the promoted block.
+func obPromotedParent(t *testing.T) {
+	w := obInstalled(t, mdbx.StorageProfilePrunedV1, obLimits(), nil, obLinked)
+	o := w.host.headers
+	if pub, out := hcPublish(t, o, hcTr(o, nil, w.h1.Hash)); out != HeaderCandidateOK148V1 || pub.Version != 3 {
+		t.Fatalf("promotion: %d %+v", out, pub)
+	}
+	if record, found := o.LookupV1(w.h2.Hash); !found || record.External {
+		t.Fatalf("second record found %v, External %v", found, record.External)
+	}
+	w.target = hctxPublication(w.h2, false)
+	w.old.endpoint = mdbx.TreeEndpointV1{Kind: 1, Height: 1, BlockHash: w.h1.Hash, CumulativeChainwork: [40]byte{39: 2}}
+	w.enters("child of the promoted block")
+}
+
 // obPreGenesisEndpoint receives a record without a parent at height 1. Only the endpoint's kind separates it from a child.
 func obPreGenesisEndpoint(t *testing.T) {
 	w := obInstalled(t, mdbx.StorageProfilePrunedV1, obLimits(), nil, func(w *obWorld) []HeaderCandidateRecord148V1 {
@@ -1507,34 +1524,46 @@ func obClosedHost(t *testing.T, w *obWorld, other, own *HeaderCandidateOwner148V
 	}
 }
 
-// obCalls names the calls of one row in the order of its results.
-var obCalls = [3]string{"step", "retire", "close"}
+// obResults lists the results of the calls step, bind, use, retire and close.
+type obResults [5]ordinaryBasisDisposition
 
-func obCall(h *ordinaryBasisHost, headers *HeaderCandidateOwner148V1, call string, step ordinaryBasisStep) (ordinaryBasisDisposition, error) {
-	switch call {
-	case "step":
-		return h.admit(headers, step)
-	case "retire":
-		return h.retire(headers), nil
+// hostCall runs the call i of obResults for headers. r was bound before the state under test.
+func (w *obWorld) hostCall(i int, headers *HeaderCandidateOwner148V1, r *ordinaryBasisRequest, step ordinaryBasisStep) (path ordinaryBasisPath, d ordinaryBasisDisposition, err error) {
+	switch i {
+	case 0:
+		d, err = w.host.admit(headers, step)
+	case 1:
+		return w.host.bind(headers, w.old, w.target)
+	case 2:
+		r.headers = headers
+		err = w.owner.WithOperation(mdbx.TreeOperation, func(a *mdbx.OperationAccount) (useErr error) {
+			r.funding.account = a
+			d, useErr = w.host.use(r, func() error { _, stepErr := step(); return stepErr })
+			return useErr
+		})
+	case 3:
+		d = w.host.retire(headers)
+	default:
+		d, err = w.host.close(headers)
 	}
-	return h.close(headers)
+	return path, d, err
 }
 
-// obHostState reaches one state of the host, runs a call there and lists the results of obCalls by owner. owner is the
-// state of the header owner before the call.
+// obHostState reaches one state of the host, runs a call there and lists the results by owner. owner is the state of
+// the header owner before the call.
 type obHostState struct {
 	name       string
 	reach      func(*testing.T, *obWorld, func())
-	own, other [3]ordinaryBasisDisposition
+	own, other obResults
 	owner      HeaderCandidateOutcome148V1
 }
 
 func obHostStates() []obHostState {
 	entered, busy, unavailable, foreign := ordinaryBasisEntered, ordinaryBasisBusy, ordinaryBasisUnavailable, ordinaryBasisWrongOrigin
-	allEntered, allForeign := [3]ordinaryBasisDisposition{entered, entered, entered}, [3]ordinaryBasisDisposition{foreign, foreign, foreign}
-	allBusy, allUnavailable := [3]ordinaryBasisDisposition{busy, busy, busy}, [3]ordinaryBasisDisposition{unavailable, unavailable, unavailable}
+	allForeign, allBusy := obResults{foreign, foreign, foreign, foreign, foreign}, obResults{busy, busy, busy, busy, busy}
+	allUnavailable := obResults{unavailable, unavailable, unavailable, unavailable, unavailable}
 	states := []obHostState{
-		{"idle", func(_ *testing.T, _ *obWorld, call func()) { call() }, allEntered, allForeign, HeaderCandidateAlreadyEstablished148V1},
+		{"idle", func(_ *testing.T, _ *obWorld, call func()) { call() }, obResults{entered, entered, entered, entered, entered}, allForeign, HeaderCandidateAlreadyEstablished148V1},
 		{"in use", func(t *testing.T, w *obWorld, call func()) {
 			d, err := w.run(w.request(), func() error { call(); return nil })
 			obResult(t, "use around the call", d, err, entered, nil)
@@ -1542,7 +1571,7 @@ func obHostStates() []obHostState {
 		{"retired", func(t *testing.T, w *obWorld, call func()) {
 			obResult(t, "retirement before the call", w.host.retire(w.host.headers), nil, entered, nil)
 			call()
-		}, [3]ordinaryBasisDisposition{unavailable, unavailable, entered}, [3]ordinaryBasisDisposition{unavailable, unavailable, foreign}, HeaderCandidateClosed148V1},
+		}, obResults{unavailable, unavailable, unavailable, unavailable, entered}, obResults{unavailable, unavailable, unavailable, unavailable, foreign}, HeaderCandidateClosed148V1},
 		{"closed", func(t *testing.T, w *obWorld, call func()) {
 			d, err := w.host.close(w.host.headers)
 			obResult(t, "close before the call", d, err, entered, nil)
@@ -1550,60 +1579,81 @@ func obHostStates() []obHostState {
 		}, allUnavailable, allUnavailable, HeaderCandidateClosed148V1},
 	}
 	for _, loss := range obLosses() {
+		use := ordinaryBasisIncomplete
+		if loss.live {
+			use = ordinaryBasisStale
+		}
 		states = append(states, obHostState{"lost by " + loss.name, func(t *testing.T, w *obWorld, call func()) {
 			loss.lose(t, w.host.headers)
 			call()
-		}, allEntered, allForeign, loss.reestablish})
+		}, obResults{entered, entered, use, entered, entered}, allForeign, loss.reestablish})
 	}
 	return states
 }
 
 func obHostCalls(t *testing.T) {
 	for _, c := range obHostStates() {
-		for i, call := range obCalls {
-			t.Run(c.name+" own "+call, func(t *testing.T) { obHostCall(t, c, call, false, c.own[i]) })
-			t.Run(c.name+" other "+call, func(t *testing.T) { obHostCall(t, c, call, true, c.other[i]) })
+		for i, call := range []string{"step", "bind", "use", "retire", "close"} {
+			t.Run(c.name+" own "+call, func(t *testing.T) { obHostCall(t, c, i, false, c.own[i]) })
+			t.Run(c.name+" other "+call, func(t *testing.T) { obHostCall(t, c, i, true, c.other[i]) })
 		}
 	}
 }
 
-// obHostCall runs one call in the state c and compares both header owners, the Stores and the locks after it. The next
-// step and close of the original owner then show what the host kept.
-func obHostCall(t *testing.T, c obHostState, call string, foreign bool, want ordinaryBasisDisposition) {
+// obHostCall runs one call in the state c and directly after it the next step of the original owner. Then it compares
+// the results, the path, both header owners, the Stores and the locks. The next own close shows what the host kept.
+func obHostCall(t *testing.T, c obHostState, call int, foreign bool, want ordinaryBasisDisposition) {
 	w, other, entered := obDefault(t), hcNew(t, obLimits()), 0
 	hcEstablish(t, other)
-	h, own, headers := w.host, w.host.headers, w.host.headers
+	h, own, headers, r := w.host, w.host.headers, w.host.headers, w.request()
 	if foreign {
 		headers = other
 	}
 	step := func() (ordinaryBasisDisposition, error) { entered++; return ordinaryBasisEntered, nil }
+	var path ordinaryBasisPath
 	var d ordinaryBasisDisposition
 	var err error
 	c.reach(t, w, func() {
-		hcWithin(t, call, func() { d, err = obCall(h, headers, call, step) })
+		hcWithin(t, "host call", func() { path, d, err = w.hostCall(call, headers, r, step) })
 	})
+	ran := entered
+	next, nextErr := h.admit(own, step)
 	obResult(t, "call", d, err, want, nil)
-	if ran := want == ordinaryBasisEntered && call == "step"; (entered == 1) != ran || entered > 1 {
-		t.Fatalf("the step ran %d times", entered)
-	}
 	after := c.after(call, want)
+	obResult(t, "next own step", next, nextErr, after.own[0], nil)
+	if ran != obRuns(call, want) {
+		t.Fatalf("the call ran its step %d times", ran)
+	}
+	bound := ordinaryBasisPath{}
+	if call == 1 && want == ordinaryBasisEntered {
+		bound = ordinaryBasisPath{host: h, selected: w.selected, source: h.liveSource(), old: w.old, target: w.target}
+	}
+	if path != bound {
+		t.Fatalf("path %+v, want %+v", path, bound)
+	}
 	obOwnerState(t, "original owner", own, after.owner)
 	obOwnerState(t, "other owner", other, HeaderCandidateAlreadyEstablished148V1)
 	after.holds(t, w)
-	d, err = h.admit(own, step)
-	obResult(t, "next own step", d, err, after.own[0], nil)
 	d, err = h.close(own)
-	obResult(t, "next own close", d, err, after.own[2], nil)
+	obResult(t, "next own close", d, err, after.own[4], nil)
 	w.released("after the next own close")
 }
 
+// obRuns is 1 for an entered step or use.
+func obRuns(call int, d ordinaryBasisDisposition) int {
+	if d == ordinaryBasisEntered && (call == 0 || call == 2) {
+		return 1
+	}
+	return 0
+}
+
 // after is the state that an accepted retirement or close leaves. Other calls leave c, and a use has ended by then.
-func (c obHostState) after(call string, d ordinaryBasisDisposition) obHostState {
+func (c obHostState) after(call int, d ordinaryBasisDisposition) obHostState {
 	states := obHostStates()
 	switch {
-	case d == ordinaryBasisEntered && call == "retire":
+	case d == ordinaryBasisEntered && call == 3:
 		return states[2]
-	case d == ordinaryBasisEntered && call == "close":
+	case d == ordinaryBasisEntered && call == 4:
 		return states[3]
 	case c.name == "in use":
 		return states[0]

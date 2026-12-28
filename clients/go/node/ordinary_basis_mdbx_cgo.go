@@ -458,7 +458,7 @@ func (h *ordinaryBasisHost) retire(headers *HeaderCandidateOwner148V1) ordinaryB
 	return ordinaryBasisEntered
 }
 
-// end bars later calls and closes the header owner on its first retirement.
+// end marks the host as retired, with final also as closed, and closes the header owner on the first of these uses.
 func (h *ordinaryBasisHost) end(final bool) {
 	h.mu.Lock()
 	first := !h.retired
