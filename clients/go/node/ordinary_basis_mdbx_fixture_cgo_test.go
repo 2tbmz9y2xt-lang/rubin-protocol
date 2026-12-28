@@ -27,7 +27,8 @@ import (
 // slice header.
 const (
 	obInventoryValue uint64 = 72
-	// obCopies is one source, one hash, three work values and four funding values.
+	// obCopies is what the host itself copies or passes by value in one use: one source, one hash, three work values and
+	// four funding values. The header owner's own work belongs to the price of the inventory.
 	obCopies  uint64 = 48 + 32 + 3*40 + 4*16
 	obJournal uint64 = 144 + 112 + 16 + 128 + 80 + 256 + 6*1024 + 144 + 24
 )
@@ -308,7 +309,7 @@ func (w *obWorld) pressured(spare uint64, run func(*mdbx.OperationAccount)) {
 	}
 }
 
-// obRequestSize is the request with the values that one use copies.
+// obRequestSize is the request with the values that the host itself copies or passes by value in one use.
 func obRequestSize() uint64 {
 	return uint64(reflect.TypeFor[ordinaryBasisRequest]().Size()) + obCopies
 }
@@ -1017,31 +1018,69 @@ func obLostSource(t *testing.T) {
 				if _, out := o.EstablishV1(obSource, nil); out != loss.reestablish {
 					t.Fatalf("second establishment: %d, want %d", out, loss.reestablish)
 				}
-				obChangedHost(t, w.host, o, shape.name == "singleton")
+				obChangedHost(t, w, loss.reestablish, shape.name == "singleton")
 			})
 		}
 	}
 }
 
-// obChangedHost refuses a replacement of the owner o, which was lost or published anew, and requires that the host still
-// takes a step, a retirement if retire is set, and its close from o.
-func obChangedHost(t *testing.T, h *ordinaryBasisHost, o *HeaderCandidateOwner148V1, retire bool) {
-	entered := 0
+// obOwnerState requires the outcome of another establishment. It separates a closed, a latched and a live header owner.
+func obOwnerState(t *testing.T, what string, o *HeaderCandidateOwner148V1, want HeaderCandidateOutcome148V1) {
+	t.Helper()
+	if _, out := o.EstablishV1(obSource, nil); out != want {
+		t.Fatalf("%s: header owner state %d, want %d", what, out, want)
+	}
+}
+
+// owns requires that the host still holds the root and both open Stores.
+func (w *obWorld) owns(what string) {
+	w.t.Helper()
+	w.policyFree(what)
+	if !w.selected.IsOpenV1() {
+		w.t.Fatalf("%s: the data Store is not open", what)
+	}
+	obRootHeld(w.t, what+" root", w.config.root)
+	obRootHeld(w.t, what+" policy directory", w.policyDir())
+	obRootHeld(w.t, what+" data writer", w.dataDir())
+}
+
+// obChangedHost offers another owner to a host whose header owner was lost or published anew. The refused calls change
+// nothing. The original owner still takes a step, a retirement if retire is set, and the close. state is the header
+// owner's state before these calls.
+func obChangedHost(t *testing.T, w *obWorld, state HeaderCandidateOutcome148V1, retire bool) {
+	h, own, other, entered := w.host, w.host.headers, hcNew(t, obLimits()), 0
 	step := func() (ordinaryBasisDisposition, error) { entered++; return ordinaryBasisEntered, nil }
-	d, err := h.admit(hcNew(t, obLimits()), step)
+	d, err := h.admit(other, step)
 	obResult(t, "replacement after the loss", d, err, ordinaryBasisWrongOrigin, nil)
 	if entered != 0 {
 		t.Fatalf("refused replacement after the loss ran its step %d times", entered)
 	}
-	d, err = h.admit(o, step)
+	if d = h.retire(other); d != ordinaryBasisWrongOrigin {
+		t.Fatalf("retirement by another owner after the loss: %d", d)
+	}
+	d, err = h.close(other)
+	obResult(t, "close by another owner after the loss", d, err, ordinaryBasisWrongOrigin, nil)
+	d, err = h.admit(own, step)
 	obResult(t, "own step after the loss", d, err, ordinaryBasisEntered, nil)
+	if entered != 1 {
+		t.Fatalf("own step after the loss ran %d times", entered)
+	}
+	obOwnerState(t, "after the refused calls", own, state)
+	w.owns("after the refused calls")
 	if retire {
-		if d = h.retire(o); d != ordinaryBasisEntered {
+		if d = h.retire(own); d != ordinaryBasisEntered {
 			t.Fatalf("retirement after the loss: %d", d)
 		}
+		obOwnerState(t, "after the retirement", own, HeaderCandidateClosed148V1)
+		w.owns("after the retirement")
 	}
-	d, err = h.close(o)
+	d, err = h.close(own)
 	obResult(t, "close after the loss", d, err, ordinaryBasisEntered, nil)
+	obOwnerState(t, "after the close", own, HeaderCandidateClosed148V1)
+	obPolicyReleased(t, w)
+	if w.selected.IsOpenV1() {
+		t.Fatal("close after the loss left the data Store open")
+	}
 	obRootFree(t, "close after the loss", h.root, h.identity)
 }
 
@@ -1391,7 +1430,7 @@ func obIdleLifetime(t *testing.T) {
 	obRetiredHost(t, w, other, r)
 }
 
-// obRetiredHost retires an idle host and then closes it. The other owner is offered to the retired and the closed host.
+// obRetiredHost retires an idle host and then closes it. The retired host refuses the other owner and changes nothing.
 func obRetiredHost(t *testing.T, w *obWorld, other *HeaderCandidateOwner148V1, r *ordinaryBasisRequest) {
 	h, own, entered := w.host, r.headers, 0
 	step := func() (ordinaryBasisDisposition, error) { entered++; return ordinaryBasisEntered, nil }
@@ -1403,13 +1442,7 @@ func obRetiredHost(t *testing.T, w *obWorld, other *HeaderCandidateOwner148V1, r
 	if current || h.headers.VersionV1() != 2 {
 		t.Fatalf("guard after retirement: current %v version %d", current, h.headers.VersionV1())
 	}
-	w.policyFree("after retirement")
-	if !w.selected.IsOpenV1() {
-		t.Fatal("retirement closed the data Store")
-	}
-	obRootHeld(t, "after retirement", w.config.root)
-	obRootHeld(t, "policy directory after retirement", w.policyDir())
-	obRootHeld(t, "data writer after retirement", w.dataDir())
+	w.owns("after retirement")
 	w.refuses("use after retirement", r, ordinaryBasisUnavailable, nil)
 	if d := h.retire(own); d != ordinaryBasisUnavailable {
 		t.Fatalf("repeated retirement: %d", d)
@@ -1421,6 +1454,12 @@ func obRetiredHost(t *testing.T, w *obWorld, other *HeaderCandidateOwner148V1, r
 	if entered != 0 {
 		t.Fatalf("refused replacement after retirement ran its step %d times", entered)
 	}
+	if d = h.retire(other); d != ordinaryBasisUnavailable {
+		t.Fatalf("retirement of a retired host by another owner: %d", d)
+	}
+	d, err = h.close(other)
+	obResult(t, "close of a retired host by another owner", d, err, ordinaryBasisWrongOrigin, nil)
+	w.owns("after the calls refused by a retired host")
 	d, err = h.close(own)
 	obResult(t, "final close", d, err, ordinaryBasisEntered, nil)
 	obPolicyReleased(t, w)
@@ -1428,14 +1467,25 @@ func obRetiredHost(t *testing.T, w *obWorld, other *HeaderCandidateOwner148V1, r
 		t.Fatal("final close after a retirement left the data Store open")
 	}
 	obRootFree(t, "after the final close", w.config.root, h.identity)
+	obClosedHost(t, w, other, own)
+}
+
+// obClosedHost repeats the calls on a closed host. The other owner stays established after the calls that offered it.
+func obClosedHost(t *testing.T, w *obWorld, other, own *HeaderCandidateOwner148V1) {
+	h, entered := w.host, 0
 	obDenied(t, "closed host", h, own, ordinaryBasisUnavailable)
-	d, err = h.admit(other, step)
+	d, err := h.admit(other, func() (ordinaryBasisDisposition, error) { entered++; return ordinaryBasisEntered, nil })
 	obResult(t, "replacement after the final close", d, err, ordinaryBasisUnavailable, nil)
 	if entered != 0 {
 		t.Fatalf("refused replacement after the final close ran its step %d times", entered)
 	}
 	_, d, err = h.bind(own, w.old, w.target)
 	obResult(t, "binding after the final close", d, err, ordinaryBasisUnavailable, nil)
+	current, release := hcGuard(t, other, 2)
+	release()
+	if !current {
+		t.Fatal("a refused call changed the other owner")
+	}
 }
 
 func obExits(t *testing.T) {

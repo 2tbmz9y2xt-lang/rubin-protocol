@@ -25,8 +25,8 @@ import (
 // Sizes on the 64-bit platforms of the build constraint.
 const (
 	// ordinaryBasisRequestBytes covers the live request: the padded identity, two owners, path, OLD state, funding, limit.
-	// It also covers what one use copies: the live source, the hash looked up, three work values (the buffer, its argument
-	// and the domain limit) and four funding values.
+	// It also covers what the host itself copies or passes by value in one use: the live source, the hash looked up, three
+	// work values (the buffer, its argument and the domain limit) and four funding values.
 	ordinaryBasisRequestBytes uint64 = 97 + 7 + 2*8 + 448 + 112 + 16 + 8 + 48 + 32 + 3*40 + 4*16
 	// ordinaryBasisInventoryBytes covers one inventory value apart from its two arrays: padded status, version, two slice
 	// headers, bytes.
