@@ -473,6 +473,75 @@ func TestDAObservationPlanHook(t *testing.T) {
 	})
 }
 
+// daProductionNames lists visible Go sources directly in the package directory.
+func daProductionNames(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
+			continue
+		}
+		if strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go") {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// requireDAProductionSelection compares build membership with independent filename roles.
+func requireDAProductionSelection(t *testing.T, ctx build.Context, dir, pkgName string, pkg *build.Package) {
+	t.Helper()
+	var ordinary, cgo, ignored []string
+	switch pkgName {
+	case "node":
+		ignored = []string{"atomic_unlink_unsupported.go", "canonical_reclamation_open_unsupported.go"}
+		if !slices.Contains(ctx.BuildTags, "rubin_da_observer") {
+			ignored = append(ignored, "da_observer_conformance.go")
+		}
+	case "consensus":
+		cgo = []string{"openssl_signer.go", "openssl_signer_conformance_fixture.go", "verify_sig_openssl.go"}
+	default:
+		t.Fatalf("unknown DA package %s", pkgName)
+	}
+	for _, name := range daProductionNames(t, dir) {
+		if slices.Contains(ignored, name) || slices.Contains(cgo, name) {
+			continue
+		}
+		if !ctx.CgoEnabled && strings.HasSuffix(name, "_mdbx_cgo.go") {
+			ignored = append(ignored, name)
+			continue
+		}
+		ordinary = append(ordinary, name)
+	}
+	label := fmt.Sprintf("%s %s/%s cgo=%v tags=%v", pkgName, ctx.GOOS, ctx.GOARCH, ctx.CgoEnabled, ctx.BuildTags)
+	requireDAFileSet(t, label, "GoFiles", pkg.GoFiles, ordinary)
+	requireDAFileSet(t, label, "CgoFiles", pkg.CgoFiles, cgo)
+	ignoredProduction := slices.DeleteFunc(slices.Clone(pkg.IgnoredGoFiles), func(name string) bool {
+		return strings.HasSuffix(name, "_test.go")
+	})
+	requireDAFileSet(t, label, "IgnoredGoFiles", ignoredProduction, ignored)
+}
+
+// requireDAFileSet identifies missing and unexpected members of a build class.
+func requireDAFileSet(t *testing.T, label, class string, got, want []string) {
+	t.Helper()
+	for _, name := range want {
+		if !slices.Contains(got, name) {
+			t.Fatalf("%s %s missing %s", label, class, name)
+		}
+	}
+	for _, name := range got {
+		if !slices.Contains(want, name) {
+			t.Fatalf("%s %s unexpected %s", label, class, name)
+		}
+	}
+}
+
 func TestDAObservationBuildSeparation(t *testing.T) {
 	if daCompleteSetMaxCount != 65536 {
 		t.Fatalf("COMPLETE_SET count bound=%d, want 65536", daCompleteSetMaxCount)
@@ -486,14 +555,9 @@ func TestDAObservationBuildSeparation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The cgo-only dormant selected-side qualifier, retention, rolling and header-candidate inventory files are the four
-	// default files a no-cgo build does not select.
-	wantGoFiles := 73
-	if build.Default.CgoEnabled {
-		wantGoFiles = 77
-	}
-	if len(defaultPkg.GoFiles) != wantGoFiles || slices.Contains(defaultPkg.GoFiles, tagged) || !slices.Contains(defaultPkg.IgnoredGoFiles, tagged) {
-		t.Fatalf("default build selects %d files, tagged file selected=%v", len(defaultPkg.GoFiles), slices.Contains(defaultPkg.GoFiles, tagged))
+	requireDAProductionSelection(t, build.Default, ".", "node", defaultPkg)
+	if slices.Contains(defaultPkg.GoFiles, tagged) || !slices.Contains(defaultPkg.IgnoredGoFiles, tagged) {
+		t.Fatalf("default build does not ignore %s", tagged)
 	}
 	if !slices.Contains(defaultPkg.GoFiles, "journal_source_export148.go") || !slices.Contains(defaultPkg.TestGoFiles, "journal_source_export148_test.go") {
 		t.Fatal("default node build omits journal path source or its test")
@@ -506,9 +570,11 @@ func TestDAObservationBuildSeparation(t *testing.T) {
 	}
 	context := build.Default
 	context.BuildTags = []string{"rubin_da_observer"}
-	if taggedPkg, err := context.ImportDir(".", 0); err != nil || !slices.Contains(taggedPkg.GoFiles, tagged) {
+	taggedPkg, err := context.ImportDir(".", 0)
+	if err != nil || !slices.Contains(taggedPkg.GoFiles, tagged) {
 		t.Fatalf("tagged build omits %s (err=%v)", tagged, err)
 	}
+	requireDAProductionSelection(t, context, ".", "node", taggedPkg)
 	// No-cgo selection is read from a clone of build.Default; the global context is never changed. With and without the
 	// fixture tag, the cgo-only selected-side owners and their ordinary and fixture tests stay unselected and ignored,
 	// and no selected no-cgo source declares an owned package-level API name (a finite name-absence observation only).
@@ -526,6 +592,9 @@ func TestDAObservationBuildSeparation(t *testing.T) {
 			pkg, err := noCgo.ImportDir(dir, 0)
 			if err != nil {
 				t.Fatalf("no-cgo %s tags=%v: %v", dir, tags, err)
+			}
+			if dir == "." {
+				requireDAProductionSelection(t, noCgo, dir, "node", pkg)
 			}
 			if dir == "." && (!slices.Contains(pkg.GoFiles, "journal_source_export148.go") || !slices.Contains(pkg.TestGoFiles, "journal_source_export148_test.go")) {
 				t.Fatalf("no-cgo node tags=%v omits journal path source or its test", tags)
@@ -567,8 +636,8 @@ func TestDAObservationBuildSeparation(t *testing.T) {
 					}
 				}
 			}
-			if dir == "." && tags == nil && (len(pkg.GoFiles) != 73 || len(pkg.CgoFiles) != 0 || slices.Contains(pkg.GoFiles, tagged) || !slices.Contains(pkg.IgnoredGoFiles, tagged)) {
-				t.Fatalf("no-cgo node selects Go:%d Cgo:%d, observer selected=%v", len(pkg.GoFiles), len(pkg.CgoFiles), slices.Contains(pkg.GoFiles, tagged))
+			if dir == "." && (len(pkg.CgoFiles) != 0 || slices.Contains(pkg.GoFiles, tagged) || !slices.Contains(pkg.IgnoredGoFiles, tagged)) {
+				t.Fatalf("no-cgo node tags=%v selects Cgo=%v, observer selected=%v", tags, pkg.CgoFiles, slices.Contains(pkg.GoFiles, tagged))
 			}
 		}
 	}

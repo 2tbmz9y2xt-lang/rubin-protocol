@@ -1,3 +1,5 @@
+import json
+import os
 import subprocess
 import unittest
 from pathlib import Path
@@ -71,14 +73,34 @@ class FormalRelevanceTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assert_jobs(path, *expected)
 
+    def assert_no_direct_source_loss(self, indexed: set[str]):
+        event = os.environ.get("GITHUB_EVENT_NAME")
+        if event not in ("pull_request", "push"):
+            return
+        payload = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
+        base = payload["pull_request"]["base"]["sha"] if event == "pull_request" else payload["before"]
+        self.assertRegex(base, r"\A[0-9a-fA-F]{40}\Z")
+        commit = subprocess.check_output(
+            ["git", "rev-parse", "--verify", f"{base}^{{commit}}"], text=True
+        ).strip()
+        self.assertEqual(commit, base.lower(), "event base is not a commit")
+        tree = subprocess.check_output(
+            ["git", "ls-tree", "-rz", "--name-only", f"{commit}:clients/go/consensus"]
+        )
+        previous = {
+            name for name in tree.split(b"\0")
+            if b"/" not in name and name.endswith(b".go") and not name.endswith(b"_test.go")
+        }
+        self.assertGreaterEqual(
+            len(indexed), len(previous), f"direct consensus Go source loss from {commit}"
+        )
+
     def test_tracked_inventory_counts(self):
-        paths = subprocess.run(
-            ["git", "ls-files"], check=True, stdout=subprocess.PIPE, text=True
-        ).stdout.splitlines()
+        paths = set(subprocess.check_output(["git", "ls-files", "-z"]).decode().split("\0"))
+        paths.discard("")
         choice_model = "rubin-formal/RubinFormal/ForkChoiceJournalDecision.lean"
         self.assertIn(choice_model, paths)
         self.assert_jobs(choice_model, True, True)
-        # This module accounts for one extra path in each of the four totals.
         paths.remove(choice_model)
         formal = {path for path in paths if subject.is_formal_input(path)}
         refinement = {path for path in paths if subject.is_refinement_input(path)}
@@ -86,9 +108,19 @@ class FormalRelevanceTests(unittest.TestCase):
         self.assertIn(state_model, formal)
         self.assertIn(state_model, refinement)
         self.assert_jobs(state_model, True, True)
+        direct = {
+            path for path in paths
+            if path.rpartition("/")[0] == "clients/go/consensus" and path.endswith(".go")
+        }
+        production = {path for path in direct if not path.endswith("_test.go")}
+        self.assertSetEqual(formal & direct, production, "formal direct consensus Go paths")
+        self.assertSetEqual(refinement & direct, production, "refinement direct consensus Go paths")
+        self.assert_no_direct_source_loss(production)
+        formal -= production
+        refinement -= production
         self.assertEqual(
             (len(formal), len(refinement), len(formal & refinement), len(formal | refinement)),
-            (463, 386, 371, 478),
+            (356, 279, 264, 371),
         )
 
     def test_every_exact_input_uses_its_job_profile(self):
