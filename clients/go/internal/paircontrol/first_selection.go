@@ -6,8 +6,8 @@ import "context"
 // pair at sequence one. Identity and pair shape, including CURRENT 1 and LAG 2, are checked
 // before context, contention and owner state. A sequence other than zero is stale, a
 // different installation is an identity refusal, and another selector is refused.
-// Known results survive an accompanying error, and a latched result is returned unchanged.
-// The pair is stored as given, without qualifying the native database it names.
+// Known results survive an accompanying error, and an open owner returns a latched result
+// unchanged. The pair is stored as given, without qualifying the native database it names.
 func (s *Store) SelectFirstV1(ctx context.Context, expected IdentityV1, binding PairBindingV1) (ResultV1, error) {
 	q := changeV1{op: "select_first"}
 	if err := firstRequestV1(expected, &binding); err != nil {

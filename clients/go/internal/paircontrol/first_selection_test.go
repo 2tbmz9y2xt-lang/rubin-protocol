@@ -25,6 +25,7 @@ func TestPairFirstSelectionV1(t *testing.T) {
 	t.Run("codec_generations", testFirstCodecGenerations)
 	t.Run("recoverable_admission", testFirstRecoverableAdmission)
 	t.Run("closed_admission", testFirstClosedAdmission)
+	t.Run("closed_latched_admission", testFirstClosedLatchedAdmission)
 	t.Run("stale_before_identity", testFirstStaleBeforeIdentity)
 	t.Run("identity", testFirstIdentity)
 	t.Run("other_selector", testFirstOtherSelector)
@@ -73,6 +74,36 @@ func created(t *testing.T, id IdentityV1) (*Store, *observedFS, string) {
 
 func selectInitial(s *Store) (ResultV1, error) {
 	return s.SelectFirstV1(context.Background(), controlledIdentity(), initialPair())
+}
+
+// holdMutex takes a free owner mutex and returns its single release.
+func holdMutex(t *testing.T, s *Store) func() {
+	t.Helper()
+	if !s.mu.TryLock() {
+		t.Fatal("owner mutex is not free")
+	}
+	release := sync.OnceFunc(s.mu.Unlock)
+	t.Cleanup(release)
+	return release
+}
+
+// joinSelection runs one selection on its own goroutine and bounds the wait for its result.
+// Cleanup calls release before joining a selection that is still waiting.
+func joinSelection(t *testing.T, release func(), call func() (ResultV1, error)) (ResultV1, error) {
+	t.Helper()
+	finished := make(chan struct{})
+	var r ResultV1
+	var err error
+	go func() {
+		defer close(finished)
+		r, err = call()
+	}()
+	t.Cleanup(func() {
+		release()
+		await(t, finished)
+	})
+	await(t, finished)
+	return r, err
 }
 
 // sameError compares two exact error values, including nil, without unwrapping either.
@@ -339,10 +370,10 @@ func testFirstRecoverableAdmission(t *testing.T) {
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
 			s, o, _ := created(t, controlledIdentity())
-			s.mu.Lock()
-			release := sync.OnceFunc(s.mu.Unlock)
-			defer release()
-			r, err := s.SelectFirstV1(row.ctx, controlledIdentity(), initialPair())
+			release := holdMutex(t, s)
+			r, err := joinSelection(t, release, func() (ResultV1, error) {
+				return s.SelectFirstV1(row.ctx, controlledIdentity(), initialPair())
+			})
 			release()
 			wantRefusal(t, r, err, row.code, ResultV1{}, row.cause)
 			wantEvents(t, o, 0)
@@ -370,6 +401,24 @@ func testFirstClosedAdmission(t *testing.T) {
 	if !bytes.Equal(diskBytes(t, dir), fixtureBytes(unselected(controlledIdentity()))) {
 		t.Fatal("closed refusal changed durable bytes")
 	}
+}
+
+// testFirstClosedLatchedAdmission closes an owner that is also latched and no longer at zero.
+func testFirstClosedLatchedAdmission(t *testing.T) {
+	s, o, _ := created(t, controlledIdentity())
+	cause := errors.New("directory close")
+	o.add(faultAt{"close:dir", 2, cause, false})
+	r, err := selectInitial(s)
+	wantCauses(t, wantDirect(t, r, err, "postcommit_new", ResultV1{2, 1, true}), cause)
+	require(t, s.CloseV1())
+	n := len(o.events)
+	release := holdMutex(t, s)
+	r, err = joinSelection(t, release, func() (ResultV1, error) { return selectInitial(s) })
+	wantRefusal(t, r, err, "busy", ResultV1{}, nil)
+	release()
+	r, err = selectInitial(s)
+	wantRefusal(t, r, err, "closed", ResultV1{}, nil)
+	wantEvents(t, o, n)
 }
 
 func testFirstStaleBeforeIdentity(t *testing.T) {
@@ -734,11 +783,11 @@ func testFirstRecoveryAfterRefusal(t *testing.T) {
 			}
 			release := func() {}
 			if row.name == "busy" {
-				s.mu.Lock()
-				release = sync.OnceFunc(s.mu.Unlock)
+				release = holdMutex(t, s)
 			}
-			defer func() { release() }()
-			r, err := s.SelectFirstV1(row.ctx, id, initialPair())
+			r, err := joinSelection(t, release, func() (ResultV1, error) {
+				return s.SelectFirstV1(row.ctx, id, initialPair())
+			})
 			release()
 			wantRefusal(t, r, err, row.code, row.result, cause)
 			wantEvents(t, o, n)
@@ -777,7 +826,7 @@ func testFirstContention(t *testing.T) {
 		t.Fatal("admitted context is not canceled")
 	}
 	n := len(o.events)
-	r, err := selectInitial(s)
+	r, err := joinSelection(t, resume, func() (ResultV1, error) { return selectInitial(s) })
 	wantRefusal(t, r, err, "busy", ResultV1{}, nil)
 	wantEvents(t, o, n)
 	resume()
@@ -883,11 +932,7 @@ func refusedDecisionRows() []decisionRow {
 	unknown := outcome{code: "unresolved", result: ResultV1{3, 0, true}}
 	stale := outcome{code: "stale", result: ResultV1{1, 1, false}}
 	return []decisionRow{
-		{"busy", root, func(t *testing.T, s *Store, _ *observedFS) *ErrorV1 {
-			s.mu.Lock()
-			t.Cleanup(s.mu.Unlock)
-			return nil
-		}, busy, busy},
+		{"busy", root, nil, busy, busy},
 		{"closed", root, func(t *testing.T, s *Store, _ *observedFS) *ErrorV1 {
 			require(t, s.CloseV1())
 			return nil
@@ -946,7 +991,8 @@ func testFirstContextDecision(t *testing.T) {
 	}
 }
 
-// checkContextDecision takes the original error of an owner that is already blocked.
+// checkContextDecision takes the original error of an owner that is already blocked and holds
+// the owner mutex through both calls of a busy row.
 func checkContextDecision(t *testing.T, s *Store, row decisionRow, retained *ErrorV1) {
 	t.Helper()
 	ctx, id := newExpiringContext(), controlledIdentity()
@@ -954,7 +1000,11 @@ func checkContextDecision(t *testing.T, s *Store, row decisionRow, retained *Err
 	if retained != nil {
 		row.first.cause = retained
 	}
-	r, err := s.SelectFirstV1(ctx, id, initialPair())
+	release := func() {}
+	if row.first.code == "busy" {
+		release = holdMutex(t, s)
+	}
+	r, err := joinSelection(t, release, func() (ResultV1, error) { return s.SelectFirstV1(ctx, id, initialPair()) })
 	e := wantOutcome(t, r, err, row.first)
 	if !ctx.ended {
 		t.Fatal("selection did not check its context")
@@ -965,6 +1015,6 @@ func checkContextDecision(t *testing.T, s *Store, row decisionRow, retained *Err
 	if row.next.code == "unresolved" {
 		row.next.cause = retained
 	}
-	r, err = selectInitial(s)
+	r, err = joinSelection(t, release, func() (ResultV1, error) { return selectInitial(s) })
 	_ = wantOutcome(t, r, err, row.next)
 }
