@@ -2308,7 +2308,8 @@ func assertCompleteInvalidOwnershipView(t *testing.T, w *historyTestWorld, view 
 
 func testCompleteOwnershipConstructorRefusals(t *testing.T, w *historyTestWorld) {
 	r := newCompleteRun(w, 1_448)
-	_ = r.plan(t, nil, func(in *historyInput, _ *imageHistoryScope) error {
+	var ran bool
+	err := r.plan(t, nil, func(in *historyInput, _ *imageHistoryScope) error {
 		badDest := in.ExpectedOriginal.Destination
 		badDest.TargetCurrentID = 0
 		check := func(reader *mdbx.Reader, attempt any, dest ImageDestinationV1, hdr, ev []ImageCompleteOwnershipDutyV1) {
@@ -2323,21 +2324,26 @@ func testCompleteOwnershipConstructorRefusals(t *testing.T, w *historyTestWorld)
 		check(in.Reader, in.Attempt, d, []ImageCompleteOwnershipDutyV1{{Digest: w.facts[0].Hash}}, nil)
 		check(in.Reader, in.Attempt, d, []ImageCompleteOwnershipDutyV1{{Digest: w.facts[0].Hash, Owner: (*int)(nil)}}, nil)
 		check(in.Reader, in.Attempt, d, nil, []ImageCompleteOwnershipDutyV1{{Digest: w.facts[0].Hash, Owner: []int{1}}})
+		ran = true
 		return nil
 	})
+	logicalMDBXAssert(t, err == nil && ran, "ownership constructor refusals plan: err=%v ran=%t", err, ran)
 }
 
 func testCompleteInvalidPlanRequest(t *testing.T, w *historyTestWorld) {
 	t.Run("nil_request", func(t *testing.T) {
 		r := newCompleteRun(w, 1_448)
-		_ = r.plan(t, nil, func(_ *historyInput, _ *imageHistoryScope) error {
+		var ran bool
+		err := r.plan(t, nil, func(_ *historyInput, _ *imageHistoryScope) error {
 			beforeSpent, beforeCalls := r.alias.Spent(), len(r.calls)
 			pub, failure, err := PlanImageCompleteMDBX(r, nil)
 			logicalMDBXAssert(t, reflect.DeepEqual(pub, mdbx.TreeImagePublicationV1{}), "nil request returned %+v", pub)
 			assertHistoryStopped(t, failure, err, imageHistoryRow{}, imageHistoryInvalidInput, nil)
 			logicalMDBXAssert(t, allImageChecks(r.alias.Spent() == beforeSpent, len(r.calls) == beforeCalls, len(r.grown) == 0), "nil request spent or called")
+			ran = true
 			return nil
 		})
+		logicalMDBXAssert(t, err == nil && ran, "nil request plan: err=%v ran=%t", err, ran)
 	})
 	for _, tc := range []struct {
 		name string
