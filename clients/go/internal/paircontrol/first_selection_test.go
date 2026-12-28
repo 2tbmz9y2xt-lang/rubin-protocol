@@ -713,17 +713,22 @@ func testFirstRecoveryAfterRefusal(t *testing.T) {
 		name, root, code string
 		ctx              context.Context
 		result           ResultV1
+		cause            error
 	}{
-		{"shape", "relative", "refused", context.Background(), ResultV1{}},
-		{"nil_context", chosen.Identity.DatabaseRoot, "refused", nil, ResultV1{}},
-		{"canceled", chosen.Identity.DatabaseRoot, "precommit", canceled.ctx, ResultV1{}},
-		{"busy", chosen.Identity.DatabaseRoot, "busy", context.Background(), ResultV1{}},
-		{"unresolved", chosen.Identity.DatabaseRoot, "unresolved", context.Background(), ResultV1{3, 0, true}},
+		{"shape", "relative", "refused", context.Background(), ResultV1{}, errShapeV1},
+		{"nil_context", chosen.Identity.DatabaseRoot, "refused", nil, ResultV1{}, errShapeV1},
+		{"canceled", chosen.Identity.DatabaseRoot, "precommit", canceled.ctx, ResultV1{}, canceled.err},
+		{"busy", chosen.Identity.DatabaseRoot, "busy", context.Background(), ResultV1{}, nil},
+		{"unresolved", chosen.Identity.DatabaseRoot, "unresolved", context.Background(), ResultV1{3, 0, true}, nil},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			s, o, dir, original := loseAcknowledgement(t)
 			n, id := len(o.events), controlledIdentity()
 			id.DatabaseRoot = row.root
+			cause := row.cause
+			if row.name == "unresolved" {
+				cause = original
+			}
 			release := func() {}
 			if row.name == "busy" {
 				s.mu.Lock()
@@ -732,7 +737,7 @@ func testFirstRecoveryAfterRefusal(t *testing.T) {
 			defer func() { release() }()
 			r, err := s.SelectFirstV1(row.ctx, id, initialPair())
 			release()
-			wantDirect(t, r, err, row.code, row.result)
+			wantRefusal(t, r, err, row.code, row.result, cause)
 			wantEvents(t, o, n)
 			r, err = s.RecoverV1()
 			e := wantLocal(t, r, err, "recover", "postcommit_new", ResultV1{2, 1, true})
@@ -805,100 +810,147 @@ func (c *expiringContext) Done() <-chan struct{} { return c.done }
 
 func (c *expiringContext) Deadline() (time.Time, bool) { return time.Unix(0, 0), c.ended }
 
-// decisionRow gives the result under an expiring context and then under a live one.
-type decisionRow struct {
-	name, root string
-	prepare    func(*testing.T, *Store, *observedFS)
-	code       string
-	result     ResultV1
-	nextCode   string
-	nextResult ResultV1
+// outcome is one expected selection result. An empty code is success, and joined file
+// failures are compared by ordered leaves instead of direct identity.
+type outcome struct {
+	code   string
+	result ResultV1
+	cause  error
+	joined bool
 }
 
-func armOne(event string, nth int, cause error) func(*testing.T, *Store, *observedFS) {
-	return func(_ *testing.T, _ *Store, o *observedFS) { o.add(faultAt{event, nth, cause, false}) }
+// decisionRow gives the outcome under an expiring context and then under a live one.
+// An unresolved next outcome carries the retained original error as its direct cause.
+type decisionRow struct {
+	name, root  string
+	prepare     func(*testing.T, *Store, *observedFS) *ErrorV1
+	first, next outcome
+}
+
+func armOne(event string, cause error, nth int) func(*testing.T, *Store, *observedFS) *ErrorV1 {
+	return func(_ *testing.T, _ *Store, o *observedFS) *ErrorV1 {
+		o.add(faultAt{event, nth, cause, false})
+		return nil
+	}
 }
 
 func admittedDecisionRows() []decisionRow {
 	const root = "/private/controlled"
 	cause := errors.New("file fault")
+	selection := outcome{result: ResultV1{2, 1, false}}
+	stale := outcome{code: "stale", result: ResultV1{1, 1, false}}
+	identityRefusal := outcome{code: "identity", result: ResultV1{1, 0, false}, cause: errShapeV1}
+	integrity := outcome{code: "integrity", result: ResultV1{1, 0, false}, cause: errShapeV1}
+	unknown := outcome{code: "unresolved", result: ResultV1{3, 0, true}}
+	truncate := func(_ *testing.T, s *Store, _ *observedFS) *ErrorV1 {
+		s.image = bytes.Clone(s.image[:len(s.image)-1])
+		return nil
+	}
 	return []decisionRow{
-		{"published", root, nil, "", ResultV1{2, 1, false}, "stale", ResultV1{1, 1, false}},
-		{"identity", "/private/other", nil, "identity", ResultV1{1, 0, false}, "", ResultV1{2, 1, false}},
-		{"integrity", root, func(_ *testing.T, s *Store, _ *observedFS) {
-			s.image = bytes.Clone(s.image[:len(s.image)-1])
-		}, "integrity", ResultV1{1, 0, false}, "integrity", ResultV1{1, 0, false}},
-		{"write_failure", root, armOne("write:outer-control.scratch", 1, cause), "precommit", ResultV1{1, 0, false}, "", ResultV1{2, 1, false}},
-		{"publication_directory_close", root, armOne("close:dir", 2, cause), "postcommit_new", ResultV1{2, 1, true}, "unresolved", ResultV1{2, 1, true}},
-		{"rename_eio", root, armOne("rename", 1, syscall.EIO), "unresolved", ResultV1{3, 0, true}, "unresolved", ResultV1{3, 0, true}},
-		{"lost_acknowledgement", root, armOne("ack", 1, cause), "unresolved", ResultV1{3, 0, true}, "unresolved", ResultV1{3, 0, true}},
+		{"published", root, nil, selection, stale},
+		{"identity", "/private/other", nil, identityRefusal, selection},
+		{"integrity", root, truncate, integrity, integrity},
+		{"write_failure", root, armOne("write:outer-control.scratch", cause, 1),
+			outcome{"precommit", ResultV1{1, 0, false}, cause, true}, selection},
+		{"publication_directory_close", root, armOne("close:dir", cause, 2),
+			outcome{"postcommit_new", ResultV1{2, 1, true}, cause, true},
+			outcome{code: "unresolved", result: ResultV1{2, 1, true}}},
+		{"rename_eio", root, armOne("rename", syscall.EIO, 1),
+			outcome{"unresolved", ResultV1{3, 0, true}, syscall.EIO, true}, unknown},
+		{"lost_acknowledgement", root, armOne("ack", cause, 1),
+			outcome{"unresolved", ResultV1{3, 0, true}, cause, false}, unknown},
 	}
 }
 
 // refusedDecisionRows end after the context check but before the lock is transferred.
 func refusedDecisionRows() []decisionRow {
 	const root = "/private/controlled"
+	busy, closed := outcome{code: "busy"}, outcome{code: "closed"}
+	unknown := outcome{code: "unresolved", result: ResultV1{3, 0, true}}
+	stale := outcome{code: "stale", result: ResultV1{1, 1, false}}
 	return []decisionRow{
-		{"busy", root, func(t *testing.T, s *Store, _ *observedFS) {
+		{"busy", root, func(t *testing.T, s *Store, _ *observedFS) *ErrorV1 {
 			s.mu.Lock()
 			t.Cleanup(s.mu.Unlock)
-		}, "busy", ResultV1{}, "busy", ResultV1{}},
-		{"closed", root, func(t *testing.T, s *Store, _ *observedFS) {
+			return nil
+		}, busy, busy},
+		{"closed", root, func(t *testing.T, s *Store, _ *observedFS) *ErrorV1 {
 			require(t, s.CloseV1())
-		}, "closed", ResultV1{}, "closed", ResultV1{}},
-		{"blocked", root, func(t *testing.T, s *Store, o *observedFS) {
+			return nil
+		}, closed, closed},
+		{"blocked", root, func(t *testing.T, s *Store, o *observedFS) *ErrorV1 {
 			o.add(faultAt{"rename", 1, syscall.EIO, false})
 			r, err := selectInitial(s)
-			wantDirect(t, r, err, "unresolved", ResultV1{3, 0, true})
-		}, "unresolved", ResultV1{3, 0, true}, "unresolved", ResultV1{3, 0, true}},
-		{"stale", root, func(t *testing.T, s *Store, _ *observedFS) {
+			e := wantDirect(t, r, err, "unresolved", ResultV1{3, 0, true})
+			wantCauses(t, e, syscall.EIO)
+			return e
+		}, unknown, unknown},
+		{"stale", root, func(t *testing.T, s *Store, _ *observedFS) *ErrorV1 {
 			r, err := selectInitial(s)
 			wantResult(t, r, err, ResultV1{2, 1, false}, "first selection")
-		}, "stale", ResultV1{1, 1, false}, "stale", ResultV1{1, 1, false}},
+			return nil
+		}, stale, stale},
 	}
 }
 
-// wantOutcome accepts an empty code as success and rejects a cancellation leaf.
-func wantOutcome(t *testing.T, r ResultV1, err error, code string, want ResultV1) {
+// wantOutcome compares the complete outcome and rejects a cancellation leaf.
+func wantOutcome(t *testing.T, r ResultV1, err error, want outcome) *ErrorV1 {
 	t.Helper()
-	if code == "" {
-		wantResult(t, r, err, want, "selection")
-		return
+	if want.code == "" {
+		wantResult(t, r, err, want.result, "selection")
+		return nil
 	}
-	wantDirect(t, r, err, code, want)
+	e := wantDirect(t, r, err, want.code, want.result)
 	if errors.Is(err, context.Canceled) {
 		t.Fatal("result carries a cancellation observed after the context check")
 	}
+	if want.joined {
+		wantCauses(t, e, want.cause)
+	} else if e.Cause != want.cause {
+		t.Fatalf("cause %T %v; want %T %v", e.Cause, e.Cause, want.cause, want.cause)
+	}
+	return e
 }
 
 func testFirstContextDecision(t *testing.T) {
 	for _, row := range slices.Concat(admittedDecisionRows(), refusedDecisionRows()) {
 		t.Run(row.name, func(t *testing.T) {
 			s, o, _ := created(t, controlledIdentity())
+			var retained *ErrorV1
 			if row.prepare != nil {
-				row.prepare(t, s, o)
+				retained = row.prepare(t, s, o)
 			}
-			checkContextDecision(t, s, row)
+			checkContextDecision(t, s, row, retained)
 		})
 	}
 	for _, record := range []RecordV1{selectedAtZero(), retiredAtZero()} {
 		t.Run(fmt.Sprintf("selector_%d", record.Selector), func(t *testing.T) {
 			s, _ := existing(t, record)
-			old := ResultV1{1, 0, false}
-			checkContextDecision(t, s, decisionRow{root: record.Identity.DatabaseRoot, code: "refused", result: old, nextCode: "refused", nextResult: old})
+			refused := outcome{code: "refused", result: ResultV1{1, 0, false}, cause: errShapeV1}
+			checkContextDecision(t, s, decisionRow{root: record.Identity.DatabaseRoot, first: refused, next: refused}, nil)
 		})
 	}
 }
 
-func checkContextDecision(t *testing.T, s *Store, row decisionRow) {
+// checkContextDecision takes the original error of an owner that is already blocked.
+func checkContextDecision(t *testing.T, s *Store, row decisionRow, retained *ErrorV1) {
 	t.Helper()
 	ctx, id := newExpiringContext(), controlledIdentity()
 	id.DatabaseRoot = row.root
+	if retained != nil {
+		row.first.cause = retained
+	}
 	r, err := s.SelectFirstV1(ctx, id, initialPair())
-	wantOutcome(t, r, err, row.code, row.result)
+	e := wantOutcome(t, r, err, row.first)
 	if !ctx.ended {
 		t.Fatal("selection did not check its context")
 	}
+	if retained == nil {
+		retained = e
+	}
+	if row.next.code == "unresolved" {
+		row.next.cause = retained
+	}
 	r, err = selectInitial(s)
-	wantOutcome(t, r, err, row.nextCode, row.nextResult)
+	wantOutcome(t, r, err, row.next)
 }
