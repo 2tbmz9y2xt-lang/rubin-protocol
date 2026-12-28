@@ -31,6 +31,7 @@ func TestPairFirstSelectionV1(t *testing.T) {
 	t.Run("other_selector", testFirstOtherSelector)
 	t.Run("unselected_at_one", testFirstUnselectedAtOne)
 	t.Run("damaged_image", testFirstDamagedImage)
+	t.Run("damaged_image_priority", testFirstDamagedImagePriority)
 	t.Run("clean_write_failure", testFirstCleanWriteFailure)
 	t.Run("latched", testFirstLatched)
 	t.Run("lost_acknowledgement", testFirstLostAcknowledgement)
@@ -170,13 +171,15 @@ func wantOnePublication(t *testing.T, o *observedFS, dir string) {
 	wantLeaf(t, dir, "outer-control.scratch", false)
 }
 
-func wantReopened(t *testing.T, s *Store, dir string, want RecordV1) {
+// wantReopened closes the owner and returns the strictly reopened one with the exact record.
+func wantReopened(t *testing.T, s *Store, dir string, want RecordV1) *Store {
 	t.Helper()
 	require(t, s.CloseV1())
 	fresh, err := OpenV1(dir, want.Identity)
 	require(t, err)
 	t.Cleanup(func() { require(t, fresh.CloseV1()) })
 	wantRecord(t, fresh, want)
+	return fresh
 }
 
 func testFirstPublication(t *testing.T) {
@@ -549,6 +552,29 @@ func testFirstDamagedImage(t *testing.T) {
 	})
 }
 
+// testFirstDamagedImagePriority combines a truncated owned image with one neighboring refusal.
+func testFirstDamagedImagePriority(t *testing.T) {
+	t.Run("before_identity", func(t *testing.T) {
+		s, o, _ := created(t, controlledIdentity())
+		s.image = bytes.Clone(s.image[:len(s.image)-1])
+		other := controlledIdentity()
+		other.InstallationID[1] = 1
+		r, err := s.SelectFirstV1(context.Background(), other, initialPair())
+		wantRefusal(t, r, err, "integrity", ResultV1{1, 0, false}, errShapeV1)
+		wantEvents(t, o, 0)
+	})
+	t.Run("after_stale", func(t *testing.T) {
+		s, o, _ := created(t, controlledIdentity())
+		r, err := selectInitial(s)
+		wantResult(t, r, err, ResultV1{2, 1, false}, "first selection")
+		n := len(o.events)
+		s.image = bytes.Clone(s.image[:len(s.image)-1])
+		r, err = selectInitial(s)
+		wantRefusal(t, r, err, "stale", ResultV1{1, 1, false}, nil)
+		wantEvents(t, o, n)
+	})
+}
+
 func testFirstCleanWriteFailure(t *testing.T) {
 	for _, next := range []string{"retry", "reopen"} {
 		t.Run(next, func(t *testing.T) {
@@ -564,7 +590,10 @@ func testFirstCleanWriteFailure(t *testing.T) {
 				wantResult(t, r, err, ResultV1{2, 1, false}, "retry after clean write failure")
 				wantRecord(t, s, firstSelected(controlledIdentity(), initialPair()))
 			} else {
-				wantReopened(t, s, dir, unselected(controlledIdentity()))
+				fresh := wantReopened(t, s, dir, unselected(controlledIdentity()))
+				r, err = selectInitial(fresh)
+				wantResult(t, r, err, ResultV1{2, 1, false}, "selection after reopen")
+				wantRecord(t, fresh, firstSelected(controlledIdentity(), initialPair()))
 			}
 			wantConsumed(t, o)
 			wantLeaf(t, dir, "outer-control.pending", false)
