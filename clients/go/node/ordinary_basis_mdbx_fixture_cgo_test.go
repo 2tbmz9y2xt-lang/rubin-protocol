@@ -27,7 +27,9 @@ import (
 // slice header.
 const (
 	obInventoryValue uint64 = 72
-	obJournal        uint64 = 144 + 112 + 16 + 128 + 80 + 256 + 6*1024 + 144 + 24
+	// obCopies is one source, three work values and four funding values.
+	obCopies  uint64 = 48 + 3*40 + 4*16
+	obJournal uint64 = 144 + 112 + 16 + 128 + 80 + 256 + 6*1024 + 144 + 24
 )
 
 type obJournalSetup func(dir string, id policycontrol.Identity) *policycontrol.Store
@@ -306,7 +308,10 @@ func (w *obWorld) pressured(spare uint64, run func(*mdbx.OperationAccount)) {
 	}
 }
 
-func obRequestSize() uint64 { return uint64(reflect.TypeFor[ordinaryBasisRequest]().Size()) }
+// obRequestSize is the request with the values that one use copies.
+func obRequestSize() uint64 {
+	return uint64(reflect.TypeFor[ordinaryBasisRequest]().Size()) + obCopies
+}
 
 // obPaid is one use with spare bytes left in its operation.
 type obPaid struct {
@@ -354,30 +359,44 @@ func (w *obWorld) paidRefusal(c obPaid) {
 	}
 }
 
+// obPart is a number of values of one real type with their listed size.
+type obPart struct {
+	name        string
+	count, size uint64
+	typ         reflect.Type
+}
+
+// obPartsSize compares the listed sizes with their real types and returns the sum of the real sizes.
+func obPartsSize(t *testing.T, parts []obPart) (sum uint64) {
+	t.Helper()
+	for _, c := range parts {
+		size := uint64(c.typ.Size())
+		if size != c.size {
+			t.Fatalf("%s: size %d, want %d", c.name, size, c.size)
+		}
+		sum += c.count * size
+	}
+	return sum
+}
+
 // obChargeSizes compares the listed parts, the test's own charges and the production charges with the real types.
 func obChargeSizes(t *testing.T) {
-	journal := uint64(policycontrol.MaxIntentBytes + 6*policycontrol.MaxFieldBytes)
-	for _, c := range []struct {
-		name        string
-		count, size uint64
-		typ         reflect.Type
-	}{
+	copies := obPartsSize(t, []obPart{
+		{"live source", 1, 48, reflect.TypeFor[ordinaryBasisSource]()},
+		{"work buffer, argument and domain limit", 3, 40, reflect.TypeOf(mdbx.TreeEndpointV1{}.CumulativeChainwork)},
+		{"funding", 4, 16, reflect.TypeFor[ordinaryBasisFunding]()},
+	})
+	journal := policycontrol.MaxIntentBytes + 6*policycontrol.MaxFieldBytes + obPartsSize(t, []obPart{
 		{"View and its callback copy", 2, 144, reflect.TypeFor[policycontrol.View]()},
 		{"Receipt", 1, 112, reflect.TypeFor[policycontrol.Receipt]()},
 		{"Cursors", 1, 16, reflect.TypeFor[policycontrol.Cursors]()},
 		{"Incident", 1, 128, reflect.TypeFor[policycontrol.Incident]()},
 		{"Admission", 1, 80, reflect.TypeFor[policycontrol.Admission]()},
 		{"Membership slice header", 1, 24, reflect.TypeFor[[]policycontrol.Row]()},
-	} {
-		size := uint64(c.typ.Size())
-		if size != c.size {
-			t.Fatalf("%s: size %d, want %d", c.name, size, c.size)
-		}
-		journal += c.count * size
-	}
+	})
 	inventory := uint64(reflect.TypeFor[consensus.HeaderCandidateInventory148V1]().Size())
-	if inventory != obInventoryValue || journal != obJournal {
-		t.Fatalf("real inventory %d journal %d, want %d and %d", inventory, journal, obInventoryValue, obJournal)
+	if copies != obCopies || inventory != obInventoryValue || journal != obJournal {
+		t.Fatalf("real copies %d inventory %d journal %d, want %d, %d and %d", copies, inventory, journal, obCopies, obInventoryValue, obJournal)
 	}
 	if ordinaryBasisRequestBytes != obRequestSize() {
 		t.Fatalf("request charge %d, want %d", ordinaryBasisRequestBytes, obRequestSize())
@@ -997,6 +1016,8 @@ func obLostSource(t *testing.T) {
 				if _, out := o.EstablishV1(obSource, nil); out != loss.reestablish {
 					t.Fatalf("second establishment: %d, want %d", out, loss.reestablish)
 				}
+				d, err = w.host.admit(hcNew(t, obLimits()), func() (ordinaryBasisDisposition, error) { return ordinaryBasisEntered, nil })
+				obResult(t, "replacement after the loss", d, err, ordinaryBasisWrongOrigin, nil)
 			})
 		}
 	}
@@ -1358,6 +1379,7 @@ func obIdleLifetime(t *testing.T) {
 	}
 	obRootHeld(t, "after retirement", w.config.root)
 	obRootHeld(t, "policy directory after retirement", w.policyDir())
+	obRootHeld(t, "data writer after retirement", w.dataDir())
 	w.refuses("use after retirement", r, ordinaryBasisUnavailable, nil)
 	if d := h.retire(h.headers); d != ordinaryBasisUnavailable {
 		t.Fatalf("repeated retirement: %d", d)
@@ -1372,6 +1394,10 @@ func obIdleLifetime(t *testing.T) {
 	}
 	obRootFree(t, "after the final close", w.config.root, h.identity)
 	obDenied(t, "closed host", h, h.headers, ordinaryBasisUnavailable)
+	d, err = h.admit(other, func() (ordinaryBasisDisposition, error) { return ordinaryBasisEntered, nil })
+	obResult(t, "replacement after the final close", d, err, ordinaryBasisUnavailable, nil)
+	_, d, err = h.bind(h.headers, w.old, w.target)
+	obResult(t, "binding after the final close", d, err, ordinaryBasisUnavailable, nil)
 }
 
 func obExits(t *testing.T) {
@@ -1760,6 +1786,9 @@ func obCleanupOrder(t *testing.T) {
 	w.establish(obSingleton(w)...)
 	_, view := w.endView(0)
 	obSame(t, "clean View", view, nil)
+	obRootHeld(t, "before the close", w.config.root)
+	obRootHeld(t, "policy directory before the close", w.policyDir())
+	obRootHeld(t, "data writer before the close", w.dataDir())
 	var d ordinaryBasisDisposition
 	var err error
 	done := make(chan struct{})

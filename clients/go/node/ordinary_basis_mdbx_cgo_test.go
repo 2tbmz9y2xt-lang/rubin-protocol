@@ -124,6 +124,9 @@ func (w *obWorld) admitted(what string, run func() error) {
 
 func (w *obWorld) policyDir() string { return filepath.Join(w.config.root, "policy") }
 
+// dataDir is the directory whose lock holds the writer of the data Store.
+func (w *obWorld) dataDir() string { return filepath.Join(w.config.root, "data") }
+
 // openPolicy creates the policy Store, or lets prepare return the Store of an already created journal.
 func (w *obWorld) openPolicy(prepare func(dir string, id policycontrol.Identity) *policycontrol.Store) {
 	w.t.Helper()
@@ -152,7 +155,7 @@ func obConfig() mdbx.ConfigV1 {
 }
 
 func (w *obWorld) createData() (*mdbx.Store, error) {
-	store, err := mdbx.CreateTreeV1(filepath.Join(w.config.root, "data"), obConfig(), obDatabase)
+	store, err := mdbx.CreateTreeV1(w.dataDir(), obConfig(), obDatabase)
 	w.selected = store
 	return store, err
 }
