@@ -1526,32 +1526,32 @@ func checkImageCompleteLawCallerCensusCases(t *testing.T) {
 	const planFile = "image_complete_mdbx_cgo.go"
 	for _, tc := range []struct {
 		name, file, src string
-		check           bool
-		wantOK          bool
+		check, wantHit  bool
+		wantCalls       int
 	}{
-		{"direct_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() { DeriveImageCompleteV1() }\n", true, true},
-		{"sync_closure_in_plan", planFile, "package consensus\nfunc hold(fn func()) { fn() }\nfunc PlanImageCompleteMDBX() { hold(func() { DeriveImageCompleteV1() }) }\n", true, true},
-		{"nested_sync_closure_in_plan", planFile, "package consensus\nfunc hold(fn func()) { fn() }\nfunc PlanImageCompleteMDBX() { hold(func() { hold(func() { DeriveImageCompleteV1() }) }) }\n", true, true},
-		{"unrelated_field_with_plan_call", planFile, "package consensus\ntype local struct{ DeriveImageCompleteV1 int }\nfunc PlanImageCompleteMDBX() { _ = local{DeriveImageCompleteV1: 1}.DeriveImageCompleteV1; DeriveImageCompleteV1() }\n", true, true},
-		{"wrong_file", "other.go", "package consensus\nfunc PlanImageCompleteMDBX() { DeriveImageCompleteV1() }\n", true, false},
-		{"helper_in_plan_file", planFile, "package consensus\nfunc helper() { DeriveImageCompleteV1() }\n", true, false},
-		{"method_named_plan", planFile, "package consensus\ntype box struct{}\nfunc (box) PlanImageCompleteMDBX() { DeriveImageCompleteV1() }\n", true, false},
-		{"two_calls_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() { DeriveImageCompleteV1(); DeriveImageCompleteV1() }\n", true, false},
-		{"zero_calls_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() {}\n", true, false},
-		{"alias_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() { fn := DeriveImageCompleteV1; fn() }\n", true, false},
-		{"func_value_in_plan", planFile, "package consensus\nfunc use(func()) {}\nfunc PlanImageCompleteMDBX() { use(DeriveImageCompleteV1) }\n", true, false},
-		{"paren_call_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() { (DeriveImageCompleteV1)() }\n", true, false},
-		{"go_direct_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() { go DeriveImageCompleteV1() }\n", true, false},
-		{"defer_direct_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() { defer DeriveImageCompleteV1() }\n", true, false},
-		{"go_closure_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() { go func() { DeriveImageCompleteV1() }() }\n", true, false},
-		{"go_nested_closure_in_plan", planFile, "package consensus\nfunc hold(fn func()) { fn() }\nfunc PlanImageCompleteMDBX() { go hold(func() { DeriveImageCompleteV1() }) }\n", true, false},
-		{"defer_closure_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() { defer func() { DeriveImageCompleteV1() }() }\n", true, false},
-		{"stored_closure_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() { cb := func() { DeriveImageCompleteV1() }; cb() }\n", true, false},
-		{"unresolved_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() { DeriveImageCompleteV1() }\n", false, false},
-		{"unresolved_map_key_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() { _ = map[int]int{DeriveImageCompleteV1: 1} }\n", false, false},
-		{"shadow_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() { DeriveImageCompleteV1 := func() {}; DeriveImageCompleteV1() }\n", true, false},
-		{"partial_shadow_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() { DeriveImageCompleteV1(); { DeriveImageCompleteV1 := func() {}; DeriveImageCompleteV1() } }\n", true, false},
-		{"type_switch_shadow_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX(x any) { DeriveImageCompleteV1(); switch DeriveImageCompleteV1 := x.(type) { case int: _ = DeriveImageCompleteV1 } }\n", true, false},
+		{"direct_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() { DeriveImageCompleteV1() }\n", true, false, 1},
+		{"sync_closure_in_plan", planFile, "package consensus\nfunc hold(fn func()) { fn() }\nfunc PlanImageCompleteMDBX() { hold(func() { DeriveImageCompleteV1() }) }\n", true, false, 1},
+		{"nested_sync_closure_in_plan", planFile, "package consensus\nfunc hold(fn func()) { fn() }\nfunc PlanImageCompleteMDBX() { hold(func() { hold(func() { DeriveImageCompleteV1() }) }) }\n", true, false, 1},
+		{"unrelated_field_with_plan_call", planFile, "package consensus\ntype local struct{ DeriveImageCompleteV1 int }\nfunc PlanImageCompleteMDBX() { _ = local{DeriveImageCompleteV1: 1}.DeriveImageCompleteV1; DeriveImageCompleteV1() }\n", true, false, 1},
+		{"wrong_file", "other.go", "package consensus\nfunc PlanImageCompleteMDBX() { DeriveImageCompleteV1() }\n", true, true, 0},
+		{"helper_in_plan_file", planFile, "package consensus\nfunc helper() { DeriveImageCompleteV1() }\n", true, true, 0},
+		{"method_named_plan", planFile, "package consensus\ntype box struct{}\nfunc (box) PlanImageCompleteMDBX() { DeriveImageCompleteV1() }\n", true, true, 0},
+		{"two_calls_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() { DeriveImageCompleteV1(); DeriveImageCompleteV1() }\n", true, false, 2},
+		{"zero_calls_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() {}\n", true, false, 0},
+		{"alias_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() { fn := DeriveImageCompleteV1; fn() }\n", true, true, 0},
+		{"func_value_in_plan", planFile, "package consensus\nfunc use(func()) {}\nfunc PlanImageCompleteMDBX() { use(DeriveImageCompleteV1) }\n", true, true, 0},
+		{"paren_call_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() { (DeriveImageCompleteV1)() }\n", true, true, 0},
+		{"go_direct_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() { go DeriveImageCompleteV1() }\n", true, true, 0},
+		{"defer_direct_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() { defer DeriveImageCompleteV1() }\n", true, true, 0},
+		{"go_closure_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() { go func() { DeriveImageCompleteV1() }() }\n", true, true, 0},
+		{"go_nested_closure_in_plan", planFile, "package consensus\nfunc hold(fn func()) { fn() }\nfunc PlanImageCompleteMDBX() { go hold(func() { DeriveImageCompleteV1() }) }\n", true, true, 0},
+		{"defer_closure_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() { defer func() { DeriveImageCompleteV1() }() }\n", true, true, 0},
+		{"stored_closure_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() { cb := func() { DeriveImageCompleteV1() }; cb() }\n", true, true, 0},
+		{"unresolved_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() { DeriveImageCompleteV1() }\n", false, true, 0},
+		{"unresolved_map_key_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() { _ = map[int]int{DeriveImageCompleteV1: 1} }\n", false, true, 0},
+		{"shadow_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() { DeriveImageCompleteV1 := func() {}; DeriveImageCompleteV1() }\n", true, true, 0},
+		{"partial_shadow_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX() { DeriveImageCompleteV1(); { DeriveImageCompleteV1 := func() {}; DeriveImageCompleteV1() } }\n", true, true, 0},
+		{"type_switch_shadow_in_plan", planFile, "package consensus\nfunc PlanImageCompleteMDBX(x any) { DeriveImageCompleteV1(); switch DeriveImageCompleteV1 := x.(type) { case int: _ = DeriveImageCompleteV1 } }\n", true, true, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fset := token.NewFileSet()
@@ -1560,8 +1560,7 @@ func checkImageCompleteLawCallerCensusCases(t *testing.T) {
 			logicalMDBXAssert(t, err1 == nil && err2 == nil, "%s parse: %v %v", tc.name, err1, err2)
 			info, pkg := imageEntryTypes(fset, "consensus", logicalMDBXStubImporter{}, tc.check, fDecl, fUse)
 			_, defs, calls, hit := imageCompleteLawIntraScan(fset, []*ast.File{fDecl, fUse}, info, pkg.Scope().Lookup("DeriveImageCompleteV1"))
-			gotOK := !hit && defs == 1 && calls == 1
-			logicalMDBXAssert(t, gotOK == tc.wantOK, "%s gotOK=%v want=%v hit=%v defs=%d calls=%d", tc.name, gotOK, tc.wantOK, hit, defs, calls)
+			logicalMDBXAssert(t, hit == tc.wantHit && (tc.wantHit || defs == 1 && calls == tc.wantCalls), "%s hit=%v wantHit=%v defs=%d calls=%d wantCalls=%d", tc.name, hit, tc.wantHit, defs, calls, tc.wantCalls)
 		})
 	}
 }

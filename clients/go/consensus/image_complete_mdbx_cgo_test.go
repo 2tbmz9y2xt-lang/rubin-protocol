@@ -1111,6 +1111,7 @@ func TestImageCompleteMDBXPrior(t *testing.T) {
 	t.Run("scattered", func(t *testing.T) { testCompleteScattered(t, stored.open(t)) })
 	testCompleteSeeds(t, stored, completeStore, func(*testing.T, *historyTestWorld, []mdbx.Mutation) {})
 	t.Run("sparse_0_and_2", func(t *testing.T) { testCompleteSparse0And2(t, stored.open(t)) })
+	t.Run("sparse_at_base", func(t *testing.T) { testCompleteSparseAtBase(t, stored.open(t)) })
 	t.Run("ownership_header", func(t *testing.T) { testCompleteOwnershipHeader(t, stored.open(t)) })
 	t.Run("ownership_evidence", func(t *testing.T) { testCompleteOwnershipEvidence(t, stored.open(t)) })
 }
@@ -1263,14 +1264,7 @@ func TestImageCompleteMDBXLimits(t *testing.T) {
 		t.Run("charges/"+tc.shape.name, func(t *testing.T) { testCompleteCharges(t, tc.shape, tc.world) })
 		t.Run("record_limit/"+tc.shape.name, func(t *testing.T) { testCompleteRecordLimit(t, tc.shape, tc.world, tc.accepted) })
 	}
-	t.Run("zero_bound", func(t *testing.T) {
-		assertHistoryRefusal(t, checkImageCompleteBound(0), imageHistoryLimits, nil)
-		logicalMDBXAssert(t, checkImageCompleteBound(1) == nil && checkImageCompleteBound(math.MaxUint64) == nil, "a positive bound was refused")
-		r := newCompleteRun(pruned, 0)
-		failure, err := r.planRefused(t, false)
-		assertHistoryStopped(t, failure, err, imageHistoryRow{}, imageHistoryLimits, nil)
-		logicalMDBXAssert(t, len(r.grown) == 0, "zero bound requested %v bytes", r.grown)
-	})
+	t.Run("zero_bound", func(t *testing.T) { testCompleteZeroBound(t, pruned) })
 	t.Run("plan_access_limits", func(t *testing.T) { testCompletePlanAccessLimits(t, pruned) })
 	t.Run("plan_cancel_and_source", func(t *testing.T) { testCompletePlanCancelAndSource(t, pruned) })
 	t.Run("same_grant", func(t *testing.T) { testCompleteSameGrant(t, pruned, archive) })
@@ -2263,6 +2257,34 @@ func testCompleteSparse0And2(t *testing.T, w *historyTestWorld) {
 	logicalMDBXAssert(t, old.rows[2] == 4 && old.rows[7] == 4 && old.rows[3] == 2, "sparse rows: %v", old.rows)
 }
 
+func testCompleteSparseAtBase(t *testing.T, w *historyTestWorld) {
+	present := completePresence{quartets: map[uint64]bool{720: true}, headers: map[uint64]bool{720: true}}
+	present.seed(t, w, func(rows []mdbx.Mutation) { completeStore(t, w, rows) })
+	r := completeBase720.check(t, w, present)
+	for _, row := range r.want[6+720].Rows {
+		logicalMDBXAssert(t, row.BeforePresent, "base quartet presence: %+v", row)
+	}
+	logicalMDBXAssert(t, r.want[r.headerOffer(720)].Rows[0].BeforePresent, "base header presence")
+	logicalMDBXAssert(t, !r.want[6].Rows[0].BeforePresent && !r.want[5].Rows[0].BeforePresent, "absent genesis or evidence marked present")
+}
+
+func testCompleteZeroBound(t *testing.T, pruned *historyTestWorld) {
+	assertHistoryRefusal(t, checkImageCompleteBound(0), imageHistoryLimits, nil)
+	logicalMDBXAssert(t, checkImageCompleteBound(1) == nil && checkImageCompleteBound(math.MaxUint64) == nil, "a positive bound was refused")
+	r := newCompleteRun(pruned, 0)
+	var beforeSpent historyBudget
+	var beforeCalls, afterCalls int
+	var eligible bool
+	r.editPlan = func(*ImageCompletePlanRequestV1) { beforeSpent, beforeCalls = r.alias.Spent(), len(r.calls) }
+	r.afterPlan = func(_ testing.TB, req *ImageCompletePlanRequestV1, _ mdbx.TreeImagePublicationV1, _ *ImageCompleteHistoryFailureV1, _ error) {
+		afterCalls = len(r.calls)
+		eligible = req.Receipt.MatchesScope(req.Input)
+	}
+	failure, err := r.planRefused(t, false)
+	assertHistoryStopped(t, failure, err, imageHistoryRow{}, imageHistoryLimits, nil)
+	logicalMDBXAssert(t, allImageChecks(r.alias.Spent() == beforeSpent, afterCalls == beforeCalls, eligible, len(r.grown) == 0), "zero bound spent=%+v calls=%d/%d eligible=%t grown=%v", r.alias.Spent(), afterCalls, beforeCalls, eligible, r.grown)
+}
+
 func assertCompleteInvalidOwnershipView(t *testing.T, w *historyTestWorld, view ImageCompleteOwnershipViewV1) {
 	t.Helper()
 	r := newCompleteRun(w, 1_448)
@@ -2299,6 +2321,47 @@ func testCompleteOwnershipConstructorRefusals(t *testing.T, w *historyTestWorld)
 		check(in.Reader, in.Attempt, d, nil, []ImageCompleteOwnershipDutyV1{{Digest: w.facts[0].Hash, Owner: []int{1}}})
 		return nil
 	})
+}
+
+func testCompleteInvalidPlanRequest(t *testing.T, w *historyTestWorld) {
+	t.Run("nil_request", func(t *testing.T) {
+		r := newCompleteRun(w, 1_448)
+		_ = r.plan(t, nil, func(_ *historyInput, _ *imageHistoryScope) error {
+			beforeSpent, beforeCalls := r.alias.Spent(), len(r.calls)
+			pub, failure, err := PlanImageCompleteMDBX(r, nil)
+			logicalMDBXAssert(t, reflect.DeepEqual(pub, mdbx.TreeImagePublicationV1{}), "nil request returned %+v", pub)
+			assertHistoryStopped(t, failure, err, imageHistoryRow{}, imageHistoryInvalidInput, nil)
+			logicalMDBXAssert(t, allImageChecks(r.alias.Spent() == beforeSpent, len(r.calls) == beforeCalls, len(r.grown) == 0), "nil request spent or called")
+			return nil
+		})
+	})
+	for _, tc := range []struct {
+		name string
+		edit func(*ImageCompletePlanRequestV1)
+	}{
+		{"nil_input", func(req *ImageCompletePlanRequestV1) { req.Input = nil }},
+		{"nil_grow", func(req *ImageCompletePlanRequestV1) { req.Grow = nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newCompleteRun(w, 1_448)
+			var origIn historyInput
+			var beforeSpent historyBudget
+			var beforeCalls, afterCalls int
+			var eligible bool
+			r.editPlan = func(req *ImageCompletePlanRequestV1) {
+				origIn, beforeSpent, beforeCalls = *req.Input, r.alias.Spent(), len(r.calls)
+				tc.edit(req)
+			}
+			r.afterPlan = func(_ testing.TB, req *ImageCompletePlanRequestV1, pub mdbx.TreeImagePublicationV1, _ *ImageCompleteHistoryFailureV1, _ error) {
+				afterCalls = len(r.calls)
+				logicalMDBXAssert(t, reflect.DeepEqual(pub, mdbx.TreeImagePublicationV1{}), "%s returned %+v", tc.name, pub)
+				eligible = req.Receipt.MatchesScope(&origIn)
+			}
+			failure, err := r.planRefused(t, false)
+			assertHistoryStopped(t, failure, err, imageHistoryRow{}, imageHistoryInvalidInput, nil)
+			logicalMDBXAssert(t, allImageChecks(r.alias.Spent() == beforeSpent, afterCalls == beforeCalls, eligible, len(r.grown) == 0), "%s spent=%+v calls=%d/%d eligible=%t grown=%v", tc.name, r.alias.Spent(), afterCalls, beforeCalls, eligible, r.grown)
+		})
+	}
 }
 
 func testCompleteForeignOwnershipViews(t *testing.T, w *historyTestWorld) {
@@ -2375,6 +2438,7 @@ func testCompleteOwnershipHeader(t *testing.T, w *historyTestWorld) {
 		r.direct(t, func(pub mdbx.TreeImagePublicationV1, reader *mdbx.Reader) { r.whole(t, pub.Replay, reader) })
 	})
 	t.Run("constructor_refusals", func(t *testing.T) { testCompleteOwnershipConstructorRefusals(t, w) })
+	t.Run("invalid_request_fields", func(t *testing.T) { testCompleteInvalidPlanRequest(t, w) })
 	t.Run("invalid_and_foreign", func(t *testing.T) { testCompleteForeignOwnershipViews(t, w) })
 	t.Run("matching_duty", func(t *testing.T) {
 		r := newCompleteRun(w, 1_448)
@@ -2626,48 +2690,92 @@ func testCompleteScopeBindingsForeign(t *testing.T, w *historyTestWorld) {
 			r := newCompleteRun(w, 1_448)
 			var origIn historyInput
 			var origReceipt ImageCompleteHistoryCoverageV1
-			var beforePoints uint64
+			var before historyBudget
 			var eligible bool
 			r.editPlan = func(req *ImageCompletePlanRequestV1) {
-				origIn, origReceipt, beforePoints = *req.Input, req.Receipt, r.alias.Spent().PointReads
+				origIn, origReceipt, before = *req.Input, req.Receipt, r.alias.Spent()
 				tc.edit(r, req)
 			}
 			r.afterPlan = func(_ testing.TB, req *ImageCompletePlanRequestV1, _ mdbx.TreeImagePublicationV1, _ *ImageCompleteHistoryFailureV1, _ error) {
 				eligible = origReceipt.MatchesScope(&origIn)
-				logicalMDBXAssert(t, req.Input.Grant.Spent().PointReads == beforePoints+4, "plan points %d", req.Input.Grant.Spent().PointReads)
+				logicalMDBXAssert(t, req.Input.Grant.Spent() == historySum(before, historyPoints(4)), "plan spent %+v after %+v", req.Input.Grant.Spent(), before)
+				if tc.name == "independent_grant" {
+					logicalMDBXAssert(t, r.alias.Spent() == before, "original grant changed %+v", r.alias.Spent())
+				}
 			}
 			failure, err := r.planRefused(t, false)
 			assertCompleteReceiptRefusal(t, failure, err)
 			logicalMDBXAssert(t, eligible && len(r.grown) == 0, "foreign receipt %s", tc.name)
 		})
 	}
+	t.Run("same_address_grant", func(t *testing.T) { testCompleteScopeBindingsSameAddrGrant(t, w) })
 	t.Run("other_account", func(t *testing.T) { testCompleteScopeBindingsOtherAccount(t, w) })
 }
 
-func testCompleteScopeBindingsOtherAccount(t *testing.T, w *historyTestWorld) {
-	otherOwner := completeMust(mdbx.NewOperationReservationOwner(mdbx.MinReservationLimit))
+func testCompleteScopeBindingsSameAddrGrant(t *testing.T, w *historyTestWorld) {
 	r := newCompleteRun(w, 1_448)
 	var captured *ImageCompletePlanRequestV1
 	var origIn historyInput
-	var beforePoints uint64
+	var before historyBudget
+	var alt *ImageCompleteHistoryGrantV1
 	var eligible bool
 	r.editPlan = func(req *ImageCompletePlanRequestV1) {
-		captured, origIn, beforePoints = req, *req.Input, r.alias.Spent().PointReads
+		captured, origIn, before = req, *req.Input, r.alias.Spent()
 	}
 	r.beside = func(_ *mdbx.OperationAccount, run func() error) error {
-		return otherOwner.WithOperation(mdbx.LaneOperation, func(otherAcct *mdbx.OperationAccount) error {
-			origAcct := captured.Input.Account
-			captured.Input.Account = otherAcct
-			defer func() { captured.Input.Account = origAcct }()
-			return run()
-		})
+		alt = newImageHistoryGrant(historyDeadline, r.alias.Initial(), r.clock)
+		alt.state.balance.spent = before
+		origGrant := *captured.Input.Grant
+		*captured.Input.Grant = *alt
+		defer func() { *captured.Input.Grant = origGrant }()
+		return run()
 	}
 	r.afterPlan = func(_ testing.TB, req *ImageCompletePlanRequestV1, _ mdbx.TreeImagePublicationV1, _ *ImageCompleteHistoryFailureV1, _ error) {
 		eligible = req.Receipt.MatchesScope(&origIn)
 	}
 	failure, err := r.planRefused(t, false)
 	assertCompleteReceiptRefusal(t, failure, err)
-	logicalMDBXAssert(t, r.alias.Spent().PointReads == beforePoints+4 && eligible && len(r.grown) == 0, "other account refusal")
+	logicalMDBXAssert(t, allImageChecks(alt.Spent() == historySum(before, historyPoints(4)), r.alias.Spent() == before, eligible, len(r.grown) == 0), "same address grant refusal: alt=%+v orig=%+v", alt.Spent(), r.alias.Spent())
+}
+
+func testCompleteScopeBindingsOtherAccount(t *testing.T, w *historyTestWorld) {
+	for _, sameAddr := range []bool{false, true} {
+		name := "different_pointer"
+		if sameAddr {
+			name = "same_address"
+		}
+		t.Run(name, func(t *testing.T) {
+			otherOwner := completeMust(mdbx.NewOperationReservationOwner(mdbx.MinReservationLimit))
+			r := newCompleteRun(w, 1_448)
+			var captured *ImageCompletePlanRequestV1
+			var origIn historyInput
+			var before historyBudget
+			var eligible bool
+			r.editPlan = func(req *ImageCompletePlanRequestV1) {
+				captured, origIn, before = req, *req.Input, r.alias.Spent()
+			}
+			r.beside = func(_ *mdbx.OperationAccount, run func() error) error {
+				return otherOwner.WithOperation(mdbx.LaneOperation, func(otherAcct *mdbx.OperationAccount) error {
+					if sameAddr {
+						origAcct := *captured.Input.Account
+						*captured.Input.Account = *otherAcct
+						defer func() { *captured.Input.Account = origAcct }()
+					} else {
+						origAcct := captured.Input.Account
+						captured.Input.Account = otherAcct
+						defer func() { captured.Input.Account = origAcct }()
+					}
+					return run()
+				})
+			}
+			r.afterPlan = func(_ testing.TB, req *ImageCompletePlanRequestV1, _ mdbx.TreeImagePublicationV1, _ *ImageCompleteHistoryFailureV1, _ error) {
+				eligible = req.Receipt.MatchesScope(&origIn)
+			}
+			failure, err := r.planRefused(t, false)
+			assertCompleteReceiptRefusal(t, failure, err)
+			logicalMDBXAssert(t, allImageChecks(r.alias.Spent() == historySum(before, historyPoints(4)), eligible, len(r.grown) == 0), "other account %s refusal: spent=%+v", name, r.alias.Spent())
+		})
+	}
 }
 
 func testCompleteScopeBindings(t *testing.T) {
@@ -2817,12 +2925,34 @@ func testCompleteSummaryContradictionsPreSpend(t *testing.T, w *historyTestWorld
 	high, ok := new(big.Int).SetString("18446747437119276092", 10)
 	logicalMDBXAssert(t, allImageChecks(ok, high.Uint64() == 3_363_409_724_476), "high supply value")
 	for _, tc := range []struct {
-		name  string
-		field ImageCompleteFieldV1
-		edit  func(*ImageCompletePlanRequestV1)
+		name        string
+		kind        ImageCompleteFailureKindV1
+		field       ImageCompleteFieldV1
+		disposition string
+		edit        func(*ImageCompletePlanRequestV1)
 	}{
-		{"logical_bytes_533", ImageCompleteFieldLogicalBytesV1, func(req *ImageCompletePlanRequestV1) { req.Input.TerminalSummary.LogicalBytes = 533 }},
-		{"after_base_supply_high_word", ImageCompleteFieldAfterBaseSupplyV1, func(req *ImageCompletePlanRequestV1) { req.Input.TerminalSummary.AfterBaseSupply = high }},
+		{"entry_count", ImageCompleteFailureContradictionV1, ImageCompleteFieldEntryCountV1, imageHistoryLocalInvariant, func(req *ImageCompletePlanRequestV1) { req.Input.TerminalSummary.EntryCount = 5 }},
+		{"logical_bytes_533", ImageCompleteFailureContradictionV1, ImageCompleteFieldLogicalBytesV1, imageHistoryLocalInvariant, func(req *ImageCompletePlanRequestV1) { req.Input.TerminalSummary.LogicalBytes = 533 }},
+		{"last_key_flip", ImageCompleteFailureContradictionV1, ImageCompleteFieldLastKeyV1, imageHistoryLocalInvariant, func(req *ImageCompletePlanRequestV1) {
+			k := *req.Input.TerminalSummary.LastKey
+			k[0] ^= 0x01
+			req.Input.TerminalSummary.LastKey = &k
+		}},
+		{"last_key_nil", ImageCompleteFailureContradictionV1, ImageCompleteFieldLastKeyV1, imageHistoryLocalInvariant, func(req *ImageCompletePlanRequestV1) { req.Input.TerminalSummary.LastKey = nil }},
+		{"frontier_leaf_digest", ImageCompleteFailureContradictionV1, ImageCompleteFieldFrontierV1, imageHistoryLocalInvariant, func(req *ImageCompletePlanRequestV1) { req.Input.TerminalSummary.Frontier.LeafDigest[0] ^= 0x01 }},
+		{"frontier_levels", ImageCompleteFailureContradictionV1, ImageCompleteFieldFrontierV1, imageHistoryLocalInvariant, func(req *ImageCompletePlanRequestV1) {
+			lv := slices.Clone(req.Input.TerminalSummary.Frontier.Levels)
+			lv[0].Zero.Digest[0] ^= 0x01
+			req.Input.TerminalSummary.Frontier.Levels = lv
+		}},
+		{"utxo_root", ImageCompleteFailureContradictionV1, ImageCompleteFieldExpectedRootV1, imageHistoryLocalInvariant, func(req *ImageCompletePlanRequestV1) { req.Input.TerminalSummary.UTXORoot[0] ^= 0x01 }},
+		{"top_kind", ImageCompleteFailureContradictionV1, ImageCompleteFieldExpectedTopV1, imageHistoryLocalInvariant, func(req *ImageCompletePlanRequestV1) { req.Input.TerminalSummary.Top.Kind = mdbx.TreeTopLeafV1 }},
+		{"top_node", ImageCompleteFailureContradictionV1, ImageCompleteFieldExpectedTopV1, imageHistoryLocalInvariant, func(req *ImageCompletePlanRequestV1) {
+			n := w.entries.altBranch
+			req.Input.TerminalSummary.Top.Node = &n
+		}},
+		{"after_base_supply_high_word", ImageCompleteFailureContradictionV1, ImageCompleteFieldAfterBaseSupplyV1, imageHistoryLocalInvariant, func(req *ImageCompletePlanRequestV1) { req.Input.TerminalSummary.AfterBaseSupply = high }},
+		{"after_base_supply_nil", ImageCompleteFailureMissingQualificationV1, ImageCompleteFieldAfterBaseSupplyV1, imageHistoryRecoveryArtifact, func(req *ImageCompletePlanRequestV1) { req.Input.TerminalSummary.AfterBaseSupply = nil }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newCompleteRun(w, 1_448)
@@ -2833,7 +2963,7 @@ func testCompleteSummaryContradictionsPreSpend(t *testing.T, w *historyTestWorld
 				eligible = req.Receipt.MatchesScope(&origIn)
 			}
 			failure, err := r.planRefused(t, false)
-			assertHistoryLaw(t, failure, err, historyLawError(ImageCompleteFailureContradictionV1, ImageCompleteSourceTerminalSummaryV1, tc.field, nil), imageHistoryLocalInvariant)
+			assertHistoryLaw(t, failure, err, historyLawError(tc.kind, ImageCompleteSourceTerminalSummaryV1, tc.field, nil), tc.disposition)
 			logicalMDBXAssert(t, allImageChecks(eligible, len(r.grown) == 0), "%s spent receipt or grew", tc.name)
 		})
 	}
@@ -2853,7 +2983,8 @@ func testCompleteReceiptCopies(t *testing.T) {
 	w := completeBase720.world(t, 0xaa)
 	t.Run("changed_lag_top", func(t *testing.T) { testCompleteChangedLagTopCopy(t, w) })
 	t.Run("alias_after_success", func(t *testing.T) { testCompleteAliasAfterSuccess(t, w) })
-	t.Run("done_hook_repairs_lag_node", func(t *testing.T) { testCompleteDoneHookLagRepair(t, w) })
+	t.Run("done_hook_repairs_lag_node", func(t *testing.T) { testCompleteDoneHookNodeRepair(t, w, ImageSeedRoleLagV1) })
+	t.Run("done_hook_repairs_current_node", func(t *testing.T) { testCompleteDoneHookNodeRepair(t, w, ImageSeedRoleCurrentV1) })
 }
 
 func testCompleteChangedLagTopCopy(t *testing.T, w *historyTestWorld) {
@@ -2895,27 +3026,31 @@ func testCompleteAliasAfterSuccess(t *testing.T, w *historyTestWorld) {
 	})
 }
 
-func testCompleteDoneHookLagRepair(t *testing.T, w *historyTestWorld) {
-	wantLagErr := ImageCompleteErrorV1{Kind: ImageCompleteFailureContradictionV1, Source: ImageCompleteSourceRoleVerdictV1, Field: ImageCompleteFieldVerdictTopNodeV1, Role: ImageSeedRoleLagV1}
+func testCompleteDoneHookNodeRepair(t *testing.T, w *historyTestWorld, role ImageSeedRoleV1) {
+	wantErr := ImageCompleteErrorV1{Kind: ImageCompleteFailureContradictionV1, Source: ImageCompleteSourceRoleVerdictV1, Field: ImageCompleteFieldVerdictTopNodeV1, Role: role}
 	r := newCompleteRun(w, 1_448)
 	var alias ImageCompleteHistoryCoverageV1
-	var origLag mdbx.TreeNodeIDV1
+	var orig mdbx.TreeNodeIDV1
 	var hookRan, retried bool
 	r.editPlan = func(req *ImageCompletePlanRequestV1) {
-		alias, origLag = req.Receipt, *req.WalkOutcome.Lag.Top.Node
+		target := &req.WalkOutcome.Lag.Top.Node
+		if role == ImageSeedRoleCurrentV1 {
+			target = &req.WalkOutcome.Current.Top.Node
+		}
+		alias, orig = req.Receipt, **target
 		node := w.entries.altBranch
-		req.WalkOutcome.Lag.Top.Node = &node
+		*target = &node
 		r.hook = func(site string) {
 			if site == "done" && !hookRan {
 				hookRan = true
-				node = origLag
+				node = orig
 			}
 		}
 	}
 	r.afterPlan = func(_ testing.TB, req *ImageCompletePlanRequestV1, _ mdbx.TreeImagePublicationV1, f1 *ImageCompleteHistoryFailureV1, err1 error) {
 		r.hook = nil
 		logicalMDBXAssert(t, hookRan, "first plan done hook did not run")
-		assertHistoryLaw(t, f1, err1, wantLagErr, imageHistoryLocalInvariant)
+		assertHistoryLaw(t, f1, err1, wantErr, imageHistoryLocalInvariant)
 		assertCompleteSpentAliasRetry(t, r, req, alias, 0)
 		retried = true
 	}

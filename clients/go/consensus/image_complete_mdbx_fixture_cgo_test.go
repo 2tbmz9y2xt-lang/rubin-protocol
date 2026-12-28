@@ -33,6 +33,7 @@ func TestImageCompleteMDBXFixtureDamage(t *testing.T) {
 	t.Run("indexes", func(t *testing.T) { testCompleteFixtureIndexes(t, stored) })
 	t.Run("shared_header", func(t *testing.T) { testCompleteFixtureSharedHeader(t, stored) })
 	t.Run("evidence_conflict", func(t *testing.T) { testCompleteFixtureEvidenceConflict(t, stored) })
+	t.Run("row_widths", func(t *testing.T) { testCompleteFixtureRowWidths(t, stored) })
 }
 
 func TestImageCompleteMDBXFixtureFaults(t *testing.T) {
@@ -454,13 +455,57 @@ func testCompleteFixtureCounterPriority(t *testing.T, stored *historyStored, cou
 }
 
 func testCompleteFixtureIndexes(t *testing.T, stored *historyStored) {
+	t.Run("partial_quartet_lag_surplus", func(t *testing.T) { testCompleteFixturePartialQuartetLag(t, stored) })
 	t.Run("inverse_faults", func(t *testing.T) { testCompleteFixtureInverseFaults(t, stored) })
+	t.Run("surplus_inverse_above_base", func(t *testing.T) { testCompleteFixtureSurplusInverseAboveBase(t, stored) })
 	t.Run("surplus_inverse_nested_capacity", func(t *testing.T) { testCompleteFixtureSurplusInverseCapacity(t, stored) })
 	t.Run("rank2_genesis_fields", func(t *testing.T) { testCompleteFixtureRank2Genesis(t, stored) })
 	t.Run("rank2_above_base", func(t *testing.T) { testCompleteFixtureRank2AboveBase(t, stored) })
 	t.Run("rank2_h1_below_genesis", func(t *testing.T) { testCompleteFixtureRank2H1Below(t, stored) })
 	t.Run("missing_inverse_priority", func(t *testing.T) { testCompleteFixtureInversePriority(t, stored) })
 	t.Run("h2_quartet_work", func(t *testing.T) { testCompleteFixtureH2QuartetWork(t, stored) })
+}
+
+func testCompleteFixturePartialQuartetLag(t *testing.T, stored *historyStored) {
+	w := stored.open(t)
+	row := w.indexRow(t, 2, ImageSeedRoleLagV1, 0)
+	seedHistoryRow(t, w, 2, row.Key, row.Value)
+	r := newCompleteRun(w, 1_448)
+	failure, err := r.planRefused(t, false)
+	assertHistoryEvidence(t, failure, err, w.historyPoint(t, 2, ImageSeedRoleLagV1, 0), imageHistoryVerdict{imageHistoryStoredRow, imageHistorySurplusRow, imageHistoryIntegrity, imageHistoryTargetIndex}, nil)
+	logicalMDBXAssert(t, len(r.grown) == 0, "surplus lag quartet row grew")
+}
+
+func testCompleteFixtureDanglingInverse(t *testing.T, stored *historyStored, role ImageSeedRoleV1) {
+	w := stored.open(t)
+	seedCompleteGenesisQuartet(t, w, true)
+	gen, tipHash := w.generation(role), w.facts[w.path.tipHeight].Hash
+	tipKey := logicalMDBXMust(mdbx.CanonicalOwnerKey(gen, tipHash))
+	logicalMDBXAssert(t, bytes.Compare(tipKey, w.indexRow(t, 7, role, 0).Key) < 0, "dangling tip inverse must sort first")
+	seedHistoryRow(t, w, 7, tipKey, mdbx.CanonicalOwnerValue(1))
+	r := newCompleteRun(w, 1_448)
+	failure, err := r.planRefused(t, false)
+	wantRow := imageHistoryRow{rank: 7, role: role, known: true, generation: gen, height: 1, hash: tipHash, key: tipKey}
+	assertHistoryEvidence(t, failure, err, wantRow, imageHistoryVerdict{imageHistoryStoredRow, imageHistorySurplusRow, imageHistoryIntegrity, imageHistoryTargetIndex}, nil)
+	logicalMDBXAssert(t, allImageChecks(failure.ordinal == 0, len(r.grown) == 0), "dangling inverse ordinal=%d", failure.ordinal)
+}
+
+func testCompleteFixtureSurplusInverseAboveBase(t *testing.T, stored *historyStored) {
+	w := stored.open(t)
+	gen, tipHash := w.generation(ImageSeedRoleCurrentV1), w.facts[w.path.tipHeight].Hash
+	tipKey := logicalMDBXMust(mdbx.CanonicalOwnerKey(gen, tipHash))
+	seedHistoryRow(t, w, 7, tipKey, mdbx.CanonicalOwnerValue(721))
+	r := newCompleteRun(w, 1_448)
+	counts := probeCompleteReads(t, r)
+	r.editPlan = func(*ImageCompletePlanRequestV1) {
+		left := historyUniformBudget(10_000_000)
+		left.PointReads = 4 + 4 + 721*5
+		r.leave(left)
+	}
+	failure, err := r.planRefused(t, false)
+	wantRow := imageHistoryRow{rank: 7, role: ImageSeedRoleCurrentV1, known: true, generation: gen, height: 721, hash: tipHash, key: tipKey}
+	assertHistoryEvidence(t, failure, err, wantRow, imageHistoryVerdict{imageHistoryStoredRow, imageHistorySurplusRow, imageHistoryIntegrity, imageHistoryTargetIndex}, nil)
+	logicalMDBXAssert(t, allImageChecks(failure.ordinal == 0, counts.OldGets[2] == 1_442, len(r.grown) == 0), "above-base inverse ordinal=%d rank2=%d", failure.ordinal, counts.OldGets[2])
 }
 
 func testCompleteFixtureInverseFaults(t *testing.T, stored *historyStored) {
@@ -501,6 +546,7 @@ func testCompleteFixtureInverseFaults(t *testing.T, stored *historyStored) {
 			assertHistoryEvidence(t, failure, err, wantRow, imageHistoryVerdict{imageHistoryStoredRow, imageHistorySurplusRow, imageHistoryIntegrity, imageHistoryTargetIndex}, nil)
 			logicalMDBXAssert(t, allImageChecks(failure.ordinal == 0, len(r.grown) == 0), "surplus tip inverse ordinal=%d", failure.ordinal)
 		})
+		t.Run("dangling_absent_rank2/"+tag, func(t *testing.T) { testCompleteFixtureDanglingInverse(t, stored, role) })
 	}
 }
 
@@ -670,6 +716,42 @@ func testCompleteFixtureEvidenceConflict(t *testing.T, stored *historyStored) {
 	failure, err := r.planRefused(t, false)
 	assertHistoryEvidence(t, failure, err, imageHistoryRow{key: wantKey}, imageHistoryVerdict{imageHistoryControlDamage, imageHistoryEvidence, imageHistoryIntegrity, imageHistoryNonLocalizable}, nil)
 	logicalMDBXAssert(t, allImageChecks(bytes.Equal(failure.value, altEv), bytes.Equal(failure.want, wantEv), len(r.grown) == 0), "evidence conflict grew")
+}
+
+func testCompleteFixtureRowWidths(t *testing.T, stored *historyStored) {
+	for _, tc := range []struct {
+		name  string
+		row   func(*historyTestWorld) imageHistoryRow
+		width int
+		want  imageHistoryVerdict
+	}{
+		{"counter_0x10", func(*historyTestWorld) imageHistoryRow {
+			return imageHistoryRow{rank: 0, role: ImageSeedRoleCurrentV1, generation: 3, key: btMeta(0x10, 3)}
+		}, 15, historyNative(imageHistoryRowWidth, imageHistoryIntegrity, imageHistoryNonLocalizable)},
+		{"binding_0x11", func(*historyTestWorld) imageHistoryRow {
+			return imageHistoryRow{rank: 0, role: ImageSeedRoleCurrentV1, generation: 3, key: btMeta(0x11, 3)}
+		}, 10, historyNative(imageHistoryRowWidth, imageHistoryIntegrity, imageHistoryNonLocalizable)},
+		{"index_rank2", func(w *historyTestWorld) imageHistoryRow {
+			return w.historyPoint(t, 2, ImageSeedRoleCurrentV1, 0)
+		}, 103, historyNative(imageHistoryRowWidth, imageHistoryIntegrity, imageHistoryTargetIndex)},
+		{"header_rank3", func(w *historyTestWorld) imageHistoryRow {
+			return sharedImageHistoryRow(3, 0, w.facts[0].Hash)
+		}, 147, historyNative("", imageHistoryIntegrity, imageHistoryNonLocalizable)},
+		{"evidence_0x12", func(w *historyTestWorld) imageHistoryRow {
+			return imageHistoryRow{key: bytes.Clone(completeEvidenceRow(t, w).Key)}
+		}, 10, historyNative("", imageHistoryIntegrity, imageHistoryNonLocalizable)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := stored.open(t)
+			row := tc.row(w)
+			seedHistoryRow(t, w, row.rank, row.key, make([]byte, tc.width))
+			r := newCompleteRun(w, 1_448)
+			failure, err := r.planRefused(t, true)
+			engine, direct := any(err).(*mdbx.EngineError)
+			logicalMDBXAssert(t, allImageChecks(direct, engine.Class == mdbx.EngineIntegrity, engine.Operation == "get", engine.Code == -30_796, len(r.grown) == 0), "row width %s: %#v grown=%v", tc.name, err, r.grown)
+			assertHistoryEvidence(t, failure, err, row, tc.want, err)
+		})
+	}
 }
 
 func testCompleteFixtureAccessLimits(t *testing.T, w *historyTestWorld) {
