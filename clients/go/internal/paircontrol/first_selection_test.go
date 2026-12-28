@@ -855,7 +855,8 @@ func admittedDecisionRows() []decisionRow {
 		{"integrity", root, truncate, integrity, integrity},
 		{
 			"write_failure", root, armOne("write:outer-control.scratch", cause, 1),
-			outcome{"precommit", ResultV1{1, 0, false}, cause, true}, selection,
+			outcome{"precommit", ResultV1{1, 0, false}, cause, true},
+			selection,
 		},
 		{
 			"publication_directory_close", root, armOne("close:dir", cause, 2),
@@ -864,11 +865,13 @@ func admittedDecisionRows() []decisionRow {
 		},
 		{
 			"rename_eio", root, armOne("rename", syscall.EIO, 1),
-			outcome{"unresolved", ResultV1{3, 0, true}, syscall.EIO, true}, unknown,
+			outcome{"unresolved", ResultV1{3, 0, true}, syscall.EIO, true},
+			unknown,
 		},
 		{
 			"lost_acknowledgement", root, armOne("ack", cause, 1),
-			outcome{"unresolved", ResultV1{3, 0, true}, cause, false}, unknown,
+			outcome{"unresolved", ResultV1{3, 0, true}, cause, false},
+			unknown,
 		},
 	}
 }
