@@ -520,6 +520,7 @@ func initCurrencyCase(t *testing.T, current bool, cause error, during string, re
 			won = rival.call()
 			rival.free(t)
 			if during == "latched" {
+				rival.admitted(t, won, uint64(180*len(received)), received...)
 				initLatch(t, u.owner)
 			}
 			established = hcInnerOf(u.owner)
@@ -532,7 +533,6 @@ func initCurrencyCase(t *testing.T, current bool, cause error, during string, re
 	case during == "latched":
 		initWant{outcome: 2, candidate: 2, cause: cause}.check(t, u.call())
 		hcRefused(t, "next inventory", u.inventory(t), consensus.HeaderCandidateIncompleteV1, 3)
-		cxDecision(t, "second call", won.decision, 0, 0, 0, nil)
 		cxEqual(t, "currency calls", u.source.calls, 1)
 		cxEqual(t, "latched owner unchanged", hcInnerOf(u.owner), established)
 	case during == "established":
@@ -1297,7 +1297,7 @@ func initClosing(t *testing.T) {
 }
 
 // initClosingOnce admits the complete result or the closed owner, and then the inventory of that outcome. After a
-// finished close it admits only the closed owner. In both outcomes the version stays as it was when the close returned.
+// finished close it admits only the closed owner. In both outcomes the version was final when the close returned.
 func initClosingOnce(t *testing.T, point string, yields int, finished bool, received initRecords) {
 	t.Helper()
 	u := initNew(t, initLimits(), received...)
@@ -1325,16 +1325,17 @@ func initClosingOnce(t *testing.T, point string, yields int, finished bool, rece
 	}
 	got := u.call()
 	hcWithin(t, "close", func() { <-closed })
-	cxEqual(t, "version after the close", u.owner.VersionV1(), atClose)
 	if finished || got.decision.Outcome != HeaderContextOK148V1 {
 		initWant{outcome: 2, candidate: 1}.check(t, got)
 		hcRefused(t, "inventory of the refused owner", u.inventory(t), consensus.HeaderCandidateIncompleteV1, 1)
+		cxEqual(t, "version at the close of the refused owner", atClose, uint64(1))
 		cxEqual(t, "refused owner", hcInnerOf(u.owner), before)
 		return
 	}
 	cxDecision(t, "admitted", got.decision, 0, 0, 0, nil)
 	cxEqual(t, "receipt", got.pub, HeaderCandidatePublication148V1{Changed: true, Version: 2, Added: hcHashes(received...), Retired: [][32]byte{}})
 	hcRefused(t, "inventory of the closed owner", u.inventory(t), consensus.HeaderCandidateIncompleteV1, 2)
+	cxEqual(t, "version at the close of the admitted owner", atClose, uint64(2))
 	cxEqual(t, "admitted members", hcInnerOf(u.owner).members, initMembers(received))
 }
 
