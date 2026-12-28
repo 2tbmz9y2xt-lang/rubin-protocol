@@ -2288,18 +2288,22 @@ func testCompleteZeroBound(t *testing.T, pruned *historyTestWorld) {
 func assertCompleteInvalidOwnershipView(t *testing.T, w *historyTestWorld, view ImageCompleteOwnershipViewV1) {
 	t.Helper()
 	r := newCompleteRun(w, 1_448)
-	var beforePoints uint64
+	var beforeSpent historyBudget
+	var beforeCalls, afterCalls int
 	var stillEligible bool
 	r.editPlan = func(req *ImageCompletePlanRequestV1) {
-		beforePoints = r.alias.Spent().PointReads
+		beforeSpent, beforeCalls = r.alias.Spent(), len(r.calls)
 		req.Ownership = view
 	}
 	r.afterPlan = func(_ testing.TB, req *ImageCompletePlanRequestV1, _ mdbx.TreeImagePublicationV1, _ *ImageCompleteHistoryFailureV1, _ error) {
+		afterCalls = len(r.calls)
 		stillEligible = req.Receipt.MatchesScope(req.Input)
 	}
 	failure, err := r.planRefused(t, false)
 	assertHistoryStopped(t, failure, err, imageHistoryRow{}, imageHistoryInvalidInput, nil)
-	logicalMDBXAssert(t, r.alias.Spent().PointReads == beforePoints && len(r.grown) == 0 && stillEligible, "ownership refusal: points %d/%d grown %v eligible %t", r.alias.Spent().PointReads, beforePoints, r.grown, stillEligible)
+	logicalMDBXAssert(t, allImageChecks(r.alias.Spent() == beforeSpent, afterCalls == beforeCalls, len(r.grown) == 0, stillEligible),
+		"ownership refusal: spent=%+v/%+v calls=%d/%d grown=%v eligible=%t",
+		r.alias.Spent(), beforeSpent, afterCalls, beforeCalls, r.grown, stillEligible)
 }
 
 func testCompleteOwnershipConstructorRefusals(t *testing.T, w *historyTestWorld) {
@@ -2375,6 +2379,12 @@ func testCompleteForeignOwnershipViews(t *testing.T, w *historyTestWorld) {
 			d.DatabaseID = testHashByte(0xef)
 			return completeMust(NewImageCompleteOwnershipViewV1(req.Input.Reader, d.DatabaseID, req.Input.Attempt, d, nil, nil))
 		}},
+		{"mismatched_input_database", func(req *ImageCompletePlanRequestV1) ImageCompleteOwnershipViewV1 {
+			d := req.Input.ExpectedOriginal.Destination
+			d.DatabaseID = testHashByte(0xef)
+			req.Input.ExpectedOriginal.Destination = d
+			return completeMust(NewImageCompleteOwnershipViewV1(req.Input.Reader, d.DatabaseID, req.Input.Attempt, d, nil, nil))
+		}},
 		{"foreign_attempt", func(req *ImageCompletePlanRequestV1) ImageCompleteOwnershipViewV1 {
 			return completeMust(NewImageCompleteOwnershipViewV1(req.Input.Reader, req.Input.DatabaseID, uint64(10), req.Input.ExpectedOriginal.Destination, nil, nil))
 		}},
@@ -2386,17 +2396,23 @@ func testCompleteForeignOwnershipViews(t *testing.T, w *historyTestWorld) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newCompleteRun(w, 1_448)
-			var beforePoints uint64
+			var origIn historyInput
+			var beforeSpent historyBudget
+			var beforeCalls, afterCalls int
 			var stillEligible bool
 			r.editPlan = func(req *ImageCompletePlanRequestV1) {
-				beforePoints, req.Ownership = r.alias.Spent().PointReads, tc.make(req)
+				origIn, beforeSpent, beforeCalls = *req.Input, r.alias.Spent(), len(r.calls)
+				req.Ownership = tc.make(req)
 			}
 			r.afterPlan = func(_ testing.TB, req *ImageCompletePlanRequestV1, _ mdbx.TreeImagePublicationV1, _ *ImageCompleteHistoryFailureV1, _ error) {
-				stillEligible = req.Receipt.MatchesScope(req.Input)
+				afterCalls = len(r.calls)
+				stillEligible = req.Receipt.MatchesScope(&origIn)
 			}
 			failure, err := r.planRefused(t, false)
 			assertHistoryStopped(t, failure, err, imageHistoryRow{}, imageHistoryInvalidInput, nil)
-			logicalMDBXAssert(t, r.alias.Spent().PointReads == beforePoints && len(r.grown) == 0 && stillEligible, "foreign view %s", tc.name)
+			logicalMDBXAssert(t, allImageChecks(r.alias.Spent() == beforeSpent, afterCalls == beforeCalls, len(r.grown) == 0, stillEligible),
+				"foreign view %s: spent=%+v/%+v calls=%d/%d grown=%v eligible=%t",
+				tc.name, r.alias.Spent(), beforeSpent, afterCalls, beforeCalls, r.grown, stillEligible)
 		})
 	}
 	t.Run("foreign_reader", func(t *testing.T) { testCompleteForeignReaderOwnership(t, w) })
@@ -2691,6 +2707,10 @@ func testCompleteScopeBindingsForeign(t *testing.T, w *historyTestWorld) {
 		{"grant_pointer_alias", func(_ *completeRun, req *ImageCompletePlanRequestV1) {
 			alias := *req.Input.Grant
 			req.Input.Grant = &alias
+		}, nil},
+		{"account_pointer_alias", func(_ *completeRun, req *ImageCompletePlanRequestV1) {
+			alias := *req.Input.Account
+			req.Input.Account = &alias
 		}, nil},
 		{"different_incarnation", func(r *completeRun, _ *ImageCompletePlanRequestV1) { r.incarnation = 8 }, func(r *completeRun) { r.incarnation = 7 }},
 	} {
