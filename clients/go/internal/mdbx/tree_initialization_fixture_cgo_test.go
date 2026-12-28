@@ -692,7 +692,7 @@ func initReaderFault(t *testing.T) {
 // initJoined requires exactly the two ordered causes first and second.
 func initJoined(t *testing.T, err, first, second error) {
 	t.Helper()
-	joined, ok := err.(interface{ Unwrap() []error })
+	joined, ok := err.(interface{ Unwrap() []error }) //nolint:errorlint // Require the direct join, not a wrapped one.
 	if !ok || len(joined.Unwrap()) != 2 {
 		t.Fatalf("error = %v, want two ordered causes %v then %v", err, first, second)
 	}
@@ -965,7 +965,7 @@ func initStopCauses(t *testing.T, err error, mode uint32, stop error) {
 			t.Fatalf("stop = %v, want the returned object", err)
 		}
 	case 9:
-		joined, ok := err.(interface{ Unwrap() []error })
+		joined, ok := err.(interface{ Unwrap() []error }) //nolint:errorlint // Require the direct join, not a wrapped one.
 		if !ok || len(joined.Unwrap()) != 2 || !sameError(joined.Unwrap()[0], stop) {
 			t.Fatalf("stop and abort = %v, want two ordered causes", err)
 		}
