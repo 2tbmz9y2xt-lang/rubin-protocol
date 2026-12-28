@@ -3324,10 +3324,11 @@ func testCompleteQualificationBindings(t *testing.T) {
 }
 
 type completePlanBindCase struct {
-	name   string
-	height uint64
-	reads  uint64
-	edit   func(*testing.T, *ImageCompleteHeaderFactV1)
+	name       string
+	editHeight uint64
+	height     uint64
+	reads      uint64
+	edit       func(*testing.T, *ImageCompleteHeaderFactV1)
 }
 
 func completeRehashFact(t *testing.T, fact *ImageCompleteHeaderFactV1) {
@@ -3345,25 +3346,27 @@ func completePlanBindGuardCases(t *testing.T, w *historyTestWorld) []completePla
 	blkWork, workErr := WorkFromTarget(targetBytes)
 	logicalMDBXAssert(t, workErr == nil && blkWork.Cmp(big.NewInt(720)) == 0, "target work: %v %v", blkWork, workErr)
 	return []completePlanBindCase{
-		{"unlinked_base_header_at_h1", 1, 13, func(_ *testing.T, f *ImageCompleteHeaderFactV1) {
+		{"unlinked_base_header_at_h1", 1, 1, 13, func(_ *testing.T, f *ImageCompleteHeaderFactV1) {
 			f.RawHeader, f.Hash, f.Parent = w.facts[720].RawHeader, w.facts[720].Hash, w.facts[720].Parent
 		}},
-		{"unlinked_pin_header_at_h0", 0, 8, func(_ *testing.T, f *ImageCompleteHeaderFactV1) {
+		{"unlinked_pin_header_at_h0", 0, 0, 8, func(_ *testing.T, f *ImageCompleteHeaderFactV1) {
 			f.RawHeader, f.Hash, f.Parent = w.facts[100].RawHeader, w.facts[100].Hash, w.facts[100].Parent
 		}},
-		{"fact_height_mismatch", 1, 13, func(_ *testing.T, f *ImageCompleteHeaderFactV1) { f.Height = 2 }},
-		{"fact_parent_mismatch", 1, 13, func(_ *testing.T, f *ImageCompleteHeaderFactV1) { f.Parent[0] ^= 1 }},
-		{"pin_hash_mismatch_at_h100", 100, 508, func(t *testing.T, f *ImageCompleteHeaderFactV1) { completeRenonce(t, f, true) }},
-		{"zero_target_work_err", 1, 13, func(t *testing.T, f *ImageCompleteHeaderFactV1) {
+		{"unlinked_base_at_h720", 719, 720, 3_608, func(t *testing.T, f *ImageCompleteHeaderFactV1) { completeRenonce(t, f, true) }},
+		{"genesis_hash_mismatch_at_h0", 0, 0, 8, func(t *testing.T, f *ImageCompleteHeaderFactV1) { completeRenonce(t, f, true) }},
+		{"fact_height_mismatch", 1, 1, 13, func(_ *testing.T, f *ImageCompleteHeaderFactV1) { f.Height = 2 }},
+		{"fact_parent_mismatch", 1, 1, 13, func(_ *testing.T, f *ImageCompleteHeaderFactV1) { f.Parent[0] ^= 1 }},
+		{"pin_hash_mismatch_at_h100", 100, 100, 508, func(t *testing.T, f *ImageCompleteHeaderFactV1) { completeRenonce(t, f, true) }},
+		{"zero_target_work_err", 1, 1, 13, func(t *testing.T, f *ImageCompleteHeaderFactV1) {
 			clear(f.RawHeader[76:108])
 			completeRehashFact(t, f)
 		}},
-		{"work_reaches_base_below_base", 1, 13, func(t *testing.T, f *ImageCompleteHeaderFactV1) {
+		{"work_reaches_base_below_base", 1, 1, 13, func(t *testing.T, f *ImageCompleteHeaderFactV1) {
 			copy(f.RawHeader[76:108], targetBytes[:])
 			completeRehashFact(t, f)
 			f.CumulativeChainwork = imageCompleteWork40FromUint64(721)
 		}},
-		{"cumulative_sum_mismatch", 1, 13, func(_ *testing.T, f *ImageCompleteHeaderFactV1) {
+		{"cumulative_sum_mismatch", 1, 1, 13, func(_ *testing.T, f *ImageCompleteHeaderFactV1) {
 			f.CumulativeChainwork = imageCompleteWork40FromUint64(3)
 		}},
 	}
@@ -3379,7 +3382,7 @@ func testCompletePlanBindGuards(t *testing.T, w *historyTestWorld) {
 			r.editPlan = func(*ImageCompletePlanRequestV1) {
 				beforePoints = r.alias.Spent().PointReads
 				r.header = func(fact *ImageCompleteHeaderFactV1) {
-					if fact.Height == tc.height {
+					if fact.Height == tc.editHeight {
 						edited = true
 						tc.edit(t, fact)
 					}
