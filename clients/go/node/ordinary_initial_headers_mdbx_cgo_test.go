@@ -999,8 +999,9 @@ func initCeilingRows() []initRow {
 	}
 }
 
-// initWorkBounds supplies memory that faults on a read, so a refusal passes only without the work that it precedes. The
-// same refusals of readable inputs give the same results.
+// initWorkBounds supplies memory that faults on a read, so a refusal passes only without a read of the records or a copy
+// of the Work that it precedes. The same refusals of readable inputs give the same results. For the count it also
+// compares allocations, which show a map or another allocation made for the records without a read of them.
 func initWorkBounds(t *testing.T) {
 	wide := func(bits uint) HeaderCandidateRecord148V1 {
 		r := initSet().child
@@ -1014,11 +1015,18 @@ func initWorkBounds(t *testing.T) {
 		}
 		limits := initLimits()
 		limits.MaxTransitionHeaders = 1
-		untagged := initNew(t, limits, many...)
-		untagged.in.provenance = [32]byte{}
-		untagged.refuse(t, initWant{outcome: 4})
-		initNew(t, limits, many...).refuse(t, initWant{outcome: 4, candidate: 5})
+		allocations := func(received initRecords, provenance [32]byte, want initWant) float64 {
+			u := initNew(t, limits, received...)
+			u.in.provenance = provenance
+			u.refuse(t, want)
+			return minAllocsPerRun(100, 5, func() { u.call() })
+		}
 		initNew(t, limits, many[:2]...).refuse(t, initWant{outcome: 4, candidate: 5})
+		short := allocations(many[:2], [32]byte{}, initWant{outcome: 4})
+		untagged := allocations(many, [32]byte{}, initWant{outcome: 4})
+		counted := allocations(many, [32]byte{9}, initWant{outcome: 4, candidate: 5})
+		cxEqual(t, "allocations before the publication refusal for 64 records and for 2", untagged, short)
+		cxEqual(t, "allocations of the count refusal and of the publication refusal", counted, untagged)
 		u := initNew(t, limits)
 		u.in.observation.received = initUnreadableRecords(t)
 		u.refuseUnread(t, initWant{outcome: 4, candidate: 5})
@@ -1063,14 +1071,15 @@ func initRefusedReservation(t *testing.T, r HeaderCandidateRecord148V1) {
 	cxEqual(t, "refused plan", plan, hcPlan{})
 }
 
-// refuseUnread calls once with unreadable input and reports a fault or a panic of the call as a failure. It does not
-// read the supplied records itself.
+// refuseUnread calls once with unreadable input and reports a fault or a panic of the call as a failure. The panic of a
+// slice with an impossible length is one of them, a map with such a hint makes none. It does not read the supplied
+// records itself.
 func (u *initUse) refuseUnread(t *testing.T, want initWant) {
 	t.Helper()
 	before := hcInnerOf(u.owner)
 	got, fault := initFaults(u.call)
 	if fault != nil {
-		t.Fatalf("refusal reads or sizes by the supplied input: %v", fault)
+		t.Fatalf("refusal reads the supplied input or makes a slice of its length: %v", fault)
 	}
 	want.check(t, got)
 	hcRefused(t, "next inventory", u.inventory(t), consensus.HeaderCandidateIncompleteV1, 1)
@@ -1096,8 +1105,8 @@ func initPages(t *testing.T) []byte {
 	return pages
 }
 
-// initUnreadableRecords is a slice whose first record faults on a read. Its length exceeds the memory that a copy or an
-// index of one byte for each record could have.
+// initUnreadableRecords is a slice whose first record faults on a read. A copy of it or a slice of one byte for each
+// record panics, because its length exceeds the largest allocation. A map ignores such a length as its hint.
 func initUnreadableRecords(t *testing.T) initRecords {
 	t.Helper()
 	return unsafe.Slice((*HeaderCandidateRecord148V1)(unsafe.Pointer(&initPages(t)[0])), 1<<50)
