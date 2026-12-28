@@ -2670,46 +2670,104 @@ func testCompleteScopeBindingsReplacement(t *testing.T, s completeShape, tag byt
 	})
 }
 
+type completeForeignCase struct {
+	name    string
+	edit    func(r *completeRun, req *ImageCompletePlanRequestV1)
+	restore func(r *completeRun)
+}
+
 func testCompleteScopeBindingsForeign(t *testing.T, w *historyTestWorld) {
-	for _, tc := range []struct {
-		name string
-		edit func(r *completeRun, req *ImageCompletePlanRequestV1)
-	}{
-		{"zero_receipt", func(_ *completeRun, req *ImageCompletePlanRequestV1) { req.Receipt = ImageCompleteHistoryCoverageV1{} }},
+	for _, tc := range []completeForeignCase{
+		{"zero_receipt", func(_ *completeRun, req *ImageCompletePlanRequestV1) { req.Receipt = ImageCompleteHistoryCoverageV1{} }, nil},
 		{"different_attempt", func(_ *completeRun, req *ImageCompletePlanRequestV1) {
 			req.Input.Attempt = uint64(10)
 			req.Ownership = completeMust(NewImageCompleteOwnershipViewV1(req.Input.Reader, req.Input.DatabaseID, uint64(10), req.Input.ExpectedOriginal.Destination, nil, nil))
-		}},
+		}, nil},
 		{"independent_grant", func(r *completeRun, req *ImageCompletePlanRequestV1) {
 			alt := newImageHistoryGrant(historyDeadline, r.alias.Initial(), r.clock)
 			alt.state.balance.spent = r.alias.Spent()
 			req.Input.Grant = alt
-		}},
+		}, nil},
+		{"grant_pointer_alias", func(_ *completeRun, req *ImageCompletePlanRequestV1) {
+			alias := *req.Input.Grant
+			req.Input.Grant = &alias
+		}, nil},
+		{"different_incarnation", func(r *completeRun, _ *ImageCompletePlanRequestV1) { r.incarnation = 8 }, func(r *completeRun) { r.incarnation = 7 }},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			r := newCompleteRun(w, 1_448)
-			var origIn historyInput
-			var origReceipt ImageCompleteHistoryCoverageV1
-			var before historyBudget
-			var eligible bool
-			r.editPlan = func(req *ImageCompletePlanRequestV1) {
-				origIn, origReceipt, before = *req.Input, req.Receipt, r.alias.Spent()
-				tc.edit(r, req)
-			}
-			r.afterPlan = func(_ testing.TB, req *ImageCompletePlanRequestV1, _ mdbx.TreeImagePublicationV1, _ *ImageCompleteHistoryFailureV1, _ error) {
-				eligible = origReceipt.MatchesScope(&origIn)
-				logicalMDBXAssert(t, req.Input.Grant.Spent() == historySum(before, historyPoints(4)), "plan spent %+v after %+v", req.Input.Grant.Spent(), before)
-				if tc.name == "independent_grant" {
-					logicalMDBXAssert(t, r.alias.Spent() == before, "original grant changed %+v", r.alias.Spent())
-				}
-			}
-			failure, err := r.planRefused(t, false)
-			assertCompleteReceiptRefusal(t, failure, err)
-			logicalMDBXAssert(t, eligible && len(r.grown) == 0, "foreign receipt %s", tc.name)
-		})
+		t.Run(tc.name, func(t *testing.T) { runCompleteForeignCase(t, w, tc) })
 	}
+	t.Run("different_reader", func(t *testing.T) { testCompleteScopeBindingsDifferentReader(t, w) })
 	t.Run("same_address_grant", func(t *testing.T) { testCompleteScopeBindingsSameAddrGrant(t, w) })
 	t.Run("other_account", func(t *testing.T) { testCompleteScopeBindingsOtherAccount(t, w) })
+}
+
+func runCompleteForeignCase(t *testing.T, w *historyTestWorld, tc completeForeignCase) {
+	r := newCompleteRun(w, 1_448)
+	var origIn historyInput
+	var origReceipt ImageCompleteHistoryCoverageV1
+	var before, planSpent historyBudget
+	var eligible bool
+	r.editPlan = func(req *ImageCompletePlanRequestV1) {
+		origIn, origReceipt, before = *req.Input, req.Receipt, r.alias.Spent()
+		tc.edit(r, req)
+	}
+	r.afterPlan = func(_ testing.TB, req *ImageCompletePlanRequestV1, _ mdbx.TreeImagePublicationV1, _ *ImageCompleteHistoryFailureV1, _ error) {
+		planSpent = req.Input.Grant.Spent()
+		if tc.restore != nil {
+			tc.restore(r)
+		}
+		eligible = origReceipt.MatchesScope(&origIn)
+	}
+	failure, err := r.planRefused(t, false)
+	assertCompleteReceiptRefusal(t, failure, err)
+	wantSpent := historySum(before, historyPoints(4))
+	origOK := tc.name != "independent_grant" || r.alias.Spent() == before
+	logicalMDBXAssert(t, allImageChecks(planSpent == wantSpent, origOK, eligible, len(r.grown) == 0), "foreign receipt %s: spent=%+v want=%+v orig=%+v eligible=%t grown=%v", tc.name, planSpent, wantSpent, r.alias.Spent(), eligible, r.grown)
+}
+
+func testCompleteScopeBindingsDifferentReader(t *testing.T, w *historyTestWorld) {
+	w2 := completeBase720.world(t, w.dbID[0])
+	r := newCompleteRun(w, 1_448)
+	var captured *ImageCompletePlanRequestV1
+	var origIn historyInput
+	var origReceipt ImageCompleteHistoryCoverageV1
+	var before, planSpent historyBudget
+	var eligible, distinctReader bool
+	var secondTruth mdbx.CommitTruth
+	var secondStage mdbx.UpdateStage
+	var secondIndex int
+	var secondErr error
+	r.editPlan = func(req *ImageCompletePlanRequestV1) {
+		captured, origIn, origReceipt, before = req, *req.Input, req.Receipt, r.alias.Spent()
+	}
+	r.beside = func(_ *mdbx.OperationAccount, run func() error) error {
+		var planErr error
+		secondErr = w2.owner.WithOperation(mdbx.LaneOperation, func(otherAcct *mdbx.OperationAccount) error {
+			var err error
+			secondTruth, secondStage, secondIndex, err = w2.store.UpdateImageV1(otherAcct, func(reader2 *mdbx.Reader) (mdbx.TreeImagePublicationV1, error) {
+				distinctReader = reader2 != origIn.Reader
+				origReader, origOwn := captured.Input.Reader, captured.Ownership
+				captured.Input.Reader = reader2
+				captured.Ownership = completeMust(NewImageCompleteOwnershipViewV1(reader2, origIn.DatabaseID, origIn.Attempt, origIn.ExpectedOriginal.Destination, nil, nil))
+				defer func() { captured.Input.Reader, captured.Ownership = origReader, origOwn }()
+				planErr = run()
+				return mdbx.TreeImagePublicationV1{}, errHistoryStop
+			})
+			return err
+		})
+		return planErr
+	}
+	r.afterPlan = func(_ testing.TB, req *ImageCompletePlanRequestV1, _ mdbx.TreeImagePublicationV1, _ *ImageCompleteHistoryFailureV1, _ error) {
+		planSpent = req.Input.Grant.Spent()
+		eligible = origReceipt.MatchesScope(&origIn)
+	}
+	failure, err := r.planRefused(t, false)
+	assertCompleteReceiptRefusal(t, failure, err)
+	wantSpent := historySum(before, historyPoints(4))
+	logicalMDBXAssert(t, allImageChecks(distinctReader, secondTruth == mdbx.CommitTruthOld, secondStage == mdbx.UpdateStagePrewrite, secondIndex == -1,
+		any(secondErr) == any(errHistoryStop), planSpent == wantSpent, eligible, len(r.grown) == 0),
+		"different reader refusal: distinct=%t second=(%v,%v,%d,%v) spent=%+v want=%+v eligible=%t grown=%v",
+		distinctReader, secondTruth, secondStage, secondIndex, secondErr, planSpent, wantSpent, eligible, r.grown)
 }
 
 func testCompleteScopeBindingsSameAddrGrant(t *testing.T, w *historyTestWorld) {
