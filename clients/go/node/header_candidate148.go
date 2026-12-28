@@ -181,8 +181,9 @@ func (o *HeaderCandidateOwner148V1) VersionV1() uint64 { return o.version.Load()
 
 // CloseV1 destroys the owner without waiting for guards (RUB-1550 api_contract CloseV1). Afterwards Inventory148V1 is
 // Incomplete, ProtectV1 returns current false with a non-nil release, mutators return Closed, Header148V1 returns false,
-// LookupV1 returns the zero record and false, and VersionV1 keeps the version current at close. A waiting EstablishV1,
-// PublishV1 or UnknownV1 is woken and returns Closed with no effect and no receipt; a later guard release applies nothing.
+// LookupV1 returns the zero record and false, and VersionV1 keeps the version current at close. A waiting establishment,
+// EstablishV1 included, PublishV1 or UnknownV1 is woken and returns Closed with no effect and no receipt; a later guard
+// release applies nothing.
 // Attached C2 records and charges are cleared; LookupContextV1 returns Unavailable with CandidateOutcome Closed.
 func (o *HeaderCandidateOwner148V1) CloseV1() {
 	o.mu.Lock()
@@ -197,8 +198,8 @@ func (o *HeaderCandidateOwner148V1) CloseV1() {
 // ProtectV1 takes a shared guard; it holds mu only briefly and never waits for another guard or for a publication that
 // waits for guards. current is true exactly when the owner is established, not latched, not closed and version is
 // current. The release is non-nil on every return and a second call of one release is a no-op. Every guard, whatever
-// its current value, holds back EstablishV1, UnknownV1 and a state-changing PublishV1 until its release runs; a
-// Changed-false PublishV1 does not wait.
+// its current value, holds back an establishment, EstablishV1 included, UnknownV1 and a state-changing PublishV1 until
+// its release runs; a Changed-false PublishV1 does not wait.
 func (o *HeaderCandidateOwner148V1) ProtectV1(version uint64) (bool, func()) {
 	o.mu.Lock()
 	o.guards++
@@ -253,7 +254,8 @@ func (o *HeaderCandidateOwner148V1) lookup(hash [32]byte) *hcEntry {
 	return o.recs[hash]
 }
 
-// gate evaluates first-refusal rows 1-3; wantEstablished is false only for EstablishV1.
+// gate returns the first of Closed, UnknownSource, NotEstablished and AlreadyEstablished that applies, otherwise OK.
+// wantEstablished is false only for an establishment.
 func (o *HeaderCandidateOwner148V1) gate(wantEstablished bool) HeaderCandidateOutcome148V1 {
 	switch {
 	case o.closed:

@@ -1,0 +1,1437 @@
+//go:build cgo && (darwin || linux) && (amd64 || arm64)
+
+package node
+
+import (
+	"crypto/sha3"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math"
+	"math/big"
+	"os"
+	"runtime"
+	"runtime/debug"
+	"slices"
+	"strings"
+	"syscall"
+	"testing"
+	"testing/synctest"
+	"time"
+	"unsafe"
+
+	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus"
+)
+
+const (
+	initTime  = 1772020800
+	initChain = "a0843219272b9068c0318fd1ba86c17ce1a119c69dbeb5d9f7d1a88dfeb4c039"
+	initHash  = "f063746adc88e7f7b63edc754fc76ccc9db96f9e08f3a09697e125b453421f30"
+)
+
+type initRecords = []HeaderCandidateRecord148V1
+
+// initSource is one received-header source. It refuses to advance while its protection names an observation.
+type initSource struct {
+	received initRecords
+	revision uint64
+	held     *initialHeaderProtection148
+	answer   func() (bool, error)
+	calls    int
+}
+
+// initRead is the currency of one captured revision.
+type initRead struct {
+	source   *initSource
+	revision uint64
+}
+
+func (r *initRead) CurrentV1() (bool, error) {
+	r.source.calls++
+	if r.source.answer != nil {
+		return r.source.answer()
+	}
+	return r.source.revision == r.revision, nil
+}
+
+func (s *initSource) observe() *initialHeaderObservation148 {
+	return &initialHeaderObservation148{source: [32]byte{8}, complete: true, received: s.received, producer: &initRead{source: s, revision: s.revision}}
+}
+
+func (s *initSource) protect(o *HeaderCandidateOwner148V1, observation *initialHeaderObservation148) *initialHeaderProtection148 {
+	s.held = &initialHeaderProtection148{owner: o, observation: observation}
+	return s.held
+}
+
+func (s *initSource) advance(received initRecords) bool {
+	if s.held != nil && s.held.observation != nil {
+		return false
+	}
+	s.received = received
+	s.revision++
+	return true
+}
+
+func initRecord(raw [148]byte, height uint64, work int64) HeaderCandidateRecord148V1 {
+	r := HeaderCandidateRecord148V1{Raw: raw, Hash: cxHash(raw), Height: height, Work: big.NewInt(work), Provenance: [32]byte{9}}
+	copy(r.Parent[:], raw[4:36])
+	return r
+}
+
+// initChild mines a record at height 1 with Work 2 on parent, after seconds later than the genesis.
+func initChild(parent [32]byte, after uint64, target byte) HeaderCandidateRecord148V1 {
+	return initRecord(cxMine(parent, initTime+after, cxTarget(target)), 1, 2)
+}
+
+// initHeaders holds the published genesis header, two children in one chain and a second direct child.
+type initHeaders struct {
+	genesis                 [32]byte
+	root, child, grand, sib HeaderCandidateRecord148V1
+}
+
+func initSet() *initHeaders {
+	h := &initHeaders{genesis: decodeHexToBytes32(initHash)}
+	h.root = initRecord([148]byte(initPublished()[:148]), 0, 1)
+	h.child = initChild(h.genesis, 1, 255)
+	h.grand = initRecord(cxMine(h.child.Hash, initTime+2, cxTarget(255)), 2, 3)
+	h.sib = initChild(h.genesis, 2, 255)
+	return h
+}
+
+// wrongRoot is the genesis header with one changed nonce byte and its own hash.
+func (h *initHeaders) wrongRoot() HeaderCandidateRecord148V1 {
+	raw := h.root.Raw
+	raw[140] ^= 1
+	return initRecord(raw, 0, 1)
+}
+
+// orphan is a direct child whose parent hash differs from the genesis in one byte.
+func (h *initHeaders) orphan() HeaderCandidateRecord148V1 {
+	parent := h.genesis
+	parent[0] ^= 1
+	return initChild(parent, 1, 255)
+}
+
+func initPublished() []byte { return decodeHexToBytesExact(initial148GenesisBlockHex, 298) }
+
+func initLimits() HeaderCandidateLimits148V1 {
+	return HeaderCandidateLimits148V1{MaxTips: 4, MaxHeaders: 4, MaxRetainedBytes: 4096, MaxTransitionHeaders: 4, MaxSnapshotBytes: 4096, MaxLeases: 4}
+}
+
+// initUse is one owner with a protected current observation and the approved publication. supplied and works keep the
+// records, their Work pointers and values as the test supplied them.
+type initUse struct {
+	owner    *HeaderCandidateOwner148V1
+	source   *initSource
+	in       initialHeaders148
+	supplied initRecords
+	works    []string
+}
+
+func initNew(t testing.TB, limits HeaderCandidateLimits148V1, received ...HeaderCandidateRecord148V1) *initUse {
+	t.Helper()
+	return initFor(hcNew(t, limits), received...)
+}
+
+// initFor gives an existing owner its own source with the received records.
+func initFor(o *HeaderCandidateOwner148V1, received ...HeaderCandidateRecord148V1) *initUse {
+	u := &initUse{owner: o, source: &initSource{received: received}}
+	u.in.genesis = consensus.PublishedGenesisContextV1{ChainID: decodeHexToBytes32(initChain), GenesisHash: decodeHexToBytes32(initHash), Published: initPublished()}
+	u.in.provenance = [32]byte{9}
+	u.observe()
+	return u
+}
+
+// observe takes a new read of the source and protects it for the owner.
+func (u *initUse) observe() {
+	u.in.observation = u.source.observe()
+	u.in.protection = u.source.protect(u.owner, u.in.observation)
+	u.supplied, u.works = slices.Clone(u.source.received), initWorks(u.source.received)
+}
+
+// initHold is the content of the caller's protection and of its observation.
+type initHold struct {
+	protection  initialHeaderProtection148
+	observation initialHeaderObservation148
+}
+
+func (u *initUse) hold() initHold {
+	var h initHold
+	if u.in.protection != nil {
+		h.protection = *u.in.protection
+	}
+	if u.in.observation != nil {
+		h.observation = *u.in.observation
+	}
+	return h
+}
+
+// held requires that the source still holds this protection and refuses an advance.
+func (u *initUse) held(t *testing.T, label string) {
+	t.Helper()
+	cxEqual(t, label, u.source.held == u.in.protection && !u.source.advance(nil), true)
+}
+
+// free requires that the call left the owner mutex free. The test uses it only while no goroutine works on the owner,
+// so a held mutex fails here instead of blocking the next access.
+func (u *initUse) free(t *testing.T) {
+	t.Helper()
+	if !u.owner.mu.TryLock() {
+		t.Fatal("owner mutex still held")
+	}
+	u.owner.mu.Unlock()
+}
+
+// inventory is the next inventory of the owner after a check that the mutex is free.
+func (u *initUse) inventory(t *testing.T) consensus.HeaderCandidateInventory148V1 {
+	t.Helper()
+	u.free(t)
+	return u.owner.Inventory148V1(4096)
+}
+
+type initResult struct {
+	pub      HeaderCandidatePublication148V1
+	decision HeaderContextDecision148V1
+}
+
+func (u *initUse) call() initResult {
+	pub, d := u.owner.establishInitialHeaders148(u.in)
+	return initResult{pub, d}
+}
+
+// initWant is a refusal tuple. message replaces cause for the genesis identity error; uncalled expects no currency
+// call; closed expects the owner closed when the call returns.
+type initWant struct {
+	outcome, mismatch, candidate uint8
+	cause                        error
+	message                      string
+	uncalled, closed             bool
+}
+
+func (w initWant) check(t *testing.T, got initResult) {
+	t.Helper()
+	if w.message != "" {
+		cxEqual(t, "identity error", got.decision.Cause, error(&consensus.TxError{Code: consensus.BLOCK_ERR_LINKAGE_INVALID, Msg: w.message}))
+		got.decision.Cause = nil
+	}
+	cxDecision(t, "refusal", got.decision, w.outcome, w.mismatch, w.candidate, w.cause)
+	cxEqual(t, "refusal receipt", got.pub, HeaderCandidatePublication148V1{})
+}
+
+// refuse calls once and observes the decision, the receipt, the next inventory, the owner and the supplied records.
+func (u *initUse) refuse(t *testing.T, want initWant) {
+	t.Helper()
+	before := hcInnerOf(u.owner)
+	before.closed = want.closed
+	var received initRecords
+	if u.in.observation != nil {
+		received = u.in.observation.received
+	}
+	kept, works, hold := slices.Clone(received), initWorks(received), u.hold()
+	want.check(t, u.call())
+	hcRefused(t, "next inventory", u.inventory(t), consensus.HeaderCandidateIncompleteV1, before.version)
+	calls := 1
+	if want.uncalled {
+		calls = 0
+	}
+	cxEqual(t, "currency calls", u.source.calls, calls)
+	cxEqual(t, "owner unchanged", hcInnerOf(u.owner), before)
+	cxEqual(t, "supplied records and Work pointers unchanged", slices.Equal(received, kept), true)
+	cxEqual(t, "supplied Work values unchanged", initWorks(received), works)
+	cxEqual(t, "protection unchanged", u.hold(), hold)
+}
+
+// next requires that a new complete use of the owner is admitted after a refusal or an unwind. It supplies one child, or
+// the empty set where the owner retains less than one record.
+func (u *initUse) next(t *testing.T) {
+	t.Helper()
+	var received initRecords
+	if u.owner.limits.MaxRetainedBytes >= 253 {
+		received = initRecords{initSet().child}
+	}
+	use := initFor(u.owner, received...)
+	var got initResult
+	hcWithin(t, "next call", func() { got = use.call() })
+	use.admitted(t, got, uint64(180*len(received)), received...)
+}
+
+func initWorks(received initRecords) []string {
+	works := make([]string, 0, len(received))
+	for _, r := range received {
+		works = append(works, fmt.Sprint(r.Work))
+	}
+	return works
+}
+
+// admitted checks the receipt, then the immediate inventory, then the retained source, records and counters.
+func (u *initUse) admitted(t *testing.T, got initResult, payload uint64, want ...HeaderCandidateRecord148V1) consensus.HeaderCandidateInventory148V1 {
+	t.Helper()
+	cxDecision(t, "admitted", got.decision, 0, 0, 0, nil)
+	cxEqual(t, "receipt", got.pub, HeaderCandidatePublication148V1{Changed: true, Version: 2, Added: hcHashes(want...), Retired: [][32]byte{}})
+	inv := u.inventory(t)
+	cxEqual(t, "inventory version", inv.Version, uint64(2))
+	hcInvExact(t, "inventory", inv, want[max(len(want)-1, 0):], want, payload)
+	u.owner.mu.Lock()
+	source := u.owner.source
+	u.owner.mu.Unlock()
+	cxEqual(t, "owner source", source, [32]byte{8})
+	for i := range want {
+		r, ok := u.owner.LookupV1(want[i].Hash)
+		cxEqual(t, "record admitted", ok, true)
+		cxEqual(t, "retained record", r, want[i])
+	}
+	cxEqual(t, "currency calls", u.source.calls, 1)
+	cxEqual(t, "supplied records and Work pointers after the admission", slices.Equal(u.in.observation.received, u.supplied), true)
+	cxEqual(t, "supplied Work values after the admission", initWorks(u.in.observation.received), u.works)
+	children := map[[32]byte]uint64{}
+	for i := range want {
+		children[want[i].Parent]++
+	}
+	cxEqual(t, "owner members, charges, counters, guards, leases and prepared slot", hcInnerOf(u.owner), hcInner{
+		version: 2, tips: uint64(min(len(want), 1)), headers: len(want), members: initMembers(want), kids: hcCounts(children),
+		established: true, source: [32]byte{8},
+	})
+	return inv
+}
+
+// initMembers renders records as hcInnerOf does, each with the charge of 252 fixed bytes and its Work width.
+func initMembers(records initRecords) string {
+	members := make([]string, 0, len(records))
+	for _, r := range records {
+		charge := 252 + (r.Work.BitLen()+7)/8
+		members = append(members, fmt.Sprintf("%x|%x|%x|%d|%s|%x|%v|%d", r.Hash, r.Raw, r.Parent, r.Height, r.Work, r.Provenance, r.External, charge))
+	}
+	slices.Sort(members)
+	return strings.Join(members, ",")
+}
+
+// TestOrdinaryInitialHeadersMDBX stops after a failed admission, whose blocked call would block the later groups too.
+func TestOrdinaryInitialHeadersMDBX(t *testing.T) {
+	for _, group := range []struct {
+		name string
+		run  func(*testing.T)
+	}{
+		{"admitted", initAdmitted},
+		{"owner", initOwnerFirst},
+		{"evidence", initEvidence},
+		{"currency", initCurrency},
+		{"superseded", initSuperseded},
+		{"genesis", initGenesisRefusals},
+		{"bound", initBound},
+		{"order", initOrder},
+		{"records", initRecordRefusals},
+		{"work", initWorkBounds},
+		{"guard", initGuard},
+		{"rival", initRival},
+		{"closing", initClosing},
+		{"unwind", initUnwind},
+		{"retention", initRetention},
+		{"room", initRoom},
+		{"aliasing", initAliasing},
+	} {
+		passed := t.Run(group.name, func(t *testing.T) {
+			// The timer runs on the real clock, also while a bubble of the group blocks.
+			watchdog := time.AfterFunc(2*time.Minute, func() {
+				debug.SetTraceback("all")
+				panic("group " + group.name + " is blocked")
+			})
+			defer watchdog.Stop()
+			group.run(t)
+		})
+		if !passed && group.name == "admitted" {
+			return
+		}
+	}
+}
+
+func initAdmitted(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		payload uint64
+		set     func(*initHeaders) initRecords
+	}{
+		{"empty", 0, func(*initHeaders) initRecords { return nil }},
+		{"genesis", 180, func(h *initHeaders) initRecords { return initRecords{h.root} }},
+		{"child", 180, func(h *initHeaders) initRecords { return initRecords{h.child} }},
+		{"genesis-child", 328, func(h *initHeaders) initRecords { return initRecords{h.root, h.child} }},
+		{"child-latest-time", 180, func(h *initHeaders) initRecords { return initRecords{initChild(h.genesis, 7200, 255)} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u, want := initNew(t, initLimits(), tc.set(initSet())...), tc.set(initSet())
+			var got initResult
+			hcWithin(t, "first call", func() { got = u.call() })
+			u.admitted(t, got, tc.payload, want...)
+			if len(want) != 0 {
+				cxEqual(t, "ordinary establishment", hcEst(t, hcNew(t, initLimits()), [32]byte{8}, want), HeaderCandidateOutcome148V1(8))
+			}
+		})
+	}
+}
+
+// initLatch prepares a source change on an owner at version two and reports its outcome as unknown.
+func initLatch(t *testing.T, o *HeaderCandidateOwner148V1) {
+	t.Helper()
+	tr := hcTr(o, nil)
+	tr.NewSource = [32]byte{10}
+	cxEqual(t, "latch", hcPrepOK(t, o, tr).UnknownV1(), HeaderCandidateOutcome148V1(0))
+	cxEqual(t, "latched version", o.VersionV1(), uint64(3))
+}
+
+// initOwnerFirst gives a nonfresh owner a later failure at the same time.
+func initOwnerFirst(t *testing.T) {
+	empty := func(t *testing.T, u *initUse) {
+		pub, out := u.owner.EstablishV1([32]byte{8}, nil)
+		cxEqual(t, "setup", out != 0 || pub.Version != 2, false)
+	}
+	t.Run("closed-read-failed", func(t *testing.T) {
+		u := initNew(t, initLimits(), initSet().child)
+		u.owner.CloseV1()
+		u.in.readErr = errors.New("source read")
+		u.refuse(t, initWant{outcome: 2, candidate: 1, uncalled: true, closed: true})
+	})
+	t.Run("latched-missing-observation", func(t *testing.T) {
+		u := initNew(t, initLimits())
+		empty(t, u)
+		initLatch(t, u.owner)
+		u.in.observation = nil
+		u.refuse(t, initWant{outcome: 2, candidate: 2, uncalled: true})
+	})
+	t.Run("established-wrong-chain", func(t *testing.T) {
+		u := initNew(t, initLimits())
+		empty(t, u)
+		u.in.genesis.ChainID[0] ^= 1
+		before := hcInnerOf(u.owner)
+		initWant{outcome: 2, candidate: 14}.check(t, u.call())
+		inv := u.inventory(t)
+		cxEqual(t, "inventory version", inv.Version, uint64(2))
+		hcInvExact(t, "inventory", inv, nil, nil, 0)
+		cxEqual(t, "currency calls", u.source.calls, 0)
+		cxEqual(t, "owner unchanged", hcInnerOf(u.owner), before)
+	})
+}
+
+type initChange struct {
+	name   string
+	change func(*initUse)
+	want   initWant
+}
+
+// initRunBoth applies each change to a complete empty set and to a set with one direct child.
+func initRunBoth(t *testing.T, cases []initChange) {
+	for _, tc := range cases {
+		t.Run(tc.name+"-empty", func(t *testing.T) {
+			u := initNew(t, initLimits())
+			tc.change(u)
+			u.refuse(t, tc.want)
+			u.next(t)
+		})
+		t.Run(tc.name+"-child", func(t *testing.T) {
+			u := initNew(t, initLimits(), initSet().child)
+			tc.change(u)
+			u.refuse(t, tc.want)
+			u.next(t)
+		})
+	}
+}
+
+func initEvidence(t *testing.T) {
+	failed := fmt.Errorf("source wrapped: %w", errors.New("source read"))
+	var typed *cxNilError
+	other, err := NewHeaderCandidateOwner148V1(initLimits(), 7)
+	cxEqual(t, "foreign owner", err, nil)
+	foreign := func(u *initUse) { u.in.protection = u.source.protect(other, u.in.observation) }
+	anotherRead := func(u *initUse) { u.in.protection = u.source.protect(u.owner, u.source.observe()) }
+	unavailable := initWant{outcome: 2, uncalled: true}
+	inconsistent := initWant{outcome: 4, uncalled: true}
+	initRunBoth(t, []initChange{
+		{"read-failed", func(u *initUse) { u.in.readErr = failed }, initWant{outcome: 2, cause: failed, uncalled: true}},
+		{"read-failed-typed-nil", func(u *initUse) { u.in.readErr = typed }, initWant{outcome: 2, cause: typed, uncalled: true}},
+		{"read-failed-before-absence", func(u *initUse) { u.in.readErr, u.in.observation = failed, nil }, initWant{outcome: 2, cause: failed, uncalled: true}},
+		{"read-failed-before-protection", func(u *initUse) { u.in.readErr, u.in.protection = failed, nil }, initWant{outcome: 2, cause: failed, uncalled: true}},
+		{"read-failed-before-producer", func(u *initUse) { u.in.readErr, u.in.observation.producer = failed, nil }, initWant{outcome: 2, cause: failed, uncalled: true}},
+		{"read-failed-before-completeness", func(u *initUse) { u.in.readErr, u.in.observation.complete = failed, false }, initWant{outcome: 2, cause: failed, uncalled: true}},
+		{"read-failed-before-binding", func(u *initUse) { u.in.readErr = failed; foreign(u) }, initWant{outcome: 2, cause: failed, uncalled: true}},
+		{"no-observation", func(u *initUse) { u.in.observation = nil }, unavailable},
+		{"no-protection", func(u *initUse) { u.in.protection = nil }, unavailable},
+		{"no-producer", func(u *initUse) { u.in.observation.producer = nil }, unavailable},
+		{"incomplete", func(u *initUse) { u.in.observation.complete = false }, unavailable},
+		{"incomplete-before-binding", func(u *initUse) { u.in.observation.complete = false; foreign(u) }, unavailable},
+		{"no-producer-before-binding", func(u *initUse) { u.in.observation.producer = nil; foreign(u) }, unavailable},
+		{"no-producer-before-another-read", func(u *initUse) { u.in.observation.producer = nil; anotherRead(u) }, unavailable},
+		{"incomplete-before-another-read", func(u *initUse) { u.in.observation.complete = false; anotherRead(u) }, unavailable},
+		{"foreign-owner", foreign, inconsistent},
+		{"another-source", func(u *initUse) {
+			s := &initSource{}
+			observation := s.observe()
+			observation.source = [32]byte{11}
+			u.in.protection = s.protect(u.owner, observation)
+		}, inconsistent},
+		{"another-read", anotherRead, inconsistent},
+		{"binding-before-currency", func(u *initUse) {
+			foreign(u)
+			u.source.answer = func() (bool, error) { return false, failed }
+		}, inconsistent},
+	})
+}
+
+func initCurrency(t *testing.T) {
+	wrapped := fmt.Errorf("currency wrapped: %w", errors.New("currency"))
+	var typed *cxNilError
+	for _, tc := range []struct {
+		name  string
+		cause error
+	}{{"nil", nil}, {"wrapped", wrapped}, {"typed-nil", typed}} {
+		for _, current := range []bool{false, true} {
+			for _, during := range []string{"unchanged", "closed", "latched", "established", "other-chain"} {
+				name := fmt.Sprintf("current-%v-%s-%s", current, tc.name, during)
+				t.Run(name+"-empty", func(t *testing.T) { initCurrencyCase(t, current, tc.cause, during, nil) })
+				t.Run(name+"-child", func(t *testing.T) {
+					initCurrencyCase(t, current, tc.cause, during, initRecords{initSet().child})
+				})
+			}
+		}
+	}
+}
+
+// initCurrencyCase observes the protection, the free mutex and the absent guard from inside the currency call. The
+// owner stays fresh there, or is closed, or is established by a second complete call, or loses its source after that.
+// Each case except the unchanged one also supplies another chain.
+func initCurrencyCase(t *testing.T, current bool, cause error, during string, received initRecords) {
+	u := initNew(t, initLimits(), received...)
+	hold, rival := u.hold(), initFor(u.owner, received...)
+	var won initResult
+	var established hcInner
+	if during != "unchanged" {
+		u.in.genesis.ChainID[0] ^= 1
+	}
+	u.source.answer = func() (bool, error) {
+		if !u.owner.mu.TryLock() {
+			t.Fatal("currency call under the owner mutex")
+		}
+		guards := u.owner.guards
+		u.owner.mu.Unlock()
+		cxEqual(t, "guards at the currency call", guards, uint64(0))
+		u.held(t, "source held at the currency call")
+		cxEqual(t, "protection at the currency call", u.hold(), hold)
+		switch during {
+		case "closed":
+			u.owner.CloseV1()
+		case "established", "latched":
+			won = rival.call()
+			rival.free(t)
+			if during == "latched" {
+				initLatch(t, u.owner)
+			}
+			established = hcInnerOf(u.owner)
+		}
+		return current, cause
+	}
+	switch {
+	case during == "closed":
+		u.refuse(t, initWant{outcome: 2, candidate: 1, cause: cause, closed: true})
+	case during == "latched":
+		initWant{outcome: 2, candidate: 2, cause: cause}.check(t, u.call())
+		hcRefused(t, "next inventory", u.inventory(t), consensus.HeaderCandidateIncompleteV1, 3)
+		cxDecision(t, "second call", won.decision, 0, 0, 0, nil)
+		cxEqual(t, "currency calls", u.source.calls, 1)
+		cxEqual(t, "latched owner unchanged", hcInnerOf(u.owner), established)
+	case during == "established":
+		initWant{outcome: 2, candidate: 14, cause: cause}.check(t, u.call())
+		rival.admitted(t, won, uint64(180*len(received)), received...)
+		cxEqual(t, "currency calls", u.source.calls, 1)
+		cxEqual(t, "established owner unchanged", hcInnerOf(u.owner), established)
+	case !current:
+		u.refuse(t, initWant{outcome: 3, cause: cause})
+		u.next(t)
+	case cause != nil:
+		u.refuse(t, initWant{outcome: 2, cause: cause})
+		u.next(t)
+	case during == "other-chain":
+		u.refuse(t, initWant{outcome: 4, message: "genesis chain_id mismatch"})
+		u.next(t)
+	default:
+		u.admitted(t, u.call(), uint64(180*len(received)), received...)
+	}
+}
+
+// initSuperseded advances the producer between the read and its protection while the owner stays at version one.
+func initSuperseded(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		wrongChain bool
+		captured   initRecords
+	}{
+		{"empty", false, nil},
+		{"empty-wrong-chain", true, nil},
+		{"child", false, initRecords{initSet().child}},
+		{"child-wrong-chain", true, initRecords{initSet().child}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u, h := initNew(t, initLimits(), tc.captured...), initSet()
+			u.source.held = nil
+			cxEqual(t, "source advanced", u.source.advance(initRecords{h.child}), true)
+			u.in.protection = u.source.protect(u.owner, u.in.observation)
+			if tc.wrongChain {
+				u.in.genesis.ChainID[0] ^= 1
+			}
+			u.refuse(t, initWant{outcome: 3})
+			if tc.name != "empty" {
+				u.next(t)
+				return
+			}
+			u.source.calls = 0
+			u.observe()
+			u.admitted(t, u.call(), 180, initSet().child)
+		})
+	}
+}
+
+func initGenesisRefusals(t *testing.T) {
+	chain := func(u *initUse) { u.in.genesis.ChainID[0] ^= 1 }
+	hash := func(u *initUse) { u.in.genesis.GenesisHash[0] ^= 1 }
+	tail := func(u *initUse) { u.in.genesis.Published[297] ^= 1 }
+	absent := func(u *initUse) { u.in.genesis.Published = nil }
+	untagged := func(u *initUse) { u.in.provenance = [32]byte{} }
+	unnamed := func(u *initUse) { u.in.observation.source = [32]byte{} }
+	all := func(changes ...func(*initUse)) func(*initUse) {
+		return func(u *initUse) {
+			for _, change := range changes {
+				change(u)
+			}
+		}
+	}
+	published := func(block []byte) func(*initUse) {
+		return func(u *initUse) { u.in.genesis.Published = block }
+	}
+	wrongChain, wrongHash := initWant{outcome: 4, message: "genesis chain_id mismatch"}, initWant{outcome: 4, message: "genesis_hash mismatch"}
+	unavailable, inconsistent := initWant{outcome: 2}, initWant{outcome: 4}
+	initRunBoth(t, []initChange{
+		{"chain", chain, wrongChain},
+		{"hash", hash, wrongHash},
+		{"chain-and-hash", all(chain, hash), wrongChain},
+		{"consistent-substitute", initSubstitute, wrongChain},
+		{"chain-before-publication", all(chain, absent), wrongChain},
+		{"hash-before-publication", all(hash, absent), wrongHash},
+		{"no-publication", absent, unavailable},
+		{"empty-publication", published([]byte{}), inconsistent},
+		{"short-publication", published(initPublished()[:297]), inconsistent},
+		{"long-publication", published(append(initPublished(), 0)), inconsistent},
+		{"active-publication", published(DevnetGenesisBlockBytes()), inconsistent},
+		{"publication-last-byte", tail, inconsistent},
+		{"publication-header-byte", func(u *initUse) { u.in.genesis.Published[140] ^= 1 }, inconsistent},
+		{"no-provenance", untagged, inconsistent},
+		{"publication-before-provenance", all(absent, untagged), unavailable},
+		{"no-publication-before-source", all(absent, unnamed), unavailable},
+		{"publication-last-byte-before-source", all(tail, unnamed), inconsistent},
+		{"provenance-before-source", all(untagged, unnamed), inconsistent},
+		{"zero-source", unnamed, initWant{outcome: 4, candidate: 5}},
+	})
+}
+
+// initSubstitute supplies another publication whose own hash and chain ID commit to its bytes.
+func initSubstitute(u *initUse) {
+	block := u.in.genesis.Published
+	binary.LittleEndian.PutUint64(block[140:], binary.LittleEndian.Uint64(block[140:])+1)
+	u.in.genesis.GenesisHash = sha3.Sum256(block[:148])
+	u.in.genesis.ChainID = sha3.Sum256(append([]byte("RUBIN-GENESIS-v1"), block...))
+}
+
+// initContext holds the pair, the charges and the active mark of the attached context, but only the counts of its records
+// and pinned hashes. cxState compares their content.
+type initContext struct {
+	network, genesis     [32]byte
+	records, pinned      int
+	pins, bytes, scratch uint64
+	active               bool
+}
+
+func initContextOf(o *HeaderCandidateOwner148V1) initContext {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	s := o.context
+	return initContext{s.network, s.genesis, len(s.records), len(s.pinned), s.pins, s.bytes, s.scratch, s.active != nil}
+}
+
+// initBound attaches a context that binds its own pair to the fresh owner. A refused call is repeated and leaves the
+// context as it was. An admission adds no context record.
+func initBound(t *testing.T) {
+	approved := func() (network, genesis [32]byte) { return decodeHexToBytes32(initChain), decodeHexToBytes32(initHash) }
+	bind := func(t *testing.T, network, genesis [32]byte, received initRecords) *initUse {
+		o, err := NewHeaderCandidateContext148V1(initLimits(), cxLimits(), 7, network, genesis)
+		cxEqual(t, "context owner", err, nil)
+		return initFor(o, received...)
+	}
+	t.Run("approved", func(t *testing.T) {
+		network, genesis := approved()
+		u := bind(t, network, genesis, initRecords{initSet().child})
+		before := initContextOf(u.owner)
+		u.admitted(t, u.call(), 180, initSet().child)
+		cxEqual(t, "context after the admission", initContextOf(u.owner), before)
+	})
+	inconsistent := initWant{outcome: 4}
+	for _, tc := range []struct {
+		name             string
+		network, genesis byte
+		change           func(*initUse)
+		want             initWant
+	}{
+		{"network", 1, 0, func(*initUse) {}, inconsistent},
+		{"genesis", 0, 1, func(*initUse) {}, inconsistent},
+		{"supplied-chain-before-network", 1, 0, func(u *initUse) { u.in.genesis.ChainID[0] ^= 1 }, initWant{outcome: 4, message: "genesis chain_id mismatch"}},
+		{"supplied-hash-before-network", 1, 0, func(u *initUse) { u.in.genesis.GenesisHash[0] ^= 1 }, initWant{outcome: 4, message: "genesis_hash mismatch"}},
+		{"supplied-hash-before-genesis", 0, 1, func(u *initUse) { u.in.genesis.GenesisHash[0] ^= 1 }, initWant{outcome: 4, message: "genesis_hash mismatch"}},
+		{"network-before-publication", 1, 0, func(u *initUse) { u.in.genesis.Published = nil }, inconsistent},
+		{"genesis-before-publication", 0, 1, func(u *initUse) { u.in.genesis.Published = nil }, inconsistent},
+	} {
+		for name, received := range map[string]initRecords{"empty": nil, "child": {initSet().child}} {
+			t.Run(tc.name+"-"+name, func(t *testing.T) {
+				network, genesis := approved()
+				network[31] ^= tc.network
+				genesis[31] ^= tc.genesis
+				u := bind(t, network, genesis, received)
+				tc.change(u)
+				before, state := initContextOf(u.owner), cxState(u.owner)
+				u.refuse(t, tc.want)
+				cxEqual(t, "context after the refusal", initContextOf(u.owner), before)
+				cxEqual(t, "context records and owner after the refusal", cxState(u.owner), state)
+				u.source.calls = 0
+				u.refuse(t, tc.want)
+			})
+		}
+	}
+}
+
+type initRow struct {
+	name   string
+	set    func(*initHeaders) initRecords
+	want   initWant
+	limits func(*HeaderCandidateLimits148V1)
+}
+
+func initRecordRefusals(t *testing.T) {
+	for _, group := range []struct {
+		name string
+		rows []initRow
+	}{
+		{"invalid", initInvalidRows()},
+		{"conflict", initConflictRows()},
+		{"attachment", initAttachmentRows()},
+		{"parent", initParentRows()},
+		{"shape", initShapeRows()},
+		{"context", initContextRows()},
+		{"facts", initFactRows()},
+		{"ceiling", initCeilingRows()},
+	} {
+		for _, tc := range group.rows {
+			t.Run(group.name+"-"+tc.name, func(t *testing.T) {
+				limits := initLimits()
+				if tc.limits != nil {
+					tc.limits(&limits)
+				}
+				u := initNew(t, limits, tc.set(initSet())...)
+				u.refuse(t, tc.want)
+				u.next(t)
+			})
+		}
+	}
+}
+
+// initOrder combines a refusal of the publication or of the source with a later refusal of the records.
+func initOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		set    func(*initHeaders) initRecords
+		change func(*initUse)
+		want   initWant
+	}{
+		{"no-publication-before-records", func(h *initHeaders) initRecords {
+			h.child.Work = nil
+			return initRecords{h.child}
+		}, func(u *initUse) { u.in.genesis.Published = nil }, initWant{outcome: 2}},
+		{"provenance-before-records", func(h *initHeaders) initRecords {
+			h.child.Work = nil
+			return initRecords{h.child}
+		}, func(u *initUse) { u.in.provenance = [32]byte{} }, initWant{outcome: 4}},
+		{"source-before-conflict", func(h *initHeaders) initRecords {
+			h.child.Height = 2
+			return initRecords{h.root, h.child}
+		}, func(u *initUse) { u.in.observation.source = [32]byte{} }, initWant{outcome: 4, candidate: 5}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u := initNew(t, initLimits(), tc.set(initSet())...)
+			tc.change(u)
+			u.refuse(t, tc.want)
+			u.next(t)
+		})
+	}
+}
+
+func initOneHeader(l *HeaderCandidateLimits148V1) { l.MaxTransitionHeaders = 1 }
+
+func initRetained(limit uint64) func(*HeaderCandidateLimits148V1) {
+	return func(l *HeaderCandidateLimits148V1) { l.MaxRetainedBytes = limit }
+}
+
+// initWide is one bit above the 320-bit chainwork range.
+func initWide() *big.Int { return new(big.Int).Lsh(big.NewInt(1), 320) }
+
+func initInvalidRows() []initRow {
+	invalid := initWant{outcome: 4, candidate: 5}
+	child := func(change func(*HeaderCandidateRecord148V1)) func(*initHeaders) initRecords {
+		return func(h *initHeaders) initRecords { change(&h.child); return initRecords{h.root, h.child} }
+	}
+	both := child(func(*HeaderCandidateRecord148V1) {})
+	return []initRow{
+		{"count", both, invalid, initOneHeader},
+		{"count-before-conflict", child(func(r *HeaderCandidateRecord148V1) { r.Height = 2 }), invalid, initOneHeader},
+		{"zero-provenance", child(func(r *HeaderCandidateRecord148V1) { r.Provenance = [32]byte{} }), invalid, nil},
+		{"nil-work", child(func(r *HeaderCandidateRecord148V1) { r.Work = nil }), invalid, nil},
+		{"zero-work", child(func(r *HeaderCandidateRecord148V1) { r.Work = new(big.Int) }), invalid, nil},
+		{"negative-work", child(func(r *HeaderCandidateRecord148V1) { r.Work = big.NewInt(-2) }), invalid, nil},
+		{"wrong-hash", child(func(r *HeaderCandidateRecord148V1) { r.Hash[0] ^= 1 }), invalid, nil},
+		{"wrong-parent-field", child(func(r *HeaderCandidateRecord148V1) { r.Parent[0] ^= 1 }), invalid, nil},
+		{"wrong-bytes", child(func(r *HeaderCandidateRecord148V1) { r.Raw[147] ^= 1 }), invalid, nil},
+		{"duplicate", func(h *initHeaders) initRecords { return initRecords{h.root, h.root} }, invalid, nil},
+		{"reversed", func(h *initHeaders) initRecords { return initRecords{h.child, h.root} }, invalid, nil},
+		{"before-conflict", child(func(r *HeaderCandidateRecord148V1) { r.Height, r.Work = 2, nil }), invalid, nil},
+		{"before-attachment", child(func(r *HeaderCandidateRecord148V1) { r.External, r.Work = true, nil }), invalid, nil},
+	}
+}
+
+func initConflictRows() []initRow {
+	conflict := initWant{outcome: 4, candidate: 7}
+	height := func(height uint64, external bool) func(*initHeaders) initRecords {
+		return func(h *initHeaders) initRecords {
+			h.child.Height, h.child.External = height, external
+			return initRecords{h.root, h.child}
+		}
+	}
+	return []initRow{
+		{"height-zero", height(0, false), conflict, nil},
+		{"height-two", height(2, false), conflict, nil},
+		{"height-zero-before-attachment", height(0, true), conflict, nil},
+		{"height-two-before-attachment", height(2, true), conflict, nil},
+		{"before-provenance", func(h *initHeaders) initRecords {
+			h.child.Height, h.child.Provenance = 2, [32]byte{10}
+			return initRecords{h.root, h.child}
+		}, conflict, nil},
+		{"before-wrong-genesis", func(h *initHeaders) initRecords {
+			root := h.wrongRoot()
+			child := initChild(root.Hash, 1, 255)
+			child.Height = 2
+			return initRecords{root, child}
+		}, conflict, nil},
+	}
+}
+
+func initAttachmentRows() []initRow {
+	refused := initWant{outcome: 4}
+	other := [32]byte{10}
+	return []initRow{
+		{"external-genesis", func(h *initHeaders) initRecords { h.root.External = true; return initRecords{h.root} }, refused, nil},
+		{"external-child", func(h *initHeaders) initRecords { h.child.External = true; return initRecords{h.child} }, refused, nil},
+		{"external-child-after-genesis", func(h *initHeaders) initRecords { h.child.External = true; return initRecords{h.root, h.child} }, refused, nil},
+		{"provenance-genesis", func(h *initHeaders) initRecords { h.root.Provenance = other; return initRecords{h.root} }, refused, nil},
+		{"provenance-child", func(h *initHeaders) initRecords { h.child.Provenance = other; return initRecords{h.child} }, refused, nil},
+		{"provenance-child-after-genesis", func(h *initHeaders) initRecords { h.child.Provenance = other; return initRecords{h.root, h.child} }, refused, nil},
+		{"external-before-parent", func(h *initHeaders) initRecords { h.grand.External = true; return initRecords{h.grand} }, refused, nil},
+		{"provenance-before-parent", func(h *initHeaders) initRecords { h.grand.Provenance = other; return initRecords{h.grand} }, refused, nil},
+		{"external-genesis-before-shape", func(h *initHeaders) initRecords {
+			h.root.External = true
+			return initRecords{h.root, h.child, h.grand}
+		}, refused, nil},
+		{"provenance-genesis-before-shape", func(h *initHeaders) initRecords {
+			h.root.Provenance = other
+			return initRecords{h.root, h.child, h.grand}
+		}, refused, nil},
+		{"external-before-context", func(h *initHeaders) initRecords {
+			r := initChild(h.genesis, 0, 255)
+			r.External = true
+			return initRecords{r}
+		}, refused, nil},
+		{"provenance-before-context", func(h *initHeaders) initRecords {
+			r := initChild(h.genesis, 0, 255)
+			r.Provenance = other
+			return initRecords{r}
+		}, refused, nil},
+		{"external-after-orphan", func(h *initHeaders) initRecords {
+			h.child.External = true
+			return initRecords{h.orphan(), h.child}
+		}, refused, nil},
+		{"provenance-after-orphan", func(h *initHeaders) initRecords {
+			h.child.Provenance = other
+			return initRecords{h.orphan(), h.child}
+		}, refused, nil},
+		{"external-last-before-shape", func(h *initHeaders) initRecords {
+			h.grand.External = true
+			return initRecords{h.root, h.child, h.grand}
+		}, refused, nil},
+		{"provenance-last-before-shape", func(h *initHeaders) initRecords {
+			h.grand.Provenance = other
+			return initRecords{h.root, h.child, h.grand}
+		}, refused, nil},
+	}
+}
+
+func initParentRows() []initRow {
+	wrongRoot, missing := initWant{outcome: 4}, initWant{outcome: 4, candidate: 8}
+	return []initRow{
+		{"wrong-genesis", func(h *initHeaders) initRecords { return initRecords{h.wrongRoot()} }, wrongRoot, nil},
+		{"wrong-genesis-before-shape", func(h *initHeaders) initRecords { return initRecords{h.wrongRoot(), h.child, h.grand} }, wrongRoot, nil},
+		{"wrong-genesis-before-context", func(h *initHeaders) initRecords {
+			return initRecords{h.wrongRoot(), initChild(h.genesis, 0, 255)}
+		}, wrongRoot, nil},
+		{"wrong-genesis-before-orphan", func(h *initHeaders) initRecords { return initRecords{h.wrongRoot(), h.orphan()} }, wrongRoot, nil},
+		{"orphan-before-wrong-genesis", func(h *initHeaders) initRecords { return initRecords{h.orphan(), h.wrongRoot()} }, missing, nil},
+		{"wrong-genesis-last-before-context", func(h *initHeaders) initRecords {
+			return initRecords{initChild(h.genesis, 0, 255), h.wrongRoot()}
+		}, wrongRoot, nil},
+		{"grandchild-alone", func(h *initHeaders) initRecords { return initRecords{h.grand} }, missing, nil},
+		{"grandchild-after-genesis", func(h *initHeaders) initRecords { return initRecords{h.root, h.grand} }, missing, nil},
+		{"orphan", func(h *initHeaders) initRecords { return initRecords{h.orphan()} }, missing, nil},
+		{"orphan-before-shape", func(h *initHeaders) initRecords { return initRecords{h.child, h.grand, h.orphan()} }, missing, nil},
+		{"orphan-before-width", func(h *initHeaders) initRecords {
+			r := h.orphan()
+			r.Work = initWide()
+			return initRecords{r}
+		}, missing, nil},
+	}
+}
+
+func initShapeRows() []initRow {
+	full := initWant{outcome: 7}
+	return []initRow{
+		{"genesis-child-grandchild", func(h *initHeaders) initRecords { return initRecords{h.root, h.child, h.grand} }, full, nil},
+		{"child-grandchild", func(h *initHeaders) initRecords { return initRecords{h.child, h.grand} }, full, nil},
+		{"siblings", func(h *initHeaders) initRecords { return initRecords{h.child, h.sib} }, full, nil},
+		{"siblings-after-genesis", func(h *initHeaders) initRecords { return initRecords{h.root, h.child, h.sib} }, full, nil},
+		{"before-width", func(h *initHeaders) initRecords { h.sib.Work = initWide(); return initRecords{h.child, h.sib} }, full, nil},
+		{"before-context", func(h *initHeaders) initRecords { return initRecords{initChild(h.genesis, 0, 255), h.sib} }, full, nil},
+	}
+}
+
+func initContextRows() []initRow {
+	wide := initWant{outcome: 5}
+	mismatch := func(m uint8) initWant { return initWant{outcome: 6, mismatch: m} }
+	at := func(after uint64, target byte) func(*initHeaders) initRecords {
+		return func(h *initHeaders) initRecords { return initRecords{initChild(h.genesis, after, target)} }
+	}
+	wrongWork := func(set func(*initHeaders) initRecords) func(*initHeaders) initRecords {
+		return func(h *initHeaders) initRecords {
+			received := set(h)
+			received[0].Work = big.NewInt(3)
+			return received
+		}
+	}
+	noTarget := func(h *initHeaders) initRecords {
+		raw := h.child.Raw
+		clear(raw[76:108])
+		return initRecords{initRecord(raw, 1, 2)}
+	}
+	noProof := func(h *initHeaders) initRecords {
+		return initRecords{initRecord(cxBadPoW(h.child.Raw, [32]byte{1}), 1, 2)}
+	}
+	return []initRow{
+		{"width-child", func(h *initHeaders) initRecords { h.child.Work = initWide(); return initRecords{h.child} }, wide, nil},
+		{"width-genesis", func(h *initHeaders) initRecords { h.root.Work = initWide(); return initRecords{h.root} }, wide, nil},
+		{"width-before-time", func(h *initHeaders) initRecords {
+			r := initChild(h.genesis, 0, 255)
+			r.Work = initWide()
+			return initRecords{r}
+		}, wide, nil},
+		{"width-before-genesis-facts", func(h *initHeaders) initRecords {
+			h.root.Work, h.child.Work = big.NewInt(3), initWide()
+			return initRecords{h.root, h.child}
+		}, wide, nil},
+		{"target-range", noTarget, mismatch(1), nil},
+		{"proof", noProof, mismatch(2), nil},
+		{"target", at(1, 254), mismatch(4), nil},
+		{"genesis-time", at(0, 255), mismatch(5), nil},
+		{"future-time", at(7201, 255), mismatch(6), nil},
+		{"target-range-before-work", wrongWork(noTarget), mismatch(1), nil},
+		{"proof-before-work", wrongWork(noProof), mismatch(2), nil},
+		{"target-before-work", wrongWork(at(1, 254)), mismatch(4), nil},
+		{"genesis-time-before-work", wrongWork(at(0, 255)), mismatch(5), nil},
+		{"future-time-before-work", wrongWork(at(7201, 255)), mismatch(6), nil},
+		{"child-time-before-genesis-facts", func(h *initHeaders) initRecords {
+			h.root.Work = big.NewInt(3)
+			return initRecords{h.root, initChild(h.genesis, 0, 255)}
+		}, mismatch(5), nil},
+	}
+}
+
+func initFactRows() []initRow {
+	refused := initWant{outcome: 4}
+	child := func(height uint64, work *big.Int) func(*initHeaders) initRecords {
+		return func(h *initHeaders) initRecords {
+			h.child.Height, h.child.Work = height, work
+			return initRecords{h.child}
+		}
+	}
+	return []initRow{
+		{"child-height-zero", child(0, big.NewInt(2)), refused, nil},
+		{"child-height-two", child(2, big.NewInt(2)), refused, nil},
+		{"child-more-work", child(1, big.NewInt(3)), refused, nil},
+		{"child-less-work", child(1, big.NewInt(1)), refused, nil},
+		{"child-widest-work", child(1, new(big.Int).Sub(initWide(), big.NewInt(1))), refused, nil},
+		{"genesis-height", func(h *initHeaders) initRecords { h.root.Height = 1; return initRecords{h.root} }, refused, nil},
+		{"genesis-work", func(h *initHeaders) initRecords { h.root.Work = big.NewInt(2); return initRecords{h.root} }, refused, nil},
+		{"genesis-work-before-child", func(h *initHeaders) initRecords {
+			h.root.Work = big.NewInt(2)
+			return initRecords{h.root, h.child}
+		}, refused, nil},
+		{"child-work-after-genesis", func(h *initHeaders) initRecords {
+			h.child.Work = big.NewInt(3)
+			return initRecords{h.root, h.child}
+		}, refused, nil},
+		{"work-before-retention", child(1, big.NewInt(3)), refused, initRetained(252)},
+	}
+}
+
+func initCeilingRows() []initRow {
+	capacity := initWant{outcome: 5, candidate: 12}
+	root := func(h *initHeaders) initRecords { return initRecords{h.root} }
+	both := func(h *initHeaders) initRecords { return initRecords{h.root, h.child} }
+	return []initRow{
+		{"retained-genesis", root, capacity, initRetained(252)},
+		{"retained-pair", both, capacity, initRetained(505)},
+		{"headers", both, capacity, func(l *HeaderCandidateLimits148V1) { l.MaxHeaders = 1 }},
+	}
+}
+
+// initWorkBounds supplies memory that faults on a read, so a refusal passes only without the work that it precedes. The
+// same refusals of readable inputs give the same results.
+func initWorkBounds(t *testing.T) {
+	wide := func(bits uint) HeaderCandidateRecord148V1 {
+		r := initSet().child
+		r.Work = new(big.Int).Lsh(big.NewInt(1), bits)
+		return r
+	}
+	t.Run("count", func(t *testing.T) {
+		many := make(initRecords, 0, 64)
+		for i := range uint64(64) {
+			many = append(many, initChild(initSet().genesis, 1+i, 255))
+		}
+		limits := initLimits()
+		limits.MaxTransitionHeaders = 1
+		untagged := initNew(t, limits, many...)
+		untagged.in.provenance = [32]byte{}
+		untagged.refuse(t, initWant{outcome: 4})
+		initNew(t, limits, many...).refuse(t, initWant{outcome: 4, candidate: 5})
+		initNew(t, limits, many[:2]...).refuse(t, initWant{outcome: 4, candidate: 5})
+		u := initNew(t, limits)
+		u.in.observation.received = initUnreadableRecords(t)
+		u.refuseUnread(t, initWant{outcome: 4, candidate: 5})
+	})
+	t.Run("width", func(t *testing.T) {
+		initNew(t, initLimits(), wide(320)).refuse(t, initWant{outcome: 5})
+		r := wide(1 << 20)
+		initNew(t, initLimits(), r).refuse(t, initWant{outcome: 5})
+		r.Work = initUncopiedWork(t)
+		u := initNew(t, initLimits())
+		u.in.observation.received = initRecords{r}
+		u.refuseUnread(t, initWant{outcome: 5})
+	})
+	t.Run("reservation", func(t *testing.T) {
+		initRefusedReservation(t, wide(1))
+		r := wide(1 << 20)
+		initRefusedReservation(t, r)
+		r.Work = initUncopiedWork(t)
+		initRefusedReservation(t, r)
+	})
+}
+
+// initRefusedReservation reserves one record on an owner that retains less than its fixed bytes and one Work byte.
+func initRefusedReservation(t *testing.T, r HeaderCandidateRecord148V1) {
+	t.Helper()
+	limits := initLimits()
+	limits.MaxRetainedBytes = 252
+	o := hcNew(t, limits)
+	x := &hcTx{o: o, t: HeaderCandidateTransition148V1{NewSource: [32]byte{8}, Additions: initRecords{r}}, est: true}
+	cxEqual(t, "record shape", x.shape(), HeaderCandidateOutcome148V1(0))
+	var plan hcPlan
+	out, fault := initFaults(func() (out HeaderCandidateOutcome148V1) {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		plan, out = x.reserveInitial148()
+		return out
+	})
+	if fault != nil {
+		t.Fatalf("refused reservation reads the supplied Work: %v", fault)
+	}
+	cxEqual(t, "refused reservation", out, HeaderCandidateOutcome148V1(12))
+	cxEqual(t, "refused plan", plan, hcPlan{})
+}
+
+// refuseUnread calls once with unreadable input and reports a fault or a panic of the call as a failure. It does not
+// read the supplied records itself.
+func (u *initUse) refuseUnread(t *testing.T, want initWant) {
+	t.Helper()
+	before := hcInnerOf(u.owner)
+	got, fault := initFaults(u.call)
+	if fault != nil {
+		t.Fatalf("refusal reads or sizes by the supplied input: %v", fault)
+	}
+	want.check(t, got)
+	hcRefused(t, "next inventory", u.inventory(t), consensus.HeaderCandidateIncompleteV1, 1)
+	cxEqual(t, "currency calls", u.source.calls, 1)
+	cxEqual(t, "owner unchanged", hcInnerOf(u.owner), before)
+}
+
+// initFaults runs f with a memory fault turned into a panic and returns the recovered value.
+func initFaults[T any](f func() T) (got T, fault any) {
+	defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
+	defer func() { fault = recover() }()
+	return f(), nil
+}
+
+// initPages maps two private pages, makes the lower one unreadable and unmaps both at the end of the test.
+func initPages(t *testing.T) []byte {
+	t.Helper()
+	page := os.Getpagesize()
+	pages, err := syscall.Mmap(-1, 0, 2*page, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_ANON|syscall.MAP_PRIVATE)
+	cxEqual(t, "map pages", err, nil)
+	t.Cleanup(func() { cxEqual(t, "unmap pages", syscall.Munmap(pages), nil) })
+	cxEqual(t, "protect the lower page", syscall.Mprotect(pages[:page], syscall.PROT_NONE), nil)
+	return pages
+}
+
+// initUnreadableRecords is a slice whose first record faults on a read. Its length exceeds the memory that a copy or an
+// index of one byte for each record could have.
+func initUnreadableRecords(t *testing.T) initRecords {
+	t.Helper()
+	return unsafe.Slice((*HeaderCandidateRecord148V1)(unsafe.Pointer(&initPages(t)[0])), 1<<50)
+}
+
+// initUncopiedWork is a positive Work above 320 bits. Only the page of its top word is readable, so its sign and width
+// can be read and a copy faults.
+func initUncopiedWork(t *testing.T) *big.Int {
+	t.Helper()
+	pages := initPages(t)
+	words := unsafe.Slice((*big.Word)(unsafe.Pointer(&pages[0])), len(pages)/int(unsafe.Sizeof(big.Word(0))))
+	words[len(words)-1] = 1
+	return new(big.Int).SetBits(words)
+}
+
+// initGuard holds a guard on the unestablished owner, so a call that passed its other checks parks before publication.
+// A refusal decided before that wait returns while the guard is held.
+func initGuard(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		closes bool
+		set    func() initRecords
+	}{
+		{"empty", false, func() initRecords { return nil }},
+		{"child", false, func() initRecords { return initRecords{initSet().child} }},
+		{"empty-closed", true, func() initRecords { return nil }},
+		{"child-closed", true, func() initRecords { return initRecords{initSet().child} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				u, want := initNew(t, initLimits(), tc.set()...), tc.set()
+				release := initHeld(t, u.owner)
+				defer u.leave(release)
+				before, hold := hcInnerOf(u.owner), u.hold()
+				result := u.start()
+				synctest.Wait()
+				cxEqual(t, "returned while a guard was held", len(result), 0)
+				hcRefused(t, "inventory while waiting", u.inventory(t), consensus.HeaderCandidateIncompleteV1, 1)
+				cxEqual(t, "owner unchanged while waiting", hcInnerOf(u.owner), before)
+				u.held(t, "source held while waiting")
+				cxEqual(t, "protection while waiting", u.hold(), hold)
+				if tc.closes {
+					u.owner.CloseV1()
+				} else {
+					release()
+				}
+				synctest.Wait()
+				cxEqual(t, "returned after the wait", len(result), 1)
+				cxEqual(t, "currency calls after the wait", u.source.calls, 1)
+				cxEqual(t, "protection after the wait", u.hold(), hold)
+				if !tc.closes {
+					u.admitted(t, <-result, uint64(180*len(want)), want...)
+					return
+				}
+				initWant{outcome: 2, candidate: 1}.check(t, <-result)
+				hcRefused(t, "inventory after close", u.inventory(t), consensus.HeaderCandidateIncompleteV1, 1)
+				before.closed = true
+				cxEqual(t, "owner unchanged after close", hcInnerOf(u.owner), before)
+				u.released(t, release, before)
+			})
+		})
+	}
+	for _, tc := range []struct {
+		name     string
+		retained uint64
+		set      func() initRecords
+		change   func(*initUse)
+		want     initWant
+	}{
+		{"superseded-empty-before-wait", 4096, func() initRecords { return nil }, func(u *initUse) { u.source.revision++ }, initWant{outcome: 3}},
+		{"zero-source-empty-before-wait", 4096, func() initRecords { return nil }, func(u *initUse) { u.in.observation.source = [32]byte{} }, initWant{outcome: 4, candidate: 5}},
+		{"other-chain-child-before-wait", 4096, func() initRecords { return initRecords{initSet().child} }, func(u *initUse) { u.in.genesis.ChainID[0] ^= 1 }, initWant{outcome: 4, message: "genesis chain_id mismatch"}},
+		{"capacity-before-wait", 252, func() initRecords { return initRecords{initSet().root} }, func(*initUse) {}, initWant{outcome: 5, candidate: 12}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				limits := initLimits()
+				limits.MaxRetainedBytes = tc.retained
+				u := initNew(t, limits, tc.set()...)
+				tc.change(u)
+				release := initHeld(t, u.owner)
+				defer u.leave(release)
+				before, result := hcInnerOf(u.owner), u.start()
+				synctest.Wait()
+				cxEqual(t, "refused without waiting", len(result), 1)
+				tc.want.check(t, <-result)
+				hcRefused(t, "next inventory", u.inventory(t), consensus.HeaderCandidateIncompleteV1, 1)
+				cxEqual(t, "owner unchanged", hcInnerOf(u.owner), before)
+				u.released(t, release, before)
+			})
+		})
+	}
+}
+
+// initHeld takes a guard on an unestablished owner; a second release is a no-op.
+func initHeld(t *testing.T, o *HeaderCandidateOwner148V1) func() {
+	t.Helper()
+	current, release := hcGuard(t, o, 1)
+	if current {
+		release()
+		t.Fatal("guard of an unestablished owner is current")
+	}
+	return release
+}
+
+// released ends the guard after a refusal and requires that nothing is applied then. It runs inside a bubble.
+func (u *initUse) released(t *testing.T, release func(), before hcInner) {
+	t.Helper()
+	release()
+	synctest.Wait()
+	hcRefused(t, "inventory after the guard release", u.inventory(t), consensus.HeaderCandidateIncompleteV1, before.version)
+	before.guards = 0
+	cxEqual(t, "owner unchanged after the guard release", hcInnerOf(u.owner), before)
+}
+
+// leave releases the guard at the end of a case, but not under a held mutex, which would hide the failure.
+func (u *initUse) leave(release func()) {
+	if u.owner.mu.TryLock() {
+		u.owner.mu.Unlock()
+		release()
+	}
+}
+
+// start runs the call in a second goroutine and delivers its result once.
+func (u *initUse) start() chan initResult {
+	result := make(chan initResult, 1)
+	go func() { result <- u.call() }()
+	return result
+}
+
+// initRival repeats the case, because a publication outside the mutex hold of its gate shows only on some schedules.
+func initRival(t *testing.T) {
+	for name, set := range map[string]func() initRecords{
+		"empty": func() initRecords { return nil },
+		"child": func() initRecords { return initRecords{initSet().child} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			for range 100 {
+				synctest.Test(t, func(t *testing.T) { initRivalOnce(t, set) })
+			}
+		})
+	}
+}
+
+// initRivalOnce parks two calls with the same received set under one guard; one establishes and the other is refused.
+func initRivalOnce(t *testing.T, set func() initRecords) {
+	first := initNew(t, initLimits(), set()...)
+	uses := [2]*initUse{first, initFor(first.owner, first.source.received...)}
+	release := initHeld(t, first.owner)
+	defer first.leave(release)
+	before := hcInnerOf(first.owner)
+	results := [2]chan initResult{uses[0].start(), uses[1].start()}
+	synctest.Wait()
+	for i, u := range uses {
+		cxEqual(t, "currency calls before the wait", u.source.calls, 1)
+		cxEqual(t, "returned while a guard was held", len(results[i]), 0)
+	}
+	first.free(t)
+	cxEqual(t, "owner unchanged while both wait", hcInnerOf(first.owner), before)
+	release()
+	synctest.Wait()
+	cxEqual(t, "both returned after the wait", len(results[0])+len(results[1]), 2)
+	cxEqual(t, "currency calls after the wait", [2]int{uses[0].source.calls, uses[1].source.calls}, [2]int{1, 1})
+	won, lost := <-results[0], <-results[1]
+	winner := uses[0]
+	if won.decision.Outcome != HeaderContextOK148V1 {
+		winner, won, lost = uses[1], lost, won
+	}
+	initWant{outcome: 2, candidate: 14}.check(t, lost)
+	want := set()
+	winner.admitted(t, won, uint64(180*len(want)), want...)
+}
+
+// initClosing closes the owner on another goroutine without an order to the call, from before the first owner check or
+// from inside the currency call. Repetition and a varying number of yields give both orders a chance. In half of the
+// runs the close has returned before the call goes on.
+func initClosing(t *testing.T) {
+	for _, point := range []string{"before-call", "in-currency-call"} {
+		for name, received := range map[string]initRecords{"empty": nil, "child": {initSet().child}} {
+			t.Run(point+"-"+name, func(t *testing.T) {
+				for i := range 400 {
+					initClosingOnce(t, point, i%8, i%16 >= 8, received)
+				}
+			})
+		}
+	}
+}
+
+// initClosingOnce admits the complete result or the closed owner, and then the inventory of that outcome. After a
+// finished close it admits only the closed owner.
+func initClosingOnce(t *testing.T, point string, yields int, finished bool, received initRecords) {
+	t.Helper()
+	u := initNew(t, initLimits(), received...)
+	before := hcInnerOf(u.owner)
+	before.closed = true
+	closed := make(chan struct{})
+	start := func() {
+		go func() { defer close(closed); u.owner.CloseV1() }()
+		for range yields {
+			runtime.Gosched()
+		}
+		if finished {
+			hcWithin(t, "close before the call", func() { <-closed })
+		}
+	}
+	u.source.answer = func() (bool, error) {
+		if point == "in-currency-call" {
+			start()
+		}
+		return true, nil
+	}
+	if point == "before-call" {
+		start()
+	}
+	got := u.call()
+	hcWithin(t, "close", func() { <-closed })
+	if finished || got.decision.Outcome != HeaderContextOK148V1 {
+		initWant{outcome: 2, candidate: 1}.check(t, got)
+		hcRefused(t, "inventory of the refused owner", u.inventory(t), consensus.HeaderCandidateIncompleteV1, 1)
+		cxEqual(t, "refused owner", hcInnerOf(u.owner), before)
+		return
+	}
+	cxDecision(t, "admitted", got.decision, 0, 0, 0, nil)
+	cxEqual(t, "receipt", got.pub, HeaderCandidatePublication148V1{Changed: true, Version: 2, Added: hcHashes(received...), Retired: [][32]byte{}})
+	hcRefused(t, "inventory of the closed owner", u.inventory(t), consensus.HeaderCandidateIncompleteV1, 2)
+	cxEqual(t, "admitted members", hcInnerOf(u.owner).members, initMembers(received))
+}
+
+// initUnwind leaves the call by panic or Goexit inside the currency call, on a joined goroutine.
+func initUnwind(t *testing.T) {
+	marker := &struct{ name string }{"currency"}
+	for _, tc := range []struct {
+		name string
+		exit func()
+		want any
+	}{
+		{"panic", func() { panic(marker) }, marker},
+		{"goexit", runtime.Goexit, nil},
+	} {
+		for name, received := range map[string]initRecords{"empty": nil, "child": {initSet().child}} {
+			t.Run(tc.name+"-"+name, func(t *testing.T) {
+				u := initNew(t, initLimits(), received...)
+				before, hold := hcInnerOf(u.owner), u.hold()
+				u.source.answer = func() (bool, error) { tc.exit(); return true, nil }
+				var recovered any
+				var unwound initHold
+				returned := false
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					defer func() {
+						recovered = recover()
+						unwound = u.hold()
+					}()
+					u.call()
+					returned = true
+				}()
+				hcWithin(t, "unwound call", func() { <-done })
+				cxEqual(t, "normal suffix ran", returned, false)
+				cxEqual(t, "original unwind", recovered == tc.want, true)
+				hcRefused(t, "inventory after unwind", u.inventory(t), consensus.HeaderCandidateIncompleteV1, 1)
+				cxEqual(t, "protection during the unwind", unwound, hold)
+				cxEqual(t, "currency calls", u.source.calls, 1)
+				cxEqual(t, "owner unchanged", hcInnerOf(u.owner), before)
+				u.next(t)
+			})
+		}
+	}
+}
+
+// initRetention funds exactly one record of unit work: 252 fixed bytes and one Work byte.
+func initRetention(t *testing.T) {
+	limits := initLimits()
+	limits.MaxRetainedBytes = 253
+	u := initNew(t, limits, initSet().root)
+	u.admitted(t, u.call(), 180, initSet().root)
+	for name, received := range map[string]initRecords{"empty": nil, "child": {initSet().child}} {
+		t.Run("version-before-capacity-"+name, func(t *testing.T) {
+			low := initLimits()
+			low.MaxRetainedBytes = 252
+			last := initNew(t, low, received...)
+			last.owner.version.Store(math.MaxUint64)
+			last.refuse(t, initWant{outcome: 5, candidate: 11})
+		})
+	}
+}
+
+// initRoom varies only the caller's inventory room after an admitted set.
+func initRoom(t *testing.T) {
+	h := initSet()
+	for _, tc := range []struct {
+		name     string
+		room     uint64
+		received initRecords
+	}{
+		{"genesis", 180, initRecords{h.root}},
+		{"child", 180, initRecords{h.child}},
+		{"genesis-child", 328, initRecords{h.root, h.child}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u := initNew(t, initLimits(), tc.received...)
+			cxDecision(t, "admitted", u.call().decision, 0, 0, 0, nil)
+			u.free(t)
+			hcRefused(t, "one byte short", u.owner.Inventory148V1(tc.room-1), consensus.HeaderCandidateCapacityRefusedV1, 2)
+			inv := u.owner.Inventory148V1(tc.room)
+			cxEqual(t, "inventory version", inv.Version, uint64(2))
+			hcInvExact(t, "exact room", inv, tc.received[len(tc.received)-1:], tc.received, tc.room)
+		})
+	}
+}
+
+// initAliasing changes the integers that the test held before the call, the supplied records, the returned receipt and
+// the returned inventory after publication.
+func initAliasing(t *testing.T) {
+	h, want := initSet(), initSet()
+	u := initNew(t, initLimits(), h.root, h.child)
+	got := u.call()
+	inv := u.admitted(t, got, 328, want.root, want.child)
+	h.root.Work.SetInt64(77)
+	h.child.Work.SetInt64(77)
+	for i := range u.source.received {
+		u.source.received[i].Raw[0] ^= 1
+		got.pub.Added[i][0] ^= 1
+		inv.Headers[i][0] ^= 1
+	}
+	inv.Tips[0][0] ^= 1
+	clear(u.in.genesis.Published)
+	for _, record := range []HeaderCandidateRecord148V1{want.root, want.child} {
+		r, ok := u.owner.LookupV1(record.Hash)
+		cxEqual(t, "record retained", ok, true)
+		cxEqual(t, "retained Work", r.Work.Cmp(record.Work), 0)
+		cxEqual(t, "retained record", r, record)
+	}
+	next := u.owner.Inventory148V1(4096)
+	cxEqual(t, "next inventory version", next.Version, uint64(2))
+	hcInvExact(t, "next inventory", next, initRecords{want.child}, initRecords{want.root, want.child}, 328)
+}
