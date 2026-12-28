@@ -50,7 +50,9 @@ func TestImageCompleteMDBXFixtureFaults(t *testing.T) {
 	t.Run("body_third_read", func(t *testing.T) { testCompleteFixtureThirdRead(t, archive) })
 	t.Run("growth", func(t *testing.T) { testCompleteFixtureGrowth(t, pruned, archive) })
 	t.Run("access_limits", func(t *testing.T) { testCompleteFixtureAccessLimits(t, pruned) })
-	t.Run("reader_eio", func(t *testing.T) { testCompleteFixtureReaderEIO(t, completeBase720.world(t, 0xd5).keep(t)) })
+	stored := completeBase720.world(t, 0xd5).keep(t)
+	t.Run("reader_eio", func(t *testing.T) { testCompleteFixtureReaderEIO(t, stored) })
+	t.Run("foreign_reader_no_gets", func(t *testing.T) { testCompleteFixtureForeignReaderNoGets(t, stored) })
 	t.Run("rejected_offer", func(t *testing.T) { testCompleteRejection(t, pruned, live) })
 	t.Run("unwound_offer", func(t *testing.T) { testCompleteUnwoundOffer(t, pruned, live) })
 	t.Run("commit", testCompleteFixtureCommit)
@@ -856,7 +858,7 @@ func testCompleteFixtureAccessLimits(t *testing.T, w *historyTestWorld) {
 			firstSpent = r.alias.Spent()
 			pub2, fail2, retryErr := PlanImageCompleteMDBX(r, req)
 			logicalMDBXAssert(t, allImageChecks(reflect.DeepEqual(pub2, mdbx.TreeImagePublicationV1{}), r.alias.Spent() == firstSpent, r.alias.Remaining().PointReads == 0), "control retry changed balance: pub=%+v err=%v", pub2, retryErr)
-			assertHistoryStopped(t, fail2, retryErr, imageHistoryControlRow(0), imageHistoryCapacity, nil)
+			assertCompletePreHoldReceiptRefusal(t, fail2, retryErr)
 			retried = true
 		}
 		failure, err := r.planRefused(t, false)
@@ -877,8 +879,8 @@ func testCompleteFixtureAccessLimits(t *testing.T, w *historyTestWorld) {
 		r.afterPlan = func(_ testing.TB, req *ImageCompletePlanRequestV1, _ mdbx.TreeImagePublicationV1, _ *ImageCompleteHistoryFailureV1, _ error) {
 			firstSpent = r.alias.Spent()
 			pub2, fail2, retryErr := PlanImageCompleteMDBX(r, req)
-			logicalMDBXAssert(t, allImageChecks(reflect.DeepEqual(pub2, mdbx.TreeImagePublicationV1{}), r.alias.Spent() == historySum(firstSpent, historyPoints(4)), r.alias.Remaining().CursorPulls == 1, r.alias.Observed() == (ImageCompleteHistoryObservedV1{})), "one pull retry: pub=%+v err=%v rem=%+v", pub2, retryErr, r.alias.Remaining())
-			assertCompleteReceiptRefusal(t, fail2, retryErr)
+			logicalMDBXAssert(t, allImageChecks(reflect.DeepEqual(pub2, mdbx.TreeImagePublicationV1{}), r.alias.Spent() == firstSpent, r.alias.Remaining().CursorPulls == 1, r.alias.Observed() == (ImageCompleteHistoryObservedV1{})), "one pull retry: pub=%+v err=%v rem=%+v", pub2, retryErr, r.alias.Remaining())
+			assertCompletePreHoldReceiptRefusal(t, fail2, retryErr)
 			retried = true
 		}
 		failure, err := r.planRefused(t, false)
@@ -898,8 +900,8 @@ func testCompleteFixtureAccessLimits(t *testing.T, w *historyTestWorld) {
 		r.afterPlan = func(_ testing.TB, req *ImageCompletePlanRequestV1, _ mdbx.TreeImagePublicationV1, _ *ImageCompleteHistoryFailureV1, _ error) {
 			firstSpent = r.alias.Spent()
 			pub2, fail2, retryErr := PlanImageCompleteMDBX(r, req)
-			logicalMDBXAssert(t, allImageChecks(reflect.DeepEqual(pub2, mdbx.TreeImagePublicationV1{}), r.alias.Spent() == historySum(firstSpent, historyPoints(4)), r.alias.Remaining().HeaderLookups == 0), "zero lookup retry: pub=%+v err=%v rem=%+v", pub2, retryErr, r.alias.Remaining())
-			assertCompleteReceiptRefusal(t, fail2, retryErr)
+			logicalMDBXAssert(t, allImageChecks(reflect.DeepEqual(pub2, mdbx.TreeImagePublicationV1{}), r.alias.Spent() == firstSpent, r.alias.Remaining().HeaderLookups == 0), "zero lookup retry: pub=%+v err=%v rem=%+v", pub2, retryErr, r.alias.Remaining())
+			assertCompletePreHoldReceiptRefusal(t, fail2, retryErr)
 			retried = true
 		}
 		failure, err := r.planRefused(t, false)
@@ -936,4 +938,53 @@ func testCompleteFixtureReaderEIO(t *testing.T, stored *historyStored) {
 			logicalMDBXAssert(t, allImageChecks(counts.Faults == 1, counts.BeginWrite == 0, counts.Commits == 0, len(r.grown) == 0), "reader eio %s: counts=%+v grown=%v", tc.name, *counts, r.grown)
 		})
 	}
+}
+
+func testCompleteFixtureForeignReaderNoGets(t *testing.T, stored *historyStored) {
+	w1, w2 := stored.open(t), stored.open(t)
+	r := newCompleteRun(w1, 1_448)
+	var captured *ImageCompletePlanRequestV1
+	var origIn historyInput
+	var origReceipt ImageCompleteHistoryCoverageV1
+	var before, planSpent historyBudget
+	var counts2 mdbx.SelectedDamageEvidence
+	var fixtureErr, secondErr error
+	var eligible, distinctReader bool
+	var secondTruth mdbx.CommitTruth
+	var secondStage mdbx.UpdateStage
+	var secondIndex int
+	r.editPlan = func(req *ImageCompletePlanRequestV1) {
+		captured, origIn, origReceipt, before = req, *req.Input, req.Receipt, r.alias.Spent()
+	}
+	r.beside = func(_ *mdbx.OperationAccount, run func() error) error {
+		var planErr error
+		counts2, fixtureErr = mdbx.FixtureSelectedDamage(w2.store, w2.owner, mdbx.SelectedDamageGetEIO, 0, []byte{0}, func() {
+			secondErr = w2.owner.WithOperation(mdbx.LaneOperation, func(otherAcct *mdbx.OperationAccount) error {
+				var err error
+				secondTruth, secondStage, secondIndex, err = w2.store.UpdateImageV1(otherAcct, func(reader2 *mdbx.Reader) (mdbx.TreeImagePublicationV1, error) {
+					distinctReader = reader2 != origIn.Reader
+					origReader, origOwn := captured.Input.Reader, captured.Ownership
+					captured.Input.Reader = reader2
+					captured.Ownership = completeMust(NewImageCompleteOwnershipViewV1(reader2, origIn.DatabaseID, origIn.Attempt, origIn.ExpectedOriginal.Destination, nil, nil))
+					defer func() { captured.Input.Reader, captured.Ownership = origReader, origOwn }()
+					planErr = run()
+					return mdbx.TreeImagePublicationV1{}, errHistoryStop
+				})
+				return err
+			})
+		})
+		return planErr
+	}
+	r.afterPlan = func(_ testing.TB, req *ImageCompletePlanRequestV1, _ mdbx.TreeImagePublicationV1, _ *ImageCompleteHistoryFailureV1, _ error) {
+		planSpent, eligible = req.Input.Grant.Spent(), origReceipt.MatchesScope(&origIn)
+	}
+	failure, err := r.planRefused(t, false)
+	assertCompletePreHoldReceiptRefusal(t, failure, err)
+	unreached := fixtureErr != nil && fixtureErr.Error() == icbSiteNotReachedV1
+	logicalMDBXAssert(t, allImageChecks(distinctReader, unreached, counts2.BeginOld == 1, counts2.OldGets == [8]uint64{}, counts2.NodeGets == 0, counts2.Faults == 0,
+		counts2.BeginWrite == 0, counts2.Commits == 0, secondTruth == mdbx.CommitTruthOld, secondStage == mdbx.UpdateStagePrewrite, secondIndex == -1,
+		any(secondErr) == any(errHistoryStop), planSpent == before, eligible, len(r.grown) == 0),
+		"foreign reader no gets: distinct=%t fixture=%v counts=%+v second=(%v,%v,%d,%v) spent=%+v before=%+v eligible=%t grown=%v",
+		distinctReader, fixtureErr, counts2, secondTruth, secondStage, secondIndex, secondErr, planSpent, before, eligible, r.grown)
+	assertCompleteStorePlannerUsable(t, w2)
 }

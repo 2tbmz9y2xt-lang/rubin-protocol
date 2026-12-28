@@ -428,7 +428,7 @@ func freezeImageCompleteWalkOutcome(out ImageSeedWalkOutcomeV1) ImageSeedWalkOut
 	return out
 }
 
-// PlanImageCompleteMDBX validates request, record bound and ownership view and detaches walk inputs before context or source calls, then under temporary reservation re-reads controls 0x00, 0x01, 0x03 and 0x02, matches and consumes an eligible history receipt once, prepays and runs DeriveImageCompleteV1, verifies 0x10/0x11, profile rows and 0x12, and returns the funded Tag 4 descriptor with zero writes (RUBIN_L1_CANONICAL.md Section 23; RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+// PlanImageCompleteMDBX validates request, record bound and ownership view, detaches walk inputs before context or source calls and checks live receipt identity before temporary reservation or row reads, then under temporary reservation re-reads controls 0x00, 0x01, 0x03 and 0x02, matches and consumes the receipt once, prepays and runs DeriveImageCompleteV1, verifies 0x10/0x11, profile rows and 0x12, and returns the funded Tag 4 descriptor with zero writes (RUBIN_L1_CANONICAL.md Section 23; RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 // Any refusal returns a zero descriptor, failure evidence and the exact first error while preserving spent debits; an eligible receipt remains unspent on earlier qualification refusals and expires across copies once consumed.
 func PlanImageCompleteMDBX(ctx context.Context, req *ImageCompletePlanRequestV1) (mdbx.TreeImagePublicationV1, *ImageCompleteHistoryFailureV1, error) {
 	p := new(imageCompletePlanner)
@@ -441,24 +441,26 @@ func PlanImageCompleteMDBX(ctx context.Context, req *ImageCompletePlanRequestV1)
 	receipt, walkReq, walkOut, bound, grow := req.Receipt, req.WalkRequest, freezeImageCompleteWalkOutcome(req.WalkOutcome), req.RecordBound, req.Grow
 	p.ownership = req.Ownership
 	var publication mdbx.TreeImagePublicationV1
-	err := imageHistorySteps(func() (err error) { p.imageHistoryScope, err = enterImageHistory(ctx, req.Input); return err }, p.opening, func() error {
-		return p.hold(func() error {
-			if err := imageHistorySteps(p.planControls, func() error { return p.consumeReceipt(receipt) }, func() error {
-				return p.at(imageHistoryControlRow(2), p.prepayCompleteLaw(p.tree.Progress.Payload, p.raw0x02))
-			}); err != nil {
+	err := imageHistorySteps(func() (err error) { p.imageHistoryScope, err = enterImageHistory(ctx, req.Input); return err }, p.opening,
+		func() error { _, err := p.eligibleIssued(receipt, imageHistoryRow{}); return err },
+		func() error {
+			return p.hold(func() error {
+				if err := imageHistorySteps(p.planControls, func() error { return p.consumeReceipt(receipt) }, func() error {
+					return p.at(imageHistoryControlRow(2), p.prepayCompleteLaw(p.tree.Progress.Payload, p.raw0x02))
+				}); err != nil {
+					return err
+				}
+				derived, err := DeriveImageCompleteV1(ImageCompleteInputV1{
+					StoredAuthority: p.tree, OuterIntent: p.facts.OuterIntent, ExpectedOriginal: p.facts.ExpectedOriginal,
+					TerminalSummary: p.facts.TerminalSummary, WalkRequest: walkReq, WalkOutcome: walkOut,
+				})
+				if err != nil {
+					return p.at(imageHistoryControlRow(2), err)
+				}
+				publication, err = p.priorAndBuild(bound, derived, grow)
 				return err
-			}
-			derived, err := DeriveImageCompleteV1(ImageCompleteInputV1{
-				StoredAuthority: p.tree, OuterIntent: p.facts.OuterIntent, ExpectedOriginal: p.facts.ExpectedOriginal,
-				TerminalSummary: p.facts.TerminalSummary, WalkRequest: walkReq, WalkOutcome: walkOut,
 			})
-			if err != nil {
-				return p.at(imageHistoryControlRow(2), err)
-			}
-			publication, err = p.priorAndBuild(bound, derived, grow)
-			return err
 		})
-	})
 	return p.finish(publication, err)
 }
 
@@ -493,27 +495,27 @@ func (p *imageCompletePlanner) planControls() error {
 	}))
 }
 
-func (p *imageCompletePlanner) receiptRefused() error {
-	return p.at(imageHistoryControlRow(2), imageHistoryContradiction(imageHistoryControlRow(2), imageHistoryReceipt))
+func (p *imageCompletePlanner) receiptRefused(row imageHistoryRow) error {
+	return p.at(row, imageHistoryContradiction(row, imageHistoryReceipt))
 }
 
-// eligibleIssued returns the live scope of receipt when bound to the same handles, attempt and incarnation.
-func (p *imageCompletePlanner) eligibleIssued(receipt ImageCompleteHistoryCoverageV1) *imageHistoryScope {
+// eligibleIssued returns the live scope of receipt when bound to the same handles, attempt and incarnation, or a receipt refusal at row.
+func (p *imageCompletePlanner) eligibleIssued(receipt ImageCompleteHistoryCoverageV1, row imageHistoryRow) (*imageHistoryScope, error) {
 	if receipt.use == nil {
-		return nil
+		return nil, p.receiptRefused(row)
 	}
 	if issued := receipt.use.scope.Load(); issued != nil && issued.issued != nil && allImageChecks(p.facts.Reader == issued.facts.Reader,
 		p.facts.Account == issued.facts.Account, p.account == issued.account, p.facts.Grant == issued.facts.Grant, p.grant == issued.grant, p.incarnation == issued.incarnation) && p.facts.Attempt == issued.facts.Attempt {
-		return issued
+		return issued, nil
 	}
-	return nil
+	return nil, p.receiptRefused(row)
 }
 
 // consumeReceipt checks receipt identity and exact match, then spends the receipt once before derivation.
 func (p *imageCompletePlanner) consumeReceipt(receipt ImageCompleteHistoryCoverageV1) error {
-	issued := p.eligibleIssued(receipt)
-	if issued == nil {
-		return p.receiptRefused()
+	issued, err := p.eligibleIssued(receipt, imageHistoryControlRow(2))
+	if err != nil {
+		return err
 	}
 	exact := allImageChecks(receipt.MatchesScope(&p.facts), imageCompletePtrEqual(p.facts.OuterIntent, issued.facts.OuterIntent),
 		imageCompleteSummaryEqual(p.facts.TerminalSummary, issued.facts.TerminalSummary), imageTreeAuthorityEqual(p.tree, issued.issued.tree))
@@ -521,7 +523,7 @@ func (p *imageCompletePlanner) consumeReceipt(receipt ImageCompleteHistoryCovera
 		return p.at(imageHistoryControlRow(2), err)
 	}
 	if !exact {
-		return imageHistorySteps(p.original, p.summary, p.finished, p.receiptRefused)
+		return imageHistorySteps(p.original, p.summary, p.finished, func() error { return p.receiptRefused(imageHistoryControlRow(2)) })
 	}
 	return p.spendReceipt(receipt, issued)
 }
@@ -533,7 +535,7 @@ func (p *imageCompletePlanner) spendReceipt(receipt ImageCompleteHistoryCoverage
 		return p.at(imageHistoryControlRow(2), err)
 	}
 	if !matched || !receipt.expire() {
-		return p.receiptRefused()
+		return p.receiptRefused(imageHistoryControlRow(2))
 	}
 	p.stored = issued.issued.stored
 	return nil
