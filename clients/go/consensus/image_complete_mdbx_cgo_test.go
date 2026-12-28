@@ -3231,7 +3231,81 @@ func testCompleteQualificationBindings(t *testing.T) {
 	w := completeBase720.world(t, 0xa9)
 	t.Run("base_work_changed_after_issuance", func(t *testing.T) { testCompleteBaseWorkAfterIssuance(t, w) })
 	t.Run("summary_contradictions", func(t *testing.T) { testCompleteSummaryContradictionsPreSpend(t, w) })
+	t.Run("plan_bind_guards", func(t *testing.T) { testCompletePlanBindGuards(t, w) })
 	testCompleteSyntheticQualification(t)
+}
+
+type completePlanBindCase struct {
+	name   string
+	height uint64
+	reads  uint64
+	edit   func(*testing.T, *ImageCompleteHeaderFactV1)
+}
+
+func completeRehashFact(t *testing.T, fact *ImageCompleteHeaderFactV1) {
+	t.Helper()
+	hash, err := Initial148BlockHash(fact.RawHeader[:])
+	logicalMDBXAssert(t, err == nil, "rehash header: %v", err)
+	fact.Hash = hash
+}
+
+func completePlanBindGuardCases(t *testing.T, w *historyTestWorld) []completePlanBindCase {
+	t.Helper()
+	target720 := new(big.Int).Div(new(big.Int).Lsh(big.NewInt(1), 256), big.NewInt(720))
+	var targetBytes [32]byte
+	target720.FillBytes(targetBytes[:])
+	blkWork, workErr := WorkFromTarget(targetBytes)
+	logicalMDBXAssert(t, workErr == nil && blkWork.Cmp(big.NewInt(720)) == 0, "target work: %v %v", blkWork, workErr)
+	return []completePlanBindCase{
+		{"unlinked_base_header_at_h1", 1, 13, func(_ *testing.T, f *ImageCompleteHeaderFactV1) {
+			f.RawHeader, f.Hash, f.Parent = w.facts[720].RawHeader, w.facts[720].Hash, w.facts[720].Parent
+		}},
+		{"unlinked_pin_header_at_h0", 0, 8, func(_ *testing.T, f *ImageCompleteHeaderFactV1) {
+			f.RawHeader, f.Hash, f.Parent = w.facts[100].RawHeader, w.facts[100].Hash, w.facts[100].Parent
+		}},
+		{"fact_height_mismatch", 1, 13, func(_ *testing.T, f *ImageCompleteHeaderFactV1) { f.Height = 2 }},
+		{"fact_parent_mismatch", 1, 13, func(_ *testing.T, f *ImageCompleteHeaderFactV1) { f.Parent[0] ^= 1 }},
+		{"pin_hash_mismatch_at_h100", 100, 508, func(t *testing.T, f *ImageCompleteHeaderFactV1) { completeRenonce(t, f, true) }},
+		{"zero_target_work_err", 1, 13, func(t *testing.T, f *ImageCompleteHeaderFactV1) {
+			clear(f.RawHeader[76:108])
+			completeRehashFact(t, f)
+		}},
+		{"work_reaches_base_below_base", 1, 13, func(t *testing.T, f *ImageCompleteHeaderFactV1) {
+			copy(f.RawHeader[76:108], targetBytes[:])
+			completeRehashFact(t, f)
+			f.CumulativeChainwork = imageCompleteWork40FromUint64(721)
+		}},
+		{"cumulative_sum_mismatch", 1, 13, func(_ *testing.T, f *ImageCompleteHeaderFactV1) {
+			f.CumulativeChainwork = imageCompleteWork40FromUint64(3)
+		}},
+	}
+}
+
+func testCompletePlanBindGuards(t *testing.T, w *historyTestWorld) {
+	wantVerdict := imageHistoryVerdict{imageHistoryInputContradiction, imageHistoryProtectedHeader, imageHistoryLocalInvariant, ""}
+	for _, tc := range completePlanBindGuardCases(t, w) {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newCompleteRun(w, 1_448)
+			var beforePoints uint64
+			var edited, spentAfter bool
+			r.editPlan = func(*ImageCompletePlanRequestV1) {
+				beforePoints = r.alias.Spent().PointReads
+				r.header = func(fact *ImageCompleteHeaderFactV1) {
+					if fact.Height == tc.height {
+						edited = true
+						tc.edit(t, fact)
+					}
+				}
+			}
+			r.afterPlan = func(_ testing.TB, req *ImageCompletePlanRequestV1, _ mdbx.TreeImagePublicationV1, _ *ImageCompleteHistoryFailureV1, _ error) {
+				spentAfter = !req.Receipt.MatchesScope(req.Input)
+			}
+			failure, err := r.planRefused(t, false)
+			assertHistoryEvidence(t, failure, err, imageHistoryRow{known: true, height: tc.height}, wantVerdict, nil)
+			gotReads := r.alias.Spent().PointReads - beforePoints
+			logicalMDBXAssert(t, allImageChecks(edited, spentAfter, gotReads == tc.reads, len(r.grown) == 0), "plan bind %s: edited=%t spent=%t reads=%d want=%d grown=%v", tc.name, edited, spentAfter, gotReads, tc.reads, r.grown)
+		})
+	}
 }
 
 func testCompleteBaseWorkAfterIssuance(t *testing.T, w *historyTestWorld) {
