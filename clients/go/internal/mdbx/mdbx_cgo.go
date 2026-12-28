@@ -955,7 +955,8 @@ type Store struct {
 	terminalTruth CommitTruth
 
 	// canonicalOwnerVerified is this handle's canonical-owner verification (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.6):
-	// Create publication, bootstrapBatch after its exact-empty census and finalized StartupVerifyCanonicalV1 set it.
+	// Create publication, bootstrapBatch after its exact-empty census, finalized StartupVerifyCanonicalV1 and the crossed NEW
+	// of InitializeTreePairV1's own plan set it.
 	// Open never does; every non-OPEN state refuses before a Reader exists, so nothing clears it.
 	canonicalOwnerVerified bool
 

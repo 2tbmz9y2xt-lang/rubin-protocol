@@ -259,7 +259,8 @@ type CanonicalOwnerResultV1 struct {
 // 0 < work <= 2^288 records Integrity "canonical owner index inconsistency" as this Reader's failure and returns that
 // same object, never Owned false; if the Reader expired or was disarmed by another failure meanwhile, nothing is recorded
 // and "Reader is not active" is returned. Verification exists on a Store handle only after the successful Create
-// publication, BootstrapStorageV1's exact-empty census, or complete persisted-REPLAY startup; Open starts false.
+// publication, BootstrapStorageV1's exact-empty census, complete persisted-REPLAY startup, or the crossed NEW of
+// InitializeTreePairV1's own empty pair; Open starts false.
 // The permission covers paths selected by current legal authority, not arbitrary obsolete generations. Each call allocates at most a
 // 40-byte owner key, a 16-byte forward key, Get copies of 8 and 104 bytes and one Rows array of two rows; consumers
 // charge those buffers to their reservation.
