@@ -1194,14 +1194,14 @@ func testCompleteDrainedSurplusTargetIndex(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := completeDrained.world(t, 0xce+byte(i))
-			row := w.indexRow(t, 2, tc.role, 721)
-			completeStore(t, w, []mdbx.Mutation{{DBI: mdbx.TreeSchemaV1DBIs()[2], Key: row.Key, AfterKind: mdbx.AfterLiteral, Literal: row.Value}})
+			row, owner := w.indexRow(t, 2, tc.role, 721), w.indexRow(t, 7, tc.role, 721)
+			completeStore(t, w, []mdbx.Mutation{btMutation(2, row.Key, row.Value), btMutation(7, owner.Key, owner.Value)})
 			wantRow := w.historyPoint(t, 2, tc.role, 721)
 			logicalMDBXAssert(t, wantRow.generation == tc.gen, "drained generation = %d, want %d", wantRow.generation, tc.gen)
 			r := newCompleteRun(w, 1_448)
 			failure, err := r.planRefused(t, false)
 			assertHistoryEvidence(t, failure, err, wantRow, imageHistoryVerdict{imageHistoryStoredRow, imageHistorySurplusRow, imageHistoryIntegrity, imageHistoryTargetIndex}, nil)
-			logicalMDBXAssert(t, len(r.grown) == 0, "surplus target index grew reservation: %v", r.grown)
+			logicalMDBXAssert(t, allImageChecks(failure.ordinal == 0, len(r.grown) == 0), "surplus target index: ordinal=%d grown=%v", failure.ordinal, r.grown)
 		})
 	}
 }
