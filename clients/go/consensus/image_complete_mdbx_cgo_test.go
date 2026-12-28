@@ -3262,8 +3262,8 @@ func testCompleteSupplyAndMatchWork(t *testing.T) {
 			var beforePoints uint64
 			var eligible bool
 			r.editPlan = func(*ImageCompletePlanRequestV1) {
-				beforePoints = r.alias.Spent().PointReads
 				r.leave(historySum(historyPoints(4), historyBudget{HashBytes: tc.hash, Work: tc.work}))
+				beforePoints = r.alias.Spent().PointReads
 			}
 			r.afterPlan = func(_ testing.TB, req *ImageCompletePlanRequestV1, _ mdbx.TreeImagePublicationV1, _ *ImageCompleteHistoryFailureV1, _ error) {
 				eligible = req.Receipt.MatchesScope(req.Input)
@@ -3279,8 +3279,8 @@ func testCompleteSupplyAndMatchWork(t *testing.T) {
 		var beforePoints uint64
 		var spentAfter bool
 		r.editPlan = func(*ImageCompletePlanRequestV1) {
-			beforePoints = r.alias.Spent().PointReads
 			r.leave(historySum(historyPoints(4), historyBudget{HashBytes: 1_005, Work: 1}, historyBudget{HashBytes: 9_532, Comparisons: 1, Work: 262_144}))
+			beforePoints = r.alias.Spent().PointReads
 		}
 		r.afterPlan = func(_ testing.TB, req *ImageCompletePlanRequestV1, _ mdbx.TreeImagePublicationV1, _ *ImageCompleteHistoryFailureV1, _ error) {
 			spentAfter = !req.Receipt.MatchesScope(req.Input)
