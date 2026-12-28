@@ -14,7 +14,7 @@ import (
 
 // The lane ceiling LANE_MAX is 154611183 bytes (RUBIN_COMPACT_BLOCKS.md Section 10).
 const (
-	initGrant uint64 = 153558511 // LANE_MAX less the 1052672-byte caller share.
+	initGrant uint64 = 153558511 // LANE_MAX less the 1052672 bytes left outside the grant.
 	initTotal uint64 = 153559700 // initGrant plus the 1189-byte owned plan copy.
 	initDeny  uint64 = 1052673   // One byte above the lane remainder beside initGrant.
 	initSmall uint64 = 77        // An unrelated prior hold that leaves room for initTotal.
@@ -314,7 +314,7 @@ type (
 	}
 )
 
-// initInputCases names the refusal that wins first; cases with two or more faulty inputs fix the order of neighbors.
+// initInputCases names the refusal that wins first; cases with two or more faulty inputs fix the order between them.
 func initInputCases() []initInputCase {
 	return []initInputCase{
 		{"store-before-qualifier", "nil Store", func(*Store, initAccounts, initQualify) initResult { return initInvoke(nil, nil, 0, nil) }},

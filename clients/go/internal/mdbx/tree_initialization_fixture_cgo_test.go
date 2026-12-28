@@ -35,7 +35,7 @@ func TestTreeInitialPairV1Fixture(t *testing.T) {
 	t.Run("cleanup", initCleanup)
 }
 
-// initDamage arms one native scenario on a meta key around run. Callers compare their result before fixtureErr.
+// initDamage arms one native scenario on a meta key around run. fixtureErr also reports a site that run did not reach as armed.
 func initDamage(s *Store, o *OperationReservationOwner, scenario SelectedDamageScenario, key []byte, run func()) (SelectedDamageEvidence, error) {
 	return FixtureSelectedDamage(s, o, scenario, 0, key, run)
 }
@@ -692,7 +692,7 @@ func initReaderFault(t *testing.T) {
 // initJoined requires exactly the two ordered causes first and second.
 func initJoined(t *testing.T, err, first, second error) {
 	t.Helper()
-	joined, ok := err.(interface{ Unwrap() []error }) //nolint:errorlint // Require the direct join, not a wrapped one.
+	joined, ok := err.(interface{ Unwrap() []error }) // Require the direct join, not a wrapped one.
 	if !ok || len(joined.Unwrap()) != 2 {
 		t.Fatalf("error = %v, want two ordered causes %v then %v", err, first, second)
 	}
@@ -965,7 +965,7 @@ func initStopCauses(t *testing.T, err error, mode uint32, stop error) {
 			t.Fatalf("stop = %v, want the returned object", err)
 		}
 	case 9:
-		joined, ok := err.(interface{ Unwrap() []error }) //nolint:errorlint // Require the direct join, not a wrapped one.
+		joined, ok := err.(interface{ Unwrap() []error }) // Require the direct join, not a wrapped one.
 		if !ok || len(joined.Unwrap()) != 2 || !sameError(joined.Unwrap()[0], stop) {
 			t.Fatalf("stop and abort = %v, want two ordered causes", err)
 		}
