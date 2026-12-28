@@ -847,29 +847,52 @@ func testFirstContention(t *testing.T) {
 	wantOnePublication(t, o, dir)
 }
 
-// expiringContext is live for its first Err call and ended for later inspections.
+// expiringContext is live for its first inspection and ended for later ones. It counts calls
+// of its four context methods together.
 type expiringContext struct {
-	context.Context
-	done  chan struct{}
-	ended bool
+	checks int
+	done   chan struct{}
 }
 
 func newExpiringContext() *expiringContext {
-	return &expiringContext{Context: context.Background(), done: make(chan struct{})}
+	return &expiringContext{done: make(chan struct{})}
+}
+
+// live counts one inspection and ends the context after the first.
+func (c *expiringContext) live() bool {
+	c.checks++
+	if c.checks == 1 {
+		close(c.done)
+		return true
+	}
+	return false
 }
 
 func (c *expiringContext) Err() error {
-	if c.ended {
-		return context.Canceled
+	if c.live() {
+		return nil
 	}
-	c.ended = true
-	close(c.done)
-	return nil
+	return context.Canceled
 }
 
-func (c *expiringContext) Done() <-chan struct{} { return c.done }
+func (c *expiringContext) Done() <-chan struct{} {
+	if c.live() {
+		return nil
+	}
+	return c.done
+}
 
-func (c *expiringContext) Deadline() (time.Time, bool) { return time.Unix(0, 0), c.ended }
+func (c *expiringContext) Deadline() (time.Time, bool) {
+	if c.live() {
+		return time.Time{}, false
+	}
+	return time.Unix(0, 0), true
+}
+
+func (c *expiringContext) Value(any) any {
+	c.live()
+	return nil
+}
 
 // outcome is one expected selection result. An empty code is success, and joined file
 // failures are compared by ordered leaves instead of direct identity.
@@ -1021,8 +1044,8 @@ func checkContextDecision(t *testing.T, s *Store, o *observedFS, row decisionRow
 	r, err := joinSelection(t, release, func() (ResultV1, error) { return s.SelectFirstV1(ctx, id, initialPair()) })
 	e := wantOutcome(t, r, err, row.first)
 	wantControlEffects(t, o, acks+row.acks, opens)
-	if !ctx.ended {
-		t.Fatal("selection did not check its context")
+	if ctx.checks != 1 {
+		t.Fatalf("selection inspected its context %d times, want once", ctx.checks)
 	}
 	if retained == nil {
 		retained = e
