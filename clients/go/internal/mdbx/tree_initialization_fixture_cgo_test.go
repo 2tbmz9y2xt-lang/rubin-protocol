@@ -40,6 +40,28 @@ func initDamage(s *Store, o *OperationReservationOwner, scenario SelectedDamageS
 	return FixtureSelectedDamage(s, o, scenario, 0, key, run)
 }
 
+// initReads adds two counters to the native evidence of one call: cursor use on canonical-v1, the one table a Reader opens a
+// cursor on, and the point reads of the whole environment, the unnamed main table included.
+type initReads struct {
+	SelectedDamageEvidence
+	cursors fixtureTipEvidence
+	points  uint64
+}
+
+// initCounted arms one native scenario on a key of the table rank around run and counts its reads.
+func initCounted(s *Store, o *OperationReservationOwner, scenario SelectedDamageScenario, rank uint8, key []byte, run func()) (initReads, error) {
+	var reads initReads
+	var pairs PairReadObservation
+	var pairErr, damageErr error
+	cursors, cursorErr := fixtureTipCursor(s, 1, 1, 1, 0, func() {
+		pairs, pairErr = FixturePairReadObservation(s, func(uint32) {}, func() {
+			reads.SelectedDamageEvidence, damageErr = FixtureSelectedDamage(s, o, scenario, rank, key, run)
+		})
+	})
+	reads.cursors, reads.points = cursors, pairs.Gets
+	return reads, errors.Join(cursorErr, pairErr, damageErr)
+}
+
 // initNative compares transaction counts: one OLD begin, then the writer, commit and strict-readback counts.
 func initNative(t *testing.T, got SelectedDamageEvidence, fixtureErr error, writers, commits, reads uint64) {
 	t.Helper()
@@ -48,17 +70,25 @@ func initNative(t *testing.T, got SelectedDamageEvidence, fixtureErr error, writ
 	}
 }
 
-// initOneCensus checks the four meta point reads of one absence census: 02, then 00, 01 and 03.
-func initOneCensus(t *testing.T, got SelectedDamageEvidence) {
+// initOneCensus checks the reads of one absence census: the meta points 02, 00, 01 and 03, then the nine table names in
+// the main table.
+func initOneCensus(t *testing.T, got initReads) {
 	t.Helper()
-	initOldReads(t, got, 4)
+	initOldReads(t, got, 4, 13)
 }
 
-// initOldReads checks the OLD read counters of the nine families: meta point reads only, and no ordered read.
-func initOldReads(t *testing.T, got SelectedDamageEvidence, meta uint64) {
+// initOldReads compares the OLD point and ordered reads of the nine tables, the point reads of the whole environment and
+// the cursors on canonical-v1: meta points in meta-v1, points in total, no ordered read and no cursor. Statistics are not counted.
+func initOldReads(t *testing.T, got initReads, meta, points uint64) {
 	t.Helper()
 	if got.OldGets != [8]uint64{meta} || got.OldPulls != [8]uint64{} || got.NodeGets != 0 || got.NodePulls != 0 {
 		t.Fatalf("OLD gets=%v/%d pulls=%v/%d, want %d meta gets only", got.OldGets, got.NodeGets, got.OldPulls, got.NodePulls, meta)
+	}
+	if got.points != points {
+		t.Fatalf("environment point reads = %d, want %d", got.points, points)
+	}
+	if got.cursors != (fixtureTipEvidence{}) {
+		t.Fatalf("canonical-v1 cursor use = %+v, want none", got.cursors)
 	}
 }
 
@@ -292,7 +322,7 @@ func initFundingRefusal(t *testing.T) {
 			initHeld(t, o, row.lane, row.remaining, func(a *OperationAccount, base uint64) {
 				q := &initQualifier{owner: o}
 				var r initResult
-				evidence, fixtureErr := initDamage(s, o, SelectedDamageProbeOnly, []byte{2}, func() { r = initInvoke(s, a, 1, q.run) })
+				evidence, fixtureErr := initCounted(s, o, SelectedDamageProbeOnly, 0, []byte{2}, func() { r = initInvoke(s, a, 1, q.run) })
 				if q.calls != row.calls {
 					t.Fatalf("qualification calls = %d, want %d", q.calls, row.calls)
 				}
@@ -301,7 +331,7 @@ func initFundingRefusal(t *testing.T) {
 					t.Fatalf("refusal = %v, want the owner's capacity object", r.err)
 				}
 				initFirstView(t, s, false)
-				initNative(t, evidence, fixtureErr, 0, 0, 0)
+				initNative(t, evidence.SelectedDamageEvidence, fixtureErr, 0, 0, 0)
 				initOneCensus(t, evidence)
 				if row.calls == 1 {
 					q.requireOnce(t, base)
@@ -410,8 +440,8 @@ func initInnerRefusal(t *testing.T, wrapped bool, prehold uint64) {
 		}}
 		return a.WithReservation(prehold, func() error {
 			var r initResult
-			evidence, fixtureErr := initDamage(s, o, SelectedDamageProbeOnly, []byte{2}, func() { r = initInvoke(s, a, 1, q.run) })
-			initNative(t, evidence, fixtureErr, 0, 0, 0)
+			evidence, fixtureErr := initCounted(s, o, SelectedDamageProbeOnly, 0, []byte{2}, func() { r = initInvoke(s, a, 1, q.run) })
+			initNative(t, evidence.SelectedDamageEvidence, fixtureErr, 0, 0, 0)
 			r.require(t, CommitTruthOld, 1, false)
 			if !errors.Is(inner, errOperationReservationCapacity) || !sameError(r.err, inner) {
 				t.Fatalf("inner refusal = %v, want the qualifier's object %v", r.err, inner)
@@ -435,13 +465,13 @@ func initReturnedStop(t *testing.T) {
 			o := reservationOwner(t, specRMin)
 			q := &initQualifier{owner: o, act: func(*Reader) error { return row.err }}
 			var r initResult
-			evidence, fixtureErr := initDamage(s, o, SelectedDamageProbeOnly, []byte{2}, func() { r = initRun(t, s, o, 0, 1, q.run) })
+			evidence, fixtureErr := initCounted(s, o, SelectedDamageProbeOnly, 0, []byte{2}, func() { r = initRun(t, s, o, 0, 1, q.run) })
 			r.require(t, CommitTruthOld, 1, false)
 			if !sameError(r.err, row.err) {
 				t.Fatalf("qualifier error = %v, want the returned object %v", r.err, row.err)
 			}
 			initFirstView(t, s, false)
-			initNative(t, evidence, fixtureErr, 0, 0, 0)
+			initNative(t, evidence.SelectedDamageEvidence, fixtureErr, 0, 0, 0)
 			initOneCensus(t, evidence)
 			q.requireOnce(t, 0)
 			initReleased(t, o)
@@ -502,7 +532,7 @@ func initPresent(t *testing.T) {
 				rows := row.seed(t, s, o, initRows(t, id, 1))
 				q := &initQualifier{owner: o}
 				var r initResult
-				evidence, fixtureErr := initDamage(s, o, SelectedDamageProbeOnly, []byte{2}, func() { r = initRun(t, s, o, prehold, 1, q.run) })
+				evidence, fixtureErr := initCounted(s, o, SelectedDamageProbeOnly, 0, []byte{2}, func() { r = initRun(t, s, o, prehold, 1, q.run) })
 				if q.calls != 0 {
 					t.Fatalf("present authority qualified %d times", q.calls)
 				}
@@ -511,8 +541,8 @@ func initPresent(t *testing.T) {
 					t.Fatalf("present authority = %v, want the presence sentinel", r.err)
 				}
 				initFirstView(t, s, row.verified)
-				initNative(t, evidence, fixtureErr, 0, 0, 0)
-				initOldReads(t, evidence, 1)
+				initNative(t, evidence.SelectedDamageEvidence, fixtureErr, 0, 0, 0)
+				initOldReads(t, evidence, 1, 1)
 				initReleased(t, o)
 				initImage(t, s, rows)
 				initReopened(t, s, path, id, rows)
@@ -549,15 +579,15 @@ func initDamaged(t *testing.T) {
 					row.seed(t, s, o, initRows(t, id, 1))
 					q := &initQualifier{owner: o}
 					var r initResult
-					evidence, fixtureErr := initDamage(s, o, SelectedDamageProbeOnly, []byte{2}, func() { r = initRun(t, s, o, prehold, 1, q.run) })
+					evidence, fixtureErr := initCounted(s, o, SelectedDamageProbeOnly, 0, []byte{2}, func() { r = initRun(t, s, o, prehold, 1, q.run) })
 					r.require(t, CommitTruthOld, 1, false)
 					treeNativeIntegrity(t, r.err, operationGet, row.cause)
 					initTerminalNext(t, s, o, next, CommitTruthOld, r.err)
 					if q.calls != 0 || s.canonicalOwnerVerified {
 						t.Fatalf("damaged Store qualified %d times, verified=%v", q.calls, s.canonicalOwnerVerified)
 					}
-					initNative(t, evidence, fixtureErr, 0, 0, 0)
-					initOldReads(t, evidence, 1)
+					initNative(t, evidence.SelectedDamageEvidence, fixtureErr, 0, 0, 0)
+					initOldReads(t, evidence, 1, 1)
 					initReleased(t, o)
 					reopened, err := OpenTreeV1(path, environmentConfig(), id)
 					if reopened != nil {
@@ -638,15 +668,15 @@ func initNativeFault(t *testing.T) {
 					o := reservationOwner(t, specRMin)
 					q := &initQualifier{owner: o}
 					var r initResult
-					evidence, fixtureErr := initDamage(s, o, row.scenario, []byte{2}, func() { r = initRun(t, s, o, prehold, 1, q.run) })
+					evidence, fixtureErr := initCounted(s, o, row.scenario, 0, []byte{2}, func() { r = initRun(t, s, o, prehold, 1, q.run) })
 					r.require(t, CommitTruthOld, 1, false)
 					treeNativeError(t, r.err, row.op, row.class, row.code, expectedNativeDiagnostic(row.code), nil)
 					initTerminalNext(t, s, o, next, CommitTruthOld, r.err)
 					if q.calls != 0 || s.canonicalOwnerVerified {
 						t.Fatalf("failed read qualified %d times, verified=%v", q.calls, s.canonicalOwnerVerified)
 					}
-					initNative(t, evidence, fixtureErr, 0, 0, 0)
-					initOldReads(t, evidence, row.gets)
+					initNative(t, evidence.SelectedDamageEvidence, fixtureErr, 0, 0, 0)
+					initOldReads(t, evidence, row.gets, row.gets)
 					initReleased(t, o)
 					initReopened(t, s, path, id, initControls(initRows(t, id, 1)))
 				})
@@ -679,7 +709,7 @@ func initReaderFault(t *testing.T) {
 				return returned
 			}}
 			var r initResult
-			evidence, fixtureErr := FixtureSelectedDamage(s, o, SelectedDamageStartupPullEIO, 2, generation, func() { r = initRun(t, s, o, 0, 1, q.run) })
+			evidence, fixtureErr := initCounted(s, o, SelectedDamageStartupPullEIO, 2, generation, func() { r = initRun(t, s, o, 0, 1, q.run) })
 			r.require(t, CommitTruthOld, 1, false)
 			treeNativeError(t, readErr, operationPrefixPage, "IO", 5, "error 5", nil)
 			if row.joined {
@@ -688,7 +718,7 @@ func initReaderFault(t *testing.T) {
 				t.Fatalf("recorded read failure = %v, want the one object %v", r.err, readErr)
 			}
 			initTerminalNext(t, s, o, initNextView, CommitTruthOld, r.err)
-			initNative(t, evidence, fixtureErr, 0, 0, 0)
+			initNative(t, evidence.SelectedDamageEvidence, fixtureErr, 0, 0, 0)
 			if evidence.OldPulls[2] != 1 || evidence.Faults != 1 || page.Rows != nil || page.Stop != 0 {
 				t.Fatalf("generation page pulls=%d faults=%d page=%+v, want 1/1/zero", evidence.OldPulls[2], evidence.Faults, page)
 			}
