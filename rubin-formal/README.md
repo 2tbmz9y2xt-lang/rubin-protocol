@@ -44,7 +44,7 @@ and a registered formal row need not remain an independent manifest member.
 
 The single `spec_section_hashes_sha3_256` identifies the candidate manifest
 for the native rotation history proposal (Git blob
-`bad5019616c2baff7b517cd32713f0dc4db1a837`). Only the `consensus_constants`
+`9bcf80550ccfaecb05ecd6d7fdddd9f6fc090c99`). Only the `consensus_constants`
 and `fork_choice` digests differ from the pre-proposal manifest at rubin-spec
 `19dfd884b704e42adf7e26a6df919bf0bb0b37e7`. The pin establishes manifest
 identity only. An earlier disposition covered the covenant-registry
