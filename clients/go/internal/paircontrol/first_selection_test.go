@@ -847,21 +847,21 @@ func testFirstContention(t *testing.T) {
 	wantOnePublication(t, o, dir)
 }
 
-// expiringContext is live for its first inspection and ended for later ones. It counts calls
-// of its four context methods together.
+// expiringContext is live for its first inspection and ended for later ones. It records the
+// names of its called context methods in order.
 type expiringContext struct {
-	checks int
-	done   chan struct{}
+	calls []string
+	done  chan struct{}
 }
 
 func newExpiringContext() *expiringContext {
 	return &expiringContext{done: make(chan struct{})}
 }
 
-// live counts one inspection and ends the context after the first.
-func (c *expiringContext) live() bool {
-	c.checks++
-	if c.checks == 1 {
+// live records one inspection and ends the context after the first.
+func (c *expiringContext) live(method string) bool {
+	c.calls = append(c.calls, method)
+	if len(c.calls) == 1 {
 		close(c.done)
 		return true
 	}
@@ -869,28 +869,28 @@ func (c *expiringContext) live() bool {
 }
 
 func (c *expiringContext) Err() error {
-	if c.live() {
+	if c.live("Err") {
 		return nil
 	}
 	return context.Canceled
 }
 
 func (c *expiringContext) Done() <-chan struct{} {
-	if c.live() {
+	if c.live("Done") {
 		return nil
 	}
 	return c.done
 }
 
 func (c *expiringContext) Deadline() (time.Time, bool) {
-	if c.live() {
+	if c.live("Deadline") {
 		return time.Time{}, false
 	}
 	return time.Unix(0, 0), true
 }
 
 func (c *expiringContext) Value(any) any {
-	c.live()
+	c.live("Value")
 	return nil
 }
 
@@ -1044,8 +1044,8 @@ func checkContextDecision(t *testing.T, s *Store, o *observedFS, row decisionRow
 	r, err := joinSelection(t, release, func() (ResultV1, error) { return s.SelectFirstV1(ctx, id, initialPair()) })
 	e := wantOutcome(t, r, err, row.first)
 	wantControlEffects(t, o, acks+row.acks, opens)
-	if ctx.checks != 1 {
-		t.Fatalf("selection inspected its context %d times, want once", ctx.checks)
+	if !slices.Equal(ctx.calls, []string{"Err"}) {
+		t.Fatalf("context inspections: got %v, want one Err call", ctx.calls)
 	}
 	if retained == nil {
 		retained = e
