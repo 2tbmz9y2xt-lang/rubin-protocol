@@ -561,7 +561,7 @@ func testCompleteFixtureSurplusInverseCapacity(t *testing.T, stored *historyStor
 			seedCompleteGenesisQuartet(t, w, true)
 			gen, tipHash := w.generation(role), w.facts[w.path.tipHeight].Hash
 			tipKey := logicalMDBXMust(mdbx.CanonicalOwnerKey(gen, tipHash))
-			logicalMDBXAssert(t, bytes.Compare(tipKey, w.indexRow(t, 7, role, 0).Key) < 0, "tip inverse sorts after genesis (%s)", tag)
+			logicalMDBXAssert(t, bytes.Compare(tipKey, w.indexRow(t, 7, role, 0).Key) < 0, "tip inverse must sort first (%s)", tag)
 			seedHistoryRow(t, w, 7, tipKey, mdbx.CanonicalOwnerValue(0))
 			r := newCompleteRun(w, 1_448)
 			counts := probeCompleteReads(t, r)
@@ -743,6 +743,9 @@ func testCompleteFixtureRowWidths(t *testing.T, stored *historyStored) {
 		{"index_rank2", func(w *historyTestWorld) imageHistoryRow {
 			return w.historyPoint(t, 2, ImageSeedRoleCurrentV1, 0)
 		}, 103, historyNative(imageHistoryRowWidth, imageHistoryIntegrity, imageHistoryTargetIndex)},
+		{"owner_rank7", func(w *historyTestWorld) imageHistoryRow {
+			return w.historyPoint(t, 7, ImageSeedRoleCurrentV1, 0)
+		}, 7, historyNative(imageHistoryRowWidth, imageHistoryIntegrity, imageHistoryTargetIndex)},
 		{"header_rank3", func(w *historyTestWorld) imageHistoryRow {
 			return sharedImageHistoryRow(3, 0, w.facts[0].Hash)
 		}, 147, historyNative("", imageHistoryIntegrity, imageHistoryNonLocalizable)},
@@ -757,7 +760,7 @@ func testCompleteFixtureRowWidths(t *testing.T, stored *historyStored) {
 			r := newCompleteRun(w, 1_448)
 			failure, err := r.planRefused(t, true)
 			engine, direct := any(err).(*mdbx.EngineError)
-			logicalMDBXAssert(t, allImageChecks(direct, engine.Class == mdbx.EngineIntegrity, engine.Operation == "get", engine.Code == -30_796, len(r.grown) == 0), "row width %s: %#v grown=%v", tc.name, err, r.grown)
+			logicalMDBXAssert(t, direct && engine != nil && allImageChecks(engine.Class == mdbx.EngineIntegrity, engine.Operation == "get", engine.Code == -30_796, len(r.grown) == 0), "row width %s: %#v grown=%v", tc.name, err, r.grown)
 			assertHistoryEvidence(t, failure, err, row, tc.want, err)
 		})
 	}
