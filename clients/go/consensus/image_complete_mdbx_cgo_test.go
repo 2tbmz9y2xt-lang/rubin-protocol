@@ -2655,34 +2655,42 @@ func testCompletePlanLookupEOFFill(t *testing.T, w *historyTestWorld) {
 
 func testCompleteScopeBindingsReplacement(t *testing.T, s completeShape, tag byte) {
 	w := s.world(t, tag)
+	costs := w.openingCosts()
 	t.Run(s.name+"/omitted_outer", func(t *testing.T) {
 		r := newCompleteRun(w, 1_448)
 		var origIn historyInput
+		var before, planSpent historyBudget
 		var eligible bool
-		r.editPlan = func(req *ImageCompletePlanRequestV1) { origIn = *req.Input; req.Input.OuterIntent = nil }
+		r.editPlan = func(req *ImageCompletePlanRequestV1) {
+			origIn, before = *req.Input, r.alias.Spent()
+			req.Input.OuterIntent = nil
+		}
 		r.afterPlan = func(_ testing.TB, req *ImageCompletePlanRequestV1, _ mdbx.TreeImagePublicationV1, _ *ImageCompleteHistoryFailureV1, _ error) {
-			eligible = req.Receipt.MatchesScope(&origIn)
+			planSpent, eligible = r.alias.Spent(), req.Receipt.MatchesScope(&origIn)
 		}
 		failure, err := r.planRefused(t, false)
 		assertHistoryLaw(t, failure, err, historyLawError(ImageCompleteFailureMissingQualificationV1, ImageCompleteSourceOuterIntentV1, ImageCompleteFieldOuterIntentV1, nil), imageHistoryRecoveryArtifact)
-		logicalMDBXAssert(t, eligible && len(r.grown) == 0, "omitted outer spent receipt or grew")
+		wantSpent := historySum(before, costs[0], costs[1])
+		logicalMDBXAssert(t, allImageChecks(planSpent == wantSpent, eligible, len(r.grown) == 0), "omitted outer: spent=%+v want=%+v eligible=%t grown=%v", planSpent, wantSpent, eligible, r.grown)
 	})
 	t.Run(s.name+"/conflicting_outer", func(t *testing.T) {
 		r := newCompleteRun(w, 1_448)
 		var origIn historyInput
+		var before, planSpent historyBudget
 		var eligible bool
 		r.editPlan = func(req *ImageCompletePlanRequestV1) {
-			origIn = *req.Input
+			origIn, before = *req.Input, r.alias.Spent()
 			bad := *req.Input.OuterIntent
 			bad.Context.ReleasePinDigest = testHashByte(0x56)
 			req.Input.OuterIntent = &bad
 		}
 		r.afterPlan = func(_ testing.TB, req *ImageCompletePlanRequestV1, _ mdbx.TreeImagePublicationV1, _ *ImageCompleteHistoryFailureV1, _ error) {
-			eligible = req.Receipt.MatchesScope(&origIn)
+			planSpent, eligible = r.alias.Spent(), req.Receipt.MatchesScope(&origIn)
 		}
 		failure, err := r.planRefused(t, false)
 		assertHistoryLaw(t, failure, err, historyLawError(ImageCompleteFailureContradictionV1, ImageCompleteSourceOuterIntentV1, ImageCompleteFieldOuterIntentV1, errImageEnvelopeInvalid), imageHistoryIntegrity)
-		logicalMDBXAssert(t, eligible && len(r.grown) == 0, "conflicting outer spent receipt or grew")
+		wantSpent := historySum(before, costs[0], costs[1])
+		logicalMDBXAssert(t, allImageChecks(planSpent == wantSpent, eligible, len(r.grown) == 0), "conflicting outer: spent=%+v want=%+v eligible=%t grown=%v", planSpent, wantSpent, eligible, r.grown)
 	})
 }
 
@@ -2858,21 +2866,24 @@ func testCompleteScopeBindingsOtherAccount(t *testing.T, w *historyTestWorld) {
 
 func testCompleteScopeBindings(t *testing.T) {
 	w := completeBase720.world(t, 0xa6)
+	costs := w.openingCosts()
 	t.Run("release_pin_beats_nil_last_key", func(t *testing.T) {
 		r := newCompleteRun(w, 1_448)
 		var origIn historyInput
+		var before, planSpent historyBudget
 		var eligible bool
 		r.editPlan = func(req *ImageCompletePlanRequestV1) {
-			origIn = *req.Input
+			origIn, before = *req.Input, r.alias.Spent()
 			req.Input.ExpectedOriginal.Intent.Context.ReleasePinDigest = testHashByte(0x56)
 			req.Input.TerminalSummary.LastKey = nil
 		}
 		r.afterPlan = func(_ testing.TB, req *ImageCompletePlanRequestV1, _ mdbx.TreeImagePublicationV1, _ *ImageCompleteHistoryFailureV1, _ error) {
-			eligible = req.Receipt.MatchesScope(&origIn)
+			planSpent, eligible = r.alias.Spent(), req.Receipt.MatchesScope(&origIn)
 		}
 		failure, err := r.planRefused(t, false)
 		assertHistoryLaw(t, failure, err, historyLawError(ImageCompleteFailureContradictionV1, ImageCompleteSourceExpectedFactsV1, ImageCompleteFieldReleasePinDigestV1, nil), imageHistoryLocalInvariant)
-		logicalMDBXAssert(t, eligible && len(r.grown) == 0, "release pin refusal spent receipt or grew")
+		wantSpent := historySum(before, costs[0], costs[1])
+		logicalMDBXAssert(t, allImageChecks(planSpent == wantSpent, eligible, len(r.grown) == 0), "release pin refusal: spent=%+v want=%+v eligible=%t grown=%v", planSpent, wantSpent, eligible, r.grown)
 	})
 	testCompleteScopeBindingsReplacement(t, completeEconomy, 0xa7)
 	testCompleteScopeBindingsReplacement(t, completeRetainedOld, 0xa8)
@@ -2880,15 +2891,17 @@ func testCompleteScopeBindings(t *testing.T) {
 	t.Run("ordinary_omitted_outer_then_restore", func(t *testing.T) {
 		r := newCompleteRun(w, 1_448)
 		var origOuter *ImageSourceIntentV1
+		var before historyBudget
 		var retriedPub mdbx.TreeImagePublicationV1
 		r.editPlan = func(req *ImageCompletePlanRequestV1) {
-			origOuter = req.Input.OuterIntent
+			origOuter, before = req.Input.OuterIntent, r.alias.Spent()
 			req.Input.OuterIntent = nil
 			logicalMDBXAssert(t, req.Receipt.MatchesScope(req.Input), "MatchesScope must accept omitted optional outer")
 		}
 		r.afterPlan = func(tb testing.TB, req *ImageCompletePlanRequestV1, _ mdbx.TreeImagePublicationV1, firstFail *ImageCompleteHistoryFailureV1, firstErr error) {
 			assertCompleteReceiptRefusal(t, firstFail, firstErr)
-			logicalMDBXAssert(tb, len(r.grown) == 0 && req.Receipt.MatchesScope(req.Input), "omitted outer consumed receipt or grew")
+			wantSpent := historySum(before, costs[0], costs[1], costs[2])
+			logicalMDBXAssert(tb, allImageChecks(r.alias.Spent() == wantSpent, len(r.grown) == 0, req.Receipt.MatchesScope(req.Input)), "omitted outer: spent=%+v want=%+v grown=%v", r.alias.Spent(), wantSpent, r.grown)
 			req.Input.OuterIntent = origOuter
 			pub, f2, err2 := PlanImageCompleteMDBX(r, req)
 			logicalMDBXAssert(tb, err2 == nil && f2 == nil && !req.Receipt.MatchesScope(req.Input), "restored outer retry: %v %+v", err2, f2)
@@ -2980,16 +2993,19 @@ func testCompleteQualificationBindings(t *testing.T) {
 }
 
 func testCompleteBaseWorkAfterIssuance(t *testing.T, w *historyTestWorld) {
+	costs := w.openingCosts()
 	r := newCompleteRun(w, 1_448)
 	var origIn historyInput
+	var before historyBudget
 	var retried bool
 	r.editPlan = func(req *ImageCompletePlanRequestV1) {
-		origIn = *req.Input
+		origIn, before = *req.Input, r.alias.Spent()
 		req.Input.ExpectedOriginal.BaseWork = imageCompleteWork40FromUint64(722)
 	}
 	r.afterPlan = func(tb testing.TB, req *ImageCompletePlanRequestV1, _ mdbx.TreeImagePublicationV1, f1 *ImageCompleteHistoryFailureV1, err1 error) {
 		assertCompleteReceiptRefusal(t, f1, err1)
-		logicalMDBXAssert(tb, allImageChecks(r.alias.Spent().HeaderLookups == 0, len(r.grown) == 0, req.Receipt.MatchesScope(&origIn)), "base work change spent receipt or derived")
+		wantSpent := historySum(before, costs[0], costs[1], costs[2])
+		logicalMDBXAssert(tb, allImageChecks(r.alias.Spent() == wantSpent, r.alias.Spent().HeaderLookups == 0, len(r.grown) == 0, req.Receipt.MatchesScope(&origIn)), "base work change: spent=%+v want=%+v grown=%v", r.alias.Spent(), wantSpent, r.grown)
 		req.Input.ExpectedOriginal.BaseWork = origIn.ExpectedOriginal.BaseWork
 		pub, f2, err2 := PlanImageCompleteMDBX(r, req)
 		logicalMDBXAssert(tb, allImageChecks(err2 == nil, f2 == nil, r.whole(t, pub.Replay, req.Input.Reader) == completeCount{1_448, 374_342}), "restored base work retry: %v", err2)
@@ -3000,6 +3016,7 @@ func testCompleteBaseWorkAfterIssuance(t *testing.T, w *historyTestWorld) {
 }
 
 func testCompleteSummaryContradictionsPreSpend(t *testing.T, w *historyTestWorld) {
+	costs := w.openingCosts()
 	high, ok := new(big.Int).SetString("18446747437119276092", 10)
 	logicalMDBXAssert(t, allImageChecks(ok, high.Uint64() == 3_363_409_724_476), "high supply value")
 	for _, tc := range []struct {
@@ -3035,14 +3052,16 @@ func testCompleteSummaryContradictionsPreSpend(t *testing.T, w *historyTestWorld
 		t.Run(tc.name, func(t *testing.T) {
 			r := newCompleteRun(w, 1_448)
 			var origIn historyInput
+			var before, planSpent historyBudget
 			var eligible bool
-			r.editPlan = func(req *ImageCompletePlanRequestV1) { origIn = *req.Input; tc.edit(req) }
+			r.editPlan = func(req *ImageCompletePlanRequestV1) { origIn, before = *req.Input, r.alias.Spent(); tc.edit(req) }
 			r.afterPlan = func(_ testing.TB, req *ImageCompletePlanRequestV1, _ mdbx.TreeImagePublicationV1, _ *ImageCompleteHistoryFailureV1, _ error) {
-				eligible = req.Receipt.MatchesScope(&origIn)
+				planSpent, eligible = r.alias.Spent(), req.Receipt.MatchesScope(&origIn)
 			}
 			failure, err := r.planRefused(t, false)
 			assertHistoryLaw(t, failure, err, historyLawError(tc.kind, ImageCompleteSourceTerminalSummaryV1, tc.field, nil), tc.disposition)
-			logicalMDBXAssert(t, allImageChecks(eligible, len(r.grown) == 0), "%s spent receipt or grew", tc.name)
+			wantSpent := historySum(before, costs[0], costs[1], costs[2])
+			logicalMDBXAssert(t, allImageChecks(planSpent == wantSpent, eligible, len(r.grown) == 0), "%s: spent=%+v want=%+v eligible=%t grown=%v", tc.name, planSpent, wantSpent, eligible, r.grown)
 		})
 	}
 }
