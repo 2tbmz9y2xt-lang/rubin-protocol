@@ -551,23 +551,32 @@ func testCompleteFixtureInverseFaults(t *testing.T, stored *historyStored) {
 }
 
 func testCompleteFixtureSurplusInverseCapacity(t *testing.T, stored *historyStored) {
-	w := stored.open(t)
-	seedCompleteGenesisQuartet(t, w, true)
-	gen, tipHash := w.generation(ImageSeedRoleCurrentV1), w.facts[w.path.tipHeight].Hash
-	tipKey := logicalMDBXMust(mdbx.CanonicalOwnerKey(gen, tipHash))
-	seedHistoryRow(t, w, 7, tipKey, mdbx.CanonicalOwnerValue(0))
-	r := newCompleteRun(w, 1_448)
-	counts := probeCompleteReads(t, r)
-	r.editPlan = func(*ImageCompletePlanRequestV1) {
-		left := historyUniformBudget(10_000_000)
-		left.PointReads = 4 + 4 + 721*5
-		r.leave(left)
+	for _, role := range historyRoles {
+		tag, extra, wantOldGets2 := "current", uint64(0), uint64(1_442)
+		if role == ImageSeedRoleLagV1 {
+			tag, extra, wantOldGets2 = "lag", 1, 1_443
+		}
+		t.Run(tag, func(t *testing.T) {
+			w := stored.open(t)
+			seedCompleteGenesisQuartet(t, w, true)
+			gen, tipHash := w.generation(role), w.facts[w.path.tipHeight].Hash
+			tipKey := logicalMDBXMust(mdbx.CanonicalOwnerKey(gen, tipHash))
+			logicalMDBXAssert(t, bytes.Compare(tipKey, w.indexRow(t, 7, role, 0).Key) < 0, "tip inverse sorts after genesis (%s)", tag)
+			seedHistoryRow(t, w, 7, tipKey, mdbx.CanonicalOwnerValue(0))
+			r := newCompleteRun(w, 1_448)
+			counts := probeCompleteReads(t, r)
+			r.editPlan = func(*ImageCompletePlanRequestV1) {
+				left := historyUniformBudget(10_000_000)
+				left.PointReads = 4 + 4 + 721*5 + extra
+				r.leave(left)
+			}
+			failure, err := r.planRefused(t, false)
+			wantKey := logicalMDBXMust(mdbx.HeightKey(gen, 0))
+			wantRow := imageHistoryRow{rank: 2, role: role, known: true, generation: gen, height: 0, hash: tipHash, key: wantKey}
+			assertHistoryStopped(t, failure, err, wantRow, imageHistoryCapacity, nil)
+			logicalMDBXAssert(t, allImageChecks(counts.OldGets[2] == wantOldGets2, len(r.grown) == 0), "nested rank 2 get ran (%s): %d want %d", tag, counts.OldGets[2], wantOldGets2)
+		})
 	}
-	failure, err := r.planRefused(t, false)
-	wantKey := logicalMDBXMust(mdbx.HeightKey(gen, 0))
-	wantRow := imageHistoryRow{rank: 2, role: ImageSeedRoleCurrentV1, known: true, generation: gen, height: 0, hash: tipHash, key: wantKey}
-	assertHistoryStopped(t, failure, err, wantRow, imageHistoryCapacity, nil)
-	logicalMDBXAssert(t, allImageChecks(counts.OldGets[2] == 1_442, len(r.grown) == 0), "nested rank 2 get ran: %d", counts.OldGets[2])
 }
 
 func testCompleteFixtureRank2Genesis(t *testing.T, stored *historyStored) {

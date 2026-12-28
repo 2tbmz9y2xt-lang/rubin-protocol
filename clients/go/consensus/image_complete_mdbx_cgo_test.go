@@ -2502,12 +2502,59 @@ func completeCountLookups(calls []string) (n int) {
 }
 
 func testCompletePlanAccessLimits(t *testing.T, w *historyTestWorld) {
+	t.Run("control_point_short", func(t *testing.T) { testCompletePlanControlPointShort(t, w) })
+	t.Run("control_opening_config_mismatch", func(t *testing.T) { testCompletePlanControlConfigMismatch(t, w) })
 	t.Run("counter_point_short", func(t *testing.T) { testCompletePlanCounterPointShort(t, w) })
 	t.Run("first_page_one_pull", func(t *testing.T) { testCompletePlanFirstPagePull(t, w) })
 	t.Run("first_header_lookup_zero", func(t *testing.T) { testCompletePlanHeaderLookupZero(t, w) })
 	t.Run("first_header_hash_147", func(t *testing.T) { testCompletePlanHeaderHashShort(t, w) })
 	t.Run("overflow_no_wrap", func(t *testing.T) { testCompletePlanOverflow(t, w) })
 	t.Run("expired_deadline", func(t *testing.T) { testCompletePlanExpiredDeadline(t, w) })
+}
+
+func testCompletePlanControlPointShort(t *testing.T, w *historyTestWorld) {
+	for _, tc := range []struct {
+		name   string
+		points uint64
+		key    byte
+	}{{"0x00", 0, 0}, {"0x01", 1, 1}, {"0x03", 2, 3}, {"0x02", 3, 2}} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newCompleteRun(w, 1_448)
+			var before, planSpent historyBudget
+			var eligible bool
+			r.editPlan = func(*ImageCompletePlanRequestV1) {
+				left := historyUniformBudget(10_000)
+				left.PointReads = tc.points
+				r.leave(left)
+				before = r.alias.Spent()
+			}
+			r.afterPlan = func(_ testing.TB, req *ImageCompletePlanRequestV1, _ mdbx.TreeImagePublicationV1, _ *ImageCompleteHistoryFailureV1, _ error) {
+				planSpent, eligible = r.alias.Spent(), req.Receipt.MatchesScope(req.Input)
+			}
+			failure, err := r.planRefused(t, false)
+			assertHistoryStopped(t, failure, err, imageHistoryControlRow(tc.key), imageHistoryCapacity, nil)
+			logicalMDBXAssert(t, allImageChecks(planSpent == historySum(before, historyPoints(tc.points)), eligible, len(r.grown) == 0),
+				"control short %s: spent=%+v before=%+v eligible=%t grown=%v", tc.name, planSpent, before, eligible, r.grown)
+		})
+	}
+}
+
+func testCompletePlanControlConfigMismatch(t *testing.T, w *historyTestWorld) {
+	r := newCompleteRun(w, 1_448)
+	var origIn historyInput
+	var before, planSpent historyBudget
+	var eligible bool
+	r.editPlan = func(req *ImageCompletePlanRequestV1) {
+		origIn, before = *req.Input, r.alias.Spent()
+		req.Input.OpeningConfig.MaxReaders++
+	}
+	r.afterPlan = func(_ testing.TB, req *ImageCompletePlanRequestV1, _ mdbx.TreeImagePublicationV1, _ *ImageCompleteHistoryFailureV1, _ error) {
+		planSpent, eligible = r.alias.Spent(), req.Receipt.MatchesScope(&origIn)
+	}
+	failure, err := r.planRefused(t, false)
+	assertHistoryEvidence(t, failure, err, imageHistoryControlRow(1), imageHistoryVerdict{imageHistoryControlDamage, imageHistoryOpeningConfig, imageHistoryIntegrity, imageHistoryNonLocalizable}, nil)
+	logicalMDBXAssert(t, allImageChecks(planSpent == historySum(before, historyPoints(2)), eligible, len(r.grown) == 0),
+		"control config mismatch: spent=%+v before=%+v eligible=%t grown=%v", planSpent, before, eligible, r.grown)
 }
 
 func testCompletePlanCounterPointShort(t *testing.T, w *historyTestWorld) {
@@ -2888,6 +2935,7 @@ func testCompleteScopeBindings(t *testing.T) {
 	testCompleteScopeBindingsReplacement(t, completeEconomy, 0xa7)
 	testCompleteScopeBindingsReplacement(t, completeRetainedOld, 0xa8)
 	testCompleteScopeBindingsForeign(t, w)
+	testCompleteOpeningRefusals(t, w)
 	t.Run("ordinary_omitted_outer_then_restore", func(t *testing.T) {
 		r := newCompleteRun(w, 1_448)
 		var origOuter *ImageSourceIntentV1
@@ -2910,6 +2958,47 @@ func testCompleteScopeBindings(t *testing.T) {
 		}
 		_, _ = r.planRefused(t, false)
 		logicalMDBXAssert(t, retriedPub.Tag == 4, "restored outer did not produce descriptor")
+	})
+}
+
+func testCompleteOpeningRefusals(t *testing.T, w *historyTestWorld) {
+	t.Run("opening_foreign_database", func(t *testing.T) {
+		r := newCompleteRun(w, 1_448)
+		var origIn historyInput
+		var before, planSpent historyBudget
+		var eligible bool
+		r.editPlan = func(req *ImageCompletePlanRequestV1) {
+			origIn, before = *req.Input, r.alias.Spent()
+			badDB := testHashByte(0xef)
+			d := req.Input.ExpectedOriginal.Destination
+			d.DatabaseID = badDB
+			req.Input.DatabaseID, req.Input.ExpectedOriginal.Destination = badDB, d
+			req.Ownership = completeMust(NewImageCompleteOwnershipViewV1(req.Input.Reader, badDB, req.Input.Attempt, d, nil, nil))
+		}
+		r.afterPlan = func(_ testing.TB, req *ImageCompletePlanRequestV1, _ mdbx.TreeImagePublicationV1, _ *ImageCompleteHistoryFailureV1, _ error) {
+			planSpent, eligible = r.alias.Spent(), req.Receipt.MatchesScope(&origIn)
+		}
+		failure, err := r.planRefused(t, false)
+		assertHistoryEvidence(t, failure, err, imageHistoryRow{}, imageHistoryVerdict{imageHistoryInputContradiction, imageHistoryDatabaseID, imageHistoryLocalInvariant, ""}, nil)
+		logicalMDBXAssert(t, allImageChecks(planSpent == before, eligible, len(r.grown) == 0), "opening foreign database: spent=%+v before=%+v eligible=%t grown=%v", planSpent, before, eligible, r.grown)
+	})
+	t.Run("opening_invalid_config", func(t *testing.T) {
+		_, wantCause := (mdbx.ConfigV1{}).Encode()
+		logicalMDBXAssert(t, wantCause != nil, "zero config encode returned nil")
+		r := newCompleteRun(w, 1_448)
+		var origIn historyInput
+		var before, planSpent historyBudget
+		var eligible bool
+		r.editPlan = func(req *ImageCompletePlanRequestV1) {
+			origIn, before = *req.Input, r.alias.Spent()
+			req.Input.OpeningConfig = mdbx.ConfigV1{}
+		}
+		r.afterPlan = func(_ testing.TB, req *ImageCompletePlanRequestV1, _ mdbx.TreeImagePublicationV1, _ *ImageCompleteHistoryFailureV1, _ error) {
+			planSpent, eligible = r.alias.Spent(), req.Receipt.MatchesScope(&origIn)
+		}
+		failure, err := r.planRefused(t, false)
+		assertHistoryStopped(t, failure, err, imageHistoryRow{}, imageHistoryInvalidInput, wantCause)
+		logicalMDBXAssert(t, allImageChecks(planSpent == before, eligible, len(r.grown) == 0), "opening invalid config: spent=%+v before=%+v eligible=%t grown=%v", planSpent, before, eligible, r.grown)
 	})
 }
 
