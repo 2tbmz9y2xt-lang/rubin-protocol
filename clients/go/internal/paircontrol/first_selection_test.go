@@ -75,14 +75,17 @@ func selectInitial(s *Store) (ResultV1, error) {
 	return s.SelectFirstV1(context.Background(), controlledIdentity(), initialPair())
 }
 
+// sameError compares two exact error values, including nil, without unwrapping either.
+func sameError(got, want error) bool { return got == want } //nolint:errorlint // Exact error identity is the assertion.
+
 // wantDirect requires the returned error itself to be the local error.
 func wantDirect(t *testing.T, r ResultV1, err error, code string, want ResultV1) *ErrorV1 {
 	t.Helper()
 	e := wantLocal(t, r, err, "select_first", code, want)
-	if direct, ok := err.(*ErrorV1); !ok || direct != e {
+	if !sameError(err, e) {
 		t.Fatalf("local error is wrapped by %T", err)
 	}
-	if errors.Unwrap(err) != e.Cause {
+	if !sameError(errors.Unwrap(err), e.Cause) {
 		t.Fatal("Unwrap differs from the recorded cause")
 	}
 	return e
@@ -91,7 +94,7 @@ func wantDirect(t *testing.T, r ResultV1, err error, code string, want ResultV1)
 func wantRefusal(t *testing.T, r ResultV1, err error, code string, want ResultV1, cause error) {
 	t.Helper()
 	e := wantDirect(t, r, err, code, want)
-	if e.Cause != cause {
+	if !sameError(e.Cause, cause) {
 		t.Fatalf("cause %T %v; want %T %v", e.Cause, e.Cause, cause, cause)
 	}
 }
@@ -473,7 +476,7 @@ func testFirstDamagedImage(t *testing.T) {
 		wantRefusal(t, r, err, "integrity", ResultV1{1, 0, false}, errShapeV1)
 		wantEvents(t, o, 0)
 		_, err = s.ObserveV1()
-		wantLocal(t, ResultV1{}, err, "observe", "integrity", ResultV1{})
+		_ = wantLocal(t, ResultV1{}, err, "observe", "integrity", ResultV1{})
 		wantReopened(t, s, dir, unselected(controlledIdentity()))
 	})
 	t.Run("owned_repeat", func(t *testing.T) {
@@ -607,7 +610,7 @@ func checkFirstLatched(t *testing.T, row latchedRow, next string) {
 	}
 	require(t, s.CloseV1())
 	fresh, err := OpenV1(dir, controlledIdentity())
-	wantNilStore(t, fresh, err, "open", "unresolved")
+	_ = wantNilStore(t, fresh, err, "open", "unresolved")
 }
 
 // wantScratchAbsent requires the cleanup path error left by an already renamed scratch.
@@ -630,7 +633,7 @@ func loseAcknowledgement(t *testing.T) (*Store, *observedFS, string, *ErrorV1) {
 	o.add(faultAt{"ack", 1, cause, false})
 	r, err := selectInitial(s)
 	e := wantDirect(t, r, err, "unresolved", ResultV1{3, 0, true})
-	if e.Cause != cause {
+	if !sameError(e.Cause, cause) {
 		t.Fatalf("acknowledgement cause was replaced: %T %v", e.Cause, e.Cause)
 	}
 	return s, o, dir, e
@@ -641,7 +644,7 @@ func wantObserved(t *testing.T, s *Store, want RecordV1, cause *ErrorV1) {
 	t.Helper()
 	got, err := s.ObserveV1()
 	e := wantLocal(t, ResultV1{}, err, "observe", "unresolved", ResultV1{})
-	if !reflect.DeepEqual(got, want) || e.Cause != error(cause) {
+	if !reflect.DeepEqual(got, want) || !sameError(e.Cause, cause) {
 		t.Fatalf("unresolved observation: %+v cause %v", got, e.Cause)
 	}
 }
@@ -677,7 +680,7 @@ func checkFirstRecovery(t *testing.T, readable bool) {
 	e := wantLocal(t, r, err, "recover", code, result)
 	retained := original
 	if readable {
-		if e.Cause != error(original) {
+		if !sameError(e.Cause, original) {
 			t.Fatal("recovery replaced the original selection failure")
 		}
 	} else {
@@ -691,14 +694,14 @@ func checkFirstRecovery(t *testing.T, readable bool) {
 	wantObserved(t, s, record, retained)
 	r, err = s.RecoverV1()
 	e = wantLocal(t, r, err, "recover", "unresolved", result)
-	if e.Cause != error(retained) {
+	if !sameError(e.Cause, retained) {
 		t.Fatal("repeated recovery replaced the retained failure")
 	}
 	r, err = selectInitial(s)
 	wantRefusal(t, r, err, "unresolved", result, retained)
 	r, err = s.RecoverV1()
 	e = wantLocal(t, r, err, "recover", "unresolved", result)
-	if e.Cause != error(retained) {
+	if !sameError(e.Cause, retained) {
 		t.Fatal("refused selection changed the retained recovery failure")
 	}
 	wantEvents(t, o, n)
@@ -741,7 +744,7 @@ func testFirstRecoveryAfterRefusal(t *testing.T) {
 			wantEvents(t, o, n)
 			r, err = s.RecoverV1()
 			e := wantLocal(t, r, err, "recover", "postcommit_new", ResultV1{2, 1, true})
-			if e.Cause != error(original) || o.count("open:outer-control") != 1 {
+			if !sameError(e.Cause, original) || o.count("open:outer-control") != 1 {
 				t.Fatalf("recovery after refusal: cause %v, control reads %d", e.Cause, o.count("open:outer-control"))
 			}
 			wantObserved(t, s, chosen, original)
@@ -850,15 +853,23 @@ func admittedDecisionRows() []decisionRow {
 		{"published", root, nil, selection, stale},
 		{"identity", "/private/other", nil, identityRefusal, selection},
 		{"integrity", root, truncate, integrity, integrity},
-		{"write_failure", root, armOne("write:outer-control.scratch", cause, 1),
-			outcome{"precommit", ResultV1{1, 0, false}, cause, true}, selection},
-		{"publication_directory_close", root, armOne("close:dir", cause, 2),
+		{
+			"write_failure", root, armOne("write:outer-control.scratch", cause, 1),
+			outcome{"precommit", ResultV1{1, 0, false}, cause, true}, selection,
+		},
+		{
+			"publication_directory_close", root, armOne("close:dir", cause, 2),
 			outcome{"postcommit_new", ResultV1{2, 1, true}, cause, true},
-			outcome{code: "unresolved", result: ResultV1{2, 1, true}}},
-		{"rename_eio", root, armOne("rename", syscall.EIO, 1),
-			outcome{"unresolved", ResultV1{3, 0, true}, syscall.EIO, true}, unknown},
-		{"lost_acknowledgement", root, armOne("ack", cause, 1),
-			outcome{"unresolved", ResultV1{3, 0, true}, cause, false}, unknown},
+			outcome{code: "unresolved", result: ResultV1{2, 1, true}},
+		},
+		{
+			"rename_eio", root, armOne("rename", syscall.EIO, 1),
+			outcome{"unresolved", ResultV1{3, 0, true}, syscall.EIO, true}, unknown,
+		},
+		{
+			"lost_acknowledgement", root, armOne("ack", cause, 1),
+			outcome{"unresolved", ResultV1{3, 0, true}, cause, false}, unknown,
+		},
 	}
 }
 
@@ -906,7 +917,7 @@ func wantOutcome(t *testing.T, r ResultV1, err error, want outcome) *ErrorV1 {
 	}
 	if want.joined {
 		wantCauses(t, e, want.cause)
-	} else if e.Cause != want.cause {
+	} else if !sameError(e.Cause, want.cause) {
 		t.Fatalf("cause %T %v; want %T %v", e.Cause, e.Cause, want.cause, want.cause)
 	}
 	return e
@@ -952,5 +963,5 @@ func checkContextDecision(t *testing.T, s *Store, row decisionRow, retained *Err
 		row.next.cause = retained
 	}
 	r, err = selectInitial(s)
-	wantOutcome(t, r, err, row.next)
+	_ = wantOutcome(t, r, err, row.next)
 }
