@@ -116,6 +116,11 @@ type (
 		kind  imageHistoryRefusalKind
 		cause error
 	}
+	// imageHistoryIssued retains the validated checkpoint and authority envelope on the private scope of a live receipt.
+	imageHistoryIssued struct {
+		tree   mdbx.TreeAuthorityV1
+		stored ImageCheckpointV1
+	}
 	// imageHistoryScope dispatches effects on the handles captured at entry. The other facts are detached from caller memory. account is an equality witness only.
 	imageHistoryScope struct {
 		ctx         context.Context
@@ -127,7 +132,8 @@ type (
 		incarnation uint64
 		held        *bool // shared with copies of the scope, like invalid
 		invalid     *bool
-		missed      error // of the source lookup that ended the call
+		missed      error               // of the source lookup that ended the call
+		issued      *imageHistoryIssued // set only at successful issuance and dropped on expiry
 	}
 	// imageHistoryBody admits one body read while its visit runs.
 	imageHistoryBody struct {
@@ -846,6 +852,7 @@ func (in *ImageCompletePlanInputV1) CheckHistoryMDBX(ctx context.Context) (Image
 		c.classify()
 		return ImageCompleteHistoryCoverageV1{}, c.failure, err
 	}
+	c.issued = &imageHistoryIssued{tree: c.tree, stored: c.stored}
 	receipt := ImageCompleteHistoryCoverageV1{use: &imageHistoryCoverage{digest: c.digest}}
 	receipt.use.scope.Store(c.imageHistoryScope)
 	return receipt, nil, nil
