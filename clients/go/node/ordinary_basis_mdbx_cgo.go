@@ -18,15 +18,14 @@ import (
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/policycontrol"
 )
 
-// Dormant private owner of one installation root, its received-header owner and its Stores. It holds the initially
-// empty policy journal and the complete header view through one dependent action (RUBIN_MEMPOOL_POLICY.md Sections
-// 6.4.1.8 and 6.4.1.9). No production caller.
+// Private owner of one installation root, its received-header owner and its Stores. It holds the initially empty policy
+// journal and the complete header view through one dependent action (RUBIN_MEMPOOL_POLICY.md Sections 6.4.1.8, 6.4.1.9).
 
 // Sizes on the 64-bit platforms of the build constraint.
 const (
 	// ordinaryBasisRequestBytes covers the live request: the padded identity, two owners, path, OLD state, funding, limit.
-	// It also covers what the host itself copies or passes by value in one use: the live source, the hash looked up, three
-	// work values (the buffer, its argument and the domain limit) and four funding values.
+	// The constant adds the live source, the hash looked up, three work values (the buffer, its argument and the domain
+	// limit) and four funding values.
 	ordinaryBasisRequestBytes uint64 = 97 + 7 + 2*8 + 448 + 112 + 16 + 8 + 48 + 32 + 3*40 + 4*16
 	// ordinaryBasisInventoryBytes covers one inventory value apart from its two arrays: padded status, version, two slice
 	// headers, bytes.
@@ -42,8 +41,8 @@ var (
 	errOrdinaryBasisBound = errors.New("ordinary basis: Store role is already bound")
 )
 
-// ordinaryBasisDisposition is the first private result of a host call. The error beside it is the unchanged cause or,
-// once entered, the result of the entered work. It is never a candidate verdict.
+// ordinaryBasisDisposition is the private result of a host call. The error beside it is the unchanged cause or, once
+// entered, the result of the entered work.
 type ordinaryBasisDisposition uint8
 
 const (
@@ -60,7 +59,7 @@ const (
 	ordinaryBasisJournalRefused
 )
 
-// ordinaryBasisStep is one synchronous continuation inside the protections of its caller.
+// ordinaryBasisStep is a continuation that its caller runs inside its own protections.
 type ordinaryBasisStep func() (ordinaryBasisDisposition, error)
 
 type ordinaryBasisConfig struct {
@@ -73,7 +72,7 @@ type ordinaryBasisConfig struct {
 }
 
 // ordinaryBasisHost exclusively holds the installation directory from before the first subordinate open until every
-// subordinate close is proved. busy admits one synchronous call; the fields after the flags belong to that call.
+// subordinate close is proved. busy admits one call at a time.
 type ordinaryBasisHost struct {
 	self         *ordinaryBasisHost
 	root         string
@@ -99,7 +98,7 @@ type ordinaryBasisSource struct {
 }
 
 // ordinaryBasisOld is the native state that the caller observed for its target. The host compares it with the
-// binding and its own profile and never reads the Store.
+// binding and its own profile.
 type ordinaryBasisOld struct {
 	profile      mdbx.StorageProfileV1
 	current, lag uint64
@@ -107,7 +106,7 @@ type ordinaryBasisOld struct {
 }
 
 // ordinaryBasisPath binds a qualified direct target to the host, selected Store, header source and OLD state it was
-// taken on. The target's Work is borrowed and immutable while the path is in use.
+// taken on. The caller must leave the target's Work unchanged while the path is in use.
 type ordinaryBasisPath struct {
 	host     *ordinaryBasisHost
 	selected *mdbx.Store
@@ -136,7 +135,7 @@ type ordinaryBasisRequest struct {
 }
 
 // newOrdinaryBasisHost constructs the header owner, binds the inode that the root name shows and locks the root. It
-// creates no directory. A lock refusal keeps the filelock result and error; every failure retains nothing.
+// creates no directory. A lock refusal keeps the filelock result and error. A failure returns no host.
 func newOrdinaryBasisHost(c ordinaryBasisConfig) (*ordinaryBasisHost, filelock.Result, error) {
 	// A trailing separator would follow a symbolic link.
 	if !filepath.IsAbs(c.root) || filepath.Clean(c.root) != c.root {
@@ -150,7 +149,7 @@ func newOrdinaryBasisHost(c ordinaryBasisConfig) (*ordinaryBasisHost, filelock.R
 	if err != nil {
 		return nil, filelock.ResultInvalidOrUnopenable, err
 	}
-	// A name that changes before the lock leaves a host that refuses every use and whose close releases that lock.
+	// A name that changes before the lock leaves a host that admits no step and whose close releases that lock.
 	lock, result, err := filelock.AcquireDirectory(c.root)
 	if err != nil {
 		return nil, result, err
@@ -249,7 +248,7 @@ func (h *ordinaryBasisHost) openSelected(open func() (*mdbx.Store, error)) (err 
 	return err
 }
 
-// bind captures the live source for a target and OLD state in its own short admission.
+// bind captures the live source for a target and OLD state in its own admission.
 func (h *ordinaryBasisHost) bind(headers *HeaderCandidateOwner148V1, old ordinaryBasisOld, target HeaderCandidateRecord148V1) (path ordinaryBasisPath, d ordinaryBasisDisposition, err error) {
 	d, err = h.admit(headers, func() (ordinaryBasisDisposition, error) {
 		path = ordinaryBasisPath{host: h, selected: h.selected, source: h.liveSource(), old: old, target: target}
@@ -265,9 +264,10 @@ func (h *ordinaryBasisHost) liveSource() ordinaryBasisSource {
 	return ordinaryBasisSource{incarnation: o.incarnation, version: o.version.Load(), source: o.source}
 }
 
-// use runs action at most once, after every check, inside the host admission, the inventory grant, the header guard,
-// the journal grant and the policy protection. They end in reverse order after action's deferred work. action must not
-// publish a state change on the header owner or latch it on its own goroutine: that call would wait for this guard.
+// use runs action at most once, after its checks, inside the host admission, the inventory grant, the header guard, the
+// journal grant and the policy protection. After action's deferred work the policy protection and the journal grant end
+// before the header guard, and the guard ends before the inventory grant and the admission. action must not publish a
+// state change on the header owner or latch it on its own goroutine: that call would wait for this guard.
 // The host's own roles are decided after the admission and before the installation, Stores and profile of the request.
 func (h *ordinaryBasisHost) use(r *ordinaryBasisRequest, action func() error) (ordinaryBasisDisposition, error) {
 	return h.admit(r.headers, func() (ordinaryBasisDisposition, error) {
@@ -448,7 +448,7 @@ func ordinaryBasisInitialView(v *policycontrol.View) bool {
 	return v.Sequence == 0 && v.ControlSequence == 0 && v.Receipt == nil && v.Incident == nil && !v.InitialSyncCompleted && !v.HasAttempt
 }
 
-// retire bars every later use, then closes the header owner once. The Stores and the root lock stay held.
+// retire bars later use and closes the header owner once. The Stores and the root lock stay held.
 func (h *ordinaryBasisHost) retire(headers *HeaderCandidateOwner148V1) ordinaryBasisDisposition {
 	if d := h.enter(headers, false); d != ordinaryBasisEntered {
 		return d
@@ -458,7 +458,7 @@ func (h *ordinaryBasisHost) retire(headers *HeaderCandidateOwner148V1) ordinaryB
 	return ordinaryBasisEntered
 }
 
-// end bars later calls first and closes the header owner on its first retirement.
+// end bars later calls and closes the header owner on its first retirement.
 func (h *ordinaryBasisHost) end(final bool) {
 	h.mu.Lock()
 	first := !h.retired

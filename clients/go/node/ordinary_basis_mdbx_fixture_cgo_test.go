@@ -27,8 +27,7 @@ import (
 // slice header.
 const (
 	obInventoryValue uint64 = 72
-	// obCopies is what the host itself copies or passes by value in one use: one source, one hash, three work values and
-	// four funding values. The header owner's own work belongs to the price of the inventory.
+	// obCopies is one source, one hash, three work values and four funding values.
 	obCopies  uint64 = 48 + 32 + 3*40 + 4*16
 	obJournal uint64 = 144 + 112 + 16 + 128 + 80 + 256 + 6*1024 + 144 + 24
 )
@@ -223,6 +222,7 @@ func TestOrdinaryBasisMDBXFixture(t *testing.T) {
 	t.Run("journal states", obJournalStates)
 	t.Run("request origins", obRequestOrigins)
 	t.Run("stale bindings", obStaleBindings)
+	t.Run("fields outside the comparison", obUncomparedFields)
 	t.Run("endpoint domain", obEndpointDomain)
 	t.Run("parent endpoint", obParentEndpoint)
 	t.Run("endpoint before the genesis", obPreGenesisEndpoint)
@@ -235,6 +235,7 @@ func TestOrdinaryBasisMDBXFixture(t *testing.T) {
 	t.Run("closed under protection", obClosedBeforeTarget)
 	t.Run("contention", obContention)
 	t.Run("idle lifetime", obIdleLifetime)
+	t.Run("host calls", obHostCalls)
 	t.Run("exits", obExits)
 	t.Run("release order", obReleaseOrder)
 	t.Run("waiting publication", obWaitingPublication)
@@ -309,7 +310,7 @@ func (w *obWorld) pressured(spare uint64, run func(*mdbx.OperationAccount)) {
 	}
 }
 
-// obRequestSize is the request with the values that the host itself copies or passes by value in one use.
+// obRequestSize is the size of the request with obCopies added.
 func obRequestSize() uint64 {
 	return uint64(reflect.TypeFor[ordinaryBasisRequest]().Size()) + obCopies
 }
@@ -839,6 +840,26 @@ func obStaleBindings(t *testing.T) {
 	w.enters("original target")
 }
 
+// obUncomparedFields changes the External or the Provenance of the target. The received record keeps its own values.
+func obUncomparedFields(t *testing.T) {
+	w := obDefault(t)
+	for _, c := range []struct {
+		name   string
+		change func(*HeaderCandidateRecord148V1)
+	}{
+		{"External", func(target *HeaderCandidateRecord148V1) { target.External = !target.External }},
+		{"Provenance", func(target *HeaderCandidateRecord148V1) { target.Provenance[0] ^= 1 }},
+	} {
+		r, entered := w.request(), 0
+		c.change(&r.path.target)
+		d, err := w.run(r, func() error { entered++; return nil })
+		obResult(t, c.name, d, err, ordinaryBasisEntered, nil)
+		if entered != 1 {
+			t.Fatalf("%s: action ran %d times", c.name, entered)
+		}
+	}
+}
+
 // obEndpointDomain receives one record at the named height and work and extends an OLD endpoint one height below.
 func obEndpointDomain(t *testing.T) {
 	power := func(n uint) *big.Int { return new(big.Int).Lsh(big.NewInt(1), n) }
@@ -1044,6 +1065,16 @@ func (w *obWorld) owns(what string) {
 	obRootHeld(w.t, what+" data writer", w.dataDir())
 }
 
+// released requires that both Stores are closed and that the root is free.
+func (w *obWorld) released(what string) {
+	w.t.Helper()
+	obPolicyReleased(w.t, w)
+	if w.selected.IsOpenV1() {
+		w.t.Fatalf("%s: the data Store is open", what)
+	}
+	obRootFree(w.t, what, w.host.root, w.host.identity)
+}
+
 // obChangedHost offers another owner to a host whose header owner was lost or published anew. The refused calls change
 // nothing. The original owner still takes a step, a retirement if retire is set, and the close. state is the header
 // owner's state before these calls.
@@ -1077,11 +1108,7 @@ func obChangedHost(t *testing.T, w *obWorld, state HeaderCandidateOutcome148V1, 
 	d, err = h.close(own)
 	obResult(t, "close after the loss", d, err, ordinaryBasisEntered, nil)
 	obOwnerState(t, "after the close", own, HeaderCandidateClosed148V1)
-	obPolicyReleased(t, w)
-	if w.selected.IsOpenV1() {
-		t.Fatal("close after the loss left the data Store open")
-	}
-	obRootFree(t, "close after the loss", h.root, h.identity)
+	w.released("after the close")
 }
 
 // obRetiredRecord retires only the received record, as its promotion does.
@@ -1211,14 +1238,10 @@ func obFailedRoleUse(t *testing.T, c obFailedRole) {
 	w.withoutAccount("failed role after refused opens", w.request())
 	d, err := w.host.close(w.host.headers)
 	obResult(t, "close", d, err, ordinaryBasisEntered, nil)
-	obPolicyReleased(t, w)
-	if w.selected.IsOpenV1() {
-		t.Fatal("close left the data Store open")
-	}
+	w.released("after close")
 	if c.third != nil && third.closes != 1 {
 		t.Fatalf("third Store closed %d times", third.closes)
 	}
-	obRootFree(t, "after close", w.config.root, w.host.identity)
 }
 
 // withoutAccount requires that the use is unavailable before it reads the absent account.
@@ -1462,11 +1485,7 @@ func obRetiredHost(t *testing.T, w *obWorld, other *HeaderCandidateOwner148V1, r
 	w.owns("after the calls refused by a retired host")
 	d, err = h.close(own)
 	obResult(t, "final close", d, err, ordinaryBasisEntered, nil)
-	obPolicyReleased(t, w)
-	if w.selected.IsOpenV1() {
-		t.Fatal("final close after a retirement left the data Store open")
-	}
-	obRootFree(t, "after the final close", w.config.root, h.identity)
+	w.released("after the final close")
 	obClosedHost(t, w, other, own)
 }
 
@@ -1486,6 +1505,120 @@ func obClosedHost(t *testing.T, w *obWorld, other, own *HeaderCandidateOwner148V
 	if !current {
 		t.Fatal("a refused call changed the other owner")
 	}
+}
+
+// obCalls names the calls of one row in the order of its results.
+var obCalls = [3]string{"step", "retire", "close"}
+
+func obCall(h *ordinaryBasisHost, headers *HeaderCandidateOwner148V1, call string, step ordinaryBasisStep) (ordinaryBasisDisposition, error) {
+	switch call {
+	case "step":
+		return h.admit(headers, step)
+	case "retire":
+		return h.retire(headers), nil
+	}
+	return h.close(headers)
+}
+
+// obHostState reaches one state of the host, runs a call there and lists the results of obCalls by owner. owner is the
+// state of the header owner before the call.
+type obHostState struct {
+	name       string
+	reach      func(*testing.T, *obWorld, func())
+	own, other [3]ordinaryBasisDisposition
+	owner      HeaderCandidateOutcome148V1
+}
+
+func obHostStates() []obHostState {
+	entered, busy, unavailable, foreign := ordinaryBasisEntered, ordinaryBasisBusy, ordinaryBasisUnavailable, ordinaryBasisWrongOrigin
+	allEntered, allForeign := [3]ordinaryBasisDisposition{entered, entered, entered}, [3]ordinaryBasisDisposition{foreign, foreign, foreign}
+	allBusy, allUnavailable := [3]ordinaryBasisDisposition{busy, busy, busy}, [3]ordinaryBasisDisposition{unavailable, unavailable, unavailable}
+	states := []obHostState{
+		{"idle", func(_ *testing.T, _ *obWorld, call func()) { call() }, allEntered, allForeign, HeaderCandidateAlreadyEstablished148V1},
+		{"in use", func(t *testing.T, w *obWorld, call func()) {
+			d, err := w.run(w.request(), func() error { call(); return nil })
+			obResult(t, "use around the call", d, err, entered, nil)
+		}, allBusy, allBusy, HeaderCandidateAlreadyEstablished148V1},
+		{"retired", func(t *testing.T, w *obWorld, call func()) {
+			obResult(t, "retirement before the call", w.host.retire(w.host.headers), nil, entered, nil)
+			call()
+		}, [3]ordinaryBasisDisposition{unavailable, unavailable, entered}, [3]ordinaryBasisDisposition{unavailable, unavailable, foreign}, HeaderCandidateClosed148V1},
+		{"closed", func(t *testing.T, w *obWorld, call func()) {
+			d, err := w.host.close(w.host.headers)
+			obResult(t, "close before the call", d, err, entered, nil)
+			call()
+		}, allUnavailable, allUnavailable, HeaderCandidateClosed148V1},
+	}
+	for _, loss := range obLosses() {
+		states = append(states, obHostState{"lost by " + loss.name, func(t *testing.T, w *obWorld, call func()) {
+			loss.lose(t, w.host.headers)
+			call()
+		}, allEntered, allForeign, loss.reestablish})
+	}
+	return states
+}
+
+func obHostCalls(t *testing.T) {
+	for _, c := range obHostStates() {
+		for i, call := range obCalls {
+			t.Run(c.name+" own "+call, func(t *testing.T) { obHostCall(t, c, call, false, c.own[i]) })
+			t.Run(c.name+" other "+call, func(t *testing.T) { obHostCall(t, c, call, true, c.other[i]) })
+		}
+	}
+}
+
+// obHostCall runs one call in the state c and compares both header owners, the Stores and the locks after it. The next
+// step and close of the original owner then show what the host kept.
+func obHostCall(t *testing.T, c obHostState, call string, foreign bool, want ordinaryBasisDisposition) {
+	w, other, entered := obDefault(t), hcNew(t, obLimits()), 0
+	hcEstablish(t, other)
+	h, own, headers := w.host, w.host.headers, w.host.headers
+	if foreign {
+		headers = other
+	}
+	step := func() (ordinaryBasisDisposition, error) { entered++; return ordinaryBasisEntered, nil }
+	var d ordinaryBasisDisposition
+	var err error
+	c.reach(t, w, func() {
+		hcWithin(t, call, func() { d, err = obCall(h, headers, call, step) })
+	})
+	obResult(t, "call", d, err, want, nil)
+	if ran := want == ordinaryBasisEntered && call == "step"; (entered == 1) != ran || entered > 1 {
+		t.Fatalf("the step ran %d times", entered)
+	}
+	after := c.after(call, want)
+	obOwnerState(t, "original owner", own, after.owner)
+	obOwnerState(t, "other owner", other, HeaderCandidateAlreadyEstablished148V1)
+	after.holds(t, w)
+	d, err = h.admit(own, step)
+	obResult(t, "next own step", d, err, after.own[0], nil)
+	d, err = h.close(own)
+	obResult(t, "next own close", d, err, after.own[2], nil)
+	w.released("after the next own close")
+}
+
+// after is the state that an accepted retirement or close leaves. Other calls leave c, and a use has ended by then.
+func (c obHostState) after(call string, d ordinaryBasisDisposition) obHostState {
+	states := obHostStates()
+	switch {
+	case d == ordinaryBasisEntered && call == "retire":
+		return states[2]
+	case d == ordinaryBasisEntered && call == "close":
+		return states[3]
+	case c.name == "in use":
+		return states[0]
+	}
+	return c
+}
+
+// holds requires open Stores and held locks, or closed Stores and a free root on a closed host.
+func (c obHostState) holds(t *testing.T, w *obWorld) {
+	t.Helper()
+	if c.name == "closed" {
+		w.released("after the call")
+		return
+	}
+	w.owns("after the call")
 }
 
 func obExits(t *testing.T) {
@@ -1933,4 +2066,5 @@ func obTwoFailures(t *testing.T) {
 	}
 	obRootHeld(t, "after two failures", w.config.root)
 	obDenied(t, "after two failures", w.host, w.host.headers, ordinaryBasisUnavailable)
+	obRootHeld(t, "after the calls refused by a failed host", w.config.root)
 }
