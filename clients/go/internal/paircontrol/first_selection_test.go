@@ -76,7 +76,7 @@ func selectInitial(s *Store) (ResultV1, error) {
 }
 
 // sameError compares two exact error values, including nil, without unwrapping either.
-func sameError(got, want error) bool { return got == want } //nolint:errorlint // Exact error identity is the assertion.
+func sameError(got, want error) bool { return reflect.ValueOf(got).Equal(reflect.ValueOf(want)) }
 
 // wantDirect requires the returned error itself to be the local error.
 func wantDirect(t *testing.T, r ResultV1, err error, code string, want ResultV1) *ErrorV1 {
