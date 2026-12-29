@@ -1148,13 +1148,17 @@ func TestCanonicalImageEvidenceImported(t *testing.T) {
 }
 
 func TestCanonicalImageEvidenceSelection(t *testing.T) {
+	lag := func(c *CanonicalImageContext) { c.Authority.LagGenerationID = 11 }
+	database := func(c *CanonicalImageContext) { c.Binding.DatabaseID[0]++ }
 	cases := []struct {
 		name   string
 		change func(*CanonicalImageContext)
 	}{
 		{"activeGeneration", func(c *CanonicalImageContext) { c.Authority.Authority.ActiveGenerationID = 9 }},
-		{"lagGeneration", func(c *CanonicalImageContext) { c.Authority.LagGenerationID = 11 }},
-		{"database", func(c *CanonicalImageContext) { c.Binding.DatabaseID[0]++ }},
+		{"lagGeneration", lag},
+		{"database", database},
+		{"registryBeforeLag", lag},
+		{"registryBeforeDatabase", database},
 		{"chain", func(c *CanonicalImageContext) { c.Binding.ChainID[0]++ }},
 		{"genesis", func(c *CanonicalImageContext) { c.Binding.GenesisHash[0]++ }},
 		{"version", func(c *CanonicalImageContext) { c.Binding.CommitmentVersion++ }},
@@ -1174,10 +1178,17 @@ func TestCanonicalImageEvidenceSelection(t *testing.T) {
 			fgImageView(t, w, owner, func(r *mdbx.Reader, pair fgImagePair) {
 				changed := fgImageOwner(t, w, true)
 				tc.change(&changed)
-				got := fgImageRead(t, w, r, pair.complete, changed, fgImageCaps(t), 0)
-				retry := fgImageRead(t, w, r, pair.complete, owner, fgImageCaps(t), 1)
-				requireImageFailure(t, got, "STORE_INTEGRITY", CanonicalImageError("canonical image identity mismatch"))
+				valid := fgImageCaps(t)
+				caps := valid
+				kind, cause := CanonicalImageKind("STORE_INTEGRITY"), CanonicalImageError("canonical image identity mismatch")
+				if tc.name == "registryBeforeLag" || tc.name == "registryBeforeDatabase" {
+					caps, kind, cause = nil, "UNAVAILABLE", "canonical image registry missing"
+				}
+				got, probe, err := fgImageProbe(w, r, pair.complete, changed, caps)
+				retry := fgImageRead(t, w, r, pair.complete, owner, valid, 1)
 				requireImagePresent(t, retry, fgImageWant(t, w, true))
+				requireImageRequests(t, got, probe, err, 0)
+				requireImageFailure(t, got, kind, cause)
 			})
 		})
 	}
@@ -1231,10 +1242,12 @@ func fgImageAvailability(t *testing.T, w *fgWorld, r *mdbx.Reader, pair fgImageP
 		reflect.DeepEqual(candidate.Lag.Binding, pair.complete.Lag.Binding) &&
 		candidate.Current.Counters == pair.complete.Current.Counters && candidate.Lag.Counters == pair.complete.Lag.Counters
 	logicalMDBXAssert(t, match && candidate.HealthyOn(r) == (cause == "canonical image registry missing"), "availability pair mismatch")
-	got := fgImageRead(t, w, r, candidate, pair.owner, caps, 0)
-	retry := fgImageRead(t, w, r, pair.complete, pair.owner, fgImageCaps(t), 1)
-	requireImageFailure(t, got, "UNAVAILABLE", cause)
+	valid := fgImageCaps(t)
+	got, probe, err := fgImageProbe(w, r, candidate, pair.owner, caps)
+	retry := fgImageRead(t, w, r, pair.complete, pair.owner, valid, 1)
 	requireImagePresent(t, retry, fgImageWant(t, w, pair.owner.Binding.Endpoint.Kind == 1))
+	requireImageRequests(t, got, probe, err, 0)
+	requireImageFailure(t, got, "UNAVAILABLE", cause)
 }
 
 func TestCanonicalImageEvidencePrivateRoles(t *testing.T) {

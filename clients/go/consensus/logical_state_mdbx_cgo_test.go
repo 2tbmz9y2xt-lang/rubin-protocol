@@ -3319,6 +3319,27 @@ func requireImageFailure(t *testing.T, got CanonicalImageResult, kind CanonicalI
 	if cause == nil || !errors.Is(got.Cause, cause) {
 		t.Fatalf("image cause %v, want original %v", got.Cause, cause)
 	}
+	if !singleImageCause(got.Cause, cause) {
+		t.Fatalf("image failure %v, want a single cause %v", got.Cause, cause)
+	}
+}
+
+// singleImageCause requires the original error on an unbranched chain.
+func singleImageCause(current, cause error) bool {
+	matched := false
+	for current != nil {
+		matched = matched || stepSameError(current, cause)
+		if group, ok := any(current).(interface{ Unwrap() []error }); ok {
+			parts := group.Unwrap()
+			if len(parts) != 1 {
+				return false
+			}
+			current = parts[0]
+		} else {
+			current = errors.Unwrap(current)
+		}
+	}
+	return matched
 }
 
 func TestCanonicalImageEvidenceActivation(t *testing.T) {
