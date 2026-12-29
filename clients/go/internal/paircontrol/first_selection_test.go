@@ -1453,10 +1453,14 @@ func testFirstNextProtected(t *testing.T) {
 	t.Run("stored_intent", testFirstStoredIntentAfterRefusal)
 }
 
+// testFirstProtectedAfterRefusal requests another valid network wherever the refusal comes before
+// the identity comparison.
 func testFirstProtectedAfterRefusal(t *testing.T) {
 	p, intent := initialH1(t)
-	other, invalid, stamped := identity(), identity(), *intent.Old
-	other.ChainID[1], invalid.DatabaseRoot, stamped.AuthoritySequence = 1, "relative", 6
+	other, stamped := identity(), *intent.Old
+	other.ChainID[1], stamped.AuthoritySequence = 1, 6
+	invalid := other
+	invalid.DatabaseRoot = "relative"
 	old, live, canceled := ResultV1{1, 0, false}, context.Background(), endedContexts(t)[0]
 	for _, row := range []struct {
 		name   string
@@ -1470,9 +1474,9 @@ func testFirstProtectedAfterRefusal(t *testing.T) {
 		{"identity", live, other, *intent.Old, "identity", old, errShapeV1},
 		{"selector", live, identity(), stamped, "refused", old, errShapeV1},
 		{"shape", live, invalid, *intent.Old, "refused", ResultV1{}, errShapeV1},
-		{"nil_context", nil, identity(), *intent.Old, "refused", ResultV1{}, errShapeV1},
-		{"canceled", canceled.ctx, identity(), *intent.Old, "precommit", ResultV1{}, canceled.err},
-		{"busy", live, identity(), *intent.Old, "busy", ResultV1{}, nil},
+		{"nil_context", nil, other, *intent.Old, "refused", ResultV1{}, errShapeV1},
+		{"canceled", canceled.ctx, other, *intent.Old, "precommit", ResultV1{}, canceled.err},
+		{"busy", live, other, *intent.Old, "busy", ResultV1{}, nil},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			v := firstSelected(identity(), *intent.Old)
@@ -1502,7 +1506,9 @@ func testFirstProtectedAfterSelection(t *testing.T) {
 			r, err := s.SelectFirstV1(context.Background(), identity(), *intent.Old)
 			wantResult(t, r, err, ResultV1{2, 1, false}, "first selection")
 			if name == "stale" {
-				r, err = s.SelectFirstV1(context.Background(), identity(), *intent.Old)
+				other := identity()
+				other.ChainID[1] = 1
+				r, err = s.SelectFirstV1(context.Background(), other, *intent.Old)
 				wantRefusal(t, r, err, "stale", ResultV1{1, 1, false}, nil)
 			}
 			r, err = s.PersistIntentV1(context.Background(), 1, intent, p)
