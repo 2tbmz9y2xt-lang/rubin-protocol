@@ -73,6 +73,12 @@ func initialPair() PairBindingV1 {
 	}
 }
 
+// otherDatabase changes only the database ID of a pair.
+func otherDatabase(p PairBindingV1) PairBindingV1 {
+	p.Database.DatabaseID = distinctID(0x81)
+	return p
+}
+
 func unselected(id IdentityV1) RecordV1 { return RecordV1{Identity: id, Selector: 1} }
 
 func firstSelected(id IdentityV1, p PairBindingV1) RecordV1 {
@@ -263,6 +269,8 @@ func setZeroBytes(name string, id *IdentityV1) {
 	}
 }
 
+// testFirstPublication stores the given location bytes. The mixed-case locations also hold spaces
+// and a decomposed letter, and end in a space.
 func testFirstPublication(t *testing.T) {
 	longRoot := "/" + strings.Repeat("r", 767)
 	for _, row := range []struct {
@@ -275,8 +283,8 @@ func testFirstPublication(t *testing.T) {
 		{"absolute_path", "/private/controlled", DatabaseLocationV1{1, "/native/first", distinctID(0x81)}, 0},
 		{"relative_basename_full_stamp", "/private/controlled", DatabaseLocationV1{2, "data", distinctID(0x61)}, distinctBytes},
 		{"absolute_path_full_stamp", "/private/controlled", DatabaseLocationV1{1, "/native/first", distinctID(0x81)}, distinctBytes},
-		{"mixed_case_basename", "/private/controlled", DatabaseLocationV1{2, "DaTa", distinctID(0x61)}, 5},
-		{"mixed_case_path", "/private/controlled", DatabaseLocationV1{1, "/Native/FirsT", distinctID(0x81)}, 0},
+		{"mixed_case_basename", "/private/controlled", DatabaseLocationV1{2, " DaTe\u0301 ", distinctID(0x61)}, 5},
+		{"mixed_case_path", "/private/controlled", DatabaseLocationV1{1, "/ Native/FirsTe\u0301 ", distinctID(0x81)}, 0},
 		{"leading_zero_byte", "/private/controlled", DatabaseLocationV1{2, "data", distinctID(0x00)}, 5},
 		{"first_byte_only", "/private/controlled", DatabaseLocationV1{1, "/native/first", [32]byte{0x44}}, 5},
 		{"last_byte_only", "/private/controlled", DatabaseLocationV1{2, "data", [32]byte{31: 0x44}}, 5},
@@ -355,6 +363,7 @@ func identityShapeRows() []shapeRow {
 	}
 }
 
+// locationShapeRows measures the given length. Without its last space an overlong location fits.
 func locationShapeRows() []shapeRow {
 	location := func(form uint8, value string) func(*IdentityV1, *PairBindingV1) {
 		return func(_ *IdentityV1, p *PairBindingV1) { p.Database.Form, p.Database.Location = form, value }
@@ -363,9 +372,9 @@ func locationShapeRows() []shapeRow {
 		{"location_form_zero", location(0, "data")},
 		{"location_form_three", location(3, "data")},
 		{"absolute_form_relative_path", location(1, "data")},
-		{"absolute_form_length_769", location(1, "/"+strings.Repeat("p", 768))},
+		{"absolute_form_length_769", location(1, "/"+strings.Repeat("p", 767)+" ")},
 		{"basename_form_parent", location(2, "../data")},
-		{"basename_form_length_256", location(2, strings.Repeat("b", 256))},
+		{"basename_form_length_256", location(2, strings.Repeat("b", 255)+" ")},
 		{"zero_database", func(_ *IdentityV1, p *PairBindingV1) { p.Database.DatabaseID = [32]byte{} }},
 	}
 }
@@ -402,11 +411,11 @@ func testFirstShape(t *testing.T) {
 			r, err := s.SelectFirstV1(context.Background(), id, binding)
 			wantRefusal(t, r, err, "refused", ResultV1{}, errShapeV1)
 			wantEvents(t, o, 0)
-			wantDirectoryBusy(t, s)
 			wantRecord(t, s, unselected(controlledIdentity()))
 			r, err = selectInitial(s)
 			wantResult(t, r, err, ResultV1{2, 1, false}, "valid request after shape refusal")
 			wantRecord(t, s, firstSelected(controlledIdentity(), initialPair()))
+			wantDirectoryBusy(t, s)
 		})
 	}
 }
@@ -532,10 +541,10 @@ func testFirstRecoverableAdmission(t *testing.T) {
 			release()
 			wantRefusal(t, r, err, row.code, ResultV1{}, row.cause)
 			wantEvents(t, o, 0)
-			wantDirectoryBusy(t, s)
 			r, err = selectInitial(s)
 			wantResult(t, r, err, ResultV1{2, 1, false}, "valid request after released holder")
 			wantRecord(t, s, firstSelected(controlledIdentity(), initialPair()))
+			wantDirectoryBusy(t, s)
 		})
 	}
 }
@@ -692,8 +701,11 @@ func withIntent(v RecordV1) RecordV1 {
 	return v
 }
 
-// testFirstOtherSelector requests the stored pair itself and a pair with another stamp.
+// testFirstOtherSelector requests the stored pair itself, a pair with another stamp and a pair
+// with another database.
 func testFirstOtherSelector(t *testing.T) {
+	stamped := initialPair()
+	stamped.AuthoritySequence = 6
 	for _, row := range []struct {
 		name   string
 		record RecordV1
@@ -703,18 +715,23 @@ func testFirstOtherSelector(t *testing.T) {
 		{"selected_intent", withIntent(selectedAtZero())},
 		{"retired_intent", withIntent(retiredAtZero())},
 	} {
-		for _, stamp := range []uint64{5, 6} {
-			t.Run(fmt.Sprintf("%s/stamp_%d", row.name, stamp), func(t *testing.T) {
+		for _, request := range []struct {
+			name string
+			pair PairBindingV1
+		}{
+			{"stamp_5", initialPair()},
+			{"stamp_6", stamped},
+			{"other_database", otherDatabase(initialPair())},
+		} {
+			t.Run(row.name+"/"+request.name, func(t *testing.T) {
 				s, _ := existing(t, row.record)
-				o := installFaults(t, s)
-				binding, other := initialPair(), controlledIdentity()
-				binding.AuthoritySequence = stamp
-				r, err := s.SelectFirstV1(context.Background(), controlledIdentity(), binding)
+				o, other := installFaults(t, s), controlledIdentity()
+				r, err := s.SelectFirstV1(context.Background(), controlledIdentity(), request.pair)
 				wantRefusal(t, r, err, "refused", ResultV1{1, 0, false}, errShapeV1)
 				wantEvents(t, o, 0)
 				wantRecord(t, s, row.record)
 				other.InstallationID[1] = 1
-				r, err = s.SelectFirstV1(context.Background(), other, binding)
+				r, err = s.SelectFirstV1(context.Background(), other, request.pair)
 				wantRefusal(t, r, err, "identity", ResultV1{1, 0, false}, errShapeV1)
 				wantEvents(t, o, 0)
 				wantRecord(t, s, row.record)
@@ -819,7 +836,6 @@ func testFirstCleanWriteFailure(t *testing.T) {
 			owner, second := s, o
 			if next == "retry" {
 				wantRecord(t, s, unselected(controlledIdentity()))
-				wantDirectoryBusy(t, s)
 			} else {
 				owner = wantReopened(t, s, dir, unselected(controlledIdentity()))
 				second = installFaults(t, owner)
@@ -831,6 +847,7 @@ func testFirstCleanWriteFailure(t *testing.T) {
 			r, err = selectInitial(owner)
 			wantResult(t, r, err, ResultV1{2, 1, false}, "selection after clean write failure")
 			wantRecord(t, owner, firstSelected(controlledIdentity(), initialPair()))
+			wantDirectoryBusy(t, owner)
 			wantOnePublication(t, second, dir)
 			wantConsumed(t, o)
 		})
@@ -1379,19 +1396,30 @@ func testFirstContextDecision(t *testing.T) {
 			checkContextDecision(t, s, o, row, retained)
 		})
 	}
-	for _, record := range []RecordV1{selectedAtZero(), retiredAtZero()} {
-		t.Run(fmt.Sprintf("selector_%d", record.Selector), func(t *testing.T) {
-			s, _ := existing(t, record)
+	stored, otherSelected, otherRetired := otherDatabase(initialPair()), selectedAtZero(), retiredAtZero()
+	otherSelected.Selected, otherRetired.Retired.Old = &stored, stored
+	for _, row := range []struct {
+		name   string
+		record RecordV1
+	}{
+		{"selector_2", selectedAtZero()},
+		{"selector_3", retiredAtZero()},
+		{"selector_2_other_database", otherSelected},
+		{"selector_3_other_database", otherRetired},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			s, _ := existing(t, row.record)
 			o := installFaults(t, s)
 			refused := outcome{code: "refused", result: ResultV1{1, 0, false}, cause: errShapeV1}
-			checkContextDecision(t, s, o, decisionRow{root: record.Identity.DatabaseRoot, first: refused, next: refused}, nil)
+			checkContextDecision(t, s, o, decisionRow{root: row.record.Identity.DatabaseRoot, first: refused, next: refused}, nil)
 		})
 	}
 }
 
 // checkContextDecision takes the original error of an owner that is already blocked. Its code
 // and injected cause are the first code and cause of the row. It holds the owner mutex through
-// both calls of a busy row and then selects on the released owner.
+// both calls of a busy row and then selects on the released owner. The directory of an open owner
+// is opened independently after these calls.
 func checkContextDecision(t *testing.T, s *Store, o *observedFS, row decisionRow, retained *ErrorV1) {
 	t.Helper()
 	ctx, id := newExpiringContext(), controlledIdentity()
@@ -1414,9 +1442,6 @@ func checkContextDecision(t *testing.T, s *Store, o *observedFS, row decisionRow
 	if ctx.ownerFree == (row.first.code == "busy") {
 		t.Fatalf("owner mutex free at the context check: %t", ctx.ownerFree)
 	}
-	if row.first.code != "closed" {
-		wantDirectoryBusy(t, s)
-	}
 	if retained == nil && e != nil {
 		retained, direct = e, e.Cause
 	}
@@ -1433,6 +1458,9 @@ func checkContextDecision(t *testing.T, s *Store, o *observedFS, row decisionRow
 		r, err = selectInitial(s)
 		wantResult(t, r, err, ResultV1{2, 1, false}, "selection after released holder")
 		wantRecord(t, s, firstSelected(controlledIdentity(), initialPair()))
+	}
+	if row.first.code != "closed" {
+		wantDirectoryBusy(t, s)
 	}
 }
 
@@ -1473,6 +1501,7 @@ func testFirstProtectedAfterRefusal(t *testing.T) {
 	}{
 		{"identity", live, other, *intent.Old, "identity", old, errShapeV1},
 		{"selector", live, identity(), stamped, "refused", old, errShapeV1},
+		{"other_database", live, identity(), otherDatabase(*intent.Old), "refused", old, errShapeV1},
 		{"shape", live, invalid, *intent.Old, "refused", ResultV1{}, errShapeV1},
 		{"nil_context", nil, other, *intent.Old, "refused", ResultV1{}, errShapeV1},
 		{"canceled", canceled.ctx, other, *intent.Old, "precommit", ResultV1{}, canceled.err},
@@ -1524,17 +1553,27 @@ func testFirstProtectedAfterSelection(t *testing.T) {
 // an owner that still holds the intent accepts the original observation.
 func testFirstStoredIntentAfterRefusal(t *testing.T) {
 	p, intent := initialH1(t)
-	v := firstSelected(identity(), *intent.Old)
-	v.Sequence, v.Intent = 0, &intent
-	s, _ := existing(t, v)
-	o := installFaults(t, s)
 	policyChange(t, p, originalOwner(intent), func(tx *policycontrol.Tx) error {
 		return tx.PutRow(policycontrol.KindAudit, []byte("after"), []byte("unrelated"))
 	})
-	r, err := s.SelectFirstV1(context.Background(), identity(), *intent.Old)
-	wantRefusal(t, r, err, "refused", ResultV1{1, 0, false}, errShapeV1)
-	r, err = s.PersistIntentV1(context.Background(), 0, intent, p)
-	wantResult(t, r, err, ResultV1{1, 0, false}, "stored intent after refused selection")
-	wantEvents(t, o, 0)
-	wantRecord(t, s, v)
+	for _, row := range []struct {
+		name string
+		pair PairBindingV1
+	}{
+		{"stored_pair", *intent.Old},
+		{"other_database", otherDatabase(*intent.Old)},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			v := firstSelected(identity(), *intent.Old)
+			v.Sequence, v.Intent = 0, &intent
+			s, _ := existing(t, v)
+			o := installFaults(t, s)
+			r, err := s.SelectFirstV1(context.Background(), identity(), row.pair)
+			wantRefusal(t, r, err, "refused", ResultV1{1, 0, false}, errShapeV1)
+			r, err = s.PersistIntentV1(context.Background(), 0, intent, p)
+			wantResult(t, r, err, ResultV1{1, 0, false}, "stored intent after refused selection")
+			wantEvents(t, o, 0)
+			wantRecord(t, s, v)
+		})
+	}
 }
