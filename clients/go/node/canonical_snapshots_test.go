@@ -126,7 +126,7 @@ func requireImageRefusal(t *testing.T, got consensus.CanonicalImageResult, kind 
 	if got.Kind != kind || got.Value != nil {
 		t.Fatalf("image = %s/%+v, want %s without value", got.Kind, got.Value, kind)
 	}
-	if !errors.Is(got.Cause, cause) || got.Cause != cause {
+	if !errors.Is(got.Cause, cause) || !reflect.ValueOf(got.Cause).Equal(reflect.ValueOf(cause)) {
 		t.Fatalf("image cause %v, want %v", got.Cause, cause)
 	}
 }
