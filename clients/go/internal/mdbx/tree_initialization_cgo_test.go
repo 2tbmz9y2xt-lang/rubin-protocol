@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -14,10 +16,11 @@ import (
 
 // The lane ceiling LANE_MAX is 154611183 bytes (RUBIN_COMPACT_BLOCKS.md Section 10).
 const (
-	initGrant uint64 = 153558511 // LANE_MAX less the 1052672 bytes left outside the grant.
-	initTotal uint64 = 153559700 // initGrant plus the 1189-byte owned plan copy.
-	initDeny  uint64 = 1052673   // One byte above the lane remainder beside initGrant.
-	initSmall uint64 = 77        // An unrelated prior hold that leaves room for initTotal.
+	initGrant   uint64 = 153558511 // LANE_MAX less the 1052672 bytes left outside the grant.
+	initPrepaid uint64 = 152505839 // initGrant less the 1052672 bytes of the original Pair and other live caller data.
+	initTotal   uint64 = 153559700 // initGrant plus the 1189-byte owned plan copy.
+	initDeny    uint64 = 1052673   // One byte above the lane remainder beside initGrant.
+	initSmall   uint64 = 77        // An unrelated prior hold that leaves room for initTotal.
 )
 
 var (
@@ -73,30 +76,32 @@ func initUnchanged[T comparable](t *testing.T, before, after T) {
 	}
 }
 
-// initQualifier records its one synchronous call; act supplies the returned error.
+// initQualifier records its one synchronous call and the permission of its Reader; act supplies the returned error.
 type initQualifier struct {
 	owner       *OperationReservationOwner
 	act         func(*Reader) error
 	calls       int
 	bound, live uint64
 	reader      *Reader
+	permission  error
 }
 
 func (q *initQualifier) run(r *Reader, bound uint64) error {
 	q.calls++
-	q.bound, q.live, q.reader = bound, reservationLive(q.owner), r
+	q.bound, q.live, q.reader, q.permission = bound, reservationLive(q.owner), r, r.RequireCanonicalOwnerVerificationV1()
 	if q.act == nil {
 		return nil
 	}
 	return q.act(r)
 }
 
-// requireOnce checks one call under the live grant beside base held bytes, and the Reader's expiry.
+// requireOnce checks one call under the live grant beside base held bytes, the refused permission of its Reader and the Reader's expiry.
 func (q *initQualifier) requireOnce(t *testing.T, base uint64) {
 	t.Helper()
 	if q.calls != 1 || q.bound != initGrant || q.live != base+initGrant {
 		t.Fatalf("qualification calls/bound/live = %d/%d/%d, want 1/%d/%d", q.calls, q.bound, q.live, initGrant, base+initGrant)
 	}
+	treeNativeError(t, q.permission, operationGet, EngineInvalidInput, 22, "canonical owner index is not verified", nil)
 	tsExpiredReader(t, q.reader)
 }
 
@@ -149,9 +154,25 @@ func initPair(rows []initRow, prepaid uint64) TreePairV1 {
 	return pair
 }
 
-// initPlanRun runs the planner of the entry on the ORIGINAL OLD Reader of a real operation under the same grant and
-// records the plan that the engine receives. The generic entry leaves the handle unverified.
-func initPlanRun(t *testing.T, s *Store, o *OperationReservationOwner, profile StorageProfileV1) (initResult, TreeOperationV1) {
+// initGenericRun hands the five-row Pair of rows to the generic entry on a fresh lane account, with the prepaid bytes of an
+// initialization under the same held grant. Unlike an initialization it does not bind the plan to the exact-empty store.
+func initGenericRun(t *testing.T, s *Store, o *OperationReservationOwner, rows []initRow) tsResult {
+	t.Helper()
+	var r tsResult
+	mustEnvironment(t, o.WithOperation(LaneOperation, func(a *OperationAccount) error {
+		return a.WithReservation(initGrant, func() error {
+			r = tsInvoke(s, a, func(*Reader) (TreeOperationV1, error) {
+				return TreeOperationV1{Pair: initPair(rows, initPrepaid)}, nil
+			})
+			return nil
+		})
+	}))
+	return r
+}
+
+// initPlannerRun calls the planner from the callback of the generic entry on a Store of its own, under the same grant, and
+// records what the planner returns there. It does not show the plan that InitializeTreePairV1 hands to the engine.
+func initPlannerRun(t *testing.T, s *Store, o *OperationReservationOwner, profile StorageProfileV1) (initResult, TreeOperationV1) {
 	t.Helper()
 	call := &treeInitialCallV1{profile: profile, chainID: initChain, genesisHash: initGenesis, qualify: func(*Reader, uint64) error { return nil }}
 	var r initResult
@@ -170,17 +191,17 @@ func initPlanRun(t *testing.T, s *Store, o *OperationReservationOwner, profile S
 	return r, plan
 }
 
-// initPlan compares the Pair members of a recorded plan with the independent Pair and requires the zero value of the
-// remaining members of the operation and its Pair.
-func initPlan(t *testing.T, plan TreeOperationV1, rows []initRow) {
+// initPlannerPlan compares the Pair members of a planner result with the independent Pair, requires its exact-empty binding
+// and the zero value of the remaining members of the operation and its Pair.
+func initPlannerPlan(t *testing.T, plan TreeOperationV1, rows []initRow) {
 	t.Helper()
-	want, rest := initPair(rows, 152505839), plan
-	if !reflect.DeepEqual(plan.Pair.Mutations, want.Mutations) || !reflect.DeepEqual(plan.Pair.Consulted, want.Consulted) || plan.Pair.PrepaidReadBytes != want.PrepaidReadBytes {
-		t.Fatalf("admitted Pair %+v, want %+v", plan.Pair, want)
+	want, rest := initPair(rows, initPrepaid), plan
+	if !reflect.DeepEqual(plan.Pair.Mutations, want.Mutations) || !reflect.DeepEqual(plan.Pair.Consulted, want.Consulted) || plan.Pair.PrepaidReadBytes != want.PrepaidReadBytes || !plan.Pair.exactEmpty {
+		t.Fatalf("planner Pair %+v, want %+v bound to the exact-empty store", plan.Pair, want)
 	}
-	rest.Pair.Mutations, rest.Pair.Consulted, rest.Pair.PrepaidReadBytes = nil, nil, 0
+	rest.Pair.Mutations, rest.Pair.Consulted, rest.Pair.PrepaidReadBytes, rest.Pair.exactEmpty = nil, nil, 0, false
 	if !reflect.ValueOf(rest).IsZero() {
-		t.Fatalf("admitted plan sets members beside the Pair rows and prepaid bytes: %+v", rest)
+		t.Fatalf("planner result sets members beside the Pair rows, prepaid bytes and binding: %+v", rest)
 	}
 }
 
@@ -287,6 +308,7 @@ func TestTreeInitialPairV1(t *testing.T) {
 	t.Run("qualifier-error", initQualifierErrors)
 	t.Run("account-overwritten", initAccountOverwritten)
 	t.Run("reentrant-entries", initReentrantEntries)
+	t.Run("join-timeout", initJoinTimeout)
 }
 
 func initFirstUse(t *testing.T, first byte, profile StorageProfileV1) {
@@ -303,20 +325,22 @@ func initFirstUse(t *testing.T, first byte, profile StorageProfileV1) {
 	q.requireOnce(t, 0)
 	initReleased(t, o)
 	planned, _, _ := initStore(t, first)
-	recorded, plan := initPlanRun(t, planned, o, profile)
-	recorded.require(t, CommitTruthNew, 3, true)
-	mustEnvironment(t, recorded.err)
-	initPlan(t, plan, rows)
+	planner, plan := initPlannerRun(t, planned, o, profile)
+	planner.require(t, CommitTruthNew, 3, true)
+	mustEnvironment(t, planner.err)
+	initPlannerPlan(t, plan, rows)
 	initReopened(t, s, path, id, rows)
 }
 
 func initGenericPair(t *testing.T) {
 	s, path, id := initStore(t, 7)
 	rows := initRows(t, id, StorageProfilePrunedV1)
-	r := tsRun(t, s, reservationOwner(t, specRMin), LaneOperation, TreeOperationV1{Pair: initPair(rows, 0)})
+	o := reservationOwner(t, specRMin)
+	r := initGenericRun(t, s, o, rows)
 	r.tuple(t, CommitTruthNew, 3, -1)
 	mustEnvironment(t, r.err)
 	initFirstView(t, s, false)
+	initReleased(t, o)
 	initReopened(t, s, path, id, rows)
 }
 
@@ -525,7 +549,7 @@ func initAccountOverwritten(t *testing.T) {
 	mustEnvironment(t, o.WithOperation(LaneOperation, func(a *OperationAccount) error {
 		q := &initQualifier{owner: o, act: func(*Reader) error { *a = OperationAccount{}; return nil }}
 		return a.WithReservation(initSmall, func() error {
-			exit := initJoin(t, func() initResult { return initInvoke(s, a, 1, q.run) })
+			exit := initJoin(func() initResult { return initInvoke(s, a, 1, q.run) })
 			if !exit.returned || exit.panicked != nil {
 				t.Fatalf("overwritten account exit returned=%v panic=%v", exit.returned, exit.panicked)
 			}
@@ -553,7 +577,7 @@ func initReentrantEntries(t *testing.T) {
 	var nested []initNested
 	mustEnvironment(t, o.WithOperation(LaneOperation, func(a *OperationAccount) error {
 		q := &initQualifier{owner: o, act: func(*Reader) error { nested = initNestedCalls(s, a, &calls); return nil }}
-		exit := initJoin(t, func() initResult { return initInvoke(s, a, 1, q.run) })
+		exit := initJoin(func() initResult { return initInvoke(s, a, 1, q.run) })
 		if !exit.returned || exit.panicked != nil {
 			t.Fatalf("reentrant exit returned=%v panic=%v", exit.returned, exit.panicked)
 		}
@@ -619,9 +643,12 @@ type initExit struct {
 	returned bool
 }
 
-// initJoin runs one initialization on its own goroutine and fails the test when it does not end within the bound.
-func initJoin(t *testing.T, run func() initResult) initExit {
-	t.Helper()
+func initJoin(run func() initResult) initExit { return initJoinWithin(time.Minute, run) }
+
+// initJoinWithin runs one initialization on its own goroutine and waits for its end. Past the bound a timer goroutine ends the
+// whole process: no deferred call or cleanup of the waiting test runs, so the Store, its account, the armed fixture and the
+// environment stay as they are for the running call.
+func initJoinWithin(bound time.Duration, run func() initResult) initExit {
 	done := make(chan initExit, 1)
 	go func() {
 		var exit initExit
@@ -632,11 +659,23 @@ func initJoin(t *testing.T, run func() initResult) initExit {
 		exit.result = run()
 		exit.returned = true
 	}()
-	select {
-	case exit := <-done:
-		return exit
-	case <-time.After(time.Minute):
-		t.Fatal("initialization did not end within one minute")
-		return initExit{}
+	watchdog := time.AfterFunc(bound, func() { panic("initialization did not end within its bound") })
+	defer watchdog.Stop()
+	return <-done
+}
+
+// initJoinTimeout requires in a child process that a run past its bound ends the process before the cleanup of its test.
+func initJoinTimeout(t *testing.T) {
+	const child, released = "RUBIN_TEST_INITIAL_JOIN", "cleanup beside the running call"
+	if os.Getenv(child) == "1" {
+		t.Cleanup(func() { fmt.Fprintln(os.Stderr, released) })
+		initJoinWithin(time.Millisecond, func() initResult { select {} })
+		return
+	}
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestTreeInitialPairV1$/^join-timeout$", "-test.count=1")
+	cmd.Env = append(os.Environ(), child+"=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil || !bytes.Contains(out, []byte("initialization did not end within its bound")) || bytes.Contains(out, []byte(released)) {
+		t.Fatalf("overdue run ended with %v, want the watchdog and no cleanup\n%s", err, out)
 	}
 }

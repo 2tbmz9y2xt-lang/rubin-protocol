@@ -5217,6 +5217,13 @@ func imageExpectedEntriesV1(rank int, meta uint64) uint64 {
 // stream proves the individual rows; counts exclude any unobserved rows.
 // expectedMeta is the required writer count (3 or 10), or zero for both crossing predicates.
 func imageFamilyCountsV1(txn *C.MDBX_txn, dbis [9]C.MDBX_dbi, expectedMeta uint64) (bool, bool, error) {
+	return treeFamilyCountsV1(txn, dbis, expectedMeta, 10)
+}
+
+// treeFamilyCountsV1 reports whether the nine families and the catalog are exactly those of an empty store with three
+// meta rows, and exactly those of a store that holds only nextMeta meta rows. A writer requires expectedMeta meta rows
+// and stops at the first difference. Zero reads every family and the whole catalog after a difference too.
+func treeFamilyCountsV1(txn *C.MDBX_txn, dbis [9]C.MDBX_dbi, expectedMeta, nextMeta uint64) (bool, bool, error) {
 	old, next := true, true
 	for rank, dbi := range dbis {
 		var stat C.MDBX_stat
@@ -5225,7 +5232,7 @@ func imageFamilyCountsV1(txn *C.MDBX_txn, dbis [9]C.MDBX_dbi, expectedMeta uint6
 		}
 		entries := uint64(stat.ms_entries)
 		old = old && entries == imageExpectedEntriesV1(rank, 3)
-		next = next && entries == imageExpectedEntriesV1(rank, 10)
+		next = next && entries == imageExpectedEntriesV1(rank, nextMeta)
 		if expectedMeta != 0 && entries != imageExpectedEntriesV1(rank, expectedMeta) {
 			return false, false, nil
 		}

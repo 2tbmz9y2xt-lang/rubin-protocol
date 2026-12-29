@@ -24,14 +24,14 @@ type treeInitialCallV1 struct {
 	handed      bool
 }
 
-// InitializeTreePairV1 commits the empty CURRENT 1 and LAG 2 of an exact-empty tree store, bound to chainID and genesisHash as given.
-// Refusals in order: nil Store, nil qualify, nil or closed account, busy Store, an account that is no LaneOperation, invalid profile. One 153558511-byte charge
-// then precedes Store state, format and ORIGINAL OLD. When only its capacity is refused, those checks and the census still decide first: a read or integrity error,
-// ErrTreePairAlreadyPresentV1, then that refusal. On proved absence qualify runs once with the Reader and the charged bound. Its nil asserts no explicit IMAGE request,
-// a complete source with no qualified positive-height target (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.6), source protection until this call returns, no Reader call or data that
-// outlives qualify, and live caller data that fits 1052672 bytes together with the Pair built next. Its error or a failure the Reader recorded returns OLD/Prewrite/-1 without a
-// plan; other results and unwinds follow UpdateTreeV1. The bool reports that the complete plan reached the native engine; a plan-copy or later engine refusal can still accompany
-// true. Crossed NEW, also with an error, verifies the canonical-owner index of this handle before the Store unlocks; no other result changes it.
+// InitializeTreePairV1 commits the empty CURRENT 1 and LAG 2 of an exact-empty tree store, bound to chainID and genesisHash as given. Refusals in order: nil Store, nil qualify, nil or closed
+// account, busy Store, an account that is no LaneOperation, invalid profile. One 153558511-byte charge then precedes Store state, format and ORIGINAL OLD. When only its capacity is refused, those
+// checks and the census still decide first: a read or integrity error, ErrTreePairAlreadyPresentV1, then that refusal. On proved absence qualify runs once with the Reader and the charged bound. Its
+// nil asserts no explicit IMAGE request, a complete source with no qualified positive-height target (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.6), source protection until this call returns, no Reader
+// call or data that outlives qualify, and live caller data that fits 1052672 bytes together with the Pair built next. Its error or a failure the Reader recorded returns OLD/Prewrite/-1 without a
+// plan; other results and unwinds follow UpdateTreeV1, where a row outside this pair or another catalog is a StateMismatch before commit and UNKNOWN on the strict read. The bool reports that the
+// complete plan reached the native engine; a plan-copy or later engine refusal can still accompany true. Crossed NEW, also with an error, verifies the canonical-owner index of this handle before the
+// Store unlocks; no other result changes it.
 func (s *Store) InitializeTreePairV1(account *OperationAccount, profile StorageProfileV1, chainID, genesisHash [32]byte, qualify func(*Reader, uint64) error) (CommitTruth, UpdateStage, int, bool, error) {
 	call := &treeInitialCallV1{account: account, profile: profile, chainID: chainID, genesisHash: genesisHash, qualify: qualify}
 	truth, stage, index, err := s.treeEntryGateV1(account, qualify == nil, "nil initialization qualifier", func() (CommitTruth, UpdateStage, int, treeUnwindV1, error) {
@@ -122,7 +122,7 @@ func treeInitialFailedV1(reader *Reader) bool {
 	return reader.failure != nil
 }
 
-// operationV1 is the closed five-row empty pair with the three immutable control rows consulted.
+// operationV1 is the closed five-row empty pair with the three immutable control rows consulted, bound to the exact-empty store.
 func (c *treeInitialCallV1) operationV1(databaseID [32]byte) (TreeOperationV1, error) {
 	authority, err := TreeAuthorityV1{
 		Authority: StorageAuthorityV1{
@@ -153,6 +153,7 @@ func (c *treeInitialCallV1) operationV1(databaseID [32]byte) (TreeOperationV1, e
 		},
 		Consulted:        []ConsultedRow{{DBI: meta, Key: []byte{0x00}}, {DBI: meta, Key: []byte{0x01}}, {DBI: meta, Key: []byte{0x03}}},
 		PrepaidReadBytes: treeInitialEvidenceBytesV1 - treeInitialPairBytesV1,
+		exactEmpty:       true,
 	}}, nil
 }
 

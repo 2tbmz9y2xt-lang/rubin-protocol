@@ -3569,8 +3569,108 @@ func protectedWholePointerWrite(proof assignmentTypeProof, fn *ast.FuncDecl, lhs
 	return shape == nil || !proof.copiedValue(pointer.X, owner, map[*ast.TypeSpec]bool{})
 }
 
-// protectedStoreWrite reports whether node, an assignment or a range clause, writes a protected Store or Reader field
-// through a selector or a whole protected object through a pointer. Parentheses around the target change nothing.
+// protectedReach reports whether target selects a protected Store or Reader field or reaches into one by selector, index or slice.
+func protectedReach(target ast.Expr) bool {
+	for {
+		switch value := target.(type) {
+		case *ast.ParenExpr:
+			target = value.X
+		case *ast.IndexExpr:
+			target = value.X
+		case *ast.SliceExpr:
+			target = value.X
+		case *ast.SelectorExpr:
+			if slices.Contains([]string{"state", "config", "dbis", "terminalTruth", "canonicalOwnerVerified", "ownerVerified", "format", "databaseID", "treeConfig"}, value.Sel.Name) {
+				return true
+			}
+			target = value.X
+		default:
+			return false
+		}
+	}
+}
+
+// protectedAddress reports whether node takes the address of a permission, format, identity or tree configuration field.
+func protectedAddress(node ast.Node) bool {
+	address, ok := node.(*ast.UnaryExpr)
+	if !ok || address.Op != token.AND {
+		return false
+	}
+	field, selected := ast.Unparen(address.X).(*ast.SelectorExpr)
+	return selected && slices.Contains([]string{"canonicalOwnerVerified", "ownerVerified", "format", "databaseID", "treeConfig"}, field.Sel.Name)
+}
+
+// compositeShape follows package type names, parentheses and pointers to Store, Reader or a type that is no package type name.
+func compositeShape(types map[string]*ast.TypeSpec, expression ast.Expr) ast.Expr {
+	seen := map[*ast.TypeSpec]bool{}
+	for {
+		expression = ast.Unparen(expression)
+		if pointer, ok := expression.(*ast.StarExpr); ok {
+			expression = pointer.X
+			continue
+		}
+		name, ok := expression.(*ast.Ident)
+		if !ok || name.Name == "Store" || name.Name == "Reader" {
+			return expression
+		}
+		spec := types[name.Name]
+		if spec == nil || seen[spec] {
+			return expression
+		}
+		seen[spec] = true
+		expression = spec.Type
+	}
+}
+
+// compositeOmitted records in omitted the key and element types of literal for its inner literals written without a type.
+func compositeOmitted(omitted map[*ast.CompositeLit]ast.Expr, literal *ast.CompositeLit, shape ast.Expr) {
+	var key, element ast.Expr
+	switch value := shape.(type) {
+	case *ast.ArrayType:
+		element = value.Elt
+	case *ast.MapType:
+		key, element = value.Key, value.Value
+	}
+	note := func(expression, typ ast.Expr) {
+		if inner, ok := expression.(*ast.CompositeLit); ok && inner.Type == nil {
+			omitted[inner] = typ
+		}
+	}
+	for _, value := range literal.Elts {
+		if pair, keyed := value.(*ast.KeyValueExpr); keyed {
+			note(pair.Key, key)
+			value = pair.Value
+		}
+		note(value, element)
+	}
+}
+
+// protectedComposites lists Store or Reader for the composite literals of that type with elements, in source order,
+// including a literal whose type the source omits inside another one.
+func protectedComposites(types map[string]*ast.TypeSpec, file *ast.File) []string {
+	var found []string
+	omitted := map[*ast.CompositeLit]ast.Expr{}
+	ast.Inspect(file, func(node ast.Node) bool {
+		literal, ok := node.(*ast.CompositeLit)
+		if !ok || len(literal.Elts) == 0 {
+			return true
+		}
+		shape := literal.Type
+		if shape == nil {
+			shape = omitted[literal]
+		}
+		shape = compositeShape(types, shape)
+		if name, named := shape.(*ast.Ident); named && (name.Name == "Store" || name.Name == "Reader") {
+			found = append(found, name.Name)
+		}
+		compositeOmitted(omitted, literal, shape)
+		return true
+	})
+	return found
+}
+
+// protectedStoreWrite reports whether node, an assignment, a range clause or an increment, writes a protected Store or
+// Reader field, a part of one, or a whole protected object through a pointer. Parentheses around the target change nothing.
 func protectedStoreWrite(proof assignmentTypeProof, fn *ast.FuncDecl, node ast.Node) bool {
 	var targets []ast.Expr
 	switch value := node.(type) {
@@ -3578,23 +3678,22 @@ func protectedStoreWrite(proof assignmentTypeProof, fn *ast.FuncDecl, node ast.N
 		targets = value.Lhs
 	case *ast.RangeStmt:
 		targets = []ast.Expr{value.Key, value.Value}
+	case *ast.IncDecStmt:
+		return protectedReach(value.X)
 	}
 	return slices.ContainsFunc(targets, func(target ast.Expr) bool {
-		if protectedWholePointerWrite(proof, fn, target) {
-			return true
-		}
-		selector, ok := ast.Unparen(target).(*ast.SelectorExpr)
-		return ok && slices.Contains([]string{"state", "config", "dbis", "terminalTruth", "canonicalOwnerVerified", "format", "databaseID", "treeConfig"}, selector.Sel.Name)
+		return protectedWholePointerWrite(proof, fn, target) || protectedReach(target)
 	})
 }
 
 // visitDeclarations walks the top-level declarations of file in source order. A declaration that is no function is visited
-// under a parameterless function named package, so its function literals are walked too.
+// under a function named package. A function literal in it is visited with its own parameters and those around it.
 func visitDeclarations(file *ast.File, visit func(fn *ast.FuncDecl, node ast.Node)) {
 	for _, declaration := range file.Decls {
 		fn, ok := declaration.(*ast.FuncDecl)
 		if !ok {
-			fn = &ast.FuncDecl{Name: ast.NewIdent("package"), Type: &ast.FuncType{}}
+			visitPackageNode(declaration, nil, visit)
+			continue
 		}
 		ast.Inspect(declaration, func(node ast.Node) bool {
 			visit(fn, node)
@@ -3603,13 +3702,27 @@ func visitDeclarations(file *ast.File, visit func(fn *ast.FuncDecl, node ast.Nod
 	}
 }
 
-// treeEntryUses lists file:declaration:name for the identifiers of the shared tree entry, its locked owner and the
-// initialization publisher outside their own declaring names, so calls, method values and captured references count alike.
+// visitPackageNode walks root under a function named package with params and enters an inner function literal with its own added.
+func visitPackageNode(root ast.Node, params []*ast.Field, visit func(fn *ast.FuncDecl, node ast.Node)) {
+	fn := &ast.FuncDecl{Name: ast.NewIdent("package"), Type: &ast.FuncType{Params: &ast.FieldList{List: params}}}
+	ast.Inspect(root, func(node ast.Node) bool {
+		literal, ok := node.(*ast.FuncLit)
+		if ok && node != root {
+			visitPackageNode(literal, slices.Concat(params, literal.Type.Params.List), visit)
+			return false
+		}
+		visit(fn, node)
+		return true
+	})
+}
+
+// treeEntryUses lists file:declaration:name for the identifiers of the shared tree entry, its locked owner, the initialization
+// publisher and the exact-empty plan binding outside a function's own name, so calls, method values and captured references count alike.
 func treeEntryUses(filename string, file *ast.File) []string {
 	var uses []string
 	visitDeclarations(file, func(fn *ast.FuncDecl, node ast.Node) {
 		name, ok := node.(*ast.Ident)
-		if ok && name.Pos() != fn.Name.Pos() && slices.Contains([]string{"treeEntryGateV1", "treeEntryLockedV1", "InitializeTreePairV1", "initializeTreePairLockedV1"}, name.Name) {
+		if ok && name.Pos() != fn.Name.Pos() && slices.Contains([]string{"treeEntryGateV1", "treeEntryLockedV1", "InitializeTreePairV1", "initializeTreePairLockedV1", "exactEmpty"}, name.Name) {
 			uses = append(uses, filename+":"+fn.Name.Name+":"+name.Name)
 		}
 	})
@@ -4168,30 +4281,14 @@ func TestNoPackageLocalEnvironmentEntrypointCaller(t *testing.T) {
 	var storeWrites, packageStoreWriteOwners []string
 	for _, filename := range names {
 		ast.Inspect(files[filename], func(node ast.Node) bool {
-			if address, ok := node.(*ast.UnaryExpr); ok && address.Op == token.AND {
-				if field, selected := ast.Unparen(address.X).(*ast.SelectorExpr); selected && (field.Sel.Name == "canonicalOwnerVerified" || field.Sel.Name == "format" || field.Sel.Name == "databaseID" || field.Sel.Name == "treeConfig") {
-					packageStoreWriteOwners = append(packageStoreWriteOwners, filename+":permission-address")
-				}
-			}
-			literal, ok := node.(*ast.CompositeLit)
-			if !ok || len(literal.Elts) == 0 {
-				return true
-			}
-			name, named := ast.Unparen(literal.Type).(*ast.Ident)
-			seen := map[*ast.TypeSpec]bool{}
-			for named && name.Name != "Store" && name.Name != "Reader" {
-				spec := typeProofs[name.Name]
-				if spec == nil || seen[spec] {
-					break
-				}
-				seen[spec] = true
-				name, named = ast.Unparen(spec.Type).(*ast.Ident)
-			}
-			if named && (name.Name == "Store" || name.Name == "Reader") {
-				packageStoreWriteOwners = append(packageStoreWriteOwners, filename+":"+name.Name+"-composite")
+			if protectedAddress(node) {
+				packageStoreWriteOwners = append(packageStoreWriteOwners, filename+":permission-address")
 			}
 			return true
 		})
+		for _, name := range protectedComposites(typeProofs, files[filename]) {
+			packageStoreWriteOwners = append(packageStoreWriteOwners, filename+":"+name+"-composite")
+		}
 		visitDeclarations(files[filename], func(fn *ast.FuncDecl, node ast.Node) {
 			// A whole Store pointer must not escape to an unsafe/C wrapper
 			// where an otherwise invisible permission write could occur.
@@ -4223,7 +4320,9 @@ func TestNoPackageLocalEnvironmentEntrypointCaller(t *testing.T) {
 		"applyUpdateOutcome:s.terminalTruth = truth",
 		"latchUpdateTerminalTruth:s.terminalTruth = CommitTruthOld",
 		"newUpdateReaderV1:reader.format, reader.databaseID, reader.treeConfig = uint8(s.format.Load()), s.databaseID, s.config",
+		"newUpdateReaderV1:reader.ownerVerified = s.canonicalOwnerVerified",
 		"viewWithStartupCompletion:reader.format, reader.databaseID, reader.treeConfig = uint8(s.format.Load()), s.databaseID, s.config",
+		"viewWithStartupCompletion:reader.ownerVerified = s.canonicalOwnerVerified",
 		"viewWithStartupCompletion:s.canonicalOwnerVerified = true",
 		"initializeLocked:s.state, s.config, s.dbis, s.canonicalOwnerVerified = storeOPEN, cfg, dbis, s.format.Load() != 3",
 		"inspectOpenLocked:s.state, s.config, s.dbis = storeOPEN, cfg, dbis",
@@ -4238,6 +4337,7 @@ func TestNoPackageLocalEnvironmentEntrypointCaller(t *testing.T) {
 	wantStoreOwners := []string{
 		"bootstrap_cgo.go:bootstrapBatch:s.canonicalOwnerVerified = true",
 		"entry_inventory_equal_cgo.go:equalV1:r.format, r.databaseID, r.maxKey = original.format, original.databaseID, s.maxKey",
+		"entry_inventory_equal_cgo.go:equalV1:r.ownerVerified = original.ownerVerified",
 		"entry_inventory_equal_cgo.go:equalV1:*right = entryStreamV1{}",
 		"entry_inventory_visit_cgo.go:ownerV1:*row = EntryInventoryRowV1{Source: 28, Artifact: 5, Role: sourceRole, Generation: g, Hash: primary.Hash}",
 		"entry_inventory_visit_cgo.go:priorOwnerV1:*row = EntryInventoryRowV1{Source: 17, Artifact: 5, Generation: g, Hash: primary.Hash}",
@@ -4252,6 +4352,8 @@ func TestNoPackageLocalEnvironmentEntrypointCaller(t *testing.T) {
 		"mdbx_cgo.go:applyUpdateOutcome",
 		"mdbx_cgo.go:latchUpdateTerminalTruth",
 		"mdbx_cgo.go:newUpdateReaderV1",
+		"mdbx_cgo.go:newUpdateReaderV1",
+		"mdbx_cgo.go:viewWithStartupCompletion",
 		"mdbx_cgo.go:viewWithStartupCompletion",
 		"mdbx_cgo.go:viewWithStartupCompletion",
 		"mdbx_cgo.go:initializeLocked",
@@ -4275,12 +4377,15 @@ func TestNoPackageLocalEnvironmentEntrypointCaller(t *testing.T) {
 		entryUses = append(entryUses, treeEntryUses(filename, files[filename])...)
 	}
 	wantEntryUses := []string{
+		"tree_compose_cgo.go:package:exactEmpty", "tree_compose_cgo.go:snapshotMatchV1:exactEmpty", "tree_compose_cgo.go:pairVerdictV1:exactEmpty",
 		"tree_image_cgo.go:UpdateImageV1:treeEntryGateV1",
 		"tree_initialization_cgo.go:InitializeTreePairV1:treeEntryGateV1", "tree_initialization_cgo.go:InitializeTreePairV1:initializeTreePairLockedV1",
 		"tree_initialization_cgo.go:treeInitialFundedV1:treeEntryLockedV1", "tree_initialization_cgo.go:treeInitialFundedV1:treeEntryLockedV1",
+		"tree_initialization_cgo.go:operationV1:exactEmpty", "tree_stream_cgo.go:package:exactEmpty",
 		"tree_stream_cgo.go:UpdateTreeV1:treeEntryGateV1", "tree_stream_cgo.go:UpdateTreeV1:treeEntryLockedV1",
+		"tree_stream_cgo.go:treeOwnPlanV1:exactEmpty", "tree_stream_cgo.go:treeOwnPlanV1:exactEmpty",
 	}
-	require(slices.Equal(entryUses, wantEntryUses), "tree entry and publisher uses drifted: %v", entryUses)
+	require(slices.Equal(entryUses, wantEntryUses), "tree entry, publisher and plan binding uses drifted: %v", entryUses)
 	funded := []byte("entryErr = s.treeEntryLockedV1(call.account, call.planV1)\n")
 	require(bytes.Count(sources["tree_initialization_cgo.go"], funded) == 1, "the funded entry no longer hands over the plan of planV1 unchanged")
 	if !strings.HasPrefix(production, "//go:build cgo && (darwin || linux) && (amd64 || arm64)\n") || strings.Count(production, "os.OpenFile(") != 1 || strings.Contains(production, "os.WriteFile(") || strings.Contains(production, "os.Create(") {
@@ -4288,12 +4393,15 @@ func TestNoPackageLocalEnvironmentEntrypointCaller(t *testing.T) {
 	}
 }
 
-func TestTreeInitialPairV1WriterCensus(t *testing.T) {
+type initWriteCase struct {
+	name, source string
+	protected    bool
+}
+
+// initWriteCases are complete targets, aliases, whole objects and reads.
+func initWriteCases() []initWriteCase {
 	in := func(body string) string { return "func f(x *Store) { " + body + " }" }
-	for _, row := range []struct {
-		name, source string
-		protected    bool
-	}{
+	return []initWriteCase{
 		{"plain field", in(`x.canonicalOwnerVerified = true`), true},
 		{"parenthesized field", in(`(x.canonicalOwnerVerified) = true`), true},
 		{"parenthesized field through local pointer alias", in(`y := x; (y.canonicalOwnerVerified) = true`), true},
@@ -4309,13 +4417,70 @@ func TestTreeInitialPairV1WriterCensus(t *testing.T) {
 		{"grouped package function value", `var ( other = 1; publish = func(x *Store) { y := x; (y.canonicalOwnerVerified) = true } )`, true},
 		{"package function read", `var read = func(x *Store) bool { return x.canonicalOwnerVerified }`, false},
 		{"read into another field", in(`x.other = (x.canonicalOwnerVerified)`), false},
-	} {
+	}
+}
+
+// initPartialWriteCases are the Reader permission, increments, targets inside a field and parameters of package function literals.
+func initPartialWriteCases() []initWriteCase {
+	in := func(body string) string { return "func f(x *Store) { " + body + " }" }
+	return []initWriteCase{
+		{"Reader permission copy", `func f(r *Reader) { r.ownerVerified = true }`, true},
+		{"Reader permission read", `func f(r *Reader) bool { return r.ownerVerified }`, false},
+		{"increment", in(`x.format++`), true},
+		{"parenthesized decrement", in(`(x.terminalTruth)--`), true},
+		{"increment inside a field", in(`x.config.Flags++`), true},
+		{"increment of another field", in(`x.count++`), false},
+		{"increment through a local pointer", in(`n := new(int); *n++`), false},
+		{"selector inside a field", in(`x.config.Flags = 1`), true},
+		{"index inside a field", in(`x.dbis[0] = 1`), true},
+		{"slice index inside a parenthesized field", in(`(x.databaseID)[1:][0] = 1`), true},
+		{"range clause inside a field", in(`for x.dbis[0] = range 3 {}`), true},
+		{"index by a protected field", in(`y := []int{0}; y[x.format] = 1`), false},
+		{"package literal scalar parameter", `var set = func(n *uint64) { *n = 1 }`, false},
+		{"nested package literal scalar parameters", `var set = func(n *uint64) { func(m *uint64) { *n, *m = 1, 2 }(n) }`, false},
+		{"package literal whole Store", `var set = func(x *Store) { *x = Store{} }`, true},
+		{"package literal shadowed parameter", `var set = func(n *uint64) { func(n *Store) { *n = Store{} }(nil) }`, true},
+	}
+}
+
+func TestTreeInitialPairV1WriterCensus(t *testing.T) {
+	for _, row := range append(initWriteCases(), initPartialWriteCases()...) {
 		t.Run(row.name, func(t *testing.T) {
 			file, got := initCensusSource(t, row.source), false
 			proof := assignmentTypes(map[string]*ast.File{"guard.go": file})
 			visitDeclarations(file, func(fn *ast.FuncDecl, node ast.Node) { got = got || protectedStoreWrite(proof, fn, node) })
 			if got != row.protected {
 				t.Fatalf("protected=%v, want %v", got, row.protected)
+			}
+		})
+	}
+}
+
+func TestTreeInitialPairV1CompositeCensus(t *testing.T) {
+	const store, reader = "Store", "Reader"
+	for _, row := range []struct {
+		name, source string
+		want         []string
+		address      bool
+	}{
+		{"named type", `var x = Store{canonicalOwnerVerified: true}`, []string{store}, false},
+		{"alias", `type Alias = Store; var x = &Alias{canonicalOwnerVerified: true}`, []string{store}, false},
+		{"omitted pointer element", `var x = []*Store{{canonicalOwnerVerified: true}}`, []string{store}, false},
+		{"omitted array element", `var x = [...]Reader{1: {ownerVerified: true}}`, []string{reader}, false},
+		{"omitted map key and value", `var x = map[Reader]Store{{ownerVerified: true}: {canonicalOwnerVerified: true}}`, []string{reader, store}, false},
+		{"omitted nested element of a named type", `type Rows [][]*Store; var x = Rows{{{canonicalOwnerVerified: true}}}`, []string{store}, false},
+		{"omitted element without members", `var x = []Store{{}}`, nil, false},
+		{"omitted element of another type", `type Row struct { store *Store }; var x = []Row{{store: nil}}`, nil, false},
+		{"Store permission address", `func f(x *Store) *bool { return &x.canonicalOwnerVerified }`, nil, true},
+		{"Reader permission address", `func f(r *Reader) *bool { return &(r.ownerVerified) }`, nil, true},
+		{"address of another field", `func f(x *Store) *bool { return &x.other }`, nil, false},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			file, address := initCensusSource(t, row.source), false
+			got := protectedComposites(packageTypeProofs(map[string]*ast.File{"guard.go": file}), file)
+			ast.Inspect(file, func(node ast.Node) bool { address = address || protectedAddress(node); return true })
+			if !slices.Equal(got, row.want) || address != row.address {
+				t.Fatalf("composites=%v address=%v, want %v/%v", got, address, row.want, row.address)
 			}
 		})
 	}
@@ -4339,6 +4504,7 @@ func TestTreeInitialPairV1EntryUses(t *testing.T) {
 		{"generic entry call", `func (s *Store) UpdateTreeV1() { s.initializeTreePairLockedV1() }`, []string{"guard.go:UpdateTreeV1:initializeTreePairLockedV1"}},
 		{"method value", `func f(s *Store) { run := s.InitializeTreePairV1; run() }`, []string{"guard.go:f:InitializeTreePairV1"}},
 		{"package method expression", `var run = (*Store).initializeTreePairLockedV1`, []string{"guard.go:package:initializeTreePairLockedV1"}},
+		{"plan binding", `var pair = TreePairV1{exactEmpty: true}`, []string{"guard.go:package:exactEmpty"}},
 		{"declaration and string", `func (s *Store) InitializeTreePairV1() { _ = "InitializeTreePairV1" }`, nil},
 	} {
 		t.Run(row.name, func(t *testing.T) {

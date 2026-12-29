@@ -30,7 +30,10 @@ func TestTreeInitialPairV1Fixture(t *testing.T) {
 	t.Run("native-fault", initNativeFault)
 	t.Run("reader-fault", initReaderFault)
 	t.Run("write-drift", initWriteDrift)
+	t.Run("writer-image", initWriterImage)
 	t.Run("crossing", initCrossing)
+	t.Run("strict-image", initStrictImage)
+	t.Run("generic-image", initGenericImage)
 	t.Run("cached-terminal", initCachedTerminal)
 	t.Run("cleanup", initCleanup)
 }
@@ -115,7 +118,7 @@ func initTerminalNext(t *testing.T, s *Store, o *OperationReservationOwner, next
 
 func initGenericNew(t *testing.T, s *Store, o *OperationReservationOwner, rows []initRow) {
 	t.Helper()
-	r := tsRun(t, s, o, LaneOperation, TreeOperationV1{Pair: initPair(rows, 0)})
+	r := initGenericRun(t, s, o, rows)
 	r.tuple(t, CommitTruthNew, 3, -1)
 	mustEnvironment(t, r.err)
 }
@@ -285,8 +288,8 @@ func initFunded(t *testing.T, s *Store, o *OperationReservationOwner, a *Operati
 		initCommitError(t, r.err, CommitTruthNew, false)
 		initTerminalNext(t, s, o, initNextView, CommitTruthNew, r.err)
 		initNative(t, evidence, fixtureErr, 1, 1, 1)
-		if evidence.ReadGets != 13 {
-			t.Fatalf("strict reads = %d, want 13", evidence.ReadGets)
+		if evidence.ReadGets != 22 {
+			t.Fatalf("strict reads = %d, want 22", evidence.ReadGets)
 		}
 	} else {
 		mustEnvironment(t, r.err)
@@ -775,14 +778,237 @@ func initWriteDrift(t *testing.T) {
 				t.Fatal("drifted plan verified the handle")
 			}
 			planned, _, _ := initStore(t, 7)
-			var recorded initResult
+			var planner initResult
 			var plan TreeOperationV1
-			drift, driftErr = FixtureWriteSnapshotDrift(planned, 0, key, func() { recorded, plan = initPlanRun(t, planned, o, 1) })
-			recorded.require(t, CommitTruthOld, 1, true)
+			drift, driftErr = FixtureWriteSnapshotDrift(planned, 0, key, func() { planner, plan = initPlannerRun(t, planned, o, 1) })
+			planner.require(t, CommitTruthOld, 1, true)
 			if driftErr != nil || drift != 1 {
-				t.Fatalf("recorded run drift=%d error=%v, want 1", drift, driftErr)
+				t.Fatalf("planner run drift=%d error=%v, want 1", drift, driftErr)
 			}
-			initPlan(t, plan, initRows(t, id, 1))
+			initPlannerPlan(t, plan, initRows(t, id, 1))
+		})
+	}
+}
+
+// initMain stands beside the ranks 0 to 8 for the unnamed main table, which holds the nine table names.
+const initMain uint8 = 9
+
+// initNoise is the 40-byte key of a row that no part of an initialization names.
+func initNoise() []byte { return bytes.Repeat([]byte{0xf0}, 40) }
+
+// initLastName is the name row that a complete catalog comparison reads last.
+func initLastName() []byte { return []byte("tree-node-v1") }
+
+// initFault arms one large-image fixture mode around run on s, or on main, whose rank 0 is the main table of the same environment.
+type initFault = func(s, main *Store, run func()) (fixtureLargeEvidence, error)
+
+// initNoiseFault adds the unnamed row to one table at the point of the mode.
+func initNoiseFault(mode uint32, rank uint8) initFault {
+	return func(s, main *Store, run func()) (fixtureLargeEvidence, error) {
+		if rank == initMain {
+			return fixtureLargeFault(main, mode, 0, initNoise(), run)
+		}
+		return fixtureLargeFault(s, mode, rank, initNoise(), run)
+	}
+}
+
+// initNameFault fails the read of the last catalog name at the point of the mode.
+func initNameFault(mode uint32) initFault {
+	return func(_, main *Store, run func()) (fixtureLargeEvidence, error) {
+		return fixtureLargeFault(main, mode, 0, initLastName(), run)
+	}
+}
+
+// initLateNameFault fails the read of the last catalog name in the writer once its first row is written.
+func initLateNameFault(s, main *Store, run func()) (ev fixtureLargeEvidence, err error) {
+	_, tipErr := fixtureTipCursor(s, 1, 999, 0, 0, func() { ev, err = fixtureImageLateV1(main, 13, initLastName(), run) })
+	return ev, errors.Join(tipErr, err)
+}
+
+// initChanged arms one committed row change, a deletion without a value, that a crossing mode applies between the commit
+// attempt and the strict read.
+func initChanged(s *Store, rank uint8, key, value []byte, fault func() (fixtureLargeEvidence, error)) (ev fixtureLargeEvidence, err error) {
+	target := &Store{env: s.env, dbis: s.dbis}
+	target.dbis[2] = s.dbis[rank]
+	_, tipErr := fixtureTipCursor(target, 1, 999, 0, 0, func() {
+		if err = fixtureTipDrift(key, value, value != nil); err == nil {
+			ev, err = fault()
+		}
+	})
+	return ev, errors.Join(tipErr, err)
+}
+
+// initUnappliedNoise adds the unnamed row to one table after a commit attempt that applied nothing.
+func initUnappliedNoise(rank uint8) initFault {
+	return func(s, _ *Store, run func()) (fixtureLargeEvidence, error) {
+		return initChanged(s, rank, initNoise(), []byte{0x7f}, func() (fixtureLargeEvidence, error) {
+			return fixtureLargeFault(s, 7, rank, initNoise(), run)
+		})
+	}
+}
+
+// initDeletedCounter deletes the LAG counter after an applied commit, then fails the strict read of the last catalog name.
+func initDeletedCounter(s, main *Store, run func()) (fixtureLargeEvidence, error) {
+	return initChanged(s, 0, []byte{0x10, 0, 0, 0, 0, 0, 0, 0, 2}, nil, func() (fixtureLargeEvidence, error) {
+		return fixtureLargeFault(main, 8, 0, initLastName(), run)
+	})
+}
+
+// initFaultReads is the native evidence of one call with one large-image fixture mode armed.
+type initFaultReads struct {
+	SelectedDamageEvidence
+	large  fixtureLargeEvidence
+	writes uint64
+	err    error
+}
+
+func initFaulted(t *testing.T, s *Store, o *OperationReservationOwner, fault initFault, run func()) initFaultReads {
+	t.Helper()
+	main := tiCatalogArmV1(t, s)
+	var got initFaultReads
+	var largeErr, damageErr error
+	pairs, pairErr := FixturePairReadObservation(s, func(uint32) {}, func() {
+		got.SelectedDamageEvidence, damageErr = initDamage(s, o, SelectedDamageProbeOnly, []byte{2}, func() {
+			got.large, largeErr = fault(s, main, run)
+		})
+	})
+	got.writes, got.err = pairs.Writes, errors.Join(pairErr, damageErr, largeErr)
+	return got
+}
+
+// requireFault compares the rows put by the call, the reads failed, the commit attempts seen by the large-image fixture and
+// the rows it changed.
+func (r initFaultReads) requireFault(t *testing.T, writes uint64, gets, commits, drift uint32) {
+	t.Helper()
+	if r.err != nil || r.writes != writes || r.large.gets != gets || r.large.commits != commits || r.large.drift != drift {
+		t.Fatalf("writes=%d fault=%+v err=%v, want writes %d, failed reads %d, commits %d, changed rows %d", r.writes, r.large, r.err, writes, gets, commits, drift)
+	}
+}
+
+type initWriterRow struct {
+	name     string
+	fault    initFault
+	stage    UpdateStage
+	mismatch string // diagnostic of a measured difference; empty for the failed catalog read
+	writes   uint64
+	durable  bool // the added row is committed before the writer begins
+}
+
+func initWriterImage(t *testing.T) {
+	const before, final = "OLD/write snapshot mismatch", "final update image mismatch"
+	rows := []initWriterRow{
+		{"before-write/catalog-read", initNameFault(34), 1, "", 0, false},
+		{"after-write/catalog-read", initLateNameFault, 2, "", 5, false},
+	}
+	for rank := range initMain + 1 {
+		rows = append(rows,
+			initWriterRow{fmt.Sprintf("before-write/table-%d", rank), initNoiseFault(14, rank), 1, before, 0, true},
+			initWriterRow{fmt.Sprintf("after-write/table-%d", rank), initNoiseFault(13, rank), 2, final, 5, false})
+	}
+	for _, row := range rows {
+		for _, next := range []string{initNextView, initNextUpdate} {
+			t.Run(row.name+"/"+next, func(t *testing.T) { initWriterImageCase(t, row, next) })
+		}
+	}
+}
+
+func initWriterImageCase(t *testing.T, row initWriterRow, next string) {
+	s, path, id := initStore(t, 7)
+	o := reservationOwner(t, specRMin)
+	q := &initQualifier{owner: o}
+	var r initResult
+	got := initFaulted(t, s, o, row.fault, func() { r = initRun(t, s, o, 0, 1, q.run) })
+	r.require(t, CommitTruthOld, row.stage, true)
+	gets, drift := uint32(0), uint32(1)
+	if row.mismatch != "" {
+		treeNativeError(t, r.err, operationUpdate, EngineStateMismatch, -30779, row.mismatch, nil)
+	} else {
+		gets, drift = 1, 0
+		treeNativeError(t, r.err, operationUpdate, EngineIO, 5, "error 5", nil)
+	}
+	initTerminalNext(t, s, o, next, CommitTruthOld, r.err)
+	if s.canonicalOwnerVerified {
+		t.Fatal("refused writer verified the handle")
+	}
+	initNative(t, got.SelectedDamageEvidence, got.err, 1, 0, 0)
+	got.requireFault(t, row.writes, gets, 0, drift)
+	q.requireOnce(t, 0)
+	initReleased(t, o)
+	if !row.durable {
+		initReopened(t, s, path, id, initControls(initRows(t, id, 1)))
+	}
+}
+
+type initStrictRow struct {
+	name        string
+	fault       initFault
+	failed      bool   // the last catalog read fails
+	reads       uint64 // strict point reads that reached the engine
+	gets, drift uint32
+}
+
+// initStrictImage crosses a commit and changes the durable image or fails a catalog read before the strict comparison.
+func initStrictImage(t *testing.T) {
+	rows := []initStrictRow{
+		{"applied/table-main", initNoiseFault(6, initMain), false, 22, 0, 1},
+		{"applied/catalog-read", initNameFault(8), true, 21, 1, 0},
+		{"applied/catalog-read-without-counter", initDeletedCounter, true, 21, 1, 1},
+	}
+	for rank := range initMain {
+		rows = append(rows, initStrictRow{fmt.Sprintf("applied/table-%d", rank), initNoiseFault(3, rank), false, 22, 0, 1})
+	}
+	for _, rank := range []uint8{0, 2, 8} {
+		rows = append(rows, initStrictRow{fmt.Sprintf("unapplied/table-%d", rank), initUnappliedNoise(rank), false, 22, 0, 1})
+	}
+	for _, row := range rows {
+		for _, next := range []string{initNextView, initNextUpdate} {
+			t.Run(row.name+"/"+next, func(t *testing.T) { initStrictImageCase(t, row, next) })
+		}
+	}
+}
+
+func initStrictImageCase(t *testing.T, row initStrictRow, next string) {
+	s, _, _ := initStore(t, 7)
+	o := reservationOwner(t, specRMin)
+	q := &initQualifier{owner: o}
+	var r initResult
+	got := initFaulted(t, s, o, row.fault, func() { r = initRun(t, s, o, 0, 1, q.run) })
+	r.require(t, CommitTruthUnknown, 3, true)
+	initCommitError(t, r.err, CommitTruthUnknown, row.failed)
+	initTerminalNext(t, s, o, next, CommitTruthUnknown, r.err)
+	if s.canonicalOwnerVerified {
+		t.Fatal("unknown durable image verified the handle")
+	}
+	initNative(t, got.SelectedDamageEvidence, got.err, 1, 0, 1)
+	if got.ReadGets != row.reads {
+		t.Fatalf("strict reads = %d, want %d", got.ReadGets, row.reads)
+	}
+	got.requireFault(t, 5, row.gets, 1, row.drift)
+	q.requireOnce(t, 0)
+	initReleased(t, o)
+}
+
+// initGenericImage adds the unnamed row at the three points of a generic operation with the same Pair, which compares its
+// own rows only.
+func initGenericImage(t *testing.T) {
+	for _, mode := range []uint32{14, 13, 3} {
+		t.Run(fmt.Sprintf("mode-%d", mode), func(t *testing.T) {
+			s, _, id := initStore(t, 7)
+			o := reservationOwner(t, specRMin)
+			var r tsResult
+			got := initFaulted(t, s, o, initNoiseFault(mode, 2), func() { r = initGenericRun(t, s, o, initRows(t, id, 1)) })
+			r.tuple(t, CommitTruthNew, 3, -1)
+			initCommitError(t, r.err, CommitTruthNew, false)
+			initTerminalNext(t, s, o, initNextView, CommitTruthNew, r.err)
+			if s.canonicalOwnerVerified {
+				t.Fatal("generic operation verified the handle")
+			}
+			initNative(t, got.SelectedDamageEvidence, got.err, 1, 0, 1)
+			if got.ReadGets != 13 {
+				t.Fatalf("generic strict reads = %d, want 13", got.ReadGets)
+			}
+			got.requireFault(t, 5, 0, 1, 1)
+			initReleased(t, o)
 		})
 	}
 }
@@ -826,8 +1052,8 @@ func initCrossing(t *testing.T) {
 	for _, row := range []initCrossingRow{
 		{"writer-begin", SelectedDamageWriteBeginTxnFull, 2, CommitTruthOld, 1, EngineTransaction, -30788, false, 0, 0},
 		{"authority-put", SelectedDamagePutEIO, 2, CommitTruthOld, 2, EngineIO, 5, false, 0, 0},
-		{"commit-old", SelectedDamageCommitOld, 2, CommitTruthOld, 3, "", 0, false, 1, 13},
-		{"commit-new", SelectedDamageCommitNew, 2, CommitTruthNew, 3, "", 0, false, 1, 13},
+		{"commit-old", SelectedDamageCommitOld, 2, CommitTruthOld, 3, "", 0, false, 1, 22},
+		{"commit-new", SelectedDamageCommitNew, 2, CommitTruthNew, 3, "", 0, false, 1, 22},
 		{"commit-unreadable", SelectedDamageCommitUnreadable, 2, CommitTruthUnknown, 3, "", 0, true, 1, 1},
 		{"commit-unreadable-last-consulted", SelectedDamageCommitUnreadable, 3, CommitTruthUnknown, 3, "", 0, true, 1, 13},
 	} {
@@ -882,7 +1108,7 @@ func initCachedTerminal(t *testing.T) {
 						first = initRun(t, s, o, 0, 1, func(*Reader, uint64) error { return nil }).tsResult
 						return
 					}
-					first = tsRun(t, s, o, LaneOperation, TreeOperationV1{Pair: initPair(rows, 0)})
+					first = initGenericRun(t, s, o, rows)
 				})
 				first.tuple(t, CommitTruthNew, 3, -1)
 				initCommitError(t, first.err, CommitTruthNew, false)
@@ -945,7 +1171,7 @@ func initCleanupCase(t *testing.T, outcome string, mode uint32) {
 		return a.WithReservation(initSmall, func() error {
 			var exit initExit
 			actual, _, fixtureErr := FixtureStartupCleanup(s, mode, false, func() {
-				exit = initJoin(t, func() initResult { return initInvoke(s, a, 1, q.run) })
+				exit = initJoin(func() initResult { return initInvoke(s, a, 1, q.run) })
 			})
 			state = actual
 			initCleanupResult(t, exit, outcome, mode, stop, marker)
