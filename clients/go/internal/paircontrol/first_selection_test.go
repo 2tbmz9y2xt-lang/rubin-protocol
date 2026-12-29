@@ -27,8 +27,10 @@ func TestPairFirstSelectionV1(t *testing.T) {
 	t.Run("recoverable_admission", testFirstRecoverableAdmission)
 	t.Run("closed_admission", testFirstClosedAdmission)
 	t.Run("closed_latched_admission", testFirstClosedLatchedAdmission)
+	t.Run("blocked_by_damage", testFirstBlockedByDamage)
 	t.Run("stale_before_identity", testFirstStaleBeforeIdentity)
 	t.Run("identity", testFirstIdentity)
+	t.Run("identity_bytes", testFirstIdentityBytes)
 	t.Run("other_selector", testFirstOtherSelector)
 	t.Run("unselected_at_one", testFirstUnselectedAtOne)
 	t.Run("stale_sequence", testFirstStaleSequence)
@@ -196,6 +198,24 @@ func wantNoStore(t *testing.T, s *Store, err error, code string) *ErrorV1 {
 	return wantNilStore(t, s, err, "open", code)
 }
 
+// wantDirectoryBusy requires an independent open of the store directory to find it owned.
+func wantDirectoryBusy(t *testing.T, s *Store) {
+	t.Helper()
+	other, err := OpenV1(s.dir, controlledIdentity())
+	_ = wantNoStore(t, other, err, "busy")
+}
+
+// wantShapeFirst refuses the priority shapes on an owner whose state has its own refusal.
+func wantShapeFirst(t *testing.T, s *Store) {
+	t.Helper()
+	for _, row := range priorityShapeRows() {
+		id, binding := controlledIdentity(), initialPair()
+		row.edit(&id, &binding)
+		r, err := s.SelectFirstV1(context.Background(), id, binding)
+		wantRefusal(t, r, err, "refused", ResultV1{}, errShapeV1)
+	}
+}
+
 func testFirstPublication(t *testing.T) {
 	longRoot := "/" + strings.Repeat("r", 767)
 	for _, row := range []struct {
@@ -206,6 +226,10 @@ func testFirstPublication(t *testing.T) {
 		{"relative_basename", "/private/controlled", DatabaseLocationV1{2, "data", [32]byte{7}}, 5},
 		{"relative_basename_wide_stamp", "/private/controlled", DatabaseLocationV1{2, "data", [32]byte{7}}, 1<<32 + 5},
 		{"absolute_path", "/private/controlled", DatabaseLocationV1{1, "/native/first", [32]byte{0: 8, 31: 9}}, 0},
+		{"relative_basename_full_stamp", "/private/controlled", DatabaseLocationV1{2, "data", [32]byte{7}}, distinctBytes},
+		{"absolute_path_full_stamp", "/private/controlled", DatabaseLocationV1{1, "/native/first", [32]byte{0: 8, 31: 9}}, distinctBytes},
+		{"mixed_case_basename", "/private/controlled", DatabaseLocationV1{2, "DaTa", [32]byte{7}}, 5},
+		{"mixed_case_path", "/private/controlled", DatabaseLocationV1{1, "/Native/FirsT", [32]byte{0: 8, 31: 9}}, 0},
 		{"maximum_root_and_path", longRoot, DatabaseLocationV1{1, "/" + strings.Repeat("p", 767), [32]byte{0: 10, 31: 11}}, ^uint64(0)},
 		{"maximum_root_and_basename", longRoot, DatabaseLocationV1{2, strings.Repeat("b", 255), [32]byte{0: 12, 31: 13}}, 5},
 	} {
@@ -254,6 +278,9 @@ func testFirstRepeat(t *testing.T) {
 		})
 	}
 }
+
+// distinctBytes holds eight different nonzero bytes.
+const distinctBytes uint64 = 0x0123456789abcdef
 
 // shapeRow changes one part of an otherwise valid first selection.
 type shapeRow struct {
@@ -323,6 +350,7 @@ func testFirstShape(t *testing.T) {
 			r, err := s.SelectFirstV1(context.Background(), id, binding)
 			wantRefusal(t, r, err, "refused", ResultV1{}, errShapeV1)
 			wantEvents(t, o, 0)
+			wantDirectoryBusy(t, s)
 			wantRecord(t, s, unselected(controlledIdentity()))
 			r, err = selectInitial(s)
 			wantResult(t, r, err, ResultV1{2, 1, false}, "valid request after shape refusal")
@@ -447,6 +475,7 @@ func testFirstRecoverableAdmission(t *testing.T) {
 			release()
 			wantRefusal(t, r, err, row.code, ResultV1{}, row.cause)
 			wantEvents(t, o, 0)
+			wantDirectoryBusy(t, s)
 			r, err = selectInitial(s)
 			wantResult(t, r, err, ResultV1{2, 1, false}, "valid request after released holder")
 			wantRecord(t, s, firstSelected(controlledIdentity(), initialPair()))
@@ -466,6 +495,7 @@ func testFirstClosedAdmission(t *testing.T) {
 		r, err := selectInitial(s)
 		wantRefusal(t, r, err, "closed", ResultV1{}, nil)
 	}
+	wantShapeFirst(t, s)
 	wantClosed(t, s)
 	wantEvents(t, o, n)
 	if !bytes.Equal(diskBytes(t, dir), fixtureBytes(unselected(controlledIdentity()))) {
@@ -491,6 +521,25 @@ func testFirstClosedLatchedAdmission(t *testing.T) {
 	wantEvents(t, o, n)
 }
 
+// testFirstBlockedByDamage retains the complete result of another mutator past sequence one.
+func testFirstBlockedByDamage(t *testing.T) {
+	s, o, _ := created(t, controlledIdentity())
+	r, err := selectInitial(s)
+	wantResult(t, r, err, ResultV1{2, 1, false}, "first selection")
+	cause := errors.New("damage directory close")
+	o.add(faultAt{"close:dir", o.count("close:dir") + 2, cause, false})
+	r, err = s.RecordDamageV1(context.Background(), 1, initialPair(), reference())
+	original := wantLocal(t, r, err, "damage", "postcommit_new", ResultV1{2, 2, true})
+	wantCauses(t, original, cause)
+	n := len(o.events)
+	r, err = selectInitial(s)
+	wantRefusal(t, r, err, "unresolved", ResultV1{2, 2, true}, original)
+	wantCauses(t, original, cause)
+	wantShapeFirst(t, s)
+	wantEvents(t, o, n)
+	wantDirectoryBusy(t, s)
+}
+
 func testFirstStaleBeforeIdentity(t *testing.T) {
 	s, o, _ := created(t, controlledIdentity())
 	r, err := selectInitial(s)
@@ -501,6 +550,7 @@ func testFirstStaleBeforeIdentity(t *testing.T) {
 	wantRefusal(t, r, err, "stale", ResultV1{1, 1, false}, nil)
 	r, err = selectInitial(s)
 	wantRefusal(t, r, err, "stale", ResultV1{1, 1, false}, nil)
+	wantShapeFirst(t, s)
 	wantEvents(t, o, n)
 	wantRecord(t, s, firstSelected(controlledIdentity(), initialPair()))
 }
@@ -514,6 +564,8 @@ func testFirstIdentity(t *testing.T) {
 		{"chain", func(id *IdentityV1) { id.ChainID[1] = 1 }},
 		{"genesis", func(id *IdentityV1) { id.GenesisHash[1] = 1 }},
 		{"root", func(id *IdentityV1) { id.DatabaseRoot = "/private/other" }},
+		{"root_case", func(id *IdentityV1) { id.DatabaseRoot = "/private/Controlled" }},
+		{"root_longer", func(id *IdentityV1) { id.DatabaseRoot += "2" }},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			s, o, _ := created(t, controlledIdentity())
@@ -530,6 +582,38 @@ func testFirstIdentity(t *testing.T) {
 	}
 }
 
+// testFirstIdentityBytes changes one byte at a time through a complete identity field. The root
+// keeps its leading slash.
+func testFirstIdentityBytes(t *testing.T) {
+	size := len(controlledIdentity().DatabaseRoot)
+	for _, row := range []struct {
+		name     string
+		from, to int
+		edit     func(*IdentityV1, int)
+	}{
+		{"installation", 0, 32, func(id *IdentityV1, at int) { id.InstallationID[at] ^= 1 }},
+		{"chain", 0, 32, func(id *IdentityV1, at int) { id.ChainID[at] ^= 1 }},
+		{"genesis", 0, 32, func(id *IdentityV1, at int) { id.GenesisHash[at] ^= 1 }},
+		{"root", 1, size, func(id *IdentityV1, at int) {
+			id.DatabaseRoot = id.DatabaseRoot[:at] + "x" + id.DatabaseRoot[at+1:]
+		}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			s, o, _ := created(t, controlledIdentity())
+			for at := row.from; at < row.to; at++ {
+				other := controlledIdentity()
+				row.edit(&other, at)
+				r, err := s.SelectFirstV1(context.Background(), other, initialPair())
+				wantRefusal(t, r, err, "identity", ResultV1{1, 0, false}, errShapeV1)
+			}
+			wantEvents(t, o, 0)
+			wantRecord(t, s, unselected(controlledIdentity()))
+			r, err := selectInitial(s)
+			wantResult(t, r, err, ResultV1{2, 1, false}, "matching request after identity refusals")
+		})
+	}
+}
+
 func selectedAtZero() RecordV1 {
 	v := firstSelected(controlledIdentity(), initialPair())
 	v.Sequence = 0
@@ -542,12 +626,25 @@ func retiredAtZero() RecordV1 {
 	return v
 }
 
+// withIntent adds a replacement intent whose old pair is the stored one.
+func withIntent(v RecordV1) RecordV1 {
+	i, old := replacement(), initialPair()
+	i.Old = &old
+	v.Intent = &i
+	return v
+}
+
 // testFirstOtherSelector requests the stored pair itself and a pair with another stamp.
 func testFirstOtherSelector(t *testing.T) {
 	for _, row := range []struct {
 		name   string
 		record RecordV1
-	}{{"selected", selectedAtZero()}, {"retired", retiredAtZero()}} {
+	}{
+		{"selected", selectedAtZero()},
+		{"retired", retiredAtZero()},
+		{"selected_intent", withIntent(selectedAtZero())},
+		{"retired_intent", withIntent(retiredAtZero())},
+	} {
 		for _, stamp := range []uint64{5, 6} {
 			t.Run(fmt.Sprintf("%s/stamp_%d", row.name, stamp), func(t *testing.T) {
 				s, _ := existing(t, row.record)
@@ -580,7 +677,7 @@ func testFirstUnselectedAtOne(t *testing.T) {
 }
 
 func testFirstStaleSequence(t *testing.T) {
-	for _, sequence := range []uint64{17, ^uint64(0)} {
+	for _, sequence := range []uint64{17, distinctBytes, ^uint64(0)} {
 		t.Run(fmt.Sprintf("sequence_%d", sequence), func(t *testing.T) {
 			v := firstSelected(controlledIdentity(), initialPair())
 			v.Sequence = sequence
@@ -663,6 +760,7 @@ func testFirstCleanWriteFailure(t *testing.T) {
 			owner, second := s, o
 			if next == "retry" {
 				wantRecord(t, s, unselected(controlledIdentity()))
+				wantDirectoryBusy(t, s)
 			} else {
 				owner = wantReopened(t, s, dir, unselected(controlledIdentity()))
 				second = installFaults(t, owner)
@@ -759,9 +857,12 @@ func checkFirstLatched(t *testing.T, row latchedRow, next string) {
 	if next == "select" {
 		r, err = selectInitial(s)
 		wantRefusal(t, r, err, "unresolved", row.result, e)
+		wantCauses(t, e, want...)
 		wantEvents(t, o, n)
 	}
 	checkBlockedNext(t, s, o, e, row.result, none, chosen)
+	wantCauses(t, e, want...)
+	wantDirectoryBusy(t, s)
 	if o.count("ack") != 0 || o.count("open:outer-control") != 0 {
 		t.Fatal("latched selection acknowledged or read back control")
 	}
@@ -793,7 +894,8 @@ func wantScratchAbsent(t *testing.T, causes []error, dir string) {
 }
 
 // loseAcknowledgement completes publication and cleanup before losing only the acknowledgement.
-func loseAcknowledgement(t *testing.T) (*Store, *observedFS, string, *ErrorV1) {
+// It returns the selection failure and the injected cause.
+func loseAcknowledgement(t *testing.T) (*Store, *observedFS, string, *ErrorV1, error) {
 	t.Helper()
 	s, o, dir := created(t, controlledIdentity())
 	cause := errors.New("acknowledgement lost")
@@ -803,7 +905,7 @@ func loseAcknowledgement(t *testing.T) (*Store, *observedFS, string, *ErrorV1) {
 	if !sameError(e.Cause, cause) {
 		t.Fatalf("acknowledgement cause was replaced: %T %v", e.Cause, e.Cause)
 	}
-	return s, o, dir, e
+	return s, o, dir, e, cause
 }
 
 // wantObserved checks one unresolved observation, its exact record and its direct cause.
@@ -818,10 +920,11 @@ func wantObserved(t *testing.T, s *Store, want RecordV1, cause *ErrorV1) {
 
 func testFirstLostAcknowledgement(t *testing.T) {
 	t.Run("select_again", func(t *testing.T) {
-		s, o, dir, original := loseAcknowledgement(t)
+		s, o, dir, original, lost := loseAcknowledgement(t)
 		n := len(o.events)
 		r, err := selectInitial(s)
 		wantRefusal(t, r, err, "unresolved", ResultV1{3, 0, true}, original)
+		wantCauses(t, original, lost)
 		wantEvents(t, o, n)
 		wantOnePublication(t, o, dir)
 	})
@@ -834,7 +937,7 @@ func testFirstLostAcknowledgement(t *testing.T) {
 func checkFirstRecovery(t *testing.T, readable bool) {
 	t.Helper()
 	chosen := firstSelected(controlledIdentity(), initialPair())
-	s, o, dir, original := loseAcknowledgement(t)
+	s, o, dir, original, lost := loseAcknowledgement(t)
 	wantObserved(t, s, RecordV1{}, original)
 	wantOnePublication(t, o, dir)
 	code, result, record := "postcommit_new", ResultV1{2, 1, true}, chosen
@@ -866,6 +969,10 @@ func checkFirstRecovery(t *testing.T, readable bool) {
 	}
 	r, err = selectInitial(s)
 	wantRefusal(t, r, err, "unresolved", result, retained)
+	wantCauses(t, original, lost)
+	if !readable {
+		wantCauses(t, retained, original, refused)
+	}
 	r, err = s.RecoverV1()
 	e = wantLocal(t, r, err, "recover", "unresolved", result)
 	if !sameError(e.Cause, retained) {
@@ -892,7 +999,7 @@ func testFirstRecoveryAfterRefusal(t *testing.T) {
 		{"unresolved", chosen.Identity.DatabaseRoot, "unresolved", context.Background(), ResultV1{3, 0, true}, nil},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			s, o, dir, original := loseAcknowledgement(t)
+			s, o, dir, original, lost := loseAcknowledgement(t)
 			n, id := len(o.events), controlledIdentity()
 			id.DatabaseRoot = row.root
 			cause := row.cause
@@ -908,6 +1015,7 @@ func testFirstRecoveryAfterRefusal(t *testing.T) {
 			})
 			release()
 			wantRefusal(t, r, err, row.code, row.result, cause)
+			wantCauses(t, original, lost)
 			wantEvents(t, o, n)
 			r, err = s.RecoverV1()
 			e := wantLocal(t, r, err, "recover", "postcommit_new", ResultV1{2, 1, true})
@@ -956,11 +1064,14 @@ func testFirstContention(t *testing.T) {
 	wantOnePublication(t, o, dir)
 }
 
-// lockProbe is one independent open of the directory and the releases seen at that time.
+// lockProbe is one independent open of the directory, the releases seen at that time and one
+// observation of the selecting store.
 type lockProbe struct {
-	store    *Store
-	err      error
-	releases int
+	store       *Store
+	err         error
+	releases    int
+	record      RecordV1
+	observation error
 }
 
 // testFirstDirectoryLock opens the directory independently at the scratch write, at the
@@ -973,7 +1084,8 @@ func testFirstDirectoryLock(t *testing.T) {
 		if other != nil {
 			t.Cleanup(func() { require(t, other.CloseV1()) })
 		}
-		probes = append(probes, lockProbe{other, err, o.releases})
+		record, observation := s.ObserveV1()
+		probes = append(probes, lockProbe{other, err, o.releases, record, observation})
 	}
 	write, ack := s.ops.write, s.ops.ack
 	s.ops.write = func(f *os.File, b []byte) (int, error) {
@@ -996,6 +1108,13 @@ func testFirstDirectoryLock(t *testing.T) {
 			t.Fatalf("open %d saw %d directory releases", at, p.releases)
 		}
 	}
+	for _, p := range probes[:2] {
+		_ = wantLocal(t, ResultV1{}, p.observation, "observe", "busy", ResultV1{})
+		if !reflect.DeepEqual(p.record, RecordV1{}) {
+			t.Fatal("observation during file work exposed a record")
+		}
+	}
+	require(t, probes[2].observation)
 	wantOnePublication(t, o, dir)
 	wantReopened(t, s, dir, firstSelected(controlledIdentity(), initialPair()))
 	if o.releases != 1 {
@@ -1148,7 +1267,7 @@ func refusedDecisionRows() []decisionRow {
 			e := wantDirect(t, r, err, "unresolved", ResultV1{3, 0, true})
 			wantCauses(t, e, syscall.EIO)
 			return e
-		}, unknown, unknown, 0},
+		}, outcome{"unresolved", ResultV1{3, 0, true}, syscall.EIO, false}, unknown, 0},
 		{"stale", root, func(t *testing.T, s *Store, _ *observedFS) *ErrorV1 {
 			r, err := selectInitial(s)
 			wantResult(t, r, err, ResultV1{2, 1, false}, "first selection")
@@ -1197,12 +1316,14 @@ func testFirstContextDecision(t *testing.T) {
 	}
 }
 
-// checkContextDecision takes the original error of an owner that is already blocked. It holds
-// the owner mutex through both calls of a busy row and then selects on the released owner.
+// checkContextDecision takes the original error of an owner that is already blocked and whose
+// injected cause is the first cause of the row. It holds the owner mutex through both calls of
+// a busy row and then selects on the released owner.
 func checkContextDecision(t *testing.T, s *Store, o *observedFS, row decisionRow, retained *ErrorV1) {
 	t.Helper()
 	ctx, id := newExpiringContext(), controlledIdentity()
 	id.DatabaseRoot = row.root
+	injected := row.first.cause
 	if retained != nil {
 		row.first.cause = retained
 	}
@@ -1215,6 +1336,9 @@ func checkContextDecision(t *testing.T, s *Store, o *observedFS, row decisionRow
 	e := wantOutcome(t, r, err, row.first)
 	wantControlEffects(t, o, acks+row.acks, opens)
 	wantInspections(t, ctx, "Err")
+	if row.first.code != "closed" {
+		wantDirectoryBusy(t, s)
+	}
 	if retained == nil {
 		retained = e
 	}
@@ -1223,6 +1347,9 @@ func checkContextDecision(t *testing.T, s *Store, o *observedFS, row decisionRow
 	}
 	r, err = joinSelection(t, release, func() (ResultV1, error) { return selectInitial(s) })
 	_ = wantOutcome(t, r, err, row.next)
+	if row.next.code == "unresolved" {
+		wantCauses(t, retained, injected)
+	}
 	if row.first.code == "busy" {
 		release()
 		r, err = selectInitial(s)
