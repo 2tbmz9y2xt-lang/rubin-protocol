@@ -3,11 +3,11 @@
 package node
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"math/big"
 	"os"
 	"path/filepath"
 	"slices"
@@ -21,9 +21,9 @@ import (
 
 // Sizes on the 64-bit platforms of the build constraint (RUBIN_MEMPOOL_POLICY.md Sections 6.4.1.8, 6.4.1.9).
 const (
-	// ordinaryBasisRequestBytes covers the live request: the padded identity, policy Store, path, OLD state, funding, limit.
-	// The constant adds the live source, the hash looked up, the work buffer and three funding values.
-	ordinaryBasisRequestBytes   uint64 = 97 + 7 + 8 + 448 + 112 + 16 + 8 + 48 + 32 + 40 + 3*16
+	// ordinaryBasisRequestBytes covers the live request (identity, policy Store, path, OLD state, funding, limit), the source,
+	// the hash looked up, the header's target, eight integers of at most ten words for the work and three funding values.
+	ordinaryBasisRequestBytes   uint64 = 97 + 7 + 8 + 448 + 112 + 16 + 8 + 48 + 32 + 32 + 8*(32+80) + 3*16
 	ordinaryBasisInventoryBytes uint64 = 8 + 8 + 2*24 + 8 // one inventory value without its two arrays
 	// ordinaryBasisJournalBytes covers the largest detached policy View with its by-value callback copy, a Receipt, its
 	// Cursors, an Incident, its Admission, the Membership slice header and the fields at their ceilings.
@@ -31,9 +31,10 @@ const (
 )
 
 var (
-	errOrdinaryBasisRoot   = errors.New("ordinary basis: invalid installation root")
-	errOrdinaryBasisBound  = errors.New("ordinary basis: Store role is bound or the host only closes")
-	errOrdinaryBasisOrigin = errors.New("ordinary basis: policy Store of another installation")
+	errOrdinaryBasisRoot    = errors.New("ordinary basis: invalid installation root")
+	errOrdinaryBasisBound   = errors.New("ordinary basis: role is bound, Store is not retained or the host only closes")
+	errOrdinaryBasisOrigin  = errors.New("ordinary basis: policy Store of another installation")
+	errOrdinaryBasisUnwound = errors.New("ordinary basis: early Store close did not return")
 )
 
 // ordinaryBasisDisposition is the private result of a host call beside its unchanged cause or the entered work's error.
@@ -77,7 +78,7 @@ type ordinaryBasisHost struct {
 	policy                *policycontrol.Store
 	selected              *mdbx.Store
 	stores                []io.Closer // acquisition order
-	failed                bool        // an unproved open or early close leaves only the final close, never cleared
+	failed                bool        // set during an open or early close and after an unproved one
 	unproved              []error     // the failed early close
 }
 
@@ -93,8 +94,8 @@ type ordinaryBasisOld struct {
 	endpoint     mdbx.TreeEndpointV1
 }
 
-// ordinaryBasisPath binds a qualified direct target to the host, selected Store, header source and OLD state it was
-// taken on. The caller must leave the target's Work unchanged while the path is in use.
+// ordinaryBasisPath binds a direct target to the host, selected Store and header source of its bind and to the OLD state
+// that the caller passed there. The caller must leave the target's Work unchanged while the path is in use.
 type ordinaryBasisPath struct {
 	host     *ordinaryBasisHost
 	selected *mdbx.Store
@@ -146,9 +147,8 @@ func newOrdinaryBasisHost(c ordinaryBasisConfig) (*ordinaryBasisHost, filelock.R
 	return h, "", nil
 }
 
-// enter admits one call without waiting: a copied host is a wrong origin first, then busy, then unavailable after a
-// retirement or an unproved Store (for a final call after the close), then another header owner is a wrong origin. A
-// refusal changes nothing.
+// enter admits one call without waiting. Its refusals change nothing. In order they are a copied host, a busy one, a host
+// that is closed, or for a call before the final close retired or unproved, and another header owner.
 func (h *ordinaryBasisHost) enter(headers *HeaderCandidateOwner148V1, final bool) ordinaryBasisDisposition {
 	if h.self != h {
 		return ordinaryBasisWrongOrigin
@@ -173,14 +173,22 @@ func (h *ordinaryBasisHost) leave() {
 	h.mu.Unlock()
 }
 
-// admit runs one step under the sole host admission, unless its header owner or selected Store is lost, after rechecking
-// the root. Opens, early closes, bind, observe and use run under it. It ends on return, panic and Goexit.
+// admit runs one step under the sole host admission. A lost header owner or selected Store refuses it first, then recheck.
+// Opens, early closes, bind, observe and use run under it. It ends on return, panic and Goexit.
 func (h *ordinaryBasisHost) admit(headers *HeaderCandidateOwner148V1, run ordinaryBasisStep) (ordinaryBasisDisposition, error) {
 	if d := h.enter(headers, false); d != ordinaryBasisEntered {
 		return d, nil
 	}
 	defer h.leave()
 	if h.lost() {
+		return ordinaryBasisUnavailable, nil
+	}
+	return h.recheck(run)
+}
+
+// recheck runs one step only on a host outside an open or early close, without an unproved one and under the bound root.
+func (h *ordinaryBasisHost) recheck(run ordinaryBasisStep) (ordinaryBasisDisposition, error) {
+	if h.failed {
 		return ordinaryBasisUnavailable, nil
 	}
 	if err := h.checkRoot(); err != nil {
@@ -213,8 +221,8 @@ func (h *ordinaryBasisHost) checkRoot() error {
 	return nil
 }
 
-// openOrdinaryBasisStore opens one subordinate between two root checks and binds it to role once. It retains a handle
-// that is not nil in acquisition order, also beside an error, which then leaves the host only its close.
+// openOrdinaryBasisStore opens one subordinate between two root checks and binds it to role once. Its error beside a handle,
+// which is retained, or an unwound opener leaves the host only its close. An open without a handle changes nothing.
 func openOrdinaryBasisStore[T any, P interface {
 	*T
 	io.Closer
@@ -225,44 +233,49 @@ func openOrdinaryBasisStore[T any, P interface {
 	if err := h.checkRoot(); err != nil {
 		return err
 	}
+	h.failed = true
 	store, err := open()
-	if store == nil {
-		return err
+	if store != nil {
+		*role, h.stores = store, append(h.stores, store)
+		if err == nil {
+			err = h.checkRoot()
+		}
 	}
-	*role, h.stores = store, append(h.stores, store)
-	if err == nil {
-		err = h.checkRoot()
-	}
-	h.failed = err != nil
+	h.failed = store != nil && err != nil
 	return err
 }
 
-// openPolicy opens the policy Store and requires the identity of this installation from it.
+// openPolicy requires the identity of this installation from the opened policy Store, whose refusal keeps its exact error.
 func (h *ordinaryBasisHost) openPolicy(open func() (*policycontrol.Store, error)) error {
-	if err := openOrdinaryBasisStore(h, &h.policy, open); err != nil || h.policy == nil {
-		return err
-	}
-	borrow, err := h.policy.BorrowSourceAuthorityV1()
-	defer borrow.ReleaseV1()
-	_, identity, _, bindingErr := borrow.BindingV1()
-	if err = errors.Join(err, bindingErr); err == nil && identity != h.installation {
-		err = errOrdinaryBasisOrigin
-	}
-	h.failed = err != nil
-	return err
+	return openOrdinaryBasisStore(h, &h.policy, func() (*policycontrol.Store, error) {
+		store, err := open()
+		if store == nil || err != nil {
+			return store, err
+		}
+		borrow, err := store.BorrowSourceAuthorityV1()
+		if err != nil {
+			return store, err
+		}
+		defer borrow.ReleaseV1()
+		_, identity, _, err := borrow.BindingV1()
+		if err == nil && identity != h.installation {
+			err = errOrdinaryBasisOrigin
+		}
+		return store, err
+	})
 }
 
-// closeStore closes one retained Store before the host close, which does not attempt it again. A failure leaves the
-// host only its final close and is the first cause there. A Store that is not retained is refused without an attempt.
+// closeStore closes one retained Store before the host close, which does not attempt it again. Its role stays bound. A
+// failure or an unwound close leaves the host only its final close and is the first cause there.
 func (h *ordinaryBasisHost) closeStore(store io.Closer) error {
 	i := slices.Index(h.stores, store)
 	if h.failed || i < 0 {
 		return errOrdinaryBasisBound
 	}
-	h.stores = slices.Delete(h.stores, i, i+1)
+	h.stores, h.failed, h.unproved = slices.Delete(h.stores, i, i+1), true, []error{errOrdinaryBasisUnwound}
 	err := store.Close()
-	if err != nil {
-		h.failed, h.unproved = true, []error{err}
+	if h.unproved[0] = err; err == nil {
+		h.failed, h.unproved = false, nil
 	}
 	return err
 }
@@ -281,35 +294,35 @@ func (h *ordinaryBasisHost) liveSource() ordinaryBasisSource {
 
 // use runs action at most once, after its checks. After action's deferred work the policy protection and the journal grant
 // end before the header guard, and the guard before the inventory grant. action must not publish a state change on the
-// header owner, latch it or wait for such a call. The host's own roles are decided before the origin of the request.
+// header owner, latch it or wait for such a call. The root and then the host's own roles precede the request's origin.
 func (h *ordinaryBasisHost) use(r *ordinaryBasisRequest, action func() error) (ordinaryBasisDisposition, error) {
-	switch {
-	case h.failed || h.policy == nil || !h.selected.IsOpenV1():
-		return ordinaryBasisUnavailable, nil
-	case r.installation != h.installation || r.policy != h.policy || r.path.host != h || r.path.selected != h.selected:
-		return ordinaryBasisWrongOrigin, nil
-	}
-	return h.observe(r.funding, ordinaryBasisRequestBytes, r.limit, func(inv *consensus.HeaderCandidateInventory148V1) (ordinaryBasisDisposition, error) {
-		return h.protect(inv.Version, func() (ordinaryBasisDisposition, error) { return h.qualify(r, inv, action) })
+	return h.recheck(func() (ordinaryBasisDisposition, error) {
+		switch {
+		case h.policy == nil || !h.selected.IsOpenV1():
+			return ordinaryBasisUnavailable, nil
+		case r.installation != h.installation || r.policy != h.policy || r.path.host != h || r.path.selected != h.selected:
+			return ordinaryBasisWrongOrigin, nil
+		}
+		return h.inventory(r.funding, ordinaryBasisRequestBytes, r.limit, func(inv *consensus.HeaderCandidateInventory148V1) (ordinaryBasisDisposition, error) {
+			return h.protect(inv.Version, func() (ordinaryBasisDisposition, error) { return h.qualify(r, inv, action) })
+		})
 	})
 }
 
-// observe rechecks the root, funds and takes one inventory bounded by limit and the producer ceiling and continues only
-// on a Complete one. other is the caller's live overhead of the same grant, which outlives next and its deferred work.
 func (h *ordinaryBasisHost) observe(f ordinaryBasisFunding, other, limit uint64, next func(*consensus.HeaderCandidateInventory148V1) (ordinaryBasisDisposition, error)) (ordinaryBasisDisposition, error) {
-	if h.failed {
-		return ordinaryBasisUnavailable, nil
-	}
-	if err := h.checkRoot(); err != nil {
-		return ordinaryBasisInvalidRoot, err
-	}
+	return h.recheck(func() (ordinaryBasisDisposition, error) { return h.inventory(f, other, limit, next) })
+}
+
+// inventory funds and takes one inventory bounded by limit and the producer ceiling and continues only on a Complete one.
+// other is the caller's live overhead of the same grant, which outlives next and its deferred work.
+func (h *ordinaryBasisHost) inventory(f ordinaryBasisFunding, other, limit uint64, next func(*consensus.HeaderCandidateInventory148V1) (ordinaryBasisDisposition, error)) (ordinaryBasisDisposition, error) {
 	limit = min(limit, h.headers.limits.MaxSnapshotBytes)
 	return f.fund(hctxSum(other, ordinaryBasisInventoryBytes, limit), func() (ordinaryBasisDisposition, error) {
 		inv := h.headers.Inventory148V1(limit)
-		switch inv.Status {
-		case consensus.HeaderCandidateCompleteV1:
+		if inv.Status == consensus.HeaderCandidateCompleteV1 {
 			return next(&inv)
-		case consensus.HeaderCandidateCapacityRefusedV1:
+		}
+		if inv.Status == consensus.HeaderCandidateCapacityRefusedV1 {
 			return ordinaryBasisCapacityRefused, nil
 		}
 		return ordinaryBasisIncomplete, nil
@@ -321,22 +334,18 @@ func (f ordinaryBasisFunding) fund(need uint64, next ordinaryBasisStep) (ordinar
 	if need <= f.covered {
 		return next()
 	}
-	var d ordinaryBasisDisposition
+	d := ordinaryBasisUnfunded
 	err := f.account.WithReservation(need-f.covered, func() (cause error) {
 		d, cause = next()
 		return cause
 	})
-	switch {
-	case d != 0:
-		return d, err
-	case mdbx.IsOperationReservationCapacity(err):
-		return ordinaryBasisCapacityRefused, err
+	if d == ordinaryBasisUnfunded && mdbx.IsOperationReservationCapacity(err) {
+		d = ordinaryBasisCapacityRefused
 	}
-	return ordinaryBasisUnfunded, err
+	return d, err
 }
 
-// protect holds the header guard of version through next and releases it once on every exit. A guard that is not
-// current is classified from the owner state while it is still held.
+// protect holds the header guard of version through next and releases it once. A guard not current is classified under it.
 func (h *ordinaryBasisHost) protect(version uint64, next ordinaryBasisStep) (ordinaryBasisDisposition, error) {
 	current, release := h.headers.ProtectV1(version)
 	defer release()
@@ -372,8 +381,7 @@ func (h *ordinaryBasisHost) qualify(r *ordinaryBasisRequest, inv *consensus.Head
 	return h.withJournal(r, inv.Version, action)
 }
 
-// directTarget runs under the current guard: the binding first, then a set other than one tip with one header, then
-// the target against the received record and the passed OLD endpoint.
+// directTarget decides the binding first, then a set other than one tip with one header, then target against record and OLD.
 func (h *ordinaryBasisHost) directTarget(r *ordinaryBasisRequest, inv *consensus.HeaderCandidateInventory148V1) ordinaryBasisDisposition {
 	switch {
 	case r.path.source != h.liveSource() || r.path.old != r.old:
@@ -398,15 +406,14 @@ func (h *ordinaryBasisHost) tipIsTarget(inv *consensus.HeaderCandidateInventory1
 	return e != nil && e.rec.Parent == target.Parent && e.rec.Height == target.Height && e.rec.Work.Cmp(target.Work) == 0
 }
 
-// ordinaryBasisExtends reports a direct child of the applied block old with greater cumulative work, at any height and
-// work. The domains of both belong to the caller (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.2).
+// ordinaryBasisExtends reports an exact direct child of the applied block old, at any height and work: its work is that of
+// old plus that of its header, whose target is bytes 76 to 107 (RUBIN_L1_CANONICAL.md Sections 10.1, 23).
 func ordinaryBasisExtends(target *HeaderCandidateRecord148V1, old *mdbx.TreeEndpointV1) bool {
-	var work [40]byte
-	wider := target.Work.BitLen() > 8*len(work)
-	if !wider {
-		target.Work.FillBytes(work[:])
+	if old.Kind != mdbx.TreeEndpointAppliedV1 || target.Parent != old.BlockHash || target.Height == 0 || target.Height-1 != old.Height {
+		return false
 	}
-	return old.Kind == mdbx.TreeEndpointAppliedV1 && target.Parent == old.BlockHash && target.Height > 0 && target.Height-1 == old.Height && (wider || bytes.Compare(work[:], old.CumulativeChainwork[:]) > 0)
+	work, err := consensus.WorkFromTarget([32]byte(target.Raw[76:108]))
+	return err == nil && work.Add(work, new(big.Int).SetBytes(old.CumulativeChainwork[:])).Cmp(target.Work) == 0
 }
 
 // withJournal pays for the policy View before it exists and runs action only on the initially empty journal, inside
@@ -455,19 +462,9 @@ func (h *ordinaryBasisHost) retire(headers *HeaderCandidateOwner148V1) ordinaryB
 		return d
 	}
 	defer h.leave()
-	h.end(false)
+	h.retired = true
+	h.headers.CloseV1()
 	return ordinaryBasisEntered
-}
-
-// end marks the host as retired, with final also as closed, and closes the header owner on its first call.
-func (h *ordinaryBasisHost) end(final bool) {
-	h.mu.Lock()
-	first := !h.retired
-	h.retired, h.closed = true, final
-	h.mu.Unlock()
-	if first {
-		h.headers.CloseV1()
-	}
 }
 
 // close retires the header owner if needed, closes the retained Stores and releases the root lock last. An unproved Store
@@ -477,7 +474,10 @@ func (h *ordinaryBasisHost) close(headers *HeaderCandidateOwner148V1) (ordinaryB
 		return d, nil
 	}
 	defer h.leave()
-	h.end(true)
+	h.closed, h.failed = true, true
+	if !h.retired {
+		h.headers.CloseV1()
+	}
 	if err := h.closeStores(); err != nil {
 		return ordinaryBasisEntered, err
 	}

@@ -10,9 +10,12 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"unsafe"
 
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus"
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/filelock"
@@ -166,6 +169,19 @@ func (w *obWorld) openSelected() {
 	w.admitted("data open", func() error { return openOrdinaryBasisStore(w.host, &w.host.selected, w.createData) })
 }
 
+// obStores creates a world with the named Stores open.
+func obStores(t *testing.T, policy, data bool) *obWorld {
+	t.Helper()
+	w := obNew(t, mdbx.StorageProfilePrunedV1, obLimits())
+	if policy {
+		w.openPolicy(nil)
+	}
+	if data {
+		w.openSelected()
+	}
+	return w
+}
+
 // establish publishes the records and then changes the caller's Work, which the owner must have copied.
 func (w *obWorld) establish(records ...HeaderCandidateRecord148V1) {
 	w.t.Helper()
@@ -199,12 +215,9 @@ func obRootHeld(t *testing.T, what, root string) {
 	t.Helper()
 	var handle *filelock.Handle
 	var result filelock.Result
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		handle, result, _ = filelock.AcquireDirectory(root)
-	}()
-	<-done
+	var joined sync.WaitGroup
+	joined.Go(func() { handle, result, _ = filelock.AcquireDirectory(root) })
+	joined.Wait()
 	if handle != nil || result != filelock.ResultContended {
 		_ = handle.Release()
 		t.Fatalf("%s: competing root acquisition result %q, want contended", what, result)
@@ -266,6 +279,7 @@ func TestOrdinaryBasisMDBX(t *testing.T) {
 	t.Run("refused real openers", obRefusedOpeners)
 	t.Run("failed root release", obFailedRootRelease)
 	t.Run("unordered admissions", obUnorderedAdmissions)
+	t.Run("repeated admission", obRepeatedAdmission)
 	t.Run("unhosted close under a guard", obUnhostedClose)
 }
 
@@ -300,6 +314,9 @@ func obEmptyInstallation(t *testing.T) {
 		t.Fatalf("protected uses %d, guards left %d", inside, w.guards())
 	}
 	obRootHeld(t, "after the operation", w.config.root)
+	id := w.config.installation
+	_, got := c1.LookupContextV1(HeaderContextView148V1{Incarnation: 7, Version: 2, Source: obSource, Authority: [32]byte{8}, Network: id.ChainID, Genesis: id.GenesisHash}, id.GenesisHash)
+	cxDecision(t, "absent record under the bound network and genesis", got, uint8(HeaderContextUnavailable148V1), 0, 0, nil)
 	d, err := w.host.close(c1)
 	obResult(t, "close", d, err, ordinaryBasisEntered, nil)
 	obRootFree(t, "after close", w.config.root, identity)
@@ -327,10 +344,7 @@ func obUnestablished(t *testing.T) {
 			t.Fatalf("first valid establishment: uses %d version %d", inside, version)
 		}
 		d, err = w.host.admit(w.host.headers, func() (ordinaryBasisDisposition, error) {
-			return w.host.protect(1, func() (ordinaryBasisDisposition, error) {
-				inside++
-				return ordinaryBasisEntered, nil
-			})
+			return w.host.protect(1, obCount(&inside))
 		})
 		obResult(t, "guard of a superseded version", d, err, ordinaryBasisStale, nil)
 		if inside != 1 || w.guards() != 0 {
@@ -434,6 +448,11 @@ func obCoveredUse(t *testing.T, c obCovered) {
 
 func obNothing() error { return nil }
 
+// obCount is a step that counts its runs.
+func obCount(runs *int) ordinaryBasisStep {
+	return func() (ordinaryBasisDisposition, error) { *runs++; return ordinaryBasisEntered, nil }
+}
+
 func obLimitOverflow(t *testing.T) {
 	limits := obLimits()
 	limits.MaxSnapshotBytes = math.MaxUint64 - 1
@@ -520,10 +539,7 @@ func obReplacedRoot(t *testing.T) {
 	root, moved := w.config.root, w.config.root+"-moved"
 	own, other, entered := w.host.headers, hcNew(t, obLimits()), 0
 	attempt := func(headers *HeaderCandidateOwner148V1) (ordinaryBasisDisposition, error) {
-		return w.host.admit(headers, func() (ordinaryBasisDisposition, error) {
-			entered++
-			return ordinaryBasisEntered, nil
-		})
+		return w.host.admit(headers, obCount(&entered))
 	}
 	journalHeaderMust(t, os.Rename(root, moved))
 	d, err := attempt(other)
@@ -567,16 +583,19 @@ func obOtherIdentity(t *testing.T) {
 	info, err := os.Lstat(filepath.Dir(w.config.root))
 	journalHeaderMust(t, err)
 	w.host.identity = filelock.FileIdentityV1(info)
-	d, err := w.host.admit(w.host.headers, func() (ordinaryBasisDisposition, error) {
-		entered++
-		return ordinaryBasisEntered, nil
-	})
-	if d != ordinaryBasisInvalidRoot || !errors.Is(err, errOrdinaryBasisRoot) || entered != 0 {
-		t.Fatalf("identity of another directory: disposition %d (%v), entered %d times", d, err, entered)
-	}
+	d, err := w.host.admit(w.host.headers, obCount(&entered))
+	obInvalidRoot(t, "identity of another directory", d, err, entered)
 	d, err = w.host.close(w.host.headers)
 	obResult(t, "close", d, err, ordinaryBasisEntered, nil)
 	obRootFree(t, "after close", w.config.root, identity)
+}
+
+// obInvalidRoot requires the refusal of a root with another identity or mode before the listed run.
+func obInvalidRoot(t *testing.T, what string, d ordinaryBasisDisposition, err error, ran int) {
+	t.Helper()
+	if d != ordinaryBasisInvalidRoot || !errors.Is(err, errOrdinaryBasisRoot) || ran != 0 {
+		t.Fatalf("%s: disposition %d (%v), ran %d times", what, d, err, ran)
+	}
 }
 
 // obDenied requires the same refusal from a use, a retirement and a close.
@@ -586,10 +605,7 @@ func obDenied(t *testing.T, what string, h *ordinaryBasisHost, headers *HeaderCa
 	var useErr, closeErr error
 	entered := 0
 	hcWithin(t, what, func() {
-		used, useErr = h.admit(headers, func() (ordinaryBasisDisposition, error) {
-			entered++
-			return ordinaryBasisEntered, nil
-		})
+		used, useErr = h.admit(headers, obCount(&entered))
 		retired = h.retire(headers)
 		closed, closeErr = h.close(headers)
 	})
@@ -625,40 +641,54 @@ func obCopiedHost(t *testing.T) {
 // obStoreRoles binds both roles once. An open without a Store changes nothing.
 func obStoreRoles(t *testing.T) {
 	w := obNew(t, mdbx.StorageProfilePrunedV1, obLimits())
-	identity, opened, beside := w.host.identity, 0, errors.New("result without a handle")
+	opened, beside, result := 0, errors.New("result without a handle"), error(nil)
+	policy := func() error {
+		return w.host.openPolicy(func() (*policycontrol.Store, error) { opened++; return nil, result })
+	}
+	data := func() error {
+		return openOrdinaryBasisStore(w.host, &w.host.selected, func() (*mdbx.Store, error) { opened++; return nil, result })
+	}
 	step := func(what string, want error, open func() error) {
 		t.Helper()
 		d, err := w.host.admit(w.host.headers, func() (ordinaryBasisDisposition, error) { return ordinaryBasisEntered, open() })
 		obResult(t, what, d, err, ordinaryBasisEntered, want)
 	}
-	openPolicy := func(count int, err error) func() error {
-		return func() error {
-			return w.host.openPolicy(func() (*policycontrol.Store, error) { opened += count; return nil, err })
-		}
-	}
-	openData := func(count int, err error) func() error {
-		return func() error {
-			return openOrdinaryBasisStore(w.host, &w.host.selected, func() (*mdbx.Store, error) { opened += count; return nil, err })
-		}
-	}
-	step("failed policy open", beside, openPolicy(0, beside))
-	step("policy open without a result", nil, openPolicy(0, nil))
-	step("failed data open", beside, openData(0, beside))
+	step("policy open without a result", nil, policy)
+	result = beside
+	step("failed policy open", beside, policy)
+	step("failed data open", beside, data)
 	w.openPolicy(nil)
-	step("second policy open", errOrdinaryBasisBound, openPolicy(1, beside))
+	step("second policy open", errOrdinaryBasisBound, policy)
 	w.openSelected()
-	step("second data open", errOrdinaryBasisBound, openData(1, beside))
-	if opened != 0 {
-		t.Fatalf("a bound role opened %d further Stores", opened)
+	step("second data open", errOrdinaryBasisBound, data)
+	if opened != 3 {
+		t.Fatalf("openers ran %d times, want 3 before the roles were bound", opened)
 	}
 	d, err := w.host.close(w.host.headers)
 	obResult(t, "close", d, err, ordinaryBasisEntered, nil)
-	_, err = w.policy.Begin()
-	obSame(t, "policy after close", err, policycontrol.ErrClosed)
+	w.released("after close")
+}
+
+// released requires that both Stores are closed and that the root is free.
+func (w *obWorld) released(what string) {
+	w.t.Helper()
+	obPolicyReleased(w.t, w)
 	if w.selected.IsOpenV1() {
-		t.Fatal("close left the data Store open")
+		w.t.Fatalf("%s: the data Store is open", what)
 	}
-	obRootFree(t, "after close", w.config.root, identity)
+	obRootFree(w.t, what, w.host.root, w.host.identity)
+}
+
+// obPolicyReleased requires a closed policy Store whose directory a direct open can own.
+func obPolicyReleased(t *testing.T, w *obWorld) {
+	t.Helper()
+	_, err := w.policy.Begin()
+	obSame(t, "policy after close", err, policycontrol.ErrClosed)
+	direct, err := policycontrol.Open(w.policyDir(), w.config.installation)
+	if err != nil {
+		t.Fatalf("direct policy open: %v", err)
+	}
+	journalHeaderMust(t, direct.Close())
 }
 
 // obUnhostedClose shows that a header guard alone does not hold back CloseV1.
@@ -678,24 +708,30 @@ func obUnhostedClose(t *testing.T) {
 	}
 }
 
-// obFailedRootRelease consumes the lock descriptor through a copy of the handle, so the host's own release fails.
+// obFailedRootRelease releases the root through a copy of the handle and gives the host's own handle a descriptor number
+// that no open returns, so its release fails.
 func obFailedRootRelease(t *testing.T) {
 	w := obNew(t, mdbx.StorageProfilePrunedV1, obLimits())
 	alias := *w.host.lock
 	journalHeaderMust(t, alias.Release())
+	*(*int)(unsafe.Pointer(w.host.lock)) = math.MaxInt32
 	d, err := w.host.close(w.host.headers)
 	obResult(t, "close with a consumed lock descriptor", d, err, ordinaryBasisEntered, syscall.EBADF)
 	obDenied(t, "after a failed root release", w.host, w.host.headers, ordinaryBasisUnavailable)
 }
 
-// obCloser counts its closes. Only the first one returns the first error.
+// obCloser counts its closes and then runs during, if set. Only the first close returns the first error.
 type obCloser struct {
+	during func()
 	first  error
 	closes int
 }
 
 func (c *obCloser) Close() error {
 	c.closes++
+	if c.during != nil {
+		c.during()
+	}
 	if c.closes == 1 {
 		return c.first
 	}
@@ -711,12 +747,16 @@ func obRefusedOpeners(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		open func() error
+		is   func(error) bool
 	}{
-		{"policy role", func() error { return w.host.openPolicy(openPolicy) }},
-		{"data role", func() error { return openOrdinaryBasisStore(w.host, &w.host.selected, openData) }},
+		{"policy role", func() error { return w.host.openPolicy(openPolicy) }, func(err error) bool { return errors.Is(err, policycontrol.ErrMissingControl) }},
+		{"data role", func() error { return openOrdinaryBasisStore(w.host, &w.host.selected, openData) }, func(err error) bool {
+			var engine *mdbx.EngineError
+			return errors.As(err, &engine) && engine.Class == mdbx.EngineInvalidInput && engine.Code == int(syscall.ENOENT)
+		}},
 	} {
 		d, err := w.host.admit(w.host.headers, func() (ordinaryBasisDisposition, error) { return ordinaryBasisEntered, c.open() })
-		if d != ordinaryBasisEntered || err == nil {
+		if d != ordinaryBasisEntered || !c.is(err) {
 			t.Fatalf("%s: disposition %d (%v)", c.name, d, err)
 		}
 	}
@@ -757,5 +797,26 @@ func obUnorderedAdmissions(t *testing.T) {
 		if inside.Load() != 1 || got != one && got != other {
 			t.Fatalf("two admissions: %d steps inside, dispositions %v", inside.Load(), got)
 		}
+	}
+}
+
+// obRepeatedAdmission lets a second goroutine repeat its call until it enters. Both steps write one plain value.
+func obRepeatedAdmission(t *testing.T) {
+	w, plain := obNew(t, mdbx.StorageProfilePrunedV1, obLimits()), 0
+	inside, repeated := make(chan struct{}), sync.WaitGroup{}
+	call := func(step func()) ordinaryBasisDisposition {
+		d, _ := w.host.admit(w.host.headers, func() (ordinaryBasisDisposition, error) { step(); plain++; return ordinaryBasisEntered, nil })
+		return d
+	}
+	repeated.Go(func() {
+		<-inside
+		for call(func() {}) == ordinaryBasisBusy {
+			runtime.Gosched()
+		}
+	})
+	first := call(func() { close(inside) })
+	hcWithin(t, "repeated admission", repeated.Wait)
+	if first != ordinaryBasisEntered || plain != 2 {
+		t.Fatalf("repeated admission: first disposition %d, %d steps", first, plain)
 	}
 }
