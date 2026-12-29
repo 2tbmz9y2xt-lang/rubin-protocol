@@ -492,6 +492,7 @@ func TestCanonicalImageEvidenceImport(t *testing.T) {
 }
 
 func TestCanonicalImageEvidenceShapes(t *testing.T) {
+	t.Run("causeChain", checkImageCauseChain)
 	t.Run("missingValueAndInvalidGeneration", func(t *testing.T) {
 		f := newImageFixture(t, true)
 		expected := imageFacts(true)
@@ -519,6 +520,44 @@ func TestCanonicalImageEvidenceShapes(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func checkImageCauseChain(t *testing.T) {
+	native := &canonicalStoreIntegrityError{}
+	var typedNil *canonicalStoreIntegrityError
+	single := errors.Join(native)
+	multiple := errors.Join(native, consensus.ImageRegistryMissing)
+	for _, tc := range []struct {
+		name  string
+		cause error
+		valid bool
+	}{
+		{"leaf", native, true},
+		{"singleJoin", single, true},
+		{"wrappedSingleJoin", fmt.Errorf("observation: %w", single), true},
+		{"emptyGroup", &atomicWriteError{}, false},
+		{"multiple", multiple, false},
+		{"wrappedMultiple", fmt.Errorf("observation: %w", multiple), false},
+		{"joinedMultiple", errors.Join(multiple), false},
+		{"wrappedTypedNil", &canonicalStoreIntegrityError{cause: typedNil}, false},
+		{"joinedTypedNil", errors.Join(typedNil), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newImageFixture(t, true)
+			f.result = consensus.CanonicalImageResult{Kind: "STORE_INTEGRITY", Cause: tc.cause}
+			got := f.capture(t, imageFacts(true))
+			f.retry(t)
+			if !tc.valid {
+				requireImageLocal(t, got)
+				return
+			}
+			requireImageRefusal(t, got, "STORE_INTEGRITY", tc.cause)
+			var lower *canonicalStoreIntegrityError
+			if !errors.As(got.Cause, &lower) || lower != native {
+				t.Fatal("image failure changed the underlying cause")
+			}
+		})
 	}
 }
 

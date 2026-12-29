@@ -1,6 +1,7 @@
 package node
 
 import (
+	"errors"
 	"reflect"
 
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus"
@@ -29,11 +30,30 @@ func (s *ChainState) captureCanonicalImage(expected consensus.CanonicalImageFact
 			return matchImageExpectation(checked, expected)
 		}
 	case consensus.CanonicalImageUnavailable, consensus.CanonicalImageStoreIntegrity, consensus.CanonicalImageLocalInvariant:
-		if got.Value == nil && imageCausePresent(got.Cause) {
+		if got.Value == nil && singleImageCause(got.Cause) {
 			return got
 		}
 	}
 	return consensus.CanonicalImageResult{Kind: consensus.CanonicalImageLocalInvariant, Cause: consensus.ImageInvalidCarrier}
+}
+
+// singleImageCause follows the package-owned chain without accepting a fork or a nil child.
+func singleImageCause(cause error) bool {
+	for imageCausePresent(cause) {
+		if group, ok := any(cause).(interface{ Unwrap() []error }); ok {
+			parts := group.Unwrap()
+			if len(parts) != 1 {
+				return false
+			}
+			cause = parts[0]
+			continue
+		}
+		cause = errors.Unwrap(cause)
+		if cause == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // imageCausePresent rejects nil error values without invoking their methods.
