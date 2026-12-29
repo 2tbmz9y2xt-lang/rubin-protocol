@@ -44,19 +44,28 @@ func TestPairFirstSelectionV1(t *testing.T) {
 	t.Run("single_context_decision", testFirstContextDecision)
 }
 
+// distinctID returns 32 consecutive byte values that start at first.
+func distinctID(first byte) [32]byte {
+	var id [32]byte
+	for i := range id {
+		id[i] = first + byte(i)
+	}
+	return id
+}
+
 // controlledIdentity differs from the shared fixture in installation, chain, genesis and root.
 func controlledIdentity() IdentityV1 {
 	id := identity()
-	id.InstallationID = [32]byte{0: 0xa1, 31: 0x01}
-	id.ChainID = [32]byte{0: 0xb2, 31: 0x02}
-	id.GenesisHash = [32]byte{0: 0xc3, 31: 0x03}
+	id.InstallationID = distinctID(0x01)
+	id.ChainID = distinctID(0x21)
+	id.GenesisHash = distinctID(0x41)
 	id.DatabaseRoot = "/private/controlled"
 	return id
 }
 
 func initialPair() PairBindingV1 {
 	return PairBindingV1{
-		Database:          DatabaseLocationV1{Form: 2, Location: "data", DatabaseID: [32]byte{0: 0xd4, 31: 0x04}},
+		Database:          DatabaseLocationV1{Form: 2, Location: "data", DatabaseID: distinctID(0x61)},
 		CurrentGeneration: 1, LagGeneration: 2, AuthoritySequence: 5,
 	}
 }
@@ -198,6 +207,15 @@ func wantNoStore(t *testing.T, s *Store, err error, code string) *ErrorV1 {
 	return wantNilStore(t, s, err, "open", code)
 }
 
+// wantRetained compares operation, code and ordered causes of an error after a later call.
+func wantRetained(t *testing.T, e *ErrorV1, op, code string, causes ...error) {
+	t.Helper()
+	if e.Operation != op || e.Code != code {
+		t.Fatalf("retained error is %s/%s, want %s/%s", e.Operation, e.Code, op, code)
+	}
+	wantCauses(t, e, causes...)
+}
+
 // wantDirectoryBusy requires an independent open of the store directory to find it owned.
 func wantDirectoryBusy(t *testing.T, s *Store) {
 	t.Helper()
@@ -223,15 +241,15 @@ func testFirstPublication(t *testing.T) {
 		location   DatabaseLocationV1
 		stamp      uint64
 	}{
-		{"relative_basename", "/private/controlled", DatabaseLocationV1{2, "data", [32]byte{7}}, 5},
-		{"relative_basename_wide_stamp", "/private/controlled", DatabaseLocationV1{2, "data", [32]byte{7}}, 1<<32 + 5},
-		{"absolute_path", "/private/controlled", DatabaseLocationV1{1, "/native/first", [32]byte{0: 8, 31: 9}}, 0},
-		{"relative_basename_full_stamp", "/private/controlled", DatabaseLocationV1{2, "data", [32]byte{7}}, distinctBytes},
-		{"absolute_path_full_stamp", "/private/controlled", DatabaseLocationV1{1, "/native/first", [32]byte{0: 8, 31: 9}}, distinctBytes},
-		{"mixed_case_basename", "/private/controlled", DatabaseLocationV1{2, "DaTa", [32]byte{7}}, 5},
-		{"mixed_case_path", "/private/controlled", DatabaseLocationV1{1, "/Native/FirsT", [32]byte{0: 8, 31: 9}}, 0},
-		{"maximum_root_and_path", longRoot, DatabaseLocationV1{1, "/" + strings.Repeat("p", 767), [32]byte{0: 10, 31: 11}}, ^uint64(0)},
-		{"maximum_root_and_basename", longRoot, DatabaseLocationV1{2, strings.Repeat("b", 255), [32]byte{0: 12, 31: 13}}, 5},
+		{"relative_basename", "/private/controlled", DatabaseLocationV1{2, "data", distinctID(0x61)}, 5},
+		{"relative_basename_wide_stamp", "/private/controlled", DatabaseLocationV1{2, "data", distinctID(0x61)}, 1<<32 + 5},
+		{"absolute_path", "/private/controlled", DatabaseLocationV1{1, "/native/first", distinctID(0x81)}, 0},
+		{"relative_basename_full_stamp", "/private/controlled", DatabaseLocationV1{2, "data", distinctID(0x61)}, distinctBytes},
+		{"absolute_path_full_stamp", "/private/controlled", DatabaseLocationV1{1, "/native/first", distinctID(0x81)}, distinctBytes},
+		{"mixed_case_basename", "/private/controlled", DatabaseLocationV1{2, "DaTa", distinctID(0x61)}, 5},
+		{"mixed_case_path", "/private/controlled", DatabaseLocationV1{1, "/Native/FirsT", distinctID(0x81)}, 0},
+		{"maximum_root_and_path", longRoot, DatabaseLocationV1{1, "/" + strings.Repeat("p", 767), distinctID(0xa1)}, ^uint64(0)},
+		{"maximum_root_and_basename", longRoot, DatabaseLocationV1{2, strings.Repeat("b", 255), distinctID(0xc1)}, 5},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			id := controlledIdentity()
@@ -534,7 +552,7 @@ func testFirstBlockedByDamage(t *testing.T) {
 	n := len(o.events)
 	r, err = selectInitial(s)
 	wantRefusal(t, r, err, "unresolved", ResultV1{2, 2, true}, original)
-	wantCauses(t, original, cause)
+	wantRetained(t, original, "damage", "postcommit_new", cause)
 	wantShapeFirst(t, s)
 	wantEvents(t, o, n)
 	wantDirectoryBusy(t, s)
@@ -565,6 +583,7 @@ func testFirstIdentity(t *testing.T) {
 		{"genesis", func(id *IdentityV1) { id.GenesisHash[1] = 1 }},
 		{"root", func(id *IdentityV1) { id.DatabaseRoot = "/private/other" }},
 		{"root_case", func(id *IdentityV1) { id.DatabaseRoot = "/private/Controlled" }},
+		{"root_shorter", func(id *IdentityV1) { id.DatabaseRoot = "/private" }},
 		{"root_longer", func(id *IdentityV1) { id.DatabaseRoot += "2" }},
 	} {
 		t.Run(row.name, func(t *testing.T) {
@@ -857,11 +876,11 @@ func checkFirstLatched(t *testing.T, row latchedRow, next string) {
 	if next == "select" {
 		r, err = selectInitial(s)
 		wantRefusal(t, r, err, "unresolved", row.result, e)
-		wantCauses(t, e, want...)
+		wantRetained(t, e, "select_first", row.code, want...)
 		wantEvents(t, o, n)
 	}
 	checkBlockedNext(t, s, o, e, row.result, none, chosen)
-	wantCauses(t, e, want...)
+	wantRetained(t, e, "select_first", row.code, want...)
 	wantDirectoryBusy(t, s)
 	if o.count("ack") != 0 || o.count("open:outer-control") != 0 {
 		t.Fatal("latched selection acknowledged or read back control")
@@ -924,7 +943,7 @@ func testFirstLostAcknowledgement(t *testing.T) {
 		n := len(o.events)
 		r, err := selectInitial(s)
 		wantRefusal(t, r, err, "unresolved", ResultV1{3, 0, true}, original)
-		wantCauses(t, original, lost)
+		wantRetained(t, original, "select_first", "unresolved", lost)
 		wantEvents(t, o, n)
 		wantOnePublication(t, o, dir)
 	})
@@ -969,9 +988,9 @@ func checkFirstRecovery(t *testing.T, readable bool) {
 	}
 	r, err = selectInitial(s)
 	wantRefusal(t, r, err, "unresolved", result, retained)
-	wantCauses(t, original, lost)
+	wantRetained(t, original, "select_first", "unresolved", lost)
 	if !readable {
-		wantCauses(t, retained, original, refused)
+		wantRetained(t, retained, "recover", "unreadable", original, refused)
 	}
 	r, err = s.RecoverV1()
 	e = wantLocal(t, r, err, "recover", "unresolved", result)
@@ -1015,7 +1034,7 @@ func testFirstRecoveryAfterRefusal(t *testing.T) {
 			})
 			release()
 			wantRefusal(t, r, err, row.code, row.result, cause)
-			wantCauses(t, original, lost)
+			wantRetained(t, original, "select_first", "unresolved", lost)
 			wantEvents(t, o, n)
 			r, err = s.RecoverV1()
 			e := wantLocal(t, r, err, "recover", "postcommit_new", ResultV1{2, 1, true})
@@ -1074,8 +1093,8 @@ type lockProbe struct {
 	observation error
 }
 
-// testFirstDirectoryLock opens the directory independently at the scratch write, at the
-// acknowledgement and after the selection.
+// testFirstDirectoryLock opens the directory independently and observes the selecting store at the
+// scratch write, at the acknowledgement and after the selection.
 func testFirstDirectoryLock(t *testing.T) {
 	s, o, dir := created(t, controlledIdentity())
 	var probes []lockProbe
@@ -1115,6 +1134,9 @@ func testFirstDirectoryLock(t *testing.T) {
 		}
 	}
 	require(t, probes[2].observation)
+	if !reflect.DeepEqual(probes[2].record, firstSelected(controlledIdentity(), initialPair())) {
+		t.Fatalf("observation after the selection: %+v", probes[2].record)
+	}
 	wantOnePublication(t, o, dir)
 	wantReopened(t, s, dir, firstSelected(controlledIdentity(), initialPair()))
 	if o.releases != 1 {
@@ -1348,7 +1370,7 @@ func checkContextDecision(t *testing.T, s *Store, o *observedFS, row decisionRow
 	r, err = joinSelection(t, release, func() (ResultV1, error) { return selectInitial(s) })
 	_ = wantOutcome(t, r, err, row.next)
 	if row.next.code == "unresolved" {
-		wantCauses(t, retained, injected)
+		wantRetained(t, retained, "select_first", row.first.code, injected)
 	}
 	if row.first.code == "busy" {
 		release()
