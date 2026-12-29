@@ -295,12 +295,16 @@ func TestImageCompleteTargetStoredRecord(t *testing.T) {
 	logicalMDBXAssert(t, pinErr == nil && pinHdr.UtxoRoot == w.entries.root, "pin 15000 root match: %v", pinErr)
 	pin100Hdr, pin100Err := ParseInitial148HeaderBytes(w.facts[100].RawHeader[:])
 	logicalMDBXAssert(t, pin100Err == nil && pin100Hdr.UtxoRoot == w.entries.root, "pin 100 root match: %v", pin100Err)
+	tipHdr, tipErr := ParseInitial148HeaderBytes(w.facts[15_840].RawHeader[:])
+	logicalMDBXAssert(t, tipErr == nil && tipHdr.UtxoRoot != [32]byte{}, "tip 15840 root parse or nonzero: %v", tipErr)
 	work999 := imageCompleteWork40FromUint64(999)
 	work15999 := imageCompleteWork40FromUint64(15_999)
 	logicalMDBXAssert(t, w.facts[720].CumulativeChainwork != work999 && w.facts[15_000].CumulativeChainwork != work15999, "distinct unchecked work preconditions failed")
 	work15842 := imageCompleteWork40FromUint64(15_842)
 	work21602 := imageCompleteWork40FromUint64(21_602)
 	work15840 := imageCompleteWork40FromUint64(15_840)
+	work16561 := imageCompleteWork40FromUint64(16_561)
+	work30961 := imageCompleteWork40FromUint64(30_961)
 	height15839 := uint64(15_839)
 	targetHeightWorkEdit := func(in *ImageSourceIntentV1) {
 		in.Target.TipHeight = 15_841
@@ -535,6 +539,67 @@ func TestImageCompleteTargetStoredRecord(t *testing.T) {
 			},
 			failHeight:  &height15839,
 			wantLookups: []uint64{100}, wantVerdict: imageCompleteTargetWrong,
+		},
+		{
+			name: "base_hash_at_tip_matching_root_is_local", pinHeight: 100, validateEdit: true,
+			editIntent: func(in *ImageSourceIntentV1) {
+				in.Base.Height = 15_840
+				in.Base.BlockHash = w.facts[15_840].Hash
+				in.Base.UTXORoot = tipHdr.UtxoRoot
+				in.Target.TipHeight = 30_960
+				in.Target.TipHash = targetFlipBit(w.facts[15_840].Hash)
+				in.Target.CumulativeChainwork = work30961
+			},
+			wantLookups: []uint64{100, 15_839, 15_840}, wantVerdict: imageCompleteTargetLocal,
+		},
+		{
+			name: "base_hash_at_tip_wrong_root_disproves", pinHeight: 100, validateEdit: true,
+			editIntent: func(in *ImageSourceIntentV1) {
+				in.Base.Height = 15_840
+				in.Base.BlockHash = w.facts[15_840].Hash
+				in.Base.UTXORoot = targetFlipBit(tipHdr.UtxoRoot)
+				in.Target.TipHeight = 30_960
+				in.Target.TipHash = targetFlipBit(w.facts[15_840].Hash)
+				in.Target.CumulativeChainwork = work30961
+			},
+			wantLookups: []uint64{100, 15_839, 15_840}, wantVerdict: imageCompleteTargetWrong,
+		},
+		{
+			name: "base_hash_at_tip_wrong_height_disproves", pinHeight: 100, validateEdit: true,
+			editIntent: func(in *ImageSourceIntentV1) {
+				in.Base.Height = 1_440
+				in.Base.BlockHash = w.facts[15_840].Hash
+				in.Base.UTXORoot = tipHdr.UtxoRoot
+				in.Target.TipHeight = 16_560
+				in.Target.TipHash = targetFlipBit(w.facts[15_840].Hash)
+				in.Target.CumulativeChainwork = work16561
+			},
+			wantLookups: []uint64{100, 15_839, 15_840}, wantVerdict: imageCompleteTargetWrong,
+		},
+		{
+			name: "pair_higher_in_pin_above_base_disproves_early", pinHeight: 15_000, validateEdit: true,
+			editIntent: func(in *ImageSourceIntentV1) {
+				in.Base.BlockHash = targetFlipBit(w.facts[720].Hash)
+				in.Target.TipHash = targetFlipBit(w.facts[15_840].Hash)
+			},
+			failHeight:  &height15839,
+			wantLookups: []uint64{15_000}, wantVerdict: imageCompleteTargetWrong,
+		},
+		{
+			name: "lower_mismatch_without_higher_bound_hash_is_local", pinHeight: 100, validateEdit: true,
+			editIntent: func(in *ImageSourceIntentV1) {
+				in.Base.BlockHash = targetFlipBit(w.facts[720].Hash)
+				in.Target.TipHash = targetFlipBit(w.facts[15_840].Hash)
+			},
+			wantLookups: []uint64{100, 15_839, 15_840}, wantVerdict: imageCompleteTargetLocal,
+		},
+		{
+			name: "target_hash_at_base_wrong_height_disproves_without_lookup", pinHeight: 100, validateEdit: true,
+			editIntent: func(in *ImageSourceIntentV1) {
+				in.Base.BlockHash = targetFlipBit(w.facts[720].Hash)
+				in.Target.TipHash = w.facts[720].Hash
+			},
+			failLookups: true, wantLookups: nil, wantVerdict: imageCompleteTargetWrong,
 		},
 	}
 	for _, tc := range cases {
