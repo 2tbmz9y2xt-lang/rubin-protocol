@@ -22,7 +22,7 @@ func TestPairFirstSelectionV1(t *testing.T) {
 	t.Run("repeat", testFirstRepeat)
 	t.Run("shape", testFirstShape)
 	t.Run("shape_before_cancellation", testFirstShapePriority)
-	t.Run("shape_without_context", testFirstShapeWithoutContext)
+	t.Run("shape_before_context_call", testFirstShapeBeforeContextCall)
 	t.Run("codec_generations", testFirstCodecGenerations)
 	t.Run("recoverable_admission", testFirstRecoverableAdmission)
 	t.Run("closed_admission", testFirstClosedAdmission)
@@ -373,9 +373,9 @@ func testFirstShapePriority(t *testing.T) {
 	}
 }
 
-// testFirstShapeWithoutContext refuses each priority shape before a context call, with a free and
-// a held mutex.
-func testFirstShapeWithoutContext(t *testing.T) {
+// testFirstShapeBeforeContextCall refuses the priority shapes before a context call, with a free
+// and a held mutex, and then selects on the same owner.
+func testFirstShapeBeforeContextCall(t *testing.T) {
 	for _, row := range priorityShapeRows() {
 		t.Run(row.name, func(t *testing.T) {
 			s, o, _ := created(t, controlledIdentity())
@@ -395,6 +395,10 @@ func testFirstShapeWithoutContext(t *testing.T) {
 			wantRefusal(t, r, err, "precommit", ResultV1{}, context.Canceled)
 			wantInspections(t, ended, "Err")
 			wantEvents(t, o, 0)
+			wantRecord(t, s, unselected(controlledIdentity()))
+			r, err = selectInitial(s)
+			wantResult(t, r, err, ResultV1{2, 1, false}, "valid request after held mutex and cancellation")
+			wantRecord(t, s, firstSelected(controlledIdentity(), initialPair()))
 		})
 	}
 }
@@ -636,6 +640,8 @@ func testFirstDamagedImagePriority(t *testing.T) {
 	})
 }
 
+// testFirstCleanWriteFailure keeps the recorder of the failed attempt through a retry on the same
+// owner, so the files of both attempts stay counted. A reopened owner gets its own recorder.
 func testFirstCleanWriteFailure(t *testing.T) {
 	for _, next := range []string{"retry", "reopen"} {
 		t.Run(next, func(t *testing.T) {
@@ -645,19 +651,22 @@ func testFirstCleanWriteFailure(t *testing.T) {
 			r, err := selectInitial(s)
 			wantCauses(t, wantDirect(t, r, err, "precommit", ResultV1{1, 0, false}), cause)
 			wantControlEffects(t, o, 0, 0)
-			wantConsumed(t, o)
-			wantLeaf(t, dir, "outer-control.pending", false)
-			owner := s
+			owner, second := s, o
 			if next == "retry" {
 				wantRecord(t, s, unselected(controlledIdentity()))
 			} else {
 				owner = wantReopened(t, s, dir, unselected(controlledIdentity()))
+				second = installFaults(t, owner)
 			}
-			o = installFaults(t, owner)
+			wantConsumed(t, o)
+			wantLeaf(t, dir, "outer-control.pending", false)
+			o.faults = nil
+			o.resetCounts()
 			r, err = selectInitial(owner)
 			wantResult(t, r, err, ResultV1{2, 1, false}, "selection after clean write failure")
 			wantRecord(t, owner, firstSelected(controlledIdentity(), initialPair()))
-			wantOnePublication(t, o, dir)
+			wantOnePublication(t, second, dir)
+			wantConsumed(t, o)
 		})
 	}
 }
@@ -985,8 +994,9 @@ func testFirstDirectoryLock(t *testing.T) {
 	}
 }
 
-// expiringContext ends a real context at its first inspection, after taking that answer. It
-// records the names of its called context methods in order. Its deadline has always passed.
+// expiringContext records the names of its called context methods in order and ends a real
+// context at the first call. Err takes its answer before that end. Done and Value take theirs
+// after it. Deadline returns a fixed past time.
 type expiringContext struct {
 	parent context.Context
 	cancel context.CancelFunc
@@ -1178,8 +1188,8 @@ func testFirstContextDecision(t *testing.T) {
 	}
 }
 
-// checkContextDecision takes the original error of an owner that is already blocked and holds
-// the owner mutex through both calls of a busy row.
+// checkContextDecision takes the original error of an owner that is already blocked. It holds
+// the owner mutex through both calls of a busy row and then selects on the released owner.
 func checkContextDecision(t *testing.T, s *Store, o *observedFS, row decisionRow, retained *ErrorV1) {
 	t.Helper()
 	ctx, id := newExpiringContext(), controlledIdentity()
@@ -1204,4 +1214,10 @@ func checkContextDecision(t *testing.T, s *Store, o *observedFS, row decisionRow
 	}
 	r, err = joinSelection(t, release, func() (ResultV1, error) { return selectInitial(s) })
 	_ = wantOutcome(t, r, err, row.next)
+	if row.first.code == "busy" {
+		release()
+		r, err = selectInitial(s)
+		wantResult(t, r, err, ResultV1{2, 1, false}, "selection after released holder")
+		wantRecord(t, s, firstSelected(controlledIdentity(), initialPair()))
+	}
 }
