@@ -1298,17 +1298,24 @@ func TestCanonicalImageEvidenceImported(t *testing.T) {
 	ref := owner.Binding.Assurance.Import
 	original := *ref
 	logicalMDBXAssert(t, original.EvidenceID == want.Import.EvidenceID, "import evidence ID %x", original.EvidenceID)
-	var retained CanonicalImageResult
-	fgImageView(t, w, owner, 1, func(r *mdbx.Reader, pair fgImagePair) {
-		changed, other := owner, original
-		other.EvidenceID[0] ^= 1
-		changed.Binding.Assurance.Import = &other
+	evidence, database, generations, role := original, original, original, original
+	evidence.EvidenceID[0] ^= 1
+	database.OriginalDatabaseID[0] = 5
+	generations.OriginalCurrentID, generations.OriginalLagID = 9, 10
+	role.OriginalRole = 2
+	variants := [...]mdbx.TreeImportReferenceV1{evidence, database, generations, role}
+	var retained [len(variants)]CanonicalImageResult
+	fgImageView(t, w, owner, uint64(len(variants)), func(r *mdbx.Reader, pair fgImagePair) {
 		caps := fgImageCaps(t)
-		refused, probe, probeErr := fgImageProbe(w, r, pair.complete, changed, caps)
-		retained = fgImageRead(t, w, r, pair.complete, owner, caps, 1)
-		requireImageRequests(t, refused, probe, probeErr, 0)
-		requireImageFailure(t, refused, "STORE_INTEGRITY", CanonicalImageError("canonical image identity mismatch"))
-		requireImagePresent(t, retained, want)
+		for i := range variants {
+			changed := owner
+			changed.Binding.Assurance.Import = &variants[i]
+			refused, probe, probeErr := fgImageProbe(w, r, pair.complete, changed, caps)
+			retained[i] = fgImageRead(t, w, r, pair.complete, owner, caps, 1)
+			requireImageRequests(t, refused, probe, probeErr, 0)
+			requireImageFailure(t, refused, "STORE_INTEGRITY", CanonicalImageError("canonical image identity mismatch"))
+			requireImagePresent(t, retained[i], want)
+		}
 		pair.complete.Current.Binding.Assurance.Import.EvidenceID[0] ^= 1
 	})
 	ref.EvidenceID[0] ^= 1
@@ -1317,7 +1324,9 @@ func TestCanonicalImageEvidenceImported(t *testing.T) {
 	fgImageView(t, w, owner, 1, func(r *mdbx.Reader, pair fgImagePair) {
 		fresh = fgImageRead(t, w, r, pair.complete, owner, fgImageCaps(t), 1)
 	})
-	requireImagePresent(t, retained, want)
+	for _, got := range retained {
+		requireImagePresent(t, got, want)
+	}
 	requireImagePresent(t, fresh, want)
 }
 
@@ -1345,6 +1354,10 @@ func TestCanonicalImageEvidenceSelection(t *testing.T) {
 		{"assurance", func(c *CanonicalImageContext) { c.Binding.Assurance.Kind = 2 }},
 		{"bytes", func(c *CanonicalImageContext) { c.Totals.LogicalStateBytes++ }},
 		{"count", func(c *CanonicalImageContext) { c.Totals.UTXOCount++ }},
+		{"lowerBytes", func(c *CanonicalImageContext) { c.Totals.LogicalStateBytes = 88 }},
+		{"lowerCount", func(c *CanonicalImageContext) { c.Totals.UTXOCount = 0 }},
+		{"highBytes", func(c *CanonicalImageContext) { c.Totals.LogicalStateBytes = 4294967385 }},
+		{"highCount", func(c *CanonicalImageContext) { c.Totals.UTXOCount = 4294967297 }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1360,7 +1373,7 @@ func TestCanonicalImageEvidenceSelection(t *testing.T) {
 				switch tc.name {
 				case "registryBeforeLag", "registryBeforeDatabase":
 					caps, kind, cause = nil, "UNAVAILABLE", "canonical image registry missing"
-				case "bytes", "count":
+				case "bytes", "count", "lowerBytes", "lowerCount", "highBytes", "highCount":
 					cause = "canonical image counter mismatch"
 				}
 				got, probe, err := fgImageProbe(w, r, pair.complete, changed, caps)
@@ -1562,6 +1575,9 @@ func TestCanonicalImageEvidenceDamage(t *testing.T) {
 		{name: "excessCount", row: mdbx.LogicalCounterValue(86545430, 1545455), cause: CanonicalImageError("canonical image counter mismatch")},
 		{name: "count", row: mdbx.LogicalCounterValue(89, 2), cause: CanonicalImageError("canonical image counter mismatch")},
 		{name: "total", row: mdbx.LogicalCounterValue(90, 1), cause: CanonicalImageError("canonical image counter mismatch")},
+		{name: "lowerBytes", row: mdbx.LogicalCounterValue(88, 1), cause: CanonicalImageError("canonical image counter mismatch")},
+		{name: "highBytes", row: mdbx.LogicalCounterValue(4294967385, 1), cause: CanonicalImageError("canonical image counter mismatch")},
+		{name: "highCount", row: mdbx.LogicalCounterValue(89, 4294967297), cause: CanonicalImageError("canonical image counter mismatch")},
 		{name: "io", class: "IO", code: 5},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

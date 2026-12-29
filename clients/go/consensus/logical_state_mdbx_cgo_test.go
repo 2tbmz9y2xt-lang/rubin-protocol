@@ -3512,6 +3512,10 @@ func TestCanonicalImageEvidenceEnvelope(t *testing.T) {
 		read := logicalStateCounterRead{kind: logicalStateCountersPresent, counters: logicalStateCounters{bytes: 224, entries: 4}}
 		got := canonicalCounterResult(read, owner, registry)
 		requireImagePresent(t, got, CanonicalImageEvidence{CanonicalImageFacts: f, NextHeight: 1})
+		read.counters.entries = 3
+		got = canonicalCounterResult(read, owner, registry)
+		requireImageFailure(t, got, "STORE_INTEGRITY", CanonicalImageError("canonical image counter mismatch"))
+		read.counters.entries = 4
 		read.counters.bytes, owner.Totals.LogicalStateBytes = 223, 223
 		got = canonicalCounterResult(read, owner, registry)
 		requireImageFailure(t, got, "STORE_INTEGRITY", CanonicalImageError("canonical image counter mismatch"))
