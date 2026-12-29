@@ -22,6 +22,7 @@ import (
 	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -3440,7 +3441,16 @@ func assignmentImportName(imported *ast.ImportSpec) string {
 	if imported.Name != nil {
 		return imported.Name.Name
 	}
-	return filepath.Base(strings.Trim(imported.Path.Value, "\""))
+	return filepath.Base(importPath(imported))
+}
+
+// importPath decodes the path of an import in either quote form, or returns the empty path for an invalid one.
+func importPath(imported *ast.ImportSpec) string {
+	path, err := strconv.Unquote(imported.Path.Value)
+	if err != nil {
+		return ""
+	}
+	return path
 }
 
 func (proof assignmentTypeProof) copiedValue(expression ast.Expr, owner *ast.File, seen map[*ast.TypeSpec]bool) bool {
@@ -3633,10 +3643,10 @@ func specificationNames(names map[string]bool, specifications []ast.Spec) {
 
 // readOperands returns the operands that node only reads: arguments of a reading call, an element, the operand of a range
 // clause that assigns no protected field, and a value assigned to the blank name.
-func readOperands(file *ast.File, declared map[string]bool, node ast.Node) []ast.Expr {
+func readOperands(types map[string]*ast.TypeSpec, file *ast.File, declared map[string]bool, node ast.Node) []ast.Expr {
 	switch value := node.(type) {
 	case *ast.CallExpr:
-		return readArguments(file, declared, value)
+		return readArguments(types, file, declared, value)
 	case *ast.IndexExpr:
 		return []ast.Expr{value}
 	case *ast.RangeStmt:
@@ -3666,8 +3676,12 @@ func blankValues[N ast.Expr](names []N, values []ast.Expr) []ast.Expr {
 }
 
 // readArguments returns the arguments of call that it only reads: those of len, cap, string and of Equal, Compare and Clone of
-// bytes, and the source of copy and of append with an ellipsis. A hidden builtin or package name has none.
-func readArguments(file *ast.File, declared map[string]bool, call *ast.CallExpr) []ast.Expr {
+// bytes, the source of copy and of append with an ellipsis, and the operand of a conversion to an array, which copies the
+// elements. A hidden builtin or package name has none.
+func readArguments(types map[string]*ast.TypeSpec, file *ast.File, declared map[string]bool, call *ast.CallExpr) []ast.Expr {
+	if arrayType(types, call.Fun) {
+		return call.Args
+	}
 	switch function := ast.Unparen(call.Fun).(type) {
 	case *ast.Ident:
 		if function.Obj == nil && !declared[function.Name] {
@@ -3679,6 +3693,22 @@ func readArguments(file *ast.File, declared map[string]bool, call *ast.CallExpr)
 		}
 	}
 	return nil
+}
+
+// arrayType reports whether expression is an array type or a type name for one. A slice and a pointer to an array are none.
+func arrayType(types map[string]*ast.TypeSpec, expression ast.Expr) bool {
+	current := scopedType{expression: expression}
+	for range 1000 {
+		current.expression = ast.Unparen(current.expression)
+		switch value := current.expression.(type) {
+		case *ast.ArrayType:
+			return value.Len != nil
+		case *ast.StarExpr, nil:
+			return false
+		}
+		current = typeStep(types, current)
+	}
+	return false
 }
 
 func builtinReads(name string, call *ast.CallExpr) []ast.Expr {
@@ -3695,7 +3725,7 @@ func builtinReads(name string, call *ast.CallExpr) []ast.Expr {
 func importedPackage(file *ast.File, expression ast.Expr, path string) bool {
 	name, ok := ast.Unparen(expression).(*ast.Ident)
 	return ok && name.Obj == nil && slices.ContainsFunc(file.Imports, func(imported *ast.ImportSpec) bool {
-		return strings.Trim(imported.Path.Value, "\"`") == path && assignmentImportName(imported) == name.Name
+		return importPath(imported) == path && assignmentImportName(imported) == name.Name
 	})
 }
 
@@ -3742,11 +3772,11 @@ func markElements(marked map[ast.Node]bool, target ast.Expr) {
 
 // readSlices marks the slice expressions in file that are read operands or whose element is one, with the slices that they
 // slice again. An element that is a write target is no read.
-func readSlices(file *ast.File, declared map[string]bool) map[ast.Node]bool {
+func readSlices(types map[string]*ast.TypeSpec, file *ast.File, declared map[string]bool) map[ast.Node]bool {
 	reads, written := map[ast.Node]bool{}, map[ast.Node]bool{}
 	var operands []ast.Expr
 	ast.Inspect(file, func(node ast.Node) bool {
-		operands = append(operands, readOperands(file, declared, node)...)
+		operands = append(operands, readOperands(types, file, declared, node)...)
 		for _, target := range writeTargets(node) {
 			markElements(written, target)
 		}
@@ -3766,6 +3796,17 @@ func readSlices(file *ast.File, declared map[string]bool) map[ast.Node]bool {
 	return reads
 }
 
+// formatMutator reports whether node selects a method of atomic.Uint32 that changes the value, on a field named format. A call
+// and a method value both select it; Load does not count.
+func formatMutator(node ast.Node) bool {
+	selected, ok := node.(*ast.SelectorExpr)
+	if !ok || !slices.Contains([]string{"Store", "Swap", "CompareAndSwap", "Add", "And", "Or"}, selected.Sel.Name) {
+		return false
+	}
+	owner, ok := ast.Unparen(selected.X).(*ast.SelectorExpr)
+	return ok && owner.Sel.Name == "format"
+}
+
 // protectedSlice reports whether node slices a protected field outside reads. An assignment, a return, the destination of a
 // copy and an argument of another call count, because a write through the slice can follow.
 func protectedSlice(reads map[ast.Node]bool, node ast.Node) bool {
@@ -3775,10 +3816,11 @@ func protectedSlice(reads map[ast.Node]bool, node ast.Node) bool {
 
 // protectedSlices lists filename:declaration:text for the slices of protected fields in file that are no read, in source order.
 // Reads are the operands of len, cap, string, bytes.Equal, bytes.Compare and bytes.Clone, the source of copy and of append with
-// an ellipsis, a range operand, a value for the blank name and an element that is no write target.
-func protectedSlices(fset *token.FileSet, filename string, file *ast.File, source []byte, declared map[string]bool) []string {
+// an ellipsis, the operand of a conversion to an array, a range operand, a value for the blank name and an element that is no
+// write target.
+func protectedSlices(types map[string]*ast.TypeSpec, fset *token.FileSet, filename string, file *ast.File, source []byte, declared map[string]bool) []string {
 	var found []string
-	reads := readSlices(file, declared)
+	reads := readSlices(types, file, declared)
 	visitDeclarations(file, func(fn *ast.FuncDecl, node ast.Node) {
 		if protectedSlice(reads, node) {
 			found = append(found, filename+":"+fn.Name.Name+":"+string(source[fset.Position(node.Pos()).Offset:fset.Position(node.End()).Offset]))
@@ -4620,23 +4662,14 @@ func TestNoPackageLocalEnvironmentEntrypointCaller(t *testing.T) {
 	}
 	var formatCalls, formatMethods []string
 	for _, filename := range names {
-		for _, declaration := range files[filename].Decls {
-			fn, ok := declaration.(*ast.FuncDecl)
-			if !ok {
-				continue
+		visitDeclarations(files[filename], func(fn *ast.FuncDecl, node ast.Node) {
+			if formatMutator(node) {
+				formatMethods = append(formatMethods, filename+":"+fn.Name.Name)
 			}
-			ast.Inspect(fn.Body, func(node ast.Node) bool {
-				if selected, ok := node.(*ast.SelectorExpr); ok && selected.Sel.Name == "Store" {
-					if owner, ok := ast.Unparen(selected.X).(*ast.SelectorExpr); ok && owner.Sel.Name == "format" {
-						formatMethods = append(formatMethods, filename+":"+fn.Name.Name)
-					}
-				}
-				if call, ok := node.(*ast.CallExpr); ok && (callName(call) == "s.format.Store" || callName(call) == "store.format.Store") {
-					formatCalls = append(formatCalls, filename+":"+fn.Name.Name+":"+compact(call))
-				}
-				return true
-			})
-		}
+			if call, ok := node.(*ast.CallExpr); ok && formatMutator(ast.Unparen(call.Fun)) {
+				formatCalls = append(formatCalls, filename+":"+fn.Name.Name+":"+compact(call))
+			}
+		})
 	}
 	wantFormatCalls := "mdbx_cgo.go:Create:store.format.Store(2)|mdbx_cgo.go:Open:store.format.Store(2)|mdbx_cgo.go:poison:s.format.Store(0)|mdbx_cgo.go:consumeFailure:s.format.Store(0)|mdbx_cgo.go:consume:s.format.Store(0)|mdbx_cgo.go:CreateTreeV1:store.format.Store(3)|mdbx_cgo.go:OpenTreeV1:store.format.Store(3)"
 	wantFormatMethods := "mdbx_cgo.go:Create|mdbx_cgo.go:Open|mdbx_cgo.go:poison|mdbx_cgo.go:consumeFailure|mdbx_cgo.go:consume|mdbx_cgo.go:CreateTreeV1|mdbx_cgo.go:OpenTreeV1"
@@ -4731,7 +4764,7 @@ func TestNoPackageLocalEnvironmentEntrypointCaller(t *testing.T) {
 	var entryUses, fieldSlices []string
 	declared := packageNames(files)
 	for _, filename := range names {
-		fieldSlices = append(fieldSlices, protectedSlices(fset, filename, files[filename], sources[filename], declared)...)
+		fieldSlices = append(fieldSlices, protectedSlices(typeProofs, fset, filename, files[filename], sources[filename], declared)...)
 		entryUses = append(entryUses, treeEntryUses(filename, files[filename])...)
 	}
 	wantFieldSlices := []string{}
@@ -4831,7 +4864,7 @@ func TestTreeInitialPairV1WriterCensus(t *testing.T) {
 type initReachCase struct {
 	name, source string // files of one package, separated by a line of three dashes
 	want         []string
-	reach        string // address, slice or escape of a protected field or object
+	reach        string // address, slice, escape or format change of a protected field or object
 }
 
 // initCompositeCases are composite literals under declared, omitted and local type names.
@@ -4890,7 +4923,24 @@ func initReachCases() []initReachCase {
 		{"parameter of an integer", `func f(x uintptr) { _ = unsafe.Pointer(x) }`, nil, ""},
 		{"renamed import", `package p; import u "unsafe"; type Store struct{}; func f(x *Store) { _ = u.Pointer(x) }`, nil, "escape"},
 		{"type name behind a renamed import", "func f(x *Store) { _ = P(x) }\n---\npackage p; import u \"unsafe\"; type P = u.Pointer", nil, "escape"},
+		{"import in back quotes", "package p; import `unsafe`; type Store struct{}; func f(x *Store) { _ = unsafe.Pointer(x) }", nil, "escape"},
+		{"scalar behind an import in back quotes", "package p; import `unsafe`; func f(x *uint32) { _ = unsafe.Pointer(x) }", nil, ""},
 		{"unsafe of another path", `package p; import "example/unsafe"; type Store struct{}; func f(x *Store) { _ = unsafe.Pointer(x) }`, nil, ""},
+	}
+}
+
+// initFormatCases are uses of the atomic format field.
+func initFormatCases() []initReachCase {
+	return []initReachCase{
+		{"format store", `func f(x *Store) { x.format.Store(3) }`, nil, "format"},
+		{"format swap", `func f(x *Store) { _ = (x.format).Swap(3) }`, nil, "format"},
+		{"format compare and swap", `func f(x *Store) { x.format.CompareAndSwap(2, 3) }`, nil, "format"},
+		{"format add", `func f(x *Store) { x.format.Add(1) }`, nil, "format"},
+		{"format and", `func f(x *Store) { x.format.And(1) }`, nil, "format"},
+		{"format or", `func f(x *Store) { x.format.Or(1) }`, nil, "format"},
+		{"format method value", `var set = func(x *Store) func(uint32) uint32 { return x.format.Swap }`, nil, "format"},
+		{"format load", `func f(x *Store) uint32 { load := x.format.Load; return load() + x.format.Load() }`, nil, ""},
+		{"swap of another field", `func f(x *Store) { x.count.Swap(3) }`, nil, ""},
 	}
 }
 
@@ -4918,6 +4968,11 @@ func initSliceCases() []initReachCase {
 		{"ranged element", `func f(x *Store) { for x.databaseID[:][0] = range 3 {} }`, nil, "slice"},
 		{"assigned part of an element", `func f(x *Store) { x.dbis[:][0].Rank = 1 }`, nil, "slice"},
 		{"method of an element", `func f(x *Store) { x.dbis[:][0].set() }`, nil, "slice"},
+		{"array conversion", `func f(x *Store) [32]byte { return [32]byte(x.databaseID[:]) }`, nil, ""},
+		{"named array conversion", `type id [32]byte; func f(x *Store) id { return id(x.databaseID[:]) }`, nil, ""},
+		{"array pointer conversion", `func f(x *Store) *[32]byte { return (*[32]byte)(x.databaseID[:]) }`, nil, "slice"},
+		{"named array pointer conversion", `type ref *[32]byte; func f(x *Store) ref { return ref(x.databaseID[:]) }`, nil, "slice"},
+		{"slice conversion", `func f(x *Store) []byte { return []byte(x.databaseID[:]) }`, nil, "slice"},
 		{"clone source", `func f(x *Store) []byte { return bytes.Clone(x.databaseID[:]) }`, nil, ""},
 		{"blank assignment", `func f(x *Store) { _ = x.databaseID[:] }`, nil, ""},
 		{"blank declaration", `func f(x *Store) { var _ = (x.databaseID[:]) }`, nil, ""},
@@ -4940,7 +4995,7 @@ func initSliceCases() []initReachCase {
 }
 
 func TestTreeInitialPairV1CompositeCensus(t *testing.T) {
-	for _, row := range slices.Concat(initCompositeCases(), initReachCases(), initSliceCases()) {
+	for _, row := range slices.Concat(initCompositeCases(), initReachCases(), initFormatCases(), initSliceCases()) {
 		t.Run(row.name, func(t *testing.T) {
 			first, second, _ := strings.Cut(row.source, "\n---\n")
 			file, reach := initCensusSource(t, first), ""
@@ -4948,7 +5003,8 @@ func TestTreeInitialPairV1CompositeCensus(t *testing.T) {
 			if second != "" {
 				files["other.go"] = initCensusSource(t, second)
 			}
-			types, reads := packageTypeProofs(files), readSlices(file, packageNames(files))
+			types := packageTypeProofs(files)
+			reads := readSlices(types, file, packageNames(files))
 			got, pointers := protectedComposites(types, file), unsafePointers(files)
 			visitDeclarations(file, func(fn *ast.FuncDecl, node ast.Node) {
 				if protectedAddress(node) {
@@ -4959,6 +5015,9 @@ func TestTreeInitialPairV1CompositeCensus(t *testing.T) {
 				}
 				if pointerEscape(types, pointers, fn, node) {
 					reach += "escape"
+				}
+				if formatMutator(node) {
+					reach += "format"
 				}
 			})
 			if !slices.Equal(got, row.want) || reach != row.reach {
@@ -5087,6 +5146,7 @@ func TestStorageAuthorityV1CodecStoreWriteGuard(t *testing.T) {
 		{"generic field type", `package p; type Box[T any] struct { value T }; type Row struct { box Box[uint64] }; func f(x *Row) { *x = Row{} }`, true},
 		{"promoted field unsupported", `package p; type Value struct{}; type Base struct { value *Value }; type Row struct { Base }; func f(x *Row) { *x.value = Value{} }`, true},
 		{"bound grouped import", `package p; import "unsafe"; type Row struct { key, value unsafe.Pointer }; func f(x *Row) { *x = Row{} }`, false},
+		{"bound import in back quotes", "package p; import `unsafe`; type Row struct { key, value unsafe.Pointer }; func f(x *Row) { *x = Row{} }", false},
 		{"bound import alias", `package p; import native "unsafe"; type Row struct { value native.Pointer }; func f(x *Row) { *x = Row{} }`, false},
 		{"unbound import", `package p; type Row struct { value native.Pointer }; func f(x *Row) { *x = Row{} }`, true},
 		{"blank import unbound", `package p; import _ "unsafe"; type Row struct { value _.Pointer }; func f(x *Row) { *x = Row{} }`, true},

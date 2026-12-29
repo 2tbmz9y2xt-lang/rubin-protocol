@@ -38,6 +38,7 @@ func TestTreeInitialPairV1Fixture(t *testing.T) {
 	t.Run("strict-image", initStrictImage)
 	t.Run("generic-image", initGenericImage)
 	t.Run("strict-counts", initStrictCounts)
+	t.Run("strict-added-rows", initStrictAddedRows)
 	t.Run("plan-beside-held-bytes", initPlanBesideHeld)
 	t.Run("cached-terminal", initCachedTerminal)
 	t.Run("cleanup", initCleanup)
@@ -1115,6 +1116,42 @@ func initStrictCounts(t *testing.T) {
 		return
 	}
 	initStrictImageCase(t, initStrictRow{"", initCrossedChange(3, 0, initLagCounter(), nil), true, 13, 0, 1}, initNextView)
+}
+
+// initStrictAddedRows adds five meta rows after a commit attempt that applied nothing and before the strict read, in a child
+// process built with that step. The store then has the row count of the finished pair and the rows of the empty one.
+func initStrictAddedRows(t *testing.T) {
+	const child = "RUBIN_TEST_INITIAL_STRICT_ROWS"
+	if os.Getenv(child) != "1" {
+		const begin = "begun := C.rubin_mdbx_txn_begin(env, C.MDBX_TXN_RDONLY)"
+		tiNativeOverlayV1(t, child, "func updateNativeReadback(", begin, `for i := range 5 {
+			err := fixtureSeedPrefixRawRow(&Store{env: env, dbis: dbis}, TreeSchemaV1DBIs()[0], []byte{0xf0, byte(i)}, []byte{0x7f})
+			if err != nil {
+				panic(err)
+			}
+		}
+		println("native-result-injected")
+		`+begin)
+		return
+	}
+	s, _, _ := initStore(t, 7)
+	o := reservationOwner(t, specRMin)
+	q := &initQualifier{owner: o}
+	var r initResult
+	evidence, fixtureErr := initDamage(s, o, SelectedDamageCommitOld, []byte{2}, func() { r = initRun(t, s, o, 0, 1, q.run) })
+	r.require(t, CommitTruthUnknown, 3, true)
+	initCommitError(t, r.err, CommitTruthUnknown, false)
+	initTerminalNext(t, s, o, initNextView, CommitTruthUnknown, r.err)
+	initTerminalNext(t, s, o, initNextUpdate, CommitTruthUnknown, r.err)
+	if s.canonicalOwnerVerified {
+		t.Fatal("unknown durable image verified the handle")
+	}
+	initNative(t, evidence, fixtureErr, 1, 1, 1)
+	if evidence.ReadGets != 22 {
+		t.Fatalf("strict reads = %d, want 22", evidence.ReadGets)
+	}
+	q.requireOnce(t, 0)
+	initReleased(t, o)
 }
 
 // initPlanBesideHeld prints the plan members at the return of the planner inside the real method in a child process, on both
