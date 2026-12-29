@@ -1295,6 +1295,7 @@ func fgImageAppliedLag(t *testing.T, w *fgWorld, root mdbx.RootBindingV1, ref md
 func TestCanonicalImageEvidenceLagImport(t *testing.T) {
 	for _, tc := range []fgImageImportCase{
 		{"olderPair", 6, 9, 11, false, true, 7, 8},
+		{"olderPairWithGap", 6, 11, 13, false, true, 7, 8},
 		{"foreignNewer", 7, 8, 10, false, true, 10, 11},
 		{"foreignFirstActive", 7, 3, 5, false, true, 7, 8},
 	} {
