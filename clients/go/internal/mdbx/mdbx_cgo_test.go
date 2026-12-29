@@ -3631,16 +3631,32 @@ func specificationNames(names map[string]bool, specifications []ast.Spec) {
 	}
 }
 
-// readOperands returns the arguments of call that it only reads: those of len, cap, bytes.Equal and bytes.Compare and the
-// source of copy and of append with an ellipsis. A hidden builtin or package name has none.
-func readOperands(file *ast.File, declared map[string]bool, call *ast.CallExpr) []ast.Expr {
+// readOperands returns the operands that node only reads: arguments of a reading call, an element, and the operand of a range
+// clause that assigns no protected field.
+func readOperands(file *ast.File, declared map[string]bool, node ast.Node) []ast.Expr {
+	switch value := node.(type) {
+	case *ast.CallExpr:
+		return readArguments(file, declared, value)
+	case *ast.IndexExpr:
+		return []ast.Expr{value}
+	case *ast.RangeStmt:
+		if !protectedField(value.Key) && !protectedField(value.Value) {
+			return []ast.Expr{value.X}
+		}
+	}
+	return nil
+}
+
+// readArguments returns the arguments of call that it only reads: those of len, cap, string, bytes.Equal and bytes.Compare
+// and the source of copy and of append with an ellipsis. A hidden builtin or package name has none.
+func readArguments(file *ast.File, declared map[string]bool, call *ast.CallExpr) []ast.Expr {
 	switch function := ast.Unparen(call.Fun).(type) {
 	case *ast.Ident:
 		if function.Obj == nil && !declared[function.Name] {
 			return builtinReads(function.Name, call)
 		}
 	case *ast.SelectorExpr:
-		if (function.Sel.Name == "Equal" || function.Sel.Name == "Compare") && bytesPackage(file, function.X) {
+		if (function.Sel.Name == "Equal" || function.Sel.Name == "Compare") && importedPackage(file, function.X, "bytes") {
 			return call.Args
 		}
 	}
@@ -3649,7 +3665,7 @@ func readOperands(file *ast.File, declared map[string]bool, call *ast.CallExpr) 
 
 func builtinReads(name string, call *ast.CallExpr) []ast.Expr {
 	switch {
-	case name == "len" || name == "cap":
+	case name == "len" || name == "cap" || name == "string":
 		return call.Args
 	case name == "copy" && len(call.Args) == 2, name == "append" && call.Ellipsis.IsValid():
 		return call.Args[1:]
@@ -3657,31 +3673,78 @@ func builtinReads(name string, call *ast.CallExpr) []ast.Expr {
 	return nil
 }
 
-// bytesPackage reports whether expression names the import of the standard package bytes in file.
-func bytesPackage(file *ast.File, expression ast.Expr) bool {
+// importedPackage reports whether expression names the import of the package path in file.
+func importedPackage(file *ast.File, expression ast.Expr, path string) bool {
 	name, ok := ast.Unparen(expression).(*ast.Ident)
 	return ok && name.Obj == nil && slices.ContainsFunc(file.Imports, func(imported *ast.ImportSpec) bool {
-		return imported.Path.Value == `"bytes"` && assignmentImportName(imported) == name.Name
+		return strings.Trim(imported.Path.Value, "\"`") == path && assignmentImportName(imported) == name.Name
 	})
 }
 
-// readSlices marks the slice expressions in file that are read operands, with the slices that they slice again.
-func readSlices(file *ast.File, declared map[string]bool) map[ast.Node]bool {
-	reads := map[ast.Node]bool{}
-	ast.Inspect(file, func(node ast.Node) bool {
-		call, ok := node.(*ast.CallExpr)
-		if !ok {
-			return true
+// writeTargets returns the expressions of node through which a write can follow: assigned, incremented and addressed ones and
+// the operands of a selector and of a slice, which can take an address.
+func writeTargets(node ast.Node) []ast.Expr {
+	switch value := node.(type) {
+	case *ast.AssignStmt:
+		return value.Lhs
+	case *ast.RangeStmt:
+		return []ast.Expr{value.Key, value.Value}
+	case *ast.IncDecStmt:
+		return []ast.Expr{value.X}
+	case *ast.UnaryExpr:
+		if value.Op == token.AND {
+			return []ast.Expr{value.X}
 		}
-		for _, operand := range readOperands(file, declared, call) {
-			slice, sliced := ast.Unparen(operand).(*ast.SliceExpr)
-			for sliced {
-				reads[slice] = true
-				slice, sliced = ast.Unparen(slice.X).(*ast.SliceExpr)
-			}
+	case *ast.SelectorExpr:
+		return []ast.Expr{value.X}
+	case *ast.SliceExpr:
+		return []ast.Expr{value.X}
+	}
+	return nil
+}
+
+// markElements marks the index expressions that target reaches through.
+func markElements(marked map[ast.Node]bool, target ast.Expr) {
+	for {
+		switch value := target.(type) {
+		case *ast.ParenExpr:
+			target = value.X
+		case *ast.SelectorExpr:
+			target = value.X
+		case *ast.SliceExpr:
+			target = value.X
+		case *ast.IndexExpr:
+			marked[value] = true
+			target = value.X
+		default:
+			return
+		}
+	}
+}
+
+// readSlices marks the slice expressions in file that are read operands or whose element is one, with the slices that they
+// slice again. An element that is a write target is no read.
+func readSlices(file *ast.File, declared map[string]bool) map[ast.Node]bool {
+	reads, written := map[ast.Node]bool{}, map[ast.Node]bool{}
+	var operands []ast.Expr
+	ast.Inspect(file, func(node ast.Node) bool {
+		operands = append(operands, readOperands(file, declared, node)...)
+		for _, target := range writeTargets(node) {
+			markElements(written, target)
 		}
 		return true
 	})
+	for _, operand := range operands {
+		operand = ast.Unparen(operand)
+		if element, ok := operand.(*ast.IndexExpr); ok && !written[element] {
+			operand = ast.Unparen(element.X)
+		}
+		slice, sliced := operand.(*ast.SliceExpr)
+		for sliced {
+			reads[slice] = true
+			slice, sliced = ast.Unparen(slice.X).(*ast.SliceExpr)
+		}
+	}
 	return reads
 }
 
@@ -3693,6 +3756,8 @@ func protectedSlice(reads map[ast.Node]bool, node ast.Node) bool {
 }
 
 // protectedSlices lists filename:declaration:text for the slices of protected fields in file that are no read, in source order.
+// Reads are the operands of len, cap, string, bytes.Equal and bytes.Compare, the source of copy and of append with an
+// ellipsis, a range operand and an element that is neither assigned, incremented, addressed, selected nor sliced.
 func protectedSlices(fset *token.FileSet, filename string, file *ast.File, source []byte, declared map[string]bool) []string {
 	var found []string
 	reads := readSlices(file, declared)
@@ -3743,25 +3808,58 @@ func typeShape(types map[string]*ast.TypeSpec, expression ast.Expr) (ast.Expr, s
 	}
 }
 
-// unsafePointer reports whether a conversion function is unsafe.Pointer or a type name for it.
-func unsafePointer(types map[string]*ast.TypeSpec, function ast.Expr) bool {
+// unsafePointers marks the expressions in files that name the type unsafe.Pointer through the imports of their file.
+func unsafePointers(files map[string]*ast.File) map[ast.Expr]bool {
+	marked := map[ast.Expr]bool{}
+	for _, file := range files {
+		ast.Inspect(file, func(node ast.Node) bool {
+			selected, ok := node.(*ast.SelectorExpr)
+			if ok && selected.Sel.Name == "Pointer" && importedPackage(file, selected.X, "unsafe") {
+				marked[selected] = true
+			}
+			return true
+		})
+	}
+	return marked
+}
+
+// unsafeConversion reports whether a conversion function is in pointers or a type name for one of them.
+func unsafeConversion(types map[string]*ast.TypeSpec, pointers map[ast.Expr]bool, function ast.Expr) bool {
 	if _, pointer := ast.Unparen(function).(*ast.StarExpr); pointer {
 		return false
 	}
 	shape, _ := typeShape(types, function)
-	selected, ok := shape.(*ast.SelectorExpr)
-	if !ok || selected.Sel.Name != "Pointer" {
-		return false
-	}
-	qualifier, named := selected.X.(*ast.Ident)
-	return named && qualifier.Name == "unsafe"
+	return pointers[shape]
 }
 
-// pointerEscape reports whether node converts a name to unsafe.Pointer that is no parameter with a proved scalar or sequence
-// behind it. A whole Store pointer that escapes to an unsafe or C wrapper hides a permission write.
-func pointerEscape(types map[string]*ast.TypeSpec, fn *ast.FuncDecl, node ast.Node) bool {
+// unprovenPointer reports whether a declared parameter type is, through type names too, a pointer to anything but a proved
+// scalar or sequence. A type parameter and an instance of a generic type are unproven.
+func unprovenPointer(types map[string]*ast.TypeSpec, declared ast.Expr) bool {
+	seen := map[*ast.TypeSpec]bool{}
+	for {
+		switch value := ast.Unparen(declared).(type) {
+		case *ast.StarExpr:
+			return !provenScalarOrSequence(types, value.X, map[*ast.TypeSpec]bool{})
+		case *ast.IndexExpr, *ast.IndexListExpr:
+			return true
+		case *ast.Ident:
+			spec := boundType(types, value)
+			if spec == nil || seen[spec] {
+				return spec != nil || value.Obj != nil
+			}
+			seen[spec] = true
+			declared = spec.Type
+		default:
+			return false
+		}
+	}
+}
+
+// pointerEscape reports whether node converts a name to unsafe.Pointer that is no parameter or an unproven pointer. A whole
+// Store pointer that escapes to an unsafe or C wrapper hides a permission write.
+func pointerEscape(types map[string]*ast.TypeSpec, pointers map[ast.Expr]bool, fn *ast.FuncDecl, node ast.Node) bool {
 	call, ok := node.(*ast.CallExpr)
-	if !ok || len(call.Args) != 1 || !unsafePointer(types, call.Fun) {
+	if !ok || len(call.Args) != 1 || !unsafeConversion(types, pointers, call.Fun) {
 		return false
 	}
 	name, named := ast.Unparen(call.Args[0]).(*ast.Ident)
@@ -3769,8 +3867,7 @@ func pointerEscape(types map[string]*ast.TypeSpec, fn *ast.FuncDecl, node ast.No
 		return false
 	}
 	declared, found := directFunctionBinding(fn, name)
-	pointer, indirect := ast.Unparen(declared).(*ast.StarExpr)
-	return !found || indirect && !provenScalarOrSequence(types, pointer.X, map[*ast.TypeSpec]bool{})
+	return !found || unprovenPointer(types, declared)
 }
 
 // compositeOmitted records in omitted the key and element types of literal for its inner literals written without a type.
@@ -3991,7 +4088,7 @@ func TestNoPackageLocalEnvironmentEntrypointCaller(t *testing.T) {
 		files[name], sources[name] = file, source
 		ordinarySource.Write(source)
 	}
-	typeProofs := packageTypeProofs(files)
+	typeProofs, unsafeNames := packageTypeProofs(files), unsafePointers(files)
 	assignmentProofs := assignmentTypes(files)
 	require(files["obsolete_raw_cgo.go"] != nil, "ordinary build omitted obsolete raw source")
 	file, source := files["mdbx_cgo.go"], sources["mdbx_cgo.go"]
@@ -4481,7 +4578,7 @@ func TestNoPackageLocalEnvironmentEntrypointCaller(t *testing.T) {
 			packageStoreWriteOwners = append(packageStoreWriteOwners, filename+":"+name+"-composite")
 		}
 		visitDeclarations(files[filename], func(fn *ast.FuncDecl, node ast.Node) {
-			if pointerEscape(typeProofs, fn, node) {
+			if pointerEscape(typeProofs, unsafeNames, fn, node) {
 				packageStoreWriteOwners = append(packageStoreWriteOwners, filename+":Store-unsafe-escape")
 			}
 			if !protectedStoreWrite(assignmentProofs, fn, node) {
@@ -4691,6 +4788,17 @@ func initReachCases() []initReachCase {
 		{"conversion through a package type name", `type P unsafe.Pointer; func f(x *Store) { _ = P(x) }`, nil, "escape"},
 		{"conversion of a scalar", `func f(x *uint32) { type P = unsafe.Pointer; _ = P(x) }`, nil, ""},
 		{"conversion of a local scalar name", `var f = func() { type byte = Store; func(x *byte) { _ = unsafe.Pointer(x) }(nil) }`, nil, "escape"},
+		{"parameter of a pointer alias", `type ref = *Store; func f(x ref) { _ = unsafe.Pointer(x) }`, nil, "escape"},
+		{"parameter of a defined pointer type", `type ref *Store; type again ref; func f(x again) { _ = unsafe.Pointer(x) }`, nil, "escape"},
+		{"parameter of a local pointer type", `type ref = *uint32; var f = func() { type ref = *Store; func(x ref) { _ = unsafe.Pointer(x) }(nil) }`, nil, "escape"},
+		{"parameter of a scalar pointer type", `type count uint32; type ref *count; func f(x ref) { _ = unsafe.Pointer(x) }`, nil, ""},
+		{"parameter of a local scalar pointer type", `type ref = *Store; var f = func() { type ref = *uint32; func(x ref) { _ = unsafe.Pointer(x) }(nil) }`, nil, ""},
+		{"parameter of a type parameter", `func f[P ~*Store](x P) { _ = unsafe.Pointer(x) }`, nil, "escape"},
+		{"parameter of a generic pointer type", `type ref[T any] *T; func f(x ref[Store]) { _ = unsafe.Pointer(x) }`, nil, "escape"},
+		{"parameter of an integer", `func f(x uintptr) { _ = unsafe.Pointer(x) }`, nil, ""},
+		{"renamed import", `package p; import u "unsafe"; type Store struct{}; func f(x *Store) { _ = u.Pointer(x) }`, nil, "escape"},
+		{"type name behind a renamed import", "func f(x *Store) { _ = P(x) }\n---\npackage p; import u \"unsafe\"; type P = u.Pointer", nil, "escape"},
+		{"unsafe of another path", `package p; import "example/unsafe"; type Store struct{}; func f(x *Store) { _ = unsafe.Pointer(x) }`, nil, ""},
 	}
 }
 
@@ -4706,6 +4814,18 @@ func initSliceCases() []initReachCase {
 		{"copy source", `func f(x *Store, y []byte) { copy(y, x.databaseID[:]) }`, nil, ""},
 		{"append source", `func f(x *Store, y []byte) []byte { return append(y, x.databaseID[:]...) }`, nil, ""},
 		{"length of a second slice", `func f(x *Store) int { return len(x.databaseID[:][1:]) }`, nil, ""},
+		{"range operand", `func f(x *Store) { for _, b := range x.databaseID[:] { _ = b } }`, nil, ""},
+		{"range operand beside a protected target", `func f(x *Store) { for _, x.databaseID[0] = range x.databaseID[:] {} }`, nil, "slice"},
+		{"string conversion", `func f(x *Store) string { return string(x.databaseID[:]) }`, nil, ""},
+		{"hidden string", `type string []byte; func f(x *Store) string { return string(x.databaseID[:]) }`, nil, "slice"},
+		{"element value", `func f(x *Store) byte { b := x.databaseID[:][0]; return b + (x.databaseID[1:])[1] }`, nil, ""},
+		{"assigned element", `func f(x *Store) { x.databaseID[:][0] = 1 }`, nil, "slice"},
+		{"assigned element in a tuple", `func f(x *Store, y []byte) { y[0], (x.databaseID[:][0]) = 1, 2 }`, nil, "slice"},
+		{"incremented element", `func f(x *Store) { x.databaseID[:][0]++ }`, nil, "slice"},
+		{"addressed element", `func f(x *Store) *byte { return &x.databaseID[:][0] }`, nil, "addressslice"},
+		{"ranged element", `func f(x *Store) { for x.databaseID[:][0] = range 3 {} }`, nil, "slice"},
+		{"assigned part of an element", `func f(x *Store) { x.dbis[:][0].Rank = 1 }`, nil, "slice"},
+		{"method of an element", `func f(x *Store) { x.dbis[:][0].set() }`, nil, "slice"},
 		{"copy destination", `func f(x *Store, y []byte) { copy(x.databaseID[:], y) }`, nil, "slice"},
 		{"append destination", `func f(x *Store, y []byte) { _ = append(x.databaseID[:0], y...) }`, nil, "slice"},
 		{"append element", `func f(x *Store, y [][]byte) { _ = append(y, x.databaseID[:]) }`, nil, "slice"},
@@ -4731,7 +4851,7 @@ func TestTreeInitialPairV1CompositeCensus(t *testing.T) {
 				files["other.go"] = initCensusSource(t, second)
 			}
 			types, reads := packageTypeProofs(files), readSlices(file, packageNames(files))
-			got := protectedComposites(types, file)
+			got, pointers := protectedComposites(types, file), unsafePointers(files)
 			visitDeclarations(file, func(fn *ast.FuncDecl, node ast.Node) {
 				if protectedAddress(node) {
 					reach += "address"
@@ -4739,7 +4859,7 @@ func TestTreeInitialPairV1CompositeCensus(t *testing.T) {
 				if protectedSlice(reads, node) {
 					reach += "slice"
 				}
-				if pointerEscape(types, fn, node) {
+				if pointerEscape(types, pointers, fn, node) {
 					reach += "escape"
 				}
 			})
@@ -4780,7 +4900,7 @@ func TestTreeInitialPairV1PlanHandover(t *testing.T) {
 func initCensusSource(t *testing.T, declaration string) *ast.File {
 	t.Helper()
 	if !strings.HasPrefix(declaration, "package ") {
-		declaration = `package p; import "bytes"; type Store struct { canonicalOwnerVerified, other bool }; ` + declaration
+		declaration = `package p; import "bytes"; import "unsafe"; type Store struct { canonicalOwnerVerified, other bool }; ` + declaration
 	}
 	file, err := parser.ParseFile(token.NewFileSet(), "guard.go", declaration, 0)
 	if err != nil {
