@@ -1958,6 +1958,9 @@ func TestImageCompleteTargetPinAtPrevTip(t *testing.T) {
 	t.Run("stored_target_height_below_tip_disproves", func(t *testing.T) {
 		testTargetLowerStoredHeightDisproves(t, pruned, prunedExt)
 	})
+	t.Run("prev_pin_below_checked_work_disproves", func(t *testing.T) {
+		testTargetPrevPinBelowCheckedWork(t, pruned, prunedExt)
+	})
 }
 
 func testTargetPrevTipProfileCases(t *testing.T, w *historyTestWorld, ext []ImageCompleteHeaderFactV1) {
@@ -2065,6 +2068,39 @@ func testTargetLowerStoredHeightDisproves(t *testing.T, w *historyTestWorld, ext
 	assertTargetCompareOutcome(t, r, attempt, targetRecordFromIntent(storedIntent), []uint64{100, 15_840, 15_841}, imageCompleteTargetWrong)
 }
 
+func testTargetPrevPinBelowCheckedWork(t *testing.T, w *historyTestWorld, ext []ImageCompleteHeaderFactV1) {
+	t.Helper()
+	work15850 := imageCompleteWork40FromUint64(15_850)
+	work15851 := imageCompleteWork40FromUint64(15_851)
+	pathIntent := targetPrevTipIntent(t, w, ext, 15_840, 15_841, 15_851)
+	path := imageCompleteTargetPath{record: targetRecordFromIntent(pathIntent), baseHeader: ext[pathIntent.Base.Height].RawHeader}
+	cases := []struct {
+		name        string
+		storedWork  uint64
+		wantVerdict imageCompleteTargetVerdict
+	}{
+		{"below_checked_work_15849_disproves", 15_849, imageCompleteTargetWrong},
+		{"exact_checked_work_15850_allows", 15_850, imageCompleteTargetLocal},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stored := targetRecordFromIntent(targetPrevTipIntent(t, w, ext, 15_840, 15_840, tc.storedWork))
+			r := newTargetTestRun(t, ext, path.record.targetHeight, historyGenerousBudget())
+			attempt := bindTargetBaseline(t, r, path)
+			r.onLookup = func(h uint64, fact *ImageCompleteHeaderFactV1) error {
+				switch h {
+				case 15_840:
+					fact.CumulativeChainwork = work15850
+				case 15_841:
+					fact.CumulativeChainwork = work15851
+				}
+				return nil
+			}
+			assertTargetCompareOutcome(t, r, attempt, stored, []uint64{15_840, 15_841}, tc.wantVerdict)
+		})
+	}
+}
+
 func targetMonotonicIntent(t *testing.T, w *historyTestWorld, ext []ImageCompleteHeaderFactV1, pin, tip uint64, work [40]byte) ImageSourceIntentV1 {
 	t.Helper()
 	in := w.checkpoint.OriginalSourceIntent
@@ -2095,6 +2131,9 @@ func TestImageCompleteTargetMonotonicWork(t *testing.T) {
 	})
 	t.Run("wide_lower_bound_15842", func(t *testing.T) {
 		testTargetMonotonicWideLowerBound(t, pruned, prunedExt)
+	})
+	t.Run("wide_lower_bound_15843_gap2", func(t *testing.T) {
+		testTargetMonotonicWideLowerBoundGap2(t, pruned)
 	})
 	t.Run("base_15840_below_possible", func(t *testing.T) {
 		testTargetMonotonicBase15840BelowPossible(t, pruned)
@@ -2206,6 +2245,42 @@ func testTargetMonotonicWideLowerBound(t *testing.T, w *historyTestWorld, ext []
 				return nil
 			}
 			assertTargetCompareOutcome(t, r, attempt, stored, []uint64{15_840, 15_841, 15_842}, tc.wantVerdict)
+		})
+	}
+}
+
+func testTargetMonotonicWideLowerBoundGap2(t *testing.T, w *historyTestWorld) {
+	t.Helper()
+	ext := targetExtendFactsTo(t, w.facts, 15_843)
+	twoMul256 := new(big.Int).Lsh(big.NewInt(2), 256)
+	prevWide := imageCompleteWork40FromBig(new(big.Int).Add(twoMul256, big.NewInt(15_842)))
+	tipWide := imageCompleteWork40FromBig(new(big.Int).Add(twoMul256, big.NewInt(15_843)))
+	logicalMDBXAssert(t, allImageChecks(validImageWork40(prevWide), validImageWork40(tipWide), possibleImageWork(15_842, prevWide)), "wide gap-2 monotonic chainwork encodings invalid")
+	pathIntent := targetMonotonicIntent(t, w, ext, 15_840, 15_843, tipWide)
+	path := imageCompleteTargetPath{record: targetRecordFromIntent(pathIntent), baseHeader: ext[pathIntent.Base.Height].RawHeader}
+	cases := []struct {
+		name        string
+		storedWork  uint64
+		wantVerdict imageCompleteTargetVerdict
+	}{
+		{"below_lower_bound_15841_disproves", 15_841, imageCompleteTargetWrong},
+		{"exact_lower_bound_15842_allows", 15_842, imageCompleteTargetLocal},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stored := targetRecordFromIntent(targetMonotonicIntent(t, w, ext, 15_840, 15_840, imageCompleteWork40FromUint64(tc.storedWork)))
+			r := newTargetTestRun(t, ext, path.record.targetHeight, historyGenerousBudget())
+			attempt := bindTargetBaseline(t, r, path)
+			r.onLookup = func(h uint64, fact *ImageCompleteHeaderFactV1) error {
+				switch h {
+				case 15_842:
+					fact.CumulativeChainwork = prevWide
+				case 15_843:
+					fact.CumulativeChainwork = tipWide
+				}
+				return nil
+			}
+			assertTargetCompareOutcome(t, r, attempt, stored, []uint64{15_840, 15_842, 15_843}, tc.wantVerdict)
 		})
 	}
 }
