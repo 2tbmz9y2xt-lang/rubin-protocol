@@ -471,19 +471,27 @@ func obChargeSizes(t *testing.T) {
 	obWorkBytes(t)
 }
 
-// obWorkBytes requires that one comparison of the work allocates no more than is charged, by the least of ten runs.
+// obWorkBytes requires that one comparison of the work allocates no more than is charged, by the least of ten runs. The
+// targets have one, three and four words, which take different divisions.
 func obWorkBytes(t *testing.T) {
-	w, least, extends := obNew(t, mdbx.StorageProfilePrunedV1, obLimits()), uint64(math.MaxUint64), false
-	old := w.genesisOld().endpoint
-	for range 10 {
-		var before, after runtime.MemStats
-		runtime.ReadMemStats(&before)
-		extends = ordinaryBasisExtends(&w.target, &old)
-		runtime.ReadMemStats(&after)
-		least = min(least, after.TotalAlloc-before.TotalAlloc)
-	}
-	if !extends || least == 0 || least > 8*(32+80) {
-		t.Fatalf("work comparison: direct child %v, %d bytes allocated, want at most %d", extends, least, 8*(32+80))
+	old := mdbx.TreeEndpointV1{Kind: 1, CumulativeChainwork: [40]byte{39: 1}}
+	for _, words := range []uint{1, 3, 4} {
+		one, header := big.NewInt(1), consensus.Initial148Header{Version: 1}
+		target := new(big.Int).Sub(new(big.Int).Lsh(one, 64*words), one)
+		target.FillBytes(header.Target[:])
+		work := new(big.Int).Div(new(big.Int).Lsh(one, 256), target)
+		child := HeaderCandidateRecord148V1{Raw: consensus.EncodeInitial148Header(header), Height: 1, Work: work.Add(work, one)}
+		least, extends := uint64(math.MaxUint64), false
+		for range 10 {
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			extends = ordinaryBasisExtends(&child, &old)
+			runtime.ReadMemStats(&after)
+			least = min(least, after.TotalAlloc-before.TotalAlloc)
+		}
+		if !extends || least == 0 || least > 8*(32+80) {
+			t.Fatalf("target of %d words: direct child %v, %d bytes allocated, want at most %d", words, extends, least, 8*(32+80))
+		}
 	}
 }
 
@@ -853,10 +861,11 @@ func obRequestOrigins(t *testing.T) {
 	other.enters("other installation after foreign requests")
 }
 
-// obStaleBindings changes one bound fact and keeps the received singleton, host and Stores.
+// obStaleBindings changes one bound fact and keeps the received singleton, host and Stores. The first seven changes leave
+// a difference between the binding and the current values, which a linked pair must not hide.
 func obStaleBindings(t *testing.T) {
 	w := obDefault(t)
-	for _, c := range []struct {
+	cases := []struct {
 		name   string
 		change func(*ordinaryBasisRequest)
 	}{
@@ -865,7 +874,8 @@ func obStaleBindings(t *testing.T) {
 		{"source incarnation", func(r *ordinaryBasisRequest) { r.path.source.incarnation = 8 }},
 		{"current generation", func(r *ordinaryBasisRequest) { r.old.current = 2 }},
 		{"lag generation", func(r *ordinaryBasisRequest) { r.old.lag = 3 }},
-		{"passed endpoint", func(r *ordinaryBasisRequest) { r.old.endpoint.CumulativeChainwork[39]++ }},
+		{"passed endpoint hash", func(r *ordinaryBasisRequest) { r.old.endpoint.BlockHash = w.sibling.Hash }},
+		{"passed endpoint work", func(r *ordinaryBasisRequest) { r.old.endpoint.CumulativeChainwork[39]++ }},
 		{"sibling target", func(r *ordinaryBasisRequest) { r.path.target = hctxPublication(w.sibling, true) }},
 		{"target hash", func(r *ordinaryBasisRequest) { r.path.target.Hash = w.sibling.Hash }},
 		{"target bytes", func(r *ordinaryBasisRequest) { r.path.target.Raw = w.sibling.Raw }},
@@ -886,17 +896,20 @@ func obStaleBindings(t *testing.T) {
 		{"endpoint work", func(r *ordinaryBasisRequest) {
 			r.path.old.endpoint.CumulativeChainwork, r.old.endpoint.CumulativeChainwork = [40]byte{39: 2}, [40]byte{39: 2}
 		}},
-	} {
+	}
+	for _, c := range cases {
 		r := w.request()
 		c.change(r)
 		w.refusesBeforePolicy(c.name, r, ordinaryBasisStale)
 	}
 	w.enters("original target")
 	w = obInstalled(t, mdbx.StorageProfilePrunedV1, obLimits(), nil, obLinked)
-	r := w.request()
-	r.limit = 328
-	r.old.endpoint.CumulativeChainwork[39]++
-	w.refusesBeforePolicy("passed endpoint beside a linked pair", r, ordinaryBasisStale)
+	w.limit = 328
+	for _, c := range cases[:7] {
+		r := w.request()
+		c.change(r)
+		w.refusesBeforePolicy(c.name+" beside a linked pair", r, ordinaryBasisStale)
+	}
 }
 
 // obUncomparedFields changes the External or the Provenance of the target. The received record keeps its own values.
@@ -919,32 +932,35 @@ func obUncomparedFields(t *testing.T) {
 	}
 }
 
-// obEndpointDomain receives one record at the named height and work. The OLD endpoint is one height below with the named
-// less work. A child whose difference is the work 1 of its header enters above both domains too.
+// obEndpointDomain receives one header at the named height and work. The OLD endpoint is one height below with the named
+// less work. A child whose difference is the work 1 or 2 of its header enters above both domains too.
 func obEndpointDomain(t *testing.T) {
 	power := func(n uint) *big.Int { return new(big.Int).Lsh(big.NewInt(1), n) }
+	parent := decodeHexToBytes32(initial148GenesisBlockHashHex)
+	one, two := cxMine(parent, 1_772_020_801, cxTarget(255)), cxMine(parent, 1_772_020_801, cxTarget(127))
+	none := consensus.EncodeInitial148Header(consensus.Initial148Header{Version: 1, PrevBlockHash: parent})
 	for _, c := range []struct {
 		name   string
+		raw    [148]byte
 		height uint64
 		work   *big.Int
 		less   int64
 		stale  bool
 	}{
-		{"both at their maximum", 0xffffffff, power(288), 1, false},
-		{"height above its maximum", 0x100000000, power(288), 1, false},
-		{"work above its maximum", 0xffffffff, new(big.Int).Add(power(288), big.NewInt(1)), 1, false},
-		{"work above the endpoint width", 1, power(320), 1, false},
-		{"height without a predecessor", 0, power(288), 1, true},
-		{"work equal to the endpoint", 1, power(288), 0, true},
-		{"work above that of the header", 1, power(288), 2, true},
-		{"header without a target", 1, big.NewInt(2), 1, true},
+		{"both at their maximum", one, 0xffffffff, power(288), 1, false},
+		{"height above its maximum", one, 0x100000000, power(288), 1, false},
+		{"work above its maximum", one, 0xffffffff, new(big.Int).Add(power(288), big.NewInt(1)), 1, false},
+		{"work above the endpoint width", one, 1, power(320), 1, false},
+		{"height without a predecessor", one, 0, power(288), 1, true},
+		{"work equal to the endpoint", one, 1, power(288), 0, true},
+		{"work above that of the header", one, 1, power(288), 2, true},
+		{"header of work two", two, 1, power(288), 2, false},
+		{"work below that of a header of work two", two, 1, power(288), 1, true},
+		{"header without a target", none, 1, big.NewInt(2), 1, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w := obInstalled(t, mdbx.StorageProfilePrunedV1, obLimits(), nil, func(w *obWorld) []HeaderCandidateRecord148V1 {
-				w.target.Height, w.target.Work = c.height, c.work
-				if c.name == "header without a target" {
-					w.target = hcExt(hcMk(t, w.config.installation.GenesisHash, 1, 2, 1))
-				}
+				w.target = hcExt(HeaderCandidateRecord148V1{Raw: c.raw, Hash: cxHash(c.raw), Parent: parent, Height: c.height, Work: c.work, Provenance: hcProvA})
 				return []HeaderCandidateRecord148V1{w.target}
 			})
 			w.old.endpoint.Height = c.height - 1
@@ -998,7 +1014,8 @@ func obNativeProfile(t *testing.T) {
 	w.enters("fresh binding after the profile change")
 }
 
-// obPreGenesisEndpoint receives a record without a parent at height 1 with the work 1 of its header. Only the endpoint's kind separates it from a child.
+// obPreGenesisEndpoint receives a record without a parent at height 1 with the work 1 of its header. Only the endpoint's
+// kind separates it from a child.
 func obPreGenesisEndpoint(t *testing.T) {
 	w := obInstalled(t, mdbx.StorageProfilePrunedV1, obLimits(), nil, func(w *obWorld) []HeaderCandidateRecord148V1 {
 		raw := cxMine([32]byte{}, 1, cxTarget(255))
@@ -1019,9 +1036,9 @@ func obRootMode(t *testing.T) {
 			t.Fatalf("identity after mode %v: %v (%v)", mode, identity, err)
 		}
 		d, err := w.run(r, func() error { entered++; return nil })
-		obInvalidRoot(t, "use under root mode "+mode.String(), d, err, entered)
+		obInvalidRoot(t, "use under root mode "+mode.String(), d, err, errOrdinaryBasisRoot, entered)
 		d, err = w.host.admit(w.host.headers, obCount(&entered))
-		obInvalidRoot(t, "step under root mode "+mode.String(), d, err, entered)
+		obInvalidRoot(t, "step under root mode "+mode.String(), d, err, errOrdinaryBasisRoot, entered)
 		if info, err := os.Lstat(root); err != nil || info.Mode() != fs.ModeDir|mode {
 			t.Fatalf("root mode %v was changed: %v (%v)", mode, info, err)
 		}
@@ -1050,9 +1067,7 @@ func obRootBeforeUse(t *testing.T) {
 		journalHeaderMust(t, os.Rename(c.w.config.root, moved))
 		d, err := c.w.run(r, func() error { entered++; return nil })
 		journalHeaderMust(t, os.Rename(moved, c.w.config.root))
-		if d != ordinaryBasisInvalidRoot || !errors.Is(err, fs.ErrNotExist) || entered != 0 {
-			t.Fatalf("%s under an absent name: disposition %d (%v), action ran %d times", c.name, d, err, entered)
-		}
+		obInvalidRoot(t, c.name+" under an absent name", d, err, fs.ErrNotExist, entered)
 		c.w.refuses(c.name+" under the restored name", r, c.next, nil)
 	}
 }
@@ -1242,8 +1257,8 @@ func obUnprovedCases() []obUnproved {
 		{"closed policy Store", 0, obSingleton, nil, obPolicyOpen(7, nil, func(t *testing.T, w *obWorld) { journalHeaderMust(t, w.policy.Close()) }), policycontrol.ErrClosed, nil, 0},
 		{"busy policy Store", 0, obSingleton, nil, obPolicyOpen(7, nil, func(t *testing.T, w *obWorld) { obBegin(t, w.policy) }), policycontrol.ErrBusy, nil, 0},
 		{"renamed policy directory", 0, obSingleton, nil, obPolicyOpen(7, nil, func(t *testing.T, w *obWorld) { journalHeaderMust(t, os.Rename(w.policyDir(), w.policyDir()+"-moved")) }), policycontrol.ErrRefused, nil, 0},
-		{"opener left by panic", 2, obSingleton, nil, obUnwound("panic", false), nil, nil, 0},
-		{"opener left by Goexit", 2, obSingleton, nil, obUnwound("Goexit", false), nil, nil, 0},
+		{"opener left by panic", 2, obSingleton, nil, obUnwound("panic", false), nil, []error{errOrdinaryBasisUnwound}, 0},
+		{"opener left by Goexit", 2, obSingleton, nil, obUnwound("Goexit", false), nil, []error{errOrdinaryBasisUnwound}, 0},
 		{"early close left by panic", 2, obSingleton, nil, obUnwound("panic", true), nil, []error{errOrdinaryBasisUnwound}, 1},
 		{"early close left by Goexit", 2, obSingleton, nil, obUnwound("Goexit", true), nil, []error{errOrdinaryBasisUnwound}, 1},
 		{"data beside an error", 1, obSingleton, nil, func(_ *testing.T, w *obWorld, _ *obCloser) error {
@@ -1312,8 +1327,8 @@ func obUnprovedStore(t *testing.T, c obUnproved) {
 	obRootHeld(t, "after an unproved close", w.config.root)
 }
 
-// obProvedStores closes the Store before the last one early and opens another role without a Store. The host continues, and its close does
-// not attempt the closed Store again.
+// obProvedStores closes the Store before the last one early and opens another role without a Store. The host continues, and
+// its close does not attempt the closed Store again.
 func obProvedStores(t *testing.T) {
 	w, closer, last, calls, steps := obDefault(t), new(obCloser), new(obCloser), 0, 0
 	w.under(func(a *mdbx.OperationAccount) {
@@ -1326,8 +1341,7 @@ func obProvedStores(t *testing.T) {
 		obResult(t, "running observation", d, err, ordinaryBasisEntered, nil)
 	})
 	w.enters("next admission")
-	d, err := w.host.close(w.host.headers)
-	obResult(t, "host close", d, err, ordinaryBasisEntered, nil)
+	w.closes("host close", nil)
 	if closer.closes != 1 || last.closes != 1 || calls != 1 || steps != 1 {
 		t.Fatalf("closed %d and %d times, opener ran %d times, observation %d times", closer.closes, last.closes, calls, steps)
 	}
@@ -1352,8 +1366,7 @@ func obNestedStoreChanges(t *testing.T) {
 	})
 	w.admitted("early close", func() error { return h.closeStore(outer) })
 	w.admitted("next admission", func() error { return nil })
-	d, err := h.close(h.headers)
-	obResult(t, "host close", d, err, ordinaryBasisEntered, first)
+	w.closes("host close", first)
 	if calls != 0 || kept.closes != 1 || failing.closes != 1 || outer.closes != 1 {
 		t.Fatalf("nested openers ran %d times, closes %d, %d and %d", calls, kept.closes, failing.closes, outer.closes)
 	}
@@ -1377,8 +1390,7 @@ func obEarlyRoles(t *testing.T) {
 	})
 	d, err := h.admit(h.headers, func() (ordinaryBasisDisposition, error) { return ordinaryBasisEntered, nil })
 	obResult(t, "admission after the early data close", d, err, ordinaryBasisUnavailable, nil)
-	d, err = h.close(h.headers)
-	obResult(t, "host close", d, err, ordinaryBasisEntered, nil)
+	w.closes("host close", nil)
 	w.released("after the host close")
 }
 
@@ -1423,7 +1435,7 @@ func obHeldRootMode(t *testing.T) {
 					d, err = w.host.use(r, func() error { ran++; return nil })
 				}
 				journalHeaderMust(t, os.Chmod(w.config.root, 0o700))
-				obInvalidRoot(t, call, d, err, ran)
+				obInvalidRoot(t, call, d, err, errOrdinaryBasisRoot, ran)
 			}
 		})
 		w.enters("restored mode after the " + call)
@@ -1590,8 +1602,7 @@ func obContention(t *testing.T) {
 	}
 	w.policyFree("after contention")
 	obShape(t, w, "singleton", h.headers.Inventory148V1(180), 2)
-	d, err = h.close(h.headers)
-	obResult(t, "idle close", d, err, ordinaryBasisEntered, nil)
+	w.closes("idle close", nil)
 	obHeadersClosed(t, w)
 	obRootFree(t, "after the idle close", w.config.root, h.identity)
 }
@@ -1659,8 +1670,7 @@ func obRetiredState() obHostState {
 
 func obClosedState() obHostState {
 	return obHostState{"closed", func(t *testing.T, w *obWorld, call func()) {
-		d, err := w.host.close(w.host.headers)
-		obResult(t, "close before the call", d, err, ordinaryBasisEntered, nil)
+		w.closes("close before the call", nil)
 		call()
 	}, obAll(ordinaryBasisUnavailable), obAll(ordinaryBasisUnavailable), HeaderCandidateClosed148V1}
 }
@@ -1880,15 +1890,15 @@ func (w *obWorld) stopUse(r *ordinaryBasisRequest, exit string, sentinel error) 
 	return s
 }
 
-// wait requires the stop and reports a use that ended without it.
-func (s *obStop) wait(t *testing.T) {
+// obReached requires the stop before the call around it ends.
+func obReached(t *testing.T, what string, stopped, done <-chan struct{}) {
 	t.Helper()
 	select {
-	case <-s.stopped:
-	case <-s.done:
-		t.Fatalf("use ended before the stop: disposition %d (%v), recovered %v", s.d, s.err, s.recovered)
-	case <-time.After(5 * time.Second):
-		t.Fatal("use did not reach the stop")
+	case <-stopped:
+	case <-done:
+		t.Fatalf("%s: the call ended before the stop", what)
+	case <-time.After(30 * time.Second):
+		t.Fatalf("%s: the call did not reach the stop", what)
 	}
 }
 
@@ -1915,7 +1925,7 @@ func obStoppedRelease(t *testing.T, exit string) {
 	o, r := w.host.headers, w.request()
 	s := w.stopUse(r, exit, sentinel)
 	defer s.resume(o)
-	s.wait(t)
+	obReached(t, "use at the release of its guard", s.stopped, s.done)
 	obEventually(t, "policy Store free before the header guard ends", func() bool {
 		tx, beginErr := w.policy.Begin()
 		if beginErr != nil {
@@ -2020,8 +2030,7 @@ func obCleanupResult(t *testing.T, c obAbort, stores string) {
 	w := obStores(t, stores != "data", true)
 	w.establish(obSingleton(w)...)
 	state, view := w.endView(c.mode)
-	d, err := w.host.close(w.host.headers)
-	obResult(t, "close", d, err, ordinaryBasisEntered, view)
+	w.closes("close", view)
 	if w.policy != nil {
 		obPolicyReleased(t, w)
 	}
@@ -2044,8 +2053,7 @@ func obCleanupResult(t *testing.T, c obAbort, stores string) {
 func obCleanupFirstUse(t *testing.T, c obAbort, stores string) {
 	w := obStores(t, stores != "data", true)
 	_, view := w.endView(c.mode)
-	d, err := w.host.close(w.host.headers)
-	obResult(t, "close", d, err, ordinaryBasisEntered, view)
+	w.closes("close", view)
 	obDenied(t, "first use after close", w.host, w.host.headers, ordinaryBasisUnavailable)
 }
 
@@ -2078,17 +2086,6 @@ func (b *obBarrier) Close() error {
 // release resumes the close. Later calls do nothing.
 func (b *obBarrier) release() { b.once.Do(func() { close(b.resume) }) }
 
-func (b *obBarrier) wait(t *testing.T, what string, done <-chan struct{}) {
-	t.Helper()
-	select {
-	case <-b.reached:
-	case <-done:
-		t.Fatalf("%s: close returned before this subordinate", what)
-	case <-time.After(30 * time.Second):
-		t.Fatalf("%s: close did not reach this subordinate", what)
-	}
-}
-
 // obCleanupOrder stops the close between the data and policy Stores and again before the root release.
 func obCleanupOrder(t *testing.T) {
 	w := obNew(t, mdbx.StorageProfilePrunedV1, obLimits())
@@ -2120,7 +2117,7 @@ func obCleanupOrder(t *testing.T) {
 		defer close(done)
 		d, err = w.host.close(w.host.headers)
 	}()
-	between.wait(t, "after the data Store", done)
+	obReached(t, "after the data Store", between.reached, done)
 	obRootHeld(t, "after the data Store", w.config.root)
 	obRootHeld(t, "policy directory after the data Store", w.policyDir())
 	if w.selected.IsOpenV1() {
@@ -2129,7 +2126,7 @@ func obCleanupOrder(t *testing.T) {
 	obHeadersClosed(t, w)
 	obDenied(t, "during close", w.host, w.host.headers, ordinaryBasisBusy)
 	between.release()
-	last.wait(t, "after the policy Store", done)
+	obReached(t, "after the policy Store", last.reached, done)
 	obRootHeld(t, "after the policy Store", w.config.root)
 	obPolicyReleased(t, w)
 	last.release()

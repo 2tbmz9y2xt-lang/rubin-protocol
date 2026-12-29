@@ -34,7 +34,7 @@ var (
 	errOrdinaryBasisRoot    = errors.New("ordinary basis: invalid installation root")
 	errOrdinaryBasisBound   = errors.New("ordinary basis: role is bound, Store is not retained or the host only closes")
 	errOrdinaryBasisOrigin  = errors.New("ordinary basis: policy Store of another installation")
-	errOrdinaryBasisUnwound = errors.New("ordinary basis: early Store close did not return")
+	errOrdinaryBasisUnwound = errors.New("ordinary basis: Store open or early close did not return")
 )
 
 // ordinaryBasisDisposition is the private result of a host call beside its unchanged cause or the entered work's error.
@@ -64,8 +64,7 @@ type ordinaryBasisConfig struct {
 	incarnation  uint64
 }
 
-// ordinaryBasisHost exclusively holds the installation directory from before the first subordinate open until every
-// subordinate close is proved. busy admits one call at a time.
+// ordinaryBasisHost holds the installation directory exclusively from before the first open until every close is proved.
 type ordinaryBasisHost struct {
 	self                  *ordinaryBasisHost
 	root                  string
@@ -74,12 +73,12 @@ type ordinaryBasisHost struct {
 	installation          policycontrol.Identity
 	headers               *HeaderCandidateOwner148V1
 	mu                    sync.Mutex
-	busy, retired, closed bool
+	busy, retired, closed bool // busy admits one call at a time
 	policy                *policycontrol.Store
 	selected              *mdbx.Store
 	stores                []io.Closer // acquisition order
-	failed                bool        // set during an open or early close and after an unproved one
-	unproved              []error     // the failed early close
+	failed                bool        // set while an open or a close runs and after an unproved one
+	unproved              []error     // the cause of an unwound open or an unproved early close
 }
 
 type ordinaryBasisSource struct {
@@ -221,8 +220,8 @@ func (h *ordinaryBasisHost) checkRoot() error {
 	return nil
 }
 
-// openOrdinaryBasisStore opens one subordinate between two root checks and binds it to role once. Its error beside a handle,
-// which is retained, or an unwound opener leaves the host only its close. An open without a handle changes nothing.
+// openOrdinaryBasisStore checks the root before one open and after a clean one and binds a returned Store to role once. An
+// error beside that Store or an unwound opener leaves the host only its close. An open without a Store changes nothing.
 func openOrdinaryBasisStore[T any, P interface {
 	*T
 	io.Closer
@@ -233,7 +232,7 @@ func openOrdinaryBasisStore[T any, P interface {
 	if err := h.checkRoot(); err != nil {
 		return err
 	}
-	h.failed = true
+	h.failed, h.unproved = true, []error{errOrdinaryBasisUnwound}
 	store, err := open()
 	if store != nil {
 		*role, h.stores = store, append(h.stores, store)
@@ -241,7 +240,7 @@ func openOrdinaryBasisStore[T any, P interface {
 			err = h.checkRoot()
 		}
 	}
-	h.failed = store != nil && err != nil
+	h.failed, h.unproved = store != nil && err != nil, nil
 	return err
 }
 
@@ -309,6 +308,7 @@ func (h *ordinaryBasisHost) use(r *ordinaryBasisRequest, action func() error) (o
 	})
 }
 
+// observe refuses an unproved host and then a changed root before it funds and takes one inventory.
 func (h *ordinaryBasisHost) observe(f ordinaryBasisFunding, other, limit uint64, next func(*consensus.HeaderCandidateInventory148V1) (ordinaryBasisDisposition, error)) (ordinaryBasisDisposition, error) {
 	return h.recheck(func() (ordinaryBasisDisposition, error) { return h.inventory(f, other, limit, next) })
 }
@@ -467,8 +467,8 @@ func (h *ordinaryBasisHost) retire(headers *HeaderCandidateOwner148V1) ordinaryB
 	return ordinaryBasisEntered
 }
 
-// close retires the header owner if needed, closes the retained Stores and releases the root lock last. An unproved Store
-// close keeps the root held for good. The caller must have ended native readers and policy borrowers outside a step.
+// close retires the header owner if needed, closes the retained Stores and releases the root lock last. An unwound open or
+// an unproved Store close keeps the root held. Native readers and policy borrowers outside a step must have ended.
 func (h *ordinaryBasisHost) close(headers *HeaderCandidateOwner148V1) (ordinaryBasisDisposition, error) {
 	if d := h.enter(headers, true); d != ordinaryBasisEntered {
 		return d, nil
@@ -485,7 +485,7 @@ func (h *ordinaryBasisHost) close(headers *HeaderCandidateOwner148V1) (ordinaryB
 }
 
 // closeStores closes each retained Store once in reverse acquisition order, continuing after a failure. It returns nil,
-// the sole error unchanged, or the errors joined in attempt order, a failed early close first.
+// the sole error unchanged, or the errors joined in attempt order, the cause of an unwound open or an early close first.
 func (h *ordinaryBasisHost) closeStores() error {
 	failures := h.unproved
 	for i := len(h.stores) - 1; i >= 0; i-- {

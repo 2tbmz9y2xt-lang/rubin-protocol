@@ -569,8 +569,7 @@ func obReplacedRoot(t *testing.T) {
 	replacement, _, err := filelock.AcquireDirectory(root)
 	journalHeaderMust(t, err)
 	t.Cleanup(func() { _ = replacement.Release() })
-	d, err = w.host.close(w.host.headers)
-	obResult(t, "close with a replaced name", d, err, ordinaryBasisEntered, nil)
+	w.closes("close with a replaced name", nil)
 	obRootHeld(t, "replacement after the old close", root)
 	obRootFree(t, "moved root after close", moved, identity)
 }
@@ -584,16 +583,15 @@ func obOtherIdentity(t *testing.T) {
 	journalHeaderMust(t, err)
 	w.host.identity = filelock.FileIdentityV1(info)
 	d, err := w.host.admit(w.host.headers, obCount(&entered))
-	obInvalidRoot(t, "identity of another directory", d, err, entered)
-	d, err = w.host.close(w.host.headers)
-	obResult(t, "close", d, err, ordinaryBasisEntered, nil)
+	obInvalidRoot(t, "identity of another directory", d, err, errOrdinaryBasisRoot, entered)
+	w.closes("close", nil)
 	obRootFree(t, "after close", w.config.root, identity)
 }
 
-// obInvalidRoot requires the refusal of a root with another identity or mode before the listed run.
-func obInvalidRoot(t *testing.T, what string, d ordinaryBasisDisposition, err error, ran int) {
+// obInvalidRoot requires the refusal of the root by cause before the listed run.
+func obInvalidRoot(t *testing.T, what string, d ordinaryBasisDisposition, err, cause error, ran int) {
 	t.Helper()
-	if d != ordinaryBasisInvalidRoot || !errors.Is(err, errOrdinaryBasisRoot) || ran != 0 {
+	if d != ordinaryBasisInvalidRoot || !errors.Is(err, cause) || ran != 0 {
 		t.Fatalf("%s: disposition %d (%v), ran %d times", what, d, err, ran)
 	}
 }
@@ -627,14 +625,13 @@ func obCopiedHost(t *testing.T) {
 	copied.busy, copied.closed = true, true
 	obDenied(t, "busy and closed copy", copied, h.headers, ordinaryBasisWrongOrigin)
 	w.admitted("original beside a copy", func() error { return nil })
-	d, err := h.close(h.headers)
-	obResult(t, "original close", d, err, ordinaryBasisEntered, nil)
+	w.closes("original close", nil)
 	next, _, err := newOrdinaryBasisHost(w.config)
 	journalHeaderMust(t, err)
 	t.Cleanup(func() { _ = next.lock.Release() })
 	obDenied(t, "stale host", h, h.headers, ordinaryBasisUnavailable)
 	obRootHeld(t, "new host beside a stale one", w.config.root)
-	d, err = next.close(next.headers)
+	d, err := next.close(next.headers)
 	obResult(t, "new host close", d, err, ordinaryBasisEntered, nil)
 }
 
@@ -664,8 +661,7 @@ func obStoreRoles(t *testing.T) {
 	if opened != 3 {
 		t.Fatalf("openers ran %d times, want 3 before the roles were bound", opened)
 	}
-	d, err := w.host.close(w.host.headers)
-	obResult(t, "close", d, err, ordinaryBasisEntered, nil)
+	w.closes("close", nil)
 	w.released("after close")
 }
 
@@ -689,6 +685,13 @@ func obPolicyReleased(t *testing.T, w *obWorld) {
 		t.Fatalf("direct policy open: %v", err)
 	}
 	journalHeaderMust(t, direct.Close())
+}
+
+// closes requires the host close to run with exactly the error want.
+func (w *obWorld) closes(what string, want error) {
+	w.t.Helper()
+	d, err := w.host.close(w.host.headers)
+	obResult(w.t, what, d, err, ordinaryBasisEntered, want)
 }
 
 // obUnhostedClose shows that a header guard alone does not hold back CloseV1.
@@ -715,8 +718,7 @@ func obFailedRootRelease(t *testing.T) {
 	alias := *w.host.lock
 	journalHeaderMust(t, alias.Release())
 	*(*int)(unsafe.Pointer(w.host.lock)) = math.MaxInt32
-	d, err := w.host.close(w.host.headers)
-	obResult(t, "close with a consumed lock descriptor", d, err, ordinaryBasisEntered, syscall.EBADF)
+	w.closes("close with a consumed lock descriptor", syscall.EBADF)
 	obDenied(t, "after a failed root release", w.host, w.host.headers, ordinaryBasisUnavailable)
 }
 
@@ -760,8 +762,7 @@ func obRefusedOpeners(t *testing.T) {
 			t.Fatalf("%s: disposition %d (%v)", c.name, d, err)
 		}
 	}
-	d, err := w.host.close(w.host.headers)
-	obResult(t, "close without an opened Store", d, err, ordinaryBasisEntered, nil)
+	w.closes("close without an opened Store", nil)
 	obRootFree(t, "after refused opens", w.config.root, w.host.identity)
 }
 
@@ -810,7 +811,7 @@ func obRepeatedAdmission(t *testing.T) {
 	}
 	repeated.Go(func() {
 		<-inside
-		for call(func() {}) == ordinaryBasisBusy {
+		for t.Context().Err() == nil && call(func() {}) == ordinaryBasisBusy {
 			runtime.Gosched()
 		}
 	})
