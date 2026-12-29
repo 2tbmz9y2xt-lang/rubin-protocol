@@ -1305,6 +1305,7 @@ func TestCanonicalImageEvidenceLagImport(t *testing.T) {
 		{"overlapAbove", 6, 8, 11, false, true, 9, 10},
 		{"newerPair", 6, 8, 12, false, true, 10, 11},
 		{"foreignInitialActive", 7, 1, 3, false, true, 7, 8},
+		{"foreignSecondActive", 7, 2, 4, false, true, 7, 8},
 		{"foreignAt", 7, 1, 8, false, true, 7, 8},
 		{"sameAt", 6, 1, 8, false, true, 7, 8},
 		{"sameBelow", 6, 1, 9, false, true, 7, 8},

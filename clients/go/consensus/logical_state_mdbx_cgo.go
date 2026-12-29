@@ -939,7 +939,7 @@ func validImageImportLag(binding *mdbx.RootBindingV1, active uint64) bool {
 	return ref.OriginalDatabaseID != binding.DatabaseID || ref.OriginalCurrentID == active || ref.OriginalLagID < active
 }
 
-// selected excludes private replay roles, holds import references to the active pair and compares the full binding.
+// selected excludes private replay roles, judges each import reference by the rule of its role and compares the full binding.
 func (c CanonicalImageContext) selected(pair mdbx.TreePairQualificationV1) bool {
 	return allImageChecks(pair.Current.Role == mdbx.TreeRoleCurrentV1, pair.Lag.Role == mdbx.TreeRoleLagV1,
 		pair.Current.Generation == c.Authority.Authority.ActiveGenerationID, pair.Lag.Generation == c.Authority.LagGenerationID,
