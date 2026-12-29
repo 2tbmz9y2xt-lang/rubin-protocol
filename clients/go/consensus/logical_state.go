@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
+	"reflect"
 	"sort"
 )
 
@@ -498,4 +500,178 @@ func validLogicalStateResidualEnvelope(bytes, entries uint64) bool {
 
 func logicalStatePutOverflow(w *logicalStatePlanWork, n uint64) bool {
 	return n > maxCreatedLogicalStateBytes-w.putBytes || w.result.bytes > ^uint64(0)-n || w.result.entries == ^uint64(0)
+}
+
+// CanonicalImageOrigin distinguishes the selected image from a validated final plan.
+type CanonicalImageOrigin uint8
+
+const (
+	CanonicalImageCurrent CanonicalImageOrigin = 1
+	CanonicalImageFinal   CanonicalImageOrigin = 2
+)
+
+// CanonicalImageImport identifies the original evidence retained for a conditional prefix.
+type CanonicalImageImport struct {
+	OriginalDatabaseID               [32]byte
+	OriginalCurrentID, OriginalLagID uint64
+	OriginalRole                     uint8
+	EvidenceID                       [32]byte
+}
+
+// CanonicalImageFacts binds the endpoint and logical totals to one generation.
+type CanonicalImageFacts struct {
+	Origin                           CanonicalImageOrigin
+	DatabaseID, ChainID, GenesisHash [32]byte
+	Generation                       uint64
+	CommitmentVersion                uint8
+	RootDigest                       [32]byte
+	Assurance                        uint8
+	Import                           *CanonicalImageImport
+	Applied                          bool
+	Height                           uint64
+	BlockHash                        [32]byte
+	CumulativeChainwork              [40]byte
+	LogicalStateBytes, UTXOEntries   uint64
+}
+
+// CanonicalImageEvidence carries the image and the cap selected for its next height.
+type CanonicalImageEvidence struct {
+	CanonicalImageFacts
+	NextHeight uint64
+	CapActive  bool
+	CapBytes   uint64
+}
+
+// CanonicalImageKind separates read availability, persisted integrity and local contradictions.
+type CanonicalImageKind string
+
+const (
+	CanonicalImagePresent        CanonicalImageKind = "PRESENT"
+	CanonicalImageUnavailable    CanonicalImageKind = "UNAVAILABLE"
+	CanonicalImageStoreIntegrity CanonicalImageKind = "STORE_INTEGRITY"
+	CanonicalImageLocalInvariant CanonicalImageKind = "LOCAL_INVARIANT"
+)
+
+// CanonicalImageResult carries a detached value on success or the original cause on failure.
+type CanonicalImageResult struct {
+	Kind  CanonicalImageKind
+	Value *CanonicalImageEvidence
+	Cause error
+}
+
+// CanonicalImageError identifies a refusal without an underlying read error.
+type CanonicalImageError string
+
+func (e CanonicalImageError) Error() string { return string(e) }
+
+const (
+	ImageSourceMissing    CanonicalImageError = "canonical image source missing"
+	ImagePairUnavailable  CanonicalImageError = "canonical image pair unavailable"
+	ImageRegistryMissing  CanonicalImageError = "canonical image registry missing"
+	ImageIdentityMismatch CanonicalImageError = "canonical image identity mismatch"
+	ImageCounterMismatch  CanonicalImageError = "canonical image counter mismatch"
+	ImageInvalidCarrier   CanonicalImageError = "invalid canonical image carrier"
+)
+
+// CanonicalImageRegistry is the validated selection input shared with block validation.
+type CanonicalImageRegistry = validatedLogicalStateCapRegistry
+
+// available distinguishes a validated empty registry from missing configuration.
+func (r *validatedLogicalStateCapRegistry) available() bool {
+	return r != nil && r.rows != nil
+}
+
+// validImageGeneration leaves room for LAG and the subsequent allocation cursor.
+func validImageGeneration(current uint64) bool {
+	return current != 0 && current <= math.MaxUint64-2
+}
+
+// validImagePair checks the allocation order before comparing with the next generation.
+func validImagePair(current, lag uint64) bool {
+	return validImageGeneration(current) && lag == current+1
+}
+
+// validImageImportPair excludes the initial active roles from the original IMAGE allocation.
+func validImageImportPair(current, lag uint64) bool {
+	return current >= 3 && validImagePair(current, lag)
+}
+
+// validAssurance checks the closed payload shape without authenticating history.
+func (f CanonicalImageFacts) validAssurance() bool {
+	switch f.Assurance {
+	case 1:
+		return f.Import == nil
+	case 2:
+		ref := f.Import
+		if ref == nil || ref.OriginalDatabaseID == ([32]byte{}) {
+			return false
+		}
+		return ref.OriginalRole == 1 && validImageImportPair(ref.OriginalCurrentID, ref.OriginalLagID)
+	default:
+		return false
+	}
+}
+
+// validEndpoint checks the prefix, cumulative work and root shape for the supplied height.
+func (f CanonicalImageFacts) validEndpoint() bool {
+	if !f.Applied {
+		return allImageChecks(f.Height == 0, f.BlockHash == ([32]byte{}),
+			f.CumulativeChainwork == ([40]byte{}), f.RootDigest == imageEmptyRoot, f.Assurance == 1)
+	}
+	return allImageChecks(f.Height <= 0xffffffff, validImageWork40(f.CumulativeChainwork),
+		possibleImageWork(f.Height, f.CumulativeChainwork), (f.UTXOEntries == 0) == (f.RootDigest == imageEmptyRoot),
+		sameHashAtHeight(f.Height, 0, f.BlockHash, f.GenesisHash))
+}
+
+// evidence binds the next operand only after checking endpoint and counter bounds.
+func (f CanonicalImageFacts) evidence(registry *CanonicalImageRegistry) (*CanonicalImageEvidence, error) {
+	if !allImageChecks(f.DatabaseID != ([32]byte{}), validImageGeneration(f.Generation), f.CommitmentVersion == 1,
+		f.ChainID != ([32]byte{}), f.GenesisHash != ([32]byte{}), f.validEndpoint(), f.validAssurance()) {
+		return nil, ImageIdentityMismatch
+	}
+	var next uint64
+	if f.Applied {
+		next = f.Height + 1
+	}
+	if !validLogicalStateCounterEnvelope(logicalStateCounters{bytes: f.LogicalStateBytes, entries: f.UTXOEntries}, next) {
+		return nil, ImageCounterMismatch
+	}
+	if f.Import != nil {
+		ref := *f.Import
+		f.Import = &ref
+	}
+	out := &CanonicalImageEvidence{CanonicalImageFacts: f, NextHeight: next}
+	if registry.active(f.ChainID, next) {
+		out.CapActive, out.CapBytes = true, maxLogicalStateBytes
+	}
+	return out, nil
+}
+
+// PreparedCanonicalImageEvidence selects the final image's cap without reading the current image.
+func PreparedCanonicalImageEvidence(offered CanonicalImageFacts, registry *CanonicalImageRegistry) CanonicalImageResult {
+	if !registry.available() {
+		return CanonicalImageResult{Kind: CanonicalImageUnavailable, Cause: ImageRegistryMissing}
+	}
+	if offered.Origin == CanonicalImageFinal {
+		if value, err := offered.evidence(registry); err == nil {
+			return CanonicalImageResult{Kind: CanonicalImagePresent, Value: value}
+		}
+	}
+	return CanonicalImageResult{Kind: CanonicalImageLocalInvariant, Cause: ImageInvalidCarrier}
+}
+
+// CheckedCurrentImage returns an independent copy only for a complete match to the selected image.
+func (f CanonicalImageFacts) CheckedCurrentImage(value *CanonicalImageEvidence, registry *CanonicalImageRegistry) CanonicalImageResult {
+	if value == nil {
+		return CanonicalImageResult{Kind: CanonicalImageLocalInvariant, Cause: ImageInvalidCarrier}
+	}
+	if !registry.available() {
+		return CanonicalImageResult{Kind: CanonicalImageUnavailable, Cause: ImageRegistryMissing}
+	}
+	if f.Origin == CanonicalImageCurrent {
+		if want, err := f.evidence(registry); err == nil && reflect.DeepEqual(value, want) {
+			return CanonicalImageResult{Kind: CanonicalImagePresent, Value: want}
+		}
+	}
+	return CanonicalImageResult{Kind: CanonicalImageLocalInvariant, Cause: ImageInvalidCarrier}
 }
