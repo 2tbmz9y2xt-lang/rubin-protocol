@@ -1380,6 +1380,8 @@ func TestCanonicalImageEvidenceSelection(t *testing.T) {
 		{"chain", func(c *CanonicalImageContext) { c.Binding.ChainID[0]++ }},
 		{"genesis", func(c *CanonicalImageContext) { c.Binding.GenesisHash[0]++ }},
 		{"version", func(c *CanonicalImageContext) { c.Binding.CommitmentVersion++ }},
+		{"height", func(c *CanonicalImageContext) { c.Binding.Endpoint.Height = 1 }},
+		{"endpointKind", func(c *CanonicalImageContext) { c.Binding.Endpoint.Kind = 0 }},
 		{"tip", func(c *CanonicalImageContext) { c.Binding.Endpoint.BlockHash[0]++ }},
 		{"work", func(c *CanonicalImageContext) { c.Binding.Endpoint.CumulativeChainwork[39]++ }},
 		{"root", func(c *CanonicalImageContext) { c.Binding.RootDigest[0]++ }},
