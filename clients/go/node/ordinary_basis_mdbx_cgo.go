@@ -21,9 +21,9 @@ import (
 
 // Sizes on the 64-bit platforms of the build constraint (RUBIN_MEMPOOL_POLICY.md Sections 6.4.1.8, 6.4.1.9).
 const (
-	// ordinaryBasisRequestBytes covers the live request (identity, policy Store, path, OLD state, funding, limit), the source,
-	// the hash looked up, the header's target, eight integers of at most ten words for the work and three funding values.
-	ordinaryBasisRequestBytes   uint64 = 97 + 7 + 8 + 448 + 112 + 16 + 8 + 48 + 32 + 32 + 8*(32+80) + 3*16
+	// ordinaryBasisRequestBytes covers the live request (identity, policy Store, path, OLD, funding, limit), the source,
+	// two hashes, eight integers of ten words for the work, three funding values and two headers of the producer's sort.
+	ordinaryBasisRequestBytes   uint64 = 97 + 7 + 8 + 448 + 112 + 16 + 8 + 48 + 32 + 32 + 8*(32+80) + 3*16 + 2*148
 	ordinaryBasisInventoryBytes uint64 = 8 + 8 + 2*24 + 8 // one inventory value without its two arrays
 	// ordinaryBasisJournalBytes covers the largest detached policy View with its by-value callback copy, a Receipt, its
 	// Cursors, an Incident, its Admission, the Membership slice header and the fields at their ceilings.
@@ -77,7 +77,7 @@ type ordinaryBasisHost struct {
 	policy                *policycontrol.Store
 	selected              *mdbx.Store
 	stores                []io.Closer // acquisition order
-	failed                bool        // set while an open or a close runs and after an unproved one
+	failed                bool        // set during an open or early close, after an unproved one and for good by the host close
 	unproved              []error     // the cause of an unwound open or an unproved early close
 }
 
@@ -314,7 +314,7 @@ func (h *ordinaryBasisHost) observe(f ordinaryBasisFunding, other, limit uint64,
 }
 
 // inventory funds and takes one inventory bounded by limit and the producer ceiling and continues only on a Complete one.
-// other is the caller's live overhead of the same grant, which outlives next and its deferred work.
+// other is the caller's live overhead of the same grant and counts the two headers that the producer's sort holds by value.
 func (h *ordinaryBasisHost) inventory(f ordinaryBasisFunding, other, limit uint64, next func(*consensus.HeaderCandidateInventory148V1) (ordinaryBasisDisposition, error)) (ordinaryBasisDisposition, error) {
 	limit = min(limit, h.headers.limits.MaxSnapshotBytes)
 	return f.fund(hctxSum(other, ordinaryBasisInventoryBytes, limit), func() (ordinaryBasisDisposition, error) {

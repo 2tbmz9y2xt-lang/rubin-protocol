@@ -11,10 +11,12 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus"
@@ -30,6 +32,8 @@ const (
 	// obInstallHold is the enclosing installation grant; obInstallRest fills its LaneOperation.
 	obInstallHold uint64 = 153_558_511
 	obInstallRest uint64 = 1_052_672
+	// obSorted is the size of the two headers that the sort of an inventory holds by value.
+	obSorted uint64 = 2 * 148
 )
 
 var (
@@ -134,24 +138,23 @@ func (w *obWorld) dataDir() string { return filepath.Join(w.config.root, "data")
 // openPolicy creates the policy Store, or lets prepare return the Store of an already created journal.
 func (w *obWorld) openPolicy(prepare func(dir string, id policycontrol.Identity) *policycontrol.Store) {
 	w.t.Helper()
+	if prepare == nil {
+		prepare = func(dir string, id policycontrol.Identity) *policycontrol.Store { return obCreatePolicy(w.t, dir, id) }
+	}
 	w.admitted("policy open", func() error {
-		return w.host.openPolicy(func() (store *policycontrol.Store, err error) {
-			if err = os.Mkdir(w.policyDir(), 0o700); err != nil {
-				return nil, err
-			}
-			if prepare != nil {
-				w.policy = prepare(w.policyDir(), w.config.installation)
-				return w.policy, nil
-			}
-			return w.createPolicy()
+		return w.host.openPolicy(func() (*policycontrol.Store, error) {
+			journalHeaderMust(w.t, os.Mkdir(w.policyDir(), 0o700))
+			w.policy = prepare(w.policyDir(), w.config.installation)
+			return w.policy, nil
 		})
 	})
 }
 
-// createPolicy creates the journal in the existing policy directory.
-func (w *obWorld) createPolicy() (store *policycontrol.Store, err error) {
-	w.policy, err = policycontrol.Create(w.policyDir(), w.config.installation, policycontrol.NewInstallationProof{Identity: w.config.installation})
-	return w.policy, err
+func obCreatePolicy(t *testing.T, dir string, id policycontrol.Identity) *policycontrol.Store {
+	t.Helper()
+	s, err := policycontrol.Create(dir, id, policycontrol.NewInstallationProof{Identity: id})
+	journalHeaderMust(t, err)
+	return s
 }
 
 func obConfig() mdbx.ConfigV1 {
@@ -245,7 +248,7 @@ func (w *obWorld) install(f ordinaryBasisFunding, limit uint64, establish func(*
 		if err := establish(h.headers); err != nil {
 			return ordinaryBasisEntered, err
 		}
-		return h.observe(f, 0, limit, func(inv *consensus.HeaderCandidateInventory148V1) (ordinaryBasisDisposition, error) {
+		return h.observe(f, obSorted, limit, func(inv *consensus.HeaderCandidateInventory148V1) (ordinaryBasisDisposition, error) {
 			return h.protect(inv.Version, func() (ordinaryBasisDisposition, error) {
 				inside(inv)
 				return ordinaryBasisEntered, nil
@@ -332,9 +335,7 @@ func obUnestablished(t *testing.T) {
 		count := func(inv *consensus.HeaderCandidateInventory148V1) { inside, version = inside+1, inv.Version }
 		d, err := w.install(ordinaryBasisFunding{account: a}, 4096, obEstablished, count)
 		obResult(t, "unestablished", d, err, ordinaryBasisIncomplete, nil)
-		if inside != 0 || w.guards() != 0 {
-			t.Fatalf("unestablished source: uses %d guards %d", inside, w.guards())
-		}
+		w.unentered("unestablished source", inside)
 		d, err = w.install(ordinaryBasisFunding{account: a}, 4096, func(o *HeaderCandidateOwner148V1) error {
 			hcRefused(t, "before establishment", o.Inventory148V1(4096), consensus.HeaderCandidateIncompleteV1, 1)
 			return obEstablishing()(o)
@@ -378,9 +379,7 @@ func obRefusedEstablishment(t *testing.T) {
 				obResult(t, c.name, d, err, ordinaryBasisEntered, obOutcome(c.want))
 				d, err = w.install(ordinaryBasisFunding{account: a}, 4096, obEstablished, count)
 				obResult(t, "observation after "+c.name, d, err, c.next, nil)
-				if inside != 0 || w.guards() != 0 {
-					t.Fatalf("uses %d guards %d", inside, w.guards())
-				}
+				w.unentered("refused establishment", inside)
 			})
 			hcRefused(t, c.name, w.host.headers.Inventory148V1(4096), consensus.HeaderCandidateIncompleteV1, 1)
 		})
@@ -401,12 +400,12 @@ func obCoveredFunding(t *testing.T) {
 		t.Fatal("installation pressure does not fill the operation")
 	}
 	for _, c := range []obCovered{
-		{"empty inside the enclosing grant", false, 4096, 72 + 4096, 0, 0, ordinaryBasisEntered},
-		{"linked inside the enclosing grant", true, 328, 72 + 328, 0, 328, ordinaryBasisEntered},
-		{"value covered and arrays at equality", true, 328, 72, 328, 328, ordinaryBasisEntered},
-		{"value covered and arrays one byte short", true, 328, 72, 327, 0, ordinaryBasisCapacityRefused},
+		{"empty inside the enclosing grant", false, 4096, obSorted + 72 + 4096, 0, 0, ordinaryBasisEntered},
+		{"linked inside the enclosing grant", true, 328, obSorted + 72 + 328, 0, 328, ordinaryBasisEntered},
+		{"value covered and arrays at equality", true, 328, obSorted + 72, 328, 328, ordinaryBasisEntered},
+		{"value covered and arrays one byte short", true, 328, obSorted + 72, 327, 0, ordinaryBasisCapacityRefused},
 		{"uncovered observation", true, 328, 0, 0, 0, ordinaryBasisCapacityRefused},
-		{"coverage above the producer ceiling", true, 8192, 72 + 8192, 0, 328, ordinaryBasisEntered},
+		{"coverage above the producer ceiling", true, 8192, obSorted + 72 + 8192, 0, 328, ordinaryBasisEntered},
 	} {
 		t.Run(c.name, func(t *testing.T) { obCoveredUse(t, c) })
 	}
@@ -447,6 +446,14 @@ func obCoveredUse(t *testing.T, c obCovered) {
 }
 
 func obNothing() error { return nil }
+
+// unentered requires that a use ran no action and left no guard.
+func (w *obWorld) unentered(what string, entered int) {
+	w.t.Helper()
+	if entered != 0 || w.guards() != 0 {
+		w.t.Fatalf("%s: action ran %d times, guards left %d", what, entered, w.guards())
+	}
+}
 
 // obCount is a step that counts its runs.
 func obCount(runs *int) ordinaryBasisStep {
@@ -767,35 +774,39 @@ func obRefusedOpeners(t *testing.T) {
 }
 
 // obUnorderedAdmissions starts two uses of one idle host without an order between them. The admitted step stays inside
-// until the other call has returned or has entered as well.
+// until the other call has returned or the test ends it.
 func obUnorderedAdmissions(t *testing.T) {
 	w := obNew(t, mdbx.StorageProfilePrunedV1, obLimits())
 	for range 50 {
 		var inside atomic.Int32
 		var got [2]ordinaryBasisDisposition
-		start, both := make(chan struct{}), make(chan struct{})
+		var calls sync.WaitGroup
+		start, end := make(chan struct{}), make(chan struct{})
 		returned := [2]chan struct{}{make(chan struct{}), make(chan struct{})}
-		call := func(i int) {
-			defer close(returned[i])
-			<-start
-			got[i], _ = w.host.admit(w.host.headers, func() (ordinaryBasisDisposition, error) {
-				if inside.Add(1) == 2 {
-					close(both)
-				}
-				select {
-				case <-returned[1-i]:
-				case <-both:
-				}
-				return ordinaryBasisEntered, nil
+		for i := range got {
+			calls.Go(func() {
+				defer close(returned[i])
+				<-start
+				got[i], _ = w.host.admit(w.host.headers, func() (ordinaryBasisDisposition, error) {
+					inside.Add(1)
+					select {
+					case <-returned[1-i]:
+					case <-end:
+					}
+					return ordinaryBasisEntered, nil
+				})
 			})
 		}
-		go call(0)
-		go call(1)
 		close(start)
-		hcWithin(t, "two admissions", func() { <-returned[0]; <-returned[1] })
-		one := [2]ordinaryBasisDisposition{ordinaryBasisEntered, ordinaryBasisBusy}
-		other := [2]ordinaryBasisDisposition{ordinaryBasisBusy, ordinaryBasisEntered}
-		if inside.Load() != 1 || got != one && got != other {
+		select {
+		case <-returned[0]:
+		case <-returned[1]:
+		case <-time.After(5 * time.Second):
+		}
+		close(end)
+		hcWithin(t, "two admissions", calls.Wait)
+		accepted := [][2]ordinaryBasisDisposition{{ordinaryBasisEntered, ordinaryBasisBusy}, {ordinaryBasisBusy, ordinaryBasisEntered}}
+		if inside.Load() != 1 || !slices.Contains(accepted, got) {
 			t.Fatalf("two admissions: %d steps inside, dispositions %v", inside.Load(), got)
 		}
 	}
@@ -804,18 +815,18 @@ func obUnorderedAdmissions(t *testing.T) {
 // obRepeatedAdmission lets a second goroutine repeat its call until it enters. Both steps write one plain value.
 func obRepeatedAdmission(t *testing.T) {
 	w, plain := obNew(t, mdbx.StorageProfilePrunedV1, obLimits()), 0
-	inside, repeated := make(chan struct{}), sync.WaitGroup{}
+	var repeated sync.WaitGroup
 	call := func(step func()) ordinaryBasisDisposition {
 		d, _ := w.host.admit(w.host.headers, func() (ordinaryBasisDisposition, error) { step(); plain++; return ordinaryBasisEntered, nil })
 		return d
 	}
-	repeated.Go(func() {
-		<-inside
-		for t.Context().Err() == nil && call(func() {}) == ordinaryBasisBusy {
-			runtime.Gosched()
-		}
+	first := call(func() {
+		repeated.Go(func() {
+			for t.Context().Err() == nil && call(func() {}) == ordinaryBasisBusy {
+				runtime.Gosched()
+			}
+		})
 	})
-	first := call(func() { close(inside) })
 	hcWithin(t, "repeated admission", repeated.Wait)
 	if first != ordinaryBasisEntered || plain != 2 {
 		t.Fatalf("repeated admission: first disposition %d, %d steps", first, plain)
