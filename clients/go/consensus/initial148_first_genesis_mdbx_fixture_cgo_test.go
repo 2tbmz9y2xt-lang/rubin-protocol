@@ -208,7 +208,7 @@ func TestInitial148FirstGenesisCommitAndRepeat(t *testing.T) {
 		t.Run(shape, func(t *testing.T) {
 			database, current, lag := [32]byte{7}, uint64(1), uint64(2)
 			if shape == "nondefault" {
-				database, current, lag = [32]byte{0xa5, 0x22}, 9, 11
+				database, current, lag = [32]byte{0xa5, 0x22}, 9, 10
 			}
 			w := fgNew(t, database, current, lag)
 			if shape == "header" || shape == "both" {
@@ -995,7 +995,7 @@ func fgImageQualify(t *testing.T, w *fgWorld, r *mdbx.Reader, a *mdbx.OperationA
 }
 
 // fgImageView owns the real account and closes the view before handing the result back.
-func fgImageView(t *testing.T, w *fgWorld, owner CanonicalImageContext, visit func(*mdbx.Reader, fgImagePair)) {
+func fgImageView(t *testing.T, w *fgWorld, owner CanonicalImageContext, reads uint64, visit func(*mdbx.Reader, fgImagePair)) {
 	t.Helper()
 	entered := false
 	var viewErr error
@@ -1009,18 +1009,15 @@ func fgImageView(t *testing.T, w *fgWorld, owner CanonicalImageContext, visit fu
 		})
 	})
 	logicalMDBXAssert(t, entered && err == nil && viewErr == nil, "image view entered=%v error=%v/%v", entered, err, viewErr)
-	fgImageTraffic(t, probe, owner)
+	fgImageTraffic(t, probe, owner, reads)
 	btReservationsReleased(t, w.owner)
 }
 
 // Qualification reads authority, two bindings, two counters and optional evidence.
 // The singleton also reads one node and one point. Only the selected image adds a meta read.
-func fgImageTraffic(t *testing.T, probe mdbx.SelectedDamageEvidence, owner CanonicalImageContext) {
+func fgImageTraffic(t *testing.T, probe mdbx.SelectedDamageEvidence, owner CanonicalImageContext, reads uint64) {
 	t.Helper()
-	want := [8]uint64{0: 5}
-	if owner.Authority.Authority.Replay == nil {
-		want[0]++
-	}
+	want := [8]uint64{0: 5 + reads}
 	if owner.Binding.Assurance.Import != nil {
 		want[0]++
 	}
@@ -1064,7 +1061,7 @@ func TestCanonicalImageEvidenceNative(t *testing.T) {
 		current, lag uint64
 	}{
 		{"default", [32]byte{7}, 1, 2},
-		{"other", [32]byte{0xa5, 0x22}, 9, 11},
+		{"other", [32]byte{0xa5, 0x22}, 9, 10},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Run("empty", func(t *testing.T) {
@@ -1084,7 +1081,7 @@ func TestCanonicalImageEvidenceNative(t *testing.T) {
 				want.CapActive, want.CapBytes = false, 0
 				owner := fgImageOwner(t, applied, true)
 				var got CanonicalImageResult
-				fgImageView(t, applied, owner, func(r *mdbx.Reader, pair fgImagePair) {
+				fgImageView(t, applied, owner, 1, func(r *mdbx.Reader, pair fgImagePair) {
 					got = fgImageRead(t, applied, r, pair.complete, owner, imageTestRegistry(t), 1)
 				})
 				requireImagePresent(t, got, want)
@@ -1093,11 +1090,44 @@ func TestCanonicalImageEvidenceNative(t *testing.T) {
 	}
 }
 
+func TestCanonicalImageEvidenceGenerations(t *testing.T) {
+	database := [32]byte{0xa5, 0x22}
+	t.Run("laterNext", func(t *testing.T) {
+		w := fgNew(t, database, 9, 10)
+		owner := fgImageOwner(t, w, false)
+		owner.Authority.Authority.NextGenerationID = 12
+		w.seedAuthority(t, owner.Authority)
+		for _, applied := range []bool{false, true} {
+			if applied {
+				fgTuple(t, w.call(), "ACCEPTED", 2, 3)
+				owner = fgImageOwner(t, w, true)
+				owner.Authority.Authority.NextGenerationID = 12
+			}
+			var got CanonicalImageResult
+			fgImageView(t, w, owner, 1, func(r *mdbx.Reader, pair fgImagePair) {
+				got = fgImageRead(t, w, r, pair.complete, owner, fgImageCaps(t), 1)
+			})
+			requireImagePresent(t, got, fgImageWant(t, w, applied))
+		}
+	})
+	t.Run("nonconsecutive", func(t *testing.T) {
+		w := fgNew(t, database, 9, 11)
+		owner := fgImageOwner(t, w, false)
+		owner.Authority.Authority.NextGenerationID = 12
+		fgImageView(t, w, owner, 0, func(r *mdbx.Reader, pair fgImagePair) {
+			got, probe, err := fgImageProbe(w, r, pair.complete, owner, fgImageCaps(t))
+			logicalMDBXAssert(t, pair.complete.HealthyOn(r), "generation refusal invalidated the reader")
+			requireImageRequests(t, got, probe, err, 0)
+			requireImageFailure(t, got, "STORE_INTEGRITY", CanonicalImageError("canonical image identity mismatch"))
+		})
+	})
+}
+
 func fgImageCapture(t *testing.T, w *fgWorld, applied bool) CanonicalImageResult {
 	t.Helper()
 	var got CanonicalImageResult
 	owner := fgImageOwner(t, w, applied)
-	fgImageView(t, w, owner, func(r *mdbx.Reader, pair fgImagePair) {
+	fgImageView(t, w, owner, 1, func(r *mdbx.Reader, pair fgImagePair) {
 		got = fgImageRead(t, w, r, pair.complete, owner, fgImageCaps(t), 1)
 		logicalMDBXAssert(t, pair.complete.HealthyOn(r), "capture consumed the reader")
 	})
@@ -1106,26 +1136,75 @@ func fgImageCapture(t *testing.T, w *fgWorld, applied bool) CanonicalImageResult
 	return got
 }
 
-func TestCanonicalImageEvidenceImported(t *testing.T) {
-	w := fgNew(t, [32]byte{7}, 1, 2)
-	fgTuple(t, w.call(), "ACCEPTED", 2, 3)
+// fgImageImport seeds the binding and its resolving evidence on an applied image.
+func fgImageImport(t *testing.T, w *fgWorld, current, lag uint64) CanonicalImageContext {
+	t.Helper()
 	owner := fgImageOwner(t, w, true)
-	evidence := mdbx.TreeEvidenceV1{OriginalDatabaseID: [32]byte{6}, OriginalCurrentID: 7, OriginalLagID: 8, Payload: []byte{0xde, 0xad, 0xbe}}
+	evidence := mdbx.TreeEvidenceV1{OriginalDatabaseID: [32]byte{6}, OriginalCurrentID: current, OriginalLagID: lag, Payload: []byte{0xde, 0xad, 0xbe}}
 	raw, err := evidence.Encode()
-	id := mustBytes32Hex(t, "9affa0c1517ebed2e777de92911124b072824cb0f5f526e8da042ece22cb87db")
-	logicalMDBXAssert(t, err == nil && len(raw) == 56 && sha3.Sum256(raw) == id, "import evidence %x/%v", raw, err)
+	logicalMDBXAssert(t, err == nil && len(raw) == 56, "import evidence %x/%v", raw, err)
+	id := sha3.Sum256(raw)
 	w.seed(t, 0, append([]byte{0x12}, id[:]...), raw)
-	original := mdbx.TreeImportReferenceV1{OriginalDatabaseID: [32]byte{6}, OriginalCurrentID: 7, OriginalLagID: 8, OriginalRole: 1, EvidenceID: id}
-	ref := original
+	ref := mdbx.TreeImportReferenceV1{OriginalDatabaseID: [32]byte{6}, OriginalCurrentID: current, OriginalLagID: lag, OriginalRole: 1, EvidenceID: id}
 	owner.Binding.Assurance = mdbx.TreeAssuranceV1{Kind: 2, Import: &ref}
 	binding, err := owner.Binding.Encode()
 	logicalMDBXAssert(t, err == nil && len(binding) == 328, "import binding width %d/%v", len(binding), err)
-	w.seed(t, 0, btMeta(0x11, 1), binding)
+	w.seed(t, 0, btMeta(0x11, w.current), binding)
+	return owner
+}
+
+func fgImageImportWant(t *testing.T, w *fgWorld) CanonicalImageEvidence {
+	t.Helper()
+	id := mustBytes32Hex(t, "9affa0c1517ebed2e777de92911124b072824cb0f5f526e8da042ece22cb87db")
 	want := fgImageWant(t, w, true)
 	want.Assurance = 2
 	want.Import = &CanonicalImageImport{OriginalDatabaseID: [32]byte{6}, OriginalCurrentID: 7, OriginalLagID: 8, OriginalRole: 1, EvidenceID: id}
+	return want
+}
+
+func TestCanonicalImageEvidenceImportSequence(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		database                  byte
+		next, current, lag, reads uint64
+	}{
+		{"sameBelow", 6, 9, 7, 8, 1},
+		{"sameAt", 6, 8, 7, 8, 0},
+		{"sameAbove", 6, 7, 7, 8, 0},
+		{"foreignAt", 7, 8, 7, 8, 1},
+		{"foreignGap", 7, 8, 7, 9, 0},
+		{"foreignInitial", 7, 8, 1, 2, 0},
+		{"foreignExhausted", 7, 8, ^uint64(0) - 1, ^uint64(0), 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := fgNew(t, [32]byte{tc.database}, 1, 2)
+			fgTuple(t, w.call(), "ACCEPTED", 2, 3)
+			owner := fgImageImport(t, w, tc.current, tc.lag)
+			owner.Authority.Authority.NextGenerationID = tc.next
+			w.seedAuthority(t, owner.Authority)
+			fgImageView(t, w, owner, tc.reads, func(r *mdbx.Reader, pair fgImagePair) {
+				got, probe, err := fgImageProbe(w, r, pair.complete, owner, fgImageCaps(t))
+				logicalMDBXAssert(t, pair.complete.HealthyOn(r), "import observation invalidated the reader")
+				requireImageRequests(t, got, probe, err, tc.reads)
+				if tc.reads == 0 {
+					requireImageFailure(t, got, "STORE_INTEGRITY", CanonicalImageError("canonical image identity mismatch"))
+				} else {
+					requireImagePresent(t, got, fgImageImportWant(t, w))
+				}
+			})
+		})
+	}
+}
+
+func TestCanonicalImageEvidenceImported(t *testing.T) {
+	w := fgNew(t, [32]byte{7}, 1, 2)
+	fgTuple(t, w.call(), "ACCEPTED", 2, 3)
+	owner, want := fgImageImport(t, w, 7, 8), fgImageImportWant(t, w)
+	ref := owner.Binding.Assurance.Import
+	original := *ref
+	logicalMDBXAssert(t, original.EvidenceID == want.Import.EvidenceID, "import evidence ID %x", original.EvidenceID)
 	var retained CanonicalImageResult
-	fgImageView(t, w, owner, func(r *mdbx.Reader, pair fgImagePair) {
+	fgImageView(t, w, owner, 1, func(r *mdbx.Reader, pair fgImagePair) {
 		changed, other := owner, original
 		other.EvidenceID[0] ^= 1
 		changed.Binding.Assurance.Import = &other
@@ -1140,7 +1219,7 @@ func TestCanonicalImageEvidenceImported(t *testing.T) {
 	ref.EvidenceID[0] ^= 1
 	owner.Binding.Assurance.Import = &original
 	var fresh CanonicalImageResult
-	fgImageView(t, w, owner, func(r *mdbx.Reader, pair fgImagePair) {
+	fgImageView(t, w, owner, 1, func(r *mdbx.Reader, pair fgImagePair) {
 		fresh = fgImageRead(t, w, r, pair.complete, owner, fgImageCaps(t), 1)
 	})
 	requireImagePresent(t, retained, want)
@@ -1156,6 +1235,8 @@ func TestCanonicalImageEvidenceSelection(t *testing.T) {
 	}{
 		{"activeGeneration", func(c *CanonicalImageContext) { c.Authority.Authority.ActiveGenerationID = 9 }},
 		{"lagGeneration", lag},
+		{"nextAtLag", func(c *CanonicalImageContext) { c.Authority.Authority.NextGenerationID = 2 }},
+		{"nextBelowLag", func(c *CanonicalImageContext) { c.Authority.Authority.NextGenerationID = 1 }},
 		{"database", database},
 		{"registryBeforeLag", lag},
 		{"registryBeforeDatabase", database},
@@ -1175,14 +1256,17 @@ func TestCanonicalImageEvidenceSelection(t *testing.T) {
 			w := fgNew(t, [32]byte{7}, 1, 2)
 			fgTuple(t, w.call(), "ACCEPTED", 2, 3)
 			owner := fgImageOwner(t, w, true)
-			fgImageView(t, w, owner, func(r *mdbx.Reader, pair fgImagePair) {
+			fgImageView(t, w, owner, 1, func(r *mdbx.Reader, pair fgImagePair) {
 				changed := fgImageOwner(t, w, true)
 				tc.change(&changed)
 				valid := fgImageCaps(t)
 				caps := valid
 				kind, cause := CanonicalImageKind("STORE_INTEGRITY"), CanonicalImageError("canonical image identity mismatch")
-				if tc.name == "registryBeforeLag" || tc.name == "registryBeforeDatabase" {
+				switch tc.name {
+				case "registryBeforeLag", "registryBeforeDatabase":
 					caps, kind, cause = nil, "UNAVAILABLE", "canonical image registry missing"
+				case "bytes", "count":
+					cause = "canonical image counter mismatch"
 				}
 				got, probe, err := fgImageProbe(w, r, pair.complete, changed, caps)
 				retry := fgImageRead(t, w, r, pair.complete, owner, valid, 1)
@@ -1205,13 +1289,13 @@ func TestCanonicalImageEvidenceAvailability(t *testing.T) {
 			owner := fgImageOwner(t, w, applied)
 			var previous mdbx.TreePairQualificationV1
 			if name == "previousReader" {
-				fgImageView(t, w, owner, func(r *mdbx.Reader, pair fgImagePair) {
+				fgImageView(t, w, owner, 1, func(r *mdbx.Reader, pair fgImagePair) {
 					previous = pair.complete
 					got := fgImageRead(t, w, r, previous, owner, fgImageCaps(t), 1)
 					requireImagePresent(t, got, fgImageWant(t, w, applied))
 				})
 			}
-			fgImageView(t, w, owner, func(r *mdbx.Reader, pair fgImagePair) {
+			fgImageView(t, w, owner, 1, func(r *mdbx.Reader, pair fgImagePair) {
 				match, err := r.MatchesTreeDatabaseIDV1(w.database)
 				logicalMDBXAssert(t, match && err == nil, "active reader identity %v/%v", match, err)
 				caps := fgImageCaps(t)
@@ -1269,7 +1353,7 @@ func TestCanonicalImageEvidencePrivateRoles(t *testing.T) {
 		w.seed(t, 0, btMeta(0x10, id), mdbx.LogicalCounterValue(0, 0))
 		w.seedBinding(t, id, w.emptyBinding())
 	}
-	fgImageView(t, w, owner, func(r *mdbx.Reader, pair fgImagePair) {
+	fgImageView(t, w, owner, 0, func(r *mdbx.Reader, pair fgImagePair) {
 		expected := fgImageOwner(t, w, false)
 		expected.Authority.Authority.ActiveGenerationID = 3
 		expected.Authority.LagGenerationID, expected.Authority.Authority.NextGenerationID = 4, 5
@@ -1290,6 +1374,10 @@ func fgImageDetached(t *testing.T, value reflect.Value) {
 	case reflect.Pointer, reflect.Interface:
 		if !value.IsNil() {
 			fgImageDetached(t, value.Elem())
+		}
+	case reflect.Map:
+		if !value.IsNil() {
+			t.Fatal("canonical image retained a map")
 		}
 	case reflect.Struct:
 		for i := 0; i < value.NumField(); i++ {
@@ -1410,6 +1498,9 @@ func fgImageDamagedRead(t *testing.T, tc fgImageDamage) {
 	fgImageDetached(t, reflect.ValueOf(got))
 	if tc.class == "" {
 		requireImageFailure(t, got, "STORE_INTEGRITY", tc.cause)
+		if errors.Is(tc.cause, errLogicalMDBXAbsentCounter) {
+			logicalMDBXAssert(t, got.Cause.Error() == "stored canonical image counter absent" && stepSameError(errors.Unwrap(got.Cause), tc.cause), "absent image counter cause %v", got.Cause)
+		}
 		logicalMDBXAssert(t, first == nil && entered && next == nil, "logical disagreement changed view availability: %v/%v/%v", first, entered, next)
 		return
 	}

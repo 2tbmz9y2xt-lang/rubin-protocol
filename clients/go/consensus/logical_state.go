@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"sort"
 )
@@ -580,6 +581,21 @@ func (r *validatedLogicalStateCapRegistry) available() bool {
 	return r != nil && r.rows != nil
 }
 
+// validImageGeneration leaves room for LAG and the subsequent allocation cursor.
+func validImageGeneration(current uint64) bool {
+	return current != 0 && current <= math.MaxUint64-2
+}
+
+// validImagePair checks the allocation order before comparing with the next generation.
+func validImagePair(current, lag uint64) bool {
+	return validImageGeneration(current) && lag == current+1
+}
+
+// validImageImportPair excludes the initial active roles from the original IMAGE allocation.
+func validImageImportPair(current, lag uint64) bool {
+	return current >= 3 && validImagePair(current, lag)
+}
+
 // validAssurance checks the closed payload shape without authenticating history.
 func (f CanonicalImageFacts) validAssurance() bool {
 	switch f.Assurance {
@@ -590,8 +606,7 @@ func (f CanonicalImageFacts) validAssurance() bool {
 		if ref == nil || ref.OriginalDatabaseID == ([32]byte{}) {
 			return false
 		}
-		return allImageChecks(ref.OriginalCurrentID != 0, ref.OriginalLagID != 0,
-			ref.OriginalCurrentID != ref.OriginalLagID, ref.OriginalRole == 1)
+		return ref.OriginalRole == 1 && validImageImportPair(ref.OriginalCurrentID, ref.OriginalLagID)
 	default:
 		return false
 	}
@@ -609,17 +624,17 @@ func (f CanonicalImageFacts) validEndpoint() bool {
 }
 
 // evidence binds the next operand only after checking endpoint and counter bounds.
-func (f CanonicalImageFacts) evidence(registry *CanonicalImageRegistry) *CanonicalImageEvidence {
-	if !allImageChecks(f.DatabaseID != ([32]byte{}), f.Generation != 0, f.CommitmentVersion == 1,
+func (f CanonicalImageFacts) evidence(registry *CanonicalImageRegistry) (*CanonicalImageEvidence, error) {
+	if !allImageChecks(f.DatabaseID != ([32]byte{}), validImageGeneration(f.Generation), f.CommitmentVersion == 1,
 		f.ChainID != ([32]byte{}), f.GenesisHash != ([32]byte{}), f.validEndpoint(), f.validAssurance()) {
-		return nil
+		return nil, ImageIdentityMismatch
 	}
 	var next uint64
 	if f.Applied {
 		next = f.Height + 1
 	}
 	if !validLogicalStateCounterEnvelope(logicalStateCounters{bytes: f.LogicalStateBytes, entries: f.UTXOEntries}, next) {
-		return nil
+		return nil, ImageCounterMismatch
 	}
 	if f.Import != nil {
 		ref := *f.Import
@@ -629,7 +644,7 @@ func (f CanonicalImageFacts) evidence(registry *CanonicalImageRegistry) *Canonic
 	if registry.active(f.ChainID, next) {
 		out.CapActive, out.CapBytes = true, maxLogicalStateBytes
 	}
-	return out
+	return out, nil
 }
 
 // PreparedCanonicalImageEvidence selects the final image's cap without reading the current image.
@@ -638,7 +653,7 @@ func PreparedCanonicalImageEvidence(offered CanonicalImageFacts, registry *Canon
 		return CanonicalImageResult{Kind: CanonicalImageUnavailable, Cause: ImageRegistryMissing}
 	}
 	if offered.Origin == CanonicalImageFinal {
-		if value := offered.evidence(registry); value != nil {
+		if value, err := offered.evidence(registry); err == nil {
 			return CanonicalImageResult{Kind: CanonicalImagePresent, Value: value}
 		}
 	}
@@ -654,7 +669,7 @@ func (f CanonicalImageFacts) CheckedCurrentImage(value *CanonicalImageEvidence, 
 		return CanonicalImageResult{Kind: CanonicalImageUnavailable, Cause: ImageRegistryMissing}
 	}
 	if f.Origin == CanonicalImageCurrent {
-		if want := f.evidence(registry); reflect.DeepEqual(value, want) {
+		if want, err := f.evidence(registry); err == nil && reflect.DeepEqual(value, want) {
 			return CanonicalImageResult{Kind: CanonicalImagePresent, Value: want}
 		}
 	}

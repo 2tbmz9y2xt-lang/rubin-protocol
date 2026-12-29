@@ -3456,7 +3456,7 @@ func checkAppliedImageBounds(t *testing.T) {
 					current.Origin = 1
 					requireImagePresent(t, got, current)
 				} else {
-					requireImageFailure(t, got, "STORE_INTEGRITY", CanonicalImageError("canonical image counter mismatch"))
+					requireImageFailure(t, got, "STORE_INTEGRITY", CanonicalImageError("canonical image identity mismatch"))
 				}
 			})
 		})
@@ -3475,7 +3475,7 @@ func TestCanonicalImageEvidenceEnvelope(t *testing.T) {
 		requireImagePresent(t, got, CanonicalImageEvidence{CanonicalImageFacts: f, NextHeight: 2, CapActive: true, CapBytes: 1649267441664})
 		owner.Binding.Endpoint.BlockHash = f.GenesisHash
 		got = canonicalCounterResult(read, owner, registry)
-		requireImageFailure(t, got, "STORE_INTEGRITY", CanonicalImageError("canonical image counter mismatch"))
+		requireImageFailure(t, got, "STORE_INTEGRITY", CanonicalImageError("canonical image identity mismatch"))
 	})
 	t.Run("matchingNativeTotals", func(t *testing.T) {
 		f := imageTestFacts(t, true)

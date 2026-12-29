@@ -6,6 +6,7 @@ import (
 	"crypto/sha3"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"runtime"
 	"slices"
@@ -178,6 +179,11 @@ func TestCanonicalImageEvidencePrepared(t *testing.T) {
 			registry := imageRegistry(t, true)
 			got := f.prepared(t, offer, want.Value.CanonicalImageFacts, registry)
 			requireImageValue(t, got, want)
+			offer.ChainID[0] ^= 1
+			want.Value.ChainID[0] ^= 1
+			want.Value.CapActive, want.Value.CapBytes = false, 0
+			other := f.prepared(t, offer, want.Value.CanonicalImageFacts, registry)
+			requireImageValue(t, other, want)
 		})
 	}
 }
@@ -448,6 +454,58 @@ func checkRepeatedGenesis(t *testing.T) {
 	s.imageSource.current = imageFacts(true)
 	f.retry(t)
 	requireImageLocal(t, got)
+}
+
+func TestCanonicalImageEvidenceGenerations(t *testing.T) {
+	const last = math.MaxUint64 - 2
+	for _, tc := range []struct {
+		name                   string
+		current, original, lag uint64
+		valid                  bool
+	}{
+		{"imported", 1, 7, 8, true},
+		{"zero", 0, 7, 8, false},
+		{"lastCurrent", last, 7, 8, true},
+		{"noNext", last + 1, 7, 8, false},
+		{"noLag", last + 2, 7, 8, false},
+		{"initialPair", 1, 1, 2, false},
+		{"belowFirstImport", 1, 2, 3, false},
+		{"firstImport", 1, 3, 4, true},
+		{"gap", 1, 7, 9, false},
+		{"reversed", 1, 8, 7, false},
+		{"lastImport", 1, last, last + 1, true},
+		{"exhaustedImport", 1, last + 1, last + 2, false},
+		{"wrappedImport", 1, last + 2, 0, false},
+	} {
+		for _, path := range []string{"current", "prepared"} {
+			t.Run(tc.name+"/"+path, func(t *testing.T) {
+				f := newImageFixture(t, true)
+				s := f.engine.chainState
+				want := imagePresent(true)
+				want.Value.Generation, want.Value.Assurance, want.Value.Import = tc.current, 2, imageImport()
+				want.Value.Import.OriginalCurrentID, want.Value.Import.OriginalLagID = tc.original, tc.lag
+				offer := want.Value.CanonicalImageFacts
+				ref := *offer.Import
+				offer.Import = &ref
+				var got consensus.CanonicalImageResult
+				if path == "prepared" {
+					offer.Origin, want.Value.Origin = 2, 2
+					got = f.prepared(t, offer, want.Value.CanonicalImageFacts, s.imageSource.registry)
+				} else {
+					s.imageSource.current = offer
+					f.result.Value.CanonicalImageFacts = offer
+					got = f.capture(t, want.Value.CanonicalImageFacts)
+					s.imageSource.current = imageFacts(true)
+					f.retry(t)
+				}
+				if tc.valid {
+					requireImageValue(t, got, want)
+				} else {
+					requireImageLocal(t, got)
+				}
+			})
+		}
+	}
 }
 
 func TestCanonicalImageEvidenceImport(t *testing.T) {
