@@ -779,7 +779,7 @@ func initGenesisRefusals(t *testing.T) {
 		{"active-publication", published(DevnetGenesisBlockBytes()), inconsistent},
 		{"publication-last-byte", tail, inconsistent},
 		{"publication-header-byte", func(u *initUse) { u.in.genesis.Published[140] ^= 1 }, inconsistent},
-		{"publication-first-transaction-byte", func(u *initUse) { u.in.genesis.Published[148] ^= 1 }, inconsistent},
+		{"publication-transaction-count", func(u *initUse) { u.in.genesis.Published[148] ^= 1 }, inconsistent},
 		{"no-provenance", untagged, inconsistent},
 		{"publication-before-provenance", all(absent, untagged), unavailable},
 		{"no-publication-before-source", all(absent, initUnnamed), unavailable},
@@ -1806,13 +1806,17 @@ func initUnwind(t *testing.T) {
 	}
 }
 
-// initRetention funds exactly one record of unit work: 252 fixed bytes and one Work byte. The snapshot ceiling of that
-// owner is the inventory of the record and below the retained bytes.
+// initRetention funds exactly one record of unit work: 252 fixed bytes and one Work byte, under a snapshot ceiling
+// of 4096 and under one that is the inventory of the record and below the retained bytes.
 func initRetention(t *testing.T) {
-	limits := initLimits()
-	limits.MaxRetainedBytes, limits.MaxSnapshotBytes = 253, 180
-	u := initNew(t, limits, initSet().root)
-	u.admitted(t, u.call(), 180, initSet().root)
+	for _, ceiling := range []uint64{4096, 180} {
+		t.Run(fmt.Sprintf("snapshot-ceiling-%d", ceiling), func(t *testing.T) {
+			limits := initLimits()
+			limits.MaxRetainedBytes, limits.MaxSnapshotBytes = 253, ceiling
+			u := initNew(t, limits, initSet().root)
+			u.admitted(t, u.call(), 180, initSet().root)
+		})
+	}
 	for name, received := range map[string]initRecords{"empty": nil, "child": {initSet().child}} {
 		t.Run("version-before-capacity-"+name, func(t *testing.T) {
 			low := initLimits()
