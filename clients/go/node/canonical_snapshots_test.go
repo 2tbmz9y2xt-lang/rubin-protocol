@@ -17,9 +17,10 @@ import (
 )
 
 type imageFixture struct {
-	engine *SyncEngine
-	result consensus.CanonicalImageResult
-	calls  int
+	engine     *SyncEngine
+	result     consensus.CanonicalImageResult
+	oldApplied bool
+	calls      int
 }
 
 // imageFacts pins one independently expected generation and the published first endpoint.
@@ -71,7 +72,7 @@ func imageRegistry(t *testing.T, active bool) *consensus.CanonicalImageRegistry 
 func newImageFixture(t *testing.T, applied bool) *imageFixture {
 	t.Helper()
 	s := NewChainState()
-	f := &imageFixture{engine: &SyncEngine{chainState: s}, result: imagePresent(applied)}
+	f := &imageFixture{engine: &SyncEngine{chainState: s}, result: imagePresent(applied), oldApplied: applied}
 	s.imageSource = canonicalImageSource{
 		current: imageFacts(applied), registry: imageRegistry(t, true),
 		read: func() consensus.CanonicalImageResult {
@@ -135,17 +136,27 @@ func requireImageLocal(t *testing.T, got consensus.CanonicalImageResult) {
 	requireImageRefusal(t, got, "LOCAL_INVARIANT", consensus.CanonicalImageError("invalid canonical image carrier"))
 }
 
-// prepared calls the final path with the transition guard held and checks current read isolation.
+// prepared checks the next admitted current read after releasing the transition guard.
 func (f *imageFixture) prepared(t *testing.T, offer, expected consensus.CanonicalImageFacts, registry *consensus.CanonicalImageRegistry) consensus.CanonicalImageResult {
 	t.Helper()
-	f.engine.mutationMu.Lock()
-	defer f.engine.mutationMu.Unlock()
-	s := f.engine.chainState
-	s.admissionMu.Lock()
-	defer s.admissionMu.Unlock()
-	got := s.capturePreparedImage(offer, expected, registry)
-	if f.calls != 0 {
-		t.Fatalf("prepared capture read current %d times", f.calls)
+	old := imagePresent(f.oldApplied)
+	before, fault := f.calls, f.engine.persistenceFault
+	got := func() consensus.CanonicalImageResult {
+		f.engine.mutationMu.Lock()
+		defer f.engine.mutationMu.Unlock()
+		s := f.engine.chainState
+		s.admissionMu.Lock()
+		defer s.admissionMu.Unlock()
+		return s.capturePreparedImage(offer, expected, registry)
+	}()
+	reads := f.calls - before
+	current := f.capture(t, old.Value.CanonicalImageFacts)
+	if reads != 0 {
+		t.Fatalf("prepared capture read current %d times", reads)
+	}
+	requireImageValue(t, current, old)
+	if f.engine.persistenceFault != fault || f.engine.TerminalFaulted() || f.engine.mutationAllowed() != nil {
+		t.Fatal("prepared capture changed the terminal fault or mutation permission")
 	}
 	return got
 }
@@ -161,7 +172,6 @@ func TestCanonicalImageEvidencePrepared(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newImageFixture(t, false)
 			requireImageValue(t, f.capture(t, imageFacts(false)), imagePresent(false))
-			f.calls = 0
 			offer, want := imageFacts(true), imagePresent(true)
 			offer.Origin, offer.Generation = 2, tc.generation
 			want.Value.Origin, want.Value.Generation = 2, tc.generation
@@ -173,6 +183,22 @@ func TestCanonicalImageEvidencePrepared(t *testing.T) {
 }
 
 func TestCanonicalImageEvidencePreparedRefusal(t *testing.T) {
+	t.Run("countWithinBounds", func(t *testing.T) {
+		f := newImageFixture(t, false)
+		registry := imageRegistry(t, true)
+		want := imagePresent(true)
+		want.Value.Origin, want.Value.LogicalStateBytes = 2, 112
+		expected := want.Value.CanonicalImageFacts
+		offer := expected
+		offer.UTXOEntries = 2
+		two := imagePresent(true)
+		two.Value.Origin, two.Value.LogicalStateBytes, two.Value.UTXOEntries = 2, 112, 2
+		requireImageValue(t, f.prepared(t, offer, offer, registry), two)
+		got := f.prepared(t, offer, expected, registry)
+		retry := f.prepared(t, expected, expected, registry)
+		requireImageLocal(t, got)
+		requireImageValue(t, retry, want)
+	})
 	cases := []struct {
 		name   string
 		change func(*consensus.CanonicalImageFacts)

@@ -1111,6 +1111,8 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 		})
 	}
 	approved := map[string]int{}
+	imageBridge, bridgeFound := consensusPackage.Scope().Lookup("readCanonicalImageCounters").(*types.Func)
+	logicalMDBXAssert(t, bridgeFound && filepath.Base(fset.PositionFor(imageBridge.Pos(), false).Filename) == "logical_state_mdbx_cgo.go", "canonical image counter reader missing or misplaced")
 	imageReads := map[string]int{}
 	recheck := 0
 	enclosing := func(n ast.Node) *ast.FuncDecl {
@@ -1137,12 +1139,14 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 		if declared[object] {
 			var owner string
 			var literal bool
+			var imageRead bool
 			for n := parents[ident]; n != nil; n = parents[n] {
 				if _, ok := n.(*ast.FuncLit); ok {
 					literal = true
 				}
 				if fn, ok := n.(*ast.FuncDecl); ok {
 					owner = fn.Name.Name
+					imageRead = !literal && fn.Recv == nil && info.Defs[fn.Name] == imageBridge
 					break
 				}
 			}
@@ -1152,7 +1156,6 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 			}
 			call, direct := parents[callee].(*ast.CallExpr)
 			step := strings.HasSuffix(fset.Position(ident.Pos()).Filename, "replay_step_mdbx_cgo.go") && !literal && (owner == "stateBatch" || owner == "Counters" && ident.Name == "Counters" || owner == "Lookup" && ident.Name == "Lookup")
-			imageRead := owner == "readCanonicalImageCounters" && !literal && filepath.Base(fset.Position(ident.Pos()).Filename) == "logical_state_mdbx_cgo.go"
 			if imageRead {
 				imageReads[ident.Name]++
 			}
