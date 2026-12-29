@@ -22,6 +22,7 @@ func TestPairFirstSelectionV1(t *testing.T) {
 	t.Run("repeat", testFirstRepeat)
 	t.Run("shape", testFirstShape)
 	t.Run("shape_before_cancellation", testFirstShapePriority)
+	t.Run("shape_without_context", testFirstShapeWithoutContext)
 	t.Run("codec_generations", testFirstCodecGenerations)
 	t.Run("recoverable_admission", testFirstRecoverableAdmission)
 	t.Run("closed_admission", testFirstClosedAdmission)
@@ -30,12 +31,14 @@ func TestPairFirstSelectionV1(t *testing.T) {
 	t.Run("identity", testFirstIdentity)
 	t.Run("other_selector", testFirstOtherSelector)
 	t.Run("unselected_at_one", testFirstUnselectedAtOne)
+	t.Run("stale_sequence", testFirstStaleSequence)
 	t.Run("damaged_image", testFirstDamagedImage)
 	t.Run("damaged_image_priority", testFirstDamagedImagePriority)
 	t.Run("clean_write_failure", testFirstCleanWriteFailure)
 	t.Run("latched", testFirstLatched)
 	t.Run("lost_acknowledgement", testFirstLostAcknowledgement)
 	t.Run("contention_and_late_cancellation", testFirstContention)
+	t.Run("directory_lock", testFirstDirectoryLock)
 	t.Run("single_context_decision", testFirstContextDecision)
 }
 
@@ -182,6 +185,17 @@ func wantReopened(t *testing.T, s *Store, dir string, want RecordV1) *Store {
 	return fresh
 }
 
+// wantNoStore closes a store that an expected refusal returned before failing.
+func wantNoStore(t *testing.T, s *Store, err error, code string) *ErrorV1 {
+	t.Helper()
+	if s != nil {
+		if closeErr := s.CloseV1(); closeErr != nil {
+			t.Error(closeErr)
+		}
+	}
+	return wantNilStore(t, s, err, "open", code)
+}
+
 func testFirstPublication(t *testing.T) {
 	longRoot := "/" + strings.Repeat("r", 767)
 	for _, row := range []struct {
@@ -190,6 +204,7 @@ func testFirstPublication(t *testing.T) {
 		stamp      uint64
 	}{
 		{"relative_basename", "/private/controlled", DatabaseLocationV1{2, "data", [32]byte{7}}, 5},
+		{"relative_basename_wide_stamp", "/private/controlled", DatabaseLocationV1{2, "data", [32]byte{7}}, 1<<32 + 5},
 		{"absolute_path", "/private/controlled", DatabaseLocationV1{1, "/native/first", [32]byte{0: 8, 31: 9}}, 0},
 		{"maximum_root_and_path", longRoot, DatabaseLocationV1{1, "/" + strings.Repeat("p", 767), [32]byte{0: 10, 31: 11}}, ^uint64(0)},
 		{"maximum_root_and_basename", longRoot, DatabaseLocationV1{2, strings.Repeat("b", 255), [32]byte{0: 12, 31: 13}}, 5},
@@ -281,6 +296,7 @@ func generationShapeRows() []shapeRow {
 	var rows []shapeRow
 	for _, pair := range [][2]uint64{
 		{0, 2}, {1, 0}, {1, 1}, {2, 1}, {3, 2}, {1, 3}, {2, 3}, {3, 4}, {1<<32 + 1, 1<<32 + 2},
+		{1<<32 + 1, 2}, {1, 1<<32 + 2},
 	} {
 		rows = append(rows, shapeRow{fmt.Sprintf("generations_%d_%d", pair[0], pair[1]), func(_ *IdentityV1, p *PairBindingV1) {
 			p.CurrentGeneration, p.LagGeneration = pair[0], pair[1]
@@ -328,12 +344,16 @@ func endedContexts(t *testing.T) []endedContext {
 	}
 }
 
-func testFirstShapePriority(t *testing.T) {
-	for _, row := range []shapeRow{
+func priorityShapeRows() []shapeRow {
+	return []shapeRow{
 		{"relative_root", func(id *IdentityV1, _ *PairBindingV1) { id.DatabaseRoot = "controlled" }},
 		{"zero_database", func(_ *IdentityV1, p *PairBindingV1) { p.Database.DatabaseID = [32]byte{} }},
 		{"reversed_generations", func(_ *IdentityV1, p *PairBindingV1) { p.CurrentGeneration, p.LagGeneration = 2, 1 }},
-	} {
+	}
+}
+
+func testFirstShapePriority(t *testing.T) {
+	for _, row := range priorityShapeRows() {
 		t.Run(row.name, func(t *testing.T) {
 			s, o, _ := created(t, controlledIdentity())
 			id, binding := controlledIdentity(), initialPair()
@@ -349,6 +369,32 @@ func testFirstShapePriority(t *testing.T) {
 			r, err := selectInitial(s)
 			wantResult(t, r, err, ResultV1{2, 1, false}, "valid request after cancellation")
 			wantRecord(t, s, firstSelected(controlledIdentity(), initialPair()))
+		})
+	}
+}
+
+// testFirstShapeWithoutContext refuses each priority shape before a context call, with a free and
+// a held mutex.
+func testFirstShapeWithoutContext(t *testing.T) {
+	for _, row := range priorityShapeRows() {
+		t.Run(row.name, func(t *testing.T) {
+			s, o, _ := created(t, controlledIdentity())
+			id, binding := controlledIdentity(), initialPair()
+			row.edit(&id, &binding)
+			free, held, ended := newExpiringContext(), newExpiringContext(), newExpiringContext()
+			r, err := s.SelectFirstV1(free, id, binding)
+			wantRefusal(t, r, err, "refused", ResultV1{}, errShapeV1)
+			wantInspections(t, free)
+			release := holdMutex(t, s)
+			r, err = joinSelection(t, release, func() (ResultV1, error) { return s.SelectFirstV1(held, id, binding) })
+			release()
+			wantRefusal(t, r, err, "refused", ResultV1{}, errShapeV1)
+			wantInspections(t, held)
+			ended.cancel()
+			r, err = s.SelectFirstV1(ended, controlledIdentity(), initialPair())
+			wantRefusal(t, r, err, "precommit", ResultV1{}, context.Canceled)
+			wantInspections(t, ended, "Err")
+			wantEvents(t, o, 0)
 		})
 	}
 }
@@ -520,13 +566,28 @@ func testFirstUnselectedAtOne(t *testing.T) {
 	wantRecord(t, s, v)
 }
 
+func testFirstStaleSequence(t *testing.T) {
+	for _, sequence := range []uint64{17, ^uint64(0)} {
+		t.Run(fmt.Sprintf("sequence_%d", sequence), func(t *testing.T) {
+			v := firstSelected(controlledIdentity(), initialPair())
+			v.Sequence = sequence
+			s, _ := existing(t, v)
+			o := installFaults(t, s)
+			r, err := selectInitial(s)
+			wantRefusal(t, r, err, "stale", ResultV1{1, sequence, false}, nil)
+			wantEvents(t, o, 0)
+			wantRecord(t, s, v)
+		})
+	}
+}
+
 func testFirstDamagedImage(t *testing.T) {
 	image := fixtureBytes(unselected(controlledIdentity()))
 	t.Run("durable", func(t *testing.T) {
 		dir := directory(t)
 		writeFixture(t, dir, image[:len(image)-1])
 		s, err := OpenV1(dir, controlledIdentity())
-		e := wantNilStore(t, s, err, "open", "integrity")
+		e := wantNoStore(t, s, err, "integrity")
 		wantCauses(t, e, errShapeV1)
 	})
 	t.Run("owned", func(t *testing.T) {
@@ -584,19 +645,19 @@ func testFirstCleanWriteFailure(t *testing.T) {
 			r, err := selectInitial(s)
 			wantCauses(t, wantDirect(t, r, err, "precommit", ResultV1{1, 0, false}), cause)
 			wantControlEffects(t, o, 0, 0)
-			if next == "retry" {
-				wantRecord(t, s, unselected(controlledIdentity()))
-				r, err = selectInitial(s)
-				wantResult(t, r, err, ResultV1{2, 1, false}, "retry after clean write failure")
-				wantRecord(t, s, firstSelected(controlledIdentity(), initialPair()))
-			} else {
-				fresh := wantReopened(t, s, dir, unselected(controlledIdentity()))
-				r, err = selectInitial(fresh)
-				wantResult(t, r, err, ResultV1{2, 1, false}, "selection after reopen")
-				wantRecord(t, fresh, firstSelected(controlledIdentity(), initialPair()))
-			}
 			wantConsumed(t, o)
 			wantLeaf(t, dir, "outer-control.pending", false)
+			owner := s
+			if next == "retry" {
+				wantRecord(t, s, unselected(controlledIdentity()))
+			} else {
+				owner = wantReopened(t, s, dir, unselected(controlledIdentity()))
+			}
+			o = installFaults(t, owner)
+			r, err = selectInitial(owner)
+			wantResult(t, r, err, ResultV1{2, 1, false}, "selection after clean write failure")
+			wantRecord(t, owner, firstSelected(controlledIdentity(), initialPair()))
+			wantOnePublication(t, o, dir)
 		})
 	}
 }
@@ -674,7 +735,7 @@ func checkFirstLatched(t *testing.T, row latchedRow, next string) {
 	want := causes()
 	wantCauses(t, e, want...)
 	if row.name == "rename_eio_after_effect" {
-		wantScratchAbsent(t, want, dir)
+		wantScratchAbsent(t, want, s.dir)
 	}
 	n := len(o.events)
 	if next == "select" {
@@ -697,10 +758,11 @@ func checkFirstLatched(t *testing.T, row latchedRow, next string) {
 	}
 	require(t, s.CloseV1())
 	fresh, err := OpenV1(dir, controlledIdentity())
-	_ = wantNilStore(t, fresh, err, "open", "unresolved")
+	_ = wantNoStore(t, fresh, err, "unresolved")
 }
 
-// wantScratchAbsent requires the cleanup path error left by an already renamed scratch.
+// wantScratchAbsent requires the cleanup path error left by an already renamed scratch in the
+// directory of the store.
 func wantScratchAbsent(t *testing.T, causes []error, dir string) {
 	t.Helper()
 	if len(causes) != 2 {
@@ -876,51 +938,111 @@ func testFirstContention(t *testing.T) {
 	wantOnePublication(t, o, dir)
 }
 
-// expiringContext is live for its first inspection and ended for later ones. It records the
-// names of its called context methods in order.
+// lockProbe is one independent open of the directory and the releases seen at that time.
+type lockProbe struct {
+	store    *Store
+	err      error
+	releases int
+}
+
+// testFirstDirectoryLock opens the directory independently at the scratch write, at the
+// acknowledgement and after the selection.
+func testFirstDirectoryLock(t *testing.T) {
+	s, o, dir := created(t, controlledIdentity())
+	var probes []lockProbe
+	probe := func() {
+		other, err := OpenV1(dir, controlledIdentity())
+		if other != nil {
+			t.Cleanup(func() { require(t, other.CloseV1()) })
+		}
+		probes = append(probes, lockProbe{other, err, o.releases})
+	}
+	write, ack := s.ops.write, s.ops.ack
+	s.ops.write = func(f *os.File, b []byte) (int, error) {
+		probe()
+		return write(f, b)
+	}
+	s.ops.ack = func() error {
+		probe()
+		return ack()
+	}
+	r, err := selectInitial(s)
+	probe()
+	wantResult(t, r, err, ResultV1{2, 1, false}, "first selection")
+	if len(probes) != 3 {
+		t.Fatalf("independent opens: got %d want 3", len(probes))
+	}
+	for at, p := range probes {
+		_ = wantNoStore(t, p.store, p.err, "busy")
+		if p.releases != 0 {
+			t.Fatalf("open %d saw %d directory releases", at, p.releases)
+		}
+	}
+	wantOnePublication(t, o, dir)
+	wantReopened(t, s, dir, firstSelected(controlledIdentity(), initialPair()))
+	if o.releases != 1 {
+		t.Fatalf("directory releases after close: %d", o.releases)
+	}
+}
+
+// expiringContext ends a real context at its first inspection, after taking that answer. It
+// records the names of its called context methods in order. Its deadline has always passed.
 type expiringContext struct {
-	calls []string
-	done  chan struct{}
+	parent context.Context
+	cancel context.CancelFunc
+	mu     sync.Mutex
+	calls  []string
 }
 
 func newExpiringContext() *expiringContext {
-	return &expiringContext{done: make(chan struct{})}
+	parent, cancel := context.WithCancel(context.Background())
+	return &expiringContext{parent: parent, cancel: cancel}
 }
 
-// live records one inspection and ends the context after the first.
-func (c *expiringContext) live(method string) bool {
+// end records one inspection and ends the context. The caller holds the lock.
+func (c *expiringContext) end(method string) {
 	c.calls = append(c.calls, method)
-	if len(c.calls) == 1 {
-		close(c.done)
-		return true
-	}
-	return false
+	c.cancel()
 }
 
 func (c *expiringContext) Err() error {
-	if c.live("Err") {
-		return nil
-	}
-	return context.Canceled
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	err := c.parent.Err()
+	c.end("Err")
+	return err
 }
 
 func (c *expiringContext) Done() <-chan struct{} {
-	if c.live("Done") {
-		return nil
-	}
-	return c.done
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.end("Done")
+	return c.parent.Done()
 }
 
 func (c *expiringContext) Deadline() (time.Time, bool) {
-	if c.live("Deadline") {
-		return time.Time{}, false
-	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.end("Deadline")
 	return time.Unix(0, 0), true
 }
 
-func (c *expiringContext) Value(any) any {
-	c.live("Value")
-	return nil
+func (c *expiringContext) Value(key any) any {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.end("Value")
+	return c.parent.Value(key)
+}
+
+// wantInspections compares the called context methods in order.
+func wantInspections(t *testing.T, c *expiringContext, want ...string) {
+	t.Helper()
+	c.mu.Lock()
+	calls := slices.Clone(c.calls)
+	c.mu.Unlock()
+	if !slices.Equal(calls, want) {
+		t.Fatalf("context inspections: got %v want %v", calls, want)
+	}
 }
 
 // outcome is one expected selection result. An empty code is success, and joined file
@@ -1073,9 +1195,7 @@ func checkContextDecision(t *testing.T, s *Store, o *observedFS, row decisionRow
 	r, err := joinSelection(t, release, func() (ResultV1, error) { return s.SelectFirstV1(ctx, id, initialPair()) })
 	e := wantOutcome(t, r, err, row.first)
 	wantControlEffects(t, o, acks+row.acks, opens)
-	if !slices.Equal(ctx.calls, []string{"Err"}) {
-		t.Fatalf("context inspections: got %v, want one Err call", ctx.calls)
-	}
+	wantInspections(t, ctx, "Err")
 	if retained == nil {
 		retained = e
 	}
