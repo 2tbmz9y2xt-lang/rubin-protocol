@@ -47,7 +47,14 @@ type treePlanV1 struct {
 	scope            *largeImageScope // owned pair-only physical scope; nil otherwise, exclusive with context
 	tip              *canonicalTipCell
 	preserveReplay   bool
+	exactEmpty       bool // owned Pair.exactEmpty
 }
+
+// The meta rows of an exact-empty store and of the same store after its first empty pair.
+const (
+	treeEmptyMetaRowsV1 uint64 = 3
+	treePairMetaRowsV1  uint64 = 8
+)
 
 // residualPresentV1 reports whether the plan has one residual scope: the physical scope or the context window.
 func (p *treePlanV1) residualPresentV1() bool {
@@ -529,7 +536,7 @@ func (c *treeComposeV1) runV1() {
 		err = t.pairPreflightV1(w.plan.pair, w.plan.consulted)
 	}
 	if err == nil {
-		err = c.entryMatchV1("OLD/write snapshot mismatch")
+		err = c.snapshotMatchV1(treeEmptyMetaRowsV1, "OLD/write snapshot mismatch")
 	}
 	if err != nil {
 		c.abortV1(err, -1)
@@ -578,11 +585,23 @@ func (c *treeComposeV1) holdV1() error {
 	if err != nil {
 		return err
 	}
-	err = c.entryMatchV1("final update image mismatch")
+	err = c.snapshotMatchV1(treePairMetaRowsV1, "final update image mismatch")
 	if err != nil {
 		return err
 	}
 	return c.reserveV1()
+}
+
+// snapshotMatchV1 checks ENTRY equality of the write transaction. A plan bound to the exact-empty store then requires meta
+// rows in meta-v1, no row in the eight other families and the exact catalog there; a failed read keeps its own error.
+func (c *treeComposeV1) snapshotMatchV1(meta uint64, diag string) error {
+	err := c.entryMatchV1(diag)
+	if err != nil || !c.writer.plan.exactEmpty {
+		return err
+	}
+	t := c.writer.t
+	old, next, err := treeFamilyCountsV1(t.write, t.handles, meta, treePairMetaRowsV1)
+	return imageMergeErrV1(old || next, err, diag)
 }
 
 // boundedHoldV1 reserves the complete future readback before the first write.
@@ -810,6 +829,19 @@ func (c *treeComposeV1) pairTruthV1(read *C.MDBX_txn, _ error) (CommitTruth, err
 		if err != nil {
 			return CommitTruthUnknown, err
 		}
+	}
+	return c.pairVerdictV1(read, old, next)
+}
+
+// pairVerdictV1 selects the truth, OLD first. For a plan bound to the exact-empty store both hypotheses also need their own
+// meta count, eight empty families and the exact catalog, read in full even when neither hypothesis holds any more.
+func (c *treeComposeV1) pairVerdictV1(read *C.MDBX_txn, old, next bool) (CommitTruth, error) {
+	if c.writer.plan.exactEmpty {
+		empty, paired, err := treeFamilyCountsV1(read, c.writer.t.handles, 0, treePairMetaRowsV1)
+		if err != nil {
+			return CommitTruthUnknown, err
+		}
+		old, next = old && empty, next && paired
 	}
 	if old {
 		return CommitTruthOld, nil
