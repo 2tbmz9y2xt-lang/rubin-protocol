@@ -663,6 +663,9 @@ func TestImageCompleteTargetStoredRecord(t *testing.T) {
 	t.Run("base_equals_tip_height", func(t *testing.T) {
 		testTargetBaseAtTipAndBelowTip(t, w)
 	})
+	t.Run("identity_min_chain_work_higher_than_path", func(t *testing.T) {
+		testTargetHigherMinChainWork(t, w)
+	})
 }
 
 func runTargetStoredCase(t *testing.T, w *historyTestWorld, tc targetStoredCase) {
@@ -726,6 +729,28 @@ func testTargetBaseAtTipAndBelowTip(t *testing.T, w *historyTestWorld) {
 	badWork := baseBelowTip.record
 	badWork.targetWork = imageCompleteWork40FromUint64(900)
 	assertTargetCompareOutcome(t, r2, attempt2, badWork, []uint64{100, 721}, imageCompleteTargetWrong)
+}
+
+func testTargetHigherMinChainWork(t *testing.T, w *historyTestWorld) {
+	t.Helper()
+	pathIntent := w.checkpoint.OriginalSourceIntent
+	pathIntent.Context.PinHeight = 100
+	pathIntent.Context.PinBlockHash = w.facts[100].Hash
+	pathIntent.Context.MinChainWork = imageCompleteWork40FromUint64(15_840)
+	logicalMDBXAssert(t, pathIntent.Validate() == nil, "path intent with lower min chain work invalid")
+	path := imageCompleteTargetPath{
+		record:     targetRecordFromIntent(pathIntent),
+		baseHeader: w.facts[pathIntent.Base.Height].RawHeader,
+	}
+	storedIntent := pathIntent
+	storedIntent.Context.MinChainWork = w.facts[15_840].CumulativeChainwork
+	storedIntent.Target.TipHeight = 15_841
+	storedIntent.Target.CumulativeChainwork = imageCompleteWork40FromUint64(15_842)
+	logicalMDBXAssert(t, storedIntent.Validate() == nil, "stored intent with higher min chain work invalid")
+	r := newTargetTestRun(t, w.facts, path.record.targetHeight, historyGenerousBudget())
+	attempt := bindTargetBaseline(t, r, path)
+	r.onLookup = func(uint64, *ImageCompleteHeaderFactV1) error { return errTargetInjected }
+	assertTargetCompareOutcome(t, r, attempt, targetRecordFromIntent(storedIntent), nil, imageCompleteTargetLocal)
 }
 
 // TestImageCompleteTargetPathFacts verifies local contradictions in base binding and path-fact validation.
@@ -837,6 +862,9 @@ func TestImageCompleteTargetPathFacts(t *testing.T) {
 	})
 	t.Run("tip_validation_guards", func(t *testing.T) {
 		testTargetTipValidationGuards(t, w)
+	})
+	t.Run("tip_distinct_utxo_root_disproves_stored_base", func(t *testing.T) {
+		testTargetTipDistinctUTXORoot(t, w)
 	})
 }
 
@@ -951,6 +979,56 @@ func targetTipHeaderWithWork(t *testing.T, src ImageCompleteHeaderFactV1, wantWo
 	return raw, hash
 }
 
+func targetTipHeaderWithUTXORoot(t *testing.T, src ImageCompleteHeaderFactV1, utxoRoot [32]byte) ([Initial148HeaderBytes]byte, [32]byte) {
+	t.Helper()
+	hdr, err := ParseInitial148HeaderBytes(src.RawHeader[:])
+	logicalMDBXAssert(t, err == nil, "parse tip header: %v", err)
+	hdr.UtxoRoot = utxoRoot
+	raw := EncodeInitial148Header(hdr)
+	for Initial148PowCheck(raw[:], hdr.Target) != nil {
+		hdr.Nonce++
+		raw = EncodeInitial148Header(hdr)
+	}
+	hash, hErr := Initial148BlockHash(raw[:])
+	logicalMDBXAssert(t, hErr == nil, "hash tip header with root: %v", hErr)
+	return raw, hash
+}
+
+func testTargetTipDistinctUTXORoot(t *testing.T, w *historyTestWorld) {
+	t.Helper()
+	altRoot := targetFlipBit(w.entries.root)
+	rawTip, hashTip := targetTipHeaderWithUTXORoot(t, w.facts[15_840], altRoot)
+	path, rec, _ := targetFixtureForPin(t, w, 100)
+	path.record.targetHash = hashTip
+	cases := []struct {
+		name        string
+		baseRoot    [32]byte
+		wantVerdict imageCompleteTargetVerdict
+	}{
+		{"wrong_root", w.entries.root, imageCompleteTargetWrong},
+		{"matching_root", altRoot, imageCompleteTargetLocal},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stored := rec
+			stored.baseHeight = 15_840
+			stored.baseHash = hashTip
+			stored.baseUTXORoot = tc.baseRoot
+			stored.targetHash = targetFlipBit(hashTip)
+			r := newTargetTestRun(t, w.facts, path.record.targetHeight, historyGenerousBudget())
+			attempt := bindTargetBaseline(t, r, path)
+			r.onLookup = func(h uint64, fact *ImageCompleteHeaderFactV1) error {
+				if h == 15_840 {
+					fact.RawHeader = rawTip
+					fact.Hash = hashTip
+				}
+				return nil
+			}
+			assertTargetCompareOutcome(t, r, attempt, stored, []uint64{100, 15_839, 15_840}, tc.wantVerdict)
+		})
+	}
+}
+
 func testTargetTipWorkContradictions(t *testing.T, w *historyTestWorld) {
 	t.Helper()
 	work21602 := imageCompleteWork40FromUint64(21_602)
@@ -1048,6 +1126,55 @@ func testTargetTipWorkContradictions(t *testing.T, w *historyTestWorld) {
 			assertTargetCompareOutcome(t, r, attempt, stored, []uint64{100, 15_839, 15_840}, tc.wantVerdict)
 		})
 	}
+	t.Run("stored_target_work_below_tip_work_disproves", func(t *testing.T) {
+		testTargetLowerStoredWorkDisproves(t, w, raw2, hash2)
+	})
+	t.Run("source_fact_work_below_path_work", func(t *testing.T) {
+		testTargetSourceFactWorkBelowPath(t, w)
+	})
+}
+
+func testTargetLowerStoredWorkDisproves(t *testing.T, w *historyTestWorld, raw2 [Initial148HeaderBytes]byte, hash2 [32]byte) {
+	t.Helper()
+	path, _, pathIntent := targetFixtureForPin(t, w, 100)
+	path.record.targetHeight = 15_840
+	path.record.targetHash = hash2
+	path.record.targetWork = imageCompleteWork40FromUint64(15_842)
+	storedIntent := pathIntent
+	storedIntent.Target.TipHeight = 15_840
+	storedIntent.Target.TipHash = hash2
+	storedIntent.Target.CumulativeChainwork = w.facts[15_840].CumulativeChainwork
+	logicalMDBXAssert(t, storedIntent.Validate() == nil, "stored intent with lower tip work invalid")
+	r := newTargetTestRun(t, w.facts, path.record.targetHeight, historyGenerousBudget())
+	attempt := bindTargetBaseline(t, r, path)
+	r.onLookup = func(h uint64, fact *ImageCompleteHeaderFactV1) error {
+		if h == 15_839 {
+			fact.CumulativeChainwork = imageCompleteWork40FromUint64(15_840)
+		}
+		if h == 15_840 {
+			fact.RawHeader = raw2
+			fact.Hash = hash2
+			fact.CumulativeChainwork = imageCompleteWork40FromUint64(15_842)
+		}
+		return nil
+	}
+	assertTargetCompareOutcome(t, r, attempt, targetRecordFromIntent(storedIntent), []uint64{100, 15_839, 15_840}, imageCompleteTargetWrong)
+}
+
+func testTargetSourceFactWorkBelowPath(t *testing.T, w *historyTestWorld) {
+	t.Helper()
+	path, stored, _ := targetFixtureForPin(t, w, 100)
+	stored.targetHeight = 15_841
+	stored.targetWork = imageCompleteWork40FromUint64(15_842)
+	r := newTargetTestRun(t, w.facts, path.record.targetHeight, historyGenerousBudget())
+	attempt := bindTargetBaseline(t, r, path)
+	r.onLookup = func(h uint64, fact *ImageCompleteHeaderFactV1) error {
+		if h == 15_840 {
+			fact.CumulativeChainwork = imageCompleteWork40FromUint64(15_840)
+		}
+		return nil
+	}
+	assertTargetCompareOutcome(t, r, attempt, stored, []uint64{100, 15_839, 15_840}, imageCompleteTargetLocal)
 }
 
 func testTargetTipValidationGuards(t *testing.T, w *historyTestWorld) {
@@ -1315,8 +1442,10 @@ func testTargetPollDuringLookup(t *testing.T, w *historyTestWorld) {
 	}{
 		{"guard_lost", func(r *targetTestRun) { r.revoked = true }, imageHistoryStaleGuard, nil},
 		{"incarnation_changed", func(r *targetTestRun) { r.incarnation++ }, imageHistoryStaleGuard, nil},
+		{"incarnation_decreased", func(r *targetTestRun) { r.incarnation-- }, imageHistoryStaleGuard, nil},
 		{"context_canceled", func(r *targetTestRun) { r.ctxErr = errHistoryCtx; r.cancel() }, imageHistoryCanceled, errHistoryCtx},
 		{"deadline_expired", func(r *targetTestRun) { r.now = r.deadline }, imageHistoryCanceled, context.DeadlineExceeded},
+		{"deadline_past", func(r *targetTestRun) { r.now = r.deadline.Add(time.Second) }, imageHistoryCanceled, context.DeadlineExceeded},
 		{
 			"context_before_guard_and_deadline",
 			func(r *targetTestRun) {
@@ -1817,6 +1946,9 @@ func TestImageCompleteTargetPinAtPrevTip(t *testing.T) {
 	})
 	testTargetPrevTipEdgeCases(t, pruned, prunedExt)
 	testTargetBaseNearTipPrevWork(t, pruned)
+	t.Run("stored_target_height_below_tip_disproves", func(t *testing.T) {
+		testTargetLowerStoredHeightDisproves(t, pruned, prunedExt)
+	})
 }
 
 func testTargetPrevTipProfileCases(t *testing.T, w *historyTestWorld, ext []ImageCompleteHeaderFactV1) {
@@ -1901,4 +2033,25 @@ func testTargetBaseNearTipPrevWork(t *testing.T, w *historyTestWorld) {
 		stored.targetWork = w.facts[719].CumulativeChainwork
 		assertTargetCompareOutcome(t, r, attempt, stored, []uint64{719}, imageCompleteTargetLocal)
 	})
+}
+
+func testTargetLowerStoredHeightDisproves(t *testing.T, w *historyTestWorld, ext []ImageCompleteHeaderFactV1) {
+	t.Helper()
+	pathIntent := w.checkpoint.OriginalSourceIntent
+	pathIntent.Context.PinHeight = 100
+	pathIntent.Context.PinBlockHash = w.facts[100].Hash
+	pathIntent.Target.TipHeight = 15_841
+	pathIntent.Target.TipHash = ext[15_841].Hash
+	pathIntent.Target.CumulativeChainwork = ext[15_841].CumulativeChainwork
+	logicalMDBXAssert(t, pathIntent.Validate() == nil, "path intent at height 15841 invalid")
+	path := imageCompleteTargetPath{
+		record:     targetRecordFromIntent(pathIntent),
+		baseHeader: ext[pathIntent.Base.Height].RawHeader,
+	}
+	storedIntent := pathIntent
+	storedIntent.Target.TipHeight = 15_840
+	logicalMDBXAssert(t, storedIntent.Validate() == nil, "stored intent with lower tip height invalid")
+	r := newTargetTestRun(t, ext, path.record.targetHeight, historyGenerousBudget())
+	attempt := bindTargetBaseline(t, r, path)
+	assertTargetCompareOutcome(t, r, attempt, targetRecordFromIntent(storedIntent), []uint64{100, 15_840, 15_841}, imageCompleteTargetWrong)
 }
