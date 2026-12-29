@@ -926,8 +926,10 @@ func fgImageOwner(t *testing.T, w *fgWorld, applied bool) CanonicalImageContext 
 	f := fgImageWant(t, w, applied)
 	owner := CanonicalImageContext{
 		Authority: mdbx.TreeAuthorityV1{
-			Authority: mdbx.StorageAuthorityV1{Version: 1, ActiveProfile: 1, ActiveGenerationID: w.current,
-				NextGenerationID: w.lag + 1, Phase: 1, Lifecycle: 1},
+			Authority: mdbx.StorageAuthorityV1{
+				Version: 1, ActiveProfile: 1, ActiveGenerationID: w.current,
+				NextGenerationID: w.lag + 1, Phase: 1, Lifecycle: 1,
+			},
 			LagGenerationID: w.lag,
 		},
 		Binding: mdbx.RootBindingV1{
@@ -1243,8 +1245,10 @@ func TestCanonicalImageEvidencePrivateRoles(t *testing.T) {
 	auth.Authority.Phase, auth.Authority.Lifecycle = mdbx.StoragePhaseReplayV1, mdbx.StorageLifecycleRecoveryRequiredV1
 	auth.Authority.Replay = &mdbx.ReplayV1{
 		TargetProfile: 1, TargetGenerationID: 3, Cursor: mdbx.ReplayCursorV1{Kind: 1},
-		Target: mdbx.RecoveryTargetV1{ChainID: w.genesis.ChainID, GenesisHash: w.genesis.GenesisHash,
-			TipHeight: 1, TipHash: [32]byte{3}, CumulativeChainwork: [40]byte{39: 2}},
+		Target: mdbx.RecoveryTargetV1{
+			ChainID: w.genesis.ChainID, GenesisHash: w.genesis.GenesisHash,
+			TipHeight: 1, TipHash: [32]byte{3}, CumulativeChainwork: [40]byte{39: 2},
+		},
 	}
 	auth.TargetLagGenerationID, auth.SourceKind = 4, mdbx.TreeSourceGenesisReplayV1
 	w.seedAuthority(t, *auth)
@@ -1284,6 +1288,8 @@ func fgImageDetached(t *testing.T, value reflect.Value) {
 				fgImageDetached(t, value.Index(i))
 			}
 		}
+	default:
+		return
 	}
 }
 
