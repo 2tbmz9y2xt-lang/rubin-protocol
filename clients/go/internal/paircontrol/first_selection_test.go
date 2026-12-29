@@ -285,6 +285,7 @@ func testFirstPublication(t *testing.T) {
 		{"absolute_path_full_stamp", "/private/controlled", DatabaseLocationV1{1, "/native/first", distinctID(0x81)}, distinctBytes},
 		{"mixed_case_basename", "/private/controlled", DatabaseLocationV1{2, " DaTe\u0301 ", distinctID(0x61)}, 5},
 		{"mixed_case_path", "/private/controlled", DatabaseLocationV1{1, "/ Native/FirsTe\u0301 ", distinctID(0x81)}, 0},
+		{"invalid_utf8_basename", "/private/controlled", DatabaseLocationV1{2, "data\xff", distinctID(0x61)}, 5},
 		{"leading_zero_byte", "/private/controlled", DatabaseLocationV1{2, "data", distinctID(0x00)}, 5},
 		{"first_byte_only", "/private/controlled", DatabaseLocationV1{1, "/native/first", [32]byte{0x44}}, 5},
 		{"last_byte_only", "/private/controlled", DatabaseLocationV1{2, "data", [32]byte{31: 0x44}}, 5},
@@ -372,8 +373,10 @@ func locationShapeRows() []shapeRow {
 		{"location_form_zero", location(0, "data")},
 		{"location_form_three", location(3, "data")},
 		{"absolute_form_relative_path", location(1, "data")},
+		{"absolute_form_inner_dot", location(1, "/native/./first")},
 		{"absolute_form_length_769", location(1, "/"+strings.Repeat("p", 767)+" ")},
 		{"basename_form_parent", location(2, "../data")},
+		{"basename_form_leading_dot", location(2, "./data")},
 		{"basename_form_length_256", location(2, strings.Repeat("b", 255)+" ")},
 		{"zero_database", func(_ *IdentityV1, p *PairBindingV1) { p.Database.DatabaseID = [32]byte{} }},
 	}
@@ -587,23 +590,42 @@ func testFirstClosedLatchedAdmission(t *testing.T) {
 	wantEvents(t, o, n)
 }
 
-// testFirstBlockedByDamage retains the complete result of another mutator past sequence one.
+// testFirstBlockedByDamage retains the complete result of another mutator that failed before or
+// after its publication.
 func testFirstBlockedByDamage(t *testing.T) {
-	s, o, _ := created(t, controlledIdentity())
-	r, err := selectInitial(s)
-	wantResult(t, r, err, ResultV1{2, 1, false}, "first selection")
-	cause := errors.New("damage directory close")
-	o.add(faultAt{"close:dir", o.count("close:dir") + 2, cause, false})
-	r, err = s.RecordDamageV1(context.Background(), 1, initialPair(), reference())
-	original := wantLocal(t, r, err, "damage", "postcommit_new", ResultV1{2, 2, true})
-	wantCauses(t, original, cause)
-	n, direct := len(o.events), original.Cause
-	r, err = selectInitial(s)
-	wantRefusal(t, r, err, "unresolved", ResultV1{2, 2, true}, original)
-	wantRetained(t, original, "damage", "postcommit_new", direct, cause)
-	wantShapeFirst(t, s)
-	wantEvents(t, o, n)
-	wantDirectoryBusy(t, s)
+	write, scratch, dir := errors.New("damage scratch write"), errors.New("damage scratch close"), errors.New("damage directory close")
+	for _, row := range []struct {
+		name, code string
+		result     ResultV1
+		faults     []faultAt
+		causes     []error
+	}{
+		{"published", "postcommit_new", ResultV1{2, 2, true}, []faultAt{{"close:dir", 2, dir, false}}, []error{dir}},
+		{"unpublished", "precommit", ResultV1{1, 1, true}, []faultAt{
+			{"write:outer-control.scratch", 1, write, false},
+			{"close:outer-control.scratch", 1, scratch, false},
+		}, []error{write, scratch}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			s, o, _ := created(t, controlledIdentity())
+			r, err := selectInitial(s)
+			wantResult(t, r, err, ResultV1{2, 1, false}, "first selection")
+			for _, f := range row.faults {
+				f.nth += o.count(f.event)
+				o.add(f)
+			}
+			r, err = s.RecordDamageV1(context.Background(), 1, initialPair(), reference())
+			original := wantLocal(t, r, err, "damage", row.code, row.result)
+			wantCauses(t, original, row.causes...)
+			n, direct := len(o.events), original.Cause
+			r, err = selectInitial(s)
+			wantRefusal(t, r, err, "unresolved", row.result, original)
+			wantRetained(t, original, "damage", row.code, direct, row.causes...)
+			wantShapeFirst(t, s)
+			wantEvents(t, o, n)
+			wantDirectoryBusy(t, s)
+		})
+	}
 }
 
 func testFirstStaleBeforeIdentity(t *testing.T) {
