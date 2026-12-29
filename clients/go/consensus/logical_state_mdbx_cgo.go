@@ -870,3 +870,90 @@ func genesisMDBXEngineResult(e *mdbx.EngineError, step string) string {
 	}
 	return "LOCAL_RESOURCE_UNAVAILABLE(" + resource + ")"
 }
+
+// ImageRegistry shares the validated activation rows without retaining the caller's registry pointer.
+func (r *CandidateRootCapRegistry) ImageRegistry() *CanonicalImageRegistry {
+	if r == nil {
+		return nil
+	}
+	registry := r.registry
+	return &registry
+}
+
+// CanonicalImageContext holds the protected selection and independently established current facts.
+type CanonicalImageContext struct {
+	Authority mdbx.TreeAuthorityV1
+	Binding   mdbx.RootBindingV1
+	Totals    mdbx.TreeRoleCountersV1
+}
+
+// ReadCanonicalImageMDBX borrows a live reader and a pair already qualified under the caller's guard.
+// It reads only the selected logical counter and returns a detached image or one classified failure.
+func ReadCanonicalImageMDBX(reader *mdbx.Reader, pair mdbx.TreePairQualificationV1, owner CanonicalImageContext, caps *CandidateRootCapRegistry) CanonicalImageResult {
+	match, err := reader.MatchesTreeDatabaseIDV1(owner.Binding.DatabaseID)
+	if err != nil {
+		return CanonicalImageResult{Kind: CanonicalImageUnavailable, Cause: err}
+	}
+	if !pair.HealthyOn(reader) {
+		return CanonicalImageResult{Kind: CanonicalImageUnavailable, Cause: ImagePairUnavailable}
+	}
+	registry := caps.ImageRegistry()
+	if !registry.available() {
+		return CanonicalImageResult{Kind: CanonicalImageUnavailable, Cause: ImageRegistryMissing}
+	}
+	if !match || !owner.selected(pair) {
+		return CanonicalImageResult{Kind: CanonicalImageStoreIntegrity, Cause: ImageIdentityMismatch}
+	}
+	return readCanonicalImageCounters(reader, owner, registry)
+}
+
+// selected excludes private replay roles and compares the full binding including nested references.
+func (c CanonicalImageContext) selected(pair mdbx.TreePairQualificationV1) bool {
+	return allImageChecks(pair.Current.Role == mdbx.TreeRoleCurrentV1, pair.Lag.Role == mdbx.TreeRoleLagV1,
+		pair.Current.Generation == c.Authority.Authority.ActiveGenerationID, pair.Lag.Generation == c.Authority.LagGenerationID,
+		reflect.DeepEqual(pair.Current.Binding, c.Binding), pair.Current.Counters == c.Totals)
+}
+
+// readCanonicalImageCounters requires a stored row even for the empty prefix.
+func readCanonicalImageCounters(reader *mdbx.Reader, owner CanonicalImageContext, registry *CanonicalImageRegistry) CanonicalImageResult {
+	view := newLogicalMDBXStateView(reader, owner.Authority.Authority.ActiveGenerationID, owner.Binding.Endpoint.Height)
+	return canonicalCounterResult(view.Counters(), owner, registry)
+}
+
+// canonicalCounterResult preserves the first failed read without consulting the reader again.
+func canonicalCounterResult(read logicalStateCounterRead, owner CanonicalImageContext, registry *CanonicalImageRegistry) CanonicalImageResult {
+	if read.kind != logicalStateCountersPresent {
+		kind := CanonicalImageUnavailable
+		if read.kind == logicalStateCountersStoreIntegrity {
+			kind = CanonicalImageStoreIntegrity
+		}
+		return CanonicalImageResult{Kind: kind, Cause: read.cause}
+	}
+	want := logicalStateCounters{bytes: owner.Totals.LogicalStateBytes, entries: owner.Totals.UTXOCount}
+	if read.counters == want {
+		if value := owner.currentFacts().evidence(registry); value != nil {
+			return CanonicalImageResult{Kind: CanonicalImagePresent, Value: value}
+		}
+	}
+	return CanonicalImageResult{Kind: CanonicalImageStoreIntegrity, Cause: ImageCounterMismatch}
+}
+
+// currentFacts copies the qualified binding without keeping its native lifetime or physical tree references.
+func (c CanonicalImageContext) currentFacts() CanonicalImageFacts {
+	b := c.Binding
+	facts := CanonicalImageFacts{
+		Origin: CanonicalImageCurrent, DatabaseID: b.DatabaseID, ChainID: b.ChainID, GenesisHash: b.GenesisHash,
+		Generation: c.Authority.Authority.ActiveGenerationID, CommitmentVersion: b.CommitmentVersion,
+		RootDigest: b.RootDigest, Assurance: uint8(b.Assurance.Kind),
+		Applied: b.Endpoint.Kind == mdbx.TreeEndpointAppliedV1, Height: b.Endpoint.Height,
+		BlockHash: b.Endpoint.BlockHash, CumulativeChainwork: b.Endpoint.CumulativeChainwork,
+		LogicalStateBytes: c.Totals.LogicalStateBytes, UTXOEntries: c.Totals.UTXOCount,
+	}
+	if ref := b.Assurance.Import; ref != nil {
+		facts.Import = &CanonicalImageImport{
+			OriginalDatabaseID: ref.OriginalDatabaseID, OriginalCurrentID: ref.OriginalCurrentID,
+			OriginalLagID: ref.OriginalLagID, OriginalRole: uint8(ref.OriginalRole), EvidenceID: ref.EvidenceID,
+		}
+	}
+	return facts
+}

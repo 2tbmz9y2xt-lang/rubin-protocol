@@ -1111,6 +1111,7 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 		})
 	}
 	approved := map[string]int{}
+	imageReads := map[string]int{}
 	recheck := 0
 	enclosing := func(n ast.Node) *ast.FuncDecl {
 		for n = parents[n]; n != nil; n = parents[n] {
@@ -1151,7 +1152,11 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 			}
 			call, direct := parents[callee].(*ast.CallExpr)
 			step := strings.HasSuffix(fset.Position(ident.Pos()).Filename, "replay_step_mdbx_cgo.go") && !literal && (owner == "stateBatch" || owner == "Counters" && ident.Name == "Counters" || owner == "Lookup" && ident.Name == "Lookup")
-			logicalMDBXAssert(t, (owner == "genesisMDBXBatch" && !literal && ident.Name != "Lookup" || owner == "ConnectPublishedGenesisMDBX" && ident.Name == "genesisMDBXBatch" || step) && direct && call.Fun == callee, "bridge lost dormancy: non-test use of %s at %s", ident.Name, fset.Position(ident.Pos()))
+			imageRead := owner == "readCanonicalImageCounters" && !literal && filepath.Base(fset.Position(ident.Pos()).Filename) == "logical_state_mdbx_cgo.go"
+			if imageRead {
+				imageReads[ident.Name]++
+			}
+			logicalMDBXAssert(t, (owner == "genesisMDBXBatch" && !literal && ident.Name != "Lookup" || owner == "ConnectPublishedGenesisMDBX" && ident.Name == "genesisMDBXBatch" || step || imageRead) && direct && call.Fun == callee, "bridge lost dormancy: non-test use of %s at %s", ident.Name, fset.Position(ident.Pos()))
 			approved[ident.Name]++
 		}
 		logicalMDBXAssert(t, ident.Name != "ConnectPublishedGenesisMDBX", "bridge lost dormancy: genesis production consumer at %s", fset.Position(ident.Pos()))
@@ -1165,7 +1170,8 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 		resolved[fset.Position(ident.Pos()).Filename] = true
 	}
 	logicalMDBXAssert(t, recheck == 1, "selected side damage lost dormancy: %d recheck adapter references, want 1", recheck)
-	logicalMDBXAssert(t, reflect.DeepEqual(approved, map[string]int{"newLogicalMDBXStateView": 2, "Counters": 2, "Lookup": 1, "newLogicalMDBXMetadata": 2, "logicalMDBXPlanToBatch": 2, "genesisMDBXBatch": 1}), "bridge lost dormancy: exact owner census %v", approved)
+	logicalMDBXAssert(t, reflect.DeepEqual(imageReads, map[string]int{"newLogicalMDBXStateView": 1, "Counters": 1}), "canonical image direct reads %v", imageReads)
+	logicalMDBXAssert(t, reflect.DeepEqual(approved, map[string]int{"newLogicalMDBXStateView": 3, "Counters": 3, "Lookup": 1, "newLogicalMDBXMetadata": 2, "logicalMDBXPlanToBatch": 2, "genesisMDBXBatch": 1}), "bridge lost dormancy: exact owner census %v", approved)
 	// The checker swallows its errors, so a vacuous Uses graph would pass the loop above: every parsed file must have resolved a use, and every entrypoint-named identifier outside a declaration must carry a type object.
 	logicalMDBXAssert(t, len(resolved) == len(sources), "bridge census resolved no uses: %d of %d files resolved, unresolved %v", len(resolved), len(sources), slices.DeleteFunc(slices.Clone(sources), func(name string) bool { return resolved[name] }))
 	for _, file := range files {
@@ -2349,6 +2355,13 @@ type TreeOriginalRoleV1 uint8
 const(TreeOriginalCurrentV1 TreeOriginalRoleV1=1; TreeOriginalLagV1 TreeOriginalRoleV1=2)
 type TreeImportReferenceV1 struct{OriginalDatabaseID [32]byte; OriginalCurrentID,OriginalLagID uint64; OriginalRole TreeOriginalRoleV1; EvidenceID [32]byte}
 type TreeAssuranceV1 struct{Kind TreeAssuranceKindV1; Import *TreeImportReferenceV1}
+type TreeRoleSelectorV1 uint8
+const(TreeRoleCurrentV1 TreeRoleSelectorV1=1; TreeRoleLagV1 TreeRoleSelectorV1=2)
+type TreeRoleCountersV1 struct{LogicalStateBytes,UTXOCount uint64}
+type TreeRoleObservationV1 struct{Role TreeRoleSelectorV1; Generation uint64; Binding RootBindingV1; Counters TreeRoleCountersV1}
+type TreePairQualificationV1 struct{Current,Lag TreeRoleObservationV1}
+func (TreePairQualificationV1) HealthyOn(*Reader)bool{return false}
+func (*Reader) MatchesTreeDatabaseIDV1([32]byte)(bool,error){return false,nil}
 func DecodeRootBindingV1([]byte)(RootBindingV1,error){return RootBindingV1{},nil}
 func (*Reader) ReadTreeRootBindingV1(uint64)(RootBindingV1,bool,error){return RootBindingV1{},false,nil}
 func DecodeLogicalCounterValue([]byte)(uint64,uint64,error){return 0,0,nil}
@@ -3259,4 +3272,150 @@ func TestGenesisMDBXSourceOwnership(t *testing.T) {
 		}
 	}
 	logicalMDBXAssert(t, strings.Contains(text(artifacts), "Literal: owned[:116]") && strings.Contains(text(artifacts), "Literal: owned}"), "genesis reservation ownership drifted: independent artifact copies")
+}
+
+// imageTestFacts fixes the two endpoints independently of the native adapter.
+func imageTestFacts(t *testing.T, applied bool) CanonicalImageFacts {
+	t.Helper()
+	f := CanonicalImageFacts{
+		Origin: 1, DatabaseID: [32]byte{7}, Generation: 1, CommitmentVersion: 1, Assurance: 1,
+		GenesisHash: mustBytes32Hex(t, "f063746adc88e7f7b63edc754fc76ccc9db96f9e08f3a09697e125b453421f30"),
+		ChainID:     mustBytes32Hex(t, "a0843219272b9068c0318fd1ba86c17ce1a119c69dbeb5d9f7d1a88dfeb4c039"),
+		RootDigest:  sha3.Sum256([]byte("RUBIN_UTXO_TREE_V1\x00")),
+	}
+	if applied {
+		f.Applied, f.BlockHash, f.CumulativeChainwork[39] = true, f.GenesisHash, 1
+		f.RootDigest = mustBytes32Hex(t, "c53b167dd819e13c2442bde23729bfe6c09d899624ebaf7e98e0bb44466c694b")
+		f.LogicalStateBytes, f.UTXOEntries = 89, 1
+	}
+	return f
+}
+
+// imageTestRegistry validates a supplied test registry through the block owner's constructor.
+func imageTestRegistry(t *testing.T, rows ...CandidateRootCapRow) *CandidateRootCapRegistry {
+	t.Helper()
+	registry, err := NewCandidateRootCapRegistry(rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return registry
+}
+
+func requireImagePresent(t *testing.T, got CanonicalImageResult, want CanonicalImageEvidence) {
+	t.Helper()
+	if got.Kind != "PRESENT" || got.Cause != nil || !reflect.DeepEqual(got.Value, &want) {
+		t.Fatalf("image = %s/%v/%+v, want PRESENT with %+v", got.Kind, got.Cause, got.Value, want)
+	}
+}
+
+func requireImageFailure(t *testing.T, got CanonicalImageResult, kind CanonicalImageKind, cause error) {
+	t.Helper()
+	if got.Kind != kind || got.Value != nil {
+		t.Fatalf("image = %s/%+v, want %s without value", got.Kind, got.Value, kind)
+	}
+	if cause == nil || !errors.Is(got.Cause, cause) {
+		t.Fatalf("image cause %v, want original %v", got.Cause, cause)
+	}
+}
+
+func TestCanonicalImageEvidenceActivation(t *testing.T) {
+	chain := imageTestFacts(t, false).ChainID
+	cases := []struct {
+		name               string
+		chain              [32]byte
+		start, next, limit uint64
+	}{
+		{"empty", [32]byte{}, 0, 0, 0},
+		{"other", [32]byte{8}, 0, 1, 0},
+		{"genesis", chain, 0, 0, 1649267441664},
+		{"afterGenesis", chain, 0, 1, 1649267441664},
+		{"beforeOne", chain, 1, 0, 0},
+		{"atOne", chain, 1, 1, 1649267441664},
+		{"afterOne", chain, 1, 2, 1649267441664},
+		{"beforeLast", chain, 0xffffffff, 4294967294, 0},
+		{"atLast", chain, 0xffffffff, 4294967295, 1649267441664},
+		{"pastLast", chain, 0xffffffff, 4294967296, 1649267441664},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var rows []CandidateRootCapRow
+			if tc.chain != ([32]byte{}) {
+				rows = []CandidateRootCapRow{{ChainID: tc.chain, ActivationHeight: tc.start}}
+			}
+			registry := imageTestRegistry(t, rows...).ImageRegistry()
+			f := imageTestFinal(t, tc.next)
+			want := CanonicalImageEvidence{CanonicalImageFacts: f, NextHeight: tc.next, CapActive: tc.limit != 0, CapBytes: tc.limit}
+			got := PreparedCanonicalImageEvidence(f, registry)
+			requireImagePresent(t, got, want)
+		})
+	}
+}
+
+// imageTestFinal varies the accepted height count independently of block feasibility.
+func imageTestFinal(t *testing.T, next uint64) CanonicalImageFacts {
+	t.Helper()
+	f := imageTestFacts(t, next != 0)
+	f.Origin = 2
+	if next > 1 {
+		f.Height, f.BlockHash = next-1, [32]byte{0xac}
+		binary.BigEndian.PutUint64(f.CumulativeChainwork[32:], next)
+	}
+	return f
+}
+
+func TestCanonicalImageEvidenceEnvelope(t *testing.T) {
+	cases := []struct {
+		name                 string
+		next, total, entries uint64
+		valid                bool
+	}{
+		{"empty", 0, 0, 0, true},
+		{"emptyBytes", 0, 1, 0, false},
+		{"emptyCount", 0, 0, 1, false},
+		{"emptyEntry", 0, 56, 1, false},
+		{"first", 1, 86545430, 1545454, true},
+		{"firstBytes", 1, 86545431, 1545454, false},
+		{"firstCount", 1, 86545430, 1545455, false},
+		{"last", 4294967296, 371709791468257280, 6637674387472384, true},
+		{"lastBytes", 4294967296, 371709791468257281, 6637674387472384, false},
+		{"lastCount", 4294967296, 371709791468257280, 6637674387472385, false},
+		{"small", 1, 55, 1, false},
+		{"lower", 1, 56, 1, true},
+		{"upper", 1, 65596, 1, true},
+		{"large", 1, 65597, 1, false},
+		{"maximum", 1, ^uint64(0), 1, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := imageTestFinal(t, tc.next)
+			f.LogicalStateBytes, f.UTXOEntries = tc.total, tc.entries
+			got := PreparedCanonicalImageEvidence(f, imageTestRegistry(t).ImageRegistry())
+			if tc.valid {
+				requireImagePresent(t, got, CanonicalImageEvidence{CanonicalImageFacts: f, NextHeight: tc.next})
+			} else {
+				requireImageFailure(t, got, "LOCAL_INVARIANT", CanonicalImageError("invalid canonical image carrier"))
+			}
+		})
+	}
+}
+
+func TestCanonicalImageEvidenceReadFailure(t *testing.T) {
+	for _, class := range []mdbx.EngineClass{"Transaction", "InvalidInput", "LocalInvariant", "Capacity", "Concurrency", "IO", "Integrity"} {
+		t.Run(string(class), func(t *testing.T) {
+			cause := &mdbx.EngineError{Class: class, Operation: "get"}
+			failure, actual := classifyLogicalMDBXReadError(cause)
+			readKind, _ := logicalMDBXReadKinds(failure)
+			read := logicalStateCounterRead{kind: readKind, cause: actual}
+			got := canonicalCounterResult(read, CanonicalImageContext{}, imageTestRegistry(t).ImageRegistry())
+			want := CanonicalImageKind("UNAVAILABLE")
+			if class == "Integrity" {
+				want = "STORE_INTEGRITY"
+			}
+			requireImageFailure(t, got, want, cause)
+			var original *mdbx.EngineError
+			if !errors.As(got.Cause, &original) || original != cause {
+				t.Fatalf("counter failure lost native cause %p", cause)
+			}
+		})
+	}
 }

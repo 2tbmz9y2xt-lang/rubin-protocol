@@ -52,6 +52,7 @@ const (
 
 type ChainState struct {
 	admissionMu      admissionMutex
+	imageSource      canonicalImageSource
 	mu               sync.RWMutex
 	Utxos            map[consensus.Outpoint]consensus.UtxoEntry
 	Height           uint64

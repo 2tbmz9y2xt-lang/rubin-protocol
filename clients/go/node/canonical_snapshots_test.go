@@ -1,0 +1,658 @@
+//go:build cgo && (darwin || linux) && (amd64 || arm64)
+
+package node
+
+import (
+	"crypto/sha3"
+	"errors"
+	"fmt"
+	"reflect"
+	"runtime"
+	"slices"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus"
+)
+
+type imageFixture struct {
+	engine *SyncEngine
+	result consensus.CanonicalImageResult
+	calls  int
+}
+
+// imageFacts pins one independently expected generation and the published first endpoint.
+func imageFacts(applied bool) consensus.CanonicalImageFacts {
+	f := consensus.CanonicalImageFacts{
+		Origin: 1, DatabaseID: [32]byte{7}, Generation: 1, CommitmentVersion: 1, Assurance: 1,
+		GenesisHash: decodeHexToBytes32("f063746adc88e7f7b63edc754fc76ccc9db96f9e08f3a09697e125b453421f30"),
+		ChainID:     decodeHexToBytes32("a0843219272b9068c0318fd1ba86c17ce1a119c69dbeb5d9f7d1a88dfeb4c039"),
+		RootDigest:  sha3.Sum256([]byte("RUBIN_UTXO_TREE_V1\x00")),
+	}
+	if applied {
+		f.Applied, f.BlockHash, f.CumulativeChainwork[39] = true, f.GenesisHash, 1
+		f.RootDigest = decodeHexToBytes32("c53b167dd819e13c2442bde23729bfe6c09d899624ebaf7e98e0bb44466c694b")
+		f.LogicalStateBytes, f.UTXOEntries = 89, 1
+	}
+	return f
+}
+
+func imageImport() *consensus.CanonicalImageImport {
+	return &consensus.CanonicalImageImport{
+		OriginalDatabaseID: [32]byte{6}, OriginalCurrentID: 7, OriginalLagID: 8, OriginalRole: 1,
+		EvidenceID: decodeHexToBytes32("9affa0c1517ebed2e777de92911124b072824cb0f5f526e8da042ece22cb87db"),
+	}
+}
+
+// imagePresent describes the expected selection for activation at height one.
+func imagePresent(applied bool) consensus.CanonicalImageResult {
+	value := &consensus.CanonicalImageEvidence{CanonicalImageFacts: imageFacts(applied)}
+	if applied {
+		value.NextHeight, value.CapActive, value.CapBytes = 1, true, 1649267441664
+	}
+	return consensus.CanonicalImageResult{Kind: "PRESENT", Value: value}
+}
+
+func imageRegistry(t *testing.T, active bool) *consensus.CanonicalImageRegistry {
+	t.Helper()
+	var rows []consensus.CandidateRootCapRow
+	if active {
+		rows = []consensus.CandidateRootCapRow{{ChainID: imageFacts(true).ChainID, ActivationHeight: 1}}
+	}
+	registry, err := consensus.NewCandidateRootCapRegistry(rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return registry.ImageRegistry()
+}
+
+// newImageFixture binds a single synchronous source without an installed storage owner.
+func newImageFixture(t *testing.T, applied bool) *imageFixture {
+	t.Helper()
+	s := NewChainState()
+	f := &imageFixture{engine: &SyncEngine{chainState: s}, result: imagePresent(applied)}
+	s.imageSource = canonicalImageSource{
+		current: imageFacts(applied), registry: imageRegistry(t, true),
+		read: func() consensus.CanonicalImageResult {
+			f.calls++
+			return f.result
+		},
+	}
+	return f
+}
+
+// guarded enters through the terminal fence before borrowing the protected source.
+func (f *imageFixture) guarded(expected consensus.CanonicalImageFacts) (consensus.CanonicalImageResult, bool) {
+	s := f.engine.chainState
+	if !s.admissionMu.RLockUnlessTerminal() {
+		return consensus.CanonicalImageResult{}, false
+	}
+	defer s.admissionMu.RUnlock()
+	return s.captureCanonicalImage(expected), true
+}
+
+func (f *imageFixture) capture(t *testing.T, expected consensus.CanonicalImageFacts) consensus.CanonicalImageResult {
+	t.Helper()
+	before := f.calls
+	got, entered := f.guarded(expected)
+	if !entered || f.calls != before+1 {
+		t.Fatalf("guard entry %v, source calls %d, want one", entered, f.calls-before)
+	}
+	return got
+}
+
+// retry checks the next guarded operation on this owner before examining the latch.
+func (f *imageFixture) retry(t *testing.T) {
+	t.Helper()
+	f.result = imagePresent(true)
+	got := f.capture(t, imageFacts(true))
+	requireImageValue(t, got, imagePresent(true))
+	if f.engine.TerminalFaulted() || f.engine.mutationAllowed() != nil {
+		t.Fatal("observation left a terminal fault")
+	}
+}
+
+func requireImageValue(t *testing.T, got, want consensus.CanonicalImageResult) {
+	t.Helper()
+	if got.Kind != "PRESENT" || got.Cause != nil || !reflect.DeepEqual(got.Value, want.Value) {
+		t.Fatalf("image = %s/%v/%+v, want PRESENT with %+v", got.Kind, got.Cause, got.Value, want.Value)
+	}
+}
+
+func requireImageRefusal(t *testing.T, got consensus.CanonicalImageResult, kind consensus.CanonicalImageKind, cause error) {
+	t.Helper()
+	if got.Kind != kind || got.Value != nil {
+		t.Fatalf("image = %s/%+v, want %s without value", got.Kind, got.Value, kind)
+	}
+	if !errors.Is(got.Cause, cause) || !reflect.DeepEqual(got.Cause, cause) {
+		t.Fatalf("image cause %v, want %v", got.Cause, cause)
+	}
+}
+
+func requireImageLocal(t *testing.T, got consensus.CanonicalImageResult) {
+	t.Helper()
+	requireImageRefusal(t, got, "LOCAL_INVARIANT", consensus.CanonicalImageError("invalid canonical image carrier"))
+}
+
+// prepared calls the final path with the transition guard held and checks current read isolation.
+func (f *imageFixture) prepared(t *testing.T, offer, expected consensus.CanonicalImageFacts, registry *consensus.CanonicalImageRegistry) consensus.CanonicalImageResult {
+	t.Helper()
+	f.engine.mutationMu.Lock()
+	defer f.engine.mutationMu.Unlock()
+	s := f.engine.chainState
+	s.admissionMu.Lock()
+	defer s.admissionMu.Unlock()
+	got := s.capturePreparedImage(offer, expected, registry)
+	if f.calls != 0 {
+		t.Fatalf("prepared capture read current %d times", f.calls)
+	}
+	return got
+}
+
+func TestCanonicalImageEvidencePrepared(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		generation uint64
+	}{
+		{"sameGeneration", 1},
+		{"distinctGeneration", 9},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newImageFixture(t, false)
+			requireImageValue(t, f.capture(t, imageFacts(false)), imagePresent(false))
+			f.calls = 0
+			offer, want := imageFacts(true), imagePresent(true)
+			offer.Origin, offer.Generation = 2, tc.generation
+			want.Value.Origin, want.Value.Generation = 2, tc.generation
+			registry := imageRegistry(t, true)
+			got := f.prepared(t, offer, want.Value.CanonicalImageFacts, registry)
+			requireImageValue(t, got, want)
+		})
+	}
+}
+
+func TestCanonicalImageEvidencePreparedRefusal(t *testing.T) {
+	cases := []struct {
+		name   string
+		change func(*consensus.CanonicalImageFacts)
+	}{
+		{"currentOrigin", func(f *consensus.CanonicalImageFacts) { f.Origin = 1 }},
+		{"endpoint", func(f *consensus.CanonicalImageFacts) { f.Height = 1 }},
+		{"count", func(f *consensus.CanonicalImageFacts) { f.UTXOEntries++ }},
+		{"bytes", func(f *consensus.CanonicalImageFacts) { f.LogicalStateBytes++ }},
+		{"generation", func(f *consensus.CanonicalImageFacts) { f.Generation = 9 }},
+		{"old", func(f *consensus.CanonicalImageFacts) { *f = imageFacts(false); f.Origin = 2 }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newImageFixture(t, false)
+			expected := imageFacts(true)
+			expected.Origin = 2
+			offer := expected
+			tc.change(&offer)
+			registry := imageRegistry(t, true)
+			got := f.prepared(t, offer, expected, registry)
+			retry := f.prepared(t, expected, expected, registry)
+			requireImageLocal(t, got)
+			want := imagePresent(true)
+			want.Value.Origin = 2
+			requireImageValue(t, retry, want)
+		})
+	}
+}
+
+func TestCanonicalImageEvidencePreparedRegistry(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		registry *consensus.CanonicalImageRegistry
+	}{
+		{"missing", nil},
+		{"unvalidated", new(consensus.CanonicalImageRegistry)},
+		{"empty", imageRegistry(t, false)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newImageFixture(t, false)
+			expected := imageFacts(true)
+			expected.Origin = 2
+			got := f.prepared(t, expected, expected, tc.registry)
+			want := imagePresent(true)
+			want.Value.Origin = 2
+			want.Value.CapActive, want.Value.CapBytes = false, 0
+			if tc.name == "empty" {
+				requireImageValue(t, got, want)
+			} else {
+				retry := f.prepared(t, expected, expected, imageRegistry(t, false))
+				requireImageRefusal(t, got, "UNAVAILABLE", consensus.CanonicalImageError("canonical image registry missing"))
+				requireImageValue(t, retry, want)
+			}
+		})
+	}
+}
+
+func TestCanonicalImageEvidencePriority(t *testing.T) {
+	f := newImageFixture(t, true)
+	expected := imageFacts(true)
+	expected.Generation = 9
+	native := &canonicalStoreIntegrityError{cause: errors.New("stored logical total out of bounds")}
+	wrapped := fmt.Errorf("current counters: %w", native)
+	f.result = consensus.CanonicalImageResult{Kind: "STORE_INTEGRITY", Cause: wrapped}
+	failure := f.capture(t, expected)
+	f.result = imagePresent(true)
+	healthy := f.capture(t, expected)
+	requireImageRefusal(t, failure, "STORE_INTEGRITY", wrapped)
+	var original *canonicalStoreIntegrityError
+	if !errors.As(failure.Cause, &original) || original != native {
+		t.Fatal("stale local expectation displaced the native cause")
+	}
+	f.retry(t)
+	requireImageLocal(t, healthy)
+}
+
+func TestCanonicalImageEvidenceLocal(t *testing.T) {
+	cases := []struct {
+		name   string
+		change func(*consensus.CanonicalImageEvidence)
+	}{
+		{"generation", func(v *consensus.CanonicalImageEvidence) { v.Generation = 9 }},
+		{"database", func(v *consensus.CanonicalImageEvidence) { v.DatabaseID[0]++ }},
+		{"chain", func(v *consensus.CanonicalImageEvidence) { v.ChainID[0]++ }},
+		{"genesis", func(v *consensus.CanonicalImageEvidence) { v.GenesisHash[0]++ }},
+		{"commitment", func(v *consensus.CanonicalImageEvidence) { v.CommitmentVersion++ }},
+		{"root", func(v *consensus.CanonicalImageEvidence) { v.RootDigest[0]++ }},
+		{"tip", func(v *consensus.CanonicalImageEvidence) { v.BlockHash[0]++ }},
+		{"work", func(v *consensus.CanonicalImageEvidence) { v.CumulativeChainwork[39]++ }},
+		{"total", func(v *consensus.CanonicalImageEvidence) { v.LogicalStateBytes++ }},
+		{"count", func(v *consensus.CanonicalImageEvidence) { v.UTXOEntries++ }},
+		{"origin", func(v *consensus.CanonicalImageEvidence) { v.Origin = 3 }},
+		{"final", func(v *consensus.CanonicalImageEvidence) { v.Origin = 2 }},
+		{"nextZero", func(v *consensus.CanonicalImageEvidence) { v.NextHeight = 0 }},
+		{"nextTwo", func(v *consensus.CanonicalImageEvidence) { v.NextHeight = 2 }},
+		{"activeZero", func(v *consensus.CanonicalImageEvidence) { v.CapBytes = 0 }},
+		{"activeShort", func(v *consensus.CanonicalImageEvidence) { v.CapBytes = 1649267441663 }},
+		{"activeOff", func(v *consensus.CanonicalImageEvidence) { v.CapActive, v.CapBytes = false, 0 }},
+		{"wrongBit", func(v *consensus.CanonicalImageEvidence) { v.CapActive = false }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newImageFixture(t, true)
+			tc.change(f.result.Value)
+			got := f.capture(t, imageFacts(true))
+			f.retry(t)
+			requireImageLocal(t, got)
+		})
+	}
+}
+
+func TestCanonicalImageEvidenceInactive(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		active bool
+		limit  uint64
+	}{
+		{"inactive", false, 0},
+		{"extra", false, 1},
+		{"active", true, 1649267441664},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newImageFixture(t, true)
+			f.engine.chainState.imageSource.registry = imageRegistry(t, false)
+			f.result.Value.CapActive, f.result.Value.CapBytes = tc.active, tc.limit
+			got := f.capture(t, imageFacts(true))
+			if tc.limit == 0 {
+				requireImageValue(t, got, f.result)
+			} else {
+				f.result.Value.CapActive, f.result.Value.CapBytes = false, 0
+				retry := f.capture(t, imageFacts(true))
+				requireImageLocal(t, got)
+				requireImageValue(t, retry, f.result)
+			}
+		})
+	}
+}
+
+// Keep the source, expectation and returned fields equal to isolate structural validation.
+func TestCanonicalImageEvidenceStructure(t *testing.T) {
+	cases := []struct {
+		name    string
+		applied bool
+		change  func(*consensus.CanonicalImageEvidence)
+	}{
+		{"origin", true, func(v *consensus.CanonicalImageEvidence) { v.Origin = 3 }},
+		{"database", true, func(v *consensus.CanonicalImageEvidence) { v.DatabaseID = [32]byte{} }},
+		{"generation", true, func(v *consensus.CanonicalImageEvidence) { v.Generation = 0 }},
+		{"commitment", true, func(v *consensus.CanonicalImageEvidence) { v.CommitmentVersion = 2 }},
+		{"chain", true, func(v *consensus.CanonicalImageEvidence) { v.ChainID = [32]byte{}; v.CapActive, v.CapBytes = false, 0 }},
+		{"genesis", false, func(v *consensus.CanonicalImageEvidence) { v.GenesisHash = [32]byte{} }},
+		{"initialHash", true, func(v *consensus.CanonicalImageEvidence) { v.BlockHash[0]++ }},
+		{"zeroWork", true, func(v *consensus.CanonicalImageEvidence) { v.CumulativeChainwork = [40]byte{} }},
+		{"excessWork", true, func(v *consensus.CanonicalImageEvidence) { v.CumulativeChainwork[3] = 1 }},
+		{"wrapped", true, func(v *consensus.CanonicalImageEvidence) {
+			v.Height, v.NextHeight = ^uint64(0), 0
+			v.LogicalStateBytes, v.UTXOEntries, v.CapActive, v.CapBytes = 0, 0, false, 0
+		}},
+		{"aboveHeight", true, func(v *consensus.CanonicalImageEvidence) { v.Height, v.NextHeight = 4294967296, 4294967297 }},
+		{"emptyHeight", false, func(v *consensus.CanonicalImageEvidence) { v.Height = 1 }},
+		{"emptyHash", false, func(v *consensus.CanonicalImageEvidence) { v.BlockHash = v.GenesisHash }},
+		{"emptyWork", false, func(v *consensus.CanonicalImageEvidence) { v.CumulativeChainwork[39] = 1 }},
+		{"emptyRoot", false, func(v *consensus.CanonicalImageEvidence) { v.RootDigest[0]++ }},
+		{"emptyImported", false, func(v *consensus.CanonicalImageEvidence) { v.Assurance, v.Import = 2, imageImport() }},
+		{"unknownAssurance", true, func(v *consensus.CanonicalImageEvidence) { v.Assurance = 3 }},
+		{"fullWithImport", true, func(v *consensus.CanonicalImageEvidence) { v.Import = imageImport() }},
+		{"missingImport", true, func(v *consensus.CanonicalImageEvidence) { v.Assurance = 2 }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newImageFixture(t, tc.applied)
+			tc.change(f.result.Value)
+			expected := f.result.Value.CanonicalImageFacts
+			f.engine.chainState.imageSource.current = expected
+			got := f.capture(t, expected)
+			f.engine.chainState.imageSource.current = imageFacts(true)
+			f.retry(t)
+			requireImageLocal(t, got)
+		})
+	}
+}
+
+func TestCanonicalImageEvidenceImport(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*consensus.CanonicalImageImport)
+	}{
+		{"database", func(ref *consensus.CanonicalImageImport) { ref.OriginalDatabaseID = [32]byte{} }},
+		{"current", func(ref *consensus.CanonicalImageImport) { ref.OriginalCurrentID = 0 }},
+		{"lag", func(ref *consensus.CanonicalImageImport) { ref.OriginalLagID = 0 }},
+		{"same", func(ref *consensus.CanonicalImageImport) { ref.OriginalLagID = 7 }},
+		{"role", func(ref *consensus.CanonicalImageImport) { ref.OriginalRole = 2 }},
+		{"evidence", func(ref *consensus.CanonicalImageImport) { ref.EvidenceID[0]++ }},
+		{"detached", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newImageFixture(t, true)
+			f.result.Value.Assurance, f.result.Value.Import = 2, imageImport()
+			expected := imageFacts(true)
+			expected.Assurance, expected.Import = 2, imageImport()
+			if tc.change != nil {
+				tc.change(f.result.Value.Import)
+				if tc.name != "evidence" {
+					tc.change(expected.Import)
+				}
+			}
+			f.engine.chainState.imageSource.current = expected
+			got := f.capture(t, expected)
+			if tc.change == nil {
+				f.result.Value.Import.EvidenceID[0]++
+				expected.Import.EvidenceID[0]++
+				want := imagePresent(true)
+				want.Value.Assurance, want.Value.Import = 2, imageImport()
+				requireImageValue(t, got, want)
+			} else {
+				f.engine.chainState.imageSource.current = imageFacts(true)
+				f.retry(t)
+				requireImageLocal(t, got)
+			}
+		})
+	}
+}
+
+func TestCanonicalImageEvidenceShapes(t *testing.T) {
+	for _, kind := range []consensus.CanonicalImageKind{"PRESENT", "UNAVAILABLE", "STORE_INTEGRITY", "LOCAL_INVARIANT", "unknown", ""} {
+		for _, value := range []bool{false, true} {
+			for _, cause := range []string{"nil", "wrapped", "typedNil"} {
+				t.Run(fmt.Sprintf("%s/value_%t/%s", kind, value, cause), func(t *testing.T) {
+					checkImageShape(t, kind, value, cause)
+				})
+			}
+		}
+	}
+}
+
+// checkImageShape supplies one exact result at the capture boundary and checks its disposition.
+func checkImageShape(t *testing.T, kind consensus.CanonicalImageKind, value bool, cause string) {
+	t.Helper()
+	f := newImageFixture(t, true)
+	native := &canonicalStoreIntegrityError{cause: errors.New(string(kind))}
+	wrapped := fmt.Errorf("observation: %w", native)
+	f.result.Kind = kind
+	if !value {
+		f.result.Value = nil
+	}
+	switch cause {
+	case "typedNil":
+		f.result.Cause = (*canonicalStoreIntegrityError)(nil)
+	case "wrapped":
+		f.result.Cause = wrapped
+	}
+	got := f.capture(t, imageFacts(true))
+	f.retry(t)
+	validFailure := kind == "UNAVAILABLE" || kind == "STORE_INTEGRITY" || kind == "LOCAL_INVARIANT"
+	switch {
+	case kind == "PRESENT" && value && cause == "nil":
+		requireImageValue(t, got, imagePresent(true))
+	case validFailure && !value && cause == "wrapped":
+		requireImageRefusal(t, got, kind, wrapped)
+		var lower *canonicalStoreIntegrityError
+		if !errors.As(got.Cause, &lower) || lower != native {
+			t.Fatal("observation lost the original typed cause")
+		}
+	default:
+		requireImageLocal(t, got)
+	}
+}
+
+func TestCanonicalImageEvidenceBinding(t *testing.T) {
+	for _, name := range []string{"staleSource", "missingRegistry", "zeroRegistry"} {
+		t.Run(name, func(t *testing.T) {
+			f := newImageFixture(t, true)
+			s := f.engine.chainState
+			bound := s.imageSource
+			switch name {
+			case "staleSource":
+				s.imageSource.current.Generation = 9
+			case "missingRegistry":
+				s.imageSource.registry = nil
+			case "zeroRegistry":
+				s.imageSource.registry = new(consensus.CanonicalImageRegistry)
+			}
+			got := f.capture(t, imageFacts(true))
+			s.imageSource = bound
+			f.retry(t)
+			if name == "staleSource" {
+				requireImageLocal(t, got)
+			} else {
+				requireImageRefusal(t, got, "UNAVAILABLE", consensus.CanonicalImageError("canonical image registry missing"))
+			}
+		})
+	}
+}
+
+func TestCanonicalImageEvidenceAdmission(t *testing.T) {
+	f := newImageFixture(t, true)
+	s := f.engine.chainState
+	bound := s.imageSource
+	s.imageSource = canonicalImageSource{}
+	input := consensus.Outpoint{Vout: 1}
+	s.Utxos[input] = consensus.UtxoEntry{Value: 42, CovenantData: []byte{9}}
+	s.Utxos[consensus.Outpoint{Vout: 2}] = consensus.UtxoEntry{Value: 23}
+
+	missing, entered := f.guarded(imageFacts(true))
+	s.imageSource = bound
+	present, retried := f.guarded(imageFacts(true))
+	if !entered {
+		t.Fatal("unbound source prevented admission")
+	}
+	requireImageRefusal(t, missing, "UNAVAILABLE", consensus.CanonicalImageError("canonical image source missing"))
+	requireImageValue(t, present, imagePresent(true))
+	if !retried || f.calls != 1 {
+		t.Fatalf("bound retry entered=%v calls=%d, want one", retried, f.calls)
+	}
+	if f.engine.mutationAllowed() != nil || len(s.Utxos) != 2 || s.Utxos[consensus.Outpoint{Vout: 2}].Value != 23 {
+		t.Fatal("observation changed mutation permission or unrelated entries")
+	}
+
+	for i := uint32(3); i <= 4; i++ {
+		s.Utxos[consensus.Outpoint{Vout: i}] = consensus.UtxoEntry{Value: uint64(i)}
+		requireImageValue(t, f.capture(t, imageFacts(true)), imagePresent(true))
+		first := s.admissionSnapshotForInputs([]consensus.Outpoint{input})
+		requireImageInput(t, first, input)
+		first.utxos[input].CovenantData[0] = 1
+		requireImageInput(t, s.admissionSnapshotForInputs([]consensus.Outpoint{input}), input)
+	}
+}
+
+func requireImageInput(t *testing.T, got *chainStateAdmissionSnapshot, input consensus.Outpoint) {
+	t.Helper()
+	if got == nil || len(got.utxos) != 1 || got.utxos[input].Value != 42 || !slices.Equal(got.utxos[input].CovenantData, []byte{9}) {
+		t.Fatalf("selected input snapshot = %+v, want one entry with value 42 and byte 9", got)
+	}
+}
+
+func TestCanonicalImageEvidenceTerminal(t *testing.T) {
+	for _, bound := range []bool{false, true} {
+		t.Run(fmt.Sprintf("bound_%t", bound), func(t *testing.T) {
+			f := newImageFixture(t, true)
+			s := f.engine.chainState
+			if !bound {
+				s.imageSource = canonicalImageSource{}
+			}
+			cause := &canonicalStoreIntegrityError{cause: errors.New("terminal canonical image")}
+			fault := &storagePersistenceFault{cause: cause}
+			s.admissionMu.Lock()
+			defer s.admissionMu.Unlock()
+			f.engine.storeTerminalFault(fault)
+			for range 2 {
+				got, entered := f.guarded(imageFacts(true))
+				if entered || got != (consensus.CanonicalImageResult{}) || f.calls != 0 {
+					t.Fatalf("terminal capture entered=%v result=%+v calls=%d", entered, got, f.calls)
+				}
+			}
+			if !f.engine.TerminalFaulted() || !errors.Is(f.engine.mutationAllowed(), errStoragePersistenceFault) || f.engine.persistenceFault != fault || !errors.Is(fault, cause) {
+				t.Fatal("terminal class or original latch cause changed")
+			}
+		})
+	}
+}
+
+// A real watchdog remains outside the bubble because a blocked RWMutex cannot advance virtual time.
+func TestCanonicalImageEvidenceHolds(t *testing.T) {
+	for _, hold := range []string{"waitingWriter", "exclusive"} {
+		t.Run(hold, func(t *testing.T) {
+			timeout, cleanup := make(chan struct{}), make(chan struct{})
+			watchdog := time.AfterFunc(5*time.Second, func() { close(timeout) })
+			defer watchdog.Stop()
+			drain := time.AfterFunc(10*time.Second, func() { close(cleanup) })
+			defer drain.Stop()
+			synctest.Test(t, func(t *testing.T) {
+				f := newImageFixture(t, true)
+				f.heldCapture(t, hold, timeout, cleanup)
+				synctest.Wait()
+				f.nextImageWriter(t)
+			})
+		})
+	}
+}
+
+// heldCapture releases the caller's holds before joining the parked writer and capture.
+func (f *imageFixture) heldCapture(t *testing.T, hold string, timeout, cleanup <-chan struct{}) {
+	t.Helper()
+	s := f.engine.chainState
+	done := make(chan struct{})
+	var writer <-chan struct{}
+	started := false
+	defer func() {
+		if started {
+			defer waitImageWorker(t, done, cleanup)
+		}
+		if writer != nil {
+			s.admissionMu.RUnlock()
+			waitImageWorker(t, writer, cleanup)
+		} else {
+			s.admissionMu.Unlock()
+			f.engine.mutationMu.Unlock()
+		}
+	}()
+	if hold == "waitingWriter" {
+		s.admissionMu.RLock()
+		entered, finished := make(chan struct{}), make(chan struct{})
+		writer = finished
+		go func() {
+			defer close(finished)
+			close(entered)
+			s.admissionMu.Lock()
+			defer s.admissionMu.Unlock()
+		}()
+		waitImageWorker(t, entered, timeout)
+		requirePendingImageWriter(t, s, timeout)
+	} else {
+		f.engine.mutationMu.Lock()
+		s.admissionMu.Lock()
+	}
+	var got consensus.CanonicalImageResult
+	started = true
+	go func() {
+		defer close(done)
+		got = s.captureCanonicalImage(imageFacts(true))
+	}()
+	select {
+	case <-done:
+		if f.calls != 1 {
+			t.Fatalf("source calls under %s = %d, want one", hold, f.calls)
+		}
+		requireImageValue(t, got, imagePresent(true))
+	case <-timeout:
+		t.Fatalf("capture did not return under %s", hold)
+	}
+}
+
+func requirePendingImageWriter(t *testing.T, s *ChainState, timeout <-chan struct{}) {
+	t.Helper()
+	for s.admissionMu.TryRLock() {
+		s.admissionMu.RUnlock()
+		select {
+		case <-timeout:
+			t.Fatal("writer did not register under held reader")
+		default:
+			runtime.Gosched()
+		}
+	}
+}
+
+func waitImageWorker(t *testing.T, done, timeout <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-timeout:
+		t.Fatal("guard worker did not signal")
+	}
+}
+
+func (f *imageFixture) nextImageWriter(t *testing.T) {
+	t.Helper()
+	if !f.engine.mutationMu.TryLock() {
+		t.Fatal("next mutation refused")
+	}
+	defer f.engine.mutationMu.Unlock()
+	s := f.engine.chainState
+	if !s.admissionMu.TryLock() {
+		t.Fatal("next admission writer refused")
+	}
+	defer s.admissionMu.Unlock()
+}
+
+func TestCanonicalImageEvidencePreparedProvenance(t *testing.T) {
+	f := newImageFixture(t, true)
+	registry := imageRegistry(t, true)
+	offer := imageFacts(true)
+	wrong := f.prepared(t, offer, offer, registry)
+	offer.Origin, offer.Assurance, offer.Import = 2, 2, imageImport()
+	expected := offer
+	expected.Import = imageImport()
+	got := f.prepared(t, offer, expected, registry)
+	offer.Import.EvidenceID[0]++
+	expected.Import.EvidenceID[0]++
+	requireImageLocal(t, wrong)
+	want := imagePresent(true)
+	want.Value.Origin, want.Value.Assurance, want.Value.Import = 2, 2, imageImport()
+	requireImageValue(t, got, want)
+}
