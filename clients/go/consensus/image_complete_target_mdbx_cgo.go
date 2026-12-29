@@ -6,6 +6,7 @@ import (
 	"context"
 	"math/big"
 	"slices"
+	"time"
 )
 
 type (
@@ -48,6 +49,13 @@ type (
 		source      ImageCompleteHistorySourceV1
 		grant       *imageHistoryGrantState
 		incarnation uint64
+	}
+
+	// imageCompleteTargetCheck binds one poll call's context and done channel for step-ordered liveness checks.
+	imageCompleteTargetCheck struct {
+		imageCompleteTargetPoll
+		ctx  context.Context
+		done <-chan struct{}
 	}
 
 	// imageTargetBoundHeader is one verified header whose own hash matches the path facts and may disprove a stored record.
@@ -97,15 +105,44 @@ func imageTargetRefused(cause error, fromSource bool) imageCompleteTargetResult 
 	return imageCompleteTargetResult{verdict: imageCompleteTargetRefused, fromSource: fromSource, cause: cause}
 }
 
-// check polls context cancellation, source guard liveness and incarnation, then grant deadline in order (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+// check polls context cancellation, source guard liveness and incarnation, then grant deadline with post-callback rechecks (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func (p imageCompleteTargetPoll) check(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
+	c := imageCompleteTargetCheck{imageCompleteTargetPoll: p, ctx: ctx, done: ctx.Done()}
+	return imageHistorySteps(c.canceled, c.guarded, c.canceled, c.timely, c.canceled, c.guarded, c.ended)
+}
+
+// canceled refuses when ctx already carries a cancellation or deadline error.
+func (c imageCompleteTargetCheck) canceled() error {
+	if err := c.ctx.Err(); err != nil {
 		return refuseImageHistory(imageHistoryCanceled, err)
 	}
-	if !p.source.GuardCurrentV1() || p.source.IncarnationV1() != p.incarnation {
+	return nil
+}
+
+// guarded refuses when the source guard is no longer current or its incarnation changed since attempt start.
+func (c imageCompleteTargetCheck) guarded() error {
+	if !c.source.GuardCurrentV1() || c.source.IncarnationV1() != c.incarnation {
 		return refuseImageHistory(imageHistoryStaleGuard, nil)
 	}
-	if !p.grant.clock().Before(p.grant.balance.deadline) {
+	return nil
+}
+
+// timely refuses when the grant clock has reached or passed the attempt deadline.
+func (c imageCompleteTargetCheck) timely() error {
+	if !c.grant.clock().Before(c.grant.balance.deadline) {
+		return refuseImageHistory(imageHistoryCanceled, context.DeadlineExceeded)
+	}
+	return nil
+}
+
+// ended polls the pre-captured done channel and system clock after the final callback without calling foreign code unless done is closed.
+func (c imageCompleteTargetCheck) ended() error {
+	select {
+	case <-c.done:
+		return refuseImageHistory(imageHistoryCanceled, c.ctx.Err())
+	default:
+	}
+	if !time.Now().Before(c.grant.balance.deadline) {
 		return refuseImageHistory(imageHistoryCanceled, context.DeadlineExceeded)
 	}
 	return nil
