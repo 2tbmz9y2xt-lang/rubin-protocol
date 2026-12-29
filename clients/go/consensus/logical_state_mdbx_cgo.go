@@ -910,20 +910,25 @@ func ReadCanonicalImageMDBX(reader *mdbx.Reader, pair mdbx.TreePairQualification
 	return readCanonicalImageCounters(reader, owner, registry)
 }
 
+// validImageImportAllocation bounds each role's original pair in its own database.
+func validImageImportAllocation(binding *mdbx.RootBindingV1, next uint64) bool {
+	ref := binding.Assurance.Import
+	if ref == nil {
+		return true
+	}
+	if !validImageImportPair(ref.OriginalCurrentID, ref.OriginalLagID) {
+		return false
+	}
+	return ref.OriginalDatabaseID != binding.DatabaseID || ref.OriginalLagID < next
+}
+
 // selected excludes private replay roles and compares the full binding including nested references.
 func (c CanonicalImageContext) selected(pair mdbx.TreePairQualificationV1) bool {
 	next := c.Authority.Authority.NextGenerationID
-	if ref := c.Binding.Assurance.Import; ref != nil {
-		if !validImageImportPair(ref.OriginalCurrentID, ref.OriginalLagID) {
-			return false
-		}
-		if ref.OriginalDatabaseID == c.Binding.DatabaseID && ref.OriginalLagID >= next {
-			return false
-		}
-	}
 	return allImageChecks(pair.Current.Role == mdbx.TreeRoleCurrentV1, pair.Lag.Role == mdbx.TreeRoleLagV1,
 		pair.Current.Generation == c.Authority.Authority.ActiveGenerationID, pair.Lag.Generation == c.Authority.LagGenerationID,
 		validImagePair(pair.Current.Generation, pair.Lag.Generation), pair.Lag.Generation < next,
+		validImageImportAllocation(&pair.Current.Binding, next), validImageImportAllocation(&pair.Lag.Binding, next),
 		reflect.DeepEqual(pair.Current.Binding, c.Binding))
 }
 
