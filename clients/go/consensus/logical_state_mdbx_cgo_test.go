@@ -3602,7 +3602,7 @@ func checkImageReadFailure(t *testing.T, cause *mdbx.EngineError) {
 	if !errors.As(got.Cause, &original) || original != cause {
 		t.Fatalf("counter failure lost native cause %p", cause)
 	}
-	if !reflect.DeepEqual(*original, before) {
+	if *original != before {
 		t.Fatalf("counter failure changed native fields: %+v", *original)
 	}
 	if !reflect.ValueOf(errors.Unwrap(original)).Equal(reflect.ValueOf(before.Cause)) {
