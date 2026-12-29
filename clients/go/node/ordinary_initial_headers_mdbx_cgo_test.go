@@ -182,7 +182,8 @@ func (u *initUse) blind() {
 	u.source.answer = func() (bool, error) { return true, nil }
 }
 
-// initIdentity names the caller's protection and observation, what they point to and the slice of the records.
+// initIdentity names the caller's protection and observation, what they point to and the slices of the records and of the
+// published bytes.
 type initIdentity struct {
 	protection       *initialHeaderProtection148
 	owner            *HeaderCandidateOwner148V1
@@ -193,11 +194,14 @@ type initIdentity struct {
 	producer         initialHeaderCurrency148
 	first            *HeaderCandidateRecord148V1
 	length, capacity int
+	block            *byte
+	size, room       int
 }
 
 // identity reads no record.
 func (u *initUse) identity() initIdentity {
 	id := initIdentity{protection: u.in.protection, observation: u.in.observation}
+	id.block, id.size, id.room = unsafe.SliceData(u.in.genesis.Published), len(u.in.genesis.Published), cap(u.in.genesis.Published)
 	if p := u.in.protection; p != nil {
 		id.owner, id.protected = p.owner, p.observation
 	}
@@ -208,15 +212,17 @@ func (u *initUse) identity() initIdentity {
 	return id
 }
 
-// initHold is the identity with a copy of the records, their Work pointers included, and with the Work values.
+// initHold is the identity with a copy of the published bytes and of the records, their Work pointers included, and with
+// the Work values.
 type initHold struct {
-	identity initIdentity
-	records  initRecords
-	works    []string
+	identity  initIdentity
+	published []byte
+	records   initRecords
+	works     []string
 }
 
 func (u *initUse) hold() initHold {
-	h := initHold{identity: u.identity()}
+	h := initHold{identity: u.identity(), published: slices.Clone(u.in.genesis.Published)}
 	if u.in.observation != nil {
 		h.records = slices.Clone(u.in.observation.received)
 		h.works = initWorks(u.in.observation.received)
@@ -224,11 +230,13 @@ func (u *initUse) hold() initHold {
 	return h
 }
 
-// same requires that the protection and the observation still hold what they held before, pointers by identity.
+// same requires that the protection, the observation and the published bytes still hold what they held before, pointers
+// by identity.
 func (u *initUse) same(t *testing.T, label string, before initHold) {
 	t.Helper()
 	cxEqual(t, label+", identity", u.identity() == before.identity, true)
 	now := u.hold()
+	cxEqual(t, label+", published bytes", slices.Equal(now.published, before.published), true)
 	cxEqual(t, label+", records and Work pointers", slices.Equal(now.records, before.records), true)
 	cxEqual(t, label+", Work values", slices.Equal(now.works, before.works), true)
 }
@@ -1146,25 +1154,19 @@ func initCeilingRows() []initRow {
 
 // initWorkBounds supplies memory that faults on a read. The count refusal passes only without a read of the first record.
 // The refusals for the width and for wrong facts read the record and pass only without a copy of its whole Work before
-// they are decided. The same holds for the reservation alone, up to its capacity refusal, for Works of 33 and of 41
-// bytes. Readable inputs give the same refusals.
+// they are decided, on the genesis record and on the child, alone and in the pair. The same holds for the reservation
+// alone, up to its capacity refusal, for Works of 33 and of 41 bytes. Readable inputs give the same refusals.
 func initWorkBounds(t *testing.T) {
-	wide := func(bits uint) HeaderCandidateRecord148V1 {
-		r := initSet().child
-		r.Work = new(big.Int).Lsh(big.NewInt(1), bits)
-		return r
-	}
 	t.Run("count", initCountBound)
 	t.Run("width", func(t *testing.T) {
-		initNew(t, initLimits(), wide(320)).refuse(t, initWant{outcome: 5})
-		initNew(t, initLimits(), wide(1<<20)).refuse(t, initWant{outcome: 5})
-		initUncopied(t, 320).refuseUnread(t, initWant{outcome: 5})
+		initUncopied(t, 320, initWant{outcome: 5})
+		r := initSet().child
+		r.Work = initShifted(1 << 20)
+		initNew(t, initLimits(), r).refuse(t, initWant{outcome: 5})
 	})
-	t.Run("facts", func(t *testing.T) {
-		initNew(t, initLimits(), wide(256)).refuse(t, initWant{outcome: 4})
-		initUncopied(t, 256).refuseUnread(t, initWant{outcome: 4})
-	})
+	t.Run("facts", func(t *testing.T) { initUncopied(t, 256, initWant{outcome: 4}) })
 	t.Run("reservation", func(t *testing.T) {
+		initReservedWork(t, func(h *initHeaders) initRecords { return initRecords{h.root} })
 		initReservedWork(t, func(h *initHeaders) initRecords { return initRecords{h.child} })
 		initReservedWork(t, func(h *initHeaders) initRecords { return initRecords{h.root, h.child} })
 	})
@@ -1180,13 +1182,12 @@ func initReservedWork(t *testing.T, set func(*initHeaders) initRecords) {
 		h.root.Work, h.child.Work = work(bits), work(bits)
 		return set(h)
 	}
-	readable := func(bits int) *big.Int { return new(big.Int).Lsh(big.NewInt(1), uint(bits)) }
 	unreadable := func(bits int) *big.Int { return initUncopiedWork(t, bits) }
-	initRefusedReservation(t, with(readable, 1))
-	initRefusedReservation(t, with(readable, 1<<20))
+	initRefusedReservation(t, with(initShifted, 1))
+	initRefusedReservation(t, with(initShifted, 1<<20))
 	initRefusedReservation(t, with(unreadable, 256))
 	initRefusedReservation(t, with(unreadable, 320))
-	cxEqual(t, "allocations of the reservation for a narrow and for a wide Work", initReserved(t, with(readable, 1)), initReserved(t, with(readable, 320)))
+	cxEqual(t, "allocations of the reservation for a narrow and for a wide Work", initReserved(t, with(initShifted, 1)), initReserved(t, with(initShifted, 320)))
 }
 
 // initReserved counts the allocations of the refused reservation.
@@ -1196,24 +1197,38 @@ func initReserved(t *testing.T, received initRecords) float64 {
 	return minAllocsPerRun(100, 5, func() { initReserve(x) })
 }
 
-// initUncopied hands in one direct child with an unreadable Work of 1 shifted left by bits.
-func initUncopied(t *testing.T, bits int) *initUse {
+// initShifted is 1 shifted left by bits.
+func initShifted(bits int) *big.Int { return new(big.Int).Lsh(big.NewInt(1), uint(bits)) }
+
+// initUncopied refuses the same Work of 1 shifted left by bits, first unreadable and then readable, on each of the
+// listed records. The other record of a pair is valid.
+func initUncopied(t *testing.T, bits int, want initWant) {
 	t.Helper()
-	r := initSet().child
-	r.Work = initUncopiedWork(t, bits)
-	u := initNew(t, initLimits())
-	u.in.observation.received = initRecords{r}
-	return u
+	for _, tc := range []struct {
+		name string
+		set  func(*initHeaders, *big.Int) initRecords
+	}{
+		{"genesis", func(h *initHeaders, w *big.Int) initRecords { h.root.Work = w; return initRecords{h.root} }},
+		{"child", func(h *initHeaders, w *big.Int) initRecords { h.child.Work = w; return initRecords{h.child} }},
+		{"genesis of the pair", func(h *initHeaders, w *big.Int) initRecords { h.root.Work = w; return initRecords{h.root, h.child} }},
+		{"child of the pair", func(h *initHeaders, w *big.Int) initRecords { h.child.Work = w; return initRecords{h.root, h.child} }},
+	} {
+		u := initNew(t, initLimits())
+		u.in.observation.received = tc.set(initSet(), initUncopiedWork(t, bits))
+		u.refuseUnread(t, "Work of the "+tc.name, want)
+		initNew(t, initLimits(), tc.set(initSet(), initShifted(bits))...).refuse(t, want)
+	}
 }
 
 // initCountBound also compares allocations. Two comparisons of their number show a map made for 64 records before the
 // publication refusal or the count refusal, and any allocation between these two. The comparison of their bytes shows
-// one byte for each record before the count refusal, also where the number of allocations is the same.
+// one bit for each of 4096 records before the count refusal, also where the number of allocations is the same.
 func initCountBound(t *testing.T) {
-	many := make(initRecords, 0, 64)
-	for i := range uint64(64) {
-		many = append(many, initChild(initSet().genesis, 1+i, 255))
+	genesis, most := initSet().genesis, make(initRecords, 0, 4096)
+	for i := range uint64(4096) {
+		most = append(most, initChild(genesis, 1+i, 255))
 	}
+	many := most[:64]
 	limits := initLimits()
 	limits.MaxTransitionHeaders = 1
 	allocations := func(received initRecords, provenance [32]byte, want initWant) float64 {
@@ -1229,13 +1244,13 @@ func initCountBound(t *testing.T) {
 	cxEqual(t, "allocations of the count refusal and of the publication refusal", counted, untagged)
 	u := initNew(t, limits)
 	u.in.observation.received = initUnreadableRecords(t)
-	u.refuseUnread(t, initWant{outcome: 5})
-	few, all := initNew(t, limits, many[:2]...), initNew(t, limits, many...)
+	u.refuseUnread(t, "records", initWant{outcome: 5})
+	few, all := initNew(t, limits, most[:2]...), initNew(t, limits, most...)
 	few.blind()
 	all.blind()
 	least, got := initAllocatedBytes(few), initAllocatedBytes(all)
-	if got >= least+100*62/2 {
-		t.Fatalf("100 count refusals allocate %d bytes for 64 records and %d for 2", got, least)
+	if got >= least+100*4094/16 {
+		t.Fatalf("100 count refusals allocate %d bytes for 4096 records and %d for 2", got, least)
 	}
 }
 
@@ -1314,18 +1329,19 @@ func initRefusedReservation(t *testing.T, received initRecords) {
 
 // refuseUnread calls once with unreadable input and reports a fault or a panic of the call as a failure. Neither it nor
 // the source reads the supplied records.
-func (u *initUse) refuseUnread(t *testing.T, want initWant) {
+func (u *initUse) refuseUnread(t *testing.T, label string, want initWant) {
 	t.Helper()
 	u.blind()
-	before, id := hcInnerOf(u.owner), u.identity()
+	before, id, published := hcInnerOf(u.owner), u.identity(), slices.Clone(u.in.genesis.Published)
 	got, fault := initFaults(u.call)
 	if fault != nil {
-		t.Fatalf("refusal reads the supplied input: %v", fault)
+		t.Fatalf("refusal reads the unreadable %s: %v", label, fault)
 	}
 	want.check(t, got)
 	hcRefused(t, "next inventory", u.inventory(t), consensus.HeaderCandidateIncompleteV1, 1)
 	u.asked(t, 1)
 	cxEqual(t, "input after the call, identity", u.identity() == id, true)
+	cxEqual(t, "input after the call, published bytes", slices.Equal(u.in.genesis.Published, published), true)
 	cxEqual(t, "owner unchanged", hcInnerOf(u.owner), before)
 }
 
