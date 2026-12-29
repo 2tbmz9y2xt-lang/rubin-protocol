@@ -793,6 +793,14 @@ func initWriteDrift(t *testing.T) {
 // initMain stands beside the ranks 0 to 8 for the unnamed main table, which holds the nine table names.
 const initMain uint8 = 9
 
+// initTable names one table in a subtest: table-0 to table-8 by rank, or table-main.
+func initTable(rank uint8) string {
+	if rank == initMain {
+		return "table-main"
+	}
+	return fmt.Sprintf("table-%d", rank)
+}
+
 // initNoise is the 40-byte key of a row that no part of an initialization names.
 func initNoise() []byte { return bytes.Repeat([]byte{0xf0}, 40) }
 
@@ -825,8 +833,8 @@ func initLateNameFault(s, main *Store, run func()) (ev fixtureLargeEvidence, err
 	return ev, errors.Join(tipErr, err)
 }
 
-// initChanged arms one committed row change, a deletion without a value, that a crossing mode applies between the commit
-// attempt and the strict read.
+// initChanged arms one row change, a deletion without a value, that fault applies at the point of its mode: before the writer
+// begins, after its first write, or between the commit attempt and the strict read.
 func initChanged(s *Store, rank uint8, key, value []byte, fault func() (fixtureLargeEvidence, error)) (ev fixtureLargeEvidence, err error) {
 	target := &Store{env: s.env, dbis: s.dbis}
 	target.dbis[2] = s.dbis[rank]
@@ -836,6 +844,16 @@ func initChanged(s *Store, rank uint8, key, value []byte, fault func() (fixtureL
 		}
 	})
 	return ev, errors.Join(tipErr, err)
+}
+
+// initChangedControl changes the value of control row 03 at the point of the mode and fails the writer's next read of the last
+// catalog name, so a refusal by the row comparison shows that it came before the catalog comparison.
+func initChangedControl(mode uint32) initFault {
+	return func(s, main *Store, run func()) (fixtureLargeEvidence, error) {
+		return initChanged(s, 0, []byte{3}, []byte{0x7f}, func() (fixtureLargeEvidence, error) {
+			return fixtureImageLateV1(main, mode, initLastName(), run)
+		})
+	}
 }
 
 // initUnappliedNoise adds the unnamed row to one table after a commit attempt that applied nothing.
@@ -891,7 +909,7 @@ type initWriterRow struct {
 	stage    UpdateStage
 	mismatch string // diagnostic of a measured difference; empty for the failed catalog read
 	writes   uint64
-	durable  bool // the added row is committed before the writer begins
+	durable  bool // the changed row is committed before the writer begins
 }
 
 func initWriterImage(t *testing.T) {
@@ -899,11 +917,13 @@ func initWriterImage(t *testing.T) {
 	rows := []initWriterRow{
 		{"before-write/catalog-read", initNameFault(34), 1, "", 0, false},
 		{"after-write/catalog-read", initLateNameFault, 2, "", 5, false},
+		{"before-write/changed-control", initChangedControl(14), 1, before, 0, true},
+		{"after-write/changed-control", initChangedControl(13), 2, final, 5, false},
 	}
 	for rank := range initMain + 1 {
 		rows = append(rows,
-			initWriterRow{fmt.Sprintf("before-write/table-%d", rank), initNoiseFault(14, rank), 1, before, 0, true},
-			initWriterRow{fmt.Sprintf("after-write/table-%d", rank), initNoiseFault(13, rank), 2, final, 5, false})
+			initWriterRow{"before-write/" + initTable(rank), initNoiseFault(14, rank), 1, before, 0, true},
+			initWriterRow{"after-write/" + initTable(rank), initNoiseFault(13, rank), 2, final, 5, false})
 	}
 	for _, row := range rows {
 		for _, next := range []string{initNextView, initNextUpdate} {
@@ -950,15 +970,15 @@ type initStrictRow struct {
 // initStrictImage crosses a commit and changes the durable image or fails a catalog read before the strict comparison.
 func initStrictImage(t *testing.T) {
 	rows := []initStrictRow{
-		{"applied/table-main", initNoiseFault(6, initMain), false, 22, 0, 1},
+		{"applied/" + initTable(initMain), initNoiseFault(6, initMain), false, 22, 0, 1},
 		{"applied/catalog-read", initNameFault(8), true, 21, 1, 0},
 		{"applied/catalog-read-without-counter", initDeletedCounter, true, 21, 1, 1},
 	}
 	for rank := range initMain {
-		rows = append(rows, initStrictRow{fmt.Sprintf("applied/table-%d", rank), initNoiseFault(3, rank), false, 22, 0, 1})
+		rows = append(rows, initStrictRow{"applied/" + initTable(rank), initNoiseFault(3, rank), false, 22, 0, 1})
 	}
 	for _, rank := range []uint8{0, 2, 8} {
-		rows = append(rows, initStrictRow{fmt.Sprintf("unapplied/table-%d", rank), initUnappliedNoise(rank), false, 22, 0, 1})
+		rows = append(rows, initStrictRow{"unapplied/" + initTable(rank), initUnappliedNoise(rank), false, 22, 0, 1})
 	}
 	for _, row := range rows {
 		for _, next := range []string{initNextView, initNextUpdate} {

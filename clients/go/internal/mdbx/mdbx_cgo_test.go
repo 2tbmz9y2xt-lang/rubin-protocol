@@ -3569,8 +3569,8 @@ func protectedWholePointerWrite(proof assignmentTypeProof, fn *ast.FuncDecl, lhs
 	return shape == nil || !proof.copiedValue(pointer.X, owner, map[*ast.TypeSpec]bool{})
 }
 
-// protectedReach reports whether target selects a protected Store or Reader field or reaches into one by selector, index or slice.
-func protectedReach(target ast.Expr) bool {
+// protectedReach reports whether target selects one of fields or reaches into one by selector, index or slice.
+func protectedReach(target ast.Expr, fields ...string) bool {
 	for {
 		switch value := target.(type) {
 		case *ast.ParenExpr:
@@ -3580,7 +3580,7 @@ func protectedReach(target ast.Expr) bool {
 		case *ast.SliceExpr:
 			target = value.X
 		case *ast.SelectorExpr:
-			if slices.Contains([]string{"state", "config", "dbis", "terminalTruth", "canonicalOwnerVerified", "ownerVerified", "format", "databaseID", "treeConfig"}, value.Sel.Name) {
+			if slices.Contains(fields, value.Sel.Name) {
 				return true
 			}
 			target = value.X
@@ -3590,14 +3590,16 @@ func protectedReach(target ast.Expr) bool {
 	}
 }
 
-// protectedAddress reports whether node takes the address of a permission, format, identity or tree configuration field.
+// protectedWrite reports whether target is a protected Store or Reader field or a part of one.
+func protectedWrite(target ast.Expr) bool {
+	return protectedReach(target, "state", "config", "dbis", "terminalTruth", "canonicalOwnerVerified", "ownerVerified", "format", "databaseID", "treeConfig")
+}
+
+// protectedAddress reports whether node takes the address of a permission, format, identity or tree configuration field or
+// of a part of one. Slicing a protected array is not reported, because a read has the same form.
 func protectedAddress(node ast.Node) bool {
 	address, ok := node.(*ast.UnaryExpr)
-	if !ok || address.Op != token.AND {
-		return false
-	}
-	field, selected := ast.Unparen(address.X).(*ast.SelectorExpr)
-	return selected && slices.Contains([]string{"canonicalOwnerVerified", "ownerVerified", "format", "databaseID", "treeConfig"}, field.Sel.Name)
+	return ok && address.Op == token.AND && protectedReach(address.X, "canonicalOwnerVerified", "ownerVerified", "format", "databaseID", "treeConfig")
 }
 
 // compositeShape follows package type names, parentheses and pointers to Store, Reader or a type that is no package type name.
@@ -3679,10 +3681,10 @@ func protectedStoreWrite(proof assignmentTypeProof, fn *ast.FuncDecl, node ast.N
 	case *ast.RangeStmt:
 		targets = []ast.Expr{value.Key, value.Value}
 	case *ast.IncDecStmt:
-		return protectedReach(value.X)
+		return protectedWrite(value.X)
 	}
 	return slices.ContainsFunc(targets, func(target ast.Expr) bool {
-		return protectedWholePointerWrite(proof, fn, target) || protectedReach(target)
+		return protectedWholePointerWrite(proof, fn, target) || protectedWrite(target)
 	})
 }
 
@@ -4473,6 +4475,10 @@ func TestTreeInitialPairV1CompositeCensus(t *testing.T) {
 		{"omitted element of another type", `type Row struct { store *Store }; var x = []Row{{store: nil}}`, nil, false},
 		{"Store permission address", `func f(x *Store) *bool { return &x.canonicalOwnerVerified }`, nil, true},
 		{"Reader permission address", `func f(r *Reader) *bool { return &(r.ownerVerified) }`, nil, true},
+		{"address of an identity byte", `func f(x *Store) *byte { return &x.databaseID[0] }`, nil, true},
+		{"address of a configuration part", `func f(r *Reader) *uint32 { return &(r.treeConfig).PageSize }`, nil, true},
+		{"slice of the identity", `func f(x *Store) []byte { return x.databaseID[:] }`, nil, false},
+		{"address indexed by the format", `func f(x *Store, y []byte) *byte { return &y[x.format] }`, nil, false},
 		{"address of another field", `func f(x *Store) *bool { return &x.other }`, nil, false},
 	} {
 		t.Run(row.name, func(t *testing.T) {

@@ -4,6 +4,7 @@ package mdbx
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -155,31 +156,39 @@ func initPair(rows []initRow, prepaid uint64) TreePairV1 {
 }
 
 // initGenericRun hands the five-row Pair of rows to the generic entry on a fresh lane account, with the prepaid bytes of an
-// initialization under the same held grant. Unlike an initialization it does not bind the plan to the exact-empty store.
+// initialization under the same held grant, and requires one callback. Unlike an initialization it does not bind the plan
+// to the exact-empty store.
 func initGenericRun(t *testing.T, s *Store, o *OperationReservationOwner, rows []initRow) tsResult {
 	t.Helper()
 	var r tsResult
+	calls := 0
 	mustEnvironment(t, o.WithOperation(LaneOperation, func(a *OperationAccount) error {
 		return a.WithReservation(initGrant, func() error {
 			r = tsInvoke(s, a, func(*Reader) (TreeOperationV1, error) {
+				calls++
 				return TreeOperationV1{Pair: initPair(rows, initPrepaid)}, nil
 			})
 			return nil
 		})
 	}))
+	if calls != 1 {
+		t.Fatalf("generic callbacks = %d, want 1", calls)
+	}
 	return r
 }
 
-// initPlannerRun calls the planner from the callback of the generic entry on a Store of its own, under the same grant, and
+// initPlannerRun calls the planner from the one callback of the generic entry on a Store of its own, under the same grant, and
 // records what the planner returns there. It does not show the plan that InitializeTreePairV1 hands to the engine.
 func initPlannerRun(t *testing.T, s *Store, o *OperationReservationOwner, profile StorageProfileV1) (initResult, TreeOperationV1) {
 	t.Helper()
 	call := &treeInitialCallV1{profile: profile, chainID: initChain, genesisHash: initGenesis, qualify: func(*Reader, uint64) error { return nil }}
 	var r initResult
 	var plan TreeOperationV1
+	calls := 0
 	mustEnvironment(t, o.WithOperation(LaneOperation, func(a *OperationAccount) error {
 		return a.WithReservation(initGrant, func() error {
 			r.tsResult = tsInvoke(s, a, func(reader *Reader) (TreeOperationV1, error) {
+				calls++
 				op, err := call.planV1(reader)
 				plan = op
 				return op, err
@@ -187,6 +196,9 @@ func initPlannerRun(t *testing.T, s *Store, o *OperationReservationOwner, profil
 			return nil
 		})
 	}))
+	if calls != 1 {
+		t.Fatalf("planner callbacks = %d, want 1", calls)
+	}
 	r.handed = call.handed
 	return r, plan
 }
@@ -664,7 +676,8 @@ func initJoinWithin(bound time.Duration, run func() initResult) initExit {
 	return <-done
 }
 
-// initJoinTimeout requires in a child process that a run past its bound ends the process before the cleanup of its test.
+// initJoinTimeout requires in a child process that a run past its bound ends the process before the cleanup of its test. A
+// child that its watchdog does not end stops at its own test timeout, then at the command deadline.
 func initJoinTimeout(t *testing.T) {
 	const child, released = "RUBIN_TEST_INITIAL_JOIN", "cleanup beside the running call"
 	if os.Getenv(child) == "1" {
@@ -672,7 +685,9 @@ func initJoinTimeout(t *testing.T) {
 		initJoinWithin(time.Millisecond, func() initResult { select {} })
 		return
 	}
-	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestTreeInitialPairV1$/^join-timeout$", "-test.count=1")
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestTreeInitialPairV1$/^join-timeout$", "-test.count=1", "-test.timeout=40s")
 	cmd.Env = append(os.Environ(), child+"=1")
 	out, err := cmd.CombinedOutput()
 	if err == nil || !bytes.Contains(out, []byte("initialization did not end within its bound")) || bytes.Contains(out, []byte(released)) {
