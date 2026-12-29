@@ -135,13 +135,27 @@ func (h *initHeaders) orphan() HeaderCandidateRecord148V1 {
 	return initChild(parent, 1, 255)
 }
 
-// otherVersion is a direct child with a version that the genesis header does not have and its own proof of work.
+// otherVersion is a direct child with a version that the genesis header does not have.
 func (h *initHeaders) otherVersion() HeaderCandidateRecord148V1 {
-	raw, target := h.child.Raw, cxTarget(255)
+	raw := h.child.Raw
 	binary.LittleEndian.PutUint32(raw[:], binary.LittleEndian.Uint32(h.root.Raw[:])+1)
+	return initMined(raw)
+}
+
+// otherState is a direct child whose state root has no zero byte.
+func (h *initHeaders) otherState() HeaderCandidateRecord148V1 {
+	raw := h.child.Raw
+	for i := range raw[108:140] {
+		raw[108+i] = byte(i + 1)
+	}
+	return initMined(raw)
+}
+
+// initMined gives the header of a direct child its own proof of work and its hash.
+func initMined(raw [148]byte) HeaderCandidateRecord148V1 {
 	for nonce := uint64(0); ; nonce++ {
 		binary.LittleEndian.PutUint64(raw[140:], nonce)
-		if consensus.Initial148PowCheck(raw[:], target) == nil {
+		if consensus.Initial148PowCheck(raw[:], cxTarget(255)) == nil {
 			return initRecord(raw, 1, 2)
 		}
 	}
@@ -489,6 +503,7 @@ func initAdmitted(t *testing.T) {
 		initShapes(),
 		initShape{"child-latest-time", 180, func(h *initHeaders) initRecords { return initRecords{initChild(h.genesis, 7200, 255)} }},
 		initShape{"child-other-version", 180, func(h *initHeaders) initRecords { return initRecords{h.otherVersion()} }},
+		initShape{"child-other-state", 180, func(h *initHeaders) initRecords { return initRecords{h.otherState()} }},
 		initShape{"child-spare-capacity", 180, func(h *initHeaders) initRecords { return append(make(initRecords, 0, 5), h.child) }},
 	) {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1079,6 +1094,7 @@ func initShapeRows() []initRow {
 			return initRecords{h.root, h.child, h.grand, initRecord(cxMine(h.grand.Hash, initTime+3, cxTarget(255)), 3, 4)}
 		}, full, nil},
 		{"siblings", func(h *initHeaders) initRecords { return initRecords{h.child, h.sib} }, full, nil},
+		{"grandchild-after-sibling", func(h *initHeaders) initRecords { return initRecords{h.child, h.sib, h.grand} }, full, nil},
 		{"siblings-after-genesis", func(h *initHeaders) initRecords { return initRecords{h.root, h.child, h.sib} }, full, nil},
 		{"before-width", func(h *initHeaders) initRecords { h.sib.Work = initWide(); return initRecords{h.child, h.sib} }, full, nil},
 		{"before-context", func(h *initHeaders) initRecords { return initRecords{initChild(h.genesis, 0, 255), h.sib} }, full, nil},
