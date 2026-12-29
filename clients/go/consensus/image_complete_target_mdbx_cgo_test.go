@@ -927,6 +927,10 @@ func testTargetBaseBindingContradictions(t *testing.T, w *historyTestWorld) {
 			name: "expected_base_height_equals_tip", expectedBaseHeight: 15_840,
 			wantLookups: []uint64{720}, wantVerdict: imageCompleteTargetMatch,
 		},
+		{
+			name: "expected_base_height_below_base", expectedBaseHeight: 0,
+			wantLookups: []uint64{720}, wantVerdict: imageCompleteTargetMatch,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1037,6 +1041,10 @@ func testTargetTipWorkContradictions(t *testing.T, w *historyTestWorld) {
 	wide15840 := imageCompleteWork40FromBig(new(big.Int).Add(hi1, big.NewInt(15_840)))
 	wide15841 := imageCompleteWork40FromBig(new(big.Int).Add(hi1, big.NewInt(15_841)))
 	logicalMDBXAssert(t, validImageWork40(wide15840) && validImageWork40(wide15841), "wide chainwork encodings invalid")
+	two256 := new(big.Int).Lsh(big.NewInt(1), 256)
+	prevWide := imageCompleteWork40FromBig(new(big.Int).Add(two256, big.NewInt(15_840)))
+	tipWide := imageCompleteWork40FromBig(new(big.Int).Add(two256, big.NewInt(15_841)))
+	logicalMDBXAssert(t, allImageChecks(validImageWork40(prevWide), validImageWork40(tipWide), possibleImageWork(15_839, prevWide)), "wide 256-bit chainwork encodings invalid")
 	maxPrev := new(big.Int).Lsh(big.NewInt(15_840), 256)
 	overPrev := imageCompleteWork40FromBig(new(big.Int).Add(maxPrev, big.NewInt(1)))
 	overTip := imageCompleteWork40FromBig(new(big.Int).Add(maxPrev, big.NewInt(2)))
@@ -1091,6 +1099,7 @@ func testTargetTipWorkContradictions(t *testing.T, w *historyTestWorld) {
 		{"impossible_prev_work_above_max", overTip, overPrev, false, imageCompleteTargetLocal},
 		{"block_work_two_exceeds_target_work", imageCompleteWork40FromUint64(15_841), imageCompleteWork40FromUint64(15_840), true, imageCompleteTargetLocal},
 		{"wide_work_high_bytes_mismatch", wide15841, imageCompleteWork40FromUint64(15_840), false, imageCompleteTargetLocal},
+		{"wide_work_byte7_mismatch", tipWide, imageCompleteWork40FromUint64(15_840), false, imageCompleteTargetLocal},
 		{"wide_work_exact_match", wide15841, wide15840, false, imageCompleteTargetWrong},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1126,12 +1135,83 @@ func testTargetTipWorkContradictions(t *testing.T, w *historyTestWorld) {
 			assertTargetCompareOutcome(t, r, attempt, stored, []uint64{100, 15_839, 15_840}, tc.wantVerdict)
 		})
 	}
+	t.Run("wide_work_exact_same_height_high_byte_disproves", func(t *testing.T) {
+		testTargetWideWorkExactHighByteDisproves(t, w, prevWide, tipWide)
+	})
+	t.Run("prev_pin_work_two_tip_disproves", func(t *testing.T) {
+		testTargetPrevPinWorkTwoTipDisproves(t, w, raw2, hash2)
+	})
 	t.Run("stored_target_work_below_tip_work_disproves", func(t *testing.T) {
 		testTargetLowerStoredWorkDisproves(t, w, raw2, hash2)
 	})
 	t.Run("source_fact_work_below_path_work", func(t *testing.T) {
 		testTargetSourceFactWorkBelowPath(t, w)
 	})
+}
+
+func testTargetWideWorkExactHighByteDisproves(t *testing.T, w *historyTestWorld, prevWide, tipWide [40]byte) {
+	t.Helper()
+	low15841 := imageCompleteWork40FromUint64(15_841)
+	logicalMDBXAssert(t, allImageChecks(
+		slices.Equal(tipWide[:7], low15841[:7]),
+		tipWide[7] == 1 && low15841[7] == 0,
+		slices.Equal(tipWide[8:], low15841[8:]),
+	), "wide exact-work high-byte preconditions invalid")
+	path, rec, _ := targetFixtureForPin(t, w, 100)
+	path.record.targetWork = tipWide
+	stored := rec
+	stored.targetHeight = 15_840
+	stored.targetHash = rec.targetHash
+	stored.targetWork = low15841
+	r := newTargetTestRun(t, w.facts, path.record.targetHeight, historyGenerousBudget())
+	attempt := bindTargetBaseline(t, r, path)
+	r.onLookup = func(h uint64, fact *ImageCompleteHeaderFactV1) error {
+		switch h {
+		case 15_839:
+			fact.CumulativeChainwork = prevWide
+		case 15_840:
+			fact.CumulativeChainwork = tipWide
+		}
+		return nil
+	}
+	assertTargetCompareOutcome(t, r, attempt, stored, []uint64{100, 15_839, 15_840}, imageCompleteTargetWrong)
+}
+
+func testTargetPrevPinWorkTwoTipDisproves(t *testing.T, w *historyTestWorld, raw2 [Initial148HeaderBytes]byte, hash2 [32]byte) {
+	t.Helper()
+	work15840 := imageCompleteWork40FromUint64(15_840)
+	work15842 := imageCompleteWork40FromUint64(15_842)
+	logicalMDBXAssert(t, w.facts[15_839].CumulativeChainwork == work15840, "prev height 15839 work = %x, want %x", w.facts[15_839].CumulativeChainwork, work15840)
+	path, rec, _ := targetFixtureForPin(t, w, 15_839)
+	path.record.targetHash = hash2
+	path.record.targetWork = work15842
+	cases := []struct {
+		name        string
+		storedWork  uint64
+		wantVerdict imageCompleteTargetVerdict
+	}{
+		{"work_15841_disproves", 15_841, imageCompleteTargetWrong},
+		{"work_15840_allows", 15_840, imageCompleteTargetLocal},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stored := rec
+			stored.targetHeight = 15_839
+			stored.targetHash = w.facts[15_839].Hash
+			stored.targetWork = imageCompleteWork40FromUint64(tc.storedWork)
+			r := newTargetTestRun(t, w.facts, path.record.targetHeight, historyGenerousBudget())
+			attempt := bindTargetBaseline(t, r, path)
+			r.onLookup = func(h uint64, fact *ImageCompleteHeaderFactV1) error {
+				if h == 15_840 {
+					fact.RawHeader = raw2
+					fact.Hash = hash2
+					fact.CumulativeChainwork = work15842
+				}
+				return nil
+			}
+			assertTargetCompareOutcome(t, r, attempt, stored, []uint64{15_839, 15_840}, tc.wantVerdict)
+		})
+	}
 }
 
 func testTargetLowerStoredWorkDisproves(t *testing.T, w *historyTestWorld, raw2 [Initial148HeaderBytes]byte, hash2 [32]byte) {
