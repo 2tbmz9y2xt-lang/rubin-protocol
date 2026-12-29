@@ -44,7 +44,7 @@ func TestPairFirstSelectionV1(t *testing.T) {
 	t.Run("single_context_decision", testFirstContextDecision)
 }
 
-// distinctID returns 32 consecutive byte values that start at first.
+// distinctID returns 32 consecutive byte values that start at first and pass from 0xff to zero.
 func distinctID(first byte) [32]byte {
 	var id [32]byte
 	for i := range id {
@@ -248,12 +248,16 @@ func testFirstPublication(t *testing.T) {
 		{"absolute_path_full_stamp", "/private/controlled", DatabaseLocationV1{1, "/native/first", distinctID(0x81)}, distinctBytes},
 		{"mixed_case_basename", "/private/controlled", DatabaseLocationV1{2, "DaTa", distinctID(0x61)}, 5},
 		{"mixed_case_path", "/private/controlled", DatabaseLocationV1{1, "/Native/FirsT", distinctID(0x81)}, 0},
+		{"inner_zero_bytes", "/private/controlled", DatabaseLocationV1{2, "data", distinctID(0xfc)}, 5},
 		{"maximum_root_and_path", longRoot, DatabaseLocationV1{1, "/" + strings.Repeat("p", 767), distinctID(0xa1)}, ^uint64(0)},
 		{"maximum_root_and_basename", longRoot, DatabaseLocationV1{2, strings.Repeat("b", 255), distinctID(0xc1)}, 5},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			id := controlledIdentity()
 			id.DatabaseRoot = row.root
+			if row.name == "inner_zero_bytes" {
+				id.InstallationID, id.ChainID, id.GenesisHash = distinctID(0xf0), distinctID(0xf4), distinctID(0xf8)
+			}
 			binding := PairBindingV1{row.location, 1, 2, row.stamp}
 			want := firstSelected(id, binding)
 			s, o, dir := created(t, id)
@@ -1134,11 +1138,12 @@ func testFirstDirectoryLock(t *testing.T) {
 		}
 	}
 	require(t, probes[2].observation)
-	if !reflect.DeepEqual(probes[2].record, firstSelected(controlledIdentity(), initialPair())) {
-		t.Fatalf("observation after the selection: %+v", probes[2].record)
+	got, want := probes[2].record, firstSelected(controlledIdentity(), initialPair())
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("observation after the selection: got %+v %+v want %+v", got, got.Selected, want.Selected)
 	}
 	wantOnePublication(t, o, dir)
-	wantReopened(t, s, dir, firstSelected(controlledIdentity(), initialPair()))
+	wantReopened(t, s, dir, want)
 	if o.releases != 1 {
 		t.Fatalf("directory releases after close: %d", o.releases)
 	}
@@ -1338,9 +1343,9 @@ func testFirstContextDecision(t *testing.T) {
 	}
 }
 
-// checkContextDecision takes the original error of an owner that is already blocked and whose
-// injected cause is the first cause of the row. It holds the owner mutex through both calls of
-// a busy row and then selects on the released owner.
+// checkContextDecision takes the original error of an owner that is already blocked. Its code
+// and injected cause are the first code and cause of the row. It holds the owner mutex through
+// both calls of a busy row and then selects on the released owner.
 func checkContextDecision(t *testing.T, s *Store, o *observedFS, row decisionRow, retained *ErrorV1) {
 	t.Helper()
 	ctx, id := newExpiringContext(), controlledIdentity()
