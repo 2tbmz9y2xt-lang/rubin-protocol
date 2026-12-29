@@ -311,9 +311,7 @@ func obEmptyInstallation(t *testing.T) {
 		d, err := w.install(ordinaryBasisFunding{account: a}, 4096, establish, func(inv *consensus.HeaderCandidateInventory148V1) {
 			inside++
 			cxEqual(t, "empty view", *inv, consensus.HeaderCandidateInventory148V1{Status: consensus.HeaderCandidateCompleteV1, Version: 2, Tips: [][32]byte{}, Headers: [][148]byte{}})
-			if w.host.headers != c1 || c1.VersionV1() != 2 || w.guards() != 1 {
-				t.Fatalf("protected use: version %d guards %d", c1.VersionV1(), w.guards())
-			}
+			cxEqual(t, "header owner, version and guards of the protected use", []any{w.host.headers == c1, c1.VersionV1(), w.guards()}, []any{true, uint64(2), uint64(1)})
 			obRootHeld(t, "protected use", w.config.root)
 			retired := ordinaryBasisEntered
 			hcWithin(t, "retirement during use", func() { retired = w.host.retire(c1) })
@@ -398,9 +396,7 @@ type obCovered struct {
 
 // obCoveredFunding fills a LaneOperation so that a second charge for covered bytes cannot enter.
 func obCoveredFunding(t *testing.T) {
-	if obInstallHold+obInstallRest != obLane {
-		t.Fatal("installation pressure does not fill the operation")
-	}
+	cxEqual(t, "installation pressure of the operation", obInstallHold+obInstallRest, obLane)
 	for _, c := range []obCovered{
 		{"empty inside the enclosing grant", false, 4096, obSorted + 72 + 4096, 0, 0, ordinaryBasisEntered},
 		{"linked inside the enclosing grant", true, 328, obSorted + 72 + 328, 0, 328, ordinaryBasisEntered},
@@ -427,9 +423,7 @@ func obCoveredUse(t *testing.T, c obCovered) {
 			return a.WithReservation(obInstallRest-c.spare, func() error {
 				d, err = w.install(ordinaryBasisFunding{account: a, covered: c.covered}, c.limit, establish, func(inv *consensus.HeaderCandidateInventory148V1) {
 					inside++
-					if inv.Version != 2 || inv.Bytes != c.bytes || w.guards() != 1 {
-						t.Fatalf("version %d bytes %d guards %d", inv.Version, inv.Bytes, w.guards())
-					}
+					cxEqual(t, "version, bytes and guards", []any{inv.Version, inv.Bytes, w.guards()}, []any{uint64(2), c.bytes, uint64(1)})
 					if full := a.WithReservation(1, obNothing); !mdbx.IsOperationReservationCapacity(full) {
 						t.Fatalf("operation not full during use: %v", full)
 					}
@@ -440,9 +434,7 @@ func obCoveredUse(t *testing.T, c obCovered) {
 		obFunded(t, c.name, d, err, c.want)
 		journalHeaderMust(t, a.WithReservation(obLane, obNothing))
 	})
-	if want := map[ordinaryBasisDisposition]int{ordinaryBasisEntered: 1}[c.want]; inside != want {
-		t.Fatalf("protected uses %d, want %d", inside, want)
-	}
+	cxEqual(t, "protected uses", inside, map[ordinaryBasisDisposition]int{ordinaryBasisEntered: 1}[c.want])
 }
 
 func obNothing() error { return nil }
@@ -527,9 +519,7 @@ func obRootRefusals(t *testing.T) {
 	}
 	w.admitted("original after refusals", func() error { return nil })
 	entries, err := os.ReadDir(w.config.root)
-	if err != nil || len(entries) != 0 {
-		t.Fatalf("original root holds %d entries (%v)", len(entries), err)
-	}
+	cxEqual(t, "entries of the original root", []any{len(entries), err}, []any{0, nil})
 }
 
 // obLookup reports the error type of os.Lstat. The filelock calls return other types.
@@ -665,9 +655,7 @@ func obStoreRoles(t *testing.T) {
 func (w *obWorld) released(what string) {
 	w.t.Helper()
 	obPolicyReleased(w.t, w)
-	if w.selected.IsOpenV1() {
-		w.t.Fatalf("%s: the data Store is open", what)
-	}
+	cxEqual(w.t, what+" open data Store", w.selected.IsOpenV1(), false)
 	obRootFree(w.t, what, w.host.root, w.host.identity)
 }
 
@@ -696,9 +684,7 @@ func obUnhostedClose(t *testing.T) {
 	hcEstablish(t, o)
 	current, release := hcGuard(t, o, 2)
 	defer release()
-	if !current {
-		t.Fatal("first guard is not current")
-	}
+	cxEqual(t, "current first guard", current, true)
 	hcWithin(t, "CloseV1 under a guard", o.CloseV1)
 	next, releaseNext := hcGuard(t, o, 2)
 	defer releaseNext()

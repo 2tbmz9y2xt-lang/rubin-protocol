@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus"
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/filelock"
@@ -346,18 +347,14 @@ func (w *obWorld) pressured(spare uint64, run func(*mdbx.OperationAccount)) {
 			w.operation(mdbx.TreeOperation, func(a *mdbx.OperationAccount) {
 				journalHeaderMust(w.t, a.WithReservation(obTree-spare, func() error {
 					run(a)
-					if live := mdbx.FixtureReservationLive(w.owner); live != obAggregate-spare {
-						w.t.Fatalf("live after use %d, want %d", live, obAggregate-spare)
-					}
+					cxEqual(w.t, "live bytes after the use", mdbx.FixtureReservationLive(w.owner), obAggregate-spare)
 					return a.WithReservation(spare, obNothing)
 				}))
 			})
 			return nil
 		}))
 	})
-	if live := mdbx.FixtureReservationLive(w.owner); live != 0 {
-		w.t.Fatalf("live after the operations %d", live)
-	}
+	cxEqual(w.t, "live bytes after the operations", mdbx.FixtureReservationLive(w.owner), uint64(0))
 }
 
 // obRequestSize is the size of the request with obCopies added.
@@ -420,9 +417,7 @@ func obPartsSize(t *testing.T, parts []obPart) (sum uint64) {
 	t.Helper()
 	for _, c := range parts {
 		size := uint64(c.typ.Size())
-		if size != c.size {
-			t.Fatalf("%s: size %d, want %d", c.name, size, c.size)
-		}
+		cxEqual(t, c.name+" size", size, c.size)
 		sum += c.count * size
 	}
 	return sum
@@ -690,9 +685,7 @@ var obShapes = []struct {
 func obShape(t *testing.T, w *obWorld, shape string, inv consensus.HeaderCandidateInventory148V1, version uint64) {
 	t.Helper()
 	h1, h2, sibling := hctxPublication(w.h1, true), hctxPublication(w.h2, false), hctxPublication(w.sibling, true)
-	if inv.Version != version {
-		t.Fatalf("%s: inventory version %d, want %d", shape, inv.Version, version)
-	}
+	cxEqual(t, shape+" inventory version", inv.Version, version)
 	switch shape {
 	case "singleton":
 		hcInvExact(t, shape, inv, []HeaderCandidateRecord148V1{h1}, []HeaderCandidateRecord148V1{h1}, 180)
@@ -793,6 +786,7 @@ func obUnresolvedJournal(t *testing.T) {
 	if d != ordinaryBasisJournalRefused || !errors.Is(err, policycontrol.ErrBusy) || !errors.Is(err, policycontrol.ErrUnresolved) || entered != 0 {
 		t.Fatalf("unresolved journal: disposition %d (%v), action ran %d times", d, err, entered)
 	}
+	cxEqual(t, "refusal of the policy Store itself", fmt.Sprint(err), fmt.Sprint(w.policy.WithDependentViewV1(func(policycontrol.View) error { return nil })))
 	result, err := w.policy.Recover()
 	if sequence, _ := result.Sequence(); err != nil || result.Truth != policycontrol.NEW || sequence != 1 {
 		t.Fatalf("recover: %+v %v", result, err)
@@ -1145,9 +1139,7 @@ func obOwnerState(t *testing.T, what string, o *HeaderCandidateOwner148V1, want 
 func (w *obWorld) owns(what string) {
 	w.t.Helper()
 	w.policyFree(what)
-	if !w.selected.IsOpenV1() {
-		w.t.Fatalf("%s: the data Store is not open", what)
-	}
+	cxEqual(w.t, what+" open data Store", w.selected.IsOpenV1(), true)
 	obRootHeld(w.t, what+" root", w.config.root)
 	obRootHeld(w.t, what+" policy directory", w.policyDir())
 	obRootHeld(w.t, what+" data writer", w.dataDir())
@@ -1197,11 +1189,11 @@ type obUnproved struct {
 	attempts int     // closes of the further subordinate
 }
 
-// obPolicyOpen opens a policy Store of the installation id after change, beside err.
-func obPolicyOpen(id byte, err error, change func(*testing.T, *obWorld)) obStoreChange {
+// obPolicyOpen opens a policy Store, whose identity differs by foreign, after change and beside err.
+func obPolicyOpen(foreign func(*policycontrol.Identity), err error, change func(*testing.T, *obWorld)) obStoreChange {
 	return func(t *testing.T, w *obWorld, _ *obCloser) error {
 		identity := w.config.installation
-		identity.InstallationID = [32]byte{id}
+		foreign(&identity)
 		return w.host.openPolicy(func() (*policycontrol.Store, error) {
 			journalHeaderMust(t, os.Mkdir(w.policyDir(), 0o700))
 			w.policy = obCreatePolicy(t, w.policyDir(), identity)
@@ -1284,13 +1276,15 @@ func obUnprovedCases() []obUnproved {
 		journalHeaderMust(t, w.openThird(closer, nil))
 		return w.host.closeStore(closer)
 	}
-	keep := func(*testing.T, *obWorld) {}
+	keep, own := func(*testing.T, *obWorld) {}, func(*policycontrol.Identity) {}
 	return []obUnproved{
-		{"policy beside an error", 0, obSingleton, nil, obPolicyOpen(7, beside, keep), beside, nil, 0},
-		{"policy of another installation", 0, obLinked, nil, obPolicyOpen(8, nil, keep), errOrdinaryBasisOrigin, nil, 0},
-		{"closed policy Store", 0, obSingleton, nil, obPolicyOpen(7, nil, func(t *testing.T, w *obWorld) { journalHeaderMust(t, w.policy.Close()) }), policycontrol.ErrClosed, nil, 0},
-		{"busy policy Store", 0, obSingleton, nil, obPolicyOpen(7, nil, func(t *testing.T, w *obWorld) { obBegin(t, w.policy) }), policycontrol.ErrBusy, nil, 0},
-		{"renamed policy directory", 0, obSingleton, nil, obPolicyOpen(7, nil, func(t *testing.T, w *obWorld) { journalHeaderMust(t, os.Rename(w.policyDir(), w.policyDir()+"-moved")) }), policycontrol.ErrRefused, nil, 0},
+		{"policy beside an error", 0, obSingleton, nil, obPolicyOpen(own, beside, keep), beside, nil, 0},
+		{"policy of another installation", 0, obLinked, nil, obPolicyOpen(func(id *policycontrol.Identity) { id.InstallationID = [32]byte{8} }, nil, keep), errOrdinaryBasisOrigin, nil, 0},
+		{"policy of another network", 0, obLinked, nil, obPolicyOpen(func(id *policycontrol.Identity) { id.ChainID[0] ^= 1 }, nil, keep), errOrdinaryBasisOrigin, nil, 0},
+		{"policy of another genesis", 0, obLinked, nil, obPolicyOpen(func(id *policycontrol.Identity) { id.GenesisHash[0] ^= 1 }, nil, keep), errOrdinaryBasisOrigin, nil, 0},
+		{"closed policy Store", 0, obSingleton, nil, obPolicyOpen(own, nil, func(t *testing.T, w *obWorld) { journalHeaderMust(t, w.policy.Close()) }), policycontrol.ErrClosed, nil, 0},
+		{"busy policy Store", 0, obSingleton, nil, obPolicyOpen(own, nil, func(t *testing.T, w *obWorld) { obBegin(t, w.policy) }), policycontrol.ErrBusy, nil, 0},
+		{"renamed policy directory", 0, obSingleton, nil, obPolicyOpen(own, nil, func(t *testing.T, w *obWorld) { journalHeaderMust(t, os.Rename(w.policyDir(), w.policyDir()+"-moved")) }), policycontrol.ErrRefused, nil, 0},
 		{"opener left by panic", 2, obSingleton, nil, obUnwound("panic", false), nil, []error{errOrdinaryBasisUnwound}, 0},
 		{"opener left by Goexit", 2, obSingleton, nil, obUnwound("Goexit", false), nil, []error{errOrdinaryBasisUnwound}, 0},
 		{"early close left by panic", 2, obSingleton, nil, obUnwound("panic", true), nil, []error{errOrdinaryBasisUnwound}, 1},
@@ -1307,7 +1301,7 @@ func obUnprovedCases() []obUnproved {
 		}, syscall.EXDEV, nil, 1},
 		{"changed root name of a policy Store", 0, obSingleton, nil, func(t *testing.T, w *obWorld, closer *obCloser) error {
 			return obReplacing(t, w, func(replace func()) error {
-				return obPolicyOpen(7, nil, func(*testing.T, *obWorld) { replace() })(t, w, closer)
+				return obPolicyOpen(own, nil, func(*testing.T, *obWorld) { replace() })(t, w, closer)
 			})
 		}, syscall.EXDEV, nil, 0},
 		{"failed early close", 2, obSingleton, first, early, first, []error{first}, 1},
@@ -1646,8 +1640,33 @@ func obIdleLifetime(t *testing.T) {
 	cxEqual(t, "equal distinct inventory", other.Inventory148V1(180), h.headers.Inventory148V1(180))
 	obDenied(t, "equal distinct header owner", h, other, ordinaryBasisWrongOrigin)
 	w.enters("original after a substitution")
-	obResult(t, "idle retirement", h.retire(h.headers), nil, ordinaryBasisEntered, nil)
+	obBusyRetirement(t, w, other)
 	obHeadersClosed(t, w)
+}
+
+// obBusyRetirement holds the header owner's mutex, for which only CloseV1 can wait in a retirement. Once the mutex has a
+// waiter, an admission that ends before CloseV1 has ended, and one that lasts through it stays until the release.
+func obBusyRetirement(t *testing.T, w *obWorld, other *HeaderCandidateOwner148V1) {
+	h, o, d, runs := w.host, w.host.headers, ordinaryBasisBusy, 0
+	var retirement sync.WaitGroup
+	o.mu.Lock()
+	release := sync.OnceFunc(o.mu.Unlock)
+	defer func() {
+		release()
+		hcWithin(t, "retirement at the end of the test", retirement.Wait)
+	}()
+	retirement.Go(func() { d = h.retire(o) })
+	state := (*int32)(unsafe.Pointer(&o.mu)) // the number of waiters above three flag bits
+	obEventually(t, "retirement inside CloseV1", func() bool { return atomic.LoadInt32(state)>>3 != 0 })
+	obSame(t, "contender during the retirement", w.contend(other, &runs), nil)
+	w.owns("during the retirement")
+	release()
+	hcWithin(t, "retirement", retirement.Wait)
+	obResult(t, "idle retirement", d, nil, ordinaryBasisEntered, nil)
+	d, err := h.admit(o, obCount(&runs))
+	obResult(t, "step after the retirement", d, err, ordinaryBasisUnavailable, nil)
+	cxEqual(t, "steps during and after the retirement", runs, 0)
+	w.owns("after the retirement")
 }
 
 // The calls of one row in the order of its results.
@@ -2023,9 +2042,7 @@ func (w *obWorld) endView(mode uint32) (state string, view error) {
 	if mode == 10 {
 		w.t.Cleanup(func() { journalHeaderMust(w.t, mdbx.FixtureStartupRelease(w.selected)) })
 	}
-	if (view == nil) != (mode == 0) {
-		w.t.Fatalf("mode %d: View error %v", mode, view)
-	}
+	cxEqual(w.t, "View without an error", view == nil, mode == 0)
 	return state, view
 }
 
@@ -2087,9 +2104,7 @@ func obHeadersClosed(t *testing.T, w *obWorld) {
 	t.Helper()
 	current, release := hcGuard(t, w.host.headers, 2)
 	release()
-	if current || w.host.headers.VersionV1() != 2 {
-		t.Fatalf("established header owner: current %v version %d, want closed at version 2", current, w.host.headers.VersionV1())
-	}
+	cxEqual(t, "guard and version of the closed header owner", []any{current, w.host.headers.VersionV1()}, []any{false, uint64(2)})
 }
 
 // obStopper is a subordinate whose close stops until release, which may repeat.
@@ -2125,9 +2140,7 @@ func obCleanupOrder(t *testing.T) {
 	obReached(t, "after the data Store", dataClosed, done)
 	obRootHeld(t, "after the data Store", w.config.root)
 	obRootHeld(t, "policy directory after the data Store", w.policyDir())
-	if w.selected.IsOpenV1() {
-		t.Fatal("data Store is open after its close")
-	}
+	cxEqual(t, "open data Store after its close", w.selected.IsOpenV1(), false)
 	obHeadersClosed(t, w)
 	obDenied(t, "during close", w.host, w.host.headers, ordinaryBasisBusy)
 	releaseBetween()
@@ -2143,13 +2156,13 @@ func obCleanupOrder(t *testing.T) {
 // obCauses requires an entered close with nil, the one given error or the given errors joined in their order.
 func obCauses(t *testing.T, what string, d ordinaryBasisDisposition, err error, want ...error) {
 	t.Helper()
-	var joined interface{ Unwrap() []error }
+	joined, isJoined := any(err).(interface{ Unwrap() []error })
 	switch {
 	case len(want) == 0:
 		obResult(t, what, d, err, ordinaryBasisEntered, nil)
 	case len(want) == 1:
 		obResult(t, what, d, err, ordinaryBasisEntered, want[0])
-	case d != ordinaryBasisEntered || !errors.As(err, &joined) || !slices.Equal(joined.Unwrap(), want):
+	case d != ordinaryBasisEntered || !isJoined || !slices.Equal(joined.Unwrap(), want):
 		t.Fatalf("%s: disposition %d (%v), want %v", what, d, err, want)
 	}
 }
