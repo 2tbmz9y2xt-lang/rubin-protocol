@@ -73,11 +73,16 @@ func initNative(t *testing.T, got SelectedDamageEvidence, fixtureErr error, writ
 	}
 }
 
-// initOneCensus checks the reads of one absence census: the meta points 02, 00, 01 and 03, then the nine table names in
-// the main table.
+// The point reads of one absence census: the meta points 02, 00, 01 and 03, then the nine table names in the main table.
+const (
+	initCensusMeta  = 4
+	initCensusReads = initCensusMeta + 9
+)
+
+// initOneCensus checks the reads of one absence census.
 func initOneCensus(t *testing.T, got initReads) {
 	t.Helper()
-	initOldReads(t, got, 4, 13)
+	initOldReads(t, got, initCensusMeta, initCensusReads)
 }
 
 // initOldReads compares the OLD point and ordered reads of the nine tables, the point reads of the whole environment and
@@ -208,11 +213,11 @@ type initSite struct {
 	live uint64
 }
 
-// initCensusSites requires the evidence grant at the census reads that precede qualification.
+// initCensusSites requires exactly the reads of one absence census before qualification, with the evidence grant held.
 func initCensusSites(t *testing.T, sites []initSite, want uint64) {
 	t.Helper()
-	if len(sites) == 0 {
-		t.Fatal("no census read precedes qualification")
+	if len(sites) != initCensusReads {
+		t.Fatalf("native sites before qualification = %d, want %d", len(sites), initCensusReads)
 	}
 	for i, got := range sites {
 		if got.site != 1 || got.live != want {
@@ -221,20 +226,19 @@ func initCensusSites(t *testing.T, sites []initSite, want uint64) {
 	}
 }
 
-// initLiveSites requires the complete debit at the native sites reached after qualification, a comparison and an OLD abort included.
+// initLiveSites requires the complete debit at the native sites reached after qualification: reads and comparisons, the five
+// writes and one OLD abort.
 func initLiveSites(t *testing.T, sites []initSite, want uint64) {
 	t.Helper()
-	seen := map[uint32]bool{}
+	seen := map[uint32]int{}
 	for i, got := range sites {
 		if got.live != want {
 			t.Fatalf("native site %d (kind %d) live = %d, want %d", i, got.site, got.live, want)
 		}
-		seen[got.site] = true
+		seen[got.site]++
 	}
-	for _, kind := range []uint32{1, 2, 3, 4, 5} {
-		if !seen[kind] {
-			t.Fatalf("native site kind %d was not reached", kind)
-		}
+	if seen[1] == 0 || seen[2] == 0 || seen[3] != 5 || seen[4] != 1 || seen[5] != 1 {
+		t.Fatalf("native sites by kind = %v, want reads, comparisons, 5 writes and one OLD abort before and after", seen)
 	}
 }
 
@@ -312,12 +316,15 @@ func initFundingRefusal(t *testing.T) {
 		name            string
 		lane, remaining uint64
 		calls           int
+		profile         StorageProfileV1
 	}{
-		{"lane-grant", 1052673, 0, 0},
-		{"lane-plan-copy-first-byte", 1052672, 0, 1},
-		{"lane-plan-copy-last-byte", 1051484, 0, 1},
-		{"competing-trees-grant", 0, 153558510, 0},
-		{"competing-trees-plan-copy", 0, 153559699, 1},
+		{"lane-grant", 1052673, 0, 0, 1},
+		{"lane-grant-archive", 1052673, 0, 0, 2},
+		{"lane-plan-copy-first-byte", 1052672, 0, 1, 1},
+		{"lane-plan-copy-last-byte", 1051484, 0, 1, 1},
+		{"lane-plan-copy-archive", 1051484, 0, 1, 2},
+		{"competing-trees-grant", 0, 153558510, 0, 1},
+		{"competing-trees-plan-copy", 0, 153559699, 1, 1},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			s, _, id := initStore(t, 7)
@@ -325,7 +332,7 @@ func initFundingRefusal(t *testing.T) {
 			initHeld(t, o, row.lane, row.remaining, func(a *OperationAccount, base uint64) {
 				q := &initQualifier{owner: o}
 				var r initResult
-				evidence, fixtureErr := initCounted(s, o, SelectedDamageProbeOnly, 0, []byte{2}, func() { r = initInvoke(s, a, 1, q.run) })
+				evidence, fixtureErr := initCounted(s, o, SelectedDamageProbeOnly, 0, []byte{2}, func() { r = initInvoke(s, a, row.profile, q.run) })
 				if q.calls != row.calls {
 					t.Fatalf("qualification calls = %d, want %d", q.calls, row.calls)
 				}

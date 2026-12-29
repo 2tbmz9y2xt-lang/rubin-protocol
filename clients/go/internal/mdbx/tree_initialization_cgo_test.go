@@ -184,7 +184,8 @@ func initGenericFunded(t *testing.T, s *Store, o *OperationReservationOwner, row
 }
 
 // initPlannerRun calls the planner from the one callback of the generic entry on a Store of its own, under the same grant, and
-// records what the planner returns there. It does not show the plan that InitializeTreePairV1 hands to the engine.
+// records what the planner returns there. Its call holds the admitted account by value like the call of InitializeTreePairV1, so
+// a plan that depends on the account differs here too. It is another run and does not show the plan handed over by that method.
 func initPlannerRun(t *testing.T, s *Store, o *OperationReservationOwner, profile StorageProfileV1) (initResult, TreeOperationV1) {
 	t.Helper()
 	call := &treeInitialCallV1{profile: profile, chainID: initChain, genesisHash: initGenesis, qualify: func(*Reader, uint64) error { return nil }}
@@ -192,6 +193,8 @@ func initPlannerRun(t *testing.T, s *Store, o *OperationReservationOwner, profil
 	var plan TreeOperationV1
 	calls := 0
 	mustEnvironment(t, o.WithOperation(LaneOperation, func(a *OperationAccount) error {
+		admitted := *a
+		call.account = &admitted
 		return a.WithReservation(initGrant, func() error {
 			r.tsResult = tsInvoke(s, a, func(reader *Reader) (TreeOperationV1, error) {
 				calls++
