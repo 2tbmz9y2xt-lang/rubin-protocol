@@ -1807,7 +1807,7 @@ func initUnwind(t *testing.T) {
 }
 
 // initRetention funds exactly one record of unit work: 252 fixed bytes and one Work byte, under a snapshot ceiling
-// of 4096 and under one that is the inventory of the record and below the retained bytes.
+// of 4096, under one that is the inventory of the record and below the retained bytes, and under one below that inventory.
 func initRetention(t *testing.T) {
 	for _, ceiling := range []uint64{4096, 180} {
 		t.Run(fmt.Sprintf("snapshot-ceiling-%d", ceiling), func(t *testing.T) {
@@ -1817,6 +1817,7 @@ func initRetention(t *testing.T) {
 			u.admitted(t, u.call(), 180, initSet().root)
 		})
 	}
+	t.Run("snapshot-ceiling-179", initBelowInventory)
 	for name, received := range map[string]initRecords{"empty": nil, "child": {initSet().child}} {
 		t.Run("version-before-capacity-"+name, func(t *testing.T) {
 			low := initLimits()
@@ -1826,6 +1827,26 @@ func initRetention(t *testing.T) {
 			last.refuse(t, initWant{outcome: 5, candidate: 11})
 		})
 	}
+}
+
+// initBelowInventory admits one record on an owner whose snapshot ceiling refuses its inventory. The record is retained.
+func initBelowInventory(t *testing.T) {
+	limits, want := initLimits(), initSet().root
+	limits.MaxRetainedBytes, limits.MaxSnapshotBytes = 253, 179
+	u := initNew(t, limits, initSet().root)
+	got := u.call()
+	cxDecision(t, "admitted", got.decision, 0, 0, 0, nil)
+	cxEqual(t, "receipt", got.pub, HeaderCandidatePublication148V1{Changed: true, Version: 2, Added: hcHashes(want), Retired: [][32]byte{}})
+	hcRefused(t, "inventory above the snapshot ceiling", u.inventory(t), consensus.HeaderCandidateCapacityRefusedV1, 2)
+	r, ok := u.owner.LookupV1(want.Hash)
+	cxEqual(t, "record admitted", ok, true)
+	cxEqual(t, "retained record", r, want)
+	var raw [148]byte
+	cxEqual(t, "header admitted", u.owner.Header148V1(want.Hash, &raw), true)
+	cxEqual(t, "retained header", raw, want.Raw)
+	u.used(t)
+	u.settled(t, 1, u.kept)
+	cxEqual(t, "owner after the admission", hcInnerOf(u.owner), initEstablished(initRecords{want}))
 }
 
 // initRoom varies only the caller's inventory room after an admitted set.
