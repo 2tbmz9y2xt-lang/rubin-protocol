@@ -637,6 +637,23 @@ func TestImageCompleteTargetStoredRecord(t *testing.T) {
 			},
 			failLookups: true, wantLookups: nil, wantVerdict: imageCompleteTargetWrong,
 		},
+		{
+			name: "base_root_differs_without_matching_base_hash_is_local", pinHeight: 100, validateEdit: true,
+			editIntent: func(in *ImageSourceIntentV1) {
+				in.Base.BlockHash = targetFlipBit(w.facts[720].Hash)
+				in.Base.UTXORoot = targetFlipBit(w.entries.root)
+				in.Target.TipHash = targetFlipBit(w.facts[15_840].Hash)
+			},
+			wantLookups: []uint64{100, 15_839, 15_840}, wantVerdict: imageCompleteTargetLocal,
+		},
+		{
+			name: "target_work_differs_without_matching_target_hash_is_local", pinHeight: 100, validateEdit: true,
+			editIntent: func(in *ImageSourceIntentV1) {
+				in.Target.TipHash = targetFlipBit(w.facts[15_840].Hash)
+				in.Target.CumulativeChainwork = work21602
+			},
+			wantLookups: []uint64{100, 15_839, 15_840}, wantVerdict: imageCompleteTargetLocal,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1133,9 +1150,46 @@ func testTargetTipValidationGuards(t *testing.T, w *historyTestWorld) {
 		attempt := bindTargetBaseline(t, r, path)
 		assertTargetCompareOutcome(t, r, attempt, stored, []uint64{100, 719}, imageCompleteTargetLocal)
 	})
+	t.Run("base_equals_tip_invalid_prev_header", func(t *testing.T) {
+		testTargetBaseEqualsTipInvalidPrevHeader(t, w)
+	})
 	t.Run("source_raw_header_mismatch_at_prev", func(t *testing.T) {
 		testTargetRawHeaderMismatchAtPrev(t, w)
 	})
+}
+
+func testTargetBaseEqualsTipInvalidPrevHeader(t *testing.T, w *historyTestWorld) {
+	t.Helper()
+	altPrev := targetAlternateHeader(t, w.facts[719])
+	work999 := imageCompleteWork40FromUint64(999)
+	cases := []struct {
+		name     string
+		editPrev func(*ImageCompleteHeaderFactV1)
+	}{
+		{"prev_header_mismatch", func(fact *ImageCompleteHeaderFactV1) { *fact = altPrev }},
+		{"prev_work_mismatch", func(fact *ImageCompleteHeaderFactV1) { fact.CumulativeChainwork = work999 }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path, _, _ := targetFixtureForPin(t, w, 100)
+			path.record.targetHeight = 720
+			path.record.targetHash = w.facts[720].Hash
+			path.record.targetWork = w.facts[720].CumulativeChainwork
+			stored := path.record
+			stored.targetWork = imageCompleteWork40FromUint64(900)
+			r := newTargetTestRun(t, w.facts, 720, historyGenerousBudget())
+			attempt := bindTargetBaseline(t, r, path)
+			r.onLookup = func(h uint64, fact *ImageCompleteHeaderFactV1) error {
+				if h == 719 {
+					tc.editPrev(fact)
+				}
+				return nil
+			}
+			assertTargetCompareOutcome(t, r, attempt, stored, []uint64{100, 719}, imageCompleteTargetLocal)
+			r.restore(r.incarnation)
+			assertTargetUnobstructedRepeat(t, r, attempt, stored, []uint64{100, 719})
+		})
+	}
 }
 
 func testTargetRawHeaderMismatchAtPrev(t *testing.T, w *historyTestWorld) {
