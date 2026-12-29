@@ -45,6 +45,7 @@ type TreePairV1 struct {
 	// undo for a selected CURRENT Transient replay through final and strict equality.
 	// Deletion requires a successful callback endpoint; every other shape refuses.
 	PreserveReplayObservations bool
+	exactEmpty                 bool // binds the plan to the exact-empty store until its truth is decided
 	// ObsoleteDeletes and ObsoleteConsulted hold tokens read from this operation's ORIGINAL OLD Reader
 	// only; LargeConsulted holds plain (Kind, Hash) selector values. For all three nil and empty are
 	// equivalent, and they are read only after the callback. Any nonempty field makes the operation a physical-scope Pair, which needs a
@@ -1121,7 +1122,7 @@ func treePlanCopyBytesV1(pair TreePairV1) uint64 {
 
 func treeOwnPlanV1(op TreeOperationV1) treePlanV1 {
 	extra := treeHeaderSlotRowsV1(op.HeaderSlot)
-	plan := treePlanV1{primitives: op.Primitives, slot: treeOwnHeaderSlotV1(op.HeaderSlot), prepaidReadBytes: op.Pair.PrepaidReadBytes, preserveReplay: op.Pair.PreserveReplayObservations}
+	plan := treePlanV1{primitives: op.Primitives, slot: treeOwnHeaderSlotV1(op.HeaderSlot), prepaidReadBytes: op.Pair.PrepaidReadBytes, preserveReplay: op.Pair.PreserveReplayObservations, exactEmpty: op.Pair.exactEmpty}
 	plan.pair = make([]ownedMutation, len(op.Pair.Mutations), len(op.Pair.Mutations)+extra+len(op.Pair.ObsoleteDeletes))
 	plan.consulted = make([]ownedConsulted, len(op.Pair.Consulted), len(op.Pair.Consulted)+extra)
 	for j, m := range op.Pair.Mutations {
