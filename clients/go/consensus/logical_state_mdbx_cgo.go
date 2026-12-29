@@ -889,6 +889,8 @@ type CanonicalImageContext struct {
 
 // ReadCanonicalImageMDBX borrows a live reader and a pair already qualified under the caller's guard.
 // It reads only the selected logical counter and returns a detached image or one classified failure.
+// An imported CURRENT must name the active pair of this database. An imported LAG must name that pair, an older pair of
+// this database or a pair of another one, and needs an active CURRENT ID of at least 3.
 func ReadCanonicalImageMDBX(reader *mdbx.Reader, pair mdbx.TreePairQualificationV1, owner CanonicalImageContext, caps *CandidateRootCapRegistry) CanonicalImageResult {
 	match, err := reader.MatchesTreeDatabaseIDV1(owner.Binding.DatabaseID)
 	if err != nil {
@@ -910,25 +912,39 @@ func ReadCanonicalImageMDBX(reader *mdbx.Reader, pair mdbx.TreePairQualification
 	return readCanonicalImageCounters(reader, owner, registry)
 }
 
-// validImageImportAllocation requires imported roles to be applied and bounds the original pair in its own database.
-func validImageImportAllocation(binding *mdbx.RootBindingV1, next uint64) bool {
+// validImageImportOrigin requires an imported role to be applied and its original pair to be a possible IMAGE allocation.
+func validImageImportOrigin(binding *mdbx.RootBindingV1, ref *mdbx.TreeImportReferenceV1) bool {
+	return binding.Endpoint.Kind == mdbx.TreeEndpointAppliedV1 && validImageImportPair(ref.OriginalCurrentID, ref.OriginalLagID)
+}
+
+// validImageImportCurrent accepts full history or an import that names the active pair of this database.
+func validImageImportCurrent(binding *mdbx.RootBindingV1, active uint64) bool {
 	ref := binding.Assurance.Import
 	if ref == nil {
 		return true
 	}
-	if binding.Endpoint.Kind != mdbx.TreeEndpointAppliedV1 || !validImageImportPair(ref.OriginalCurrentID, ref.OriginalLagID) {
-		return false
-	}
-	return ref.OriginalDatabaseID != binding.DatabaseID || ref.OriginalLagID < next
+	return validImageImportOrigin(binding, ref) && ref.OriginalDatabaseID == binding.DatabaseID && ref.OriginalCurrentID == active
 }
 
-// selected excludes private replay roles and compares the full binding including nested references.
+// validImageImportLag accepts full history or, beside a pair that can hold an import, a reference to another database,
+// the active pair or an older pair of this database.
+func validImageImportLag(binding *mdbx.RootBindingV1, active uint64) bool {
+	ref := binding.Assurance.Import
+	if ref == nil {
+		return true
+	}
+	if active < 3 || !validImageImportOrigin(binding, ref) {
+		return false
+	}
+	return ref.OriginalDatabaseID != binding.DatabaseID || ref.OriginalCurrentID == active || ref.OriginalLagID < active
+}
+
+// selected excludes private replay roles, judges each import reference by the rule of its role and compares the full binding.
 func (c CanonicalImageContext) selected(pair mdbx.TreePairQualificationV1) bool {
-	next := c.Authority.Authority.NextGenerationID
 	return allImageChecks(pair.Current.Role == mdbx.TreeRoleCurrentV1, pair.Lag.Role == mdbx.TreeRoleLagV1,
 		pair.Current.Generation == c.Authority.Authority.ActiveGenerationID, pair.Lag.Generation == c.Authority.LagGenerationID,
-		validImagePair(pair.Current.Generation, pair.Lag.Generation), pair.Lag.Generation < next,
-		validImageImportAllocation(&pair.Current.Binding, next), validImageImportAllocation(&pair.Lag.Binding, next),
+		validImagePair(pair.Current.Generation, pair.Lag.Generation), pair.Lag.Generation < c.Authority.Authority.NextGenerationID,
+		validImageImportCurrent(&pair.Current.Binding, pair.Current.Generation), validImageImportLag(&pair.Lag.Binding, pair.Current.Generation),
 		reflect.DeepEqual(pair.Current.Binding, c.Binding))
 }
 

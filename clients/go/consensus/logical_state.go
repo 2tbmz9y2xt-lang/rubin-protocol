@@ -511,6 +511,7 @@ const (
 )
 
 // CanonicalImageImport identifies the original evidence retained for a conditional prefix.
+// In CanonicalImageFacts it names their own database and generation pair (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 type CanonicalImageImport struct {
 	OriginalDatabaseID               [32]byte
 	OriginalCurrentID, OriginalLagID uint64
@@ -596,17 +597,15 @@ func validImageImportPair(current, lag uint64) bool {
 	return current >= 3 && validImagePair(current, lag)
 }
 
-// validAssurance checks the closed payload shape without authenticating history.
+// validAssurance checks the closed payload shape and binds an import to this image's own pair without authenticating history.
 func (f CanonicalImageFacts) validAssurance() bool {
 	switch f.Assurance {
 	case 1:
 		return f.Import == nil
 	case 2:
 		ref := f.Import
-		if ref == nil || ref.OriginalDatabaseID == ([32]byte{}) {
-			return false
-		}
-		return ref.OriginalRole == 1 && validImageImportPair(ref.OriginalCurrentID, ref.OriginalLagID)
+		return ref != nil && ref.OriginalRole == 1 && validImageImportPair(ref.OriginalCurrentID, ref.OriginalLagID) &&
+			ref.OriginalDatabaseID == f.DatabaseID && ref.OriginalCurrentID == f.Generation
 	default:
 		return false
 	}

@@ -48,6 +48,11 @@ func imageImport() *consensus.CanonicalImageImport {
 	}
 }
 
+// bindImageImport makes the image an import on its own active pair 7/8 of database 06.
+func bindImageImport(v *consensus.CanonicalImageFacts) {
+	v.DatabaseID, v.Generation, v.Assurance, v.Import = [32]byte{6}, 7, 2, imageImport()
+}
+
 // imagePresent describes the expected selection for activation at height one.
 func imagePresent(applied bool) consensus.CanonicalImageResult {
 	value := &consensus.CanonicalImageEvidence{CanonicalImageFacts: imageFacts(applied)}
@@ -361,6 +366,7 @@ func TestCanonicalImageEvidencePreparedRefusal(t *testing.T) {
 }
 
 // checkPreparedImageIdentity compares two structurally admissible offers that differ in one field.
+// The database differs under full history because an import binds its image to the database it names.
 func checkPreparedImageIdentity(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -374,18 +380,16 @@ func checkPreparedImageIdentity(t *testing.T) {
 			f := newImageFixture(t, false)
 			registry := imageRegistry(t, true)
 			want := imagePresent(true)
-			want.Value.Origin, want.Value.Assurance, want.Value.Import = 2, 2, imageImport()
-			expected := want.Value.CanonicalImageFacts
-			expected.Import = imageImport()
-			offer := expected
-			offer.Import = imageImport()
+			if tc.name != "database" {
+				bindImageImport(&want.Value.CanonicalImageFacts)
+			}
+			want.Value.Origin = 2
+			expected := copyImageFacts(want.Value.CanonicalImageFacts)
+			offer := copyImageFacts(expected)
 			tc.change(&offer)
 			changed := *want.Value
-			changed.Import = imageImport()
-			tc.change(&changed.CanonicalImageFacts)
-			match := changed.CanonicalImageFacts
-			ref := *changed.Import
-			match.Import = &ref
+			changed.CanonicalImageFacts = copyImageFacts(offer)
+			match := copyImageFacts(offer)
 			control := f.prepared(t, offer, match, registry)
 			requireImageValue(t, control, consensus.CanonicalImageResult{Kind: "PRESENT", Value: &changed})
 			got := f.prepared(t, offer, expected, registry)
@@ -436,9 +440,8 @@ func checkImageExpectation(t *testing.T, path string) {
 			if path == "prepared" {
 				v.Origin = 2
 			}
-			v.Assurance, v.Import = 2, imageImport()
-			stale := v.CanonicalImageFacts
-			stale.Import = imageImport()
+			bindImageImport(&v.CanonicalImageFacts)
+			stale := copyImageFacts(v.CanonicalImageFacts)
 			tc.change(&stale)
 			checkStaleImage(t, path, want, stale)
 		})
@@ -730,9 +733,9 @@ func TestCanonicalImageEvidenceStructure(t *testing.T) {
 		{"emptyHash", false, func(v *consensus.CanonicalImageEvidence) { v.BlockHash = v.GenesisHash }},
 		{"emptyWork", false, func(v *consensus.CanonicalImageEvidence) { v.CumulativeChainwork[39] = 1 }},
 		{"emptyRoot", false, func(v *consensus.CanonicalImageEvidence) { v.RootDigest[0]++ }},
-		{"emptyImported", false, func(v *consensus.CanonicalImageEvidence) { v.Assurance, v.Import = 2, imageImport() }},
+		{"emptyImported", false, func(v *consensus.CanonicalImageEvidence) { bindImageImport(&v.CanonicalImageFacts) }},
 		{"unknownAssurance", true, func(v *consensus.CanonicalImageEvidence) { v.Assurance = 3 }},
-		{"fullWithImport", true, func(v *consensus.CanonicalImageEvidence) { v.Import = imageImport() }},
+		{"fullWithImport", true, func(v *consensus.CanonicalImageEvidence) { bindImageImport(&v.CanonicalImageFacts); v.Assurance = 1 }},
 		{"missingImport", true, func(v *consensus.CanonicalImageEvidence) { v.Assurance = 2 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -812,6 +815,7 @@ func checkRepeatedGenesis(t *testing.T) {
 	requireImageLocal(t, got)
 }
 
+// A zero original pair selects full history.
 func TestCanonicalImageEvidenceGenerations(t *testing.T) {
 	const last = math.MaxUint64 - 2
 	for _, tc := range []struct {
@@ -819,48 +823,52 @@ func TestCanonicalImageEvidenceGenerations(t *testing.T) {
 		current, original, lag uint64
 		valid                  bool
 	}{
-		{"imported", 1, 7, 8, true},
-		{"zero", 0, 7, 8, false},
-		{"lastCurrent", last, 7, 8, true},
-		{"noNext", last + 1, 7, 8, false},
-		{"noLag", last + 2, 7, 8, false},
+		{"imported", 7, 7, 8, true},
+		{"olderPair", 9, 7, 8, false},
+		{"zero", 0, 0, 0, false},
+		{"lastCurrent", last, 0, 0, true},
+		{"noNext", last + 1, 0, 0, false},
+		{"noLag", last + 2, 0, 0, false},
 		{"initialPair", 1, 1, 2, false},
-		{"belowFirstImport", 1, 2, 3, false},
-		{"firstImport", 1, 3, 4, true},
-		{"gap", 1, 7, 9, false},
-		{"reversed", 1, 8, 7, false},
-		{"lastImport", 1, last, last + 1, true},
-		{"exhaustedImport", 1, last + 1, last + 2, false},
-		{"wrappedImport", 1, last + 2, 0, false},
+		{"belowFirstImport", 2, 2, 3, false},
+		{"firstImport", 3, 3, 4, true},
+		{"gap", 7, 7, 9, false},
+		{"reversed", 8, 8, 7, false},
+		{"lastImport", last, last, last + 1, true},
+		{"exhaustedImport", 7, last + 1, last + 2, false},
+		{"wrappedImport", 7, last + 2, 0, false},
 	} {
-		for _, path := range []string{"current", "prepared"} {
-			t.Run(tc.name+"/"+path, func(t *testing.T) {
-				f := newPublishedImageFixture(t)
-				s := f.engine.chainState
-				want := imagePresent(true)
-				want.Value.Generation, want.Value.Assurance, want.Value.Import = tc.current, 2, imageImport()
-				want.Value.Import.OriginalCurrentID, want.Value.Import.OriginalLagID = tc.original, tc.lag
-				offer := want.Value.CanonicalImageFacts
-				ref := *offer.Import
-				offer.Import = &ref
-				var got consensus.CanonicalImageResult
-				if path == "prepared" {
-					offer.Origin, want.Value.Origin = 2, 2
-					got = f.prepared(t, offer, want.Value.CanonicalImageFacts, s.imageSource.registry)
-				} else {
-					s.imageSource.current = offer
-					f.result.Value.CanonicalImageFacts = offer
-					got = f.capture(t, want.Value.CanonicalImageFacts)
-					s.imageSource.current = imageFacts(true)
-					f.retry(t)
-				}
-				if tc.valid {
-					requireImageValue(t, got, want)
-				} else {
-					requireImageLocal(t, got)
-				}
-			})
+		want := imagePresent(true)
+		if tc.original != 0 {
+			bindImageImport(&want.Value.CanonicalImageFacts)
+			want.Value.Import.OriginalCurrentID, want.Value.Import.OriginalLagID = tc.original, tc.lag
 		}
+		want.Value.Generation = tc.current
+		t.Run(tc.name+"/current", func(t *testing.T) { checkImageGeneration(t, want, 1, tc.valid) })
+		t.Run(tc.name+"/prepared", func(t *testing.T) { checkImageGeneration(t, want, 2, tc.valid) })
+	}
+}
+
+// checkImageGeneration keeps source, value and expectation equal and restores the source before the next read.
+func checkImageGeneration(t *testing.T, want consensus.CanonicalImageResult, origin consensus.CanonicalImageOrigin, valid bool) {
+	f := newPublishedImageFixture(t)
+	s := f.engine.chainState
+	want.Value.Origin = origin
+	offer := copyImageFacts(want.Value.CanonicalImageFacts)
+	var got consensus.CanonicalImageResult
+	if origin == 2 {
+		got = f.prepared(t, offer, want.Value.CanonicalImageFacts, s.imageSource.registry)
+	} else {
+		s.imageSource.current = offer
+		f.result.Value.CanonicalImageFacts = offer
+		got = f.capture(t, want.Value.CanonicalImageFacts)
+		s.imageSource.current = imageFacts(true)
+		f.retry(t)
+	}
+	if valid {
+		requireImageValue(t, got, want)
+	} else {
+		requireImageLocal(t, got)
 	}
 }
 
@@ -874,6 +882,7 @@ func TestCanonicalImageEvidenceImport(t *testing.T) {
 		{"lag", func(ref *consensus.CanonicalImageImport) { ref.OriginalLagID = 0 }},
 		{"same", func(ref *consensus.CanonicalImageImport) { ref.OriginalLagID = 7 }},
 		{"role", func(ref *consensus.CanonicalImageImport) { ref.OriginalRole = 2 }},
+		{"zeroRole", func(ref *consensus.CanonicalImageImport) { ref.OriginalRole = 0 }},
 		{"evidence", func(ref *consensus.CanonicalImageImport) { ref.EvidenceID[0]++ }},
 		{"otherDatabase", func(ref *consensus.CanonicalImageImport) { ref.OriginalDatabaseID[0] = 5 }},
 		{"otherPair", func(ref *consensus.CanonicalImageImport) { ref.OriginalCurrentID, ref.OriginalLagID = 9, 10 }},
@@ -881,19 +890,17 @@ func TestCanonicalImageEvidenceImport(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newPublishedImageFixture(t)
-			f.result.Value.Assurance, f.result.Value.Import = 2, imageImport()
+			bindImageImport(&f.result.Value.CanonicalImageFacts)
 			expected := imageFacts(true)
-			expected.Assurance, expected.Import = 2, imageImport()
+			bindImageImport(&expected)
 			if tc.change != nil {
 				tc.change(f.result.Value.Import)
 				switch tc.name {
-				case "database", "current", "lag", "same", "role":
+				case "database", "current", "lag", "same", "role", "zeroRole":
 					tc.change(expected.Import)
 				}
 			}
-			bound := expected
-			ref := *expected.Import
-			bound.Import = &ref
+			bound := copyImageFacts(expected)
 			f.engine.chainState.imageSource.current = bound
 			if tc.change == nil {
 				results := f.repeat(t, expected)
@@ -901,7 +908,7 @@ func TestCanonicalImageEvidenceImport(t *testing.T) {
 				expected.Import.EvidenceID[0]++
 				bound.Import.EvidenceID[0]++
 				want := imagePresent(true)
-				want.Value.Assurance, want.Value.Import = 2, imageImport()
+				bindImageImport(&want.Value.CanonicalImageFacts)
 				for _, got := range results {
 					requireImageValue(t, got, want)
 				}
@@ -1320,15 +1327,16 @@ func TestCanonicalImageEvidencePreparedProvenance(t *testing.T) {
 	registry := imageRegistry(t, true)
 	offer := imageFacts(true)
 	wrong := f.prepared(t, offer, offer, registry)
-	offer.Origin, offer.Assurance, offer.Import = 2, 2, imageImport()
-	expected := offer
-	expected.Import = imageImport()
+	bindImageImport(&offer)
+	offer.Origin = 2
+	expected := copyImageFacts(offer)
 	got := f.prepared(t, offer, expected, registry)
 	offer.Import.EvidenceID[0]++
 	expected.Import.EvidenceID[0]++
 	requireImageLocal(t, wrong)
 	want := imagePresent(true)
-	want.Value.Origin, want.Value.Assurance, want.Value.Import = 2, 2, imageImport()
+	bindImageImport(&want.Value.CanonicalImageFacts)
+	want.Value.Origin = 2
 	requireImageValue(t, got, want)
 	for _, origin := range []consensus.CanonicalImageOrigin{0, 3} {
 		t.Run(fmt.Sprintf("origin_%d", origin), func(t *testing.T) {
