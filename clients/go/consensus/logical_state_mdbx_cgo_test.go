@@ -925,7 +925,8 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	logicalMDBXAssert(t, slices.Contains(listed.GoFiles, "image_complete_law.go") && slices.Contains(listed.TestGoFiles, "image_complete_law_test.go"), "image complete law ordinary membership")
 	logicalMDBXAssert(t, slices.Contains(listed.GoFiles, "image_complete_history_mdbx_cgo.go") && slices.Contains(listed.TestGoFiles, "image_complete_history_mdbx_cgo_test.go") && slices.Contains(listed.IgnoredGoFiles, historyFixture) != slices.Contains(listed.TestGoFiles, historyFixture), "image complete history ordinary and fixture membership")
 	logicalMDBXAssert(t, slices.Contains(listed.GoFiles, "image_complete_mdbx_cgo.go") && slices.Contains(listed.TestGoFiles, "image_complete_mdbx_cgo_test.go") && slices.Contains(listed.IgnoredGoFiles, descriptorFixture) != slices.Contains(listed.TestGoFiles, descriptorFixture), "image complete descriptor ordinary and fixture membership")
-	for _, name := range []string{"image_complete_mdbx_cgo.go", "image_complete_mdbx_cgo_test.go", descriptorFixture, "image_complete_history_mdbx_cgo.go", "image_complete_history_mdbx_cgo_test.go", historyFixture} {
+	logicalMDBXAssert(t, slices.Contains(listed.GoFiles, "image_complete_target_mdbx_cgo.go") && slices.Contains(listed.TestGoFiles, "image_complete_target_mdbx_cgo_test.go"), "image complete target ordinary membership")
+	for _, name := range []string{"image_complete_target_mdbx_cgo.go", "image_complete_target_mdbx_cgo_test.go", "image_complete_mdbx_cgo.go", "image_complete_mdbx_cgo_test.go", descriptorFixture, "image_complete_history_mdbx_cgo.go", "image_complete_history_mdbx_cgo_test.go", historyFixture} {
 		parsed, parseErr := parser.ParseFile(token.NewFileSet(), name, nil, parser.ImportsOnly)
 		logicalMDBXAssert(t, parseErr == nil, "parse imports %s: %v", name, parseErr)
 		for _, spec := range parsed.Imports {
@@ -934,6 +935,8 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 		}
 	}
 	for _, name := range []string{
+		"image_complete_target_mdbx_cgo.go",
+		"image_complete_target_mdbx_cgo_test.go",
 		"image_complete_mdbx_cgo.go",
 		"image_complete_mdbx_cgo_test.go",
 		"image_complete_history_mdbx_cgo.go",
