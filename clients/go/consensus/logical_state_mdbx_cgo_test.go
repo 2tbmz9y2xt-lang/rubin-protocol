@@ -3343,6 +3343,7 @@ func singleImageCause(current, cause error) bool {
 }
 
 func TestCanonicalImageEvidenceActivation(t *testing.T) {
+	t.Run("multipleRows", checkImageActivationRows)
 	chain := imageTestFacts(t, false).ChainID
 	cases := []struct {
 		name               string
@@ -3376,6 +3377,32 @@ func TestCanonicalImageEvidenceActivation(t *testing.T) {
 				got = PreparedCanonicalImageEvidence(f, registry)
 				requireImageFailure(t, got, "LOCAL_INVARIANT", CanonicalImageError("invalid canonical image carrier"))
 			}
+		})
+	}
+}
+
+// checkImageActivationRows selects the matching chain and keeps the full counter width across the last threshold.
+func checkImageActivationRows(t *testing.T) {
+	registry := imageTestRegistry(t,
+		CandidateRootCapRow{ChainID: [32]byte{8}, ActivationHeight: 0},
+		CandidateRootCapRow{ChainID: imageTestFacts(t, true).ChainID, ActivationHeight: 0xffffffff},
+	).ImageRegistry()
+	for _, tc := range []struct {
+		name                        string
+		next, total, entries, limit uint64
+	}{
+		{"beforeLast", 4294967294, 89, 1, 0},
+		{"atLast", 4294967295, 89, 1, 1649267441664},
+		{"pastLast", 4294967296, 371709791468257280, 6637674387472384, 1649267441664},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := imageTestFinal(t, tc.next)
+			f.LogicalStateBytes, f.UTXOEntries = tc.total, tc.entries
+			want := CanonicalImageEvidence{CanonicalImageFacts: f, NextHeight: tc.next, CapActive: tc.limit != 0, CapBytes: tc.limit}
+			requireImagePresent(t, PreparedCanonicalImageEvidence(f, registry), want)
+			f.Origin, want.Origin = 1, 1
+			read := logicalStateCounterRead{kind: logicalStateCountersPresent, counters: logicalStateCounters{bytes: tc.total, entries: tc.entries}}
+			requireImagePresent(t, canonicalCounterResult(read, imageTestCounterOwner(f), registry), want)
 		})
 	}
 }
@@ -3527,7 +3554,9 @@ func TestCanonicalImageEvidenceEnvelope(t *testing.T) {
 func TestCanonicalImageEvidenceReadFailure(t *testing.T) {
 	for _, class := range []mdbx.EngineClass{"Transaction", "InvalidInput", "LocalInvariant", "Capacity", "Concurrency", "IO", "Integrity"} {
 		t.Run(string(class), func(t *testing.T) {
-			cause := &mdbx.EngineError{Class: class, Operation: "get"}
+			leaf := errors.New("counter read failed")
+			cause := &mdbx.EngineError{Class: class, Operation: "get", Diagnostic: "logical counter read", Cause: leaf}
+			before := *cause
 			failure, actual := classifyLogicalMDBXReadError(cause)
 			readKind, _ := logicalMDBXReadKinds(failure)
 			read := logicalStateCounterRead{kind: readKind, cause: actual}
@@ -3540,6 +3569,12 @@ func TestCanonicalImageEvidenceReadFailure(t *testing.T) {
 			var original *mdbx.EngineError
 			if !errors.As(got.Cause, &original) || original != cause {
 				t.Fatalf("counter failure lost native cause %p", cause)
+			}
+			if !reflect.DeepEqual(*original, before) {
+				t.Fatalf("counter failure changed native fields: %+v", *original)
+			}
+			if !stepSameError(errors.Unwrap(original), leaf) || !errors.Is(got.Cause, leaf) {
+				t.Fatal("counter failure changed the underlying read error")
 			}
 		})
 	}
