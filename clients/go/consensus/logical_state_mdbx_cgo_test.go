@@ -900,7 +900,8 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	walkFixture := "image_seed_walk_mdbx_fixture_cgo_test.go"
 	historyFixture := "image_complete_history_mdbx_fixture_cgo_test.go"
 	descriptorFixture := "image_complete_mdbx_fixture_cgo_test.go"
-	for _, name := range []string{chunkFixture, walkFixture, historyFixture, descriptorFixture, "retained_image_mdbx_cgo.go", "retained_artifact_mdbx_cgo.go", "retained_capacity_mdbx_cgo.go", "retained_capacity_mdbx_cgo_test.go", "retained_capacity_mdbx_fixture_cgo_test.go", "retained_image_mdbx_cgo_test.go", "retained_image_mdbx_fixture_cgo_test.go"} {
+	outcomeFixture := "image_complete_outcome_mdbx_fixture_cgo_test.go"
+	for _, name := range []string{chunkFixture, walkFixture, historyFixture, descriptorFixture, outcomeFixture, "retained_image_mdbx_cgo.go", "retained_artifact_mdbx_cgo.go", "retained_capacity_mdbx_cgo.go", "retained_capacity_mdbx_cgo_test.go", "retained_capacity_mdbx_fixture_cgo_test.go", "retained_image_mdbx_cgo_test.go", "retained_image_mdbx_fixture_cgo_test.go"} {
 		source, readErr := os.ReadFile(name)
 		logicalMDBXAssert(t, readErr == nil, "retained source read: %v", readErr)
 		expression, parseErr := constraint.Parse(strings.SplitN(string(source), "\n", 2)[0])
@@ -926,7 +927,8 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	logicalMDBXAssert(t, slices.Contains(listed.GoFiles, "image_complete_history_mdbx_cgo.go") && slices.Contains(listed.TestGoFiles, "image_complete_history_mdbx_cgo_test.go") && slices.Contains(listed.IgnoredGoFiles, historyFixture) != slices.Contains(listed.TestGoFiles, historyFixture), "image complete history ordinary and fixture membership")
 	logicalMDBXAssert(t, slices.Contains(listed.GoFiles, "image_complete_mdbx_cgo.go") && slices.Contains(listed.TestGoFiles, "image_complete_mdbx_cgo_test.go") && slices.Contains(listed.IgnoredGoFiles, descriptorFixture) != slices.Contains(listed.TestGoFiles, descriptorFixture), "image complete descriptor ordinary and fixture membership")
 	logicalMDBXAssert(t, slices.Contains(listed.GoFiles, "image_complete_target_mdbx_cgo.go") && slices.Contains(listed.TestGoFiles, "image_complete_target_mdbx_cgo_test.go"), "image complete target ordinary membership")
-	for _, name := range []string{"image_complete_target_mdbx_cgo.go", "image_complete_target_mdbx_cgo_test.go", "image_complete_mdbx_cgo.go", "image_complete_mdbx_cgo_test.go", descriptorFixture, "image_complete_history_mdbx_cgo.go", "image_complete_history_mdbx_cgo_test.go", historyFixture} {
+	logicalMDBXAssert(t, slices.Contains(listed.GoFiles, "image_complete_outcome_mdbx_cgo.go") && slices.Contains(listed.TestGoFiles, "image_complete_outcome_mdbx_cgo_test.go") && slices.Contains(listed.IgnoredGoFiles, outcomeFixture) != slices.Contains(listed.TestGoFiles, outcomeFixture), "image complete outcome ordinary and fixture membership")
+	for _, name := range []string{"image_complete_outcome_mdbx_cgo.go", "image_complete_outcome_mdbx_cgo_test.go", outcomeFixture, "image_complete_target_mdbx_cgo.go", "image_complete_target_mdbx_cgo_test.go", "image_complete_mdbx_cgo.go", "image_complete_mdbx_cgo_test.go", descriptorFixture, "image_complete_history_mdbx_cgo.go", "image_complete_history_mdbx_cgo_test.go", historyFixture} {
 		parsed, parseErr := parser.ParseFile(token.NewFileSet(), name, nil, parser.ImportsOnly)
 		logicalMDBXAssert(t, parseErr == nil, "parse imports %s: %v", name, parseErr)
 		for _, spec := range parsed.Imports {
@@ -935,6 +937,8 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 		}
 	}
 	for _, name := range []string{
+		"image_complete_outcome_mdbx_cgo.go",
+		"image_complete_outcome_mdbx_cgo_test.go",
 		"image_complete_target_mdbx_cgo.go",
 		"image_complete_target_mdbx_cgo_test.go",
 		"image_complete_mdbx_cgo.go",
@@ -1008,6 +1012,7 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 		walkFixture,
 		historyFixture,
 		descriptorFixture,
+		outcomeFixture,
 		"candidate_root_mdbx_fixture_cgo_test.go",
 		"retained_image_mdbx_fixture_cgo_test.go",
 		"retained_capacity_mdbx_fixture_cgo_test.go",
@@ -1035,6 +1040,7 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	pendingImports := maps.Clone(entrySources)
 	for _, name := range []string{
 		// Image assembly and retained artifacts.
+		"image_complete_outcome_mdbx_cgo.go",
 		"image_complete_mdbx_cgo.go",
 		"image_complete_history_mdbx_cgo.go",
 		"image_complete_law.go",
