@@ -604,7 +604,7 @@ func (f CanonicalImageFacts) validEndpoint() bool {
 			f.CumulativeChainwork == ([40]byte{}), f.RootDigest == canonicalUTXORoot(nil), f.Assurance == 1)
 	}
 	return allImageChecks(f.Height <= 0xffffffff, validImageWork40(f.CumulativeChainwork),
-		f.Height != 0 || f.BlockHash == f.GenesisHash)
+		sameHashAtHeight(f.Height, 0, f.BlockHash, f.GenesisHash))
 }
 
 // evidence binds the next operand only after checking endpoint and counter bounds.

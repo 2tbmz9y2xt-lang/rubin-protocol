@@ -3371,6 +3371,11 @@ func TestCanonicalImageEvidenceActivation(t *testing.T) {
 			want := CanonicalImageEvidence{CanonicalImageFacts: f, NextHeight: tc.next, CapActive: tc.limit != 0, CapBytes: tc.limit}
 			got := PreparedCanonicalImageEvidence(f, registry)
 			requireImagePresent(t, got, want)
+			if tc.name == "afterOne" {
+				f.BlockHash = f.GenesisHash
+				got = PreparedCanonicalImageEvidence(f, registry)
+				requireImageFailure(t, got, "LOCAL_INVARIANT", CanonicalImageError("invalid canonical image carrier"))
+			}
 		})
 	}
 }
@@ -3387,23 +3392,40 @@ func imageTestFinal(t *testing.T, next uint64) CanonicalImageFacts {
 	return f
 }
 
+// imageTestCounterOwner binds the supplied totals for an isolated counter result.
+func imageTestCounterOwner(f CanonicalImageFacts, top mdbx.TreeTopV1) CanonicalImageContext {
+	return CanonicalImageContext{
+		Authority: mdbx.TreeAuthorityV1{
+			Authority:       mdbx.StorageAuthorityV1{Version: 1, ActiveProfile: 1, ActiveGenerationID: 1, NextGenerationID: 3, Phase: 1, Lifecycle: 1},
+			LagGenerationID: 2,
+		},
+		Binding: mdbx.RootBindingV1{
+			DatabaseID: f.DatabaseID, ChainID: f.ChainID, GenesisHash: f.GenesisHash, CommitmentVersion: 1,
+			RootDigest: f.RootDigest, Assurance: mdbx.TreeAssuranceV1{Kind: 1},
+			Endpoint: mdbx.TreeEndpointV1{Kind: 1, Height: f.Height, BlockHash: f.BlockHash, CumulativeChainwork: f.CumulativeChainwork},
+			Top:      top,
+		},
+		Totals: mdbx.TreeRoleCountersV1{LogicalStateBytes: f.LogicalStateBytes, UTXOCount: f.UTXOEntries},
+	}
+}
+
 func TestCanonicalImageEvidenceEnvelope(t *testing.T) {
+	t.Run("repeatedGenesis", func(t *testing.T) {
+		f := imageTestFinal(t, 2)
+		f.Origin = 1
+		owner := imageTestCounterOwner(f, mdbx.TreeTopV1{Kind: 1, Node: &mdbx.TreeNodeIDV1{Kind: 1, Depth: 288}})
+		registry := imageTestRegistry(t, CandidateRootCapRow{ChainID: f.ChainID, ActivationHeight: 1}).ImageRegistry()
+		read := logicalStateCounterRead{kind: logicalStateCountersPresent, counters: logicalStateCounters{bytes: 89, entries: 1}}
+		got := canonicalCounterResult(read, owner, registry)
+		requireImagePresent(t, got, CanonicalImageEvidence{CanonicalImageFacts: f, NextHeight: 2, CapActive: true, CapBytes: 1649267441664})
+		owner.Binding.Endpoint.BlockHash = f.GenesisHash
+		got = canonicalCounterResult(read, owner, registry)
+		requireImageFailure(t, got, "STORE_INTEGRITY", CanonicalImageError("canonical image counter mismatch"))
+	})
 	t.Run("matchingNativeTotals", func(t *testing.T) {
 		f := imageTestFacts(t, true)
 		f.LogicalStateBytes, f.UTXOEntries = 224, 4
-		owner := CanonicalImageContext{
-			Authority: mdbx.TreeAuthorityV1{
-				Authority:       mdbx.StorageAuthorityV1{Version: 1, ActiveProfile: 1, ActiveGenerationID: 1, NextGenerationID: 3, Phase: 1, Lifecycle: 1},
-				LagGenerationID: 2,
-			},
-			Binding: mdbx.RootBindingV1{
-				DatabaseID: f.DatabaseID, ChainID: f.ChainID, GenesisHash: f.GenesisHash, CommitmentVersion: 1,
-				RootDigest: f.RootDigest, Assurance: mdbx.TreeAssuranceV1{Kind: 1},
-				Endpoint: mdbx.TreeEndpointV1{Kind: 1, BlockHash: f.BlockHash, CumulativeChainwork: f.CumulativeChainwork},
-				Top:      mdbx.TreeTopV1{Kind: 2, Node: &mdbx.TreeNodeIDV1{Kind: 2}},
-			},
-			Totals: mdbx.TreeRoleCountersV1{LogicalStateBytes: 224, UTXOCount: 4},
-		}
+		owner := imageTestCounterOwner(f, mdbx.TreeTopV1{Kind: 2, Node: &mdbx.TreeNodeIDV1{Kind: 2}})
 		registry := imageTestRegistry(t).ImageRegistry()
 		read := logicalStateCounterRead{kind: logicalStateCountersPresent, counters: logicalStateCounters{bytes: 224, entries: 4}}
 		got := canonicalCounterResult(read, owner, registry)

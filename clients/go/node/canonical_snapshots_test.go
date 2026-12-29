@@ -204,7 +204,9 @@ func TestCanonicalImageEvidencePreparedRefusal(t *testing.T) {
 		change func(*consensus.CanonicalImageFacts)
 	}{
 		{"currentOrigin", func(f *consensus.CanonicalImageFacts) { f.Origin = 1 }},
-		{"endpoint", func(f *consensus.CanonicalImageFacts) { f.Height = 1 }},
+		{"endpoint", func(f *consensus.CanonicalImageFacts) {
+			f.Height, f.BlockHash, f.CumulativeChainwork[39] = 1, [32]byte{0xac}, 2
+		}},
 		{"count", func(f *consensus.CanonicalImageFacts) { f.UTXOEntries++ }},
 		{"bytes", func(f *consensus.CanonicalImageFacts) { f.LogicalStateBytes++ }},
 		{"generation", func(f *consensus.CanonicalImageFacts) { f.Generation = 9 }},
@@ -339,6 +341,7 @@ func TestCanonicalImageEvidenceInactive(t *testing.T) {
 
 // Keep the source, expectation and returned fields equal to isolate structural validation.
 func TestCanonicalImageEvidenceStructure(t *testing.T) {
+	t.Run("repeatedGenesis", checkRepeatedGenesis)
 	cases := []struct {
 		name    string
 		applied bool
@@ -354,10 +357,12 @@ func TestCanonicalImageEvidenceStructure(t *testing.T) {
 		{"zeroWork", true, func(v *consensus.CanonicalImageEvidence) { v.CumulativeChainwork = [40]byte{} }},
 		{"excessWork", true, func(v *consensus.CanonicalImageEvidence) { v.CumulativeChainwork[3] = 1 }},
 		{"wrapped", true, func(v *consensus.CanonicalImageEvidence) {
-			v.Height, v.NextHeight = ^uint64(0), 0
+			v.Height, v.NextHeight, v.BlockHash = ^uint64(0), 0, [32]byte{0xac}
 			v.LogicalStateBytes, v.UTXOEntries, v.CapActive, v.CapBytes = 0, 0, false, 0
 		}},
-		{"aboveHeight", true, func(v *consensus.CanonicalImageEvidence) { v.Height, v.NextHeight = 4294967296, 4294967297 }},
+		{"aboveHeight", true, func(v *consensus.CanonicalImageEvidence) {
+			v.Height, v.NextHeight, v.BlockHash = 4294967296, 4294967297, [32]byte{0xac}
+		}},
 		{"emptyHeight", false, func(v *consensus.CanonicalImageEvidence) { v.Height = 1 }},
 		{"emptyHash", false, func(v *consensus.CanonicalImageEvidence) { v.BlockHash = v.GenesisHash }},
 		{"emptyWork", false, func(v *consensus.CanonicalImageEvidence) { v.CumulativeChainwork[39] = 1 }},
@@ -379,6 +384,25 @@ func TestCanonicalImageEvidenceStructure(t *testing.T) {
 			requireImageLocal(t, got)
 		})
 	}
+}
+
+func checkRepeatedGenesis(t *testing.T) {
+	f := newImageFixture(t, true)
+	v := f.result.Value
+	v.Height, v.NextHeight, v.CumulativeChainwork[39] = 1, 2, 2
+	v.BlockHash = [32]byte{0xac}
+	s := f.engine.chainState
+	s.imageSource.current = v.CanonicalImageFacts
+	want := imagePresent(true)
+	want.Value.Height, want.Value.NextHeight = 1, 2
+	want.Value.BlockHash, want.Value.CumulativeChainwork[39] = [32]byte{0xac}, 2
+	requireImageValue(t, f.capture(t, v.CanonicalImageFacts), want)
+	v.BlockHash = v.GenesisHash
+	s.imageSource.current = v.CanonicalImageFacts
+	got := f.capture(t, v.CanonicalImageFacts)
+	s.imageSource.current = imageFacts(true)
+	f.retry(t)
+	requireImageLocal(t, got)
 }
 
 func TestCanonicalImageEvidenceImport(t *testing.T) {
