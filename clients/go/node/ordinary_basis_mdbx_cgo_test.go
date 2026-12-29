@@ -60,6 +60,7 @@ func obResult(t *testing.T, what string, d ordinaryBasisDisposition, err error, 
 type obWorld struct {
 	t        *testing.T
 	config   ordinaryBasisConfig
+	profile  mdbx.StorageProfileV1
 	host     *ordinaryBasisHost
 	policy   *policycontrol.Store
 	selected *mdbx.Store
@@ -86,9 +87,9 @@ func obLimits() HeaderCandidateLimits148V1 {
 // obNew creates a fresh 0700 root and its host over the approved published genesis.
 func obNew(t *testing.T, profile mdbx.StorageProfileV1, limits HeaderCandidateLimits148V1) *obWorld {
 	t.Helper()
-	w := &obWorld{t: t, block: decodeHexToBytesExact(initial148GenesisBlockHex, 298), limit: 180}
+	w := &obWorld{t: t, profile: profile, block: decodeHexToBytesExact(initial148GenesisBlockHex, 298), limit: 180}
 	identity := policycontrol.Identity{InstallationID: [32]byte{7}, ChainID: decodeHexToBytes32(initial148GenesisChainIDHex), GenesisHash: decodeHexToBytes32(initial148GenesisBlockHashHex), Profile: policycontrol.ProfileV1}
-	w.config = ordinaryBasisConfig{root: filepath.Join(t.TempDir(), "installation"), installation: identity, profile: profile, candidates: limits, contexts: cxLimits(), incarnation: 7}
+	w.config = ordinaryBasisConfig{root: filepath.Join(t.TempDir(), "installation"), installation: identity, candidates: limits, contexts: cxLimits(), incarnation: 7}
 	journalHeaderMust(t, os.Mkdir(w.config.root, 0o700))
 	var err error
 	w.host, _, err = newOrdinaryBasisHost(w.config)
@@ -162,7 +163,7 @@ func (w *obWorld) createData() (*mdbx.Store, error) {
 
 func (w *obWorld) openSelected() {
 	w.t.Helper()
-	w.admitted("data open", func() error { return w.host.openSelected(w.createData) })
+	w.admitted("data open", func() error { return openOrdinaryBasisStore(w.host, &w.host.selected, w.createData) })
 }
 
 // establish publishes the records and then changes the caller's Work, which the owner must have copied.
@@ -262,8 +263,6 @@ func TestOrdinaryBasisMDBX(t *testing.T) {
 	t.Run("identity of another directory", obOtherIdentity)
 	t.Run("copied and stale hosts", obCopiedHost)
 	t.Run("Store roles", obStoreRoles)
-	t.Run("policy handle beside an error", obPolicyBesideError)
-	t.Run("retained handles", obRetainedHandles)
 	t.Run("refused real openers", obRefusedOpeners)
 	t.Run("failed root release", obFailedRootRelease)
 	t.Run("unordered admissions", obUnorderedAdmissions)
@@ -345,22 +344,26 @@ func obRefusedEstablishment(t *testing.T) {
 		name string
 		lose bool
 		want HeaderCandidateOutcome148V1
+		next ordinaryBasisDisposition
 	}{
-		{"closed source", true, HeaderCandidateClosed148V1},
-		{"unanchored record", false, HeaderCandidateMissingParent148V1},
+		{"closed source", true, HeaderCandidateClosed148V1, ordinaryBasisUnavailable},
+		{"unanchored record", false, HeaderCandidateMissingParent148V1, ordinaryBasisIncomplete},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w := obNew(t, mdbx.StorageProfilePrunedV1, obLimits())
-			if c.lose {
-				w.host.headers.CloseV1()
+			establish := func(o *HeaderCandidateOwner148V1) error {
+				if c.lose {
+					o.CloseV1()
+				}
+				return obEstablishing(hctxPublication(w.h1, false))(o)
 			}
 			w.operation(mdbx.LaneOperation, func(a *mdbx.OperationAccount) {
 				inside := 0
 				count := func(*consensus.HeaderCandidateInventory148V1) { inside++ }
-				d, err := w.install(ordinaryBasisFunding{account: a}, 4096, obEstablishing(hctxPublication(w.h1, false)), count)
+				d, err := w.install(ordinaryBasisFunding{account: a}, 4096, establish, count)
 				obResult(t, c.name, d, err, ordinaryBasisEntered, obOutcome(c.want))
 				d, err = w.install(ordinaryBasisFunding{account: a}, 4096, obEstablished, count)
-				obResult(t, "observation after "+c.name, d, err, ordinaryBasisIncomplete, nil)
+				obResult(t, "observation after "+c.name, d, err, c.next, nil)
 				if inside != 0 || w.guards() != 0 {
 					t.Fatalf("uses %d guards %d", inside, w.guards())
 				}
@@ -603,7 +606,7 @@ func obDenied(t *testing.T, what string, h *ordinaryBasisHost, headers *HeaderCa
 func obCopiedHost(t *testing.T) {
 	w := obNew(t, mdbx.StorageProfilePrunedV1, obLimits())
 	h := w.host
-	copied := &ordinaryBasisHost{self: h.self, root: h.root, lock: h.lock, identity: h.identity, installation: h.installation, profile: h.profile, headers: h.headers}
+	copied := &ordinaryBasisHost{self: h.self, root: h.root, lock: h.lock, identity: h.identity, installation: h.installation, headers: h.headers}
 	obDenied(t, "copied host", copied, h.headers, ordinaryBasisWrongOrigin)
 	copied.busy, copied.closed = true, true
 	obDenied(t, "busy and closed copy", copied, h.headers, ordinaryBasisWrongOrigin)
@@ -619,40 +622,32 @@ func obCopiedHost(t *testing.T) {
 	obResult(t, "new host close", d, err, ordinaryBasisEntered, nil)
 }
 
+// obStoreRoles binds both roles once. An open without a Store changes nothing.
 func obStoreRoles(t *testing.T) {
 	w := obNew(t, mdbx.StorageProfilePrunedV1, obLimits())
-	identity, opened, beside := w.host.identity, 0, errors.New("result beside a handle")
+	identity, opened, beside := w.host.identity, 0, errors.New("result without a handle")
 	step := func(what string, want error, open func() error) {
 		t.Helper()
 		d, err := w.host.admit(w.host.headers, func() (ordinaryBasisDisposition, error) { return ordinaryBasisEntered, open() })
 		obResult(t, what, d, err, ordinaryBasisEntered, want)
 	}
-	step("failed policy open", beside, func() error {
-		return w.host.openPolicy(func() (*policycontrol.Store, error) { return nil, beside })
-	})
+	openPolicy := func(count int, err error) func() error {
+		return func() error {
+			return w.host.openPolicy(func() (*policycontrol.Store, error) { opened += count; return nil, err })
+		}
+	}
+	openData := func(count int, err error) func() error {
+		return func() error {
+			return openOrdinaryBasisStore(w.host, &w.host.selected, func() (*mdbx.Store, error) { opened += count; return nil, err })
+		}
+	}
+	step("failed policy open", beside, openPolicy(0, beside))
+	step("policy open without a result", nil, openPolicy(0, nil))
+	step("failed data open", beside, openData(0, beside))
 	w.openPolicy(nil)
-	step("second policy open", errOrdinaryBasisBound, func() error {
-		return w.host.openPolicy(func() (*policycontrol.Store, error) { opened++; return nil, beside })
-	})
-	step("failed subordinate open", beside, func() error {
-		_, err := openOrdinaryBasisStore(w.host, func() (*obCloser, error) { return nil, beside })
-		return err
-	})
-	step("failed data open", beside, func() error {
-		return w.host.openSelected(func() (*mdbx.Store, error) { return nil, beside })
-	})
-	step("data handle beside an error", beside, func() error {
-		return w.host.openSelected(func() (*mdbx.Store, error) {
-			store, err := w.createData()
-			if err != nil {
-				return store, err
-			}
-			return store, beside
-		})
-	})
-	step("second data open", errOrdinaryBasisBound, func() error {
-		return w.host.openSelected(func() (*mdbx.Store, error) { opened++; return nil, beside })
-	})
+	step("second policy open", errOrdinaryBasisBound, openPolicy(1, beside))
+	w.openSelected()
+	step("second data open", errOrdinaryBasisBound, openData(1, beside))
 	if opened != 0 {
 		t.Fatalf("a bound role opened %d further Stores", opened)
 	}
@@ -661,7 +656,7 @@ func obStoreRoles(t *testing.T) {
 	_, err = w.policy.Begin()
 	obSame(t, "policy after close", err, policycontrol.ErrClosed)
 	if w.selected.IsOpenV1() {
-		t.Fatal("data handle returned beside an error stayed open")
+		t.Fatal("close left the data Store open")
 	}
 	obRootFree(t, "after close", w.config.root, identity)
 }
@@ -681,37 +676,6 @@ func obUnhostedClose(t *testing.T) {
 	if next || o.VersionV1() != 2 {
 		t.Fatalf("guard after close: current %v version %d", next, o.VersionV1())
 	}
-}
-
-// obPolicyBesideError binds a real policy Store that its opener returned beside an error.
-func obPolicyBesideError(t *testing.T) {
-	w := obNew(t, mdbx.StorageProfilePrunedV1, obLimits())
-	opened, beside := 0, errors.New("result beside a handle")
-	d, err := w.host.admit(w.host.headers, func() (ordinaryBasisDisposition, error) {
-		return ordinaryBasisEntered, w.host.openPolicy(func() (*policycontrol.Store, error) {
-			err := os.Mkdir(w.policyDir(), 0o700)
-			if err == nil {
-				_, err = w.createPolicy()
-			}
-			if err != nil {
-				return w.policy, err
-			}
-			return w.policy, beside
-		})
-	})
-	obResult(t, "policy open beside an error", d, err, ordinaryBasisEntered, beside)
-	d, err = w.host.admit(w.host.headers, func() (ordinaryBasisDisposition, error) {
-		return ordinaryBasisEntered, w.host.openPolicy(func() (*policycontrol.Store, error) { opened++; return nil, beside })
-	})
-	obResult(t, "second policy open", d, err, ordinaryBasisEntered, errOrdinaryBasisBound)
-	if opened != 0 {
-		t.Fatalf("a bound policy role opened %d further Stores", opened)
-	}
-	d, err = w.host.close(w.host.headers)
-	obResult(t, "close", d, err, ordinaryBasisEntered, nil)
-	_, err = w.policy.Begin()
-	obSame(t, "policy after close", err, policycontrol.ErrClosed)
-	obRootFree(t, "after close", w.config.root, w.host.identity)
 }
 
 // obFailedRootRelease consumes the lock descriptor through a copy of the handle, so the host's own release fails.
@@ -738,41 +702,6 @@ func (c *obCloser) Close() error {
 	return nil
 }
 
-// obRetainedHandles closes a handle that its opener returned beside an error.
-func obRetainedHandles(t *testing.T) {
-	for _, c := range []struct {
-		name  string
-		first error
-	}{
-		{"clean close", nil},
-		{"failed first close", errors.New("first close")},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			w := obNew(t, mdbx.StorageProfilePrunedV1, obLimits())
-			handle, beside := &obCloser{first: c.first}, errors.New("result beside a handle")
-			d, err := w.host.admit(w.host.headers, func() (ordinaryBasisDisposition, error) {
-				_, openErr := openOrdinaryBasisStore(w.host, func() (*obCloser, error) { return handle, beside })
-				return ordinaryBasisEntered, openErr
-			})
-			obResult(t, "open", d, err, ordinaryBasisEntered, beside)
-			d, err = w.host.close(w.host.headers)
-			obResult(t, "close", d, err, ordinaryBasisEntered, c.first)
-			if handle.closes != 1 {
-				t.Fatalf("handle closed %d times", handle.closes)
-			}
-			if c.first == nil {
-				obRootFree(t, "after a proved close", w.config.root, w.host.identity)
-			} else {
-				obRootHeld(t, "after a failed close", w.config.root)
-			}
-			obDenied(t, "after close", w.host, w.host.headers, ordinaryBasisUnavailable)
-			if handle.closes != 1 {
-				t.Fatalf("handle closed %d times after a repeated host close", handle.closes)
-			}
-		})
-	}
-}
-
 // obRefusedOpeners passes the direct results of real openers that refuse an absent directory.
 func obRefusedOpeners(t *testing.T) {
 	w := obNew(t, mdbx.StorageProfilePrunedV1, obLimits())
@@ -784,9 +713,7 @@ func obRefusedOpeners(t *testing.T) {
 		open func() error
 	}{
 		{"policy role", func() error { return w.host.openPolicy(openPolicy) }},
-		{"data role", func() error { return w.host.openSelected(openData) }},
-		{"policy handle", func() error { _, err := openOrdinaryBasisStore(w.host, openPolicy); return err }},
-		{"data handle", func() error { _, err := openOrdinaryBasisStore(w.host, openData); return err }},
+		{"data role", func() error { return openOrdinaryBasisStore(w.host, &w.host.selected, openData) }},
 	} {
 		d, err := w.host.admit(w.host.headers, func() (ordinaryBasisDisposition, error) { return ordinaryBasisEntered, c.open() })
 		if d != ordinaryBasisEntered || err == nil {

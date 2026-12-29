@@ -12,8 +12,10 @@ import (
 	"os"
 	"reflect"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -27,8 +29,8 @@ import (
 // slice header.
 const (
 	obInventoryValue uint64 = 72
-	// obCopies is one source, one hash, three work values and four funding values.
-	obCopies  uint64 = 48 + 32 + 3*40 + 4*16
+	// obCopies is one source, one hash, one work buffer and three funding values.
+	obCopies  uint64 = 48 + 32 + 40 + 3*16
 	obJournal uint64 = 144 + 112 + 16 + 128 + 80 + 256 + 6*1024 + 144 + 24
 )
 
@@ -73,7 +75,7 @@ func (w *obWorld) seed(key, value []byte, err error) error {
 
 // seedRoles writes the empty CURRENT 1 and LAG 2 roles that the native genesis connect requires.
 func (w *obWorld) seedRoles() error {
-	authority, err := mdbx.TreeAuthorityV1{Authority: mdbx.StorageAuthorityV1{Version: 1, ActiveProfile: w.config.profile, ActiveGenerationID: 1, NextGenerationID: 3, Phase: 1, Lifecycle: 1}, LagGenerationID: 2}.Encode()
+	authority, err := mdbx.TreeAuthorityV1{Authority: mdbx.StorageAuthorityV1{Version: 1, ActiveProfile: w.profile, ActiveGenerationID: 1, NextGenerationID: 3, Phase: 1, Lifecycle: 1}, LagGenerationID: 2}.Encode()
 	err = w.seed([]byte{2}, authority, err)
 	for generation := byte(1); generation <= 2; generation++ {
 		binding, bindingErr := mdbx.RootBindingV1{DatabaseID: obDatabase, CommitmentVersion: 1, ChainID: w.config.installation.ChainID, GenesisHash: w.config.installation.GenesisHash, RootDigest: sha3.Sum256([]byte("RUBIN_UTXO_TREE_V1\x00")), Assurance: mdbx.TreeAssuranceV1{Kind: 1}}.Encode()
@@ -94,40 +96,66 @@ func (w *obWorld) connect() {
 		if out.Result != "ACCEPTED" || out.Truth != mdbx.CommitTruthNew || out.Stage != 3 {
 			w.t.Fatalf("genesis connect: %+v", out)
 		}
-		return w.selected.View(func(r *mdbx.Reader) error {
-			authority, _, err := r.ReadTreeAuthorityV1()
-			if err != nil {
-				return err
-			}
-			active := authority.Authority
-			root, _, err := r.ReadTreeRootBindingV1(active.ActiveGenerationID)
-			w.old = ordinaryBasisOld{profile: active.ActiveProfile, current: active.ActiveGenerationID, lag: authority.LagGenerationID, endpoint: root.Endpoint}
-			return err
-		})
+		return w.readOld()
 	})
-	if want := w.genesisOld(); w.old != want {
+}
+
+// readOld reads the OLD roles and endpoint on a live Reader and requires those of the published genesis.
+func (w *obWorld) readOld() error {
+	w.t.Helper()
+	err := w.selected.View(func(r *mdbx.Reader) error {
+		authority, _, err := r.ReadTreeAuthorityV1()
+		if err != nil {
+			return err
+		}
+		active := authority.Authority
+		root, _, err := r.ReadTreeRootBindingV1(active.ActiveGenerationID)
+		w.old = ordinaryBasisOld{profile: active.ActiveProfile, current: active.ActiveGenerationID, lag: authority.LagGenerationID, endpoint: root.Endpoint}
+		return err
+	})
+	if want := w.genesisOld(); err == nil && w.old != want {
 		w.t.Fatalf("installed OLD %+v, want %+v", w.old, want)
 	}
+	return err
 }
 
 // genesisOld is the OLD state after the published genesis in CURRENT 1 beside an empty LAG 2.
 func (w *obWorld) genesisOld() ordinaryBasisOld {
-	return ordinaryBasisOld{profile: w.config.profile, current: 1, lag: 2, endpoint: mdbx.TreeEndpointV1{Kind: 1, BlockHash: w.config.installation.GenesisHash, CumulativeChainwork: [40]byte{39: 1}}}
+	return ordinaryBasisOld{profile: w.profile, current: 1, lag: 2, endpoint: mdbx.TreeEndpointV1{Kind: 1, BlockHash: w.config.installation.GenesisHash, CumulativeChainwork: [40]byte{39: 1}}}
 }
 
 // request binds the current target afresh. The caller sets the account.
-func (w *obWorld) request() *ordinaryBasisRequest {
+func (w *obWorld) request() (r *ordinaryBasisRequest) {
 	w.t.Helper()
-	path, d, err := w.host.bind(w.host.headers, w.old, w.target)
-	obResult(w.t, "bind", d, err, ordinaryBasisEntered, nil)
-	return &ordinaryBasisRequest{installation: w.config.installation, headers: w.host.headers, policy: w.policy, path: path, old: w.old, limit: w.limit}
+	w.admitted("bind", func() error { r = w.bound(nil); return nil })
+	return r
+}
+
+// bound binds the current target under a held admission.
+func (w *obWorld) bound(account *mdbx.OperationAccount) *ordinaryBasisRequest {
+	r := &ordinaryBasisRequest{installation: w.config.installation, policy: w.policy, path: w.host.bind(w.old, w.target), old: w.old, limit: w.limit}
+	r.funding.account = account
+	return r
+}
+
+// under runs work under one admission and one account.
+func (w *obWorld) under(work func(*mdbx.OperationAccount)) {
+	w.t.Helper()
+	w.operation(mdbx.TreeOperation, func(a *mdbx.OperationAccount) {
+		w.admitted("held admission", func() error { work(a); return nil })
+	})
+}
+
+// use runs one use in an admission of its own.
+func (w *obWorld) use(r *ordinaryBasisRequest, action func() error) (ordinaryBasisDisposition, error) {
+	return w.host.admit(w.host.headers, func() (ordinaryBasisDisposition, error) { return w.host.use(r, action) })
 }
 
 func (w *obWorld) run(r *ordinaryBasisRequest, action func() error) (d ordinaryBasisDisposition, err error) {
 	w.t.Helper()
 	w.operation(mdbx.TreeOperation, func(a *mdbx.OperationAccount) {
 		r.funding.account = a
-		d, err = w.host.use(r, action)
+		d, err = w.use(r, action)
 	})
 	return d, err
 }
@@ -171,10 +199,12 @@ func (w *obWorld) staged(between func(*consensus.HeaderCandidateInventory148V1))
 	h, r := w.host, w.request()
 	w.operation(mdbx.TreeOperation, func(a *mdbx.OperationAccount) {
 		r.funding.account = a
-		d, err = h.admit(r.headers, func() (ordinaryBasisDisposition, error) {
+		d, err = h.admit(h.headers, func() (ordinaryBasisDisposition, error) {
 			return h.observe(r.funding, ordinaryBasisRequestBytes, r.limit, func(inv *consensus.HeaderCandidateInventory148V1) (ordinaryBasisDisposition, error) {
 				between(inv)
-				return h.decide(r, inv, func() error { entered++; return nil })
+				return h.protect(inv.Version, func() (ordinaryBasisDisposition, error) {
+					return h.qualify(r, inv, func() error { entered++; return nil })
+				})
 			})
 		})
 	})
@@ -225,14 +255,20 @@ func TestOrdinaryBasisMDBXFixture(t *testing.T) {
 	t.Run("fields outside the comparison", obUncomparedFields)
 	t.Run("endpoint domain", obEndpointDomain)
 	t.Run("parent endpoint", obParentEndpoint)
-	t.Run("promoted parent", obPromotedParent)
+	t.Run("retired parent", obRetiredParent)
+	t.Run("native profile change", obNativeProfile)
 	t.Run("endpoint before the genesis", obPreGenesisEndpoint)
 	t.Run("root mode", obRootMode)
 	t.Run("root before use", obRootBeforeUse)
 	t.Run("lost source", obLostSource)
 	t.Run("retired record", obRetiredRecord)
 	t.Run("unusable owners", obUnusableOwners)
-	t.Run("failed roles", obFailedRoles)
+	t.Run("ended data Store", obEndedStore)
+	t.Run("unproved Stores", obUnprovedStores)
+	t.Run("proved Stores", obProvedStores)
+	t.Run("held admission", obHeldAdmission)
+	t.Run("held root mode", obHeldRootMode)
+	t.Run("loss under an admission", obHeldLoss)
 	t.Run("closed under protection", obClosedBeforeTarget)
 	t.Run("contention", obContention)
 	t.Run("idle lifetime", obIdleLifetime)
@@ -332,7 +368,7 @@ func (w *obWorld) paid(c obPaid) (entered int, live uint64, full error) {
 	r.funding.covered = c.covered
 	w.pressured(c.spare, func(a *mdbx.OperationAccount) {
 		r.funding.account = a
-		d, err := w.host.use(r, func() error {
+		d, err := w.use(r, func() error {
 			entered, live, full = entered+1, mdbx.FixtureReservationLive(w.owner), a.WithReservation(1, obNothing)
 			return nil
 		})
@@ -387,8 +423,8 @@ func obChargeSizes(t *testing.T) {
 	copies := obPartsSize(t, []obPart{
 		{"live source", 1, 48, reflect.TypeFor[ordinaryBasisSource]()},
 		{"hash looked up", 1, 32, reflect.TypeOf(HeaderCandidateRecord148V1{}.Hash)},
-		{"work buffer, argument and domain limit", 3, 40, reflect.TypeOf(mdbx.TreeEndpointV1{}.CumulativeChainwork)},
-		{"funding", 4, 16, reflect.TypeFor[ordinaryBasisFunding]()},
+		{"work buffer", 1, 40, reflect.TypeOf(mdbx.TreeEndpointV1{}.CumulativeChainwork)},
+		{"funding", 3, 16, reflect.TypeFor[ordinaryBasisFunding]()},
 	})
 	journal := policycontrol.MaxIntentBytes + 6*policycontrol.MaxFieldBytes + obPartsSize(t, []obPart{
 		{"View and its callback copy", 2, 144, reflect.TypeFor[policycontrol.View]()},
@@ -467,19 +503,23 @@ func obClosedJournal(t *testing.T, w *obWorld, observation uint64) {
 	w.refuses("closed journal", w.request(), ordinaryBasisJournalRefused, policycontrol.ErrClosed)
 }
 
-// obRefusedBeforeRead holds the header owner's mutex, so a read before the refused charge could not return.
+// obRefusedBeforeRead holds the header owner's mutex under the admission, so a read before the refused charge could not
+// return.
 func obRefusedBeforeRead(t *testing.T, w *obWorld, observation uint64) {
 	t.Helper()
 	r, entered := w.request(), 0
 	w.pressured(observation-1, func(a *mdbx.OperationAccount) {
 		r.funding.account = a
 		o := w.host.headers
-		o.mu.Lock()
-		defer o.mu.Unlock()
 		var d ordinaryBasisDisposition
 		var err error
-		hcWithin(t, "refused charge before a header read", func() {
-			d, err = w.host.use(r, func() error { entered++; return nil })
+		w.admitted("refused charge", func() error {
+			o.mu.Lock()
+			defer o.mu.Unlock()
+			hcWithin(t, "refused charge before a header read", func() {
+				d, err = w.host.use(r, func() error { entered++; return nil })
+			})
+			return nil
 		})
 		if d != ordinaryBasisCapacityRefused || !mdbx.IsOperationReservationCapacity(err) || entered != 0 {
 			t.Fatalf("refused charge: disposition %d (%v), action ran %d times", d, err, entered)
@@ -675,23 +715,6 @@ func obJournalStates(t *testing.T) {
 		w.policyFree("removed row")
 	})
 	t.Run("removed row after reopen", obReopenedRemovedRow)
-	t.Run("another installation", func(t *testing.T) {
-		w := obInstalled(t, mdbx.StorageProfilePrunedV1, obLimits(), func(dir string, id policycontrol.Identity) *policycontrol.Store {
-			id.InstallationID = [32]byte{8}
-			return obCreatePolicy(t, dir, id)
-		}, obSingleton)
-		w.refuses("journal of another installation", w.request(), ordinaryBasisWrongOrigin, nil)
-		w.policyFree("journal of another installation")
-	})
-	t.Run("changed journal of another installation", func(t *testing.T) {
-		w := obInstalled(t, mdbx.StorageProfilePrunedV1, obLimits(), func(dir string, id policycontrol.Identity) *policycontrol.Store {
-			id.InstallationID = [32]byte{8}
-			s := obCreatePolicy(t, dir, id)
-			obCommit(t, obPutRow(t, s), 1)
-			return s
-		}, obSingleton)
-		w.refuses("changed journal of another installation", w.request(), ordinaryBasisWrongOrigin, nil)
-	})
 }
 
 func obReopenedRemovedRow(t *testing.T) {
@@ -776,22 +799,17 @@ func obRequestOrigins(t *testing.T) {
 		{"installation identity", func(r *ordinaryBasisRequest) { r.installation.InstallationID = [32]byte{8} }},
 		{"network", func(r *ordinaryBasisRequest) { r.installation.ChainID[0] ^= 1 }},
 		{"genesis", func(r *ordinaryBasisRequest) { r.installation.GenesisHash[0] ^= 1 }},
-		{"header owner", func(r *ordinaryBasisRequest) { r.headers = other.host.headers }},
 		{"policy Store", func(r *ordinaryBasisRequest) { r.policy = other.policy }},
 		{"path host", func(r *ordinaryBasisRequest) { r.path.host = foreign.host }},
 		{"path selected Store", func(r *ordinaryBasisRequest) { r.path.selected = foreign.selected }},
 		{"borrowed path", func(r *ordinaryBasisRequest) { r.path = foreign }},
-		{"storage profile", func(r *ordinaryBasisRequest) {
-			r.old.profile = mdbx.StorageProfileArchiveV1
-			r.path.old.profile = mdbx.StorageProfileArchiveV1
-		}},
 	} {
 		r := w.request()
 		c.change(r)
 		w.refuses(c.name, r, ordinaryBasisWrongOrigin, nil)
 		r.funding.account = nil
 		entered := 0
-		d, err := w.host.use(r, func() error { entered++; return nil })
+		d, err := w.use(r, func() error { entered++; return nil })
 		obResult(t, c.name+" without an account", d, err, ordinaryBasisWrongOrigin, nil)
 		if entered != 0 {
 			t.Fatalf("%s without an account ran the action %d times", c.name, entered)
@@ -814,7 +832,7 @@ func obStaleBindings(t *testing.T) {
 		{"source incarnation", func(r *ordinaryBasisRequest) { r.path.source.incarnation = 8 }},
 		{"current generation", func(r *ordinaryBasisRequest) { r.old.current = 2 }},
 		{"lag generation", func(r *ordinaryBasisRequest) { r.old.lag = 3 }},
-		{"retained endpoint", func(r *ordinaryBasisRequest) { r.path.old.endpoint.BlockHash = w.sibling.Hash }},
+		{"passed endpoint", func(r *ordinaryBasisRequest) { r.old.endpoint.BlockHash = w.sibling.Hash }},
 		{"sibling target", func(r *ordinaryBasisRequest) { r.path.target = hctxPublication(w.sibling, true) }},
 		{"target hash", func(r *ordinaryBasisRequest) { r.path.target.Hash = w.sibling.Hash }},
 		{"target bytes", func(r *ordinaryBasisRequest) { r.path.target.Raw = w.sibling.Raw }},
@@ -861,7 +879,8 @@ func obUncomparedFields(t *testing.T) {
 	}
 }
 
-// obEndpointDomain receives one record at the named height and work and extends an OLD endpoint one height below.
+// obEndpointDomain receives one record at the named height and work and extends an OLD endpoint one height below. An
+// exact child enters above both domains too. A child at height zero has no predecessor.
 func obEndpointDomain(t *testing.T) {
 	power := func(n uint) *big.Int { return new(big.Int).Lsh(big.NewInt(1), n) }
 	for _, c := range []struct {
@@ -871,9 +890,11 @@ func obEndpointDomain(t *testing.T) {
 		stale  bool
 	}{
 		{"both at their maximum", 0xffffffff, power(288), false},
-		{"height above its maximum", 0x100000000, power(288), true},
-		{"work above its maximum", 0xffffffff, new(big.Int).Add(power(288), big.NewInt(1)), true},
-		{"work above the endpoint width", 1, power(320), true},
+		{"height above its maximum", 0x100000000, power(288), false},
+		{"work above its maximum", 0xffffffff, new(big.Int).Add(power(288), big.NewInt(1)), false},
+		{"work above the endpoint width", 1, power(320), false},
+		{"height without a predecessor", 0, power(288), true},
+		{"work equal to a wide endpoint", 1, power(288), true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w := obInstalled(t, mdbx.StorageProfilePrunedV1, obLimits(), nil, func(w *obWorld) []HeaderCandidateRecord148V1 {
@@ -881,6 +902,9 @@ func obEndpointDomain(t *testing.T) {
 				return []HeaderCandidateRecord148V1{w.target}
 			})
 			w.old.endpoint.Height = c.height - 1
+			if c.height == 1 && c.stale {
+				w.old.endpoint.CumulativeChainwork = [40]byte{3: 1}
+			}
 			if c.stale {
 				w.refuses(c.name, w.request(), ordinaryBasisStale, nil)
 			} else {
@@ -900,20 +924,37 @@ func obParentEndpoint(t *testing.T) {
 	w.enters("actual parent endpoint")
 }
 
-// obPromotedParent retires the first record of the linked pair, as its promotion does. The second one stays without a
-// claim of a durable parent and extends the promoted block.
-func obPromotedParent(t *testing.T) {
+// obRetiredParent retires the first record of the linked pair. The second one keeps External false and extends the retired
+// block, which is the OLD endpoint. The target claims a durable parent or does not.
+func obRetiredParent(t *testing.T) {
 	w := obInstalled(t, mdbx.StorageProfilePrunedV1, obLimits(), nil, obLinked)
 	o := w.host.headers
 	if pub, out := hcPublish(t, o, hcTr(o, nil, w.h1.Hash)); out != HeaderCandidateOK148V1 || pub.Version != 3 {
-		t.Fatalf("promotion: %d %+v", out, pub)
+		t.Fatalf("record retirement: %d %+v", out, pub)
 	}
 	if record, found := o.LookupV1(w.h2.Hash); !found || record.External {
 		t.Fatalf("second record found %v, External %v", found, record.External)
 	}
-	w.target = hctxPublication(w.h2, false)
 	w.old.endpoint = mdbx.TreeEndpointV1{Kind: 1, Height: 1, BlockHash: w.h1.Hash, CumulativeChainwork: [40]byte{39: 2}}
-	w.enters("child of the promoted block")
+	for _, external := range []bool{false, true} {
+		w.target = hctxPublication(w.h2, external)
+		w.enters(map[bool]string{false: "target without the claim", true: "target with the claim"}[external])
+	}
+}
+
+// obNativeProfile changes the profile of the open Store and reads OLD again.
+func obNativeProfile(t *testing.T) {
+	w := obInstalled(t, mdbx.StorageProfileArchiveV1, obLimits(), nil, obSingleton)
+	earlier := w.request()
+	out := w.selected.SelectPrunedTreeProfileV1(true, &mdbx.AuthorityPointV1{BlockHash: w.config.installation.GenesisHash}, w.owner)
+	if out.Truth != mdbx.CommitTruthNew || out.Stage != 3 || out.Err != nil {
+		t.Fatalf("profile change: %+v", out)
+	}
+	w.profile = mdbx.StorageProfilePrunedV1
+	journalHeaderMust(t, w.readOld())
+	earlier.old = w.old
+	w.refusesBeforePolicy("binding from before the profile change", earlier, ordinaryBasisStale)
+	w.enters("fresh binding after the profile change")
 }
 
 // obPreGenesisEndpoint receives a record without a parent at height 1. Only the endpoint's kind separates it from a child.
@@ -1038,8 +1079,7 @@ func obLostSource(t *testing.T) {
 				}
 				switch {
 				case !loss.live:
-					w.refuses("next use", w.request(), ordinaryBasisIncomplete, nil)
-					w.refuses("binding from before the loss", earlier, ordinaryBasisIncomplete, nil)
+					w.refuses("next use", earlier, ordinaryBasisUnavailable, nil)
 					hcRefused(t, "next inventory", o.Inventory148V1(shape.limit), consensus.HeaderCandidateIncompleteV1, loss.next)
 				case shape.name == "singleton":
 					w.enters("fresh use")
@@ -1053,10 +1093,7 @@ func obLostSource(t *testing.T) {
 				if _, found := o.LookupV1(w.h1.Hash); found != loss.lookup {
 					t.Fatalf("record present %v, want %v", found, loss.lookup)
 				}
-				if _, out := o.EstablishV1(obSource, nil); out != loss.reestablish {
-					t.Fatalf("second establishment: %d, want %d", out, loss.reestablish)
-				}
-				obChangedHost(t, w, loss.reestablish, shape.name == "singleton")
+				obOwnerState(t, "second establishment", o, loss.reestablish)
 			})
 		}
 	}
@@ -1092,42 +1129,6 @@ func (w *obWorld) released(what string) {
 	obRootFree(w.t, what, w.host.root, w.host.identity)
 }
 
-// obChangedHost offers another owner to a host whose header owner was lost or published anew. The refused calls change
-// nothing. The original owner still takes a step, a retirement if retire is set, and the close. state is the header
-// owner's state before these calls.
-func obChangedHost(t *testing.T, w *obWorld, state HeaderCandidateOutcome148V1, retire bool) {
-	h, own, other, entered := w.host, w.host.headers, hcNew(t, obLimits()), 0
-	step := func() (ordinaryBasisDisposition, error) { entered++; return ordinaryBasisEntered, nil }
-	d, err := h.admit(other, step)
-	obResult(t, "replacement after the loss", d, err, ordinaryBasisWrongOrigin, nil)
-	if entered != 0 {
-		t.Fatalf("refused replacement after the loss ran its step %d times", entered)
-	}
-	if d = h.retire(other); d != ordinaryBasisWrongOrigin {
-		t.Fatalf("retirement by another owner after the loss: %d", d)
-	}
-	d, err = h.close(other)
-	obResult(t, "close by another owner after the loss", d, err, ordinaryBasisWrongOrigin, nil)
-	d, err = h.admit(own, step)
-	obResult(t, "own step after the loss", d, err, ordinaryBasisEntered, nil)
-	if entered != 1 {
-		t.Fatalf("own step after the loss ran %d times", entered)
-	}
-	obOwnerState(t, "after the refused calls", own, state)
-	w.owns("after the refused calls")
-	if retire {
-		if d = h.retire(own); d != ordinaryBasisEntered {
-			t.Fatalf("retirement after the loss: %d", d)
-		}
-		obOwnerState(t, "after the retirement", own, HeaderCandidateClosed148V1)
-		w.owns("after the retirement")
-	}
-	d, err = h.close(own)
-	obResult(t, "close after the loss", d, err, ordinaryBasisEntered, nil)
-	obOwnerState(t, "after the close", own, HeaderCandidateClosed148V1)
-	w.released("after the close")
-}
-
 // obRetiredRecord retires only the received record, as its promotion does.
 func obRetiredRecord(t *testing.T) {
 	retire := func(w *obWorld) {
@@ -1154,172 +1155,279 @@ func obRetiredRecord(t *testing.T) {
 	cxEqual(t, "fresh snapshot", w.host.headers.Inventory148V1(180), empty)
 }
 
-// openPolicyRole creates and binds the policy Store in one admission. Its opener returns the open Store with beside.
-func (w *obWorld) openPolicyRole(what string, beside, want error) {
-	w.t.Helper()
-	d, err := w.host.admit(w.host.headers, func() (ordinaryBasisDisposition, error) {
-		return ordinaryBasisEntered, w.host.openPolicy(func() (*policycontrol.Store, error) {
-			store, openErr := w.createPolicy()
-			journalHeaderMust(w.t, openErr)
-			return store, beside
-		})
-	})
-	obResult(w.t, what+" policy", d, err, ordinaryBasisEntered, want)
+// openThird registers closer as a further subordinate and returns it beside the given error.
+func (w *obWorld) openThird(closer *obCloser, beside error) error {
+	return openOrdinaryBasisStore(w.host, new(*obCloser), func() (*obCloser, error) { return closer, beside })
 }
 
-// openDataRole creates and binds the data Store in one admission. Its opener returns the open Store with beside.
-func (w *obWorld) openDataRole(what string, beside, want error) {
-	w.t.Helper()
-	d, err := w.host.admit(w.host.headers, func() (ordinaryBasisDisposition, error) {
-		return ordinaryBasisEntered, w.host.openSelected(func() (*mdbx.Store, error) {
-			store, openErr := w.createData()
-			journalHeaderMust(w.t, openErr)
-			return store, beside
-		})
-	})
-	obResult(w.t, what+" data", d, err, ordinaryBasisEntered, want)
+// obUnproved leaves the host of one world only its final close.
+type obUnproved struct {
+	name     string
+	stores   int                                         // opened before: none, policy, or policy and data
+	records  func(*obWorld) []HeaderCandidateRecord148V1 // received set under a limit of 180
+	first    error                                       // result of the first close of the further subordinate
+	act      func(*obWorld, *obCloser) error
+	want     error   // exact result of act
+	kept     []error // causes of the host close in order
+	attempts int     // closes of the further subordinate
 }
 
-// obFailedRole names the errors that the openers of one host return beside their open Stores.
-type obFailedRole struct {
-	name                string
-	dataFirst           bool
-	policy, data, third error
-}
-
-// obFailedRoles binds an open Store that its opener returned beside an error.
-func obFailedRoles(t *testing.T) {
-	beside := errors.New("result beside an open Store")
-	for _, c := range []obFailedRole{
-		{"policy", false, beside, nil, nil},
-		{"data", false, nil, beside, nil},
-		{"data before a clean policy", true, nil, beside, nil},
-		{"third Store after clean roles", false, nil, nil, beside},
-	} {
-		t.Run(c.name, func(t *testing.T) { obFailedRoleUse(t, c) })
+func obUnprovedCases(t *testing.T) []obUnproved {
+	beside, first, later := errors.New("result beside an open Store"), errors.New("first close"), errors.New("later close")
+	third := func(err error) func(*obWorld, *obCloser) error {
+		return func(w *obWorld, closer *obCloser) error { return w.openThird(closer, err) }
 	}
-	t.Run("retry without a handle", func(t *testing.T) {
-		w := obNew(t, mdbx.StorageProfilePrunedV1, obLimits())
-		d, err := w.host.admit(w.host.headers, func() (ordinaryBasisDisposition, error) {
-			first := w.host.openPolicy(func() (*policycontrol.Store, error) { return nil, beside })
-			second := w.host.openSelected(func() (*mdbx.Store, error) { return nil, beside })
-			obSame(t, "data open without a handle", second, beside)
-			return ordinaryBasisEntered, first
-		})
-		obResult(t, "policy open without a handle", d, err, ordinaryBasisEntered, beside)
-		journalHeaderMust(t, os.Mkdir(w.policyDir(), 0o700))
-		w.openPolicyRole("retry", nil, nil)
-		w.openDataRole("retry", nil, nil)
-		w.establish(obSingleton(w)...)
-		w.old = w.genesisOld()
-		w.enters("use after the retry")
-	})
+	early := func(w *obWorld, closer *obCloser) error {
+		journalHeaderMust(t, w.openThird(closer, nil))
+		return w.host.closeStore(closer)
+	}
+	policy := func(id byte, err error) func(*obWorld, *obCloser) error {
+		return func(w *obWorld, _ *obCloser) error {
+			identity := w.config.installation
+			identity.InstallationID = [32]byte{id}
+			return w.host.openPolicy(func() (*policycontrol.Store, error) {
+				journalHeaderMust(t, os.Mkdir(w.policyDir(), 0o700))
+				w.policy = obCreatePolicy(t, w.policyDir(), identity)
+				return w.policy, err
+			})
+		}
+	}
+	return []obUnproved{
+		{"policy beside an error", 0, obSingleton, nil, policy(7, beside), beside, nil, 0},
+		{"policy of another installation", 0, obLinked, nil, policy(8, nil), errOrdinaryBasisOrigin, nil, 0},
+		{"closed policy Store", 0, obSingleton, nil, func(w *obWorld, _ *obCloser) error {
+			journalHeaderMust(t, os.Mkdir(w.policyDir(), 0o700))
+			w.policy = obCreatePolicy(t, w.policyDir(), w.config.installation)
+			journalHeaderMust(t, w.policy.Close())
+			if err := w.host.openPolicy(func() (*policycontrol.Store, error) { return w.policy, nil }); !errors.Is(err, policycontrol.ErrClosed) {
+				return err
+			}
+			return policycontrol.ErrClosed
+		}, policycontrol.ErrClosed, nil, 0},
+		{"data beside an error", 1, obSingleton, nil, func(w *obWorld, _ *obCloser) error {
+			return openOrdinaryBasisStore(w.host, &w.host.selected, func() (*mdbx.Store, error) {
+				store, err := w.createData()
+				journalHeaderMust(t, err)
+				return store, beside
+			})
+		}, beside, nil, 0},
+		{"further Store beside an error", 2, obSingleton, nil, third(beside), beside, nil, 1},
+		{"further Store beside an error with a failed close", 2, obSingleton, first, third(beside), beside, []error{first}, 1},
+		{"changed root name", 2, obSingleton, nil, func(w *obWorld, closer *obCloser) error {
+			root, moved := w.config.root, w.config.root+"-moved"
+			err := openOrdinaryBasisStore(w.host, new(*obCloser), func() (*obCloser, error) {
+				journalHeaderMust(t, errors.Join(os.Rename(root, moved), os.Mkdir(root, 0o700)))
+				return closer, nil
+			})
+			journalHeaderMust(t, errors.Join(os.Remove(root), os.Rename(moved, root)))
+			return err
+		}, syscall.EXDEV, nil, 1},
+		{"failed early close", 2, obSingleton, first, early, first, []error{first}, 1},
+		{"failed early close before a later failure", 2, obSingleton, first, func(w *obWorld, closer *obCloser) error {
+			journalHeaderMust(t, w.openThird(&obCloser{first: later}, nil))
+			return early(w, closer)
+		}, first, []error{first, later}, 1},
+	}
 }
 
-// open opens the Stores of one row in its order. The third Store is opened only beside an error.
-func (c *obFailedRole) open(w *obWorld, third *obCloser) {
-	w.t.Helper()
-	if c.dataFirst {
-		w.openDataRole("first open", c.data, c.data)
+func obUnprovedStores(t *testing.T) {
+	for _, c := range obUnprovedCases(t) {
+		t.Run(c.name, func(t *testing.T) { obUnprovedStore(t, c) })
 	}
-	w.openPolicyRole("first open", c.policy, c.policy)
-	if !c.dataFirst {
-		w.openDataRole("first open", c.data, c.data)
+}
+
+func (c *obUnproved) world(t *testing.T) *obWorld {
+	w := obNew(t, mdbx.StorageProfilePrunedV1, obLimits())
+	if c.stores > 0 {
+		w.openPolicy(nil)
 	}
-	if c.third == nil {
+	if c.stores > 1 {
+		w.openSelected()
+	}
+	w.establish(c.records(w)...)
+	return w
+}
+
+// obUnprovedStore requires that the running admission opens, closes, observes and uses nothing more, that later calls
+// are refused and that the host close attempts the retained Stores once.
+func obUnprovedStore(t *testing.T, c obUnproved) {
+	w, closer, calls := c.world(t), &obCloser{first: c.first}, 0
+	h, own := w.host, w.host.headers
+	w.admitted("held admission", func() error {
+		obSame(t, "failure", c.act(w, closer), c.want)
+		obSame(t, "further open", openOrdinaryBasisStore(h, new(*obCloser), func() (*obCloser, error) { calls++; return nil, nil }), errOrdinaryBasisBound)
+		obSame(t, "further early close", h.closeStore(closer), errOrdinaryBasisBound)
+		d, err := h.observe(ordinaryBasisFunding{}, 0, 180, nil)
+		obResult(t, "running observation", d, err, ordinaryBasisUnavailable, nil)
+		d, err = h.use(new(ordinaryBasisRequest), nil)
+		obResult(t, "running use", d, err, ordinaryBasisUnavailable, nil)
+		return nil
+	})
+	d, err := h.admit(own, func() (ordinaryBasisDisposition, error) { calls++; return ordinaryBasisEntered, nil })
+	obResult(t, "next admission", d, err, ordinaryBasisUnavailable, nil)
+	if d = h.retire(own); d != ordinaryBasisUnavailable || calls != 0 {
+		t.Fatalf("retirement %d, refused openers and steps ran %d times", d, calls)
+	}
+	d, err = h.close(hcNew(t, obLimits()))
+	obResult(t, "close by another owner", d, err, ordinaryBasisWrongOrigin, nil)
+	d, err = h.close(own)
+	obCauses(t, "host close", d, err, c.kept...)
+	obDenied(t, "after close", h, own, ordinaryBasisUnavailable)
+	_, err = w.policy.Begin()
+	obSame(t, "policy after close", err, policycontrol.ErrClosed)
+	if closer.closes != c.attempts || w.selected.IsOpenV1() {
+		t.Fatalf("further Store closed %d times, data Store open %v", closer.closes, w.selected.IsOpenV1())
+	}
+	if len(c.kept) == 0 {
+		obRootFree(t, "after close", w.config.root, h.identity)
 		return
 	}
-	d, err := w.host.admit(w.host.headers, func() (ordinaryBasisDisposition, error) {
-		_, openErr := openOrdinaryBasisStore(w.host, func() (*obCloser, error) { return third, c.third })
-		return ordinaryBasisEntered, openErr
+	obRootHeld(t, "after an unproved close", w.config.root)
+}
+
+// obProvedStores closes one Store early and opens another role without a Store. The host continues, and its close does
+// not attempt the closed Store again.
+func obProvedStores(t *testing.T) {
+	w, closer, calls, steps := obDefault(t), new(obCloser), 0, 0
+	w.under(func(a *mdbx.OperationAccount) {
+		journalHeaderMust(t, w.openThird(closer, nil))
+		obSame(t, "early close", w.host.closeStore(closer), nil)
+		obSame(t, "second early close", w.host.closeStore(closer), errOrdinaryBasisBound)
+		beside := errors.New("result without a Store")
+		obSame(t, "further open", openOrdinaryBasisStore(w.host, new(*obCloser), func() (*obCloser, error) { calls++; return nil, beside }), beside)
+		d, err := w.host.observe(ordinaryBasisFunding{account: a}, 0, 180, func(*consensus.HeaderCandidateInventory148V1) (ordinaryBasisDisposition, error) {
+			steps++
+			return ordinaryBasisEntered, nil
+		})
+		obResult(t, "running observation", d, err, ordinaryBasisEntered, nil)
 	})
-	obResult(w.t, "third Store", d, err, ordinaryBasisEntered, c.third)
-}
-
-// obFailedRoleUse requires that the use stays refused before a charge, also after refused second opens, and that the
-// host still closes its Stores.
-func obFailedRoleUse(t *testing.T, c obFailedRole) {
-	w, third := obNew(t, mdbx.StorageProfilePrunedV1, obLimits()), new(obCloser)
-	journalHeaderMust(t, os.Mkdir(w.policyDir(), 0o700))
-	c.open(w, third)
-	w.establish(obSingleton(w)...)
-	w.old = w.genesisOld()
-	w.refuses("failed role", w.request(), ordinaryBasisUnavailable, nil)
-	w.withoutAccount("failed role", w.request())
-	w.foreignUnavailable("failed role")
-	r := w.request()
-	r.headers = hcNew(t, obLimits())
-	w.refuses("failed role with another header owner", r, ordinaryBasisWrongOrigin, nil)
-	w.openPolicyRole("second open", nil, errOrdinaryBasisBound)
-	w.openDataRole("second open", nil, errOrdinaryBasisBound)
-	w.withoutAccount("failed role after refused opens", w.request())
+	w.enters("next admission")
 	d, err := w.host.close(w.host.headers)
-	obResult(t, "close", d, err, ordinaryBasisEntered, nil)
-	w.released("after close")
-	if c.third != nil && third.closes != 1 {
-		t.Fatalf("third Store closed %d times", third.closes)
+	obResult(t, "host close", d, err, ordinaryBasisEntered, nil)
+	if closer.closes != 1 || calls != 1 || steps != 1 {
+		t.Fatalf("closed %d times, opener ran %d times, observation %d times", closer.closes, calls, steps)
+	}
+	w.released("after the host close")
+}
+
+// obHeldAdmission opens, binds, observes and uses under one admission. Independent calls stay busy between the steps.
+func obHeldAdmission(t *testing.T) {
+	w, other, steps, entered := obDefault(t), hcNew(t, obLimits()), 0, 0
+	w.under(func(a *mdbx.OperationAccount) {
+		journalHeaderMust(t, w.openThird(new(obCloser), nil))
+		cxEqual(t, "contender after the open", w.contend(other), obAllBusy)
+		r := w.bound(a)
+		d, err := w.host.observe(r.funding, 0, 180, func(*consensus.HeaderCandidateInventory148V1) (ordinaryBasisDisposition, error) {
+			steps++
+			return ordinaryBasisEntered, nil
+		})
+		obResult(t, "observation", d, err, ordinaryBasisEntered, nil)
+		cxEqual(t, "contender after the observation", w.contend(other), obAllBusy)
+		d, err = w.host.use(r, func() error { entered++; return nil })
+		obResult(t, "use", d, err, ordinaryBasisEntered, nil)
+		cxEqual(t, "contender after the use", w.contend(other), obAllBusy)
+	})
+	if steps != 1 || entered != 1 {
+		t.Fatalf("observation ran %d times, action %d times", steps, entered)
+	}
+	w.enters("next admission")
+}
+
+// obHeldRootMode changes the root mode under a held admission. Without an account an earlier charge would differ.
+func obHeldRootMode(t *testing.T) {
+	w := obDefault(t)
+	for _, call := range []string{"open", "observation", "use"} {
+		w.under(func(a *mdbx.OperationAccount) {
+			for _, account := range []*mdbx.OperationAccount{a, nil} {
+				r, ran, d, err := w.bound(account), 0, ordinaryBasisInvalidRoot, error(nil)
+				journalHeaderMust(t, os.Chmod(w.config.root, 0o750))
+				switch call {
+				case "open":
+					err = openOrdinaryBasisStore(w.host, new(*obCloser), func() (*obCloser, error) { ran++; return nil, nil })
+				case "observation":
+					d, err = w.host.observe(r.funding, 0, 180, func(*consensus.HeaderCandidateInventory148V1) (ordinaryBasisDisposition, error) {
+						ran++
+						return ordinaryBasisEntered, nil
+					})
+				default:
+					d, err = w.host.use(r, func() error { ran++; return nil })
+				}
+				journalHeaderMust(t, os.Chmod(w.config.root, 0o700))
+				if d != ordinaryBasisInvalidRoot || !errors.Is(err, errOrdinaryBasisRoot) || ran != 0 {
+					t.Fatalf("%s: disposition %d (%v), ran %d times", call, d, err, ran)
+				}
+			}
+		})
+		w.enters("restored mode after the " + call)
 	}
 }
 
-// withoutAccount requires that the use is unavailable before it reads the absent account.
-func (w *obWorld) withoutAccount(what string, r *ordinaryBasisRequest) {
-	w.t.Helper()
-	r.funding.account = nil
-	entered := 0
-	d, err := w.host.use(r, func() error { entered++; return nil })
-	obResult(w.t, what+" without an account", d, err, ordinaryBasisUnavailable, nil)
-	if entered != 0 {
-		w.t.Fatalf("%s ran the action %d times", what, entered)
-	}
-}
-
-// foreignUnavailable requires that a request of another installation is unavailable, with and without an account.
-func (w *obWorld) foreignUnavailable(what string) {
-	w.t.Helper()
-	r := w.request()
-	r.installation.InstallationID = [32]byte{8}
-	w.refuses(what+" with a foreign request", r, ordinaryBasisUnavailable, nil)
-	w.withoutAccount(what+" with a foreign request", r)
+// obHeldLoss loses the header source or the data Store after the admission and before the use.
+func obHeldLoss(t *testing.T) {
+	w := obDefault(t)
+	w.under(func(a *mdbx.OperationAccount) {
+		r := w.bound(a)
+		obLosses()[2].lose(t, w.host.headers)
+		d, err := w.host.use(r, func() error { return errors.New("entered") })
+		obResult(t, "use of a latched header owner", d, err, ordinaryBasisIncomplete, nil)
+	})
+	w = obDefault(t)
+	w.admitted("held admission", func() error {
+		r := w.bound(nil)
+		_, _ = w.endView(9)
+		d, err := w.host.use(r, nil)
+		obResult(t, "use of an ended data Store", d, err, ordinaryBasisUnavailable, nil)
+		return nil
+	})
 }
 
 func obUnusableOwners(t *testing.T) {
-	w := obNew(t, mdbx.StorageProfilePrunedV1, obLimits())
-	w.establish(obSingleton(w)...)
-	w.old = w.genesisOld()
-	w.openSelected()
-	w.refuses("no policy Store", w.request(), ordinaryBasisUnavailable, nil)
-	w.foreignUnavailable("no policy Store")
-	w = obNew(t, mdbx.StorageProfilePrunedV1, obLimits())
-	w.openPolicy(nil)
-	w.establish(obSingleton(w)...)
-	w.old.profile = w.config.profile
-	w.refuses("no selected Store", w.request(), ordinaryBasisUnavailable, nil)
-	w.foreignUnavailable("no selected Store")
+	for _, role := range []string{"policy", "data"} {
+		w := obNew(t, mdbx.StorageProfilePrunedV1, obLimits())
+		if role == "data" {
+			w.openPolicy(nil)
+		} else {
+			w.openSelected()
+		}
+		w.establish(obSingleton(w)...)
+		w.old = w.genesisOld()
+		for _, id := range []byte{7, 8} {
+			r := w.request()
+			r.installation.InstallationID = [32]byte{id}
+			w.refuses("absent "+role+" Store", r, ordinaryBasisUnavailable, nil)
+			r.funding.account = nil
+			d, err := w.use(r, nil)
+			obResult(t, "absent "+role+" Store without an account", d, err, ordinaryBasisUnavailable, nil)
+		}
+	}
 
-	w = obDefault(t)
-	entered := 0
+	w, entered := obDefault(t), 0
 	var absent *mdbx.OperationAccount
-	d, err := w.host.use(w.request(), func() error { entered++; return nil })
+	d, err := w.use(w.request(), func() error { entered++; return nil })
 	obResult(t, "absent account", d, err, ordinaryBasisUnfunded, absent.WithReservation(1, obNothing))
 	if err == nil || entered != 0 {
 		t.Fatalf("absent account: error %v, action ran %d times", err, entered)
 	}
 	w.enters("after an absent account")
 	obClosedAfterProtection(t, w, "header owner closed under protection", w.host.headers.CloseV1)
+}
 
-	w = obDefault(t)
-	earlier := w.request()
-	entered, d, err = w.staged(func(*consensus.HeaderCandidateInventory148V1) { _, _ = w.endView(9) })
-	obResult(t, "data Store ended after the inventory", d, err, ordinaryBasisUnavailable, nil)
-	if entered != 0 || w.guards() != 0 {
-		t.Fatalf("data Store ended after the inventory: action ran %d times, guards left %d", entered, w.guards())
+// obEndedStore ends the open state of the data Store by a failed native abort of a View.
+func obEndedStore(t *testing.T) {
+	for _, mode := range []uint32{9, 10} {
+		w := obDefault(t)
+		entered, d, err := w.staged(func(*consensus.HeaderCandidateInventory148V1) { _, _ = w.endView(mode) })
+		obResult(t, "data Store ended after the inventory", d, err, ordinaryBasisUnavailable, nil)
+		steps := 0
+		d, err = w.host.admit(w.host.headers, func() (ordinaryBasisDisposition, error) { steps++; return ordinaryBasisEntered, nil })
+		obResult(t, "admission after the data Store ended", d, err, ordinaryBasisUnavailable, nil)
+		if entered+steps != 0 || w.guards() != 0 {
+			t.Fatalf("data Store ended after the inventory: action ran %d times, step %d times, guards left %d", entered, steps, w.guards())
+		}
+		w.policyFree("data Store ended after the inventory")
+		obRootHeld(t, "ended data Store", w.config.root)
 	}
-	w.policyFree("data Store ended after the inventory")
-	w.refuses("terminal data Store", earlier, ordinaryBasisUnavailable, nil)
-	w.withoutAccount("terminal data Store", earlier)
-	w.foreignUnavailable("terminal data Store")
-	obRootHeld(t, "terminal data Store", w.config.root)
-	w = obDefault(t)
+	w := obDefault(t)
 	obClosedAfterProtection(t, w, "data Store ended under protection", func() { _, _ = w.endView(9) })
 }
 
@@ -1329,7 +1437,7 @@ func obClosedAfterProtection(t *testing.T, w *obWorld, what string, end func()) 
 	h, r, entered := w.host, w.request(), 0
 	w.operation(mdbx.TreeOperation, func(a *mdbx.OperationAccount) {
 		r.funding.account = a
-		d, err := h.admit(r.headers, func() (ordinaryBasisDisposition, error) {
+		d, err := h.admit(h.headers, func() (ordinaryBasisDisposition, error) {
 			return h.protect(2, func() (ordinaryBasisDisposition, error) {
 				end()
 				return h.withJournal(r, 2, func() error { entered++; return nil })
@@ -1359,7 +1467,7 @@ func obClosedBeforeTarget(t *testing.T) {
 			h, r, entered := w.host, w.request(), 0
 			w.operation(mdbx.TreeOperation, func(a *mdbx.OperationAccount) {
 				r.funding.account = a
-				d, err := h.admit(r.headers, func() (ordinaryBasisDisposition, error) {
+				d, err := h.admit(h.headers, func() (ordinaryBasisDisposition, error) {
 					return h.observe(r.funding, ordinaryBasisRequestBytes, r.limit, func(inv *consensus.HeaderCandidateInventory148V1) (ordinaryBasisDisposition, error) {
 						return h.protect(inv.Version, func() (ordinaryBasisDisposition, error) {
 							h.headers.CloseV1()
@@ -1378,19 +1486,21 @@ func obClosedBeforeTarget(t *testing.T) {
 
 // obContender holds the results of one joined attempt of the listed second host calls.
 type obContender struct {
-	retire, replace, closed, use, bind ordinaryBasisDisposition
-	entered                            int
+	step, retire, closed, replace ordinaryBasisDisposition
+	entered                       int
 }
 
+var obAllBusy = obContender{ordinaryBasisBusy, ordinaryBasisBusy, ordinaryBasisBusy, ordinaryBasisBusy, 0}
+
 // contend offers the other owner last, so the next call of the original owner would meet an adopted one.
-func (w *obWorld) contend(other *HeaderCandidateOwner148V1, r *ordinaryBasisRequest) (c obContender) {
-	alias, action := w.host, func() error { c.entered++; return nil }
+func (w *obWorld) contend(other *HeaderCandidateOwner148V1) (c obContender) {
+	alias, own := w.host, w.host.headers
+	step := func() (ordinaryBasisDisposition, error) { c.entered++; return ordinaryBasisEntered, nil }
 	hcWithin(w.t, "contending host calls", func() {
-		c.retire = alias.retire(r.headers)
-		c.closed, _ = alias.close(r.headers)
-		c.use, _ = alias.use(r, action)
-		_, c.bind, _ = alias.bind(r.headers, r.old, r.path.target)
-		c.replace, _ = alias.admit(other, func() (ordinaryBasisDisposition, error) { return ordinaryBasisEntered, action() })
+		c.step, _ = alias.admit(own, step)
+		c.retire = alias.retire(own)
+		c.closed, _ = alias.close(own)
+		c.replace, _ = alias.admit(other, step)
 	})
 	return c
 }
@@ -1411,30 +1521,29 @@ func (w *obWorld) journalBusy() error {
 
 func obContention(t *testing.T) {
 	w, other := obDefault(t), hcNew(t, obLimits())
-	busy := obContender{ordinaryBasisBusy, ordinaryBasisBusy, ordinaryBasisBusy, ordinaryBasisBusy, ordinaryBasisBusy, 0}
 	h, r, entered := w.host, w.request(), 0
 	var guarded, planned, last obContender
 	var plannedJournal, lastJournal error
 	w.operation(mdbx.TreeOperation, func(a *mdbx.OperationAccount) {
 		r.funding.account = a
-		d, err := h.admit(r.headers, func() (ordinaryBasisDisposition, error) {
+		d, err := h.admit(h.headers, func() (ordinaryBasisDisposition, error) {
 			return h.protect(2, func() (ordinaryBasisDisposition, error) {
-				guarded = w.contend(other, r)
+				guarded = w.contend(other)
 				return ordinaryBasisEntered, nil
 			})
 		})
 		obResult(t, "guarded step", d, err, ordinaryBasisEntered, nil)
 	})
-	cxEqual(t, "contender after the header guard", guarded, busy)
+	cxEqual(t, "contender after the header guard", guarded, obAllBusy)
 	d, err := w.run(r, func() error {
-		defer func() { last, lastJournal = w.contend(other, r), w.journalBusy() }()
+		defer func() { last, lastJournal = w.contend(other), w.journalBusy() }()
 		entered++
-		planned, plannedJournal = w.contend(other, r), w.journalBusy()
+		planned, plannedJournal = w.contend(other), w.journalBusy()
 		return nil
 	})
 	obResult(t, "contended use", d, err, ordinaryBasisEntered, nil)
-	cxEqual(t, "contender at the action", planned, busy)
-	cxEqual(t, "contender at the last deferred work", last, busy)
+	cxEqual(t, "contender at the action", planned, obAllBusy)
+	cxEqual(t, "contender at the last deferred work", last, obAllBusy)
 	obSame(t, "journal at the action", plannedJournal, nil)
 	obSame(t, "journal at the last deferred work", lastJournal, nil)
 	w.enters("first use after contention")
@@ -1455,8 +1564,7 @@ func obContention(t *testing.T) {
 
 func obIdleLifetime(t *testing.T) {
 	w := obDefault(t)
-	h, r := w.host, w.request()
-	id := w.config.installation
+	h, id := w.host, w.config.installation
 	other, err := NewHeaderCandidateContext148V1(obLimits(), cxLimits(), 7, id.ChainID, id.GenesisHash)
 	journalHeaderMust(t, err)
 	if _, out := other.EstablishV1(obSource, obSingleton(w)); out != HeaderCandidateOK148V1 {
@@ -1467,86 +1575,33 @@ func obIdleLifetime(t *testing.T) {
 	cxEqual(t, "equal distinct inventory", other.Inventory148V1(180), h.headers.Inventory148V1(180))
 	obDenied(t, "equal distinct header owner", h, other, ordinaryBasisWrongOrigin)
 	w.enters("original after a substitution")
-	obRetiredHost(t, w, other, r)
-}
-
-// obRetiredHost retires an idle host and then closes it. The retired host refuses the other owner and changes nothing.
-func obRetiredHost(t *testing.T, w *obWorld, other *HeaderCandidateOwner148V1, r *ordinaryBasisRequest) {
-	h, own, entered := w.host, r.headers, 0
-	step := func() (ordinaryBasisDisposition, error) { entered++; return ordinaryBasisEntered, nil }
-	if d := h.retire(own); d != ordinaryBasisEntered {
+	if d := h.retire(h.headers); d != ordinaryBasisEntered {
 		t.Fatalf("idle retirement: %d", d)
 	}
-	current, release := hcGuard(t, h.headers, 2)
-	release()
-	if current || h.headers.VersionV1() != 2 {
-		t.Fatalf("guard after retirement: current %v version %d", current, h.headers.VersionV1())
-	}
-	w.owns("after retirement")
-	w.refuses("use after retirement", r, ordinaryBasisUnavailable, nil)
-	if d := h.retire(own); d != ordinaryBasisUnavailable {
-		t.Fatalf("repeated retirement: %d", d)
-	}
-	_, d, err := h.bind(own, w.old, w.target)
-	obResult(t, "binding after retirement", d, err, ordinaryBasisUnavailable, nil)
-	d, err = h.admit(other, step)
-	obResult(t, "replacement after retirement", d, err, ordinaryBasisUnavailable, nil)
-	if entered != 0 {
-		t.Fatalf("refused replacement after retirement ran its step %d times", entered)
-	}
-	if d = h.retire(other); d != ordinaryBasisUnavailable {
-		t.Fatalf("retirement of a retired host by another owner: %d", d)
-	}
-	d, err = h.close(other)
-	obResult(t, "close of a retired host by another owner", d, err, ordinaryBasisWrongOrigin, nil)
-	w.owns("after the calls refused by a retired host")
-	d, err = h.close(own)
-	obResult(t, "final close", d, err, ordinaryBasisEntered, nil)
-	w.released("after the final close")
-	obClosedHost(t, w, other, own)
+	obHeadersClosed(t, w)
 }
 
-// obClosedHost repeats the calls on a closed host. The other owner stays established after the calls that offered it.
-func obClosedHost(t *testing.T, w *obWorld, other, own *HeaderCandidateOwner148V1) {
-	h, entered := w.host, 0
-	obDenied(t, "closed host", h, own, ordinaryBasisUnavailable)
-	d, err := h.admit(other, func() (ordinaryBasisDisposition, error) { entered++; return ordinaryBasisEntered, nil })
-	obResult(t, "replacement after the final close", d, err, ordinaryBasisUnavailable, nil)
-	if entered != 0 {
-		t.Fatalf("refused replacement after the final close ran its step %d times", entered)
-	}
-	_, d, err = h.bind(own, w.old, w.target)
-	obResult(t, "binding after the final close", d, err, ordinaryBasisUnavailable, nil)
-	current, release := hcGuard(t, other, 2)
-	release()
-	if !current {
-		t.Fatal("a refused call changed the other owner")
-	}
-}
+// The calls of one row in the order of its results.
+const (
+	obStep = iota
+	obRetire
+	obClose
+)
 
-// obResults lists the results of the calls step, bind, use, retire and close.
-type obResults [5]ordinaryBasisDisposition
+var obCallNames = [...]string{obStep: "step", obRetire: "retire", obClose: "close"}
 
-// hostCall runs the call i of obResults for headers. r was bound before the state under test.
-func (w *obWorld) hostCall(i int, headers *HeaderCandidateOwner148V1, r *ordinaryBasisRequest, step ordinaryBasisStep) (path ordinaryBasisPath, d ordinaryBasisDisposition, err error) {
-	switch i {
-	case 0:
-		d, err = w.host.admit(headers, step)
-	case 1:
-		return w.host.bind(headers, w.old, w.target)
-	case 2:
-		r.headers = headers
-		err = w.owner.WithOperation(mdbx.TreeOperation, func(a *mdbx.OperationAccount) (useErr error) {
-			r.funding.account = a
-			d, useErr = w.host.use(r, func() error { _, stepErr := step(); return stepErr })
-			return useErr
-		})
-	case 3:
-		d = w.host.retire(headers)
-	default:
-		d, err = w.host.close(headers)
+type obResults [len(obCallNames)]ordinaryBasisDisposition
+
+func obAll(d ordinaryBasisDisposition) obResults { return obResults{d, d, d} }
+
+func (w *obWorld) hostCall(call int, headers *HeaderCandidateOwner148V1, step ordinaryBasisStep) (ordinaryBasisDisposition, error) {
+	switch call {
+	case obStep:
+		return w.host.admit(headers, step)
+	case obRetire:
+		return w.host.retire(headers), nil
 	}
-	return path, d, err
+	return w.host.close(headers)
 }
 
 // obHostState reaches one state of the host, runs a call there and lists the results by owner. owner is the state of
@@ -1558,90 +1613,89 @@ type obHostState struct {
 	owner      HeaderCandidateOutcome148V1
 }
 
+func obIdleState() obHostState {
+	return obHostState{"idle", func(_ *testing.T, _ *obWorld, call func()) { call() }, obAll(ordinaryBasisEntered), obAll(ordinaryBasisWrongOrigin), HeaderCandidateAlreadyEstablished148V1}
+}
+
+func obRetiredState() obHostState {
+	entered, unavailable := ordinaryBasisEntered, ordinaryBasisUnavailable
+	return obHostState{"retired", func(t *testing.T, w *obWorld, call func()) {
+		obResult(t, "retirement before the call", w.host.retire(w.host.headers), nil, entered, nil)
+		call()
+	}, obResults{unavailable, unavailable, entered}, obResults{unavailable, unavailable, ordinaryBasisWrongOrigin}, HeaderCandidateClosed148V1}
+}
+
+func obClosedState() obHostState {
+	return obHostState{"closed", func(t *testing.T, w *obWorld, call func()) {
+		d, err := w.host.close(w.host.headers)
+		obResult(t, "close before the call", d, err, ordinaryBasisEntered, nil)
+		call()
+	}, obAll(ordinaryBasisUnavailable), obAll(ordinaryBasisUnavailable), HeaderCandidateClosed148V1}
+}
+
 func obHostStates() []obHostState {
-	entered, busy, unavailable, foreign := ordinaryBasisEntered, ordinaryBasisBusy, ordinaryBasisUnavailable, ordinaryBasisWrongOrigin
-	allForeign, allBusy := obResults{foreign, foreign, foreign, foreign, foreign}, obResults{busy, busy, busy, busy, busy}
-	allUnavailable := obResults{unavailable, unavailable, unavailable, unavailable, unavailable}
-	states := []obHostState{
-		{"idle", func(_ *testing.T, _ *obWorld, call func()) { call() }, obResults{entered, entered, entered, entered, entered}, allForeign, HeaderCandidateAlreadyEstablished148V1},
-		{"in use", func(t *testing.T, w *obWorld, call func()) {
-			d, err := w.run(w.request(), func() error { call(); return nil })
-			obResult(t, "use around the call", d, err, entered, nil)
-		}, allBusy, allBusy, HeaderCandidateAlreadyEstablished148V1},
-		{"retired", func(t *testing.T, w *obWorld, call func()) {
-			obResult(t, "retirement before the call", w.host.retire(w.host.headers), nil, entered, nil)
-			call()
-		}, obResults{unavailable, unavailable, unavailable, unavailable, entered}, obResults{unavailable, unavailable, unavailable, unavailable, foreign}, HeaderCandidateClosed148V1},
-		{"closed", func(t *testing.T, w *obWorld, call func()) {
-			d, err := w.host.close(w.host.headers)
-			obResult(t, "close before the call", d, err, entered, nil)
-			call()
-		}, allUnavailable, allUnavailable, HeaderCandidateClosed148V1},
-	}
+	states := []obHostState{obIdleState(), obRetiredState(), obClosedState(), {"in use", func(t *testing.T, w *obWorld, call func()) {
+		d, err := w.run(w.request(), func() error { call(); return nil })
+		obResult(t, "use around the call", d, err, ordinaryBasisEntered, nil)
+	}, obAll(ordinaryBasisBusy), obAll(ordinaryBasisBusy), HeaderCandidateAlreadyEstablished148V1}}
 	for _, loss := range obLosses() {
-		use := ordinaryBasisIncomplete
-		if loss.live {
-			use = ordinaryBasisStale
+		own := obAll(ordinaryBasisEntered)
+		if !loss.live {
+			own[obStep] = ordinaryBasisUnavailable
 		}
 		states = append(states, obHostState{"lost by " + loss.name, func(t *testing.T, w *obWorld, call func()) {
 			loss.lose(t, w.host.headers)
 			call()
-		}, obResults{entered, entered, use, entered, entered}, allForeign, loss.reestablish})
+		}, own, obAll(ordinaryBasisWrongOrigin), loss.reestablish})
 	}
 	return states
 }
 
 func obHostCalls(t *testing.T) {
 	for _, c := range obHostStates() {
-		for i, call := range []string{"step", "bind", "use", "retire", "close"} {
-			t.Run(c.name+" own "+call, func(t *testing.T) { obHostCall(t, c, i, false, c.own[i]) })
-			t.Run(c.name+" other "+call, func(t *testing.T) { obHostCall(t, c, i, true, c.other[i]) })
+		for call, name := range obCallNames {
+			t.Run(c.name+" own "+name, func(t *testing.T) { obHostCall(t, c, call, false, c.own[call]) })
+			t.Run(c.name+" other "+name, func(t *testing.T) { obHostCall(t, c, call, true, c.other[call]) })
 		}
 	}
 }
 
-// obHostCall runs one call in the state c and directly after it the next step of the original owner. Then it compares
-// the results, the path, both header owners, the Stores and the locks. The next own close shows what the host kept.
+// obHostCall runs one call in the state c. The next host call is a step of the original owner, on a host in use after the
+// end of that use. Then it compares the results, both header owners, the Stores and the locks. The next own close shows
+// what the host kept.
 func obHostCall(t *testing.T, c obHostState, call int, foreign bool, want ordinaryBasisDisposition) {
 	w, other, entered := obDefault(t), hcNew(t, obLimits()), 0
 	hcEstablish(t, other)
-	h, own, headers, r := w.host, w.host.headers, w.host.headers, w.request()
+	own, headers := w.host.headers, w.host.headers
 	if foreign {
 		headers = other
 	}
 	step := func() (ordinaryBasisDisposition, error) { entered++; return ordinaryBasisEntered, nil }
-	var path ordinaryBasisPath
-	var d ordinaryBasisDisposition
-	var err error
+	var d, next ordinaryBasisDisposition
+	var err, nextErr error
 	c.reach(t, w, func() {
-		hcWithin(t, "host call", func() { path, d, err = w.hostCall(call, headers, r, step) })
+		hcWithin(t, "host call", func() { d, err = w.hostCall(call, headers, step) })
 	})
 	ran := entered
-	next, nextErr := h.admit(own, step)
+	hcWithin(t, "next own step", func() { next, nextErr = w.hostCall(obStep, own, step) })
 	obResult(t, "call", d, err, want, nil)
 	after := c.after(call, want)
-	obResult(t, "next own step", next, nextErr, after.own[0], nil)
-	if ran != obRuns(call, want) {
-		t.Fatalf("the call ran its step %d times", ran)
+	obResult(t, "next own step", next, nextErr, after.own[obStep], nil)
+	if ran != obRuns(call, want) || entered-ran != obRuns(obStep, next) {
+		t.Fatalf("the call ran its step %d times, the next own step ran %d times", ran, entered-ran)
 	}
-	bound := ordinaryBasisPath{}
-	if call == 1 && want == ordinaryBasisEntered {
-		bound = ordinaryBasisPath{host: h, selected: w.selected, source: h.liveSource(), old: w.old, target: w.target}
-	}
-	if path != bound {
-		t.Fatalf("path %+v, want %+v", path, bound)
-	}
+	hcWithin(t, "inspection of the header owners", func() { _, _ = own.VersionV1(), w.guards() })
 	obOwnerState(t, "original owner", own, after.owner)
 	obOwnerState(t, "other owner", other, HeaderCandidateAlreadyEstablished148V1)
 	after.holds(t, w)
-	d, err = h.close(own)
-	obResult(t, "next own close", d, err, after.own[4], nil)
+	hcWithin(t, "next own close", func() { d, err = w.hostCall(obClose, own, step) })
+	obResult(t, "next own close", d, err, after.own[obClose], nil)
 	w.released("after the next own close")
 }
 
-// obRuns is 1 for an entered step or use.
+// obRuns is 1 for an entered step.
 func obRuns(call int, d ordinaryBasisDisposition) int {
-	if d == ordinaryBasisEntered && (call == 0 || call == 2) {
+	if call == obStep && d == ordinaryBasisEntered {
 		return 1
 	}
 	return 0
@@ -1649,14 +1703,13 @@ func obRuns(call int, d ordinaryBasisDisposition) int {
 
 // after is the state that an accepted retirement or close leaves. Other calls leave c, and a use has ended by then.
 func (c obHostState) after(call int, d ordinaryBasisDisposition) obHostState {
-	states := obHostStates()
 	switch {
-	case d == ordinaryBasisEntered && call == 3:
-		return states[2]
-	case d == ordinaryBasisEntered && call == 4:
-		return states[3]
+	case d == ordinaryBasisEntered && call == obRetire:
+		return obRetiredState()
+	case d == ordinaryBasisEntered && call == obClose:
+		return obClosedState()
 	case c.name == "in use":
-		return states[0]
+		return obIdleState()
 	}
 	return c
 }
@@ -1687,7 +1740,7 @@ func obExits(t *testing.T) {
 					defer func() { recovered = recover() }()
 					_ = w.owner.WithOperation(mdbx.TreeOperation, func(a *mdbx.OperationAccount) error {
 						r.funding.account = a
-						d, err = w.host.use(r, func() error {
+						d, err = w.use(r, func() error {
 							defer func() { atDefer = errors.Join(w.held(), sentinel) }()
 							entered++
 							return obLeave(exit, sentinel)
@@ -1779,7 +1832,7 @@ func (w *obWorld) stopUse(r *ordinaryBasisRequest, exit string, sentinel error) 
 		defer func() { hold(); close(s.stopped) }()
 		return obLeave(exit, sentinel)
 	}
-	use := func() (ordinaryBasisDisposition, error) { return h.use(r, action) }
+	use := func() (ordinaryBasisDisposition, error) { return w.use(r, action) }
 	if exit == "refusal" {
 		journal := func(inv *consensus.HeaderCandidateInventory148V1) (ordinaryBasisDisposition, error) {
 			return h.protect(inv.Version, func() (ordinaryBasisDisposition, error) {
@@ -2046,8 +2099,7 @@ func obCleanupOrder(t *testing.T) {
 	between, last := newObBarrier(), newObBarrier()
 	add := func(b *obBarrier) {
 		w.admitted("barrier", func() error {
-			_, err := openOrdinaryBasisStore(w.host, func() (*obBarrier, error) { return b, nil })
-			return err
+			return openOrdinaryBasisStore(w.host, new(*obBarrier), func() (*obBarrier, error) { return b, nil })
 		})
 	}
 	add(last)
@@ -2090,6 +2142,20 @@ func obCleanupOrder(t *testing.T) {
 	obRootFree(t, "after close", w.config.root, w.host.identity)
 }
 
+// obCauses requires an entered close with nil, the one given error or the given errors joined in their order.
+func obCauses(t *testing.T, what string, d ordinaryBasisDisposition, err error, want ...error) {
+	t.Helper()
+	var joined interface{ Unwrap() []error }
+	switch {
+	case len(want) == 0:
+		obResult(t, what, d, err, ordinaryBasisEntered, nil)
+	case len(want) == 1:
+		obResult(t, what, d, err, ordinaryBasisEntered, want[0])
+	case d != ordinaryBasisEntered || !errors.As(err, &joined) || !slices.Equal(joined.Unwrap(), want):
+		t.Fatalf("%s: disposition %d (%v), want %v", what, d, err, want)
+	}
+}
+
 // obTwoFailures closes the host while a separate policy callback obstructs the policy close.
 func obTwoFailures(t *testing.T) {
 	w := obNew(t, mdbx.StorageProfilePrunedV1, obLimits())
@@ -2103,12 +2169,7 @@ func obTwoFailures(t *testing.T) {
 		d, cleanup = w.host.close(w.host.headers)
 		return primary
 	})
-	var joined interface{ Unwrap() []error }
-	if d != ordinaryBasisEntered || !errors.As(cleanup, &joined) || len(joined.Unwrap()) != 2 {
-		t.Fatalf("two failures: disposition %d (%v)", d, cleanup)
-	}
-	obSame(t, "first cleanup cause", joined.Unwrap()[0], view)
-	obSame(t, "second cleanup cause", joined.Unwrap()[1], policycontrol.ErrBusy)
+	obCauses(t, "two failures", d, cleanup, view, policycontrol.ErrBusy)
 	obSame(t, "primary", got, primary)
 	w.policyFree("obstructed policy after its callback")
 	if _, err := policycontrol.Open(w.policyDir(), w.config.installation); !errors.Is(err, policycontrol.ErrBusy) {
