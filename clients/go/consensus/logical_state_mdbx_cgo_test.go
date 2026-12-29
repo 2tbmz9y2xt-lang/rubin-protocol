@@ -3615,3 +3615,62 @@ func checkImageReadFailure(t *testing.T, cause *mdbx.EngineError) {
 		t.Fatal("counter failure changed the underlying read error")
 	}
 }
+
+// imageTestImported binds the original pair 7/8 of database 06 to an applied image.
+func imageTestImported(t *testing.T, database byte, generation uint64) CanonicalImageFacts {
+	t.Helper()
+	f := imageTestFacts(t, true)
+	f.DatabaseID, f.Generation, f.Assurance = [32]byte{database}, generation, 2
+	f.Import = &CanonicalImageImport{
+		OriginalDatabaseID: [32]byte{6}, OriginalCurrentID: 7, OriginalLagID: 8, OriginalRole: 1,
+		EvidenceID: mustBytes32Hex(t, "9affa0c1517ebed2e777de92911124b072824cb0f5f526e8da042ece22cb87db"),
+	}
+	return f
+}
+
+// observeLocalImage offers the same facts as source and value, or as the final plan.
+func observeLocalImage(f CanonicalImageFacts, registry *CanonicalImageRegistry) CanonicalImageResult {
+	if f.Origin == CanonicalImageFinal {
+		return PreparedCanonicalImageEvidence(f, registry)
+	}
+	return f.CheckedCurrentImage(&CanonicalImageEvidence{CanonicalImageFacts: f, NextHeight: 1}, registry)
+}
+
+func TestCanonicalImageEvidenceLocalImport(t *testing.T) {
+	registry := imageTestRegistry(t).ImageRegistry()
+	for i, path := range []string{"current", "prepared"} {
+		origin := []CanonicalImageOrigin{1, 2}[i]
+		t.Run(path+"/fullHistory", func(t *testing.T) {
+			f := imageTestFacts(t, true)
+			f.Origin = origin
+			requireImagePresent(t, observeLocalImage(f, registry), CanonicalImageEvidence{CanonicalImageFacts: f, NextHeight: 1})
+		})
+		t.Run(path+"/activePair", func(t *testing.T) {
+			f, want := imageTestImported(t, 6, 7), imageTestImported(t, 6, 7)
+			f.Origin, want.Origin = origin, origin
+			got := observeLocalImage(f, registry)
+			f.Import.EvidenceID[0] ^= 1
+			requireImagePresent(t, got, CanonicalImageEvidence{CanonicalImageFacts: want, NextHeight: 1})
+		})
+		for _, tc := range []struct {
+			name       string
+			database   byte
+			generation uint64
+		}{
+			{"olderPair", 6, 9},
+			{"foreignSameIDs", 7, 7},
+			{"newerPair", 6, 6},
+		} {
+			t.Run(path+"/"+tc.name, func(t *testing.T) {
+				f, valid := imageTestImported(t, tc.database, tc.generation), imageTestImported(t, 6, 7)
+				f.Origin, valid.Origin = origin, origin
+				missing := observeLocalImage(f, nil)
+				got := observeLocalImage(f, registry)
+				next := observeLocalImage(valid, registry)
+				requireImageFailure(t, got, "LOCAL_INVARIANT", CanonicalImageError("invalid canonical image carrier"))
+				requireImagePresent(t, next, CanonicalImageEvidence{CanonicalImageFacts: valid, NextHeight: 1})
+				requireImageFailure(t, missing, "UNAVAILABLE", CanonicalImageError("canonical image registry missing"))
+			})
+		}
+	}
+}
