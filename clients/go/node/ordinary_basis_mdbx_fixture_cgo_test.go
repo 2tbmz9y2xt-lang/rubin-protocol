@@ -30,8 +30,8 @@ import (
 // Admission 80, intent 256, six fields of 1024, a second View and one slice header.
 const (
 	obInventoryValue uint64 = 72
-	// obCopies is one source, two hashes, eight integers of ten words, three funding values and two sorted headers.
-	obCopies  uint64 = 48 + 2*32 + 8*(32+80) + 3*16 + obSorted
+	// obCopies is one source, one hash, one target, eight integers of ten words and three funding values.
+	obCopies  uint64 = 48 + 2*32 + 8*(32+80) + 3*16
 	obJournal uint64 = 144 + 112 + 16 + 128 + 80 + 256 + 6*1024 + 144 + 24
 )
 
@@ -341,9 +341,7 @@ func obInstalledSingleton(t *testing.T) {
 			if entered != 1 || !found || record.Parent != w.config.installation.GenesisHash || record.Work.Cmp(big.NewInt(2)) != 0 {
 				t.Fatalf("fresh use ran %d times, record %+v", entered, record)
 			}
-			if got, want := w.policy.Latch(), (policycontrol.LatchStatus{Requested: c.latch}); got != want {
-				t.Fatalf("latch %+v, want %+v", got, want)
-			}
+			cxEqual(t, "latch", w.policy.Latch(), policycontrol.LatchStatus{Requested: c.latch})
 		})
 	}
 }
@@ -444,11 +442,11 @@ func obPartsSize(t *testing.T, parts []obPart) (sum uint64) {
 func obChargeSizes(t *testing.T) {
 	copies := obPartsSize(t, []obPart{
 		{"live source", 1, 48, reflect.TypeFor[ordinaryBasisSource]()},
-		{"hash looked up and target", 2, 32, reflect.TypeFor[[32]byte]()},
+		{"hash looked up", 1, 32, reflect.TypeFor[[32]byte]()},
+		{"target of the header", 1, 32, reflect.TypeOf(consensus.Initial148Header{}.Target)},
 		{"integers of the work", 8, 32, reflect.TypeFor[big.Int]()},
 		{"words of the work", 8, 80, reflect.TypeFor[[10]big.Word]()},
 		{"funding", 3, 16, reflect.TypeFor[ordinaryBasisFunding]()},
-		{"sorted headers", 2, 148, reflect.TypeFor[[148]byte]()},
 	})
 	journal := policycontrol.MaxIntentBytes + 6*policycontrol.MaxFieldBytes + obPartsSize(t, []obPart{
 		{"View and its callback copy", 2, 144, reflect.TypeFor[policycontrol.View]()},
@@ -458,18 +456,20 @@ func obChargeSizes(t *testing.T) {
 		{"Admission", 1, 80, reflect.TypeFor[policycontrol.Admission]()},
 		{"Membership slice header", 1, 24, reflect.TypeFor[[]policycontrol.Row]()},
 	})
+	sorted := obPartsSize(t, []obPart{{"sorted headers", 2, 148, reflect.TypeFor[[148]byte]()}})
 	inventory := uint64(reflect.TypeFor[consensus.HeaderCandidateInventory148V1]().Size())
-	if copies != obCopies || inventory != obInventoryValue || journal != obJournal {
-		t.Fatalf("real copies %d inventory %d journal %d, want %d, %d and %d", copies, inventory, journal, obCopies, obInventoryValue, obJournal)
+	if copies != obCopies || sorted != obSorted || inventory != obInventoryValue || journal != obJournal {
+		t.Fatalf("real copies %d sorted %d inventory %d journal %d, want %d, %d, %d and %d", copies, sorted, inventory, journal, obCopies, obSorted, obInventoryValue, obJournal)
 	}
-	if ordinaryBasisRequestBytes != obRequestSize() {
-		t.Fatalf("request charge %d, want %d", ordinaryBasisRequestBytes, obRequestSize())
-	}
-	if ordinaryBasisInventoryBytes != inventory {
-		t.Fatalf("inventory charge %d, want %d", ordinaryBasisInventoryBytes, inventory)
-	}
-	if ordinaryBasisJournalBytes != journal {
-		t.Fatalf("journal charge %d, want %d", ordinaryBasisJournalBytes, journal)
+	for name, c := range map[string][2]uint64{
+		"request":   {ordinaryBasisRequestBytes, obRequestSize()},
+		"inventory": {ordinaryBasisInventoryBytes, inventory},
+		"sorted":    {ordinaryBasisSortedBytes, sorted},
+		"journal":   {ordinaryBasisJournalBytes, journal},
+	} {
+		if c[0] != c[1] {
+			t.Fatalf("%s charge %d, want %d", name, c[0], c[1])
+		}
 	}
 	obWorkBytes(t)
 }
@@ -502,7 +502,7 @@ func obWorkBytes(t *testing.T) {
 }
 
 func obPaidPhases(t *testing.T) {
-	observation := obRequestSize() + obInventoryValue + 180
+	observation := obRequestSize() + obInventoryValue + obSorted + 180
 	w := obDefault(t)
 	atInventory := uint64(0) // before the journal grant
 	entered, d, err := w.staged(func(*consensus.HeaderCandidateInventory148V1) { atInventory = mdbx.FixtureReservationLive(w.owner) })
@@ -510,7 +510,7 @@ func obPaidPhases(t *testing.T) {
 	if atInventory != observation || entered != 1 {
 		t.Fatalf("live at the inventory %d, want %d, action ran %d times", atInventory, observation, entered)
 	}
-	clipped := obRequestSize() + obInventoryValue + 4096
+	clipped := obRequestSize() + obInventoryValue + obSorted + 4096
 	for _, c := range []obPaid{
 		{"observation one byte short", 180, 0, observation - 1, ordinaryBasisCapacityRefused},
 		{"observation at equality without a journal byte", 180, 0, observation, ordinaryBasisCapacityRefused},
@@ -646,7 +646,7 @@ func obWideView(t *testing.T) {
 	if used != 6400 {
 		t.Fatalf("wide View backing %d, want 6400", used)
 	}
-	total := obRequestSize() + obInventoryValue + 180 + obJournal
+	total := obRequestSize() + obInventoryValue + obSorted + 180 + obJournal
 	w.paidRefusal(obPaid{"wide View one byte short", 180, 0, total - 1, ordinaryBasisCapacityRefused})
 	entered, _, _ := w.paid(obPaid{"wide View at equality", 180, 0, total, ordinaryBasisFullQualification})
 	w.unentered("wide View at equality", entered)
@@ -1138,9 +1138,8 @@ func obLostSource(t *testing.T) {
 					w.refusesBeforePolicy("binding from before the loss", earlier, ordinaryBasisStale)
 					obShape(t, w, shape.name, o.Inventory148V1(shape.limit), loss.next)
 				}
-				if _, found := o.LookupV1(w.h1.Hash); found != loss.lookup {
-					t.Fatalf("record present %v, want %v", found, loss.lookup)
-				}
+				_, found := o.LookupV1(w.h1.Hash)
+				cxEqual(t, "record present", found, loss.lookup)
 				obOwnerState(t, "second establishment", o, loss.reestablish)
 			})
 		}
@@ -1587,7 +1586,8 @@ func (w *obWorld) journalBusy() error {
 func obContention(t *testing.T) {
 	w, other := obDefault(t), hcNew(t, obLimits())
 	h, r, entered, runs := w.host, w.request(), 0, 0
-	var guarded, planned, last, plannedJournal, lastJournal error
+	guarded := errors.New("the contender after the header guard did not run")
+	var planned, last, plannedJournal, lastJournal error
 	w.operation(mdbx.TreeOperation, func(a *mdbx.OperationAccount) {
 		r.funding.account = a
 		d, err := h.admit(h.headers, func() (ordinaryBasisDisposition, error) {
@@ -1626,9 +1626,7 @@ func obIdleLifetime(t *testing.T) {
 	h, id := w.host, w.config.installation
 	other, err := NewHeaderCandidateContext148V1(obLimits(), cxLimits(), 7, id.ChainID, id.GenesisHash)
 	journalHeaderMust(t, err)
-	if _, out := other.EstablishV1(obSource, obSingleton(w)); out != HeaderCandidateOK148V1 {
-		t.Fatalf("equal establishment: %d", out)
-	}
+	journalHeaderMust(t, obEstablishing(obSingleton(w)...)(other))
 	equal := &ordinaryBasisHost{headers: other}
 	cxEqual(t, "equal distinct source", equal.liveSource(), h.liveSource())
 	cxEqual(t, "equal distinct inventory", other.Inventory148V1(180), h.headers.Inventory148V1(180))
@@ -1718,9 +1716,9 @@ func obHostCalls(t *testing.T) {
 	}
 }
 
-// obHostCall runs one call in the state c. A refused one leaves the header owner, the Stores and the root lock as they were.
-// The next host call is next by the original owner, on a host in use after the end of that use. Then it compares the
-// results, both header owners, the Stores and the locks. The last own close shows what the host kept.
+// obHostCall runs one call in the state c. The next host call is next by the original owner, on a host in use after the end
+// of that use. Before a next close it compares that a refused call left the header owner, the Stores and the root lock.
+// Then it compares the results, both header owners, the Stores and the locks. The last own close shows what is kept.
 func obHostCall(t *testing.T, c obHostState, call, next int, foreign bool, want ordinaryBasisDisposition) {
 	w, other, closer, entered := obDefault(t), hcNew(t, obLimits()), new(obCloser), 0
 	hcEstablish(t, other)
@@ -1734,9 +1732,11 @@ func obHostCall(t *testing.T, c obHostState, call, next int, foreign bool, want 
 	var err, nextErr error
 	var before, left []any
 	c.reach(t, w, func() {
-		before = w.effects(closer)
-		hcWithin(t, "host call", func() { d, err = w.hostCall(call, headers, step) })
-		left = w.effects(closer)
+		hcWithin(t, "host call", func() {
+			before = w.effects(closer, next == obClose)
+			d, err = w.hostCall(call, headers, step)
+			left = w.effects(closer, next == obClose)
+		})
 	})
 	ran := entered
 	hcWithin(t, "next own call", func() { nextD, nextErr = w.hostCall(next, own, step) })
@@ -1764,8 +1764,11 @@ func obHostCall(t *testing.T, c obHostState, call, next int, foreign bool, want 
 	w.released("after the last own close")
 }
 
-// effects lists the closes of a further Store, the data Store, a competing root acquisition and the header owner.
-func (w *obWorld) effects(closer *obCloser) []any {
+// effects lists, if compared, closes of a further Store, the data Store, a competing root lock and the header owner.
+func (w *obWorld) effects(closer *obCloser, compared bool) []any {
+	if !compared {
+		return nil
+	}
 	lock, root, _ := filelock.AcquireDirectory(w.config.root)
 	_ = lock.Release()
 	return []any{closer.closes, w.selected.IsOpenV1(), root, hcInnerOf(w.host.headers)}
@@ -1942,7 +1945,7 @@ func obStoppedRelease(t *testing.T, exit string) {
 	defer s.resume(o)
 	obReached(t, "use at the release of its guard", s.stopped, s.done)
 	obEventually(t, "policy Store free before the header guard ends", func() bool { return w.policyIdle() == nil })
-	observation := obRequestSize() + obInventoryValue + 180
+	observation := obRequestSize() + obInventoryValue + obSorted + 180
 	obEventually(t, "only the observation charge before the header guard ends", func() bool {
 		return mdbx.FixtureReservationLive(w.owner) == observation
 	})

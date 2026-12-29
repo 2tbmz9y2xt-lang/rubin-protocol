@@ -248,7 +248,7 @@ func (w *obWorld) install(f ordinaryBasisFunding, limit uint64, establish func(*
 		if err := establish(h.headers); err != nil {
 			return ordinaryBasisEntered, err
 		}
-		return h.observe(f, obSorted, limit, func(inv *consensus.HeaderCandidateInventory148V1) (ordinaryBasisDisposition, error) {
+		return h.observe(f, 0, limit, func(inv *consensus.HeaderCandidateInventory148V1) (ordinaryBasisDisposition, error) {
 			return h.protect(inv.Version, func() (ordinaryBasisDisposition, error) {
 				inside(inv)
 				return ordinaryBasisEntered, nil
@@ -307,9 +307,7 @@ func obEmptyInstallation(t *testing.T) {
 			obRootHeld(t, "protected use", w.config.root)
 			retired := ordinaryBasisEntered
 			hcWithin(t, "retirement during use", func() { retired = w.host.retire(c1) })
-			if retired != ordinaryBasisBusy {
-				t.Fatalf("retirement during use: %d", retired)
-			}
+			obResult(t, "retirement during use", retired, nil, ordinaryBasisBusy, nil)
 		})
 		obResult(t, "empty installation", d, err, ordinaryBasisEntered, nil)
 	})
@@ -615,9 +613,7 @@ func obDenied(t *testing.T, what string, h *ordinaryBasisHost, headers *HeaderCa
 		closed, closeErr = h.close(headers)
 	})
 	obResult(t, what+" use", used, useErr, want, nil)
-	if retired != want {
-		t.Fatalf("%s retirement: %d, want %d", what, retired, want)
-	}
+	obResult(t, what+" retirement", retired, nil, want, nil)
 	obResult(t, what+" close", closed, closeErr, want, nil)
 	if entered != 0 {
 		t.Fatalf("%s: denied use entered", what)

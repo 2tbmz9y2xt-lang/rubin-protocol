@@ -21,10 +21,11 @@ import (
 
 // Sizes on the 64-bit platforms of the build constraint (RUBIN_MEMPOOL_POLICY.md Sections 6.4.1.8, 6.4.1.9).
 const (
-	// ordinaryBasisRequestBytes covers the live request (identity, policy Store, path, OLD, funding, limit), the source,
-	// two hashes, eight integers of ten words for the work, three funding values and two headers of the producer's sort.
-	ordinaryBasisRequestBytes   uint64 = 97 + 7 + 8 + 448 + 112 + 16 + 8 + 48 + 32 + 32 + 8*(32+80) + 3*16 + 2*148
+	// ordinaryBasisRequestBytes covers the live request (identity, policy Store, path, OLD, funding, limit), the source, the
+	// hash looked up, the header's target, eight integers of ten words for the work and three funding values.
+	ordinaryBasisRequestBytes   uint64 = 97 + 7 + 8 + 448 + 112 + 16 + 8 + 48 + 32 + 32 + 8*(32+80) + 3*16
 	ordinaryBasisInventoryBytes uint64 = 8 + 8 + 2*24 + 8 // one inventory value without its two arrays
+	ordinaryBasisSortedBytes    uint64 = 2 * 148          // two headers that the sort of an inventory holds by value
 	// ordinaryBasisJournalBytes covers the largest detached policy View with its by-value callback copy, a Receipt, its
 	// Cursors, an Incident, its Admission, the Membership slice header and the fields at their ceilings.
 	ordinaryBasisJournalBytes uint64 = 2*144 + 112 + 16 + 128 + 80 + 24 + policycontrol.MaxIntentBytes + 6*policycontrol.MaxFieldBytes
@@ -313,11 +314,10 @@ func (h *ordinaryBasisHost) observe(f ordinaryBasisFunding, other, limit uint64,
 	return h.recheck(func() (ordinaryBasisDisposition, error) { return h.inventory(f, other, limit, next) })
 }
 
-// inventory funds and takes one inventory bounded by limit and the producer ceiling and continues only on a Complete one.
-// other is the caller's live overhead of the same grant and counts the two headers that the producer's sort holds by value.
+// inventory pays the caller's live bytes other and one inventory within limit and the producer ceiling. It must be Complete.
 func (h *ordinaryBasisHost) inventory(f ordinaryBasisFunding, other, limit uint64, next func(*consensus.HeaderCandidateInventory148V1) (ordinaryBasisDisposition, error)) (ordinaryBasisDisposition, error) {
 	limit = min(limit, h.headers.limits.MaxSnapshotBytes)
-	return f.fund(hctxSum(other, ordinaryBasisInventoryBytes, limit), func() (ordinaryBasisDisposition, error) {
+	return f.fund(hctxSum(other, ordinaryBasisInventoryBytes, ordinaryBasisSortedBytes, limit), func() (ordinaryBasisDisposition, error) {
 		inv := h.headers.Inventory148V1(limit)
 		if inv.Status == consensus.HeaderCandidateCompleteV1 {
 			return next(&inv)
