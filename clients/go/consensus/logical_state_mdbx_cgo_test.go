@@ -3552,30 +3552,59 @@ func TestCanonicalImageEvidenceEnvelope(t *testing.T) {
 }
 
 func TestCanonicalImageEvidenceReadFailure(t *testing.T) {
-	for _, class := range []mdbx.EngineClass{"Transaction", "InvalidInput", "LocalInvariant", "Capacity", "Concurrency", "IO", "Integrity"} {
-		t.Run(string(class), func(t *testing.T) {
-			leaf := errors.New("counter read failed")
-			cause := &mdbx.EngineError{Class: class, Operation: "get", Diagnostic: "logical counter read", Cause: leaf}
-			before := *cause
-			failure, actual := classifyLogicalMDBXReadError(cause)
-			readKind, _ := logicalMDBXReadKinds(failure)
-			read := logicalStateCounterRead{kind: readKind, cause: actual}
-			got := canonicalCounterResult(read, CanonicalImageContext{}, imageTestRegistry(t).ImageRegistry())
-			want := CanonicalImageKind("UNAVAILABLE")
-			if class == "Integrity" {
-				want = "STORE_INTEGRITY"
-			}
-			requireImageFailure(t, got, want, cause)
-			var original *mdbx.EngineError
-			if !errors.As(got.Cause, &original) || original != cause {
-				t.Fatalf("counter failure lost native cause %p", cause)
-			}
-			if !reflect.DeepEqual(*original, before) {
-				t.Fatalf("counter failure changed native fields: %+v", *original)
-			}
-			if !stepSameError(errors.Unwrap(original), leaf) || !errors.Is(got.Cause, leaf) {
-				t.Fatal("counter failure changed the underlying read error")
-			}
+	for _, tc := range []struct {
+		class      mdbx.EngineClass
+		code       int
+		diagnostic string
+		reopen     bool
+	}{
+		{"Transaction", -30788, "MDBX_TXN_FULL: Transaction has too many dirty pages, i.e transaction is too big", false},
+		{"InvalidInput", 22, "error 22", false},
+		{"LocalInvariant", -30779, "MDBX_PROBLEM: Unexpected internal error, transaction should be aborted", false},
+		{"Capacity", -30792, "MDBX_MAP_FULL: Environment mapsize limit reached", false},
+		{"Concurrency", -30790, "MDBX_READERS_FULL: Too many readers (maxreaders reached)", false},
+		{"IO", 5, "error 5", false},
+		{"Integrity", -30796, "MDBX_CORRUPTED: Database is corrupted", true},
+	} {
+		t.Run(string(tc.class), func(t *testing.T) {
+			t.Run("direct", func(t *testing.T) {
+				checkImageReadFailure(t, &mdbx.EngineError{
+					Class: tc.class, Operation: "get", Code: tc.code, Diagnostic: tc.diagnostic, ReopenRequired: tc.reopen,
+				})
+			})
+			t.Run("nested", func(t *testing.T) {
+				checkImageReadFailure(t, &mdbx.EngineError{
+					Class: tc.class, Operation: "get", Diagnostic: "logical counter read", Cause: errors.New("counter read failed"),
+				})
+			})
 		})
+	}
+}
+
+// checkImageReadFailure observes the original engine error and its immediate cause.
+func checkImageReadFailure(t *testing.T, cause *mdbx.EngineError) {
+	t.Helper()
+	before := *cause
+	failure, actual := classifyLogicalMDBXReadError(cause)
+	readKind, _ := logicalMDBXReadKinds(failure)
+	read := logicalStateCounterRead{kind: readKind, cause: actual}
+	got := canonicalCounterResult(read, CanonicalImageContext{}, imageTestRegistry(t).ImageRegistry())
+	want := CanonicalImageKind("UNAVAILABLE")
+	if before.Class == "Integrity" {
+		want = "STORE_INTEGRITY"
+	}
+	requireImageFailure(t, got, want, cause)
+	var original *mdbx.EngineError
+	if !errors.As(got.Cause, &original) || original != cause {
+		t.Fatalf("counter failure lost native cause %p", cause)
+	}
+	if !reflect.DeepEqual(*original, before) {
+		t.Fatalf("counter failure changed native fields: %+v", *original)
+	}
+	if !reflect.ValueOf(errors.Unwrap(original)).Equal(reflect.ValueOf(before.Cause)) {
+		t.Fatal("counter failure changed the immediate read error")
+	}
+	if before.Cause != nil && !errors.Is(got.Cause, before.Cause) {
+		t.Fatal("counter failure changed the underlying read error")
 	}
 }
