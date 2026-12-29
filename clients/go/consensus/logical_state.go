@@ -597,13 +597,14 @@ func (f CanonicalImageFacts) validAssurance() bool {
 	}
 }
 
-// validEndpoint separates the empty prefix from applied height zero.
+// validEndpoint checks the prefix, cumulative work and root shape for the supplied height.
 func (f CanonicalImageFacts) validEndpoint() bool {
 	if !f.Applied {
 		return allImageChecks(f.Height == 0, f.BlockHash == ([32]byte{}),
-			f.CumulativeChainwork == ([40]byte{}), f.RootDigest == canonicalUTXORoot(nil), f.Assurance == 1)
+			f.CumulativeChainwork == ([40]byte{}), f.RootDigest == imageEmptyRoot, f.Assurance == 1)
 	}
 	return allImageChecks(f.Height <= 0xffffffff, validImageWork40(f.CumulativeChainwork),
+		possibleImageWork(f.Height, f.CumulativeChainwork), (f.UTXOEntries == 0) == (f.RootDigest == imageEmptyRoot),
 		sameHashAtHeight(f.Height, 0, f.BlockHash, f.GenesisHash))
 }
 
@@ -646,10 +647,13 @@ func PreparedCanonicalImageEvidence(offered CanonicalImageFacts, registry *Canon
 
 // CheckedCurrentImage returns an independent copy only for a complete match to the selected image.
 func (f CanonicalImageFacts) CheckedCurrentImage(value *CanonicalImageEvidence, registry *CanonicalImageRegistry) CanonicalImageResult {
+	if value == nil {
+		return CanonicalImageResult{Kind: CanonicalImageLocalInvariant, Cause: ImageInvalidCarrier}
+	}
 	if !registry.available() {
 		return CanonicalImageResult{Kind: CanonicalImageUnavailable, Cause: ImageRegistryMissing}
 	}
-	if f.Origin == CanonicalImageCurrent && value != nil {
+	if f.Origin == CanonicalImageCurrent {
 		if want := f.evidence(registry); reflect.DeepEqual(value, want) {
 			return CanonicalImageResult{Kind: CanonicalImagePresent, Value: want}
 		}

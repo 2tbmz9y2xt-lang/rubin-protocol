@@ -24,8 +24,9 @@ func (s *ChainState) captureCanonicalImage(expected consensus.CanonicalImageFact
 	got := source.read()
 	switch got.Kind {
 	case consensus.CanonicalImagePresent:
-		if got.Cause == nil && reflect.DeepEqual(source.current, expected) {
-			return expected.CheckedCurrentImage(got.Value, source.registry)
+		if got.Cause == nil {
+			checked := source.current.CheckedCurrentImage(got.Value, source.registry)
+			return matchImageExpectation(checked, expected)
 		}
 	case consensus.CanonicalImageUnavailable, consensus.CanonicalImageStoreIntegrity, consensus.CanonicalImageLocalInvariant:
 		if got.Value == nil && imageCausePresent(got.Cause) {
@@ -49,6 +50,11 @@ func imageCausePresent(cause error) bool {
 // capturePreparedImage uses only the supplied final facts and the validated activation registry.
 func (s *ChainState) capturePreparedImage(offered, expected consensus.CanonicalImageFacts, registry *consensus.CanonicalImageRegistry) consensus.CanonicalImageResult {
 	got := consensus.PreparedCanonicalImageEvidence(offered, registry)
+	return matchImageExpectation(got, expected)
+}
+
+// matchImageExpectation compares a verified image only after the producer has classified its result.
+func matchImageExpectation(got consensus.CanonicalImageResult, expected consensus.CanonicalImageFacts) consensus.CanonicalImageResult {
 	if got.Kind == consensus.CanonicalImagePresent && !reflect.DeepEqual(got.Value.CanonicalImageFacts, expected) {
 		return consensus.CanonicalImageResult{Kind: consensus.CanonicalImageLocalInvariant, Cause: consensus.ImageInvalidCarrier}
 	}

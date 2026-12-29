@@ -268,12 +268,12 @@ func TestCanonicalImageEvidencePriority(t *testing.T) {
 	failure := f.capture(t, expected)
 	f.result = imagePresent(true)
 	healthy := f.capture(t, expected)
+	f.retry(t)
 	requireImageRefusal(t, failure, "STORE_INTEGRITY", wrapped)
 	var original *canonicalStoreIntegrityError
 	if !errors.As(failure.Cause, &original) || original != native {
 		t.Fatal("stale local expectation displaced the native cause")
 	}
-	f.retry(t)
 	requireImageLocal(t, healthy)
 }
 
@@ -342,6 +342,7 @@ func TestCanonicalImageEvidenceInactive(t *testing.T) {
 // Keep the source, expectation and returned fields equal to isolate structural validation.
 func TestCanonicalImageEvidenceStructure(t *testing.T) {
 	t.Run("repeatedGenesis", checkRepeatedGenesis)
+	t.Run("applied", checkAppliedImageBounds)
 	cases := []struct {
 		name    string
 		applied bool
@@ -358,10 +359,12 @@ func TestCanonicalImageEvidenceStructure(t *testing.T) {
 		{"excessWork", true, func(v *consensus.CanonicalImageEvidence) { v.CumulativeChainwork[3] = 1 }},
 		{"wrapped", true, func(v *consensus.CanonicalImageEvidence) {
 			v.Height, v.NextHeight, v.BlockHash = ^uint64(0), 0, [32]byte{0xac}
+			v.CumulativeChainwork, v.RootDigest = [40]byte{31: 1}, imageFacts(false).RootDigest
 			v.LogicalStateBytes, v.UTXOEntries, v.CapActive, v.CapBytes = 0, 0, false, 0
 		}},
 		{"aboveHeight", true, func(v *consensus.CanonicalImageEvidence) {
 			v.Height, v.NextHeight, v.BlockHash = 4294967296, 4294967297, [32]byte{0xac}
+			v.CumulativeChainwork = [40]byte{35: 1, 39: 1}
 		}},
 		{"emptyHeight", false, func(v *consensus.CanonicalImageEvidence) { v.Height = 1 }},
 		{"emptyHash", false, func(v *consensus.CanonicalImageEvidence) { v.BlockHash = v.GenesisHash }},
@@ -382,6 +385,48 @@ func TestCanonicalImageEvidenceStructure(t *testing.T) {
 			f.engine.chainState.imageSource.current = imageFacts(true)
 			f.retry(t)
 			requireImageLocal(t, got)
+		})
+	}
+}
+
+func checkAppliedImageBounds(t *testing.T) {
+	empty := decodeHexToBytes32("0a978e2cf0e03934b2ec7c369b301f8f3a687aed501227a7af76730a8e64f8bb")
+	root := imageFacts(true).RootDigest
+	for _, tc := range []struct {
+		name                 string
+		next, total, entries uint64
+		root                 [32]byte
+		work                 [40]byte
+		valid                bool
+	}{
+		{"minimumWork", 2, 89, 1, root, [40]byte{39: 2}, true},
+		{"shortWork", 2, 89, 1, root, [40]byte{39: 1}, false},
+		{"maximumWork", 1, 89, 1, root, [40]byte{7: 1}, true},
+		{"excessWork", 1, 89, 1, root, [40]byte{7: 1, 39: 1}, false},
+		{"empty", 2, 0, 0, empty, [40]byte{39: 2}, true},
+		{"emptyWithLeaf", 2, 0, 0, root, [40]byte{39: 2}, false},
+		{"entryWithEmptyRoot", 2, 89, 1, empty, [40]byte{39: 2}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newImageFixture(t, true)
+			v := f.result.Value
+			if tc.next == 2 {
+				v.Height, v.BlockHash = 1, [32]byte{0xac}
+			}
+			v.RootDigest, v.CumulativeChainwork, v.NextHeight = tc.root, tc.work, tc.next
+			v.LogicalStateBytes, v.UTXOEntries = tc.total, tc.entries
+			expected := v.CanonicalImageFacts
+			s := f.engine.chainState
+			s.imageSource.current = expected
+			got := f.capture(t, expected)
+			if tc.valid {
+				want := consensus.CanonicalImageEvidence{CanonicalImageFacts: expected, NextHeight: tc.next, CapActive: true, CapBytes: 1649267441664}
+				requireImageValue(t, got, consensus.CanonicalImageResult{Kind: "PRESENT", Value: &want})
+			} else {
+				s.imageSource.current = imageFacts(true)
+				f.retry(t)
+				requireImageLocal(t, got)
+			}
 		})
 	}
 }
@@ -453,6 +498,7 @@ func TestCanonicalImageEvidenceShapes(t *testing.T) {
 		expected.Generation = 0
 		f.engine.chainState.imageSource.current = expected
 		f.result.Value = nil
+		requireImageLocal(t, expected.CheckedCurrentImage(nil, f.engine.chainState.imageSource.registry))
 		got := f.capture(t, expected)
 		f.engine.chainState.imageSource.current = imageFacts(true)
 		f.retry(t)
@@ -510,23 +556,47 @@ func checkImageShape(t *testing.T, kind consensus.CanonicalImageKind, value bool
 }
 
 func TestCanonicalImageEvidenceBinding(t *testing.T) {
-	for _, name := range []string{"staleSource", "missingRegistry", "zeroRegistry"} {
-		t.Run(name, func(t *testing.T) {
+	t.Run("failureBeforeRegistry", func(t *testing.T) {
+		f := newImageFixture(t, true)
+		source := &f.engine.chainState.imageSource
+		valid := source.registry
+		source.registry = nil
+		f.result = consensus.CanonicalImageResult{Kind: "UNAVAILABLE", Cause: consensus.ImagePairUnavailable}
+		expected := imageFacts(true)
+		expected.Generation = 9
+		got := f.capture(t, expected)
+		source.registry = valid
+		f.retry(t)
+		requireImageRefusal(t, got, "UNAVAILABLE", consensus.CanonicalImageError("canonical image pair unavailable"))
+	})
+	for _, tc := range []struct {
+		name             string
+		source, expected uint64
+		registry         *consensus.CanonicalImageRegistry
+		missingValue     bool
+		local            bool
+	}{
+		{"staleSource", 9, 1, imageRegistry(t, true), false, true},
+		{"missingRegistry", 1, 1, nil, false, false},
+		{"zeroRegistry", 1, 1, new(consensus.CanonicalImageRegistry), false, false},
+		{"missingBeforeStale", 1, 9, nil, false, false},
+		{"zeroBeforeStale", 1, 9, new(consensus.CanonicalImageRegistry), false, false},
+		{"missingValueAndRegistry", 1, 1, nil, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			f := newImageFixture(t, true)
 			s := f.engine.chainState
 			bound := s.imageSource
-			switch name {
-			case "staleSource":
-				s.imageSource.current.Generation = 9
-			case "missingRegistry":
-				s.imageSource.registry = nil
-			case "zeroRegistry":
-				s.imageSource.registry = new(consensus.CanonicalImageRegistry)
+			expected := imageFacts(true)
+			expected.Generation = tc.expected
+			s.imageSource.current.Generation, s.imageSource.registry = tc.source, tc.registry
+			if tc.missingValue {
+				f.result.Value = nil
 			}
-			got := f.capture(t, imageFacts(true))
+			got := f.capture(t, expected)
 			s.imageSource = bound
 			f.retry(t)
-			if name == "staleSource" {
+			if tc.local {
 				requireImageLocal(t, got)
 			} else {
 				requireImageRefusal(t, got, "UNAVAILABLE", consensus.CanonicalImageError("canonical image registry missing"))

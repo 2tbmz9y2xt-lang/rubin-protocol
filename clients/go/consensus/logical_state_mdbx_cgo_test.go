@@ -3393,7 +3393,13 @@ func imageTestFinal(t *testing.T, next uint64) CanonicalImageFacts {
 }
 
 // imageTestCounterOwner binds the supplied totals for an isolated counter result.
-func imageTestCounterOwner(f CanonicalImageFacts, top mdbx.TreeTopV1) CanonicalImageContext {
+func imageTestCounterOwner(f CanonicalImageFacts) CanonicalImageContext {
+	var top mdbx.TreeTopV1
+	if f.UTXOEntries == 1 {
+		top = mdbx.TreeTopV1{Kind: 1, Node: &mdbx.TreeNodeIDV1{Kind: 1, Depth: 288}}
+	} else if f.UTXOEntries > 1 {
+		top = mdbx.TreeTopV1{Kind: 2, Node: &mdbx.TreeNodeIDV1{Kind: 2}}
+	}
 	return CanonicalImageContext{
 		Authority: mdbx.TreeAuthorityV1{
 			Authority:       mdbx.StorageAuthorityV1{Version: 1, ActiveProfile: 1, ActiveGenerationID: 1, NextGenerationID: 3, Phase: 1, Lifecycle: 1},
@@ -3409,11 +3415,60 @@ func imageTestCounterOwner(f CanonicalImageFacts, top mdbx.TreeTopV1) CanonicalI
 	}
 }
 
+// checkAppliedImageBounds holds the counter read equal to its owner in the native cases.
+func checkAppliedImageBounds(t *testing.T) {
+	empty := mustBytes32Hex(t, "0a978e2cf0e03934b2ec7c369b301f8f3a687aed501227a7af76730a8e64f8bb")
+	root := imageTestFacts(t, true).RootDigest
+	for _, tc := range []struct {
+		name                 string
+		next, total, entries uint64
+		root                 [32]byte
+		work                 [40]byte
+		valid                bool
+	}{
+		{"minimumWork", 2, 89, 1, root, [40]byte{39: 2}, true},
+		{"shortWork", 2, 89, 1, root, [40]byte{39: 1}, false},
+		{"maximumWork", 1, 89, 1, root, [40]byte{7: 1}, true},
+		{"excessWork", 1, 89, 1, root, [40]byte{7: 1, 39: 1}, false},
+		{"empty", 2, 0, 0, empty, [40]byte{39: 2}, true},
+		{"emptyWithLeaf", 2, 0, 0, root, [40]byte{39: 2}, false},
+		{"entryWithEmptyRoot", 2, 89, 1, empty, [40]byte{39: 2}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := imageTestFinal(t, tc.next)
+			f.RootDigest, f.CumulativeChainwork = tc.root, tc.work
+			f.LogicalStateBytes, f.UTXOEntries = tc.total, tc.entries
+			registry := imageTestRegistry(t, CandidateRootCapRow{ChainID: f.ChainID, ActivationHeight: 1}).ImageRegistry()
+			want := CanonicalImageEvidence{CanonicalImageFacts: f, NextHeight: tc.next, CapActive: true, CapBytes: 1649267441664}
+			t.Run("prepared", func(t *testing.T) {
+				got := PreparedCanonicalImageEvidence(f, registry)
+				if tc.valid {
+					requireImagePresent(t, got, want)
+				} else {
+					requireImageFailure(t, got, "LOCAL_INVARIANT", CanonicalImageError("invalid canonical image carrier"))
+				}
+			})
+			t.Run("native", func(t *testing.T) {
+				read := logicalStateCounterRead{kind: logicalStateCountersPresent, counters: logicalStateCounters{bytes: tc.total, entries: tc.entries}}
+				got := canonicalCounterResult(read, imageTestCounterOwner(f), registry)
+				if tc.valid {
+					current := want
+					current.Origin = 1
+					requireImagePresent(t, got, current)
+				} else {
+					requireImageFailure(t, got, "STORE_INTEGRITY", CanonicalImageError("canonical image counter mismatch"))
+				}
+			})
+		})
+	}
+}
+
 func TestCanonicalImageEvidenceEnvelope(t *testing.T) {
+	t.Run("applied", checkAppliedImageBounds)
 	t.Run("repeatedGenesis", func(t *testing.T) {
 		f := imageTestFinal(t, 2)
 		f.Origin = 1
-		owner := imageTestCounterOwner(f, mdbx.TreeTopV1{Kind: 1, Node: &mdbx.TreeNodeIDV1{Kind: 1, Depth: 288}})
+		owner := imageTestCounterOwner(f)
 		registry := imageTestRegistry(t, CandidateRootCapRow{ChainID: f.ChainID, ActivationHeight: 1}).ImageRegistry()
 		read := logicalStateCounterRead{kind: logicalStateCountersPresent, counters: logicalStateCounters{bytes: 89, entries: 1}}
 		got := canonicalCounterResult(read, owner, registry)
@@ -3425,7 +3480,7 @@ func TestCanonicalImageEvidenceEnvelope(t *testing.T) {
 	t.Run("matchingNativeTotals", func(t *testing.T) {
 		f := imageTestFacts(t, true)
 		f.LogicalStateBytes, f.UTXOEntries = 224, 4
-		owner := imageTestCounterOwner(f, mdbx.TreeTopV1{Kind: 2, Node: &mdbx.TreeNodeIDV1{Kind: 2}})
+		owner := imageTestCounterOwner(f)
 		registry := imageTestRegistry(t).ImageRegistry()
 		read := logicalStateCounterRead{kind: logicalStateCountersPresent, counters: logicalStateCounters{bytes: 224, entries: 4}}
 		got := canonicalCounterResult(read, owner, registry)
