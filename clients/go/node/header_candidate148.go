@@ -181,9 +181,10 @@ func (o *HeaderCandidateOwner148V1) VersionV1() uint64 { return o.version.Load()
 
 // CloseV1 destroys the owner without waiting for guards (RUB-1550 api_contract CloseV1). Afterwards Inventory148V1 is
 // Incomplete, ProtectV1 returns current false with a non-nil release, mutators return Closed, Header148V1 returns false,
-// LookupV1 returns the zero record and false, and VersionV1 keeps the version current at close. A waiting establishment,
-// EstablishV1 included, PublishV1 or UnknownV1 is woken and returns Closed with no effect and no receipt; a later guard
-// release applies nothing.
+// LookupV1 returns the zero record and false, and VersionV1 keeps the version current at close. A waiting EstablishV1,
+// PublishV1 or UnknownV1 is woken and returns Closed with no effect and no receipt; a later guard release applies nothing.
+// The initial establishment from received headers, woken from its wait or called afterwards, returns Unavailable with
+// CandidateOutcome Closed, also with no effect and no receipt.
 // Attached C2 records and charges are cleared; LookupContextV1 returns Unavailable with CandidateOutcome Closed.
 func (o *HeaderCandidateOwner148V1) CloseV1() {
 	o.mu.Lock()
