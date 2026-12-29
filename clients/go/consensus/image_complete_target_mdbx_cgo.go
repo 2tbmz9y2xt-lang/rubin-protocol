@@ -65,6 +65,7 @@ type (
 		utxoRoot [32]byte
 		hasWork  bool
 		work     [40]byte
+		workAt   uint64
 	}
 
 	// imageCompleteTargetAttempt holds immutable bound-base state established before history verification for reuse in comparison.
@@ -253,7 +254,7 @@ func (s *imageTargetCompareState) finishBaseTip(baseHdr Initial148Header, baseFa
 		return imageCompleteTargetResult{verdict: imageCompleteTargetLocal}
 	}
 	s.markPrevWork()
-	s.bound[0].hasWork, s.bound[0].work = true, rec.targetWork
+	s.bound[0].hasWork, s.bound[0].work, s.bound[0].workAt = true, rec.targetWork, rec.targetHeight
 	if imageTargetBoundDisproves(s.bound[:s.count], s.stored) {
 		return imageCompleteTargetResult{verdict: imageCompleteTargetWrong}
 	}
@@ -310,17 +311,17 @@ func (s *imageTargetCompareState) bindHeight(height uint64, hash [32]byte, hashE
 			return imageTargetBoundHeader{}, false
 		}
 		s.markPrevWork()
-		bh.hasWork, bh.work = true, rec.targetWork
+		bh.hasWork, bh.work, bh.workAt = true, rec.targetWork, rec.targetHeight
 	}
 	return bh, true
 }
 
-// markPrevWork records the checked cumulative work at targetHeight-1 on an already-bound header at that height.
+// markPrevWork records the checked cumulative work at targetHeight-1 on every already-bound header at or below targetHeight-1.
 func (s *imageTargetCompareState) markPrevWork() {
 	prevHeight := s.path.record.targetHeight - 1
 	for i := range s.count {
-		if s.bound[i].height == prevHeight {
-			s.bound[i].hasWork, s.bound[i].work = true, s.prevWork
+		if s.bound[i].height <= prevHeight {
+			s.bound[i].hasWork, s.bound[i].work, s.bound[i].workAt = true, s.prevWork, prevHeight
 		}
 	}
 }
@@ -371,12 +372,31 @@ func (bh imageTargetBoundHeader) disproves(stored imageCompleteTargetRecord) boo
 	return bh.disprovesTarget(stored)
 }
 
-// disprovesTarget reports whether stored gives bh's hash as target with another height or checked cumulative work.
+// disprovesTarget reports whether stored gives bh's hash as target with another height or cumulative work ruled out by bh's checked work.
 func (bh imageTargetBoundHeader) disprovesTarget(stored imageCompleteTargetRecord) bool {
 	if stored.targetHash != bh.hash {
 		return false
 	}
-	return stored.targetHeight != bh.height || (bh.hasWork && stored.targetWork != bh.work)
+	if stored.targetHeight != bh.height {
+		return true
+	}
+	return bh.hasWork && !bh.workAllows(stored.targetWork)
+}
+
+// workAllows reports whether targetWork at bh.height is consistent with bh's checked cumulative work at bh.workAt (RUBIN_L1_CANONICAL.md Sections 10.3 and 23).
+func (bh imageTargetBoundHeader) workAllows(targetWork [40]byte) bool {
+	if bh.workAt == bh.height {
+		return targetWork == bh.work
+	}
+	if !possibleImageWork(bh.height, targetWork) {
+		return false
+	}
+	gap := new(big.Int).SetUint64(bh.workAt - bh.height)
+	lo := new(big.Int).SetBytes(targetWork[:])
+	hi := new(big.Int).Add(lo, new(big.Int).Lsh(gap, 256))
+	lo.Add(lo, gap)
+	checked := new(big.Int).SetBytes(bh.work[:])
+	return checked.Cmp(lo) >= 0 && checked.Cmp(hi) <= 0
 }
 
 // hasHash reports whether stored names hash in its pin, base or target slot.
