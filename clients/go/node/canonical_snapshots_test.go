@@ -212,6 +212,8 @@ func (p imagePublication) requireUnchanged(t *testing.T, after, next imagePublic
 func (f *imageFixture) prepared(t *testing.T, offer, expected consensus.CanonicalImageFacts, registry *consensus.CanonicalImageRegistry) consensus.CanonicalImageResult {
 	t.Helper()
 	old := imagePresent(f.oldApplied)
+	source := &f.engine.chainState.imageSource
+	bound := *source
 	published := f.publication()
 	before, fault := f.calls, f.engine.persistenceFault
 	got := func() consensus.CanonicalImageResult {
@@ -230,6 +232,9 @@ func (f *imageFixture) prepared(t *testing.T, offer, expected consensus.Canonica
 		t.Fatalf("prepared capture read current %d times", reads)
 	}
 	requireImageValue(t, current, old)
+	if source.registry != bound.registry || source.current != bound.current {
+		t.Fatal("prepared capture changed the current registry or image")
+	}
 	if f.engine.persistenceFault != fault || f.engine.TerminalFaulted() || f.engine.mutationAllowed() != nil {
 		t.Fatal("prepared capture changed the terminal fault or mutation permission")
 	}
@@ -505,6 +510,21 @@ func checkStaleImage(t *testing.T, path string, want consensus.CanonicalImageRes
 }
 
 func TestCanonicalImageEvidencePreparedRegistry(t *testing.T) {
+	t.Run("applied", func(t *testing.T) {
+		f := newPublishedImageFixture(t)
+		registry := imageRegistry(t, false)
+		final := imageFacts(true)
+		final.Origin = 2
+		stale := final
+		stale.Generation = 9
+		refused := f.prepared(t, final, stale, registry)
+		retry := f.prepared(t, final, final, registry)
+		requireImageLocal(t, refused)
+		want := imagePresent(true)
+		want.Value.Origin = 2
+		want.Value.CapActive, want.Value.CapBytes = false, 0
+		requireImageValue(t, retry, want)
+	})
 	for _, tc := range []struct {
 		name     string
 		registry *consensus.CanonicalImageRegistry
