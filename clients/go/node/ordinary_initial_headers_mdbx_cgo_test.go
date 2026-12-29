@@ -135,6 +135,18 @@ func (h *initHeaders) orphan() HeaderCandidateRecord148V1 {
 	return initChild(parent, 1, 255)
 }
 
+// otherVersion is a direct child with a version that the genesis header does not have and its own proof of work.
+func (h *initHeaders) otherVersion() HeaderCandidateRecord148V1 {
+	raw, target := h.child.Raw, cxTarget(255)
+	binary.LittleEndian.PutUint32(raw[:], binary.LittleEndian.Uint32(h.root.Raw[:])+1)
+	for nonce := uint64(0); ; nonce++ {
+		binary.LittleEndian.PutUint64(raw[140:], nonce)
+		if consensus.Initial148PowCheck(raw[:], target) == nil {
+			return initRecord(raw, 1, 2)
+		}
+	}
+}
+
 func initPublished() []byte { return decodeHexToBytesExact(initial148GenesisBlockHex, 298) }
 
 func initLimits() HeaderCandidateLimits148V1 {
@@ -473,8 +485,12 @@ func initShapes() []initShape {
 }
 
 func initAdmitted(t *testing.T) {
-	latest := func(h *initHeaders) initRecords { return initRecords{initChild(h.genesis, 7200, 255)} }
-	for _, tc := range append(initShapes(), initShape{"child-latest-time", 180, latest}) {
+	for _, tc := range append(
+		initShapes(),
+		initShape{"child-latest-time", 180, func(h *initHeaders) initRecords { return initRecords{initChild(h.genesis, 7200, 255)} }},
+		initShape{"child-other-version", 180, func(h *initHeaders) initRecords { return initRecords{h.otherVersion()} }},
+		initShape{"child-spare-capacity", 180, func(h *initHeaders) initRecords { return append(make(initRecords, 0, 5), h.child) }},
+	) {
 		t.Run(tc.name, func(t *testing.T) {
 			u, want := initNew(t, initLimits(), tc.set(initSet())...), tc.set(initSet())
 			var got initResult
@@ -763,6 +779,7 @@ func initGenesisRefusals(t *testing.T) {
 		{"active-publication", published(DevnetGenesisBlockBytes()), inconsistent},
 		{"publication-last-byte", tail, inconsistent},
 		{"publication-header-byte", func(u *initUse) { u.in.genesis.Published[140] ^= 1 }, inconsistent},
+		{"publication-first-transaction-byte", func(u *initUse) { u.in.genesis.Published[148] ^= 1 }, inconsistent},
 		{"no-provenance", untagged, inconsistent},
 		{"publication-before-provenance", all(absent, untagged), unavailable},
 		{"no-publication-before-source", all(absent, initUnnamed), unavailable},
@@ -1058,6 +1075,9 @@ func initShapeRows() []initRow {
 	return []initRow{
 		{"genesis-child-grandchild", func(h *initHeaders) initRecords { return initRecords{h.root, h.child, h.grand} }, full, nil},
 		{"child-grandchild", func(h *initHeaders) initRecords { return initRecords{h.child, h.grand} }, full, nil},
+		{"three-above-genesis", func(h *initHeaders) initRecords {
+			return initRecords{h.root, h.child, h.grand, initRecord(cxMine(h.grand.Hash, initTime+3, cxTarget(255)), 3, 4)}
+		}, full, nil},
 		{"siblings", func(h *initHeaders) initRecords { return initRecords{h.child, h.sib} }, full, nil},
 		{"siblings-after-genesis", func(h *initHeaders) initRecords { return initRecords{h.root, h.child, h.sib} }, full, nil},
 		{"before-width", func(h *initHeaders) initRecords { h.sib.Work = initWide(); return initRecords{h.child, h.sib} }, full, nil},
@@ -1460,7 +1480,37 @@ func initGuard(t *testing.T) {
 			})
 		})
 	}
+	initTwoGuards(t)
 	initRefusedBeforeWait(t)
+}
+
+// initTwoGuards releases two independent guards one after the other. The call waits until the last release.
+func initTwoGuards(t *testing.T) {
+	for name, received := range map[string]initRecords{"empty": nil, "child": {initSet().child}} {
+		t.Run("two-guards-"+name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				u := initNew(t, initLimits(), received...)
+				first, last := initHeld(t, u.owner), initHeld(t, u.owner)
+				defer u.leave(last)
+				defer u.leave(first)
+				before, result := hcInnerOf(u.owner), u.start()
+				synctest.Wait()
+				cxEqual(t, "returned while two guards were held", len(result), 0)
+				hcRefused(t, "inventory under two guards", u.inventory(t), consensus.HeaderCandidateIncompleteV1, 1)
+				cxEqual(t, "owner unchanged under two guards", hcInnerOf(u.owner), before)
+				first()
+				synctest.Wait()
+				cxEqual(t, "returned while the last guard was held", len(result), 0)
+				hcRefused(t, "inventory under the last guard", u.inventory(t), consensus.HeaderCandidateIncompleteV1, 1)
+				before.guards = 1
+				cxEqual(t, "owner unchanged under the last guard", hcInnerOf(u.owner), before)
+				last()
+				synctest.Wait()
+				cxEqual(t, "returned after the last release", len(result), 1)
+				u.admitted(t, <-result, uint64(180*len(received)), received...)
+			})
+		})
+	}
 }
 
 // initRefusedBeforeWait holds a guard that the refusals do not wait for.
@@ -1691,6 +1741,9 @@ func initClosingOnce(t *testing.T, point string, yields int, finished bool, rece
 		start()
 	}
 	got := u.call()
+	if point == "in-currency-call" {
+		cxEqual(t, "currency calls that start the close", u.source.calls, 1)
+	}
 	hcWithin(t, "close", func() { <-closed })
 	if finished || got.decision.Outcome != HeaderContextOK148V1 {
 		initWant{outcome: 2, candidate: 1}.check(t, got)
@@ -1753,10 +1806,11 @@ func initUnwind(t *testing.T) {
 	}
 }
 
-// initRetention funds exactly one record of unit work: 252 fixed bytes and one Work byte.
+// initRetention funds exactly one record of unit work: 252 fixed bytes and one Work byte. The snapshot ceiling of that
+// owner is the inventory of the record and below the retained bytes.
 func initRetention(t *testing.T) {
 	limits := initLimits()
-	limits.MaxRetainedBytes = 253
+	limits.MaxRetainedBytes, limits.MaxSnapshotBytes = 253, 180
 	u := initNew(t, limits, initSet().root)
 	u.admitted(t, u.call(), 180, initSet().root)
 	for name, received := range map[string]initRecords{"empty": nil, "child": {initSet().child}} {
