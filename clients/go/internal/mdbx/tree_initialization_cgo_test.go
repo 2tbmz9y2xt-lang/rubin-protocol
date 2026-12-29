@@ -160,13 +160,19 @@ func initPair(rows []initRow, prepaid uint64) TreePairV1 {
 // to the exact-empty store.
 func initGenericRun(t *testing.T, s *Store, o *OperationReservationOwner, rows []initRow) tsResult {
 	t.Helper()
+	return initGenericFunded(t, s, o, rows, initGrant, initPrepaid)
+}
+
+// initGenericFunded is initGenericRun with the given held grant and declared prepaid bytes.
+func initGenericFunded(t *testing.T, s *Store, o *OperationReservationOwner, rows []initRow, grant, prepaid uint64) tsResult {
+	t.Helper()
 	var r tsResult
 	calls := 0
 	mustEnvironment(t, o.WithOperation(LaneOperation, func(a *OperationAccount) error {
-		return a.WithReservation(initGrant, func() error {
+		return a.WithReservation(grant, func() error {
 			r = tsInvoke(s, a, func(*Reader) (TreeOperationV1, error) {
 				calls++
-				return TreeOperationV1{Pair: initPair(rows, initPrepaid)}, nil
+				return TreeOperationV1{Pair: initPair(rows, prepaid)}, nil
 			})
 			return nil
 		})
@@ -344,16 +350,19 @@ func initFirstUse(t *testing.T, first byte, profile StorageProfileV1) {
 	initReopened(t, s, path, id, rows)
 }
 
+// initGenericPair commits the same Pair through the generic entry, first funded like an initialization, then by the engine alone.
 func initGenericPair(t *testing.T) {
-	s, path, id := initStore(t, 7)
-	rows := initRows(t, id, StorageProfilePrunedV1)
-	o := reservationOwner(t, specRMin)
-	r := initGenericRun(t, s, o, rows)
-	r.tuple(t, CommitTruthNew, 3, -1)
-	mustEnvironment(t, r.err)
-	initFirstView(t, s, false)
-	initReleased(t, o)
-	initReopened(t, s, path, id, rows)
+	for _, funding := range []struct{ grant, prepaid uint64 }{{initGrant, initPrepaid}, {0, 0}} {
+		s, path, id := initStore(t, 7)
+		rows := initRows(t, id, StorageProfilePrunedV1)
+		o := reservationOwner(t, specRMin)
+		r := initGenericFunded(t, s, o, rows, funding.grant, funding.prepaid)
+		r.tuple(t, CommitTruthNew, 3, -1)
+		mustEnvironment(t, r.err)
+		initFirstView(t, s, false)
+		initReleased(t, o)
+		initReopened(t, s, path, id, rows)
+	}
 }
 
 type (
@@ -657,9 +666,9 @@ type initExit struct {
 
 func initJoin(run func() initResult) initExit { return initJoinWithin(time.Minute, run) }
 
-// initJoinWithin runs one initialization on its own goroutine and waits for its end. Past the bound a timer goroutine ends the
-// whole process: no deferred call or cleanup of the waiting test runs, so the Store, its account, the armed fixture and the
-// environment stay as they are for the running call.
+// initJoinWithin runs one initialization on its own goroutine and waits for its end or the bound, whichever the one select
+// takes. Past the bound another goroutine ends the whole process while the waiting test stays parked: no deferred call or
+// cleanup of that test runs, so the Store, its account, the armed fixture and the environment stay as they are for the call.
 func initJoinWithin(bound time.Duration, run func() initResult) initExit {
 	done := make(chan initExit, 1)
 	go func() {
@@ -671,13 +680,17 @@ func initJoinWithin(bound time.Duration, run func() initResult) initExit {
 		exit.result = run()
 		exit.returned = true
 	}()
-	watchdog := time.AfterFunc(bound, func() { panic("initialization did not end within its bound") })
-	defer watchdog.Stop()
-	return <-done
+	select {
+	case exit := <-done:
+		return exit
+	case <-time.After(bound):
+	}
+	go func() { panic("initialization did not end within its bound") }()
+	select {}
 }
 
 // initJoinTimeout requires in a child process that a run past its bound ends the process before the cleanup of its test. A
-// child that its watchdog does not end stops at its own test timeout, then at the command deadline.
+// child that its bound does not end stops at its own test timeout, then at the command deadline.
 func initJoinTimeout(t *testing.T) {
 	const child, released = "RUBIN_TEST_INITIAL_JOIN", "cleanup beside the running call"
 	if os.Getenv(child) == "1" {
@@ -691,6 +704,6 @@ func initJoinTimeout(t *testing.T) {
 	cmd.Env = append(os.Environ(), child+"=1")
 	out, err := cmd.CombinedOutput()
 	if err == nil || !bytes.Contains(out, []byte("initialization did not end within its bound")) || bytes.Contains(out, []byte(released)) {
-		t.Fatalf("overdue run ended with %v, want the watchdog and no cleanup\n%s", err, out)
+		t.Fatalf("overdue run ended with %v, want the bound and no cleanup\n%s", err, out)
 	}
 }

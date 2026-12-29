@@ -3590,16 +3590,34 @@ func protectedReach(target ast.Expr, fields ...string) bool {
 	}
 }
 
-// protectedWrite reports whether target is a protected Store or Reader field or a part of one.
-func protectedWrite(target ast.Expr) bool {
+// protectedField reports whether target has the name of a protected Store or Reader field or is a part of such a field. It
+// knows a field by its name alone, so a field of the same name in a copy or in another struct counts too.
+func protectedField(target ast.Expr) bool {
 	return protectedReach(target, "state", "config", "dbis", "terminalTruth", "canonicalOwnerVerified", "ownerVerified", "format", "databaseID", "treeConfig")
 }
 
-// protectedAddress reports whether node takes the address of a permission, format, identity or tree configuration field or
-// of a part of one. Slicing a protected array is not reported, because a read has the same form.
+// protectedAddress reports whether node takes the address of a protected field or of a part of one.
 func protectedAddress(node ast.Node) bool {
 	address, ok := node.(*ast.UnaryExpr)
-	return ok && address.Op == token.AND && protectedReach(address.X, "canonicalOwnerVerified", "ownerVerified", "format", "databaseID", "treeConfig")
+	return ok && address.Op == token.AND && protectedField(address.X)
+}
+
+// protectedSlice reports whether node slices a protected field. A slice is listed and not judged: a read and a route to a
+// later write have the same form.
+func protectedSlice(node ast.Node) bool {
+	slice, ok := node.(*ast.SliceExpr)
+	return ok && protectedField(slice.X)
+}
+
+// protectedSlices lists filename:declaration:text for the slices of protected fields in file, in source order.
+func protectedSlices(fset *token.FileSet, filename string, file *ast.File, source []byte) []string {
+	var found []string
+	visitDeclarations(file, func(fn *ast.FuncDecl, node ast.Node) {
+		if protectedSlice(node) {
+			found = append(found, filename+":"+fn.Name.Name+":"+string(source[fset.Position(node.Pos()).Offset:fset.Position(node.End()).Offset]))
+		}
+	})
+	return found
 }
 
 // compositeShape follows package type names, parentheses and pointers to Store, Reader or a type that is no package type name.
@@ -3681,10 +3699,10 @@ func protectedStoreWrite(proof assignmentTypeProof, fn *ast.FuncDecl, node ast.N
 	case *ast.RangeStmt:
 		targets = []ast.Expr{value.Key, value.Value}
 	case *ast.IncDecStmt:
-		return protectedWrite(value.X)
+		return protectedField(value.X)
 	}
 	return slices.ContainsFunc(targets, func(target ast.Expr) bool {
-		return protectedWholePointerWrite(proof, fn, target) || protectedWrite(target)
+		return protectedWholePointerWrite(proof, fn, target) || protectedField(target)
 	})
 }
 
@@ -4374,10 +4392,15 @@ func TestNoPackageLocalEnvironmentEntrypointCaller(t *testing.T) {
 	if strings.Join(storeWrites, "|") != strings.Join(wantStoreWrites, "|") || strings.Join(packageStoreWriteOwners, "|") != strings.Join(wantStoreOwners, "|") {
 		t.Fatalf("Store publication/clear ownership drifted: %v / %v", storeWrites, packageStoreWriteOwners)
 	}
-	var entryUses []string
+	var entryUses, fieldSlices []string
 	for _, filename := range names {
+		fieldSlices = append(fieldSlices, protectedSlices(fset, filename, files[filename], sources[filename])...)
 		entryUses = append(entryUses, treeEntryUses(filename, files[filename])...)
 	}
+	wantFieldSlices := []string{
+		"tree_image_retry_chunk_cgo.go:checkRetryIdentityV1:e.store.databaseID[:]",
+	}
+	require(slices.Equal(fieldSlices, wantFieldSlices), "slices of protected fields drifted: %v", fieldSlices)
 	wantEntryUses := []string{
 		"tree_compose_cgo.go:package:exactEmpty", "tree_compose_cgo.go:snapshotMatchV1:exactEmpty", "tree_compose_cgo.go:pairVerdictV1:exactEmpty",
 		"tree_image_cgo.go:UpdateImageV1:treeEntryGateV1",
@@ -4438,6 +4461,8 @@ func initPartialWriteCases() []initWriteCase {
 		{"slice index inside a parenthesized field", in(`(x.databaseID)[1:][0] = 1`), true},
 		{"range clause inside a field", in(`for x.dbis[0] = range 3 {}`), true},
 		{"index by a protected field", in(`y := []int{0}; y[x.format] = 1`), false},
+		{"same field name in another struct", `type Copy struct { databaseID [32]byte }; func f(c *Copy) { c.databaseID = [32]byte{} }`, true},
+		{"scalar helper beside a field address", `var set = func(n *uint32) { *n = 1 }; func f(x *Store) { set(&x.config.PageSize) }`, false},
 		{"package literal scalar parameter", `var set = func(n *uint64) { *n = 1 }`, false},
 		{"nested package literal scalar parameters", `var set = func(n *uint64) { func(m *uint64) { *n, *m = 1, 2 }(n) }`, false},
 		{"package literal whole Store", `var set = func(x *Store) { *x = Store{} }`, true},
@@ -4463,30 +4488,40 @@ func TestTreeInitialPairV1CompositeCensus(t *testing.T) {
 	for _, row := range []struct {
 		name, source string
 		want         []string
-		address      bool
+		reach        string // address or slice of a protected field
 	}{
-		{"named type", `var x = Store{canonicalOwnerVerified: true}`, []string{store}, false},
-		{"alias", `type Alias = Store; var x = &Alias{canonicalOwnerVerified: true}`, []string{store}, false},
-		{"omitted pointer element", `var x = []*Store{{canonicalOwnerVerified: true}}`, []string{store}, false},
-		{"omitted array element", `var x = [...]Reader{1: {ownerVerified: true}}`, []string{reader}, false},
-		{"omitted map key and value", `var x = map[Reader]Store{{ownerVerified: true}: {canonicalOwnerVerified: true}}`, []string{reader, store}, false},
-		{"omitted nested element of a named type", `type Rows [][]*Store; var x = Rows{{{canonicalOwnerVerified: true}}}`, []string{store}, false},
-		{"omitted element without members", `var x = []Store{{}}`, nil, false},
-		{"omitted element of another type", `type Row struct { store *Store }; var x = []Row{{store: nil}}`, nil, false},
-		{"Store permission address", `func f(x *Store) *bool { return &x.canonicalOwnerVerified }`, nil, true},
-		{"Reader permission address", `func f(r *Reader) *bool { return &(r.ownerVerified) }`, nil, true},
-		{"address of an identity byte", `func f(x *Store) *byte { return &x.databaseID[0] }`, nil, true},
-		{"address of a configuration part", `func f(r *Reader) *uint32 { return &(r.treeConfig).PageSize }`, nil, true},
-		{"slice of the identity", `func f(x *Store) []byte { return x.databaseID[:] }`, nil, false},
-		{"address indexed by the format", `func f(x *Store, y []byte) *byte { return &y[x.format] }`, nil, false},
-		{"address of another field", `func f(x *Store) *bool { return &x.other }`, nil, false},
+		{"named type", `var x = Store{canonicalOwnerVerified: true}`, []string{store}, ""},
+		{"alias", `type Alias = Store; var x = &Alias{canonicalOwnerVerified: true}`, []string{store}, ""},
+		{"omitted pointer element", `var x = []*Store{{canonicalOwnerVerified: true}}`, []string{store}, ""},
+		{"omitted array element", `var x = [...]Reader{1: {ownerVerified: true}}`, []string{reader}, ""},
+		{"omitted map key and value", `var x = map[Reader]Store{{ownerVerified: true}: {canonicalOwnerVerified: true}}`, []string{reader, store}, ""},
+		{"omitted nested element of a named type", `type Rows [][]*Store; var x = Rows{{{canonicalOwnerVerified: true}}}`, []string{store}, ""},
+		{"omitted element without members", `var x = []Store{{}}`, nil, ""},
+		{"omitted element of another type", `type Row struct { store *Store }; var x = []Row{{store: nil}}`, nil, ""},
+		{"Store permission address", `func f(x *Store) *bool { return &x.canonicalOwnerVerified }`, nil, "address"},
+		{"Reader permission address", `func f(r *Reader) *bool { return &(r.ownerVerified) }`, nil, "address"},
+		{"address of an identity byte", `func f(x *Store) *byte { return &x.databaseID[0] }`, nil, "address"},
+		{"address of a configuration part", `func f(r *Reader) *uint32 { return &(r.treeConfig).PageSize }`, nil, "address"},
+		{"address of a configuration field", `var set = func(n *uint32) { *n = 1 }; func f(x *Store) { set(&x.config.PageSize) }`, nil, "address"},
+		{"slice of the identity", `func f(x *Store) { id := x.databaseID[:]; id[0] = 1 }`, nil, "slice"},
+		{"slice of another field", `func f(x *Store) []byte { return x.rows[:] }`, nil, ""},
+		{"address indexed by the format", `func f(x *Store, y []byte) *byte { return &y[x.format] }`, nil, ""},
+		{"address of another field", `func f(x *Store) *bool { return &x.other }`, nil, ""},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			file, address := initCensusSource(t, row.source), false
+			file, reach := initCensusSource(t, row.source), ""
 			got := protectedComposites(packageTypeProofs(map[string]*ast.File{"guard.go": file}), file)
-			ast.Inspect(file, func(node ast.Node) bool { address = address || protectedAddress(node); return true })
-			if !slices.Equal(got, row.want) || address != row.address {
-				t.Fatalf("composites=%v address=%v, want %v/%v", got, address, row.want, row.address)
+			ast.Inspect(file, func(node ast.Node) bool {
+				if protectedAddress(node) {
+					reach += "address"
+				}
+				if protectedSlice(node) {
+					reach += "slice"
+				}
+				return true
+			})
+			if !slices.Equal(got, row.want) || reach != row.reach {
+				t.Fatalf("composites=%v reach=%q, want %v/%q", got, reach, row.want, row.reach)
 			}
 		})
 	}

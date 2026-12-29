@@ -856,18 +856,33 @@ func initChangedControl(mode uint32) initFault {
 	}
 }
 
-// initUnappliedNoise adds the unnamed row to one table after a commit attempt that applied nothing.
-func initUnappliedNoise(rank uint8) initFault {
+// initCrossedChange sets one row after a commit attempt, applied in mode 3 and without effect in mode 7.
+func initCrossedChange(mode uint32, rank uint8, key, value []byte) initFault {
 	return func(s, _ *Store, run func()) (fixtureLargeEvidence, error) {
-		return initChanged(s, rank, initNoise(), []byte{0x7f}, func() (fixtureLargeEvidence, error) {
-			return fixtureLargeFault(s, 7, rank, initNoise(), run)
+		return initChanged(s, rank, key, value, func() (fixtureLargeEvidence, error) {
+			return fixtureLargeFault(s, mode, rank, key, run)
 		})
 	}
 }
 
+// initSeedNoise commits count unnamed meta rows while the Store operation that runs qualify is still open.
+func initSeedNoise(s *Store, count int) error {
+	target := &Store{env: s.env, dbis: s.dbis}
+	for i := range count {
+		err := fixtureSeedPrefixRawRow(target, TreeSchemaV1DBIs()[0], append(initNoise(), byte(i)), []byte{0x7f})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// initLagCounter is the key of the LAG counter row.
+func initLagCounter() []byte { return []byte{0x10, 0, 0, 0, 0, 0, 0, 0, 2} }
+
 // initDeletedCounter deletes the LAG counter after an applied commit, then fails the strict read of the last catalog name.
 func initDeletedCounter(s, main *Store, run func()) (fixtureLargeEvidence, error) {
-	return initChanged(s, 0, []byte{0x10, 0, 0, 0, 0, 0, 0, 0, 2}, nil, func() (fixtureLargeEvidence, error) {
+	return initChanged(s, 0, initLagCounter(), nil, func() (fixtureLargeEvidence, error) {
 		return fixtureLargeFault(main, 8, 0, initLastName(), run)
 	})
 }
@@ -909,21 +924,26 @@ type initWriterRow struct {
 	stage    UpdateStage
 	mismatch string // diagnostic of a measured difference; empty for the failed catalog read
 	writes   uint64
-	durable  bool // the changed row is committed before the writer begins
+	gets     uint32 // failed catalog reads
+	drift    uint32 // rows changed by the fault
+	durable  bool   // the changed or added rows are committed before the writer begins
+	added    int    // unnamed meta rows that qualify commits
 }
 
 func initWriterImage(t *testing.T) {
 	const before, final = "OLD/write snapshot mismatch", "final update image mismatch"
 	rows := []initWriterRow{
-		{"before-write/catalog-read", initNameFault(34), 1, "", 0, false},
-		{"after-write/catalog-read", initLateNameFault, 2, "", 5, false},
-		{"before-write/changed-control", initChangedControl(14), 1, before, 0, true},
-		{"after-write/changed-control", initChangedControl(13), 2, final, 5, false},
+		{"before-write/catalog-read", initNameFault(34), 1, "", 0, 1, 0, false, 0},
+		{"after-write/catalog-read", initLateNameFault, 2, "", 5, 1, 0, false, 0},
+		{"before-write/changed-control", initChangedControl(14), 1, before, 0, 0, 1, true, 0},
+		{"after-write/changed-control", initChangedControl(13), 2, final, 5, 0, 1, false, 0},
+		// Three controls and five added rows have the row count of the finished pair. The armed key is not read.
+		{"before-write/added-rows", initNoiseFault(34, initMain), 1, before, 0, 0, 0, true, 5},
 	}
 	for rank := range initMain + 1 {
 		rows = append(rows,
-			initWriterRow{"before-write/" + initTable(rank), initNoiseFault(14, rank), 1, before, 0, true},
-			initWriterRow{"after-write/" + initTable(rank), initNoiseFault(13, rank), 2, final, 5, false})
+			initWriterRow{"before-write/" + initTable(rank), initNoiseFault(14, rank), 1, before, 0, 0, 1, true, 0},
+			initWriterRow{"after-write/" + initTable(rank), initNoiseFault(13, rank), 2, final, 5, 0, 1, false, 0})
 	}
 	for _, row := range rows {
 		for _, next := range []string{initNextView, initNextUpdate} {
@@ -935,15 +955,13 @@ func initWriterImage(t *testing.T) {
 func initWriterImageCase(t *testing.T, row initWriterRow, next string) {
 	s, path, id := initStore(t, 7)
 	o := reservationOwner(t, specRMin)
-	q := &initQualifier{owner: o}
+	q := &initQualifier{owner: o, act: func(*Reader) error { return initSeedNoise(s, row.added) }}
 	var r initResult
 	got := initFaulted(t, s, o, row.fault, func() { r = initRun(t, s, o, 0, 1, q.run) })
 	r.require(t, CommitTruthOld, row.stage, true)
-	gets, drift := uint32(0), uint32(1)
 	if row.mismatch != "" {
 		treeNativeError(t, r.err, operationUpdate, EngineStateMismatch, -30779, row.mismatch, nil)
 	} else {
-		gets, drift = 1, 0
 		treeNativeError(t, r.err, operationUpdate, EngineIO, 5, "error 5", nil)
 	}
 	initTerminalNext(t, s, o, next, CommitTruthOld, r.err)
@@ -951,7 +969,7 @@ func initWriterImageCase(t *testing.T, row initWriterRow, next string) {
 		t.Fatal("refused writer verified the handle")
 	}
 	initNative(t, got.SelectedDamageEvidence, got.err, 1, 0, 0)
-	got.requireFault(t, row.writes, gets, 0, drift)
+	got.requireFault(t, row.writes, row.gets, 0, row.drift)
 	q.requireOnce(t, 0)
 	initReleased(t, o)
 	if !row.durable {
@@ -970,6 +988,8 @@ type initStrictRow struct {
 // initStrictImage crosses a commit and changes the durable image or fails a catalog read before the strict comparison.
 func initStrictImage(t *testing.T) {
 	rows := []initStrictRow{
+		{"applied/changed-counter", initCrossedChange(3, 0, initLagCounter(), append(make([]byte, 15), 1)), false, 22, 0, 1},
+		{"unapplied/changed-control", initCrossedChange(7, 0, []byte{3}, bytes.Repeat([]byte{0x5a}, 32)), false, 22, 0, 1},
 		{"applied/" + initTable(initMain), initNoiseFault(6, initMain), false, 22, 0, 1},
 		{"applied/catalog-read", initNameFault(8), true, 21, 1, 0},
 		{"applied/catalog-read-without-counter", initDeletedCounter, true, 21, 1, 1},
@@ -978,7 +998,7 @@ func initStrictImage(t *testing.T) {
 		rows = append(rows, initStrictRow{"applied/" + initTable(rank), initNoiseFault(3, rank), false, 22, 0, 1})
 	}
 	for _, rank := range []uint8{0, 2, 8} {
-		rows = append(rows, initStrictRow{"unapplied/" + initTable(rank), initUnappliedNoise(rank), false, 22, 0, 1})
+		rows = append(rows, initStrictRow{"unapplied/" + initTable(rank), initCrossedChange(7, rank, initNoise(), []byte{0x7f}), false, 22, 0, 1})
 	}
 	for _, row := range rows {
 		for _, next := range []string{initNextView, initNextUpdate} {
