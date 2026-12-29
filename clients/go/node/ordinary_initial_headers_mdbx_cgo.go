@@ -14,13 +14,15 @@ import (
 // initialWorkBytes148 is the width of a cumulative chainwork value, 320 bits (RUBIN_COMPACT_BLOCKS.md Section 1.2).
 const initialWorkBytes148 = 40
 
-// initialHeaderCurrency148 answers for one captured observation whether it is still its source's current one.
+// initialHeaderCurrency148 is the source of a read. CurrentV1 answers true only while no later revision of the source
+// exists and the source ID, the completeness and the ordered records of the handed observation are the source's complete
+// state. It compares the count first and then at most its own records, Work by value.
 type initialHeaderCurrency148 interface {
-	CurrentV1() (bool, error)
+	CurrentV1(observation *initialHeaderObservation148) (bool, error)
 }
 
 // initialHeaderObservation148 is one read of one received-header source. complete distinguishes a positively empty
-// set from missing evidence, and producer is the currency of exactly this read. received lists parents first.
+// set from missing evidence, and producer is the source that answers for this observation. received lists parents first.
 type initialHeaderObservation148 struct {
 	source   [32]byte
 	complete bool
@@ -37,9 +39,9 @@ type initialHeaderProtection148 struct {
 
 // initialHeaders148 is the input of one establishment. readErr is the failure of the source read, genesis the
 // qualified publication with its identity, and provenance the protected tag of that publication. The caller keeps the
-// observation, its records, their Work values and the published bytes unchanged until the call returns. Records, Work
-// values and published bytes are read only after the currency call. An accepted record is kept as a value with its own
-// copy of Work.
+// observation, its records, their Work values and the published bytes unchanged until the call returns. The entry reads
+// records, Work values and published bytes only after the currency call. An accepted record is kept as a value with its
+// own copy of Work.
 type initialHeaders148 struct {
 	readErr     error
 	observation *initialHeaderObservation148
@@ -50,11 +52,11 @@ type initialHeaders148 struct {
 
 // establishInitialHeaders148 establishes a fresh owner from the complete received set: empty, the published genesis
 // header, one direct child of it, or both (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8). It refuses in the order owner,
-// evidence, binding, currency, identity, publication, record rules, attachment, parents, shape, Work width, context,
-// facts and ceilings, with the zero publication and no change of the owner. Noneligible means that the complete set
-// needs full selection. A failed check of a received child keeps the header context decision and names no peer. The
-// call waits for the guards of this owner, so its own goroutine holds none. The currency call runs at most once,
-// without the owner mutex or a guard.
+// evidence, binding, currency, identity, publication, source ID, record count, record rules, attachment, parents, shape,
+// Work width, context, facts and ceilings, with the zero publication and no change of the owner. Noneligible means that
+// the complete set needs full selection. A header rule that a received record fails returns Inconsistent without a
+// mismatch number, because the record comes from this node's own source. The call waits for the guards of this owner, so
+// its own goroutine holds none. The currency call runs at most once, without the owner mutex or a guard.
 func (o *HeaderCandidateOwner148V1) establishInitialHeaders148(in initialHeaders148) (HeaderCandidatePublication148V1, HeaderContextDecision148V1) {
 	if d := o.checkInitialOwner148(); d.Outcome != HeaderContextOK148V1 {
 		return HeaderCandidatePublication148V1{}, d
@@ -66,7 +68,7 @@ func (o *HeaderCandidateOwner148V1) establishInitialHeaders148(in initialHeaders
 		return HeaderCandidatePublication148V1{}, hctxDecision(HeaderContextInconsistent148V1)
 	}
 	observed := *in.observation
-	current, cause := observed.producer.CurrentV1()
+	current, cause := observed.producer.CurrentV1(in.observation)
 	if len(observed.received) == 0 {
 		return o.establishInitialEmpty148(in, observed.source, current, cause)
 	}
@@ -180,11 +182,15 @@ func (o *HeaderCandidateOwner148V1) establishInitialReceived148(in initialHeader
 	return o.apply(&plan), HeaderContextDecision148V1{}
 }
 
-// planInitialReceived148 applies the owner's record and conflict rules, qualifies the set against the published
-// genesis in place of the received-parent rule, and reserves the publication; mu is held.
+// planInitialReceived148 refuses a zero source ID and then a set above the record limit, which is a local ceiling. It
+// applies the owner's record and conflict rules, qualifies the set against the published genesis in place of the
+// received-parent rule, and reserves the publication; mu is held.
 func (o *HeaderCandidateOwner148V1) planInitialReceived148(in initialHeaders148, observed initialHeaderObservation148) (hcPlan, HeaderContextDecision148V1) {
-	if hcTooLong(o.limits.MaxTransitionHeaders, uint64(len(observed.received)), 0) || observed.source == ([32]byte{}) {
+	if observed.source == ([32]byte{}) {
 		return hcPlan{}, hctxCandidate(HeaderCandidateInvalid148V1)
+	}
+	if hcTooLong(o.limits.MaxTransitionHeaders, uint64(len(observed.received)), 0) {
+		return hcPlan{}, hctxDecision(HeaderContextCapacity148V1)
 	}
 	x := &hcTx{o: o, t: HeaderCandidateTransition148V1{NewSource: observed.source, Additions: observed.received}, est: true}
 	if out := initialSteps148(x.shape, x.stale, x.conflicts); out != HeaderCandidateOK148V1 {
@@ -259,7 +265,8 @@ func (in *initialHeaders148) genesisHeader148() [148]byte {
 }
 
 // checkInitialFacts148 derives each record from the published genesis and compares the received facts only after every
-// derivation succeeded. A record above the genesis is its direct child here.
+// derivation succeeded. A record above the genesis is its direct child here. A header rule that it fails is a fault of
+// the stored record and not of an incoming one.
 func (in *initialHeaders148) checkInitialFacts148(adds []HeaderCandidateRecord148V1) HeaderContextDecision148V1 {
 	view := HeaderContextView148V1{Network: in.genesis.ChainID, Genesis: in.genesis.GenesisHash}
 	if _, d := hctxSeedShape(view, in.genesisHeader148(), in.provenance); d.Outcome != HeaderContextOK148V1 {
@@ -271,6 +278,9 @@ func (in *initialHeaders148) checkInitialFacts148(adds []HeaderCandidateRecord14
 		derived := genesis
 		if adds[i].Parent != ([32]byte{}) {
 			child, d := hctxExtend(genesis, adds[i].Raw, in.provenance, initialWorkBytes148)
+			if d.Outcome == HeaderContextIncomingMismatch148V1 {
+				d = hctxDecision(HeaderContextInconsistent148V1)
+			}
 			if d.Outcome != HeaderContextOK148V1 {
 				return d
 			}
