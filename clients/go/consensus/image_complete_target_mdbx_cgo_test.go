@@ -24,25 +24,26 @@ var (
 
 type targetTestRun struct {
 	context.Context
-	t             *testing.T
-	parentCtx     context.Context
-	cancel        context.CancelFunc
-	ctxErr        error
-	facts         []ImageCompleteHeaderFactV1
-	maxHeight     uint64
-	grant         *ImageCompleteHistoryGrantV1
-	alias         ImageCompleteHistoryGrantV1
-	now           time.Time
-	deadline      time.Time
-	incarnation   uint64
-	revoked       bool
-	lookups       []uint64
-	spentAtLookup []historyBudget
-	calls         []string
-	onLookup      func(height uint64, fact *ImageCompleteHeaderFactV1) error
-	onGuard       func()
-	onIncarnation func()
-	onClock       func()
+	t               *testing.T
+	parentCtx       context.Context
+	cancel          context.CancelFunc
+	ctxErr          error
+	facts           []ImageCompleteHeaderFactV1
+	maxHeight       uint64
+	grant           *ImageCompleteHistoryGrantV1
+	alias           ImageCompleteHistoryGrantV1
+	now             time.Time
+	deadline        time.Time
+	incarnation     uint64
+	revoked         bool
+	returnFactOnErr bool
+	lookups         []uint64
+	spentAtLookup   []historyBudget
+	calls           []string
+	onLookup        func(height uint64, fact *ImageCompleteHeaderFactV1) error
+	onGuard         func()
+	onIncarnation   func()
+	onClock         func()
 }
 
 func targetOneLookupCost() historyBudget {
@@ -136,6 +137,9 @@ func (r *targetTestRun) QualifiedHeaderAtV1(height uint64) (ImageCompleteHeaderF
 	fact := r.facts[height]
 	if r.onLookup != nil {
 		if err := r.onLookup(height, &fact); err != nil {
+			if r.returnFactOnErr {
+				return fact, err
+			}
 			return ImageCompleteHeaderFactV1{}, err
 		}
 	}
@@ -156,6 +160,7 @@ func (r *targetTestRun) restore(incarnation uint64) {
 	r.t.Cleanup(r.cancel)
 	r.ctxErr = nil
 	r.revoked = false
+	r.returnFactOnErr = false
 	r.incarnation = incarnation
 	r.now = historyNow
 	r.onLookup = nil
@@ -1448,40 +1453,51 @@ func targetWrongTargetRecord(base imageCompleteTargetRecord) imageCompleteTarget
 
 func testTargetSourceErrors(t *testing.T, w *historyTestWorld) {
 	t.Helper()
-	t.Run("base_binding_720", func(t *testing.T) {
-		path, rec, _ := targetFixtureForPin(t, w, 15_000)
-		stored := targetWrongTargetRecord(rec)
-		wantErr := fmt.Errorf("source lookup at 720: %w", io.ErrUnexpectedEOF)
-		r := newTargetTestRun(t, w.facts, path.record.targetHeight, historyGenerousBudget())
-		r.onLookup = func(h uint64, _ *ImageCompleteHeaderFactV1) error {
-			if h == 720 {
-				return wantErr
+	for _, tc := range []struct {
+		name       string
+		returnFact bool
+	}{
+		{"base_binding_720", false},
+		{"base_binding_720_with_populated_fact", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path, rec, _ := targetFixtureForPin(t, w, 15_000)
+			stored := targetWrongTargetRecord(rec)
+			wantErr := fmt.Errorf("source lookup at 720: %w", io.ErrUnexpectedEOF)
+			r := newTargetTestRun(t, w.facts, path.record.targetHeight, historyGenerousBudget())
+			r.returnFactOnErr = tc.returnFact
+			r.onLookup = func(h uint64, _ *ImageCompleteHeaderFactV1) error {
+				if h == 720 {
+					return wantErr
+				}
+				return nil
 			}
-			return nil
-		}
-		before := r.alias.Spent()
-		attempt, res := bindImageCompleteTargetBase(r, path, path.record.baseHeight, r, r.incarnation, r.grant)
-		logicalMDBXAssert(t, slices.Equal(r.lookups, []uint64{720}), "base error lookups = %v, want [720]", r.lookups)
-		logicalMDBXAssert(t, attempt == nil && res.verdict == imageCompleteTargetRefused && res.fromSource, "base error result = %+v", res)
-		logicalMDBXAssert(t, any(res.cause) == any(wantErr) && errors.Is(res.cause, io.ErrUnexpectedEOF), "base error cause = %v, want %v", res.cause, wantErr)
-		logicalMDBXAssert(t, len(r.calls) > 0 && r.calls[len(r.calls)-1] == "lookup:720", "poll followed failed base lookup: %v", r.calls)
-		assertTargetBalanceDelta(t, r.alias, before, targetPart1Cost)
-		assertTargetLookupPreDebits(t, r.spentAtLookup, before, 1)
-		r.restore(r.incarnation)
-		attempt = bindTargetBaseline(t, r, path)
-		assertTargetUnobstructedRepeat(t, r, attempt, stored, []uint64{15_000, 15_839, 15_840})
-	})
+			before := r.alias.Spent()
+			attempt, res := bindImageCompleteTargetBase(r, path, path.record.baseHeight, r, r.incarnation, r.grant)
+			logicalMDBXAssert(t, slices.Equal(r.lookups, []uint64{720}), "base error lookups = %v, want [720]", r.lookups)
+			logicalMDBXAssert(t, attempt == nil && res.verdict == imageCompleteTargetRefused && res.fromSource, "base error result = %+v", res)
+			logicalMDBXAssert(t, any(res.cause) == any(wantErr) && errors.Is(res.cause, io.ErrUnexpectedEOF), "base error cause = %v, want %v", res.cause, wantErr)
+			logicalMDBXAssert(t, len(r.calls) > 0 && r.calls[len(r.calls)-1] == "lookup:720", "poll followed failed base lookup: %v", r.calls)
+			assertTargetBalanceDelta(t, r.alias, before, targetPart1Cost)
+			assertTargetLookupPreDebits(t, r.spentAtLookup, before, 1)
+			r.restore(r.incarnation)
+			attempt = bindTargetBaseline(t, r, path)
+			assertTargetUnobstructedRepeat(t, r, attempt, stored, []uint64{15_000, 15_839, 15_840})
+		})
+	}
 	for _, tc := range []struct {
 		name        string
 		failAt      uint64
 		wantLookups []uint64
 		priorFull   uint64
 		directRef   bool
+		returnFact  bool
 	}{
-		{"lookup_15000", 15_000, []uint64{15_000}, 0, false},
-		{"lookup_15839", 15_839, []uint64{15_000, 15_839}, 1, false},
-		{"lookup_15840", 15_840, []uint64{15_000, 15_839, 15_840}, 2, false},
-		{"source_returns_refusal_type", 15_000, []uint64{15_000}, 0, true},
+		{"lookup_15000", 15_000, []uint64{15_000}, 0, false, false},
+		{"lookup_15839", 15_839, []uint64{15_000, 15_839}, 1, false, false},
+		{"lookup_15840", 15_840, []uint64{15_000, 15_839, 15_840}, 2, false, false},
+		{"lookup_15840_with_populated_fact", 15_840, []uint64{15_000, 15_839, 15_840}, 2, false, true},
+		{"source_returns_refusal_type", 15_000, []uint64{15_000}, 0, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path, rec, _ := targetFixtureForPin(t, w, 15_000)
@@ -1492,6 +1508,7 @@ func testTargetSourceErrors(t *testing.T, w *historyTestWorld) {
 			}
 			r := newTargetTestRun(t, w.facts, path.record.targetHeight, historyGenerousBudget())
 			attempt := bindTargetBaseline(t, r, path)
+			r.returnFactOnErr = tc.returnFact
 			r.onLookup = func(h uint64, _ *ImageCompleteHeaderFactV1) error {
 				if h == tc.failAt {
 					return wantErr
@@ -1572,6 +1589,31 @@ func testTargetPollDuringLookup(t *testing.T, w *historyTestWorld) {
 			assertTargetUnobstructedRepeat(t, r, attempt, stored, []uint64{100, 15_839, 15_840})
 		})
 	}
+	t.Run("guard_lost_before_part2_capacity", func(t *testing.T) {
+		path, rec, _ := targetFixtureForPin(t, w, 100)
+		stored := targetWrongTargetRecord(rec)
+		r := newTargetTestRun(t, w.facts, path.record.targetHeight, historyGenerousBudget())
+		attempt := bindTargetBaseline(t, r, path)
+		rem := targetLookupCosts(3)
+		rem.HashBytes--
+		r.setRemaining(rem)
+		r.onLookup = func(h uint64, _ *ImageCompleteHeaderFactV1) error {
+			if h == 15_840 {
+				r.revoked = true
+			}
+			return nil
+		}
+		before := r.alias.Spent()
+		res := attempt.compare(r, stored)
+		logicalMDBXAssert(t, slices.Equal(r.lookups, []uint64{100, 15_839, 15_840}), "guard lost before part2 lookups = %v", r.lookups)
+		logicalMDBXAssert(t, res.verdict == imageCompleteTargetRefused && !res.fromSource, "guard lost before part2 result = %+v, want refused", res)
+		assertHistoryRefusal(t, res.cause, imageHistoryStaleGuard, nil)
+		assertTargetBalanceDelta(t, r.alias, before, historySum(targetLookupCosts(2), targetPart1Cost))
+		assertTargetLookupPreDebits(t, r.spentAtLookup, before, 3)
+		funded := newTargetTestRun(t, w.facts, path.record.targetHeight, historyGenerousBudget())
+		fundedAttempt := bindTargetBaseline(t, funded, path)
+		assertTargetUnobstructedRepeat(t, funded, fundedAttempt, stored, []uint64{100, 15_839, 15_840})
+	})
 }
 
 func testTargetPollCallbackRechecks(t *testing.T, w *historyTestWorld) {
@@ -1840,6 +1882,88 @@ func testTargetGuardLostBeforeFirstLookup(t *testing.T, w *historyTestWorld) {
 		r.restore(startIncarnation)
 		assertTargetUnobstructedRepeat(t, r, attempt, stored, []uint64{100, 15_839, 15_840})
 	})
+	t.Run("guard_lost_before_part1_capacity", func(t *testing.T) {
+		path, rec, _ := targetFixtureForPin(t, w, 100)
+		stored := targetWrongTargetRecord(rec)
+		r := newTargetTestRun(t, w.facts, path.record.targetHeight, historyGenerousBudget())
+		attempt := bindTargetBaseline(t, r, path)
+		r.setRemaining(historyBudget{})
+		r.revoked = true
+		before := r.alias.Spent()
+		res := attempt.compare(r, stored)
+		logicalMDBXAssert(t, len(r.lookups) == 0, "guard lost before part1 lookups = %v, want empty", r.lookups)
+		logicalMDBXAssert(t, res.verdict == imageCompleteTargetRefused && !res.fromSource, "guard lost before part1 result = %+v, want refused", res)
+		assertHistoryRefusal(t, res.cause, imageHistoryStaleGuard, nil)
+		assertTargetBalanceDelta(t, r.alias, before, historyBudget{})
+		assertTargetLookupPreDebits(t, r.spentAtLookup, before, 0)
+		funded := newTargetTestRun(t, w.facts, path.record.targetHeight, historyGenerousBudget())
+		fundedAttempt := bindTargetBaseline(t, funded, path)
+		assertTargetUnobstructedRepeat(t, funded, fundedAttempt, stored, []uint64{100, 15_839, 15_840})
+	})
+	for _, tc := range []struct {
+		name        string
+		stored      func(imageCompleteTargetRecord) imageCompleteTargetRecord
+		wantVerdict imageCompleteTargetVerdict
+	}{
+		{
+			"identity_mismatch_without_poll_when_guard_lost",
+			func(rec imageCompleteTargetRecord) imageCompleteTargetRecord {
+				stored := targetWrongTargetRecord(rec)
+				stored.identity.lawPinDigest = targetFlipBit(stored.identity.lawPinDigest)
+				return stored
+			},
+			imageCompleteTargetLocal,
+		},
+		{
+			"exact_match_without_poll_when_guard_lost",
+			func(rec imageCompleteTargetRecord) imageCompleteTargetRecord { return rec },
+			imageCompleteTargetMatch,
+		},
+		{
+			"base_disproof_without_poll_when_guard_lost",
+			func(rec imageCompleteTargetRecord) imageCompleteTargetRecord {
+				rec.baseHeight = 721
+				return rec
+			},
+			imageCompleteTargetWrong,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path, rec, _ := targetFixtureForPin(t, w, 100)
+			stored := tc.stored(rec)
+			r := newTargetTestRun(t, w.facts, path.record.targetHeight, historyGenerousBudget())
+			attempt := bindTargetBaseline(t, r, path)
+			r.revoked = true
+			r.incarnation++
+			r.ctxErr = errHistoryCtx
+			r.cancel()
+			r.now = r.deadline
+			r.clearLog()
+			before := r.alias.Spent()
+			res := attempt.compare(r, stored)
+			logicalMDBXAssert(t, len(r.lookups) == 0 && len(r.calls) == 0, "zero-lookup compare lookups = %v, calls = %v, want empty", r.lookups, r.calls)
+			logicalMDBXAssert(t, res.verdict == tc.wantVerdict && res.cause == nil && !res.fromSource, "zero-lookup compare result = %+v, want verdict %d", res, tc.wantVerdict)
+			assertTargetBalanceDelta(t, r.alias, before, historyBudget{})
+			assertTargetLookupPreDebits(t, r.spentAtLookup, before, 0)
+		})
+	}
+	t.Run("expected_base_above_tip_without_poll_when_guard_lost", func(t *testing.T) {
+		path, _, _ := targetFixtureForPin(t, w, 100)
+		r := newTargetTestRun(t, w.facts, path.record.targetHeight, historyGenerousBudget())
+		startIncarnation := r.incarnation
+		r.revoked = true
+		r.incarnation++
+		r.ctxErr = errHistoryCtx
+		r.cancel()
+		r.now = r.deadline
+		r.clearLog()
+		before := r.alias.Spent()
+		attempt, res := bindImageCompleteTargetBase(r, path, 16_560, r, startIncarnation, r.grant)
+		logicalMDBXAssert(t, attempt == nil && len(r.lookups) == 0 && len(r.calls) == 0, "above-tip base binding lookups = %v, calls = %v, attempt = %v, want empty", r.lookups, r.calls, attempt != nil)
+		logicalMDBXAssert(t, res.verdict == imageCompleteTargetLocal && res.cause == nil && !res.fromSource, "above-tip base binding result = %+v, want local", res)
+		assertTargetBalanceDelta(t, r.alias, before, historyBudget{})
+		assertTargetLookupPreDebits(t, r.spentAtLookup, before, 0)
+	})
 }
 
 func testTargetBudgetShortfall(t *testing.T, w *historyTestWorld) {
@@ -2029,11 +2153,12 @@ func TestImageCompleteTargetPinAtPrevTip(t *testing.T) {
 	archiveExt := targetExtendFacts(t, archive.facts)
 	t.Run("pruned", func(t *testing.T) {
 		testTargetPrevTipProfileCases(t, pruned, prunedExt)
+		testTargetPrevTipEdgeCases(t, pruned, prunedExt)
 	})
 	t.Run("archive", func(t *testing.T) {
 		testTargetPrevTipProfileCases(t, archive, archiveExt)
+		testTargetPrevTipEdgeCases(t, archive, archiveExt)
 	})
-	testTargetPrevTipEdgeCases(t, pruned, prunedExt)
 	testTargetBaseNearTipPrevWork(t, pruned)
 	t.Run("stored_target_height_below_tip_disproves", func(t *testing.T) {
 		testTargetLowerStoredHeightDisproves(t, pruned, prunedExt)
