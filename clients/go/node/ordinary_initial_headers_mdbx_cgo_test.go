@@ -247,6 +247,14 @@ func (u *initUse) held(t *testing.T, label string) {
 	cxEqual(t, label, u.source.held == u.in.protection && !u.source.advance(nil), true)
 }
 
+// used requires that the source is still held after the last use of the result and advances once the protection has ended.
+func (u *initUse) used(t *testing.T) {
+	t.Helper()
+	u.held(t, "source held at the last use of the result")
+	u.source.held = nil
+	cxEqual(t, "source advanced after the protection", u.source.advance(nil), true)
+}
+
 // free requires that the call left the owner mutex free. The test uses it only while no goroutine works on the owner,
 // so a held mutex fails here instead of blocking the next access.
 func (u *initUse) free(t *testing.T) {
@@ -360,7 +368,20 @@ func initWorks(received initRecords) []string {
 	return works
 }
 
-// admitted checks the receipt, then the immediate inventory, then the retained source, records and counters.
+// initEstablished is the state of an owner that was established once with the set.
+func initEstablished(set initRecords) hcInner {
+	children := map[[32]byte]uint64{}
+	for i := range set {
+		children[set[i].Parent]++
+	}
+	return hcInner{
+		version: 2, tips: uint64(min(len(set), 1)), headers: len(set), members: initMembers(set), kids: hcCounts(children),
+		established: true, source: [32]byte{8},
+	}
+}
+
+// admitted checks the receipt, then the immediate inventory, then the retained source and records, the hold of the source
+// and the counters.
 func (u *initUse) admitted(t *testing.T, got initResult, payload uint64, want ...HeaderCandidateRecord148V1) consensus.HeaderCandidateInventory148V1 {
 	t.Helper()
 	cxDecision(t, "admitted", got.decision, 0, 0, 0, nil)
@@ -377,15 +398,9 @@ func (u *initUse) admitted(t *testing.T, got initResult, payload uint64, want ..
 		cxEqual(t, "record admitted", ok, true)
 		cxEqual(t, "retained record", r, want[i])
 	}
+	u.used(t)
 	u.settled(t, 1, u.kept)
-	children := map[[32]byte]uint64{}
-	for i := range want {
-		children[want[i].Parent]++
-	}
-	cxEqual(t, "owner members, charges, counters, guards, leases and prepared slot", hcInnerOf(u.owner), hcInner{
-		version: 2, tips: uint64(min(len(want), 1)), headers: len(want), members: initMembers(want), kids: hcCounts(children),
-		established: true, source: [32]byte{8},
-	})
+	cxEqual(t, "owner members, charges, counters, guards, leases and prepared slot", hcInnerOf(u.owner), initEstablished(want))
 	return inv
 }
 
@@ -1164,7 +1179,10 @@ func initWorkBounds(t *testing.T) {
 		r.Work = initShifted(1 << 20)
 		initNew(t, initLimits(), r).refuse(t, initWant{outcome: 5})
 	})
-	t.Run("facts", func(t *testing.T) { initUncopied(t, 256, initWant{outcome: 4}) })
+	t.Run("facts", func(t *testing.T) {
+		initUncopied(t, 256, initWant{outcome: 4})
+		initUncopied(t, 64, initWant{outcome: 4})
+	})
 	t.Run("reservation", func(t *testing.T) {
 		initReservedWork(t, func(h *initHeaders) initRecords { return initRecords{h.root} })
 		initReservedWork(t, func(h *initHeaders) initRecords { return initRecords{h.child} })
@@ -1221,14 +1239,15 @@ func initUncopied(t *testing.T, bits int, want initWant) {
 }
 
 // initCountBound also compares allocations. Two comparisons of their number show a map made for 64 records before the
-// publication refusal or the count refusal, and any allocation between these two. The comparison of their bytes shows
-// one bit for each of 4096 records before the count refusal, also where the number of allocations is the same.
+// publication refusal or the count refusal, and any allocation between these two. A third one shows a map made for a
+// capacity of 4096 before the publication refusal. The comparisons of their bytes show one bit for each of 4096 records,
+// or for a capacity of 4096, before the count refusal, also where the number of allocations is the same.
 func initCountBound(t *testing.T) {
 	genesis, most := initSet().genesis, make(initRecords, 0, 4096)
 	for i := range uint64(4096) {
 		most = append(most, initChild(genesis, 1+i, 255))
 	}
-	many := most[:64]
+	many, few, tight := most[:64], most[:2], most[:2:2]
 	limits := initLimits()
 	limits.MaxTransitionHeaders = 1
 	allocations := func(received initRecords, provenance [32]byte, want initWant) float64 {
@@ -1236,23 +1255,32 @@ func initCountBound(t *testing.T) {
 		u.in.provenance = provenance
 		return u.allocations(t, want)
 	}
-	initNew(t, limits, many[:2]...).refuse(t, initWant{outcome: 5})
-	short := allocations(many[:2], [32]byte{}, initWant{outcome: 4})
+	initNew(t, limits, few...).refuse(t, initWant{outcome: 5})
+	short := allocations(few, [32]byte{}, initWant{outcome: 4})
 	untagged := allocations(many, [32]byte{}, initWant{outcome: 4})
 	counted := allocations(many, [32]byte{9}, initWant{outcome: 5})
 	cxEqual(t, "allocations before the publication refusal for 64 records and for 2", untagged, short)
 	cxEqual(t, "allocations of the count refusal and of the publication refusal", counted, untagged)
+	cxEqual(t, "allocations before the publication refusal for a capacity of 4096 and of 2", short, allocations(tight, [32]byte{}, initWant{outcome: 4}))
 	u := initNew(t, limits)
 	u.in.observation.received = initUnreadableRecords(t)
 	u.refuseUnread(t, "records", initWant{outcome: 5})
-	few, all := initNew(t, limits, most[:2]...), initNew(t, limits, most...)
-	few.blind()
-	all.blind()
-	initWant{outcome: 5}.check(t, all.call())
-	least, got := initAllocatedBytes(few), initAllocatedBytes(all)
-	if got >= least+100*4094/16 {
+	least := initRefusedBytes(t, limits, few)
+	if got := initRefusedBytes(t, limits, most); got >= least+100*4094/16 {
 		t.Fatalf("100 count refusals allocate %d bytes for 4096 records and %d for 2", got, least)
 	}
+	if got := initRefusedBytes(t, limits, tight); least >= got+100*4094/16 {
+		t.Fatalf("100 count refusals allocate %d bytes for a capacity of 4096 and %d for 2", least, got)
+	}
+}
+
+// initRefusedBytes counts the bytes of the count refusal after it checked its decision.
+func initRefusedBytes(t *testing.T, limits HeaderCandidateLimits148V1, received initRecords) uint64 {
+	t.Helper()
+	u := initNew(t, limits, received...)
+	u.blind()
+	initWant{outcome: 5}.check(t, u.call())
+	return initAllocatedBytes(u)
 }
 
 // initAllocatedBytes is the least number of bytes that 100 calls allocate in ten windows after a first call. Allocations
@@ -1284,15 +1312,17 @@ func (u *initUse) allocations(t *testing.T, want initWant) float64 {
 
 // initEntryAllocations refuses each nonempty shape for its retained bytes. That call allocates as often as the refusal of
 // a wrong last Work, the last check before the reservation, and the refused reservation together. An allocation after
-// that check and before the reservation shows. An allocation inside one of the two parts does not.
+// that check and before the reservation shows. An allocation inside one of the two parts does not. The refusal of a wrong
+// Work of one word allocates as often as that of 1 shifted left by 64, which passes unreadable too, so it copies neither.
 func initEntryAllocations(t *testing.T) {
 	limits := initLimits()
 	limits.MaxRetainedBytes = 252
 	for _, tc := range initShapes()[1:] {
-		wrong := tc.set(initSet())
-		wrong[len(wrong)-1].Work = big.NewInt(3)
+		wrong, wide := tc.set(initSet()), tc.set(initSet())
+		wrong[len(wrong)-1].Work, wide[len(wide)-1].Work = big.NewInt(3), initShifted(64)
 		entry := initNew(t, limits, tc.set(initSet())...).allocations(t, initWant{outcome: 5, candidate: 12})
 		qualified := initNew(t, limits, wrong...).allocations(t, initWant{outcome: 4})
+		cxEqual(t, "allocations for a narrow and for a wide wrong Work, "+tc.name, qualified, initNew(t, limits, wide...).allocations(t, initWant{outcome: 4}))
 		cxEqual(t, "allocations of the capacity refusal and of its two parts, "+tc.name, entry, qualified+initReserved(t, tc.set(initSet())))
 	}
 }
@@ -1621,6 +1651,18 @@ func initClosing(t *testing.T) {
 	}
 }
 
+// initClosedCalls is the number of currency calls before the refusal of a closed owner. A close that races the first owner
+// check leaves none or one.
+func initClosedCalls(point string, finished bool, calls int) int {
+	switch {
+	case point == "in-currency-call":
+		return 1
+	case finished:
+		return 0
+	}
+	return min(calls, 1)
+}
+
 // initClosingOnce admits the complete result or the closed owner, and then the inventory of that outcome. After a
 // finished close it admits only the closed owner. In both outcomes the version was final when the close returned.
 func initClosingOnce(t *testing.T, point string, yields int, finished bool, received initRecords) {
@@ -1654,7 +1696,7 @@ func initClosingOnce(t *testing.T, point string, yields int, finished bool, rece
 		initWant{outcome: 2, candidate: 1}.check(t, got)
 		hcRefused(t, "inventory of the refused owner", u.inventory(t), consensus.HeaderCandidateIncompleteV1, 1)
 		cxEqual(t, "version at the close of the refused owner", atClose, uint64(1))
-		u.same(t, "input of the refused call", u.kept)
+		u.settled(t, initClosedCalls(point, finished, u.source.calls), u.kept)
 		cxEqual(t, "refused owner", hcInnerOf(u.owner), before)
 		return
 	}
@@ -1662,8 +1704,11 @@ func initClosingOnce(t *testing.T, point string, yields int, finished bool, rece
 	cxEqual(t, "receipt", got.pub, HeaderCandidatePublication148V1{Changed: true, Version: 2, Added: hcHashes(received...), Retired: [][32]byte{}})
 	hcRefused(t, "inventory of the closed owner", u.inventory(t), consensus.HeaderCandidateIncompleteV1, 2)
 	cxEqual(t, "version at the close of the admitted owner", atClose, uint64(2))
-	u.same(t, "input of the admitted call", u.kept)
-	cxEqual(t, "admitted members", hcInnerOf(u.owner).members, initMembers(received))
+	u.used(t)
+	u.settled(t, 1, u.kept)
+	admitted := initEstablished(received)
+	admitted.closed = true
+	cxEqual(t, "admitted owner after the close", hcInnerOf(u.owner), admitted)
 }
 
 // initUnwind leaves the call by panic or Goexit inside the currency call, on a joined goroutine.
@@ -1745,6 +1790,7 @@ func initRoom(t *testing.T) {
 			inv := u.owner.Inventory148V1(tc.room)
 			cxEqual(t, "inventory version", inv.Version, uint64(2))
 			hcInvExact(t, "exact room", inv, tc.received[len(tc.received)-1:], tc.received, tc.room)
+			u.used(t)
 			u.settled(t, 1, u.kept)
 		})
 	}
@@ -1780,6 +1826,7 @@ func initAliasing(t *testing.T) {
 			next := u.owner.Inventory148V1(4096)
 			cxEqual(t, "next inventory version", next.Version, uint64(2))
 			hcInvExact(t, "next inventory", next, want[len(want)-1:], want, tc.payload)
+			u.used(t)
 		})
 	}
 }
