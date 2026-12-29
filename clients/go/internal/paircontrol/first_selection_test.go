@@ -295,8 +295,17 @@ func locationShapeRows() []shapeRow {
 func generationShapeRows() []shapeRow {
 	var rows []shapeRow
 	for _, pair := range [][2]uint64{
-		{0, 2}, {1, 0}, {1, 1}, {2, 1}, {3, 2}, {1, 3}, {2, 3}, {3, 4}, {1<<32 + 1, 1<<32 + 2},
-		{1<<32 + 1, 2}, {1, 1<<32 + 2},
+		{0, 2},
+		{1, 0},
+		{1, 1},
+		{2, 1},
+		{3, 2},
+		{1, 3},
+		{2, 3},
+		{3, 4},
+		{1<<32 + 1, 1<<32 + 2},
+		{1<<32 + 1, 2},
+		{1, 1<<32 + 2},
 	} {
 		rows = append(rows, shapeRow{fmt.Sprintf("generations_%d_%d", pair[0], pair[1]), func(_ *IdentityV1, p *PairBindingV1) {
 			p.CurrentGeneration, p.LagGeneration = pair[0], pair[1]
@@ -995,8 +1004,8 @@ func testFirstDirectoryLock(t *testing.T) {
 }
 
 // expiringContext records the names of its called context methods in order and ends a real
-// context at the first call. Err takes its answer before that end. Done and Value take theirs
-// after it. Deadline returns a fixed past time.
+// context at the first call. An Err that comes first reports the state before that end, a later
+// Err reports the cancellation. Done and Value answer after the end. Deadline is a fixed past time.
 type expiringContext struct {
 	parent context.Context
 	cancel context.CancelFunc
