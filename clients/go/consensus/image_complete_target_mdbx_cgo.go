@@ -252,6 +252,7 @@ func (s *imageTargetCompareState) finishBaseTip(baseHdr Initial148Header, baseFa
 	if !s.validTip(s.bound[0].hash, baseHdr, baseFact) {
 		return imageCompleteTargetResult{verdict: imageCompleteTargetLocal}
 	}
+	s.markPrevWork()
 	s.bound[0].hasWork, s.bound[0].work = true, rec.targetWork
 	if imageTargetBoundDisproves(s.bound[:s.count], s.stored) {
 		return imageCompleteTargetResult{verdict: imageCompleteTargetWrong}
@@ -308,16 +309,30 @@ func (s *imageTargetCompareState) bindHeight(height uint64, hash [32]byte, hashE
 		if !s.validTip(hash, hdr, fact) {
 			return imageTargetBoundHeader{}, false
 		}
+		s.markPrevWork()
 		bh.hasWork, bh.work = true, rec.targetWork
 	}
 	return bh, true
+}
+
+// markPrevWork records the checked cumulative work at targetHeight-1 on an already-bound header at that height.
+func (s *imageTargetCompareState) markPrevWork() {
+	prevHeight := s.path.record.targetHeight - 1
+	for i := range s.count {
+		if s.bound[i].height == prevHeight {
+			s.bound[i].hasWork, s.bound[i].work = true, s.prevWork
+		}
+	}
 }
 
 // validTip checks the tip header hash, parent link to targetHeight-1 and checked cumulative work against the path tip facts (RUBIN_L1_CANONICAL.md Section 23).
 func (s *imageTargetCompareState) validTip(hash [32]byte, hdr Initial148Header, fact ImageCompleteHeaderFactV1) bool {
 	rec := s.path.record
 	blockWork, workErr := WorkFromTarget(hdr.Target)
-	if !allImageChecks(hash == rec.targetHash, hdr.PrevBlockHash == s.prevHash, s.prevErr == nil, workErr == nil, validImageWork40(s.prevWork), fact.CumulativeChainwork == rec.targetWork) {
+	if !allImageChecks(
+		hash == rec.targetHash, hdr.PrevBlockHash == s.prevHash, s.prevErr == nil, workErr == nil,
+		validImageWork40(s.prevWork), possibleImageWork(rec.targetHeight-1, s.prevWork), fact.CumulativeChainwork == rec.targetWork,
+	) {
 		return false
 	}
 	total := new(big.Int).SetBytes(s.prevWork[:])
