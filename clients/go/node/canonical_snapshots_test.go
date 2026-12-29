@@ -164,6 +164,23 @@ func (f *imageFixture) publication() imagePublication {
 	return imagePublication{view: f.engine.chainState.view(), request: f.engine.HeaderSyncRequest()}
 }
 
+// publishGenesis establishes a map-backed tip independent of the supplied image.
+func (f *imageFixture) publishGenesis(t *testing.T) {
+	t.Helper()
+	target := consensus.POW_LIMIT
+	if _, err := f.engine.chainState.ConnectBlock(devnetGenesisBlockBytes, &target, nil, devnetGenesisChainID); err != nil {
+		t.Fatal(err)
+	}
+	hash := decodeHexToBytes32("8d48b863805b96e5fcb79ee9652cd6257ae352b2f52088af921212039f9e8aff")
+	want := imagePublication{
+		view:    chainStateView{hasTip: true, tipHash: hash, utxoCount: 1},
+		request: HeaderRequest{HasFrom: true, FromHash: hash},
+	}
+	if got := f.publication(); got != want {
+		t.Fatalf("published genesis = %+v, want %+v", got, want)
+	}
+}
+
 func (p imagePublication) requireUnchanged(t *testing.T, after, next imagePublication) {
 	t.Helper()
 	if after != p || next != p {
@@ -270,7 +287,7 @@ func checkImageActivationRows(t *testing.T) {
 
 func TestCanonicalImageEvidencePreparedRefusal(t *testing.T) {
 	t.Run("identity", checkPreparedImageIdentity)
-	t.Run("expected", func(t *testing.T) { checkImageExpectation(t, true) })
+	t.Run("expected", func(t *testing.T) { checkImageExpectation(t, "prepared") })
 	t.Run("countWithinBounds", func(t *testing.T) {
 		f := newImageFixture(t, false)
 		registry := imageRegistry(t, true)
@@ -354,8 +371,8 @@ func checkPreparedImageIdentity(t *testing.T) {
 	}
 }
 
-// checkImageExpectation varies only the caller's expectation of an accepted image.
-func checkImageExpectation(t *testing.T, prepared bool) {
+// checkImageExpectation varies one participant in a previously matching image.
+func checkImageExpectation(t *testing.T, path string) {
 	for _, tc := range []struct {
 		name   string
 		change func(*consensus.CanonicalImageFacts)
@@ -391,45 +408,81 @@ func checkImageExpectation(t *testing.T, prepared bool) {
 			if tc.name == "height" {
 				v.CumulativeChainwork[39] = 3
 			}
-			if prepared {
+			if path == "prepared" {
 				v.Origin = 2
 			}
 			v.Assurance, v.Import = 2, imageImport()
 			stale := v.CanonicalImageFacts
 			stale.Import = imageImport()
 			tc.change(&stale)
-			checkStaleImage(t, want, stale)
+			checkStaleImage(t, path, want, stale)
 		})
 	}
 }
 
-// checkStaleImage keeps the same source through a matching read, a refusal and a retry.
-func checkStaleImage(t *testing.T, want consensus.CanonicalImageResult, stale consensus.CanonicalImageFacts) {
+// copyImageFacts separates the import reference from the original facts.
+func copyImageFacts(facts consensus.CanonicalImageFacts) consensus.CanonicalImageFacts {
+	if facts.Import != nil {
+		ref := *facts.Import
+		facts.Import = &ref
+	}
+	return facts
+}
+
+// staleTarget identifies the single input that differs during the refused observation.
+func (f *imageFixture) staleTarget(t *testing.T, path string, expected *consensus.CanonicalImageFacts) *consensus.CanonicalImageFacts {
+	t.Helper()
+	switch path {
+	case "source":
+		return &f.engine.chainState.imageSource.current
+	case "value":
+		return &f.result.Value.CanonicalImageFacts
+	case "prepared", "expected":
+		return expected
+	default:
+		t.Fatalf("unknown image input %q", path)
+		return nil
+	}
+}
+
+// checkStaleImage restores only the changed participant before retrying on the same owner.
+func checkStaleImage(t *testing.T, path string, want consensus.CanonicalImageResult, stale consensus.CanonicalImageFacts) {
 	t.Helper()
 	f := newImageFixture(t, true)
-	offer, matching := want.Value.CanonicalImageFacts, want.Value.CanonicalImageFacts
-	offer.Import, matching.Import = imageImport(), imageImport()
+	offer := copyImageFacts(want.Value.CanonicalImageFacts)
+	expected := copyImageFacts(offer)
 	source := &f.engine.chainState.imageSource
 	if offer.Origin == 1 {
 		source.current = offer
 		input := *want.Value
-		input.Import = imageImport()
+		input.CanonicalImageFacts = copyImageFacts(offer)
 		f.result.Value = &input
+	} else {
+		f.publishGenesis(t)
 	}
-	observe := func(expected consensus.CanonicalImageFacts) consensus.CanonicalImageResult {
+	observe := func() consensus.CanonicalImageResult {
 		if offer.Origin == 2 {
 			return f.prepared(t, offer, expected, source.registry)
 		}
 		return f.capture(t, expected)
 	}
-	control := observe(matching)
-	got := observe(stale)
-	retry := observe(matching)
+	registry := source.registry
+	control := observe()
+	changed := f.staleTarget(t, path, &expected)
+	original := *changed
+	*changed = copyImageFacts(stale)
+	got := observe()
+	unchanged := source.registry == registry && reflect.DeepEqual(*changed, stale)
+	*changed = original
+	retry := observe()
 	requireImageValue(t, control, want)
 	requireImageLocal(t, got)
 	requireImageValue(t, retry, want)
+	if !unchanged {
+		t.Fatal("capture changed the supplied registry or image facts")
+	}
 	if f.engine.TerminalFaulted() || f.engine.mutationAllowed() != nil {
-		t.Fatal("stale expectation changed mutation permission")
+		t.Fatal("stale image changed mutation permission")
 	}
 }
 
@@ -490,7 +543,7 @@ func TestCanonicalImageEvidencePriority(t *testing.T) {
 	stale := f.capture(t, imageFacts(false))
 	f.retry(t)
 	requireImageLocal(t, stale)
-	t.Run("expected", func(t *testing.T) { checkImageExpectation(t, false) })
+	t.Run("expected", func(t *testing.T) { checkImageExpectation(t, "expected") })
 }
 
 // requireImageCauseChain checks the typed wrapper and the original error below it.
@@ -509,6 +562,8 @@ func requireImageCauseChain(t *testing.T, cause error, native *canonicalStoreInt
 }
 
 func TestCanonicalImageEvidenceLocal(t *testing.T) {
+	t.Run("value", func(t *testing.T) { checkImageExpectation(t, "value") })
+	t.Run("detached", checkDetachedCurrent)
 	cases := []struct {
 		name   string
 		change func(*consensus.CanonicalImageEvidence)
@@ -542,6 +597,32 @@ func TestCanonicalImageEvidenceLocal(t *testing.T) {
 			f.retry(t)
 			requireImageLocal(t, got)
 		})
+	}
+}
+
+// checkDetachedCurrent changes the caller's first copy before reading the same full-history image.
+func checkDetachedCurrent(t *testing.T) {
+	f := newImageFixture(t, true)
+	first := f.capture(t, imageFacts(true))
+	if first.Value != nil {
+		first.Value.LogicalStateBytes++
+	}
+	next := f.capture(t, imageFacts(true))
+	want, changed := imagePresent(true), imagePresent(true)
+	changed.Value.LogicalStateBytes = 90
+	requireImageValue(t, next, want)
+	requireImageValue(t, f.result, want)
+	requireImageValue(t, first, changed)
+	if f.engine.chainState.imageSource.current != imageFacts(true) {
+		t.Fatal("returned image changed the protected binding")
+	}
+	f.result.Value.RootDigest[0] ^= 1
+	first.Value.UTXOEntries++
+	changed.Value.UTXOEntries = 2
+	requireImageValue(t, next, want)
+	requireImageValue(t, first, changed)
+	if f.engine.TerminalFaulted() || f.engine.mutationAllowed() != nil {
+		t.Fatal("detached capture changed mutation permission")
 	}
 }
 
@@ -724,6 +805,7 @@ func TestCanonicalImageEvidenceGenerations(t *testing.T) {
 				offer.Import = &ref
 				var got consensus.CanonicalImageResult
 				if path == "prepared" {
+					f.publishGenesis(t)
 					offer.Origin, want.Value.Origin = 2, 2
 					got = f.prepared(t, offer, want.Value.CanonicalImageFacts, s.imageSource.registry)
 				} else {
@@ -918,6 +1000,10 @@ func (f *imageFixture) captureBinding(t *testing.T, expected consensus.Canonical
 }
 
 func TestCanonicalImageEvidenceBinding(t *testing.T) {
+	t.Run("source", func(t *testing.T) { checkImageExpectation(t, "source") })
+	t.Run("preGenesisSource", func(t *testing.T) {
+		checkStaleImage(t, "source", imagePresent(true), imageFacts(false))
+	})
 	t.Run("failureBeforeRegistry", func(t *testing.T) {
 		f := newImageFixture(t, true)
 		source := &f.engine.chainState.imageSource
@@ -964,7 +1050,19 @@ func TestCanonicalImageEvidenceBinding(t *testing.T) {
 }
 
 func TestCanonicalImageEvidenceAdmission(t *testing.T) {
-	f := newImageFixture(t, true)
+	newImageFixture(t, true).checkAdmissionInputs(t)
+	t.Run("published", func(t *testing.T) {
+		f := newImageFixture(t, true)
+		f.publishGenesis(t)
+		f.checkAdmissionInputs(t)
+	})
+	t.Run("empty", func(t *testing.T) {
+		newImageFixture(t, true).checkMissingSource(t)
+	})
+}
+
+func (f *imageFixture) checkAdmissionInputs(t *testing.T) {
+	t.Helper()
 	s := f.engine.chainState
 	input := consensus.Outpoint{Vout: 1}
 	s.Utxos[input] = consensus.UtxoEntry{Value: 42, CovenantData: []byte{9}}
@@ -979,9 +1077,6 @@ func TestCanonicalImageEvidenceAdmission(t *testing.T) {
 		first.utxos[input].CovenantData[0] = 1
 		requireImageInput(t, s.admissionSnapshotForInputs([]consensus.Outpoint{input}), input)
 	}
-	t.Run("empty", func(t *testing.T) {
-		newImageFixture(t, true).checkMissingSource(t)
-	})
 }
 
 // checkMissingSource records the unbound state before the next guarded read and writer.
@@ -1068,6 +1163,11 @@ func TestCanonicalImageEvidenceHolds(t *testing.T) {
 					t.Fatalf("source calls after releasing %s = %d, want one", hold, f.calls)
 				}
 				f.nextImageWriter(t)
+				s := f.engine.chainState
+				if !s.admissionMu.RLockUnlessTerminal() {
+					t.Fatalf("admission became terminal after %s", hold)
+				}
+				s.admissionMu.RUnlock()
 			})
 		})
 	}
@@ -1162,6 +1262,7 @@ func (f *imageFixture) nextImageWriter(t *testing.T) {
 
 func TestCanonicalImageEvidencePreparedProvenance(t *testing.T) {
 	f := newImageFixture(t, true)
+	f.publishGenesis(t)
 	registry := imageRegistry(t, true)
 	offer := imageFacts(true)
 	wrong := f.prepared(t, offer, offer, registry)
