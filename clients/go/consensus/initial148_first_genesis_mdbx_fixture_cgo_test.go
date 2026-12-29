@@ -1507,32 +1507,41 @@ func fgImageEngine(t *testing.T, err error, class mdbx.EngineClass, code int) *m
 	return engine
 }
 
+// fgImageRetainsEngine permits wrappers only if the original engine error remains the first typed match.
+func fgImageRetainsEngine(err error, want *mdbx.EngineError) bool {
+	var first *mdbx.EngineError
+	return errors.As(err, &first) && first == want && errors.Is(err, want) && singleImageCause(err, want)
+}
+
 func TestCanonicalImageEvidenceInactiveReader(t *testing.T) {
 	w := fgNew(t, [32]byte{7}, 1, 2)
 	fgTuple(t, w.call(), "ACCEPTED", 2, 3)
 	owner := fgImageOwner(t, w, true)
-	var earlier error
+	caps := fgImageCaps(t)
+	var earlier, first, probeErr error
 	var got CanonicalImageResult
-	var first error
+	var probe mdbx.PairReadObservation
 	key := append([]byte{0x12}, make([]byte, 32)...)
 	damage, fixtureErr := mdbx.FixtureSelectedDamage(w.s, w.owner, mdbx.SelectedDamageGetEIO, 0, key, func() {
 		first = w.owner.WithOperation(mdbx.TreeOperation, func(a *mdbx.OperationAccount) error {
 			return w.s.View(func(r *mdbx.Reader) error {
 				pair := fgImageQualify(t, w, r, a, owner, w.emptyBinding())
 				_, _, earlier = r.Get(mdbx.TreeSchemaV1DBIs()[0], key)
-				got = fgImageRead(t, w, r, pair.complete, owner, fgImageCaps(t), 0)
+				got, probe, probeErr = fgImageProbe(w, r, pair.complete, owner, caps)
 				return nil
 			})
 		})
 	})
 	entered, next := fgImageNextView(w)
 	logicalMDBXAssert(t, fixtureErr == nil && damage.Faults == 1, "earlier read injection %v/%+v", fixtureErr, damage)
+	requireImageRequests(t, got, probe, probeErr, 0)
 	engine := fgImageEngine(t, earlier, "IO", 5)
-	logicalMDBXAssert(t, !entered && errors.Is(first, engine) && errors.Is(next, engine), "lost earlier read %v/%v", first, next)
+	logicalMDBXAssert(t, fgImageRetainsEngine(first, engine), "view lost earlier read failure: %v", first)
+	logicalMDBXAssert(t, !entered && fgImageRetainsEngine(next, engine), "next view lost earlier read failure: %v/%v", entered, next)
 	inactive := fgImageEngine(t, got.Cause, "InvalidInput", 22)
 	logicalMDBXAssert(t, inactive.Diagnostic == "Reader is not active", "inactive diagnostic %q", inactive.Diagnostic)
+	logicalMDBXAssert(t, inactive.Cause == nil && inactive.TreeObservation == nil, "inactive reader cause %v, tree observation %+v", inactive.Cause, inactive.TreeObservation)
 	requireImageFailure(t, got, "UNAVAILABLE", inactive)
-	fgImageDetached(t, reflect.ValueOf(got))
 	btReservationsReleased(t, w.owner)
 }
 
@@ -1605,7 +1614,8 @@ func fgImageDamagedRead(t *testing.T, tc fgImageDamage) {
 		kind = "UNAVAILABLE"
 	}
 	requireImageFailure(t, got, kind, engine)
-	logicalMDBXAssert(t, !entered && fgImageEngine(t, next, tc.class, tc.code) == engine, "next view lost native failure: %v/%v", entered, next)
+	logicalMDBXAssert(t, fgImageRetainsEngine(got.Cause, engine), "counter failure changed the first native error: %v", got.Cause)
+	logicalMDBXAssert(t, !entered && fgImageRetainsEngine(next, engine), "next view lost native failure: %v/%v", entered, next)
 	if tc.class == "IO" {
 		w.reopen(t)
 		w.read(t, 0, key, mdbx.LogicalCounterValue(89, 1))
