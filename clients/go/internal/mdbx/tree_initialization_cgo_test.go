@@ -484,19 +484,28 @@ func initBusyView(t *testing.T) {
 	})
 }
 
-// initProfileRefusal is one call with an undefined profile on a fresh lane account that already holds prehold bytes,
-// with the account state directly before and directly after it.
-func initProfileRefusal(t *testing.T, s *Store, o *OperationReservationOwner, prehold uint64, qualify initQualify) (r initResult, before, after precheckStateV1) {
+// initObserved is initRun with the account state directly before and directly after the call.
+func initObserved(t *testing.T, s *Store, o *OperationReservationOwner, prehold uint64, profile StorageProfileV1, qualify initQualify) (r initResult, before, after precheckStateV1) {
 	t.Helper()
 	mustEnvironment(t, o.WithOperation(LaneOperation, func(a *OperationAccount) error {
 		return a.WithReservation(prehold, func() error {
 			before = precheckSnapshotV1(a)
-			r = initInvoke(s, a, 0, qualify)
+			r = initInvoke(s, a, profile, qualify)
 			after = precheckSnapshotV1(a)
 			return nil
 		})
 	}))
 	return r, before, after
+}
+
+// initCharged requires that a refused call left no bytes and marked its account as charged. A held amount has marked it before.
+func initCharged(t *testing.T, before, after precheckStateV1) {
+	t.Helper()
+	want := before
+	want.positive = true
+	if after != want {
+		t.Fatalf("refused call left the account state %+v, want %+v after its taken and returned grant", after, want)
+	}
 }
 
 func initLegacyFormat(t *testing.T) {
@@ -509,7 +518,7 @@ func initLegacyFormat(t *testing.T) {
 			t.Cleanup(func() { _ = s.Close() })
 			o := reservationOwner(t, specRMin)
 			q := &initQualifier{owner: o}
-			r := initRun(t, s, o, prehold, 1, q.run)
+			r, charging, charged := initObserved(t, s, o, prehold, 1, q.run)
 			r.require(t, CommitTruthOld, 1, false)
 			treeNativeError(t, r.err, operationUpdate, EngineStateMismatch, -30779, "typed tree operation requires tree store", nil)
 			mustEnvironment(t, s.View(func(reader *Reader) error {
@@ -521,7 +530,8 @@ func initLegacyFormat(t *testing.T) {
 				return getErr
 			}))
 			initReleased(t, o)
-			refused, before, after := initProfileRefusal(t, s, o, prehold, q.run)
+			initCharged(t, charging, charged)
+			refused, before, after := initObserved(t, s, o, prehold, 0, q.run)
 			refused.require(t, CommitTruthOld, 1, false)
 			treeNativeError(t, refused.err, operationUpdate, EngineInvalidInput, 22, "invalid initialization profile", nil)
 			initFirstView(t, s, false)
@@ -693,7 +703,7 @@ func initJoinWithin(bound time.Duration, run func() initResult) initExit {
 }
 
 // initJoinTimeout requires in a child process that a run past its bound ends the process before the cleanup of its test. A
-// child that its bound does not end stops at its own test timeout, then at the command deadline.
+// child that its bound does not end stops at its own test timeout, then at the command deadline, without the panic of the bound.
 func initJoinTimeout(t *testing.T) {
 	const child, released = "RUBIN_TEST_INITIAL_JOIN", "cleanup beside the running call"
 	if os.Getenv(child) == "1" {
@@ -706,7 +716,7 @@ func initJoinTimeout(t *testing.T) {
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestTreeInitialPairV1$/^join-timeout$", "-test.count=1", "-test.timeout=40s")
 	cmd.Env = append(os.Environ(), child+"=1")
 	out, err := cmd.CombinedOutput()
-	if err == nil || !bytes.Contains(out, []byte("initialization did not end within its bound")) || bytes.Contains(out, []byte(released)) {
+	if err == nil || ctx.Err() != nil || !bytes.Contains(out, []byte("panic: initialization did not end within its bound")) || bytes.Contains(out, []byte(released)) {
 		t.Fatalf("overdue run ended with %v, want the bound and no cleanup\n%s", err, out)
 	}
 }

@@ -6,8 +6,11 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"os"
 	"reflect"
 	"runtime"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -34,6 +37,8 @@ func TestTreeInitialPairV1Fixture(t *testing.T) {
 	t.Run("crossing", initCrossing)
 	t.Run("strict-image", initStrictImage)
 	t.Run("generic-image", initGenericImage)
+	t.Run("strict-counts", initStrictCounts)
+	t.Run("plan-beside-held-bytes", initPlanBesideHeld)
 	t.Run("cached-terminal", initCachedTerminal)
 	t.Run("cleanup", initCleanup)
 }
@@ -524,12 +529,23 @@ func initPresentCases() []initPresentCase {
 			mustEnvironment(t, FixtureSeedRawRow(s, 0, rows[2].key, rows[2].value))
 			return rows[:4]
 		}},
-		{"initialized", true, func(t *testing.T, s *Store, o *OperationReservationOwner, rows []initRow) []initRow {
-			r := initRun(t, s, o, 0, 1, func(*Reader, uint64) error { return nil })
-			r.require(t, CommitTruthNew, 3, true)
-			mustEnvironment(t, r.err)
-			return rows
-		}},
+		{"initialized", true, initVerifiedRows(8)},
+		{"verified-authority-only", true, initVerifiedRows(4)},
+		{"verified-pair-without-lag-binding", true, initVerifiedRows(7)},
+	}
+}
+
+// initVerifiedRows initializes the store, so its handle is verified, and then keeps only the first kept rows.
+func initVerifiedRows(kept int) func(*testing.T, *Store, *OperationReservationOwner, []initRow) []initRow {
+	return func(t *testing.T, s *Store, o *OperationReservationOwner, rows []initRow) []initRow {
+		t.Helper()
+		r := initRun(t, s, o, 0, 1, func(*Reader, uint64) error { return nil })
+		r.require(t, CommitTruthNew, 3, true)
+		mustEnvironment(t, r.err)
+		for _, row := range rows[kept:] {
+			mustEnvironment(t, FixtureStartupDeleteRow(s, 0, row.key))
+		}
+		return rows[:kept]
 	}
 }
 
@@ -542,7 +558,8 @@ func initPresent(t *testing.T) {
 				rows := row.seed(t, s, o, initRows(t, id, 1))
 				q := &initQualifier{owner: o}
 				var r initResult
-				evidence, fixtureErr := initCounted(s, o, SelectedDamageProbeOnly, 0, []byte{2}, func() { r = initRun(t, s, o, prehold, 1, q.run) })
+				var before, after precheckStateV1
+				evidence, fixtureErr := initCounted(s, o, SelectedDamageProbeOnly, 0, []byte{2}, func() { r, before, after = initObserved(t, s, o, prehold, 1, q.run) })
 				if q.calls != 0 {
 					t.Fatalf("present authority qualified %d times", q.calls)
 				}
@@ -554,6 +571,7 @@ func initPresent(t *testing.T) {
 				initNative(t, evidence.SelectedDamageEvidence, fixtureErr, 0, 0, 0)
 				initOldReads(t, evidence, 1, 1)
 				initReleased(t, o)
+				initCharged(t, before, after)
 				initImage(t, s, rows)
 				initReopened(t, s, path, id, rows)
 			})
@@ -561,35 +579,69 @@ func initPresent(t *testing.T) {
 	}
 }
 
-func initDamaged(t *testing.T) {
-	for _, row := range []struct {
-		name  string
-		cause error
-		seed  func(t *testing.T, s *Store, o *OperationReservationOwner, rows []initRow)
-	}{
-		{"counter-only", nil, func(t *testing.T, s *Store, _ *OperationReservationOwner, rows []initRow) {
+// initOnly is rows with the values of the listed positions; the other keys have none and stand for absent rows.
+func initOnly(rows []initRow, kept ...int) []initRow {
+	image := slices.Clone(rows)
+	for i := range image {
+		if !slices.Contains(kept, i) {
+			image[i].value = nil
+		}
+	}
+	return image
+}
+
+// initDiskRows compares the stored bytes of the eight keys at path without the tree census of an open, absent rows included.
+func initDiskRows(t *testing.T, path string, rows []initRow) {
+	t.Helper()
+	raw := make([]fixtureRawRow, 0, len(rows))
+	for _, row := range rows {
+		raw = append(raw, fixtureRawRow{TreeSchemaV1DBIs()[0], row.key, row.value})
+	}
+	tiTargetDiskV1(t, path, rows[2].value, [2][]byte{}, raw...)
+}
+
+type initDamagedCase struct {
+	name  string
+	cause error
+	seed  func(t *testing.T, s *Store, o *OperationReservationOwner, rows []initRow) []initRow
+}
+
+func initDamagedCases() []initDamagedCase {
+	return []initDamagedCase{
+		{"counter-only", nil, func(t *testing.T, s *Store, _ *OperationReservationOwner, rows []initRow) []initRow {
 			treeNativeSeed(t, s, 0, rows[4].key, rows[4].value)
+			return initOnly(rows, 0, 1, 3, 4)
 		}},
-		{"pair-without-authority", nil, func(t *testing.T, s *Store, o *OperationReservationOwner, rows []initRow) {
+		{"pair-without-authority", nil, func(t *testing.T, s *Store, o *OperationReservationOwner, rows []initRow) []initRow {
 			initGenericNew(t, s, o, rows)
 			mustEnvironment(t, FixtureStartupDeleteRow(s, 0, rows[2].key))
+			return initOnly(rows, 0, 1, 3, 4, 5, 6, 7)
 		}},
-		{"malformed-authority", errSchema, func(t *testing.T, s *Store, _ *OperationReservationOwner, rows []initRow) {
-			treeNativeSeed(t, s, 0, rows[2].key, []byte{0x7f})
+		{"malformed-authority", errSchema, func(t *testing.T, s *Store, _ *OperationReservationOwner, rows []initRow) []initRow {
+			rows[2].value = []byte{0x7f}
+			treeNativeSeed(t, s, 0, rows[2].key, rows[2].value)
+			return initOnly(rows, 0, 1, 2, 3)
 		}},
-		{"authority-over-limit", errSchema, func(t *testing.T, s *Store, _ *OperationReservationOwner, rows []initRow) {
-			mustEnvironment(t, FixtureSeedRawRow(s, 0, rows[2].key, append(initMaximumAuthority(t), 0)))
+		{"authority-over-limit", errSchema, func(t *testing.T, s *Store, _ *OperationReservationOwner, rows []initRow) []initRow {
+			rows[2].value = append(initMaximumAuthority(t), 0)
+			mustEnvironment(t, FixtureSeedRawRow(s, 0, rows[2].key, rows[2].value))
+			return initOnly(rows, 0, 1, 2, 3)
 		}},
-	} {
+	}
+}
+
+func initDamaged(t *testing.T) {
+	for _, row := range initDamagedCases() {
 		for _, prehold := range []uint64{0, initDeny} {
 			for _, next := range []string{initNextView, initNextUpdate} {
 				t.Run(fmt.Sprintf("%s/held-%d/%s", row.name, prehold, next), func(t *testing.T) {
 					s, path, id := initStore(t, 7)
 					o := reservationOwner(t, specRMin)
-					row.seed(t, s, o, initRows(t, id, 1))
+					rows := row.seed(t, s, o, initRows(t, id, 1))
 					q := &initQualifier{owner: o}
 					var r initResult
-					evidence, fixtureErr := initCounted(s, o, SelectedDamageProbeOnly, 0, []byte{2}, func() { r = initRun(t, s, o, prehold, 1, q.run) })
+					var before, after precheckStateV1
+					evidence, fixtureErr := initCounted(s, o, SelectedDamageProbeOnly, 0, []byte{2}, func() { r, before, after = initObserved(t, s, o, prehold, 1, q.run) })
 					r.require(t, CommitTruthOld, 1, false)
 					treeNativeIntegrity(t, r.err, operationGet, row.cause)
 					initTerminalNext(t, s, o, next, CommitTruthOld, r.err)
@@ -599,11 +651,13 @@ func initDamaged(t *testing.T) {
 					initNative(t, evidence.SelectedDamageEvidence, fixtureErr, 0, 0, 0)
 					initOldReads(t, evidence, 1, 1)
 					initReleased(t, o)
+					initCharged(t, before, after)
 					reopened, err := OpenTreeV1(path, environmentConfig(), id)
 					if reopened != nil {
 						t.Fatal("damaged image opened")
 					}
 					treeNativeIntegrity(t, err, operationOpen, row.cause)
+					initDiskRows(t, path, rows)
 				})
 			}
 		}
@@ -642,7 +696,8 @@ func initCensusAbortCase(t *testing.T, present bool, prehold uint64, primary err
 	o := reservationOwner(t, specRMin)
 	q := &initQualifier{owner: o}
 	var r initResult
-	state, _, fixtureErr := FixtureStartupCleanup(s, mode, false, func() { r = initRun(t, s, o, prehold, 1, q.run) })
+	var before, after precheckStateV1
+	state, _, fixtureErr := FixtureStartupCleanup(s, mode, false, func() { r, before, after = initObserved(t, s, o, prehold, 1, q.run) })
 	r.require(t, CommitTruthOld, 1, false)
 	initStopCauses(t, r.err, mode, primary)
 	initTerminalNext(t, s, o, initNextView, CommitTruthOld, r.err)
@@ -651,6 +706,7 @@ func initCensusAbortCase(t *testing.T, present bool, prehold uint64, primary err
 		t.Fatalf("census refusal qualified %d times, verified=%v", q.calls, s.canonicalOwnerVerified)
 	}
 	initReleased(t, o)
+	initCharged(t, before, after)
 	initCleanupResources(t, s, state, mode)
 	if mode == 10 {
 		mustEnvironment(t, FixtureStartupRelease(s))
@@ -678,7 +734,8 @@ func initNativeFault(t *testing.T) {
 					o := reservationOwner(t, specRMin)
 					q := &initQualifier{owner: o}
 					var r initResult
-					evidence, fixtureErr := initCounted(s, o, row.scenario, 0, []byte{2}, func() { r = initRun(t, s, o, prehold, 1, q.run) })
+					var before, after precheckStateV1
+					evidence, fixtureErr := initCounted(s, o, row.scenario, 0, []byte{2}, func() { r, before, after = initObserved(t, s, o, prehold, 1, q.run) })
 					r.require(t, CommitTruthOld, 1, false)
 					treeNativeError(t, r.err, row.op, row.class, row.code, expectedNativeDiagnostic(row.code), nil)
 					initTerminalNext(t, s, o, next, CommitTruthOld, r.err)
@@ -688,6 +745,7 @@ func initNativeFault(t *testing.T) {
 					initNative(t, evidence.SelectedDamageEvidence, fixtureErr, 0, 0, 0)
 					initOldReads(t, evidence, row.gets, row.gets)
 					initReleased(t, o)
+					initCharged(t, before, after)
 					initReopened(t, s, path, id, initControls(initRows(t, id, 1)))
 				})
 			}
@@ -1040,6 +1098,57 @@ func initStrictImageCase(t *testing.T, row initStrictRow, next string) {
 	initReleased(t, o)
 }
 
+// initStrictCounts deletes the LAG counter after an applied commit, so neither hypothesis holds, and fails the count of the last
+// table on the strict read in a child process built with that fault.
+func initStrictCounts(t *testing.T) {
+	const child = "RUBIN_TEST_INITIAL_STRICT_COUNTS"
+	if os.Getenv(child) != "1" {
+		const stat = "int(C.mdbx_dbi_stat(txn, dbi, &stat, C.size_t(unsafe.Sizeof(stat))))"
+		tiNativeOverlayV1(t, child, "func treeFamilyCountsV1(", stat, `func() int {
+			rc := `+stat+`
+			if expectedMeta == 0 && rank == 8 && !old && !next && rc == codeSuccess {
+				println("native-result-injected")
+				return codeEIO
+			}
+			return rc
+		}()`)
+		return
+	}
+	initStrictImageCase(t, initStrictRow{"", initCrossedChange(3, 0, initLagCounter(), nil), true, 13, 0, 1}, initNextView)
+}
+
+// initPlanBesideHeld prints the plan members at the return of the planner inside the real method in a child process, on both
+// profiles beside the largest held amount that still funds the call.
+func initPlanBesideHeld(t *testing.T) {
+	const child, prefix = "RUBIN_TEST_INITIAL_PLAN", "initial-plan "
+	if os.Getenv(child) == "1" {
+		for _, profile := range []StorageProfileV1{1, 2} {
+			s, _, _ := initStore(t, 7)
+			r := initRun(t, s, reservationOwner(t, specRMin), specLaneMax-initTotal, profile, func(*Reader, uint64) error { return nil })
+			r.require(t, CommitTruthNew, 3, true)
+		}
+		return
+	}
+	const file, site = "tree_initialization_cgo.go", "\treturn op, err\n"
+	raw, err := os.ReadFile(file)
+	mustEnvironment(t, err)
+	if bytes.Count(raw, []byte(site)) != 1 {
+		t.Fatal("missing or ambiguous planner return")
+	}
+	probe := `	println("initial-plan", op.Pair.PrepaidReadBytes, op.Pair.exactEmpty, len(op.Pair.Mutations), len(op.Pair.Consulted))` + "\n" + site
+	output := tiOverlayOutputV1(t, child, file, bytes.Replace(raw, []byte(site), []byte(probe), 1), "-tags=rubin_mdbx_fixture")
+	var got []string
+	for line := range strings.Lines(string(output)) {
+		if strings.HasPrefix(line, prefix) {
+			got = append(got, strings.TrimSpace(line))
+		}
+	}
+	const want = "initial-plan 152505839 true 5 3"
+	if !slices.Equal(got, []string{want, want}) {
+		t.Fatalf("plans of the real calls = %q, want %q on both profiles", got, want)
+	}
+}
+
 // initGenericImage adds the unnamed row at the three points of a generic operation with the same Pair, which compares its
 // own rows only.
 func initGenericImage(t *testing.T) {
@@ -1165,7 +1274,7 @@ func initCachedTerminal(t *testing.T) {
 				first.tuple(t, CommitTruthNew, 3, -1)
 				initCommitError(t, first.err, CommitTruthNew, false)
 				q := &initQualifier{owner: o}
-				r := initRun(t, s, o, prehold, 1, q.run)
+				r, charging, charged := initObserved(t, s, o, prehold, 1, q.run)
 				r.require(t, CommitTruthNew, 1, false)
 				if q.calls != 0 || !sameError(r.err, first.err) {
 					t.Fatalf("cached terminal qualified %d times with %v, want %v", q.calls, r.err, first.err)
@@ -1175,7 +1284,8 @@ func initCachedTerminal(t *testing.T) {
 					t.Fatalf("cached terminal verification = %v, want %v", s.canonicalOwnerVerified, own)
 				}
 				initReleased(t, o)
-				refused, before, after := initProfileRefusal(t, s, o, prehold, q.run)
+				initCharged(t, charging, charged)
+				refused, before, after := initObserved(t, s, o, prehold, 0, q.run)
 				refused.require(t, CommitTruthOld, 1, false)
 				treeNativeError(t, refused.err, operationUpdate, EngineInvalidInput, 22, "invalid initialization profile", nil)
 				initTerminalNext(t, s, o, initNextView, CommitTruthNew, first.err)

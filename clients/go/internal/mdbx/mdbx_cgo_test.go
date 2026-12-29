@@ -3631,8 +3631,8 @@ func specificationNames(names map[string]bool, specifications []ast.Spec) {
 	}
 }
 
-// readOperands returns the operands that node only reads: arguments of a reading call, an element, and the operand of a range
-// clause that assigns no protected field.
+// readOperands returns the operands that node only reads: arguments of a reading call, an element, the operand of a range
+// clause that assigns no protected field, and a value assigned to the blank name.
 func readOperands(file *ast.File, declared map[string]bool, node ast.Node) []ast.Expr {
 	switch value := node.(type) {
 	case *ast.CallExpr:
@@ -3643,12 +3643,30 @@ func readOperands(file *ast.File, declared map[string]bool, node ast.Node) []ast
 		if !protectedField(value.Key) && !protectedField(value.Value) {
 			return []ast.Expr{value.X}
 		}
+	case *ast.AssignStmt:
+		return blankValues(value.Lhs, value.Rhs)
+	case *ast.ValueSpec:
+		return blankValues(value.Names, value.Values)
 	}
 	return nil
 }
 
-// readArguments returns the arguments of call that it only reads: those of len, cap, string, bytes.Equal and bytes.Compare
-// and the source of copy and of append with an ellipsis. A hidden builtin or package name has none.
+// blankValues returns the values that go to the blank name one by one.
+func blankValues[N ast.Expr](names []N, values []ast.Expr) []ast.Expr {
+	if len(names) != len(values) {
+		return nil
+	}
+	var blank []ast.Expr
+	for i, value := range values {
+		if name, ok := ast.Expr(names[i]).(*ast.Ident); ok && name.Name == "_" {
+			blank = append(blank, value)
+		}
+	}
+	return blank
+}
+
+// readArguments returns the arguments of call that it only reads: those of len, cap, string and of Equal, Compare and Clone of
+// bytes, and the source of copy and of append with an ellipsis. A hidden builtin or package name has none.
 func readArguments(file *ast.File, declared map[string]bool, call *ast.CallExpr) []ast.Expr {
 	switch function := ast.Unparen(call.Fun).(type) {
 	case *ast.Ident:
@@ -3656,7 +3674,7 @@ func readArguments(file *ast.File, declared map[string]bool, call *ast.CallExpr)
 			return builtinReads(function.Name, call)
 		}
 	case *ast.SelectorExpr:
-		if (function.Sel.Name == "Equal" || function.Sel.Name == "Compare") && importedPackage(file, function.X, "bytes") {
+		if slices.Contains([]string{"Equal", "Compare", "Clone"}, function.Sel.Name) && importedPackage(file, function.X, "bytes") {
 			return call.Args
 		}
 	}
@@ -3756,8 +3774,8 @@ func protectedSlice(reads map[ast.Node]bool, node ast.Node) bool {
 }
 
 // protectedSlices lists filename:declaration:text for the slices of protected fields in file that are no read, in source order.
-// Reads are the operands of len, cap, string, bytes.Equal and bytes.Compare, the source of copy and of append with an
-// ellipsis, a range operand and an element that is neither assigned, incremented, addressed, selected nor sliced.
+// Reads are the operands of len, cap, string, bytes.Equal, bytes.Compare and bytes.Clone, the source of copy and of append with
+// an ellipsis, a range operand, a value for the blank name and an element that is no write target.
 func protectedSlices(fset *token.FileSet, filename string, file *ast.File, source []byte, declared map[string]bool) []string {
 	var found []string
 	reads := readSlices(file, declared)
@@ -3782,30 +3800,67 @@ func boundType(types map[string]*ast.TypeSpec, name *ast.Ident) *ast.TypeSpec {
 	return spec
 }
 
-// typeShape follows type names, parentheses and pointers to the package type Store or Reader, which it names, or to a type
-// that is no declared name.
-func typeShape(types map[string]*ast.TypeSpec, expression ast.Expr) (ast.Expr, string) {
-	seen := map[*ast.TypeSpec]bool{}
-	for {
+// typeArguments binds the parameters of generic type declarations to the arguments of the instances met so far.
+type typeArguments map[*ast.Object]ast.Expr
+
+// bind records the arguments of one instance of the generic type that expression names.
+func (bound typeArguments) bind(types map[string]*ast.TypeSpec, expression ast.Expr, arguments ...ast.Expr) {
+	name, ok := ast.Unparen(expression).(*ast.Ident)
+	if !ok {
+		return
+	}
+	spec := boundType(types, name)
+	if spec == nil || spec.TypeParams == nil {
+		return
+	}
+	for _, field := range spec.TypeParams.List {
+		for _, parameter := range field.Names {
+			if len(arguments) != 0 {
+				bound[parameter.Obj], arguments = arguments[0], arguments[1:]
+			}
+		}
+	}
+}
+
+// typeStep returns the type one step behind expression: the target of a pointer, the generic type of an instance, the argument
+// of a type parameter or the type of a declaration. It returns nil for a type that has none.
+func typeStep(types map[string]*ast.TypeSpec, bound typeArguments, expression ast.Expr) ast.Expr {
+	switch value := expression.(type) {
+	case *ast.StarExpr:
+		return value.X
+	case *ast.IndexExpr:
+		bound.bind(types, value.X, value.Index)
+		return value.X
+	case *ast.IndexListExpr:
+		bound.bind(types, value.X, value.Indices...)
+		return value.X
+	case *ast.Ident:
+		if argument := bound[value.Obj]; value.Obj != nil && argument != nil {
+			return argument
+		}
+		if spec := boundType(types, value); spec != nil {
+			return spec.Type
+		}
+	}
+	return nil
+}
+
+// typeShape follows type names, instances, parentheses and pointers to the package type Store or Reader, which it names, or to a
+// type that is no declared name. A cycle ends after more steps than a declared chain has.
+func typeShape(types map[string]*ast.TypeSpec, bound typeArguments, expression ast.Expr) (ast.Expr, string) {
+	for range 1000 {
 		expression = ast.Unparen(expression)
-		if pointer, ok := expression.(*ast.StarExpr); ok {
-			expression = pointer.X
-			continue
-		}
 		name, ok := expression.(*ast.Ident)
-		if !ok {
-			return expression, ""
-		}
-		spec := boundType(types, name)
-		if slices.Contains([]string{"Store", "Reader"}, name.Name) && spec == types[name.Name] {
+		if ok && slices.Contains([]string{"Store", "Reader"}, name.Name) && boundType(types, name) == types[name.Name] {
 			return expression, name.Name
 		}
-		if spec == nil || seen[spec] {
+		next := typeStep(types, bound, expression)
+		if next == nil {
 			return expression, ""
 		}
-		seen[spec] = true
-		expression = spec.Type
+		expression = next
 	}
+	return expression, ""
 }
 
 // unsafePointers marks the expressions in files that name the type unsafe.Pointer through the imports of their file.
@@ -3828,7 +3883,7 @@ func unsafeConversion(types map[string]*ast.TypeSpec, pointers map[ast.Expr]bool
 	if _, pointer := ast.Unparen(function).(*ast.StarExpr); pointer {
 		return false
 	}
-	shape, _ := typeShape(types, function)
+	shape, _ := typeShape(types, typeArguments{}, function)
 	return pointers[shape]
 }
 
@@ -3897,7 +3952,7 @@ func compositeOmitted(omitted map[*ast.CompositeLit]ast.Expr, literal *ast.Compo
 // including a literal whose type the source omits inside another one.
 func protectedComposites(types map[string]*ast.TypeSpec, file *ast.File) []string {
 	var found []string
-	omitted := map[*ast.CompositeLit]ast.Expr{}
+	omitted, bound := map[*ast.CompositeLit]ast.Expr{}, typeArguments{}
 	ast.Inspect(file, func(node ast.Node) bool {
 		literal, ok := node.(*ast.CompositeLit)
 		if !ok || len(literal.Elts) == 0 {
@@ -3907,7 +3962,7 @@ func protectedComposites(types map[string]*ast.TypeSpec, file *ast.File) []strin
 		if shape == nil {
 			shape = omitted[literal]
 		}
-		shape, protected := typeShape(types, shape)
+		shape, protected := typeShape(types, bound, shape)
 		if protected != "" {
 			found = append(found, protected)
 		}
@@ -3965,12 +4020,13 @@ func visitPackageNode(root ast.Node, params []*ast.Field, visit func(fn *ast.Fun
 }
 
 // treeEntryUses lists file:declaration:name for the identifiers of the shared tree entry, its locked owner, the initialization
-// publisher and the exact-empty plan binding outside a function's own name, so calls, method values and captured references count alike.
+// publisher, its call type and the methods that build its plan, and the exact-empty binding, outside a function's own name.
+// Calls, method values, literals, type names and captured references count alike.
 func treeEntryUses(filename string, file *ast.File) []string {
 	var uses []string
 	visitDeclarations(file, func(fn *ast.FuncDecl, node ast.Node) {
 		name, ok := node.(*ast.Ident)
-		if ok && name.Pos() != fn.Name.Pos() && slices.Contains([]string{"treeEntryGateV1", "treeEntryLockedV1", "InitializeTreePairV1", "initializeTreePairLockedV1", "exactEmpty"}, name.Name) {
+		if ok && name.Pos() != fn.Name.Pos() && slices.Contains([]string{"treeEntryGateV1", "treeEntryLockedV1", "InitializeTreePairV1", "initializeTreePairLockedV1", "treeInitialFundedV1", "treeInitialCallV1", "planV1", "operationV1", "exactEmpty"}, name.Name) {
 			uses = append(uses, filename+":"+fn.Name.Name+":"+name.Name)
 		}
 	})
@@ -4662,11 +4718,18 @@ func TestNoPackageLocalEnvironmentEntrypointCaller(t *testing.T) {
 	wantFieldSlices := []string{}
 	require(slices.Equal(fieldSlices, wantFieldSlices), "slices of protected fields drifted: %v", fieldSlices)
 	wantEntryUses := []string{
+		"entry_inventory_visit_cgo.go:pointV1:operationV1", "entry_inventory_visit_cgo.go:fetchV1:operationV1",
 		"tree_compose_cgo.go:package:exactEmpty", "tree_compose_cgo.go:snapshotMatchV1:exactEmpty", "tree_compose_cgo.go:pairVerdictV1:exactEmpty",
 		"tree_image_cgo.go:UpdateImageV1:treeEntryGateV1",
+		"tree_initialization_cgo.go:package:treeInitialCallV1", "tree_initialization_cgo.go:InitializeTreePairV1:treeInitialCallV1",
 		"tree_initialization_cgo.go:InitializeTreePairV1:treeEntryGateV1", "tree_initialization_cgo.go:InitializeTreePairV1:initializeTreePairLockedV1",
-		"tree_initialization_cgo.go:treeInitialFundedV1:treeEntryLockedV1", "tree_initialization_cgo.go:treeInitialFundedV1:treeEntryLockedV1",
-		"tree_initialization_cgo.go:operationV1:exactEmpty", "tree_stream_cgo.go:package:exactEmpty",
+		"tree_initialization_cgo.go:initializeTreePairLockedV1:treeInitialCallV1", "tree_initialization_cgo.go:initializeTreePairLockedV1:treeInitialFundedV1",
+		"tree_initialization_cgo.go:admitV1:treeInitialCallV1",
+		"tree_initialization_cgo.go:treeInitialFundedV1:treeInitialCallV1", "tree_initialization_cgo.go:treeInitialFundedV1:treeEntryLockedV1",
+		"tree_initialization_cgo.go:treeInitialFundedV1:planV1", "tree_initialization_cgo.go:treeInitialFundedV1:treeEntryLockedV1",
+		"tree_initialization_cgo.go:planV1:treeInitialCallV1", "tree_initialization_cgo.go:planV1:operationV1",
+		"tree_initialization_cgo.go:operationV1:treeInitialCallV1", "tree_initialization_cgo.go:operationV1:exactEmpty",
+		"tree_initialization_cgo.go:rootV1:treeInitialCallV1", "tree_stream_cgo.go:package:exactEmpty",
 		"tree_stream_cgo.go:UpdateTreeV1:treeEntryGateV1", "tree_stream_cgo.go:UpdateTreeV1:treeEntryLockedV1",
 		"tree_stream_cgo.go:treeOwnPlanV1:exactEmpty", "tree_stream_cgo.go:treeOwnPlanV1:exactEmpty",
 	}
@@ -4769,6 +4832,12 @@ func initCompositeCases() []initReachCase {
 		{"local alias hiding a package type", `type Row struct{ ownerVerified bool }; func f() { type Row = Reader; _ = Row{ownerVerified: true} }`, []string{"Reader"}, ""},
 		{"local type hiding Reader", `func f() { type Reader struct{ ownerVerified bool }; _ = Reader{ownerVerified: true} }`, nil, ""},
 		{"local alias of Store named Reader", `func f() { type Reader = Store; _ = Reader{canonicalOwnerVerified: true} }`, []string{"Store"}, ""},
+		{"instance of a generic alias", `type R[T any] = Reader; var x = R[int]{ownerVerified: true}`, []string{"Reader"}, ""},
+		{"local name for an instance of two arguments", `type S[K, V any] = Store; func f() { type L = S[int, bool]; _ = &L{canonicalOwnerVerified: true} }`, []string{"Store"}, ""},
+		{"argument of a generic element", `type L[K, T any] []T; var x = L[int, *Reader]{{ownerVerified: true}}`, []string{"Reader"}, ""},
+		{"argument beside a generic element", `type L[K, T any] []K; var x = L[int, Reader]{{ownerVerified: true}}`, nil, ""},
+		{"instance of another generic type", `type Row[T any] struct{ ownerVerified bool; next *T }; var x = Row[Reader]{ownerVerified: true}`, nil, ""},
+		{"cyclic type names", `type A = B; type B = A; var x = A{ownerVerified: true}`, nil, ""},
 		{"local type outside its block", `func f() { { type Reader struct{}; _ = Reader{} }; _ = Reader{ownerVerified: true} }`, []string{"Reader"}, ""},
 	}
 }
@@ -4786,6 +4855,7 @@ func initReachCases() []initReachCase {
 		{"conversion of a Store", `func f(x *Store) { _ = unsafe.Pointer(x) }`, nil, "escape"},
 		{"conversion through a local type name", `func f(x *Store) { type P = unsafe.Pointer; _ = P(x) }`, nil, "escape"},
 		{"conversion through a package type name", `type P unsafe.Pointer; func f(x *Store) { _ = P(x) }`, nil, "escape"},
+		{"conversion through an instance of a generic alias", `type P[T any] = unsafe.Pointer; func f(x *Store) { _ = P[int](x) }`, nil, "escape"},
 		{"conversion of a scalar", `func f(x *uint32) { type P = unsafe.Pointer; _ = P(x) }`, nil, ""},
 		{"conversion of a local scalar name", `var f = func() { type byte = Store; func(x *byte) { _ = unsafe.Pointer(x) }(nil) }`, nil, "escape"},
 		{"parameter of a pointer alias", `type ref = *Store; func f(x ref) { _ = unsafe.Pointer(x) }`, nil, "escape"},
@@ -4826,6 +4896,12 @@ func initSliceCases() []initReachCase {
 		{"ranged element", `func f(x *Store) { for x.databaseID[:][0] = range 3 {} }`, nil, "slice"},
 		{"assigned part of an element", `func f(x *Store) { x.dbis[:][0].Rank = 1 }`, nil, "slice"},
 		{"method of an element", `func f(x *Store) { x.dbis[:][0].set() }`, nil, "slice"},
+		{"clone source", `func f(x *Store) []byte { return bytes.Clone(x.databaseID[:]) }`, nil, ""},
+		{"blank assignment", `func f(x *Store) { _ = x.databaseID[:] }`, nil, ""},
+		{"blank declaration", `func f(x *Store) { var _ = (x.databaseID[:]) }`, nil, ""},
+		{"named assignment beside a blank one", `func f(x *Store, y []byte) { _, id := y, x.databaseID[:]; id[0] = 1 }`, nil, "slice"},
+		{"named declaration", `func f(x *Store) { var id = x.databaseID[:]; id[0] = 1 }`, nil, "slice"},
+		{"blank result of a call", `func f(x *Store) { _ = set(x.databaseID[:]) }`, nil, "slice"},
 		{"copy destination", `func f(x *Store, y []byte) { copy(x.databaseID[:], y) }`, nil, "slice"},
 		{"append destination", `func f(x *Store, y []byte) { _ = append(x.databaseID[:0], y...) }`, nil, "slice"},
 		{"append element", `func f(x *Store, y [][]byte) { _ = append(y, x.databaseID[:]) }`, nil, "slice"},
@@ -4918,6 +4994,12 @@ func TestTreeInitialPairV1EntryUses(t *testing.T) {
 		{"method value", `func f(s *Store) { run := s.InitializeTreePairV1; run() }`, []string{"guard.go:f:InitializeTreePairV1"}},
 		{"package method expression", `var run = (*Store).initializeTreePairLockedV1`, []string{"guard.go:package:initializeTreePairLockedV1"}},
 		{"plan binding", `var pair = TreePairV1{exactEmpty: true}`, []string{"guard.go:package:exactEmpty"}},
+		{"plan method value", `func f(c any) { _ = c.(interface{ planV1() }).planV1 }`, []string{"guard.go:f:planV1", "guard.go:f:planV1"}},
+		{"plan of a new call", `func f(id [32]byte) { c := treeInitialCallV1{}; c.operationV1(id) }`, []string{"guard.go:f:treeInitialCallV1", "guard.go:f:operationV1"}},
+		{"plan method expression", `var plan = (*treeInitialCallV1).planV1`, []string{"guard.go:package:treeInitialCallV1", "guard.go:package:planV1"}},
+		{"alias of the call type", `type call = treeInitialCallV1`, []string{"guard.go:package:treeInitialCallV1"}},
+		{"embedded call type", `type wrapper struct { *treeInitialCallV1 }`, []string{"guard.go:package:treeInitialCallV1"}},
+		{"funded entry value", `func f(s *Store) { run := s.treeInitialFundedV1; _ = run }`, []string{"guard.go:f:treeInitialFundedV1"}},
 		{"declaration and string", `func (s *Store) InitializeTreePairV1() { _ = "InitializeTreePairV1" }`, nil},
 	} {
 		t.Run(row.name, func(t *testing.T) {
