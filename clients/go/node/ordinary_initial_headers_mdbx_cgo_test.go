@@ -32,7 +32,7 @@ const (
 type initRecords = []HeaderCandidateRecord148V1
 
 // initSource is one received-header source with its own state. It refuses to advance while its protection names an
-// observation. A set answer replaces the comparison with that state.
+// observation. A set answer replaces the comparison with that state. handed is the observation of the last currency call.
 type initSource struct {
 	id       [32]byte
 	complete bool
@@ -41,6 +41,7 @@ type initSource struct {
 	held     *initialHeaderProtection148
 	answer   func() (bool, error)
 	calls    int
+	handed   *initialHeaderObservation148
 }
 
 // initRead answers for observations of one captured revision.
@@ -51,13 +52,15 @@ type initRead struct {
 
 func (r *initRead) CurrentV1(observation *initialHeaderObservation148) (bool, error) {
 	r.source.calls++
+	r.source.handed = observation
 	if r.source.answer != nil {
 		return r.source.answer()
 	}
 	return r.source.revision == r.revision && r.source.holds(observation), nil
 }
 
-// holds compares every field of the observation with the source's own state, the count before the records.
+// holds compares the source ID, the completeness and the records of the observation with the source's own state, the
+// count before the records.
 func (s *initSource) holds(observation *initialHeaderObservation148) bool {
 	return observation.source == s.id && observation.complete == s.complete &&
 		slices.EqualFunc(observation.received, s.received, initSameRecord)
@@ -213,6 +216,15 @@ func (u *initUse) free(t *testing.T) {
 	u.owner.mu.Unlock()
 }
 
+// asked requires the number of currency calls and that the last one was handed the observation of this use itself.
+func (u *initUse) asked(t *testing.T, calls int) {
+	t.Helper()
+	cxEqual(t, "currency calls", u.source.calls, calls)
+	if calls != 0 {
+		cxEqual(t, "observation handed to the source", u.source.handed == u.in.observation, true)
+	}
+}
+
 // inventory is the next inventory of the owner after a check that the mutex is free.
 func (u *initUse) inventory(t *testing.T) consensus.HeaderCandidateInventory148V1 {
 	t.Helper()
@@ -269,7 +281,7 @@ func (u *initUse) refuse(t *testing.T, want initWant) {
 	if want.uncalled {
 		calls = 0
 	}
-	cxEqual(t, "currency calls", u.source.calls, calls)
+	u.asked(t, calls)
 	cxEqual(t, "owner unchanged", hcInnerOf(u.owner), before)
 	cxEqual(t, "supplied records and Work pointers unchanged", slices.Equal(received, kept), true)
 	cxEqual(t, "supplied Work values unchanged", initWorks(received), works)
@@ -324,7 +336,7 @@ func (u *initUse) admitted(t *testing.T, got initResult, payload uint64, want ..
 		cxEqual(t, "record admitted", ok, true)
 		cxEqual(t, "retained record", r, want[i])
 	}
-	cxEqual(t, "currency calls", u.source.calls, 1)
+	u.asked(t, 1)
 	cxEqual(t, "supplied records and Work pointers after the admission", slices.Equal(u.in.observation.received, u.supplied), true)
 	cxEqual(t, "supplied Work values after the admission", initWorks(u.in.observation.received), u.works)
 	children := map[[32]byte]uint64{}
@@ -584,12 +596,12 @@ func initCurrencyCase(t *testing.T, current bool, cause error, during string, re
 	case during == "latched":
 		initWant{outcome: 2, candidate: 2, cause: cause}.check(t, u.call())
 		hcRefused(t, "next inventory", u.inventory(t), consensus.HeaderCandidateIncompleteV1, 3)
-		cxEqual(t, "currency calls", u.source.calls, 1)
+		u.asked(t, 1)
 		cxEqual(t, "latched owner unchanged", hcInnerOf(u.owner), established)
 	case during == "established":
 		initWant{outcome: 2, candidate: 14, cause: cause}.check(t, u.call())
 		rival.admitted(t, won, uint64(180*len(received)), received...)
-		cxEqual(t, "currency calls", u.source.calls, 1)
+		u.asked(t, 1)
 		cxEqual(t, "established owner unchanged", hcInnerOf(u.owner), established)
 	case !current:
 		u.refuse(t, initWant{outcome: 3, cause: cause})
@@ -1014,6 +1026,9 @@ func initContextRows() []initRow {
 	at := func(after uint64, target byte) func(*initHeaders) initRecords {
 		return func(h *initHeaders) initRecords { return initRecords{initChild(h.genesis, after, target)} }
 	}
+	after := func(seconds uint64, target byte) func(*initHeaders) initRecords {
+		return func(h *initHeaders) initRecords { return initRecords{h.root, initChild(h.genesis, seconds, target)} }
+	}
 	noTarget := func(h *initHeaders) initRecords {
 		raw := h.child.Raw
 		clear(raw[76:108])
@@ -1048,10 +1063,9 @@ func initContextRows() []initRow {
 		{"target-and-work", initWrongWork(at(1, 254)), failed(4), nil},
 		{"genesis-time-and-work", initWrongWork(at(0, 255)), failed(5), nil},
 		{"future-time-and-work", initWrongWork(at(7201, 255)), failed(6), nil},
-		{"genesis-work-and-child-time", func(h *initHeaders) initRecords {
-			h.root.Work = big.NewInt(3)
-			return initRecords{h.root, initChild(h.genesis, 0, 255)}
-		}, failed(5), nil},
+		{"target-after-genesis", after(1, 254), failed(4), nil},
+		{"genesis-time-after-genesis", after(0, 255), failed(5), nil},
+		{"future-time-after-genesis", after(7201, 255), failed(6), nil},
 	}
 }
 
@@ -1100,8 +1114,9 @@ func initCeilingRows() []initRow {
 }
 
 // initWorkBounds supplies memory that faults on a read. The count refusal passes only without a read of the first record.
-// The width and the capacity refusal read the record and pass only without a copy of its whole Work. Readable inputs
-// give the same refusals.
+// The refusals for the width and for wrong facts read the record and pass only without a copy of its whole Work before
+// they are decided. The same holds for the reservation alone, up to its capacity refusal. Readable inputs give the same
+// refusals.
 func initWorkBounds(t *testing.T) {
 	wide := func(bits uint) HeaderCandidateRecord148V1 {
 		r := initSet().child
@@ -1111,21 +1126,31 @@ func initWorkBounds(t *testing.T) {
 	t.Run("count", initCountBound)
 	t.Run("width", func(t *testing.T) {
 		initNew(t, initLimits(), wide(320)).refuse(t, initWant{outcome: 5})
-		r := wide(1 << 20)
-		initNew(t, initLimits(), r).refuse(t, initWant{outcome: 5})
-		r.Work = initUncopiedWork(t)
-		u := initNew(t, initLimits())
-		u.in.observation.received = initRecords{r}
-		u.refuseUnread(t, initWant{outcome: 5})
+		initNew(t, initLimits(), wide(1<<20)).refuse(t, initWant{outcome: 5})
+		initUncopied(t, 320).refuseUnread(t, initWant{outcome: 5})
+	})
+	t.Run("facts", func(t *testing.T) {
+		initNew(t, initLimits(), wide(256)).refuse(t, initWant{outcome: 4})
+		initUncopied(t, 256).refuseUnread(t, initWant{outcome: 4})
 	})
 	t.Run("reservation", func(t *testing.T) {
 		initRefusedReservation(t, wide(1))
 		r := wide(1 << 20)
 		initRefusedReservation(t, r)
-		r.Work = initUncopiedWork(t)
+		r.Work = initUncopiedWork(t, 320)
 		initRefusedReservation(t, r)
 	})
 	t.Run("entry", initEntryAllocations)
+}
+
+// initUncopied hands in one direct child with an unreadable Work of 1 shifted left by bits.
+func initUncopied(t *testing.T, bits int) *initUse {
+	t.Helper()
+	r := initSet().child
+	r.Work = initUncopiedWork(t, bits)
+	u := initNew(t, initLimits())
+	u.in.observation.received = initRecords{r}
+	return u
 }
 
 // initCountBound also compares allocation counts. The two comparisons show a map made for 64 records before the
@@ -1162,8 +1187,8 @@ func (u *initUse) allocations(t *testing.T, want initWant) float64 {
 }
 
 // initEntryAllocations refuses one genesis record for its retained bytes. That call allocates as often as the refusal of
-// a wrong Work, the last check before the reservation, and the refused reservation together. An allocation between the
-// two shows.
+// a wrong Work, the last check before the reservation, and the refused reservation together. An allocation after that
+// check and before the reservation shows. An allocation inside one of the two parts does not.
 func initEntryAllocations(t *testing.T) {
 	limits := initLimits()
 	limits.MaxRetainedBytes = 252
@@ -1221,7 +1246,7 @@ func (u *initUse) refuseUnread(t *testing.T, want initWant) {
 	}
 	want.check(t, got)
 	hcRefused(t, "next inventory", u.inventory(t), consensus.HeaderCandidateIncompleteV1, 1)
-	cxEqual(t, "currency calls", u.source.calls, 1)
+	u.asked(t, 1)
 	cxEqual(t, "owner unchanged", hcInnerOf(u.owner), before)
 }
 
@@ -1250,13 +1275,14 @@ func initUnreadableRecords(t *testing.T) initRecords {
 	return unsafe.Slice((*HeaderCandidateRecord148V1)(unsafe.Pointer(&initPages(t)[0])), 1<<50)
 }
 
-// initUncopiedWork is a positive Work above 320 bits. Only the page of its top word is readable, so its sign and width
-// can be read and a copy faults.
-func initUncopiedWork(t *testing.T) *big.Int {
+// initUncopiedWork is 1 shifted left by bits, a multiple of the word size. Only its top word is readable, so its sign,
+// its width and a comparison with a shorter integer can be decided, and a copy faults.
+func initUncopiedWork(t *testing.T, bits int) *big.Int {
 	t.Helper()
-	pages := initPages(t)
-	words := unsafe.Slice((*big.Word)(unsafe.Pointer(&pages[0])), len(pages)/int(unsafe.Sizeof(big.Word(0))))
-	words[len(words)-1] = 1
+	pages, size := initPages(t), int(unsafe.Sizeof(big.Word(0)))
+	low := bits / (8 * size)
+	words := unsafe.Slice((*big.Word)(unsafe.Pointer(&pages[len(pages)/2-low*size])), low+1)
+	words[low] = 1
 	return new(big.Int).SetBits(words)
 }
 
@@ -1373,18 +1399,19 @@ func initParkedLatch(t *testing.T) {
 	}
 }
 
-// initUnguarded runs f with the guard count set to zero and restores the count. It wakes no waiting call, so that call
-// sees the changes of f only when its guard is released.
+// initUnguarded runs f with the guard count set to zero and restores the count, but not under a held mutex, which
+// would hide the failure. It wakes no waiting call, so that call sees the changes of f only when its guard is released.
 func initUnguarded(o *HeaderCandidateOwner148V1, f func()) {
-	swap := func(guards uint64) uint64 {
-		o.mu.Lock()
-		defer o.mu.Unlock()
-		old := o.guards
-		o.guards = guards
-		return old
-	}
-	held := swap(0)
-	defer swap(held)
+	o.mu.Lock()
+	held := o.guards
+	o.guards = 0
+	o.mu.Unlock()
+	defer func() {
+		if o.mu.TryLock() {
+			o.guards = held
+			o.mu.Unlock()
+		}
+	}()
 	f()
 }
 
@@ -1559,7 +1586,7 @@ func initUnwind(t *testing.T) {
 				cxEqual(t, "original unwind", recovered == tc.want, true)
 				hcRefused(t, "inventory after unwind", u.inventory(t), consensus.HeaderCandidateIncompleteV1, 1)
 				cxEqual(t, "protection during the unwind", unwound, hold)
-				cxEqual(t, "currency calls", u.source.calls, 1)
+				u.asked(t, 1)
 				cxEqual(t, "owner unchanged", hcInnerOf(u.owner), before)
 				u.next(t)
 			})
