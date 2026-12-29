@@ -63,6 +63,16 @@ func obResult(t *testing.T, what string, d ordinaryBasisDisposition, err error, 
 	obSame(t, what, err, wantErr)
 }
 
+// obFunded requires want without an error, or a capacity refusal with the account's capacity error.
+func obFunded(t *testing.T, what string, d ordinaryBasisDisposition, err error, want ordinaryBasisDisposition) {
+	t.Helper()
+	if want != ordinaryBasisCapacityRefused {
+		obResult(t, what, d, err, want, nil)
+	} else if d != want || !mdbx.IsOperationReservationCapacity(err) {
+		t.Fatalf("%s: disposition %d (%v), want a capacity refusal", what, d, err)
+	}
+}
+
 // obWorld is one installation root with its host, optional Stores and an independent reservation owner.
 type obWorld struct {
 	t        *testing.T
@@ -311,9 +321,7 @@ func obEmptyInstallation(t *testing.T) {
 		})
 		obResult(t, "empty installation", d, err, ordinaryBasisEntered, nil)
 	})
-	if inside != 1 || w.guards() != 0 {
-		t.Fatalf("protected uses %d, guards left %d", inside, w.guards())
-	}
+	cxEqual(t, "protected uses and guards left", []any{inside, w.guards()}, []any{1, uint64(0)})
 	obRootHeld(t, "after the operation", w.config.root)
 	id := w.config.installation
 	_, got := c1.LookupContextV1(HeaderContextView148V1{Incarnation: 7, Version: 2, Source: obSource, Authority: [32]byte{8}, Network: id.ChainID, Genesis: id.GenesisHash}, id.GenesisHash)
@@ -339,16 +347,12 @@ func obUnestablished(t *testing.T) {
 			return obEstablishing()(o)
 		}, count)
 		obResult(t, "first valid establishment", d, err, ordinaryBasisEntered, nil)
-		if inside != 1 || version != 2 {
-			t.Fatalf("first valid establishment: uses %d version %d", inside, version)
-		}
+		cxEqual(t, "uses and version of the first valid establishment", []any{inside, version}, []any{1, uint64(2)})
 		d, err = w.host.admit(w.host.headers, func() (ordinaryBasisDisposition, error) {
 			return w.host.protect(1, obCount(&inside))
 		})
 		obResult(t, "guard of a superseded version", d, err, ordinaryBasisStale, nil)
-		if inside != 1 || w.guards() != 0 {
-			t.Fatalf("superseded version: uses %d guards %d", inside, w.guards())
-		}
+		cxEqual(t, "uses and guards of a superseded version", []any{inside, w.guards()}, []any{1, uint64(0)})
 	})
 }
 
@@ -433,9 +437,7 @@ func obCoveredUse(t *testing.T, c obCovered) {
 				return nil
 			})
 		}))
-		if d != c.want || mdbx.IsOperationReservationCapacity(err) != (c.want == ordinaryBasisCapacityRefused) {
-			t.Fatalf("disposition %d (%v), want %d", d, err, c.want)
-		}
+		obFunded(t, c.name, d, err, c.want)
 		journalHeaderMust(t, a.WithReservation(obLane, obNothing))
 	})
 	if want := map[ordinaryBasisDisposition]int{ordinaryBasisEntered: 1}[c.want]; inside != want {
@@ -465,9 +467,8 @@ func obLimitOverflow(t *testing.T) {
 	w.operation(mdbx.TreeOperation, func(a *mdbx.OperationAccount) {
 		inside := 0
 		d, err := w.install(ordinaryBasisFunding{account: a}, math.MaxUint64, obEstablishing(), func(*consensus.HeaderCandidateInventory148V1) { inside++ })
-		if d != ordinaryBasisCapacityRefused || !mdbx.IsOperationReservationCapacity(err) || inside != 0 {
-			t.Fatalf("overflowing limit: disposition %d (%v), uses %d", d, err, inside)
-		}
+		obFunded(t, "overflowing limit", d, err, ordinaryBasisCapacityRefused)
+		cxEqual(t, "uses of an overflowing limit", inside, 0)
 	})
 }
 
@@ -557,15 +558,11 @@ func obReplacedRoot(t *testing.T) {
 	obResult(t, "other header owner under a replaced name", d, err, ordinaryBasisWrongOrigin, nil)
 	d, err = attempt(own)
 	obResult(t, "replaced name", d, err, ordinaryBasisInvalidRoot, syscall.EXDEV)
-	if entered != 0 {
-		t.Fatalf("work entered %d times under a replaced name", entered)
-	}
+	cxEqual(t, "steps under a replaced name", entered, 0)
 	journalHeaderMust(t, errors.Join(os.Remove(root), os.Rename(moved, root)))
 	d, err = attempt(own)
 	obResult(t, "restored name", d, err, ordinaryBasisEntered, nil)
-	if entered != 1 {
-		t.Fatalf("work entered %d times under the restored name", entered)
-	}
+	cxEqual(t, "steps under the restored name", entered, 1)
 	journalHeaderMust(t, errors.Join(os.Rename(root, moved), os.Mkdir(root, 0o700)))
 	identity, err := w.host.lock.DirectoryIdentityV1(moved)
 	if err != nil || identity != w.host.identity {
@@ -615,9 +612,7 @@ func obDenied(t *testing.T, what string, h *ordinaryBasisHost, headers *HeaderCa
 	obResult(t, what+" use", used, useErr, want, nil)
 	obResult(t, what+" retirement", retired, nil, want, nil)
 	obResult(t, what+" close", closed, closeErr, want, nil)
-	if entered != 0 {
-		t.Fatalf("%s: denied use entered", what)
-	}
+	cxEqual(t, what+" steps", entered, 0)
 }
 
 func obCopiedHost(t *testing.T) {
@@ -661,9 +656,7 @@ func obStoreRoles(t *testing.T) {
 	step("second policy open", errOrdinaryBasisBound, policy)
 	w.openSelected()
 	step("second data open", errOrdinaryBasisBound, data)
-	if opened != 3 {
-		t.Fatalf("openers ran %d times, want 3 before the roles were bound", opened)
-	}
+	cxEqual(t, "openers run before the roles were bound", opened, 3)
 	w.closes("close", nil)
 	w.released("after close")
 }
@@ -709,9 +702,7 @@ func obUnhostedClose(t *testing.T) {
 	hcWithin(t, "CloseV1 under a guard", o.CloseV1)
 	next, releaseNext := hcGuard(t, o, 2)
 	defer releaseNext()
-	if next || o.VersionV1() != 2 {
-		t.Fatalf("guard after close: current %v version %d", next, o.VersionV1())
-	}
+	cxEqual(t, "guard and version after close", []any{next, o.VersionV1()}, []any{false, uint64(2)})
 }
 
 // obFailedRootRelease releases the root through a copy of the handle and gives the host's own handle a descriptor number
@@ -824,7 +815,5 @@ func obRepeatedAdmission(t *testing.T) {
 		})
 	})
 	hcWithin(t, "repeated admission", repeated.Wait)
-	if first != ordinaryBasisEntered || plain != 2 {
-		t.Fatalf("repeated admission: first disposition %d, %d steps", first, plain)
-	}
+	cxEqual(t, "first disposition and steps", []any{first, plain}, []any{ordinaryBasisEntered, 2})
 }

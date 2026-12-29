@@ -175,9 +175,7 @@ func (w *obWorld) enters(what string) {
 	entered := 0
 	d, err := w.run(w.request(), func() error { entered++; return nil })
 	obResult(w.t, what, d, err, ordinaryBasisEntered, nil)
-	if entered != 1 {
-		w.t.Fatalf("%s: action ran %d times", what, entered)
-	}
+	cxEqual(w.t, what+" actions", entered, 1)
 }
 
 // refuses requires the exact refusal, no action and no guard left.
@@ -288,6 +286,7 @@ func TestOrdinaryBasisMDBXFixture(t *testing.T) {
 	t.Run("proved Stores", obProvedStores)
 	t.Run("nested Store changes", obNestedStoreChanges)
 	t.Run("early closed roles", obEarlyRoles)
+	t.Run("unwound host close", obUnwoundHostClose)
 	t.Run("held admission", obHeldAdmission)
 	t.Run("held root mode", obHeldRootMode)
 	t.Run("loss under an admission", obHeldLoss)
@@ -305,45 +304,38 @@ func TestOrdinaryBasisMDBXFixture(t *testing.T) {
 }
 
 func obInstalledSingleton(t *testing.T) {
-	for _, c := range []struct {
-		name    string
-		profile mdbx.StorageProfileV1
-		latch   bool
-	}{
-		{"pruned", mdbx.StorageProfilePrunedV1, false},
-		{"archive", mdbx.StorageProfileArchiveV1, false},
-		{"pruned with a pending latch request", mdbx.StorageProfilePrunedV1, true},
-		{"archive with a pending latch request", mdbx.StorageProfileArchiveV1, true},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			w := obInstalled(t, c.profile, obLimits(), nil, obSingleton)
-			if c.latch {
-				w.policy.RequestLatch()
-			}
-			entered, atAction, atDefer := 0, error(nil), errors.New("deferred work did not run")
-			d, err := w.run(w.request(), func() error {
-				defer func() { atDefer = w.held() }()
-				entered, atAction = entered+1, w.held()
-				return nil
-			})
-			obResult(t, "use", d, err, ordinaryBasisEntered, nil)
-			obSame(t, "protection at the action", atAction, nil)
-			obSame(t, "protection at the last deferred work", atDefer, nil)
-			if entered != 1 {
-				t.Fatalf("action ran %d times", entered)
-			}
-			w.policyFree("after use")
-			entered, d, err = w.staged(func(inv *consensus.HeaderCandidateInventory148V1) {
-				cxEqual(t, "fresh inventory", *inv, consensus.HeaderCandidateInventory148V1{Status: consensus.HeaderCandidateCompleteV1, Version: 2, Tips: [][32]byte{w.h1.Hash}, Headers: [][148]byte{w.h1.Raw}, Bytes: 180})
-			})
-			obResult(t, "fresh use", d, err, ordinaryBasisEntered, nil)
-			record, found := w.host.headers.LookupV1(w.h1.Hash)
-			if entered != 1 || !found || record.Parent != w.config.installation.GenesisHash || record.Work.Cmp(big.NewInt(2)) != 0 {
-				t.Fatalf("fresh use ran %d times, record %+v", entered, record)
-			}
-			cxEqual(t, "latch", w.policy.Latch(), policycontrol.LatchStatus{Requested: c.latch})
-		})
+	for name, profile := range map[string]mdbx.StorageProfileV1{"pruned": mdbx.StorageProfilePrunedV1, "archive": mdbx.StorageProfileArchiveV1} {
+		for request, latch := range map[string]bool{"": false, " with a pending latch request": true} {
+			t.Run(name+request, func(t *testing.T) { obInstalledUse(t, profile, latch) })
+		}
 	}
+}
+
+func obInstalledUse(t *testing.T, profile mdbx.StorageProfileV1, latch bool) {
+	w := obInstalled(t, profile, obLimits(), nil, obSingleton)
+	if latch {
+		w.policy.RequestLatch()
+	}
+	entered, atAction, atDefer := 0, error(nil), errors.New("deferred work did not run")
+	d, err := w.run(w.request(), func() error {
+		defer func() { atDefer = w.held() }()
+		entered, atAction = entered+1, w.held()
+		return nil
+	})
+	obResult(t, "use", d, err, ordinaryBasisEntered, nil)
+	obSame(t, "protection at the action", atAction, nil)
+	obSame(t, "protection at the last deferred work", atDefer, nil)
+	cxEqual(t, "actions run", entered, 1)
+	w.policyFree("after use")
+	entered, d, err = w.staged(func(inv *consensus.HeaderCandidateInventory148V1) {
+		cxEqual(t, "fresh inventory", *inv, consensus.HeaderCandidateInventory148V1{Status: consensus.HeaderCandidateCompleteV1, Version: 2, Tips: [][32]byte{w.h1.Hash}, Headers: [][148]byte{w.h1.Raw}, Bytes: 180})
+	})
+	obResult(t, "fresh use", d, err, ordinaryBasisEntered, nil)
+	record, found := w.host.headers.LookupV1(w.h1.Hash)
+	if entered != 1 || !found || record.Parent != w.config.installation.GenesisHash || record.Work.Cmp(big.NewInt(2)) != 0 {
+		t.Fatalf("fresh use ran %d times, record %+v", entered, record)
+	}
+	cxEqual(t, "latch", w.policy.Latch(), policycontrol.LatchStatus{Requested: latch})
 }
 
 // pressured leaves spare bytes of one TreeOperation beside an independent full peer of the same aggregate.
@@ -393,9 +385,7 @@ func (w *obWorld) paid(c obPaid) (entered int, live uint64, full error) {
 			entered, live, full = entered+1, mdbx.FixtureReservationLive(w.owner), a.WithReservation(1, obNothing)
 			return nil
 		})
-		if d != c.want || mdbx.IsOperationReservationCapacity(err) != (c.want == ordinaryBasisCapacityRefused) {
-			w.t.Fatalf("%s: disposition %d (%v), want %d", c.name, d, err, c.want)
-		}
+		obFunded(w.t, c.name, d, err, c.want)
 	})
 	return entered, live, full
 }
@@ -474,8 +464,9 @@ func obChargeSizes(t *testing.T) {
 	obWorkBytes(t)
 }
 
-// obWorkBytes measures the heap bytes that one comparison of the work allocates with empty pools, the least of ten runs.
-// They bound the bytes held at once and may not exceed the charge. Targets of one, three and four words divide differently.
+// obWorkBytes measures the heap bytes that one comparison of the work allocates with empty pools, the least of ten runs,
+// for targets of one, three and four words, which divide differently. The charge has to cover them. Values that stay on the
+// stack are not measured.
 func obWorkBytes(t *testing.T) {
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 	old := mdbx.TreeEndpointV1{Kind: 1, CumulativeChainwork: [40]byte{39: 1}}
@@ -507,9 +498,7 @@ func obPaidPhases(t *testing.T) {
 	atInventory := uint64(0) // before the journal grant
 	entered, d, err := w.staged(func(*consensus.HeaderCandidateInventory148V1) { atInventory = mdbx.FixtureReservationLive(w.owner) })
 	obResult(t, "observation charge", d, err, ordinaryBasisEntered, nil)
-	if atInventory != observation || entered != 1 {
-		t.Fatalf("live at the inventory %d, want %d, action ran %d times", atInventory, observation, entered)
-	}
+	cxEqual(t, "live bytes at the inventory and actions", []any{atInventory, entered}, []any{observation, 1})
 	clipped := obRequestSize() + obInventoryValue + obSorted + 4096
 	for _, c := range []obPaid{
 		{"observation one byte short", 180, 0, observation - 1, ordinaryBasisCapacityRefused},
@@ -570,9 +559,8 @@ func obRefusedBeforeRead(t *testing.T, w *obWorld, observation uint64) {
 			hcWithin(t, "refused charge before a header read", func() { d, err = w.host.use(r, func() error { entered++; return nil }) })
 			return d, err
 		})
-		if d != ordinaryBasisCapacityRefused || !mdbx.IsOperationReservationCapacity(err) || entered != 0 {
-			t.Fatalf("refused charge: disposition %d (%v), action ran %d times", d, err, entered)
-		}
+		obFunded(t, "refused charge", d, err, ordinaryBasisCapacityRefused)
+		cxEqual(t, "actions after a refused charge", entered, 0)
 	})
 }
 
@@ -643,9 +631,7 @@ func obWideView(t *testing.T) {
 	for _, field := range [][]byte{view.Incident.Diagnosis.Error, view.Incident.Diagnosis.Source, view.Incident.Diagnosis.Trigger, view.Incident.Admission.Old, view.Incident.Admission.Destination, view.Incident.Admission.Ownership} {
 		used += cap(field)
 	}
-	if used != 6400 {
-		t.Fatalf("wide View backing %d, want 6400", used)
-	}
+	cxEqual(t, "wide View backing", used, 6400)
 	total := obRequestSize() + obInventoryValue + obSorted + 180 + obJournal
 	w.paidRefusal(obPaid{"wide View one byte short", 180, 0, total - 1, ordinaryBasisCapacityRefused})
 	entered, _, _ := w.paid(obPaid{"wide View at equality", 180, 0, total, ordinaryBasisFullQualification})
@@ -1014,9 +1000,7 @@ func obLiveReader(t *testing.T) {
 			return nil
 		}))
 	})
-	if entered != 1 {
-		t.Fatalf("action ran %d times under the live Reader", entered)
-	}
+	cxEqual(t, "actions under the live Reader", entered, 1)
 }
 
 // obPreGenesisEndpoint receives a record without a parent at height 1 with the work 1 of its header. Only the endpoint's
@@ -1042,7 +1026,10 @@ func obRootMode(t *testing.T) {
 		}
 		d, err := w.run(r, func() error { entered++; return nil })
 		obInvalidRoot(t, "use under root mode "+mode.String(), d, err, errOrdinaryBasisRoot, entered)
-		d, err = w.host.admit(w.host.headers, obCount(&entered))
+		own, selected := w.host.headers, w.host.selected
+		w.host.headers, w.host.selected = nil, new(mdbx.Store) // Before the root check a read of these panics or refuses.
+		d, err = w.host.admit(nil, obCount(&entered))
+		w.host.headers, w.host.selected = own, selected
 		obInvalidRoot(t, "step under root mode "+mode.String(), d, err, errOrdinaryBasisRoot, entered)
 		if info, err := os.Lstat(root); err != nil || info.Mode() != fs.ModeDir|mode {
 			t.Fatalf("root mode %v was changed: %v (%v)", mode, info, err)
@@ -1239,9 +1226,7 @@ func obUnwound(exit string, early bool) obStoreChange {
 		}
 		recovered, returned := obJoined(t, exit, change)
 		obExitResult(t, exit, returned, recovered, 0, nil, sentinel)
-		if calls != 1 {
-			t.Fatalf("%s: the opener or the close ran %d times", exit, calls)
-		}
+		cxEqual(t, exit+" calls of the opener or the close", calls, 1)
 		return nil
 	}
 }
@@ -1257,6 +1242,37 @@ func obJoined(t *testing.T, what string, call func()) (recovered any, returned b
 	})
 	hcWithin(t, what, left.Wait)
 	return recovered, returned
+}
+
+// obReplacing runs open, whose replace renames the root and leaves another directory under its name, and restores the name.
+func obReplacing(t *testing.T, w *obWorld, open func(replace func()) error) error {
+	root, moved := w.config.root, w.config.root+"-moved"
+	err := open(func() { journalHeaderMust(t, errors.Join(os.Rename(root, moved), os.Mkdir(root, 0o700))) })
+	journalHeaderMust(t, errors.Join(os.Remove(root), os.Rename(moved, root)))
+	return err
+}
+
+// obUnwoundHostClose leaves the host close by exit at the third of four Stores. The close of the second one ends by later.
+func obUnwoundHostClose(t *testing.T) {
+	for _, exit := range []string{"panic", "Goexit"} {
+		for _, later := range []string{"success", "error", "panic", "Goexit"} {
+			t.Run(exit+" then "+later, func(t *testing.T) {
+				w, order := obNew(t, mdbx.StorageProfilePrunedV1, obLimits()), []int(nil)
+				first, second := errors.New("exit of the first unwind"), errors.New("end of the next close")
+				for i, how := range []string{"success", later, exit, "success"} {
+					cause := map[bool]error{true: first, false: second}[i == 2]
+					closer := &obCloser{first: map[string]error{"error": cause}[how]}
+					closer.during = func() { order = append(order, i); _ = obLeave(how, cause) }
+					w.admitted("open", func() error { return w.openThird(closer, nil) })
+				}
+				recovered, returned := obJoined(t, exit, func() { _, _ = w.host.close(w.host.headers) })
+				obExitResult(t, exit, returned, recovered, 0, nil, first)
+				cxEqual(t, "attempted Stores", order, []int{3, 2, 1, 0})
+				obRootHeld(t, "after an unwound close", w.config.root)
+				obDenied(t, "after an unwound close", w.host, w.host.headers, ordinaryBasisUnavailable)
+			})
+		}
+	}
 }
 
 func obUnprovedCases() []obUnproved {
@@ -1285,14 +1301,15 @@ func obUnprovedCases() []obUnproved {
 		{"further Store beside an error", 2, obSingleton, nil, third(beside), beside, nil, 1},
 		{"further Store beside an error with a failed close", 2, obSingleton, first, third(beside), beside, []error{first}, 1},
 		{"changed root name", 2, obSingleton, nil, func(t *testing.T, w *obWorld, closer *obCloser) error {
-			root, moved := w.config.root, w.config.root+"-moved"
-			err := openOrdinaryBasisStore(w.host, new(*obCloser), func() (*obCloser, error) {
-				journalHeaderMust(t, errors.Join(os.Rename(root, moved), os.Mkdir(root, 0o700)))
-				return closer, nil
+			return obReplacing(t, w, func(replace func()) error {
+				return openOrdinaryBasisStore(w.host, new(*obCloser), func() (*obCloser, error) { replace(); return closer, nil })
 			})
-			journalHeaderMust(t, errors.Join(os.Remove(root), os.Rename(moved, root)))
-			return err
 		}, syscall.EXDEV, nil, 1},
+		{"changed root name of a policy Store", 0, obSingleton, nil, func(t *testing.T, w *obWorld, closer *obCloser) error {
+			return obReplacing(t, w, func(replace func()) error {
+				return obPolicyOpen(7, nil, func(*testing.T, *obWorld) { replace() })(t, w, closer)
+			})
+		}, syscall.EXDEV, nil, 0},
 		{"failed early close", 2, obSingleton, first, early, first, []error{first}, 1},
 		{"failed early close before a later failure", 2, obSingleton, first, func(t *testing.T, w *obWorld, closer *obCloser) error {
 			journalHeaderMust(t, w.openThird(&obCloser{first: later}, nil))
@@ -1355,14 +1372,17 @@ func obProvedStores(t *testing.T) {
 		obSame(t, "second early close", w.host.closeStore(closer), errOrdinaryBasisBound)
 		beside := errors.New("result without a Store")
 		obSame(t, "further open", openOrdinaryBasisStore(w.host, new(*obCloser), func() (*obCloser, error) { calls++; return nil, beside }), beside)
+		for own, want := range map[error]error{nil: syscall.EXDEV, beside: beside} {
+			obSame(t, "open without a Store under a changed root name", obReplacing(t, w, func(replace func()) error {
+				return openOrdinaryBasisStore(w.host, new(*obCloser), func() (*obCloser, error) { replace(); return nil, own })
+			}), want)
+		}
 		d, err := w.host.observe(ordinaryBasisFunding{account: a}, 0, 180, obCountInventory(&steps))
 		obResult(t, "running observation", d, err, ordinaryBasisEntered, nil)
 	})
 	w.enters("next admission")
 	w.closes("host close", nil)
-	if closer.closes != 1 || last.closes != 1 || calls != 1 || steps != 1 {
-		t.Fatalf("closed %d and %d times, opener ran %d times, observation %d times", closer.closes, last.closes, calls, steps)
-	}
+	cxEqual(t, "closes of both, opener and observation runs", []int{closer.closes, last.closes, calls, steps}, []int{1, 1, 1, 1})
 	w.released("after the host close")
 }
 
@@ -1385,9 +1405,7 @@ func obNestedStoreChanges(t *testing.T) {
 	w.admitted("early close", func() error { return h.closeStore(outer) })
 	w.admitted("next admission", func() error { return nil })
 	w.closes("host close", first)
-	if calls != 0 || kept.closes != 1 || failing.closes != 1 || outer.closes != 1 {
-		t.Fatalf("nested openers ran %d times, closes %d, %d and %d", calls, kept.closes, failing.closes, outer.closes)
-	}
+	cxEqual(t, "nested opener runs and closes", []int{calls, kept.closes, failing.closes, outer.closes}, []int{0, 1, 1, 1})
 	obRootHeld(t, "after an unproved close", w.config.root)
 }
 
@@ -1426,9 +1444,7 @@ func obHeldAdmission(t *testing.T) {
 		obResult(t, "use", d, err, ordinaryBasisEntered, nil)
 		obSame(t, "contender after the use", w.contend(other, &runs), nil)
 	})
-	if steps != 1 || entered != 1 || runs != 0 {
-		t.Fatalf("observation ran %d times, action %d times, contending steps %d times", steps, entered, runs)
-	}
+	cxEqual(t, "observations, actions and contending steps", []int{steps, entered, runs}, []int{1, 1, 0})
 	w.enters("next admission")
 }
 
@@ -1611,9 +1627,7 @@ func obContention(t *testing.T) {
 	obSame(t, "journal at the action", plannedJournal, nil)
 	obSame(t, "journal at the last deferred work", lastJournal, nil)
 	w.enters("first use after contention")
-	if entered != 1 || runs != 0 {
-		t.Fatalf("action ran %d times, contending steps %d times", entered, runs)
-	}
+	cxEqual(t, "actions and contending steps", []int{entered, runs}, []int{1, 0})
 	w.policyFree("after contention")
 	obShape(t, w, "singleton", h.headers.Inventory148V1(180), 2)
 	w.closes("idle close", nil)
@@ -1764,14 +1778,14 @@ func obHostCall(t *testing.T, c obHostState, call, next int, foreign bool, want 
 	w.released("after the last own close")
 }
 
-// effects lists, if compared, closes of a further Store, the data Store, a competing root lock and the header owner.
+// effects lists, if compared, closes of a further Store, both role Stores, a competing root lock and the header owner.
 func (w *obWorld) effects(closer *obCloser, compared bool) []any {
 	if !compared {
 		return nil
 	}
 	lock, root, _ := filelock.AcquireDirectory(w.config.root)
 	_ = lock.Release()
-	return []any{closer.closes, w.selected.IsOpenV1(), root, hcInnerOf(w.host.headers)}
+	return []any{closer.closes, w.selected.IsOpenV1(), w.policyIdle(), root, hcInnerOf(w.host.headers)}
 }
 
 // after is the state that an accepted retirement or close leaves. Other calls leave c, and a use has ended by then.
@@ -1942,7 +1956,10 @@ func obStoppedRelease(t *testing.T, exit string) {
 	}
 	o, r := w.host.headers, w.request()
 	s := w.stopUse(r, exit, sentinel)
-	defer s.resume(o)
+	defer func() {
+		s.resume(o)
+		hcWithin(t, "stopped use at the end of the test", func() { <-s.done })
+	}()
 	obReached(t, "use at the release of its guard", s.stopped, s.done)
 	obEventually(t, "policy Store free before the header guard ends", func() bool { return w.policyIdle() == nil })
 	observation := obRequestSize() + obInventoryValue + obSorted + 180
@@ -1951,15 +1968,11 @@ func obStoppedRelease(t *testing.T, exit string) {
 	})
 	retired := ordinaryBasisEntered
 	hcWithin(t, "retirement at the stopped release", func() { retired = w.host.retire(o) })
-	live := mdbx.FixtureReservationLive(w.owner)
-	if retired != ordinaryBasisBusy || live != observation || o.guards != 1 {
-		t.Fatalf("stopped release: retirement %d, %d bytes charged, %d guards", retired, live, o.guards)
-	}
+	stopped := []any{retired, mdbx.FixtureReservationLive(w.owner), o.guards}
+	cxEqual(t, "retirement, live bytes and guards at the stopped release", stopped, []any{ordinaryBasisBusy, observation, uint64(1)})
 	s.resume(o)
 	hcWithin(t, "use after the release", func() { <-s.done })
-	if live := mdbx.FixtureReservationLive(w.owner); live != 0 || w.guards() != 0 {
-		t.Fatalf("after the stopped use: %d bytes charged, guards left %d", live, w.guards())
-	}
+	cxEqual(t, "bytes charged and guards after the stopped use", []uint64{mdbx.FixtureReservationLive(w.owner), w.guards()}, []uint64{0, 0})
 	if exit == "refusal" {
 		obResult(t, exit, s.d, s.err, ordinaryBasisFullQualification, nil)
 		w.refuses("next use after the refusal", w.request(), ordinaryBasisFullQualification, nil)
@@ -2096,9 +2109,7 @@ func obCleanupOrder(t *testing.T) {
 	w.openSelected()
 	w.establish(obSingleton(w)...)
 	_, _ = w.endView(0) // requires a clean View
-	obRootHeld(t, "before the close", w.config.root)
-	obRootHeld(t, "policy directory before the close", w.policyDir())
-	obRootHeld(t, "data writer before the close", w.dataDir())
+	w.owns("before the close")
 	var d ordinaryBasisDisposition
 	var err error
 	done := make(chan struct{})
