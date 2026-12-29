@@ -293,6 +293,8 @@ func TestImageCompleteTargetStoredRecord(t *testing.T) {
 	logicalMDBXAssert(t, genErr == nil && genHdr.UtxoRoot != w.entries.root, "genesis root parse or distinctiveness: %v", genErr)
 	pinHdr, pinErr := ParseInitial148HeaderBytes(w.facts[15_000].RawHeader[:])
 	logicalMDBXAssert(t, pinErr == nil && pinHdr.UtxoRoot == w.entries.root, "pin 15000 root match: %v", pinErr)
+	pin100Hdr, pin100Err := ParseInitial148HeaderBytes(w.facts[100].RawHeader[:])
+	logicalMDBXAssert(t, pin100Err == nil && pin100Hdr.UtxoRoot == w.entries.root, "pin 100 root match: %v", pin100Err)
 	work999 := imageCompleteWork40FromUint64(999)
 	work15999 := imageCompleteWork40FromUint64(15_999)
 	logicalMDBXAssert(t, w.facts[720].CumulativeChainwork != work999 && w.facts[15_000].CumulativeChainwork != work15999, "distinct unchecked work preconditions failed")
@@ -514,6 +516,25 @@ func TestImageCompleteTargetStoredRecord(t *testing.T) {
 			},
 			failHeight:  &height15839,
 			wantLookups: []uint64{15_000}, wantVerdict: imageCompleteTargetWrong,
+		},
+		{
+			name: "pin_hash_at_base_matching_path_pin_height_disproves_without_lookup", pinHeight: 15_000, validateEdit: true,
+			editIntent: func(in *ImageSourceIntentV1) {
+				in.Context.PinBlockHash = w.facts[720].Hash
+				in.Base.BlockHash = targetFlipBit(w.facts[720].Hash)
+				in.Target.TipHash = targetFlipBit(w.facts[15_840].Hash)
+			},
+			failLookups: true, wantLookups: nil, wantVerdict: imageCompleteTargetWrong,
+		},
+		{
+			name: "base_hash_at_pin_matching_path_base_height_disproves_early", pinHeight: 100, validateEdit: true,
+			editIntent: func(in *ImageSourceIntentV1) {
+				in.Context.PinBlockHash = targetFlipBit(w.facts[100].Hash)
+				in.Base.BlockHash = w.facts[100].Hash
+				in.Target.TipHash = targetFlipBit(w.facts[15_840].Hash)
+			},
+			failHeight:  &height15839,
+			wantLookups: []uint64{100}, wantVerdict: imageCompleteTargetWrong,
 		},
 	}
 	for _, tc := range cases {
@@ -794,8 +815,23 @@ func testTargetBaseBindingContradictions(t *testing.T, w *historyTestWorld) {
 			logicalMDBXAssert(t, res.verdict == tc.wantVerdict && res.cause == nil && !res.fromSource, "base binding result = %+v, want %d", res, tc.wantVerdict)
 			logicalMDBXAssert(t, (attempt != nil) == (tc.wantVerdict == imageCompleteTargetMatch), "attempt presence mismatch: %v", attempt != nil)
 			assertTargetBalanceDelta(t, r.alias, before, targetLookupCosts(uint64(len(tc.wantLookups))))
+			if attempt != nil && tc.expectedBaseHeight != path.record.baseHeight {
+				assertTargetBoundBaseHeight(t, r, attempt, path)
+			}
 		})
 	}
+}
+
+func assertTargetBoundBaseHeight(t *testing.T, r *targetTestRun, attempt *imageCompleteTargetAttempt, path imageCompleteTargetPath) {
+	t.Helper()
+	r.clearLog()
+	beforeCmp := r.alias.Spent()
+	stored := path.record
+	stored.targetHash = targetFlipBit(stored.targetHash)
+	cmpRes := attempt.compare(r, stored)
+	logicalMDBXAssert(t, slices.Equal(r.lookups, []uint64{100, 15_839, 15_840}), "bound base compare lookups = %v, want [100 15839 15840]", r.lookups)
+	logicalMDBXAssert(t, cmpRes.verdict == imageCompleteTargetLocal && cmpRes.cause == nil && !cmpRes.fromSource, "bound base compare result = %+v, want local", cmpRes)
+	assertTargetBalanceDelta(t, r.alias, beforeCmp, targetLookupCosts(3))
 }
 
 func targetTipHeaderWithWork(t *testing.T, src ImageCompleteHeaderFactV1, wantWork int64) ([Initial148HeaderBytes]byte, [32]byte) {
