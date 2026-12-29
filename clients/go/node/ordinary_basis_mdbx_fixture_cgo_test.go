@@ -1645,7 +1645,7 @@ func obIdleLifetime(t *testing.T) {
 }
 
 // obBusyRetirement holds the header owner's mutex, for which only CloseV1 can wait in a retirement. Once the mutex has a
-// waiter, an admission that ends before CloseV1 has ended, and one that lasts through it stays until the release.
+// waiter, an admission that does not last through CloseV1 is already over, and one that does stays until the release.
 func obBusyRetirement(t *testing.T, w *obWorld, other *HeaderCandidateOwner148V1) {
 	h, o, d, runs := w.host, w.host.headers, ordinaryBasisBusy, 0
 	var retirement sync.WaitGroup
@@ -2153,7 +2153,7 @@ func obCleanupOrder(t *testing.T) {
 	obRootFree(t, "after close", w.config.root, w.host.identity)
 }
 
-// obCauses requires an entered close with nil, the one given error or the given errors joined in their order.
+// obCauses requires an entered close with nil, the one given error or what errors.Join returns for the given errors.
 func obCauses(t *testing.T, what string, d ordinaryBasisDisposition, err error, want ...error) {
 	t.Helper()
 	joined, isJoined := any(err).(interface{ Unwrap() []error })
@@ -2162,7 +2162,7 @@ func obCauses(t *testing.T, what string, d ordinaryBasisDisposition, err error, 
 		obResult(t, what, d, err, ordinaryBasisEntered, nil)
 	case len(want) == 1:
 		obResult(t, what, d, err, ordinaryBasisEntered, want[0])
-	case d != ordinaryBasisEntered || !isJoined || !slices.Equal(joined.Unwrap(), want):
+	case d != ordinaryBasisEntered || !isJoined || reflect.TypeOf(err) != reflect.TypeOf(errors.Join(want...)) || !slices.Equal(joined.Unwrap(), want):
 		t.Fatalf("%s: disposition %d (%v), want %v", what, d, err, want)
 	}
 }
