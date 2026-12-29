@@ -3800,67 +3800,85 @@ func boundType(types map[string]*ast.TypeSpec, name *ast.Ident) *ast.TypeSpec {
 	return spec
 }
 
-// typeArguments binds the parameters of generic type declarations to the arguments of the instances met so far.
-type typeArguments map[*ast.Object]ast.Expr
+// typeParameter identifies a type parameter by the field that declares it and by its name, as one field can declare several.
+type typeParameter struct {
+	declaration any
+	name        string
+}
 
-// bind records the arguments of one instance of the generic type that expression names.
-func (bound typeArguments) bind(types map[string]*ast.TypeSpec, expression ast.Expr, arguments ...ast.Expr) {
+func parameterOf(name *ast.Ident) typeParameter {
+	if name.Obj == nil {
+		return typeParameter{}
+	}
+	return typeParameter{name.Obj.Decl, name.Name}
+}
+
+// scopedType is a type expression with the arguments of the generic instance around it. An argument keeps the scope in which
+// its instance is written, so instances of one generic type do not share arguments.
+type scopedType struct {
+	expression ast.Expr
+	arguments  map[typeParameter]scopedType
+}
+
+// instance returns the generic type that expression names, scoped to arguments written in the scope of outer.
+func (outer scopedType) instance(types map[string]*ast.TypeSpec, expression ast.Expr, arguments ...ast.Expr) scopedType {
+	inner := scopedType{expression, map[typeParameter]scopedType{}}
 	name, ok := ast.Unparen(expression).(*ast.Ident)
 	if !ok {
-		return
+		return inner
 	}
 	spec := boundType(types, name)
 	if spec == nil || spec.TypeParams == nil {
-		return
+		return inner
 	}
 	for _, field := range spec.TypeParams.List {
 		for _, parameter := range field.Names {
 			if len(arguments) != 0 {
-				bound[parameter.Obj], arguments = arguments[0], arguments[1:]
+				inner.arguments[parameterOf(parameter)] = scopedType{arguments[0], outer.arguments}
+				arguments = arguments[1:]
 			}
 		}
 	}
+	return inner
 }
 
-// typeStep returns the type one step behind expression: the target of a pointer, the generic type of an instance, the argument
-// of a type parameter or the type of a declaration. It returns nil for a type that has none.
-func typeStep(types map[string]*ast.TypeSpec, bound typeArguments, expression ast.Expr) ast.Expr {
-	switch value := expression.(type) {
+// typeStep returns the type one step behind current: the target of a pointer, the generic type of an instance, the argument of a
+// type parameter or the type of a declaration. A type that has none gives no expression.
+func typeStep(types map[string]*ast.TypeSpec, current scopedType) scopedType {
+	switch value := current.expression.(type) {
 	case *ast.StarExpr:
-		return value.X
+		return scopedType{value.X, current.arguments}
 	case *ast.IndexExpr:
-		bound.bind(types, value.X, value.Index)
-		return value.X
+		return current.instance(types, value.X, value.Index)
 	case *ast.IndexListExpr:
-		bound.bind(types, value.X, value.Indices...)
-		return value.X
+		return current.instance(types, value.X, value.Indices...)
 	case *ast.Ident:
-		if argument := bound[value.Obj]; value.Obj != nil && argument != nil {
+		if argument, ok := current.arguments[parameterOf(value)]; ok {
 			return argument
 		}
 		if spec := boundType(types, value); spec != nil {
-			return spec.Type
+			return scopedType{spec.Type, current.arguments}
 		}
 	}
-	return nil
+	return scopedType{}
 }
 
 // typeShape follows type names, instances, parentheses and pointers to the package type Store or Reader, which it names, or to a
 // type that is no declared name. A cycle ends after more steps than a declared chain has.
-func typeShape(types map[string]*ast.TypeSpec, bound typeArguments, expression ast.Expr) (ast.Expr, string) {
+func typeShape(types map[string]*ast.TypeSpec, current scopedType) (scopedType, string) {
 	for range 1000 {
-		expression = ast.Unparen(expression)
-		name, ok := expression.(*ast.Ident)
+		current.expression = ast.Unparen(current.expression)
+		name, ok := current.expression.(*ast.Ident)
 		if ok && slices.Contains([]string{"Store", "Reader"}, name.Name) && boundType(types, name) == types[name.Name] {
-			return expression, name.Name
+			return current, name.Name
 		}
-		next := typeStep(types, bound, expression)
-		if next == nil {
-			return expression, ""
+		next := typeStep(types, current)
+		if next.expression == nil {
+			return current, ""
 		}
-		expression = next
+		current = next
 	}
-	return expression, ""
+	return current, ""
 }
 
 // unsafePointers marks the expressions in files that name the type unsafe.Pointer through the imports of their file.
@@ -3883,8 +3901,8 @@ func unsafeConversion(types map[string]*ast.TypeSpec, pointers map[ast.Expr]bool
 	if _, pointer := ast.Unparen(function).(*ast.StarExpr); pointer {
 		return false
 	}
-	shape, _ := typeShape(types, typeArguments{}, function)
-	return pointers[shape]
+	shape, _ := typeShape(types, scopedType{expression: function})
+	return pointers[shape.expression]
 }
 
 // unprovenPointer reports whether a declared parameter type is, through type names too, a pointer to anything but a proved
@@ -3926,9 +3944,9 @@ func pointerEscape(types map[string]*ast.TypeSpec, pointers map[ast.Expr]bool, f
 }
 
 // compositeOmitted records in omitted the key and element types of literal for its inner literals written without a type.
-func compositeOmitted(omitted map[*ast.CompositeLit]ast.Expr, literal *ast.CompositeLit, shape ast.Expr) {
+func compositeOmitted(omitted map[*ast.CompositeLit]scopedType, literal *ast.CompositeLit, shape scopedType) {
 	var key, element ast.Expr
-	switch value := shape.(type) {
+	switch value := shape.expression.(type) {
 	case *ast.ArrayType:
 		element = value.Elt
 	case *ast.MapType:
@@ -3936,7 +3954,7 @@ func compositeOmitted(omitted map[*ast.CompositeLit]ast.Expr, literal *ast.Compo
 	}
 	note := func(expression, typ ast.Expr) {
 		if inner, ok := expression.(*ast.CompositeLit); ok && inner.Type == nil {
-			omitted[inner] = typ
+			omitted[inner] = scopedType{typ, shape.arguments}
 		}
 	}
 	for _, value := range literal.Elts {
@@ -3952,17 +3970,17 @@ func compositeOmitted(omitted map[*ast.CompositeLit]ast.Expr, literal *ast.Compo
 // including a literal whose type the source omits inside another one.
 func protectedComposites(types map[string]*ast.TypeSpec, file *ast.File) []string {
 	var found []string
-	omitted, bound := map[*ast.CompositeLit]ast.Expr{}, typeArguments{}
+	omitted := map[*ast.CompositeLit]scopedType{}
 	ast.Inspect(file, func(node ast.Node) bool {
 		literal, ok := node.(*ast.CompositeLit)
 		if !ok || len(literal.Elts) == 0 {
 			return true
 		}
-		shape := literal.Type
-		if shape == nil {
+		shape := scopedType{expression: literal.Type}
+		if literal.Type == nil {
 			shape = omitted[literal]
 		}
-		shape, protected := typeShape(types, bound, shape)
+		shape, protected := typeShape(types, shape)
 		if protected != "" {
 			found = append(found, protected)
 		}
@@ -4020,8 +4038,9 @@ func visitPackageNode(root ast.Node, params []*ast.Field, visit func(fn *ast.Fun
 }
 
 // treeEntryUses lists file:declaration:name for the identifiers of the shared tree entry, its locked owner, the initialization
-// publisher, its call type and the methods that build its plan, and the exact-empty binding, outside a function's own name.
-// Calls, method values, literals, type names and captured references count alike.
+// publisher, its locked and funded steps, its call type, the methods that build its plan and the exact-empty binding, outside
+// a function's own name. Calls, method values, literals, type names and captured references count alike. The match goes by
+// name alone, so a use of another declaration of the same name is listed too.
 func treeEntryUses(filename string, file *ast.File) []string {
 	var uses []string
 	visitDeclarations(file, func(fn *ast.FuncDecl, node ast.Node) {
@@ -4836,6 +4855,9 @@ func initCompositeCases() []initReachCase {
 		{"local name for an instance of two arguments", `type S[K, V any] = Store; func f() { type L = S[int, bool]; _ = &L{canonicalOwnerVerified: true} }`, []string{"Store"}, ""},
 		{"argument of a generic element", `type L[K, T any] []T; var x = L[int, *Reader]{{ownerVerified: true}}`, []string{"Reader"}, ""},
 		{"argument beside a generic element", `type L[K, T any] []K; var x = L[int, Reader]{{ownerVerified: true}}`, nil, ""},
+		{"argument beside an inner instance", `type M[K comparable, V any] map[K]V; type Key struct{ f any }; var x = M[Key, *Reader]{{f: M[int, int]{1: 2}}: {ownerVerified: true}}`, []string{"Reader"}, ""},
+		{"other argument beside an inner instance", `type M[K comparable, V any] map[K]V; type Key struct{ f any }; type Row struct{ ownerVerified bool }; var x = M[Key, Row]{{f: M[int, *Reader]{1: nil}}: {ownerVerified: true}}`, nil, ""},
+		{"argument through two generic types", `type L[T any] []T; type N[T any] []L[T]; var x = N[Reader]{{{ownerVerified: true}}}`, []string{"Reader"}, ""},
 		{"instance of another generic type", `type Row[T any] struct{ ownerVerified bool; next *T }; var x = Row[Reader]{ownerVerified: true}`, nil, ""},
 		{"cyclic type names", `type A = B; type B = A; var x = A{ownerVerified: true}`, nil, ""},
 		{"local type outside its block", `func f() { { type Reader struct{}; _ = Reader{} }; _ = Reader{ownerVerified: true} }`, []string{"Reader"}, ""},

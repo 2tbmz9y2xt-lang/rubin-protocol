@@ -1126,6 +1126,7 @@ func initPlanBesideHeld(t *testing.T) {
 			s, _, _ := initStore(t, 7)
 			r := initRun(t, s, reservationOwner(t, specRMin), specLaneMax-initTotal, profile, func(*Reader, uint64) error { return nil })
 			r.require(t, CommitTruthNew, 3, true)
+			mustEnvironment(t, r.err)
 		}
 		return
 	}
