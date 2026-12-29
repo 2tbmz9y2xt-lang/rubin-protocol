@@ -3658,6 +3658,7 @@ func TestCanonicalImageEvidenceLocalImport(t *testing.T) {
 			generation uint64
 		}{
 			{"olderPair", 6, 9},
+			{"overlapBelow", 6, 8},
 			{"foreignSameIDs", 7, 7},
 			{"newerPair", 6, 6},
 		} {

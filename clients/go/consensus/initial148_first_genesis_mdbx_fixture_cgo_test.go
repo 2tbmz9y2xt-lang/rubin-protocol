@@ -1179,6 +1179,7 @@ func fgImageImportWant(t *testing.T, w *fgWorld) CanonicalImageEvidence {
 }
 
 // fgImageImportCase names the active pair by its CURRENT ID and the original pair of database 06 by both IDs.
+// A zero original pair keeps full history on both roles, and lag then only applies the LAG prefix.
 type fgImageImportCase struct {
 	name                         string
 	database                     byte
@@ -1195,10 +1196,10 @@ func fgImageImportWorld(t *testing.T, tc fgImageImportCase) (*fgWorld, Canonical
 	owner, lag := fgImageOwner(t, w, true), w.emptyBinding()
 	owner.Authority.Authority.NextGenerationID = tc.next
 	w.seedAuthority(t, owner.Authority)
-	if !tc.current && !tc.lag {
-		return w, owner, lag
+	var ref mdbx.TreeImportReferenceV1
+	if tc.originalCurrent != 0 {
+		ref = fgImageReference(t, w, tc.originalCurrent, tc.originalLag)
 	}
-	ref := fgImageReference(t, w, tc.originalCurrent, tc.originalLag)
 	if tc.originalCurrent == 7 && tc.originalLag == 8 {
 		logicalMDBXAssert(t, ref.EvidenceID == fgImageImportWant(t, w).Import.EvidenceID, "import evidence ID %x", ref.EvidenceID)
 	}
@@ -1255,6 +1256,7 @@ func TestCanonicalImageEvidenceImportSequence(t *testing.T) {
 	}
 	for _, tc := range []fgImageImportCase{
 		{"olderPair", 6, 9, 11, true, false, 7, 8},
+		{"overlapBelow", 6, 8, 10, true, false, 7, 8},
 		{"foreignSameIDs", 7, 7, 9, true, false, 7, 8},
 		{"newerPair", 6, 6, 9, true, false, 7, 8},
 		{"olderPairShared", 6, 9, 11, true, true, 7, 8},
@@ -1271,6 +1273,7 @@ func TestCanonicalImageEvidenceImportSequence(t *testing.T) {
 }
 
 // fgImageAppliedLag copies the stored singleton into LAG under its own generation keys.
+// A zero reference keeps the full history of the copied binding.
 func fgImageAppliedLag(t *testing.T, w *fgWorld, root mdbx.RootBindingV1, ref mdbx.TreeImportReferenceV1) mdbx.RootBindingV1 {
 	t.Helper()
 	op := w.outpoint(t)
@@ -1288,12 +1291,17 @@ func fgImageAppliedLag(t *testing.T, w *fgWorld, root mdbx.RootBindingV1, ref md
 	w.seed(t, 8, key, rows[0].Value)
 	w.seed(t, 1, btUTXOKey(w.lag, op), rows[1].Value)
 	w.seed(t, 0, btMeta(0x10, w.lag), mdbx.LogicalCounterValue(89, 1))
+	if ref == (mdbx.TreeImportReferenceV1{}) {
+		w.seedBinding(t, w.lag, root)
+		return root
+	}
 	ref.OriginalRole = 2
 	return fgImageImportedBinding(t, w, w.lag, root, ref)
 }
 
 func TestCanonicalImageEvidenceLagImport(t *testing.T) {
 	for _, tc := range []fgImageImportCase{
+		{"fullHistoryApplied", 7, 1, 3, false, true, 0, 0},
 		{"olderPair", 6, 9, 11, false, true, 7, 8},
 		{"olderPairWithGap", 6, 11, 13, false, true, 7, 8},
 		{"foreignOlderWithGap", 7, 11, 13, false, true, 7, 8},

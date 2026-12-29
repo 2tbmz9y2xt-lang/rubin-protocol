@@ -882,6 +882,7 @@ func TestCanonicalImageEvidenceImport(t *testing.T) {
 		{"lag", func(ref *consensus.CanonicalImageImport) { ref.OriginalLagID = 0 }},
 		{"same", func(ref *consensus.CanonicalImageImport) { ref.OriginalLagID = 7 }},
 		{"role", func(ref *consensus.CanonicalImageImport) { ref.OriginalRole = 2 }},
+		{"zeroRole", func(ref *consensus.CanonicalImageImport) { ref.OriginalRole = 0 }},
 		{"evidence", func(ref *consensus.CanonicalImageImport) { ref.EvidenceID[0]++ }},
 		{"otherDatabase", func(ref *consensus.CanonicalImageImport) { ref.OriginalDatabaseID[0] = 5 }},
 		{"otherPair", func(ref *consensus.CanonicalImageImport) { ref.OriginalCurrentID, ref.OriginalLagID = 9, 10 }},
@@ -895,13 +896,11 @@ func TestCanonicalImageEvidenceImport(t *testing.T) {
 			if tc.change != nil {
 				tc.change(f.result.Value.Import)
 				switch tc.name {
-				case "database", "current", "lag", "same", "role":
+				case "database", "current", "lag", "same", "role", "zeroRole":
 					tc.change(expected.Import)
 				}
 			}
-			bound := expected
-			ref := *expected.Import
-			bound.Import = &ref
+			bound := copyImageFacts(expected)
 			f.engine.chainState.imageSource.current = bound
 			if tc.change == nil {
 				results := f.repeat(t, expected)
