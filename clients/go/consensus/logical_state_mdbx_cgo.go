@@ -910,13 +910,13 @@ func ReadCanonicalImageMDBX(reader *mdbx.Reader, pair mdbx.TreePairQualification
 	return readCanonicalImageCounters(reader, owner, registry)
 }
 
-// validImageImportAllocation bounds each role's original pair in its own database.
+// validImageImportAllocation requires imported roles to be applied and bounds the original pair in its own database.
 func validImageImportAllocation(binding *mdbx.RootBindingV1, next uint64) bool {
 	ref := binding.Assurance.Import
 	if ref == nil {
 		return true
 	}
-	if !validImageImportPair(ref.OriginalCurrentID, ref.OriginalLagID) {
+	if binding.Endpoint.Kind != mdbx.TreeEndpointAppliedV1 || !validImageImportPair(ref.OriginalCurrentID, ref.OriginalLagID) {
 		return false
 	}
 	return ref.OriginalDatabaseID != binding.DatabaseID || ref.OriginalLagID < next

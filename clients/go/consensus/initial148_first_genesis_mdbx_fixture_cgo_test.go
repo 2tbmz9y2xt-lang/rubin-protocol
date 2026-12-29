@@ -1291,6 +1291,39 @@ func TestCanonicalImageEvidenceLagImport(t *testing.T) {
 	}
 }
 
+func TestCanonicalImageEvidencePreGenesisImport(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		role mdbx.TreeOriginalRoleV1
+	}{
+		{"current", 1},
+		{"lag", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := fgNew(t, [32]byte{7}, 1, 2)
+			currentApplied := tc.role == 2
+			if currentApplied {
+				fgTuple(t, w.call(), "ACCEPTED", 2, 3)
+			}
+			owner, lag := fgImageOwner(t, w, currentApplied), w.emptyBinding()
+			binding, generation := &owner.Binding, w.current
+			if tc.role == 2 {
+				binding, generation = &lag, w.lag
+			}
+			ref := fgImageReference(t, w, 7, 8)
+			ref.OriginalRole = tc.role
+			binding.Assurance = mdbx.TreeAssuranceV1{Kind: 2, Import: &ref}
+			w.seedBinding(t, generation, *binding)
+			fgImagePairView(t, w, owner, lag, 0, func(r *mdbx.Reader, pair fgImagePair) {
+				got, probe, err := fgImageProbe(w, r, pair.complete, owner, fgImageCaps(t))
+				logicalMDBXAssert(t, pair.complete.HealthyOn(r), "import refusal invalidated the reader")
+				requireImageRequests(t, got, probe, err, 0)
+				requireImageFailure(t, got, "STORE_INTEGRITY", CanonicalImageError("canonical image identity mismatch"))
+			})
+		})
+	}
+}
+
 func TestCanonicalImageEvidenceImported(t *testing.T) {
 	w := fgNew(t, [32]byte{7}, 1, 2)
 	fgTuple(t, w.call(), "ACCEPTED", 2, 3)
