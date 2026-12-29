@@ -1248,6 +1248,7 @@ func initCountBound(t *testing.T) {
 	few, all := initNew(t, limits, most[:2]...), initNew(t, limits, most...)
 	few.blind()
 	all.blind()
+	initWant{outcome: 5}.check(t, all.call())
 	least, got := initAllocatedBytes(few), initAllocatedBytes(all)
 	if got >= least+100*4094/16 {
 		t.Fatalf("100 count refusals allocate %d bytes for 4096 records and %d for 2", got, least)
@@ -1272,12 +1273,13 @@ func initAllocatedBytes(u *initUse) uint64 {
 	return least
 }
 
-// allocations refuses once and then counts the allocations of the same call under a source that only answers true.
+// allocations refuses once and then counts the allocations of the same call under a source that only answers true. It
+// takes the least of 50 single calls, because a division of math/big allocates again when its pool lost the last item.
 func (u *initUse) allocations(t *testing.T, want initWant) float64 {
 	t.Helper()
 	u.refuse(t, want)
 	u.blind()
-	return minAllocsPerRun(100, 5, func() { u.call() })
+	return minAllocsPerRun(1, 50, func() { u.call() })
 }
 
 // initEntryAllocations refuses each nonempty shape for its retained bytes. That call allocates as often as the refusal of
