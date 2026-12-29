@@ -858,9 +858,13 @@ func initChangedControl(mode uint32) initFault {
 
 // initCrossedChange sets one row after a commit attempt, applied in mode 3 and without effect in mode 7.
 func initCrossedChange(mode uint32, rank uint8, key, value []byte) initFault {
-	return func(s, _ *Store, run func()) (fixtureLargeEvidence, error) {
-		return initChanged(s, rank, key, value, func() (fixtureLargeEvidence, error) {
-			return fixtureLargeFault(s, mode, rank, key, run)
+	return func(s, main *Store, run func()) (fixtureLargeEvidence, error) {
+		target, targetRank := s, rank
+		if rank == initMain {
+			target, targetRank = main, 0
+		}
+		return initChanged(target, targetRank, key, value, func() (fixtureLargeEvidence, error) {
+			return fixtureLargeFault(target, mode, targetRank, key, run)
 		})
 	}
 }
@@ -989,6 +993,7 @@ type initStrictRow struct {
 func initStrictImage(t *testing.T) {
 	rows := []initStrictRow{
 		{"applied/changed-counter", initCrossedChange(3, 0, initLagCounter(), append(make([]byte, 15), 1)), false, 22, 0, 1},
+		{"applied/changed-control", initCrossedChange(3, 0, []byte{3}, bytes.Repeat([]byte{0x5a}, 32)), false, 22, 0, 1},
 		{"unapplied/changed-control", initCrossedChange(7, 0, []byte{3}, bytes.Repeat([]byte{0x5a}, 32)), false, 22, 0, 1},
 		{"applied/" + initTable(initMain), initNoiseFault(6, initMain), false, 22, 0, 1},
 		{"applied/catalog-read", initNameFault(8), true, 21, 1, 0},
@@ -997,7 +1002,7 @@ func initStrictImage(t *testing.T) {
 	for rank := range initMain {
 		rows = append(rows, initStrictRow{"applied/" + initTable(rank), initNoiseFault(3, rank), false, 22, 0, 1})
 	}
-	for _, rank := range []uint8{0, 2, 8} {
+	for _, rank := range []uint8{0, 2, 8, initMain} {
 		rows = append(rows, initStrictRow{"unapplied/" + initTable(rank), initCrossedChange(7, rank, initNoise(), []byte{0x7f}), false, 22, 0, 1})
 	}
 	for _, row := range rows {
