@@ -423,6 +423,24 @@ func TestCanonicalImageEvidenceImport(t *testing.T) {
 }
 
 func TestCanonicalImageEvidenceShapes(t *testing.T) {
+	t.Run("missingValueAndInvalidGeneration", func(t *testing.T) {
+		f := newImageFixture(t, true)
+		expected := imageFacts(true)
+		expected.Generation = 0
+		f.engine.chainState.imageSource.current = expected
+		f.result.Value = nil
+		got := f.capture(t, expected)
+		f.engine.chainState.imageSource.current = imageFacts(true)
+		f.retry(t)
+		requireImageLocal(t, got)
+	})
+	t.Run("directPairFailure", func(t *testing.T) {
+		f := newImageFixture(t, true)
+		f.result = consensus.CanonicalImageResult{Kind: "UNAVAILABLE", Cause: consensus.ImagePairUnavailable}
+		got := f.capture(t, imageFacts(true))
+		f.retry(t)
+		requireImageRefusal(t, got, "UNAVAILABLE", consensus.CanonicalImageError("canonical image pair unavailable"))
+	})
 	for _, kind := range []consensus.CanonicalImageKind{"PRESENT", "UNAVAILABLE", "STORE_INTEGRITY", "LOCAL_INVARIANT", "unknown", ""} {
 		for _, value := range []bool{false, true} {
 			for _, cause := range []string{"nil", "wrapped", "typedNil"} {

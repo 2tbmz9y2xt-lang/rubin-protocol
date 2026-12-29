@@ -3367,6 +3367,30 @@ func imageTestFinal(t *testing.T, next uint64) CanonicalImageFacts {
 }
 
 func TestCanonicalImageEvidenceEnvelope(t *testing.T) {
+	t.Run("matchingNativeTotals", func(t *testing.T) {
+		f := imageTestFacts(t, true)
+		f.LogicalStateBytes, f.UTXOEntries = 224, 4
+		owner := CanonicalImageContext{
+			Authority: mdbx.TreeAuthorityV1{
+				Authority:       mdbx.StorageAuthorityV1{Version: 1, ActiveProfile: 1, ActiveGenerationID: 1, NextGenerationID: 3, Phase: 1, Lifecycle: 1},
+				LagGenerationID: 2,
+			},
+			Binding: mdbx.RootBindingV1{
+				DatabaseID: f.DatabaseID, ChainID: f.ChainID, GenesisHash: f.GenesisHash, CommitmentVersion: 1,
+				RootDigest: f.RootDigest, Assurance: mdbx.TreeAssuranceV1{Kind: 1},
+				Endpoint: mdbx.TreeEndpointV1{Kind: 1, BlockHash: f.BlockHash, CumulativeChainwork: f.CumulativeChainwork},
+				Top:      mdbx.TreeTopV1{Kind: 2, Node: &mdbx.TreeNodeIDV1{Kind: 2}},
+			},
+			Totals: mdbx.TreeRoleCountersV1{LogicalStateBytes: 224, UTXOCount: 4},
+		}
+		registry := imageTestRegistry(t).ImageRegistry()
+		read := logicalStateCounterRead{kind: logicalStateCountersPresent, counters: logicalStateCounters{bytes: 224, entries: 4}}
+		got := canonicalCounterResult(read, owner, registry)
+		requireImagePresent(t, got, CanonicalImageEvidence{CanonicalImageFacts: f, NextHeight: 1})
+		read.counters.bytes, owner.Totals.LogicalStateBytes = 223, 223
+		got = canonicalCounterResult(read, owner, registry)
+		requireImageFailure(t, got, "STORE_INTEGRITY", CanonicalImageError("canonical image counter mismatch"))
+	})
 	cases := []struct {
 		name                 string
 		next, total, entries uint64

@@ -1029,19 +1029,29 @@ func fgImageTraffic(t *testing.T, probe mdbx.SelectedDamageEvidence, owner Canon
 		"image view requests %+v, want gets %v without scans", probe, want)
 }
 
-// fgImageRead counts only the requests issued by the evidence producer.
-func fgImageRead(t *testing.T, w *fgWorld, r *mdbx.Reader, pair mdbx.TreePairQualificationV1, owner CanonicalImageContext, caps *CandidateRootCapRegistry, reads uint64) CanonicalImageResult {
-	t.Helper()
+// fgImageProbe counts only the requests issued by the evidence producer.
+func fgImageProbe(w *fgWorld, r *mdbx.Reader, pair mdbx.TreePairQualificationV1, owner CanonicalImageContext, caps *CandidateRootCapRegistry) (CanonicalImageResult, mdbx.PairReadObservation, error) {
 	var got CanonicalImageResult
 	probe, err := mdbx.FixturePairReadObservation(w.s, nil, func() {
 		got = ReadCanonicalImageMDBX(r, pair, owner, caps)
 	})
+	return got, probe, err
+}
+
+func requireImageRequests(t *testing.T, got CanonicalImageResult, probe mdbx.PairReadObservation, err error, reads uint64) {
+	t.Helper()
 	if reads == 0 && got.Value != nil {
 		t.Fatalf("refused source returned an image: %s/%+v", got.Kind, got.Value)
 	}
 	want := mdbx.PairReadObservation{Gets: reads}
 	logicalMDBXAssert(t, err == nil && probe == want, "image requests %+v/%v, want %+v", probe, err, want)
 	fgImageDetached(t, reflect.ValueOf(got))
+}
+
+func fgImageRead(t *testing.T, w *fgWorld, r *mdbx.Reader, pair mdbx.TreePairQualificationV1, owner CanonicalImageContext, caps *CandidateRootCapRegistry, reads uint64) CanonicalImageResult {
+	t.Helper()
+	got, probe, err := fgImageProbe(w, r, pair, owner, caps)
+	requireImageRequests(t, got, probe, err, reads)
 	return got
 }
 
@@ -1114,7 +1124,14 @@ func TestCanonicalImageEvidenceImported(t *testing.T) {
 	want.Import = &CanonicalImageImport{OriginalDatabaseID: [32]byte{6}, OriginalCurrentID: 7, OriginalLagID: 8, OriginalRole: 1, EvidenceID: id}
 	var retained CanonicalImageResult
 	fgImageView(t, w, owner, func(r *mdbx.Reader, pair fgImagePair) {
-		retained = fgImageRead(t, w, r, pair.complete, owner, fgImageCaps(t), 1)
+		changed, other := owner, original
+		other.EvidenceID[0] ^= 1
+		changed.Binding.Assurance.Import = &other
+		caps := fgImageCaps(t)
+		refused, probe, probeErr := fgImageProbe(w, r, pair.complete, changed, caps)
+		retained = fgImageRead(t, w, r, pair.complete, owner, caps, 1)
+		requireImageRequests(t, refused, probe, probeErr, 0)
+		requireImageFailure(t, refused, "STORE_INTEGRITY", CanonicalImageError("canonical image identity mismatch"))
 		requireImagePresent(t, retained, want)
 		pair.complete.Current.Binding.Assurance.Import.EvidenceID[0] ^= 1
 	})
@@ -1239,7 +1256,9 @@ func TestCanonicalImageEvidencePrivateRoles(t *testing.T) {
 		expected := fgImageOwner(t, w, false)
 		expected.Authority.Authority.ActiveGenerationID = 3
 		expected.Authority.LagGenerationID, expected.Authority.Authority.NextGenerationID = 4, 5
-		got := fgImageRead(t, w, r, pair.complete, expected, fgImageCaps(t), 0)
+		got, probe, err := fgImageProbe(w, r, pair.complete, expected, fgImageCaps(t))
+		logicalMDBXAssert(t, pair.complete.HealthyOn(r), "private role refusal invalidated the reader")
+		requireImageRequests(t, got, probe, err, 0)
 		requireImageFailure(t, got, "STORE_INTEGRITY", CanonicalImageError("canonical image identity mismatch"))
 	})
 }
