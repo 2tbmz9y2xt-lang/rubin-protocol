@@ -23,6 +23,7 @@ type (
 		// Its Reader and OuterIntent are nil here. Its summary is given when AfterBaseSupply is.
 		Input ImageCompletePlanInputV1
 		Store *mdbx.Store
+		// Owner and the Attempt of Input are comparable and nonzero. Scope is not empty.
 		Owner any
 		Scope string
 
@@ -53,7 +54,7 @@ type (
 		Base       ImageBaseV1
 		BaseHeader [mdbx.Initial148HeaderBytes]byte
 	}
-	// ImageCompleteDutiesV1 lists independent retention duties by header hash, body hash and evidence ID, each in nondecreasing unsigned order.
+	// ImageCompleteDutiesV1 lists independent retention duties by header hash, body hash and evidence ID, each in nondecreasing unsigned order. Each owner is comparable and nonzero.
 	ImageCompleteDutiesV1 struct {
 		Headers, Bodies, Evidence []ImageCompleteOwnershipDutyV1
 	}
@@ -310,7 +311,7 @@ func (a *imageCompleteAdmission) room() error {
 	case !room.Proof.covers(&a.request):
 		return refuseImageHistory(imageHistoryCapacity, nil)
 	}
-	preservesOld := a.request.Input.ExpectedOriginal.Intent.ReplacementMode == ImageReplacementRetainedOldV1
+	preservesOld := a.request.Input.ExpectedOriginal.Intent.Replacement && a.request.Input.ExpectedOriginal.Intent.ReplacementMode == ImageReplacementRetainedOldV1
 	if err := room.Proof.Retained.fits(preservesOld); err != nil {
 		return err
 	}
