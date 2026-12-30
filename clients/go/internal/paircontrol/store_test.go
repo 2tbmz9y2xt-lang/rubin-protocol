@@ -344,6 +344,8 @@ func createRefusals() []refusalRow {
 		{"undecoded_working", undecoded, nil, nil, "integrity", errShapeV1},
 		{"undecoded_backup", nil, undecoded, nil, "integrity", errShapeV1},
 		{"longer_beside_record", long, old, nil, "integrity", errShapeV1},
+		{"record_beside_longer", old, long, nil, "integrity", errShapeV1},
+		{"undecoded_working_beside_record", undecoded, old, nil, "integrity", errShapeV1},
 		{"undecoded_beside_record", old, undecoded, nil, "integrity", errShapeV1},
 		{"directory_open", nil, nil, at("open:dir"), "unreadable", fault},
 		{"directory_open_beside_longer", long, nil, at("open:dir"), "unreadable", fault},
@@ -360,7 +362,7 @@ func createRefusals() []refusalRow {
 		special.a, special.b = withoutRecord(special.a), withoutRecord(special.b)
 		rows = append(rows, special)
 	}
-	return slices.Concat(rows, failedStatRefusals(), refusedOpeningRows())
+	return slices.Concat(rows, failedStatRefusals(), refusedReadingRows(), twoReadingRefusals())
 }
 
 // withoutRecord keeps a special file and drops a regular one.

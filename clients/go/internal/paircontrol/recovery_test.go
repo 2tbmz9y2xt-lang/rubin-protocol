@@ -487,16 +487,45 @@ func refusedRecoverRows() []recoverRow {
 }
 
 // blankAndTwoRefusalRows denies the opening of an empty file, which counts as a blank one, or refuses
-// both files with different causes, where those of the working file count.
+// both files.
 func blankAndTwoRefusalRows() []recoverRow {
 	next, unknown := recordFile(41, intended()), ResultV1{3, 0, true}
-	damaged, first, second := changed(next, 17), errors.New("working fault"), errors.New("backup fault")
-	return []recoverRow{
+	rows := []recoverRow{
 		{"working_denied_empty", []byte{}, next, []faultAt{{"open:A", 1, syscall.EACCES, false}}, "integrity", unknown, errShapeV1},
 		{"backup_denied_empty", next, []byte{}, []faultAt{{"open:B", 1, syscall.EACCES, false}}, "integrity", unknown, errShapeV1},
-		{"working_damaged_backup_failed_read", damaged, next, []faultAt{{"read:B", 1, second, false}}, "integrity", unknown, errShapeV1},
-		{"working_absent_backup_damaged", nil, damaged, nil, "missing", unknown, os.ErrNotExist},
-		{"both_failed_reads", next, next, []faultAt{{"read:A", 1, first, false}, {"read:B", 1, second, false}}, "unreadable", unknown, first},
+	}
+	for _, a := range oneFileRefusals("A") {
+		for _, b := range oneFileRefusals("B") {
+			if a.code == b.code && errors.Is(a.cause, b.cause) {
+				continue
+			}
+			rows = append(rows, recoverRow{"working_" + a.name + "_backup_" + b.name, a.state, b.state, append(slices.Clone(a.faults), b.faults...), a.code, unknown, a.cause})
+		}
+	}
+	return rows
+}
+
+// oneFileRefusal is a state of one file that a recovery refuses.
+type oneFileRefusal struct {
+	name   string
+	state  any
+	faults []faultAt
+	code   string
+	cause  error
+}
+
+// oneFileRefusals gives one refusal of each kind. The injected errors differ between the two files,
+// so a pair shows whose cause counts.
+func oneFileRefusals(leaf string) []oneFileRefusal {
+	next, fault := recordFile(41, intended()), errors.New("fault of "+leaf)
+	denied := fmt.Errorf("refused opening of %s: %w", leaf, syscall.EACCES)
+	return []oneFileRefusal{
+		{"denied_opening", []byte{0}, []faultAt{{"open:" + leaf, 1, denied, false}}, "unreadable", denied},
+		{"failed_read", next, []faultAt{{"read:" + leaf, 1, fault, false}}, "unreadable", fault},
+		{"directory", "directory", nil, "unreadable", errShapeV1},
+		{"absent", nil, nil, "missing", os.ErrNotExist},
+		{"damaged", changed(next, 17), nil, "integrity", errShapeV1},
+		{"denied_empty", []byte{}, []faultAt{{"open:" + leaf, 1, denied, false}}, "integrity", errShapeV1},
 	}
 }
 

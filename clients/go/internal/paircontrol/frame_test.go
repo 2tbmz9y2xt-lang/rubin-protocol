@@ -540,6 +540,9 @@ func orderedRefusals() []refusalRow {
 		{"failed_close_of_newer_backup", old, next, at("close:B"), "unreadable", fault},
 		{"failed_read_beside_damaged", damaged, damaged, at("read:B"), "unreadable", fault},
 		{"failed_close_of_last_generation", damaged, last, at("close:B"), "unreadable", fault},
+		{"longer_beside_foreign", long, recordFile(40, foreign), nil, "integrity", errShapeV1},
+		{"foreign_beside_newer_backup", recordFile(40, foreign), next, nil, "identity", errShapeV1},
+		{"foreign_of_one_generation", old, recordFile(40, foreign), nil, "identity", errShapeV1},
 		{"longer_beside_last_generation", long, last, nil, "integrity", errShapeV1},
 		{"undecoded_beside_foreign", undecoded, recordFile(40, foreign), nil, "integrity", errShapeV1},
 		{"foreign_beside_undecoded", recordFile(41, foreign), undecoded, nil, "integrity", errShapeV1},
@@ -574,34 +577,70 @@ func statesWithoutRecord() []otherState {
 	}
 }
 
-// refusedOpeningRows refuses the opening of one name beside a valid record and beside the states
-// without one. The refusal does not depend on the other name. A refused permission counts only for an
-// empty regular file, and another error for none.
-func refusedOpeningRows() []refusalRow {
+// statesRefusedLater lists files that a constructor refuses only after both files are read: one above
+// the exact size, an undecoded record, a record of another installation and one at the last generation.
+func statesRefusedLater() []otherState {
 	old := recordFile(40, selected())
-	denied, failed := fmt.Errorf("refused opening: %w", syscall.EACCES), fmt.Errorf("failed opening: %w", syscall.EIO)
+	return []otherState{
+		{"longer", append(old, 0)},
+		{"undecoded", controlFile(40, fixtureBytes(selected())[:182])},
+		{"other_installation", recordFile(40, otherInstallation(selected()))},
+		{"last_generation", recordFile(math.MaxUint64, selected())},
+	}
+}
+
+// refusedReadingRows refuses the reading of one name beside a valid record, beside the states without
+// one and beside those that are refused later. The refusal does not depend on the other name. A
+// refused permission counts only for an empty regular file, and another error for none.
+func refusedReadingRows() []refusalRow {
+	old := recordFile(40, selected())
+	denied, failed, fault := fmt.Errorf("refused opening: %w", syscall.EACCES), fmt.Errorf("failed opening: %w", syscall.EIO), errors.New("file fault")
+	others := slices.Concat(statesWithoutRecord(), statesRefusedLater(), []otherState{{"record", old}})
 	var rows []refusalRow
 	for _, row := range []struct {
-		name  string
-		state any
-		err   error
+		name, verb string
+		state      any
+		err        error
 	}{
-		{"denied_one_byte", []byte{0}, denied},
-		{"denied_record", old, denied},
-		{"denied_directory", "directory", denied},
-		{"denied_fifo", "fifo", denied},
-		{"denied_symlink", "symlink_to_empty", denied},
-		{"denied_absent", nil, denied},
-		{"failed_empty", []byte{}, failed},
+		{"denied_one_byte", "open:", []byte{0}, denied},
+		{"denied_record", "open:", old, denied},
+		{"denied_directory", "open:", "directory", denied},
+		{"denied_fifo", "open:", "fifo", denied},
+		{"denied_symlink", "open:", "symlink_to_empty", denied},
+		{"denied_absent", "open:", nil, denied},
+		{"failed_empty", "open:", []byte{}, failed},
+		{"failed_stat", "stat:", old, os.ErrClosed},
+		{"failed_read", "read:", old, fault},
+		{"failed_close", "close:", old, fault},
+		{"directory", "", "directory", errShapeV1},
 	} {
-		for _, other := range append(statesWithoutRecord(), otherState{"record", old}) {
+		for _, other := range others {
 			name := row.name + "_beside_" + other.name
+			var a, b []faultAt
+			if row.verb != "" {
+				a, b = []faultAt{{row.verb + "A", 1, row.err, false}}, []faultAt{{row.verb + "B", 1, row.err, false}}
+			}
 			rows = append(rows,
-				refusalRow{"working_" + name, row.state, other.state, []faultAt{{"open:A", 1, row.err, false}}, "unreadable", row.err},
-				refusalRow{"backup_" + name, other.state, row.state, []faultAt{{"open:B", 1, row.err, false}}, "unreadable", row.err})
+				refusalRow{"working_" + name, row.state, other.state, a, "unreadable", row.err},
+				refusalRow{"backup_" + name, other.state, row.state, b, "unreadable", row.err})
 		}
 	}
 	return rows
+}
+
+// twoReadingRefusals refuses the reading of both names. The cause of the working file counts.
+func twoReadingRefusals() []refusalRow {
+	old, first, second := recordFile(40, selected()), errors.New("working fault"), errors.New("backup fault")
+	both := func(verbA, verbB string) []faultAt {
+		return []faultAt{{verbA + "A", 1, first, false}, {verbB + "B", 1, second, false}}
+	}
+	return []refusalRow{
+		{"both_failed_openings", old, old, both("open:", "open:"), "unreadable", first},
+		{"failed_opening_and_read", old, old, both("open:", "read:"), "unreadable", first},
+		{"failed_read_and_opening", old, old, both("read:", "open:"), "unreadable", first},
+		{"failed_opening_and_directory", old, "directory", both("open:", "open:")[:1], "unreadable", first},
+		{"directory_and_failed_opening", "directory", old, both("open:", "open:")[1:], "unreadable", errShapeV1},
+	}
 }
 
 // deniedWithoutRecord refuses the opening of an empty file for lack of permission beside a name
@@ -718,7 +757,7 @@ func wantOneCause(t *testing.T, e *ErrorV1, want error) {
 }
 
 func TestOpenRefusesWithoutEffect(t *testing.T) {
-	for _, row := range slices.Concat(recordRefusals(), otherIdentityRefusals(), orderedRefusals(), failedStatRefusals(), refusedOpeningRows(), deniedWithoutRecord(), missingRecordRefusals(), specialFileRefusals()) {
+	for _, row := range slices.Concat(recordRefusals(), otherIdentityRefusals(), orderedRefusals(), refusedReadingRows(), twoReadingRefusals(), failedStatRefusals(), deniedWithoutRecord(), missingRecordRefusals(), specialFileRefusals()) {
 		t.Run(row.name, func(t *testing.T) {
 			dir := installation(t, row.a, row.b)
 			before := diskBytes(t, dir)
