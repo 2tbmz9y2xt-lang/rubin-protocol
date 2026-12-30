@@ -415,18 +415,25 @@ func testCreateListingFailure(t *testing.T) {
 // TestConstructorOrderBeforeFiles breaks two rules at a time: the shape of the identity comes before
 // the proof, the proof before the lock and the lock before the directory and its files.
 func TestConstructorOrderBeforeFiles(t *testing.T) {
+	empty, wrongMode := directory(t), directory(t)
+	require(t, os.Chmod(wrongMode, 0o755))
 	_, held := existing(t, selected())
 	place(t, held, leafA, "directory")
 	place(t, held, "foreign", []byte{})
 	missing := filepath.Join(directory(t), "missing")
-	id, malformed := identity(), identity()
-	malformed.InstallationID = [32]byte{}
+	id, malformed, badRoot := identity(), identity(), identity()
+	malformed.InstallationID, badRoot.DatabaseRoot = [32]byte{}, "/db/../db"
 	for _, row := range []struct {
 		name, dir string
 		id        IdentityV1
 		proof     *NewInstallationProofV1
 		code      string
 	}{
+		{"open_zero_installation", empty, malformed, nil, "identity"},
+		{"open_bad_root", empty, badRoot, nil, "identity"},
+		{"open_identity_before_wrong_mode", wrongMode, malformed, nil, "identity"},
+		{"create_identity_before_wrong_mode", wrongMode, malformed, &NewInstallationProofV1{malformed}, "identity"},
+		{"create_identity_before_busy", held, malformed, &NewInstallationProofV1{malformed}, "identity"},
 		{"open_identity_before_missing", missing, malformed, nil, "identity"},
 		{"open_identity_before_busy", held, malformed, nil, "identity"},
 		{"open_busy_before_files", held, id, nil, "busy"},
@@ -444,5 +451,41 @@ func TestConstructorOrderBeforeFiles(t *testing.T) {
 			s, err := CreateV1(row.dir, row.id, *row.proof)
 			_ = wantNilStore(t, s, err, "create", row.code)
 		})
+	}
+}
+
+// withUmask runs one constructor under the given umask of the process and restores it at once.
+func withUmask(mask int, start func() (*Store, error)) (*Store, error) {
+	earlier := syscall.Umask(mask)
+	defer syscall.Umask(earlier)
+	return start()
+}
+
+// TestCreatedFilesIgnoreUmask creates and repairs under a umask that denies the owner to read, and
+// under one that denies to write. The next open uses the earlier umask.
+func TestCreatedFilesIgnoreUmask(t *testing.T) {
+	for _, mask := range []int{0o400, 0o277} {
+		for _, creating := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%#o/create_%t", mask, creating), func(t *testing.T) {
+				dir, want, generation := directory(t), unselected(identity()), uint64(1)
+				start := func() (*Store, error) { return CreateV1(dir, identity(), NewInstallationProofV1{identity()}) }
+				if !creating {
+					want, generation = selected(), 40
+					place(t, dir, leafA, recordFile(40, want))
+					start = func() (*Store, error) { return OpenV1(dir, identity()) }
+				}
+				s, err := withUmask(mask, start)
+				require(t, err)
+				require(t, s.CloseV1())
+				for _, leaf := range []string{leafA, leafB} {
+					info, err := os.Stat(filepath.Join(dir, leaf))
+					require(t, err)
+					if info.Mode() != 0o600 {
+						t.Fatalf("%s has mode %v", leaf, info.Mode())
+					}
+				}
+				wantNextOpen(t, dir, want, generation)
+			})
+		}
 	}
 }

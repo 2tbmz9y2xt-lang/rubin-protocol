@@ -37,7 +37,10 @@ type ResultV1 struct {
 	Latched  bool
 }
 
-// ErrorV1 preserves the called operation, closed local code and original causes.
+// ErrorV1 names the called operation, its closed local code and the retained causes. These are the
+// first failed call or refusal, the failed closes after it and a failed release of the lock. A
+// refused recovery keeps the first error before the cause of the file. If both files are refused,
+// only the cause of the working file is kept.
 type ErrorV1 struct {
 	Operation, Code string
 	Cause           error
@@ -46,7 +49,7 @@ type ErrorV1 struct {
 // Error reports local disposition without dereferencing a possibly typed-nil cause.
 func (e *ErrorV1) Error() string { return "paircontrol: " + e.Operation + "/" + e.Code }
 
-// Unwrap preserves every observed cause and wrapper unchanged.
+// Unwrap returns the retained causes with their identity and wrappers unchanged.
 func (e *ErrorV1) Unwrap() error { return e.Cause }
 
 // localV1 constructs only package-owned output classifications.
@@ -425,13 +428,14 @@ func (s *Store) clearV1(l *leafV1) error {
 	return s.ops.remove(filepath.Join(s.dir, l.name))
 }
 
-// createLeafV1 creates only an exclusive private file without content.
+// createLeafV1 creates only an exclusive private file without content. Its mode does not depend on
+// the umask of the process, so later opens by name can read and write it.
 func (s *Store) createLeafV1(name string) error {
 	f, err := s.ops.open(filepath.Join(s.dir, name), os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0o600)
 	if err != nil {
 		return err
 	}
-	return s.ops.close(f)
+	return errors.Join(f.Chmod(0o600), s.ops.close(f))
 }
 
 // renewV1 leaves an empty working file and a durable empty frame in the backup file. A first record

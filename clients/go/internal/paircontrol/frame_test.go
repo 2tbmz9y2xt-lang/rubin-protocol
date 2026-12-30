@@ -333,7 +333,7 @@ func repairRows() []repairRow {
 }
 
 // damagedRows holds further kinds of damage. The frames with a matching digest differ from a valid
-// one only in the named part.
+// one only in the named part. The last row is a valid record at generation 0.
 func damagedRows() []repairRow {
 	old, next := recordFile(40, selected()), recordFile(41, intended())
 	image, magic := fixtureBytes(selected()), "RBNPAIR\x01"
@@ -348,6 +348,7 @@ func damagedRows() []repairRow {
 		{"working_magic", stampBytes(40, frameBytes("RBNPAIR\x02", 40, size, image)), old, selected(), 41, reads, both},
 		{"working_frame_generation", stampBytes(40, frameBytes(magic, 41, size, image)), old, selected(), 41, reads, both},
 		{"working_length_above_limit", controlFile(40, make([]byte, 16385)), old, selected(), 41, reads, both},
+		{"generation_zero", recordFile(0, selected()), nil, selected(), 0, readA + " open:B", makeB + " " + writeB},
 	}
 }
 

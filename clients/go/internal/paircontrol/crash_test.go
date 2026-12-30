@@ -31,7 +31,8 @@ type faultAt struct {
 
 // observedFS names a call by its kind and leaf. An open is open, create or modify, and the close
 // of such a file is close, created or finish. A creation without O_EXCL is named shared. A fault
-// named stat makes the opens for reading of its leaf return an ended file.
+// named stat makes the opens for reading of its leaf return an ended file, one named chmod the
+// creations.
 type observedFS struct {
 	dir             string
 	faults          []faultAt
@@ -49,7 +50,7 @@ type observedFS struct {
 }
 
 // openedFile names the leaf of an open file and the event of its close. An ended file was closed
-// before the open returned it, so its stat fails and its later close reports no error.
+// before the open returned it, so its stat or chmod fails and its later close reports no error.
 type openedFile struct {
 	leaf, closing string
 	ended         bool
@@ -129,7 +130,8 @@ func (o *observedFS) open(path string, flags int, mode fs.FileMode) (*os.File, e
 	if f == nil {
 		return f, err
 	}
-	ended := opening == "open:" && slices.ContainsFunc(o.faults, func(f faultAt) bool { return f.event == "stat:"+o.leaf(path) })
+	ending := map[string]string{"open:": "stat:", "create:": "chmod:"}[opening] + o.leaf(path)
+	ended := slices.ContainsFunc(o.faults, func(f faultAt) bool { return f.event == ending })
 	if ended {
 		err = f.Close()
 	}
@@ -501,6 +503,48 @@ func TestConstructorCleanupCauseProducts(t *testing.T) {
 	}
 	t.Run("create/failed_read", testFailedReadOfCreation)
 	t.Run("create/foreign_name", testForeignNameAndClose)
+	t.Run("create/mode", testFailedModeOfCreation)
+	t.Run("open/mode", testFailedModeOfRepair)
+}
+
+// modeFaults fails the mode of a created file, its close and the release.
+func modeFaults(leaf string) (faults []faultAt, closing, release error) {
+	closing, release = errors.New("close"), errors.New("release")
+	return []faultAt{{event: "chmod:" + leaf}, {"created:" + leaf, 1, closing, false}, {"release", 1, release, false}}, closing, release
+}
+
+// wantModeCauses requires the failed mode of the ended file before the given causes.
+func wantModeCauses(t *testing.T, e *ErrorV1, after ...error) {
+	t.Helper()
+	leaves := causeLeaves(e.Cause)
+	if len(leaves) != 1+len(after) || !errors.Is(leaves[0], os.ErrClosed) || !slices.Equal(leaves[1:], after) {
+		t.Fatalf("mode causes %v, want a closed file and %v", leaves, after)
+	}
+}
+
+func testFailedModeOfCreation(t *testing.T) {
+	dir := directory(t)
+	faults, closing, release := modeFaults("A")
+	s, o, err := createWith(t, dir, identity(), faults...)
+	wantModeCauses(t, wantNilStore(t, s, err, "create", "precommit"), closing, release)
+	wantSteps(t, o, "open:dir close:dir open:A open:B create:A created:A release")
+	wantOpenThenCreate(t, dir, "integrity")
+}
+
+func testFailedModeOfRepair(t *testing.T) {
+	old := recordFile(40, selected())
+	faults, closing, release := modeFaults("B")
+	for _, row := range []struct {
+		faults []faultAt
+		causes []error
+	}{{faults, []error{closing, release}}, {faults[:1], nil}} {
+		dir := installation(t, old, nil)
+		s, o, err := openWith(t, dir, row.faults...)
+		wantModeCauses(t, wantNilStore(t, s, err, "open", "unreadable"), row.causes...)
+		wantSteps(t, o, readA, "open:B create:B created:B release")
+		wantFiles(t, dir, old, []byte{})
+		wantNextOpen(t, dir, selected(), 40)
+	}
 }
 
 // testFailedReadOfCreation requires a failed read of either file to leave both damaged files.
