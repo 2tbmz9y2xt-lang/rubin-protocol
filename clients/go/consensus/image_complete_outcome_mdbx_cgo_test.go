@@ -106,6 +106,33 @@ func outcomeExpectEngines(want ...outcomeEngine) func(testing.TB, error) {
 	}
 }
 
+// outcomeExpectCleanup requires the identical parts in order and then, for a wrapper of the first cause, its copy that differs only in the empty Cause.
+// A single error must stand without a join.
+func outcomeExpectCleanup(wrapper *mdbx.EngineError, parts ...error) func(testing.TB, error) {
+	return func(t testing.TB, got error) {
+		t.Helper()
+		leaves, count := []error{got}, len(parts)
+		if wrapper != nil {
+			count++
+		}
+		if count > 1 {
+			leaves = outcomeLeaves(got)
+		}
+		logicalMDBXAssert(t, len(leaves) == count, "cleanup errors = %v, want %d", leaves, count)
+		for i, part := range parts {
+			logicalMDBXAssert(t, any(leaves[i]) == any(part), "cleanup error %d = %#v, want the identical %#v", i, leaves[i], part)
+		}
+		if wrapper == nil {
+			return
+		}
+		bare, ok := any(leaves[len(parts)]).(*mdbx.EngineError)
+		logicalMDBXAssert(t, ok, "wrapping cleanup error = %#v", leaves[len(parts)])
+		want := *wrapper
+		want.Cause = nil
+		logicalMDBXAssert(t, *bare == want, "wrapping cleanup error = %#v, want %#v", *bare, want)
+	}
+}
+
 // outcomeLeaves lists the parts of nested joined errors in order.
 func outcomeLeaves(err error) []error {
 	joined, ok := any(err).(interface{ Unwrap() []error })
@@ -903,20 +930,18 @@ func testOutcomeUndividedCauses(t *testing.T) {
 	}
 	abort := &mdbx.EngineError{Class: mdbx.EngineIO, Operation: "abort", Code: 5}
 	otherAbort := &mdbx.EngineError{Class: mdbx.EngineTransaction, Operation: "abort", Code: -1}
+	thread := &mdbx.EngineError{Class: mdbx.EngineLocalInvariant, Operation: "abort", Code: -30416, Diagnostic: "foreign thread", ReopenRequired: true, TreeObservation: &mdbx.TreeObservationV1{Generation: 3}}
+	busy := &mdbx.EngineError{Class: mdbx.EngineConcurrency, Operation: "close", Code: -30778, Diagnostic: "blocked close", ReopenRequired: true}
 	places := []struct {
 		name    string
-		native  func(error) error
-		cleanup []outcomeEngine
+		wrapper *mdbx.EngineError // around the cause and the errors behind it
+		behind  []error
 	}{
-		{"alone", func(err error) error { return err }, nil},
-		{"before_abort", func(err error) error { return errors.Join(err, abort) }, []outcomeEngine{{mdbx.EngineIO, "abort", 5}}},
-		{"before_two_aborts", func(err error) error { return errors.Join(err, otherAbort, abort) }, []outcomeEngine{{mdbx.EngineTransaction, "abort", -1}, {mdbx.EngineIO, "abort", 5}}},
-		{"inside_abort", func(err error) error {
-			return &mdbx.EngineError{Class: mdbx.EngineLocalInvariant, Operation: "abort", Code: -30416, Cause: err}
-		}, []outcomeEngine{{mdbx.EngineLocalInvariant, "abort", -30416}}},
-		{"inside_close_before_abort", func(err error) error {
-			return &mdbx.EngineError{Class: mdbx.EngineConcurrency, Operation: "close", Code: -30778, Cause: errors.Join(err, abort)}
-		}, []outcomeEngine{{mdbx.EngineIO, "abort", 5}, {mdbx.EngineConcurrency, "close", -30778}}},
+		{"alone", nil, nil},
+		{"before_abort", nil, []error{abort}},
+		{"before_two_aborts", nil, []error{otherAbort, abort}},
+		{"inside_abort", thread, nil},
+		{"inside_close_before_abort", busy, []error{abort}},
 	}
 	for _, form := range forms {
 		same := func(t testing.TB, got error) {
@@ -925,22 +950,30 @@ func testOutcomeUndividedCauses(t *testing.T) {
 		}
 		t.Run(form.name+"/readback_alone", func(t *testing.T) { testOutcomeUndividedReadback(t, form.err, form.err, same, outcomeExpectNilErr) })
 		t.Run(form.name+"/readback_before_two_aborts", func(t *testing.T) {
-			aborts := outcomeExpectEngines(outcomeEngine{mdbx.EngineTransaction, "abort", -1}, outcomeEngine{mdbx.EngineIO, "abort", 5})
-			testOutcomeUndividedReadback(t, form.err, errors.Join(errors.Join(form.err, otherAbort), abort), same, aborts)
+			testOutcomeUndividedReadback(t, form.err, errors.Join(errors.Join(form.err, otherAbort), abort), same, outcomeExpectCleanup(nil, otherAbort, abort))
 		})
 		for _, place := range places {
 			for _, decided := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/%s/decided_%t", form.name, place.name, decided), func(t *testing.T) {
-					binding, raw, category := outcomeFixedBinding(), place.native(form.err), testOutcomeRecoveryArtifact
+					binding, raw, category := outcomeFixedBinding(), form.err, testOutcomeRecoveryArtifact
+					if place.behind != nil {
+						raw = errors.Join(append([]error{form.err}, place.behind...)...)
+					}
+					if place.wrapper != nil {
+						wrapper := *place.wrapper
+						wrapper.Cause = raw
+						raw = &wrapper
+					}
 					view, decision := failedOutcomeView(t, binding.startIncarnation, form.err), (*imageCompleteDecision)(nil)
 					if decided {
 						category = testOutcomeCanonicalArtifactRead
-						view, decision = nil, &imageCompleteDecision{category: category, cause: form.err}
+						view = failedOutcomeView(t, binding.startIncarnation, errors.New("source error before the decision"))
+						decision = &imageCompleteDecision{category: category, cause: form.err}
 					}
 					want := outcomeBuildExpect(binding, mdbx.CommitTruthOld, mdbx.UpdateStagePrewrite, category, false)
 					want.checkNative, want.checkPrimary = same, same
-					if place.cleanup != nil {
-						want.checkNative, want.checkCleanup = outcomeExpectSameErr(raw), outcomeExpectEngines(place.cleanup...)
+					if place.wrapper != nil || place.behind != nil {
+						want.checkNative, want.checkCleanup = outcomeExpectSameErr(raw), outcomeExpectCleanup(place.wrapper, place.behind...)
 					}
 					assertImageCompleteOutcome(t, projectImageCompleteNativeOutcome(binding, view, decision, outcomeLostReturn(mdbx.CommitTruthOld, mdbx.UpdateStagePrewrite, raw)), want)
 				})
@@ -1029,26 +1062,27 @@ func testOutcomeCrossedCauses(t *testing.T) {
 	readAbort := &mdbx.EngineError{Class: mdbx.EngineTransaction, Operation: "abort", Code: -1}
 	oldAbort := &mdbx.EngineError{Class: mdbx.EngineIO, Operation: "abort", Code: 5}
 	closed := &mdbx.EngineError{Class: mdbx.EngineIO, Operation: "close", Code: 6}
-	aborts := []outcomeEngine{{mdbx.EngineTransaction, "abort", -1}, {mdbx.EngineIO, "abort", 5}}
+	blocked := &mdbx.EngineError{Class: mdbx.EngineConcurrency, Operation: "close", Code: -30778, Diagnostic: "blocked close", ReopenRequired: true, Cause: &mdbx.CommitError{Cause: commit, Truth: mdbx.CommitTruthOld}}
+	aborts := outcomeExpectCleanup(nil, readAbort, oldAbort)
 	for _, tc := range []struct {
 		name              string
 		raw               error
 		truth             mdbx.CommitTruth
 		category          string
 		primary, readback error
-		cleanup           []outcomeEngine
+		cleanup           func(testing.TB, error)
 	}{
 		{"source_in_abort_form", &mdbx.CommitError{Cause: commit, Truth: mdbx.CommitTruthUnknown, ReadbackCause: errors.Join(errors.Join(source, readAbort), oldAbort)}, mdbx.CommitTruthUnknown, testOutcomePersistUnknown, commit, source, aborts},
 		{"failed_read", &mdbx.CommitError{Cause: commit, Truth: mdbx.CommitTruthUnknown, ReadbackCause: errors.Join(errors.Join(read, readAbort), oldAbort)}, mdbx.CommitTruthUnknown, testOutcomePersistUnknown, commit, read, aborts},
 		{"complete_read", &mdbx.CommitError{Cause: commit, Truth: mdbx.CommitTruthNew, ReadbackCause: errors.Join(readAbort, oldAbort)}, mdbx.CommitTruthNew, testOutcomePersistNew, commit, nil, aborts},
-		{"definite_commit", errors.Join(&mdbx.CommitError{Cause: oldAbort, Truth: mdbx.CommitTruthNew}, closed), mdbx.CommitTruthNew, testOutcomePersistNew, nil, nil, []outcomeEngine{{mdbx.EngineIO, "abort", 5}, {mdbx.EngineIO, "close", 6}}},
-		{"blocked_close", &mdbx.EngineError{Class: mdbx.EngineConcurrency, Operation: "close", Code: -30778, Cause: &mdbx.CommitError{Cause: commit, Truth: mdbx.CommitTruthOld}}, mdbx.CommitTruthOld, testOutcomePersistOld, commit, nil, []outcomeEngine{{mdbx.EngineConcurrency, "close", -30778}}},
+		{"definite_commit", errors.Join(&mdbx.CommitError{Cause: oldAbort, Truth: mdbx.CommitTruthNew}, closed), mdbx.CommitTruthNew, testOutcomePersistNew, nil, nil, outcomeExpectCleanup(nil, oldAbort, closed)},
+		{"blocked_close", blocked, mdbx.CommitTruthOld, testOutcomePersistOld, commit, nil, outcomeExpectCleanup(blocked)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			binding := outcomeFixedBinding()
 			want := outcomeBuildExpect(binding, tc.truth, mdbx.UpdateStageCommitMayHaveCrossed, tc.category, false)
 			want.checkNative, want.checkPrimary = outcomeExpectSameErr(tc.raw), outcomeExpectSameErr(tc.primary)
-			want.checkReadback, want.checkCleanup = outcomeExpectSameErr(tc.readback), outcomeExpectEngines(tc.cleanup...)
+			want.checkReadback, want.checkCleanup = outcomeExpectSameErr(tc.readback), tc.cleanup
 			native := outcomeLostReturn(tc.truth, mdbx.UpdateStageCommitMayHaveCrossed, tc.raw)
 			assertImageCompleteOutcome(t, projectImageCompleteNativeOutcome(binding, failedOutcomeView(t, binding.startIncarnation, source), nil, native), want)
 		})

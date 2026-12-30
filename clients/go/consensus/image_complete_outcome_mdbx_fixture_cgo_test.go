@@ -711,6 +711,15 @@ var outcomeCleanupFaults = []outcomeCleanupFault{
 	{"blocked_close", 9, true, "CLOSE_BLOCKED", []outcomeEngine{{mdbx.EngineIO, "abort", 5}, {mdbx.EngineConcurrency, "close", -30778}}},
 }
 
+// expect requires the listed errors and, as outcomeExpectCleanup does, the native ones that they come from.
+func (f outcomeCleanupFault) expect(wrapper *mdbx.EngineError, parts ...error) func(testing.TB, error) {
+	return func(t testing.TB, got error) {
+		t.Helper()
+		outcomeExpectEngines(f.cleanup...)(t, got)
+		outcomeExpectCleanup(wrapper, parts...)(t, got)
+	}
+}
+
 // arm runs the next update of r under the fault and returns the state after it and the release of a retained handle.
 func (f outcomeCleanupFault) arm(t *testing.T, r *completeRun) (*string, func()) {
 	t.Helper()
@@ -807,7 +816,15 @@ func assertOutcomeCleanupFault(t *testing.T, w *historyTestWorld, binding imageC
 	want.checkNative = func(t testing.TB, e error) {
 		logicalMDBXAssert(t, allImageChecks(any(e) != any(cause), errors.Is(e, cause)), "native error lost its first cause: %v", e)
 	}
-	want.checkPrimary, want.checkCleanup, want.conversion = outcomeExpectSameErr(cause), outcomeExpectEngines(fault.cleanup...), conversion
+	inner, parts := got.NativeErr, []error(nil)
+	wrapper, wrapped := any(inner).(*mdbx.EngineError)
+	if wrapped {
+		inner = wrapper.Cause
+	}
+	if joined, ok := any(inner).(interface{ Unwrap() []error }); ok {
+		parts = joined.Unwrap()[1:]
+	}
+	want.checkPrimary, want.checkCleanup, want.conversion = outcomeExpectSameErr(cause), fault.expect(wrapper, parts...), conversion
 	assertImageCompleteOutcome(t, got, want)
 	assertOutcomeNextNativeCall(t, w, binding, got)
 }
@@ -825,7 +842,12 @@ func testOutcomeCrossedCleanupFault(t *testing.T, stored *historyStored, shape c
 	want := outcomeBuildExpect(binding, mdbx.CommitTruthNew, mdbx.UpdateStageCommitMayHaveCrossed, testOutcomePersistNew, false)
 	want.checkNative = outcomeExpectCommit(mdbx.CommitTruthNew, 28, "update")
 	want.checkPrimary = outcomeExpectEngine(mdbx.EngineCapacity, "update", 28)
-	want.checkCleanup = outcomeExpectEngines(fault.cleanup...)
+	want.checkCleanup = func(t testing.TB, e error) {
+		t.Helper()
+		commit, ok := any(got.NativeErr).(*mdbx.CommitError)
+		logicalMDBXAssert(t, ok, "native error = %#v, want a commit error", got.NativeErr)
+		fault.expect(nil, commit.ReadbackCause)(t, e)
+	}
 	assertImageCompleteOutcome(t, got, want)
 	assertOutcomeNextNativeCall(t, w, binding, got)
 	release()
