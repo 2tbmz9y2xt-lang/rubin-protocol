@@ -981,9 +981,9 @@ func TestImageCompleteAdmissionNativeCalls(t *testing.T) {
 
 // TestImageCompleteAdmissionCallback admits the request as it was before the first callback of the source changed it. The ordinary request has a carrier,
 // the replacement an outer record. A request with a zero walk bound is refused also when the first callback makes that bound valid in the request of the
-// caller. One without the old pair in its physical union or with a proof for another count is refused also when the first callback spoils the request of the
-// caller, its mode and its statement of entry included. Another store, account, Source or grant in the request of the caller does not take the place of those
-// of the call. Another store that is closed does not show in a refusal.
+// caller. One without the old pair in its physical union, with a proof for another entry count or with a proof for other logical bytes is refused also when
+// the first callback spoils the request of the caller, its mode and its statement of entry included. Another store, account, Source or grant in the request
+// of the caller does not take the place of those of the call. Another store that is closed does not show in a refusal.
 func TestImageCompleteAdmissionCallback(t *testing.T) {
 	w := newAdmissionWorld(t, completeRetainedOld, 0xba)
 	store := w.otherStore(t, 0xbc)
@@ -1681,8 +1681,10 @@ func admissionCanceledAtEnd(cause func(testing.TB, error)) admissionCase {
 	return last
 }
 
-// TestImageCompleteAdmissionRoom admits exact unions with the old pair counted and refuses a short, overflowing or unproved one, for a RETAINED_OLD
-// replacement and, where the row needs no old pair, for an ordinary installation. It also ends on a failed acquisition and on a changed plan.
+// TestImageCompleteAdmissionRoom admits unions that fit exactly or with a spare byte, one of them with an identity given twice. It refuses a union that is
+// short, overflows, lacks its old pair or has an invalid identity or one with two amounts, a proof that is incomplete or was made for another original, entry
+// or duties, and a room without exactly one state. A failed acquisition and a changed plan end with their own results. The request is a RETAINED_OLD
+// replacement and, where the row needs no old pair, also an ordinary installation.
 func TestImageCompleteAdmissionRoom(t *testing.T) {
 	w, ordinary := newAdmissionWorld(t, completeRetainedOld, 0xae), newAdmissionWorld(t, completeBase720, 0xbd)
 	check := func(tc admissionCase) {
