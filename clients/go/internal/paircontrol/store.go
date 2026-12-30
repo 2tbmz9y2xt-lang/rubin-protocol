@@ -227,20 +227,27 @@ func (s *Store) vacantV1() *ErrorV1 {
 	if err != nil {
 		return localV1("create", "unreadable", err)
 	}
-	names, err := f.Readdirnames(3)
-	code := "unreadable"
-	switch {
-	case err != nil && !errors.Is(err, io.EOF):
-	case slices.ContainsFunc(names, foreignNameV1):
-		code, err = "refused", errors.New("paircontrol: installation directory holds another name")
-	default:
-		err = nil
-	}
+	code, err := judgeListingV1(f.Readdirnames(3))
 	err = errors.Join(err, s.ops.close(f))
 	if err != nil {
 		return localV1("create", code, err)
 	}
 	return nil
+}
+
+// judgeListingV1 refuses a failed listing before it judges the names read so far. The end of the
+// directory is no failure.
+func judgeListingV1(names []string, err error) (code string, refusal error) {
+	if errors.Is(err, io.EOF) {
+		err = nil
+	}
+	if err != nil {
+		return "unreadable", err
+	}
+	if slices.ContainsFunc(names, foreignNameV1) {
+		return "refused", errors.New("paircontrol: installation directory holds another name")
+	}
+	return "unreadable", nil
 }
 
 // foreignNameV1 reports a directory entry other than the two control files.

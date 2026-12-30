@@ -474,6 +474,8 @@ func recordRefusals() []refusalRow {
 	return []refusalRow{
 		{"working_longer", long, old, nil, "integrity", errShapeV1},
 		{"backup_longer", old, long, nil, "integrity", errShapeV1},
+		{"both_longer", long, long, nil, "integrity", errShapeV1},
+		{"both_undecoded", undecoded, undecoded, nil, "integrity", errShapeV1},
 		{"older_foreign_backup", next, other, nil, "identity", errShapeV1},
 		{"foreign_working", recordFile(41, otherInstallation(selected())), old, nil, "identity", errShapeV1},
 		{"damaged_beside_foreign", damaged, other, nil, "identity", errShapeV1},
@@ -615,6 +617,37 @@ func refusedReadingRows() []refusalRow {
 	return rows
 }
 
+type lateReadFault struct {
+	name  string
+	fault faultAt
+}
+
+// lateReadFaults fails a reading after bytes of the file were returned: at the second call, together
+// with the bytes of the first one, or after the last byte.
+func lateReadFaults(leaf string, err error) []lateReadFault {
+	return []lateReadFault{
+		{"failed_second_read", faultAt{"read:" + leaf, 2, err, false}},
+		{"failed_read_with_bytes", faultAt{"read:" + leaf, 1, err, true}},
+		{"failed_end", faultAt{event: "end:" + leaf, err: err}},
+	}
+}
+
+// lateReadRows fails the reading of a newer record after some of its bytes. Such a file is not a
+// damaged one, so an open writes no older record over it and a creation does not remove it.
+func lateReadRows() []refusalRow {
+	next, fault := recordFile(41, intended()), errors.New("late read")
+	var rows []refusalRow
+	for _, other := range append(statesWithoutRecord(), otherState{"record", recordFile(40, selected())}) {
+		for _, late := range lateReadFaults("A", fault) {
+			rows = append(rows, refusalRow{"working_" + late.name + "_beside_" + other.name, next, other.state, []faultAt{late.fault}, "unreadable", fault})
+		}
+		for _, late := range lateReadFaults("B", fault) {
+			rows = append(rows, refusalRow{"backup_" + late.name + "_beside_" + other.name, other.state, next, []faultAt{late.fault}, "unreadable", fault})
+		}
+	}
+	return rows
+}
+
 // twoReadingRefusals refuses the reading of both names. The cause of the working file counts.
 func twoReadingRefusals() []refusalRow {
 	old, first, second := recordFile(40, selected()), errors.New("working fault"), errors.New("backup fault")
@@ -626,6 +659,7 @@ func twoReadingRefusals() []refusalRow {
 		{"failed_opening_and_read", old, old, both("open:", "read:"), "unreadable", first},
 		{"failed_read_and_opening", old, old, both("read:", "open:"), "unreadable", first},
 		{"failed_opening_and_directory", old, "directory", both("open:", "open:")[:1], "unreadable", first},
+		{"both_directories", "directory", "directory", nil, "unreadable", errShapeV1},
 		{"directory_and_failed_opening", "directory", old, both("open:", "open:")[1:], "unreadable", errShapeV1},
 	}
 }
@@ -775,9 +809,10 @@ func wantOneCause(t *testing.T, e *ErrorV1, want error) {
 }
 
 func TestOpenRefusesWithoutEffect(t *testing.T) {
-	for _, row := range slices.Concat(recordRefusals(), otherIdentityRefusals(), orderedRefusals(), refusedReadingRows(), twoReadingRefusals(), deniedWithoutRecord(), deniedBesideRefused(false), missingRecordRefusals(), specialFileRefusals()) {
+	for _, row := range slices.Concat(recordRefusals(), otherIdentityRefusals(), orderedRefusals(), refusedReadingRows(), lateReadRows(), twoReadingRefusals(), deniedWithoutRecord(), deniedBesideRefused(false), missingRecordRefusals(), specialFileRefusals()) {
 		t.Run(row.name, func(t *testing.T) {
 			dir := installation(t, row.a, row.b)
+			setOtherMode(t, dir)
 			before := diskBytes(t, dir)
 			s, o, err := openWith(t, dir, row.faults...)
 			e := wantNilStore(t, s, err, "open", row.code)

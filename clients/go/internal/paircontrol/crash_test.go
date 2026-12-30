@@ -22,7 +22,8 @@ import (
 )
 
 // faultAt fails the nth event of one name. A write with after set reports the error once its first
-// 8,192 bytes have reached the file. A write fault without an error returns 0 and no error.
+// 8,192 bytes have reached the file, a read returns its bytes together with the error. A write fault
+// without an error returns 0 and no error. A fault named end replaces the end of a file at a read.
 type faultAt struct {
 	event string
 	nth   int
@@ -70,6 +71,15 @@ func (o *observedFS) fault(name string) (faultAt, error) {
 		}
 	}
 	return faultAt{}, nil
+}
+
+func (o *observedFS) failedEnd(leaf string, err error) error {
+	for _, f := range o.faults {
+		if errors.Is(err, io.EOF) && f.event == "end:"+leaf {
+			return f.err
+		}
+	}
+	return err
 }
 
 func (o *observedFS) event(name string) error {
@@ -180,12 +190,16 @@ func installFaults(t *testing.T, s *Store, faults ...faultAt) *observedFS {
 	s.ops = fileOpsV1{
 		open: o.open, write: o.write, sync: o.sync,
 		read: func(f *os.File, b []byte) (int, error) {
-			if err := o.event("read:" + o.opened[f].leaf); err != nil {
-				return 0, err
+			hit, injected := o.fault("read:" + o.opened[f].leaf)
+			if injected != nil && !hit.after {
+				return 0, injected
 			}
 			n, err := f.Read(b)
 			o.readBytes += n
-			return n, err
+			if hit.after {
+				err = injected
+			}
+			return n, o.failedEnd(o.opened[f].leaf, err)
 		},
 		close: func(f *os.File) error {
 			injected := o.event(o.opened[f].closing)
@@ -283,8 +297,8 @@ func wantBlockedCall(t *testing.T, r ResultV1, err error, op string, want Result
 	}
 }
 
-// failedStep is one step of a complete call order that fails with the first fault. A second fault
-// fails the close after it.
+// failedStep is one step of a complete call order that fails with the first fault. Further faults fail
+// the close after it, the release of the directory lock, or both in this order.
 type failedStep struct {
 	name   string
 	faults []faultAt
@@ -544,13 +558,18 @@ func wantCausesAfter(t *testing.T, e *ErrorV1, first error, after ...error) {
 }
 
 func testFailedModeOfCreation(t *testing.T) {
-	dir := directory(t)
-	faults, closing, release := modeFaults("A")
-	s, o, err := createWith(t, dir, identity(), faults...)
-	wantCausesAfter(t, wantNilStore(t, s, err, "create", "precommit"), os.ErrClosed, closing, release)
-	wantSteps(t, o, "open:dir close:dir open:A open:B create:A created:A release")
-	wantFiles(t, dir, []byte{}, nil)
-	wantOpenThenCreate(t, dir, "integrity")
+	for _, row := range []struct {
+		leaf, steps string
+		b           []byte
+	}{{"A", "", nil}, {"B", "create:B created:B", []byte{}}} {
+		dir := directory(t)
+		faults, closing, release := modeFaults(row.leaf)
+		s, o, err := createWith(t, dir, identity(), faults...)
+		wantCausesAfter(t, wantNilStore(t, s, err, "create", "precommit"), os.ErrClosed, closing, release)
+		wantSteps(t, o, "open:dir close:dir open:A open:B create:A created:A", row.steps, "release")
+		wantFiles(t, dir, []byte{}, row.b)
+		wantOpenThenCreate(t, dir, "integrity")
+	}
 }
 
 func testFailedModeOfRepair(t *testing.T) {
@@ -569,7 +588,7 @@ func testFailedModeOfRepair(t *testing.T) {
 	}
 }
 
-// examinedRefusal is a file that is refused after its opening and before its first read.
+// examinedRefusal is a file that is refused after its opening, by its examination or by a read.
 type examinedRefusal struct {
 	name   string
 	state  any
@@ -577,7 +596,7 @@ type examinedRefusal struct {
 	cause  error
 }
 
-// examinedRefusals refuses a file that is not regular and one whose stat fails.
+// examinedRefusals refuses a file before its first read, because it is not regular or its stat fails.
 func examinedRefusals(leaf string) []examinedRefusal {
 	return []examinedRefusal{
 		{"directory_" + leaf, "directory", nil, errShapeV1},

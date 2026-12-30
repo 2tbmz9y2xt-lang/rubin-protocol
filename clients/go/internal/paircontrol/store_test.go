@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -50,14 +51,16 @@ func existing(t *testing.T, v RecordV1) (*Store, string) {
 	return s, dir
 }
 
-// diskBytes joins name, type and content of the directory entries in name order.
+// diskBytes joins name, type, mode and content of the directory entries in name order.
 func diskBytes(t *testing.T, dir string) []byte {
 	t.Helper()
 	entries, err := os.ReadDir(dir)
 	require(t, err)
 	var all []byte
 	for _, entry := range entries {
-		all = fmt.Appendf(all, "%s %v\n", entry.Name(), entry.Type())
+		info, err := entry.Info()
+		require(t, err)
+		all = fmt.Appendf(all, "%s %v\n", entry.Name(), info.Mode())
 		if entry.Type().IsRegular() {
 			b, err := os.ReadFile(filepath.Join(dir, entry.Name()))
 			require(t, err)
@@ -341,6 +344,8 @@ func createRefusals() []refusalRow {
 		{"record_of_other_installation", other, other, nil, "refused", record},
 		{"longer_working", long, nil, nil, "integrity", errShapeV1},
 		{"longer_backup", nil, long, nil, "integrity", errShapeV1},
+		{"both_longer", long, long, nil, "integrity", errShapeV1},
+		{"both_undecoded", undecoded, undecoded, nil, "integrity", errShapeV1},
 		{"undecoded_working", undecoded, nil, nil, "integrity", errShapeV1},
 		{"undecoded_backup", nil, undecoded, nil, "integrity", errShapeV1},
 		{"longer_beside_record", long, old, nil, "integrity", errShapeV1},
@@ -360,7 +365,7 @@ func createRefusals() []refusalRow {
 		special.a, special.b = withoutRecord(special.a), withoutRecord(special.b)
 		rows = append(rows, special)
 	}
-	return slices.Concat(rows, refusedReadingRows(), twoReadingRefusals(), deniedBesideRefused(true))
+	return slices.Concat(rows, refusedReadingRows(), lateReadRows(), twoReadingRefusals(), deniedBesideRefused(true))
 }
 
 // withoutRecord keeps a special file and drops a regular one.
@@ -378,6 +383,7 @@ func TestCreateRefusesWithoutEffect(t *testing.T) {
 			if strings.HasPrefix(row.name, "foreign") {
 				place(t, dir, "outer-control.c", []byte{})
 			}
+			setOtherMode(t, dir)
 			before := diskBytes(t, dir)
 			s, o, err := createWith(t, dir, identity(), row.faults...)
 			e := wantNilStore(t, s, err, "create", row.code)
@@ -417,6 +423,36 @@ func testCreateReadsWholeListing(t *testing.T) {
 	}
 	wantOneCause(t, wantNilStore(t, s, err, "create", "refused"), unnamedError(foreignNameText))
 	wantUnchanged(t, o, dir, before)
+}
+
+// TestListingJudgement gives the names read before a failure together with its error, as a listing
+// can return them. The failure counts before a foreign name.
+func TestListingJudgement(t *testing.T) {
+	fault, name := errors.New("listing"), unnamedError(foreignNameText)
+	for _, row := range []struct {
+		name  string
+		names []string
+		err   error
+		code  string
+		cause error
+	}{
+		{"name_and_error", []string{leafA, "foreign"}, fault, "unreadable", fault},
+		{"own_name_and_error", []string{leafA}, fault, "unreadable", fault},
+		{"error", nil, fault, "unreadable", fault},
+		{"end", nil, io.EOF, "unreadable", nil},
+		{"own_names", []string{leafB, leafA}, nil, "unreadable", nil},
+		{"name", []string{leafB, "foreign", leafA}, nil, "refused", name},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			code, err := judgeListingV1(row.names, row.err)
+			if code != row.code || (err == nil) != (row.cause == nil) {
+				t.Fatalf("listing gives %s with %v, want %s with %v", code, err, row.code, row.cause)
+			}
+			if err != nil {
+				wantOneCause(t, localV1("create", code, err), row.cause)
+			}
+		})
+	}
 }
 
 // checkListingFailure opens a regular file at the first open of the directory, so that listing fails.
@@ -557,14 +593,12 @@ func TestInterruptedCreationUnderUmask(t *testing.T) {
 				call, code = "create", "precommit"
 			}
 			_ = wantNilStore(t, s, err, call, code)
-			info, err := os.Stat(filepath.Join(dir, map[string]string{"A": leafA, "B": leafB}[row.leaf]))
-			require(t, err)
-			if info.Mode() != 0o200 || info.Size() != 0 {
-				t.Fatalf("interrupted creation left mode %v and %d bytes", info.Mode(), info.Size())
-			}
+			left := filepath.Join(dir, map[string]string{"A": leafA, "B": leafB}[row.leaf])
+			wantDeniedEmptyFile(t, left)
 			if row.creating {
 				s, err = withUmask(0o400, func() (*Store, error) { return OpenV1(dir, identity()) })
 				wantOneCause(t, wantNilStore(t, s, err, "open", "integrity"), errShapeV1)
+				wantDeniedEmptyFile(t, left)
 				wantNames(t, dir, leafA)
 			}
 			s, err = withUmask(0o400, func() (*Store, error) {
@@ -585,6 +619,37 @@ func constructWith(t *testing.T, dir string, creating bool, faults ...faultAt) (
 		return createWith(t, dir, identity(), faults...)
 	}
 	return openWith(t, dir, faults...)
+}
+
+// wantDeniedEmptyFile requires an empty file with mode 0200. A user other than root may not open it.
+func wantDeniedEmptyFile(t *testing.T, path string) {
+	t.Helper()
+	info, err := os.Stat(path)
+	require(t, err)
+	if info.Mode() != 0o200 || info.Size() != 0 {
+		t.Fatalf("interrupted creation left mode %v and %d bytes", info.Mode(), info.Size())
+	}
+	if os.Geteuid() == 0 {
+		return
+	}
+	f, err := os.Open(path)
+	if err == nil {
+		require(t, f.Close())
+	}
+	if !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("opening for reading gives %v", err)
+	}
+}
+
+// setOtherMode gives the regular control files a mode that the package never sets.
+func setOtherMode(t *testing.T, dir string) {
+	t.Helper()
+	for _, leaf := range []string{leafA, leafB} {
+		path := filepath.Join(dir, leaf)
+		if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
+			require(t, os.Chmod(path, 0o640))
+		}
+	}
 }
 
 // wantOwnerMode requires mode 0600 for both control files.

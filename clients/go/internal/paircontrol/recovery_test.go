@@ -484,11 +484,17 @@ func refusedRecoverRows() []recoverRow {
 		}
 		rows = append(rows, a, b)
 	}
+	for _, late := range lateReadFaults("A", fault) {
+		rows = append(rows, recoverRow{"working_" + late.name, next, next, []faultAt{late.fault}, "unreadable", unknown, fault})
+	}
+	for _, late := range lateReadFaults("B", fault) {
+		rows = append(rows, recoverRow{"backup_" + late.name, next, next, []faultAt{late.fault}, "unreadable", unknown, fault})
+	}
 	return append(rows, blankAndTwoRefusalRows()...)
 }
 
 // blankAndTwoRefusalRows denies the opening of an empty file, which counts as a blank one, or refuses
-// both files.
+// both files, also with the same code and cause.
 func blankAndTwoRefusalRows() []recoverRow {
 	next, unknown := recordFile(41, intended()), ResultV1{3, 0, true}
 	rows := []recoverRow{
@@ -497,9 +503,6 @@ func blankAndTwoRefusalRows() []recoverRow {
 	}
 	for _, a := range oneFileRefusals("A") {
 		for _, b := range oneFileRefusals("B") {
-			if a.code == b.code && errors.Is(a.cause, b.cause) {
-				continue
-			}
 			rows = append(rows, recoverRow{"working_" + a.name + "_backup_" + b.name, a.state, b.state, append(slices.Clone(a.faults), b.faults...), a.code, unknown, a.cause})
 		}
 	}
@@ -607,6 +610,8 @@ func checkRecovery(t *testing.T, row recoverRow, after ...error) {
 	wantSteps(t, o, writeA, writeB, "ack")
 	place(t, dir, leafA, row.a)
 	place(t, dir, leafB, row.b)
+	setOtherMode(t, dir)
+	before := diskBytes(t, dir)
 	o.resetCounts()
 	o.faults = row.faults
 	r, err = s.RecoverV1()
@@ -615,7 +620,7 @@ func checkRecovery(t *testing.T, row recoverRow, after ...error) {
 	wantSteps(t, o, row.recoverSteps("A", row.a), row.recoverSteps("B", row.b))
 	wantConsumed(t, o)
 	checkAfterRecovery(t, s, o, row.result, retained)
-	if !bytes.Equal(diskBytes(t, dir), diskBytes(t, installation(t, row.a, row.b))) {
+	if !bytes.Equal(before, diskBytes(t, dir)) {
 		t.Fatal("recovery changed the installation")
 	}
 	require(t, s.CloseV1())
