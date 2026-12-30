@@ -116,7 +116,7 @@ type (
 		cause      error
 		conversion *imageCompleteConversion
 	}
-	// imageCompleteNativeReturn is one return of Store.UpdateImageV1 between two reads of Store.IsOpenV1.
+	// imageCompleteNativeReturn is one return of Store.UpdateImageV1 between two reads of Store.IsOpenV1. The caller holds the store exclusively from the first read to the second.
 	imageCompleteNativeReturn struct {
 		usableBefore, usableAfter bool
 		truth                     mdbx.CommitTruth
@@ -167,7 +167,7 @@ func sameImageCompleteError(a, b error) bool {
 	return sameImageCompleteValue(reflect.ValueOf(a), reflect.ValueOf(b))
 }
 
-// sameImageCompleteValue compares comparable values with ==, and slices, maps and functions by what they refer to.
+// sameImageCompleteValue compares comparable values with ==, slices and maps by what they refer to, and functions by their code alone.
 func sameImageCompleteValue(a, b reflect.Value) bool {
 	if imageHistoryComparable(a) || imageHistoryComparable(b) || a.Type() != b.Type() {
 		return a.Equal(b)

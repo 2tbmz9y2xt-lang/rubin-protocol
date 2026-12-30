@@ -240,14 +240,16 @@ func testOutcomeRecordedReadFailure(t *testing.T, stored *historyStored, abort b
 	}
 	counts := r.selected(t, scenario, 0, nil)
 	var cause, readErr error
+	refused := false
 	binding := outcomeBindingForWorld(w, "recorded-read", "owner-rr", "scope-rr", r.incarnation)
 	got, _ := runImageCompleteOutcome(t, r, binding, nil, func(reader *mdbx.Reader, _ *mdbx.OperationAccount, _ *imageCompleteSourceView) imageCompleteDecision {
 		_, _, readErr = reader.Get(mdbx.TreeSchemaV1DBIs()[7], key)
-		decision, _ := refuseImageCompleteTarget(imageCompleteTargetResult{verdict: imageCompleteTargetWrong}, nil, r.incarnation)
+		var decision imageCompleteDecision
+		decision, refused = refuseImageCompleteTarget(imageCompleteTargetResult{verdict: imageCompleteTargetWrong}, nil, r.incarnation)
 		cause = decision.cause
 		return decision
 	})
-	logicalMDBXAssert(t, allImageChecks(readErr != nil, counts.Faults == faults, counts.OldAborts == 1), "read failure %v, counts %+v", readErr, *counts)
+	logicalMDBXAssert(t, allImageChecks(refused, readErr != nil, counts.Faults == faults, counts.OldAborts == 1), "refused=%t, read failure %v, counts %+v", refused, readErr, *counts)
 	want := outcomeBuildExpect(binding, mdbx.CommitTruthOld, mdbx.UpdateStagePrewrite, testOutcomeStoreIntegrity, false)
 	want.checkNative = func(t testing.TB, e error) {
 		leaves := outcomeLeaves(e)

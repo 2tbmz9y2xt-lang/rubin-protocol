@@ -486,6 +486,7 @@ func testOutcomeMergedRefusals(t *testing.T, w *historyTestWorld, shape complete
 	}{
 		{"canceled", refuseImageHistory(imageHistoryCanceled, context.Canceled), testOutcomeLocalCanceled},
 		{"deadline", refuseImageHistory(imageHistoryCanceled, context.DeadlineExceeded), testOutcomeLocalCanceled},
+		{"own_context_error", refuseImageHistory(imageHistoryCanceled, errHistoryCtx), testOutcomeLocalCanceled},
 		{"raw_deadline", fmt.Errorf("wrapped: %w", context.DeadlineExceeded), testOutcomeLocalCanceled},
 		{"stale_guard", refuseImageHistory(imageHistoryStaleGuard, nil), testOutcomeStalePlan},
 		{"bound", refuseImageHistory(imageHistoryLimits, nil), testOutcomeStorageCapacity},
@@ -521,7 +522,7 @@ func testOutcomePlannerSourceErrors(t *testing.T, w *historyTestWorld, shape com
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newCompleteRun(w, uint64(shape.records))
-			start := r.incarnation
+			start, refused := r.incarnation, false
 			r.lookup = func() error {
 				r.revoked = tc.revoke
 				if tc.replace {
@@ -531,9 +532,11 @@ func testOutcomePlannerSourceErrors(t *testing.T, w *historyTestWorld, shape com
 			}
 			got := assertOutcomePlannerRefusal(t, r, old, tc.want, nil, func(_ *mdbx.Reader, _ *mdbx.OperationAccount, view *imageCompleteSourceView) imageCompleteDecision {
 				_, err := view.QualifiedHeaderAtV1(0)
-				decision, _ := refuseImageCompleteTarget(imageCompleteTargetResult{verdict: imageCompleteTargetRefused, fromSource: true, cause: err}, view, start)
+				var decision imageCompleteDecision
+				decision, refused = refuseImageCompleteTarget(imageCompleteTargetResult{verdict: imageCompleteTargetRefused, fromSource: true, cause: err}, view, start)
 				return decision
 			})
+			logicalMDBXAssert(t, refused, "a comparison that lost its source was not refused")
 			outcomeExpectSameErr(tc.sourceErr)(t, got.PrimaryCause)
 		})
 	}
@@ -577,7 +580,8 @@ func testOutcomePlannerDecisions(t *testing.T, w *historyTestWorld, shape comple
 		{"target_refused", imageCompleteTargetResult{verdict: imageCompleteTargetRefused, cause: stale}, testOutcomeStalePlan, "stale source guard"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			decision, _ := refuseImageCompleteTarget(tc.result, nil, 1)
+			decision, refused := refuseImageCompleteTarget(tc.result, nil, 1)
+			logicalMDBXAssert(t, refused, "a comparison without a match was not refused")
 			got := refuse(t, tc.want, nil, decision)
 			logicalMDBXAssert(t, strings.Contains(got.PrimaryCause.Error(), tc.names), "cause %q does not name %q", got.PrimaryCause, tc.names)
 			logicalMDBXAssert(t, tc.result.cause == nil || any(got.PrimaryCause) == any(tc.result.cause), "the refused comparison lost its cause: %v", got.PrimaryCause)
@@ -749,6 +753,7 @@ func TestImageCompleteOutcomePrecommitMatrix(t *testing.T) {
 		prewrite, writeStarted string
 	}{
 		{"integrity", native(mdbx.EngineIntegrity, ""), testOutcomeStoreIntegrity, testOutcomeStoreIntegrity},
+		{"integrity_with_cause", &mdbx.EngineError{Class: mdbx.EngineIntegrity, Operation: "update", Code: -30796, Diagnostic: "invalid tree native representation", Cause: errors.New("schema")}, testOutcomeStoreIntegrity, testOutcomeStoreIntegrity},
 		{"write_snapshot_mismatch", native(mdbx.EngineStateMismatch, "OLD/write snapshot mismatch"), testOutcomeStalePlan, testOutcomeLocalInvariant},
 		{"other_state_mismatch", native(mdbx.EngineStateMismatch, "final update image mismatch"), testOutcomeLocalInvariant, testOutcomeLocalInvariant},
 		{"foreign_class_with_snapshot_diagnostic", native(mdbx.EngineLocalInvariant, "OLD/write snapshot mismatch"), testOutcomeLocalInvariant, testOutcomeLocalInvariant},
@@ -853,13 +858,15 @@ func TestImageCompleteOutcomeCauses(t *testing.T) {
 	t.Run("unusable_before", testOutcomeUnusableBefore)
 }
 
-// testOutcomeUndividedCauses gives errors of several forms to a source and to a decision, alone and with the cleanup errors that the native owner adds.
+// testOutcomeUndividedCauses gives errors of several forms to a source and to a decision, alone and with the cleanup errors that the native owner adds,
+// and to a source that ends the readback after a possible crossing.
 func testOutcomeUndividedCauses(t *testing.T) {
 	inner := &mdbx.EngineError{Class: mdbx.EngineIntegrity, Operation: "get", Code: -30793}
 	bare := &mdbx.EngineError{Class: mdbx.EngineIO, Operation: "close", Code: 5}
 	abortForm := &mdbx.EngineError{Class: mdbx.EngineLocalInvariant, Operation: "abort", Code: -30416, Cause: inner}
 	commitForm := &mdbx.CommitError{Cause: bare, Truth: mdbx.CommitTruthNew, ReadbackCause: inner}
 	joined, slice, multi, table := errors.Join(inner, bare), outcomeSliceErr{[]byte("x")}, outcomeMultiErr{inner, bare}, outcomeTableErr{"x": inner}
+	joinedAbort := errors.Join(inner, abortForm)
 	function := outcomeFuncErr(func() string { return "function error" })
 	is := func(want error) func(error) bool { return func(got error) bool { return any(got) == any(want) } }
 	forms := []struct {
@@ -872,6 +879,7 @@ func testOutcomeUndividedCauses(t *testing.T) {
 		{"native_close", bare, is(bare)},
 		{"native_commit", commitForm, is(commitForm)},
 		{"joined", joined, is(joined)},
+		{"joined_native_abort", joinedAbort, is(joinedAbort)},
 		{"own_is_method", syscall.EIO, is(syscall.EIO)},
 		{"slice_field", slice, func(got error) bool { e, ok := any(got).(outcomeSliceErr); return ok && &e.data[0] == &slice.data[0] }},
 		{"slice_payload", outcomePairErr{{1}, {slice}}, func(got error) bool {
@@ -890,6 +898,7 @@ func testOutcomeUndividedCauses(t *testing.T) {
 		}},
 	}
 	abort := &mdbx.EngineError{Class: mdbx.EngineIO, Operation: "abort", Code: 5}
+	otherAbort := &mdbx.EngineError{Class: mdbx.EngineTransaction, Operation: "abort", Code: -1}
 	places := []struct {
 		name    string
 		native  func(error) error
@@ -897,6 +906,7 @@ func testOutcomeUndividedCauses(t *testing.T) {
 	}{
 		{"alone", func(err error) error { return err }, nil},
 		{"before_abort", func(err error) error { return errors.Join(err, abort) }, []outcomeEngine{{mdbx.EngineIO, "abort", 5}}},
+		{"before_two_aborts", func(err error) error { return errors.Join(err, otherAbort, abort) }, []outcomeEngine{{mdbx.EngineTransaction, "abort", -1}, {mdbx.EngineIO, "abort", 5}}},
 		{"inside_abort", func(err error) error {
 			return &mdbx.EngineError{Class: mdbx.EngineLocalInvariant, Operation: "abort", Code: -30416, Cause: err}
 		}, []outcomeEngine{{mdbx.EngineLocalInvariant, "abort", -30416}}},
@@ -905,6 +915,15 @@ func testOutcomeUndividedCauses(t *testing.T) {
 		}, []outcomeEngine{{mdbx.EngineIO, "abort", 5}, {mdbx.EngineConcurrency, "close", -30778}}},
 	}
 	for _, form := range forms {
+		same := func(t testing.TB, got error) {
+			t.Helper()
+			logicalMDBXAssert(t, form.same(got), "cause = %#v, want the identical %T", got, form.err)
+		}
+		t.Run(form.name+"/readback_alone", func(t *testing.T) { testOutcomeUndividedReadback(t, form.err, form.err, same, outcomeExpectNilErr) })
+		t.Run(form.name+"/readback_before_two_aborts", func(t *testing.T) {
+			aborts := outcomeExpectEngines(outcomeEngine{mdbx.EngineTransaction, "abort", -1}, outcomeEngine{mdbx.EngineIO, "abort", 5})
+			testOutcomeUndividedReadback(t, form.err, errors.Join(errors.Join(form.err, otherAbort), abort), same, aborts)
+		})
 		for _, place := range places {
 			for _, decided := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/%s/decided_%t", form.name, place.name, decided), func(t *testing.T) {
@@ -913,10 +932,6 @@ func testOutcomeUndividedCauses(t *testing.T) {
 					if decided {
 						category = testOutcomeCanonicalArtifactRead
 						view, decision = nil, &imageCompleteDecision{category: category, cause: form.err}
-					}
-					same := func(t testing.TB, got error) {
-						t.Helper()
-						logicalMDBXAssert(t, form.same(got), "first cause = %#v, want the identical %T", got, form.err)
 					}
 					want := outcomeBuildExpect(binding, mdbx.CommitTruthOld, mdbx.UpdateStagePrewrite, category, false)
 					want.checkNative, want.checkPrimary = same, same
@@ -928,6 +943,18 @@ func testOutcomeUndividedCauses(t *testing.T) {
 			}
 		}
 	}
+}
+
+// testOutcomeUndividedReadback projects readback behind a commit error whose readback ended with source.
+func testOutcomeUndividedReadback(t *testing.T, source, readback error, checkReadback, checkCleanup func(testing.TB, error)) {
+	binding := outcomeFixedBinding()
+	commit := &mdbx.EngineError{Class: mdbx.EngineCapacity, Operation: "update", Code: 28}
+	raw := &mdbx.CommitError{Cause: commit, Truth: mdbx.CommitTruthUnknown, ReadbackCause: readback}
+	want := outcomeBuildExpect(binding, mdbx.CommitTruthUnknown, mdbx.UpdateStageCommitMayHaveCrossed, testOutcomePersistUnknown, false)
+	want.checkNative, want.checkPrimary = outcomeExpectSameErr(raw), outcomeExpectSameErr(commit)
+	want.checkReadback, want.checkCleanup = checkReadback, checkCleanup
+	native := outcomeLostReturn(mdbx.CommitTruthUnknown, mdbx.UpdateStageCommitMayHaveCrossed, raw)
+	assertImageCompleteOutcome(t, projectImageCompleteNativeOutcome(binding, failedOutcomeView(t, binding.startIncarnation, source), nil, native), want)
 }
 
 // testOutcomeForeignValue returns a cause of the type of the source error with another value. It is no source error.
