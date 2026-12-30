@@ -561,8 +561,8 @@ func TestImageCompleteAdmissionAccepts(t *testing.T) {
 	}})
 }
 
-// admissionMarkedSummaries gives a summary a supply outside 128 bits or a frontier of 290 levels, of which the admitted copy keeps a mark: the supply
-// minus one, or 289 levels. It keeps the largest supply of 128 bits and a frontier of 288 or 289 levels as they are.
+// admissionMarkedSummaries gives a summary a supply or a frontier. Of a supply outside 128 bits and of a frontier of 290 levels the admitted copy has a
+// mark: the supply minus one, or 289 levels. It has the largest supply of 128 bits and a frontier of 288 or 289 levels as given.
 func admissionMarkedSummaries() []admissionCase {
 	supply := func(q *ImageCompleteRequestV1) { q.Input.TerminalSummary.AfterBaseSupply = big.NewInt(-1) }
 	frontier := func(count int) func(*ImageCompleteRequestV1) {
@@ -763,7 +763,7 @@ func (p *admissionPackage) declare(decl ast.Decl) {
 }
 
 // methods returns the methods of the store, the account, the reservation owner, a reader and a context, and the functions and methods of the package of the
-// store that admissionNames finds.
+// store that admissionNative returns.
 func (p *admissionPackage) methods(t *testing.T) map[types.Object]bool {
 	t.Helper()
 	found, owners := map[types.Object]bool{}, []types.Object{}
@@ -854,7 +854,8 @@ func (p *admissionPackage) watched(used types.Object, methods map[types.Object]b
 	return receiver != nil && types.IsInterface(receiver.Type()) && p.native[fn.Name()]
 }
 
-// objects returns what the identifiers in node use, in their order, and the generic form of a function.
+// objects returns the objects that the identifiers in node use, in their order, with nil for an identifier that uses none. A function or method of a
+// generic instance is returned in its generic form.
 func (p *admissionPackage) objects(node ast.Node) (objects []types.Object) {
 	for inner := range ast.Preorder(node) {
 		name, ok := inner.(*ast.Ident)
@@ -898,7 +899,7 @@ func (p *admissionPackage) uses(holders []types.Object, methods map[types.Object
 	return slices.Sorted(slices.Values(uses))
 }
 
-// state returns the variables of the package in holders whose type is not error, and the package variables that holders assign or take the address of.
+// state returns the variables of the package in holders whose type is not error, and the package variables that targets returns for them.
 func (p *admissionPackage) state(holders []types.Object) (state []string) {
 	failure := types.Universe.Lookup("error").Type()
 	for _, holder := range holders {
@@ -979,9 +980,10 @@ func TestImageCompleteAdmissionNativeCalls(t *testing.T) {
 }
 
 // TestImageCompleteAdmissionCallback admits the request as it was before the first callback of the source changed it. The ordinary request has a carrier,
-// the replacement an outer record. A request that a later step refuses is refused also when the first callback changes its bound, or its mode or its statement
-// of entry, to a value with which that step would admit it. Another store, account, Source or grant in the request of the caller does not take the place of
-// those of the call. Another store that is closed does not show in a refusal.
+// the replacement an outer record. A request with a zero walk bound is refused also when the first callback makes that bound valid in the request of the
+// caller. One without the old pair in its physical union or with a proof for another count is refused also when the first callback spoils the request of the
+// caller, its mode and its statement of entry included. Another store, account, Source or grant in the request of the caller does not take the place of those
+// of the call. Another store that is closed does not show in a refusal.
 func TestImageCompleteAdmissionCallback(t *testing.T) {
 	w := newAdmissionWorld(t, completeRetainedOld, 0xba)
 	store := w.otherStore(t, 0xbc)
@@ -1029,7 +1031,7 @@ func admissionCallbackRefusals() []admissionCase {
 	return cases
 }
 
-// admissionInFirstCallback runs change on the request of the caller in the first callback of a call.
+// admissionInFirstCallback runs change on the request of the caller in the first callback of a call and then keeps a copy of that request in after.
 func admissionInFirstCallback(change func(*ImageCompleteRequestV1)) func(*admissionCall) {
 	return func(c *admissionCall) {
 		q, changed := c.request, false
@@ -1072,7 +1074,7 @@ func spoilAdmissionRequest(q *ImageCompleteRequestV1) {
 	spoilAdmissionFields(reflect.ValueOf(q).Elem())
 }
 
-// spoilAdmissionFields walks value by its type. It clears a field that is not zero, sets a zero error and changes another zero field as
+// spoilAdmissionFields walks value by its type. It clears a field that is not zero, gives a nil error a value and changes another zero field as
 // changeAdmissionField does. Pointers and the Source stay.
 func spoilAdmissionFields(value reflect.Value) {
 	if value.Kind() == reflect.Struct {
@@ -1719,7 +1721,8 @@ func TestImageCompleteAdmissionRoom(t *testing.T) {
 	}
 }
 
-// admissionLostProofCases gives the room a failed acquisition or a changed plan in the place of a proof, or an unfinished entry a short physical union.
+// admissionLostProofCases gives the room a failed acquisition or a changed plan in the place of a proof. Its last case is a request with unfinished entry
+// whose physical union is one byte short.
 func admissionLostProofCases() (cases []admissionCase) {
 	for name, cause := range map[string]error{
 		"failed_acquisition": admissionIOError(), "failed_acquisition_by_cancellation": context.Canceled,
@@ -1774,7 +1777,8 @@ func TestImageCompleteAdmissionOldPair(t *testing.T) {
 	}
 }
 
-// admissionDutyProofCases gives the request two duties in one list and the proof the same owners in another order, another digest or no duty.
+// admissionDutyProofCases gives the request two duties in one list and the proof the same owners in another order, another digest, an
+// owner that is not comparable or no duty.
 func admissionDutyProofCases() (cases []admissionCase) {
 	duties := []ImageCompleteOwnershipDutyV1{admissionDuty(0x31, "archive"), admissionDuty(0x31, "relay")}
 	lists := func(edit func([]ImageCompleteOwnershipDutyV1)) func(*ImageCompleteRequestV1) {
@@ -1789,6 +1793,11 @@ func admissionDutyProofCases() (cases []admissionCase) {
 		{"proof_for_other_digest_of_", lists(func(list []ImageCompleteOwnershipDutyV1) {
 			if len(list) > 0 {
 				list[1].Digest[31] ^= 2
+			}
+		})},
+		{"proof_with_owner_not_comparable_of_", lists(func(list []ImageCompleteOwnershipDutyV1) {
+			if len(list) > 0 {
+				list[0].Owner = []byte{1}
 			}
 		})},
 		{"proof_without_", func(q *ImageCompleteRequestV1) { q.Room.Proof.Duties = ImageCompleteDutiesV1{} }},
