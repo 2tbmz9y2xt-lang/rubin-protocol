@@ -37,11 +37,10 @@ const (
 )
 
 type (
-	// admissionWorld is a stored world with the bytes of its authority at key 0x02.
-	admissionWorld struct {
-		*historyTestWorld
-		stored []byte
-	}
+	// admissionWorld is a stored world. Its authority holds the bytes at key 0x02.
+	admissionWorld struct{ *historyTestWorld }
+	// admissionNil is a context, a source and an error of a nilable kind that is no pointer. Its nil value can be compared and answers like a live one.
+	admissionNil chan struct{}
 	// admissionCall is one call of the admission. Its run serves as context, source and clock and records their calls.
 	admissionCall struct {
 		t       *testing.T
@@ -116,6 +115,17 @@ var (
 	}
 )
 
+func (admissionNil) Deadline() (deadline time.Time, ok bool) { return deadline, false }
+func (admissionNil) Done() <-chan struct{}                   { return nil }
+func (admissionNil) Err() error                              { return nil }
+func (admissionNil) Value(any) any                           { return nil }
+func (admissionNil) IncarnationV1() uint64                   { return 7 }
+func (admissionNil) GuardCurrentV1() bool                    { return true }
+func (admissionNil) Error() string                           { return "nil channel" }
+func (admissionNil) QualifiedHeaderAtV1(uint64) (fact ImageCompleteHeaderFactV1, err error) {
+	return fact, err
+}
+
 func newAdmissionWorld(t *testing.T, shape completeShape, tag byte) *admissionWorld {
 	t.Helper()
 	w := &admissionWorld{historyTestWorld: shape.world(t, tag)}
@@ -123,7 +133,7 @@ func newAdmissionWorld(t *testing.T, shape completeShape, tag byte) *admissionWo
 	readCompleteRows(t, w.historyTestWorld, func(get func(int, []byte) ([]byte, bool), _ *mdbx.Reader) {
 		raw, present := get(0, []byte{2})
 		logicalMDBXAssert(t, present, "the stored authority is absent")
-		w.stored = bytes.Clone(raw)
+		w.authority = bytes.Clone(raw)
 	})
 	return w
 }
@@ -133,7 +143,7 @@ func (w *admissionWorld) call(t *testing.T, r *historyRun, account *mdbx.Operati
 	t.Helper()
 	in, intent := r.input(nil, account), w.intent
 	in.OuterIntent = nil
-	tree, err := mdbx.DecodeTreeAuthorityV1(bytes.Clone(w.stored))
+	tree, err := mdbx.DecodeTreeAuthorityV1(bytes.Clone(w.authority))
 	logicalMDBXAssert(t, err == nil, "decode authority: %v", err)
 	request := &ImageCompleteRequestV1{
 		Input: in, Store: w.store, Owner: admissionOwner, Scope: admissionScope,
@@ -790,6 +800,7 @@ func TestImageCompleteAdmissionArguments(t *testing.T) {
 	check(ordinary, admissionCase{name: "ordinary/no_store", unusable: true, change: func(q *ImageCompleteRequestV1) { q.Store = nil }})
 	check(ordinary, admissionCase{name: "ordinary/nil_context", edit: func(c *admissionCall) { c.ctx = noContext }}, admissionCanceled)
 	check(ordinary, admissionCase{name: "ordinary/typed_nil_context", edit: func(c *admissionCall) { c.ctx = typedNil }}, admissionCanceled)
+	check(ordinary, admissionCase{name: "ordinary/nil_channel_context", edit: func(c *admissionCall) { c.ctx = admissionNil(nil) }}, admissionCanceled)
 	check(ordinary, admissionCase{name: "ordinary/nil_request", unusable: true, edit: func(c *admissionCall) { c.request = nil }}, admissionOvertaken, admissionZeroBound, admissionZeroLimits, admissionShort)
 	check(ordinary, admissionCase{name: "ordinary/tree_account", within: func(c *admissionCall, judge func()) {
 		err := ordinary.owner.WithOperation(mdbx.TreeOperation, func(account *mdbx.OperationAccount) error {
@@ -811,6 +822,7 @@ func admissionInvalidDutyRows() (rows []admissionRow) {
 	lists := map[string][]ImageCompleteOwnershipDutyV1{
 		"descending":           {admissionDuty(0x32, "archive"), admissionDuty(0x31, "archive")},
 		"zero_owner":           {admissionDuty(0x31, 0)},
+		"nil_owner":            {admissionDuty(0x31, nil)},
 		"owner_not_comparable": {admissionDuty(0x31, []byte{1})},
 	}
 	for name, value := range admissionTokens() {
@@ -896,6 +908,7 @@ func admissionNameRows() []admissionRow {
 		{"grant_without_balance", func(q *ImageCompleteRequestV1) { q.Input.Grant = new(ImageCompleteHistoryGrantV1) }},
 		{"no_account", func(q *ImageCompleteRequestV1) { q.Input.Account = nil }},
 		{"no_source", func(q *ImageCompleteRequestV1) { q.Input.Source = nil }},
+		{"nil_channel_source", func(q *ImageCompleteRequestV1) { q.Input.Source = admissionNil(nil) }},
 		{"typed_nil_source", func(q *ImageCompleteRequestV1) { q.Input.Source = (*historyRun)(nil) }},
 		{"no_owner", func(q *ImageCompleteRequestV1) { q.Owner = nil }},
 		{"owner_of_zero_value", func(q *ImageCompleteRequestV1) { q.Owner = "" }},
@@ -971,6 +984,9 @@ func admissionRoomRows() []admissionRow {
 		{"proof_intent_of_other_database", func(q *ImageCompleteRequestV1) { q.Room.Proof.ExpectedOriginal.Intent.DatabaseID[0] ^= 1 }},
 		{"proof_destination_of_other_database", func(q *ImageCompleteRequestV1) { q.Room.Proof.ExpectedOriginal.Destination.DatabaseID[0] ^= 1 }},
 		{"failed_acquisition_without_cause_beside_proof", func(q *ImageCompleteRequestV1) { q.Room.AcquisitionFailed = true }},
+		{"failed_acquisition_with_nil_channel_beside_proof", func(q *ImageCompleteRequestV1) {
+			q.Room.AcquisitionFailed, q.Room.Cause = true, admissionNil(nil)
+		}},
 		{"failed_acquisition_with_typed_nil_beside_proof", func(q *ImageCompleteRequestV1) {
 			q.Room.AcquisitionFailed, q.Room.Cause = true, (*mdbx.EngineError)(nil)
 		}},
@@ -1011,6 +1027,8 @@ func admissionOuterRows() []admissionRow {
 		{"damaged_and_failed", ImageCompleteOuterRecordV1{Damaged: true, ReadFailed: true, Result: testOutcomeStorageIO, Cause: cause}},
 		{"damaged_without_cause", ImageCompleteOuterRecordV1{Damaged: true}},
 		{"damaged_with_typed_nil", ImageCompleteOuterRecordV1{Damaged: true, Cause: (*mdbx.EngineError)(nil)}},
+		{"damaged_with_nil_channel", ImageCompleteOuterRecordV1{Damaged: true, Cause: admissionNil(nil)}},
+		{"failed_with_nil_channel", ImageCompleteOuterRecordV1{ReadFailed: true, Result: testOutcomeStorageIO, Cause: admissionNil(nil)}},
 		{"failed_without_cause", ImageCompleteOuterRecordV1{ReadFailed: true, Result: testOutcomeStorageIO}},
 		{"failed_with_typed_nil", ImageCompleteOuterRecordV1{ReadFailed: true, Result: testOutcomeStorageIO, Cause: (*mdbx.EngineError)(nil)}},
 		{"failed_without_result", ImageCompleteOuterRecordV1{ReadFailed: true, Cause: cause}},
@@ -1250,6 +1268,20 @@ func TestImageCompleteAdmissionPoll(t *testing.T) {
 		}}
 		w.check(t, tc, admissionAlone, admissionShort, admissionNoSpace)
 	}
+	// The end of the context is seen on its channel, after which the poll asks once more for its error.
+	last := admissionCase{name: "canceled_in_last_guard_read", category: testOutcomeLocalCanceled, cause: canceled, calls: append(slices.Clone(admissionPolled), "context")}
+	last.edit = func(c *admissionCall) {
+		reads := 0
+		c.run.hook = func(site string) {
+			if site == "incarnation" {
+				reads++
+			}
+			if reads == 3 && c.run.err == nil {
+				cancel(c)
+			}
+		}
+	}
+	w.check(t, last, admissionAlone, admissionShort, admissionNoSpace)
 }
 
 // TestImageCompleteAdmissionRoom admits exact unions with the old pair counted and refuses a short, overflowing or unproved one.
