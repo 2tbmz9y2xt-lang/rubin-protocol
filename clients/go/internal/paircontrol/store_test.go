@@ -3,7 +3,10 @@ package paircontrol
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -29,18 +32,11 @@ func directory(t *testing.T) string {
 	return dir
 }
 
-func writeFixture(t *testing.T, dir string, b []byte) {
+// writeFixture stores one record image in both files at generation 40.
+func writeFixture(t *testing.T, dir string, image []byte) {
 	t.Helper()
-	f, err := os.OpenFile(filepath.Join(dir, "outer-control"), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
-	require(t, err)
-	_, err = f.Write(b)
-	require(t, err)
-	require(t, f.Sync())
-	require(t, f.Close())
-	f, err = os.Open(dir)
-	require(t, err)
-	require(t, f.Sync())
-	require(t, f.Close())
+	place(t, dir, leafA, controlFile(40, image))
+	place(t, dir, leafB, controlFile(40, image))
 }
 
 func existing(t *testing.T, v RecordV1) (*Store, string) {
@@ -53,18 +49,51 @@ func existing(t *testing.T, v RecordV1) (*Store, string) {
 	return s, dir
 }
 
+// diskBytes joins name, type and content of the directory entries in name order.
 func diskBytes(t *testing.T, dir string) []byte {
 	t.Helper()
-	b, err := os.ReadFile(filepath.Join(dir, "outer-control"))
+	entries, err := os.ReadDir(dir)
 	require(t, err)
-	return b
+	var all []byte
+	for _, entry := range entries {
+		all = fmt.Appendf(all, "%s %v\n", entry.Name(), entry.Type())
+		if entry.Type().IsRegular() {
+			b, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+			require(t, err)
+			all = fmt.Appendf(all, "%x\n", b)
+		}
+	}
+	return all
+}
+
+// diskImage returns the record image that both files hold at one generation. It rebuilds the whole
+// file from the read image, so another layout fails.
+func diskImage(t *testing.T, dir string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(dir, leafA))
+	require(t, err)
+	if len(b) != 16896 {
+		t.Fatalf("control file has %d bytes", len(b))
+	}
+	var frame []byte
+	for at := 0; at < len(b); at += 512 {
+		frame = append(frame, b[at+8:at+512]...)
+	}
+	length := binary.LittleEndian.Uint64(frame[16:])
+	if length > 16384 {
+		t.Fatalf("record length %d", length)
+	}
+	image := frame[24 : 24+length]
+	want := controlFile(binary.LittleEndian.Uint64(b), image)
+	wantFiles(t, dir, want, want)
+	return image
 }
 
 func wantRecord(t *testing.T, s *Store, want RecordV1) {
 	t.Helper()
 	got, err := s.ObserveV1()
 	require(t, err)
-	if !reflect.DeepEqual(got, want) || !bytes.Equal(diskBytes(t, s.dir), fixtureBytes(want)) {
+	if !reflect.DeepEqual(got, want) || !bytes.Equal(diskImage(t, s.dir), fixtureBytes(want)) {
 		t.Fatalf("record or actual durable bytes differ: got %+v want %+v", got, want)
 	}
 }
@@ -144,7 +173,7 @@ func TestConstructorsAndReadOnly(t *testing.T) {
 }
 
 func TestConstructorRefusals(t *testing.T) {
-	for _, name := range []string{"zero_identity", "bad_root", "zero_proof", "other_proof", "nonempty", "missing", "malformed", "other_identity", "pending", "symlink", "directory", "oversized", "wrong_mode", "empty_create", "empty_open", "cwd_create", "cwd_open"} {
+	for _, name := range []string{"zero_identity", "bad_root", "zero_proof", "other_proof", "nonempty", "missing", "malformed", "other_identity", "foreign_name", "symlink", "directory", "oversized", "wrong_mode", "empty_create", "empty_open", "cwd_create", "cwd_open"} {
 		t.Run(name, func(t *testing.T) {
 			dir, id, proof := directory(t), identity(), NewInstallationProofV1{Identity: identity()}
 			creating, code := true, "refused"
@@ -165,24 +194,24 @@ func TestConstructorRefusals(t *testing.T) {
 				creating, code = false, "missing"
 			case "malformed":
 				creating, code = false, "integrity"
-				writeFixture(t, dir, []byte{1})
+				place(t, dir, leafA, []byte{1})
 			case "other_identity":
 				creating, code = false, "identity"
 				v := selected()
 				v.Identity.ChainID[1] = 1
 				writeFixture(t, dir, fixtureBytes(v))
-			case "pending":
-				creating, code = false, "unresolved"
-				require(t, os.WriteFile(filepath.Join(dir, "outer-control.pending"), nil, 0o600))
+			case "foreign_name":
+				creating, code = false, "missing"
+				place(t, dir, "outer-control.pending", []byte{})
 			case "symlink":
 				creating, code = false, "unreadable"
-				require(t, os.Symlink("missing", filepath.Join(dir, "outer-control")))
+				require(t, os.Symlink("missing", filepath.Join(dir, leafA)))
 			case "directory":
 				creating, code = false, "unreadable"
-				require(t, os.Mkdir(filepath.Join(dir, "outer-control"), 0o700))
+				place(t, dir, leafA, "directory")
 			case "oversized":
 				creating, code = false, "integrity"
-				writeFixture(t, dir, make([]byte, 16385))
+				place(t, dir, leafA, make([]byte, 16897))
 			case "wrong_mode":
 				code = "unreadable"
 				require(t, os.Chmod(dir, 0o755))
@@ -217,5 +246,126 @@ func TestConstructorRefusals(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The calls of a creation after the listing and both reads.
+const (
+	createFiles = "create:A created:A create:B created:B"
+	firstRecord = createFiles + " " + writeB + " " + syncDir + " " + writeA + " " + writeB + " ack"
+)
+
+func TestCreateReplacesFilesWithoutRecord(t *testing.T) {
+	first := recordFile(40, unselected(controlledIdentity()))
+	damaged, empty, zero := changed(first, 0), controlFile(0, nil), []byte{}
+	for _, row := range []struct {
+		name         string
+		a, b         any
+		reads, clear string
+	}{
+		{"empty_directory", nil, nil, "open:A open:B", ""},
+		{"both_zero_length", zero, zero, readA + " " + readB, "remove:A remove:B"},
+		{"damaged_beside_empty_frame", damaged, empty, readA + " " + readB, "remove:A remove:B"},
+		{"both_damaged", damaged, damaged, readA + " " + readB, "remove:A remove:B"},
+		{"damaged_working", damaged, nil, readA + " open:B", "remove:A"},
+		{"damaged_backup", nil, damaged, "open:A " + readB, "remove:B"},
+		{"zero_length_working", zero, nil, readA + " open:B", "remove:A"},
+		{"zero_length_backup", nil, zero, "open:A " + readB, "remove:B"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			dir := installation(t, row.a, row.b)
+			s, o, err := createWith(t, dir, controlledIdentity())
+			require(t, err)
+			wantSteps(t, o, "open:dir close:dir", row.reads, row.clear, firstRecord)
+			want := recordFile(1, unselected(controlledIdentity()))
+			wantFiles(t, dir, want, want)
+			wantNames(t, dir, leafA, leafB)
+			wantRecord(t, s, unselected(controlledIdentity()))
+			wantConsumed(t, o)
+			r, err := selectInitial(s)
+			wantResult(t, r, err, ResultV1{2, 1, false}, "first selection")
+			require(t, s.CloseV1())
+			wantNextOpen(t, dir, firstSelected(controlledIdentity(), initialPair()), 2)
+		})
+	}
+}
+
+// createRefusals covers states and calls that a creation refuses. A row named foreign adds one name.
+func createRefusals() []refusalRow {
+	old, fault := recordFile(40, selected()), errors.New("file fault")
+	other, damaged := recordFile(40, otherInstallation(selected())), changed(old, 17)
+	long, undecoded := append(bytes.Clone(old), 0), controlFile(40, fixtureBytes(selected())[:182])
+	at := func(event string) []faultAt { return []faultAt{{event, 1, fault, false}} }
+	rows := []refusalRow{
+		{"foreign_name", nil, nil, nil, "refused", nil},
+		{"foreign_name_beside_files", damaged, damaged, nil, "refused", nil},
+		{"record_in_working", old, nil, nil, "refused", nil},
+		{"record_in_backup", nil, old, nil, "refused", nil},
+		{"record_of_other_installation", other, other, nil, "refused", nil},
+		{"longer_working", long, nil, nil, "integrity", errShapeV1},
+		{"longer_backup", nil, long, nil, "integrity", errShapeV1},
+		{"undecoded_working", undecoded, nil, nil, "integrity", errShapeV1},
+		{"undecoded_backup", nil, undecoded, nil, "integrity", errShapeV1},
+		{"longer_beside_record", long, old, nil, "integrity", errShapeV1},
+		{"undecoded_beside_record", old, undecoded, nil, "integrity", errShapeV1},
+		{"directory_open", nil, nil, at("open:dir"), "unreadable", fault},
+		{"directory_close", nil, nil, at("close:dir"), "unreadable", fault},
+		{"working_open", damaged, damaged, at("open:A"), "unreadable", fault},
+		{"working_read", damaged, damaged, at("read:A"), "unreadable", fault},
+		{"backup_close", damaged, damaged, at("close:B"), "unreadable", fault},
+	}
+	for _, special := range specialFileRefusals() {
+		special.a, special.b = withoutRecord(special.a), withoutRecord(special.b)
+		rows = append(rows, special)
+	}
+	return rows
+}
+
+// withoutRecord keeps a special file and drops a regular one.
+func withoutRecord(state any) any {
+	if _, regular := state.([]byte); regular {
+		return nil
+	}
+	return state
+}
+
+func TestCreateRefusesWithoutEffect(t *testing.T) {
+	for _, row := range createRefusals() {
+		t.Run(row.name, func(t *testing.T) {
+			dir := installation(t, row.a, row.b)
+			if strings.HasPrefix(row.name, "foreign") {
+				place(t, dir, "outer-control.c", []byte{})
+			}
+			before := diskBytes(t, dir)
+			s, o, err := createWith(t, dir, identity(), row.faults...)
+			e := wantNilStore(t, s, err, "create", row.code)
+			if e.Cause == nil || row.cause != nil && !errors.Is(e, row.cause) || len(causeLeaves(e.Cause)) != 1 {
+				t.Fatalf("cause %v, want %v", e.Cause, row.cause)
+			}
+			wantUnchanged(t, o, dir, before)
+		})
+	}
+	t.Run("directory_listing", testCreateListingFailure)
+}
+
+// testCreateListingFailure opens a regular file in place of the directory, so only its listing fails.
+func testCreateListingFailure(t *testing.T) {
+	dir, holder := directory(t), &Store{}
+	holder.dir = dir
+	o := installFaults(t, holder)
+	before, open := diskBytes(t, dir), holder.ops.open
+	holder.ops.open = func(path string, flags int, mode fs.FileMode) (*os.File, error) {
+		if path == dir {
+			path, flags = filepath.Join(t.TempDir(), "regular"), os.O_RDWR|os.O_CREATE
+		}
+		return open(path, flags, mode)
+	}
+	s, err := startV1(dir, identity(), &NewInstallationProofV1{identity()}, holder.ops)
+	e := wantNilStore(t, s, err, "create", "unreadable")
+	if !errors.Is(e, syscall.ENOTDIR) {
+		t.Fatalf("listing cause %v", e.Cause)
+	}
+	if !bytes.Equal(before, diskBytes(t, dir)) || o.releases != 1 {
+		t.Fatal("failed listing changed the directory or kept the lock")
 	}
 }

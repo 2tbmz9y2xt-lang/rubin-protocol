@@ -66,7 +66,7 @@ func TestActualNativeQuiescenceRetirementJoin(t *testing.T) {
 	})
 	await(t, borrowed)
 	o := installFaults(t, s)
-	o.block, o.entered, o.resume = "write:outer-control.scratch", make(chan struct{}), make(chan struct{})
+	o.block, o.entered, o.resume = "write:A", make(chan struct{}), make(chan struct{})
 	done := make(chan struct{})
 	ctx, cancel := context.WithCancel(context.Background())
 	wait := &waitContext{Context: ctx, waiting: make(chan struct{}), resume: make(chan struct{})}
@@ -137,7 +137,7 @@ func TestPReservationThroughEachOuterOperation(t *testing.T) {
 				terminalPolicy(t, p, i, "blocked")
 			}
 			o := installFaults(t, s)
-			o.block, o.entered, o.resume = "write:outer-control.scratch", make(chan struct{}), make(chan struct{})
+			o.block, o.entered, o.resume = "write:A", make(chan struct{}), make(chan struct{})
 			resume := sync.OnceFunc(func() { close(o.resume) })
 			done := make(chan struct{})
 			var result ResultV1

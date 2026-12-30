@@ -5,18 +5,20 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"syscall"
 
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/filelock"
 )
 
+// The working file is written before the backup file. Neither is renamed or shortened.
 const (
-	controlV1 = "outer-control"
-	scratchV1 = "outer-control.scratch"
-	pendingV1 = "outer-control.pending"
+	workingV1 = "outer-control.a"
+	backupV1  = "outer-control.b"
 )
 
 // TruthV1 describes this aggregate's transition, independently of P/native truth.
@@ -52,40 +54,41 @@ func localV1(op, code string, cause error) *ErrorV1 {
 	return &ErrorV1{Operation: op, Code: code, Cause: cause}
 }
 
+var errGenerationV1 = errors.New("paircontrol: physical generation exhausted")
+
 // NewInstallationProofV1 is the caller's independent positive installation attestation.
 type NewInstallationProofV1 struct{ Identity IdentityV1 }
 
 // fileOpsV1 forwards the bounded physical boundary; production uses only real OS calls.
 type fileOpsV1 struct {
-	open         func(string, int, fs.FileMode) (*os.File, error)
-	write        func(*os.File, []byte) (int, error)
-	sync, close  func(*os.File) error
-	remove       func(string) error
-	rename, link func(string, string) error
-	release      func(*filelock.Handle) error
-	ack          func() error
+	open        func(string, int, fs.FileMode) (*os.File, error)
+	read, write func(*os.File, []byte) (int, error)
+	sync, close func(*os.File) error
+	remove      func(string) error
+	release     func(*filelock.Handle) error
+	ack         func() error
 }
 
 // realOpsV1 has no mutable package-global hook or exposed test capability.
 func realOpsV1() fileOpsV1 {
 	return fileOpsV1{
-		open: os.OpenFile, write: (*os.File).Write,
+		open: os.OpenFile, read: (*os.File).Read, write: (*os.File).Write,
 		sync: (*os.File).Sync, close: (*os.File).Close, remove: os.Remove,
-		rename: os.Rename, link: os.Link, release: (*filelock.Handle).Release,
-		ack: func() error { return nil },
+		release: (*filelock.Handle).Release, ack: func() error { return nil },
 	}
 }
 
 // Store owns one inode flock and immutable bounded data, never a source/native lease.
 type Store struct {
-	dir     string
-	lock    *filelock.Handle
-	ops     fileOpsV1
-	mu      sync.Mutex
-	record  RecordV1
-	image   []byte
-	blocked *blockedV1
-	closed  bool
+	dir        string
+	lock       *filelock.Handle
+	ops        fileOpsV1
+	mu         sync.Mutex
+	record     RecordV1
+	image      []byte
+	generation uint64
+	blocked    *blockedV1
+	closed     bool
 }
 
 // blockedV1 retains terminal local truth; only ackRead permits one readback.
@@ -96,12 +99,16 @@ type blockedV1 struct {
 	ackRead   bool
 }
 
-// CreateV1 writes a positively new installation only in an actually empty directory.
+// CreateV1 writes the first record of a positively new installation. The directory may hold only
+// the two control files, and neither may hold a valid record. On create/unresolved the caller
+// opens first and creates again only if no record is found and its proof still stands.
 func CreateV1(dir string, id IdentityV1, proof NewInstallationProofV1) (*Store, error) {
 	return startV1(dir, id, &proof, realOpsV1())
 }
 
-// OpenV1 strictly qualifies existing control and never creates or repairs a leaf.
+// OpenV1 strictly qualifies the existing control files and returns the newest valid record. It
+// repairs a missing, older or damaged file and returns the Store only after the record is durable
+// in both files. A refused state is left unchanged. After a failed repair a later open continues.
 func OpenV1(dir string, id IdentityV1) (*Store, error) {
 	return startV1(dir, id, nil, realOpsV1())
 }
@@ -169,53 +176,59 @@ func (s *Store) acquireV1(op string) *ErrorV1 {
 	return localV1(op, code, err)
 }
 
-// openV1 checks the fail-closed sentinel before any aggregate view.
+// openV1 qualifies both files completely before the first repair effect.
 func (s *Store) openV1(id IdentityV1) *ErrorV1 {
-	if _, err := os.Lstat(filepath.Join(s.dir, pendingV1)); !errors.Is(err, fs.ErrNotExist) {
-		return localV1("open", "unresolved", err)
+	a, b, failure := s.readPairV1("open")
+	if failure == nil {
+		failure = qualifyPairV1(&a, &b, id)
 	}
-	b, failure := s.readV1("open")
 	if failure != nil {
 		return failure
 	}
-	v, err := decodeV1(b)
-	if err != nil {
-		return localV1("open", "integrity", err)
+	if err := s.repairV1(&a, &b); err != nil {
+		return localV1("open", "unreadable", err)
 	}
-	if v.Identity != id {
-		return localV1("open", "identity", errShapeV1)
-	}
-	s.record, s.image = v, b
 	return nil
 }
 
-// createV1 permits no scratch exception and qualifies its initial readback inside crossing.
+// createV1 refuses a foreign name and a valid record of any installation before it removes a file.
 func (s *Store) createV1(id IdentityV1) *ErrorV1 {
-	if failure := s.emptyV1(); failure != nil {
+	if failure := s.vacantV1(); failure != nil {
 		return failure
 	}
+	a, b, failure := s.readPairV1("create")
+	if failure != nil {
+		return failure
+	}
+	if a.holdsV1() || b.holdsV1() {
+		return localV1("create", "refused", errors.New("paircontrol: installation already holds a record"))
+	}
 	v := RecordV1{Identity: id, Selector: 1}
-	b, err := encodeV1(v)
+	image, err := encodeV1(v)
 	if err != nil {
 		return localV1("create", "refused", err)
 	}
-	_, failure := s.crossV1("create", v, b, true)
+	if err := s.renewV1(&a, &b); err != nil {
+		return localV1("create", "precommit", err)
+	}
+	_, failure = s.crossV1("create", v, image)
 	return failure
 }
 
-// emptyV1 bounds directory enumeration and preserves its actual Close result.
-func (s *Store) emptyV1() *ErrorV1 {
-	f, err := s.ops.open(s.dir, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC|syscall.O_DIRECTORY, 0)
+// vacantV1 refuses a name other than the two control files. Three names hold at least one other.
+func (s *Store) vacantV1() *ErrorV1 {
+	f, err := s.openDirectoryV1()
 	if err != nil {
 		return localV1("create", "unreadable", err)
 	}
-	entries, err := f.ReadDir(1)
-	if errors.Is(err, io.EOF) {
-		err = nil
-	}
+	names, err := f.Readdirnames(3)
 	code := "unreadable"
-	if len(entries) != 0 {
-		code, err = "refused", errors.New("paircontrol: installation directory is not empty")
+	switch {
+	case err != nil && !errors.Is(err, io.EOF):
+	case slices.ContainsFunc(names, foreignNameV1):
+		code, err = "refused", errors.New("paircontrol: installation directory holds another name")
+	default:
+		err = nil
 	}
 	err = errors.Join(err, s.ops.close(f))
 	if err != nil {
@@ -224,137 +237,236 @@ func (s *Store) emptyV1() *ErrorV1 {
 	return nil
 }
 
-// directorySyncV1 reports durability and Close qualification independently.
-func (s *Store) directorySyncV1() (synced, consumed bool, err error) {
-	f, err := s.ops.open(s.dir, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC|syscall.O_DIRECTORY, 0)
-	if err != nil {
-		return false, true, err
-	}
-	syncErr := s.ops.sync(f)
-	closeErr := s.ops.close(f)
-	return syncErr == nil, closeErr == nil, errors.Join(syncErr, closeErr)
+// foreignNameV1 reports a directory entry other than the two control files.
+func foreignNameV1(name string) bool { return name != workingV1 && name != backupV1 }
+
+// openDirectoryV1 opens the installation directory without following its final component.
+func (s *Store) openDirectoryV1() (*os.File, error) {
+	return s.ops.open(s.dir, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC|syscall.O_DIRECTORY, 0)
 }
 
-// readV1 consumes one no-follow regular bounded file, including a growth probe.
-func (s *Store) readV1(op string) ([]byte, *ErrorV1) {
-	f, err := s.ops.open(filepath.Join(s.dir, controlV1), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+// syncDirectoryV1 makes the present names durable and closes the directory once.
+func (s *Store) syncDirectoryV1() error {
+	f, err := s.openDirectoryV1()
 	if err != nil {
-		code := "unreadable"
-		if errors.Is(err, fs.ErrNotExist) {
-			code = "missing"
-		}
-		return nil, localV1(op, code, err)
+		return err
 	}
-	b, code, err := s.readFileV1(f)
-	err = errors.Join(err, s.ops.close(f))
-	if err != nil {
-		return nil, localV1(op, code, err)
-	}
-	return b, nil
+	return errors.Join(s.ops.sync(f), s.ops.close(f))
 }
 
-// readFileV1 checks type/size before allocation and qualifies both file and directory.
-func (s *Store) readFileV1(f *os.File) ([]byte, string, error) {
+// leafV1 is one control file as read. A valid frame has a generation. A decoded record keeps its
+// image. Malformed is a file above the exact size or a valid frame whose record does not decode.
+type leafV1 struct {
+	name             string
+	absent           error
+	file             []byte
+	generation       uint64
+	image            []byte
+	record           RecordV1
+	valid, malformed bool
+}
+
+// holdsV1 reports a valid file with a record. An empty frame holds none.
+func (l *leafV1) holdsV1() bool { return len(l.image) != 0 }
+
+// blankV1 reports an absent name or a file without a nonzero byte.
+func (l *leafV1) blankV1() bool { return zeroV1(l.file) }
+
+// foreignV1 reports a record of another installation.
+func (l *leafV1) foreignV1(id IdentityV1) bool { return l.holdsV1() && l.record.Identity != id }
+
+// readPairV1 reads both files completely before it judges the content of either.
+func (s *Store) readPairV1(op string) (a, b leafV1, failure *ErrorV1) {
+	a, err := s.readLeafV1(workingV1)
+	if err == nil {
+		b, err = s.readLeafV1(backupV1)
+	}
+	if err != nil {
+		return a, b, localV1(op, "unreadable", err)
+	}
+	if a.malformed || b.malformed {
+		return a, b, localV1(op, "integrity", errShapeV1)
+	}
+	return a, b, nil
+}
+
+// readLeafV1 consumes one no-follow regular file up to one byte past the exact size. An absent
+// name is reported in the leaf and is no error.
+func (s *Store) readLeafV1(name string) (leafV1, error) {
+	l := leafV1{name: name}
+	f, err := s.ops.open(filepath.Join(s.dir, name), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		l.absent = err
+		return l, nil
+	}
+	if err != nil {
+		return l, err
+	}
+	l.file, err = s.readFileV1(f)
+	if err = errors.Join(err, s.ops.close(f)); err != nil {
+		return l, err
+	}
+	l.generation, l.image, l.valid = decodeFrameV1(l.file)
+	l.malformed = len(l.file) > fileSizeV1
+	if l.holdsV1() {
+		l.record, err = decodeV1(l.image)
+		l.malformed = err != nil
+	}
+	return l, nil
+}
+
+// readFileV1 checks the type before the first read and bounds the bytes that it keeps.
+func (s *Store) readFileV1(f *os.File) ([]byte, error) {
 	info, err := f.Stat()
 	if err != nil {
-		return nil, "unreadable", err
+		return nil, err
 	}
 	if !info.Mode().IsRegular() {
-		return nil, "unreadable", errShapeV1
+		return nil, errShapeV1
 	}
-	if info.Size() < 1 || info.Size() > maxImageV1 {
-		return nil, "integrity", errShapeV1
-	}
-	if err := s.ops.sync(f); err != nil {
-		return nil, "unreadable", err
-	}
-	if _, _, err := s.directorySyncV1(); err != nil {
-		return nil, "unreadable", err
-	}
-	return readBoundedV1(f, info.Size())
+	return io.ReadAll(io.LimitReader(fileReaderV1{s.ops, f}, fileSizeV1+1))
 }
 
-// readBoundedV1 reads one previously checked extent and rejects any trailing growth.
-func readBoundedV1(f *os.File, size int64) ([]byte, string, error) {
-	b := make([]byte, size)
+// fileReaderV1 passes sequential reads of one file to the physical boundary.
+type fileReaderV1 struct {
+	ops fileOpsV1
+	f   *os.File
+}
+
+// Read returns the result of the physical read unchanged.
+func (r fileReaderV1) Read(b []byte) (int, error) { return r.ops.read(r.f, b) }
+
+// qualifyPairV1 refuses a foreign record, an impossible order, a missing record and a repair
+// without a further generation, in this order.
+func qualifyPairV1(a, b *leafV1, id IdentityV1) *ErrorV1 {
+	switch {
+	case a.foreignV1(id) || b.foreignV1(id):
+		return localV1("open", "identity", errShapeV1)
+	case conflictV1(a, b):
+		return localV1("open", "integrity", errShapeV1)
+	case a.holdsV1():
+		return nil
+	case !b.holdsV1():
+		return noRecordV1(a, b)
+	case b.generation == math.MaxUint64:
+		return localV1("open", "refused", errGenerationV1)
+	}
+	return nil
+}
+
+// conflictV1 reports two valid files that the write order cannot leave: a newer backup, or one
+// generation with different bytes.
+func conflictV1(a, b *leafV1) bool {
+	return a.valid && b.valid && a.generation <= b.generation && !bytes.Equal(a.file, b.file)
+}
+
+// noRecordV1 separates two absent names from present files without a record.
+func noRecordV1(a, b *leafV1) *ErrorV1 {
+	if a.absent != nil && b.absent != nil {
+		return localV1("open", "missing", a.absent)
+	}
+	return localV1("open", "integrity", errShapeV1)
+}
+
+// repairV1 makes the newest record durable in both files before the owner adopts it. A working file
+// newer than the backup is written again, because its bytes as read may not be durable.
+func (s *Store) repairV1(a, b *leafV1) error {
+	newest, file := a, a.file
 	var err error
-	if _, err = io.ReadFull(f, b); err != nil {
-		return nil, "unreadable", err
+	switch {
+	case !a.holdsV1():
+		newest = b
+		b.generation++
+		file = encodeFrameV1(b.generation, b.image)
+		err = s.rewriteV1(a, file)
+	case b.valid && b.generation < a.generation:
+		err = s.rewriteV1(a, file)
 	}
-	var probe [1]byte
-	if n, e := f.Read(probe[:]); n != 0 || e != io.EOF {
-		return nil, "integrity", errors.Join(errShapeV1, e)
+	if err == nil {
+		err = s.rewriteV1(b, file)
 	}
-	return b, "unreadable", nil
+	if err != nil {
+		return err
+	}
+	s.record, s.image, s.generation = newest.record, newest.image, newest.generation
+	return nil
 }
 
-// crossingV1 owns the single-pass file/namespace cleanup through publication.
-type crossingV1 struct {
-	s                            *Store
-	f                            *os.File
-	pending, scratch             bool
-	consumed, published, durable bool
-	stopCleanup                  bool
-	err                          error
-}
-
-// openLeafV1 creates only an exclusive fixed private leaf.
-func (c *crossingV1) openLeafV1(leaf string) {
-	if c.err != nil {
-		return
-	}
-	c.f, c.err = c.s.ops.open(filepath.Join(c.s.dir, leaf), os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0o600)
-	if errors.Is(c.err, fs.ErrExist) {
-		c.consumed = false
-	}
-	if c.err == nil {
-		if leaf == pendingV1 {
-			c.pending = true
-		} else {
-			c.scratch = true
+// rewriteV1 makes a blank name anew and then writes the whole file and its sync.
+func (s *Store) rewriteV1(l *leafV1, file []byte) error {
+	if l.blankV1() {
+		if err := s.makeV1(l); err != nil {
+			return err
 		}
 	}
+	_, _, err := s.writeLeafV1(l.name, file)
+	return err
 }
 
-// consumeV1 passes each owned object to its actual Close exactly once.
-func (c *crossingV1) consumeV1() {
-	if c.f == nil {
-		return
+// makeV1 replaces a blank name by an exclusively created one and makes that name durable.
+func (s *Store) makeV1(l *leafV1) error {
+	if err := s.clearV1(l); err != nil {
+		return err
 	}
-	f := c.f
-	c.f = nil
-	err := c.s.ops.close(f)
+	if err := s.createLeafV1(l.name); err != nil {
+		return err
+	}
+	return s.syncDirectoryV1()
+}
+
+// clearV1 removes a present name.
+func (s *Store) clearV1(l *leafV1) error {
+	if l.absent != nil {
+		return nil
+	}
+	return s.ops.remove(filepath.Join(s.dir, l.name))
+}
+
+// createLeafV1 creates only an exclusive private file without content.
+func (s *Store) createLeafV1(name string) error {
+	f, err := s.ops.open(filepath.Join(s.dir, name), os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0o600)
 	if err != nil {
-		c.consumed = false
+		return err
 	}
-	c.err = errors.Join(c.err, err)
+	return s.ops.close(f)
 }
 
-// armV1 durably prearms pending before any scratch/control effect.
-func (c *crossingV1) armV1() {
-	c.openLeafV1(pendingV1)
-	if c.err == nil {
-		c.err = c.s.ops.sync(c.f)
+// renewV1 leaves an empty working file and a durable empty frame in the backup file. A first record
+// in the working file is then newer than the backup and is written again at open.
+func (s *Store) renewV1(a, b *leafV1) error {
+	for _, step := range []func() error{
+		func() error { return s.clearV1(a) },
+		func() error { return s.clearV1(b) },
+		func() error { return s.createLeafV1(a.name) },
+		func() error { return s.createLeafV1(b.name) },
+		func() error {
+			_, _, err := s.writeLeafV1(b.name, encodeFrameV1(0, nil))
+			return err
+		},
+		s.syncDirectoryV1,
+	} {
+		if err := step(); err != nil {
+			return err
+		}
 	}
-	c.consumeV1()
-	if c.err == nil {
-		_, c.consumed, c.err = c.s.directorySyncV1()
-	}
+	return nil
 }
 
-// writeV1 completely writes and closes scratch before publication can run.
-func (c *crossingV1) writeV1(b []byte) {
-	c.openLeafV1(scratchV1)
-	if c.err == nil {
-		c.err = writeFullV1(c.s.ops, c.f, b)
+// writeLeafV1 writes and syncs one whole present file and closes it once. Started reports the
+// first write call, synced a successful sync, independently of the close.
+func (s *Store) writeLeafV1(name string, file []byte) (started, synced bool, err error) {
+	f, err := s.ops.open(filepath.Join(s.dir, name), os.O_WRONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return false, false, err
 	}
-	if c.err == nil {
-		c.err = c.s.ops.sync(c.f)
+	err = writeFullV1(s.ops, f, file)
+	if err == nil {
+		err = s.ops.sync(f)
 	}
-	c.consumeV1()
+	return true, err == nil, errors.Join(err, s.ops.close(f))
 }
 
-// writeFullV1 treats zero/invalid progress as a definite prepublication failure.
+// writeFullV1 continues a partial write and reports a call without progress as a short write.
 func writeFullV1(ops fileOpsV1, f *os.File, b []byte) error {
 	for len(b) != 0 {
 		n, err := ops.write(f, b)
@@ -369,133 +481,52 @@ func writeFullV1(ops fileOpsV1, f *os.File, b []byte) error {
 	return nil
 }
 
-// publishV1 never deletes control; creation uses no-replace link.
-func (c *crossingV1) publishV1(creating bool) {
-	if c.err != nil {
-		return
+// writePairV1 writes the working file and then the backup file. OLD means that no write call was
+// made, NEW that the backup sync succeeded, even with a later close error.
+func (s *Store) writePairV1(file []byte) (TruthV1, error) {
+	started, _, err := s.writeLeafV1(workingV1, file)
+	if !started {
+		return OLDV1, err
 	}
-	from, to := filepath.Join(c.s.dir, scratchV1), filepath.Join(c.s.dir, controlV1)
-	if creating {
-		c.err = c.s.ops.link(from, to)
-	} else {
-		c.err = c.s.ops.rename(from, to)
+	if err != nil {
+		return UNKNOWNV1, err
 	}
-	if c.err != nil {
-		c.publicationFailureV1(creating)
-		return
+	_, synced, err := s.writeLeafV1(backupV1, file)
+	if !synced {
+		return UNKNOWNV1, err
 	}
-	c.published = true
-	if !creating {
-		c.scratch = false
-	}
-	c.durable, _, c.err = c.s.directorySyncV1()
-	if c.err != nil {
-		c.stopCleanup = true
-	}
+	return NEWV1, err
 }
 
-// publicationFailureV1 never treats a reached EIO as proof of an untouched namespace.
-func (c *crossingV1) publicationFailureV1(creating bool) {
-	if errors.Is(c.err, syscall.EIO) {
-		c.published, c.stopCleanup = true, true
-		return
+// crossV1 writes one new image into both files. It retains a usable owner before the first write
+// call, unknown truth until the backup sync and proved NEW across a later close error. Only a lost
+// acknowledgement admits one later read.
+func (s *Store) crossV1(op string, next RecordV1, image []byte) (ResultV1, *ErrorV1) {
+	unknown := ResultV1{Truth: UNKNOWNV1, Latched: true}
+	truth, err := s.writePairV1(encodeFrameV1(s.generation+1, image))
+	if truth == OLDV1 {
+		return ResultV1{Truth: OLDV1, Sequence: s.record.Sequence}, localV1(op, "precommit", err)
 	}
-	if creating && errors.Is(c.err, fs.ErrExist) {
-		c.stopCleanup = true
+	if truth == UNKNOWNV1 {
+		return s.latchV1(blockedV1{result: unknown, err: localV1(op, "unresolved", err)})
 	}
-}
-
-// readbackV1 qualifies initial creation before removing either owned link/sentinel.
-func (c *crossingV1) readbackV1(b []byte) {
-	if c.err != nil {
-		return
-	}
-	got, failure := c.s.readV1("create")
-	if failure != nil {
-		c.err = failure.Cause
-	} else if !bytes.Equal(got, b) {
-		c.err = errors.New("paircontrol: created image did not read back exactly")
-	}
-	if c.err != nil {
-		c.stopCleanup = true
-	}
-}
-
-// cleanupV1 does one ordered pass and never removes an unowned pending sentinel.
-func (c *crossingV1) cleanupV1() {
-	c.consumeV1()
-	changed := false
-	if c.scratch {
-		c.removeV1(scratchV1)
-		changed = true
-	}
-	if c.pending && c.consumed && !c.stopCleanup {
-		c.removeV1(pendingV1)
-		changed = true
-	}
-	if changed {
-		_, _, err := c.s.directorySyncV1()
-		c.err = errors.Join(c.err, err)
-		if err != nil {
-			c.consumed = false
+	if err == nil {
+		if lost := s.ops.ack(); lost != nil {
+			return s.latchV1(blockedV1{result: unknown, err: localV1(op, "unresolved", lost), old: s.image, next: image, ackRead: true})
 		}
 	}
-}
-
-// removeV1 retains each observed cleanup failure and physical-disposition gate.
-func (c *crossingV1) removeV1(leaf string) {
-	err := c.s.ops.remove(filepath.Join(c.s.dir, leaf))
-	c.err = errors.Join(c.err, err)
+	s.record, s.image, s.generation = next, image, s.generation+1
+	r := ResultV1{Truth: NEWV1, Sequence: next.Sequence, Latched: err != nil}
 	if err != nil {
-		c.consumed = false
+		return s.latchV1(blockedV1{result: r, err: localV1(op, "postcommit_new", err)})
 	}
+	return r, nil
 }
 
-// crossV1 preserves known NEW across cleanup errors and admits ack recovery only last.
-func (s *Store) crossV1(op string, next RecordV1, b []byte, creating bool) (ResultV1, *ErrorV1) {
-	c := crossingV1{s: s, consumed: true}
-	defer c.consumeV1()
-	c.armV1()
-	c.writeV1(b)
-	c.publishV1(creating)
-	if creating && c.durable {
-		c.readbackV1(b)
-	}
-	c.cleanupV1()
-	if c.err != nil {
-		return s.failedCrossV1(op, next, b, &c)
-	}
-	if err := s.ops.ack(); err != nil {
-		r := ResultV1{Truth: UNKNOWNV1, Latched: true}
-		e := localV1(op, "unresolved", err)
-		s.blocked = &blockedV1{result: r, err: e, old: s.image, next: b, ackRead: !creating}
-		return r, e
-	}
-	s.record, s.image = next, b
-	return ResultV1{Truth: NEWV1, Sequence: next.Sequence}, nil
-}
-
-// failedCrossV1 separates raw durability, unknown crossing and definite precommit truth.
-func (s *Store) failedCrossV1(op string, next RecordV1, b []byte, c *crossingV1) (ResultV1, *ErrorV1) {
-	oldImage := s.image
-	r, code := ResultV1{Truth: OLDV1, Sequence: s.record.Sequence}, "precommit"
-	if c.durable {
-		r.Truth, r.Sequence, code = NEWV1, next.Sequence, "postcommit_new"
-		s.record, s.image = next, b
-	} else if c.published {
-		r.Truth, r.Sequence, code = UNKNOWNV1, 0, "unresolved"
-	}
-	if !c.consumed || c.stopCleanup {
-		r.Latched = true
-	}
-	if c.stopCleanup && !c.published {
-		code = "integrity"
-	}
-	e := localV1(op, code, c.err)
-	if r.Latched {
-		s.blocked = &blockedV1{result: r, err: e, old: oldImage, next: b}
-	}
-	return r, e
+// latchV1 retains one terminal disposition for later calls and returns it.
+func (s *Store) latchV1(p blockedV1) (ResultV1, *ErrorV1) {
+	s.blocked = &p
+	return p.result, p.err
 }
 
 // CloseV1 consumes the flock once, retaining actual release failure separately.

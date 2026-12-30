@@ -10,16 +10,17 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strings"
-	"syscall"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/filelock"
 )
 
+// faultAt fails the nth event of one name. A write with after set reports the error once its first
+// 8,192 bytes have reached the file.
 type faultAt struct {
 	event string
 	nth   int
@@ -27,12 +28,17 @@ type faultAt struct {
 	after bool
 }
 
+// observedFS names a call by its kind and leaf. An open is open, create or modify, and the close
+// of such a file is close, created or finish.
 type observedFS struct {
 	dir             string
 	faults          []faultAt
 	counts          map[string]int
 	events          []string
 	files           map[*os.File]int
+	opened          map[*os.File]openedFile
+	durable         map[string][]byte
+	readBytes       int
 	releases        int
 	partial         bool
 	zero            bool
@@ -40,7 +46,10 @@ type observedFS struct {
 	entered, resume chan struct{}
 }
 
-func (o *observedFS) event(name string) error {
+// openedFile names the leaf of an open file and the event of its close.
+type openedFile struct{ leaf, closing string }
+
+func (o *observedFS) fault(name string) (faultAt, error) {
 	o.events = append(o.events, name)
 	o.counts[name]++
 	if o.block == name {
@@ -50,17 +59,37 @@ func (o *observedFS) event(name string) error {
 	}
 	for _, f := range o.faults {
 		if f.event == name && o.counts[name] == f.nth {
-			return f.err
+			return f, f.err
 		}
 	}
-	return nil
+	return faultAt{}, nil
+}
+
+func (o *observedFS) event(name string) error {
+	_, err := o.fault(name)
+	return err
 }
 
 func (o *observedFS) leaf(path string) string {
 	if path == o.dir {
 		return "dir"
 	}
-	return filepath.Base(path)
+	switch name := filepath.Base(path); name {
+	case leafA:
+		return "A"
+	case leafB:
+		return "B"
+	default:
+		return name
+	}
+}
+
+// durableOr returns the bytes of the last successful sync of a leaf, or the given bytes without one.
+func (o *observedFS) durableOr(leaf string, earlier []byte) []byte {
+	if b, synced := o.durable[leaf]; synced {
+		return b
+	}
+	return earlier
 }
 
 func (o *observedFS) count(name string) int { return o.counts[name] }
@@ -72,40 +101,78 @@ func (o *observedFS) resetCounts() {
 
 func (o *observedFS) add(f faultAt) { o.faults = append(o.faults, f) }
 
+func openKinds(flags int) (opening, closing string) {
+	switch {
+	case flags&os.O_CREATE != 0:
+		return "create:", "created:"
+	case flags&os.O_WRONLY != 0:
+		return "modify:", "finish:"
+	default:
+		return "open:", "close:"
+	}
+}
+
+func (o *observedFS) open(path string, flags int, mode fs.FileMode) (*os.File, error) {
+	opening, closing := openKinds(flags)
+	if err := o.event(opening + o.leaf(path)); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(path, flags, mode)
+	if f != nil {
+		o.files[f], o.opened[f] = 0, openedFile{o.leaf(path), closing + o.leaf(path)}
+	}
+	return f, err
+}
+
+func (o *observedFS) write(f *os.File, b []byte) (int, error) {
+	hit, err := o.fault("write:" + o.opened[f].leaf)
+	switch {
+	case hit.after:
+		n, writeErr := f.Write(b[:8192])
+		return n, errors.Join(err, writeErr)
+	case err != nil:
+		return 0, err
+	case o.zero:
+		return 0, nil
+	case o.partial:
+		b = b[:min(len(b), 1000)]
+	}
+	return f.Write(b)
+}
+
+func (o *observedFS) sync(f *os.File) error {
+	leaf := o.opened[f].leaf
+	if err := o.event("sync:" + leaf); err != nil {
+		return err
+	}
+	if leaf != "dir" {
+		b, err := os.ReadFile(f.Name())
+		if err != nil {
+			return err
+		}
+		o.durable[leaf] = b
+	}
+	return f.Sync()
+}
+
 func installFaults(t *testing.T, s *Store, faults ...faultAt) *observedFS {
 	t.Helper()
-	o := &observedFS{dir: s.dir, faults: faults, counts: map[string]int{}, files: map[*os.File]int{}}
+	o := &observedFS{
+		dir: s.dir, faults: faults, counts: map[string]int{},
+		files: map[*os.File]int{}, opened: map[*os.File]openedFile{}, durable: map[string][]byte{},
+	}
 	s.ops = fileOpsV1{
-		open: func(path string, flags int, mode fs.FileMode) (*os.File, error) {
-			if err := o.event("open:" + o.leaf(path)); err != nil {
-				return nil, err
-			}
-			f, err := os.OpenFile(path, flags, mode)
-			if f != nil {
-				o.files[f] = 0
-			}
-			return f, err
-		},
-		write: func(f *os.File, b []byte) (int, error) {
-			if err := o.event("write:" + o.leaf(f.Name())); err != nil {
+		open: o.open, write: o.write, sync: o.sync,
+		read: func(f *os.File, b []byte) (int, error) {
+			if err := o.event("read:" + o.opened[f].leaf); err != nil {
 				return 0, err
 			}
-			if o.zero {
-				return 0, nil
-			}
-			if o.partial && len(b) > 1 {
-				b = b[:1]
-			}
-			return f.Write(b)
-		},
-		sync: func(f *os.File) error {
-			if err := o.event("sync:" + o.leaf(f.Name())); err != nil {
-				return err
-			}
-			return f.Sync()
+			n, err := f.Read(b)
+			o.readBytes += n
+			return n, err
 		},
 		close: func(f *os.File) error {
-			injected := o.event("close:" + o.leaf(f.Name()))
+			injected := o.event(o.opened[f].closing)
 			o.files[f]++
 			// Real Close is unconditional and occurs exactly once, even on a reported fault.
 			return errors.Join(f.Close(), injected)
@@ -115,18 +182,6 @@ func installFaults(t *testing.T, s *Store, faults ...faultAt) *observedFS {
 				return err
 			}
 			return os.Remove(path)
-		},
-		rename: func(from, to string) error {
-			if err := o.event("rename"); err != nil {
-				return err
-			}
-			return os.Rename(from, to)
-		},
-		link: func(from, to string) error {
-			if err := o.event("link"); err != nil {
-				return err
-			}
-			return os.Link(from, to)
 		},
 		release: func(h *filelock.Handle) error {
 			o.releases++
@@ -176,540 +231,507 @@ func wantCauses(t *testing.T, e *ErrorV1, want ...error) {
 	}
 }
 
-type faultRow struct {
-	name, event    string
-	nth            int
-	truth          TruthV1
-	code           string
-	latch, pending bool
-}
-
-func faultRows() []faultRow {
-	return []faultRow{
-		{"arming_create", "open:outer-control.pending", 1, 1, "precommit", false, false},
-		{"arming_sync", "sync:outer-control.pending", 1, 1, "precommit", false, false},
-		{"arming_close", "close:outer-control.pending", 1, 1, "precommit", true, true},
-		{"arming_dirsync", "sync:dir", 1, 1, "precommit", false, false},
-		{"arming_dirclose", "close:dir", 1, 1, "precommit", true, true},
-		{"arming_dirsync_close", "sync:dir", 1, 1, "precommit", true, true},
-		{"scratch_create", "open:outer-control.scratch", 1, 1, "precommit", false, false},
-		{"scratch_write", "write:outer-control.scratch", 1, 1, "precommit", false, false},
-		{"scratch_sync", "sync:outer-control.scratch", 1, 1, "precommit", false, false},
-		{"scratch_close", "close:outer-control.scratch", 1, 1, "precommit", true, true},
-		{"publication", "publish", 1, 1, "precommit", false, false},
-		{"publication_dirsync", "sync:dir", 2, 3, "unresolved", true, true},
-		{"publication_dirclose", "close:dir", 2, 2, "postcommit_new", true, true},
-		{"pending_unlink", "remove:outer-control.pending", 1, 2, "postcommit_new", true, true},
-		{"cleanup_dirsync", "sync:dir", 3, 2, "postcommit_new", true, false},
-		{"cleanup_dirclose", "close:dir", 3, 2, "postcommit_new", true, false},
-		{"acknowledgement", "ack", 1, 3, "unresolved", true, false},
-	}
-}
-
+// checkBlockedNext makes the next calls on a latched owner and requires the retained result, the
+// original error and no effect. It leaves out the recovery that a lost acknowledgement admits.
 func checkBlockedNext(t *testing.T, s *Store, o *observedFS, original *ErrorV1, want ResultV1, old, next RecordV1) {
 	t.Helper()
-	n := len(o.events)
-	observed, err := s.ObserveV1()
-	e := wantLocal(t, ResultV1{}, err, "observe", "unresolved", ResultV1{})
-	if !reflect.ValueOf(e.Cause).Equal(reflect.ValueOf(original)) {
-		t.Fatal("Observe replaced original ErrorV1 wrapper")
-	}
-	if want.Truth == 3 {
-		if !reflect.DeepEqual(observed, RecordV1{}) {
-			t.Fatal("UNKNOWN exposed a qualified Record")
-		}
-	} else {
-		expected := old
-		if want.Truth == 2 {
-			expected = next
-		}
-		if !reflect.DeepEqual(observed, expected) {
-			t.Fatal("known blocked observation lost exact image")
-		}
-	}
+	n, before := len(o.events), diskBytes(t, s.dir)
+	expected := map[TruthV1]RecordV1{1: old, 2: next, 3: {}}[want.Truth]
+	wantObserved(t, s, expected, original)
 	if want.Truth != 3 || o.count("ack") == 0 {
 		r, err := s.RecoverV1()
-		e = wantLocal(t, r, err, "recover", "unresolved", want)
-		if !reflect.ValueOf(e.Cause).Equal(reflect.ValueOf(original)) {
-			t.Fatal("Recover replaced original wrapper")
-		}
-		if len(o.events) != n {
-			t.Fatal("known/poisoned Recover performed I/O")
-		}
+		wantBlockedCall(t, r, err, "recover", want, original)
 	}
 	r, err := s.PersistIntentV1(context.Background(), 17, replacement(), nil)
-	e = wantLocal(t, r, err, "persist_intent", "unresolved", want)
-	if !reflect.ValueOf(e.Cause).Equal(reflect.ValueOf(original)) || len(o.events) != n {
-		t.Fatal("blocked mutator performed effects/lost wrapper")
+	wantBlockedCall(t, r, err, "persist_intent", want, original)
+	r, err = s.RetireV1(context.Background(), 18, replacement().ID, reference(), nil)
+	wantBlockedCall(t, r, err, "retire", want, original)
+	wantEvents(t, o, n)
+	if !bytes.Equal(before, diskBytes(t, s.dir)) {
+		t.Fatal("blocked calls changed the installation")
 	}
 }
 
-// checkAtomicFileFailure shares the physical assertions of only Create and PersistIntent.
-func checkAtomicFileFailure(t *testing.T, row faultRow, creating, failRelease bool) {
+func wantBlockedCall(t *testing.T, r ResultV1, err error, op string, want ResultV1, original *ErrorV1) {
 	t.Helper()
-	old, next := selected(), selected()
-	i := replacement()
-	next.Sequence, next.Intent = 18, &i
-	var s *Store
-	var dir string
-	if creating {
-		dir = directory(t)
-		s = &Store{dir: dir}
-		next = RecordV1{Identity: identity(), Selector: 1}
-	} else {
-		s, dir = existing(t, old)
+	if e := wantLocal(t, r, err, op, "unresolved", want); !sameError(e.Cause, original) {
+		t.Fatalf("%s replaced the original error by %v", op, e.Cause)
 	}
-	event := row.event
-	if event == "publish" {
-		event = "rename"
-		if creating {
-			event = "link"
-		}
-	}
-	primary, release := errors.New(row.name), errors.New("release")
-	faults := []faultAt{{event, row.nth, primary, false}}
-	causes := []error{primary}
-	if row.name == "arming_dirsync_close" {
-		closeCause, nth := errors.New("following-close"), 1
-		if creating {
-			nth++
-		}
-		faults = append(faults, faultAt{"close:dir", nth, closeCause, false})
-		causes = append(causes, closeCause)
-	}
-	if failRelease {
-		faults = append(faults, faultAt{"release", 1, release, false})
-	}
-	o := installFaults(t, s, faults...)
-	var failure *ErrorV1
-	var want ResultV1
-	if creating {
-		failed, err := startV1(dir, identity(), &NewInstallationProofV1{identity()}, s.ops)
-		failure = wantNilStore(t, failed, err, "create", row.code)
-	} else {
-		result, err := s.PersistIntentV1(context.Background(), 17, i, nil)
-		want = ResultV1{row.truth, map[TruthV1]uint64{1: 17, 2: 18, 3: 0}[row.truth], row.latch}
-		failure = wantLocal(t, result, err, "persist_intent", row.code, want)
-	}
-	if failRelease {
-		causes = append(causes, release)
-	}
-	wantCauses(t, failure, causes...)
-	wantConsumed(t, o)
-	if !creating && row.truth == 1 && !bytes.Equal(diskBytes(t, dir), fixtureBytes(old)) {
-		t.Fatal("OLD preimage changed")
-	}
-	if creating && row.truth == 1 {
-		if _, err := os.Lstat(filepath.Join(dir, "outer-control")); !errors.Is(err, fs.ErrNotExist) {
-			t.Fatal("precommit creation published control")
-		}
-	}
-	if row.truth == 2 && !bytes.Equal(diskBytes(t, dir), fixtureBytes(next)) {
-		t.Fatal("known NEW demoted or lost")
-	}
-	_, pendingErr := os.Lstat(filepath.Join(dir, "outer-control.pending"))
-	if (pendingErr == nil) != row.pending {
-		t.Fatal("pending disposition differs")
-	}
-	if !creating {
-		if row.latch {
-			checkBlockedNext(t, s, o, failure, want, old, next)
-		} else {
-			wantRecord(t, s, old)
-			result, err := s.RecoverV1()
-			require(t, err)
-			if result != (ResultV1{}) {
-				t.Fatal("clean OLD retained an attempt")
-			}
-			o.faults = nil
-			result, err = s.PersistIntentV1(context.Background(), 17, i, nil)
-			require(t, err)
-			if result != (ResultV1{2, 18, false}) {
-				t.Fatal("clean OLD disallowed legal next write")
+}
+
+// failedStep is one step of a complete call order that fails.
+type failedStep struct {
+	name  string
+	fault faultAt
+	at    int
+	steps []string
+}
+
+// failedSteps fails the steps of a complete call order one at a time, a write also after 8,192
+// bytes. The expected steps end with the close of a file or directory that is still open.
+func failedSteps(steps []string, cause error) []failedStep {
+	var rows []failedStep
+	for at, event := range steps {
+		nth := 0
+		for _, earlier := range steps[:at+1] {
+			if earlier == event {
+				nth++
 			}
 		}
-		require(t, s.CloseV1())
+		want := append(slices.Clone(steps[:at+1]), stepList(closingStep(event))...)
+		name := fmt.Sprintf("%02d_%s", at, event)
+		rows = append(rows, failedStep{name, faultAt{event, nth, cause, false}, at, want})
+		if strings.HasPrefix(event, "write:") {
+			rows = append(rows, failedStep{name + "_part", faultAt{event, nth, cause, true}, at, want})
+		}
 	}
-	if o.releases != 1 {
-		t.Fatal("operation did not consume acquired flock exactly once")
+	return rows
+}
+
+// closingStep returns the close that follows a failed call on an open file or directory.
+func closingStep(event string) string {
+	verb, leaf, _ := strings.Cut(event, ":")
+	switch {
+	case verb == "read" || event == "sync:dir":
+		return "close:" + leaf
+	case verb == "write" || verb == "sync":
+		return "finish:" + leaf
+	default:
+		return ""
 	}
-	fresh, err := OpenV1(dir, identity())
-	if row.pending {
-		wantNilStore(t, fresh, err, "open", "unresolved")
-	} else if creating && row.truth == 1 {
-		wantNilStore(t, fresh, err, "open", "missing")
-	} else {
-		require(t, err)
-		require(t, fresh.CloseV1())
-	}
-	fresh, err = CreateV1(dir, identity(), NewInstallationProofV1{identity()})
-	if creating && row.truth == 1 && !row.pending {
-		require(t, err)
-		require(t, fresh.CloseV1())
-	} else {
-		wantNilStore(t, fresh, err, "create", "refused")
+}
+
+// transitionRow is one failure of a transition from generation 40 at sequence 17 to 41 at 18.
+type transitionRow struct {
+	name   string
+	fault  faultAt
+	truth  TruthV1
+	code   string
+	steps  string
+	a, b   []byte
+	reopen RecordV1
+}
+
+func transitionRows() []transitionRow {
+	old, next := recordFile(40, selected()), recordFile(41, intended())
+	at := func(event string, after bool) faultAt { return faultAt{event, 1, errors.New(event), after} }
+	return []transitionRow{
+		{"working_open", at("modify:A", false), 1, "precommit", "modify:A", old, old, selected()},
+		{"working_write", at("write:A", false), 3, "unresolved", "modify:A write:A finish:A", old, old, selected()},
+		{"working_write_part", at("write:A", true), 3, "unresolved", "modify:A write:A finish:A", torn(next, old), old, selected()},
+		{"working_sync", at("sync:A", false), 3, "unresolved", writeA, next, old, intended()},
+		{"working_close", at("finish:A", false), 3, "unresolved", writeA, next, old, intended()},
+		{"backup_open", at("modify:B", false), 3, "unresolved", writeA + " modify:B", next, old, intended()},
+		{"backup_write", at("write:B", false), 3, "unresolved", writeA + " modify:B write:B finish:B", next, old, intended()},
+		{"backup_write_part", at("write:B", true), 3, "unresolved", writeA + " modify:B write:B finish:B", next, torn(next, old), intended()},
+		{"backup_sync", at("sync:B", false), 3, "unresolved", writeA + " " + writeB, next, next, intended()},
+		{"backup_close", at("finish:B", false), 2, "postcommit_new", writeA + " " + writeB, next, next, intended()},
 	}
 }
 
 func TestActualFileFailureMatrix(t *testing.T) {
-	for _, row := range faultRows() {
+	for _, row := range transitionRows() {
+		t.Run(row.name, func(t *testing.T) { checkFailedTransition(t, row) })
+	}
+	old, next, cause := recordFile(40, selected()), recordFile(41, intended()), errors.New("failed sync")
+	for _, row := range []struct {
+		name, event, leaf string
+		reopen            RecordV1
+	}{
+		{"working_sync_lost_part", "sync:A", leafA, selected()},
+		{"backup_sync_lost_part", "sync:B", leafB, intended()},
+	} {
 		t.Run(row.name, func(t *testing.T) {
-			checkAtomicFileFailure(t, row, false, false)
+			s, dir := existing(t, selected())
+			_ = installFaults(t, s, faultAt{row.event, 1, cause, false})
+			r, err := s.PersistIntentV1(context.Background(), 17, replacement(), nil)
+			wantCauses(t, wantLocal(t, r, err, "persist_intent", "unresolved", ResultV1{3, 0, true}), cause)
+			require(t, s.CloseV1())
+			place(t, dir, row.leaf, torn(next, old))
+			wantNextOpen(t, dir, row.reopen, 41)
 		})
 	}
+}
+
+func checkFailedTransition(t *testing.T, row transitionRow) {
+	s, dir := existing(t, selected())
+	o := installFaults(t, s, row.fault)
+	r, err := s.PersistIntentV1(context.Background(), 17, replacement(), nil)
+	want := ResultV1{row.truth, map[TruthV1]uint64{1: 17, 2: 18, 3: 0}[row.truth], row.truth != 1}
+	wantSteps(t, o, row.steps)
+	e := wantLocal(t, r, err, "persist_intent", row.code, want)
+	wantCauses(t, e, row.fault.err)
+	wantConsumed(t, o)
+	if row.truth == 1 {
+		wantRecord(t, s, selected())
+		r, err = s.RecoverV1()
+		wantResult(t, r, err, ResultV1{}, "recovery after a refused opening")
+		o.faults = nil
+		r, err = s.PersistIntentV1(context.Background(), 17, replacement(), nil)
+		wantResult(t, r, err, ResultV1{2, 18, false}, "repeated transition")
+		row.a, row.b, row.reopen = recordFile(41, intended()), recordFile(41, intended()), intended()
+	} else {
+		checkBlockedNext(t, s, o, e, want, selected(), intended())
+	}
+	wantFiles(t, dir, row.a, row.b)
+	wantNames(t, dir, leafA, leafB)
+	require(t, s.CloseV1())
+	if o.releases != 1 {
+		t.Fatalf("directory releases: %d", o.releases)
+	}
+	generation := map[uint64]uint64{17: 40, 18: 41}[row.reopen.Sequence]
+	if row.name == "working_write_part" {
+		generation = 41
+	}
+	wantNextOpen(t, dir, row.reopen, generation)
+	fresh, err := CreateV1(dir, identity(), NewInstallationProofV1{identity()})
+	_ = wantNilStore(t, fresh, err, "create", "refused")
+}
+
+// writeClosePairs joins one failed write or sync with the failed close of the same file.
+func writeClosePairs() []string {
+	return []string{"write:A finish:A", "sync:A finish:A", "write:B finish:B", "sync:B finish:B"}
 }
 
 func TestCleanupCauseProducts(t *testing.T) {
-	for _, secondaryEvent := range []string{"close:outer-control.scratch", "remove:outer-control.scratch", "remove:outer-control.pending", "sync:dir", "close:dir"} {
-		t.Run(secondaryEvent, func(t *testing.T) {
-			s, dir := existing(t, selected())
-			primary, secondary := errors.New("main-sync"), errors.New("cleanup")
-			nth := 1
-			if strings.HasSuffix(secondaryEvent, ":dir") {
-				nth = 2
-			}
-			o := installFaults(t, s,
-				faultAt{"sync:outer-control.scratch", 1, primary, false},
-				faultAt{secondaryEvent, nth, secondary, false})
+	for _, pair := range writeClosePairs() {
+		t.Run(pair, func(t *testing.T) {
+			s, _ := existing(t, selected())
+			primary, secondary := errors.New("primary"), errors.New("close")
+			events := stepList(pair)
+			o := installFaults(t, s, faultAt{events[0], 1, primary, false}, faultAt{events[1], 1, secondary, false})
 			r, err := s.PersistIntentV1(context.Background(), 17, replacement(), nil)
-			e := wantLocal(t, r, err, "persist_intent", "precommit", ResultV1{1, 17, true})
+			e := wantLocal(t, r, err, "persist_intent", "unresolved", ResultV1{3, 0, true})
 			wantCauses(t, e, primary, secondary)
 			wantConsumed(t, o)
-			checkBlockedNext(t, s, o, e, r, selected(), selected())
-			if !bytes.Equal(diskBytes(t, dir), fixtureBytes(selected())) {
-				t.Fatal("cleanup error changed preimage")
-			}
+			checkBlockedNext(t, s, o, e, r, selected(), intended())
 		})
 	}
 }
 
+// TestConstructorCleanupCauseProducts fails one call, the close after it and the release. The nth
+// call of a creation skips the empty frame of the backup and the directory listing.
 func TestConstructorCleanupCauseProducts(t *testing.T) {
-	for _, event := range []string{"close:outer-control.scratch", "remove:outer-control.scratch", "remove:outer-control.pending", "sync:dir", "close:dir"} {
-		t.Run(event, func(t *testing.T) {
-			dir := directory(t)
-			holder := &Store{dir: dir}
-			main, cleanup, release := errors.New("scratch-sync"), errors.New("cleanup"), errors.New("release")
-			nth := 1
-			if event == "sync:dir" {
-				nth = 2
-			}
-			if event == "close:dir" {
-				nth = 3
-			}
-			o := installFaults(t, holder, faultAt{"sync:outer-control.scratch", 1, main, false}, faultAt{event, nth, cleanup, false}, faultAt{"release", 1, release, false})
-			s, err := startV1(dir, identity(), &NewInstallationProofV1{identity()}, holder.ops)
-			e := wantNilStore(t, s, err, "create", "precommit")
-			wantCauses(t, e, main, cleanup, release)
-			wantConsumed(t, o)
-			if o.releases != 1 {
-				t.Fatal("failed constructor did not consume flock exactly once")
-			}
-			if _, err := os.Stat(filepath.Join(dir, "outer-control")); !errors.Is(err, fs.ErrNotExist) {
-				t.Fatal("failed creation published control")
-			}
-			fresh, err := OpenV1(dir, identity())
-			if event == "sync:dir" || event == "close:dir" {
-				wantNilStore(t, fresh, err, "open", "missing")
-			} else {
-				wantNilStore(t, fresh, err, "open", "unresolved")
-			}
-		})
+	damaged := changed(recordFile(40, selected()), 17)
+	pairs := append(writeClosePairs(), "read:A close:A", "read:B close:B", "sync:dir close:dir")
+	for _, creating := range []bool{false, true} {
+		for _, pair := range pairs {
+			t.Run(fmt.Sprintf("create_%t/%s", creating, pair), func(t *testing.T) {
+				primary, closing, release := errors.New("primary"), errors.New("close"), errors.New("release")
+				events, first, second := stepList(pair), 1, 1
+				a, b, call, code := any(damaged), any(recordFile(40, selected())), "open", "unreadable"
+				if pair == "sync:dir close:dir" {
+					a = nil
+				}
+				if creating {
+					b, call = damaged, "create"
+					code, first, second = createFaultPosition(pair)
+				}
+				dir := installation(t, a, b)
+				faults := []faultAt{{events[0], first, primary, false}, {events[1], second, closing, false}, {"release", 1, release, false}}
+				s, o, err := constructWith(t, dir, creating, faults...)
+				e := wantNilStore(t, s, err, call, code)
+				wantCauses(t, e, primary, closing, release)
+				wantConsumed(t, o)
+				if o.releases != 1 {
+					t.Fatalf("directory releases: %d", o.releases)
+				}
+			})
+		}
 	}
+	t.Run("foreign_name_and_close", func(t *testing.T) {
+		dir, closing, release := directory(t), errors.New("close"), errors.New("release")
+		place(t, dir, "foreign", []byte{})
+		s, _, err := createWith(t, dir, identity(), faultAt{"close:dir", 1, closing, false}, faultAt{"release", 1, release, false})
+		e := wantNilStore(t, s, err, "create", "refused")
+		if leaves := causeLeaves(e.Cause); len(leaves) != 3 || !slices.Equal(leaves[1:], []error{closing, release}) {
+			t.Fatalf("foreign name causes: %v", leaves)
+		}
+	})
+}
+
+// createFaultPosition returns the code and the two call numbers of one pair in a creation.
+func createFaultPosition(pair string) (code string, first, second int) {
+	switch pair {
+	case "write:B finish:B", "sync:B finish:B":
+		return "unresolved", 2, 2
+	case "read:A close:A", "read:B close:B":
+		return "unreadable", 1, 1
+	case "sync:dir close:dir":
+		return "precommit", 1, 2
+	default:
+		return "unresolved", 1, 1
+	}
+}
+
+func constructWith(t *testing.T, dir string, creating bool, faults ...faultAt) (*Store, *observedFS, error) {
+	t.Helper()
+	if creating {
+		return createWith(t, dir, identity(), faults...)
+	}
+	return openWith(t, dir, faults...)
 }
 
 func TestOpenFailureResourceMatrix(t *testing.T) {
-	for _, event := range []string{"open:outer-control", "sync:outer-control", "open:dir", "sync:dir", "close:dir", "close:outer-control"} {
-		for _, failRelease := range []bool{false, true} {
-			t.Run(event+fmt.Sprint(failRelease), func(t *testing.T) {
-				dir, v := directory(t), selected()
-				writeFixture(t, dir, fixtureBytes(v))
-				holder := &Store{dir: dir}
-				main, release := errors.New("qualification"), errors.New("release")
-				faults := []faultAt{{event, 1, main, false}}
-				if failRelease {
-					faults = append(faults, faultAt{"release", 1, release, false})
-				}
-				o := installFaults(t, holder, faults...)
-				s, err := startV1(dir, identity(), nil, holder.ops)
-				e := wantNilStore(t, s, err, "open", "unreadable")
-				if failRelease {
-					wantCauses(t, e, main, release)
-				} else {
-					wantCauses(t, e, main)
-				}
-				wantConsumed(t, o)
-				if o.releases != 1 || !bytes.Equal(diskBytes(t, dir), fixtureBytes(v)) {
-					t.Fatal("failed Open changed owner/bytes")
-				}
-				fresh, err := OpenV1(dir, identity())
-				require(t, err)
-				wantRecord(t, fresh, v)
-				require(t, fresh.CloseV1())
-				fresh, err = CreateV1(dir, identity(), NewInstallationProofV1{identity()})
-				wantNilStore(t, fresh, err, "create", "refused")
-			})
+	for _, row := range repairRows() {
+		steps := stepList(row.reads, row.repair)
+		for _, failed := range failedSteps(steps, errors.New("failed call")) {
+			for _, failRelease := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/release_%t", row.name, failed.name, failRelease), func(t *testing.T) {
+					checkFailedOpen(t, row, failed, failRelease)
+				})
+			}
 		}
 	}
+}
+
+// checkFailedOpen requires the next open to repeat the complete repair where only the directory
+// sync failed, so a name without a durable entry is made anew.
+func checkFailedOpen(t *testing.T, row repairRow, failed failedStep, failRelease bool) {
+	dir := directory(t)
+	for leaf, file := range map[string][]byte{leafA: row.a, leafB: row.b} {
+		if file != nil {
+			place(t, dir, leaf, file)
+		}
+	}
+	before, faults, causes := diskBytes(t, dir), []faultAt{failed.fault}, []error{failed.fault.err}
+	if failRelease {
+		release := errors.New("release")
+		faults, causes = append(faults, faultAt{"release", 1, release, false}), append(causes, release)
+	}
+	s, o, err := openWith(t, dir, faults...)
+	e := wantNilStore(t, s, err, "open", "unreadable")
+	wantSteps(t, o, strings.Join(failed.steps, " "), "release")
+	wantCauses(t, e, causes...)
+	wantConsumed(t, o)
+	if failed.at < len(stepList(row.reads)) && !bytes.Equal(before, diskBytes(t, dir)) {
+		t.Fatal("failed read changed the installation")
+	}
+	s, o, err = openWith(t, dir)
+	require(t, err)
+	if failed.fault.event == "sync:dir" {
+		remake := "remove:B " + makeB + " " + writeB
+		if strings.Contains(row.repair, makeA) {
+			remake = "remove:A " + makeA + " " + writeA + " " + writeB
+		}
+		wantSteps(t, o, readA, readB, remake)
+	}
+	wantRecord(t, s, row.want)
+	wantFiles(t, dir, recordFile(row.generation, row.want), recordFile(row.generation, row.want))
+	require(t, s.CloseV1())
+	s, err = CreateV1(dir, identity(), NewInstallationProofV1{identity()})
+	_ = wantNilStore(t, s, err, "create", "refused")
 }
 
 func TestFullWriteAndRequiredOperationOrder(t *testing.T) {
-	for _, zero := range []bool{false, true} {
+	t.Run("transitions", func(t *testing.T) {
 		s, dir := existing(t, selected())
 		o := installFaults(t, s)
-		o.partial, o.zero = true, zero
+		o.partial = true
 		r, err := s.PersistIntentV1(context.Background(), 17, replacement(), nil)
-		if zero {
-			e := wantLocal(t, r, err, "persist_intent", "precommit", ResultV1{1, 17, false})
-			wantCauses(t, e, io.ErrShortWrite)
-			continue
-		}
-		require(t, err)
-		v, i := selected(), replacement()
-		v.Sequence, v.Intent = 18, &i
-		if !bytes.Equal(diskBytes(t, dir), fixtureBytes(v)) {
-			t.Fatal("partial writes were not retried completely")
-		}
-		wantOrder := []string{"sync:outer-control.pending", "close:outer-control.pending", "sync:dir", "sync:outer-control.scratch", "close:outer-control.scratch", "rename", "sync:dir", "remove:outer-control.pending", "sync:dir", "ack"}
-		at := 0
-		for _, event := range o.events {
-			if event == "remove:outer-control" {
-				t.Fatal("control unlinked before atomic replace")
-			}
-			if at < len(wantOrder) && event == wantOrder[at] {
-				at++
-			}
-		}
-		if at != len(wantOrder) {
-			t.Fatalf("missing actual effect/order: %v", o.events)
-		}
+		wantResult(t, r, err, ResultV1{2, 18, false}, "transition with partial writes")
+		wantSteps(t, o, writeA, writeB, "ack")
+		wantFiles(t, dir, recordFile(41, intended()), recordFile(41, intended()))
+		wantNames(t, dir, leafA, leafB)
+		n := len(o.events)
+		r, err = s.PersistIntentV1(context.Background(), 18, replacement(), nil)
+		wantResult(t, r, err, ResultV1{1, 18, false}, "identical transition")
+		wantEvents(t, o, n)
+		r, err = s.RetireV1(context.Background(), 18, replacement().ID, reference(), nil)
+		wantResult(t, r, err, ResultV1{2, 19, false}, "second transition")
+		wantFiles(t, dir, recordFile(42, retired()), recordFile(42, retired()))
 		wantConsumed(t, o)
-	}
+	})
+	t.Run("write_without_progress", func(t *testing.T) {
+		s, dir := existing(t, selected())
+		o := installFaults(t, s)
+		o.zero = true
+		r, err := s.PersistIntentV1(context.Background(), 17, replacement(), nil)
+		e := wantLocal(t, r, err, "persist_intent", "unresolved", ResultV1{3, 0, true})
+		wantCauses(t, e, io.ErrShortWrite)
+		wantSteps(t, o, "modify:A write:A finish:A")
+		wantConsumed(t, o)
+		checkBlockedNext(t, s, o, e, r, selected(), intended())
+		wantFiles(t, dir, recordFile(40, selected()), recordFile(40, selected()))
+		require(t, s.CloseV1())
+		wantNextOpen(t, dir, selected(), 40)
+	})
 }
 
 func TestCreateFaultMatrix(t *testing.T) {
-	rows := faultRows()
-	rows = append(rows,
-		faultRow{"readback_open", "open:outer-control", 1, 2, "postcommit_new", true, true},
-		faultRow{"readback_sync", "sync:outer-control", 1, 2, "postcommit_new", true, true},
-		faultRow{"readback_dirsync", "sync:dir", 3, 2, "postcommit_new", true, true},
-		faultRow{"readback_dirclose", "close:dir", 3, 2, "postcommit_new", true, true},
-		faultRow{"readback_close", "close:outer-control", 1, 2, "postcommit_new", true, true},
-		faultRow{"scratch_unlink", "remove:outer-control.scratch", 1, 2, "postcommit_new", true, true})
-	for _, row := range rows {
-		switch row.name {
-		case "arming_dirclose":
-			row.nth = 2
-		case "publication_dirclose":
-			row.nth = 3
-		case "readback_dirclose":
-			row.nth = 4
-		case "cleanup_dirclose":
-			row.nth = 5
-		case "cleanup_dirsync":
-			row.nth = 4
+	prefix := stepList("open:dir close:dir", readA, readB)
+	steps := stepList(strings.Join(prefix, " "), "remove:A remove:B", firstRecord)
+	for _, failed := range failedSteps(steps, errors.New("failed call")) {
+		if failed.at < len(prefix) {
+			continue
 		}
 		for _, failRelease := range []bool{false, true} {
-			t.Run(row.name+map[bool]string{false: "", true: "_release"}[failRelease], func(t *testing.T) {
-				checkAtomicFileFailure(t, row, true, failRelease)
+			t.Run(fmt.Sprintf("%s/release_%t", failed.name, failRelease), func(t *testing.T) {
+				checkFailedCreate(t, failed, failRelease)
 			})
 		}
 	}
 }
 
-func TestCreationConflictAndReadbackMismatch(t *testing.T) {
-	for _, mismatch := range []bool{false, true} {
-		dir, holder := directory(t), &Store{}
-		holder.dir = dir
-		o := installFaults(t, holder)
-		ops := holder.ops
-		if mismatch {
-			originalOpen := ops.open
-			ops.open = func(path string, flags int, mode fs.FileMode) (*os.File, error) {
-				if path == filepath.Join(dir, "outer-control") {
-					writeFixture(t, dir, []byte{1})
-				}
-				return originalOpen(path, flags, mode)
-			}
-		} else {
-			originalLink := ops.link
-			ops.link = func(from, to string) error {
-				require(t, os.WriteFile(to, []byte("unexpected-owner"), 0o600))
-				return originalLink(from, to)
-			}
-		}
-		s, err := startV1(dir, identity(), &NewInstallationProofV1{identity()}, ops)
-		code := "integrity"
-		if mismatch {
-			code = "postcommit_new"
-		}
-		e := wantNilStore(t, s, err, "create", code)
-		if mismatch {
-			if e.Cause.Error() != "paircontrol: created image did not read back exactly" {
-				t.Fatal("exact mismatch diagnostic lost")
-			}
-		} else {
-			if !errors.Is(e, fs.ErrExist) || string(diskBytes(t, dir)) != "unexpected-owner" {
-				t.Fatal("unexpected owner overwritten or wrong cause")
-			}
-		}
-		if _, err := os.Stat(filepath.Join(dir, "outer-control.pending")); err != nil {
-			t.Fatal("unexpected/mismatching control lost fail-closed sentinel")
-		}
-		wantConsumed(t, o)
-		s, err = OpenV1(dir, identity())
-		wantNilStore(t, s, err, "open", "unresolved")
+// failedCreateRow gives the code of a failed step of the creation and what the next open finds.
+// The steps are counted from the listing. Step 22 is the first write call of the record and step 28 its last close.
+func failedCreateRow(failed failedStep) (code, reopen string) {
+	switch {
+	case failed.at < 22:
+		code = "precommit"
+	case failed.at == 28:
+		code = "postcommit_new"
+	default:
+		code = "unresolved"
 	}
+	switch {
+	case failed.at >= 23:
+		return code, ""
+	case failed.fault.event == "create:A":
+		return code, "missing"
+	default:
+		return code, "integrity"
+	}
+}
+
+func checkFailedCreate(t *testing.T, failed failedStep, failRelease bool) {
+	dir := installation(t, []byte{}, []byte{})
+	faults, causes := []faultAt{failed.fault}, []error{failed.fault.err}
+	if failRelease {
+		release := errors.New("release")
+		faults, causes = append(faults, faultAt{"release", 1, release, false}), append(causes, release)
+	}
+	code, reopen := failedCreateRow(failed)
+	s, o, err := createWith(t, dir, identity(), faults...)
+	e := wantNilStore(t, s, err, "create", code)
+	wantSteps(t, o, strings.Join(failed.steps, " "), "release")
+	wantCauses(t, e, causes...)
+	wantConsumed(t, o)
+	if reopen == "" {
+		wantNextOpen(t, dir, unselected(identity()), 1)
+		s, err = CreateV1(dir, identity(), NewInstallationProofV1{identity()})
+		_ = wantNilStore(t, s, err, "create", "refused")
+		return
+	}
+	s, err = OpenV1(dir, identity())
+	_ = wantNilStore(t, s, err, "open", reopen)
+	s, err = CreateV1(dir, identity(), NewInstallationProofV1{identity()})
+	require(t, err)
+	wantRecord(t, s, unselected(identity()))
+	require(t, s.CloseV1())
+}
+
+const childExit = 71
+
+// runLockChild is the body of the child process. It either finds the directory owned or ends the
+// process after the named successful sync.
+func runLockChild(t *testing.T, dir, stage string) {
+	if stage == "contended" {
+		s, err := OpenV1(dir, identity())
+		_ = wantNilStore(t, s, err, "open", "busy")
+		s, err = CreateV1(dir, identity(), NewInstallationProofV1{identity()})
+		_ = wantNilStore(t, s, err, "create", "busy")
+		return
+	}
+	call, event, _ := strings.Cut(stage, "/")
+	holder := &Store{dir: dir}
+	o := installFaults(t, holder)
+	exitAfterSync := func(f *os.File) error {
+		err := o.sync(f)
+		if err == nil && "sync:"+o.leaf(f.Name()) == event {
+			os.Exit(childExit)
+		}
+		return err
+	}
+	if call == "open" {
+		holder.ops.sync = exitAfterSync
+		_, _ = startV1(dir, identity(), nil, holder.ops)
+	} else {
+		s, err := OpenV1(dir, identity())
+		require(t, err)
+		s.ops = holder.ops
+		s.ops.sync = exitAfterSync
+		_, _ = s.PersistIntentV1(context.Background(), 17, replacement(), nil)
+	}
+	t.Fatal("requested actual process exit point was not reached")
+}
+
+func startLockChild(t *testing.T, dir, stage string) ([]byte, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestActualProcessLockAndExit$")
+	cmd.Env = append(os.Environ(), "PAIRCONTROL_CHILD_DIR="+dir, "PAIRCONTROL_CHILD_STAGE="+stage)
+	return cmd.CombinedOutput()
 }
 
 func TestActualProcessLockAndExit(t *testing.T) {
-	if dir := os.Getenv("RUB1661_CHILD_DIR"); dir != "" {
-		stage := os.Getenv("RUB1661_CHILD_STAGE")
-		if stage == "contended" {
-			s, err := OpenV1(dir, identity())
-			wantNilStore(t, s, err, "open", "busy")
-			return
-		}
-		s, err := OpenV1(dir, identity())
-		require(t, err)
-		o := installFaults(t, s)
-		original := s.ops.sync
-		s.ops.sync = func(f *os.File) error {
-			err := original(f)
-			event := "sync:" + o.leaf(f.Name())
-			if err == nil && (stage == event || stage == "publication" && event == "sync:dir" && o.count(event) == 2 || stage == "cleanup" && event == "sync:dir" && o.count(event) == 3) {
-				os.Exit(71)
-			}
-			return err
-		}
-		originalRename := s.ops.rename
-		s.ops.rename = func(from, to string) error {
-			err := originalRename(from, to)
-			if err == nil && stage == "rename" {
-				os.Exit(71)
-			}
-			return err
-		}
-		_, _ = s.PersistIntentV1(context.Background(), 17, replacement(), nil)
-		t.Fatal("requested actual process exit point was not reached")
+	if dir := os.Getenv("PAIRCONTROL_CHILD_DIR"); dir != "" {
+		runLockChild(t, dir, os.Getenv("PAIRCONTROL_CHILD_STAGE"))
+		return
 	}
-	for _, stage := range []string{"contended", "sync:outer-control.pending", "sync:outer-control.scratch", "rename", "publication", "cleanup"} {
-		t.Run(stage, func(t *testing.T) {
-			s, dir := existing(t, selected())
-			if stage != "contended" {
-				require(t, s.CloseV1())
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
-			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestActualProcessLockAndExit$")
-			cmd.Env = append(os.Environ(), "RUB1661_CHILD_DIR="+dir, "RUB1661_CHILD_STAGE="+stage)
-			out, err := cmd.CombinedOutput()
-			if stage == "contended" {
-				require(t, err)
-				require(t, s.CloseV1())
-				return
-			}
+	old := recordFile(40, selected())
+	for _, row := range []struct {
+		stage string
+		a     []byte
+		want  RecordV1
+	}{
+		{"persist/sync:A", old, intended()},
+		{"persist/sync:B", old, intended()},
+		{"open/sync:A", changed(old, 17), selected()},
+		{"open/sync:B", changed(old, 17), selected()},
+	} {
+		t.Run(row.stage, func(t *testing.T) {
+			dir := installation(t, row.a, old)
+			out, err := startLockChild(t, dir, row.stage)
 			var exit *exec.ExitError
-			if !errors.As(err, &exit) || exit.ExitCode() != 71 {
+			if !errors.As(err, &exit) || exit.ExitCode() != childExit {
 				t.Fatalf("child exit: %v %s", err, out)
 			}
-			fresh, err := OpenV1(dir, identity())
-			if stage == "cleanup" {
-				require(t, err)
-				v, i := selected(), replacement()
-				v.Sequence, v.Intent = 18, &i
-				wantRecord(t, fresh, v)
-				require(t, fresh.CloseV1())
-			} else {
-				wantNilStore(t, fresh, err, "open", "unresolved")
-			}
-			fresh, err = CreateV1(dir, identity(), NewInstallationProofV1{identity()})
-			wantNilStore(t, fresh, err, "create", "refused")
+			wantNextOpen(t, dir, row.want, 41)
+			fresh, err := CreateV1(dir, identity(), NewInstallationProofV1{identity()})
+			_ = wantNilStore(t, fresh, err, "create", "refused")
 		})
 	}
+	t.Run("contended", func(t *testing.T) {
+		s, dir := existing(t, selected())
+		out, err := startLockChild(t, dir, "contended")
+		if err != nil {
+			t.Fatalf("child beside a live owner: %v %s", err, out)
+		}
+		require(t, s.CloseV1())
+	})
+	t.Run("contended_repair", testContendedRepair)
 }
 
-func TestPublicationEIORetainsUnresolvedDisposition(t *testing.T) {
-	for _, creating := range []bool{false, true} {
-		for _, after := range []bool{false, true} {
-			t.Run(fmt.Sprintf("create=%t/after=%t", creating, after), func(t *testing.T) {
-				dir := directory(t)
-				s := &Store{dir: dir}
-				if !creating {
-					s, dir = existing(t, selected())
-				}
-				o := installFaults(t, s)
-				cause := fmt.Errorf("publication: %w", syscall.EIO)
-				remove := s.ops.remove
-				var cleanupError error
-				s.ops.remove = func(path string) error {
-					err := remove(path)
-					if err != nil {
-						cleanupError = err
-					}
-					return err
-				}
-				publish := s.ops.rename
-				if creating {
-					publish = s.ops.link
-				}
-				wrapped := func(from, to string) error {
-					if after {
-						require(t, publish(from, to))
-					}
-					return cause
-				}
-				if creating {
-					s.ops.link = wrapped
-				} else {
-					s.ops.rename = wrapped
-				}
-				if creating {
-					failed, err := startV1(dir, identity(), &NewInstallationProofV1{identity()}, s.ops)
-					e := wantNilStore(t, failed, err, "create", "unresolved")
-					wantCauses(t, e, cause)
-					if cleanupError != nil {
-						t.Fatal("Link EIO row observed an unexpected cleanup failure")
-					}
-				} else {
-					r, err := s.PersistIntentV1(context.Background(), 17, replacement(), nil)
-					e := wantLocal(t, r, err, "persist_intent", "unresolved", ResultV1{3, 0, true})
-					if after {
-						var pathError *os.PathError
-						if !errors.As(cleanupError, &pathError) || !errors.Is(cleanupError, fs.ErrNotExist) || pathError.Op != "remove" || pathError.Path != filepath.Join(dir, "outer-control.scratch") {
-							t.Fatal("Rename removed scratch but its exact cleanup ENOENT was not retained")
-						}
-						wantCauses(t, e, cause, cleanupError)
-					} else {
-						wantCauses(t, e, cause)
-						if cleanupError != nil {
-							t.Fatal("before-effect EIO row observed an unexpected cleanup failure")
-						}
-					}
-					checkBlockedNext(t, s, o, e, r, selected(), selected())
-					require(t, s.CloseV1())
-				}
-				wantConsumed(t, o)
-				if _, err := os.Stat(filepath.Join(dir, "outer-control.pending")); err != nil {
-					t.Fatal("EIO lost prearmed pending")
-				}
-				if after {
-					want := RecordV1{Identity: identity(), Selector: 1}
-					if !creating {
-						want, want.Sequence = selected(), 18
-						i := replacement()
-						want.Intent = &i
-					}
-					if !bytes.Equal(diskBytes(t, dir), fixtureBytes(want)) {
-						t.Fatal("real published bytes not observed")
-					}
-				}
-				fresh, err := OpenV1(dir, identity())
-				wantNilStore(t, fresh, err, "open", "unresolved")
-				fresh, err = CreateV1(dir, identity(), NewInstallationProofV1{identity()})
-				wantNilStore(t, fresh, err, "create", "refused")
-			})
-		}
+func testContendedRepair(t *testing.T) {
+	old := recordFile(40, selected())
+	dir := installation(t, changed(old, 17), old)
+	holder := &Store{dir: dir}
+	o := installFaults(t, holder)
+	o.block, o.entered, o.resume = "write:A", make(chan struct{}), make(chan struct{})
+	resume := sync.OnceFunc(func() { close(o.resume) })
+	done := make(chan struct{})
+	var s *Store
+	var openErr error
+	go func() {
+		defer close(done)
+		s, openErr = startV1(dir, identity(), nil, holder.ops)
+	}()
+	t.Cleanup(func() {
+		resume()
+		await(t, done)
+	})
+	await(t, o.entered)
+	out, err := startLockChild(t, dir, "contended")
+	if err != nil {
+		t.Fatalf("child during a repair: %v %s", err, out)
 	}
+	resume()
+	await(t, done)
+	require(t, openErr)
+	wantRecord(t, s, selected())
+	require(t, s.CloseV1())
 }
 
 func TestCloseConsumesReportedReleaseFailureOnce(t *testing.T) {

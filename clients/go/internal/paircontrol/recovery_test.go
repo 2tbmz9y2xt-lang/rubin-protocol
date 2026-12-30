@@ -8,8 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
-	"syscall"
 	"testing"
 
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/policycontrol"
@@ -340,10 +340,10 @@ func TestTerminalH1Bookkeeping(t *testing.T) {
 				expected = 18
 			}
 			if kind == "precommit" {
-				installFaults(t, s, faultAt{"write:outer-control.scratch", 1, errors.New("write"), false})
+				installFaults(t, s, faultAt{"modify:A", 1, errors.New("open"), false})
 			}
 			if kind == "unknown" {
-				installFaults(t, s, faultAt{"sync:dir", 2, errors.New("dirsync"), false})
+				installFaults(t, s, faultAt{"sync:A", 1, errors.New("sync"), false})
 			}
 			r, err = s.EndH1V1(context.Background(), expected, i.ID, p)
 			switch kind {
@@ -374,13 +374,11 @@ func TestTerminalH1Bookkeeping(t *testing.T) {
 					t.Fatal("OLD changed complete bookkeeping")
 				}
 				wantRecord(t, s, v)
+			} else {
+				v.Sequence, v.Intent = 20, nil
 			}
 			require(t, s.CloseV1())
 			s, err = OpenV1(dir, identity())
-			if kind == "unknown" {
-				wantNilStore(t, s, err, "open", "unresolved")
-				return
-			}
 			require(t, err)
 			wantRecord(t, s, v)
 			if _, err := os.Stat(filepath.Join(dir, "D17")); !errors.Is(err, os.ErrNotExist) {
@@ -391,117 +389,164 @@ func TestTerminalH1Bookkeeping(t *testing.T) {
 	}
 }
 
-func TestLostAcknowledgementRecovery(t *testing.T) {
-	for _, kind := range []string{"new", "old", "neither", "neither_old_identity", "neither_old_selected", "neither_identity", "neither_selected", "neither_source", "neither_comparand", "neither_destination", "malformed", "missing", "unreadable", "close_error"} {
-		t.Run(kind, func(t *testing.T) {
-			s, dir := existing(t, selected())
-			old := diskBytes(t, dir)
-			ack := errors.New("acknowledgement lost")
-			recorder := installFaults(t, s, faultAt{"ack", 1, ack, false})
-			r, err := s.PersistIntentV1(context.Background(), 17, replacement(), nil)
-			original := wantLocal(t, r, err, "persist_intent", "unresolved", ResultV1{3, 0, true})
-			if !errors.Is(original, ack) {
-				t.Fatal("ack cause lost")
-			}
-			// These deliberate readback perturbations exercise classification;
-			// they do not posit a lawful second writer under the live flock.
-			switch kind {
-			case "old":
-				writeFixture(t, dir, old)
-			case "neither":
-				v := selected()
-				v.Sequence = 99
-				writeFixture(t, dir, fixtureBytes(v))
-			case "neither_old_identity", "neither_old_selected":
-				v := selected()
-				if kind == "neither_old_identity" {
-					v.Identity.ChainID[1] = 1
-				} else {
-					v.Selected.AuthoritySequence++
-				}
-				writeFixture(t, dir, fixtureBytes(v))
-			case "neither_identity", "neither_selected", "neither_source", "neither_comparand", "neither_destination":
-				v, i := selected(), replacement()
-				v.Sequence, v.Intent = 18, &i
-				switch kind {
-				case "neither_identity":
-					v.Identity.ChainID[1] = 1
-				case "neither_selected":
-					v.Selected.AuthoritySequence++
-					i.Old.AuthoritySequence++
-				case "neither_source":
-					i.SourceRef.Opaque[0] ^= 1
-				case "neither_comparand":
-					i.ComparandRef.OwnerID[1] = 1
-				case "neither_destination":
-					i.Destination.DatabaseID[1] = 1
-				}
-				writeFixture(t, dir, fixtureBytes(v))
-			case "malformed":
-				writeFixture(t, dir, []byte{1})
-			case "missing":
-				require(t, os.Remove(filepath.Join(dir, "outer-control")))
-			case "unreadable":
-				recorder.add(faultAt{"open:outer-control", 1, os.ErrPermission, false})
-			case "close_error":
-				recorder.add(faultAt{"close:outer-control", 1, errors.New("read-close"), false})
-			}
-			recorder.resetCounts()
-			r, err = s.RecoverV1()
-			truth, seq, code := TruthV1(3), uint64(0), "unresolved"
-			switch kind {
-			case "new":
-				truth, seq, code = 2, 18, "postcommit_new"
-			case "old":
-				truth, seq, code = 1, 17, "postcommit_old"
-			case "malformed":
-				code = "integrity"
-			case "missing":
-				code = "missing"
-			case "unreadable", "close_error":
-				code = "unreadable"
-			}
-			e := wantLocal(t, r, err, "recover", code, ResultV1{truth, seq, true})
-			if !errors.Is(e, ack) {
-				t.Fatal("Recover dropped original acknowledgement")
-			}
-			if recorder.count("open:outer-control") != 1 {
-				t.Fatal("Recover did not take exactly one image")
-			}
-			for _, event := range recorder.events {
-				if event == "rename" || event == "link" || event == "remove:outer-control.pending" {
-					t.Fatal("Recover repaired durable state")
-				}
-			}
-			n := len(recorder.events)
-			r2, e2 := s.RecoverV1()
-			wantLocal(t, r2, e2, "recover", "unresolved", r)
-			if len(recorder.events) != n {
-				t.Fatal("terminal/poisoned Recover performed more I/O")
-			}
-			r2, e2 = s.RecordDamageV1(context.Background(), seq, originalPair(), reference())
-			wantLocal(t, r2, e2, "damage", "unresolved", r)
-			if len(recorder.events) != n {
-				t.Fatal("blocked mutator performed effects")
-			}
-			if truth != 3 || strings.HasPrefix(kind, "neither_old_") {
-				observed, err := s.ObserveV1()
-				blocked := wantLocal(t, ResultV1{}, err, "observe", "unresolved", ResultV1{})
-				want := RecordV1{}
-				if truth != 3 {
-					want = selected()
-					if truth == 2 {
-						i := replacement()
-						want.Sequence, want.Intent = 18, &i
-					}
-				}
-				if !reflect.DeepEqual(observed, want) || !reflect.ValueOf(blocked.Cause).Equal(reflect.ValueOf(original)) || len(recorder.events) != n {
-					t.Fatal("classified/unknown observation lost complete image, original error or no-I/O disposition")
-				}
-			}
-			require(t, s.CloseV1())
-		})
+// recoverRow is a state of both files at the one read after a lost acknowledgement.
+type recoverRow struct {
+	name   string
+	a, b   any
+	event  string
+	code   string
+	result ResultV1
+	cause  error
+}
+
+func classifiedRecoverRows() []recoverRow {
+	old, next := recordFile(40, selected()), recordFile(41, intended())
+	unknown := ResultV1{3, 0, true}
+	rows := []recoverRow{
+		{"new", next, next, "", "postcommit_new", ResultV1{2, 18, true}, nil},
+		{"old", old, old, "", "postcommit_old", ResultV1{1, 17, true}, nil},
+		{"working_new_backup_old", next, old, "", "unresolved", unknown, nil},
+		{"working_old_backup_new", old, next, "", "unresolved", unknown, nil},
 	}
+	for _, other := range []struct {
+		name string
+		base RecordV1
+		edit func(*RecordV1)
+	}{
+		{"neither", selected(), func(v *RecordV1) { v.Sequence = 99 }},
+		{"neither_old_identity", selected(), func(v *RecordV1) { v.Identity.ChainID[1] = 1 }},
+		{"neither_old_selected", selected(), func(v *RecordV1) { v.Selected.AuthoritySequence++ }},
+		{"neither_identity", intended(), func(v *RecordV1) { v.Identity.ChainID[1] = 1 }},
+		{"neither_selected", intended(), func(v *RecordV1) {
+			v.Selected.AuthoritySequence++
+			v.Intent.Old.AuthoritySequence++
+		}},
+		{"neither_source", intended(), func(v *RecordV1) { v.Intent.SourceRef.Opaque[0] ^= 1 }},
+		{"neither_comparand", intended(), func(v *RecordV1) { v.Intent.ComparandRef.OwnerID[1] = 1 }},
+		{"neither_destination", intended(), func(v *RecordV1) { v.Intent.Destination.DatabaseID[1] = 1 }},
+	} {
+		v := other.base
+		other.edit(&v)
+		rows = append(rows, recoverRow{other.name, recordFile(41, v), recordFile(41, v), "", "unresolved", unknown, nil})
+	}
+	return rows
+}
+
+// refusedRecoverRows puts the listed refused states into one file and the new record into the other.
+func refusedRecoverRows() []recoverRow {
+	next, unknown := recordFile(41, intended()), ResultV1{3, 0, true}
+	fault := errors.New("file fault")
+	var rows []recoverRow
+	for _, refused := range []struct {
+		name, verb string
+		state      any
+		code       string
+		cause      error
+	}{
+		{"longer", "", append(bytes.Clone(next), 0), "integrity", errShapeV1},
+		{"damaged", "", changed(next, 17), "integrity", errShapeV1},
+		{"zero_length", "", []byte{}, "integrity", errShapeV1},
+		{"empty_frame", "", controlFile(0, nil), "integrity", errShapeV1},
+		{"undecoded", "", controlFile(41, fixtureBytes(intended())[:404]), "integrity", errShapeV1},
+		{"directory", "", "directory", "unreadable", errShapeV1},
+		{"absent", "", nil, "missing", os.ErrNotExist},
+		{"failed_open", "open:", next, "unreadable", fault},
+		{"failed_read", "read:", next, "unreadable", fault},
+		{"failed_close", "close:", next, "unreadable", fault},
+	} {
+		a, b := recoverRow{"working_" + refused.name, refused.state, next, "", refused.code, unknown, refused.cause}, recoverRow{"backup_" + refused.name, next, refused.state, "", refused.code, unknown, refused.cause}
+		if refused.verb != "" {
+			a.event, b.event = refused.verb+"A", refused.verb+"B"
+		}
+		rows = append(rows, a, b)
+	}
+	damaged := changed(next, 17)
+	return append(rows,
+		recoverRow{"working_damaged_backup_failed_read", damaged, next, "read:B", "integrity", unknown, errShapeV1},
+		recoverRow{"working_absent_backup_damaged", nil, damaged, "", "missing", unknown, os.ErrNotExist})
+}
+
+func TestLostAcknowledgementRecovery(t *testing.T) {
+	for _, row := range slices.Concat(classifiedRecoverRows(), refusedRecoverRows()) {
+		t.Run(row.name, func(t *testing.T) { checkRecovery(t, row) })
+	}
+	t.Run("reopen", func(t *testing.T) {
+		s, dir := existing(t, selected())
+		_ = installFaults(t, s, faultAt{"ack", 1, errors.New("lost"), false})
+		r, err := s.PersistIntentV1(context.Background(), 17, replacement(), nil)
+		_ = wantLocal(t, r, err, "persist_intent", "unresolved", ResultV1{3, 0, true})
+		require(t, s.CloseV1())
+		wantNextOpen(t, dir, intended(), 41)
+	})
+}
+
+// checkRecovery changes the files under the held lock only to reach the listed states. This is no
+// lawful second writer.
+func checkRecovery(t *testing.T, row recoverRow) {
+	s, dir := existing(t, selected())
+	ack := errors.New("acknowledgement lost")
+	o := installFaults(t, s, faultAt{"ack", 1, ack, false})
+	r, err := s.PersistIntentV1(context.Background(), 17, replacement(), nil)
+	original := wantLocal(t, r, err, "persist_intent", "unresolved", ResultV1{3, 0, true})
+	wantCauses(t, original, ack)
+	wantSteps(t, o, writeA, writeB, "ack")
+	place(t, dir, leafA, row.a)
+	place(t, dir, leafB, row.b)
+	before := diskBytes(t, dir)
+	o.resetCounts()
+	if row.event != "" {
+		o.add(faultAt{row.event, 1, row.cause, false})
+	}
+	r, err = s.RecoverV1()
+	e := wantLocal(t, r, err, "recover", row.code, row.result)
+	retained := wantRecoverCauses(t, e, original, row.cause)
+	wantOnlyReads(t, o)
+	wantConsumed(t, o)
+	if o.count("open:A") != 1 || o.count("open:B") != 1 || !bytes.Equal(before, diskBytes(t, dir)) {
+		t.Fatalf("recovery did not read both files once without an effect: %v", o.events)
+	}
+	checkAfterRecovery(t, s, o, row.result, retained)
+	require(t, s.CloseV1())
+}
+
+// wantRecoverCauses requires the original error before the refused file and returns the error that
+// later calls carry.
+func wantRecoverCauses(t *testing.T, e, original *ErrorV1, refused error) *ErrorV1 {
+	t.Helper()
+	if refused == nil {
+		wantCauses(t, e, original)
+		return original
+	}
+	leaves := causeLeaves(e.Cause)
+	if len(leaves) != 2 || !sameError(leaves[0], original) || !errors.Is(leaves[1], refused) {
+		t.Fatalf("recovery causes %v", leaves)
+	}
+	return e
+}
+
+// checkAfterRecovery requires the classified result and record without a further file call.
+func checkAfterRecovery(t *testing.T, s *Store, o *observedFS, result ResultV1, retained *ErrorV1) {
+	t.Helper()
+	n, want := len(o.events), RecordV1{}
+	switch result.Truth {
+	case OLDV1:
+		want = selected()
+	case NEWV1:
+		want = intended()
+	case UNKNOWNV1:
+	}
+	wantObserved(t, s, want, retained)
+	r, err := s.RecoverV1()
+	e := wantLocal(t, r, err, "recover", "unresolved", result)
+	if !sameError(e.Cause, retained) {
+		t.Fatal("second recovery replaced the retained error")
+	}
+	r, err = s.RecordDamageV1(context.Background(), result.Sequence, originalPair(), reference())
+	e = wantLocal(t, r, err, "damage", "unresolved", result)
+	if !sameError(e.Cause, retained) {
+		t.Fatal("blocked mutator replaced the retained error")
+	}
+	wantEvents(t, o, n)
 }
 
 type outerNilError struct{}
@@ -511,14 +556,14 @@ func (*outerNilError) Error() string { return "typed nil filesystem cause" }
 func TestEnteredPCallbackRetainsOuterDisposition(t *testing.T) {
 	var typedNil *outerNilError
 	for _, cause := range []error{policycontrol.ErrBusy, fmt.Errorf("filesystem: %w", policycontrol.ErrUnresolved), typedNil} {
-		for _, event := range []string{"sync:outer-control.scratch", "remove:outer-control.pending", "ack"} {
+		for _, event := range []string{"modify:A", "finish:B", "ack"} {
 			t.Run(event+fmt.Sprintf("/%T", cause), func(t *testing.T) {
 				p, i := h1Policy(t)
 				s, _ := existing(t, selected())
 				o := installFaults(t, s, faultAt{event, 1, cause, false})
 				r, err := s.PersistIntentV1(context.Background(), 17, i, p)
 				want, code := ResultV1{1, 17, false}, "precommit"
-				if event == "remove:outer-control.pending" {
+				if event == "finish:B" {
 					want, code = ResultV1{2, 18, true}, "postcommit_new"
 				}
 				if event == "ack" {
@@ -527,7 +572,7 @@ func TestEnteredPCallbackRetainsOuterDisposition(t *testing.T) {
 				e := wantLocal(t, r, err, "persist_intent", code, want)
 				wantCauses(t, e, cause)
 				wantConsumed(t, o)
-				if o.count("open:outer-control.pending") != 1 {
+				if o.count("modify:A") != 1 {
 					t.Fatal("actual callback was not entered")
 				}
 				tx, err := p.Begin()
@@ -540,46 +585,26 @@ func TestEnteredPCallbackRetainsOuterDisposition(t *testing.T) {
 }
 
 func TestRegularBoundedReadAndGrowth(t *testing.T) {
-	for _, kind := range []string{"fifo", "zero", "growth", "truncated"} {
-		t.Run(kind, func(t *testing.T) {
-			dir := directory(t)
-			path := filepath.Join(dir, "outer-control")
-			holder := &Store{dir: dir}
-			o := installFaults(t, holder)
-			if kind == "fifo" {
-				require(t, syscall.Mkfifo(path, 0o600))
-			} else {
-				b := fixtureBytes(selected())
-				if kind == "zero" {
-					b = nil
-				}
-				writeFixture(t, dir, b)
-			}
-			if kind == "growth" || kind == "truncated" {
-				original := holder.ops.sync
-				holder.ops.sync = func(f *os.File) error {
-					err := original(f)
-					if err == nil && f.Name() == path {
-						b := fixtureBytes(selected())
-						if kind == "growth" {
-							b = append(b, 0)
-						} else {
-							b = b[:len(b)-1]
-						}
-						writeFixture(t, dir, b)
-					}
-					return err
-				}
-			}
-			s, err := startV1(dir, identity(), nil, holder.ops)
-			code := "integrity"
-			if kind == "truncated" || kind == "fifo" {
-				code = "unreadable"
-			}
-			wantNilStore(t, s, err, "open", code)
-			wantConsumed(t, o)
-			if o.releases != 1 || o.count("ack") != 0 {
-				t.Fatal("failed read retained owner or acknowledged transition")
+	old := recordFile(40, selected())
+	for _, row := range []struct {
+		name string
+		a    any
+		code string
+	}{
+		{"fifo", "fifo", "unreadable"},
+		{"zero", []byte{}, "integrity"},
+		{"growth", append(bytes.Clone(old), 0), "integrity"},
+		{"truncated", old[:len(old)-1], "integrity"},
+		{"far_above_limit", make([]byte, 1<<20), "integrity"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			dir := installation(t, row.a, nil)
+			before := diskBytes(t, dir)
+			s, o, err := openWith(t, dir)
+			_ = wantNilStore(t, s, err, "open", row.code)
+			wantUnchanged(t, o, dir, before)
+			if o.count("ack") != 0 || o.readBytes > 16897 {
+				t.Fatalf("refused open made %d acknowledgements and read %d bytes", o.count("ack"), o.readBytes)
 			}
 		})
 	}
@@ -664,7 +689,7 @@ func TestRecoveryRetainsActualPhysicalWriter(t *testing.T) {
 	o := installFaults(t, s, faultAt{"ack", 1, errors.New("ack"), false})
 	r, err := s.PersistIntentV1(context.Background(), 17, replacement(), nil)
 	wantLocal(t, r, err, "persist_intent", "unresolved", ResultV1{3, 0, true})
-	o.block, o.entered, o.resume = "open:outer-control", make(chan struct{}), make(chan struct{})
+	o.block, o.entered, o.resume = "open:A", make(chan struct{}), make(chan struct{})
 	done := make(chan struct{})
 	var recovered ResultV1
 	var recoveryError error

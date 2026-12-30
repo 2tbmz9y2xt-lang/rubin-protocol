@@ -30,14 +30,14 @@ func TestReplacementDurability(t *testing.T) {
 				wantResult(t, r, err, ResultV1{2, 18, false}, "persist result")
 				v.Sequence, v.Intent = 18, &i
 				wantBytes := fixtureBytes(v)
-				if !bytes.Equal(diskBytes(t, dir), wantBytes) {
+				if !bytes.Equal(diskImage(t, dir), wantBytes) {
 					t.Fatal("persist changed original source/mode/OLD/D/comparand/assurance")
 				}
 				i.SourceRef.Opaque[0] ^= 1
 				i.ComparandRef.Opaque[0] ^= 1
 				observed, err := s.ObserveV1()
 				require(t, err)
-				if !bytes.Equal(fixtureBytes(observed), wantBytes) || !bytes.Equal(diskBytes(t, dir), wantBytes) {
+				if !bytes.Equal(fixtureBytes(observed), wantBytes) || !bytes.Equal(diskImage(t, dir), wantBytes) {
 					t.Fatal("stored operator input aliases caller backing")
 				}
 				i.SourceRef.Opaque[0] ^= 1
@@ -48,7 +48,7 @@ func TestReplacementDurability(t *testing.T) {
 				wantRecord(t, s, v)
 				r, err = s.PersistIntentV1(context.Background(), 18, i, nil)
 				require(t, err)
-				if r != (ResultV1{1, 18, false}) || !bytes.Equal(wantBytes, diskBytes(t, dir)) {
+				if r != (ResultV1{1, 18, false}) || !bytes.Equal(wantBytes, diskImage(t, dir)) {
 					t.Fatal("identical intent wrote/incremented")
 				}
 				different := replacement()
@@ -204,9 +204,7 @@ func TestAdmissionPriorityAndExhaustion(t *testing.T) {
 	if e.Cause == nil {
 		t.Fatal("sequence exhaustion lost local-invariant diagnostic")
 	}
-	if _, err := os.Stat(filepath.Join(s2.dir, "outer-control.scratch")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("overflow acquired scratch")
-	}
+	wantEvents(t, o2, 0)
 	checkBlockedNext(t, s2, o2, e, r, v, v)
 	require(t, s2.CloseV1())
 	fresh, err := OpenV1(s2.dir, identity())
@@ -269,7 +267,7 @@ func TestEveryMutatorEntryGuard(t *testing.T) {
 				}
 				if state == "closed" || state == "closed_latched" {
 					if state == "closed_latched" {
-						o.add(faultAt{"sync:dir", 2, errors.New("durability"), false})
+						o.add(faultAt{"sync:A", 1, errors.New("durability"), false})
 						r, err := s.PersistIntentV1(ctx, 17, replacement(), nil)
 						wantLocal(t, r, err, "persist_intent", "unresolved", ResultV1{3, 0, true})
 					}
@@ -289,7 +287,7 @@ func TestEveryMutatorEntryGuard(t *testing.T) {
 					expected, code, want = 16, "stale", ResultV1{1, 17, false}
 				}
 				if state == "unresolved" {
-					o.add(faultAt{"sync:dir", 2, errors.New("durability"), false})
+					o.add(faultAt{"sync:A", 1, errors.New("durability"), false})
 					_, err := s.PersistIntentV1(ctx, 17, replacement(), nil)
 					if err == nil {
 						t.Fatal("actual poisoned crossing was not reached")
