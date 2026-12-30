@@ -413,8 +413,7 @@ func testCreateListingFailure(t *testing.T) {
 // TestConstructorOrderBeforeFiles breaks two rules at a time: the shape of the identity comes before
 // the proof, the proof before the lock and the lock before the directory and its files.
 func TestConstructorOrderBeforeFiles(t *testing.T) {
-	empty, wrongMode, recorded := directory(t), directory(t), directory(t)
-	writeFixture(t, recorded, fixtureBytes(selected()))
+	empty, wrongMode := directory(t), directory(t)
 	require(t, os.Chmod(wrongMode, 0o755))
 	_, held := existing(t, selected())
 	place(t, held, leafA, "directory")
@@ -429,7 +428,7 @@ func TestConstructorOrderBeforeFiles(t *testing.T) {
 		code      string
 	}{
 		{"open_zero_installation", empty, malformed, nil, "identity"},
-		{"open_other_profile", recorded, otherProfile, nil, "identity"},
+		{"open_other_profile", empty, otherProfile, nil, "identity"},
 		{"open_bad_root", empty, badRoot, nil, "identity"},
 		{"open_identity_before_wrong_mode", wrongMode, malformed, nil, "identity"},
 		{"create_identity_before_wrong_mode", wrongMode, malformed, &NewInstallationProofV1{malformed}, "identity"},

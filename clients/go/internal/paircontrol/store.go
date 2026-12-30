@@ -275,6 +275,9 @@ type leafV1 struct {
 // holdsV1 reports a valid file with a record. An empty frame holds none.
 func (l *leafV1) holdsV1() bool { return len(l.image) != 0 }
 
+// missingV1 reports an absent name.
+func (l *leafV1) missingV1() bool { return l.absent != nil }
+
 // blankV1 reports an absent name or a file without a nonzero byte.
 func (l *leafV1) blankV1() bool { return zeroV1(l.file) }
 
@@ -309,7 +312,8 @@ func (s *Store) readLeafV1(name string) (leafV1, error) {
 		return l, err
 	}
 	l.file, err = s.readFileV1(f)
-	if err = errors.Join(err, s.ops.close(f)); err != nil {
+	err = errors.Join(err, s.ops.close(f))
+	if err != nil {
 		return l, err
 	}
 	l.generation, l.image, l.valid = decodeFrameV1(l.file)
@@ -368,7 +372,7 @@ func conflictV1(a, b *leafV1) bool {
 
 // noRecordV1 separates two absent names from present files without a record.
 func noRecordV1(a, b *leafV1) *ErrorV1 {
-	if a.absent != nil && b.absent != nil {
+	if a.missingV1() && b.missingV1() {
 		return localV1("open", "missing", a.absent)
 	}
 	return localV1("open", "integrity", errShapeV1)
@@ -422,7 +426,7 @@ func (s *Store) makeV1(l *leafV1) error {
 
 // clearV1 removes a present name.
 func (s *Store) clearV1(l *leafV1) error {
-	if l.absent != nil {
+	if l.missingV1() {
 		return nil
 	}
 	return s.ops.remove(filepath.Join(s.dir, l.name))
