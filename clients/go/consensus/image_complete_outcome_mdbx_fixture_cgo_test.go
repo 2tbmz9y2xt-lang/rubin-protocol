@@ -69,7 +69,7 @@ func armOutcomeProbeAndPair(t *testing.T, r *completeRun) (*mdbx.SelectedDamageE
 	return &ev, &obs
 }
 
-// TestImageCompleteOutcomeSourceErrors verifies source-origin classification across passes 1 through 5 alongside native put EIO and write-snapshot drift.
+// TestImageCompleteOutcomeSourceErrors verifies source-origin classification across passes 1 through 5 and the native write-snapshot drift.
 func TestImageCompleteOutcomeSourceErrors(t *testing.T) {
 	stored := completeBase720.world(t, 0xe6).keep(t)
 	for pass := 1; pass <= 5; pass++ {
@@ -84,7 +84,6 @@ func TestImageCompleteOutcomeSourceErrors(t *testing.T) {
 	t.Run("source_joined_pass_2", func(t *testing.T) {
 		testOutcomeSourceErrorPass(t, stored, 2, errors.Join(read, errors.New("second part")))
 	})
-	t.Run("native_put_eio_current_binding", func(t *testing.T) { testOutcomeNativePutEIOCurrent(t, stored) })
 	t.Run("write_snapshot_drift", func(t *testing.T) { testOutcomeWriteSnapshotDrift(t, stored) })
 }
 
@@ -155,23 +154,6 @@ func assertOutcomeSourcePassPostimage(t *testing.T, w *historyTestWorld, r *comp
 	case 5:
 		assertOutcomeCommittedRows(t, reopenOutcomeWorld(t, w), r)
 	}
-}
-
-func testOutcomeNativePutEIOCurrent(t *testing.T, stored *historyStored) {
-	w := stored.open(t)
-	r := newCompleteRun(w, uint64(completeBase720.records))
-	old := r.begin(t)
-	key := btMeta(0x11, w.generation(ImageSeedRoleCurrentV1))
-	counts := r.selected(t, mdbx.SelectedDamagePutEIO, 0, key)
-	binding := outcomeBindingForWorld(w, "put-eio-current", "owner-io", "scope-io", r.incarnation)
-	got, view := runImageCompleteOutcome(t, r, binding, nil, nil)
-	logicalMDBXAssert(t, allImageChecks(view.firstErr == nil, counts.Faults == 1, counts.Commits == 0, counts.BeginRead == 0), "put EIO evidence: recorded=%v counts=%+v", view.firstErr, *counts)
-	want := outcomeBuildExpect(binding, mdbx.CommitTruthOld, mdbx.UpdateStageWriteStartedDefinitelyPrecommit, testOutcomePrecommit, false)
-	want.checkNative = outcomeExpectEngine(mdbx.EngineIO, "update", 5)
-	want.checkPrimary = outcomeExpectEngine(mdbx.EngineIO, "update", 5)
-	assertImageCompleteOutcome(t, got, want)
-	assertOutcomeNextNativeCall(t, w, binding, got)
-	assertOutcomeReopenedOld(t, w, old)
 }
 
 func testOutcomeWriteSnapshotDrift(t *testing.T, stored *historyStored) {
@@ -594,7 +576,7 @@ func assertOutcomeCrossingFollowup(t *testing.T, w *historyTestWorld, r *complet
 		noNative := newImageCompleteNoNativeOutcome(binding, w.store, imageCompleteDecision{category: classifyImageCompleteRefusal(context.Canceled), cause: context.Canceled})
 		wantNoNative := outcomeExpect{
 			binding: binding, category: testOutcomeLocalCanceled, publicResult: testOutcomeLocalCanceled, logicalTruth: testOutcomeTruthOld,
-			priorInForce: true, checkNative: outcomeExpectNilErr, checkPrimary: outcomeExpectSameErr(context.Canceled),
+			checkNative: outcomeExpectNilErr, checkPrimary: outcomeExpectSameErr(context.Canceled),
 			checkReadback: outcomeExpectNilErr, checkCleanup: outcomeExpectNilErr,
 		}
 		assertImageCompleteOutcome(t, noNative, wantNoNative)
@@ -663,12 +645,12 @@ func testOutcomePutAndDeleteEIO(t *testing.T, stored *historyStored, shape compl
 			old := r.begin(t)
 			counts := r.selected(t, tc.scenario, 0, tc.key(w))
 			binding := outcomeBindingForWorld(w, tc.name, "owner-wr", "scope-wr", r.incarnation)
-			got, _ := runImageCompleteOutcome(t, r, binding, nil, nil)
+			got, view := runImageCompleteOutcome(t, r, binding, nil, nil)
 			wantDels := uint64(0)
 			if tc.scenario == mdbx.SelectedDamageDeleteEIO {
 				wantDels = 1
 			}
-			logicalMDBXAssert(t, allImageChecks(counts.Faults == 1, counts.Commits == 0, counts.BeginRead == 0, counts.Deletes == wantDels), "write EIO counts = %+v", *counts)
+			logicalMDBXAssert(t, allImageChecks(view.firstErr == nil, counts.Faults == 1, counts.Commits == 0, counts.BeginRead == 0, counts.Deletes == wantDels), "write EIO: source error %v, counts %+v", view.firstErr, *counts)
 			want := outcomeBuildExpect(binding, mdbx.CommitTruthOld, mdbx.UpdateStageWriteStartedDefinitelyPrecommit, testOutcomePrecommit, false)
 			want.checkNative = outcomeExpectEngine(mdbx.EngineIO, "update", 5)
 			want.checkPrimary = outcomeExpectEngine(mdbx.EngineIO, "update", 5)
@@ -701,8 +683,8 @@ func testOutcomeSourceUnwind(t *testing.T, stored *historyStored) {
 				built = true
 			})
 			logicalMDBXAssert(t, allImageChecks(reached, !built), "unwind %s mismatch: reached=%t built=%t", exit, reached, built)
-			assertHistoryLive(t, w.owner, 0)
 			assertOutcomeNextNativeCall(t, w, binding, ImageCompleteOutcomeV1{StoreUsable: true})
+			assertHistoryLive(t, w.owner, 0)
 			logicalMDBXAssert(t, readCompleteOld(t, w) == old, "unwind %s modified preimage", exit)
 			opErr := w.owner.WithOperation(mdbx.LaneOperation, func(acc *mdbx.OperationAccount) error {
 				return acc.WithReservation(mdbx.LaneMaxBytes, func() error { return nil })

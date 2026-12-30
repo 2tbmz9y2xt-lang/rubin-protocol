@@ -45,9 +45,9 @@ var (
 // ImageCompleteOutcomeV1 is the owned result of one IMAGE COMPLETE publication attempt
 // (RUBIN_MEMPOOL_POLICY.md Sections 6.4.1.8 and 6.4.1.9). No outcome publishes a canonical image or permits an observer.
 // An attempt on a Store that was unusable before it reports the retained truth and error of that call, with the error undivided
-// in PrimaryCause, and no Category, PublicResult, LogicalTruth, acknowledgement, cursor or direction. A refusal without a native
-// call has a Category on such a Store too. No outcome clears a direction that an earlier one established, whatever
-// PriorDirectionsRemainInForce says on a usable Store.
+// in PrimaryCause, and no Category, PublicResult, LogicalTruth, acknowledgement, cursor or direction of its own. A refusal without
+// a native call has a Category on such a Store too. No outcome clears a direction of an earlier one, on a usable Store neither,
+// so PriorDirectionsRemainInForce is true on every outcome.
 type ImageCompleteOutcomeV1 struct {
 	// The attempt, database, owner and scope that the caller named.
 	Attempt, Owner any
@@ -255,11 +255,11 @@ func projectImageCompleteNativeOutcome(binding imageCompleteOutcomeBinding, view
 	return out
 }
 
-// outcome returns an outcome that names the attempt and the state of its Store and claims nothing else.
+// outcome returns an outcome that names the attempt and the state of its Store, keeps earlier directions in force and claims nothing else.
 func (b imageCompleteOutcomeBinding) outcome(usable bool) ImageCompleteOutcomeV1 {
 	return ImageCompleteOutcomeV1{
 		Attempt: b.attempt, DatabaseID: b.databaseID, Owner: b.owner, Scope: b.scope,
-		StoreUsable: usable, PriorDirectionsRemainInForce: !usable,
+		StoreUsable: usable, PriorDirectionsRemainInForce: true,
 		CanonicalEffect: ImageCompleteCanonicalEffectNoneV1,
 	}
 }

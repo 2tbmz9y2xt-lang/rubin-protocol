@@ -46,7 +46,7 @@ type (
 		index                                         int
 		category, publicResult, logicalTruth          string
 		storeUsable, pairAck, cursorRec, cursorUsable bool
-		closeAdm, withhold, quarantine, priorInForce  bool
+		closeAdm, withhold, quarantine                bool
 		conversion                                    *imageCompleteConversion
 		checkNative, checkPrimary                     func(testing.TB, error)
 		checkReadback, checkCleanup                   func(testing.TB, error)
@@ -123,7 +123,7 @@ func outcomeBuildExpect(b imageCompleteOutcomeBinding, rawTruth mdbx.CommitTruth
 	w := outcomeExpect{
 		binding: b, hasRawTruth: true, rawTruth: rawTruth, stage: stage, index: -1,
 		category: cat, publicResult: cat, logicalTruth: testOutcomeTruthOld,
-		storeUsable: usable, priorInForce: !usable,
+		storeUsable:   usable,
 		checkReadback: outcomeExpectNilErr, checkCleanup: outcomeExpectNilErr,
 	}
 	switch cat {
@@ -165,7 +165,7 @@ func assertOutcomeCore(t testing.TB, got ImageCompleteOutcomeV1, want outcomeExp
 func assertOutcomeDirections(t testing.TB, got ImageCompleteOutcomeV1, want outcomeExpect) {
 	t.Helper()
 	w := want.withhold
-	logicalMDBXAssert(t, allImageChecks(!got.ObserverPermitted, got.CloseAdmissionAndDenyP8 == want.closeAdm, got.CloseAndQuarantine == want.quarantine, got.PriorDirectionsRemainInForce == want.priorInForce), "directions mismatch: adm=%t quar=%t prior=%t want=(%t,%t,%t)", got.CloseAdmissionAndDenyP8, got.CloseAndQuarantine, got.PriorDirectionsRemainInForce, want.closeAdm, want.quarantine, want.priorInForce)
+	logicalMDBXAssert(t, allImageChecks(!got.ObserverPermitted, got.CloseAdmissionAndDenyP8 == want.closeAdm, got.CloseAndQuarantine == want.quarantine, got.PriorDirectionsRemainInForce), "directions mismatch: adm=%t quar=%t prior=%t want=(%t,%t,true)", got.CloseAdmissionAndDenyP8, got.CloseAndQuarantine, got.PriorDirectionsRemainInForce, want.closeAdm, want.quarantine)
 	logicalMDBXAssert(t, allImageChecks(got.WithholdImages == w, got.WithholdCanonical == w, got.WithholdStandard == w, got.WithholdDA == w, got.WithholdOwners == w, got.WithholdAttemptPair == w), "withhold flags mismatch: got=%+v want=%t", got, w)
 	logicalMDBXAssert(t, allImageChecks(got.BarReaders == w, got.BarMutationAdmission == w, got.BarRelay == w, got.BarRPCMining == w, got.RetainUnresolvedOwners == w), "barring flags mismatch: got=%+v want=%t", got, w)
 }
@@ -279,7 +279,7 @@ func assertOutcomeNextNativeCall(t *testing.T, w *historyTestWorld, binding imag
 	}
 	logicalMDBXAssert(t, allImageChecks(native.truth == prev.RawTruth, native.stage == mdbx.UpdateStagePrewrite, native.index == -1, any(native.err) == any(prev.NativeErr), !native.usableAfter), "unusable store retained return mismatch: got=%+v want=(%v,%#v)", native, prev.RawTruth, prev.NativeErr)
 	assertImageCompleteOutcome(t, projectImageCompleteNativeOutcome(binding, nil, nil, native), outcomeExpect{
-		binding: binding, hasRawTruth: true, rawTruth: prev.RawTruth, stage: mdbx.UpdateStagePrewrite, index: -1, priorInForce: true,
+		binding: binding, hasRawTruth: true, rawTruth: prev.RawTruth, stage: mdbx.UpdateStagePrewrite, index: -1,
 		checkNative: outcomeExpectSameErr(prev.NativeErr), checkPrimary: outcomeExpectSameErr(prev.NativeErr),
 		checkReadback: outcomeExpectNilErr, checkCleanup: outcomeExpectNilErr,
 	})
@@ -578,6 +578,8 @@ func testOutcomePlannerDecisions(t *testing.T, w *historyTestWorld, shape comple
 		{"target_wrong", imageCompleteTargetResult{verdict: imageCompleteTargetWrong}, testOutcomeStoreIntegrity, "0x02"},
 		{"target_local", imageCompleteTargetResult{verdict: imageCompleteTargetLocal}, testOutcomeLocalInvariant, "protected facts"},
 		{"target_refused", imageCompleteTargetResult{verdict: imageCompleteTargetRefused, cause: stale}, testOutcomeStalePlan, "stale source guard"},
+		{"target_canceled", imageCompleteTargetResult{verdict: imageCompleteTargetRefused, cause: refuseImageHistory(imageHistoryCanceled, context.Canceled)}, testOutcomeLocalCanceled, "canceled"},
+		{"target_capacity", imageCompleteTargetResult{verdict: imageCompleteTargetRefused, cause: refuseImageHistory(imageHistoryCapacity, nil)}, testOutcomeStorageCapacity, "insufficient capacity"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			decision, refused := refuseImageCompleteTarget(tc.result, nil, 1)
@@ -831,9 +833,11 @@ func TestImageCompleteOutcomeSourceView(t *testing.T) {
 	first, second := errors.New("first"), errors.New("second")
 	stub := &outcomeStubSource{incarnation: 4, errs: []error{nil, first, second}}
 	view := newImageCompleteSourceView(stub)
-	logicalMDBXAssert(t, allImageChecks(view.IncarnationV1() == 4, view.GuardCurrentV1(), stub.reads == 2), "the view did not forward the guard")
+	incarnation, current := view.IncarnationV1(), view.GuardCurrentV1()
+	logicalMDBXAssert(t, allImageChecks(incarnation == 4, current, stub.reads == 2), "the view did not forward the guard")
 	stub.incarnation, stub.revoked = 7, true
-	logicalMDBXAssert(t, allImageChecks(view.IncarnationV1() == 7, !view.GuardCurrentV1(), stub.reads == 4), "the view kept an earlier guard")
+	incarnation, current = view.IncarnationV1(), view.GuardCurrentV1()
+	logicalMDBXAssert(t, allImageChecks(incarnation == 7, !current, stub.reads == 4), "the view kept an earlier guard")
 	stub.incarnation, stub.revoked = 4, false
 	for i, tc := range []struct {
 		err   error
@@ -1064,7 +1068,7 @@ func testOutcomeUnusableBefore(t *testing.T) {
 			decision := &imageCompleteDecision{category: testOutcomeStoreIntegrity, cause: cause, conversion: outcomeConversion()}
 			native := imageCompleteNativeReturn{truth: mdbx.CommitTruthNew, stage: mdbx.UpdateStagePrewrite, index: -1, err: retained}
 			assertImageCompleteOutcome(t, projectImageCompleteNativeOutcome(binding, failedOutcomeView(t, binding.startIncarnation, cause), decision, native), outcomeExpect{
-				binding: binding, hasRawTruth: true, rawTruth: mdbx.CommitTruthNew, stage: mdbx.UpdateStagePrewrite, index: -1, priorInForce: true,
+				binding: binding, hasRawTruth: true, rawTruth: mdbx.CommitTruthNew, stage: mdbx.UpdateStagePrewrite, index: -1,
 				checkNative: outcomeExpectSameErr(retained), checkPrimary: outcomeExpectSameErr(retained),
 				checkReadback: outcomeExpectNilErr, checkCleanup: outcomeExpectNilErr,
 			})
