@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -29,7 +30,8 @@ type faultAt struct {
 }
 
 // observedFS names a call by its kind and leaf. An open is open, create or modify, and the close
-// of such a file is close, created or finish.
+// of such a file is close, created or finish. A creation without O_EXCL is named shared. A fault
+// named stat makes the opens for reading of its leaf return an ended file.
 type observedFS struct {
 	dir             string
 	faults          []faultAt
@@ -46,8 +48,12 @@ type observedFS struct {
 	entered, resume chan struct{}
 }
 
-// openedFile names the leaf of an open file and the event of its close.
-type openedFile struct{ leaf, closing string }
+// openedFile names the leaf of an open file and the event of its close. An ended file was closed
+// before the open returned it, so its stat fails and its later close reports no error.
+type openedFile struct {
+	leaf, closing string
+	ended         bool
+}
 
 func (o *observedFS) fault(name string) (faultAt, error) {
 	o.events = append(o.events, name)
@@ -103,6 +109,8 @@ func (o *observedFS) add(f faultAt) { o.faults = append(o.faults, f) }
 
 func openKinds(flags int) (opening, closing string) {
 	switch {
+	case flags&os.O_CREATE != 0 && flags&os.O_EXCL == 0:
+		return "shared:", "created:"
 	case flags&os.O_CREATE != 0:
 		return "create:", "created:"
 	case flags&os.O_WRONLY != 0:
@@ -118,9 +126,14 @@ func (o *observedFS) open(path string, flags int, mode fs.FileMode) (*os.File, e
 		return nil, err
 	}
 	f, err := os.OpenFile(path, flags, mode)
-	if f != nil {
-		o.files[f], o.opened[f] = 0, openedFile{o.leaf(path), closing + o.leaf(path)}
+	if f == nil {
+		return f, err
 	}
+	ended := opening == "open:" && slices.ContainsFunc(o.faults, func(f faultAt) bool { return f.event == "stat:"+o.leaf(path) })
+	if ended {
+		err = f.Close()
+	}
+	o.files[f], o.opened[f] = 0, openedFile{o.leaf(path), closing + o.leaf(path), ended}
 	return f, err
 }
 
@@ -175,7 +188,11 @@ func installFaults(t *testing.T, s *Store, faults ...faultAt) *observedFS {
 			injected := o.event(o.opened[f].closing)
 			o.files[f]++
 			// Real Close is unconditional and occurs exactly once, even on a reported fault.
-			return errors.Join(f.Close(), injected)
+			closed := f.Close()
+			if o.opened[f].ended {
+				closed = nil
+			}
+			return errors.Join(closed, injected)
 		},
 		remove: func(path string) error {
 			if err := o.event("remove:" + o.leaf(path)); err != nil {
@@ -250,6 +267,14 @@ func checkBlockedNext(t *testing.T, s *Store, o *observedFS, original *ErrorV1, 
 	if !bytes.Equal(before, diskBytes(t, s.dir)) {
 		t.Fatal("blocked calls changed the installation")
 	}
+	wantHeldLock(t, s)
+}
+
+// wantHeldLock requires an independent open to find the directory of the owner locked.
+func wantHeldLock(t *testing.T, s *Store) {
+	t.Helper()
+	other, err := OpenV1(s.dir, identity())
+	_ = wantNilStore(t, other, err, "open", "busy")
 }
 
 func wantBlockedCall(t *testing.T, r ResultV1, err error, op string, want ResultV1, original *ErrorV1) {
@@ -259,12 +284,37 @@ func wantBlockedCall(t *testing.T, r ResultV1, err error, op string, want Result
 	}
 }
 
-// failedStep is one step of a complete call order that fails.
+// failedStep is one step of a complete call order that fails with the first fault. A second fault
+// fails the close after it.
 type failedStep struct {
-	name  string
-	fault faultAt
-	at    int
-	steps []string
+	name   string
+	faults []faultAt
+	at     int
+	steps  []string
+}
+
+func (f failedStep) causes() []error {
+	var causes []error
+	for _, fault := range f.faults {
+		causes = append(causes, fault.err)
+	}
+	return causes
+}
+
+// withRelease adds a failed release of the directory lock.
+func (f failedStep) withRelease() failedStep {
+	f.faults = append(slices.Clone(f.faults), faultAt{"release", 1, errors.New("release"), false})
+	return f
+}
+
+func occurrences(steps []string, event string) int {
+	n := 0
+	for _, step := range steps {
+		if step == event {
+			n++
+		}
+	}
+	return n
 }
 
 // failedSteps fails the steps of a complete call order one at a time, a write also after 8,192
@@ -272,20 +322,51 @@ type failedStep struct {
 func failedSteps(steps []string, cause error) []failedStep {
 	var rows []failedStep
 	for at, event := range steps {
-		nth := 0
-		for _, earlier := range steps[:at+1] {
-			if earlier == event {
-				nth++
-			}
-		}
 		want := append(slices.Clone(steps[:at+1]), stepList(closingStep(event))...)
-		name := fmt.Sprintf("%02d_%s", at, event)
-		rows = append(rows, failedStep{name, faultAt{event, nth, cause, false}, at, want})
+		name, nth := fmt.Sprintf("%02d_%s", at, event), occurrences(steps[:at+1], event)
+		rows = append(rows, failedStep{name, []faultAt{{event, nth, cause, false}}, at, want})
 		if strings.HasPrefix(event, "write:") {
-			rows = append(rows, failedStep{name + "_part", faultAt{event, nth, cause, true}, at, want})
+			rows = append(rows, failedStep{name + "_part", []faultAt{{event, nth, cause, true}}, at, want})
 		}
 	}
 	return rows
+}
+
+// failedPairs keeps the failed steps on an open file or directory and also fails its close.
+func failedPairs(steps []string) []failedStep {
+	var rows []failedStep
+	for _, failed := range failedSteps(steps, errors.New("primary")) {
+		if closing := closingStep(steps[failed.at]); closing != "" {
+			failed.faults = append(failed.faults, faultAt{closing, occurrences(steps[:failed.at], closing) + 1, errors.New("close"), false})
+			rows = append(rows, failed)
+		}
+	}
+	return rows
+}
+
+// filesAfter applies the steps before the failed one, and the written part of that one, to the
+// given bytes of both files. The writes carry the given contents in order.
+func filesAfter(a, b []byte, failed failedStep, writes ...[]byte) (afterA, afterB []byte) {
+	files := map[string][]byte{"A": a, "B": b}
+	for at, event := range failed.steps[:failed.at+1] {
+		verb, leaf, _ := strings.Cut(event, ":")
+		if at == failed.at && !failed.faults[0].after {
+			break
+		}
+		switch verb {
+		case "remove":
+			files[leaf] = nil
+		case "create":
+			files[leaf] = []byte{}
+		case "write":
+			if at == failed.at {
+				rest := files[leaf]
+				writes[0] = slices.Concat(writes[0][:8192], rest[min(8192, len(rest)):])
+			}
+			files[leaf], writes = writes[0], writes[1:]
+		}
+	}
+	return files["A"], files["B"]
 }
 
 // closingStep returns the close that follows a failed call on an open file or directory.
@@ -304,7 +385,7 @@ func closingStep(event string) string {
 // transitionRow is one failure of a transition from generation 40 at sequence 17 to 41 at 18.
 type transitionRow struct {
 	name   string
-	fault  faultAt
+	faults []faultAt
 	truth  TruthV1
 	code   string
 	steps  string
@@ -312,9 +393,9 @@ type transitionRow struct {
 	reopen RecordV1
 }
 
-func transitionRows() []transitionRow {
+func transitionRows(cause error) []transitionRow {
 	old, next := recordFile(40, selected()), recordFile(41, intended())
-	at := func(event string, after bool) faultAt { return faultAt{event, 1, errors.New(event), after} }
+	at := func(event string, after bool) []faultAt { return []faultAt{{event, 1, cause, after}} }
 	return []transitionRow{
 		{"working_open", at("modify:A", false), 1, "precommit", "modify:A", old, old, selected()},
 		{"working_write", at("write:A", false), 3, "unresolved", "modify:A write:A finish:A", old, old, selected()},
@@ -330,8 +411,11 @@ func transitionRows() []transitionRow {
 }
 
 func TestActualFileFailureMatrix(t *testing.T) {
-	for _, row := range transitionRows() {
+	for _, row := range transitionRows(errors.New("failed call")) {
 		t.Run(row.name, func(t *testing.T) { checkFailedTransition(t, row) })
+	}
+	for _, row := range transitionRows(fmt.Errorf("failed call: %w", syscall.EIO)) {
+		t.Run("eio/"+row.name, func(t *testing.T) { checkFailedTransition(t, row) })
 	}
 	old, next, cause := recordFile(40, selected()), recordFile(41, intended()), errors.New("failed sync")
 	for _, row := range []struct {
@@ -355,12 +439,12 @@ func TestActualFileFailureMatrix(t *testing.T) {
 
 func checkFailedTransition(t *testing.T, row transitionRow) {
 	s, dir := existing(t, selected())
-	o := installFaults(t, s, row.fault)
+	o := installFaults(t, s, row.faults...)
 	r, err := s.PersistIntentV1(context.Background(), 17, replacement(), nil)
 	want := ResultV1{row.truth, map[TruthV1]uint64{1: 17, 2: 18, 3: 0}[row.truth], row.truth != 1}
 	wantSteps(t, o, row.steps)
 	e := wantLocal(t, r, err, "persist_intent", row.code, want)
-	wantCauses(t, e, row.fault.err)
+	wantCauses(t, e, failedStep{faults: row.faults}.causes()...)
 	wantConsumed(t, o)
 	if row.truth == 1 {
 		wantRecord(t, s, selected())
@@ -388,128 +472,102 @@ func checkFailedTransition(t *testing.T, row transitionRow) {
 	_ = wantNilStore(t, fresh, err, "create", "refused")
 }
 
-// writeClosePairs joins one failed write or sync with the failed close of the same file.
-func writeClosePairs() []string {
-	return []string{"write:A finish:A", "sync:A finish:A", "write:B finish:B", "sync:B finish:B"}
-}
-
+// TestCleanupCauseProducts fails a write or sync together with the close of the same file.
 func TestCleanupCauseProducts(t *testing.T) {
-	for _, pair := range writeClosePairs() {
-		t.Run(pair, func(t *testing.T) {
-			s, _ := existing(t, selected())
-			primary, secondary := errors.New("primary"), errors.New("close")
-			events := stepList(pair)
-			o := installFaults(t, s, faultAt{events[0], 1, primary, false}, faultAt{events[1], 1, secondary, false})
-			r, err := s.PersistIntentV1(context.Background(), 17, replacement(), nil)
-			e := wantLocal(t, r, err, "persist_intent", "unresolved", ResultV1{3, 0, true})
-			wantCauses(t, e, primary, secondary)
-			wantConsumed(t, o)
-			checkBlockedNext(t, s, o, e, r, selected(), intended())
-		})
+	for _, row := range transitionRows(errors.New("primary")) {
+		closing := closingStep(row.faults[0].event)
+		if closing == "" {
+			continue
+		}
+		row.faults = append(row.faults, faultAt{closing, 1, errors.New("close"), false})
+		t.Run(row.name, func(t *testing.T) { checkFailedTransition(t, row) })
 	}
 }
 
-// TestConstructorCleanupCauseProducts fails one call, the close after it and the release. The nth
-// call of a creation skips the empty frame of the backup and the directory listing.
+// TestConstructorCleanupCauseProducts fails one call, the close after it and the release.
 func TestConstructorCleanupCauseProducts(t *testing.T) {
+	for _, row := range repairRows() {
+		if row.name != "working_damaged" && row.name != "working_absent" {
+			continue
+		}
+		for _, failed := range failedPairs(stepList(row.reads, row.repair)) {
+			t.Run("open/"+row.name+"/"+failed.name, func(t *testing.T) { checkFailedOpen(t, row, failed.withRelease()) })
+		}
+	}
+	for _, failed := range failedPairs(createSteps()) {
+		if failed.at >= createReads {
+			t.Run("create/"+failed.name, func(t *testing.T) { checkFailedCreate(t, failed.withRelease()) })
+		}
+	}
+	t.Run("create/failed_read", testFailedReadOfCreation)
+	t.Run("create/foreign_name", testForeignNameAndClose)
+}
+
+// testFailedReadOfCreation requires a failed read of either file to leave both damaged files.
+func testFailedReadOfCreation(t *testing.T) {
 	damaged := changed(recordFile(40, selected()), 17)
-	pairs := append(writeClosePairs(), "read:A close:A", "read:B close:B", "sync:dir close:dir")
-	for _, creating := range []bool{false, true} {
-		for _, pair := range pairs {
-			t.Run(fmt.Sprintf("create_%t/%s", creating, pair), func(t *testing.T) {
-				primary, closing, release := errors.New("primary"), errors.New("close"), errors.New("release")
-				events, first, second := stepList(pair), 1, 1
-				a, b, call, code := any(damaged), any(recordFile(40, selected())), "open", "unreadable"
-				if pair == "sync:dir close:dir" {
-					a = nil
-				}
-				if creating {
-					b, call = damaged, "create"
-					code, first, second = createFaultPosition(pair)
-				}
-				dir := installation(t, a, b)
-				faults := []faultAt{{events[0], first, primary, false}, {events[1], second, closing, false}, {"release", 1, release, false}}
-				s, o, err := constructWith(t, dir, creating, faults...)
-				e := wantNilStore(t, s, err, call, code)
-				wantCauses(t, e, primary, closing, release)
-				wantConsumed(t, o)
-				if o.releases != 1 {
-					t.Fatalf("directory releases: %d", o.releases)
-				}
-			})
-		}
-	}
-	t.Run("foreign_name_and_close", func(t *testing.T) {
-		dir, closing, release := directory(t), errors.New("close"), errors.New("release")
-		place(t, dir, "foreign", []byte{})
-		s, _, err := createWith(t, dir, identity(), faultAt{"close:dir", 1, closing, false}, faultAt{"release", 1, release, false})
-		e := wantNilStore(t, s, err, "create", "refused")
-		if leaves := causeLeaves(e.Cause); len(leaves) != 3 || !slices.Equal(leaves[1:], []error{closing, release}) {
-			t.Fatalf("foreign name causes: %v", leaves)
-		}
-	})
-}
-
-// createFaultPosition returns the code and the two call numbers of one pair in a creation.
-func createFaultPosition(pair string) (code string, first, second int) {
-	switch pair {
-	case "write:B finish:B", "sync:B finish:B":
-		return "unresolved", 2, 2
-	case "read:A close:A", "read:B close:B":
-		return "unreadable", 1, 1
-	case "sync:dir close:dir":
-		return "precommit", 1, 2
-	default:
-		return "unresolved", 1, 1
+	for _, failed := range failedPairs(createSteps()[:createReads]) {
+		failed = failed.withRelease()
+		dir := installation(t, damaged, damaged)
+		before := diskBytes(t, dir)
+		s, o, err := createWith(t, dir, identity(), failed.faults...)
+		wantSteps(t, o, strings.Join(failed.steps, " "), "release")
+		wantCauses(t, wantNilStore(t, s, err, "create", "unreadable"), failed.causes()...)
+		wantUnchanged(t, o, dir, before)
+		wantOpenThenCreate(t, dir, "integrity")
 	}
 }
 
-func constructWith(t *testing.T, dir string, creating bool, faults ...faultAt) (*Store, *observedFS, error) {
+func testForeignNameAndClose(t *testing.T) {
+	dir, closing, release := directory(t), errors.New("close"), errors.New("release")
+	place(t, dir, "foreign", []byte{})
+	before := diskBytes(t, dir)
+	s, o, err := createWith(t, dir, identity(), faultAt{"close:dir", 1, closing, false}, faultAt{"release", 1, release, false})
+	wantSteps(t, o, "open:dir close:dir release")
+	e := wantNilStore(t, s, err, "create", "refused")
+	leaves := causeLeaves(e.Cause)
+	if len(leaves) != 3 || leaves[0].Error() != foreignNameText || !slices.Equal(leaves[1:], []error{closing, release}) {
+		t.Fatalf("foreign name causes: %v", leaves)
+	}
+	wantUnchanged(t, o, dir, before)
+	require(t, os.Remove(filepath.Join(dir, "foreign")))
+	wantOpenThenCreate(t, dir, "missing")
+}
+
+// wantOpenThenCreate requires an open without a record and then a complete creation.
+func wantOpenThenCreate(t *testing.T, dir, code string) {
 	t.Helper()
-	if creating {
-		return createWith(t, dir, identity(), faults...)
-	}
-	return openWith(t, dir, faults...)
+	s, err := OpenV1(dir, identity())
+	_ = wantNilStore(t, s, err, "open", code)
+	s, err = CreateV1(dir, identity(), NewInstallationProofV1{identity()})
+	require(t, err)
+	wantRecord(t, s, unselected(identity()))
+	require(t, s.CloseV1())
 }
 
 func TestOpenFailureResourceMatrix(t *testing.T) {
 	for _, row := range repairRows() {
-		steps := stepList(row.reads, row.repair)
-		for _, failed := range failedSteps(steps, errors.New("failed call")) {
-			for _, failRelease := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%s/%s/release_%t", row.name, failed.name, failRelease), func(t *testing.T) {
-					checkFailedOpen(t, row, failed, failRelease)
-				})
-			}
+		for _, failed := range failedSteps(stepList(row.reads, row.repair), errors.New("failed call")) {
+			t.Run(row.name+"/"+failed.name+"/release_false", func(t *testing.T) { checkFailedOpen(t, row, failed) })
+			t.Run(row.name+"/"+failed.name+"/release_true", func(t *testing.T) { checkFailedOpen(t, row, failed.withRelease()) })
 		}
 	}
 }
 
 // checkFailedOpen requires the next open to repeat the complete repair where only the directory
 // sync failed, so a name without a durable entry is made anew.
-func checkFailedOpen(t *testing.T, row repairRow, failed failedStep, failRelease bool) {
-	dir := directory(t)
-	for leaf, file := range map[string][]byte{leafA: row.a, leafB: row.b} {
-		if file != nil {
-			place(t, dir, leaf, file)
-		}
-	}
-	before, faults, causes := diskBytes(t, dir), []faultAt{failed.fault}, []error{failed.fault.err}
-	if failRelease {
-		release := errors.New("release")
-		faults, causes = append(faults, faultAt{"release", 1, release, false}), append(causes, release)
-	}
-	s, o, err := openWith(t, dir, faults...)
+func checkFailedOpen(t *testing.T, row repairRow, failed failedStep) {
+	dir := row.place(t)
+	s, o, err := openWith(t, dir, failed.faults...)
 	e := wantNilStore(t, s, err, "open", "unreadable")
 	wantSteps(t, o, strings.Join(failed.steps, " "), "release")
-	wantCauses(t, e, causes...)
-	wantConsumed(t, o)
-	if failed.at < len(stepList(row.reads)) && !bytes.Equal(before, diskBytes(t, dir)) {
-		t.Fatal("failed read changed the installation")
-	}
+	wantCauses(t, e, failed.causes()...)
+	repaired := recordFile(row.generation, row.want)
+	a, b := filesAfter(row.a, row.b, failed, repaired, repaired)
+	wantFiles(t, dir, a, b)
 	s, o, err = openWith(t, dir)
 	require(t, err)
-	if failed.fault.event == "sync:dir" {
+	if failed.faults[0].event == "sync:dir" {
 		remake := "remove:B " + makeB + " " + writeB
 		if strings.Contains(row.repair, makeA) {
 			remake = "remove:A " + makeA + " " + writeA + " " + writeB
@@ -517,7 +575,8 @@ func checkFailedOpen(t *testing.T, row repairRow, failed failedStep, failRelease
 		wantSteps(t, o, readA, readB, remake)
 	}
 	wantRecord(t, s, row.want)
-	wantFiles(t, dir, recordFile(row.generation, row.want), recordFile(row.generation, row.want))
+	wantFiles(t, dir, repaired, repaired)
+	wantNextChange(t, s, row.want, row.generation)
 	require(t, s.CloseV1())
 	s, err = CreateV1(dir, identity(), NewInstallationProofV1{identity()})
 	_ = wantNilStore(t, s, err, "create", "refused")
@@ -558,18 +617,20 @@ func TestFullWriteAndRequiredOperationOrder(t *testing.T) {
 	})
 }
 
+// createReads counts the calls of the listing and both reads of a creation over two empty files.
+const createReads = 8
+
+func createSteps() []string {
+	return stepList("open:dir close:dir", readA, readB, "remove:A remove:B", firstRecord)
+}
+
 func TestCreateFaultMatrix(t *testing.T) {
-	prefix := stepList("open:dir close:dir", readA, readB)
-	steps := stepList(strings.Join(prefix, " "), "remove:A remove:B", firstRecord)
-	for _, failed := range failedSteps(steps, errors.New("failed call")) {
-		if failed.at < len(prefix) {
-			continue
-		}
-		for _, failRelease := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/release_%t", failed.name, failRelease), func(t *testing.T) {
-				checkFailedCreate(t, failed, failRelease)
-			})
-		}
+	for _, failed := range failedSteps(createSteps(), errors.New("failed call"))[createReads:] {
+		t.Run(failed.name+"/release_false", func(t *testing.T) { checkFailedCreate(t, failed) })
+		t.Run(failed.name+"/release_true", func(t *testing.T) { checkFailedCreate(t, failed.withRelease()) })
+	}
+	for _, failed := range failedSteps(createSteps(), fmt.Errorf("failed call: %w", syscall.EIO))[createReads:] {
+		t.Run(failed.name+"/eio", func(t *testing.T) { checkFailedCreate(t, failed) })
 	}
 }
 
@@ -587,38 +648,30 @@ func failedCreateRow(failed failedStep) (code, reopen string) {
 	switch {
 	case failed.at >= 23:
 		return code, ""
-	case failed.fault.event == "create:A":
+	case failed.faults[0].event == "create:A":
 		return code, "missing"
 	default:
 		return code, "integrity"
 	}
 }
 
-func checkFailedCreate(t *testing.T, failed failedStep, failRelease bool) {
+func checkFailedCreate(t *testing.T, failed failedStep) {
 	dir := installation(t, []byte{}, []byte{})
-	faults, causes := []faultAt{failed.fault}, []error{failed.fault.err}
-	if failRelease {
-		release := errors.New("release")
-		faults, causes = append(faults, faultAt{"release", 1, release, false}), append(causes, release)
-	}
 	code, reopen := failedCreateRow(failed)
-	s, o, err := createWith(t, dir, identity(), faults...)
+	s, o, err := createWith(t, dir, identity(), failed.faults...)
 	e := wantNilStore(t, s, err, "create", code)
 	wantSteps(t, o, strings.Join(failed.steps, " "), "release")
-	wantCauses(t, e, causes...)
-	wantConsumed(t, o)
-	if reopen == "" {
-		wantNextOpen(t, dir, unselected(identity()), 1)
-		s, err = CreateV1(dir, identity(), NewInstallationProofV1{identity()})
-		_ = wantNilStore(t, s, err, "create", "refused")
+	wantCauses(t, e, failed.causes()...)
+	first := recordFile(1, unselected(identity()))
+	a, b := filesAfter([]byte{}, []byte{}, failed, controlFile(0, nil), first, first)
+	wantFiles(t, dir, a, b)
+	if reopen != "" {
+		wantOpenThenCreate(t, dir, reopen)
 		return
 	}
-	s, err = OpenV1(dir, identity())
-	_ = wantNilStore(t, s, err, "open", reopen)
+	wantNextOpen(t, dir, unselected(identity()), 1)
 	s, err = CreateV1(dir, identity(), NewInstallationProofV1{identity()})
-	require(t, err)
-	wantRecord(t, s, unselected(identity()))
-	require(t, s.CloseV1())
+	_ = wantNilStore(t, s, err, "create", "refused")
 }
 
 const childExit = 71

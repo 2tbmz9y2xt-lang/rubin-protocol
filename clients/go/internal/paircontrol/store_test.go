@@ -290,18 +290,28 @@ func TestCreateReplacesFilesWithoutRecord(t *testing.T) {
 	}
 }
 
+// The texts of two refusals of a creation.
+const (
+	foreignNameText = "paircontrol: installation directory holds another name"
+	recordText      = "paircontrol: installation already holds a record"
+)
+
 // createRefusals covers states and calls that a creation refuses. A row named foreign adds one name.
 func createRefusals() []refusalRow {
-	old, fault := recordFile(40, selected()), errors.New("file fault")
+	old, fault, name, record := recordFile(40, selected()), errors.New("file fault"), errors.New(foreignNameText), errors.New(recordText)
 	other, damaged := recordFile(40, otherInstallation(selected())), changed(old, 17)
 	long, undecoded := append(bytes.Clone(old), 0), controlFile(40, fixtureBytes(selected())[:182])
 	at := func(event string) []faultAt { return []faultAt{{event, 1, fault, false}} }
 	rows := []refusalRow{
-		{"foreign_name", nil, nil, nil, "refused", nil},
-		{"foreign_name_beside_files", damaged, damaged, nil, "refused", nil},
-		{"record_in_working", old, nil, nil, "refused", nil},
-		{"record_in_backup", nil, old, nil, "refused", nil},
-		{"record_of_other_installation", other, other, nil, "refused", nil},
+		{"foreign_name", nil, nil, nil, "refused", name},
+		{"foreign_beside_failed_read", damaged, damaged, at("read:A"), "refused", name},
+		{"foreign_beside_directory", nil, "directory", nil, "refused", name},
+		{"foreign_beside_longer", long, nil, nil, "refused", name},
+		{"foreign_beside_undecoded", nil, undecoded, nil, "refused", name},
+		{"foreign_beside_record", old, old, nil, "refused", name},
+		{"record_in_working", old, nil, nil, "refused", record},
+		{"record_in_backup", nil, old, nil, "refused", record},
+		{"record_of_other_installation", other, other, nil, "refused", record},
 		{"longer_working", long, nil, nil, "integrity", errShapeV1},
 		{"longer_backup", nil, long, nil, "integrity", errShapeV1},
 		{"undecoded_working", undecoded, nil, nil, "integrity", errShapeV1},
@@ -309,16 +319,21 @@ func createRefusals() []refusalRow {
 		{"longer_beside_record", long, old, nil, "integrity", errShapeV1},
 		{"undecoded_beside_record", old, undecoded, nil, "integrity", errShapeV1},
 		{"directory_open", nil, nil, at("open:dir"), "unreadable", fault},
+		{"directory_open_beside_longer", long, nil, at("open:dir"), "unreadable", fault},
+		{"directory_open_beside_record", old, old, at("open:dir"), "unreadable", fault},
 		{"directory_close", nil, nil, at("close:dir"), "unreadable", fault},
 		{"working_open", damaged, damaged, at("open:A"), "unreadable", fault},
 		{"working_read", damaged, damaged, at("read:A"), "unreadable", fault},
 		{"backup_close", damaged, damaged, at("close:B"), "unreadable", fault},
+		{"failed_read_beside_longer", long, old, at("read:B"), "unreadable", fault},
+		{"failed_read_beside_undecoded", undecoded, old, at("read:B"), "unreadable", fault},
+		{"failed_read_beside_record", old, damaged, at("read:B"), "unreadable", fault},
 	}
 	for _, special := range specialFileRefusals() {
 		special.a, special.b = withoutRecord(special.a), withoutRecord(special.b)
 		rows = append(rows, special)
 	}
-	return rows
+	return append(rows, failedStatRefusals()...)
 }
 
 // withoutRecord keeps a special file and drops a regular one.
@@ -339,13 +354,39 @@ func TestCreateRefusesWithoutEffect(t *testing.T) {
 			before := diskBytes(t, dir)
 			s, o, err := createWith(t, dir, identity(), row.faults...)
 			e := wantNilStore(t, s, err, "create", row.code)
-			if e.Cause == nil || row.cause != nil && !errors.Is(e, row.cause) || len(causeLeaves(e.Cause)) != 1 {
-				t.Fatalf("cause %v, want %v", e.Cause, row.cause)
-			}
+			wantOneCause(t, e, row.cause)
 			wantUnchanged(t, o, dir, before)
 		})
 	}
 	t.Run("directory_listing", testCreateListingFailure)
+	t.Run("whole_listing", testCreateReadsWholeListing)
+}
+
+// testCreateReadsWholeListing requires a refused creation to have read the three present names, so
+// the refusal does not depend on the order in which the file system lists them.
+func testCreateReadsWholeListing(t *testing.T) {
+	damaged := changed(recordFile(40, selected()), 17)
+	dir := installation(t, damaged, damaged)
+	place(t, dir, "foreign", []byte{})
+	holder := &Store{dir: dir}
+	o := installFaults(t, holder)
+	closing := holder.ops.close
+	var unread []string
+	var listing error
+	holder.ops.close = func(f *os.File) error {
+		if o.opened[f].leaf == "dir" {
+			unread, listing = f.Readdirnames(-1)
+		}
+		return closing(f)
+	}
+	before := diskBytes(t, dir)
+	s, err := startV1(dir, identity(), &NewInstallationProofV1{identity()}, holder.ops)
+	require(t, listing)
+	if len(unread) != 0 {
+		t.Fatalf("names left unread by the listing: %v", unread)
+	}
+	wantOneCause(t, wantNilStore(t, s, err, "create", "refused"), errors.New(foreignNameText))
+	wantUnchanged(t, o, dir, before)
 }
 
 // testCreateListingFailure opens a regular file in place of the directory, so only its listing fails.
@@ -365,7 +406,43 @@ func testCreateListingFailure(t *testing.T) {
 	if !errors.Is(e, syscall.ENOTDIR) {
 		t.Fatalf("listing cause %v", e.Cause)
 	}
+	wantConsumed(t, o)
 	if !bytes.Equal(before, diskBytes(t, dir)) || o.releases != 1 {
 		t.Fatal("failed listing changed the directory or kept the lock")
+	}
+}
+
+// TestConstructorOrderBeforeFiles breaks two rules at a time: the shape of the identity comes before
+// the proof, the proof before the lock and the lock before the directory and its files.
+func TestConstructorOrderBeforeFiles(t *testing.T) {
+	_, held := existing(t, selected())
+	place(t, held, leafA, "directory")
+	place(t, held, "foreign", []byte{})
+	missing := filepath.Join(directory(t), "missing")
+	id, malformed := identity(), identity()
+	malformed.InstallationID = [32]byte{}
+	for _, row := range []struct {
+		name, dir string
+		id        IdentityV1
+		proof     *NewInstallationProofV1
+		code      string
+	}{
+		{"open_identity_before_missing", missing, malformed, nil, "identity"},
+		{"open_identity_before_busy", held, malformed, nil, "identity"},
+		{"open_busy_before_files", held, id, nil, "busy"},
+		{"create_identity_before_proof", missing, malformed, &NewInstallationProofV1{id}, "identity"},
+		{"create_proof_before_missing", missing, id, &NewInstallationProofV1{}, "refused"},
+		{"create_proof_before_busy", held, id, &NewInstallationProofV1{}, "refused"},
+		{"create_busy_before_files", held, id, &NewInstallationProofV1{id}, "busy"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			if row.proof == nil {
+				s, err := OpenV1(row.dir, row.id)
+				_ = wantNilStore(t, s, err, "open", row.code)
+				return
+			}
+			s, err := CreateV1(row.dir, row.id, *row.proof)
+			_ = wantNilStore(t, s, err, "create", row.code)
+		})
 	}
 }

@@ -201,9 +201,7 @@ func TestAdmissionPriorityAndExhaustion(t *testing.T) {
 	o2 := installFaults(t, s2)
 	r, err = s2.PersistIntentV1(context.Background(), math.MaxUint64, replacement(), nil)
 	e = wantLocal(t, r, err, "persist_intent", "refused", ResultV1{1, math.MaxUint64, true})
-	if e.Cause == nil {
-		t.Fatal("sequence exhaustion lost local-invariant diagnostic")
-	}
+	wantOneCause(t, e, errors.New("paircontrol: sequence exhausted"))
 	wantEvents(t, o2, 0)
 	checkBlockedNext(t, s2, o2, e, r, v, v)
 	require(t, s2.CloseV1())

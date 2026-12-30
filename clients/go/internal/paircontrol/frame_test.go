@@ -14,8 +14,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
-
-	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/policycontrol"
+	"time"
 )
 
 const (
@@ -185,46 +184,112 @@ func stepList(parts ...string) []string { return strings.Fields(strings.Join(par
 // wantSteps compares the complete call order. Consecutive calls of one kind count once.
 func wantSteps(t *testing.T, o *observedFS, want ...string) {
 	t.Helper()
-	if got := slices.Compact(slices.Clone(o.events)); !slices.Equal(got, stepList(want...)) {
+	wantStepsFrom(t, o, 0, want...)
+}
+
+// wantStepsFrom compares the call order after the first n events.
+func wantStepsFrom(t *testing.T, o *observedFS, n int, want ...string) {
+	t.Helper()
+	if got := slices.Compact(slices.Clone(o.events[n:])); !slices.Equal(got, stepList(want...)) {
 		t.Fatalf("file calls:\n got %v\nwant %v", got, stepList(want...))
 	}
 }
 
-// wantOnlyReads refuses a call that can change a name or a file.
-func wantOnlyReads(t *testing.T, o *observedFS) {
+// startBounded runs one constructor and bounds its wait. A call that waits for the writing end of a
+// fifo is released by that end and joined before the test fails.
+func startBounded(t *testing.T, dir string, start func() (*Store, error)) (*Store, error) {
 	t.Helper()
-	for _, event := range o.events {
-		verb, _, _ := strings.Cut(event, ":")
-		if !slices.Contains([]string{"open", "read", "close", "release", "ack"}, verb) {
-			t.Fatalf("unexpected effect %s in %v", event, o.events)
-		}
+	var s *Store
+	var err error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s, err = start()
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		releaseReader(t, dir, done)
+		t.Fatal("constructor waited on a file of the installation")
 	}
+	return s, err
 }
 
+// releaseReader opens the writing end of each fifo that has a waiting reader and joins the reader.
+func releaseReader(t *testing.T, dir string, done <-chan struct{}) {
+	t.Helper()
+	for _, leaf := range []string{leafA, leafB} {
+		if end, err := os.OpenFile(filepath.Join(dir, leaf), os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+			defer func() { _ = end.Close() }()
+		}
+	}
+	await(t, done)
+}
+
+// openWith requires every opened file to be closed, also behind a refusal.
 func openWith(t *testing.T, dir string, faults ...faultAt) (*Store, *observedFS, error) {
 	t.Helper()
 	holder := &Store{dir: dir}
 	o := installFaults(t, holder, faults...)
-	s, err := startV1(dir, identity(), nil, holder.ops)
+	s, err := startBounded(t, dir, func() (*Store, error) { return startV1(dir, identity(), nil, holder.ops) })
+	wantConsumed(t, o)
 	return s, o, err
 }
 
+// createWith has the same requirement as openWith.
 func createWith(t *testing.T, dir string, id IdentityV1, faults ...faultAt) (*Store, *observedFS, error) {
 	t.Helper()
 	holder := &Store{dir: dir}
 	o := installFaults(t, holder, faults...)
-	s, err := startV1(dir, id, &NewInstallationProofV1{id}, holder.ops)
+	s, err := startBounded(t, dir, func() (*Store, error) { return startV1(dir, id, &NewInstallationProofV1{id}, holder.ops) })
+	wantConsumed(t, o)
 	return s, o, err
 }
 
-// wantNextOpen requires one record in both files at one generation and closes the owner.
-func wantNextOpen(t *testing.T, dir string, want RecordV1, generation uint64) {
+// wantReopen requires one record in both files at one generation and closes the owner.
+func wantReopen(t *testing.T, dir string, want RecordV1, generation uint64) {
 	t.Helper()
 	s, err := OpenV1(dir, want.Identity)
 	require(t, err)
 	wantRecord(t, s, want)
 	wantFiles(t, dir, recordFile(generation, want), recordFile(generation, want))
 	require(t, s.CloseV1())
+}
+
+// wantNextOpen opens once, requires the record in both files and changes it on that owner.
+func wantNextOpen(t *testing.T, dir string, want RecordV1, generation uint64) {
+	t.Helper()
+	s, err := OpenV1(dir, want.Identity)
+	require(t, err)
+	wantRecord(t, s, want)
+	wantFiles(t, dir, recordFile(generation, want), recordFile(generation, want))
+	wantNextChange(t, s, want, generation)
+	require(t, s.CloseV1())
+}
+
+// wantNextChange selects, adds an intent or retires, by the given record. It requires the next
+// sequence and the next generation in both files.
+func wantNextChange(t *testing.T, s *Store, v RecordV1, generation uint64) {
+	t.Helper()
+	next, i := v, replacement()
+	next.Sequence++
+	var r ResultV1
+	var err error
+	switch {
+	case v.Selector == 1:
+		pair := initialPair()
+		next.Selector, next.Selected = 2, &pair
+		r, err = s.SelectFirstV1(context.Background(), v.Identity, pair)
+	case v.Intent == nil:
+		i.Old, next.Intent = v.Selected, &i
+		r, err = s.PersistIntentV1(context.Background(), v.Sequence, i, nil)
+	default:
+		next.Selector, next.Selected = 3, nil
+		next.Retired = &RetirementV1{*v.Intent.Old, 1, reference()}
+		r, err = s.RetireV1(context.Background(), v.Sequence, v.Intent.ID, reference(), nil)
+	}
+	wantResult(t, r, err, ResultV1{2, next.Sequence, false}, "next change on the owner")
+	wantFiles(t, s.dir, recordFile(generation+1, next), recordFile(generation+1, next))
 }
 
 // repairRow is one readable state with the calls that follow both reads.
@@ -235,6 +300,19 @@ type repairRow struct {
 	generation uint64
 	reads      string
 	repair     string
+}
+
+// place writes the present files of the row into a new directory.
+func (row repairRow) place(t *testing.T) string {
+	t.Helper()
+	dir := directory(t)
+	if row.a != nil {
+		place(t, dir, leafA, row.a)
+	}
+	if row.b != nil {
+		place(t, dir, leafB, row.b)
+	}
+	return dir
 }
 
 // repairRows holds the states with a record, one per kind of missing, older or damaged file.
@@ -279,12 +357,7 @@ func TestOpenRepairsBothFiles(t *testing.T) {
 	}
 	for _, row := range slices.Concat(repairRows(), damagedRows()) {
 		t.Run(row.name, func(t *testing.T) {
-			dir := directory(t)
-			for leaf, file := range map[string][]byte{leafA: row.a, leafB: row.b} {
-				if file != nil {
-					place(t, dir, leaf, file)
-				}
-			}
+			dir := row.place(t)
 			holder := &Store{dir: dir}
 			o := installFaults(t, holder)
 			s, err := startV1(dir, row.want.Identity, nil, holder.ops)
@@ -295,7 +368,7 @@ func TestOpenRepairsBothFiles(t *testing.T) {
 			wantConsumed(t, o)
 			wantNames(t, dir, leafA, leafB)
 			require(t, s.CloseV1())
-			wantNextOpen(t, dir, row.want, row.generation)
+			wantReopen(t, dir, row.want, row.generation)
 		})
 	}
 }
@@ -317,18 +390,24 @@ func TestOpenBesideForeignName(t *testing.T) {
 	}
 }
 
+// TestTransitionAfterRepair changes the record on the owner that repaired the files. The largest
+// record has no change without a policy store and is left out.
 func TestTransitionAfterRepair(t *testing.T) {
-	old := recordFile(40, selected())
-	dir := installation(t, changed(old, 17), old)
-	s, _, err := openWith(t, dir)
-	require(t, err)
-	r, err := s.PersistIntentV1(context.Background(), 17, replacement(), nil)
-	wantResult(t, r, err, ResultV1{2, 18, false}, "first transition after a repair")
-	wantFiles(t, dir, recordFile(42, intended()), recordFile(42, intended()))
-	require(t, s.CloseV1())
+	for _, row := range slices.Concat(repairRows(), damagedRows()) {
+		if row.name == "backup_large_record_byte" {
+			continue
+		}
+		t.Run(row.name, func(t *testing.T) {
+			s, _, err := openWith(t, row.place(t))
+			require(t, err)
+			wantNextChange(t, s, row.want, row.generation)
+			require(t, s.CloseV1())
+		})
+	}
 }
 
-// refusalRow is a state that an open refuses. A nil cause accepts a cause that is not nil.
+// refusalRow is a state that a constructor refuses with one cause. A cause without a name in the
+// package is given by its text.
 type refusalRow struct {
 	name   string
 	a, b   any
@@ -353,12 +432,43 @@ func recordRefusals() []refusalRow {
 		{"undecoded_backup", damaged, undecoded, nil, "integrity", errShapeV1},
 		{"undecoded_working", undecoded, old, nil, "integrity", errShapeV1},
 		{"undecoded_at_length_limit", controlFile(40, make([]byte, 16384)), old, nil, "integrity", errShapeV1},
-		{"damaged_beside_last_generation", damaged, last, nil, "refused", nil},
-		{"absent_beside_last_generation", nil, last, nil, "refused", nil},
+		{"damaged_beside_last_generation", damaged, last, nil, "refused", errGenerationV1},
+		{"absent_beside_last_generation", nil, last, nil, "refused", errGenerationV1},
 		{"longer_with_failed_close", long, old, []faultAt{{"close:A", 1, fault, false}}, "unreadable", fault},
 		{"longer_beside_failed_read", long, old, []faultAt{{"read:B", 1, fault, false}}, "unreadable", fault},
 		{"foreign_beside_longer", other, long, nil, "integrity", errShapeV1},
 		{"newer_foreign_backup", old, recordFile(41, otherInstallation(selected())), nil, "identity", errShapeV1},
+	}
+}
+
+// orderedRefusals gives states that break two rules of an open. The refusal of the earlier rule is
+// required.
+func orderedRefusals() []refusalRow {
+	old, next, foreign := recordFile(40, selected()), recordFile(41, intended()), otherInstallation(selected())
+	undecoded, last := controlFile(40, fixtureBytes(selected())[:182]), recordFile(math.MaxUint64, selected())
+	long, damaged, fault := append(bytes.Clone(old), 0), changed(old, 17), errors.New("file fault")
+	at := func(event string) []faultAt { return []faultAt{{event, 1, fault, false}} }
+	return []refusalRow{
+		{"failed_read_beside_undecoded", undecoded, old, at("read:B"), "unreadable", fault},
+		{"failed_read_beside_foreign", recordFile(40, foreign), old, at("read:B"), "unreadable", fault},
+		{"failed_close_of_newer_backup", old, next, at("close:B"), "unreadable", fault},
+		{"failed_read_beside_damaged", damaged, damaged, at("read:B"), "unreadable", fault},
+		{"failed_close_of_last_generation", damaged, last, at("close:B"), "unreadable", fault},
+		{"longer_beside_last_generation", long, last, nil, "integrity", errShapeV1},
+		{"undecoded_beside_foreign", undecoded, recordFile(40, foreign), nil, "integrity", errShapeV1},
+		{"foreign_beside_undecoded", recordFile(41, foreign), undecoded, nil, "integrity", errShapeV1},
+		{"undecoded_beside_last_generation", undecoded, last, nil, "integrity", errShapeV1},
+		{"damaged_beside_foreign_last_generation", damaged, recordFile(math.MaxUint64, foreign), nil, "identity", errShapeV1},
+		{"empty_frame_beside_last_generation", controlFile(0, nil), last, nil, "integrity", errShapeV1},
+	}
+}
+
+// failedStatRefusals returns an ended file from the open of one name beside a valid record.
+func failedStatRefusals() []refusalRow {
+	old := recordFile(40, selected())
+	return []refusalRow{
+		{"working_stat", old, old, []faultAt{{event: "stat:A"}}, "unreadable", os.ErrClosed},
+		{"backup_stat", old, old, []faultAt{{event: "stat:B"}}, "unreadable", os.ErrClosed},
 	}
 }
 
@@ -391,26 +501,44 @@ func specialFileRefusals() []refusalRow {
 	}
 }
 
-// wantUnchanged requires one released lock, closed files and no effect on names or bytes.
+// wantUnchanged requires only calls that read, then one release of the lock, and the same names and
+// bytes.
 func wantUnchanged(t *testing.T, o *observedFS, dir string, before []byte) {
 	t.Helper()
-	wantOnlyReads(t, o)
+	last := len(o.events) - 1
+	if last < 0 || o.events[last] != "release" || o.releases != 1 {
+		t.Fatalf("refusal does not end with one release: %v", o.events)
+	}
+	for _, event := range o.events[:last] {
+		verb, _, _ := strings.Cut(event, ":")
+		if !slices.Contains([]string{"open", "read", "close"}, verb) {
+			t.Fatalf("unexpected effect %s in %v", event, o.events)
+		}
+	}
 	wantConsumed(t, o)
-	if o.releases != 1 || !bytes.Equal(before, diskBytes(t, dir)) {
-		t.Fatalf("refusal changed the installation or released the lock %d times", o.releases)
+	if !bytes.Equal(before, diskBytes(t, dir)) {
+		t.Fatal("refusal changed the installation")
+	}
+}
+
+// wantOneCause requires a single cause that is the given error, or has its text if the package
+// gives it no name.
+func wantOneCause(t *testing.T, e *ErrorV1, want error) {
+	t.Helper()
+	leaves := causeLeaves(e.Cause)
+	if len(leaves) != 1 || !errors.Is(leaves[0], want) && leaves[0].Error() != want.Error() {
+		t.Fatalf("causes %v, want %v", leaves, want)
 	}
 }
 
 func TestOpenRefusesWithoutEffect(t *testing.T) {
-	for _, row := range slices.Concat(recordRefusals(), missingRecordRefusals(), specialFileRefusals()) {
+	for _, row := range slices.Concat(recordRefusals(), orderedRefusals(), failedStatRefusals(), missingRecordRefusals(), specialFileRefusals()) {
 		t.Run(row.name, func(t *testing.T) {
 			dir := installation(t, row.a, row.b)
 			before := diskBytes(t, dir)
 			s, o, err := openWith(t, dir, row.faults...)
 			e := wantNilStore(t, s, err, "open", row.code)
-			if e.Cause == nil || row.cause != nil && !errors.Is(e, row.cause) || len(causeLeaves(e.Cause)) != 1 {
-				t.Fatalf("cause %v, want %v", e.Cause, row.cause)
-			}
+			wantOneCause(t, e, row.cause)
 			wantUnchanged(t, o, dir, before)
 			if row.faults == nil {
 				s, err = OpenV1(dir, identity())
@@ -526,19 +654,17 @@ func openLast(t *testing.T, v RecordV1) (*Store, *observedFS) {
 	return s, o
 }
 
-// wantLimitRefusal requires a latched refusal without a file call and the same record afterwards.
-func wantLimitRefusal(t *testing.T, s *Store, o *observedFS, v RecordV1, op string, r ResultV1, err error) *ErrorV1 {
+// wantLimitRefusal requires a latched refusal with the given cause and without a file call, and the
+// same record afterwards.
+func wantLimitRefusal(t *testing.T, s *Store, o *observedFS, v RecordV1, op string, r ResultV1, err, cause error) {
 	t.Helper()
 	want := ResultV1{1, v.Sequence, true}
 	e := wantLocal(t, r, err, op, "refused", want)
 	wantEvents(t, o, 0)
-	if e.Cause == nil {
-		t.Fatal("limit refusal has no cause")
-	}
+	wantOneCause(t, e, cause)
 	checkBlockedNext(t, s, o, e, want, v, v)
 	require(t, s.CloseV1())
-	wantNextOpen(t, s.dir, v, lastGeneration)
-	return e
+	wantReopen(t, s.dir, v, lastGeneration)
 }
 
 func TestLastGeneration(t *testing.T) {
@@ -552,32 +678,54 @@ func TestLastGeneration(t *testing.T) {
 	t.Run("operator_intent", func(t *testing.T) {
 		s, o := openLast(t, selected())
 		r, err := s.PersistIntentV1(context.Background(), 17, replacement(), nil)
-		_ = wantLimitRefusal(t, s, o, selected(), "persist_intent", r, err)
+		wantLimitRefusal(t, s, o, selected(), "persist_intent", r, err, errGenerationV1)
 	})
 	t.Run("closed_policy", func(t *testing.T) {
 		p, intent := h1Policy(t)
 		require(t, p.Close())
 		s, o := openLast(t, selected())
 		r, err := s.PersistIntentV1(context.Background(), 17, intent, p)
-		e := wantLimitRefusal(t, s, o, selected(), "persist_intent", r, err)
-		if errors.Is(e, policycontrol.ErrClosed) {
-			t.Fatal("limit refusal came from the policy store")
-		}
+		wantLimitRefusal(t, s, o, selected(), "persist_intent", r, err, errGenerationV1)
 	})
 	t.Run("first_selection", func(t *testing.T) {
 		v := unselected(identity())
 		s, o := openLast(t, v)
 		r, err := s.SelectFirstV1(context.Background(), identity(), initialPair())
-		_ = wantLimitRefusal(t, s, o, v, "select_first", r, err)
+		wantLimitRefusal(t, s, o, v, "select_first", r, err, errGenerationV1)
 	})
 	t.Run("largest_sequence", func(t *testing.T) {
 		v := selected()
 		v.Sequence = math.MaxUint64
 		s, o := openLast(t, v)
 		r, err := s.PersistIntentV1(context.Background(), math.MaxUint64, replacement(), nil)
-		e := wantLimitRefusal(t, s, o, v, "persist_intent", r, err)
-		if e.Cause.Error() != "paircontrol: sequence exhausted" {
-			t.Fatalf("limit cause %v", e.Cause)
-		}
+		wantLimitRefusal(t, s, o, v, "persist_intent", r, err, errors.New("paircontrol: sequence exhausted"))
 	})
+	t.Run("last_transition", testLastTransition)
+	t.Run("last_repair", testLastRepair)
+}
+
+// testLastTransition reaches the largest generation by a transition and refuses the next one.
+func testLastTransition(t *testing.T) {
+	before := recordFile(lastGeneration-1, selected())
+	dir := installation(t, before, before)
+	s, o, err := openWith(t, dir)
+	require(t, err)
+	r, err := s.PersistIntentV1(context.Background(), 17, replacement(), nil)
+	wantResult(t, r, err, ResultV1{2, 18, false}, "transition to the largest generation")
+	wantFiles(t, dir, recordFile(lastGeneration, intended()), recordFile(lastGeneration, intended()))
+	o.resetCounts()
+	r, err = s.RetireV1(context.Background(), 18, replacement().ID, reference(), nil)
+	wantLimitRefusal(t, s, o, intended(), "retire", r, err, errGenerationV1)
+}
+
+// testLastRepair reaches the largest generation by a repair and refuses the next transition.
+func testLastRepair(t *testing.T) {
+	before := recordFile(lastGeneration-1, selected())
+	dir := installation(t, changed(before, 17), before)
+	s, o, err := openWith(t, dir)
+	require(t, err)
+	wantFiles(t, dir, recordFile(lastGeneration, selected()), recordFile(lastGeneration, selected()))
+	o.resetCounts()
+	r, err := s.PersistIntentV1(context.Background(), 17, replacement(), nil)
+	wantLimitRefusal(t, s, o, selected(), "persist_intent", r, err, errGenerationV1)
 }

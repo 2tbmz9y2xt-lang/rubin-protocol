@@ -393,7 +393,7 @@ func TestTerminalH1Bookkeeping(t *testing.T) {
 type recoverRow struct {
 	name   string
 	a, b   any
-	event  string
+	faults []faultAt
 	code   string
 	result ResultV1
 	cause  error
@@ -403,10 +403,12 @@ func classifiedRecoverRows() []recoverRow {
 	old, next := recordFile(40, selected()), recordFile(41, intended())
 	unknown := ResultV1{3, 0, true}
 	rows := []recoverRow{
-		{"new", next, next, "", "postcommit_new", ResultV1{2, 18, true}, nil},
-		{"old", old, old, "", "postcommit_old", ResultV1{1, 17, true}, nil},
-		{"working_new_backup_old", next, old, "", "unresolved", unknown, nil},
-		{"working_old_backup_new", old, next, "", "unresolved", unknown, nil},
+		{"new", next, next, nil, "postcommit_new", ResultV1{2, 18, true}, nil},
+		{"old", old, old, nil, "postcommit_old", ResultV1{1, 17, true}, nil},
+		{"new_at_two_generations", next, recordFile(40, intended()), nil, "postcommit_new", ResultV1{2, 18, true}, nil},
+		{"old_at_two_generations", recordFile(41, selected()), old, nil, "postcommit_old", ResultV1{1, 17, true}, nil},
+		{"working_new_backup_old", next, old, nil, "unresolved", unknown, nil},
+		{"working_old_backup_new", old, next, nil, "unresolved", unknown, nil},
 	}
 	for _, other := range []struct {
 		name string
@@ -427,7 +429,7 @@ func classifiedRecoverRows() []recoverRow {
 	} {
 		v := other.base
 		other.edit(&v)
-		rows = append(rows, recoverRow{other.name, recordFile(41, v), recordFile(41, v), "", "unresolved", unknown, nil})
+		rows = append(rows, recoverRow{other.name, recordFile(41, v), recordFile(41, v), nil, "unresolved", unknown, nil})
 	}
 	return rows
 }
@@ -453,17 +455,41 @@ func refusedRecoverRows() []recoverRow {
 		{"failed_open", "open:", next, "unreadable", fault},
 		{"failed_read", "read:", next, "unreadable", fault},
 		{"failed_close", "close:", next, "unreadable", fault},
+		{"failed_stat", "stat:", next, "unreadable", os.ErrClosed},
 	} {
-		a, b := recoverRow{"working_" + refused.name, refused.state, next, "", refused.code, unknown, refused.cause}, recoverRow{"backup_" + refused.name, next, refused.state, "", refused.code, unknown, refused.cause}
+		a, b := recoverRow{"working_" + refused.name, refused.state, next, nil, refused.code, unknown, refused.cause}, recoverRow{"backup_" + refused.name, next, refused.state, nil, refused.code, unknown, refused.cause}
 		if refused.verb != "" {
-			a.event, b.event = refused.verb+"A", refused.verb+"B"
+			a.faults, b.faults = []faultAt{{refused.verb + "A", 1, fault, false}}, []faultAt{{refused.verb + "B", 1, fault, false}}
 		}
 		rows = append(rows, a, b)
 	}
-	damaged := changed(next, 17)
-	return append(rows,
-		recoverRow{"working_damaged_backup_failed_read", damaged, next, "read:B", "integrity", unknown, errShapeV1},
-		recoverRow{"working_absent_backup_damaged", nil, damaged, "", "missing", unknown, os.ErrNotExist})
+	return append(rows, twoRefusalRecoverRows()...)
+}
+
+// twoRefusalRecoverRows refuses both files with different causes. Those of the working file count.
+func twoRefusalRecoverRows() []recoverRow {
+	next, unknown := recordFile(41, intended()), ResultV1{3, 0, true}
+	damaged, first, second := changed(next, 17), errors.New("working fault"), errors.New("backup fault")
+	return []recoverRow{
+		{"working_damaged_backup_failed_read", damaged, next, []faultAt{{"read:B", 1, second, false}}, "integrity", unknown, errShapeV1},
+		{"working_absent_backup_damaged", nil, damaged, nil, "missing", unknown, os.ErrNotExist},
+		{"both_failed_reads", next, next, []faultAt{{"read:A", 1, first, false}, {"read:B", 1, second, false}}, "unreadable", unknown, first},
+	}
+}
+
+// recoverSteps gives the calls of the one read of a file in the state of the row.
+func (row recoverRow) recoverSteps(leaf string, state any) string {
+	failed := func(verb string) bool {
+		return slices.ContainsFunc(row.faults, func(f faultAt) bool { return f.event == verb+leaf })
+	}
+	switch {
+	case state == nil || failed("open:"):
+		return "open:" + leaf
+	case state == "directory" || failed("stat:"):
+		return "open:" + leaf + " close:" + leaf
+	default:
+		return "open:" + leaf + " read:" + leaf + " close:" + leaf
+	}
 }
 
 func TestLostAcknowledgementRecovery(t *testing.T) {
@@ -494,16 +520,14 @@ func checkRecovery(t *testing.T, row recoverRow) {
 	place(t, dir, leafB, row.b)
 	before := diskBytes(t, dir)
 	o.resetCounts()
-	if row.event != "" {
-		o.add(faultAt{row.event, 1, row.cause, false})
-	}
+	o.faults = row.faults
 	r, err = s.RecoverV1()
 	e := wantLocal(t, r, err, "recover", row.code, row.result)
 	retained := wantRecoverCauses(t, e, original, row.cause)
-	wantOnlyReads(t, o)
+	wantSteps(t, o, row.recoverSteps("A", row.a), row.recoverSteps("B", row.b))
 	wantConsumed(t, o)
-	if o.count("open:A") != 1 || o.count("open:B") != 1 || !bytes.Equal(before, diskBytes(t, dir)) {
-		t.Fatalf("recovery did not read both files once without an effect: %v", o.events)
+	if !bytes.Equal(before, diskBytes(t, dir)) {
+		t.Fatal("recovery changed the installation")
 	}
 	checkAfterRecovery(t, s, o, row.result, retained)
 	require(t, s.CloseV1())
@@ -547,6 +571,7 @@ func checkAfterRecovery(t *testing.T, s *Store, o *observedFS, result ResultV1, 
 		t.Fatal("blocked mutator replaced the retained error")
 	}
 	wantEvents(t, o, n)
+	wantHeldLock(t, s)
 }
 
 type outerNilError struct{}

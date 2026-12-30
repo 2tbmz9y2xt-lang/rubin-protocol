@@ -100,8 +100,11 @@ type blockedV1 struct {
 }
 
 // CreateV1 writes the first record of a positively new installation. The directory may hold only
-// the two control files, and neither may hold a valid record. On create/unresolved the caller
-// opens first and creates again only if no record is found and its proof still stands.
+// the two control files, and neither may hold a valid record. After create/precommit no write call
+// of the record was made. After create/unresolved the record may be present, complete or in part.
+// After create/postcommit_new it is durable in both files, although no Store is returned. After
+// each of these the caller opens first and creates again only if the open reports no record and
+// its proof still stands.
 func CreateV1(dir string, id IdentityV1, proof NewInstallationProofV1) (*Store, error) {
 	return startV1(dir, id, &proof, realOpsV1())
 }

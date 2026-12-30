@@ -967,12 +967,13 @@ func checkFirstRecovery(t *testing.T, readable bool) {
 	s, o, dir, original, lost := loseAcknowledgement(t)
 	wantObserved(t, s, RecordV1{}, original)
 	wantOnePublication(t, o, dir)
-	code, result, record := "postcommit_new", ResultV1{2, 1, true}, chosen
+	code, result, record, reads := "postcommit_new", ResultV1{2, 1, true}, chosen, readA
 	refused := errors.New("control open refused")
 	if !readable {
 		o.add(faultAt{"open:A", 1, refused, false})
-		code, result, record = "unreadable", ResultV1{3, 0, true}, RecordV1{}
+		code, result, record, reads = "unreadable", ResultV1{3, 0, true}, RecordV1{}, "open:A"
 	}
+	before := len(o.events)
 	r, err := s.RecoverV1()
 	e := wantLocal(t, r, err, "recover", code, result)
 	retained, direct := original, lost
@@ -984,7 +985,7 @@ func checkFirstRecovery(t *testing.T, readable bool) {
 		wantCauses(t, e, original, refused)
 		retained, direct = e, e.Cause
 	}
-	wantControlEffects(t, o, 1, 1)
+	wantStepsFrom(t, o, before, reads, readB)
 	n := len(o.events)
 	wantObserved(t, s, record, retained)
 	r, err = s.RecoverV1()
@@ -1047,7 +1048,7 @@ func testFirstRecoveryAfterRefusal(t *testing.T) {
 			if !sameError(e.Cause, original) {
 				t.Fatalf("recovery after refusal: cause %v", e.Cause)
 			}
-			wantControlEffects(t, o, 1, 1)
+			wantStepsFrom(t, o, n, readA, readB)
 			wantObserved(t, s, chosen, original)
 			wantReopened(t, s, dir, chosen)
 		})
