@@ -42,6 +42,7 @@ type observedFS struct {
 	events          []string
 	files           map[*os.File]int
 	opened          map[*os.File]openedFile
+	written         map[*os.File][]byte
 	synced          map[string][][]byte
 	readBytes       int
 	releases        int
@@ -101,7 +102,8 @@ func (o *observedFS) leaf(path string) string {
 	}
 }
 
-// durableOr returns the bytes of the last successful sync of a leaf, or the given bytes without one.
+// durableOr returns the bytes that one handle wrote before the last successful sync of a leaf, or the
+// given bytes without such a sync.
 func (o *observedFS) durableOr(leaf string, earlier []byte) []byte {
 	if n := len(o.synced[leaf]); n != 0 {
 		return o.synced[leaf][n-1]
@@ -154,7 +156,7 @@ func (o *observedFS) write(f *os.File, b []byte) (int, error) {
 	hit, err := o.fault("write:" + o.opened[f].leaf)
 	switch {
 	case hit.after:
-		n, writeErr := f.Write(b[:8192])
+		n, writeErr := o.record(f, b[:8192])
 		return n, errors.Join(err, writeErr)
 	case err != nil:
 		return 0, err
@@ -163,29 +165,46 @@ func (o *observedFS) write(f *os.File, b []byte) (int, error) {
 	case o.partial:
 		b = b[:min(len(b), 1000)]
 	}
-	return f.Write(b)
+	return o.record(f, b)
 }
 
+// record writes and keeps the bytes that reached the file through this handle.
+func (o *observedFS) record(f *os.File, b []byte) (int, error) {
+	n, err := f.Write(b)
+	o.written[f] = append(o.written[f], b[:n]...)
+	return n, err
+}
+
+var errUnwritten = errors.New("sync of a control file that its handle did not write as a whole")
+
+// sync fails for a control file unless its handle wrote the 16,896 bytes that the file shows. Bytes
+// that an earlier handle left there may not be durable.
 func (o *observedFS) sync(f *os.File) error {
 	leaf := o.opened[f].leaf
 	if err := o.event("sync:" + leaf); err != nil {
 		return err
 	}
-	if leaf != "dir" {
-		b, err := os.ReadFile(f.Name())
-		if err != nil {
-			return err
-		}
-		o.synced[leaf] = append(o.synced[leaf], b)
+	if leaf == "dir" {
+		return f.Sync()
 	}
-	return f.Sync()
+	visible, err := os.ReadFile(f.Name())
+	if err != nil {
+		return err
+	}
+	if len(o.written[f]) != 16896 || !bytes.Equal(visible, o.written[f]) {
+		return errUnwritten
+	}
+	if err = f.Sync(); err == nil {
+		o.synced[leaf] = append(o.synced[leaf], o.written[f])
+	}
+	return err
 }
 
 func installFaults(t *testing.T, s *Store, faults ...faultAt) *observedFS {
 	t.Helper()
 	o := &observedFS{
 		dir: s.dir, faults: faults, counts: map[string]int{},
-		files: map[*os.File]int{}, opened: map[*os.File]openedFile{}, synced: map[string][][]byte{},
+		files: map[*os.File]int{}, opened: map[*os.File]openedFile{}, written: map[*os.File][]byte{}, synced: map[string][][]byte{},
 	}
 	s.ops = fileOpsV1{
 		open: o.open, write: o.write, sync: o.sync,
@@ -440,15 +459,31 @@ func TestActualFileFailureMatrix(t *testing.T) {
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			s, dir := existing(t, selected())
-			_ = installFaults(t, s, faultAt{row.event, 1, cause, false})
+			o := installFaults(t, s, faultAt{row.event, 1, cause, false})
 			r, err := s.PersistIntentV1(context.Background(), 17, replacement(), nil)
-			wantCauses(t, wantLocal(t, r, err, "persist_intent", "unresolved", ResultV1{3, 0, true}), cause)
+			e := wantLocal(t, r, err, "persist_intent", "unresolved", ResultV1{3, 0, true})
+			wantCauses(t, e, cause)
+			checkBlockedNext(t, s, o, e, r, selected(), intended())
 			wantFiles(t, dir, next, map[string][]byte{leafA: old, leafB: next}[row.leaf])
 			require(t, s.CloseV1())
 			place(t, dir, row.leaf, torn(next, old))
 			wantNextOpen(t, dir, row.reopen, 41)
 		})
 	}
+	t.Run("retirement_close", testFailedCloseOfRetirement)
+}
+
+// testFailedCloseOfRetirement keeps the owner of a completely written retirement latched.
+func testFailedCloseOfRetirement(t *testing.T) {
+	s, dir := existing(t, intended())
+	cause := errors.New("failed close")
+	o := installFaults(t, s, faultAt{"finish:B", 1, cause, false})
+	r, err := s.RetireV1(context.Background(), 18, replacement().ID, reference(), nil)
+	e := wantLocal(t, r, err, "retire", "postcommit_new", ResultV1{2, 19, true})
+	wantCauses(t, e, cause)
+	checkBlockedNext(t, s, o, e, r, intended(), retired())
+	require(t, s.CloseV1())
+	wantNextOpen(t, dir, retired(), 41)
 }
 
 func checkFailedTransition(t *testing.T, row transitionRow) {

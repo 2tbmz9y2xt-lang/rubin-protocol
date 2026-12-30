@@ -178,12 +178,12 @@ func TestAdmissionPriorityAndExhaustion(t *testing.T) {
 	cancel()
 	bad := replacement()
 	bad.Origin = 4
-	s.mu.Lock()
+	release := holdMutex(t, s)
 	r, err := s.PersistIntentV1(ctx, 17, bad, nil)
 	wantLocal(t, r, err, "persist_intent", "refused", ResultV1{})
 	r, err = s.PersistIntentV1(context.Background(), 17, replacement(), nil)
 	wantLocal(t, r, err, "persist_intent", "busy", ResultV1{})
-	s.mu.Unlock()
+	release()
 	r, err = s.PersistIntentV1(ctx, 17, replacement(), nil)
 	e := wantLocal(t, r, err, "persist_intent", "precommit", ResultV1{})
 	if !errors.Is(e, context.Canceled) {
@@ -239,6 +239,16 @@ func TestAdmissionPriorityAndExhaustion(t *testing.T) {
 	})
 }
 
+// latchByFailedSync ends a transition without a known result and makes the next calls on its owner.
+func latchByFailedSync(t *testing.T, s *Store, o *observedFS) *ErrorV1 {
+	t.Helper()
+	o.add(faultAt{"sync:A", 1, errors.New("durability"), false})
+	r, err := s.PersistIntentV1(context.Background(), 17, replacement(), nil)
+	e := wantLocal(t, r, err, "persist_intent", "unresolved", ResultV1{3, 0, true})
+	checkBlockedNext(t, s, o, e, r, selected(), intended())
+	return e
+}
+
 func TestEveryMutatorEntryGuard(t *testing.T) {
 	p, _ := h1Policy(t)
 	for _, operation := range []string{"persist_intent", "retire", "damage", "end_h1"} {
@@ -265,15 +275,13 @@ func TestEveryMutatorEntryGuard(t *testing.T) {
 				o := installFaults(t, s)
 				ctx, expected := context.Background(), uint64(17)
 				code, want := "busy", ResultV1{}
+				var original *ErrorV1
 				if state == "busy" {
-					s.mu.Lock()
-					defer s.mu.Unlock()
+					_ = holdMutex(t, s)
 				}
 				if state == "closed" || state == "closed_latched" {
 					if state == "closed_latched" {
-						o.add(faultAt{"sync:A", 1, errors.New("durability"), false})
-						r, err := s.PersistIntentV1(ctx, 17, replacement(), nil)
-						wantLocal(t, r, err, "persist_intent", "unresolved", ResultV1{3, 0, true})
+						_ = latchByFailedSync(t, s, o)
 					}
 					require(t, s.CloseV1())
 					code = "closed"
@@ -291,11 +299,7 @@ func TestEveryMutatorEntryGuard(t *testing.T) {
 					expected, code, want = 16, "stale", ResultV1{1, 17, false}
 				}
 				if state == "unresolved" {
-					o.add(faultAt{"sync:A", 1, errors.New("durability"), false})
-					_, err := s.PersistIntentV1(ctx, 17, replacement(), nil)
-					if err == nil {
-						t.Fatal("actual poisoned crossing was not reached")
-					}
+					original = latchByFailedSync(t, s, o)
 					code, want = "unresolved", ResultV1{3, 0, true}
 				}
 				before := diskBytes(t, dir)
@@ -311,6 +315,9 @@ func TestEveryMutatorEntryGuard(t *testing.T) {
 				e := wantLocal(t, r, err, operation, code, want)
 				if state == "canceled" && !errors.Is(e, context.Canceled) {
 					t.Fatal("entry cancellation Cause was replaced")
+				}
+				if original != nil && !sameError(e.Cause, original) {
+					t.Fatalf("%s replaced the original error by %v", operation, e.Cause)
 				}
 				if !bytes.Equal(before, diskBytes(t, dir)) || len(o.events) != n {
 					t.Fatal("entry guard mutated durable bytes")
@@ -331,7 +338,7 @@ func TestIndependentStaticPayloadPriority(t *testing.T) {
 			i, ref, old := replacement(), reference(), originalPair()
 			var r ResultV1
 			var err error
-			s.mu.Lock()
+			release := holdMutex(t, s)
 			switch kind {
 			case "persist_shape":
 				i.ID = [32]byte{}
@@ -356,7 +363,7 @@ func TestIndependentStaticPayloadPriority(t *testing.T) {
 			case "end_p":
 				r, err = s.EndH1V1(ctx, 17, i.ID, nil)
 			}
-			s.mu.Unlock()
+			release()
 			var e *ErrorV1
 			if r != (ResultV1{}) || !errors.As(err, &e) || e.Code != "refused" || errors.Is(err, context.Canceled) {
 				t.Fatal("one-field static refusal lost precedence over cancellation/held owner")

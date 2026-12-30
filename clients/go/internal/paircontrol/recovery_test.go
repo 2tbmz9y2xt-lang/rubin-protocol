@@ -291,7 +291,7 @@ func terminalPolicy(t *testing.T, p *policycontrol.Store, i IntentV1, kind strin
 }
 
 func TestTerminalH1Bookkeeping(t *testing.T) {
-	for _, kind := range []string{"live", "live_advanced", "blocked", "blocked_advanced", "blocked_not_later", "success", "observed_later", "manual_later", "manual_blocked", "manual_same_epoch", "manual_same_id", "manual_same_d", "manual_short_owner", "manual_future_epoch", "manual_bad_old", "manual_bad_destination", "manual_absolute_destination", "blocked_changed_diagnosis", "rollback", "nil_not_later", "stale_outer", "precommit", "unknown"} {
+	for _, kind := range []string{"live", "live_advanced", "blocked", "blocked_advanced", "blocked_not_later", "success", "observed_later", "manual_later", "manual_blocked", "manual_same_epoch", "manual_same_id", "manual_same_d", "manual_short_owner", "manual_future_epoch", "manual_bad_old", "manual_bad_destination", "manual_absolute_destination", "blocked_changed_diagnosis", "rollback", "nil_not_later", "stale_outer", "precommit", "unknown", "postcommit"} {
 		t.Run(kind, func(t *testing.T) {
 			p, i := h1Policy(t)
 			v := selected()
@@ -341,12 +341,10 @@ func TestTerminalH1Bookkeeping(t *testing.T) {
 			if kind == "stale_outer" {
 				expected = 18
 			}
-			if kind == "precommit" {
-				installFaults(t, s, faultAt{"modify:A", 1, errors.New("open"), false})
+			if event := map[string]string{"precommit": "modify:A", "unknown": "sync:A", "postcommit": "finish:B"}[kind]; event != "" {
+				o = installFaults(t, s, faultAt{event, 1, errors.New("file fault"), false})
 			}
-			if kind == "unknown" {
-				installFaults(t, s, faultAt{"sync:A", 1, errors.New("sync"), false})
-			}
+			var latched *ErrorV1
 			r, err = s.EndH1V1(context.Background(), expected, i.ID, p)
 			switch kind {
 			case "live", "live_advanced":
@@ -361,7 +359,9 @@ func TestTerminalH1Bookkeeping(t *testing.T) {
 			case "precommit":
 				wantLocal(t, r, err, "end_h1", "precommit", ResultV1{1, 19, false})
 			case "unknown":
-				wantLocal(t, r, err, "end_h1", "unresolved", ResultV1{3, 0, true})
+				latched = wantLocal(t, r, err, "end_h1", "unresolved", ResultV1{3, 0, true})
+			case "postcommit":
+				latched = wantLocal(t, r, err, "end_h1", "postcommit_new", ResultV1{2, 20, true})
 			default:
 				wantResult(t, r, err, ResultV1{2, 20, false}, "terminal bookkeeping result")
 				v.Sequence, v.Intent = 20, nil
@@ -371,15 +371,19 @@ func TestTerminalH1Bookkeeping(t *testing.T) {
 			if !reflect.DeepEqual(beforeP, afterP) {
 				t.Fatal("EndH1 overwrote current P/new owner")
 			}
-			if kind != "unknown" {
+			if latched == nil {
 				if r.Truth == 1 && !bytes.Equal(before, diskBytes(t, dir)) {
 					t.Fatal("OLD changed complete bookkeeping")
 				}
 				wantRecord(t, s, v)
 			} else {
-				retired := recordFile(42, v)
+				old, backup := v, recordFile(42, v)
 				v.Sequence, v.Intent = 20, nil
-				wantFiles(t, dir, recordFile(43, v), retired)
+				if r.Truth == 2 {
+					backup = recordFile(43, v)
+				}
+				checkBlockedNext(t, s, o, latched, r, old, v)
+				wantFiles(t, dir, recordFile(43, v), backup)
 			}
 			require(t, s.CloseV1())
 			s, err = OpenV1(dir, identity())
@@ -674,7 +678,7 @@ func (*outerNilError) Error() string { return "typed nil filesystem cause" }
 func TestEnteredPCallbackRetainsOuterDisposition(t *testing.T) {
 	var typedNil *outerNilError
 	for _, cause := range []error{policycontrol.ErrBusy, fmt.Errorf("filesystem: %w", policycontrol.ErrUnresolved), typedNil} {
-		for _, event := range []string{"modify:A", "finish:B", "ack"} {
+		for _, event := range []string{"modify:A", "sync:A", "finish:B", "ack"} {
 			t.Run(event+fmt.Sprintf("/%T", cause), func(t *testing.T) {
 				p, i := h1Policy(t)
 				s, _ := existing(t, selected())
@@ -684,7 +688,7 @@ func TestEnteredPCallbackRetainsOuterDisposition(t *testing.T) {
 				if event == "finish:B" {
 					want, code = ResultV1{2, 18, true}, "postcommit_new"
 				}
-				if event == "ack" {
+				if event == "sync:A" || event == "ack" {
 					want, code = ResultV1{3, 0, true}, "unresolved"
 				}
 				e := wantLocal(t, r, err, "persist_intent", code, want)
@@ -692,6 +696,15 @@ func TestEnteredPCallbackRetainsOuterDisposition(t *testing.T) {
 				wantConsumed(t, o)
 				if o.count("modify:A") != 1 {
 					t.Fatal("actual callback was not entered")
+				}
+				if event == "ack" {
+					r, err = s.RecoverV1()
+					wantCauses(t, wantLocal(t, r, err, "recover", "postcommit_new", ResultV1{2, 18, true}), e)
+				}
+				if event != "modify:A" {
+					next := selected()
+					next.Sequence, next.Intent = 18, &i
+					checkBlockedNext(t, s, o, e, r, selected(), next)
 				}
 				tx, err := p.Begin()
 				require(t, err)
@@ -807,7 +820,7 @@ func TestRecoveryRetainsActualPhysicalWriter(t *testing.T) {
 	s, dir := existing(t, selected())
 	o := installFaults(t, s, faultAt{"ack", 1, errors.New("ack"), false})
 	r, err := s.PersistIntentV1(context.Background(), 17, replacement(), nil)
-	wantLocal(t, r, err, "persist_intent", "unresolved", ResultV1{3, 0, true})
+	original := wantLocal(t, r, err, "persist_intent", "unresolved", ResultV1{3, 0, true})
 	o.block, o.entered, o.resume = "open:A", make(chan struct{}), make(chan struct{})
 	done := make(chan struct{})
 	var recovered ResultV1
@@ -820,6 +833,7 @@ func TestRecoveryRetainsActualPhysicalWriter(t *testing.T) {
 		close(o.resume)
 		await(t, done)
 		wantLocal(t, recovered, recoveryError, "recover", "postcommit_new", ResultV1{2, 18, true})
+		checkBlockedNext(t, s, o, original, recovered, selected(), intended())
 	}()
 	await(t, o.entered)
 	fresh, err := OpenV1(dir, identity())

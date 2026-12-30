@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/policycontrol"
 )
 
 const (
@@ -483,6 +485,7 @@ func recordRefusals() []refusalRow {
 		{"one_generation_one_sequence", old, recordFile(40, otherPair(selected())), nil, "integrity", errShapeV1},
 		{"generation_zero_beside_absent", recordFile(0, selected()), nil, nil, "integrity", errShapeV1},
 		{"backup_newer", old, next, nil, "integrity", errShapeV1},
+		{"backup_newer_same_record", old, recordFile(41, selected()), nil, "integrity", errShapeV1},
 		{"undecoded_backup", damaged, undecoded, nil, "integrity", errShapeV1},
 		{"undecoded_working", undecoded, old, nil, "integrity", errShapeV1},
 		{"undecoded_at_length_limit", controlFile(40, make([]byte, 16384)), old, nil, "integrity", errShapeV1},
@@ -871,7 +874,8 @@ func testTornBackupViewedEqual(t *testing.T) {
 	wantRecord(t, s, intended())
 	o.add(faultAt{"write:A", 1, stop, true})
 	r, err := s.RetireV1(context.Background(), 18, replacement().ID, reference(), nil)
-	_ = wantLocal(t, r, err, "retire", "unresolved", ResultV1{3, 0, true})
+	e := wantLocal(t, r, err, "retire", "unresolved", ResultV1{3, 0, true})
+	checkBlockedNext(t, s, o, e, r, intended(), retired())
 	require(t, s.CloseV1())
 	wantFiles(t, dir, torn(recordFile(42, retired()), next), next)
 	place(t, dir, leafB, o.durableOr("B", torn(next, old)))
@@ -967,6 +971,9 @@ func TestLastGeneration(t *testing.T) {
 		s, o := openLast(t, selected())
 		r, err := s.PersistIntentV1(context.Background(), 17, intent, p)
 		wantLimitRefusal(t, s, o, selected(), "persist_intent", r, err, errGenerationV1)
+		if errors.Is(err, policycontrol.ErrClosed) {
+			t.Fatalf("the exhausted generation reports the closed policy: %v", err)
+		}
 	})
 	t.Run("first_selection", func(t *testing.T) {
 		v := unselected(identity())
