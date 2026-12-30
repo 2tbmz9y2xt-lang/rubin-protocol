@@ -38,13 +38,14 @@ const (
 )
 
 type (
-	// admissionWorld is a stored world with the name of its shape, or ordinary for PRUNED without a replacement. Its authority holds the bytes at key 0x02.
+	// admissionWorld is a stored world with a form of its requests. Its name is that of the stored shape, ordinary for PRUNED without a replacement, or the
+	// one that archived gives. Its authority holds the bytes at key 0x02.
 	admissionWorld struct {
 		*historyTestWorld
 		name    string
-		archive bool // the original of a request has the profile ARCHIVE, whatever is stored
+		archive bool // the original of a request has the profile ARCHIVE
 	}
-	// admissionTokenList holds the tokens of a request, which are compared with ==.
+	// admissionTokenList holds the tokens of a request, which sameAdmissionToken compares.
 	admissionTokenList []any
 	// admissionNil, admissionNilFunc, admissionNilMap and admissionNilList are contexts, sources and errors of four nilable kinds that are no pointer.
 	// Their nil values answer like a live one. Two nil values of one of the last three types cannot be compared with ==.
@@ -178,6 +179,7 @@ func newAdmissionWorld(t *testing.T, shape completeShape, tag byte) *admissionWo
 	if !w.intent.Replacement && w.intent.Profile == mdbx.StorageProfilePrunedV1 {
 		w.name = "ordinary"
 	}
+	w.archive = w.intent.Profile == mdbx.StorageProfileArchiveV1
 	w.old = w.captureOld(t)
 	readCompleteRows(t, w.historyTestWorld, func(get func(int, []byte) ([]byte, bool), _ *mdbx.Reader) {
 		raw, present := get(0, []byte{2})
@@ -1570,10 +1572,11 @@ func admissionOuterRows() []admissionRow {
 
 // TestImageCompleteAdmissionChange ends an overtaken attempt before the conditions of later steps.
 func TestImageCompleteAdmissionChange(t *testing.T) {
+	const unfinished = "_with_unfinished_entry"
 	overtaken := func(q *ImageCompleteRequestV1) { q.Current, q.Overtaken = false, true }
 	ordinary, economy, retained, archives := newAdmissionWorlds(t, 0xa9)
 	for _, w := range append(archives, ordinary, economy, retained) {
-		rows := []admissionRow{{"", overtaken}, {"_with_unfinished_entry", func(q *ImageCompleteRequestV1) { overtaken(q); admissionUnfinished(q) }}}
+		rows := []admissionRow{{"", overtaken}, {unfinished, overtaken}}
 		if w.intent.Replacement {
 			rows = append(rows, []admissionRow{
 				{"_damaged_bytes", func(q *ImageCompleteRequestV1) { overtaken(q); q.Outer.Raw = q.Outer.Raw[:463] }},
@@ -1589,6 +1592,9 @@ func TestImageCompleteAdmissionChange(t *testing.T) {
 		}
 		for _, row := range rows {
 			tc := admissionCase{name: w.name + row.name, change: row.change, category: testOutcomeStalePlan, cause: outcomeExpectSameErr(errImageCompleteOvertaken), calls: admissionRead}
+			if row.name == unfinished {
+				tc.item = admissionUnfinished
+			}
 			w.check(t, tc, admissionConditions(admissionOvertaken)...)
 		}
 	}
@@ -1978,7 +1984,7 @@ func TestImageCompleteAdmissionOldPair(t *testing.T) {
 	}
 }
 
-// oldPairCases combines modes, forms of entry and duties of a request on w with unions of which both or one hold an old pair.
+// oldPairCases combines modes, forms of entry and duties of a request on w with unions that hold an old pair or not.
 func (w *admissionWorld) oldPairCases() (cases []admissionCase) {
 	keep := func(q *ImageCompleteRequestV1) {}
 	modes := []admissionRow{{"", keep}}
@@ -1993,7 +1999,7 @@ func (w *admissionWorld) oldPairCases() (cases []admissionCase) {
 		}}} {
 			for _, duties := range []admissionRow{{"no_duty", keep}, {"duties", admissionThreeDuties}} {
 				item := func(q *ImageCompleteRequestV1) { mode.change(q); entry.change(q); duties.change(q) }
-				for _, without := range []string{"none", "retained", "physical"} {
+				for _, without := range []string{"none", "retained", "physical", "both"} {
 					tc := admissionCase{name: mode.name + entry.name + "/" + duties.name + "/without_" + without}
 					if w.intent.ReplacementMode == ImageReplacementRetainedOldV1 && without != "none" {
 						tc = admissionNoRoom(tc.name, nil)
@@ -2007,13 +2013,13 @@ func (w *admissionWorld) oldPairCases() (cases []admissionCase) {
 	return cases
 }
 
-// admissionOldPairs gives both unions an old pair, except the one named without, and makes them fit exactly.
+// admissionOldPairs gives a union an old pair unless without is its name or both, and makes the unions fit exactly.
 func admissionOldPairs(without string) func(*ImageCompleteRequestV1) {
 	return func(q *ImageCompleteRequestV1) {
 		for _, union := range admissionUnions() {
 			of := union.of(q)
 			needs := slices.DeleteFunc(of.Needs, func(need ImageCompleteRoomNeedV1) bool { return need.Old })
-			if union.name != without {
+			if without != union.name && without != "both" {
 				needs = append(needs, ImageCompleteRoomNeedV1{Identity: admissionOldPair, Bytes: admissionOldPhysical, Old: true})
 			}
 			*of = admissionUnion(needs)
@@ -2079,6 +2085,9 @@ func TestImageCompleteAdmissionRetained(t *testing.T) {
 			w := newAdmissionWorld(t, row.shape, 0xb0+byte(i))
 			w.check(t, admissionCase{name: "exact", change: available(row.exact)})
 			w.check(t, admissionNoRoom("short", available(row.short)))
+			if w.archive {
+				w.check(t, admissionNoRoom("short_physical", func(q *ImageCompleteRequestV1) { q.Room.Proof.Physical.Available-- }))
+			}
 		})
 	}
 }
