@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/policycontrol"
@@ -451,6 +452,7 @@ func classifiedRecoverRows() []recoverRow {
 func refusedRecoverRows() []recoverRow {
 	next, unknown := recordFile(41, intended()), ResultV1{3, 0, true}
 	fault := errors.New("file fault")
+	denied, failed := fmt.Errorf("refused opening: %w", syscall.EPERM), fmt.Errorf("failed opening: %w", syscall.EIO)
 	var rows []recoverRow
 	for _, refused := range []struct {
 		name, verb string
@@ -458,6 +460,11 @@ func refusedRecoverRows() []recoverRow {
 		code       string
 		cause      error
 	}{
+		{"denied_one_byte", "open:", []byte{0}, "unreadable", denied},
+		{"denied_directory", "open:", "directory", "unreadable", denied},
+		{"denied_fifo", "open:", "fifo", "unreadable", denied},
+		{"denied_absent", "open:", nil, "unreadable", denied},
+		{"failed_empty", "open:", []byte{}, "unreadable", failed},
 		{"longer", "", append(bytes.Clone(next), 0), "integrity", errShapeV1},
 		{"damaged", "", changed(next, 17), "integrity", errShapeV1},
 		{"zero_length", "", []byte{}, "integrity", errShapeV1},
@@ -472,18 +479,21 @@ func refusedRecoverRows() []recoverRow {
 	} {
 		a, b := recoverRow{"working_" + refused.name, refused.state, next, nil, refused.code, unknown, refused.cause}, recoverRow{"backup_" + refused.name, next, refused.state, nil, refused.code, unknown, refused.cause}
 		if refused.verb != "" {
-			a.faults, b.faults = []faultAt{{refused.verb + "A", 1, fault, false}}, []faultAt{{refused.verb + "B", 1, fault, false}}
+			a.faults, b.faults = []faultAt{{refused.verb + "A", 1, refused.cause, false}}, []faultAt{{refused.verb + "B", 1, refused.cause, false}}
 		}
 		rows = append(rows, a, b)
 	}
-	return append(rows, twoRefusalRecoverRows()...)
+	return append(rows, blankAndTwoRefusalRows()...)
 }
 
-// twoRefusalRecoverRows refuses both files with different causes. Those of the working file count.
-func twoRefusalRecoverRows() []recoverRow {
+// blankAndTwoRefusalRows denies the opening of an empty file, which counts as a blank one, or refuses
+// both files with different causes, where those of the working file count.
+func blankAndTwoRefusalRows() []recoverRow {
 	next, unknown := recordFile(41, intended()), ResultV1{3, 0, true}
 	damaged, first, second := changed(next, 17), errors.New("working fault"), errors.New("backup fault")
 	return []recoverRow{
+		{"working_denied_empty", []byte{}, next, []faultAt{{"open:A", 1, syscall.EACCES, false}}, "integrity", unknown, errShapeV1},
+		{"backup_denied_empty", next, []byte{}, []faultAt{{"open:B", 1, syscall.EACCES, false}}, "integrity", unknown, errShapeV1},
 		{"working_damaged_backup_failed_read", damaged, next, []faultAt{{"read:B", 1, second, false}}, "integrity", unknown, errShapeV1},
 		{"working_absent_backup_damaged", nil, damaged, nil, "missing", unknown, os.ErrNotExist},
 		{"both_failed_reads", next, next, []faultAt{{"read:A", 1, first, false}, {"read:B", 1, second, false}}, "unreadable", unknown, first},

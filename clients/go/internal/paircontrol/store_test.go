@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -276,23 +277,28 @@ func TestCreateReplacesFilesWithoutRecord(t *testing.T) {
 	}
 	first := recordFile(40, record)
 	damaged, empty, zero := changed(first, 0), controlFile(0, nil), []byte{}
+	denied := func(leaf string) []faultAt { return []faultAt{{"open:" + leaf, 1, syscall.EACCES, false}} }
 	for _, row := range []struct {
 		name         string
 		a, b         any
 		reads, clear string
+		faults       []faultAt
 	}{
-		{"empty_directory", nil, nil, "open:A open:B", ""},
-		{"both_zero_length", zero, zero, readA + " " + readB, "remove:A remove:B"},
-		{"damaged_beside_empty_frame", damaged, empty, readA + " " + readB, "remove:A remove:B"},
-		{"both_damaged", damaged, damaged, readA + " " + readB, "remove:A remove:B"},
-		{"damaged_working", damaged, nil, readA + " open:B", "remove:A"},
-		{"damaged_backup", nil, damaged, "open:A " + readB, "remove:B"},
-		{"zero_length_working", zero, nil, readA + " open:B", "remove:A"},
-		{"zero_length_backup", nil, zero, "open:A " + readB, "remove:B"},
+		{"empty_directory", nil, nil, "open:A open:B", "", nil},
+		{"both_zero_length", zero, zero, readA + " " + readB, "remove:A remove:B", nil},
+		{"damaged_beside_empty_frame", damaged, empty, readA + " " + readB, "remove:A remove:B", nil},
+		{"both_damaged", damaged, damaged, readA + " " + readB, "remove:A remove:B", nil},
+		{"damaged_working", damaged, nil, readA + " open:B", "remove:A", nil},
+		{"damaged_backup", nil, damaged, "open:A " + readB, "remove:B", nil},
+		{"zero_length_working", zero, nil, readA + " open:B", "remove:A", nil},
+		{"zero_length_backup", nil, zero, "open:A " + readB, "remove:B", nil},
+		{"both_denied_empty", zero, zero, "open:A open:B", "remove:A remove:B", append(denied("A"), denied("B")...)},
+		{"denied_empty_working", zero, nil, "open:A open:B", "remove:A", denied("A")},
+		{"denied_empty_backup", nil, zero, "open:A open:B", "remove:B", denied("B")},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			dir := installation(t, row.a, row.b)
-			s, o, err := createWith(t, dir, identity())
+			s, o, err := createWith(t, dir, identity(), row.faults...)
 			require(t, err)
 			wantSteps(t, o, "open:dir close:dir", row.reads, row.clear, firstRecord)
 			want := recordFile(1, record)
@@ -354,7 +360,7 @@ func createRefusals() []refusalRow {
 		special.a, special.b = withoutRecord(special.a), withoutRecord(special.b)
 		rows = append(rows, special)
 	}
-	return append(rows, failedStatRefusals()...)
+	return slices.Concat(rows, failedStatRefusals(), refusedOpeningRows())
 }
 
 // withoutRecord keeps a special file and drops a regular one.
@@ -512,15 +518,73 @@ func TestCreatedFilesIgnoreUmask(t *testing.T) {
 				require(t, err)
 				releaseAtEnd(t, s)
 				require(t, s.CloseV1())
-				for _, leaf := range []string{leafA, leafB} {
-					info, err := os.Stat(filepath.Join(dir, leaf))
-					require(t, err)
-					if info.Mode() != 0o600 {
-						t.Fatalf("%s has mode %v", leaf, info.Mode())
-					}
-				}
+				wantOwnerMode(t, dir)
 				wantNextOpen(t, dir, want, generation)
 			})
+		}
+	}
+}
+
+// TestInterruptedCreationUnderUmask leaves an empty file whose owner may not read it, by a real umask
+// and a failed change of the mode. The next constructor runs under the same umask. A privileged user
+// can open the file and gets the same result.
+func TestInterruptedCreationUnderUmask(t *testing.T) {
+	old := recordFile(40, selected())
+	for _, row := range []struct {
+		name, leaf string
+		a, b       any
+		creating   bool
+		want       RecordV1
+		generation uint64
+	}{
+		{"create", "A", nil, nil, true, unselected(identity()), 1},
+		{"repair_working", "A", nil, old, false, selected(), 41},
+		{"repair_backup", "B", old, nil, false, selected(), 40},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			dir := installation(t, row.a, row.b)
+			s, err := withUmask(0o400, func() (*Store, error) {
+				s, _, err := constructWith(t, dir, row.creating, faultAt{event: "chmod:" + row.leaf, nth: 1})
+				return s, err
+			})
+			call, code := "open", "unreadable"
+			if row.creating {
+				call, code = "create", "precommit"
+			}
+			_ = wantNilStore(t, s, err, call, code)
+			info, err := os.Stat(filepath.Join(dir, map[string]string{"A": leafA, "B": leafB}[row.leaf]))
+			require(t, err)
+			if info.Mode() != 0o200 || info.Size() != 0 {
+				t.Fatalf("interrupted creation left mode %v and %d bytes", info.Mode(), info.Size())
+			}
+			s, err = withUmask(0o400, func() (*Store, error) {
+				s, _, err := constructWith(t, dir, row.creating)
+				return s, err
+			})
+			require(t, err)
+			require(t, s.CloseV1())
+			wantOwnerMode(t, dir)
+			wantNextOpen(t, dir, row.want, row.generation)
+		})
+	}
+}
+
+func constructWith(t *testing.T, dir string, creating bool, faults ...faultAt) (*Store, *observedFS, error) {
+	t.Helper()
+	if creating {
+		return createWith(t, dir, identity(), faults...)
+	}
+	return openWith(t, dir, faults...)
+}
+
+// wantOwnerMode requires mode 0600 for both control files.
+func wantOwnerMode(t *testing.T, dir string) {
+	t.Helper()
+	for _, leaf := range []string{leafA, leafB} {
+		info, err := os.Stat(filepath.Join(dir, leaf))
+		require(t, err)
+		if info.Mode() != 0o600 {
+			t.Fatalf("%s has mode %v", leaf, info.Mode())
 		}
 	}
 }

@@ -278,7 +278,7 @@ func (l *leafV1) holdsV1() bool { return len(l.image) != 0 }
 // missingV1 reports an absent name.
 func (l *leafV1) missingV1() bool { return l.absent != nil }
 
-// blankV1 reports an absent name or a file without a nonzero byte.
+// blankV1 reports an absent name, an empty file or a file without a nonzero byte.
 func (l *leafV1) blankV1() bool { return zeroV1(l.file) }
 
 // foreignV1 reports a record of another installation.
@@ -300,12 +300,16 @@ func (s *Store) readPairV1(op string) (a, b leafV1, failure *ErrorV1) {
 }
 
 // readLeafV1 consumes one no-follow regular file up to one byte past the exact size. An absent
-// name is reported in the leaf and is no error.
+// name is reported in the leaf and is no error. An empty file that its owner may not open is blank:
+// its creation ended before its mode was set.
 func (s *Store) readLeafV1(name string) (leafV1, error) {
 	l := leafV1{name: name}
 	f, err := s.ops.open(filepath.Join(s.dir, name), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if errors.Is(err, fs.ErrNotExist) {
 		l.absent = err
+		return l, nil
+	}
+	if errors.Is(err, fs.ErrPermission) && s.emptyLeafV1(name) {
 		return l, nil
 	}
 	if err != nil {
@@ -323,6 +327,12 @@ func (s *Store) readLeafV1(name string) (leafV1, error) {
 		l.malformed = err != nil
 	}
 	return l, nil
+}
+
+// emptyLeafV1 reports a regular file of zero length under the name itself, without following a link.
+func (s *Store) emptyLeafV1(name string) bool {
+	info, err := os.Lstat(filepath.Join(s.dir, name))
+	return err == nil && info.Mode().IsRegular() && info.Size() == 0
 }
 
 // readFileV1 checks the type before the first read and bounds the bytes that it keeps.

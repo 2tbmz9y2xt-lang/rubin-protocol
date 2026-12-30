@@ -118,6 +118,10 @@ func place(t *testing.T, dir, leaf string, state any) {
 			target := filepath.Join(t.TempDir(), "target")
 			require(t, os.WriteFile(target, recordFile(40, selected()), 0o600))
 			require(t, os.Symlink(target, path))
+		case "symlink_to_empty":
+			target := filepath.Join(t.TempDir(), "target")
+			require(t, os.WriteFile(target, nil, 0o600))
+			require(t, os.Symlink(target, path))
 		case "directory":
 			require(t, os.Mkdir(path, 0o700))
 		case "fifo":
@@ -554,6 +558,60 @@ func failedStatRefusals() []refusalRow {
 	}
 }
 
+// refusedOpeningRows refuses the opening of one name beside a valid record. A refused permission
+// counts only for an empty regular file, and another error for none.
+func refusedOpeningRows() []refusalRow {
+	old := recordFile(40, selected())
+	denied, failed := fmt.Errorf("refused opening: %w", syscall.EACCES), fmt.Errorf("failed opening: %w", syscall.EIO)
+	var rows []refusalRow
+	for _, row := range []struct {
+		name  string
+		state any
+		err   error
+	}{
+		{"denied_one_byte", []byte{0}, denied},
+		{"denied_record", old, denied},
+		{"denied_directory", "directory", denied},
+		{"denied_fifo", "fifo", denied},
+		{"denied_symlink", "symlink_to_empty", denied},
+		{"denied_absent", nil, denied},
+		{"failed_empty", []byte{}, failed},
+	} {
+		rows = append(rows,
+			refusalRow{"working_" + row.name, row.state, old, []faultAt{{"open:A", 1, row.err, false}}, "unreadable", row.err},
+			refusalRow{"backup_" + row.name, old, row.state, []faultAt{{"open:B", 1, row.err, false}}, "unreadable", row.err})
+	}
+	return rows
+}
+
+// TestOpenRemakesDeniedEmptyFile refuses the opening of an empty file for lack of permission. The
+// open makes its name anew without a read of it.
+func TestOpenRemakesDeniedEmptyFile(t *testing.T) {
+	old := recordFile(40, selected())
+	for _, denied := range []syscall.Errno{syscall.EACCES, syscall.EPERM} {
+		for _, row := range []struct {
+			name       string
+			a, b       []byte
+			event      string
+			steps      string
+			generation uint64
+		}{
+			{"working", []byte{}, old, "open:A", "open:A " + readB + " remove:A " + makeA + " " + writeA + " " + writeB, 41},
+			{"backup", old, []byte{}, "open:B", readA + " open:B remove:B " + makeB + " " + writeB, 40},
+		} {
+			t.Run(fmt.Sprintf("%s/errno_%d", row.name, int(denied)), func(t *testing.T) {
+				dir := installation(t, row.a, row.b)
+				s, o, err := openWith(t, dir, faultAt{row.event, 1, denied, false})
+				require(t, err)
+				wantSteps(t, o, row.steps)
+				wantFiles(t, dir, recordFile(row.generation, selected()), recordFile(row.generation, selected()))
+				wantNextChange(t, s, selected(), row.generation)
+				require(t, s.CloseV1())
+			})
+		}
+	}
+}
+
 func missingRecordRefusals() []refusalRow {
 	old := recordFile(40, selected())
 	damaged, empty, zero := changed(old, 17), controlFile(0, nil), []byte{}
@@ -627,7 +685,7 @@ func wantOneCause(t *testing.T, e *ErrorV1, want error) {
 }
 
 func TestOpenRefusesWithoutEffect(t *testing.T) {
-	for _, row := range slices.Concat(recordRefusals(), otherIdentityRefusals(), orderedRefusals(), failedStatRefusals(), missingRecordRefusals(), specialFileRefusals()) {
+	for _, row := range slices.Concat(recordRefusals(), otherIdentityRefusals(), orderedRefusals(), failedStatRefusals(), refusedOpeningRows(), missingRecordRefusals(), specialFileRefusals()) {
 		t.Run(row.name, func(t *testing.T) {
 			dir := installation(t, row.a, row.b)
 			before := diskBytes(t, dir)
