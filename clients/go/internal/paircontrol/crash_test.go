@@ -21,7 +21,7 @@ import (
 )
 
 // faultAt fails the nth event of one name. A write with after set reports the error once its first
-// 8,192 bytes have reached the file.
+// 8,192 bytes have reached the file. A write fault without an error returns 0 and no error.
 type faultAt struct {
 	event string
 	nth   int
@@ -31,8 +31,8 @@ type faultAt struct {
 
 // observedFS names a call by its kind and leaf. An open is open, create or modify, and the close
 // of such a file is close, created or finish. A creation without O_EXCL is named shared. A fault
-// named stat makes the opens for reading of its leaf return an ended file, one named chmod the
-// creations.
+// named stat makes the nth open for reading of its leaf return an ended file, one named chmod the
+// nth creation.
 type observedFS struct {
 	dir             string
 	faults          []faultAt
@@ -44,7 +44,6 @@ type observedFS struct {
 	readBytes       int
 	releases        int
 	partial         bool
-	zero            bool
 	block           string
 	entered, resume chan struct{}
 }
@@ -131,7 +130,8 @@ func (o *observedFS) open(path string, flags int, mode fs.FileMode) (*os.File, e
 		return f, err
 	}
 	ending := map[string]string{"open:": "stat:", "create:": "chmod:"}[opening] + o.leaf(path)
-	ended := slices.ContainsFunc(o.faults, func(f faultAt) bool { return f.event == ending })
+	nth := o.count(opening + o.leaf(path))
+	ended := slices.ContainsFunc(o.faults, func(f faultAt) bool { return f.event == ending && f.nth == nth })
 	if ended {
 		err = f.Close()
 	}
@@ -147,7 +147,7 @@ func (o *observedFS) write(f *os.File, b []byte) (int, error) {
 		return n, errors.Join(err, writeErr)
 	case err != nil:
 		return 0, err
-	case o.zero:
+	case hit.event != "":
 		return 0, nil
 	case o.partial:
 		b = b[:min(len(b), 1000)]
@@ -510,7 +510,7 @@ func TestConstructorCleanupCauseProducts(t *testing.T) {
 // modeFaults fails the mode of a created file, its close and the release.
 func modeFaults(leaf string) (faults []faultAt, closing, release error) {
 	closing, release = errors.New("close"), errors.New("release")
-	return []faultAt{{event: "chmod:" + leaf}, {"created:" + leaf, 1, closing, false}, {"release", 1, release, false}}, closing, release
+	return []faultAt{{event: "chmod:" + leaf, nth: 1}, {"created:" + leaf, 1, closing, false}, {"release", 1, release, false}}, closing, release
 }
 
 // wantModeCauses requires the failed mode of the ended file before the given causes.
@@ -647,8 +647,7 @@ func TestFullWriteAndRequiredOperationOrder(t *testing.T) {
 	})
 	t.Run("write_without_progress", func(t *testing.T) {
 		s, dir := existing(t, selected())
-		o := installFaults(t, s)
-		o.zero = true
+		o := installFaults(t, s, faultAt{event: "write:A", nth: 1})
 		r, err := s.PersistIntentV1(context.Background(), 17, replacement(), nil)
 		e := wantLocal(t, r, err, "persist_intent", "unresolved", ResultV1{3, 0, true})
 		wantCauses(t, e, io.ErrShortWrite)

@@ -389,14 +389,15 @@ func testCreateReadsWholeListing(t *testing.T) {
 	wantUnchanged(t, o, dir, before)
 }
 
-// testCreateListingFailure opens a regular file in place of the directory, so only its listing fails.
+// testCreateListingFailure opens a regular file at the first open of the directory, so only that
+// listing fails.
 func testCreateListingFailure(t *testing.T) {
 	dir, holder := directory(t), &Store{}
 	holder.dir = dir
 	o := installFaults(t, holder)
 	before, open := diskBytes(t, dir), holder.ops.open
 	holder.ops.open = func(path string, flags int, mode fs.FileMode) (*os.File, error) {
-		if path == dir {
+		if path == dir && o.count("shared:regular") == 0 {
 			path, flags = filepath.Join(t.TempDir(), "regular"), os.O_RDWR|os.O_CREATE
 		}
 		return open(path, flags, mode)

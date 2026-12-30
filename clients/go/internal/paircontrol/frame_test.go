@@ -188,10 +188,11 @@ func wantSteps(t *testing.T, o *observedFS, want ...string) {
 }
 
 // wantStepsFrom compares the call order after the first n events. Consecutive reads or writes of one
-// file count once, because their number is free. A repeated call of another kind stays visible.
+// file count once, because their number is free while each call makes progress. It does not show a
+// repeated call without progress. A repeated call of another kind stays visible.
 func wantStepsFrom(t *testing.T, o *observedFS, n int, want ...string) {
 	t.Helper()
-	got := slices.CompactFunc(slices.Clone(o.events[n:]), func(earlier, later string) bool {
+	got := slices.CompactFunc(slices.Clone(o.events[n:]), func(later, earlier string) bool {
 		return earlier == later && (strings.HasPrefix(later, "read:") || strings.HasPrefix(later, "write:"))
 	})
 	if !slices.Equal(got, stepList(want...)) {
@@ -472,8 +473,8 @@ func orderedRefusals() []refusalRow {
 func failedStatRefusals() []refusalRow {
 	old := recordFile(40, selected())
 	return []refusalRow{
-		{"working_stat", old, old, []faultAt{{event: "stat:A"}}, "unreadable", os.ErrClosed},
-		{"backup_stat", old, old, []faultAt{{event: "stat:B"}}, "unreadable", os.ErrClosed},
+		{"working_stat", old, old, []faultAt{{event: "stat:A", nth: 1}}, "unreadable", os.ErrClosed},
+		{"backup_stat", old, old, []faultAt{{event: "stat:B", nth: 1}}, "unreadable", os.ErrClosed},
 	}
 }
 
