@@ -17,7 +17,7 @@ var errImageCompleteOuterAbsent = errors.New("durable outer record of the replac
 type (
 	// ImageCompleteRequestV1 is the protected input of one IMAGE COMPLETE attempt (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 	// Its owners keep every fact current through last use. The caller holds the bytes of the request and of the copy that the admission makes of it
-	// on Account through last use. A nil pointer or an unset statement is a missing fact.
+	// on Account through last use. A nil pointer or an unset statement is a missing fact, unless the comment of the field or of its type says otherwise.
 	ImageCompleteRequestV1 struct {
 		// Input holds the account, attempt, opening configuration, database, Source, grant, history limits, expected original and terminal summary.
 		// Its Reader and OuterIntent are nil here. Its summary is given when AfterBaseSupply is.

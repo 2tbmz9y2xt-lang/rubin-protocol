@@ -75,10 +75,12 @@ var (
 
 	admissionAlone     = admissionLater{"alone", func(*admissionCall) {}}
 	admissionOvertaken = admissionLater{"before_lawful_change", func(c *admissionCall) { c.request.Current, c.request.Overtaken = false, true }}
-	admissionZeroBound = admissionLater{"before_zero_bound", func(c *admissionCall) { c.request.RecordBound = 0 }}
-	admissionCanceled  = admissionLater{"before_canceled_context", func(c *admissionCall) { c.run.end(context.Canceled) }}
-	admissionShort     = admissionLater{"before_short_physical", func(c *admissionCall) { c.request.Room.Proof.Physical.Available-- }}
-	admissionNoSpace   = admissionLater{"before_no_available_bytes", func(c *admissionCall) {
+	admissionZeroBound = admissionLater{"before_zero_bound", func(c *admissionCall) {
+		c.request.Input.Limits, c.request.WalkLimits, c.request.RecordBound = ImageCompleteHistoryLimitsV1{}, ImageSeedWalkLimitsV1{}, 0
+	}}
+	admissionCanceled = admissionLater{"before_canceled_context", func(c *admissionCall) { c.run.end(context.Canceled) }}
+	admissionShort    = admissionLater{"before_short_physical", func(c *admissionCall) { c.request.Room.Proof.Physical.Available-- }}
+	admissionNoSpace  = admissionLater{"before_no_available_bytes", func(c *admissionCall) {
 		c.request.Room.Proof.Retained.Available, c.request.Room.Proof.Physical.Available = 0, 0
 	}}
 )
@@ -163,7 +165,7 @@ func (w *admissionWorld) check(t *testing.T, tc admissionCase, later ...admissio
 	}
 }
 
-// attempt judges tc, repeats the call at once with a complete request and requires its admission, both in busy. The next native call must then find the
+// attempt judges tc, repeats the call at once with the request of its item alone and requires its admission, both in busy. The next native call must then find the
 // store and its rows unchanged and the owner without a charge.
 func (w *admissionWorld) attempt(t *testing.T, tc admissionCase, later admissionLater) {
 	t.Helper()
@@ -184,8 +186,8 @@ func (w *admissionWorld) attempt(t *testing.T, tc admissionCase, later admission
 		call.judge(w, tc, *facts)
 		r.heal()
 		r.hook, *r.grant = nil, r.alias
-		facts = w.call(t, r, account, nil).request
-		w.call(t, r, account, nil).judge(w, admissionCase{}, *facts)
+		facts = w.call(t, r, account, tc.item).request
+		w.call(t, r, account, tc.item).judge(w, admissionCase{}, *facts)
 	})
 	binding := outcomeBindingForWorld(w.historyTestWorld, uint64(9), admissionOwner, admissionScope, 7)
 	assertOutcomeNextNativeCall(t, w.historyTestWorld, binding, ImageCompleteOutcomeV1{StoreUsable: true})
@@ -194,7 +196,7 @@ func (w *admissionWorld) attempt(t *testing.T, tc admissionCase, later admission
 
 // busy runs run inside the planner of an update with the whole lane held. The running update makes the store refuse a read or an update of run, and the
 // held lane leaves no byte that run could reserve on account. A refusal shows only in the result of run. TestImageCompleteAdmissionNativeCalls sees the
-// methods that the file of the admission selects itself, not a call inside another function of the package.
+// methods of the store, the account and the context that the file of the admission selects itself, not a call inside another function of the package.
 func (w *admissionWorld) busy(t *testing.T, run func(*mdbx.OperationAccount)) {
 	t.Helper()
 	var held error
@@ -316,9 +318,11 @@ func assertAdmitted(t *testing.T, w *admissionWorld, admission *imageCompleteAdm
 
 func assertAdmissionRefused(t *testing.T, got ImageCompleteOutcomeV1, given ImageCompleteRequestV1, tc admissionCase) {
 	t.Helper()
-	if !validImageHistoryAttempt(given.Owner) { // == can panic on it
-		logicalMDBXAssert(t, reflect.DeepEqual(got.Owner, given.Owner), "owner = %v, want %v", got.Owner, given.Owner)
-		got.Owner, given.Owner = nil, nil
+	for _, token := range [][2]*any{{&got.Attempt, &given.Input.Attempt}, {&got.Owner, &given.Owner}} {
+		if !validImageHistoryAttempt(*token[1]) { // == can panic on it
+			logicalMDBXAssert(t, reflect.DeepEqual(*token[0], *token[1]), "attempt or owner = %v, want %v", *token[0], *token[1])
+			*token[0], *token[1] = nil, nil
+		}
 	}
 	binding := imageCompleteOutcomeBinding{attempt: given.Input.Attempt, owner: given.Owner, databaseID: given.Input.DatabaseID, scope: given.Scope}
 	want := outcomeBuildExpect(binding, 0, 0, tc.category, given.Store != nil)
@@ -464,6 +468,10 @@ func admissionLawfulForms() []admissionRow {
 			*q.Authority = mdbx.TreeAuthorityV1{Progress: mdbx.TreeProgressV1{Payload: payload}, SourceIntent: new(mdbx.TreeSourceIntentV1)}
 		}},
 		{"checkpoint_intent_of_other_database", func(q *ImageCompleteRequestV1) { q.Authority.Progress.Payload[admissionIntentAt+5] ^= 1 }},
+		{"checkpoint_intent_of_retained_old", func(q *ImageCompleteRequestV1) {
+			intent := q.Authority.Progress.Payload[admissionIntentAt:]
+			intent[1], intent[2] = 1, byte(ImageReplacementRetainedOldV1)
+		}},
 		{"proof_with_old_pair_of_ordinary_installation", func(q *ImageCompleteRequestV1) {
 			q.Room.Proof.Retained.Needs[0].Old, q.Room.Proof.Physical.Needs[0].Old = true, true
 		}},
@@ -479,15 +487,16 @@ func admissionLawfulForms() []admissionRow {
 	}
 }
 
-// TestImageCompleteAdmissionNativeCalls requires that the source of the admission selects one method of the store and the account, the kind of the account.
+// TestImageCompleteAdmissionNativeCalls requires that the source of the admission selects one method of the store, the account and the context, the kind of
+// the account.
 func TestImageCompleteAdmissionNativeCalls(t *testing.T) {
 	methods := map[string]bool{}
-	for _, owner := range []reflect.Type{reflect.TypeFor[*mdbx.Store](), reflect.TypeFor[*mdbx.OperationAccount]()} {
+	for _, owner := range []reflect.Type{reflect.TypeFor[*mdbx.Store](), reflect.TypeFor[*mdbx.OperationAccount](), reflect.TypeFor[context.Context]()} {
 		for i := range owner.NumMethod() {
 			methods[owner.Method(i).Name] = true
 		}
 	}
-	logicalMDBXAssert(t, methods["View"] && methods["UpdateImageV1"] && methods["WithReservation"], "methods of the store and the account = %v", methods)
+	logicalMDBXAssert(t, allImageChecks(methods["View"], methods["UpdateImageV1"], methods["WithReservation"], methods["Deadline"]), "methods of the store, the account and the context = %v", methods)
 	file, err := parser.ParseFile(token.NewFileSet(), "image_complete_admission_mdbx_cgo.go", nil, parser.SkipObjectResolution)
 	logicalMDBXAssert(t, err == nil, "parse the admission: %v", err)
 	var selected []string
@@ -496,7 +505,7 @@ func TestImageCompleteAdmissionNativeCalls(t *testing.T) {
 			selected = append(selected, use.Sel.Name)
 		}
 	}
-	logicalMDBXAssert(t, slices.Equal(selected, []string{"IsLaneOperationV1"}), "the admission selects %v of the store and the account", selected)
+	logicalMDBXAssert(t, slices.Equal(selected, []string{"IsLaneOperationV1"}), "the admission selects %v of the store, the account and the context", selected)
 }
 
 // TestImageCompleteAdmissionCallback admits the request as it was before the first callback of the source changed it. The ordinary request has a carrier,
@@ -571,9 +580,10 @@ func TestImageCompleteAdmissionArguments(t *testing.T) {
 	}{
 		{"descending", []ImageCompleteOwnershipDutyV1{admissionDuty(0x32, "archive"), admissionDuty(0x31, "archive")}},
 		{"zero_owner", []ImageCompleteOwnershipDutyV1{admissionDuty(0x31, 0)}},
+		{"owner_not_comparable", []ImageCompleteOwnershipDutyV1{admissionDuty(0x31, []byte{1})}},
 	} {
 		for _, row := range admissionDutyRows(lists.duties...) {
-			check(ordinary, admissionCase{name: "ordinary/" + row.name + "_duties_" + lists.name, item: row.change})
+			check(ordinary, admissionCase{name: "ordinary/" + row.name + "_duties_" + lists.name, change: row.change})
 		}
 	}
 	var noContext context.Context
@@ -605,6 +615,8 @@ func admissionNameRows() []admissionRow {
 			q.Room.Proof.ExpectedOriginal = *original
 		}},
 		{"no_attempt", func(q *ImageCompleteRequestV1) { q.Input.Attempt, q.Retention.Attempt = nil, nil }},
+		{"attempt_of_zero_value", func(q *ImageCompleteRequestV1) { q.Input.Attempt, q.Retention.Attempt = uint64(0), uint64(0) }},
+		{"attempt_not_comparable", func(q *ImageCompleteRequestV1) { q.Input.Attempt, q.Retention.Attempt = []byte{1}, []byte{1} }},
 		{"no_grant", func(q *ImageCompleteRequestV1) { q.Input.Grant = nil }},
 		{"grant_without_balance", func(q *ImageCompleteRequestV1) { q.Input.Grant = new(ImageCompleteHistoryGrantV1) }},
 		{"no_account", func(q *ImageCompleteRequestV1) { q.Input.Account = nil }},
@@ -703,6 +715,10 @@ func admissionModeRows() []admissionRow {
 			intent := &q.Input.ExpectedOriginal.Intent
 			intent.Replacement, intent.ReplacementMode = false, ImageReplacementNoneV1
 		}},
+		{"ordinary_mode_without_outer_record", func(q *ImageCompleteRequestV1) {
+			intent := &q.Input.ExpectedOriginal.Intent
+			intent.Replacement, intent.ReplacementMode, q.Outer = false, ImageReplacementNoneV1, nil
+		}},
 	}
 }
 
@@ -771,12 +787,12 @@ func TestImageCompleteAdmissionChange(t *testing.T) {
 // TestImageCompleteAdmissionOuterRecord judges the durable outer record of a replacement before the bounds, the poll and the storage room.
 func TestImageCompleteAdmissionOuterRecord(t *testing.T) {
 	w := newAdmissionWorld(t, completeEconomy, 0xab)
-	release, database := w.intent, w.intent
-	release.Context.ReleasePinDigest, database.DatabaseID = testHashByte(0x56), testHashByte(0x57)
+	release, database, mode := w.intent, w.intent, w.intent
+	release.Context.ReleasePinDigest, database.DatabaseID, mode.ReplacementMode = testHashByte(0x56), testHashByte(0x57), ImageReplacementRetainedOldV1
 	for _, row := range []struct {
 		name   string
 		record ImageSourceIntentV1
-	}{{"exact", w.intent}, {"other_release", release}, {"other_database", database}} {
+	}{{"exact", w.intent}, {"other_release", release}, {"other_database", database}, {"other_mode", mode}} {
 		w.check(t, admissionCase{name: row.name, record: &row.record, change: func(q *ImageCompleteRequestV1) { q.Outer.Raw = logicalMDBXMust(row.record.Encode()) }})
 	}
 	w.check(t, admissionCase{name: "found_beside_cause_and_result", change: func(q *ImageCompleteRequestV1) {
