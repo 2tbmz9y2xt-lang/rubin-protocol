@@ -403,10 +403,7 @@ func testCreateListingFailure(t *testing.T) {
 		return open(path, flags, mode)
 	}
 	s, err := startV1(dir, identity(), &NewInstallationProofV1{identity()}, holder.ops)
-	e := wantNilStore(t, s, err, "create", "unreadable")
-	if !errors.Is(e, syscall.ENOTDIR) {
-		t.Fatalf("listing cause %v", e.Cause)
-	}
+	wantOneCause(t, wantNilStore(t, s, err, "create", "unreadable"), syscall.ENOTDIR)
 	wantConsumed(t, o)
 	if !bytes.Equal(before, diskBytes(t, dir)) || o.releases != 1 {
 		t.Fatal("failed listing changed the directory or kept the lock")
@@ -416,14 +413,15 @@ func testCreateListingFailure(t *testing.T) {
 // TestConstructorOrderBeforeFiles breaks two rules at a time: the shape of the identity comes before
 // the proof, the proof before the lock and the lock before the directory and its files.
 func TestConstructorOrderBeforeFiles(t *testing.T) {
-	empty, wrongMode := directory(t), directory(t)
+	empty, wrongMode, recorded := directory(t), directory(t), directory(t)
+	writeFixture(t, recorded, fixtureBytes(selected()))
 	require(t, os.Chmod(wrongMode, 0o755))
 	_, held := existing(t, selected())
 	place(t, held, leafA, "directory")
 	place(t, held, "foreign", []byte{})
 	missing := filepath.Join(directory(t), "missing")
-	id, malformed, badRoot := identity(), identity(), identity()
-	malformed.InstallationID, badRoot.DatabaseRoot = [32]byte{}, "/db/../db"
+	id, malformed, badRoot, otherProfile := identity(), identity(), identity(), identity()
+	malformed.InstallationID, badRoot.DatabaseRoot, otherProfile.Profile = [32]byte{}, "/db/../db", 2
 	for _, row := range []struct {
 		name, dir string
 		id        IdentityV1
@@ -431,6 +429,7 @@ func TestConstructorOrderBeforeFiles(t *testing.T) {
 		code      string
 	}{
 		{"open_zero_installation", empty, malformed, nil, "identity"},
+		{"open_other_profile", recorded, otherProfile, nil, "identity"},
 		{"open_bad_root", empty, badRoot, nil, "identity"},
 		{"open_identity_before_wrong_mode", wrongMode, malformed, nil, "identity"},
 		{"create_identity_before_wrong_mode", wrongMode, malformed, &NewInstallationProofV1{malformed}, "identity"},
@@ -451,6 +450,20 @@ func TestConstructorOrderBeforeFiles(t *testing.T) {
 			}
 			s, err := CreateV1(row.dir, row.id, *row.proof)
 			_ = wantNilStore(t, s, err, "create", row.code)
+		})
+	}
+}
+
+// TestCreateRefusesOtherProof changes one field of the proof at a time and creates nothing.
+func TestCreateRefusesOtherProof(t *testing.T) {
+	for _, field := range identityEdits() {
+		t.Run(field.name, func(t *testing.T) {
+			dir, proof := directory(t), NewInstallationProofV1{identity()}
+			field.edit(&proof.Identity)
+			s, err := CreateV1(dir, identity(), proof)
+			e := wantNilStore(t, s, err, "create", "refused")
+			wantOneCause(t, e, errors.New("paircontrol: positive installation proof required"))
+			wantNames(t, dir)
 		})
 	}
 }

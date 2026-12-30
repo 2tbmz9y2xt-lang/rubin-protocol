@@ -353,6 +353,7 @@ func damagedRows() []repairRow {
 		{"working_magic", stampBytes(40, frameBytes("RBNPAIR\x02", 40, size, image)), old, selected(), 41, reads, both},
 		{"working_frame_generation", stampBytes(40, frameBytes(magic, 41, size, image)), old, selected(), 41, reads, both},
 		{"working_length_above_limit", controlFile(40, make([]byte, 16385)), old, selected(), 41, reads, both},
+		{"working_length_above_int", stampBytes(40, frameBytes(magic, 40, 1<<63+size, image)), old, selected(), 41, reads, both},
 		{"generation_zero", recordFile(0, selected()), nil, selected(), 0, readA + " open:B", makeB + " " + writeB},
 	}
 }
@@ -447,6 +448,39 @@ func recordRefusals() []refusalRow {
 	}
 }
 
+// identityEdits changes one field of a valid identity at a time. The policy profile has one valid
+// value, so its change is no valid identity.
+func identityEdits() []struct {
+	name string
+	edit func(*IdentityV1)
+} {
+	return []struct {
+		name string
+		edit func(*IdentityV1)
+	}{
+		{"installation", func(id *IdentityV1) { id.InstallationID[31] = 1 }},
+		{"chain", func(id *IdentityV1) { id.ChainID[31] = 1 }},
+		{"genesis", func(id *IdentityV1) { id.GenesisHash[31] = 1 }},
+		{"database_root", func(id *IdentityV1) { id.DatabaseRoot = "/db2" }},
+		{"profile", func(id *IdentityV1) { id.Profile = 2 }},
+	}
+}
+
+// otherIdentityRefusals stores a record that differs from the given identity in one field. No
+// record holds another profile.
+func otherIdentityRefusals() []refusalRow {
+	var rows []refusalRow
+	for _, field := range identityEdits() {
+		if field.name == "profile" {
+			continue
+		}
+		v := selected()
+		field.edit(&v.Identity)
+		rows = append(rows, refusalRow{"other_" + field.name, recordFile(40, v), recordFile(40, v), nil, "identity", errShapeV1})
+	}
+	return rows
+}
+
 // orderedRefusals gives states that break two rules of an open. The refusal of the earlier rule is
 // required.
 func orderedRefusals() []refusalRow {
@@ -538,7 +572,7 @@ func wantOneCause(t *testing.T, e *ErrorV1, want error) {
 }
 
 func TestOpenRefusesWithoutEffect(t *testing.T) {
-	for _, row := range slices.Concat(recordRefusals(), orderedRefusals(), failedStatRefusals(), missingRecordRefusals(), specialFileRefusals()) {
+	for _, row := range slices.Concat(recordRefusals(), otherIdentityRefusals(), orderedRefusals(), failedStatRefusals(), missingRecordRefusals(), specialFileRefusals()) {
 		t.Run(row.name, func(t *testing.T) {
 			dir := installation(t, row.a, row.b)
 			before := diskBytes(t, dir)
@@ -708,6 +742,33 @@ func TestLastGeneration(t *testing.T) {
 	})
 	t.Run("last_transition", testLastTransition)
 	t.Run("last_repair", testLastRepair)
+	t.Run("backup_repair", testLastGenerationKept)
+}
+
+// testLastGenerationKept repairs a backup from a working file at the largest generation, which needs
+// no further one.
+func testLastGenerationKept(t *testing.T) {
+	last := recordFile(lastGeneration, selected())
+	for _, row := range []struct {
+		name  string
+		b     any
+		steps string
+	}{
+		{"damaged", changed(last, 17), readA + " " + readB + " " + writeB},
+		{"absent", nil, readA + " open:B " + makeB + " " + writeB},
+		{"older", recordFile(lastGeneration-1, selected()), readA + " " + readB + " " + writeA + " " + writeB},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			dir := installation(t, last, row.b)
+			s, o, err := openWith(t, dir)
+			require(t, err)
+			wantSteps(t, o, row.steps)
+			wantRecord(t, s, selected())
+			wantFiles(t, dir, last, last)
+			require(t, s.CloseV1())
+			wantReopen(t, dir, selected(), lastGeneration)
+		})
+	}
 }
 
 // testLastTransition reaches the largest generation by a transition and refuses the next one.

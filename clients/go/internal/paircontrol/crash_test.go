@@ -251,17 +251,15 @@ func wantCauses(t *testing.T, e *ErrorV1, want ...error) {
 }
 
 // checkBlockedNext makes the next calls on a latched owner and requires the retained result, the
-// original error and no effect. It leaves out the recovery that a lost acknowledgement admits.
+// original error and no effect. The latch admits no recovery read.
 func checkBlockedNext(t *testing.T, s *Store, o *observedFS, original *ErrorV1, want ResultV1, old, next RecordV1) {
 	t.Helper()
 	n, before := len(o.events), diskBytes(t, s.dir)
 	expected := map[TruthV1]RecordV1{1: old, 2: next, 3: {}}[want.Truth]
 	wantObserved(t, s, expected, original)
-	if want.Truth != 3 || o.count("ack") == 0 {
-		r, err := s.RecoverV1()
-		wantBlockedCall(t, r, err, "recover", want, original)
-	}
-	r, err := s.PersistIntentV1(context.Background(), 17, replacement(), nil)
+	r, err := s.RecoverV1()
+	wantBlockedCall(t, r, err, "recover", want, original)
+	r, err = s.PersistIntentV1(context.Background(), 17, replacement(), nil)
 	wantBlockedCall(t, r, err, "persist_intent", want, original)
 	r, err = s.RetireV1(context.Background(), 18, replacement().ID, reference(), nil)
 	wantBlockedCall(t, r, err, "retire", want, original)
