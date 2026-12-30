@@ -8,6 +8,7 @@ import (
 	"errors"
 	"math"
 	"reflect"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"testing"
@@ -21,6 +22,7 @@ const (
 	admissionScope                = "admission-scope"
 	admissionOtherRetained        = 1 << 20 // retained needs beside the seeds, indexes, headers and bodies
 	admissionPrefixBytes          = 547     // 3 of status, 464 of the intent, 32 of the database and 6*8 of the generations and counts
+	admissionIntentAt             = 3
 	admissionDatabaseAt           = 467
 	admissionGenerationsAt        = 499
 	admissionOldPair              = "old pair"
@@ -36,6 +38,7 @@ type (
 	}
 	// admissionCall is one call of the admission. Its run serves as context, source and clock and records their calls.
 	admissionCall struct {
+		t       *testing.T
 		run     *historyRun
 		ctx     context.Context
 		request *ImageCompleteRequestV1
@@ -89,7 +92,7 @@ func newAdmissionWorld(t *testing.T, shape completeShape, tag byte) *admissionWo
 	return w
 }
 
-// call builds a complete request that shares no memory with another call, applies item and makes the proof of room for the result.
+// call builds a complete request whose facts share no memory with another call, while its Store, account, Source and grant do, applies item and makes the proof of room for the result.
 func (w *admissionWorld) call(t *testing.T, r *historyRun, account *mdbx.OperationAccount, item func(*ImageCompleteRequestV1)) *admissionCall {
 	t.Helper()
 	in, intent := r.input(nil, account), w.intent
@@ -113,7 +116,7 @@ func (w *admissionWorld) call(t *testing.T, r *historyRun, account *mdbx.Operati
 		item(request)
 	}
 	request.Room.Proof = admissionProof(request)
-	return &admissionCall{run: r, ctx: r, request: request}
+	return &admissionCall{t: t, run: r, ctx: r, request: request}
 }
 
 // admissionProof returns a proof for request whose unions fit exactly. The old pair has one identity and two amounts, 5000 retained and 4096 physical bytes.
@@ -157,37 +160,68 @@ func (w *admissionWorld) check(t *testing.T, tc admissionCase, later ...admissio
 	}
 }
 
-// attempt judges tc, repeats the call at once with a complete request and requires its admission. The whole lane is held meanwhile, so neither call can
-// reserve memory or enter the store. The next native call must then find the store and its rows unchanged and the owner without a charge.
+// attempt judges tc, repeats the call at once with a complete request and requires its admission, both in busy. The next native call must then find the
+// store and its rows unchanged and the owner without a charge.
 func (w *admissionWorld) attempt(t *testing.T, tc admissionCase, later admissionLater) {
 	t.Helper()
 	r := newHistoryRead(w.historyTestWorld, historyGenerousBudget())
-	err := w.owner.WithOperation(mdbx.LaneOperation, func(account *mdbx.OperationAccount) error {
-		return account.WithReservation(mdbx.LaneMaxBytes, func() error {
+	w.busy(t, func(account *mdbx.OperationAccount) {
+		build := func() *admissionCall {
 			call := w.call(t, r, account, tc.item)
 			later.edit(call)
 			if tc.change != nil {
 				tc.change(call.request)
 			}
-			if tc.edit != nil {
-				tc.edit(call)
-			}
-			call.judge(t, w, tc)
-			r.heal()
-			r.hook, *r.grant = nil, r.alias
-			w.call(t, r, account, nil).judge(t, w, admissionCase{})
-			return nil
-		})
+			return call
+		}
+		facts, call := build().request, build()
+		if tc.edit != nil {
+			tc.edit(call)
+		}
+		call.judge(w, tc, *facts)
+		r.heal()
+		r.hook, *r.grant = nil, r.alias
+		facts = w.call(t, r, account, nil).request
+		w.call(t, r, account, nil).judge(w, admissionCase{}, *facts)
 	})
-	logicalMDBXAssert(t, err == nil, "operation: %v", err)
 	binding := outcomeBindingForWorld(w.historyTestWorld, uint64(9), admissionOwner, admissionScope, 7)
 	assertOutcomeNextNativeCall(t, w.historyTestWorld, binding, ImageCompleteOutcomeV1{StoreUsable: true})
 	r.assertClean(t)
 }
 
-// judge calls the admission once and checks its result, the calls of the source, context and clock, the grant and the request of the caller.
-func (c *admissionCall) judge(t *testing.T, w *admissionWorld, tc admissionCase) {
+// busy runs run inside the planner of an update with the whole lane held. The running update makes the store refuse a read or an update of run, and the
+// held lane leaves no byte that run could reserve on account.
+func (w *admissionWorld) busy(t *testing.T, run func(*mdbx.OperationAccount)) {
 	t.Helper()
+	var held error
+	err := w.owner.WithOperation(mdbx.LaneOperation, func(account *mdbx.OperationAccount) error {
+		_, _, _, err := w.store.UpdateImageV1(account, func(*mdbx.Reader) (mdbx.TreeImagePublicationV1, error) {
+			held = account.WithReservation(mdbx.LaneMaxBytes, func() error {
+				outcomeExpectEngine(mdbx.EngineConcurrency, "view", -30778)(t, w.store.View(func(*mdbx.Reader) error { return nil }))
+				run(account)
+				return nil
+			})
+			return mdbx.TreeImagePublicationV1{}, errHistoryStop
+		})
+		return err
+	})
+	logicalMDBXAssert(t, allImageChecks(held == nil, any(err) == any(errHistoryStop)), "running update: %v %v", held, err)
+}
+
+// admit calls the admission and reports its panic here, because the store would raise it again without its stack.
+func (c *admissionCall) admit() (*imageCompleteAdmission, *ImageCompleteOutcomeV1) {
+	defer func() {
+		if value := recover(); value != nil {
+			c.t.Fatalf("the admission panicked: %v\n%s", value, debug.Stack())
+		}
+	}()
+	return admitImageComplete(c.ctx, c.request)
+}
+
+// judge calls the admission once and checks its result, the calls of the source, context and clock, the grant and the request of the caller. facts is an
+// equal request in other memory.
+func (c *admissionCall) judge(w *admissionWorld, tc admissionCase, facts ImageCompleteRequestV1) {
+	c.t.Helper()
 	var given ImageCompleteRequestV1
 	if c.request != nil {
 		given = *c.request
@@ -197,22 +231,58 @@ func (c *admissionCall) judge(t *testing.T, w *admissionWorld, tc admissionCase)
 		grant = *given.Input.Grant
 	}
 	c.run.calls = nil
-	admission, out := admitImageComplete(c.ctx, c.request)
+	admission, out := c.admit()
 	calls, want := c.run.calls, tc.calls
 	if tc.category == "" {
-		assertAdmitted(t, w, admission, out, given, tc.record)
+		assertAdmitted(c.t, w, admission, out, given, tc.record)
+		logicalMDBXAssert(c.t, admission.request.Input.Grant.state == grant.state, "the admitted grant has another balance")
+		assertAdmissionFacts(c.t, "admitted request", admission.request, facts)
 		want = admissionPolled
 	} else {
-		logicalMDBXAssert(t, allImageChecks(admission == nil, out != nil), "the request was admitted, want %s", tc.category)
-		assertAdmissionRefused(t, *out, given, tc)
+		logicalMDBXAssert(c.t, allImageChecks(admission == nil, out != nil), "the request was admitted, want %s", tc.category)
+		assertAdmissionRefused(c.t, *out, given, tc)
 	}
-	logicalMDBXAssert(t, slices.Equal(calls, want), "calls = %v, want %v", calls, want)
-	logicalMDBXAssert(t, allImageChecks(grant.Spent() == historyBudget{}, grant.Observed() == ImageCompleteHistoryObservedV1{}), "the grant was debited: %+v", grant.Spent())
-	logicalMDBXAssert(t, c.request == nil || sameAdmissionPointers(*c.request, given), "the request of the caller changed")
+	logicalMDBXAssert(c.t, slices.Equal(calls, want), "calls = %v, want %v", calls, want)
+	logicalMDBXAssert(c.t, allImageChecks(grant.Spent() == historyBudget{}, grant.Observed() == ImageCompleteHistoryObservedV1{}), "the grant was debited: %+v", grant.Spent())
+	c.assertCallerRequest(given, facts)
+}
+
+// assertCallerRequest requires the pointers of given and, unless a hook of the test changed the request, the facts of before the call.
+func (c *admissionCall) assertCallerRequest(given, facts ImageCompleteRequestV1) {
+	c.t.Helper()
+	if c.request == nil {
+		return
+	}
+	logicalMDBXAssert(c.t, sameAdmissionPointers(*c.request, given), "the request of the caller has another pointer")
+	if c.run.hook == nil {
+		assertAdmissionFacts(c.t, "request of the caller", *c.request, facts)
+	}
 }
 
 func sameAdmissionPointers(a, b ImageCompleteRequestV1) bool {
-	return allImageChecks(a.Input.Grant == b.Input.Grant, a.Retention == b.Retention, a.Outer == b.Outer, a.Room.Proof == b.Room.Proof)
+	return allImageChecks(a.Input.Grant == b.Input.Grant, a.Retention == b.Retention, a.Outer == b.Outer, a.Room.Proof == b.Room.Proof,
+		a.Path == b.Path, a.Authority == b.Authority, a.ActiveTip == b.ActiveTip, a.Input.TerminalSummary.LastKey == b.Input.TerminalSummary.LastKey)
+}
+
+// assertAdmissionFacts compares the facts of got and want by value. The handles of the attempt are compared by identity elsewhere.
+func assertAdmissionFacts(t *testing.T, name string, got, want ImageCompleteRequestV1) {
+	t.Helper()
+	values := admissionFacts(want)
+	for i, value := range admissionFacts(got) {
+		logicalMDBXAssert(t, reflect.DeepEqual(value, values[i]), "%s: fact %d = %+v, want %+v", name, i, value, values[i])
+	}
+}
+
+// admissionFacts lists the fields of q without the Store, account, Source and grant. An absent outer record lists as an empty one beside its presence.
+func admissionFacts(q ImageCompleteRequestV1) []any {
+	in, room, outer := q.Input, q.Room, ImageCompleteOuterRecordV1{}
+	in.Account, in.Source, in.Grant = nil, nil, nil
+	if q.Outer != nil {
+		outer = *q.Outer
+	}
+	return append(historyValues(in), q.Owner, q.Scope, q.Path, q.EntryUnfinished, q.Authority, q.ActiveTip, q.NoInvalidityHandoffPending,
+		q.Current, q.Overtaken, q.Retention, q.WalkLimits, q.RecordBound, room.Proof, room.AcquisitionFailed, room.Cause, room.PlanChanged,
+		q.Outer != nil, outer.Found, outer.Absent, outer.Damaged, outer.ReadFailed, outer.Raw, outer.Result, outer.Cause)
 }
 
 func assertAdmitted(t *testing.T, w *admissionWorld, admission *imageCompleteAdmission, out *ImageCompleteOutcomeV1, given ImageCompleteRequestV1, record *ImageSourceIntentV1) {
@@ -220,8 +290,8 @@ func assertAdmitted(t *testing.T, w *admissionWorld, admission *imageCompleteAdm
 	logicalMDBXAssert(t, admission != nil && out == nil, "the request was refused: %+v", out)
 	binding := outcomeBindingForWorld(w.historyTestWorld, uint64(9), admissionOwner, admissionScope, 7)
 	logicalMDBXAssert(t, admission.binding == binding, "admitted binding = %+v, want %+v", admission.binding, binding)
-	bound := admission.request
-	logicalMDBXAssert(t, bound.RecordBound == given.RecordBound && bound.WalkLimits == given.WalkLimits && bound.Input.Limits == given.Input.Limits, "admitted bounds = %d %+v %+v", bound.RecordBound, bound.WalkLimits, bound.Input.Limits)
+	got := admission.request
+	logicalMDBXAssert(t, allImageChecks(got.Store == given.Store, got.Input.Account == given.Input.Account, got.Input.Source == given.Input.Source), "the admitted request has another Store, account or Source")
 	if given.Outer == nil {
 		logicalMDBXAssert(t, admission.outer == nil, "an ordinary installation got the outer record %+v", admission.outer)
 		return
@@ -273,6 +343,15 @@ func admissionDutyRows(duties ...ImageCompleteOwnershipDutyV1) []admissionRow {
 	}
 }
 
+// admissionThreeDuties gives the three lists different duties in memory of their own.
+func admissionThreeDuties(q *ImageCompleteRequestV1) {
+	q.Retention.Duties = ImageCompleteDutiesV1{
+		Headers:  []ImageCompleteOwnershipDutyV1{admissionDuty(0x31, "archive"), admissionDuty(0x32, "relay")},
+		Bodies:   []ImageCompleteOwnershipDutyV1{admissionDuty(0x33, "body")},
+		Evidence: []ImageCompleteOwnershipDutyV1{admissionDuty(0x34, "evidence")},
+	}
+}
+
 func admissionUnfinished(q *ImageCompleteRequestV1) {
 	q.EntryUnfinished, q.Input.TerminalSummary = true, ImageCompleteTerminalSummaryV1{}
 }
@@ -293,7 +372,9 @@ func TestImageCompleteAdmissionAccepts(t *testing.T) {
 		q.Input.TerminalSummary.EntryCount, q.Input.TerminalSummary.LogicalBytes = 2, 2 // no summary without its supply
 		q.Room.Proof.EntryCount, q.Room.Proof.LogicalBytes = 1, 1
 	}})
+	w.check(t, admissionCase{name: "three_duties", item: admissionThreeDuties})
 	for _, row := range []admissionRow{
+		{"active_tip", func(q *ImageCompleteRequestV1) { *q.ActiveTip = 719 }},
 		{"next_generation", func(q *ImageCompleteRequestV1) { q.Authority.Authority.NextGenerationID++ }},
 		{"checkpoint_without_last_byte", func(q *ImageCompleteRequestV1) {
 			progress := &q.Authority.Progress
@@ -314,13 +395,7 @@ func TestImageCompleteAdmissionCallback(t *testing.T) {
 	w := newAdmissionWorld(t, completeRetainedOld, 0xa6)
 	w.check(t, admissionCase{
 		name: "changed_request",
-		item: func(q *ImageCompleteRequestV1) {
-			for _, row := range admissionDutyRows(admissionDuty(0x31, "archive")) {
-				row.change(q)
-			}
-			duties := &q.Retention.Duties
-			duties.Bodies, duties.Evidence = slices.Clone(duties.Bodies), slices.Clone(duties.Evidence)
-		},
+		item: admissionThreeDuties,
 		edit: func(c *admissionCall) {
 			q, changed := c.request, false
 			c.run.hook = func(string) {
@@ -333,7 +408,7 @@ func TestImageCompleteAdmissionCallback(t *testing.T) {
 	})
 }
 
-// spoilAdmissionRequest changes what a later step judges, first behind the lists and then behind the pointers.
+// spoilAdmissionRequest changes the facts of q, first behind the inner lists and pointers and then behind its own.
 func spoilAdmissionRequest(q *ImageCompleteRequestV1) {
 	proof := q.Room.Proof
 	for i, list := range [][]ImageCompleteOwnershipDutyV1{
@@ -343,6 +418,14 @@ func spoilAdmissionRequest(q *ImageCompleteRequestV1) {
 	}
 	proof.Retained.Needs[0].Bytes, proof.Physical.Needs[0].Bytes, q.Outer.Raw[0] = math.MaxUint64, math.MaxUint64, 2
 	*proof, *q.Retention, *q.Outer, *q.Input.Grant = ImageCompleteRoomProofV1{}, ImageCompleteRetentionV1{}, ImageCompleteOuterRecordV1{}, ImageCompleteHistoryGrantV1{}
+	summary, authority := &q.Input.TerminalSummary, q.Authority
+	summary.LastKey[0] ^= 1
+	summary.Frontier.Levels[0].Depth++
+	summary.AfterBaseSupply.SetInt64(5)
+	*summary.Top.Node = mdbx.TreeNodeIDV1{}
+	authority.Progress.Payload[0] ^= 1
+	authority.Authority.Replay.TargetGenerationID++
+	*authority, *q.Path, *q.ActiveTip = mdbx.TreeAuthorityV1{}, ImageCompletePathV1{}, 9
 	q.RecordBound = 0
 }
 
@@ -353,7 +436,7 @@ func TestImageCompleteAdmissionArguments(t *testing.T) {
 		w.check(t, tc, admissionAlone, admissionOvertaken, admissionZeroBound, admissionCanceled, admissionShort)
 	}
 	ordinary, economy := newAdmissionWorld(t, completeBase720, 0xa7), newAdmissionWorld(t, completeEconomy, 0xa8)
-	for _, row := range slices.Concat(admissionNameRows(t, ordinary), admissionFactRows(), admissionEntryRows(), admissionPairRows(), admissionRoomRows()) {
+	for _, row := range slices.Concat(admissionNameRows(), admissionFactRows(), admissionEntryRows(), admissionPairRows(), admissionRoomRows()) {
 		check(ordinary, admissionCase{name: "ordinary/" + row.name, change: row.change})
 	}
 	for _, row := range slices.Concat(admissionModeRows(), admissionOuterRows()) {
@@ -376,12 +459,16 @@ func TestImageCompleteAdmissionArguments(t *testing.T) {
 		"nil_context":       func(c *admissionCall) { c.ctx = noContext },
 		"typed_nil_context": func(c *admissionCall) { c.ctx = typedNil },
 		"nil_request":       func(c *admissionCall) { c.request = nil },
+		"tree_account": func(c *admissionCall) {
+			err := ordinary.owner.WithOperation(mdbx.TreeOperation, func(account *mdbx.OperationAccount) error { c.request.Input.Account = account; return nil })
+			logicalMDBXAssert(c.t, err == nil, "tree operation: %v", err)
+		},
 	} {
 		check(ordinary, admissionCase{name: "ordinary/" + name, edit: edit})
 	}
 }
 
-func admissionNameRows(t *testing.T, w *admissionWorld) []admissionRow {
+func admissionNameRows() []admissionRow {
 	return []admissionRow{
 		{"no_store", func(q *ImageCompleteRequestV1) { q.Store = nil }},
 		{"no_database", func(q *ImageCompleteRequestV1) {
@@ -398,10 +485,6 @@ func admissionNameRows(t *testing.T, w *admissionWorld) []admissionRow {
 		{"no_grant", func(q *ImageCompleteRequestV1) { q.Input.Grant = nil }},
 		{"grant_without_balance", func(q *ImageCompleteRequestV1) { q.Input.Grant = new(ImageCompleteHistoryGrantV1) }},
 		{"no_account", func(q *ImageCompleteRequestV1) { q.Input.Account = nil }},
-		{"tree_account", func(q *ImageCompleteRequestV1) {
-			err := w.owner.WithOperation(mdbx.TreeOperation, func(account *mdbx.OperationAccount) error { q.Input.Account = account; return nil })
-			logicalMDBXAssert(t, err == nil, "tree operation: %v", err)
-		}},
 		{"no_source", func(q *ImageCompleteRequestV1) { q.Input.Source = nil }},
 		{"typed_nil_source", func(q *ImageCompleteRequestV1) { q.Input.Source = (*historyRun)(nil) }},
 		{"no_owner", func(q *ImageCompleteRequestV1) { q.Owner = nil }},
@@ -448,6 +531,7 @@ func admissionPairRows() []admissionRow {
 		{"checkpoint_below_prefix", func(q *ImageCompleteRequestV1) {
 			q.Authority.Progress.Payload = q.Authority.Progress.Payload[:admissionPrefixBytes-1]
 		}},
+		{"checkpoint_with_refused_intent", func(q *ImageCompleteRequestV1) { q.Authority.Progress.Payload[admissionIntentAt] = 2 }},
 		{"no_carrier", func(q *ImageCompleteRequestV1) { q.Authority.SourceIntent = nil }},
 		{"duties_of_other_database", func(q *ImageCompleteRequestV1) { q.Retention.DatabaseID[0] ^= 1 }},
 		{"duties_of_other_attempt", func(q *ImageCompleteRequestV1) { q.Retention.Attempt = uint64(10) }},
@@ -512,6 +596,7 @@ func admissionOuterRows() []admissionRow {
 		{"failed_without_cause", ImageCompleteOuterRecordV1{ReadFailed: true, Result: testOutcomeStorageIO}},
 		{"failed_with_typed_nil", ImageCompleteOuterRecordV1{ReadFailed: true, Result: testOutcomeStorageIO, Cause: (*mdbx.EngineError)(nil)}},
 		{"failed_without_result", ImageCompleteOuterRecordV1{ReadFailed: true, Cause: cause}},
+		{"failed_with_canonical_artifact_read", ImageCompleteOuterRecordV1{ReadFailed: true, Result: testOutcomeCanonicalArtifactRead, Cause: cause}},
 		{"failed_with_recovery_artifact", ImageCompleteOuterRecordV1{ReadFailed: true, Result: testOutcomeRecoveryArtifact, Cause: cause}},
 		{"failed_with_integrity", ImageCompleteOuterRecordV1{ReadFailed: true, Result: testOutcomeStoreIntegrity, Cause: cause}},
 	} {
@@ -535,6 +620,10 @@ func TestImageCompleteAdmissionChange(t *testing.T) {
 		{"economy_established_damage", economy, func(q *ImageCompleteRequestV1) {
 			overtaken(q)
 			q.Outer = &ImageCompleteOuterRecordV1{Damaged: true, Cause: admissionIOError()}
+		}},
+		{"economy_failed_read", economy, func(q *ImageCompleteRequestV1) {
+			overtaken(q)
+			q.Outer = &ImageCompleteOuterRecordV1{ReadFailed: true, Result: testOutcomeStorageIO, Cause: admissionIOError()}
 		}},
 	} {
 		tc := admissionCase{name: row.name, change: row.change, category: testOutcomeStalePlan, cause: outcomeExpectSameErr(errImageCompleteOvertaken), calls: admissionRead}
@@ -706,10 +795,7 @@ func TestImageCompleteAdmissionRoom(t *testing.T) {
 			needs := &union.of(q).Needs
 			*needs = append(*needs, (*needs)[0])
 		}})
-		overflow := admissionNoRoom(union.name+"/overflow", func(q *ImageCompleteRequestV1) {
-			of := union.of(q)
-			of.Needs[0].Bytes, of.Available = math.MaxUint64, math.MaxUint64
-		})
+		overflow := admissionNoRoom(union.name+"/overflow", func(q *ImageCompleteRequestV1) { overflowAdmissionUnion(union.of(q)) })
 		overflow.cause = admissionRefusal(imageHistoryOverflow, nil)
 		w.check(t, overflow)
 	}
@@ -787,6 +873,11 @@ func admissionUnionRows() (rows []admissionRow) {
 	return rows
 }
 
+// overflowAdmissionUnion leaves no representable sum of the needs of union and as much room as there can be.
+func overflowAdmissionUnion(union *ImageCompleteRoomUnionV1) {
+	union.Needs[0].Bytes, union.Available = math.MaxUint64, math.MaxUint64
+}
+
 func admissionStateRows() []admissionRow {
 	return []admissionRow{
 		{"no_state", func(q *ImageCompleteRequestV1) { q.Room = ImageCompleteRoomV1{} }},
@@ -794,6 +885,14 @@ func admissionStateRows() []admissionRow {
 		{"proof_and_change", func(q *ImageCompleteRequestV1) { q.Room.PlanChanged = true }},
 		{"failure_and_change", func(q *ImageCompleteRequestV1) {
 			q.Room = ImageCompleteRoomV1{AcquisitionFailed: true, Cause: admissionIOError(), PlanChanged: true}
+		}},
+		{"retained_short_beside_physical_overflow", func(q *ImageCompleteRequestV1) {
+			q.Room.Proof.Retained.Available--
+			overflowAdmissionUnion(&q.Room.Proof.Physical)
+		}},
+		{"proof_for_other_pair_beside_overflow", func(q *ImageCompleteRequestV1) {
+			q.Room.Proof.ExpectedOriginal.Destination.TargetCurrentID += 2
+			overflowAdmissionUnion(&q.Room.Proof.Retained)
 		}},
 		{"proof_without_completeness", func(q *ImageCompleteRequestV1) { q.Room.Proof.Complete = false }},
 	}

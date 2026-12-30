@@ -16,9 +16,10 @@ var errImageCompleteOuterAbsent = errors.New("durable outer record of the replac
 
 type (
 	// ImageCompleteRequestV1 is the protected input of one IMAGE COMPLETE attempt (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
-	// Its owners keep every fact current through last use. A nil pointer or an unset statement is a missing fact.
+	// Its owners keep every fact current through last use. The caller holds the bytes of the request and of the copy that the admission makes of it
+	// on Account through last use. A nil pointer or an unset statement is a missing fact.
 	ImageCompleteRequestV1 struct {
-		// Input holds the account, attempt, database, Source, grant, history limits, expected original and terminal summary.
+		// Input holds the account, attempt, opening configuration, database, Source, grant, history limits, expected original and terminal summary.
 		// Its Reader and OuterIntent are nil here. Its summary is given when AfterBaseSupply is.
 		Input ImageCompletePlanInputV1
 		Store *mdbx.Store
@@ -101,7 +102,7 @@ type (
 		Cause                              error
 	}
 
-	// imageCompleteAdmission holds the detached request, the names and incarnation of its attempt and the decoded outer record of a replacement.
+	// imageCompleteAdmission holds the request with its facts detached from caller memory, the names and incarnation of its attempt and the decoded outer record of a replacement.
 	imageCompleteAdmission struct {
 		request ImageCompleteRequestV1
 		binding imageCompleteOutcomeBinding
@@ -137,9 +138,12 @@ func admitImageComplete(ctx context.Context, request *ImageCompleteRequestV1) (*
 	return nil, &out
 }
 
-// detach copies what is judged after the first callback out of caller memory.
+// detach copies the facts behind the pointers and lists out of caller memory. The Store, account and Source stay the handles of the caller, the copied
+// grant shares its balance and a cause stays the same error.
 func (r *ImageCompleteRequestV1) detach() {
-	r.Input.Grant = cloneImageHistoryPtr(r.Input.Grant)
+	r.Input.Grant, r.Input.TerminalSummary = cloneImageHistoryPtr(r.Input.Grant), freezeImageHistorySummary(r.Input.TerminalSummary)
+	r.Path, r.ActiveTip = cloneImageHistoryPtr(r.Path), cloneImageHistoryPtr(r.ActiveTip)
+	r.Authority = cloneImageCompleteWith(r.Authority, func(envelope *mdbx.TreeAuthorityV1) { *envelope = cloneImageCompleteEnvelope(*envelope) })
 	r.Retention = cloneImageCompleteWith(r.Retention, func(retention *ImageCompleteRetentionV1) { retention.Duties.detach() })
 	r.Outer = cloneImageCompleteWith(r.Outer, func(outer *ImageCompleteOuterRecordV1) { outer.Raw = bytes.Clone(outer.Raw) })
 	r.Room.Proof = cloneImageCompleteWith(r.Room.Proof, func(proof *ImageCompleteRoomProofV1) {
@@ -148,10 +152,12 @@ func (r *ImageCompleteRequestV1) detach() {
 	})
 }
 
+// detach copies the three lists.
 func (d *ImageCompleteDutiesV1) detach() {
 	d.Headers, d.Bodies, d.Evidence = slices.Clone(d.Headers), slices.Clone(d.Bodies), slices.Clone(d.Evidence)
 }
 
+// bind names the attempt for its outcome before the request is checked.
 func (a *imageCompleteAdmission) bind() {
 	in := &a.request.Input
 	base := in.ExpectedOriginal.Intent.Base
@@ -177,11 +183,11 @@ func (a *imageCompleteAdmission) arguments(ctx context.Context) error {
 	return nil
 }
 
-// named checks the handles and names of the attempt. The token of the attempt is checked with the retention duties that repeat it.
+// named checks the handles and names of the attempt. The match of the retention duties checks the token of the attempt and that no Reader is set.
 func (r *ImageCompleteRequestV1) named() bool {
 	in := &r.Input
 	return allImageChecks(r.Store != nil, in.DatabaseID != [32]byte{}, validImageHistoryAttempt(r.Owner), r.Scope != "", in.Account.IsLaneOperationV1(),
-		imageHistoryPresent(in.Source), in.Grant != nil && in.Grant.state != nil, in.Reader == nil, in.OuterIntent == nil)
+		imageHistoryPresent(in.Source), in.Grant != nil && in.Grant.state != nil, in.OuterIntent == nil)
 }
 
 // present checks the facts of the recovery phase and that pin and base lie on a path of positive height.
@@ -239,11 +245,13 @@ func (o *ImageCompleteOuterRecordV1) stated() bool {
 		!o.Damaged && !o.ReadFailed || imageHistoryPresent(o.Cause), !o.ReadFailed || slices.Contains(results, o.Result))
 }
 
+// oneImageState reports whether exactly one state is set.
 func oneImageState(states ...bool) bool {
 	first := slices.Index(states, true)
 	return first >= 0 && !slices.Contains(states[first+1:], true)
 }
 
+// change refuses an attempt that a verified lawful change overtook.
 func (a *imageCompleteAdmission) change() error {
 	if a.request.Overtaken {
 		return a.refuse(newImageCompleteOvertakenDecision())
@@ -272,6 +280,7 @@ func (a *imageCompleteAdmission) outerRecord() error {
 	return nil
 }
 
+// bounds asks the predicates of the history input, the walk and the plan.
 func (r *ImageCompleteRequestV1) bounds() error {
 	if !r.Input.validBounds() {
 		return refuseImageHistory(imageHistoryLimits, nil)
@@ -282,6 +291,7 @@ func (r *ImageCompleteRequestV1) bounds() error {
 	return checkImageCompleteBound(r.RecordBound)
 }
 
+// poll observes the context, the guard and the deadline once against the incarnation read with the arguments.
 func (a *imageCompleteAdmission) poll(ctx context.Context) error {
 	in := &a.request.Input
 	return imageCompleteTargetPoll{source: in.Source, grant: in.Grant.state, incarnation: a.binding.startIncarnation}.check(ctx)
