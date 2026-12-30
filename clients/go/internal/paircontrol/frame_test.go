@@ -471,7 +471,6 @@ func recordRefusals() []refusalRow {
 	old, next, other := recordFile(40, selected()), recordFile(41, intended()), recordFile(40, otherInstallation(selected()))
 	undecoded, last := controlFile(40, fixtureBytes(selected())[:182]), recordFile(math.MaxUint64, selected())
 	long, damaged := append(bytes.Clone(old), 0), changed(old, 17)
-	fault := errors.New("file fault")
 	return []refusalRow{
 		{"working_longer", long, old, nil, "integrity", errShapeV1},
 		{"backup_longer", old, long, nil, "integrity", errShapeV1},
@@ -487,8 +486,6 @@ func recordRefusals() []refusalRow {
 		{"undecoded_at_length_limit", controlFile(40, make([]byte, 16384)), old, nil, "integrity", errShapeV1},
 		{"damaged_beside_last_generation", damaged, last, nil, "refused", errGenerationV1},
 		{"absent_beside_last_generation", nil, last, nil, "refused", errGenerationV1},
-		{"longer_with_failed_close", long, old, []faultAt{{"close:A", 1, fault, false}}, "unreadable", fault},
-		{"longer_beside_failed_read", long, old, []faultAt{{"read:B", 1, fault, false}}, "unreadable", fault},
 		{"foreign_beside_longer", other, long, nil, "integrity", errShapeV1},
 		{"newer_foreign_backup", old, recordFile(41, otherInstallation(selected())), nil, "identity", errShapeV1},
 	}
@@ -535,8 +532,6 @@ func orderedRefusals() []refusalRow {
 	long, damaged, fault := append(bytes.Clone(old), 0), changed(old, 17), errors.New("file fault")
 	at := func(event string) []faultAt { return []faultAt{{event, 1, fault, false}} }
 	return []refusalRow{
-		{"failed_read_beside_undecoded", undecoded, old, at("read:B"), "unreadable", fault},
-		{"failed_read_beside_foreign", recordFile(40, foreign), old, at("read:B"), "unreadable", fault},
 		{"failed_close_of_newer_backup", old, next, at("close:B"), "unreadable", fault},
 		{"failed_read_beside_damaged", damaged, damaged, at("read:B"), "unreadable", fault},
 		{"failed_close_of_last_generation", damaged, last, at("close:B"), "unreadable", fault},
@@ -549,15 +544,6 @@ func orderedRefusals() []refusalRow {
 		{"undecoded_beside_last_generation", undecoded, last, nil, "integrity", errShapeV1},
 		{"damaged_beside_foreign_last_generation", damaged, recordFile(math.MaxUint64, foreign), nil, "identity", errShapeV1},
 		{"empty_frame_beside_last_generation", controlFile(0, nil), last, nil, "integrity", errShapeV1},
-	}
-}
-
-// failedStatRefusals returns an ended file from the open of one name beside a valid record.
-func failedStatRefusals() []refusalRow {
-	old := recordFile(40, selected())
-	return []refusalRow{
-		{"working_stat", old, old, []faultAt{{event: "stat:A", nth: 1}}, "unreadable", os.ErrClosed},
-		{"backup_stat", old, old, []faultAt{{event: "stat:B", nth: 1}}, "unreadable", os.ErrClosed},
 	}
 }
 
@@ -612,6 +598,7 @@ func refusedReadingRows() []refusalRow {
 		{"failed_stat", "stat:", old, os.ErrClosed},
 		{"failed_read", "read:", old, fault},
 		{"failed_close", "close:", old, fault},
+		{"longer_failed_close", "close:", append(bytes.Clone(old), 0), fault},
 		{"directory", "", "directory", errShapeV1},
 	} {
 		for _, other := range others {
@@ -654,6 +641,39 @@ func deniedWithoutRecord() []refusalRow {
 			refusalRow{"backup_denied_empty_beside_" + other.name, other.state, zero, []faultAt{denyB}, "integrity", errShapeV1})
 	}
 	return rows
+}
+
+// deniedBesideRefused refuses the opening of an empty file for lack of permission beside a file that
+// the open or the creation refuses. Code and cause are those of the other file. An open repairs an
+// empty backup beside a working file at the last generation, so that state is no refusal of an open.
+func deniedBesideRefused(creating bool) []refusalRow {
+	zero, others := []byte{}, statesRefusedLater()
+	if creating {
+		others = append(others, otherState{"record", recordFile(40, selected())})
+	}
+	var rows []refusalRow
+	for _, other := range others {
+		code, cause := laterRefusal(other.name, creating)
+		rows = append(rows, refusalRow{"working_denied_empty_beside_" + other.name, zero, other.state, []faultAt{{"open:A", 1, syscall.EACCES, false}}, code, cause})
+		if creating || other.name != "last_generation" {
+			rows = append(rows, refusalRow{"backup_denied_empty_beside_" + other.name, other.state, zero, []faultAt{{"open:B", 1, syscall.EACCES, false}}, code, cause})
+		}
+	}
+	return rows
+}
+
+// laterRefusal gives code and cause of a file that is read completely and then refused.
+func laterRefusal(name string, creating bool) (string, error) {
+	switch {
+	case name == "longer" || name == "undecoded":
+		return "integrity", errShapeV1
+	case creating:
+		return "refused", unnamedError(recordText)
+	case name == "last_generation":
+		return "refused", errGenerationV1
+	default:
+		return "identity", errShapeV1
+	}
 }
 
 // TestOpenRemakesDeniedEmptyFile refuses the opening of an empty file for lack of permission. The
@@ -705,10 +725,8 @@ func specialFileRefusals() []refusalRow {
 	old := recordFile(40, selected())
 	return []refusalRow{
 		{"working_symlink", "symlink", old, nil, "unreadable", syscall.ELOOP},
-		{"working_directory", "directory", old, nil, "unreadable", errShapeV1},
 		{"working_fifo", "fifo", old, nil, "unreadable", errShapeV1},
 		{"backup_symlink", old, "symlink", nil, "unreadable", syscall.ELOOP},
-		{"backup_directory", old, "directory", nil, "unreadable", errShapeV1},
 		{"backup_fifo", old, "fifo", nil, "unreadable", errShapeV1},
 	}
 }
@@ -757,7 +775,7 @@ func wantOneCause(t *testing.T, e *ErrorV1, want error) {
 }
 
 func TestOpenRefusesWithoutEffect(t *testing.T) {
-	for _, row := range slices.Concat(recordRefusals(), otherIdentityRefusals(), orderedRefusals(), refusedReadingRows(), twoReadingRefusals(), failedStatRefusals(), deniedWithoutRecord(), missingRecordRefusals(), specialFileRefusals()) {
+	for _, row := range slices.Concat(recordRefusals(), otherIdentityRefusals(), orderedRefusals(), refusedReadingRows(), twoReadingRefusals(), deniedWithoutRecord(), deniedBesideRefused(false), missingRecordRefusals(), specialFileRefusals()) {
 		t.Run(row.name, func(t *testing.T) {
 			dir := installation(t, row.a, row.b)
 			before := diskBytes(t, dir)
@@ -938,17 +956,19 @@ func TestLastGeneration(t *testing.T) {
 func testLastGenerationKept(t *testing.T) {
 	last := recordFile(lastGeneration, selected())
 	for _, row := range []struct {
-		name  string
-		b     any
-		steps string
+		name   string
+		b      any
+		steps  string
+		faults []faultAt
 	}{
-		{"damaged", changed(last, 17), readA + " " + readB + " " + writeB},
-		{"absent", nil, readA + " open:B " + makeB + " " + writeB},
-		{"older", recordFile(lastGeneration-1, selected()), readA + " " + readB + " " + writeA + " " + writeB},
+		{"damaged", changed(last, 17), readA + " " + readB + " " + writeB, nil},
+		{"absent", nil, readA + " open:B " + makeB + " " + writeB, nil},
+		{"older", recordFile(lastGeneration-1, selected()), readA + " " + readB + " " + writeA + " " + writeB, nil},
+		{"denied_empty", []byte{}, readA + " open:B remove:B " + makeB + " " + writeB, []faultAt{{"open:B", 1, syscall.EACCES, false}}},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			dir := installation(t, last, row.b)
-			s, o, err := openWith(t, dir)
+			s, o, err := openWith(t, dir, row.faults...)
 			require(t, err)
 			wantSteps(t, o, row.steps)
 			wantRecord(t, s, selected())

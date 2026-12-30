@@ -476,6 +476,7 @@ func refusedRecoverRows() []recoverRow {
 		{"failed_read", "read:", next, "unreadable", fault},
 		{"failed_close", "close:", next, "unreadable", fault},
 		{"failed_stat", "stat:", next, "unreadable", os.ErrClosed},
+		{"longer_failed_close", "close:", append(bytes.Clone(next), 0), "unreadable", fault},
 	} {
 		a, b := recoverRow{"working_" + refused.name, refused.state, next, nil, refused.code, unknown, refused.cause}, recoverRow{"backup_" + refused.name, next, refused.state, nil, refused.code, unknown, refused.cause}
 		if refused.verb != "" {
@@ -514,17 +515,24 @@ type oneFileRefusal struct {
 	cause  error
 }
 
-// oneFileRefusals gives one refusal of each kind. The injected errors differ between the two files,
-// so a pair shows whose cause counts.
+// oneFileRefusals lists the refusals of one file. The injected errors differ between the two files, so
+// a pair shows whose cause counts.
 func oneFileRefusals(leaf string) []oneFileRefusal {
 	next, fault := recordFile(41, intended()), errors.New("fault of "+leaf)
 	denied := fmt.Errorf("refused opening of %s: %w", leaf, syscall.EACCES)
 	return []oneFileRefusal{
 		{"denied_opening", []byte{0}, []faultAt{{"open:" + leaf, 1, denied, false}}, "unreadable", denied},
+		{"failed_stat", next, []faultAt{{event: "stat:" + leaf, nth: 1}}, "unreadable", os.ErrClosed},
 		{"failed_read", next, []faultAt{{"read:" + leaf, 1, fault, false}}, "unreadable", fault},
+		{"failed_close", next, []faultAt{{"close:" + leaf, 1, fault, false}}, "unreadable", fault},
 		{"directory", "directory", nil, "unreadable", errShapeV1},
 		{"absent", nil, nil, "missing", os.ErrNotExist},
+		{"longer", append(bytes.Clone(next), 0), nil, "integrity", errShapeV1},
 		{"damaged", changed(next, 17), nil, "integrity", errShapeV1},
+		{"zero_length", []byte{}, nil, "integrity", errShapeV1},
+		{"zero_bytes", make([]byte, 16896), nil, "integrity", errShapeV1},
+		{"empty_frame", controlFile(0, nil), nil, "integrity", errShapeV1},
+		{"undecoded", controlFile(41, fixtureBytes(intended())[:404]), nil, "integrity", errShapeV1},
 		{"denied_empty", []byte{}, []faultAt{{"open:" + leaf, 1, denied, false}}, "integrity", errShapeV1},
 	}
 }
@@ -549,6 +557,21 @@ func TestLostAcknowledgementRecovery(t *testing.T) {
 		t.Run(row.name, func(t *testing.T) { checkRecovery(t, row) })
 	}
 	t.Run("written_files", testRecoveryOfWrittenFiles)
+	for _, leaf := range []string{"A", "B"} {
+		for _, refused := range examinedRefusals(leaf) {
+			t.Run("failed_close_after_"+refused.name, func(t *testing.T) { checkExaminedRecovery(t, leaf, refused) })
+		}
+	}
+}
+
+// checkExaminedRecovery fails the close of a file that was refused before its first read.
+func checkExaminedRecovery(t *testing.T, leaf string, refused examinedRefusal) {
+	a, b, closing := any(recordFile(41, intended())), refused.state, errors.New("close")
+	if leaf == "A" {
+		a, b = b, a
+	}
+	faults := append(slices.Clone(refused.faults), faultAt{"close:" + leaf, 1, closing, false})
+	checkRecovery(t, recoverRow{refused.name, a, b, faults, "unreadable", ResultV1{3, 0, true}, refused.cause}, closing)
 }
 
 // testRecoveryOfWrittenFiles recovers twice from the files that the transition wrote and then opens
@@ -571,8 +594,8 @@ func testRecoveryOfWrittenFiles(t *testing.T) {
 }
 
 // checkRecovery changes the files under the held lock only to reach the listed states. This is no
-// lawful second writer.
-func checkRecovery(t *testing.T, row recoverRow) {
+// lawful second writer. The given causes follow the cause of the row.
+func checkRecovery(t *testing.T, row recoverRow, after ...error) {
 	s, dir := existing(t, selected())
 	ack := errors.New("acknowledgement lost")
 	o := installFaults(t, s, faultAt{"ack", 1, ack, false})
@@ -586,7 +609,7 @@ func checkRecovery(t *testing.T, row recoverRow) {
 	o.faults = row.faults
 	r, err = s.RecoverV1()
 	e := wantLocal(t, r, err, "recover", row.code, row.result)
-	retained := wantRecoverCauses(t, e, original, row.cause)
+	retained := wantRecoverCauses(t, e, original, row.cause, after...)
 	wantSteps(t, o, row.recoverSteps("A", row.a), row.recoverSteps("B", row.b))
 	wantConsumed(t, o)
 	checkAfterRecovery(t, s, o, row.result, retained)
@@ -596,16 +619,16 @@ func checkRecovery(t *testing.T, row recoverRow) {
 	require(t, s.CloseV1())
 }
 
-// wantRecoverCauses requires the original error before the refused file and returns the error that
-// later calls carry.
-func wantRecoverCauses(t *testing.T, e, original *ErrorV1, refused error) *ErrorV1 {
+// wantRecoverCauses requires the original error, the refused file and then the given causes. It
+// returns the error that later calls carry.
+func wantRecoverCauses(t *testing.T, e, original *ErrorV1, refused error, after ...error) *ErrorV1 {
 	t.Helper()
 	if refused == nil {
 		wantCauses(t, e, original)
 		return original
 	}
 	leaves := causeLeaves(e.Cause)
-	if len(leaves) != 2 || !sameError(leaves[0], original) || !errors.Is(leaves[1], refused) {
+	if len(leaves) != 2+len(after) || !sameError(leaves[0], original) || !errors.Is(leaves[1], refused) || !slices.Equal(leaves[2:], after) {
 		t.Fatalf("recovery causes %v", leaves)
 	}
 	return e

@@ -354,15 +354,13 @@ func createRefusals() []refusalRow {
 		{"working_open", damaged, damaged, at("open:A"), "unreadable", fault},
 		{"working_read", damaged, damaged, at("read:A"), "unreadable", fault},
 		{"backup_close", damaged, damaged, at("close:B"), "unreadable", fault},
-		{"failed_read_beside_longer", long, old, at("read:B"), "unreadable", fault},
-		{"failed_read_beside_undecoded", undecoded, old, at("read:B"), "unreadable", fault},
 		{"failed_read_beside_record", old, damaged, at("read:B"), "unreadable", fault},
 	}
 	for _, special := range specialFileRefusals() {
 		special.a, special.b = withoutRecord(special.a), withoutRecord(special.b)
 		rows = append(rows, special)
 	}
-	return slices.Concat(rows, failedStatRefusals(), refusedReadingRows(), twoReadingRefusals())
+	return slices.Concat(rows, refusedReadingRows(), twoReadingRefusals(), deniedBesideRefused(true))
 }
 
 // withoutRecord keeps a special file and drops a regular one.

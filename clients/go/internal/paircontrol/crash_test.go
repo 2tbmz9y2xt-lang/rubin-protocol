@@ -534,12 +534,12 @@ func modeFaults(leaf string) (faults []faultAt, closing, release error) {
 	return []faultAt{{event: "chmod:" + leaf, nth: 1}, {"created:" + leaf, 1, closing, false}, {"release", 1, release, false}}, closing, release
 }
 
-// wantModeCauses requires the failed mode of the ended file before the given causes.
-func wantModeCauses(t *testing.T, e *ErrorV1, after ...error) {
+// wantCausesAfter requires a first cause of the given identity and then exactly the given causes.
+func wantCausesAfter(t *testing.T, e *ErrorV1, first error, after ...error) {
 	t.Helper()
 	leaves := causeLeaves(e.Cause)
-	if len(leaves) != 1+len(after) || !errors.Is(leaves[0], os.ErrClosed) || !slices.Equal(leaves[1:], after) {
-		t.Fatalf("mode causes %v, want a closed file and %v", leaves, after)
+	if len(leaves) != 1+len(after) || !errors.Is(leaves[0], first) || !slices.Equal(leaves[1:], after) {
+		t.Fatalf("ordered causes %v, want %v and %v", leaves, first, after)
 	}
 }
 
@@ -547,7 +547,7 @@ func testFailedModeOfCreation(t *testing.T) {
 	dir := directory(t)
 	faults, closing, release := modeFaults("A")
 	s, o, err := createWith(t, dir, identity(), faults...)
-	wantModeCauses(t, wantNilStore(t, s, err, "create", "precommit"), closing, release)
+	wantCausesAfter(t, wantNilStore(t, s, err, "create", "precommit"), os.ErrClosed, closing, release)
 	wantSteps(t, o, "open:dir close:dir open:A open:B create:A created:A release")
 	wantFiles(t, dir, []byte{}, nil)
 	wantOpenThenCreate(t, dir, "integrity")
@@ -562,11 +562,56 @@ func testFailedModeOfRepair(t *testing.T) {
 	}{{faults, []error{closing, release}}, {faults[:1], nil}} {
 		dir := installation(t, old, nil)
 		s, o, err := openWith(t, dir, row.faults...)
-		wantModeCauses(t, wantNilStore(t, s, err, "open", "unreadable"), row.causes...)
+		wantCausesAfter(t, wantNilStore(t, s, err, "open", "unreadable"), os.ErrClosed, row.causes...)
 		wantSteps(t, o, readA, "open:B create:B created:B release")
 		wantFiles(t, dir, old, []byte{})
 		wantNextOpen(t, dir, selected(), 40)
 	}
+}
+
+// examinedRefusal is a file that is refused after its opening and before its first read.
+type examinedRefusal struct {
+	name   string
+	state  any
+	faults []faultAt
+	cause  error
+}
+
+// examinedRefusals refuses a file that is not regular and one whose stat fails.
+func examinedRefusals(leaf string) []examinedRefusal {
+	return []examinedRefusal{
+		{"directory_" + leaf, "directory", nil, errShapeV1},
+		{"failed_stat_" + leaf, recordFile(41, intended()), []faultAt{{event: "stat:" + leaf, nth: 1}}, os.ErrClosed},
+	}
+}
+
+// TestExaminedFileAndCloseCauses fails the close of a file that was refused before its first read.
+func TestExaminedFileAndCloseCauses(t *testing.T) {
+	for _, creating := range []bool{false, true} {
+		for _, leaf := range []string{"A", "B"} {
+			for _, refused := range examinedRefusals(leaf) {
+				t.Run(fmt.Sprintf("create_%t/%s", creating, refused.name), func(t *testing.T) { checkExaminedFile(t, creating, leaf, refused) })
+			}
+		}
+	}
+}
+
+func checkExaminedFile(t *testing.T, creating bool, leaf string, refused examinedRefusal) {
+	a, b, steps := any(recordFile(41, intended())), refused.state, readA+" open:B close:B release"
+	if leaf == "A" {
+		a, b, steps = b, a, "open:A close:A release"
+	}
+	call := "open"
+	if creating {
+		call, steps = "create", "open:dir close:dir "+steps
+	}
+	dir, closing, release := installation(t, a, b), errors.New("close"), errors.New("release")
+	before := diskBytes(t, dir)
+	faults := append(slices.Clone(refused.faults), faultAt{"close:" + leaf, 1, closing, false}, faultAt{"release", 1, release, false})
+	s, o, err := constructWith(t, dir, creating, faults...)
+	wantCausesAfter(t, wantNilStore(t, s, err, call, "unreadable"), refused.cause, closing, release)
+	wantSteps(t, o, steps)
+	wantUnchanged(t, o, dir, before)
 }
 
 // testFailedReadOfCreation requires a failed read of either file to leave both damaged files.
