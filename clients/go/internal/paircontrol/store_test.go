@@ -115,8 +115,18 @@ func wantResult(t *testing.T, got ResultV1, err error, want ResultV1, label stri
 	}
 }
 
+// releaseAtEnd frees the directory of an owner that a failing test leaves open. A second close of
+// the owner is no failure.
+func releaseAtEnd(t *testing.T, s *Store) {
+	t.Helper()
+	if s != nil {
+		t.Cleanup(func() { _ = s.CloseV1() })
+	}
+}
+
 func wantNilStore(t *testing.T, s *Store, err error, op, code string) *ErrorV1 {
 	t.Helper()
+	releaseAtEnd(t, s)
 	if s != nil {
 		t.Fatal("failed constructor escaped a Store")
 	}
@@ -139,6 +149,7 @@ func TestConstructorsAndReadOnly(t *testing.T) {
 	dir, id := directory(t), identity()
 	s, err := CreateV1(dir, id, NewInstallationProofV1{Identity: id})
 	require(t, err)
+	releaseAtEnd(t, s)
 	want := RecordV1{Identity: id, Selector: 1}
 	wantRecord(t, s, want)
 	attempt, err := s.PersistIntentV1(context.Background(), 0, replacement(), nil)
@@ -163,6 +174,7 @@ func TestConstructorsAndReadOnly(t *testing.T) {
 	wantLocal(t, r, err, "persist_intent", "closed", ResultV1{})
 	s, err = OpenV1(dir, id)
 	require(t, err)
+	releaseAtEnd(t, s)
 	wantRecord(t, s, want)
 	require(t, s.CloseV1())
 	if !bytes.Equal(before, diskBytes(t, dir)) {
@@ -255,8 +267,14 @@ const (
 	firstRecord = createFiles + " " + writeB + " " + syncDir + " " + writeA + " " + writeB + " ack"
 )
 
+// TestCreateReplacesFilesWithoutRecord writes the first record of 120 bytes. It also compares the
+// backup at its first sync, before the record replaces the empty frame.
 func TestCreateReplacesFilesWithoutRecord(t *testing.T) {
-	first := recordFile(40, unselected(controlledIdentity()))
+	record := unselected(identity())
+	if n := len(fixtureBytes(record)); n != 120 {
+		t.Fatalf("first record has %d bytes", n)
+	}
+	first := recordFile(40, record)
 	damaged, empty, zero := changed(first, 0), controlFile(0, nil), []byte{}
 	for _, row := range []struct {
 		name         string
@@ -274,18 +292,21 @@ func TestCreateReplacesFilesWithoutRecord(t *testing.T) {
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			dir := installation(t, row.a, row.b)
-			s, o, err := createWith(t, dir, controlledIdentity())
+			s, o, err := createWith(t, dir, identity())
 			require(t, err)
 			wantSteps(t, o, "open:dir close:dir", row.reads, row.clear, firstRecord)
-			want := recordFile(1, unselected(controlledIdentity()))
+			want := recordFile(1, record)
 			wantFiles(t, dir, want, want)
+			if synced := o.synced["B"]; len(synced) != 2 || !bytes.Equal(synced[0], empty) {
+				t.Fatal("the first sync of the backup does not hold the empty frame")
+			}
 			wantNames(t, dir, leafA, leafB)
-			wantRecord(t, s, unselected(controlledIdentity()))
+			wantRecord(t, s, record)
 			wantConsumed(t, o)
-			r, err := selectInitial(s)
+			r, err := s.SelectFirstV1(context.Background(), identity(), initialPair())
 			wantResult(t, r, err, ResultV1{2, 1, false}, "first selection")
 			require(t, s.CloseV1())
-			wantNextOpen(t, dir, firstSelected(controlledIdentity(), initialPair()), 2)
+			wantNextOpen(t, dir, firstSelected(identity(), initialPair()), 2)
 		})
 	}
 }
@@ -298,7 +319,7 @@ const (
 
 // createRefusals covers states and calls that a creation refuses. A row named foreign adds one name.
 func createRefusals() []refusalRow {
-	old, fault, name, record := recordFile(40, selected()), errors.New("file fault"), errors.New(foreignNameText), errors.New(recordText)
+	old, fault, name, record := recordFile(40, selected()), errors.New("file fault"), unnamedError(foreignNameText), unnamedError(recordText)
 	other, damaged := recordFile(40, otherInstallation(selected())), changed(old, 17)
 	long, undecoded := append(bytes.Clone(old), 0), controlFile(40, fixtureBytes(selected())[:182])
 	at := func(event string) []faultAt { return []faultAt{{event, 1, fault, false}} }
@@ -385,7 +406,7 @@ func testCreateReadsWholeListing(t *testing.T) {
 	if len(unread) != 0 {
 		t.Fatalf("names left unread by the listing: %v", unread)
 	}
-	wantOneCause(t, wantNilStore(t, s, err, "create", "refused"), errors.New(foreignNameText))
+	wantOneCause(t, wantNilStore(t, s, err, "create", "refused"), unnamedError(foreignNameText))
 	wantUnchanged(t, o, dir, before)
 }
 
@@ -461,7 +482,7 @@ func TestCreateRefusesOtherProof(t *testing.T) {
 			field.edit(&proof.Identity)
 			s, err := CreateV1(dir, identity(), proof)
 			e := wantNilStore(t, s, err, "create", "refused")
-			wantOneCause(t, e, errors.New("paircontrol: positive installation proof required"))
+			wantOneCause(t, e, unnamedError("paircontrol: positive installation proof required"))
 			wantNames(t, dir)
 		})
 	}
@@ -489,6 +510,7 @@ func TestCreatedFilesIgnoreUmask(t *testing.T) {
 				}
 				s, err := withUmask(mask, start)
 				require(t, err)
+				releaseAtEnd(t, s)
 				require(t, s.CloseV1())
 				for _, leaf := range []string{leafA, leafB} {
 					info, err := os.Stat(filepath.Join(dir, leaf))

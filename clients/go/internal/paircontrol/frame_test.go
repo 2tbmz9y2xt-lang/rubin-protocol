@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io/fs"
 	"math"
 	"os"
@@ -75,6 +76,14 @@ func retired() RecordV1 {
 
 func otherInstallation(v RecordV1) RecordV1 {
 	v.Identity.InstallationID[1] = 1
+	return v
+}
+
+// otherPair changes the selected pair of a record without an intent and keeps the sequence.
+func otherPair(v RecordV1) RecordV1 {
+	pair := *v.Selected
+	pair.AuthoritySequence++
+	v.Selected = &pair
 	return v
 }
 
@@ -215,6 +224,7 @@ func startBounded(t *testing.T, dir string, start func() (*Store, error)) (*Stor
 	case <-done:
 	case <-time.After(5 * time.Second):
 		releaseReader(t, dir, done)
+		releaseAtEnd(t, s)
 		t.Fatal("constructor waited on a file of the installation")
 	}
 	return s, err
@@ -237,6 +247,7 @@ func openWith(t *testing.T, dir string, faults ...faultAt) (*Store, *observedFS,
 	holder := &Store{dir: dir}
 	o := installFaults(t, holder, faults...)
 	s, err := startBounded(t, dir, func() (*Store, error) { return startV1(dir, identity(), nil, holder.ops) })
+	releaseAtEnd(t, s)
 	wantConsumed(t, o)
 	return s, o, err
 }
@@ -247,6 +258,7 @@ func createWith(t *testing.T, dir string, id IdentityV1, faults ...faultAt) (*St
 	holder := &Store{dir: dir}
 	o := installFaults(t, holder, faults...)
 	s, err := startBounded(t, dir, func() (*Store, error) { return startV1(dir, id, &NewInstallationProofV1{id}, holder.ops) })
+	releaseAtEnd(t, s)
 	wantConsumed(t, o)
 	return s, o, err
 }
@@ -256,6 +268,7 @@ func wantReopen(t *testing.T, dir string, want RecordV1, generation uint64) {
 	t.Helper()
 	s, err := OpenV1(dir, want.Identity)
 	require(t, err)
+	releaseAtEnd(t, s)
 	wantRecord(t, s, want)
 	wantFiles(t, dir, recordFile(generation, want), recordFile(generation, want))
 	require(t, s.CloseV1())
@@ -266,6 +279,7 @@ func wantNextOpen(t *testing.T, dir string, want RecordV1, generation uint64) {
 	t.Helper()
 	s, err := OpenV1(dir, want.Identity)
 	require(t, err)
+	releaseAtEnd(t, s)
 	wantRecord(t, s, want)
 	wantFiles(t, dir, recordFile(generation, want), recordFile(generation, want))
 	wantNextChange(t, s, want, generation)
@@ -338,7 +352,7 @@ func repairRows() []repairRow {
 }
 
 // damagedRows holds further kinds of damage. The frames with a matching digest differ from a valid
-// one only in the named part. The last row is a valid record at generation 0.
+// one only in the named part. No record is valid at generation 0.
 func damagedRows() []repairRow {
 	old, next := recordFile(40, selected()), recordFile(41, intended())
 	image, magic := fixtureBytes(selected()), "RBNPAIR\x01"
@@ -354,7 +368,8 @@ func damagedRows() []repairRow {
 		{"working_frame_generation", stampBytes(40, frameBytes(magic, 41, size, image)), old, selected(), 41, reads, both},
 		{"working_length_above_limit", controlFile(40, make([]byte, 16385)), old, selected(), 41, reads, both},
 		{"working_length_above_int", stampBytes(40, frameBytes(magic, 40, 1<<63+size, image)), old, selected(), 41, reads, both},
-		{"generation_zero", recordFile(0, selected()), nil, selected(), 0, readA + " open:B", makeB + " " + writeB},
+		{"working_generation_zero", recordFile(0, selected()), old, selected(), 41, reads, both},
+		{"working_without_last_unit", slices.Concat(next[:16384], old[16384:]), old, selected(), 41, reads, both},
 	}
 }
 
@@ -369,6 +384,7 @@ func TestOpenRepairsBothFiles(t *testing.T) {
 			o := installFaults(t, holder)
 			s, err := startV1(dir, row.want.Identity, nil, holder.ops)
 			require(t, err)
+			releaseAtEnd(t, s)
 			wantSteps(t, o, row.reads, row.repair)
 			wantFiles(t, dir, recordFile(row.generation, row.want), recordFile(row.generation, row.want))
 			wantRecord(t, s, row.want)
@@ -413,8 +429,32 @@ func TestTransitionAfterRepair(t *testing.T) {
 	}
 }
 
+// TestOpenRepairsOneChangedStamp changes one byte of one stamp, in the 33 units and in the eight
+// places of the last stamp.
+func TestOpenRepairsOneChangedStamp(t *testing.T) {
+	old, repaired := recordFile(40, selected()), recordFile(41, selected())
+	var places []int
+	for unit := range 33 {
+		places = append(places, unit*512)
+	}
+	for at := range 8 {
+		places = append(places, 32*512+at)
+	}
+	for _, at := range slices.Compact(places) {
+		t.Run(fmt.Sprintf("unit_%d_byte_%d", at/512, at%512), func(t *testing.T) {
+			view := bytes.Clone(old)
+			view[at] ^= 0xa5
+			dir := installation(t, view, old)
+			s, _, err := openWith(t, dir)
+			require(t, err)
+			wantFiles(t, dir, repaired, repaired)
+			require(t, s.CloseV1())
+		})
+	}
+}
+
 // refusalRow is a state that a constructor refuses with one cause. A cause without a name in the
-// package is given by its text.
+// package is an unnamedError.
 type refusalRow struct {
 	name   string
 	a, b   any
@@ -435,6 +475,8 @@ func recordRefusals() []refusalRow {
 		{"foreign_working", recordFile(41, otherInstallation(selected())), old, nil, "identity", errShapeV1},
 		{"damaged_beside_foreign", damaged, other, nil, "identity", errShapeV1},
 		{"one_generation_two_records", old, recordFile(40, intended()), nil, "integrity", errShapeV1},
+		{"one_generation_one_sequence", old, recordFile(40, otherPair(selected())), nil, "integrity", errShapeV1},
+		{"generation_zero_beside_absent", recordFile(0, selected()), nil, nil, "integrity", errShapeV1},
 		{"backup_newer", old, next, nil, "integrity", errShapeV1},
 		{"undecoded_backup", damaged, undecoded, nil, "integrity", errShapeV1},
 		{"undecoded_working", undecoded, old, nil, "integrity", errShapeV1},
@@ -561,13 +603,26 @@ func wantUnchanged(t *testing.T, o *observedFS, dir string, before []byte) {
 	}
 }
 
-// wantOneCause requires a single cause that is the given error, or has its text if the package
-// gives it no name.
+// unnamedError gives the text of a cause that has no name in the package or in a library.
+type unnamedError string
+
+func (e unnamedError) Error() string { return string(e) }
+
+// wantOneCause requires a single cause. It compares the identity of an error with a name and the
+// text of an unnamedError.
 func wantOneCause(t *testing.T, e *ErrorV1, want error) {
 	t.Helper()
 	leaves := causeLeaves(e.Cause)
-	if len(leaves) != 1 || !errors.Is(leaves[0], want) && leaves[0].Error() != want.Error() {
-		t.Fatalf("causes %v, want %v", leaves, want)
+	if len(leaves) != 1 {
+		t.Fatalf("causes %v, want one", leaves)
+	}
+	var text unnamedError
+	same := errors.Is(leaves[0], want)
+	if errors.As(want, &text) {
+		same = leaves[0].Error() == string(text)
+	}
+	if !same {
+		t.Fatalf("cause %v, want %v", leaves[0], want)
 	}
 }
 
@@ -608,6 +663,7 @@ func TestInterruptedRepairKeepsBackup(t *testing.T) {
 			s, o, err := openWith(t, dir, faultAt{"write:A", 1, stop, true})
 			wantSteps(t, o, readA, readB, "modify:A write:A finish:A release")
 			wantCauses(t, wantNilStore(t, s, err, "open", "unreadable"), stop)
+			wantFiles(t, dir, torn(repair, view), old)
 			place(t, dir, leafA, damaged)
 			wantNextOpen(t, dir, selected(), 41)
 		})
@@ -677,6 +733,7 @@ func testUnsyncedWorkingRepair(t *testing.T) {
 	dir := installation(t, next, old)
 	s, _, err := openWith(t, dir, faultAt{"sync:A", 1, stop, false})
 	wantCauses(t, wantNilStore(t, s, err, "open", "unreadable"), stop)
+	wantFiles(t, dir, next, old)
 	place(t, dir, leafA, torn(next, old))
 	wantNextOpen(t, dir, selected(), 41)
 }
@@ -703,6 +760,7 @@ func wantLimitRefusal(t *testing.T, s *Store, o *observedFS, v RecordV1, op stri
 	wantEvents(t, o, 0)
 	wantOneCause(t, e, cause)
 	checkBlockedNext(t, s, o, e, want, v, v)
+	wantFiles(t, s.dir, recordFile(lastGeneration, v), recordFile(lastGeneration, v))
 	require(t, s.CloseV1())
 	wantReopen(t, s.dir, v, lastGeneration)
 }
@@ -738,7 +796,7 @@ func TestLastGeneration(t *testing.T) {
 		v.Sequence = math.MaxUint64
 		s, o := openLast(t, v)
 		r, err := s.PersistIntentV1(context.Background(), math.MaxUint64, replacement(), nil)
-		wantLimitRefusal(t, s, o, v, "persist_intent", r, err, errors.New("paircontrol: sequence exhausted"))
+		wantLimitRefusal(t, s, o, v, "persist_intent", r, err, unnamedError("paircontrol: sequence exhausted"))
 	})
 	t.Run("last_transition", testLastTransition)
 	t.Run("last_repair", testLastRepair)

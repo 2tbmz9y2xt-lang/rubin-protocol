@@ -841,6 +841,7 @@ func testFirstCleanWriteFailure(t *testing.T) {
 			if next == "retry" {
 				wantRecord(t, s, unselected(controlledIdentity()))
 			} else {
+				wantFiles(t, dir, recordFile(1, unselected(controlledIdentity())), recordFile(1, unselected(controlledIdentity())))
 				owner = wantReopened(t, s, dir, unselected(controlledIdentity()))
 				second = installFaults(t, owner)
 			}
@@ -857,29 +858,30 @@ func testFirstCleanWriteFailure(t *testing.T) {
 	}
 }
 
-// latchedRow gives the ordered faults of one selection, its write calls on both files and the
-// generation and record of the next open.
+// latchedRow gives the ordered faults of one selection, its write calls on both files, the files
+// that it leaves and the generation and record of the next open.
 type latchedRow struct {
 	name, code      string
 	result          ResultV1
 	faults          []faultAt
 	working, backup int
+	a, b            []byte
 	generation      uint64
 	reopen          RecordV1
 }
 
 func latchedRows() []latchedRow {
 	none, chosen := unselected(controlledIdentity()), firstSelected(controlledIdentity(), initialPair())
-	unknown := ResultV1{3, 0, true}
+	first, second, unknown := recordFile(1, none), recordFile(2, chosen), ResultV1{3, 0, true}
 	write, sync := fmt.Errorf("write: %w", syscall.EIO), fmt.Errorf("sync: %w", syscall.EIO)
 	return []latchedRow{
 		{"write_and_working_close", "unresolved", unknown, []faultAt{
 			{"write:A", 1, errors.New("working write"), false},
 			{"finish:A", 1, errors.New("working close"), false},
-		}, 1, 0, 1, none},
-		{"backup_close", "postcommit_new", ResultV1{2, 1, true}, []faultAt{{"finish:B", 1, errors.New("backup close"), false}}, 1, 1, 2, chosen},
-		{"write_eio", "unresolved", unknown, []faultAt{{"write:A", 1, write, false}}, 1, 0, 1, none},
-		{"sync_eio", "unresolved", unknown, []faultAt{{"sync:A", 1, sync, false}}, 1, 0, 2, chosen},
+		}, 1, 0, first, first, 1, none},
+		{"backup_close", "postcommit_new", ResultV1{2, 1, true}, []faultAt{{"finish:B", 1, errors.New("backup close"), false}}, 1, 1, second, second, 2, chosen},
+		{"write_eio", "unresolved", unknown, []faultAt{{"write:A", 1, write, false}}, 1, 0, first, first, 1, none},
+		{"sync_eio", "unresolved", unknown, []faultAt{{"sync:A", 1, sync, false}}, 1, 0, second, first, 2, chosen},
 	}
 }
 
@@ -892,7 +894,6 @@ func testFirstLatched(t *testing.T) {
 }
 
 func checkFirstLatched(t *testing.T, row latchedRow, next string) {
-	t.Helper()
 	none, chosen := unselected(controlledIdentity()), firstSelected(controlledIdentity(), initialPair())
 	s, o, dir := created(t, controlledIdentity())
 	var want []error
@@ -916,6 +917,7 @@ func checkFirstLatched(t *testing.T, row latchedRow, next string) {
 	wantDirectoryBusy(t, s)
 	wantControlEffects(t, o, 0, 0)
 	wantConsumed(t, o)
+	wantFiles(t, dir, row.a, row.b)
 	require(t, s.CloseV1())
 	wantNextOpen(t, dir, row.reopen, row.generation)
 }
@@ -966,7 +968,8 @@ func checkFirstRecovery(t *testing.T, readable bool) {
 	chosen := firstSelected(controlledIdentity(), initialPair())
 	s, o, dir, original, lost := loseAcknowledgement(t)
 	wantObserved(t, s, RecordV1{}, original)
-	wantOnePublication(t, o, dir)
+	wantSteps(t, o, writeA, writeB, "ack")
+	wantWrites(t, o, 1, 1)
 	code, result, record, reads := "postcommit_new", ResultV1{2, 1, true}, chosen, readA
 	refused := errors.New("control open refused")
 	if !readable {
@@ -1006,6 +1009,8 @@ func checkFirstRecovery(t *testing.T, readable bool) {
 	}
 	wantEvents(t, o, n)
 	wantConsumed(t, o)
+	wantNames(t, dir, leafA, leafB)
+	wantFiles(t, dir, recordFile(2, chosen), recordFile(2, chosen))
 	wantReopened(t, s, dir, chosen)
 }
 
@@ -1050,6 +1055,7 @@ func testFirstRecoveryAfterRefusal(t *testing.T) {
 			}
 			wantStepsFrom(t, o, n, readA, readB)
 			wantObserved(t, s, chosen, original)
+			wantFiles(t, dir, recordFile(2, chosen), recordFile(2, chosen))
 			wantReopened(t, s, dir, chosen)
 		})
 	}

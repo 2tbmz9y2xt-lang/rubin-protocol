@@ -45,6 +45,7 @@ func TestReplacementDurability(t *testing.T) {
 				require(t, s.CloseV1())
 				s, err = OpenV1(dir, identity())
 				require(t, err)
+				releaseAtEnd(t, s)
 				wantRecord(t, s, v)
 				r, err = s.PersistIntentV1(context.Background(), 18, i, nil)
 				require(t, err)
@@ -105,6 +106,7 @@ func TestRetirementGapAndRetainedRefusal(t *testing.T) {
 		require(t, s.CloseV1())
 		s, err = OpenV1(dir, identity())
 		require(t, err)
+		releaseAtEnd(t, s)
 		wantRecord(t, s, v)
 		if _, err := os.Stat(filepath.Join(dir, "D17")); !errors.Is(err, os.ErrNotExist) {
 			t.Fatal("control retirement created a destination")
@@ -152,6 +154,7 @@ func TestPositiveDamagePreservesExistingOwner(t *testing.T) {
 		require(t, s.CloseV1())
 		s, err = OpenV1(dir, identity())
 		require(t, err)
+		releaseAtEnd(t, s)
 		wantRecord(t, s, v)
 		r, err = s.RecordDamageV1(context.Background(), 18, originalPair(), reference())
 		wantResult(t, r, err, ResultV1{1, 18, false}, "same positive disposition not idempotent")
@@ -201,12 +204,14 @@ func TestAdmissionPriorityAndExhaustion(t *testing.T) {
 	o2 := installFaults(t, s2)
 	r, err = s2.PersistIntentV1(context.Background(), math.MaxUint64, replacement(), nil)
 	e = wantLocal(t, r, err, "persist_intent", "refused", ResultV1{1, math.MaxUint64, true})
-	wantOneCause(t, e, errors.New("paircontrol: sequence exhausted"))
+	wantOneCause(t, e, unnamedError("paircontrol: sequence exhausted"))
 	wantEvents(t, o2, 0)
 	checkBlockedNext(t, s2, o2, e, r, v, v)
+	wantFiles(t, s2.dir, recordFile(40, v), recordFile(40, v))
 	require(t, s2.CloseV1())
 	fresh, err := OpenV1(s2.dir, identity())
 	require(t, err)
+	releaseAtEnd(t, fresh)
 	wantRecord(t, fresh, v)
 	require(t, fresh.CloseV1())
 	t.Run("last_increment_and_noop", func(t *testing.T) {
@@ -226,10 +231,11 @@ func TestAdmissionPriorityAndExhaustion(t *testing.T) {
 		}
 		r, err = s.RetireV1(context.Background(), math.MaxUint64, i.ID, reference(), nil)
 		e := wantLocal(t, r, err, "retire", "refused", ResultV1{1, math.MaxUint64, true})
-		if len(o.events) != effects || !bytes.Equal(before, diskBytes(t, dir)) {
-			t.Fatal("nonempty retirement at max changed complete image or acquired filesystem effects")
-		}
+		wantEvents(t, o, effects)
 		checkBlockedNext(t, s, o, e, r, v, v)
+		if !bytes.Equal(before, diskBytes(t, dir)) {
+			t.Fatal("nonempty retirement at max or a blocked call changed the installation")
+		}
 	})
 }
 

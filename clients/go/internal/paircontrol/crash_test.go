@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -40,7 +41,7 @@ type observedFS struct {
 	events          []string
 	files           map[*os.File]int
 	opened          map[*os.File]openedFile
-	durable         map[string][]byte
+	synced          map[string][][]byte
 	readBytes       int
 	releases        int
 	partial         bool
@@ -92,8 +93,8 @@ func (o *observedFS) leaf(path string) string {
 
 // durableOr returns the bytes of the last successful sync of a leaf, or the given bytes without one.
 func (o *observedFS) durableOr(leaf string, earlier []byte) []byte {
-	if b, synced := o.durable[leaf]; synced {
-		return b
+	if n := len(o.synced[leaf]); n != 0 {
+		return o.synced[leaf][n-1]
 	}
 	return earlier
 }
@@ -165,7 +166,7 @@ func (o *observedFS) sync(f *os.File) error {
 		if err != nil {
 			return err
 		}
-		o.durable[leaf] = b
+		o.synced[leaf] = append(o.synced[leaf], b)
 	}
 	return f.Sync()
 }
@@ -174,7 +175,7 @@ func installFaults(t *testing.T, s *Store, faults ...faultAt) *observedFS {
 	t.Helper()
 	o := &observedFS{
 		dir: s.dir, faults: faults, counts: map[string]int{},
-		files: map[*os.File]int{}, opened: map[*os.File]openedFile{}, durable: map[string][]byte{},
+		files: map[*os.File]int{}, opened: map[*os.File]openedFile{}, synced: map[string][][]byte{},
 	}
 	s.ops = fileOpsV1{
 		open: o.open, write: o.write, sync: o.sync,
@@ -251,10 +252,11 @@ func wantCauses(t *testing.T, e *ErrorV1, want ...error) {
 }
 
 // checkBlockedNext makes the next calls on a latched owner and requires the retained result, the
-// original error and no effect. The latch admits no recovery read.
+// original error and no file call. The latch admits no recovery read. It reads no file, so its
+// callers compare the files afterwards.
 func checkBlockedNext(t *testing.T, s *Store, o *observedFS, original *ErrorV1, want ResultV1, old, next RecordV1) {
 	t.Helper()
-	n, before := len(o.events), diskBytes(t, s.dir)
+	n := len(o.events)
 	expected := map[TruthV1]RecordV1{1: old, 2: next, 3: {}}[want.Truth]
 	wantObserved(t, s, expected, original)
 	r, err := s.RecoverV1()
@@ -264,9 +266,6 @@ func checkBlockedNext(t *testing.T, s *Store, o *observedFS, original *ErrorV1, 
 	r, err = s.RetireV1(context.Background(), 18, replacement().ID, reference(), nil)
 	wantBlockedCall(t, r, err, "retire", want, original)
 	wantEvents(t, o, n)
-	if !bytes.Equal(before, diskBytes(t, s.dir)) {
-		t.Fatal("blocked calls changed the installation")
-	}
 	wantHeldLock(t, s)
 }
 
@@ -430,6 +429,7 @@ func TestActualFileFailureMatrix(t *testing.T) {
 			_ = installFaults(t, s, faultAt{row.event, 1, cause, false})
 			r, err := s.PersistIntentV1(context.Background(), 17, replacement(), nil)
 			wantCauses(t, wantLocal(t, r, err, "persist_intent", "unresolved", ResultV1{3, 0, true}), cause)
+			wantFiles(t, dir, next, map[string][]byte{leafA: old, leafB: next}[row.leaf])
 			require(t, s.CloseV1())
 			place(t, dir, row.leaf, torn(next, old))
 			wantNextOpen(t, dir, row.reopen, 41)
@@ -447,13 +447,10 @@ func checkFailedTransition(t *testing.T, row transitionRow) {
 	wantCauses(t, e, failedStep{faults: row.faults}.causes()...)
 	wantConsumed(t, o)
 	if row.truth == 1 {
-		wantRecord(t, s, selected())
+		wantSnapshot(t, s, selected())
 		r, err = s.RecoverV1()
 		wantResult(t, r, err, ResultV1{}, "recovery after a refused opening")
-		o.faults = nil
-		r, err = s.PersistIntentV1(context.Background(), 17, replacement(), nil)
-		wantResult(t, r, err, ResultV1{2, 18, false}, "repeated transition")
-		row.a, row.b, row.reopen = recordFile(41, intended()), recordFile(41, intended()), intended()
+		checkRepeatedTransition(t, row)
 	} else {
 		checkBlockedNext(t, s, o, e, want, selected(), intended())
 	}
@@ -470,6 +467,32 @@ func checkFailedTransition(t *testing.T, row transitionRow) {
 	wantNextOpen(t, dir, row.reopen, generation)
 	fresh, err := CreateV1(dir, identity(), NewInstallationProofV1{identity()})
 	_ = wantNilStore(t, fresh, err, "create", "refused")
+}
+
+// wantSnapshot requires an open observation of the record and reads no file.
+func wantSnapshot(t *testing.T, s *Store, want RecordV1) {
+	t.Helper()
+	got, err := s.ObserveV1()
+	require(t, err)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("observed record %+v, want %+v", got, want)
+	}
+}
+
+// checkRepeatedTransition observes an owner after the refused opening of the row and then repeats
+// the call on it without the fault.
+func checkRepeatedTransition(t *testing.T, row transitionRow) {
+	s, dir := existing(t, selected())
+	o := installFaults(t, s, row.faults...)
+	r, err := s.PersistIntentV1(context.Background(), 17, replacement(), nil)
+	_ = wantLocal(t, r, err, "persist_intent", row.code, ResultV1{1, 17, false})
+	wantSnapshot(t, s, selected())
+	o.faults = nil
+	r, err = s.PersistIntentV1(context.Background(), 17, replacement(), nil)
+	wantResult(t, r, err, ResultV1{2, 18, false}, "repeated transition")
+	wantFiles(t, dir, recordFile(41, intended()), recordFile(41, intended()))
+	require(t, s.CloseV1())
+	wantNextOpen(t, dir, intended(), 41)
 }
 
 // TestCleanupCauseProducts fails a write or sync together with the close of the same file.
@@ -526,6 +549,7 @@ func testFailedModeOfCreation(t *testing.T) {
 	s, o, err := createWith(t, dir, identity(), faults...)
 	wantModeCauses(t, wantNilStore(t, s, err, "create", "precommit"), closing, release)
 	wantSteps(t, o, "open:dir close:dir open:A open:B create:A created:A release")
+	wantFiles(t, dir, []byte{}, nil)
 	wantOpenThenCreate(t, dir, "integrity")
 }
 
@@ -583,6 +607,7 @@ func wantOpenThenCreate(t *testing.T, dir, code string) {
 	_ = wantNilStore(t, s, err, "open", code)
 	s, err = CreateV1(dir, identity(), NewInstallationProofV1{identity()})
 	require(t, err)
+	releaseAtEnd(t, s)
 	wantRecord(t, s, unselected(identity()))
 	require(t, s.CloseV1())
 }
@@ -743,6 +768,7 @@ func runLockChild(t *testing.T, dir, stage string) {
 	} else {
 		s, err := OpenV1(dir, identity())
 		require(t, err)
+		releaseAtEnd(t, s)
 		s.ops = holder.ops
 		s.ops.sync = exitAfterSync
 		_, _ = s.PersistIntentV1(context.Background(), 17, replacement(), nil)
@@ -769,11 +795,12 @@ func TestActualProcessLockAndExit(t *testing.T) {
 		stage string
 		a     []byte
 		want  RecordV1
+		b     []byte
 	}{
-		{"persist/sync:A", old, intended()},
-		{"persist/sync:B", old, intended()},
-		{"open/sync:A", changed(old, 17), selected()},
-		{"open/sync:B", changed(old, 17), selected()},
+		{"persist/sync:A", old, intended(), old},
+		{"persist/sync:B", old, intended(), recordFile(41, intended())},
+		{"open/sync:A", changed(old, 17), selected(), old},
+		{"open/sync:B", changed(old, 17), selected(), recordFile(41, selected())},
 	} {
 		t.Run(row.stage, func(t *testing.T) {
 			dir := installation(t, row.a, old)
@@ -782,6 +809,7 @@ func TestActualProcessLockAndExit(t *testing.T) {
 			if !errors.As(err, &exit) || exit.ExitCode() != childExit {
 				t.Fatalf("child exit: %v %s", err, out)
 			}
+			wantFiles(t, dir, recordFile(41, row.want), row.b)
 			wantNextOpen(t, dir, row.want, 41)
 			fresh, err := CreateV1(dir, identity(), NewInstallationProofV1{identity()})
 			_ = wantNilStore(t, fresh, err, "create", "refused")
@@ -815,6 +843,9 @@ func testContendedRepair(t *testing.T) {
 	t.Cleanup(func() {
 		resume()
 		await(t, done)
+		if s != nil {
+			_ = s.CloseV1()
+		}
 	})
 	await(t, o.entered)
 	out, err := startLockChild(t, dir, "contended")
@@ -847,6 +878,7 @@ func TestCloseConsumesReportedReleaseFailureOnce(t *testing.T) {
 	// proved by this actual acquisition, never inferred from consumed Go state.
 	fresh, err := OpenV1(dir, identity())
 	require(t, err)
+	releaseAtEnd(t, fresh)
 	wantRecord(t, fresh, selected())
 	require(t, fresh.CloseV1())
 }

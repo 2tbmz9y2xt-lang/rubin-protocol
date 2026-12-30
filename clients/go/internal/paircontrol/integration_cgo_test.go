@@ -118,6 +118,7 @@ func TestActualNativeQuiescenceRetirementJoin(t *testing.T) {
 	require(t, s.CloseV1())
 	s, err = OpenV1(dir, identity())
 	require(t, err)
+	releaseAtEnd(t, s)
 	wantRecord(t, s, v)
 	require(t, s.CloseV1())
 }
@@ -218,6 +219,7 @@ func TestPReservationThroughEachOuterOperation(t *testing.T) {
 			require(t, s.CloseV1())
 			fresh, err := OpenV1(dir, identity())
 			require(t, err)
+			releaseAtEnd(t, fresh)
 			wantRecord(t, fresh, want)
 			require(t, fresh.CloseV1())
 			tx, err := p.Begin()

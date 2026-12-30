@@ -38,7 +38,8 @@ func encodeFrameV1(generation uint64, image []byte) []byte {
 }
 
 // decodeFrameV1 returns the generation and the record image of a valid file. The image of an
-// empty frame has no bytes. The record itself is not decoded.
+// empty frame has no bytes. Generation 0 is valid only for an empty frame. The record itself is
+// not decoded.
 func decodeFrameV1(file []byte) (generation uint64, image []byte, valid bool) {
 	generation, frame := unstampV1(file)
 	if !bytes.HasPrefix(frame, []byte(frameMagicV1)) {
@@ -47,6 +48,9 @@ func decodeFrameV1(file []byte) (generation uint64, image []byte, valid bool) {
 	framed := binary.LittleEndian.Uint64(frame[len(frameMagicV1):])
 	length := binary.LittleEndian.Uint64(frame[len(frameMagicV1)+8:])
 	if framed != generation {
+		return 0, nil, false
+	}
+	if generation == 0 && length != 0 {
 		return 0, nil, false
 	}
 	if length > maxImageV1 {

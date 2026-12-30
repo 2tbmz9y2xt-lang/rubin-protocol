@@ -312,6 +312,7 @@ func TestTerminalH1Bookkeeping(t *testing.T) {
 				writeFixture(t, dir, fixtureBytes(v))
 				s, err = OpenV1(dir, identity())
 				require(t, err)
+				releaseAtEnd(t, s)
 			}
 			beforeP, err := p.View()
 			require(t, err)
@@ -375,11 +376,14 @@ func TestTerminalH1Bookkeeping(t *testing.T) {
 				}
 				wantRecord(t, s, v)
 			} else {
+				retired := recordFile(42, v)
 				v.Sequence, v.Intent = 20, nil
+				wantFiles(t, dir, recordFile(43, v), retired)
 			}
 			require(t, s.CloseV1())
 			s, err = OpenV1(dir, identity())
 			require(t, err)
+			releaseAtEnd(t, s)
 			wantRecord(t, s, v)
 			if _, err := os.Stat(filepath.Join(dir, "D17")); !errors.Is(err, os.ErrNotExist) {
 				t.Fatal("historical D recreated")
@@ -399,6 +403,13 @@ type recoverRow struct {
 	cause  error
 }
 
+// otherSource is a valid record at the sequence of the new one with another source reference.
+func otherSource() RecordV1 {
+	v := intended()
+	v.Intent.SourceRef.Opaque[0] ^= 1
+	return v
+}
+
 func classifiedRecoverRows() []recoverRow {
 	old, next := recordFile(40, selected()), recordFile(41, intended())
 	unknown := ResultV1{3, 0, true}
@@ -409,6 +420,8 @@ func classifiedRecoverRows() []recoverRow {
 		{"old_at_two_generations", recordFile(41, selected()), old, nil, "postcommit_old", ResultV1{1, 17, true}, nil},
 		{"working_new_backup_old", next, old, nil, "unresolved", unknown, nil},
 		{"working_old_backup_new", old, next, nil, "unresolved", unknown, nil},
+		{"working_new_backup_other", next, recordFile(41, otherSource()), nil, "unresolved", unknown, nil},
+		{"working_other_backup_new", recordFile(41, otherSource()), next, nil, "unresolved", unknown, nil},
 	}
 	for _, other := range []struct {
 		name string
@@ -423,7 +436,7 @@ func classifiedRecoverRows() []recoverRow {
 			v.Selected.AuthoritySequence++
 			v.Intent.Old.AuthoritySequence++
 		}},
-		{"neither_source", intended(), func(v *RecordV1) { v.Intent.SourceRef.Opaque[0] ^= 1 }},
+		{"neither_source", otherSource(), func(*RecordV1) {}},
 		{"neither_comparand", intended(), func(v *RecordV1) { v.Intent.ComparandRef.OwnerID[1] = 1 }},
 		{"neither_destination", intended(), func(v *RecordV1) { v.Intent.Destination.DatabaseID[1] = 1 }},
 	} {
@@ -496,14 +509,26 @@ func TestLostAcknowledgementRecovery(t *testing.T) {
 	for _, row := range slices.Concat(classifiedRecoverRows(), refusedRecoverRows()) {
 		t.Run(row.name, func(t *testing.T) { checkRecovery(t, row) })
 	}
-	t.Run("reopen", func(t *testing.T) {
-		s, dir := existing(t, selected())
-		_ = installFaults(t, s, faultAt{"ack", 1, errors.New("lost"), false})
-		r, err := s.PersistIntentV1(context.Background(), 17, replacement(), nil)
-		_ = wantLocal(t, r, err, "persist_intent", "unresolved", ResultV1{3, 0, true})
-		require(t, s.CloseV1())
-		wantNextOpen(t, dir, intended(), 41)
-	})
+	t.Run("written_files", testRecoveryOfWrittenFiles)
+}
+
+// testRecoveryOfWrittenFiles recovers twice from the files that the transition wrote and then opens
+// again.
+func testRecoveryOfWrittenFiles(t *testing.T) {
+	s, dir := existing(t, selected())
+	o := installFaults(t, s, faultAt{"ack", 1, errors.New("lost"), false})
+	r, err := s.PersistIntentV1(context.Background(), 17, replacement(), nil)
+	original := wantLocal(t, r, err, "persist_intent", "unresolved", ResultV1{3, 0, true})
+	r, err = s.RecoverV1()
+	wantCauses(t, wantLocal(t, r, err, "recover", "postcommit_new", ResultV1{2, 18, true}), original)
+	r, err = s.RecoverV1()
+	wantCauses(t, wantLocal(t, r, err, "recover", "unresolved", ResultV1{2, 18, true}), original)
+	wantObserved(t, s, intended(), original)
+	wantSteps(t, o, writeA, writeB, "ack", readA, readB)
+	wantConsumed(t, o)
+	wantFiles(t, dir, recordFile(41, intended()), recordFile(41, intended()))
+	require(t, s.CloseV1())
+	wantNextOpen(t, dir, intended(), 41)
 }
 
 // checkRecovery changes the files under the held lock only to reach the listed states. This is no
@@ -518,7 +543,6 @@ func checkRecovery(t *testing.T, row recoverRow) {
 	wantSteps(t, o, writeA, writeB, "ack")
 	place(t, dir, leafA, row.a)
 	place(t, dir, leafB, row.b)
-	before := diskBytes(t, dir)
 	o.resetCounts()
 	o.faults = row.faults
 	r, err = s.RecoverV1()
@@ -526,10 +550,10 @@ func checkRecovery(t *testing.T, row recoverRow) {
 	retained := wantRecoverCauses(t, e, original, row.cause)
 	wantSteps(t, o, row.recoverSteps("A", row.a), row.recoverSteps("B", row.b))
 	wantConsumed(t, o)
-	if !bytes.Equal(before, diskBytes(t, dir)) {
+	checkAfterRecovery(t, s, o, row.result, retained)
+	if !bytes.Equal(diskBytes(t, dir), diskBytes(t, installation(t, row.a, row.b))) {
 		t.Fatal("recovery changed the installation")
 	}
-	checkAfterRecovery(t, s, o, row.result, retained)
 	require(t, s.CloseV1())
 }
 
@@ -670,6 +694,7 @@ func TestOriginalObservationSurvivesUnrelatedPAdvances(t *testing.T) {
 	require(t, s.CloseV1())
 	s, err = OpenV1(dir, identity())
 	require(t, err)
+	releaseAtEnd(t, s)
 	wantRecord(t, s, v)
 	policyChange(t, p, originalOwner(i), func(tx *policycontrol.Tx) error { return tx.AutoBlock() })
 	r, err = s.EndH1V1(context.Background(), 19, i.ID, p)
