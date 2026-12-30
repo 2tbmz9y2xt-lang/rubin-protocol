@@ -6,6 +6,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"math"
 	"reflect"
 	"runtime/debug"
@@ -190,7 +193,8 @@ func (w *admissionWorld) attempt(t *testing.T, tc admissionCase, later admission
 }
 
 // busy runs run inside the planner of an update with the whole lane held. The running update makes the store refuse a read or an update of run, and the
-// held lane leaves no byte that run could reserve on account.
+// held lane leaves no byte that run could reserve on account. A refusal shows only in the result of run. TestImageCompleteAdmissionNativeCalls covers the
+// calls whose error the admission would drop.
 func (w *admissionWorld) busy(t *testing.T, run func(*mdbx.OperationAccount)) {
 	t.Helper()
 	var held error
@@ -218,8 +222,8 @@ func (c *admissionCall) admit() (*imageCompleteAdmission, *ImageCompleteOutcomeV
 	return admitImageComplete(c.ctx, c.request)
 }
 
-// judge calls the admission once and checks its result, the calls of the source, context and clock, the grant and the request of the caller. facts is an
-// equal request built apart: its facts are in other memory, while its handles, its grant and its causes are the same.
+// judge calls the admission once and checks its result, the calls of the source, context and clock, the grant and the request of the caller. facts is a
+// request built apart by the same steps. A change of the pointers, lists or bytes behind the facts of one request does not reach the other.
 func (c *admissionCall) judge(w *admissionWorld, tc admissionCase, facts ImageCompleteRequestV1) {
 	c.t.Helper()
 	var given ImageCompleteRequestV1
@@ -247,8 +251,8 @@ func (c *admissionCall) judge(w *admissionWorld, tc admissionCase, facts ImageCo
 	c.assertCallerRequest(given, facts, grant)
 }
 
-// assertCallerRequest requires the handles and pointers of given and, unless a hook of the test changed the request, the balance of its grant and the
-// facts of before the call.
+// assertCallerRequest requires the handles and pointers of given and, unless the test set a hook, the balance of its grant and the facts of before the
+// call.
 func (c *admissionCall) assertCallerRequest(given, facts ImageCompleteRequestV1, grant ImageCompleteHistoryGrantV1) {
 	c.t.Helper()
 	if c.request == nil {
@@ -380,11 +384,14 @@ func TestImageCompleteAdmissionAccepts(t *testing.T) {
 	}})
 	w.check(t, admissionCase{name: "three_duties", item: admissionThreeDuties})
 	for _, row := range []admissionRow{
-		{"active_tip", func(q *ImageCompleteRequestV1) { *q.ActiveTip = 719 }},
+		{"active_tip_above_target", func(q *ImageCompleteRequestV1) { *q.ActiveTip = q.Path.Target.TipHeight + 1 }},
 		{"next_generation", func(q *ImageCompleteRequestV1) { q.Authority.Authority.NextGenerationID++ }},
 		{"checkpoint_without_last_byte", func(q *ImageCompleteRequestV1) {
 			progress := &q.Authority.Progress
 			progress.Payload = progress.Payload[:len(progress.Payload)-1]
+		}},
+		{"checkpoint_of_fixed_prefix", func(q *ImageCompleteRequestV1) {
+			q.Authority.Progress.Payload = q.Authority.Progress.Payload[:admissionPrefixBytes]
 		}},
 		{"zero_opening_config_and_law", func(q *ImageCompleteRequestV1) {
 			q.Input.OpeningConfig, q.Path.Context.LawPinDigest = mdbx.ConfigV1{}, [32]byte{}
@@ -396,22 +403,44 @@ func TestImageCompleteAdmissionAccepts(t *testing.T) {
 	}
 }
 
-// TestImageCompleteAdmissionCallback admits the request as it was before the first callback of the source changed it.
+// TestImageCompleteAdmissionNativeCalls requires that the source of the admission selects one method of the store and the account, the kind of the account.
+func TestImageCompleteAdmissionNativeCalls(t *testing.T) {
+	methods := map[string]bool{}
+	for _, owner := range []reflect.Type{reflect.TypeFor[*mdbx.Store](), reflect.TypeFor[*mdbx.OperationAccount]()} {
+		for i := range owner.NumMethod() {
+			methods[owner.Method(i).Name] = true
+		}
+	}
+	logicalMDBXAssert(t, methods["View"] && methods["UpdateImageV1"] && methods["WithReservation"], "methods of the store and the account = %v", methods)
+	file, err := parser.ParseFile(token.NewFileSet(), "image_complete_admission_mdbx_cgo.go", nil, parser.SkipObjectResolution)
+	logicalMDBXAssert(t, err == nil, "parse the admission: %v", err)
+	var selected []string
+	for node := range ast.Preorder(file) {
+		if use, ok := node.(*ast.SelectorExpr); ok && methods[use.Sel.Name] {
+			selected = append(selected, use.Sel.Name)
+		}
+	}
+	logicalMDBXAssert(t, slices.Equal(selected, []string{"IsLaneOperationV1"}), "the admission selects %v of the store and the account", selected)
+}
+
+// TestImageCompleteAdmissionCallback admits the request as it was before the first callback of the source changed it. The ordinary request has a carrier,
+// the replacement an outer record.
 func TestImageCompleteAdmissionCallback(t *testing.T) {
-	w := newAdmissionWorld(t, completeRetainedOld, 0xa6)
-	w.check(t, admissionCase{
-		name: "changed_request",
-		item: admissionThreeDuties,
-		edit: func(c *admissionCall) {
-			q, changed := c.request, false
-			c.run.hook = func(string) {
-				if !changed {
-					changed = true
-					spoilAdmissionRequest(q)
+	for i, shape := range []completeShape{completeRetainedOld, completeBase720} {
+		newAdmissionWorld(t, shape, 0xb2+byte(i)).check(t, admissionCase{
+			name: shape.name,
+			item: admissionThreeDuties,
+			edit: func(c *admissionCall) {
+				q, changed := c.request, false
+				c.run.hook = func(string) {
+					if !changed {
+						changed = true
+						spoilAdmissionRequest(q)
+					}
 				}
-			}
-		},
-	})
+			},
+		})
+	}
 }
 
 // spoilAdmissionRequest changes the facts of q, first behind the inner lists and pointers and then behind its own.
@@ -422,9 +451,17 @@ func spoilAdmissionRequest(q *ImageCompleteRequestV1) {
 	} {
 		list[0].Owner = i + 1
 	}
-	proof.Retained.Needs[0].Bytes, proof.Physical.Needs[0].Bytes, q.Outer.Raw[0] = math.MaxUint64, math.MaxUint64, 2
-	*proof, *q.Retention, *q.Outer, *q.Input.Grant = ImageCompleteRoomProofV1{}, ImageCompleteRetentionV1{}, ImageCompleteOuterRecordV1{}, ImageCompleteHistoryGrantV1{}
+	proof.Retained.Needs[0].Bytes, proof.Physical.Needs[0].Bytes = math.MaxUint64, math.MaxUint64
+	*proof, *q.Retention, *q.Input.Grant = ImageCompleteRoomProofV1{}, ImageCompleteRetentionV1{}, ImageCompleteHistoryGrantV1{}
 	summary, authority := &q.Input.TerminalSummary, q.Authority
+	if q.Outer != nil {
+		q.Outer.Raw[0] = 2
+		*q.Outer = ImageCompleteOuterRecordV1{}
+	}
+	if carrier := authority.SourceIntent; carrier != nil {
+		carrier.Payload[0] ^= 1
+		*carrier = mdbx.TreeSourceIntentV1{}
+	}
 	summary.LastKey[0] ^= 1
 	summary.Frontier.Levels[0].Depth++
 	summary.AfterBaseSupply.SetInt64(5)
@@ -447,6 +484,10 @@ func TestImageCompleteAdmissionArguments(t *testing.T) {
 	}
 	for _, row := range slices.Concat(admissionModeRows(), admissionOuterRows()) {
 		check(economy, admissionCase{name: "economy/" + row.name, change: row.change})
+	}
+	retained := newAdmissionWorld(t, completeRetainedOld, 0xb4)
+	for _, row := range admissionModeRows() {
+		check(retained, admissionCase{name: "retained_old/" + row.name, change: row.change})
 	}
 	for _, lists := range []struct {
 		name   string
@@ -494,6 +535,7 @@ func admissionNameRows() []admissionRow {
 		{"no_source", func(q *ImageCompleteRequestV1) { q.Input.Source = nil }},
 		{"typed_nil_source", func(q *ImageCompleteRequestV1) { q.Input.Source = (*historyRun)(nil) }},
 		{"no_owner", func(q *ImageCompleteRequestV1) { q.Owner = nil }},
+		{"owner_of_zero_value", func(q *ImageCompleteRequestV1) { q.Owner = "" }},
 		{"owner_not_comparable", func(q *ImageCompleteRequestV1) { q.Owner = []byte{1} }},
 		{"no_scope", func(q *ImageCompleteRequestV1) { q.Scope = "" }},
 		{"reader_set", func(q *ImageCompleteRequestV1) { q.Input.Reader = new(mdbx.Reader) }},
@@ -527,6 +569,9 @@ func admissionEntryRows() []admissionRow {
 		{"summary_and_unfinished", func(q *ImageCompleteRequestV1) { q.EntryUnfinished = true }},
 		{"summary_without_supply", func(q *ImageCompleteRequestV1) { q.Input.TerminalSummary.AfterBaseSupply = nil }},
 		{"summary_without_last_key", func(q *ImageCompleteRequestV1) { q.Input.TerminalSummary.LastKey = nil }},
+		{"summary_without_last_key_and_top_node", func(q *ImageCompleteRequestV1) {
+			q.Input.TerminalSummary.LastKey, q.Input.TerminalSummary.Top.Node = nil, nil
+		}},
 		{"summary_without_top_node", func(q *ImageCompleteRequestV1) { q.Input.TerminalSummary.Top.Node = nil }},
 	}
 }
@@ -596,6 +641,8 @@ func admissionOuterRows() []admissionRow {
 		{"found_and_absent", ImageCompleteOuterRecordV1{Found: true, Raw: raw, Absent: true}},
 		{"found_and_damaged", ImageCompleteOuterRecordV1{Found: true, Raw: raw, Damaged: true, Cause: cause}},
 		{"absent_and_damaged", ImageCompleteOuterRecordV1{Absent: true, Damaged: true, Cause: cause}},
+		{"found_and_failed", ImageCompleteOuterRecordV1{Found: true, Raw: raw, ReadFailed: true, Result: testOutcomeStorageIO, Cause: cause}},
+		{"absent_and_failed", ImageCompleteOuterRecordV1{Absent: true, ReadFailed: true, Result: testOutcomeStorageIO, Cause: cause}},
 		{"damaged_and_failed", ImageCompleteOuterRecordV1{Damaged: true, ReadFailed: true, Result: testOutcomeStorageIO, Cause: cause}},
 		{"damaged_without_cause", ImageCompleteOuterRecordV1{Damaged: true}},
 		{"damaged_with_typed_nil", ImageCompleteOuterRecordV1{Damaged: true, Cause: (*mdbx.EngineError)(nil)}},
@@ -605,6 +652,11 @@ func admissionOuterRows() []admissionRow {
 		{"failed_with_canonical_artifact_read", ImageCompleteOuterRecordV1{ReadFailed: true, Result: testOutcomeCanonicalArtifactRead, Cause: cause}},
 		{"failed_with_recovery_artifact", ImageCompleteOuterRecordV1{ReadFailed: true, Result: testOutcomeRecoveryArtifact, Cause: cause}},
 		{"failed_with_integrity", ImageCompleteOuterRecordV1{ReadFailed: true, Result: testOutcomeStoreIntegrity, Cause: cause}},
+		{"failed_with_precommit", ImageCompleteOuterRecordV1{ReadFailed: true, Result: testOutcomePrecommit, Cause: cause}},
+		{"failed_with_local_invariant", ImageCompleteOuterRecordV1{ReadFailed: true, Result: testOutcomeLocalInvariant, Cause: cause}},
+		{"failed_with_persistence_old", ImageCompleteOuterRecordV1{ReadFailed: true, Result: testOutcomePersistOld, Cause: cause}},
+		{"failed_with_persistence_new", ImageCompleteOuterRecordV1{ReadFailed: true, Result: testOutcomePersistNew, Cause: cause}},
+		{"failed_with_persistence_unknown", ImageCompleteOuterRecordV1{ReadFailed: true, Result: testOutcomePersistUnknown, Cause: cause}},
 	} {
 		rows = append(rows, admissionRow{"outer_" + state.name, func(q *ImageCompleteRequestV1) {
 			q.Outer = new(state.outer)
@@ -796,7 +848,7 @@ func TestImageCompleteAdmissionRoom(t *testing.T) {
 	w := newAdmissionWorld(t, completeRetainedOld, 0xae)
 	w.check(t, admissionCase{name: "physical/8392704", change: func(q *ImageCompleteRequestV1) { q.Room.Proof.Physical.Available = 8_392_704 }})
 	w.check(t, admissionNoRoom("physical/8392703", func(q *ImageCompleteRequestV1) { q.Room.Proof.Physical.Available = 8_392_703 }))
-	for _, row := range slices.Concat(admissionStateRows(), admissionOtherProofRows(), admissionUnionRows()) {
+	for _, row := range slices.Concat(admissionStateRows(), admissionOtherProofRows(), admissionOriginalRows(), admissionUnionRows()) {
 		w.check(t, admissionNoRoom(row.name, row.change))
 	}
 	for _, union := range admissionUnions() {
@@ -815,16 +867,37 @@ func TestImageCompleteAdmissionRoom(t *testing.T) {
 	changed := admissionNoRoom("changed_plan", func(q *ImageCompleteRequestV1) { q.Room = ImageCompleteRoomV1{PlanChanged: true} })
 	changed.category, changed.cause = testOutcomeStalePlan, outcomeExpectSameErr(errImageCompleteOvertaken)
 	w.check(t, changed)
-	duties := []ImageCompleteOwnershipDutyV1{admissionDuty(0x31, "archive"), admissionDuty(0x31, "relay")}
-	for _, row := range admissionDutyRows(duties...) {
-		tc := admissionNoRoom("proof_for_reordered_"+row.name+"_duties", func(q *ImageCompleteRequestV1) {
-			for _, list := range [][]ImageCompleteOwnershipDutyV1{q.Room.Proof.Duties.Headers, q.Room.Proof.Duties.Bodies, q.Room.Proof.Duties.Evidence} {
-				slices.Reverse(list)
-			}
-		})
-		tc.item = row.change
+	for _, tc := range admissionDutyProofCases() {
 		w.check(t, tc)
 	}
+}
+
+// admissionDutyProofCases gives the request two duties in one list and the proof the same owners in another order, another digest or no duty.
+func admissionDutyProofCases() (cases []admissionCase) {
+	duties := []ImageCompleteOwnershipDutyV1{admissionDuty(0x31, "archive"), admissionDuty(0x31, "relay")}
+	lists := func(edit func([]ImageCompleteOwnershipDutyV1)) func(*ImageCompleteRequestV1) {
+		return func(q *ImageCompleteRequestV1) {
+			for _, list := range [][]ImageCompleteOwnershipDutyV1{q.Room.Proof.Duties.Headers, q.Room.Proof.Duties.Bodies, q.Room.Proof.Duties.Evidence} {
+				edit(list)
+			}
+		}
+	}
+	for _, proof := range []admissionRow{
+		{"proof_for_reordered_", lists(slices.Reverse[[]ImageCompleteOwnershipDutyV1])},
+		{"proof_for_other_digest_of_", lists(func(list []ImageCompleteOwnershipDutyV1) {
+			if len(list) > 0 {
+				list[1].Digest[31] ^= 2
+			}
+		})},
+		{"proof_without_", func(q *ImageCompleteRequestV1) { q.Room.Proof.Duties = ImageCompleteDutiesV1{} }},
+	} {
+		for _, row := range admissionDutyRows(duties...) {
+			tc := admissionNoRoom(proof.name+row.name+"_duties", proof.change)
+			tc.item = row.change
+			cases = append(cases, tc)
+		}
+	}
+	return cases
 }
 
 // TestImageCompleteAdmissionRetained fits the seeds, indexes, headers and bodies beside the other retained needs exactly and refuses one byte less.
@@ -871,8 +944,10 @@ func admissionUnionRows() (rows []admissionRow) {
 			}})
 		}
 		add("need_without_identity", ImageCompleteRoomNeedV1{Bytes: 1})
+		add("identity_of_zero_value", ImageCompleteRoomNeedV1{Identity: "", Bytes: 1})
 		add("identity_not_comparable", ImageCompleteRoomNeedV1{Identity: []byte{1}, Bytes: 1})
 		add("identity_with_two_amounts", ImageCompleteRoomNeedV1{Identity: "other", Bytes: 1})
+		add("identity_with_larger_amount", ImageCompleteRoomNeedV1{Identity: "other", Bytes: 1 << 40})
 		rows = append(rows, admissionRow{union.name + "/short", func(q *ImageCompleteRequestV1) { union.of(q).Available-- }},
 			admissionRow{union.name + "/without_old_pair", func(q *ImageCompleteRequestV1) {
 				of := union.of(q)
@@ -921,10 +996,44 @@ func admissionOtherProofRows() []admissionRow {
 		{"proof_for_other_pair", func(q *ImageCompleteRequestV1) { q.Room.Proof.ExpectedOriginal.Destination.TargetCurrentID += 2 }},
 		{"proof_for_other_entry_count", func(q *ImageCompleteRequestV1) { q.Room.Proof.EntryCount++ }},
 		{"proof_for_other_logical_bytes", func(q *ImageCompleteRequestV1) { q.Room.Proof.LogicalBytes++ }},
+		{"proof_for_smaller_entry_count", func(q *ImageCompleteRequestV1) { q.Room.Proof.EntryCount-- }},
+		{"proof_for_smaller_logical_bytes", func(q *ImageCompleteRequestV1) { q.Room.Proof.LogicalBytes-- }},
 		{"proof_for_unfinished_entry", func(q *ImageCompleteRequestV1) { q.Room.Proof.EntryUnfinished = true }},
 		{"proof_for_summary_of_unfinished_entry", admissionUnfinished},
 		{"proof_for_header_duty", func(q *ImageCompleteRequestV1) { q.Room.Proof.Duties.Headers = slices.Clone(duty) }},
 		{"proof_for_body_duty", func(q *ImageCompleteRequestV1) { q.Room.Proof.Duties.Bodies = slices.Clone(duty) }},
 		{"proof_for_evidence_duty", func(q *ImageCompleteRequestV1) { q.Room.Proof.Duties.Evidence = slices.Clone(duty) }},
 	}
+}
+
+// admissionOriginalRows changes one field of the original of the proof in a row, walking its type. A changed database makes the proof foreign instead.
+func admissionOriginalRows() (rows []admissionRow) {
+	var walk func(owner reflect.Type, name string, at []int)
+	walk = func(owner reflect.Type, name string, at []int) {
+		if owner.Kind() != reflect.Struct {
+			rows = append(rows, admissionRow{"proof_for_other" + name, func(q *ImageCompleteRequestV1) {
+				changeAdmissionField(reflect.ValueOf(&q.Room.Proof.ExpectedOriginal).Elem().FieldByIndex(at))
+			}})
+			return
+		}
+		for i := range owner.NumField() {
+			if field := owner.Field(i); field.Name != "DatabaseID" {
+				walk(field.Type, name+"_"+field.Name, append(slices.Clone(at), i))
+			}
+		}
+	}
+	walk(reflect.TypeFor[ImageCompleteExpectedOriginalV1](), "", nil)
+	return rows
+}
+
+// changeAdmissionField flips a flag or the low bit of a number or of the first byte of an array.
+func changeAdmissionField(field reflect.Value) {
+	if field.Kind() == reflect.Bool {
+		field.SetBool(!field.Bool())
+		return
+	}
+	if field.Kind() == reflect.Array {
+		field = field.Index(0)
+	}
+	field.SetUint(field.Uint() ^ 1)
 }
