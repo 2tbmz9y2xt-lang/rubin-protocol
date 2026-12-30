@@ -442,6 +442,10 @@ func admissionLawfulItems() []admissionRow {
 			summary.AfterBaseSupply.SetInt64(0)
 			summary.Top.Kind = 0
 		}},
+		{"summary_without_entries_beside_stored_count", func(q *ImageCompleteRequestV1) {
+			summary := &q.Input.TerminalSummary
+			summary.EntryCount, summary.LastKey, summary.Top.Node = 0, nil, nil
+		}},
 		{"summary_without_entries_beside_key_and_node", func(q *ImageCompleteRequestV1) { q.Input.TerminalSummary.EntryCount = 0 }},
 	}
 }
@@ -787,12 +791,13 @@ func TestImageCompleteAdmissionChange(t *testing.T) {
 // TestImageCompleteAdmissionOuterRecord judges the durable outer record of a replacement before the bounds, the poll and the storage room.
 func TestImageCompleteAdmissionOuterRecord(t *testing.T) {
 	w := newAdmissionWorld(t, completeEconomy, 0xab)
-	release, database, mode := w.intent, w.intent, w.intent
+	release, database, mode, ordinary := w.intent, w.intent, w.intent, w.intent
+	ordinary.Replacement, ordinary.ReplacementMode = false, ImageReplacementNoneV1
 	release.Context.ReleasePinDigest, database.DatabaseID, mode.ReplacementMode = testHashByte(0x56), testHashByte(0x57), ImageReplacementRetainedOldV1
 	for _, row := range []struct {
 		name   string
 		record ImageSourceIntentV1
-	}{{"exact", w.intent}, {"other_release", release}, {"other_database", database}, {"other_mode", mode}} {
+	}{{"exact", w.intent}, {"other_release", release}, {"other_database", database}, {"other_mode", mode}, {"ordinary_intent", ordinary}} {
 		w.check(t, admissionCase{name: row.name, record: &row.record, change: func(q *ImageCompleteRequestV1) { q.Outer.Raw = logicalMDBXMust(row.record.Encode()) }})
 	}
 	w.check(t, admissionCase{name: "found_beside_cause_and_result", change: func(q *ImageCompleteRequestV1) {
