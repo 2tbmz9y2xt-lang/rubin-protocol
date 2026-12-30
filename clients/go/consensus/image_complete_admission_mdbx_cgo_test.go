@@ -968,9 +968,6 @@ func (p *admissionPackage) watched(used types.Object, methods map[types.Object]b
 // objects returns the objects that the identifiers in node use, in their order, with nil for an identifier that uses none. A function or method of a
 // generic instance is returned in its generic form.
 func (p *admissionPackage) objects(node ast.Node) (objects []types.Object) {
-	if node == nil {
-		return nil
-	}
 	for inner := range ast.Preorder(node) {
 		name, ok := inner.(*ast.Ident)
 		if !ok {
@@ -1014,13 +1011,24 @@ func (p *admissionPackage) uses(holders []types.Object, methods map[types.Object
 }
 
 // openReads counts the places from which object comes to the state of a store, through the functions of the package that it uses, and keeps the counts.
+// A place in a loop or in a function literal counts more than once, because it can run again.
 func (p *admissionPackage) openReads(object types.Object, methods map[types.Object]bool, counts map[types.Object]int) int {
 	if _, seen := counts[object]; !seen {
 		counts[object] = 0
 		if p.watched(object, methods) && object.Name() == "IsOpenV1" {
 			counts[object] = 1
 		}
-		for _, used := range p.objects(p.bodies[object]) {
+		var places []types.Object
+		if body := p.bodies[object]; body != nil {
+			places = p.objects(body)
+			for inner := range ast.Preorder(body) {
+				switch inner.(type) {
+				case *ast.ForStmt, *ast.RangeStmt, *ast.FuncLit:
+					places = append(places, p.objects(inner)...)
+				}
+			}
+		}
+		for _, used := range places {
 			reads := p.openReads(used, methods, counts)
 			counts[object] += reads
 		}
@@ -1178,7 +1186,7 @@ func TestImageCompleteAdmissionNativeCalls(t *testing.T) {
 	logicalMDBXAssert(t, slices.Equal(uses, []string{"Done", "Err", "IsLaneOperationV1", "IsOpenV1"}),
 		"the admission uses %q of a context and of the native functions naming the store, the account, a reservation owner or a reader", uses)
 	reads := p.openReads(root, methods, counts)
-	logicalMDBXAssert(t, reads == 1, "the admission reads the state of the store at %d places", reads)
+	logicalMDBXAssert(t, reads == 1, "the admission can read the state of the store %d times", reads)
 	logicalMDBXAssert(t, p.refusesAfterRead(p.bodies[root], counts), "the admission does not refuse after it read the state of the store")
 	state := p.state(holders)
 	logicalMDBXAssert(t, len(state) == 0, "the admission reaches package variables that can keep a fact: %q", state)
