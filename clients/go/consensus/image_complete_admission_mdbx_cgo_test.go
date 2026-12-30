@@ -436,6 +436,7 @@ func admissionLawfulItems() []admissionRow {
 			summary := &q.Input.TerminalSummary
 			summary.LogicalBytes, summary.Frontier, summary.UTXORoot = 0, ImageFrontierStateV1{}, [32]byte{}
 			summary.AfterBaseSupply.SetInt64(0)
+			summary.Top.Kind = 0
 		}},
 		{"summary_without_entries_beside_key_and_node", func(q *ImageCompleteRequestV1) { q.Input.TerminalSummary.EntryCount = 0 }},
 	}
@@ -448,6 +449,12 @@ func admissionLawfulForms() []admissionRow {
 		{"pin_at_genesis", func(q *ImageCompleteRequestV1) { q.Path.Context.PinHeight = 0 }},
 		{"path_of_target_height_alone", func(q *ImageCompleteRequestV1) {
 			*q.Path = ImageCompletePathV1{Target: mdbx.RecoveryTargetV1{TipHeight: 1}}
+		}},
+		{"path_with_other_copies_and_formats", func(q *ImageCompleteRequestV1) {
+			q.Path.Target.ChainID[0] ^= 1
+			q.Path.Target.GenesisHash[0] ^= 1
+			q.Path.Context.CommitmentVersion++
+			q.Path.Context.HeaderBytes++
 		}},
 		{"carrier_with_changed_byte", func(q *ImageCompleteRequestV1) { q.Authority.SourceIntent.Payload[0] ^= 1 }},
 		{"envelope_of_checkpoint_and_carrier_alone", func(q *ImageCompleteRequestV1) {
@@ -464,6 +471,7 @@ func admissionLawfulForms() []admissionRow {
 			q.Room.Proof.Retained = ImageCompleteRoomUnionV1{Needs: []ImageCompleteRoomNeedV1{{Identity: 7}}}
 			q.Room.Proof.Physical = ImageCompleteRoomUnionV1{Needs: []ImageCompleteRoomNeedV1{{Identity: 7}}}
 		}},
+		{"proof_beside_cause_without_failure", func(q *ImageCompleteRequestV1) { q.Room.Cause = admissionIOError() }},
 		{"proof_with_empty_lists", func(q *ImageCompleteRequestV1) {
 			none := []ImageCompleteOwnershipDutyV1{}
 			q.Room.Proof.Duties = ImageCompleteDutiesV1{Headers: none, Bodies: none, Evidence: none}
@@ -771,6 +779,9 @@ func TestImageCompleteAdmissionOuterRecord(t *testing.T) {
 	}{{"exact", w.intent}, {"other_release", release}, {"other_database", database}} {
 		w.check(t, admissionCase{name: row.name, record: &row.record, change: func(q *ImageCompleteRequestV1) { q.Outer.Raw = logicalMDBXMust(row.record.Encode()) }})
 	}
+	w.check(t, admissionCase{name: "found_beside_cause_and_result", change: func(q *ImageCompleteRequestV1) {
+		q.Outer.Cause, q.Outer.Result = admissionIOError(), testOutcomeStorageIO
+	}})
 	refuse := func(name, category string, cause func(testing.TB, error), change func(*ImageCompleteRequestV1)) {
 		tc := admissionCase{name: name, change: change, category: category, cause: cause, calls: admissionRead}
 		w.check(t, tc, admissionAlone, admissionZeroBound, admissionCanceled, admissionShort)
