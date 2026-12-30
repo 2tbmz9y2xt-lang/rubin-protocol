@@ -17,7 +17,7 @@ var errImageCompleteOuterAbsent = errors.New("durable outer record of the replac
 type (
 	// ImageCompleteRequestV1 is the protected input of one IMAGE COMPLETE attempt (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 	// Its owners keep every fact current through last use. The caller holds on Account through last use the bytes of the request,
-	// those that the admission allocates for its copy and those of its map of counted identities, for one union at a time.
+	// and those that the admission allocates: its copy, the decoded outer record and the map of counted identities, for one union at a time.
 	// A nil pointer or an unset statement is a missing fact, unless the comment of the field or of its type says otherwise.
 	ImageCompleteRequestV1 struct {
 		// Input holds the account, attempt, opening configuration, database, Source, grant, history limits, expected original and terminal summary.
@@ -142,7 +142,7 @@ func admitImageComplete(ctx context.Context, request *ImageCompleteRequestV1) (*
 }
 
 // detach copies the facts behind the pointers and lists out of caller memory. The Store, account and Source stay the handles of the caller, the copied
-// grant shares its balance and a cause stays the same error. An oversized supply or frontier of the summary is kept as its mark.
+// grant shares its balance, and tokens and causes stay the same values. A longer frontier and a supply outside 128 bits are kept as marks.
 func (r *ImageCompleteRequestV1) detach() {
 	r.Input.Grant, r.Input.TerminalSummary = cloneImageHistoryPtr(r.Input.Grant), freezeImageHistorySummary(r.Input.TerminalSummary)
 	r.Path, r.ActiveTip = cloneImageHistoryPtr(r.Path), cloneImageHistoryPtr(r.ActiveTip)
@@ -186,14 +186,14 @@ func (a *imageCompleteAdmission) arguments(ctx context.Context) error {
 	return nil
 }
 
-// named checks the handles and names of the attempt. The match of the retention duties checks the token of the attempt and that no Reader is set.
+// named checks the handles and names of the attempt and that no outer intent is set. The match of the retention duties checks the token of the attempt and that no Reader is set.
 func (r *ImageCompleteRequestV1) named() bool {
 	in := &r.Input
 	return allImageChecks(r.Store != nil, in.DatabaseID != [32]byte{}, validImageHistoryAttempt(r.Owner), r.Scope != "", in.Account.IsLaneOperationV1(),
 		imageHistoryPresent(in.Source), in.Grant != nil && in.Grant.state != nil, in.OuterIntent == nil)
 }
 
-// present checks the facts of the recovery phase and that pin and base lie on a path of positive height.
+// present checks that path, envelope, tip, statements and duties are given and that pin and base lie on a path of positive height.
 func (r *ImageCompleteRequestV1) present() bool {
 	if !allImageChecks(r.Path != nil, r.Authority != nil, r.ActiveTip != nil, r.NoInvalidityHandoffPending, r.Current != r.Overtaken, r.Retention != nil) {
 		return false
@@ -202,7 +202,7 @@ func (r *ImageCompleteRequestV1) present() bool {
 	return allImageChecks(tip > 0, r.Path.Context.PinHeight <= tip, r.Path.Base.Height <= tip)
 }
 
-// entryStated requires a terminal summary or the statement of unfinished entry. Only a summary without entries has no last key and no top node.
+// entryStated requires a terminal summary or the statement of unfinished entry. Only a summary without entries may lack its last key or its top node.
 func (r *ImageCompleteRequestV1) entryStated() bool {
 	summary := &r.Input.TerminalSummary
 	if (summary.AfterBaseSupply != nil) == r.EntryUnfinished {
@@ -211,7 +211,8 @@ func (r *ImageCompleteRequestV1) entryStated() bool {
 	return r.EntryUnfinished || summary.EntryCount == 0 || allImageChecks(summary.LastKey != nil, summary.Top.Node != nil)
 }
 
-// paired binds the expected original, the fixed prefix of the stored checkpoint and the retention duties to one database, attempt and pair.
+// paired binds the expected original, the fixed prefix of the stored checkpoint and the retention duties to one database, attempt and pair. It also
+// checks that a carrier is given for an ordinary installation alone, and the order and owners of the duties.
 func (r *ImageCompleteRequestV1) paired() bool {
 	in, retention, stored := &r.Input, r.Retention, ImageCheckpointV1{}
 	prefix := imageReader{b: r.Authority.Progress.Payload, ok: true}
@@ -228,7 +229,7 @@ func (in *ImageCompletePlanInputV1) names(original *ImageCompleteExpectedOrigina
 	return allImageChecks(original.Intent.DatabaseID == in.DatabaseID, original.Destination.DatabaseID == in.DatabaseID)
 }
 
-// observed checks the database of a proof of room, the cause of a failed acquisition and the state of the outer record.
+// observed checks the database of a proof of room, the cause of a failed acquisition, and the presence and state of the outer record.
 func (r *ImageCompleteRequestV1) observed() bool {
 	room := &r.Room
 	if room.Proof != nil && !r.Input.names(&room.Proof.ExpectedOriginal) {
@@ -300,7 +301,7 @@ func (a *imageCompleteAdmission) poll(ctx context.Context) error {
 	return imageCompleteTargetPoll{source: in.Source, grant: in.Grant.state, incarnation: a.binding.startIncarnation}.check(ctx)
 }
 
-// room judges the state of the proof of room and then the retained and the physical union (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
+// room judges the one state of the room and then, for a proof, what it was made for, the retained and the physical union (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
 func (a *imageCompleteAdmission) room() error {
 	room := &a.request.Room
 	switch {

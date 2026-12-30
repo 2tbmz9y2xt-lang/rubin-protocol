@@ -12,6 +12,7 @@ import (
 	"go/token"
 	"go/types"
 	"math"
+	"math/big"
 	"path/filepath"
 	"reflect"
 	"runtime/debug"
@@ -59,9 +60,10 @@ type (
 		category string
 		cause    func(testing.TB, error)
 		calls    []string
-		record   *ImageSourceIntentV1 // the admitted outer record, when it is not that of the world
+		record   *ImageSourceIntentV1          // the admitted outer record, when it is not that of the world
+		kept     func(*ImageCompleteRequestV1) // edits the facts that the admitted copy must have, when they are not those given
 	}
-	// admissionLater adds a condition that a later step refuses. holds reports whether the finished call still has it.
+	// admissionLater adds a condition that a later step refuses, or none when it is alone. holds reports whether the finished call still has it.
 	admissionLater struct {
 		name  string
 		edit  func(*admissionCall)
@@ -208,7 +210,7 @@ func (w *admissionWorld) check(t *testing.T, tc admissionCase, later ...admissio
 }
 
 // attempt judges tc, repeats the call at once with the same request object in its complete form and requires its admission, both in busy. The contents of a
-// request that tc changed are restored with the handles of the world. Where only the run was changed, the inner pointers stay too. The next native call must
+// request that tc or later changed are restored with the handles of the world. Where only the run was changed, the inner pointers stay too. The next native call must
 // then find the store and its rows unchanged and the owner without a charge.
 func (w *admissionWorld) attempt(t *testing.T, tc admissionCase, later admissionLater) {
 	t.Helper()
@@ -249,7 +251,8 @@ func (w *admissionWorld) attempt(t *testing.T, tc admissionCase, later admission
 
 // busy runs run inside the planner of an update with the whole lane held. The running update makes the store refuse a read or an update of run, and the
 // held lane leaves no byte that run could reserve on account. A refusal shows only in the result of run. TestImageCompleteAdmissionNativeCalls lists
-// the methods of the store, the account, a reader and a context that the admission uses, also inside the functions of the package that it reaches.
+// the methods of the store, the account, a reader and a context and the functions returning a store that the admission uses, also inside the functions of
+// the package that it reaches.
 func (w *admissionWorld) busy(t *testing.T, run func(*mdbx.OperationAccount)) {
 	t.Helper()
 	var held error
@@ -278,7 +281,7 @@ func (c *admissionCall) admit() (*imageCompleteAdmission, *ImageCompleteOutcomeV
 }
 
 // judge calls the admission once and checks its result, the calls of the source, context and clock, the grant and the request of the caller. facts is a
-// request built apart by the same steps. Its path, envelope, summary, lists and proof are in other memory. Handles, causes and identities can be the same.
+// request built apart by the same steps. Its path, envelope, summary, lists and proof are in other memory. Handles, tokens and causes can be the same.
 func (c *admissionCall) judge(w *admissionWorld, tc admissionCase, facts ImageCompleteRequestV1) {
 	c.t.Helper()
 	var given ImageCompleteRequestV1
@@ -296,7 +299,11 @@ func (c *admissionCall) judge(w *admissionWorld, tc admissionCase, facts ImageCo
 	if tc.category == "" {
 		assertAdmitted(c.t, w, admission, out, given, c.run.incarnation, tc.record)
 		logicalMDBXAssert(c.t, admission.request.Input.Grant.state == grant.state, "the admitted grant has another balance")
-		assertAdmissionFacts(c.t, "admitted request", admission.request, facts)
+		kept := facts
+		if tc.kept != nil {
+			tc.kept(&kept)
+		}
+		assertAdmissionFacts(c.t, "admitted request", admission.request, kept)
 		want = admissionPolled
 	} else {
 		logicalMDBXAssert(c.t, allImageChecks(admission == nil, out != nil), "the request was admitted, want %s", tc.category)
@@ -461,6 +468,9 @@ func TestImageCompleteAdmissionAccepts(t *testing.T) {
 	for _, row := range admissionLawfulForms() {
 		w.check(t, admissionCase{name: row.name, change: row.change})
 	}
+	for _, tc := range admissionMarkedSummaries() {
+		w.check(t, tc)
+	}
 	for _, row := range admissionDutyRows(admissionDuty(0, "archive")) {
 		w.check(t, admissionCase{name: row.name + "_duty_of_zero_digest", item: row.change})
 	}
@@ -474,7 +484,28 @@ func TestImageCompleteAdmissionAccepts(t *testing.T) {
 	}})
 }
 
-// admissionBoundaryForms puts a height or the checkpoint at its boundary or clears a configuration.
+// admissionMarkedSummaries gives a summary a supply outside 128 bits or a frontier above 288 levels, of which the admitted copy keeps a mark: the supply
+// minus one, or 289 levels.
+func admissionMarkedSummaries() []admissionCase {
+	supply := func(q *ImageCompleteRequestV1) { q.Input.TerminalSummary.AfterBaseSupply = big.NewInt(-1) }
+	return []admissionCase{
+		{name: "summary_with_negative_supply", kept: supply, change: func(q *ImageCompleteRequestV1) { q.Input.TerminalSummary.AfterBaseSupply = big.NewInt(-5) }},
+		{name: "summary_with_supply_of_129_bits", kept: supply, change: func(q *ImageCompleteRequestV1) {
+			q.Input.TerminalSummary.AfterBaseSupply = new(big.Int).Lsh(big.NewInt(1), 128)
+		}},
+		{name: "summary_with_frontier_of_290_levels", change: func(q *ImageCompleteRequestV1) {
+			levels := make([]ImageFrontierLevelV1, 290)
+			copy(levels, q.Input.TerminalSummary.Frontier.Levels)
+			levels[288].Depth, levels[289].Depth = 288, 289
+			q.Input.TerminalSummary.Frontier.Levels = levels
+		}, kept: func(q *ImageCompleteRequestV1) {
+			q.Input.TerminalSummary.Frontier.Levels = q.Input.TerminalSummary.Frontier.Levels[:289]
+		}},
+	}
+}
+
+// admissionBoundaryForms moves the tip above the target, counts the next generation up, shortens the checkpoint, clears a configuration and a law
+// identity, or puts pin or base at the target.
 func admissionBoundaryForms() []admissionRow {
 	return []admissionRow{
 		{"active_tip_above_target", func(q *ImageCompleteRequestV1) { *q.ActiveTip = q.Path.Target.TipHeight + 1 }},
@@ -587,7 +618,7 @@ func admissionLawfulForms() []admissionRow {
 	}
 }
 
-// admissionPackage is the type-checked package of the admission with the body or value of each function and variable that it declares.
+// admissionPackage is the type-checked package of the admission with the bodies of its functions and the specifications of its variables.
 type admissionPackage struct {
 	info   *types.Info
 	scope  *types.Scope
@@ -621,7 +652,7 @@ func newAdmissionPackage(t *testing.T) *admissionPackage {
 	return p
 }
 
-// declare records the body of a function or the values of variables.
+// declare records the body of a function or the specification of variables.
 func (p *admissionPackage) declare(decl ast.Decl) {
 	if fn, ok := decl.(*ast.FuncDecl); ok && fn.Body != nil {
 		p.bodies[p.info.Defs[fn.Name]] = fn.Body
@@ -641,7 +672,7 @@ func (p *admissionPackage) declare(decl ast.Decl) {
 	}
 }
 
-// methods returns the methods of the store, the account, a reader and a context.
+// methods returns the methods of the store, the account, a reader and a context, and the package functions beside the store that return one.
 func (p *admissionPackage) methods(t *testing.T) map[types.Object]bool {
 	t.Helper()
 	found := map[types.Object]bool{}
@@ -658,11 +689,29 @@ func (p *admissionPackage) methods(t *testing.T) map[types.Object]bool {
 			found[set.At(i).Obj()] = true
 		}
 	}
+	native := p.local[logicalMDBXImport].Scope()
+	store, openers := types.NewPointer(native.Lookup("Store").Type()), 0
+	for _, name := range native.Names() {
+		if fn, ok := native.Lookup(name).(*types.Func); ok && admissionReturns(fn, store) {
+			found[fn], openers = true, openers+1
+		}
+	}
+	logicalMDBXAssert(t, openers > 0, "no function returns a store")
 	return found
 }
 
+func admissionReturns(fn *types.Func, want types.Type) bool {
+	results := fn.Signature().Results()
+	for i := range results.Len() {
+		if types.Identical(results.At(i).Type(), want) {
+			return true
+		}
+	}
+	return false
+}
+
 // uses walks from root through the functions, methods, method values, literals and variables of the package and returns each use of one of methods with
-// the function that holds it. A call through an interface or a function value of the caller ends the walk.
+// the function or variable that holds it. A call through an interface or a function value of the caller ends the walk.
 func (p *admissionPackage) uses(root types.Object, methods map[types.Object]bool) (uses []string) {
 	queue, seen := []types.Object{root}, map[types.Object]bool{root: true}
 	for len(queue) > 0 {
@@ -695,8 +744,8 @@ func admissionHolder(holder types.Object) string {
 	return holder.Name()
 }
 
-// TestImageCompleteAdmissionNativeCalls requires the listed uses of a method of the store, the account, a reader or a context to be those that the admission
-// reaches: the kind of the account, the state of the store in a refusal, and the context calls of one poll.
+// TestImageCompleteAdmissionNativeCalls requires the listed uses of a method of the store, the account, a reader or a context, or of a function returning a
+// store, to be those that the admission reaches: the kind of the account, the state of the store in a refusal, and the context calls of one poll.
 func TestImageCompleteAdmissionNativeCalls(t *testing.T) {
 	p := newAdmissionPackage(t)
 	root := p.scope.Lookup("admitImageComplete")
@@ -708,7 +757,7 @@ func TestImageCompleteAdmissionNativeCalls(t *testing.T) {
 		"(consensus.imageCompleteTargetCheck).ended Err",
 		"(consensus.imageCompleteTargetPoll).check Done",
 		"consensus.newImageCompleteNoNativeOutcome IsOpenV1",
-	}), "the admission uses %q of the store, the account, a reader and a context", uses)
+	}), "the admission uses %q of the store, the account, a reader, a context and the functions returning a store", uses)
 }
 
 // TestImageCompleteAdmissionCallback admits the request as it was before the first callback of the source changed it. The ordinary request has a carrier,
@@ -731,7 +780,7 @@ func TestImageCompleteAdmissionCallback(t *testing.T) {
 	}
 }
 
-// spoilAdmissionRequest changes the facts of q, first behind the inner lists and pointers and then behind its own.
+// spoilAdmissionRequest changes the facts behind the lists and pointers of q and its record bound.
 func spoilAdmissionRequest(q *ImageCompleteRequestV1) {
 	proof := q.Room.Proof
 	for i, list := range [][]ImageCompleteOwnershipDutyV1{
@@ -812,7 +861,7 @@ func TestImageCompleteAdmissionArguments(t *testing.T) {
 	}})
 }
 
-// admissionTokens lists values that are not nil and still no valid token.
+// admissionTokens lists values that are no nil interface and still no valid token.
 func admissionTokens() map[string]any {
 	return map[string]any{"typed_nil": (*int)(nil), "nested_slice": historyTokenBox{[]byte{1}}}
 }
@@ -1126,7 +1175,7 @@ func TestImageCompleteAdmissionOuterRecord(t *testing.T) {
 	}
 }
 
-// admissionStrayOuterCases sets fields beside a state of the outer record that has no use for them. The bytes are those of the complete request.
+// admissionStrayOuterCases sets fields beside a state of the outer record that has no use for them. Bytes, where a row has them, are those of the complete request.
 func admissionStrayOuterCases() []admissionCase {
 	cause, absent := errors.New("cause of the owner"), outcomeExpectSameErr(errImageCompleteOuterAbsent)
 	state := func(set func(*ImageCompleteOuterRecordV1)) func(*ImageCompleteRequestV1) {
@@ -1284,7 +1333,8 @@ func TestImageCompleteAdmissionPoll(t *testing.T) {
 	w.check(t, last, admissionAlone, admissionShort, admissionNoSpace)
 }
 
-// TestImageCompleteAdmissionRoom admits exact unions with the old pair counted and refuses a short, overflowing or unproved one.
+// TestImageCompleteAdmissionRoom admits exact unions with the old pair counted and refuses a short, overflowing or unproved one. It also ends on a failed
+// acquisition and on a changed plan.
 func TestImageCompleteAdmissionRoom(t *testing.T) {
 	w := newAdmissionWorld(t, completeRetainedOld, 0xae)
 	w.check(t, admissionCase{name: "physical/8392704", change: func(q *ImageCompleteRequestV1) { q.Room.Proof.Physical.Available = 8_392_704 }})
@@ -1296,6 +1346,12 @@ func TestImageCompleteAdmissionRoom(t *testing.T) {
 		w.check(t, admissionCase{name: union.name + "/identity_twice", change: func(q *ImageCompleteRequestV1) {
 			needs := &union.of(q).Needs
 			*needs = append(*needs, (*needs)[0])
+		}})
+		w.check(t, admissionCase{name: union.name + "/old_pair_marked_at_repetition", change: func(q *ImageCompleteRequestV1) {
+			of := union.of(q)
+			marked := of.Needs[len(of.Needs)-1]
+			of.Needs[len(of.Needs)-1].Old = false
+			of.Needs = append(of.Needs, marked)
 		}})
 		w.check(t, admissionCase{name: union.name + "/spare_byte", change: func(q *ImageCompleteRequestV1) { union.of(q).Available++ }})
 		w.check(t, admissionCase{name: union.name + "/largest_sum", change: func(q *ImageCompleteRequestV1) {
@@ -1357,7 +1413,8 @@ func admissionDutyProofCases() (cases []admissionCase) {
 	return cases
 }
 
-// TestImageCompleteAdmissionRetained fits the seeds, indexes, headers and bodies beside the other retained needs exactly and refuses one byte less.
+// TestImageCompleteAdmissionRetained fits the seeds, indexes, headers and bodies beside the other retained needs exactly, and refuses one byte less
+// and a union without needs.
 // They take 2968+161504+106708 = 271180 bytes for PRUNED and 214858 more, 486038, for ARCHIVE.
 func TestImageCompleteAdmissionRetained(t *testing.T) {
 	for i, row := range []struct {
