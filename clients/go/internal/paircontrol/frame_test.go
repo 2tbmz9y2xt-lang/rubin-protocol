@@ -584,6 +584,27 @@ func refusedOpeningRows() []refusalRow {
 	return rows
 }
 
+// deniedWithoutRecord refuses the opening of an empty file for lack of permission beside a name
+// without a record. The empty file is blank, so no record is reported and not the refused opening.
+func deniedWithoutRecord() []refusalRow {
+	zero, denyA, denyB := []byte{}, faultAt{"open:A", 1, syscall.EACCES, false}, faultAt{"open:B", 1, syscall.EACCES, false}
+	rows := []refusalRow{{"both_denied_empty", zero, zero, []faultAt{denyA, denyB}, "integrity", errShapeV1}}
+	for _, other := range []struct {
+		name  string
+		state any
+	}{
+		{"absent", nil},
+		{"zero_length", zero},
+		{"empty_frame", controlFile(0, nil)},
+		{"damaged", changed(recordFile(40, selected()), 17)},
+	} {
+		rows = append(rows,
+			refusalRow{"working_denied_empty_beside_" + other.name, zero, other.state, []faultAt{denyA}, "integrity", errShapeV1},
+			refusalRow{"backup_denied_empty_beside_" + other.name, other.state, zero, []faultAt{denyB}, "integrity", errShapeV1})
+	}
+	return rows
+}
+
 // TestOpenRemakesDeniedEmptyFile refuses the opening of an empty file for lack of permission. The
 // open makes its name anew without a read of it.
 func TestOpenRemakesDeniedEmptyFile(t *testing.T) {
@@ -685,7 +706,7 @@ func wantOneCause(t *testing.T, e *ErrorV1, want error) {
 }
 
 func TestOpenRefusesWithoutEffect(t *testing.T) {
-	for _, row := range slices.Concat(recordRefusals(), otherIdentityRefusals(), orderedRefusals(), failedStatRefusals(), refusedOpeningRows(), missingRecordRefusals(), specialFileRefusals()) {
+	for _, row := range slices.Concat(recordRefusals(), otherIdentityRefusals(), orderedRefusals(), failedStatRefusals(), refusedOpeningRows(), deniedWithoutRecord(), missingRecordRefusals(), specialFileRefusals()) {
 		t.Run(row.name, func(t *testing.T) {
 			dir := installation(t, row.a, row.b)
 			before := diskBytes(t, dir)

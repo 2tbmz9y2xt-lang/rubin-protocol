@@ -526,8 +526,9 @@ func TestCreatedFilesIgnoreUmask(t *testing.T) {
 }
 
 // TestInterruptedCreationUnderUmask leaves an empty file whose owner may not read it, by a real umask
-// and a failed change of the mode. The next constructor runs under the same umask. A privileged user
-// can open the file and gets the same result.
+// and a failed change of the mode. The next constructors run under the same umask, and after a
+// creation first an open that reports no record. A privileged user can open the file and gets the
+// same results.
 func TestInterruptedCreationUnderUmask(t *testing.T) {
 	old := recordFile(40, selected())
 	for _, row := range []struct {
@@ -556,6 +557,11 @@ func TestInterruptedCreationUnderUmask(t *testing.T) {
 			require(t, err)
 			if info.Mode() != 0o200 || info.Size() != 0 {
 				t.Fatalf("interrupted creation left mode %v and %d bytes", info.Mode(), info.Size())
+			}
+			if row.creating {
+				s, err = withUmask(0o400, func() (*Store, error) { return OpenV1(dir, identity()) })
+				wantOneCause(t, wantNilStore(t, s, err, "open", "integrity"), errShapeV1)
+				wantNames(t, dir, leafA)
 			}
 			s, err = withUmask(0o400, func() (*Store, error) {
 				s, _, err := constructWith(t, dir, row.creating)
