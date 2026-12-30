@@ -219,7 +219,7 @@ func (c *admissionCall) admit() (*imageCompleteAdmission, *ImageCompleteOutcomeV
 }
 
 // judge calls the admission once and checks its result, the calls of the source, context and clock, the grant and the request of the caller. facts is an
-// equal request in other memory.
+// equal request built apart: its facts are in other memory, while its handles, its grant and its causes are the same.
 func (c *admissionCall) judge(w *admissionWorld, tc admissionCase, facts ImageCompleteRequestV1) {
 	c.t.Helper()
 	var given ImageCompleteRequestV1
@@ -244,24 +244,30 @@ func (c *admissionCall) judge(w *admissionWorld, tc admissionCase, facts ImageCo
 	}
 	logicalMDBXAssert(c.t, slices.Equal(calls, want), "calls = %v, want %v", calls, want)
 	logicalMDBXAssert(c.t, allImageChecks(grant.Spent() == historyBudget{}, grant.Observed() == ImageCompleteHistoryObservedV1{}), "the grant was debited: %+v", grant.Spent())
-	c.assertCallerRequest(given, facts)
+	c.assertCallerRequest(given, facts, grant)
 }
 
-// assertCallerRequest requires the pointers of given and, unless a hook of the test changed the request, the facts of before the call.
-func (c *admissionCall) assertCallerRequest(given, facts ImageCompleteRequestV1) {
+// assertCallerRequest requires the handles and pointers of given and, unless a hook of the test changed the request, the balance of its grant and the
+// facts of before the call.
+func (c *admissionCall) assertCallerRequest(given, facts ImageCompleteRequestV1, grant ImageCompleteHistoryGrantV1) {
 	c.t.Helper()
 	if c.request == nil {
 		return
 	}
-	logicalMDBXAssert(c.t, sameAdmissionPointers(*c.request, given), "the request of the caller has another pointer")
+	logicalMDBXAssert(c.t, sameAdmissionPointers(*c.request, given), "the request of the caller has another handle or pointer")
 	if c.run.hook == nil {
+		logicalMDBXAssert(c.t, given.Input.Grant == nil || *given.Input.Grant == grant, "the grant of the caller has another balance")
 		assertAdmissionFacts(c.t, "request of the caller", *c.request, facts)
 	}
 }
 
+// sameAdmissionPointers compares the handles and pointers of two requests by identity. The sources of this file are comparable, a typed nil included.
 func sameAdmissionPointers(a, b ImageCompleteRequestV1) bool {
-	return allImageChecks(a.Input.Grant == b.Input.Grant, a.Retention == b.Retention, a.Outer == b.Outer, a.Room.Proof == b.Room.Proof,
-		a.Path == b.Path, a.Authority == b.Authority, a.ActiveTip == b.ActiveTip, a.Input.TerminalSummary.LastKey == b.Input.TerminalSummary.LastKey)
+	in, other := &a.Input, &b.Input
+	summary, rest := &in.TerminalSummary, &other.TerminalSummary
+	return allImageChecks(a.Store == b.Store, in.Account == other.Account, in.Source == other.Source, in.Grant == other.Grant, in.Reader == other.Reader,
+		in.OuterIntent == other.OuterIntent, summary.LastKey == rest.LastKey, summary.Top.Node == rest.Top.Node, summary.AfterBaseSupply == rest.AfterBaseSupply,
+		a.Path == b.Path, a.Authority == b.Authority, a.ActiveTip == b.ActiveTip, a.Retention == b.Retention, a.Outer == b.Outer, a.Room.Proof == b.Room.Proof)
 }
 
 // assertAdmissionFacts compares the facts of got and want by value. The handles of the attempt are compared by identity elsewhere.
@@ -337,9 +343,9 @@ func admissionDuty(digest byte, owner any) ImageCompleteOwnershipDutyV1 {
 
 func admissionDutyRows(duties ...ImageCompleteOwnershipDutyV1) []admissionRow {
 	return []admissionRow{
-		{"header", func(q *ImageCompleteRequestV1) { q.Retention.Duties.Headers = duties }},
-		{"body", func(q *ImageCompleteRequestV1) { q.Retention.Duties.Bodies = duties }},
-		{"evidence", func(q *ImageCompleteRequestV1) { q.Retention.Duties.Evidence = duties }},
+		{"header", func(q *ImageCompleteRequestV1) { q.Retention.Duties.Headers = slices.Clone(duties) }},
+		{"body", func(q *ImageCompleteRequestV1) { q.Retention.Duties.Bodies = slices.Clone(duties) }},
+		{"evidence", func(q *ImageCompleteRequestV1) { q.Retention.Duties.Evidence = slices.Clone(duties) }},
 	}
 }
 
@@ -600,7 +606,10 @@ func admissionOuterRows() []admissionRow {
 		{"failed_with_recovery_artifact", ImageCompleteOuterRecordV1{ReadFailed: true, Result: testOutcomeRecoveryArtifact, Cause: cause}},
 		{"failed_with_integrity", ImageCompleteOuterRecordV1{ReadFailed: true, Result: testOutcomeStoreIntegrity, Cause: cause}},
 	} {
-		rows = append(rows, admissionRow{"outer_" + state.name, func(q *ImageCompleteRequestV1) { q.Outer = &state.outer }})
+		rows = append(rows, admissionRow{"outer_" + state.name, func(q *ImageCompleteRequestV1) {
+			q.Outer = new(state.outer)
+			q.Outer.Raw = bytes.Clone(state.outer.Raw)
+		}})
 	}
 	return rows
 }
@@ -914,8 +923,8 @@ func admissionOtherProofRows() []admissionRow {
 		{"proof_for_other_logical_bytes", func(q *ImageCompleteRequestV1) { q.Room.Proof.LogicalBytes++ }},
 		{"proof_for_unfinished_entry", func(q *ImageCompleteRequestV1) { q.Room.Proof.EntryUnfinished = true }},
 		{"proof_for_summary_of_unfinished_entry", admissionUnfinished},
-		{"proof_for_header_duty", func(q *ImageCompleteRequestV1) { q.Room.Proof.Duties.Headers = duty }},
-		{"proof_for_body_duty", func(q *ImageCompleteRequestV1) { q.Room.Proof.Duties.Bodies = duty }},
-		{"proof_for_evidence_duty", func(q *ImageCompleteRequestV1) { q.Room.Proof.Duties.Evidence = duty }},
+		{"proof_for_header_duty", func(q *ImageCompleteRequestV1) { q.Room.Proof.Duties.Headers = slices.Clone(duty) }},
+		{"proof_for_body_duty", func(q *ImageCompleteRequestV1) { q.Room.Proof.Duties.Bodies = slices.Clone(duty) }},
+		{"proof_for_evidence_duty", func(q *ImageCompleteRequestV1) { q.Room.Proof.Duties.Evidence = slices.Clone(duty) }},
 	}
 }
