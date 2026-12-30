@@ -483,7 +483,7 @@ func testFailedCloseOfRetirement(t *testing.T) {
 	wantCauses(t, e, cause)
 	checkBlockedNext(t, s, o, e, r, intended(), retired())
 	require(t, s.CloseV1())
-	wantNextOpen(t, dir, retired(), 41)
+	wantReopen(t, dir, retired(), 41)
 }
 
 func checkFailedTransition(t *testing.T, row transitionRow) {
