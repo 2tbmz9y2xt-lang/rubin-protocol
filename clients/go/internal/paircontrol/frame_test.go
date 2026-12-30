@@ -181,16 +181,20 @@ const (
 
 func stepList(parts ...string) []string { return strings.Fields(strings.Join(parts, " ")) }
 
-// wantSteps compares the complete call order. Consecutive calls of one kind count once.
+// wantSteps compares the complete call order.
 func wantSteps(t *testing.T, o *observedFS, want ...string) {
 	t.Helper()
 	wantStepsFrom(t, o, 0, want...)
 }
 
-// wantStepsFrom compares the call order after the first n events.
+// wantStepsFrom compares the call order after the first n events. Consecutive reads or writes of one
+// file count once, because their number is free. A repeated call of another kind stays visible.
 func wantStepsFrom(t *testing.T, o *observedFS, n int, want ...string) {
 	t.Helper()
-	if got := slices.Compact(slices.Clone(o.events[n:])); !slices.Equal(got, stepList(want...)) {
+	got := slices.CompactFunc(slices.Clone(o.events[n:]), func(earlier, later string) bool {
+		return earlier == later && (strings.HasPrefix(later, "read:") || strings.HasPrefix(later, "write:"))
+	})
+	if !slices.Equal(got, stepList(want...)) {
 		t.Fatalf("file calls:\n got %v\nwant %v", got, stepList(want...))
 	}
 }
