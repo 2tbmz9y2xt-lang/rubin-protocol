@@ -187,7 +187,7 @@ func sameImageCompleteValue(a, b reflect.Value) bool {
 	return true
 }
 
-// sameImageCompleteWhole compares interfaces by the value that they hold as sameImageCompleteValue does, floats by their float64 bits, slices and maps by what they refer to, functions by their code alone and other values with ==.
+// sameImageCompleteWhole compares interfaces by the held value as sameImageCompleteValue does, floats and both parts of complex numbers by their float64 bits, slices by address, length and capacity, maps by address, functions by their code alone and other kinds with ==.
 func sameImageCompleteWhole(a, b reflect.Value) bool {
 	switch a.Kind() {
 	case reflect.Interface:
