@@ -979,6 +979,7 @@ func (e outcomeTableErr) identity() any { return reflect.ValueOf(e).Pointer() }
 func (e outcomeNumberErr) identity() any {
 	return [2]any{math.Float64bits(e.number), outcomeSpan(e.parts)}
 }
+
 func (e outcomePayloadErr) identity() any {
 	switch held := e.payload.(type) {
 	case error:

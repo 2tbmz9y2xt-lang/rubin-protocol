@@ -168,7 +168,7 @@ func sameImageCompleteError(a, b error) bool {
 	return sameImageCompleteValue(reflect.ValueOf(a), reflect.ValueOf(b))
 }
 
-// sameImageCompleteValue compares structs and arrays part by part and other values whole.
+// sameImageCompleteValue compares structs and arrays part by part and other values as sameImageCompleteWhole does. Values of different types differ.
 func sameImageCompleteValue(a, b reflect.Value) bool {
 	count, left, right := a.Len, a.Index, b.Index
 	switch {
@@ -187,7 +187,7 @@ func sameImageCompleteValue(a, b reflect.Value) bool {
 	return true
 }
 
-// sameImageCompleteWhole compares floats by their float64 bits, slices and maps by what they refer to, functions by their code alone and other values with ==.
+// sameImageCompleteWhole compares interfaces by the value that they hold as sameImageCompleteValue does, floats by their float64 bits, slices and maps by what they refer to, functions by their code alone and other values with ==.
 func sameImageCompleteWhole(a, b reflect.Value) bool {
 	switch a.Kind() {
 	case reflect.Interface:
