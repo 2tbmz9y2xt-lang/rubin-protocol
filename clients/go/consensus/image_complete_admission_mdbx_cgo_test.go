@@ -42,6 +42,8 @@ type (
 	admissionWorld struct{ *historyTestWorld }
 	// admissionNil is a context, a source and an error of a nilable kind that is no pointer. Its nil value can be compared and answers like a live one.
 	admissionNil chan struct{}
+	// admissionNilList is an error whose nil value is a nil slice.
+	admissionNilList []byte
 	// admissionCall is one call of the admission. Its run serves as context, source and clock and records their calls.
 	admissionCall struct {
 		t       *testing.T
@@ -124,6 +126,7 @@ func (admissionNil) Value(any) any                           { return nil }
 func (admissionNil) IncarnationV1() uint64                   { return 7 }
 func (admissionNil) GuardCurrentV1() bool                    { return true }
 func (admissionNil) Error() string                           { return "nil channel" }
+func (admissionNilList) Error() string                       { return "nil list" }
 func (admissionNil) QualifiedHeaderAtV1(uint64) (fact ImageCompleteHeaderFactV1, err error) {
 	return fact, err
 }
@@ -353,15 +356,49 @@ func assertAdmissionFacts(t *testing.T, name string, got, want ImageCompleteRequ
 }
 
 // admissionFacts lists the fields of q without the Store, account, Source and grant. An absent outer record lists as an empty one beside its presence.
+// A token that is a NaN lists as a text.
 func admissionFacts(q ImageCompleteRequestV1) []any {
 	in, room, outer := q.Input, q.Room, ImageCompleteOuterRecordV1{}
-	in.Account, in.Source, in.Grant = nil, nil, nil
+	in.Account, in.Source, in.Grant, in.Attempt = nil, nil, nil, admissionToken(in.Attempt)
 	if q.Outer != nil {
 		outer = *q.Outer
 	}
-	return append(historyValues(in), q.Owner, q.Scope, q.Path, q.EntryUnfinished, q.Authority, q.ActiveTip, q.NoInvalidityHandoffPending,
-		q.Current, q.Overtaken, q.Retention, q.WalkLimits, q.RecordBound, room.Proof, room.AcquisitionFailed, room.Cause, room.PlanChanged,
+	return append(historyValues(in), admissionToken(q.Owner), q.Scope, q.Path, q.EntryUnfinished, q.Authority, q.ActiveTip, q.NoInvalidityHandoffPending,
+		q.Current, q.Overtaken, admissionRetention(q.Retention), q.WalkLimits, q.RecordBound, admissionProof(room.Proof), room.AcquisitionFailed, room.Cause, room.PlanChanged,
 		q.Outer != nil, outer.Found, outer.Absent, outer.Damaged, outer.ReadFailed, outer.Raw, outer.Result, outer.Cause)
+}
+
+// admissionToken returns value, or a text in the place of a NaN, which equals nothing.
+func admissionToken(value any) any {
+	if number, ok := value.(float64); ok && math.IsNaN(number) {
+		return "NaN"
+	}
+	return value
+}
+
+// admissionRetention copies retention with its attempt and owners as admissionToken returns them.
+func admissionRetention(retention *ImageCompleteRetentionV1) *ImageCompleteRetentionV1 {
+	return cloneImageCompleteWith(retention, func(r *ImageCompleteRetentionV1) {
+		r.Attempt = admissionToken(r.Attempt)
+		for _, list := range []*[]ImageCompleteOwnershipDutyV1{&r.Duties.Headers, &r.Duties.Bodies, &r.Duties.Evidence} {
+			*list = slices.Clone(*list)
+			for i := range *list {
+				(*list)[i].Owner = admissionToken((*list)[i].Owner)
+			}
+		}
+	})
+}
+
+// admissionProof copies proof with the identities of its needs as admissionToken returns them.
+func admissionProof(proof *ImageCompleteRoomProofV1) *ImageCompleteRoomProofV1 {
+	return cloneImageCompleteWith(proof, func(p *ImageCompleteRoomProofV1) {
+		for _, needs := range []*[]ImageCompleteRoomNeedV1{&p.Retained.Needs, &p.Physical.Needs} {
+			*needs = slices.Clone(*needs)
+			for i := range *needs {
+				(*needs)[i].Identity = admissionToken((*needs)[i].Identity)
+			}
+		}
+	})
 }
 
 func assertAdmitted(t *testing.T, w *admissionWorld, admission *imageCompleteAdmission, out *ImageCompleteOutcomeV1, given ImageCompleteRequestV1, incarnation uint64, record *ImageSourceIntentV1) {
@@ -387,7 +424,7 @@ func assertAdmissionRefused(t *testing.T, got ImageCompleteOutcomeV1, given Imag
 	t.Helper()
 	for _, token := range [][2]*any{{&got.Attempt, &given.Input.Attempt}, {&got.Owner, &given.Owner}} {
 		if !validImageHistoryAttempt(*token[1]) { // == can panic on it
-			logicalMDBXAssert(t, reflect.DeepEqual(*token[0], *token[1]), "attempt or owner = %v, want %v", *token[0], *token[1])
+			logicalMDBXAssert(t, reflect.DeepEqual(admissionToken(*token[0]), admissionToken(*token[1])), "attempt or owner = %v, want %v", *token[0], *token[1])
 			*token[0], *token[1] = nil, nil
 		}
 	}
@@ -624,6 +661,7 @@ type admissionPackage struct {
 	scope  *types.Scope
 	local  map[string]*types.Package // the imports
 	bodies map[types.Object]ast.Node
+	native map[string]bool // the names of the methods of the store, the account and a reader, set by methods
 }
 
 func newAdmissionPackage(t *testing.T) *admissionPackage {
@@ -676,6 +714,7 @@ func (p *admissionPackage) declare(decl ast.Decl) {
 func (p *admissionPackage) methods(t *testing.T) map[types.Object]bool {
 	t.Helper()
 	found := map[types.Object]bool{}
+	p.native = map[string]bool{}
 	for _, name := range [][2]string{{logicalMDBXImport, "Store"}, {logicalMDBXImport, "OperationAccount"}, {logicalMDBXImport, "Reader"}, {"context", "Context"}} {
 		pkg := p.local[name[0]]
 		logicalMDBXAssert(t, pkg != nil && pkg.Scope().Lookup(name[1]) != nil, "type %v is missing", name)
@@ -687,17 +726,28 @@ func (p *admissionPackage) methods(t *testing.T) map[types.Object]bool {
 		logicalMDBXAssert(t, set.Len() > 0, "type %v has no method", name)
 		for i := range set.Len() {
 			found[set.At(i).Obj()] = true
+			if name[0] == logicalMDBXImport {
+				p.native[set.At(i).Obj().Name()] = true
+			}
 		}
 	}
-	native := p.local[logicalMDBXImport].Scope()
-	store, openers := types.NewPointer(native.Lookup("Store").Type()), 0
+	openers := admissionOpeners(p.local[logicalMDBXImport].Scope())
+	logicalMDBXAssert(t, len(openers) > 0, "no function returns a store")
+	for _, fn := range openers {
+		found[fn] = true
+	}
+	return found
+}
+
+// admissionOpeners returns the functions of native that return a store.
+func admissionOpeners(native *types.Scope) (openers []types.Object) {
+	store := types.NewPointer(native.Lookup("Store").Type())
 	for _, name := range native.Names() {
 		if fn, ok := native.Lookup(name).(*types.Func); ok && admissionReturns(fn, store) {
-			found[fn], openers = true, openers+1
+			openers = append(openers, fn)
 		}
 	}
-	logicalMDBXAssert(t, openers > 0, "no function returns a store")
-	return found
+	return openers
 }
 
 func admissionReturns(fn *types.Func, want types.Type) bool {
@@ -710,8 +760,18 @@ func admissionReturns(fn *types.Func, want types.Type) bool {
 	return false
 }
 
-// uses walks from root through the functions, methods, method values, literals and variables of the package and returns each use of one of methods with
-// the function or variable that holds it. A call through an interface or a function value of the caller ends the walk.
+// watched reports whether used is one of methods, or a method of some interface with the name of a method of the store, the account or a reader.
+func (p *admissionPackage) watched(used types.Object, methods map[types.Object]bool) bool {
+	fn, ok := used.(*types.Func)
+	if !ok || methods[used] {
+		return ok
+	}
+	receiver := fn.Signature().Recv()
+	return receiver != nil && types.IsInterface(receiver.Type()) && p.native[fn.Name()]
+}
+
+// uses walks from root through the functions, methods, method values, literals and variables of the package and returns each use that
+// watched reports, with the function or variable that holds it. The walk does not follow a call through an interface or a function value of the caller.
 func (p *admissionPackage) uses(root types.Object, methods map[types.Object]bool) (uses []string) {
 	queue, seen := []types.Object{root}, map[types.Object]bool{root: true}
 	for len(queue) > 0 {
@@ -726,7 +786,7 @@ func (p *admissionPackage) uses(root types.Object, methods map[types.Object]bool
 			if fn, ok := used.(*types.Func); ok {
 				used = fn.Origin()
 			}
-			if methods[used] {
+			if p.watched(used, methods) {
 				uses = append(uses, admissionHolder(holder)+" "+used.Name())
 			}
 			if p.bodies[used] != nil && !seen[used] {
@@ -745,7 +805,7 @@ func admissionHolder(holder types.Object) string {
 }
 
 // TestImageCompleteAdmissionNativeCalls requires the listed uses of a method of the store, the account, a reader or a context, or of a function returning a
-// store, to be those that the admission reaches: the kind of the account, the state of the store in a refusal, and the context calls of one poll.
+// store, also through an interface with a method name of the store, the account or a reader, to be those that the admission reaches: the kind of the account, the state of the store in a refusal, and the context calls of one poll.
 func TestImageCompleteAdmissionNativeCalls(t *testing.T) {
 	p := newAdmissionPackage(t)
 	root := p.scope.Lookup("admitImageComplete")
@@ -863,7 +923,7 @@ func TestImageCompleteAdmissionArguments(t *testing.T) {
 
 // admissionTokens lists values that are no nil interface and still no valid token.
 func admissionTokens() map[string]any {
-	return map[string]any{"typed_nil": (*int)(nil), "nested_slice": historyTokenBox{[]byte{1}}}
+	return map[string]any{"typed_nil": (*int)(nil), "nested_slice": historyTokenBox{[]byte{1}}, "not_equal_to_itself": math.NaN()}
 }
 
 // admissionInvalidDutyRows gives one list of the duties a wrong order or a wrong owner.
@@ -1033,6 +1093,9 @@ func admissionRoomRows() []admissionRow {
 		{"proof_intent_of_other_database", func(q *ImageCompleteRequestV1) { q.Room.Proof.ExpectedOriginal.Intent.DatabaseID[0] ^= 1 }},
 		{"proof_destination_of_other_database", func(q *ImageCompleteRequestV1) { q.Room.Proof.ExpectedOriginal.Destination.DatabaseID[0] ^= 1 }},
 		{"failed_acquisition_without_cause_beside_proof", func(q *ImageCompleteRequestV1) { q.Room.AcquisitionFailed = true }},
+		{"failed_acquisition_with_nil_list_beside_proof", func(q *ImageCompleteRequestV1) {
+			q.Room.AcquisitionFailed, q.Room.Cause = true, admissionNilList(nil)
+		}},
 		{"failed_acquisition_with_nil_channel_beside_proof", func(q *ImageCompleteRequestV1) {
 			q.Room.AcquisitionFailed, q.Room.Cause = true, admissionNil(nil)
 		}},
@@ -1071,11 +1134,14 @@ func admissionOuterRows() []admissionRow {
 		{"found_and_absent", ImageCompleteOuterRecordV1{Found: true, Raw: raw, Absent: true}},
 		{"found_and_damaged", ImageCompleteOuterRecordV1{Found: true, Raw: raw, Damaged: true, Cause: cause}},
 		{"absent_and_damaged", ImageCompleteOuterRecordV1{Absent: true, Damaged: true, Cause: cause}},
+		{"found_absent_and_damaged", ImageCompleteOuterRecordV1{Found: true, Raw: raw, Absent: true, Damaged: true, Cause: cause}},
 		{"found_and_failed", ImageCompleteOuterRecordV1{Found: true, Raw: raw, ReadFailed: true, Result: testOutcomeStorageIO, Cause: cause}},
 		{"absent_and_failed", ImageCompleteOuterRecordV1{Absent: true, ReadFailed: true, Result: testOutcomeStorageIO, Cause: cause}},
 		{"damaged_and_failed", ImageCompleteOuterRecordV1{Damaged: true, ReadFailed: true, Result: testOutcomeStorageIO, Cause: cause}},
 		{"damaged_without_cause", ImageCompleteOuterRecordV1{Damaged: true}},
 		{"damaged_with_typed_nil", ImageCompleteOuterRecordV1{Damaged: true, Cause: (*mdbx.EngineError)(nil)}},
+		{"damaged_with_nil_list", ImageCompleteOuterRecordV1{Damaged: true, Cause: admissionNilList(nil)}},
+		{"failed_with_nil_list", ImageCompleteOuterRecordV1{ReadFailed: true, Result: testOutcomeStorageIO, Cause: admissionNilList(nil)}},
 		{"damaged_with_nil_channel", ImageCompleteOuterRecordV1{Damaged: true, Cause: admissionNil(nil)}},
 		{"failed_with_nil_channel", ImageCompleteOuterRecordV1{ReadFailed: true, Result: testOutcomeStorageIO, Cause: admissionNil(nil)}},
 		{"failed_without_cause", ImageCompleteOuterRecordV1{ReadFailed: true, Result: testOutcomeStorageIO}},
@@ -1483,6 +1549,9 @@ func admissionStateRows() []admissionRow {
 		{"no_state", func(q *ImageCompleteRequestV1) { q.Room = ImageCompleteRoomV1{} }},
 		{"proof_and_failure", func(q *ImageCompleteRequestV1) { q.Room.AcquisitionFailed, q.Room.Cause = true, admissionIOError() }},
 		{"proof_and_change", func(q *ImageCompleteRequestV1) { q.Room.PlanChanged = true }},
+		{"proof_failure_and_change", func(q *ImageCompleteRequestV1) {
+			q.Room.AcquisitionFailed, q.Room.Cause, q.Room.PlanChanged = true, admissionIOError(), true
+		}},
 		{"failure_and_change", func(q *ImageCompleteRequestV1) {
 			q.Room = ImageCompleteRoomV1{AcquisitionFailed: true, Cause: admissionIOError(), PlanChanged: true}
 		}},

@@ -16,8 +16,9 @@ var errImageCompleteOuterAbsent = errors.New("durable outer record of the replac
 
 type (
 	// ImageCompleteRequestV1 is the protected input of one IMAGE COMPLETE attempt (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
-	// Its owners keep every fact current through last use. The caller holds on Account through last use the bytes of the request,
-	// and those that the admission allocates: its copy, the decoded outer record and the map of counted identities, for one union at a time.
+	// Its owners keep every fact current through last use. The admission reserves nothing. The caller holds on Account through last
+	// use the bytes of the request and of whatever the admission allocates, what it returns included. The map of counted identities is a part of that, for
+	// one union at a time.
 	// A nil pointer or an unset statement is a missing fact, unless the comment of the field or of its type says otherwise.
 	ImageCompleteRequestV1 struct {
 		// Input holds the account, attempt, opening configuration, database, Source, grant, history limits, expected original and terminal summary.
@@ -142,7 +143,8 @@ func admitImageComplete(ctx context.Context, request *ImageCompleteRequestV1) (*
 }
 
 // detach copies the facts behind the pointers and lists out of caller memory. The Store, account and Source stay the handles of the caller, the copied
-// grant shares its balance, and tokens and causes stay the same values. A longer frontier and a supply outside 128 bits are kept as marks.
+// grant shares its balance, and tokens and causes stay the same values. One level past the maximum of 288 and a
+// supply of minus one mark a longer frontier and a supply outside 128 bits.
 func (r *ImageCompleteRequestV1) detach() {
 	r.Input.Grant, r.Input.TerminalSummary = cloneImageHistoryPtr(r.Input.Grant), freezeImageHistorySummary(r.Input.TerminalSummary)
 	r.Path, r.ActiveTip = cloneImageHistoryPtr(r.Path), cloneImageHistoryPtr(r.ActiveTip)
