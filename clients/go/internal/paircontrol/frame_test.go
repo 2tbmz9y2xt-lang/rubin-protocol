@@ -558,8 +558,25 @@ func failedStatRefusals() []refusalRow {
 	}
 }
 
-// refusedOpeningRows refuses the opening of one name beside a valid record. A refused permission
-// counts only for an empty regular file, and another error for none.
+// otherState is what one name holds beside the name under test.
+type otherState struct {
+	name  string
+	state any
+}
+
+// statesWithoutRecord lists an absent name, an empty file, an empty frame and a damaged file.
+func statesWithoutRecord() []otherState {
+	return []otherState{
+		{"absent", nil},
+		{"zero_length", []byte{}},
+		{"empty_frame", controlFile(0, nil)},
+		{"damaged", changed(recordFile(40, selected()), 17)},
+	}
+}
+
+// refusedOpeningRows refuses the opening of one name beside a valid record and beside the states
+// without one. The refusal does not depend on the other name. A refused permission counts only for an
+// empty regular file, and another error for none.
 func refusedOpeningRows() []refusalRow {
 	old := recordFile(40, selected())
 	denied, failed := fmt.Errorf("refused opening: %w", syscall.EACCES), fmt.Errorf("failed opening: %w", syscall.EIO)
@@ -577,9 +594,12 @@ func refusedOpeningRows() []refusalRow {
 		{"denied_absent", nil, denied},
 		{"failed_empty", []byte{}, failed},
 	} {
-		rows = append(rows,
-			refusalRow{"working_" + row.name, row.state, old, []faultAt{{"open:A", 1, row.err, false}}, "unreadable", row.err},
-			refusalRow{"backup_" + row.name, old, row.state, []faultAt{{"open:B", 1, row.err, false}}, "unreadable", row.err})
+		for _, other := range append(statesWithoutRecord(), otherState{"record", old}) {
+			name := row.name + "_beside_" + other.name
+			rows = append(rows,
+				refusalRow{"working_" + name, row.state, other.state, []faultAt{{"open:A", 1, row.err, false}}, "unreadable", row.err},
+				refusalRow{"backup_" + name, other.state, row.state, []faultAt{{"open:B", 1, row.err, false}}, "unreadable", row.err})
+		}
 	}
 	return rows
 }
@@ -589,15 +609,7 @@ func refusedOpeningRows() []refusalRow {
 func deniedWithoutRecord() []refusalRow {
 	zero, denyA, denyB := []byte{}, faultAt{"open:A", 1, syscall.EACCES, false}, faultAt{"open:B", 1, syscall.EACCES, false}
 	rows := []refusalRow{{"both_denied_empty", zero, zero, []faultAt{denyA, denyB}, "integrity", errShapeV1}}
-	for _, other := range []struct {
-		name  string
-		state any
-	}{
-		{"absent", nil},
-		{"zero_length", zero},
-		{"empty_frame", controlFile(0, nil)},
-		{"damaged", changed(recordFile(40, selected()), 17)},
-	} {
+	for _, other := range statesWithoutRecord() {
 		rows = append(rows,
 			refusalRow{"working_denied_empty_beside_" + other.name, zero, other.state, []faultAt{denyA}, "integrity", errShapeV1},
 			refusalRow{"backup_denied_empty_beside_" + other.name, other.state, zero, []faultAt{denyB}, "integrity", errShapeV1})
