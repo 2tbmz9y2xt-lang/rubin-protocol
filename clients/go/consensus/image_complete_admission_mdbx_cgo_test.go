@@ -40,9 +40,11 @@ const (
 type (
 	// admissionWorld is a stored world. Its authority holds the bytes at key 0x02.
 	admissionWorld struct{ *historyTestWorld }
-	// admissionNil is a context, a source and an error of a nilable kind that is no pointer. Its nil value can be compared and answers like a live one.
-	admissionNil chan struct{}
-	// admissionNilList is an error whose nil value is a nil slice.
+	// admissionNil, admissionNilFunc, admissionNilMap and admissionNilList are contexts, sources and errors of four nilable kinds that are no pointer.
+	// Their nil values answer like a live one. Two nil values of one of the last three types cannot be compared with ==.
+	admissionNil     chan struct{}
+	admissionNilFunc func()
+	admissionNilMap  map[int]int
 	admissionNilList []byte
 	// admissionCall is one call of the admission. Its run serves as context, source and clock and records their calls.
 	admissionCall struct {
@@ -126,8 +128,40 @@ func (admissionNil) Value(any) any                           { return nil }
 func (admissionNil) IncarnationV1() uint64                   { return 7 }
 func (admissionNil) GuardCurrentV1() bool                    { return true }
 func (admissionNil) Error() string                           { return "nil channel" }
+func (admissionNilFunc) Error() string                       { return "nil func" }
+func (admissionNilMap) Error() string                        { return "nil map" }
 func (admissionNilList) Error() string                       { return "nil list" }
 func (admissionNil) QualifiedHeaderAtV1(uint64) (fact ImageCompleteHeaderFactV1, err error) {
+	return fact, err
+}
+
+func (admissionNilFunc) Deadline() (deadline time.Time, ok bool) { return deadline, false }
+func (admissionNilFunc) Done() <-chan struct{}                   { return nil }
+func (admissionNilFunc) Err() error                              { return nil }
+func (admissionNilFunc) Value(any) any                           { return nil }
+func (admissionNilFunc) IncarnationV1() uint64                   { return 7 }
+func (admissionNilFunc) GuardCurrentV1() bool                    { return true }
+func (admissionNilFunc) QualifiedHeaderAtV1(uint64) (fact ImageCompleteHeaderFactV1, err error) {
+	return fact, err
+}
+
+func (admissionNilMap) Deadline() (deadline time.Time, ok bool) { return deadline, false }
+func (admissionNilMap) Done() <-chan struct{}                   { return nil }
+func (admissionNilMap) Err() error                              { return nil }
+func (admissionNilMap) Value(any) any                           { return nil }
+func (admissionNilMap) IncarnationV1() uint64                   { return 7 }
+func (admissionNilMap) GuardCurrentV1() bool                    { return true }
+func (admissionNilMap) QualifiedHeaderAtV1(uint64) (fact ImageCompleteHeaderFactV1, err error) {
+	return fact, err
+}
+
+func (admissionNilList) Deadline() (deadline time.Time, ok bool) { return deadline, false }
+func (admissionNilList) Done() <-chan struct{}                   { return nil }
+func (admissionNilList) Err() error                              { return nil }
+func (admissionNilList) Value(any) any                           { return nil }
+func (admissionNilList) IncarnationV1() uint64                   { return 7 }
+func (admissionNilList) GuardCurrentV1() bool                    { return true }
+func (admissionNilList) QualifiedHeaderAtV1(uint64) (fact ImageCompleteHeaderFactV1, err error) {
 	return fact, err
 }
 
@@ -254,8 +288,8 @@ func (w *admissionWorld) attempt(t *testing.T, tc admissionCase, later admission
 
 // busy runs run inside the planner of an update with the whole lane held. The running update makes the store refuse a read or an update of run, and the
 // held lane leaves no byte that run could reserve on account. A refusal shows only in the result of run. TestImageCompleteAdmissionNativeCalls lists
-// the methods of the store, the account, a reader and a context and the functions returning a store that the admission uses, also inside the functions of
-// the package that it reaches.
+// the methods of a context and the native functions and methods naming the store, the account, a reservation owner or a reader that the admission uses,
+// also inside the functions of the package that it reaches.
 func (w *admissionWorld) busy(t *testing.T, run func(*mdbx.OperationAccount)) {
 	t.Helper()
 	var held error
@@ -337,11 +371,12 @@ func sameAdmissionRequest(a, b ImageCompleteRequestV1) bool {
 		slices.EqualFunc(admissionFacts(a), admissionFacts(b), func(x, y any) bool { return reflect.DeepEqual(x, y) })
 }
 
-// sameAdmissionPointers compares the handles and pointers of two requests by identity. The sources of this file are comparable, a typed nil included.
+// sameAdmissionPointers compares the handles and pointers of two requests by identity, and their sources also where == would panic.
 func sameAdmissionPointers(a, b ImageCompleteRequestV1) bool {
 	in, other := &a.Input, &b.Input
 	summary, rest := &in.TerminalSummary, &other.TerminalSummary
-	return allImageChecks(a.Store == b.Store, in.Account == other.Account, in.Source == other.Source, in.Grant == other.Grant, in.Reader == other.Reader,
+	return allImageChecks(a.Store == b.Store, in.Account == other.Account, in.Grant == other.Grant, in.Reader == other.Reader,
+		sameImageCompleteValue(reflect.ValueOf(in.Source), reflect.ValueOf(other.Source)),
 		in.OuterIntent == other.OuterIntent, summary.LastKey == rest.LastKey, summary.Top.Node == rest.Top.Node, summary.AfterBaseSupply == rest.AfterBaseSupply,
 		a.Path == b.Path, a.Authority == b.Authority, a.ActiveTip == b.ActiveTip, a.Retention == b.Retention, a.Outer == b.Outer, a.Room.Proof == b.Room.Proof)
 }
@@ -521,21 +556,32 @@ func TestImageCompleteAdmissionAccepts(t *testing.T) {
 	}})
 }
 
-// admissionMarkedSummaries gives a summary a supply outside 128 bits or a frontier above 288 levels, of which the admitted copy keeps a mark: the supply
-// minus one, or 289 levels.
+// admissionMarkedSummaries gives a summary a supply outside 128 bits or a frontier of 290 levels, of which the admitted copy keeps a mark: the supply
+// minus one, or 289 levels. It keeps the largest supply of 128 bits and a frontier of 288 or 289 levels as they are.
 func admissionMarkedSummaries() []admissionCase {
 	supply := func(q *ImageCompleteRequestV1) { q.Input.TerminalSummary.AfterBaseSupply = big.NewInt(-1) }
+	frontier := func(count int) func(*ImageCompleteRequestV1) {
+		return func(q *ImageCompleteRequestV1) {
+			levels := make([]ImageFrontierLevelV1, count)
+			copy(levels, q.Input.TerminalSummary.Frontier.Levels)
+			for i := 287; i < count; i++ {
+				levels[i].Depth = uint16(i)
+			}
+			q.Input.TerminalSummary.Frontier.Levels = levels
+		}
+	}
 	return []admissionCase{
+		{name: "summary_with_largest_supply_of_128_bits", change: func(q *ImageCompleteRequestV1) {
+			supply := new(big.Int).Lsh(big.NewInt(1), 128)
+			q.Input.TerminalSummary.AfterBaseSupply = supply.Sub(supply, big.NewInt(1))
+		}},
+		{name: "summary_with_frontier_of_288_levels", change: frontier(288)},
+		{name: "summary_with_frontier_of_289_levels", change: frontier(289)},
 		{name: "summary_with_negative_supply", kept: supply, change: func(q *ImageCompleteRequestV1) { q.Input.TerminalSummary.AfterBaseSupply = big.NewInt(-5) }},
 		{name: "summary_with_supply_of_129_bits", kept: supply, change: func(q *ImageCompleteRequestV1) {
 			q.Input.TerminalSummary.AfterBaseSupply = new(big.Int).Lsh(big.NewInt(1), 128)
 		}},
-		{name: "summary_with_frontier_of_290_levels", change: func(q *ImageCompleteRequestV1) {
-			levels := make([]ImageFrontierLevelV1, 290)
-			copy(levels, q.Input.TerminalSummary.Frontier.Levels)
-			levels[288].Depth, levels[289].Depth = 288, 289
-			q.Input.TerminalSummary.Frontier.Levels = levels
-		}, kept: func(q *ImageCompleteRequestV1) {
+		{name: "summary_with_frontier_of_290_levels", change: frontier(290), kept: func(q *ImageCompleteRequestV1) {
 			q.Input.TerminalSummary.Frontier.Levels = q.Input.TerminalSummary.Frontier.Levels[:289]
 		}},
 	}
@@ -661,7 +707,7 @@ type admissionPackage struct {
 	scope  *types.Scope
 	local  map[string]*types.Package // the imports
 	bodies map[types.Object]ast.Node
-	native map[string]bool // the names of the methods of the store, the account and a reader, set by methods
+	native map[string]bool // the names of the functions and methods that admissionNative returned, set by methods
 }
 
 func newAdmissionPackage(t *testing.T) *admissionPackage {
@@ -710,57 +756,89 @@ func (p *admissionPackage) declare(decl ast.Decl) {
 	}
 }
 
-// methods returns the methods of the store, the account, a reader and a context, and the package functions beside the store that return one.
+// methods returns the methods of the store, the account, the reservation owner, a reader and a context, and the functions and methods of the package of the
+// store that admissionNames finds.
 func (p *admissionPackage) methods(t *testing.T) map[types.Object]bool {
 	t.Helper()
-	found := map[types.Object]bool{}
+	found, owners := map[types.Object]bool{}, []types.Object{}
 	p.native = map[string]bool{}
-	for _, name := range [][2]string{{logicalMDBXImport, "Store"}, {logicalMDBXImport, "OperationAccount"}, {logicalMDBXImport, "Reader"}, {"context", "Context"}} {
+	for _, name := range [][2]string{
+		{logicalMDBXImport, "Store"}, {logicalMDBXImport, "OperationAccount"}, {logicalMDBXImport, "OperationReservationOwner"}, {logicalMDBXImport, "Reader"}, {"context", "Context"},
+	} {
 		pkg := p.local[name[0]]
 		logicalMDBXAssert(t, pkg != nil && pkg.Scope().Lookup(name[1]) != nil, "type %v is missing", name)
-		owner := pkg.Scope().Lookup(name[1]).Type()
-		if !types.IsInterface(owner) {
-			owner = types.NewPointer(owner)
-		}
-		set := types.NewMethodSet(owner)
+		owner := pkg.Scope().Lookup(name[1])
+		set := admissionMethodSet(owner)
 		logicalMDBXAssert(t, set.Len() > 0, "type %v has no method", name)
-		for i := range set.Len() {
-			found[set.At(i).Obj()] = true
-			if name[0] == logicalMDBXImport {
-				p.native[set.At(i).Obj().Name()] = true
-			}
+		for method := range set.Methods() {
+			found[method.Obj()] = true
+		}
+		if name[0] == logicalMDBXImport {
+			owners = append(owners, owner)
 		}
 	}
-	openers := admissionOpeners(p.local[logicalMDBXImport].Scope())
-	logicalMDBXAssert(t, len(openers) > 0, "no function returns a store")
-	for _, fn := range openers {
-		found[fn] = true
+	native := p.local[logicalMDBXImport].Scope()
+	for _, fn := range admissionNative(native, owners) {
+		found[fn], p.native[fn.Name()] = true, true
+	}
+	logicalMDBXAssert(t, allImageChecks(found[native.Lookup("OpenTreeV1")], found[native.Lookup("NewOperationReservationOwner")], p.native["IsOpenV1"], p.native["WithViewV1"]),
+		"an opener, the constructor of a reservation owner or a method naming a store is not found")
+	return found
+}
+
+func admissionMethodSet(named types.Object) *types.MethodSet {
+	if types.IsInterface(named.Type()) {
+		return types.NewMethodSet(named.Type())
+	}
+	return types.NewMethodSet(types.NewPointer(named.Type()))
+}
+
+// admissionNative returns the functions of native and the methods of its types whose signature names one of owners.
+func admissionNative(native *types.Scope, owners []types.Object) (found []*types.Func) {
+	for _, name := range native.Names() {
+		object := native.Lookup(name)
+		candidates := []types.Object{object}
+		if _, ok := object.(*types.TypeName); ok {
+			for method := range admissionMethodSet(object).Methods() {
+				candidates = append(candidates, method.Obj())
+			}
+		}
+		for _, candidate := range candidates {
+			if fn, ok := candidate.(*types.Func); ok && admissionNames(fn.Signature(), owners) {
+				found = append(found, fn)
+			}
+		}
 	}
 	return found
 }
 
-// admissionOpeners returns the functions of native that return a store.
-func admissionOpeners(native *types.Scope) (openers []types.Object) {
-	store := types.NewPointer(native.Lookup("Store").Type())
-	for _, name := range native.Names() {
-		if fn, ok := native.Lookup(name).(*types.Func); ok && admissionReturns(fn, store) {
-			openers = append(openers, fn)
-		}
-	}
-	return openers
-}
-
-func admissionReturns(fn *types.Func, want types.Type) bool {
-	results := fn.Signature().Results()
-	for i := range results.Len() {
-		if types.Identical(results.At(i).Type(), want) {
-			return true
-		}
+// admissionNames reports whether typ is the type of one of owners or reaches one through pointers, elements, or the receiver, parameters and results of a
+// function type. It does not look into another named type.
+func admissionNames(typ types.Type, owners []types.Object) bool {
+	switch typ := types.Unalias(typ).(type) {
+	case *types.Named:
+		return slices.Contains(owners, types.Object(typ.Obj()))
+	case *types.Signature:
+		return slices.ContainsFunc(admissionParts(typ), func(part types.Type) bool { return admissionNames(part, owners) })
+	case interface{ Elem() types.Type }:
+		return admissionNames(typ.Elem(), owners)
 	}
 	return false
 }
 
-// watched reports whether used is one of methods, or a method of some interface with the name of a method of the store, the account or a reader.
+func admissionParts(signature *types.Signature) (parts []types.Type) {
+	if receiver := signature.Recv(); receiver != nil {
+		parts = append(parts, receiver.Type())
+	}
+	for _, tuple := range []*types.Tuple{signature.Params(), signature.Results()} {
+		for i := range tuple.Len() {
+			parts = append(parts, tuple.At(i).Type())
+		}
+	}
+	return parts
+}
+
+// watched reports whether used is one of methods, or a method of some interface with a name in native.
 func (p *admissionPackage) watched(used types.Object, methods map[types.Object]bool) bool {
 	fn, ok := used.(*types.Func)
 	if !ok || methods[used] {
@@ -804,8 +882,9 @@ func admissionHolder(holder types.Object) string {
 	return holder.Name()
 }
 
-// TestImageCompleteAdmissionNativeCalls requires the listed uses of a method of the store, the account, a reader or a context, or of a function returning a
-// store, also through an interface with a method name of the store, the account or a reader, to be those that the admission reaches: the kind of the account, the state of the store in a refusal, and the context calls of one poll.
+// TestImageCompleteAdmissionNativeCalls requires the listed uses to be those that the admission reaches of a method of a context and of a native function or
+// method whose signature names the store, the account, a reservation owner or a reader, also through an interface with such a method name. They are the kind
+// of the account, the state of the store in a refusal, and the context calls of one poll.
 func TestImageCompleteAdmissionNativeCalls(t *testing.T) {
 	p := newAdmissionPackage(t)
 	root := p.scope.Lookup("admitImageComplete")
@@ -817,30 +896,55 @@ func TestImageCompleteAdmissionNativeCalls(t *testing.T) {
 		"(consensus.imageCompleteTargetCheck).ended Err",
 		"(consensus.imageCompleteTargetPoll).check Done",
 		"consensus.newImageCompleteNoNativeOutcome IsOpenV1",
-	}), "the admission uses %q of the store, the account, a reader, a context and the functions returning a store", uses)
+	}), "the admission uses %q of a context and of the native functions naming the store, the account, a reservation owner or a reader", uses)
 }
 
 // TestImageCompleteAdmissionCallback admits the request as it was before the first callback of the source changed it. The ordinary request has a carrier,
-// the replacement an outer record.
+// the replacement an outer record. A request that a later step refuses is refused also when the first callback changes its bound, or its mode or its statement
+// of entry, to a value with which that step would admit it.
 func TestImageCompleteAdmissionCallback(t *testing.T) {
 	for i, shape := range []completeShape{completeRetainedOld, completeBase720} {
 		newAdmissionWorld(t, shape, 0xb2+byte(i)).check(t, admissionCase{
 			name: shape.name,
 			item: admissionThreeDuties,
-			edit: func(c *admissionCall) {
-				q, changed := c.request, false
-				c.run.hook = func(string) {
-					if !changed {
-						changed = true
-						spoilAdmissionRequest(q)
-					}
-				}
-			},
+			edit: admissionInFirstCallback(spoilAdmissionRequest),
 		})
+	}
+	w := newAdmissionWorld(t, completeRetainedOld, 0xba)
+	walk := admissionCase{
+		name: "refused_zero_walk_bound", category: testOutcomeStorageCapacity, cause: outcomeExpectSameErr(ErrImageSeedWalkLimitsV1), calls: admissionRead,
+		change: func(q *ImageCompleteRequestV1) { q.WalkLimits.EntryPageRows = 0 },
+		edit:   admissionInFirstCallback(func(q *ImageCompleteRequestV1) { q.WalkLimits.EntryPageRows = 1 }),
+	}
+	w.check(t, walk)
+	for _, row := range []admissionRow{
+		{"refused_without_old_pair", func(q *ImageCompleteRequestV1) {
+			physical := &q.Room.Proof.Physical
+			physical.Needs = physical.Needs[:len(physical.Needs)-1]
+		}},
+		{"refused_other_entry_count", func(q *ImageCompleteRequestV1) { q.Room.Proof.EntryCount++ }},
+		{"refused_other_logical_bytes", func(q *ImageCompleteRequestV1) { q.Room.Proof.LogicalBytes++ }},
+	} {
+		tc := admissionNoRoom(row.name, row.change)
+		tc.item, tc.edit = admissionThreeDuties, admissionInFirstCallback(spoilAdmissionRequest)
+		w.check(t, tc)
 	}
 }
 
-// spoilAdmissionRequest changes the facts behind the lists and pointers of q and its record bound.
+// admissionInFirstCallback runs change on the request of the caller in the first callback of a call.
+func admissionInFirstCallback(change func(*ImageCompleteRequestV1)) func(*admissionCall) {
+	return func(c *admissionCall) {
+		q, changed := c.request, false
+		c.run.hook = func(string) {
+			if !changed {
+				changed = true
+				change(q)
+			}
+		}
+	}
+}
+
+// spoilAdmissionRequest changes the facts behind the lists and pointers of q and then its value fields.
 func spoilAdmissionRequest(q *ImageCompleteRequestV1) {
 	proof := q.Room.Proof
 	for i, list := range [][]ImageCompleteOwnershipDutyV1{
@@ -866,7 +970,27 @@ func spoilAdmissionRequest(q *ImageCompleteRequestV1) {
 	authority.Progress.Payload[0] ^= 1
 	authority.Authority.Replay.TargetGenerationID++
 	*authority, *q.Path, *q.ActiveTip = mdbx.TreeAuthorityV1{}, ImageCompletePathV1{}, 9
-	q.RecordBound = 0
+	spoilAdmissionFields(reflect.ValueOf(q).Elem())
+}
+
+// spoilAdmissionFields walks value by its type. It clears a field that is not zero, sets a zero error and changes another zero field as
+// changeAdmissionField does. Pointers and the Source stay.
+func spoilAdmissionFields(value reflect.Value) {
+	if value.Kind() == reflect.Struct {
+		for i := range value.NumField() {
+			spoilAdmissionFields(value.Field(i))
+		}
+		return
+	}
+	switch {
+	case value.Kind() == reflect.Pointer || value.Type() == reflect.TypeFor[ImageCompleteHistorySourceV1]():
+	case !value.IsZero():
+		value.SetZero()
+	case value.Type() == reflect.TypeFor[error]():
+		value.Set(reflect.ValueOf(admissionIOError()))
+	default:
+		changeAdmissionField(value)
+	}
 }
 
 // admissionConditions lists the conditions of the later steps, alone first, without the named ones.
@@ -910,6 +1034,9 @@ func TestImageCompleteAdmissionArguments(t *testing.T) {
 	check(ordinary, admissionCase{name: "ordinary/nil_context", edit: func(c *admissionCall) { c.ctx = noContext }}, admissionCanceled)
 	check(ordinary, admissionCase{name: "ordinary/typed_nil_context", edit: func(c *admissionCall) { c.ctx = typedNil }}, admissionCanceled)
 	check(ordinary, admissionCase{name: "ordinary/nil_channel_context", edit: func(c *admissionCall) { c.ctx = admissionNil(nil) }}, admissionCanceled)
+	for name, ctx := range map[string]context.Context{"nil_func": admissionNilFunc(nil), "nil_map": admissionNilMap(nil), "nil_list": admissionNilList(nil)} {
+		check(ordinary, admissionCase{name: "ordinary/" + name + "_context", edit: func(c *admissionCall) { c.ctx = ctx }}, admissionCanceled)
+	}
 	check(ordinary, admissionCase{name: "ordinary/nil_request", unusable: true, edit: func(c *admissionCall) { c.request = nil }}, admissionOvertaken, admissionZeroBound, admissionZeroLimits, admissionShort)
 	check(ordinary, admissionCase{name: "ordinary/tree_account", within: func(c *admissionCall, judge func()) {
 		err := ordinary.owner.WithOperation(mdbx.TreeOperation, func(account *mdbx.OperationAccount) error {
@@ -957,15 +1084,15 @@ func admissionTokenRows() (rows []admissionRow) {
 // TestImageCompleteAdmissionStore admits a request on a closed store and reports in a refusal whether its store is open after the last step.
 func TestImageCompleteAdmissionStore(t *testing.T) {
 	w := newAdmissionWorld(t, completeBase720, 0xb6)
-	stores := [2]*mdbx.Store{}
+	stores := [3]*mdbx.Store{}
 	for i := range stores {
 		store, err := mdbx.CreateTreeV1(filepath.Join(t.TempDir(), "other-tree"), w.cfg, testHashByte(0xb7+byte(i)))
 		logicalMDBXAssert(t, err == nil, "create another store: %v", err)
 		t.Cleanup(func() { _ = store.Close() })
 		stores[i] = store
 	}
-	closed, open := stores[0], stores[1]
-	logicalMDBXAssert(t, closed.Close() == nil && !closed.IsOpenV1() && open.IsOpenV1(), "one closed and one open store")
+	closed, open, last := stores[0], stores[1], stores[2]
+	logicalMDBXAssert(t, closed.Close() == nil && !closed.IsOpenV1() && open.IsOpenV1() && last.IsOpenV1(), "one closed and two open stores")
 	w.check(t, admissionCase{name: "closed_store", change: func(q *ImageCompleteRequestV1) { q.Store = closed }})
 	w.check(t, admissionCase{
 		name: "closed_store_without_scope", unusable: true, category: testOutcomeLocalInvariant, cause: admissionRefusal(imageHistoryInvalidInput, nil),
@@ -978,6 +1105,18 @@ func TestImageCompleteAdmissionStore(t *testing.T) {
 			c.run.hook = func(string) { logicalMDBXAssert(c.t, open.Close() == nil, "close the store in the callback") }
 		},
 	})
+	late := admissionNoRoom("store_closed_by_last_callback", func(q *ImageCompleteRequestV1) {
+		q.Store = last
+		q.Room.Proof.Physical.Available--
+	})
+	late.unusable, late.edit = true, func(c *admissionCall) {
+		c.run.hook = func(string) {
+			if len(c.run.calls) == len(admissionPolled) {
+				logicalMDBXAssert(c.t, last.Close() == nil, "close the store in the last callback")
+			}
+		}
+	}
+	w.check(t, late)
 }
 
 // admissionStatementRows changes the two statements of which one names a lawful change.
@@ -1018,6 +1157,9 @@ func admissionNameRows() []admissionRow {
 		{"no_account", func(q *ImageCompleteRequestV1) { q.Input.Account = nil }},
 		{"no_source", func(q *ImageCompleteRequestV1) { q.Input.Source = nil }},
 		{"nil_channel_source", func(q *ImageCompleteRequestV1) { q.Input.Source = admissionNil(nil) }},
+		{"nil_func_source", func(q *ImageCompleteRequestV1) { q.Input.Source = admissionNilFunc(nil) }},
+		{"nil_map_source", func(q *ImageCompleteRequestV1) { q.Input.Source = admissionNilMap(nil) }},
+		{"nil_list_source", func(q *ImageCompleteRequestV1) { q.Input.Source = admissionNilList(nil) }},
 		{"typed_nil_source", func(q *ImageCompleteRequestV1) { q.Input.Source = (*historyRun)(nil) }},
 		{"no_owner", func(q *ImageCompleteRequestV1) { q.Owner = nil }},
 		{"owner_of_zero_value", func(q *ImageCompleteRequestV1) { q.Owner = "" }},
@@ -1099,6 +1241,12 @@ func admissionRoomRows() []admissionRow {
 		{"failed_acquisition_with_nil_channel_beside_proof", func(q *ImageCompleteRequestV1) {
 			q.Room.AcquisitionFailed, q.Room.Cause = true, admissionNil(nil)
 		}},
+		{"failed_acquisition_with_nil_func_beside_proof", func(q *ImageCompleteRequestV1) {
+			q.Room.AcquisitionFailed, q.Room.Cause = true, admissionNilFunc(nil)
+		}},
+		{"failed_acquisition_with_nil_map_beside_proof", func(q *ImageCompleteRequestV1) {
+			q.Room.AcquisitionFailed, q.Room.Cause = true, admissionNilMap(nil)
+		}},
 		{"failed_acquisition_with_typed_nil_beside_proof", func(q *ImageCompleteRequestV1) {
 			q.Room.AcquisitionFailed, q.Room.Cause = true, (*mdbx.EngineError)(nil)
 		}},
@@ -1144,6 +1292,10 @@ func admissionOuterRows() []admissionRow {
 		{"failed_with_nil_list", ImageCompleteOuterRecordV1{ReadFailed: true, Result: testOutcomeStorageIO, Cause: admissionNilList(nil)}},
 		{"damaged_with_nil_channel", ImageCompleteOuterRecordV1{Damaged: true, Cause: admissionNil(nil)}},
 		{"failed_with_nil_channel", ImageCompleteOuterRecordV1{ReadFailed: true, Result: testOutcomeStorageIO, Cause: admissionNil(nil)}},
+		{"damaged_with_nil_func", ImageCompleteOuterRecordV1{Damaged: true, Cause: admissionNilFunc(nil)}},
+		{"failed_with_nil_func", ImageCompleteOuterRecordV1{ReadFailed: true, Result: testOutcomeStorageIO, Cause: admissionNilFunc(nil)}},
+		{"damaged_with_nil_map", ImageCompleteOuterRecordV1{Damaged: true, Cause: admissionNilMap(nil)}},
+		{"failed_with_nil_map", ImageCompleteOuterRecordV1{ReadFailed: true, Result: testOutcomeStorageIO, Cause: admissionNilMap(nil)}},
 		{"failed_without_cause", ImageCompleteOuterRecordV1{ReadFailed: true, Result: testOutcomeStorageIO}},
 		{"failed_with_typed_nil", ImageCompleteOuterRecordV1{ReadFailed: true, Result: testOutcomeStorageIO, Cause: (*mdbx.EngineError)(nil)}},
 		{"failed_without_result", ImageCompleteOuterRecordV1{ReadFailed: true, Cause: cause}},
