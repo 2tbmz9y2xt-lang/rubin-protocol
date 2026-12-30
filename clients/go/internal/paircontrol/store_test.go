@@ -385,7 +385,10 @@ func TestCreateRefusesWithoutEffect(t *testing.T) {
 			wantUnchanged(t, o, dir, before)
 		})
 	}
-	t.Run("directory_listing", testCreateListingFailure)
+	t.Run("directory_listing", func(t *testing.T) { checkListingFailure(t) })
+	t.Run("directory_listing_and_close", func(t *testing.T) {
+		checkListingFailure(t, faultAt{"created:regular", 1, errors.New("close"), false}, faultAt{"release", 1, errors.New("release"), false})
+	})
 	t.Run("whole_listing", testCreateReadsWholeListing)
 }
 
@@ -416,12 +419,12 @@ func testCreateReadsWholeListing(t *testing.T) {
 	wantUnchanged(t, o, dir, before)
 }
 
-// testCreateListingFailure opens a regular file at the first open of the directory, so only that
-// listing fails.
-func testCreateListingFailure(t *testing.T) {
+// checkListingFailure opens a regular file at the first open of the directory, so that listing fails.
+// The errors of the given faults follow the error of the listing.
+func checkListingFailure(t *testing.T, faults ...faultAt) {
 	dir, holder := directory(t), &Store{}
 	holder.dir = dir
-	o := installFaults(t, holder)
+	o := installFaults(t, holder, faults...)
 	before, open := diskBytes(t, dir), holder.ops.open
 	holder.ops.open = func(path string, flags int, mode fs.FileMode) (*os.File, error) {
 		if path == dir && o.count("shared:regular") == 0 {
@@ -430,8 +433,9 @@ func testCreateListingFailure(t *testing.T) {
 		return open(path, flags, mode)
 	}
 	s, err := startV1(dir, identity(), &NewInstallationProofV1{identity()}, holder.ops)
-	wantOneCause(t, wantNilStore(t, s, err, "create", "unreadable"), syscall.ENOTDIR)
+	wantCausesAfter(t, wantNilStore(t, s, err, "create", "unreadable"), syscall.ENOTDIR, failedStep{faults: faults}.causes()...)
 	wantConsumed(t, o)
+	wantSteps(t, o, "shared:regular created:regular release")
 	if !bytes.Equal(before, diskBytes(t, dir)) || o.releases != 1 {
 		t.Fatal("failed listing changed the directory or kept the lock")
 	}

@@ -558,13 +558,15 @@ func TestLostAcknowledgementRecovery(t *testing.T) {
 	}
 	t.Run("written_files", testRecoveryOfWrittenFiles)
 	for _, leaf := range []string{"A", "B"} {
-		for _, refused := range examinedRefusals(leaf) {
+		fault := errors.New("read")
+		failedRead := examinedRefusal{"failed_read_" + leaf, recordFile(41, intended()), []faultAt{{"read:" + leaf, 1, fault, false}}, fault}
+		for _, refused := range append(examinedRefusals(leaf), failedRead) {
 			t.Run("failed_close_after_"+refused.name, func(t *testing.T) { checkExaminedRecovery(t, leaf, refused) })
 		}
 	}
 }
 
-// checkExaminedRecovery fails the close of a file that was refused before its first read.
+// checkExaminedRecovery fails the close of a file that was refused before or at its first read.
 func checkExaminedRecovery(t *testing.T, leaf string, refused examinedRefusal) {
 	a, b, closing := any(recordFile(41, intended())), refused.state, errors.New("close")
 	if leaf == "A" {
