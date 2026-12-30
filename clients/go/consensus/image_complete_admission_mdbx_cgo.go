@@ -16,11 +16,13 @@ var errImageCompleteOuterAbsent = errors.New("durable outer record of the replac
 
 type (
 	// ImageCompleteRequestV1 is the protected input of one IMAGE COMPLETE attempt (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.8).
-	// Its owners keep every fact current through last use. The caller holds the bytes of the request and of the copy that the admission makes of it
-	// on Account through last use. A nil pointer or an unset statement is a missing fact, unless the comment of the field or of its type says otherwise.
+	// Its owners keep every fact current through last use. The caller holds on Account through last use the bytes of the request,
+	// those that the admission allocates for its copy and those of its map of counted identities, for one union at a time.
+	// A nil pointer or an unset statement is a missing fact, unless the comment of the field or of its type says otherwise.
 	ImageCompleteRequestV1 struct {
 		// Input holds the account, attempt, opening configuration, database, Source, grant, history limits, expected original and terminal summary.
 		// Its Reader and OuterIntent are nil here. Its summary is given when AfterBaseSupply is.
+		// LastKey and the top node of a summary are nil only without entries.
 		Input ImageCompletePlanInputV1
 		Store *mdbx.Store
 		// Owner and the Attempt of Input are comparable and nonzero. Scope is not empty.
@@ -140,7 +142,7 @@ func admitImageComplete(ctx context.Context, request *ImageCompleteRequestV1) (*
 }
 
 // detach copies the facts behind the pointers and lists out of caller memory. The Store, account and Source stay the handles of the caller, the copied
-// grant shares its balance and a cause stays the same error.
+// grant shares its balance and a cause stays the same error. An oversized supply or frontier of the summary is kept as its mark.
 func (r *ImageCompleteRequestV1) detach() {
 	r.Input.Grant, r.Input.TerminalSummary = cloneImageHistoryPtr(r.Input.Grant), freezeImageHistorySummary(r.Input.TerminalSummary)
 	r.Path, r.ActiveTip = cloneImageHistoryPtr(r.Path), cloneImageHistoryPtr(r.ActiveTip)
@@ -292,7 +294,7 @@ func (r *ImageCompleteRequestV1) bounds() error {
 	return checkImageCompleteBound(r.RecordBound)
 }
 
-// poll observes the context, the guard and the deadline once against the incarnation read with the arguments.
+// poll makes one poll of the context, the guard and the deadline against the incarnation read with the arguments.
 func (a *imageCompleteAdmission) poll(ctx context.Context) error {
 	in := &a.request.Input
 	return imageCompleteTargetPoll{source: in.Source, grant: in.Grant.state, incarnation: a.binding.startIncarnation}.check(ctx)
