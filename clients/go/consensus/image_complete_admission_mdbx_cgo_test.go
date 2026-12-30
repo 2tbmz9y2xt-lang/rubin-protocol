@@ -66,7 +66,7 @@ type (
 		name     string
 		item     func(*ImageCompleteRequestV1) // runs before the proof of room is made for the request
 		lawful   func(*ImageCompleteRequestV1) // runs after it and stays in the repeated call
-		change   func(*ImageCompleteRequestV1) // runs last and is left out of the repeated call
+		change   func(*ImageCompleteRequestV1) // runs after lawful, before edit and within, and is left out of the repeated call
 		edit     func(*admissionCall)
 		within   func(c *admissionCall, judge func()) // runs judge once after edit
 		unusable bool                                 // a refusal reports the store of the request as unusable
@@ -1335,10 +1335,10 @@ func TestImageCompleteAdmissionArguments(t *testing.T) {
 		before(ordinary, argument.admissionCase, argument.without...)
 		checkAdmissionOn(t, refused(argument.admissionCase), append(archives, economy, retained)...)
 	}
-	for _, row := range admissionModeRows() {
-		before(economy, admissionCase{name: row.name, change: row.change})
-		before(retained, admissionCase{name: row.name, change: row.change})
-		checkAdmissionOn(t, refused(admissionCase{name: row.name, change: row.change}), archives[1:]...)
+	for _, tc := range admissionModeCases() {
+		before(economy, tc)
+		before(retained, tc)
+		checkAdmissionOn(t, refused(tc), archives[1:]...)
 	}
 	for _, row := range admissionOuterRows() {
 		before(economy, admissionCase{name: row.name, change: row.change})
@@ -1359,6 +1359,14 @@ func admissionArguments() []admissionArgument {
 		{admissionCase{
 			name: "duties_of_attempt_with_equal_pointee", lawful: func(q *ImageCompleteRequestV1) { q.Input.Attempt, q.Retention.Attempt = attempt, attempt },
 			change: func(q *ImageCompleteRequestV1) { q.Retention.Attempt = equal },
+		}, nil},
+		{admissionCase{
+			name: "no_original", lawful: func(q *ImageCompleteRequestV1) { q.Input.OpeningConfig = mdbx.ConfigV1{} },
+			change: func(q *ImageCompleteRequestV1) { q.Input.ExpectedOriginal = ImageCompleteExpectedOriginalV1{} },
+		}, nil},
+		{admissionCase{
+			name: "path_at_genesis", lawful: func(q *ImageCompleteRequestV1) { q.Path.Context.PinHeight, q.Path.Base.Height = 0, 0 },
+			change: func(q *ImageCompleteRequestV1) { q.Path.Target.TipHeight = 0 },
 		}, nil},
 		{admissionCase{name: "no_store", unusable: true, change: func(q *ImageCompleteRequestV1) { q.Store = nil }}, nil},
 		{
@@ -1385,9 +1393,12 @@ func admissionArguments() []admissionArgument {
 			arguments = append(arguments, admissionArgument{admissionCase{name: row.name, change: row.change}, without})
 		}
 	}
-	add(slices.Concat(admissionNameRows(), admissionTokenRows(), admissionFactRows(), admissionEntryRows(), admissionPairRows(), admissionRoomRows(), admissionInvalidDutyRows()))
+	add(slices.Concat(admissionNameRows(), admissionTokenRows(), admissionFactRows(), admissionEntryRows(), admissionPairRows(), admissionRoomRows()))
 	add(admissionStatementRows(), admissionOvertaken)
 	add(admissionLostRoomRows(), admissionShort)
+	for _, tc := range admissionInvalidDutyCases() {
+		arguments = append(arguments, admissionArgument{tc, nil})
+	}
 	return arguments
 }
 
@@ -1396,8 +1407,8 @@ func admissionTokens() map[string]any {
 	return map[string]any{"typed_nil": (*int)(nil), "nested_slice": historyTokenBox{[]byte{1}}, "not_equal_to_itself": math.NaN()}
 }
 
-// admissionInvalidDutyRows makes one list of the duties invalid.
-func admissionInvalidDutyRows() (rows []admissionRow) {
+// admissionInvalidDutyCases makes one list of lawful duties invalid by their order or by an owner.
+func admissionInvalidDutyCases() (cases []admissionCase) {
 	lists := map[string][]ImageCompleteOwnershipDutyV1{
 		"descending":           {admissionDuty(0x32, "archive"), admissionDuty(0x31, "archive")},
 		"zero_owner":           {admissionDuty(0x31, 0)},
@@ -1408,11 +1419,16 @@ func admissionInvalidDutyRows() (rows []admissionRow) {
 		lists["owner_"+name] = []ImageCompleteOwnershipDutyV1{admissionDuty(0x31, value)}
 	}
 	for name, duties := range lists {
-		for _, row := range admissionDutyRows(duties...) {
-			rows = append(rows, admissionRow{row.name + "_duties_" + name, row.change})
+		lawful := []ImageCompleteOwnershipDutyV1{admissionDuty(0x31, "archive")}
+		if name == "descending" {
+			lawful = append(lawful, admissionDuty(0x32, "archive"))
+		}
+		items := admissionDutyRows(lawful...)
+		for i, row := range admissionDutyRows(duties...) {
+			cases = append(cases, admissionCase{name: row.name + "_duties_" + name, item: items[i].change, change: row.change})
 		}
 	}
-	return rows
+	return cases
 }
 
 // admissionTokenRows gives the attempt or the owner a value that is no valid token.
@@ -1539,14 +1555,8 @@ func admissionFactRows() []admissionRow {
 		{"no_active_tip", func(q *ImageCompleteRequestV1) { q.ActiveTip = nil }},
 		{"no_handoff_statement", func(q *ImageCompleteRequestV1) { q.NoInvalidityHandoffPending = false }},
 		{"no_retention", func(q *ImageCompleteRequestV1) { q.Retention = nil }},
-		{"no_original", func(q *ImageCompleteRequestV1) {
-			q.Input.ExpectedOriginal, q.Input.OpeningConfig = ImageCompleteExpectedOriginalV1{}, mdbx.ConfigV1{}
-		}},
 		{"pin_above_target", func(q *ImageCompleteRequestV1) { q.Path.Context.PinHeight = q.Path.Target.TipHeight + 1 }},
 		{"base_above_target", func(q *ImageCompleteRequestV1) { q.Path.Base.Height = q.Path.Target.TipHeight + 1 }},
-		{"path_at_genesis", func(q *ImageCompleteRequestV1) {
-			q.Path.Target.TipHeight, q.Path.Context.PinHeight, q.Path.Base.Height = 0, 0, 0
-		}},
 	}
 }
 
@@ -1632,20 +1642,19 @@ func admissionRoomRows() []admissionRow {
 	}
 }
 
-func admissionModeRows() []admissionRow {
-	return []admissionRow{
-		{"no_scope_beside_damaged_record", func(q *ImageCompleteRequestV1) { q.Scope, q.Outer.Raw = "", q.Outer.Raw[:463] }},
-		{"no_outer_record", func(q *ImageCompleteRequestV1) { q.Outer = nil }},
-		{"carrier", func(q *ImageCompleteRequestV1) {
+func admissionModeCases() []admissionCase {
+	noMode := func(q *ImageCompleteRequestV1) {
+		q.Input.ExpectedOriginal.Intent.ReplacementMode = ImageReplacementNoneV1
+	}
+	return []admissionCase{
+		{name: "no_scope_beside_damaged_record", change: func(q *ImageCompleteRequestV1) { q.Scope, q.Outer.Raw = "", q.Outer.Raw[:463] }},
+		{name: "no_outer_record", change: func(q *ImageCompleteRequestV1) { q.Outer = nil }},
+		{name: "carrier", change: func(q *ImageCompleteRequestV1) {
 			q.Authority.SourceIntent = &mdbx.TreeSourceIntentV1{Kind: mdbx.TreeSourceIntentImageV1, Payload: bytes.Clone(q.Outer.Raw)}
 		}},
-		{"ordinary_mode", func(q *ImageCompleteRequestV1) {
-			intent := &q.Input.ExpectedOriginal.Intent
-			intent.Replacement, intent.ReplacementMode = false, ImageReplacementNoneV1
-		}},
-		{"ordinary_mode_without_outer_record", func(q *ImageCompleteRequestV1) {
-			intent := &q.Input.ExpectedOriginal.Intent
-			intent.Replacement, intent.ReplacementMode, q.Outer = false, ImageReplacementNoneV1, nil
+		{name: "ordinary_mode", item: noMode, change: func(q *ImageCompleteRequestV1) { q.Input.ExpectedOriginal.Intent.Replacement = false }},
+		{name: "ordinary_mode_without_outer_record", item: noMode, change: func(q *ImageCompleteRequestV1) {
+			q.Input.ExpectedOriginal.Intent.Replacement, q.Outer = false, nil
 		}},
 	}
 }
