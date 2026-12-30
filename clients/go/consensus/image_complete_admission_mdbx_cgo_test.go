@@ -41,8 +41,11 @@ type (
 	// admissionWorld is a stored world with the name of its shape, or ordinary for PRUNED without a replacement. Its authority holds the bytes at key 0x02.
 	admissionWorld struct {
 		*historyTestWorld
-		name string
+		name    string
+		archive bool // the original of a request has the profile ARCHIVE, whatever is stored
 	}
+	// admissionTokenList holds the tokens of a request, which are compared with ==.
+	admissionTokenList []any
 	// admissionNil, admissionNilFunc, admissionNilMap and admissionNilList are contexts, sources and errors of four nilable kinds that are no pointer.
 	// Their nil values answer like a live one. Two nil values of one of the last three types cannot be compared with ==.
 	admissionNil     chan struct{}
@@ -184,13 +187,21 @@ func newAdmissionWorld(t *testing.T, shape completeShape, tag byte) *admissionWo
 	return w
 }
 
-// newAdmissionWorlds builds the worlds PRUNED, ARCHIVE, ECONOMY and RETAINED_OLD in this order, with tag and the three tags after it.
-func newAdmissionWorlds(t *testing.T, tag byte) (worlds [4]*admissionWorld) {
+// newAdmissionWorlds builds a PRUNED installation, an ECONOMY and a RETAINED_OLD replacement with tag and the two tags after it. archives are the same
+// stored worlds with the profile ARCHIVE in the original of a request.
+func newAdmissionWorlds(t *testing.T, tag byte) (ordinary, economy, retained *admissionWorld, archives []*admissionWorld) {
 	t.Helper()
-	for i, shape := range []completeShape{completeBase720, completeArchive, completeEconomy, completeRetainedOld} {
-		worlds[i] = newAdmissionWorld(t, shape, tag+byte(i))
+	ordinary, economy, retained = newAdmissionWorld(t, completeBase720, tag), newAdmissionWorld(t, completeEconomy, tag+1), newAdmissionWorld(t, completeRetainedOld, tag+2)
+	return ordinary, economy, retained, []*admissionWorld{ordinary.archived(), economy.archived(), retained.archived()}
+}
+
+// archived returns w for requests with the profile ARCHIVE in their original.
+func (w *admissionWorld) archived() *admissionWorld {
+	name := "archive"
+	if w.intent.Replacement {
+		name = w.name + "_archive"
 	}
-	return worlds
+	return &admissionWorld{historyTestWorld: w.historyTestWorld, name: name, archive: true}
 }
 
 // takes reports whether the case called name has its result on w. It leaves out a case that needs an ordinary installation or a certain mode, or that
@@ -207,7 +218,7 @@ func (w *admissionWorld) takes(name string) bool {
 	case "proof_for_economy":
 		return w.intent.ReplacementMode != ImageReplacementEconomyV1
 	case "proof_for_other_profile":
-		return w.intent.Profile != mdbx.StorageProfileArchiveV1
+		return !w.archive
 	}
 	return true
 }
@@ -243,6 +254,9 @@ func (w *admissionWorld) call(t *testing.T, r *historyRun, account *mdbx.Operati
 	}
 	if intent.Replacement {
 		request.Outer = &ImageCompleteOuterRecordV1{Found: true, Raw: logicalMDBXMust(intent.Encode())}
+	}
+	if w.archive {
+		request.Input.ExpectedOriginal.Intent.Profile = mdbx.StorageProfileArchiveV1
 	}
 	if item != nil {
 		item(request)
@@ -416,10 +430,28 @@ func (c *admissionCall) assertCallerRequest(given, facts ImageCompleteRequestV1,
 	}
 }
 
-// sameAdmissionRequest compares the handles of two requests by identity and their facts by value.
+// sameAdmissionRequest compares the handles of two requests by identity and their facts as sameAdmissionFact does.
 func sameAdmissionRequest(a, b ImageCompleteRequestV1) bool {
 	return allImageChecks(a.Store == b.Store, a.Input.Account == b.Input.Account, a.Input.Source == b.Input.Source, a.Input.Grant == b.Input.Grant) &&
-		slices.EqualFunc(admissionFacts(a), admissionFacts(b), func(x, y any) bool { return reflect.DeepEqual(x, y) })
+		slices.EqualFunc(admissionFacts(a), admissionFacts(b), sameAdmissionFact)
+}
+
+// sameAdmissionFact compares two token lists token by token and other facts by value.
+func sameAdmissionFact(a, b any) bool {
+	tokens, ok := a.(admissionTokenList)
+	others, both := b.(admissionTokenList)
+	if ok && both {
+		return slices.EqualFunc(tokens, others, sameAdmissionToken)
+	}
+	return reflect.DeepEqual(a, b)
+}
+
+// sameAdmissionToken compares two valid tokens with == and others, on which == can panic, by value.
+func sameAdmissionToken(a, b any) bool {
+	if validImageHistoryAttempt(a) && validImageHistoryAttempt(b) {
+		return a == b
+	}
+	return reflect.DeepEqual(admissionToken(a), admissionToken(b))
 }
 
 // sameAdmissionPointers compares the handles and pointers of two requests by identity, and their sources also where == would panic.
@@ -432,25 +464,26 @@ func sameAdmissionPointers(a, b ImageCompleteRequestV1) bool {
 		a.Path == b.Path, a.Authority == b.Authority, a.ActiveTip == b.ActiveTip, a.Retention == b.Retention, a.Outer == b.Outer, a.Room.Proof == b.Room.Proof)
 }
 
-// assertAdmissionFacts compares the facts of got and want by value. The handles of the attempt are compared by identity elsewhere.
+// assertAdmissionFacts compares the facts of got and want as sameAdmissionFact does. The handles of the attempt are compared by identity elsewhere.
 func assertAdmissionFacts(t *testing.T, name string, got, want ImageCompleteRequestV1) {
 	t.Helper()
 	values := admissionFacts(want)
 	for i, value := range admissionFacts(got) {
-		logicalMDBXAssert(t, reflect.DeepEqual(value, values[i]), "%s: fact %d = %+v, want %+v", name, i, value, values[i])
+		logicalMDBXAssert(t, sameAdmissionFact(value, values[i]), "%s: fact %d = %+v, want %+v", name, i, value, values[i])
 	}
 }
 
 // admissionFacts lists the fields of q without the Store, account, Source and grant. An absent outer record lists as an empty one beside its presence.
-// A token that is a NaN lists as a text.
+// The tokens list apart from the facts that hold them.
 func admissionFacts(q ImageCompleteRequestV1) []any {
 	in, room, outer := q.Input, q.Room, ImageCompleteOuterRecordV1{}
-	in.Account, in.Source, in.Grant, in.Attempt = nil, nil, nil, admissionToken(in.Attempt)
+	in.Account, in.Source, in.Grant, in.Attempt = nil, nil, nil, nil
+	retention, proof, tokens := admissionSplit(q)
 	if q.Outer != nil {
 		outer = *q.Outer
 	}
-	return append(historyValues(in), admissionToken(q.Owner), q.Scope, q.Path, q.EntryUnfinished, q.Authority, q.ActiveTip, q.NoInvalidityHandoffPending,
-		q.Current, q.Overtaken, admissionRetention(q.Retention), q.WalkLimits, q.RecordBound, admissionProof(room.Proof), room.AcquisitionFailed, room.Cause, room.PlanChanged,
+	return append(historyValues(in), tokens, q.Scope, q.Path, q.EntryUnfinished, q.Authority, q.ActiveTip, q.NoInvalidityHandoffPending,
+		q.Current, q.Overtaken, retention, q.WalkLimits, q.RecordBound, proof, room.AcquisitionFailed, room.Cause, room.PlanChanged,
 		q.Outer != nil, outer.Found, outer.Absent, outer.Damaged, outer.ReadFailed, outer.Raw, outer.Result, outer.Cause)
 }
 
@@ -462,35 +495,38 @@ func admissionToken(value any) any {
 	return value
 }
 
-// admissionRetention copies retention with its attempt and owners as admissionToken returns them.
-func admissionRetention(retention *ImageCompleteRetentionV1) *ImageCompleteRetentionV1 {
-	return cloneImageCompleteWith(retention, func(r *ImageCompleteRetentionV1) {
-		r.Attempt = admissionToken(r.Attempt)
-		for _, list := range []*[]ImageCompleteOwnershipDutyV1{&r.Duties.Headers, &r.Duties.Bodies, &r.Duties.Evidence} {
+// admissionSplit copies the retention and the proof of q without their tokens and lists the tokens of q.
+func admissionSplit(q ImageCompleteRequestV1) (retention *ImageCompleteRetentionV1, proof *ImageCompleteRoomProofV1, tokens admissionTokenList) {
+	tokens = admissionTokenList{q.Input.Attempt, q.Owner}
+	take := func(token *any) { tokens, *token = append(tokens, *token), nil }
+	duties := func(lists *ImageCompleteDutiesV1) {
+		for _, list := range []*[]ImageCompleteOwnershipDutyV1{&lists.Headers, &lists.Bodies, &lists.Evidence} {
 			*list = slices.Clone(*list)
 			for i := range *list {
-				(*list)[i].Owner = admissionToken((*list)[i].Owner)
+				take(&(*list)[i].Owner)
 			}
 		}
+	}
+	retention = cloneImageCompleteWith(q.Retention, func(r *ImageCompleteRetentionV1) {
+		take(&r.Attempt)
+		duties(&r.Duties)
 	})
-}
-
-// admissionProof copies proof with the identities of its needs as admissionToken returns them.
-func admissionProof(proof *ImageCompleteRoomProofV1) *ImageCompleteRoomProofV1 {
-	return cloneImageCompleteWith(proof, func(p *ImageCompleteRoomProofV1) {
+	proof = cloneImageCompleteWith(q.Room.Proof, func(p *ImageCompleteRoomProofV1) {
+		duties(&p.Duties)
 		for _, needs := range []*[]ImageCompleteRoomNeedV1{&p.Retained.Needs, &p.Physical.Needs} {
 			*needs = slices.Clone(*needs)
 			for i := range *needs {
-				(*needs)[i].Identity = admissionToken((*needs)[i].Identity)
+				take(&(*needs)[i].Identity)
 			}
 		}
 	})
+	return retention, proof, tokens
 }
 
 func assertAdmitted(t *testing.T, w *admissionWorld, admission *imageCompleteAdmission, out *ImageCompleteOutcomeV1, given ImageCompleteRequestV1, incarnation uint64, record *ImageSourceIntentV1) {
 	t.Helper()
 	logicalMDBXAssert(t, admission != nil && out == nil, "the request was refused: %+v", out)
-	binding, original := outcomeBindingForWorld(w.historyTestWorld, uint64(9), admissionOwner, admissionScope, incarnation), given.Input.ExpectedOriginal
+	binding, original := outcomeBindingForWorld(w.historyTestWorld, given.Input.Attempt, given.Owner, admissionScope, incarnation), given.Input.ExpectedOriginal
 	binding.destination = original.Destination
 	binding.cursor = ImageTailCursorV1{Height: original.Intent.Base.Height, BlockHash: original.Intent.Base.BlockHash}
 	logicalMDBXAssert(t, admission.binding == binding, "admitted binding = %+v, want %+v", admission.binding, binding)
@@ -567,23 +603,30 @@ func admissionUnfinished(q *ImageCompleteRequestV1) {
 
 // TestImageCompleteAdmissionAccepts admits complete requests on stored worlds after one read of the incarnation and one poll.
 func TestImageCompleteAdmissionAccepts(t *testing.T) {
-	worlds := newAdmissionWorlds(t, 0xa0)
 	for i, shape := range []completeShape{completeBase720, completeArchive, completeEconomy, completeRetainedOld} {
-		w := worlds[i]
-		w.check(t, admissionCase{name: shape.name + "/no_duty"})
-		for _, row := range admissionDutyRows(admissionDuty(0x31, "archive")) {
-			w.check(t, admissionCase{name: shape.name + "/" + row.name + "_duty", item: row.change})
-		}
+		t.Run(shape.name, func(t *testing.T) {
+			w := newAdmissionWorld(t, shape, 0xa0+byte(i))
+			w.check(t, admissionCase{name: "no_duty"})
+			for _, row := range admissionDutyRows(admissionDuty(0x31, "archive")) {
+				w.check(t, admissionCase{name: row.name + "_duty", item: row.change})
+			}
+		})
 	}
 	newAdmissionWorld(t, completeBase720None, 0xa4).check(t, admissionCase{name: "no_entries"})
+	ordinary, economy, retained, archives := newAdmissionWorlds(t, 0xa5)
 	for _, tc := range admissionLawfulCases() {
-		worlds[0].check(t, tc)
-		checkAdmissionOn(t, tc, worlds[1:]...)
+		ordinary.check(t, tc)
+		checkAdmissionOn(t, tc, append(archives, economy, retained)...)
 	}
-	economy := newAdmissionWorld(t, completeEconomy, 0xb5)
-	economy.check(t, admissionCase{name: "replacement_without_mode", item: func(q *ImageCompleteRequestV1) {
-		q.Input.ExpectedOriginal.Intent.ReplacementMode = ImageReplacementNoneV1
-	}})
+}
+
+// admissionPointerTokens makes token the attempt, the owner and the owner of three duties.
+func admissionPointerTokens(token any) func(*ImageCompleteRequestV1) {
+	return func(q *ImageCompleteRequestV1) {
+		admissionThreeDuties(q)
+		q.Input.Attempt, q.Retention.Attempt, q.Owner = token, token, token
+		q.Retention.Duties.Headers[0].Owner, q.Retention.Duties.Bodies[0].Owner, q.Retention.Duties.Evidence[0].Owner = token, token, token
+	}
 }
 
 // admissionLawfulCases returns requests that the admission accepts.
@@ -595,6 +638,7 @@ func admissionLawfulCases() []admissionCase {
 			q.Room.Proof.EntryCount, q.Room.Proof.LogicalBytes = 1, 1
 		}},
 		{name: "three_duties", item: admissionThreeDuties},
+		{name: "one_pointer_as_attempt_and_owners", item: admissionPointerTokens(new(historyTokenBox{X: 1}))},
 		{name: "incarnation_of_zero", edit: func(c *admissionCall) { c.run.incarnation = 0 }},
 	}
 	for _, row := range slices.Concat(admissionBoundaryForms(), admissionLawfulForms()) {
@@ -1027,27 +1071,30 @@ func TestImageCompleteAdmissionNativeCalls(t *testing.T) {
 
 // TestImageCompleteAdmissionCallback requires the result for the request as it was before the first callback of the source changed it.
 func TestImageCompleteAdmissionCallback(t *testing.T) {
-	worlds := newAdmissionWorlds(t, 0xba)
-	w := worlds[3]
+	ordinary, economy, w, archives := newAdmissionWorlds(t, 0xba)
+	others := slices.Concat(archives, []*admissionWorld{ordinary, economy})
 	store := w.otherStore(t, 0xbe)
-	for i, shape := range []completeShape{completeBase720, completeArchive, completeEconomy, completeRetainedOld} {
-		world := worlds[i]
+	for _, world := range append(others, w) {
+		name := world.name
+		if world == ordinary {
+			name = completeBase720.name
+		}
 		world.check(t, admissionCase{
-			name: shape.name,
+			name: name,
 			item: admissionThreeDuties,
 			edit: admissionInFirstCallback(spoilAdmissionRequest),
 		})
-		world.check(t, admissionCase{name: shape.name + "_with_other_handles", edit: admissionInFirstCallback(world.otherHandles(store))})
+		world.check(t, admissionCase{name: name + "_with_other_handles", edit: admissionInFirstCallback(world.otherHandles(store))})
 	}
 	for _, tc := range admissionCallbackRefusals() {
 		w.check(t, tc)
-		checkAdmissionOn(t, tc, worlds[:3]...)
+		checkAdmissionOn(t, tc, others...)
 	}
 	logicalMDBXAssert(t, store.IsOpenV1() && store.Close() == nil, "close the other store")
 	short := admissionNoRoom("refused_with_handles_of_closed_store", func(q *ImageCompleteRequestV1) { q.Room.Proof.Physical.Available-- })
 	short.edit = admissionInFirstCallback(w.otherHandles(store))
 	w.check(t, short)
-	for _, world := range worlds[:3] {
+	for _, world := range others {
 		short.edit = admissionInFirstCallback(world.otherHandles(store))
 		checkAdmissionOn(t, short, world)
 	}
@@ -1152,8 +1199,7 @@ func admissionConditions(without ...admissionLater) []admissionLater {
 
 // TestImageCompleteAdmissionArguments refuses a missing, malformed or foreign fact before a callback and before the conditions of later steps.
 func TestImageCompleteAdmissionArguments(t *testing.T) {
-	worlds := newAdmissionWorlds(t, 0xa7)
-	ordinary, economy, retained := worlds[0], worlds[2], worlds[3]
+	ordinary, economy, retained, archives := newAdmissionWorlds(t, 0xa7)
 	refused := func(tc admissionCase) admissionCase {
 		tc.category, tc.cause = testOutcomeLocalInvariant, admissionRefusal(imageHistoryInvalidInput, nil)
 		return tc
@@ -1164,15 +1210,16 @@ func TestImageCompleteAdmissionArguments(t *testing.T) {
 	}
 	for _, argument := range admissionArguments() {
 		before(ordinary, argument.admissionCase, argument.without...)
-		checkAdmissionOn(t, refused(argument.admissionCase), worlds[1:]...)
+		checkAdmissionOn(t, refused(argument.admissionCase), append(archives, economy, retained)...)
 	}
 	for _, row := range admissionModeRows() {
 		before(economy, admissionCase{name: row.name, change: row.change})
 		before(retained, admissionCase{name: row.name, change: row.change})
+		checkAdmissionOn(t, refused(admissionCase{name: row.name, change: row.change}), archives[1:]...)
 	}
 	for _, row := range admissionOuterRows() {
 		before(economy, admissionCase{name: row.name, change: row.change})
-		checkAdmissionOn(t, refused(admissionCase{name: row.name, change: row.change}), retained)
+		checkAdmissionOn(t, refused(admissionCase{name: row.name, change: row.change}), append(archives[1:], retained)...)
 	}
 }
 
@@ -1260,13 +1307,13 @@ func (w *admissionWorld) otherStore(t *testing.T, tag byte) *mdbx.Store {
 
 // TestImageCompleteAdmissionStore admits a request on a closed store and reports in a refusal whether its store is open after the last step.
 func TestImageCompleteAdmissionStore(t *testing.T) {
-	for i, w := range newAdmissionWorlds(t, 0xb3) {
+	ordinary, economy, retained, archives := newAdmissionWorlds(t, 0xb3)
+	for _, tc := range ordinary.storeCases(t) {
+		ordinary.check(t, tc)
+	}
+	for _, w := range append(archives, economy, retained) {
 		for _, tc := range w.storeCases(t) {
-			if i == 0 {
-				w.check(t, tc)
-			} else {
-				checkAdmissionOn(t, tc, w)
-			}
+			checkAdmissionOn(t, tc, w)
 		}
 	}
 }
@@ -1389,6 +1436,7 @@ func admissionEntryRows() []admissionRow {
 }
 
 func admissionPairRows() []admissionRow {
+	attempt, equal := new(historyTokenBox{X: 1}), new(historyTokenBox{X: 1})
 	rows := []admissionRow{
 		{"checkpoint_of_other_database", func(q *ImageCompleteRequestV1) { q.Authority.Progress.Payload[admissionDatabaseAt] ^= 1 }},
 		{"checkpoint_below_prefix", func(q *ImageCompleteRequestV1) {
@@ -1398,6 +1446,7 @@ func admissionPairRows() []admissionRow {
 		{"no_carrier", func(q *ImageCompleteRequestV1) { q.Authority.SourceIntent = nil }},
 		{"duties_of_other_database", func(q *ImageCompleteRequestV1) { q.Retention.DatabaseID[0] ^= 1 }},
 		{"duties_of_other_attempt", func(q *ImageCompleteRequestV1) { q.Retention.Attempt = uint64(10) }},
+		{"duties_of_attempt_with_equal_pointee", func(q *ImageCompleteRequestV1) { q.Input.Attempt, q.Retention.Attempt = attempt, equal }},
 		{"duties_of_attempt_with_equal_text", func(q *ImageCompleteRequestV1) { q.Retention.Attempt = 9 }},
 		{"duties_of_other_pair", func(q *ImageCompleteRequestV1) { q.Retention.Destination.TargetLagID++ }},
 		{"original_intent_of_other_database", func(q *ImageCompleteRequestV1) { q.Input.ExpectedOriginal.Intent.DatabaseID[0] ^= 1 }},
@@ -1522,8 +1571,9 @@ func admissionOuterRows() []admissionRow {
 // TestImageCompleteAdmissionChange ends an overtaken attempt before the conditions of later steps.
 func TestImageCompleteAdmissionChange(t *testing.T) {
 	overtaken := func(q *ImageCompleteRequestV1) { q.Current, q.Overtaken = false, true }
-	for _, w := range newAdmissionWorlds(t, 0xa9) {
-		rows := []admissionRow{{"", overtaken}}
+	ordinary, economy, retained, archives := newAdmissionWorlds(t, 0xa9)
+	for _, w := range append(archives, ordinary, economy, retained) {
+		rows := []admissionRow{{"", overtaken}, {"_with_unfinished_entry", func(q *ImageCompleteRequestV1) { overtaken(q); admissionUnfinished(q) }}}
 		if w.intent.Replacement {
 			rows = append(rows, []admissionRow{
 				{"_damaged_bytes", func(q *ImageCompleteRequestV1) { overtaken(q); q.Outer.Raw = q.Outer.Raw[:463] }},
@@ -1547,9 +1597,16 @@ func TestImageCompleteAdmissionChange(t *testing.T) {
 // TestImageCompleteAdmissionOuterRecord judges the durable outer record of a replacement before the conditions of later steps.
 func TestImageCompleteAdmissionOuterRecord(t *testing.T) {
 	economy, retained := newAdmissionWorld(t, completeEconomy, 0xab), newAdmissionWorld(t, completeRetainedOld, 0xac)
-	for prefix, w := range map[string]*admissionWorld{"": economy, "retained_old/": retained} {
-		for _, tc := range w.outerRecordCases() {
-			tc.name = prefix + tc.name
+	damage := errors.New("damaged outer record")
+	unfinished := admissionCase{
+		name: "established_damage_with_unfinished_entry", category: testOutcomeStoreIntegrity, cause: outcomeExpectSameErr(damage), calls: admissionRead, item: admissionUnfinished,
+		change: func(q *ImageCompleteRequestV1) { q.Outer = &ImageCompleteOuterRecordV1{Damaged: true, Cause: damage} },
+	}
+	for _, w := range []*admissionWorld{economy, retained, economy.archived(), retained.archived()} {
+		for _, tc := range append(w.outerRecordCases(), unfinished) {
+			if w != economy {
+				tc.name = w.name + "/" + tc.name
+			}
 			if tc.category == "" {
 				w.check(t, tc)
 			} else {
@@ -1673,14 +1730,14 @@ func admissionGrant(deadline time.Time, ceilings historyBudget) func(*ImageCompl
 
 // TestImageCompleteAdmissionBounds refuses a bound that its predicate refuses before the poll and admits its last accepted values.
 func TestImageCompleteAdmissionBounds(t *testing.T) {
-	worlds := newAdmissionWorlds(t, 0xac)
+	ordinary, economy, retained, archives := newAdmissionWorlds(t, 0xac)
 	for _, tc := range admissionBoundCases() {
 		if tc.category == "" {
-			worlds[0].check(t, tc)
+			ordinary.check(t, tc)
 		} else {
-			worlds[0].check(t, tc, admissionAlone, admissionCanceled)
+			ordinary.check(t, tc, admissionAlone, admissionCanceled)
 		}
-		checkAdmissionOn(t, tc, worlds[1:]...)
+		checkAdmissionOn(t, tc, append(archives, economy, retained)...)
 	}
 	for _, row := range []admissionRow{
 		{"economy_with_no_index_rows", func(q *ImageCompleteRequestV1) { q.Input.Limits.IndexPageRows = 0 }},
@@ -1691,7 +1748,7 @@ func TestImageCompleteAdmissionBounds(t *testing.T) {
 		if row.name == "economy_with_no_entry_rows" {
 			tc.cause = outcomeExpectSameErr(ErrImageSeedWalkLimitsV1)
 		}
-		worlds[2].check(t, tc, admissionCanceled)
+		economy.check(t, tc, admissionCanceled)
 	}
 }
 
@@ -1743,8 +1800,17 @@ func admissionBoundCases() (cases []admissionCase) {
 
 // TestImageCompleteAdmissionPoll orders the context, the guard and the deadline before the storage room.
 func TestImageCompleteAdmissionPoll(t *testing.T) {
-	worlds := newAdmissionWorlds(t, 0xad)
-	w, ordinary := worlds[3], worlds[0]
+	ordinary, economy, retained, archives := newAdmissionWorlds(t, 0xad)
+	for _, tc := range admissionPollCases() {
+		retained.check(t, tc, admissionAlone, admissionShort, admissionNoSpace)
+		checkAdmissionOn(t, tc, append(archives, economy)...)
+		tc.name = "ordinary/" + tc.name
+		ordinary.check(t, tc, admissionAlone, admissionShort, admissionNoSpace)
+	}
+}
+
+// admissionPollCases returns the refusals of the poll.
+func admissionPollCases() (cases []admissionCase) {
 	cancel := func(c *admissionCall) { c.run.end(context.Canceled) }
 	revoke := func(c *admissionCall) { c.run.revoked = true }
 	expire := func(c *admissionCall) { c.run.expire() }
@@ -1777,17 +1843,11 @@ func TestImageCompleteAdmissionPoll(t *testing.T) {
 				edit(c)
 			}
 		}}
-		w.check(t, tc, admissionAlone, admissionShort, admissionNoSpace)
-		checkAdmissionOn(t, tc, worlds[1:3]...)
-		tc.name = "ordinary/" + row.name
-		if row.name == "canceled" {
-			ordinary.check(t, tc, admissionAlone, admissionShort, admissionNoSpace)
-		} else {
-			ordinary.check(t, tc)
-		}
+		cases = append(cases, tc)
 	}
-	w.check(t, admissionCanceledAtEnd(canceled), admissionAlone, admissionShort, admissionNoSpace)
-	checkAdmissionOn(t, admissionCanceledAtEnd(canceled), worlds[:3]...)
+	unfinished := cases[0]
+	unfinished.name, unfinished.item = "canceled_with_unfinished_entry", admissionUnfinished
+	return append(cases, unfinished, admissionCanceledAtEnd(canceled))
 }
 
 // admissionCanceledAtEnd cancels the context in the last read of the guard. The end of the context is seen on its channel, after which the poll asks once
@@ -1810,11 +1870,10 @@ func admissionCanceledAtEnd(cause func(testing.TB, error)) admissionCase {
 
 // TestImageCompleteAdmissionRoom admits a proof that was made for the request and whose unions have room, and ends otherwise with the result of the room.
 func TestImageCompleteAdmissionRoom(t *testing.T) {
-	worlds := newAdmissionWorlds(t, 0xae)
-	w := worlds[3]
+	ordinary, economy, w, archives := newAdmissionWorlds(t, 0xae)
 	check := func(tc admissionCase) {
 		w.check(t, tc)
-		checkAdmissionOn(t, tc, worlds[:3]...)
+		checkAdmissionOn(t, tc, append(archives, ordinary, economy)...)
 	}
 	w.check(t, admissionCase{name: "physical/8392704", change: func(q *ImageCompleteRequestV1) { q.Room.Proof.Physical.Available = 8_392_704 }})
 	w.check(t, admissionNoRoom("physical/8392703", func(q *ImageCompleteRequestV1) { q.Room.Proof.Physical.Available = 8_392_703 }))
@@ -1832,7 +1891,6 @@ func TestImageCompleteAdmissionRoom(t *testing.T) {
 			of.Needs[len(of.Needs)-1].Old = false
 			of.Needs = append(of.Needs, marked)
 		}})
-		w.check(t, admissionNoRoom(union.name+"/without_old_pair", func(q *ImageCompleteRequestV1) { dropLastAdmissionNeed(union.of(q)) }))
 		check(admissionCase{name: union.name + "/number_twice", change: func(q *ImageCompleteRequestV1) {
 			of := union.of(q)
 			of.Needs = append(of.Needs, ImageCompleteRoomNeedV1{Identity: 7, Bytes: 1}, ImageCompleteRoomNeedV1{Identity: 7, Bytes: 1})
@@ -1869,42 +1927,97 @@ func admissionLostProofCases() (cases []admissionCase) {
 		changed.category, changed.cause = testOutcomeStalePlan, outcomeExpectSameErr(errImageCompleteOvertaken)
 		cases = append(cases, changed)
 	}
-	unfinished := admissionNoRoom("unfinished_entry_with_short_physical", func(q *ImageCompleteRequestV1) { q.Room.Proof.Physical.Available-- })
-	unfinished.item = admissionUnfinished
-	return append(cases, unfinished)
+	for _, row := range []admissionRow{
+		{"short_physical", func(q *ImageCompleteRequestV1) { q.Room.Proof.Physical.Available-- }},
+		{"short_retained", func(q *ImageCompleteRequestV1) { q.Room.Proof.Retained.Available-- }},
+		{"proof_without_completeness", func(q *ImageCompleteRequestV1) { q.Room.Proof.Complete = false }},
+		{"proof_for_other_pair", func(q *ImageCompleteRequestV1) { q.Room.Proof.ExpectedOriginal.Destination.TargetCurrentID += 2 }},
+		{"proof_for_header_duty", func(q *ImageCompleteRequestV1) {
+			q.Room.Proof.Duties.Headers = []ImageCompleteOwnershipDutyV1{admissionDuty(0x31, "archive")}
+		}},
+	} {
+		unfinished := admissionNoRoom("unfinished_entry_with_"+row.name, row.change)
+		unfinished.item = admissionUnfinished
+		cases = append(cases, unfinished)
+	}
+	return cases
 }
 
-// TestImageCompleteAdmissionOldPair requires the old pair of a request that preserves one, and counts a marked need in the other modes too.
+// TestImageCompleteAdmissionOldPair requires the old pair in both unions of a request that preserves one, and counts a marked need in the other modes too.
 func TestImageCompleteAdmissionOldPair(t *testing.T) {
-	for i, shape := range []completeShape{completeBase720, completeEconomy, completeArchive} {
-		w := newAdmissionWorld(t, shape, 0xbe+byte(i))
+	ordinary, economy, retained, archives := newAdmissionWorlds(t, 0xbe)
+	for _, w := range append(archives, ordinary, economy, retained) {
+		for _, tc := range w.oldPairCases() {
+			checkAdmissionOn(t, tc, w)
+		}
+	}
+	for _, w := range append(archives[:2], ordinary, economy) {
 		for _, union := range admissionUnions() {
-			w.check(t, admissionNoRoom(shape.name+"/"+union.name+"_short_with_marked_need", func(q *ImageCompleteRequestV1) {
+			checkAdmissionOn(t, admissionNoRoom(union.name+"_short_with_marked_need", func(q *ImageCompleteRequestV1) {
 				of := union.of(q)
 				of.Needs[0].Old = true
 				of.Available--
-			}))
+			}), w)
 		}
 	}
-	w := newAdmissionWorld(t, completeRetainedOld, 0xc2)
-	economy := w.intent
-	economy.ReplacementMode = ImageReplacementEconomyV1
-	archive := admissionNoRoom("physical_without_old_pair_of_archive_original", func(q *ImageCompleteRequestV1) { dropLastAdmissionNeed(&q.Room.Proof.Physical) })
-	archive.item = func(q *ImageCompleteRequestV1) {
-		q.Input.ExpectedOriginal.Intent.Profile = mdbx.StorageProfileArchiveV1
-	}
-	w.check(t, archive)
 	for _, union := range admissionUnions() {
-		w.check(t, admissionNoRoom(union.name+"_without_old_pair_beside_economy_record", func(q *ImageCompleteRequestV1) {
-			q.Outer.Raw = logicalMDBXMust(economy.Encode())
+		retained.check(t, admissionNoRoom(union.name+"_without_old_pair_beside_economy_record", func(q *ImageCompleteRequestV1) {
+			q.Outer.Raw = logicalMDBXMust(economy.intent.Encode())
 			dropLastAdmissionNeed(union.of(q))
 		}))
-		w.check(t, admissionCase{name: union.name + "_with_old_pair_of_no_bytes", change: func(q *ImageCompleteRequestV1) {
+		retained.check(t, admissionNoRoom(union.name+"_without_old_pair_beside_economy_checkpoint", func(q *ImageCompleteRequestV1) {
+			q.Authority.Progress.Payload[admissionIntentAt+2] = byte(ImageReplacementEconomyV1)
+			dropLastAdmissionNeed(union.of(q))
+		}))
+		retained.check(t, admissionCase{name: union.name + "_with_old_pair_of_no_bytes", change: func(q *ImageCompleteRequestV1) {
 			of := union.of(q)
 			old := &of.Needs[len(of.Needs)-1]
 			of.Available -= old.Bytes
 			old.Bytes = 0
 		}})
+	}
+}
+
+// oldPairCases combines modes, forms of entry and duties of a request on w with unions of which both or one hold an old pair.
+func (w *admissionWorld) oldPairCases() (cases []admissionCase) {
+	keep := func(q *ImageCompleteRequestV1) {}
+	modes := []admissionRow{{"", keep}}
+	if w.intent.ReplacementMode == ImageReplacementEconomyV1 {
+		modes = append(modes, admissionRow{"no_mode/", func(q *ImageCompleteRequestV1) {
+			q.Input.ExpectedOriginal.Intent.ReplacementMode = ImageReplacementNoneV1
+		}})
+	}
+	for _, mode := range modes {
+		for _, entry := range []admissionRow{{"terminal", keep}, {"unfinished", admissionUnfinished}, {"no_entries", func(q *ImageCompleteRequestV1) {
+			q.Input.TerminalSummary.EntryCount, q.Input.TerminalSummary.LastKey, q.Input.TerminalSummary.Top.Node = 0, nil, nil
+		}}} {
+			for _, duties := range []admissionRow{{"no_duty", keep}, {"duties", admissionThreeDuties}} {
+				item := func(q *ImageCompleteRequestV1) { mode.change(q); entry.change(q); duties.change(q) }
+				for _, without := range []string{"none", "retained", "physical"} {
+					tc := admissionCase{name: mode.name + entry.name + "/" + duties.name + "/without_" + without}
+					if w.intent.ReplacementMode == ImageReplacementRetainedOldV1 && without != "none" {
+						tc = admissionNoRoom(tc.name, nil)
+					}
+					tc.item, tc.change = item, admissionOldPairs(without)
+					cases = append(cases, tc)
+				}
+			}
+		}
+	}
+	return cases
+}
+
+// admissionOldPairs gives both unions an old pair, except the one named without, and makes them fit exactly.
+func admissionOldPairs(without string) func(*ImageCompleteRequestV1) {
+	return func(q *ImageCompleteRequestV1) {
+		for _, union := range admissionUnions() {
+			of := union.of(q)
+			needs := slices.DeleteFunc(of.Needs, func(need ImageCompleteRoomNeedV1) bool { return need.Old })
+			if union.name != without {
+				needs = append(needs, ImageCompleteRoomNeedV1{Identity: admissionOldPair, Bytes: admissionOldPhysical, Old: true})
+			}
+			*of = admissionUnion(needs)
+		}
 	}
 }
 
@@ -1938,14 +2051,16 @@ func admissionDutyProofCases() (cases []admissionCase) {
 			cases = append(cases, tc)
 		}
 	}
-	for _, row := range admissionDutyRows(admissionDuty(0x31, 7)) {
-		tc := admissionNoRoom("proof_with_owner_of_equal_text_in_"+row.name+"_duties", lists(func(list []ImageCompleteOwnershipDutyV1) {
-			if len(list) > 0 {
-				list[0].Owner = uint64(7)
-			}
-		}))
-		tc.item = row.change
-		cases = append(cases, tc)
+	for name, pair := range map[string][2]any{"text": {7, uint64(7)}, "pointee": {new(historyTokenBox{X: 1}), new(historyTokenBox{X: 1})}} {
+		for _, row := range admissionDutyRows(admissionDuty(0x31, pair[0])) {
+			tc := admissionNoRoom("proof_with_owner_of_equal_"+name+"_in_"+row.name+"_duties", lists(func(list []ImageCompleteOwnershipDutyV1) {
+				if len(list) > 0 {
+					list[0].Owner = pair[1]
+				}
+			}))
+			tc.item = row.change
+			cases = append(cases, tc)
+		}
 	}
 	return cases
 }
@@ -1957,12 +2072,14 @@ func TestImageCompleteAdmissionRetained(t *testing.T) {
 		shape        completeShape
 		exact, short uint64
 	}{{completeBase720, 271_180, 271_179}, {completeArchive, 486_038, 486_037}} {
-		w := newAdmissionWorld(t, row.shape, 0xb0+byte(i))
 		available := func(bytes uint64) func(*ImageCompleteRequestV1) {
 			return func(q *ImageCompleteRequestV1) { q.Room.Proof.Retained.Available = admissionOtherRetained + bytes }
 		}
-		w.check(t, admissionCase{name: row.shape.name + "/exact", change: available(row.exact)})
-		w.check(t, admissionNoRoom(row.shape.name+"/short", available(row.short)))
+		t.Run(row.shape.name, func(t *testing.T) {
+			w := newAdmissionWorld(t, row.shape, 0xb0+byte(i))
+			w.check(t, admissionCase{name: "exact", change: available(row.exact)})
+			w.check(t, admissionNoRoom("short", available(row.short)))
+		})
 	}
 }
 
