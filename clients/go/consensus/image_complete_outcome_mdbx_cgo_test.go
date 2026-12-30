@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"reflect"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -57,6 +59,11 @@ type (
 		op    string
 		code  int
 	}
+	// outcomePart is one error inside a returned error and the text of its value.
+	outcomePart struct {
+		err  error
+		text string
+	}
 	// outcomePlanner refuses inside the planner. The planner returns the cause of its decision.
 	outcomePlanner func(*mdbx.Reader, *mdbx.OperationAccount, *imageCompleteSourceView) imageCompleteDecision
 )
@@ -75,10 +82,20 @@ func outcomeExpectNilErr(t testing.TB, err error) {
 	logicalMDBXAssert(t, err == nil, "unexpected error: %v", err)
 }
 
+// outcomeIdentity returns what makes err itself for ==. The types of this file that == cannot decide name it on their own.
+func outcomeIdentity(err error) any {
+	if own, ok := any(err).(interface{ identity() any }); ok {
+		return [2]any{reflect.TypeOf(err), own.identity()}
+	}
+	return err
+}
+
+func sameOutcomeErr(a, b error) bool { return outcomeIdentity(a) == outcomeIdentity(b) }
+
 func outcomeExpectSameErr(want error) func(testing.TB, error) {
 	return func(t testing.TB, got error) {
 		t.Helper()
-		logicalMDBXAssert(t, any(got) == any(want), "error identity mismatch: got=%#v want=%#v", got, want)
+		logicalMDBXAssert(t, sameOutcomeErr(got, want), "error identity mismatch: got=%#v want=%#v", got, want)
 	}
 }
 
@@ -144,6 +161,82 @@ func outcomeLeaves(err error) []error {
 		leaves = append(leaves, outcomeLeaves(part)...)
 	}
 	return leaves
+}
+
+// outcomeParts lists err and the errors inside it in order, each with its present contents.
+func outcomeParts(err error) []outcomePart {
+	if err == nil {
+		return nil
+	}
+	value := reflect.ValueOf(err)
+	if value.Kind() == reflect.Pointer {
+		value = value.Elem()
+	}
+	part := outcomePart{err, fmt.Sprintf("%#v", value)}
+	var inside []error
+	switch holder := any(err).(type) {
+	case *mdbx.CommitError:
+		inside = []error{holder.Cause, holder.ReadbackCause}
+	case *mdbx.EngineError:
+		part.text += fmt.Sprintf("%+v", holder.TreeObservation)
+		inside = []error{holder.Cause}
+	case interface{ Unwrap() []error }:
+		inside = holder.Unwrap()
+	default:
+		inside = []error{errors.Unwrap(err)}
+	}
+	parts := []outcomePart{part}
+	for _, next := range inside {
+		parts = append(parts, outcomeParts(next)...)
+	}
+	return parts
+}
+
+// holdsOutcomeErr reports whether err is nil or one of parts.
+func holdsOutcomeErr(parts []outcomePart, err error) bool {
+	return err == nil || slices.ContainsFunc(parts, func(part outcomePart) bool { return sameOutcomeErr(part.err, err) })
+}
+
+// joinsOutcomeErrs reports whether err is nil, one of parts or a join of them.
+func joinsOutcomeErrs(parts []outcomePart, err error) bool {
+	if holdsOutcomeErr(parts, err) {
+		return true
+	}
+	joined, ok := any(err).(interface{ Unwrap() []error })
+	return ok && !slices.ContainsFunc(joined.Unwrap(), func(part error) bool { return !joinsOutcomeErrs(parts, part) })
+}
+
+// withOutcomeCopies adds to parts the copy without its cause of each wrapping abort or close error, when leaves holds a copy equal to it.
+func withOutcomeCopies(parts []outcomePart, leaves []error) []outcomePart {
+	for _, part := range slices.Clone(parts) {
+		wrapper, ok := any(part.err).(*mdbx.EngineError)
+		if !ok || wrapper.Cause == nil || !slices.Contains([]string{"abort", "close"}, wrapper.Operation) {
+			continue
+		}
+		bare := *wrapper
+		bare.Cause = nil
+		for _, leaf := range leaves {
+			if engine, native := any(leaf).(*mdbx.EngineError); native && *engine == bare {
+				parts = append(parts, outcomePart{err: leaf})
+			}
+		}
+	}
+	return parts
+}
+
+// projectOutcome projects native and requires the identical returned error, unchanged with the errors inside it. The primary cause must be one of these errors,
+// the others also a join of them. Only a cleanup cause can hold the copy of a wrapping abort or close error without its cause.
+func projectOutcome(t testing.TB, binding imageCompleteOutcomeBinding, view *imageCompleteSourceView, decision *imageCompleteDecision, native imageCompleteNativeReturn) ImageCompleteOutcomeV1 {
+	t.Helper()
+	before := outcomeParts(native.err)
+	got := projectImageCompleteNativeOutcome(binding, view, decision, native)
+	unchanged := slices.EqualFunc(before, outcomeParts(native.err), func(a, b outcomePart) bool { return sameOutcomeErr(a.err, b.err) && a.text == b.text })
+	logicalMDBXAssert(t, unchanged, "the projection changed the returned error: %v", native.err)
+	logicalMDBXAssert(t, sameOutcomeErr(got.NativeErr, native.err), "native error = %#v, want the identical %#v", got.NativeErr, native.err)
+	logicalMDBXAssert(t, holdsOutcomeErr(before, got.PrimaryCause), "primary cause %#v is not in the returned error", got.PrimaryCause)
+	logicalMDBXAssert(t, joinsOutcomeErrs(before, got.ReadbackCause), "readback cause %#v is not in the returned error", got.ReadbackCause)
+	logicalMDBXAssert(t, joinsOutcomeErrs(withOutcomeCopies(before, outcomeLeaves(got.CleanupCause)), got.CleanupCause), "cleanup cause %#v is not in the returned error", got.CleanupCause)
+	return got
 }
 
 func outcomeBuildExpect(b imageCompleteOutcomeBinding, rawTruth mdbx.CommitTruth, stage mdbx.UpdateStage, cat string, usable bool) outcomeExpect {
@@ -254,7 +347,7 @@ func runImageCompleteOutcome(t testing.TB, r *completeRun, binding imageComplete
 	} else {
 		invoke()
 	}
-	return projectImageCompleteNativeOutcome(binding, view, decision, native), view
+	return projectOutcome(t, binding, view, decision, native), view
 }
 
 // refuseOutcome returns a planner that only returns decision.
@@ -284,12 +377,9 @@ func outcomeWrapReplayPass(onPass, afterPass func(pass int)) completeUse {
 	}
 }
 
-// assertOutcomeNextNativeCall makes the next UpdateImageV1 on w.store before a reopen or a diagnostic read. A usable store must enter its planner. A lost
-// one must return the retained truth and error, whose outcome names no category, acknowledgement, cursor or direction and keeps that error undivided.
-func assertOutcomeNextNativeCall(t *testing.T, w *historyTestWorld, binding imageCompleteOutcomeBinding, prev ImageCompleteOutcomeV1) {
+// outcomeNextCall makes the next UpdateImageV1 on w.store and reports whether it entered its planner.
+func outcomeNextCall(t *testing.T, w *historyTestWorld) (native imageCompleteNativeReturn, entered bool) {
 	t.Helper()
-	entered := false
-	var native imageCompleteNativeReturn
 	opErr := w.owner.WithOperation(mdbx.LaneOperation, func(account *mdbx.OperationAccount) error {
 		native.usableBefore = w.store.IsOpenV1()
 		native.truth, native.stage, native.index, native.err = w.store.UpdateImageV1(account, func(*mdbx.Reader) (mdbx.TreeImagePublicationV1, error) {
@@ -299,24 +389,50 @@ func assertOutcomeNextNativeCall(t *testing.T, w *historyTestWorld, binding imag
 		native.usableAfter = w.store.IsOpenV1()
 		return nil
 	})
-	logicalMDBXAssert(t, allImageChecks(opErr == nil, native.usableBefore == prev.StoreUsable, entered == prev.StoreUsable), "next call usability/planner mismatch: opErr=%v usableBefore=%t entered=%t prevUsable=%t", opErr, native.usableBefore, entered, prev.StoreUsable)
+	logicalMDBXAssert(t, opErr == nil, "operation of the next call: %v", opErr)
+	return native, entered
+}
+
+// assertOutcomeNextNativeCall makes the next UpdateImageV1 on w.store before a reopen or a diagnostic read. A usable store must enter its planner. A lost
+// one must return the retained truth and error, whose outcome names no category, acknowledgement, cursor or direction and keeps that error undivided.
+func assertOutcomeNextNativeCall(t *testing.T, w *historyTestWorld, binding imageCompleteOutcomeBinding, prev ImageCompleteOutcomeV1) {
+	t.Helper()
+	native, entered := outcomeNextCall(t, w)
+	logicalMDBXAssert(t, allImageChecks(native.usableBefore == prev.StoreUsable, entered == prev.StoreUsable), "next call usability/planner mismatch: usableBefore=%t entered=%t prevUsable=%t", native.usableBefore, entered, prev.StoreUsable)
 	if prev.StoreUsable {
 		logicalMDBXAssert(t, allImageChecks(native.truth == mdbx.CommitTruthOld, native.stage == mdbx.UpdateStagePrewrite, native.index == -1, any(native.err) == any(errHistoryStop), native.usableAfter), "open store next call mismatch: %+v", native)
 		return
 	}
-	logicalMDBXAssert(t, allImageChecks(native.truth == prev.RawTruth, native.stage == mdbx.UpdateStagePrewrite, native.index == -1, any(native.err) == any(prev.NativeErr), !native.usableAfter), "unusable store retained return mismatch: got=%+v want=(%v,%#v)", native, prev.RawTruth, prev.NativeErr)
-	assertImageCompleteOutcome(t, projectImageCompleteNativeOutcome(binding, nil, nil, native), outcomeExpect{
+	logicalMDBXAssert(t, allImageChecks(native.truth == prev.RawTruth, native.stage == mdbx.UpdateStagePrewrite, native.index == -1, sameOutcomeErr(native.err, prev.NativeErr), !native.usableAfter), "unusable store retained return mismatch: got=%+v want=(%v,%#v)", native, prev.RawTruth, prev.NativeErr)
+	assertImageCompleteOutcome(t, projectOutcome(t, binding, nil, nil, native), outcomeExpect{
 		binding: binding, hasRawTruth: true, rawTruth: prev.RawTruth, stage: mdbx.UpdateStagePrewrite, index: -1,
 		checkNative: outcomeExpectSameErr(prev.NativeErr), checkPrimary: outcomeExpectSameErr(prev.NativeErr),
 		checkReadback: outcomeExpectNilErr, checkCleanup: outcomeExpectNilErr,
 	})
 }
 
-func assertOutcomeCommittedRows(t *testing.T, w *historyTestWorld, r *completeRun) {
+// assertOutcomeCommittedRows requires the rows of the publication of r in w and, once they are taken back, the state old from before the attempt with the
+// new evidence row alone. That state covers the stored keys, values and bodies and the number of rows in each family.
+func assertOutcomeCommittedRows(t *testing.T, w *historyTestWorld, r *completeRun, old completeOld) {
 	t.Helper()
 	mismatch := "the rows were not read"
 	readCompleteRows(t, w, func(get func(int, []byte) ([]byte, bool), _ *mdbx.Reader) { mismatch = outcomeRowMismatch(r, get) })
 	logicalMDBXAssert(t, mismatch == "", "committed rows: %s", mismatch)
+	authority := btMutation(0, []byte{2}, []byte(old.authority))
+	authority.BeforePresent = true
+	back := []mdbx.Mutation{authority}
+	for _, record := range slices.Concat(r.want[4:5], r.want[6:]) { // the bindings, the quartets and the headers
+		for _, row := range record.Rows {
+			if row.Key != nil {
+				back = append(back, mdbx.Mutation{DBI: row.DBI, Key: row.Key, BeforePresent: true, AfterKind: mdbx.AfterAbsent})
+			}
+		}
+	}
+	(&btWorld{s: w.store, owner: w.owner}).pair(t, back...)
+	old.evidence, old.present = string(r.fx.wantEv), completePresence{evidence: true}.flags(w)
+	old.rows[0]++
+	got := readCompleteOld(t, w)
+	logicalMDBXAssert(t, got == old, "the commit left another change than its publication: rows %v, want %v", got.rows, old.rows)
 }
 
 // outcomeRowMismatch names the first row that differs from the expected publication, or nothing.
@@ -386,7 +502,7 @@ func TestImageCompleteOutcomeCleanCommit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			w := tc.shape.world(t, tc.tag)
 			r := newCompleteRun(w, uint64(tc.shape.records))
-			r.begin(t)
+			old := r.begin(t)
 			binding := outcomeBindingForWorld(w, "attempt-clean-"+tc.name, "owner-clean", "scope-complete", r.incarnation)
 			got, view := runImageCompleteOutcome(t, r, binding, nil, nil)
 			logicalMDBXAssert(t, view.firstErr == nil, "clean commit recorded source error: %v", view.firstErr)
@@ -400,7 +516,7 @@ func TestImageCompleteOutcomeCleanCommit(t *testing.T) {
 			}
 			assertImageCompleteOutcome(t, got, want)
 			assertOutcomeNextNativeCall(t, w, binding, got)
-			assertOutcomeCommittedRows(t, w, r)
+			assertOutcomeCommittedRows(t, w, r, old)
 			rtCharges(t, w.owner, mdbx.MinReservationLimit, func() {})
 		})
 	}
@@ -480,7 +596,7 @@ func TestImageCompleteOutcomePlannerRefusals(t *testing.T) {
 		t.Run("absent_source", func(t *testing.T) { testOutcomeAbsentSource(t, w, shape, old) })
 		t.Run("decisions", func(t *testing.T) { testOutcomePlannerDecisions(t, w, shape, old) })
 		t.Run("entry_gate", func(t *testing.T) { testOutcomeEntryGate(t, w, old) })
-		t.Run("no_native_call", func(t *testing.T) { testOutcomeNoNativeCall(t, w) })
+		t.Run("no_native_call", func(t *testing.T) { testOutcomeNoNativeCall(t, w, old) })
 	})
 }
 
@@ -624,7 +740,7 @@ func testOutcomePlannerDecisions(t *testing.T, w *historyTestWorld, shape comple
 		cause := &mdbx.EngineError{Class: mdbx.EngineIO, Operation: "get", Code: 5}
 		refuse(t, testOutcomeCanonicalArtifactRead, nil, imageCompleteDecision{category: testOutcomeCanonicalArtifactRead, cause: cause})
 	})
-	t.Run("conversion_owns_envelope", func(t *testing.T) { testOutcomeConversionOwnership(t, w, shape) })
+	t.Run("conversion_owns_envelope", func(t *testing.T) { testOutcomeConversionOwnership(t, w, shape, old) })
 	t.Run("minimal_conversion", func(t *testing.T) {
 		conversion := &imageCompleteConversion{activeTip: 720, envelope: mdbx.TreeAuthorityV1{Authority: mdbx.StorageAuthorityV1{Version: mdbx.StorageAuthorityVersionV1}, LagGenerationID: 2}}
 		refuse(t, testOutcomeRecoveryArtifact, conversion, imageCompleteDecision{category: testOutcomeRecoveryArtifact, cause: errors.New("target damage"), conversion: conversion})
@@ -637,7 +753,7 @@ func outcomeConversion() *imageCompleteConversion {
 }
 
 // testOutcomeConversionOwnership changes the envelope of the planner after the outcome was built.
-func testOutcomeConversionOwnership(t *testing.T, w *historyTestWorld, shape completeShape) {
+func testOutcomeConversionOwnership(t *testing.T, w *historyTestWorld, shape completeShape, old completeOld) {
 	r, cause, conversion := newCompleteRun(w, uint64(shape.records)), errors.New("target damage"), outcomeConversion()
 	binding := outcomeBindingForWorld(w, "conversion", "owner-conversion", "scope-conversion", r.incarnation)
 	got, _ := runImageCompleteOutcome(t, r, binding, nil, refuseOutcome(imageCompleteDecision{category: testOutcomeRecoveryArtifact, cause: cause, conversion: conversion}))
@@ -647,22 +763,24 @@ func testOutcomeConversionOwnership(t *testing.T, w *historyTestWorld, shape com
 	want.checkNative, want.checkPrimary, want.conversion = outcomeExpectSameErr(cause), outcomeExpectSameErr(cause), outcomeConversion()
 	assertImageCompleteOutcome(t, got, want)
 	assertOutcomeNextNativeCall(t, w, binding, got)
+	logicalMDBXAssert(t, readCompleteOld(t, w) == old, "the conversion changed the stored state")
 }
 
 func testOutcomeEntryGate(t *testing.T, w *historyTestWorld, old completeOld) {
 	binding := outcomeBindingForWorld(w, "entry-gate", "owner-gate", "scope-gate", 1)
 	entered := false
-	attempt := func(account *mdbx.OperationAccount) ImageCompleteOutcomeV1 {
+	attempt := func(account *mdbx.OperationAccount) imageCompleteNativeReturn {
 		native := imageCompleteNativeReturn{usableBefore: w.store.IsOpenV1()}
 		native.truth, native.stage, native.index, native.err = w.store.UpdateImageV1(account, func(*mdbx.Reader) (mdbx.TreeImagePublicationV1, error) {
 			entered = true
 			return mdbx.TreeImagePublicationV1{}, errHistoryStop
 		})
 		native.usableAfter = w.store.IsOpenV1()
-		return projectImageCompleteNativeOutcome(binding, nil, nil, native)
+		return native
 	}
-	check := func(t *testing.T, got ImageCompleteOutcomeV1, category string, refusal outcomeEngine) {
+	check := func(t *testing.T, native imageCompleteNativeReturn, category string, refusal outcomeEngine) {
 		t.Helper()
+		got := projectOutcome(t, binding, nil, nil, native)
 		logicalMDBXAssert(t, !entered, "the refused call entered its planner")
 		want := outcomeBuildExpect(binding, mdbx.CommitTruthOld, mdbx.UpdateStagePrewrite, category, true)
 		want.checkNative, want.checkPrimary = outcomeExpectEngines(refusal), outcomeExpectSameErr(got.NativeErr)
@@ -674,7 +792,7 @@ func testOutcomeEntryGate(t *testing.T, w *historyTestWorld, old completeOld) {
 		check(t, attempt(nil), testOutcomeLocalInvariant, outcomeEngine{mdbx.EngineInvalidInput, "update", 22})
 	})
 	t.Run("running_update", func(t *testing.T) {
-		var inner ImageCompleteOutcomeV1
+		var inner imageCompleteNativeReturn
 		var innerErr, outerErr error
 		opErr := w.owner.WithOperation(mdbx.LaneOperation, func(outer *mdbx.OperationAccount) error {
 			_, _, _, outerErr = w.store.UpdateImageV1(outer, func(*mdbx.Reader) (mdbx.TreeImagePublicationV1, error) {
@@ -691,7 +809,8 @@ func testOutcomeEntryGate(t *testing.T, w *historyTestWorld, old completeOld) {
 	})
 }
 
-func testOutcomeNoNativeCall(t *testing.T, w *historyTestWorld) {
+// testOutcomeNoNativeCall builds outcomes beside the open and the closed store of w and makes the next native call directly after each one.
+func testOutcomeNoNativeCall(t *testing.T, w *historyTestWorld, old completeOld) {
 	binding := outcomeBindingForWorld(w, "no-native", "owner-none", "scope-none", 1)
 	check := func(label string, usable bool) {
 		for _, category := range []string{testOutcomeLocalCanceled, testOutcomeStorageCapacity, testOutcomeLocalInvariant, testOutcomeStoreIntegrity} {
@@ -700,7 +819,17 @@ func testOutcomeNoNativeCall(t *testing.T, w *historyTestWorld) {
 				want := outcomeBuildExpect(binding, 0, 0, category, usable)
 				want.hasRawTruth, want.index = false, 0
 				want.checkNative, want.checkPrimary = outcomeExpectNilErr, outcomeExpectSameErr(cause)
-				assertImageCompleteOutcome(t, newImageCompleteNoNativeOutcome(binding, w.store, imageCompleteDecision{category: category, cause: cause}), want)
+				got := newImageCompleteNoNativeOutcome(binding, w.store, imageCompleteDecision{category: category, cause: cause})
+				assertImageCompleteOutcome(t, got, want)
+				if usable {
+					assertOutcomeNextNativeCall(t, w, binding, got)
+					logicalMDBXAssert(t, readCompleteOld(t, w) == old, "the refusal changed the stored state")
+					return
+				}
+				native, entered := outcomeNextCall(t, w)
+				logicalMDBXAssert(t, allImageChecks(!entered, !native.usableBefore, !native.usableAfter), "the closed store took a call: entered=%t %+v", entered, native)
+				logicalMDBXAssert(t, allImageChecks(native.truth == mdbx.CommitTruthOld, native.stage == mdbx.UpdateStagePrewrite, native.index == -1), "closed store tuple: %+v", native)
+				outcomeExpectEngine(mdbx.EngineInvalidInput, "update", 22)(t, native.err)
 			})
 		}
 	}
@@ -799,7 +928,7 @@ func TestImageCompleteOutcomePrecommitMatrix(t *testing.T) {
 				binding := outcomeFixedBinding()
 				want := outcomeBuildExpect(binding, mdbx.CommitTruthOld, stage, category, false)
 				want.checkNative, want.checkPrimary = outcomeExpectSameErr(tc.err), outcomeExpectSameErr(tc.err)
-				assertImageCompleteOutcome(t, projectImageCompleteNativeOutcome(binding, nil, nil, outcomeLostReturn(mdbx.CommitTruthOld, stage, tc.err)), want)
+				assertImageCompleteOutcome(t, projectOutcome(t, binding, nil, nil, outcomeLostReturn(mdbx.CommitTruthOld, stage, tc.err)), want)
 			})
 		}
 	}
@@ -812,6 +941,10 @@ type (
 	outcomeFuncErr    func() string
 	outcomeTableErr   map[string]error
 	outcomeMultiErr   []error
+	outcomeNumberErr  struct {
+		number float64
+		parts  []error
+	}
 	outcomeDeadline   struct{}
 	outcomeStubSource struct {
 		incarnation uint64
@@ -828,8 +961,45 @@ func (e outcomeFuncErr) Error() string       { return e() }
 func (outcomeTableErr) Error() string        { return "table error" }
 func (outcomeMultiErr) Error() string        { return "multi error" }
 func (e outcomeMultiErr) Unwrap() []error    { return e }
+func (outcomeNumberErr) Error() string       { return "number error" }
+func (e outcomeNumberErr) Unwrap() []error   { return e.parts }
 func (outcomeDeadline) Error() string        { return "own deadline" }
 func (outcomeDeadline) Is(target error) bool { return any(target) == any(context.DeadlineExceeded) }
+
+// outcomeSpan names the elements that s refers to, its length and its capacity.
+func outcomeSpan[T any](s []T) [3]uintptr {
+	return [3]uintptr{reflect.ValueOf(s).Pointer(), uintptr(len(s)), uintptr(cap(s))}
+}
+
+func (e outcomeSliceErr) identity() any { return outcomeSpan(e.data) }
+func (e outcomeMultiErr) identity() any { return outcomeSpan(e) }
+func (e outcomePairErr) identity() any  { return [2]any{e[0].identity(), e[1].identity()} }
+func (e outcomeFuncErr) identity() any  { return reflect.ValueOf(e).Pointer() }
+func (e outcomeTableErr) identity() any { return reflect.ValueOf(e).Pointer() }
+func (e outcomeNumberErr) identity() any {
+	return [2]any{math.Float64bits(e.number), outcomeSpan(e.parts)}
+}
+func (e outcomePayloadErr) identity() any {
+	switch held := e.payload.(type) {
+	case error:
+		return outcomeIdentity(held)
+	case []byte:
+		return outcomeSpan(held)
+	case [0]func():
+		return "no functions"
+	case float32:
+		return math.Float32bits(held)
+	case float64:
+		return math.Float64bits(held)
+	case complex64:
+		return [2]uint32{math.Float32bits(real(held)), math.Float32bits(imag(held))}
+	case complex128:
+		return [2]uint64{math.Float64bits(real(held)), math.Float64bits(imag(held))}
+	default:
+		return held
+	}
+}
+
 func (s *outcomeStubSource) IncarnationV1() uint64 {
 	s.reads++
 	return s.incarnation
@@ -896,37 +1066,31 @@ func testOutcomeUndividedCauses(t *testing.T) {
 	bare := &mdbx.EngineError{Class: mdbx.EngineIO, Operation: "close", Code: 5}
 	abortForm := &mdbx.EngineError{Class: mdbx.EngineLocalInvariant, Operation: "abort", Code: -30416, Cause: inner}
 	commitForm := &mdbx.CommitError{Cause: bare, Truth: mdbx.CommitTruthNew, ReadbackCause: inner}
-	joined, slice, multi, table := errors.Join(inner, bare), outcomeSliceErr{[]byte("x")}, outcomeMultiErr{inner, bare}, outcomeTableErr{"x": inner}
-	joinedAbort := errors.Join(inner, abortForm)
-	function := outcomeFuncErr(func() string { return "function error" })
-	is := func(want error) func(error) bool { return func(got error) bool { return any(got) == any(want) } }
+	nan := math.NaN()
 	forms := []struct {
 		name string
 		err  error
-		same func(error) bool
 	}{
-		{"engine", inner, is(inner)},
-		{"native_abort", abortForm, is(abortForm)},
-		{"native_close", bare, is(bare)},
-		{"native_commit", commitForm, is(commitForm)},
-		{"joined", joined, is(joined)},
-		{"joined_native_abort", joinedAbort, is(joinedAbort)},
-		{"own_is_method", syscall.EIO, is(syscall.EIO)},
-		{"slice_field", slice, func(got error) bool { e, ok := any(got).(outcomeSliceErr); return ok && &e.data[0] == &slice.data[0] }},
-		{"slice_payload", outcomePairErr{{1}, {slice}}, func(got error) bool {
-			e, ok := any(got).(outcomePairErr)
-			payload, held := e[1].payload.(outcomeSliceErr)
-			return ok && held && &payload.data[0] == &slice.data[0]
-		}},
-		{"multi", multi, func(got error) bool { e, ok := any(got).(outcomeMultiErr); return ok && &e[0] == &multi[0] }},
-		{"map", table, func(got error) bool {
-			e, ok := any(got).(outcomeTableErr)
-			return ok && reflect.ValueOf(e).Pointer() == reflect.ValueOf(table).Pointer()
-		}},
-		{"function", function, func(got error) bool {
-			e, ok := any(got).(outcomeFuncErr)
-			return ok && reflect.ValueOf(e).Pointer() == reflect.ValueOf(function).Pointer()
-		}},
+		{"engine", inner},
+		{"native_abort", abortForm},
+		{"native_close", bare},
+		{"native_commit", commitForm},
+		{"joined", errors.Join(inner, bare)},
+		{"joined_native_abort", errors.Join(inner, abortForm)},
+		{"own_is_method", syscall.EIO},
+		{"slice_field", outcomeSliceErr{[]byte("x")}},
+		{"slice_payload", outcomePairErr{{1}, {outcomeSliceErr{[]byte("x")}}}},
+		{"multi", outcomeMultiErr{inner, bare}},
+		{"map", outcomeTableErr{"x": inner}},
+		{"function", outcomeFuncErr(func() string { return "function error" })},
+		{"empty_function_array", outcomePayloadErr{[0]func(){}}},
+		{"nan_float32", outcomePayloadErr{float32(nan)}},
+		{"nan_float64", outcomePayloadErr{nan}},
+		{"nan_complex64", outcomePayloadErr{complex64(complex(nan, 1))}},
+		{"nan_complex128", outcomePayloadErr{complex(1, nan)}},
+		{"nan_in_array", outcomePairErr{{nan}, {inner}}},
+		{"nan_with_parts", outcomeNumberErr{nan, []error{inner, bare}}},
+		{"nan_without_parts", outcomeNumberErr{number: nan}},
 	}
 	abort := &mdbx.EngineError{Class: mdbx.EngineIO, Operation: "abort", Code: 5}
 	otherAbort := &mdbx.EngineError{Class: mdbx.EngineTransaction, Operation: "abort", Code: -1}
@@ -943,11 +1107,15 @@ func testOutcomeUndividedCauses(t *testing.T) {
 		{"inside_abort", thread, nil},
 		{"inside_close_before_abort", busy, []error{abort}},
 	}
+	t.Run("decided_without_source", func(t *testing.T) {
+		binding, raw := outcomeFixedBinding(), errors.Join(inner, abort)
+		want := outcomeBuildExpect(binding, mdbx.CommitTruthOld, mdbx.UpdateStagePrewrite, testOutcomeCanonicalArtifactRead, false)
+		want.checkNative, want.checkPrimary, want.checkCleanup = outcomeExpectSameErr(raw), outcomeExpectSameErr(inner), outcomeExpectSameErr(abort)
+		decision := &imageCompleteDecision{category: testOutcomeCanonicalArtifactRead, cause: inner}
+		assertImageCompleteOutcome(t, projectOutcome(t, binding, nil, decision, outcomeLostReturn(mdbx.CommitTruthOld, mdbx.UpdateStagePrewrite, raw)), want)
+	})
 	for _, form := range forms {
-		same := func(t testing.TB, got error) {
-			t.Helper()
-			logicalMDBXAssert(t, form.same(got), "cause = %#v, want the identical %T", got, form.err)
-		}
+		same := outcomeExpectSameErr(form.err)
 		t.Run(form.name+"/readback_alone", func(t *testing.T) { testOutcomeUndividedReadback(t, form.err, form.err, same, outcomeExpectNilErr) })
 		t.Run(form.name+"/readback_before_two_aborts", func(t *testing.T) {
 			testOutcomeUndividedReadback(t, form.err, errors.Join(errors.Join(form.err, otherAbort), abort), same, outcomeExpectCleanup(nil, otherAbort, abort))
@@ -971,11 +1139,11 @@ func testOutcomeUndividedCauses(t *testing.T) {
 						decision = &imageCompleteDecision{category: category, cause: form.err}
 					}
 					want := outcomeBuildExpect(binding, mdbx.CommitTruthOld, mdbx.UpdateStagePrewrite, category, false)
-					want.checkNative, want.checkPrimary = same, same
+					want.checkNative, want.checkPrimary = outcomeExpectSameErr(raw), same
 					if place.wrapper != nil || place.behind != nil {
-						want.checkNative, want.checkCleanup = outcomeExpectSameErr(raw), outcomeExpectCleanup(place.wrapper, place.behind...)
+						want.checkCleanup = outcomeExpectCleanup(place.wrapper, place.behind...)
 					}
-					assertImageCompleteOutcome(t, projectImageCompleteNativeOutcome(binding, view, decision, outcomeLostReturn(mdbx.CommitTruthOld, mdbx.UpdateStagePrewrite, raw)), want)
+					assertImageCompleteOutcome(t, projectOutcome(t, binding, view, decision, outcomeLostReturn(mdbx.CommitTruthOld, mdbx.UpdateStagePrewrite, raw)), want)
 				})
 			}
 		}
@@ -991,12 +1159,12 @@ func testOutcomeUndividedReadback(t *testing.T, source, readback error, checkRea
 	want.checkNative, want.checkPrimary = outcomeExpectSameErr(raw), outcomeExpectSameErr(commit)
 	want.checkReadback, want.checkCleanup = checkReadback, checkCleanup
 	native := outcomeLostReturn(mdbx.CommitTruthUnknown, mdbx.UpdateStageCommitMayHaveCrossed, raw)
-	assertImageCompleteOutcome(t, projectImageCompleteNativeOutcome(binding, failedOutcomeView(t, binding.startIncarnation, source), nil, native), want)
+	assertImageCompleteOutcome(t, projectOutcome(t, binding, failedOutcomeView(t, binding.startIncarnation, source), nil, native), want)
 }
 
 // testOutcomeForeignValue returns a cause of the type of the source error with another value. It is no source error.
 func testOutcomeForeignValue(t *testing.T) {
-	data := []byte("xy")
+	data, nan := []byte("xy"), math.NaN()
 	for _, tc := range []struct {
 		name            string
 		source, foreign error
@@ -1005,11 +1173,18 @@ func testOutcomeForeignValue(t *testing.T) {
 		{"slice_field", outcomeSliceErr{[]byte("x")}, outcomeSliceErr{[]byte("x")}},
 		{"slice_length", outcomeSliceErr{data}, outcomeSliceErr{data[:1]}},
 		{"slice_payload", outcomePairErr{{1}, {[]byte("x")}}, outcomePairErr{{2}, {[]byte("x")}}},
+		{"slice_capacity", outcomeSliceErr{data[:1:1]}, outcomeSliceErr{data[:1:2]}},
 		{"map", outcomeTableErr{}, outcomeTableErr{}},
+		{"payload_type", outcomePayloadErr{outcomePayloadErr{1}}, outcomePayloadErr{struct{ payload any }{1}}},
+		{"nan_beside_other_part", outcomePairErr{{nan}, {1}}, outcomePairErr{{nan}, {2}}},
+		{"nan_bits", outcomePayloadErr{math.Float64frombits(0x7ff8000000000001)}, outcomePayloadErr{math.Float64frombits(0x7ff8000000000002)}},
+		{"zero_sign", outcomePayloadErr{0.0}, outcomePayloadErr{math.Copysign(0, -1)}},
+		{"real_part", outcomePayloadErr{complex(1, 3)}, outcomePayloadErr{complex(2, 3)}},
+		{"imaginary_part", outcomePayloadErr{complex(1, 2)}, outcomePayloadErr{complex(1, 3)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			binding := outcomeFixedBinding()
-			got := projectImageCompleteNativeOutcome(binding, failedOutcomeView(t, binding.startIncarnation, tc.source), nil, outcomeLostReturn(mdbx.CommitTruthOld, mdbx.UpdateStagePrewrite, tc.foreign))
+			got := projectOutcome(t, binding, failedOutcomeView(t, binding.startIncarnation, tc.source), nil, outcomeLostReturn(mdbx.CommitTruthOld, mdbx.UpdateStagePrewrite, tc.foreign))
 			logicalMDBXAssert(t, got.Category == testOutcomeLocalInvariant, "another value was taken for the source error: %q", got.Category)
 		})
 	}
@@ -1031,7 +1206,7 @@ func testOutcomeContextInsideSource(t *testing.T) {
 			want := outcomeBuildExpect(binding, mdbx.CommitTruthOld, mdbx.UpdateStageWriteStartedDefinitelyPrecommit, testOutcomeLocalCanceled, false)
 			want.checkNative, want.checkPrimary = outcomeExpectSameErr(err), outcomeExpectSameErr(err)
 			native := outcomeLostReturn(mdbx.CommitTruthOld, mdbx.UpdateStageWriteStartedDefinitelyPrecommit, err)
-			assertImageCompleteOutcome(t, projectImageCompleteNativeOutcome(binding, failedOutcomeView(t, binding.startIncarnation+1, err), nil, native), want)
+			assertImageCompleteOutcome(t, projectOutcome(t, binding, failedOutcomeView(t, binding.startIncarnation+1, err), nil, native), want)
 		})
 	}
 }
@@ -1049,7 +1224,7 @@ func testOutcomeCommitBeforeCrossing(t *testing.T) {
 			want := outcomeBuildExpect(binding, mdbx.CommitTruthOld, mdbx.UpdateStageWriteStartedDefinitelyPrecommit, tc.want, false)
 			want.checkNative, want.checkPrimary, want.checkCleanup = outcomeExpectSameErr(raw), outcomeExpectSameErr(cause), outcomeExpectSameErr(abort)
 			native := outcomeLostReturn(mdbx.CommitTruthOld, mdbx.UpdateStageWriteStartedDefinitelyPrecommit, raw)
-			assertImageCompleteOutcome(t, projectImageCompleteNativeOutcome(binding, nil, nil, native), want)
+			assertImageCompleteOutcome(t, projectOutcome(t, binding, nil, nil, native), want)
 		})
 	}
 }
@@ -1084,7 +1259,7 @@ func testOutcomeCrossedCauses(t *testing.T) {
 			want.checkNative, want.checkPrimary = outcomeExpectSameErr(tc.raw), outcomeExpectSameErr(tc.primary)
 			want.checkReadback, want.checkCleanup = outcomeExpectSameErr(tc.readback), tc.cleanup
 			native := outcomeLostReturn(tc.truth, mdbx.UpdateStageCommitMayHaveCrossed, tc.raw)
-			assertImageCompleteOutcome(t, projectImageCompleteNativeOutcome(binding, failedOutcomeView(t, binding.startIncarnation, source), nil, native), want)
+			assertImageCompleteOutcome(t, projectOutcome(t, binding, failedOutcomeView(t, binding.startIncarnation, source), nil, native), want)
 		})
 	}
 }
@@ -1101,7 +1276,7 @@ func testOutcomeUnusableBefore(t *testing.T) {
 			binding := outcomeFixedBinding()
 			decision := &imageCompleteDecision{category: testOutcomeStoreIntegrity, cause: cause, conversion: outcomeConversion()}
 			native := imageCompleteNativeReturn{truth: mdbx.CommitTruthNew, stage: mdbx.UpdateStagePrewrite, index: -1, err: retained}
-			assertImageCompleteOutcome(t, projectImageCompleteNativeOutcome(binding, failedOutcomeView(t, binding.startIncarnation, cause), decision, native), outcomeExpect{
+			assertImageCompleteOutcome(t, projectOutcome(t, binding, failedOutcomeView(t, binding.startIncarnation, cause), decision, native), outcomeExpect{
 				binding: binding, hasRawTruth: true, rawTruth: mdbx.CommitTruthNew, stage: mdbx.UpdateStagePrewrite, index: -1,
 				checkNative: outcomeExpectSameErr(retained), checkPrimary: outcomeExpectSameErr(retained),
 				checkReadback: outcomeExpectNilErr, checkCleanup: outcomeExpectNilErr,

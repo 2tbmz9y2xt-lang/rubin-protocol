@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"reflect"
 	"slices"
 	"strings"
@@ -162,33 +163,21 @@ func (v *imageCompleteSourceView) sourceErr() error {
 	return v.firstErr
 }
 
-// sameImageCompleteError reports whether a and b are one error, also when their type has no ==.
+// sameImageCompleteError reports whether a and b are one error, also when == refuses its type or finds it unequal to itself.
 func sameImageCompleteError(a, b error) bool {
 	return sameImageCompleteValue(reflect.ValueOf(a), reflect.ValueOf(b))
 }
 
-// sameImageCompleteValue compares comparable values with ==, slices and maps by what they refer to, and functions by their code alone.
+// sameImageCompleteValue compares structs and arrays part by part and other values whole.
 func sameImageCompleteValue(a, b reflect.Value) bool {
-	if imageHistoryComparable(a) || imageHistoryComparable(b) || a.Type() != b.Type() {
-		return a.Equal(b)
-	}
-	switch a.Kind() {
-	case reflect.Slice:
-		return a.Pointer() == b.Pointer() && a.Len() == b.Len()
-	case reflect.Map, reflect.Func:
-		return a.Pointer() == b.Pointer()
-	case reflect.Interface:
-		return sameImageCompleteValue(a.Elem(), b.Elem())
-	default:
-		return sameImageCompleteParts(a, b)
-	}
-}
-
-// sameImageCompleteParts compares the fields of two structs or the elements of two arrays of one type.
-func sameImageCompleteParts(a, b reflect.Value) bool {
 	count, left, right := a.Len, a.Index, b.Index
-	if a.Kind() == reflect.Struct {
+	switch {
+	case a.Kind() != b.Kind() || a.IsValid() && a.Type() != b.Type():
+		return false
+	case a.Kind() == reflect.Struct:
 		count, left, right = a.NumField, a.Field, b.Field
+	case a.Kind() != reflect.Array:
+		return sameImageCompleteWhole(a, b)
 	}
 	for i := range count() {
 		if !sameImageCompleteValue(left(i), right(i)) {
@@ -196,6 +185,22 @@ func sameImageCompleteParts(a, b reflect.Value) bool {
 		}
 	}
 	return true
+}
+
+// sameImageCompleteWhole compares floats by their float64 bits, slices and maps by what they refer to, functions by their code alone and other values with ==.
+func sameImageCompleteWhole(a, b reflect.Value) bool {
+	switch a.Kind() {
+	case reflect.Interface:
+		return sameImageCompleteValue(a.Elem(), b.Elem())
+	case reflect.Float32, reflect.Float64:
+		return math.Float64bits(a.Float()) == math.Float64bits(b.Float())
+	case reflect.Complex64, reflect.Complex128:
+		return math.Float64bits(real(a.Complex())) == math.Float64bits(real(b.Complex())) && math.Float64bits(imag(a.Complex())) == math.Float64bits(imag(b.Complex()))
+	case reflect.Slice, reflect.Map, reflect.Func:
+		return a.Pointer() == b.Pointer() && (a.Kind() != reflect.Slice || allImageChecks(a.Len() == b.Len(), a.Cap() == b.Cap()))
+	default:
+		return a.Equal(b)
+	}
 }
 
 // newImageCompleteOvertakenDecision refuses an attempt that a verified lawful change overtook.

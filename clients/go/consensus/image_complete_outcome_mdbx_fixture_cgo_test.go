@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"sync"
 	"testing"
 
@@ -84,6 +85,12 @@ func TestImageCompleteOutcomeSourceErrors(t *testing.T) {
 	t.Run("source_joined_pass_2", func(t *testing.T) {
 		testOutcomeSourceErrorPass(t, stored, 2, errors.Join(read, errors.New("second part")))
 	})
+	t.Run("source_nan_with_parts_pass_2", func(t *testing.T) {
+		testOutcomeSourceErrorPass(t, stored, 2, outcomeNumberErr{math.NaN(), []error{&mdbx.EngineError{Class: mdbx.EngineIntegrity, Operation: "get", Code: -30793}, read}})
+	})
+	t.Run("source_nan_without_parts_pass_3", func(t *testing.T) {
+		testOutcomeSourceErrorPass(t, stored, 3, outcomeNumberErr{number: math.NaN()})
+	})
 	t.Run("write_snapshot_drift", func(t *testing.T) { testOutcomeWriteSnapshotDrift(t, stored) })
 }
 
@@ -109,7 +116,7 @@ func testOutcomeSourceErrorPass(t *testing.T, stored *historyStored, targetPass 
 	}, nil)
 	binding := outcomeBindingForWorld(w, fmt.Sprintf("src-pass-%d", targetPass), "owner-src", "scope-src", r.incarnation)
 	got, view := runImageCompleteOutcome(t, r, binding, use, nil)
-	logicalMDBXAssert(t, allImageChecks(reachedPass == targetPass, lookups == 1, any(view.firstErr) == any(srcErr)), "pass %d trigger mismatch: reached=%d lookups=%d recorded=%v", targetPass, reachedPass, lookups, view.firstErr)
+	logicalMDBXAssert(t, allImageChecks(reachedPass == targetPass, lookups == 1, sameOutcomeErr(view.firstErr, srcErr)), "pass %d trigger mismatch: reached=%d lookups=%d recorded=%v", targetPass, reachedPass, lookups, view.firstErr)
 	assertOutcomeSourcePassOutcome(t, binding, targetPass, srcErr, got, *counts)
 	assertOutcomeNextNativeCall(t, w, binding, got)
 	assertOutcomeSourcePassPostimage(t, w, r, old, targetPass)
@@ -152,7 +159,7 @@ func assertOutcomeSourcePassPostimage(t *testing.T, w *historyTestWorld, r *comp
 	case 2, 3, 4:
 		assertOutcomeReopenedOld(t, w, old)
 	case 5:
-		assertOutcomeCommittedRows(t, reopenOutcomeWorld(t, w), r)
+		assertOutcomeCommittedRows(t, reopenOutcomeWorld(t, w), r, old)
 	}
 }
 
@@ -242,6 +249,8 @@ func testOutcomeRecordedReadFailure(t *testing.T, stored *historyStored, abort b
 	assertImageCompleteOutcome(t, got, want)
 	assertOutcomeNextNativeCall(t, w, binding, got)
 	reopened := reopenOutcomeWorld(t, w)
+	same, err := mdbx.FixtureRawRowEqual(reopened.store, 7, key, make([]byte, 7))
+	logicalMDBXAssert(t, allImageChecks(err == nil, same), "the refusal changed the damaged row: %v", err)
 	dropHistoryRow(t, reopened, 7, key)
 	logicalMDBXAssert(t, readCompleteOld(t, reopened) == old, "the refusal changed the stored state")
 }
@@ -401,7 +410,7 @@ func testOutcomeYieldCancelPositions(t *testing.T, stored *historyStored) {
 func testOutcomePass5CancelIgnored(t *testing.T, stored *historyStored) {
 	w := stored.open(t)
 	r := newCompleteRun(w, uint64(completeBase720.records))
-	r.begin(t)
+	old := r.begin(t)
 	counts := r.selected(t, mdbx.SelectedDamageCommitNew, 0, []byte{2})
 	canceled := false
 	use := r.native(nil, func(pass, at int, forward func() error) error {
@@ -420,13 +429,13 @@ func testOutcomePass5CancelIgnored(t *testing.T, stored *historyStored) {
 	want.checkPrimary = outcomeExpectEngine(mdbx.EngineCapacity, "update", 28)
 	assertImageCompleteOutcome(t, got, want)
 	assertOutcomeNextNativeCall(t, w, binding, got)
-	assertOutcomeCommittedRows(t, reopenOutcomeWorld(t, w), r)
+	assertOutcomeCommittedRows(t, reopenOutcomeWorld(t, w), r, old)
 }
 
 func testOutcomePass5ReadbackStop(t *testing.T, stored *historyStored, name string, srcErr error) {
 	w := stored.open(t)
 	r := newCompleteRun(w, uint64(completeBase720.records))
-	r.begin(t)
+	old := r.begin(t)
 	counts := r.selected(t, mdbx.SelectedDamageCommitNew, 0, []byte{2})
 	reachedPass, lookups := 0, 0
 	use := outcomeWrapReplayPass(func(pass int) {
@@ -454,7 +463,7 @@ func testOutcomePass5ReadbackStop(t *testing.T, stored *historyStored, name stri
 	}
 	assertImageCompleteOutcome(t, got, want)
 	assertOutcomeNextNativeCall(t, w, binding, got)
-	assertOutcomeCommittedRows(t, reopenOutcomeWorld(t, w), r)
+	assertOutcomeCommittedRows(t, reopenOutcomeWorld(t, w), r, old)
 	assertHistoryLive(t, w.owner, 0)
 }
 
@@ -586,7 +595,7 @@ func assertOutcomeCrossingFollowup(t *testing.T, w *historyTestWorld, r *complet
 	case mdbx.SelectedDamageCommitOld:
 		assertOutcomeReopenedOld(t, w, old)
 	case mdbx.SelectedDamageCommitNew, mdbx.SelectedDamageCommitUnreadable:
-		assertOutcomeCommittedRows(t, reopenOutcomeWorld(t, w), r)
+		assertOutcomeCommittedRows(t, reopenOutcomeWorld(t, w), r, old)
 	case mdbx.SelectedDamageCommitThird:
 		assertOutcomeCorruptAuthorityReopen(t, w)
 	default:
@@ -597,7 +606,7 @@ func assertOutcomeCrossingFollowup(t *testing.T, w *historyTestWorld, r *complet
 func testOutcomeUnreadableGenesisProbe(t *testing.T, stored *historyStored, shape completeShape, rank uint8) {
 	w := stored.open(t)
 	r := newCompleteRun(w, uint64(shape.records))
-	r.begin(t)
+	old := r.begin(t)
 	counts := r.selected(t, mdbx.SelectedDamageCommitUnreadable, rank, bytes.Clone(w.facts[0].Hash[:]))
 	binding := outcomeBindingForWorld(w, fmt.Sprintf("unreadable-rank-%d", rank), "owner-u", "scope-u", r.incarnation)
 	got, _ := runImageCompleteOutcome(t, r, binding, nil, nil)
@@ -608,13 +617,13 @@ func testOutcomeUnreadableGenesisProbe(t *testing.T, stored *historyStored, shap
 	want.checkReadback = outcomeExpectEngine(mdbx.EngineIO, "update", 5)
 	assertImageCompleteOutcome(t, got, want)
 	assertOutcomeNextNativeCall(t, w, binding, got)
-	assertOutcomeCommittedRows(t, reopenOutcomeWorld(t, w), r)
+	assertOutcomeCommittedRows(t, reopenOutcomeWorld(t, w), r, old)
 }
 
 func testOutcomeCleanCommitAbortEIO(t *testing.T, stored *historyStored, shape completeShape) {
 	w := stored.open(t)
 	r := newCompleteRun(w, uint64(shape.records))
-	r.begin(t)
+	old := r.begin(t)
 	counts := r.selected(t, mdbx.SelectedDamageAbortEIO, 0, []byte{2})
 	passes := 0
 	use := outcomeWrapReplayPass(func(pass int) { passes = pass }, nil)
@@ -627,7 +636,7 @@ func testOutcomeCleanCommitAbortEIO(t *testing.T, stored *historyStored, shape c
 	want.checkCleanup = outcomeExpectEngine(mdbx.EngineIO, "abort", 5)
 	assertImageCompleteOutcome(t, got, want)
 	assertOutcomeNextNativeCall(t, w, binding, got)
-	assertOutcomeCommittedRows(t, reopenOutcomeWorld(t, w), r)
+	assertOutcomeCommittedRows(t, reopenOutcomeWorld(t, w), r, old)
 }
 
 func testOutcomePutAndDeleteEIO(t *testing.T, stored *historyStored, shape completeShape) {
@@ -833,7 +842,7 @@ func assertOutcomeCleanupFault(t *testing.T, w *historyTestWorld, binding imageC
 func testOutcomeCrossedCleanupFault(t *testing.T, stored *historyStored, shape completeShape, fault outcomeCleanupFault) {
 	w := stored.open(t)
 	r := newCompleteRun(w, uint64(shape.records))
-	r.begin(t)
+	old := r.begin(t)
 	state, release := fault.arm(t, r)
 	passes := 0
 	binding := outcomeBindingForWorld(w, fault.name, "owner-xf", "scope-xf", r.incarnation)
@@ -851,5 +860,5 @@ func testOutcomeCrossedCleanupFault(t *testing.T, stored *historyStored, shape c
 	assertImageCompleteOutcome(t, got, want)
 	assertOutcomeNextNativeCall(t, w, binding, got)
 	release()
-	assertOutcomeCommittedRows(t, reopenOutcomeWorld(t, w), r)
+	assertOutcomeCommittedRows(t, reopenOutcomeWorld(t, w), r, old)
 }
