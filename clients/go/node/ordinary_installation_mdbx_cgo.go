@@ -38,19 +38,18 @@ type OrdinaryHeaders148V1 struct {
 
 // OrdinaryInstallationRequestV1 asks for one new root. Its parent stays protected and what the values point to unchanged.
 type OrdinaryInstallationRequestV1 struct {
-	Root                       string // absolute, clean, absent and at most 768 bytes
-	InstallationID, DatabaseID [32]byte
-	Genesis                    consensus.PublishedGenesisContextV1
-	Provenance                 [32]byte // the tag of the approved publication in Genesis
-	Kind                       consensus.OrdinaryPairKindV1
-	Profile                    mdbx.StorageProfileV1
-	Database                   mdbx.ConfigV1
-	Candidates                 HeaderCandidateLimits148V1
-	Contexts                   HeaderContextLimits148V1
-	Incarnation                uint64
-	Headers                    *OrdinaryHeaders148V1 // nil for an absent read
-	HeadersErr                 error                 // of a failed read
-	Reservations               *mdbx.OperationReservationOwner
+	Root                                   string   // absolute, clean, absent and at most 768 bytes
+	InstallationID, DatabaseID, Provenance [32]byte // Provenance is the tag of the approved publication in Genesis
+	Genesis                                consensus.PublishedGenesisContextV1
+	Kind                                   consensus.OrdinaryPairKindV1
+	Profile                                mdbx.StorageProfileV1
+	Database                               mdbx.ConfigV1
+	Candidates                             HeaderCandidateLimits148V1
+	Contexts                               HeaderContextLimits148V1
+	Incarnation                            uint64
+	Headers                                *OrdinaryHeaders148V1 // nil for an absent read
+	HeadersErr                             error                 // of a failed read
+	Reservations                           *mdbx.OperationReservationOwner
 }
 
 // OrdinaryInstallationOutcomeV1 reports the reached results, none of which permits use.
@@ -89,8 +88,7 @@ type ordinaryInstaller struct {
 	out                OrdinaryInstallationOutcomeV1
 }
 
-// InstallOrdinaryMDBX returns an installation only after a fresh open shows exactly the pair that it committed and selected once.
-// Otherwise, also on a panic or Goexit, it closes each Store that a constructor returned and releases the root if all closed.
+// InstallOrdinaryMDBX returns an installation only after a fresh open shows exactly the pair that it committed and selected once. Otherwise, also on a panic or Goexit, it closes each Store that a constructor returned and releases the root if all closed.
 func InstallOrdinaryMDBX(ctx context.Context, in OrdinaryInstallationRequestV1) (installed *OrdinaryInstallationV1, out OrdinaryInstallationOutcomeV1) {
 	r := &ordinaryInstaller{in: &in, release: func() {}}
 	if r.createRoot() && r.lockRoot() {
@@ -299,13 +297,12 @@ func (r *ordinaryInstaller) CurrentV1(*initialHeaderObservation148) (bool, error
 	return r.in.Headers.Producer.CurrentV1(r.in.Headers)
 }
 
-// matchesHeaders binds an inventory to the publication and the received records, by now one chain with the last one as its tip.
-func (r *ordinaryInstaller) matchesHeaders(inv *consensus.HeaderCandidateInventory148V1) bool {
-	h := r.in.Headers
-	return inv.Version == r.out.Publication.Version && len(inv.Headers) == len(h.Received) &&
-		r.host.liveSource() == ordinaryBasisSource{incarnation: r.in.Incarnation, version: inv.Version, source: h.Source} &&
-		slices.EqualFunc(inv.Tips, h.Received[max(len(h.Received)-1, 0):], func(tip [32]byte, last HeaderCandidateRecord148V1) bool { return tip == last.Hash }) &&
-		!slices.ContainsFunc(h.Received, func(record HeaderCandidateRecord148V1) bool { return !slices.Contains(inv.Headers, record.Raw) })
+// matchesHeaders binds an inventory to the publication and the received records, by now one chain with the last one as its tip. It also gives the capacity of their list.
+func (r *ordinaryInstaller) matchesHeaders(inv *consensus.HeaderCandidateInventory148V1) (held int, same bool) {
+	return cap(r.in.Headers.Received), inv.Version == r.out.Publication.Version && len(inv.Headers) == len(r.in.Headers.Received) &&
+		r.host.liveSource() == ordinaryBasisSource{incarnation: r.in.Incarnation, version: inv.Version, source: r.in.Headers.Source} &&
+		slices.EqualFunc(inv.Tips, r.in.Headers.Received[max(len(r.in.Headers.Received)-1, 0):], func(tip [32]byte, last HeaderCandidateRecord148V1) bool { return tip == last.Hash }) &&
+		!slices.ContainsFunc(r.in.Headers.Received, func(record HeaderCandidateRecord148V1) bool { return !slices.Contains(inv.Headers, record.Raw) })
 }
 
 // inspectionKept names the pair with the full observed native transaction as its historical stamp.

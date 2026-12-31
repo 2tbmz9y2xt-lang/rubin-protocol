@@ -550,7 +550,7 @@ func oiCombinedFailures(t *testing.T) {
 		}, result: oiCapacity, consumed: oiCapacity, primary: mdbx.IsOperationReservationCapacity},
 		{name: "plan copy", left: oiFunded, handed: true, result: oiCapacity, consumed: oiCapacity, primary: mdbx.IsOperationReservationCapacity},
 		{name: "inventory allowance", received: initRecords{h.root}, left: plenty, change: func(w *oiWorld) { w.in.Candidates.MaxSnapshotBytes = 179 }, result: oiCapacity, consumed: oiCapacity},
-		{name: "list above its share", received: initRecords{h.root}, left: plenty, change: oiWide, result: oiCapacity, consumed: oiCapacity},
+		{name: "list above its share", received: initRecords{h.root}, left: plenty, change: func(w *oiWorld) { oiRoom(w, 295_732) }, result: oiCapacity, consumed: oiCapacity},
 		{name: "present without a grant", left: oiOwn, present: true, consumed: oiIO, primary: func(err error) bool { return any(err) == any(mdbx.ErrTreePairAlreadyPresentV1) }},
 		{name: "reached target", received: initRecords{h.child}, left: plenty, route: consensus.OrdinaryPairPositiveTargetV1, consumed: oiIO},
 		{name: "full selection", received: initRecords{h.child, h.grand}, left: plenty, decision: HeaderContextDecision148V1{Outcome: HeaderContextNoneligible148V1}, route: consensus.OrdinaryPairFullSelectionV1, consumed: oiIO},

@@ -61,7 +61,7 @@ func oipNew(t *testing.T, store *btWorld, inv HeaderCandidateInventory148V1) *oi
 	w.pair = &OrdinaryPairV1{
 		Store: store.s, Genesis: &w.genesis, Kind: OrdinaryPairOrdinaryV1, Profile: mdbx.StorageProfilePrunedV1, Headers: w.view, Reservations: store.owner,
 		Establish:             func(uint64) bool { w.established++; return true },
-		Matches:               func(*HeaderCandidateInventory148V1) bool { w.matched++; return !w.unmatched },
+		Matches:               func(*HeaderCandidateInventory148V1) (int, bool) { w.matched++; return 0, !w.unmatched },
 		OrdinaryPairOutcomeV1: &OrdinaryPairOutcomeV1{},
 	}
 	return w

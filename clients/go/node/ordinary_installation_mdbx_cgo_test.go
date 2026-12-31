@@ -1051,12 +1051,14 @@ func oiRefusedHeaders(t *testing.T) {
 		{"no protection", none, func(w *oiWorld) { w.source.bare = true }, decision(2, 0, nil), "", oiRecovery, "", [4]int{1}},
 		{"protected later read", none, func(w *oiWorld) { w.source.other = w.source.observe(); w.source.other.Revision++ }, decision(4, 0, nil), "", oiInvariant, "", [4]int{1}},
 		{"protected equal copy", none, func(w *oiWorld) { w.source.other = w.source.observe() }, decision(4, 0, nil), "", oiInvariant, "", [4]int{1}},
-		{"list above its share", root, oiWide, decision(0, 0, nil), "", oiCapacity, "", [4]int{1}},
-		{"list above its share of a detached read", root, func(w *oiWorld) { oiWide(w); w.source.other = w.source.observe() }, decision(0, 0, nil), "", oiCapacity, "", [4]int{1}},
-		{"failed read of a list above its share", root, func(w *oiWorld) { oiWide(w); w.in.HeadersErr = e }, decision(2, 0, e), "", oiRecovery, "", [4]int{}},
-		{"incomplete list above its share", root, func(w *oiWorld) { oiWide(w); w.in.Headers.Complete = false }, decision(2, 0, nil), "", oiRecovery, "", [4]int{1}},
-		{"list above its share without a producer", root, func(w *oiWorld) { oiWide(w); w.in.Headers.Producer = nil }, decision(2, 0, nil), "", oiRecovery, "", [4]int{}},
-		{"list above its share without a protection", root, func(w *oiWorld) { oiWide(w); w.source.bare = true }, decision(2, 0, nil), "", oiRecovery, "", [4]int{1}},
+		{"list above its share", root, func(w *oiWorld) { oiRoom(w, 295_732) }, decision(0, 0, nil), "", oiCapacity, "", [4]int{1}},
+		{"list above its share of a detached read", root, func(w *oiWorld) { oiRoom(w, 295_732); w.source.other = w.source.observe() }, decision(0, 0, nil), "", oiCapacity, "", [4]int{1}},
+		{"failed read of a list above its share", root, func(w *oiWorld) { oiRoom(w, 295_732); w.in.HeadersErr = e }, decision(2, 0, e), "", oiRecovery, "", [4]int{}},
+		{"incomplete list above its share", root, func(w *oiWorld) { oiRoom(w, 295_732); w.in.Headers.Complete = false }, decision(2, 0, nil), "", oiRecovery, "", [4]int{1}},
+		{"list above its share without a producer", root, func(w *oiWorld) { oiRoom(w, 295_732); w.in.Headers.Producer = nil }, decision(2, 0, nil), "", oiRecovery, "", [4]int{}},
+		{"list above its share without a protection", root, func(w *oiWorld) { oiRoom(w, 295_732); w.source.bare = true }, decision(2, 0, nil), "", oiRecovery, "", [4]int{1}},
+		{"list above the own charge", root, func(w *oiWorld) { oiRoom(w, 3) }, decision(0, 0, nil), "", oiCapacity, "", [4]int{1, 1, 1, 1}},
+		{"empty list above the own charge", none, func(w *oiWorld) { oiRoom(w, 3) }, decision(0, 0, nil), "", oiCapacity, "", [4]int{1, 1, 1, 1}},
 		{"superseded empty set", none, func(w *oiWorld) { cxEqual(w.t, "advance", w.source.advance(initRecords{initSet().child}), true) }, decision(3, 0, nil), "", oiStale, "", [4]int{1, 1}},
 		{"stale with an error", none, answer(false, wrapped), decision(3, 0, wrapped), "", oiStale, "", [4]int{1, 1}},
 		{"current with an error", none, answer(true, wrapped), decision(2, 0, wrapped), "", oiRecovery, "", [4]int{1, 1}},
@@ -1066,7 +1068,7 @@ func oiRefusedHeaders(t *testing.T) {
 	}
 	w := oiNew(t, mdbx.StorageProfilePrunedV1, initSet().root)
 	w.in.Candidates.MaxSnapshotBytes = 180
-	w.in.Headers.Received = append(make(initRecords, 0, 295_731), w.in.Headers.Received...)
+	oiRoom(w, 2)
 	w.runs()
 	if w.installed == nil {
 		t.Fatalf("inventory of 180 bytes: %+v", w.out)
@@ -1074,9 +1076,9 @@ func oiRefusedHeaders(t *testing.T) {
 	cxEqual(t, "inventory at its allowance", []any{w.source.first.Status, w.source.first.Version, w.source.first.Bytes}, []any{consensus.HeaderCandidateCompleteV1, uint64(2), uint64(180)})
 }
 
-// oiWide gives the received list room for one record more than its share of the native grant holds.
-func oiWide(w *oiWorld) {
-	w.in.Headers.Received = append(make(initRecords, 0, 295_732), w.in.Headers.Received...)
+// oiRoom gives the received list the capacity for that many records.
+func oiRoom(w *oiWorld, records int) {
+	w.in.Headers.Received = append(make(initRecords, 0, records), w.in.Headers.Received...)
 }
 
 // oiSubstitute replaces the publication by another one that commits to its own identity.
@@ -1103,7 +1105,7 @@ func oiRefusedSet(t *testing.T, profile mdbx.StorageProfileV1, c oiHeaders) {
 		if !established && (inv.Status != consensus.HeaderCandidateIncompleteV1 || inv.Version != 1 || inv.Tips != nil || inv.Headers != nil) {
 			t.Fatalf("header owner after a refusal: %+v", inv)
 		}
-		if c.result == oiCapacity && established && (inv.Status != consensus.HeaderCandidateCapacityRefusedV1 || inv.Version != 2 || inv.Tips != nil || inv.Headers != nil) {
+		if c.result == oiCapacity && established && c.uses[3] == 0 && (inv.Status != consensus.HeaderCandidateCapacityRefusedV1 || inv.Version != 2 || inv.Tips != nil || inv.Headers != nil) {
 			t.Fatalf("header owner above its allowance: %+v", inv)
 		}
 	}
@@ -1116,9 +1118,7 @@ func oiRefusedSet(t *testing.T, profile mdbx.StorageProfileV1, c oiHeaders) {
 	if got != c.decision || !established && w.out.Publication.Changed {
 		t.Fatalf("decision %+v with publication %+v, want %+v", got, w.out.Publication, c.decision)
 	}
-	if !established {
-		cxEqual(t, "publication", w.out.Publication, HeaderCandidatePublication148V1{})
-	}
+	cxEqual(t, "publication", w.out.Publication, map[bool]HeaderCandidatePublication148V1{true: {Changed: true, Version: 2, Added: hcHashes(c.set(initSet())...), Retired: [][32]byte{}}}[established])
 	w.refused("pair", c.result, nil, oiOld(false, c.result, c.route))
 	s := w.source
 	cxEqual(t, "uses", [4]int{s.protects, s.calls, s.inventories, s.guards}, c.uses)
@@ -1150,7 +1150,7 @@ func oiOtherSets(t *testing.T) {
 // oiPositive requires the publication and the complete inventory of the received records, then the reached target alone.
 func oiPositive(t *testing.T, profile mdbx.StorageProfileV1, genesis bool) {
 	h := initSet()
-	received, payload := initRecords{h.child}, uint64(180)
+	received, payload := append(make(initRecords, 0, 295_731), h.child), uint64(180)
 	if genesis {
 		received, payload = initRecords{h.root, h.child}, 328
 	}

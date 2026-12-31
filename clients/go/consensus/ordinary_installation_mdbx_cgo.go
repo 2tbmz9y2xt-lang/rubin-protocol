@@ -46,8 +46,8 @@ type OrdinaryPairV1 struct {
 	Profile      mdbx.StorageProfileV1
 	Headers      HeaderCandidateView148V1
 	Reservations *mdbx.OperationReservationOwner
-	Establish    func(allowance uint64) bool               // publishes a source within the inventory allowance on Headers, or sets Result or Route and returns false
-	Matches      func(*HeaderCandidateInventory148V1) bool // whether an inventory is exactly that publication
+	Establish    func(allowance uint64) bool                                // publishes a source within the inventory allowance on Headers, or sets Result or Route and returns false
+	Matches      func(*HeaderCandidateInventory148V1) (held int, same bool) // the capacity of the received list and whether an inventory is exactly that publication
 	*OrdinaryPairOutcomeV1
 	entry replayEntryCall
 }
@@ -110,7 +110,8 @@ func (p *OrdinaryPairV1) qualifyV1(reader *mdbx.Reader, funded uint64) error {
 	if result != "" {
 		return p.stopV1(result)
 	}
-	if !p.Matches(&inv) {
+	held, same := p.Matches(&inv)
+	if !same {
 		return p.stopV1(selectedSideInvariant)
 	}
 	current, release := p.Headers.ProtectV1(inv.Version)
@@ -121,11 +122,11 @@ func (p *OrdinaryPairV1) qualifyV1(reader *mdbx.Reader, funded uint64) error {
 	if !current {
 		return p.stopV1(replayEntryStale)
 	}
-	return p.chooseV1(reader, inv)
+	return p.chooseV1(reader, inv, held)
 }
 
-// chooseV1 walks the empty index of generation 1 to its end and passes only the empty set or the valid published genesis alone.
-func (p *OrdinaryPairV1) chooseV1(reader *mdbx.Reader, inv HeaderCandidateInventory148V1) error {
+// chooseV1 walks the empty index of generation 1 to its end and passes only the empty set or the valid published genesis alone, held in a list that the own charge covers.
+func (p *OrdinaryPairV1) chooseV1(reader *mdbx.Reader, inv HeaderCandidateInventory148V1, held int) error {
 	q := newReplayQualifier148(*p.Genesis, inv, nil)
 	if _, err := q.walk(reader, 1, &p.entry.step); err != nil {
 		return err
@@ -139,6 +140,8 @@ func (p *OrdinaryPairV1) chooseV1(reader *mdbx.Reader, inv HeaderCandidateInvent
 		return p.stopV1("")
 	case q.badFrom == 0 || len(q.nodes) != len(q.tips) || slices.ContainsFunc(q.nodes, func(n replayNode) bool { return n.hash != q.genesis.GenesisHash }):
 		return p.stopV1(selectedSideInvariant)
+	case held > 2: // The own charge covers two received records after the native call.
+		return p.stopV1(selectedSideCapacity)
 	}
 	return nil
 }
