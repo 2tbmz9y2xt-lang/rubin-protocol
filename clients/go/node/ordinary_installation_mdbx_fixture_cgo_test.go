@@ -67,9 +67,8 @@ func oiInstalled(t *testing.T) {
 					Publication: HeaderCandidatePublication148V1{Changed: true, Version: 2, Added: hcHashes(received...), Retired: [][32]byte{}},
 					Pair:        oiAccepted, Selection: &paircontrol.ResultV1{Truth: paircontrol.NEWV1, Sequence: 1},
 				})
-				s := w.source
 				cxEqual(t, "live bytes at the currency call, at the release and on return", []uint64{atCurrency, atRelease, w.live()}, []uint64{oiFunded, oiOwn, 0})
-				cxEqual(t, "producer", []any{s.protects, s.calls, s.released, s.held, s.handed == w.in.Headers, s.protected == w.in.Headers}, []any{1, 1, 1, 0, true, true})
+				cxEqual(t, "producer", []any{w.source.protects, w.source.calls, w.source.released, w.source.held, w.source.handed == w.in.Headers, w.source.protected == w.in.Headers}, []any{1, 1, 1, 0, true, true})
 				sample, err := w.installed.host.selected.Inspect()
 				journalHeaderMust(t, err)
 				cxEqual(t, "stamp", stamp, sample.RecentTxnID)

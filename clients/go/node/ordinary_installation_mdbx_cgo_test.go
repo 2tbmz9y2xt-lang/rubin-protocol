@@ -387,8 +387,7 @@ func TestOrdinaryInstallationMDBX(t *testing.T) {
 }
 
 // oiOwnCharge adds the real sizes of the installation's own values that live during the charge. The request is its by-value
-// parameter. The variable of the caller is no value of the installation. A root has at most 768 bytes, and the longest name below
-// it is the selector.
+// parameter, not the variable of the caller. A root has at most 768 bytes, and the longest name below it is the selector.
 func oiOwnCharge(t *testing.T) {
 	const selectorPart, livePart = 196_608, 8_192
 	cxEqual(t, "charge", []uint64{ordinaryInstallationBytes, ordinaryBasisJournalBytes}, []uint64{oiOwn, 7_048})
@@ -887,8 +886,7 @@ func oiReopenFailures(t *testing.T) {
 	t.Run("closed fresh Store", func(t *testing.T) { // Its observation fails after both clean commits.
 		w := oiNew(t, mdbx.StorageProfilePrunedV1)
 		w.at = map[string]oiHook{"reopen": func(r *ordinaryInstaller, _ func() bool) bool {
-			want := paircontrol.RecordV1{Identity: r.id, Sequence: 1, Selector: 2, Selected: &r.binding}
-			return r.openSelector("reopen", &r.selector, want, func(dir string, id paircontrol.IdentityV1) (*paircontrol.Store, error) {
+			return r.openSelector("reopen", &r.selector, paircontrol.RecordV1{Identity: r.id, Sequence: 1, Selector: 2, Selected: &r.binding}, func(dir string, id paircontrol.IdentityV1) (*paircontrol.Store, error) {
 				store, err := paircontrol.OpenV1(dir, id)
 				journalHeaderMust(t, errors.Join(err, store.CloseV1()))
 				return store, nil
@@ -973,8 +971,7 @@ func oiStaticRefusals(t *testing.T) {
 		w := oiNew(t, mdbx.StorageProfilePrunedV1)
 		w.in.Kind = consensus.OrdinaryPairReplayIntentV1
 		w.install(t.Context())
-		want := consensus.OrdinaryPairOutcomeV1{Truth: mdbx.CommitTruthOld, Index: -1, Route: consensus.OrdinaryPairReplayRouteV1}
-		obSame(t, "primary", w.rejected(OrdinaryInstallationOutcomeV1{Step: "pair", Pair: want}), nil)
+		obSame(t, "primary", w.rejected(OrdinaryInstallationOutcomeV1{Step: "pair", Pair: consensus.OrdinaryPairOutcomeV1{Truth: mdbx.CommitTruthOld, Index: -1, Route: consensus.OrdinaryPairReplayRouteV1}}), nil)
 		w.unused()
 	})
 }
@@ -1271,7 +1268,7 @@ func oiLaterSteps(t *testing.T) {
 		}, errOrdinaryBasisBound},
 		{"root before the reopening", "reopen", mode, errOrdinaryBasisRoot},
 		{"root before the transfer", "transfer", mode, errOrdinaryBasisRoot},
-		{"root at the release of the producer", "transfer", mode, errOrdinaryBasisRoot},
+		{"root at the release of the producer", "handoff", mode, errOrdinaryBasisRoot},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w := oiNew(t, mdbx.StorageProfilePrunedV1)
@@ -1280,14 +1277,15 @@ func oiLaterSteps(t *testing.T) {
 				want = c.change(r)
 				return step()
 			}}
-			if c.name == "root at the release of the producer" {
-				w.at, w.source.atRelease = nil, func() { want = c.change(w.r) }
+			if c.step == "handoff" {
+				w.source.atRelease = func() { want = c.change(w.r) }
 			}
 			w.runs()
 			oiRootError(t, w.out.Err, want, c.is)
 			w.refused(c.step, "", w.out.Err, oiAccepted)
-			cxEqual(t, "selection and fresh selector", []any{w.out.Selection, w.r.selector == nil}, []any{map[bool]*paircontrol.ResultV1{true: {Truth: paircontrol.NEWV1, Sequence: 1}}[slices.Index(oiLater, c.step) > 1], c.step != "transfer"})
-			w.entered(oiLater[:slices.Index(oiLater, c.step)+1]...)
+			reached := slices.Index(append(slices.Clone(oiLater), "handoff"), c.step)
+			cxEqual(t, "selection and fresh selector", []any{w.out.Selection, w.r.selector == nil}, []any{map[bool]*paircontrol.ResultV1{true: {Truth: paircontrol.NEWV1, Sequence: 1}}[reached > 1], reached < 4})
+			w.entered(oiLater[:min(reached+1, len(oiLater))]...)
 			if c.step == "close" {
 				journalHeaderMust(t, w.r.original.Close())
 			}

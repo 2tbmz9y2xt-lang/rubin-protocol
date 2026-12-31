@@ -253,10 +253,10 @@ func (r *ordinaryInstaller) run() bool {
 			return r.pair.Err
 		})
 	})
-	return r.pair.Result == consensus.OrdinaryPairAcceptedV1 && r.out.Step == "" && r.kept("transfer", r.host.checkRoot(), true)
+	return r.pair.Result == consensus.OrdinaryPairAcceptedV1 && r.out.Step == "" && r.kept("handoff", r.host.checkRoot(), true)
 }
 
-// establishHeaders publishes the received set on the header owner of the host or decides the refusal. A list whose capacity exceeds the allowance is refused first.
+// establishHeaders publishes the received set on the header owner of the host or decides the refusal. After the evidence it refuses a list whose capacity exceeds the allowance.
 func (r *ordinaryInstaller) establishHeaders(allowance uint64) bool {
 	in := r.initialHeaders()
 	if in.checkInitialEvidence148() == (HeaderContextDecision148V1{}) && uint64(cap(in.observation.received))*uint64(reflect.TypeFor[HeaderCandidateRecord148V1]().Size()) > allowance {
