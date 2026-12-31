@@ -990,29 +990,34 @@ func oiRefusing(t *testing.T) *mdbx.OperationReservationOwner {
 	return owner
 }
 
-// oiEstablishmentInput compares the input of the establishment with the original observation and its producer.
+// oiEstablishmentInput compares the input of the establishment with the original observation, also a superseded one, and its producer.
 func oiEstablishmentInput(t *testing.T) {
 	h := initSet()
-	w := oiNew(t, mdbx.StorageProfilePrunedV1, h.root, h.child)
-	w.drive(func(r *ordinaryInstaller) bool {
-		if !w.prepared(r) {
-			return false
-		}
-		in := r.initialHeaders()
-		if in.observation == nil || in.protection == nil {
-			t.Fatalf("missing observation or protection: %+v", in)
-		}
-		cxEqual(t, "producer binding", in.observation.producer == initialHeaderCurrency148(r), true)
-		cxEqual(t, "protection", []any{in.protection.owner == r.host.headers, in.protection.observation == in.observation}, []any{true, true})
-		cxEqual(t, "observation", []any{in.observation.source, in.observation.complete, len(in.observation.received), &in.observation.received[0] == &w.in.Headers.Received[0]}, []any{[32]byte{8}, true, 2, true})
-		cxEqual(t, "publication", []any{&in.genesis.Published[0] == &w.in.Genesis.Published[0], in.provenance, in.readErr}, []any{true, [32]byte{9}, nil})
-		current, err := in.observation.producer.CurrentV1(in.observation)
-		cxEqual(t, "answer", []any{current, err, w.source.handed == w.in.Headers, w.source.protected == w.in.Headers}, []any{true, nil, true, true})
-		cxEqual(t, "advance while protected", w.source.advance(nil), false)
-		r.release()
-		cxEqual(t, "advance after the release", w.source.advance(nil), true)
-		return false
-	})
+	for name, received := range map[string]initRecords{"received": {h.root, h.child}, "superseded empty": nil} {
+		t.Run(name, func(t *testing.T) {
+			w := oiNew(t, mdbx.StorageProfilePrunedV1, received...)
+			cxEqual(t, "advance to another set", received != nil || w.source.advance(initRecords{h.child}), true)
+			w.drive(func(r *ordinaryInstaller) bool {
+				if !w.prepared(r) {
+					return false
+				}
+				in := r.initialHeaders()
+				if in.observation == nil || in.protection == nil {
+					t.Fatalf("missing observation or protection: %+v", in)
+				}
+				cxEqual(t, "producer binding", in.observation.producer == initialHeaderCurrency148(r), true)
+				cxEqual(t, "protection", []any{in.protection.owner == r.host.headers, in.protection.observation == in.observation}, []any{true, true})
+				cxEqual(t, "observation", []any{in.observation.source, in.observation.complete, len(in.observation.received), unsafe.SliceData(in.observation.received) == unsafe.SliceData(received)}, []any{[32]byte{8}, true, len(received), true})
+				cxEqual(t, "publication", []any{&in.genesis.Published[0] == &w.in.Genesis.Published[0], in.provenance, in.readErr}, []any{true, [32]byte{9}, nil})
+				current, err := in.observation.producer.CurrentV1(in.observation)
+				cxEqual(t, "answer", []any{current, err, w.source.handed == w.in.Headers, w.source.protected == w.in.Headers}, []any{received != nil, nil, true, true})
+				cxEqual(t, "advance while protected", w.source.advance(nil), false)
+				r.release()
+				cxEqual(t, "advance after the release", w.source.advance(nil), true)
+				return false
+			})
+		})
+	}
 }
 
 // oiHeaders is one source state with its establishment decision. uses are protections, currency calls, inventories and guards.

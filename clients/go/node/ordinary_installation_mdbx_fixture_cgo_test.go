@@ -158,9 +158,10 @@ func (w *oiWorld) watched() *[]string {
 	w.source.atCurrency = func() { hold("currency", oiFunded, 0) }
 	w.source.atInventory = func() { hold("inventory", oiFunded, 0) }
 	w.source.atProtect = func() { hold("protection", oiFunded, 0) }
+	var released []any // compared after the run, so that a use without the producer fails first
 	w.source.atRelease = func() {
 		*reached = append(*reached, "release")
-		cxEqual(w.t, "guards, released guards and live bytes at the release", []any{hcInnerOf(w.r.host.headers).guards, w.source.unguarded, w.live()}, []any{uint64(0), 1, oiOwn})
+		released = []any{hcInnerOf(w.r.host.headers).guards, w.source.unguarded, w.live()}
 		obDenied(w.t, "release", w.r.host, w.r.host.headers, ordinaryBasisBusy)
 	}
 	w.around = func(r *ordinaryInstaller, run func()) {
@@ -173,6 +174,7 @@ func (w *oiWorld) watched() *[]string {
 		}, run)
 		journalHeaderMust(w.t, err)
 		cxEqual(w.t, "native writes", writes, 5)
+		cxEqual(w.t, "guards, released guards and live bytes at the release", released, []any{uint64(0), 1, oiOwn})
 	}
 	for _, name := range oiLater {
 		hook := w.at[name]
