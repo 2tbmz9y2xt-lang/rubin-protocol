@@ -301,6 +301,7 @@ func TestImageCompleteRefusalEligibility(t *testing.T) {
 }
 
 // testRefusalReadClasses judges the category of a failed read alone, for a control, a counter of the target and a header without and with its duty.
+// It does the same for the other controls and for a body and an evidence row without and with their duty.
 func testRefusalReadClasses(t *testing.T) {
 	const recovery, canonical, integrity, local, capacity = testOutcomeRecoveryArtifact, testOutcomeCanonicalArtifactRead, testOutcomeStoreIntegrity, testOutcomeLocalInvariant, testOutcomeStorageCapacity
 	hash := testHashByte(0x21)
@@ -332,6 +333,13 @@ func testRefusalReadClasses(t *testing.T) {
 			{"target_counter", imageHistoryRow{role: ImageSeedRoleCurrentV1, generation: 3, key: btMeta(0x10, 3)}, nil, tc.other},
 			{"header", imageHistoryRow{rank: 3, known: true, height: 1, hash: hash, key: hash[:]}, nil, tc.other},
 			{"owed_header", imageHistoryRow{rank: 3, known: true, height: 1, hash: hash, key: hash[:]}, owed, tc.owed},
+			{"schema", imageHistoryRow{key: []byte{0}}, nil, tc.control},
+			{"config", imageHistoryRow{key: []byte{1}}, nil, tc.control},
+			{"database", imageHistoryRow{key: []byte{3}}, nil, tc.control},
+			{"body", imageHistoryRow{rank: 4, known: true, height: 1, hash: hash, key: hash[:]}, nil, tc.other},
+			{"owed_body", imageHistoryRow{rank: 4, known: true, height: 1, hash: hash, key: hash[:]}, owed, tc.owed},
+			{"evidence", imageHistoryRow{key: append([]byte{0x12}, hash[:]...)}, nil, tc.other},
+			{"owed_evidence", imageHistoryRow{key: append([]byte{0x12}, hash[:]...)}, owed, tc.owed},
 		} {
 			t.Run(tc.name+"/"+at.name, func(t *testing.T) {
 				err := error(&mdbx.EngineError{Class: tc.class, Operation: "get", Code: 1})
@@ -339,6 +347,12 @@ func testRefusalReadClasses(t *testing.T) {
 					err = io.ErrUnexpectedEOF
 				}
 				retention := &ImageCompleteRetentionV1{Duties: ImageCompleteDutiesV1{Headers: at.duties}}
+				switch { // the list of the row
+				case at.row.rank == 4:
+					retention.Duties = ImageCompleteDutiesV1{Bodies: at.duties}
+				case len(at.row.key) == 33:
+					retention.Duties = ImageCompleteDutiesV1{Evidence: at.duties}
+				}
 				r := &imageCompleteRefusal{admission: &imageCompleteAdmission{request: ImageCompleteRequestV1{Retention: retention}}}
 				got := r.readCategory(err, at.row, at.row.convertible())
 				logicalMDBXAssert(t, got == at.want, "category = %q, want %q", got, at.want)
@@ -348,6 +362,7 @@ func testRefusalReadClasses(t *testing.T) {
 }
 
 // testRefusalBounds stops the plan at the poll after its fifth Get, that of the CURRENT counter and the ninth of the attempt, and at its record bound.
+// The history check stops at its second Get when the grant has one point read left.
 func testRefusalBounds(t *testing.T, stored *historyStored) {
 	stopped := func(row imageHistoryRow, kind imageHistoryRefusalKind) func(*testing.T, *refusalAttempt) {
 		return func(t *testing.T, a *refusalAttempt) {
@@ -367,6 +382,15 @@ func testRefusalBounds(t *testing.T, stored *historyStored) {
 			name: "record_bound", stored: stored, want: refusalWant{category: testOutcomeStorageCapacity}, then: refusalAccepted,
 			request:  func(request *ImageCompleteRequestV1) { request.RecordBound = 1_447 },
 			evidence: stopped(imageHistoryRow{}, "insufficient capacity"),
+		},
+		{
+			name: "short_grant", stored: stored, want: refusalWant{category: testOutcomeStorageCapacity}, then: refusalAccepted,
+			prepare: func(_ *testing.T, a *refusalAttempt) {
+				left := historyUniformBudget(1 << 20)
+				left.PointReads = 1
+				a.leave(left)
+			},
+			evidence: stopped(imageHistoryRow{key: []byte{1}}, "insufficient capacity"),
 		},
 	})
 }
