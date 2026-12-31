@@ -335,6 +335,8 @@ func TestImageCompleteRefusalFixture(t *testing.T) {
 		{"confirming_polls", testRefusalConfirmingPolls},
 		{"stopped_reads", testRefusalStoppedReads},
 		{"without_header", testRefusalWithoutHeader},
+		{"other_half", testRefusalOtherHalf},
+		{"comparison", testRefusalComparison},
 	} {
 		t.Run(group.name, func(t *testing.T) { group.run(t, stores) })
 	}
@@ -1191,4 +1193,100 @@ func testRefusalConfirmingPolls(t *testing.T, s refusalStores) {
 		read.prepare, read.want, read.headers, read.then = tc.prepare, tc.want, tc.headers, tc.then
 		checkRefusalReads(t, []refusalRead{read})
 	}
+}
+
+// refusalQuartet stores the four right index rows of height.
+func refusalQuartet(height uint64) refusalDamage {
+	return refusalAll(refusalIndex(2, refusalCurrent, height, nil), refusalIndex(2, refusalLag, height, nil), refusalIndex(7, refusalCurrent, height, nil), refusalIndex(7, refusalLag, height, nil))
+}
+
+// testRefusalOtherHalf damages LAG rows, a surplus ARCHIVE row, a PRUNED owner row and the header that a surplus row names.
+func testRefusalOtherHalf(t *testing.T, s refusalStores) {
+	counter, leaf, absent := refusalMeta(0x10, refusalLag), refusalFirstRow(t, s.pruned, 4, 8), testHashByte(0x99)
+	owner3 := func([]byte) []byte { return mdbx.CanonicalOwnerValue(3) }
+	named := s.pruned.world.facts[721]
+	other := named.RawHeader
+	other[140]++ // the nonce
+	checkRefusalReads(t, []refusalRead{
+		{refusalCase: refusalCase{
+			name: "lag_counter_of_3_bytes", stored: s.pruned, damage: refusalSeed(0, counter.key, make([]byte, 3)),
+			evidence: refusalNative(refusalAt(counter), "row width", "integrity", "nonlocalizable"), want: refusalConverts.closed(),
+		}},
+		{refusalCase: refusalCase{
+			name: "lag_leaf_of_31_bytes", stored: s.pruned, damage: refusalSeed(8, leaf.Key, make([]byte, 31)), want: refusalConverts.closed(),
+			evidence: refusalStream(ImageSeedWalkOriginNativeV1, refusalLag, ImageSeedWalkStreamNodeV1, outcomeExpectEngine(mdbx.EngineIntegrity, "prefix-page", -30793)),
+		}},
+		{headers: 721, refusalCase: refusalCase{
+			name: "archive_index_of_height_720_naming_no_header", stored: s.short, damage: refusalIndex(2, refusalCurrent, 720, refusalNames(absent)),
+			evidence: refusalNamedRow(720, absent), want: refusalIntegrity.at(refusalGet, refusalGet),
+		}},
+		{headers: 2, refusalCase: refusalCase{
+			name: "lag_work_of_height_1/with_header", stored: s.short, damage: refusalIndex(2, refusalLag, 1, refusalWork(3)),
+			evidence: refusalRow(2, refusalLag, 1, "index work"), want: refusalConverts.at(refusalHeader),
+		}},
+		{headers: 2, refusalCase: refusalCase{
+			name: "lag_work_of_height_1/without_header", stored: s.short, damage: refusalAll(refusalIndex(2, refusalLag, 1, refusalWork(3)), refusalDrop(3, 0, 1)),
+			evidence: refusalRow(2, refusalLag, 1, "index work"), want: refusalIntegrity.at(refusalGet),
+		}},
+		{headers: 3, refusalCase: refusalCase{
+			name: "pruned_owner_with_height_3/with_header", stored: s.pruned, damage: refusalAll(refusalQuartet(2), refusalIndex(7, refusalCurrent, 2, owner3), refusalStoreHeader(2, 2)),
+			evidence: refusalRow(7, refusalCurrent, 2, "owner height"), want: refusalConverts.at(refusalHeader),
+		}},
+		{headers: 3, refusalCase: refusalCase{
+			name: "pruned_owner_with_height_3/without_header", stored: s.pruned, damage: refusalAll(refusalQuartet(2), refusalIndex(7, refusalCurrent, 2, owner3)),
+			evidence: refusalRow(7, refusalCurrent, 2, "owner height"), want: refusalIntegrity.at(refusalGet),
+		}},
+		{headers: 722, refusalCase: refusalCase{
+			name: "surplus_index_naming_a_header_of_another_nonce", stored: s.pruned, damage: refusalAll(refusalIndex(2, refusalCurrent, 721, nil), refusalSeed(3, named.Hash[:], other[:])),
+			evidence: refusalNamedRow(721, named.Hash), want: refusalIntegrity.at(refusalGet, refusalHeader),
+		}},
+	})
+}
+
+// testRefusalComparison covers the mismatches of the count and the root, and further ends of the comparison: its own poll, a refused row before it and
+// a stored pin that the path disproves.
+func testRefusalComparison(t *testing.T, s refusalStores) {
+	current, checkpoint := refusalMeta(0x10, refusalCurrent), s.pruned.world.checkpoint
+	wrong, frontier := refusalIntegrity.by(outcomeExpectSameErr(errImageCompleteTargetWrong)), checkpoint.Frontier
+	frontier.LeafDigest[0] ^= 1
+	root, err := (&ImageFrontierV1{hasEntry: true, lastKey: *checkpoint.LastKey, leafDigest: frontier.LeafDigest, levels: frontier.Levels}).RootWithRightEdge(nil)
+	logicalMDBXAssert(t, err == nil && root != checkpoint.OriginalSourceIntent.Base.UTXORoot, "root of the changed frontier: %v", err)
+	stored := func(change func(*ImageCheckpointV1)) refusalDamage {
+		return func(t *testing.T, w *admissionWorld) {
+			t.Helper()
+			w.reseal(t, change)
+			w.authority = w.historyControl(t, 2)
+		}
+	}
+	closed := refusalWrongTarget().closed()
+	closed.recorded = true
+	pin := refusalStore(t, newCompleteSyntheticWorld(t, 0xd3, "pin_height"))
+	checkRefusalReads(t, []refusalRead{
+		{refusalCase: refusalCase{
+			name: "stored_count_of_7_entries", stored: s.pruned, damage: stored(func(cp *ImageCheckpointV1) { cp.EntryCount = 7 }),
+			request:  func(request *ImageCompleteRequestV1) { request.Input.TerminalSummary.EntryCount = 7 },
+			evidence: refusalSeedMismatch(refusalCurrent, 6, nil), want: refusalConverts.by(refusalMismatch(refusalCurrent, 6, nil)),
+		}},
+		{refusalCase: refusalCase{
+			name: "stored_root_of_other_entries", stored: s.pruned, evidence: refusalSeedMismatch(refusalCurrent, 8, nil), want: wrong,
+			damage: stored(func(cp *ImageCheckpointV1) { cp.Frontier, cp.OriginalSourceIntent.Base.UTXORoot = frontier, root }),
+			request: func(request *ImageCompleteRequestV1) {
+				request.Input.TerminalSummary.Frontier, request.Input.TerminalSummary.UTXORoot = frontier, root
+				request.Input.ExpectedOriginal.Intent.Base.UTXORoot = root
+			},
+		}},
+		{refusalCase: refusalCase{
+			name: "canceled_during_the_comparison", stored: s.pruned, damage: refusalAll(refusalRetarget, refusalDropControl(current)), request: refusalExpect21602,
+			prepare: refusalFails(100, 1, nil, func(a *refusalAttempt) { a.end(context.Canceled) }), evidence: refusalControl(current, refusalMissing),
+			want: refusalWant{category: testOutcomeLocalCanceled, cause: refusalStops("canceled", context.Canceled)}.at(historyBudget{HeaderLookups: 1, Work: 1}),
+		}},
+		{refusalCase: refusalCase{
+			name: "counter_of_3_bytes_and_target", stored: s.pruned, damage: refusalAll(refusalRetarget, refusalSeed(0, current.key, make([]byte, 3))), request: refusalExpect21602,
+			evidence: refusalNative(refusalAt(current), "row width", "integrity", "nonlocalizable"), want: closed,
+		}},
+		{refusalCase: refusalCase{
+			name: "stored_pin_of_another_block", stored: pin, damage: refusalDropControl(current), evidence: refusalControl(current, refusalMissing), want: wrong.at(refusalLookup),
+			request: func(request *ImageCompleteRequestV1) { request.Path.Context.PinBlockHash = pin.world.path.pinHash100 },
+		}},
+	})
 }
