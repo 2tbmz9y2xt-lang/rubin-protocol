@@ -22,8 +22,8 @@ const (
 )
 
 type (
-	// refusalAttempt is one UpdateImageV1 on world whose planner admits a request, binds the base, makes the merged calls in their order and decides
-	// their first refusal.
+	// refusalAttempt is one UpdateImageV1 on world whose planner admits a request, binds the base, makes the history check, the walk and the plan in this
+	// order and decides their first refusal.
 	refusalAttempt struct {
 		*completeRun
 		world   *admissionWorld
@@ -34,7 +34,7 @@ type (
 		spent   historyBudget // before the decision, after found
 		record  []any         // of the evidence before the decision, detached
 	}
-	// refusalWant is the required outcome of one attempt. An empty category requires that no merged call refused.
+	// refusalWant is the required outcome of one attempt. An empty category requires that the history check, the walk and the plan accept.
 	refusalWant struct {
 		category string
 		converts bool
@@ -227,7 +227,7 @@ func (tc *refusalCase) prepared(t *testing.T) *refusalAttempt {
 	return a
 }
 
-// check runs tc, compares the evidence after the end of its Reader and makes the next attempt on the same store.
+// check runs tc, compares the evidence after the end of its Reader and, when then is set, makes the next attempt on the same store.
 func (tc *refusalCase) check(t *testing.T) *refusalAttempt {
 	t.Helper()
 	a := tc.prepared(t)
@@ -297,6 +297,7 @@ func TestImageCompleteRefusalEligibility(t *testing.T) {
 	t.Run("source", func(t *testing.T) { testRefusalSource(t, pruned, archives) })
 	t.Run("bounds", func(t *testing.T) { testRefusalBounds(t, pruned) })
 	t.Run("read_classes", testRefusalReadClasses)
+	t.Run("refused_key_parts", testRefusalKeyParts)
 }
 
 // testRefusalReadClasses judges the category of a failed read alone, for a control, a counter of the target and a header without and with its duty.
@@ -435,7 +436,7 @@ func testRefusalOuterRecords(t *testing.T, ordinary, economy *historyStored) {
 	})
 }
 
-// testRefusalAlreadyComplete commits the merged plan and presents the same request again.
+// testRefusalAlreadyComplete commits the COMPLETE of the pair and presents the same request again.
 func testRefusalAlreadyComplete(t *testing.T, stored *historyStored) {
 	w := refusalWorld(t, stored)
 	r := newCompleteRun(w.historyTestWorld, uint64(completeBase720.records))
@@ -536,7 +537,7 @@ func testRefusalStoredHeights(t *testing.T) {
 	}
 }
 
-// refusalFails lets the at-th lookup of height fail with err after beside.
+// refusalFails runs beside in the at-th lookup of height and lets it return err. A nil err lets the lookup succeed.
 func refusalFails(height uint64, at int, err error, beside func(*refusalAttempt)) func(*testing.T, *refusalAttempt) {
 	return func(_ *testing.T, a *refusalAttempt) {
 		seen := 0
@@ -589,5 +590,32 @@ func testRefusalSource(t *testing.T, pruned *historyStored, archives map[uint64]
 				logicalMDBXAssert(t, a.spent.HeaderLookups == tc.lookups, "header lookups before the refusal = %d, want %d", a.spent.HeaderLookups, tc.lookups)
 			},
 		}})
+	}
+}
+
+// testRefusalKeyParts changes one part of the page refusal of a stored key at a time.
+func testRefusalKeyParts(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*mdbx.EngineError)
+		want   bool
+	}{
+		{"exact", func(*mdbx.EngineError) {}, true},
+		{"class", func(e *mdbx.EngineError) { e.Class = mdbx.EngineLocalInvariant }, false},
+		{"operation", func(e *mdbx.EngineError) { e.Operation = "get" }, false},
+		{"code", func(e *mdbx.EngineError) { e.Code = -30796 }, false},
+		{"diagnostic", func(e *mdbx.EngineError) { e.Diagnostic = "MDBX_CORRUPTED" }, false},
+		{"reopen", func(e *mdbx.EngineError) { e.ReopenRequired = false }, false},
+		{"cause", func(e *mdbx.EngineError) { e.Cause = errHistoryEffect }, false},
+		{"observation", func(e *mdbx.EngineError) { e.TreeObservation = &mdbx.TreeObservationV1{} }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine := &mdbx.EngineError{
+				Class: mdbx.EngineIntegrity, Operation: "prefix-page", Code: -30793,
+				Diagnostic: "stored key outside SchemaV2 prefix-page domain", ReopenRequired: true,
+			}
+			tc.change(engine)
+			logicalMDBXAssert(t, refusedImageTargetRow(engine) == tc.want, "refusal %+v is accepted: %t, want %t", *engine, !tc.want, tc.want)
+		})
 	}
 }

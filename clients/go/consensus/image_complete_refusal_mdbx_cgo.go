@@ -10,7 +10,7 @@ import (
 )
 
 // imageCompleteRefusal is the first refusal of the history check, the walk or the plan beside the facts of its attempt. It serves inside the planner of
-// that refusal. The base of target and every merged call used view as their source. The evidence stays as the refusing call returned it.
+// that refusal. The base of target was looked up through view, which is also the Source of input. The evidence stays as the refusing call returned it.
 type imageCompleteRefusal struct {
 	admission *imageCompleteAdmission
 	input     *ImageCompletePlanInputV1
@@ -58,7 +58,7 @@ func (r *imageCompleteRefusal) decide(ctx context.Context) imageCompleteDecision
 	return r.localize(ctx, cause)
 }
 
-// evidenceCategory categorizes a refusal by its evidence. It returns nothing for damage that only a row of a target generation shows.
+// evidenceCategory categorizes a refusal by its evidence. It returns nothing for a damaged row of a target generation, with a refused key or width only if it is convertible.
 func (r *imageCompleteRefusal) evidenceCategory(f *ImageCompleteHistoryFailureV1, err error) string {
 	switch {
 	case f.origin == imageHistoryNativeRead:
@@ -163,8 +163,8 @@ func (r *imageCompleteRefusal) required() (headers [][32]byte, reread bool) {
 	return nil, f.field == imageHistorySurplusRow && f.rank == 2
 }
 
-// confirm reads the required headers under the temporary reservation with polls against the start incarnation of the attempt. It returns no category once
-// each is authentic. An absent or different one makes the damage nonlocalizable.
+// confirm reads the required headers, if there are any, under the temporary reservation. A poll against the start incarnation of the attempt comes before
+// each read and after each one that did not fail. It returns no category once each is authentic. An absent or different one makes the damage nonlocalizable.
 func (r *imageCompleteRefusal) confirm(ctx context.Context) (category string, cause error) {
 	headers, reread := r.required()
 	if len(headers) == 0 && !reread {
