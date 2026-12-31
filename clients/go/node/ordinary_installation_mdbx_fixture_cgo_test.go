@@ -496,7 +496,7 @@ func oiNativeFaults(t *testing.T) {
 		{"commit UNKNOWN", mdbx.SelectedDamageCommitUnreadable, 0, authority, unknown, 3, true, mdbx.EngineCapacity, 28, "TERMINAL_PERSISTENCE(neither_or_unreadable)", true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			w := oiNew(t, mdbx.StorageProfilePrunedV1, initSet().root) // An ignored page error would leave this header unreached.
+			w := oiNew(t, mdbx.StorageProfilePrunedV1, map[bool]initRecords{true: {initSet().root}, false: {initSet().root, initSet().child}}[c.handed]...)
 			w.first = oiTerminal(t)
 			w.around = func(r *ordinaryInstaller, run func()) {
 				if c.scenario == 0 {
