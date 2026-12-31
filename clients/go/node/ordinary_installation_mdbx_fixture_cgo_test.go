@@ -59,12 +59,10 @@ func oiInstalled(t *testing.T) {
 				w.source.atCurrency = func() { atCurrency = w.live() }
 				w.source.atRelease = func() { atRelease = w.live() }
 				w.install(t.Context())
-				if w.installed == nil {
-					t.Fatalf("not installed: %+v", w.out)
-				}
+				w.succeeded()
 				stamp := oiFirstUse(t, w, profile)
 				cxEqual(t, "outcome", w.out, OrdinaryInstallationOutcomeV1{
-					Publication: HeaderCandidatePublication148V1{Changed: true, Version: 2, Added: hcHashes(received...), Retired: [][32]byte{}},
+					Publication: oiPublished(received...),
 					Pair:        oiAccepted, Selection: &paircontrol.ResultV1{Truth: paircontrol.NEWV1, Sequence: 1},
 				})
 				cxEqual(t, "live bytes at the currency call, at the release and on return", []uint64{atCurrency, atRelease, w.live()}, []uint64{oiFunded, oiOwn, 0})
@@ -178,9 +176,6 @@ func (w *oiWorld) watched() *[]string {
 		if hook == nil {
 			hook = func(_ *ordinaryInstaller, step func() bool) bool { return step() }
 		}
-		if w.at == nil {
-			w.at = map[string]oiHook{}
-		}
 		w.at[name] = func(r *ordinaryInstaller, step func() bool) bool {
 			hold(name, oiOwn, 1)
 			kept := hook(r, step)
@@ -213,14 +208,14 @@ func oiHeldPositions(t *testing.T) {
 				}
 				w.runs()
 				journalHeaderMust(t, fixtureErr)
-				if w.installed == nil || w.r.selector == w.r.original {
-					t.Fatalf("not installed: %+v", w.out)
-				}
+				w.succeeded()
+				cxEqual(t, "fresh selector", w.r.selector != w.r.original, true)
 				oiFirstUse(t, w, profile)
 				cxEqual(t, "positions", *reached, []string{"currency", "inventory", "protection", "inspect", "select", "close", "reopen", "transfer", "release"})
 				// The one read after the writer is that of the inspection.
 				cxEqual(t, "index pages, reads before, writers, commits and reads after", []uint64{evidence.OldPulls[2], evidence.BeginOld, evidence.BeginWrite, evidence.Commits, evidence.BeginRead}, []uint64{1, 1, 1, 1, 1})
-				cxEqual(t, "uses, releases, allowance and live bytes", []any{w.source.inventories, w.source.guards, w.source.unguarded, w.source.released, w.source.limits, w.live()}, []any{1, 1, 1, 1, []uint64{80_438_871}, uint64(0)})
+				cxEqual(t, "uses and releases", []int{w.source.inventories, w.source.guards, w.source.unguarded, w.source.released}, []int{1, 1, 1, 1})
+				cxEqual(t, "allowance and live bytes", []any{w.source.limits, w.live()}, []any{[]uint64{80_438_871}, uint64(0)})
 				hcInvExact(t, "first inventory", w.source.first, received, received, uint64(180*len(received)))
 				cxEqual(t, "version of the first inventory", w.source.first.Version, uint64(2))
 				oiClosed(t, w.r.original.store)
@@ -290,9 +285,7 @@ func oiCharges(t *testing.T) {
 				cxEqual(t, "live bytes at the census", census, obAggregate-c.left+c.census)
 				cxEqual(t, "currency calls and protections", []int{w.source.calls, w.source.protects, w.source.released}, []int{c.calls, c.calls, c.calls})
 				if c.settled {
-					if w.installed == nil {
-						t.Fatalf("not installed: %+v", w.out)
-					}
+					w.succeeded()
 					oiFirstUse(t, w, profile)
 					cxEqual(t, "writers and commits", []uint64{evidence.BeginOld, evidence.BeginWrite, evidence.Commits}, []uint64{1, 1, 1})
 					return
@@ -340,7 +333,10 @@ func oiRootBesideAbort(t *testing.T) {
 			w := oiNew(t, mdbx.StorageProfilePrunedV1)
 			w.first = oiTerminal(t)
 			var want error
-			w.source.atCurrency = func() { c.change(w.in.Root); want = w.r.host.checkRoot() }
+			w.source.atCurrency = func() {
+				c.change(w.in.Root)
+				want = w.r.host.checkRoot()
+			}
 			w.around = func(r *ordinaryInstaller, run func()) { oiEnding(t, r.host.selected, 9, run) }
 			w.runs()
 			oiRootError(t, w.out.Err, want, c.is)
@@ -394,7 +390,9 @@ func oiTerminal(t *testing.T) func(*ordinaryInstaller) {
 		err := r.host.selected.View(func(*mdbx.Reader) error { readers++; return nil })
 		obSame(t, "first View", err, r.out.Pair.Err)
 		record, err := r.original.store.ObserveV1()
-		cxEqual(t, "Readers, binding, selection and record", []any{readers, r.binding, r.out.Selection == nil, record, err}, []any{0, paircontrol.PairBindingV1{}, true, paircontrol.RecordV1{Identity: r.id, Selector: 1}, nil})
+		cxEqual(t, "Readers", readers, 0)
+		cxEqual(t, "binding and selection", []any{r.binding, r.out.Selection == nil}, []any{paircontrol.PairBindingV1{}, true})
+		cxEqual(t, "selector record", []any{record, err}, []any{paircontrol.RecordV1{Identity: r.id, Selector: 1}, nil})
 	}
 }
 
@@ -473,7 +471,7 @@ type oiFault struct {
 
 func oiNativeFaults(t *testing.T) {
 	const old, crossed, unknown = mdbx.CommitTruthOld, mdbx.CommitTruthNew, mdbx.CommitTruthUnknown
-	authority, generation := []byte{2}, []byte{0, 0, 0, 0, 0, 0, 0, 1}
+	h, authority, generation := initSet(), []byte{2}, []byte{0, 0, 0, 0, 0, 0, 0, 1}
 	for _, c := range []oiFault{
 		{"terminal page", mdbx.SelectedDamageStartupPullEIO, 2, generation, old, 1, false, mdbx.EngineIO, 5, oiRecovery, false},
 		{"drift before the write", 0, 0, []byte{3}, old, 1, true, mdbx.EngineStateMismatch, -30779, oiStale, false},
@@ -484,7 +482,11 @@ func oiNativeFaults(t *testing.T) {
 		{"commit UNKNOWN", mdbx.SelectedDamageCommitUnreadable, 0, authority, unknown, 3, true, mdbx.EngineCapacity, 28, "TERMINAL_PERSISTENCE(neither_or_unreadable)", true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			w := oiNew(t, mdbx.StorageProfilePrunedV1, map[bool]initRecords{true: {initSet().root}, false: {initSet().root, initSet().child}}[c.handed]...)
+			received := initRecords{h.root}
+			if !c.handed { // An ignored page error would then reach the child as the target.
+				received = append(received, h.child)
+			}
+			w := oiNew(t, mdbx.StorageProfilePrunedV1, received...)
 			w.first = oiTerminal(t)
 			w.around = func(r *ordinaryInstaller, run func()) {
 				if c.scenario == 0 {
@@ -583,11 +585,11 @@ func oiCombined(t *testing.T, c oiCombination, mode uint32, foreign error) {
 		oiPeers(t, w.in.Reservations, c.left, func() { oiEnding(t, r.host.selected, mode, func() { w.aborted(r, run) }) })
 	}
 	w.runs()
-	want := map[uint32]string{0: c.result, 9: c.consumed, 10: oiInvariant}[mode]
 	cxEqual(t, "decision", w.out.Decision, c.decision)
-	native, primary := w.out.Pair.Err, w.out.Pair.Err
+	want, native, primary := c.result, w.out.Pair.Err, w.out.Pair.Err
 	switch mode {
 	case 9:
+		want = c.consumed
 		joined, ok := any(native).(interface{ Unwrap() []error })
 		if !ok || len(joined.Unwrap()) != 2 {
 			t.Fatalf("refusal and abort %v, want two ordered causes", native)
@@ -595,6 +597,7 @@ func oiCombined(t *testing.T, c oiCombination, mode uint32, foreign error) {
 		oiEngine(t, joined.Unwrap()[1], mdbx.EngineIO, 5, nil)
 		primary = joined.Unwrap()[0]
 	case 10:
+		want = oiInvariant
 		engine, ok := any(native).(*mdbx.EngineError)
 		if !ok || engine.Class != mdbx.EngineLocalInvariant || engine.Code != -30416 || engine.Cause == nil {
 			t.Fatalf("retained abort %v", native)
@@ -661,16 +664,22 @@ func oiUnwound(t *testing.T, at, exit string, owners bool) {
 		}
 	})
 	obExitResult(t, exit, returned, recovered, 0, nil, sentinel)
-	cxEqual(t, "producer, live bytes and installation", []any{w.source.protects, w.source.calls, w.source.released, w.source.held, w.live(), w.installed == nil}, []any{1, 1, 1, 0, uint64(0), true})
+	cxEqual(t, "producer", []int{w.source.protects, w.source.calls, w.source.released, w.source.held}, []int{1, 1, 1, 0})
+	cxEqual(t, "live bytes and installation", []any{w.live(), w.installed == nil}, []any{uint64(0), true})
 	w.free("after the unwind")
 	w.again()
 	if !owners {
 		return
 	}
 	obSame(t, "native read at the release", ended, nil)
-	inner, later := hcInnerOf(w.r.host.headers), at != "currency"
-	cxEqual(t, "guards at the exit and after it, inventories, publication and first admission", []any{guards, inner.guards, w.source.unguarded, w.source.inventories, inner.established, inner.version, w.denied, w.entries},
-		[]any{[]uint64{map[string]uint64{"selection": 1}[at]}, uint64(0), map[bool]int{true: 1}[later], map[bool]int{true: 1}[later], later, map[bool]uint64{false: 1, true: 2}[later], ordinaryBasisUnavailable, 0})
+	inner := hcInnerOf(w.r.host.headers)
+	want := map[string][]any{
+		"currency":  {[]uint64{0}, 0, 0, false, uint64(1)},
+		"selection": {[]uint64{1}, 1, 1, true, uint64(2)},
+		"release":   {[]uint64{0}, 1, 1, true, uint64(2)},
+	}
+	cxEqual(t, "guards at the exit, released guards, inventories and publication", []any{guards, w.source.unguarded, w.source.inventories, inner.established, inner.version}, want[at])
+	cxEqual(t, "guards after the exit and first admission", []any{inner.guards, w.denied, w.entries}, []any{uint64(0), ordinaryBasisUnavailable, 0})
 	obSame(t, "cleanup", w.out.Cleanup, nil)
 	oiPolicyClosed(t, w)
 	cxEqual(t, "open database", w.r.host.selected.IsOpenV1(), false)
@@ -778,16 +787,18 @@ func oiOtherStamp(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			w := oiNew(t, mdbx.StorageProfilePrunedV1)
 			var closer *obCloser
-			var observed uint64
+			var observed, chosen uint64
 			w.at = map[string]oiHook{
 				"select": func(r *ordinaryInstaller, _ func() bool) bool {
 					sample, err := r.host.selected.Inspect()
 					journalHeaderMust(t, err)
 					observed = sample.RecentTxnID
 					other := r.binding
-					if other.AuthoritySequence = 5; observed == 5 {
+					other.AuthoritySequence = 5
+					if observed == 5 {
 						other.AuthoritySequence = 6
 					}
+					chosen = other.AuthoritySequence
 					return r.selectionKept(r.original.store.SelectFirstV1(t.Context(), r.id, other))
 				},
 				"reopen": func(r *ordinaryInstaller, step func() bool) bool {
@@ -798,7 +809,7 @@ func oiOtherStamp(t *testing.T) {
 					cxEqual(t, "last registered Store", r.host.stores[len(r.host.stores)-1] == io.Closer(r.selector) && len(r.host.stores) == 3, true)
 					record, err := r.selector.store.ObserveV1()
 					journalHeaderMust(t, err)
-					cxEqual(t, "observed and required stamp", []uint64{record.Selected.AuthoritySequence, r.binding.AuthoritySequence}, []uint64{map[bool]uint64{true: 6, false: 5}[observed == 5], observed})
+					cxEqual(t, "observed and required stamp", []uint64{record.Selected.AuthoritySequence, r.binding.AuthoritySequence}, []uint64{chosen, observed})
 					if failure != nil {
 						closer = oiFailClose(r, r.selector, failure)
 					}
@@ -864,9 +875,7 @@ func oiInterruptedSteps(t *testing.T) {
 func oiIdleOwner(t *testing.T) {
 	w := oiNew(t, mdbx.StorageProfilePrunedV1)
 	w.install(t.Context())
-	if w.installed == nil {
-		t.Fatalf("not installed: %+v", w.out)
-	}
+	w.succeeded()
 	host := w.installed.host
 	obDenied(t, "another header owner", host, oiOther(t, w), ordinaryBasisWrongOrigin)
 	oiFirstUse(t, w, mdbx.StorageProfilePrunedV1)

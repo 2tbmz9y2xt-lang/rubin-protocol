@@ -66,9 +66,7 @@ func (s *oiSource) ProtectV1(o *OrdinaryHeaders148V1) (*OrdinaryHeaders148V1, fu
 	s.held++
 	release := func() {
 		s.held, s.released = s.held-1, s.released+1
-		if s.atRelease != nil {
-			s.atRelease()
-		}
+		s.atRelease()
 	}
 	if s.other != nil {
 		return s.other, release
@@ -78,9 +76,7 @@ func (s *oiSource) ProtectV1(o *OrdinaryHeaders148V1) (*OrdinaryHeaders148V1, fu
 
 func (s *oiSource) CurrentV1(o *OrdinaryHeaders148V1) (bool, error) {
 	s.calls, s.handed = s.calls+1, o
-	if s.atCurrency != nil {
-		s.atCurrency()
-	}
+	s.atCurrency()
 	if s.answer != nil {
 		return s.answer()
 	}
@@ -108,9 +104,7 @@ type oiView struct {
 func (v *oiView) Inventory148V1(limit uint64) consensus.HeaderCandidateInventory148V1 {
 	v.source.inventories++
 	v.source.limits = append(v.source.limits, limit)
-	if v.source.atInventory != nil {
-		v.source.atInventory()
-	}
+	v.source.atInventory()
 	inv := v.HeaderCandidateOwner148V1.Inventory148V1(limit)
 	v.source.first = inv
 	v.source.first.Tips, v.source.first.Headers = slices.Clone(inv.Tips), slices.Clone(inv.Headers)
@@ -122,9 +116,7 @@ func (v *oiView) Inventory148V1(limit uint64) consensus.HeaderCandidateInventory
 
 func (v *oiView) ProtectV1(version uint64) (bool, func()) {
 	v.source.guards++
-	if v.source.atProtect != nil {
-		v.source.atProtect()
-	}
+	v.source.atProtect()
 	current, release := v.HeaderCandidateOwner148V1.ProtectV1(version)
 	return current, func() { v.source.unguarded++; release() }
 }
@@ -156,7 +148,16 @@ func oiNew(t *testing.T, profile mdbx.StorageProfileV1, received ...HeaderCandid
 	t.Helper()
 	parent := filepath.Join(t.TempDir(), "parent")
 	journalHeaderMust(t, os.Mkdir(parent, 0o700))
-	w := &oiWorld{t: t, ctx: t.Context(), around: func(_ *ordinaryInstaller, run func()) { run() }, source: &oiSource{id: [32]byte{8}, complete: true, received: received, revision: 1}}
+	nothing := func() {}
+	source := &oiSource{
+		id: [32]byte{8}, complete: true, received: received, revision: 1,
+		atCurrency: nothing, atRelease: nothing, atInventory: nothing, atProtect: nothing,
+	}
+	w := &oiWorld{
+		t: t, ctx: t.Context(), source: source, at: map[string]oiHook{},
+		first:  func(*ordinaryInstaller) {},
+		around: func(_ *ordinaryInstaller, run func()) { run() },
+	}
 	owner, err := mdbx.NewOperationReservationOwner(obAggregate)
 	journalHeaderMust(t, err)
 	w.in = OrdinaryInstallationRequestV1{
@@ -193,9 +194,7 @@ func (w *oiWorld) drive(work func(*ordinaryInstaller) bool) {
 	defer func() {
 		if !r.settled {
 			w.denied, _ = r.host.admit(r.host.headers, obCount(&w.entries))
-			if w.first != nil {
-				w.first(r)
-			}
+			w.first(r)
 		}
 		w.installed, w.out = r.finish()
 	}()
@@ -236,6 +235,11 @@ func (w *oiWorld) runs() {
 
 var oiAccepted = consensus.OrdinaryPairOutcomeV1{Truth: mdbx.CommitTruthNew, Stage: 3, Index: -1, Handed: true, Result: "ACCEPTED"}
 
+// oiPublished is the first publication of the given records.
+func oiPublished(received ...HeaderCandidateRecord148V1) HeaderCandidatePublication148V1 {
+	return HeaderCandidatePublication148V1{Changed: true, Version: 2, Added: hcHashes(received...), Retired: [][32]byte{}}
+}
+
 // oiOld is a refusal of the native owner before a write. The positive route names the child of the genesis as its target.
 func oiOld(handed bool, result, route string) consensus.OrdinaryPairOutcomeV1 {
 	pair := consensus.OrdinaryPairOutcomeV1{Truth: mdbx.CommitTruthOld, Stage: 1, Index: -1, Handed: handed, Result: result, Route: route}
@@ -244,6 +248,14 @@ func oiOld(handed bool, result, route string) consensus.OrdinaryPairOutcomeV1 {
 		pair.Target = mdbx.RecoveryTargetV1{ChainID: decodeHexToBytes32(initChain), GenesisHash: h.genesis, TipHash: h.child.Hash, TipHeight: 1, CumulativeChainwork: [40]byte{39: 2}}
 	}
 	return pair
+}
+
+// succeeded requires an installation.
+func (w *oiWorld) succeeded() {
+	w.t.Helper()
+	if w.installed == nil {
+		w.t.Fatalf("not installed: %+v", w.out)
+	}
 }
 
 // refused requires the failed step with its token and exact error, the native tuple without its error, no installation, the refused
@@ -269,7 +281,7 @@ func (w *oiWorld) refused(step, result string, err error, pair consensus.Ordinar
 		w.unused()
 	}
 	if pair == oiAccepted {
-		cxEqual(w.t, "decision and publication", []any{w.out.Decision, w.out.Publication}, []any{HeaderContextDecision148V1{}, HeaderCandidatePublication148V1{Changed: true, Version: 2, Added: hcHashes(w.in.Headers.Received...), Retired: [][32]byte{}}})
+		cxEqual(w.t, "decision and publication", []any{w.out.Decision, w.out.Publication}, []any{HeaderContextDecision148V1{}, oiPublished(w.in.Headers.Received...)})
 		obSame(w.t, "native error beside the clean commit", w.out.Pair.Err, nil)
 		cxEqual(w.t, "producer after the clean commit", []int{w.source.released, w.source.held}, []int{1, 0})
 	}
@@ -490,9 +502,7 @@ func oiInvalidRequests(t *testing.T) {
 			cxEqual(t, "created names", []any{len(left), err}, []any{0, nil})
 			w.in = valid
 			w.install(t.Context())
-			if w.installed == nil {
-				t.Fatalf("corrected request: %+v", w.out)
-			}
+			w.succeeded()
 		})
 	}
 }
@@ -523,9 +533,7 @@ func oiDirectoryModes(t *testing.T) {
 		old := syscall.Umask(0o100)
 		w.install(t.Context())
 		syscall.Umask(old)
-		if w.installed == nil {
-			t.Fatalf("not installed: %+v", w.out)
-		}
+		w.succeeded()
 	})
 	if root == "" {
 		return
@@ -600,7 +608,8 @@ func oiRefusedOwners(t *testing.T) {
 		w := oiNew(t, mdbx.StorageProfilePrunedV1)
 		cxEqual(t, "advance", w.source.advance(initRecords{initSet().child}), true)
 		w.install(t.Context())
-		obSame(t, "primary", w.rejected(OrdinaryInstallationOutcomeV1{Step: "pair", Result: oiStale, Pair: oiOld(false, oiStale, ""), Decision: HeaderContextDecision148V1{Outcome: HeaderContextStale148V1}}), nil)
+		stale := HeaderContextDecision148V1{Outcome: HeaderContextStale148V1}
+		obSame(t, "primary", w.rejected(OrdinaryInstallationOutcomeV1{Step: "pair", Result: oiStale, Pair: oiOld(false, oiStale, ""), Decision: stale}), nil)
 	})
 	t.Run("canceled context", func(t *testing.T) {
 		w := oiNew(t, mdbx.StorageProfilePrunedV1)
@@ -608,8 +617,7 @@ func oiRefusedOwners(t *testing.T) {
 		defer cancel()
 		w.source.atCurrency = cancel
 		w.install(ctx)
-		published := HeaderCandidatePublication148V1{Changed: true, Version: 2, Added: hcHashes(), Retired: [][32]byte{}}
-		oiCanceled(t, w.rejected(OrdinaryInstallationOutcomeV1{Step: "select", Pair: oiAccepted, Publication: published, Selection: &paircontrol.ResultV1{}}))
+		oiCanceled(t, w.rejected(OrdinaryInstallationOutcomeV1{Step: "select", Pair: oiAccepted, Publication: oiPublished(), Selection: &paircontrol.ResultV1{}}))
 	})
 }
 
@@ -764,14 +772,11 @@ func oiFirstStates(t *testing.T) {
 	w.refused("policy view", "", unread, consensus.OrdinaryPairOutcomeV1{})
 }
 
-// oiLeaves is one constructor failure with its ordered causes.
+// oiLeaves is one selector failure with its ordered causes.
 func oiLeaves(operation, code string, causes ...string) error {
 	leaves := make([]error, 0, len(causes))
 	for _, cause := range causes {
 		leaves = append(leaves, errors.New(cause))
-	}
-	if operation == "" {
-		return errors.Join(append([]error{policycontrol.ErrRefused}, leaves...)...)
 	}
 	return &paircontrol.ErrorV1{Operation: operation, Code: code, Cause: errors.Join(leaves...)}
 }
@@ -800,7 +805,7 @@ func oiOrdered(t *testing.T, got error, causes ...string) {
 // oiConstructorFailures hands errors without a Store to the real results of the three constructors.
 func oiConstructorFailures(t *testing.T) {
 	t.Run("policy", func(t *testing.T) {
-		failure := oiLeaves("", "", "failed release")
+		failure := errors.Join(policycontrol.ErrRefused, errors.New("failed release"))
 		w := oiNew(t, mdbx.StorageProfilePrunedV1)
 		w.drive(func(r *ordinaryInstaller) bool {
 			kept := r.kept("policy", r.host.openPolicy(func() (*policycontrol.Store, error) { return nil, failure }), true)
@@ -814,13 +819,18 @@ func oiConstructorFailures(t *testing.T) {
 	for _, c := range []struct {
 		code   string
 		leaves []string
-	}{{"unresolved", []string{"write", "close", "release"}}, {"postcommit_new", []string{"close", "release"}}, {"busy", nil}} {
+	}{
+		{"unresolved", []string{"write", "close", "release"}},
+		{"postcommit_new", []string{"close", "release"}},
+		{"busy", nil},
+	} {
 		t.Run("selector "+c.code, func(t *testing.T) {
 			w := oiNew(t, mdbx.StorageProfilePrunedV1)
 			failure, calls := oiLeaves("create", c.code, c.leaves...), 0
 			w.drive(func(r *ordinaryInstaller) bool {
 				oiPolicy(t, r)
-				opened := r.openSelector("selector", &r.original, paircontrol.RecordV1{Identity: r.id, Selector: 1}, func(dir string, id paircontrol.IdentityV1) (*paircontrol.Store, error) {
+				first := paircontrol.RecordV1{Identity: r.id, Selector: 1}
+				opened := r.openSelector("selector", &r.original, first, func(dir string, id paircontrol.IdentityV1) (*paircontrol.Store, error) {
 					calls++
 					if c.leaves == nil { // The real constructor meets a held directory.
 						journalHeaderMust(t, os.Mkdir(dir, 0o700))
@@ -863,13 +873,15 @@ func oiReopenFailures(t *testing.T) {
 	for _, code := range []string{"unreadable", "missing"} {
 		t.Run(code, func(t *testing.T) {
 			w := oiNew(t, mdbx.StorageProfilePrunedV1)
-			failure, calls := oiLeaves("open", code, "read", "close", "release"), 0
+			causes, calls := []string{"read", "close", "release"}, 0
+			failure := oiLeaves("open", code, causes...)
 			empty := t.TempDir()
 			journalHeaderMust(t, os.Chmod(empty, 0o700))
 			w.at = map[string]oiHook{"reopen": func(r *ordinaryInstaller, _ func() bool) bool {
 				opened := r.openSelector("reopen", &r.selector, paircontrol.RecordV1{Identity: r.id}, func(_ string, id paircontrol.IdentityV1) (*paircontrol.Store, error) {
 					calls++
-					if code == "missing" {
+					if code == "missing" { // Its causes are those of the file system.
+						causes = nil
 						var store *paircontrol.Store
 						store, failure = paircontrol.OpenV1(empty, id)
 						return store, failure
@@ -881,7 +893,7 @@ func oiReopenFailures(t *testing.T) {
 			}}
 			w.runs()
 			w.refused("reopen", "", failure, oiAccepted)
-			oiSameLeaves(t, w.out.Err, "open", code, map[string][]string{"unreadable": {"read", "close", "release"}}[code]...)
+			oiSameLeaves(t, w.out.Err, "open", code, causes...)
 			cxEqual(t, "missing file", errors.Is(w.out.Err, fs.ErrNotExist), code == "missing")
 			w.entered("inspect", "select", "close", "reopen")
 			w.disposed()
@@ -962,9 +974,7 @@ func oiStaticRefusals(t *testing.T) {
 		w := oiNew(t, mdbx.StorageProfilePrunedV1)
 		w.drive(func(r *ordinaryInstaller) bool {
 			headers := r.host.headers
-			if !r.prepare() {
-				t.Fatalf("preparation: %+v", r.out)
-			}
+			cxEqual(t, "preparation", r.prepare(), true)
 			r.host.headers = nil
 			defer func() { r.host.headers = headers }()
 			return r.dispatch(t.Context())
@@ -994,10 +1004,11 @@ func oiRefusing(t *testing.T) *mdbx.OperationReservationOwner {
 
 // oiEstablishmentInput compares the input of the establishment with the original observation, also a superseded one, and its producer.
 func oiEstablishmentInput(t *testing.T) {
-	for name, received := range map[string]initRecords{"received": {initSet().root, initSet().child}, "superseded empty": nil} {
+	h := initSet()
+	for name, received := range map[string]initRecords{"received": {h.root, h.child}, "superseded empty": nil} {
 		t.Run(name, func(t *testing.T) {
 			w := oiNew(t, mdbx.StorageProfilePrunedV1, received...)
-			cxEqual(t, "advance to another set", received != nil || w.source.advance(initRecords{initSet().child}), true)
+			cxEqual(t, "advance to another set", received != nil || w.source.advance(initRecords{h.child}), true)
 			w.drive(func(r *ordinaryInstaller) bool {
 				if !w.prepared(r) {
 					return false
@@ -1008,7 +1019,8 @@ func oiEstablishmentInput(t *testing.T) {
 				}
 				cxEqual(t, "producer binding", in.observation.producer == initialHeaderCurrency148(r), true)
 				cxEqual(t, "protection", []any{in.protection.owner == r.host.headers, in.protection.observation == in.observation}, []any{true, true})
-				cxEqual(t, "observation", []any{in.observation.source, in.observation.complete, len(in.observation.received), unsafe.SliceData(in.observation.received) == unsafe.SliceData(received)}, []any{[32]byte{8}, true, len(received), true})
+				cxEqual(t, "observation", []any{in.observation.source, in.observation.complete}, []any{[32]byte{8}, true})
+				cxEqual(t, "received list", []any{len(in.observation.received), unsafe.SliceData(in.observation.received) == unsafe.SliceData(received)}, []any{len(received), true})
 				cxEqual(t, "publication", []any{&in.genesis.Published[0] == &w.in.Genesis.Published[0], in.provenance, in.readErr}, []any{true, [32]byte{9}, nil})
 				current, err := in.observation.producer.CurrentV1(in.observation)
 				cxEqual(t, "answer", []any{current, err, w.source.handed == w.in.Headers, w.source.protected == w.in.Headers}, []any{received != nil, nil, true, true})
@@ -1082,9 +1094,7 @@ func oiRefusedHeaders(t *testing.T) {
 	w.in.Candidates.MaxSnapshotBytes = 180
 	oiRoom(w, 2)
 	w.runs()
-	if w.installed == nil {
-		t.Fatalf("inventory of 180 bytes: %+v", w.out)
-	}
+	w.succeeded()
 	cxEqual(t, "inventory at its allowance", []any{w.source.first.Status, w.source.first.Version, w.source.first.Bytes}, []any{consensus.HeaderCandidateCompleteV1, uint64(2), uint64(180)})
 }
 
@@ -1101,7 +1111,8 @@ func oiSubstitute(w *oiWorld) {
 	w.in.Genesis.ChainID = sha3.Sum256(append([]byte("RUBIN-GENESIS-v1"), block...))
 }
 
-// oiRefusedSet requires the complete decision beside its result, then no effect on the Store, the selector or the root.
+// oiRefusedSet requires the complete decision beside its result, then no effect on the Store, the selector or the root. A set with a
+// reached target is published with its complete inventory.
 func oiRefusedSet(t *testing.T, profile mdbx.StorageProfileV1, c oiHeaders) {
 	w := oiNew(t, profile, c.set(initSet())...)
 	c.change(w)
@@ -1120,6 +1131,11 @@ func oiRefusedSet(t *testing.T, profile mdbx.StorageProfileV1, c oiHeaders) {
 		if c.result == oiCapacity && established && c.uses[3] == 0 && (inv.Status != consensus.HeaderCandidateCapacityRefusedV1 || inv.Version != 2 || inv.Tips != nil || inv.Headers != nil) {
 			t.Fatalf("header owner above its allowance: %+v", inv)
 		}
+		if c.route == consensus.OrdinaryPairPositiveTargetV1 { // One tip hash of 32 bytes and headers of 148 bytes.
+			received := c.set(initSet())
+			cxEqual(t, "inventory version", inv.Version, uint64(2))
+			hcInvExact(t, "inventory", inv, received[len(received)-1:], received, uint64(32+148*len(received)))
+		}
 	}
 	w.runs()
 	got := w.out.Decision
@@ -1132,7 +1148,7 @@ func oiRefusedSet(t *testing.T, profile mdbx.StorageProfileV1, c oiHeaders) {
 	}
 	var published HeaderCandidatePublication148V1
 	if established {
-		published = HeaderCandidatePublication148V1{Changed: true, Version: 2, Added: hcHashes(c.set(initSet())...), Retired: [][32]byte{}}
+		published = oiPublished(c.set(initSet())...)
 	}
 	cxEqual(t, "publication", w.out.Publication, published)
 	w.refused("pair", c.result, nil, oiOld(false, c.result, c.route))
@@ -1148,40 +1164,19 @@ func oiRefusedSet(t *testing.T, profile mdbx.StorageProfileV1, c oiHeaders) {
 // oiOtherSets routes a set of another shape before its publication and a child of the genesis after it.
 func oiOtherSets(t *testing.T) {
 	routed := HeaderContextDecision148V1{Outcome: HeaderContextNoneligible148V1}
+	const full, positive = consensus.OrdinaryPairFullSelectionV1, consensus.OrdinaryPairPositiveTargetV1
 	for _, profile := range []mdbx.StorageProfileV1{mdbx.StorageProfilePrunedV1, mdbx.StorageProfileArchiveV1} {
 		for _, c := range []oiHeaders{
-			{name: "chain", set: func(h *initHeaders) initRecords { return append(make(initRecords, 0, 8), h.root, h.child, h.grand) }},
-			{name: "chain above the genesis", set: func(h *initHeaders) initRecords { return initRecords{h.child, h.grand} }},
-			{name: "siblings", set: func(h *initHeaders) initRecords { return initRecords{h.child, h.sib} }},
+			{name: "chain", set: func(h *initHeaders) initRecords { return append(make(initRecords, 0, 8), h.root, h.child, h.grand) }, decision: routed, route: full, uses: [4]int{1, 1}},
+			{name: "chain above the genesis", set: func(h *initHeaders) initRecords { return initRecords{h.child, h.grand} }, decision: routed, route: full, uses: [4]int{1, 1}},
+			{name: "siblings", set: func(h *initHeaders) initRecords { return initRecords{h.child, h.sib} }, decision: routed, route: full, uses: [4]int{1, 1}},
+			{name: "child", set: func(h *initHeaders) initRecords { return append(make(initRecords, 0, 295_731), h.child) }, route: positive, uses: [4]int{1, 1, 1, 1}},
+			{name: "genesis and child", set: func(h *initHeaders) initRecords { return initRecords{h.root, h.child} }, route: positive, uses: [4]int{1, 1, 1, 1}},
 		} {
-			c.change, c.decision, c.route, c.uses = func(*oiWorld) {}, routed, consensus.OrdinaryPairFullSelectionV1, [4]int{1, 1}
+			c.change = func(*oiWorld) {}
 			t.Run(fmt.Sprintf("%s %d", c.name, profile), func(t *testing.T) { oiRefusedSet(t, profile, c) })
 		}
-		for name, genesis := range map[string]bool{"child": false, "genesis and child": true} {
-			t.Run(fmt.Sprintf("%s %d", name, profile), func(t *testing.T) { oiPositive(t, profile, genesis) })
-		}
 	}
-}
-
-// oiPositive requires the publication and the complete inventory of the received records, then the reached target alone.
-func oiPositive(t *testing.T, profile mdbx.StorageProfileV1, genesis bool) {
-	h := initSet()
-	received, payload := append(make(initRecords, 0, 295_731), h.child), uint64(180)
-	if genesis {
-		received, payload = initRecords{h.root, h.child}, 328
-	}
-	w := oiNew(t, profile, received...)
-	w.first = func(r *ordinaryInstaller) {
-		oiUntouched(t, false)(r)
-		inv := r.host.headers.Inventory148V1(4096)
-		cxEqual(t, "inventory version", inv.Version, uint64(2))
-		hcInvExact(t, "inventory", inv, received[len(received)-1:], received, payload)
-	}
-	w.runs()
-	w.refused("pair", "", nil, oiOld(false, "", consensus.OrdinaryPairPositiveTargetV1))
-	cxEqual(t, "decision and publication", []any{w.out.Decision, w.out.Publication}, []any{HeaderContextDecision148V1{}, HeaderCandidatePublication148V1{Changed: true, Version: 2, Added: hcHashes(received...), Retired: [][32]byte{}}})
-	cxEqual(t, "uses", [4]int{w.source.protects, w.source.calls, w.source.inventories, w.source.guards}, [4]int{1, 1, 1, 1})
-	w.disposed()
 }
 
 // oiLaterVersion publishes another source right before the header guard is taken.
@@ -1325,12 +1320,11 @@ func oiChangedVariable(t *testing.T) {
 	}
 	w.install(t.Context())
 	w.in = valid
-	if w.installed == nil {
-		t.Fatalf("not installed: %+v", w.out)
-	}
+	w.succeeded()
 	record, err := w.installed.selector.store.ObserveV1()
 	journalHeaderMust(t, err)
-	cxEqual(t, "selected database and identity", []any{record.Selected.Database.DatabaseID, record.Identity.ChainID, record.Identity.GenesisHash}, []any{valid.DatabaseID, valid.Genesis.ChainID, valid.Genesis.GenesisHash})
+	cxEqual(t, "selected database", record.Selected.Database.DatabaseID, valid.DatabaseID)
+	cxEqual(t, "selected identity", []any{record.Identity.ChainID, record.Identity.GenesisHash}, []any{valid.Genesis.ChainID, valid.Genesis.GenesisHash})
 	journalHeaderMust(t, w.installed.host.selected.View(func(r *mdbx.Reader) error {
 		root, present, err := r.ReadTreeRootBindingV1(1)
 		cxEqual(t, "stored identity", []any{present, root.DatabaseID, root.ChainID, root.GenesisHash}, []any{true, valid.DatabaseID, valid.Genesis.ChainID, valid.Genesis.GenesisHash})
@@ -1345,7 +1339,8 @@ func oiSelectorBesideError(t *testing.T) {
 	var store *paircontrol.Store
 	w.drive(func(r *ordinaryInstaller) bool {
 		oiPolicy(t, r)
-		opened := r.openSelector("selector", &r.original, paircontrol.RecordV1{Identity: r.id, Selector: 1}, func(dir string, id paircontrol.IdentityV1) (*paircontrol.Store, error) {
+		first := paircontrol.RecordV1{Identity: r.id, Selector: 1}
+		opened := r.openSelector("selector", &r.original, first, func(dir string, id paircontrol.IdentityV1) (*paircontrol.Store, error) {
 			journalHeaderMust(t, os.Mkdir(dir, 0o700))
 			var err error
 			store, err = paircontrol.CreateV1(dir, id, paircontrol.NewInstallationProofV1{Identity: id})
@@ -1404,7 +1399,8 @@ func oiChangedRoot(t *testing.T) {
 			oiRootError(t, w.out.Err, want, c.is)
 			w.refused("pair", c.result, w.out.Err, oiOld(false, c.result, ""))
 			obSame(t, "native error", w.out.Pair.Err, nil)
-			cxEqual(t, "established version, inventories and guards", []any{w.out.Decision, w.out.Publication.Version, w.source.inventories, w.source.guards}, []any{HeaderContextDecision148V1{}, uint64(2), 0, 0})
+			cxEqual(t, "decision and established version", []any{w.out.Decision, w.out.Publication.Version}, []any{HeaderContextDecision148V1{}, uint64(2)})
+			cxEqual(t, "inventories and guards", []int{w.source.inventories, w.source.guards}, []int{0, 0})
 			obSame(t, "cleanup", w.out.Cleanup, nil)
 		})
 		t.Run(name+" before the operation", func(t *testing.T) {
@@ -1542,7 +1538,5 @@ func oiRecordComparison(t *testing.T) {
 		return compare(&r.selector, func(*paircontrol.RecordV1) {})
 	}}
 	w.runs()
-	if w.installed == nil {
-		t.Fatalf("equal record: %+v", w.out)
-	}
+	w.succeeded()
 }

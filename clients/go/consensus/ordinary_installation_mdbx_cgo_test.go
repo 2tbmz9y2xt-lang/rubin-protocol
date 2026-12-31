@@ -90,16 +90,16 @@ func (w *oipWorld) initialize(t *testing.T, refused error) OrdinaryPairOutcomeV1
 	return *w.pair.OrdinaryPairOutcomeV1
 }
 
-// present reads whether the Store holds a pair. It is the next use of the Store.
-func (w *oipWorld) present(t *testing.T) (present, verified bool) {
+// holdsPair requires at the next use of the Store whether it holds a pair and whether that pair is verified.
+func (w *oipWorld) holdsPair(t *testing.T, label string, present, verified bool) {
 	t.Helper()
-	err := w.s.View(func(r *mdbx.Reader) (err error) {
-		verified = r.RequireCanonicalOwnerVerificationV1() == nil
-		_, present, err = r.ReadTreeAuthorityV1()
+	err := w.s.View(func(r *mdbx.Reader) error {
+		gotVerified := r.RequireCanonicalOwnerVerificationV1() == nil
+		_, got, err := r.ReadTreeAuthorityV1()
+		logicalMDBXAssert(t, got == present && gotVerified == verified, "%s: Store with present %t verified %t", label, got, gotVerified)
 		return err
 	})
-	logicalMDBXAssert(t, err == nil, "next View: %v", err)
-	return present, verified
+	logicalMDBXAssert(t, err == nil, "%s: next View: %v", label, err)
 }
 
 func TestOrdinaryInstallationMDBXDispatch(t *testing.T) {
@@ -137,8 +137,7 @@ func (w *oipWorld) refusedStatic(t *testing.T, label, message string, open bool)
 	logicalMDBXAssert(t, out == OrdinaryPairOutcomeV1{Truth: mdbx.CommitTruthOld, Index: -1, Result: oipInvariant}, "%s: outcome %+v", label, out)
 	logicalMDBXAssert(t, w.established+w.matched+w.view.inventories+w.view.protects == 0, "%s: source used: %+v", label, w.view)
 	if open {
-		present, verified := w.present(t)
-		logicalMDBXAssert(t, !present && !verified, "%s: Store changed: present %t verified %t", label, present, verified)
+		w.holdsPair(t, label, false, false)
 	}
 }
 
@@ -158,39 +157,34 @@ func oipStores(t *testing.T) map[bool]*btWorld {
 
 // oipStaticOrder applies each listed fault alone, beside its successor and beside the later ones.
 func oipStaticOrder(t *testing.T) {
-	for open, store := range oipStores(t) {
-		oipStaticFaults(t, store, open)
-	}
-}
-
-func oipStaticFaults(t *testing.T, store *btWorld, open bool) {
-	t.Helper()
 	faults := oipFaults()
-	for i, first := range faults {
-		for _, end := range []int{i + 1, min(i+2, len(faults)), len(faults)} {
-			w := oipNew(t, store, oipComplete(nil))
-			for _, fault := range faults[i:end] {
-				fault.apply(w)
+	for open, store := range oipStores(t) {
+		for i, first := range faults {
+			for _, end := range []int{i + 1, min(i+2, len(faults)), len(faults)} {
+				w := oipNew(t, store, oipComplete(nil))
+				for _, fault := range faults[i:end] {
+					fault.apply(w)
+				}
+				w.refusedStatic(t, first.name, first.message, open)
 			}
-			w.refusedStatic(t, first.name, first.message, open)
 		}
-	}
-	for _, c := range []oipFault{
-		{"zero kind", faults[2].message, func(w *oipWorld) { w.pair.Kind = 0 }},
-		{"unknown kind", faults[2].message, func(w *oipWorld) { w.pair.Kind = 4 }},
-		{"unknown profile", faults[3].message, func(w *oipWorld) { w.pair.Profile = 3 }},
-		{"absent view", faults[4].message, func(w *oipWorld) { w.pair.Headers = nil }},
-		{"nil reservation owner", faults[4].message, func(w *oipWorld) { w.pair.Reservations = nil }},
-		{"zero reservation owner", faults[4].message, func(w *oipWorld) { w.pair.Reservations = new(mdbx.OperationReservationOwner) }},
-		{"identity alone with a wrong profile", faults[3].message, func(w *oipWorld) { w.genesis.Published, w.pair.Profile = nil, 0 }},
-		{"replay intent with a wrong profile", faults[3].message, func(w *oipWorld) { w.pair.Kind, w.pair.Profile = OrdinaryPairReplayIntentV1, 0 }},
-		{"replay intent without owners", faults[4].message, func(w *oipWorld) {
-			w.pair.Kind, w.pair.Headers, w.pair.Reservations = OrdinaryPairReplayIntentV1, nil, nil
-		}},
-	} {
-		w := oipNew(t, store, oipComplete(nil))
-		c.apply(w)
-		w.refusedStatic(t, c.name, c.message, open)
+		for _, c := range []oipFault{
+			{"zero kind", faults[2].message, func(w *oipWorld) { w.pair.Kind = 0 }},
+			{"unknown kind", faults[2].message, func(w *oipWorld) { w.pair.Kind = 4 }},
+			{"unknown profile", faults[3].message, func(w *oipWorld) { w.pair.Profile = 3 }},
+			{"absent view", faults[4].message, func(w *oipWorld) { w.pair.Headers = nil }},
+			{"nil reservation owner", faults[4].message, func(w *oipWorld) { w.pair.Reservations = nil }},
+			{"zero reservation owner", faults[4].message, func(w *oipWorld) { w.pair.Reservations = new(mdbx.OperationReservationOwner) }},
+			{"identity alone with a wrong profile", faults[3].message, func(w *oipWorld) { w.genesis.Published, w.pair.Profile = nil, 0 }},
+			{"replay intent with a wrong profile", faults[3].message, func(w *oipWorld) { w.pair.Kind, w.pair.Profile = OrdinaryPairReplayIntentV1, 0 }},
+			{"replay intent without owners", faults[4].message, func(w *oipWorld) {
+				w.pair.Kind, w.pair.Headers, w.pair.Reservations = OrdinaryPairReplayIntentV1, nil, nil
+			}},
+		} {
+			w := oipNew(t, store, oipComplete(nil))
+			c.apply(w)
+			w.refusedStatic(t, c.name, c.message, open)
+		}
 	}
 }
 
@@ -224,8 +218,8 @@ func oipReplayIntent(t *testing.T) {
 	w.pair.Kind = OrdinaryPairReplayIntentV1
 	proceed, out := w.pair.AdmitV1(), *w.pair.OrdinaryPairOutcomeV1
 	logicalMDBXAssert(t, !proceed && out == OrdinaryPairOutcomeV1{Truth: mdbx.CommitTruthOld, Index: -1, Route: OrdinaryPairReplayRouteV1}, "replay intent: %t %+v", proceed, out)
-	present, verified := w.present(t)
-	logicalMDBXAssert(t, w.established+w.view.inventories+w.view.protects == 0 && !present && !verified, "replay intent effects: %+v present %t", w.view, present)
+	logicalMDBXAssert(t, w.established+w.view.inventories+w.view.protects == 0, "replay intent effects: %+v", w.view)
+	w.holdsPair(t, "replay intent", false, false)
 }
 
 // oipTuple is one native tuple with the result of its projection. lone marks the tuple whose error the projection removes.
@@ -318,9 +312,9 @@ func oipAccepted(t *testing.T) {
 				out := w.initialize(t, nil)
 				logicalMDBXAssert(t, out == OrdinaryPairOutcomeV1{Truth: mdbx.CommitTruthNew, Stage: 3, Index: -1, Handed: true, Result: "ACCEPTED"}, "accepted %+v", out)
 				got := []int{w.established, w.matched, w.settled, w.heldAtSettle, w.view.inventories, w.view.protects, w.view.held, w.view.releases}
-				logicalMDBXAssert(t, slices.Equal(got, []int{1, 1, 1, 1, 1, 1, 0, 1}) && w.view.version == 2 && slices.Equal(w.view.limits, []uint64{80_438_871}), "uses %v at version %d within %v", got, w.view.version, w.view.limits)
-				present, verified := w.present(t)
-				logicalMDBXAssert(t, present && verified, "committed pair: present %t verified %t", present, verified)
+				logicalMDBXAssert(t, slices.Equal(got, []int{1, 1, 1, 1, 1, 1, 0, 1}), "uses %v", got)
+				logicalMDBXAssert(t, w.view.version == 2 && slices.Equal(w.view.limits, []uint64{80_438_871}), "version %d within %v", w.view.version, w.view.limits)
+				w.holdsPair(t, "committed pair", true, true)
 				logicalMDBXAssert(t, rtEnvelope(t, w.btWorld).Authority.ActiveProfile == profile, "stored profile differs from %d", profile)
 			})
 		}
@@ -379,8 +373,7 @@ func oipRefused(t *testing.T) {
 			logicalMDBXAssert(t, out == c.want, "outcome %+v, want %+v", out, c.want)
 			got := [3]int{w.view.inventories, w.view.protects, w.view.releases}
 			logicalMDBXAssert(t, got == c.uses && w.view.held == 0 && w.settled == 0, "uses %v held %d settled %d, want %v", got, w.view.held, w.settled, c.uses)
-			present, verified := w.present(t)
-			logicalMDBXAssert(t, !present && !verified, "refusal changed the Store: present %t verified %t", present, verified)
+			w.holdsPair(t, "refusal", false, false)
 		})
 	}
 }
@@ -409,8 +402,7 @@ func oipRefusedCharge(t *testing.T) {
 			out := w.initialize(t, refused)
 			logicalMDBXAssert(t, out == OrdinaryPairOutcomeV1{Truth: mdbx.CommitTruthOld, Stage: 1, Index: -1, Result: c.result, Err: c.err}, "outcome %+v", out)
 			logicalMDBXAssert(t, w.established+w.matched+w.view.inventories+w.view.protects+w.settled == 0, "refused charge used the source: %+v", w.view)
-			present, verified := w.present(t)
-			logicalMDBXAssert(t, present == (c.result == "") && !verified, "present %t verified %t", present, verified)
+			w.holdsPair(t, "refused charge", c.result == "", false)
 		})
 	}
 }

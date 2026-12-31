@@ -2146,7 +2146,11 @@ func ordinaryInstallationObjects(t *testing.T, native, consensusPackage *types.P
 	for _, spec := range []struct {
 		owner *types.Package
 		names [2]string
-	}{{native, [2]string{"Store", "InitializeTreePairV1"}}, {consensusPackage, [2]string{"OrdinaryPairV1", "InitializeV1"}}, {consensusPackage, [2]string{"OrdinaryPairV1", "AdmitV1"}}} {
+	}{
+		{native, [2]string{"Store", "InitializeTreePairV1"}},
+		{consensusPackage, [2]string{"OrdinaryPairV1", "InitializeV1"}},
+		{consensusPackage, [2]string{"OrdinaryPairV1", "AdmitV1"}},
+	} {
 		typ := spec.owner.Scope().Lookup(spec.names[0])
 		logicalMDBXAssert(t, typ != nil, "installation owner %s", spec.names[0])
 		method, _, _ := types.LookupFieldOrMethod(types.NewPointer(typ.Type()), true, spec.owner, spec.names[1])
@@ -2184,7 +2188,8 @@ func ordinaryInstallationUses(t *testing.T, fset *token.FileSet, files []*ast.Fi
 					owner = fn.Name.Name
 				}
 			}
-			uses = append(uses, strings.Join([]string{strings.TrimPrefix(filepath.ToSlash(fset.Position(id.Pos()).Filename), "../"), owner, id.Name, via + form}, ":"))
+			name := strings.TrimPrefix(filepath.ToSlash(fset.Position(id.Pos()).Filename), "../")
+			uses = append(uses, strings.Join([]string{name, owner, id.Name, via + form}, ":"))
 		}
 	}
 	return uses
