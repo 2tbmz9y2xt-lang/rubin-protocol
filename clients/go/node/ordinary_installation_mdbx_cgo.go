@@ -135,7 +135,7 @@ func (r *ordinaryInstaller) lockRoot() bool {
 func makeDirectory(path string) error {
 	err := os.Mkdir(path, 0o700)
 	if err == nil {
-		err = os.Chmod(path, 0o700)
+		err = os.Chmod(path, 0o700) //nolint:gosec // G302: a directory needs the search bit of its owner.
 	}
 	return err
 }

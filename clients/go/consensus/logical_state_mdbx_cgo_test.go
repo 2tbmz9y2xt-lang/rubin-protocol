@@ -2188,11 +2188,12 @@ func ordinaryInstallationUses(t *testing.T, fset *token.FileSet, files []*ast.Fi
 // ordinaryInstallationSatisfies reports whether used is a method of an interface that the receiver of method implements.
 func ordinaryInstallationSatisfies(method, used types.Object) bool {
 	fn, ok := used.(*types.Func)
-	if !ok || fn.Signature().Recv() == nil {
+	owner, known := method.(*types.Func)
+	if !ok || !known || fn.Signature().Recv() == nil {
 		return false
 	}
 	view, ok := fn.Signature().Recv().Type().Underlying().(*types.Interface)
-	return ok && types.Implements(method.(*types.Func).Signature().Recv().Type(), view)
+	return ok && types.Implements(owner.Signature().Recv().Type(), view)
 }
 
 // ordinaryInstallationExternal requires the one path from the node installation to the adapter and no caller of it.

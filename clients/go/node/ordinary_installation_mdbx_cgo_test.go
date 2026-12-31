@@ -473,7 +473,7 @@ func oiInvalidRequests(t *testing.T) {
 			c.change(&w.in)
 			want := c.owner(&w.in)
 			w.install(t.Context())
-			if want == nil || w.installed != nil || any(w.out.Err) != any(want) && (c.name != "zero installation" || !reflect.DeepEqual(w.out.Err, want)) {
+			if want == nil || w.installed != nil || any(w.out.Err) != any(want) && (c.name != "zero installation" || !reflect.DeepEqual(any(w.out.Err), any(want))) {
 				t.Fatalf("installed %t, error %v, want %v", w.installed != nil, w.out.Err, want)
 			}
 			w.out.Err = nil
@@ -547,7 +547,7 @@ func oiRefusedRoot(t *testing.T) {
 // oiRootError requires an error equal to that of the same root check, without another wrapper, and its cause.
 func oiRootError(t *testing.T, got, want, is error) {
 	t.Helper()
-	if !reflect.DeepEqual(got, want) || !errors.Is(got, is) {
+	if !reflect.DeepEqual(any(got), any(want)) || !errors.Is(got, is) {
 		t.Fatalf("root error %v, want exactly %v with the cause %v", got, want, is)
 	}
 }
@@ -591,8 +591,7 @@ func oiRefusedOwners(t *testing.T) {
 		w := oiNew(t, mdbx.StorageProfilePrunedV1)
 		cxEqual(t, "advance", w.source.advance(initRecords{initSet().child}), true)
 		w.install(t.Context())
-		stale := HeaderContextDecision148V1{Outcome: HeaderContextStale148V1}
-		obSame(t, "primary", w.rejected(OrdinaryInstallationOutcomeV1{Step: "pair", Result: oiStale, Pair: oiOld(false, oiStale, ""), Decision: stale}), nil)
+		obSame(t, "primary", w.rejected(OrdinaryInstallationOutcomeV1{Step: "pair", Result: oiStale, Pair: oiOld(false, oiStale, ""), Decision: HeaderContextDecision148V1{Outcome: HeaderContextStale148V1}}), nil)
 	})
 	t.Run("canceled context", func(t *testing.T) {
 		w := oiNew(t, mdbx.StorageProfilePrunedV1)
@@ -920,7 +919,8 @@ func oiStaticRefusals(t *testing.T) {
 		{"last publication byte", "published genesis context commitment mismatch", func(in *OrdinaryInstallationRequestV1) { in.Genesis.Published[297] ^= 1 }},
 		{"last publication byte before a superseded set", "published genesis context commitment mismatch", func(in *OrdinaryInstallationRequestV1) {
 			in.Genesis.Published[297] ^= 1
-			cxEqual(t, "advance", in.Headers.Producer.(*oiSource).advance(initRecords{initSet().child}), true)
+			source, ok := in.Headers.Producer.(*oiSource)
+			cxEqual(t, "advance", ok && source.advance(initRecords{initSet().child}), true)
 		}},
 		{"last header byte", "published genesis context commitment mismatch", func(in *OrdinaryInstallationRequestV1) {
 			in.Genesis.Published[147] ^= 1
@@ -992,11 +992,10 @@ func oiRefusing(t *testing.T) *mdbx.OperationReservationOwner {
 
 // oiEstablishmentInput compares the input of the establishment with the original observation, also a superseded one, and its producer.
 func oiEstablishmentInput(t *testing.T) {
-	h := initSet()
-	for name, received := range map[string]initRecords{"received": {h.root, h.child}, "superseded empty": nil} {
+	for name, received := range map[string]initRecords{"received": {initSet().root, initSet().child}, "superseded empty": nil} {
 		t.Run(name, func(t *testing.T) {
 			w := oiNew(t, mdbx.StorageProfilePrunedV1, received...)
-			cxEqual(t, "advance to another set", received != nil || w.source.advance(initRecords{h.child}), true)
+			cxEqual(t, "advance to another set", received != nil || w.source.advance(initRecords{initSet().child}), true)
 			w.drive(func(r *ordinaryInstaller) bool {
 				if !w.prepared(r) {
 					return false
