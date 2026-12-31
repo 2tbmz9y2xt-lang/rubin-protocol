@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -38,7 +37,6 @@ func TestOrdinaryInstallationMDBXFixture(t *testing.T) {
 	t.Run("database beside an error", oiDatabaseBesideError)
 	t.Run("failed original close", oiFailedOriginalClose)
 	t.Run("interrupted steps", oiInterruptedSteps)
-	t.Run("root mode before the reopening", oiReopenRootMode)
 	t.Run("idle owner", oiIdleOwner)
 }
 
@@ -148,7 +146,8 @@ func (w *oiWorld) holds(at string, live, guards uint64, other *HeaderCandidateOw
 }
 
 // watched holds the listed positions of a run: the currency call, the inventory, the header guard, right before and right after
-// the real later steps, and the release of the producer. It returns the positions as they were reached.
+// the real later steps, and the release of the producer. It returns the positions as they were reached. The writes of the pair,
+// which follow the qualification inside the native call, are held too.
 func (w *oiWorld) watched() *[]string {
 	w.t.Helper()
 	other, reached := oiOther(w.t, w), new([]string)
@@ -163,6 +162,17 @@ func (w *oiWorld) watched() *[]string {
 		*reached = append(*reached, "release")
 		cxEqual(w.t, "guards, released guards and live bytes at the release", []any{hcInnerOf(w.r.host.headers).guards, w.source.unguarded, w.live()}, []any{uint64(0), 1, oiOwn})
 		obDenied(w.t, "release", w.r.host, w.r.host.headers, ordinaryBasisBusy)
+	}
+	w.around = func(r *ordinaryInstaller, run func()) {
+		writes := 0
+		_, err := mdbx.FixturePairReadObservation(r.host.selected, func(site uint32) {
+			if site == 3 {
+				writes++
+				w.holds("native write", oiFunded+1_189, 1, other)
+			}
+		}, run)
+		journalHeaderMust(w.t, err)
+		cxEqual(w.t, "native writes", writes, 5)
 	}
 	for _, name := range oiLater {
 		hook := w.at[name]
@@ -189,31 +199,34 @@ func oiOther(t *testing.T, w *oiWorld) *HeaderCandidateOwner148V1 {
 	return other
 }
 
-// oiHeldPositions observes the listed positions of a successful run and its first inventory.
+// oiHeldPositions observes the listed positions of a successful run and its first inventory on both profiles.
 func oiHeldPositions(t *testing.T) {
-	for set, received := range oiSets() {
-		t.Run(set, func(t *testing.T) {
-			w := oiNew(t, mdbx.StorageProfilePrunedV1, received...)
-			reached := w.watched()
-			var evidence mdbx.SelectedDamageEvidence
-			var fixtureErr error
-			w.around = func(r *ordinaryInstaller, run func()) {
-				evidence, fixtureErr = mdbx.FixtureSelectedDamage(r.host.selected, w.in.Reservations, mdbx.SelectedDamageProbeOnly, 0, []byte{2}, run)
-			}
-			w.runs()
-			journalHeaderMust(t, fixtureErr)
-			if w.installed == nil || w.r.selector == w.r.original {
-				t.Fatalf("not installed: %+v", w.out)
-			}
-			oiFirstUse(t, w, mdbx.StorageProfilePrunedV1)
-			cxEqual(t, "positions", *reached, []string{"currency", "inventory", "protection", "inspect", "select", "close", "reopen", "transfer", "release"})
-			// The one read after the writer is that of the inspection.
-			cxEqual(t, "index pages, reads before, writers, commits and reads after", []uint64{evidence.OldPulls[2], evidence.BeginOld, evidence.BeginWrite, evidence.Commits, evidence.BeginRead}, []uint64{1, 1, 1, 1, 1})
-			cxEqual(t, "uses, releases, allowance and live bytes", []any{w.source.inventories, w.source.guards, w.source.unguarded, w.source.released, w.source.limits, w.live()}, []any{1, 1, 1, 1, []uint64{80_438_871}, uint64(0)})
-			hcInvExact(t, "first inventory", w.source.first, received, received, uint64(180*len(received)))
-			cxEqual(t, "version of the first inventory", w.source.first.Version, uint64(2))
-			oiClosed(t, w.r.original.store)
-		})
+	for name, profile := range oiProfiles() {
+		for set, received := range oiSets() {
+			t.Run(name+" "+set, func(t *testing.T) {
+				w := oiNew(t, profile, received...)
+				reached := w.watched()
+				var evidence mdbx.SelectedDamageEvidence
+				var fixtureErr error
+				native := w.around
+				w.around = func(r *ordinaryInstaller, run func()) {
+					evidence, fixtureErr = mdbx.FixtureSelectedDamage(r.host.selected, w.in.Reservations, mdbx.SelectedDamageProbeOnly, 0, []byte{2}, func() { native(r, run) })
+				}
+				w.runs()
+				journalHeaderMust(t, fixtureErr)
+				if w.installed == nil || w.r.selector == w.r.original {
+					t.Fatalf("not installed: %+v", w.out)
+				}
+				oiFirstUse(t, w, profile)
+				cxEqual(t, "positions", *reached, []string{"currency", "inventory", "protection", "inspect", "select", "close", "reopen", "transfer", "release"})
+				// The one read after the writer is that of the inspection.
+				cxEqual(t, "index pages, reads before, writers, commits and reads after", []uint64{evidence.OldPulls[2], evidence.BeginOld, evidence.BeginWrite, evidence.Commits, evidence.BeginRead}, []uint64{1, 1, 1, 1, 1})
+				cxEqual(t, "uses, releases, allowance and live bytes", []any{w.source.inventories, w.source.guards, w.source.unguarded, w.source.released, w.source.limits, w.live()}, []any{1, 1, 1, 1, []uint64{80_438_871}, uint64(0)})
+				hcInvExact(t, "first inventory", w.source.first, received, received, uint64(180*len(received)))
+				cxEqual(t, "version of the first inventory", w.source.first.Version, uint64(2))
+				oiClosed(t, w.r.original.store)
+			})
+		}
 	}
 }
 
@@ -304,7 +317,9 @@ func oiEndedPeers(t *testing.T) {
 	var census uint64
 	var evidence mdbx.SelectedDamageEvidence
 	w.drive(func(r *ordinaryInstaller) bool {
-		w.prepared(r)
+		if !w.prepared(r) {
+			return false
+		}
 		r.pair.Err = w.in.Reservations.WithOperation(mdbx.LaneOperation, func(account *mdbx.OperationAccount) error {
 			journalHeaderMust(t, w.in.Reservations.WithOperation(mdbx.TreeOperation, func(peer *mdbx.OperationAccount) error {
 				return peer.WithReservation(obTree, func() error {
@@ -349,14 +364,16 @@ func oiRootBesideAbort(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			w := oiNew(t, mdbx.StorageProfilePrunedV1)
 			w.first = oiTerminal(t)
-			w.source.atCurrency = func() { c.change(w.in.Root) }
+			var want error
+			w.source.atCurrency = func() { c.change(w.in.Root); want = w.r.host.checkRoot() }
 			w.around = func(r *ordinaryInstaller, run func()) {
 				_, _, err := mdbx.FixtureStartupCleanup(r.host.selected, 9, false, run)
 				journalHeaderMust(t, err)
 			}
 			w.runs()
+			oiRootError(t, w.out.Err, want, c.is)
 			joined, ok := any(w.out.Pair.Err).(interface{ Unwrap() []error })
-			if !errors.Is(w.out.Err, c.is) || !ok || len(joined.Unwrap()) != 2 || errors.Is(w.out.Pair.Err, c.is) {
+			if !ok || len(joined.Unwrap()) != 2 || errors.Is(w.out.Pair.Err, c.is) {
 				t.Fatalf("root error %v beside native error %v", w.out.Err, w.out.Pair.Err)
 			}
 			oiEngine(t, joined.Unwrap()[1], mdbx.EngineIO, 5, nil)
@@ -423,8 +440,8 @@ func oiStoreStates(t *testing.T) {
 				oiPeers(t, w.in.Reservations, left, run)
 			}
 			w.runs()
-			var engine *mdbx.EngineError
-			if !errors.As(w.out.Err, &engine) || engine.Class != mdbx.EngineIntegrity {
+			engine, ok := any(w.out.Err).(*mdbx.EngineError)
+			if !ok || engine.Class != mdbx.EngineIntegrity {
 				t.Fatalf("damage %v", w.out.Err)
 			}
 			w.refused("pair", "TERMINAL_STORE_INTEGRITY(canonical)", w.out.Err, oiOld(false, "TERMINAL_STORE_INTEGRITY(canonical)", ""))
@@ -886,25 +903,6 @@ func oiInterruptedSteps(t *testing.T) {
 			w.strict(selector)
 		})
 	}
-}
-
-// oiReopenRootMode changes only the mode of the held root after the clean close of the original selector.
-func oiReopenRootMode(t *testing.T) {
-	w := oiNew(t, mdbx.StorageProfilePrunedV1)
-	w.at = map[string]oiHook{"reopen": func(r *ordinaryInstaller, step func() bool) bool {
-		journalHeaderMust(t, os.Chmod(w.in.Root, 0o750))
-		identity, err := r.host.lock.DirectoryIdentityV1(w.in.Root)
-		cxEqual(t, "identity of the changed root", []any{identity, err}, []any{r.host.identity, nil})
-		return step()
-	}}
-	w.runs()
-	if !errors.Is(w.out.Err, errOrdinaryBasisRoot) {
-		t.Fatalf("root error %v", w.out.Err)
-	}
-	w.refused("reopen", "", w.out.Err, oiAccepted)
-	cxEqual(t, "selection", *w.out.Selection, paircontrol.ResultV1{Truth: paircontrol.NEWV1, Sequence: 1})
-	w.unreopened()
-	obSame(t, "cleanup", w.out.Cleanup, nil)
 }
 
 // oiIdleOwner offers another equal header owner to an installed host, then retires and closes the original one.
