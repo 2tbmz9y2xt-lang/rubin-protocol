@@ -503,7 +503,8 @@ func TestPublishImageCompleteCommits(t *testing.T) {
 	}
 }
 
-// TestPublishImageCompleteRefuses covers refusals of the request, the durable outer record, the base, unfinished progress, the target and the limits.
+// TestPublishImageCompleteRefuses covers refusals of the request, the durable outer record, an ended account, a call beside a running update, the base,
+// unfinished progress, the target and the limits.
 func TestPublishImageCompleteRefuses(t *testing.T) {
 	pruned, archives := refusalStore(t, newHistoryWorld(t, 0x30, 6, mdbx.StorageProfilePrunedV1, false)), newHistoryArchives(t, 0x31, false, 720, 721)
 	economy := refusalStore(t, completeEconomy.world(t, 0x32))

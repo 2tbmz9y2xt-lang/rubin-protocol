@@ -27,6 +27,13 @@ func newPublishStores(t *testing.T, tag byte) publishStores {
 	return publishStores{refusalStore(t, newHistoryWorld(t, tag, 6, mdbx.StorageProfilePrunedV1, false)), archives[720], archives[721]}
 }
 
+// assertPublishCalls requires the begun snapshots, writers and later reads and the commits of one call, in this order.
+func assertPublishCalls(t *testing.T, counts *mdbx.SelectedDamageEvidence, snapshots, writers, rereads, commits uint64) {
+	t.Helper()
+	got, want := [4]uint64{counts.BeginOld, counts.BeginWrite, counts.BeginRead, counts.Commits}, [4]uint64{snapshots, writers, rereads, commits}
+	logicalMDBXAssert(t, got == want, "native snapshots, writers, later reads and commits = %v, want %v", got, want)
+}
+
 // check counts the native reads of the refused call and requires that it began no writer, and a snapshot only with a raw truth. Beside a running update the
 // one snapshot is that of the update. The call of then has the same counts.
 func (tc publishRead) check(t *testing.T) {
@@ -55,7 +62,7 @@ func (tc publishRead) check(t *testing.T) {
 	}
 	tc.seen = func(t *testing.T) {
 		t.Helper()
-		logicalMDBXAssert(t, allImageChecks(counts.BeginOld == snapshots, counts.BeginWrite == 0, counts.Commits == 0), "native calls = %+v, want %d snapshots", *counts, snapshots)
+		assertPublishCalls(t, counts, snapshots, 0, 0, 0)
 		if tc.counts != nil {
 			tc.counts(t, counts)
 		}
@@ -85,7 +92,7 @@ func publishWritesOf(w *historyTestWorld) uint64 {
 func assertPublishedOnce(t *testing.T, counts *mdbx.SelectedDamageEvidence, writes *mdbx.PairReadObservation, want uint64) {
 	t.Helper()
 	logicalMDBXAssert(t, allImageChecks(writes.Writes == want, counts.Deletes == 1), "writes %d, want %d, native calls %+v", writes.Writes, want, *counts)
-	logicalMDBXAssert(t, allImageChecks(counts.BeginOld == 1, counts.BeginWrite == 1, counts.Commits == 1, counts.BeginRead == 0), "native calls of the commit = %+v", *counts)
+	assertPublishCalls(t, counts, 1, 1, 0, 1)
 }
 
 // publishUntouched requires that no row was read.
@@ -367,7 +374,7 @@ func testPublishThirdPass(t *testing.T, stored *historyStored) {
 				category: testOutcomeStalePlan, native: true, stage: mdbx.UpdateStageWriteStartedDefinitelyPrecommit, unusable: true,
 				cause: admissionRefusal(imageHistoryStaleGuard, nil), spent: publishPruned.whole(), heights: publishHeights(a.w, publishPasses(a.w, 3)...)[:4_328],
 			})
-			logicalMDBXAssert(t, allImageChecks(counts.BeginWrite == 1, counts.Commits == 0), "native calls %+v", *counts)
+			assertPublishCalls(t, counts, 1, 1, 0, 0)
 			a.assertRetained(t, out)
 			assertOutcomeReopenedOld(t, a.w, old)
 		})
@@ -464,13 +471,14 @@ func testPublishShort(t *testing.T, stored *historyStored) {
 	}
 }
 
-// refusesUnread makes one refused call that begins no writer and makes the given native Gets of controls and pulls of entries and nodes. A pass of an
+// refusesUnread makes one refused call that begins one snapshot alone and makes the given native Gets of controls and pulls of entries and nodes. A pass of an
 // ARCHIVE descriptor shows only in the Gets.
 func (a *publishAttempt) refusesUnread(t *testing.T, want publishWant, reads [3]uint64) ImageCompleteOutcomeV1 {
 	t.Helper()
 	counts := a.selected(t, mdbx.SelectedDamageProbeOnly, 0, nil)
 	out := a.refuses(t, want)
-	logicalMDBXAssert(t, allImageChecks([3]uint64{counts.OldGets[0], counts.OldPulls[1], counts.NodePulls} == reads, counts.BeginWrite == 0, counts.Commits == 0), "native calls = %+v, want %v Gets and pulls", *counts, reads)
+	logicalMDBXAssert(t, [3]uint64{counts.OldGets[0], counts.OldPulls[1], counts.NodePulls} == reads, "native calls = %+v, want %v Gets and pulls", *counts, reads)
+	assertPublishCalls(t, counts, 1, 0, 0, 0)
 	return out
 }
 
@@ -676,7 +684,8 @@ func testPublishCrossed(t *testing.T, stored *historyStored, scenario mdbx.Selec
 	want.checkNative, want.checkPrimary = outcomeExpectCommit(truth, 28, "update"), outcomeExpectEngine(mdbx.EngineCapacity, "update", 28)
 	assertImageCompleteOutcome(t, out, want)
 	a.assertSpent(t, publishCostsOf(a.w).whole(), publishHeights(a.w, publishPasses(a.w, 5)...))
-	logicalMDBXAssert(t, allImageChecks(counts.BeginWrite == 1, counts.Commits == 1, counts.BeginRead == 1, counts.Faults == 1), "native calls = %+v", *counts)
+	logicalMDBXAssert(t, counts.Faults == 1, "native calls = %+v", *counts)
+	assertPublishCalls(t, counts, 1, 1, 1, 1)
 	if proved {
 		a.assertRetained(t, out)
 		assertOutcomeCommittedRows(t, reopenOutcomeWorld(t, a.w), a.completeRun, old)
@@ -712,7 +721,8 @@ func testPublishCanceledWrite(t *testing.T, stored *historyStored) {
 		category: testOutcomeLocalCanceled, native: true, stage: mdbx.UpdateStageWriteStartedDefinitelyPrecommit, unusable: true,
 		cause: admissionRefusal(imageHistoryCanceled, context.Canceled), spent: publishCostsOf(a.w).whole(), heights: publishHeights(a.w, publishPasses(a.w, 2)...),
 	})
-	logicalMDBXAssert(t, allImageChecks(errs == [2]error{}, sites == 2, writes.Writes == 2, counts.BeginWrite == 1, counts.Commits == 0), "armed %v, writes %d, native calls %+v", errs, writes.Writes, counts)
+	logicalMDBXAssert(t, allImageChecks(errs == [2]error{}, sites == 2, writes.Writes == 2), "armed %v, sites %d, writes %d", errs, sites, writes.Writes)
+	assertPublishCalls(t, &counts, 1, 1, 0, 0)
 	a.assertRetained(t, out)
 	assertOutcomeReopenedOld(t, a.w, old)
 }
@@ -773,7 +783,7 @@ func testPublishRetry(t *testing.T, stored *historyStored, c publishCompetitor) 
 		reads := [3]uint64{counts.OldGets[0], counts.OldPulls[1], counts.NodePulls}
 		logicalMDBXAssert(t, reads == c.reads, "native Gets of controls and pulls of entries and nodes = %v, want %v", reads, c.reads)
 		a.assertRefused(t, out, publishWant{category: testOutcomeStorageCapacity, native: true, cause: c.cause, spent: costs.walked(), heights: publishHeights(a.w)[:costs.history.HeaderLookups]})
-		logicalMDBXAssert(t, allImageChecks(counts.BeginWrite == 0, counts.Commits == 0), "native calls = %+v", counts)
+		assertPublishCalls(t, &counts, 1, 0, 0, 0)
 		logicalMDBXAssert(t, allImageChecks(reached == c.site, live == a.held()+c.outcome), "callback %d is %q with %d live beside %d, want %q with %d", c.at, reached, live-a.held(), a.held(), c.site, c.outcome)
 		out = a.call(account, requests[1])
 	})
