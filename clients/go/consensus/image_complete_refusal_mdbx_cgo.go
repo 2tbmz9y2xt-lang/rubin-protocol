@@ -95,7 +95,8 @@ func (r *imageCompleteRefusal) overtaken(err error) bool {
 	}
 }
 
-// convertible reports whether a refused key or width of this row leaves no header of the target index unconfirmed. The refusal has ended the Reader.
+// convertible reports whether the evidence of a refused key or width at this row shows that the target index requires no header there. The refusal has
+// ended the Reader, so a required header can no longer be confirmed.
 func (row imageHistoryRow) convertible() bool {
 	return row.generation != 0 && row.rank != 2 && (row.rank != 7 || !row.known)
 }
@@ -170,7 +171,7 @@ func (r *imageCompleteRefusal) confirm(ctx context.Context) (category string, ca
 		return "", r.err
 	}
 	p := new(imageCompletePlanner)
-	err := imageHistorySteps(func() (err error) {
+	err := imageHistorySteps(func() error { return r.target.poll.check(ctx) }, func() (err error) {
 		p.imageHistoryScope, err = enterImageHistory(ctx, r.input)
 		return err
 	}, func() error {

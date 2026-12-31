@@ -8,6 +8,10 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"io"
+	"math"
+	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx"
@@ -66,12 +70,19 @@ func refusalWrongTarget(costs ...historyBudget) refusalWant {
 	return want.by(outcomeExpectSameErr(errImageCompleteTargetWrong))
 }
 
-func refusalStops(kind imageHistoryRefusalKind) func(testing.TB, error) {
+func refusalStops(kind imageHistoryRefusalKind, cause error) func(testing.TB, error) {
 	return func(t testing.TB, err error) {
 		t.Helper()
 		refusal, direct := any(err).(*imageHistoryRefusal)
-		logicalMDBXAssert(t, direct && refusal.kind == kind, "first cause = %v, want a refusal of kind %s", err, kind)
+		logicalMDBXAssert(t, direct && refusal.kind == kind && any(refusal.cause) == any(cause), "first cause = %v, want a refusal of kind %s with %v", err, kind, cause)
 	}
+}
+
+// refusalNoRoom requires the refusal of a reservation with the error of the account.
+func refusalNoRoom(t testing.TB, err error) {
+	t.Helper()
+	refusal, direct := any(err).(*imageHistoryRefusal)
+	logicalMDBXAssert(t, direct && refusal.kind == "insufficient capacity" && mdbx.IsOperationReservationCapacity(refusal.cause), "first cause = %#v, want a refused reservation", err)
 }
 
 // refusalMismatch requires a cause that names role, kind and key.
@@ -83,7 +94,8 @@ func refusalMismatch(role ImageSeedRoleV1, kind ImageSeedMismatchKindV1, key []b
 	}
 }
 
-// check counts the native reads of the attempt under its scenario.
+// check counts the native reads of the attempt under its scenario. Its native Gets are the point reads of the grant, its pulls on ranks 2 and 7 those of
+// the returned pages and its lookups of the source the header lookups of the grant. A refused page has pulls that the grant does not observe.
 func (tc *refusalRead) check(t *testing.T) *refusalAttempt {
 	t.Helper()
 	scenario, prepare := max(tc.scenario, mdbx.SelectedDamageProbeOnly), tc.prepare
@@ -96,6 +108,21 @@ func (tc *refusalRead) check(t *testing.T) *refusalAttempt {
 	}
 	a := tc.refusalCase.check(t)
 	logicalMDBXAssert(t, allImageChecks(counts.OldGets[3] == tc.headers, counts.BeginWrite == 0, counts.Commits == 0), "native reads = %+v, want %d headers", *counts, tc.headers)
+	debits, gets, lookups := a.alias.Spent(), counts.NodeGets, uint64(0)
+	for _, count := range counts.OldGets {
+		gets += count
+	}
+	for _, site := range a.calls {
+		if site == "lookup" {
+			lookups++
+		}
+	}
+	points, headers := a.first.PointReads+debits.PointReads-a.spent.PointReads, a.first.HeaderLookups+debits.HeaderLookups-a.spent.HeaderLookups
+	logicalMDBXAssert(t, allImageChecks(gets == points, lookups == headers), "native Gets = %d and lookups = %d, want %d and %d", gets, lookups, points, headers)
+	f := a.refusal.failure
+	if refusedPage := f != nil && f.origin == "native read" && f.rank != 0 && !f.known; !refusedPage {
+		logicalMDBXAssert(t, counts.OldPulls[2]+counts.OldPulls[7] == a.alias.Observed().ObservedPulls, "index pulls = %+v, want %d", counts.OldPulls, a.alias.Observed().ObservedPulls)
+	}
 	return a
 }
 
@@ -293,9 +320,11 @@ func TestImageCompleteRefusalFixture(t *testing.T) {
 		{"counters", testRefusalCounters},
 		{"other_target", testRefusalCountersOfOtherTarget},
 		{"seeds", testRefusalSeeds},
+		{"seed_reads", testRefusalSeedReads},
 		{"missing_node", testRefusalMissingNode},
 		{"refused_keys", testRefusalKeys},
 		{"damaged_page", testRefusalDamagedPage},
+		{"next_block", testRefusalNextBlock},
 		{"shared_rows", testRefusalSharedRows},
 		{"controls", testRefusalControls},
 		{"target_controls", testRefusalTargetControls},
@@ -305,6 +334,7 @@ func TestImageCompleteRefusalFixture(t *testing.T) {
 		{"confirming_header", testRefusalConfirmingHeader},
 		{"confirming_polls", testRefusalConfirmingPolls},
 		{"stopped_reads", testRefusalStoppedReads},
+		{"without_header", testRefusalWithoutHeader},
 	} {
 		t.Run(group.name, func(t *testing.T) { group.run(t, stores) })
 	}
@@ -388,6 +418,7 @@ func testRefusalConversion(t *testing.T, s refusalStores) {
 // testRefusalHeaders covers the rows that name genesis, a surplus owner row and the refused widths.
 func testRefusalHeaders(t *testing.T, s refusalStores) {
 	genesis, foreign := s.short.world.facts[0].Hash, testHashByte(0xee)
+	foreignKey := append(binary.BigEndian.AppendUint64(nil, 3), foreign[:]...)
 	target := func(rank uint8, height uint64) refusalEvidence {
 		return refusalNative(refusalPoint(rank, refusalCurrent, height), "row width", "integrity", "target index candidate")
 	}
@@ -408,8 +439,13 @@ func testRefusalHeaders(t *testing.T, s refusalStores) {
 		{headers: 1, refusalCase: refusalCase{name: "index_of_103_bytes", stored: s.short, damage: refusalIndex(2, refusalCurrent, 1, refusalWidth(103)), evidence: target(2, 1), want: refusalIntegrity.closed()}},
 		{headers: 1, refusalCase: refusalCase{name: "owner_of_7_bytes", stored: s.short, damage: refusalIndex(7, refusalCurrent, 1, refusalWidth(7)), evidence: target(7, 1), want: refusalIntegrity.closed()}},
 		{headers: 720, refusalCase: refusalCase{
-			name: "foreign_owner_of_7_bytes", stored: s.short, damage: refusalSeed(7, append(binary.BigEndian.AppendUint64(nil, 3), foreign[:]...), make([]byte, 7)),
+			name: "foreign_owner_of_7_bytes", stored: s.short, damage: refusalSeed(7, foreignKey, make([]byte, 7)),
 			evidence: refusalNative(refusalPrefix(7), "row width", "integrity", "target index candidate"), want: refusalConverts.closed(),
+		}},
+		{headers: 720, refusalCase: refusalCase{
+			name: "foreign_owner_of_height_5", stored: s.short, damage: refusalSeed(7, foreignKey, mdbx.CanonicalOwnerValue(5)), want: refusalConverts,
+			evidence: refusalControl(imageHistoryRow{rank: 7, role: refusalCurrent, known: true, generation: 3, height: 5, hash: foreign, key: foreignKey},
+				imageHistoryVerdict{"stored row", "surplus row", "integrity", "target index candidate"}),
 		}},
 		{refusalCase: refusalCase{
 			name: "binding_of_3_bytes", stored: s.pruned, damage: refusalSeed(0, btMeta(0x11, 3), make([]byte, 3)),
@@ -481,7 +517,7 @@ func testRefusalPrice(t *testing.T, s refusalStores) {
 	leave := func(left historyBudget) func(*testing.T, *refusalAttempt) {
 		return func(_ *testing.T, a *refusalAttempt) { a.found = func() { a.leave(left) } }
 	}
-	capacity := refusalWant{category: testOutcomeStorageCapacity, cause: refusalStops("insufficient capacity")}
+	capacity := refusalWant{category: testOutcomeStorageCapacity, cause: refusalStops("insufficient capacity", nil)}
 	two := refusalRead{headers: 3, refusalCase: refusalCase{stored: s.short, damage: refusalIndex(2, refusalCurrent, 1, refusalNames(genesis)), evidence: refusalRow(2, refusalCurrent, 1, "index hash")}}
 	for _, tc := range []struct {
 		name  string
@@ -550,11 +586,12 @@ func testRefusalCounters(t *testing.T, s refusalStores) {
 	})
 }
 
-// testRefusalCountersOfOtherTarget stores a target work that the path disproves beside damage that requires no header.
+// testRefusalCountersOfOtherTarget ends the comparison beside damage that requires no header: by a target work that the path disproves, by its source
+// and by a path of another identity.
 func testRefusalCountersOfOtherTarget(t *testing.T, s refusalStores) {
 	current, leaf, short := refusalMeta(0x10, refusalCurrent), refusalFirstRow(t, s.pruned, 4, 8), refusalFirstRow(t, s.pruned, 3, 8)
 	leaf.Value[0] ^= 0xff
-	closed := refusalWrongTarget().closed()
+	closed, read := refusalWrongTarget().closed(), fmt.Errorf("source read: %w", io.ErrUnexpectedEOF)
 	closed.recorded = true
 	checkRefusalReads(t, []refusalRead{
 		{refusalCase: refusalCase{
@@ -569,13 +606,27 @@ func testRefusalCountersOfOtherTarget(t *testing.T, s refusalStores) {
 			name: "leaf_of_31_bytes_and_target", stored: s.pruned, damage: refusalAll(refusalRetarget, refusalSeed(8, short.Key, make([]byte, 31))), request: refusalExpect21602,
 			evidence: refusalStream(ImageSeedWalkOriginNativeV1, refusalCurrent, ImageSeedWalkStreamNodeV1, outcomeExpectEngine(mdbx.EngineIntegrity, "prefix-page", -30793)), want: closed,
 		}},
+		{refusalCase: refusalCase{
+			name: "unread_pin_of_the_comparison", stored: s.pruned, damage: refusalAll(refusalRetarget, refusalDropControl(current)), request: refusalExpect21602,
+			prepare: refusalFails(100, 1, read, func(*refusalAttempt) {}), evidence: refusalControl(current, refusalMissing),
+			want: refusalWant{category: testOutcomeRecoveryArtifact}.at(historyBudget{HeaderLookups: 1, Work: 1}).by(outcomeExpectSameErr(read)),
+		}},
+		{refusalCase: refusalCase{
+			name: "path_of_another_law", stored: s.pruned, damage: refusalDropControl(current), evidence: refusalControl(current, refusalMissing),
+			request: func(request *ImageCompleteRequestV1) { request.Path.Context.LawPinDigest[0] ^= 1 },
+			want:    refusalWant{category: testOutcomeLocalInvariant}.by(outcomeExpectSameErr(errImageCompleteTargetLocal)),
+		}},
 	})
 }
 
 // refusalRows returns the rank 1 or rank 8 rows of a target generation.
 func refusalRows(t *testing.T, stored *historyStored, generation uint64, rank uint8) []mdbx.PrefixRow {
 	t.Helper()
-	store := stored.open(t).store
+	return refusalStoreRows(t, stored.open(t).store, generation, rank)
+}
+
+func refusalStoreRows(t *testing.T, store *mdbx.Store, generation uint64, rank uint8) []mdbx.PrefixRow {
+	t.Helper()
 	return seedWalkRoleRows(t, &seedWalkWorld{chunkWorld: &chunkWorld{imageEntryWorld: &imageEntryWorld{store: store}}}, generation, rank)
 }
 
@@ -618,11 +669,28 @@ func testRefusalSeeds(t *testing.T, s refusalStores) {
 			want: refusalConverts.by(refusalMismatch(tc.role, tc.kind, tc.key)),
 		}}})
 	}
+}
+
+// testRefusalSeedReads covers a mismatch without a key and the native refusals of a node page.
+func testRefusalSeedReads(t *testing.T, s refusalStores) {
+	nodes := refusalRows(t, s.pruned, 3, 8)
+	currentKey, unequal := nodes[0].Key, bytes.Clone(nodes[0].Value)
+	unequal[0] ^= 0xff
+	current := refusalSeed(8, currentKey, unequal)
 	native := func(err func(testing.TB, error)) refusalEvidence {
 		return refusalStream(ImageSeedWalkOriginNativeV1, refusalCurrent, ImageSeedWalkStreamNodeV1, err)
 	}
 	width := native(outcomeExpectEngine(mdbx.EngineIntegrity, "prefix-page", -30793))
 	checkRefusalReads(t, []refusalRead{
+		{refusalCase: refusalCase{
+			name: "stored_size_of_533_bytes", stored: s.pruned, evidence: refusalSeedMismatch(refusalCurrent, 7, nil), want: refusalConverts.by(refusalMismatch(refusalCurrent, 7, nil)),
+			damage: func(t *testing.T, w *admissionWorld) {
+				t.Helper()
+				w.reseal(t, func(cp *ImageCheckpointV1) { cp.LogicalBytes = 533 })
+				w.authority = w.historyControl(t, 2)
+			},
+			request: func(request *ImageCompleteRequestV1) { request.Input.TerminalSummary.LogicalBytes = 533 },
+		}},
 		{refusalCase: refusalCase{name: "leaf_of_31_bytes", stored: s.pruned, damage: refusalSeed(8, currentKey, make([]byte, 31)), evidence: width, want: refusalConverts.closed()}},
 		{refusalCase: refusalCase{
 			name: "next_leaf_of_31_bytes", stored: s.pruned, damage: refusalAll(current, refusalSeed(8, nodes[1].Key, make([]byte, 31))), evidence: width, want: refusalConverts.closed(),
@@ -633,30 +701,50 @@ func testRefusalSeeds(t *testing.T, s refusalStores) {
 	})
 }
 
-// testRefusalMissingNode deletes the first leaf of both roles in one update with unchanged authority and counters, then restores that of the healthy role.
+// refusalPairRows returns the rank 1 and rank 8 rows and the counters of both target generations.
+func refusalPairRows(t *testing.T, w *admissionWorld) (rows [4][]mdbx.PrefixRow, counters [2][]byte) {
+	t.Helper()
+	for i, generation := range []uint64{3, 4} {
+		rows[i], rows[2+i] = refusalStoreRows(t, w.store, generation, 1), refusalStoreRows(t, w.store, generation, 8)
+		counters[i] = rtImageRow(t, &btWorld{s: w.store}, btMeta(0x10, generation))
+	}
+	return rows, counters
+}
+
+// refusalRemoveNodes deletes the leaf with the key of damaged from both roles in one update with unchanged authority and counters.
+func refusalRemoveNodes(t *testing.T, w *admissionWorld, damaged []byte, counter []byte) {
+	t.Helper()
+	meta, nodes := mdbx.TreeSchemaV1DBIs()[0], mdbx.TreeSchemaV1DBIs()[8]
+	counters := imagePairRecord(meta, 0x10, 3, 4, counter)
+	counters.Rows[0].BeforePresent, counters.Rows[1].BeforePresent = true, true
+	pair := mdbx.TreeImageRecordV1{Kind: 1}
+	for at, generation := range []uint64{3, 4} {
+		key := append(binary.BigEndian.AppendUint64(nil, generation), damaged[8:]...)
+		pair.Rows[at] = mdbx.Mutation{DBI: nodes, Key: key, BeforePresent: true, AfterKind: mdbx.AfterAbsent}
+	}
+	publication := mdbx.TreeImagePublicationV1{Tag: 2, RecordLimit: 2, Authority: w.authority, Replay: func(_ *mdbx.Reader, yield func(mdbx.TreeImageRecordV1) error) error {
+		return imageHistorySteps(func() error { return yield(counters) }, func() error { return yield(pair) })
+	}}
+	err := w.owner.WithOperation(mdbx.LaneOperation, func(account *mdbx.OperationAccount) error {
+		truth, _, _, err := w.store.UpdateImageV1(account, func(*mdbx.Reader) (mdbx.TreeImagePublicationV1, error) { return publication, nil })
+		logicalMDBXAssert(t, truth == mdbx.CommitTruthNew, "leaf deletion: %v", truth)
+		return err
+	})
+	logicalMDBXAssert(t, err == nil, "leaf deletion: %v", err)
+}
+
+// testRefusalMissingNode deletes the first leaf of both roles and restores that of the healthy role. The other rows of the pair stay.
 func testRefusalMissingNode(t *testing.T, s refusalStores) {
 	for i, role := range historyRoles {
 		damaged, healthy := refusalFirstRow(t, s.pruned, 3+uint64(i), 8), refusalFirstRow(t, s.pruned, 4-uint64(i), 8)
 		remove := func(t *testing.T, w *admissionWorld) {
 			t.Helper()
-			meta, nodes := mdbx.TreeSchemaV1DBIs()[0], mdbx.TreeSchemaV1DBIs()[8]
-			counters := imagePairRecord(meta, 0x10, 3, 4, rtImageRow(t, &btWorld{s: w.store}, btMeta(0x10, 3)))
-			counters.Rows[0].BeforePresent, counters.Rows[1].BeforePresent = true, true
-			pair := mdbx.TreeImageRecordV1{Kind: 1}
-			for at, generation := range []uint64{3, 4} {
-				key := append(binary.BigEndian.AppendUint64(nil, generation), damaged.Key[8:]...)
-				pair.Rows[at] = mdbx.Mutation{DBI: nodes, Key: key, BeforePresent: true, AfterKind: mdbx.AfterAbsent}
-			}
-			publication := mdbx.TreeImagePublicationV1{Tag: 2, RecordLimit: 2, Authority: w.authority, Replay: func(_ *mdbx.Reader, yield func(mdbx.TreeImageRecordV1) error) error {
-				return imageHistorySteps(func() error { return yield(counters) }, func() error { return yield(pair) })
-			}}
-			err := w.owner.WithOperation(mdbx.LaneOperation, func(account *mdbx.OperationAccount) error {
-				truth, _, _, err := w.store.UpdateImageV1(account, func(*mdbx.Reader) (mdbx.TreeImagePublicationV1, error) { return publication, nil })
-				logicalMDBXAssert(t, truth == mdbx.CommitTruthNew, "leaf deletion: %v", truth)
-				return err
-			})
-			logicalMDBXAssert(t, err == nil, "leaf deletion: %v", err)
+			want, counters := refusalPairRows(t, w)
+			refusalRemoveNodes(t, w, damaged.Key, counters[0])
 			seedHistoryRow(t, w.historyTestWorld, 8, healthy.Key, healthy.Value)
+			want[2+i] = slices.DeleteFunc(want[2+i], func(row mdbx.PrefixRow) bool { return bytes.Equal(row.Key, damaged.Key) })
+			rows, kept := refusalPairRows(t, w)
+			logicalMDBXAssert(t, allImageChecks(len(want[2+i]) == 10, reflect.DeepEqual(rows, want), reflect.DeepEqual(kept, counters)), "rows of the pair after the deletion: %d nodes of role %d", len(rows[2+i]), role)
 			absent, err := mdbx.FixtureRawRowEqual(w.store, 8, damaged.Key, nil)
 			logicalMDBXAssert(t, allImageChecks(err == nil, absent, bytes.Equal(w.historyControl(t, 2), w.authority)), "absent leaf = %t, %v", absent, err)
 		}
@@ -669,9 +757,10 @@ func testRefusalMissingNode(t *testing.T, s refusalStores) {
 
 // testRefusalKeys seeds one row of the CURRENT target generation whose key has a malformed rest.
 func testRefusalKeys(t *testing.T, s refusalStores) {
-	walk := func(stream ImageSeedWalkStreamV1) refusalEvidence {
-		return refusalStream(ImageSeedWalkOriginNativeV1, refusalCurrent, stream, refusalKeyError)
+	walk := func(stream ImageSeedWalkStreamV1, err func(testing.TB, error)) refusalEvidence {
+		return refusalStream(ImageSeedWalkOriginNativeV1, refusalCurrent, stream, err)
 	}
+	shape := outcomeExpectEngine(mdbx.EngineLocalInvariant, "prefix-page", -30779)
 	index := func(rank uint8) refusalEvidence {
 		return refusalNative(refusalPrefix(rank), "", "integrity", "nonlocalizable")
 	}
@@ -683,20 +772,20 @@ func testRefusalKeys(t *testing.T, s refusalStores) {
 		evidence refusalEvidence
 		headers  uint64
 		want     refusalWant
+		err      func(testing.TB, error)
 	}{
-		{"node", 8, append(make([]byte, 36), 0, 1), 140, walk(ImageSeedWalkStreamNodeV1), 0, refusalConverts},
-		{"entry", 1, make([]byte, 35), 20, walk(ImageSeedWalkStreamEntryV1), 0, refusalConverts},
-		{"owner", 7, make([]byte, 31), 8, index(7), 721, refusalConverts},
-		{"index", 2, make([]byte, 7), 104, index(2), 721, refusalIntegrity},
+		{"node", 8, append(make([]byte, 36), 0, 1), 140, walk(ImageSeedWalkStreamNodeV1, refusalKeyError), 0, refusalConverts, refusalKeyError},
+		{"entry", 1, make([]byte, 35), 20, walk(ImageSeedWalkStreamEntryV1, refusalKeyError), 0, refusalConverts, refusalKeyError},
+		{"owner", 7, make([]byte, 31), 8, index(7), 721, refusalConverts, refusalKeyError},
+		{"index", 2, make([]byte, 7), 104, index(2), 721, refusalIntegrity, refusalKeyError},
+		{"node_of_78_bytes", 8, make([]byte, 70), 32, walk(ImageSeedWalkStreamNodeV1, shape), 0, refusalWant{category: testOutcomeLocalInvariant}, shape},
 	} {
-		want := tc.want.closed().by(refusalKeyError)
 		checkRefusalReads(t, []refusalRead{{headers: tc.headers, refusalCase: refusalCase{
-			name: tc.name, stored: s.pruned, damage: refusalSeed(tc.rank, append(binary.BigEndian.AppendUint64(nil, 3), tc.rest...), make([]byte, tc.width)), want: want,
-			evidence: func(t *testing.T, a *refusalAttempt) {
-				t.Helper()
-				refusalKeyError(t, a.refusal.err)
-				tc.evidence(t, a)
+			name: tc.name, stored: s.pruned, damage: refusalSeed(tc.rank, append(binary.BigEndian.AppendUint64(nil, 3), tc.rest...), make([]byte, tc.width)), want: tc.want.closed(),
+			prepare: func(t *testing.T, a *refusalAttempt) {
+				a.found = func() { tc.err(t, a.refusal.err) } // the refusal itself comes before what the decision makes of it
 			},
+			evidence: tc.evidence,
 		}}})
 	}
 }
@@ -727,6 +816,19 @@ func testRefusalDamagedPage(t *testing.T, s refusalStores) {
 		},
 	}
 	tc.check(t)
+}
+
+// testRefusalNextBlock stores the block of height 720 beyond the 720 committed heights. The unfinished history keeps its evidence and its price.
+func testRefusalNextBlock(t *testing.T, s refusalStores) {
+	without := refusalRead{headers: 720, refusalCase: refusalCase{stored: s.short, evidence: refusalLaw(historyShortPrefix(), "recovery artifact"), want: *refusalShortHistory}}
+	with := without
+	with.damage = func(t *testing.T, w *admissionWorld) {
+		t.Helper()
+		seedHistoryRow(t, w.historyTestWorld, 3, w.facts[720].Hash[:], w.facts[720].RawHeader[:])
+		seedHistoryRow(t, w.historyTestWorld, 4, w.facts[720].Hash[:], w.body(720))
+	}
+	plain, beyond := without.check(t), with.check(t)
+	logicalMDBXAssert(t, plain.alias.Spent() == beyond.alias.Spent(), "spent %+v with the next block, want %+v", beyond.alias.Spent(), plain.alias.Spent())
 }
 
 // refusalWrongGenesis is the PRUNED store with the header of height 1 under the hash of genesis.
@@ -781,6 +883,10 @@ func testRefusalControls(t *testing.T, s refusalStores) {
 		{refusalCase: refusalCase{name: "schema", stored: s.pruned, damage: changed(0, flip), evidence: control(0, "schema version"), want: refusalIntegrity}},
 		{refusalCase: refusalCase{name: "config", stored: s.pruned, damage: changed(1, func([]byte) []byte { return logicalMDBXMust(config.Encode()) }), evidence: control(1, "opening config"), want: refusalIntegrity}},
 		{refusalCase: refusalCase{name: "database", stored: s.pruned, damage: changed(3, flip), evidence: control(3, "database id"), want: refusalIntegrity}},
+		{refusalCase: refusalCase{
+			name: "database_of_31_bytes", stored: s.pruned, damage: changed(3, func(raw []byte) []byte { return raw[:31] }), want: refusalIntegrity.closed(),
+			evidence: refusalNative(refusalAt(imageHistoryRow{key: []byte{3}}), "", "integrity", "nonlocalizable"),
+		}},
 		{refusalCase: refusalCase{name: "no_body_count", stored: s.short, damage: payload(func(raw []byte) []byte { return raw[:len(raw)-8] }), evidence: checkpoint, want: refusalIntegrity}},
 		{refusalCase: refusalCase{
 			name: "body_count_722", stored: s.short, evidence: checkpoint, want: refusalIntegrity,
@@ -860,7 +966,8 @@ func testRefusalDuties(t *testing.T, s refusalStores) {
 	})
 }
 
-// testRefusalWalkCeiling stops the walk one page or one byte below its need before the plan reads the damaged genesis header.
+// testRefusalWalkCeiling stops the walk one page or one byte below its need before the plan reads the damaged genesis header, and at a poll
+// of the context before its first page.
 func testRefusalWalkCeiling(t *testing.T, s refusalStores) {
 	evidence := refusalStream(ImageSeedWalkOriginCapacityV1, refusalLag, ImageSeedWalkStreamNodeV1, outcomeExpectSameErr(ErrImageSeedWalkBudgetV1))
 	for name, change := range map[string]func(*ImageSeedWalkLimitsV1){
@@ -872,6 +979,17 @@ func testRefusalWalkCeiling(t *testing.T, s refusalStores) {
 		tc.request = func(request *ImageCompleteRequestV1) { change(&request.WalkLimits) }
 		checkRefusalReads(t, []refusalRead{tc})
 	}
+	checkRefusalReads(t, []refusalRead{{refusalCase: refusalCase{
+		name: "canceled", stored: s.pruned, want: refusalWant{category: testOutcomeLocalCanceled}, then: refusalAccepted,
+		evidence: refusalStream(ImageSeedWalkOriginCanceledV1, refusalCurrent, ImageSeedWalkStreamEntryV1, outcomeExpectSameErr(context.Canceled)),
+		prepare: func(_ *testing.T, a *refusalAttempt) {
+			a.hook = func(site string) { // only the walk polls the context twice without another callback between
+				if n := len(a.calls); site == "context" && n > 1 && a.calls[n-2] == site {
+					a.end(context.Canceled)
+				}
+			}
+		},
+	}}})
 }
 
 // testRefusalFailedReads fails one native read. Only an independent duty for exactly that row makes it a read of a canonical artifact.
@@ -899,7 +1017,10 @@ func testRefusalFailedReads(t *testing.T, s refusalStores) {
 		{"binding", s.pruned, 0, btMeta(0x11, 3), nil, unread(refusalAt(refusalMeta(0x11, refusalCurrent))), 0, refusalUnread},
 		{"header", s.pruned, 3, genesis[:], nil, header, 1, refusalUnread},
 		{"owed_header", s.pruned, 3, genesis[:], refusalDuty(refusalHeaders, genesis), header, 1, refusalOwedRead},
+		{"header_with_a_duty_for_height_1", s.pruned, 3, genesis[:], refusalDuty(refusalHeaders, facts[1].Hash), header, 1, refusalUnread},
+		{"header_with_a_duty_for_its_body", s.pruned, 3, genesis[:], refusalDuty(refusalBodies, genesis), header, 1, refusalUnread},
 		{"evidence", s.pruned, 0, record, nil, evidence, 721, refusalUnread},
+		{"evidence_with_a_duty_for_another_id", s.pruned, 0, record, refusalDuty(refusalRecords, genesis), evidence, 721, refusalUnread},
 		{"owed_evidence", s.pruned, 0, record, refusalDuty(refusalRecords, id), evidence, 721, refusalOwedRead},
 		{"body", s.whole, 4, genesis[:], nil, body, 1, refusalUnread},
 		{"owed_body", s.whole, 4, genesis[:], refusalDuty(refusalBodies, genesis), body, 1, refusalOwedRead},
@@ -934,11 +1055,16 @@ func testRefusalConfirmingHeader(t *testing.T, s refusalStores) {
 		name: "unread_second_of_two", stored: s.short, damage: refusalIndex(2, refusalCurrent, 1, refusalNames(s.short.world.facts[0].Hash)),
 		evidence: refusalRow(2, refusalCurrent, 1, "index hash"), want: refusalUnread.at(refusalHeader, refusalGet).by(eio),
 	}}
-	for _, tc := range []*refusalRead{&failed, &owed, &second} {
+	named := s.short.world.facts[2].Hash // no read before the confirmation names it
+	unowed := refusalRead{headers: 2, scenario: mdbx.SelectedDamageGetEIO, rank: 3, key: named[:], refusalCase: refusalCase{
+		name: "unread_named_header_with_a_duty_for_the_path", stored: s.short, damage: refusalIndex(2, refusalCurrent, 1, refusalNames(named)), request: refusalDuty(refusalHeaders, own.Hash),
+		evidence: refusalRow(2, refusalCurrent, 1, "index hash"), want: refusalUnread.at(refusalGet).by(eio),
+	}}
+	for _, tc := range []*refusalRead{&failed, &owed, &second, &unowed} {
 		tc.evidence = refusalClosedRow(tc.evidence)
 	}
 	short.evidence = refusalClosedRow(short.evidence)
-	checkRefusalReads(t, []refusalRead{absent, genesis, nonce, short, failed, owed, second})
+	checkRefusalReads(t, []refusalRead{absent, genesis, nonce, short, failed, owed, second, unowed})
 }
 
 // refusalClosedRow reopens the store of an attempt that ended it before evidence compares the stored row.
@@ -969,40 +1095,69 @@ func refusalDuring(change func(*refusalAttempt)) func(*testing.T, *refusalAttemp
 
 func refusalRevoke(a *refusalAttempt) { a.revoked = true }
 
-// testRefusalStoppedReads loses the guard during the first of two Gets and during a Get that fails, and fails the reread of a surplus row.
+// testRefusalStoppedReads loses the guard during the first of two Gets and fails the reread of a surplus row. No callback follows a failed Get.
 func testRefusalStoppedReads(t *testing.T, s refusalStores) {
-	stale := refusalWant{category: testOutcomeStalePlan, cause: refusalStops("stale source guard")}
+	stale := refusalWant{category: testOutcomeStalePlan, cause: refusalStops("stale source guard", nil)}
 	two := refusalRead{headers: 2, refusalCase: refusalCase{
 		name: "guard_lost_during_the_first_of_two", stored: s.short, damage: refusalIndex(2, refusalCurrent, 1, refusalNames(s.short.world.facts[0].Hash)),
 		prepare: refusalDuring(refusalRevoke), evidence: refusalRow(2, refusalCurrent, 1, "index hash"), want: stale.at(refusalGet),
 	}}
-	unread := func(t *testing.T, a *refusalAttempt) {
-		refusalDuring(refusalRevoke)(t, a)
-		_ = a.selected(t, mdbx.SelectedDamageGetEIO, 3, a.world.facts[1].Hash[:])
-	}
 	row := refusalAboveBase(s, "unread_row", s.pruned.world.facts[0].Hash, refusalStoreHeader(0, 0))
 	row.headers, row.scenario, row.rank, row.key = 721, mdbx.SelectedDamageGetEIO, 2, logicalMDBXMust(mdbx.HeightKey(3, 721))
 	row.want = refusalUnread.at(refusalGet).by(outcomeExpectEngine(mdbx.EngineIO, "get", 5))
 	checkRefusalReads(t, []refusalRead{two, row})
-	t.Run("guard_lost_after_a_failed_get", func(t *testing.T) {
+	t.Run("no_callback_after_a_failed_get", func(t *testing.T) {
 		tc := refusalWork3(s, "")
-		tc.prepare, tc.want, tc.evidence = unread, refusalUnread.at(refusalGet).by(outcomeExpectEngine(mdbx.EngineIO, "get", 5)), refusalClosedRow(tc.evidence)
-		a := tc.refusalCase.check(t)
+		tc.scenario, tc.rank, tc.key, tc.prepare = mdbx.SelectedDamageGetEIO, 3, s.short.world.facts[1].Hash[:], refusalDuring(refusalRevoke)
+		tc.want, tc.evidence = refusalUnread.at(refusalGet).by(outcomeExpectEngine(mdbx.EngineIO, "get", 5)), refusalClosedRow(tc.evidence)
+		a := tc.check(t)
 		logicalMDBXAssert(t, !a.revoked, "a callback followed the failed Get")
 	})
 }
 
+// refusalFound runs change between the finding and its decision.
+func refusalFound(change func(*refusalAttempt)) func(*testing.T, *refusalAttempt) {
+	return func(_ *testing.T, a *refusalAttempt) { a.found = func() { change(a) } }
+}
+
+// refusalFullLane leaves no free byte of the lane to the decision.
+func refusalFullLane(_ *testing.T, a *refusalAttempt) {
+	a.beside = func(account *mdbx.OperationAccount, run func() error) error {
+		return account.WithReservation(mdbx.LaneMaxBytes-mdbx.FixtureReservationLive(a.world.owner), run)
+	}
+}
+
+// testRefusalWithoutHeader requires no poll and no reservation of a decision whose finding requires no header.
+func testRefusalWithoutHeader(t *testing.T, s refusalStores) {
+	current, leaf := refusalMeta(0x10, refusalCurrent), refusalFirstRow(t, s.pruned, 3, 8)
+	leaf.Value[0] ^= 0xff
+	missing := refusalRead{refusalCase: refusalCase{name: "missing_counter", stored: s.pruned, damage: refusalDropControl(current), evidence: refusalControl(current, refusalMissing), want: refusalConverts}}
+	unequal := refusalRead{refusalCase: refusalCase{
+		name: "unequal_leaf", stored: s.pruned, damage: refusalSeed(8, leaf.Key, leaf.Value), evidence: refusalSeedMismatch(refusalCurrent, 5, leaf.Key),
+		want: refusalConverts.by(refusalMismatch(refusalCurrent, 5, leaf.Key)),
+	}}
+	for _, tc := range []refusalRead{missing, unequal} {
+		revoked, full := tc, tc
+		revoked.name, revoked.prepare = tc.name+"/guard_lost", refusalFound(refusalRevoke)
+		full.name, full.prepare = tc.name+"/no_free_byte", refusalFullLane
+		checkRefusalReads(t, []refusalRead{revoked, full})
+	}
+}
+
 // testRefusalConfirmingPolls changes the attempt between the finding and the first confirming Get, or during it.
 func testRefusalConfirmingPolls(t *testing.T, s refusalStores) {
-	found := func(change func(*refusalAttempt)) func(*testing.T, *refusalAttempt) {
-		return func(_ *testing.T, a *refusalAttempt) { a.found = func() { change(a) } }
-	}
-	stale := refusalWant{category: testOutcomeStalePlan, cause: refusalStops("stale source guard")}
-	canceled := refusalWant{category: testOutcomeLocalCanceled, cause: refusalStops("canceled")}
+	stale := refusalWant{category: testOutcomeStalePlan, cause: refusalStops("stale source guard", nil)}
+	canceled := refusalWant{category: testOutcomeLocalCanceled, cause: refusalStops("canceled", context.Canceled)}
 	restored := refusalConverts.at(refusalHeader)
-	full := func(_ *testing.T, a *refusalAttempt) {
-		a.beside = func(account *mdbx.OperationAccount, run func() error) error {
-			return account.WithReservation(mdbx.LaneMaxBytes-mdbx.FixtureReservationLive(a.world.owner), run)
+	capacity := refusalWant{category: testOutcomeStorageCapacity}
+	entry := func(a *refusalAttempt) { // the second Done after the finding comes directly before the entered scope reads its incarnation
+		seen := 0
+		a.hook = func(site string) {
+			if site == "done" {
+				if seen++; seen == 2 {
+					a.incarnation = 8
+				}
+			}
 		}
 	}
 	short := func(a *refusalAttempt) {
@@ -1022,9 +1177,15 @@ func testRefusalConfirmingPolls(t *testing.T, s refusalStores) {
 		{"guard_lost_during_the_get", nil, refusalDuring(refusalRevoke), stale.at(refusalGet), 2, &restored},
 		{"canceled_during_the_get", nil, refusalDuring(func(a *refusalAttempt) { a.end(context.Canceled) }), canceled.at(refusalGet), 2, &restored},
 		{"guard_lost_during_the_get_of_no_header", []refusalDamage{refusalDrop(3, 0, 1)}, refusalDuring(refusalRevoke), stale.at(refusalGet), 2, nil},
-		{"changed_incarnation", nil, found(func(a *refusalAttempt) { a.incarnation = 8 }), stale, 1, &restored},
-		{"no_free_byte", nil, full, refusalWant{category: testOutcomeStorageCapacity, cause: refusalStops("insufficient capacity")}, 1, &restored},
-		{"guard_lost_before_a_short_price", nil, found(short), stale, 1, &restored},
+		{"changed_incarnation", nil, refusalFound(func(a *refusalAttempt) { a.incarnation = 8 }), stale, 1, &restored},
+		{"changed_incarnation_after_the_deadline", nil, refusalFound(func(a *refusalAttempt) { a.incarnation, a.now = 8, historyDeadline }), stale, 1, &restored},
+		{"changed_incarnation_at_the_entry", nil, refusalFound(entry), stale, 1, &restored},
+		{"no_free_byte", nil, refusalFullLane, capacity.by(refusalNoRoom), 1, &restored},
+		{"guard_lost_before_a_short_price", nil, refusalFound(short), stale, 1, &restored},
+		{"price_beyond_64_bits", nil, refusalFound(func(a *refusalAttempt) {
+			balance := &a.alias.state.balance
+			balance.initial.HashBytes, balance.spent.HashBytes = math.MaxUint64, math.MaxUint64-147
+		}), capacity.by(refusalStops("charge overflow", nil)), 1, &restored},
 	} {
 		read := refusalWork3(s, tc.name, tc.more...)
 		read.prepare, read.want, read.headers, read.then = tc.prepare, tc.want, tc.headers, tc.then

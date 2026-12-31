@@ -3,11 +3,13 @@
 package consensus
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"runtime/debug"
 	"testing"
 
@@ -28,7 +30,9 @@ type (
 		request func(*ImageCompleteRequestV1)
 		found   func() // runs between the refusal and its decision
 		refusal *imageCompleteRefusal
-		spent   historyBudget // before the decision
+		first   historyBudget // at the refusal
+		spent   historyBudget // before the decision, after found
+		record  []any         // of the evidence before the decision, detached
 	}
 	// refusalWant is the required outcome of one attempt. An empty category requires that no merged call refused.
 	refusalWant struct {
@@ -36,10 +40,11 @@ type (
 		converts bool
 		envelope func(*mdbx.TreeAuthorityV1) // edits the stored envelope into that of the request
 		tip      uint64
-		cause    func(testing.TB, error) // nil for the identical error of the refusing call
-		spent    historyBudget           // by the decision
-		unusable bool                    // the store takes no further native operation
-		recorded bool                    // the native error holds the refused read behind another first cause
+		cause    func(testing.TB, error)           // nil for the identical error of the refusing call
+		spent    historyBudget                     // by the decision
+		unusable bool                              // the store takes no further native operation
+		recorded bool                              // the native error holds the refused read behind another first cause
+		evidence func(*testing.T, *refusalAttempt) // of a next attempt that is refused again
 	}
 	// refusalCase damages a copy of stored or changes one attempt on it. then is the outcome of the next attempt without that change.
 	refusalCase struct {
@@ -56,7 +61,9 @@ type (
 
 var (
 	refusalAccepted = &refusalWant{}
-	refusalUnended  = &refusalWant{category: testOutcomeRecoveryArtifact}
+	// The next attempt on an intact record whose entry or whose history has not ended.
+	refusalOpenEntry    = &refusalWant{category: testOutcomeRecoveryArtifact, evidence: refusalLaw(historyLawError(ImageCompleteFailureUnfinishedEntryV1, ImageCompleteSourceStoredCheckpointV1, ImageCompleteFieldTerminalV1, nil), "recovery artifact")}
+	refusalShortHistory = &refusalWant{category: testOutcomeRecoveryArtifact, evidence: refusalLaw(historyShortPrefix(), "recovery artifact")}
 )
 
 // refusalStore keeps w with the bytes of its stored authority.
@@ -73,6 +80,24 @@ func refusalWorld(t *testing.T, stored *historyStored) *admissionWorld {
 
 func newRefusalAttempt(w *admissionWorld) *refusalAttempt {
 	return &refusalAttempt{completeRun: newCompleteRun(w.historyTestWorld, 1), world: w}
+}
+
+// refusalRecord copies the whole evidence. The errors stay the same values.
+func refusalRecord(f *ImageCompleteHistoryFailureV1) []any {
+	if f == nil {
+		return nil
+	}
+	row := f.imageHistoryRow
+	row.key = bytes.Clone(row.key)
+	return []any{row, f.imageHistoryVerdict, bytes.Clone(f.value), bytes.Clone(f.want), f.below, f.ordinal, f.cause, f.status}
+}
+
+// sameRefusalRecord compares two copies, the errors by identity.
+func sameRefusalRecord(a, b []any) bool {
+	if len(a) != len(b) || len(a) == 0 {
+		return len(a) == len(b)
+	}
+	return reflect.DeepEqual(a[:6], b[:6]) && a[6] == b[6] && a[7] == b[7]
 }
 
 // refused makes the history check, the walk and the plan until one of them refuses and keeps its evidence. No descriptor of the plan is published.
@@ -134,6 +159,7 @@ func (a *refusalAttempt) planner(t *testing.T) outcomePlanner {
 				decision.cause = errHistoryStop
 				return nil
 			}
+			a.first, a.record = a.alias.Spent(), refusalRecord(a.refusal.failure)
 			if a.found != nil {
 				a.found()
 			}
@@ -148,7 +174,7 @@ func (a *refusalAttempt) planner(t *testing.T) outcomePlanner {
 	}
 }
 
-// run makes the attempt and checks its outcome, the balance of the decision, the next native call and the stored bytes.
+// run makes the attempt and checks its outcome, the balance of the decision, the next native call, the unchanged evidence and the stored bytes.
 func (a *refusalAttempt) run(t *testing.T, want refusalWant) ImageCompleteOutcomeV1 {
 	t.Helper()
 	w := a.world.historyTestWorld
@@ -181,6 +207,7 @@ func (a *refusalAttempt) run(t *testing.T, want refusalWant) ImageCompleteOutcom
 	}
 	a.hook = nil
 	assertOutcomeNextNativeCall(t, w, binding, out)
+	logicalMDBXAssert(t, sameRefusalRecord(a.record, refusalRecord(a.refusal.failure)), "the decision changed the evidence to %+v", a.refusal.failure)
 	logicalMDBXAssert(t, w.image(t) == before, "the refusal changed the stored bytes")
 	return out
 }
@@ -207,7 +234,11 @@ func (tc *refusalCase) check(t *testing.T) *refusalAttempt {
 	a.run(t, tc.want)
 	tc.evidence(t, a)
 	if tc.then != nil {
-		newRefusalAttempt(a.world).run(t, *tc.then)
+		next := newRefusalAttempt(a.world)
+		next.run(t, *tc.then)
+		if tc.then.evidence != nil {
+			tc.then.evidence(t, next)
+		}
 	}
 	return a
 }
@@ -265,9 +296,57 @@ func TestImageCompleteRefusalEligibility(t *testing.T) {
 	t.Run("stored_heights", testRefusalStoredHeights)
 	t.Run("source", func(t *testing.T) { testRefusalSource(t, pruned, archives) })
 	t.Run("bounds", func(t *testing.T) { testRefusalBounds(t, pruned) })
+	t.Run("read_classes", testRefusalReadClasses)
 }
 
-// testRefusalBounds stops the plan at the poll after its ninth Get, that of the CURRENT counter, and at its record bound.
+// testRefusalReadClasses judges the category of a failed read alone, for a control, a counter of the target and a header without and with its duty.
+func testRefusalReadClasses(t *testing.T) {
+	const recovery, canonical, integrity, local, capacity = testOutcomeRecoveryArtifact, testOutcomeCanonicalArtifactRead, testOutcomeStoreIntegrity, testOutcomeLocalInvariant, testOutcomeStorageCapacity
+	hash := testHashByte(0x21)
+	owed := []ImageCompleteOwnershipDutyV1{{Digest: hash, Owner: admissionOwner}}
+	for _, tc := range []struct {
+		name    string
+		class   mdbx.EngineClass // empty for an error that is no engine error
+		control string
+		other   string
+		owed    string
+	}{
+		{"integrity", mdbx.EngineIntegrity, integrity, integrity, integrity},
+		{"io", mdbx.EngineIO, testOutcomeStorageIO, recovery, canonical},
+		{"concurrency", mdbx.EngineConcurrency, testOutcomeStorageConcur, recovery, canonical},
+		{"transaction", mdbx.EngineTransaction, testOutcomeStorageTxn, recovery, canonical},
+		{"capacity", mdbx.EngineCapacity, capacity, capacity, capacity},
+		{"local_invariant", mdbx.EngineLocalInvariant, local, local, local},
+		{"invalid_input", mdbx.EngineInvalidInput, local, local, local},
+		{"state_mismatch", mdbx.EngineStateMismatch, local, local, local},
+		{"no_engine_error", "", recovery, recovery, canonical},
+	} {
+		for _, at := range []struct {
+			name   string
+			row    imageHistoryRow
+			duties []ImageCompleteOwnershipDutyV1
+			want   string
+		}{
+			{"control", imageHistoryRow{key: []byte{2}}, nil, tc.control},
+			{"target_counter", imageHistoryRow{role: ImageSeedRoleCurrentV1, generation: 3, key: btMeta(0x10, 3)}, nil, tc.other},
+			{"header", imageHistoryRow{rank: 3, known: true, height: 1, hash: hash, key: hash[:]}, nil, tc.other},
+			{"owed_header", imageHistoryRow{rank: 3, known: true, height: 1, hash: hash, key: hash[:]}, owed, tc.owed},
+		} {
+			t.Run(tc.name+"/"+at.name, func(t *testing.T) {
+				err := error(&mdbx.EngineError{Class: tc.class, Operation: "get", Code: 1})
+				if tc.class == "" {
+					err = io.ErrUnexpectedEOF
+				}
+				retention := &ImageCompleteRetentionV1{Duties: ImageCompleteDutiesV1{Headers: at.duties}}
+				r := &imageCompleteRefusal{admission: &imageCompleteAdmission{request: ImageCompleteRequestV1{Retention: retention}}}
+				got := r.readCategory(err, at.row, at.row.convertible())
+				logicalMDBXAssert(t, got == at.want, "category = %q, want %q", got, at.want)
+			})
+		}
+	}
+}
+
+// testRefusalBounds stops the plan at the poll after its fifth Get, that of the CURRENT counter and the ninth of the attempt, and at its record bound.
 func testRefusalBounds(t *testing.T, stored *historyStored) {
 	stopped := func(row imageHistoryRow, kind imageHistoryRefusalKind) func(*testing.T, *refusalAttempt) {
 		return func(t *testing.T, a *refusalAttempt) {
@@ -304,9 +383,9 @@ func testRefusalRecords(t *testing.T, pruned *historyStored, archives map[uint64
 	none := func(summary *ImageCompleteTerminalSummaryV1) { *summary = ImageCompleteTerminalSummaryV1{} }
 	recovery, stale := refusalWant{category: testOutcomeRecoveryArtifact}, refusalWant{category: testOutcomeStalePlan}
 	checkRefusals(t, []refusalCase{
-		{name: "unfinished_entry", stored: entered, request: refusalUnfinished(none), evidence: refusalLaw(unfinished, "recovery artifact"), want: recovery, then: refusalUnended},
-		{name: "unfinished_history", stored: archives[720], evidence: refusalLaw(historyShortPrefix(), "recovery artifact"), want: recovery, then: refusalUnended},
-		{name: "retired_pair_before_its_successor_ended", stored: reentered, request: refusalFacts(t, first), evidence: refusalLaw(unfinished, "recovery artifact"), want: recovery, then: refusalUnended},
+		{name: "unfinished_entry", stored: entered, request: refusalUnfinished(none), evidence: refusalLaw(unfinished, "recovery artifact"), want: recovery, then: refusalOpenEntry},
+		{name: "unfinished_history", stored: archives[720], evidence: refusalLaw(historyShortPrefix(), "recovery artifact"), want: recovery, then: refusalShortHistory},
+		{name: "retired_pair_before_its_successor_ended", stored: reentered, request: refusalFacts(t, first), evidence: refusalLaw(unfinished, "recovery artifact"), want: recovery, then: refusalOpenEntry},
 		{
 			name: "retired_pair_beside_a_terminal_successor", stored: retried, request: refusalFacts(t, first), want: stale, then: refusalAccepted,
 			evidence: refusalLaw(historyLawError(ImageCompleteFailureContradictionV1, expected, ImageCompleteFieldDestinationPairV1, nil), "local invariant"),
@@ -325,19 +404,34 @@ func testRefusalRecords(t *testing.T, pruned *historyStored, archives map[uint64
 			evidence: refusalLaw(historyLawError(ImageCompleteFailureMissingQualificationV1, terminal, ImageCompleteFieldAfterBaseSupplyV1, nil), "recovery artifact"),
 		},
 	})
-	t.Run("replacement_of_another_release", func(t *testing.T) {
-		other := func(intent *ImageSourceIntentV1) { intent.Context.ReleasePinDigest = testHashByte(0x99) }
-		cause := historyOuterCause(t, refusalWorld(t, economy).historyTestWorld, other)
-		tc := refusalCase{
-			stored: economy, want: refusalWant{category: testOutcomeStoreIntegrity}, then: refusalAccepted,
+	testRefusalOuterRecords(t, first, economy)
+}
+
+// testRefusalOuterRecords gives the outer record of another release beside a replacement, and that of a replacement beside an ordinary installation.
+func testRefusalOuterRecords(t *testing.T, ordinary, economy *historyStored) {
+	law := func(stored *historyStored, change func(*ImageSourceIntentV1), disposition string) func(*testing.T, *refusalAttempt) {
+		cause := historyOuterCause(t, refusalWorld(t, stored).historyTestWorld, change)
+		return refusalLaw(historyLawError(ImageCompleteFailureContradictionV1, ImageCompleteSourceOuterIntentV1, ImageCompleteFieldOuterIntentV1, cause), disposition)
+	}
+	other := func(intent *ImageSourceIntentV1) { intent.Context.ReleasePinDigest = testHashByte(0x99) }
+	checkRefusals(t, []refusalCase{
+		{
+			name: "replacement_of_another_release", stored: economy, want: refusalWant{category: testOutcomeStoreIntegrity}, then: refusalAccepted,
 			request: func(request *ImageCompleteRequestV1) {
 				intent := economy.world.intent
 				other(&intent)
 				request.Outer.Raw = logicalMDBXMust(intent.Encode())
 			},
-			evidence: refusalLaw(historyLawError(ImageCompleteFailureContradictionV1, outer, ImageCompleteFieldOuterIntentV1, cause), "integrity"),
-		}
-		tc.check(t)
+			evidence: law(economy, other, "integrity"),
+		},
+		{
+			name: "replacement_beside_an_ordinary_record", stored: ordinary, want: refusalWant{category: testOutcomeRecoveryArtifact}, then: refusalAccepted,
+			request: func(request *ImageCompleteRequestV1) {
+				refusalFacts(t, economy)(request)
+				request.Outer = &ImageCompleteOuterRecordV1{Found: true, Raw: logicalMDBXMust(economy.world.intent.Encode())}
+			},
+			evidence: law(ordinary, func(intent *ImageSourceIntentV1) { *intent = economy.world.intent }, "recovery artifact"),
+		},
 	})
 }
 
@@ -407,32 +501,38 @@ func testRefusalProtectedHeaders(t *testing.T, pruned *historyStored, archives m
 	}
 	work := func(fact *ImageCompleteHeaderFactV1) { fact.CumulativeChainwork[39]++ }
 	checkRefusals(t, []refusalCase{
-		{name: "work_of_height_1", stored: archives[720], prepare: wrong(1, work), evidence: protected(1), want: local, then: refusalUnended},
+		{name: "work_of_height_1", stored: archives[720], prepare: wrong(1, work), evidence: protected(1), want: local, then: refusalShortHistory},
 		{
-			name: "parent_of_height_1", stored: archives[720], evidence: protected(1), want: local, then: refusalUnended,
+			name: "parent_of_height_1", stored: archives[720], evidence: protected(1), want: local, then: refusalShortHistory,
 			prepare: wrong(1, func(fact *ImageCompleteHeaderFactV1) { fact.Parent[0] ^= 1 }),
 		},
 		{name: "work_of_height_2_in_the_plan", stored: pruned, prepare: wrong(2, work), evidence: protected(2), want: local, then: refusalAccepted},
 	})
 }
 
-// testRefusalStoredHeights stores the hash of the header at height 1 as the base, the pin and the target.
+// testRefusalStoredHeights stores the hash of the header at height 1 as the base, the pin and the target, and a base root that the header at the base
+// disproves. The path of the request stays the true one.
 func testRefusalStoredHeights(t *testing.T) {
-	for i, field := range []string{"base height", "pin height", "target height"} {
-		kind := []string{"base_height", "pin_height", "target_height"}[i]
-		tc := refusalCase{
-			name: kind, stored: refusalStore(t, newCompleteSyntheticWorld(t, 0xc4+byte(i), kind)), want: refusalWant{category: testOutcomeStoreIntegrity},
+	for i, tc := range []struct {
+		kind, field string
+		height      uint64
+	}{{"base_height", "base height", 1}, {"pin_height", "pin height", 1}, {"target_height", "target height", 1}, {"base_root", "base root", 720}} {
+		stored := refusalStore(t, newCompleteSyntheticWorld(t, 0xc4+byte(i), tc.kind))
+		base, err := ParseInitial148HeaderBytes(stored.world.facts[720].RawHeader[:])
+		logicalMDBXAssert(t, err == nil, "header of the base: %v", err)
+		checkRefusals(t, []refusalCase{{
+			name: tc.kind, stored: stored, want: refusalWant{category: testOutcomeStoreIntegrity},
+			request: func(request *ImageCompleteRequestV1) {
+				path := stored.world.path
+				request.Path.Context.PinBlockHash, request.Path.Target.TipHash = path.pinHash100, path.tipHash
+				request.Path.Base.BlockHash, request.Path.Base.UTXORoot = path.baseHash, base.UtxoRoot
+			},
 			evidence: func(t *testing.T, a *refusalAttempt) {
 				t.Helper()
-				row := imageHistoryRow{known: true, height: 1, key: []byte{2}}
-				assertHistoryEvidence(t, a.refusal.failure, a.refusal.err, row, imageHistoryVerdict{"control damage", field, "integrity", "nonlocalizable"}, nil)
+				row := imageHistoryRow{known: true, height: tc.height, key: []byte{2}}
+				assertHistoryEvidence(t, a.refusal.failure, a.refusal.err, row, imageHistoryVerdict{"control damage", tc.field, "integrity", "nonlocalizable"}, nil)
 			},
-		}
-		tc.request = func(request *ImageCompleteRequestV1) {
-			path := tc.stored.world.path
-			request.Path.Context.PinBlockHash, request.Path.Base.BlockHash, request.Path.Target.TipHash = path.pinHash100, path.baseHash, path.tipHash
-		}
-		checkRefusals(t, []refusalCase{tc})
+		}})
 	}
 }
 
@@ -469,7 +569,7 @@ func testRefusalSource(t *testing.T, pruned *historyStored, archives map[uint64]
 	} {
 		checkRefusals(t, []refusalCase{{
 			name: "archive_" + tc.name, stored: archives[720], prepare: refusalFails(0, 1, tc.err, tc.beside),
-			evidence: refusalSource(0), want: refusalWant{category: tc.category, cause: outcomeExpectSameErr(tc.err)}, then: refusalUnended,
+			evidence: refusalSource(0), want: refusalWant{category: tc.category, cause: outcomeExpectSameErr(tc.err)}, then: refusalShortHistory,
 		}})
 	}
 	for _, tc := range []struct {
