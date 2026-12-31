@@ -1,0 +1,656 @@
+//go:build rubin_mdbx_fixture && cgo && (darwin || linux) && (amd64 || arm64)
+
+package consensus
+
+import (
+	"context"
+	"io"
+	"math"
+	"testing"
+
+	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx"
+)
+
+type (
+	// publishRead is a refused call with a check of its native reads. Without counts only the calls of the native owner are checked.
+	publishRead struct {
+		publishCase
+		counts func(*testing.T, *mdbx.SelectedDamageEvidence)
+	}
+	// publishStores holds stores of six entries. short and whole are ARCHIVE stores of 720 and 721 committed heights.
+	publishStores struct{ pruned, short, whole *historyStored }
+)
+
+func newPublishStores(t *testing.T, tag byte) publishStores {
+	t.Helper()
+	archives := newHistoryArchives(t, tag+1, false, 720, 721)
+	return publishStores{refusalStore(t, newHistoryWorld(t, tag, 6, mdbx.StorageProfilePrunedV1, false)), archives[720], archives[721]}
+}
+
+// check counts the native reads of the refused call and requires that it began no writer.
+func (tc publishRead) check(t *testing.T) {
+	t.Helper()
+	var counts *mdbx.SelectedDamageEvidence
+	prepare := tc.prepare
+	tc.prepare = func(t *testing.T, a *publishAttempt) {
+		counts = a.selected(t, mdbx.SelectedDamageProbeOnly, 0, nil)
+		if prepare != nil {
+			prepare(t, a)
+		}
+	}
+	tc.seen = func(t *testing.T) {
+		t.Helper()
+		logicalMDBXAssert(t, allImageChecks(counts.BeginOld == 1, counts.BeginWrite == 0, counts.Commits == 0), "native calls = %+v", *counts)
+		if tc.counts != nil {
+			tc.counts(t, counts)
+		}
+	}
+	tc.publishCase.check(t)
+}
+
+// publishNative requires the Gets of ranks 0 and 3 and the pulls of entries and nodes.
+func publishNative(controls, headers, entries, nodes uint64) func(*testing.T, *mdbx.SelectedDamageEvidence) {
+	return func(t *testing.T, counts *mdbx.SelectedDamageEvidence) {
+		t.Helper()
+		got := [4]uint64{counts.OldGets[0], counts.OldGets[3], counts.OldPulls[1], counts.NodePulls}
+		logicalMDBXAssert(t, got == [4]uint64{controls, headers, entries, nodes}, "native Gets of controls and headers and pulls of entries and nodes = %v, want %d %d %d %d", got, controls, headers, entries, nodes)
+	}
+}
+
+// publishUntouched requires that no row was read.
+func publishUntouched(t *testing.T, counts *mdbx.SelectedDamageEvidence) {
+	t.Helper()
+	logicalMDBXAssert(t, allImageChecks(counts.OldGets == [8]uint64{}, counts.NodeGets == 0, counts.OldPulls == [8]uint64{}, counts.NodePulls == 0), "native reads = %+v, want none", *counts)
+}
+
+// publishFinding requires the evidence of one row with field as the first cause.
+func publishFinding(row imageHistoryRow, field string) func(testing.TB, error) {
+	return func(t testing.TB, err error) {
+		t.Helper()
+		finding, direct := any(err).(*imageHistoryFailure)
+		logicalMDBXAssert(t, direct && finding.rank == row.rank && finding.field == field && string(finding.key) == string(row.key), "first cause = %v, want %s at rank %d key %x", err, field, row.rank, row.key)
+	}
+}
+
+// TestPublishImageCompleteNativeReads covers damaged rows, duties, failed lookups and a changed guard, with the native reads of the refused call.
+func TestPublishImageCompleteNativeReads(t *testing.T) {
+	s := newPublishStores(t, 0x40)
+	var base []publishRead
+	for _, tc := range publishBaseCases(s.pruned, s.whole) {
+		base = append(base, publishRead{tc, publishUntouched})
+	}
+	for _, group := range []struct {
+		name  string
+		cases []publishRead
+	}{
+		{"base", base},
+		{"damage", publishDamageCases(t, s)},
+		{"duties", publishDutyCases(t, s)},
+		{"source", publishSourceCases(s)},
+		{"guard", publishGuardCases(s)},
+	} {
+		t.Run(group.name, func(t *testing.T) {
+			for _, tc := range group.cases {
+				t.Run(tc.name, func(t *testing.T) { tc.check(t) })
+			}
+		})
+	}
+	t.Run("guard_in_the_third_pass", func(t *testing.T) { testPublishThirdPass(t, s.pruned) })
+	t.Run("stored_genesis_rows", func(t *testing.T) { testPublishStoredGenesis(t, s.pruned) })
+}
+
+// publishDamageCases damages one row for each of the history check, the walk and the plan, and the shared header of genesis.
+func publishDamageCases(t *testing.T, s publishStores) []publishRead {
+	t.Helper()
+	leaf, counter, short := refusalFirstRow(t, s.pruned, 4, 8), refusalMeta(0x10, refusalCurrent), &s.short.world
+	leaf.Value[0] ^= 0xff
+	atWork := historySum(publishLookup, short.openingCost(), short.heightsCost(1), historyHeaderCost(), historyPoints(1), refusalHeader)
+	derived := historySum(publishPruned.walked(), historyPoints(4), completeMatchCost(&s.pruned.world), completeBase720.law)
+	tip := func(q *ImageCompleteRequestV1) { *q.ActiveTip = 2 }
+	converts := publishWant{category: testOutcomeRecoveryArtifact, native: true, converts: true}
+	by := func(want publishWant, spent historyBudget, cause func(testing.TB, error)) func(*testing.T, *publishAttempt) publishWant {
+		want.spent, want.cause = spent, cause
+		return publishWants(want)
+	}
+	return []publishRead{
+		{publishCase{
+			name: "index_work_of_height_1", stored: s.short, next: "native", change: tip, world: refusalIndex(2, refusalCurrent, 1, refusalWork(3)),
+			want: by(converts, atWork, publishFinding(short.historyPoint(t, 2, refusalCurrent, 1), "index work")),
+		}, publishNative(4, 2, 0, 0)},
+		{publishCase{
+			name: "lag_leaf", stored: s.pruned, next: "native", change: tip, world: refusalSeed(8, leaf.Key, leaf.Value),
+			want: by(converts, publishPruned.walked(), refusalMismatch(refusalLag, ImageSeedMismatchNodeUnequalV1, leaf.Key)),
+		}, publishNative(4, 0, 14, 24)},
+		{publishCase{
+			name: "missing_counter", stored: s.pruned, next: "native", change: tip, world: refusalDropControl(counter),
+			want: by(converts, historySum(derived, historyPoints(1)), publishFinding(counter, "missing row")),
+		}, publishNative(9, 0, 24, 44)},
+		{publishCase{
+			name: "other_header_of_genesis", stored: s.pruned, next: "native", world: refusalStoreHeader(0, 1),
+			want: by(publishWant{category: testOutcomeStoreIntegrity, native: true}, historySum(derived, historyPoints(9), historyHeaderCost()), publishFinding(s.pruned.world.historyPoint(t, 3, 0, 0), "shared header")),
+		}, publishNative(12, 1, 24, 44)},
+	}
+}
+
+// publishDutyCases gives a clean store one duty for a row that it does not hold.
+func publishDutyCases(t *testing.T, s publishStores) []publishRead {
+	t.Helper()
+	derived := historySum(publishPruned.walked(), historyPoints(4), completeMatchCost(&s.pruned.world), completeBase720.law)
+	cases := []publishRead{{publishCase{
+		name: "genesis_header", stored: s.pruned, next: "native", item: refusalDuty(refusalHeaders, s.pruned.world.facts[0].Hash),
+		want: publishWants(publishWant{
+			category: testOutcomeStoreIntegrity, native: true, spent: historySum(derived, historyPoints(9), historyHeaderCost()),
+			cause: publishFinding(s.pruned.world.historyPoint(t, 3, 0, 0), "missing row"),
+		}),
+	}, publishNative(12, 1, 24, 44)}}
+	for _, row := range []struct {
+		stored  *historyStored
+		shape   completeShape
+		headers uint64
+	}{{s.pruned, completeBase720, 721}, {s.whole, completeArchive, 721}} {
+		id := refusalEvidenceID(t, row.stored)
+		cases = append(cases, publishRead{publishCase{
+			name: publishProfile(row.stored) + "_evidence", stored: row.stored, next: "native", item: refusalDuty(refusalRecords, id),
+			want: func(_ *testing.T, a *publishAttempt) publishWant {
+				cause := publishFinding(imageHistoryRow{key: append([]byte{0x12}, id[:]...)}, "missing row")
+				return publishWant{category: testOutcomeStoreIntegrity, native: true, cause: cause, spent: a.unbuilt(row.shape)}
+			},
+		}, publishNative(13, row.headers, 24, 44)})
+	}
+	return cases
+}
+
+// publishFails lets the numbered lookup of the first call return err.
+func publishFails(number int, err error) func(*testing.T, *publishAttempt) {
+	return func(_ *testing.T, a *publishAttempt) {
+		a.source = func(lookup int, _ *ImageCompleteHeaderFactV1) error {
+			if lookup == number {
+				return err
+			}
+			return nil
+		}
+	}
+}
+
+// publishSourceCases fails one lookup of the base, the history check, the plan, its constructor and the first pass.
+func publishSourceCases(s publishStores) (cases []publishRead) {
+	damaged := &mdbx.EngineError{Class: mdbx.EngineIntegrity, Operation: "get", Code: -30793}
+	derived := historySum(publishPruned.walked(), historyPoints(8), completeMatchCost(&s.pruned.world), completeBase720.law)
+	for _, row := range []struct {
+		name   string
+		stored *historyStored
+		item   func(*ImageCompleteRequestV1)
+		lookup int
+		err    error
+		spent  historyBudget
+	}{
+		{"base_beside_a_header_duty", s.pruned, refusalDuty(refusalHeaders, s.pruned.world.facts[720].Hash), 1, io.ErrUnexpectedEOF, publishUnread},
+		{"history", s.whole, nil, 2, damaged, historySum(publishLookup, s.whole.world.openingCost(), publishUnread)},
+		{"plan", s.pruned, nil, 2, damaged, historySum(derived, publishUnread)},
+		{"constructor", s.pruned, nil, 723, damaged, publishPruned.planned()},
+		{"first_pass", s.pruned, nil, 1_444, damaged, publishPruned.whole()},
+	} {
+		cases = append(cases, publishRead{publishCase: publishCase{
+			name: row.name, stored: row.stored, next: "commit", item: row.item, prepare: publishFails(row.lookup, row.err),
+			want: func(_ *testing.T, a *publishAttempt) publishWant {
+				heights := publishHeights(a.w, 0)[:row.lookup]
+				return publishWant{category: testOutcomeRecoveryArtifact, native: true, cause: outcomeExpectSameErr(row.err), spent: row.spent, heights: heights}
+			},
+		}})
+	}
+	return cases
+}
+
+// publishGuardCases changes the incarnation or loses the guard after the last poll of the base lookup and after the walk.
+func publishGuardCases(s publishStores) (cases []publishRead) {
+	for _, at := range []struct {
+		name   string
+		number int
+		spent  historyBudget
+	}{{"before_the_history_check", 4, publishLookup}, {"before_the_plan", 5, publishPruned.walked()}} {
+		for name, change := range publishGuardChanges() {
+			cases = append(cases, publishRead{publishCase: publishCase{
+				name: name + "_" + at.name, stored: s.pruned, next: "commit", prepare: publishAtDone(at.number, change),
+				want: publishWants(publishWant{category: testOutcomeStalePlan, native: true, cause: admissionRefusal(imageHistoryStaleGuard, nil), spent: at.spent, heights: []uint64{720}}),
+			}})
+		}
+	}
+	return cases
+}
+
+func publishGuardChanges() map[string]func(*publishAttempt) {
+	return map[string]func(*publishAttempt){
+		"changed_incarnation": func(a *publishAttempt) { a.incarnation = 8 },
+		"lost_guard":          func(a *publishAttempt) { a.revoked = true },
+	}
+}
+
+// testPublishThirdPass changes the guard in the first lookup of the third pass, after the writer has stored the bindings.
+func testPublishThirdPass(t *testing.T, stored *historyStored) {
+	for name, change := range publishGuardChanges() {
+		t.Run(name, func(t *testing.T) {
+			a := newPublishAttempt(refusalWorld(t, stored), historyUniformBudget(1<<30))
+			old := a.begin(t)
+			counts := a.selected(t, mdbx.SelectedDamageProbeOnly, 0, nil)
+			a.source = func(lookup int, _ *ImageCompleteHeaderFactV1) error {
+				if lookup == 4_328 {
+					change(a)
+				}
+				return nil
+			}
+			out := a.refuses(t, publishWant{
+				category: testOutcomeStalePlan, native: true, stage: mdbx.UpdateStageWriteStartedDefinitelyPrecommit, unusable: true,
+				cause: admissionRefusal(imageHistoryStaleGuard, nil), spent: publishPruned.whole(),
+			})
+			logicalMDBXAssert(t, allImageChecks(len(a.heights) == 4_328, counts.BeginWrite == 1, counts.Commits == 0), "lookups %d, native calls %+v", len(a.heights), *counts)
+			a.assertRetained(t, out)
+			assertOutcomeReopenedOld(t, a.w, old)
+		})
+	}
+}
+
+// assertRetained calls again on a consumed store and requires its retained truth and the identical error, without a planner or a category.
+func (a *publishAttempt) assertRetained(t *testing.T, prev ImageCompleteOutcomeV1) {
+	t.Helper()
+	a.restore()
+	before := a.alias.Spent()
+	out := a.publish(t)
+	assertImageCompleteOutcome(t, out, outcomeExpect{
+		binding: a.binding(), hasRawTruth: true, rawTruth: prev.RawTruth, stage: mdbx.UpdateStagePrewrite, index: -1,
+		checkNative: outcomeExpectSameErr(prev.NativeErr), checkPrimary: outcomeExpectSameErr(prev.NativeErr),
+		checkReadback: outcomeExpectNilErr, checkCleanup: outcomeExpectNilErr,
+	})
+	logicalMDBXAssert(t, allImageChecks(a.alias.Spent() == before, len(a.heights) == 0), "the consumed store entered the planner: %d lookups", len(a.heights))
+}
+
+// testPublishStoredGenesis commits beside an identical genesis quartet and header, which are not written again. The state before the attempt is taken
+// before they are stored, because the comparison takes them back with the publication.
+func testPublishStoredGenesis(t *testing.T, stored *historyStored) {
+	a := newPublishAttempt(refusalWorld(t, stored), historyUniformBudget(1<<30))
+	genesis := map[uint64]bool{0: true}
+	a.present = completePresence{quartets: genesis, headers: genesis}
+	old := a.begin(t)
+	seedCompleteGenesisQuartet(t, a.w, true)
+	counts, writes := armOutcomeProbeAndPair(t, a.completeRun)
+	out := a.publish(t)
+	a.assertAccepted(t, out)
+	logicalMDBXAssert(t, allImageChecks(writes.Writes == 3_605, counts.Deletes == 1, counts.Commits == 1), "writes %d, native calls %+v", writes.Writes, *counts)
+	a.settle(t, out, old)
+}
+
+// TestPublishImageCompleteTariffs leaves the exact price of the attempt, one unit less and an overflowing price, and commits with the credit restored.
+func TestPublishImageCompleteTariffs(t *testing.T) {
+	s := newPublishStores(t, 0x50)
+	for _, stored := range []*historyStored{s.pruned, s.whole} {
+		t.Run(publishProfile(stored), func(t *testing.T) {
+			t.Run("exact", func(t *testing.T) { testPublishFunded(t, stored, historyUniformBudget(1<<30), nil) })
+			testPublishShort(t, stored)
+			testPublishRowLimits(t, stored)
+		})
+	}
+	t.Run("overflow", func(t *testing.T) { testPublishOverflow(t, s.pruned) })
+	t.Run("compared_target", func(t *testing.T) { testPublishFundedComparison(t, s.pruned) })
+}
+
+// testPublishFunded makes the refused call first, if one is given, and then commits with exactly the price of an attempt left.
+func testPublishFunded(t *testing.T, stored *historyStored, ceilings historyBudget, first func(*publishAttempt)) {
+	t.Helper()
+	a := newPublishAttempt(refusalWorld(t, stored), ceilings)
+	old := a.begin(t)
+	if first != nil {
+		first(a)
+		a.restore()
+	}
+	a.leave(publishCostsOf(a.w).whole())
+	out := a.publish(t)
+	a.assertAccepted(t, out)
+	logicalMDBXAssert(t, a.alias.Remaining() == historyBudget{}, "left %+v", a.alias.Remaining())
+	a.settle(t, out, old)
+}
+
+// testPublishShort takes one unit from one counter of the price of the walk or of the native update.
+func testPublishShort(t *testing.T, stored *historyStored) {
+	costs := publishCostsOf(&stored.world)
+	planned := publishHeights(&stored.world)
+	for _, row := range []struct {
+		name                string
+		price, before, left historyBudget
+		heights             []uint64
+		pulls               [2]uint64
+	}{
+		{"walk", costs.walk, costs.history, costs.walked(), nil, [2]uint64{}},
+		{"update", costs.update, costs.planned(), costs.whole(), planned, [2]uint64{24, 44}},
+	} {
+		for i, name := range []string{"point_reads", "range_pages", "cursor_pulls", "header_lookups", "body_visits", "page_bytes", "body_bytes", "hash_bytes", "comparisons", "work"} {
+			if *row.price.counters()[i] == 0 {
+				continue
+			}
+			t.Run(row.name+"_short_"+name, func(t *testing.T) {
+				testPublishFunded(t, stored, historyUniformBudget(1<<30), func(a *publishAttempt) {
+					left := row.left
+					*left.counters()[i]--
+					a.leave(left)
+					a.refusesUnread(t, publishWant{category: testOutcomeStorageCapacity, native: true, cause: admissionRefusal(imageHistoryCapacity, nil), spent: row.before, heights: row.heights}, row.pulls)
+				})
+			})
+		}
+	}
+}
+
+// refusesUnread makes one refused call that begins no writer and pulls the given entries and nodes.
+func (a *publishAttempt) refusesUnread(t *testing.T, want publishWant, pulls [2]uint64) {
+	t.Helper()
+	counts := a.selected(t, mdbx.SelectedDamageProbeOnly, 0, nil)
+	a.refuses(t, want)
+	logicalMDBXAssert(t, allImageChecks([2]uint64{counts.OldPulls[1], counts.NodePulls} == pulls, counts.BeginWrite == 0, counts.Commits == 0), "native calls = %+v, want %v pulls", *counts, pulls)
+}
+
+// testPublishRowLimits prices the walk by the larger of the two row limits.
+func testPublishRowLimits(t *testing.T, stored *historyStored) {
+	for _, row := range []struct {
+		name   string
+		change func(*ImageSeedWalkLimitsV1)
+		walk   historyBudget
+	}{
+		{"node_rows_11", func(limits *ImageSeedWalkLimitsV1) {
+			limits.NodePageRows, limits.NodePageBytes, limits.MaxTotalPages = 11, 2_046, 14
+		}, historyBudget{RangePages: 14, CursorPulls: 168, PageBytes: 791_340, HashBytes: 812_900, Comparisons: 176, Work: 344}},
+		{"entry_rows_3", func(limits *ImageSeedWalkLimitsV1) {
+			limits.EntryPageRows, limits.EntryPageBytes, limits.MaxTotalPages = 3, 196_812, 26
+		}, historyBudget{RangePages: 26, CursorPulls: 104, PageBytes: 791_340, HashBytes: 802_260, Comparisons: 112, Work: 216}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			a := newPublishAttempt(refusalWorld(t, stored), historyUniformBudget(1<<30))
+			costs := publishCostsOf(a.w)
+			costs.walk = row.walk
+			a.change = func(q *ImageCompleteRequestV1) { row.change(&q.WalkLimits) }
+			a.commits(t, a.begin(t), costs.whole())
+		})
+	}
+}
+
+// testPublishOverflow gives the walk ceilings whose product or sum leaves 64 bits, under a grant that a wrapped price would fit.
+func testPublishOverflow(t *testing.T, stored *historyStored) {
+	for name, change := range map[string]func(*ImageSeedWalkLimitsV1){
+		"pages": func(limits *ImageSeedWalkLimitsV1) { limits.MaxTotalPages = 1 << 63 },
+		"bytes": func(limits *ImageSeedWalkLimitsV1) { limits.MaxReadBytes = math.MaxUint64 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			testPublishFunded(t, stored, historyUniformBudget(math.MaxUint64), func(a *publishAttempt) {
+				a.change = func(q *ImageCompleteRequestV1) { change(&q.WalkLimits) }
+				a.refusesUnread(t, publishWant{category: testOutcomeStorageCapacity, native: true, cause: admissionRefusal(imageHistoryOverflow, nil), spent: publishPruned.history}, [2]uint64{})
+			})
+		})
+	}
+}
+
+// testPublishFundedComparison funds the update and the three lookups of the comparison, first with one unit of work less than the update alone needs.
+func testPublishFundedComparison(t *testing.T, stored *historyStored) {
+	w := refusalWorld(t, stored)
+	publishRewrite(publishHigherTarget)(t, w)
+	a := newPublishAttempt(w, historyUniformBudget(1<<30))
+	a.item = publishTruePath(stored)
+	whole, before := publishPruned.whole(), w.image(t)
+	short := historySum(whole, publishLookup, publishLookup, publishLookup)
+	short.Work = whole.Work - 1
+	a.leave(short)
+	a.refusesUnread(t, publishWant{category: testOutcomeStorageCapacity, native: true, cause: admissionRefusal(imageHistoryCapacity, nil), spent: publishPruned.planned(), heights: publishHeights(a.w)}, [2]uint64{24, 44})
+	compared := historySum(whole, publishLookup, publishLookup, publishLookup)
+	a.leave(compared)
+	out := a.refuses(t, publishWant{category: testOutcomeStoreIntegrity, native: true, cause: outcomeExpectSameErr(errImageCompleteTargetWrong), spent: compared, heights: publishHeights(a.w, 100, 15_839, 15_840)})
+	logicalMDBXAssert(t, a.alias.Remaining() == historyBudget{}, "left %+v", a.alias.Remaining())
+	assertOutcomeNextNativeCall(t, a.w, a.binding(), out)
+	logicalMDBXAssert(t, w.image(t) == before, "the refusals changed the stored bytes")
+}
+
+// TestPublishImageCompleteMemory holds a competing reservation through whole attempts and observes the live charge after them and in the first pass.
+func TestPublishImageCompleteMemory(t *testing.T) {
+	s := newPublishStores(t, 0x60)
+	for _, row := range []struct {
+		stored *historyStored
+		peak   uint64
+		spent  historyBudget // at the refused reservation
+	}{
+		{s.pruned, 12_714_496, publishPruned.planned()},
+		{s.whole, 144_851_918, historySum(publishLookup, s.whole.world.openingCost(), historyHeaderCost(), historyPoints(5))}, // of the first body
+	} {
+		for _, lane := range []bool{true, false} {
+			name := publishProfile(row.stored) + map[bool]string{true: "_same_lane", false: "_other_lanes"}[lane]
+			t.Run(name+"/peak", func(t *testing.T) { testPublishMemory(t, row.stored, lane, row.peak, nil) })
+			t.Run(name+"/one_byte_short", func(t *testing.T) { testPublishMemory(t, row.stored, lane, row.peak-1, &row.spent) })
+		}
+	}
+	t.Run("first_pass", func(t *testing.T) { testPublishLiveInFirstPass(t, s.pruned) })
+}
+
+// testPublishMemory leaves free bytes beside those of the caller. With refused set the call is refused with that balance and commits without the competitor.
+func testPublishMemory(t *testing.T, stored *historyStored, lane bool, free uint64, refused *historyBudget) {
+	a := newPublishAttempt(refusalWorld(t, stored), historyUniformBudget(1<<30))
+	old, live, competitor := a.begin(t), uint64(0), mdbx.MinReservationLimit-a.held()-free
+	if lane {
+		competitor = mdbx.LaneMaxBytes - a.held() - free
+		a.beside = func(account *mdbx.OperationAccount, run func() error) error {
+			return account.WithReservation(competitor, run)
+		}
+	}
+	a.after = func() { live = mdbx.FixtureReservationLive(a.w.owner) }
+	held := a.held() + competitor
+	call := func(body func()) {
+		if lane {
+			body()
+			return
+		}
+		rtCharges(t, a.w.owner, competitor, body)
+	}
+	var out ImageCompleteOutcomeV1
+	call(func() {
+		if refused == nil {
+			out = a.publish(t)
+			return
+		}
+		a.refusesUnread(t, publishWant{category: testOutcomeStorageCapacity, native: true, cause: refusalNoRoom, spent: *refused}, publishPulled(stored))
+	})
+	if refused == nil {
+		a.assertAccepted(t, out)
+	}
+	logicalMDBXAssert(t, live == held, "live after the call = %d, want %d", live, held)
+	assertHistoryLive(t, a.w.owner, 0)
+	if refused == nil {
+		a.settle(t, out, old)
+	} else {
+		a.restore()
+		a.commits(t, old, publishCostsOf(a.w).whole())
+	}
+	assertHistoryLive(t, a.w.owner, 0)
+}
+
+// publishPulled returns the pulls of entries and nodes before the largest reservation: PRUNED needs it in the plan and ARCHIVE before the walk.
+func publishPulled(stored *historyStored) [2]uint64 {
+	if publishProfile(stored) == "archive" {
+		return [2]uint64{}
+	}
+	return [2]uint64{24, 44}
+}
+
+// testPublishLiveInFirstPass observes the descriptor and the native hold without the walk outcome.
+func testPublishLiveInFirstPass(t *testing.T, stored *historyStored) {
+	a := newPublishAttempt(refusalWorld(t, stored), historyUniformBudget(1<<30))
+	old, live := a.begin(t), uint64(0)
+	a.source = func(lookup int, _ *ImageCompleteHeaderFactV1) error {
+		if lookup == 1_444 {
+			live = mdbx.FixtureReservationLive(a.w.owner)
+		}
+		return nil
+	}
+	out := a.publish(t)
+	a.assertAccepted(t, out)
+	logicalMDBXAssert(t, live == a.held()+4_333_695, "live in the first pass = %d beside %d, want 4333695", live-a.held(), a.held())
+	assertHistoryLive(t, a.w.owner, 0)
+	a.settle(t, out, old)
+}
+
+// TestPublishImageCompleteCrossing covers a commit whose return is an error, with the new or a third authority stored, and an end of the context at the
+// second native write.
+func TestPublishImageCompleteCrossing(t *testing.T) {
+	s := newPublishStores(t, 0x70)
+	for _, stored := range []*historyStored{s.pruned, s.whole} {
+		t.Run(publishProfile(stored), func(t *testing.T) {
+			t.Run("new", func(t *testing.T) { testPublishCrossed(t, stored, mdbx.SelectedDamageCommitNew) })
+			t.Run("third", func(t *testing.T) { testPublishCrossed(t, stored, mdbx.SelectedDamageCommitThird) })
+			t.Run("canceled_at_the_second_write", func(t *testing.T) { testPublishCanceledWrite(t, stored) })
+		})
+	}
+}
+
+func testPublishCrossed(t *testing.T, stored *historyStored, scenario mdbx.SelectedDamageScenario) {
+	a := newPublishAttempt(refusalWorld(t, stored), historyUniformBudget(1<<30))
+	old, proved := a.begin(t), scenario == mdbx.SelectedDamageCommitNew
+	truth, category := mdbx.CommitTruthUnknown, testOutcomePersistUnknown
+	if proved {
+		truth, category = mdbx.CommitTruthNew, testOutcomePersistNew
+	}
+	counts := a.selected(t, scenario, 0, []byte{2})
+	out := a.publish(t)
+	logicalMDBXAssert(t, allImageChecks(out.PairAcknowledged == proved, out.CursorRecorded == proved, !out.CursorUsable, out.PublicResult == category), "acknowledged %t, cursor recorded %t and usable %t, result %q", out.PairAcknowledged, out.CursorRecorded, out.CursorUsable, out.PublicResult)
+	want := outcomeBuildExpect(a.binding(), truth, mdbx.UpdateStageCommitMayHaveCrossed, category, false)
+	want.checkNative, want.checkPrimary = outcomeExpectCommit(truth, 28, "update"), outcomeExpectEngine(mdbx.EngineCapacity, "update", 28)
+	assertImageCompleteOutcome(t, out, want)
+	logicalMDBXAssert(t, allImageChecks(counts.BeginWrite == 1, counts.Commits == 1, counts.BeginRead == 1, counts.Faults == 1), "native calls = %+v", *counts)
+	if proved {
+		a.assertRetained(t, out)
+		assertOutcomeCommittedRows(t, reopenOutcomeWorld(t, a.w), a.completeRun, old)
+		return
+	}
+	a.end(context.Canceled)
+	a.refuses(t, publishWant{category: testOutcomeLocalCanceled, unusable: true, cause: admissionRefusal(imageHistoryCanceled, context.Canceled)})
+	a.assertRetained(t, out)
+	assertOutcomeCorruptAuthorityReopen(t, a.w)
+}
+
+// testPublishCanceledWrite ends the context at the second native write, that of the LAG binding.
+func testPublishCanceledWrite(t *testing.T, stored *historyStored) {
+	a := newPublishAttempt(refusalWorld(t, stored), historyUniformBudget(1<<30))
+	old, sites := a.begin(t), 0
+	var counts mdbx.SelectedDamageEvidence
+	var writes mdbx.PairReadObservation
+	var errs [2]error
+	a.arm = func(run func()) {
+		counts, errs[0] = mdbx.FixtureSelectedDamage(a.w.store, a.w.owner, mdbx.SelectedDamageProbeOnly, 0, nil, func() {
+			writes, errs[1] = mdbx.FixturePairReadObservation(a.w.store, func(site uint32) {
+				if site == 3 {
+					if sites++; sites == 2 {
+						a.end(context.Canceled)
+					}
+				}
+			}, run)
+		})
+	}
+	out := a.publish(t)
+	logicalMDBXAssert(t, allImageChecks(!out.PairAcknowledged, !out.CursorRecorded, !out.CursorUsable), "canceled write: %+v", out)
+	a.assertRefused(t, out, publishWant{
+		category: testOutcomeLocalCanceled, native: true, stage: mdbx.UpdateStageWriteStartedDefinitelyPrecommit, unusable: true,
+		cause: admissionRefusal(imageHistoryCanceled, context.Canceled),
+	})
+	logicalMDBXAssert(t, allImageChecks(errs == [2]error{}, sites == 2, writes.Writes == 2, counts.BeginWrite == 1, counts.Commits == 0), "armed %v, writes %d, native calls %+v", errs, writes.Writes, counts)
+	a.assertRetained(t, out)
+	assertOutcomeReopenedOld(t, a.w, old)
+}
+
+// publishCompetitor takes bytes on the account of an attempt at one numbered callback.
+type publishCompetitor struct {
+	at      int
+	free    uint64 // beside the bytes of the caller, that of the walk outcome included
+	pulls   [2]uint64
+	cause   func(testing.TB, error)
+	site    string
+	outcome uint64 // held for the walk outcome at that callback
+}
+
+// TestPublishImageCompleteRetry takes the room of the walk at its first poll or of its outcome one callback earlier. The call after the release of the
+// competitor commits on the same grant.
+func TestPublishImageCompleteRetry(t *testing.T) {
+	s := newPublishStores(t, 0x80)
+	unheld := func(t testing.TB, err error) {
+		t.Helper()
+		logicalMDBXAssert(t, mdbx.IsOperationReservationCapacity(err), "first cause = %#v, want the refused reservation itself", err)
+	}
+	for _, row := range []struct {
+		stored *historyStored
+		poll   int // the first of the walk among the callbacks of one call
+	}{{s.pruned, 183}, {s.whole, 260_464}} {
+		for name, competitor := range map[string]publishCompetitor{
+			"walk_frame_one_byte_short": {row.poll, 598_973, [2]uint64{}, unheld, "context", 512},
+			"walk_outcome":              {row.poll - 1, 511, [2]uint64{}, unheld, "incarnation", 0},
+			"walk_frame":                {row.poll, 598_974, [2]uint64{24, 44}, refusalNoRoom, "context", 512},
+		} {
+			t.Run(publishProfile(row.stored)+"/"+name, func(t *testing.T) { testPublishRetry(t, row.stored, competitor) })
+		}
+	}
+}
+
+func testPublishRetry(t *testing.T, stored *historyStored, c publishCompetitor) {
+	a := newPublishAttempt(refusalWorld(t, stored), historyUniformBudget(1<<30))
+	costs, old, requests := publishCostsOf(a.w), a.begin(t), [2]*ImageCompleteRequestV1{a.request(t), a.request(t)}
+	var out ImageCompleteOutcomeV1
+	a.holding(t, func(account *mdbx.OperationAccount) {
+		var counts mdbx.SelectedDamageEvidence
+		var live uint64
+		var reached string
+		var errs [2]error
+		scope := account.WithGrowingReservationV1(func(grow func(uint64) error) error {
+			a.hook = func(site string) {
+				if len(a.calls) == c.at {
+					reached, live = site, mdbx.FixtureReservationLive(a.w.owner)
+					errs[0] = grow(mdbx.LaneMaxBytes - a.held() - c.free)
+				}
+			}
+			counts, errs[1] = mdbx.FixtureSelectedDamage(a.w.store, a.w.owner, mdbx.SelectedDamageProbeOnly, 0, nil, func() { out = a.call(account, requests[0]) })
+			return nil
+		})
+		a.hook = nil
+		logicalMDBXAssert(t, allImageChecks(scope == nil, errs == [2]error{}), "competitor or fixture: %v %v", scope, errs)
+		pulls := [2]uint64{counts.OldPulls[1], counts.NodePulls}
+		logicalMDBXAssert(t, pulls == c.pulls, "pulls of entries and nodes = %v, want %v", pulls, c.pulls)
+		a.assertRefused(t, out, publishWant{category: testOutcomeStorageCapacity, native: true, cause: c.cause, heights: publishHeights(a.w)[:costs.history.HeaderLookups]})
+		logicalMDBXAssert(t, a.alias.Spent() == costs.walked(), "spent %+v, want %+v", a.alias.Spent(), costs.walked())
+		logicalMDBXAssert(t, allImageChecks(counts.BeginWrite == 0, counts.Commits == 0), "native calls = %+v", counts)
+		logicalMDBXAssert(t, allImageChecks(reached == c.site, live == a.held()+c.outcome), "callback %d is %q with %d live beside %d, want %q with %d", c.at, reached, live-a.held(), a.held(), c.site, c.outcome)
+		out = a.call(account, requests[1])
+	})
+	a.assertAccepted(t, out)
+	logicalMDBXAssert(t, a.alias.Spent() == historySum(costs.walked(), costs.whole()), "spent by both calls %+v", a.alias.Spent())
+	a.settle(t, out, old)
+}
+
+// TestPublishImageCompleteUnwind leaves the first lookup of the first pass by a panic and by Goexit. Neither returns an outcome.
+func TestPublishImageCompleteUnwind(t *testing.T) {
+	stored := refusalStore(t, newHistoryWorld(t, 0x90, 6, mdbx.StorageProfilePrunedV1, false))
+	for _, exit := range []string{"panic", "goexit"} {
+		t.Run(exit, func(t *testing.T) {
+			a := newPublishAttempt(refusalWorld(t, stored), historyUniformBudget(1<<30))
+			old, request, owner := a.begin(t), a.request(t), a.w.owner
+			reached, live := false, [2]uint64{}
+			unwound(t, exit, func(_ testing.TB, leave func()) {
+				a.source = func(lookup int, _ *ImageCompleteHeaderFactV1) error {
+					if lookup == 1_444 {
+						reached = true
+						leave()
+					}
+					return nil
+				}
+				_ = owner.WithOperation(mdbx.LaneOperation, func(account *mdbx.OperationAccount) error {
+					return account.WithReservation(a.held(), func() error {
+						live[0] = mdbx.FixtureReservationLive(owner)
+						defer func() { live[1] = mdbx.FixtureReservationLive(owner) }()
+						_ = a.call(account, request)
+						return nil
+					})
+				})
+			})
+			logicalMDBXAssert(t, allImageChecks(reached, live == [2]uint64{a.held(), a.held()}), "reached %t, live before and after the call = %v, want %d", reached, live, a.held())
+			assertHistoryLive(t, owner, 0)
+			a.restore()
+			a.commits(t, old, publishPruned.whole())
+		})
+	}
+}
