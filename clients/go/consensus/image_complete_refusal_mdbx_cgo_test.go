@@ -33,6 +33,8 @@ type (
 		first   historyBudget // at the refusal
 		spent   historyBudget // before the decision, after found
 		record  []any         // of the evidence before the decision, detached
+		planned bool          // the walk accepted both roles
+		after   *[32]byte     // digest of the data file after the attempt, nil for that before it
 	}
 	// refusalWant is the required outcome of one attempt. An empty category requires that the history check, the walk and the plan accept.
 	refusalWant struct {
@@ -118,6 +120,7 @@ func (a *refusalAttempt) refused(t *testing.T, reader *mdbx.Reader, account *mdb
 		r.walk, r.err = &out, out.Err
 		return true
 	}
+	a.planned = true
 	view, err := NewImageCompleteOwnershipViewV1(reader, in.DatabaseID, in.Attempt, destination, duties.Headers, duties.Evidence)
 	logicalMDBXAssert(t, err == nil, "ownership view: %v", err)
 	_, r.failure, r.err = PlanImageCompleteMDBX(a.historyRun, &ImageCompletePlanRequestV1{
@@ -208,6 +211,9 @@ func (a *refusalAttempt) run(t *testing.T, want refusalWant) ImageCompleteOutcom
 	a.hook = nil
 	assertOutcomeNextNativeCall(t, w, binding, out)
 	logicalMDBXAssert(t, sameRefusalRecord(a.record, refusalRecord(a.refusal.failure)), "the decision changed the evidence to %+v", a.refusal.failure)
+	if a.after != nil {
+		before = *a.after
+	}
 	logicalMDBXAssert(t, w.image(t) == before, "the refusal changed the stored bytes")
 	return out
 }

@@ -164,7 +164,8 @@ func (r *imageCompleteRefusal) required() (headers [][32]byte, reread bool) {
 }
 
 // confirm reads the required headers, if there are any, under the temporary reservation. A poll against the start incarnation of the attempt comes before
-// each read and after each one that did not fail. It returns no category once each is authentic. An absent or different one makes the damage nonlocalizable.
+// each read and after each one that did not fail, and also before a refusal of the entered scope counts. It returns no category once each header is
+// authentic. An absent or different one makes the damage nonlocalizable.
 func (r *imageCompleteRefusal) confirm(ctx context.Context) (category string, cause error) {
 	headers, reread := r.required()
 	if len(headers) == 0 && !reread {
@@ -172,8 +173,10 @@ func (r *imageCompleteRefusal) confirm(ctx context.Context) (category string, ca
 	}
 	p := new(imageCompletePlanner)
 	err := imageHistorySteps(func() error { return r.target.poll.check(ctx) }, func() (err error) {
-		p.imageHistoryScope, err = enterImageHistory(ctx, r.input)
-		return err
+		if p.imageHistoryScope, err = enterImageHistory(ctx, r.input); err == nil {
+			return nil
+		}
+		return imageHistorySteps(func() error { return r.target.poll.check(ctx) }, func() error { return err })
 	}, func() error {
 		p.incarnation = r.admission.binding.startIncarnation
 		return p.hold(func() error { return r.prove(p, headers, reread) })

@@ -5,6 +5,7 @@ package consensus
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
@@ -27,6 +28,7 @@ type (
 		scenario mdbx.SelectedDamageScenario // zero counts reads alone
 		rank     uint8
 		key      []byte
+		walk     [2]uint64 // native pulls of ranks 1 and 8 up to a refusal of the walk
 	}
 	refusalStores struct{ pruned, short, whole *historyStored } // short and whole are ARCHIVE stores of 720 and 721 committed heights
 )
@@ -95,7 +97,8 @@ func refusalMismatch(role ImageSeedRoleV1, kind ImageSeedMismatchKindV1, key []b
 }
 
 // check counts the native reads of the attempt under its scenario. Its native Gets are the point reads of the grant, its pulls on ranks 2 and 7 those of
-// the returned pages and its lookups of the source the header lookups of the grant. A refused page has pulls that the grant does not observe.
+// the returned pages and its lookups of the source the header lookups of the grant. A refused page has pulls that the grant does not observe. Before the
+// walk no entry or node is pulled, after it those of the whole walk, and no other rank at all.
 func (tc *refusalRead) check(t *testing.T) *refusalAttempt {
 	t.Helper()
 	scenario, prepare := max(tc.scenario, mdbx.SelectedDamageProbeOnly), tc.prepare
@@ -119,6 +122,12 @@ func (tc *refusalRead) check(t *testing.T) *refusalAttempt {
 	}
 	points, headers := a.first.PointReads+debits.PointReads-a.spent.PointReads, a.first.HeaderLookups+debits.HeaderLookups-a.spent.HeaderLookups
 	logicalMDBXAssert(t, allImageChecks(gets == points, lookups == headers), "native Gets = %d and lookups = %d, want %d and %d", gets, lookups, points, headers)
+	pulls, others := tc.walk, counts.OldPulls
+	if a.planned {
+		pulls = [2]uint64{24, 44} // two for each of the six entries and eleven nodes of both roles
+	}
+	others[2], others[7] = 0, 0
+	logicalMDBXAssert(t, allImageChecks(others == [8]uint64{1: pulls[0]}, counts.NodePulls == pulls[1], counts.Deletes == 0), "native pulls = %+v, want %d entries and %d nodes", *counts, pulls[0], pulls[1])
 	f := a.refusal.failure
 	if refusedPage := f != nil && f.origin == "native read" && f.rank != 0 && !f.known; !refusedPage {
 		logicalMDBXAssert(t, counts.OldPulls[2]+counts.OldPulls[7] == a.alias.Observed().ObservedPulls, "index pulls = %+v, want %d", counts.OldPulls, a.alias.Observed().ObservedPulls)
@@ -339,6 +348,7 @@ func TestImageCompleteRefusalFixture(t *testing.T) {
 		{"comparison", testRefusalComparison},
 		{"row_count", testRefusalRowCount},
 		{"header_states", testRefusalHeaderStates},
+		{"path_fields", testRefusalPathFields},
 	} {
 		t.Run(group.name, func(t *testing.T) { group.run(t, stores) })
 	}
@@ -350,20 +360,36 @@ func refusalWork3(s refusalStores, name string, more ...refusalDamage) refusalRe
 	return refusalRead{headers: 2, refusalCase: refusalCase{name: name, stored: s.short, damage: damage, evidence: refusalRow(2, refusalCurrent, 1, "index work")}}
 }
 
+// refusalActivePair stores the index rows of heights 0 to 2 in both generations of the active pair, whose tip is then height 2.
+func refusalActivePair(t *testing.T, w *admissionWorld) {
+	t.Helper()
+	for _, generation := range []uint64{1, 2} {
+		prefix := binary.BigEndian.AppendUint64(nil, generation)
+		for height := range uint64(3) {
+			for _, rank := range []uint8{2, 7} {
+				row := w.indexRow(t, rank, refusalCurrent, height)
+				seedHistoryRow(t, w.historyTestWorld, rank, append(bytes.Clone(prefix), row.Key[8:]...), row.Value)
+			}
+		}
+		rows := refusalStoreRows(t, w.store, generation, 2)
+		logicalMDBXAssert(t, len(rows) == 3 && binary.BigEndian.Uint64(rows[2].Key[8:]) == 2, "active rows of generation %d: %d", generation, len(rows))
+	}
+}
+
 func testRefusalIndex(t *testing.T, s refusalStores) {
 	flipped := func(value []byte) []byte { value[32] ^= 1; return value }
 	genesis, absent := s.short.world.facts[0].Hash, testHashByte(0x99)
 	one, row := refusalConverts.at(refusalHeader), refusalRow
 	work, wrong := refusalWork3(s, "work_of_height_1"), refusalWork3(s, "work_and_target", refusalRetarget)
 	work.want, wrong.want, wrong.request = one, refusalWrongTarget(refusalHeader), refusalExpect21602
-	tipped := one
-	tipped.tip = 5
+	tipped, active := one, refusalWork3(s, "active_pair_of_height_2", refusalActivePair)
+	tipped.tip = 2
+	active.want, active.request = tipped, func(request *ImageCompleteRequestV1) { *request.ActiveTip = 2 }
 	checkRefusalReads(t, []refusalRead{
-		work, wrong,
+		work, wrong, active,
 		{headers: 1, refusalCase: refusalCase{name: "missing_index_of_genesis", stored: s.short, damage: refusalDrop(2, refusalCurrent, 0), evidence: row(2, refusalCurrent, 0, "missing row"), want: one}},
 		{headers: 1, refusalCase: refusalCase{
-			name: "missing_owner_of_genesis", stored: s.whole, damage: refusalDrop(7, refusalLag, 0), evidence: row(7, refusalLag, 0, "missing row"), want: tipped,
-			request: func(request *ImageCompleteRequestV1) { *request.ActiveTip = 5 },
+			name: "missing_owner_of_genesis", stored: s.whole, damage: refusalDrop(7, refusalLag, 0), evidence: row(7, refusalLag, 0, "missing row"), want: one,
 		}},
 		{headers: 2, refusalCase: refusalCase{name: "parent_of_height_1", stored: s.short, damage: refusalIndex(2, refusalCurrent, 1, flipped), evidence: row(2, refusalCurrent, 1, "index parent"), want: one}},
 		{headers: 3, refusalCase: refusalCase{name: "work_of_height_2", stored: s.short, damage: refusalIndex(2, refusalCurrent, 2, refusalWork(2)), evidence: row(2, refusalCurrent, 2, "index work"), want: one}},
@@ -381,7 +407,7 @@ func testRefusalIndex(t *testing.T, s refusalStores) {
 // testRefusalConversion commits the conversion that a decision requires and presents the request again before the drain. Another next generation in the
 // request keeps the decision and stops the conversion.
 func testRefusalConversion(t *testing.T, s refusalStores) {
-	convert := func(t *testing.T, changed func(*mdbx.TreeAuthorityV1)) (a *refusalAttempt, before [32]byte, converted rtWholeRun) {
+	convert := func(t *testing.T, changed func(*mdbx.TreeAuthorityV1)) (a *refusalAttempt, before [32]byte, image [][]byte, converted rtWholeRun) {
 		t.Helper()
 		tc := refusalWork3(s, "")
 		tc.want = refusalConverts.at(refusalHeader)
@@ -392,12 +418,12 @@ func testRefusalConversion(t *testing.T, s refusalStores) {
 		a = tc.prepared(t)
 		out := a.run(t, tc.want)
 		tree := &btWorld{s: a.world.store, owner: a.world.owner}
-		return a, a.world.image(t), rtWholePlan(t, tree, func(r *mdbx.Reader) (*mdbx.Reader, ReplayTargetConversionInputV1) {
+		return a, a.world.image(t), rtImage(t, tree), rtWholePlan(t, tree, func(r *mdbx.Reader) (*mdbx.Reader, ReplayTargetConversionInputV1) {
 			return r, ReplayTargetConversionInputV1{Reader: r, Envelope: out.ConversionEnvelope, ActiveTip: out.ConversionActiveTip, Cause: ReplayTargetConversionTargetLocalV1}
 		}, nil)
 	}
 	t.Run("committed", func(t *testing.T) {
-		a, _, converted := convert(t, nil)
+		a, _, _, converted := convert(t, nil)
 		logicalMDBXAssert(t, allImageChecks(converted.err == nil, converted.truth == mdbx.CommitTruthNew), "conversion: %v %v", converted.truth, converted.err)
 		stale := newRefusalAttempt(a.world)
 		counts := stale.selected(t, mdbx.SelectedDamageProbeOnly, 0, nil)
@@ -412,8 +438,10 @@ func testRefusalConversion(t *testing.T, s refusalStores) {
 		logicalMDBXAssert(t, allImageChecks(cleanup != nil && len(cleanup.Spans) == 2, intent != nil && bytes.Equal(intent.Payload, logicalMDBXMust(a.world.intent.Encode())), a.world.image(t) == image), "cleanup %+v or intent %+v changed", cleanup, intent)
 	})
 	t.Run("other_next_generation", func(t *testing.T) {
-		a, before, converted := convert(t, func(tree *mdbx.TreeAuthorityV1) { tree.Authority.NextGenerationID++ })
-		logicalMDBXAssert(t, allImageChecks(converted.truth == mdbx.CommitTruthOld, converted.stage == mdbx.UpdateStagePrewrite, converted.index == -1, recoveryClass(converted.planErr, "") == testOutcomeStalePlan), "conversion: %+v", converted)
+		a, before, image, converted := convert(t, func(tree *mdbx.TreeAuthorityV1) { tree.Authority.NextGenerationID++ })
+		next, entered := outcomeNextCall(t, a.world.historyTestWorld)
+		logicalMDBXAssert(t, allImageChecks(entered, next.usableBefore, next.usableAfter, next.truth == mdbx.CommitTruthOld, any(next.err) == any(errHistoryStop)), "next call after the refused conversion: %+v", next)
+		rtWholeRefused(t, &btWorld{s: a.world.store, owner: a.world.owner}, image, converted, testOutcomeStalePlan, "other next generation")
 		logicalMDBXAssert(t, a.world.image(t) == before, "the stale conversion changed the stored bytes")
 		refusalRow(2, refusalCurrent, 1, "index work")(t, a)
 	})
@@ -649,7 +677,7 @@ func testRefusalCountersOfOtherTarget(t *testing.T, s refusalStores) {
 			name: "missing_lag_and_target", stored: s.pruned, damage: refusalAll(refusalRetarget, refusalDropControl(lag)), request: refusalExpect21602,
 			evidence: refusalControl(lag, refusalMissing), want: refusalWrongTarget(),
 		}},
-		{refusalCase: refusalCase{
+		{walk: [2]uint64{1, 0}, refusalCase: refusalCase{
 			name: "entry_key_and_target", stored: s.pruned, damage: refusalAll(refusalRetarget, refusalSeed(1, append(binary.BigEndian.AppendUint64(nil, 3), make([]byte, 35)...), make([]byte, 20))),
 			request: refusalExpect21602, evidence: refusalStream(ImageSeedWalkOriginNativeV1, refusalCurrent, ImageSeedWalkStreamEntryV1, refusalKeyError), want: closed,
 		}},
@@ -665,11 +693,11 @@ func testRefusalCountersOfOtherTarget(t *testing.T, s refusalStores) {
 			name: "missing_current_and_target", stored: s.pruned, damage: refusalAll(refusalRetarget, refusalDropControl(current)), request: refusalExpect21602,
 			evidence: refusalControl(current, refusalMissing), want: refusalWrongTarget(),
 		}},
-		{refusalCase: refusalCase{
+		{walk: [2]uint64{14, 24}, refusalCase: refusalCase{
 			name: "unequal_leaf_and_target", stored: s.pruned, damage: refusalAll(refusalRetarget, refusalSeed(8, leaf.Key, leaf.Value)), request: refusalExpect21602,
 			evidence: refusalSeedMismatch(refusalLag, ImageSeedMismatchNodeUnequalV1, leaf.Key), want: refusalWrongTarget(),
 		}},
-		{refusalCase: refusalCase{
+		{walk: [2]uint64{2, 1}, refusalCase: refusalCase{
 			name: "leaf_of_31_bytes_and_target", stored: s.pruned, damage: refusalAll(refusalRetarget, refusalSeed(8, short.Key, make([]byte, 31))), request: refusalExpect21602,
 			evidence: refusalStream(ImageSeedWalkOriginNativeV1, refusalCurrent, ImageSeedWalkStreamNodeV1, outcomeExpectEngine(mdbx.EngineIntegrity, "prefix-page", -30793)), want: closed,
 		}},
@@ -684,6 +712,34 @@ func testRefusalCountersOfOtherTarget(t *testing.T, s refusalStores) {
 			want:    refusalWant{category: testOutcomeLocalInvariant}.by(outcomeExpectSameErr(errImageCompleteTargetLocal)),
 		}},
 	})
+}
+
+// testRefusalPathFields gives a path that differs from the stored record in the named field alone, or in its whole base. The comparison takes that field
+// from the stored record and finds a local contradiction.
+func testRefusalPathFields(t *testing.T, s refusalStores) {
+	current, below := refusalMeta(0x10, refusalCurrent), s.pruned.world.facts[719]
+	local := refusalWant{category: testOutcomeLocalInvariant}.by(outcomeExpectSameErr(errImageCompleteTargetLocal))
+	for _, tc := range []struct {
+		name    string
+		change  func(*ImageCompletePathV1)
+		lookups []historyBudget
+	}{
+		{"release_pin", func(path *ImageCompletePathV1) { path.Context.ReleasePinDigest[0] ^= 1 }, nil},
+		{"chain_id", func(path *ImageCompletePathV1) { path.Context.ChainID[0] ^= 1 }, nil},
+		{"genesis_hash", func(path *ImageCompletePathV1) { path.Context.GenesisHash[0] ^= 1 }, nil},
+		{"minimum_chain_work", func(path *ImageCompletePathV1) { path.Context.MinChainWork[39] ^= 1 }, nil},
+		{"pin_height", func(path *ImageCompletePathV1) { path.Context.PinHeight++ }, []historyBudget{refusalLookup}},
+		{"target_height", func(path *ImageCompletePathV1) { path.Target.TipHeight-- }, []historyBudget{refusalLookup, refusalLookup, refusalLookup}},
+		{"target_hash", func(path *ImageCompletePathV1) { path.Target.TipHash[0] ^= 1 }, []historyBudget{refusalLookup, refusalLookup, refusalLookup}},
+		{"base", func(path *ImageCompletePathV1) {
+			path.Base.Height, path.Base.BlockHash, path.BaseHeader = below.Height, below.Hash, below.RawHeader
+		}, []historyBudget{refusalLookup, refusalLookup, refusalLookup}},
+	} {
+		checkRefusalReads(t, []refusalRead{{refusalCase: refusalCase{
+			name: tc.name, stored: s.pruned, damage: refusalDropControl(current), evidence: refusalControl(current, refusalMissing), want: local.at(tc.lookups...),
+			request: func(request *ImageCompleteRequestV1) { tc.change(request.Path) },
+		}}})
+	}
 }
 
 // refusalRows returns the rank 1 or rank 8 rows of a target generation.
@@ -722,16 +778,17 @@ func testRefusalSeeds(t *testing.T, s refusalStores) {
 		role   ImageSeedRoleV1
 		kind   ImageSeedMismatchKindV1
 		key    []byte
+		walk   [2]uint64
 	}{
-		{"unequal_lag_leaf", lag, refusalLag, 5, lagKey},
-		{"unequal_current_leaf", current, refusalCurrent, 5, currentKey},
-		{"unequal_leaves", refusalAll(current, lag), refusalCurrent, 5, currentKey},
-		{"extra_leaf", refusalSeed(8, extra, bytes.Repeat([]byte{0x5a}, 32)), refusalCurrent, 4, extra},
-		{"malformed_entry", refusalSeed(1, entry.Key, flagged), refusalCurrent, 1, entry.Key},
-		{"removed_entry", func(t *testing.T, w *admissionWorld) { dropHistoryRow(t, w.historyTestWorld, 1, entry.Key) }, refusalCurrent, 4, nodes[0].Key},
-		{"added_entry", refusalSeed(1, btUTXOKey(3, added.Outpoint), chunkBytes(added)[36:]), refusalCurrent, 3, addedKey},
+		{"unequal_lag_leaf", lag, refusalLag, 5, lagKey, [2]uint64{14, 24}},
+		{"unequal_current_leaf", current, refusalCurrent, 5, currentKey, [2]uint64{2, 2}},
+		{"unequal_leaves", refusalAll(current, lag), refusalCurrent, 5, currentKey, [2]uint64{2, 2}},
+		{"extra_leaf", refusalSeed(8, extra, bytes.Repeat([]byte{0x5a}, 32)), refusalCurrent, 4, extra, [2]uint64{12, 22}},
+		{"malformed_entry", refusalSeed(1, entry.Key, flagged), refusalCurrent, 1, entry.Key, [2]uint64{2, 0}},
+		{"removed_entry", func(t *testing.T, w *admissionWorld) { dropHistoryRow(t, w.historyTestWorld, 1, entry.Key) }, refusalCurrent, 4, nodes[0].Key, [2]uint64{2, 2}},
+		{"added_entry", refusalSeed(1, btUTXOKey(3, added.Outpoint), chunkBytes(added)[36:]), refusalCurrent, 3, addedKey, [2]uint64{6, 8}},
 	} {
-		checkRefusalReads(t, []refusalRead{{refusalCase: refusalCase{
+		checkRefusalReads(t, []refusalRead{{walk: tc.walk, refusalCase: refusalCase{
 			name: tc.name, stored: s.pruned, damage: tc.damage, evidence: refusalSeedMismatch(tc.role, tc.kind, tc.key),
 			want: refusalConverts.by(refusalMismatch(tc.role, tc.kind, tc.key)),
 		}}})
@@ -749,7 +806,7 @@ func testRefusalSeedReads(t *testing.T, s refusalStores) {
 	}
 	width := native(outcomeExpectEngine(mdbx.EngineIntegrity, "prefix-page", -30793))
 	checkRefusalReads(t, []refusalRead{
-		{refusalCase: refusalCase{
+		{walk: [2]uint64{12, 22}, refusalCase: refusalCase{
 			name: "stored_size_of_533_bytes", stored: s.pruned, evidence: refusalSeedMismatch(refusalCurrent, 7, nil), want: refusalConverts.by(refusalMismatch(refusalCurrent, 7, nil)),
 			damage: func(t *testing.T, w *admissionWorld) {
 				t.Helper()
@@ -758,15 +815,15 @@ func testRefusalSeedReads(t *testing.T, s refusalStores) {
 			},
 			request: func(request *ImageCompleteRequestV1) { request.Input.TerminalSummary.LogicalBytes = 533 },
 		}},
-		{refusalCase: refusalCase{
+		{walk: [2]uint64{1, 0}, refusalCase: refusalCase{
 			name: "entry_of_19_bytes", stored: s.pruned, damage: refusalSeed(1, entry.Key, make([]byte, 19)), want: refusalConverts.closed(),
 			evidence: refusalStream(ImageSeedWalkOriginNativeV1, refusalCurrent, ImageSeedWalkStreamEntryV1, outcomeExpectEngine(mdbx.EngineIntegrity, "prefix-page", -30793)),
 		}},
-		{refusalCase: refusalCase{name: "leaf_of_31_bytes", stored: s.pruned, damage: refusalSeed(8, currentKey, make([]byte, 31)), evidence: width, want: refusalConverts.closed()}},
-		{refusalCase: refusalCase{
+		{walk: [2]uint64{2, 1}, refusalCase: refusalCase{name: "leaf_of_31_bytes", stored: s.pruned, damage: refusalSeed(8, currentKey, make([]byte, 31)), evidence: width, want: refusalConverts.closed()}},
+		{walk: [2]uint64{2, 2}, refusalCase: refusalCase{
 			name: "next_leaf_of_31_bytes", stored: s.pruned, damage: refusalAll(current, refusalSeed(8, nodes[1].Key, make([]byte, 31))), evidence: width, want: refusalConverts.closed(),
 		}},
-		{scenario: mdbx.SelectedDamageStartupPullEIO, rank: 8, key: append(bytes.Clone(currentKey), 0), refusalCase: refusalCase{
+		{scenario: mdbx.SelectedDamageStartupPullEIO, rank: 8, key: append(bytes.Clone(currentKey), 0), walk: [2]uint64{2, 2}, refusalCase: refusalCase{
 			name: "unread_next_leaf", stored: s.pruned, damage: current, evidence: native(outcomeExpectEngine(mdbx.EngineIO, "prefix-page", 5)), want: refusalUnread,
 		}},
 	})
@@ -819,7 +876,7 @@ func testRefusalMissingNode(t *testing.T, s refusalStores) {
 			absent, err := mdbx.FixtureRawRowEqual(w.store, 8, damaged.Key, nil)
 			logicalMDBXAssert(t, allImageChecks(err == nil, absent, bytes.Equal(w.historyControl(t, 2), w.authority)), "absent leaf = %t, %v", absent, err)
 		}
-		checkRefusalReads(t, []refusalRead{{refusalCase: refusalCase{
+		checkRefusalReads(t, []refusalRead{{walk: [2][2]uint64{{2, 2}, {14, 24}}[i], refusalCase: refusalCase{
 			name: fmt.Sprintf("role_%d", role), stored: s.pruned, damage: remove, evidence: refusalSeedMismatch(role, 3, damaged.Key),
 			want: refusalConverts.by(refusalMismatch(role, 3, damaged.Key)),
 		}}})
@@ -844,14 +901,15 @@ func testRefusalKeys(t *testing.T, s refusalStores) {
 		headers  uint64
 		want     refusalWant
 		err      func(testing.TB, error)
+		walk     [2]uint64
 	}{
-		{"node", 8, append(make([]byte, 36), 0, 1), 140, walk(ImageSeedWalkStreamNodeV1, refusalKeyError), 0, refusalConverts, refusalKeyError},
-		{"entry", 1, make([]byte, 35), 20, walk(ImageSeedWalkStreamEntryV1, refusalKeyError), 0, refusalConverts, refusalKeyError},
-		{"owner", 7, make([]byte, 31), 8, index(7), 721, refusalConverts, refusalKeyError},
-		{"index", 2, make([]byte, 7), 104, index(2), 721, refusalIntegrity, refusalKeyError},
-		{"node_of_78_bytes", 8, make([]byte, 70), 32, walk(ImageSeedWalkStreamNodeV1, shape), 0, refusalWant{category: testOutcomeLocalInvariant}, shape},
+		{"node", 8, append(make([]byte, 36), 0, 1), 140, walk(ImageSeedWalkStreamNodeV1, refusalKeyError), 0, refusalConverts, refusalKeyError, [2]uint64{2, 1}},
+		{"entry", 1, make([]byte, 35), 20, walk(ImageSeedWalkStreamEntryV1, refusalKeyError), 0, refusalConverts, refusalKeyError, [2]uint64{1, 0}},
+		{"owner", 7, make([]byte, 31), 8, index(7), 721, refusalConverts, refusalKeyError, [2]uint64{}},
+		{"index", 2, make([]byte, 7), 104, index(2), 721, refusalIntegrity, refusalKeyError, [2]uint64{}},
+		{"node_of_78_bytes", 8, make([]byte, 70), 32, walk(ImageSeedWalkStreamNodeV1, shape), 0, refusalWant{category: testOutcomeLocalInvariant}, shape, [2]uint64{2, 1}},
 	} {
-		checkRefusalReads(t, []refusalRead{{headers: tc.headers, refusalCase: refusalCase{
+		checkRefusalReads(t, []refusalRead{{headers: tc.headers, walk: tc.walk, refusalCase: refusalCase{
 			name: tc.name, stored: s.pruned, damage: refusalSeed(tc.rank, append(binary.BigEndian.AppendUint64(nil, 3), tc.rest...), make([]byte, tc.width)), want: tc.want.closed(),
 			prepare: func(t *testing.T, a *refusalAttempt) {
 				a.found = func() { tc.err(t, a.refusal.err) } // the refusal itself comes before what the decision makes of it
@@ -861,28 +919,36 @@ func testRefusalKeys(t *testing.T, s refusalStores) {
 	}
 }
 
-// testRefusalDamagedPage damages the native page of the first CURRENT node before the walk. That refusal names no key or width of a stored row.
+// testRefusalDamagedPage damages the native page of the first CURRENT node before the walk. That refusal names no key or width of a stored row. The
+// damaged file stays through the next native call and is then compared with the bytes that were prepared before the attempt.
 func testRefusalDamagedPage(t *testing.T, s refusalStores) {
 	key, corrupt := refusalFirstRow(t, s.pruned, 3, 8).Key, outcomeExpectEngine(mdbx.EngineIntegrity, "prefix-page", -30796)
+	refused := refusalStream(ImageSeedWalkOriginNativeV1, refusalCurrent, ImageSeedWalkStreamNodeV1, corrupt)
+	var data []byte
 	tc := refusalCase{
 		stored: s.pruned, want: refusalIntegrity.closed(),
-		evidence: refusalStream(ImageSeedWalkOriginNativeV1, refusalCurrent, ImageSeedWalkStreamNodeV1, corrupt),
+		evidence: func(t *testing.T, a *refusalAttempt) {
+			t.Helper()
+			a.world.overwrite(t, data)
+			refused(t, a)
+		},
 		prepare: func(t *testing.T, a *refusalAttempt) {
-			w, damaged := a.world, false
-			data := w.data(t)
+			w, reached := a.world, false
+			data = w.data(t)
+			damaged := changedCopies(t, data, key, func(changed []byte, at int) {
+				copy(changed[at-at%4_096+16:], []byte{0xff, 0xff, 0xff, 0xff})
+			})
+			digest := sha256.Sum256(damaged)
+			a.after = &digest
 			a.hook = func(string) { // the first callback after the fourth and last Get of the history check
-				if damaged || a.alias.Spent().PointReads != 4 {
-					return
+				if !reached && a.alias.Spent().PointReads == 4 {
+					reached = true
+					w.overwrite(t, damaged)
 				}
-				damaged = true
-				w.overwrite(t, changedCopies(t, data, key, func(changed []byte, at int) {
-					copy(changed[at-at%4_096+16:], []byte{0xff, 0xff, 0xff, 0xff})
-				}))
 			}
 			a.arm = func(run func()) {
 				run()
-				w.overwrite(t, data)
-				logicalMDBXAssert(t, damaged, "the page was not damaged")
+				logicalMDBXAssert(t, reached, "the page was not damaged")
 			}
 		},
 	}
@@ -1061,7 +1127,7 @@ func testRefusalWalkCeiling(t *testing.T, s refusalStores) {
 	} {
 		tc := refusalWrongGenesis(s, name)
 		tc.headers, tc.evidence, tc.want, tc.then = 0, evidence, refusalWant{category: testOutcomeStorageCapacity}, &refusalIntegrity
-		tc.request = func(request *ImageCompleteRequestV1) { change(&request.WalkLimits) }
+		tc.request, tc.walk = func(request *ImageCompleteRequestV1) { change(&request.WalkLimits) }, [2]uint64{24, 42}
 		checkRefusalReads(t, []refusalRead{tc})
 	}
 	checkRefusalReads(t, []refusalRead{{refusalCase: refusalCase{
@@ -1230,7 +1296,7 @@ func testRefusalWithoutHeader(t *testing.T, s refusalStores) {
 	current, leaf := refusalMeta(0x10, refusalCurrent), refusalFirstRow(t, s.pruned, 3, 8)
 	leaf.Value[0] ^= 0xff
 	missing := refusalRead{refusalCase: refusalCase{name: "missing_counter", stored: s.pruned, damage: refusalDropControl(current), evidence: refusalControl(current, refusalMissing), want: refusalConverts}}
-	unequal := refusalRead{refusalCase: refusalCase{
+	unequal := refusalRead{walk: [2]uint64{2, 2}, refusalCase: refusalCase{
 		name: "unequal_leaf", stored: s.pruned, damage: refusalSeed(8, leaf.Key, leaf.Value), evidence: refusalSeedMismatch(refusalCurrent, 5, leaf.Key),
 		want: refusalConverts.by(refusalMismatch(refusalCurrent, 5, leaf.Key)),
 	}}
@@ -1248,16 +1314,20 @@ func testRefusalConfirmingPolls(t *testing.T, s refusalStores) {
 	canceled := refusalWant{category: testOutcomeLocalCanceled, cause: refusalStops("canceled", context.Canceled)}
 	restored := refusalConverts.at(refusalHeader)
 	capacity := refusalWant{category: testOutcomeStorageCapacity}
-	entry := func(a *refusalAttempt) { // the second Done after the finding comes directly before the entered scope reads its incarnation
-		seen := 0
-		a.hook = func(site string) {
-			if site == "done" {
-				if seen++; seen == 2 {
-					a.incarnation = 8
+	expired := refusalWant{category: testOutcomeLocalCanceled, cause: refusalStops("canceled", context.DeadlineExceeded)}
+	entering := func(change func(*refusalAttempt)) func(*refusalAttempt) { // the second Done after the finding comes directly before the entered scope reads its incarnation
+		return func(a *refusalAttempt) {
+			seen := 0
+			a.hook = func(site string) {
+				if site == "done" {
+					if seen++; seen == 2 {
+						change(a)
+					}
 				}
 			}
 		}
 	}
+	entry := entering(func(a *refusalAttempt) { a.incarnation = 8 })
 	short := func(a *refusalAttempt) {
 		left := refusalHeader
 		left.HashBytes--
@@ -1278,6 +1348,9 @@ func testRefusalConfirmingPolls(t *testing.T, s refusalStores) {
 		{"changed_incarnation", nil, refusalFound(func(a *refusalAttempt) { a.incarnation = 8 }), stale, 1, &restored},
 		{"changed_incarnation_after_the_deadline", nil, refusalFound(func(a *refusalAttempt) { a.incarnation, a.now = 8, historyDeadline }), stale, 1, &restored},
 		{"changed_incarnation_at_the_entry", nil, refusalFound(entry), stale, 1, &restored},
+		{"changed_incarnation_and_deadline_at_the_entry", nil, refusalFound(entering(func(a *refusalAttempt) { a.incarnation, a.now = 8, historyDeadline })), stale, 1, &restored},
+		{"no_incarnation_at_the_entry", nil, refusalFound(entering(func(a *refusalAttempt) { a.incarnation = 0 })), stale, 1, &restored},
+		{"deadline_at_the_entry", nil, refusalFound(entering(func(a *refusalAttempt) { a.now = historyDeadline })), expired, 1, &restored},
 		{"no_free_byte", nil, refusalFullLane, capacity.by(refusalNoRoom), 1, &restored},
 		{"guard_lost_before_a_short_price", nil, refusalFound(short), stale, 1, &restored},
 		{"price_beyond_64_bits", nil, refusalFound(func(a *refusalAttempt) {
@@ -1308,7 +1381,7 @@ func testRefusalOtherHalf(t *testing.T, s refusalStores) {
 			name: "lag_counter_of_3_bytes", stored: s.pruned, damage: refusalSeed(0, counter.key, make([]byte, 3)),
 			evidence: refusalNative(refusalAt(counter), "row width", "integrity", "nonlocalizable"), want: refusalConverts.closed(),
 		}},
-		{refusalCase: refusalCase{
+		{walk: [2]uint64{14, 23}, refusalCase: refusalCase{
 			name: "lag_leaf_of_31_bytes", stored: s.pruned, damage: refusalSeed(8, leaf.Key, make([]byte, 31)), want: refusalConverts.closed(),
 			evidence: refusalStream(ImageSeedWalkOriginNativeV1, refusalLag, ImageSeedWalkStreamNodeV1, outcomeExpectEngine(mdbx.EngineIntegrity, "prefix-page", -30793)),
 		}},
@@ -1358,12 +1431,12 @@ func testRefusalComparison(t *testing.T, s refusalStores) {
 	closed.recorded = true
 	pin := refusalStore(t, newCompleteSyntheticWorld(t, 0xd3, "pin_height"))
 	checkRefusalReads(t, []refusalRead{
-		{refusalCase: refusalCase{
+		{walk: [2]uint64{12, 22}, refusalCase: refusalCase{
 			name: "stored_count_of_7_entries", stored: s.pruned, damage: stored(func(cp *ImageCheckpointV1) { cp.EntryCount = 7 }),
 			request:  func(request *ImageCompleteRequestV1) { request.Input.TerminalSummary.EntryCount = 7 },
 			evidence: refusalSeedMismatch(refusalCurrent, 6, nil), want: refusalConverts.by(refusalMismatch(refusalCurrent, 6, nil)),
 		}},
-		{refusalCase: refusalCase{
+		{walk: [2]uint64{12, 22}, refusalCase: refusalCase{
 			name: "stored_root_of_other_entries", stored: s.pruned, evidence: refusalSeedMismatch(refusalCurrent, 8, nil), want: wrong,
 			damage: stored(func(cp *ImageCheckpointV1) { cp.Frontier, cp.OriginalSourceIntent.Base.UTXORoot = frontier, root }),
 			request: func(request *ImageCompleteRequestV1) {
