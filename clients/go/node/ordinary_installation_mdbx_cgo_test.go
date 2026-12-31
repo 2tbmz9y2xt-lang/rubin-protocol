@@ -473,7 +473,7 @@ func oiInvalidRequests(t *testing.T) {
 			c.change(&w.in)
 			want := c.owner(&w.in)
 			w.install(t.Context())
-			if want == nil || w.installed != nil || !reflect.DeepEqual(w.out.Err, want) {
+			if want == nil || w.installed != nil || any(w.out.Err) != any(want) && (c.name != "zero installation" || !reflect.DeepEqual(w.out.Err, want)) {
 				t.Fatalf("installed %t, error %v, want %v", w.installed != nil, w.out.Err, want)
 			}
 			w.out.Err = nil
@@ -547,7 +547,7 @@ func oiRefusedRoot(t *testing.T) {
 // oiRootError requires an error equal to that of the same root check, without another wrapper, and its cause.
 func oiRootError(t *testing.T, got, want, is error) {
 	t.Helper()
-	if !reflect.DeepEqual(got, want) || !errors.Is(want, is) {
+	if !reflect.DeepEqual(got, want) || !errors.Is(got, is) {
 		t.Fatalf("root error %v, want exactly %v with the cause %v", got, want, is)
 	}
 }
@@ -584,7 +584,7 @@ func oiRefusedOwners(t *testing.T) {
 		w := oiNew(t, mdbx.StorageProfilePrunedV1)
 		w.in.Database.Lower = 4_096
 		w.install(t.Context())
-		oiRefusedData(t, w.rejected(OrdinaryInstallationOutcomeV1{Step: "database"}), -30_417)
+		w.refusedData(t, w.rejected(OrdinaryInstallationOutcomeV1{Step: "database"}), -30_417)
 		w.unused()
 	})
 	t.Run("superseded source", func(t *testing.T) {
@@ -605,9 +605,11 @@ func oiRefusedOwners(t *testing.T) {
 	})
 }
 
-// oiRefusedData requires the direct refusal of the database constructor.
-func oiRefusedData(t *testing.T, err error, code int) {
+// refusedData requires an error equal to that of the database constructor on the same input, which refuses it without an effect.
+func (w *oiWorld) refusedData(t *testing.T, err error, code int) {
 	t.Helper()
+	_, want := mdbx.CreateTreeV1(filepath.Join(w.in.Root, "data"), w.in.Database, w.in.DatabaseID)
+	cxEqual(t, "database refusal", err, want)
 	engine, ok := any(err).(*mdbx.EngineError)
 	if !ok || engine.Operation != "create" || engine.Class != mdbx.EngineInvalidInput || engine.Code != code {
 		t.Fatalf("error %v, want the direct refusal %d", err, code)
@@ -673,7 +675,7 @@ func oiOccupiedNames(t *testing.T) {
 				return r.prepare()
 			})
 			if c.name == "data" {
-				oiRefusedData(t, w.out.Err, 17)
+				w.refusedData(t, w.out.Err, 17)
 			} else {
 				cxEqual(t, "cause", w.out.Err, oiTaken(filepath.Join(w.in.Root, c.name)))
 			}
@@ -934,7 +936,7 @@ func oiStaticRefusals(t *testing.T) {
 			w.install(t.Context())
 			want := static
 			want.Err = w.out.Err
-			if err := w.rejected(OrdinaryInstallationOutcomeV1{Step: "pair", Result: oiInvariant, Pair: want}); err == nil || err.Error() != c.message {
+			if err := w.rejected(OrdinaryInstallationOutcomeV1{Step: "pair", Result: oiInvariant, Pair: want}); err == nil || err.Error() != c.message || any(err) != any(w.out.Pair.Err) {
 				t.Fatalf("static refusal %v, want %q", err, c.message)
 			}
 			w.unused()
