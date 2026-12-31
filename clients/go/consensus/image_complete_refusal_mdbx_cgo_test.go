@@ -597,6 +597,7 @@ func testRefusalSource(t *testing.T, pruned *historyStored, archives map[uint64]
 		{"deadline", testOutcomeLocalCanceled, fmt.Errorf("source stop: %w", context.DeadlineExceeded), quiet},
 		{"lost_guard", testOutcomeStalePlan, errors.New("source protection ended"), func(a *refusalAttempt) { a.revoked = true }},
 		{"unread", testOutcomeRecoveryArtifact, read, quiet},
+		{"changed_incarnation", testOutcomeStalePlan, read, func(a *refusalAttempt) { a.incarnation = 8 }},
 	} {
 		checkRefusals(t, []refusalCase{{
 			name: "archive_" + tc.name, stored: archives[720], prepare: refusalFails(0, 1, tc.err, tc.beside),
