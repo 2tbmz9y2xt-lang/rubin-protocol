@@ -72,7 +72,9 @@ func publishFinding(row imageHistoryRow, field string) func(testing.TB, error) {
 	}
 }
 
-// TestPublishImageCompleteNativeReads covers damaged rows, duties, failed lookups and a changed guard, with the native reads of the refused call.
+// TestPublishImageCompleteNativeReads covers refusals of the base, of unfinished progress, of the target and of the limits, damaged rows alone and beside a
+// wrong target, duties, failed lookups and a changed guard, also in the third pass, with the native reads of the refused call. It commits beside stored
+// genesis rows.
 func TestPublishImageCompleteNativeReads(t *testing.T) {
 	s := newPublishStores(t, 0x40)
 	var base []publishRead
@@ -490,7 +492,9 @@ func TestPublishImageCompleteMemory(t *testing.T) {
 		}
 	}
 	t.Run("first_pass", func(t *testing.T) { testPublishLiveInFirstPass(t, s.pruned) })
-	t.Run("replaced_account", func(t *testing.T) { testPublishReplacedAccount(t, s.pruned) })
+	for name, site := range map[string]string{"in_the_admission": "incarnation", "in_the_first_lookup": "lookup"} {
+		t.Run("replaced_account/"+name, func(t *testing.T) { testPublishReplacedAccount(t, s.pruned, site) })
+	}
 }
 
 // publishRefusedRoom is the balance, the number of lookups and the native reads up to the largest reservation of an attempt.
@@ -553,8 +557,9 @@ func testPublishLiveInFirstPass(t *testing.T, stored *historyStored) {
 	a.settle(t, out, old)
 }
 
-// testPublishReplacedAccount puts an empty account of another owner behind the pointer of the request in the first lookup. The attempt stays on its own.
-func testPublishReplacedAccount(t *testing.T, stored *historyStored) {
+// testPublishReplacedAccount puts an empty account of another owner behind the pointer of the request in the first callback of site. The first callback of
+// the call is that of the incarnation. The attempt stays on its own account.
+func testPublishReplacedAccount(t *testing.T, stored *historyStored, site string) {
 	a := newPublishAttempt(refusalWorld(t, stored), historyUniformBudget(1<<30))
 	old, request, replaced, charged := a.begin(t), a.request(t), false, uint64(0)
 	other, err := mdbx.NewOperationReservationOwner(mdbx.MinReservationLimit)
@@ -563,13 +568,12 @@ func testPublishReplacedAccount(t *testing.T, stored *historyStored) {
 	err = other.WithOperation(mdbx.LaneOperation, func(replacement *mdbx.OperationAccount) error {
 		a.holding(t, func(account *mdbx.OperationAccount) {
 			given := *account
-			a.source = func(lookup int, _ *ImageCompleteHeaderFactV1) error {
-				if lookup == 1 {
+			a.hook = func(called string) {
+				if !replaced && called == site {
 					replaced, given = true, *replacement
 				}
-				return nil
+				charged = max(charged, mdbx.FixtureReservationLive(other))
 			}
-			a.hook = func(string) { charged = max(charged, mdbx.FixtureReservationLive(other)) }
 			out = a.call(&given, request)
 		})
 		return nil
