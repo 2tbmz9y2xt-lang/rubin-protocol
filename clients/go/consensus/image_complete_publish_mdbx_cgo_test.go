@@ -47,7 +47,8 @@ type (
 		item, change func(*ImageCompleteRequestV1)
 		prepare      func(*testing.T, *publishAttempt)
 		want         func(*testing.T, *publishAttempt) publishWant
-		seen         func(*testing.T) // after the refusal, before the next call
+		call         func(*publishAttempt, *testing.T) ImageCompleteOutcomeV1 // in place of publish
+		seen         func(*testing.T)                                         // after the refusal, before the next call
 		next         string
 	}
 )
@@ -148,6 +149,16 @@ func (a *publishAttempt) call(account *mdbx.OperationAccount, request *ImageComp
 	return PublishImageCompleteV1(a.historyRun, request)
 }
 
+// armed makes run under the fault that the test armed.
+func (a *publishAttempt) armed(run func()) {
+	arm := a.arm
+	if a.arm = nil; arm != nil {
+		arm(run)
+		return
+	}
+	run()
+}
+
 // holding runs use on a new account that holds the bytes of the caller, under the fault that the test armed.
 func (a *publishAttempt) holding(t *testing.T, use func(*mdbx.OperationAccount)) {
 	t.Helper()
@@ -160,14 +171,9 @@ func (a *publishAttempt) holding(t *testing.T, use func(*mdbx.OperationAccount))
 			return run()
 		})
 	}
-	run, arm := func() {
+	a.armed(func() {
 		logicalMDBXAssert(t, a.world.owner.WithOperation(mdbx.LaneOperation, held) == nil, "operation of the call")
-	}, a.arm
-	if a.arm = nil; arm != nil {
-		arm(run)
-		return
-	}
-	run()
+	})
 }
 
 func (a *publishAttempt) publish(t *testing.T) (out ImageCompleteOutcomeV1) {
@@ -365,7 +371,12 @@ func (tc *publishCase) check(t *testing.T) {
 	if tc.prepare != nil {
 		tc.prepare(t, a)
 	}
-	out := a.refuses(t, want)
+	call := (*publishAttempt).publish
+	if tc.call != nil {
+		call = tc.call
+	}
+	out := call(a, t)
+	a.assertRefused(t, out, want)
 	if tc.seen != nil {
 		tc.seen(t)
 	}
@@ -474,8 +485,7 @@ func TestPublishImageCompleteRefuses(t *testing.T) {
 	entered := refusalStore(t, newHistorySpecWorld(t, 0x33, historyWorldSpec{count: 6, profile: mdbx.StorageProfilePrunedV1, entryOnly: true}))
 	t.Run("request", func(t *testing.T) { checkPublishCases(t, publishRequestCases(pruned, economy)) })
 	t.Run("outer_record", func(t *testing.T) { checkPublishCases(t, publishOuterCases(t, economy)) })
-	t.Run("ended_account", func(t *testing.T) { testPublishEndedAccount(t, pruned) })
-	t.Run("running_update", func(t *testing.T) { testPublishRunningUpdate(t, pruned) })
+	checkPublishCases(t, publishAccountCases(pruned))
 	t.Run("base", func(t *testing.T) { checkPublishCases(t, publishBaseCases(pruned, archives[721])) })
 	t.Run("progress", func(t *testing.T) { checkPublishCases(t, publishProgressCases(pruned, entered, archives[720])) })
 	t.Run("target", func(t *testing.T) { checkPublishCases(t, publishTargetCases(pruned, archives[721])) })
@@ -542,29 +552,36 @@ func publishOuterCases(t *testing.T, economy *historyStored) (cases []publishCas
 	return cases
 }
 
-// testPublishEndedAccount calls on a lane account after its operation has returned.
-func testPublishEndedAccount(t *testing.T, stored *historyStored) {
-	a := newPublishAttempt(refusalWorld(t, stored), historyUniformBudget(1<<30))
-	before, request := a.w.image(t), a.request(t)
+// publishAccountCases calls on a lane account after its operation has returned, and inside the planner of another update of the same store.
+func publishAccountCases(stored *historyStored) []publishCase {
 	var ended *mdbx.OperationAccount
-	err := a.w.owner.WithOperation(mdbx.LaneOperation, func(account *mdbx.OperationAccount) error { ended = account; return nil })
-	logicalMDBXAssert(t, err == nil, "operation: %v", err)
-	cause := ended.WithGrowingReservationV1(func(func(uint64) error) error { return nil })
-	logicalMDBXAssert(t, cause != nil, "the ended account opened a scope")
-	out := a.call(ended, request)
-	a.assertRefused(t, out, publishWant{category: testOutcomeLocalInvariant, cause: outcomeExpectSameErr(cause), calls: admissionPolled})
-	assertOutcomeNextNativeCall(t, a.w, a.binding(), out)
-	logicalMDBXAssert(t, a.w.image(t) == before, "the refusal changed the stored bytes")
-}
-
-// testPublishRunningUpdate calls inside the planner of another update of the same store.
-func testPublishRunningUpdate(t *testing.T, stored *historyStored) {
-	a := newPublishAttempt(refusalWorld(t, stored), historyUniformBudget(1<<30))
-	old, request := a.begin(t), a.request(t)
-	var out ImageCompleteOutcomeV1
-	a.world.busy(t, func(account *mdbx.OperationAccount) { out = a.call(account, request) })
-	a.assertRefused(t, out, publishWant{category: testOutcomeStorageConcur, native: true, cause: outcomeExpectEngine(mdbx.EngineConcurrency, "update", -30778), calls: admissionPolled})
-	a.commits(t, old, publishPruned.whole())
+	return []publishCase{
+		{
+			name: "ended_account", stored: stored, next: "native",
+			want: func(t *testing.T, a *publishAttempt) publishWant {
+				t.Helper()
+				err := a.w.owner.WithOperation(mdbx.LaneOperation, func(account *mdbx.OperationAccount) error { ended = account; return nil })
+				logicalMDBXAssert(t, err == nil, "operation: %v", err)
+				cause := ended.WithGrowingReservationV1(func(func(uint64) error) error { return nil })
+				logicalMDBXAssert(t, cause != nil, "the ended account opened a scope")
+				return publishWant{category: testOutcomeLocalInvariant, cause: outcomeExpectSameErr(cause), calls: admissionPolled}
+			},
+			call: func(a *publishAttempt, t *testing.T) (out ImageCompleteOutcomeV1) {
+				request := a.request(t)
+				a.armed(func() { out = a.call(ended, request) })
+				return out
+			},
+		},
+		{
+			name: "running_update", stored: stored, next: "commit",
+			want: publishWants(publishWant{category: testOutcomeStorageConcur, native: true, cause: outcomeExpectEngine(mdbx.EngineConcurrency, "update", -30778), calls: admissionPolled}),
+			call: func(a *publishAttempt, t *testing.T) (out ImageCompleteOutcomeV1) {
+				request := a.request(t)
+				a.armed(func() { a.world.busy(t, func(account *mdbx.OperationAccount) { out = a.call(account, request) }) })
+				return out
+			},
+		},
+	}
 }
 
 // publishBaseCases gives the base height a header of another branch, a path whose base hash has one other bit, or an expected base above the target of the

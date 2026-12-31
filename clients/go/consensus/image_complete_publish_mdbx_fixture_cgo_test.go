@@ -27,11 +27,21 @@ func newPublishStores(t *testing.T, tag byte) publishStores {
 	return publishStores{refusalStore(t, newHistoryWorld(t, tag, 6, mdbx.StorageProfilePrunedV1, false)), archives[720], archives[721]}
 }
 
-// check counts the native reads of the refused call and requires that it began no writer.
+// check counts the native reads of the refused call and requires that it began no writer, and a snapshot only with a raw truth. Beside a running update the
+// one snapshot is that of the update.
 func (tc publishRead) check(t *testing.T) {
 	t.Helper()
 	var counts *mdbx.SelectedDamageEvidence
-	prepare := tc.prepare
+	var snapshots uint64
+	want, prepare := tc.want, tc.prepare
+	tc.want = func(t *testing.T, a *publishAttempt) publishWant {
+		t.Helper()
+		refusal := want(t, a)
+		if refusal.native {
+			snapshots = 1
+		}
+		return refusal
+	}
 	tc.prepare = func(t *testing.T, a *publishAttempt) {
 		counts = a.selected(t, mdbx.SelectedDamageProbeOnly, 0, nil)
 		if prepare != nil {
@@ -40,7 +50,7 @@ func (tc publishRead) check(t *testing.T) {
 	}
 	tc.seen = func(t *testing.T) {
 		t.Helper()
-		logicalMDBXAssert(t, allImageChecks(counts.BeginOld == 1, counts.BeginWrite == 0, counts.Commits == 0), "native calls = %+v", *counts)
+		logicalMDBXAssert(t, allImageChecks(counts.BeginOld == snapshots, counts.BeginWrite == 0, counts.Commits == 0), "native calls = %+v, want %d snapshots", *counts, snapshots)
 		if tc.counts != nil {
 			tc.counts(t, counts)
 		}
@@ -78,9 +88,9 @@ func publishFinding(row imageHistoryRow, field string) func(testing.TB, error) {
 	}
 }
 
-// TestPublishImageCompleteNativeReads covers refusals of the base, of unfinished progress, of the target and of the limits, damaged rows alone and beside a
-// wrong target, duties, failed lookups, also beside a changed guard, and that guard alone, also in the third pass, with the native reads of the refused
-// call. It commits beside stored genesis rows.
+// TestPublishImageCompleteNativeReads covers refusals of the request, of the account, of the durable outer record, of the base, of unfinished progress,
+// of the target and of the limits, damaged rows alone and beside a wrong target, duties, failed lookups, also beside a changed guard, and that guard alone, also in the
+// third pass, with the native reads of the refused call. It commits beside stored genesis rows.
 func TestPublishImageCompleteNativeReads(t *testing.T) {
 	s := newPublishStores(t, 0x40)
 	var base []publishRead
@@ -88,7 +98,9 @@ func TestPublishImageCompleteNativeReads(t *testing.T) {
 		base = append(base, publishRead{tc, publishUntouched})
 	}
 	entered := refusalStore(t, newHistorySpecWorld(t, 0x43, historyWorldSpec{count: 6, profile: mdbx.StorageProfilePrunedV1, entryOnly: true}))
+	economy := refusalStore(t, completeEconomy.world(t, 0x44))
 	unwalked, planned := publishNative(4, 0, 0, 0), publishNative(13, 721, 24, 44)
+	request := publishCounted(publishRequestCases(s.pruned, economy), publishUntouched, publishUntouched, publishUntouched, publishUntouched, publishUntouched)
 	progress := publishCounted(publishProgressCases(s.pruned, entered, s.short), unwalked, publishNative(4, 720, 0, 0), unwalked, unwalked)
 	target := publishCounted(publishTargetCases(s.pruned, s.whole), planned, planned, planned, planned, planned, planned, planned, planned, planned)
 	limits := publishCounted(publishLimitCases(s.pruned, s.whole), planned, planned, publishUntouched, publishNative(4, 0, 24, 44))
@@ -96,6 +108,9 @@ func TestPublishImageCompleteNativeReads(t *testing.T) {
 		name  string
 		cases []publishRead
 	}{
+		{"request", request},
+		{"account", publishCounted(publishAccountCases(s.pruned), publishUntouched, publishUntouched)},
+		{"outer_record", publishCounted(publishOuterCases(t, economy), unwalked, unwalked)},
 		{"base", base},
 		{"progress", progress},
 		{"target", target},
