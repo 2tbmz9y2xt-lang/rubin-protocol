@@ -301,6 +301,23 @@ func publishAtDone(number int, change func(*publishAttempt)) func(*testing.T, *p
 	}
 }
 
+// publishEnds ends the context in the numbered lookup.
+func publishEnds(number int) func(*testing.T, *publishAttempt) {
+	return func(_ *testing.T, a *publishAttempt) {
+		a.source = func(lookup int, _ *ImageCompleteHeaderFactV1) error {
+			if lookup == number {
+				a.end(context.Canceled)
+			}
+			return nil
+		}
+	}
+}
+
+// publishCanceled is the refusal of a native call whose context ended.
+func publishCanceled(spent historyBudget, heights ...uint64) publishWant {
+	return publishWant{category: testOutcomeLocalCanceled, native: true, cause: admissionRefusal(imageHistoryCanceled, context.Canceled), spent: spent, heights: heights}
+}
+
 // publishHeights lists the lookups up to the end of the plan and those that follow it.
 func publishHeights(w *historyTestWorld, more ...uint64) []uint64 {
 	heights, runs := []uint64{720}, 2
@@ -550,7 +567,8 @@ func testPublishRunningUpdate(t *testing.T, stored *historyStored) {
 	a.commits(t, old, publishPruned.whole())
 }
 
-// publishBaseCases gives the base height a header of another branch, or a path whose base hash has one other bit.
+// publishBaseCases gives the base height a header of another branch, a path whose base hash has one other bit, or an expected base above the target of the
+// path, which is refused before the lookup.
 func publishBaseCases(pruned, archive *historyStored) (cases []publishCase) {
 	want := publishWants(publishWant{category: testOutcomeLocalInvariant, native: true, cause: outcomeExpectSameErr(errImageCompleteTargetLocal), spent: publishLookup, heights: []uint64{720}})
 	for _, stored := range []*historyStored{pruned, archive} {
@@ -564,7 +582,10 @@ func publishBaseCases(pruned, archive *historyStored) (cases []publishCase) {
 			name: name + "_other_base_hash", stored: stored, next: "native", want: want, change: func(q *ImageCompleteRequestV1) { q.Path.Base.BlockHash[0] ^= 1 },
 		})
 	}
-	return cases
+	return append(cases, publishCase{
+		name: "expected_base_above_the_target", stored: pruned, next: "native", item: func(q *ImageCompleteRequestV1) { q.Input.ExpectedOriginal.Intent.Base.Height = 15_841 },
+		want: publishWants(publishWant{category: testOutcomeLocalInvariant, native: true, cause: outcomeExpectSameErr(errImageCompleteTargetLocal)}),
+	})
 }
 
 func publishProgressCases(pruned, entered, short *historyStored) []publishCase {
@@ -623,7 +644,16 @@ func publishTruePath(stored *historyStored) func(*ImageCompleteRequestV1) {
 	return func(q *ImageCompleteRequestV1) { q.Path.Context, q.Path.Target = intent.Context, intent.Target }
 }
 
-// publishTargetCases changes the stored and the expected original alike and leaves the path.
+// publishLowerBase gives the path the header below the base of the original as its base. Both headers commit the same root.
+func publishLowerBase(stored *historyStored) func(*ImageCompleteRequestV1) {
+	below := stored.world.facts[719]
+	return func(q *ImageCompleteRequestV1) {
+		q.Path.Base.Height, q.Path.Base.BlockHash, q.Path.BaseHeader = 719, below.Hash, below.RawHeader
+	}
+}
+
+// publishTargetCases changes the stored and the expected original alike and leaves the path, or changes the base of the path alone. One comparison ends
+// with the context in its first lookup.
 func publishTargetCases(pruned, archive *historyStored) (cases []publishCase) {
 	compared := []uint64{100, 15_839, 15_840}
 	for _, stored := range []*historyStored{pruned, archive} {
@@ -651,8 +681,21 @@ func publishTargetCases(pruned, archive *historyStored) (cases []publishCase) {
 				},
 			})
 		}
+		cases = append(cases, publishCase{
+			name: name + "_lower_base_of_the_path", stored: stored, next: "native", item: publishLowerBase(stored),
+			want: func(_ *testing.T, a *publishAttempt) publishWant {
+				spent, heights := historySum(publishCostsOf(a.w).whole(), publishLookup, publishLookup, publishLookup), publishHeights(a.w, compared...)
+				heights[0] = 719
+				return publishWant{category: testOutcomeLocalInvariant, native: true, cause: outcomeExpectSameErr(errImageCompleteTargetLocal), spent: spent, heights: heights}
+			},
+		})
 	}
-	return cases
+	return append(cases, publishCase{
+		name: "canceled_in_the_comparison", stored: pruned, next: "native", world: publishRewrite(publishHigherTarget), item: publishTruePath(pruned), prepare: publishEnds(1_444),
+		want: func(_ *testing.T, a *publishAttempt) publishWant {
+			return publishCanceled(historySum(publishPruned.whole(), publishUnread), publishHeights(a.w, 100)...)
+		},
+	})
 }
 
 func publishLimitCases(pruned, archive *historyStored) (cases []publishCase) {
@@ -668,12 +711,9 @@ func publishLimitCases(pruned, archive *historyStored) (cases []publishCase) {
 			},
 		})
 	}
-	canceled := publishWant{category: testOutcomeLocalCanceled, native: true, cause: admissionRefusal(imageHistoryCanceled, context.Canceled)}
-	planning := canceled
-	planning.heights, planning.spent = []uint64{720}, publishPruned.walked()
 	end := func(a *publishAttempt) { a.end(context.Canceled) }
 	return append(cases,
-		publishCase{name: "canceled_after_the_admission", stored: pruned, next: "commit", prepare: publishAtDone(2, end), want: publishWants(canceled)},
-		publishCase{name: "canceled_after_the_walk", stored: pruned, next: "commit", prepare: publishAtDone(5, end), want: publishWants(planning)},
+		publishCase{name: "canceled_after_the_admission", stored: pruned, next: "commit", prepare: publishAtDone(2, end), want: publishWants(publishCanceled(historyBudget{}))},
+		publishCase{name: "canceled_after_the_walk", stored: pruned, next: "commit", prepare: publishAtDone(5, end), want: publishWants(publishCanceled(publishPruned.walked(), 720))},
 	)
 }

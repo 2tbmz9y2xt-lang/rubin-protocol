@@ -57,6 +57,12 @@ func publishNative(controls, headers, entries, nodes uint64) func(*testing.T, *m
 	}
 }
 
+// assertPublishedOnce requires one snapshot, one writer and one commit, and no snapshot after it.
+func assertPublishedOnce(t *testing.T, counts *mdbx.SelectedDamageEvidence) {
+	t.Helper()
+	logicalMDBXAssert(t, allImageChecks(counts.BeginOld == 1, counts.BeginWrite == 1, counts.Commits == 1, counts.BeginRead == 0), "native calls of the commit = %+v", *counts)
+}
+
 // publishUntouched requires that no row was read.
 func publishUntouched(t *testing.T, counts *mdbx.SelectedDamageEvidence) {
 	t.Helper()
@@ -73,8 +79,8 @@ func publishFinding(row imageHistoryRow, field string) func(testing.TB, error) {
 }
 
 // TestPublishImageCompleteNativeReads covers refusals of the base, of unfinished progress, of the target and of the limits, damaged rows alone and beside a
-// wrong target, duties, failed lookups and a changed guard, also in the third pass, with the native reads of the refused call. It commits beside stored
-// genesis rows.
+// wrong target, duties, failed lookups, also beside a changed guard, and that guard alone, also in the third pass, with the native reads of the refused
+// call. It commits beside stored genesis rows.
 func TestPublishImageCompleteNativeReads(t *testing.T) {
 	s := newPublishStores(t, 0x40)
 	var base []publishRead
@@ -84,7 +90,7 @@ func TestPublishImageCompleteNativeReads(t *testing.T) {
 	entered := refusalStore(t, newHistorySpecWorld(t, 0x43, historyWorldSpec{count: 6, profile: mdbx.StorageProfilePrunedV1, entryOnly: true}))
 	unwalked, planned := publishNative(4, 0, 0, 0), publishNative(13, 721, 24, 44)
 	progress := publishCounted(publishProgressCases(s.pruned, entered, s.short), unwalked, publishNative(4, 720, 0, 0), unwalked, unwalked)
-	target := publishCounted(publishTargetCases(s.pruned, s.whole), planned, planned, planned, planned, planned, planned)
+	target := publishCounted(publishTargetCases(s.pruned, s.whole), planned, planned, planned, planned, planned, planned, planned, planned, planned)
 	limits := publishCounted(publishLimitCases(s.pruned, s.whole), planned, planned, publishUntouched, publishNative(4, 0, 24, 44))
 	for _, group := range []struct {
 		name  string
@@ -131,7 +137,7 @@ func publishLive(live *uint64, number int) func(*testing.T, *publishAttempt) {
 }
 
 // publishComparedCases damages a leaf or a counter beside a stored and expected target that the path disproves. The comparison runs inside the decision,
-// where the outcome of the walk is still held.
+// where the outcome of the walk is still held. One comparison ends with the context in its first lookup.
 func publishComparedCases(t *testing.T, s publishStores) (cases []publishRead) {
 	t.Helper()
 	leaf, counter := refusalFirstRow(t, s.pruned, 4, 8), refusalMeta(0x10, refusalCurrent)
@@ -160,18 +166,25 @@ func publishComparedCases(t *testing.T, s publishStores) (cases []publishRead) {
 			logicalMDBXAssert(t, *live == 512, "live in the first lookup of the comparison = %d beside the caller, want 512", *live)
 		}})
 	}
-	return cases
+	return append(cases, publishRead{publishCase{
+		name: "lag_leaf_and_canceled_comparison", stored: s.pruned, next: "native", item: publishTruePath(s.pruned), prepare: publishEnds(2),
+		world: refusalAll(publishRewrite(publishHigherTarget), refusalSeed(8, leaf.Key, leaf.Value)),
+		want:  publishWants(publishCanceled(historySum(publishPruned.walked(), publishUnread), 720, 100)),
+	}, publishNative(4, 0, 14, 24)})
 }
 
-// publishDamageCases damages one row for each of the history check, the walk and the plan, and the shared header of genesis.
+// publishDamageCases damages one row for each of the history check, the walk and the plan, and the shared header of genesis. The native owner refuses the
+// width of an entry in the walk and ends the use of the store.
 func publishDamageCases(t *testing.T, s publishStores) []publishRead {
 	t.Helper()
-	leaf, counter, short := refusalFirstRow(t, s.pruned, 4, 8), refusalMeta(0x10, refusalCurrent), &s.short.world
+	leaf, entry, counter, short := refusalFirstRow(t, s.pruned, 4, 8), refusalFirstRow(t, s.pruned, 3, 1), refusalMeta(0x10, refusalCurrent), &s.short.world
 	leaf.Value[0] ^= 0xff
 	atWork := historySum(publishLookup, short.openingCost(), short.heightsCost(1), historyHeaderCost(), historyPoints(1), refusalHeader)
 	derived := historySum(publishPruned.walked(), historyPoints(4), completeMatchCost(&s.pruned.world), completeBase720.law)
 	tip := func(q *ImageCompleteRequestV1) { *q.ActiveTip = 2 }
 	converts := publishWant{category: testOutcomeRecoveryArtifact, native: true, converts: true}
+	closed := converts
+	closed.unusable = true
 	by := func(want publishWant, spent historyBudget, cause func(testing.TB, error), heights ...uint64) func(*testing.T, *publishAttempt) publishWant {
 		want.spent, want.cause, want.heights = spent, cause, heights
 		return publishWants(want)
@@ -185,6 +198,10 @@ func publishDamageCases(t *testing.T, s publishStores) []publishRead {
 			name: "lag_leaf", stored: s.pruned, next: "native", change: tip, world: refusalSeed(8, leaf.Key, leaf.Value),
 			want: by(converts, publishPruned.walked(), refusalMismatch(refusalLag, ImageSeedMismatchNodeUnequalV1, leaf.Key), 720),
 		}, publishNative(4, 0, 14, 24)},
+		{publishCase{
+			name: "entry_of_19_bytes", stored: s.pruned, next: "native", change: tip, world: refusalSeed(1, entry.Key, make([]byte, 19)),
+			want: by(closed, publishPruned.walked(), outcomeExpectEngine(mdbx.EngineIntegrity, "prefix-page", -30793), 720),
+		}, publishNative(4, 0, 1, 0)},
 		{publishCase{
 			name: "missing_counter", stored: s.pruned, next: "native", change: tip, world: refusalDropControl(counter),
 			want: by(converts, historySum(derived, historyPoints(1)), publishFinding(counter, "missing row"), 720),
@@ -224,22 +241,27 @@ func publishDutyCases(t *testing.T, s publishStores) []publishRead {
 	return cases
 }
 
-// publishFails lets the numbered lookup of the first call return err.
-func publishFails(number int, err error) func(*testing.T, *publishAttempt) {
+// publishFails lets the numbered lookup of the first call return err after change, if one is given.
+func publishFails(number int, err error, change func(*publishAttempt)) func(*testing.T, *publishAttempt) {
 	return func(_ *testing.T, a *publishAttempt) {
 		a.source = func(lookup int, _ *ImageCompleteHeaderFactV1) error {
-			if lookup == number {
-				return err
+			if lookup != number {
+				return nil
 			}
-			return nil
+			if change != nil {
+				change(a)
+			}
+			return err
 		}
 	}
 }
 
-// publishSourceCases fails one lookup of the base, the history check, the plan, its constructor and the first pass.
+// publishSourceCases fails one lookup of the base, the history check, the plan, its constructor and the first pass. A guard that changed in the failed
+// lookup makes the plan stale.
 func publishSourceCases(s publishStores) (cases []publishRead) {
 	damaged := &mdbx.EngineError{Class: mdbx.EngineIntegrity, Operation: "get", Code: -30793}
 	derived := historySum(publishPruned.walked(), historyPoints(8), completeMatchCost(&s.pruned.world), completeBase720.law)
+	guard := publishGuardChanges()
 	for _, row := range []struct {
 		name   string
 		stored *historyStored
@@ -247,18 +269,25 @@ func publishSourceCases(s publishStores) (cases []publishRead) {
 		lookup int
 		err    error
 		spent  historyBudget
+		change func(*publishAttempt)
 	}{
-		{"base_beside_a_header_duty", s.pruned, refusalDuty(refusalHeaders, s.pruned.world.facts[720].Hash), 1, io.ErrUnexpectedEOF, publishUnread},
-		{"history", s.whole, nil, 2, damaged, historySum(publishLookup, s.whole.world.openingCost(), publishUnread)},
-		{"plan", s.pruned, nil, 2, damaged, historySum(derived, publishUnread)},
-		{"constructor", s.pruned, nil, 723, damaged, publishPruned.planned()},
-		{"first_pass", s.pruned, nil, 1_444, damaged, publishPruned.whole()},
+		{"base_beside_a_header_duty", s.pruned, refusalDuty(refusalHeaders, s.pruned.world.facts[720].Hash), 1, io.ErrUnexpectedEOF, publishUnread, nil},
+		{"base_beside_changed_incarnation", s.pruned, nil, 1, io.ErrUnexpectedEOF, publishUnread, guard["changed_incarnation"]},
+		{"base_beside_lost_guard", s.pruned, nil, 1, io.ErrUnexpectedEOF, publishUnread, guard["lost_guard"]},
+		{"history", s.whole, nil, 2, damaged, historySum(publishLookup, s.whole.world.openingCost(), publishUnread), nil},
+		{"plan", s.pruned, nil, 2, damaged, historySum(derived, publishUnread), nil},
+		{"constructor", s.pruned, nil, 723, damaged, publishPruned.planned(), nil},
+		{"first_pass", s.pruned, nil, 1_444, damaged, publishPruned.whole(), nil},
 	} {
+		category := testOutcomeRecoveryArtifact
+		if row.change != nil {
+			category = testOutcomeStalePlan
+		}
 		cases = append(cases, publishRead{publishCase: publishCase{
-			name: row.name, stored: row.stored, next: "commit", item: row.item, prepare: publishFails(row.lookup, row.err),
+			name: row.name, stored: row.stored, next: "commit", item: row.item, prepare: publishFails(row.lookup, row.err, row.change),
 			want: func(_ *testing.T, a *publishAttempt) publishWant {
 				heights := publishHeights(a.w, 0)[:row.lookup]
-				return publishWant{category: testOutcomeRecoveryArtifact, native: true, cause: outcomeExpectSameErr(row.err), spent: row.spent, heights: heights}
+				return publishWant{category: category, native: true, cause: outcomeExpectSameErr(row.err), spent: row.spent, heights: heights}
 			},
 		}})
 	}
@@ -337,7 +366,8 @@ func testPublishStoredGenesis(t *testing.T, stored *historyStored) {
 	counts, writes := armOutcomeProbeAndPair(t, a.completeRun)
 	out := a.publish(t)
 	a.assertAccepted(t, out, historySum(publishPruned.whole(), historyBudget{PointReads: 2, Comparisons: 6, Work: 6})) // of the two stored rows in each index
-	logicalMDBXAssert(t, allImageChecks(writes.Writes == 3_605, counts.Deletes == 1, counts.Commits == 1), "writes %d, native calls %+v", writes.Writes, *counts)
+	logicalMDBXAssert(t, allImageChecks(writes.Writes == 3_605, counts.Deletes == 1), "writes %d, native calls %+v", writes.Writes, *counts)
+	assertPublishedOnce(t, counts)
 	a.settle(t, out, old)
 }
 
@@ -366,8 +396,10 @@ func testPublishFunded(t *testing.T, stored *historyStored, ceilings historyBudg
 		a.restore()
 	}
 	a.leave(publishCostsOf(a.w).whole())
+	counts := a.selected(t, mdbx.SelectedDamageProbeOnly, 0, nil)
 	out := a.publish(t)
 	a.assertAccepted(t, out, publishCostsOf(a.w).whole())
+	assertPublishedOnce(t, counts)
 	logicalMDBXAssert(t, a.alias.Remaining() == historyBudget{}, "left %+v", a.alias.Remaining())
 	a.settle(t, out, old)
 }
