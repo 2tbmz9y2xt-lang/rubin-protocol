@@ -433,6 +433,7 @@ func oiStoreStates(t *testing.T) {
 			w.refused("pair", "", mdbx.ErrTreePairAlreadyPresentV1, oiOld(false, "", ""))
 			w.unused()
 			w.disposed()
+			w.strict(1)
 		})
 		t.Run("damaged "+denied, func(t *testing.T) {
 			w := oiNew(t, mdbx.StorageProfilePrunedV1)
@@ -755,20 +756,6 @@ func oiFailClose(r *ordinaryInstaller, control *ordinaryInstallationControl, err
 	closer := &obCloser{first: err, during: func() { _ = control.Close() }}
 	r.host.stores[slices.Index(r.host.stores, io.Closer(control))] = closer
 	return closer
-}
-
-// strict opens the closed Stores separately and requires the committed pair beside the given selector state.
-func (w *oiWorld) strict(selector uint8) {
-	w.t.Helper()
-	data, err := mdbx.OpenTreeV1(filepath.Join(w.in.Root, "data"), w.in.Database, w.in.DatabaseID)
-	journalHeaderMust(w.t, err)
-	present := false
-	journalHeaderMust(w.t, data.View(func(r *mdbx.Reader) (err error) { _, present, err = r.ReadTreeAuthorityV1(); return err }))
-	control, err := paircontrol.OpenV1(filepath.Join(w.in.Root, "selector"), w.r.id)
-	journalHeaderMust(w.t, err)
-	record, err := control.ObserveV1()
-	journalHeaderMust(w.t, errors.Join(err, control.CloseV1(), data.Close()))
-	cxEqual(w.t, "committed pair and selector", []any{present, record.Selector}, []any{true, selector})
 }
 
 // oiObstructedInspection holds a View of the unpublished Store during the inspection.

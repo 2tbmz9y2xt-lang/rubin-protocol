@@ -642,9 +642,7 @@ func oiExistingNames(t *testing.T) {
 			names, _ := os.ReadDir(w.in.Root)
 			for range 2 {
 				w.install(t.Context())
-				cause := w.out.Err
-				w.out.Err = nil
-				cxEqual(t, "refusal", []any{w.installed == nil, cause, w.out}, []any{true, oiTaken(w.in.Root), OrdinaryInstallationOutcomeV1{Step: "root"}})
+				cxEqual(t, "refusal", []any{w.installed == nil, w.out}, []any{true, OrdinaryInstallationOutcomeV1{Step: "root", Err: oiTaken(w.in.Root)}})
 			}
 			w.unused()
 			after, err := os.Lstat(w.in.Root)
@@ -793,9 +791,6 @@ func oiSameLeaves(t *testing.T, got error, operation, code string, count int) {
 
 // oiConstructorFailures hands errors without a Store to the real results of the three constructors.
 func oiConstructorFailures(t *testing.T) {
-	first := func(r *ordinaryInstaller) paircontrol.RecordV1 {
-		return paircontrol.RecordV1{Identity: r.id, Selector: 1}
-	}
 	t.Run("policy", func(t *testing.T) {
 		failure := oiLeaves("", "", "failed release")
 		w := oiNew(t, mdbx.StorageProfilePrunedV1)
@@ -816,7 +811,7 @@ func oiConstructorFailures(t *testing.T) {
 			failure, calls := oiLeaves("create", c.code, c.leaves...), 0
 			w.drive(func(r *ordinaryInstaller) bool {
 				oiPolicy(t, r)
-				opened := r.openSelector("selector", &r.original, first(r), func(dir string, id paircontrol.IdentityV1) (*paircontrol.Store, error) {
+				opened := r.openSelector("selector", &r.original, paircontrol.RecordV1{Identity: r.id, Selector: 1}, func(dir string, id paircontrol.IdentityV1) (*paircontrol.Store, error) {
 					calls++
 					if c.leaves == nil { // The real constructor meets a held directory.
 						journalHeaderMust(t, os.Mkdir(dir, 0o700))
@@ -1433,6 +1428,7 @@ func oiSelectionResults(t *testing.T) {
 			w.entered("inspect", "select")
 			w.unreopened()
 			w.disposed()
+			w.strict(1)
 		})
 	}
 }
@@ -1440,10 +1436,26 @@ func oiSelectionResults(t *testing.T) {
 // unreopened requires that no fresh selector was opened and that the host closed the original one.
 func (w *oiWorld) unreopened() {
 	w.t.Helper()
-	if w.r.selector != nil {
-		w.t.Fatal("selector was reopened")
-	}
+	cxEqual(w.t, "no fresh selector", w.r.selector == nil, true)
 	oiClosed(w.t, w.r.original.store)
+}
+
+// strict opens the closed Stores separately. It requires the three created names, the committed pair without a history and the
+// given selector state.
+func (w *oiWorld) strict(selector uint8) {
+	w.t.Helper()
+	data, err := mdbx.OpenTreeV1(filepath.Join(w.in.Root, "data"), w.in.Database, w.in.DatabaseID)
+	journalHeaderMust(w.t, err)
+	present, root := false, mdbx.RootBindingV1{}
+	journalHeaderMust(w.t, data.View(func(r *mdbx.Reader) (err error) { _, present, err = r.ReadTreeAuthorityV1(); return err }))
+	journalHeaderMust(w.t, data.View(func(r *mdbx.Reader) (err error) { root, _, err = r.ReadTreeRootBindingV1(1); return err }))
+	control, err := paircontrol.OpenV1(filepath.Join(w.in.Root, "selector"), w.r.id)
+	journalHeaderMust(w.t, err)
+	record, err := control.ObserveV1()
+	journalHeaderMust(w.t, errors.Join(err, control.CloseV1(), data.Close()))
+	names, err := filepath.Glob(filepath.Join(w.in.Root, "*"))
+	cxEqual(w.t, "created names", []any{names, err}, []any{[]string{filepath.Join(w.in.Root, "data"), filepath.Join(w.in.Root, "policy"), filepath.Join(w.in.Root, "selector")}, nil})
+	cxEqual(w.t, "committed pair, its root and selector", []any{present, root.RootDigest, record.Selector}, []any{true, sha3.Sum256([]byte("RUBIN_UTXO_TREE_V1\x00")), selector})
 }
 
 // oiClosed requires the closed refusal of the next observation.
@@ -1466,6 +1478,7 @@ func oiCanceledSelection(t *testing.T) {
 	cxEqual(t, "selection", w.out.Selection, &paircontrol.ResultV1{})
 	w.unreopened()
 	w.disposed()
+	w.strict(1)
 }
 
 // oiRecordComparison requires one other field than the selected record holds, at the reopening of a real selection. The equal
