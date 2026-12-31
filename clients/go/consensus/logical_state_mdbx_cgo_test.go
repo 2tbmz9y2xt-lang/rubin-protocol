@@ -2156,8 +2156,8 @@ func ordinaryInstallationObjects(t *testing.T, native, consensusPackage *types.P
 	return objects
 }
 
-// ordinaryInstallationUses lists the uses of the objects as file, function, name and form. A method of that name in an interface
-// that the owner of the object satisfies counts as a use of it. A listed name without a type object fails.
+// ordinaryInstallationUses lists the uses of the objects as file, function, name and form. A method of an interface
+// with that name and signature counts as a use of it. A listed name without a type object fails.
 func ordinaryInstallationUses(t *testing.T, fset *token.FileSet, files []*ast.File, info *types.Info, objects map[string]types.Object) []string {
 	t.Helper()
 	var uses []string
@@ -2191,15 +2191,15 @@ func ordinaryInstallationUses(t *testing.T, fset *token.FileSet, files []*ast.Fi
 	return uses
 }
 
-// ordinaryInstallationSatisfies reports whether used is a method of an interface that the receiver of method implements.
+// ordinaryInstallationSatisfies reports whether used is a method of an interface with the signature of method.
 func ordinaryInstallationSatisfies(method, used types.Object) bool {
 	fn, ok := used.(*types.Func)
 	owner, known := method.(*types.Func)
 	if !ok || !known || fn.Signature().Recv() == nil {
 		return false
 	}
-	view, ok := fn.Signature().Recv().Type().Underlying().(*types.Interface)
-	return ok && types.Implements(owner.Signature().Recv().Type(), view)
+	_, ok = fn.Signature().Recv().Type().Underlying().(*types.Interface)
+	return ok && types.Identical(owner.Signature(), fn.Signature())
 }
 
 // ordinaryInstallationExternal requires the one path from the node installation to the adapter and no caller of it.
@@ -2211,8 +2211,11 @@ func ordinaryInstallationExternal(t *testing.T, fset *token.FileSet, scans [][]*
 		uses = append(uses, ordinaryInstallationUses(t, fset, parsed, info, objects)...)
 		for _, file := range parsed {
 			ast.Inspect(file, func(node ast.Node) bool {
-				if id, ok := node.(*ast.Ident); ok && id.Name == "InstallOrdinaryMDBX" {
-					entries = append(entries, filepath.ToSlash(fset.Position(id.Pos()).Filename))
+				id, ok := node.(*ast.Ident)
+				if ok && id.Name == "InstallOrdinaryMDBX" {
+					if object := cmp.Or(info.Uses[id], info.Defs[id]); object == nil || object.Parent() == object.Pkg().Scope() {
+						entries = append(entries, filepath.ToSlash(fset.Position(id.Pos()).Filename))
+					}
 				}
 				return true
 			})
@@ -2225,7 +2228,7 @@ func ordinaryInstallationExternal(t *testing.T, fset *token.FileSet, scans [][]*
 }
 
 // ordinaryInstallationPlanted requires the exact uses of planted sources: a method value, an alias, a method expression and
-// satisfied interfaces, and none for an unrelated method or an interface with another signature.
+// interfaces with that signature, also beside a further method, and none for an unrelated method or another signature.
 func ordinaryInstallationPlanted(t *testing.T, native, consensusPackage *types.Package, objects map[string]types.Object) {
 	t.Helper()
 	const module = "\"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/"
@@ -2237,6 +2240,7 @@ func ordinaryInstallationPlanted(t *testing.T, native, consensusPackage *types.P
 		{"type other struct{ s *mdbx.Store }\nfunc (other) InitializeTreePairV1() {}\nfunc h(o other) { o.InitializeTreePairV1() }", ""},
 		{"type store interface{ InitializeTreePairV1(*mdbx.OperationAccount, mdbx.StorageProfileV1, [32]byte, [32]byte, func(*mdbx.Reader, uint64) error) (mdbx.CommitTruth, mdbx.UpdateStage, int, bool, error) }\nfunc i(s store) { s.InitializeTreePairV1(nil, 1, [32]byte{}, [32]byte{}, nil) }\nvar _ store = (*mdbx.Store)(nil)", "planted.go:i:InitializeTreePairV1:interface call"},
 		{"type pair interface{ InitializeV1(*mdbx.OperationAccount, error, func()) }\nfunc j(p pair) { _ = p.InitializeV1 }\nvar _ pair = (*consensus.OrdinaryPairV1)(nil)", "planted.go:j:InitializeV1:interface value"},
+		{"type closing interface{ InitializeV1(*mdbx.OperationAccount, error, func()); Close() error }\nfunc l(p closing) { p.InitializeV1(nil, nil, nil) }", "planted.go:l:InitializeV1:interface call"},
 		{"type pair interface{ InitializeV1(error) }\nfunc k(p pair) { p.InitializeV1(nil) }", ""},
 	} {
 		fset := token.NewFileSet()

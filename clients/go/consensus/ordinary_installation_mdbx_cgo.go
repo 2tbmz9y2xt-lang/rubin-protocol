@@ -117,11 +117,10 @@ func (p *OrdinaryPairV1) qualifyV1(reader *mdbx.Reader, funded uint64) error {
 	if release == nil {
 		return p.stopV1(selectedSideInvariant)
 	}
+	p.entry.release = release
 	if !current {
-		release()
 		return p.stopV1(replayEntryStale)
 	}
-	p.entry.release = release
 	return p.chooseV1(reader, inv)
 }
 
