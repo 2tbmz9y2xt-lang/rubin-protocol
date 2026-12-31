@@ -202,8 +202,7 @@ func (w *oiWorld) drive(work func(*ordinaryInstaller) bool) {
 	r.admitted(func() { r.settled = work(r) })
 }
 
-// prepared creates the owners, replaces the header view by its recorder and puts the hooks around the listed later steps. It
-// reports whether it did.
+// prepared creates the owners, records the uses of the header view, hooks the listed later steps and reports whether it did.
 func (w *oiWorld) prepared(r *ordinaryInstaller) bool {
 	w.t.Helper()
 	if !r.prepare() || !r.dispatch(w.ctx) || len(r.later) != len(oiLater) {
@@ -248,7 +247,7 @@ func oiOld(handed bool, result, route string) consensus.OrdinaryPairOutcomeV1 {
 }
 
 // refused requires the failed step with its token and exact error, the native tuple without its error, no installation, the refused
-// first admission before the final close and the results that were reached. The selection step leaves its own result to the test.
+// first admission before the final close and the results that were reached. A failed selection leaves its own result to the test.
 func (w *oiWorld) refused(step, result string, err error, pair consensus.OrdinaryPairOutcomeV1) {
 	w.t.Helper()
 	got := w.out.Pair
@@ -258,7 +257,7 @@ func (w *oiWorld) refused(step, result string, err error, pair consensus.Ordinar
 	}
 	obSame(w.t, step+" primary", w.out.Err, err)
 	cxEqual(w.t, "first admission after the failure", []any{w.denied, w.entries}, []any{ordinaryBasisUnavailable, 0})
-	if len(w.reached) != 2 {
+	if w.out.Step != "select" {
 		cxEqual(w.t, "selection", w.out.Selection, map[bool]*paircontrol.ResultV1{true: {Truth: paircontrol.NEWV1, Sequence: 1}}[len(w.reached) > 2])
 	}
 	if pair.Stage == 0 {
@@ -607,8 +606,7 @@ func oiRefusedOwners(t *testing.T) {
 		defer cancel()
 		w.source.atCurrency = cancel
 		w.install(ctx)
-		published := HeaderCandidatePublication148V1{Changed: true, Version: 2, Added: hcHashes(), Retired: [][32]byte{}}
-		oiCanceled(t, w.rejected(OrdinaryInstallationOutcomeV1{Step: "select", Pair: oiAccepted, Publication: published, Selection: &paircontrol.ResultV1{}}))
+		oiCanceled(t, w.rejected(OrdinaryInstallationOutcomeV1{Step: "select", Pair: oiAccepted, Publication: HeaderCandidatePublication148V1{Changed: true, Version: 2, Added: hcHashes(), Retired: [][32]byte{}}, Selection: &paircontrol.ResultV1{}}))
 	})
 }
 
@@ -1056,6 +1054,12 @@ func oiRefusedHeaders(t *testing.T) {
 		{"no protection", none, func(w *oiWorld) { w.source.bare = true }, decision(2, 0, nil), "", oiRecovery, "", [4]int{1}},
 		{"protected later read", none, func(w *oiWorld) { w.source.other = w.source.observe(); w.source.other.Revision++ }, decision(4, 0, nil), "", oiInvariant, "", [4]int{1}},
 		{"protected equal copy", none, func(w *oiWorld) { w.source.other = w.source.observe() }, decision(4, 0, nil), "", oiInvariant, "", [4]int{1}},
+		{"list above its share", root, oiWide, decision(0, 0, nil), "", oiCapacity, "", [4]int{1}},
+		{"list above its share of a detached read", root, func(w *oiWorld) { oiWide(w); w.source.other = w.source.observe() }, decision(0, 0, nil), "", oiCapacity, "", [4]int{1}},
+		{"failed read of a list above its share", root, func(w *oiWorld) { oiWide(w); w.in.HeadersErr = e }, decision(2, 0, e), "", oiRecovery, "", [4]int{}},
+		{"incomplete list above its share", root, func(w *oiWorld) { oiWide(w); w.in.Headers.Complete = false }, decision(2, 0, nil), "", oiRecovery, "", [4]int{1}},
+		{"list above its share without a producer", root, func(w *oiWorld) { oiWide(w); w.in.Headers.Producer = nil }, decision(2, 0, nil), "", oiRecovery, "", [4]int{}},
+		{"list above its share without a protection", root, func(w *oiWorld) { oiWide(w); w.source.bare = true }, decision(2, 0, nil), "", oiRecovery, "", [4]int{1}},
 		{"superseded empty set", none, func(w *oiWorld) { cxEqual(w.t, "advance", w.source.advance(initRecords{initSet().child}), true) }, decision(3, 0, nil), "", oiStale, "", [4]int{1, 1}},
 		{"stale with an error", none, answer(false, wrapped), decision(3, 0, wrapped), "", oiStale, "", [4]int{1, 1}},
 		{"current with an error", none, answer(true, wrapped), decision(2, 0, wrapped), "", oiRecovery, "", [4]int{1, 1}},
@@ -1065,11 +1069,17 @@ func oiRefusedHeaders(t *testing.T) {
 	}
 	w := oiNew(t, mdbx.StorageProfilePrunedV1, initSet().root)
 	w.in.Candidates.MaxSnapshotBytes = 180
+	w.in.Headers.Received = append(make(initRecords, 0, 295_731), w.in.Headers.Received...)
 	w.runs()
 	if w.installed == nil {
 		t.Fatalf("inventory of 180 bytes: %+v", w.out)
 	}
 	cxEqual(t, "inventory at its allowance", []any{w.source.first.Status, w.source.first.Version, w.source.first.Bytes}, []any{consensus.HeaderCandidateCompleteV1, uint64(2), uint64(180)})
+}
+
+// oiWide gives the received list room for one record more than its share of the native grant holds.
+func oiWide(w *oiWorld) {
+	w.in.Headers.Received = append(make(initRecords, 0, 295_732), w.in.Headers.Received...)
 }
 
 // oiSubstitute replaces the publication by another one that commits to its own identity.
@@ -1089,7 +1099,7 @@ func oiRefusedSet(t *testing.T, profile mdbx.StorageProfileV1, c oiHeaders) {
 		present, verified := w.r.present(t)
 		cxEqual(t, "pair, verification and guards at the release", []any{present, verified, hcInnerOf(w.r.host.headers).guards}, []any{false, false, uint64(0)})
 	}
-	established := c.decision == HeaderContextDecision148V1{} && c.message == ""
+	established := c.uses[2] != 0
 	w.first = func(r *ordinaryInstaller) {
 		oiUntouched(t, false)(r)
 		inv := r.host.headers.Inventory148V1(4096)
@@ -1127,7 +1137,7 @@ func oiOtherSets(t *testing.T) {
 	routed := HeaderContextDecision148V1{Outcome: HeaderContextNoneligible148V1}
 	for _, profile := range []mdbx.StorageProfileV1{mdbx.StorageProfilePrunedV1, mdbx.StorageProfileArchiveV1} {
 		for _, c := range []oiHeaders{
-			{name: "chain", set: func(h *initHeaders) initRecords { return initRecords{h.root, h.child, h.grand} }},
+			{name: "chain", set: func(h *initHeaders) initRecords { return append(make(initRecords, 0, 8), h.root, h.child, h.grand) }},
 			{name: "chain above the genesis", set: func(h *initHeaders) initRecords { return initRecords{h.child, h.grand} }},
 			{name: "siblings", set: func(h *initHeaders) initRecords { return initRecords{h.child, h.sib} }},
 		} {
@@ -1168,7 +1178,7 @@ func oiHeaderOwnerStates(t *testing.T) {
 		change       func(*oiWorld, *ordinaryInstaller)
 		uses         [4]int
 	}{
-		{"unestablished", oiRecovery, func(_ *oiWorld, r *ordinaryInstaller) { r.pair.Establish = func() bool { return true } }, [4]int{0, 0, 1, 0}},
+		{"unestablished", oiRecovery, func(_ *oiWorld, r *ordinaryInstaller) { r.pair.Establish = func(uint64) bool { return true } }, [4]int{0, 0, 1, 0}},
 		{"later version", oiStale, func(w *oiWorld, _ *ordinaryInstaller) { oiLaterVersion(w) }, [4]int{1, 1, 1, 1}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -1242,7 +1252,6 @@ func (c oiAsked) Err() error { return c.asked() }
 
 // oiLaterSteps fails one listed later step of an installation by a change right before it, and the transfer by one after its step.
 func oiLaterSteps(t *testing.T) {
-	selected := &paircontrol.ResultV1{Truth: paircontrol.NEWV1, Sequence: 1}
 	mode := func(r *ordinaryInstaller) error {
 		journalHeaderMust(t, os.Chmod(r.in.Root, 0o750))
 		identity, err := r.host.lock.DirectoryIdentityV1(r.in.Root)
@@ -1253,17 +1262,16 @@ func oiLaterSteps(t *testing.T) {
 		name, step string
 		change     func(*ordinaryInstaller) error // returns the error that the step then meets
 		is         error
-		selection  *paircontrol.ResultV1
 	}{
-		{"root before the inspection", "inspect", mode, errOrdinaryBasisRoot, nil},
-		{"root before the selection", "select", mode, errOrdinaryBasisRoot, nil},
+		{"root before the inspection", "inspect", mode, errOrdinaryBasisRoot},
+		{"root before the selection", "select", mode, errOrdinaryBasisRoot},
 		{"unregistered selector", "close", func(r *ordinaryInstaller) error {
 			r.host.stores = slices.DeleteFunc(r.host.stores, func(store io.Closer) bool { return store == io.Closer(r.original) })
 			return errOrdinaryBasisBound
-		}, errOrdinaryBasisBound, selected},
-		{"root before the reopening", "reopen", mode, errOrdinaryBasisRoot, selected},
-		{"root before the transfer", "transfer", mode, errOrdinaryBasisRoot, selected},
-		{"root at the release of the producer", "transfer", mode, errOrdinaryBasisRoot, selected},
+		}, errOrdinaryBasisBound},
+		{"root before the reopening", "reopen", mode, errOrdinaryBasisRoot},
+		{"root before the transfer", "transfer", mode, errOrdinaryBasisRoot},
+		{"root at the release of the producer", "transfer", mode, errOrdinaryBasisRoot},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w := oiNew(t, mdbx.StorageProfilePrunedV1)
@@ -1278,7 +1286,7 @@ func oiLaterSteps(t *testing.T) {
 			w.runs()
 			oiRootError(t, w.out.Err, want, c.is)
 			w.refused(c.step, "", w.out.Err, oiAccepted)
-			cxEqual(t, "selection and fresh selector", []any{w.out.Selection, w.r.selector == nil}, []any{c.selection, c.step != "transfer"})
+			cxEqual(t, "selection and fresh selector", []any{w.out.Selection, w.r.selector == nil}, []any{map[bool]*paircontrol.ResultV1{true: {Truth: paircontrol.NEWV1, Sequence: 1}}[slices.Index(oiLater, c.step) > 1], c.step != "transfer"})
 			w.entered(oiLater[:slices.Index(oiLater, c.step)+1]...)
 			if c.step == "close" {
 				journalHeaderMust(t, w.r.original.Close())
@@ -1396,8 +1404,8 @@ func oiChangedRoot(t *testing.T) {
 			var want error
 			w.around = func(r *ordinaryInstaller, run func()) {
 				publish := r.publish
-				r.publish = func() bool {
-					published := publish()
+				r.publish = func(allowance uint64) bool {
+					published := publish(allowance)
 					c.change(w.in.Root)
 					want = r.host.checkRoot()
 					return published
@@ -1511,8 +1519,7 @@ func oiCanceledSelection(t *testing.T) {
 	w.strict(1)
 }
 
-// oiRecordComparison requires one other field than the selected record holds, at the reopening of a real selection. The equal
-// record, whose pair is another value in memory, passes last and completes the installation.
+// oiRecordComparison requires one other field than the selected record holds. The equal record, another value in memory, passes last.
 func oiRecordComparison(t *testing.T) {
 	w := oiNew(t, mdbx.StorageProfilePrunedV1)
 	w.at = map[string]oiHook{"reopen": func(r *ordinaryInstaller, _ func() bool) bool {

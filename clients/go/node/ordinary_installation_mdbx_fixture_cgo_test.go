@@ -134,8 +134,7 @@ func oiSameRow(t *testing.T, what string, present bool, got, want func() ([]byte
 	cxEqual(t, what, []any{present, stored}, []any{true, literal})
 }
 
-// holds requires at one position the live charge, the held producer, the number of header guards, the held root and the
-// immediate refusal of a use, a retirement and a close by the own and by another header owner.
+// holds requires at one position the live charge, the held producer, the header guards, the held root and a busy host.
 func (w *oiWorld) holds(at string, live, guards uint64, other *HeaderCandidateOwner148V1) {
 	w.t.Helper()
 	cxEqual(w.t, at+" live bytes, producer advance and guards", []any{w.live(), w.source.advance(nil), hcInnerOf(w.r.host.headers).guards}, []any{live, false, guards})
@@ -409,8 +408,7 @@ func oiEngine(t *testing.T, err error, class mdbx.EngineClass, code int, cause e
 	obSame(t, "engine cause", engine.Cause, cause)
 }
 
-// oiStoreStates meets a pair, a damaged and an unreadable authority with the own charge or the native grant refused and
-// with both available. The state decides before the refusal and before any use of the source.
+// oiStoreStates meets a pair and an unusable authority at three charges. The state decides before the refusal and any source use.
 func oiStoreStates(t *testing.T) {
 	for denied, left := range map[string]uint64{"no own charge": oiOwn - 1, "no native grant": oiOwn, "funded": oiFunded + 1_189} {
 		t.Run("present "+denied, func(t *testing.T) {
@@ -545,7 +543,6 @@ type oiCombination struct {
 func oiCombinedFailures(t *testing.T) {
 	h, e := initSet(), errors.New("source failure")
 	const plenty = oiFunded + 1_189
-	present := func(err error) bool { return any(err) == any(mdbx.ErrTreePairAlreadyPresentV1) }
 	for _, c := range []oiCombination{
 		{name: "own charge", left: oiOwn - 1, result: oiCapacity, consumed: oiCapacity, primary: mdbx.IsOperationReservationCapacity},
 		{name: "native grant", left: oiOwn, result: oiCapacity, consumed: oiCapacity, primary: mdbx.IsOperationReservationCapacity},
@@ -554,7 +551,8 @@ func oiCombinedFailures(t *testing.T) {
 		}, result: oiCapacity, consumed: oiCapacity, primary: mdbx.IsOperationReservationCapacity},
 		{name: "plan copy", left: oiFunded, handed: true, result: oiCapacity, consumed: oiCapacity, primary: mdbx.IsOperationReservationCapacity},
 		{name: "inventory allowance", received: initRecords{h.root}, left: plenty, change: func(w *oiWorld) { w.in.Candidates.MaxSnapshotBytes = 179 }, result: oiCapacity, consumed: oiCapacity},
-		{name: "present without a grant", left: oiOwn, present: true, consumed: oiIO, primary: present},
+		{name: "list above its share", received: initRecords{h.root}, left: plenty, change: oiWide, result: oiCapacity, consumed: oiCapacity},
+		{name: "present without a grant", left: oiOwn, present: true, consumed: oiIO, primary: func(err error) bool { return any(err) == any(mdbx.ErrTreePairAlreadyPresentV1) }},
 		{name: "reached target", received: initRecords{h.child}, left: plenty, route: consensus.OrdinaryPairPositiveTargetV1, consumed: oiIO},
 		{name: "full selection", received: initRecords{h.child, h.grand}, left: plenty, decision: HeaderContextDecision148V1{Outcome: HeaderContextNoneligible148V1}, route: consensus.OrdinaryPairFullSelectionV1, consumed: oiIO},
 		{name: "stale source", left: plenty, change: func(w *oiWorld) { w.source.answer = func() (bool, error) { return false, e } }, decision: HeaderContextDecision148V1{Outcome: HeaderContextStale148V1, Cause: e}, result: oiStale, consumed: oiStale},
@@ -619,8 +617,7 @@ func oiCombined(t *testing.T, c oiCombination, mode uint32, foreign error) {
 	}
 }
 
-// oiUnwoundInstallation leaves an installation by a panic or Goexit at the currency call, at the selection under the header
-// guard, and from the release of the producer after the clean selection.
+// oiUnwoundInstallation leaves an installation by a panic or Goexit at the currency call, at the selection and from the release.
 func oiUnwoundInstallation(t *testing.T) {
 	for _, at := range []string{"currency", "selection", "release"} {
 		for _, exit := range []string{"panic", "Goexit"} {
@@ -676,8 +673,7 @@ func oiUnwound(t *testing.T, at, exit string, owners bool) {
 	cxEqual(t, "open database", w.r.host.selected.IsOpenV1(), false)
 }
 
-// oiFailedInspection ends the inspection after a clean commit by a consumed or a retained abort, the consumed one also
-// beside a failed close of the selector, and both also before a first View.
+// oiFailedInspection fails the end of the inspection, also beside a failed close of the selector and before a first View.
 func oiFailedInspection(t *testing.T) {
 	for _, c := range []struct {
 		name  string
@@ -738,10 +734,9 @@ func oiObstructedInspection(t *testing.T) {
 		return kept
 	}}
 	w.runs()
-	inspected := w.out.Err
-	oiEngine(t, inspected, mdbx.EngineConcurrency, -30778, nil)
+	oiEngine(t, w.out.Err, mdbx.EngineConcurrency, -30778, nil)
 	w.entered("inspect")
-	w.refused("inspect", "", inspected, oiAccepted)
+	w.refused("inspect", "", w.out.Err, oiAccepted)
 	w.unreopened()
 	w.strict(1)
 }
@@ -783,9 +778,7 @@ func oiOtherStamp(t *testing.T) {
 					journalHeaderMust(t, err)
 					observed = sample.RecentTxnID
 					other := r.binding
-					if other.AuthoritySequence = 5; observed == 5 {
-						other.AuthoritySequence = 6
-					}
+					other.AuthoritySequence = map[bool]uint64{true: 6, false: 5}[observed == 5]
 					return r.selectionKept(r.original.store.SelectFirstV1(t.Context(), r.id, other))
 				},
 				"reopen": func(r *ordinaryInstaller, step func() bool) bool {

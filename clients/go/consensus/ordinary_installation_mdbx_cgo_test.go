@@ -60,7 +60,7 @@ func oipNew(t *testing.T, store *btWorld, inv HeaderCandidateInventory148V1) *oi
 	w := &oipWorld{btWorld: store, view: &oipView{inv: inv}, genesis: fgContext(t, initial148Hex(t, initial148GenesisBlockHex))}
 	w.pair = &OrdinaryPairV1{
 		Store: store.s, Genesis: &w.genesis, Kind: OrdinaryPairOrdinaryV1, Profile: mdbx.StorageProfilePrunedV1, Headers: w.view, Reservations: store.owner,
-		Establish:             func() bool { w.established++; return true },
+		Establish:             func(uint64) bool { w.established++; return true },
 		Matches:               func(*HeaderCandidateInventory148V1) bool { w.matched++; return !w.unmatched },
 		OrdinaryPairOutcomeV1: &OrdinaryPairOutcomeV1{},
 	}
@@ -352,9 +352,9 @@ func oipRefused(t *testing.T) {
 	reached.Route = OrdinaryPairPositiveTargetV1
 	reached.Target = mdbx.RecoveryTargetV1{ChainID: context.ChainID, GenesisHash: genesis, TipHash: hash1, TipHeight: 1, CumulativeChainwork: [40]byte{39: 2}}
 	for _, c := range []oipRefusal{
-		{"refused establishment", func(w *oipWorld) { w.pair.Establish = func() bool { w.pair.Result = oipStale; return false } }, stop(oipStale), [3]int{}},
+		{"refused establishment", func(w *oipWorld) { w.pair.Establish = func(uint64) bool { w.pair.Result = oipStale; return false } }, stop(oipStale), [3]int{}},
 		{"routed establishment", func(w *oipWorld) {
-			w.pair.Establish = func() bool { w.pair.Route = OrdinaryPairFullSelectionV1; return false }
+			w.pair.Establish = func(uint64) bool { w.pair.Route = OrdinaryPairFullSelectionV1; return false }
 		}, routed, [3]int{}},
 		{"incomplete", set(HeaderCandidateInventory148V1{Status: HeaderCandidateIncompleteV1, Version: 1}), stop(oipRecovery), [3]int{1, 0, 0}},
 		{"above the allowance", set(HeaderCandidateInventory148V1{Status: HeaderCandidateCapacityRefusedV1, Version: 2}), stop(oipCapacity), [3]int{1, 0, 0}},

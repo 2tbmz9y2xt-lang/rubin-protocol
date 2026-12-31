@@ -46,7 +46,7 @@ type OrdinaryPairV1 struct {
 	Profile      mdbx.StorageProfileV1
 	Headers      HeaderCandidateView148V1
 	Reservations *mdbx.OperationReservationOwner
-	Establish    func() bool                               // publishes the source on Headers, or sets Result or Route and returns false
+	Establish    func(allowance uint64) bool               // publishes a source within the inventory allowance on Headers, or sets Result or Route and returns false
 	Matches      func(*HeaderCandidateInventory148V1) bool // whether an inventory is exactly that publication
 	*OrdinaryPairOutcomeV1
 	entry replayEntryCall
@@ -103,7 +103,7 @@ func (p *OrdinaryPairV1) stopV1(result string) error {
 
 // qualifyV1 passes a published, complete and guarded set. Its inventory and walk end before the native plan is built.
 func (p *OrdinaryPairV1) qualifyV1(reader *mdbx.Reader, funded uint64) error {
-	if !p.Establish() {
+	if !p.Establish(replayInvLimit148(funded)) {
 		return p.stopV1(p.Result)
 	}
 	inv, result := replayEntryInventory148(p.Headers, replayInvLimit148(funded))

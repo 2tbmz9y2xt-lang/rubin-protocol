@@ -82,9 +82,9 @@ type ordinaryInstaller struct {
 	original, selector *ordinaryInstallationControl
 	pair               consensus.OrdinaryPairV1
 	binding            paircontrol.PairBindingV1
-	later              []func() bool // the steps after a clean native commit
-	publish            func() bool   // establishes the headers inside the native call
-	release            func()        // ends the protection of the header producer
+	later              []func() bool               // the steps after a clean native commit
+	publish            func(allowance uint64) bool // establishes the headers inside the native call
+	release            func()                      // ends the protection of the header producer
 	settled            bool
 	out                OrdinaryInstallationOutcomeV1
 }
@@ -212,15 +212,14 @@ func (r *ordinaryInstaller) dispatch(ctx context.Context) bool {
 		},
 		func() bool { return r.kept("close", r.host.closeStore(r.original), true) },
 		func() bool { // A fresh Store opens only after the clean close.
-			want := paircontrol.RecordV1{Identity: r.id, Sequence: 1, Selector: 2, Selected: &r.binding}
-			return r.openSelector("reopen", &r.selector, want, paircontrol.OpenV1)
+			return r.openSelector("reopen", &r.selector, paircontrol.RecordV1{Identity: r.id, Sequence: 1, Selector: 2, Selected: &r.binding}, paircontrol.OpenV1)
 		},
 		func() bool { return r.kept("transfer", r.host.checkRoot(), true) },
 	}
 	r.publish = r.establishHeaders
 	r.pair = consensus.OrdinaryPairV1{
 		Store: r.host.selected, Genesis: &r.in.Genesis, Kind: r.in.Kind, Profile: r.in.Profile, Reservations: r.in.Reservations,
-		Establish: func() bool { return r.publish() && r.rooted() }, Matches: r.matchesHeaders, OrdinaryPairOutcomeV1: &r.out.Pair,
+		Establish: func(allowance uint64) bool { return r.publish(allowance) && r.rooted() }, Matches: r.matchesHeaders, OrdinaryPairOutcomeV1: &r.out.Pair,
 	}
 	if h := r.host.headers; h != nil { // An absent owner stays absent as an interface value.
 		r.pair.Headers = h
@@ -257,12 +256,14 @@ func (r *ordinaryInstaller) run() bool {
 	return r.pair.Result == consensus.OrdinaryPairAcceptedV1 && r.out.Step == "" && r.kept("transfer", r.host.checkRoot(), true)
 }
 
-// establishHeaders publishes the received set on the header owner of the host or decides the refusal.
-func (r *ordinaryInstaller) establishHeaders() bool {
-	results := [HeaderContextConsumed148V1 + 1]string{
-		HeaderContextUnavailable148V1: consensus.OrdinaryPairRecoveryV1, HeaderContextStale148V1: consensus.OrdinaryPairStaleV1, HeaderContextCapacity148V1: consensus.OrdinaryPairCapacityV1,
+// establishHeaders publishes the received set on the header owner of the host or decides the refusal. A list whose capacity exceeds the allowance is refused first.
+func (r *ordinaryInstaller) establishHeaders(allowance uint64) bool {
+	in := r.initialHeaders()
+	if in.checkInitialEvidence148() == (HeaderContextDecision148V1{}) && uint64(cap(in.observation.received))*uint64(reflect.TypeFor[HeaderCandidateRecord148V1]().Size()) > allowance {
+		r.pair.Result = consensus.OrdinaryPairCapacityV1
+		return false
 	}
-	r.out.Publication, r.out.Decision = r.host.headers.establishInitialHeaders148(r.initialHeaders())
+	r.out.Publication, r.out.Decision = r.host.headers.establishInitialHeaders148(in)
 	switch d := r.out.Decision; {
 	case d == HeaderContextDecision148V1{} && r.out.Publication.Changed:
 		return true
@@ -271,7 +272,7 @@ func (r *ordinaryInstaller) establishHeaders() bool {
 	case d == hctxCandidate(HeaderCandidateMissingParent148V1):
 		r.pair.Result = consensus.OrdinaryPairRecoveryV1
 	default:
-		r.pair.Result = cmp.Or(results[d.Outcome], consensus.OrdinaryPairInvariantV1)
+		r.pair.Result = cmp.Or([HeaderContextConsumed148V1 + 1]string{HeaderContextUnavailable148V1: consensus.OrdinaryPairRecoveryV1, HeaderContextStale148V1: consensus.OrdinaryPairStaleV1, HeaderContextCapacity148V1: consensus.OrdinaryPairCapacityV1}[d.Outcome], consensus.OrdinaryPairInvariantV1)
 	}
 	return false
 }
@@ -309,8 +310,7 @@ func (r *ordinaryInstaller) matchesHeaders(inv *consensus.HeaderCandidateInvento
 
 // inspectionKept names the pair with the full observed native transaction as its historical stamp.
 func (r *ordinaryInstaller) inspectionKept(sample mdbx.Inspection, err error) bool {
-	r.binding = paircontrol.PairBindingV1{CurrentGeneration: 1, LagGeneration: 2, AuthoritySequence: sample.RecentTxnID}
-	r.binding.Database = paircontrol.DatabaseLocationV1{Form: 2, Location: "data", DatabaseID: r.in.DatabaseID}
+	r.binding = paircontrol.PairBindingV1{Database: paircontrol.DatabaseLocationV1{Form: 2, Location: "data", DatabaseID: r.in.DatabaseID}, CurrentGeneration: 1, LagGeneration: 2, AuthoritySequence: sample.RecentTxnID}
 	return r.kept("inspect", err, true)
 }
 
