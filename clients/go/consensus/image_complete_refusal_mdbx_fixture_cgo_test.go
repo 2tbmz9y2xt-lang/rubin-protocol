@@ -865,6 +865,14 @@ func refusalBinding(t *testing.T, stored *historyStored, change func(*mdbx.RootB
 	return logicalMDBXMust(binding.Encode())
 }
 
+// refusalFolded stores a terminal record of one entry whose leaf digest is the root of the base.
+func refusalFolded(t *testing.T, w *admissionWorld) {
+	t.Helper()
+	w.reseal(t, func(cp *ImageCheckpointV1) {
+		cp.EntryCount, cp.LogicalBytes, cp.Frontier = 1, 89, ImageFrontierStateV1{LeafDigest: w.entries.root}
+	})
+}
+
 func testRefusalControls(t *testing.T, s refusalStores) {
 	config := s.pruned.world.cfg
 	config.MaxReaders = 493
@@ -905,6 +913,11 @@ func testRefusalControls(t *testing.T, s refusalStores) {
 				w.repack(t, func(tree *mdbx.TreeAuthorityV1) { *tree = imageEntryPruneRecoveryEnv(tree.SourceIntent.Payload[:463]) })
 			},
 			evidence: refusalLaw(historyLawError(ImageCompleteFailureInvalidStoredV1, ImageCompleteSourceStoredEnvelopeV1, ImageCompleteFieldPhaseLifecycleV1, nil), "integrity"),
+		}},
+		{refusalCase: refusalCase{
+			name: "summary_below_the_stored_frontier", stored: s.pruned, damage: refusalFolded, want: refusalIntegrity,
+			request:  refusalUnfinished(func(summary *ImageCompleteTerminalSummaryV1) { summary.AfterBaseSupply = nil }),
+			evidence: refusalLaw(historySummaryConflict(ImageCompleteFieldEntryCountV1), "integrity"),
 		}},
 	})
 }

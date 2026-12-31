@@ -58,7 +58,7 @@ func (r *imageCompleteRefusal) decide(ctx context.Context) imageCompleteDecision
 	return r.localize(ctx, cause)
 }
 
-// evidenceCategory categorizes a refusal by its evidence. It returns nothing for a damaged row of a target generation, with a refused key or width only if it is convertible.
+// evidenceCategory categorizes a refusal by its evidence, but returns nothing for wrong contents of a target generation or a convertible refused key or width.
 func (r *imageCompleteRefusal) evidenceCategory(f *ImageCompleteHistoryFailureV1, err error) string {
 	switch {
 	case f.origin == imageHistoryNativeRead:
