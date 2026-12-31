@@ -22,6 +22,19 @@ type imageCompleteRefusal struct {
 	err     error                          // nil only for a mismatch of the walk
 }
 
+// imageConfirmSource is the observing view for the scope of the confirming reads. A scope compares its polls with the incarnation that it reads at its entry,
+// so this source names the start incarnation of the attempt there, and its guard is current only while the view still has that incarnation.
+type imageConfirmSource struct {
+	*imageCompleteSourceView
+	start uint64
+}
+
+func (s *imageConfirmSource) GuardCurrentV1() bool {
+	return s.imageCompleteSourceView.GuardCurrentV1() && s.imageCompleteSourceView.IncarnationV1() == s.start
+}
+
+func (s *imageConfirmSource) IncarnationV1() uint64 { return s.start }
+
 // newImageCompleteTargetRecord returns the compared fields of an original context, base and target.
 func newImageCompleteTargetRecord(origin ImageContextV1, base ImageBaseV1, target mdbx.RecoveryTargetV1) imageCompleteTargetRecord {
 	return imageCompleteTargetRecord{
@@ -164,21 +177,18 @@ func (r *imageCompleteRefusal) required() (headers [][32]byte, reread bool) {
 }
 
 // confirm reads the required headers, if there are any, under the temporary reservation. A poll against the start incarnation of the attempt comes before
-// each read and after each one that did not fail, and also before a refusal of the entered scope counts. It returns no category once each header is
-// authentic. An absent or different one makes the damage nonlocalizable.
+// each read and after each one that did not fail. It returns no category once each is authentic. An absent or different one makes the damage nonlocalizable.
 func (r *imageCompleteRefusal) confirm(ctx context.Context) (category string, cause error) {
 	headers, reread := r.required()
 	if len(headers) == 0 && !reread {
 		return "", r.err
 	}
-	p := new(imageCompletePlanner)
-	err := imageHistorySteps(func() error { return r.target.poll.check(ctx) }, func() (err error) {
-		if p.imageHistoryScope, err = enterImageHistory(ctx, r.input); err == nil {
-			return nil
-		}
-		return imageHistorySteps(func() error { return r.target.poll.check(ctx) }, func() error { return err })
+	p, in := new(imageCompletePlanner), *r.input
+	in.Source = &imageConfirmSource{imageCompleteSourceView: r.view, start: r.admission.binding.startIncarnation}
+	err := imageHistorySteps(func() (err error) {
+		p.imageHistoryScope, err = enterImageHistory(ctx, &in)
+		return err
 	}, func() error {
-		p.incarnation = r.admission.binding.startIncarnation
 		return p.hold(func() error { return r.prove(p, headers, reread) })
 	})
 	switch {

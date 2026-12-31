@@ -925,7 +925,7 @@ func testRefusalDamagedPage(t *testing.T, s refusalStores) {
 	key, corrupt := refusalFirstRow(t, s.pruned, 3, 8).Key, outcomeExpectEngine(mdbx.EngineIntegrity, "prefix-page", -30796)
 	refused := refusalStream(ImageSeedWalkOriginNativeV1, refusalCurrent, ImageSeedWalkStreamNodeV1, corrupt)
 	var data []byte
-	tc := refusalCase{
+	tc := refusalRead{walk: [2]uint64{2, 1}, refusalCase: refusalCase{
 		stored: s.pruned, want: refusalIntegrity.closed(),
 		evidence: func(t *testing.T, a *refusalAttempt) {
 			t.Helper()
@@ -946,12 +946,9 @@ func testRefusalDamagedPage(t *testing.T, s refusalStores) {
 					w.overwrite(t, damaged)
 				}
 			}
-			a.arm = func(run func()) {
-				run()
-				logicalMDBXAssert(t, reached, "the page was not damaged")
-			}
+			a.found = func() { logicalMDBXAssert(t, reached, "the page was not damaged") }
 		},
-	}
+	}}
 	tc.check(t)
 }
 
@@ -1315,15 +1312,29 @@ func testRefusalConfirmingPolls(t *testing.T, s refusalStores) {
 	restored := refusalConverts.at(refusalHeader)
 	capacity := refusalWant{category: testOutcomeStorageCapacity}
 	expired := refusalWant{category: testOutcomeLocalCanceled, cause: refusalStops("canceled", context.DeadlineExceeded)}
-	entering := func(change func(*refusalAttempt)) func(*refusalAttempt) { // the second Done after the finding comes directly before the entered scope reads its incarnation
+	entering := func(change func(*refusalAttempt)) func(*refusalAttempt) { // the first Done after the finding comes directly before the entered scope fixes its incarnation
 		return func(a *refusalAttempt) {
-			seen := 0
 			a.hook = func(site string) {
 				if site == "done" {
-					if seen++; seen == 2 {
-						change(a)
-					}
+					a.hook = nil
+					change(a)
 				}
+			}
+		}
+	}
+	ended := func(a *refusalAttempt) {
+		a.incarnation = 8
+		a.hook = func(site string) {
+			if site == "guard" {
+				a.end(context.Canceled)
+			}
+		}
+	}
+	returned := func(a *refusalAttempt) { // the next callback is the first of the entry poll
+		a.incarnation = 8
+		a.hook = func(site string) {
+			if site == "context" {
+				a.incarnation = 7
 			}
 		}
 	}
@@ -1351,6 +1362,8 @@ func testRefusalConfirmingPolls(t *testing.T, s refusalStores) {
 		{"changed_incarnation_and_deadline_at_the_entry", nil, refusalFound(entering(func(a *refusalAttempt) { a.incarnation, a.now = 8, historyDeadline })), stale, 1, &restored},
 		{"no_incarnation_at_the_entry", nil, refusalFound(entering(func(a *refusalAttempt) { a.incarnation = 0 })), stale, 1, &restored},
 		{"deadline_at_the_entry", nil, refusalFound(entering(func(a *refusalAttempt) { a.now = historyDeadline })), expired, 1, &restored},
+		{"changed_incarnation_and_canceled_during_the_guard_call", nil, refusalFound(entering(ended)), stale, 1, &restored},
+		{"changed_incarnation_before_the_first_poll_alone", nil, refusalFound(entering(returned)), restored, 2, &restored},
 		{"no_free_byte", nil, refusalFullLane, capacity.by(refusalNoRoom), 1, &restored},
 		{"guard_lost_before_a_short_price", nil, refusalFound(short), stale, 1, &restored},
 		{"price_beyond_64_bits", nil, refusalFound(func(a *refusalAttempt) {
