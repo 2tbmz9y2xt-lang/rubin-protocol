@@ -26,14 +26,17 @@ type (
 // PublishImageCompleteV1 makes one attempt to commit the private COMPLETE of the protected terminal PARTIAL that request names: both original roles with
 // their bindings and evidence, and one tail cursor of CURRENT at the base (RUBIN_MEMPOOL_POLICY.md Sections 6.4.1.8 and 6.4.1.9). It selects no pair,
 // publishes no canonical image and calls Store.UpdateImageV1 at most once. The outcome names the first refusal and the mandatory directions, which the
-// caller applies before the protection of the attempt ends. Debits stay spent. A retry is a new call.
-// The caller keeps every fact of request current and unchanged and holds its bytes, those of the evidence and those of the outcome on the account through
-// last use. It holds no lock that ctx, the Source or the clock of the grant could take. A panic or Goexit of these passes through.
+// caller applies before the protection of the attempt ends. Debits stay spent, a retry is a new call, and a panic or Goexit of ctx, the Source or the clock
+// of the grant passes through. The caller holds no lock that these could take, holds the Store exclusively from before the call to its return and keeps
+// request and all facts behind it current and unchanged. The attempt stays on the account value that request had when it was admitted. There the caller holds
+// through last use the bytes of request, of the copies that the checks make of its facts, of the encoded opening configuration, of the decoded authority
+// row with its checkpoint, of the receipt of the history check, and of the evidence and the outcome of the attempt.
 func PublishImageCompleteV1(ctx context.Context, request *ImageCompleteRequestV1) ImageCompleteOutcomeV1 {
 	admission, refused := admitImageComplete(ctx, request)
 	if refused != nil {
 		return *refused
 	}
+	admission.request.Input.Account = cloneImageHistoryPtr(admission.request.Input.Account) // the one account of the scope, the native call and the plan input
 	store, account, view := admission.request.Store, admission.request.Input.Account, newImageCompleteSourceView(admission.request.Input.Source)
 	var native imageCompleteNativeReturn
 	err := account.WithGrowingReservationV1(func(grow func(uint64) error) error {

@@ -3,6 +3,7 @@
 package consensus
 
 import (
+	"bytes"
 	"context"
 	"path/filepath"
 	"slices"
@@ -21,11 +22,12 @@ type (
 		after        func()                                                  // directly after the call, with the bytes of the caller held
 		committed    func(t *testing.T)                                      // on a committed store, after the second call
 		heights      []uint64                                                // of the lookups of the last call
+		balances     [2]historyBudget                                        // before and after the last call, also when it does not return
 		sourceErr    error
 	}
 	// publishCosts are the debits of the base lookup with the history check, the walk, the plan and the native update.
 	publishCosts struct{ history, walk, plan, update historyBudget }
-	// publishWant is a refusal. Its spent balance is that of the one call.
+	// publishWant is a refusal with the balance and the lookups of the one call.
 	publishWant struct {
 		category string
 		native   bool // a native call was made
@@ -34,7 +36,7 @@ type (
 		converts bool
 		cause    func(testing.TB, error)
 		spent    historyBudget
-		heights  []uint64 // of the lookups, nil when only the balance is compared
+		heights  []uint64
 		calls    []string // of the source, context and clock, nil when they are not compared
 	}
 	// publishCase is one refused call and the next call on the same store: "commit" without the obstruction, "same" for the same refusal, or "native".
@@ -141,7 +143,8 @@ func (a *publishAttempt) request(t *testing.T) *ImageCompleteRequestV1 {
 
 // call makes one call on account and starts the numbers of the callbacks and the lookups anew.
 func (a *publishAttempt) call(account *mdbx.OperationAccount, request *ImageCompleteRequestV1) ImageCompleteOutcomeV1 {
-	a.calls, a.heights, request.Input.Account = nil, nil, account
+	a.calls, a.heights, a.balances[0], request.Input.Account = nil, nil, a.alias.Spent(), account
+	defer func() { a.balances[1] = a.alias.Spent() }()
 	return PublishImageCompleteV1(a.historyRun, request)
 }
 
@@ -192,14 +195,19 @@ func (a *publishAttempt) restore() {
 // refuses makes one call that must end with want.
 func (a *publishAttempt) refuses(t *testing.T, want publishWant) ImageCompleteOutcomeV1 {
 	t.Helper()
-	before := a.alias.Spent()
 	out := a.publish(t)
 	a.assertRefused(t, out, want)
-	logicalMDBXAssert(t, a.alias.Spent() == historySum(before, want.spent), "spent %+v after %+v, want %+v more", a.alias.Spent(), before, want.spent)
 	return out
 }
 
-// assertRefused checks the category, then the whole outcome with the identity of its errors, then the callbacks.
+// assertSpent compares the debits and the lookups of the last call.
+func (a *publishAttempt) assertSpent(t *testing.T, spent historyBudget, heights []uint64) {
+	t.Helper()
+	logicalMDBXAssert(t, a.balances[1] == historySum(a.balances[0], spent), "spent %+v after %+v, want %+v more", a.balances[1], a.balances[0], spent)
+	logicalMDBXAssert(t, slices.Equal(a.heights, heights), "%d lookups end with %v, want %d", len(a.heights), a.heights[max(0, len(a.heights)-4):], len(heights))
+}
+
+// assertRefused checks the category, then the whole outcome with the identity of its errors, then the balance, the lookups and the callbacks.
 func (a *publishAttempt) assertRefused(t *testing.T, out ImageCompleteOutcomeV1, want publishWant) {
 	t.Helper()
 	logicalMDBXAssert(t, allImageChecks(out.Category == want.category, out.LogicalTruth == testOutcomeTruthOld), "result = %q %q with %v, want %q", out.Category, out.LogicalTruth, out.PrimaryCause, want.category)
@@ -219,12 +227,12 @@ func (a *publishAttempt) assertRefused(t *testing.T, out ImageCompleteOutcomeV1,
 		expect.conversion = &imageCompleteConversion{envelope: envelope, activeTip: 2, noInvalidityHandoffPending: true}
 	}
 	assertImageCompleteOutcome(t, out, expect)
-	logicalMDBXAssert(t, want.heights == nil || slices.Equal(a.heights, want.heights), "%d lookups end with %v, want %d", len(a.heights), a.heights[max(0, len(a.heights)-4):], len(want.heights))
+	a.assertSpent(t, want.spent, want.heights)
 	logicalMDBXAssert(t, want.calls == nil || slices.Equal(a.calls, want.calls), "callbacks = %v, want %v", a.calls, want.calls)
 }
 
-// assertAccepted requires the outcome of a clean commit.
-func (a *publishAttempt) assertAccepted(t *testing.T, out ImageCompleteOutcomeV1) {
+// assertAccepted requires the outcome of a clean commit with the debits spent and the lookups of four passes.
+func (a *publishAttempt) assertAccepted(t *testing.T, out ImageCompleteOutcomeV1, spent historyBudget) {
 	t.Helper()
 	logicalMDBXAssert(t, allImageChecks(out.Category == "", out.PairAcknowledged, out.CursorUsable), "commit = %q with %v, acknowledged %t, cursor usable %t", out.Category, out.PrimaryCause, out.PairAcknowledged, out.CursorUsable)
 	assertImageCompleteOutcome(t, out, outcomeExpect{
@@ -233,15 +241,14 @@ func (a *publishAttempt) assertAccepted(t *testing.T, out ImageCompleteOutcomeV1
 		storeUsable: true, pairAck: true, cursorRec: true, cursorUsable: true,
 		checkNative: outcomeExpectNilErr, checkPrimary: outcomeExpectNilErr, checkReadback: outcomeExpectNilErr, checkCleanup: outcomeExpectNilErr,
 	})
+	a.assertSpent(t, spent, publishHeights(a.w, publishPasses(a.w, 4)...))
 }
 
 // commits makes one call that must commit with the debits spent, then settles.
 func (a *publishAttempt) commits(t *testing.T, old completeOld, spent historyBudget) {
 	t.Helper()
-	before := a.alias.Spent()
 	out := a.publish(t)
-	a.assertAccepted(t, out)
-	logicalMDBXAssert(t, a.alias.Spent() == historySum(before, spent), "spent %+v after %+v, want %+v more", a.alias.Spent(), before, spent)
+	a.assertAccepted(t, out, spent)
 	a.settle(t, out, old)
 }
 
@@ -308,6 +315,23 @@ func publishHeights(w *historyTestWorld, more ...uint64) []uint64 {
 	return append(heights, more...)
 }
 
+// publishPasses lists the lookups of whole passes of the descriptor: the heights in order, then in the unsigned order of their hashes. ARCHIVE has none.
+func publishPasses(w *historyTestWorld, passes int) (heights []uint64) {
+	if w.intent.Profile == mdbx.StorageProfileArchiveV1 {
+		return nil
+	}
+	var ascending []uint64
+	for height := range uint64(721) {
+		ascending = append(ascending, height)
+	}
+	hashed := slices.Clone(ascending)
+	slices.SortFunc(hashed, func(a, b uint64) int { return bytes.Compare(w.facts[a].Hash[:], w.facts[b].Hash[:]) })
+	for range passes {
+		heights = append(append(heights, ascending...), hashed...)
+	}
+	return heights
+}
+
 func (tc *publishCase) check(t *testing.T) {
 	t.Helper()
 	w := refusalWorld(t, tc.stored)
@@ -360,6 +384,7 @@ func publishWants(want publishWant) func(*testing.T, *publishAttempt) publishWan
 func newPublishReaders493(t *testing.T, tag byte) *historyTestWorld {
 	t.Helper()
 	w := completeBase720One.world(t, tag)
+	logicalMDBXAssert(t, w.store.Close() == nil, "close the store with 492 readers")
 	w.dir, w.cfg.MaxReaders = filepath.Join(t.TempDir(), "image-tree"), 493
 	var err error
 	w.store, err = mdbx.CreateTreeV1(w.dir, w.cfg, w.dbID)
@@ -445,7 +470,7 @@ func publishRequestCases(pruned, economy *historyStored) []publishCase {
 	return []publishCase{
 		{
 			name: "no_handoff_statement", stored: pruned, next: "commit", change: func(q *ImageCompleteRequestV1) { q.NoInvalidityHandoffPending = false },
-			want: publishWants(publishWant{category: testOutcomeLocalInvariant, cause: admissionRefusal(imageHistoryInvalidInput, nil), calls: admissionRead}),
+			want: publishWants(publishWant{category: testOutcomeLocalInvariant, cause: admissionRefusal(imageHistoryInvalidInput, nil), calls: []string{}}),
 		},
 		{
 			name: "one_physical_byte_short", stored: pruned, next: "commit", change: func(q *ImageCompleteRequestV1) { q.Room.Proof.Physical.Available-- },
@@ -511,7 +536,6 @@ func testPublishEndedAccount(t *testing.T, stored *historyStored) {
 	logicalMDBXAssert(t, cause != nil, "the ended account opened a scope")
 	out := a.call(ended, request)
 	a.assertRefused(t, out, publishWant{category: testOutcomeLocalInvariant, cause: outcomeExpectSameErr(cause), calls: admissionPolled})
-	logicalMDBXAssert(t, a.alias.Spent() == historyBudget{}, "spent %+v", a.alias.Spent())
 	assertOutcomeNextNativeCall(t, a.w, a.binding(), out)
 	logicalMDBXAssert(t, a.w.image(t) == before, "the refusal changed the stored bytes")
 }
@@ -523,7 +547,6 @@ func testPublishRunningUpdate(t *testing.T, stored *historyStored) {
 	var out ImageCompleteOutcomeV1
 	a.world.busy(t, func(account *mdbx.OperationAccount) { out = a.call(account, request) })
 	a.assertRefused(t, out, publishWant{category: testOutcomeStorageConcur, native: true, cause: outcomeExpectEngine(mdbx.EngineConcurrency, "update", -30778), calls: admissionPolled})
-	logicalMDBXAssert(t, a.alias.Spent() == historyBudget{}, "spent %+v", a.alias.Spent())
 	a.commits(t, old, publishPruned.whole())
 }
 
@@ -560,7 +583,7 @@ func publishProgressCases(pruned, entered, short *historyStored) []publishCase {
 			name: "unfinished_history", stored: short, next: "same",
 			want: func(_ *testing.T, a *publishAttempt) publishWant {
 				spent, _ := a.coverageCost()
-				return publishWant{category: testOutcomeRecoveryArtifact, native: true, cause: publishLaw(historyShortPrefix()), spent: historySum(publishLookup, spent)}
+				return publishWant{category: testOutcomeRecoveryArtifact, native: true, cause: publishLaw(historyShortPrefix()), spent: historySum(publishLookup, spent), heights: publishHeights(a.w)[:721]}
 			},
 		},
 		{
@@ -641,13 +664,13 @@ func publishLimitCases(pruned, archive *historyStored) (cases []publishCase) {
 		cases = append(cases, publishCase{
 			name: publishProfile(row.stored) + "_record_bound", stored: row.stored, next: "commit", change: func(q *ImageCompleteRequestV1) { q.RecordBound = row.bound },
 			want: func(_ *testing.T, a *publishAttempt) publishWant {
-				return publishWant{category: testOutcomeStorageCapacity, native: true, cause: admissionRefusal(imageHistoryCapacity, nil), spent: a.unbuilt(row.shape)}
+				return publishWant{category: testOutcomeStorageCapacity, native: true, cause: admissionRefusal(imageHistoryCapacity, nil), spent: a.unbuilt(row.shape), heights: publishHeights(a.w)[:722]}
 			},
 		})
 	}
 	canceled := publishWant{category: testOutcomeLocalCanceled, native: true, cause: admissionRefusal(imageHistoryCanceled, context.Canceled)}
 	planning := canceled
-	canceled.heights, planning.heights, planning.spent = []uint64{}, []uint64{720}, publishPruned.walked()
+	planning.heights, planning.spent = []uint64{720}, publishPruned.walked()
 	end := func(a *publishAttempt) { a.end(context.Canceled) }
 	return append(cases,
 		publishCase{name: "canceled_after_the_admission", stored: pruned, next: "commit", prepare: publishAtDone(2, end), want: publishWants(canceled)},
