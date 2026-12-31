@@ -466,6 +466,7 @@ func oiInvalidRequests(t *testing.T) {
 		}, location},
 		{"zero database", func(in *OrdinaryInstallationRequestV1) { in.DatabaseID = [32]byte{} }, location},
 		{"zero installation", func(in *OrdinaryInstallationRequestV1) { in.InstallationID = [32]byte{} }, policy},
+		{"zero installation and database", func(in *OrdinaryInstallationRequestV1) { in.InstallationID, in.DatabaseID = [32]byte{}, [32]byte{} }, location},
 		{"zero chain", func(in *OrdinaryInstallationRequestV1) { in.Genesis.ChainID = [32]byte{} }, headers},
 		{"zero genesis hash", func(in *OrdinaryInstallationRequestV1) { in.Genesis.GenesisHash = [32]byte{} }, headers},
 		{"header limits", func(in *OrdinaryInstallationRequestV1) { in.Candidates.MaxTips = 0 }, headers},
