@@ -133,11 +133,11 @@ func (r *ordinaryInstaller) lockRoot() bool {
 
 // makeDirectory creates one new directory and only then sets its mode, which the umask or the parent may have changed.
 func makeDirectory(path string) error {
-	err := os.Mkdir(path, 0o700)
-	if err == nil {
-		err = os.Chmod(path, 0o700) //nolint:gosec // G302: a directory needs the search bit of its owner.
+	mode := os.FileMode(0o700)
+	if err := os.Mkdir(path, mode); err != nil {
+		return err
 	}
-	return err
+	return os.Chmod(path, mode)
 }
 
 // admitted runs work under the one admission of the host, which only closes after an unsettled exit.
