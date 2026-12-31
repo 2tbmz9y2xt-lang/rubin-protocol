@@ -680,13 +680,8 @@ func oiOccupiedNames(t *testing.T) {
 			cxEqual(t, "selection and decision", []any{w.out.Selection, w.out.Decision, w.out.Publication}, []any{(*paircontrol.ResultV1)(nil), HeaderContextDecision148V1{}, HeaderCandidatePublication148V1{}})
 			w.unused()
 			w.disposed()
-			var names []string
-			entries, err := os.ReadDir(w.in.Root)
-			journalHeaderMust(t, err)
-			for _, entry := range entries {
-				names = append(names, entry.Name())
-			}
-			cxEqual(t, "created names", names, c.present)
+			names, err := fs.Glob(os.DirFS(w.in.Root), "*")
+			cxEqual(t, "created names", []any{names, err}, []any{c.present, nil})
 			occupied, err := os.ReadDir(filepath.Join(w.in.Root, c.name))
 			cxEqual(t, "occupied directory", []any{len(occupied), err}, []any{0, nil})
 		})
@@ -1469,13 +1464,17 @@ func oiCanceledSelection(t *testing.T) {
 	w := oiNew(t, mdbx.StorageProfilePrunedV1)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	w.ctx = ctx
+	reads := 0
+	w.ctx = oiAsked{ctx, func() error {
+		reads++
+		return ctx.Err()
+	}}
 	w.at = map[string]oiHook{"select": func(_ *ordinaryInstaller, step func() bool) bool { cancel(); return step() }}
 	w.runs()
 	oiCanceled(t, w.out.Err)
 	w.refused("select", "", w.out.Err, oiAccepted)
 	w.entered("inspect", "select")
-	cxEqual(t, "selection", w.out.Selection, &paircontrol.ResultV1{})
+	cxEqual(t, "context reads and selection", []any{reads, w.out.Selection}, []any{1, &paircontrol.ResultV1{}})
 	w.unreopened()
 	w.disposed()
 	w.strict(1)
