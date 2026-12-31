@@ -33,7 +33,8 @@ type OrdinaryHeaders148V1 struct {
 	Source   [32]byte
 	Revision uint64
 	Complete bool
-	Received []HeaderCandidateRecord148V1 // parents first. An installed set needs a list with room for at most two records, one with more room is refused
+	// Any list above its share of the native grant is refused. A set that would be installed is refused for room above two records.
+	Received []HeaderCandidateRecord148V1 // parents first
 	Producer OrdinaryHeaderProducer148V1
 }
 
@@ -113,7 +114,8 @@ func (r *ordinaryInstaller) kept(step string, err error, same bool) bool {
 }
 
 func (r *ordinaryInstaller) createRoot() bool {
-	r.id = paircontrol.IdentityV1{DatabaseRoot: r.in.Root, Identity: policycontrol.Identity{InstallationID: r.in.InstallationID, ChainID: r.in.Genesis.ChainID, GenesisHash: r.in.Genesis.GenesisHash, Profile: policycontrol.ProfileV1}}
+	id := policycontrol.Identity{InstallationID: r.in.InstallationID, ChainID: r.in.Genesis.ChainID, GenesisHash: r.in.Genesis.GenesisHash, Profile: policycontrol.ProfileV1}
+	r.id = paircontrol.IdentityV1{DatabaseRoot: r.in.Root, Identity: id}
 	_, location := paircontrol.EncodeDatabaseLocationV1(paircontrol.DatabaseLocationV1{Form: 1, Location: r.in.Root, DatabaseID: r.in.DatabaseID})
 	_, headers := NewHeaderCandidateContext148V1(r.in.Candidates, r.in.Contexts, r.in.Incarnation, r.id.ChainID, r.id.GenesisHash)
 	_, database := r.in.Database.Encode()
@@ -276,7 +278,6 @@ func (r *ordinaryInstaller) establishHeaders(allowance uint64) bool {
 	return false
 }
 
-// initialHeaders protects the producer of a present observation and binds the protection to that same observation.
 func (r *ordinaryInstaller) initialHeaders() initialHeaders148 {
 	in, h := initialHeaders148{readErr: r.in.HeadersErr, genesis: r.in.Genesis, provenance: r.in.Provenance}, r.in.Headers
 	if in.readErr != nil || h == nil || h.Producer == nil {
@@ -293,7 +294,6 @@ func (r *ordinaryInstaller) initialHeaders() initialHeaders148 {
 	return in
 }
 
-// CurrentV1 asks the original producer about its own observation, from which the handed one was taken.
 func (r *ordinaryInstaller) CurrentV1(*initialHeaderObservation148) (bool, error) {
 	return r.in.Headers.Producer.CurrentV1(r.in.Headers)
 }
