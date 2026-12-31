@@ -39,7 +39,8 @@ type (
 		heights  []uint64
 		calls    []string // of the source, context and clock, nil when they are not compared
 	}
-	// publishCase is one refused call and the next call on the same store: "commit" without the obstruction, "same" for the same refusal, or "native".
+	// publishCase is one refused call and the next call on the same store: "commit" without the obstruction, "same" for the same refusal,
+	// "renewed" for that of then with the same input after the end of the context and the source of the first call, or "native".
 	publishCase struct {
 		name         string
 		stored       *historyStored
@@ -49,6 +50,7 @@ type (
 		want         func(*testing.T, *publishAttempt) publishWant
 		call         func(*publishAttempt, *testing.T) ImageCompleteOutcomeV1 // in place of publish
 		seen         func(*testing.T)                                         // after the refusal, before the next call
+		then         func(*testing.T, *publishAttempt) publishWant
 		next         string
 	}
 )
@@ -324,6 +326,14 @@ func publishCanceled(spent historyBudget, heights ...uint64) publishWant {
 	return publishWant{category: testOutcomeLocalCanceled, native: true, cause: admissionRefusal(imageHistoryCanceled, context.Canceled), spent: spent, heights: heights}
 }
 
+// publishDisproved is the refusal of a target that the path disproves with its three lookups, after the debits spent and the lookups of heights.
+func publishDisproved(spent historyBudget, heights ...uint64) publishWant {
+	return publishWant{
+		category: testOutcomeStoreIntegrity, native: true, cause: outcomeExpectSameErr(errImageCompleteTargetWrong),
+		spent: historySum(spent, publishLookup, publishLookup, publishLookup), heights: append(heights, 100, 15_839, 15_840),
+	}
+}
+
 // publishHeights lists the lookups up to the end of the plan and those that follow it.
 func publishHeights(w *historyTestWorld, more ...uint64) []uint64 {
 	heights, runs := []uint64{720}, 2
@@ -380,20 +390,35 @@ func (tc *publishCase) check(t *testing.T) {
 	if tc.seen != nil {
 		tc.seen(t)
 	}
+	tc.follow(t, a, old, out, want)
+	if tc.next != "commit" {
+		logicalMDBXAssert(t, w.image(t) == before, "the refusal changed the stored bytes")
+	}
+}
+
+// follow makes the next call after the refusal out of want.
+func (tc *publishCase) follow(t *testing.T, a *publishAttempt, old completeOld, out ImageCompleteOutcomeV1, want publishWant) {
+	t.Helper()
 	switch tc.next {
 	case "commit":
 		a.restore()
 		a.commits(t, old, publishCostsOf(a.w).whole())
-		return
 	case "same":
 		a.refuses(t, want)
+	case "renewed":
+		a.heal()
+		a.source = nil
+		out = a.refuses(t, tc.then(t, a))
+		if tc.seen != nil {
+			tc.seen(t)
+		}
+		fallthrough
 	case "native":
 		a.hook = nil
 		assertOutcomeNextNativeCall(t, a.w, a.binding(), out)
 	default:
 		t.Fatalf("no next call for %s", tc.name)
 	}
-	logicalMDBXAssert(t, w.image(t) == before, "the refusal changed the stored bytes")
 }
 
 func checkPublishCases(t *testing.T, cases []publishCase) {
@@ -670,7 +695,7 @@ func publishLowerBase(stored *historyStored) func(*ImageCompleteRequestV1) {
 }
 
 // publishTargetCases changes the stored and the expected original alike and leaves the path, or changes the base of the path alone. One comparison ends
-// with the context in its first lookup.
+// with the context in its first lookup, and the next call finds the same wrong target.
 func publishTargetCases(pruned, archive *historyStored) (cases []publishCase) {
 	compared := []uint64{100, 15_839, 15_840}
 	for _, stored := range []*historyStored{pruned, archive} {
@@ -708,9 +733,12 @@ func publishTargetCases(pruned, archive *historyStored) (cases []publishCase) {
 		})
 	}
 	return append(cases, publishCase{
-		name: "canceled_in_the_comparison", stored: pruned, next: "native", world: publishRewrite(publishHigherTarget), item: publishTruePath(pruned), prepare: publishEnds(1_444),
+		name: "canceled_in_the_comparison", stored: pruned, next: "renewed", world: publishRewrite(publishHigherTarget), item: publishTruePath(pruned), prepare: publishEnds(1_444),
 		want: func(_ *testing.T, a *publishAttempt) publishWant {
 			return publishCanceled(historySum(publishPruned.whole(), publishUnread), publishHeights(a.w, 100)...)
+		},
+		then: func(_ *testing.T, a *publishAttempt) publishWant {
+			return publishDisproved(publishPruned.whole(), publishHeights(a.w)...)
 		},
 	})
 }

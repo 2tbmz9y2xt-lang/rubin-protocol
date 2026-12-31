@@ -28,12 +28,12 @@ func newPublishStores(t *testing.T, tag byte) publishStores {
 }
 
 // check counts the native reads of the refused call and requires that it began no writer, and a snapshot only with a raw truth. Beside a running update the
-// one snapshot is that of the update.
+// one snapshot is that of the update. The call of then has the same counts.
 func (tc publishRead) check(t *testing.T) {
 	t.Helper()
 	var counts *mdbx.SelectedDamageEvidence
 	var snapshots uint64
-	want, prepare := tc.want, tc.prepare
+	want, prepare, then := tc.want, tc.prepare, tc.then
 	tc.want = func(t *testing.T, a *publishAttempt) publishWant {
 		t.Helper()
 		refusal := want(t, a)
@@ -47,6 +47,11 @@ func (tc publishRead) check(t *testing.T) {
 		if prepare != nil {
 			prepare(t, a)
 		}
+	}
+	tc.then = func(t *testing.T, a *publishAttempt) publishWant {
+		t.Helper()
+		counts = a.selected(t, mdbx.SelectedDamageProbeOnly, 0, nil)
+		return then(t, a)
 	}
 	tc.seen = func(t *testing.T) {
 		t.Helper()
@@ -67,9 +72,19 @@ func publishNative(controls, headers, entries, nodes uint64) func(*testing.T, *m
 	}
 }
 
-// assertPublishedOnce requires one snapshot, one writer and one commit, and no snapshot after it.
-func assertPublishedOnce(t *testing.T, counts *mdbx.SelectedDamageEvidence) {
+// publishWritesOf returns the native writes of a clean commit of six entries without a stored row of the index: the authority, the evidence and two bindings,
+// one delete and, for PRUNED, a quartet and a header at 721 heights.
+func publishWritesOf(w *historyTestWorld) uint64 {
+	if w.intent.Profile == mdbx.StorageProfileArchiveV1 {
+		return 5
+	}
+	return 3_610
+}
+
+// assertPublishedOnce requires one snapshot, one writer and one commit with the given writes, one of them a delete, and no snapshot after it.
+func assertPublishedOnce(t *testing.T, counts *mdbx.SelectedDamageEvidence, writes *mdbx.PairReadObservation, want uint64) {
 	t.Helper()
+	logicalMDBXAssert(t, allImageChecks(writes.Writes == want, counts.Deletes == 1), "writes %d, want %d, native calls %+v", writes.Writes, want, *counts)
 	logicalMDBXAssert(t, allImageChecks(counts.BeginOld == 1, counts.BeginWrite == 1, counts.Commits == 1, counts.BeginRead == 0), "native calls of the commit = %+v", *counts)
 }
 
@@ -152,7 +167,8 @@ func publishLive(live *uint64, number int) func(*testing.T, *publishAttempt) {
 }
 
 // publishComparedCases damages a leaf or a counter beside a stored and expected target that the path disproves. The comparison runs inside the decision,
-// where the outcome of the walk is still held. One comparison ends with the context in its first lookup.
+// where the outcome of the walk is still held. One comparison ends with the context in its first lookup, and the
+// next call finds the same wrong target.
 func publishComparedCases(t *testing.T, s publishStores) (cases []publishRead) {
 	t.Helper()
 	leaf, counter := refusalFirstRow(t, s.pruned, 4, 8), refusalMeta(0x10, refusalCurrent)
@@ -182,9 +198,10 @@ func publishComparedCases(t *testing.T, s publishStores) (cases []publishRead) {
 		}})
 	}
 	return append(cases, publishRead{publishCase{
-		name: "lag_leaf_and_canceled_comparison", stored: s.pruned, next: "native", item: publishTruePath(s.pruned), prepare: publishEnds(2),
+		name: "lag_leaf_and_canceled_comparison", stored: s.pruned, next: "renewed", item: publishTruePath(s.pruned), prepare: publishEnds(2),
 		world: refusalAll(publishRewrite(publishHigherTarget), refusalSeed(8, leaf.Key, leaf.Value)),
 		want:  publishWants(publishCanceled(historySum(publishPruned.walked(), publishUnread), 720, 100)),
+		then:  publishWants(publishDisproved(publishPruned.walked(), 720)),
 	}, publishNative(4, 0, 14, 24)})
 }
 
@@ -381,8 +398,7 @@ func testPublishStoredGenesis(t *testing.T, stored *historyStored) {
 	counts, writes := armOutcomeProbeAndPair(t, a.completeRun)
 	out := a.publish(t)
 	a.assertAccepted(t, out, historySum(publishPruned.whole(), historyBudget{PointReads: 2, Comparisons: 6, Work: 6})) // of the two stored rows in each index
-	logicalMDBXAssert(t, allImageChecks(writes.Writes == 3_605, counts.Deletes == 1), "writes %d, native calls %+v", writes.Writes, *counts)
-	assertPublishedOnce(t, counts)
+	assertPublishedOnce(t, counts, writes, 3_605)
 	a.settle(t, out, old)
 }
 
@@ -411,10 +427,10 @@ func testPublishFunded(t *testing.T, stored *historyStored, ceilings historyBudg
 		a.restore()
 	}
 	a.leave(publishCostsOf(a.w).whole())
-	counts := a.selected(t, mdbx.SelectedDamageProbeOnly, 0, nil)
+	counts, writes := armOutcomeProbeAndPair(t, a.completeRun)
 	out := a.publish(t)
 	a.assertAccepted(t, out, publishCostsOf(a.w).whole())
-	assertPublishedOnce(t, counts)
+	assertPublishedOnce(t, counts, writes, publishWritesOf(a.w))
 	logicalMDBXAssert(t, a.alias.Remaining() == historyBudget{}, "left %+v", a.alias.Remaining())
 	a.settle(t, out, old)
 }
