@@ -27,10 +27,11 @@ type oipView struct {
 	stale, absent                         bool
 	inventories, protects, held, releases int
 	version                               uint64
+	limits                                []uint64
 }
 
-func (v *oipView) Inventory148V1(uint64) HeaderCandidateInventory148V1 {
-	v.inventories++
+func (v *oipView) Inventory148V1(limit uint64) HeaderCandidateInventory148V1 {
+	v.inventories, v.limits = v.inventories+1, append(v.limits, limit)
 	return v.inv
 }
 
@@ -71,7 +72,7 @@ func oipComplete(tips [][32]byte, headers ...[148]byte) HeaderCandidateInventory
 	return HeaderCandidateInventory148V1{Status: HeaderCandidateCompleteV1, Version: 2, Tips: tips, Headers: headers, Bytes: 32*uint64(len(tips)) + 148*uint64(len(headers))}
 }
 
-// oipChild mines a header on parent, after seconds later than the published genesis.
+// oipChild makes a header on parent that meets the highest target, after seconds later than the published genesis.
 func oipChild(t *testing.T, parent [32]byte, after uint64) [148]byte {
 	t.Helper()
 	return q148Header(t, parent, POW_LIMIT, 1_772_020_800+after, func(raw []byte) bool { return q148Meets(raw, POW_LIMIT) })
@@ -127,21 +128,43 @@ func oipFaults() []oipFault {
 	}
 }
 
-// refusedStatic requires the diagnostic without any use of the source, the Store or the reservations.
-func (w *oipWorld) refusedStatic(t *testing.T, label, message string) {
+// refusedStatic requires the diagnostic with unchanged source counters. An open Store has no pair and no verification afterwards.
+func (w *oipWorld) refusedStatic(t *testing.T, label, message string, open bool) {
 	t.Helper()
 	proceed, out := w.pair.AdmitV1(), *w.pair.OrdinaryPairOutcomeV1
 	logicalMDBXAssert(t, !proceed && out.Err != nil && out.Err.Error() == message, "%s: proceed %t error %v, want %q", label, proceed, out.Err, message)
 	out.Err = nil
 	logicalMDBXAssert(t, out == OrdinaryPairOutcomeV1{Truth: mdbx.CommitTruthOld, Index: -1, Result: oipInvariant}, "%s: outcome %+v", label, out)
 	logicalMDBXAssert(t, w.established+w.matched+w.view.inventories+w.view.protects == 0, "%s: source used: %+v", label, w.view)
-	present, verified := w.present(t)
-	logicalMDBXAssert(t, !present && !verified, "%s: Store changed: present %t verified %t", label, present, verified)
+	if open {
+		present, verified := w.present(t)
+		logicalMDBXAssert(t, !present && !verified, "%s: Store changed: present %t verified %t", label, present, verified)
+	}
 }
 
-// oipStaticOrder applies each listed fault alone, beside its successor and beside all later ones.
+// oipStores are an open Store with free reservations and a closed Store with an owner that refuses each charge. A static
+// refusal is the same on both, so it depends on no call of either.
+func oipStores(t *testing.T) map[bool]*btWorld {
+	t.Helper()
+	open, closed := rtNew(t, mdbx.TreeAuthorityV1{}), rtNew(t, mdbx.TreeAuthorityV1{})
+	logicalMDBXAssert(t, closed.s.Close() == nil, "close a static Store")
+	var err error
+	closed.owner, err = mdbx.NewOperationReservationOwner(0)
+	logicalMDBXAssert(t, err == nil, "owner without capacity: %v", err)
+	refused := closed.owner.WithReservation(1, func() error { return nil })
+	logicalMDBXAssert(t, mdbx.IsOperationReservationCapacity(refused), "charge without capacity: %v", refused)
+	return map[bool]*btWorld{true: open, false: closed}
+}
+
+// oipStaticOrder applies each listed fault alone, beside its successor and beside the later ones.
 func oipStaticOrder(t *testing.T) {
-	store := rtNew(t, mdbx.TreeAuthorityV1{})
+	for open, store := range oipStores(t) {
+		oipStaticFaults(t, store, open)
+	}
+}
+
+func oipStaticFaults(t *testing.T, store *btWorld, open bool) {
+	t.Helper()
 	faults := oipFaults()
 	for i, first := range faults {
 		for _, end := range []int{i + 1, min(i+2, len(faults)), len(faults)} {
@@ -149,7 +172,7 @@ func oipStaticOrder(t *testing.T) {
 			for _, fault := range faults[i:end] {
 				fault.apply(w)
 			}
-			w.refusedStatic(t, first.name, first.message)
+			w.refusedStatic(t, first.name, first.message, open)
 		}
 	}
 	for _, c := range []oipFault{
@@ -167,12 +190,12 @@ func oipStaticOrder(t *testing.T) {
 	} {
 		w := oipNew(t, store, oipComplete(nil))
 		c.apply(w)
-		w.refusedStatic(t, c.name, c.message)
+		w.refusedStatic(t, c.name, c.message, open)
 	}
 }
 
 func oipGenesisContext(t *testing.T) {
-	store := rtNew(t, mdbx.TreeAuthorityV1{})
+	stores := oipStores(t)
 	const shape, commitment = "invalid published genesis context", "published genesis context commitment mismatch"
 	for _, c := range []oipFault{
 		{"zero chain", shape, func(w *oipWorld) { w.genesis.ChainID = [32]byte{} }},
@@ -185,11 +208,13 @@ func oipGenesisContext(t *testing.T) {
 			w.genesis.ChainID = sha3.Sum256(append([]byte("RUBIN-GENESIS-v1"), w.genesis.Published...))
 		}},
 	} {
-		w := oipNew(t, store, oipComplete(nil))
-		c.apply(w)
-		w.refusedStatic(t, c.name, c.message)
+		for open, store := range stores {
+			w := oipNew(t, store, oipComplete(nil))
+			c.apply(w)
+			w.refusedStatic(t, c.name, c.message, open)
+		}
 	}
-	w := oipNew(t, store, oipComplete(nil))
+	w := oipNew(t, stores[true], oipComplete(nil))
 	w.genesis.Published = nil
 	logicalMDBXAssert(t, w.pair.AdmitV1() && *w.pair.OrdinaryPairOutcomeV1 == OrdinaryPairOutcomeV1{Truth: mdbx.CommitTruthOld, Index: -1}, "identity alone: %+v", w.pair.OrdinaryPairOutcomeV1)
 }
@@ -293,7 +318,7 @@ func oipAccepted(t *testing.T) {
 				out := w.initialize(t, nil)
 				logicalMDBXAssert(t, out == OrdinaryPairOutcomeV1{Truth: mdbx.CommitTruthNew, Stage: 3, Index: -1, Handed: true, Result: "ACCEPTED"}, "accepted %+v", out)
 				got := []int{w.established, w.matched, w.settled, w.heldAtSettle, w.view.inventories, w.view.protects, w.view.held, w.view.releases}
-				logicalMDBXAssert(t, slices.Equal(got, []int{1, 1, 1, 1, 1, 1, 0, 1}) && w.view.version == 2, "uses %v at version %d", got, w.view.version)
+				logicalMDBXAssert(t, slices.Equal(got, []int{1, 1, 1, 1, 1, 1, 0, 1}) && w.view.version == 2 && slices.Equal(w.view.limits, []uint64{80_438_871}), "uses %v at version %d within %v", got, w.view.version, w.view.limits)
 				present, verified := w.present(t)
 				logicalMDBXAssert(t, present && verified, "committed pair: present %t verified %t", present, verified)
 				logicalMDBXAssert(t, rtEnvelope(t, w.btWorld).Authority.ActiveProfile == profile, "stored profile differs from %d", profile)
@@ -343,6 +368,7 @@ func oipRefused(t *testing.T) {
 		{"foreign root", set(oipComplete([][32]byte{hash3}, foreign)), stop(oipInvariant), [3]int{1, 1, 1}},
 		{"genesis without its tip", set(oipComplete(nil, root)), stop(oipInvariant), [3]int{1, 1, 1}},
 		{"genesis tip without its header", set(oipComplete([][32]byte{genesis})), stop(oipInvariant), [3]int{1, 1, 1}},
+		{"publication without its proof of work", oipUnproved, stop(oipInvariant), [3]int{1, 1, 1}},
 		{"child", set(oipComplete([][32]byte{hash1}, h1)), reached, [3]int{1, 1, 1}},
 		{"genesis and child", set(oipComplete([][32]byte{hash1}, root, h1)), reached, [3]int{1, 1, 1}},
 	} {
@@ -357,6 +383,13 @@ func oipRefused(t *testing.T) {
 			logicalMDBXAssert(t, !present && !verified, "refusal changed the Store: present %t verified %t", present, verified)
 		})
 	}
+}
+
+// oipUnproved gives the publication the target 1, which its header misses, and the identity of the changed bytes.
+func oipUnproved(w *oipWorld) {
+	copy(w.genesis.Published[76:108], append(make([]byte, 31), 1))
+	w.genesis.GenesisHash = q148Hash(w.genesis.Published[:148])
+	w.genesis.ChainID = sha3.Sum256(append([]byte("RUBIN-GENESIS-v1"), w.genesis.Published...))
 }
 
 // oipRefusedCharge hands a refused own charge to the native call, which still prefers a present pair.

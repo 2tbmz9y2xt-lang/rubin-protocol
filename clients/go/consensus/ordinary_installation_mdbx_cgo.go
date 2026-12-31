@@ -27,8 +27,8 @@ const (
 	OrdinaryPairIOV1             = "LOCAL_RESOURCE_UNAVAILABLE(storage_io)"
 )
 
-// OrdinaryPairOutcomeV1 is the native tuple with its projection. Stage is zero while the native owner was not called.
-// Err is unchanged, except that a lone stop of this call becomes nil. Without Result and Route a pair is already present.
+// OrdinaryPairOutcomeV1 is the native tuple with its projection. Stage is zero while the native owner was not called. Err is
+// unchanged, except that a lone stop of this call becomes nil. ErrTreePairAlreadyPresentV1 alone in Err has no Result or Route.
 type OrdinaryPairOutcomeV1 struct {
 	Truth         mdbx.CommitTruth
 	Stage         mdbx.UpdateStage
@@ -39,8 +39,8 @@ type OrdinaryPairOutcomeV1 struct {
 	Err           error
 }
 
-// OrdinaryPairV1 is one first pair on Store. In the native callback Establish publishes the received source on Headers, or sets
-// Result or Route here and returns false, and Matches reports whether an inventory is exactly that publication. No pointer is nil.
+// OrdinaryPairV1 is one first pair on Store. In the native callback Establish publishes the source on Headers, or sets Result or
+// Route here and returns false, and Matches compares an inventory with that publication. Both, Genesis and the outcome are set.
 type OrdinaryPairV1 struct {
 	Store        *mdbx.Store
 	Genesis      *PublishedGenesisContextV1

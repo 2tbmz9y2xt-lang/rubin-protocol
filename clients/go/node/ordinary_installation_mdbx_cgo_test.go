@@ -11,8 +11,12 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"unsafe"
@@ -33,19 +37,25 @@ const (
 	oiOwn       = uint64(211_848)
 )
 
-// oiSource is one producer with its own state. It refuses to advance while it is held and reports its uses to at.
+// oiSource is one producer with its own state. It refuses to advance while it is held. The hooks run inside its calls, the one
+// of the release after the hold has ended.
 type oiSource struct {
 	id                     [32]byte
 	complete               bool
 	received               initRecords
 	revision               uint64
-	bare, detached         bool // a protection without a release, or of another observation
+	bare                   bool                  // a protection without a release
+	other                  *OrdinaryHeaders148V1 // the read that is protected instead of the handed one
 	held, released         int
 	protects, calls        int
 	protected, handed      *OrdinaryHeaders148V1
 	answer                 func() (bool, error)
 	atCurrency, atRelease  func()
 	inventories, guards    int
+	unguarded              int // released header guards
+	limits                 []uint64
+	first                  consensus.HeaderCandidateInventory148V1 // the last inventory as the header owner returned it
+	alter                  func(*consensus.HeaderCandidateInventory148V1)
 	atInventory, atProtect func()
 }
 
@@ -56,13 +66,13 @@ func (s *oiSource) ProtectV1(o *OrdinaryHeaders148V1) (*OrdinaryHeaders148V1, fu
 	}
 	s.held++
 	release := func() {
+		s.held, s.released = s.held-1, s.released+1
 		if s.atRelease != nil {
 			s.atRelease()
 		}
-		s.held, s.released = s.held-1, s.released+1
 	}
-	if s.detached {
-		return new(OrdinaryHeaders148V1), release
+	if s.other != nil {
+		return s.other, release
 	}
 	return o, release
 }
@@ -98,10 +108,17 @@ type oiView struct {
 
 func (v *oiView) Inventory148V1(limit uint64) consensus.HeaderCandidateInventory148V1 {
 	v.source.inventories++
+	v.source.limits = append(v.source.limits, limit)
 	if v.source.atInventory != nil {
 		v.source.atInventory()
 	}
-	return v.HeaderCandidateOwner148V1.Inventory148V1(limit)
+	inv := v.HeaderCandidateOwner148V1.Inventory148V1(limit)
+	v.source.first = inv
+	v.source.first.Tips, v.source.first.Headers = slices.Clone(inv.Tips), slices.Clone(inv.Headers)
+	if v.source.alter != nil {
+		v.source.alter(&inv)
+	}
+	return inv
 }
 
 func (v *oiView) ProtectV1(version uint64) (bool, func()) {
@@ -109,8 +126,15 @@ func (v *oiView) ProtectV1(version uint64) (bool, func()) {
 	if v.source.atProtect != nil {
 		v.source.atProtect()
 	}
-	return v.HeaderCandidateOwner148V1.ProtectV1(version)
+	current, release := v.HeaderCandidateOwner148V1.ProtectV1(version)
+	return current, func() { v.source.unguarded++; release() }
 }
+
+// oiHook runs in place of one later step and may call it.
+type oiHook func(r *ordinaryInstaller, step func() bool) bool
+
+// oiLater names the later steps in the order in which an installation lists them.
+var oiLater = []string{"inspect", "select", "close", "reopen", "transfer"}
 
 // oiWorld is one request with its source. denied and entries are the first admission after an unsettled one.
 type oiWorld struct {
@@ -120,6 +144,8 @@ type oiWorld struct {
 	r         *ordinaryInstaller
 	first     func(*ordinaryInstaller)         // runs after that admission and before the final close
 	around    func(*ordinaryInstaller, func()) // runs the native step, with nil directly
+	at        map[string]oiHook                // replaces a later step by a hook that is handed the real one
+	reached   []string                         // the later steps that were entered
 	ctx       context.Context                  // of the run
 	denied    ordinaryBasisDisposition
 	entries   int
@@ -153,11 +179,12 @@ func oiNew(t *testing.T, profile mdbx.StorageProfileV1, received ...HeaderCandid
 // install calls the installation itself.
 func (w *oiWorld) install(ctx context.Context) {
 	w.t.Helper()
-	w.installed, w.out = InstallOrdinaryMDBX(ctx, w.in)
+	w.installed, w.out = InstallOrdinaryMDBX(ctx, &w.in)
 }
 
-// drive repeats the frame of the installation around work, so that a test can reach its owners between the steps.
-func (w *oiWorld) drive(work func(*ordinaryInstaller)) {
+// drive runs work under the real admission and disposal, so that a test can reach the owners between them. It proves nothing
+// about the order of the installation itself, which the tests of InstallOrdinaryMDBX observe.
+func (w *oiWorld) drive(work func(*ordinaryInstaller) bool) {
 	w.t.Helper()
 	r := &ordinaryInstaller{in: &w.in, release: func() {}}
 	w.r = r
@@ -173,86 +200,43 @@ func (w *oiWorld) drive(work func(*ordinaryInstaller)) {
 		}
 		w.installed, w.out = r.finish()
 	}()
-	r.admitted(func() { work(r) })
+	r.admitted(func() { r.settled = work(r) })
 }
 
-// prepared creates the owners and replaces the header view by its recorder. It stops the test on a failure.
+// prepared creates the owners, replaces the header view by its recorder and puts the hooks around the listed later steps. It
+// stops the test on a failure.
 func (w *oiWorld) prepared(r *ordinaryInstaller) {
 	w.t.Helper()
-	if !r.prepare() || !r.dispatch() {
+	if !r.prepare() || !r.dispatch(w.ctx) {
 		w.t.Fatalf("preparation: %+v", r.out)
 	}
 	r.pair.Headers = &oiView{r.host.headers, w.source}
-}
-
-// runs drives the owners through the real native step and the real later steps.
-func (w *oiWorld) runs() {
-	w.t.Helper()
-	w.drive(func(r *ordinaryInstaller) {
-		w.prepared(r)
-		w.native(r, func() { r.run(w.ctx) })
-	})
-}
-
-func (w *oiWorld) native(r *ordinaryInstaller, run func()) {
-	if w.around != nil {
-		w.around(r, run)
-	} else {
-		run()
+	if len(r.later) != len(oiLater) {
+		w.t.Fatalf("%d later steps, want %d", len(r.later), len(oiLater))
 	}
-}
-
-// settles is run with settle in place of the later steps.
-func (w *oiWorld) settles(settle func(*ordinaryInstaller)) {
-	w.t.Helper()
-	w.drive(func(r *ordinaryInstaller) {
-		w.prepared(r)
-		w.native(r, func() {
-			r.pair.Err = r.in.Reservations.WithOperation(mdbx.LaneOperation, func(account *mdbx.OperationAccount) error {
-				return account.WithReservation(ordinaryInstallationBytes, func() error {
-					defer func() { r.release() }()
-					r.pair.InitializeV1(account, nil, func() { settle(r) })
-					return r.pair.Err
-				})
-			})
-		})
-		r.settled = r.pair.Result == consensus.OrdinaryPairAcceptedV1 && r.out.Step == ""
-	})
-}
-
-// oiEnding is a context that oiSteps cancels between the return of the selection and the use of its result.
-type oiEnding struct {
-	context.Context
-	cancel context.CancelFunc
-}
-
-// oiSteps runs the later steps in their order. at runs before each of them and ends them with false.
-func oiSteps(ctx context.Context, r *ordinaryInstaller, at func(step string) bool) {
-	for _, step := range []struct {
-		name string
-		run  func() bool
-	}{
-		{"inspect", func() bool {
-			return r.kept("inspect", r.host.checkRoot(), true) && r.inspectionKept(r.host.selected.Inspect())
-		}},
-		{"select", func() bool {
-			if !r.kept("select", r.host.checkRoot(), true) {
-				return false
+	for i, name := range oiLater {
+		step := r.later[i]
+		r.later[i] = func() bool {
+			w.reached = append(w.reached, name)
+			if hook := w.at[name]; hook != nil {
+				return hook(r, step)
 			}
-			result, err := r.original.store.SelectFirstV1(ctx, r.id, r.binding)
-			if ending, ok := ctx.(oiEnding); ok {
-				ending.cancel()
-			}
-			return r.selectionKept(result, err)
-		}},
-		{"close", func() bool { return r.kept("close", r.host.closeStore(r.original), true) }},
-		{"reopen", r.reopenSelector},
-		{"transfer", func() bool { return r.kept("transfer", r.host.checkRoot(), true) }},
-	} {
-		if !at(step.name) || !step.run() {
-			return
+			return step()
 		}
 	}
+}
+
+// runs drives the owners through the real native step and the listed later steps with their hooks.
+func (w *oiWorld) runs() {
+	w.t.Helper()
+	w.drive(func(r *ordinaryInstaller) (settled bool) {
+		w.prepared(r)
+		if w.around == nil {
+			return r.run()
+		}
+		w.around(r, func() { settled = r.run() })
+		return settled
+	})
 }
 
 var oiAccepted = consensus.OrdinaryPairOutcomeV1{Truth: mdbx.CommitTruthNew, Stage: 3, Index: -1, Handed: true, Result: "ACCEPTED"}
@@ -263,7 +247,8 @@ func oiOld(handed bool, result, route string) consensus.OrdinaryPairOutcomeV1 {
 }
 
 // refused requires the failed step with its token and exact error, the native tuple without its error, no installation and
-// the refused first admission before the final close.
+// the refused first admission before the final close. Behind a clean native commit the native error is nil, and the producer
+// was released once.
 func (w *oiWorld) refused(step, result string, err error, pair consensus.OrdinaryPairOutcomeV1) {
 	w.t.Helper()
 	got := w.out.Pair
@@ -273,6 +258,10 @@ func (w *oiWorld) refused(step, result string, err error, pair consensus.Ordinar
 	}
 	obSame(w.t, step+" primary", w.out.Err, err)
 	cxEqual(w.t, "first admission after the failure", []any{w.denied, w.entries}, []any{ordinaryBasisUnavailable, 0})
+	if pair == oiAccepted {
+		obSame(w.t, "native error beside the clean commit", w.out.Pair.Err, nil)
+		cxEqual(w.t, "producer after the clean commit", []int{w.source.released, w.source.held}, []int{1, 0})
+	}
 }
 
 // contradicted is refused with an error that the installation found itself.
@@ -288,14 +277,28 @@ func (w *oiWorld) contradicted(step string, pair consensus.OrdinaryPairOutcomeV1
 func (w *oiWorld) disposed() {
 	w.t.Helper()
 	obSame(w.t, "cleanup", w.out.Cleanup, nil)
-	obRootFree(w.t, "after the cleanup", w.in.Root, w.r.host.identity)
+	w.free("after the cleanup")
 	w.again()
+}
+
+// free requires that a competing acquisition obtains the root and the directories of the present owners below it.
+func (w *oiWorld) free(what string) {
+	w.t.Helper()
+	for _, name := range []string{"", "policy", "selector", "data"} {
+		path := filepath.Join(w.in.Root, name)
+		info, err := os.Lstat(path)
+		if errors.Is(err, fs.ErrNotExist) && name != "" {
+			continue
+		}
+		journalHeaderMust(w.t, err)
+		obRootFree(w.t, what+" "+name, path, filelock.FileIdentityV1(info))
+	}
 }
 
 // again requires that another installation at the same path is refused with the cause of the name.
 func (w *oiWorld) again() {
 	w.t.Helper()
-	installed, out := InstallOrdinaryMDBX(w.t.Context(), w.in)
+	installed, out := InstallOrdinaryMDBX(w.t.Context(), &w.in)
 	if installed != nil || out.Step != "root" || !errors.Is(out.Err, fs.ErrExist) {
 		w.t.Fatalf("second installation: %t %+v", installed != nil, out)
 	}
@@ -308,7 +311,7 @@ func (w *oiWorld) retained(want error) {
 	obRootHeld(w.t, "after an unproved close", w.in.Root)
 }
 
-// unused requires that the source, the header owner and the reservations were not used.
+// unused requires that neither the producer nor the recorded header view was called.
 func (w *oiWorld) unused() {
 	w.t.Helper()
 	s := w.source
@@ -337,6 +340,9 @@ func oiUntouched(t *testing.T) func(*ordinaryInstaller) {
 
 func TestOrdinaryInstallationMDBX(t *testing.T) {
 	t.Run("own charge", oiOwnCharge)
+	t.Run("invalid requests", oiInvalidRequests)
+	t.Run("directory modes", oiDirectoryModes)
+	t.Run("refused root", oiRefusedRoot)
 	t.Run("existing names", oiExistingNames)
 	t.Run("occupied names", oiOccupiedNames)
 	t.Run("first states", oiFirstStates)
@@ -347,7 +353,9 @@ func TestOrdinaryInstallationMDBX(t *testing.T) {
 	t.Run("refused headers", oiRefusedHeaders)
 	t.Run("other sets", oiOtherSets)
 	t.Run("header owner states", oiHeaderOwnerStates)
+	t.Run("other inventories", oiOtherInventories)
 	t.Run("later steps", oiLaterSteps)
+	t.Run("ending context", oiEndingContext)
 	t.Run("selector beside an error", oiSelectorBesideError)
 	t.Run("changed root", oiChangedRoot)
 	t.Run("selection results", oiSelectionResults)
@@ -355,34 +363,44 @@ func TestOrdinaryInstallationMDBX(t *testing.T) {
 	t.Run("record comparison", oiRecordComparison)
 }
 
-// oiOwnCharge adds the real sizes of the values that live during the charge. A path is at most 768 bytes and one name.
+// oiOwnCharge adds the real sizes of the values that live during the charge. The request and its headers are the caller's one
+// backing. A root has at most 768 bytes, and the longest name below it is the selector.
 func oiOwnCharge(t *testing.T) {
 	const selectorPart, livePart = 196_608, 8_192
 	cxEqual(t, "charge", []uint64{ordinaryInstallationBytes, ordinaryBasisJournalBytes}, []uint64{oiOwn, 7_048})
 	if grant := obInstallHold + ordinaryInstallationBytes + 1_189; grant > obLane {
 		t.Fatalf("native grant, own charge and plan copy take %d of %d bytes", grant, obLane)
 	}
+	longest := "/" + strings.Repeat("r", 767)
+	for root, valid := range map[string]bool{longest: true, longest + "r": false} {
+		_, err := paircontrol.EncodeDatabaseLocationV1(paircontrol.DatabaseLocationV1{Form: 1, Location: root, DatabaseID: obDatabase})
+		cxEqual(t, "root length admitted", err == nil, valid)
+	}
 	live := uint64(0)
 	for _, c := range []struct {
 		name        string
 		count, size uint64
 	}{
-		{"path", 4, 1024},
+		{"path", 4, uint64(len(longest) + len("/selector"))},
 		{"publication", 1, 298},
 		{"received record", 2, uint64(unsafe.Sizeof(HeaderCandidateRecord148V1{}))},
 		{"Work", 2, 32 + 80},
 		{"request", 1, uint64(unsafe.Sizeof(OrdinaryInstallationRequestV1{}))},
 		{"received headers", 1, uint64(unsafe.Sizeof(OrdinaryHeaders148V1{}))},
 		{"installer", 1, uint64(unsafe.Sizeof(ordinaryInstaller{}))},
+		{"returned outcome", 1, uint64(unsafe.Sizeof(OrdinaryInstallationOutcomeV1{}))},
+		{"config", 1, uint64(unsafe.Sizeof(ordinaryBasisConfig{}))},
 		{"host", 1, uint64(unsafe.Sizeof(ordinaryBasisHost{}))},
 		{"observation", 1, uint64(unsafe.Sizeof(initialHeaderObservation148{}))},
 		{"protection", 1, uint64(unsafe.Sizeof(initialHeaderProtection148{}))},
 		{"establishment input", 1, uint64(unsafe.Sizeof(initialHeaders148{}))},
+		{"published hash", 2, 32},
 		{"record", 2, uint64(unsafe.Sizeof(paircontrol.RecordV1{}))},
 		{"selection result", 1, uint64(unsafe.Sizeof(paircontrol.ResultV1{}))},
 		{"inspection", 1, uint64(unsafe.Sizeof(mdbx.Inspection{}))},
 		{"selector holder", 2, uint64(unsafe.Sizeof(ordinaryInstallationControl{}))},
-		{"function value", 3, 32},
+		{"later step", 5, uint64(unsafe.Sizeof(func() bool { return true }))},
+		{"function value", 9, 32},
 	} {
 		live += c.count * c.size
 	}
@@ -399,10 +417,158 @@ func oiOwnCharge(t *testing.T) {
 	}
 }
 
+// oiInvalidRequests refuses one field that a later owner refuses by a check without an effect. The error is that of its owner,
+// nothing exists at the root, and the corrected request succeeds there.
+func oiInvalidRequests(t *testing.T) {
+	location := func(in *OrdinaryInstallationRequestV1) error {
+		_, err := paircontrol.EncodeDatabaseLocationV1(paircontrol.DatabaseLocationV1{Form: 1, Location: in.Root, DatabaseID: in.DatabaseID})
+		return err
+	}
+	headers := func(in *OrdinaryInstallationRequestV1) error {
+		_, err := NewHeaderCandidateContext148V1(in.Candidates, in.Contexts, in.Incarnation, in.Genesis.ChainID, in.Genesis.GenesisHash)
+		return err
+	}
+	database := func(in *OrdinaryInstallationRequestV1) error { _, err := in.Database.Encode(); return err }
+	policy := func(*OrdinaryInstallationRequestV1) error { return policycontrol.ErrRefused }
+	for _, c := range []struct {
+		name   string
+		change func(*OrdinaryInstallationRequestV1)
+		owner  func(*OrdinaryInstallationRequestV1) error
+	}{
+		{"relative root", func(in *OrdinaryInstallationRequestV1) { in.Root = "installation" }, location},
+		{"unclean root", func(in *OrdinaryInstallationRequestV1) { in.Root += "/" }, location},
+		{"long root", func(in *OrdinaryInstallationRequestV1) {
+			in.Root += strings.Repeat("r", 769-len(in.Root))
+		}, location},
+		{"zero database", func(in *OrdinaryInstallationRequestV1) { in.DatabaseID = [32]byte{} }, location},
+		{"zero installation", func(in *OrdinaryInstallationRequestV1) { in.InstallationID = [32]byte{} }, policy},
+		{"zero chain", func(in *OrdinaryInstallationRequestV1) { in.Genesis.ChainID = [32]byte{} }, headers},
+		{"zero genesis hash", func(in *OrdinaryInstallationRequestV1) { in.Genesis.GenesisHash = [32]byte{} }, headers},
+		{"header limits", func(in *OrdinaryInstallationRequestV1) { in.Candidates.MaxTips = 0 }, headers},
+		{"context limits", func(in *OrdinaryInstallationRequestV1) { in.Contexts.MaxReads = 0 }, headers},
+		{"incarnation", func(in *OrdinaryInstallationRequestV1) { in.Incarnation = 0 }, headers},
+		{"database geometry", func(in *OrdinaryInstallationRequestV1) { in.Database.Now = in.Database.Upper + in.Database.Lower }, database},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w := oiNew(t, mdbx.StorageProfilePrunedV1)
+			valid := w.in
+			c.change(&w.in)
+			want := c.owner(&w.in)
+			w.install(t.Context())
+			if want == nil || w.installed != nil || !errors.Is(w.out.Err, want) || c.name != "zero installation" && any(w.out.Err) != any(want) {
+				t.Fatalf("installed %t, error %v, want %v", w.installed != nil, w.out.Err, want)
+			}
+			w.out.Err = nil
+			cxEqual(t, "outcome", w.out, OrdinaryInstallationOutcomeV1{Step: "root"})
+			w.unused()
+			left, err := os.ReadDir(filepath.Dir(valid.Root))
+			cxEqual(t, "created names", []any{len(left), err}, []any{0, nil})
+			w.in = valid
+			w.install(t.Context())
+			if w.installed == nil {
+				t.Fatalf("corrected request: %+v", w.out)
+			}
+		})
+	}
+}
+
+const oiUmaskRoot = "RUBIN_ORDINARY_INSTALLATION_PARENT"
+
+// oiDirectoryModes installs in a process of its own under a umask that clears the search bit of the owner.
+func oiDirectoryModes(t *testing.T) {
+	if parent := os.Getenv(oiUmaskRoot); parent != "" {
+		w := oiNew(t, mdbx.StorageProfilePrunedV1)
+		w.in.Root = filepath.Join(parent, "installation")
+		syscall.Umask(0o100)
+		w.install(t.Context())
+		if w.installed == nil {
+			t.Fatalf("not installed: %+v", w.out)
+		}
+		return
+	}
+	parent := t.TempDir()
+	child := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestOrdinaryInstallationMDBX$/^directory_modes$", "-test.count=1")
+	child.Env = append(os.Environ(), oiUmaskRoot+"="+parent)
+	if output, err := child.CombinedOutput(); err != nil {
+		t.Fatalf("installation under the umask: %v\n%s", err, output)
+	}
+	for _, name := range []string{"", "policy", "selector", "data"} {
+		info, err := os.Lstat(filepath.Join(parent, "installation", name))
+		journalHeaderMust(t, err)
+		cxEqual(t, "mode of "+name, info.Mode(), fs.ModeDir|0o700)
+	}
+}
+
+// oiRefusedRoot refuses the admission after a changed root and the host after a competing lock of the created root.
+func oiRefusedRoot(t *testing.T) {
+	t.Run("admission", func(t *testing.T) {
+		w := oiNew(t, mdbx.StorageProfilePrunedV1)
+		r := &ordinaryInstaller{in: &w.in, release: func() {}}
+		w.r = r
+		cxEqual(t, "created root", r.createRoot(), true)
+		journalHeaderMust(t, os.Chmod(w.in.Root, 0o750))
+		entered := 0
+		r.admitted(func() { entered++ })
+		w.installed, w.out = r.finish()
+		if w.installed != nil || w.out.Step != "root" || w.out.Result != "" || !errors.Is(w.out.Err, errOrdinaryBasisRoot) || entered != 0 {
+			t.Fatalf("admission of a changed root: %+v, entered %d", w.out, entered)
+		}
+		obSame(t, "cleanup", w.out.Cleanup, nil)
+		journalHeaderMust(t, os.Chmod(w.in.Root, 0o700))
+		w.free("after a refused admission")
+	})
+	t.Run("host", func(t *testing.T) {
+		w := oiNew(t, mdbx.StorageProfilePrunedV1)
+		parent := filepath.Dir(w.in.Root)
+		for attempt := range 5000 {
+			w.in.Root = filepath.Join(parent, strconv.Itoa(attempt))
+			if r := oiContendedRoot(t, w.in.Root, &w.in); r != nil {
+				if r.host != nil || r.out.Step != "root" || r.out.Result != "" || !errors.Is(r.out.Err, syscall.EWOULDBLOCK) {
+					t.Fatalf("host of a held root: %+v", r.out)
+				}
+				w.free("after a refused host")
+				return
+			}
+		}
+		t.Fatal("no competing lock before that of the host")
+	})
+}
+
+// oiContendedRoot creates one root while another goroutine tries to lock it, and returns the installer that lost the lock.
+func oiContendedRoot(t *testing.T, root string, in *OrdinaryInstallationRequestV1) *ordinaryInstaller {
+	t.Helper()
+	var other *filelock.Handle
+	ready, stop := make(chan struct{}), make(chan struct{})
+	var rival sync.WaitGroup
+	rival.Go(func() {
+		close(ready)
+		for other == nil {
+			select {
+			case <-stop:
+				return
+			default:
+				other, _, _ = filelock.AcquireDirectory(root)
+			}
+		}
+	})
+	<-ready
+	r := &ordinaryInstaller{in: in, release: func() {}}
+	created := r.createRoot()
+	close(stop)
+	rival.Wait()
+	journalHeaderMust(t, other.Release())
+	if created {
+		journalHeaderMust(t, r.host.lock.Release())
+		return nil
+	}
+	return r
+}
+
 // oiExistingNames refuses a present root of each listed kind before any owner is created and leaves it as it was.
 func oiExistingNames(t *testing.T) {
 	for name, occupy := range map[string]func(root string) error{
 		"empty directory":       func(root string) error { return os.Mkdir(root, 0o700) },
+		"open directory":        func(root string) error { return errors.Join(os.Mkdir(root, 0o700), os.Chmod(root, 0o750)) },
 		"interrupted directory": func(root string) error { return os.MkdirAll(filepath.Join(root, "policy"), 0o700) },
 		"symbolic link":         func(root string) error { return os.Symlink(filepath.Dir(root), root) },
 		"dangling link":         func(root string) error { return os.Symlink("absent", root) },
@@ -445,9 +611,9 @@ func oiOccupiedNames(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w := oiNew(t, mdbx.StorageProfilePrunedV1)
-			w.drive(func(r *ordinaryInstaller) {
+			w.drive(func(r *ordinaryInstaller) bool {
 				journalHeaderMust(t, os.Mkdir(filepath.Join(w.in.Root, c.name), 0o700))
-				cxEqual(t, "preparation", r.prepare(), false)
+				return r.prepare()
 			})
 			var engine *mdbx.EngineError
 			if c.name != "data" && !errors.Is(w.out.Err, syscall.EEXIST) || c.name == "data" && (!errors.As(w.out.Err, &engine) || engine.Operation != "create" || engine.Class != mdbx.EngineInvalidInput || engine.Code != 17) {
@@ -483,8 +649,33 @@ func oiPolicy(t *testing.T, r *ordinaryInstaller) policycontrol.View {
 	return view
 }
 
-// oiFirstStates changes one field of the first policy View or of the first selector record at their comparison.
+// oiFirstStates requires another field than the created one in the first policy View or in the first selector record.
 func oiFirstStates(t *testing.T) {
+	for name, change := range map[string]func(*paircontrol.RecordV1){
+		"installation": func(r *paircontrol.RecordV1) { r.Identity.InstallationID[0]++ },
+		"root":         func(r *paircontrol.RecordV1) { r.Identity.DatabaseRoot = "/other" },
+		"sequence":     func(r *paircontrol.RecordV1) { r.Sequence++ },
+		"selector":     func(r *paircontrol.RecordV1) { r.Selector++ },
+		"pair":         func(r *paircontrol.RecordV1) { r.Selected = new(paircontrol.PairBindingV1) },
+		"intent":       func(r *paircontrol.RecordV1) { r.Intent = new(paircontrol.IntentV1) },
+		"retired":      func(r *paircontrol.RecordV1) { r.Retired = new(paircontrol.RetirementV1) },
+	} {
+		t.Run("selector "+name, func(t *testing.T) {
+			w := oiNew(t, mdbx.StorageProfilePrunedV1)
+			w.drive(func(r *ordinaryInstaller) bool {
+				oiPolicy(t, r)
+				want := paircontrol.RecordV1{Identity: r.id, Selector: 1}
+				change(&want)
+				return r.openSelector("selector", &r.original, want, func(dir string, _ paircontrol.IdentityV1) (*paircontrol.Store, error) {
+					journalHeaderMust(t, os.Mkdir(dir, 0o700))
+					return paircontrol.CreateV1(dir, r.id, paircontrol.NewInstallationProofV1{Identity: r.id})
+				})
+			})
+			w.contradicted("selector record", consensus.OrdinaryPairOutcomeV1{})
+			w.unused()
+			w.disposed()
+		})
+	}
 	for name, change := range map[string]func(*policycontrol.View){
 		"identity":         func(v *policycontrol.View) { v.Identity.InstallationID[0]++ },
 		"sequence":         func(v *policycontrol.View) { v.Sequence++ },
@@ -496,11 +687,11 @@ func oiFirstStates(t *testing.T) {
 	} {
 		t.Run("policy "+name, func(t *testing.T) {
 			w := oiNew(t, mdbx.StorageProfilePrunedV1)
-			w.drive(func(r *ordinaryInstaller) {
+			w.drive(func(r *ordinaryInstaller) bool {
 				view := oiPolicy(t, r)
 				cxEqual(t, "unchanged View", r.initialPolicy(view, nil), true)
 				change(&view)
-				cxEqual(t, "changed View", r.initialPolicy(view, nil), false)
+				return r.initialPolicy(view, nil)
 			})
 			w.contradicted("policy view", consensus.OrdinaryPairOutcomeV1{})
 			w.unused()
@@ -509,9 +700,9 @@ func oiFirstStates(t *testing.T) {
 	}
 	unread := errors.New("unread View")
 	w := oiNew(t, mdbx.StorageProfilePrunedV1)
-	w.drive(func(r *ordinaryInstaller) {
+	w.drive(func(r *ordinaryInstaller) bool {
 		oiPolicy(t, r)
-		cxEqual(t, "unread View", r.initialPolicy(policycontrol.View{}, unread), false)
+		return r.initialPolicy(policycontrol.View{}, unread)
 	})
 	w.refused("policy view", "", unread, consensus.OrdinaryPairOutcomeV1{})
 }
@@ -549,9 +740,10 @@ func oiConstructorFailures(t *testing.T) {
 	t.Run("policy", func(t *testing.T) {
 		failure := oiLeaves("", "", "failed release")
 		w := oiNew(t, mdbx.StorageProfilePrunedV1)
-		w.drive(func(r *ordinaryInstaller) {
-			cxEqual(t, "policy", r.kept("policy", r.host.openPolicy(func() (*policycontrol.Store, error) { return nil, failure }), true), false)
+		w.drive(func(r *ordinaryInstaller) bool {
+			kept := r.kept("policy", r.host.openPolicy(func() (*policycontrol.Store, error) { return nil, failure }), true)
 			cxEqual(t, "registered Stores", len(r.host.stores), 0)
+			return kept
 		})
 		w.refused("policy", "", failure, consensus.OrdinaryPairOutcomeV1{})
 		w.disposed()
@@ -563,7 +755,7 @@ func oiConstructorFailures(t *testing.T) {
 		t.Run("selector "+c.code, func(t *testing.T) {
 			w := oiNew(t, mdbx.StorageProfilePrunedV1)
 			failure, calls := oiLeaves("create", c.code, c.leaves...), 0
-			w.drive(func(r *ordinaryInstaller) {
+			w.drive(func(r *ordinaryInstaller) bool {
 				oiPolicy(t, r)
 				opened := r.openSelector("selector", &r.original, first(r), func(dir string, id paircontrol.IdentityV1) (*paircontrol.Store, error) {
 					calls++
@@ -579,6 +771,7 @@ func oiConstructorFailures(t *testing.T) {
 					return nil, failure
 				})
 				cxEqual(t, "opened, calls, holder and registered Stores", []any{opened, calls, r.original == nil, len(r.host.stores)}, []any{false, 1, true, 1})
+				return opened
 			})
 			w.refused("selector", "", failure, consensus.OrdinaryPairOutcomeV1{})
 			oiSameLeaves(t, w.out.Err, "create", c.code, len(c.leaves))
@@ -592,9 +785,9 @@ func oiConstructorFailures(t *testing.T) {
 		create, closed := errors.New("create"), &mdbx.EngineError{Class: mdbx.EngineIO, Operation: "close", Code: 5}
 		failure := errors.Join(create, closed)
 		w := oiNew(t, mdbx.StorageProfilePrunedV1)
-		w.drive(func(r *ordinaryInstaller) {
+		w.drive(func(r *ordinaryInstaller) bool {
 			oiPolicy(t, r)
-			cxEqual(t, "database", r.kept("database", openOrdinaryBasisStore(r.host, &r.host.selected, func() (*mdbx.Store, error) { return nil, failure }), true), false)
+			return r.kept("database", openOrdinaryBasisStore(r.host, &r.host.selected, func() (*mdbx.Store, error) { return nil, failure }), true)
 		})
 		w.refused("database", "", failure, consensus.OrdinaryPairOutcomeV1{})
 		w.disposed()
@@ -609,8 +802,7 @@ func oiReopenFailures(t *testing.T) {
 			failure, calls := oiLeaves("open", code, "read", "close", "release"), 0
 			empty := t.TempDir()
 			journalHeaderMust(t, os.Chmod(empty, 0o700))
-			w.settles(func(r *ordinaryInstaller) {
-				oiSteps(t.Context(), r, func(step string) bool { return step != "reopen" })
+			w.at = map[string]oiHook{"reopen": func(r *ordinaryInstaller, _ func() bool) bool {
 				opened := r.openSelector("reopen", &r.selector, paircontrol.RecordV1{Identity: r.id}, func(_ string, id paircontrol.IdentityV1) (*paircontrol.Store, error) {
 					calls++
 					if code == "missing" {
@@ -621,17 +813,43 @@ func oiReopenFailures(t *testing.T) {
 					return nil, failure
 				})
 				cxEqual(t, "opened, calls, holder and registered Stores", []any{opened, calls, r.selector == nil, len(r.host.stores)}, []any{false, 1, true, 2})
-			})
+				return opened
+			}}
+			w.runs()
 			w.refused("reopen", "", failure, oiAccepted)
 			oiSameLeaves(t, w.out.Err, "open", code, map[string]int{"unreadable": 3}[code])
 			cxEqual(t, "missing file", errors.Is(w.out.Err, fs.ErrNotExist), code == "missing")
 			cxEqual(t, "selection", *w.out.Selection, paircontrol.ResultV1{Truth: paircontrol.NEWV1, Sequence: 1})
+			w.entered("inspect", "select", "close", "reopen")
 			w.disposed()
 		})
 	}
+	t.Run("closed fresh Store", func(t *testing.T) { // Its observation fails after both clean commits.
+		w := oiNew(t, mdbx.StorageProfilePrunedV1)
+		w.at = map[string]oiHook{"reopen": func(r *ordinaryInstaller, _ func() bool) bool {
+			want := paircontrol.RecordV1{Identity: r.id, Sequence: 1, Selector: 2, Selected: &r.binding}
+			return r.openSelector("reopen", &r.selector, want, func(dir string, id paircontrol.IdentityV1) (*paircontrol.Store, error) {
+				store, err := paircontrol.OpenV1(dir, id)
+				journalHeaderMust(t, errors.Join(err, store.CloseV1()))
+				return store, nil
+			})
+		}}
+		w.runs()
+		oiSameLeaves(t, w.out.Err, "observe", "closed", 0)
+		w.refused("reopen record", "", w.out.Err, oiAccepted)
+		cxEqual(t, "selection", *w.out.Selection, paircontrol.ResultV1{Truth: paircontrol.NEWV1, Sequence: 1})
+		w.entered("inspect", "select", "close", "reopen")
+		w.disposed()
+	})
 }
 
-// oiStaticRefusals reaches the static order through the prepared owners. No operation is opened.
+// entered requires exactly the listed later steps in this order.
+func (w *oiWorld) entered(steps ...string) {
+	w.t.Helper()
+	cxEqual(w.t, "entered later steps", w.reached, steps)
+}
+
+// oiStaticRefusals reaches the static order through the prepared owners, with refused reservations and once with a closed Store.
 func oiStaticRefusals(t *testing.T) {
 	static := consensus.OrdinaryPairOutcomeV1{Truth: mdbx.CommitTruthOld, Index: -1, Result: oiInvariant}
 	for _, c := range []struct {
@@ -649,6 +867,7 @@ func oiStaticRefusals(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w := oiNew(t, mdbx.StorageProfilePrunedV1)
+			w.in.Reservations = oiRefusing(t)
 			c.change(&w.in)
 			w.install(t.Context())
 			if w.installed != nil || w.out.Step != "pair" || w.out.Result != oiInvariant || w.out.Err == nil || w.out.Err.Error() != c.message {
@@ -658,20 +877,33 @@ func oiStaticRefusals(t *testing.T) {
 			w.out.Pair.Err = nil
 			cxEqual(t, "native result", w.out.Pair, static)
 			w.unused()
-			obSame(t, "cleanup", w.out.Cleanup, nil)
-			w.again()
+			w.disposed()
+		})
+		t.Run(c.name+" on a closed Store", func(t *testing.T) {
+			w := oiNew(t, mdbx.StorageProfilePrunedV1)
+			w.in.Reservations = oiRefusing(t)
+			c.change(&w.in)
+			w.drive(func(r *ordinaryInstaller) bool {
+				cxEqual(t, "preparation", r.prepare(), true)
+				journalHeaderMust(t, r.host.selected.Close())
+				return r.dispatch(t.Context())
+			})
+			if w.out.Err == nil || w.out.Err.Error() != c.message {
+				t.Fatalf("error %v, want %q", w.out.Err, c.message)
+			}
+			w.refused("pair", oiInvariant, w.out.Err, static)
 		})
 	}
 	t.Run("absent header owner", func(t *testing.T) {
 		w := oiNew(t, mdbx.StorageProfilePrunedV1)
-		w.drive(func(r *ordinaryInstaller) {
+		w.drive(func(r *ordinaryInstaller) bool {
 			headers := r.host.headers
 			if !r.prepare() {
 				t.Fatalf("preparation: %+v", r.out)
 			}
 			r.host.headers = nil
 			defer func() { r.host.headers = headers }()
-			cxEqual(t, "dispatch", r.dispatch(), false)
+			return r.dispatch(t.Context())
 		})
 		w.contradicted("pair", static)
 	})
@@ -682,14 +914,26 @@ func oiStaticRefusals(t *testing.T) {
 		want := consensus.OrdinaryPairOutcomeV1{Truth: mdbx.CommitTruthOld, Index: -1, Route: consensus.OrdinaryPairReplayRouteV1}
 		cxEqual(t, "outcome", w.out, OrdinaryInstallationOutcomeV1{Step: "pair", Pair: want})
 		w.unused()
+		w.disposed()
 	})
+}
+
+// oiRefusing is a reservation owner that refuses each charge for its capacity.
+func oiRefusing(t *testing.T) *mdbx.OperationReservationOwner {
+	t.Helper()
+	owner, err := mdbx.NewOperationReservationOwner(0)
+	journalHeaderMust(t, err)
+	if refused := owner.WithReservation(1, obNothing); !mdbx.IsOperationReservationCapacity(refused) {
+		t.Fatalf("charge without capacity: %v", refused)
+	}
+	return owner
 }
 
 // oiEstablishmentInput compares the input of the establishment with the original observation and its producer.
 func oiEstablishmentInput(t *testing.T) {
 	h := initSet()
 	w := oiNew(t, mdbx.StorageProfilePrunedV1, h.root, h.child)
-	w.drive(func(r *ordinaryInstaller) {
+	w.drive(func(r *ordinaryInstaller) bool {
 		w.prepared(r)
 		in := r.initialHeaders()
 		if in.observation == nil || in.protection == nil {
@@ -704,7 +948,7 @@ func oiEstablishmentInput(t *testing.T) {
 		cxEqual(t, "advance while protected", w.source.advance(nil), false)
 		r.release()
 		cxEqual(t, "advance after the release", w.source.advance(nil), true)
-		r.kept("interrupted", errors.New("interrupted"), true)
+		return false
 	})
 }
 
@@ -741,14 +985,39 @@ func oiRefusedHeaders(t *testing.T) {
 		{"no publication", none, func(w *oiWorld) { w.in.Genesis.Published = nil }, decision(2, 0, nil), "", oiRecovery, "", [4]int{1, 1}},
 		{"substitute publication", none, oiSubstitute, decision(4, 0, nil), "genesis chain_id mismatch", oiInvariant, "", [4]int{1, 1}},
 		{"no protection", none, func(w *oiWorld) { w.source.bare = true }, decision(2, 0, nil), "", oiRecovery, "", [4]int{1}},
-		{"detached protection", none, func(w *oiWorld) { w.source.detached = true }, decision(4, 0, nil), "", oiInvariant, "", [4]int{1}},
+		{"protected later read", none, func(w *oiWorld) { w.source.other = w.source.observe(); w.source.other.Revision++ }, decision(4, 0, nil), "", oiInvariant, "", [4]int{1}},
+		{"protected equal copy", none, func(w *oiWorld) { w.source.other = w.source.observe() }, decision(4, 0, nil), "", oiInvariant, "", [4]int{1}},
+		{"last publication byte before a superseded set", none, func(w *oiWorld) {
+			w.in.Genesis.Published[297] ^= 1
+			cxEqual(w.t, "advance", w.source.advance(initRecords{initSet().child}), true)
+		}, decision(0, 0, nil), "published genesis context commitment mismatch", oiInvariant, "static", [4]int{}},
 		{"superseded empty set", none, func(w *oiWorld) { cxEqual(w.t, "advance", w.source.advance(initRecords{initSet().child}), true) }, decision(3, 0, nil), "", oiStale, "", [4]int{1, 1}},
 		{"stale with an error", none, answer(false, wrapped), decision(3, 0, wrapped), "", oiStale, "", [4]int{1, 1}},
 		{"current with an error", none, answer(true, wrapped), decision(2, 0, wrapped), "", oiRecovery, "", [4]int{1, 1}},
 		{"inventory allowance", root, func(w *oiWorld) { w.in.Candidates.MaxSnapshotBytes = 179 }, decision(0, 0, nil), "", oiCapacity, "", [4]int{1, 1, 1}},
 	} {
-		t.Run(c.name, func(t *testing.T) { oiRefusedSet(t, mdbx.StorageProfilePrunedV1, c) })
+		t.Run(c.name, func(t *testing.T) {
+			if c.route == "static" {
+				w := oiNew(t, mdbx.StorageProfilePrunedV1)
+				c.change(w)
+				w.install(t.Context())
+				if w.installed != nil || w.out.Err == nil || w.out.Err.Error() != c.message || w.out.Result != c.result {
+					t.Fatalf("static refusal: %+v", w.out)
+				}
+				w.unused()
+				w.disposed()
+				return
+			}
+			oiRefusedSet(t, mdbx.StorageProfilePrunedV1, c)
+		})
 	}
+	w := oiNew(t, mdbx.StorageProfilePrunedV1, initSet().root)
+	w.in.Candidates.MaxSnapshotBytes = 180
+	w.runs()
+	if w.installed == nil {
+		t.Fatalf("inventory of 180 bytes: %+v", w.out)
+	}
+	cxEqual(t, "inventory at its allowance", []any{w.source.first.Status, w.source.first.Version, w.source.first.Bytes}, []any{consensus.HeaderCandidateCompleteV1, uint64(2), uint64(180)})
 }
 
 // oiSubstitute replaces the publication by another one that commits to its own identity.
@@ -774,6 +1043,9 @@ func oiRefusedSet(t *testing.T, profile mdbx.StorageProfileV1, c oiHeaders) {
 		inv := r.host.headers.Inventory148V1(4096)
 		if !established && (inv.Status != consensus.HeaderCandidateIncompleteV1 || inv.Version != 1 || inv.Tips != nil || inv.Headers != nil) {
 			t.Fatalf("header owner after a refusal: %+v", inv)
+		}
+		if c.result == oiCapacity && established && (inv.Status != consensus.HeaderCandidateCapacityRefusedV1 || inv.Version != 2 || inv.Tips != nil || inv.Headers != nil) {
+			t.Fatalf("header owner above its allowance: %+v", inv)
 		}
 	}
 	w.runs()
@@ -867,6 +1139,45 @@ func oiHeaderOwnerStates(t *testing.T) {
 	}
 }
 
+// oiOtherInventories changes one part of the binding between the publication and its inventory. The real comparison refuses it
+// before the header guard.
+func oiOtherInventories(t *testing.T) {
+	owner := func(change func(*HeaderCandidateOwner148V1)) func(*oiWorld) {
+		return func(w *oiWorld) {
+			w.source.atInventory = func() {
+				headers := w.r.host.headers
+				headers.mu.Lock()
+				defer headers.mu.Unlock()
+				change(headers)
+			}
+		}
+	}
+	inventory := func(change func(*consensus.HeaderCandidateInventory148V1)) func(*oiWorld) {
+		return func(w *oiWorld) { w.source.alter = change }
+	}
+	for name, change := range map[string]func(*oiWorld){
+		"version": inventory(func(inv *consensus.HeaderCandidateInventory148V1) { inv.Version++ }),
+		"tip":     inventory(func(inv *consensus.HeaderCandidateInventory148V1) { inv.Tips[0][31]++ }),
+		"header":  inventory(func(inv *consensus.HeaderCandidateInventory148V1) { inv.Headers[0][147]++ }),
+		"no tip":  inventory(func(inv *consensus.HeaderCandidateInventory148V1) { inv.Tips, inv.Bytes = nil, 148 }),
+		"two headers": inventory(func(inv *consensus.HeaderCandidateInventory148V1) {
+			inv.Headers, inv.Bytes = append(inv.Headers, inv.Headers[0]), 328
+		}),
+		"source":      owner(func(o *HeaderCandidateOwner148V1) { o.source[0]++ }),
+		"incarnation": owner(func(o *HeaderCandidateOwner148V1) { o.incarnation++ }),
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := oiNew(t, mdbx.StorageProfilePrunedV1, initSet().root)
+			w.first = oiUntouched(t)
+			change(w)
+			w.runs()
+			w.refused("pair", oiInvariant, nil, oiOld(false, oiInvariant, ""))
+			cxEqual(t, "uses", [4]int{w.source.protects, w.source.calls, w.source.inventories, w.source.guards}, [4]int{1, 1, 1, 0})
+			w.disposed()
+		})
+	}
+}
+
 // oiAsked is a context that runs asked when the selection reads its state.
 type oiAsked struct {
 	context.Context
@@ -875,46 +1186,63 @@ type oiAsked struct {
 
 func (c oiAsked) Err() error { return c.asked() }
 
-// oiLaterSteps fails the later steps of the installation itself by a change of their owners before or during them.
+// oiLaterSteps fails one listed later step of an installation by a change right before it.
 func oiLaterSteps(t *testing.T) {
 	selected := &paircontrol.ResultV1{Truth: paircontrol.NEWV1, Sequence: 1}
+	mode := func(r *ordinaryInstaller) error { return os.Chmod(r.in.Root, 0o750) }
 	for _, c := range []struct {
 		name, step string
-		protect    func(root string)
-		ask        func(*ordinaryInstaller) error
+		change     func(*ordinaryInstaller) error
 		is         error
 		selection  *paircontrol.ResultV1
 	}{
-		{"root before the inspection", "inspect", func(root string) { journalHeaderMust(t, os.Chmod(root, 0o750)) }, nil, errOrdinaryBasisRoot, nil},
-		{"canceled selection", "select", nil, func(*ordinaryInstaller) error { return context.Canceled }, context.Canceled, &paircontrol.ResultV1{}},
-		{"unregistered selector", "close", nil, func(r *ordinaryInstaller) error {
+		{"root before the inspection", "inspect", mode, errOrdinaryBasisRoot, nil},
+		{"root before the selection", "select", mode, errOrdinaryBasisRoot, nil},
+		{"unregistered selector", "close", func(r *ordinaryInstaller) error {
 			r.host.stores = slices.DeleteFunc(r.host.stores, func(store io.Closer) bool { return store == io.Closer(r.original) })
 			return nil
 		}, errOrdinaryBasisBound, selected},
-		{"root before the reopening", "reopen", nil, func(r *ordinaryInstaller) error { return os.Chmod(r.in.Root, 0o750) }, errOrdinaryBasisRoot, selected},
+		{"root before the reopening", "reopen", mode, errOrdinaryBasisRoot, selected},
+		{"root before the transfer", "transfer", mode, errOrdinaryBasisRoot, selected},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w := oiNew(t, mdbx.StorageProfilePrunedV1)
-			if c.protect != nil {
-				w.source.atProtect = func() { c.protect(w.in.Root) }
-			}
-			w.ctx = oiAsked{t.Context(), func() error {
-				if c.ask == nil {
-					return nil
-				}
-				return c.ask(w.r)
+			w.at = map[string]oiHook{c.step: func(r *ordinaryInstaller, step func() bool) bool {
+				journalHeaderMust(t, c.change(r))
+				return step()
 			}}
 			w.runs()
 			if !errors.Is(w.out.Err, c.is) {
 				t.Fatalf("error %v, want %v", w.out.Err, c.is)
 			}
 			w.refused(c.step, "", w.out.Err, oiAccepted)
-			cxEqual(t, "selection and fresh selector", []any{w.out.Selection, w.r.selector == nil}, []any{c.selection, true})
+			cxEqual(t, "selection and fresh selector", []any{w.out.Selection, w.r.selector == nil}, []any{c.selection, c.step != "transfer"})
+			w.entered(oiLater[:slices.Index(oiLater, c.step)+1]...)
 			if c.step == "close" {
 				journalHeaderMust(t, w.r.original.Close())
 			}
+			journalHeaderMust(t, os.Chmod(w.in.Root, 0o700))
+			w.disposed()
 		})
 	}
+}
+
+// oiEndingContext lets the context of the installation itself end once the selection has read it, before the selection returns.
+func oiEndingContext(t *testing.T) {
+	w := oiNew(t, mdbx.StorageProfilePrunedV1)
+	reads := 0
+	ctx := oiAsked{t.Context(), func() error {
+		if reads++; reads > 1 {
+			return context.Canceled
+		}
+		return nil
+	}}
+	w.install(ctx)
+	if w.installed == nil || reads != 1 {
+		t.Fatalf("installation with an ended context: %+v, %d reads", w.out, reads)
+	}
+	obSame(t, "context after the installation", ctx.Err(), context.Canceled)
+	cxEqual(t, "selection", w.out.Selection, &paircontrol.ResultV1{Truth: paircontrol.NEWV1, Sequence: 1})
 }
 
 // oiSelectorBesideError returns a usable selector Store beside an error. The host keeps and closes exactly that Store.
@@ -922,7 +1250,7 @@ func oiSelectorBesideError(t *testing.T) {
 	w := oiNew(t, mdbx.StorageProfilePrunedV1)
 	failure := errors.New("late constructor error")
 	var store *paircontrol.Store
-	w.drive(func(r *ordinaryInstaller) {
+	w.drive(func(r *ordinaryInstaller) bool {
 		oiPolicy(t, r)
 		opened := r.openSelector("selector", &r.original, paircontrol.RecordV1{Identity: r.id, Selector: 1}, func(dir string, id paircontrol.IdentityV1) (*paircontrol.Store, error) {
 			journalHeaderMust(t, os.Mkdir(dir, 0o700))
@@ -934,6 +1262,7 @@ func oiSelectorBesideError(t *testing.T) {
 		if opened || r.original == nil || r.original.store != store || len(r.host.stores) != 2 {
 			t.Fatalf("custody of the selector: opened %t, holder %v, %d Stores", opened, r.original, len(r.host.stores))
 		}
+		return opened
 	})
 	w.refused("selector", "", failure, consensus.OrdinaryPairOutcomeV1{})
 	oiClosed(t, store)
@@ -982,10 +1311,10 @@ func oiChangedRoot(t *testing.T) {
 		})
 		t.Run(name+" before the operation", func(t *testing.T) {
 			w := oiNew(t, mdbx.StorageProfilePrunedV1)
-			w.drive(func(r *ordinaryInstaller) {
+			w.drive(func(r *ordinaryInstaller) bool {
 				cxEqual(t, "preparation", r.prepare(), true)
 				c.change(w.in.Root)
-				cxEqual(t, "dispatch", r.dispatch(), false)
+				return r.dispatch(t.Context())
 			})
 			if !errors.Is(w.out.Err, c.is) {
 				t.Fatalf("root error %v, want %v", w.out.Err, c.is)
@@ -1014,26 +1343,19 @@ func oiSelectionResults(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w := oiNew(t, mdbx.StorageProfilePrunedV1)
-			w.settles(func(r *ordinaryInstaller) {
-				oiSteps(t.Context(), r, func(step string) bool { return step != "select" })
-				if r.selectionKept(c.result, c.err) {
-					r.closeAndReopen()
-				}
-			})
+			w.at = map[string]oiHook{"select": func(r *ordinaryInstaller, _ func() bool) bool { return r.selectionKept(c.result, c.err) }}
+			w.runs()
 			if c.err == nil {
 				w.contradicted("select", oiAccepted)
 			} else {
 				w.refused("select", "", c.err, oiAccepted)
 			}
 			cxEqual(t, "selection", *w.out.Selection, c.result)
+			w.entered("inspect", "select")
 			w.unreopened()
 			w.disposed()
 		})
 	}
-}
-
-func (r *ordinaryInstaller) closeAndReopen() {
-	_ = r.kept("close", r.host.closeStore(r.original), true) && r.reopenSelector()
 }
 
 // unreopened requires that no fresh selector was opened and that the host closed the original one.
@@ -1055,61 +1377,60 @@ func oiClosed(t *testing.T, store *paircontrol.Store) {
 func oiCanceledSelection(t *testing.T) {
 	w := oiNew(t, mdbx.StorageProfilePrunedV1)
 	ctx, cancel := context.WithCancel(t.Context())
-	w.settles(func(r *ordinaryInstaller) {
-		oiSteps(ctx, r, func(step string) bool {
-			if step == "select" {
-				cancel()
-			}
-			return true
-		})
-	})
+	defer cancel()
+	w.ctx = ctx
+	w.at = map[string]oiHook{"select": func(_ *ordinaryInstaller, step func() bool) bool { cancel(); return step() }}
+	w.runs()
 	var control *paircontrol.ErrorV1
 	if !errors.As(w.out.Err, &control) || control.Operation != "select_first" || control.Code != "precommit" {
 		t.Fatalf("canceled selection: %v", w.out.Err)
 	}
 	obSame(t, "cause", control.Cause, ctx.Err())
 	w.refused("select", "", w.out.Err, oiAccepted)
+	w.entered("inspect", "select")
 	cxEqual(t, "selection", w.out.Selection, &paircontrol.ResultV1{})
 	w.unreopened()
 	w.disposed()
 }
 
-// oiRecordComparison changes one field of an equal record that has pointers of its own.
+// oiRecordComparison requires one other field than the selected record holds, at the reopening of a real selection. The equal
+// record, whose pair is another value in memory, passes last and completes the installation.
 func oiRecordComparison(t *testing.T) {
-	id := paircontrol.IdentityV1{Identity: policycontrol.Identity{InstallationID: [32]byte{0x11}, ChainID: [32]byte{1}, GenesisHash: [32]byte{2}, Profile: policycontrol.ProfileV1}, DatabaseRoot: "/root"}
-	record := func() paircontrol.RecordV1 {
-		return paircontrol.RecordV1{Identity: id, Sequence: 1, Selector: 2, Selected: &paircontrol.PairBindingV1{Database: paircontrol.DatabaseLocationV1{Form: 2, Location: "data", DatabaseID: obDatabase}, CurrentGeneration: 1, LagGeneration: 2, AuthoritySequence: 5}}
-	}
-	equal := &ordinaryInstaller{}
-	cxEqual(t, "equal record", []any{equal.recordKept("record", record(), record(), nil), equal.out.Step}, []any{true, ""})
-	for name, change := range map[string]func(*paircontrol.RecordV1){
-		"installation": func(r *paircontrol.RecordV1) { r.Identity.InstallationID[0]++ },
-		"root":         func(r *paircontrol.RecordV1) { r.Identity.DatabaseRoot = "/other" },
-		"sequence":     func(r *paircontrol.RecordV1) { r.Sequence++ },
-		"selector":     func(r *paircontrol.RecordV1) { r.Selector = 3 },
-		"no pair":      func(r *paircontrol.RecordV1) { r.Selected = nil },
-		"form":         func(r *paircontrol.RecordV1) { r.Selected.Database.Form = 1 },
-		"location":     func(r *paircontrol.RecordV1) { r.Selected.Database.Location = "date" },
-		"database":     func(r *paircontrol.RecordV1) { r.Selected.Database.DatabaseID[31]++ },
-		"current":      func(r *paircontrol.RecordV1) { r.Selected.CurrentGeneration++ },
-		"lag":          func(r *paircontrol.RecordV1) { r.Selected.LagGeneration++ },
-		"stamp":        func(r *paircontrol.RecordV1) { r.Selected.AuthoritySequence++ },
-		"intent":       func(r *paircontrol.RecordV1) { r.Intent = new(paircontrol.IntentV1) },
-		"retired":      func(r *paircontrol.RecordV1) { r.Retired = new(paircontrol.RetirementV1) },
-	} {
-		t.Run(name, func(t *testing.T) {
-			r, got := &ordinaryInstaller{}, record()
-			change(&got)
-			if r.recordKept("record", record(), got, nil) || r.out.Step != "record" || r.out.Result != oiInvariant || r.out.Err == nil {
-				t.Fatalf("changed record: %+v", r.out)
+	w := oiNew(t, mdbx.StorageProfilePrunedV1)
+	w.at = map[string]oiHook{"reopen": func(r *ordinaryInstaller, _ func() bool) bool {
+		store, err := paircontrol.OpenV1(filepath.Join(w.in.Root, "selector"), r.id)
+		journalHeaderMust(t, err)
+		compare := func(role **ordinaryInstallationControl, change func(*paircontrol.RecordV1)) bool {
+			pair := r.binding
+			want := paircontrol.RecordV1{Identity: r.id, Sequence: 1, Selector: 2, Selected: &pair}
+			change(&want)
+			return r.openSelector("reopen", role, want, func(string, paircontrol.IdentityV1) (*paircontrol.Store, error) { return store, nil })
+		}
+		for name, change := range map[string]func(*paircontrol.RecordV1){
+			"installation": func(r *paircontrol.RecordV1) { r.Identity.InstallationID[0]++ },
+			"root":         func(r *paircontrol.RecordV1) { r.Identity.DatabaseRoot = "/other" },
+			"sequence":     func(r *paircontrol.RecordV1) { r.Sequence++ },
+			"selector":     func(r *paircontrol.RecordV1) { r.Selector = 3 },
+			"no pair":      func(r *paircontrol.RecordV1) { r.Selected = nil },
+			"form":         func(r *paircontrol.RecordV1) { r.Selected.Database.Form = 1 },
+			"location":     func(r *paircontrol.RecordV1) { r.Selected.Database.Location = "date" },
+			"database":     func(r *paircontrol.RecordV1) { r.Selected.Database.DatabaseID[31]++ },
+			"current":      func(r *paircontrol.RecordV1) { r.Selected.CurrentGeneration++ },
+			"lag":          func(r *paircontrol.RecordV1) { r.Selected.LagGeneration++ },
+			"stamp":        func(r *paircontrol.RecordV1) { r.Selected.AuthoritySequence++ },
+			"intent":       func(r *paircontrol.RecordV1) { r.Intent = new(paircontrol.IntentV1) },
+			"retired":      func(r *paircontrol.RecordV1) { r.Retired = new(paircontrol.RetirementV1) },
+		} {
+			var role *ordinaryInstallationControl
+			if compare(&role, change) || r.out.Step != "reopen record" || r.out.Result != oiInvariant || r.out.Err == nil {
+				t.Errorf("record with another %s: %+v", name, r.out)
 			}
-		})
+			r.out.Step, r.out.Result, r.out.Err = "", "", nil
+		}
+		return compare(&r.selector, func(*paircontrol.RecordV1) {})
+	}}
+	w.runs()
+	if w.installed == nil {
+		t.Fatalf("equal record: %+v", w.out)
 	}
-	first := paircontrol.RecordV1{Identity: id, Selector: 1}
-	r, got := &ordinaryInstaller{}, record()
-	cxEqual(t, "pair in a first record", []any{r.recordKept("record", first, got, nil), r.out.Result}, []any{false, oiInvariant})
-	failure := errors.New("failed observation")
-	r = &ordinaryInstaller{}
-	cxEqual(t, "failed observation", r.recordKept("record", first, paircontrol.RecordV1{}, failure), false)
-	cxEqual(t, "failed observation outcome", r.out, OrdinaryInstallationOutcomeV1{Step: "record", Err: failure})
 }
