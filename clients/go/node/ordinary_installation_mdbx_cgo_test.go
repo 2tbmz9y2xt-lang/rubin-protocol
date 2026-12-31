@@ -513,8 +513,9 @@ func oiAlone(t *testing.T, name string, work func(*oiWorld)) string {
 // oiDirectoryModes installs under a umask that clears the search bit of the owner.
 func oiDirectoryModes(t *testing.T) {
 	root := oiAlone(t, "directory_modes", func(w *oiWorld) {
-		syscall.Umask(0o100)
+		old := syscall.Umask(0o100)
 		w.install(t.Context())
+		syscall.Umask(old)
 		if w.installed == nil {
 			t.Fatalf("not installed: %+v", w.out)
 		}
@@ -552,19 +553,20 @@ func oiRootError(t *testing.T, got, want, is error) {
 	}
 }
 
-// oiUnopenedRoot fails the open of the root right after its creation. On Linux no descriptor is free, which the earlier policy
-// check does not notice at its empty name. On Darwin that check would, so an entry inherited by the new directory denies its
-// listing there, which binds only an ordinary user.
+// oiUnopenedRoot fails the open of the created root: on Linux no descriptor is free, on Darwin an ordinary user may not list it.
 func oiUnopenedRoot(t *testing.T) {
 	root := oiAlone(t, "unopened_root", func(w *oiWorld) {
 		want := syscall.EACCES
 		if runtime.GOOS == "linux" {
+			r := &ordinaryInstaller{in: &w.in, release: func() {}}
+			cxEqual(t, "created root", r.createRoot(), true)
 			var limit syscall.Rlimit
 			journalHeaderMust(t, syscall.Getrlimit(syscall.RLIMIT_NOFILE, &limit))
 			journalHeaderMust(t, syscall.Setrlimit(syscall.RLIMIT_NOFILE, &syscall.Rlimit{Max: limit.Max}))
-			w.install(t.Context())
+			locked := r.lockRoot()
 			journalHeaderMust(t, syscall.Setrlimit(syscall.RLIMIT_NOFILE, &limit))
-			want = syscall.EMFILE
+			cxEqual(t, "locked root and host", []any{locked, r.host == nil}, []any{false, true})
+			w.out, want = r.out, syscall.EMFILE
 		} else {
 			journalHeaderMust(t, exec.CommandContext(t.Context(), "/bin/chmod", "+a", "everyone deny list,directory_inherit,only_inherit", filepath.Dir(w.in.Root)).Run())
 			w.install(t.Context())
@@ -1271,8 +1273,7 @@ func oiLaterSteps(t *testing.T) {
 	}
 }
 
-// oiEndingContext cancels the context of the installation itself when the selection has read it. The clean selection returns with
-// that canceled context, and what follows meets it.
+// oiEndingContext cancels the context of the installation itself once the selection has read it. What follows meets that end.
 func oiEndingContext(t *testing.T) {
 	w := oiNew(t, mdbx.StorageProfilePrunedV1)
 	reads, ended := 0, errors.New("ended")
