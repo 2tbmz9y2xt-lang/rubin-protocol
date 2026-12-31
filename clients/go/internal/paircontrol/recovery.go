@@ -40,7 +40,8 @@ func (s *Store) ObserveV1() (RecordV1, error) {
 	return v, nil
 }
 
-// RecoverV1 permits exactly one qualified read only after fully durable lost acknowledgement.
+// RecoverV1 permits exactly one qualified read of both files, without a write or sync, and only
+// after a fully durable lost acknowledgement.
 func (s *Store) RecoverV1() (ResultV1, error) {
 	if !s.mu.TryLock() {
 		return ResultV1{}, localV1("recover", "busy", nil)
@@ -57,31 +58,46 @@ func (s *Store) RecoverV1() (ResultV1, error) {
 		return p.result, localV1("recover", "unresolved", p.err)
 	}
 	p.ackRead = false
-	b, failure := s.readV1("recover")
+	a, failure := s.recoverLeafV1(workingV1)
+	b, second := s.recoverLeafV1(backupV1)
+	if failure == nil {
+		failure = second
+	}
 	if failure != nil {
 		p.err = localV1("recover", failure.Code, errors.Join(p.err, failure.Cause))
 		return p.result, p.err
 	}
-	return s.classifyRecoverV1(p, b)
+	return s.classifyRecoverV1(p, &a, &b)
 }
 
-// classifyRecoverV1 evaluates both complete predicates and retains a terminal latch.
-func (s *Store) classifyRecoverV1(p *blockedV1, b []byte) (ResultV1, error) {
-	v, err := decodeV1(b)
-	if err != nil {
-		p.err = localV1("recover", "integrity", errors.Join(p.err, err))
-		return p.result, p.err
+// recoverLeafV1 reads one file and refuses it unless it holds a decoded record.
+func (s *Store) recoverLeafV1(name string) (leafV1, *ErrorV1) {
+	l, err := s.readLeafV1(name)
+	switch {
+	case err != nil:
+		return l, localV1("recover", "unreadable", err)
+	case l.absent != nil:
+		return l, localV1("recover", "missing", l.absent)
+	case l.malformed || !l.holdsV1():
+		return l, localV1("recover", "integrity", errShapeV1)
 	}
-	oldEqual := bytes.Equal(b, p.old)
-	newEqual := bytes.Equal(b, p.next)
+	return l, nil
+}
+
+// classifyRecoverV1 compares both record images with the old and then with the new one, without
+// their physical generations, and retains a terminal latch.
+func (s *Store) classifyRecoverV1(p *blockedV1, a, b *leafV1) (ResultV1, error) {
 	code := "unresolved"
-	if oldEqual {
-		p.result, code = ResultV1{OLDV1, v.Sequence, true}, "postcommit_old"
-	} else if newEqual {
-		p.result, code = ResultV1{NEWV1, v.Sequence, true}, "postcommit_new"
+	if bytes.Equal(a.image, b.image) {
+		switch {
+		case bytes.Equal(a.image, p.old):
+			p.result, code = ResultV1{OLDV1, a.record.Sequence, true}, "postcommit_old"
+		case bytes.Equal(a.image, p.next):
+			p.result, code = ResultV1{NEWV1, a.record.Sequence, true}, "postcommit_new"
+		}
 	}
-	if oldEqual || newEqual {
-		s.record, s.image = v, b
+	if code != "unresolved" {
+		s.record, s.image = a.record, a.image
 	}
 	return p.result, localV1("recover", code, p.err)
 }

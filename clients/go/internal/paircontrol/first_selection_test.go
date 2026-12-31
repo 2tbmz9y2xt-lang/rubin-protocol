@@ -5,9 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
-	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -161,45 +159,29 @@ func wantEvents(t *testing.T, o *observedFS, want int) {
 	}
 }
 
-func wantLeaf(t *testing.T, dir, leaf string, present bool) {
-	t.Helper()
-	_, err := os.Lstat(filepath.Join(dir, leaf))
-	if present {
-		require(t, err)
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("unexpected leaf %s: %v", leaf, err)
-	}
-}
-
-// wantControlEffects compares acknowledgements and opens of the control file so far.
+// wantControlEffects compares acknowledgements and opens of both control files for reading so far.
 func wantControlEffects(t *testing.T, o *observedFS, acks, opens int) {
 	t.Helper()
-	if o.count("ack") != acks || o.count("open:outer-control") != opens {
-		t.Fatalf("control effects: %d acknowledgements, %d opens; want %d, %d", o.count("ack"), o.count("open:outer-control"), acks, opens)
+	if o.count("ack") != acks || o.count("open:A") != opens || o.count("open:B") != opens {
+		t.Fatalf("control effects: %d acknowledgements, %d and %d opens; want %d, %d", o.count("ack"), o.count("open:A"), o.count("open:B"), acks, opens)
 	}
 }
 
-// wantRenames compares the renames so far and requires no link.
-func wantRenames(t *testing.T, o *observedFS, want int) {
+// wantWrites compares the write calls on the working file and on the backup file so far.
+func wantWrites(t *testing.T, o *observedFS, working, backup int) {
 	t.Helper()
-	if o.count("rename") != want || o.count("link") != 0 {
-		t.Fatalf("publication attempts: %d renames, %d links; want %d, 0", o.count("rename"), o.count("link"), want)
+	if o.count("write:A") != working || o.count("write:B") != backup {
+		t.Fatalf("write calls: %d and %d, want %d and %d", o.count("write:A"), o.count("write:B"), working, backup)
 	}
 }
 
+// wantOnePublication requires one complete acknowledged pass over both files and no further call.
 func wantOnePublication(t *testing.T, o *observedFS, dir string) {
 	t.Helper()
-	for event, want := range map[string]int{
-		"open:outer-control.pending": 1, "open:outer-control.scratch": 1,
-		"rename": 1, "ack": 1, "link": 0, "open:outer-control": 0,
-	} {
-		if o.count(event) != want {
-			t.Fatalf("%s: got %d want %d", event, o.count(event), want)
-		}
-	}
+	wantSteps(t, o, writeA, writeB, "ack")
+	wantWrites(t, o, 1, 1)
 	wantConsumed(t, o)
-	wantLeaf(t, dir, "outer-control.pending", false)
-	wantLeaf(t, dir, "outer-control.scratch", false)
+	wantNames(t, dir, leafA, leafB)
 }
 
 // wantReopened closes the owner and returns the strictly reopened one with the exact record.
@@ -314,7 +296,7 @@ func testFirstPublication(t *testing.T) {
 			if !reflect.DeepEqual(got, want) {
 				t.Fatal("selection aliases the supplied or returned pair")
 			}
-			if !bytes.Equal(diskBytes(t, dir), fixtureBytes(want)) {
+			if !bytes.Equal(diskImage(t, dir), fixtureBytes(want)) {
 				t.Fatal("durable selection bytes differ")
 			}
 			wantOnePublication(t, o, dir)
@@ -567,7 +549,7 @@ func testFirstClosedAdmission(t *testing.T) {
 	wantShapeFirst(t, s)
 	wantClosed(t, s)
 	wantEvents(t, o, n)
-	if !bytes.Equal(diskBytes(t, dir), fixtureBytes(unselected(controlledIdentity()))) {
+	if !bytes.Equal(diskImage(t, dir), fixtureBytes(unselected(controlledIdentity()))) {
 		t.Fatal("closed refusal changed durable bytes")
 	}
 }
@@ -575,10 +557,12 @@ func testFirstClosedAdmission(t *testing.T) {
 // testFirstClosedLatchedAdmission closes an owner that is also latched and no longer at zero.
 func testFirstClosedLatchedAdmission(t *testing.T) {
 	s, o, _ := created(t, controlledIdentity())
-	cause := errors.New("directory close")
-	o.add(faultAt{"close:dir", 2, cause, false})
+	cause := errors.New("backup close")
+	o.add(faultAt{"finish:B", 1, cause, false})
 	r, err := selectInitial(s)
-	wantCauses(t, wantDirect(t, r, err, "postcommit_new", ResultV1{2, 1, true}), cause)
+	e := wantDirect(t, r, err, "postcommit_new", ResultV1{2, 1, true})
+	wantCauses(t, e, cause)
+	checkBlockedNext(t, s, o, e, r, unselected(controlledIdentity()), firstSelected(controlledIdentity(), initialPair()))
 	require(t, s.CloseV1())
 	n := len(o.events)
 	release := holdMutex(t, s)
@@ -591,20 +575,20 @@ func testFirstClosedLatchedAdmission(t *testing.T) {
 }
 
 // testFirstBlockedByDamage retains the complete result of another mutator that failed before or
-// after its publication.
+// after its last sync.
 func testFirstBlockedByDamage(t *testing.T) {
-	write, scratch, dir := errors.New("damage scratch write"), errors.New("damage scratch close"), errors.New("damage directory close")
+	write, working, backup := errors.New("damage write"), errors.New("damage working close"), errors.New("damage backup close")
 	for _, row := range []struct {
 		name, code string
 		result     ResultV1
 		faults     []faultAt
 		causes     []error
 	}{
-		{"published", "postcommit_new", ResultV1{2, 2, true}, []faultAt{{"close:dir", 2, dir, false}}, []error{dir}},
-		{"unpublished", "precommit", ResultV1{1, 1, true}, []faultAt{
-			{"write:outer-control.scratch", 1, write, false},
-			{"close:outer-control.scratch", 1, scratch, false},
-		}, []error{write, scratch}},
+		{"published", "postcommit_new", ResultV1{2, 2, true}, []faultAt{{"finish:B", 1, backup, false}}, []error{backup}},
+		{"interrupted", "unresolved", ResultV1{3, 0, true}, []faultAt{
+			{"write:A", 1, write, false},
+			{"finish:A", 1, working, false},
+		}, []error{write, working}},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			s, o, _ := created(t, controlledIdentity())
@@ -849,21 +833,21 @@ func testFirstCleanWriteFailure(t *testing.T) {
 	for _, next := range []string{"retry", "reopen"} {
 		t.Run(next, func(t *testing.T) {
 			s, o, dir := created(t, controlledIdentity())
-			cause := errors.New("scratch write")
-			o.add(faultAt{"write:outer-control.scratch", 1, cause, false})
+			cause := errors.New("working open")
+			o.add(faultAt{"modify:A", 1, cause, false})
 			r, err := selectInitial(s)
 			wantCauses(t, wantDirect(t, r, err, "precommit", ResultV1{1, 0, false}), cause)
 			wantControlEffects(t, o, 0, 0)
-			wantRenames(t, o, 0)
+			wantWrites(t, o, 0, 0)
 			owner, second := s, o
 			if next == "retry" {
 				wantRecord(t, s, unselected(controlledIdentity()))
 			} else {
+				wantFiles(t, dir, recordFile(1, unselected(controlledIdentity())), recordFile(1, unselected(controlledIdentity())))
 				owner = wantReopened(t, s, dir, unselected(controlledIdentity()))
 				second = installFaults(t, owner)
 			}
 			wantConsumed(t, o)
-			wantLeaf(t, dir, "outer-control.pending", false)
 			o.faults = nil
 			o.resetCounts()
 			r, err = selectInitial(owner)
@@ -876,59 +860,30 @@ func testFirstCleanWriteFailure(t *testing.T) {
 	}
 }
 
-// latchedRow arms one failure and returns its expected ordered leaves after the call.
+// latchedRow gives the ordered faults of one selection, its write calls on both files, the files
+// that it leaves and the generation and record of the next open.
 type latchedRow struct {
-	name, code string
-	result     ResultV1
-	published  bool
-	renames    int
-	arm        func(*Store, *observedFS) func() []error
-}
-
-func armFaults(faults ...faultAt) func(*Store, *observedFS) func() []error {
-	return func(_ *Store, o *observedFS) func() []error {
-		var causes []error
-		for _, f := range faults {
-			o.add(f)
-			causes = append(causes, f.err)
-		}
-		return func() []error { return causes }
-	}
-}
-
-// armReportedRename publishes through the recorded rename before reporting the error.
-func armReportedRename(cause error) func(*Store, *observedFS) func() []error {
-	return func(s *Store, _ *observedFS) func() []error {
-		causes := []error{cause}
-		rename, remove := s.ops.rename, s.ops.remove
-		s.ops.rename = func(from, to string) error {
-			if err := rename(from, to); err != nil {
-				return err
-			}
-			return cause
-		}
-		s.ops.remove = func(path string) error {
-			err := remove(path)
-			if err != nil {
-				causes = append(causes, err)
-			}
-			return err
-		}
-		return func() []error { return causes }
-	}
+	name, code      string
+	result          ResultV1
+	faults          []faultAt
+	working, backup int
+	a, b            []byte
+	generation      uint64
+	reopen          RecordV1
 }
 
 func latchedRows() []latchedRow {
-	before, after := fmt.Errorf("before rename: %w", syscall.EIO), fmt.Errorf("after rename: %w", syscall.EIO)
+	none, chosen := unselected(controlledIdentity()), firstSelected(controlledIdentity(), initialPair())
+	first, second, unknown := recordFile(1, none), recordFile(2, chosen), ResultV1{3, 0, true}
+	write, sync := fmt.Errorf("write: %w", syscall.EIO), fmt.Errorf("sync: %w", syscall.EIO)
 	return []latchedRow{
-		{"write_and_scratch_close", "precommit", ResultV1{1, 0, true}, false, 0, armFaults(
-			faultAt{"write:outer-control.scratch", 1, errors.New("scratch write"), false},
-			faultAt{"close:outer-control.scratch", 1, errors.New("scratch close"), false})},
-		{"publication_directory_close", "postcommit_new", ResultV1{2, 1, true}, true, 1, armFaults(
-			faultAt{"close:dir", 2, errors.New("directory close"), false})},
-		{"rename_eio_before_effect", "unresolved", ResultV1{3, 0, true}, false, 1, armFaults(
-			faultAt{"rename", 1, before, false})},
-		{"rename_eio_after_effect", "unresolved", ResultV1{3, 0, true}, true, 1, armReportedRename(after)},
+		{"write_and_working_close", "unresolved", unknown, []faultAt{
+			{"write:A", 1, errors.New("working write"), false},
+			{"finish:A", 1, errors.New("working close"), false},
+		}, 1, 0, first, first, 1, none},
+		{"backup_close", "postcommit_new", ResultV1{2, 1, true}, []faultAt{{"finish:B", 1, errors.New("backup close"), false}}, 1, 1, second, second, 2, chosen},
+		{"write_eio", "unresolved", unknown, []faultAt{{"write:A", 1, write, false}}, 1, 0, first, first, 1, none},
+		{"sync_eio", "unresolved", unknown, []faultAt{{"sync:A", 1, sync, false}}, 1, 0, second, first, 2, chosen},
 	}
 }
 
@@ -941,18 +896,17 @@ func testFirstLatched(t *testing.T) {
 }
 
 func checkFirstLatched(t *testing.T, row latchedRow, next string) {
-	t.Helper()
 	none, chosen := unselected(controlledIdentity()), firstSelected(controlledIdentity(), initialPair())
 	s, o, dir := created(t, controlledIdentity())
-	causes := row.arm(s, o)
+	var want []error
+	for _, f := range row.faults {
+		o.add(f)
+		want = append(want, f.err)
+	}
 	r, err := selectInitial(s)
 	e := wantDirect(t, r, err, row.code, row.result)
-	want := causes()
 	wantCauses(t, e, want...)
-	wantRenames(t, o, row.renames)
-	if row.name == "rename_eio_after_effect" {
-		wantScratchAbsent(t, want, s.dir)
-	}
+	wantWrites(t, o, row.working, row.backup)
 	n, direct := len(o.events), e.Cause
 	if next == "select" {
 		r, err = selectInitial(s)
@@ -963,37 +917,14 @@ func checkFirstLatched(t *testing.T, row latchedRow, next string) {
 	checkBlockedNext(t, s, o, e, row.result, none, chosen)
 	wantRetained(t, e, "select_first", row.code, direct, want...)
 	wantDirectoryBusy(t, s)
-	if o.count("ack") != 0 || o.count("open:outer-control") != 0 {
-		t.Fatal("latched selection acknowledged or read back control")
-	}
+	wantControlEffects(t, o, 0, 0)
 	wantConsumed(t, o)
-	wantLeaf(t, dir, "outer-control.pending", true)
-	durable := none
-	if row.published {
-		durable = chosen
-	}
-	if !bytes.Equal(diskBytes(t, dir), fixtureBytes(durable)) {
-		t.Fatal("durable image differs from the actual rename effect")
-	}
+	wantFiles(t, dir, row.a, row.b)
 	require(t, s.CloseV1())
-	fresh, err := OpenV1(dir, controlledIdentity())
-	_ = wantNoStore(t, fresh, err, "unresolved")
+	wantNextOpen(t, dir, row.reopen, row.generation)
 }
 
-// wantScratchAbsent requires the cleanup path error left by an already renamed scratch in the
-// directory of the store.
-func wantScratchAbsent(t *testing.T, causes []error, dir string) {
-	t.Helper()
-	if len(causes) != 2 {
-		t.Fatalf("rename and cleanup causes: %v", causes)
-	}
-	var e *fs.PathError
-	if !errors.As(causes[1], &e) || e.Op != "remove" || e.Path != filepath.Join(dir, "outer-control.scratch") || !errors.Is(e, syscall.ENOENT) {
-		t.Fatalf("scratch cleanup cause: %T %v", causes[1], causes[1])
-	}
-}
-
-// loseAcknowledgement completes publication and cleanup before losing only the acknowledgement.
+// loseAcknowledgement completes the pass over both files before losing only the acknowledgement.
 // It returns the selection failure and the injected cause.
 func loseAcknowledgement(t *testing.T) (*Store, *observedFS, string, *ErrorV1, error) {
 	t.Helper()
@@ -1039,13 +970,15 @@ func checkFirstRecovery(t *testing.T, readable bool) {
 	chosen := firstSelected(controlledIdentity(), initialPair())
 	s, o, dir, original, lost := loseAcknowledgement(t)
 	wantObserved(t, s, RecordV1{}, original)
-	wantOnePublication(t, o, dir)
-	code, result, record := "postcommit_new", ResultV1{2, 1, true}, chosen
+	wantSteps(t, o, writeA, writeB, "ack")
+	wantWrites(t, o, 1, 1)
+	code, result, record, reads := "postcommit_new", ResultV1{2, 1, true}, chosen, readA
 	refused := errors.New("control open refused")
 	if !readable {
-		o.add(faultAt{"open:outer-control", 1, refused, false})
-		code, result, record = "unreadable", ResultV1{3, 0, true}, RecordV1{}
+		o.add(faultAt{"open:A", 1, refused, false})
+		code, result, record, reads = "unreadable", ResultV1{3, 0, true}, RecordV1{}, "open:A"
 	}
+	before := len(o.events)
 	r, err := s.RecoverV1()
 	e := wantLocal(t, r, err, "recover", code, result)
 	retained, direct := original, lost
@@ -1057,9 +990,7 @@ func checkFirstRecovery(t *testing.T, readable bool) {
 		wantCauses(t, e, original, refused)
 		retained, direct = e, e.Cause
 	}
-	if o.count("open:outer-control") != 1 {
-		t.Fatalf("recovery control reads: %d", o.count("open:outer-control"))
-	}
+	wantStepsFrom(t, o, before, reads, readB)
 	n := len(o.events)
 	wantObserved(t, s, record, retained)
 	r, err = s.RecoverV1()
@@ -1080,6 +1011,8 @@ func checkFirstRecovery(t *testing.T, readable bool) {
 	}
 	wantEvents(t, o, n)
 	wantConsumed(t, o)
+	wantNames(t, dir, leafA, leafB)
+	wantFiles(t, dir, recordFile(2, chosen), recordFile(2, chosen))
 	wantReopened(t, s, dir, chosen)
 }
 
@@ -1119,10 +1052,12 @@ func testFirstRecoveryAfterRefusal(t *testing.T) {
 			wantEvents(t, o, n)
 			r, err = s.RecoverV1()
 			e := wantLocal(t, r, err, "recover", "postcommit_new", ResultV1{2, 1, true})
-			if !sameError(e.Cause, original) || o.count("open:outer-control") != 1 {
-				t.Fatalf("recovery after refusal: cause %v, control reads %d", e.Cause, o.count("open:outer-control"))
+			if !sameError(e.Cause, original) {
+				t.Fatalf("recovery after refusal: cause %v", e.Cause)
 			}
+			wantStepsFrom(t, o, n, readA, readB)
 			wantObserved(t, s, chosen, original)
+			wantFiles(t, dir, recordFile(2, chosen), recordFile(2, chosen))
 			wantReopened(t, s, dir, chosen)
 		})
 	}
@@ -1130,7 +1065,7 @@ func testFirstRecoveryAfterRefusal(t *testing.T) {
 
 func testFirstContention(t *testing.T) {
 	s, o, dir := created(t, controlledIdentity())
-	o.block = "write:outer-control.scratch"
+	o.block = "write:A"
 	o.entered, o.resume = make(chan struct{}), make(chan struct{})
 	resume := sync.OnceFunc(func() { close(o.resume) })
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1175,7 +1110,7 @@ type lockProbe struct {
 }
 
 // testFirstDirectoryLock opens the directory independently and observes the selecting store at the
-// scratch write, at the acknowledgement and after the selection.
+// writes of both files, at the acknowledgement and after the selection.
 func testFirstDirectoryLock(t *testing.T) {
 	s, o, dir := created(t, controlledIdentity())
 	var probes []lockProbe
@@ -1199,8 +1134,8 @@ func testFirstDirectoryLock(t *testing.T) {
 	r, err := selectInitial(s)
 	probe()
 	wantResult(t, r, err, ResultV1{2, 1, false}, "first selection")
-	if len(probes) != 3 {
-		t.Fatalf("independent opens: got %d want 3", len(probes))
+	if len(probes) != 4 {
+		t.Fatalf("independent opens: got %d want 4", len(probes))
 	}
 	for at, p := range probes {
 		_ = wantNoStore(t, p.store, p.err, "busy")
@@ -1208,14 +1143,14 @@ func testFirstDirectoryLock(t *testing.T) {
 			t.Fatalf("open %d saw %d directory releases", at, p.releases)
 		}
 	}
-	for _, p := range probes[:2] {
+	for _, p := range probes[:3] {
 		_ = wantLocal(t, ResultV1{}, p.observation, "observe", "busy", ResultV1{})
 		if !reflect.DeepEqual(p.record, RecordV1{}) {
 			t.Fatal("observation during file work exposed a record")
 		}
 	}
-	require(t, probes[2].observation)
-	got, want := probes[2].record, firstSelected(controlledIdentity(), initialPair())
+	require(t, probes[3].observation)
+	got, want := probes[3].record, firstSelected(controlledIdentity(), initialPair())
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("observation after the selection: got %+v %+v want %+v", got, got.Selected, want.Selected)
 	}
@@ -1305,18 +1240,19 @@ type outcome struct {
 
 // decisionRow gives the outcome under an expiring context and then under a live one.
 // An unresolved next outcome carries the retained original error as its direct cause.
-// The first call adds acks acknowledgements, renames renames and no open of the control file.
+// The first call adds acks acknowledgements, write calls on both files and no open for reading.
 type decisionRow struct {
 	name, root  string
 	prepare     func(*testing.T, *Store, *observedFS) *ErrorV1
 	first, next outcome
 	acks        int
-	renames     int
+
+	working, backup int
 }
 
-func armOne(event string, cause error, nth int) func(*testing.T, *Store, *observedFS) *ErrorV1 {
+func armOne(event string, cause error) func(*testing.T, *Store, *observedFS) *ErrorV1 {
 	return func(_ *testing.T, _ *Store, o *observedFS) *ErrorV1 {
-		o.add(faultAt{event, nth, cause, false})
+		o.add(faultAt{event, 1, cause, false})
 		return nil
 	}
 }
@@ -1334,29 +1270,29 @@ func admittedDecisionRows() []decisionRow {
 		return nil
 	}
 	return []decisionRow{
-		{"published", root, nil, selection, stale, 1, 1},
-		{"identity", "/private/other", nil, identityRefusal, selection, 0, 0},
-		{"integrity", root, truncate, integrity, integrity, 0, 0},
+		{"published", root, nil, selection, stale, 1, 1, 1},
+		{"identity", "/private/other", nil, identityRefusal, selection, 0, 0, 0},
+		{"integrity", root, truncate, integrity, integrity, 0, 0, 0},
 		{
-			"write_failure", root, armOne("write:outer-control.scratch", cause, 1),
+			"working_open", root, armOne("modify:A", cause),
 			outcome{"precommit", ResultV1{1, 0, false}, cause, true},
-			selection, 0, 0,
+			selection, 0, 0, 0,
 		},
 		{
-			"publication_directory_close", root, armOne("close:dir", cause, 2),
+			"backup_close", root, armOne("finish:B", cause),
 			outcome{"postcommit_new", ResultV1{2, 1, true}, cause, true},
 			outcome{code: "unresolved", result: ResultV1{2, 1, true}},
-			0, 1,
+			0, 1, 1,
 		},
 		{
-			"rename_eio", root, armOne("rename", syscall.EIO, 1),
+			"working_sync_eio", root, armOne("sync:A", syscall.EIO),
 			outcome{"unresolved", ResultV1{3, 0, true}, syscall.EIO, true},
-			unknown, 0, 1,
+			unknown, 0, 1, 0,
 		},
 		{
-			"lost_acknowledgement", root, armOne("ack", cause, 1),
+			"lost_acknowledgement", root, armOne("ack", cause),
 			outcome{"unresolved", ResultV1{3, 0, true}, cause, false},
-			unknown, 1, 1,
+			unknown, 1, 1, 1,
 		},
 	}
 }
@@ -1368,23 +1304,23 @@ func refusedDecisionRows() []decisionRow {
 	unknown := outcome{code: "unresolved", result: ResultV1{3, 0, true}}
 	stale := outcome{code: "stale", result: ResultV1{1, 1, false}}
 	return []decisionRow{
-		{"busy", root, nil, busy, busy, 0, 0},
+		{"busy", root, nil, busy, busy, 0, 0, 0},
 		{"closed", root, func(t *testing.T, s *Store, _ *observedFS) *ErrorV1 {
 			require(t, s.CloseV1())
 			return nil
-		}, closed, closed, 0, 0},
+		}, closed, closed, 0, 0, 0},
 		{"blocked", root, func(t *testing.T, s *Store, o *observedFS) *ErrorV1 {
-			o.add(faultAt{"rename", 1, syscall.EIO, false})
+			o.add(faultAt{"write:A", 1, syscall.EIO, false})
 			r, err := selectInitial(s)
 			e := wantDirect(t, r, err, "unresolved", ResultV1{3, 0, true})
 			wantCauses(t, e, syscall.EIO)
 			return e
-		}, outcome{"unresolved", ResultV1{3, 0, true}, syscall.EIO, false}, unknown, 0, 0},
+		}, outcome{"unresolved", ResultV1{3, 0, true}, syscall.EIO, false}, unknown, 0, 0, 0},
 		{"stale", root, func(t *testing.T, s *Store, _ *observedFS) *ErrorV1 {
 			r, err := selectInitial(s)
 			wantResult(t, r, err, ResultV1{2, 1, false}, "first selection")
 			return nil
-		}, stale, stale, 0, 0},
+		}, stale, stale, 0, 0, 0},
 	}
 }
 
@@ -1455,11 +1391,11 @@ func checkContextDecision(t *testing.T, s *Store, o *observedFS, row decisionRow
 	if row.first.code == "busy" {
 		release = holdMutex(t, s)
 	}
-	acks, opens, renames := o.count("ack"), o.count("open:outer-control"), o.count("rename")
+	acks, working, backup := o.count("ack"), o.count("write:A"), o.count("write:B")
 	r, err := joinSelection(t, release, func() (ResultV1, error) { return s.SelectFirstV1(ctx, id, initialPair()) })
 	e := wantOutcome(t, r, err, row.first)
-	wantControlEffects(t, o, acks+row.acks, opens)
-	wantRenames(t, o, renames+row.renames)
+	wantControlEffects(t, o, acks+row.acks, 0)
+	wantWrites(t, o, working+row.working, backup+row.backup)
 	wantInspections(t, ctx, "Err")
 	if ctx.ownerFree == (row.first.code == "busy") {
 		t.Fatalf("owner mutex free at the context check: %t", ctx.ownerFree)

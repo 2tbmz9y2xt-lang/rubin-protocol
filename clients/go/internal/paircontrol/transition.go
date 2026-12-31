@@ -96,8 +96,10 @@ func (s *Store) changeV1(ctx context.Context, q changeV1) (ResultV1, error) {
 	if err != nil {
 		return old, localV1(q.op, "refused", err)
 	}
-	if !bytes.Equal(b, s.image) && next.Sequence == math.MaxUint64 {
-		return s.exhaustedV1(q.op)
+	if !bytes.Equal(b, s.image) {
+		if limit := s.limitV1(); limit != nil {
+			return s.exhaustedV1(q.op, limit)
+		}
 	}
 	next, err = decodeV1(b)
 	if err != nil {
@@ -132,12 +134,23 @@ func (s *Store) admitChangeV1(ctx context.Context, q *changeV1) (ResultV1, bool,
 	return old, true, nil
 }
 
+// limitV1 reports a sequence or a physical generation without a successor, in this order.
+func (s *Store) limitV1() error {
+	if s.record.Sequence == math.MaxUint64 {
+		return errors.New("paircontrol: sequence exhausted")
+	}
+	if s.generation == math.MaxUint64 {
+		return errGenerationV1
+	}
+	return nil
+}
+
 // exhaustedV1 latches the local invariant before P admission or filesystem effects.
-func (s *Store) exhaustedV1(op string) (ResultV1, error) {
-	r := ResultV1{Truth: OLDV1, Sequence: s.record.Sequence, Latched: true}
-	e := localV1(op, "refused", errors.New("paircontrol: sequence exhausted"))
-	s.blocked = &blockedV1{result: r, err: e}
-	return r, e
+func (s *Store) exhaustedV1(op string, limit error) (ResultV1, error) {
+	return s.latchV1(blockedV1{
+		result: ResultV1{Truth: OLDV1, Sequence: s.record.Sequence, Latched: true},
+		err:    localV1(op, "refused", limit),
+	})
 }
 
 // prepareV1 starts from a detached complete preimage and delegates the closed operation.
@@ -269,7 +282,7 @@ func (s *Store) protectedChangeV1(q *changeV1, next RecordV1, b []byte) (ResultV
 	return ResultV1{Truth: OLDV1, Sequence: s.record.Sequence}, localV1(q.op, "refused", err)
 }
 
-// h1ChangeV1 keeps P qualified through encoding, readback and every cleanup barrier.
+// h1ChangeV1 keeps P qualified through encoding, both file writes and their closes.
 func (s *Store) h1ChangeV1(q *changeV1, next RecordV1, view policycontrol.View) (ResultV1, error) {
 	i := next.Intent
 	if q.op == "end_h1" {
@@ -287,10 +300,13 @@ func (s *Store) h1ChangeV1(q *changeV1, next RecordV1, view policycontrol.View) 
 	return s.applyV1(q.op, next, b)
 }
 
-// applyV1 checks the final complete image before incrementing or acquiring private leaves.
+// applyV1 checks the final complete image and then the limits before incrementing or opening a file.
 func (s *Store) applyV1(op string, next RecordV1, b []byte) (ResultV1, error) {
 	if bytes.Equal(s.image, b) {
 		return ResultV1{Truth: OLDV1, Sequence: s.record.Sequence}, nil
+	}
+	if limit := s.limitV1(); limit != nil {
+		return s.exhaustedV1(op, limit)
 	}
 	next.Sequence++
 	b, err := encodeV1(next)
@@ -301,7 +317,7 @@ func (s *Store) applyV1(op string, next RecordV1, b []byte) (ResultV1, error) {
 	if err != nil {
 		return ResultV1{Truth: OLDV1, Sequence: s.record.Sequence}, localV1(op, "refused", err)
 	}
-	r, failure := s.crossV1(op, owned, b, false)
+	r, failure := s.crossV1(op, owned, b)
 	if failure != nil {
 		return r, failure
 	}

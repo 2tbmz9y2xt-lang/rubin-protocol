@@ -66,7 +66,7 @@ func TestActualNativeQuiescenceRetirementJoin(t *testing.T) {
 	})
 	await(t, borrowed)
 	o := installFaults(t, s)
-	o.block, o.entered, o.resume = "write:outer-control.scratch", make(chan struct{}), make(chan struct{})
+	o.block, o.entered, o.resume = "write:A", make(chan struct{}), make(chan struct{})
 	done := make(chan struct{})
 	ctx, cancel := context.WithCancel(context.Background())
 	wait := &waitContext{Context: ctx, waiting: make(chan struct{}), resume: make(chan struct{})}
@@ -118,6 +118,7 @@ func TestActualNativeQuiescenceRetirementJoin(t *testing.T) {
 	require(t, s.CloseV1())
 	s, err = OpenV1(dir, identity())
 	require(t, err)
+	releaseAtEnd(t, s)
 	wantRecord(t, s, v)
 	require(t, s.CloseV1())
 }
@@ -137,7 +138,7 @@ func TestPReservationThroughEachOuterOperation(t *testing.T) {
 				terminalPolicy(t, p, i, "blocked")
 			}
 			o := installFaults(t, s)
-			o.block, o.entered, o.resume = "write:outer-control.scratch", make(chan struct{}), make(chan struct{})
+			o.block, o.entered, o.resume = "write:A", make(chan struct{}), make(chan struct{})
 			resume := sync.OnceFunc(func() { close(o.resume) })
 			done := make(chan struct{})
 			var result ResultV1
@@ -218,6 +219,7 @@ func TestPReservationThroughEachOuterOperation(t *testing.T) {
 			require(t, s.CloseV1())
 			fresh, err := OpenV1(dir, identity())
 			require(t, err)
+			releaseAtEnd(t, fresh)
 			wantRecord(t, fresh, want)
 			require(t, fresh.CloseV1())
 			tx, err := p.Begin()

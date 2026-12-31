@@ -30,14 +30,14 @@ func TestReplacementDurability(t *testing.T) {
 				wantResult(t, r, err, ResultV1{2, 18, false}, "persist result")
 				v.Sequence, v.Intent = 18, &i
 				wantBytes := fixtureBytes(v)
-				if !bytes.Equal(diskBytes(t, dir), wantBytes) {
+				if !bytes.Equal(diskImage(t, dir), wantBytes) {
 					t.Fatal("persist changed original source/mode/OLD/D/comparand/assurance")
 				}
 				i.SourceRef.Opaque[0] ^= 1
 				i.ComparandRef.Opaque[0] ^= 1
 				observed, err := s.ObserveV1()
 				require(t, err)
-				if !bytes.Equal(fixtureBytes(observed), wantBytes) || !bytes.Equal(diskBytes(t, dir), wantBytes) {
+				if !bytes.Equal(fixtureBytes(observed), wantBytes) || !bytes.Equal(diskImage(t, dir), wantBytes) {
 					t.Fatal("stored operator input aliases caller backing")
 				}
 				i.SourceRef.Opaque[0] ^= 1
@@ -45,10 +45,11 @@ func TestReplacementDurability(t *testing.T) {
 				require(t, s.CloseV1())
 				s, err = OpenV1(dir, identity())
 				require(t, err)
+				releaseAtEnd(t, s)
 				wantRecord(t, s, v)
 				r, err = s.PersistIntentV1(context.Background(), 18, i, nil)
 				require(t, err)
-				if r != (ResultV1{1, 18, false}) || !bytes.Equal(wantBytes, diskBytes(t, dir)) {
+				if r != (ResultV1{1, 18, false}) || !bytes.Equal(wantBytes, diskImage(t, dir)) {
 					t.Fatal("identical intent wrote/incremented")
 				}
 				different := replacement()
@@ -105,6 +106,7 @@ func TestRetirementGapAndRetainedRefusal(t *testing.T) {
 		require(t, s.CloseV1())
 		s, err = OpenV1(dir, identity())
 		require(t, err)
+		releaseAtEnd(t, s)
 		wantRecord(t, s, v)
 		if _, err := os.Stat(filepath.Join(dir, "D17")); !errors.Is(err, os.ErrNotExist) {
 			t.Fatal("control retirement created a destination")
@@ -152,6 +154,7 @@ func TestPositiveDamagePreservesExistingOwner(t *testing.T) {
 		require(t, s.CloseV1())
 		s, err = OpenV1(dir, identity())
 		require(t, err)
+		releaseAtEnd(t, s)
 		wantRecord(t, s, v)
 		r, err = s.RecordDamageV1(context.Background(), 18, originalPair(), reference())
 		wantResult(t, r, err, ResultV1{1, 18, false}, "same positive disposition not idempotent")
@@ -175,12 +178,12 @@ func TestAdmissionPriorityAndExhaustion(t *testing.T) {
 	cancel()
 	bad := replacement()
 	bad.Origin = 4
-	s.mu.Lock()
+	release := holdMutex(t, s)
 	r, err := s.PersistIntentV1(ctx, 17, bad, nil)
 	wantLocal(t, r, err, "persist_intent", "refused", ResultV1{})
 	r, err = s.PersistIntentV1(context.Background(), 17, replacement(), nil)
 	wantLocal(t, r, err, "persist_intent", "busy", ResultV1{})
-	s.mu.Unlock()
+	release()
 	r, err = s.PersistIntentV1(ctx, 17, replacement(), nil)
 	e := wantLocal(t, r, err, "persist_intent", "precommit", ResultV1{})
 	if !errors.Is(e, context.Canceled) {
@@ -201,16 +204,14 @@ func TestAdmissionPriorityAndExhaustion(t *testing.T) {
 	o2 := installFaults(t, s2)
 	r, err = s2.PersistIntentV1(context.Background(), math.MaxUint64, replacement(), nil)
 	e = wantLocal(t, r, err, "persist_intent", "refused", ResultV1{1, math.MaxUint64, true})
-	if e.Cause == nil {
-		t.Fatal("sequence exhaustion lost local-invariant diagnostic")
-	}
-	if _, err := os.Stat(filepath.Join(s2.dir, "outer-control.scratch")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("overflow acquired scratch")
-	}
+	wantOneCause(t, e, unnamedError("paircontrol: sequence exhausted"))
+	wantEvents(t, o2, 0)
 	checkBlockedNext(t, s2, o2, e, r, v, v)
+	wantFiles(t, s2.dir, recordFile(40, v), recordFile(40, v))
 	require(t, s2.CloseV1())
 	fresh, err := OpenV1(s2.dir, identity())
 	require(t, err)
+	releaseAtEnd(t, fresh)
 	wantRecord(t, fresh, v)
 	require(t, fresh.CloseV1())
 	t.Run("last_increment_and_noop", func(t *testing.T) {
@@ -230,11 +231,22 @@ func TestAdmissionPriorityAndExhaustion(t *testing.T) {
 		}
 		r, err = s.RetireV1(context.Background(), math.MaxUint64, i.ID, reference(), nil)
 		e := wantLocal(t, r, err, "retire", "refused", ResultV1{1, math.MaxUint64, true})
-		if len(o.events) != effects || !bytes.Equal(before, diskBytes(t, dir)) {
-			t.Fatal("nonempty retirement at max changed complete image or acquired filesystem effects")
-		}
+		wantEvents(t, o, effects)
 		checkBlockedNext(t, s, o, e, r, v, v)
+		if !bytes.Equal(before, diskBytes(t, dir)) {
+			t.Fatal("nonempty retirement at max or a blocked call changed the installation")
+		}
 	})
+}
+
+// latchByFailedSync ends a transition without a known result and makes the next calls on its owner.
+func latchByFailedSync(t *testing.T, s *Store, o *observedFS) *ErrorV1 {
+	t.Helper()
+	o.add(faultAt{"sync:A", 1, errors.New("durability"), false})
+	r, err := s.PersistIntentV1(context.Background(), 17, replacement(), nil)
+	e := wantLocal(t, r, err, "persist_intent", "unresolved", ResultV1{3, 0, true})
+	checkBlockedNext(t, s, o, e, r, selected(), intended())
+	return e
 }
 
 func TestEveryMutatorEntryGuard(t *testing.T) {
@@ -263,15 +275,13 @@ func TestEveryMutatorEntryGuard(t *testing.T) {
 				o := installFaults(t, s)
 				ctx, expected := context.Background(), uint64(17)
 				code, want := "busy", ResultV1{}
+				var original *ErrorV1
 				if state == "busy" {
-					s.mu.Lock()
-					defer s.mu.Unlock()
+					_ = holdMutex(t, s)
 				}
 				if state == "closed" || state == "closed_latched" {
 					if state == "closed_latched" {
-						o.add(faultAt{"sync:dir", 2, errors.New("durability"), false})
-						r, err := s.PersistIntentV1(ctx, 17, replacement(), nil)
-						wantLocal(t, r, err, "persist_intent", "unresolved", ResultV1{3, 0, true})
+						_ = latchByFailedSync(t, s, o)
 					}
 					require(t, s.CloseV1())
 					code = "closed"
@@ -289,11 +299,7 @@ func TestEveryMutatorEntryGuard(t *testing.T) {
 					expected, code, want = 16, "stale", ResultV1{1, 17, false}
 				}
 				if state == "unresolved" {
-					o.add(faultAt{"sync:dir", 2, errors.New("durability"), false})
-					_, err := s.PersistIntentV1(ctx, 17, replacement(), nil)
-					if err == nil {
-						t.Fatal("actual poisoned crossing was not reached")
-					}
+					original = latchByFailedSync(t, s, o)
 					code, want = "unresolved", ResultV1{3, 0, true}
 				}
 				before := diskBytes(t, dir)
@@ -309,6 +315,9 @@ func TestEveryMutatorEntryGuard(t *testing.T) {
 				e := wantLocal(t, r, err, operation, code, want)
 				if state == "canceled" && !errors.Is(e, context.Canceled) {
 					t.Fatal("entry cancellation Cause was replaced")
+				}
+				if original != nil && !sameError(e.Cause, original) {
+					t.Fatalf("%s replaced the original error by %v", operation, e.Cause)
 				}
 				if !bytes.Equal(before, diskBytes(t, dir)) || len(o.events) != n {
 					t.Fatal("entry guard mutated durable bytes")
@@ -329,7 +338,7 @@ func TestIndependentStaticPayloadPriority(t *testing.T) {
 			i, ref, old := replacement(), reference(), originalPair()
 			var r ResultV1
 			var err error
-			s.mu.Lock()
+			release := holdMutex(t, s)
 			switch kind {
 			case "persist_shape":
 				i.ID = [32]byte{}
@@ -354,7 +363,7 @@ func TestIndependentStaticPayloadPriority(t *testing.T) {
 			case "end_p":
 				r, err = s.EndH1V1(ctx, 17, i.ID, nil)
 			}
-			s.mu.Unlock()
+			release()
 			var e *ErrorV1
 			if r != (ResultV1{}) || !errors.As(err, &e) || e.Code != "refused" || errors.Is(err, context.Canceled) {
 				t.Fatal("one-field static refusal lost precedence over cancellation/held owner")
