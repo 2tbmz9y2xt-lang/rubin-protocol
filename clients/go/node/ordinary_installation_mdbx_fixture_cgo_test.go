@@ -68,7 +68,8 @@ func oiInstalled(t *testing.T) {
 					Pair:        oiAccepted, Selection: &paircontrol.ResultV1{Truth: paircontrol.NEWV1, Sequence: 1},
 				})
 				cxEqual(t, "live bytes at the currency call, at the release and on return", []uint64{atCurrency, atRelease, w.live()}, []uint64{oiFunded, oiOwn, 0})
-				cxEqual(t, "producer", []any{w.source.protects, w.source.calls, w.source.released, w.source.held, w.source.handed == w.in.Headers, w.source.protected == w.in.Headers}, []any{1, 1, 1, 0, true, true})
+				s := w.source
+				cxEqual(t, "producer", []any{s.protects, s.calls, s.released, s.held, s.handed == w.in.Headers, s.protected == w.in.Headers}, []any{1, 1, 1, 0, true, true})
 				sample, err := w.installed.host.selected.Inspect()
 				journalHeaderMust(t, err)
 				cxEqual(t, "stamp", stamp, sample.RecentTxnID)
@@ -397,7 +398,6 @@ func oiTerminal(t *testing.T) func(*ordinaryInstaller) {
 	}
 }
 
-// oiEngine requires one direct engine error.
 func oiEngine(t *testing.T, err error, class mdbx.EngineClass, code int, cause error) {
 	t.Helper()
 	engine, ok := any(err).(*mdbx.EngineError)
@@ -542,6 +542,7 @@ type oiCombination struct {
 func oiCombinedFailures(t *testing.T) {
 	h, e := initSet(), errors.New("source failure")
 	const plenty = oiFunded + 1_189
+	present := func(err error) bool { return any(err) == any(mdbx.ErrTreePairAlreadyPresentV1) }
 	for _, c := range []oiCombination{
 		{name: "own charge", left: oiOwn - 1, result: oiCapacity, consumed: oiCapacity, primary: mdbx.IsOperationReservationCapacity},
 		{name: "native grant", left: oiOwn, result: oiCapacity, consumed: oiCapacity, primary: mdbx.IsOperationReservationCapacity},
@@ -551,7 +552,7 @@ func oiCombinedFailures(t *testing.T) {
 		{name: "plan copy", left: oiFunded, handed: true, result: oiCapacity, consumed: oiCapacity, primary: mdbx.IsOperationReservationCapacity},
 		{name: "inventory allowance", received: initRecords{h.root}, left: plenty, change: func(w *oiWorld) { w.in.Candidates.MaxSnapshotBytes = 179 }, result: oiCapacity, consumed: oiCapacity},
 		{name: "list above its share", received: initRecords{h.root}, left: plenty, change: func(w *oiWorld) { oiRoom(w, 295_732) }, result: oiCapacity, consumed: oiCapacity},
-		{name: "present without a grant", left: oiOwn, present: true, consumed: oiIO, primary: func(err error) bool { return any(err) == any(mdbx.ErrTreePairAlreadyPresentV1) }},
+		{name: "present without a grant", left: oiOwn, present: true, consumed: oiIO, primary: present},
 		{name: "reached target", received: initRecords{h.child}, left: plenty, route: consensus.OrdinaryPairPositiveTargetV1, consumed: oiIO},
 		{name: "full selection", received: initRecords{h.child, h.grand}, left: plenty, decision: HeaderContextDecision148V1{Outcome: HeaderContextNoneligible148V1}, route: consensus.OrdinaryPairFullSelectionV1, consumed: oiIO},
 		{name: "stale source", left: plenty, change: func(w *oiWorld) { w.source.answer = func() (bool, error) { return false, e } }, decision: HeaderContextDecision148V1{Outcome: HeaderContextStale148V1, Cause: e}, result: oiStale, consumed: oiStale},
@@ -568,7 +569,10 @@ func oiCombined(t *testing.T, c oiCombination, mode uint32, foreign error) {
 	if c.change != nil {
 		c.change(w)
 	}
-	w.first = map[uint32]func(*ordinaryInstaller){0: oiUntouched(t, c.present), 9: oiTerminal(t), 10: oiTerminal(t)}[mode]
+	w.first = oiTerminal(t)
+	if mode == 0 {
+		w.first = oiUntouched(t, c.present)
+	}
 	w.source.atRelease = func() {
 		cxEqual(t, "guards at the release of the producer", hcInnerOf(w.r.host.headers).guards, uint64(0))
 	}
@@ -704,7 +708,10 @@ func oiFailedInspection(t *testing.T) {
 			w.runs()
 			inspected := w.out.Err
 			oiEngine(t, inspected, c.class, c.code, nil)
-			cxEqual(t, "first View and its Readers", []any{c.view && any(view) != any(inspected), readers}, []any{false, 0})
+			if c.view {
+				obSame(t, "first View", view, inspected)
+			}
+			cxEqual(t, "Readers", readers, 0)
 			w.entered("inspect")
 			w.refused("inspect", "", inspected, oiAccepted)
 			if c.close == nil {
@@ -733,9 +740,10 @@ func oiObstructedInspection(t *testing.T) {
 		return kept
 	}}
 	w.runs()
-	oiEngine(t, w.out.Err, mdbx.EngineConcurrency, -30778, nil)
+	inspected := w.out.Err
+	oiEngine(t, inspected, mdbx.EngineConcurrency, -30778, nil)
 	w.entered("inspect")
-	w.refused("inspect", "", w.out.Err, oiAccepted)
+	w.refused("inspect", "", inspected, oiAccepted)
 	w.unreopened()
 	w.strict(1)
 }
@@ -777,7 +785,9 @@ func oiOtherStamp(t *testing.T) {
 					journalHeaderMust(t, err)
 					observed = sample.RecentTxnID
 					other := r.binding
-					other.AuthoritySequence = map[bool]uint64{true: 6, false: 5}[observed == 5]
+					if other.AuthoritySequence = 5; observed == 5 {
+						other.AuthoritySequence = 6
+					}
 					return r.selectionKept(r.original.store.SelectFirstV1(t.Context(), r.id, other))
 				},
 				"reopen": func(r *ordinaryInstaller, step func() bool) bool {

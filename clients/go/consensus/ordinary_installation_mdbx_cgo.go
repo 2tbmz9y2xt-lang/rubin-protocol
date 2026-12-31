@@ -63,7 +63,6 @@ func (p *OrdinaryPairV1) AdmitV1() bool {
 	return p.Err == nil && p.Route == ""
 }
 
-// staticV1 checks the Store, the genesis context, the kind, the profile and the two remaining owners in this order.
 func (p *OrdinaryPairV1) staticV1() error {
 	return cmp.Or(
 		ordinaryPairFaultV1(p.Store == nil, "nil ordinary installation Store"),
@@ -125,7 +124,7 @@ func (p *OrdinaryPairV1) qualifyV1(reader *mdbx.Reader, funded uint64) error {
 	return p.chooseV1(reader, inv, held)
 }
 
-// chooseV1 walks the empty index of generation 1 to its end and passes only the empty set or the valid published genesis alone, held in a list that the own charge covers.
+// chooseV1 walks the empty index of generation 1 to its end and passes only the empty set or the valid published genesis alone.
 func (p *OrdinaryPairV1) chooseV1(reader *mdbx.Reader, inv HeaderCandidateInventory148V1, held int) error {
 	q := newReplayQualifier148(*p.Genesis, inv, nil)
 	if _, err := q.walk(reader, 1, &p.entry.step); err != nil {
@@ -163,7 +162,6 @@ func (p *OrdinaryPairV1) projectV1() {
 	}
 }
 
-// crossedV1 reports a crossing of the handed plan that is a clean NEW or names its error.
 func (p *OrdinaryPairV1) crossedV1() bool {
 	return p.Stage == mdbx.UpdateStageCommitMayHaveCrossed && p.Handed && p.Index == -1 && (p.Err != nil || p.Truth == mdbx.CommitTruthNew)
 }

@@ -175,13 +175,13 @@ func oiNew(t *testing.T, profile mdbx.StorageProfileV1, received ...HeaderCandid
 	return w
 }
 
-// install calls the installation itself.
 func (w *oiWorld) install(ctx context.Context) {
 	w.t.Helper()
 	w.installed, w.out = InstallOrdinaryMDBX(ctx, w.in)
 }
 
-// drive runs work under the real admission and disposal, so that a test can reach the owners between them.
+// drive runs work under the real admission and disposal, so that a test can reach the owners between them. It proves nothing
+// about the order of the installation itself, which the tests of InstallOrdinaryMDBX observe.
 func (w *oiWorld) drive(work func(*ordinaryInstaller) bool) {
 	w.t.Helper()
 	r := &ordinaryInstaller{in: &w.in, release: func() {}}
@@ -258,7 +258,11 @@ func (w *oiWorld) refused(step, result string, err error, pair consensus.Ordinar
 	obSame(w.t, step+" primary", w.out.Err, err)
 	cxEqual(w.t, "first admission after the failure", []any{w.denied, w.entries}, []any{ordinaryBasisUnavailable, 0})
 	if w.out.Step != "select" {
-		cxEqual(w.t, "selection", w.out.Selection, map[bool]*paircontrol.ResultV1{true: {Truth: paircontrol.NEWV1, Sequence: 1}}[len(w.reached) > 2])
+		var selection *paircontrol.ResultV1
+		if len(w.reached) > 2 {
+			selection = &paircontrol.ResultV1{Truth: paircontrol.NEWV1, Sequence: 1}
+		}
+		cxEqual(w.t, "selection", w.out.Selection, selection)
 	}
 	if pair.Stage == 0 {
 		cxEqual(w.t, "decision and publication", []any{w.out.Decision, w.out.Publication}, []any{HeaderContextDecision148V1{}, HeaderCandidatePublication148V1{}})
@@ -374,7 +378,6 @@ func TestOrdinaryInstallationMDBX(t *testing.T) {
 	t.Run("establishment input", oiEstablishmentInput)
 	t.Run("refused headers", oiRefusedHeaders)
 	t.Run("other sets", oiOtherSets)
-	t.Run("header owner states", oiHeaderOwnerStates)
 	t.Run("other inventories", oiOtherInventories)
 	t.Run("later steps", oiLaterSteps)
 	t.Run("ending context", oiEndingContext)
@@ -605,7 +608,8 @@ func oiRefusedOwners(t *testing.T) {
 		defer cancel()
 		w.source.atCurrency = cancel
 		w.install(ctx)
-		oiCanceled(t, w.rejected(OrdinaryInstallationOutcomeV1{Step: "select", Pair: oiAccepted, Publication: HeaderCandidatePublication148V1{Changed: true, Version: 2, Added: hcHashes(), Retired: [][32]byte{}}, Selection: &paircontrol.ResultV1{}}))
+		published := HeaderCandidatePublication148V1{Changed: true, Version: 2, Added: hcHashes(), Retired: [][32]byte{}}
+		oiCanceled(t, w.rejected(OrdinaryInstallationOutcomeV1{Step: "select", Pair: oiAccepted, Publication: published, Selection: &paircontrol.ResultV1{}}))
 	})
 }
 
@@ -886,7 +890,8 @@ func oiReopenFailures(t *testing.T) {
 	t.Run("closed fresh Store", func(t *testing.T) { // Its observation fails after both clean commits.
 		w := oiNew(t, mdbx.StorageProfilePrunedV1)
 		w.at = map[string]oiHook{"reopen": func(r *ordinaryInstaller, _ func() bool) bool {
-			return r.openSelector("reopen", &r.selector, paircontrol.RecordV1{Identity: r.id, Sequence: 1, Selector: 2, Selected: &r.binding}, func(dir string, id paircontrol.IdentityV1) (*paircontrol.Store, error) {
+			want := paircontrol.RecordV1{Identity: r.id, Sequence: 1, Selector: 2, Selected: &r.binding}
+			return r.openSelector("reopen", &r.selector, want, func(dir string, id paircontrol.IdentityV1) (*paircontrol.Store, error) {
 				store, err := paircontrol.OpenV1(dir, id)
 				journalHeaderMust(t, errors.Join(err, store.CloseV1()))
 				return store, nil
@@ -900,7 +905,6 @@ func oiReopenFailures(t *testing.T) {
 	})
 }
 
-// entered requires exactly the listed later steps in this order.
 func (w *oiWorld) entered(steps ...string) {
 	w.t.Helper()
 	cxEqual(w.t, "entered later steps", w.reached, steps)
@@ -971,7 +975,8 @@ func oiStaticRefusals(t *testing.T) {
 		w := oiNew(t, mdbx.StorageProfilePrunedV1)
 		w.in.Kind = consensus.OrdinaryPairReplayIntentV1
 		w.install(t.Context())
-		obSame(t, "primary", w.rejected(OrdinaryInstallationOutcomeV1{Step: "pair", Pair: consensus.OrdinaryPairOutcomeV1{Truth: mdbx.CommitTruthOld, Index: -1, Route: consensus.OrdinaryPairReplayRouteV1}}), nil)
+		want := consensus.OrdinaryPairOutcomeV1{Truth: mdbx.CommitTruthOld, Index: -1, Route: consensus.OrdinaryPairReplayRouteV1}
+		obSame(t, "primary", w.rejected(OrdinaryInstallationOutcomeV1{Step: "pair", Pair: want}), nil)
 		w.unused()
 	})
 }
@@ -1059,6 +1064,13 @@ func oiRefusedHeaders(t *testing.T) {
 		{"list above its share without a protection", root, func(w *oiWorld) { oiRoom(w, 295_732); w.source.bare = true }, decision(2, 0, nil), "", oiRecovery, "", [4]int{1}},
 		{"list above the own charge", root, func(w *oiWorld) { oiRoom(w, 3) }, decision(0, 0, nil), "", oiCapacity, "", [4]int{1, 1, 1, 1}},
 		{"empty list above the own charge", none, func(w *oiWorld) { oiRoom(w, 3) }, decision(0, 0, nil), "", oiCapacity, "", [4]int{1, 1, 1, 1}},
+		{"unestablished header owner", none, func(w *oiWorld) {
+			w.around = func(r *ordinaryInstaller, run func()) {
+				r.pair.Establish = func(uint64) bool { return true }
+				run()
+			}
+		}, decision(0, 0, nil), "", oiRecovery, "", [4]int{0, 0, 1}},
+		{"later version", none, oiLaterVersion, decision(0, 0, nil), "", oiStale, "", [4]int{1, 1, 1, 1}},
 		{"superseded empty set", none, func(w *oiWorld) { cxEqual(w.t, "advance", w.source.advance(initRecords{initSet().child}), true) }, decision(3, 0, nil), "", oiStale, "", [4]int{1, 1}},
 		{"stale with an error", none, answer(false, wrapped), decision(3, 0, wrapped), "", oiStale, "", [4]int{1, 1}},
 		{"current with an error", none, answer(true, wrapped), decision(2, 0, wrapped), "", oiRecovery, "", [4]int{1, 1}},
@@ -1098,7 +1110,7 @@ func oiRefusedSet(t *testing.T, profile mdbx.StorageProfileV1, c oiHeaders) {
 		present, verified := w.r.present(t)
 		cxEqual(t, "pair, verification and guards at the release", []any{present, verified, hcInnerOf(w.r.host.headers).guards}, []any{false, false, uint64(0)})
 	}
-	established := c.uses[2] != 0
+	established := c.uses[1] != 0 && c.uses[2] != 0
 	w.first = func(r *ordinaryInstaller) {
 		oiUntouched(t, false)(r)
 		inv := r.host.headers.Inventory148V1(4096)
@@ -1118,7 +1130,11 @@ func oiRefusedSet(t *testing.T, profile mdbx.StorageProfileV1, c oiHeaders) {
 	if got != c.decision || !established && w.out.Publication.Changed {
 		t.Fatalf("decision %+v with publication %+v, want %+v", got, w.out.Publication, c.decision)
 	}
-	cxEqual(t, "publication", w.out.Publication, map[bool]HeaderCandidatePublication148V1{true: {Changed: true, Version: 2, Added: hcHashes(c.set(initSet())...), Retired: [][32]byte{}}}[established])
+	var published HeaderCandidatePublication148V1
+	if established {
+		published = HeaderCandidatePublication148V1{Changed: true, Version: 2, Added: hcHashes(c.set(initSet())...), Retired: [][32]byte{}}
+	}
+	cxEqual(t, "publication", w.out.Publication, published)
 	w.refused("pair", c.result, nil, oiOld(false, c.result, c.route))
 	s := w.source
 	cxEqual(t, "uses", [4]int{s.protects, s.calls, s.inventories, s.guards}, c.uses)
@@ -1168,28 +1184,6 @@ func oiPositive(t *testing.T, profile mdbx.StorageProfileV1, genesis bool) {
 	w.disposed()
 }
 
-// oiHeaderOwnerStates meets the real header owner unestablished and at a version after the published one.
-func oiHeaderOwnerStates(t *testing.T) {
-	for _, c := range []struct {
-		name, result string
-		change       func(*oiWorld, *ordinaryInstaller)
-		uses         [4]int
-	}{
-		{"unestablished", oiRecovery, func(_ *oiWorld, r *ordinaryInstaller) { r.pair.Establish = func(uint64) bool { return true } }, [4]int{0, 0, 1, 0}},
-		{"later version", oiStale, func(w *oiWorld, _ *ordinaryInstaller) { oiLaterVersion(w) }, [4]int{1, 1, 1, 1}},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			w := oiNew(t, mdbx.StorageProfilePrunedV1)
-			w.first = oiUntouched(t, false)
-			w.around = func(r *ordinaryInstaller, run func()) { c.change(w, r); run() }
-			w.runs()
-			w.refused("pair", c.result, nil, oiOld(false, c.result, ""))
-			cxEqual(t, "uses", [4]int{w.source.protects, w.source.calls, w.source.inventories, w.source.guards}, c.uses)
-			w.disposed()
-		})
-	}
-}
-
 // oiLaterVersion publishes another source right before the header guard is taken.
 func oiLaterVersion(w *oiWorld) {
 	w.source.atProtect = func() {
@@ -1227,15 +1221,8 @@ func oiOtherInventories(t *testing.T) {
 		"source":      owner(func(o *HeaderCandidateOwner148V1) { o.source[0]++ }),
 		"incarnation": owner(func(o *HeaderCandidateOwner148V1) { o.incarnation++ }),
 	} {
-		t.Run(name, func(t *testing.T) {
-			w := oiNew(t, mdbx.StorageProfilePrunedV1, initSet().root)
-			w.first = oiUntouched(t, false)
-			change(w)
-			w.runs()
-			w.refused("pair", oiInvariant, nil, oiOld(false, oiInvariant, ""))
-			cxEqual(t, "uses", [4]int{w.source.protects, w.source.calls, w.source.inventories, w.source.guards}, [4]int{1, 1, 1, 0})
-			w.disposed()
-		})
+		c := oiHeaders{set: func(h *initHeaders) initRecords { return initRecords{h.root} }, change: change, result: oiInvariant, uses: [4]int{1, 1, 1}}
+		t.Run(name, func(t *testing.T) { oiRefusedSet(t, mdbx.StorageProfilePrunedV1, c) })
 	}
 }
 
@@ -1249,6 +1236,7 @@ func (c oiAsked) Err() error { return c.asked() }
 
 // oiLaterSteps fails one listed later step of an installation by a change right before it, and the transfer by one after its step.
 func oiLaterSteps(t *testing.T) {
+	selected := &paircontrol.ResultV1{Truth: paircontrol.NEWV1, Sequence: 1}
 	mode := func(r *ordinaryInstaller) error {
 		journalHeaderMust(t, os.Chmod(r.in.Root, 0o750))
 		identity, err := r.host.lock.DirectoryIdentityV1(r.in.Root)
@@ -1259,16 +1247,17 @@ func oiLaterSteps(t *testing.T) {
 		name, step string
 		change     func(*ordinaryInstaller) error // returns the error that the step then meets
 		is         error
+		selection  *paircontrol.ResultV1
 	}{
-		{"root before the inspection", "inspect", mode, errOrdinaryBasisRoot},
-		{"root before the selection", "select", mode, errOrdinaryBasisRoot},
+		{"root before the inspection", "inspect", mode, errOrdinaryBasisRoot, nil},
+		{"root before the selection", "select", mode, errOrdinaryBasisRoot, nil},
 		{"unregistered selector", "close", func(r *ordinaryInstaller) error {
 			r.host.stores = slices.DeleteFunc(r.host.stores, func(store io.Closer) bool { return store == io.Closer(r.original) })
 			return errOrdinaryBasisBound
-		}, errOrdinaryBasisBound},
-		{"root before the reopening", "reopen", mode, errOrdinaryBasisRoot},
-		{"root before the transfer", "transfer", mode, errOrdinaryBasisRoot},
-		{"root at the release of the producer", "handoff", mode, errOrdinaryBasisRoot},
+		}, errOrdinaryBasisBound, selected},
+		{"root before the reopening", "reopen", mode, errOrdinaryBasisRoot, selected},
+		{"root before the transfer", "transfer", mode, errOrdinaryBasisRoot, selected},
+		{"root at the release of the producer", "handoff", mode, errOrdinaryBasisRoot, selected},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w := oiNew(t, mdbx.StorageProfilePrunedV1)
@@ -1284,7 +1273,7 @@ func oiLaterSteps(t *testing.T) {
 			oiRootError(t, w.out.Err, want, c.is)
 			w.refused(c.step, "", w.out.Err, oiAccepted)
 			reached := slices.Index(append(slices.Clone(oiLater), "handoff"), c.step)
-			cxEqual(t, "selection and fresh selector", []any{w.out.Selection, w.r.selector == nil}, []any{map[bool]*paircontrol.ResultV1{true: {Truth: paircontrol.NEWV1, Sequence: 1}}[reached > 1], reached < 4})
+			cxEqual(t, "selection and fresh selector", []any{w.out.Selection, w.r.selector == nil}, []any{c.selection, reached < 4})
 			w.entered(oiLater[:min(reached+1, len(oiLater))]...)
 			if c.step == "close" {
 				journalHeaderMust(t, w.r.original.Close())

@@ -2252,7 +2252,8 @@ func ordinaryInstallationPlanted(t *testing.T, native, consensusPackage *types.P
 		file, err := parser.ParseFile(fset, "planted.go", head+c.source, 0)
 		logicalMDBXAssert(t, err == nil, "planted source: %v", err)
 		info, _ := imageEntryTypes(fset, "node", logicalMDBXStubImporter{native: native, consensus: consensusPackage}, true, file)
-		got := strings.Join(append(ordinaryInstallationUses(t, fset, []*ast.File{file}, info, objects), ordinaryInstallationNames(fset, []*ast.File{file}, info)...), " ")
+		uses := ordinaryInstallationUses(t, fset, []*ast.File{file}, info, objects)
+		got := strings.Join(append(uses, ordinaryInstallationNames(fset, []*ast.File{file}, info)...), " ")
 		logicalMDBXAssert(t, got == c.want, "planted %q: uses %q, want %q", c.source, got, c.want)
 	}
 }

@@ -21,10 +21,11 @@ import (
 // ordinaryInstallationBytes covers the selector owner, the policy state with its View and the live installation values.
 const ordinaryInstallationBytes uint64 = 196_608 + ordinaryBasisJournalBytes + 8_192
 
-// OrdinaryHeaderProducer148V1 owns the received-header source. ProtectV1 holds it unchanged until release, which runs once, also on an unwind.
+// OrdinaryHeaderProducer148V1 owns the received-header source. ProtectV1 holds it unchanged until release, which runs once, also
+// on an unwind. It returns the handed pointer itself for the protected observation, another one for a detached read, or no release.
 type OrdinaryHeaderProducer148V1 interface {
-	ProtectV1(observation *OrdinaryHeaders148V1) (protected *OrdinaryHeaders148V1, release func()) // the handed pointer if protected, another if detached, or no release
-	CurrentV1(observation *OrdinaryHeaders148V1) (bool, error)                                     // while protected: false is stale, true with an error unavailable
+	ProtectV1(observation *OrdinaryHeaders148V1) (protected *OrdinaryHeaders148V1, release func())
+	CurrentV1(observation *OrdinaryHeaders148V1) (bool, error) // while protected: false is stale, true with an error unavailable
 }
 
 // OrdinaryHeaders148V1 is one read of the source at one revision. Complete separates an empty set from missing evidence.
@@ -32,24 +33,25 @@ type OrdinaryHeaders148V1 struct {
 	Source   [32]byte
 	Revision uint64
 	Complete bool
-	Received []HeaderCandidateRecord148V1 // parents first
+	Received []HeaderCandidateRecord148V1 // parents first. An installed set needs a list with room for at most two records, one with more room is refused
 	Producer OrdinaryHeaderProducer148V1
 }
 
 // OrdinaryInstallationRequestV1 asks for one new root. Its parent stays protected and what the values point to unchanged.
 type OrdinaryInstallationRequestV1 struct {
-	Root                                   string   // absolute, clean, absent and at most 768 bytes
-	InstallationID, DatabaseID, Provenance [32]byte // Provenance is the tag of the approved publication in Genesis
-	Genesis                                consensus.PublishedGenesisContextV1
-	Kind                                   consensus.OrdinaryPairKindV1
-	Profile                                mdbx.StorageProfileV1
-	Database                               mdbx.ConfigV1
-	Candidates                             HeaderCandidateLimits148V1
-	Contexts                               HeaderContextLimits148V1
-	Incarnation                            uint64
-	Headers                                *OrdinaryHeaders148V1 // nil for an absent read
-	HeadersErr                             error                 // of a failed read
-	Reservations                           *mdbx.OperationReservationOwner
+	Root                       string // absolute, clean, absent and at most 768 bytes
+	InstallationID, DatabaseID [32]byte
+	Genesis                    consensus.PublishedGenesisContextV1
+	Provenance                 [32]byte // the tag of the approved publication in Genesis
+	Kind                       consensus.OrdinaryPairKindV1
+	Profile                    mdbx.StorageProfileV1
+	Database                   mdbx.ConfigV1
+	Candidates                 HeaderCandidateLimits148V1
+	Contexts                   HeaderContextLimits148V1
+	Incarnation                uint64
+	Headers                    *OrdinaryHeaders148V1 // nil for an absent read
+	HeadersErr                 error                 // of a failed read
+	Reservations               *mdbx.OperationReservationOwner
 }
 
 // OrdinaryInstallationOutcomeV1 reports the reached results, none of which permits use.
@@ -88,7 +90,8 @@ type ordinaryInstaller struct {
 	out                OrdinaryInstallationOutcomeV1
 }
 
-// InstallOrdinaryMDBX returns an installation only after a fresh open shows exactly the pair that it committed and selected once. Otherwise, also on a panic or Goexit, it closes each Store that a constructor returned and releases the root if all closed.
+// InstallOrdinaryMDBX returns an installation only after a fresh open shows exactly the pair that it committed and selected once.
+// Otherwise, also on a panic or Goexit, it closes each Store that a constructor returned and releases the root if all closed.
 func InstallOrdinaryMDBX(ctx context.Context, in OrdinaryInstallationRequestV1) (installed *OrdinaryInstallationV1, out OrdinaryInstallationOutcomeV1) {
 	r := &ordinaryInstaller{in: &in, release: func() {}}
 	if r.createRoot() && r.lockRoot() {
@@ -109,7 +112,6 @@ func (r *ordinaryInstaller) kept(step string, err error, same bool) bool {
 	return err == nil
 }
 
-// createRoot has the root path, the header input and the database configuration checked by their owners, refuses a zero installation and creates the root.
 func (r *ordinaryInstaller) createRoot() bool {
 	r.id = paircontrol.IdentityV1{DatabaseRoot: r.in.Root, Identity: policycontrol.Identity{InstallationID: r.in.InstallationID, ChainID: r.in.Genesis.ChainID, GenesisHash: r.in.Genesis.GenesisHash, Profile: policycontrol.ProfileV1}}
 	_, location := paircontrol.EncodeDatabaseLocationV1(paircontrol.DatabaseLocationV1{Form: 1, Location: r.in.Root, DatabaseID: r.in.DatabaseID})
@@ -122,7 +124,6 @@ func (r *ordinaryInstaller) createRoot() bool {
 	return r.kept("root", err, true) && r.kept("root", makeDirectory(r.in.Root), true)
 }
 
-// lockRoot takes the custody of the created root before anything is created below it.
 func (r *ordinaryInstaller) lockRoot() bool {
 	host, _, err := newOrdinaryBasisHost(ordinaryBasisConfig{root: r.in.Root, installation: r.id.Identity, candidates: r.in.Candidates, contexts: r.in.Contexts, incarnation: r.in.Incarnation})
 	r.host = host
@@ -160,7 +161,6 @@ func (r *ordinaryInstaller) finish() (*OrdinaryInstallationV1, OrdinaryInstallat
 	return nil, r.out
 }
 
-// prepare creates the policy, the selector and the database in this order and requires the first committed state of each control.
 func (r *ordinaryInstaller) prepare() bool {
 	policy, id := filepath.Join(r.in.Root, "policy"), r.id.Identity
 	return r.kept("policy", r.host.openPolicy(func() (*policycontrol.Store, error) {
@@ -199,7 +199,6 @@ func (r *ordinaryInstaller) openSelector(step string, role **ordinaryInstallatio
 	return r.kept(step+" record", err, reflect.DeepEqual(got, want))
 }
 
-// dispatch lists the later steps, decides the static order on the created owners and then checks the root.
 func (r *ordinaryInstaller) dispatch(ctx context.Context) bool {
 	r.later = []func() bool{
 		func() bool {
@@ -210,7 +209,8 @@ func (r *ordinaryInstaller) dispatch(ctx context.Context) bool {
 		},
 		func() bool { return r.kept("close", r.host.closeStore(r.original), true) },
 		func() bool { // A fresh Store opens only after the clean close.
-			return r.openSelector("reopen", &r.selector, paircontrol.RecordV1{Identity: r.id, Sequence: 1, Selector: 2, Selected: &r.binding}, paircontrol.OpenV1)
+			want := paircontrol.RecordV1{Identity: r.id, Sequence: 1, Selector: 2, Selected: &r.binding}
+			return r.openSelector("reopen", &r.selector, want, paircontrol.OpenV1)
 		},
 		func() bool { return r.kept("transfer", r.host.checkRoot(), true) },
 	}
@@ -225,7 +225,6 @@ func (r *ordinaryInstaller) dispatch(ctx context.Context) bool {
 	return r.pair.AdmitV1() && r.rooted()
 }
 
-// rooted keeps the unchanged error of a failed root check as the primary one and sets the result of the refusal.
 func (r *ordinaryInstaller) rooted() bool {
 	r.out.Err, r.pair.Result = r.host.checkRoot(), ""
 	if err := r.out.Err; errors.Is(err, errOrdinaryBasisRoot) || errors.Is(err, syscall.EXDEV) || errors.Is(err, os.ErrNotExist) {
@@ -236,7 +235,7 @@ func (r *ordinaryInstaller) rooted() bool {
 	return r.out.Err == nil
 }
 
-// run holds one own charge until the header guard and then the protection of the producer have ended, on an unwind too. It then checks the root.
+// run holds one own charge until the header guard and then the protection of the producer have ended, on an unwind too.
 func (r *ordinaryInstaller) run() bool {
 	r.pair.Err = r.in.Reservations.WithOperation(mdbx.LaneOperation, func(account *mdbx.OperationAccount) error {
 		return account.WithGrowingReservationV1(func(charge func(uint64) error) error {
@@ -254,8 +253,10 @@ func (r *ordinaryInstaller) run() bool {
 	return r.pair.Result == consensus.OrdinaryPairAcceptedV1 && r.out.Step == "" && r.kept("handoff", r.host.checkRoot(), true)
 }
 
-// establishHeaders publishes the received set on the header owner of the host or decides the refusal. After the evidence it refuses a list whose capacity exceeds the allowance.
 func (r *ordinaryInstaller) establishHeaders(allowance uint64) bool {
+	results := [HeaderContextConsumed148V1 + 1]string{
+		HeaderContextUnavailable148V1: consensus.OrdinaryPairRecoveryV1, HeaderContextStale148V1: consensus.OrdinaryPairStaleV1, HeaderContextCapacity148V1: consensus.OrdinaryPairCapacityV1,
+	}
 	in := r.initialHeaders()
 	if in.checkInitialEvidence148() == (HeaderContextDecision148V1{}) && uint64(cap(in.observation.received))*uint64(reflect.TypeFor[HeaderCandidateRecord148V1]().Size()) > allowance {
 		r.pair.Result = consensus.OrdinaryPairCapacityV1
@@ -270,7 +271,7 @@ func (r *ordinaryInstaller) establishHeaders(allowance uint64) bool {
 	case d == hctxCandidate(HeaderCandidateMissingParent148V1):
 		r.pair.Result = consensus.OrdinaryPairRecoveryV1
 	default:
-		r.pair.Result = cmp.Or([HeaderContextConsumed148V1 + 1]string{HeaderContextUnavailable148V1: consensus.OrdinaryPairRecoveryV1, HeaderContextStale148V1: consensus.OrdinaryPairStaleV1, HeaderContextCapacity148V1: consensus.OrdinaryPairCapacityV1}[d.Outcome], consensus.OrdinaryPairInvariantV1)
+		r.pair.Result = cmp.Or(results[d.Outcome], consensus.OrdinaryPairInvariantV1)
 	}
 	return false
 }
@@ -297,21 +298,22 @@ func (r *ordinaryInstaller) CurrentV1(*initialHeaderObservation148) (bool, error
 	return r.in.Headers.Producer.CurrentV1(r.in.Headers)
 }
 
-// matchesHeaders binds an inventory to the publication and the received records, by now one chain with the last one as its tip. It also gives the capacity of their list.
+// matchesHeaders binds an inventory to the publication and the received records, by now one chain with the last one as its tip.
 func (r *ordinaryInstaller) matchesHeaders(inv *consensus.HeaderCandidateInventory148V1) (held int, same bool) {
-	return cap(r.in.Headers.Received), inv.Version == r.out.Publication.Version && len(inv.Headers) == len(r.in.Headers.Received) &&
-		r.host.liveSource() == ordinaryBasisSource{incarnation: r.in.Incarnation, version: inv.Version, source: r.in.Headers.Source} &&
-		slices.EqualFunc(inv.Tips, r.in.Headers.Received[max(len(r.in.Headers.Received)-1, 0):], func(tip [32]byte, last HeaderCandidateRecord148V1) bool { return tip == last.Hash }) &&
-		!slices.ContainsFunc(r.in.Headers.Received, func(record HeaderCandidateRecord148V1) bool { return !slices.Contains(inv.Headers, record.Raw) })
+	h := r.in.Headers
+	return cap(h.Received), inv.Version == r.out.Publication.Version && len(inv.Headers) == len(h.Received) &&
+		r.host.liveSource() == ordinaryBasisSource{incarnation: r.in.Incarnation, version: inv.Version, source: h.Source} &&
+		slices.EqualFunc(inv.Tips, h.Received[max(len(h.Received)-1, 0):], func(tip [32]byte, last HeaderCandidateRecord148V1) bool { return tip == last.Hash }) &&
+		!slices.ContainsFunc(h.Received, func(record HeaderCandidateRecord148V1) bool { return !slices.Contains(inv.Headers, record.Raw) })
 }
 
 // inspectionKept names the pair with the full observed native transaction as its historical stamp.
 func (r *ordinaryInstaller) inspectionKept(sample mdbx.Inspection, err error) bool {
-	r.binding = paircontrol.PairBindingV1{Database: paircontrol.DatabaseLocationV1{Form: 2, Location: "data", DatabaseID: r.in.DatabaseID}, CurrentGeneration: 1, LagGeneration: 2, AuthoritySequence: sample.RecentTxnID}
+	r.binding = paircontrol.PairBindingV1{CurrentGeneration: 1, LagGeneration: 2, AuthoritySequence: sample.RecentTxnID}
+	r.binding.Database = paircontrol.DatabaseLocationV1{Form: 2, Location: "data", DatabaseID: r.in.DatabaseID}
 	return r.kept("inspect", err, true)
 }
 
-// selectionKept keeps the result of the selection and accepts only its clean NEW at sequence one.
 func (r *ordinaryInstaller) selectionKept(result paircontrol.ResultV1, err error) bool {
 	r.out.Selection = &result
 	return r.kept("select", err, result == paircontrol.ResultV1{Truth: paircontrol.NEWV1, Sequence: 1})
