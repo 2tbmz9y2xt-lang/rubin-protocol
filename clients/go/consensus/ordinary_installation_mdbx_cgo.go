@@ -27,20 +27,18 @@ const (
 	OrdinaryPairIOV1             = "LOCAL_RESOURCE_UNAVAILABLE(storage_io)"
 )
 
-// OrdinaryPairOutcomeV1 is the native tuple with its projection. Stage is zero while the native owner was not called. Err is
-// unchanged, except that a lone stop of this call becomes nil. ErrTreePairAlreadyPresentV1 alone in Err has no Result or Route.
+// OrdinaryPairOutcomeV1 is the native tuple with its projection.
 type OrdinaryPairOutcomeV1 struct {
 	Truth         mdbx.CommitTruth
-	Stage         mdbx.UpdateStage
+	Stage         mdbx.UpdateStage // zero while the native owner was not called
 	Index         int
 	Handed        bool
 	Result, Route string
 	Target        mdbx.RecoveryTargetV1 // set with OrdinaryPairPositiveTargetV1
-	Err           error
+	Err           error                 // unchanged, but nil for a lone stop. ErrTreePairAlreadyPresentV1 has no Result or Route
 }
 
-// OrdinaryPairV1 is one first pair on Store. In the native callback Establish publishes the source on Headers, or sets Result or
-// Route here and returns false, and Matches compares an inventory with that publication. Both, Genesis and the outcome are set.
+// OrdinaryPairV1 is one first pair on Store. Genesis, both functions and the outcome are set, and the functions run in the callback.
 type OrdinaryPairV1 struct {
 	Store        *mdbx.Store
 	Genesis      *PublishedGenesisContextV1
@@ -48,8 +46,8 @@ type OrdinaryPairV1 struct {
 	Profile      mdbx.StorageProfileV1
 	Headers      HeaderCandidateView148V1
 	Reservations *mdbx.OperationReservationOwner
-	Establish    func() bool
-	Matches      func(*HeaderCandidateInventory148V1) bool
+	Establish    func() bool                               // publishes the source on Headers, or sets Result or Route and returns false
+	Matches      func(*HeaderCandidateInventory148V1) bool // whether an inventory is exactly that publication
 	*OrdinaryPairOutcomeV1
 	entry replayEntryCall
 }
@@ -83,8 +81,7 @@ func ordinaryPairFaultV1(fault bool, message string) error {
 	return nil
 }
 
-// InitializeV1 creates the empty CURRENT 1 and LAG 2 once (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.6) and runs settle on a clean
-// NEW only, under the header guard. With refused set the native census decides first and then returns it on a proved absence.
+// InitializeV1 creates the pair once (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.6). A proved absence returns a set refused unchanged.
 func (p *OrdinaryPairV1) InitializeV1(account *mdbx.OperationAccount, refused error, settle func()) {
 	p.entry.sentinel = errors.New("ordinary pair decision")
 	defer p.entry.runRelease()
@@ -95,11 +92,10 @@ func (p *OrdinaryPairV1) InitializeV1(account *mdbx.OperationAccount, refused er
 	p.Truth, p.Stage, p.Index, p.Handed, p.Err = p.Store.InitializeTreePairV1(account, p.Profile, p.Genesis.ChainID, p.Genesis.GenesisHash, qualify)
 	p.projectV1()
 	if p.Result == OrdinaryPairAcceptedV1 {
-		settle()
+		settle() // under the header guard
 	}
 }
 
-// stopV1 records a decision and returns the exact stop of this call.
 func (p *OrdinaryPairV1) stopV1(result string) error {
 	p.entry.result = result
 	return p.entry.sentinel

@@ -14,9 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"testing"
 	"unsafe"
@@ -179,7 +177,7 @@ func oiNew(t *testing.T, profile mdbx.StorageProfileV1, received ...HeaderCandid
 // install calls the installation itself.
 func (w *oiWorld) install(ctx context.Context) {
 	w.t.Helper()
-	w.installed, w.out = InstallOrdinaryMDBX(ctx, &w.in)
+	w.installed, w.out = InstallOrdinaryMDBX(ctx, w.in)
 }
 
 // drive runs work under the real admission and disposal, so that a test can reach the owners between them. It proves nothing
@@ -188,7 +186,7 @@ func (w *oiWorld) drive(work func(*ordinaryInstaller) bool) {
 	w.t.Helper()
 	r := &ordinaryInstaller{in: &w.in, release: func() {}}
 	w.r = r
-	if !r.createRoot() {
+	if !r.createRoot() || !r.lockRoot() {
 		w.t.Fatalf("root: %+v", r.out)
 	}
 	defer func() {
@@ -298,7 +296,7 @@ func (w *oiWorld) free(what string) {
 // again requires that another installation at the same path is refused with the cause of the name.
 func (w *oiWorld) again() {
 	w.t.Helper()
-	installed, out := InstallOrdinaryMDBX(w.t.Context(), &w.in)
+	installed, out := InstallOrdinaryMDBX(w.t.Context(), w.in)
 	if installed != nil || out.Step != "root" || !errors.Is(out.Err, fs.ErrExist) {
 		w.t.Fatalf("second installation: %t %+v", installed != nil, out)
 	}
@@ -356,6 +354,7 @@ func TestOrdinaryInstallationMDBX(t *testing.T) {
 	t.Run("other inventories", oiOtherInventories)
 	t.Run("later steps", oiLaterSteps)
 	t.Run("ending context", oiEndingContext)
+	t.Run("changed variable of the caller", oiChangedVariable)
 	t.Run("selector beside an error", oiSelectorBesideError)
 	t.Run("changed root", oiChangedRoot)
 	t.Run("selection results", oiSelectionResults)
@@ -363,8 +362,9 @@ func TestOrdinaryInstallationMDBX(t *testing.T) {
 	t.Run("record comparison", oiRecordComparison)
 }
 
-// oiOwnCharge adds the real sizes of the values that live during the charge. The request and its headers are the caller's one
-// backing. A root has at most 768 bytes, and the longest name below it is the selector.
+// oiOwnCharge adds the real sizes of the installation's own values that live during the charge. The request is its by-value
+// parameter. The variable of the caller is no value of the installation. A root has at most 768 bytes, and the longest name below
+// it is the selector.
 func oiOwnCharge(t *testing.T) {
 	const selectorPart, livePart = 196_608, 8_192
 	cxEqual(t, "charge", []uint64{ordinaryInstallationBytes, ordinaryBasisJournalBytes}, []uint64{oiOwn, 7_048})
@@ -499,13 +499,13 @@ func oiDirectoryModes(t *testing.T) {
 	}
 }
 
-// oiRefusedRoot refuses the admission after a changed root and the host after a competing lock of the created root.
+// oiRefusedRoot changes the locked root before its admission and takes the lock of the created root before the host.
 func oiRefusedRoot(t *testing.T) {
 	t.Run("admission", func(t *testing.T) {
 		w := oiNew(t, mdbx.StorageProfilePrunedV1)
 		r := &ordinaryInstaller{in: &w.in, release: func() {}}
 		w.r = r
-		cxEqual(t, "created root", r.createRoot(), true)
+		cxEqual(t, "created and locked root", r.createRoot() && r.lockRoot(), true)
 		journalHeaderMust(t, os.Chmod(w.in.Root, 0o750))
 		entered := 0
 		r.admitted(func() { entered++ })
@@ -519,49 +519,18 @@ func oiRefusedRoot(t *testing.T) {
 	})
 	t.Run("host", func(t *testing.T) {
 		w := oiNew(t, mdbx.StorageProfilePrunedV1)
-		parent := filepath.Dir(w.in.Root)
-		for attempt := range 5000 {
-			w.in.Root = filepath.Join(parent, strconv.Itoa(attempt))
-			if r := oiContendedRoot(t, w.in.Root, &w.in); r != nil {
-				if r.host != nil || r.out.Step != "root" || r.out.Result != "" || !errors.Is(r.out.Err, syscall.EWOULDBLOCK) {
-					t.Fatalf("host of a held root: %+v", r.out)
-				}
-				w.free("after a refused host")
-				return
-			}
+		r := &ordinaryInstaller{in: &w.in, release: func() {}}
+		cxEqual(t, "created root", r.createRoot(), true)
+		rival, _, err := filelock.AcquireDirectory(w.in.Root)
+		journalHeaderMust(t, err)
+		if r.lockRoot() || r.host != nil || r.out.Step != "root" || r.out.Result != "" || !errors.Is(r.out.Err, syscall.EWOULDBLOCK) {
+			t.Fatalf("host of a held root: %+v", r.out)
 		}
-		t.Fatal("no competing lock before that of the host")
+		w.unused()
+		journalHeaderMust(t, rival.Release())
+		w.free("after a refused host")
+		w.again()
 	})
-}
-
-// oiContendedRoot creates one root while another goroutine tries to lock it, and returns the installer that lost the lock.
-func oiContendedRoot(t *testing.T, root string, in *OrdinaryInstallationRequestV1) *ordinaryInstaller {
-	t.Helper()
-	var other *filelock.Handle
-	ready, stop := make(chan struct{}), make(chan struct{})
-	var rival sync.WaitGroup
-	rival.Go(func() {
-		close(ready)
-		for other == nil {
-			select {
-			case <-stop:
-				return
-			default:
-				other, _, _ = filelock.AcquireDirectory(root)
-			}
-		}
-	})
-	<-ready
-	r := &ordinaryInstaller{in: in, release: func() {}}
-	created := r.createRoot()
-	close(stop)
-	rival.Wait()
-	journalHeaderMust(t, other.Release())
-	if created {
-		journalHeaderMust(t, r.host.lock.Release())
-		return nil
-	}
-	return r
 }
 
 // oiExistingNames refuses a present root of each listed kind before any owner is created and leaves it as it was.
@@ -1243,6 +1212,30 @@ func oiEndingContext(t *testing.T) {
 	}
 	obSame(t, "context after the installation", ctx.Err(), context.Canceled)
 	cxEqual(t, "selection", w.out.Selection, &paircontrol.ResultV1{Truth: paircontrol.NEWV1, Sequence: 1})
+}
+
+// oiChangedVariable changes the request variable of the caller during the currency call. The installation keeps its own request.
+func oiChangedVariable(t *testing.T) {
+	w := oiNew(t, mdbx.StorageProfilePrunedV1, initSet().root)
+	valid := w.in
+	w.source.atCurrency = func() {
+		w.in.Genesis.GenesisHash[0]++
+		w.in.Genesis.ChainID[0]++
+		w.in.DatabaseID[0]++
+	}
+	w.install(t.Context())
+	w.in = valid
+	if w.installed == nil {
+		t.Fatalf("not installed: %+v", w.out)
+	}
+	record, err := w.installed.selector.store.ObserveV1()
+	journalHeaderMust(t, err)
+	cxEqual(t, "selected database and identity", []any{record.Selected.Database.DatabaseID, record.Identity.ChainID, record.Identity.GenesisHash}, []any{valid.DatabaseID, valid.Genesis.ChainID, valid.Genesis.GenesisHash})
+	journalHeaderMust(t, w.installed.host.selected.View(func(r *mdbx.Reader) error {
+		root, present, err := r.ReadTreeRootBindingV1(1)
+		cxEqual(t, "stored identity", []any{present, root.DatabaseID, root.ChainID, root.GenesisHash}, []any{true, valid.DatabaseID, valid.Genesis.ChainID, valid.Genesis.GenesisHash})
+		return err
+	}))
 }
 
 // oiSelectorBesideError returns a usable selector Store beside an error. The host keeps and closes exactly that Store.

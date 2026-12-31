@@ -22,11 +22,10 @@ import (
 const ordinaryInstallationBytes uint64 = 196_608 + ordinaryBasisJournalBytes + 8_192
 
 // OrdinaryHeaderProducer148V1 owns the received-header source. ProtectV1 holds it unchanged until release, which runs once, also
-// on an unwind. It returns the handed pointer itself for the protected observation. Any other pointer is a detached read, and a
-// nil release holds nothing. CurrentV1 runs under that protection: false is a stale source, true with an error an unavailable one.
+// on an unwind. It returns the handed pointer itself for the protected observation, another one for a detached read, or no release.
 type OrdinaryHeaderProducer148V1 interface {
 	ProtectV1(observation *OrdinaryHeaders148V1) (protected *OrdinaryHeaders148V1, release func())
-	CurrentV1(observation *OrdinaryHeaders148V1) (bool, error)
+	CurrentV1(observation *OrdinaryHeaders148V1) (bool, error) // while protected: false is stale, true with an error unavailable
 }
 
 // OrdinaryHeaders148V1 is one read of the source at one revision. Complete separates an empty set from missing evidence.
@@ -38,8 +37,7 @@ type OrdinaryHeaders148V1 struct {
 	Producer OrdinaryHeaderProducer148V1
 }
 
-// OrdinaryInstallationRequestV1 asks for a new installation at Root. The caller protects the parent directory of Root and
-// keeps all values unchanged during the call. HeadersErr is a failed read of the source, a nil Headers an absent one.
+// OrdinaryInstallationRequestV1 asks for one new root. Its parent stays protected and what the values point to unchanged.
 type OrdinaryInstallationRequestV1 struct {
 	Root                       string // absolute, clean, absent and at most 768 bytes
 	InstallationID, DatabaseID [32]byte
@@ -51,16 +49,15 @@ type OrdinaryInstallationRequestV1 struct {
 	Candidates                 HeaderCandidateLimits148V1
 	Contexts                   HeaderContextLimits148V1
 	Incarnation                uint64
-	Headers                    *OrdinaryHeaders148V1
-	HeadersErr                 error
+	Headers                    *OrdinaryHeaders148V1 // nil for an absent read
+	HeadersErr                 error                 // of a failed read
 	Reservations               *mdbx.OperationReservationOwner
 }
 
-// OrdinaryInstallationOutcomeV1 reports the reached results, none of which permits use. Step names the failed step, Err its
-// unchanged error and Result its token, which is empty when another owner or a system call failed outside the native step.
+// OrdinaryInstallationOutcomeV1 reports the reached results, none of which permits use.
 type OrdinaryInstallationOutcomeV1 struct {
-	Step, Result string
-	Err, Cleanup error
+	Step, Result string // the failed step and its token, which is empty for an error of another owner outside the native step
+	Err, Cleanup error  // the unchanged primary error and that of the later closes
 	Publication  HeaderCandidatePublication148V1
 	Decision     HeaderContextDecision148V1
 	Pair         consensus.OrdinaryPairOutcomeV1
@@ -92,12 +89,11 @@ type ordinaryInstaller struct {
 	out                OrdinaryInstallationOutcomeV1
 }
 
-// InstallOrdinaryMDBX creates one installation, commits its empty native pair, selects that pair once and returns it only after
-// a fresh open shows exactly the selected record. A known commit with an error transfers nothing. A failure, panic or Goexit
-// closes the owned Stores and releases the root unless one of their closes failed. A constructor without a Store leaves none.
-func InstallOrdinaryMDBX(ctx context.Context, in *OrdinaryInstallationRequestV1) (installed *OrdinaryInstallationV1, out OrdinaryInstallationOutcomeV1) {
-	r := &ordinaryInstaller{in: in, release: func() {}}
-	if r.createRoot() {
+// InstallOrdinaryMDBX returns an installation only after a fresh open shows exactly the pair that it committed and selected once.
+// Otherwise, also on a panic or Goexit, it closes each Store that a constructor returned and releases the root if all closed.
+func InstallOrdinaryMDBX(ctx context.Context, in OrdinaryInstallationRequestV1) (installed *OrdinaryInstallationV1, out OrdinaryInstallationOutcomeV1) {
+	r := &ordinaryInstaller{in: &in, release: func() {}}
+	if r.createRoot() && r.lockRoot() {
 		defer func() { installed, out = r.finish() }()
 		r.admitted(func() { r.settled = r.prepare() && r.dispatch(ctx) && r.run() })
 	}
@@ -115,7 +111,7 @@ func (r *ordinaryInstaller) kept(step string, err error, same bool) bool {
 	return err == nil
 }
 
-// createRoot runs the checks of the later owners that need no effect, then creates and locks the root before anything below it.
+// createRoot runs the checks of the later owners that need no effect and then creates the root.
 func (r *ordinaryInstaller) createRoot() bool {
 	r.id = paircontrol.IdentityV1{DatabaseRoot: r.in.Root, Identity: policycontrol.Identity{InstallationID: r.in.InstallationID, ChainID: r.in.Genesis.ChainID, GenesisHash: r.in.Genesis.GenesisHash, Profile: policycontrol.ProfileV1}}
 	_, location := paircontrol.EncodeDatabaseLocationV1(paircontrol.DatabaseLocationV1{Form: 1, Location: r.in.Root, DatabaseID: r.in.DatabaseID})
@@ -125,10 +121,13 @@ func (r *ordinaryInstaller) createRoot() bool {
 	if _, absent := policycontrol.Open("", r.id.Identity); err == nil && !errors.Is(absent, policycontrol.ErrMissingControl) {
 		err = absent // Without a path a valid identity finds no policy.
 	}
-	if !r.kept("root", err, true) || !r.kept("root", makeDirectory(r.in.Root), true) {
-		return false
-	}
-	r.host, _, err = newOrdinaryBasisHost(ordinaryBasisConfig{root: r.in.Root, installation: r.id.Identity, candidates: r.in.Candidates, contexts: r.in.Contexts, incarnation: r.in.Incarnation})
+	return r.kept("root", err, true) && r.kept("root", makeDirectory(r.in.Root), true)
+}
+
+// lockRoot takes the custody of the created root before anything is created below it.
+func (r *ordinaryInstaller) lockRoot() bool {
+	host, _, err := newOrdinaryBasisHost(ordinaryBasisConfig{root: r.in.Root, installation: r.id.Identity, candidates: r.in.Candidates, contexts: r.in.Contexts, incarnation: r.in.Incarnation})
+	r.host = host
 	return r.kept("root", err, true)
 }
 
@@ -244,8 +243,12 @@ func (r *ordinaryInstaller) run() bool {
 	r.pair.Err = r.in.Reservations.WithOperation(mdbx.LaneOperation, func(account *mdbx.OperationAccount) error {
 		return account.WithGrowingReservationV1(func(charge func(uint64) error) error {
 			defer func() { r.release() }()
-			r.pair.InitializeV1(account, charge(ordinaryInstallationBytes), func() { // The first failure ends the later steps.
-				_ = slices.ContainsFunc(r.later, func(step func() bool) bool { return !step() })
+			r.pair.InitializeV1(account, charge(ordinaryInstallationBytes), func() {
+				for _, step := range r.later {
+					if !step() {
+						return
+					}
+				}
 			})
 			return r.pair.Err
 		})
@@ -280,8 +283,11 @@ func (r *ordinaryInstaller) initialHeaders() initialHeaders148 {
 	}
 	in.observation = &initialHeaderObservation148{source: h.Source, complete: h.Complete, received: h.Received, producer: r}
 	protected, release := h.Producer.ProtectV1(h)
-	if release != nil { // Another pointer than h protects no observation of this call.
-		r.release, in.protection = release, &initialHeaderProtection148{owner: r.host.headers, observation: map[*OrdinaryHeaders148V1]*initialHeaderObservation148{h: in.observation}[protected]}
+	if release != nil {
+		r.release, in.protection = release, &initialHeaderProtection148{owner: r.host.headers}
+	}
+	if release != nil && protected == h {
+		in.protection.observation = in.observation
 	}
 	return in
 }
