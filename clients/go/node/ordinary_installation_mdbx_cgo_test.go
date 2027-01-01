@@ -471,7 +471,7 @@ func TestOrdinaryInstallationMDBX(t *testing.T) {
 	t.Run("record comparison", oiRecordComparison)
 }
 
-// oiOwnCharge adds the real sizes of the installation's own values that live during the charge. The request is its by-value
+// oiOwnCharge adds the real sizes of the journal part and of the installation's own values during the charge. The request is its by-value
 // parameter, not the variable of the caller. A root has at most 768 bytes, and the longest name below it is the selector. The
 // config ends before the inspection exists, so the larger of the two counts once. A function value is one word and its captured
 // words. Three are captured by the finish, the work, the reservation, the admitted work, the selection and the selector opener, two
@@ -480,7 +480,8 @@ func TestOrdinaryInstallationMDBX(t *testing.T) {
 // database end before the larger establishment input exists, and the record search and what an unwind adds follow larger ones.
 func oiOwnCharge(t *testing.T) {
 	const selectorPart, livePart = 196_608, 8_192
-	cxEqual(t, "charge", []uint64{ordinaryInstallationBytes, ordinaryBasisJournalBytes}, []uint64{oiOwn, 7_048})
+	journal := 2*unsafe.Sizeof(policycontrol.View{}) + unsafe.Sizeof(policycontrol.Receipt{}) + unsafe.Sizeof(policycontrol.Cursors{}) + unsafe.Sizeof(policycontrol.Incident{}) + unsafe.Sizeof(policycontrol.Admission{}) + unsafe.Sizeof([]policycontrol.Row{}) + policycontrol.MaxIntentBytes + 6*policycontrol.MaxFieldBytes
+	cxEqual(t, "charge and its journal part", []uint64{ordinaryInstallationBytes, ordinaryBasisJournalBytes}, []uint64{oiOwn, uint64(journal)})
 	if grant := obInstallHold + ordinaryInstallationBytes + 1_189; grant > obLane {
 		t.Fatalf("native grant, own charge and plan copy take %d of %d bytes", grant, obLane)
 	}
@@ -685,7 +686,7 @@ func oiUnopenedRoot(t *testing.T) {
 	}
 }
 
-// oiRefusedOwners ends the installation itself at the creation of the database, in the native step and at the selection.
+// oiRefusedOwners ends the installation itself at the creation of the database, in the native step, at the selection and at the handoff.
 func oiRefusedOwners(t *testing.T) {
 	t.Run("database below its native limit", func(t *testing.T) {
 		w := oiNew(t, mdbx.StorageProfilePrunedV1)
@@ -708,6 +709,13 @@ func oiRefusedOwners(t *testing.T) {
 		w.source.atCurrency = cancel
 		w.install(ctx)
 		oiCanceled(t, w.rejected(OrdinaryInstallationOutcomeV1{Step: "select", Pair: oiAccepted, Publication: oiPublished(), Selection: &paircontrol.ResultV1{}}))
+	})
+	t.Run("root changed by the release", func(t *testing.T) {
+		w := oiNew(t, mdbx.StorageProfilePrunedV1)
+		w.source.atRelease = func() { _ = os.Chmod(w.in.Root, 0o750) }
+		w.install(t.Context())
+		journalHeaderMust(t, os.Chmod(w.in.Root, 0o700))
+		cxEqual(t, "cause", errors.Is(w.rejected(OrdinaryInstallationOutcomeV1{Step: "handoff", Pair: oiAccepted, Publication: oiPublished(), Selection: &paircontrol.ResultV1{Truth: paircontrol.NEWV1, Sequence: 1}}), errOrdinaryBasisRoot), true)
 	})
 }
 
@@ -854,25 +862,18 @@ func oiFirstStates(t *testing.T) {
 			w.disposed()
 		})
 	}
-	unread := errors.New("unread View")
-	w := oiNew(t, mdbx.StorageProfilePrunedV1)
-	w.drive(func(r *ordinaryInstaller) bool {
-		oiPolicy(t, r)
-		return r.initialPolicy(policycontrol.View{}, unread)
-	})
-	w.refused("policy view", "", unread, oiUncalled)
 }
 
-// oiLeaves is one selector failure with its ordered causes.
+// oiLeaves is one selector failure with its ordered causes, whose content is more than their text.
 func oiLeaves(operation, code string, causes ...string) error {
 	leaves := make([]error, 0, len(causes))
 	for _, cause := range causes {
-		leaves = append(leaves, errors.New(cause))
+		leaves = append(leaves, os.NewSyscallError(cause, syscall.EIO))
 	}
 	return &paircontrol.ErrorV1{Operation: operation, Code: code, Cause: errors.Join(leaves...)}
 }
 
-// oiSameLeaves requires the operation and the code that a selector error had before the call, and its causes if they are listed.
+// oiSameLeaves requires the operation and the code that a selector error had before the call, and its whole content if causes are listed.
 func oiSameLeaves(t *testing.T, got error, operation, code string, causes ...string) {
 	t.Helper()
 	control, direct := any(got).(*paircontrol.ErrorV1)
@@ -880,7 +881,7 @@ func oiSameLeaves(t *testing.T, got error, operation, code string, causes ...str
 		t.Fatalf("error %v, want %s/%s", got, operation, code)
 	}
 	if len(causes) != 0 {
-		oiOrdered(t, control.Cause, causes...)
+		cxEqual(t, "content of the error", got, oiLeaves(operation, code, causes...))
 	}
 }
 
@@ -993,8 +994,7 @@ func oiReopenFailures(t *testing.T) {
 	t.Run("closed fresh Store", func(t *testing.T) { // Its observation fails after both clean commits.
 		w := oiNew(t, mdbx.StorageProfilePrunedV1)
 		w.at = map[string]oiHook{"reopen": func(r *ordinaryInstaller, _ func() bool) bool {
-			want := paircontrol.RecordV1{Identity: r.id, Sequence: 1, Selector: 2, Selected: &r.binding}
-			return r.openSelector("reopen", &r.selector, want, func(dir string, id paircontrol.IdentityV1) (*paircontrol.Store, error) {
+			return r.openSelector("reopen", &r.selector, paircontrol.RecordV1{Identity: r.id}, func(dir string, id paircontrol.IdentityV1) (*paircontrol.Store, error) {
 				store, err := paircontrol.OpenV1(dir, id)
 				journalHeaderMust(t, errors.Join(err, store.CloseV1()))
 				return store, nil

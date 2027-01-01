@@ -508,7 +508,7 @@ type oiCombination struct {
 }
 
 func oiCombinedFailures(t *testing.T) {
-	h, e := initSet(), errors.New("source failure")
+	h, e := initSet(), fmt.Errorf("outer: %w", errors.New("source failure"))
 	const plenty = obInstallHold + 1_189
 	present := func(err error) bool { return any(err) == any(mdbx.ErrTreePairAlreadyPresentV1) }
 	for _, c := range []oiCombination{
@@ -580,7 +580,7 @@ func oiCombined(t *testing.T, c oiCombination, mode uint32, foreign error) {
 	case mode == 0:
 		obSame(t, "lone stop", primary, nil)
 	default: // The stop of the call is neither the source failure nor a wrapper of anything.
-		cxEqual(t, "stop", []any{errors.Is(primary, foreign), errors.Unwrap(primary)}, []any{false, nil})
+		cxEqual(t, "stop", []any{errors.Is(primary, errors.Unwrap(foreign)), errors.Unwrap(primary)}, []any{false, nil})
 	}
 	w.refused("pair", want, native, oiOld(c.handed, want, c.route))
 	if c.left < obInstallHold {
