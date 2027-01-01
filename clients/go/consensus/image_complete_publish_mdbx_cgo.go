@@ -83,8 +83,8 @@ func newImageCompletePublisher(ctx context.Context, admission *imageCompleteAdmi
 
 // run makes the steps in order and returns the descriptor, or none with the first error. The admission holds the decision for an error that needed one,
 // and the projection of the native return judges a changed account and a refused debit or reservation. The history check compares the account from its entry
-// to its end, and the plan refuses a change since then through the receipt before it reserves anything. After the plan the attempt takes no hold on the
-// account, so a later change has no effect.
+// to its end, and the plan refuses a change since then before it reserves anything and compares the account until it returns. After that nothing goes
+// through the pointer, so a later change has no effect.
 func (p *imageCompletePublisher) run() (mdbx.TreeImagePublicationV1, error) {
 	err := imageHistorySteps(
 		p.bindBase,
