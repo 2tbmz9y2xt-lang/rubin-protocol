@@ -1223,7 +1223,7 @@ func oiRefusedSet(t *testing.T, profile mdbx.StorageProfileV1, c oiHeaders) {
 	w.refused("pair", c.result, nil, oiOld(false, c.result, c.route))
 	s := w.source
 	cxEqual(t, "uses", [4]int{s.protects, s.calls, s.inventories, s.guards}, c.uses)
-	cxEqual(t, "selection and held protection", []any{w.out.Selection == nil, s.held}, []any{true, 0})
+	cxEqual(t, "selection, held protection and last release", []any{w.out.Selection == nil, s.held, released}, []any{true, 0, []any{false, false, nil, uint64(0)}})
 	if s.calls != 0 {
 		cxEqual(t, "observation of the producer", s.handed == saved, true)
 	}

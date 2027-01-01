@@ -151,7 +151,7 @@ func (w *oiWorld) watched() *[]string {
 			}
 		}, run)
 		journalHeaderMust(w.t, err)
-		cxEqual(w.t, "state at the release", released, oiReleased(0, 1, oiOwn, 2))
+		cxEqual(w.t, "state at the release and native writes of the run", []any{released, len(written)}, []any{oiReleased(0, 1, oiOwn, 2), 5})
 	}
 	for _, name := range oiLater {
 		hook := w.at[name]
