@@ -24,7 +24,7 @@ func TestOrdinaryInstallationMDBXFixture(t *testing.T) {
 	t.Run("installed", oiInstalled)
 	t.Run("held positions", oiHeldPositions)
 	t.Run("charges", oiCharges)
-	t.Run("ended peers", oiEndedPeers)
+	t.Run("refused charge", oiRefusedCharge)
 	t.Run("changed root beside an abort", oiRootBesideAbort)
 	t.Run("store states", oiStoreStates)
 	t.Run("native faults", oiNativeFaults)
@@ -94,11 +94,11 @@ func oiFirstUse(t *testing.T, w *oiWorld, profile mdbx.StorageProfileV1) (stamp 
 		readErr := host.selected.View(func(r *mdbx.Reader) error {
 			got, present, err := r.ReadTreeAuthorityV1()
 			journalHeaderMust(t, errors.Join(r.RequireCanonicalOwnerVerificationV1(), err))
-			oiSameRow(t, "authority", present, got.Encode, authority.Encode)
+			cxEqual(t, "authority", []any{present, got}, []any{true, authority})
 			for generation := byte(1); generation <= 2; generation++ {
 				binding, present, err := r.ReadTreeRootBindingV1(uint64(generation))
 				journalHeaderMust(t, err)
-				oiSameRow(t, "role", present, binding.Encode, root.Encode)
+				cxEqual(t, "role", []any{present, binding}, []any{true, root})
 				counters, present, err := r.Get(mdbx.TreeSchemaV1DBIs()[0], []byte{0x10, 0, 0, 0, 0, 0, 0, 0, generation})
 				cxEqual(t, "counters", []any{counters, present, err}, []any{make([]byte, 16), true, nil})
 			}
@@ -121,15 +121,6 @@ func oiFirstUse(t *testing.T, w *oiWorld, profile mdbx.StorageProfileV1) (stamp 
 	journalHeaderMust(t, err)
 	cxEqual(t, "uses, initial policy, header version and guards", []any{entered, ordinaryBasisInitialView(&view), host.headers.VersionV1(), hcInnerOf(host.headers).guards}, []any{1, true, uint64(2), uint64(0)})
 	return stamp
-}
-
-// oiSameRow compares the canonical bytes of a stored value with those of the literal.
-func oiSameRow(t *testing.T, what string, present bool, got, want func() ([]byte, error)) {
-	t.Helper()
-	stored, err := got()
-	literal, wantErr := want()
-	journalHeaderMust(t, errors.Join(err, wantErr))
-	cxEqual(t, what, []any{present, stored}, []any{true, literal})
 }
 
 // holds requires at one position the live charge, the held producer, the header guards, the held root and a busy host.
@@ -157,9 +148,12 @@ func (w *oiWorld) watched() *[]string {
 	w.source.atRelease = func() {
 		*reached = append(*reached, "release")
 		released = []any{hcInnerOf(w.r.host.headers).guards, w.source.unguarded, w.live()}
+		obRootHeld(w.t, "release", w.in.Root)
 		obDenied(w.t, "release", w.r.host, w.r.host.headers, ordinaryBasisBusy)
+		obDenied(w.t, "release with another owner", w.r.host, other, ordinaryBasisBusy)
 	}
 	w.around = func(r *ordinaryInstaller, run func()) {
+		cxEqual(w.t, "live bytes after the creations", w.live(), oiOwn)
 		writes := 0
 		_, err := mdbx.FixturePairReadObservation(r.host.selected, func(site uint32) {
 			if site == 3 {
@@ -211,7 +205,7 @@ func oiHeldPositions(t *testing.T) {
 				w.succeeded()
 				cxEqual(t, "fresh selector", w.r.selector != w.r.original, true)
 				oiFirstUse(t, w, profile)
-				cxEqual(t, "positions", *reached, []string{"currency", "inventory", "protection", "inspect", "select", "close", "reopen", "transfer", "release"})
+				cxEqual(t, "positions", *reached, []string{"currency", "inventory", "protection", "inspect", "select", "close", "reopen", "release"})
 				// The one read after the writer is that of the inspection.
 				cxEqual(t, "index pages, reads before, writers, commits and reads after", []uint64{evidence.OldPulls[2], evidence.BeginOld, evidence.BeginWrite, evidence.Commits, evidence.BeginRead}, []uint64{1, 1, 1, 1, 1})
 				cxEqual(t, "uses and releases", []int{w.source.inventories, w.source.guards, w.source.unguarded, w.source.released}, []int{1, 1, 1, 1})
@@ -224,16 +218,17 @@ func oiHeldPositions(t *testing.T) {
 	}
 }
 
-// oiPeers holds two other operations of the same owner that leave exactly left bytes to run.
+// oiPeers holds two other operations of the same owner that leave exactly left further bytes to run.
 func oiPeers(t *testing.T, owner *mdbx.OperationReservationOwner, left uint64, run func()) {
 	t.Helper()
+	live := mdbx.FixtureReservationLive(owner)
 	hold := func(bytes uint64, next func() error) error {
 		return owner.WithOperation(mdbx.TreeOperation, func(a *mdbx.OperationAccount) error { return a.WithReservation(bytes, next) })
 	}
 	journalHeaderMust(t, hold(obTree, func() error {
-		return hold(obAggregate-left-obTree, func() error { run(); return nil })
+		return hold(obAggregate-live-left-obTree, func() error { run(); return nil })
 	}))
-	cxEqual(t, "live bytes after the peers", mdbx.FixtureReservationLive(owner), uint64(0))
+	cxEqual(t, "live bytes after the peers", mdbx.FixtureReservationLive(owner), live)
 }
 
 // oiCensus runs native and returns the live bytes at its first native read with the counts of its native transactions.
@@ -257,7 +252,7 @@ func oiOneCall(t *testing.T, evidence mdbx.SelectedDamageEvidence) {
 	cxEqual(t, "reads before, writers, commits, reads after and control rows", []uint64{evidence.BeginOld, evidence.BeginWrite, evidence.Commits, evidence.BeginRead, evidence.OldGets[0]}, []uint64{1, 0, 0, 0, 4})
 }
 
-// oiCharges leaves the own charge, the native grant and the plan copy one byte short and then exactly covered.
+// oiCharges covers the own charge exactly and leaves the native grant and the plan copy one byte short and then exactly covered.
 func oiCharges(t *testing.T) {
 	const own, grant, all = oiOwn, oiFunded, oiFunded + 1_189
 	for name, profile := range oiProfiles() {
@@ -266,7 +261,6 @@ func oiCharges(t *testing.T) {
 			handed, settled bool
 			calls           int
 		}{
-			{own - 1, 0, false, false, 0},
 			{own, own, false, false, 0},
 			{grant - 1, own, false, false, 0},
 			{grant, grant, true, false, 1},
@@ -278,10 +272,8 @@ func oiCharges(t *testing.T) {
 				var census uint64
 				var evidence mdbx.SelectedDamageEvidence
 				w.first = oiUntouched(t, false)
-				w.around = func(r *ordinaryInstaller, run func()) {
-					oiPeers(t, w.in.Reservations, c.left, func() { census, evidence = w.oiCensus(r, run) })
-				}
-				w.runs()
+				w.around = func(r *ordinaryInstaller, run func()) { census, evidence = w.oiCensus(r, run) }
+				oiPeers(t, w.in.Reservations, c.left, w.runs)
 				cxEqual(t, "live bytes at the census", census, obAggregate-c.left+c.census)
 				cxEqual(t, "currency calls and protections", []int{w.source.calls, w.source.protects, w.source.released}, []int{c.calls, c.calls, c.calls})
 				if c.settled {
@@ -301,29 +293,25 @@ func oiCharges(t *testing.T) {
 	}
 }
 
-// oiEndedPeers ends the peers between the refused own charge and the native call, which then takes its whole grant.
-func oiEndedPeers(t *testing.T) {
+// oiRefusedCharge installs below the least limit and then with one byte too little for the own charge. The same request succeeds
+// once there is room.
+func oiRefusedCharge(t *testing.T) {
 	w := oiNew(t, mdbx.StorageProfilePrunedV1)
-	w.first = oiUntouched(t, false)
-	var refused error
-	var census uint64
-	var evidence mdbx.SelectedDamageEvidence
-	w.drive(func(r *ordinaryInstaller) bool {
-		if !w.prepared(r) {
-			return false
+	refused := func() {
+		w.install(t.Context())
+		if err := w.uncreated(oiCapacity, ""); !mdbx.IsOperationReservationCapacity(err) {
+			t.Fatalf("refusal %v, want the exact capacity error", err)
 		}
-		r.pair.Err = w.in.Reservations.WithOperation(mdbx.LaneOperation, func(account *mdbx.OperationAccount) error {
-			oiPeers(t, w.in.Reservations, oiOwn-1, func() { refused = account.WithReservation(ordinaryInstallationBytes, obNothing) })
-			census, evidence = w.oiCensus(r, func() { r.pair.InitializeV1(account, refused, func() { t.Error("settled without a charge") }) })
-			return r.pair.Err
-		})
-		return false
-	})
-	oiOneCall(t, evidence)
-	cxEqual(t, "refusal and live bytes at the census", []any{mdbx.IsOperationReservationCapacity(refused), census}, []any{true, obInstallHold})
-	w.refused("pair", oiCapacity, refused, oiOld(false, oiCapacity, ""))
-	w.unused()
-	w.disposed()
+	}
+	owner := w.in.Reservations
+	below, err := mdbx.NewOperationReservationOwner(obAggregate - 1)
+	journalHeaderMust(t, err)
+	w.in.Reservations = below
+	refused()
+	w.in.Reservations = owner
+	oiPeers(t, owner, oiOwn-1, refused)
+	w.install(t.Context())
+	w.succeeded()
 }
 
 // oiRootBesideAbort changes the root during the currency call and fails the end of the native read too.
@@ -405,9 +393,9 @@ func oiEngine(t *testing.T, err error, class mdbx.EngineClass, code int, cause e
 	obSame(t, "engine cause", engine.Cause, cause)
 }
 
-// oiStoreStates meets a pair and an unusable authority at three charges. The state decides before the refusal and any source use.
+// oiStoreStates meets a pair and an unusable authority at two charges. The state decides before the refusal and any source use.
 func oiStoreStates(t *testing.T) {
-	for denied, left := range map[string]uint64{"no own charge": oiOwn - 1, "no native grant": oiOwn, "funded": oiFunded + 1_189} {
+	for denied, left := range map[string]uint64{"no native grant": 0, "funded": obInstallHold + 1_189} {
 		t.Run("present "+denied, func(t *testing.T) {
 			w := oiNew(t, mdbx.StorageProfilePrunedV1)
 			w.first = oiUntouched(t, true)
@@ -543,18 +531,17 @@ type oiCombination struct {
 
 func oiCombinedFailures(t *testing.T) {
 	h, e := initSet(), errors.New("source failure")
-	const plenty = oiFunded + 1_189
+	const plenty = obInstallHold + 1_189
 	present := func(err error) bool { return any(err) == any(mdbx.ErrTreePairAlreadyPresentV1) }
 	for _, c := range []oiCombination{
-		{name: "own charge", left: oiOwn - 1, result: oiCapacity, consumed: oiCapacity, primary: mdbx.IsOperationReservationCapacity},
-		{name: "native grant", left: oiOwn, result: oiCapacity, consumed: oiCapacity, primary: mdbx.IsOperationReservationCapacity},
-		{name: "native grant before a superseded source", left: oiOwn, change: func(w *oiWorld) {
+		{name: "native grant", result: oiCapacity, consumed: oiCapacity, primary: mdbx.IsOperationReservationCapacity},
+		{name: "native grant before a superseded source", change: func(w *oiWorld) {
 			cxEqual(w.t, "advance", w.source.advance(initRecords{h.child}), true)
 		}, result: oiCapacity, consumed: oiCapacity, primary: mdbx.IsOperationReservationCapacity},
-		{name: "plan copy", left: oiFunded, handed: true, result: oiCapacity, consumed: oiCapacity, primary: mdbx.IsOperationReservationCapacity},
+		{name: "plan copy", left: obInstallHold, handed: true, result: oiCapacity, consumed: oiCapacity, primary: mdbx.IsOperationReservationCapacity},
 		{name: "inventory allowance", received: initRecords{h.root}, left: plenty, change: func(w *oiWorld) { w.in.Candidates.MaxSnapshotBytes = 179 }, result: oiCapacity, consumed: oiCapacity},
 		{name: "list above its share", received: initRecords{h.root}, left: plenty, change: func(w *oiWorld) { oiRoom(w, 295_732) }, result: oiCapacity, consumed: oiCapacity},
-		{name: "present without a grant", left: oiOwn, present: true, consumed: oiIO, primary: present},
+		{name: "present without a grant", present: true, consumed: oiIO, primary: present},
 		{name: "reached target", received: initRecords{h.child}, left: plenty, route: consensus.OrdinaryPairPositiveTargetV1, consumed: oiIO},
 		{name: "full selection", received: initRecords{h.child, h.grand}, left: plenty, decision: HeaderContextDecision148V1{Outcome: HeaderContextNoneligible148V1}, route: consensus.OrdinaryPairFullSelectionV1, consumed: oiIO},
 		{name: "stale source", left: plenty, change: func(w *oiWorld) { w.source.answer = func() (bool, error) { return false, e } }, decision: HeaderContextDecision148V1{Outcome: HeaderContextStale148V1, Cause: e}, result: oiStale, consumed: oiStale},
@@ -613,7 +600,7 @@ func oiCombined(t *testing.T, c oiCombination, mode uint32, foreign error) {
 		cxEqual(t, "stop", []any{errors.Is(primary, foreign), errors.Unwrap(primary)}, []any{false, nil})
 	}
 	w.refused("pair", want, native, oiOld(c.handed, want, c.route))
-	if c.left < oiFunded {
+	if c.left < obInstallHold {
 		w.unused()
 	}
 	if mode == 0 {
@@ -859,7 +846,7 @@ func oiFailedOriginalClose(t *testing.T) {
 // oiInterruptedSteps ends an installation right before one of its later steps. Both committed images alone transfer nothing.
 func oiInterruptedSteps(t *testing.T) {
 	interrupted := errors.New("interrupted")
-	for step, selector := range map[string]uint8{"inspect": 1, "select": 1, "close": 2, "reopen": 2, "transfer": 2} {
+	for step, selector := range map[string]uint8{"inspect": 1, "select": 1, "close": 2, "reopen": 2} {
 		t.Run(step, func(t *testing.T) {
 			w := oiNew(t, mdbx.StorageProfilePrunedV1)
 			w.at = map[string]oiHook{step: func(r *ordinaryInstaller, _ func() bool) bool { return r.kept("interrupted", interrupted, true) }}

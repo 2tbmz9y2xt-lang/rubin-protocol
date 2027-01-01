@@ -38,7 +38,7 @@ type OrdinaryPairOutcomeV1 struct {
 	Err           error                 // unchanged, but nil for a lone stop. ErrTreePairAlreadyPresentV1 has no Result or Route
 }
 
-// OrdinaryPairV1 is one first pair on Store. Genesis, both functions and the outcome are set, and the functions run in the callback.
+// OrdinaryPairV1 is one first pair. AdmitV1 needs neither Store nor Headers, and InitializeV1 runs both functions in the callback.
 type OrdinaryPairV1 struct {
 	Store        *mdbx.Store
 	Genesis      *PublishedGenesisContextV1
@@ -54,23 +54,18 @@ type OrdinaryPairV1 struct {
 
 // AdmitV1 refuses the first static fault before any use of an owner, then routes a replay intent.
 func (p *OrdinaryPairV1) AdmitV1() bool {
-	p.Truth, p.Index, p.Err = mdbx.CommitTruthOld, -1, p.staticV1()
+	p.Truth, p.Index, p.Err = mdbx.CommitTruthOld, -1, cmp.Or(
+		replayEntryContext148(*p.Genesis),
+		ordinaryPairFaultV1(p.Kind != OrdinaryPairOrdinaryV1 && p.Kind != OrdinaryPairReplayIntentV1, "unsupported ordinary installation request kind"),
+		ordinaryPairFaultV1(p.Profile != mdbx.StorageProfilePrunedV1 && p.Profile != mdbx.StorageProfileArchiveV1, "invalid ordinary installation storage profile"),
+		ordinaryPairFaultV1(!initial148FirstGenesisOwnerV1(p.Reservations), "missing ordinary installation reservation owner"),
+	)
 	if p.Err != nil {
 		p.Result = selectedSideInvariant
 	} else if p.Kind == OrdinaryPairReplayIntentV1 {
 		p.Route = OrdinaryPairReplayRouteV1
 	}
 	return p.Err == nil && p.Route == ""
-}
-
-func (p *OrdinaryPairV1) staticV1() error {
-	return cmp.Or(
-		ordinaryPairFaultV1(p.Store == nil, "nil ordinary installation Store"),
-		replayEntryContext148(*p.Genesis),
-		ordinaryPairFaultV1(p.Kind != OrdinaryPairOrdinaryV1 && p.Kind != OrdinaryPairReplayIntentV1, "unsupported ordinary installation request kind"),
-		ordinaryPairFaultV1(p.Profile != mdbx.StorageProfilePrunedV1 && p.Profile != mdbx.StorageProfileArchiveV1, "invalid ordinary installation storage profile"),
-		ordinaryPairFaultV1(p.Headers == nil || !initial148FirstGenesisOwnerV1(p.Reservations), "missing ordinary installation header view or reservation owner"),
-	)
 }
 
 func ordinaryPairFaultV1(fault bool, message string) error {
@@ -80,15 +75,11 @@ func ordinaryPairFaultV1(fault bool, message string) error {
 	return nil
 }
 
-// InitializeV1 creates the pair once (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.6). A proved absence returns a set refused unchanged.
-func (p *OrdinaryPairV1) InitializeV1(account *mdbx.OperationAccount, refused error, settle func()) {
+// InitializeV1 creates the pair of an admitted request once (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.6).
+func (p *OrdinaryPairV1) InitializeV1(account *mdbx.OperationAccount, settle func()) {
 	p.entry.sentinel = errors.New("ordinary pair decision")
 	defer p.entry.runRelease()
-	qualify := p.qualifyV1
-	if refused != nil {
-		qualify = func(*mdbx.Reader, uint64) error { return refused }
-	}
-	p.Truth, p.Stage, p.Index, p.Handed, p.Err = p.Store.InitializeTreePairV1(account, p.Profile, p.Genesis.ChainID, p.Genesis.GenesisHash, qualify)
+	p.Truth, p.Stage, p.Index, p.Handed, p.Err = p.Store.InitializeTreePairV1(account, p.Profile, p.Genesis.ChainID, p.Genesis.GenesisHash, p.qualifyV1)
 	p.projectV1()
 	if p.Result == OrdinaryPairAcceptedV1 {
 		settle() // under the header guard
@@ -145,7 +136,6 @@ func (p *OrdinaryPairV1) chooseV1(reader *mdbx.Reader, inv HeaderCandidateInvent
 	return nil
 }
 
-// projectV1 decides the native result by stage. Only a lone stop of this call leaves Err.
 func (p *OrdinaryPairV1) projectV1() {
 	p.entry.planned = p.Handed
 	switch {
@@ -166,7 +156,6 @@ func (p *OrdinaryPairV1) crossedV1() bool {
 	return p.Stage == mdbx.UpdateStageCommitMayHaveCrossed && p.Handed && p.Index == -1 && (p.Err != nil || p.Truth == mdbx.CommitTruthNew)
 }
 
-// causesV1 gives the exact capacity refusal of the account and a present pair their own results before the cause priority.
 func (p *OrdinaryPairV1) causesV1() string {
 	parts := genesisMDBXCauses(p.Err)
 	for i, part := range parts {
