@@ -174,16 +174,9 @@ func (p *imageCompletePublisher) compareTarget() error {
 }
 
 // sum returns the sum of the products of terms, or zero after an overflow.
-func (c *imageCompletePrice) sum(terms ...[2]uint64) (total uint64) {
-	for _, term := range terms {
-		product, err := mulU64(term[0], term[1])
-		next, ok := retainedAddV1(total, product)
-		if err != nil || !ok {
-			c.overflow = true
-			return 0
-		}
-		total = next
-	}
+func (c *imageCompletePrice) sum(terms ...[2]uint64) uint64 {
+	total, ok := initial148TariffSumV1(0, terms)
+	c.overflow = c.overflow || !ok
 	return total
 }
 

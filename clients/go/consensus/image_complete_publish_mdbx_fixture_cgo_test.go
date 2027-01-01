@@ -79,8 +79,8 @@ func publishNative(controls, headers, entries, nodes uint64) func(*testing.T, *m
 	}
 }
 
-// publishWritesOf returns the native writes of a clean commit of six entries without a stored row of the index: the authority, the evidence and two bindings,
-// one delete and, for PRUNED, a quartet and a header at 721 heights.
+// publishWritesOf returns the native writes of an attempt with six entries and no stored row of the index that reaches its commit: the authority, the evidence
+// and two bindings, one delete and, for PRUNED, a quartet and a header at 721 heights.
 func publishWritesOf(w *historyTestWorld) uint64 {
 	if w.intent.Profile == mdbx.StorageProfileArchiveV1 {
 		return 5
@@ -225,13 +225,13 @@ func publishDamageCases(t *testing.T, s publishStores) []publishRead {
 	closed.unusable, tipped.tip = true, 2
 	work := imageHistoryFailure{
 		imageHistoryRow:     short.historyPoint(t, 2, refusalCurrent, 1),
-		imageHistoryVerdict: imageHistoryVerdict{"stored row", "index work", "integrity", "target index candidate"},
+		imageHistoryVerdict: imageHistoryVerdict{imageHistoryStoredRow, imageHistoryIndexWork, imageHistoryIntegrity, imageHistoryTargetIndex},
 		value:               refusalWork(3)(short.indexRow(t, 2, refusalCurrent, 1).Value), want: short.indexRow(t, 2, refusalCurrent, 1).Value, below: imageCompleteWork40FromUint64(1),
 	}
 	pruned := &s.pruned.world
 	header := imageHistoryFailure{
 		imageHistoryRow:     pruned.historyPoint(t, 3, 0, 0),
-		imageHistoryVerdict: imageHistoryVerdict{"shared damage", "shared header", "integrity", "nonlocalizable"},
+		imageHistoryVerdict: imageHistoryVerdict{imageHistorySharedDamage, imageHistorySharedHeader, imageHistoryIntegrity, imageHistoryNonLocalizable},
 		value:               bytes.Clone(pruned.facts[1].RawHeader[:]), want: bytes.Clone(pruned.facts[0].RawHeader[:]),
 	}
 	by := func(want publishWant, spent historyBudget, cause func(testing.TB, error), heights ...uint64) func(*testing.T, *publishAttempt) publishWant {
@@ -273,7 +273,7 @@ func publishDutyCases(t *testing.T, s publishStores) []publishRead {
 			category: testOutcomeStoreIntegrity, native: true, spent: historySum(derived, historyPoints(9), historyHeaderCost()),
 			cause: publishFinding(imageHistoryFailure{
 				imageHistoryRow:     s.pruned.world.historyPoint(t, 3, 0, 0),
-				imageHistoryVerdict: imageHistoryVerdict{"shared damage", "missing row", "integrity", "nonlocalizable"},
+				imageHistoryVerdict: imageHistoryVerdict{imageHistorySharedDamage, imageHistoryMissingRow, imageHistoryIntegrity, imageHistoryNonLocalizable},
 			}), heights: []uint64{720, 0},
 		}),
 	}, publishNative(12, 1, 24, 44)}}
@@ -286,7 +286,7 @@ func publishDutyCases(t *testing.T, s publishStores) []publishRead {
 		cases = append(cases, publishRead{publishCase{
 			name: publishProfile(row.stored) + "_evidence", stored: row.stored, next: "native", item: refusalDuty(refusalRecords, id),
 			want: func(_ *testing.T, a *publishAttempt) publishWant {
-				cause := publishFinding(imageHistoryFailure{imageHistoryRow: imageHistoryRow{key: append([]byte{0x12}, id[:]...)}, imageHistoryVerdict: historyControlVerdict("missing row")})
+				cause := publishFinding(imageHistoryFailure{imageHistoryRow: imageHistoryRow{key: append([]byte{0x12}, id[:]...)}, imageHistoryVerdict: historyControlVerdict(imageHistoryMissingRow)})
 				return publishWant{category: testOutcomeStoreIntegrity, native: true, cause: cause, spent: a.unbuilt(row.shape), heights: publishHeights(a.w)[:722]}
 			},
 		}, publishNative(13, row.headers, 24, 44)})
@@ -678,7 +678,7 @@ func publishReplacedAccounts() (rows []publishReplacedAccount) {
 	based.native, based.spent, based.heights = true, publishLookup, []uint64{720}
 	checked.native, checked.spent, checked.heights = true, historySum(publishLookup, historyPoints(2)), []uint64{720}
 	walked.native, walked.spent, walked.heights = true, publishPruned.walked(), []uint64{720}
-	walked.cause = publishFinding(imageHistoryFailure{imageHistoryVerdict: imageHistoryVerdict{"input contradiction", "receipt", "local invariant", ""}})
+	walked.cause = publishFinding(imageHistoryFailure{imageHistoryVerdict: imageHistoryVerdict{imageHistoryInputContradiction, imageHistoryReceipt, imageHistoryLocalInvariant, ""}})
 	for _, row := range []publishReplacedAccount{
 		{"in_the_admission", "incarnation", 0, 1, false, admitted, publishUntouched},
 		{"in_the_first_lookup", "lookup", 1, 20, false, based, publishUntouched},
@@ -784,7 +784,15 @@ func testPublishCrossed(t *testing.T, stored *historyStored, scenario mdbx.Selec
 	case mdbx.SelectedDamageCommitNew:
 		truth, category = mdbx.CommitTruthNew, testOutcomePersistNew
 	}
-	counts := a.selected(t, scenario, 0, []byte{2})
+	counts, writes := a.selected(t, scenario, 0, []byte{2}), mdbx.PairReadObservation{}
+	selected := a.arm
+	a.arm = func(run func()) {
+		selected(func() {
+			var err error
+			writes, err = mdbx.FixturePairReadObservation(a.w.store, nil, run)
+			logicalMDBXAssert(t, err == nil, "observe the writes: %v", err)
+		})
+	}
 	out := a.publish(t)
 	logicalMDBXAssert(t, allImageChecks(out.PairAcknowledged == proved, out.CursorRecorded == proved, !out.CursorUsable, out.PublicResult == category), "acknowledged %t, cursor recorded %t and usable %t, result %q", out.PairAcknowledged, out.CursorRecorded, out.CursorUsable, out.PublicResult)
 	want := outcomeBuildExpect(a.binding(), truth, mdbx.UpdateStageCommitMayHaveCrossed, category, false)
@@ -793,7 +801,7 @@ func testPublishCrossed(t *testing.T, stored *historyStored, scenario mdbx.Selec
 	commit, returned := any(out.NativeErr).(*mdbx.CommitError)
 	logicalMDBXAssert(t, returned && any(out.PrimaryCause) == any(commit.Cause), "first cause = %#v, want the identical cause of %#v", out.PrimaryCause, out.NativeErr)
 	a.assertSpent(t, publishCostsOf(a.w).whole(), publishHeights(a.w, publishPasses(a.w, 5)...))
-	logicalMDBXAssert(t, counts.Faults == 1, "native calls = %+v", *counts)
+	logicalMDBXAssert(t, allImageChecks(counts.Faults == 1, writes.Writes == publishWritesOf(a.w), counts.Deletes == 1), "writes %d, want %d, native calls %+v", writes.Writes, publishWritesOf(a.w), *counts)
 	assertPublishCalls(t, counts, 1, 1, 1, 1)
 	switch scenario {
 	case mdbx.SelectedDamageCommitOld:
