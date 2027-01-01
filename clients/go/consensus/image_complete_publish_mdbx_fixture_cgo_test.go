@@ -106,7 +106,7 @@ func publishFinding(want imageHistoryFailure) func(testing.TB, error) {
 	return func(t testing.TB, err error) {
 		t.Helper()
 		finding, direct := any(err).(*imageHistoryFailure)
-		logicalMDBXAssert(t, direct && reflect.DeepEqual(*finding, want), "first cause = %#v, want %#v", err, want)
+		logicalMDBXAssert(t, direct && reflect.DeepEqual([]any{*finding}, []any{want}), "first cause = %#v, want %#v", err, want)
 	}
 }
 
@@ -777,12 +777,17 @@ func TestPublishImageCompleteCrossing(t *testing.T) {
 func testPublishCrossed(t *testing.T, stored *historyStored, scenario mdbx.SelectedDamageScenario) {
 	a := newPublishAttempt(refusalWorld(t, stored), historyUniformBudget(1<<30))
 	old, proved := a.begin(t), scenario == mdbx.SelectedDamageCommitNew
-	truth, category := mdbx.CommitTruthUnknown, testOutcomePersistUnknown
+	var truth mdbx.CommitTruth
+	var category string
 	switch scenario {
 	case mdbx.SelectedDamageCommitOld:
 		truth, category = mdbx.CommitTruthOld, testOutcomePersistOld
 	case mdbx.SelectedDamageCommitNew:
 		truth, category = mdbx.CommitTruthNew, testOutcomePersistNew
+	case mdbx.SelectedDamageCommitThird:
+		truth, category = mdbx.CommitTruthUnknown, testOutcomePersistUnknown
+	default:
+		t.Fatalf("no expectation for scenario %d", scenario)
 	}
 	counts, writes := a.selected(t, scenario, 0, []byte{2}), mdbx.PairReadObservation{}
 	selected := a.arm
@@ -807,16 +812,17 @@ func testPublishCrossed(t *testing.T, stored *historyStored, scenario mdbx.Selec
 	case mdbx.SelectedDamageCommitOld:
 		a.assertRetained(t, out)
 		assertOutcomeReopenedOld(t, a.w, old)
-		return
 	case mdbx.SelectedDamageCommitNew:
 		a.assertRetained(t, out)
 		assertOutcomeCommittedRows(t, reopenOutcomeWorld(t, a.w), a.completeRun, old)
-		return
+	case mdbx.SelectedDamageCommitThird:
+		a.end(context.Canceled)
+		a.refuses(t, publishWant{category: testOutcomeLocalCanceled, unusable: true, cause: admissionRefusal(imageHistoryCanceled, context.Canceled)})
+		a.assertRetained(t, out)
+		assertOutcomeCorruptAuthorityReopen(t, a.w)
+	default:
+		t.Fatalf("no next call for scenario %d", scenario)
 	}
-	a.end(context.Canceled)
-	a.refuses(t, publishWant{category: testOutcomeLocalCanceled, unusable: true, cause: admissionRefusal(imageHistoryCanceled, context.Canceled)})
-	a.assertRetained(t, out)
-	assertOutcomeCorruptAuthorityReopen(t, a.w)
 }
 
 // testPublishStoppedWrite counts the writes up to the stop. A write is counted before its fault.
