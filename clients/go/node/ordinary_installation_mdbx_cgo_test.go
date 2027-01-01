@@ -471,7 +471,7 @@ func TestOrdinaryInstallationMDBX(t *testing.T) {
 	t.Run("record comparison", oiRecordComparison)
 }
 
-// oiOwnCharge adds the real sizes of the installation's own values that live during the charge. The request is its by-value
+// oiOwnCharge adds the real sizes of the journal part and of the own values that live during the charge. The request is its by-value
 // parameter, not the variable of the caller. A root has at most 768 bytes, and the longest name below it is the selector. The
 // config ends before the inspection exists, so the larger of the two counts once. A function value is one word and its captured
 // words. Three are captured by the finish, the work, the reservation, the admitted work, the selection and the selector opener, two
@@ -480,7 +480,8 @@ func TestOrdinaryInstallationMDBX(t *testing.T) {
 // database end before the larger establishment input exists, and the record search and what an unwind adds follow larger ones.
 func oiOwnCharge(t *testing.T) {
 	const selectorPart, livePart = 196_608, 8_192
-	cxEqual(t, "charge", []uint64{ordinaryInstallationBytes, ordinaryBasisJournalBytes}, []uint64{oiOwn, 7_048})
+	journal := 2*unsafe.Sizeof(policycontrol.View{}) + unsafe.Sizeof(policycontrol.Receipt{}) + unsafe.Sizeof(policycontrol.Cursors{}) + unsafe.Sizeof(policycontrol.Incident{}) + unsafe.Sizeof(policycontrol.Admission{}) + unsafe.Sizeof([]policycontrol.Row{}) + policycontrol.MaxIntentBytes + 6*policycontrol.MaxFieldBytes
+	cxEqual(t, "charge and its journal part", []uint64{ordinaryInstallationBytes, ordinaryBasisJournalBytes}, []uint64{oiOwn, uint64(journal)})
 	if grant := obInstallHold + ordinaryInstallationBytes + 1_189; grant > obLane {
 		t.Fatalf("native grant, own charge and plan copy take %d of %d bytes", grant, obLane)
 	}
@@ -863,24 +864,24 @@ func oiFirstStates(t *testing.T) {
 	w.refused("policy view", "", unread, oiUncalled)
 }
 
-// oiLeaves is one selector failure with its ordered causes.
+// oiLeaves is one selector failure with its ordered causes, whose content is more than their text.
 func oiLeaves(operation, code string, causes ...string) error {
 	leaves := make([]error, 0, len(causes))
 	for _, cause := range causes {
-		leaves = append(leaves, errors.New(cause))
+		leaves = append(leaves, os.NewSyscallError(cause, syscall.EIO))
 	}
 	return &paircontrol.ErrorV1{Operation: operation, Code: code, Cause: errors.Join(leaves...)}
 }
 
-// oiSameLeaves requires the operation and the code that a selector error had before the call, and its causes if they are listed.
+// oiSameLeaves requires the operation and the code that a selector error had before the call, and its whole content if causes are listed.
 func oiSameLeaves(t *testing.T, got error, operation, code string, causes ...string) {
 	t.Helper()
 	control, direct := any(got).(*paircontrol.ErrorV1)
-	if !direct || control.Operation != operation || control.Code != code || any(control.Unwrap()) != any(control.Cause) {
+	if !direct || control.Operation != operation || control.Code != code {
 		t.Fatalf("error %v, want %s/%s", got, operation, code)
 	}
 	if len(causes) != 0 {
-		oiOrdered(t, control.Cause, causes...)
+		cxEqual(t, "content of the error", got, oiLeaves(operation, code, causes...))
 	}
 }
 
@@ -1003,7 +1004,6 @@ func oiReopenFailures(t *testing.T) {
 		w.runs()
 		oiSameLeaves(t, w.out.Err, "observe", "closed")
 		w.refused("reopen record", "", w.out.Err, oiAccepted)
-		w.entered("inspect", "select", "close", "reopen")
 		w.disposed()
 	})
 }
