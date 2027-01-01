@@ -857,6 +857,7 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	logicalMDBXAssert(t, err == nil, "go list output: %v", err)
 	logicalMDBXAssert(t, listed.Error == nil && len(listed.InvalidGoFiles) == 0, "consensus build selection: %v, invalid files %v", listed.Error, listed.InvalidGoFiles)
 	candidateBuildCensus(t, listed.GoFiles, listed.TestGoFiles, listed.IgnoredGoFiles)
+	ordinaryInstallationBuildCensus(t, listed.GoFiles, listed.TestGoFiles)
 	const (
 		entrySource        = "entry_retained_reducer_mdbx_cgo.go"
 		entryOrderSource   = "entry_retained_order_mdbx_cgo.go"
@@ -998,6 +999,8 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 		"replay_qualifier148_mdbx_cgo_test.go",
 		"replay_tree_route_mdbx_cgo.go",
 		"replay_tree_route_mdbx_cgo_test.go",
+		"ordinary_installation_mdbx_cgo.go",
+		"ordinary_installation_mdbx_cgo_test.go",
 	} {
 		source, readErr := os.ReadFile(name)
 		logicalMDBXAssert(t, readErr == nil, "read %s: %v", name, readErr)
@@ -1086,6 +1089,7 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 		"replay_header148_mdbx_cgo.go",
 		"replay_qualifier148_mdbx_cgo.go",
 		"replay_tree_route_mdbx_cgo.go",
+		"ordinary_installation_mdbx_cgo.go",
 	} {
 		logicalMDBXAssert(t, !pendingImports[name], "duplicate MDBX importer permission for %s", name)
 		pendingImports[name] = true
@@ -1207,6 +1211,10 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	startupCensusUses(t, fset, files, info, parents, native)
 	blockTreeCensusUsesV1(t, fset, files, info, native, scanner)
 	candidateRootCensusUses(t, fset, info, native, consensusPackage)
+	installation := ordinaryInstallationObjects(t, native, consensusPackage)
+	installationUses := ordinaryInstallationUses(t, fset, files, info, installation)
+	logicalMDBXAssert(t, slices.Equal(installationUses, []string{"ordinary_installation_mdbx_cgo.go:InitializeV1:InitializeTreePairV1:call"}), "first pair uses in consensus: %q", installationUses)
+	ordinaryInstallationPlanted(t, native, consensusPackage, installation)
 	// Resolve dormant ENTRY uses in the other Go packages.
 	// The existing incomplete-import checker remains deliberately tolerant of
 	// unrelated types, while every protected spelling must resolve nonvacuously.
@@ -1291,6 +1299,7 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 			}
 		}
 	}
+	ordinaryInstallationExternal(t, fset, scans, native, consensusPackage, installation)
 	info, imageImports.consensus = imageEntryTypes(fset, "github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus", imageImports, true, files...)
 	var entries []types.Object
 	for _, name := range slices.Sorted(maps.Keys(imageDormantFiles)) {
@@ -2110,6 +2119,151 @@ func initial148CompleteCensusDefinitionsV1(t *testing.T, fset *token.FileSet, fi
 	return definitions
 }
 
+// ordinaryInstallationBuildCensus requires the build constraint and the selection of the installation files in both packages.
+func ordinaryInstallationBuildCensus(t *testing.T, goFiles, tests []string) {
+	t.Helper()
+	const source, test, fixture = "ordinary_installation_mdbx_cgo.go", "ordinary_installation_mdbx_cgo_test.go", "ordinary_installation_mdbx_fixture_cgo_test.go"
+	logicalMDBXAssert(t, slices.Contains(goFiles, source) && slices.Contains(tests, test), "installation adapter build membership")
+	for name, want := range map[string]string{source: logicalMDBXConstraint, test: logicalMDBXConstraint, fixture: "rubin_mdbx_fixture && " + logicalMDBXConstraint} {
+		content, err := os.ReadFile("../node/" + name)
+		logicalMDBXAssert(t, err == nil, "installation read %s: %v", name, err)
+		expression, err := constraint.Parse(strings.SplitN(string(content), "\n", 2)[0])
+		logicalMDBXAssert(t, err == nil && expression.String() == want, "installation build constraint %s: %v/%v", name, expression, err)
+	}
+	for tags, tagged := range map[string]bool{"": false, "rubin_mdbx_fixture": true} {
+		output, err := exec.CommandContext(t.Context(), "go", "list", "-e", "-json", "-tags="+tags, "../node").Output()
+		var listed struct{ GoFiles, IgnoredGoFiles, TestGoFiles []string }
+		logicalMDBXAssert(t, err == nil && json.Unmarshal(output, &listed) == nil, "node build selection %q: %v", tags, err)
+		logicalMDBXAssert(t, slices.Contains(listed.GoFiles, source) && slices.Contains(listed.TestGoFiles, test), "node installation membership %q", tags)
+		logicalMDBXAssert(t, slices.Contains(listed.TestGoFiles, fixture) == tagged && slices.Contains(listed.IgnoredGoFiles, fixture) != tagged, "node installation fixture membership %q", tags)
+	}
+}
+
+// ordinaryInstallationObjects resolves the native initializer and the two adapter methods by their owners.
+func ordinaryInstallationObjects(t *testing.T, native, consensusPackage *types.Package) map[string]types.Object {
+	t.Helper()
+	objects := map[string]types.Object{}
+	for _, spec := range []struct {
+		owner *types.Package
+		names [2]string
+	}{
+		{native, [2]string{"Store", "InitializeTreePairV1"}},
+		{consensusPackage, [2]string{"OrdinaryPairV1", "InitializeV1"}},
+		{consensusPackage, [2]string{"OrdinaryPairV1", "AdmitV1"}},
+	} {
+		typ := spec.owner.Scope().Lookup(spec.names[0])
+		logicalMDBXAssert(t, typ != nil, "installation owner %s", spec.names[0])
+		method, _, _ := types.LookupFieldOrMethod(types.NewPointer(typ.Type()), true, spec.owner, spec.names[1])
+		logicalMDBXAssert(t, method != nil, "installation method %s", spec.names[1])
+		objects[spec.names[1]] = method
+	}
+	return objects
+}
+
+// ordinaryInstallationUses lists the uses of the objects as file, function, name and form. A method of an interface
+// with that name and signature counts as a use of it. A listed name without a type object fails.
+func ordinaryInstallationUses(t *testing.T, fset *token.FileSet, files []*ast.File, info *types.Info, objects map[string]types.Object) []string {
+	t.Helper()
+	var uses []string
+	for _, file := range files {
+		parents := imageCompleteLawParents(file)
+		for node := range ast.Preorder(file) {
+			id, ok := node.(*ast.Ident)
+			if !ok || objects[id.Name] == nil || info.Defs[id] != nil {
+				continue
+			}
+			logicalMDBXAssert(t, info.Uses[id] != nil, "installation census resolved no use at %s", fset.Position(id.Pos()))
+			form, owner, via := "value", "", ""
+			if ordinaryInstallationSatisfies(objects[id.Name], info.Uses[id]) {
+				via = "interface "
+			} else if info.Uses[id] != objects[id.Name] {
+				continue
+			}
+			selector, _ := parents[id].(*ast.SelectorExpr)
+			if call, ok := parents[selector].(*ast.CallExpr); ok && selector != nil && call.Fun == selector {
+				form = "call"
+			}
+			for up := parents[id]; up != nil; up = parents[up] {
+				if fn, ok := up.(*ast.FuncDecl); ok {
+					owner = fn.Name.Name
+				}
+			}
+			name := strings.TrimPrefix(filepath.ToSlash(fset.Position(id.Pos()).Filename), "../")
+			uses = append(uses, strings.Join([]string{name, owner, id.Name, via + form}, ":"))
+		}
+	}
+	return uses
+}
+
+// ordinaryInstallationSatisfies reports whether used is a method of an interface with the signature of method.
+func ordinaryInstallationSatisfies(method, used types.Object) bool {
+	fn, ok := used.(*types.Func)
+	owner, known := method.(*types.Func)
+	if !ok || !known || fn.Signature().Recv() == nil {
+		return false
+	}
+	_, ok = fn.Signature().Recv().Type().Underlying().(*types.Interface)
+	return ok && types.Identical(owner.Signature(), fn.Signature())
+}
+
+// ordinaryInstallationNames lists the files that name the installation or its running state. An unresolved name counts, a field, a method or a local does not.
+func ordinaryInstallationNames(fset *token.FileSet, files []*ast.File, info *types.Info) (names []string) {
+	for _, file := range files {
+		for node := range ast.Preorder(file) {
+			if id, ok := node.(*ast.Ident); ok && (id.Name == "InstallOrdinaryMDBX" || id.Name == "ordinaryInstaller") {
+				if object := cmp.Or(info.Uses[id], info.Defs[id]); object == nil || object.Parent() == object.Pkg().Scope() {
+					names = append(names, filepath.ToSlash(fset.Position(id.Pos()).Filename))
+				}
+			}
+		}
+	}
+	return names
+}
+
+// ordinaryInstallationExternal requires the one path from the node installation to the adapter and no caller of it.
+func ordinaryInstallationExternal(t *testing.T, fset *token.FileSet, scans [][]*ast.File, native, consensusPackage *types.Package, objects map[string]types.Object) {
+	t.Helper()
+	var uses, entries []string
+	for _, parsed := range scans {
+		info, _ := imageEntryTypes(fset, parsed[0].Name.Name, logicalMDBXStubImporter{native: native, consensus: consensusPackage}, true, parsed...)
+		uses = append(uses, ordinaryInstallationUses(t, fset, parsed, info, objects)...)
+		entries = append(entries, ordinaryInstallationNames(fset, parsed, info)...)
+	}
+	slices.Sort(uses)
+	const file = "node/ordinary_installation_mdbx_cgo.go:"
+	logicalMDBXAssert(t, slices.Equal(uses, []string{file + "run:InitializeV1:call", file + "valid:AdmitV1:call"}), "first pair uses outside consensus: %q", uses)
+	logicalMDBXAssert(t, slices.Equal(entries, slices.Repeat([]string{"../node/ordinary_installation_mdbx_cgo.go"}, 20)), "installation is named at %q, want its entry, the type with 17 methods and one value", entries)
+}
+
+// ordinaryInstallationPlanted requires the exact uses of planted sources: a method value, an alias, a method expression, interfaces
+// with that signature and a caller in another package, and none for an unrelated method or field or another signature.
+func ordinaryInstallationPlanted(t *testing.T, native, consensusPackage *types.Package, objects map[string]types.Object) {
+	t.Helper()
+	const module = "\"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/"
+	const head = "package node\nimport " + module + "internal/mdbx\"\nimport " + module + "consensus\"\n"
+	for _, c := range []struct{ source, want string }{
+		{"func f(s *mdbx.Store) { run := s.InitializeTreePairV1; _ = run }", "planted.go:f:InitializeTreePairV1:value"},
+		{"type alias = mdbx.Store\nfunc g(s *alias) { s.InitializeTreePairV1(nil, 1, [32]byte{}, [32]byte{}, nil) }", "planted.go:g:InitializeTreePairV1:call"},
+		{"func e() { _ = (*mdbx.Store).InitializeTreePairV1 }", "planted.go:e:InitializeTreePairV1:value"},
+		{"type other struct{ s *mdbx.Store }\nfunc (other) InitializeTreePairV1() {}\nfunc h(o other) { o.InitializeTreePairV1() }", ""},
+		{"type store interface{ InitializeTreePairV1(*mdbx.OperationAccount, mdbx.StorageProfileV1, [32]byte, [32]byte, func(*mdbx.Reader, uint64) error) (mdbx.CommitTruth, mdbx.UpdateStage, int, bool, error) }\nfunc i(s store) { s.InitializeTreePairV1(nil, 1, [32]byte{}, [32]byte{}, nil) }\nvar _ store = (*mdbx.Store)(nil)", "planted.go:i:InitializeTreePairV1:interface call"},
+		{"type pair interface{ InitializeV1(*mdbx.Store, *mdbx.OperationAccount) }\nfunc j(p pair) { _ = p.InitializeV1 }\nvar _ pair = (*consensus.OrdinaryPairV1)(nil)", "planted.go:j:InitializeV1:interface value"},
+		{"type closing interface{ InitializeV1(*mdbx.Store, *mdbx.OperationAccount); Close() error }\nfunc l(p closing) { p.InitializeV1(nil, nil) }", "planted.go:l:InitializeV1:interface call"},
+		{"import " + module + "node\"\nfunc m() { _, _ = node.InstallOrdinaryMDBX(nil, node.OrdinaryInstallationRequestV1{}) }", "planted.go"},
+		{"type ordinaryInstaller struct{}\nfunc o() { _ = new(ordinaryInstaller) }", "planted.go planted.go"},
+		{"type field struct{ InstallOrdinaryMDBX int }\ntype method struct{}\nfunc (method) InstallOrdinaryMDBX() {}\nfunc n(f field, m method) { _ = f.InstallOrdinaryMDBX; m.InstallOrdinaryMDBX() }", ""},
+		{"type pair interface{ InitializeV1(error) }\nfunc k(p pair) { p.InitializeV1(nil) }", ""},
+	} {
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, "planted.go", head+c.source, 0)
+		logicalMDBXAssert(t, err == nil, "planted source: %v", err)
+		info, _ := imageEntryTypes(fset, "node", logicalMDBXStubImporter{native: native, consensus: consensusPackage}, true, file)
+		uses := ordinaryInstallationUses(t, fset, []*ast.File{file}, info, objects)
+		got := strings.Join(append(uses, ordinaryInstallationNames(fset, []*ast.File{file}, info)...), " ")
+		logicalMDBXAssert(t, got == c.want, "planted %q: uses %q, want %q", c.source, got, c.want)
+	}
+}
+
 func blockTreeCensusPackageV1(t *testing.T, fset *token.FileSet) *types.Package {
 	t.Helper()
 	file, err := parser.ParseFile(fset, "../internal/treebody/cursor.go", nil, 0)
@@ -2264,6 +2418,9 @@ func startupCensusNative(t *testing.T) *types.Package {
 	file, err := parser.ParseFile(fset, "native-startup-type-evidence.go", `package mdbx
 type Reader struct{}
 type Store struct{}
+type CommitTruth uint8
+type UpdateStage uint8
+func (*Store) InitializeTreePairV1(*OperationAccount,StorageProfileV1,[32]byte,[32]byte,func(*Reader,uint64)error)(CommitTruth,UpdateStage,int,bool,error){return 0,0,0,false,nil}
 type OperationReservationOwner struct{}
 type OperationAccount struct{}
 func (*OperationAccount) WithReservation(uint64,func()error)error{return nil}
