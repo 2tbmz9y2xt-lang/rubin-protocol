@@ -34,6 +34,7 @@ type (
 		stage    mdbx.UpdateStage
 		unusable bool
 		converts bool
+		tip      uint64 // of the active pair in a conversion
 		cause    func(testing.TB, error)
 		spent    historyBudget
 		heights  []uint64
@@ -232,7 +233,7 @@ func (a *publishAttempt) assertRefused(t *testing.T, out ImageCompleteOutcomeV1,
 	if want.converts {
 		envelope, err := mdbx.DecodeTreeAuthorityV1(a.world.authority)
 		logicalMDBXAssert(t, err == nil, "decode authority: %v", err)
-		expect.conversion = &imageCompleteConversion{envelope: envelope, activeTip: 2, noInvalidityHandoffPending: true}
+		expect.conversion = &imageCompleteConversion{envelope: envelope, activeTip: want.tip, noInvalidityHandoffPending: true}
 	}
 	assertImageCompleteOutcome(t, out, expect)
 	a.assertSpent(t, want.spent, want.heights)
@@ -503,8 +504,8 @@ func TestPublishImageCompleteCommits(t *testing.T) {
 	}
 }
 
-// TestPublishImageCompleteRefuses covers refusals of the request, the durable outer record, an ended account, a call beside a running update, the base,
-// unfinished progress, the target and the limits.
+// TestPublishImageCompleteRefuses covers refusals of the request, the durable outer record, a missing and an ended account, a call beside a running update,
+// the base, unfinished progress, the target and the limits, and a call without a request.
 func TestPublishImageCompleteRefuses(t *testing.T) {
 	pruned, archives := refusalStore(t, newHistoryWorld(t, 0x30, 6, mdbx.StorageProfilePrunedV1, false)), newHistoryArchives(t, 0x31, false, 720, 721)
 	economy := refusalStore(t, completeEconomy.world(t, 0x32))
@@ -512,6 +513,11 @@ func TestPublishImageCompleteRefuses(t *testing.T) {
 	t.Run("request", func(t *testing.T) { checkPublishCases(t, publishRequestCases(pruned, economy)) })
 	t.Run("outer_record", func(t *testing.T) { checkPublishCases(t, publishOuterCases(t, economy)) })
 	checkPublishCases(t, publishAccountCases(pruned))
+	t.Run("no_request", func(t *testing.T) {
+		want := outcomeBuildExpect(imageCompleteOutcomeBinding{}, 0, 0, testOutcomeLocalInvariant, false)
+		want.hasRawTruth, want.index, want.checkNative, want.checkPrimary = false, 0, outcomeExpectNilErr, admissionRefusal(imageHistoryInvalidInput, nil)
+		assertImageCompleteOutcome(t, PublishImageCompleteV1(context.Background(), nil), want)
+	})
 	t.Run("base", func(t *testing.T) { checkPublishCases(t, publishBaseCases(pruned, archives[721])) })
 	t.Run("progress", func(t *testing.T) { checkPublishCases(t, publishProgressCases(pruned, entered, archives[720])) })
 	t.Run("target", func(t *testing.T) { checkPublishCases(t, publishTargetCases(pruned, archives[721])) })
@@ -578,10 +584,19 @@ func publishOuterCases(t *testing.T, economy *historyStored) (cases []publishCas
 	return cases
 }
 
-// publishAccountCases calls on a lane account after its operation has returned, and inside the planner of another update of the same store.
+// publishAccountCases calls without an account, on a lane account after its operation has returned, and inside the planner of another update of the same store.
 func publishAccountCases(stored *historyStored) []publishCase {
 	var ended *mdbx.OperationAccount
 	return []publishCase{
+		{
+			name: "no_account", stored: stored, next: "commit",
+			want: publishWants(publishWant{category: testOutcomeLocalInvariant, cause: admissionRefusal(imageHistoryInvalidInput, nil), calls: []string{}}),
+			call: func(a *publishAttempt, t *testing.T) (out ImageCompleteOutcomeV1) {
+				request := a.request(t)
+				a.armed(func() { out = a.call(nil, request) })
+				return out
+			},
+		},
 		{
 			name: "ended_account", stored: stored, next: "native",
 			want: func(t *testing.T, a *publishAttempt) publishWant {

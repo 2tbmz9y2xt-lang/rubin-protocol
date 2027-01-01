@@ -1313,7 +1313,7 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 		}
 	}
 	const history = "consensus/image_complete_history_mdbx_cgo.go: func (in *ImageCompletePlanInputV1) CheckHistoryMDBX(ctx context.Context) (ImageCompleteHistoryCoverageV1, *ImageCompleteHistoryFailureV1, error) {"
-	const checked = "consensus/image_complete_publish_mdbx_cgo.go: imageCompletePublisher.checkHistory: call p.facts.input.CheckHistoryMDBX"
+	const checked = "consensus/image_complete_publish_mdbx_cgo.go: imageCompletePublisher.checkHistory: call/1 CheckHistoryMDBX"
 	for root, want := range map[string][]string{"..": {history, checked}, "../../../conformance": nil} {
 		found, files, err := imageSelectorNames(os.DirFS(root), "CheckHistoryMDBX", "")
 		logicalMDBXAssert(t, err == nil && files > 0 && slices.Equal(found, want), "history check in %d files of %s: %q, %v", files, root, found, err)
@@ -1322,7 +1322,7 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 		"node/consume.go":                {Data: []byte("package node; const text = \"p.CheckHistoryMDBX()\"; type view interface{ CheckHistoryMDBX() }; func consume(p view) { p.CheckHistoryMDBX(); _ = slot.Load().CheckHistoryMDBX }")},
 		"node/testdata/input_windows.go": {Data: []byte("//go:build windows\n\npackage node; var keep = (*other). // not CheckHistoryMDBX here\nCheckHistoryMDBX; func (*other) CheckHistoryMDBX() {}")},
 	}, "CheckHistoryMDBX", "")
-	logicalMDBXAssert(t, err == nil && slices.Equal(found, []string{"node/consume.go: consume: call p.CheckHistoryMDBX", "node/consume.go: consume: value slot.Load().CheckHistoryMDBX", "node/testdata/input_windows.go: package: value (*other).CheckHistoryMDBX", "node/testdata/input_windows.go: func (*other) CheckHistoryMDBX() {}"}), "planted history checks: %q, %v", found, err)
+	logicalMDBXAssert(t, err == nil && slices.Equal(found, []string{"node/consume.go: consume: call/0 CheckHistoryMDBX", "node/consume.go: consume: value CheckHistoryMDBX", "node/testdata/input_windows.go: package: value CheckHistoryMDBX", "node/testdata/input_windows.go: func (*other) CheckHistoryMDBX() {}"}), "planted history checks: %q, %v", found, err)
 	for _, root := range []fs.FS{os.DirFS("missing"), fstest.MapFS{"bad.go": {Data: []byte("package")}}, fstest.MapFS{"link": {Data: []byte("."), Mode: fs.ModeSymlink}}} {
 		_, _, err = imageSelectorNames(root, "CheckHistoryMDBX", "")
 		logicalMDBXAssert(t, err != nil, "%v is read without an error", root)
@@ -1331,36 +1331,39 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	checkImageUpdateCensus(t)
 }
 
-// checkImageHistoryPlants compares the entry of the one direct call in its method with those of other uses of the name.
+// checkImageHistoryPlants compares the entry of the one direct call in its method, under other names of its variables too, with those of other uses of the
+// name.
 func checkImageHistoryPlants(t *testing.T, checked string) {
 	t.Helper()
 	const method = "package consensus\ntype imageCompletePublisher struct{}\nfunc (p *imageCompletePublisher) checkHistory() { "
 	for _, plant := range []struct{ name, file, src, want string }{
 		{"direct", "image_complete_publish_mdbx_cgo.go", method + "p.facts.input.CheckHistoryMDBX(p.ctx) }", ""},
-		{"method_value", "image_complete_publish_mdbx_cgo.go", method + "f := p.facts.input.CheckHistoryMDBX; f(p.ctx) }", "imageCompletePublisher.checkHistory: value p.facts.input.CheckHistoryMDBX"},
-		{"method_expression", "image_complete_publish_mdbx_cgo.go", method + "(*ImageCompletePlanInputV1).CheckHistoryMDBX(p.facts.input, p.ctx) }", "imageCompletePublisher.checkHistory: call (*ImageCompletePlanInputV1).CheckHistoryMDBX"},
-		{"go", "image_complete_publish_mdbx_cgo.go", method + "go p.facts.input.CheckHistoryMDBX(p.ctx) }", "imageCompletePublisher.checkHistory: value p.facts.input.CheckHistoryMDBX"},
-		{"defer", "image_complete_publish_mdbx_cgo.go", method + "defer p.facts.input.CheckHistoryMDBX(p.ctx) }", "imageCompletePublisher.checkHistory: value p.facts.input.CheckHistoryMDBX"},
-		{"stored_literal", "image_complete_publish_mdbx_cgo.go", method + "f := func() { p.facts.input.CheckHistoryMDBX(p.ctx) }; f() }", "imageCompletePublisher.checkHistory: value p.facts.input.CheckHistoryMDBX"},
-		{"called_literal", "image_complete_publish_mdbx_cgo.go", method + "func() { p.facts.input.CheckHistoryMDBX(p.ctx) }() }", "imageCompletePublisher.checkHistory: value p.facts.input.CheckHistoryMDBX"},
-		{"parenthesized", "image_complete_publish_mdbx_cgo.go", method + "(p.facts.input.CheckHistoryMDBX)(p.ctx) }", "imageCompletePublisher.checkHistory: value p.facts.input.CheckHistoryMDBX"},
-		{"for_loop", "image_complete_publish_mdbx_cgo.go", method + "for { p.facts.input.CheckHistoryMDBX(p.ctx) } }", "imageCompletePublisher.checkHistory: value p.facts.input.CheckHistoryMDBX"},
-		{"range_loop", "image_complete_publish_mdbx_cgo.go", method + "for range 2 { p.facts.input.CheckHistoryMDBX(p.ctx) } }", "imageCompletePublisher.checkHistory: value p.facts.input.CheckHistoryMDBX"},
-		{"range_operand", "image_complete_publish_mdbx_cgo.go", method + "for range p.facts.input.CheckHistoryMDBX(p.ctx) {} }", "imageCompletePublisher.checkHistory: value p.facts.input.CheckHistoryMDBX"},
-		{"loop_start", "image_complete_publish_mdbx_cgo.go", method + "for p.facts.input.CheckHistoryMDBX(p.ctx); ; {} }", "imageCompletePublisher.checkHistory: value p.facts.input.CheckHistoryMDBX"},
-		{"backward_goto", "image_complete_publish_mdbx_cgo.go", method + "again: p.facts.input.CheckHistoryMDBX(p.ctx); goto again }", "imageCompletePublisher.checkHistory: value p.facts.input.CheckHistoryMDBX"},
-		{"goto_beside", "image_complete_publish_mdbx_cgo.go", method + "p.facts.input.CheckHistoryMDBX(p.ctx); goto done; done: }", "imageCompletePublisher.checkHistory: value p.facts.input.CheckHistoryMDBX"},
+		{"renamed_receiver", "image_complete_publish_mdbx_cgo.go", "package consensus\nfunc (q *imageCompletePublisher) checkHistory() { q.facts.input.CheckHistoryMDBX(q.ctx) }", ""},
+		{"named_input", "image_complete_publish_mdbx_cgo.go", method + "in := p.facts.input; in.CheckHistoryMDBX(p.ctx) }", ""},
+		{"method_value", "image_complete_publish_mdbx_cgo.go", method + "f := p.facts.input.CheckHistoryMDBX; f(p.ctx) }", "imageCompletePublisher.checkHistory: value CheckHistoryMDBX"},
+		{"method_expression", "image_complete_publish_mdbx_cgo.go", method + "(*ImageCompletePlanInputV1).CheckHistoryMDBX(p.facts.input, p.ctx) }", "imageCompletePublisher.checkHistory: call/2 CheckHistoryMDBX"},
+		{"go", "image_complete_publish_mdbx_cgo.go", method + "go p.facts.input.CheckHistoryMDBX(p.ctx) }", "imageCompletePublisher.checkHistory: value CheckHistoryMDBX"},
+		{"defer", "image_complete_publish_mdbx_cgo.go", method + "defer p.facts.input.CheckHistoryMDBX(p.ctx) }", "imageCompletePublisher.checkHistory: value CheckHistoryMDBX"},
+		{"stored_literal", "image_complete_publish_mdbx_cgo.go", method + "f := func() { p.facts.input.CheckHistoryMDBX(p.ctx) }; f() }", "imageCompletePublisher.checkHistory: value CheckHistoryMDBX"},
+		{"called_literal", "image_complete_publish_mdbx_cgo.go", method + "func() { p.facts.input.CheckHistoryMDBX(p.ctx) }() }", "imageCompletePublisher.checkHistory: value CheckHistoryMDBX"},
+		{"parenthesized", "image_complete_publish_mdbx_cgo.go", method + "(p.facts.input.CheckHistoryMDBX)(p.ctx) }", "imageCompletePublisher.checkHistory: value CheckHistoryMDBX"},
+		{"for_loop", "image_complete_publish_mdbx_cgo.go", method + "for { p.facts.input.CheckHistoryMDBX(p.ctx) } }", "imageCompletePublisher.checkHistory: value CheckHistoryMDBX"},
+		{"range_loop", "image_complete_publish_mdbx_cgo.go", method + "for range 2 { p.facts.input.CheckHistoryMDBX(p.ctx) } }", "imageCompletePublisher.checkHistory: value CheckHistoryMDBX"},
+		{"range_operand", "image_complete_publish_mdbx_cgo.go", method + "for range p.facts.input.CheckHistoryMDBX(p.ctx) {} }", "imageCompletePublisher.checkHistory: value CheckHistoryMDBX"},
+		{"loop_start", "image_complete_publish_mdbx_cgo.go", method + "for p.facts.input.CheckHistoryMDBX(p.ctx); ; {} }", "imageCompletePublisher.checkHistory: value CheckHistoryMDBX"},
+		{"backward_goto", "image_complete_publish_mdbx_cgo.go", method + "again: p.facts.input.CheckHistoryMDBX(p.ctx); goto again }", "imageCompletePublisher.checkHistory: value CheckHistoryMDBX"},
+		{"goto_beside", "image_complete_publish_mdbx_cgo.go", method + "p.facts.input.CheckHistoryMDBX(p.ctx); goto done; done: }", "imageCompletePublisher.checkHistory: value CheckHistoryMDBX"},
 		{"in_steps", "image_complete_publish_mdbx_cgo.go", method + "imageHistorySteps(func() error { p.facts.input.CheckHistoryMDBX(p.ctx); return nil }) }", ""},
 		{"in_reservation", "image_complete_publish_mdbx_cgo.go", method + "p.account.WithReservation(1, func() error { p.facts.input.CheckHistoryMDBX(p.ctx); return nil }) }", ""},
 		{"in_growing_reservation", "image_complete_publish_mdbx_cgo.go", method + "p.account.WithGrowingReservationV1(func(func(uint64) error) error { p.facts.input.CheckHistoryMDBX(p.ctx); return nil }) }", ""},
 		{"in_update", "image_complete_publish_mdbx_cgo.go", method + "p.store.UpdateImageV1(p.account, func(*mdbx.Reader) (int, error) { p.facts.input.CheckHistoryMDBX(p.ctx); return 0, nil }) }", ""},
-		{"in_other_call", "image_complete_publish_mdbx_cgo.go", method + "keep(func() error { p.facts.input.CheckHistoryMDBX(p.ctx); return nil }) }", "imageCompletePublisher.checkHistory: value p.facts.input.CheckHistoryMDBX"},
-		{"in_method_named_steps", "image_complete_publish_mdbx_cgo.go", method + "p.imageHistorySteps(func() error { p.facts.input.CheckHistoryMDBX(p.ctx); return nil }) }", "imageCompletePublisher.checkHistory: value p.facts.input.CheckHistoryMDBX"},
-		{"go_reservation", "image_complete_publish_mdbx_cgo.go", method + "go p.account.WithReservation(1, func() error { p.facts.input.CheckHistoryMDBX(p.ctx); return nil }) }", "imageCompletePublisher.checkHistory: value p.facts.input.CheckHistoryMDBX"},
-		{"reservation_in_a_loop", "image_complete_publish_mdbx_cgo.go", method + "for { p.account.WithReservation(1, func() error { p.facts.input.CheckHistoryMDBX(p.ctx); return nil }) } }", "imageCompletePublisher.checkHistory: value p.facts.input.CheckHistoryMDBX"},
-		{"other_method", "image_complete_publish_mdbx_cgo.go", "package consensus\nfunc (p *imageCompletePublisher) plan() { p.facts.input.CheckHistoryMDBX(p.ctx) }", "imageCompletePublisher.plan: call p.facts.input.CheckHistoryMDBX"},
-		{"function", "image_complete_publish_mdbx_cgo.go", "package consensus\nfunc checkHistory(p *imageCompletePublisher) { p.facts.input.CheckHistoryMDBX(p.ctx) }", "checkHistory: call p.facts.input.CheckHistoryMDBX"},
-		{"other_file", "other.go", method + "p.facts.input.CheckHistoryMDBX(p.ctx) }", "imageCompletePublisher.checkHistory: call p.facts.input.CheckHistoryMDBX"},
+		{"in_other_call", "image_complete_publish_mdbx_cgo.go", method + "keep(func() error { p.facts.input.CheckHistoryMDBX(p.ctx); return nil }) }", "imageCompletePublisher.checkHistory: value CheckHistoryMDBX"},
+		{"in_method_named_steps", "image_complete_publish_mdbx_cgo.go", method + "p.imageHistorySteps(func() error { p.facts.input.CheckHistoryMDBX(p.ctx); return nil }) }", "imageCompletePublisher.checkHistory: value CheckHistoryMDBX"},
+		{"go_reservation", "image_complete_publish_mdbx_cgo.go", method + "go p.account.WithReservation(1, func() error { p.facts.input.CheckHistoryMDBX(p.ctx); return nil }) }", "imageCompletePublisher.checkHistory: value CheckHistoryMDBX"},
+		{"reservation_in_a_loop", "image_complete_publish_mdbx_cgo.go", method + "for { p.account.WithReservation(1, func() error { p.facts.input.CheckHistoryMDBX(p.ctx); return nil }) } }", "imageCompletePublisher.checkHistory: value CheckHistoryMDBX"},
+		{"other_method", "image_complete_publish_mdbx_cgo.go", "package consensus\nfunc (p *imageCompletePublisher) plan() { p.facts.input.CheckHistoryMDBX(p.ctx) }", "imageCompletePublisher.plan: call/1 CheckHistoryMDBX"},
+		{"function", "image_complete_publish_mdbx_cgo.go", "package consensus\nfunc checkHistory(p *imageCompletePublisher) { p.facts.input.CheckHistoryMDBX(p.ctx) }", "checkHistory: call/1 CheckHistoryMDBX"},
+		{"other_file", "other.go", method + "p.facts.input.CheckHistoryMDBX(p.ctx) }", "imageCompletePublisher.checkHistory: call/1 CheckHistoryMDBX"},
 	} {
 		want := "consensus/" + plant.file + ": " + plant.want
 		if plant.want == "" {
@@ -1369,17 +1372,17 @@ func checkImageHistoryPlants(t *testing.T, checked string) {
 		found, _, err := imageSelectorNames(fstest.MapFS{"consensus/" + plant.file: {Data: []byte(plant.src)}}, "CheckHistoryMDBX", "")
 		logicalMDBXAssert(t, err == nil && slices.Equal(found, []string{want}) && (plant.want == "") == (want == checked), "planted %s: %q, %v, want %q", plant.name, found, err, want)
 	}
-	found, _, err := imageSelectorNames(fstest.MapFS{"consensus/image_complete_publish_mdbx_cgo.go": {Data: []byte(method + "p.facts.input.CheckHistoryMDBX(p.ctx); p.other.CheckHistoryMDBX() }")}}, "CheckHistoryMDBX", "")
-	logicalMDBXAssert(t, err == nil && slices.Equal(found, []string{checked, "consensus/image_complete_publish_mdbx_cgo.go: imageCompletePublisher.checkHistory: call p.other.CheckHistoryMDBX"}), "planted second selector: %q, %v", found, err)
+	found, _, err := imageSelectorNames(fstest.MapFS{"consensus/image_complete_publish_mdbx_cgo.go": {Data: []byte(method + "p.facts.input.CheckHistoryMDBX(p.ctx); p.other.CheckHistoryMDBX(p.ctx) }")}}, "CheckHistoryMDBX", "")
+	logicalMDBXAssert(t, err == nil && slices.Equal(found, []string{checked, checked}), "planted second selector: %q, %v", found, err)
 }
 
 // checkImageUpdateCensus requires that the publisher names UpdateImageV1 once, as a call that the callback of its one WithGrowingReservationV1 makes directly
 // and at most once, and compares that entry with those of other uses.
 func checkImageUpdateCensus(t *testing.T) {
 	t.Helper()
-	const file, scope, update = "consensus/image_complete_publish_mdbx_cgo.go", "PublishImageCompleteV1: call account.WithGrowingReservationV1", "PublishImageCompleteV1: in account.WithGrowingReservationV1: call store.UpdateImageV1"
+	const file, scope, update = "consensus/image_complete_publish_mdbx_cgo.go", "PublishImageCompleteV1: call/1 WithGrowingReservationV1", "PublishImageCompleteV1: in WithGrowingReservationV1: call/2 UpdateImageV1"
 	const open, call = "account.WithGrowingReservationV1(func(grow func(uint64) error) error { ", "store.UpdateImageV1(account, plan); "
-	const looped = "PublishImageCompleteV1: in account.WithGrowingReservationV1: value store.UpdateImageV1"
+	const looped = "PublishImageCompleteV1: in WithGrowingReservationV1: value UpdateImageV1"
 	source, err := os.ReadFile("../" + file)
 	logicalMDBXAssert(t, err == nil, "read the publisher: %v", err)
 	entry := func(body string) string { return "package consensus\nfunc PublishImageCompleteV1() { " + body + " }" }
@@ -1388,19 +1391,22 @@ func checkImageUpdateCensus(t *testing.T) {
 		updates          []string
 	}{
 		{"source", string(source), scope, []string{update}},
+		{"other_names", entry("lane.WithGrowingReservationV1(func(more func(uint64) error) error { tree.UpdateImageV1(lane, plan); return nil })"), scope, []string{update}},
+		{"second_selector", entry(open + call + "other.UpdateImageV1(account, plan); return nil })"), scope, []string{update, update}},
+		{"method_expression", entry(open + "(*mdbx.Store).UpdateImageV1(store, account, plan); return nil })"), scope, []string{"PublishImageCompleteV1: in WithGrowingReservationV1: call/3 UpdateImageV1"}},
 		{"second_call", entry(open + call + call + "return nil })"), scope, []string{update, update}},
 		{"loop", entry(open + "for { " + call + "} })"), scope, []string{looped}},
 		{"range", entry(open + "for range 2 { " + call + "}; return nil })"), scope, []string{looped}},
-		{"scope_in_a_loop", entry("for { " + open + call + "return nil }) }"), "PublishImageCompleteV1: value account.WithGrowingReservationV1", []string{looped}},
-		{"goto", entry(open + "again: grow(0); " + call + "goto again })"), "PublishImageCompleteV1: value account.WithGrowingReservationV1", []string{looped}},
+		{"scope_in_a_loop", entry("for { " + open + call + "return nil }) }"), "PublishImageCompleteV1: value WithGrowingReservationV1", []string{looped}},
+		{"goto", entry(open + "again: grow(0); " + call + "goto again })"), "PublishImageCompleteV1: value WithGrowingReservationV1", []string{looped}},
 		{"method_value", entry(open + "update := store.UpdateImageV1; update(account, plan); return nil })"), scope, []string{looped}},
 		{"go", entry(open + "go " + call + "return nil })"), scope, []string{looped}},
 		{"defer", entry(open + "defer " + call + "return nil })"), scope, []string{looped}},
 		{"stored_literal", entry(open + "again := func() { " + call + "}; again(); return nil })"), scope, []string{looped}},
 		{"steps_in_the_scope", entry(open + "return imageHistorySteps(func() error { " + call + "return nil }) })"), scope, []string{looped}},
 		{"scope_in_steps", entry("imageHistorySteps(func() error { " + open + call + "return nil }); return nil })"), scope, []string{looped}},
-		{"outside", entry(open + "return nil }); " + call), scope, []string{"PublishImageCompleteV1: call store.UpdateImageV1"}},
-		{"other_function", entry(open+"return nil })") + "\nfunc publish() { " + call + "}", scope, []string{"publish: call store.UpdateImageV1"}},
+		{"outside", entry(open + "return nil }); " + call), scope, []string{"PublishImageCompleteV1: call/2 UpdateImageV1"}},
+		{"other_function", entry(open+"return nil })") + "\nfunc publish() { " + call + "}", scope, []string{"publish: call/2 UpdateImageV1"}},
 	} {
 		root := fstest.MapFS{file: {Data: []byte(tc.src)}}
 		scopes, _, scopeErr := imageSelectorNames(root, "WithGrowingReservationV1", "")
@@ -1415,7 +1421,8 @@ func checkImageUpdateCensus(t *testing.T) {
 
 // imageSelectorNames lists every selector name, whatever its type, and the first line of every function of that name in the Go files of root that are no
 // tests, for all platforms. A selector lists with its enclosing declaration and as a call only when that declaration makes it directly and counts as running
-// it once, also in the callback of a call named scope or, without a scope, in one of a call of imageSyncCalls. It cannot see reflection, go:linkname, or an
+// it once, also in the callback of a call named scope or, without a scope, in one of a call of imageSyncCalls. A call lists with the number of its arguments,
+// which a method expression raises by its receiver, and no entry names the receiver of a selector. It cannot see reflection, go:linkname, or an
 // outside package that calls through an interface of its own.
 func imageSelectorNames(root fs.FS, name, scope string) (names []string, files int, err error) {
 	err = fs.WalkDir(root, ".", func(path string, entry fs.DirEntry, err error) error {
@@ -1427,7 +1434,7 @@ func imageSelectorNames(root fs.FS, name, scope string) (names []string, files i
 		parents := imageCompleteLawParents(file)
 		for node := range ast.Preorder(file) {
 			if use, ok := node.(*ast.SelectorExpr); ok && use.Sel.Name == name {
-				names = append(names, path+": "+imageSelectorUse(use, parents, scope)+" "+types.ExprString(use))
+				names = append(names, path+": "+imageSelectorUse(use, parents, scope)+" "+name)
 			}
 			if decl, ok := node.(*ast.FuncDecl); ok && decl.Name.Name == name {
 				line, _, _ := strings.Cut(string(text[decl.Pos()-file.FileStart:]), "\n")
@@ -1444,7 +1451,7 @@ func imageSelectorNames(root fs.FS, name, scope string) (names []string, files i
 func imageSelectorUse(use *ast.SelectorExpr, parents map[ast.Node]ast.Node, scope string) string {
 	form, within := "value", ""
 	if call, ok := parents[use].(*ast.CallExpr); ok && call.Fun == use {
-		form = "call"
+		form = fmt.Sprintf("call/%d", len(call.Args))
 	}
 	for n := parents[use]; n != nil; n = parents[n] {
 		if outer := imageScopeCall(n, parents, scope); outer != "" {
@@ -1459,14 +1466,14 @@ func imageSelectorUse(use *ast.SelectorExpr, parents map[ast.Node]ast.Node, scop
 	return "package: " + within + form
 }
 
-// imageScopeCall returns the callee named scope of the call that takes the function literal n, or nothing.
+// imageScopeCall returns scope when the function literal n is passed to a selector of that name, or nothing.
 func imageScopeCall(n ast.Node, parents map[ast.Node]ast.Node, scope string) string {
 	call, ok := parents[n].(*ast.CallExpr)
 	if _, literal := n.(*ast.FuncLit); !ok || !literal {
 		return ""
 	}
 	if callee, ok := call.Fun.(*ast.SelectorExpr); ok && callee.Sel.Name == scope {
-		return types.ExprString(callee)
+		return scope
 	}
 	return ""
 }

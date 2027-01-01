@@ -13,7 +13,8 @@ type (
 	// imageCompletePublisher makes the steps of one planner call. It lives no longer than that call, and neither do its Reader, receipt and grow function.
 	imageCompletePublisher struct {
 		ctx         context.Context
-		facts       imageCompleteRefusal // without evidence
+		start       mdbx.OperationAccount // the value at the start of the call, only compared
+		facts       imageCompleteRefusal  // without evidence
 		grow        func(uint64) error
 		receipt     ImageCompleteHistoryCoverageV1
 		bodies      uint64 // body bytes that the history check debited
@@ -28,25 +29,31 @@ type (
 // canonical image and calls Store.UpdateImageV1 at most once. The outcome names the first refusal and the mandatory directions, which the caller applies before
 // the protection of the attempt ends. Debits stay spent, a retry is a new call, and a panic or Goexit of ctx, the Source or the clock of the grant passes
 // through. The caller holds no lock that these could take, holds the Store exclusively and lets nothing else spend on the grant or a copy of it from before the
-// call to its return, and keeps request and all facts behind it current and unchanged. The attempt stays on the account value that request had at the call. There
-// the caller holds through last use the bytes of request, of the copies that this call and its checks make of request and of its facts, of the encoded opening
-// configuration, of the decoded authority row with its checkpoint, of the receipt of the history check, and of the evidence and the outcome of the attempt.
+// call to its return, and keeps request and all facts behind it current and unchanged. An account that changes behind its pointer before the plan has returned
+// ends the attempt. The caller holds on it through last use the bytes of request, of the copies that this call and its checks make of request and its facts, of
+// the encoded opening configuration, the decoded authority row with its checkpoint and the receipt of the history check, and of the evidence and the outcome.
 func PublishImageCompleteV1(ctx context.Context, request *ImageCompleteRequestV1) ImageCompleteOutcomeV1 {
-	request = cloneImageCompleteWith(request, func(own *ImageCompleteRequestV1) { own.Input.Account = cloneImageHistoryPtr(own.Input.Account) })
+	var start mdbx.OperationAccount // only compared, the calls take the pointer of request
+	if request != nil && request.Input.Account != nil {
+		start = *request.Input.Account
+	}
 	admission, refused := admitImageComplete(ctx, request)
 	if refused != nil {
 		return *refused
 	}
 	store, account, view := admission.request.Store, admission.request.Input.Account, newImageCompleteSourceView(admission.request.Input.Source)
 	var native imageCompleteNativeReturn
-	err := account.WithGrowingReservationV1(func(grow func(uint64) error) error {
-		native.usableBefore = store.IsOpenV1()
-		native.truth, native.stage, native.index, native.err = store.UpdateImageV1(account, func(reader *mdbx.Reader) (mdbx.TreeImagePublicationV1, error) {
-			return newImageCompletePublisher(ctx, admission, view, reader, grow).run()
+	err := checkImageCompleteAccount(account, start)
+	if err == nil {
+		err = account.WithGrowingReservationV1(func(grow func(uint64) error) error {
+			native.usableBefore = store.IsOpenV1()
+			native.truth, native.stage, native.index, native.err = store.UpdateImageV1(account, func(reader *mdbx.Reader) (mdbx.TreeImagePublicationV1, error) {
+				return newImageCompletePublisher(ctx, admission, start, view, reader, grow).run()
+			})
+			native.usableAfter = store.IsOpenV1()
+			return nil
 		})
-		native.usableAfter = store.IsOpenV1()
-		return nil
-	})
+	}
 	if err != nil {
 		return newImageCompleteNoNativeOutcome(admission.binding, store, imageCompleteDecision{category: classifyImageCompleteRefusal(err), cause: err})
 	}
@@ -57,20 +64,31 @@ func PublishImageCompleteV1(ctx context.Context, request *ImageCompleteRequestV1
 	return projectImageCompleteNativeOutcome(admission.binding, view, decision, native)
 }
 
+// checkImageCompleteAccount refuses an account whose value is no longer start.
+func checkImageCompleteAccount(account *mdbx.OperationAccount, start mdbx.OperationAccount) error {
+	if *account != start {
+		return refuseImageHistory(imageHistoryInvalidInput, nil)
+	}
+	return nil
+}
+
 // newImageCompletePublisher completes the admitted input with reader, the outer record and a source that keeps the start incarnation of the attempt.
-func newImageCompletePublisher(ctx context.Context, admission *imageCompleteAdmission, view *imageCompleteSourceView, reader *mdbx.Reader, grow func(uint64) error) *imageCompletePublisher {
+func newImageCompletePublisher(ctx context.Context, admission *imageCompleteAdmission, start mdbx.OperationAccount, view *imageCompleteSourceView, reader *mdbx.Reader, grow func(uint64) error) *imageCompletePublisher {
 	in := admission.request.Input
 	in.Reader = reader
 	in.OuterIntent = admission.outer
 	in.Source = &imageConfirmSource{imageCompleteSourceView: view, start: admission.binding.startIncarnation}
-	return &imageCompletePublisher{ctx: ctx, facts: imageCompleteRefusal{admission: admission, input: &in, view: view}, grow: grow}
+	return &imageCompletePublisher{ctx: ctx, start: start, facts: imageCompleteRefusal{admission: admission, input: &in, view: view}, grow: grow}
 }
 
 // run makes the steps in order and returns the descriptor, or none with the first error. The admission holds the decision for an error that needed one,
-// and the projection of the native return judges a refused debit or reservation.
+// and the projection of the native return judges a changed account and a refused debit or reservation. The history check compares the account from its entry
+// to its end, and the plan refuses a change since then through the receipt before it reserves anything. After the plan the attempt takes no hold on the
+// account, so a later change has no effect.
 func (p *imageCompletePublisher) run() (mdbx.TreeImagePublicationV1, error) {
 	err := imageHistorySteps(
 		p.bindBase,
+		func() error { return checkImageCompleteAccount(p.facts.input.Account, p.start) },
 		p.checkHistory,
 		p.debitWalk,
 		func() error { return p.facts.input.Account.WithReservation(ImageSeedWalkResultBytesV1, p.walkSeeds) },
