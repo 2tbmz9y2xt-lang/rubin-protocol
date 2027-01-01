@@ -23,13 +23,13 @@ type (
 	imageCompletePrice struct{ overflow bool }
 )
 
-// PublishImageCompleteV1 makes one attempt to commit the private COMPLETE of the protected terminal PARTIAL that request names: both original roles with
-// their bindings and evidence, and one tail cursor of CURRENT at the base (RUBIN_MEMPOOL_POLICY.md Sections 6.4.1.8 and 6.4.1.9). It selects no pair,
-// publishes no canonical image and calls Store.UpdateImageV1 at most once. The outcome names the first refusal and the mandatory directions, which the
-// caller applies before the protection of the attempt ends. Debits stay spent, a retry is a new call, and a panic or Goexit of ctx, the Source or the clock
-// of the grant passes through. The caller holds no lock that these could take, holds the Store exclusively from before the call to its return and keeps
-// request and all facts behind it current and unchanged. The attempt stays on the account value that request had at the call. There the caller holds
-// through last use the bytes of request, of the copies that this call and its checks make of request and of its facts, of the encoded opening
+// PublishImageCompleteV1 makes one attempt to commit the private COMPLETE of the protected terminal PARTIAL that request names: both original roles with their
+// bindings and evidence, and one tail cursor of CURRENT at the base (RUBIN_MEMPOOL_POLICY.md Sections 6.4.1.8 and 6.4.1.9). It selects no pair, publishes no
+// canonical image and calls Store.UpdateImageV1 at most once. The outcome names the first refusal and the mandatory directions, which the caller applies before
+// the protection of the attempt ends. Debits stay spent, a retry is a new call, and a panic or Goexit of ctx, the Source or the clock of the grant passes
+// through. The caller holds no lock that these could take, holds the Store exclusively and lets nothing else spend on the grant or a copy of it from before the
+// call to its return, and keeps request and all facts behind it current and unchanged. The attempt stays on the account value that request had at the call. There
+// the caller holds through last use the bytes of request, of the copies that this call and its checks make of request and of its facts, of the encoded opening
 // configuration, of the decoded authority row with its checkpoint, of the receipt of the history check, and of the evidence and the outcome of the attempt.
 func PublishImageCompleteV1(ctx context.Context, request *ImageCompleteRequestV1) ImageCompleteOutcomeV1 {
 	request = cloneImageCompleteWith(request, func(own *ImageCompleteRequestV1) { own.Input.Account = cloneImageHistoryPtr(own.Input.Account) })
