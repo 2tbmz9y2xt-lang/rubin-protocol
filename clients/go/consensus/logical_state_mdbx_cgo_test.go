@@ -2186,15 +2186,16 @@ func ordinaryInstallationUses(t *testing.T, fset *token.FileSet, files []*ast.Fi
 			}
 			for child, up := ast.Node(id), parents[id]; up != nil; child, up = up, parents[up] {
 				if fn, ok := up.(*ast.FuncDecl); ok {
-					owner = info.Defs[fn.Name].(*types.Func).FullName()
+					function, known := info.Defs[fn.Name].(*types.Func)
+					logicalMDBXAssert(t, known, "installation census resolved no function at %s", fset.Position(fn.Pos()))
+					owner = function.FullName()
 					receiver = fn.Recv == child
 				}
 			}
-			if receiver { // The declaration of a method opens no path.
-				continue
-			}
 			name := strings.TrimPrefix(filepath.ToSlash(fset.Position(id.Pos()).Filename), "../")
-			uses = append(uses, strings.Join([]string{name, owner, id.Name, via + form}, ":"))
+			if !receiver { // The declaration of a method opens no path.
+				uses = append(uses, strings.Join([]string{name, owner, id.Name, via + form}, ":"))
+			}
 		}
 	}
 	return uses
@@ -2207,8 +2208,7 @@ func ordinaryInstallationSatisfies(method, used types.Object) bool {
 	if !ok || !known || fn.Signature().Recv() == nil {
 		return false
 	}
-	_, ok = fn.Signature().Recv().Type().Underlying().(*types.Interface)
-	return ok && types.Identical(owner.Signature(), fn.Signature())
+	return types.IsInterface(fn.Signature().Recv().Type()) && types.Identical(owner.Signature(), fn.Signature())
 }
 
 // ordinaryInstallationNamed reports whether id names the installation or its running state. An unresolved name counts, a field, a method or a local does not.
