@@ -135,6 +135,7 @@ type oiWorld struct {
 	r         *ordinaryInstaller
 	account   *mdbx.OperationAccount           // of the run
 	first     func(*ordinaryInstaller)         // runs after that admission and before the final close
+	moment    func(string)                     // runs when the Stores are created, when the work has ended and before the final close
 	around    func(*ordinaryInstaller, func()) // runs the native step
 	at        map[string]oiHook                // replaces a later step by a hook that is handed the real one
 	reached   []string                         // the later steps that were entered
@@ -157,6 +158,7 @@ func oiNew(t *testing.T, profile mdbx.StorageProfileV1, received ...HeaderCandid
 	w := &oiWorld{
 		t: t, ctx: t.Context(), source: source, at: map[string]oiHook{},
 		first:  func(*ordinaryInstaller) {},
+		moment: func(string) {},
 		around: func(_ *ordinaryInstaller, run func()) { run() },
 	}
 	owner, err := mdbx.NewOperationReservationOwner(obAggregate)
@@ -193,6 +195,7 @@ func (w *oiWorld) drive(work func(*ordinaryInstaller) bool) {
 			w.t.Errorf("root: %+v", r.out) // A test may run this on another goroutine.
 			return
 		}
+		w.moment("left")
 		if !r.settled {
 			w.denied, _ = r.host.admit(r.host.headers, obCount(&w.entries))
 			w.first(r)
@@ -202,6 +205,7 @@ func (w *oiWorld) drive(work func(*ordinaryInstaller) bool) {
 	if r.valid() {
 		r.install(func(account *mdbx.OperationAccount) bool {
 			w.account = account
+			defer w.moment("worked") // inside the admission, on an unwind too
 			return work(r)
 		})
 	}
@@ -210,7 +214,9 @@ func (w *oiWorld) drive(work func(*ordinaryInstaller) bool) {
 // prepared creates the owners, records the uses of the header view, hooks the listed later steps and reports whether it did.
 func (w *oiWorld) prepared(r *ordinaryInstaller) bool {
 	w.t.Helper()
-	if !r.prepare() || !r.dispatch(w.ctx) || len(r.later) != len(oiLater) {
+	created := r.prepare()
+	w.moment("created")
+	if !created || !r.dispatch(w.ctx) || len(r.later) != len(oiLater) {
 		w.t.Errorf("preparation with %d later steps: %+v", len(r.later), r.out)
 		return false
 	}
@@ -425,7 +431,12 @@ func TestOrdinaryInstallationMDBX(t *testing.T) {
 }
 
 // oiOwnCharge adds the real sizes of the installation's own values that live during the charge. The request is its by-value
-// parameter, not the variable of the caller. A root has at most 768 bytes, and the longest name below it is the selector.
+// parameter, not the variable of the caller. A root has at most 768 bytes, and the longest name below it is the selector. The
+// config ends with the opening of the host, before the inspection exists, so the larger of the two counts once. A function value
+// is one word and its captured words. Three are captured by the finish, the work, the reservation, the admitted work, the
+// selection and the selector opener, two by the operation and the step of the admission. One is captured by the bar of the host,
+// both functions of the pair, three later steps, the release, the settlement, the qualifier and the end of its guard. The openers
+// of the policy and the database and the record search of the inventory end before later ones of at least their size exist.
 func oiOwnCharge(t *testing.T) {
 	const selectorPart, livePart = 196_608, 8_192
 	cxEqual(t, "charge", []uint64{ordinaryInstallationBytes, ordinaryBasisJournalBytes}, []uint64{oiOwn, 7_048})
@@ -450,7 +461,6 @@ func oiOwnCharge(t *testing.T) {
 		{"received headers", 1, uint64(unsafe.Sizeof(OrdinaryHeaders148V1{}))},
 		{"installer", 1, uint64(unsafe.Sizeof(ordinaryInstaller{}))},
 		{"returned outcome", 1, uint64(unsafe.Sizeof(OrdinaryInstallationOutcomeV1{}))},
-		{"config", 1, uint64(unsafe.Sizeof(ordinaryBasisConfig{}))},
 		{"host", 1, uint64(unsafe.Sizeof(ordinaryBasisHost{}))},
 		{"observation", 1, uint64(unsafe.Sizeof(initialHeaderObservation148{}))},
 		{"protection", 1, uint64(unsafe.Sizeof(initialHeaderProtection148{}))},
@@ -458,10 +468,12 @@ func oiOwnCharge(t *testing.T) {
 		{"published hash", 2, 32},
 		{"record", 2, uint64(unsafe.Sizeof(paircontrol.RecordV1{}))},
 		{"selection result", 1, uint64(unsafe.Sizeof(paircontrol.ResultV1{}))},
-		{"inspection", 1, uint64(unsafe.Sizeof(mdbx.Inspection{}))},
+		{"inspection or config", 1, uint64(max(unsafe.Sizeof(mdbx.Inspection{}), unsafe.Sizeof(ordinaryBasisConfig{})))},
 		{"selector holder", 2, uint64(unsafe.Sizeof(ordinaryInstallationControl{}))},
 		{"later step", 4, uint64(unsafe.Sizeof(func() bool { return true }))},
-		{"function value", 10, 32},
+		{"function value of three captured words", 6, 32},
+		{"function value of two captured words", 2, 24},
+		{"function value of one captured word", 10, 16},
 	} {
 		live += c.count * c.size
 	}
@@ -478,7 +490,8 @@ func oiOwnCharge(t *testing.T) {
 	}
 }
 
-// oiInvalidRequests refuses one field with the error of its owner and creates nothing. The corrected request then succeeds.
+// oiInvalidRequests refuses a field with the error of its owner, before an invalid field of a later owner, a profile that the static
+// check refuses and a charge without capacity. It creates nothing. The corrected request then succeeds.
 func oiInvalidRequests(t *testing.T) {
 	location := func(in *OrdinaryInstallationRequestV1) error {
 		_, err := paircontrol.EncodeDatabaseLocationV1(paircontrol.DatabaseLocationV1{Form: 1, Location: in.Root, DatabaseID: in.DatabaseID})
@@ -503,6 +516,15 @@ func oiInvalidRequests(t *testing.T) {
 		{"zero database", func(in *OrdinaryInstallationRequestV1) { in.DatabaseID = [32]byte{} }, location},
 		{"zero installation", func(in *OrdinaryInstallationRequestV1) { in.InstallationID = [32]byte{} }, policy},
 		{"zero installation and database", func(in *OrdinaryInstallationRequestV1) { in.InstallationID, in.DatabaseID = [32]byte{}, [32]byte{} }, location},
+		{"zero database and header limits", func(in *OrdinaryInstallationRequestV1) { in.DatabaseID, in.Candidates.MaxTips = [32]byte{}, 0 }, location},
+		{"header limits and database geometry", func(in *OrdinaryInstallationRequestV1) {
+			in.Candidates.MaxTips = 0
+			in.Database.Now = in.Database.Upper + in.Database.Lower
+		}, headers},
+		{"database geometry and zero installation", func(in *OrdinaryInstallationRequestV1) {
+			in.Database.Now = in.Database.Upper + in.Database.Lower
+			in.InstallationID = [32]byte{}
+		}, database},
 		{"zero chain", func(in *OrdinaryInstallationRequestV1) { in.Genesis.ChainID = [32]byte{} }, headers},
 		{"zero genesis hash", func(in *OrdinaryInstallationRequestV1) { in.Genesis.GenesisHash = [32]byte{} }, headers},
 		{"header limits", func(in *OrdinaryInstallationRequestV1) { in.Candidates.MaxTips = 0 }, headers},
@@ -514,6 +536,8 @@ func oiInvalidRequests(t *testing.T) {
 			w := oiNew(t, mdbx.StorageProfilePrunedV1)
 			valid := w.in
 			c.change(&w.in)
+			w.in.Profile = 0
+			w.in.Reservations = oiRefusing(t)
 			want := c.owner(&w.in)
 			w.install(t.Context())
 			if want == nil || w.installed != nil || any(w.out.Err) != any(want) {
@@ -1286,7 +1310,8 @@ func oiEndingContext(t *testing.T) {
 	cxEqual(t, "installation and error after the end", []any{w.installed != nil, w.out.Err, after.Err()}, []any{true, nil, context.Canceled})
 }
 
-// oiChangedVariable changes the request variable of the caller during the currency call. The installation keeps its own request.
+// oiChangedVariable changes the request variable of the caller during the currency call and cancels the context once the selection
+// has read it. The installation keeps its own request and reads the context that once.
 func oiChangedVariable(t *testing.T) {
 	w := oiNew(t, mdbx.StorageProfilePrunedV1, initSet().root)
 	valid := w.in
@@ -1295,9 +1320,18 @@ func oiChangedVariable(t *testing.T) {
 		w.in.Genesis.ChainID[0]++
 		w.in.DatabaseID[0]++
 	}
-	w.install(t.Context())
+	reads := 0
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ending := oiAsked{ctx, func() error {
+		reads++
+		defer cancel()
+		return ctx.Err()
+	}}
+	w.install(ending)
 	w.in = valid
 	w.succeeded()
+	cxEqual(t, "context reads and end", []any{reads, ctx.Err()}, []any{1, context.Canceled})
 	record, err := w.installed.selector.store.ObserveV1()
 	journalHeaderMust(t, err)
 	cxEqual(t, "selected database", record.Selected.Database.DatabaseID, valid.DatabaseID)

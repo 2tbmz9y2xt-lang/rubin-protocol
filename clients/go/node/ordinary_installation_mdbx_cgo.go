@@ -92,7 +92,7 @@ type ordinaryInstaller struct {
 
 // InstallOrdinaryMDBX returns an installation only after a fresh open shows exactly the pair that it committed and selected once.
 // Otherwise, also on a panic or Goexit, it closes each Store that a constructor returned and releases the root if all closed.
-// A refused request and a refused own charge create nothing.
+// A request refused before the own charge, and a refused own charge, create nothing. A later one may leave the new root behind.
 func InstallOrdinaryMDBX(ctx context.Context, in OrdinaryInstallationRequestV1) (installed *OrdinaryInstallationV1, out OrdinaryInstallationOutcomeV1) {
 	r := &ordinaryInstaller{in: &in, release: func() {}}
 	defer func() { installed, out = r.finish() }()
@@ -128,7 +128,7 @@ func (r *ordinaryInstaller) kept(step string, err error, same bool) bool {
 	return err == nil
 }
 
-// valid judges the whole request before the own charge and routes a replay intent.
+// valid judges the fields of the request before the own charge and routes a replay intent. The native step judges the source.
 func (r *ordinaryInstaller) valid() bool {
 	id := policycontrol.Identity{InstallationID: r.in.InstallationID, ChainID: r.in.Genesis.ChainID, GenesisHash: r.in.Genesis.GenesisHash, Profile: policycontrol.ProfileV1}
 	r.id = paircontrol.IdentityV1{DatabaseRoot: r.in.Root, Identity: id}
@@ -320,7 +320,7 @@ func (r *ordinaryInstaller) matchesHeaders(inv *consensus.HeaderCandidateInvento
 }
 
 func (r *ordinaryInstaller) inspectionKept(sample mdbx.Inspection, err error) bool {
-	r.binding = paircontrol.PairBindingV1{CurrentGeneration: 1, LagGeneration: 2, AuthoritySequence: sample.RecentTxnID}
+	r.binding = paircontrol.PairBindingV1{CurrentGeneration: 1, LagGeneration: 2, AuthoritySequence: sample.RecentTxnID} // a historical stamp
 	r.binding.Database = paircontrol.DatabaseLocationV1{Form: 2, Location: "data", DatabaseID: r.in.DatabaseID}
 	return r.kept("inspect", err, true)
 }

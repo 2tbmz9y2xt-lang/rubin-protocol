@@ -38,7 +38,7 @@ type OrdinaryPairOutcomeV1 struct {
 	Err           error                 // unchanged, but nil for a lone stop. ErrTreePairAlreadyPresentV1 has no Result or Route
 }
 
-// OrdinaryPairV1 is one first pair. AdmitV1 needs neither Store nor Headers, and InitializeV1 runs both functions in the callback.
+// OrdinaryPairV1 is one first pair. All but Store and Headers is set before AdmitV1. InitializeV1 runs both functions in the callback.
 type OrdinaryPairV1 struct {
 	Store        *mdbx.Store
 	Genesis      *PublishedGenesisContextV1

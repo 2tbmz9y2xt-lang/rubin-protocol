@@ -49,6 +49,18 @@ func oiSets() map[string]initRecords {
 
 func (w *oiWorld) live() uint64 { return mdbx.FixtureReservationLive(w.in.Reservations) }
 
+// charged returns the live bytes at the moments of the next run, which it fills.
+func (w *oiWorld) charged() map[string]uint64 {
+	seen := map[string]uint64{}
+	w.moment = func(at string) { seen[at] = w.live() }
+	return seen
+}
+
+// oiCharged is the own charge at these moments: held from the creations to the end of the work and gone before the final close.
+func oiCharged() map[string]uint64 {
+	return map[string]uint64{"created": oiOwn, "worked": oiOwn, "left": 0}
+}
+
 // oiInstalled runs the installation itself. The first dependent use precedes every other look at the installed owners.
 func oiInstalled(t *testing.T) {
 	for name, profile := range oiProfiles() {
@@ -153,7 +165,6 @@ func (w *oiWorld) watched() *[]string {
 		obDenied(w.t, "release with another owner", w.r.host, other, ordinaryBasisBusy)
 	}
 	w.around = func(r *ordinaryInstaller, run func()) {
-		cxEqual(w.t, "live bytes after the creations", w.live(), oiOwn)
 		writes := 0
 		_, err := mdbx.FixturePairReadObservation(r.host.selected, func(site uint32) {
 			if site == 3 {
@@ -200,9 +211,11 @@ func oiHeldPositions(t *testing.T) {
 				w.around = func(r *ordinaryInstaller, run func()) {
 					evidence, fixtureErr = mdbx.FixtureSelectedDamage(r.host.selected, w.in.Reservations, mdbx.SelectedDamageProbeOnly, 0, []byte{2}, func() { native(r, run) })
 				}
+				seen := w.charged()
 				w.runs()
 				journalHeaderMust(t, fixtureErr)
 				w.succeeded()
+				cxEqual(t, "live bytes at the moments of the run", seen, oiCharged())
 				cxEqual(t, "fresh selector", w.r.selector != w.r.original, true)
 				oiFirstUse(t, w, profile)
 				cxEqual(t, "positions", *reached, []string{"currency", "inventory", "protection", "inspect", "select", "close", "reopen", "release"})
@@ -571,7 +584,9 @@ func oiCombined(t *testing.T, c oiCombination, mode uint32, foreign error) {
 		}
 		oiPeers(t, w.in.Reservations, c.left, func() { oiEnding(t, r.host.selected, mode, func() { w.aborted(r, run) }) })
 	}
+	seen := w.charged()
 	w.runs()
+	cxEqual(t, "live bytes at the moments of the run", seen, oiCharged())
 	cxEqual(t, "decision", w.out.Decision, c.decision)
 	want, native, primary := c.result, w.out.Pair.Err, w.out.Pair.Err
 	switch mode {
@@ -643,6 +658,7 @@ func oiUnwound(t *testing.T, at, exit string, owners bool) {
 		}
 		_ = leave("release")
 	}
+	seen := w.charged()
 	recovered, returned := obJoined(t, exit, func() {
 		if owners {
 			w.runs()
@@ -658,6 +674,7 @@ func oiUnwound(t *testing.T, at, exit string, owners bool) {
 	if !owners {
 		return
 	}
+	cxEqual(t, "live bytes at the moments of the run", seen, oiCharged())
 	obSame(t, "native read at the release", ended, nil)
 	inner := hcInnerOf(w.r.host.headers)
 	want := map[string][]any{
@@ -697,7 +714,7 @@ func oiFailedInspection(t *testing.T) {
 					view = r.host.selected.View(func(*mdbx.Reader) error { readers++; return nil })
 				}
 				if c.close != nil {
-					oiFailClose(r, r.original, c.close)
+					w.failClose(r, r.original, c.close)
 				}
 				return kept
 			}}
@@ -721,9 +738,12 @@ func oiFailedInspection(t *testing.T) {
 	}
 }
 
-// oiFailClose puts a closer in the place of one selector that closes it and then reports err.
-func oiFailClose(r *ordinaryInstaller, control *ordinaryInstallationControl, err error) *obCloser {
-	closer := &obCloser{first: err, during: func() { _ = control.Close() }}
+// failClose puts a closer in the place of one selector that closes it and then reports err. Its close is a moment of the run.
+func (w *oiWorld) failClose(r *ordinaryInstaller, control *ordinaryInstallationControl, err error) *obCloser {
+	closer := &obCloser{first: err, during: func() {
+		w.moment("closing")
+		_ = control.Close()
+	}}
 	r.host.stores[slices.Index(r.host.stores, io.Closer(control))] = closer
 	return closer
 }
@@ -757,7 +777,7 @@ func oiDatabaseBesideError(t *testing.T) {
 		cxEqual(t, "custody of the database", []any{kept, r.host.selected == store, len(r.host.stores), failure != nil}, []any{false, true, 2, true})
 		return kept
 	})
-	w.refused("database", "", failure, consensus.OrdinaryPairOutcomeV1{})
+	w.refused("database", "", failure, oiUncalled)
 	w.retained(failure)
 	_, err := w.r.host.policy.Begin()
 	obSame(t, "policy after the cleanup", err, policycontrol.ErrClosed)
@@ -798,14 +818,18 @@ func oiOtherStamp(t *testing.T) {
 					journalHeaderMust(t, err)
 					cxEqual(t, "observed and required stamp", []uint64{record.Selected.AuthoritySequence, r.binding.AuthoritySequence}, []uint64{chosen, observed})
 					if failure != nil {
-						closer = oiFailClose(r, r.selector, failure)
+						closer = w.failClose(r, r.selector, failure)
 					}
 					return agreed
 				},
 			}
-			reached := w.watched()
+			reached, seen, charged := w.watched(), w.charged(), oiCharged()
+			if failure != nil {
+				charged["closing"] = 0
+			}
 			w.runs()
 			cxEqual(t, "positions", *reached, []string{"currency", "inventory", "protection", "inspect", "select", "close", "reopen", "release"})
+			cxEqual(t, "live bytes at the moments of the run", seen, charged)
 			cxEqual(t, "released guard and producer", []int{w.source.unguarded, w.source.released, w.source.held}, []int{1, 1, 0})
 			w.contradicted("reopen record", oiAccepted)
 			oiClosed(t, w.r.selector.store)
@@ -826,7 +850,7 @@ func oiFailedOriginalClose(t *testing.T) {
 	failure := oiLeaves("close", "unresolved", "release")
 	var closer *obCloser
 	w.at = map[string]oiHook{"close": func(r *ordinaryInstaller, _ func() bool) bool {
-		closer = oiFailClose(r, r.original, failure)
+		closer = w.failClose(r, r.original, failure)
 		kept := r.kept("close", r.host.closeStore(closer), true)
 		opened, role := 0, (*obCloser)(nil)
 		err := openOrdinaryBasisStore(r.host, &role, func() (*obCloser, error) { opened++; return new(obCloser), nil })
