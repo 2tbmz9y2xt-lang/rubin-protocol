@@ -434,9 +434,10 @@ func TestOrdinaryInstallationMDBX(t *testing.T) {
 // parameter, not the variable of the caller. A root has at most 768 bytes, and the longest name below it is the selector. The
 // config ends with the opening of the host, before the inspection exists, so the larger of the two counts once. A function value
 // is one word and its captured words. Three are captured by the finish, the work, the reservation, the admitted work, the
-// selection and the selector opener, two by the operation and the step of the admission. One is captured by the bar of the host,
-// both functions of the pair, three later steps, the release, the settlement, the qualifier and the end of its guard. The openers
-// of the policy and the database and the record search of the inventory end before later ones of at least their size exist.
+// selection and the selector opener, two by the operation, the step of the admission and the release of the header guard. One is
+// captured by the bar of the host, both functions of the pair, three later steps, the release of the producer, the settlement, the
+// qualifier and the deferred call that ends the guard. The openers of the policy and the database and the record search of the
+// inventory end before later ones of at least their size exist.
 func oiOwnCharge(t *testing.T) {
 	const selectorPart, livePart = 196_608, 8_192
 	cxEqual(t, "charge", []uint64{ordinaryInstallationBytes, ordinaryBasisJournalBytes}, []uint64{oiOwn, 7_048})
@@ -472,7 +473,7 @@ func oiOwnCharge(t *testing.T) {
 		{"selector holder", 2, uint64(unsafe.Sizeof(ordinaryInstallationControl{}))},
 		{"later step", 4, uint64(unsafe.Sizeof(func() bool { return true }))},
 		{"function value of three captured words", 6, 32},
-		{"function value of two captured words", 2, 24},
+		{"function value of two captured words", 3, 24},
 		{"function value of one captured word", 10, 16},
 	} {
 		live += c.count * c.size
