@@ -21,13 +21,12 @@ const (
 	oipStale     = "STALE_LOCAL_PLAN"
 )
 
-// oipView hands out one fixed inventory and records its use. With absent set the protection has no release.
+// oipView hands out one fixed inventory and records its use. A call of its absent ProtectV1 panics.
 type oipView struct {
-	inv                                   HeaderCandidateInventory148V1
-	stale, absent                         bool
-	inventories, protects, held, releases int
-	version                               uint64
-	limits                                []uint64
+	HeaderCandidateView148V1
+	inv         HeaderCandidateInventory148V1
+	inventories int
+	limits      []uint64
 }
 
 func (v *oipView) Inventory148V1(limit uint64) HeaderCandidateInventory148V1 {
@@ -35,24 +34,14 @@ func (v *oipView) Inventory148V1(limit uint64) HeaderCandidateInventory148V1 {
 	return v.inv
 }
 
-func (v *oipView) ProtectV1(version uint64) (bool, func()) {
-	v.protects, v.version = v.protects+1, version
-	if v.absent {
-		return !v.stale, nil
-	}
-	v.held++
-	return !v.stale, func() { v.held--; v.releases++ }
-}
-
 // oipWorld is one request over a real tree Store. The counters observe its functions.
 type oipWorld struct {
 	*btWorld
-	pair                          *OrdinaryPairV1
-	view                          *oipView
-	genesis                       PublishedGenesisContextV1
-	established, matched, settled int
-	unmatched                     bool
-	heldAtSettle                  int
+	pair               *OrdinaryPairV1
+	view               *oipView
+	genesis            PublishedGenesisContextV1
+	established, bound int
+	refusal            string // of the binding
 }
 
 func oipNew(t *testing.T, store *btWorld, inv HeaderCandidateInventory148V1) *oipWorld {
@@ -61,7 +50,7 @@ func oipNew(t *testing.T, store *btWorld, inv HeaderCandidateInventory148V1) *oi
 	w.pair = &OrdinaryPairV1{
 		Genesis: &w.genesis, Kind: OrdinaryPairOrdinaryV1, Profile: mdbx.StorageProfilePrunedV1, Headers: w.view, Reservations: store.owner,
 		Establish:             func(uint64) bool { w.established++; return true },
-		Matches:               func(*HeaderCandidateInventory148V1) (int, bool) { w.matched++; return 0, !w.unmatched },
+		Bind:                  func(*HeaderCandidateInventory148V1) (int, string) { w.bound++; return 0, w.refusal },
 		OrdinaryPairOutcomeV1: &OrdinaryPairOutcomeV1{},
 	}
 	return w
@@ -82,12 +71,8 @@ func oipChild(t *testing.T, parent [32]byte, after uint64) [148]byte {
 func (w *oipWorld) initialize(t *testing.T) OrdinaryPairOutcomeV1 {
 	t.Helper()
 	logicalMDBXAssert(t, w.pair.AdmitV1(), "admission refused: %+v", w.pair.OrdinaryPairOutcomeV1)
-	settle := func() bool {
-		w.settled, w.heldAtSettle = w.settled+1, w.view.held
-		return true
-	}
 	err := w.owner.WithOperation(mdbx.LaneOperation, func(account *mdbx.OperationAccount) error {
-		w.pair.InitializeV1(w.s, account, []func() bool{settle})
+		w.pair.InitializeV1(w.s, account)
 		return nil
 	})
 	logicalMDBXAssert(t, err == nil, "operation: %v", err)
@@ -136,7 +121,7 @@ func (w *oipWorld) refusedStatic(t *testing.T, label, message string) {
 	logicalMDBXAssert(t, !proceed && out.Err != nil && out.Err.Error() == message, "%s: proceed %t error %v, want %q", label, proceed, out.Err, message)
 	out.Err = nil
 	logicalMDBXAssert(t, out == OrdinaryPairOutcomeV1{Truth: mdbx.CommitTruthOld, Index: -1, Result: oipInvariant}, "%s: outcome %+v", label, out)
-	logicalMDBXAssert(t, w.established+w.matched+w.view.inventories+w.view.protects == 0, "%s: source used: %+v", label, w.view)
+	logicalMDBXAssert(t, w.established+w.bound+w.view.inventories == 0, "%s: source used: %+v", label, w.view)
 }
 
 // oipUnbound is a request before its Store and its header view exist. Its owner has no capacity.
@@ -274,7 +259,7 @@ func oipProjection(t *testing.T) {
 	}
 }
 
-// oipAccepted commits the empty set and the published genesis alone, on both profiles and with the guard held in settle.
+// oipAccepted commits the empty set and the published genesis alone, on both profiles.
 func oipAccepted(t *testing.T) {
 	for _, profile := range []mdbx.StorageProfileV1{mdbx.StorageProfilePrunedV1, mdbx.StorageProfileArchiveV1} {
 		for name, singleton := range map[string]bool{"empty": false, "genesis": true} {
@@ -286,9 +271,9 @@ func oipAccepted(t *testing.T) {
 				w.pair.Profile = profile
 				out := w.initialize(t)
 				logicalMDBXAssert(t, out == OrdinaryPairOutcomeV1{Truth: mdbx.CommitTruthNew, Stage: 3, Index: -1, Handed: true, Result: "ACCEPTED"}, "accepted %+v", out)
-				got := []int{w.established, w.matched, w.settled, w.heldAtSettle, w.view.inventories, w.view.protects, w.view.held, w.view.releases}
-				logicalMDBXAssert(t, slices.Equal(got, []int{1, 1, 1, 1, 1, 1, 0, 1}), "uses %v", got)
-				logicalMDBXAssert(t, w.view.version == 2 && slices.Equal(w.view.limits, []uint64{80_438_871}), "version %d within %v", w.view.version, w.view.limits)
+				got := []int{w.established, w.bound, w.view.inventories}
+				logicalMDBXAssert(t, slices.Equal(got, []int{1, 1, 1}), "uses %v", got)
+				logicalMDBXAssert(t, slices.Equal(w.view.limits, []uint64{80_438_871}), "inventory within %v", w.view.limits)
 				w.holdsPair(t, "committed pair", true, true)
 				logicalMDBXAssert(t, rtEnvelope(t, w.btWorld).Authority.ActiveProfile == profile, "stored profile differs from %d", profile)
 			})
@@ -296,12 +281,12 @@ func oipAccepted(t *testing.T) {
 	}
 }
 
-// oipRefusal is one set or source state with its exact stop. uses are inventories, protections and releases.
+// oipRefusal is one set or source state with its exact stop. uses are inventories and bindings.
 type oipRefusal struct {
 	name   string
 	change func(*oipWorld)
 	want   OrdinaryPairOutcomeV1
-	uses   [3]int
+	uses   [2]int
 }
 
 func oipRefused(t *testing.T) {
@@ -321,33 +306,31 @@ func oipRefused(t *testing.T) {
 	reached.Route = OrdinaryPairPositiveTargetV1
 	reached.Target = mdbx.RecoveryTargetV1{ChainID: context.ChainID, GenesisHash: genesis, TipHash: hash1, TipHeight: 1, CumulativeChainwork: [40]byte{39: 2}}
 	for _, c := range []oipRefusal{
-		{"refused establishment", func(w *oipWorld) { w.pair.Establish = func(uint64) bool { w.pair.Result = oipStale; return false } }, stop(oipStale), [3]int{}},
+		{"refused establishment", func(w *oipWorld) { w.pair.Establish = func(uint64) bool { w.pair.Result = oipStale; return false } }, stop(oipStale), [2]int{}},
 		{"routed establishment", func(w *oipWorld) {
 			w.pair.Establish = func(uint64) bool { w.pair.Route = OrdinaryPairFullSelectionV1; return false }
-		}, routed, [3]int{}},
-		{"incomplete", set(HeaderCandidateInventory148V1{Status: HeaderCandidateIncompleteV1, Version: 1}), stop(oipRecovery), [3]int{1, 0, 0}},
-		{"above the allowance", set(HeaderCandidateInventory148V1{Status: HeaderCandidateCapacityRefusedV1, Version: 2}), stop(oipCapacity), [3]int{1, 0, 0}},
-		{"wrong byte count", func(w *oipWorld) { w.view.inv.Bytes = 1 }, stop(oipInvariant), [3]int{1, 0, 0}},
-		{"another set", func(w *oipWorld) { w.unmatched = true }, stop(oipInvariant), [3]int{1, 0, 0}},
-		{"no release", func(w *oipWorld) { w.view.absent = true }, stop(oipInvariant), [3]int{1, 1, 0}},
-		{"no release on a superseded version", func(w *oipWorld) { w.view.absent, w.view.stale = true, true }, stop(oipInvariant), [3]int{1, 1, 0}},
-		{"superseded version", func(w *oipWorld) { w.view.stale = true }, stop(oipStale), [3]int{1, 1, 1}},
-		{"unreachable header", set(oipComplete([][32]byte{hash2}, h2)), stop(oipRecovery), [3]int{1, 1, 1}},
-		{"unknown tip", set(oipComplete([][32]byte{{0xee}})), stop(oipRecovery), [3]int{1, 1, 1}},
-		{"foreign root", set(oipComplete([][32]byte{hash3}, foreign)), stop(oipInvariant), [3]int{1, 1, 1}},
-		{"genesis without its tip", set(oipComplete(nil, root)), stop(oipInvariant), [3]int{1, 1, 1}},
-		{"genesis tip without its header", set(oipComplete([][32]byte{genesis})), stop(oipInvariant), [3]int{1, 1, 1}},
-		{"publication without its proof of work", oipUnproved, stop(oipInvariant), [3]int{1, 1, 1}},
-		{"child", set(oipComplete([][32]byte{hash1}, h1)), reached, [3]int{1, 1, 1}},
-		{"genesis and child", set(oipComplete([][32]byte{hash1}, root, h1)), reached, [3]int{1, 1, 1}},
+		}, routed, [2]int{}},
+		{"incomplete", set(HeaderCandidateInventory148V1{Status: HeaderCandidateIncompleteV1, Version: 1}), stop(oipRecovery), [2]int{1, 0}},
+		{"above the allowance", set(HeaderCandidateInventory148V1{Status: HeaderCandidateCapacityRefusedV1, Version: 2}), stop(oipCapacity), [2]int{1, 0}},
+		{"wrong byte count", func(w *oipWorld) { w.view.inv.Bytes = 1 }, stop(oipInvariant), [2]int{1, 0}},
+		{"another set", func(w *oipWorld) { w.refusal = oipInvariant }, stop(oipInvariant), [2]int{1, 1}},
+		{"superseded version", func(w *oipWorld) { w.refusal = oipStale }, stop(oipStale), [2]int{1, 1}},
+		{"unreachable header", set(oipComplete([][32]byte{hash2}, h2)), stop(oipRecovery), [2]int{1, 1}},
+		{"unknown tip", set(oipComplete([][32]byte{{0xee}})), stop(oipRecovery), [2]int{1, 1}},
+		{"foreign root", set(oipComplete([][32]byte{hash3}, foreign)), stop(oipInvariant), [2]int{1, 1}},
+		{"genesis without its tip", set(oipComplete(nil, root)), stop(oipInvariant), [2]int{1, 1}},
+		{"genesis tip without its header", set(oipComplete([][32]byte{genesis})), stop(oipInvariant), [2]int{1, 1}},
+		{"publication without its proof of work", oipUnproved, stop(oipInvariant), [2]int{1, 1}},
+		{"child", set(oipComplete([][32]byte{hash1}, h1)), reached, [2]int{1, 1}},
+		{"genesis and child", set(oipComplete([][32]byte{hash1}, root, h1)), reached, [2]int{1, 1}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w := oipNew(t, rtNew(t, mdbx.TreeAuthorityV1{}), oipComplete(nil))
 			c.change(w)
 			out := w.initialize(t)
 			logicalMDBXAssert(t, out == c.want, "outcome %+v, want %+v", out, c.want)
-			got := [3]int{w.view.inventories, w.view.protects, w.view.releases}
-			logicalMDBXAssert(t, got == c.uses && w.view.held == 0 && w.settled == 0, "uses %v held %d settled %d, want %v", got, w.view.held, w.settled, c.uses)
+			got := [2]int{w.view.inventories, w.bound}
+			logicalMDBXAssert(t, got == c.uses, "uses %v, want %v", got, c.uses)
 			w.holdsPair(t, "refusal", false, false)
 		})
 	}

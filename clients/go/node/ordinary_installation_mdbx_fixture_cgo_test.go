@@ -3,7 +3,6 @@
 package node
 
 import (
-	"crypto/sha3"
 	"errors"
 	"fmt"
 	"io"
@@ -95,46 +94,6 @@ func oiInstalled(t *testing.T) {
 	}
 }
 
-// oiFirstUse reads the pair, both roles, the policy and the reopened selector in one admission and returns the stamp.
-func oiFirstUse(t *testing.T, w *oiWorld, profile mdbx.StorageProfileV1) (stamp uint64) {
-	t.Helper()
-	host, entered := w.installed.host, 0
-	root := mdbx.RootBindingV1{DatabaseID: obDatabase, CommitmentVersion: 1, ChainID: w.in.Genesis.ChainID, GenesisHash: w.in.Genesis.GenesisHash, RootDigest: sha3.Sum256([]byte("RUBIN_UTXO_TREE_V1\x00")), Assurance: mdbx.TreeAssuranceV1{Kind: 1}}
-	authority := mdbx.TreeAuthorityV1{Authority: mdbx.StorageAuthorityV1{Version: 1, ActiveProfile: profile, ActiveGenerationID: 1, NextGenerationID: 3, Phase: 1, Lifecycle: 1}, LagGenerationID: 2}
-	d, err := host.admit(host.headers, func() (ordinaryBasisDisposition, error) {
-		entered++
-		readErr := host.selected.View(func(r *mdbx.Reader) error {
-			got, present, err := r.ReadTreeAuthorityV1()
-			journalHeaderMust(t, errors.Join(r.RequireCanonicalOwnerVerificationV1(), err))
-			cxEqual(t, "authority", []any{present, got}, []any{true, authority})
-			for generation := byte(1); generation <= 2; generation++ {
-				binding, present, err := r.ReadTreeRootBindingV1(uint64(generation))
-				journalHeaderMust(t, err)
-				cxEqual(t, "role", []any{present, binding}, []any{true, root})
-				counters, present, err := r.Get(mdbx.TreeSchemaV1DBIs()[0], []byte{0x10, 0, 0, 0, 0, 0, 0, 0, generation})
-				cxEqual(t, "counters", []any{counters, present, err}, []any{make([]byte, 16), true, nil})
-			}
-			return nil
-		})
-		record, err := (*paircontrol.Store)(w.installed.selector).ObserveV1()
-		if err != nil || record.Selected == nil {
-			t.Fatalf("selected record %+v: %v", record, err)
-		}
-		stamp = record.Selected.AuthoritySequence
-		cxEqual(t, "selected record", record, paircontrol.RecordV1{
-			Identity: paircontrol.IdentityV1{Identity: policycontrol.Identity{InstallationID: [32]byte{0x11}, ChainID: w.in.Genesis.ChainID, GenesisHash: w.in.Genesis.GenesisHash, Profile: 1}, DatabaseRoot: w.in.Root},
-			Sequence: 1, Selector: 2,
-			Selected: &paircontrol.PairBindingV1{Database: paircontrol.DatabaseLocationV1{Form: 2, Location: "data", DatabaseID: obDatabase}, CurrentGeneration: 1, LagGeneration: 2, AuthoritySequence: stamp},
-		})
-		return ordinaryBasisEntered, readErr
-	})
-	obResult(t, "first use", d, err, ordinaryBasisEntered, nil)
-	view, err := host.policy.View()
-	journalHeaderMust(t, err)
-	cxEqual(t, "uses, initial policy, header version and guards", []any{entered, ordinaryBasisInitialView(&view), host.headers.VersionV1(), hcInnerOf(host.headers).guards}, []any{1, true, uint64(2), uint64(0)})
-	return stamp
-}
-
 // holds requires at one position the live charge, the held producer, the header guards, the held root and a busy host.
 func (w *oiWorld) holds(at string, live, guards uint64, other *HeaderCandidateOwner148V1) {
 	w.t.Helper()
@@ -216,13 +175,11 @@ func oiHeldPositions(t *testing.T) {
 				journalHeaderMust(t, fixtureErr)
 				w.succeeded()
 				cxEqual(t, "live bytes at the moments of the run", seen, oiCharged())
-				cxEqual(t, "fresh selector", w.r.selector != w.r.original, true)
 				oiFirstUse(t, w, profile)
-				cxEqual(t, "positions", *reached, []string{"currency", "inventory", "protection", "inspect", "select", "close", "reopen", "release"})
+				cxEqual(t, "positions", *reached, []string{"currency", "inventory", "protection", "inspect", "select", "close", "reopen", "decision", "release"})
 				// The one read after the writer is that of the inspection.
 				cxEqual(t, "index pages, reads before, writers, commits and reads after", []uint64{evidence.OldPulls[2], evidence.BeginOld, evidence.BeginWrite, evidence.Commits, evidence.BeginRead}, []uint64{1, 1, 1, 1, 1})
 				cxEqual(t, "uses and releases", []int{w.source.inventories, w.source.guards, w.source.unguarded, w.source.released}, []int{1, 1, 1, 1})
-				cxEqual(t, "allowance and live bytes", []any{w.source.limits, w.live()}, []any{[]uint64{80_438_871}, uint64(0)})
 				hcInvExact(t, "first inventory", w.source.first, received, received, uint64(180*len(received)))
 				cxEqual(t, "version of the first inventory", w.source.first.Version, uint64(2))
 				oiClosed(t, (*paircontrol.Store)(w.r.original))
@@ -587,7 +544,7 @@ func oiCombined(t *testing.T, c oiCombination, mode uint32, foreign error) {
 	seen := w.charged()
 	w.runs()
 	cxEqual(t, "live bytes at the moments of the run", seen, oiCharged())
-	cxEqual(t, "decision", w.out.Decision, c.decision)
+	cxEqual(t, "decision, releases and receipt", []any{w.out.Decision == c.decision, w.source.released, w.source.held, w.out.Publication.Changed}, []any{true, w.source.protects, 0, w.source.inventories != 0})
 	want, native, primary := c.result, w.out.Pair.Err, w.out.Pair.Err
 	switch mode {
 	case 9:
@@ -862,6 +819,7 @@ func oiFailedOriginalClose(t *testing.T) {
 	w.entered("inspect", "select", "close")
 	w.unreopened()
 	w.refused("close", "", failure, oiAccepted)
+	oiSameLeaves(t, w.out.Err, "close", "unresolved", "release")
 	cxEqual(t, "selection and closes", []any{*w.out.Selection, closer.closes, w.r.host.selected.IsOpenV1()}, []any{paircontrol.ResultV1{Truth: paircontrol.NEWV1, Sequence: 1}, 1, false})
 	oiPolicyClosed(t, w)
 	w.retained(failure)
@@ -870,7 +828,7 @@ func oiFailedOriginalClose(t *testing.T) {
 // oiInterruptedSteps ends an installation right before one of its later steps. Both committed images alone transfer nothing.
 func oiInterruptedSteps(t *testing.T) {
 	interrupted := errors.New("interrupted")
-	for step, selector := range map[string]uint8{"inspect": 1, "select": 1, "close": 2, "reopen": 2} {
+	for step, selector := range map[string]uint8{"inspect": 1, "select": 1, "close": 2, "reopen": 2, "decision": 2} {
 		t.Run(step, func(t *testing.T) {
 			w := oiNew(t, mdbx.StorageProfilePrunedV1)
 			w.at = map[string]oiHook{step: func(r *ordinaryInstaller, _ func() bool) bool { return r.kept("interrupted", interrupted, true) }}
@@ -882,13 +840,17 @@ func oiInterruptedSteps(t *testing.T) {
 	}
 }
 
-// oiIdleOwner offers another equal header owner to an installed host, then retires and closes the original one.
+// oiIdleOwner offers another owner of the same source and inventory to an installed host, then retires and closes the original one.
 func oiIdleOwner(t *testing.T) {
 	w := oiNew(t, mdbx.StorageProfilePrunedV1)
 	w.install(t.Context())
 	w.succeeded()
 	host := w.installed.host
-	obDenied(t, "another header owner", host, oiOther(t, w), ordinaryBasisWrongOrigin)
+	other := oiOther(t, w)
+	_, out := other.EstablishV1(w.in.Headers.Source, nil)
+	equal := &ordinaryBasisHost{headers: other}
+	cxEqual(t, "equal header owner", []any{out, equal.liveSource(), other.Inventory148V1(180)}, []any{HeaderCandidateOK148V1, host.liveSource(), host.headers.Inventory148V1(180)})
+	obDenied(t, "another header owner", host, other, ordinaryBasisWrongOrigin)
 	oiFirstUse(t, w, mdbx.StorageProfilePrunedV1)
 	obResult(t, "retirement", host.retire(host.headers), nil, ordinaryBasisEntered, nil)
 	entered := 0

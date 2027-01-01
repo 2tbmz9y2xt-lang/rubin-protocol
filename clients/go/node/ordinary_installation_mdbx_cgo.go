@@ -85,8 +85,8 @@ type ordinaryInstaller struct {
 	original, selector *ordinaryInstallationControl
 	pair               consensus.OrdinaryPairV1
 	binding            paircontrol.PairBindingV1
-	later              []func() bool // the steps after a clean native commit
-	release            func()        // ends the protection of the header producer
+	later              []func() bool // the steps after a clean native commit, of which the last ends the decision
+	release            func()        // ends the taken header guard and then the protection of the header producer
 	settled            bool
 	out                OrdinaryInstallationOutcomeV1
 }
@@ -108,20 +108,20 @@ func (r *ordinaryInstaller) install(work func(*mdbx.OperationAccount) bool) {
 	refused := r.in.Reservations.WithOperation(mdbx.LaneOperation, func(account *mdbx.OperationAccount) error {
 		return account.WithReservation(ordinaryInstallationBytes, func() error {
 			if r.kept("root", makeDirectory(r.in.Root), true) && r.lockRoot() {
-				r.admitted(func() { r.settled = work(account) && r.kept("handoff", r.host.checkRoot(), true) })
+				r.admitted(func() { r.settled = work(account) && r.kept("handoff", r.host.checkRoot(), true) }) // the release may have changed the root
 			}
 			return nil
 		})
 	})
 	if refused != nil { // An admitted owner refuses only for its capacity.
-		r.pair.Result, r.pair.Err = consensus.OrdinaryPairCapacityV1, refused
+		r.pair.Result, r.pair.Err = consensus.ImageCompleteResultStorageCapacityV1, refused
 	}
 }
 
 // kept records the first failure of a step: another owner's error unchanged, or a contradiction found here with its result.
 func (r *ordinaryInstaller) kept(step string, err error, same bool) bool {
 	if err == nil && !same {
-		err, r.out.Result = errors.New("ordinary installation: an observed state differs from the required one"), consensus.OrdinaryPairInvariantV1
+		err, r.out.Result = errors.New("ordinary installation: an observed state differs from the required one"), consensus.ImageCompleteResultLocalInvariantV1
 	}
 	if err != nil {
 		r.out.Step, r.out.Err = step, err
@@ -142,7 +142,7 @@ func (r *ordinaryInstaller) valid() bool {
 	}
 	r.pair = consensus.OrdinaryPairV1{
 		Genesis: &r.in.Genesis, Kind: r.in.Kind, Profile: r.in.Profile, Reservations: r.in.Reservations,
-		Establish: func(allowance uint64) bool { return r.establishHeaders(allowance) && r.rooted() }, Matches: r.matchesHeaders, OrdinaryPairOutcomeV1: &r.out.Pair,
+		Establish: func(allowance uint64) bool { return r.establishHeaders(allowance) && r.rooted() }, Bind: r.bindHeaders, OrdinaryPairOutcomeV1: &r.out.Pair,
 	}
 	return r.kept("root", err, true) && r.pair.AdmitV1()
 }
@@ -198,19 +198,15 @@ func (r *ordinaryInstaller) prepare(ctx context.Context) bool {
 			want := paircontrol.RecordV1{Identity: r.id, Sequence: 1, Selector: 2, Selected: &r.binding}
 			return r.openSelector("reopen", &r.selector, want, paircontrol.OpenV1)
 		},
+		func() bool { return r.kept("decision", r.host.checkRoot(), true) },
 	}
 	r.pair.Headers = r.host.headers
-	policy, id := filepath.Join(r.in.Root, "policy"), r.id.Identity
-	return r.kept("policy", r.host.openPolicy(func() (*policycontrol.Store, error) {
-		if err := makeDirectory(policy); err != nil {
-			return nil, err
-		}
-		return policycontrol.Create(policy, id, policycontrol.NewInstallationProof{Identity: id})
-	}), true) && r.initialPolicy(r.host.policy.View()) &&
+	return r.kept("policy", makeDirectory(filepath.Join(r.in.Root, "policy")), true) &&
+		r.kept("selector", makeDirectory(filepath.Join(r.in.Root, "selector")), true) &&
+		r.kept("policy", r.host.openPolicy(func() (*policycontrol.Store, error) {
+			return policycontrol.Create(filepath.Join(r.in.Root, "policy"), r.id.Identity, policycontrol.NewInstallationProof{Identity: r.id.Identity})
+		}), true) && r.initialPolicy(r.host.policy.View()) &&
 		r.openSelector("selector", &r.original, paircontrol.RecordV1{Identity: r.id, Selector: 1}, func(dir string, id paircontrol.IdentityV1) (*paircontrol.Store, error) {
-			if err := makeDirectory(dir); err != nil {
-				return nil, err
-			}
 			return paircontrol.CreateV1(dir, id, paircontrol.NewInstallationProofV1{Identity: id})
 		}) &&
 		r.kept("database", openOrdinaryBasisStore(r.host, &r.host.selected, func() (*mdbx.Store, error) {
@@ -236,15 +232,16 @@ func (r *ordinaryInstaller) openSelector(step string, role **ordinaryInstallatio
 func (r *ordinaryInstaller) rooted() bool {
 	r.out.Err, r.pair.Result = r.host.checkRoot(), ""
 	if err := r.out.Err; errors.Is(err, errOrdinaryBasisRoot) || errors.Is(err, syscall.EXDEV) || errors.Is(err, os.ErrNotExist) {
-		r.pair.Result = consensus.OrdinaryPairInvariantV1
+		r.pair.Result = consensus.ImageCompleteResultLocalInvariantV1
 	} else if err != nil {
-		r.pair.Result = consensus.OrdinaryPairIOV1
+		r.pair.Result = consensus.ImageCompleteResultStorageIOV1
 	}
 	return r.out.Err == nil
 }
 
-// run makes the names durable and runs the native call with the later steps. It ends the header guard and then the protection of
-// the producer. On an unwind that protection ends on a goroutine of its own, so that no second exit replaces the first.
+// run makes the names of the root, its directories and the database file durable, then runs the native call and, after its clean
+// commit, the later steps in order until one fails. Then it ends the header guard and the protection of the producer in this order.
+// On an unwind both end on a goroutine of their own, so that no second exit replaces the first.
 func (r *ordinaryInstaller) run(account *mdbx.OperationAccount) bool {
 	defer func() {
 		var left sync.WaitGroup
@@ -254,25 +251,28 @@ func (r *ordinaryInstaller) run(account *mdbx.OperationAccount) bool {
 		})
 		left.Wait()
 	}()
-	// These names are durable before the first commit that depends on them: the root, its three directories and the database file.
 	if r.kept("names", syncDir(filepath.Dir(r.in.Root)), true) &&
 		r.kept("names", syncDir(r.in.Root), true) &&
 		r.kept("names", syncDir(filepath.Join(r.in.Root, "data")), true) && r.rooted() {
-		r.pair.InitializeV1(r.host.selected, account, r.later)
+		r.pair.InitializeV1(r.host.selected, account)
+	}
+	settled := r.pair.Result == consensus.OrdinaryPairAcceptedV1
+	for i := 0; settled && i < len(r.later); i++ {
+		settled = r.later[i]()
 	}
 	release := r.release
 	r.release = func() {}
 	release()
-	return r.pair.Result == consensus.OrdinaryPairAcceptedV1 && r.out.Step == ""
+	return settled
 }
 
 func (r *ordinaryInstaller) establishHeaders(allowance uint64) bool {
 	results := [HeaderContextConsumed148V1 + 1]string{
-		HeaderContextUnavailable148V1: consensus.OrdinaryPairRecoveryV1, HeaderContextStale148V1: consensus.OrdinaryPairStaleV1, HeaderContextCapacity148V1: consensus.OrdinaryPairCapacityV1,
+		HeaderContextUnavailable148V1: consensus.ImageCompleteResultRecoveryArtifactV1, HeaderContextStale148V1: consensus.ImageCompleteResultStaleLocalPlanV1, HeaderContextCapacity148V1: consensus.ImageCompleteResultStorageCapacityV1,
 	}
 	in := r.initialHeaders()
 	if in.checkInitialEvidence148() == (HeaderContextDecision148V1{}) && uint64(cap(in.observation.received))*uint64(reflect.TypeFor[HeaderCandidateRecord148V1]().Size()) > allowance {
-		r.pair.Result = consensus.OrdinaryPairCapacityV1
+		r.pair.Result = consensus.ImageCompleteResultStorageCapacityV1
 		return false
 	}
 	r.out.Publication, r.out.Decision = r.host.headers.establishInitialHeaders148(in)
@@ -282,9 +282,9 @@ func (r *ordinaryInstaller) establishHeaders(allowance uint64) bool {
 	case d == HeaderContextDecision148V1{Outcome: HeaderContextNoneligible148V1}:
 		r.pair.Route = consensus.OrdinaryPairFullSelectionV1
 	case d == hctxCandidate(HeaderCandidateMissingParent148V1):
-		r.pair.Result = consensus.OrdinaryPairRecoveryV1
+		r.pair.Result = consensus.ImageCompleteResultRecoveryArtifactV1
 	default:
-		r.pair.Result = cmp.Or(results[d.Outcome], consensus.OrdinaryPairInvariantV1)
+		r.pair.Result = cmp.Or(results[d.Outcome], consensus.ImageCompleteResultLocalInvariantV1)
 	}
 	return false
 }
@@ -309,13 +309,29 @@ func (r *ordinaryInstaller) CurrentV1(*initialHeaderObservation148) (bool, error
 	return r.in.Headers.Producer.CurrentV1(r.in.Headers)
 }
 
-// matchesHeaders binds an inventory to the publication and the received records, by now one chain with the last one as its tip.
-func (r *ordinaryInstaller) matchesHeaders(inv *consensus.HeaderCandidateInventory148V1) (held int, same bool) {
+// bindHeaders binds an inventory to the publication and the received records, by now one chain with the last one as its tip. It then
+// takes the header guard of that version. Current or not, the release ends it before the protection of the producer.
+func (r *ordinaryInstaller) bindHeaders(inv *consensus.HeaderCandidateInventory148V1) (held int, result string) {
 	h := r.in.Headers
-	return cap(h.Received), inv.Version == r.out.Publication.Version && len(inv.Headers) == len(h.Received) &&
-		r.host.liveSource() == ordinaryBasisSource{incarnation: r.in.Incarnation, version: inv.Version, source: h.Source} &&
-		slices.EqualFunc(inv.Tips, h.Received[max(len(h.Received)-1, 0):], func(tip [32]byte, last HeaderCandidateRecord148V1) bool { return tip == last.Hash }) &&
-		!slices.ContainsFunc(h.Received, func(record HeaderCandidateRecord148V1) bool { return !slices.Contains(inv.Headers, record.Raw) })
+	if inv.Version != r.out.Publication.Version || len(inv.Headers) != len(h.Received) ||
+		r.host.liveSource() != (ordinaryBasisSource{incarnation: r.in.Incarnation, version: inv.Version, source: h.Source}) ||
+		!slices.EqualFunc(inv.Tips, h.Received[max(len(h.Received)-1, 0):], func(tip [32]byte, last HeaderCandidateRecord148V1) bool { return tip == last.Hash }) ||
+		slices.ContainsFunc(h.Received, func(record HeaderCandidateRecord148V1) bool { return !slices.Contains(inv.Headers, record.Raw) }) {
+		return 0, consensus.ImageCompleteResultLocalInvariantV1
+	}
+	current, guard := r.pair.Headers.ProtectV1(inv.Version)
+	if guard == nil {
+		return 0, consensus.ImageCompleteResultLocalInvariantV1
+	}
+	producer := r.release
+	r.release = func() {
+		defer producer()
+		guard()
+	}
+	if !current {
+		return 0, consensus.ImageCompleteResultStaleLocalPlanV1
+	}
+	return cap(h.Received), ""
 }
 
 func (r *ordinaryInstaller) inspectionKept(sample mdbx.Inspection, err error) bool {

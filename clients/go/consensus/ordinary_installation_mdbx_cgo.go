@@ -20,11 +20,6 @@ const (
 	OrdinaryPairFullSelectionV1  = "full selection" // of a complete received set, which is not published
 	OrdinaryPairPositiveTargetV1 = "positive target"
 	OrdinaryPairAcceptedV1       = "ACCEPTED" // the native step only
-	OrdinaryPairInvariantV1      = selectedSideInvariant
-	OrdinaryPairRecoveryV1       = replayEntryRecovery
-	OrdinaryPairCapacityV1       = selectedSideCapacity
-	OrdinaryPairStaleV1          = replayEntryStale
-	OrdinaryPairIOV1             = "LOCAL_RESOURCE_UNAVAILABLE(storage_io)"
 )
 
 // OrdinaryPairOutcomeV1 is the native tuple with its projection.
@@ -45,8 +40,8 @@ type OrdinaryPairV1 struct {
 	Profile      mdbx.StorageProfileV1
 	Headers      HeaderCandidateView148V1
 	Reservations *mdbx.OperationReservationOwner
-	Establish    func(allowance uint64) bool                                // publishes a source within the inventory allowance on Headers, or sets Result or Route and returns false
-	Matches      func(*HeaderCandidateInventory148V1) (held int, same bool) // the capacity of the received list and whether an inventory is exactly that publication
+	Establish    func(allowance uint64) bool                                    // publishes a source within the inventory allowance on Headers, or sets Result or Route and returns false
+	Bind         func(*HeaderCandidateInventory148V1) (held int, result string) // binds an inventory to exactly that publication under a header guard of the caller and returns the capacity of the received list, or the result of a refusal
 	*OrdinaryPairOutcomeV1
 	entry replayEntryCall
 }
@@ -74,17 +69,11 @@ func ordinaryPairFaultV1(fault bool, message string) error {
 	return nil
 }
 
-// InitializeV1 creates the pair once (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.6). Only after a clean commit it runs later in order under the header guard, until a step returns false.
-func (p *OrdinaryPairV1) InitializeV1(store *mdbx.Store, account *mdbx.OperationAccount, later []func() bool) {
+// InitializeV1 creates the pair once (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.6). The guard of Bind stays with the caller, who ends it after the return.
+func (p *OrdinaryPairV1) InitializeV1(store *mdbx.Store, account *mdbx.OperationAccount) {
 	p.entry.sentinel = errors.New("ordinary pair decision")
-	defer p.entry.runRelease()
 	p.Truth, p.Stage, p.Index, p.Handed, p.Err = store.InitializeTreePairV1(account, p.Profile, p.Genesis.ChainID, p.Genesis.GenesisHash, p.qualifyV1)
 	p.projectV1()
-	for _, step := range later {
-		if p.Result != OrdinaryPairAcceptedV1 || !step() {
-			return
-		}
-	}
 }
 
 func (p *OrdinaryPairV1) stopV1(result string) error {
@@ -92,7 +81,7 @@ func (p *OrdinaryPairV1) stopV1(result string) error {
 	return p.entry.sentinel
 }
 
-// qualifyV1 passes a published, complete and guarded set. Its inventory and walk end before the native plan is built.
+// qualifyV1 passes a published, complete and bound set. Its inventory and walk end before the native plan is built.
 func (p *OrdinaryPairV1) qualifyV1(reader *mdbx.Reader, funded uint64) error {
 	if !p.Establish(replayInvLimit148(funded)) {
 		return p.stopV1(p.Result)
@@ -101,17 +90,9 @@ func (p *OrdinaryPairV1) qualifyV1(reader *mdbx.Reader, funded uint64) error {
 	if result != "" {
 		return p.stopV1(result)
 	}
-	held, same := p.Matches(&inv)
-	if !same {
-		return p.stopV1(selectedSideInvariant)
-	}
-	current, release := p.Headers.ProtectV1(inv.Version)
-	if release == nil {
-		return p.stopV1(selectedSideInvariant)
-	}
-	p.entry.release = release
-	if !current {
-		return p.stopV1(replayEntryStale)
+	held, result := p.Bind(&inv)
+	if result != "" {
+		return p.stopV1(result)
 	}
 	return p.chooseV1(reader, inv, held)
 }
