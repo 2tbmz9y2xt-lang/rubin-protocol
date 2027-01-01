@@ -628,14 +628,13 @@ func oiCombined(t *testing.T, c oiCombination, mode uint32, foreign error) {
 // oiUnwoundInstallation leaves an installation by a panic or Goexit at the currency call, at the selection and from the release. After
 // the currency call and the selection the third word of a name is how the release then ends, which does not replace the earlier exit.
 func oiUnwoundInstallation(t *testing.T) {
-	for _, c := range [][2]string{
-		{"currency", "success"}, {"currency", "panic"}, {"currency", "Goexit"},
-		{"selection", "success"}, {"selection", "panic"}, {"release", "success"},
-	} {
-		for _, exit := range []string{"panic", "Goexit"} {
-			name := c[0] + " " + exit + " " + c[1]
-			t.Run(name, func(t *testing.T) { oiUnwound(t, c[0], exit, c[1], false) })
-			t.Run(name+" with its owners", func(t *testing.T) { oiUnwound(t, c[0], exit, c[1], true) })
+	for _, at := range []string{"currency", "selection", "release"} {
+		for _, later := range []string{"success", "panic", "Goexit"} {
+			for _, exit := range []string{"panic", "Goexit"} {
+				name := at + " " + exit + " " + later
+				t.Run(name, func(t *testing.T) { oiUnwound(t, at, exit, later, false) })
+				t.Run(name+" with its owners", func(t *testing.T) { oiUnwound(t, at, exit, later, true) })
+			}
 		}
 	}
 }
