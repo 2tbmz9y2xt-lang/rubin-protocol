@@ -1183,7 +1183,12 @@ func oiRefusedSet(t *testing.T, profile mdbx.StorageProfileV1, c oiHeaders) {
 	released := []any{false, false, nil, uint64(0)}
 	w.source.atRelease = func() { // The native read has ended, and no header guard is left. An unwind runs this on another goroutine.
 		present, verified, err := w.r.present()
-		released = []any{present, verified, err, hcInnerOf(w.r.host.headers).guards}
+		copy(released, []any{present, verified, err, hcInnerOf(w.r.host.headers).guards})
+	}
+	around := w.around
+	w.around = func(r *ordinaryInstaller, run func()) {
+		defer cxEqual(t, "pair, verification and guards at the release", released, []any{false, false, nil, uint64(0)})
+		around(r, run)
 	}
 	established := c.uses[1] != 0 && c.uses[2] != 0
 	w.first = func(r *ordinaryInstaller) {
@@ -1202,7 +1207,6 @@ func oiRefusedSet(t *testing.T, profile mdbx.StorageProfileV1, c oiHeaders) {
 		}
 	}
 	w.runs()
-	cxEqual(t, "pair, verification and guards at the release", released, []any{false, false, nil, uint64(0)})
 	got := w.out.Decision
 	if c.message != "" {
 		cxEqual(t, "identity error", got.Cause, error(&consensus.TxError{Code: consensus.BLOCK_ERR_LINKAGE_INVALID, Msg: c.message}))

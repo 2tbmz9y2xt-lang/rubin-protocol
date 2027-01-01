@@ -105,9 +105,8 @@ func (w *oiWorld) holds(at string, live, guards uint64, other *HeaderCandidateOw
 	obDenied(w.t, at+" with another owner", w.r.host, other, ordinaryBasisBusy)
 }
 
-// released is what one position finds: the header guards, the ended ones, the live bytes, the answer to a competing acquisition of the
-// root, and those of the host to a use, a retirement and a close by its own header owner and by the listed others, with the entered
-// uses. It fails nothing itself, because an unwind runs the release, and the native call its writes, on another goroutine.
+// released is what one position finds: the header guards, the live bytes and the answers to a competing acquisition of the root and to
+// the listed header owners of the host. It fails nothing itself, because a release after an unwind runs on another goroutine.
 func (w *oiWorld) released(others ...*HeaderCandidateOwner148V1) []any {
 	host, entered := w.r.host, 0
 	competing, root, _ := filelock.AcquireDirectory(w.in.Root)
@@ -122,10 +121,9 @@ func (w *oiWorld) released(others ...*HeaderCandidateOwner148V1) []any {
 	return found
 }
 
-// oiReleased is the required finding with that many held and ended guards: a contended root and a busy host for each header owner.
+// oiReleased is the required finding with that many held and ended guards: a contended root and a host that is busy for its owners.
 func oiReleased(guards uint64, ended int, live uint64, owners int) []any {
-	want := []any{guards, ended, live, filelock.ResultContended}
-	return append(want, slices.Repeat([]any{ordinaryBasisBusy, nil, ordinaryBasisBusy, ordinaryBasisBusy, nil, 0}, owners)...)
+	return append([]any{guards, ended, live, filelock.ResultContended}, slices.Repeat([]any{ordinaryBasisBusy, nil, ordinaryBasisBusy, ordinaryBasisBusy, nil, 0}, owners)...)
 }
 
 // watched holds the listed positions of a run and returns them as they were reached: the currency call, the inventory, the header
@@ -140,20 +138,19 @@ func (w *oiWorld) watched() *[]string {
 	w.source.atCurrency = func() { hold("currency", oiFunded, 0) }
 	w.source.atInventory = func() { hold("inventory", oiFunded, 0) }
 	w.source.atProtect = func() { hold("protection", oiFunded, 0) }
-	var released []any // compared after the run, so that a use without the producer fails first
+	var released []any  // compared after the run, so that a use without the producer fails first
+	var written [][]any // found on the goroutine of the native writer, with the refused advance of the producer
 	w.source.atRelease = func() {
 		*reached = append(*reached, "release")
 		released = w.released(other)
 	}
 	w.around = func(r *ordinaryInstaller, run func()) {
-		var written [][]any // with the refused advance of the producer
 		_, err := mdbx.FixturePairReadObservation(r.host.selected, func(site uint32) {
 			if site == 3 {
 				written = append(written, append(w.released(other), w.source.advance(nil)))
 			}
 		}, run)
 		journalHeaderMust(w.t, err)
-		cxEqual(w.t, "native writes", written, slices.Repeat([][]any{append(oiReleased(1, 0, oiFunded+1_189, 2), false)}, 5))
 		cxEqual(w.t, "state at the release", released, oiReleased(0, 1, oiOwn, 2))
 	}
 	for _, name := range oiLater {
@@ -162,6 +159,7 @@ func (w *oiWorld) watched() *[]string {
 			hook = func(_ *ordinaryInstaller, step func() bool) bool { return step() }
 		}
 		w.at[name] = func(r *ordinaryInstaller, step func() bool) bool {
+			cxEqual(w.t, "native writes", written, slices.Repeat([][]any{append(oiReleased(1, 0, oiFunded+1_189, 2), false)}, 5))
 			hold(name, oiOwn, 1)
 			kept := hook(r, step)
 			w.holds("after "+name, oiOwn, 1, other)
@@ -262,7 +260,6 @@ func oiCharges(t *testing.T) {
 					cxEqual(t, "writers and commits", []uint64{evidence.BeginOld, evidence.BeginWrite, evidence.Commits}, []uint64{1, 1, 1})
 					return
 				}
-				// The one read of a single native call without a writer reads the four control rows.
 				cxEqual(t, "reads before, writers, commits, reads after and control rows", []uint64{evidence.BeginOld, evidence.BeginWrite, evidence.Commits, evidence.BeginRead, evidence.OldGets[0]}, []uint64{1, 0, 0, 0, 4})
 				if !mdbx.IsOperationReservationCapacity(w.out.Err) {
 					t.Fatalf("refusal %v, want the exact capacity error", w.out.Err)
