@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"sync"
 	"syscall"
 
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus"
@@ -21,8 +22,8 @@ import (
 // ordinaryInstallationBytes covers the selector owner, the policy state with its View and the live installation values.
 const ordinaryInstallationBytes uint64 = 196_608 + ordinaryBasisJournalBytes + 8_192
 
-// OrdinaryHeaderProducer148V1 owns the received-header source. ProtectV1 holds it unchanged until release, which runs once, also
-// on an unwind. It returns the handed pointer itself for the protected observation, another one for a detached read, or no release.
+// OrdinaryHeaderProducer148V1 owns the received-header source. ProtectV1 holds it unchanged until release, which runs once, and on
+// an unwind on another goroutine. It returns the handed pointer for the protected observation, another for a detached read, or no release.
 type OrdinaryHeaderProducer148V1 interface {
 	ProtectV1(observation *OrdinaryHeaders148V1) (protected *OrdinaryHeaders148V1, release func())
 	CurrentV1(observation *OrdinaryHeaders148V1) (bool, error) // while protected: false is stale, true with an error unavailable
@@ -71,10 +72,10 @@ type OrdinaryInstallationV1 struct {
 	selector *ordinaryInstallationControl
 }
 
-// ordinaryInstallationControl is one selector Store as a comparable closer.
-type ordinaryInstallationControl struct{ store *paircontrol.Store }
+// ordinaryInstallationControl is one selector Store as a comparable closer. An absent Store stays nil.
+type ordinaryInstallationControl paircontrol.Store
 
-func (c *ordinaryInstallationControl) Close() error { return c.store.CloseV1() }
+func (c *ordinaryInstallationControl) Close() error { return (*paircontrol.Store)(c).CloseV1() }
 
 // ordinaryInstaller is one running installation. original stays bound after its close and selector is the reopened one.
 type ordinaryInstaller struct {
@@ -97,7 +98,7 @@ func InstallOrdinaryMDBX(ctx context.Context, in OrdinaryInstallationRequestV1) 
 	r := &ordinaryInstaller{in: &in, release: func() {}}
 	defer func() { installed, out = r.finish() }()
 	if r.valid() {
-		r.install(func(account *mdbx.OperationAccount) bool { return r.prepare() && r.dispatch(ctx) && r.run(account) })
+		r.install(func(account *mdbx.OperationAccount) bool { return r.prepare(ctx) && r.run(account) })
 	}
 	return nil, r.out
 }
@@ -171,7 +172,6 @@ func (r *ordinaryInstaller) admitted(work func()) {
 	r.kept("root", err, d == ordinaryBasisEntered)
 }
 
-// finish hands a settled host over. Any other host is closed once, outside its admission.
 func (r *ordinaryInstaller) finish() (*OrdinaryInstallationV1, OrdinaryInstallationOutcomeV1) {
 	if r.settled {
 		return &OrdinaryInstallationV1{host: r.host, selector: r.selector}, r.out
@@ -185,7 +185,21 @@ func (r *ordinaryInstaller) finish() (*OrdinaryInstallationV1, OrdinaryInstallat
 	return nil, r.out
 }
 
-func (r *ordinaryInstaller) prepare() bool {
+func (r *ordinaryInstaller) prepare(ctx context.Context) bool {
+	r.later = []func() bool{
+		func() bool {
+			return r.kept("inspect", r.host.checkRoot(), true) && r.inspectionKept(r.host.selected.Inspect())
+		},
+		func() bool {
+			return r.kept("select", r.host.checkRoot(), true) && r.selectionKept((*paircontrol.Store)(r.original).SelectFirstV1(ctx, r.id, r.binding))
+		},
+		func() bool { return r.kept("close", r.host.closeStore(r.original), true) },
+		func() bool { // A fresh Store opens only after the clean close.
+			want := paircontrol.RecordV1{Identity: r.id, Sequence: 1, Selector: 2, Selected: &r.binding}
+			return r.openSelector("reopen", &r.selector, want, paircontrol.OpenV1)
+		},
+	}
+	r.pair.Headers = r.host.headers
 	policy, id := filepath.Join(r.in.Root, "policy"), r.id.Identity
 	return r.kept("policy", r.host.openPolicy(func() (*policycontrol.Store, error) {
 		if err := makeDirectory(policy); err != nil {
@@ -208,40 +222,15 @@ func (r *ordinaryInstaller) initialPolicy(view policycontrol.View, err error) bo
 	return r.kept("policy view", err, view.Identity == r.id.Identity && ordinaryBasisInitialView(&view))
 }
 
-// openSelector gives a returned Store to the host before it judges an error, then compares the complete record of that Store.
 func (r *ordinaryInstaller) openSelector(step string, role **ordinaryInstallationControl, want paircontrol.RecordV1, open func(string, paircontrol.IdentityV1) (*paircontrol.Store, error)) bool {
 	if !r.kept(step, openOrdinaryBasisStore(r.host, role, func() (*ordinaryInstallationControl, error) {
 		store, err := open(filepath.Join(r.in.Root, "selector"), want.Identity)
-		if store == nil {
-			return nil, err
-		}
-		return &ordinaryInstallationControl{store: store}, err
+		return (*ordinaryInstallationControl)(store), err
 	}), true) {
 		return false
 	}
-	got, err := (*role).store.ObserveV1()
+	got, err := (*paircontrol.Store)(*role).ObserveV1()
 	return r.kept(step+" record", err, reflect.DeepEqual(got, want))
-}
-
-func (r *ordinaryInstaller) dispatch(ctx context.Context) bool {
-	r.later = []func() bool{
-		func() bool {
-			return r.kept("inspect", r.host.checkRoot(), true) && r.inspectionKept(r.host.selected.Inspect())
-		},
-		func() bool {
-			return r.kept("select", r.host.checkRoot(), true) && r.selectionKept(r.original.store.SelectFirstV1(ctx, r.id, r.binding))
-		},
-		func() bool { return r.kept("close", r.host.closeStore(r.original), true) },
-		func() bool { // A fresh Store opens only after the clean close.
-			want := paircontrol.RecordV1{Identity: r.id, Sequence: 1, Selector: 2, Selected: &r.binding}
-			return r.openSelector("reopen", &r.selector, want, paircontrol.OpenV1)
-		},
-	}
-	r.pair.Store, r.pair.Headers = r.host.selected, r.host.headers
-	// These names are durable before the first commit that depends on them: the root, its three directories and the database file.
-	return r.kept("names", syncDir(filepath.Dir(r.in.Root)), true) &&
-		r.kept("names", syncDir(r.in.Root), true) &&
-		r.kept("names", syncDir(filepath.Join(r.in.Root, "data")), true) && r.rooted()
 }
 
 func (r *ordinaryInstaller) rooted() bool {
@@ -254,16 +243,26 @@ func (r *ordinaryInstaller) rooted() bool {
 	return r.out.Err == nil
 }
 
-// run ends the header guard and then the protection of the producer before it returns, on an unwind too.
+// run makes the names durable and runs the native call with the later steps. It ends the header guard and then the protection of
+// the producer. On an unwind that protection ends on a goroutine of its own, so that no second exit replaces the first.
 func (r *ordinaryInstaller) run(account *mdbx.OperationAccount) bool {
-	defer func() { r.release() }()
-	r.pair.InitializeV1(account, func() {
-		for _, step := range r.later {
-			if !step() {
-				return
-			}
-		}
-	})
+	defer func() {
+		var left sync.WaitGroup
+		left.Go(func() {
+			defer func() { _ = recover() }()
+			r.release()
+		})
+		left.Wait()
+	}()
+	// These names are durable before the first commit that depends on them: the root, its three directories and the database file.
+	if r.kept("names", syncDir(filepath.Dir(r.in.Root)), true) &&
+		r.kept("names", syncDir(r.in.Root), true) &&
+		r.kept("names", syncDir(filepath.Join(r.in.Root, "data")), true) && r.rooted() {
+		r.pair.InitializeV1(r.host.selected, account, r.later)
+	}
+	release := r.release
+	r.release = func() {}
+	release()
 	return r.pair.Result == consensus.OrdinaryPairAcceptedV1 && r.out.Step == ""
 }
 

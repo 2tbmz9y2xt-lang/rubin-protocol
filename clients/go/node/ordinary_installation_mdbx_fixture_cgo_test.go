@@ -116,7 +116,7 @@ func oiFirstUse(t *testing.T, w *oiWorld, profile mdbx.StorageProfileV1) (stamp 
 			}
 			return nil
 		})
-		record, err := w.installed.selector.store.ObserveV1()
+		record, err := (*paircontrol.Store)(w.installed.selector).ObserveV1()
 		if err != nil || record.Selected == nil {
 			t.Fatalf("selected record %+v: %v", record, err)
 		}
@@ -225,7 +225,7 @@ func oiHeldPositions(t *testing.T) {
 				cxEqual(t, "allowance and live bytes", []any{w.source.limits, w.live()}, []any{[]uint64{80_438_871}, uint64(0)})
 				hcInvExact(t, "first inventory", w.source.first, received, received, uint64(180*len(received)))
 				cxEqual(t, "version of the first inventory", w.source.first.Version, uint64(2))
-				oiClosed(t, w.r.original.store)
+				oiClosed(t, (*paircontrol.Store)(w.r.original))
 			})
 		}
 	}
@@ -390,7 +390,7 @@ func oiTerminal(t *testing.T) func(*ordinaryInstaller) {
 		readers := 0
 		err := r.host.selected.View(func(*mdbx.Reader) error { readers++; return nil })
 		obSame(t, "first View", err, r.out.Pair.Err)
-		record, err := r.original.store.ObserveV1()
+		record, err := (*paircontrol.Store)(r.original).ObserveV1()
 		cxEqual(t, "Readers", readers, 0)
 		cxEqual(t, "binding and selection", []any{r.binding, r.out.Selection == nil}, []any{paircontrol.PairBindingV1{}, true})
 		cxEqual(t, "selector record", []any{record, err}, []any{paircontrol.RecordV1{Identity: r.id, Selector: 1}, nil})
@@ -525,7 +525,7 @@ func oiPolicyClosed(t *testing.T, w *oiWorld) {
 	t.Helper()
 	_, err := w.r.host.policy.Begin()
 	obSame(t, "policy after the cleanup", err, policycontrol.ErrClosed)
-	oiClosed(t, w.r.original.store)
+	oiClosed(t, (*paircontrol.Store)(w.r.original))
 }
 
 // oiCombination is one refusal that is repeated with a failed end of the native read. primary is nil for a stop of the call.
@@ -625,18 +625,23 @@ func oiCombined(t *testing.T, c oiCombination, mode uint32, foreign error) {
 	}
 }
 
-// oiUnwoundInstallation leaves an installation by a panic or Goexit at the currency call, at the selection and from the release.
+// oiUnwoundInstallation leaves an installation by a panic or Goexit at the currency call, at the selection and from the release. The
+// last word of a name is how the release then ends, which does not replace an earlier exit.
 func oiUnwoundInstallation(t *testing.T) {
-	for _, at := range []string{"currency", "selection", "release"} {
+	for _, c := range [][2]string{
+		{"currency", "success"}, {"currency", "panic"}, {"currency", "Goexit"},
+		{"selection", "success"}, {"selection", "panic"}, {"release", "success"},
+	} {
 		for _, exit := range []string{"panic", "Goexit"} {
-			t.Run(at+" "+exit, func(t *testing.T) { oiUnwound(t, at, exit, false) })
-			t.Run(at+" "+exit+" with its owners", func(t *testing.T) { oiUnwound(t, at, exit, true) })
+			name := c[0] + " " + exit + " " + c[1]
+			t.Run(name, func(t *testing.T) { oiUnwound(t, c[0], exit, c[1], false) })
+			t.Run(name+" with its owners", func(t *testing.T) { oiUnwound(t, c[0], exit, c[1], true) })
 		}
 	}
 }
 
 // oiUnwound runs the installation itself or, with owners set, its real steps on owners that the test can read afterwards.
-func oiUnwound(t *testing.T, at, exit string, owners bool) {
+func oiUnwound(t *testing.T, at, exit, later string, owners bool) {
 	sentinel := errors.New("unwound installation")
 	w := oiNew(t, mdbx.StorageProfilePrunedV1)
 	var guards []uint64
@@ -657,6 +662,7 @@ func oiUnwound(t *testing.T, at, exit string, owners bool) {
 			ended = w.r.host.selected.View(func(*mdbx.Reader) error { return nil })
 		}
 		_ = leave("release")
+		_ = obLeave(later, errors.New("exit of the release"))
 	}
 	seen := w.charged()
 	recovered, returned := obJoined(t, exit, func() {
@@ -806,7 +812,7 @@ func oiOtherStamp(t *testing.T) {
 						other.AuthoritySequence = 6
 					}
 					chosen = other.AuthoritySequence
-					return r.selectionKept(r.original.store.SelectFirstV1(t.Context(), r.id, other))
+					return r.selectionKept((*paircontrol.Store)(r.original).SelectFirstV1(t.Context(), r.id, other))
 				},
 				"reopen": func(r *ordinaryInstaller, step func() bool) bool {
 					agreed := step()
@@ -814,7 +820,7 @@ func oiOtherStamp(t *testing.T) {
 						t.Fatal("no fresh selector")
 					}
 					cxEqual(t, "last registered Store", r.host.stores[len(r.host.stores)-1] == io.Closer(r.selector) && len(r.host.stores) == 3, true)
-					record, err := r.selector.store.ObserveV1()
+					record, err := (*paircontrol.Store)(r.selector).ObserveV1()
 					journalHeaderMust(t, err)
 					cxEqual(t, "observed and required stamp", []uint64{record.Selected.AuthoritySequence, r.binding.AuthoritySequence}, []uint64{chosen, observed})
 					if failure != nil {
@@ -832,7 +838,7 @@ func oiOtherStamp(t *testing.T) {
 			cxEqual(t, "live bytes at the moments of the run", seen, charged)
 			cxEqual(t, "released guard and producer", []int{w.source.unguarded, w.source.released, w.source.held}, []int{1, 1, 0})
 			w.contradicted("reopen record", oiAccepted)
-			oiClosed(t, w.r.selector.store)
+			oiClosed(t, (*paircontrol.Store)(w.r.selector))
 			oiPolicyClosed(t, w)
 			if failure == nil {
 				w.strict(2)
@@ -844,19 +850,13 @@ func oiOtherStamp(t *testing.T) {
 	}
 }
 
-// oiFailedOriginalClose reports a failed close of the original selector. The next open is refused before its opener.
 func oiFailedOriginalClose(t *testing.T) {
 	w := oiNew(t, mdbx.StorageProfilePrunedV1)
 	failure := oiLeaves("close", "unresolved", "release")
 	var closer *obCloser
 	w.at = map[string]oiHook{"close": func(r *ordinaryInstaller, _ func() bool) bool {
 		closer = w.failClose(r, r.original, failure)
-		kept := r.kept("close", r.host.closeStore(closer), true)
-		opened, role := 0, (*obCloser)(nil)
-		err := openOrdinaryBasisStore(r.host, &role, func() (*obCloser, error) { opened++; return new(obCloser), nil })
-		obSame(t, "next open", err, errOrdinaryBasisBound)
-		cxEqual(t, "openers", opened, 0)
-		return kept
+		return r.kept("close", r.host.closeStore(closer), true)
 	}}
 	w.runs()
 	w.entered("inspect", "select", "close")

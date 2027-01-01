@@ -38,9 +38,8 @@ type OrdinaryPairOutcomeV1 struct {
 	Err           error                 // unchanged, but nil for a lone stop. ErrTreePairAlreadyPresentV1 has no Result or Route
 }
 
-// OrdinaryPairV1 is one first pair. All but Store and Headers is set before AdmitV1. InitializeV1 runs both functions in the callback.
+// OrdinaryPairV1 is one first pair. All but Headers is set before AdmitV1. InitializeV1 runs both functions in the callback.
 type OrdinaryPairV1 struct {
-	Store        *mdbx.Store
 	Genesis      *PublishedGenesisContextV1
 	Kind         OrdinaryPairKindV1
 	Profile      mdbx.StorageProfileV1
@@ -75,14 +74,16 @@ func ordinaryPairFaultV1(fault bool, message string) error {
 	return nil
 }
 
-// InitializeV1 creates the pair of an admitted request once (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.6).
-func (p *OrdinaryPairV1) InitializeV1(account *mdbx.OperationAccount, settle func()) {
+// InitializeV1 creates the pair once (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.6), then runs later in order under the header guard.
+func (p *OrdinaryPairV1) InitializeV1(store *mdbx.Store, account *mdbx.OperationAccount, later []func() bool) {
 	p.entry.sentinel = errors.New("ordinary pair decision")
 	defer p.entry.runRelease()
-	p.Truth, p.Stage, p.Index, p.Handed, p.Err = p.Store.InitializeTreePairV1(account, p.Profile, p.Genesis.ChainID, p.Genesis.GenesisHash, p.qualifyV1)
+	p.Truth, p.Stage, p.Index, p.Handed, p.Err = store.InitializeTreePairV1(account, p.Profile, p.Genesis.ChainID, p.Genesis.GenesisHash, p.qualifyV1)
 	p.projectV1()
-	if p.Result == OrdinaryPairAcceptedV1 {
-		settle() // under the header guard
+	for _, step := range later {
+		if p.Result != OrdinaryPairAcceptedV1 || !step() {
+			return
+		}
 	}
 }
 

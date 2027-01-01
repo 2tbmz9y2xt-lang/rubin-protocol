@@ -214,9 +214,9 @@ func (w *oiWorld) drive(work func(*ordinaryInstaller) bool) {
 // prepared creates the owners, records the uses of the header view, hooks the listed later steps and reports whether it did.
 func (w *oiWorld) prepared(r *ordinaryInstaller) bool {
 	w.t.Helper()
-	created := r.prepare()
+	created := r.prepare(w.ctx)
 	w.moment("created")
-	if !created || !r.dispatch(w.ctx) || len(r.later) != len(oiLater) {
+	if !created || len(r.later) != len(oiLater) {
 		w.t.Errorf("preparation with %d later steps: %+v", len(r.later), r.out)
 		return false
 	}
@@ -396,7 +396,7 @@ func (r *ordinaryInstaller) present(t *testing.T) (present, verified bool) {
 func oiUntouched(t *testing.T, pair bool) func(*ordinaryInstaller) {
 	return func(r *ordinaryInstaller) {
 		present, verified := r.present(t)
-		record, err := r.original.store.ObserveV1()
+		record, err := (*paircontrol.Store)(r.original).ObserveV1()
 		cxEqual(t, "native and selector state", []any{present, verified, record, err}, []any{pair, pair, paircontrol.RecordV1{Identity: r.id, Selector: 1}, nil})
 		cxEqual(t, "header guards", hcInnerOf(r.host.headers).guards, uint64(0))
 	}
@@ -432,12 +432,11 @@ func TestOrdinaryInstallationMDBX(t *testing.T) {
 
 // oiOwnCharge adds the real sizes of the installation's own values that live during the charge. The request is its by-value
 // parameter, not the variable of the caller. A root has at most 768 bytes, and the longest name below it is the selector. The
-// config ends with the opening of the host, before the inspection exists, so the larger of the two counts once. A function value
-// is one word and its captured words. Three are captured by the finish, the work, the reservation, the admitted work, the
-// selection and the selector opener, two by the operation, the step of the admission and the release of the header guard. One is
-// captured by the bar of the host, both functions of the pair, three later steps, the release of the producer, the settlement, the
-// qualifier and the deferred call that ends the guard. The openers of the policy and the database and the record search of the
-// inventory end before later ones of at least their size exist.
+// config ends before the inspection exists, so the larger of the two counts once. A function value is one word and its captured
+// words. Three are captured by the finish, the work, the reservation, the admitted work, the selection and the selector opener, two
+// by the operation, the step of the admission and the release of the header guard, one by the bar of the host, both functions of the
+// pair, three later steps, the release of the producer, the qualifier and the deferred end of the guard. The openers of the policy and
+// the database end before the larger establishment input exists, and the record search and what an unwind adds follow larger ones.
 func oiOwnCharge(t *testing.T) {
 	const selectorPart, livePart = 196_608, 8_192
 	cxEqual(t, "charge", []uint64{ordinaryInstallationBytes, ordinaryBasisJournalBytes}, []uint64{oiOwn, 7_048})
@@ -470,11 +469,10 @@ func oiOwnCharge(t *testing.T) {
 		{"record", 2, uint64(unsafe.Sizeof(paircontrol.RecordV1{}))},
 		{"selection result", 1, uint64(unsafe.Sizeof(paircontrol.ResultV1{}))},
 		{"inspection or config", 1, uint64(max(unsafe.Sizeof(mdbx.Inspection{}), unsafe.Sizeof(ordinaryBasisConfig{})))},
-		{"selector holder", 2, uint64(unsafe.Sizeof(ordinaryInstallationControl{}))},
 		{"later step", 4, uint64(unsafe.Sizeof(func() bool { return true }))},
 		{"function value of three captured words", 6, 32},
 		{"function value of two captured words", 3, 24},
-		{"function value of one captured word", 10, 16},
+		{"function value of one captured word", 9, 16},
 	} {
 		live += c.count * c.size
 	}
@@ -483,9 +481,11 @@ func oiOwnCharge(t *testing.T) {
 	}
 	w := oiNew(t, mdbx.StorageProfilePrunedV1)
 	w.install(t.Context())
-	info, err := os.Stat(filepath.Join(w.in.Root, "selector", "outer-control.a"))
+	files, err := os.ReadDir(filepath.Join(w.in.Root, "selector"))
 	journalHeaderMust(t, err)
-	// An open that repairs the working file holds at most six images of it.
+	info, err := files[0].Info()
+	journalHeaderMust(t, err)
+	// An open that repairs one of the files, which have one size, holds at most six images of it.
 	if images := 6 * info.Size(); images <= 0 || images > selectorPart {
 		t.Fatalf("selector images take %d of %d bytes", images, selectorPart)
 	}
@@ -734,7 +734,7 @@ func oiOccupiedNames(t *testing.T) {
 			w := oiNew(t, mdbx.StorageProfilePrunedV1)
 			w.drive(func(r *ordinaryInstaller) bool {
 				journalHeaderMust(t, os.Mkdir(filepath.Join(w.in.Root, c.name), 0o700))
-				return r.prepare()
+				return r.prepare(w.ctx)
 			})
 			if c.name == "data" {
 				w.refusedData(t, w.out.Err, 17)
@@ -1231,8 +1231,9 @@ func oiOtherInventories(t *testing.T) {
 		"two headers": inventory(func(inv *consensus.HeaderCandidateInventory148V1) {
 			inv.Headers, inv.Bytes = append(inv.Headers, inv.Headers[0]), 328
 		}),
-		"source":      owner(func(o *HeaderCandidateOwner148V1) { o.source[0]++ }),
-		"incarnation": owner(func(o *HeaderCandidateOwner148V1) { o.incarnation++ }),
+		"source":        owner(func(o *HeaderCandidateOwner148V1) { o.source[0]++ }),
+		"incarnation":   owner(func(o *HeaderCandidateOwner148V1) { o.incarnation++ }),
+		"later version": owner(func(o *HeaderCandidateOwner148V1) { o.version.Add(1) }),
 	} {
 		c := oiHeaders{set: func(h *initHeaders) initRecords { return initRecords{h.root} }, change: change, result: oiInvariant, uses: [4]int{1, 1, 1}}
 		t.Run(name, func(t *testing.T) { oiRefusedSet(t, mdbx.StorageProfilePrunedV1, c) })
@@ -1301,7 +1302,7 @@ func oiEndingContext(t *testing.T) {
 	w := oiNew(t, mdbx.StorageProfilePrunedV1)
 	after, end := context.WithCancel(t.Context())
 	w.at = map[string]oiHook{"select": func(r *ordinaryInstaller, _ func() bool) bool {
-		result, err := r.original.store.SelectFirstV1(after, r.id, r.binding)
+		result, err := (*paircontrol.Store)(r.original).SelectFirstV1(after, r.id, r.binding)
 		end()
 		return r.selectionKept(result, err)
 	}}
@@ -1333,7 +1334,7 @@ func oiChangedVariable(t *testing.T) {
 	w.in = valid
 	w.succeeded()
 	cxEqual(t, "context reads and end", []any{reads, ctx.Err()}, []any{1, context.Canceled})
-	record, err := w.installed.selector.store.ObserveV1()
+	record, err := (*paircontrol.Store)(w.installed.selector).ObserveV1()
 	journalHeaderMust(t, err)
 	cxEqual(t, "selected database", record.Selected.Database.DatabaseID, valid.DatabaseID)
 	cxEqual(t, "selected identity", []any{record.Identity.ChainID, record.Identity.GenesisHash}, []any{valid.Genesis.ChainID, valid.Genesis.GenesisHash})
@@ -1359,7 +1360,7 @@ func oiSelectorBesideError(t *testing.T) {
 			journalHeaderMust(t, err)
 			return store, failure
 		})
-		if opened || r.original == nil || r.original.store != store || len(r.host.stores) != 2 {
+		if opened || r.original == nil || (*paircontrol.Store)(r.original) != store || len(r.host.stores) != 2 {
 			t.Fatalf("custody of the selector: opened %t, holder %v, %d Stores", opened, r.original, len(r.host.stores))
 		}
 		return opened
@@ -1408,6 +1409,8 @@ func oiChangedRoot(t *testing.T) {
 			cxEqual(t, "decision and established version", []any{w.out.Decision, w.out.Publication.Version}, []any{HeaderContextDecision148V1{}, uint64(2)})
 			cxEqual(t, "inventories and guards", []int{w.source.inventories, w.source.guards}, []int{0, 0})
 			obSame(t, "cleanup", w.out.Cleanup, nil)
+			_, err := w.r.host.lock.DirectoryIdentityV1(w.in.Root)
+			obSame(t, "ended lock of the root", err, syscall.EBADF)
 		})
 	}
 }
@@ -1433,21 +1436,20 @@ func oiChangedNames(t *testing.T) {
 			w := oiNew(t, mdbx.StorageProfilePrunedV1)
 			var want error = &fs.PathError{Op: "open", Path: filepath.Join(w.in.Root, c.entry), Err: c.is}
 			w.drive(func(r *ordinaryInstaller) bool {
-				cxEqual(t, "preparation", r.prepare(), true)
+				cxEqual(t, "preparation", r.prepare(w.ctx), true)
 				c.change(w.in.Root)
 				if c.step == "pair" {
 					want = r.host.checkRoot()
 				}
-				return r.dispatch(t.Context()) && r.run(w.account)
+				return r.run(w.account)
 			})
 			oiRootError(t, w.out.Err, want, c.is)
 			pair := oiUncalled
 			pair.Result = c.result
 			w.refused(c.step, c.result, w.out.Err, pair)
 			obSame(t, "cleanup", w.out.Cleanup, nil)
-			if name == "database" { // The root keeps its name here.
-				w.disposed()
-			}
+			_, err := w.r.host.lock.DirectoryIdentityV1(w.in.Root)
+			obSame(t, "ended lock of the root", err, syscall.EBADF)
 		})
 	}
 }
@@ -1488,7 +1490,7 @@ func oiSelectionResults(t *testing.T) {
 func (w *oiWorld) unreopened() {
 	w.t.Helper()
 	cxEqual(w.t, "no fresh selector", w.r.selector == nil, true)
-	oiClosed(w.t, w.r.original.store)
+	oiClosed(w.t, (*paircontrol.Store)(w.r.original))
 }
 
 // strict requires the disposal, then the three created names, the committed pair without a history and the given selector state.

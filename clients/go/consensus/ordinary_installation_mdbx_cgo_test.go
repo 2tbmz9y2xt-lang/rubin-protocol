@@ -59,7 +59,7 @@ func oipNew(t *testing.T, store *btWorld, inv HeaderCandidateInventory148V1) *oi
 	t.Helper()
 	w := &oipWorld{btWorld: store, view: &oipView{inv: inv}, genesis: fgContext(t, initial148Hex(t, initial148GenesisBlockHex))}
 	w.pair = &OrdinaryPairV1{
-		Store: store.s, Genesis: &w.genesis, Kind: OrdinaryPairOrdinaryV1, Profile: mdbx.StorageProfilePrunedV1, Headers: w.view, Reservations: store.owner,
+		Genesis: &w.genesis, Kind: OrdinaryPairOrdinaryV1, Profile: mdbx.StorageProfilePrunedV1, Headers: w.view, Reservations: store.owner,
 		Establish:             func(uint64) bool { w.established++; return true },
 		Matches:               func(*HeaderCandidateInventory148V1) (int, bool) { w.matched++; return 0, !w.unmatched },
 		OrdinaryPairOutcomeV1: &OrdinaryPairOutcomeV1{},
@@ -82,8 +82,12 @@ func oipChild(t *testing.T, parent [32]byte, after uint64) [148]byte {
 func (w *oipWorld) initialize(t *testing.T) OrdinaryPairOutcomeV1 {
 	t.Helper()
 	logicalMDBXAssert(t, w.pair.AdmitV1(), "admission refused: %+v", w.pair.OrdinaryPairOutcomeV1)
+	settle := func() bool {
+		w.settled, w.heldAtSettle = w.settled+1, w.view.held
+		return true
+	}
 	err := w.owner.WithOperation(mdbx.LaneOperation, func(account *mdbx.OperationAccount) error {
-		w.pair.InitializeV1(account, func() { w.settled, w.heldAtSettle = w.settled+1, w.view.held })
+		w.pair.InitializeV1(w.s, account, []func() bool{settle})
 		return nil
 	})
 	logicalMDBXAssert(t, err == nil, "operation: %v", err)
