@@ -51,7 +51,7 @@ type OrdinaryPairV1 struct {
 	entry replayEntryCall
 }
 
-// AdmitV1 refuses the first static fault before any use of an owner, then routes a replay intent.
+// AdmitV1 refuses the first static fault before any use of an owner, then routes a replay intent. It returns true for any other request.
 func (p *OrdinaryPairV1) AdmitV1() bool {
 	p.Truth, p.Index, p.Err = mdbx.CommitTruthOld, -1, cmp.Or(
 		replayEntryContext148(*p.Genesis),
@@ -74,7 +74,7 @@ func ordinaryPairFaultV1(fault bool, message string) error {
 	return nil
 }
 
-// InitializeV1 creates the pair once (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.6), then runs later in order under the header guard.
+// InitializeV1 creates the pair once (RUBIN_MEMPOOL_POLICY.md Section 6.4.1.6). Only after a clean commit it runs later in order under the header guard, until a step returns false.
 func (p *OrdinaryPairV1) InitializeV1(store *mdbx.Store, account *mdbx.OperationAccount, later []func() bool) {
 	p.entry.sentinel = errors.New("ordinary pair decision")
 	defer p.entry.runRelease()

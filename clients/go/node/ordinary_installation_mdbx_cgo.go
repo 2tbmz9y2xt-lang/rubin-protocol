@@ -129,7 +129,7 @@ func (r *ordinaryInstaller) kept(step string, err error, same bool) bool {
 	return err == nil
 }
 
-// valid judges the request before the own charge and routes a replay intent. The native step judges the received headers, the provenance and a missing publication.
+// valid judges the request before the own charge and routes a replay intent. The native step judges the received headers, the provenance and whether the publication is the approved one.
 func (r *ordinaryInstaller) valid() bool {
 	id := policycontrol.Identity{InstallationID: r.in.InstallationID, ChainID: r.in.Genesis.ChainID, GenesisHash: r.in.Genesis.GenesisHash, Profile: policycontrol.ProfileV1}
 	r.id = paircontrol.IdentityV1{DatabaseRoot: r.in.Root, Identity: id}
