@@ -761,15 +761,16 @@ func oiExistingNames(t *testing.T) {
 	}
 }
 
-// oiOccupiedNames occupies one name below the root before the owners are created. Later owners are not created.
+// oiOccupiedNames occupies one name below the root before the owners are created. The listed directories then hold nothing, so no owner
+// was created in them, and a later name is absent.
 func oiOccupiedNames(t *testing.T) {
 	for _, c := range []struct {
-		name, step string
-		present    []string
+		name, step     string
+		present, empty []string
 	}{
-		{"policy", "policy", []string{"policy"}},
-		{"selector", "selector", []string{"policy", "selector"}},
-		{"data", "database", []string{"data", "policy", "selector"}},
+		{"policy", "policy", []string{"policy"}, []string{"policy"}},
+		{"selector", "selector", []string{"policy", "selector"}, []string{"policy", "selector"}},
+		{"data", "database", []string{"data", "policy", "selector"}, []string{"data"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w := oiNew(t, mdbx.StorageProfilePrunedV1)
@@ -786,8 +787,10 @@ func oiOccupiedNames(t *testing.T) {
 			w.disposed()
 			names, err := fs.Glob(os.DirFS(w.in.Root), "*")
 			cxEqual(t, "created names", []any{names, err}, []any{c.present, nil})
-			occupied, err := os.ReadDir(filepath.Join(w.in.Root, c.name))
-			cxEqual(t, "occupied directory", []any{len(occupied), err}, []any{0, nil})
+			for _, name := range c.empty {
+				files, err := os.ReadDir(filepath.Join(w.in.Root, name))
+				cxEqual(t, "files in "+name, []any{len(files), err}, []any{0, nil})
+			}
 		})
 	}
 }

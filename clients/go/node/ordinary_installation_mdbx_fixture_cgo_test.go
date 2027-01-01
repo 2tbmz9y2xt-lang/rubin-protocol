@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/consensus"
+	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/filelock"
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx"
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/paircontrol"
 	"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/policycontrol"
@@ -103,6 +104,21 @@ func (w *oiWorld) holds(at string, live, guards uint64, other *HeaderCandidateOw
 	obDenied(w.t, at+" with another owner", w.r.host, other, ordinaryBasisBusy)
 }
 
+// released is what the release of the producer finds: the header guards, the ended ones, the live bytes, the answers to a competing
+// acquisition of the root and to a use of the host, and the entered uses. It fails nothing itself, also on another goroutine.
+func (w *oiWorld) released() []any {
+	host, entered := w.r.host, 0
+	competing, root, _ := filelock.AcquireDirectory(w.in.Root)
+	_ = competing.Release()
+	use, err := host.admit(host.headers, obCount(&entered))
+	return []any{hcInnerOf(host.headers).guards, w.source.unguarded, w.live(), root, use, err, entered}
+}
+
+// oiReleased is the required finding after that many ended guards: no guard, the live bytes, a contended root and a busy host.
+func oiReleased(ended int, live uint64) []any {
+	return []any{uint64(0), ended, live, filelock.ResultContended, ordinaryBasisBusy, nil, 0}
+}
+
 // watched holds the listed positions of a run and returns them as they were reached: the currency call, the inventory, the header
 // guard, right before and right after the real later steps, and the release of the producer. The writes of the pair are held too.
 func (w *oiWorld) watched() *[]string {
@@ -118,8 +134,7 @@ func (w *oiWorld) watched() *[]string {
 	var released []any // compared after the run, so that a use without the producer fails first
 	w.source.atRelease = func() {
 		*reached = append(*reached, "release")
-		released = []any{hcInnerOf(w.r.host.headers).guards, w.source.unguarded, w.live()}
-		obRootHeld(w.t, "release", w.in.Root)
+		released = w.released()
 		obDenied(w.t, "release", w.r.host, w.r.host.headers, ordinaryBasisBusy)
 		obDenied(w.t, "release with another owner", w.r.host, other, ordinaryBasisBusy)
 	}
@@ -133,7 +148,7 @@ func (w *oiWorld) watched() *[]string {
 		}, run)
 		journalHeaderMust(w.t, err)
 		cxEqual(w.t, "native writes", writes, 5)
-		cxEqual(w.t, "guards, released guards and live bytes at the release", released, []any{uint64(0), 1, oiOwn})
+		cxEqual(w.t, "state at the release", released, oiReleased(1, oiOwn))
 	}
 	for _, name := range oiLater {
 		hook := w.at[name]
@@ -532,9 +547,8 @@ func oiCombined(t *testing.T, c oiCombination, mode uint32, foreign error) {
 	if mode == 0 {
 		w.first = oiUntouched(t, c.present)
 	}
-	w.source.atRelease = func() {
-		cxEqual(t, "guards at the release of the producer", hcInnerOf(w.r.host.headers).guards, uint64(0))
-	}
+	var released, held []any // held stays empty for a producer that was not protected
+	w.source.atRelease = func() { released = w.released() }
 	w.around = func(r *ordinaryInstaller, run func()) {
 		if c.present {
 			oiPresent(t, r)
@@ -544,6 +558,10 @@ func oiCombined(t *testing.T, c oiCombination, mode uint32, foreign error) {
 	seen := w.charged()
 	w.runs()
 	cxEqual(t, "live bytes at the moments of the run", seen, oiCharged())
+	if w.source.protects != 0 {
+		held = oiReleased(w.source.guards, obAggregate-c.left) // the peers still run
+	}
+	cxEqual(t, "state at the release", released, held)
 	cxEqual(t, "decision, releases and receipt", []any{w.out.Decision == c.decision, w.source.released, w.source.held, w.out.Publication.Changed}, []any{true, w.source.protects, 0, w.source.inventories != 0})
 	want, native, primary := c.result, w.out.Pair.Err, w.out.Pair.Err
 	switch mode {
@@ -614,8 +632,10 @@ func oiUnwound(t *testing.T, at, exit, later string, owners bool) {
 	w.source.answer = func() (bool, error) { return true, leave("currency") }
 	w.ctx = oiAsked{t.Context(), func() error { return leave("selection") }}
 	ended := errors.New("producer not released")
+	var released []any
 	w.source.atRelease = func() {
 		if owners { // The native call has ended.
+			released = w.released()
 			ended = w.r.host.selected.View(func(*mdbx.Reader) error { return nil })
 		}
 		_ = leave("release")
@@ -637,6 +657,7 @@ func oiUnwound(t *testing.T, at, exit, later string, owners bool) {
 	if !owners {
 		return
 	}
+	cxEqual(t, "state at the release", released, oiReleased(w.source.guards, oiOwn))
 	cxEqual(t, "live bytes at the moments of the run", seen, oiCharged())
 	obSame(t, "native read at the release", ended, nil)
 	inner := hcInnerOf(w.r.host.headers)
