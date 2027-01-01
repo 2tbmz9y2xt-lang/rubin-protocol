@@ -591,8 +591,8 @@ func TestPublishImageCompleteMemory(t *testing.T) {
 		}
 	}
 	t.Run("first_pass", func(t *testing.T) { testPublishLiveInFirstPass(t, s.pruned) })
-	for _, row := range publishReplacedAccounts(s) {
-		t.Run("replaced_account/"+row.name, func(t *testing.T) { testPublishReplacedAccount(t, row) })
+	for _, row := range publishReplacedAccounts() {
+		t.Run("replaced_account/"+row.name, func(t *testing.T) { testPublishReplacedAccount(t, s.pruned, row) })
 	}
 }
 
@@ -660,40 +660,56 @@ func testPublishLiveInFirstPass(t *testing.T, stored *historyStored) {
 // owner or, with zero set, by the zero value. Without a category in want the attempt commits.
 type publishReplacedAccount struct {
 	name    string
-	stored  *historyStored
 	site    string
 	lookups int
-	calls   int // number of that callback among all of the call, or zero
+	calls   int // number of that callback in the call, or zero
 	zero    bool
 	want    publishWant
 	counts  func(*testing.T, *mdbx.SelectedDamageEvidence)
 }
 
-// publishReplacedAccounts replaces in the admission, in the lookup of the base, in the first lookup of the history check, at the first poll of the walk and
-// in the first lookup after the plan, the first of pass one.
-func publishReplacedAccounts(s publishStores) []publishReplacedAccount {
+// publishReplacedAccounts replaces by both values in the admission, in the lookup of the base, in the history check and in the walk, and by the other account
+// in the first lookup after the plan. Of a PRUNED call the admission makes callbacks 1 to 10 and the lookup of the base 11 to 29. In the history check, 30
+// to 182, callback 71 is the first poll after the second of its four Gets. Callback 183 is the first poll of the walk.
+func publishReplacedAccounts() (rows []publishReplacedAccount) {
 	invalid := publishWant{category: testOutcomeLocalInvariant, cause: admissionRefusal(imageHistoryInvalidInput, nil)}
 	admitted, based, checked, walked := invalid, invalid, invalid, invalid
 	admitted.calls = admissionPolled
 	based.native, based.spent, based.heights = true, publishLookup, []uint64{720}
-	checked.native, checked.spent, checked.heights = true, historySum(publishLookup, s.whole.world.openingCost(), publishUnread), []uint64{720, 0}
+	checked.native, checked.spent, checked.heights = true, historySum(publishLookup, historyPoints(2)), []uint64{720}
 	walked.native, walked.spent, walked.heights = true, publishPruned.walked(), []uint64{720}
 	walked.cause = publishFinding(imageHistoryFailure{imageHistoryVerdict: imageHistoryVerdict{"input contradiction", "receipt", "local invariant", ""}})
-	return []publishReplacedAccount{
-		{"in_the_admission", s.pruned, "incarnation", 0, 0, false, admitted, publishUntouched},
-		{"by_zero_in_the_admission", s.pruned, "incarnation", 0, 0, true, admitted, publishUntouched},
-		{"in_the_first_lookup", s.pruned, "lookup", 1, 0, false, based, publishUntouched},
-		{"in_the_history_check", s.whole, "lookup", 2, 0, false, checked, publishNative(4, 0, 0, 0)},
-		{"in_the_walk", s.pruned, "context", 1, 183, false, walked, publishNative(4, 0, 24, 44)},
-		{"after_the_plan", s.pruned, "lookup", 1_444, 0, false, publishWant{}, nil},
+	for _, row := range []publishReplacedAccount{
+		{"in_the_admission", "incarnation", 0, 1, false, admitted, publishUntouched},
+		{"in_the_first_lookup", "lookup", 1, 20, false, based, publishUntouched},
+		{"in_the_history_check", "context", 1, 71, false, checked, publishNative(2, 0, 0, 0)},
+		{"in_the_walk", "context", 1, 183, false, walked, publishNative(4, 0, 24, 44)},
+	} {
+		zero := row
+		zero.name, zero.zero, zero.want.cause = "by_zero_"+row.name, true, invalid.cause // the plan refuses it at its entry, before the receipt
+		rows = append(rows, row, zero)
 	}
+	return append(rows, publishReplacedAccount{"after_the_plan", "lookup", 1_444, 0, false, publishWant{}, nil})
 }
 
-// testPublishReplacedAccount requires the outcome of row, no charge of the other owner at a callback and none of both owners after the call.
-func testPublishReplacedAccount(t *testing.T, row publishReplacedAccount) {
-	a := newPublishAttempt(refusalWorld(t, row.stored), historyUniformBudget(1<<30))
+// check requires the outcome of row and its native calls.
+func (row *publishReplacedAccount) check(t *testing.T, a *publishAttempt, out ImageCompleteOutcomeV1, counts *mdbx.SelectedDamageEvidence) {
+	t.Helper()
+	if row.want.category == "" {
+		a.assertAccepted(t, out, publishPruned.whole())
+		assertPublishCalls(t, counts, 1, 1, 0, 1)
+		return
+	}
+	a.assertRefused(t, out, row.want)
+	assertPublishCalls(t, counts, map[bool]uint64{true: 1}[row.want.native], 0, 0, 0)
+	row.counts(t, counts)
+}
+
+// testPublishReplacedAccount requires the outcome of row, no charge of the other owner at a callback and the bytes of the caller alone after the call. After
+// a refusal the next call commits through the same pointer with the account value restored.
+func testPublishReplacedAccount(t *testing.T, stored *historyStored, row publishReplacedAccount) {
+	a := newPublishAttempt(refusalWorld(t, stored), historyUniformBudget(1<<30))
 	old, request, replaced, charged := a.begin(t), a.request(t), false, uint64(0)
-	counts := a.selected(t, mdbx.SelectedDamageProbeOnly, 0, nil)
 	other, err := mdbx.NewOperationReservationOwner(mdbx.MinReservationLimit)
 	logicalMDBXAssert(t, err == nil, "second owner: %v", err)
 	var out ImageCompleteOutcomeV1
@@ -709,28 +725,25 @@ func testPublishReplacedAccount(t *testing.T, row publishReplacedAccount) {
 				}
 				charged = max(charged, mdbx.FixtureReservationLive(other))
 			}
-			out = a.call(&given, request)
+			counts, armed := mdbx.FixtureSelectedDamage(a.w.store, a.w.owner, mdbx.SelectedDamageProbeOnly, 0, nil, func() { out = a.call(&given, request) })
+			a.hook = nil
+			logicalMDBXAssert(t, allImageChecks(armed == nil, replaced), "fixture: %v, replaced %t", armed, replaced)
+			row.check(t, a, out, &counts)
+			logicalMDBXAssert(t, charged == 0, "the other owner was charged with %d", charged)
+			assertHistoryLive(t, other, 0)
+			assertHistoryLive(t, a.w.owner, a.held())
+			if row.want.category != "" {
+				given = *account
+				out = a.call(&given, request)
+				a.assertAccepted(t, out, publishPruned.whole())
+			}
 		})
 		return nil
 	})
-	logicalMDBXAssert(t, allImageChecks(err == nil, replaced), "second operation: %v, replaced %t", err, replaced)
-	if row.want.category == "" {
-		a.assertAccepted(t, out, publishCostsOf(a.w).whole())
-		assertPublishCalls(t, counts, 1, 1, 0, 1)
-	} else {
-		a.assertRefused(t, out, row.want)
-		assertPublishCalls(t, counts, map[bool]uint64{true: 1}[row.want.native], 0, 0, 0)
-		row.counts(t, counts)
-	}
-	logicalMDBXAssert(t, charged == 0, "the other owner was charged with %d", charged)
+	logicalMDBXAssert(t, err == nil, "second operation: %v", err)
 	assertHistoryLive(t, other, 0)
 	assertHistoryLive(t, a.w.owner, 0)
-	if row.want.category == "" {
-		a.settle(t, out, old)
-		return
-	}
-	a.restore()
-	a.commits(t, old, publishCostsOf(a.w).whole())
+	a.settle(t, out, old)
 }
 
 // publishStop ends the writer at the write of the given number, by a fault of the put of key or, without one, by the end of the context.
