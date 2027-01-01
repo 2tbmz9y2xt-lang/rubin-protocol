@@ -667,12 +667,13 @@ type publishStop struct {
 	cause          func(testing.TB, error)
 }
 
-// TestPublishImageCompleteCrossing covers a commit whose return is an error, with the new or a third authority stored, and an end of the writer at its
+// TestPublishImageCompleteCrossing covers a commit whose return is an error, with the old, the new or a third authority stored, and an end of the writer at its
 // first two writes, the root bindings of CURRENT and then of LAG.
 func TestPublishImageCompleteCrossing(t *testing.T) {
 	s, fault := newPublishStores(t, 0x70), outcomeExpectEngine(mdbx.EngineIO, "update", 5)
 	for _, stored := range []*historyStored{s.pruned, s.whole} {
 		t.Run(publishProfile(stored), func(t *testing.T) {
+			t.Run("old", func(t *testing.T) { testPublishCrossed(t, stored, mdbx.SelectedDamageCommitOld) })
 			t.Run("new", func(t *testing.T) { testPublishCrossed(t, stored, mdbx.SelectedDamageCommitNew) })
 			t.Run("third", func(t *testing.T) { testPublishCrossed(t, stored, mdbx.SelectedDamageCommitThird) })
 			for _, stop := range []publishStop{
@@ -690,7 +691,10 @@ func testPublishCrossed(t *testing.T, stored *historyStored, scenario mdbx.Selec
 	a := newPublishAttempt(refusalWorld(t, stored), historyUniformBudget(1<<30))
 	old, proved := a.begin(t), scenario == mdbx.SelectedDamageCommitNew
 	truth, category := mdbx.CommitTruthUnknown, testOutcomePersistUnknown
-	if proved {
+	switch scenario {
+	case mdbx.SelectedDamageCommitOld:
+		truth, category = mdbx.CommitTruthOld, testOutcomePersistOld
+	case mdbx.SelectedDamageCommitNew:
 		truth, category = mdbx.CommitTruthNew, testOutcomePersistNew
 	}
 	counts := a.selected(t, scenario, 0, []byte{2})
@@ -704,7 +708,12 @@ func testPublishCrossed(t *testing.T, stored *historyStored, scenario mdbx.Selec
 	a.assertSpent(t, publishCostsOf(a.w).whole(), publishHeights(a.w, publishPasses(a.w, 5)...))
 	logicalMDBXAssert(t, counts.Faults == 1, "native calls = %+v", *counts)
 	assertPublishCalls(t, counts, 1, 1, 1, 1)
-	if proved {
+	switch scenario {
+	case mdbx.SelectedDamageCommitOld:
+		a.assertRetained(t, out)
+		assertOutcomeReopenedOld(t, a.w, old)
+		return
+	case mdbx.SelectedDamageCommitNew:
 		a.assertRetained(t, out)
 		assertOutcomeCommittedRows(t, reopenOutcomeWorld(t, a.w), a.completeRun, old)
 		return
