@@ -105,19 +105,27 @@ func (w *oiWorld) holds(at string, live, guards uint64, other *HeaderCandidateOw
 	obDenied(w.t, at+" with another owner", w.r.host, other, ordinaryBasisBusy)
 }
 
-// released is what the release of the producer finds: the header guards, the ended ones, the live bytes, the answers to a competing
-// acquisition of the root and to a use of the host, and the entered uses. It fails nothing itself, also on another goroutine.
-func (w *oiWorld) released() []any {
+// released is what one position finds: the header guards, the ended ones, the live bytes, the answer to a competing acquisition of the
+// root, and those of the host to a use, a retirement and a close by its own header owner and by the listed others, with the entered
+// uses. It fails nothing itself, because an unwind runs the release, and the native call its writes, on another goroutine.
+func (w *oiWorld) released(others ...*HeaderCandidateOwner148V1) []any {
 	host, entered := w.r.host, 0
 	competing, root, _ := filelock.AcquireDirectory(w.in.Root)
 	_ = competing.Release()
-	use, err := host.admit(host.headers, obCount(&entered))
-	return []any{hcInnerOf(host.headers).guards, w.source.unguarded, w.live(), root, use, err, entered}
+	found := []any{hcInnerOf(host.headers).guards, w.source.unguarded, w.live(), root}
+	for _, headers := range append([]*HeaderCandidateOwner148V1{host.headers}, others...) {
+		use, useErr := host.admit(headers, obCount(&entered))
+		retired := host.retire(headers)
+		closed, closeErr := host.close(headers)
+		found = append(found, use, useErr, retired, closed, closeErr, entered)
+	}
+	return found
 }
 
-// oiReleased is the required finding after that many ended guards: no guard, the live bytes, a contended root and a busy host.
-func oiReleased(ended int, live uint64) []any {
-	return []any{uint64(0), ended, live, filelock.ResultContended, ordinaryBasisBusy, nil, 0}
+// oiReleased is the required finding with that many held and ended guards: a contended root and a busy host for each header owner.
+func oiReleased(guards uint64, ended int, live uint64, owners int) []any {
+	want := []any{guards, ended, live, filelock.ResultContended}
+	return append(want, slices.Repeat([]any{ordinaryBasisBusy, nil, ordinaryBasisBusy, ordinaryBasisBusy, nil, 0}, owners)...)
 }
 
 // watched holds the listed positions of a run and returns them as they were reached: the currency call, the inventory, the header
@@ -135,21 +143,18 @@ func (w *oiWorld) watched() *[]string {
 	var released []any // compared after the run, so that a use without the producer fails first
 	w.source.atRelease = func() {
 		*reached = append(*reached, "release")
-		released = w.released()
-		obDenied(w.t, "release", w.r.host, w.r.host.headers, ordinaryBasisBusy)
-		obDenied(w.t, "release with another owner", w.r.host, other, ordinaryBasisBusy)
+		released = w.released(other)
 	}
 	w.around = func(r *ordinaryInstaller, run func()) {
-		writes := 0
+		var written [][]any // with the refused advance of the producer
 		_, err := mdbx.FixturePairReadObservation(r.host.selected, func(site uint32) {
 			if site == 3 {
-				writes++
-				w.holds("native write", oiFunded+1_189, 1, other)
+				written = append(written, append(w.released(other), w.source.advance(nil)))
 			}
 		}, run)
 		journalHeaderMust(w.t, err)
-		cxEqual(w.t, "native writes", writes, 5)
-		cxEqual(w.t, "state at the release", released, oiReleased(1, oiOwn))
+		cxEqual(w.t, "native writes", written, slices.Repeat([][]any{append(oiReleased(1, 0, oiFunded+1_189, 2), false)}, 5))
+		cxEqual(w.t, "state at the release", released, oiReleased(0, 1, oiOwn, 2))
 	}
 	for _, name := range oiLater {
 		hook := w.at[name]
@@ -217,27 +222,6 @@ func oiPeers(t *testing.T, owner *mdbx.OperationReservationOwner, left uint64, r
 	cxEqual(t, "live bytes after the peers", mdbx.FixtureReservationLive(owner), live)
 }
 
-// oiCensus runs native and returns the live bytes at its first native read with the counts of its native transactions.
-func (w *oiWorld) oiCensus(r *ordinaryInstaller, native func()) (first uint64, evidence mdbx.SelectedDamageEvidence) {
-	w.t.Helper()
-	var evidenceErr error
-	_, err := mdbx.FixturePairReadObservation(r.host.selected, func(site uint32) {
-		if site == 1 && first == 0 {
-			first = w.live()
-		}
-	}, func() {
-		evidence, evidenceErr = mdbx.FixtureSelectedDamage(r.host.selected, w.in.Reservations, mdbx.SelectedDamageProbeOnly, 0, []byte{2}, native)
-	})
-	journalHeaderMust(w.t, errors.Join(err, evidenceErr))
-	return first, evidence
-}
-
-// oiOneCall requires the one read transaction of a single native call without a writer: the census reads the four control rows.
-func oiOneCall(t *testing.T, evidence mdbx.SelectedDamageEvidence) {
-	t.Helper()
-	cxEqual(t, "reads before, writers, commits, reads after and control rows", []uint64{evidence.BeginOld, evidence.BeginWrite, evidence.Commits, evidence.BeginRead, evidence.OldGets[0]}, []uint64{1, 0, 0, 0, 4})
-}
-
 // oiCharges covers the own charge exactly and leaves the native grant and the plan copy one byte short and then exactly covered.
 func oiCharges(t *testing.T) {
 	const own, grant, all = oiOwn, oiFunded, oiFunded + 1_189
@@ -258,7 +242,17 @@ func oiCharges(t *testing.T) {
 				var census uint64
 				var evidence mdbx.SelectedDamageEvidence
 				w.first = oiUntouched(t, false)
-				w.around = func(r *ordinaryInstaller, run func()) { census, evidence = w.oiCensus(r, run) }
+				w.around = func(r *ordinaryInstaller, run func()) {
+					var evidenceErr error
+					_, err := mdbx.FixturePairReadObservation(r.host.selected, func(site uint32) {
+						if site == 1 && census == 0 { // the first native read
+							census = w.live()
+						}
+					}, func() {
+						evidence, evidenceErr = mdbx.FixtureSelectedDamage(r.host.selected, w.in.Reservations, mdbx.SelectedDamageProbeOnly, 0, []byte{2}, run)
+					})
+					journalHeaderMust(t, errors.Join(err, evidenceErr))
+				}
 				oiPeers(t, w.in.Reservations, c.left, w.runs)
 				cxEqual(t, "live bytes at the census", census, obAggregate-c.left+c.census)
 				cxEqual(t, "currency calls and protections", []int{w.source.calls, w.source.protects, w.source.released}, []int{c.calls, c.calls, c.calls})
@@ -268,7 +262,8 @@ func oiCharges(t *testing.T) {
 					cxEqual(t, "writers and commits", []uint64{evidence.BeginOld, evidence.BeginWrite, evidence.Commits}, []uint64{1, 1, 1})
 					return
 				}
-				oiOneCall(t, evidence)
+				// The one read of a single native call without a writer reads the four control rows.
+				cxEqual(t, "reads before, writers, commits, reads after and control rows", []uint64{evidence.BeginOld, evidence.BeginWrite, evidence.Commits, evidence.BeginRead, evidence.OldGets[0]}, []uint64{1, 0, 0, 0, 4})
 				if !mdbx.IsOperationReservationCapacity(w.out.Err) {
 					t.Fatalf("refusal %v, want the exact capacity error", w.out.Err)
 				}
@@ -302,13 +297,13 @@ func oiRefusedCharge(t *testing.T) {
 
 // oiRootBesideAbort changes the root during the currency call and fails the end of the native read too.
 func oiRootBesideAbort(t *testing.T) {
-	for name, c := range oiRootChanges(t) {
+	for name, c := range oiRootChanges() {
 		t.Run(name, func(t *testing.T) {
 			w := oiNew(t, mdbx.StorageProfilePrunedV1)
 			w.first = oiTerminal(t)
 			var want error
 			w.source.atCurrency = func() {
-				c.change(w.in.Root)
+				c.change(t, w.in.Root)
 				want = w.r.host.checkRoot()
 			}
 			w.around = func(r *ordinaryInstaller, run func()) { oiEnding(t, r.host.selected, 9, run) }
@@ -560,7 +555,7 @@ func oiCombined(t *testing.T, c oiCombination, mode uint32, foreign error) {
 	w.runs()
 	cxEqual(t, "live bytes at the moments of the run", seen, oiCharged())
 	if w.source.protects != 0 {
-		held = oiReleased(w.source.guards, obAggregate-c.left) // the peers still run
+		held = oiReleased(0, w.source.guards, obAggregate-c.left, 1) // the peers still run
 	}
 	cxEqual(t, "state at the release", released, held)
 	cxEqual(t, "decision, releases and receipt", []any{w.out.Decision == c.decision, w.source.released, w.source.held, w.out.Publication.Changed}, []any{true, w.source.protects, 0, w.source.inventories != 0})
@@ -666,7 +661,7 @@ func oiUnwound(t *testing.T, at, exit, later string, owners bool) {
 	if !owners {
 		return
 	}
-	cxEqual(t, "state at the release", released, oiReleased(w.source.guards, oiOwn))
+	cxEqual(t, "state at the release", released, oiReleased(0, w.source.guards, oiOwn, 1))
 	cxEqual(t, "live bytes at the moments of the run", seen, oiCharged())
 	obSame(t, "native read at the release", ended, nil)
 	inner := hcInnerOf(w.r.host.headers)

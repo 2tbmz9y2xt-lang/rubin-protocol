@@ -385,14 +385,13 @@ func (w *oiWorld) uncreated(result, route string) error {
 	return w.out.Err
 }
 
-func (r *ordinaryInstaller) present(t *testing.T) (present, verified bool) {
-	t.Helper()
-	journalHeaderMust(t, r.host.selected.View(func(reader *mdbx.Reader) (err error) {
+func (r *ordinaryInstaller) present() (present, verified bool, err error) {
+	err = r.host.selected.View(func(reader *mdbx.Reader) (err error) {
 		verified = reader.RequireCanonicalOwnerVerificationV1() == nil
 		_, present, err = reader.ReadTreeAuthorityV1()
 		return err
-	}))
-	return present, verified
+	})
+	return present, verified, err
 }
 
 // oiFirstUse reads the pair, both roles, the policy and the reopened selector in one admission and returns the stamp.
@@ -438,9 +437,9 @@ func oiFirstUse(t *testing.T, w *oiWorld, profile mdbx.StorageProfileV1) (stamp 
 // oiUntouched requires at the first Store use a verified pair only if it was there before, then the unselected control.
 func oiUntouched(t *testing.T, pair bool) func(*ordinaryInstaller) {
 	return func(r *ordinaryInstaller) {
-		present, verified := r.present(t)
+		present, verified, viewErr := r.present()
 		record, err := (*paircontrol.Store)(r.original).ObserveV1()
-		cxEqual(t, "native and selector state", []any{present, verified, record, err}, []any{pair, pair, paircontrol.RecordV1{Identity: r.id, Selector: 1}, nil})
+		cxEqual(t, "native and selector state", []any{present, verified, viewErr, record, err}, []any{pair, pair, nil, paircontrol.RecordV1{Identity: r.id, Selector: 1}, nil})
 		cxEqual(t, "header guards", hcInnerOf(r.host.headers).guards, uint64(0))
 	}
 }
@@ -1018,26 +1017,26 @@ func (w *oiWorld) entered(steps ...string) {
 func oiStaticRefusals(t *testing.T) {
 	for _, c := range []struct {
 		name, message string
-		change        func(*OrdinaryInstallationRequestV1)
+		change        func(*testing.T, *OrdinaryInstallationRequestV1)
 	}{
-		{"image", "unsupported ordinary installation request kind", func(in *OrdinaryInstallationRequestV1) { in.Kind = 3 }},
-		{"last publication byte", "published genesis context commitment mismatch", func(in *OrdinaryInstallationRequestV1) { in.Genesis.Published[297] ^= 1 }},
-		{"last publication byte before a superseded set", "published genesis context commitment mismatch", func(in *OrdinaryInstallationRequestV1) {
+		{"image", "unsupported ordinary installation request kind", func(_ *testing.T, in *OrdinaryInstallationRequestV1) { in.Kind = 3 }},
+		{"last publication byte", "published genesis context commitment mismatch", func(_ *testing.T, in *OrdinaryInstallationRequestV1) { in.Genesis.Published[297] ^= 1 }},
+		{"last publication byte before a superseded set", "published genesis context commitment mismatch", func(t *testing.T, in *OrdinaryInstallationRequestV1) {
 			in.Genesis.Published[297] ^= 1
 			source, ok := in.Headers.Producer.(*oiSource)
 			cxEqual(t, "advance", ok && source.advance(initRecords{initSet().child}), true)
 		}},
-		{"last header byte", "published genesis context commitment mismatch", func(in *OrdinaryInstallationRequestV1) {
+		{"last header byte", "published genesis context commitment mismatch", func(_ *testing.T, in *OrdinaryInstallationRequestV1) {
 			in.Genesis.Published[147] ^= 1
 			in.Genesis.ChainID = sha3.Sum256(append([]byte("RUBIN-GENESIS-v1"), in.Genesis.Published...))
 		}},
-		{"zero profile", "invalid ordinary installation storage profile", func(in *OrdinaryInstallationRequestV1) { in.Profile = 0 }},
-		{"no reservations", "missing ordinary installation reservation owner", func(in *OrdinaryInstallationRequestV1) { in.Reservations = nil }},
+		{"zero profile", "invalid ordinary installation storage profile", func(_ *testing.T, in *OrdinaryInstallationRequestV1) { in.Profile = 0 }},
+		{"no reservations", "missing ordinary installation reservation owner", func(_ *testing.T, in *OrdinaryInstallationRequestV1) { in.Reservations = nil }},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w := oiNew(t, mdbx.StorageProfilePrunedV1)
 			w.in.Reservations = oiRefusing(t)
-			c.change(&w.in)
+			c.change(t, &w.in)
 			w.install(t.Context())
 			if err := w.uncreated(oiInvariant, ""); err == nil || err.Error() != c.message {
 				t.Fatalf("static refusal %v, want %q", err, c.message)
@@ -1181,9 +1180,10 @@ func oiRefusedSet(t *testing.T, profile mdbx.StorageProfileV1, c oiHeaders) {
 	w := oiNew(t, profile, c.set(initSet())...)
 	c.change(w)
 	saved := w.in.Headers
-	w.source.atRelease = func() { // The native read has ended, and no header guard is left.
-		present, verified := w.r.present(t)
-		cxEqual(t, "pair, verification and guards at the release", []any{present, verified, hcInnerOf(w.r.host.headers).guards}, []any{false, false, uint64(0)})
+	released := []any{false, false, nil, uint64(0)}
+	w.source.atRelease = func() { // The native read has ended, and no header guard is left. An unwind runs this on another goroutine.
+		present, verified, err := w.r.present()
+		released = []any{present, verified, err, hcInnerOf(w.r.host.headers).guards}
 	}
 	established := c.uses[1] != 0 && c.uses[2] != 0
 	w.first = func(r *ordinaryInstaller) {
@@ -1202,6 +1202,7 @@ func oiRefusedSet(t *testing.T, profile mdbx.StorageProfileV1, c oiHeaders) {
 		}
 	}
 	w.runs()
+	cxEqual(t, "pair, verification and guards at the release", released, []any{false, false, nil, uint64(0)})
 	got := w.out.Decision
 	if c.message != "" {
 		cxEqual(t, "identity error", got.Cause, error(&consensus.TxError{Code: consensus.BLOCK_ERR_LINKAGE_INVALID, Msg: c.message}))
@@ -1297,10 +1298,12 @@ func (c oiAsked) Err() error { return c.asked() }
 // oiLaterSteps fails one listed later step of an installation by a change right before it, and the handoff by one after the last step.
 func oiLaterSteps(t *testing.T) {
 	selected := &paircontrol.ResultV1{Truth: paircontrol.NEWV1, Sequence: 1}
-	mode := func(r *ordinaryInstaller) error {
-		journalHeaderMust(t, os.Chmod(r.in.Root, 0o750))
+	mode := func(r *ordinaryInstaller) error { // It fails by its result, because an unwind runs the release on another goroutine.
+		changed := os.Chmod(r.in.Root, 0o750)
 		identity, err := r.host.lock.DirectoryIdentityV1(r.in.Root)
-		cxEqual(t, "identity of the changed root", []any{identity, err}, []any{r.host.identity, nil})
+		if err = errors.Join(changed, err); err != nil || identity != r.host.identity {
+			return fmt.Errorf("identity of the changed root %v, want %v: %w", identity, r.host.identity, err)
+		}
 		return r.host.checkRoot()
 	}
 	for _, c := range []struct {
@@ -1396,33 +1399,35 @@ func oiChangedVariable(t *testing.T) {
 
 // oiRootChange alters the name of an installation root. is is the cause that its check then finds and result its token.
 type oiRootChange struct {
-	change func(root string)
+	change func(t *testing.T, root string)
 	is     error
 	result string
 }
 
-func oiRootChanges(t *testing.T) map[string]oiRootChange {
-	must := func(err error) { journalHeaderMust(t, err) }
+func oiRootChanges() map[string]oiRootChange {
 	return map[string]oiRootChange{
-		"mode":              {func(root string) { must(os.Chmod(root, 0o750)) }, errOrdinaryBasisRoot, oiInvariant},
-		"another directory": {func(root string) { must(os.Rename(root, root+".moved")); must(os.Mkdir(root, 0o700)) }, syscall.EXDEV, oiInvariant},
-		"absent name":       {func(root string) { must(os.Rename(root, root+".moved")) }, fs.ErrNotExist, oiInvariant},
-		"looping parent": {func(root string) {
+		"mode": {func(t *testing.T, root string) { journalHeaderMust(t, os.Chmod(root, 0o750)) }, errOrdinaryBasisRoot, oiInvariant},
+		"another directory": {func(t *testing.T, root string) {
+			journalHeaderMust(t, os.Rename(root, root+".moved"))
+			journalHeaderMust(t, os.Mkdir(root, 0o700))
+		}, syscall.EXDEV, oiInvariant},
+		"absent name": {func(t *testing.T, root string) { journalHeaderMust(t, os.Rename(root, root+".moved")) }, fs.ErrNotExist, oiInvariant},
+		"looping parent": {func(t *testing.T, root string) {
 			parent := filepath.Dir(root)
-			must(os.Rename(parent, parent+".moved"))
-			must(os.Symlink(parent, parent))
+			journalHeaderMust(t, os.Rename(parent, parent+".moved"))
+			journalHeaderMust(t, os.Symlink(parent, parent))
 		}, syscall.ELOOP, oiIO},
 	}
 }
 
 // oiChangedRoot changes the root during the currency call of an establishment that then succeeds.
 func oiChangedRoot(t *testing.T) {
-	for name, c := range oiRootChanges(t) {
+	for name, c := range oiRootChanges() {
 		t.Run(name, func(t *testing.T) {
 			w := oiNew(t, mdbx.StorageProfilePrunedV1)
 			var want error
 			w.source.atCurrency = func() {
-				c.change(w.in.Root)
+				c.change(t, w.in.Root)
 				want = w.r.host.checkRoot()
 			}
 			w.first = oiUntouched(t, false)
@@ -1442,16 +1447,16 @@ func oiChangedRoot(t *testing.T) {
 // oiChangedNames changes a name right after the creation of the three owners. The synchronization of its directory or the root
 // check after it refuses, before the native call.
 func oiChangedNames(t *testing.T) {
-	changes := oiRootChanges(t)
+	changes := oiRootChanges()
 	for name, c := range map[string]struct {
 		step, result string
 		entry        string // the directory that cannot be opened, below the root
-		change       func(root string)
+		change       func(t *testing.T, root string)
 		is           error
 	}{
 		"parent": {"names", "", "..", changes["looping parent"].change, syscall.ELOOP},
 		"root":   {"names", "", "", changes["absent name"].change, syscall.ENOENT},
-		"database": {"names", "", "data", func(root string) {
+		"database": {"names", "", "data", func(t *testing.T, root string) {
 			journalHeaderMust(t, os.Rename(filepath.Join(root, "data"), filepath.Join(root, "moved")))
 		}, syscall.ENOENT},
 		"mode": {"pair", oiInvariant, "", changes["mode"].change, errOrdinaryBasisRoot},
@@ -1461,7 +1466,7 @@ func oiChangedNames(t *testing.T) {
 			var want error = &fs.PathError{Op: "open", Path: filepath.Join(w.in.Root, c.entry), Err: c.is}
 			w.drive(func(r *ordinaryInstaller) bool {
 				cxEqual(t, "preparation", r.prepare(w.ctx), true)
-				c.change(w.in.Root)
+				c.change(t, w.in.Root)
 				if c.step == "pair" {
 					want = r.host.checkRoot()
 				}
