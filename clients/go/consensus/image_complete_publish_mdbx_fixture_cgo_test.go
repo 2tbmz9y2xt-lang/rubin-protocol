@@ -591,7 +591,7 @@ func TestPublishImageCompleteMemory(t *testing.T) {
 		}
 	}
 	t.Run("first_pass", func(t *testing.T) { testPublishLiveInFirstPass(t, s.pruned) })
-	for _, row := range publishReplacedAccounts() {
+	for _, row := range publishReplacedAccounts(s.pruned) {
 		t.Run("replaced_account/"+row.name, func(t *testing.T) { testPublishReplacedAccount(t, s.pruned, row) })
 	}
 }
@@ -657,7 +657,7 @@ func testPublishLiveInFirstPass(t *testing.T, stored *historyStored) {
 }
 
 // publishReplacedAccount replaces the account behind the pointer of the request at the first callback of site with the given lookups made, by one of another
-// owner or, with zero set, by the zero value. Without a category in want the attempt commits.
+// owner or, with zero set, by the zero value. Without a category in want the attempt commits. beside adds another obstruction to the attempt.
 type publishReplacedAccount struct {
 	name    string
 	site    string
@@ -666,12 +666,16 @@ type publishReplacedAccount struct {
 	zero    bool
 	want    publishWant
 	counts  func(*testing.T, *mdbx.SelectedDamageEvidence)
+	beside  func(*testing.T, *publishAttempt)
+	damaged bool // by beside, so that the next call is a native one
 }
 
 // publishReplacedAccounts replaces by both values in the admission, in the lookup of the base, in the history check and in the walk, and by the other account
-// in the first lookup after the plan. Of a PRUNED call the admission makes callbacks 1 to 10 and the lookup of the base 11 to 29. In the history check, 30
-// to 182, callback 71 is the first poll after the second of its four Gets. Callback 183 is the first poll of the walk.
-func publishReplacedAccounts() (rows []publishReplacedAccount) {
+// in the first lookup of pass one. Three rows replace by the other account beside a refusal that keeps its result: at the last callback of an admission
+// without room, in a lookup of the base that fails, and in the first lookup that compares a wrong target after the plan. Of a PRUNED call the admission
+// makes callbacks 1 to 10 and the lookup of the base 11 to 29. In the history check, 30 to 182, callback 71 is the first poll after the second of its four
+// Gets. Callback 183 is the first poll of the walk.
+func publishReplacedAccounts(stored *historyStored) (rows []publishReplacedAccount) {
 	invalid := publishWant{category: testOutcomeLocalInvariant, cause: admissionRefusal(imageHistoryInvalidInput, nil)}
 	admitted, based, checked, walked := invalid, invalid, invalid, invalid
 	admitted.calls = admissionPolled
@@ -680,16 +684,29 @@ func publishReplacedAccounts() (rows []publishReplacedAccount) {
 	walked.native, walked.spent, walked.heights = true, publishPruned.walked(), []uint64{720}
 	walked.cause = publishFinding(imageHistoryFailure{imageHistoryVerdict: imageHistoryVerdict{imageHistoryInputContradiction, imageHistoryReceipt, imageHistoryLocalInvariant, ""}})
 	for _, row := range []publishReplacedAccount{
-		{"in_the_admission", "incarnation", 0, 1, false, admitted, publishUntouched},
-		{"in_the_first_lookup", "lookup", 1, 20, false, based, publishUntouched},
-		{"in_the_history_check", "context", 1, 71, false, checked, publishNative(2, 0, 0, 0)},
-		{"in_the_walk", "context", 1, 183, false, walked, publishNative(4, 0, 24, 44)},
+		{"in_the_admission", "incarnation", 0, 1, false, admitted, publishUntouched, nil, false},
+		{"in_the_first_lookup", "lookup", 1, 20, false, based, publishUntouched, nil, false},
+		{"in_the_history_check", "context", 1, 71, false, checked, publishNative(2, 0, 0, 0), nil, false},
+		{"in_the_walk", "context", 1, 183, false, walked, publishNative(4, 0, 24, 44), nil, false},
 	} {
 		zero := row
 		zero.name, zero.zero, zero.want.cause = "by_zero_"+row.name, true, invalid.cause // the plan refuses it at its entry, before the receipt
 		rows = append(rows, row, zero)
 	}
-	return append(rows, publishReplacedAccount{"after_the_plan", "lookup", 1_444, 0, false, publishWant{}, nil})
+	short := publishWant{category: testOutcomeStorageCapacity, cause: admissionRefusal(imageHistoryCapacity, nil), calls: admissionPolled}
+	failed := publishWant{category: testOutcomeRecoveryArtifact, native: true, cause: outcomeExpectSameErr(io.ErrUnexpectedEOF), spent: publishUnread, heights: []uint64{720}}
+	wrong := publishDisproved(publishPruned.whole(), publishHeights(&stored.world)...)
+	return append(rows,
+		publishReplacedAccount{"after_the_plan", "lookup", 1_444, 0, false, publishWant{}, nil, nil, false},
+		publishReplacedAccount{"in_an_admission_without_room", "incarnation", 0, 10, false, short, publishUntouched, func(_ *testing.T, a *publishAttempt) {
+			a.change = func(q *ImageCompleteRequestV1) { q.Room.Proof.Physical.Available-- }
+		}, false},
+		publishReplacedAccount{"in_a_failed_first_lookup", "lookup", 1, 20, false, failed, publishUntouched, publishFails(1, io.ErrUnexpectedEOF, nil), false},
+		publishReplacedAccount{"in_the_comparison_of_a_wrong_target", "lookup", 1_444, 0, false, wrong, publishNative(13, 721, 24, 44), func(t *testing.T, a *publishAttempt) {
+			publishRewrite(publishHigherTarget)(t, a.world)
+			a.item = publishTruePath(stored)
+		}, true},
+	)
 }
 
 // check requires the outcome of row and its native calls.
@@ -706,10 +723,15 @@ func (row *publishReplacedAccount) check(t *testing.T, a *publishAttempt, out Im
 }
 
 // testPublishReplacedAccount requires the outcome of row, no charge of the other owner at a callback and the bytes of the caller alone after the call. After
-// a refusal the next call commits through the same pointer with the account value restored.
+// a refusal the next call commits through the same pointer with the account value restored and without the other obstruction, or the store takes the next
+// native call.
 func testPublishReplacedAccount(t *testing.T, stored *historyStored, row publishReplacedAccount) {
 	a := newPublishAttempt(refusalWorld(t, stored), historyUniformBudget(1<<30))
-	old, request, replaced, charged := a.begin(t), a.request(t), false, uint64(0)
+	old, next, replaced, charged := a.begin(t), a.request(t), false, uint64(0)
+	if row.beside != nil {
+		row.beside(t, a)
+	}
+	request := a.request(t)
 	other, err := mdbx.NewOperationReservationOwner(mdbx.MinReservationLimit)
 	logicalMDBXAssert(t, err == nil, "second owner: %v", err)
 	var out ImageCompleteOutcomeV1
@@ -732,9 +754,10 @@ func testPublishReplacedAccount(t *testing.T, stored *historyStored, row publish
 			logicalMDBXAssert(t, charged == 0, "the other owner was charged with %d", charged)
 			assertHistoryLive(t, other, 0)
 			assertHistoryLive(t, a.w.owner, a.held())
-			if row.want.category != "" {
+			if row.want.category != "" && !row.damaged {
+				a.restore()
 				given = *account
-				out = a.call(&given, request)
+				out = a.call(&given, next)
 				a.assertAccepted(t, out, publishPruned.whole())
 			}
 		})
@@ -743,6 +766,10 @@ func testPublishReplacedAccount(t *testing.T, stored *historyStored, row publish
 	logicalMDBXAssert(t, err == nil, "second operation: %v", err)
 	assertHistoryLive(t, other, 0)
 	assertHistoryLive(t, a.w.owner, 0)
+	if row.damaged {
+		assertOutcomeNextNativeCall(t, a.w, a.binding(), out)
+		return
+	}
 	a.settle(t, out, old)
 }
 

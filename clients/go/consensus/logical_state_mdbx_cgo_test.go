@@ -1329,6 +1329,7 @@ func TestLogicalMDBXBridgeDormantCensus(t *testing.T) {
 	}
 	checkImageHistoryPlants(t, checked)
 	checkImageUpdateCensus(t)
+	checkImageAccountCensus(t, fset, files, info, native)
 }
 
 // checkImageHistoryPlants compares the entry of the one direct call in its method, under other names of its variables too, with those of other uses of the
@@ -1417,6 +1418,73 @@ func checkImageUpdateCensus(t *testing.T) {
 		logicalMDBXAssert(t, scopeErr == nil && slices.Equal(scopes, []string{file + ": " + tc.scope}), "%s: scopes of the native update: %q, %v", tc.name, scopes, scopeErr)
 		logicalMDBXAssert(t, updateErr == nil && slices.Equal(updates, tc.updates), "%s: native updates: %q, %v, want %q", tc.name, updates, updateErr, tc.updates)
 	}
+}
+
+// checkImageAccountCensus requires that the publisher reaches operation accounts by names and fields of the pointer type alone, and plants each refused form.
+func checkImageAccountCensus(t *testing.T, fset *token.FileSet, files []*ast.File, info *types.Info, native *types.Package) {
+	t.Helper()
+	const publisher = "image_complete_publish_mdbx_cgo.go"
+	at := slices.IndexFunc(files, func(file *ast.File) bool { return filepath.Base(fset.Position(file.Pos()).Filename) == publisher })
+	logicalMDBXAssert(t, at >= 0, "%s is not scanned", publisher)
+	copies, held := imageAccountCopies(files[at], info, native)
+	logicalMDBXAssert(t, len(copies) == 0 && held > 0, "account copies of the publisher: %q beside %d pointers", copies, held)
+	const head = "package consensus\nimport \"github.com/2tbmz9y2xt-lang/rubin-protocol/clients/go/internal/mdbx\"\ntype input struct{ Account *mdbx.OperationAccount }\n" +
+		"type publisher struct{ start mdbx.OperationAccount; in *input; store *mdbx.Store }\nfunc clone[T any](value *T) *T { return new(*value) }\n" +
+		"func check(account *mdbx.OperationAccount, start mdbx.OperationAccount) bool { return *account == start }\nfunc walk(*mdbx.OperationAccount) {}\n" +
+		"func (p *publisher) run(in *input) { "
+	for _, plant := range []struct{ name, body, want string }{
+		{"pointer", "start, account := *in.Account, in.Account; if in.Account != nil && check(account, start) { _ = account.WithGrowingReservationV1(func(func(uint64) error) error { " +
+			"_, _, _, _ = p.store.UpdateImageV1(account, nil); return p.in.Account.WithReservation(1, nil) }) }; walk(p.in.Account)", ""},
+		{"method_of_a_value", "_ = p.start.WithReservation(1, nil)", "p.start.WithReservation"},
+		{"method_value_of_a_copy", "copied := *in.Account; hold := copied.WithGrowingReservationV1; _ = hold(nil)", "copied.WithGrowingReservationV1"},
+		{"promoted_method", "copied := struct{ mdbx.OperationAccount }{p.start}; _ = copied.WithReservation(1, nil)", "copied.WithReservation"},
+		{"address_of_a_field", "walk(&p.start)", "&p.start"},
+		{"address_of_a_copy", "copied := *in.Account; _, _, _, _ = p.store.UpdateImageV1(&copied, nil)", "&copied"},
+		{"new_pointer", "walk(new(*in.Account))", "new(*in.Account)"},
+		{"cloned_pointer", "in.Account = clone(in.Account)", "clone(in.Account)"},
+	} {
+		file, err := parser.ParseFile(fset, "planted_"+plant.name+".go", head+plant.body+" }", 0)
+		logicalMDBXAssert(t, err == nil, "%s parse: %v", plant.name, err)
+		planted, _ := imageEntryTypes(fset, "consensus", logicalMDBXStubImporter{native: native}, true, file)
+		copies, held = imageAccountCopies(file, planted, native)
+		logicalMDBXAssert(t, strings.Join(copies, "|") == plant.want && (plant.want != "" || held > 0), "planted %s: %q beside %d pointers, want %q", plant.name, copies, held, plant.want)
+	}
+}
+
+// imageAccountCopies returns the expressions of file that give the pointer of an operation account other than by a name or a field, such as a call or an
+// address, and the selectors of its methods on anything but that pointer. held counts the names and fields of the pointer type. It does not see what a
+// function of another file does with an account value or returns inside another type, which account a name or a field points to, or reflection.
+func imageAccountCopies(file *ast.File, info *types.Info, native *types.Package) (copies []string, held int) {
+	account := native.Scope().Lookup("OperationAccount").Type()
+	for node := range ast.Preorder(file) {
+		expr, ok := node.(ast.Expr)
+		if !ok {
+			continue
+		}
+		selector, selects := expr.(*ast.SelectorExpr)
+		_, names := expr.(*ast.Ident)
+		value := info.Types[expr]
+		switch pointer := value.IsValue() && types.Identical(value.Type, types.NewPointer(account)); {
+		case selects && imageAccountMethodOfCopy(selector, info, account), pointer && !selects && !names:
+			copies = append(copies, types.ExprString(expr))
+		case pointer:
+			held++
+		}
+	}
+	return copies, held
+}
+
+// imageAccountMethodOfCopy reports whether selector selects anything of an account value, or a method of the account through another type than its pointer.
+func imageAccountMethodOfCopy(selector *ast.SelectorExpr, info *types.Info, account types.Type) bool {
+	on, pointer := info.TypeOf(selector.X), types.NewPointer(account)
+	if types.Identical(on, account) {
+		return true
+	}
+	method, ok := info.Uses[selector.Sel].(*types.Func)
+	if !ok || method.Signature().Recv() == nil {
+		return false
+	}
+	return types.Identical(method.Signature().Recv().Type(), pointer) && !types.Identical(on, pointer)
 }
 
 // imageSelectorNames lists every selector name, whatever its type, and the first line of every function of that name in the Go files of root that are no
