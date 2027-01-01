@@ -1455,17 +1455,22 @@ func imageScopeCall(n ast.Node, parents map[ast.Node]ast.Node, scope string) str
 
 // imageRunsOnce reports whether n runs what it encloses synchronously and at most once. A declaration with a goto does not.
 func imageRunsOnce(n ast.Node, parents map[ast.Node]ast.Node) bool {
+	return !imageRepeats(n) && imageCompleteLawSyncNode(n, parents, nil, nil)
+}
+
+// imageRepeats reports whether n is a loop or a declaration with a goto, which can run what they enclose more than once.
+func imageRepeats(n ast.Node) bool {
 	switch n := n.(type) {
 	case *ast.ForStmt, *ast.RangeStmt:
-		return false
+		return true
 	case *ast.FuncDecl:
 		for node := range ast.Preorder(n) {
 			if jump, ok := node.(*ast.BranchStmt); ok && jump.Tok == token.GOTO {
-				return false
+				return true
 			}
 		}
 	}
-	return imageCompleteLawSyncNode(n, parents, nil, nil)
+	return false
 }
 
 // imageReceiver returns the type name of the receiver of fn, or nothing for a function.
@@ -1509,7 +1514,7 @@ var imageDormantFiles = map[string]string{
 	"PublishImageCompleteV1":       "image_complete_publish_mdbx_cgo.go",
 }
 
-// imageCaller is the function, or the method of recv, that makes the only direct call.
+// imageCaller is the function, or the method of recv, that makes the only direct call, outside of loops and without a goto.
 type imageCaller struct{ file, recv, name string }
 
 var imageCallers = map[string]imageCaller{
@@ -1578,17 +1583,18 @@ func imageCompleteLawSyncNode(n ast.Node, parents map[ast.Node]ast.Node, info *t
 	return !isGo && !isDefer
 }
 
+// insideCaller reports whether node lies in the registered caller, and whether its declaration runs it synchronously and at most once.
 func (s imageCompleteLawScan) insideCaller(file *ast.File, node ast.Node, parents map[ast.Node]ast.Node) (bool, bool) {
 	caller := imageCallers[s.name]
 	if filepath.Base(s.fset.Position(file.Pos()).Filename) != caller.file {
 		return false, false
 	}
-	syncOnly := true
+	once := true
 	for n := parents[node]; n != nil; n = parents[n] {
+		once = once && !imageRepeats(n) && imageCompleteLawSyncNode(n, parents, s.info, s.syncWrappers)
 		if fn, ok := n.(*ast.FuncDecl); ok {
-			return fn.Name.Name == caller.name && imageReceiver(fn) == caller.recv, syncOnly
+			return fn.Name.Name == caller.name && imageReceiver(fn) == caller.recv, once
 		}
-		syncOnly = syncOnly && imageCompleteLawSyncNode(n, parents, s.info, s.syncWrappers)
 	}
 	return false, false
 }
@@ -1598,8 +1604,8 @@ func (s imageCompleteLawScan) permittedCall(file *ast.File, id *ast.Ident, paren
 	if !ok || call.Fun != id {
 		return false
 	}
-	inCaller, syncOnly := s.insideCaller(file, call, parents)
-	return inCaller && syncOnly
+	inCaller, once := s.insideCaller(file, call, parents)
+	return inCaller && once
 }
 
 func imageCompleteLawField(obj types.Object) bool {
@@ -1950,6 +1956,9 @@ func imagePublisherCensusCases(name string) (cases []imageCompleteLawCensusCase)
 		{"go", file, method + "go TARGET() }", true, true, 0},
 		{"defer", file, method + "defer TARGET() }", true, true, 0},
 		{"stored_closure", file, method + "fn := func() { TARGET() }; fn() }", true, true, 0},
+		{"for_loop", file, method + "for { TARGET() } }", true, true, 0},
+		{"range_loop", file, method + "for range 2 { TARGET() } }", true, true, 0},
+		{"backward_goto", file, method + "again: TARGET(); goto again }", true, true, 0},
 		{"unresolved", file, method + "TARGET() }", false, true, 0},
 		{"other_file", "other.go", method + "TARGET() }", true, true, 0},
 		{"other_method", file, head + "func (p *imageCompletePublisher) other() { TARGET() }", true, true, 0},
