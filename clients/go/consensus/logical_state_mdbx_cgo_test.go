@@ -1441,6 +1441,7 @@ func checkImageAccountCensus(t *testing.T, fset *token.FileSet, files []*ast.Fil
 		{"method_without_a_type", "_ = p.start.WithPhaseReservationV1(1, 1, nil)", "p.start.WithPhaseReservationV1"},
 		{"method_value_of_a_copy", "copied := *in.Account; hold := copied.WithGrowingReservationV1; _ = hold(nil)", "copied.WithGrowingReservationV1"},
 		{"promoted_method", "copied := struct{ mdbx.OperationAccount }{p.start}; _ = copied.WithReservation(1, nil)", "copied.WithReservation"},
+		{"promoted_method_without_a_type", "copied := struct{ mdbx.OperationAccount }{p.start}; _ = copied.WithPhaseReservationV1(1, 1, nil)", "copied.WithPhaseReservationV1"},
 		{"address_of_a_field", "walk(&p.start)", "&p.start"},
 		{"address_of_a_copy", "copied := *in.Account; _, _, _, _ = p.store.UpdateImageV1(&copied, nil)", "&copied"},
 		{"new_pointer", "walk(new(*in.Account))", "new(*in.Account)"},
@@ -1457,15 +1458,13 @@ func checkImageAccountCensus(t *testing.T, fset *token.FileSet, files []*ast.Fil
 
 // imageAccountCopies returns the expressions of file that give the pointer of an operation account other than by a name or a field, such as an address or a
 // call, also in a result list, and the selectors of its methods on anything but that pointer. held counts the names and fields of the pointer type. It does
-// not see what a function of another file does with an account value, a pointer inside another type, which account a name or a field points to, or reflection.
+// not see what a function of another file does with an account value, a pointer inside another type or under a type parameter, which account a name or a field
+// points to, or reflection.
 func imageAccountCopies(file *ast.File, info *types.Info, native *types.Package) (copies []string, held int) {
 	account := native.Scope().Lookup("OperationAccount").Type()
 	gives := func(result *types.Var) bool { return types.Identical(result.Type(), types.NewPointer(account)) }
 	for node := range ast.Preorder(file) {
-		expr, ok := node.(ast.Expr)
-		if !ok {
-			continue
-		}
+		expr, _ := node.(ast.Expr)
 		selector, selects := expr.(*ast.SelectorExpr)
 		_, names := expr.(*ast.Ident)
 		value := info.Types[expr]
@@ -1483,18 +1482,19 @@ func imageAccountCopies(file *ast.File, info *types.Info, native *types.Package)
 	return copies, held
 }
 
-// imageAccountMethodOfCopy reports whether selector selects anything of an account value, also a method that info does not declare, or a method of the account
-// through another type than its pointer.
+// imageAccountMethodOfCopy reports whether selector selects a method of the account on another type than its pointer. A name that info does not know counts
+// as one where that type carries WithReservation of the account, so a type that hides this method hides an unknown one too.
 func imageAccountMethodOfCopy(selector *ast.SelectorExpr, info *types.Info, account types.Type) bool {
-	on, pointer := info.TypeOf(selector.X), types.NewPointer(account)
-	if types.Identical(on, account) {
-		return true
+	on, name, pointer := info.TypeOf(selector.X), selector.Sel.Name, types.NewPointer(account)
+	if info.Uses[selector.Sel] == nil {
+		name = "WithReservation"
 	}
-	method, ok := info.Uses[selector.Sel].(*types.Func)
-	if !ok || method.Signature().Recv() == nil {
+	if on == nil || types.Identical(on, pointer) {
 		return false
 	}
-	return types.Identical(method.Signature().Recv().Type(), pointer) && !types.Identical(on, pointer)
+	selected, _, _ := types.LookupFieldOrMethod(on, true, nil, name)
+	method, ok := selected.(*types.Func)
+	return ok && types.Identical(method.Signature().Recv().Type(), pointer)
 }
 
 // imageSelectorNames lists every selector name, whatever its type, and the first line of every function of that name in the Go files of root that are no
