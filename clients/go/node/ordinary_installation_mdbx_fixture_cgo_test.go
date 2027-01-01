@@ -3,6 +3,7 @@
 package node
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -600,11 +601,12 @@ func oiCombined(t *testing.T, c oiCombination, mode uint32, foreign error) {
 	}
 }
 
-// oiUnwoundInstallation leaves an installation by a panic or Goexit at the currency call, at the selection and from the release. After
-// the currency call and the selection the third word of a name is how the release then ends, which does not replace the earlier exit.
+// oiUnwoundInstallation leaves an installation by a panic or Goexit at the currency call, at the selection and from the release, there
+// after a success, after a refused source and after a failed selection. After the currency call and the selection the third word of a
+// name is how the release then ends, which does not replace the earlier exit.
 func oiUnwoundInstallation(t *testing.T) {
 	ends := []string{"success", "panic", "Goexit"}
-	for at, laters := range map[string][]string{"currency": ends, "selection": ends, "release": ends[:1]} {
+	for at, laters := range map[string][]string{"currency": ends, "selection": ends, "release": ends[:1], "refusal": ends[:1], "failure": ends[:1]} {
 		for _, later := range laters {
 			for _, exit := range []string{"panic", "Goexit"} {
 				name := at + " " + exit + " " + later
@@ -629,8 +631,13 @@ func oiUnwound(t *testing.T, at, exit, later string, owners bool) {
 		}
 		return obLeave(exit, sentinel)
 	}
-	w.source.answer = func() (bool, error) { return true, leave("currency") }
-	w.ctx = oiAsked{t.Context(), func() error { return leave("selection") }}
+	w.source.answer = func() (bool, error) { return at != "refusal", leave("currency") }
+	w.ctx = oiAsked{t.Context(), func() error {
+		if at == "failure" {
+			return context.Canceled
+		}
+		return leave("selection")
+	}}
 	ended := errors.New("producer not released")
 	var released []any
 	w.source.atRelease = func() {
@@ -639,6 +646,8 @@ func oiUnwound(t *testing.T, at, exit, later string, owners bool) {
 			ended = w.r.host.selected.View(func(*mdbx.Reader) error { return nil })
 		}
 		_ = leave("release")
+		_ = leave("refusal")
+		_ = leave("failure")
 		_ = obLeave(later, errors.New("exit of the release"))
 	}
 	seen := w.charged()
@@ -665,6 +674,8 @@ func oiUnwound(t *testing.T, at, exit, later string, owners bool) {
 		"currency":  {[]uint64{0}, 0, 0, false, uint64(1)},
 		"selection": {[]uint64{1}, 1, 1, true, uint64(2)},
 		"release":   {[]uint64{0}, 1, 1, true, uint64(2)},
+		"refusal":   {[]uint64{0}, 0, 0, false, uint64(1)},
+		"failure":   {[]uint64{0}, 1, 1, true, uint64(2)},
 	}
 	cxEqual(t, "guards at the exit, released guards, inventories and publication", []any{guards, w.source.unguarded, w.source.inventories, inner.established, inner.version}, want[at])
 	cxEqual(t, "guards after the exit and first admission", []any{inner.guards, w.denied, w.entries}, []any{uint64(0), ordinaryBasisUnavailable, 0})
